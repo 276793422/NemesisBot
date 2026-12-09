@@ -4,7 +4,7 @@
 
 use super::*;
 
-use crate::background_registry::{BackgroundProcessRegistry, JobOrigin};
+use crate::background_registry::{BackgroundProcessRegistry, JobOrigin, resolve_cwd};
 use nemesis_utils::child_decode::decode_child_output;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -677,36 +677,18 @@ impl Tool for ExecTool {
             runtime.max_timeout_secs,
         );
 
-        let cwd = val
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.workspace);
-
-        // Workspace restriction check
-        if self.restrict {
-            // 与 ExecTool（shell.rs）对齐：相对 cwd join workspace；双侧统一
-            // 归一化（nemesis-path 统一定义）——组件级比较防前缀误判，
-            // workspace 侧归一化防 8.3 短名/大小写失配。
-            let target = if Path::new(cwd).is_absolute() {
-                PathBuf::from(cwd)
-            } else {
-                Path::new(&self.workspace).join(cwd)
-            };
-            let resolved = canonicalize_for_compare(&target);
-            let ws = canonicalize_for_compare(Path::new(&self.workspace));
-            // ── exec 族工作区围栏（cwd 锚本会话工作区根）──
-            // editor 开关 × exec 围栏两层不认账修复（2026-11-10 事故：
-            // Full Access 开、exec 界外 cwd 0.003s 三连拒，无 SECURITY
-            // BLOCKED——审批层已放行、工具层围栏不认开关）。界外 cwd 先问
-            // 闸再拒：产线形态本围栏**恒上膛**（registry 硬编码
-            // restrict=true，config restrict_to_workspace 关不掉），editor
-            // 开关闸是唯一运行时解锁。闸口径 = 整体放行族（读族臂，路径
-            // 不参与判定，见 [`cwd_gate_allows`] 注）；闸缺席 / 闸判 false
-            // = 维持拒绝（旧行为，拒绝消息带解锁指引）。
-            if !resolved.starts_with(&ws) && !cwd_gate_allows(self.editor_gate.as_ref(), cwd) {
-                return Err(cwd_denied_message(cwd));
-            }
-        }
+        // BUG-20261205-060：围栏校验与 spawn 锚定基准分裂——旧形态围栏验
+        // workspace/<rel>，spawn 却把原始相对串传给 current_dir（按父进程
+        // cwd 解释），实际跑在 <进程cwd>/<rel>，围栏可被绕过。统一走
+        // resolve_cwd 单点：返回 workspace 锚定的绝对路径（围栏 + editor
+        // 闸 + 拒绝消息语义全在该单点，与 background_start/delegate_start
+        // 同源）。
+        let cwd = resolve_cwd(
+            &self.workspace,
+            self.restrict,
+            val.get("cwd").and_then(|v| v.as_str()),
+            self.editor_gate.as_ref(),
+        )?;
 
         // stdout/stderr 改为显式 piped——超时收尸后要从管道
         // 缓冲区读回进程被杀前已产生的残余输出（旧 `cmd.output()` 的管道随
@@ -733,7 +715,7 @@ impl Tool for ExecTool {
         // 进程组）+ 会话注册——estop sweep 与守卫 Drop 都能收整棵树；正常
         // 完成路径 mark_complete 后 Drop 无操作（零行为变化）。
         let (guard, child) = crate::exec_tree::ExecTreeGuard::attach_and_register(
-            cmd.current_dir(cwd),
+            cmd.current_dir(&cwd),
             Some(context.session_key.as_str()),
         )
         .map_err(|e| format!("Failed to execute command: {}", e))?;
@@ -854,7 +836,7 @@ impl Tool for ExecTool {
                     match reg
                         .adopt_exec(
                             command,
-                            cwd,
+                            &cwd,
                             child,
                             Some(adopt_pid),
                             seed,
@@ -2033,39 +2015,18 @@ impl Tool for RunScriptTool {
             .and_then(|v| v.as_u64())
             .filter(|n| *n > 0)
             .unwrap_or(60);
-        let cwd = val
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.workspace);
         // 显式 env 槽（vault 计划方案 A；同 ExecTool——值已由 dispatch
         // 注入层改写真值）。两个 spawn 臂（dacl capture / piped）共用此 cmd。
         let env_pairs = parse_env_slot(&val)?;
 
-        // Workspace restriction (mirrors ExecTool).
-        if self.restrict {
-            // 与 ExecTool（shell.rs）对齐：相对 cwd join workspace；双侧统一
-            // 归一化（nemesis-path 统一定义）——组件级比较防前缀误判，
-            // workspace 侧归一化防 8.3 短名/大小写失配。
-            let target = if Path::new(cwd).is_absolute() {
-                PathBuf::from(cwd)
-            } else {
-                Path::new(&self.workspace).join(cwd)
-            };
-            let resolved = canonicalize_for_compare(&target);
-            let ws = canonicalize_for_compare(Path::new(&self.workspace));
-            // ── exec 族工作区围栏（cwd 锚本会话工作区根）──
-            // editor 开关 × exec 围栏两层不认账修复（2026-11-10 事故：
-            // Full Access 开、exec 界外 cwd 0.003s 三连拒，无 SECURITY
-            // BLOCKED——审批层已放行、工具层围栏不认开关）。界外 cwd 先问
-            // 闸再拒：产线形态本围栏**恒上膛**（registry 硬编码
-            // restrict=true，config restrict_to_workspace 关不掉），editor
-            // 开关闸是唯一运行时解锁。闸口径 = 整体放行族（读族臂，路径
-            // 不参与判定，见 [`cwd_gate_allows`] 注）；闸缺席 / 闸判 false
-            // = 维持拒绝（旧行为，拒绝消息带解锁指引）。
-            if !resolved.starts_with(&ws) && !cwd_gate_allows(self.editor_gate.as_ref(), cwd) {
-                return Err(cwd_denied_message(cwd));
-            }
-        }
+        // BUG-20261205-060：围栏/锚定基准分裂同 ExecTool——统一走
+        // resolve_cwd 单点（workspace 锚定绝对路径，spawn 直接消费）。
+        let cwd = resolve_cwd(
+            &self.workspace,
+            self.restrict,
+            val.get("cwd").and_then(|v| v.as_str()),
+            self.editor_gate.as_ref(),
+        )?;
 
         // Spawn `interpreter [flag] script` — identical to ScriptNodeExecutor's
         // direct spawn. stdin=null + kill_on_drop so interactive prompts / hung
@@ -2125,7 +2086,7 @@ impl Tool for RunScriptTool {
             // spawn 即挂守卫 + 会话注册（estop sweep/drop 可
             // 收树）；结构化 JSON 契约不变。
             let (guard, mut child) = crate::exec_tree::ExecTreeGuard::attach_and_register(
-                cmd.current_dir(cwd),
+                cmd.current_dir(&cwd),
                 Some(context.session_key.as_str()),
             )
             .map_err(|e| format!("Failed to execute script: {}", e))?;
@@ -2173,7 +2134,7 @@ impl Tool for RunScriptTool {
         // （interpreter [flag] script 直 spawn 契约保持），只换捕获管道。
         // spawn 即挂守卫 + 会话注册（estop sweep/drop 可收树）。
         let (guard, mut child) = crate::exec_tree::ExecTreeGuard::attach_and_register(
-            cmd.current_dir(cwd)
+            cmd.current_dir(&cwd)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped()),
             Some(context.session_key.as_str()),
@@ -2338,42 +2299,20 @@ impl Tool for AsyncExecTool {
             return Err(deny_reject(command, hit, self.deny_audit_hook.as_ref()));
         }
 
-        let cwd = val
-            .get("working_dir")
-            .and_then(|v| v.as_str())
-            .unwrap_or(&self.workspace);
-
         let wait_secs = val
             .get("wait_seconds")
             .and_then(|v| v.as_u64())
             .unwrap_or(3)
             .clamp(1, 10);
 
-        // Workspace restriction check
-        if self.restrict {
-            // 与 ExecTool（shell.rs）对齐：相对 cwd join workspace；双侧统一
-            // 归一化（nemesis-path 统一定义）——组件级比较防前缀误判，
-            // workspace 侧归一化防 8.3 短名/大小写失配。
-            let target = if Path::new(cwd).is_absolute() {
-                PathBuf::from(cwd)
-            } else {
-                Path::new(&self.workspace).join(cwd)
-            };
-            let resolved = canonicalize_for_compare(&target);
-            let ws = canonicalize_for_compare(Path::new(&self.workspace));
-            // ── exec 族工作区围栏（cwd 锚本会话工作区根）──
-            // editor 开关 × exec 围栏两层不认账修复（2026-11-10 事故：
-            // Full Access 开、exec 界外 cwd 0.003s 三连拒，无 SECURITY
-            // BLOCKED——审批层已放行、工具层围栏不认开关）。界外 cwd 先问
-            // 闸再拒：产线形态本围栏**恒上膛**（registry 硬编码
-            // restrict=true，config restrict_to_workspace 关不掉），editor
-            // 开关闸是唯一运行时解锁。闸口径 = 整体放行族（读族臂，路径
-            // 不参与判定，见 [`cwd_gate_allows`] 注）；闸缺席 / 闸判 false
-            // = 维持拒绝（旧行为，拒绝消息带解锁指引）。
-            if !resolved.starts_with(&ws) && !cwd_gate_allows(self.editor_gate.as_ref(), cwd) {
-                return Err(cwd_denied_message(cwd));
-            }
-        }
+        // BUG-20261205-060：围栏/锚定基准分裂同 ExecTool——统一走
+        // resolve_cwd 单点（workspace 锚定绝对路径，spawn 直接消费）。
+        let cwd = resolve_cwd(
+            &self.workspace,
+            self.restrict,
+            val.get("working_dir").and_then(|v| v.as_str()),
+            self.editor_gate.as_ref(),
+        )?;
 
         let mut child = {
             #[cfg(target_os = "windows")]
@@ -2390,7 +2329,7 @@ impl Tool for AsyncExecTool {
                 c.arg("-c").arg(command);
                 c
             };
-            c.current_dir(cwd);
+            c.current_dir(&cwd);
             // console 治理与五工具同源（黑窗根修：普通模式默认臂
             // 即 CREATE_NO_WINDOW；本工具不在 MOVE_TOOLS、gateway 从不把
             // exec_async 路由进受限 executor——受限臂纯防御）。

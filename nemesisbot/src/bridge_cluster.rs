@@ -81,7 +81,7 @@ impl BridgeIdentitySink for BridgeClusterSink {
             if !tags.iter().any(|t| t == "via-bridge") {
                 tags.push("via-bridge".to_string());
             }
-            let registered = self.cluster.handle_discovered_node(
+            let registered = self.cluster.handle_discovered_node_ex(
                 &identity.node_id,
                 &identity.name,
                 identity.addresses.clone(),
@@ -91,6 +91,18 @@ impl BridgeIdentitySink for BridgeClusterSink {
                 tags,
                 identity.capabilities.clone(),
                 &identity.node_type,
+                // 职能/档位随身份透传（BUG-20261207-032：此前 9 参旧签名把
+                // professions/tier 链路级丢弃，桥接 worker 永远走松弛阶梯 +
+                // tier 闸 fail-open）。桥侧无这些扩展字段，恒零值。
+                identity.professions.clone(),
+                identity.tier.clone(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                "",
             );
             tracing::info!(
                 bridge = %event.bridge_node_id,

@@ -67,7 +67,9 @@ impl Tool for BootstrapTool {
             );
         }
 
-        match tokio::fs::remove_file(&bootstrap_path).await {
+        // BUG-20261208-060：瞬时句柄单发删除假失败，走 fsutil 重试内核
+        // （NotFound 吞成成功与前置 exists 检查的「已移除」语义一致）。
+        match nemesis_utils::fsutil::remove_file_retry_async(&bootstrap_path).await {
             Ok(()) => Ok("Bootstrap initialization complete! BOOTSTRAP.md has been deleted. The system will load configuration files on next startup.".to_string()),
             Err(e) => Err(format!("Failed to delete BOOTSTRAP.md: {}", e)),
         }

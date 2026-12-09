@@ -9828,6 +9828,45 @@ fn test_register_rpc_peer_inherits_placeholder_identity_with_hint() {
 }
 
 #[test]
+fn test_register_rpc_peer_inherits_placeholder_professions_and_tier() {
+    // BUG-20261207-032 同族：占位条目（ex 全量注册产物，自带 professions/
+    // tier）升级为真实条目时必须继承职能/档位——丢字段 = 真实条目职能
+    // 空窗到下轮 announce 才自愈。
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::with_workspace(make_config(), dir.path().to_path_buf());
+
+    cluster.handle_discovered_node_ex(
+        "Node-A",
+        "Node-A",
+        vec!["127.0.0.1".to_string()],
+        21949,
+        "coordinator",
+        "development",
+        vec![],
+        vec![],
+        "unknown",
+        vec!["dev:cpp".to_string()],
+        Some("big".to_string()),
+        Vec::new(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        "",
+    );
+    cluster.mark_peer_static("Node-A");
+
+    let changed = cluster.register_rpc_peer("node-yangjian-real-a", 21949);
+    assert!(changed);
+    let info = cluster
+        .get_peer("node-yangjian-real-a")
+        .expect("registered");
+    assert_eq!(info.professions, vec!["dev:cpp".to_string()]);
+    assert_eq!(info.tier.as_deref(), Some("big"));
+}
+
+#[test]
 fn test_register_rpc_peer_inherits_unique_placeholder_without_hint() {
     let dir = tempfile::tempdir().unwrap();
     let cluster = Cluster::with_workspace(make_config(), dir.path().to_path_buf());

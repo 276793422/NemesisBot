@@ -302,6 +302,48 @@ pub fn coverage_cli_env() -> Vec<(String, String)> {
     }
 }
 
+/// `NEMESISBOT_*` 前缀 env 从子进程环境剥离（BUG-20261206-092）。
+///
+/// cargo test 同进程多线程下，env 钉住测试（R4119 纪律族：GLOBAL_STATE_LOCK
+/// 与 RAII Reset 只串行锁内用例）在置值窗口内会让进程级环境携带 `NEMESISBOT_*`
+/// 钉住值；并发跑的子进程测试整环境继承父进程，撞上窗口就把钉住值带进
+/// `--local` 子进程（实录：`model probe ""` 空名子进程继承
+/// `NEMESISBOT_AGENTS_DEFAULTS_LLM` 钉住值，空名按 env 钉住解析导致假红）。
+/// `--local` cwd 隔离子进程对父进程 env 脚手架无语义，全部剥离；
+/// `NEMESISBOT_COVERAGE_*` 由 harness 父侧读取后经 [`coverage_cli_env`]
+/// 显式回灌（只设 `LLVM_PROFILE_FILE`），不受影响。
+///
+/// 顺序无关（BUG-20261206-094）：调用方已显式 `.env` 的键恒保留——`env_remove`
+/// 是后写胜出的移除标记，裸剥离会把显式 set 静默降级成移除。
+pub fn strip_nemesisbot_env(cmd: &mut std::process::Command) {
+    let explicit: Vec<std::ffi::OsString> = cmd
+        .get_envs()
+        .filter_map(|(k, v)| v.map(|_| k.to_os_string()))
+        .collect();
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("NEMESISBOT_")
+            && !explicit.iter().any(|e| env_key_eq(e, &k))
+        {
+            cmd.env_remove(k);
+        }
+    }
+}
+
+/// env 键比较：Windows 环境变量名大小写不敏感（镜像 std `EnvKey` 语义）。
+fn env_key_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+/// [`strip_nemesisbot_env`] 的 tokio 形态（经 `as_std_mut` 复用同一实现）。
+pub fn strip_nemesisbot_env_tokio(cmd: &mut tokio::process::Command) {
+    strip_nemesisbot_env(cmd.as_std_mut());
+}
+
 /// A managed child process that is killed on drop.
 pub struct ManagedProcess {
     child: Option<tokio::process::Child>,
@@ -690,18 +732,42 @@ impl TestWorkspace {
         stdin_input: &str,
         timeout_secs: u64,
     ) -> CliOutput {
+        self.run_cli_with_stdin_env(nemesisbot_bin, args, stdin_input, timeout_secs, &[])
+            .await
+    }
+
+    /// [`Self::run_cli_with_stdin`] + 显式注入子进程 env（BUG-20261207-037）。
+    ///
+    /// `extra_env` 逐键 `.env(k, v)`——显式键按 strip_nemesisbot_env 的豁免
+    /// 语义（BUG-20261206-094：调用方已显式 `.env` 的键恒保留）在
+    /// `NEMESISBOT_*` 剥离后存活。用例：`NEMESISBOT_OAUTH_ISSUER` 这类
+    /// 生产面 seam 必须进 `--local` 子进程，而父进程级 env 钉住
+    /// （`EnvVarSet` 等进程级 RAII）会被 092 剥离吞掉——seam 注入必须走
+    /// 本方法的显式键通道，不能靠父进程环境继承。
+    pub async fn run_cli_with_stdin_env(
+        &self,
+        nemesisbot_bin: &Path,
+        args: &[&str],
+        stdin_input: &str,
+        timeout_secs: u64,
+        extra_env: &[(&str, &str)],
+    ) -> CliOutput {
         let mut full_args = vec!["--local"];
         full_args.extend(args);
 
-        let spawned = tokio::process::Command::new(nemesisbot_bin)
-            .args(&full_args)
+        let mut cmd = tokio::process::Command::new(nemesisbot_bin);
+        cmd.args(&full_args)
             .current_dir(self.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::piped())
             .kill_on_drop(true)
-            .envs(coverage_cli_env())
-            .spawn();
+            .envs(coverage_cli_env());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        strip_nemesisbot_env_tokio(&mut cmd); // BUG-20261206-092（显式键豁免见 094）
+        let spawned = cmd.spawn();
         let child = match spawned {
             Ok(c) => c,
             Err(e) => {
@@ -764,24 +830,21 @@ impl TestWorkspace {
         let mut full_args = vec!["--local"];
         full_args.extend(args);
 
-        let result = tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            tokio::process::Command::new(nemesisbot_bin)
-                .args(&full_args)
-                .current_dir(self.path())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .envs(coverage_cli_env())
-                // BUG-20261129-042：超时臂的收尸语义与 stdin 版本
-                // （BUG-20261106-012）对齐——timeout 到点 drop future →
-                // Child drop → kill_on_drop 杀掉子进程。没有这一行，卡死
-                // 的 CLI（网络挂起/死锁）超时返回 -2 后进程泄漏：占住
-                // workspace 目录（TempDir 删不掉）、ghost socket 干扰后续
-                // 轮次、CI runner 上跑满剩余 job 时间。
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
+        let mut cmd = tokio::process::Command::new(nemesisbot_bin);
+        cmd.args(&full_args)
+            .current_dir(self.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .envs(coverage_cli_env())
+            // BUG-20261129-042：超时臂的收尸语义与 stdin 版本
+            // （BUG-20261106-012）对齐——timeout 到点 drop future →
+            // Child drop → kill_on_drop 杀掉子进程。没有这一行，卡死
+            // 的 CLI（网络挂起/死锁）超时返回 -2 后进程泄漏：占住
+            // workspace 目录（TempDir 删不掉）、ghost socket 干扰后续
+            // 轮次、CI runner 上跑满剩余 job 时间。
+            .kill_on_drop(true);
+        strip_nemesisbot_env_tokio(&mut cmd); // BUG-20261206-092
+        let result = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await;
 
         match result {
             Ok(Ok(output)) => CliOutput {

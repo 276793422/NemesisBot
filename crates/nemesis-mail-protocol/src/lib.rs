@@ -14,6 +14,12 @@
 //! 函数清单与 `email.rs` 内的注释/测试基线一一对应——搬移自 email.rs
 //! （2026-11-18 邮件基础设施子系统 B1，纯搬移零行为变化，388 测试基线钉死）。
 
+/// 出站 ASCII 安全行长预算（BUG-20261208-053）：RFC 5322 §2.1.1 头行硬限
+/// 998 字符 / RFC 5321 §4.5.3.1.4 文本行硬限 1000 字节（含 CRLF）——阈值
+/// 900 统一留余量（"Subject: " 头名 9 字符 + 边界余量）。≤900 原样零漂移，
+/// 超限走编码/折叠。
+const OUTBOUND_LINE_SAFE_MAX: usize = 900;
+
 /// Extracts an email address from a From header.
 /// Examples: "John Doe <john@example.com>" -> "john@example.com"
 ///           "john@example.com" -> "john@example.com"
@@ -332,7 +338,11 @@ pub fn parse_email_body(responses: &[String], cte: &str) -> String {
     }
 
     let raw = body_parts.join("\n").trim().to_string();
-    if cte.eq_ignore_ascii_case("base64") {
+    // BUG-20261208-054：CTE 值可携 CFWS（RFC 2045 机制 token 后注释合法，
+    // 折行经 unfold 合并后残留 "base64 (comment)" 形态）——按机制 token
+    // （首个空白分隔词）归一后比较，注释残留不再使解码臂识别失效。
+    let cte_token = cte.split_whitespace().next().unwrap_or("");
+    if cte_token.eq_ignore_ascii_case("base64") {
         let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         return match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &compact) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
@@ -382,10 +392,14 @@ pub fn smtp_envelope_safe(v: &str) -> String {
 /// 劈开多字节字符 = 两词各持半截字节，任何 MUA 都渲染 replacement char；
 /// 边界回退使该块变短、下一块从头计，payload 恒 4 对齐独立可解），整个
 /// encoded-word ≤ 60 ≤ RFC 2047 的 75 字符 SHOULD；相邻块以 CRLF+WSP 折行
-/// 衔接（RFC 5322 折行形态，行长有界不破 998 硬限）。纯 ASCII 原样返回
-/// （字节不变，既有测试与 prompt 面零漂移）。
+/// 衔接（RFC 5322 折行形态，行长有界不破 998 硬限）。ASCII 且长度
+/// ≤[`OUTBOUND_LINE_SAFE_MAX`] 原样返回（字节不变，既有测试与 prompt 面
+/// 零漂移）；**ASCII 超长也走 encoded-word 切块**（BUG-20261208-053：
+/// 头行总长将破 RFC 5322 §2.1.1 998 硬限——外部来信主题经回信复用可
+/// 任意长，编码点收敛；ASCII 内容以 UTF-8 charset B-encode 完全合法，
+/// 解码端 from_utf8_lossy 原样还原）。
 pub fn encode_rfc2047_subject(v: &str) -> String {
-    if v.is_ascii() {
+    if v.is_ascii() && v.len() <= OUTBOUND_LINE_SAFE_MAX {
         return v.to_string();
     }
     const MAX_BYTES: usize = 48 / 4 * 3; // 48 base64 字符 = 36 字节
@@ -479,11 +493,13 @@ pub fn decode_rfc2047(v: &str) -> String {
 /// 裸 8-bit UTF-8 正文未声明即发，严格 MTA 拒信或 qmail 类 8→7bit 转换
 /// 损坏。非 ASCII 正文 → 显式 `Content-Transfer-Encoding: base64` 头 +
 /// base64 载荷（76 字符折行 = RFC 2045 base64 行长硬限；base64 字母表无
-/// '.'，与 dot-stuffing 正交）。纯 ASCII 正文原样（无 CTE 头，行为不变）。
-/// 返回 (CTE 头行含自身 CRLF——空串=不加头, 编码后正文)。
+/// '.'，与 dot-stuffing 正交）。纯 ASCII 正文原样（无 CTE 头，行为不变），
+/// 唯超长行折叠（BUG-20261208-053：RFC 5321 §4.5.3.1.4 文本行硬限 1000
+/// 字节——超长单行严格服务器拒收/断连；≤[`OUTBOUND_LINE_SAFE_MAX`] 零
+/// 字节漂移）。返回 (CTE 头行含自身 CRLF——空串=不加头, 编码后正文)。
 pub fn encode_body_mime(body: &str) -> (String, String) {
     if body.is_ascii() {
-        return (String::new(), body.to_string());
+        return (String::new(), fold_long_ascii_lines(body));
     }
     let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, body.as_bytes());
     let mut wrapped = String::with_capacity(b64.len() + b64.len() / 76 * 2 + 2);
@@ -497,6 +513,28 @@ pub fn encode_body_mime(body: &str) -> (String, String) {
         i = end;
     }
     ("Content-Transfer-Encoding: base64\r\n".to_string(), wrapped)
+}
+
+/// ASCII 正文超长行折叠（BUG-20261208-053）：在 ≤预算的最后空白处折
+/// （词完整优先），无空白每预算硬折；全行 ≤预算时原样返回（零漂移）。
+/// 行尾 CR 保留进各段（归一由 [`prepare_smtp_payload`] 统一承担，不在此
+/// 重复——单一真相源）。
+fn fold_long_ascii_lines(body: &str) -> String {
+    if !body.split('\n').any(|l| l.len() > OUTBOUND_LINE_SAFE_MAX) {
+        return body.to_string();
+    }
+    let mut out: Vec<&str> = Vec::new();
+    for line in body.split('\n') {
+        let mut rest = line;
+        while rest.len() > OUTBOUND_LINE_SAFE_MAX {
+            let seg = &rest[..OUTBOUND_LINE_SAFE_MAX];
+            let fold_at = seg.rfind(' ').map_or(OUTBOUND_LINE_SAFE_MAX, |p| p + 1);
+            out.push(rest[..fold_at].trim_end());
+            rest = &rest[fold_at..];
+        }
+        out.push(rest);
+    }
+    out.join("\n")
 }
 
 /// DATA 载荷装配（BUG-20261112-111③）：先裸 LF/CR 归一为 CRLF，再点填充。

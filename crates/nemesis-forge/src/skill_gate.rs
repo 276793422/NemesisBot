@@ -185,7 +185,38 @@ async fn gate_one(
         };
         record.refine_rounds += 1;
         match refine_once(caller, &current, &failures, budget_tokens).await {
-            Ok(fixed) => current = fixed,
+            Ok(fixed) => {
+                // BUG-20261205-045：修正稿 tests 段机械对账——防 reward
+                // hacking（LLM 为过测试而改测试）。重跑闸用的是**原 spec**，
+                // 修正稿若顺手弱化/篡改/删掉 tests 段，过闸落盘的就是弱断
+                // 言版本，回归网被静默永久弱化。语义一致（TestCase 全字段
+                // 相等）才采纳；否则诚实弃稿。
+                match parse_skill_tests(&fixed) {
+                    Ok(Some(new_spec)) if new_spec == spec => current = fixed,
+                    Ok(Some(_)) => {
+                        record.verdict = GateVerdict::FailedAfterRefine;
+                        record.last_failures.insert(
+                            0,
+                            "refine 篡改 tests 段（用例与原稿不一致），拒绝修正稿".into(),
+                        );
+                        return record;
+                    }
+                    Ok(None) => {
+                        record.verdict = GateVerdict::FailedAfterRefine;
+                        record
+                            .last_failures
+                            .insert(0, "refine 丢失 tests 段，拒绝修正稿".into());
+                        return record;
+                    }
+                    Err(e) => {
+                        record.verdict = GateVerdict::FailedAfterRefine;
+                        record
+                            .last_failures
+                            .insert(0, format!("refine 修正稿 tests 段非法：{e}"));
+                        return record;
+                    }
+                }
+            }
             Err(e) => {
                 record.verdict = GateVerdict::FailedAfterRefine;
                 record

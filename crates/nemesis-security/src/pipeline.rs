@@ -709,8 +709,11 @@ impl SecurityPlugin {
     // ------------------------------------------------------------------
 
     /// #41 漂移信号写入（agent loop 每批次喂实时值 / turn 开始清零）。
-    /// 有界：超过 [`SESSION_DRIFT_CAP`] 会话逐任意键（漂移是 turn 内
-    /// 短命信号，任意逐出不损语义——同会话下一批次会重写）。
+    /// 有界：写入前满员则先逐任意旧键腾位（漂移是 turn 内短命信号，
+    /// 任意逐出不损语义——同会话下一批次会重写）。绝不逐出本次写入的
+    /// 键：刚写入的漂移必须写入即可读（消费点同批次读
+    /// `session_drift_of`，丢失即漏判；契约见
+    /// `tests::plugin_session_drift_cap_evicts`——"新键必在"）。
     #[cfg(feature = "compliance")]
     pub fn set_session_drift(&self, session_key: &str, max_streak: u32) {
         let mut map = self.session_drift.write();
@@ -718,12 +721,16 @@ impl SecurityPlugin {
             map.remove(session_key);
             return;
         }
-        map.insert(session_key.to_string(), max_streak);
-        while map.len() > SESSION_DRIFT_CAP {
-            if let Some(k) = map.keys().next().cloned() {
-                map.remove(&k);
+        if !map.contains_key(session_key) {
+            while map.len() >= SESSION_DRIFT_CAP {
+                if let Some(k) = map.keys().next().cloned() {
+                    map.remove(&k);
+                } else {
+                    break;
+                }
             }
         }
+        map.insert(session_key.to_string(), max_streak);
     }
 
     /// #41 漂移信号读取（无记录 = 0 = 无漂移）。

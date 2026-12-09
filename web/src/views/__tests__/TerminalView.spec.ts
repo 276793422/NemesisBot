@@ -256,3 +256,83 @@ describe('TerminalView 终端启用开关', () => {
     w.unmount()
   })
 })
+
+// -----------------------------------------------------------------------
+// S26 认证窗口键入闸（BUG-20261207-022）：auth_ok 前键盘输入直发会被服务
+// 端按认证失败计数（ws_auth.rs 对 pre-auth Binary 同计，3 帧断连）——
+// 键入入队、auth_ok 后按序回放（useWebSocket flushQueue 同款语义）；手动
+// 断开清队（终结语义，积压不得经重连复活）。xterm mock 的 onData 是
+// vi.fn()：取注册回调直喂模拟打字。
+// -----------------------------------------------------------------------
+
+function typeKeys(data: string) {
+  const cb = termInstances[0].onData.mock.calls[0][0] as (d: string) => void
+  cb(data)
+}
+
+describe('TerminalView 认证窗口键入闸（BUG-20261207-022）', () => {
+  it('auth_ok 前打字零字节出线（入队）；auth_ok 后按序回放积压再补 resize', async () => {
+    const w = mountView()
+    await flushPromises()
+    const ws = FakeWebSocket.instances[0]
+    ws.readyState = 1
+    ws.onopen?.()
+    expect(ws.sent.map((m) => JSON.parse(m as string).type)).toEqual(['auth'])
+
+    // 认证窗口内打字：不入线（直发 = 服务端认证失败计数）
+    typeKeys('l')
+    typeKeys('s')
+    expect(ws.sent).toHaveLength(1)
+
+    ws.onmessage?.({ data: JSON.stringify({ type: 'auth_ok' }) })
+    await flushPromises()
+    // 回放：积压按序出线，resize 补发垫后
+    const rest = ws.sent.slice(1)
+    expect(rest).toHaveLength(3)
+    expect(new TextDecoder().decode(rest[0] as Uint8Array)).toBe('l')
+    expect(new TextDecoder().decode(rest[1] as Uint8Array)).toBe('s')
+    expect(JSON.parse(rest[2] as string).type).toBe('resize')
+    w.unmount()
+  })
+
+  it('auth_ok 后打字直发（不排队）', async () => {
+    const w = mountView()
+    await flushPromises()
+    const ws = FakeWebSocket.instances[0]
+    ws.readyState = 1
+    ws.onopen?.()
+    ws.onmessage?.({ data: JSON.stringify({ type: 'auth_ok' }) })
+    await flushPromises()
+    const base = ws.sent.length // auth + resize
+    typeKeys('echo hi')
+    expect(ws.sent).toHaveLength(base + 1)
+    expect(new TextDecoder().decode(ws.sent[base] as Uint8Array)).toBe('echo hi')
+    w.unmount()
+  })
+
+  it('手动断开清队：积压键入不经重连复活（开关关闭走 disconnect）', async () => {
+    const w = mountView()
+    await flushPromises()
+    const ws = FakeWebSocket.instances[0]
+    ws.readyState = 1
+    ws.onopen?.()
+    typeKeys('stale')
+    expect(ws.sent).toHaveLength(1) // 入队未出线
+
+    // 开关关闭 → disconnect() 清队；再打开 → 新连接 auth_ok 不回放旧积压
+    const cb = w.find('.terminal-switch input')
+    await cb.setValue(false)
+    await flushPromises()
+    await cb.setValue(true)
+    await flushPromises()
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    const ws2 = FakeWebSocket.instances[1]
+    ws2.readyState = 1
+    ws2.onopen?.()
+    ws2.onmessage?.({ data: JSON.stringify({ type: 'auth_ok' }) })
+    await flushPromises()
+    const types = ws2.sent.map((m) => (typeof m === 'string' ? JSON.parse(m as string).type : 'binary'))
+    expect(types).toEqual(['auth', 'resize']) // 无 'stale' 字节复活
+    w.unmount()
+  })
+})

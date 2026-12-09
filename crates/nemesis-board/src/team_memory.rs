@@ -86,6 +86,10 @@ fn format_experience_line(e: &TeamMemoryEntry) -> String {
         String::new()
     } else if source.is_empty() {
         author
+    } else if author.is_empty() {
+        // 仅来源：合尾闭括号（BUG-20261205-012——旧直落 `（{source}` 缺闭
+        // 括号，渲染客观畸形）。
+        format!("（{source}）")
     } else {
         format!("（{source}{author}")
     };

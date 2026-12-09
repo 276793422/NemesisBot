@@ -1357,3 +1357,33 @@ fn test_descendant_read_failure_annotated_tree_not_silently_truncated() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn test_write_jsonl_issues_ordered_numerically_not_lexicographic() {
+    // BUG-20261205-011 回归锁：audit jsonl 的 issue 排序此前按字典序
+    //（"NB-10" < "NB-2"），与 crate 数值序单一真相源
+    //（models::issue_number_sort_key，BUG-20261116-042）相悖。
+    let dir = temp_dir("jsonl-order");
+    let path = dir.join("comments.jsonl");
+    let rows: Vec<(String, i64)> = (1..=12).map(|n| (format!("NB-{n}"), n)).collect();
+    write_jsonl(
+        &path,
+        &rows,
+        |(n, v)| serde_json::json!({ "issue": n, "v": v }),
+    )
+    .expect("write_jsonl");
+    let body = std::fs::read_to_string(&path).unwrap();
+    let seq: Vec<usize> = body
+        .lines()
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            v["v"].as_u64().unwrap() as usize
+        })
+        .collect();
+    let expected: Vec<usize> = (1..=12).collect();
+    assert_eq!(
+        seq, expected,
+        "NB-2 必须排在 NB-10 前（数值序，非字典序）: {seq:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

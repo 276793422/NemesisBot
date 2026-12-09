@@ -684,12 +684,30 @@ pub struct DeviceCodeResponse {
 // ---------------------------------------------------------------------------
 
 /// Device token poll response.
-#[derive(Debug, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct DeviceTokenResponse {
     #[serde(rename = "authorization_code")]
     authorization_code: String,
     #[serde(rename = "code_verifier")]
     code_verifier: String,
+}
+
+// BUG-20261207-010:authorization_code/code_verifier 是凭据材料,
+// Debug 手写脱敏(SEC-002 纪律)。
+impl std::fmt::Debug for DeviceTokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |s: &str| {
+            if s.is_empty() {
+                "<empty>"
+            } else {
+                "<redacted>"
+            }
+        };
+        f.debug_struct("DeviceTokenResponse")
+            .field("authorization_code", &redact(&self.authorization_code))
+            .field("code_verifier", &redact(&self.code_verifier))
+            .finish()
+    }
 }
 
 /// Parsed device code response with flexible interval parsing.

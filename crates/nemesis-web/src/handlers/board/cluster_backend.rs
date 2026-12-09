@@ -110,9 +110,15 @@ pub(super) fn push_dispatch_baseline(
         "nmb-baseline-{}",
         nemesis_cluster::transfer::sanitize_transfer_id(task_id)
     ));
-    let export = nemesis_board::git_repo::export_head_tree(&root, &staging);
+    // BUG-20261207-001：导出+失败臂清理守卫 offload——git2 同步导出（内
+    // 含 remove_dir_all_retry）与韧性删除睡眠退避不堵 async dispatch worker。
+    let export = nemesis_utils::blocking::run_off_worker(|| {
+        nemesis_board::git_repo::export_head_tree(&root, &staging)
+    });
     if let Err(e) = export {
-        nemesis_utils::fsutil::remove_dir_all_resilient(&staging);
+        nemesis_utils::blocking::run_off_worker(|| {
+            nemesis_utils::fsutil::remove_dir_all_resilient(&staging)
+        });
         return Err(format!("基线导出失败: {e}"));
     }
     tracing::info!(
@@ -135,7 +141,10 @@ pub(super) fn push_dispatch_baseline(
             .await
         })
     });
-    nemesis_utils::fsutil::remove_dir_all_resilient(&staging);
+    // BUG-20261207-001：staging 清理守卫 offload（韧性删除睡眠退避）。
+    nemesis_utils::blocking::run_off_worker(|| {
+        nemesis_utils::fsutil::remove_dir_all_resilient(&staging)
+    });
     match pushed {
         // 空仓库/空树 = NothingToSend：worker 收 `_baseline_commit` 后按空
         // 基线开跑（goal 空集宽容），基线行照记（管线归属不变）。

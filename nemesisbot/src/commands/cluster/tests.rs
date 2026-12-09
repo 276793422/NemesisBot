@@ -2086,8 +2086,8 @@ async fn test_run_token_set_value_and_generate() {
     .unwrap();
     let cfg = read_cluster_cfg(&th.home);
     assert_ne!(cfg["token"].as_str().unwrap(), "0123456789abcdef");
-    // 什么都没给 → 提示后 Ok 提前返回（不 bail）
-    run(
+    // 什么都没给 → 拒绝且退码非零（BUG-20261205-059：自称 Error 却 Ok 假成功）
+    let missing_err = run(
         ClusterAction::Token {
             action: TokenAction::Set {
                 token: None,
@@ -2097,8 +2097,14 @@ async fn test_run_token_set_value_and_generate() {
         },
         false,
     )
-    .await
-    .unwrap();
+    .await;
+    assert!(
+        missing_err.is_err()
+            && missing_err
+                .unwrap_err()
+                .to_string()
+                .contains("provide a token value")
+    );
 }
 
 #[tokio::test]

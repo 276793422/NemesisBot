@@ -405,6 +405,25 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                             .collect()
                     })
                     .unwrap_or_default();
+                // 静态声明职能/档位（BUG-20261207-032：PeerConfig schema
+                // 明言 [peers.X] 手工声明远端职能/档位走这两个键；此前装载
+                // 器不读 = 声明面存在消费面缺失）。形态同 tags：trim + 滤空；
+                // 非法 slug 由 matcher 精确匹配天然不命中（不另设校验闸）。
+                let professions: Vec<String> = val
+                    .get("professions")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let tier = val
+                    .get("tier")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 if addr.is_empty() {
                     continue;
                 }
@@ -435,7 +454,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     "[Gateway] Loading static peer: {} ({}) addr={} rpc_port={}",
                     name, peer_id, addr, rpc_port
                 );
-                cluster.handle_discovered_node(
+                cluster.handle_discovered_node_ex(
                     &peer_id,
                     name,
                     addresses,
@@ -445,6 +464,15 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     tags,
                     vec![],
                     "unknown",
+                    professions,
+                    tier,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "",
                 );
                 // Mark as static/configured so flaky UDP discovery
                 // (e.g. multi-node on one device) can't take it
@@ -896,15 +924,15 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                             }
                             // 只动 mtime 早于 TTL 的目录；常态空目录一次
                             // read_dir，开销可忽略。
-                            sink_ref.sweep_stale_staging(TRANSFER_STALE_TTL);
-                            // 已落地未消费任务目录同闸（横扫四轮）：消费方
-                            // 全事件驱动，取消/重置/A 端崩溃路径的落地残留
-                            // 此前无删除路径。
-                            sink_ref.sweep_stale_landed(TRANSFER_STALE_TTL);
-                            // 幂等重放回执同闸（横扫六轮）：回执唯一用途
-                            // = end 重试短窗幂等重放，重试窗（dispatch_
-                            // timeout / RPC ACK）远小于 TTL。
-                            sink_ref.sweep_stale_done_receipts(TRANSFER_STALE_TTL);
+                            // BUG-20261207-001：三清扫段 spawn_blocking
+                            // offload——韧性删除睡眠退避不堵 worker。
+                            let sink_for_sweep = std::sync::Arc::clone(&sink_ref);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                sink_for_sweep.sweep_stale_staging(TRANSFER_STALE_TTL);
+                                sink_for_sweep.sweep_stale_landed(TRANSFER_STALE_TTL);
+                                sink_for_sweep.sweep_stale_done_receipts(TRANSFER_STALE_TTL);
+                            })
+                            .await;
                         }
                     });
                 }

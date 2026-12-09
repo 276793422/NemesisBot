@@ -1561,7 +1561,8 @@ impl AgentLoop {
     /// BUG-20261126-100 诚实注记：生产零调用者（全仓仅测试触达）——
     /// MessageTool 的 send 回调自 INIT 起零生产接线，本标记从不被置位，
     /// [`Self::has_sent_in_round`] / finish_message 的 already_sent 检查
-    /// 因此恒假（假死机制，非活去重）。接线是否补齐属用户拍板项。
+    /// 因此恒假（假死机制，非活去重）。设计保留：不接线（Go 镜像前瞻
+    /// 占位，BUG-20261126-100 裁决 b），机制留待真实需求再评估。
     pub fn mark_sent_in_round(&self, session_key: &str) {
         self.sent_in_round.mark_sent(session_key);
     }

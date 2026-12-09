@@ -720,8 +720,10 @@ fn log_line(path: &Path, line: &str) {
 /// 版——原注释「fsutil 在 nemesis-cluster 内部 pub(crate) 不跨 crate」已
 /// 过时，fsutil 已提升 nemesis-utils pub mod 全仓共享，本 crate 早已依赖）。
 /// 残留只影响整洁度（下次构建覆盖同名文件），warn 不阻塞。
-fn remove_dir_resilient(dir: &Path) {
-    if !nemesis_utils::fsutil::remove_dir_all_resilient(dir) {
+/// BUG-20261207-001：async 版——唯一调用方在后台任务 async 上下文，
+/// 睡眠退避不堵 worker。
+async fn remove_dir_resilient(dir: &Path) {
+    if !nemesis_utils::fsutil::remove_dir_all_resilient_async(dir).await {
         tracing::warn!(
             "[vm-bridge] staging 残留未清（不影响下次构建）: {}",
             dir.display()
@@ -1680,7 +1682,7 @@ async fn run_image_build(
 ) {
     let log_path = image_build_log_path(&workspace);
     let _ = std::fs::create_dir_all(log_path.parent().unwrap_or_else(|| Path::new(".")));
-    let _ = nemesis_utils::fsutil::remove_file_resilient(&log_path); // 截断重写
+    let _ = nemesis_utils::fsutil::remove_file_resilient_async(&log_path).await; // 截断重写（BUG-20261207-001）
     let route_note = if program == "wsl.exe" {
         "经 WSL"
     } else {
@@ -1800,7 +1802,7 @@ async fn run_image_build(
             &format!("换装失败：{e}；staging 与现有镜像均保持原位（数据无损），任务结束"),
         );
     } else {
-        remove_dir_resilient(&staging);
+        remove_dir_resilient(&staging).await;
         log_line(&log_path, &format!("{IMAGE_BUILD_DONE_LINE}；任务结束"));
     }
     IMAGE_JOB.lock().expect("image job lock").take();
@@ -1812,7 +1814,7 @@ async fn run_image_build(
 async fn run_qemu_install(workspace: PathBuf) {
     let log_path = bootstrap_log_path(&workspace);
     let _ = std::fs::create_dir_all(log_path.parent().unwrap_or_else(|| Path::new(".")));
-    let _ = nemesis_utils::fsutil::remove_file_resilient(&log_path); // 截断重写
+    let _ = nemesis_utils::fsutil::remove_file_resilient_async(&log_path).await; // 截断重写（BUG-20261207-001）
     log_line(&log_path, &format!("[{}] QEMU 安装启动", now_ms()));
 
     let result = do_qemu_install(&workspace, &log_path).await;
@@ -1867,6 +1869,38 @@ async fn do_qemu_install(
     Ok(report)
 }
 
+/// BUG-20261206-074 换装残留闸（纯决策）：
+/// - 未引用 → 放行（覆盖自愈：rebase 未开始即中断/部分写入的残留）。
+/// - 引用且字节一致 → 放行（同一 staging 产物重跑 = 覆盖等价 no-op，GC
+///   warn 指引的恢复路线在此路径下成立）。
+/// - 引用但字节不一致 → 拒绝：已 safe-rebase 的 overlay 差集补偿基于中断
+///   时的 base.new 内容，换 staging 覆盖后旧 backing 路径指向新内容
+///   （rebase 无 diff 可补）= 补偿失效且静默——「任何一步失败指针都有
+///   落点」只是可启动性，内容一致性在覆盖场景下无人守护。
+pub(crate) fn gate_stale_base_new(referenced: bool, content_identical: bool) -> Result<(), String> {
+    if !referenced || content_identical {
+        return Ok(());
+    }
+    Err("检测到换装中断残留 base.new.qcow2 且仍有 overlay 指针引用，而 staging 产物与在场 base.new 字节不一致——覆盖将使已 safe-rebase 的 overlay 静默错配。出路：① staging 就是中断那次构建的产物（未重建）→ 手动把 staging/base.qcow2 拷为 images/base.new.qcow2 恢复一致后重跑换装；② staging 已重建为不同内容 → 已 rebase 的 overlay 无法与新 base 安全收敛，停机后删除/重建这些 overlay（或清空 images+overlays 整体重装）再换装".to_string())
+}
+
+/// staging/base.qcow2 与在场 base.new.qcow2 字节一致性：尺寸先行（不等 =
+/// 必不同，免 GB 级哈希），相等再比 SHA-256（复用 install::sha256_hex_file
+/// 流式，不整载）。任一步 IO/哈希失败 = 视为不一致 → 拒绝方向（宁可误拦
+/// 不误放）。
+pub(crate) fn base_content_identical(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    match (install::sha256_hex_file(a), install::sha256_hex_file(b)) {
+        (Ok(h1), Ok(h2)) => h1 == h2,
+        _ => false,
+    }
+}
+
 /// staging 产物 → 正式位 + 存量 overlay 安全 rebase（数据完好次序：
 /// ① 新 base 落临时名 `base.new.qcow2` → ② 每个存量 overlay `qemu-img
 /// rebase -b base.new`（safe 模式：旧 backing 经原路径读旧内容、差集
@@ -1881,6 +1915,21 @@ async fn promote_staging(workspace: &Path, staging: &Path, log_path: &Path) -> R
         return Err("staging 缺 base.qcow2（构建产物不完整）".to_string());
     }
     let new_base = images.join("base.new.qcow2");
+    // BUG-20261206-074 换装残留闸（细节见 gate_stale_base_new）：base.new
+    // 在场且仍有 overlay 指针引用时，staging 与 base.new 字节一致才可覆盖。
+    // GB 级哈希只在「引用在」时付（健康路径 base.new 不存在，零开销）。
+    if new_base.exists() {
+        let referenced =
+            super::vm_runtime::any_overlay_backing_targets(workspace, new_base.file_name());
+        if referenced {
+            let s = new_base_src.clone();
+            let b = new_base.clone();
+            let identical = tokio::task::spawn_blocking(move || base_content_identical(&s, &b))
+                .await
+                .unwrap_or(false);
+            gate_stale_base_new(referenced, identical)?;
+        }
+    }
     // GB 级镜像同步拷贝 → spawn_blocking（不占 async executor 线程）。
     let cp_src = new_base_src.clone();
     let cp_dst = new_base.clone();

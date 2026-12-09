@@ -15,6 +15,30 @@ use tracing::{debug, warn};
 use nemesis_types::channel::OutboundMessage;
 use nemesis_types::error::{NemesisError, Result};
 
+/// 通道 API JSON 成功响应体的统一读入帽（BUG-20261207-040）。机制在
+/// `nemesis_utils::http_cap::read_json_capped`（单一真相源），帽值按
+/// 子系统拍板惯例定义在本子系统：IM API 响应/token 回执合法载荷均为
+/// KB~百 KB 级，4MB = 两个数量级余量（与 056 通道 text 帽同值域），
+/// 超帽即端点失控/恶意。
+///
+/// 帽值三层分化（BUG-20261207-042）：单操作端点（token/发消息/whoami）
+/// 用本值；批量拉取接收端点（signal-cli /v1/receive、whatsapp 桥批量）
+/// 用 [`BATCH_RECEIVE_BODY_CAP`]——未读积压是合法批量载荷，KB~百 KB
+/// 不足以覆盖长 gap 积压；matrix /sync 是状态快照传输（房间全量 state
+/// 段不受 timeline filter 约束），用 [`MATRIX_SYNC_BODY_CAP`]。
+pub const API_JSON_BODY_CAP: u64 = 4 * 1024 * 1024;
+
+/// 批量拉取接收端点的响应体帽（BUG-20261207-042）：轮询间隙积压的
+/// 未读消息按批量一次性交付，合法体量可达 MB 级（数千条积压）；16MB
+/// 覆盖极端积压且仍是失控端点的硬上界。
+pub const BATCH_RECEIVE_BODY_CAP: u64 = 16 * 1024 * 1024;
+
+/// matrix /sync 状态快照端点的响应体帽（BUG-20261207-042）：sync 响应
+/// 的 state/invite/to_device 段不受 timeline filter 约束，长时间离线后的
+/// fresh sync / 大 gap 增量合法可达几十 MB；64MB 覆盖大房间部署且仍是
+/// 失控 homeserver 的硬上界（读入中途断开，内存峰值 = 已到达前缀）。
+pub const MATRIX_SYNC_BODY_CAP: u64 = 64 * 1024 * 1024;
+
 /// Channel adapter trait for sending outbound messages.
 ///
 /// Each channel implementation must provide a name, lifecycle hooks (start/stop),
@@ -727,6 +751,13 @@ impl EventDedup {
             }
         }
         true
+    }
+
+    /// 键当前是否仍在窗口内（不改状态）。测试/诊断用（BUG-20261209-010：
+    /// dead_targets 有界化回归断言走此探针）。
+    #[allow(dead_code)]
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.state.lock().seen.contains(key)
     }
 }
 

@@ -103,21 +103,16 @@ impl ExperienceStore {
                 // Extract date from filename (YYYYMMDD.jsonl)
                 let date_part = name_str.trim_end_matches(".jsonl");
                 if date_part < cutoff_str.as_str() {
-                    // BUG-20261118-145：单文件删除失败不中断整个 sweep。
-                    // Windows AV/索引器瞬时句柄是常态不是异常（仓库纪律；
-                    // 同族对照组 reflector::cleanup_reports /
-                    // check_suggestion_adoption / cleanup_prompt_suggestions
-                    // 均为逐文件容错）。旧代码 `?` 硬上浮 = 本轮余下文件
-                    // 全部漏删，且下方平文件 trim 被整体跳过、caller
-                    // （run_cleanup_cycle 的 `if let Ok(..)`）静默吞
-                    // Err——清理永久失效零可观测。
-                    match tokio::fs::remove_file(file_entry.path()).await {
-                        Ok(()) => removed += 1,
-                        Err(e) => tracing::warn!(
-                            error = %e,
-                            path = %file_entry.path().display(),
-                            "[ExperienceStore] cleanup remove failed, skipping file"
-                        ),
+                    // BUG-20261118-145：单文件删除失败不中断整个 sweep
+                    //（Windows AV/索引器瞬时句柄是常态不是异常）。旧代码
+                    // `?` 硬上浮 = 本轮余下文件全部漏删，平文件 trim 被
+                    // 整体跳过，caller 静默吞 Err——清理永久失效零可观测。
+                    // BUG-20261205-071：裸单发删除换 fsutil 韧性包装
+                    //（BUG-20261201-128 同族收敛——128 横扫锚 std::fs
+                    // 形态漏掉本 tokio::fs 位点）；失败 WARN 由包装
+                    // 内部落，逐文件跳过语义不变。
+                    if nemesis_utils::fsutil::remove_file_resilient_async(file_entry.path()).await {
+                        removed += 1;
                     }
                 }
             }
@@ -234,7 +229,8 @@ impl ExperienceStore {
         // cleanup 持旧快照 → clear 删文件 → cleanup 写回 = 已清空内容复活。
         let _w = EXPERIENCES_FLAT_WRITE_LOCK.lock().await;
         if file_path.exists() {
-            tokio::fs::remove_file(&file_path).await?;
+            // BUG-20261208-060：瞬时句柄单发删除假失败，走 fsutil 重试内核。
+            nemesis_utils::fsutil::remove_file_retry_async(&file_path).await?;
         }
         Ok(())
     }

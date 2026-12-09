@@ -17,9 +17,12 @@ pub struct LoggingConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum LlmDetailLevel {
+    // 出厂缺省 = 精简档（BUG-20261209-027，与 default_detail_level 同源同值；
+    // 本 derive 缺省当前无消费方，防未来 `LlmDetailLevel::default()` 调用
+    // 点绕开精简档裁拍）。
     #[default]
-    Full,
     Truncated,
+    Full,
 }
 
 impl LlmDetailLevel {
@@ -89,7 +92,8 @@ pub struct LlmLogConfig {
     pub save_raw: bool,
 }
 
-// 手写 Default（不 derive）：`detail_level` 的 serde 缺省是 Full，
+// 手写 Default（不 derive）：`detail_level` 的 serde 缺省是 Truncated
+// （出厂精简档裁拍，BUG-20261209-027），
 // derive 给空串（同 FsWatcherConfig/AgentsConfig 的坑——当前两 struct 均
 // Option 包裹、反序列化路径暂不可达 derive，防御性收敛防未来加
 // `#[serde(default)]` 时复发，BUG-20261107-014 同批）。

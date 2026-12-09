@@ -134,15 +134,6 @@ pub async fn handle_upload_image(
                 .map(|h| nemesis_path::resolve_uploads_dir_in_home(&h))
         })
         .unwrap_or_else(|| nemesis_path::resolve_uploads_dir_in_workspace(&workspace));
-    if let Err(e) = std::fs::create_dir_all(&uploads_dir) {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": "upload_dir_create_failed",
-                "message": format!("创建 uploads 目录失败: {}", e),
-            })),
-        ));
-    }
     // id：web_{millis}_{seq:04x}.{ext}（二次回归 SUS-2：同一毫秒
     // 并发上传只靠 millis 会碰撞互覆，补进程内原子序号；前端只持 id 不解析
     // 格式，resolve_media_ref 裸文件名校验兼容）。
@@ -154,27 +145,55 @@ pub async fn handle_upload_image(
         seq & 0xffff,
         ext
     );
-    let dest = uploads_dir.join(&id);
-    if let Err(e) = std::fs::write(&dest, &body) {
-        return Err((
+    // BUG-20261208-056：25MB 图片落盘（mkdir+write）是同步盘 IO（AV 扫描
+    // /慢盘放大卡顿），移出 async worker 线程——同文件清扫臂同纪律先例。
+    let body_len = body.len();
+    let dest = tokio::task::spawn_blocking({
+        let id = id.clone();
+        move || -> Result<std::path::PathBuf, (StatusCode, Json<serde_json::Value>)> {
+            if let Err(e) = std::fs::create_dir_all(&uploads_dir) {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": "upload_dir_create_failed",
+                        "message": format!("创建 uploads 目录失败: {}", e),
+                    })),
+                ));
+            }
+            let dest = uploads_dir.join(&id);
+            if let Err(e) = std::fs::write(&dest, &body) {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": "write_failed",
+                        "message": format!("写入上传文件失败: {}", e),
+                    })),
+                ));
+            }
+            Ok(dest)
+        }
+    })
+    .await
+    .map_err(|_| {
+        (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
-                "error": "write_failed",
-                "message": format!("写入上传文件失败: {}", e),
+                "error": "upload_task_failed",
+                "message": "上传写盘任务失败",
             })),
-        ));
-    }
+        )
+    })??;
 
     tracing::info!(
         file = %dest.display(),
-        size = body.len(),
+        size = body_len,
         "[Upload] image stored"
     );
 
     Ok(Json(serde_json::json!({
         "id": id,
         "path": dest.to_string_lossy(),
-        "size": body.len(),
+        "size": body_len,
     })))
 }
 

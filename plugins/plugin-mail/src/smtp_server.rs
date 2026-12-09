@@ -111,8 +111,20 @@ pub async fn run(
     }
 }
 
+/// TLS 握手上限（握手必须迅速完成——idle 超时只管读等待，管不到握手；
+/// 不包超时则 ClientHello 悬挂的会话永生）。SMTP STARTTLS 与 POP3S 共用。
+pub(crate) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 单次写上限（对端不读时 write_all 随发送缓冲填满而悬挂——idle 窗与
+/// 30s 取小；悬挂会话由此收口）。
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 单事务 RCPT 收件人上限（RFC 5321 §4.5.3.1.8 最小 100——主流服务器
+/// 100-1000；防「一封 DATA 写 N 份」的灌库面）。
+pub(crate) const MAX_RCPTS_PER_TRANSACTION: usize = 100;
+
 /// 会话 IO 形态（STARTTLS 中途升级——命令循环跨形态续跑，RFC 3207）。
-enum Conn {
+enum ConnKind {
     Plain(
         BufReader<tokio::net::tcp::OwnedReadHalf>,
         tokio::net::tcp::OwnedWriteHalf,
@@ -123,35 +135,136 @@ enum Conn {
     ),
 }
 
+/// 会话连接（IO 形态 + idle 预算 + 写死旗标）。
+struct Conn {
+    kind: ConnKind,
+    idle: Option<Duration>,
+    /// 写超时/写失败置位——会话循环检测后终止（写不进即死信，不再续跑）。
+    dead: bool,
+}
+
+/// 有界行读取结果（BUG-20261205-024：read_line 无界缓冲到限长判定之后，
+/// 单行 N GB 拒绝面失效——改 fill_buf 分块扫描，先限长后缓冲）。
+pub(crate) enum LineRead {
+    /// 完整一行（已剥 CR/LF，UTF-8 有效）。
+    Line(String),
+    /// 超过 max_bytes（连接预期关闭或（DATA 态）按超限处理）。
+    OverLong,
+    /// 非 UTF-8 字节（存储面 String 型，无法收载）。
+    BadEncoding,
+    /// 对端断开 / IO 错误 / idle 超时。
+    Dead,
+}
+
 impl Conn {
-    /// 读一行（CRLF 终止；None = 流结束/IO 错误/超限/idle 超时）。限长 2KB。
-    async fn read_line(&mut self, idle: Option<Duration>) -> Option<String> {
-        match self {
-            Conn::Plain(r, _) => read_line_generic(r, idle).await,
-            Conn::Tls(r, _) => read_line_generic(r, idle).await,
+    fn new(kind: ConnKind, idle: Option<Duration>) -> Self {
+        Self {
+            kind,
+            idle,
+            dead: false,
         }
     }
 
-    /// 单行应答（写失败 = 会话断开，静默——对端感知即可，accept 循环不炸）。
+    /// 读一行（命令形态：2048 限长；None = 流结束/IO 错误/超限/编码非法
+    /// ——命令面这些形态一律断开不回协议应答）。
+    async fn read_line(&mut self) -> Option<String> {
+        let res = match (&mut self.kind, self.idle) {
+            (ConnKind::Plain(r, _), idle) => read_line_bounded(r, 2048, idle).await,
+            (ConnKind::Tls(r, _), idle) => read_line_bounded(r, 2048, idle).await,
+        };
+        match res {
+            LineRead::Line(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// DATA 载荷行读（限长 = 消息预算——单行超 2KB 的合法邮件放行，
+    /// 超预算行 → OverLong）。
+    async fn read_data_line(&mut self, max_bytes: u64) -> LineRead {
+        let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        match (&mut self.kind, self.idle) {
+            (ConnKind::Plain(r, _), idle) => read_line_bounded(r, cap, idle).await,
+            (ConnKind::Tls(r, _), idle) => read_line_bounded(r, cap, idle).await,
+        }
+    }
+
+    /// 单行应答（写受 idle 窗（上限 30s）约束；失败或超时置 dead——写不进
+    /// 即死信，会话循环终止）。写失败静默（对端感知即可，accept 循环不炸）。
     async fn send(&mut self, line: &str) {
         let bytes = format!("{line}\r\n");
-        let _ = match self {
-            Conn::Plain(_, w) => w.write_all(bytes.as_bytes()).await,
-            Conn::Tls(_, w) => w.write_all(bytes.as_bytes()).await,
+        let budget = self.idle.map_or(WRITE_TIMEOUT, |d| d.min(WRITE_TIMEOUT));
+        let res = match &mut self.kind {
+            ConnKind::Plain(_, w) => {
+                tokio::time::timeout(budget, w.write_all(bytes.as_bytes())).await
+            }
+            ConnKind::Tls(_, w) => {
+                tokio::time::timeout(budget, w.write_all(bytes.as_bytes())).await
+            }
         };
+        if !matches!(res, Ok(Ok(()))) {
+            self.dead = true;
+        }
     }
 
     /// 还原裸 TCP（STARTTLS 升级前置——BufReader 缓冲丢弃是协议保证：RFC 3207
     /// 客户端必须等 220 后才发 TLS ClientHello，缓冲区无残留命令）。
     fn take_tcp(self) -> Option<TcpStream> {
-        match self {
-            Conn::Plain(r, w) => r.into_inner().reunite(w).ok(),
-            Conn::Tls(..) => None,
+        match self.kind {
+            ConnKind::Plain(r, w) => r.into_inner().reunite(w).ok(),
+            ConnKind::Tls(..) => None,
         }
     }
 }
 
-/// 单会话处理（命令循环；IO 错误/idle 超时/闸断开 = 会话结束，不炸 accept 循环）。
+/// 有界读一行（读到 \n 或 max_bytes 止；tokio read_line 全量缓冲无上限，
+/// 2048/8KB 判定在整行驻留内存之后——先限长后缓冲收口）。判定次序：
+/// 超限先行（超长行不再做 UTF-8 解码），EOF（无终止符残行）= Dead。
+pub(crate) async fn read_line_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+    idle: Option<Duration>,
+) -> LineRead {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut complete = false;
+    while !complete {
+        let chunk = if let Some(t) = idle {
+            match tokio::time::timeout(t, reader.fill_buf()).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(_)) | Err(_) => return LineRead::Dead,
+            }
+        } else {
+            match reader.fill_buf().await {
+                Ok(c) => c,
+                Err(_) => return LineRead::Dead,
+            }
+        };
+        if chunk.is_empty() {
+            return LineRead::Dead; // EOF：无终止符残行不投递
+        }
+        let take = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+                complete = true;
+                i
+            }
+            None => chunk.len(),
+        };
+        buf.extend_from_slice(&chunk[..take]);
+        // complete 时连 \n 本身一并消费（\n 不进 buf）。
+        reader.consume(take + usize::from(complete));
+        if buf.len() > max_bytes {
+            return LineRead::OverLong;
+        }
+    }
+    let Ok(mut s) = String::from_utf8(buf) else {
+        return LineRead::BadEncoding;
+    };
+    while s.ends_with('\n') || s.ends_with('\r') {
+        s.pop();
+    }
+    LineRead::Line(s)
+}
+
+/// 单会话处理（命令循环；IO 错误/idle 超时/闸断开/写死 = 会话结束，不炸 accept 循环）。
 async fn handle_session(
     stream: TcpStream,
     ctx: Arc<SmtpCtx>,
@@ -161,7 +274,7 @@ async fn handle_session(
 ) {
     let idle = crate::idle_or_max(settings.idle_timeout_secs);
     let (reader, writer) = stream.into_split();
-    let mut conn = Conn::Plain(BufReader::new(reader), writer);
+    let mut conn = Conn::new(ConnKind::Plain(BufReader::new(reader), writer), idle);
     conn.send("220 mailbot SMTP ready").await;
 
     let mut mail_from: Option<String> = None;
@@ -172,13 +285,20 @@ async fn handle_session(
     let mut in_tls = false;
 
     loop {
-        let Some(line) = conn.read_line(idle).await else {
-            return; // 对端断开 / IO 错误 / idle 超时
+        if conn.dead {
+            return; // 写超时/写失败——会话收口
+        }
+        let Some(line) = conn.read_line().await else {
+            return; // 对端断开 / IO 错误 / idle 超时 / 命令行超限或非 UTF-8
         };
         let cmd = line.trim_end();
         let upper = cmd.to_uppercase();
 
         if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+            // RFC 5321 §4.1.4：EHLO/HELO = 会话重置点——清信封（旧 MAIL/RCPT
+            // 不带入新会话语境）。
+            mail_from = None;
+            rcpts.clear();
             conn.send("250-mailbot Hello").await;
             // STARTTLS 广告（opportunistic）：配了证书且本会话尚未升级才广告。
             if acceptor.is_some() && !in_tls {
@@ -192,10 +312,12 @@ async fn handle_session(
                     // in_tls == false ⇒ conn 必为 Plain（类型不变量）——
                     // take_tcp 必有值，None 分支仅返回即可达。
                     let Some(tcp) = conn.take_tcp() else { return };
-                    match a.accept(tcp).await {
-                        Ok(tls) => {
+                    // BUG-20261205-030：握手不受 idle 管辖（idle 是读等待闸，
+                    // 握手是协议协商）——固定 30s 帽，ClientHello 悬挂会话收口。
+                    match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, a.accept(tcp)).await {
+                        Ok(Ok(tls)) => {
                             let (r, w) = tokio::io::split(tls);
-                            conn = Conn::Tls(BufReader::new(r), w);
+                            conn = Conn::new(ConnKind::Tls(BufReader::new(r), w), idle);
                             in_tls = true;
                             // RFC 3207 §4.2：TLS 层建立 = 会话状态全清——
                             // 明文阶段的 MAIL/RCPT 信封必须丢弃（防状态注入）。
@@ -207,13 +329,17 @@ async fn handle_session(
                                 "STARTTLS 握手完成（会话状态已重置）",
                             );
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             crate::log(
                                 crate::MAIL_LOG_INFO,
                                 "smtp",
                                 &format!("STARTTLS 握手失败: {e}"),
                             );
                             return; // 握手失败断开——TLS 层错误不回协议层
+                        }
+                        Err(_) => {
+                            crate::log(crate::MAIL_LOG_INFO, "smtp", "STARTTLS 握手超时（30s）");
+                            return;
                         }
                     }
                 }
@@ -226,13 +352,43 @@ async fn handle_session(
             rcpts.clear();
             conn.send("250 OK").await;
         } else if let Some(rest) = strip_ci(cmd, "RCPT TO:") {
+            // RFC 5321 §4.1.4：RCPT 必须在 MAIL 之后（无信封来源的收件人
+            // 指向无从谈起）。
+            if mail_from.is_none() {
+                conn.send("503 need MAIL first").await;
+                continue;
+            }
             let raw = extract_envelope_addr(Some(rest));
             match accept_rcpt(&raw, &ctx.store, &settings.local_domains) {
-                Ok(()) => {
-                    rcpts.push(raw);
-                    conn.send("250 OK").await;
+                Ok(canonical) => match rcpt_admission(&rcpts, &canonical) {
+                    RcptAdmission::Admit => {
+                        // 投递用注册表规范形（大小写不敏感命中——投递目录
+                        // 必须用注册原形，Linux 大小写敏感文件系统上按 RCPT
+                        // 拼写拼目录会开出错别库）。
+                        rcpts.push(canonical);
+                        conn.send("250 OK").await;
+                    }
+                    RcptAdmission::Duplicate => conn.send("250 OK").await,
+                    RcptAdmission::AtCap => {
+                        crate::log(
+                            crate::MAIL_LOG_INFO,
+                            "smtp",
+                            &format!("RCPT 数超上限（{MAX_RCPTS_PER_TRANSACTION}）→ 452"),
+                        );
+                        conn.send("452 too many recipients").await;
+                    }
+                },
+                Err(RcptError::Transient(reason)) => {
+                    // 本地错误（注册表读取失败等）= 临时类 451，不计入枚举闸
+                    // ——收件人地址没有做错任何事，计闸会惩罚无辜拼写。
+                    crate::log(
+                        crate::MAIL_LOG_ERROR,
+                        "smtp",
+                        &format!("RCPT 本地错误 {raw}: {reason}"),
+                    );
+                    conn.send(&format!("451 {reason}")).await;
                 }
-                Err(reason) => {
+                Err(RcptError::Permanent(reason)) => {
                     crate::log(
                         crate::MAIL_LOG_INFO,
                         "smtp",
@@ -282,7 +438,7 @@ async fn handle_session(
             // 会让对端会话挂死，测试读行错位假绿也源于此）。
             conn.send("354 Start mail input, end with <CRLF>.<CRLF>")
                 .await;
-            match read_data(&mut conn, settings.max_message_bytes, idle).await {
+            match read_data(&mut conn, settings.max_message_bytes).await {
                 Ok(data) => match deliver_all(&ctx, mail_from.as_deref(), &rcpts, &data) {
                     Ok(first_id) => {
                         msgs_delivered = msgs_delivered.saturating_add(1);
@@ -294,11 +450,38 @@ async fn handle_session(
                     }
                 },
                 Err(DataError::TooLarge) => {
-                    // 收满即断载荷读取已终止——552 明确语义。
+                    // BUG-20261205-025：552 后载荷仍在途——排干到终止行再续
+                    // 会话（直接回命令循环会把余下载荷当命令解析造成失步，
+                    // 直接断开会以 RST 吞掉对端还没读走的 552）。
+                    crate::log(
+                        crate::MAIL_LOG_INFO,
+                        "smtp",
+                        "载荷超限 → 552 + 排干在途载荷",
+                    );
                     conn.send("552 message exceeds maximum size").await;
+                    if !drain_data(&mut conn, settings.max_message_bytes).await {
+                        return;
+                    }
+                }
+                Err(DataError::BadEncoding) => {
+                    // 非 UTF-8 载荷 = 存储面无法收载，诚实拒收（不静默断连）。
+                    crate::log(
+                        crate::MAIL_LOG_INFO,
+                        "smtp",
+                        "载荷含非 UTF-8 字节 → 550 + 排干",
+                    );
+                    conn.send("550 message not accepted: payload must be UTF-8 text")
+                        .await;
+                    if !drain_data(&mut conn, settings.max_message_bytes).await {
+                        return;
+                    }
                 }
                 Err(DataError::Io) => return,
             }
+            // RFC 5321 §4.1.4：事务收尾即清信封（成败一致——不清则裸 DATA
+            // 重放上一封投递）。
+            mail_from = None;
+            rcpts.clear();
         } else if upper == "RSET" {
             mail_from = None;
             rcpts.clear();
@@ -317,63 +500,62 @@ async fn handle_session(
     }
 }
 
-/// 读一行通用体（BufReader 泛型——Plain/Tls 两形态同源）。
-async fn read_line_generic<R: tokio::io::AsyncRead + Unpin>(
-    reader: &mut BufReader<R>,
-    idle: Option<Duration>,
-) -> Option<String> {
-    let mut line = String::new();
-    // read_line 读到 \n 为止；CRLF 会话中 \r 由下方 trim。None 形态区分：
-    // Ok(0) = 流结束 → None；Err = IO 错误（含 idle 超时）→ None；超限 → None。
-    let res = if let Some(t) = idle {
-        tokio::time::timeout(t, reader.read_line(&mut line))
-            .await
-            .unwrap_or(Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "idle timeout",
-            )))
-    } else {
-        reader.read_line(&mut line).await
-    };
-    match res {
-        Ok(0) => return None,
-        Ok(_) if line.len() > 2048 => return None,
-        Ok(_) => {}
-        Err(_) => return None,
-    }
-    let mut s = line;
-    while s.ends_with('\n') || s.ends_with('\r') {
-        s.pop();
-    }
-    Some(s)
-}
-
 enum DataError {
     TooLarge,
+    /// 载荷含非 UTF-8 字节（存储面 String 型，无法收载——诚实拒收而非静默断连）。
+    BadEncoding,
     Io,
 }
 
-/// 读 DATA 载荷（`.` 单独行终止 + 反点填充还原；idle 超时与会话命令闸同源
-/// ——载荷中途挂起不放行）。
-async fn read_data(
-    conn: &mut Conn,
-    max_bytes: u64,
-    idle: Option<Duration>,
-) -> Result<String, DataError> {
+/// 读 DATA 载荷（`.` 单独行终止 + 反点填充还原；行读取与命令闸同源有界
+/// 原语但行限长 = 消息预算——单行超 2KB 的合法邮件（minified HTML / data
+/// URI / 未折行 base64）放行，超预算行 → 552）。
+async fn read_data(conn: &mut Conn, max_bytes: u64) -> Result<String, DataError> {
     let mut out = String::new();
     loop {
-        let Some(line) = conn.read_line(idle).await else {
-            return Err(DataError::Io);
-        };
-        if line == "." {
-            return Ok(out);
+        match conn.read_data_line(max_bytes).await {
+            LineRead::Line(line) => {
+                if line == "." {
+                    return Ok(out);
+                }
+                // 反点填充：行首 '.' 剥一个点（"..x" → ".x"；"." 已作终止符处理）。
+                let unstuffed = line.strip_prefix('.').unwrap_or(&line);
+                out.push_str(unstuffed);
+                out.push_str("\r\n");
+                if out.len() as u64 > max_bytes {
+                    return Err(DataError::TooLarge);
+                }
+            }
+            LineRead::OverLong => return Err(DataError::TooLarge),
+            LineRead::BadEncoding => return Err(DataError::BadEncoding),
+            LineRead::Dead => return Err(DataError::Io),
         }
-        // 反点填充：行首 '.' 剥一个点（"..x" → ".x"；"." 已作终止符处理）。
-        let unstuffed = line.strip_prefix('.').unwrap_or(&line);
-        out.push_str(unstuffed);
-        out.push_str("\r\n");
-        if out.len() as u64 > max_bytes {
-            return Err(DataError::TooLarge);
+    }
+}
+
+/// 552/550 后排干在途载荷（读到 `.` 终止行、预算耗尽或连接死）——不排干
+/// 则余下载荷被当命令解析（会话失步 + 500 洪泛）；排干预算 = 2×max_message_bytes
+/// （超预算断开——恶意无限载荷不放行）。返回 true = 会话可继续。
+async fn drain_data(conn: &mut Conn, max_bytes: u64) -> bool {
+    let budget = max_bytes.saturating_mul(2);
+    let mut drained: u64 = 0;
+    loop {
+        match conn.read_data_line(max_bytes).await {
+            LineRead::Line(line) => {
+                if line == "." {
+                    return true;
+                }
+                drained = drained.saturating_add(line.len() as u64 + 2);
+            }
+            LineRead::OverLong => {
+                // 超限行已按 max_bytes 消费掉——按预算记账继续找终止行。
+                drained = drained.saturating_add(max_bytes.min(u64::from(u32::MAX)));
+            }
+            LineRead::BadEncoding | LineRead::Dead => return false,
+        }
+        if drained > budget {
+            crate::log(crate::MAIL_LOG_INFO, "smtp", "排干预算耗尽（2×max）断开");
+            return false;
         }
     }
 }
@@ -411,23 +593,55 @@ fn strip_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-/// RCPT 两级判定：域 ∈ local_domains 且地址已注册。
-fn accept_rcpt(addr: &str, store: &MailStore, domains: &[String]) -> Result<(), String> {
+/// RCPT 判定错误分类：Permanent = 拒收 550（计入枚举闸——地址本身被拒）；
+/// Transient = 本地错误 451（不计闸——收件人地址没做错任何事）。
+enum RcptError {
+    Permanent(String),
+    Transient(String),
+}
+
+/// RCPT 两级判定：域 ∈ local_domains 且地址已注册。返回注册表规范形
+/// （BUG-20261205-028：地址匹配大小写不敏感——投递目录必须用注册表原形，
+/// Linux 大小写敏感文件系统上按 RCPT 拼写拼目录会开出错别库）。
+fn accept_rcpt(addr: &str, store: &MailStore, domains: &[String]) -> Result<String, RcptError> {
     let Some((_, domain)) = addr.rsplit_once('@') else {
-        return Err("address rejected: malformed".to_string());
+        return Err(RcptError::Permanent("address rejected: malformed".into()));
     };
     let domain_lc = domain.to_lowercase();
     if !domains.iter().any(|d| d.to_lowercase() == domain_lc) {
         // 域不在本机域 = 拒中继（open relay 面为零）。
-        return Err("relay access denied".to_string());
+        return Err(RcptError::Permanent("relay access denied".into()));
     }
     let registered = store
         .list_addresses()
-        .map_err(|e| format!("local error: {e}"))?;
-    if !registered.iter().any(|a| a.address == addr) {
-        return Err("address rejected: not registered".to_string());
+        .map_err(|e| RcptError::Transient(format!("local error: {e}")))?;
+    match registered
+        .iter()
+        .find(|a| a.address.eq_ignore_ascii_case(addr))
+    {
+        Some(entry) => Ok(entry.address.clone()),
+        None => Err(RcptError::Permanent(
+            "address rejected: not registered".into(),
+        )),
     }
-    Ok(())
+}
+
+/// 同事务 RCPT 准入判定（BUG-20261205-029：无上限无去重 → 一封 DATA 写
+/// N 份灌库面）：Duplicate = 幂等 250；AtCap = 452；Admit。
+pub(crate) enum RcptAdmission {
+    Admit,
+    Duplicate,
+    AtCap,
+}
+
+pub(crate) fn rcpt_admission(rcpts: &[String], canonical: &str) -> RcptAdmission {
+    if rcpts.iter().any(|r| r == canonical) {
+        RcptAdmission::Duplicate
+    } else if rcpts.len() >= MAX_RCPTS_PER_TRANSACTION {
+        RcptAdmission::AtCap
+    } else {
+        RcptAdmission::Admit
+    }
 }
 
 /// 投递到全部 RCPT（每个已注册收件人一个库）；返回首个 id。

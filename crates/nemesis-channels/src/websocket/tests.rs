@@ -2464,3 +2464,83 @@ async fn test_w4c_ws_oversized_message_preauth_disconnects() {
 
     ch.stop().await.unwrap();
 }
+
+/// BUG-20261205-007 回归锁：reader_tasks 注册表在断开后必须回收已完成句柄。
+/// 旧形态只在 stop() drain 清理——自动重连常态下每连接累积一个死 JoinHandle
+/// 无界慢漏。修复 = push 前 retain(is_finished)；本测试三轮连接-断开后第四轮
+/// 连接，断言注册表尺寸收敛到 1（活跃连接量级；无修复时此处=4）。
+#[tokio::test]
+async fn test_websocket_reader_tasks_reaps_finished_handles_bug20261205_007() {
+    use futures::StreamExt;
+
+    let port = find_free_port();
+    let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
+    let config = WebSocketChannelConfig {
+        host: "127.0.0.1".to_string(),
+        port,
+        path: "/ws".to_string(),
+        ..Default::default()
+    };
+    let ch = WebSocketChannel::new(config, bus_tx);
+    ch.start().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // 三轮 连接 → 等注册 → 断开 → 等 reader 退出 + 槽位清理。
+    for _ in 0..3 {
+        let ws_stream = connect_and_auth(port, None).await;
+        let (_write, mut read) = ws_stream.split();
+        let _ = read.next().await; // welcome
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(ch.active_conn.lock().is_some());
+        drop(read);
+        for _ in 0..20 {
+            if ch.active_conn.lock().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    // 第四轮连接：push 前 retain 扫掉前三轮死句柄，注册表只剩本轮 1 个。
+    let ws_stream = connect_and_auth(port, None).await;
+    let (_write, mut read) = ws_stream.split();
+    let _ = read.next().await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        ch.reader_tasks.lock().len(),
+        1,
+        "BUG-20261205-007: finished reader handles must be reaped before each push (unfixed = 4)"
+    );
+
+    drop(read);
+    ch.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_dead_targets_set_is_bounded_fifo() {
+    // BUG-20261209-010：同 web 通道——dead_targets 换 base::EventDedup
+    // （cap 1024 有界 FIFO），旧 HashSet insert-only 形态在长跑网关上
+    // 逐重连无界积累（client_id 每连接新生成）。回归：超 cap 后最老
+    // 条目被淘汰（unbounded HashSet 形态下 contains 恒真、note 恒
+    // false，两断言必红）；窗口内新条目保留。
+    let (bus_tx, _) = tokio::sync::broadcast::channel::<InboundMessage>(64);
+    let ch = WebSocketChannel::new(WebSocketChannelConfig::default(), bus_tx);
+    let cap = 1024usize;
+    assert!(!ch.dead_targets.contains("client-00000"));
+    assert!(ch.note_dead_target("client-00000", "websocket:client-00000"));
+    assert!(!ch.note_dead_target("client-00000", "websocket:client-00000"));
+
+    for i in 0..cap + 8 {
+        ch.note_dead_target(
+            &format!("client-{i:05}"),
+            &format!("websocket:client-{i:05}"),
+        );
+    }
+
+    // 最老条目已被 FIFO 淘汰：contains 翻假、再 note 回到 first=true。
+    assert!(!ch.dead_targets.contains("client-00000"));
+    assert!(ch.note_dead_target("client-00000", "websocket:client-00000"));
+    // 窗口内最新条目仍在。
+    let newest = format!("client-{:05}", cap + 7);
+    assert!(ch.dead_targets.contains(&newest));
+}

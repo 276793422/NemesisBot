@@ -714,7 +714,8 @@ fn extra_serde_default_max_results_for_perplexity() {
 fn extra_serde_default_detail_level_for_llm_log() {
     let json = r#"{}"#;
     let cfg: LlmLogConfig = serde_json::from_str(json).unwrap();
-    assert_eq!(cfg.detail_level, LlmDetailLevel::Full);
+    // BUG-20261209-027：缺席默认 = 出厂精简档（Truncated）。
+    assert_eq!(cfg.detail_level, LlmDetailLevel::Truncated);
 }
 
 #[test]
@@ -775,7 +776,9 @@ fn extra_serde_default_skills_modelscope() {
 fn extra_serde_default_agent_defaults_via_json() {
     let json = r#"{}"#;
     let cfg: AgentDefaults = serde_json::from_str(json).unwrap();
-    assert!(cfg.restrict_to_workspace);
+    // BUG-20261207-021：三态字段——缺键 = None（生效值走 resolver 档位查表，
+    // typed 层不再替 serde 缺省猜意志）。
+    assert_eq!(cfg.restrict_to_workspace, None);
     assert_eq!(
         cfg.max_tokens,
         nemesis_types::capability::DEFAULT_MAX_TOKENS
@@ -910,7 +913,8 @@ fn extra_expand_tilde_with_subpath() {
 #[test]
 fn extra_default_config_has_expected_defaults() {
     let cfg = default_config();
-    assert!(cfg.agents.defaults.restrict_to_workspace);
+    // BUG-20261207-021：模板构造器显式 Some(true)（与出厂 config.default.json 同形）。
+    assert_eq!(cfg.agents.defaults.restrict_to_workspace, Some(true));
     assert_eq!(cfg.agents.defaults.llm, "zhipu/glm-4.7-flash");
     assert_eq!(
         cfg.agents.defaults.max_tokens,

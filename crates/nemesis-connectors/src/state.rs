@@ -249,6 +249,40 @@ pub fn is_undone(workspace: &Path, receipt_id: &str) -> bool {
     undone_marker_path(workspace, receipt_id).is_some_and(|p| p.is_file())
 }
 
+// BUG-20261207-019：撤销在飞互斥（进程级）——is_undone 标记在反向 op
+// 派发后才落，check-then-act 间隙横跨完整外部派发时长（秒级 HTTP），
+// 并发双 undo（WSAPI 经 tokio::spawn 全并发派发，Dashboard 双击即可触发）
+// 双双过闸 = 双反向 op（双退款）。家族先例 BUG-20261120-035 /
+// BUG-20261130-079 同根因同修法：进程级单例互斥；跨进程不在射程
+// （R2364 全仓定性）。
+static UNDO_INFLIGHT: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// 撤销在飞 guard：Drop 自动释放占坑（提前返回 / panic 路径均覆盖）。
+/// 只持 id 字符串，Send + Sync，可跨 await。
+pub struct UndoInFlight {
+    receipt_id: String,
+}
+
+impl Drop for UndoInFlight {
+    fn drop(&mut self) {
+        UNDO_INFLIGHT.lock().retain(|s| s != &self.receipt_id);
+    }
+}
+
+/// 撤销在飞占坑：同凭条已在飞返回 None（调用方诚实拒绝），否则占坑并
+/// 返回 guard（存活覆盖整个撤销执行段：派发 + verdict + mark_undone）。
+/// 在飞集容量极小（= 并发 undo 数），Vec 线性扫描足够且 const 初始化。
+pub fn try_begin_undo(receipt_id: &str) -> Option<UndoInFlight> {
+    let mut set = UNDO_INFLIGHT.lock();
+    if set.iter().any(|s| s == receipt_id) {
+        return None;
+    }
+    set.push(receipt_id.to_string());
+    Some(UndoInFlight {
+        receipt_id: receipt_id.to_string(),
+    })
+}
+
 /// effective enabled 单点合并（a）：sidecar 有值 = 用户意志胜；缺省
 /// （None）= 清单 `[connector] enabled` 键（作者安装缺省）。合并落点在
 /// [`crate::registry::scan_connectors`] / [`crate::registry::find_connector`]

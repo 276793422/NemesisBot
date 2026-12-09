@@ -249,14 +249,14 @@ impl CandidateStore {
         let mut seen: std::collections::HashSet<String> =
             existing.iter().map(|c| c.draft.fp.clone()).collect();
         let mut added = 0usize;
-        let mut next_id_state = NextIdState::from_existing(&existing);
+        let mut next_id_state = NextIdState::from_existing(&existing)?;
         let mut lines = String::new();
         for d in drafts {
             if seen.contains(&d.fp) {
                 continue;
             }
             seen.insert(d.fp.clone());
-            let id = next_id_state.take();
+            let id = next_id_state.take()?;
             let row = CorrectionCandidate { id, draft: d };
             lines.push_str(&serde_json::to_string(&row).map_err(|e| format!("serialize: {e}"))?);
             lines.push('\n');
@@ -353,7 +353,7 @@ struct NextIdState {
 }
 
 impl NextIdState {
-    fn from_existing(existing: &[CorrectionCandidate]) -> Self {
+    fn from_existing(existing: &[CorrectionCandidate]) -> Result<Self, String> {
         let prefix = format!("cand-{}-", chrono::Local::now().format("%Y%m%d"));
         let mut max_seq = 0u32;
         for c in existing {
@@ -364,16 +364,22 @@ impl NextIdState {
                 max_seq = max_seq.max(seq);
             }
         }
-        Self {
-            prefix,
-            next: max_seq + 1,
-        }
+        // BUG-20261205-053：u32::MAX 手放候选行使 max+1 debug panic / release
+        // 回绕 000——后续发号与既有低序号撞车，checked_add 诚实 Err。
+        max_seq
+            .checked_add(1)
+            .map(|next| Self { prefix, next })
+            .ok_or_else(|| {
+                "candidate id 空间已耗尽（当日序号 u32::MAX 已在用），无法发号".to_string()
+            })
     }
 
-    fn take(&mut self) -> String {
+    fn take(&mut self) -> Result<String, String> {
         let id = format!("{}{:03}", self.prefix, self.next);
-        self.next += 1;
-        id
+        self.next = self.next.checked_add(1).ok_or_else(|| {
+            "candidate id 空间已耗尽（当日序号 u32::MAX 已在用），无法发号".to_string()
+        })?;
+        Ok(id)
     }
 }
 

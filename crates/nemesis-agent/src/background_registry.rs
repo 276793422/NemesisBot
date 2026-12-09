@@ -469,6 +469,13 @@ pub struct BackgroundProcessRegistry {
     /// None = tee 关（默认——基线/测试/executor 分离形态零磁盘副作用；
     /// gateway 装配期注入 `<workspace>/logs/background`）。
     log_dir: Option<PathBuf>,
+    /// estop 联动（BUG-20261205-004）：急停态挂点——`attach_estop` 注入
+    /// gateway / headless run 装配的同一 EstopState，engage 沿对全部在跑
+    /// 任务置 kill 旗标（监督任务走既有停止阶梯收尸）。None = 未装配
+    /// （测试/子集装配形态，无联动）。
+    estop: parking_lot::RwLock<Option<Arc<crate::estop::EstopState>>>,
+    /// estop watcher lazy-spawn 一次性守卫（delegate_registry 同款先例）。
+    estop_watcher_spawned: AtomicBool,
 }
 
 impl Default for BackgroundProcessRegistry {
@@ -508,6 +515,8 @@ impl BackgroundProcessRegistry {
             max_jobs,
             max_output,
             log_dir: None,
+            estop: parking_lot::RwLock::new(None),
+            estop_watcher_spawned: AtomicBool::new(false),
         }
     }
 
@@ -516,6 +525,61 @@ impl BackgroundProcessRegistry {
     pub fn with_log_dir(mut self, dir: PathBuf) -> Self {
         self.log_dir = Some(dir);
         self
+    }
+
+    /// estop 联动挂点（BUG-20261205-004）：gateway / headless run 装配期
+    /// 注入与本进程 agent loop 同源的 EstopState。触发语义对齐 delegate
+    /// registry（engaged = 全部子进程收杀）：engage 沿对全部在跑任务置
+    /// kill 旗标，监督任务走既有停止阶梯收尸；release 不动作（旗标已置，
+    /// 后续 start 走 dispatch 入口 estop 检查拒绝）。watcher 在首个任务
+    /// start / 收编时 lazy spawn（本方法同步、无 runtime 依赖）。
+    pub fn attach_estop(&self, estop: Arc<crate::estop::EstopState>) {
+        *self.estop.write() = Some(estop);
+    }
+
+    /// estop watcher lazy spawn（BUG-20261205-004）：首个任务 start / 收编
+    /// 时一次性装配。engage 沿 → 对全部在跑任务置 kill 旗标（收杀归监督
+    /// 任务，watcher 只置旗不等待——对齐 [`Self::kill_all`] 的旗标语义，
+    /// 不重复其收尸等待循环）。
+    fn ensure_estop_watcher(&self) {
+        if self.estop_watcher_spawned.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(estop) = self.estop.read().clone() else {
+            self.estop_watcher_spawned.store(false, Ordering::Release);
+            return;
+        };
+        let jobs = Arc::clone(&self.jobs);
+        // 订阅必须在 spawn 前同步完成（BUG-20261205-004 调试实录）：
+        // tokio watch 的 send 撞零订阅者时不更新通道值直接 Err——订阅
+        // 放进任务体，首 poll 前的 engage 沿会整体丢失（AtomicBool 已
+        // true、watch 值停 false），changed() 永不醒来。先建接收端再
+        // spawn，send 必有消费者。
+        let mut rx = estop.subscribe();
+        tokio::spawn(async move {
+            // 接线时序兜底：spawn 时刻已 engaged 也扫一遍（旗标幂等）。
+            // 权威面 = AtomicBool：watch 值在零订阅者窗口的 send 会丢沿。
+            if estop.is_engaged() {
+                let n = raise_kill_flags(&jobs).await;
+                if n > 0 {
+                    tracing::info!(
+                        "[BackgroundRegistry] estop already engaged at watcher spawn: \
+                         kill flags raised on {n} running job(s)"
+                    );
+                }
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow_and_update() {
+                    let n = raise_kill_flags(&jobs).await;
+                    if n > 0 {
+                        tracing::info!(
+                            "[BackgroundRegistry] estop engaged: kill flags raised on \
+                             {n} running job(s) (supervisors reap via stop ladder)"
+                        );
+                    }
+                }
+            }
+        });
     }
 
     /// 当前任务数（含已完成——完成后条目保留至被淘汰/注册表销毁）。
@@ -739,6 +803,9 @@ impl BackgroundProcessRegistry {
         // 监督任务：轮询 try_wait（微秒级持锁）→ 记录终态；见 kill 旗标先
         // 树杀。不持锁跨 await，background_output 的读路径永不被阻塞。
         let child = Arc::new(Mutex::new(child));
+        // estop 联动 watcher lazy spawn（BUG-20261205-004）：首个任务
+        // start 时一次性装配（守卫幂等；未 attach = no-op）。
+        self.ensure_estop_watcher();
         tokio::spawn(supervise(
             pid.expect("freshly spawned child always has a pid"),
             child,
@@ -1016,6 +1083,9 @@ impl BackgroundProcessRegistry {
         tokio::spawn(pump_forward(stderr_rx, output.clone(), tee.clone()));
 
         let child = Arc::new(Mutex::new(child));
+        // estop 联动 watcher lazy spawn（BUG-20261205-004）：收编路径同
+        // start（守卫幂等；未 attach = no-op）。
+        self.ensure_estop_watcher();
         tokio::spawn(supervise(pid, child, status.clone(), kill_flag.clone()));
 
         // payload 用落盘路径的显示串（log_path 本体随 JobEntry 入册）。
@@ -1283,6 +1353,20 @@ impl BackgroundProcessRegistry {
             sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// estop engage 沿的旗标提升（BUG-20261205-004）：对全部在跑任务置
+/// kill 旗标（try_lock 失败按在跑保守计——同 [`Self::kill_all`] 口径）。
+/// 返回置旗数；收尸归各任务的监督任务（既有停止阶梯）。
+async fn raise_kill_flags(jobs: &Mutex<HashMap<u64, JobEntry>>) -> usize {
+    let mut n = 0usize;
+    for job in jobs.lock().await.values() {
+        if job.status.try_lock().map(|s| s.is_none()).unwrap_or(true) {
+            job.kill_flag.store(true, Ordering::Relaxed);
+            n += 1;
+        }
+    }
+    n
 }
 
 /// 监督任务：轮询 try_wait → 记录终态；见 kill 旗标跑一次停止阶梯

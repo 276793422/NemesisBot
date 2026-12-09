@@ -2526,9 +2526,13 @@ mod wave_d {
 
     /// 可脚本化 provider：第 1 次调用返回 cluster_rpc tool_call（若有），
     /// 之后返回固定文本；gate 从 gate_from 次调用起挂起等放行。
+    /// `tool_turn_text` = 工具轮随行叙述（BUG-20261207-031 桶观测通路：
+    /// wave_d rig 无 ToolEventHook，tool_started 喂入不可用；非空叙述经
+    /// emit_round_output → push_round_output 落桶——生产喂入路径之一）。
     struct DScriptedProvider {
         first_tool_call: Option<ToolCallInfo>,
         final_text: String,
+        tool_turn_text: String,
         calls: AtomicUsize,
         gate: Option<Arc<DGate>>,
     }
@@ -2560,7 +2564,7 @@ mod wave_d {
                 return Ok(LlmResponse {
                     finish_reason: None,
                     escalated_to: None,
-                    content: String::new(),
+                    content: self.tool_turn_text.clone(),
                     tool_calls: vec![self.first_tool_call.clone().unwrap()],
                     finished: false,
                     reasoning_content: None,
@@ -2594,6 +2598,24 @@ mod wave_d {
             _context: &nemesis_agent::context::RequestContext,
         ) -> Result<String, String> {
             Ok("__CLUSTER_ASYNC__{\"task_id\":\"d-child\"}".to_string())
+        }
+    }
+
+    /// 无语义回声工具（BUG-20261207-031 桶观测）：snapshot_json 对空桶
+    /// （尚无任何轮）返回 None——直答 turn 造不出可见桶。wave_d rig 无
+    /// ToolEventHook（tool_started 喂入不可用），桶非空靠工具轮随行叙述
+    /// （emit_round_output → push_round_output，生产喂入路径之一）；
+    /// 本工具只负责把 turn 变成多步（final 在放行后才到）。
+    struct DEchoTool;
+
+    #[async_trait::async_trait]
+    impl Tool for DEchoTool {
+        async fn execute(
+            &self,
+            args: &str,
+            _context: &nemesis_agent::context::RequestContext,
+        ) -> Result<String, String> {
+            Ok(format!("echo: {args}"))
         }
     }
 
@@ -2657,11 +2679,34 @@ mod wave_d {
             tokio::sync::mpsc::UnboundedReceiver<nemesis_types::cluster::DiscussionEvent>,
         >,
     ) -> DRig {
+        d_spawn_rig_keep(
+            Arc::new(agent_loop),
+            config,
+            data_dir,
+            persister,
+            rpc_client,
+            discussion_rx,
+        )
+        .0
+    }
+
+    /// 同 [`d_spawn_rig`] 但接收 Arc 并把 loop 句柄还给调用方——观测
+    /// work_timeline 桶等 loop 内部态（BUG-20261207-031 回归锁）。
+    fn d_spawn_rig_keep(
+        agent_loop: Arc<AgentLoop>,
+        config: AgentConfig,
+        data_dir: &std::path::Path,
+        persister: Option<Arc<dyn TaskResultPersister>>,
+        rpc_client: Option<Arc<RpcClient>>,
+        discussion_rx: Option<
+            tokio::sync::mpsc::UnboundedReceiver<nemesis_types::cluster::DiscussionEvent>,
+        >,
+    ) -> (DRig, Arc<AgentLoop>) {
         let task_list = Arc::new(ClusterTaskList::new(data_dir));
         let work_queue = Arc::new(ClusterWorkQueue::new(8));
         let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
         let handle = tokio::spawn(cluster_agent_loop(
-            Arc::new(agent_loop),
+            agent_loop.clone(),
             config,
             work_queue.clone(),
             task_list.clone(),
@@ -2673,12 +2718,15 @@ mod wave_d {
             None, // 无回帖失败注记（B.3 失败可见专属用例自行传入）
             shutdown_rx,
         ));
-        DRig {
-            task_list,
-            work_queue,
-            shutdown_tx,
-            handle,
-        }
+        (
+            DRig {
+                task_list,
+                work_queue,
+                shutdown_tx,
+                handle,
+            },
+            agent_loop,
+        )
     }
 
     async fn d_wait_until(deadline_ms: u64, f: impl Fn() -> bool) {
@@ -2696,6 +2744,7 @@ mod wave_d {
         DScriptedProvider {
             first_tool_call: None,
             final_text: final_text.to_string(),
+            tool_turn_text: String::new(),
             calls: AtomicUsize::new(0),
             gate: None,
         }
@@ -2798,6 +2847,7 @@ mod wave_d {
         let provider = DScriptedProvider {
             first_tool_call: None,
             final_text: "late".to_string(),
+            tool_turn_text: String::new(),
             calls: AtomicUsize::new(0),
             gate: Some(gate.clone()),
         };
@@ -2850,6 +2900,7 @@ mod wave_d {
                 arguments: "{}".to_string(),
             }),
             final_text: "late-resume".to_string(),
+            tool_turn_text: String::new(),
             calls: AtomicUsize::new(0),
             gate: Some(gate.clone()),
         };
@@ -2972,6 +3023,7 @@ mod wave_d {
                 arguments: "{}".to_string(),
             }),
             final_text: marker_text.clone(),
+            tool_turn_text: String::new(),
             calls: AtomicUsize::new(0),
             gate: None,
         };
@@ -3020,6 +3072,7 @@ mod wave_d {
                 arguments: "{}".to_string(),
             }),
             final_text: "  ".to_string(),
+            tool_turn_text: String::new(),
             calls: AtomicUsize::new(0),
             gate: None,
         };
@@ -3060,6 +3113,185 @@ mod wave_d {
             "err={}",
             calls[0].3
         );
+    }
+
+    // -- BUG-20261207-030 六词失败纪律桥（端到端可达性） --------------------
+
+    /// worker 按契约自报失败（最终回复首行 `失败类别：…`）→ B 端改判 error
+    /// 回调（error 槽 = 自报文本）→ 词→类桥可达（environmental）。此前契约
+    /// 自报恒以 Done 终结 → success 回调 → 桥死路径（A 端把失败上报当成功
+    /// 交付评审、重派策略拿不到类别信号）。
+    #[tokio::test]
+    async fn worker_failure_self_report_is_reclassified_as_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let report_text = "失败类别：环境缺失 cargo 不可用，系统无 cargo 且无网络装配条件";
+        let persister = DPersister::new();
+        let rig = d_spawn_rig(
+            AgentLoop::new(Box::new(plain_provider(report_text)), d_config()),
+            d_config(),
+            tmp.path(),
+            Some(persister.clone()),
+            None,
+            None,
+        );
+
+        rig.task_list.create_task(d_make_task("t-d-failrep"));
+        rig.work_queue.submit("t-d-failrep".to_string()).unwrap();
+        d_wait_until(10_000, || rig.task_list.get_task("t-d-failrep").is_none()).await;
+        rig.stop().await;
+
+        let calls = persister.set_result_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "calls={calls:?}");
+        assert_eq!(calls[0].1, "error", "契约自报必须改判 error 而非 success");
+        assert_eq!(calls[0].2, report_text, "response=原始最终文本");
+        assert_eq!(calls[0].3, report_text, "error 槽=自报文本（词→类桥输入）");
+        // 桥全链：对回调形态跑 classify → 命中 environmental（A 端重派策略
+        // 的实际输入）。
+        assert_eq!(
+            super::classify_terminal_failure("error", &calls[0].2, &calls[0].3),
+            Some("environmental")
+        );
+    }
+
+    /// 负例控制：普通成功交付仍走 success（改判臂不误伤正常交付）。
+    #[tokio::test]
+    async fn normal_delivery_text_still_reports_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let delivery_text = "任务完成：已实现功能并通过验证";
+        let persister = DPersister::new();
+        let rig = d_spawn_rig(
+            AgentLoop::new(Box::new(plain_provider(delivery_text)), d_config()),
+            d_config(),
+            tmp.path(),
+            Some(persister.clone()),
+            None,
+            None,
+        );
+
+        rig.task_list.create_task(d_make_task("t-d-succ-ctrl"));
+        rig.work_queue.submit("t-d-succ-ctrl".to_string()).unwrap();
+        d_wait_until(10_000, || rig.task_list.get_task("t-d-succ-ctrl").is_none()).await;
+        rig.stop().await;
+
+        let calls = persister.set_result_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "calls={calls:?}");
+        assert_eq!(calls[0].1, "success");
+        assert_eq!(calls[0].2, delivery_text);
+        assert_eq!(calls[0].3, "");
+    }
+
+    // -- BUG-20261207-031 work 时间线桶收口 ---------------------------------
+
+    /// 新任务臂：run_llm_loop 只 begin 不 finish，B 端此前不取桶 → 桶残留
+    /// 到进程结束（cluster_rpc:* 会话 dashboard 恒显幽灵「进行中」时间线）。
+    /// 锁：执行窗口内桶在场（先走一轮工具批次让桶非空——snapshot_json 对
+    /// 空桶返回 None，直答 turn 无观测对象）→ 任务完结后桶被 finish 取走。
+    #[tokio::test]
+    async fn new_task_work_timeline_bucket_taken_after_completion() {
+        let tmp = tempfile::tempdir().unwrap();
+        // n=0 返回带叙述的工具调用（叙述经 emit_round_output 落桶）、
+        // 工具执行后 n=1 挂闸。
+        let gate = DGate::new(1);
+        let provider = DScriptedProvider {
+            first_tool_call: Some(ToolCallInfo {
+                id: "tc-d-bucket".to_string(),
+                name: "echo_probe".to_string(),
+                arguments: "{}".to_string(),
+            }),
+            final_text: "交付完成".to_string(),
+            // 工具轮随行叙述——rig 无 ToolEventHook（tool_started 喂入不可
+            // 用），非空叙述经 emit_round_output → push_round_output 落桶
+            // （生产喂入路径之一），桶对 snapshot_json 可观测。
+            tool_turn_text: "先探测环境。".to_string(),
+            calls: AtomicUsize::new(0),
+            gate: Some(gate.clone()),
+        };
+        let mut agent_loop = AgentLoop::new(Box::new(provider), d_config());
+        agent_loop.register_tool("echo_probe".to_string(), Box::new(DEchoTool));
+        let (rig, loop_handle) = d_spawn_rig_keep(
+            Arc::new(agent_loop),
+            d_config(),
+            tmp.path(),
+            None,
+            None,
+            None,
+        );
+
+        rig.task_list.create_task(d_make_task("t-d-bucket-new"));
+        rig.work_queue.submit("t-d-bucket-new".to_string()).unwrap();
+        // 第二次 LLM 调用挂起 = begin + 工具轮已落 → 桶非空在场。
+        d_wait_until(10_000, || gate.entered.load(Ordering::SeqCst)).await;
+        assert!(
+            loop_handle
+                .current_work_timeline("sess-t-d-bucket-new")
+                .is_some(),
+            "执行窗口内 work 桶应在场"
+        );
+        gate.release.store(true, Ordering::SeqCst);
+
+        d_wait_until(10_000, || {
+            rig.task_list.get_task("t-d-bucket-new").is_none()
+        })
+        .await;
+        rig.stop().await;
+        assert!(
+            loop_handle
+                .current_work_timeline("sess-t-d-bucket-new")
+                .is_none(),
+            "任务完结后 work 桶应被 finish 取走（BUG-20261207-031）"
+        );
+    }
+
+    /// 讨论臂：board:discussion:* 桶同样收口（讨论没有任务完结信号，
+    /// 以桶收口本身为完成信号——finish 在 run 返回后、回帖前）。同款
+    /// 工具轮先行让桶非空。
+    #[tokio::test]
+    async fn discussion_round_work_timeline_bucket_taken_after_round() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gate = DGate::new(1);
+        let provider = DScriptedProvider {
+            first_tool_call: Some(ToolCallInfo {
+                id: "tc-d-bucket-disc".to_string(),
+                name: "echo_probe".to_string(),
+                arguments: "{}".to_string(),
+            }),
+            final_text: "我的结论：先看日志。".to_string(), // 非空非 [SILENT] → 走回帖
+            // 工具轮随行叙述——同上，emit 路径落桶让 snapshot 可观测。
+            tool_turn_text: "先查讨论上下文。".to_string(),
+            calls: AtomicUsize::new(0),
+            gate: Some(gate.clone()),
+        };
+        let mut agent_loop = AgentLoop::new(Box::new(provider), d_config());
+        agent_loop.register_tool("echo_probe".to_string(), Box::new(DEchoTool));
+        let (event_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (rig, loop_handle) = d_spawn_rig_keep(
+            Arc::new(agent_loop),
+            d_config(),
+            tmp.path(),
+            None,
+            None,
+            Some(rx),
+        );
+
+        event_tx.send(d_make_event(1)).unwrap();
+        // 第二次 LLM 调用挂起 = begin + 工具轮已落 → 桶非空在场。
+        d_wait_until(10_000, || gate.entered.load(Ordering::SeqCst)).await;
+        assert!(
+            loop_handle
+                .current_work_timeline("board:discussion:issue:7")
+                .is_some(),
+            "讨论窗口内 work 桶应在场"
+        );
+        gate.release.store(true, Ordering::SeqCst);
+
+        // 回帖 rpc=None 诚实降级；finish 先于回帖，以桶收口为完成信号。
+        d_wait_until(10_000, || {
+            loop_handle
+                .current_work_timeline("board:discussion:issue:7")
+                .is_none()
+        })
+        .await;
+        rig.stop().await;
     }
 
     // -- 出队开跑上报 ----------------------------------------------------

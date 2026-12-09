@@ -179,20 +179,12 @@ pub fn registry() -> &'static RemoteAskRegistry {
     })
 }
 
-/// 回执语法解析（与 channel_approval::parse_reply / loop 侧同源格式：
-/// `/approve <id>` / `/deny <id>`，id 不含空白）。返回 (是否批准, id)。
-/// 本函数是格式单一权威定义——channel_approval 委托此处。
+/// 回执语法解析（`/approve <id>` / `/deny <id>`，id 不含空白）。返回 (是否批准, id)。
+/// 格式单一权威已上收 `nemesis_types::utils::parse_approval_reply`
+/// （BUG-20261205-005：loop 闸侧曾持有字符集假设不一致的独立副本）；
+/// 本包装保留原签名供既有调用点，语义全权委托。
 pub fn parse_approval_reply(content: &str) -> Option<(bool, &str)> {
-    let trimmed = content.trim();
-    let (approved, rest) = if let Some(rest) = trimmed.strip_prefix("/approve ") {
-        (true, rest)
-    } else if let Some(rest) = trimmed.strip_prefix("/deny ") {
-        (false, rest)
-    } else {
-        return None;
-    };
-    let id = rest.trim();
-    (!id.is_empty() && !id.chars().any(char::is_whitespace)).then_some((approved, id))
+    nemesis_types::utils::parse_approval_reply(content)
 }
 
 /// 廉价前缀预检（relay 挂点的门卫——绝大多数评论零分配直接排除）。

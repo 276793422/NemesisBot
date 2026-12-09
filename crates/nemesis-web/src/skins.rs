@@ -76,6 +76,10 @@ fn valid_id(id: &str) -> bool {
         && !id.contains("..")
         && !id.contains('/')
         && !id.contains('\\')
+        // BUG-20261208-058：保留设备名主干——纯字母数字白名单拦不住
+        // CON/COM1，落盘 `CON.nbskin` 老系统写设备静默缺件（真相源
+        // zip_util 跨平台一致拒绝）。
+        && !nemesis_utils::zip_util::is_windows_reserved_stem(id)
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
@@ -787,15 +791,24 @@ pub fn install_bytes(dir: &str, bytes: &[u8], overwrite: bool) -> Result<Install
     // 写失败同样清残留——计数唯一名不会被下次安装覆盖，漏清 = 永久孤儿
     //（BUG-20261109-005；rename/移除旧包两臂此前已清，本臂对齐）。
     if let Err(e) = std::fs::write(&tmp, bytes) {
-        let _ = nemesis_utils::fsutil::remove_file_resilient(&tmp);
+        let _ = nemesis_utils::blocking::run_off_worker(|| {
+            // BUG-20261207-001：守卫 offload
+            nemesis_utils::fsutil::remove_file_resilient(&tmp)
+        });
         return Err(format!("写入临时文件失败: {e}"));
     }
     if overwritten && let Err(e) = std::fs::remove_file(&path) {
-        let _ = nemesis_utils::fsutil::remove_file_resilient(&tmp);
+        let _ = nemesis_utils::blocking::run_off_worker(|| {
+            // BUG-20261207-001：守卫 offload
+            nemesis_utils::fsutil::remove_file_resilient(&tmp)
+        });
         return Err(format!("移除旧包失败: {e}"));
     }
     if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = nemesis_utils::fsutil::remove_file_resilient(&tmp);
+        let _ = nemesis_utils::blocking::run_off_worker(|| {
+            // BUG-20261207-001：守卫 offload
+            nemesis_utils::fsutil::remove_file_resilient(&tmp)
+        });
         return Err(format!("落盘失败: {e}"));
     }
     Ok(InstallOutcome {

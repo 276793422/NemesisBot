@@ -1810,3 +1810,128 @@ mod w5b2 {
         assert!(hit, "迁移必须产出 config.json: {:?}", dst.path());
     }
 }
+
+#[test]
+fn test_persona_arm_before_workspace_copy_no_first_run_bak() {
+    // BUG-20261205-037：persona 臂必须先于 workspace 递归复制——OpenClaw
+    // 真实布局 persona 就在 workspace 根，复制先跑会先把 persona 文件带进
+    // 目标，persona 臂再 backup+copy 就成了「对自己刚复制的内容自备份自
+    // 覆盖」：首次迁移（目标为空）凭空出现 .bak 冗余文件、计数虚高。
+    // 修后首次迁移零 .bak，且 workspace 其余文件照常落位。
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::TempDir::new().unwrap();
+    let oc = tmp.path().join("oc");
+    let nb = tmp.path().join("nb");
+    std::fs::create_dir_all(oc.join("workspace").join("skills").join("learn")).unwrap();
+    std::fs::write(
+        oc.join("openclaw.json"),
+        r#"{"agents":{"defaults":{"llm":"zhipu/glm-4.7"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(oc.join("workspace").join("IDENTITY.md"), "identity-real").unwrap();
+    std::fs::write(oc.join("workspace").join("SOUL.md"), "soul-real").unwrap();
+    std::fs::write(oc.join("workspace").join("USER.md"), "user-real").unwrap();
+    std::fs::write(
+        oc.join("workspace")
+            .join("skills")
+            .join("learn")
+            .join("SKILL.md"),
+        "skill-real",
+    )
+    .unwrap();
+
+    let opts = MigrateOptions {
+        dry_run: false,
+        config_only: false,
+        workspace_only: false,
+        force: true,
+        openclaw_home: Some(oc.to_string_lossy().to_string()),
+        refresh: false,
+        nemesisbot_home: Some(nb.to_string_lossy().to_string()),
+    };
+    run(opts, false).expect("首次迁移必须 Ok");
+
+    let ws = nb.join("workspace");
+    // persona 三件套内容落地
+    assert_eq!(
+        std::fs::read_to_string(ws.join("IDENTITY.md")).unwrap(),
+        "identity-real"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("SOUL.md")).unwrap(),
+        "soul-real"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("USER.md")).unwrap(),
+        "user-real"
+    );
+    // 首次迁移（目标为空）不得出现 .bak——persona 臂的自备份自覆盖缺陷
+    assert!(
+        !ws.join("IDENTITY.md.bak").exists()
+            && !ws.join("SOUL.md.bak").exists()
+            && !ws.join("USER.md.bak").exists(),
+        "首次迁移不得产生 .bak 冗余文件: {:?}",
+        ws
+    );
+    // workspace 其余文件照常复制
+    assert_eq!(
+        std::fs::read_to_string(ws.join("skills").join("learn").join("SKILL.md")).unwrap(),
+        "skill-real"
+    );
+}
+
+#[test]
+fn test_persona_rerun_without_refresh_backs_up_previous_real_content() {
+    // 同缺陷的二次迁移面：persona 臂先跑后，refresh=false 的递归复制按
+    // 已存在跳过——persona 臂的 .bak 保住的是「上一轮迁移写入的旧内容」
+    // 而非自己刚复制的内容，备份语义恢复正确。
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::TempDir::new().unwrap();
+    let oc = tmp.path().join("oc");
+    let nb = tmp.path().join("nb");
+    std::fs::create_dir_all(oc.join("workspace")).unwrap();
+    std::fs::write(oc.join("openclaw.json"), "{}").unwrap();
+    std::fs::write(oc.join("workspace").join("IDENTITY.md"), "identity-v1").unwrap();
+    let base = MigrateOptions {
+        dry_run: false,
+        config_only: false,
+        workspace_only: false,
+        force: true,
+        refresh: false,
+        openclaw_home: Some(oc.to_string_lossy().to_string()),
+        nemesisbot_home: Some(nb.to_string_lossy().to_string()),
+    };
+    run(clone_opts(&base), false).expect("首轮迁移必须 Ok");
+
+    // 源内容演进后重跑（refresh=false）
+    std::fs::write(oc.join("workspace").join("IDENTITY.md"), "identity-v2").unwrap();
+    run(clone_opts(&base), false).expect("二轮迁移必须 Ok");
+
+    let ws = nb.join("workspace");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("IDENTITY.md")).unwrap(),
+        "identity-v2",
+        "重跑必须写入新内容"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("IDENTITY.md.bak")).unwrap(),
+        "identity-v1",
+        ".bak 必须保住上一轮旧内容（备份语义）"
+    );
+}
+
+fn clone_opts(o: &MigrateOptions) -> MigrateOptions {
+    MigrateOptions {
+        dry_run: o.dry_run,
+        config_only: o.config_only,
+        workspace_only: o.workspace_only,
+        force: o.force,
+        refresh: o.refresh,
+        openclaw_home: o.openclaw_home.clone(),
+        nemesisbot_home: o.nemesisbot_home.clone(),
+    }
+}

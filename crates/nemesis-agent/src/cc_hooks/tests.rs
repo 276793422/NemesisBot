@@ -3123,3 +3123,31 @@ async fn purge_removes_full_key_scoped_hooks() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// BUG-20261205-055 回归锁：手放 h<usize::MAX> 工具专属组 → add_session_hook
+// 诚实 Err（旧形态 max+1 debug panic / release 回绕 h0 撞 id，按 id 删钩子误删）。
+#[test]
+fn add_session_hook_overflow_id_errs() {
+    let dir = tempdir();
+    let cfg = dir.join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let doc = serde_json::json!({
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "scope": {"sessions": ["s-9"]},
+                    "hooks": [{
+                        "type": "command",
+                        "command": "echo x",
+                        "id": format!("h{}", usize::MAX),
+                    }]
+                }
+            ]
+        }
+    });
+    std::fs::write(cfg.join("hooks.json"), doc.to_string()).unwrap();
+    let err = super::add_session_hook(&cfg, "s-9", "PreToolUse", "", "echo y", "", None)
+        .expect_err("耗尽必须诚实 Err");
+    assert!(err.contains("耗尽"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

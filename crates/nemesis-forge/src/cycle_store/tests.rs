@@ -641,3 +641,43 @@ async fn bug145_cleanup_continues_past_unremovable_entry() {
         "poison dir entry stays (remove_file cannot take directories)"
     );
 }
+
+/// BUG-20261205-071 红证锁（Windows）：AV/索引器形态——外部线程以
+/// share_mode(0) 独占句柄持有过期清扫文件 ~400ms；cleanup 的 fsutil
+/// 退避重试窗（~4.4s）内等句柄释放后删净被持有文件与对照文件。
+/// 修复前裸单发删除撞独占句柄必败，被持文件残留（removed==1）。
+#[cfg(windows)]
+#[tokio::test]
+async fn bug071_cleanup_survives_transient_handle_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let old_date = chrono::Local::now() - chrono::Duration::days(100);
+    let month = dir.path().join(old_date.format("%Y%m").to_string());
+    std::fs::create_dir_all(&month).unwrap();
+    let held = month.join(format!("{}.jsonl", old_date.format("%Y%m%d")));
+    std::fs::write(&held, "held\n").unwrap();
+    // 对照：同目录第二个过期文件无句柄，直接删（钩住「全删不了」形态）。
+    let free_date = old_date - chrono::Duration::days(1);
+    let free = month.join(format!("{}.jsonl", free_date.format("%Y%m%d")));
+    std::fs::write(&free, "free\n").unwrap();
+
+    let held_path = held.clone();
+    let holder = std::thread::spawn(move || {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&held_path)
+            .expect("open exclusive handle");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        drop(f);
+    });
+    // 先等句柄确实建立再起清扫（spill s9 同款纪律——防红证失效形态）。
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    let store = CycleStore::from_base(dir.path());
+    let removed = store.cleanup(30).await.unwrap();
+    holder.join().unwrap();
+    assert_eq!(removed, 2, "held file via retry, free file directly");
+    assert!(!held.exists(), "held expired file must be gone after sweep");
+    assert!(!free.exists());
+}

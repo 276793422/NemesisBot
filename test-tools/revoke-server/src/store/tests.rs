@@ -455,3 +455,115 @@ fn meta_set_and_get_internal() {
         assert_eq!(meta_get(&conn, "trusted_keys_version").unwrap(), "1");
     }
 }
+
+// ===================== hex 指纹大小写归一（写侧 + 查侧）=====================
+
+/// 大写 hex 指纹入库统一小写（crl_match/trusted gate 精确匹配的静默失配根修）：
+/// key_fp/sig_hash/file_hash 三维归一，publisher 自由文本保留原样；查询侧
+/// 大写输入同样归一后比对（能命中库里的小写行）。
+#[test]
+fn hex_dim_values_normalized_lowercase_on_write_and_query() {
+    let s = store();
+    // 大写三维入库 → list_crl 回读小写
+    s.add_revoke(CrlEntry {
+        dim: RevDim::KeyFp,
+        value: "ABCDEF".into(),
+        revoked_at: 10,
+        reason: "leak".into(),
+    })
+    .unwrap();
+    s.add_revoke(CrlEntry {
+        dim: RevDim::SigHash,
+        value: "DEADBEEF".into(),
+        revoked_at: 11,
+        reason: "leak".into(),
+    })
+    .unwrap();
+    s.add_revoke(CrlEntry {
+        dim: RevDim::FileHash,
+        value: "CAFEBABE".into(),
+        revoked_at: 12,
+        reason: "leak".into(),
+    })
+    .unwrap();
+    // publisher 自由文本：大写原样保留（大小写语义不归一）
+    s.add_revoke(CrlEntry {
+        dim: RevDim::Publisher,
+        value: "EvilCorp".into(),
+        revoked_at: 13,
+        reason: "rogue".into(),
+    })
+    .unwrap();
+    let crl = s.list_crl().unwrap();
+    let val = |d: RevDim| {
+        crl.entries
+            .iter()
+            .find(|e| e.dim == d)
+            .map(|e| e.value.clone())
+    };
+    assert_eq!(val(RevDim::KeyFp).as_deref(), Some("abcdef"));
+    assert_eq!(val(RevDim::SigHash).as_deref(), Some("deadbeef"));
+    assert_eq!(val(RevDim::FileHash).as_deref(), Some("cafebabe"));
+    assert_eq!(val(RevDim::Publisher).as_deref(), Some("EvilCorp"));
+    // 查询侧：大写输入归一后命中库里小写行
+    assert!(s.query_revoke(RevDim::KeyFp, "ABCDEF").unwrap().is_some());
+    assert!(
+        s.query_revoke(RevDim::SigHash, "DeAdBeEf")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        s.query_revoke(RevDim::FileHash, "CAFEBABE")
+            .unwrap()
+            .is_some()
+    );
+    // publisher 查询仍精确（不归一）：大写命中大写、不同大小写不命中
+    assert!(
+        s.query_revoke(RevDim::Publisher, "EvilCorp")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        s.query_revoke(RevDim::Publisher, "evilcorp")
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// trusted_keys 表 key_fp 入库归一小写。
+#[test]
+fn trusted_key_fp_normalized_lowercase() {
+    let s = store();
+    s.upsert_trusted_key(TrustedKey {
+        key_fp: "AABBCC".into(),
+        status: KeyStatus::Active,
+        not_after: None,
+    })
+    .unwrap();
+    let tkl = s.list_trusted_keys().unwrap();
+    assert_eq!(tkl.keys[0].key_fp, "aabbcc");
+}
+
+/// 签发 registry 三列 hex（sig_hash/key_fp/content_hash）入库归一小写；
+/// publisher/user_name 文本列不动。
+#[test]
+fn signature_registry_hex_columns_normalized() {
+    let s = store();
+    s.add_signature(&SignatureRecord {
+        sig_hash: "SIG123".into(),
+        key_fp: "FP456".into(),
+        publisher: Some("Pub-Name".into()),
+        signed_at: 1,
+        content_hash: "CH789".into(),
+        user_name: Some("User-1".into()),
+        issuer_name: Some("default".into()),
+        registered_at: 2,
+    })
+    .unwrap();
+    let r = &s.list_signatures(10).unwrap()[0];
+    assert_eq!(r.sig_hash, "sig123");
+    assert_eq!(r.key_fp, "fp456");
+    assert_eq!(r.content_hash, "ch789");
+    assert_eq!(r.publisher.as_deref(), Some("Pub-Name"));
+    assert_eq!(r.user_name.as_deref(), Some("User-1"));
+}

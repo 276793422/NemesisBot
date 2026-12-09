@@ -1251,3 +1251,75 @@ async fn project_loop_knowledge_handle_wired_via_agent_home() {
 
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
 }
+
+/// BUG-20261206-079 回归：围栏档位联动——off 档（restrict 键缺席）时
+/// 主/项目 loop 的 discipline 证伪 exec 围栏联动放开（restrict_exec=false，
+/// 与主 loop WorkspaceBoundary 同语义）；显式 true 照读（显式键永远优先，
+/// 围栏无主闸例外）。此前集群/项目 loop 读 typed 字段（缺席恒 true），
+/// off 档不联动，三 loop 语义分叉。
+#[tokio::test]
+async fn off_level_discipline_restrict_follows_tier_resolver() {
+    // off + 键缺席 → 放开（联动）
+    let home = unique_home("off_disc");
+    write_mini_model_config_extra(
+        &home,
+        serde_json::json!({
+            "security": { "level": "off" },
+            "agents": {
+                "defaults": { "spill_retention_days": 3 },
+                "discipline": { "enabled": true }
+            }
+        }),
+    );
+    let project_dir = home.join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let shared = shared_for(&home);
+
+    let main_loop = build_agent_loop(&shared).expect("main loop builds");
+    let main_disc = main_loop
+        .discipline_state()
+        .expect("discipline wired on main loop");
+    assert!(
+        !main_disc.restrict_exec(),
+        "off 档缺席 → 主 loop discipline 证伪围栏联动放开"
+    );
+
+    let project_loop = build_project_agent_loop(
+        &shared,
+        &entry_for("p_offdisc01", &project_dir),
+        main_loop.session_store().cloned().unwrap(),
+    )
+    .expect("project loop builds");
+    let proj_disc = project_loop
+        .discipline_state()
+        .expect("discipline wired on project loop");
+    assert!(
+        !proj_disc.restrict_exec(),
+        "off 档缺席 → 项目 loop discipline 证伪围栏联动放开"
+    );
+
+    // off + 显式 restrict=true → 显式键照读（显式键永远优先）
+    let home2 = unique_home("off_disc_explicit");
+    write_mini_model_config_extra(
+        &home2,
+        serde_json::json!({
+            "security": { "level": "off" },
+            "agents": {
+                "defaults": { "spill_retention_days": 3, "restrict_to_workspace": true },
+                "discipline": { "enabled": true }
+            }
+        }),
+    );
+    let shared2 = shared_for(&home2);
+    let main_loop2 = build_agent_loop(&shared2).expect("main loop builds (explicit)");
+    assert!(
+        main_loop2
+            .discipline_state()
+            .expect("discipline wired (explicit)")
+            .restrict_exec(),
+        "off + 显式 restrict=true → 显式键照读（围栏不随档位放开）"
+    );
+
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home2);
+}

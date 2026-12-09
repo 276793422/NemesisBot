@@ -213,6 +213,9 @@ const COMPLIANCE_SCOPE_CMDS: &[&str] = &[
     "evidence",
 ];
 
+/// 无状态 handler（`_priv` 占位）；derive Copy 是为了 spawn_blocking
+/// 闭包能按值带走实例（BUG-20261208-057：IO 命令臂整体移出 async worker）。
+#[derive(Clone, Copy)]
 pub struct SecurityHandler {
     _priv: (),
 }
@@ -257,13 +260,27 @@ impl ModuleHandler for SecurityHandler {
         ctx: &RequestContext,
     ) -> Result<Option<serde_json::Value>, String> {
         let workspace = require_workspace(ctx)?;
+        // BUG-20261208-057：以下 IO 命令臂经 spawn_blocking 移出 async worker
+        // （config/audit jsonl/审批与 eval 规则文件/档位写；join 失败映射
+        // 命令名错误面）。纯内存臂（approvals.status/session_allow 系列/
+        // command_blocklist/credential_rules/signature_verify_status）不包。
         match cmd {
             #[cfg(feature = "security")]
-            "config.get" => self.config_get(workspace),
+            "config.get" => {
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.config_get(&ws))
+                    .await
+                    .map_err(|e| format!("security.config.get task join failed: {e}"))?
+            }
             #[cfg(feature = "security")]
             "config.save" => {
                 let data = data.ok_or("missing data")?;
-                self.config_save(workspace, &data)
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.config_save(&ws, &data))
+                    .await
+                    .map_err(|e| format!("security.config.save task join failed: {e}"))?
             }
             #[cfg(feature = "security")]
             "audit" => {
@@ -277,17 +294,39 @@ impl ModuleHandler for SecurityHandler {
                     .and_then(|d| d.get("offset"))
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as usize;
-                self.audit(workspace, limit, offset)
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.audit(&ws, limit, offset))
+                    .await
+                    .map_err(|e| format!("security.audit task join failed: {e}"))?
             }
             #[cfg(feature = "security")]
-            "stats" => self.stats(workspace),
+            "stats" => {
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.stats(&ws))
+                    .await
+                    .map_err(|e| format!("security.stats task join failed: {e}"))?
+            }
             // 审批记忆规则表管理（文件直读，与 config.get/audit 同形态；
             // 运行中的 gateway 经 HotReloader mtime 在下一次审批查询时自动
             // 感知 clear）。
             #[cfg(feature = "security")]
-            "approvals.list" => self.approvals_list(workspace),
+            "approvals.list" => {
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.approvals_list(&ws))
+                    .await
+                    .map_err(|e| format!("security.approvals.list task join failed: {e}"))?
+            }
             #[cfg(feature = "security")]
-            "approvals.clear" => self.approvals_clear(workspace),
+            "approvals.clear" => {
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.approvals_clear(&ws))
+                    .await
+                    .map_err(|e| format!("security.approvals.clear task join failed: {e}"))?
+            }
             // 条目级管理（SecurityView 表单 + 行级删除）：写入/删除走
             // nemesis-security 同源闸（安装类拒 + 危级静态闸 + 读侧死形态
             // 拒）——人工写入与「总是允许」自动写入同一准入，无旁路。
@@ -297,21 +336,27 @@ impl ModuleHandler for SecurityHandler {
                 let op = data
                     .get("op")
                     .and_then(|v| v.as_str())
-                    .ok_or("missing op")?;
+                    .ok_or("missing op")?
+                    .to_string();
                 let pattern = data
                     .get("pattern")
                     .and_then(|v| v.as_str())
-                    .ok_or("missing pattern")?;
+                    .ok_or("missing pattern")?
+                    .to_string();
                 let action = data
                     .get("action")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("allow");
-                let stored = nemesis_security::approval_rules::upsert_manual_rule(
-                    &approval_rules_path(workspace),
-                    op,
-                    pattern,
-                    action,
-                )?;
+                    .unwrap_or("allow")
+                    .to_string();
+                let path = approval_rules_path(workspace);
+                // BUG-20261208-057：规则表写入移出 async worker。
+                let stored = tokio::task::spawn_blocking(move || {
+                    nemesis_security::approval_rules::upsert_manual_rule(
+                        &path, &op, &pattern, &action,
+                    )
+                })
+                .await
+                .map_err(|e| format!("security.approvals.add task join failed: {e}"))??;
                 Ok(Some(
                     serde_json::json!({ "added": true, "pattern": stored }),
                 ))
@@ -322,23 +367,32 @@ impl ModuleHandler for SecurityHandler {
                 let op = data
                     .get("op")
                     .and_then(|v| v.as_str())
-                    .ok_or("missing op")?;
+                    .ok_or("missing op")?
+                    .to_string();
                 let pattern = data
                     .get("pattern")
                     .and_then(|v| v.as_str())
-                    .ok_or("missing pattern")?;
+                    .ok_or("missing pattern")?
+                    .to_string();
                 // 可选 scope：缺键/null = 全局规则身份；带串 = 任务内
                 // 规则身份——同 (op, pattern) 的全局/任务内是不同规则行。
                 let scope = data
                     .get("scope")
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty());
-                let removed = nemesis_security::approval_rules::remove_manual_rule(
-                    &approval_rules_path(workspace),
-                    op,
-                    pattern,
-                    scope,
-                )?;
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let path = approval_rules_path(workspace);
+                // BUG-20261208-057：规则表删除移出 async worker。
+                let removed = tokio::task::spawn_blocking(move || {
+                    nemesis_security::approval_rules::remove_manual_rule(
+                        &path,
+                        &op,
+                        &pattern,
+                        scope.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| format!("security.approvals.remove task join failed: {e}"))??;
                 Ok(Some(serde_json::json!({ "removed": removed })))
             }
             // eval 评估规则管理（SecurityView 评估规则 TAB）。数据半边单一
@@ -347,40 +401,74 @@ impl ModuleHandler for SecurityHandler {
             // rules_file_path 同一拼接点）。写命令语义镜像 CLI（add 冲突拒、
             // update/remove/set_enabled 不存在报错、reset 回内置默认集）。
             #[cfg(feature = "security")]
-            "eval_rules.list" => self.eval_rules_list(workspace),
+            "eval_rules.list" => {
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.eval_rules_list(&ws))
+                    .await
+                    .map_err(|e| format!("security.eval_rules.list task join failed: {e}"))?
+            }
             #[cfg(feature = "security")]
             "eval_rules.add" => {
                 let rule = eval_rules_payload(data)?;
-                self.eval_rules_add(workspace, rule)
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.eval_rules_add(&ws, rule))
+                    .await
+                    .map_err(|e| format!("security.eval_rules.add task join failed: {e}"))?
             }
             #[cfg(feature = "security")]
             "eval_rules.update" => {
                 let rule = eval_rules_payload(data)?;
-                self.eval_rules_update(workspace, rule)
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.eval_rules_update(&ws, rule))
+                    .await
+                    .map_err(|e| format!("security.eval_rules.update task join failed: {e}"))?
             }
             #[cfg(feature = "security")]
             "eval_rules.remove" => {
-                let id = require_str_field(data.as_ref(), "id")?;
-                self.eval_rules_remove(workspace, id)
+                let id = require_str_field(data.as_ref(), "id")?.to_string();
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.eval_rules_remove(&ws, &id))
+                    .await
+                    .map_err(|e| format!("security.eval_rules.remove task join failed: {e}"))?
             }
             #[cfg(feature = "security")]
             "eval_rules.set_enabled" => {
-                let id = require_str_field(data.as_ref(), "id")?;
+                let id = require_str_field(data.as_ref(), "id")?.to_string();
                 let enabled = data
                     .as_ref()
                     .and_then(|d| d.get("enabled"))
                     .and_then(|v| v.as_bool())
                     .ok_or("missing enabled")?;
-                self.eval_rules_set_enabled(workspace, id, enabled)
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.eval_rules_set_enabled(&ws, &id, enabled))
+                    .await
+                    .map_err(|e| format!("security.eval_rules.set_enabled task join failed: {e}"))?
             }
             #[cfg(feature = "security")]
-            "eval_rules.reset" => self.eval_rules_reset(workspace),
-            // 提示词安全常态化观测面（批三）：自动/手动 prompt 评估
+            "eval_rules.reset" => {
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.eval_rules_reset(&ws))
+                    .await
+                    .map_err(|e| format!("security.eval_rules.reset task join failed: {e}"))?
+            }
+            // #16 提示词安全常态化观测面（W2 批三）：自动/手动 prompt 评估
             // 报告清单（<workspace>/logs/eval/*_prompt/assessment.json 投影
             // ——`eval prompt` 的 slug 恒为 "prompt"，onboard/persona 自动
             // 触发与 CLI 手动跑同目录形态）。
             #[cfg(feature = "compliance")]
-            "prompt_eval.list" => self.prompt_eval_list(workspace),
+            "prompt_eval.list" => {
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.prompt_eval_list(&ws))
+                    .await
+                    .map_err(|e| format!("security.prompt_eval.list task join failed: {e}"))?
+            }
             // 免打扰开关状态（运行期投影透传；config.get 的 approvals
             // 段是持久真相源，enabled 可能已被 config.save 热翻）。
             #[cfg(feature = "security")]
@@ -417,6 +505,8 @@ impl ModuleHandler for SecurityHandler {
             // 总览页聚合快照（全部只读；层开关/审计计数/链/estop/Plan/
             // Full Access/免打扰/签名/⑦ scanner/总闸/executor 十一段）。
             #[cfg(feature = "security")]
+            // overview 在 compliance 合并后含 quarantine_snapshot await
+            // （async fn）——不适用 spawn_blocking 包裹，直调 await。
             "overview" => self.overview(ctx, workspace).await,
             // 第②层页：内置命令黑名单只读快照（§2.7 核实：编译期静态表，
             // 扩展 API 生产零接线——`extra_wired:false` 供层页诚实注记）。
@@ -436,7 +526,14 @@ impl ModuleHandler for SecurityHandler {
             // 传 workspace 会写 `{home}/workspace/config.json`，保存永不
             // 生效（第二轮自查抓出的缺陷，2026-11-21 修复）。
             #[cfg(feature = "security")]
-            "exec_deny_list" => Ok(Some(self.exec_deny_list(require_home(ctx)?)?)),
+            "exec_deny_list" => {
+                let home = require_home(ctx)?.to_string();
+                let this = *self;
+                let v = tokio::task::spawn_blocking(move || this.exec_deny_list(&home))
+                    .await
+                    .map_err(|e| format!("security.exec_deny_list task join failed: {e}"))??;
+                Ok(Some(v))
+            }
             #[cfg(feature = "security")]
             "exec_deny_set" => {
                 let data = data.ok_or("missing data")?;
@@ -450,18 +547,33 @@ impl ModuleHandler for SecurityHandler {
                         })
                         .unwrap_or_default()
                 };
-                Ok(Some(self.exec_deny_set(
-                    require_home(ctx)?,
-                    parse_list("disabled"),
-                    parse_list("extra"),
-                )?))
+                let home = require_home(ctx)?.to_string();
+                let disabled = parse_list("disabled");
+                let extra = parse_list("extra");
+                let this = *self;
+                let v =
+                    tokio::task::spawn_blocking(move || this.exec_deny_set(&home, disabled, extra))
+                        .await
+                        .map_err(|e| format!("security.exec_deny_set task join failed: {e}"))??;
+                Ok(Some(v))
             }
             #[cfg(feature = "security")]
-            "level.get" => self.level_get(require_home(ctx)?),
+            "level.get" => {
+                let home = require_home(ctx)?.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.level_get(&home))
+                    .await
+                    .map_err(|e| format!("security.level.get task join failed: {e}"))?
+            }
             #[cfg(feature = "security")]
             "level.set" => {
                 let data = data.ok_or("missing data")?;
-                Ok(Some(self.level_set(ctx, &data)?))
+                let ctx2 = ctx.clone();
+                let this = *self;
+                let v = tokio::task::spawn_blocking(move || this.level_set(&ctx2, &data))
+                    .await
+                    .map_err(|e| format!("security.level.set task join failed: {e}"))??;
+                Ok(Some(v))
             }
             #[cfg(feature = "compliance")]
             "response.config" => Ok(Some(self.response_config(ctx, data.as_ref())?)),

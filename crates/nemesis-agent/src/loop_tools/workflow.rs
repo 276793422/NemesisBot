@@ -377,8 +377,8 @@ impl WorkflowTool {
                     .to_string()
             })?;
 
-        let applied = store
-            .apply(&self.engine, &name)
+        // BUG-20261207-003:apply 内含韧性删除+persist 重 IO,守卫 offload 不堵 agent loop worker。
+        let applied = nemesis_utils::blocking::run_off_worker(|| store.apply(&self.engine, &name))
             .map_err(|e| format!("apply draft '{}': {}", name, e))?;
 
         let hint = if applied.replaced_existing {

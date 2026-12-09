@@ -1,7 +1,8 @@
 //! 原生插件库开关（本地 C-ABI 插件 DLL 的启用/停用持久化）。
 //!
-//! 七个原生插件（plugin_ui / plugin_onnx / eval_monitor_dll / plugin_wasm /
-//! plugin_vm / plugin_roaming / plugin_resources）共用一份开关文件
+//! 八个原生插件（plugin_ui / plugin_onnx / eval_monitor_dll / plugin_wasm /
+//! plugin_vm / plugin_roaming / plugin_resources / plugin_mail；BUG-20261205-069：
+//! PluginMail 加入后模块头计数未更新）共用一份开关文件
 //! `<workspace>/config/config.plugin.native.json`（独立
 //! 配置文件作为长期记忆；2026-10-22 前身文件名 `plugins_native.json`，
 //! 首次读取时惰性迁移改名，见 [`migrate_legacy_file`]）。schema：

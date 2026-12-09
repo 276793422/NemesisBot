@@ -140,6 +140,8 @@ async fn bridge_socket_loop(socket: WebSocket, relay: Arc<RelayServer>) {
         node_type,
         rpc_port,
         addresses,
+        professions,
+        tier,
     } = hello
     else {
         return; // unreachable：上面只放行 hello
@@ -158,6 +160,8 @@ async fn bridge_socket_loop(socket: WebSocket, relay: Arc<RelayServer>) {
             node_type: node_type.clone().unwrap_or_else(|| "node".to_string()),
             rpc_port: rpc_port.unwrap_or(0),
             addresses: addresses.clone().unwrap_or_default(),
+            professions: professions.clone().unwrap_or_default(),
+            tier: tier.clone(),
         }),
         _ => None,
     };

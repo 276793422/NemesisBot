@@ -338,11 +338,22 @@ pub(super) fn persist_unknowns(
     if unknowns.is_empty() {
         return;
     }
+    // BUG-20261207-005:去重对齐消费侧逐行解析(finish.rs 同款 strip_prefix
+    // 语义),只扫 system 评论——substring contains 会把「新 unknown 是历史
+    // unknown 前缀」与「人工回复引用标记原文」误判已落,FINISH 谓词 ④
+    // 漏看未裁决批次提前收口。
     let seen: Vec<String> = store
         .list_comments(issue_id)
         .unwrap_or_default()
         .into_iter()
+        .filter(|c| c.author.kind == "system")
         .map(|c| c.content)
+        .flat_map(|content| {
+            content
+                .lines()
+                .map(|l| l.trim().to_string())
+                .collect::<Vec<_>>()
+        })
         .collect();
     let fresh: Vec<&str> = unknowns
         .iter()
@@ -352,7 +363,7 @@ pub(super) fn persist_unknowns(
                 return false;
             }
             let marker = format!("unknown: {u}");
-            !seen.iter().any(|c| c.contains(&marker))
+            !seen.iter().any(|l| l == &marker)
         })
         .collect();
     if fresh.is_empty() {

@@ -463,6 +463,58 @@ async fn build_agent_loop_gc_armed_without_cluster() {
     );
 }
 
+// BUG-20261207-028 回归钉（028 同族横扫）：boot standalone（gc 装配）+
+// **运行期** config 翻转 cluster.enabled=true（托盘/仪表盘 start 同款先写
+// config）→ gc_now 必须被门闸否决。boot 快照回归（无门闸）在此红：armed
+// 且无门闸 → sweep 照常执行（skipped=None 而非「门闸否决」）。
+#[tokio::test]
+async fn build_agent_loop_gc_gate_vetoes_after_runtime_cluster_start() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().to_path_buf();
+    write_model_config(
+        &home,
+        serde_json::json!({
+            "checkpoint": { "gc": { "enabled": true, "keep_turns": 10, "keep_days": 1 } }
+        }),
+    );
+
+    let built = build_agent_loop(&make_shared(&home)).expect("standalone build must succeed");
+    let store = built
+        .checkpoint_store()
+        .expect("main loop must carry a checkpoint store");
+    assert!(store.gc_armed(), "前置：standalone 装配 gc");
+
+    // 运行期翻转（托盘/仪表盘 start 的 config 先写语义）。
+    write_model_config(
+        &home,
+        serde_json::json!({
+            "checkpoint": { "gc": { "enabled": true, "keep_turns": 10, "keep_days": 1 } },
+            "cluster": { "enabled": true }
+        }),
+    );
+    let report = store.gc_now();
+    assert!(
+        report.skipped.as_deref().unwrap_or("").contains("门闸否决"),
+        "运行期集群入队后 sweep 必须被门闸否决（BUG-95 双写入者），实际: {:?}",
+        report.skipped
+    );
+
+    // 运行期停集群（config 回写 false）→ 门闸放行恢复（空 store 走
+    // 「无需清扫」跳过——与门闸否决原因区分，证门闸真的开了）。
+    write_model_config(
+        &home,
+        serde_json::json!({
+            "checkpoint": { "gc": { "enabled": true, "keep_turns": 10, "keep_days": 1 } }
+        }),
+    );
+    let after = store.gc_now();
+    assert_ne!(
+        after.skipped.as_deref().unwrap_or(""),
+        "gc 门闸否决（集群运行中，双写入者闸）",
+        "停集群后门闸必须放行"
+    );
+}
+
 // =========================================================================
 // codemode 装配期注册回归（默认开）：
 // - 默认 config（缺 codemode 键）装配后 code_run 已注册（serde default true）；

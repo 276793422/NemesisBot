@@ -153,9 +153,12 @@ impl ExpertsStore {
 
     /// 名字 → slug。ASCII 可辨名直通 sanitize；中文名/纯符号名 sanitize
     /// 成下划线串（不可辨且易撞）——退化为 `expert-<millis>` 时间戳形态。
+    /// 可辨性判定必须看原始 name（BUG-20261206-089）：sanitize 非 ASCII
+    /// 消歧分支追加的 hex16 后缀是 ASCII 字母数字，按输出判定会把纯中文名
+    /// 误判可辨直通、产出 `_` 前缀 slug 撞保留名守卫（创建恒败）。
     fn slug_for_name(name: &str) -> String {
         let base = nemesis_utils::sanitize::sanitize_path_segment(name);
-        let has_alnum = base.chars().any(|c| c.is_ascii_alphanumeric());
+        let has_alnum = name.chars().any(|c| c.is_ascii_alphanumeric());
         if has_alnum && base != "_" {
             base
         } else {
@@ -417,7 +420,11 @@ impl ExpertsStore {
         if !dir.is_dir() {
             return Err(format!("专家 '{}' 目录缺席", resolved.slug));
         }
-        if nemesis_utils::fsutil::remove_dir_all_resilient(&dir) {
+        // BUG-20261207-001：守卫 offload——韧性删除睡眠退避不堵 async
+        // 调用方 worker（WSAPI experts.remove 链直跑）。
+        if nemesis_utils::blocking::run_off_worker(|| {
+            nemesis_utils::fsutil::remove_dir_all_resilient(&dir)
+        }) {
             Ok(())
         } else {
             Err(format!(

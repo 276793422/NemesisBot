@@ -1894,3 +1894,43 @@ async fn test_poll_loop_dedup_hit_marks_duplicate_uid_seen() {
 
     ch.stop().await.unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261206-072：`~` 前缀证书路径构造期展开（154 单一真相源）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bug072_ca_cert_path_tilde_expands_home() {
+    // `~` 前缀在 new() 入口归一展开；期望值经同源 expand_tilde 计算
+    //（不硬编码 home 路径）。
+    let config = EmailConfig {
+        imap_host: "imap.example.com".to_string(),
+        smtp_host: "smtp.example.com".to_string(),
+        imap_username: "user".to_string(),
+        imap_password: "pass".to_string(),
+        imap_tls: true,
+        ca_cert_path: "~/certs/ca.pem".to_string(),
+        ..Default::default()
+    };
+    let ch = EmailChannel::new(config, test_sender()).unwrap();
+    let expected = nemesis_config::expand_tilde("~/certs/ca.pem")
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(ch.config.ca_cert_path, expected);
+    assert!(!ch.config.ca_cert_path.starts_with('~'), "字面 ~ 应已展开");
+}
+
+#[test]
+fn bug072_ca_cert_path_plain_form_unchanged() {
+    // 非 ~ 形态字节不变（展开 no-op 邻接契约锁）。
+    let config = EmailConfig {
+        imap_host: "imap.example.com".to_string(),
+        smtp_host: "smtp.example.com".to_string(),
+        imap_username: "user".to_string(),
+        imap_password: "pass".to_string(),
+        ca_cert_path: "/etc/ssl/ca.pem".to_string(),
+        ..Default::default()
+    };
+    let ch = EmailChannel::new(config, test_sender()).unwrap();
+    assert_eq!(ch.config.ca_cert_path, "/etc/ssl/ca.pem");
+}

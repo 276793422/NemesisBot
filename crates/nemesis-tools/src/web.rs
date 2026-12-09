@@ -158,7 +158,11 @@ impl Tool for WebFetchTool {
                     Err(e) => ToolResult::error(&e),
                 }
             }
-            Ok(Err(e)) => ToolResult::error(&format!("request failed: {}", e)),
+            // BUG-20261208-055：reqwest 错误串嵌完整 URL（含 query 凭据），真相源脱敏。
+            Ok(Err(e)) => ToolResult::error(&format!(
+                "request failed: {}",
+                nemesis_utils::http_redact::reqwest_error_for_log(&e)
+            )),
             Err(_) => ToolResult::error(&format!(
                 "request timed out after {}s",
                 request_timeout.as_secs()

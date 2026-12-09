@@ -448,6 +448,38 @@ pub(crate) fn diverged_verdict(
     DivergedVerdict::ReleaseMerged
 }
 
+/// 挂起预检的门内动作（BUG-20261207-024：收敛 Upsert 必须采纳 VM 指纹
+/// 进基线静默收敛——放回分类会因 VM 偏离基线再判 Conflict，审批卡无限重弹）。
+#[derive(Debug, PartialEq)]
+pub(crate) enum ParkedGateAction {
+    /// 继续挂起（宿主没再动）。
+    KeepParked,
+    /// 采纳收敛指纹（值 = VM 当前指纹）进基线，解挂且不进分类。
+    AdoptConverged(String),
+    /// 解挂放回正常分类推进（手动合并完成）。
+    ReleaseMerged,
+    /// 解挂放回正常分类（Delete 收敛走 DeleteOnVm 幂等终止 / 扫描后
+    /// 文件消失的窄竞态按实际磁盘态走）。
+    ReleaseConverged,
+}
+
+pub(crate) fn parked_gate_action(
+    kind: &HostChangeKind,
+    entry: &DivergedEntry,
+    host_sha: Option<&str>,
+    vm_sha: Option<&str>,
+) -> ParkedGateAction {
+    match diverged_verdict(entry, host_sha, vm_sha) {
+        DivergedVerdict::KeepParked => ParkedGateAction::KeepParked,
+        DivergedVerdict::ReleaseConverged if *kind == HostChangeKind::Upsert => match vm_sha {
+            Some(v) => ParkedGateAction::AdoptConverged(v.to_string()),
+            None => ParkedGateAction::ReleaseConverged,
+        },
+        DivergedVerdict::ReleaseConverged => ParkedGateAction::ReleaseConverged,
+        DivergedVerdict::ReleaseMerged => ParkedGateAction::ReleaseMerged,
+    }
+}
+
 /// git check-ignore 批量过滤（commit 侧 gitignore 双向生效）。`None` =
 /// git 不可用/调用失败/超时（诚实降级：调用方不过滤 + warn）；`Some` =
 /// 命中忽略规则的 rel 集合（可为空）。
@@ -986,19 +1018,33 @@ pub async fn open_work_gate(
     let mut diverged_dirty = false;
     let mut parked_count = 0usize;
     let mut effective: Vec<HostChange> = Vec::with_capacity(changes.len());
+    // 收敛解挂采纳表（BUG-20261207-024）：收敛时把 VM 指纹吸进基线，
+    // 防解挂后重分类再判 Conflict → 审批卡无限重弹
+    let mut converged_adopt: BTreeMap<String, String> = BTreeMap::new();
     for ch in &changes {
         if let Some(entry) = diverged.get(&ch.rel).cloned() {
             let host_sha = hash_host_file(project_path, &ch.rel).await;
             let vm_sha = vm_shas.get(&ch.rel).cloned().flatten();
-            match diverged_verdict(&entry, host_sha.as_deref(), vm_sha.as_deref()) {
-                DivergedVerdict::KeepParked => {
+            match parked_gate_action(&ch.kind, &entry, host_sha.as_deref(), vm_sha.as_deref()) {
+                ParkedGateAction::KeepParked => {
                     parked_count += 1;
+                    continue;
+                }
+                ParkedGateAction::AdoptConverged(v) => {
+                    diverged.remove(&ch.rel);
+                    diverged_dirty = true;
+                    tracing::info!(
+                        project = %project_id,
+                        file = %ch.rel,
+                        "[vm_sync] 挂起文件两侧内容已一致，采纳收敛指纹进基线静默收敛"
+                    );
+                    converged_adopt.insert(ch.rel.clone(), v);
                     continue;
                 }
                 verdict => {
                     diverged.remove(&ch.rel);
                     diverged_dirty = true;
-                    if matches!(verdict, DivergedVerdict::ReleaseMerged) {
+                    if matches!(verdict, ParkedGateAction::ReleaseMerged) {
                         tracing::info!(
                             project = %project_id,
                             file = %ch.rel,
@@ -1080,6 +1126,17 @@ pub async fn open_work_gate(
     // 每轮都会重新进嫌疑清单、每轮重新哈希（假阳性永不收敛）。
     if !aligned.is_empty() {
         for (rel, m) in scan_meta_for(project_path, &aligned).await? {
+            host_meta.insert(rel, m);
+        }
+    }
+    // 收敛采纳：基线吸到 VM 指纹 + host_meta 补扫（下轮 aligned 短路静默；
+    // 冲突在场也照常落盘——persist 在冲突早退之前）
+    if !converged_adopt.is_empty() {
+        for (rel, sha) in &converged_adopt {
+            files.insert(rel.clone(), sha.clone());
+        }
+        let rels: Vec<String> = converged_adopt.keys().cloned().collect();
+        for (rel, m) in scan_meta_for(project_path, &rels).await? {
             host_meta.insert(rel, m);
         }
     }

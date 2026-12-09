@@ -367,6 +367,20 @@ fn create_chinese_name_gets_timestamp_slug() {
     assert_eq!(s.lookup("紫微斗数大师").unwrap().slug, e.slug);
 }
 
+/// BUG-20261206-089 混合名边界：含 ASCII 字母数字的名字不走时间戳退化，
+/// 直通 sanitize 输出（hash 消歧形态含 hex 也照直通）；显示名 lookup 往返
+/// 一致。纯中文名退化路径由上一测试钉住。
+#[test]
+fn create_mixed_ascii_chinese_name_passes_through_sanitize_output() {
+    let (_t, s) = store();
+    let e = s.create(&up("coder紫微", "p")).unwrap();
+    let expected = nemesis_utils::sanitize::sanitize_path_segment("coder紫微");
+    assert_eq!(e.slug, expected, "混合名直通 sanitize 输出");
+    assert!(!e.slug.starts_with("expert-"));
+    assert!(s.get(&e.slug).is_ok());
+    assert_eq!(s.lookup("coder紫微").unwrap().slug, e.slug);
+}
+
 // ---------------------------------------------------------------------------
 // 保留域 slug 拒绝（BUG-20261114-016）：`_` 前缀用户名 + Windows 保留设备
 // 名（sanitize 中和插 `_`）在 create 出口诚实拒绝——否则落盘成 list 跳过、

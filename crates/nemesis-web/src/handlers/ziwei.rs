@@ -136,22 +136,23 @@ impl ZiweiHandler {
     }
 }
 
-/// 急停活性闸（同族board 的 `refuse_dispatch_when_estopped`，EST-01/02
-/// 横扫加固）：estop 生效中拒绝紫微活性面（attach 注入 / invoke 远程调用 /
-/// resolve 活体扫描）。estop 卸载（nemesis-ziwei estop_hook）只在触发上升沿
-/// 执行一次——闸住 estop 期间新建会话 = 堵「estop 中 attach 的会话永不被
-/// 卸载」的洞。
-fn refuse_active_when_estopped(ctx: &RequestContext) -> Result<(), String> {
-    if ctx
-        .state
-        .estop
-        .as_ref()
-        .map(|e| e.is_engaged())
-        .unwrap_or(false)
-    {
+/// BUG-20261209-002：紫微向导中会触及活体进程（注入/读内存/挂钩）的步骤单一真相源（WSAPI 与 /api/internal 共用）。
+pub(crate) fn is_estop_blocked_setup_step(step: &str) -> bool {
+    matches!(step, "select_target" | "snapshot" | "diff_window")
+}
+
+/// BUG-20261209-002：急停活性闸单点（WSAPI 与 /api/internal 共用），estop 生效中拒绝注入/活体扫描/调用/活体向导步。
+pub(crate) fn refuse_active_if_estopped(
+    estop: Option<&std::sync::Arc<nemesis_agent::estop::EstopState>>,
+) -> Result<(), String> {
+    if estop.map(|e| e.is_engaged()).unwrap_or(false) {
         return Err("⛔ 急停（E-STOP）生效中：紫微注入/调用面被拒绝（先释放急停）".to_string());
     }
     Ok(())
+}
+
+fn refuse_active_when_estopped(ctx: &RequestContext) -> Result<(), String> {
+    refuse_active_if_estopped(ctx.state.estop.as_ref())
 }
 
 #[async_trait::async_trait]
@@ -207,16 +208,11 @@ impl ModuleHandler for ZiweiHandler {
         if !zcfg.enabled {
             return Err(GATE_CLOSED_MSG.to_string());
         }
-        // 急停活性闸：estop 生效中拒绝触及目标进程的命令（attach 注入 /
-        // invoke 远程调用 / resolve 活体扫描）。紫微的 estop 卸载只在触发
-        // 上升沿跑一次（nemesis-ziwei estop_hook）——不闸 attach 的话，
-        // estop 期间新建的会话在下降沿前永不被卸载；estop 期间向目标进程
-        // 注入 payload 也直接违背急停冻结语义。同族board 的
-        // refuse_dispatch_when_estopped（EST-01/02 横扫加固）。
-        // 放行面：detach（降险动作，与 estop 卸载同向）、list/show/status/
-        // remove/verify/recover*/setup.*（离线本地件）、refresh（agent 侧
-        // 工具注册元数据——estop 已冻结 dispatch，注册的工具调不动）。
-        if matches!(cmd, "attach" | "invoke" | "resolve") {
+        // BUG-20261209-002：急停活性闸覆盖 attach/invoke/resolve 及向导活体三步（select_target/snapshot/diff_window）。
+        let is_active_setup = cmd
+            .strip_prefix("setup.")
+            .is_some_and(is_estop_blocked_setup_step);
+        if matches!(cmd, "attach" | "invoke" | "resolve") || is_active_setup {
             refuse_active_when_estopped(ctx)?;
         }
 

@@ -110,12 +110,16 @@ pub async fn run(action: AuthAction, local: bool) -> Result<()> {
             print!("Enter {} API token (from {}): ", provider, display_name);
             io::stdout().flush().ok();
             let mut token = String::new();
-            io::stdin().read_line(&mut token).ok();
+            // BUG-20261207-036：读错误不得 .ok() 吞噬；空输入取消（EOF/回车）
+            // 按 BUG-20261204-007 同文件 CLI 族契约 bail——登录未发生=失败，
+            // print+Ok(0) 会让 `auth login && 下一步` 脚本链无凭据继续走。
+            io::stdin()
+                .read_line(&mut token)
+                .map_err(|e| anyhow::anyhow!("reading token from stdin: {e}"))?;
             let token = token.trim().to_string();
 
             if token.is_empty() {
-                println!("No token entered. Login cancelled.");
-                return Ok(());
+                anyhow::bail!("No token entered. Login cancelled.");
             }
 
             let cred = nemesis_auth::AuthCredential::login_paste_token(&provider, &token)

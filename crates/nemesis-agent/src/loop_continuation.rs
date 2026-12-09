@@ -1509,6 +1509,48 @@ fn focus_result_if_buried(
     }
 }
 
+/// 快照回填转 history（BUG-20261209-020）：bus.rs `run_continuation_turn`
+/// store 空臂把快照消息转回 `ConversationTurn`——user 轮按序数补挂
+/// `image_refs_by_user_turn` 每轮引用（user 轮判定与
+/// [`derive_image_refs_by_user_turn`] 同源：role=="user" 且无
+/// tool_call_id）。此前恒空，多轮带图会话经回填沿更早轮图片无声丢失
+/// （四轮盲审修的磁盘恢复同类丢失面在本臂的残留；旧路径以消息字节
+/// 保真，本臂转换后反劣化）。快照引用少于 user 轮数（旧单层快照
+/// refs_by_turn 为空 / 手改损坏）时多出的轮诚实缺省——与
+/// [`rehydrate_images_by_user_turn`] 同纪律；结果点兜底图片仍走
+/// fallback_images（调用方），正常路径同形态。
+pub(crate) fn backfill_turns_from_snapshot(
+    messages: &[LlmMessage],
+    refs_by_turn: &[Vec<String>],
+) -> Vec<crate::types::ConversationTurn> {
+    let mut turn_idx = 0usize;
+    messages
+        .iter()
+        .filter(|m| m.role != "system")
+        .map(|m| {
+            let is_user_turn = m.role == "user" && m.tool_call_id.is_none();
+            let image_refs = if is_user_turn {
+                let refs = refs_by_turn.get(turn_idx).cloned().unwrap_or_default();
+                turn_idx += 1;
+                refs
+            } else {
+                Vec::new()
+            };
+            crate::types::ConversationTurn {
+                role: m.role.clone(),
+                content: m.content.clone(),
+                tool_calls: m.tool_calls.clone().unwrap_or_default(),
+                tool_call_id: m.tool_call_id.clone(),
+                timestamp: chrono::Local::now().to_rfc3339(),
+                reasoning_content: m.reasoning_content.clone(),
+                tool_name: None,
+                tool_result_projection: None,
+                image_refs,
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn apply_real_result_to_history(
     history: &mut Vec<crate::types::ConversationTurn>,
     tool_call_id: &str,
@@ -1645,6 +1687,11 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
     // 一致（接活前主循环/续行恒 0.7；接活后续行跟随配置值，缺键 0.7
     // 零漂移）。
     temperature: f32,
+    // BUG-20261208-068：全局 agent 事件广播 sender（WASM 观察者通道消费）。
+    // 续行轮与主循环轮并排广播 LlmRequestStarted——此前只有 legacy
+    // ObserverEvent::LlmRequest，B47 声称的 1:1 对齐在续行位点是盲区。
+    // None（未装配：CLI / B 端 worker / 单元测试）= 静默 no-op。
+    agent_event_tx: Option<tokio::sync::broadcast::Sender<nemesis_types::agent::AgentEvent>>,
 ) {
     // Generate trace_id for observer event correlation.
     let trace_id = format!(
@@ -1879,6 +1926,19 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
             let mgr = Arc::clone(mgr);
             tokio::spawn(async move { mgr.emit(event).await });
         }
+        // BUG-20261208-068：与上方 legacy ObserverEvent::LlmRequest 并排广播
+        // AgentEvent::LlmRequestStarted（零内容体：只带计数/模型/轮次；
+        // 会话键与上方 ConversationStart 观察事件同形）。
+        if let Some(tx) = agent_event_tx.as_ref() {
+            let _ = tx.send(nemesis_types::agent::AgentEvent::LlmRequestStarted {
+                session_key: format!("continuation-{task_id}"),
+                chat_id: String::new(),
+                model: model.to_string(),
+                message_count: messages.len(),
+                tool_count: 0,
+                round: iteration as u32,
+            });
+        }
 
         let round_start = std::time::Instant::now();
         // options 显式带 cap（此前 None = lane 默认，截断不可知）。
@@ -1987,12 +2047,18 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
             // 升档只影响下一迭代请求的 max_tokens；本轮已截断正文照常入
             // 对话续写（已有半截不丢）。升不了档（到顶）= 维持现档继续，
             // iteration 预算照旧兜底。
-            let next = (effective_cap * 2).max(crate::r#loop::length_escalation::ESCALATION_FLOOR);
-            if cap_escalations < MAX_CAP_ESCALATIONS && next <= max_tokens_ceiling {
+            // BUG-20261208-075：同源封顶钳至 wire u32::MAX 并用 checked_mul 防翻倍溢出与虚升档。
+            let effective_ceiling = max_tokens_ceiling.min(u32::MAX as u64);
+            if let Some(next) = effective_cap
+                .checked_mul(2)
+                .map(|n| n.max(crate::r#loop::length_escalation::ESCALATION_FLOOR))
+                && cap_escalations < MAX_CAP_ESCALATIONS
+                && next <= effective_ceiling
+            {
                 cap_escalations += 1;
                 warn!(
                     "[Continuation] task {task_id} 续写撞 max_tokens 顶（{effective_cap}），\
-                     翻倍至 {next} 续写（第 {cap_escalations}/{MAX_CAP_ESCALATIONS} 次升档，封顶 {max_tokens_ceiling}）"
+                     翻倍至 {next} 续写（第 {cap_escalations}/{MAX_CAP_ESCALATIONS} 次升档，封顶 {effective_ceiling}）"
                 );
                 effective_cap = next;
             }

@@ -854,3 +854,68 @@ async fn plan_mode_blocks_tools_projecting_file_write_override() {
         "被拦工具不得真实执行，实际: {out}"
     );
 }
+
+/// 分发闸行为面（BUG-20261209-014 回归锁）：第三臂写类判定反转后，
+/// 非读类操作档的活工具在 plan 模式必须被拦——枚举法时代漏臂的活工具：
+/// i2c/spi（HardwareI2C/HardwareSPI 档，hardware enabled 部署的
+/// stale-cache 调用此前静默过闸直写硬件总线）、ziwei_bridge（Ziwei 档）、
+/// forge（旧无静态表条目 → None 放行；同批补表 ProcessExec）。四者全部
+/// 走静态表档位端到端钉闸臂方向；同族声明档漏臂（selfupdate_apply →
+/// SystemInstall 注册期声明）经同一 `Some(_) => true` 臂生效，闸臂消费
+/// 的 Option 档位不区分声明/静态来源，此处不再重复进程级声明状态。
+/// 正对照：NetworkRequest 档的未供给工具（cluster_rpc）维持放行——
+/// 反转只收写面，不没收 plan 契约内的联网面。五者在 plan 模式均不供给
+/// （ziwei/forge 另受 feature+config 双闸），拦的只是 stale-cache 调用。
+#[tokio::test]
+async fn plan_mode_blocks_non_read_operation_class_tools() {
+    let mut al = f1_loop();
+    for name in ["i2c", "spi", "ziwei_bridge", "forge"] {
+        al.register_tool(name.to_string(), Box::new(EchoTool));
+    }
+    al.register_tool("cluster_rpc".to_string(), Box::new(EchoTool));
+    al.set_mode_with_event(
+        crate::types::AgentMode::Plan,
+        "agent:main:session:f1",
+        "web:f1",
+    );
+    let ctx = RequestContext::new("web", "f1chat", "f1user", "agent:main:session:f1");
+
+    let blocked = [
+        ("call_i2c", "i2c", r#"{"action": "read", "addr": "0x40"}"#),
+        ("call_spi", "spi", r#"{"action": "transfer", "data": [1]}"#),
+        ("call_zw", "ziwei_bridge", r#"{"op": "attach"}"#),
+        (
+            "call_fg",
+            "forge",
+            r#"{"action": "build_mcp", "mode": "install"}"#,
+        ),
+    ];
+    for (id, name, args) in blocked {
+        let tc = ToolCallInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: args.to_string(),
+        };
+        let out = al.handle_tool_call(&tc, &ctx).await;
+        assert!(
+            out.contains("Plan mode") && out.contains("/build"),
+            "Plan 模式下 {name}（非读类操作档）必须被拦，实际: {out}"
+        );
+        assert!(
+            !out.contains("echo_ok"),
+            "被拦工具 {name} 不得真实执行，实际: {out}"
+        );
+    }
+
+    // 正对照：NetworkRequest 档（plan 契约内允许联网）未供给工具放行。
+    let tc = ToolCallInfo {
+        id: "call_cr".to_string(),
+        name: "cluster_rpc".to_string(),
+        arguments: r#"{"action": "status"}"#.to_string(),
+    };
+    let out = al.handle_tool_call(&tc, &ctx).await;
+    assert!(
+        out.contains("echo_ok") && !out.contains("Plan mode"),
+        "Plan 模式下 NetworkRequest 档工具（cluster_rpc）必须放行，实际: {out}"
+    );
+}

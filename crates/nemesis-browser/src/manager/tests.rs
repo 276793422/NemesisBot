@@ -379,3 +379,42 @@ fn sessions_snapshot_and_owner_of_project_owner() {
     assert_eq!(m.owner_of("bS1").as_deref(), Some("root-a"));
     assert_eq!(m.owner_of("bS2"), None);
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261206-072：`~` 前缀自定义浏览器路径先展开再查存在性
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bug072_tilde_override_expands_before_existence_check() {
+    // override 臂：~ 前缀先展开，不存在路径的错误信息带展开后绝对路径
+    //（字面 ~ 形态消失 = 展开确实发生的可观测证据）。
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager_with(dir.path().to_path_buf(), BrowserPrefs::default());
+    let err = m
+        .resolve_browser(None, Some("~/no/such/bug072-browser.exe"))
+        .unwrap_err();
+    let expected = nemesis_config::expand_tilde("~/no/such/bug072-browser.exe");
+    assert_eq!(
+        err,
+        format!("自定义浏览器路径不存在: {}", expected.display())
+    );
+    assert!(!err.contains("~"), "字面 ~ 应已展开: {err}");
+}
+
+#[test]
+fn bug072_tilde_prefs_executable_expands_before_existence_check() {
+    // prefs.executable 臂（config 配置形态）同款。
+    let dir = tempfile::tempdir().unwrap();
+    let prefs = BrowserPrefs {
+        executable: "~/no/such/bug072-config-browser.exe".to_string(),
+        ..Default::default()
+    };
+    let m = manager_with(dir.path().to_path_buf(), prefs);
+    let err = m.resolve_browser(None, None).unwrap_err();
+    let expected = nemesis_config::expand_tilde("~/no/such/bug072-config-browser.exe");
+    assert_eq!(
+        err,
+        format!("配置的浏览器路径不存在: {}", expected.display())
+    );
+    assert!(!err.contains("~"), "字面 ~ 应已展开: {err}");
+}

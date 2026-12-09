@@ -1,7 +1,8 @@
 //! 覆盖率（2026-08-27）：server.rs 可达臂——
 //! - `serve_embedded_static` 的 workflow/chat/ 路径前缀规则（standalone 页壳）
 //! - bind 端口走查（2026-08-30 重写：49000~50000 带内循环往复 + 49001 让位
-//!   WebSocket 通道 + 带外线性小步，`bind_with_port_walk` / `port_walk_sequence`。
+//!   WebSocket 通道（BUG-20261205-008 起：预留开关化——通道禁用时 49001 是
+//!   普通候选）+ 带外线性小步，`bind_with_port_walk` / `port_walk_sequence`。
 //!   旧「占一端口期望 bind 失败」断言在走查引入后前提失效——walk 落到邻端口
 //!   成功 serve 导致测试永久挂死，已按新语义重写）。
 
@@ -115,12 +116,129 @@ async fn share_path_serves_standalone_share_shell() {
 }
 
 // ============================================================
+// /workflow-chat 与 /prompt-viewer 裸目录形态直达独立壳
+// （BUG-20261208-049，同 2b/2c 族：不加规则落 SPA fallback 出错页面）。
+// ============================================================
+
+#[tokio::test]
+async fn workflow_chat_bare_dir_serves_standalone_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let wc = dir.path().join("workflow-chat");
+    std::fs::create_dir_all(&wc).unwrap();
+    std::fs::write(
+        wc.join("index.html"),
+        "<!doctype html><html>wc shell</html>",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<!doctype html><html>dashboard</html>",
+    )
+    .unwrap();
+
+    let mut config = base_config("127.0.0.1:0");
+    config.static_files = Some(std::sync::Arc::new(DirectoryStaticFiles::new(dir.path())));
+    let server = WebServer::new(config);
+
+    for uri in ["/workflow-chat", "/workflow-chat/"] {
+        let app = server.build_router();
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK, "uri: {uri}");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            body.contains("wc shell"),
+            "uri {uri} must serve the workflow-chat shell, got: {}",
+            &body[..body.len().min(80)]
+        );
+        assert!(
+            !body.contains("dashboard"),
+            "uri {uri} must NOT fall through to the dashboard SPA shell"
+        );
+    }
+}
+
+#[tokio::test]
+async fn prompt_viewer_bare_dir_serves_standalone_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let pv = dir.path().join("prompt-viewer");
+    std::fs::create_dir_all(&pv).unwrap();
+    std::fs::write(
+        pv.join("index.html"),
+        "<!doctype html><html>pv shell</html>",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<!doctype html><html>dashboard</html>",
+    )
+    .unwrap();
+
+    let mut config = base_config("127.0.0.1:0");
+    config.static_files = Some(std::sync::Arc::new(DirectoryStaticFiles::new(dir.path())));
+    let server = WebServer::new(config);
+
+    for uri in ["/prompt-viewer", "/prompt-viewer/"] {
+        let app = server.build_router();
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK, "uri: {uri}");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            body.contains("pv shell"),
+            "uri {uri} must serve the prompt-viewer shell, got: {}",
+            &body[..body.len().min(80)]
+        );
+        assert!(
+            !body.contains("dashboard"),
+            "uri {uri} must NOT fall through to the dashboard SPA shell"
+        );
+    }
+}
+
+#[tokio::test]
+async fn workflow_chat_deeper_path_still_falls_to_spa() {
+    // /workflow-chat/foo 无应用内生产者：保持 SPA fallback 语义（同 /chat/foo）。
+    let dir = tempfile::tempdir().unwrap();
+    let wc = dir.path().join("workflow-chat");
+    std::fs::create_dir_all(&wc).unwrap();
+    std::fs::write(wc.join("index.html"), "<html>wc shell</html>").unwrap();
+    std::fs::write(dir.path().join("index.html"), "<html>dashboard</html>").unwrap();
+
+    let mut config = base_config("127.0.0.1:0");
+    config.static_files = Some(std::sync::Arc::new(DirectoryStaticFiles::new(dir.path())));
+    let server = WebServer::new(config);
+
+    let app = server.build_router();
+    let req = Request::builder()
+        .uri("/workflow-chat/foo")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(
+        body.contains("dashboard"),
+        "deeper path must keep SPA fallback semantics"
+    );
+}
+
+// ============================================================
 // port_walk_sequence（纯函数：走查序列生成）
 // ============================================================
 
 #[test]
 fn port_walk_sequence_in_range_starts_at_base_and_skips_49001() {
-    let seq = port_walk_sequence(49000);
+    let seq = port_walk_sequence(49000, true);
     // 1001 个带内端口去掉 49001 → 1000 个尝试
     assert_eq!(seq.len(), 1000);
     assert_eq!(seq[0], 49000);
@@ -134,7 +252,7 @@ fn port_walk_sequence_in_range_starts_at_base_and_skips_49001() {
 
 #[test]
 fn port_walk_sequence_wraps_from_top_back_to_bottom() {
-    let seq = port_walk_sequence(49999);
+    let seq = port_walk_sequence(49999, true);
     assert_eq!(seq[0], 49999);
     assert_eq!(seq[1], 50000);
     assert_eq!(seq[2], 49000, "must wrap back to range start (循环往复)");
@@ -150,25 +268,62 @@ fn port_walk_sequence_wraps_from_top_back_to_bottom() {
 
 #[test]
 fn port_walk_sequence_zero_is_single_os_random_bind() {
-    // 端口 0 = OS 随机分配：单次 bind，不进走查。
-    assert_eq!(port_walk_sequence(0), vec![0]);
+    // 端口 0 = OS 随机分配：单次 bind，不进走查（预留开关无关）。
+    assert_eq!(port_walk_sequence(0, true), vec![0]);
+    assert_eq!(port_walk_sequence(0, false), vec![0]);
 }
 
 #[test]
 fn port_walk_sequence_out_of_range_walks_linear_no_wrap() {
     // 带外低段：线性 +1，20 次封顶，不回绕。
-    let seq = port_walk_sequence(21000);
+    let seq = port_walk_sequence(21000, true);
     let expected: Vec<u16> = (21000..21020).collect();
     assert_eq!(seq, expected);
 
     // 带外高段：同样线性，不落入 49000 带。
-    let seq = port_walk_sequence(60000);
+    let seq = port_walk_sequence(60000, true);
     let expected: Vec<u16> = (60000..60020).collect();
     assert_eq!(seq, expected);
 
     // 线性段若扫过 49001 仍须让位（48990+11 = 49001 被剔除 → 19 个）。
-    let seq = port_walk_sequence(48990);
+    let seq = port_walk_sequence(48990, true);
     assert_eq!(seq.len(), 19, "linear walk passing 49001 must skip it");
+    assert!(!seq.contains(&49001));
+}
+
+// BUG-20261205-008 回归锁：预留开关两面的序列语义。
+#[test]
+fn port_walk_sequence_reservation_disabled_honors_explicit_49001_bug20261205_008() {
+    // 预留关（websocket 通道禁用）：49001 是普通候选——显式配置的 base
+    // 照常尝试，不预跳（修复前：无条件剔除 → 显式 49001 静默漂到 49002）。
+    let seq = port_walk_sequence(49001, false);
+    assert_eq!(
+        seq[0], 49001,
+        "explicit base 49001 must be attempted, not pre-skipped"
+    );
+    assert_eq!(
+        seq.iter().filter(|&&p| p == 49001).count(),
+        1,
+        "带内回绕语义不变：全带各出现一次"
+    );
+    assert_eq!(seq.len(), 1001, "no port removed when reservation off");
+    assert_eq!(*seq.last().unwrap(), 49000, "回绕收尾不变");
+
+    // 线性带外段穿过 49001 也不再剔除。
+    let seq = port_walk_sequence(48990, false);
+    let expected: Vec<u16> = (48990..49010).collect();
+    assert_eq!(seq, expected);
+}
+
+#[test]
+fn port_walk_sequence_reservation_enabled_keeps_skip_bug20261205_008() {
+    // 预留开（缺省/通道启用）：base=49001 本身被预跳，走查从 49002 起。
+    let seq = port_walk_sequence(49001, true);
+    assert_eq!(
+        seq[0], 49002,
+        "reserved base is pre-skipped, walk starts past it"
+    );
+    assert_eq!(seq.len(), 1000);
     assert!(!seq.contains(&49001));
 }
 

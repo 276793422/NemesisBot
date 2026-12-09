@@ -5,16 +5,19 @@
 //! （gateway 进程级 DoS）。不可信 YAML（远端安装的 SKILL.md frontmatter、
 //! 模型生成的工作流草稿等）喂给 serde_yaml 之前必须过词法上界闸。
 //!
-//! 度量件语义（上界估计器，不求精确）：flow 集合按括号字符计（同引号
-//! 闭合内的 `[`/`{` 是字面量，serde 不会为其递归）；块式嵌套按缩进宽度
-//! 计（2 字符一级，tab 按单字符保守计入）。取二者最大值。
+//! 度量件语义（上界估计器，不求精确）：flow 集合按括号字符计；块式嵌套
+//! 按缩进宽度计（2 字符一级，tab 按单字符保守计入）。取二者最大值。
 //!
-//! **引号状态逐行重置**（BUG-20261110-044 核心修复）：plain scalar 内的
-//! 撇号（`it's`/`don't`，真实 SKILL.md 描述里常见）会把幻影单引号跨行
-//! 永久开启——若引号状态跨行保留，后续所有行的 flow 括号被当字符串
-//! 字面量跳过计深，深度守卫被绕过（炸弹 0 深放行 → serde_yaml 栈溢出
-//! abort）。逐行重置后跨行引号标量的内容行按外层计深只会多计不会漏计
-//!（上界方向安全；极端多行引号串被保守拒绝可接受）。
+//! **引号不参与判定**（BUG-20261206-096）：引号状态机曾跳过「引号内」
+//! 括号——但词法层面无法区分真引号字符串与 plain scalar 里的撇号
+//! （`it's`/`don't`，真实 SKILL.md 描述里常见），猜错的失败方向是漏计：
+//! BUG-20261110-044（幻影引号跨行存活吞掉后续行）修复为逐行重置后，
+//! **同行**变体仍在（`desc: it's [[[[…` 整行 0 深放行，实测红证）——
+//! YAML 语义上 `it's ` 是合法 plain scalar，随后 `[` 真实开启嵌套 flow，
+//! serde_yaml 递归真实可达。引号猜测一旦介入，「宁可多计不可漏计」契约
+//! 就必然存在漏计臂——唯一满足契约的实现 = 括号无条件计入（真上界）。
+//! 代价：闭合引号串内**不配对**的括号会被多计（如引号内深 JSON 示例），
+//! 超闸误拒是保守方向，可接受；配对括号 net 归零不受影响。
 
 /// 嵌套深度上限（64）：真实 schema 深度 ≤ 10，64 已是荒谬余量
 /// （与 pipeline.rs 的 serde_json 128 层递归闸同族语义）。
@@ -26,24 +29,10 @@ pub fn yaml_nesting_depth(s: &str) -> usize {
     let mut flow_max = 0usize;
     let mut indent_max = 0usize;
     for line in s.lines() {
-        // 引号状态逐行重置（BUG-20261110-044，见模块文档）。
-        let mut quote: Option<char> = None;
-        let mut escaped = false;
         let indent = line.len() - line.trim_start().len();
         indent_max = indent_max.max(indent);
         for ch in line.chars() {
-            if let Some(q) = quote {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' && q == '"' {
-                    escaped = true;
-                } else if ch == q {
-                    quote = None;
-                }
-                continue;
-            }
             match ch {
-                '"' | '\'' => quote = Some(ch),
                 '[' | '{' => {
                     flow_cur += 1;
                     flow_max = flow_max.max(flow_cur);

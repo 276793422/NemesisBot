@@ -190,14 +190,9 @@ impl ModuleHandler for MailHandler {
                 proxy(&handle, "mail.send", move |h| h.send(&to, &subject, &body)).await
             }
             "list" => {
-                // query 组参数：mailbox/unread_only/limit/offset（缺省 = 插件侧默认）。
+                // BUG-20261205-020：缺省强写 limit:0 会被插件钳成 1 条。
                 let d = data.unwrap_or(serde_json::json!({}));
-                let q = serde_json::json!({
-                    "mailbox": d.get("mailbox").and_then(|v| v.as_str()).unwrap_or(""),
-                    "unread_only": d.get("unread_only").and_then(|v| v.as_bool()).unwrap_or(false),
-                    "limit": d.get("limit").and_then(|v| v.as_u64()).unwrap_or(0),
-                    "offset": d.get("offset").and_then(|v| v.as_u64()).unwrap_or(0),
-                });
+                let q = build_list_query(&d);
                 proxy(&handle, "mail.list", move |h| h.list(&q.to_string())).await
             }
             "read" => {
@@ -250,6 +245,23 @@ fn require_id(data: Option<&serde_json::Value>) -> Result<String, String> {
     data.and_then(|d| d.get("id").and_then(|v| v.as_str()))
         .map(str::to_string)
         .ok_or_else(|| "缺 id 字段".to_string())
+}
+
+/// mail.list query 组装（BUG-20261205-020）：limit/offset 显式给值才带键，
+/// 缺省省键走插件默认。
+fn build_list_query(d: &serde_json::Value) -> serde_json::Value {
+    let mut q = serde_json::json!({
+        "mailbox": d.get("mailbox").and_then(|v| v.as_str()).unwrap_or(""),
+        "unread_only": d.get("unread_only").and_then(|v| v.as_bool()).unwrap_or(false),
+    });
+    if let Some(obj) = q.as_object_mut() {
+        for key in ["limit", "offset"] {
+            if let Some(v) = d.get(key).and_then(|v| v.as_u64()) {
+                obj.insert(key.to_string(), serde_json::json!(v));
+            }
+        }
+    }
+    q
 }
 
 /// 统一代理形态：spawn_blocking + JSON 解析透传（`call_mail` 同源纪律——

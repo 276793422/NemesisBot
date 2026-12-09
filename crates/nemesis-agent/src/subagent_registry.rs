@@ -167,20 +167,44 @@ impl SubagentRegistry {
             bg_task_id: b.bg_task_id,
             archived_at: None,
         };
-        let mut inner = self.inner.lock();
-        if !inner.tasks.contains_key(&task.id) {
-            inner.order.push(task.id.clone());
+        let (replaced, evicted) = {
+            let mut inner = self.inner.lock();
+            if !inner.tasks.contains_key(&task.id) {
+                inner.order.push(task.id.clone());
+            }
+            // BUG-20261208-076：覆盖/逐出活跃行时同步取消旧令牌，防止孤儿任务失控。
+            let replaced = inner.tokens.remove(&task.id);
+            inner.tasks.insert(task.id.clone(), task);
+            let evicted = evict_if_needed(&mut inner);
+            (replaced, evicted)
+        };
+        if let Some(tok) = replaced {
+            tok.cancel();
         }
-        inner.tokens.remove(&task.id);
-        inner.tasks.insert(task.id.clone(), task);
-        evict_if_needed(&mut inner);
-        drop(inner);
+        for tok in evicted {
+            tok.cancel();
+        }
         self.persist();
     }
 
     /// 挂取消令牌（cancel 直达执行链）。重复挂载覆盖（同一 id 只跑一次）。
+    /// BUG-20261208-076：若任务在 begin 与 attach_token 窗口内已被取消/终态/移除，立即取消传入令牌且不入表。
     pub fn attach_token(&self, id: &str, token: Arc<CancellationToken>) {
-        self.inner.lock().tokens.insert(id.to_string(), token);
+        let cancel_target = {
+            let mut inner = self.inner.lock();
+            if inner
+                .tasks
+                .get(id)
+                .is_some_and(|t| t.status == SubagentStatus::Running)
+            {
+                inner.tokens.insert(id.to_string(), token)
+            } else {
+                Some(token)
+            }
+        };
+        if let Some(tok) = cancel_target {
+            tok.cancel();
+        }
     }
 
     /// 终态回写（由 `run_detached_events` 在回合结束裁决后调用）。
@@ -298,15 +322,22 @@ impl SubagentRegistry {
     /// 删 = 放弃展示，语义自洽。
     pub fn remove(&self, ids: &[String]) -> usize {
         let mut changed = 0;
+        let mut removed_tokens = Vec::new();
         {
             let mut inner = self.inner.lock();
             for id in ids {
                 if inner.tasks.remove(id).is_some() {
                     inner.order.retain(|o| o != id);
-                    inner.tokens.remove(id);
+                    // BUG-20261208-076：物理移除活跃行时同步取消令牌，避免孤儿执行。
+                    if let Some(tok) = inner.tokens.remove(id) {
+                        removed_tokens.push(tok);
+                    }
                     changed += 1;
                 }
             }
+        }
+        for tok in removed_tokens {
+            tok.cancel();
         }
         if changed > 0 {
             self.persist();
@@ -411,7 +442,8 @@ impl SubagentRegistry {
 
 /// 容量治理：超 [`MAX_TASKS`] 时从最老开始逐终态条目；全 Running 时逐最老
 /// （内存有界优先于保 Running 台账——Running 台账以令牌面为准）。
-fn evict_if_needed(inner: &mut Inner) {
+fn evict_if_needed(inner: &mut Inner) -> Vec<Arc<CancellationToken>> {
+    let mut evicted_tokens = Vec::new();
     while inner.tasks.len() > MAX_TASKS {
         let victim = inner
             .order
@@ -428,8 +460,11 @@ fn evict_if_needed(inner: &mut Inner) {
         let Some(victim) = victim else { break };
         inner.order.retain(|id| id != &victim);
         inner.tasks.remove(&victim);
-        inner.tokens.remove(&victim);
+        if let Some(tok) = inner.tokens.remove(&victim) {
+            evicted_tokens.push(tok);
+        }
     }
+    evicted_tokens
 }
 
 fn now_ms() -> u64 {

@@ -346,6 +346,103 @@ async fn run_cli_with_timeout_kills_child_on_timeout() {
     );
 }
 
+/// BUG-20261206-092 回归锁：run_cli 两个 spawn 臂都必须把父进程的
+/// `NEMESISBOT_*` env 钉住值从子进程环境剥离。实录形态：env 钉住测试
+/// （R4119 纪律族）置值窗口与并发子进程测试重叠时，`--local` 子进程整
+/// 环境继承钉住值 → `model probe ""` 空名解析被 env 钉住带偏 → 假红
+/// （首跑绿二跑红）。env-printer 子进程把可见的 `NEMESISBOT_*` 全打进
+/// stdout，钉住键在场 = 红证。
+#[cfg(windows)]
+#[tokio::test]
+async fn run_cli_child_env_has_no_nemesisbot_pins() {
+    let ws = TestWorkspace::new().unwrap();
+    let fixture = tempfile::TempDir::new().unwrap();
+    let src = fixture.path().join("envprint.rs");
+    std::fs::write(
+        &src,
+        r#"fn main() { for (k, v) in std::env::vars() { if k.starts_with("NEMESISBOT_") { println!("{k}={v}"); } } }"#,
+    )
+    .unwrap();
+    let exe = fixture.path().join("envprint.exe");
+    let st = std::process::Command::new("rustc")
+        .args(["--edition", "2021", "-o"])
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("rustc must exist on a machine running cargo test");
+    assert!(
+        st.status.success(),
+        "rustc failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    // SAFETY: edition 2024 env 写；钉住键只为本测试存在，读完即撤。
+    unsafe { std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_LLM", "zz-envpin-b092") };
+    let out = ws.run_cli_with_timeout(&exe, &[], 10).await;
+    let out2 = ws.run_cli_with_stdin(&exe, &[], "", 10).await;
+    // SAFETY: 同上。
+    unsafe { std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_LLM") };
+    assert!(
+        out.success() && out2.success(),
+        "env-printer must exit 0: {} / {}",
+        out.stderr,
+        out2.stderr
+    );
+    assert!(
+        !out.stdout.contains("NEMESISBOT_AGENTS_DEFAULTS_LLM"),
+        "timeout-arm child inherited the pin: {}",
+        out.stdout
+    );
+    assert!(
+        !out2.stdout.contains("NEMESISBOT_AGENTS_DEFAULTS_LLM"),
+        "stdin-arm child inherited the pin: {}",
+        out2.stdout
+    );
+}
+
+/// BUG-20261206-094 回归锁：显式 set 的 `NEMESISBOT_*` 键不得被 strip 剥掉。
+/// 实录形态：调用点先 `.env(NEMESISBOT_EXECUTOR_WORKSPACE, ..)` 后调 strip，
+/// 并行测试瞬态 set_var 让同键落进父 env 快照 → `env_remove` 后写胜出 →
+/// 子进程丢工作区、零协议行（隔离跑必绿，只在全量并行下假红）。纯 env
+/// 表断言，零 spawn。
+#[test]
+fn strip_keeps_explicit_nemesisbot_keys_regardless_of_call_order() {
+    const K_EXPLICIT: &str = "NEMESISBOT_STRIP_PROBE_EXPLICIT";
+    const K_INHERIT: &str = "NEMESISBOT_STRIP_PROBE_INHERIT";
+    // SAFETY: 本测试专用键，置值窗口内无其他读者。
+    unsafe {
+        std::env::set_var(K_EXPLICIT, "from-parent");
+        std::env::set_var(K_INHERIT, "from-parent");
+    }
+    let mut cmd = std::process::Command::new("nemesisbot-strip-probe-never-spawned");
+    cmd.env(K_EXPLICIT, "explicit-value"); // 显式 set 在 strip 之前（实录形态）
+    strip_nemesisbot_env(&mut cmd);
+    // SAFETY: 同上。
+    unsafe {
+        std::env::remove_var(K_EXPLICIT);
+        std::env::remove_var(K_INHERIT);
+    }
+    let envs: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
+        .collect();
+    let get = |k: &str| -> Option<Option<std::ffi::OsString>> {
+        envs.iter()
+            .find(|(ek, _)| ek.to_string_lossy().eq_ignore_ascii_case(k))
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(
+        get(K_EXPLICIT),
+        Some(Some("explicit-value".into())),
+        "显式 set 的键必须保留显式值（env_remove 后写胜出会把它降级成移除）"
+    );
+    assert_eq!(
+        get(K_INHERIT),
+        Some(None),
+        "未显式设置的 NEMESISBOT_* 继承键必须被剥除"
+    );
+}
+
 // ===========================================================================
 // 端口占用解析（BUG-20261129-060，R3409）：TIME_WAIT 剔除 + 真占用保留
 // ===========================================================================

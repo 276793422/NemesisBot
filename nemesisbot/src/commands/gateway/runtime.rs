@@ -729,8 +729,11 @@ pub(crate) async fn run_runtime(
                         );
                     }
                 }
+                // BUG-20261205-004 横扫：订阅必须在 spawn 前同步完成——tokio
+                // watch send 撞零订阅者不更新通道值直接 Err，订阅放任务体，
+                // 首 poll 前的 engage 沿整体丢失（boot 窗口托盘/CLI 触发）。
+                let mut rx = estop.subscribe();
                 tokio::spawn(async move {
-                    let mut rx = estop.subscribe();
                     while rx.changed().await.is_ok() {
                         if *rx.borrow_and_update() {
                             let n = mgr_for_estop.resolve_orphans("estop engaged");
@@ -761,8 +764,10 @@ pub(crate) async fn run_runtime(
                         );
                     }
                 }
+                // BUG-20261205-004 横扫：订阅前移 spawn 外（零订阅者 send
+                // 丢沿——同 approval 挂点注释）。
+                let mut rx = estop_for_exec.subscribe();
                 tokio::spawn(async move {
-                    let mut rx = estop_for_exec.subscribe();
                     while rx.changed().await.is_ok() {
                         if *rx.borrow_and_update() {
                             let n = nemesis_agent::exec_tree::kill_all_trees();
@@ -796,8 +801,10 @@ pub(crate) async fn run_runtime(
                     }
                 }
                 if let Some(broker) = broker_for_estop {
+                    // BUG-20261205-004 横扫：订阅前移 spawn 外（零订阅者
+                    // send 丢沿——同 approval 挂点注释）。
+                    let mut rx = estop_for_cred.subscribe();
                     tokio::spawn(async move {
-                        let mut rx = estop_for_cred.subscribe();
                         while rx.changed().await.is_ok() {
                             if *rx.borrow_and_update() {
                                 let n = broker.close_all("estop engaged");
@@ -1285,8 +1292,10 @@ pub(crate) async fn run_runtime(
             if estop.is_engaged() {
                 broker_for_estop.cancel_pending_all("estop already engaged at wiring time");
             }
+            // BUG-20261205-004 横扫：订阅前移 spawn 外（零订阅者 send 丢沿
+            // ——同 approval 挂点注释）。
+            let mut rx = estop.subscribe();
             tokio::spawn(async move {
-                let mut rx = estop.subscribe();
                 while rx.changed().await.is_ok() {
                     if *rx.borrow_and_update() {
                         broker_for_estop.cancel_pending_all("estop engaged");
@@ -1465,7 +1474,9 @@ pub(crate) async fn run_runtime(
     // 失败零破坏。项目 loop 的影子库只吃 truncate 触发（周期拍只挂主
     // store，诚实边界）。gc_armed 复核（BUG-95）：factory 集群闸拦下装配
     // 时（cluster.enabled）这里不起线程——config 两处读同源，但闸语义以
-    // store 实际装配态为准，防僵尸线程空转。
+    // store 实际装配态为准，防僵尸线程空转。运行期集群入队（boot standalone
+    // 装配后翻转）由 store 内门闸兜底（BUG-20261207-028：gc_now 每轮现读
+    // config 否决，线程空转诚实跳过）。
     if cfg.checkpoint.as_ref().is_some_and(|c| c.gc.enabled)
         && let Some(cp_store) = agent_loop.checkpoint_store()
         && cp_store.gc_armed()

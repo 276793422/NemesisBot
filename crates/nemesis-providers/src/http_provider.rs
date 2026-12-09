@@ -303,10 +303,17 @@ impl HttpProvider {
     }
 
     /// Check if model uses max_completion_tokens instead of max_tokens.
+    ///
+    /// BUG-20261208-048：o 系 reasoning 模型识别用无连字符前缀——OpenAI
+    /// 官方存在裸名 "o1"/"o3"，且 o4 系列（o4-mini 等）此前整族漏识别
+    /// （starts_with("o3-") 不命中 "o4-*"）→ 误发 max_tokens，OpenAI 端点
+    /// 400（reasoning 系 Unsupported parameter，要求 max_completion_tokens）。
+    /// 与 codex lane 模型族白名单（codex.rs o3/o4 无连字符形态）对齐口径。
     fn uses_completion_tokens(model: &str) -> bool {
         let lower = model.to_lowercase();
-        lower.starts_with("o1-")
-            || lower.starts_with("o3-")
+        lower.starts_with("o1")
+            || lower.starts_with("o3")
+            || lower.starts_with("o4")
             || lower.starts_with("gpt-5")
             || lower.contains("glm-")
     }
@@ -345,8 +352,10 @@ impl HttpProvider {
         // Temperature handling.
         if let Some(temp) = options.temperature {
             let lower = normalized.to_lowercase();
-            // Some models don't support temperature (e.g. o1, o3)
-            if !lower.starts_with("o1-") && !lower.starts_with("o3-") {
+            // Some models don't support temperature (o 系 reasoning 族——
+            // BUG-20261208-048 同款识别口径：裸名 o1/o3 与 o4 系列一并豁免，
+            // 非默认值会被端点 400 拒绝)。
+            if !lower.starts_with("o1") && !lower.starts_with("o3") && !lower.starts_with("o4") {
                 body["temperature"] = serde_json::json!(temp);
             }
         } else {
@@ -1247,7 +1256,10 @@ pub struct StreamChunk {
     /// Finish reason — present only on the final chunk.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
-    /// Token usage — present only on the final chunk (if provided by the API).
+    /// Token usage — present on the final chunk if provided by the API.
+    /// include_usage 形态下在 finish chunk **之后**的独立 chunk 上
+    ///（本帧 `finish_reason` 为空）——消费方须「终帧 + 宽限收尾帧」
+    ///（BUG-20261208-051）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageInfo>,
     /// Accumulated reasoning content from thinking-mode models.

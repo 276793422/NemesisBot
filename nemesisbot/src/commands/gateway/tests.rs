@@ -3950,6 +3950,9 @@ mod r9_gateway_boot_scenarios {
             if let Some(profile) = r9_coverage_profile(name) {
                 cmd.env("LLVM_PROFILE_FILE", profile);
             }
+            // BUG-20261206-092：网关子进程运行期消费 NEMESISBOT_* 钉住值
+            // （BUG-085 族），不得继承父测试进程的 env 钉住窗口。
+            test_harness::strip_nemesisbot_env_tokio(&mut cmd);
             let child = cmd.spawn().unwrap_or_else(|e| panic!("spawn {name}: {e}"));
             Self {
                 child: Some(child),
@@ -6112,6 +6115,8 @@ fn write_peers_toml(home: &std::path::Path, node_role: &str) {
              role = \"worker\"\n\
              category = \"general\"\n\
              tags = [\"rust\"]\n\
+             professions = [\"dev:cpp\"]\n\
+             tier = \"big\"\n\
              \n\
              [peers.cov-peer-empty]\n\
              name = \"EmptyAddr\"\n\
@@ -6191,6 +6196,10 @@ async fn init_cluster_disabled_builds_wiring_and_loads_static_peers() {
         .expect("peer");
     assert_eq!(peer.base.name, "CovPeerOne");
     assert_eq!(peer.base.category, "general");
+    // BUG-20261207-032 同族：静态声明 professions/tier 必须装载进注册表
+    // （PeerConfig schema 明言支持手工声明；此前装载器不读）。
+    assert_eq!(peer.professions, vec!["dev:cpp".to_string()]);
+    assert_eq!(peer.tier.as_deref(), Some("big"));
 }
 
 #[cfg(all(
@@ -8913,11 +8922,14 @@ fn test_mqtt_qos_checked_rejects_wrap_residue() {
 
 // -------------------------------------------------------------------------
 // board_orchestration_authority（修复1）：board 钩子家族权威三分支——
-// standalone（cluster.enabled=false）放行 / enabled+权威角色放行 /
-// enabled+role=worker 拒（fleet worker 本地 board.db 仅 dashboard 视图）。
+// standalone（fleet_context=false）放行 / fleet+权威角色放行 /
+// fleet+role=worker 拒（fleet worker 本地 board.db 仅 dashboard 视图）。
 // 第三分支是安全闸：误放行 = 真集群 worker 双写权威 board.db，改动必须过
 // 本测试（四场景真机发现#3：此前 enabled=false 的单机网关因缺省 role=worker
 // 被误拒，全钩子家族不装配——升级停车无重入、项目自动收口与 dossier 不可用）。
+// 双信号合同（BUG-20261207-027）：fleet_context 参数按调用相位取不同信号——
+// 钩子注册闸（boot 一次性）= 启动意图快照；钩子闭包 per-call =
+// board_hook_is_authority 读 Cluster::is_running() 活值。
 // -------------------------------------------------------------------------
 
 #[cfg(all(feature = "board", feature = "cluster"))]
@@ -8947,4 +8959,51 @@ fn test_board_orchestration_authority_three_branches() {
     assert!(!super::post_agent::board_orchestration_authority(
         true, "peer"
     ));
+}
+
+// BUG-20261207-027 回归钉：钩子闭包权威判定必须跟随 Cluster **运行态**
+// 活值——启动 standalone（is_running=false）快照 + 运行期托盘/仪表盘
+// start 入队 fleet 后，闭包仍判 standalone 会放行 worker 双写权威
+// board.db（快照回归在本测试 start() 段必红：快照 false 恒 true）。
+// 反路径同闸：fleet 启动 + 运行期 stop → 恢复 standalone 权威。
+#[cfg(all(feature = "board", feature = "cluster"))]
+#[test]
+fn test_board_hook_authority_follows_live_cluster_state() {
+    use nemesis_cluster::types::ClusterConfig;
+    // 独立端口（本地测试隔离纪律）：不用 cluster crate 自测的 9000。
+    let config = ClusterConfig {
+        node_id: "r4184-authority-probe".into(),
+        bind_address: "127.0.0.1:41841".into(),
+        peers: Vec::new(),
+        node_name: "r4184-authority-probe".into(),
+    };
+    let cluster = std::sync::Arc::new(nemesis_cluster::cluster::Cluster::new(config));
+    // 未 start（= 启动 standalone 形态）：缺省 role=worker → 权威放行。
+    assert!(!cluster.is_running());
+    assert!(
+        super::post_agent::board_hook_is_authority(&cluster),
+        "未启动（standalone 快照）应放行"
+    );
+    // 运行期入队 fleet（托盘/仪表盘 start 同款语义）：同 worker 角色
+    // 必须被拒——快照回归在此红（快照恒 false → 恒放行）。
+    cluster.start();
+    assert!(cluster.is_running());
+    assert!(
+        !super::post_agent::board_hook_is_authority(&cluster),
+        "fleet 运行态 + worker 角色必须拒绝（双写闸）"
+    );
+    // 角色升权威（运行期身份编辑同款）→ 放行恢复。
+    cluster.set_role("coordinator");
+    assert!(
+        super::post_agent::board_hook_is_authority(&cluster),
+        "fleet 运行态 + coordinator 应放行"
+    );
+    // 反路径：运行期停集群 → 成员资格消失 → worker 回到 standalone 权威。
+    cluster.set_role("worker");
+    cluster.stop();
+    assert!(!cluster.is_running());
+    assert!(
+        super::post_agent::board_hook_is_authority(&cluster),
+        "停集群后（standalone 回归）worker 应放行"
+    );
 }

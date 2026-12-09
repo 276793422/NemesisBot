@@ -2272,8 +2272,8 @@ pub struct PersonaHandler;
 /// 侧挂 compliance cfg——feature 关闭时整个挂点缺席（恒静默纪律，不
 /// warn 不 report degraded）。
 #[cfg(feature = "compliance")]
-fn trigger_persona_eval(workspace: &str, ctx: &RequestContext) {
-    let Some(home) = ctx.home.as_deref() else {
+fn trigger_persona_eval(workspace: &str, home: Option<&str>) {
+    let Some(home) = home else {
         return;
     };
     let raw = crate::handlers::config::read_raw_config(home).ok();
@@ -2329,24 +2329,67 @@ impl ModuleHandler for PersonaHandler {
         ctx: &RequestContext,
     ) -> Result<Option<serde_json::Value>, String> {
         let workspace = require_workspace(ctx)?;
+        // BUG-20261208-057：IO 命令臂经 spawn_blocking 移出 async worker
+        // （PersonaHandler 是无字段 unit struct——闭包内直接构造实例；
+        // join 失败映射命令名错误面）。
         match cmd {
-            "current" => self.cmd_current(workspace),
-            "list" => self.cmd_list(workspace),
+            "current" => {
+                let ws = workspace.to_string();
+                tokio::task::spawn_blocking(move || PersonaHandler.cmd_current(&ws))
+                    .await
+                    .map_err(|e| format!("persona.current task join failed: {e}"))?
+            }
+            "list" => {
+                let ws = workspace.to_string();
+                tokio::task::spawn_blocking(move || PersonaHandler.cmd_list(&ws))
+                    .await
+                    .map_err(|e| format!("persona.list task join failed: {e}"))?
+            }
             "activate" => {
                 let d = data.ok_or("missing data")?;
                 let name = get_str(&d, "name")?;
                 validate_persona_name(&name)?;
-                let result = self.cmd_activate(workspace, &name)?;
+                // BUG-20261207-001：守卫 offload——激活链（归档/清理/搬移）
+                // 含韧性删除睡眠退避，sync handler 直跑堵 worker。
+                // BUG-20261208-057：offload 收敛 spawn_blocking 单一形态。
+                let ws = workspace.to_string();
+                let name2 = name.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || PersonaHandler.cmd_activate(&ws, &name2))
+                        .await
+                        .map_err(|e| format!("persona.activate task join failed: {e}"))??;
                 restart_agent(ctx)?;
                 #[cfg(feature = "compliance")]
-                trigger_persona_eval(workspace, ctx);
+                {
+                    // BUG-20261208-057：评估触发（config + 人格四件读盘 + 子进程
+                    // spawn）同步段移出 async worker（best-effort，join 失败静默）。
+                    let ws = workspace.to_string();
+                    let home = ctx.home.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        trigger_persona_eval(&ws, home.as_deref())
+                    })
+                    .await;
+                }
                 Ok(result)
             }
             "restore" => {
-                let result = self.cmd_activate(workspace, "default")?;
+                // BUG-20261208-057：offload 收敛 spawn_blocking 单一形态。
+                let ws = workspace.to_string();
+                let result = tokio::task::spawn_blocking(move || {
+                    PersonaHandler.cmd_activate(&ws, "default")
+                })
+                .await
+                .map_err(|e| format!("persona.restore task join failed: {e}"))??;
                 restart_agent(ctx)?;
                 #[cfg(feature = "compliance")]
-                trigger_persona_eval(workspace, ctx);
+                {
+                    let ws = workspace.to_string();
+                    let home = ctx.home.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        trigger_persona_eval(&ws, home.as_deref())
+                    })
+                    .await;
+                }
                 Ok(result)
             }
             "remove" => {
@@ -2361,7 +2404,14 @@ impl ModuleHandler for PersonaHandler {
                     .read_active(workspace)
                     .unwrap_or_default()
                     .eq_ignore_ascii_case(&name);
-                let result = self.cmd_remove(workspace, &name)?;
+                // BUG-20261207-001：守卫 offload——remove 链（归档韧性删除）
+                // 睡眠退避不堵 worker。BUG-20261208-057：收敛 spawn_blocking。
+                let ws = workspace.to_string();
+                let name2 = name.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || PersonaHandler.cmd_remove(&ws, &name2))
+                        .await
+                        .map_err(|e| format!("persona.remove task join failed: {e}"))??;
                 // 次生修复：remove-active 在 cmd_remove 内部落
                 // default（文件面已切），但此前不同步重启 agent——activate/restore
                 // 臂都经 restart_agent 加载新人格，remove-active 漏重启让 agent
@@ -2379,7 +2429,14 @@ impl ModuleHandler for PersonaHandler {
                 let file = get_str(&d, "file")?;
                 validate_persona_name(&name)?;
                 validate_persona_file(&file)?;
-                self.cmd_file_get(workspace, &name, &file)
+                let ws = workspace.to_string();
+                let name2 = name.clone();
+                let file2 = file.clone();
+                tokio::task::spawn_blocking(move || {
+                    PersonaHandler.cmd_file_get(&ws, &name2, &file2)
+                })
+                .await
+                .map_err(|e| format!("persona.file.get task join failed: {e}"))?
             }
             "file.save" => {
                 let d = data.ok_or("missing data")?;
@@ -2388,9 +2445,24 @@ impl ModuleHandler for PersonaHandler {
                 let content = get_str(&d, "content")?;
                 validate_persona_name(&name)?;
                 validate_persona_file(&file)?;
-                let result = self.cmd_file_save(workspace, &name, &file, &content)?;
+                // BUG-20261208-057：保存写盘 + 评估触发同步段移出 async worker
+                // （触发仅在保存成功后跑，与原顺序一致）。
+                let ws = workspace.to_string();
+                let name2 = name.clone();
+                let file2 = file.clone();
+                let content2 = content.to_string();
                 #[cfg(feature = "compliance")]
-                trigger_persona_eval(workspace, ctx);
+                let home = ctx.home.clone();
+                let result = tokio::task::spawn_blocking(
+                    move || -> Result<Option<serde_json::Value>, String> {
+                        let r = PersonaHandler.cmd_file_save(&ws, &name2, &file2, &content2)?;
+                        #[cfg(feature = "compliance")]
+                        trigger_persona_eval(&ws, home.as_deref());
+                        Ok(r)
+                    },
+                )
+                .await
+                .map_err(|e| format!("persona.file.save task join failed: {e}"))??;
                 Ok(result)
             }
             "shop.browse" => self.cmd_shop_browse(workspace, data.as_ref()).await,
@@ -3062,12 +3134,20 @@ impl PersonaHandler {
         // Ensure the persona store (default persona + _active.json) exists so a
         // download never leaves a half-initialized state (personas/<id>/ present
         // but _active.json missing) — that state broke cmd_current/cmd_remove.
-        self.ensure_initialized(workspace)?;
-        // Check not already installed（安装态 = PERSONA.json 在场，见
-        // [`is_persona_installed`]——只雇佣过专家的目录只有 raw.md 原文
-        // 存档，不阻塞补下载四文件）
-        if is_persona_installed(workspace, id) {
-            return Err(format!("persona '{}' already installed", id));
+        // BUG-20261208-057：存储自愈 + 安装态检查移出 async worker。
+        {
+            let ws = workspace.to_string();
+            let pid = id.to_string();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                ensure_persona_store(&ws)?;
+                if is_persona_installed(&ws, &pid) {
+                    Err(format!("persona '{}' already installed", pid))
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            .map_err(|e| format!("persona.shop.download task join failed: {e}"))??;
         }
 
         // builtin 源：live raw → 内嵌兜底（2026-11-15 拍板取材序）；
@@ -3075,7 +3155,13 @@ impl PersonaHandler {
         let (display_name, snapshot_info, src_label) = if source_key == BUILTIN_SOURCE_KEY {
             match fetch_builtin_raw_online(id).await {
                 Ok(content) => {
-                    write_persona_files(workspace, id, &content)?;
+                    // BUG-20261208-057：四文件写盘移出 async worker。
+                    let ws = workspace.to_string();
+                    let pid = id.to_string();
+                    let c2 = content.clone();
+                    tokio::task::spawn_blocking(move || write_persona_files(&ws, &pid, &c2))
+                        .await
+                        .map_err(|e| format!("persona.shop.download task join failed: {e}"))??;
                     let fm = parse_frontmatter(&content);
                     (
                         fm.as_ref()
@@ -3091,7 +3177,12 @@ impl PersonaHandler {
                     tracing::warn!(
                         "[Persona] builtin '{id}' live 拉取失败（{class}），释放编译期内嵌模板兜底"
                     );
-                    release_builtin_persona(workspace, id)?;
+                    // BUG-20261208-057：内嵌模板释放写盘移出 async worker。
+                    let ws = workspace.to_string();
+                    let pid = id.to_string();
+                    tokio::task::spawn_blocking(move || release_builtin_persona(&ws, &pid))
+                        .await
+                        .map_err(|e| format!("persona.shop.download task join failed: {e}"))??;
                     let raw = builtin_persona_raw(id).ok_or_else(|| {
                         format!("builtin persona '{id}' 模板缺 raw.md（发行物损坏）")
                     })?;
@@ -3108,7 +3199,13 @@ impl PersonaHandler {
             }
         } else {
             let (content, source) = fetch_agent_content(id).await?;
-            write_persona_files(workspace, id, &content)?;
+            // BUG-20261208-057：四文件写盘移出 async worker。
+            let ws = workspace.to_string();
+            let pid = id.to_string();
+            let c2 = content.clone();
+            tokio::task::spawn_blocking(move || write_persona_files(&ws, &pid, &c2))
+                .await
+                .map_err(|e| format!("persona.shop.download task join failed: {e}"))??;
             let fm = parse_frontmatter(&content);
             (
                 fm.as_ref()
@@ -3151,13 +3248,26 @@ impl PersonaHandler {
             // 目录源维持「必须先下载」前置。
             if source_key == BUILTIN_SOURCE_KEY {
                 match fetch_builtin_raw_online(id).await {
-                    Ok(content) => write_persona_files(workspace, id, &content)?,
+                    Ok(content) => {
+                        // BUG-20261208-057：四文件写盘移出 async worker。
+                        let ws = workspace.to_string();
+                        let pid = id.to_string();
+                        let c2 = content.clone();
+                        tokio::task::spawn_blocking(move || write_persona_files(&ws, &pid, &c2))
+                            .await
+                            .map_err(|e| format!("persona.shop.hire task join failed: {e}"))??;
+                    }
                     Err(e) => {
                         let class = classify_github_error(&e);
                         tracing::warn!(
                             "[Persona] builtin '{id}' live 拉取失败（{class}），免下载直聘用释放内嵌模板兜底"
                         );
-                        release_builtin_persona(workspace, id)?;
+                        // BUG-20261208-057：内嵌模板释放写盘移出 async worker。
+                        let ws = workspace.to_string();
+                        let pid = id.to_string();
+                        tokio::task::spawn_blocking(move || release_builtin_persona(&ws, &pid))
+                            .await
+                            .map_err(|e| format!("persona.shop.hire task join failed: {e}"))??;
                     }
                 }
             } else {
@@ -3167,7 +3277,14 @@ impl PersonaHandler {
                 ));
             }
         }
-        let (name, backup) = hire_write_cluster_persona(workspace, &dir, id)?;
+        // BUG-20261208-057：备份 zip + cluster 三件套写盘移出 async worker。
+        let ws = workspace.to_string();
+        let dir2 = dir.clone();
+        let pid = id.to_string();
+        let (name, backup) =
+            tokio::task::spawn_blocking(move || hire_write_cluster_persona(&ws, &dir2, &pid))
+                .await
+                .map_err(|e| format!("persona.shop.hire task join failed: {e}"))??;
 
         // runtime 内存态同步（persona_apply 同款「runtime + peers.toml 双写」
         // 纪律，只换 name——决策 3）：peers.toml 是持久真相源（重启重读），
@@ -3224,7 +3341,10 @@ impl PersonaHandler {
     ) -> Result<Option<serde_json::Value>, String> {
         let payload = expert_hire_payload(workspace, id).await?;
         let bridge = crate::handlers::experts::experts_bridge()?;
-        let entry = bridge.hire(&payload)?;
+        // BUG-20261208-057：专家落盘（桥实现侧写盘）移出 async worker。
+        let entry = tokio::task::spawn_blocking(move || bridge.hire(&payload))
+            .await
+            .map_err(|e| format!("persona.shop.hire_expert task join failed: {e}"))??;
         tracing::info!(persona = %id, "[Persona] hired as expert");
         Ok(Some(
             serde_json::json!({ "hired": true, "id": id, "expert": entry }),
@@ -3274,14 +3394,19 @@ async fn expert_hire_payload(workspace: &str, id: &str) -> Result<serde_json::Va
     } else {
         match fetch_builtin_raw_online(id).await {
             Ok(content) => {
-                std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create dir: {e}"))?;
-                // 原子写（BUG-20261121-020 家族：raw.md 是雇佣取材真相源存档）。
-                nemesis_utils::write_file_atomic(
-                    &raw_path.to_string_lossy(),
-                    content.as_bytes(),
-                    0o644,
-                )
-                .map_err(|e| format!("failed to write raw.md（保存原文失败）: {e}"))?;
+                // BUG-20261208-057：原文存档写盘移出 async worker。
+                let dir2 = dir.clone();
+                let raw2 = raw_path.clone();
+                let c2 = content.clone();
+                tokio::task::spawn_blocking(move || -> Result<(), String> {
+                    std::fs::create_dir_all(&dir2)
+                        .map_err(|e| format!("failed to create dir: {e}"))?;
+                    // 原子写（BUG-20261121-020 家族：raw.md 是雇佣取材真相源存档）。
+                    nemesis_utils::write_file_atomic(&raw2.to_string_lossy(), c2.as_bytes(), 0o644)
+                        .map_err(|e| format!("failed to write raw.md（保存原文失败）: {e}"))
+                })
+                .await
+                .map_err(|e| format!("persona.expert_hire task join failed: {e}"))??;
                 content
             }
             Err(live_err) => match builtin_persona_raw(id) {
@@ -3294,15 +3419,23 @@ async fn expert_hire_payload(workspace: &str, id: &str) -> Result<serde_json::Va
                 }
                 None => {
                     let (content, _source) = fetch_agent_content(id).await?;
-                    std::fs::create_dir_all(&dir)
-                        .map_err(|e| format!("failed to create dir: {e}"))?;
-                    // 原子写（BUG-20261121-020 家族）。
-                    nemesis_utils::write_file_atomic(
-                        &raw_path.to_string_lossy(),
-                        content.as_bytes(),
-                        0o644,
-                    )
-                    .map_err(|e| format!("failed to write raw.md（保存原文失败）: {e}"))?;
+                    // BUG-20261208-057：原文存档写盘移出 async worker。
+                    let dir2 = dir.clone();
+                    let raw2 = raw_path.clone();
+                    let c2 = content.clone();
+                    tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        std::fs::create_dir_all(&dir2)
+                            .map_err(|e| format!("failed to create dir: {e}"))?;
+                        // 原子写（BUG-20261121-020 家族）。
+                        nemesis_utils::write_file_atomic(
+                            &raw2.to_string_lossy(),
+                            c2.as_bytes(),
+                            0o644,
+                        )
+                        .map_err(|e| format!("failed to write raw.md（保存原文失败）: {e}"))
+                    })
+                    .await
+                    .map_err(|e| format!("persona.expert_hire task join failed: {e}"))??;
                     content
                 }
             },

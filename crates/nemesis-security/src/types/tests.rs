@@ -41,6 +41,16 @@ fn test_tool_to_operation_git_grep_classified() {
     assert_eq!(tool_to_operation("grep"), Some(OperationType::FileRead));
 }
 
+/// BUG-20261209-014 回归钉：forge 单工具（create/update 写工件 +
+/// build_mcp build/install/uninstall 起构建工具链）必须有具名档——
+/// 按最危险分支挂 ProcessExec。此前无静态表条目无 override → None：
+/// 管线靠 fail-closed 兜住（CRITICAL 同档）但 plan 模式 declared_write
+/// 臂按 None 放行，stale-cache 调用绕过 Plan 闸。
+#[test]
+fn test_tool_to_operation_forge_classified() {
+    assert_eq!(tool_to_operation("forge"), Some(OperationType::ProcessExec));
+}
+
 /// 集群专业职能框架：generate_image 分类为 NetworkRequest（MEDIUM）——
 /// 注入检测/凭据扫描/DLP/审计链全跑；审计 target = output 相对路径。
 #[test]

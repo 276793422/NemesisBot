@@ -444,6 +444,7 @@ pub async fn handle_websocket_upgrade(
     ws: WebSocketUpgrade,
     headers: axum::http::HeaderMap,
     State(state): State<Arc<crate::api_handlers::AppState>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
 ) -> axum::response::Response {
     // drive-by 闸（BUG-20261130-093）：浏览器对 WS 握手不执行 CORS，
     // 引导凭据态（空/已知常量 token）下校验 Origin×Host 同源——
@@ -459,22 +460,27 @@ pub async fn handle_websocket_upgrade(
     let ws = ws
         .max_message_size(WS_MAX_MESSAGE_SIZE)
         .max_frame_size(WS_MAX_FRAME_SIZE);
-    ws.on_upgrade(move |socket| handle_websocket(socket, state))
+    ws.on_upgrade(move |socket| handle_websocket(socket, state, peer.ip()))
 }
 
 /// 首帧 auth 凭据裁决（S26：原 upgrade 期校验逻辑整体下沉）。
 ///
 /// - `workflow_chat` 字段在 → workflow-chat 形态：index 解析到 workflow
 ///   （空/未知 index 拒绝——session 绑定 workflow 的语义原样保留，只是
-///   时点从 upgrade 推迟到 auth 帧到达时）+ password 校验。
-/// - 否则 dashboard 形态：dashboard token 校验（引导态空 token 放行）。
+///   时点从 upgrade 推迟到 auth 帧到达时）+ password 校验（per-IP 限流
+///   先于 argon2 + spawn_blocking 移出 tokio worker，BUG-20261205-064；
+///   013 同纪律同公开面预算）。
+/// - 否则 dashboard 形态：dashboard token 校验（引导态空 token 放行；
+///   恒时比较内存操作，无需限流/blocking）。
 ///
 /// 返回 `Err(())` = 拒绝（细节 warn 留痕；错误面对客户端统一 auth_err
 /// 帧——原 upgrade 期的 401/403/503 状态码在首帧形态下无 HTTP 可回，
 /// 语义等价迁移为「认证失败 + 断开」）。
-fn verify_first_frame_auth(
+#[cfg_attr(not(feature = "workflow"), allow(unused_variables))]
+pub(crate) async fn verify_first_frame_auth(
     state: &Arc<crate::api_handlers::AppState>,
     frame: &crate::ws_auth::AuthFrame,
+    peer_ip: std::net::IpAddr,
 ) -> Result<crate::session::AuthMethod, ()> {
     if let Some(ref index) = frame.workflow_chat {
         // Standalone workflow-chat path. Password verification rules:
@@ -523,12 +529,36 @@ fn verify_first_frame_auth(
                 return Err(());
             }
             let needs_pwd = store.has_password(&canonical);
-            if needs_pwd && !store.verify_password(&canonical, &pwd) {
-                tracing::warn!(
-                    index = %index,
-                    "[WebSocket] workflow_chat authentication failed (password required)"
-                );
-                return Err(());
+            if needs_pwd {
+                // BUG-20261205-064：per-IP 限流先于 argon2（webhook 同款
+                // 「rate limit first」哲学，与 HTTP verify 面共享公开面预算
+                // ——AUTH_MAX_FAILURES 只约束单连接，重连可无限烧 argon2）。
+                if state.webhook_rate_limiter.check(peer_ip).await.is_err() {
+                    tracing::warn!(
+                        index = %index,
+                        "[WebSocket] workflow_chat auth rate limited"
+                    );
+                    return Err(());
+                }
+                // argon2 同步重 CPU（~19MB 内存参数 + 50-100ms）——
+                // spawn_blocking 移出 tokio worker（013 同纪律）。
+                let verify_store = store.clone();
+                let verify_canonical = canonical.clone();
+                let password_ok = tokio::task::spawn_blocking(move || {
+                    verify_store.verify_password(&verify_canonical, &pwd)
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    tracing::error!("[WebSocket] workflow_chat pwd verify join failed");
+                    false
+                });
+                if !password_ok {
+                    tracing::warn!(
+                        index = %index,
+                        "[WebSocket] workflow_chat authentication failed (password required)"
+                    );
+                    return Err(());
+                }
             }
             Ok(crate::session::AuthMethod::WorkflowChat {
                 workflow: workflow_name,
@@ -568,11 +598,19 @@ fn verify_first_frame_auth(
 /// 5. Dispatches by protocol type (message/system)
 /// 6. Sends pong responses for heartbeat pings
 /// 7. Cleans up session on disconnect
-pub async fn handle_websocket(socket: WebSocket, state: Arc<crate::api_handlers::AppState>) {
+pub async fn handle_websocket(
+    socket: WebSocket,
+    state: Arc<crate::api_handlers::AppState>,
+    peer_ip: std::net::IpAddr,
+) {
     // —— S26 首帧认证态机（凭据裁决下沉；10s 超时 + 3 次失败断开）——
+    // Arc clone 供闭包内再 clone（move 捕获不偷 state 本体；HRTB 下
+    // boxed future 不得借用闭包捕获，clone 移入 async block）。
+    let auth_state = state.clone();
     let (socket, auth_method) =
-        match crate::ws_auth::authenticate_socket(socket, "WebSocket", |frame| {
-            verify_first_frame_auth(&state, frame)
+        match crate::ws_auth::authenticate_socket(socket, "WebSocket", move |frame| {
+            let state = auth_state.clone();
+            Box::pin(async move { verify_first_frame_auth(&state, frame, peer_ip).await })
         })
         .await
         {

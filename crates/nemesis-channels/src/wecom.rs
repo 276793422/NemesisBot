@@ -239,12 +239,16 @@ impl WeComChannel {
         }
 
         // 企业微信业务错误走 errcode != 0（HTTP 仍 200）
-        let payload: serde_json::Value = resp.json().await.map_err(|e| {
-            // decode 错误 Display 同样内嵌完整 URL（reqwest 0.12 Decode 变体带 url）
-            NemesisError::Channel(crate::base::redact_url_secrets(format!(
-                "wecom webhook 响应解析失败: {e}"
-            )))
-        })?;
+        let payload: serde_json::Value =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| {
+                    // JsonBodyError Transport 臂 Display 已内嵌脱敏 URL（reqwest
+                    // 0.12 Decode 变体带 url）；Serde/ExceedsLimit 臂无敏感载荷
+                    NemesisError::Channel(crate::base::redact_url_secrets(format!(
+                        "wecom webhook 响应解析失败: {e}"
+                    )))
+                })?;
         let errcode = payload.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
         if errcode != 0 {
             let errmsg = payload.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");

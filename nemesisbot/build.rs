@@ -5,7 +5,7 @@
 //! - `NEMESISBOT_BUILD_TIME`: RFC 3339 build timestamp
 //! - `NEMESISBOT_RUSTC_VERSION`: Rust compiler version string
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
@@ -122,17 +122,33 @@ fn main() {
     // 路径静默空操作）= commit/branch 从不触发重跑，NEMESISBOT_GIT_COMMIT
     // 冻结在最后一次重跑时的值。且就算指到仓库根，`.git/HEAD` 在 commit
     // 后也不变（符号引用，checkout 才变）——commit 落在 refs/heads/ 或
-    // packed-refs（gc 后 loose refs 收编）。三路全盯 + 显式 env 通道：
-    let repo_git = Path::new(&manifest_dir).join("../.git");
-    println!("cargo:rerun-if-changed={}", repo_git.join("HEAD").display());
-    println!(
-        "cargo:rerun-if-changed={}",
-        repo_git.join("refs/heads").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        repo_git.join("packed-refs").display()
-    );
+    // packed-refs（gc 后 loose refs 收编）。
+    //
+    // BUG-20261207-041 重修：rerun-if-changed 声明缺席路径 = cargo 1.95 判
+    // StaleItem(MissingFile) → RunCustomBuild 恒 dirty → BUILD_TIME env 必变
+    // → nemesisbot 整 crate 每次全量重编（BUG-20261126-105 同仓库同版本
+    // 实证；016 修复时三路声明未做在场检查，与下方 taiwei 目录 watch 的
+    // 在场分支不一致）。且 git worktree 形态下 `../.git` 是文件（gitdir
+    // 指针）而非目录，三路全部缺席——恒 dirty 必然触发。改用
+    // `git rev-parse --git-common-dir` 动态解析主仓库 .git（worktree 下
+    // 返回主仓库路径，普通 clone 等价 ../.git），解析失败回落 ../.git；
+    // 逐路在场检查后才声明（缺席路 = worktree 下版本变化不触发重烧的
+    // 诚实降级，绝不制造恒 dirty）。
+    let repo_git = Command::new("git")
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("../.git"));
+    for rel in ["HEAD", "refs/heads", "packed-refs"] {
+        let p = repo_git.join(rel);
+        if p.exists() {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
+    }
     println!("cargo:rerun-if-env-changed=NEMESISBOT_GIT_COMMIT");
 
     // ------------------------------------------------------------------

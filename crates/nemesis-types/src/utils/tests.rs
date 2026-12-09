@@ -538,3 +538,43 @@ fn test_cosine_similarity_non_finite_elements_yield_zero() {
     let s = cosine_similarity_f32(&[1e30f32], &[1e30f32]);
     assert!((s - 1.0).abs() < 1e-9, "有限大值相似度不受守卫影响: {s}");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261205-005：审批回执语法单一权威（home-crate 决策表锚）。
+// 消费方：nemesis-web remote_approval（watcher/relay 裁决）+ nemesis-agent
+// loop 入站闸（吞回执防对话）。id 形态只约束「非空、无空白」——生产短
+// 编号 = request_id 前 8+ 字符（limit-/creduse- 等前缀带连字符），禁止
+// 字符集/长度假设复活。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_parse_approval_reply_decision_table() {
+    assert_eq!(
+        parse_approval_reply("/approve deadbeef"),
+        Some((true, "deadbeef"))
+    );
+    assert_eq!(
+        parse_approval_reply("  /deny 1a2b3c  "),
+        Some((false, "1a2b3c"))
+    );
+    // 带连字符生产短编号形态（旧闸侧字符集假设的回归锚）。
+    assert_eq!(
+        parse_approval_reply("/approve limit-5f"),
+        Some((true, "limit-5f"))
+    );
+    assert_eq!(
+        parse_approval_reply("/approve limit-550e8400-e29b-41d4-a716-446655440000"),
+        Some((true, "limit-550e8400-e29b-41d4-a716-446655440000")),
+        "全量 request_id 回执同样合法（watcher 负责短编号指引）"
+    );
+    // 拒绝面：非前缀 / 裸命令 / 空 id / id 含空白。
+    assert_eq!(parse_approval_reply("普通消息"), None);
+    assert_eq!(parse_approval_reply("/approve"), None);
+    assert_eq!(
+        parse_approval_reply("/approved deadbeef"),
+        None,
+        "前缀须完整词"
+    );
+    assert_eq!(parse_approval_reply("/approve    "), None);
+    assert_eq!(parse_approval_reply("/approve x y"), None);
+}

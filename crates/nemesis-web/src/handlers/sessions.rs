@@ -885,7 +885,13 @@ impl ModuleHandler for SessionsHandler {
                         "会话 {session_id} 无事件账本（会话从未写入或账本文件缺失）"
                     ));
                 };
-                let stats = nemesis_agent::event_ledger::ledger_verify(&path)?;
+                // BUG-20261208-052：账本全量读 + 链验证重算，spawn_blocking
+                // 防阻塞 tokio worker（BUG-20261102-302 家族纪律）。
+                let stats = tokio::task::spawn_blocking(move || {
+                    nemesis_agent::event_ledger::ledger_verify(&path)
+                })
+                .await
+                .map_err(|e| format!("ledger_verify task join failed: {e}"))??;
                 Ok(Some(serde_json::json!({
                     "session_id": session_id,
                     "events": stats.events,
@@ -955,7 +961,11 @@ impl ModuleHandler for SessionsHandler {
             // 目录名（core 侧严格校验，防注入）；无在飞竞态（对象不是活会话），
             // 不进 history gate。
             "trash_list" => {
-                let entries = nemesis_agent::chat_trash::trash_list();
+                // BUG-20261208-052：目录扫描 + 孤儿条目整树递归字节统计，
+                // spawn_blocking 防阻塞 tokio worker（BUG-20261102-302 家族纪律）。
+                let entries = tokio::task::spawn_blocking(nemesis_agent::chat_trash::trash_list)
+                    .await
+                    .map_err(|e| format!("trash_list task join failed: {e}"))?;
                 Ok(Some(serde_json::json!({ "entries": entries })))
             }
             "trash_restore" => {
@@ -1040,11 +1050,21 @@ impl ModuleHandler for SessionsHandler {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "missing entry".to_string())?
                     .to_string();
-                nemesis_agent::chat_trash::trash_purge(&entry)?;
+                // BUG-20261208-052：trash_purge_in 内 remove_file_retry +
+                // remove_dir_all_retry 退避最坏 ~8.8s，spawn_blocking 防阻塞
+                // tokio worker（BUG-20261118-172 家族纪律，trash_restore 同款）。
+                let e2 = entry.clone();
+                tokio::task::spawn_blocking(move || nemesis_agent::chat_trash::trash_purge(&e2))
+                    .await
+                    .map_err(|e| format!("trash_purge task join failed: {e}"))??;
                 Ok(Some(serde_json::json!({ "purged": entry })))
             }
             "trash_purge_all" => {
-                let n = nemesis_agent::chat_trash::trash_purge_all()?;
+                // BUG-20261208-052：逐条 purge 退避 × N 条无界，spawn_blocking
+                // 防阻塞 tokio worker（BUG-20261118-172 家族纪律）。
+                let n = tokio::task::spawn_blocking(nemesis_agent::chat_trash::trash_purge_all)
+                    .await
+                    .map_err(|e| format!("trash_purge_all task join failed: {e}"))??;
                 Ok(Some(serde_json::json!({ "purged": n })))
             }
             // 会话执行统计：8 字段只读视图（工具调用/失败/重试/校验失败/
@@ -1267,26 +1287,30 @@ pub(crate) async fn delete_session_body(
     // BUG-20261118-172：hard 删除级联 delete_chat_log 走 remove_file_retry
     // （thread::sleep 退避最坏 ~4.4s×4 + pending sidecar ×2）——与软删
     // trash 路径（BUG-20261031-248 已 spawn_blocking）同族，hard 臂此前
-    // 漏包。store Arc 先克隆出 guard 作用域再 await（guard 不跨 await，
-    // 与下方 session_end_bridge 同纪律）。
-    let mut hard_store_delete: Option<(
+    // 漏包。BUG-20261208-052：软删臂 detach_session 同族漏网（store json
+    // 候选逐个 remove_file_retry，且此前在 agent_loop 读锁持锁期间同步
+    // 直调）——两臂统一克隆 Arc 出 guard 作用域再 spawn_blocking
+    // （guard 不跨 await，与下方 session_end_bridge 同纪律）。
+    let mut store_delete_off_worker: Option<(
         std::sync::Arc<nemesis_agent::session::SessionStore>,
         String,
+        bool,
     )> = None;
     {
         let guard = ctx.state.agent_loop.read();
         if let Some(al) = guard.as_ref()
             && let Some(store) = al.session_store()
         {
-            if hard {
-                hard_store_delete = Some((std::sync::Arc::clone(store), session_key.to_string()));
-            } else {
-                store.detach_session(session_key);
-            }
+            store_delete_off_worker =
+                Some((std::sync::Arc::clone(store), session_key.to_string(), hard));
         }
     }
-    if let Some((store, key)) = hard_store_delete {
-        let _ = tokio::task::spawn_blocking(move || store.delete_session(&key)).await;
+    if let Some((store, key, hard)) = store_delete_off_worker {
+        let _ = if hard {
+            tokio::task::spawn_blocking(move || store.delete_session(&key)).await
+        } else {
+            tokio::task::spawn_blocking(move || store.detach_session(&key)).await
+        };
     }
     // 删除残留级联（2026-11-19）：软删/硬删两路同源——
     // ① 会话级全部放行内存态摘除（I1 重开干净：同键重建不得继承前任
@@ -1476,7 +1500,13 @@ async fn clear_session_body(ctx: &RequestContext, session_key: &str) -> Result<(
     // jsonl would let `rebuild_from_chat_log` resurrect the
     // content the user just asked to clear. jsonl-first keeps the
     // rebuild path unable to revive cleared data.
-    nemesis_agent::chat_log::clear_chat_log(session_key)
+    // BUG-20261208-052：clear_chat_log 全量 jsonl 读 + 截断写 + ledger/
+    // boundary 级联，spawn_blocking 防阻塞 tokio worker（export 同款
+    // BUG-20261102-302 家族纪律）。
+    let clear_key = session_key.to_string();
+    tokio::task::spawn_blocking(move || nemesis_agent::chat_log::clear_chat_log(&clear_key))
+        .await
+        .map_err(|e| format!("清空会话 task join failed: {e}"))?
         .map_err(|e| format!("清空会话失败: {e}"))?;
     // BUG①（2026-11-05）：清空 = 全新会话语义，todo 清单一并清（不参与
     // self-heal 重建，位置在 clear_chat_log 后保持「文件先动」惯例）。

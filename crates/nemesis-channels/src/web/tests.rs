@@ -1198,8 +1198,8 @@ async fn test_dead_target_session_soft_fails_ok() {
     // 同目标重复投递（逐轮场景）：仍 Ok，WARN 已去重为 debug。
     ch.send(outbound_to("dead-tab")).await.unwrap();
     ch.send(outbound_to("dead-tab")).await.unwrap();
-    // 去重集合记账。
-    assert!(ch.dead_targets.lock().contains("dead-tab"));
+    // 去重集合记账（EventDedup 有界 FIFO，BUG-20261209-010）。
+    assert!(ch.dead_targets.contains("dead-tab"));
 }
 
 #[tokio::test]
@@ -1212,5 +1212,29 @@ async fn test_real_send_error_still_propagates() {
     // 非「会话不存在」类错误照旧 Err（不吞真故障）。
     let err = ch.send(outbound_to("session-1")).await.unwrap_err();
     assert!(err.to_string().contains("send failed"));
-    assert!(!ch.dead_targets.lock().contains("session-1"));
+    assert!(!ch.dead_targets.contains("session-1"));
+}
+
+#[tokio::test]
+async fn test_dead_targets_set_is_bounded_fifo() {
+    // BUG-20261209-010：dead_targets 换 base::EventDedup（cap 1024 有界
+    // FIFO）——旧 HashSet insert-only 形态在长跑网关上逐 reconnect 无界
+    // 积累。回归：超 cap 后最老条目被淘汰（unbounded HashSet 形态下
+    // contains 恒真、note 恒 false，两断言必红）；窗口内新条目保留。
+    let ch = WebChannel::with_defaults();
+    let cap = 1024usize;
+    assert!(!ch.dead_targets.contains("stale-00000"));
+    assert!(ch.note_dead_target("stale-00000", "web:stale-00000"));
+    assert!(!ch.note_dead_target("stale-00000", "web:stale-00000"));
+
+    for i in 0..cap + 8 {
+        ch.note_dead_target(&format!("stale-{i:05}"), &format!("web:stale-{i:05}"));
+    }
+
+    // 最老条目已被 FIFO 淘汰：contains 翻假、再 note 回到 first=true。
+    assert!(!ch.dead_targets.contains("stale-00000"));
+    assert!(ch.note_dead_target("stale-00000", "web:stale-00000"));
+    // 窗口内最新条目仍在。
+    let newest = format!("stale-{:05}", cap + 7);
+    assert!(ch.dead_targets.contains(&newest));
 }

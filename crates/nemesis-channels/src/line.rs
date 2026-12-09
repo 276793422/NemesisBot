@@ -81,7 +81,8 @@ pub struct LineWebhookRequest {
 }
 
 /// A single LINE event.
-#[derive(Debug, serde::Deserialize)]
+// BUG-20261207-002:reply_token 是凭据,Debug 走脱敏宏(SEC-002 纪律)。
+#[derive(serde::Deserialize)]
 pub struct LineEvent {
     #[serde(rename = "type")]
     pub event_type: String,
@@ -91,6 +92,12 @@ pub struct LineEvent {
     pub message: Option<LineMessage>,
     pub timestamp: Option<i64>,
 }
+
+crate::debug_redact::impl_redacted_debug!(LineEvent {
+    plain { event_type, source, message, timestamp }
+    secret {}
+    opt_secret { reply_token }
+});
 
 /// LINE event source.
 #[derive(Debug, serde::Deserialize)]

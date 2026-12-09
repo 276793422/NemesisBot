@@ -742,6 +742,7 @@ async fn test_handle_cluster_continuation_no_data() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
     // No outbound should be sent
@@ -797,6 +798,7 @@ async fn test_handle_cluster_continuation_simple_response() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -856,6 +858,7 @@ async fn test_handle_cluster_continuation_failed_task() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -941,6 +944,7 @@ async fn test_handle_cluster_continuation_with_tool_calls() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -1005,6 +1009,7 @@ async fn test_continuation_empty_final_content_gets_fallback_outbound() {
         None, // source_node
         None, // estop
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -1074,7 +1079,8 @@ async fn test_continuation_estop_engaged_at_entry_no_llm_call() {
         true, // F-F vision_supported
         None, // source_node
         Some(&estop),
-        0.7, // BUG-20261204-023: continuation temperature (default, zero drift)
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -1158,7 +1164,8 @@ async fn test_continuation_estop_midway_stops_next_round() {
         true, // F-F vision_supported
         None, // source_node
         Some(&estop),
-        0.7, // BUG-20261204-023: continuation temperature (default, zero drift)
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -1208,6 +1215,7 @@ async fn test_handle_cluster_continuation_llm_error() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -1281,6 +1289,7 @@ async fn test_handle_cluster_continuation_unknown_tool() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -1638,6 +1647,7 @@ async fn test_handle_cluster_continuation_failed_task_no_error_msg() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -1717,6 +1727,7 @@ async fn test_handle_cluster_continuation_writes_session_log() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -1799,6 +1810,7 @@ async fn test_handle_cluster_continuation_writes_session_store_when_provided() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -1871,6 +1883,7 @@ async fn test_handle_cluster_continuation_skips_log_when_session_key_empty() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -2028,6 +2041,7 @@ async fn test_disk_recovery_preserves_session_key_for_handle() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -2173,6 +2187,7 @@ async fn test_handle_cluster_continuation_emits_observer_events() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -2231,6 +2246,7 @@ async fn test_handle_cluster_continuation_persists_to_session_store() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -2988,6 +3004,7 @@ async fn final_outbound_send_error_warns_no_panic() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
     assert!(!manager.has_continuation("task-out").await);
@@ -3050,6 +3067,7 @@ async fn handle_continuation_with_observer_manager_persists_and_sends() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -3618,6 +3636,7 @@ async fn ff_handler_projects_images_when_vision_unsupported() {
         None,  // source_node
         None,  // estop（测试未接线 = 不设闸，旧行为）
         0.7,   // BUG-20261204-023: continuation temperature (default, zero drift)
+        None,  // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
     let counts = provider_no_vision.seen_image_counts();
@@ -3676,6 +3695,7 @@ async fn ff_handler_projects_images_when_vision_unsupported() {
         None, // source_node
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
     let counts = provider_vision.seen_image_counts();
@@ -4008,6 +4028,7 @@ async fn test_handle_cluster_continuation_final_persisted_flag_skips_rerun() {
         None, // source_node（归属断言见专项测试）
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -4080,6 +4101,7 @@ async fn test_cluster_continuation_source_node_flows_to_outbound_meta() {
         Some("node-b"), // worker 节点名（gateway Route 2 metadata 透传）
         None,           // estop（测试未接线 = 不设闸，旧行为）
         0.7,            // BUG-20261204-023: continuation temperature (default, zero drift)
+        None,           // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -4139,6 +4161,7 @@ async fn test_cluster_continuation_no_source_node_meta_absent() {
         None, // 缺席 = 旧发布方/非集群 → 出站不带节点键
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
 
@@ -4349,4 +4372,115 @@ fn bg_spawn_task_id_survives_path_segment_sanitization_unchanged() {
         id,
         "id 含 sanitize 会变形的字符（恢复端/快照键一致性破坏）: {id}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261209-020：快照回填（bus.rs store 空臂）user 轮图片引用逐轮补挂
+// ---------------------------------------------------------------------------
+
+fn img_msg(role: &str, content: &str, paths: &[&str]) -> LlmMessage {
+    LlmMessage {
+        role: role.to_string(),
+        content: content.to_string(),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+        images: paths
+            .iter()
+            .map(|p| crate::image_attach::LlmImage {
+                path: p.to_string(),
+                media_type: "image/png".to_string(),
+                data: String::new(),
+            })
+            .collect(),
+    }
+}
+
+/// 两轮带图 user + assistant tool_call：每轮引用按序数补挂到对应 user 轮。
+#[test]
+fn backfill_attaches_per_turn_refs_in_order() {
+    let msgs = vec![
+        make_message("system", "sys"),
+        img_msg("user", "first", &["/a/one.png"]),
+        make_message("assistant", ""),
+        img_msg("user", "second", &["/b/two.png", "/b/two2.png"]),
+        make_message("assistant", ""),
+    ];
+    // 最后一条 assistant 带 tool_call（回填底座尾部形态）。
+    let mut with_call = msgs;
+    with_call[4].tool_calls = Some(vec![ToolCallInfo {
+        id: "tc_x".to_string(),
+        name: "cluster_rpc".to_string(),
+        arguments: "{}".to_string(),
+    }]);
+    let refs_by_turn = vec![
+        vec!["/a/one.png".to_string()],
+        vec!["/b/two.png".to_string(), "/b/two2.png".to_string()],
+    ];
+
+    let turns = backfill_turns_from_snapshot(&with_call, &refs_by_turn);
+    assert_eq!(turns.len(), 4, "system 不入回填历史");
+    assert_eq!(turns[0].role, "user");
+    assert_eq!(turns[0].image_refs, vec!["/a/one.png".to_string()]);
+    assert_eq!(turns[1].role, "assistant");
+    assert!(turns[1].image_refs.is_empty(), "assistant 轮不挂引用");
+    assert_eq!(turns[2].role, "user");
+    assert_eq!(
+        turns[2].image_refs,
+        vec!["/b/two.png".to_string(), "/b/two2.png".to_string()]
+    );
+    assert_eq!(turns[3].role, "assistant");
+    assert_eq!(
+        turns[3].tool_calls.len(),
+        1,
+        "tool_call 形态原样保留（结果注入兜底臂依赖）"
+    );
+}
+
+/// user 轮判定同源：role=="user" 但带 tool_call_id 的消息不占序数
+/// （与 derive_image_refs_by_user_turn 的过滤契约一致）。
+#[test]
+fn backfill_ordinal_skips_tool_call_id_user_messages() {
+    let mut msgs = vec![
+        img_msg("user", "real turn", &["/a/one.png"]),
+        make_message("user", "continuation-shaped user+tool_call_id"),
+        img_msg("user", "later turn", &["/c/three.png"]),
+    ];
+    msgs[1].tool_call_id = Some("tc_prev".to_string());
+    let refs_by_turn = vec![
+        vec!["/a/one.png".to_string()],
+        vec!["/c/three.png".to_string()],
+    ];
+
+    let turns = backfill_turns_from_snapshot(&msgs, &refs_by_turn);
+    assert_eq!(turns[0].image_refs, vec!["/a/one.png".to_string()]);
+    assert!(
+        turns[1].image_refs.is_empty(),
+        "tool_call_id user 轮不占序数、不挂引用"
+    );
+    assert_eq!(turns[2].image_refs, vec!["/c/three.png".to_string()]);
+}
+
+/// 旧单层快照（refs_by_turn 空）：逐轮引用诚实缺省（行为与修复前
+/// 一致），结果点兜底图片由调用方 fallback_images 承担。
+#[test]
+fn backfill_old_single_layer_snapshot_honest_default() {
+    let msgs = vec![
+        img_msg("user", "first", &["/a/one.png"]),
+        img_msg("user", "second", &["/b/two.png"]),
+    ];
+    let turns = backfill_turns_from_snapshot(&msgs, &[]);
+    assert!(turns.iter().all(|t| t.image_refs.is_empty()));
+}
+
+/// 快照引用少于 user 轮数（手改/损坏）：多出的轮诚实缺省不 panic。
+#[test]
+fn backfill_fewer_refs_than_user_turns_honest_default() {
+    let msgs = vec![
+        img_msg("user", "first", &["/a/one.png"]),
+        img_msg("user", "second", &["/b/two.png"]),
+    ];
+    let turns = backfill_turns_from_snapshot(&msgs, &[vec!["/a/one.png".to_string()]]);
+    assert_eq!(turns[0].image_refs, vec!["/a/one.png".to_string()]);
+    assert!(turns[1].image_refs.is_empty());
 }

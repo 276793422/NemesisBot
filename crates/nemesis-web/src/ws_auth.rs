@@ -48,14 +48,21 @@ pub(crate) fn auth_err_frame() -> Message {
 ///   回 auth_err 后返回 `None`（调用方直接断开）；
 /// - 超时/对端断开/读错误 → 返回 `None`。
 ///
-/// `verify` 是端点各自的凭据裁决闭包（同步：workflow index 解析与
-/// password/token 校验都是内存操作），`Ok(产物)` = 通过——产物随
-/// Accepted 一起传回（主 WS 的产物是 session 的 AuthMethod；
-/// pty/vm-display 无身份区分，产物类型为 `()`）。
+/// `verify` 是端点各自的凭据裁决闭包（异步：返回 boxed future——主 WS 的
+/// workflow-chat pwd 臂要跑 argon2 重 CPU 验证，必须 await 内 spawn_blocking
+/// 移出 tokio worker 并做 per-IP 限流，BUG-20261205-013/064；token/index
+/// 解析等内存操作面直接包 `std::future::ready` 即可），`Ok(产物)` = 通过
+/// ——产物随 Accepted 一起传回（主 WS 的产物是 session 的 AuthMethod；
+/// pty/vm-display 无身份区分，产物类型为 `()`）。verify 返回 `Err` 按失败
+/// 计数（限流命中同语义——3 次断开 + 跨连接共享限流窗口）。
 pub(crate) async fn authenticate_socket<T>(
     mut socket: WebSocket,
     endpoint: &'static str,
-    verify: impl Fn(&AuthFrame) -> Result<T, ()>,
+    verify: impl for<'a> Fn(
+        &'a AuthFrame,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<T, ()>> + Send + 'a>,
+    >,
 ) -> Option<(WebSocket, T)> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(AUTH_TIMEOUT_SECS);
     let mut gate = AuthGate::new();
@@ -91,7 +98,7 @@ pub(crate) async fn authenticate_socket<T>(
         };
 
         match parse_auth_frame(&msg) {
-            Some(frame) => match verify(&frame) {
+            Some(frame) => match verify(&frame).await {
                 Ok(product) => {
                     let _ = socket.send(auth_ok_frame()).await;
                     tracing::info!("[{endpoint}] first-frame auth accepted");

@@ -76,6 +76,15 @@ pub struct MailQuery {
     pub offset: Option<u32>,
 }
 
+/// list query 解析（lib list_impl 单一入口）：空/空白 = 全默认字段（契约
+/// 「空 = 默认主库全量」的兑现位——直接 from_str 对空串解析失败）。
+pub fn parse_list_query(raw: &str) -> Result<MailQuery, String> {
+    if raw.trim().is_empty() {
+        return Ok(MailQuery::default());
+    }
+    serde_json::from_str(raw).map_err(|e| format!("query JSON 解析失败: {e}"))
+}
+
 /// 列表项（列表面轻量元数据）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MailItem {
@@ -137,8 +146,12 @@ impl MailStore {
     }
 
     /// 注册地址（幂等；首个注册 = 默认主库；域须 ∈ local_domains）。
+    /// 输入归一小写（BUG-20261205-028：地址既是路径段又是匹配键——注册
+    /// 形态分歧会让同地址多拼写共存：Windows 大小写不敏感文件系统上别名
+    /// 同目录 UIDL 双计，Linux 上开出错别库）。
     pub fn addr_add(&self, address: &str, local_domains: &[String]) -> Result<(), String> {
         validate_address(address)?;
+        let address = address.to_lowercase();
         let domain = address.split('@').nth(1).unwrap_or("").to_lowercase();
         if !local_domains.iter().any(|d| d.to_lowercase() == domain) {
             return Err(format!(
@@ -147,22 +160,26 @@ impl MailStore {
             ));
         }
         let mut addrs = self.load_registry()?;
-        if addrs.iter().any(|a| a.address == address) {
-            return Ok(()); // 幂等
+        if addrs
+            .iter()
+            .any(|a| a.address.eq_ignore_ascii_case(&address))
+        {
+            return Ok(()); // 幂等（含大小写变体重注册）
         }
         addrs.push(AddrEntry {
-            address: address.to_string(),
+            address,
             registered_at_ms: now_ms(),
         });
         self.save_registry(&addrs)
     }
 
-    /// 注销地址（只停收不删库：摘注册表条目，库目录/历史信保留）。
+    /// 注销地址（只停收不删库：摘注册表条目，库目录/历史信保留；
+    /// 大小写不敏感命中——BUG-20261205-028）。
     pub fn addr_remove(&self, address: &str) -> Result<(), String> {
         validate_address(address)?;
         let mut addrs = self.load_registry()?;
         let before = addrs.len();
-        addrs.retain(|a| a.address != address);
+        addrs.retain(|a| !a.address.eq_ignore_ascii_case(address));
         if addrs.len() == before {
             return Err(format!("地址未注册：{address}"));
         }
@@ -180,6 +197,22 @@ impl MailStore {
     /// 全部注册地址。
     pub fn list_addresses(&self) -> Result<Vec<AddrEntry>, String> {
         self.load_registry()
+    }
+
+    /// 地址 → 注册表规范形（大小写不敏感命中；未注册 = Err）。投递/查询
+    /// 目录路径一律消费规范形（BUG-20261205-028：Windows 大小写不敏感
+    /// 文件系统上混用拼写会静默别名同目录（UIDL 双计），Linux 上按拼写
+    /// 拼目录会开出错别库）。
+    pub fn canonical_mailbox(&self, mailbox: &str) -> Result<String, String> {
+        validate_address(mailbox)?;
+        let registered = self.load_registry()?;
+        match registered
+            .iter()
+            .find(|a| a.address.eq_ignore_ascii_case(mailbox))
+        {
+            Some(a) => Ok(a.address.clone()),
+            None => Err(format!("地址未注册（只投/只读已注册库）：{mailbox}")),
+        }
     }
 
     // ---- 库目录 ----
@@ -267,15 +300,12 @@ impl MailStore {
 
     /// 列信（单库；mailbox 须已注册）。按文件名降序（新信在前）。
     pub fn list(&self, q: &MailQuery) -> Result<Vec<MailItem>, String> {
+        // BUG-20261205-028：显式库经规范形解析（大小写不敏感命中 + 未注册
+        // 诚实拒）——目录路径消费注册原形。
         let mailbox = match &q.mailbox {
-            Some(m) if !m.is_empty() => m.clone(),
+            Some(m) if !m.is_empty() => self.canonical_mailbox(m)?,
             _ => self.default_mailbox()?,
         };
-        validate_address(&mailbox)?;
-        let registered = self.load_registry()?;
-        if !registered.iter().any(|a| a.address == mailbox) {
-            return Err(format!("地址未注册（只读已注册库）：{mailbox}"));
-        }
         let dir = self.mailbox_dir(&mailbox);
         let mut items: Vec<MailItem> = Vec::new();
         for (sub, seen) in [("new", false), ("cur", true)] {
@@ -353,6 +383,16 @@ impl MailStore {
             size,
         };
         Ok((item, body))
+    }
+
+    /// 读信原始 .eml 全文（POP3 RETR/TOP 快照路径失效时的回源通道——
+    /// BUG-20261205-036：会话中途 dashboard mark_read 把文件 new→cur 平移，
+    /// 快照里的旧路径读不到，按 id 重定位取新路径）。
+    pub fn read_raw(&self, id: &str) -> Result<String, String> {
+        let Some((_mailbox, path, _seen)) = self.find_message(id)? else {
+            return Err(format!("邮件不存在：{id}"));
+        };
+        fs::read_to_string(&path).map_err(|e| format!("邮件读取失败（{id}）：{e}"))
     }
 
     /// 标记已读（new/ → cur/ 平移；已在 cur/ = 幂等 ok）。
@@ -438,7 +478,11 @@ impl MailStore {
             return Ok(serde_json::json!({"ok": true, "deduped": true}));
         }
         let mailbox = match meta.get("mailbox").and_then(|v| v.as_str()) {
-            Some(m) if !m.is_empty() => m.to_string(),
+            // BUG-20261205-027：显式库必须已注册（canonical 解析）——旧的
+            // 任意合法地址直投会让信落进永不可见的目录（list/find_message
+            // 只扫注册表），且 message_id 已进去重索引（重试同 id = deduped
+            // 永久丢信）。
+            Some(m) if !m.is_empty() => self.canonical_mailbox(m)?,
             _ => self.default_mailbox()?,
         };
         let from = meta.get("from").and_then(|v| v.as_str()).unwrap_or("");

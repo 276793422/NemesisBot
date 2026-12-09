@@ -1636,7 +1636,10 @@ impl ConnectorInvokeTool {
         for ph in placeholders {
             let raw = op_args
                 .get(ph)
-                .ok_or_else(|| format!("缺少路径占位符参数 `{ph}`（args: {}）", op_args))?;
+                // BUG-20261207-020：只引占位符名，不 dump 全量 args——args 原文
+                // 经决策表 Err 臂落回执 summary 并可能推 IM 卡（script 两臂同
+                // 错误族均只报名不报值）。
+                .ok_or_else(|| format!("缺少路径占位符参数 `{ph}`"))?;
             let val = match raw {
                 serde_json::Value::String(s) => s.clone(),
                 other => other.to_string(),

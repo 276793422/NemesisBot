@@ -646,3 +646,72 @@ fn download_file_capped_passes_body_under_limit() {
     .expect("under-cap body must download");
     assert_eq!(std::fs::read(&dest).unwrap(), b"ONNX_MODEL_BYTES");
 }
+
+// ---------------------------------------------------------------------------
+// 下载错误消息 URL 脱敏（BUG-20261207-017）：带凭据 query 的下载 URL 进
+// 错误消息必须过 sanitize_url_for_log——三臂（request/status/empty）全钉，
+// 错误串只许 `?<redacted>` 形态，不许原文 query 泄露。
+// ---------------------------------------------------------------------------
+
+const SECRET_QUERY_017: &str = "?token=SECRET-VALUE-017";
+
+fn assert_url_sanitized_017(err: &str, anchor: &str) {
+    assert!(err.contains(anchor), "expected {anchor} in: {err}");
+    assert!(
+        !err.contains("SECRET-VALUE-017"),
+        "raw query credential must not leak into error: {err}"
+    );
+    assert!(
+        err.contains("<redacted>"),
+        "error must carry sanitized URL form: {err}"
+    );
+}
+
+/// status 非 success 臂：403 响应 + 凭据 query → 错误串脱敏。
+#[test]
+fn download_file_capped_status_error_sanitizes_url() {
+    let port = spawn_http_server(vec![("403 Forbidden", "no")]);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("model.onnx");
+    let err = download_file_capped(
+        &format!("http://127.0.0.1:{}/model.onnx{}", port, SECRET_QUERY_017),
+        &dest,
+        MAX_MODEL_DOWNLOAD_BYTES,
+    )
+    .unwrap_err();
+    assert_url_sanitized_017(&err, "download failed for");
+    assert!(
+        !dest.exists(),
+        "failed download must not materialize a file"
+    );
+}
+
+/// 空响应体臂：200 + 空 body + 凭据 query → 错误串脱敏。
+#[test]
+fn download_file_capped_empty_body_error_sanitizes_url() {
+    let port = spawn_http_server(vec![("200 OK", "")]);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("model.onnx");
+    let err = download_file_capped(
+        &format!("http://127.0.0.1:{}/model.onnx{}", port, SECRET_QUERY_017),
+        &dest,
+        MAX_MODEL_DOWNLOAD_BYTES,
+    )
+    .unwrap_err();
+    assert_url_sanitized_017(&err, "downloaded file is empty");
+}
+
+/// request 失败臂（连接拒绝）+ 凭据 query → 错误串脱敏（既有行为防回归钉）。
+#[test]
+fn download_file_capped_request_error_sanitizes_url() {
+    let port = find_dead_port();
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("model.onnx");
+    let err = download_file_capped(
+        &format!("http://127.0.0.1:{}/model.onnx{}", port, SECRET_QUERY_017),
+        &dest,
+        MAX_MODEL_DOWNLOAD_BYTES,
+    )
+    .unwrap_err();
+    assert_url_sanitized_017(&err, "download request failed");
+}

@@ -12,10 +12,17 @@
 
 use nemesis_mail_protocol::{build_smtp_message, extract_message_id, prepare_smtp_payload};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use std::time::Duration;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls;
+
+// BUG-20261205-031：出站全程零超时会让挂死服务器拖死 spawn_blocking 线程
+// 与 agent turn——connect / TLS 握手 / 单次 IO 三个咽喉点各自上帽。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// client 段配置（resolved 形态；`password_ref` 由宿主解析后以 `password`
 /// 注入——插件不见 vault）。
@@ -84,12 +91,26 @@ pub async fn send(
     let server_name = rustls::pki_types::ServerName::try_from(st.smtp_host.clone())
         .map_err(|e| format!("TLS server name 非法（{}）：{e}", st.smtp_host))?;
 
-    let tcp = TcpStream::connect((st.smtp_host.as_str(), st.smtp_port))
+    let tcp = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        TcpStream::connect((st.smtp_host.as_str(), st.smtp_port)),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "连接 {0}:{1} 超时（{CONNECT_TIMEOUT:?}）",
+            st.smtp_host, st.smtp_port
+        )
+    })?
+    .map_err(|e| format!("连接 {0}:{1} 失败：{e}", st.smtp_host, st.smtp_port))?;
+    let tls = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp))
         .await
-        .map_err(|e| format!("连接 {0}:{1} 失败：{e}", st.smtp_host, st.smtp_port))?;
-    let tls = connector
-        .connect(server_name, tcp)
-        .await
+        .map_err(|_| {
+            format!(
+                "TLS 握手超时（{}:{}，{TLS_HANDSHAKE_TIMEOUT:?}）",
+                st.smtp_host, st.smtp_port
+            )
+        })?
         .map_err(|e| format!("TLS 握手失败（{}:{}）：{e}", st.smtp_host, st.smtp_port))?;
 
     let (reader, mut writer) = tokio::io::split(tls);
@@ -116,14 +137,8 @@ pub async fn send(
     // 5. 载荷（编码单一真相源 + 点填充）+ 终止符
     let message = build_smtp_message(&from, to, subject, body);
     let payload = prepare_smtp_payload(&message);
-    writer
-        .write_all(payload.as_bytes())
-        .await
-        .map_err(|e| format!("载荷发送失败：{e}"))?;
-    writer
-        .write_all(b"\r\n.\r\n")
-        .await
-        .map_err(|e| format!("载荷终止符发送失败：{e}"))?;
+    write_io(&mut writer, payload.as_bytes()).await?;
+    write_io(&mut writer, b"\r\n.\r\n").await?;
     read_response(&mut reader, 250).await?;
     // 6. QUIT（221；失败不影响已发出的事实）
     let _ = expect(&mut reader, &mut writer, "QUIT", 221).await;
@@ -149,21 +164,38 @@ fn build_tls_config(ca_cert_path: &str) -> Result<rustls::ClientConfig, String> 
     nemesis_mail_protocol::tls_client_config(&pem)
 }
 
-/// 读一行服务器响应（限长 8KB）。
+/// 读一行服务器响应（有界读 + 单次读超时帽——挂死服务器不拖死调用线程，
+/// 无换行洪泛不驻留无限内存；与两个 server 同源 read_line_bounded 原语，
+/// BUG-20261205-024 横向同族）。
 async fn read_line(
     reader: &mut BufReader<
         tokio::io::ReadHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
     >,
 ) -> Result<String, String> {
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| format!("响应读取失败：{e}"))?;
-    if line.len() > 8192 {
-        return Err("响应行超限".to_string());
+    match crate::smtp_server::read_line_bounded(reader, 8192, Some(IO_TIMEOUT)).await {
+        crate::smtp_server::LineRead::Line(s) => Ok(s),
+        crate::smtp_server::LineRead::OverLong => Err("响应行超限".to_string()),
+        crate::smtp_server::LineRead::BadEncoding => Err("响应非 UTF-8".to_string()),
+        crate::smtp_server::LineRead::Dead => Err("连接已关闭".to_string()),
     }
-    Ok(line)
+}
+
+/// 带超时的单次写（与 read_line 同帽——对端不读时 write_all 悬挂面收口）。
+async fn write_io<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    buf: &[u8],
+) -> Result<(), String> {
+    tokio::time::timeout(IO_TIMEOUT, writer.write_all(buf))
+        .await
+        .map_err(|_| format!("发送超时（{IO_TIMEOUT:?}）"))?
+        .map_err(|e| format!("发送失败：{e}"))
+}
+
+async fn write_line(
+    writer: &mut tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    line: &str,
+) -> Result<(), String> {
+    write_io(writer, format!("{line}\r\n").as_bytes()).await
 }
 
 /// 读多行响应（`250-xxx` 续行直至 `250 xxx`），校验末行码。
@@ -191,16 +223,6 @@ async fn read_response(
             return Ok(trimmed.to_string());
         }
     }
-}
-
-async fn write_line(
-    writer: &mut tokio::io::WriteHalf<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
-    line: &str,
-) -> Result<(), String> {
-    writer
-        .write_all(format!("{line}\r\n").as_bytes())
-        .await
-        .map_err(|e| format!("命令发送失败：{e}"))
 }
 
 async fn ehlo(

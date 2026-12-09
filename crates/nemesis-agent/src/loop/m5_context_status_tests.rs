@@ -244,6 +244,7 @@ async fn record_round_usage_budget_delta_includes_cache_creation() {
     al.record_round_usage(
         &context,
         "tr-budget",
+        "test-model",
         &mut response,
         std::time::Duration::from_millis(5),
         1,

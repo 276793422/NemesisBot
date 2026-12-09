@@ -119,6 +119,11 @@ pub struct WatchSpec {
 /// probe 探测周期下限（秒）——低于此值的 interval 加载期剔除。
 pub const PROBE_MIN_INTERVAL_SECS: u64 = 5;
 
+/// probe 单次探测超时上界（秒）：0 与超大值同为「永不超时」——探测任务会被
+/// 静默端点永久吊死且按周期无界堆积（BUG-20261205-015，interval 上下界
+/// BUG-20261117-053 同族算术护栏）。细节见 docs/BUG_FIX 同编号文档。
+pub const PROBE_MAX_TIMEOUT_SECS: u64 = 3600;
+
 const DEFAULT_PROBE_INTERVAL_SECS: u64 = 60;
 const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 10;
 
@@ -371,9 +376,14 @@ pub fn validate(rules: Vec<EventRule>) -> LoadedRules {
                     ));
                     continue;
                 }
-                if r.watch.timeout_secs.is_some_and(|t| t == 0) {
-                    out.warnings
-                        .push(format!("{tag}: watch.timeout_secs=0（永不超时）非法，剔除"));
+                if r.watch
+                    .timeout_secs
+                    .is_some_and(|t| t == 0 || t > PROBE_MAX_TIMEOUT_SECS)
+                {
+                    // 0 与超大值同为「永不超时」（BUG-20261205-015）
+                    out.warnings.push(format!(
+                        "{tag}: watch.timeout_secs ∈ [1, {PROBE_MAX_TIMEOUT_SECS}]（0 与超大值同为「永不超时」——探测任务会吊死且无界堆积），剔除"
+                    ));
                     continue;
                 }
                 true

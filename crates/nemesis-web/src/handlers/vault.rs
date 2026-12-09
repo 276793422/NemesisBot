@@ -41,7 +41,13 @@ pub struct VaultHandler;
 /// vault 当时漏网。只罩进程内并发面；跨进程（CLI ∥ gateway）仍可能竞——
 /// 与 share 面同一诚实边界（单用户操作速率，现实触发面即 Dashboard 双发/
 /// 双标签页）。`list`/`status`/`unlock` 不落盘，不入锁。
-pub(crate) static VAULT_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+///
+/// 锁本体单一真相源在 `nemesis_security::vault::VAULT_IO_LOCK`
+/// （BUG-20261209-022）：进程内写者不止本 handler——B4 question 凭据
+/// 写入 / WASM 插件 secret-set / 凭据卡 broker / agent 迁移导入同写
+/// vault.enc，须共用同一把锁（各自本地锁互斥不了跨面并发）。本处
+/// re-export 保持既有引用路径（`super::vault::VAULT_IO_LOCK`）与测试不变。
+pub(crate) use nemesis_security::vault::VAULT_IO_LOCK;
 
 // ── 凭据免打扰运行时态槽（2026-11-23 ABCD 批 A/B；security handler
 // APPROVAL_AUTO 同款依赖方向：`CredentialAutoApproveState` 本体在

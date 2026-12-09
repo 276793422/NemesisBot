@@ -1170,17 +1170,20 @@ fn build_writeback_table(
 
 /// publish 步声明解析（C-3 的可测缝隙）：协议字段全在模板步 args——必填
 /// 缺失 / create_args|reconcile_args 非法 JSON / 值非字符串 = 诚实报错
-/// （域知识只在模板，宿主无内置发布协议）。`get_arg` 取步 args 字段；
-/// `render` 做 parse-time token 渲染（create_args/reconcile_args 逐值）。
-/// 可选字段缺省：result_url=None、reconcile_limit_key="limit"、
-/// reconcile_page_key="page"、reconcile_limit=20、reconcile_max_pages=5
-/// （声明 ≤0 视作缺省）。
+/// （域知识只在模板，宿主无内置发布协议）。`get_arg` 取步 args 字段。
+/// create_args/reconcile_args 值**原样保留**（BUG-20261207-026：parse 期
+/// 不做 token 渲染——实例侧 token 表随协议透传，publish 执行期与运行时
+/// 四键合并**单遍**渲染；两遍渲染会让外部文本中的 {{branch}} 等运行时
+/// token 被二次展开）。可选字段缺省：result_url=None、
+/// reconcile_limit_key="limit"、reconcile_page_key="page"、
+/// reconcile_limit=20、reconcile_max_pages=5（声明 ≤0 视作缺省）。
 fn parse_publish_step_protocol(
     get_arg: &dyn Fn(&str) -> Option<String>,
-    render: &dyn Fn(&str) -> String,
+    instance_tokens: BTreeMap<String, String>,
 ) -> Result<crate::publish::PublishProtocol, String> {
-    // create_args / reconcile_args：JSON 对象形态（键 → 字符串值），逐值
-    // token 渲染；非对象/非字符串值 = 声明错误诚实报错。
+    // create_args / reconcile_args：JSON 对象形态（键 → 字符串值），值
+    // 原样保留（渲染统一推迟到 publish 执行期单遍合并）；非对象/非字符串
+    // 值 = 声明错误诚实报错。
     let parse_obj_args = |key: &str| -> Result<BTreeMap<String, String>, String> {
         let raw = get_arg(key).filter(|s| !s.trim().is_empty());
         let Some(raw) = raw else {
@@ -1201,7 +1204,7 @@ fn parse_publish_step_protocol(
                     ));
                 }
             };
-            out.insert(k.clone(), render(&s));
+            out.insert(k.clone(), s);
         }
         Ok(out)
     };
@@ -1225,6 +1228,7 @@ fn parse_publish_step_protocol(
     Ok(crate::publish::PublishProtocol {
         create_op: req("create_op")?,
         create_args: parse_obj_args("create_args")?,
+        instance_tokens,
         result_ref: req("result_ref")?,
         result_url: get_arg("result_url")
             .map(|s| s.trim().to_string())
@@ -1242,6 +1246,7 @@ fn parse_publish_step_protocol(
             .unwrap_or_else(|| "page".to_string()),
         reconcile_limit: get_arg("reconcile_limit")
             .and_then(|s| s.trim().parse().ok())
+            .filter(|v| *v > 0)
             .unwrap_or(20),
         reconcile_max_pages: get_arg("reconcile_max_pages")
             .and_then(|s| s.trim().parse().ok())
@@ -1496,6 +1501,33 @@ fn substitute_tokens(tpl: &str, inst: &FlowInstance, extra: &Value) -> String {
         i += ch_len;
     }
     out
+}
+
+/// publish 侧实例事实 token 表（BUG-20261207-026 单遍渲染兜底半边）：
+/// extra 每键经 substitute_tokens 解析入表（保留键走账面/extra 兜底，
+/// 与旧 parse-time 渲染同源），解析值原样入表不被重扫。域 = extra 键 +
+/// steps.<id>.<field> 投影族（BUG-20261207-029 补齐——后者是
+/// substitute_tokens 合法词表但不在 extra 里，漏表则发布值字面量残留）。
+fn build_instance_tokens(inst: &FlowInstance, extra: &Value) -> BTreeMap<String, String> {
+    let mut tokens: BTreeMap<String, String> = extra
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| {
+            let tpl = format!("{{{{{k}}}}}");
+            (k.clone(), substitute_tokens(&tpl, inst, extra))
+        })
+        .collect();
+    // BUG-20261207-029：steps.<id>.<field>（status/error/attempts）与旧
+    // parse-time 渲染同源入表；仅已存在步骤 id（未知 id 保持字面量语义）。
+    for s in &inst.steps {
+        for f in ["status", "error", "attempts"] {
+            let key = format!("steps.{}.{}", s.id, f);
+            let tpl = format!("{{{{{key}}}}}");
+            tokens.insert(key, substitute_tokens(&tpl, inst, extra));
+        }
+    }
+    tokens
 }
 
 /// Value 树逐 String 替换：在结构上替换而非序列化串上替换——Windows 路径
@@ -2302,8 +2334,10 @@ impl FlowEngine {
 
     /// publish 入参 + 声明化协议（C-3）：任务锚点（最新派发的 task_id）+
     /// 步骤声明的 connector/owner/repo；协议字段（create/reconcile op、
-    /// 参数模板、匹配式）从步骤 args 解析，模板 token 先按取数上下文渲染
-    /// （parse-time），publish 执行期再做第二遍运行时 token（commit 等）。
+    /// 参数模板、匹配式）从步骤 args 解析，**值原样透传**；实例侧事实
+    /// （title/ext_key/task_id 等）打包进 instance_tokens，publish 执行期
+    /// 与运行时四键（commit 等）合并**单遍**渲染（BUG-20261207-026：不再
+    /// 有 parse-time 值渲染——外部文本进值后无人重扫，注入面归零）。
     /// 协议缺失 = 诚实报错（宿主无内置发布协议——域知识只在模板声明面）。
     fn publish_protocol(
         &self,
@@ -2336,7 +2370,12 @@ impl FlowEngine {
                 args[key] = json!(v);
             }
         }
-        // parse-time token 渲染上下文：task/branch/issue 侧事实 + 最新产物。
+        // 实例侧事实 token 表（BUG-20261207-026 单遍合并渲染的兜底半边）。
+        // 取数上下文（task/branch/issue 侧事实 + 最新产物）先聚成 extra，
+        // 每键再用 substitute_tokens 以 "{{key}}" 模板解析——与旧 parse-time
+        // 渲染逐键语义完全同源（保留键走账面/extra 兜底，其余读 extra），
+        // 解析值原样入表（表值不被重扫——render_tokens 单遍保证）；含
+        // steps 投影族（BUG-20261207-029 补齐）。
         let extra = json!({
             "task_id": task_id,
             "branch": format!("nemesis/task-{task_id}"),
@@ -2346,9 +2385,9 @@ impl FlowEngine {
             "board_issue": issue.number,
             "report_path": latest_artifact_str(inst, "report_path"),
         });
+        let instance_tokens = build_instance_tokens(inst, &extra);
         let get_arg = |key: &str| cur.args_get(key);
-        let render = |tpl: &str| substitute_tokens(tpl, inst, &extra);
-        let protocol = parse_publish_step_protocol(&get_arg, &render)?;
+        let protocol = parse_publish_step_protocol(&get_arg, instance_tokens)?;
         Ok((args, protocol))
     }
 
@@ -2483,7 +2522,8 @@ impl FlowEngine {
     /// 非 cluster 形态诚实不可派发）。`declared` = fixloop 步显式声明的
     /// 执行面（模板 args `target`）：`self` = 本节点 / 节点名 = 指定节点
     /// ——一等声明、钉住即走、不在线诚实停车，不走匹配器与兜底阶梯
-    /// （无回退语义；缺省 None 才落既有匹配阶梯）。
+    /// （无回退语义）；缺省 None 才落档位分臂（本地档 = self 本地执行，
+    /// 集群档 = 匹配阶梯，BUG-20261206-082）。
     #[cfg(feature = "cluster")]
     fn dispatch_issue(&self, issue: &nemesis_board::Issue, declared: Option<&str>) -> bool {
         let explicit = declared.map(materialize_exec_target);

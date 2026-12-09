@@ -136,10 +136,16 @@ struct ApiResponse<T> {
 }
 
 /// Tenant access token response.
-#[derive(Debug, Deserialize)]
-struct TenantTokenResponse {
-    tenant_access_token: String,
+// BUG-20261207-002:tenant_access_token 是凭据,Debug 走脱敏宏(SEC-002 纪律)。
+#[derive(Deserialize)]
+pub(crate) struct TenantTokenResponse {
+    pub(crate) tenant_access_token: String,
 }
+
+crate::debug_redact::impl_redacted_debug!(TenantTokenResponse {
+    plain {}
+    secret { tenant_access_token }
+});
 
 /// Feishu WebSocket endpoint response.
 #[derive(Debug, Deserialize)]
@@ -254,10 +260,10 @@ impl FeishuChannel {
             .await
             .map_err(|e| NemesisError::Channel(format!("feishu auth failed: {e}")))?;
 
-        let body: ApiResponse<TenantTokenResponse> = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("feishu auth parse failed: {e}")))?;
+        let body: ApiResponse<TenantTokenResponse> =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| NemesisError::Channel(format!("feishu auth parse failed: {e}")))?;
 
         if body.code != 0 {
             return Err(NemesisError::Channel(format!(
@@ -435,10 +441,12 @@ impl FeishuChannel {
             .await
             .map_err(|e| NemesisError::Channel(format!("feishu ws endpoint failed: {e}")))?;
 
-        let body: WsEndpointResponse = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("feishu ws endpoint parse failed: {e}")))?;
+        let body: WsEndpointResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| {
+                    NemesisError::Channel(format!("feishu ws endpoint parse failed: {e}"))
+                })?;
 
         if body.code != 0 {
             return Err(NemesisError::Channel(format!(
@@ -686,7 +694,13 @@ impl FeishuChannel {
 
                 let (ws_url, ping_interval) = match endpoint_result {
                     Ok(resp) => {
-                        if let Ok(body) = resp.json::<WsEndpointResponse>().await {
+                        if let Ok(body) = nemesis_utils::http_cap::read_json_capped::<
+                            WsEndpointResponse,
+                        >(
+                            resp, crate::base::API_JSON_BODY_CAP
+                        )
+                        .await
+                        {
                             if body.code == 0 {
                                 if let Some(data) = body.data {
                                     let url = data.url.unwrap_or_default();

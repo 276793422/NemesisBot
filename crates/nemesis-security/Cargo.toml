@@ -49,6 +49,10 @@ tracing = { workspace = true }
 async-trait = { workspace = true }
 parking_lot = { workspace = true }
 uuid = { workspace = true }
+# 审计链跨进程 append 互斥（BUG-20261206-081）：Windows=LockFileEx 按句柄、
+# Unix=flock 按 open-file-description——同进程不同句柄/跨进程均真实互斥；
+# 进程崩溃 OS 回收句柄自动释放，无陈锁。与 nemesis-agent workspace_lease 同选型。
+fd-lock = "4"
 url = { workspace = true }
 ipnet = "2"
 ed25519-dalek = { workspace = true }

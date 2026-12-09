@@ -393,6 +393,66 @@ fn whatsapp_config_debug_redacts_api_key_and_proxy() {
     );
 }
 
+// BUG-20261207-002:token response / webhook event 等运行期凭据结构
+// 此前漏网（纪律只覆盖了 Config 形态）——四条断言补齐。
+
+#[test]
+#[cfg(feature = "dingtalk")]
+fn dingtalk_access_token_response_debug_redacts_token() {
+    let c = crate::dingtalk::AccessTokenResponse {
+        access_token: Some(SECRET.into()),
+        expire_in: Some(7200),
+    };
+    let out = format!("{c:?}");
+    assert_redacted(&out, "AccessTokenResponse");
+    assert!(
+        out.contains("7200"),
+        "AccessTokenResponse: expire_in 应原样输出: {out}"
+    );
+}
+
+#[test]
+#[cfg(feature = "feishu")]
+fn feishu_tenant_token_response_debug_redacts_token() {
+    let c = crate::feishu::TenantTokenResponse {
+        tenant_access_token: SECRET.into(),
+    };
+    assert_redacted(&format!("{c:?}"), "TenantTokenResponse");
+}
+
+#[test]
+#[cfg(feature = "tencent")]
+fn qq_access_token_response_debug_redacts_token() {
+    let c = crate::qq::AccessTokenResponse {
+        access_token: Some(SECRET.into()),
+        expires_in: Some(7200),
+    };
+    let out = format!("{c:?}");
+    assert_redacted(&out, "AccessTokenResponse");
+    assert!(
+        out.contains("7200"),
+        "AccessTokenResponse: expires_in 应原样输出: {out}"
+    );
+}
+
+#[test]
+#[cfg(feature = "line")]
+fn line_event_debug_redacts_reply_token() {
+    let c = crate::line::LineEvent {
+        event_type: "message".into(),
+        reply_token: Some(SECRET.into()),
+        source: None,
+        message: None,
+        timestamp: None,
+    };
+    let out = format!("{c:?}");
+    assert_redacted(&out, "LineEvent");
+    assert!(
+        out.contains("message"),
+        "LineEvent: event_type 应原样输出: {out}"
+    );
+}
+
 #[test]
 fn helpers_empty_vs_nonempty() {
     assert_eq!(debug_secret_value(""), "<empty>");

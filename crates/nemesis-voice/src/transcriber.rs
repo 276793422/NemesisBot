@@ -139,7 +139,13 @@ impl Transcriber {
             return Err(anyhow::anyhow!("API error (status {}): {}", status, body));
         }
 
-        let result: TranscriptionResponse = response.json().await?;
+        // BUG-20261207-042：json() 无界缓冲改 http_cap 有帽读入（转写响应
+        // 是小型 JSON，4MB 已远超合法形态；JsonBodyError 非 std Error，
+        // map_err 进 anyhow）。
+        let result: TranscriptionResponse =
+            nemesis_utils::http_cap::read_json_capped(response, 4 * 1024 * 1024)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(result)
     }
 
@@ -194,7 +200,11 @@ impl Transcriber {
             return Err(anyhow::anyhow!("API error (status {}): {}", status, body));
         }
 
-        let result: TranscriptionResponse = response.json().await?;
+        // BUG-20261207-042：同上——有帽读入替换 json() 无界缓冲。
+        let result: TranscriptionResponse =
+            nemesis_utils::http_cap::read_json_capped(response, 4 * 1024 * 1024)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(result)
     }
 }

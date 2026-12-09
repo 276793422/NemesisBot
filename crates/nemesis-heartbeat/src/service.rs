@@ -788,12 +788,12 @@ fn execute_heartbeat_tick(
     // handle 无人 await、panic 零日志面——Go 原版 panic 至少 loud 崩进程，
     // tokio 任务死是 fail-silent）。对齐 observer emit_sync 的隔离纪律：
     // catch_unwind 记 error、本拍跳过、循环继续。
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        handler.as_ref().map(|h| h(prompt, channel, chat_id))
-    }));
-    let result = match outcome {
-        Ok(Some(r)) => r,
-        Ok(None) => {
+    // BUG-20261207-009：「未配置」与「配置在位但返回 None（合法 skip）」
+    // 两态此前折叠进同一 Ok(None) 臂统一报 ERROR not-configured——生产
+    // handler（gateway services.rs）在 LLM 空回复时返回 None，假配置缺失
+    // ERROR 污染观测面。拆分对齐方法版 twin 两臂语义。
+    let result = match handler.as_ref() {
+        None => {
             tracing::error!("[Heartbeat] Heartbeat handler not configured");
             log_to_file(
                 workspace.as_deref(),
@@ -802,32 +802,39 @@ fn execute_heartbeat_tick(
             );
             return;
         }
-        Err(_) => {
-            tracing::error!(
-                "[Heartbeat] Heartbeat handler panicked; skipping this tick (loop continues)"
-            );
-            log_to_file(
-                workspace.as_deref(),
-                "ERROR",
-                "Heartbeat handler panicked; skipping this tick (loop continues)",
-            );
-            return;
+        Some(h) => {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                h(prompt, channel, chat_id)
+            }));
+            match outcome {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    tracing::debug!("[Heartbeat] Heartbeat handler returned nil result");
+                    log_to_file(
+                        workspace.as_deref(),
+                        "INFO",
+                        "Heartbeat handler returned nil result",
+                    );
+                    return;
+                }
+                Err(_) => {
+                    tracing::error!(
+                        "[Heartbeat] Heartbeat handler panicked; skipping this tick (loop continues)"
+                    );
+                    log_to_file(
+                        workspace.as_deref(),
+                        "ERROR",
+                        "Heartbeat handler panicked; skipping this tick (loop continues)",
+                    );
+                    return;
+                }
+            }
         }
     };
 
     // Step 5: Handle result (matching Go's 5-branch ToolResult logic).
-    let result = match result {
-        Some(r) => r,
-        None => {
-            tracing::debug!("[Heartbeat] Heartbeat handler returned nil result");
-            log_to_file(
-                workspace.as_deref(),
-                "INFO",
-                "Heartbeat handler returned nil result",
-            );
-            return;
-        }
-    };
+    // （BUG-20261207-009 拆分后 nil-result 已在 Step 4 消化，此处 result
+    // 直接是 HeartbeatResult。）
 
     if result.is_error {
         tracing::error!("[Heartbeat] Heartbeat error: {}", result.for_llm);

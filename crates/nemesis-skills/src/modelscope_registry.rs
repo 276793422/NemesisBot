@@ -30,6 +30,12 @@ pub struct ModelScopeRegistry {
     /// mirrored a scraped SKILL.md). Keeps the install from hanging when
     /// GitHub is unreachable (e.g. behind a network that blocks api.github.com).
     github_client: Client,
+    /// GitHub API base（trees API；BUG-20261206-099 测试 seam 化——此前是
+    /// `download_and_install` 回落臂内的硬编码字面量，测试无法 mock 回落
+    /// 链路。`new()` 填生产原值，生产行为不变）。
+    github_api_url: String,
+    /// GitHub raw content base（回落臂单文件下载；同上 seam 化）。
+    github_base_url: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -230,6 +236,24 @@ fn parse_github_tree_url(url: &str) -> Option<(&str, &str, &str, &str)> {
     Some((parts[0], parts[1], branch, path))
 }
 
+/// browse 页码归一（BUG-20261207-038 单点）：空/非法/≤0 → 1；i64 溢出形态
+/// 的 cursor（> i64::MAX）parse 失败同样落 1。负页码不钳会让
+/// `page*page_size` 为负 → has_more 恒真，从负页逐页向上走。
+fn normalize_browse_page(cursor: &str) -> i64 {
+    if cursor.is_empty() {
+        1
+    } else {
+        cursor.parse::<i64>().unwrap_or(1).max(1)
+    }
+}
+
+/// browse 页大小归一（BUG-20261207-038 单点）：limit=0 → 20 缺省（0 会让
+/// `page*0 < total_count` 恒真 = 零条目无限翻页；与 github/clawhub browse
+/// 同族缺省对齐），>100 收敛到 100。
+fn normalize_browse_page_size(limit: usize) -> i64 {
+    (if limit == 0 { 20 } else { limit.min(100) }) as i64
+}
+
 impl Default for ModelScopeRegistry {
     fn default() -> Self {
         Self::new()
@@ -253,6 +277,8 @@ impl ModelScopeRegistry {
             base_url: "https://www.modelscope.cn/api/v1/dolphin/skills".to_string(),
             content_base_url: "https://www.modelscope.cn/api/v1/skills".to_string(),
             github_client,
+            github_api_url: "https://api.github.com".to_string(),
+            github_base_url: "https://raw.githubusercontent.com".to_string(),
         }
     }
 
@@ -634,8 +660,8 @@ impl ModelScopeRegistry {
             let repo_str = format!("{}/{}", owner, repo);
             match download_skill_tree_from_github(
                 &self.github_client,
-                "https://api.github.com",
-                "https://raw.githubusercontent.com",
+                &self.github_api_url,
+                &self.github_base_url,
                 &repo_str,
                 branch,
                 gh_path,
@@ -657,12 +683,36 @@ impl ModelScopeRegistry {
                         summary: meta.summary,
                     });
                 }
-                Err(e) => warn!(
-                    "GitHub fallback for skill '{}' failed ({}); ModelScope mirror has only {} file(s)",
-                    slug,
-                    e,
-                    files.len()
-                ),
+                Err(e) => {
+                    // BUG-20261206-099：GitHub 回落失败前可能已把部分文件写
+                    // 进 target_dir（树遍历是逐条目写循环，单文件 raw 传输
+                    // 失败经 `?` 中段中止——前面条目已落盘）。不清理就落穿
+                    // 会让镜像文件与 GitHub 残留混装（旧镜像 SKILL.md 覆盖
+                    // 新 GitHub SKILL.md、GitHub companion 共存 = 版本错交
+                    // 杂装；与 clawhub 回落臂同族「回落臂复用被部分写入的
+                    // staging」）。落穿前韧性清场（spawn_blocking——
+                    // remove_dir_all_resilient 退避最坏 ~4.4s，BUG-172 家族
+                    // 纪律）；清理失败诚实上抛（staging 归 installer 拒绝
+                    // 臂统一回收，绝不带着混合内容继续装）。
+                    let t = target_dir.to_string();
+                    let cleaned = tokio::task::spawn_blocking(move || {
+                        nemesis_utils::fsutil::remove_dir_all_resilient(std::path::Path::new(&t))
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !cleaned {
+                        return Err(NemesisError::Other(format!(
+                            "skill '{}': GitHub fallback failed ({}) and staging cleanup failed — install aborted to avoid mixed-source staging",
+                            slug, e
+                        )));
+                    }
+                    warn!(
+                        "GitHub fallback for skill '{}' failed ({}); ModelScope mirror has only {} file(s)",
+                        slug,
+                        e,
+                        files.len()
+                    );
+                }
             }
         }
 
@@ -746,12 +796,15 @@ impl ModelScopeRegistry {
         limit: usize,
         cursor: &str,
     ) -> Result<BrowseResult> {
-        let page = if cursor.is_empty() {
-            1i64
-        } else {
-            cursor.parse::<i64>().unwrap_or(1)
-        };
-        let page_size = limit.min(100) as i64;
+        // BUG-20261207-038：cursor 是 WSAPI skills.browse 透传的外部输入
+        // （handlers/skills.rs 不做形态校验），页码/页大小/算术在此单点收敛：
+        // ①cursor 直达 i64::MAX → `page*page_size`/`page+1` i64 溢出（debug
+        // panic；release 包装成负值 → has_more 恒真 → 垃圾 cursor 链）；
+        // ②负数 cursor → page 负 → mul 负 → has_more 恒真从负页向上走；
+        // ③limit=0 → 页大小 0 → `page*0 < total_count` 恒真 → 零条目无限
+        // 翻页——github/clawhub browse 同面都有 `limit==0 → 20` 缺省，本处漏。
+        let page = normalize_browse_page(cursor);
+        let page_size = normalize_browse_page_size(limit);
         let sort_str = match sort {
             BrowseSort::Downloads => "DownloadCount",
             BrowseSort::Updated => "GmtModify",
@@ -764,11 +817,11 @@ impl ModelScopeRegistry {
             .iter()
             .map(Self::convert_skill)
             .collect();
-        let has_more = (page * page_size) < api.data.total_count;
+        let has_more = page.saturating_mul(page_size) < api.data.total_count;
         Ok(BrowseResult {
             items,
             next_cursor: if has_more {
-                Some((page + 1).to_string())
+                Some(page.saturating_add(1).to_string())
             } else {
                 None
             },

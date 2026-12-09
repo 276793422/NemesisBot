@@ -53,7 +53,10 @@ pub const WEB_PORT_MIN: u16 = 49000;
 pub const WEB_PORT_MAX: u16 = 50000;
 
 /// WebSocket 通道的专属端口（`config.json` `channels.websocket.port` 默认值）。
-/// Web 走查必须让位：web 若抢占 49001，WebSocket 通道随后 bind 直接失败。
+/// Web 走查让位与否由 [`WebServer::reserve_ws_port`] 决定（BUG-20261205-008）：
+/// WebSocket 通道启用时无条件让位（防御纵深：任何装配顺序下 web 都不抢占
+/// 此端口）；通道禁用时 49001 是普通候选端口——显式配置的 web 端口 49001
+/// 照常尝试，不强行改写用户显式配置的端口段（与带外线性走查同原则）。
 const WEBSOCKET_CHANNEL_PORT: u16 = 49001;
 
 /// 配置端口在 [`WEB_PORT_MIN`]..=[`WEB_PORT_MAX`] 之外时的线性走查步数
@@ -68,8 +71,10 @@ const OUT_OF_RANGE_WALK_ATTEMPTS: u16 = 20;
 ///   后回绕 [`WEB_PORT_MIN`]；
 /// - 端口带外 → 从 `base_port` 线性向上 [`OUT_OF_RANGE_WALK_ATTEMPTS`] 个。
 ///
-/// 序列全程跳过 [`WEBSOCKET_CHANNEL_PORT`]（49001，WebSocket 通道专属端口）。
-fn port_walk_sequence(base_port: u16) -> Vec<u16> {
+/// `reserve_ws_port` = true 时序列全程跳过 [`WEBSOCKET_CHANNEL_PORT`]
+/// （49001，WebSocket 通道专属端口）；false 时 49001 是普通候选端口
+/// （BUG-20261205-008：WebSocket 通道禁用时不再让位，显式配置照常尝试）。
+fn port_walk_sequence(base_port: u16, reserve_ws_port: bool) -> Vec<u16> {
     let span = WEB_PORT_MAX - WEB_PORT_MIN + 1; // 10001
     let mut seq: Vec<u16> = if base_port == 0 {
         vec![0]
@@ -82,30 +87,44 @@ fn port_walk_sequence(base_port: u16) -> Vec<u16> {
             .map(|i| base_port.saturating_add(i))
             .collect()
     };
-    // 49001 让位 WebSocket 通道（port 0 不可能等于 49001，无需特判）。
-    seq.retain(|p| *p != WEBSOCKET_CHANNEL_PORT);
+    // 49001 让位 WebSocket 通道（仅预留开启时；port 0 不可能等于 49001，
+    // 无需特判）。
+    if reserve_ws_port {
+        seq.retain(|p| *p != WEBSOCKET_CHANNEL_PORT);
+    }
     seq
 }
 
 /// bind 失败端口走查：按 [`port_walk_sequence`] 逐个尝试 `ip:port`，
 /// 返回第一个绑定成功的 listener；序列耗尽仍全占用则 loud 失败。
-/// 落点偏离 `base_port` 时打 warn（运维可见端口漂移）。
+/// 落点偏离 `base_port` 时打 warn（运维可见端口漂移）；`base_port` 是
+/// 预留跳过（49001 + 预留开启）时 warn 文案如实说 reserved 而非 busy
+/// （BUG-20261205-008：预留跳过从未探测该端口，"busy" 是无证据断言）。
 async fn bind_with_port_walk(
     ip: std::net::IpAddr,
     base_port: u16,
+    reserve_ws_port: bool,
 ) -> Result<tokio::net::TcpListener, String> {
-    let sequence = port_walk_sequence(base_port);
+    let sequence = port_walk_sequence(base_port, reserve_ws_port);
     let mut last_err = String::new();
     for (i, &try_port) in sequence.iter().enumerate() {
         let try_addr = std::net::SocketAddr::new(ip, try_port);
         match tokio::net::TcpListener::bind(try_addr).await {
             Ok(l) => {
                 if try_port != base_port {
-                    tracing::warn!(
-                        "[WebServer] Port {} busy, using {} instead",
-                        base_port,
-                        try_port
-                    );
+                    if base_port == WEBSOCKET_CHANNEL_PORT && reserve_ws_port {
+                        tracing::warn!(
+                            "[WebServer] Port {} reserved for websocket channel, using {} instead",
+                            base_port,
+                            try_port
+                        );
+                    } else {
+                        tracing::warn!(
+                            "[WebServer] Port {} busy, using {} instead",
+                            base_port,
+                            try_port
+                        );
+                    }
                 }
                 return Ok(l);
             }
@@ -394,6 +413,13 @@ pub struct WebServer {
     /// WebServerConfig 同 cors_manager 理由：47 处测试字面量不动）。
     /// None = 流控不挂载（默认部署形态）。
     rate_limiter: Option<Arc<crate::rate_limit::GatewayRateLimiter>>,
+    /// bind 走查 49001 预留开关（BUG-20261205-008）。true（缺省）= 走查
+    /// 序列剔除 49001（WebSocket 通道专属端口，防御纵深：任何装配顺序下
+    /// web 都不抢占）；false = 49001 是普通候选端口（WebSocket 通道禁用
+    /// 时 gateway 注入——显式配置的 web 端口 49001 照常尝试，不强行改写
+    /// 用户显式配置的端口段）。setter 注入不进 WebServerConfig（同
+    /// rate_limiter 理由：测试字面量装配面大）。
+    reserve_ws_port: bool,
 }
 
 impl WebServer {
@@ -456,6 +482,7 @@ impl WebServer {
             cors_manager: None,
             events_snapshot: None,
             rate_limiter: None,
+            reserve_ws_port: true,
         }
     }
 
@@ -463,6 +490,14 @@ impl WebServer {
     /// QPS + SSE 流并发闸。None（缺省/未调用）= 不挂流控中间件。
     pub fn set_rate_limiter(&mut self, limiter: Arc<crate::rate_limit::GatewayRateLimiter>) {
         self.rate_limiter = Some(limiter);
+    }
+
+    /// bind 走查 49001 预留开关（BUG-20261205-008；须在 start 前调用）。
+    /// gateway 按 `channels.websocket.enabled` 注入：通道禁用时走查不让位
+    /// 49001，显式配置的 web 端口 49001 照常尝试。未调用 = true（预留，
+    /// 缺省防御纵深不变）。
+    pub fn set_reserve_ws_port(&mut self, reserve: bool) {
+        self.reserve_ws_port = reserve;
     }
 
     /// 注入皮肤装配（须在 `build_router` 前调用）：exe 同级 `skins/`
@@ -1502,7 +1537,7 @@ impl WebServer {
         let app = self.build_router();
         // bind 失败端口走查（幽灵占用/TIME_WAIT 恢复）：49000~50000 带内
         // 循环往复、绕满一圈才 loud 失败；详见 bind_with_port_walk。
-        let listener = bind_with_port_walk(addr.ip(), addr.port()).await?;
+        let listener = bind_with_port_walk(addr.ip(), addr.port(), self.reserve_ws_port).await?;
 
         let actual_addr = listener
             .local_addr()
@@ -1579,7 +1614,7 @@ impl WebServer {
         let app = self.build_router();
         // bind 失败端口走查（幽灵占用/TIME_WAIT 恢复）：49000~50000 带内
         // 循环往复、绕满一圈才 loud 失败；详见 bind_with_port_walk。
-        let listener = bind_with_port_walk(addr.ip(), addr.port()).await?;
+        let listener = bind_with_port_walk(addr.ip(), addr.port(), self.reserve_ws_port).await?;
 
         let actual_addr = listener
             .local_addr()
@@ -1842,6 +1877,48 @@ async fn serve_embedded_static_inner(
     //     打开的是错页面。资产（js/css）带 hash 后缀走规则 1 精确匹配。
     if (path == "share" || path == "share/")
         && let Some(content) = files.get_file("share/index.html")
+    {
+        return (
+            axum::http::StatusCode::OK,
+            [
+                (
+                    http::header::CONTENT_TYPE,
+                    "text/html; charset=utf-8".to_string(),
+                ),
+                (http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin),
+                (http::header::VARY, "Origin".to_string()),
+            ],
+            content,
+        )
+            .into_response();
+    }
+
+    // 2d. `/workflow-chat` 与 `/workflow-chat/` 直达 workflow-chat 壳
+    //     （BUG-20261208-049：同 2b/2c 族，防裸目录形态落 SPA fallback
+    //     打开错页面；应用内规范形态 /workflow/chat/<8hex> 走规则 2）。
+    if (path == "workflow-chat" || path == "workflow-chat/")
+        && let Some(content) = files.get_file("workflow-chat/index.html")
+    {
+        return (
+            axum::http::StatusCode::OK,
+            [
+                (
+                    http::header::CONTENT_TYPE,
+                    "text/html; charset=utf-8".to_string(),
+                ),
+                (http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin),
+                (http::header::VARY, "Origin".to_string()),
+            ],
+            content,
+        )
+            .into_response();
+    }
+
+    // 2e. `/prompt-viewer` 与 `/prompt-viewer/` 直达 prompt-viewer 壳
+    //     （BUG-20261208-049：同 2b/2c 族；应用内链接的
+    //     prompt-viewer/index.html?... 相对形态走规则 1 精确匹配）。
+    if (path == "prompt-viewer" || path == "prompt-viewer/")
+        && let Some(content) = files.get_file("prompt-viewer/index.html")
     {
         return (
             axum::http::StatusCode::OK,

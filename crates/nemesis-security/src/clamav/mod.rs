@@ -12,8 +12,6 @@ pub mod ownership;
 pub mod scanner;
 pub mod updater;
 
-use std::path::Path;
-
 /// Find an executable in the ClamAV installation directory.
 pub(crate) fn find_executable(clamav_path: &str, name: &str) -> String {
     let exe_name = if cfg!(target_os = "windows") {
@@ -21,7 +19,9 @@ pub(crate) fn find_executable(clamav_path: &str, name: &str) -> String {
     } else {
         name.to_string()
     };
-    Path::new(clamav_path)
+    // BUG-20261206-072：`~` 前缀安装路径展开（154 单一真相源——非 ~ 形态
+    // 字节不变），join 后引擎探测指向真实路径。
+    nemesis_config::expand_tilde(clamav_path)
         .join(&exe_name)
         .to_string_lossy()
         .to_string()

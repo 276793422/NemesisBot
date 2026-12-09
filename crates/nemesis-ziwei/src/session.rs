@@ -28,6 +28,40 @@
 /// 「半热加载」（工具出现但槽仍空）必然失配）。
 pub const SESSION_MANAGER_NOT_ASSEMBLED_MSG: &str = "紫微会话管理器未装配（gateway 进程启动时 config ziwei.enabled=false，或当前非 gateway / 非 Windows 形态）：会话功能不可用；修改配置后需重启 gateway 进程才能生效";
 
+/// BUG-20261209-004：poll 任务句柄与关闭标记合一，防重复挂载泄漏旧任务及 detach 后迟到挂载遗留孤儿任务。
+/// BUG-20261209-004：cfg 收窄 windows——消费点全在 windows-only imp 与测试里，宽 any(windows,test) 在
+/// Linux test 构建零引用触发 clippy -D warnings dead_code（见 BUG-20261209-007 同族门禁红）。
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct PollTaskSlot {
+    closed: bool,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl PollTaskSlot {
+    pub(crate) fn replace(&mut self, handles: Vec<tokio::task::JoinHandle<()>>) -> bool {
+        for h in self.handles.drain(..) {
+            h.abort();
+        }
+        if self.closed {
+            for h in handles {
+                h.abort();
+            }
+            return false;
+        }
+        self.handles = handles;
+        true
+    }
+
+    pub(crate) fn close_and_abort(&mut self) {
+        self.closed = true;
+        for h in self.handles.drain(..) {
+            h.abort();
+        }
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::collections::{HashMap, HashSet};
@@ -88,8 +122,8 @@ mod imp {
         fn_anchors: Mutex<HashMap<String, u64>>,
         /// 在场 hook 绑定（id ↔ 语义名 ↔ 地址； hook 订阅账本）。
         hooks: Mutex<Vec<HookBinding>>,
-        /// poll 任务句柄（detach / estop 时 abort）。
-        poll_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+        /// poll 任务句柄（detach / estop 时 abort 并封槽）。
+        poll_tasks: Mutex<super::PollTaskSlot>,
         state: Mutex<SessionState>,
         link: tokio::sync::Mutex<PipeLink>,
     }
@@ -159,15 +193,13 @@ mod imp {
             let pos = hooks.iter().position(|h| h.semantic == semantic)?;
             Some(hooks.remove(pos))
         }
-        /// 存 poll 任务句柄（attach_and_schedule 装配，一次）。
+        /// 存 poll 任务句柄（BUG-20261209-004：替换前先 abort 旧任务；若会话已 detach 封槽则立刻 abort 新句柄）。
         pub fn set_poll_tasks(&self, handles: Vec<tokio::task::JoinHandle<()>>) {
-            *self.poll_tasks.lock().unwrap() = handles;
+            self.poll_tasks.lock().unwrap().replace(handles);
         }
-        /// abort 全部 poll 任务（detach / estop；同步、不等待任务退出）。
+        /// abort 全部 poll 任务并封槽（detach / estop；同步、不等待任务退出）。
         pub fn abort_poll_tasks(&self) {
-            for h in self.poll_tasks.lock().unwrap().drain(..) {
-                h.abort();
-            }
+            self.poll_tasks.lock().unwrap().close_and_abort();
         }
         /// 状态快照（status 用）。
         pub fn snapshot(&self) -> serde_json::Value {
@@ -317,11 +349,13 @@ mod imp {
             let result = self.attach_inner(profile, pid, struct_addrs).await;
             match result {
                 Ok(session) => {
-                    self.pending.lock().unwrap().remove(&key);
-                    self.sessions
-                        .lock()
-                        .unwrap()
-                        .insert(key.clone(), session.clone());
+                    // BUG-20261209-004：同锁序（pending→sessions）原子迁移，消除两锁间并发 attach 越闸空窗。
+                    {
+                        let mut pending = self.pending.lock().unwrap();
+                        let mut map = self.sessions.lock().unwrap();
+                        pending.remove(&key);
+                        map.insert(key.clone(), session.clone());
+                    }
                     tracing::info!(
                         "[ziwei] 会话就绪：profile={} pid={} arch={} pipe={}",
                         profile.profile_id,
@@ -429,7 +463,7 @@ mod imp {
                 fn_addrs: Mutex::new(HashMap::new()),
                 fn_anchors: Mutex::new(HashMap::new()),
                 hooks: Mutex::new(Vec::new()),
-                poll_tasks: Mutex::new(Vec::new()),
+                poll_tasks: Mutex::new(super::PollTaskSlot::default()),
                 state: Mutex::new(SessionState::Ready),
                 link: tokio::sync::Mutex::new(link),
             });
@@ -989,7 +1023,11 @@ mod imp {
         pub fn struct_addr(&self, _name: &str) -> Option<u64> {
             None
         }
-        pub fn set_poll_tasks(&self, _handles: Vec<tokio::task::JoinHandle<()>>) {}
+        pub fn set_poll_tasks(&self, handles: Vec<tokio::task::JoinHandle<()>>) {
+            for h in handles {
+                h.abort();
+            }
+        }
         pub fn abort_poll_tasks(&self) {}
     }
 

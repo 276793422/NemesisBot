@@ -2862,6 +2862,88 @@ fn persist_unknowns_dedup_against_existing_marks() {
     );
 }
 
+// BUG-20261207-005 回归锁:去重必须逐行精确匹配(消费侧 finish.rs 同款),
+// substring contains 的两条假阴路径——前缀碰撞 / 人工引用标记原文——都
+// 会让新 unknown 批次漏落,FINISH 谓词 ④ 漏看未裁决批次提前收口。
+fn system_comment_has_unknown_line(
+    store: &nemesis_board::BoardStore,
+    issue_id: i64,
+    text: &str,
+) -> bool {
+    let marker = format!("unknown: {text}");
+    store
+        .list_comments(issue_id)
+        .unwrap()
+        .iter()
+        .filter(|c| c.author.kind == "system")
+        .any(|c| c.content.lines().any(|l| l.trim() == marker))
+}
+
+#[test]
+fn persist_unknowns_prefix_collision_logs_new_batch() {
+    let (deps, _ws) = review_deps("persist-unknowns-prefix");
+    let (_pid, parent) = f3_fixture(&deps, "存疑前缀碰撞");
+    // 历史批次:长 unknown 落盘 + admin 回复裁决。
+    persist_unknowns(&deps.store, parent.id, &["内存泄漏在池X".to_string()]);
+    deps.store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: parent.id,
+            author: nemesis_board::Actor::admin("human"),
+            content: "内存泄漏在池X 已修复。".to_string(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Comment,
+        })
+        .unwrap();
+    // 新轮短前缀 unknown:substring 时代被历史行误吞,逐行匹配必须落盘。
+    persist_unknowns(&deps.store, parent.id, &["内存泄漏".to_string()]);
+    assert!(
+        system_comment_has_unknown_line(&deps.store, parent.id, "内存泄漏"),
+        "短前缀 unknown 必须落新批次"
+    );
+    // 历史长项同文重放仍幂等(逐行匹配不影响同文去重)。
+    persist_unknowns(&deps.store, parent.id, &["内存泄漏在池X".to_string()]);
+    let long_marks = deps
+        .store
+        .list_comments(parent.id)
+        .unwrap()
+        .into_iter()
+        .filter(|c| {
+            c.author.kind == "system"
+                && c.content
+                    .lines()
+                    .any(|l| l.trim() == "unknown: 内存泄漏在池X")
+        })
+        .count();
+    assert_eq!(long_marks, 1, "同文重放不重复落");
+}
+
+#[test]
+fn persist_unknowns_human_quote_does_not_suppress_new_batch() {
+    let (deps, _ws) = review_deps("persist-unknowns-human-quote");
+    let (_pid, parent) = f3_fixture(&deps, "存疑人工引用");
+    // 人工回复引用了某 unknown 原文(该文本从未由评审落过系统批次)。
+    deps.store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: parent.id,
+            author: nemesis_board::Actor::admin("human"),
+            content: "关于 unknown: 环境依赖是否计入验收,请补充说明。".to_string(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Comment,
+        })
+        .unwrap();
+    // 评审轮标记同一 unknown:substring 时代被人工回复误吞,必须落新批次
+    // (批次裁决语义:admin 引用≠裁决,未落批次=FINISH ④ 永远看不到)。
+    persist_unknowns(
+        &deps.store,
+        parent.id,
+        &["环境依赖是否计入验收".to_string()],
+    );
+    assert!(
+        system_comment_has_unknown_line(&deps.store, parent.id, "环境依赖是否计入验收"),
+        "人工回复引用不得压制评审新批次落盘"
+    );
+}
+
 #[test]
 fn persist_unknowns_noop_when_empty_or_all_deduped() {
     let (deps, _ws) = review_deps("persist-unknowns-noop");
@@ -13126,6 +13208,75 @@ fn execution_evidence_inventory_paths_roundtrip_through_evidence_tool() {
     assert!(
         content.contains("\"task_id\":\"t5\""),
         "读回原文: {content}"
+    );
+}
+
+// BUG-20261207-006 回归锁：外指 junction/symlink 轮目录不跟随——外部树
+// 文件名与内容不得经执行档案直读取证拉进评审 prompt（SAN-09 同款不变量；
+// Windows 无特权建不出链接则跳过该臂，CI Linux nightly 实跑兜底）。
+#[test]
+fn execution_evidence_never_follows_symlink_round_dir() {
+    let root = tempfile::tempdir().expect("root");
+    let outside = tempfile::tempdir().expect("outside");
+    std::fs::write(outside.path().join("00.request.md"), "外部树机密请求").unwrap();
+    std::fs::write(outside.path().join("01.AI.Response.md"), "外部树机密回复").unwrap();
+    let exec = root.path().join("records").join("NB-6").join("execution");
+    std::fs::create_dir_all(&exec).unwrap();
+    // 真实轮在前、链接轮在后（字典序更大，守卫失效形态必选链接轮）。
+    std::fs::create_dir(exec.join("20261015_100000000")).unwrap();
+    std::fs::write(
+        exec.join("20261015_100000000").join("00.request.md"),
+        "真实轮请求",
+    )
+    .unwrap();
+    let link = exec.join("20261015_200000000");
+    #[cfg(unix)]
+    let link_ok = std::os::unix::fs::symlink(outside.path(), &link).is_ok();
+    #[cfg(windows)]
+    let link_ok = std::os::windows::fs::symlink_dir(outside.path(), &link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let link_ok = false;
+    if !link_ok {
+        return;
+    }
+    let ev = collect_execution_evidence(root.path(), "NB-6").expect("真实轮证据在场");
+    assert!(
+        !ev.contains("外部树机密"),
+        "外部树内容不得进评审 prompt: {ev}"
+    );
+    assert!(!ev.contains("20261015_200000000"), "链接轮条目不列举: {ev}");
+    assert!(ev.contains("真实轮请求"), "真实轮证据照常: {ev}");
+}
+
+// BUG-20261207-006 回归锁（名单件臂）：链接文件条目既不透读也不列举——
+// 唯一实质件是链接 → files 清单为空 → 诚实 None（回落 LLM 自检）。
+#[test]
+fn execution_evidence_never_reads_symlinked_named_files() {
+    let root = tempfile::tempdir().expect("root");
+    let outside = tempfile::tempdir().expect("outside");
+    std::fs::write(outside.path().join("secret.md"), "外部树机密正文").unwrap();
+    let round = root
+        .path()
+        .join("records")
+        .join("NB-7")
+        .join("execution")
+        .join("20261015_100000000");
+    std::fs::create_dir_all(&round).unwrap();
+    let link_file = round.join("00.request.md");
+    #[cfg(unix)]
+    let link_ok = std::os::unix::fs::symlink(outside.path().join("secret.md"), &link_file).is_ok();
+    #[cfg(windows)]
+    let link_ok =
+        std::os::windows::fs::symlink_file(outside.path().join("secret.md"), &link_file).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let link_ok = false;
+    if !link_ok {
+        return;
+    }
+    assert_eq!(
+        collect_execution_evidence(root.path(), "NB-7"),
+        None,
+        "链接名单件：不透读不列举 → 诚实 None"
     );
 }
 

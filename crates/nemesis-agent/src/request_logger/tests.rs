@@ -786,7 +786,7 @@ fn new_with_paths_without_session_name_uses_timestamp_scheme() {
 
 #[test]
 fn sanitize_filename_replaces_all_unsafe_chars() {
-    // Path separators, shell metacharacters and null are replaced with '_'.
+    // Path separators, shell metacharacters are replaced with '_'.
     assert_eq!(
         RequestLogger::sanitize_filename("safe_name-1"),
         "safe_name-1"
@@ -795,7 +795,17 @@ fn sanitize_filename_replaces_all_unsafe_chars() {
         RequestLogger::sanitize_filename("a/b\\c:d*e?f\"g<h>i|j"),
         "a_b_c_d_e_f_g_h_i_j"
     );
-    assert_eq!(RequestLogger::sanitize_filename("null\0byte"), "null_byte");
+    // 控制字符（null byte）进 hash 区分分支（BUG-20261205-017：塌缩直通
+    // 让 `null\0byte` 与其他控制字符变体同落 `null_byte`——远端 task_id
+    // 任意串，集群日志目录串读）。输出仍白名单字符、尾 16 hex。
+    let nul = RequestLogger::sanitize_filename("null\0byte");
+    assert!(nul.starts_with("null_byte_"), "形态: {nul:?}");
+    assert!(nul.len() >= 17 && nul[nul.len() - 16..].chars().all(|c| c.is_ascii_hexdigit()));
+    assert_eq!(
+        RequestLogger::sanitize_filename("null\0byte"),
+        nul,
+        "确定性"
+    );
 }
 
 #[test]

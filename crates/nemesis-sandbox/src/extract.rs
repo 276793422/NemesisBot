@@ -42,7 +42,8 @@ pub async fn resolve_seven_zip(runtime_dir: &Path) -> Result<PathBuf> {
         return Ok(bundled_exe);
     }
     // 2. System 7-Zip (user already has 7-Zip installed).
-    if let Some(p) = find_system_7z() {
+    // BUG-20261207-007:`where` 子进程同步等待,守卫 offload。
+    if let Some(p) = nemesis_utils::blocking::run_off_worker(find_system_7z) {
         tracing::info!(
             "[sandbox] using system 7-Zip at {} (no download needed)",
             p.display()
@@ -230,7 +231,10 @@ pub fn extract(installer: &Path, runtime_dir: &Path, seven_zip: &Path) -> Result
 /// Sandboxie installer in one call.
 pub async fn extract_release(installer: &Path, runtime_dir: &Path) -> Result<()> {
     let seven_zip = resolve_seven_zip(runtime_dir).await?;
-    extract(installer, runtime_dir, &seven_zip)
+    // BUG-20261207-007:7z 子进程同步等待(NSIS 解包秒级),async 上下文
+    // 直调阻塞 worker;守卫 offload(同仓先例:vm/install.rs 同款 extract
+    // 走 spawn_blocking)。
+    nemesis_utils::blocking::run_off_worker(|| extract(installer, runtime_dir, &seven_zip))
 }
 
 #[cfg(test)]

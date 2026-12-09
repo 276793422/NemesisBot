@@ -400,15 +400,57 @@ const REPLAY_FILE: &str = "replay.jsonl";
 /// id 段经 `sanitize_agent_id` 白名单（`resolve_typed_agent_home_in_workspace`
 /// 内联），路径逃逸零暴露面；session 入参过 `sanitize_session_key`
 /// 白名单消毒（SAN-05）。
+///
+/// BUG-20261206-076 裸 sid 归一共享核：仅当 session 为裸形（无冒号、无
+/// `agent_main_session_` 前缀）、裸形在盘缺席（meta 缺席，且——有平面面时
+/// ——平面记录缺席），而 web 前缀形在盘（meta 或平面任一命中）时返回补
+/// 前缀的有效 stem；其余形态一律 None（调用方回落原消毒 stem）。`flat_probe`
+/// 是无锚 legacy 会话的平面探测面（目录 + 文件名后缀），纯 meta 面调用方
+/// 传 None。非 web 会话 stem（telegram_* 等）裸形即正确定位 = 永不进本臂，
+/// 零回归；双双缺席维持诚实缺席。
+fn heal_bare_session_stem(
+    sess_dir: &Path,
+    session: &str,
+    flat_probe: Option<(&Path, &str)>,
+) -> Option<String> {
+    if session.contains(':') || session.starts_with("agent_main_session_") {
+        return None;
+    }
+    let stem = sanitize_session_key(session);
+    let bare_absent = !sess_dir.join(format!("{stem}.meta.json")).is_file()
+        && flat_probe.is_none_or(|(dir, suffix)| !dir.join(format!("{stem}{suffix}")).is_file());
+    if !bare_absent {
+        return None;
+    }
+    let prefixed = format!("agent_main_session_{session}");
+    let pstem = sanitize_session_key(&prefixed);
+    let hit = sess_dir.join(format!("{pstem}.meta.json")).is_file()
+        || flat_probe.is_some_and(|(dir, suffix)| dir.join(format!("{pstem}{suffix}")).is_file());
+    hit.then_some(pstem)
+}
+
+/// BUG-20261206-076 裸 sid 归一：logs 族三命令（session_detail /
+/// injection_summary / replay_verify）的 `session` 入参存在三形态——stem、
+/// 冒号 session_key、裸 sid（sessions.create/sessions.list 语义）。同族
+/// session_usage_key / sessions.llm_logs / request_detail 早已双形态兼容，
+/// 本族三命令漂离：裸 sid 静默落「空消息/无台账」（消毒后 stem 对不上盘上
+/// 前缀 stem → 锚+平面双缺席）而非归一命中。归一走 [`heal_bare_session_stem`]
+/// 共享核（replay_verify 的报文目录臂 `resolve_session_llm_dir` 同根因位点
+/// 一并接入）。`flat_suffix` 由调用方传文件名后缀（`".jsonl"` /
+/// `".replay.jsonl"`），平面名以有效 stem（归一后）在本函数内合成——归一
+/// 必须同时作用于锚臂与平面臂（legacy 会话无 meta 只有平面文件，裸 sid
+/// 也要能对上）。
 fn resolve_session_record_file(
     workspace: &str,
     session: &str,
     tree_file: &str,
     flat_dir: &Path,
-    flat_name: String,
+    flat_suffix: &str,
 ) -> PathBuf {
-    let stem = sanitize_session_key(session);
-    let meta = session_log_dir(workspace).join(format!("{stem}.meta.json"));
+    let sess_dir = session_log_dir(workspace);
+    let stem_eff = heal_bare_session_stem(&sess_dir, session, Some((flat_dir, flat_suffix)))
+        .unwrap_or_else(|| sanitize_session_key(session));
+    let meta = sess_dir.join(format!("{stem_eff}.meta.json"));
     if let Ok(data) = std::fs::read_to_string(&meta)
         && let Ok(v) = serde_json::from_str::<serde_json::Value>(&data)
     {
@@ -432,7 +474,7 @@ fn resolve_session_record_file(
             }
         }
     }
-    flat_dir.join(flat_name)
+    flat_dir.join(format!("{stem_eff}{flat_suffix}"))
 }
 
 /// v3 批次 3读侧：会话报文轮目录根 = meta 锚解析的会话 `home/llm`；
@@ -445,8 +487,13 @@ fn resolve_session_record_file(
 /// `nemesis_path::is_controlled_home_id` 单一真相源；id 段再经
 /// `sanitize_agent_id` 内联白名单（resolve_typed_agent_home_in_workspace）。
 fn resolve_session_llm_dir(workspace: &str, session: &str) -> Option<PathBuf> {
-    let stem = sanitize_session_key(session);
-    let meta = session_log_dir(workspace).join(format!("{stem}.meta.json"));
+    // BUG-20261206-076：replay_verify 报文目录臂的第二处 session→路径解析
+    // 点，裸 sid 同样要过归一共享核（只 meta 面，无平面探测）——台账臂命中
+    // 而本臂缺席会把可重放轮误判成 no_recording。
+    let sess_dir = session_log_dir(workspace);
+    let stem = heal_bare_session_stem(&sess_dir, session, None)
+        .unwrap_or_else(|| sanitize_session_key(session));
+    let meta = sess_dir.join(format!("{stem}.meta.json"));
     let data = std::fs::read_to_string(&meta).ok()?;
     let v = serde_json::from_str::<serde_json::Value>(&data).ok()?;
     let id = v
@@ -467,14 +514,6 @@ fn resolve_session_llm_dir(workspace: &str, session: &str) -> Option<PathBuf> {
 /// 由 handler 的 workspace 派生（测试不依赖全局 path manager）。
 fn boundary_dir(workspace: &str) -> PathBuf {
     nemesis_path::resolve_boundary_events_dir_in_workspace(Path::new(workspace))
-}
-
-/// Ledger filename for a session id, matching `replay.rs::replay_ledger_path`
-/// (sanitized stem + `.replay.jsonl`). The dashboard passes the session_logs
-/// file stem, which is already sanitized — the whitelist sanitizer is
-/// idempotent (SAN-05), so either form resolves to the same file.
-fn ledger_file_name(session: &str) -> String {
-    format!("{}.replay.jsonl", sanitize_session_key(session))
 }
 
 /// Read all lines of a JSONL file as JSON values; malformed/blank lines skipped.
@@ -1281,9 +1320,12 @@ fn collect_audit_segments(main_path: &Path) -> Vec<PathBuf> {
 pub(crate) fn read_all_audit_events(main_path: &Path) -> Vec<AuditEvent> {
     let mut events = Vec::new();
     for path in collect_audit_segments(main_path) {
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        // BUG-20261205-016：read_to_string 对无效 UTF-8 全量失败 = 整段审计
+        // 记录静默消失；lossy 解码让坏行落进逐行 JSON 容错、其余照常回收。
+        let Ok(raw) = std::fs::read(&path) else {
             continue;
         };
+        let content = String::from_utf8_lossy(&raw);
         for line in content.lines() {
             if line.trim().is_empty() {
                 continue;
@@ -1343,9 +1385,12 @@ fn sanitize_session_key(key: &str) -> String {
 /// TIMESTAMP | EVENT_ID | DECISION | OPERATION | USER | SOURCE | TARGET | DANGER | REASON | POLICY
 /// ```
 fn parse_security_audit_file(path: &Path) -> Vec<serde_json::Value> {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    // BUG-20261205-016：read_to_string 对无效 UTF-8 全量失败 = 整份审计日志
+    // 静默变空；lossy 解码让坏行落进既有逐行 parse 容错、好行照常回收。
+    let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
+    let content = String::from_utf8_lossy(&bytes);
     let mut out = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -2081,7 +2126,7 @@ impl LogsHandler {
             session,
             CHAT_LOG_FILE,
             &session_log_dir(workspace),
-            format!("{}.jsonl", sanitize_session_key(session)),
+            ".jsonl",
         );
         // BUG-20261102-302：整会话 jsonl 全量解析（逐行 JSON parse）在 wire
         // 路径直跑 tokio worker，spawn_blocking 移出（sessions.export 同款
@@ -2176,7 +2221,7 @@ impl LogsHandler {
             session,
             REPLAY_FILE,
             &boundary_dir(workspace),
-            ledger_file_name(session),
+            ".replay.jsonl",
         );
         let records = nemesis_agent::replay::load_projection_records_from(&ledger);
         if records.is_empty() {
@@ -2265,7 +2310,7 @@ impl LogsHandler {
             session,
             REPLAY_FILE,
             &boundary_dir(workspace),
-            ledger_file_name(session),
+            ".replay.jsonl",
         );
         let records = nemesis_agent::replay::load_projection_records_from(&ledger);
         let rec = match records
@@ -2354,7 +2399,7 @@ impl LogsHandler {
                 "verdict": "no_recording",
                 "session": session,
                 "round": round,
-                "note": "在会话 llm/ 与 request_logs（含 _no_session 安全网）中都找不到匹配该轮次的原始请求目录（可显式传 request_id）",
+                "note": "在会话 llm/ 与 request_logs（含 _no_session 安全网）中都找不到匹配该轮次的原始请求目录（可显式传 request_id；注：raw envelope 依赖 logging.llm.save_raw=true——出厂默认 false 从不落盘 raw.json，开启前的旧轮次不会补录）",
             })));
         };
         let Some(recorded) = read_round_envelope(&dir, round) else {
@@ -2364,7 +2409,7 @@ impl LogsHandler {
                 "session": session,
                 "round": round,
                 "request_id": dir.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-                "note": "该请求目录中没有此轮次的 raw.json 记录",
+                "note": "该请求目录中没有此轮次的 raw.json 记录（raw envelope 依赖 logging.llm.save_raw=true——出厂默认 false 只有 markdown 形态）",
             })));
         };
 
@@ -3456,3 +3501,9 @@ mod cluster_task_detail_tests;
 // totals=逐族合计。命令本体无 feature 门，测试同门。
 #[cfg(test)]
 mod usage_tests;
+
+// BUG-20261206-076 回归锁：session 入参三形态归一——裸 sid 在「裸形双缺席、
+// web 前缀形在盘」时补前缀命中（树内臂/legacy 平面臂/boundary 后缀探测）；
+// 非 web stem、前缀 stem、冒号 key 永不进归一臂；双双缺席保持诚实缺席。
+#[cfg(test)]
+mod dual_form_tests;

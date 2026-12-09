@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::vm_bridge::{
-    ImageRouteState, WslProbe, WslState, classify_image_route, classify_wsl_tools,
-    decode_wsl_output, is_distro_manifest, parse_tool_probe, parse_wsl_distro_list,
-    windows_to_wsl_path,
+    ImageRouteState, WslProbe, WslState, base_content_identical, classify_image_route,
+    classify_wsl_tools, decode_wsl_output, gate_stale_base_new, is_distro_manifest,
+    parse_tool_probe, parse_wsl_distro_list, windows_to_wsl_path,
 };
 
 fn utf16le(s: &str) -> Vec<u8> {
@@ -345,4 +345,54 @@ mod package_lookup {
             .expect_err("非法 arch 必须 Err");
         assert!(err.contains("riscv64"), "err = {err}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261206-074：换装残留闸（promote_staging 覆盖 base.new 前的引用×
+// 一致性决策）。回归锁 = 决策表四分支 + 字节一致性辅助（尺寸短路/内容
+// 相等/内容不等/IO 失败）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gate_stale_base_new_unreferenced_always_passes() {
+    // 未引用 = rebase 未开始即中断/部分写入残留 → 覆盖自愈，无论一致性。
+    assert!(gate_stale_base_new(false, false).is_ok());
+    assert!(gate_stale_base_new(false, true).is_ok());
+}
+
+#[test]
+fn gate_stale_base_new_referenced_identical_passes() {
+    // 同一 staging 产物重跑（GC warn 指引的恢复路线）→ 覆盖等价 no-op。
+    assert!(gate_stale_base_new(true, true).is_ok());
+}
+
+#[test]
+fn gate_stale_base_new_referenced_divergent_refuses() {
+    let err = gate_stale_base_new(true, false).expect_err("引用在 + 字节不一致必须拒绝");
+    assert!(err.contains("base.new.qcow2"), "err = {err}");
+    assert!(err.contains("静默错配"), "err = {err}");
+}
+
+#[test]
+fn base_content_identical_size_short_circuit_and_io_failure() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let a = tmp.path().join("a.bin");
+    let b = tmp.path().join("b.bin");
+    let c = tmp.path().join("c.bin");
+
+    // 尺寸不等 = 必不同（不进哈希）。
+    std::fs::write(&a, vec![1u8; 128]).unwrap();
+    std::fs::write(&b, vec![1u8; 64]).unwrap();
+    assert!(!base_content_identical(&a, &b));
+
+    // 尺寸相等 + 内容相等 → true。
+    std::fs::write(&b, vec![1u8; 128]).unwrap();
+    assert!(base_content_identical(&a, &b));
+
+    // 尺寸相等 + 内容不同 → false。
+    std::fs::write(&c, vec![2u8; 128]).unwrap();
+    assert!(!base_content_identical(&a, &c));
+
+    // 任一文件 IO 失败（缺失）→ false（拒绝方向）。
+    assert!(!base_content_identical(&a, &tmp.path().join("missing.bin")));
 }

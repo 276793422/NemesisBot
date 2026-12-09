@@ -493,7 +493,9 @@ pub fn build_agent_loop_from_spec(
         let discipline_state = nemesis_agent::discipline::DisciplineState::new(
             true,
             project_dir.clone(),
-            cfg.agents.defaults.restrict_to_workspace,
+            // BUG-20261206-079：围栏档位联动（raw resolver，与主 loop 同款
+            // ——此前 typed 字段缺席恒 true，off 档不联动）。
+            nemesis_config::resolve_restrict_to_workspace_raw(Some(&cfg_json)),
         );
         discipline_state.set_estop(shared.estop.clone());
         agent_loop.add_tool_hook(Arc::new(

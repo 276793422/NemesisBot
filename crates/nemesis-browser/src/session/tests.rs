@@ -327,8 +327,9 @@ async fn spawn_process_exit_without_port_file_fails_fast() {
         panic!("进程退出且无端口文件 = 必须失败");
     };
     assert!(err.contains("提前退出"), "{err}");
+    // BUG-20261208-064：加速契约 = 快于无信号路径的全量超时（上方注释 own 合同「不等满 120s」）。
     assert!(
-        t0.elapsed() < std::time::Duration::from_secs(30),
+        t0.elapsed() < std::time::Duration::from_secs(crate::cdp::SPAWN_READY_SECS),
         "退出信号应加速失败（实际 {:?}）",
         t0.elapsed()
     );

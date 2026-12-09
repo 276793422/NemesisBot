@@ -83,7 +83,7 @@ pub enum WebSocketAction {
     Config,
     /// Set a configuration parameter
     Set {
-        /// Parameter name (host, port, path, token, sync, session)
+        /// Parameter name (host, port, path, auth_token, enabled)
         key: String,
         /// Parameter value
         value: String,
@@ -125,12 +125,16 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                 let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
                 let cfg: serde_json::Value = serde_json::from_str(&data)?;
                 for ch in KNOWN_CHANNELS {
-                    let enabled = cfg
-                        .get("channels")
-                        .and_then(|c| c.get(*ch))
-                        .and_then(|c| c.get("enabled"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
+                    let section = cfg.get("channels").and_then(|c| c.get(*ch));
+                    // BUG-20261206-085：web 的 enabled 经 env 优先取值。
+                    let enabled = if *ch == "web" {
+                        web_enabled_effective(section)
+                    } else {
+                        section
+                            .and_then(|c| c.get("enabled"))
+                            .and_then(|v| v.as_bool())
+                    }
+                    .unwrap_or(false);
                     println!(
                         "{:<12} {:<12}",
                         ch,
@@ -151,19 +155,10 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                 println!("Available: {}", KNOWN_CHANNELS.join(", "));
                 return Ok(());
             }
-            if cfg_path.exists() {
-                // 统一走 set_channel_config_value：此前手搓
-                // pointer_mut 逻辑只覆盖「条目在」「channels 对象在但条目缺」
-                // 两臂——config.json 存在但 **channels 键整体缺席**时两分支都
-                // 不命中，配置未写入却打印 "Channel enabled"（假成功）。helper
-                // 三臂全接（含缺席自动建路径）+ 损坏形态 loud 拒绝 + 原子写。
-                set_channel_config_value(
-                    &cfg_path,
-                    &name,
-                    "enabled",
-                    serde_json::Value::Bool(true),
-                )?;
-            }
+            // BUG-20261205-062：守卫已删——config 不存在时
+            // set_channel_config_value 内 bail loud 报错；此前 if exists
+            // 守卫跳过写入后仍打印 "Channel enabled"（假成功，059 同族）。
+            set_channel_config_value(&cfg_path, &name, "enabled", serde_json::Value::Bool(true))?;
             println!("Channel '{}' enabled.", name);
             println!("Restart gateway for changes to take effect.");
         }
@@ -173,6 +168,11 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                 println!("Available: {}", KNOWN_CHANNELS.join(", "));
                 return Ok(());
             }
+            // BUG-20261205-062 复核：维持既有语义拍板——Disable 对「无
+            // config」「条目缺席」都是 no-op（频道本就未启用，禁用意图已
+            // 满足；不物化 {enabled:false} 假条目，wave_b + noop 双测试钉），
+            // 打印 disabled 是真实状态描述非假成功。损坏形态（条目非
+            // object）loud 拒绝。与 Enable（缺席必须物化）不对称是刻意的。
             if cfg_path.exists() {
                 let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
                 let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
@@ -207,11 +207,17 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                 let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
                 let cfg: serde_json::Value = serde_json::from_str(&data)?;
                 if let Some(ch) = cfg.get("channels").and_then(|c| c.get(&name)) {
-                    let enabled = ch.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                    // BUG-20261206-085：web 三键 env 优先。
+                    let enabled = (if name == "web" {
+                        web_enabled_effective(Some(ch))
+                    } else {
+                        ch.get("enabled").and_then(|v| v.as_bool())
+                    })
+                    .unwrap_or(false);
                     match name.as_str() {
                         "web" => {
-                            let host = ch.get("host").and_then(|v| v.as_str()).unwrap_or("0.0.0.0");
-                            let port = read_port_flex(ch.get("port"), 8080);
+                            let host = web_host_effective(Some(ch));
+                            let port = web_port_effective(Some(ch));
                             let auth = ch.get("auth_token").and_then(|v| v.as_str()).unwrap_or("");
                             let has_auth = !auth.is_empty();
                             println!("  Enabled: {}", enabled);
@@ -259,7 +265,13 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                             if let Some(obj) = ch.as_object() {
                                 for (k, v) in obj {
                                     if k != "enabled" {
-                                        println!("  {}: {}", k, v);
+                                        // BUG-20261205-063：凭据键掩码显示
+                                        // （telegram.token 等此前明文回显；
+                                        // web/websocket 臂既有掩码，通配臂漏）。
+                                        match mask_credential_value(k, v) {
+                                            Some(masked) => println!("  {}: {}", k, masked),
+                                            None => println!("  {}: {}", k, v),
+                                        }
                                     }
                                 }
                             }
@@ -284,8 +296,8 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                     io::stdin().read_line(&mut token).ok();
                     let token = token.trim().to_string();
                     if token.is_empty() {
-                        println!("  Error: Token cannot be empty.");
-                        return Ok(());
+                        // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+                        anyhow::bail!("Token cannot be empty.");
                     }
                     if token.len() < 8 {
                         println!(
@@ -313,8 +325,8 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                 }
                 WebAction::AuthSet { token } => {
                     if token.is_empty() {
-                        println!("  Error: Token cannot be empty.");
-                        return Ok(());
+                        // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+                        anyhow::bail!("Token cannot be empty.");
                     }
                     if token.len() < 8 {
                         println!(
@@ -355,15 +367,10 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                         let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
                         let cfg: serde_json::Value = serde_json::from_str(&data)?;
                         if let Some(web) = cfg.get("channels").and_then(|c| c.get("web")) {
-                            let enabled = web
-                                .get("enabled")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            let host = web
-                                .get("host")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("0.0.0.0");
-                            let port = read_port_flex(web.get("port"), 8080);
+                            // BUG-20261206-085：enabled/host/port 经 env 优先取值。
+                            let enabled = web_enabled_effective(Some(web)).unwrap_or(false);
+                            let host = web_host_effective(Some(web));
+                            let port = web_port_effective(Some(web));
                             let auth = web.get("auth_token").and_then(|v| v.as_str()).unwrap_or("");
                             let ws_path = web.get("path").and_then(|v| v.as_str()).unwrap_or("/ws");
                             let has_auth = !auth.is_empty();
@@ -418,12 +425,10 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                         let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
                         let cfg: serde_json::Value = serde_json::from_str(&data)?;
                         if let Some(web) = cfg.get("channels").and_then(|c| c.get("web")) {
-                            let enabled = web.get("enabled").and_then(|v| v.as_bool());
-                            let host = web
-                                .get("host")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("0.0.0.0");
-                            let port = read_port_flex(web.get("port"), 8080);
+                            // BUG-20261206-085：enabled/host/port 经 env 优先取值。
+                            let enabled = web_enabled_effective(Some(web));
+                            let host = web_host_effective(Some(web));
+                            let port = web_port_effective(Some(web));
                             let auth = web.get("auth_token").and_then(|v| v.as_str()).unwrap_or("");
                             let ws_path = web.get("path").and_then(|v| v.as_str()).unwrap_or("/ws");
                             let tls_cert = web.get("tls_cert").and_then(|v| v.as_str());
@@ -642,7 +647,13 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                         let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
                         let cfg: serde_json::Value = serde_json::from_str(&data)?;
                         if let Some(ws) = cfg.get("channels").and_then(|c| c.get("websocket")) {
-                            println!("{}", serde_json::to_string_pretty(ws).unwrap_or_default());
+                            // BUG-20261205-063：auth_token 此前随全文明文打印
+                            // （同文件 WebAction::Config 掩码，此处漏）。
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&mask_config_for_display(ws))
+                                    .unwrap_or_default()
+                            );
                         } else {
                             println!("  (not configured)");
                         }
@@ -784,7 +795,13 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                         let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
                         let cfg: serde_json::Value = serde_json::from_str(&data)?;
                         if let Some(ext) = cfg.get("channels").and_then(|c| c.get("external")) {
-                            println!("{}", serde_json::to_string_pretty(ext).unwrap_or_default());
+                            // BUG-20261205-063：Set 接受任意键（用户可自设
+                            // api_key 类凭据），全文打印同走掩码。
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&mask_config_for_display(ext))
+                                    .unwrap_or_default()
+                            );
                         } else {
                             println!("  (not configured)");
                         }
@@ -1028,6 +1045,90 @@ fn read_port_flex(v: Option<&serde_json::Value>, default: u16) -> u64 {
         Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(default as u64),
         Some(serde_json::Value::String(s)) => s.trim().parse().unwrap_or(default as u64),
         _ => default as u64,
+    }
+}
+
+/// `channels.web.enabled` 的显示生效值（BUG-20261206-085）：env overlay
+/// （`NEMESISBOT_CHANNELS_WEB_ENABLED`，io.rs 只覆盖 typed Config）优先，其次
+/// 文件值；两者皆无 = None（调用方沿用各自显示兜底）。裸读 raw 会让显示与
+/// gateway 实际监听态矛盾。
+fn web_enabled_effective(web: Option<&serde_json::Value>) -> Option<bool> {
+    nemesis_config::env_web_enabled()
+        .or_else(|| web.and_then(|w| w.get("enabled")).and_then(|v| v.as_bool()))
+}
+
+/// `channels.web.host` 的显示生效值（env `NEMESISBOT_CHANNELS_WEB_HOST` 非空
+/// 优先 > 文件值 > "0.0.0.0"）。
+fn web_host_effective(web: Option<&serde_json::Value>) -> String {
+    nemesis_config::env_web_host()
+        .or_else(|| {
+            web.and_then(|w| w.get("host"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "0.0.0.0".to_string())
+}
+
+/// `channels.web.port` 的显示值（字符串形态）：env
+/// `NEMESISBOT_CHANNELS_WEB_PORT` 可解析即按字面显示（越域值 gateway 起不
+/// 来，照实显示不回绕）；否则沿用 `read_port_flex`（数字/数字字符串容错，
+/// 其余缺省 8080）。
+fn web_port_effective(web: Option<&serde_json::Value>) -> String {
+    nemesis_config::env_web_port()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| read_port_flex(web.and_then(|w| w.get("port")), 8080).to_string())
+}
+
+/// BUG-20261205-063：凭据键判定词表（子串匹配，大小写不敏感）。
+/// 刻意保守偏宽：显示面误掩码无害（最坏少看一个非敏感值），漏掩即泄漏
+/// ——覆盖 token/access_token/bot_token/app_token/verification_token/
+/// app_secret/client_secret/channel_secret/password/encrypt_key/
+/// encoding_aes_key 等模板全量凭据键。
+const CREDENTIAL_KEY_PARTS: &[&str] = &["token", "secret", "password", "_key", "aes"];
+
+fn is_credential_key(key: &str) -> bool {
+    let kl = key.to_ascii_lowercase();
+    CREDENTIAL_KEY_PARTS.iter().any(|p| kl.contains(p))
+}
+
+/// 非空字符串凭据值 → `****last4 (length: N)` 掩码形态（对齐同文件
+/// web/websocket 臂既有掩码纪律）；空串/非字符串/非凭据键 → None 原样。
+fn mask_credential_value(key: &str, v: &serde_json::Value) -> Option<String> {
+    if !is_credential_key(key) {
+        return None;
+    }
+    let s = v.as_str()?;
+    if s.is_empty() {
+        return None;
+    }
+    let last4 = if s.len() > 4 {
+        let i = nemesis_types::utils::ceil_char_boundary(s, s.len() - 4);
+        &s[i..]
+    } else {
+        s
+    };
+    Some(format!("****{} (length: {})", last4, s.len()))
+}
+
+/// 全文 Config 打印（websocket/external `channel X config`）用：clone 后
+/// 凭据键的非空字符串值替换为掩码串，其余键原样。
+fn mask_config_for_display(v: &serde_json::Value) -> serde_json::Value {
+    match v.as_object() {
+        Some(obj) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in obj {
+                match mask_credential_value(k, val) {
+                    Some(masked) => {
+                        out.insert(k.clone(), serde_json::Value::String(masked));
+                    }
+                    None => {
+                        out.insert(k.clone(), val.clone());
+                    }
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        None => v.clone(),
     }
 }
 

@@ -62,6 +62,15 @@ pub struct EmbeddingConfig {
     /// .1: how many top-K memory hits to inject at most (default 3).
     #[serde(default = "default_auto_inject_top_k")]
     pub auto_inject_top_k: usize,
+    /// 向量召回相似度阈值 [0, 1]（每次 vector query 的 min_score；默认 0.7）。
+    /// 此前三段死管线（BUG-20261209-015）：Dashboard 滑杆保存被 config.set
+    /// 静默丢弃、config.get 回硬编码、StoreConfig 构造硬编码——持久化值
+    /// 无任何消费点。现 persist → StoreConfig init → query 全链打通。
+    #[serde(default = "default_similarity_threshold")]
+    pub similarity_threshold: f64,
+    /// 向量召回条数兜底（调用方传 limit=0 时的 fallback；默认 10）。
+    #[serde(default = "default_max_results")]
+    pub max_results: usize,
 }
 
 fn default_active() -> String {
@@ -72,6 +81,14 @@ fn default_auto_inject_top_k() -> usize {
     3
 }
 
+fn default_similarity_threshold() -> f64 {
+    0.7
+}
+
+fn default_max_results() -> usize {
+    10
+}
+
 impl Default for EmbeddingConfig {
     fn default() -> Self {
         Self {
@@ -80,6 +97,8 @@ impl Default for EmbeddingConfig {
             models: ModelsConfig::default(),
             auto_inject: false,
             auto_inject_top_k: default_auto_inject_top_k(),
+            similarity_threshold: default_similarity_threshold(),
+            max_results: default_max_results(),
         }
     }
 }
@@ -208,6 +227,8 @@ fn default_config_json() -> String {
         active: default_active(),
         auto_inject: false,
         auto_inject_top_k: default_auto_inject_top_k(),
+        similarity_threshold: default_similarity_threshold(),
+        max_results: default_max_results(),
         models: ModelsConfig {
             large: ModelConfig {
                 name: "bge-base-en-v1.5".into(),
@@ -643,7 +664,14 @@ fn download_file_capped(url: &str, dest: &Path, max_bytes: u64) -> Result<(), St
         .connect_timeout(DOWNLOAD_CONNECT_TIMEOUT)
         .timeout(DOWNLOAD_TOTAL_TIMEOUT)
         .build()
-        .map_err(|e| format!("download client build failed for {}: {}", url, e))?;
+        .map_err(|e| {
+            // BUG-20261207-017: URL 脱敏后进错误串。
+            format!(
+                "download client build failed for {}: {}",
+                nemesis_utils::sanitize::sanitize_url_for_log(url),
+                e
+            )
+        })?;
     let response = client.get(url).send().map_err(|e| {
         format!(
             "download request failed for {}: {}",
@@ -653,9 +681,10 @@ fn download_file_capped(url: &str, dest: &Path, max_bytes: u64) -> Result<(), St
     })?;
 
     if !response.status().is_success() {
+        // BUG-20261207-017: URL 脱敏后进错误串（query 凭据不泄露，同 request 臂）。
         return Err(format!(
             "download failed for {}: HTTP {}",
-            url,
+            nemesis_utils::sanitize::sanitize_url_for_log(url),
             response.status()
         ));
     }
@@ -666,7 +695,11 @@ fn download_file_capped(url: &str, dest: &Path, max_bytes: u64) -> Result<(), St
         .map_err(|e| format!("failed to read download response: {}", e))?;
 
     if bytes.is_empty() {
-        return Err(format!("downloaded file is empty: {}", url));
+        // BUG-20261207-017: URL 脱敏后进错误串。
+        return Err(format!(
+            "downloaded file is empty: {}",
+            nemesis_utils::sanitize::sanitize_url_for_log(url)
+        ));
     }
 
     if let Some(parent) = dest.parent() {

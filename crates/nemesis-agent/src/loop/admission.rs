@@ -124,26 +124,17 @@ pub(crate) struct TurnAdmission {
     /// 真回合发生，指针归属稳定；该防御注释保留说明历史形态）。
     cp_turn: Option<usize>,
 }
-/// (b): IM 审批卡回执语法——`/approve <id>` / `/deny <id>`（id 为审批
-/// 卡给出的短编号，6~12 位十六进制字符）。命中返回静态确认文案（gate
-/// Immediate 短路，不进 agent）；格式不符返回 None 落普通轮。真实裁决与
-/// 无效 id 的诚实提示由 gateway 审批回执 watcher 负责。
+/// (b): IM 审批卡回执语法——`/approve <id>` / `/deny <id>`。命中返回
+/// 静态确认文案（gate Immediate 短路，不进 agent）；格式不符返回 None
+/// 落普通轮。真实裁决与无效 id 的诚实提示由 gateway 审批回执 watcher 负责。
+/// 语法全权委托 `nemesis_types::utils::parse_approval_reply`（单一权威，
+/// BUG-20261205-005：此前本副本自创「纯字母数字 ≤64」假设，与生产短编号
+/// 形态（`limit-`/`creduse-` 等前缀带连字符）冲突——带连字符回执被闸
+/// 拒绝后漏进 agent 起无意义对话轮，watcher 却照常裁决）。
 fn parse_approval_reply(content: &str) -> Option<String> {
-    let trimmed = content.trim();
-    let (verb, id) = if let Some(rest) = trimmed.strip_prefix("/approve ") {
-        ("approve", rest.trim())
-    } else if let Some(rest) = trimmed.strip_prefix("/deny ") {
-        ("deny", rest.trim())
-    } else {
-        return None;
-    };
-    let id = id.trim();
-    if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return None;
-    }
-    Some(match verb {
-        "approve" => format!("✓ 已收到审批回复（同意 {id}），结果另行通知。"),
-        _ => format!("✓ 已收到审批回复（拒绝 {id}），结果另行通知。"),
+    nemesis_types::utils::parse_approval_reply(content).map(|(approved, id)| match approved {
+        true => format!("✓ 已收到审批回复（同意 {id}），结果另行通知。"),
+        false => format!("✓ 已收到审批回复（拒绝 {id}），结果另行通知。"),
     })
 }
 /// Per-session busy state with queue length.
@@ -294,6 +285,9 @@ impl AgentLoop {
                 &[],
             )
             .await;
+        // BUG-20261207-031 work 桶收口：本函数直调 run_with_trace（不经
+        // finalize_turn_shared 的 finish 收口点），不取走桶会残留到进程结束。
+        let _ = self.work_recorder.finish(session_key);
 
         // Extract final response for the conversation end event.
         let final_response = events
@@ -404,6 +398,9 @@ impl AgentLoop {
                 &[],
             )
             .await;
+        // BUG-20261207-031 work 桶收口：同 process_direct——直调
+        // run_with_trace 的路径各自按会话键收口，不取走桶残留到进程结束。
+        let _ = self.work_recorder.finish(&context.session_key);
 
         // Extract final response for the conversation end event.
         let final_response = events

@@ -52,8 +52,27 @@ fn override_of(loop_: &AgentLoop, alias: &str) -> Option<u32> {
     loop_.current_max_tokens_override(Some(alias))
 }
 
+/// BUG-20261206-085：`current_*` 族读 env（进程全局状态）。env 用例与本文件
+/// 既有「无 env」断言共用一把模块锁串行化 + 入口清场，防并行互踩。
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn env_clear_085() {
+    for k in [
+        "NEMESISBOT_AGENTS_DEFAULTS_MAX_TOKENS",
+        "NEMESISBOT_AGENTS_DEFAULTS_TEMPERATURE",
+        "NEMESISBOT_AGENTS_DEFAULTS_MAX_TOOL_ITERATIONS",
+    ] {
+        // SAFETY: env 写窗口由 ENV_LOCK 串行化。
+        unsafe {
+            std::env::remove_var(k);
+        }
+    }
+}
+
 #[test]
 fn valid_value_passthrough() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
     let (_dir, loop_) = loop_with_config(serde_json::json!({
         "model_list": [
             {"model": "m/ok", "model_name": "m-ok", "max_output_tokens": 1234}
@@ -64,6 +83,8 @@ fn valid_value_passthrough() {
 
 #[test]
 fn negative_value_treated_as_absent_not_wrapped() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
     // 修复前：-1i64 as u32 = 4294967291 → 每轮请求带巨值 max_tokens。
     let (_dir, loop_) = loop_with_config(serde_json::json!({
         "model_list": [
@@ -75,6 +96,8 @@ fn negative_value_treated_as_absent_not_wrapped() {
 
 #[test]
 fn zero_value_treated_as_absent_reaches_default_fallback() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
     // resolver 层补 `.filter(>0)` 前穿透——try_from(0)=Ok(0)
     // 是值域内合法值，unwrap_or(DEFAULT) 不触发 → 请求体 max_tokens: 0 →
     // provider 400（要求 ≥1）。修复后 0 按缺席处理，调用方回落 64K 默认。
@@ -88,6 +111,8 @@ fn zero_value_treated_as_absent_reaches_default_fallback() {
 
 #[test]
 fn over_u32_value_treated_as_absent_not_truncated() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
     // 修复前：99_999_999_999i64 as u32 高位截断成无意义小值。
     let (_dir, loop_) = loop_with_config(serde_json::json!({
         "model_list": [
@@ -100,6 +125,8 @@ fn over_u32_value_treated_as_absent_not_truncated() {
 
 #[test]
 fn absent_key_still_none() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
     // 对照：键缺席 = None（resolver 家族语义不受影响）。
     let (_dir, loop_) = loop_with_config(serde_json::json!({
         "model_list": [
@@ -502,6 +529,8 @@ fn stale_mark_and_accepted_read_tolerate_bom_config() {
 
 #[test]
 fn temperature_reader_follows_config_value() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
     let (_dir, loop_) = loop_with_config(serde_json::json!({
         "agents": {"defaults": {"temperature": 0.3}}
     }));
@@ -513,6 +542,8 @@ fn temperature_reader_follows_config_value() {
 
 #[test]
 fn temperature_reader_defaults_when_key_absent() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
     let (_dir, loop_) = loop_with_config(serde_json::json!({}));
     let got = loop_.current_temperature();
     let want = nemesis_config::DEFAULT_TEMPERATURE as f32;
@@ -520,5 +551,441 @@ fn temperature_reader_defaults_when_key_absent() {
         (got - want).abs() < 1e-6,
         "缺键 = 缺省 {}（接活前主循环硬编码同值，零漂移）",
         want
+    );
+}
+
+// ---- BUG-20261206-085：env overlay 进世代快照读（raw 读面消费点）----
+// env overlay 只进 typed Config；世代快照读 raw 的消费点若不经 env 访问器，
+// env 显式设置会被静默无视（部署意志丢失）。
+
+#[test]
+fn env_max_tokens_is_intermediate_fallback_level() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
+    // SAFETY: env 写窗口由 ENV_LOCK 串行化。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOKENS", "5555");
+    }
+
+    // per-model 仍最高（env 是中间级，不顶掉条目级）。
+    let (_d1, loop1) = loop_with_config(serde_json::json!({
+        "model_list": [{"model": "m/ok", "model_name": "m-ok", "max_output_tokens": 1234}]
+    }));
+    assert_eq!(override_of(&loop1, "m-ok"), Some(1234), "per-model > env");
+
+    // 无 per-model：env > agents.defaults.max_tokens（旧实现中间级死键）。
+    let (_d2, loop2) = loop_with_config(serde_json::json!({
+        "agents": {"defaults": {"max_tokens": 777}}
+    }));
+    assert_eq!(
+        loop2.current_max_tokens_override(None),
+        Some(5555),
+        "env > 文件缺省键"
+    );
+
+    // 无世代（standalone）：env 直达。
+    let loop3 = Arc::new(AgentLoop::new(Box::new(NoopProvider), cw_config()));
+    assert_eq!(
+        loop3.current_max_tokens_override(None),
+        Some(5555),
+        "无代 = env 独臂生效"
+    );
+
+    // 撤 env → 文件缺省键接上（env 是可撤的中间级，不是顶掉文件）。
+    // SAFETY: env 写窗口由 ENV_LOCK 串行化。
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOKENS");
+    }
+    assert_eq!(
+        loop2.current_max_tokens_override(None),
+        Some(777),
+        "撤 env 回文件键"
+    );
+}
+
+#[test]
+fn env_max_tokens_nonpositive_or_unparseable_is_absent() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
+    let (_d, loop_) = loop_with_config(serde_json::json!({
+        "agents": {"defaults": {"max_tokens": 777}}
+    }));
+    // SAFETY: env 写窗口由 ENV_LOCK 串行化。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOKENS", "0");
+    }
+    assert_eq!(
+        loop_.current_max_tokens_override(None),
+        Some(777),
+        "env ≤0 = 中间级缺席（值域闸与文件键同口径）"
+    );
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOKENS", "abc");
+    }
+    assert_eq!(
+        loop_.current_max_tokens_override(None),
+        Some(777),
+        "env 非数 = 缺席"
+    );
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOKENS");
+    }
+}
+
+#[test]
+fn env_max_tool_iterations_wins_over_file_and_over_u32_ignored() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
+    // SAFETY: env 写窗口由 ENV_LOCK 串行化。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOOL_ITERATIONS", "42");
+    }
+    let (_d, loop_) = loop_with_config(serde_json::json!({
+        "agents": {"defaults": {"max_tool_iterations": 10}}
+    }));
+    assert_eq!(
+        loop_.current_max_tool_iterations(),
+        Some(42),
+        "env > 文件键"
+    );
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOOL_ITERATIONS");
+    }
+    assert_eq!(
+        loop_.current_max_tool_iterations(),
+        Some(10),
+        "撤 env → 文件键"
+    );
+
+    // >u32::MAX 的 env 值不得截断成「不限」（None 是不限语义，越域值回落
+    // 文件键，绝不放大成不限）。
+    unsafe {
+        std::env::set_var(
+            "NEMESISBOT_AGENTS_DEFAULTS_MAX_TOOL_ITERATIONS",
+            "99999999999",
+        );
+    }
+    assert_eq!(
+        loop_.current_max_tool_iterations(),
+        Some(10),
+        "env >u32::MAX = 缺席"
+    );
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_MAX_TOOL_ITERATIONS");
+    }
+
+    // env 与文件键都缺席 → None（调用方回落启动值）。
+    let (_d2, loop2) = loop_with_config(serde_json::json!({}));
+    assert_eq!(loop2.current_max_tool_iterations(), None);
+}
+
+#[test]
+fn temperature_reader_env_pin() {
+    let _env = ENV_LOCK.lock().unwrap();
+    env_clear_085();
+    // SAFETY: env 写窗口由 ENV_LOCK 串行化。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_TEMPERATURE", "1.25");
+    }
+    let (_d, loop_) = loop_with_config(serde_json::json!({
+        "agents": {"defaults": {"temperature": 0.3}}
+    }));
+    assert!(
+        (loop_.current_temperature() - 1.25).abs() < 1e-6,
+        "env > 文件键（resolve_temperature env 臂）"
+    );
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_TEMPERATURE");
+    }
+    assert!(
+        (loop_.current_temperature() - 0.3).abs() < 1e-6,
+        "撤 env → 文件键"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261208-074：detached 模型覆盖回合实效模型归账与 per-model 配置读取
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bug_20261208_074_override_readers_follow_detached_model() {
+    let (_dir, loop_) = loop_with_config(serde_json::json!({
+        "model_list": [
+            {
+                "model": "vendor/main-model",
+                "model_name": "main-model",
+                "vision": "yes",
+                "timeout_secs": 120
+            },
+            {
+                "model": "vendor/detached-model",
+                "model_name": "detached-model",
+                "vision": "no",
+                "timeout_secs": 900
+            }
+        ]
+    }));
+    loop_.set_active_model("main-model");
+
+    // 红证对照：None 走主模型；Some("detached-model") 必须命中覆盖模型条目。
+    assert!(loop_.current_vision_override(None).supported);
+    assert!(
+        !loop_
+            .current_vision_override(Some("detached-model"))
+            .supported,
+        "detached 覆盖模型 vision=no 必须生效"
+    );
+
+    assert_eq!(loop_.current_provider_call_timeout_secs_override(None), 150);
+    assert_eq!(
+        loop_.current_provider_call_timeout_secs_override(Some("detached-model")),
+        930,
+        "detached 覆盖模型外层超时阶梯必须跟随自身 timeout_secs"
+    );
+
+    assert_eq!(
+        loop_.current_display_model_override(None),
+        "vendor/main-model"
+    );
+    assert_eq!(
+        loop_.current_display_model_override(Some("detached-model")),
+        "vendor/detached-model",
+        "detached 覆盖模型展示名必须解析覆盖模型条目的 model 字段"
+    );
+}
+
+#[tokio::test]
+async fn bug_20261208_074_detached_model_swap_attributes_usage_vision_and_stats() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingImageTool(Arc<AtomicUsize>);
+    #[async_trait]
+    impl Tool for CountingImageTool {
+        async fn execute(&self, _args: &str, _ctx: &RequestContext) -> Result<String, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok("captured".to_string())
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            })
+        }
+    }
+
+    struct SchemaTool;
+    #[async_trait]
+    impl Tool for SchemaTool {
+        async fn execute(&self, _args: &str, _ctx: &RequestContext) -> Result<String, String> {
+            Ok("ok".to_string())
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            })
+        }
+    }
+
+    struct ScriptedSwapProvider {
+        responses: std::sync::Mutex<VecDeque<LlmResponse>>,
+        seen_models: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl LlmProvider for ScriptedSwapProvider {
+        async fn chat(
+            &self,
+            model: &str,
+            _messages: Vec<LlmMessage>,
+            _options: Option<crate::types::ChatOptions>,
+            _tools: Vec<crate::types::ToolDefinition>,
+        ) -> Result<LlmResponse, String> {
+            self.seen_models.lock().unwrap().push(model.to_string());
+            Ok(self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| LlmResponse {
+                    content: "done".to_string(),
+                    tool_calls: Vec::new(),
+                    finished: true,
+                    reasoning_content: None,
+                    finish_reason: Some("stop".to_string()),
+                    escalated_to: None,
+                    usage: None,
+                    raw_request_body: None,
+                    raw_response_body: None,
+                }))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string(&serde_json::json!({
+            "model_list": [
+                {
+                    "model": "vendor/main-model",
+                    "model_name": "main-model",
+                    "vision": "yes",
+                    "timeout_secs": 120
+                },
+                {
+                    "model": "vendor/detached-model",
+                    "model_name": "detached-model",
+                    "vision": "no",
+                    "timeout_secs": 900
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ds = Arc::new(nemesis_data::DataStore::open(&dir.path().join("data.db")).unwrap());
+    let mut cfg = cw_config();
+    cfg.model = "main-model".to_string();
+    let mut loop_raw = AgentLoop::new(Box::new(NoopProvider), cfg);
+    loop_raw.data_store = Some(ds.clone());
+    let image_tool_hits = Arc::new(AtomicUsize::new(0));
+    loop_raw.register_tool(
+        "read_image".to_string(),
+        Box::new(CountingImageTool(image_tool_hits.clone())),
+    );
+    loop_raw.register_tool("schema_tool".to_string(), Box::new(SchemaTool));
+    let loop_ = Arc::new(loop_raw);
+    loop_.set_config_path(cfg_path);
+
+    let swap_provider: Arc<dyn LlmProvider> = Arc::new(ScriptedSwapProvider {
+        responses: std::sync::Mutex::new(VecDeque::from(vec![
+            // Round 1: 同时触发 read_image（应被 vision=no 拦截）与缺参 schema_tool（校验失败落账）。
+            LlmResponse {
+                content: String::new(),
+                tool_calls: vec![
+                    ToolCallInfo {
+                        id: "tc_img".to_string(),
+                        name: "read_image".to_string(),
+                        arguments: r#"{"path":"a.png"}"#.to_string(),
+                    },
+                    ToolCallInfo {
+                        id: "tc_bad".to_string(),
+                        name: "schema_tool".to_string(),
+                        arguments: r#"{}"#.to_string(),
+                    },
+                ],
+                finished: false,
+                reasoning_content: None,
+                finish_reason: Some("tool_calls".to_string()),
+                escalated_to: None,
+                usage: Some(crate::loop_executor::ObserverUsageInfo {
+                    prompt_tokens: 100,
+                    completion_tokens: 20,
+                    total_tokens: 120,
+                    cached_tokens: None,
+                    cache_creation_tokens: None,
+                    cache_read_tokens: None,
+                }),
+                raw_request_body: None,
+                raw_response_body: None,
+            },
+            // Round 2: 终答（触发 record_round_usage 第二次落账）。
+            LlmResponse {
+                content: "final answer".to_string(),
+                tool_calls: Vec::new(),
+                finished: true,
+                reasoning_content: None,
+                finish_reason: Some("stop".to_string()),
+                escalated_to: None,
+                usage: Some(crate::loop_executor::ObserverUsageInfo {
+                    prompt_tokens: 150,
+                    completion_tokens: 30,
+                    total_tokens: 180,
+                    cached_tokens: None,
+                    cache_creation_tokens: None,
+                    cache_read_tokens: None,
+                }),
+                raw_request_body: None,
+                raw_response_body: None,
+            },
+        ])),
+        seen_models: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let swap_pair = (swap_provider.clone(), "detached-model".to_string());
+    let events = loop_
+        .run_detached_events(
+            "inspect image and run tool",
+            DetachedOpts {
+                model_swap: Some(&swap_pair),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Done(s) if s == "final answer")),
+        "detached 回合应正常收口: {events:?}"
+    );
+
+    // 1) vision=no 工具闸：主模型 vision=yes，但覆盖模型 vision=no → read_image 零执行被拒。
+    assert_eq!(
+        image_tool_hits.load(Ordering::SeqCst),
+        0,
+        "detached 覆盖模型 vision=no 必须阻断 read_image 执行"
+    );
+
+    // 2) RequestLog 用量账本：所有轮次归账至 detached-model，而非 main-model。
+    let (logs, total) = ds
+        .query_logs(
+            0,
+            i64::MAX,
+            1,
+            20,
+            &nemesis_data::LogFilter {
+                model: None,
+                status: None,
+                session_key: None,
+            },
+        )
+        .expect("query logs");
+    assert_eq!(total, 2, "两轮 LLM 调用应写入两条账本行: {logs:?}");
+    assert!(
+        logs.iter().all(|r| r.model == "detached-model"),
+        "账本行必须归属 detached-model（修复前记成 main-model）: {logs:?}"
+    );
+
+    // 3) 工具校验统计落账：归属 detached-model（修复前记成 main-model）。
+    let health = ds.query_model_tool_health(1).expect("query health");
+    assert_eq!(health.len(), 1, "仅应有一条模型健康行: {health:?}");
+    assert_eq!(health[0].model, "detached-model");
+    assert_eq!(health[0].tool_calls, 1);
+    assert_eq!(health[0].validation_failures, 1);
+
+    // 4) 守卫事件统计落账：显式传 detached 模型名归账至 detached-model。
+    loop_.record_guard_events_stats("detached-model", 2);
+    let health_after = ds
+        .query_model_tool_health(1)
+        .expect("query health after guard");
+    assert_eq!(health_after.len(), 1);
+    assert_eq!(health_after[0].model, "detached-model");
+    assert_eq!(health_after[0].guard_events, 2);
+
+    // 5) build_messages_with_memory_annotated_for 视觉投影：红证对照（主模型不投影 vs detached 覆盖模型投影）。
+    let main_inst = AgentInstance::new(cw_config());
+    let (_, main_ann) =
+        loop_.build_messages_with_memory_annotated_for(&main_inst, None, None, None);
+    assert!(!main_ann.vision_projected, "主模型 vision=yes 不应投影");
+
+    let det_inst = AgentInstance::new(cw_config());
+    det_inst.set_detached_model(Some((swap_provider, "detached-model".to_string())));
+    let (_, det_ann) = loop_.build_messages_with_memory_annotated_for(&det_inst, None, None, None);
+    assert!(
+        det_ann.vision_projected,
+        "detached 覆盖模型 vision=no 必须触发 vision_projected"
     );
 }

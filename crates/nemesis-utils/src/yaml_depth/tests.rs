@@ -17,10 +17,45 @@ fn depth_counts_block_indent() {
 }
 
 #[test]
-fn depth_ignores_brackets_in_same_line_closed_quotes() {
-    // 同行闭合引号内是字面量：serde 不会为字符串内容递归。
+fn depth_counts_flow_brackets_after_same_line_phantom_apostrophe() {
+    // 同行幻影引号变体：plain scalar 撇号（it's）在**同一行**内开启幻影
+    // 引号后，本行后续 flow 括号全被当字符串字面量跳过——跨行已被
+    // BUG-20261110-044 逐行重置堵住，同行仍漏。YAML 语义上 `it's ` 是
+    // 合法 plain scalar（撇号在流上下文中部合法），随后 `[` 真实开启
+    // 嵌套 flow，serde_yaml 递归下降真实可达——估计器报低深度 = 守卫
+    // 绕过（失败方向=下界失守，违反「宁可多计不可漏计」契约）。
+    let fm = format!("desc: it's {}", "[".repeat(100));
+    assert!(
+        yaml_nesting_depth(&fm) >= 100,
+        "同行撇号幻影引号后的 flow 括号必须计深，实报 {}",
+        yaml_nesting_depth(&fm)
+    );
+}
+
+#[test]
+fn check_gate_catches_same_line_phantom_bomb() {
+    // 端到端攻击形态（同行变体）：flow map 内 plain scalar 撇号 + 深度
+    // 超限 flow 炸弹 → 闸必须拒。
+    let fm = format!("a: {{x: don't {}", "[".repeat(YAML_MAX_NESTING_DEPTH + 1));
+    assert!(
+        check_yaml_nesting_depth(&fm).is_err(),
+        "同行幻影引号藏炸弹必须被闸拒绝"
+    );
+}
+
+#[test]
+fn depth_counts_brackets_even_inside_quotes_conservative() {
+    // BUG-20261206-096 契约翻转（原钉死「闭合引号内不计=0」是漏计臂的
+    // 根源）：词法无法区分真引号与 plain scalar 撇号（BUG-20261110-044
+    // 同行变体绕过），引号猜测一旦介入「宁可多计不可漏计」必然失守——
+    // 括号无条件计入。引号内不配对括号被多计 = 保守方向可接受；配对
+    // 括号 net 归零不受影响（下一断言）。
     let fm = format!("description: \"{}\"", "[".repeat(100));
-    assert_eq!(yaml_nesting_depth(&fm), 0);
+    assert_eq!(yaml_nesting_depth(&fm), 100);
+    // 配对括号按瞬时峰值计（max 非 net）：单层 `[1]` 报 1 = 准确非误伤；
+    // 误多计只发生在引号内深层嵌套内容（65+ 层才会误拒，保守方向）。
+    assert_eq!(yaml_nesting_depth("desc: \"see [1] and {a}\""), 1);
+    assert_eq!(yaml_nesting_depth("desc: \"plain text only\""), 0);
 }
 
 #[test]

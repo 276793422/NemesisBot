@@ -146,36 +146,42 @@ pub fn migrate_stale_project_session_home(workspace: &Path, session_key: &str) {
         tracing::warn!("[session_home] 迁移中止：父目录创建失败 {parent:?}: {e}");
         return;
     }
-    if std::fs::rename(&legacy_home, &main_home).is_err() {
-        // rename 失败（跨卷 / 源树有打开句柄 / 并发竞争）。复核并发窗口：
-        // 目标已在 = 另一调用者迁移完成，诚实放弃（不碰主侧）。
-        if main_home.is_dir() {
-            return;
-        }
-        if copy_dir_recursive(&legacy_home, &main_home).is_err() {
-            // copy 半残：主侧目录必是本次 copy 臂所建（上方复核保证），
-            // 清残迹避免半截树被误认为已迁移。
-            let _ = nemesis_utils::fsutil::remove_dir_all_resilient(&main_home);
-            tracing::warn!(
-                "[session_home] 存量资产树迁移失败（copy 臂），会话继续用新空 home: \
+    // BUG-20261207-001：迁移重段守卫 offload——copy 臂韧性删除含睡眠退避，
+    // async 调用方（chat_log 写链/WSAPI sessions.list/fork）直跑堵 worker。
+    nemesis_utils::blocking::run_off_worker(|| {
+        if std::fs::rename(&legacy_home, &main_home).is_err() {
+            // rename 失败（跨卷 / 源树有打开句柄 / 并发竞争）。复核并发窗口：
+            // 目标已在 = 另一调用者迁移完成，诚实放弃（不碰主侧）。
+            if main_home.is_dir() {
+                return;
+            }
+            if copy_dir_recursive(&legacy_home, &main_home).is_err() {
+                // copy 半残：主侧目录必是本次 copy 臂所建（上方复核保证），
+                // 清残迹避免半截树被误认为已迁移。
+                let _ = nemesis_utils::fsutil::remove_dir_all_resilient(&main_home);
+                tracing::warn!(
+                    "[session_home] 存量资产树迁移失败（copy 臂），会话继续用新空 home: \
                  {legacy_home:?} → {main_home:?}"
-            );
-            return;
+                );
+                return;
+            }
+            if !nemesis_utils::fsutil::remove_dir_all_resilient(&legacy_home) {
+                tracing::warn!(
+                    "[session_home] 迁移 copy 完成但项目侧旧树删除未净: {legacy_home:?}"
+                );
+            }
         }
-        if !nemesis_utils::fsutil::remove_dir_all_resilient(&legacy_home) {
-            tracing::warn!("[session_home] 迁移 copy 完成但项目侧旧树删除未净: {legacy_home:?}");
+        // 项目侧空壳摘除（best-effort，只删空目录；Windows 瞬时句柄静默跳过）。
+        // `<project>/agents/<id>` → `<project>/agents` 两层都试——修复版 bug
+        // 会话在项目目录留下完整 `agents/` 骨架，搬空后应归位。
+        if let Some(shell) = legacy_home.parent() {
+            let _ = std::fs::remove_dir(shell);
+            if let Some(grand) = shell.parent() {
+                let _ = std::fs::remove_dir(grand);
+            }
         }
-    }
-    // 项目侧空壳摘除（best-effort，只删空目录；Windows 瞬时句柄静默跳过）。
-    // `<project>/agents/<id>` → `<project>/agents` 两层都试——修复版 bug
-    // 会话在项目目录留下完整 `agents/` 骨架，搬空后应归位。
-    if let Some(shell) = legacy_home.parent() {
-        let _ = std::fs::remove_dir(shell);
-        if let Some(grand) = shell.parent() {
-            let _ = std::fs::remove_dir(grand);
-        }
-    }
-    tracing::info!("[session_home] 存量项目资产树已迁回主 workspace: {id}");
+        tracing::info!("[session_home] 存量项目资产树已迁回主 workspace: {id}");
+    });
 }
 
 /// 存量项目会话 todo 文件惰性迁移（2026-11-17 污染修复配套）。

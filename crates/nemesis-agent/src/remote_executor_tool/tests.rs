@@ -1184,3 +1184,78 @@ async fn stdio_write_backpressure_is_bounded_by_call_timeout() {
         "应以 per-call 超时诚实收场，实际: {err}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261207-008 回归锁：dacl hook 问询守卫 offload——hook 内含秒级阻塞
+// 面（整树 ACL 铺设/exec_out 清扫），经 run_off_worker 让渡 worker；
+// multi_thread flavor = 生产 runtime 形态（block_in_place 臂）。三臂语义
+//（Ok(Some)/Ok(None)/Err）保持不变。
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dacl_hook_some_flows_through_offload_on_multithread_runtime() {
+    let called = Arc::new(AtomicUsize::new(0));
+    let called_for_spawn = called.clone();
+    let spawn_fn: DaclSpawnFn = Arc::new(move |_req| {
+        called_for_spawn.fetch_add(1, Ordering::SeqCst);
+        Ok(DaclSpawnOutcome {
+            response: Some(r#"{"ok":true,"result":"dacl-ran"}"#.to_string()),
+            response_truncated: false,
+            exit_code: Some(0),
+            stderr_tail: String::new(),
+        })
+    });
+    let ch = ExecutorChannel::new(
+        PathBuf::from("/definitely/not/a/real/nemesisbot.exe"),
+        "/ws".into(),
+        Arc::new(|| false),
+    )
+    .with_timeout(Duration::from_secs(5))
+    .with_dacl_spawn(Arc::new(move || Ok(Some(spawn_fn.clone()))));
+    let out = ch
+        .spawn_and_call("exec", "{}", &req_ctx())
+        .await
+        .expect("dacl Ok(Some) 臂必须流经 offload 守卫正常返回");
+    assert_eq!(out, "dacl-ran");
+    assert_eq!(called.load(Ordering::SeqCst), 1, "spawn_fn 恰好执行一次");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dacl_hook_none_falls_through_without_refusal() {
+    let ch = ExecutorChannel::new(
+        PathBuf::from("/definitely/not/a/real/nemesisbot.exe"),
+        "/ws".into(),
+        Arc::new(|| false),
+    )
+    .with_timeout(Duration::from_secs(5))
+    .with_dacl_spawn(Arc::new(|| Ok(None)));
+    let err = ch
+        .spawn_and_call("exec", "{}", &req_ctx())
+        .await
+        .expect_err("bogus exe 必须失败");
+    assert!(
+        !err.contains("fail-closed"),
+        "Ok(None) = 未启用，走现状分支不得拒绝: {err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dacl_hook_err_fails_closed_before_spawn() {
+    let ch = ExecutorChannel::new(
+        PathBuf::from("/definitely/not/a/real/nemesisbot.exe"),
+        "/ws".into(),
+        Arc::new(|| false),
+    )
+    .with_timeout(Duration::from_secs(5))
+    .with_dacl_spawn(Arc::new(|| Err("token mint failed".to_string())));
+    let err = ch
+        .spawn_and_call("exec", "{}", &req_ctx())
+        .await
+        .expect_err("Err 臂必须 fail-closed 拒绝");
+    assert!(err.contains("executor.acl strict"), "err: {err}");
+    assert!(err.contains("token mint failed"), "err: {err}");
+    assert!(
+        !err.contains("failed to spawn"),
+        "拒绝必须发生在 spawn 之前: {err}"
+    );
+}

@@ -58,8 +58,10 @@ pub fn run(local: bool) -> Result<()> {
                     );
                 }
                 Ok(()) => {
+                    let summary = summary(&cfg);
+
                     // Default model
-                    if let Some(model) = cfg.get("default_model").and_then(|v| v.as_str()) {
+                    if let Some(model) = &summary.default_model {
                         println!("  Default model: {}", model);
                     }
 
@@ -86,11 +88,10 @@ pub fn run(local: bool) -> Result<()> {
 
                     // Security（off 档批：raw resolver 单点——level=off 恒关，
                     // 非 off 档显式键照读、缺席 true）
-                    let security_enabled = nemesis_config::resolve_security_enabled_raw(Some(&cfg));
                     println!();
                     println!(
                         "  Security: {}",
-                        if security_enabled {
+                        if summary.security_enabled {
                             "enabled"
                         } else {
                             "disabled"
@@ -98,14 +99,13 @@ pub fn run(local: bool) -> Result<()> {
                     );
 
                     // Forge
-                    let forge_enabled = cfg
-                        .get("forge")
-                        .and_then(|f| f.get("enabled"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
                     println!(
                         "  Forge: {}",
-                        if forge_enabled { "enabled" } else { "disabled" }
+                        if summary.forge_enabled {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        }
                     );
                 }
             },
@@ -151,6 +151,29 @@ pub fn run(local: bool) -> Result<()> {
     println!("  Home directory: {}", home.display());
 
     Ok(())
+}
+
+/// 「模型/安全/Forge」摘要段（run() 打印，测试直测真函数而非影子复制）。
+///
+/// BUG-20261206-085：三个开关/引用全部经 resolver 取**生效值**（env 钉住 >
+/// 文件键）——旧实现裸读 raw：默认模型读顶层 `default_model` 死键（装配层
+/// 从不消费，真默认 `agents.defaults.llm` 不显示、残留死键反被当真），
+/// Forge 对 `NEMESISBOT_FORGE_ENABLED` 钉住值盲显示。
+#[derive(Debug, PartialEq, Eq)]
+struct Summary {
+    /// 生效默认模型引用（`agents.defaults.llm`，env 可钉）；未设 = None。
+    default_model: Option<String>,
+    security_enabled: bool,
+    forge_enabled: bool,
+}
+
+fn summary(cfg: &serde_json::Value) -> Summary {
+    let default_model = nemesis_config::resolve_default_llm_ref(Some(cfg));
+    Summary {
+        default_model: (!default_model.is_empty()).then_some(default_model),
+        security_enabled: nemesis_config::resolve_security_enabled_raw(Some(cfg)),
+        forge_enabled: nemesis_config::resolve_forge_enabled_raw(Some(cfg)),
+    }
 }
 
 /// model_list → provider 分组聚合（模型数 + 是否有任一 API key）。

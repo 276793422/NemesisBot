@@ -285,7 +285,7 @@ TestAIServer endpoint: http://127.0.0.1:8080/v1
 2. 创建 `test-tools/autotest/` 目录
 3. 编译 NemesisBot: `cargo build --release -p nemesisbot`，然后复制 `target/release/nemesisbot.exe` 到 `test-tools/autotest/`
 4. 编译 TestAIServer（Go 项目）: `cd test-tools/TestAIServer && go build -o ../autotest/testaiserver.exe .`
-5. 编译 WebSocket 客户端: `cd test-tools/websocket-client && cargo build --release`，然后复制二进制到 `test-tools/autotest/`
+5. 编译 WebSocket 客户端: `cargo build --release -p websocket-client`（从项目根；workspace member 产物落仓库根 `target/`），然后复制 `target/release/websocket-client.exe` 为 `test-tools/autotest/websocket_chat_client.exe`（BUG-20261207-045）
 6. 启动 TestAIServer: `cd test-tools/autotest && ./testaiserver.exe &`（使用后台运行）
 7. 保存 PID: `tasklist | grep -i testaiserver.exe | head -1 | awk '{print $2}'`
 
@@ -477,10 +477,13 @@ cp target/release/nemesisbot.exe test-tools/autotest/
 cd test-tools/TestAIServer && go build -o ../autotest/testaiserver.exe .
 cd ../..
 
-# 编译 WebSocket 客户端（Rust 项目）
-cd test-tools/websocket-client && cargo build --release
-cp target/release/websocket_chat_client.exe ../autotest/
-cd ../..
+# 编译 WebSocket 客户端（Rust 项目；workspace member 产物落仓库根 target/）
+cargo build --release -p websocket-client
+# BUG-20261207-045：产物名 = websocket-client.exe（[[bin]] 名）且 workspace
+# member 构建落仓库根 target/——旧指令在 member cwd 下拷
+# target/release/websocket_chat_client.exe 是双重空转（名不存在 + member
+# 目录无 target/）；拷贝时改名对齐后续校验。
+cp target/release/websocket-client.exe test-tools/autotest/websocket_chat_client.exe
 
 # 启动 TestAIServer（使用后台运行）
 cd test-tools/autotest && ./testaiserver.exe &
@@ -651,8 +654,11 @@ cargo update
 
 **解决方案**:
 ```bash
-# ✅ 正确：从 websocket-client 目录编译
-cd test-tools/websocket-client && cargo build --release
+# ✅ 正确：从项目根以包名编译（workspace member 产物落仓库根 target/，
+# BUG-20261207-045：member 目录下无本地 target/，且产物名是
+# websocket-client.exe 不是 websocket_chat_client.exe）
+cargo build --release -p websocket-client
+cp target/release/websocket-client.exe test-tools/autotest/websocket_chat_client.exe
 ```
 
 ---
@@ -779,10 +785,11 @@ cd test-tools/TestAIServer
 go build -o ../autotest/testaiserver.exe .
 cd ../..
 
-# 4. 编译 WebSocket 客户端（Rust 项目）
-cd test-tools/websocket-client && cargo build --release
-cp target/release/websocket_chat_client.exe ../autotest/
-cd ../..
+# 4. 编译 WebSocket 客户端（Rust 项目；workspace member 产物落仓库根 target/）
+cargo build --release -p websocket-client
+# BUG-20261207-045：旧指令在 member cwd 下拷不存在的产物名（且 member 目录
+# 无 target/）= 空操作；拷贝时改名对齐后续校验。
+cp target/release/websocket-client.exe test-tools/autotest/websocket_chat_client.exe
 
 # 5. 进入测试目录
 cd test-tools/autotest

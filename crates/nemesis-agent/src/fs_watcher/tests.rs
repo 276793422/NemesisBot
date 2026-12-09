@@ -419,6 +419,53 @@ fn test_watcher_external_change_surfaces_through_loop() {
     assert!(changes.iter().any(|p| p.contains("notes.txt")));
 }
 
+#[test]
+fn test_watcher_sessions_state_runtime_writes_do_not_surface() {
+    // BUG-20261206-093 功能红证：SessionStore 每轮 save / todowrite /
+    // chat_dedup sidecar / gateway.json 的落盘形态（sessions/*.json、
+    // state/gateway.json）不是 write_file 族工具写，self-write 窗口不覆盖
+    // ——此前漏表导致每轮把系统自己的写谎报成「外部修改」注入上下文。
+    // 修复后（忽略表收编）必须静默；同窗普通文件必须仍呈现（阳性对照）。
+    let dir = tempfile::tempdir().unwrap();
+    let arc = test_loop();
+    arc.set_workspace_root(dir.path().to_path_buf());
+    crate::r#loop::AgentLoop::start_fs_watcher(&arc, &cfg(&[]))
+        .expect("watcher start must succeed");
+    std::thread::sleep(Duration::from_millis(300));
+
+    // 模拟 SessionStore save / todowrite / chat_dedup / gateway.json 落盘。
+    std::fs::create_dir_all(dir.path().join("sessions")).unwrap();
+    std::fs::create_dir_all(dir.path().join("state")).unwrap();
+    std::fs::write(dir.path().join("sessions").join("web_chat1.json"), "{}").unwrap();
+    std::fs::write(
+        dir.path()
+            .join("sessions")
+            .join("todo_agent_main_session_x.json"),
+        "{}",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("sessions").join("web_chat1.dedup.json"),
+        "{}",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("state").join("gateway.json"), "{}").unwrap();
+
+    // 阳性对照：同窗口的普通文件必须呈现（证明 watcher 本身在跑）。
+    std::fs::write(dir.path().join("notes.txt"), "hello").unwrap();
+    let changes = wait_for_change(&arc, "notes.txt");
+
+    // 运行时属主路径不得出现在任何呈现面。
+    let leaked: Vec<&String> = changes
+        .iter()
+        .filter(|p| p.contains("sessions/") || p.contains("state/"))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "系统自己的 sessions/state 写不得呈现为外部修改: {leaked:?}"
+    );
+}
+
 /// Poll the loop's buffer (drain keeps re-pushing is destructive — use a
 /// helper that peeks via drain and accumulates).
 fn wait_for_change(arc: &std::sync::Arc<crate::r#loop::AgentLoop>, needle: &str) -> Vec<String> {

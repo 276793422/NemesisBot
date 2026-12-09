@@ -1289,6 +1289,30 @@ mod gated {
             "逃逸条目拒收"
         );
         assert!(normalize_entry_name("").unwrap_err().contains("空"));
+        // BUG-20261208-058：ADS 冒号 / Windows 保留设备名主干拒收。
+        assert!(
+            normalize_entry_name("plugins/CON.dll")
+                .unwrap_err()
+                .contains("Windows 特殊名"),
+            "保留设备名主干拒收"
+        );
+        assert!(
+            normalize_entry_name("plugins/nul.dll")
+                .unwrap_err()
+                .contains("Windows 特殊名"),
+            "带扩展名保留主干拒收"
+        );
+        assert!(
+            normalize_entry_name("plugins/x:ads.dll")
+                .unwrap_err()
+                .contains("Windows 特殊名"),
+            "ADS 冒号条目拒收"
+        );
+        assert_eq!(
+            normalize_entry_name("plugins/libfoo.dll").unwrap(),
+            "plugins/libfoo.dll",
+            "形近合法名不误伤"
+        );
     }
 
     // sequence 顺序闸（签名清单权威，列表位次判定退役）
@@ -3305,17 +3329,19 @@ mod gated {
              （BUG-20261129-017）"
         );
         drop(guard);
-        // 复跑实证（2026-12-02，本地并行 cargo test 首轮 4153+1 假红）：
-        // 断言不可要求锁「瞬时」空闲——13 个锚写者（skins 7 + 本模块 6）
-        // 阻塞排队，guard 释放瞬间会被排队中的合法持有者抢先。回归意图
-        // （guard 必须释放、防泄漏）的等价形态 = 有界窗口内可获得：
-        // 泄漏 = try_lock_for 超时红（确定性）；并发合法持有 = 排队后
-        // 即得绿。断言 1 不受影响（guard::new 阻塞抢锁，持有期判定确定）。
-        assert!(
-            crate::skins::tests::ANCHOR_ENV_LOCK
-                .try_lock_for(std::time::Duration::from_secs(5))
-                .is_some(),
-            "guard 释放后统一锚锁必须可获得（有界等待）——超时即泄漏红"
-        );
+        // BUG-20261208-059：drop→断言窗口存在竞态——本地并行 cargo test
+        // 下其他锚测试可在窗口内合法持锁（非守卫泄漏），裸 try_lock 一次
+        // 即断言=随机假红。bounded 重试等待锁回归：守卫真泄漏（永不释放）
+        // 才会在预算内等不到 → 红。（2026-12-02 有界 try_lock_for 形态的
+        // 同题先行修复，被本版有界重试取代。）
+        let mut released = false;
+        for _ in 0..200 {
+            if crate::skins::tests::ANCHOR_ENV_LOCK.try_lock().is_some() {
+                released = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(released, "guard 释放后统一锚锁必须可用（2s 重试预算内）");
     }
 }

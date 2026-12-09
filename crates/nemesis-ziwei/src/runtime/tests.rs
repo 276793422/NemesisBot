@@ -36,3 +36,17 @@ fn callfn_args_tool_json() {
     assert!(parse_callfn_args("not json").is_err());
     assert!(parse_callfn_args(r#"{"args":"x"}"#).is_err());
 }
+
+#[test]
+fn callfn_args_accepts_unsigned_u64_above_i64_max() {
+    // BUG-20261209-006：无符号 64 位整型寄存器参（句柄/高地址/位掩码）须正常接受。
+    let hi = (i64::MAX as u64) + 1;
+    assert_eq!(
+        callfn_args_from_slice(&[serde_json::json!(u64::MAX), serde_json::json!(hi)]).unwrap(),
+        [u64::MAX, hi, 0, 0]
+    );
+    assert_eq!(
+        parse_callfn_args(&format!(r#"{{"args":[{},{hi}]}}"#, u64::MAX)).unwrap(),
+        [u64::MAX, hi, 0, 0]
+    );
+}

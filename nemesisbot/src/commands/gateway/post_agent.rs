@@ -57,17 +57,36 @@ pub(crate) fn roster_state(
     }
 }
 
-/// board 编排权威判定（修复1 三分支纯函数，单测直测）：board 钩子家族
+/// board 编排权威判定（三分支纯函数，单测直测）：board 钩子家族
 ///（合并/评审触发/审计/父单+项目收口/总结/dossier/双重触发）装配与触发的
-/// 统一权威闸。
-/// - standalone（`cluster.enabled=false`，无 fleet）→ 本机即权威 → true；
-/// - enabled=true + 权威角色（coordinator/master/manager）→ true；
-/// - enabled=true + role=worker → **false**（fleet worker 本地 board.db 仅
+/// 统一权威闸。`fleet_context` 按调用相位取**不同信号**（BUG-20261207-027
+/// 双信号合同）：
+/// - 钩子**注册闸**（boot 一次性，含启动重放 sweep）→ 启动意图快照
+///   （config.json cluster.enabled——cluster 服务 bind 是启动期事实）；
+/// - **钩子闭包 per-call**（[`board_hook_is_authority`]）→ `Cluster::
+///   is_running()` **运行态活值**——运行期托盘/仪表盘 start/stop 改变
+///   fleet 成员资格，启动快照会漂移（快照 standalone + 运行期入队 =
+///   worker 双写权威 board.db）。
+///
+/// 三分支语义（对任一信号一致）：
+/// - 非 fleet 语境（false）→ 本机即权威 → true；
+/// - fleet 语境 + 权威角色（coordinator/master/manager）→ true；
+/// - fleet 语境 + role=worker → **false**（fleet worker 本地 board.db 仅
 ///   dashboard 视图；误放行 = 真集群 worker 双写权威 board.db——本分支是
 ///   安全闸，改动必须过单测）。
 #[cfg(all(feature = "board", feature = "cluster"))]
-pub(crate) fn board_orchestration_authority(cluster_enabled: bool, role: &str) -> bool {
-    !cluster_enabled || matches!(role, "coordinator" | "master" | "manager")
+pub(crate) fn board_orchestration_authority(fleet_context: bool, role: &str) -> bool {
+    !fleet_context || matches!(role, "coordinator" | "master" | "manager")
+}
+
+/// board 钩子闭包 per-call 权威判定（BUG-20261207-027）：fleet 语境读
+/// `Cluster::is_running()` **活值**（运行期托盘/仪表盘 start/stop 即时
+/// 改变成员资格），角色现读。五个钩子闭包（父单收口/项目收口/总结/双重
+/// 触发）统一走本单一入口——禁止闭包捕获启动期 `cluster_enabled` 快照
+/// 做运行期裁决（快照 standalone + 运行期入队 = fleet worker 双写）。
+#[cfg(all(feature = "board", feature = "cluster"))]
+pub(crate) fn board_hook_is_authority(cluster: &nemesis_cluster::cluster::Cluster) -> bool {
+    board_orchestration_authority(cluster.is_running(), cluster.role().as_str())
 }
 
 /// 会话键 → web 通道出站路由键映射（事件/循环/审批续执行注入器共用，
@@ -259,8 +278,10 @@ pub(crate) async fn init_post_agent(
         // + 角色合格 → ok；enabled=true + role=worker → false + warn
         //（fleet worker 视图保护保留）。enabled 与 agent_factory 集群 gc
         // 闸（BUG-95）同款判定（config.json cluster.enabled）；按启动装配
-        // 读一次——cluster 服务 bind 是启动期事实（热改需重启），闭包角色
-        // 闸捕获同一快照保持一致。
+        // 读一次——boot 一次性 sweep（estop resume watcher/启动重放/重试
+        // 合并）与钩子**装配资格**是启动期事实，快照正确（BUG-20261207-027
+        // 双信号合同：注册闸=启动意图快照；运行期裁决走钩子闭包内
+        // board_hook_is_authority 读 is_running 活值，闭包不再捕获本快照）。
         let cluster_enabled = nemesis_config::load_config(&home.join("config.json"))
             .map(|c| c.cluster.as_ref().is_some_and(|cc| cc.enabled))
             .unwrap_or(false);
@@ -395,16 +416,14 @@ pub(crate) async fn init_post_agent(
             ));
             let hook_home = home.clone();
             let hook_cluster = cluster.clone();
-            let hook_cluster_enabled = cluster_enabled;
             if let Err(e) = nemesis_web::handlers::board::set_parent_review_hook(
                 std::sync::Arc::new(move |parent_id: i64| {
                     // 旗标现读（fail-closed：读失败不收口）。权威判定
                     // 与 nb_bus handler 注册同款（board_store 全员 open
-                    // ≠ 权威身份）——board_orchestration_authority 三分支。
-                    let is_authority = board_orchestration_authority(
-                        hook_cluster_enabled,
-                        hook_cluster.role().as_str(),
-                    );
+                    // ≠ 权威身份）——board_hook_is_authority 单一入口
+                    //（BUG-20261207-027：fleet 语境读 is_running 活值，
+                    // 不捕获启动期快照——运行期托盘/仪表盘启停即时生效）。
+                    let is_authority = board_hook_is_authority(&hook_cluster);
                     if !is_authority {
                         return;
                     }
@@ -456,20 +475,15 @@ pub(crate) async fn init_post_agent(
             });
             let proj_home = home.clone();
             let proj_cluster = cluster.clone();
-            let proj_cluster_enabled = cluster_enabled;
             // 快照先行——下方 review hook 闭包会 move 同一对 Arc，
             // 总结钩子（更下方）需要自己的副本。
             let sum_deps = proj_deps.clone();
             let sum_cluster = proj_cluster.clone();
-            let sum_cluster_enabled = cluster_enabled;
             if let Err(e) = nemesis_web::handlers::board::set_project_review_hook(
                 std::sync::Arc::new(move |project_id: i64| {
-                    // 权威判定：board_orchestration_authority 三分支
-                    //（同父单钩子）。
-                    let is_authority = board_orchestration_authority(
-                        proj_cluster_enabled,
-                        proj_cluster.role().as_str(),
-                    );
+                    // 权威判定：board_hook_is_authority 单一入口
+                    //（同父单钩子，BUG-20261207-027 活值闸）。
+                    let is_authority = board_hook_is_authority(&proj_cluster);
                     if !is_authority {
                         return;
                     }
@@ -556,10 +570,7 @@ pub(crate) async fn init_post_agent(
             //（非权威节点的 board store 是只读镜像，不跑 LLM 收尾）。
             if let Err(e) = nemesis_web::handlers::board::set_project_summary_hook(
                 std::sync::Arc::new(move |project_id: i64| {
-                    if !board_orchestration_authority(
-                        sum_cluster_enabled,
-                        sum_cluster.role().as_str(),
-                    ) {
+                    if !board_hook_is_authority(&sum_cluster) {
                         return;
                     }
                     crate::board_review::spawn_project_summary((*sum_deps).clone(), project_id);
@@ -582,13 +593,9 @@ pub(crate) async fn init_post_agent(
             // store 是只读镜像，不跑评审；standalone 放行——修复1）。
             let retrig_deps = replay_sweep_deps.clone();
             let retrig_cluster = cluster.clone();
-            let retrig_cluster_enabled = cluster_enabled;
             if let Err(e) = nemesis_web::handlers::board::set_review_retrigger_hook(
                 std::sync::Arc::new(move |issue_id: i64| {
-                    if !board_orchestration_authority(
-                        retrig_cluster_enabled,
-                        retrig_cluster.role().as_str(),
-                    ) {
+                    if !board_hook_is_authority(&retrig_cluster) {
                         return;
                     }
                     // 恢复统一入口（批 3）：estop 停车（检查点①语义含
@@ -610,13 +617,9 @@ pub(crate) async fn init_post_agent(
             // 没有此钩子升级就是死局。
             let proj_retrig_deps = replay_sweep_deps.clone();
             let proj_retrig_cluster = cluster.clone();
-            let proj_retrig_cluster_enabled = cluster_enabled;
             if let Err(e) = nemesis_web::handlers::board::set_project_review_retrigger_hook(
                 std::sync::Arc::new(move |project_id: i64| {
-                    if !board_orchestration_authority(
-                        proj_retrig_cluster_enabled,
-                        proj_retrig_cluster.role().as_str(),
-                    ) {
+                    if !board_hook_is_authority(&proj_retrig_cluster) {
                         return;
                     }
                     // 恢复统一入口（批 3）：同上，单一守卫链。

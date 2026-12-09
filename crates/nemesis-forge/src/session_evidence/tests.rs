@@ -1184,3 +1184,23 @@ fn test_ledger_old_row_without_kind_backcompat() {
     .unwrap();
     assert!(jc.contains("\"correction\""), "snake_case 序列化：{jc}");
 }
+
+// BUG-20261205-053 回归锁：当日序号 u32::MAX 手放候选行 → ingest 诚实 Err
+// （旧形态 max+1 debug panic / release 回绕 000，与既有低序号撞车）。
+#[test]
+fn ingest_overflow_id_errs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(dir.path());
+    let today = chrono::Local::now().format("%Y%m%d");
+    let row = pack_candidate(&format!("cand-{today}-4294967295"));
+    std::fs::create_dir_all(store.candidates_path().parent().unwrap()).unwrap();
+    std::fs::write(
+        store.candidates_path(),
+        format!("{}\n", serde_json::to_string(&row).unwrap()),
+    )
+    .unwrap();
+    let err = store
+        .ingest(vec![sample_draft("s9", "问")])
+        .expect_err("耗尽必须诚实 Err");
+    assert!(err.contains("耗尽"), "{err}");
+}

@@ -1611,3 +1611,76 @@ async fn handler_panic_does_not_kill_tick_loop() {
         calls.load(Ordering::SeqCst)
     );
 }
+
+// BUG-20261207-009 回归锁：handler 配置在位但返回 None（合法 skip，生产
+// gateway handler 在 LLM 空回复时返回 None）→ tick 记 nil-result INFO，
+// 不再折叠进 not-configured ERROR（旧形态假配置缺失污染观测面）。
+#[test]
+fn tick_handler_none_result_logs_nil_not_unconfigured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().to_string_lossy().to_string();
+    std::fs::write(tmp.path().join("HEARTBEAT.md"), "# Tasks\n\n- Test task").unwrap();
+
+    let handler: Option<SharedHeartbeatHandler> =
+        Some(Arc::new(|_p: String, _c: String, _ch: String| None));
+    let skip_file = Arc::new(Mutex::new(None::<String>));
+    let last_beat = Arc::new(Mutex::new(Local::now()));
+    let beat_count = Arc::new(AtomicU64::new(0));
+
+    execute_heartbeat_tick(
+        &handler,
+        &Some(workspace),
+        &None,
+        &None,
+        &skip_file,
+        &last_beat,
+        &beat_count,
+        &None,
+    );
+
+    let log_path = nemesis_path::logs_dir_in_workspace(tmp.path()).join("heartbeat.log");
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log.contains("nil result"),
+        "nil-result tick must log the nil-result line, got: {}",
+        log
+    );
+    assert!(
+        !log.contains("not configured"),
+        "configured handler returning None must not be reported as not-configured, got: {}",
+        log
+    );
+}
+
+// BUG-20261207-009 对照臂：handler 真未配置 → not-configured ERROR 语义
+// 保留（拆分后两态各有其文案）。
+#[test]
+fn tick_handler_missing_logs_not_configured() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = tmp.path().to_string_lossy().to_string();
+    std::fs::write(tmp.path().join("HEARTBEAT.md"), "# Tasks\n\n- Test task").unwrap();
+
+    let handler: Option<SharedHeartbeatHandler> = None;
+    let skip_file = Arc::new(Mutex::new(None::<String>));
+    let last_beat = Arc::new(Mutex::new(Local::now()));
+    let beat_count = Arc::new(AtomicU64::new(0));
+
+    execute_heartbeat_tick(
+        &handler,
+        &Some(workspace),
+        &None,
+        &None,
+        &skip_file,
+        &last_beat,
+        &beat_count,
+        &None,
+    );
+
+    let log_path = nemesis_path::logs_dir_in_workspace(tmp.path()).join("heartbeat.log");
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log.contains("not configured"),
+        "missing handler must still log not-configured, got: {}",
+        log
+    );
+}

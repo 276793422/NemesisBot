@@ -648,3 +648,45 @@ fn resolve_shutdown_port_zero_passthrough_matches_truth_source() {
     let cfg = serde_json::json!({"channels": {"web": {"port": 0}}});
     assert_eq!(resolve_shutdown_port(&cfg), Ok(0));
 }
+
+// BUG-20261206-085：env overlay 钉住的端口最优先——gateway 按 env 端口监听
+// 时读 raw 文件端口，会把停机请求（含 X-Auth-Token）打到文件/默认端口上的
+// 无关本机服务（与 009 的回绕端口同一后果，不同成因）。
+#[test]
+fn resolve_shutdown_port_env_pin_overrides_file() {
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            // SAFETY: env 写窗口由 GLOBAL_STATE_LOCK 串行化。
+            unsafe {
+                std::env::remove_var("NEMESISBOT_CHANNELS_WEB_PORT");
+            }
+        }
+    }
+    let _reset = Reset;
+    let file = serde_json::json!({"channels": {"web": {"port": 8080}}});
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var("NEMESISBOT_CHANNELS_WEB_PORT", "49001");
+    }
+    assert_eq!(
+        resolve_shutdown_port(&file),
+        Ok(49001),
+        "env 端口压过文件端口"
+    );
+    // 越域 env 值同走值域闸（gateway 同配置起不来，诚实拒绝不回绕）。
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var("NEMESISBOT_CHANNELS_WEB_PORT", "70000");
+    }
+    assert!(resolve_shutdown_port(&file).is_err(), "越域 env 端口须拒绝");
+    // 不可解析 = 不钉（io.rs overlay 同语义）→ 文件值生效。
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var("NEMESISBOT_CHANNELS_WEB_PORT", "not-a-port");
+    }
+    assert_eq!(resolve_shutdown_port(&file), Ok(8080));
+}

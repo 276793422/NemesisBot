@@ -692,10 +692,20 @@ fn get_remote_size(client: &reqwest::blocking::Client, url: &str) -> Option<u64>
     if !resp.status().is_success() {
         return None;
     }
-    resp.headers()
-        .get(reqwest::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok())
+    content_length_to_total(
+        resp.headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+    )
+}
+
+/// 解析 Content-Length 为总大小，Some(0) 归一为 None（BUG-20261205-070：
+/// 服务器谎报空长度视作未知——Some(0) 会让 part_disposition 误判 TooLarge
+/// 删掉合法续传 part、stream_to_file 进度除零出 inf%；与
+/// bootstrap::known_total_size 同族纪律）。
+#[cfg(feature = "download")]
+fn content_length_to_total(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.parse().ok()).filter(|t| *t > 0)
 }
 
 /// Existing `.part` file disposition relative to the remote file (纯函数，

@@ -533,3 +533,51 @@ async fn learned_floor_effective_writes_escalated_to_even_without_retry() {
         vec![Some(8192), Some(32_768), Some(32_768)]
     );
 }
+
+#[tokio::test]
+async fn bug_20261208_075_huge_ceiling_clamps_to_u32_max_without_overflow_or_dup_retries() {
+    // BUG-20261208-075：max_output_ceiling 配成超 u32::MAX 巨值（含 u64::MAX）时，
+    // 修复前阶梯会继续把 current 翻倍到 2^32..2^63（重复发送等价 u32::MAX 请求、
+    // escalated_to/learned 记录失真值），到 2^63 时 c*2 在 debug panic / release
+    // 回绕死循环。修复后封顶钳位到 wire 可表达的 u32::MAX 且乘法 checked_mul。
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::to_string(&serde_json::json!({
+            "agents": { "defaults": { "max_output_ceiling": u64::MAX } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 起点 2^30 → 翻倍一次到 2^31；下一次 2^32 > u32::MAX 必须终止（不发重复 u32::MAX）。
+    let (loop_, calls, _script) = scripted_pair(vec![
+        burned_response(),
+        burned_response(),
+        burned_response(),
+        burned_response(),
+    ]);
+    loop_.set_config_path(cfg_path.clone());
+    let start: u32 = 1 << 30;
+    let resp = call_escalating(&loop_, "test-model", opts(start))
+        .await
+        .expect("call should terminate cleanly");
+    assert_eq!(
+        max_tokens_seq(&calls),
+        vec![Some(1 << 30), Some(1 << 31)],
+        "超 u32::MAX 封顶不得重复发包或溢出"
+    );
+    assert_eq!(resp.escalated_to, Some(1u64 << 31));
+    assert_eq!(loop_.escalated_floor_for_model("test-model"), 1u64 << 31);
+
+    // 起点已是 u32::MAX 且 ceiling = u64::MAX：一次调用后立即停止，零重复重试。
+    let (loop2, calls2, _script2) = scripted_pair(vec![burned_response(), burned_response()]);
+    loop2.set_config_path(cfg_path);
+    let resp2 = call_escalating(&loop2, "test-model", opts(u32::MAX))
+        .await
+        .expect("u32::MAX start should terminate in 1 call");
+    assert_eq!(max_tokens_seq(&calls2), vec![Some(u32::MAX)]);
+    assert_eq!(resp2.escalated_to, None);
+    assert_eq!(loop2.escalated_floor_for_model("test-model"), 0);
+}

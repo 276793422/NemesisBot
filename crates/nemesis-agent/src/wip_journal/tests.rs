@@ -590,3 +590,57 @@ fn test_consume_previous_torn_tail_preserves_prefix() {
     assert!(rendered.contains("exec"), "前缀工具事件保全");
     assert!(rendered.contains("正在查看"), "前缀文本事件保全");
 }
+
+/// BUG-20261208-077：`WipEvent::render_line` 此前将毫秒 `ts_ms()` 当秒传给
+/// `chrono::Local.timestamp_opt(secs, 0)`，对所有真实 13 位 epoch 毫秒溢出
+/// 退化为 `[ts=...]`（更小数值则时间错位 1000 倍）。修复后走
+/// `timestamp_millis_opt`，输出准确本地 `[HH:MM:SS]`。
+#[test]
+fn bug_20261208_077_render_line_parses_epoch_millis_not_seconds() {
+    use chrono::TimeZone;
+    let ts_ms: u64 = 1_700_000_000_000; // 2023-11-14T22:13:20Z（13 位真实毫秒）
+    let expected_hms = chrono::Local
+        .timestamp_millis_opt(ts_ms as i64)
+        .single()
+        .expect("valid local millis")
+        .format("%H:%M:%S")
+        .to_string();
+
+    let ev = WipEvent::ToolStart {
+        ts: ts_ms,
+        call_id: "c1".into(),
+        tool: "read_file".into(),
+        args: r#"{"path":"a.rs"}"#.into(),
+    };
+    let line = ev.render_line();
+    assert!(
+        line.starts_with(&format!("[{expected_hms}] ")),
+        "13 位毫秒应渲染为准确本地 [HH:MM:SS]（修复前退化为 [ts={ts_ms}]）: got {line}"
+    );
+    assert!(!line.contains("ts="), "不得退化回 ts= 兜底串: {line}");
+
+    // 红证对照：现时 WipEvent::now_ms() 经完整 write→consume_previous 链路同样准确渲染。
+    let tmp = tempfile::tempdir().unwrap();
+    let j = WipJournal::default();
+    let now_ts = WipEvent::now_ms();
+    let expected_now = chrono::Local
+        .timestamp_millis_opt(now_ts as i64)
+        .single()
+        .expect("valid now millis")
+        .format("%H:%M:%S")
+        .to_string();
+    j.register(tmp.path(), "s-ts");
+    j.append(
+        "s-ts",
+        WipEvent::Text {
+            ts: now_ts,
+            text: "检查进展".into(),
+        },
+    );
+    assert!(j.consume_previous(tmp.path(), "s-ts"));
+    let pending = j.pending_for("s-ts").expect("pending");
+    assert!(
+        pending.contains(&format!("[{expected_now}] 输出文本：检查进展")),
+        "真实 now_ms() 端到端应渲染正确本地时钟: {pending}"
+    );
+}

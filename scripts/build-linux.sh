@@ -268,7 +268,8 @@ else
     #     plugin-resources build.rs 仓库基线兜底 fail-open（cargo:warning，绝不
     #     炸构建）。日常 cargo 构建不带这些变量 = 纯离线基线；
     #     NEMESIS_PERSONA_OFFLINE=1 可强制基线） ---
-    PERSONA_UPSTREAM_COMMIT="$(git ls-remote https://github.com/msitarzewski/agency-agents.git main 2>/dev/null | awk '{print $1; exit}')"
+    # BUG-20261207-014: || true 防 set -e 在 ls-remote 失败时静默杀脚本（下方基线兜底才是设计路径）
+    PERSONA_UPSTREAM_COMMIT="$(git ls-remote https://github.com/msitarzewski/agency-agents.git main 2>/dev/null | awk '{print $1; exit}' || true)"
     if [ -z "$PERSONA_UPSTREAM_COMMIT" ]; then
         echo "  Persona snapshot: upstream probe failed (offline?) - baseline fallback"
     elif ! command -v curl >/dev/null 2>&1; then

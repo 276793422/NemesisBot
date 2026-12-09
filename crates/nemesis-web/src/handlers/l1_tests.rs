@@ -5,9 +5,11 @@
 //!    security 门控带 scanner/editor/vault 三个附加模块）
 //!    清单非空、模块内无重复、锚点命令在位；
 //! 2. `system.commands` dispatch 链路（OnceLock 快照 → handler → JSON）；
-//! 3. 文档生成——`wsapi-commands`（docs/ 已 gitignore，测试
-//!    写仓库树无副作用泄漏）；安全子集 dispatch 冒烟（只挑无参只读命令；
+//! 3. 文档生成——`wsapi-commands`（docs/ 是子模块，测试直接改写
+//!    INFO/wsapi-commands.md 的工作树副本）；安全子集 dispatch 冒烟（只挑无参只读命令；
 //!    依赖 agent loop 的命令断言其诚实报错路径）。
+//! 4. 名单闸——CLAUDE.md 的 nemesis-web 全 feature 名单必须覆盖 Cargo.toml
+//!    全部 feature（BUG-20261205-023）。
 //!
 //! ⚠️ 安全子集选择纪律：只 dispatch **无副作用**命令。history_reindex /
 //! spill_cleanup / shop.refresh / estop.trigger 这类会动真实状态的一律不测。
@@ -382,6 +384,11 @@ async fn system_commands_returns_registry_via_dispatch() {
 
 // 文档生成（wsapi-commands）
 
+/// 刷新 wsapi-commands.md 的带全闸 feature 命令（SKIP 提示与生成物头部同源）。
+const DOCS_GEN_CMD: &str = "cargo test -p nemesis-web --features \"compliance,board,connectors,cluster,\
+workflow,memory,security,scanner,forge,voice,voice-capture,sandbox,skins,plugins-wasm,lsp,\
+vm,ziwei,events,loop,goals,mail,browser,tiangong\" docs_generation";
+
 #[test]
 fn docs_generation_writes_wsapi_commands_md() {
     let reg = build_registry();
@@ -447,25 +454,20 @@ fn docs_generation_writes_wsapi_commands_md() {
     {
         eprintln!(
             "SKIP docs_generation: 编译缺 feature 门控模块 `{missing}`——重写会把 \
-             docs/INFO/wsapi-commands.md 冲成残表。带全 feature 重跑：cargo test -p \
-             nemesis-web --features \"compliance,board,connectors,cluster,workflow,memory,security,scanner,\
-             forge,voice,voice-capture,sandbox,skins,plugins-wasm,lsp,vm,ziwei,events,loop,\
-             goals,mail,browser,tiangong\" docs_generation"
+             docs/INFO/wsapi-commands.md 冲成残表。带全 feature 重跑：{DOCS_GEN_CMD}"
         );
         return;
     }
     let total: usize = reg.iter().map(|(_, c)| c.len()).sum();
     let mut md = String::new();
     md.push_str("# WSAPI 命令注册表（自动生成）\n\n");
-    md.push_str(
+    md.push_str(&format!(
         "> 由 `crates/nemesis-web/src/handlers/l1_tests.rs::\
 docs_generation_writes_wsapi_commands_md` 从 `ModuleHandler::commands()` \
 静态清单生成——**勿手改**。改任何 handler 的命令臂后**带全 feature** 重跑 \
-`cargo test -p nemesis-web --features \"board,connectors,cluster,workflow,memory,\
-security,scanner,forge,voice,voice-capture,sandbox,skins,plugins-wasm,lsp,vm,ziwei,\
-events,loop,goals,mail,browser,tiangong\" docs_generation` 刷新本文件\
-（feature 不全时本测试诚实 SKIP 不写盘，防止把完整文档冲成残表）。\n\n",
-    );
+`{DOCS_GEN_CMD}` 刷新本文件\
+（feature 不全时本测试诚实 SKIP 不写盘，防止把完整文档冲成残表）。\n\n"
+    ));
     md.push_str(&format!("共 {} 个模块 / {} 条命令。\n\n", reg.len(), total));
     md.push_str("| module | commands | count |\n|---|---|---|\n");
     for (module, cmds) in &reg {
@@ -489,6 +491,95 @@ events,loop,goals,mail,browser,tiangong\" docs_generation` 刷新本文件\
         )
     );
     assert!(written.contains(&format!("{} 条命令", total)));
+}
+
+/// Cargo.toml `[features]` 段的 feature 名（`default` 除外）。
+fn cargo_feature_names(cargo_toml: &str) -> Vec<String> {
+    let mut in_features = false;
+    let mut names = Vec::new();
+    for line in cargo_toml.lines() {
+        if line.starts_with('[') {
+            in_features = line.trim() == "[features]";
+            continue;
+        }
+        let Some((key, _)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let is_name = !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if in_features && is_name && key != "default" {
+            names.push(key.to_string());
+        }
+    }
+    names
+}
+
+/// `<prefix>"…"` 引号内的逗号名单（文本中每次出现取一帧）。
+fn quoted_rosters<'a>(text: &'a str, prefix: &str) -> Vec<&'a str> {
+    text.match_indices(prefix)
+        .filter_map(|(i, _)| {
+            let rest = &text[i + prefix.len()..];
+            rest.find('"').map(|end| &rest[..end])
+        })
+        .collect()
+}
+
+fn roster_names(roster: &str) -> std::collections::BTreeSet<&str> {
+    roster
+        .split(',')
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+// BUG-20261205-023：名单滞后会让 feature 门控测试与文档生成闸静默缺席。
+#[test]
+fn claude_md_nemesis_web_roster_covers_all_cargo_features() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let features =
+        cargo_feature_names(&std::fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap());
+    assert!(!features.is_empty(), "Cargo.toml [features] 解析为空");
+    let cmd_prefix = "cargo test -p nemesis-web --features \"";
+    let unknown = |roster: &str| -> Vec<String> {
+        roster_names(roster)
+            .into_iter()
+            .filter(|n| !features.iter().any(|f| f.as_str() == *n))
+            .map(str::to_string)
+            .collect()
+    };
+    // 生成器自带命令：名单只许出现真实 feature（拼错 = 命令必败）。
+    let gen_roster = quoted_rosters(DOCS_GEN_CMD, cmd_prefix).pop().unwrap();
+    let bad = unknown(gen_roster);
+    assert!(
+        bad.is_empty(),
+        "DOCS_GEN_CMD 名单含非 Cargo feature: {bad:?}"
+    );
+    // CLAUDE.md 缺席的环境（独立 crate 检出）无指引名单可核。
+    let Ok(claude_md) = std::fs::read_to_string(manifest_dir.join("../../CLAUDE.md")) else {
+        return;
+    };
+    // 指引名单：每份只许真实 feature，且至少一份覆盖全部 feature。
+    let rosters = quoted_rosters(&claude_md, cmd_prefix);
+    assert!(
+        !rosters.is_empty(),
+        "CLAUDE.md 无 `{cmd_prefix}…\"` 名单句（指引改写请同步本测试锚点）"
+    );
+    for roster in &rosters {
+        let bad = unknown(roster);
+        assert!(bad.is_empty(), "CLAUDE.md 名单含非 Cargo feature: {bad:?}");
+    }
+    assert!(
+        rosters.iter().any(|r| features
+            .iter()
+            .all(|f| roster_names(r).contains(f.as_str()))),
+        "CLAUDE.md 无一份 nemesis-web 名单覆盖全部 feature——补全「运行测试」节的全 feature \
+         名单（Cargo.toml 现共 {} 个: {}）",
+        features.len(),
+        features.join(",")
+    );
 }
 
 // 安全子集 dispatch 冒烟

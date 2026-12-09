@@ -346,17 +346,20 @@ async fn handle_pty_socket(
     // （认证失败的连接一个执行体都不产生）。10s 超时 + 3 次失败断开。
     let auth_token = state.auth_token.clone();
     let socket = match crate::ws_auth::authenticate_socket(socket, "Pty", |frame| {
-        // 引导态空 token 放行（drive-by 闸已在 upgrade 期把关）。
-        if auth_token.is_empty() {
-            return Ok(());
-        }
-        let supplied = frame.token.as_deref().unwrap_or_default();
-        if crate::api_handlers::verify_token(supplied, &auth_token) {
+        // token 校验是恒时比较（内存操作）——同步裁决包 ready future 即可
+        // （异步化签名 BUG-20261205-064：主 WS pwd 臂需 spawn_blocking）。
+        Box::pin(std::future::ready(if auth_token.is_empty() {
+            // 引导态空 token 放行（drive-by 闸已在 upgrade 期把关）。
             Ok(())
         } else {
-            tracing::warn!("[Pty] first-frame authentication failed");
-            Err(())
-        }
+            let supplied = frame.token.as_deref().unwrap_or_default();
+            if crate::api_handlers::verify_token(supplied, &auth_token) {
+                Ok(())
+            } else {
+                tracing::warn!("[Pty] first-frame authentication failed");
+                Err(())
+            }
+        }))
     })
     .await
     {
@@ -477,10 +480,13 @@ async fn handle_pty_socket(
     });
 
     // 写泵：channel → PTY master writer（Write 放独立线程，ws 侧只投递）。
-    let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    // BUG-20261207-012：有界通道（256×8KB≈2MB，与读泵同量纲——BUG-20261029-162
+    // 只修了读向，本向无界时 PTY 停止消费会把全部客户端输入堆进宿主内存）；
+    // 写泵死亡 → blocking_recv None → 线程退场，会话侧 send Err 收尾（不静默吞键）。
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
     std::thread::spawn(move || {
         let mut writer = writer;
-        for chunk in in_rx {
+        while let Some(chunk) = in_rx.blocking_recv() {
             if writer.write_all(&chunk).is_err() {
                 break;
             }
@@ -538,7 +544,20 @@ async fn handle_pty_socket(
                 match msg {
                     Some(Ok(Message::Binary(b))) => {
                         audit.frame(b"I", &b);
-                        let _ = in_tx.send(b.to_vec());
+                        // BUG-20261207-012：8KB 分片（帧可达 4MB 消息上限，不
+                        // 分片则通道字节上界失控）+ send().await 背压——PTY
+                        // 停止消费时本臂挂起 → WS 停止 recv → TCP 背压暂停
+                        // 客户端；写泵死亡 → Err → 会话收尾。
+                        let mut input_dead = false;
+                        for chunk in b.chunks(8192) {
+                            if in_tx.send(chunk.to_vec()).await.is_err() {
+                                input_dead = true;
+                                break;
+                            }
+                        }
+                        if input_dead {
+                            break;
+                        }
                     }
                     Some(Ok(Message::Text(t))) => match parse_control(&t) {
                         Control::Resize { cols, rows } => {

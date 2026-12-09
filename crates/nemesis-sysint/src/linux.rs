@@ -294,6 +294,11 @@ pub fn append_path_snippet_at(profile: &Path) -> Result<bool> {
             .create(true)
             .open(profile)
             .with_context(|| format!("打开 profile 失败: {}", profile.display()))?;
+        // 末行无换行先补分隔——否则哨兵行拼进用户末行（`fi# >>> ...` 词中 #
+        // 非注释，fi/done 结尾整份 profile 语法崩）。BUG-20261207-015。
+        if !existing.is_empty() && !existing.ends_with('\n') {
+            writeln!(f)?;
+        }
         writeln!(f, "{}", content::path_snippet())?;
     }
     Ok(true)

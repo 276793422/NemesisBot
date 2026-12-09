@@ -248,22 +248,84 @@ impl McpManager {
     /// which 做 PATH+PATHEXT 解析，bare-name 形态 `command: "nemesisbot"`
     /// 不再绕过；带分隔符路径 which 直查在活性）后 canonicalize 与当前进程
     /// exe 相等 = 该 stdio 条目会 spawn 本程序自身。解析失败（路径不存在 /
-    /// PATH 上找不到）→ false（spawn 也会失败或命中他程序，无自引用递归
-    /// 面；诚实不拦）。HTTP 条目 command 为空串 → false。
+    /// 所有搜索项都找不到）→ false（spawn 也会失败或命中他程序，无自引用
+    /// 递归面；诚实不拦）。HTTP 条目 command 为空串 → false。
+    /// BUG-20261208-050：bare-name 解析改为镜像 spawn 侧实际语义（tokio
+    /// Command → Windows CreateProcess 经典搜索顺序：①父进程应用目录
+    /// ②父进程 cwd ③System32 ④Windows ⑤PATH）——which 只查 cwd+PATH，
+    /// 部署目录（exe 所在 bin）不在 PATH 是双击/解压部署常态，裸名 which
+    /// miss 而 spawn 经应用目录命中 → 防护被完全绕过（fork bomb 复活；
+    /// 唯一命名副本实测实证：三搜索项前提全 false 下 bare-name spawn
+    /// 成功）。带扩展名按原文、无扩展名按 CreateProcess 语义补 `.exe`。
     pub fn is_self_referential_command(command: &str) -> bool {
         if command.is_empty() {
             return false;
         }
-        let cmd = which::which(command)
-            .ok()
-            .and_then(|p| std::fs::canonicalize(p).ok());
         let cur = std::env::current_exe()
             .ok()
             .and_then(|p| std::fs::canonicalize(p).ok());
-        let (Some(cmd), Some(cur)) = (cmd, cur) else {
+        let Some(cur) = cur else {
+            return false;
+        };
+        let resolved = Self::resolve_spawn_semantics(command);
+        let Some(cmd) = resolved else {
             return false;
         };
         cmd == cur
+    }
+
+    /// 镜像 spawn 侧的程序路径解析。unix：execvp 只搜 PATH（空段=cwd），
+    /// which 语义等价，bare/带分隔符统一 which（行为与 049 一致不变）。
+    /// Windows：带分隔符 which（与 lpApplicationName 直查形态等价）；
+    /// bare-name（无分隔符）走 CreateProcess 经典顺序五项镜像
+    /// （①应用目录②cwd③System32④Windows⑤PATH），首个存在的文件即
+    /// 命中——与「首个命中生效」一致，判「spawn 实际会跑什么」。
+    fn resolve_spawn_semantics(command: &str) -> Option<std::path::PathBuf> {
+        #[cfg(not(windows))]
+        {
+            // BUG-20261209-007：块尾即返回值；显式 return 触发 Linux clippy needless_return 门禁红
+            which::which(command)
+                .ok()
+                .and_then(|p| std::fs::canonicalize(p).ok())
+        }
+        #[cfg(windows)]
+        {
+            if command.contains(['/', '\\']) {
+                return which::which(command)
+                    .ok()
+                    .and_then(|p| std::fs::canonicalize(p).ok());
+            }
+            // CreateProcess：无扩展名补 .exe，带扩展名按原文。
+            let bare = match std::path::Path::new(command).extension() {
+                Some(_) => command.to_string(),
+                None => format!("{command}.exe"),
+            };
+            let mut dirs: Vec<std::path::PathBuf> = Vec::with_capacity(8);
+            if let Some(d) = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            {
+                dirs.push(d); // ①父进程应用目录
+            }
+            if let Ok(d) = std::env::current_dir() {
+                dirs.push(d); // ②父进程 cwd
+            }
+            if let Some(root) = std::env::var_os("SystemRoot") {
+                let root = std::path::PathBuf::from(root);
+                dirs.push(root.join("System32")); // ③
+                dirs.push(root); // ④
+            }
+            if let Some(path_var) = std::env::var_os("PATH") {
+                dirs.extend(std::env::split_paths(&path_var)); // ⑤PATH
+            }
+            for d in dirs {
+                let p = d.join(&bare);
+                if p.is_file() {
+                    return std::fs::canonicalize(p).ok();
+                }
+            }
+            None
+        }
     }
 
     /// Connect to an MCP server, discover its tools, and return adapter Tool objects.

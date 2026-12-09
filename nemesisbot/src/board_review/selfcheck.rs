@@ -415,18 +415,27 @@ pub(super) fn collect_execution_evidence(
 ) -> Option<String> {
     let exec_dir = root.join("records").join(issue_number).join("execution");
     // 目录名 = 安置时间戳（字典序=时间序，同 retry_merge_for_issue 口径）。
+    // BUG-20261207-006:链接条目不跟随(evidence.rs SAN-09 同款——DirEntry
+    // file_type 不跟随,外指 junction/symlink 目录不得进评审 prompt)。
     let mut rounds: Vec<std::path::PathBuf> = std::fs::read_dir(&exec_dir)
         .ok()?
         .flatten()
+        .filter(|e| {
+            e.file_type()
+                .map(|t| t.is_dir() && !t.is_symlink())
+                .unwrap_or(false)
+        })
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
         .collect();
     rounds.sort();
     let dir = rounds.pop()?;
 
+    // BUG-20261207-006:同上,链接条目既不透读也不列举(与 evidence.rs
+    // 「symlink 条目本身也不列举」口径一致)。
     let mut files: Vec<(String, u64)> = std::fs::read_dir(&dir)
         .ok()?
         .flatten()
+        .filter(|e| e.file_type().map(|t| !t.is_symlink()).unwrap_or(false))
         .filter_map(|e| {
             let size = e.metadata().ok()?.len();
             Some((e.file_name().to_string_lossy().into_owned(), size))
@@ -437,6 +446,13 @@ pub(super) fn collect_execution_evidence(
         return None;
     }
     let read_head = |name: &str, cap: usize| -> Option<String> {
+        // BUG-20261207-006:按名直读同拒链接(symlink_metadata 不跟随)。
+        if std::fs::symlink_metadata(dir.join(name))
+            .map(|m| m.is_symlink())
+            .unwrap_or(true)
+        {
+            return None;
+        }
         let raw = std::fs::read_to_string(dir.join(name)).ok()?;
         let text = raw.trim();
         // 空文件与盒内数据丢失标记都不算证据。

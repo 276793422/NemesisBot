@@ -431,13 +431,8 @@ pub async fn handle_api_models(
         })
         .collect();
 
-    let default_llm = config
-        .get("agents")
-        .and_then(|a| a.get("defaults"))
-        .and_then(|d| d.get("llm"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    // BUG-20261206-085：默认引用经 resolver 取生效值（env 钉住 > 文件键）。
+    let default_llm = nemesis_config::resolve_default_llm_ref(Some(&config));
 
     let current_model = state.model_name.lock().clone();
 
@@ -863,10 +858,12 @@ fn is_daily_nemesisbot_log(name: &str) -> bool {
 ///
 /// Seeks to (file_size - 64KB), reads to end, splits on newlines, drops the first
 /// partial line, parses each remaining line as JSON. Files smaller than 64KB are
-/// read in full. Lines that fail to parse as JSON are silently dropped — the new
-/// JSONL format produces one valid SseLogEvent per line, so any parse failure is
-/// either a half-written tail (which `lines()` already handles by virtue of the
-/// trailing newline) or corruption that's not worth surfacing.
+/// read in full. Bytes are decoded lossily (BUG-20261205-016): the resilient
+/// writer's half-line repair leaves a torn multi-byte UTF-8 sequence followed by
+/// `\n` and more valid lines, and `read_to_string` would fail wholesale — blanking
+/// the entire window (including pipeline-recovery marker lines). With lossy
+/// decoding the damaged line fails JSON parse and is dropped like any other
+/// corrupt line; valid lines before and after it load normally.
 fn read_log_entries(file_path: &str, n: usize) -> Vec<serde_json::Value> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -885,10 +882,13 @@ fn read_log_entries(file_path: &str, n: usize) -> Vec<serde_json::Value> {
         return vec![];
     }
 
-    let mut buf = String::new();
-    if file.read_to_string(&mut buf).is_err() {
+    // BUG-20261205-016：read_to_string 对无效 UTF-8 全量失败 = 整窗历史静默
+    // 变空；lossy 解码让坏行落进既有逐行 JSON 容错、好行照常回收。
+    let mut raw = Vec::new();
+    if file.read_to_end(&mut raw).is_err() {
         return vec![];
     }
+    let buf = String::from_utf8_lossy(&raw);
 
     let lines: Vec<&str> = buf.lines().filter(|l| !l.trim().is_empty()).collect();
 
@@ -1118,6 +1118,15 @@ pub async fn handle_api_internal(
         // ...}`：业务失败（项目不存在 / 非 VM 档 / 冲突清单）不是传输错误，
         // CLI 按体解析，不做状态码二值化。
         "vm_sync_status" | "vm_sync_commit" | "vm_sync_resync" => {
+            // BUG-20261209-002：对齐 WSAPI handlers/vm.rs，急停生效中拒绝 commit/resync 写操作，放行只读 vm_sync_status。
+            if matches!(cmd, "vm_sync_commit" | "vm_sync_resync")
+                && state.estop.as_ref().is_some_and(|e| e.is_engaged())
+            {
+                return Ok(Json(serde_json::json!({
+                    "status": "error",
+                    "error": "⛔ 急停（E-STOP）生效中：VM 工作副本同步（commit/resync）已冻结（先释放急停）",
+                })));
+            }
             let project = body.get("project").and_then(|v| v.as_str()).unwrap_or("");
             if project.trim().is_empty() {
                 return Ok(Json(serde_json::json!({
@@ -1138,6 +1147,22 @@ pub async fn handle_api_internal(
         // `{status: ok|error,...}`，业务失败不是传输错误。
         #[cfg(feature = "ziwei")]
         "ziwei_attach" | "ziwei_detach" | "ziwei_status" | "ziwei_invoke" | "ziwei_setup" => {
+            // BUG-20261209-002：CLI /api/internal 转发面复用同一急停活性闸，在装配检查前优先拒绝活体操作，放行 detach/status/离线向导步。
+            let is_active = matches!(cmd, "ziwei_attach" | "ziwei_invoke")
+                || (cmd == "ziwei_setup"
+                    && body
+                        .get("step")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(crate::handlers::ziwei::is_estop_blocked_setup_step));
+            if is_active
+                && let Err(error) =
+                    crate::handlers::ziwei::refuse_active_if_estopped(state.estop.as_ref())
+            {
+                return Ok(Json(serde_json::json!({
+                    "status": "error",
+                    "error": error,
+                })));
+            }
             let Some(manager) = nemesis_ziwei::session::global() else {
                 return Ok(Json(serde_json::json!({
                     "status": "error",
@@ -1860,9 +1885,9 @@ mod fork_route_tests;
 mod s10b_tests;
 
 // AGT 覆盖率批次：find_latest 顶层非目录 continue 臂、
-// read_log_entries 非法 UTF-8 读失败兜底、/api/internal shutdown 通道发送
-// 失败 500、resolve_fork_store 活 agent 店分支、fork 对「零 user 轮次」
-// 日志的 500 诚实上抛。豁免（收括号 lcov 伪零 + seek 防御臂）见 agt_tests
-// 头注。No feature gate（同 fork_route_tests 形状）。
+// read_log_entries 撕裂 UTF-8 lossy 回收（BUG-20261205-016）、/api/internal
+// shutdown 通道发送失败 500、resolve_fork_store 活 agent 店分支、fork 对
+// 「零 user 轮次」日志的 500 诚实上抛。豁免（收括号 lcov 伪零 + seek 防御臂）
+// 见 agt_tests 头注。No feature gate（同 fork_route_tests 形状）。
 #[cfg(test)]
 mod agt_tests;

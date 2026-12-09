@@ -116,7 +116,7 @@ fn evals_append_and_tail() {
 #[test]
 fn alloc_id_monotonic() {
     let (_d, ws) = tmp_ws();
-    assert_eq!(alloc_id(&ws), "G1");
+    assert_eq!(alloc_id(&ws).unwrap(), "G1");
     std::fs::create_dir_all(goals_dir(&ws)).unwrap();
     write_goal_md(&ws, "G1", "a").unwrap();
     append_eval(
@@ -134,7 +134,7 @@ fn alloc_id_monotonic() {
     )
     .unwrap();
     // 扫 G1.goal.md 与 G3.evals.jsonl → max+1
-    assert_eq!(alloc_id(&ws), "G4");
+    assert_eq!(alloc_id(&ws).unwrap(), "G4");
 }
 
 /// 回归锁：alloc_id 必须并入注册表条目取 max——手删文件/部分恢复造成的
@@ -145,16 +145,41 @@ fn alloc_id_considers_registry_not_just_files() {
     let (_d, ws) = tmp_ws();
     // 错位态：注册表有 G7，goals/ 目录文件全被手删 → 不得回退分配 G1
     save_registry(&ws, &[mk_entry("G7", GoalStatus::Active)]).unwrap();
-    assert_eq!(alloc_id(&ws), "G8");
+    assert_eq!(alloc_id(&ws).unwrap(), "G8");
     // 混合态：文件 G2 + 注册表 G7 → 两者都算
     std::fs::create_dir_all(goals_dir(&ws)).unwrap();
     write_goal_md(&ws, "G2", "a").unwrap();
-    assert_eq!(alloc_id(&ws), "G8");
-    // 损坏注册表 = 读不出 → 不 panic，退回纯文件扫描语义
+    assert_eq!(alloc_id(&ws).unwrap(), "G8");
+    // BUG-20261205-051：损坏注册表不再静默退回纯文件扫描（跳过注册表 =
+    // 重开本测试前两段要防的撞 id 面——注册表修复后条目回来即撞号），
+    // 改为诚实 Err 透传。
     std::fs::create_dir_all(ws.join("config")).unwrap();
     std::fs::write(ws.join("config").join("goals.json"), "{broken").unwrap();
     std::fs::remove_file(goal_md_path(&ws, "G2")).unwrap();
-    assert_eq!(alloc_id(&ws), "G1");
+    assert!(
+        alloc_id(&ws).is_err(),
+        "损坏注册表必须诚实 Err，不得静默跳过分配"
+    );
+}
+
+// BUG-20261205-051 回归锁：id 空间耗尽（注册表条目 G<u64::MAX>）必须诚实
+// Err——旧 `max+1` debug panic / release 回绕 G0（后续创建撞 G0、find-by-id
+// 命中错行）。
+#[test]
+fn alloc_id_overflow_errs() {
+    let (_d, ws) = tmp_ws();
+    save_registry(
+        &ws,
+        &[mk_entry("G18446744073709551615", GoalStatus::Active)],
+    )
+    .unwrap();
+    let err = alloc_id(&ws).unwrap_err();
+    assert!(err.contains("耗尽"), "诚实报错: {err}");
+    // 手放文件名同款触发面。
+    let (_d2, ws2) = tmp_ws();
+    std::fs::create_dir_all(goals_dir(&ws2)).unwrap();
+    std::fs::write(goals_dir(&ws2).join("G18446744073709551615.goal.md"), "x").unwrap();
+    assert!(alloc_id(&ws2).is_err());
 }
 
 #[test]

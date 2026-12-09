@@ -111,6 +111,10 @@ const SYS_SAMPLE_EVERY: u32 = 8;
 const DISK_REFRESH_EVERY: u32 = 40;
 /// probe 到期检查周期（4 × 250ms = 1s 粒度；周期下限 5s 见 rules）。
 const PROBE_CHECK_EVERY: u32 = 4;
+/// 监听存活对账周期（240 × 250ms = 60s；BUG-20261205-014 消失重建根的自愈
+/// 上界。 FsWatcher::reconcile——每周期每根一次 metadata 存在性检查，fs 规则
+/// 通常个位数，开销可忽略；与 proc/sys/probe 计数器同款 tick 分频形态）。
+const WATCH_RECONCILE_EVERY: u32 = 240;
 /// probe 结果 channel 容量（规则数级别，128 充裕）。
 const PROBE_CHANNEL_CAP: usize = 128;
 /// fs content_pattern 首见基线窗（字节）：只读尾部这段做初始匹配，不扫全文件。
@@ -120,6 +124,18 @@ const CONTENT_TAIL_MAX: u64 = 64 * 1024;
 const CONTENT_READ_CAP: u64 = 1024 * 1024;
 /// 全局每小时投递上限（跨规则合计；0=不限）。规则级上限在 deliver.max_per_hour。
 pub const DEFAULT_GLOBAL_HOURLY_CAP: u32 = 60;
+
+/// sys 阈值显示格式化：一位小数、整值去尾（1→"1"，0.5→"0.5"）。
+/// BUG-20261209-028：此前 `{v:.0}` 把 below 缺省 0.5（above≤10 取一半，
+/// BUG-20261121-033）渲染成 "0%"——detail「回落 < 0%」暗示滞回永不回落，
+/// 与引擎真值（manager.rs sample_sys 消费同源 sys_below_or_default）失真。
+fn fmt_pct(v: f64) -> String {
+    let s = format!("{v:.1}");
+    match s.strip_suffix(".0") {
+        Some(t) => t.to_string(),
+        None => s,
+    }
+}
 
 /// sys 采样快照（泵线程内构建；sample_sys 消费）。
 pub struct SysSample {
@@ -533,13 +549,10 @@ impl ManagerState {
                         "sys" => format!(
                             "{} ≥ {}%（回落 < {}%）",
                             r.watch.metric.as_deref().unwrap_or("?"),
-                            r.watch
-                                .above
-                                .map(|v| format!("{v:.0}"))
-                                .unwrap_or_else(|| "?".into()),
+                            r.watch.above.map(fmt_pct).unwrap_or_else(|| "?".into()),
                             r.watch
                                 .sys_below_or_default()
-                                .map(|v| format!("{v:.0}"))
+                                .map(fmt_pct)
                                 .unwrap_or_else(|| "?".into())
                         ),
                         "probe" => format!(
@@ -996,13 +1009,17 @@ impl ManagerState {
                 self.sys_state
                     .insert(id.clone(), SysWatchState { firing: true });
                 self.stats.sys_triggered += 1;
-                let payload = format!("{metric} 使用率 {value:.1}%（触发阈值 ≥ {above:.0}%）");
+                let payload = format!(
+                    "{metric} 使用率 {value:.1}%（触发阈值 ≥ {}%）",
+                    fmt_pct(above)
+                );
                 self.push_pending(&id, &payload, now_ms, 0);
             } else if !now_firing && was {
                 self.sys_state
                     .insert(id.clone(), SysWatchState { firing: false });
                 tracing::debug!(
-                    "[Events] sys rule {id}: {metric} 回落 {value:.1}%（< {below:.0}%），回 normal 可再触发"
+                    "[Events] sys rule {id}: {metric} 回落 {value:.1}%（< {}%），回 normal 可再触发",
+                    fmt_pct(below)
                 );
             } else if !self.sys_state.contains_key(&id) {
                 // 首轮基态落账（未触发也记 normal，滞回从这一刻起算）。
@@ -1266,6 +1283,7 @@ impl EventWatchManager {
             let mut sys_tick: u32 = 0;
             let mut disk_tick: u32 = 0;
             let mut probe_tick: u32 = 0;
+            let mut watch_tick: u32 = 0;
             loop {
                 // 前置 is_cancelled：预取消零工作，确定性退出不与停机竞速。
                 if terminal.is_cancelled() {
@@ -1303,6 +1321,14 @@ impl EventWatchManager {
                 }
                 if st.check_reload(&self.rules_path) {
                     watcher.rearm(&st.watch_roots());
+                }
+                // 监听存活对账（BUG-20261205-014）：挂上后被外部删除+重建的根
+                // 在 armed 差分基准里无痕死亡、rearm 永不重挂——周期对账摘除
+                // 消失根 + 重挂存活缺席根（自愈上界 WATCH_RECONCILE_EVERY）。
+                watch_tick += 1;
+                if watch_tick >= WATCH_RECONCILE_EVERY {
+                    watch_tick = 0;
+                    watcher.reconcile(&st.watch_roots());
                 }
                 proc_tick += 1;
                 if proc_tick >= PROC_SAMPLE_EVERY {

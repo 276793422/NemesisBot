@@ -1126,6 +1126,41 @@ pub fn dispatch_issue_local(
 /// resolve_remote_backend；None 目标在 [`dispatch_issue_core`] 诚实报
 /// 集群未运行）。原 `cluster: None → warn 留 backlog` 臂属于装配语义，
 /// 留在 web 薄壳（零语义，见该壳注释）。
+/// flow 模板 target 一等声明落 issue 行（BUG-20261206-082 面 2）：指派 =
+/// Worker(声明词)；`cluster_tier` = 声明词是集群节点名时另落显式集群档
+/// （节点名是集群概念，声明自身携带档位意志——默认本地档下派发核心档位
+/// 闸恒冲突，钉住的单永远派不出去）。落档让停车进池后的 sweep 分流
+/// （[`dispatch_subissue_auto_core`] 显式指派臂）钉住同一目标，pinned
+/// 语义跨 sweep 保留。best-effort：落档失败不阻塞派发（WARN 留痕；派发
+/// 成功路径 core 自身有同值指派回填，幂等）。
+fn persist_flow_target_pin(
+    store: &Arc<nemesis_board::store::BoardStore>,
+    issue: &nemesis_board::Issue,
+    assignee_id: &str,
+    cluster_tier: bool,
+    actor: &Actor,
+) {
+    if cluster_tier
+        && let Err(e) = store.set_issue_execution(issue.id, Some(ExecutionTier::Cluster), actor)
+    {
+        tracing::warn!(
+            "[Board] flow target 档位落档失败 issue={}（不阻塞派发）：{e}",
+            issue.id
+        );
+    }
+    if let Err(e) = store.assign_issue(
+        issue.id,
+        Some(AssignmentType::Worker),
+        Some(assignee_id.to_string()),
+        actor,
+    ) {
+        tracing::warn!(
+            "[Board] flow target 指派落档失败 issue={}（不阻塞派发）：{e}",
+            issue.id
+        );
+    }
+}
+
 pub fn dispatch_issue_for_flow_core(
     store: &Arc<nemesis_board::store::BoardStore>,
     candidates: &[nemesis_board::PeerCandidate],
@@ -1144,12 +1179,15 @@ pub fn dispatch_issue_for_flow_core(
     // + 本地执行面单点）——本地档照常执行（self 不是集群概念，集群
     // RPC-loopback-to-self 仍以显式节点名/id 达成）；集群档钉本地词 =
     // 档位冲突 Err → 下方 ⛔ 评论臂留痕（语义与手动派发同源）。分支置于
-    // 候选池解析之前。
+    // 候选池解析之前。声明落档（BUG-20261206-082 面 2）：本地词落指派行
+    // （档位不动——默认本地档即语义），停车进池后 sweep 分流经
+    // [`dispatch_subissue_auto_core`] 显式指派臂钉住同一接收者。
     let pinned_local = pinned
         .as_deref()
         .filter(|t| parse_local_receiver(t).is_some())
         .map(str::to_string);
     if let Some(word) = pinned_local {
+        persist_flow_target_pin(store, issue, &word, false, actor);
         return match dispatch_issue_core(store, backend_of(&word), issue.id, &word, actor, None) {
             Ok(_) => {
                 tracing::info!(
@@ -1179,28 +1217,118 @@ pub fn dispatch_issue_for_flow_core(
             }
         };
     }
+    // 节点名钉住落档（BUG-20261206-082 面 2）：显式集群档 + 指派落行——
+    // 不落档则停车进池后 sweep 重派丢钉住（matcher 任意选节点）。
+    if let Some(node) = pinned.as_deref() {
+        persist_flow_target_pin(store, issue, node, true, actor);
+    }
+    // 无钉住目标解析（BUG-20261206-082 面 3）：档位分臂对齐
+    // [`dispatch_subissue_auto_core`]——本地档（默认）= 本地 self 执行
+    // （匹配器/兜底阶梯是集群档专属；自动选型绝不能产出注定被档位闸拒绝
+    // 的集群目标）；集群档照走匹配 > 兜底阶梯（兜底命中带三件套：标签
+    // 授予 + ⚠ 评论，面 4，与 auto_core 兜底臂同源语义）。
     let target = pinned.or_else(|| {
-        pick_target_by_matcher(store, candidates, issue)
-            .or_else(|| pick_fallback_target(board_cfg, store, candidates, issue).map(|(t, _)| t))
+        let tier = store
+            .effective_execution(issue)
+            .map(|(t, _)| t)
+            .unwrap_or(ExecutionTier::Local);
+        if tier == ExecutionTier::Local {
+            return Some("self".to_string());
+        }
+        pick_target_by_matcher(store, candidates, issue).or_else(|| {
+            pick_fallback_target(board_cfg, store, candidates, issue).map(|(fb_target, reason)| {
+                // E（goal）同族：标签授予——把 relaxed 掉的缺失标签授予
+                // 目标节点（board_meta 台账；同类后续任务正常匹配）。
+                let granted_new = store
+                    .grant_tags_to_node(&fb_target, &issue.required_tags)
+                    .unwrap_or_default();
+                let grant_note = if granted_new.is_empty() {
+                    String::new()
+                } else {
+                    format!("；已授予标签 [{}]", granted_new.join(","))
+                };
+                if let Err(ce) = store.add_comment(nemesis_board::models::NewComment {
+                    issue_id: issue.id,
+                    author: nemesis_board::Actor::system("board"),
+                    content: format!(
+                        "⚠ 无人匹配（角色/标签要求）：{reason}，flow 导入按兜底策略派给 {fb_target}（board.dispatch.fallback）{grant_note}"
+                    ),
+                    parent_id: None,
+                    ctype: nemesis_board::CommentType::System,
+                }) {
+                    tracing::warn!(
+                        "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
+                        issue.id
+                    );
+                }
+                fb_target
+            })
+        })
     });
     let Some(target) = target else {
-        let msg =
-            "⏸ flow 导入暂缓派发：无匹配节点（职能/能力/兜底均未命中），等待节点上线由 sweep 承接";
-        tracing::info!("[Board] flow issue #{}: {msg}", issue.number);
-        if let Err(ce) = store.add_comment(nemesis_board::models::NewComment {
-            issue_id: issue.id,
-            author: nemesis_board::Actor::system("board"),
-            content: msg.to_string(),
-            parent_id: None,
-            ctype: nemesis_board::CommentType::System,
-        }) {
+        // 停车评论必须带 PARK_NOTICE_MARK（BUG-20261206-082 面 1）：park
+        // 池准入 = origin planner 或系统评论含该标记——flow 单 origin 是
+        // 模板声明渲染，评论缺标记 = 永不进池，「等待节点上线由 sweep
+        // 承接」是假承诺。去重同 auto_core（末条系统评论已含标记不重落）。
+        let already_noted = store
+            .last_system_comment(issue.id)
+            .ok()
+            .flatten()
+            .map(|c| c.contains(PARK_NOTICE_MARK))
+            .unwrap_or(false);
+        if !already_noted {
+            let msg = "⏸ 自动派发暂缓：flow 导入无匹配节点（职能/能力/兜底均未命中）；节点上线后系统自动重试，也可手动指派节点后派发";
+            tracing::info!("[Board] flow issue #{}: {msg}", issue.number);
+            if let Err(ce) = store.add_comment(nemesis_board::models::NewComment {
+                issue_id: issue.id,
+                author: nemesis_board::Actor::system("board"),
+                content: msg.to_string(),
+                parent_id: None,
+                ctype: nemesis_board::CommentType::System,
+            }) {
+                tracing::warn!(
+                    "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
+                    issue.id
+                );
+            }
+        }
+        return false;
+    };
+    // 容量问询闸（BUG-20261206-082 面 4c，对齐 auto_core B1.4 ④）：目标
+    // 在途满载不派、停车留池——flow 单无 planner origin，评论必须带
+    // PARK_NOTICE_MARK 才能进 park 池被 sweep 承接（与 INFLIGHT_NOTICE_MARK
+    // 信息合并落一条评论）。cap=0（backend 缺席/不限投影）恒放行。
+    let cap = backend_of(&target)
+        .and_then(|b| b.max_inflight(&target))
+        .map(i64::from)
+        .unwrap_or(0);
+    let load = store.count_active_dispatch_by_worker().unwrap_or_default();
+    if inflight_full(&load, &target, cap) {
+        let already_noted = store
+            .last_system_comment(issue.id)
+            .ok()
+            .flatten()
+            .map(|c| c.contains(INFLIGHT_NOTICE_MARK))
+            .unwrap_or(false);
+        if !already_noted
+            && let Err(ce) = store.add_comment(nemesis_board::models::NewComment {
+                issue_id: issue.id,
+                author: nemesis_board::Actor::system("board"),
+                content: format!(
+                    "⏸ {PARK_NOTICE_MARK}：{INFLIGHT_NOTICE_MARK}（{target} 在途 {inflight}/{cap}），节点空闲或新节点上线后自动重试",
+                    inflight = load.get(&target).copied().unwrap_or(0),
+                ),
+                parent_id: None,
+                ctype: nemesis_board::CommentType::System,
+            })
+        {
             tracing::warn!(
                 "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
                 issue.id
             );
         }
         return false;
-    };
+    }
     match dispatch_issue_core(store, backend_of(&target), issue.id, &target, actor, None) {
         Ok(_) => {
             tracing::info!(
@@ -1971,3 +2099,6 @@ mod unattended_tests;
 
 #[cfg(test)]
 mod test_verdict_contract_tests;
+
+#[cfg(test)]
+mod flow_tests;

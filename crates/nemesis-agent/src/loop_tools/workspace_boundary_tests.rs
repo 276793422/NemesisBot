@@ -748,6 +748,30 @@ fn goals_guard_blocks_registry_and_evals_but_allows_agent_goal_and_outside_goals
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn goals_guard_blocks_config_dir_node_bug073() {
+    // BUG-20261206-073：config 目录节点本身同拒（delete_dir config 走
+    // remove_dir_all 连带摧毁注册表）——走真实消费链（canonicalize 归一）
+    // 验证，restrict=false 也不豁免（注册表保护不随边界开关松动）。
+    let root = temp_dir("xg3_main");
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    let err = validate_workspace_path(
+        &ps(&root.join("config")),
+        &boundary_with_goals_guard(&root, false, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap_err();
+    assert!(err.contains("不可整体删除"), "{err}");
+    // 读族放行（保护面仅写删族，口径与 goals/ 一致）
+    validate_workspace_path(
+        &ps(&root.join("config")),
+        &boundary_with_goals_guard(&root, false, true),
+        FenceOpFamily::Read,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // ---------------------------------------------------------------------------
 // protect_log_tree（审计面日志树保护）矩阵
 // ---------------------------------------------------------------------------

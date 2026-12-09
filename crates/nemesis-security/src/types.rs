@@ -690,6 +690,14 @@ pub fn tool_to_operation(tool_name: &str) -> Option<OperationType> {
         | "tools_schema_get" => {
             Some(OperationType::Internal)
         }
+        // Forge 自学习单工具（BUG-20261209-014 补表）：create/update 写
+        // 工件（FileWrite 分支）、build_mcp build/install/uninstall 起
+        // 构建工具链 + 装卸 MCP server（ProcessExec 分支）——按最危险
+        // 分支挂档（mail 同款「宁过勿漏」惯例）→ ProcessExec。此前无
+        // 静态表条目无 override → None 落管线 fail-closed（CRITICAL 同档
+        // 但 plan 模式 declared_write 臂放行——stale-cache 调用绕过
+        // Plan 闸，本条补齐后两处同源）。
+        "forge" => Some(OperationType::ProcessExec),
         // 紫微系统：ziwei_bridge 元工具（配置期操作者，每步审批卡）——
         // Ziwei=CRITICAL 让 guardian/approval 全链照跑。动态子工具
         // （profile.tools[] 固化面）在注册期经 declare_tool_operation

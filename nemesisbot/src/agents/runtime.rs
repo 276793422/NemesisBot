@@ -554,10 +554,37 @@ impl AgentRuntimeSupervisor {
 
         let slot = self.get_or_spawn(agent_id, exec_root, &settings).await?;
         let mut guard = slot.lock().await;
+        self.call_locked_slot(
+            &mut guard,
+            agent_id,
+            exec_root,
+            tool,
+            &call_id,
+            &request_line,
+            settings.call_timeout_secs,
+        )
+        .await
+    }
 
+    /// 槽锁在手后的完整调用序列（execute 主体拆出——测试可绕过
+    /// get_or_spawn 以手工构造的槽直接驱动，确定性注入锁序交错）。
+    async fn call_locked_slot(
+        &self,
+        guard: &mut AgentSlot,
+        agent_id: &str,
+        exec_root: &std::path::Path,
+        tool: &str,
+        call_id: &str,
+        request_line: &str,
+        call_timeout_secs: u64,
+    ) -> Result<String, SupervisorError> {
         // 上一次调用留下的死进程 → 先重建再用（journal replay 使任何未决
         // 重发安全；此处无本调用方的在途副作用）。
-        if !guard.session().is_alive() {
+        // BUG-20261206-101：session=None 同走此臂——get_or_spawn 交出槽 Arc
+        // 与拿到槽锁之间，sleep_agent / remove_and_shutdown（agents.sleep /
+        // watchdog idle / evict）可先出 map、拿锁完成 shutdown（session
+        // .take()）再放锁；旧 `.expect` 在该交错下 panic 炸调用任务。
+        if guard.session.as_mut().is_none_or(|s| !s.is_alive()) {
             tracing::info!(agent_id, "persistent executor dead before call; rebuilding");
             *guard = self
                 .spawn_session(agent_id, exec_root)
@@ -579,14 +606,14 @@ impl AgentRuntimeSupervisor {
                 .map_err(|e| SupervisorError::Unavailable(format!("rebuild for strict: {e}")))?;
         }
 
-        let timeout = Duration::from_secs(if settings.call_timeout_secs == 0 {
+        let timeout = Duration::from_secs(if call_timeout_secs == 0 {
             FALLBACK_CALL_TIMEOUT_SECS
         } else {
-            settings.call_timeout_secs
+            call_timeout_secs
         });
         match guard
             .session()
-            .call_raw(&request_line, Some(&call_id), timeout)
+            .call_raw(request_line, Some(call_id), timeout)
             .await
         {
             Ok(resp) => {
@@ -615,7 +642,7 @@ impl AgentRuntimeSupervisor {
                 })?;
                 match guard
                     .session()
-                    .call_raw(&request_line, Some(&call_id), timeout)
+                    .call_raw(request_line, Some(call_id), timeout)
                     .await
                 {
                     Ok(resp) => {
@@ -624,13 +651,13 @@ impl AgentRuntimeSupervisor {
                     }
                     // 重建后的新会话同样可能撞超时（重发的就是那个慢工具）
                     // ——同样判死，不带毒进槽。
-                    Err(e) => Err(guard.fail_poisoned(agent_id, tool, &call_id, e).await),
+                    Err(e) => Err(guard.fail_poisoned(agent_id, tool, call_id, e).await),
                 }
             }
             // 活着但没回话（Timeout）/ 线损坏（Io/Protocol）：报错不重试
             // （重试 = 副作用重复），且判死会话（fail_poisoned——迟到响应
             // 会错位整条流，会话不可复用）由下次调用的死进程重建接手。
-            Err(e) => Err(guard.fail_poisoned(agent_id, tool, &call_id, e).await),
+            Err(e) => Err(guard.fail_poisoned(agent_id, tool, call_id, e).await),
         }
     }
 

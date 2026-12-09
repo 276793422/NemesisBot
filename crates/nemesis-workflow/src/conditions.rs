@@ -1,8 +1,19 @@
 //! Condition evaluation engine for workflow expressions.
 //!
-//! Supports comparison operators (==, !=, >, <, >=, <=), string operators
-//! (contains, starts_with, ends_with, matches), and logical operators
-//! (and, or, not). Mirrors the Go `conditions.go`.
+//! ⚠️ DEPRECATED / 非运行期求值器（R4116 决策 D5.b 用户拍板）：
+//!
+//! 本模块**不参与运行期**条件判定——workflow 的三个条件面（条件边
+//! scheduler.rs / condition 节点 control.rs / loop 条件 loop_sub.rs）
+//! 全部走 `eval_condition_with_falsifiability` 单一真相源，lint.rs 也不
+//! 引用本模块；`conditions::evaluate` 全仓零生产消费。保留仅为 Go
+//! `conditions.go` 镜像与语法参考。两套求值器**语义已劈叉**：本模块
+//! 支持 and/or 组合 + contains/starts_with 词算子 + 括号嵌套，运行期
+//! 求值器不支持（能力表承诺 AND 走多条入边）——**勿把本模块的语法面
+//! 当作运行期条件表达式的能力承诺**，新代码禁止引用本模块。
+//!
+//! 历史能力注记（仅本模块内有效）：支持比较运算符（==, !=, >, <, >=,
+//! <=）、字符串算子（contains, starts_with, ends_with, matches）、逻辑
+//! 算子（and, or, not）。镜像 Go `conditions.go`。
 
 use std::collections::HashMap;
 
@@ -19,12 +30,20 @@ const MAX_EXPR_DEPTH: usize = 128;
 
 /// Evaluate a condition expression against a set of variables.
 ///
+/// ⚠️ DEPRECATED（R4116 决策 D5.b）：非运行期求值器，全仓零生产消费——
+/// 运行期三条件面走 `eval_condition_with_falsifiability`，勿引用本函数；
+/// 语法面与运行期求值器已劈叉（见模块头注记）。
+///
 /// Supported operators:
 /// - Comparison: ==, !=, >, <, >=, <=
 /// - String: contains, starts_with, ends_with, matches
 /// - Logical: and, or, not
 ///
 /// Variables in expressions are resolved via {{variable}} syntax.
+#[deprecated(
+    since = "0.1.0",
+    note = "non-runtime evaluator; workflow conditions use eval_condition_with_falsifiability (see module docs)"
+)]
 pub fn evaluate(expr: &str, vars: &HashMap<String, String>) -> Result<bool, String> {
     let expr = expr.trim();
     if expr.is_empty() {

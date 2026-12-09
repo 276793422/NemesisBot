@@ -179,6 +179,10 @@ mod workspace_boundary_tests;
 // + resolve_cwd 闸矩阵 + registry 分发行为化继承。
 #[cfg(test)]
 mod exec_editor_gate_tests;
+// exec 族三工具 cwd 围栏/锚定基准分裂回归（BUG-20261205-060）：相对
+// cwd 实际落 workspace 内（marker/proof 效果面断言）+ 界外恒拒绝。
+#[cfg(test)]
+mod exec_cwd_base_tests;
 // ReadFileTool 读侧内存闸（20MB 帽）——超帽拒绝（含 offset/limit 分段）
 // / 帽内行为不变 / 分段切片回归。
 #[cfg(test)]

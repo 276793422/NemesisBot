@@ -1,7 +1,10 @@
 //! axum 路由 handler（吊销 + 签发 + 用户管理）。
 
 use crate::state::{AppState, now_secs};
-use crate::store::{AuditRecord, IssuerRecord, SignatureRecord, UserRecord, dim_str, status_str};
+use crate::store::{
+    AuditRecord, IssuerRecord, SignatureRecord, UserRecord, dim_str, normalize_hex_value,
+    status_str,
+};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Multipart, State};
@@ -70,6 +73,13 @@ pub async fn verify(
     Ok(Json(signed))
 }
 
+/// 请求侧 hex 指纹归一（与 store 写侧 normalize_hex_value 同源）：请求值
+/// 归一小写后再比对，兼容旧数据大写行 / 混合大小写请求；publisher 自由
+/// 文本原样。
+fn norm_req(dim: RevDim, v: Option<&str>) -> Option<String> {
+    v.map(|s| normalize_hex_value(dim, s.to_string()))
+}
+
 fn compute_status(
     crl: &Crl,
     tkl: &TrustedKeyList,
@@ -77,12 +87,12 @@ fn compute_status(
     now: u64,
 ) -> (String, Option<u64>, Option<String>) {
     if !tkl.keys.is_empty() {
-        let kf = match &req.key_fp {
+        let kf = match norm_req(RevDim::KeyFp, req.key_fp.as_deref()) {
             Some(k) => k,
             None => return ("untrusted".into(), None, None),
         };
         let active = tkl.keys.iter().any(|k| {
-            &k.key_fp == kf
+            normalize_hex_value(RevDim::KeyFp, k.key_fp.clone()) == kf
                 && k.status == KeyStatus::Active
                 && k.not_after.map(|t| now <= t).unwrap_or(true)
         });
@@ -90,24 +100,19 @@ fn compute_status(
             return ("untrusted".into(), None, None);
         }
     }
-    let hit = req
-        .key_fp
-        .as_deref()
-        .and_then(|v| crl_match(crl, RevDim::KeyFp, v))
+    let hit = norm_req(RevDim::KeyFp, req.key_fp.as_deref())
+        .and_then(|v| crl_match(crl, RevDim::KeyFp, &v))
         .or_else(|| {
-            req.sig_hash
-                .as_deref()
-                .and_then(|v| crl_match(crl, RevDim::SigHash, v))
+            norm_req(RevDim::SigHash, req.sig_hash.as_deref())
+                .and_then(|v| crl_match(crl, RevDim::SigHash, &v))
         })
         .or_else(|| {
-            req.content_hash
-                .as_deref()
-                .and_then(|v| crl_match(crl, RevDim::FileHash, v))
+            norm_req(RevDim::FileHash, req.content_hash.as_deref())
+                .and_then(|v| crl_match(crl, RevDim::FileHash, &v))
         })
         .or_else(|| {
-            req.publisher
-                .as_deref()
-                .and_then(|v| crl_match(crl, RevDim::Publisher, v))
+            norm_req(RevDim::Publisher, req.publisher.as_deref())
+                .and_then(|v| crl_match(crl, RevDim::Publisher, &v))
         });
     if let Some(e) = hit {
         return ("revoked".into(), Some(e.revoked_at), Some(e.reason.clone()));
@@ -152,24 +157,19 @@ pub async fn crl_query(
     Json(req): Json<nemesis_verify::revocation::OcspReq>,
 ) -> Result<Json<SignedResponse<nemesis_verify::revocation::OcspResp>>, (StatusCode, String)> {
     let crl = state.store.list_crl().map_err(internal)?;
-    let hit = req
-        .key_fp
-        .as_deref()
-        .and_then(|v| crl_match(&crl, RevDim::KeyFp, v))
+    let hit = norm_req(RevDim::KeyFp, req.key_fp.as_deref())
+        .and_then(|v| crl_match(&crl, RevDim::KeyFp, &v))
         .or_else(|| {
-            req.sig_hash
-                .as_deref()
-                .and_then(|v| crl_match(&crl, RevDim::SigHash, v))
+            norm_req(RevDim::SigHash, req.sig_hash.as_deref())
+                .and_then(|v| crl_match(&crl, RevDim::SigHash, &v))
         })
         .or_else(|| {
-            req.content_hash
-                .as_deref()
-                .and_then(|v| crl_match(&crl, RevDim::FileHash, v))
+            norm_req(RevDim::FileHash, req.content_hash.as_deref())
+                .and_then(|v| crl_match(&crl, RevDim::FileHash, &v))
         })
         .or_else(|| {
-            req.publisher
-                .as_deref()
-                .and_then(|v| crl_match(&crl, RevDim::Publisher, v))
+            norm_req(RevDim::Publisher, req.publisher.as_deref())
+                .and_then(|v| crl_match(&crl, RevDim::Publisher, &v))
         });
     let resp = match hit {
         Some(e) => nemesis_verify::revocation::OcspResp {

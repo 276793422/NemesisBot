@@ -503,32 +503,33 @@ fn cmd_rules_add(
     action: Option<&str>,
 ) -> Result<()> {
     if !VALID_RULE_TYPES.contains(&rule_type) {
-        println!(
-            "Error: Invalid rule type '{}'. Valid types: {:?}",
-            rule_type, VALID_RULE_TYPES
+        // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+        anyhow::bail!(
+            "Invalid rule type '{}'. Valid types: {:?}",
+            rule_type,
+            VALID_RULE_TYPES
         );
-        return Ok(());
     }
 
     // Validate operation for this type
     let valid_ops = valid_operations_for_type(rule_type);
     if !valid_ops.contains(&operation) {
-        println!(
-            "Error: Invalid {} operation '{}'. Valid: {}",
+        // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+        anyhow::bail!(
+            "Invalid {} operation '{}'. Valid: {}",
             rule_type,
             operation,
             valid_ops.join(", ")
         );
-        return Ok(());
     }
 
     let action_val = action.unwrap_or("deny");
     if action_val != "allow" && action_val != "deny" && action_val != "ask" {
-        println!(
-            "Error: Invalid action '{}'. Must be 'allow', 'deny', or 'ask'.",
+        // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+        anyhow::bail!(
+            "Invalid action '{}'. Must be 'allow', 'deny', or 'ask'.",
             action_val
         );
-        return Ok(());
     }
 
     let Some(section) = section_name_for_type(rule_type) else {
@@ -548,11 +549,13 @@ fn cmd_rules_add(
             // 复核：此前无条件打印成功——`op_rules_mut` 返回
             // None（分节/操作层是 null 或类型不符）时规则根本没写进去，
             // 「以为加白实际没加」的假姿态复发。诚实报错退出。
-            println!(
-                "Error: failed to add rule: section '{}.{}' exists but is not a rules array (malformed config?). Fix or remove the '{}' section manually.",
-                section, operation, section
+            // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+            anyhow::bail!(
+                "failed to add rule: section '{}.{}' exists but is not a rules array (malformed config?). Fix or remove the '{}' section manually.",
+                section,
+                operation,
+                section
             );
-            return Ok(());
         }
     }
 
@@ -634,13 +637,13 @@ fn cmd_rules_test(
     }
     let valid_ops = valid_operations_for_type(rule_type);
     if !valid_ops.contains(&operation) {
-        println!(
-            "Error: Invalid {} operation '{}'. Valid: {}",
+        // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+        anyhow::bail!(
+            "Invalid {} operation '{}'. Valid: {}",
             rule_type,
             operation,
             valid_ops.join(", ")
         );
-        return Ok(());
     }
 
     let Some(section) = section_name_for_type(rule_type) else {
@@ -1420,12 +1423,9 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
             if cfg_path.exists() {
                 let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
                 let cfg: serde_json::Value = serde_json::from_str(&data)?;
-                let restrict = cfg
-                    .get("agents")
-                    .and_then(|a| a.get("defaults"))
-                    .and_then(|d| d.get("restrict_to_workspace"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                // BUG-20261206-079：显示走围栏档位联动 resolver（与运行时/
+                // Web 总览页同源——此前缺席恒显 true，off 档显示错位）。
+                let restrict = nemesis_config::resolve_restrict_to_workspace_raw(Some(&cfg));
                 println!("  Workspace restricted: {}", restrict);
             }
 
@@ -1750,7 +1750,8 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
                     }
                 }
                 Err(e) => {
-                    println!("  Error: Invalid JSON args: {}", e);
+                    // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+                    anyhow::bail!("Invalid JSON args: {}", e);
                 }
             }
         }

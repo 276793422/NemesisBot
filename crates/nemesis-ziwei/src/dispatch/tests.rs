@@ -395,3 +395,44 @@ fn test_parse_poll_events_resp_out_of_domain_values() {
     assert_eq!(events.len(), 1);
     assert_eq!((events[0].id, events[0].seq, events[0].tid), (1, 2, 3));
 }
+
+#[test]
+fn unix_to_json_rejects_u64_above_i64_max_as_null() {
+    // BUG-20261209-006：u64::MAX / i64::MAX+1 哨兵值不得回绕为 1969 年时间戳。
+    let ds = DataStructure {
+        name: "Ts".into(),
+        size: 16,
+        fields: vec![
+            nemesis_ziwei_profile::FieldDef {
+                offset: 0,
+                name: "max_sec".into(),
+                type_: FieldType {
+                    base: FieldBase::U64,
+                    array_len: None,
+                },
+                decode: Some(FieldDecode::UnixSec),
+            },
+            nemesis_ziwei_profile::FieldDef {
+                offset: 8,
+                name: "hi_sec".into(),
+                type_: FieldType {
+                    base: FieldBase::U64,
+                    array_len: None,
+                },
+                decode: Some(FieldDecode::UnixSec),
+            },
+        ],
+    };
+    let mut data = Vec::with_capacity(16);
+    data.extend_from_slice(&u64::MAX.to_le_bytes());
+    data.extend_from_slice(&((i64::MAX as u64) + 1).to_le_bytes());
+    let obj = decode_struct(&data, &ds).unwrap();
+    assert!(obj["max_sec"].is_null(), "u64::MAX 应解码为 null: {obj}");
+    assert!(obj["hi_sec"].is_null(), "i64::MAX+1 应解码为 null: {obj}");
+
+    // 合法时间戳不受影响
+    assert_eq!(
+        unix_to_json(0, false),
+        serde_json::json!("1970-01-01T00:00:00+00:00")
+    );
+}

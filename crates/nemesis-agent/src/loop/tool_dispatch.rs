@@ -1068,9 +1068,17 @@ impl AgentLoop {
         // rename op 是跨文件改内容——同受 Plan 拦截（其余 lsp op 只读）。
         // （WASM 插件框架）：声明驱动第三析取——动态注册工具
         // （`plugin.*` / MCP 等）不在 PLAN_MODE_WRITE_TOOLS 白名单里，按
-        // 操作声明表裁决：声明为写/删/进程/注册表类操作即拦（对既有
-        // 白名单 / lsp 两臂纯增量；read/network 声明与未声明工具不受影响；
-        // 白名单工具排除在此外——它们的 plans/ 放行例外由第一臂承载）。
+        // 操作档裁决（BUG-20261209-014 反转：枚举写档多处漏臂——
+        // HardwareI2C/HardwareSPI/Ziwei/SystemInstall 均不在枚举集，活工具
+        // i2c/spi（hardware enabled）/ziwei_bridge/selfupdate_apply 的
+        // plan 模式 stale-cache 调用静默过闸）。现取「放行读面白名单」：
+        // 凡非「读类/网络请求/纯编排」即拦——写/删/进程/注册表/硬件/系统/
+        // 紫微全覆盖，OperationType 新增 variant 默认进拦截面（fail-closed），
+        // 不再依赖新增档同步改本表；NetworkDownload 维持拦截（BUG-20261204-002：
+        // 下载/装技能效果面是落盘写）。None（无声明无静态表）维持放行——
+        // 幻觉名走 dispatch 的 unknown-tool 回灌；真实具名工具一律落静态表
+        // （forge 同批补表 ProcessExec）或注册期声明。白名单工具排除在
+        // 外——它们的 plans/ 放行例外由第一臂承载。
         #[cfg(feature = "security")]
         let declared_write = !Self::PLAN_MODE_WRITE_TOOLS.contains(&tool_call.name.as_str())
             // todowrite 被静态表归 FileWrite，但其目标是工具
@@ -1090,22 +1098,21 @@ impl AgentLoop {
             // （BUG-20261129-001：WASM 框架第三臂经静态表把 spawn 本体
             // 100% 拒，供给↔分发契约失配——R13 修 cron/todowrite 时漏网。）
             && tool_call.name != "spawn"
-            && (matches!(
-                nemesis_security::types::tool_to_operation(&tool_call.name),
+            && (match nemesis_security::types::tool_to_operation(&tool_call.name) {
+                // 放行读面：文件/目录/注册表读、网络请求（plan 契约内
+                // 允许联网调研）、纯会话编排面（与供给表口径一致）。
                 Some(
-                    nemesis_security::types::OperationType::FileWrite
-                        | nemesis_security::types::OperationType::FileDelete
-                        | nemesis_security::types::OperationType::DirCreate
-                        | nemesis_security::types::OperationType::DirDelete
-                        | nemesis_security::types::OperationType::ProcessExec
-                        | nemesis_security::types::OperationType::ProcessSpawn
-                        | nemesis_security::types::OperationType::RegistryWrite
-                        // BUG-20261204-002：下载/装技能的效果面是落盘写，
-                        // 网络类静态档不掩落盘效果（plan 模式两者不供给，
-                        // 拦的只是 stale-cache 路径）。
-                        | nemesis_security::types::OperationType::NetworkDownload
-                ),
-            )
+                    nemesis_security::types::OperationType::FileRead
+                        | nemesis_security::types::OperationType::DirRead
+                        | nemesis_security::types::OperationType::RegistryRead
+                        | nemesis_security::types::OperationType::NetworkRequest
+                        | nemesis_security::types::OperationType::Internal,
+                ) => false,
+                // 其余全部操作档（写/删/进程/注册表写/硬件/系统/紫微/
+                // 下载）= 写类，拦。
+                Some(_) => true,
+                None => false,
+            }
             // connector 投影臂（行动代理）：op_override 的 op_type slug
             // 落写类即拦——投影是管线裁决依据，Plan 闸必须同源消费（否则
             // connector_invoke 的写类 op 在 Plan 模式漏过管线前的免费闸）。

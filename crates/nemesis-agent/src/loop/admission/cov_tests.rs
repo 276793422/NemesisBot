@@ -31,14 +31,26 @@ fn approval_reply_table() {
         None,
         "前缀必须完整词"
     );
-    // id 形态校验：空 / 超长 / 非字母数字。
+    // id 形态校验：空 / 含空白拒绝；语法权威 = nemesis_types::utils::
+    // parse_approval_reply（非空 + 无空白，无字符集/长度假设）。
     assert_eq!(parse_approval_reply("/approve    "), None);
+    assert_eq!(parse_approval_reply("/approve x y"), None, "id 含空白");
+    // BUG-20261205-005 回归锚：生产短编号形态（request_id 前 8+ 字符，
+    // 前缀带连字符）必须被闸吞掉——旧副本的「纯字母数字 ≤64」假设会把
+    // 这些回执漏进 agent 对话轮（watcher 侧却照常裁决）。
     assert_eq!(
-        parse_approval_reply(&format!("/approve {}", "a".repeat(65))),
-        None
+        parse_approval_reply("/approve limit-5f"),
+        Some("✓ 已收到审批回复（同意 limit-5f），结果另行通知。".to_string()),
+        "limit- 前缀形态短编号（带连字符）"
     );
-    assert_eq!(parse_approval_reply("/approve abc;drop"), None);
-    assert_eq!(parse_approval_reply("/approve 有中文"), None);
+    assert!(
+        parse_approval_reply(&format!("/approve {}", "a".repeat(65))).is_some(),
+        "无长度上限假设（watcher 侧负责无效 id 诚实提示）"
+    );
+    assert!(
+        parse_approval_reply("/approve abc;drop").is_some(),
+        "无字符集假设（同上）"
+    );
 }
 
 /// 闸门 Immediate 短路：审批回执不进 LLM（MockLlmProvider 恒不消耗）。
