@@ -1517,6 +1517,10 @@ fn test_exec_config_default() {
     // serde 缺键 round-trip：不带该键的 JSON 反序列化不炸且落缺省。
     let parsed: ExecConfig = serde_json::from_str("{}").expect("missing key must default");
     assert_eq!(parsed.effective_max_timeout_secs(), 600);
+    // 2026-12-09 总开关默认开：程序化 Default 与 serde 缺席键默认同源
+    // （手写 impl——derive bool 会落 false，与反序列化语义分裂）。
+    assert!(cfg.deny_enabled);
+    assert!(parsed.deny_enabled);
 }
 
 #[test]
@@ -4539,6 +4543,43 @@ fn test_exec_config_deny_gate_keys_roundtrip() {
         "deny_extra round-trip 保留: {exec_after}"
     );
     assert_eq!(exec_after["deny_extra"][0], r"forbidden_binary\.exe");
+}
+
+#[test]
+fn test_exec_config_deny_enabled_roundtrip_and_default() {
+    // 总开关（2026-12-09）：显式 false round-trip 保留；缺席 = true（serde
+    // default）= 旧行为字节不变；程序化 Default 与 serde 缺席默认同源
+    // （true——手写 Default 防 derive bool 落 false 的语义分裂）。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let raw = serde_json::json!({
+        "tools": { "exec": { "deny_enabled": false } }
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let mut cfg = crate::load_config(&path).unwrap();
+    assert!(!cfg.tools.exec.deny_enabled, "显式 false 采信");
+
+    crate::save_config(&path, &mut cfg).unwrap();
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        after["tools"]["exec"]["deny_enabled"], false,
+        "false round-trip 保留（typed 保存不得静默翻回 true）"
+    );
+
+    let raw2 = serde_json::json!({ "tools": {} });
+    let path2 = dir.path().join("config2.json");
+    std::fs::write(&path2, serde_json::to_string_pretty(&raw2).unwrap()).unwrap();
+    let cfg2 = crate::load_config(&path2).unwrap();
+    assert!(
+        cfg2.tools.exec.deny_enabled,
+        "缺席键 = true（默认开，旧行为字节不变）"
+    );
+    assert!(
+        ExecConfig::default().deny_enabled,
+        "程序化 Default 与 serde 缺席默认同源（手写 impl）"
+    );
 }
 
 #[test]

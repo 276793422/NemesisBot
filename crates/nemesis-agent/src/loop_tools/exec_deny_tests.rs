@@ -388,6 +388,70 @@ fn effective_deny_flag_off_ignores_custom() {
     );
 }
 
+/// 总开关（2026-12-09）：`deny_enabled=false` = 内置整表不参与生效表。
+/// 全放行唯一 config 出口（取代「防护永不被 config 关闭」旧裁决）；
+/// 默认 true = 现行为字节不变（`exec_cfg` helper 走 `..Default::default()`
+/// ——手写 Default 落 true，上面全部既有用例即是默认开的回归锁）。
+#[test]
+fn effective_deny_master_switch_off_clears_builtin_table() {
+    let mut cfg = exec_cfg(false, vec![], vec![], vec![]);
+    cfg.deny_enabled = false;
+    let entries = build_effective_deny(&cfg);
+    assert!(
+        entries.is_empty(),
+        "总开关关 + 无追加 = 生效表空: {:?}",
+        entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+    );
+    assert!(
+        deny_hit_in(&entries, "sudo rm -rf /").is_none(),
+        "内置防线全撤（总开关语义核心）"
+    );
+    assert!(
+        deny_hit_in(&entries, "ssh root@10.0.0.8").is_none(),
+        "deny_disabled 不需要——整表已不参与"
+    );
+}
+
+/// 总开关关同样压制 custom 替换表（2026-11-20 高级出口不能借道绕过总闸
+/// ——`enable_deny_patterns`+custom 的优先级低于 `deny_enabled`）。
+#[test]
+fn effective_deny_master_switch_off_suppresses_custom_replacement() {
+    let mut cfg = exec_cfg(true, vec!["legacy_block\\.exe".into()], vec![], vec![]);
+    cfg.deny_enabled = false;
+    let entries = build_effective_deny(&cfg);
+    assert!(
+        entries.iter().all(|e| !e.name.starts_with("custom")),
+        "替换表同样被总开关关闭"
+    );
+    assert!(deny_hit_in(&entries, "run legacy_block.exe").is_none());
+    assert!(
+        entries.is_empty(),
+        "custom 被压 + 无 extra = 空生效表（不得回落内置）"
+    );
+}
+
+/// 总开关关**不**作废 `deny_extra`：用户显式追加的规则仍生效——关总闸
+/// ≠ 作废用户意志（deny_extra 不受 deny_enabled 管辖）。
+#[test]
+fn effective_deny_master_switch_off_keeps_extras() {
+    let mut cfg = exec_cfg(
+        false,
+        vec![],
+        vec!["sudo".into()],
+        vec!["forbidden_binary\\.exe".into()],
+    );
+    cfg.deny_enabled = false;
+    let entries = build_effective_deny(&cfg);
+    assert_eq!(entries.len(), 1, "只有追加规则在生效表");
+    let hit =
+        deny_hit_in(&entries, "./forbidden_binary.exe --run").expect("追加规则不受总开关管辖");
+    assert_eq!(hit.name, "extra:0");
+    assert!(
+        deny_hit_in(&entries, "sudo ls").is_none(),
+        "内置条目已随总开关撤出"
+    );
+}
+
 // ============================================================================
 // 审计钩子（DenyAuditHook，2026-11-20 留痕同批修）
 // ============================================================================

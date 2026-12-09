@@ -450,8 +450,15 @@ impl ModuleHandler for SecurityHandler {
                         })
                         .unwrap_or_default()
                 };
+                // 总开关（2026-12-09）：缺省 true——旧前端载荷（无此键）
+                // 与既有测试零迁移，不会把开关意外扳到关。
+                let deny_enabled = data
+                    .get("deny_enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 Ok(Some(self.exec_deny_set(
                     require_home(ctx)?,
+                    deny_enabled,
                     parse_list("disabled"),
                     parse_list("extra"),
                 )?))
@@ -2428,7 +2435,8 @@ impl SecurityHandler {
     /// ⑬ 危险闸快照（总览页行状态）：工具执行词表生效面——内置词表
     /// 条数 + 被关条数（`deny_disabled` ∩ 内置名，按唯一名计数——手编
     /// config 重复名不去重会把 disabled 顶过 total 显示负数；未知名不
-    /// 计入）+ 追加规则数；`custom_deny_patterns` 整表替换态 = flag 开 +
+    /// 计入）+ 追加规则数 + 总开关 `deny_enabled`（2026-12-09，缺席按
+    /// true）；`custom_deny_patterns` 整表替换态 = flag 开 +
     /// 词表非空（镜像 `build_effective_deny` 与 `exec_deny_list` 的
     /// `custom_replacement_active` 语义——替换不激活时内置条目开关仍参
     /// 与生效表）。home 缺席/主 config 读不了 = `available:false`（诚实
@@ -2474,12 +2482,19 @@ impl SecurityHandler {
             .and_then(|v| v.as_array())
             .map(|a| a.len())
             .unwrap_or(0);
+        // 总开关（2026-12-09）：raw 键缺席按 true（serde default），与
+        // 消费侧 build_effective_deny 同源。
+        let deny_enabled = exec
+            .and_then(|e| e.get("deny_enabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         serde_json::json!({
             "available": true,
             "total": total,
             "disabled": disabled,
             "extra": extra,
             "custom_replacement": custom_replacement,
+            "deny_enabled": deny_enabled,
         })
     }
 
@@ -2631,6 +2646,7 @@ impl SecurityHandler {
             .collect();
         Ok(serde_json::json!({
             "entries": entries,
+            "deny_enabled": exec.deny_enabled,
             "extra": exec.deny_extra,
             "custom_replacement": exec.custom_deny_patterns,
             "custom_replacement_active": exec.enable_deny_patterns
@@ -2639,7 +2655,9 @@ impl SecurityHandler {
     }
 
     /// 危险闸保存：两键**全量提交**（disabled + extra 整体覆写——前端持
-    /// 全量状态，增量语义在消费侧）。写侧清洗：未知 name 过滤（消费侧本
+    /// 全量状态，增量语义在消费侧）+ 总开关 `deny_enabled`（2026-12-09，
+    /// false = 内置整表与 custom 替换表关闭、`deny_extra` 不受管辖仍
+    /// 生效）。写侧清洗：未知 name 过滤（消费侧本
     /// 就容忍，这里防脏数据积累；去重防重复条目）、extra 上限 50、空串/
     /// 坏正则 fail loud（用户当场改，不等下次 exec 才静默丢弃）。事务落盘
     /// （config_write_lock 罩全程）；exec 工具每次执行前 mtime 热读
@@ -2651,6 +2669,7 @@ impl SecurityHandler {
     fn exec_deny_set(
         &self,
         home: &str,
+        deny_enabled: bool,
         disabled: Vec<String>,
         extra: Vec<String>,
     ) -> Result<serde_json::Value, String> {
@@ -2682,6 +2701,7 @@ impl SecurityHandler {
             }
         }
         super::config::update_config(home, |cfg| {
+            cfg.tools.exec.deny_enabled = deny_enabled;
             cfg.tools.exec.deny_disabled = disabled_clean;
             cfg.tools.exec.deny_extra = extra_clean;
             Ok(())

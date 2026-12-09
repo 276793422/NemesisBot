@@ -81,7 +81,7 @@ describe('HardGatesView 工具执行词表', () => {
     const saveCalls = requestMock.mock.calls.filter((c) => c[1] === 'exec_deny_set')
     expect(saveCalls).toHaveLength(1)
     expect(saveCalls[0][0]).toBe('security')
-    expect(saveCalls[0][2]).toEqual({ disabled: ['rm_recursive_force'], extra: ['forbidden\\.exe'] })
+    expect(saveCalls[0][2]).toEqual({ deny_enabled: true, disabled: ['rm_recursive_force'], extra: ['forbidden\\.exe'] })
     expect(useToast().toasts.some((t) => t.type === 'success')).toBe(true)
     // 保存后快照同步 → dirty 消失、保存钮回到禁用
     expect(w.find('[data-test="dirty-badge"]').exists()).toBe(false)
@@ -138,6 +138,74 @@ describe('HardGatesView 工具执行词表', () => {
     })
     const w = await mountView()
     expect(w.find('[data-test="custom-replacement-banner"]').exists()).toBe(true)
+    w.unmount()
+  })
+})
+
+describe('HardGatesView 危险闸总开关（2026-12-09）', () => {
+  it('默认开：页顶拨杆 active + 无关闭横幅；list 缺 deny_enabled 键也算开（旧后端兼容）', async () => {
+    const w = await mountView()
+    expect(w.find('[data-test="gate-toggle"]').classes()).toContain('active')
+    expect(w.find('[data-test="gate-state-badge"]').text()).toBe('开启')
+    expect(w.find('[data-test="gate-off-banner"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('盘上 deny_enabled=false：拨杆无 active + 关闭横幅渲染 + 头部状态徽标翻转', async () => {
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'exec_deny_list') return Promise.resolve({ ...listResult(), deny_enabled: false })
+      return Promise.resolve({})
+    })
+    const w = await mountView()
+    expect(w.find('[data-test="gate-toggle"]').classes()).not.toContain('active')
+    expect(w.find('[data-test="gate-state-badge"]').text()).toBe('已关闭')
+    expect(w.find('[data-test="gate-off-banner"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('总开关关时替换横幅随之隐藏（替换表同样不生效）', async () => {
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'exec_deny_list') {
+        return Promise.resolve({ ...listResult(), custom_replacement_active: true, deny_enabled: false })
+      }
+      return Promise.resolve({})
+    })
+    const w = await mountView()
+    expect(w.find('[data-test="gate-off-banner"]').exists()).toBe(true)
+    expect(w.find('[data-test="custom-replacement-banner"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('翻转总开关 → dirty；保存载荷带 deny_enabled；快照同步后 dirty 消失', async () => {
+    const w = await mountView()
+    requestMock.mockClear()
+    await w.find('[data-test="gate-toggle"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="gate-toggle"]').classes()).not.toContain('active')
+    expect(w.find('[data-test="dirty-badge"]').exists()).toBe(true)
+    await w.find('[data-test="save-btn"]').trigger('click')
+    await flushPromises()
+    const saveCalls = requestMock.mock.calls.filter((c) => c[1] === 'exec_deny_set')
+    expect(saveCalls).toHaveLength(1)
+    expect(saveCalls[0][2].deny_enabled).toBe(false)
+    expect(w.find('[data-test="dirty-badge"]').exists()).toBe(false)
+    expect(w.find('[data-test="save-btn"]').attributes('disabled')).toBeDefined()
+    w.unmount()
+  })
+
+  it('保存失败 → 总开关回滚到盘上态', async () => {
+    const w = await mountView()
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'exec_deny_list') return Promise.resolve(listResult())
+      if (cmd === 'exec_deny_set') return Promise.reject(new Error('ws down'))
+      return Promise.resolve({})
+    })
+    await w.find('[data-test="gate-toggle"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-test="save-btn"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="gate-toggle"]').classes()).toContain('active')
+    expect(useToast().toasts.some((t) => t.type === 'error')).toBe(true)
     w.unmount()
   })
 })

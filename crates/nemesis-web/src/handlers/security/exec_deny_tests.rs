@@ -402,3 +402,136 @@ async fn exec_deny_set_preserves_untyped_exec_keys() {
         "保存后未建模键必须保留（flatten extra 兜底）"
     );
 }
+
+// ============================================================
+// 总开关 deny_enabled（2026-12-09）
+// ============================================================
+
+/// list 契约带总开关：缺省形态 deny_enabled=true；显式 false 的盘上
+/// config 投影为 false（页面加载读盘上真相源）。
+#[tokio::test]
+async fn exec_deny_list_reports_master_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let home_dir = dir.path().to_string_lossy().to_string();
+    let handler = SecurityHandler::new();
+    let v = handler
+        .handle_cmd("exec_deny_list", None, &make_ctx(&home_dir))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v["deny_enabled"], true, "缺省形态 = 开");
+
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"tools":{"exec":{"deny_enabled":false}}}"#,
+    )
+    .unwrap();
+    let v2 = handler
+        .handle_cmd("exec_deny_list", None, &make_ctx(&home_dir))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v2["deny_enabled"], false, "显式 false 照实投影");
+}
+
+/// set 总开关往返：deny_enabled=false 落盘 + list 回读一致；不带该键的
+/// 旧载荷 = 缺省 true（旧前端/既有测试零迁移，不得意外把开关扳关）。
+#[tokio::test]
+async fn exec_deny_set_master_switch_roundtrip_and_backward_compat() {
+    let dir = tempfile::tempdir().unwrap();
+    let home_dir = dir.path().to_string_lossy().to_string();
+    let handler = SecurityHandler::new();
+
+    // 显式关
+    handler
+        .handle_cmd(
+            "exec_deny_set",
+            Some(serde_json::json!({ "deny_enabled": false, "disabled": [], "extra": [] })),
+            &make_ctx(&home_dir),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let cfg = nemesis_config::load_config(&super::super::config::config_path(&home_dir)).unwrap();
+    assert!(!cfg.tools.exec.deny_enabled, "false 落盘");
+    let v = handler
+        .handle_cmd("exec_deny_list", None, &make_ctx(&home_dir))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v["deny_enabled"], false);
+
+    // 不带键的旧载荷 = true（覆盖回开，兼旧前端兼容锁）
+    handler
+        .handle_cmd(
+            "exec_deny_set",
+            Some(serde_json::json!({ "disabled": [], "extra": [] })),
+            &make_ctx(&home_dir),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let cfg2 = nemesis_config::load_config(&super::super::config::config_path(&home_dir)).unwrap();
+    assert!(
+        cfg2.tools.exec.deny_enabled,
+        "旧载荷缺键 = true（不得意外把开关扳关）"
+    );
+}
+
+/// 总开关端到端消费语义：set deny_enabled=false → 盘上 config 经
+/// build_effective_deny 同源合成 = 仅追加规则生效（内置整表 + custom
+/// 替换全部撤出）。deny_extra 不受管辖的钉子。
+#[tokio::test]
+async fn exec_deny_set_master_switch_feeds_agent_effective_deny() {
+    let dir = tempfile::tempdir().unwrap();
+    let home_dir = dir.path().to_string_lossy().to_string();
+    let handler = SecurityHandler::new();
+    handler
+        .handle_cmd(
+            "exec_deny_set",
+            Some(serde_json::json!({
+                "deny_enabled": false,
+                "disabled": [],
+                "extra": ["hook_probe\\.exe"]
+            })),
+            &make_ctx(&home_dir),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let cfg = nemesis_config::load_config(&super::super::config::config_path(&home_dir)).unwrap();
+    let entries = nemesis_agent::loop_tools::build_effective_deny(&cfg.tools.exec);
+    assert_eq!(
+        entries.len(),
+        1,
+        "总开关关 = 只有追加规则在生效表: {:?}",
+        entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+    );
+    assert_eq!(entries[0].name, "extra:0");
+    assert!(entries[0].regex.is_match("run hook_probe.exe"));
+    assert!(
+        entries.iter().all(|e| e.name != "sudo"),
+        "内置条目已随总开关撤出"
+    );
+}
+
+/// 总览行快照带总开关：raw 键缺席 = true；显式 false 投影 false。
+#[test]
+fn exec_deny_snapshot_reports_master_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let home_dir = dir.path().to_string_lossy().to_string();
+    std::fs::write(dir.path().join("config.json"), r#"{"tools":{"exec":{}}}"#).unwrap();
+    let v = SecurityHandler::exec_deny_snapshot(&make_ctx(&home_dir));
+    assert_eq!(
+        v["deny_enabled"], true,
+        "raw 键缺席 = true（serde default 同源）"
+    );
+
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"tools":{"exec":{"deny_enabled":false}}}"#,
+    )
+    .unwrap();
+    let v2 = SecurityHandler::exec_deny_snapshot(&make_ctx(&home_dir));
+    assert_eq!(v2["deny_enabled"], false);
+}
