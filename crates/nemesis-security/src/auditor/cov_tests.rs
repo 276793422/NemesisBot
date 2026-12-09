@@ -844,6 +844,7 @@ fn rule_with_allow_action_buckets_as_allow() {
             pattern: "*.txt".into(),
             action: "allow".into(),
             comment: "cov".into(),
+            ..Default::default()
         }],
     );
 

@@ -38,7 +38,7 @@
 //! 邮件库落 `<home>/mail/`（宿主 get_home_dir 回 home 根，插件拼 `mail/` 子目录）
 //! ——主 workspace 之外，LLM 文件工具（restrict_to_workspace 围栏）结构性够不着，
 //! 防删信掩盖。`mail_delete` 只经本 ABI 暴露给宿主治理面（WSAPI/CLI），**不在
-//! agent 工具面供给**（B4）；地址注册表同属宿主治理面，agent 面不含。
+//! agent 工具面供给**；地址注册表同属宿主治理面，agent 面不含。
 
 use std::os::raw::{c_char, c_int};
 

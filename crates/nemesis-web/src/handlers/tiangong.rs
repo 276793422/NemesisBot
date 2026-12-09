@@ -22,7 +22,7 @@ pub trait TiangongSurface: Send + Sync {
     /// 全 pair 概览（`PairOverview` 序列化行）。
     fn list(&self) -> Vec<serde_json::Value>;
     /// 发起生成。`mode` ∈ {"full","incremental"} 透传——增量在引擎侧
-    /// 诚实拒绝（B3 批实现），本面不做静默纠偏。
+    /// 诚实拒绝（批实现），本面不做静默纠偏。
     fn generate(&self, code_root: &str, mode: &str) -> Result<(), String>;
     /// 续跑（budget_parked / paused / interrupted）。
     fn resume(&self, code_root: &str) -> Result<(), String>;
@@ -32,7 +32,7 @@ pub trait TiangongSurface: Send + Sync {
     fn status(&self, code_root: &str) -> Result<serde_json::Value, String>;
     /// 单 pair 历史台账行数组。
     fn history(&self, code_root: &str) -> Result<Vec<serde_json::Value>, String>;
-    /// 备份清单（P4）：`BackupEntry` 序列化行（含孤儿标记 matched=null）。
+    /// 备份清单：`BackupEntry` 序列化行（含孤儿标记 matched=null）。
     fn backups(&self) -> Result<Vec<serde_json::Value>, String>;
     /// 从备份恢复（覆盖当前 info_root；引擎侧全链防御——归属校验、
     /// slip 防御、恢复前自动备份当前库）。

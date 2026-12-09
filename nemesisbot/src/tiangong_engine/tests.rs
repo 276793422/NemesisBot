@@ -32,16 +32,25 @@ enum StubMode {
 struct StubInner {
     /// 预置盘点 JSON（None = 从投影 `D ` 行自动生成全纳入）。
     inventory_json: Option<String>,
+    /// 自动盘点 JSON 生成时，路径含任一 needle 的目录置 include=false
+    /// （模拟 LLM 对 vendor/构建目录的正确裁决——SCSDK 形态测试用）。
+    exclude_needles: Vec<String>,
     /// path → 前 K 次摘要调用注入内容性失败（测重试 + 兜底轮）。
     fail_first_k: HashMap<String, usize>,
     /// 盘点角色前 K 次调用注入内容性失败（测 stall 停车 + resume 重跑盘点）。
     fail_inventory_first_k: usize,
+    /// 盘点角色前 K 次调用返回非法 JSON 文本（测分片内重试 + 逐尝试留痕）。
+    garbage_inventory_first_k: usize,
+    /// 摘要角色前 K 次调用返回推脱/元话语文本（测输出校验弃置重试）。
+    chatter_first_k: usize,
     /// 综合角色前 K 次调用注入内容性失败（测 stall 停车 + 断点续跑收口）。
     fail_synthesis_first_k: usize,
     /// (role, user prompt) 调用记录（断言材料拼装用）。
     calls: Vec<(String, String)>,
     /// 每次调用的墙钟延迟（busy 竞态确定性用）。
     delay_ms: u64,
+    /// `model_name()` 返回值（Some = 留痕记真名；None = 调用器说不准）。
+    model_name: Option<String>,
 }
 
 struct StubInvoker {
@@ -59,7 +68,7 @@ fn role_of(system: &str) -> &'static str {
     }
 }
 
-fn auto_inventory_json(tree_user: &str) -> String {
+fn auto_inventory_json(tree_user: &str, exclude_needles: &[String]) -> String {
     let mut dirs: Vec<serde_json::Value> = Vec::new();
     for line in tree_user.lines() {
         let Some(rest) = line.strip_prefix("D ") else {
@@ -69,11 +78,12 @@ fn auto_inventory_json(tree_user: &str) -> String {
         if p.is_empty() {
             continue;
         }
+        let include = !exclude_needles.iter().any(|n| p.contains(n.as_str()));
         dirs.push(json!({
             "path": p,
             "category": "code",
-            "include": true,
-            "reason": "stub 自动纳入"
+            "include": include,
+            "reason": if include { "stub 自动纳入" } else { "stub 裁决：vendor/垃圾目录" }
         }));
     }
     serde_json::to_string(&json!({ "dirs": dirs })).unwrap()
@@ -106,6 +116,28 @@ impl StubInvoker {
         self
     }
 
+    /// 自动盘点 JSON 里路径含 needle 的目录裁决为 include=false。
+    fn exclude_dirs_containing(self, needle: &str) -> Self {
+        self.inner
+            .lock()
+            .unwrap()
+            .exclude_needles
+            .push(needle.to_string());
+        self
+    }
+
+    /// 盘点角色前 K 次调用返回非法 JSON（Ok 文本但解析必败）。
+    fn garbage_inventory_first_k(self, k: usize) -> Self {
+        self.inner.lock().unwrap().garbage_inventory_first_k = k;
+        self
+    }
+
+    /// 摘要角色前 K 次调用返回推脱话术（输出校验测试用）。
+    fn chatter_first_k(self, k: usize) -> Self {
+        self.inner.lock().unwrap().chatter_first_k = k;
+        self
+    }
+
     fn fail_file_first_k(self, path: &str, k: usize) -> Self {
         self.inner
             .lock()
@@ -122,6 +154,12 @@ impl StubInvoker {
 
     fn fail_synthesis_first_k(self, k: usize) -> Self {
         self.inner.lock().unwrap().fail_synthesis_first_k = k;
+        self
+    }
+
+    /// 钉死 `model_name()`（留痕真名测试用）。
+    fn with_model_name(self, name: &str) -> Self {
+        self.inner.lock().unwrap().model_name = Some(name.to_string());
         self
     }
 
@@ -164,24 +202,38 @@ impl TiangongLlmInvoker for StubInvoker {
                             inner.fail_inventory_first_k -= 1;
                             return Err(InvokerError::Content("stub 注入盘点失败".into()));
                         }
+                        if inner.garbage_inventory_first_k > 0 {
+                            inner.garbage_inventory_first_k -= 1;
+                            return Ok("这不是 JSON——stub 注入的畸形盘点响应".into());
+                        }
                     }
                     let preset = { self.inner.lock().unwrap().inventory_json.clone() };
-                    Ok(preset.unwrap_or_else(|| auto_inventory_json(&user)))
+                    let needles = { self.inner.lock().unwrap().exclude_needles.clone() };
+                    Ok(preset.unwrap_or_else(|| auto_inventory_json(&user, &needles)))
                 }
                 "summary" => {
                     let path = extract_path(&user).unwrap_or_default();
-                    let should_fail = {
+                    let injected = {
                         let mut inner = self.inner.lock().unwrap();
                         let k = inner.fail_first_k.get(&path).copied().unwrap_or(0);
                         if k > 0 {
                             inner.fail_first_k.insert(path.clone(), k - 1);
-                            true
+                            Some(Err(InvokerError::Content(format!("stub 注入失败: {path}"))))
+                        } else if inner.chatter_first_k > 0 {
+                            inner.chatter_first_k -= 1;
+                            // 真实事故同款推脱话术（cluster-uat main.rs 超长
+                            // 截断喂入后模型首试回的元话语）。
+                            Some(Ok(
+                                "无法提供摘要：该文件并非新的待摘要文件。若您希望我重新生成该文件的摘要，请明确确认；也可以直接请提供下一个文件。".into(),
+                            ))
                         } else {
-                            false
+                            None
                         }
                     };
-                    if should_fail {
-                        return Err(InvokerError::Content(format!("stub 注入失败: {path}")));
+                    match injected {
+                        Some(Err(e)) => return Err(e),
+                        Some(Ok(t)) => return Ok(t),
+                        None => {}
                     }
                     Ok(format!("摘要：{path}——stub 生成的技术摘要。"))
                 }
@@ -200,6 +252,10 @@ impl TiangongLlmInvoker for StubInvoker {
                 }
             }
         })
+    }
+
+    fn model_name(&self) -> Option<String> {
+        self.inner.lock().unwrap().model_name.clone()
     }
 }
 
@@ -607,7 +663,7 @@ fn sweep_does_not_follow_symlink_dirs() {
     make_dir_link_local(outside.path(), &info.path().join("linked"));
     let selected = BTreeSet::new();
     let removed = sweep_orphan_companions(info.path(), &selected);
-    assert_eq!(removed, 1, "实体孤儿应被清理");
+    assert_eq!(removed.len(), 1, "实体孤儿应被清理：{removed:?}");
     assert!(!info.path().join("orphan.md").exists());
     assert!(
         outside.path().join("outside.md").exists(),
@@ -1582,7 +1638,7 @@ fn prune_backups_zero_padded_version_ordering() {
 
 #[test]
 fn zip_entry_rel_name_slip_defense() {
-    // P4：slip 防御单点——合法相对路径归一放行，越界形态全拒。
+    // slip 防御单点——合法相对路径归一放行，越界形态全拒。
     assert_eq!(zip_entry_rel_name("src/a.rs"), Some("src/a.rs".to_string()));
     assert_eq!(
         zip_entry_rel_name("src\\a.rs"),
@@ -1626,7 +1682,7 @@ fn zip_entry_rel_name_slip_defense() {
 
 #[test]
 fn parse_backup_name_and_archive_validation() {
-    // P4：引擎产物文件名从尾部解析（prefix 内含 `_`）+ 入口闸拒绝形态。
+    // 引擎产物文件名从尾部解析（prefix 内含 `_`）+ 入口闸拒绝形态。
     let (v, ts) = parse_backup_name("C__code_x_v000003_20261204-153012.123.zip");
     assert_eq!(v, Some(3));
     assert_eq!(ts.as_deref(), Some("20261204-153012.123"));
@@ -1643,7 +1699,7 @@ fn parse_backup_name_and_archive_validation() {
 
 #[tokio::test]
 async fn backup_list_restore_delete_roundtrip() {
-    // P4：备份清单（归属正算 + 版本/时间解析）→ 恢复（旧 meta 回带 +
+    // 备份清单（归属正算 + 版本/时间解析）→ 恢复（旧 meta 回带 +
     // 当前库自动备份 + 第二代伴生清扫）→ 删除（含非法名/不存在拒绝）。
     let stub = StubInvoker::auto().arc();
     let rig = rig(stub.clone());
@@ -1693,7 +1749,7 @@ async fn backup_list_restore_delete_roundtrip() {
         rig.engine.backup_restore(&root_of(&rig), &foreign).is_err(),
         "跨库恢复拒绝"
     );
-    // 孤儿标记（P5）：手放一个异前缀 zip → 清单里 matched=None。
+    // 孤儿标记：手放一个异前缀 zip → 清单里 matched=None。
     let orphan = backup_dir_of(rig._ws.path()).join("orphan_v000001_2026.zip");
     std::fs::write(&orphan, b"z").unwrap();
     let list3 = rig.engine.backups().unwrap();
@@ -1858,7 +1914,7 @@ fn backup_restore_rejects_parked_and_running_meta() {
 
 #[test]
 fn resolve_pair_rejects_workspace_overlap() {
-    // P3（2026-12-04 第二轮自查）：项目目录落在工作区内 → 拒（生成会把
+    // （2026-12-04 第二轮自查） 项目目录落在工作区内 → 拒（生成会把
     // 工作区扫描进库）；info_root ⊆ workspace 是合法形态（隔离部署惯例）。
     let stub = StubInvoker::auto().arc();
     let ws = TempDir::new().unwrap();
@@ -1932,7 +1988,7 @@ async fn estop_release_auto_resumes() {
     assert_eq!(meta.history[0].mode, "full");
 }
 
-// ── 盘点分片（B4 真仓库试点规模根修）─────────────────────────────────────
+// ── 盘点分片（真仓库试点规模根修）─────────────────────────────────────
 
 fn synthetic_listing(dirs: &[&str], files: &[&str]) -> TreeListing {
     TreeListing {
@@ -2108,4 +2164,1086 @@ async fn multi_chunk_inventory_full_run_completes() {
     // done 面覆盖全部实文件（3 个 inner 文件）
     assert_eq!(meta.files.done.len(), 3);
     assert_eq!(meta.files.gap.len(), 0);
+}
+
+// ── 多作用域 pair 解析纯函数（2026-12-07 发现①跨作用域生成）──────────────
+// ScopeConfig 直接构造（bridge 槽是 nemesis-web pub(crate)，nemesisbot
+// 测试够不着——纯函数面测试喂输入即可，bridge 接线是薄层不加测试后门）。
+
+fn sc(scope: &str, scope_name: &str, enabled: bool, pairs: Vec<(&str, &str)>) -> ScopeConfig {
+    ScopeConfig {
+        scope: scope.to_string(),
+        scope_name: scope_name.to_string(),
+        cfg: KnowledgeConfig {
+            enabled,
+            pairs: pairs
+                .into_iter()
+                .map(|(c, i)| KnowledgePair {
+                    code_root: c.to_string(),
+                    info_root: i.to_string(),
+                    tiangong_load: nemesis_config::knowledge::TIANGONG_LOAD_POINTER.to_string(),
+                })
+                .collect(),
+            tiangong: None,
+        },
+    }
+}
+
+#[test]
+fn scopes_first_hit_enabled_scope_wins() {
+    // main + 项目两作用域各有一条同 code_root 配对（不同 info_root）——
+    // 两个 enabled → first-hit（main 在前）胜出，scope 标签返回 main。
+    let tmp = TempDir::new().unwrap();
+    let code = tmp.path().join("proj-a");
+    std::fs::create_dir_all(&code).unwrap();
+    let ws = TempDir::new().unwrap();
+    let code_s = code.to_string_lossy().replace('\\', "/");
+    let scopes = vec![
+        sc("main", "main", true, vec![(&code_s, "D:/kb/a-main")]),
+        sc("p1", "项目一", true, vec![(&code_s, "D:/kb/a-proj")]),
+    ];
+    let (scope, pair, _) =
+        resolve_pair_from_scopes(&scopes, &code_s, ws.path()).expect("main 先命中");
+    assert_eq!(scope, "main");
+    assert_eq!(pair.info_root, "D:/kb/a-main");
+}
+
+#[test]
+fn scopes_disabled_match_reports_scope_label() {
+    // 只存在于 disabled 作用域的匹配 → 精确文案带作用域显示名（比笼统
+    // 「未找到」可诊断）。
+    let tmp = TempDir::new().unwrap();
+    let code = tmp.path().join("proj-b");
+    std::fs::create_dir_all(&code).unwrap();
+    let ws = TempDir::new().unwrap();
+    let code_s = code.to_string_lossy().replace('\\', "/");
+    let scopes = vec![
+        sc("main", "main", true, vec![]),
+        sc("p2", "项目二", false, vec![(&code_s, "D:/kb/b")]),
+    ];
+    let err = resolve_pair_from_scopes(&scopes, &code_s, ws.path()).unwrap_err();
+    assert!(
+        err.contains("项目二") && err.contains("未启用"),
+        "应带作用域显示名的精确文案：{err}"
+    );
+}
+
+#[test]
+fn scopes_all_miss_reports_not_found() {
+    let ws = TempDir::new().unwrap();
+    let scopes = vec![
+        sc("main", "main", true, vec![]),
+        sc("p3", "项目三", true, vec![("C:/other/proj", "D:/kb/x")]),
+    ];
+    let err = resolve_pair_from_scopes(&scopes, "C:/nowhere/proj", ws.path()).unwrap_err();
+    assert!(err.contains("未找到该项目目录对应的配对"), "实际：{err}");
+}
+
+#[test]
+fn scopes_shared_info_root_across_scopes_rejected() {
+    // 跨作用域 info_root 共享（另一条在不同作用域、不同 code_root）→ 拒。
+    // disabled 作用域的共享同样拒（写互踩与开关无关）。
+    let tmp = TempDir::new().unwrap();
+    let code = tmp.path().join("proj-c");
+    std::fs::create_dir_all(&code).unwrap();
+    let ws = TempDir::new().unwrap();
+    let code_s = code.to_string_lossy().replace('\\', "/");
+    let scopes = vec![
+        sc("main", "main", true, vec![(&code_s, "D:/kb/shared")]),
+        sc(
+            "p4",
+            "项目四",
+            false,
+            vec![("C:/other/proj", "D:/kb/shared")],
+        ),
+    ];
+    let err = resolve_pair_from_scopes(&scopes, &code_s, ws.path()).unwrap_err();
+    assert!(
+        err.contains("被多个配对共享"),
+        "跨作用域共享必须拒（含 disabled 作用域）：{err}"
+    );
+}
+
+#[test]
+fn scopes_project_scope_resolution_returns_project_label() {
+    // 项目作用域内命中（main 无此配对）→ scope 标签 = 项目 id，pair 与
+    // tiangong 配置从该作用域取。
+    let tmp = TempDir::new().unwrap();
+    let code = tmp.path().join("proj-d");
+    std::fs::create_dir_all(&code).unwrap();
+    let ws = TempDir::new().unwrap();
+    let code_s = code.to_string_lossy().replace('\\', "/");
+    let mut with_tiangong = sc("p5", "项目五", true, vec![(&code_s, "D:/kb/d")]);
+    with_tiangong.cfg.tiangong = Some(TiangongConfig {
+        max_files_per_run: 7,
+        ..Default::default()
+    });
+    let scopes = vec![sc("main", "main", true, vec![]), with_tiangong];
+    let (scope, pair, tg) =
+        resolve_pair_from_scopes(&scopes, &code_s, ws.path()).expect("项目作用域命中");
+    assert_eq!(scope, "p5");
+    assert_eq!(pair.info_root, "D:/kb/d");
+    assert_eq!(tg.max_files_per_run, 7, "tiangong 配置随作用域取");
+}
+
+// ── 盘点裁决 sidecar（全量落盘）+ 运行留痕（2026-12-08 批）───────────────
+
+#[test]
+fn gocache_in_dir_blacklist() {
+    // SCSDK 真仓实证：.gocache 哈希分片目录吃光盘点配额——两种形态都收。
+    assert!(is_ignored_dir(".gocache"));
+    assert!(is_ignored_dir("gocache"));
+    // 同族阴性对照（不在黑名单的目录名）
+    assert!(!is_ignored_dir(".evd"));
+    assert!(!is_ignored_dir("gocachex"));
+}
+
+#[test]
+fn load_full_inventory_sidecar_priority_and_fallback() {
+    let info = TempDir::new().unwrap();
+    let meta_inv = InventoryMeta {
+        dirs: vec![DirClass {
+            path: "meta/only".into(),
+            category: "code".into(),
+            include: true,
+            reason: "m".into(),
+        }],
+        truncated: false,
+        total_dirs: 1,
+    };
+    // sidecar 缺席 → 回落 meta 投影（旧任务兼容，行为与旧版一致）
+    let got = load_full_inventory(info.path(), &meta_inv);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].path, "meta/only");
+    // sidecar 在场 → 全量裁决（含 meta 投影装不下的条目）压过 meta
+    let sc = InventorySidecar {
+        anchored_commit: Some("abc".into()),
+        total_dirs: 2,
+        dirs: vec![
+            DirClass {
+                path: "side/car".into(),
+                category: "code".into(),
+                include: true,
+                reason: "s".into(),
+            },
+            DirClass {
+                path: "vendor/deep/x".into(),
+                category: "third-party".into(),
+                include: false,
+                reason: "v".into(),
+            },
+        ],
+    };
+    std::fs::write(
+        info.path().join(INVENTORY_SIDECAR_FILE),
+        serde_json::to_string_pretty(&sc).unwrap(),
+    )
+    .unwrap();
+    let got = load_full_inventory(info.path(), &meta_inv);
+    assert_eq!(got.len(), 2, "sidecar 全量压过 meta 投影");
+    assert!(
+        got.iter().any(|d| d.path == "vendor/deep/x" && !d.include),
+        "include=false 裁决必须从 sidecar 活下来"
+    );
+    // sidecar 损坏 → 回落 meta（诚实降级不崩）
+    std::fs::write(info.path().join(INVENTORY_SIDECAR_FILE), "{not json").unwrap();
+    let got = load_full_inventory(info.path(), &meta_inv);
+    assert_eq!(got.len(), 1, "损坏 sidecar 回落 meta 投影");
+}
+
+/// 核心回归（SCSDK 真仓形态）：600 个排序靠前的垃圾目录吃满 meta 512 条
+/// 投影配额，3rdLibs/src 的裁决**只**住在 sidecar——Phase 2 必须按 sidecar
+/// 收敛（vendor 头文件不摘要、项目源码照常摘要），防御性纳入不得复活。
+#[tokio::test]
+async fn inventory_verdicts_survive_meta_clipping_scsdk_form() {
+    let stub = StubInvoker::auto().exclude_dirs_containing("3rdLibs").arc();
+    let rig = rig(stub);
+    // 600 个垃圾叶目录（dot 前缀排序最前，模拟 .bug_hunter/evidence 哈希分片）
+    for i in 0..600 {
+        let d = rig.code_root.join(format!(".evd/e{i:03}"));
+        std::fs::create_dir_all(&d).unwrap();
+    }
+    write_file(&rig.code_root, "3rdLibs/OpenSSL/aes.h", "AES_HEADER");
+    write_file(&rig.code_root, "3rdLibs/OpenSSL/sha.h", "SHA_HEADER");
+    write_file(&rig.code_root, "src/main.cpp", "int main() { return 0; }");
+    write_file(&rig.code_root, "src/deep/util.rs", "pub fn u() {}");
+
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    let meta = wait_status(&rig, "done", 30_000).await;
+
+    // 目录总数 = "." + .evd + 600 垃圾 + 3rdLibs×2 + src×2 = 606；
+    // meta 投影被 512 剪裁，且 512 条全是 dot 路径（垃圾吃满配额）。
+    assert_eq!(meta.inventory.total_dirs, 606);
+    assert!(meta.inventory.truncated);
+    assert_eq!(meta.inventory.dirs.len(), 512);
+    assert!(
+        meta.inventory.dirs.iter().all(|d| d.path.starts_with('.')),
+        "512 条投影应全被排序靠前的 dot 垃圾目录占满"
+    );
+    assert!(
+        meta.inventory
+            .dirs
+            .iter()
+            .all(|d| !d.path.contains("3rdLibs")),
+        "3rdLibs 裁决必须被剪出 meta 投影（复现事故前提）"
+    );
+
+    // sidecar 全量落盘：606 条 + vendor include=false 裁决存活
+    let sc: InventorySidecar = serde_json::from_str(
+        &std::fs::read_to_string(rig.info_root.join(INVENTORY_SIDECAR_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sc.dirs.len(), 606);
+    assert_eq!(sc.total_dirs, 606);
+    let excluded: Vec<&DirClass> = sc.dirs.iter().filter(|d| !d.include).collect();
+    assert_eq!(
+        excluded.len(),
+        2,
+        "恰 3rdLibs 两级目录被裁决排除：{:?}",
+        excluded.iter().map(|d| &d.path).collect::<Vec<_>>()
+    );
+    assert!(excluded.iter().all(|d| d.path.contains("3rdLibs")));
+
+    // 消费端：项目源码照常摘要（伴生在场），vendor 头文件不被防御性纳入
+    assert!(rig.info_root.join("src/main.cpp.md").exists());
+    assert!(rig.info_root.join("src/deep/util.rs.md").exists());
+    assert!(
+        !rig.info_root.join("3rdLibs/OpenSSL/aes.h.md").exists(),
+        "vendor 头文件必须被 sidecar 裁决挡掉（回归：剪裁丢裁决→防御性纳入）"
+    );
+    assert!(!rig.info_root.join("3rdLibs/OpenSSL/sha.h.md").exists());
+    let mut done = meta.files.done.clone();
+    done.sort();
+    assert_eq!(
+        done,
+        vec!["src/deep/util.rs".to_string(), "src/main.cpp".to_string()]
+    );
+}
+
+/// 保险丝停车 → 续跑跨过 Phase 2 重入边界：sidecar 裁决仍然生效
+///（resume 不重跑盘点、不重置裁决，vendor 依旧不摘要）。
+#[tokio::test]
+async fn clipped_verdicts_survive_resume_park() {
+    let stub = StubInvoker::auto().exclude_dirs_containing("3rdLibs").arc();
+    let rig = make_rig(stub, |mut b| {
+        b["tiangong"]["max_files_per_run"] = json!(1);
+        b["tiangong"]["concurrency"] = json!(1);
+        b
+    });
+    write_file(&rig.code_root, "3rdLibs/OpenSSL/aes.h", "AES_HEADER");
+    write_file(&rig.code_root, "src/a.rs", "a");
+    write_file(&rig.code_root, "src/b.rs", "b");
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    let meta = wait_status(&rig, "budget_parked", 15_000).await;
+    assert_eq!(
+        meta.files.done.len(),
+        1,
+        "vendor 已被裁决挡掉，窗口只摘项目源码"
+    );
+    // 首跑留痕目录（续跑 prev_run 回链断言用）。
+    let parked_run_dir = meta.run_dir.clone().expect("首跑 run_dir 必须落 meta");
+    assert!(
+        rig.info_root.join(INVENTORY_SIDECAR_FILE).exists(),
+        "盘点收口即落 sidecar（停车点之前）"
+    );
+    rig.engine.resume(&root_of(&rig)).unwrap();
+    let meta = wait_status(&rig, "done", 15_000).await;
+    let mut done = meta.files.done.clone();
+    done.sort();
+    assert_eq!(done, vec!["src/a.rs".to_string(), "src/b.rs".to_string()]);
+    assert!(
+        !rig.info_root.join("3rdLibs/OpenSSL/aes.h.md").exists(),
+        "续跑后 vendor 仍不摘要（裁决跨停车边界存活）"
+    );
+    // 留痕接力回链：续跑簿的 prev_run = 首跑簿（「从哪一棒续的」）。
+    let first_run = parked_run_dir.clone();
+    let rel = meta.run_dir.clone().expect("续跑 run_dir 必须落 meta");
+    assert!(rel.ends_with("_resume"), "续跑开新簿：{rel}");
+    let events = read_journal(&rig.engine.workspace.join(&rel));
+    assert_eq!(events[0]["op"], "RunStart");
+    assert_eq!(events[0]["kind"], "resume");
+    assert_eq!(
+        events[0]["prev_run"].as_str(),
+        Some(first_run.as_str()),
+        "续跑回链首跑留痕目录"
+    );
+    assert_eq!(events[1]["op"], "Phase");
+    assert_eq!(events[1]["from"], "summarizing");
+    assert_eq!(events[1]["to"], "summarizing");
+}
+
+/// full 重置必须摘除陈旧 sidecar（防「meta 已空、sidecar 还带上一代
+/// 裁决」的错配窗口——重置后盘点重跑前崩溃会被续跑误消费）。
+#[tokio::test]
+async fn full_reset_removes_stale_sidecar() {
+    let stub = StubInvoker::auto().arc();
+    let rig = rig(stub.clone());
+    write_file(&rig.code_root, "src/a.rs", "a");
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    wait_status(&rig, "done", 20_000).await;
+    assert!(rig.info_root.join(INVENTORY_SIDECAR_FILE).exists());
+    // 伪造陈旧裁决（上一代遗留的 vendor 排除）
+    std::fs::write(
+        rig.info_root.join(INVENTORY_SIDECAR_FILE),
+        r#"{"anchored_commit":null,"total_dirs":1,"dirs":[{"path":"stale/vendor","category":"third-party","include":false,"reason":"old gen"}]}"#,
+    )
+    .unwrap();
+
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    wait_done_after(&rig, 1, 20_000).await;
+    let raw = std::fs::read_to_string(rig.info_root.join(INVENTORY_SIDECAR_FILE)).unwrap();
+    assert!(
+        !raw.contains("stale/vendor"),
+        "full 重置后 sidecar 必须被本轮重写：{raw}"
+    );
+    assert!(raw.contains("src"), "新裁决应含 src 目录：{raw}");
+}
+
+fn read_journal(run_dir: &Path) -> Vec<serde_json::Value> {
+    let raw = std::fs::read_to_string(run_dir.join("journal.jsonl")).unwrap();
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l)
+                .unwrap_or_else(|e| panic!("journal 行非法 JSON: {e}: {l}"))
+        })
+        .collect()
+}
+
+fn read_journal_ops(run_dir: &Path) -> Vec<String> {
+    read_journal(run_dir)
+        .iter()
+        .map(|v| v["op"].as_str().unwrap_or("<missing>").to_string())
+        .collect()
+}
+
+/// 运行留痕生命周期：run_dir 落 meta、事件链完整、分片原文附件在场。
+#[tokio::test]
+async fn run_journal_records_lifecycle() {
+    let stub = StubInvoker::auto().arc();
+    let rig = rig(stub);
+    write_file(&rig.code_root, "src/a.rs", "a");
+    write_file(&rig.code_root, "README.md", "# 说明");
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    let meta = wait_status(&rig, "done", 20_000).await;
+
+    // meta.run_dir 指向真实目录（workspace 相对、'/' 分隔）
+    let rel = meta.run_dir.clone().expect("run_dir 必须落 meta");
+    assert!(!rel.contains('\\'), "run_dir 用 '/' 分隔：{rel}");
+    assert!(
+        rel.starts_with("logs/tiangong/runs/"),
+        "run_dir 形态：{rel}"
+    );
+    let run_dir = rig.engine.workspace.join(&rel);
+    assert!(run_dir.is_dir(), "留痕目录必须存在：{}", run_dir.display());
+
+    // 事件链：启动→相位→盘点分片/收口→选码→单文件→综合→完成收口
+    let ops = read_journal_ops(&run_dir);
+    for want in [
+        "RunStart",
+        "Phase",
+        "InventoryChunk",
+        "InventoryDone",
+        "SelectFiles",
+        "FileDone",
+        "Synth",
+        "Done",
+    ] {
+        assert!(ops.contains(&want.to_string()), "事件链缺 {want}：{ops:?}");
+    }
+    assert!(
+        !ops.contains(&"Stop".to_string()),
+        "done 收口不走 Stop：{ops:?}"
+    );
+    assert_eq!(*ops.last().unwrap(), "Done", "收口事件必须压轴：{ops:?}");
+
+    // 事件链头部画像：启动 → 起点相位（盘上前值 idle → inventorying）
+    // RunStart.model = 调用器真名；stub 缺省 model_name()=None → 回落展示
+    // 标签（真名路径在 inventory_chunk_journal_keeps_each_attempt 断言）。
+    let events = read_journal(&run_dir);
+    assert_eq!(events[0]["op"], "RunStart");
+    assert_eq!(events[0]["kind"], "full");
+    assert_eq!(events[0]["model"], "stub-model");
+    assert!(
+        events[0]["prev_run"].is_null(),
+        "full 首跑不回链上一棒：{}",
+        events[0]
+    );
+    let cfg = &events[0]["cfg"];
+    assert!(cfg.is_object(), "RunStart 必须带 cfg 快照：{}", events[0]);
+    assert!(cfg["max_files_per_run"].is_u64());
+    assert!(cfg["concurrency"].is_u64());
+    assert_eq!(events[1]["op"], "Phase");
+    assert_eq!(events[1]["from"], "idle");
+    assert_eq!(events[1]["to"], "inventorying");
+    // 头部序列：启动 → 起点相位 → 锚点 → 枚举 → 盘点分片（锚点/枚举
+    // 留痕插在相位与分片之间）。
+    let head: Vec<&str> = events[..=4]
+        .iter()
+        .map(|e| e["op"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        head,
+        vec![
+            "RunStart",
+            "Phase",
+            "Anchor",
+            "TreeListed",
+            "InventoryChunk"
+        ],
+        "事件链头部序列：{:?}",
+        events.iter().map(|e| &e["op"]).collect::<Vec<_>>()
+    );
+    // 每条事件带信封层时间戳
+    assert!(
+        events
+            .iter()
+            .all(|e| e["at"].as_str().is_some_and(|s| !s.is_empty())),
+        "每条事件必须带 at 时间戳"
+    );
+
+    // 盘点分片原文附件（提示词原文 + 模型响应原文——裁决溯源第一现场）
+    assert!(
+        run_dir.join("inventory").join("chunk_01.user.txt").exists(),
+        "盘点分片提示词原文必须留附件"
+    );
+    assert!(
+        run_dir
+            .join("inventory")
+            .join("chunk_01.attempt1.response.txt")
+            .exists(),
+        "盘点分片逐尝试响应原文必须留附件"
+    );
+    // 分片画像：输入目录数 = 该片 D 行数、一次尝试成功
+    let chunk = events
+        .iter()
+        .find(|e| e["op"] == "InventoryChunk")
+        .expect("InventoryChunk 事件");
+    assert_eq!(chunk["idx"], 1);
+    assert_eq!(chunk["total"], 1);
+    assert_eq!(chunk["dirs_in"], 2, "树内目录 = 根 '.' + src");
+    assert_eq!(chunk["attempts"], 1);
+    assert_eq!(chunk["ok"], true);
+}
+
+/// 早退失败臂（full 前备份 fail-closed）也必须留 Stop——留痕不能在
+/// RunStart 后断头。
+#[tokio::test]
+async fn run_journal_records_stop_on_early_failure() {
+    let stub = StubInvoker::auto().arc();
+    let rig = rig(stub);
+    write_file(&rig.code_root, "src/a.rs", "a");
+    // info_root 非空 → full 前走备份；备份根被文件占位 → 备份必败
+    std::fs::create_dir_all(&rig.info_root).unwrap();
+    std::fs::write(rig.info_root.join("old.md"), "上一代产物").unwrap();
+    let backups_root = backup_dir_of(&rig.engine.workspace);
+    std::fs::create_dir_all(backups_root.parent().unwrap()).unwrap();
+    std::fs::write(&backups_root, "not a dir").unwrap();
+
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    // 早退臂不落 meta（装配之前）——以留痕落盘为完成信号轮询
+    let runs_root = runs_dir_of(&rig.engine.workspace);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let events = loop {
+        if let Ok(mut it) = std::fs::read_dir(&runs_root)
+            && let Some(e) = it.next().and_then(|e| e.ok())
+        {
+            let p = e.path().join("journal.jsonl");
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                let evs: Vec<serde_json::Value> = raw
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .map(|l| serde_json::from_str(l).unwrap())
+                    .collect();
+                if evs.iter().any(|e| e["op"] == "Stop") {
+                    break evs;
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "早退失败 Stop 事件超时未落盘");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    assert_eq!(events[0]["op"], "RunStart");
+    assert_eq!(events[1]["op"], "Stop");
+    assert_eq!(events[1]["status"], "failed");
+    let reason = events[1]["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("全量前备份失败"),
+        "Stop 必须带失败原因原文：{reason}"
+    );
+    // fail-closed：上一代产物原样保留
+    assert!(rig.info_root.join("old.md").exists());
+    assert!(!rig.info_root.join("src/a.rs.md").exists());
+}
+
+/// 留痕保留 5 份（同 pair 前缀归组，镜像备份保留语义）。
+#[tokio::test]
+async fn run_journal_retention_keeps_five() {
+    let stub = StubInvoker::auto().arc();
+    let rig = rig(stub);
+    write_file(&rig.code_root, "src/a.rs", "a");
+    let prefix = run_dir_prefix(&root_of(&rig));
+    let runs_root = runs_dir_of(&rig.engine.workspace);
+    // 7 个陈旧假目录（时间戳老于本轮——字典序即时间序；形态与生产一致：
+    // chrono `%Y%m%d-%H%M%S%.3f` 的 19 位 ts + kind 词表，严格归属才认）
+    for i in 0..7 {
+        let d = runs_root.join(format!("{prefix}_20260101-000000.00{i}_full"));
+        std::fs::create_dir_all(d.join("inventory")).unwrap();
+    }
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    wait_status(&rig, "done", 20_000).await;
+    let remaining: Vec<String> = std::fs::read_dir(&runs_root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(&format!("{prefix}_")))
+        .collect();
+    assert_eq!(
+        remaining.len(),
+        RUN_JOURNAL_KEEP,
+        "同前缀留痕应只剩 5 份：{remaining:?}"
+    );
+    assert!(
+        remaining
+            .iter()
+            .any(|n| !n.starts_with(&format!("{prefix}_20260101"))),
+        "本轮真实留痕必须存活：{remaining:?}"
+    );
+}
+
+/// 留痕是 best-effort：目录不可用（runs 被文件占位）只降级不留痕，
+/// 任务照常完成——留痕失败绝不绑架生成任务。
+#[tokio::test]
+async fn run_journal_failure_does_not_block_task() {
+    let stub = StubInvoker::auto().arc();
+    let rig = rig(stub);
+    write_file(&rig.code_root, "src/a.rs", "a");
+    // runs 根被普通文件占位 → 留痕目录创建必然失败
+    let runs_root = runs_dir_of(&rig.engine.workspace);
+    std::fs::create_dir_all(runs_root.parent().unwrap()).unwrap();
+    std::fs::write(&runs_root, "not a dir").unwrap();
+
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    let meta = wait_status(&rig, "done", 20_000).await;
+    assert!(
+        rig.info_root.join("src/a.rs.md").exists(),
+        "任务必须照常完成"
+    );
+    assert!(meta.files.gap.is_empty());
+    // run_dir 仍落 meta（rel_label 纯词法），但目录内无 journal
+    assert!(meta.run_dir.is_some());
+    assert!(!runs_root.join("journal.jsonl").exists());
+}
+
+/// 盘点分片逐尝试留痕（成功路）：畸形响应两轮 + 第三轮成功——
+/// attempt1/2/3 三份原文都在场（畸形现场可查）、旧命名不复用、
+/// 事件 attempts=3/ok=true、留痕记调用器真名。
+#[tokio::test]
+async fn inventory_chunk_journal_keeps_each_attempt() {
+    let stub = StubInvoker::auto()
+        .garbage_inventory_first_k(2)
+        .with_model_name("stub-real-model")
+        .arc();
+    let rig = rig(stub);
+    write_file(&rig.code_root, "src/a.rs", "a");
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    let meta = wait_status(&rig, "done", 20_000).await;
+    let run_dir = rig
+        .engine
+        .workspace
+        .join(meta.run_dir.clone().expect("run_dir 落 meta"));
+    let inv = run_dir.join("inventory");
+    for name in [
+        "chunk_01.attempt1.response.txt",
+        "chunk_01.attempt2.response.txt",
+        "chunk_01.attempt3.response.txt",
+    ] {
+        assert!(inv.join(name).exists(), "逐尝试响应必须留附件：{name}");
+    }
+    let a1 = std::fs::read_to_string(inv.join("chunk_01.attempt1.response.txt")).unwrap();
+    let a3 = std::fs::read_to_string(inv.join("chunk_01.attempt3.response.txt")).unwrap();
+    assert!(a1.contains("这不是 JSON"), "attempt1 = 畸形响应原文：{a1}");
+    assert!(
+        !a3.contains("这不是 JSON") && a3.contains("dirs"),
+        "attempt3 = 合法裁决 JSON：{a3}"
+    );
+    assert!(
+        !inv.join("chunk_01.response.txt").exists(),
+        "旧命名（覆盖式单文件）不得复用"
+    );
+    let events = read_journal(&run_dir);
+    assert_eq!(
+        events[0]["model"], "stub-real-model",
+        "留痕记调用器真名（model_name 覆盖展示标签）"
+    );
+    let chunk = events
+        .iter()
+        .find(|e| e["op"] == "InventoryChunk")
+        .expect("InventoryChunk 事件");
+    assert_eq!(chunk["attempts"], 3);
+    assert_eq!(chunk["ok"], true);
+    assert!(chunk["error"].is_null(), "成功片不带 error");
+}
+
+/// 盘点分片逐尝试留痕（耗尽路）：三连畸形 → 任务诚实停车（paused +
+/// pause_reason），三份失败尝试原文全留、无 attempt4、事件 ok=false 带
+/// 解析错误、收尾 Stop 注记停车原因。
+#[tokio::test]
+async fn inventory_chunk_journal_keeps_failed_attempts() {
+    let stub = StubInvoker::auto().garbage_inventory_first_k(10).arc();
+    let rig = rig(stub);
+    write_file(&rig.code_root, "src/a.rs", "a");
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    let meta = wait_status(&rig, "paused", 20_000).await;
+    let reason = meta.pause_reason.clone().expect("停车原因必须落 meta");
+    assert!(
+        reason.contains("盘点分片 1/1 失败"),
+        "reason 注记失败分片：{reason}"
+    );
+    let run_dir = rig
+        .engine
+        .workspace
+        .join(meta.run_dir.clone().expect("run_dir 落 meta"));
+    let inv = run_dir.join("inventory");
+    for name in [
+        "chunk_01.attempt1.response.txt",
+        "chunk_01.attempt2.response.txt",
+        "chunk_01.attempt3.response.txt",
+    ] {
+        assert!(inv.join(name).exists(), "失败尝试也留原文：{name}");
+    }
+    assert!(!inv.join("chunk_01.attempt4.response.txt").exists());
+    let events = read_journal(&run_dir);
+    let chunk = events
+        .iter()
+        .find(|e| e["op"] == "InventoryChunk")
+        .expect("InventoryChunk 事件");
+    assert_eq!(chunk["attempts"], 3);
+    assert_eq!(chunk["ok"], false);
+    assert!(
+        chunk["error"].as_str().unwrap().contains("JSON"),
+        "error 带解析失败原文：{}",
+        chunk["error"]
+    );
+    let last = events.last().expect("Stop 压轴");
+    assert_eq!(last["op"], "Stop");
+    assert_eq!(last["status"], "paused");
+    assert!(
+        last["reason"].as_str().unwrap().contains("盘点分片"),
+        "Stop 注记停车原因：{}",
+        last["reason"]
+    );
+}
+
+/// 盘点漏裁 / 防御性纳入报警器：枚举 3 目录、裁决只覆盖 lib——
+/// InventoryDone 记 shown=3/missing=2（漏裁计数），选码逐文件留依据
+///（selected_files.txt），无记录文件单列 undecided 并注记防御性纳入。
+#[tokio::test]
+async fn inventory_missing_and_undecided_are_journaled() {
+    let preset = json!({"dirs":[
+        {"path":"lib","category":"third-party","include":true,"reason":"预设裁决"}
+    ]})
+    .to_string();
+    let stub = StubInvoker::auto().arc();
+    stub.inner.lock().unwrap().inventory_json = Some(preset);
+    let rig = rig(stub);
+    write_file(&rig.code_root, "lib/b.rs", "b");
+    write_file(&rig.code_root, "src/a.rs", "a");
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    let meta = wait_status(&rig, "done", 20_000).await;
+    let run_dir = rig
+        .engine
+        .workspace
+        .join(meta.run_dir.clone().expect("run_dir 落 meta"));
+    let events = read_journal(&run_dir);
+    let done_ev = events
+        .iter()
+        .find(|e| e["op"] == "InventoryDone")
+        .expect("InventoryDone 事件");
+    assert_eq!(done_ev["total_dirs"], 1, "裁决面只有 lib");
+    assert_eq!(done_ev["shown"], 3, "枚举面 = 根 '.' + lib + src");
+    assert_eq!(
+        done_ev["missing"], 2,
+        "漏裁 = 无裁决记录的目录数（'.' + src）"
+    );
+    let sel = events
+        .iter()
+        .find(|e| e["op"] == "SelectFiles")
+        .expect("SelectFiles 事件");
+    assert_eq!(
+        sel["undecided"], 1,
+        "src/a.rs 无任何祖先裁决 → 防御性纳入计数"
+    );
+    let basis =
+        std::fs::read_to_string(run_dir.join("selected_files.txt")).expect("选码依据留痕在场");
+    let lines: Vec<&str> = basis.lines().collect();
+    assert!(
+        lines.contains(&"lib/b.rs\tlib"),
+        "裁决依据逐文件留痕：{basis}"
+    );
+    assert!(
+        lines.contains(&"src/a.rs\t<无盘点记录·防御性纳入>"),
+        "防御性纳入显式注记：{basis}"
+    );
+}
+
+/// 删除留痕：孤儿伴生清扫逐条进 removed-orphan_companions.txt +
+/// Removed 事件（count 对账）。
+#[tokio::test]
+async fn removals_are_journaled_with_lists() {
+    let stub = StubInvoker::auto().arc();
+    let rig = rig(stub);
+    write_file(&rig.code_root, "src/a.rs", "a");
+    // 陈旧伴生：源文件已删、伴生还在 → full 孤儿清扫应删并留痕
+    std::fs::create_dir_all(rig.info_root.join("gone")).unwrap();
+    std::fs::write(rig.info_root.join("gone/x.rs.md"), "旧伴生").unwrap();
+
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    let meta = wait_status(&rig, "done", 20_000).await;
+    assert!(!rig.info_root.join("gone/x.rs.md").exists(), "孤儿伴生已删");
+    let run_dir = rig
+        .engine
+        .workspace
+        .join(meta.run_dir.clone().expect("run_dir 落 meta"));
+    let removed_raw =
+        std::fs::read_to_string(run_dir.join("removed-orphan_companions.txt")).unwrap();
+    assert!(
+        removed_raw.contains("gone/x.rs"),
+        "逐条清单记源路径：{removed_raw}"
+    );
+    let events = read_journal(&run_dir);
+    let rm = events
+        .iter()
+        .find(|e| e["op"] == "Removed" && e["reason"] == "orphan_companions")
+        .expect("Removed 事件");
+    assert_eq!(rm["count"], 1);
+}
+
+// ── 留痕 prune 严格归属（sanitize 前缀碰撞防线）──────────────────────────
+
+/// sanitize 前缀碰撞下 prune 不越界：`D:\work` 与 `D:\work\x` 的前缀
+/// `D__work` 是邻库目录名 `D__work_x_<ts>_<kind>` 的真前缀——裸
+/// starts_with 会把邻库留痕计数进来一起删（backup_belongs_to 同族教训）。
+#[test]
+fn run_dir_prune_respects_prefix_boundary() {
+    let root = tempfile::tempdir().unwrap();
+    let mk = |name: &str| {
+        std::fs::create_dir_all(root.path().join(name)).unwrap();
+    };
+    // 自族 6 簿（keep=5 应删字典序最旧 1 份）+ 邻族 3 簿（一个不许动）
+    // + 2 个非引擎形态杂物（严格归属不识别 → 不删，镜像备份面语义）。
+    // ts 形态与生产一致（8 位日期，严格归属才认）。
+    for (i, kind) in ["full", "resume", "incremental"]
+        .iter()
+        .cycle()
+        .take(6)
+        .enumerate()
+    {
+        mk(&format!("D__work_2026120{i}-120000.000_{kind}"));
+    }
+    for i in 0..3 {
+        mk(&format!("D__work_x_2026120{i}-120000.000_full"));
+    }
+    mk("D__work_randomjunk");
+    mk("D__workx_20261201-120000.000_full");
+
+    prune_run_dirs(root.path(), "D__work", RUN_JOURNAL_KEEP);
+
+    let left: Vec<String> = std::fs::read_dir(root.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    // 邻族 3 簿 + 2 杂物全在（裸 starts_with 会把邻族 3 簿连同自族 2 份
+    // 旧簿一起删——回归锁）。
+    for i in 0..3 {
+        assert!(
+            left.contains(&format!("D__work_x_2026120{i}-120000.000_full")),
+            "邻库留痕簿被 prune 误删：{left:?}"
+        );
+    }
+    assert!(
+        left.contains(&"D__work_randomjunk".to_string()),
+        "非引擎形态杂物不识别不删：{left:?}"
+    );
+    assert!(left.contains(&"D__workx_20261201-120000.000_full".to_string()));
+    // 自族：合法簿剩 5（最旧的 20261200 被删）+ 杂物 1。
+    assert!(
+        !left.contains(&"D__work_20261200-120000.000_full".to_string()),
+        "自族最旧簿应被 prune 删除：{left:?}"
+    );
+    // 注意不能用 starts_with("D__work_") 计数——邻族 D__work_x_… 同样
+    // 命中该前缀（正是本测试要防的碰撞语义）；用合法 ts 起始段计数。
+    assert_eq!(
+        left.iter()
+            .filter(|n| n.starts_with("D__work_2026"))
+            .count(),
+        5,
+        "自族剩合法簿 5：{left:?}"
+    );
+}
+
+/// `run_dir_belongs_to` 归属判定形态面：三类 kind 认、ts 形态校验、
+/// 前缀边界外拒。
+#[test]
+fn run_dir_belongs_to_shape_matrix() {
+    let ts = "20261208-120000.000";
+    // 合法三类
+    for kind in RUN_KINDS {
+        assert!(run_dir_belongs_to(&format!("P_{ts}_{kind}"), "P"));
+    }
+    // 前缀自身含 `_` 的 sanitize 形态
+    assert!(run_dir_belongs_to(&format!("D__work_{ts}_full"), "D__work"));
+    // 拒：裸前缀自身 / 未知 kind / ts 缺毫秒段 / 非日期段 / 尾段缺 ts /
+    // 邻库（前缀是另一 code root 的真前缀）
+    assert!(!run_dir_belongs_to("P", "P"));
+    assert!(!run_dir_belongs_to(&format!("P_{ts}_unknown"), "P"));
+    assert!(!run_dir_belongs_to("P_20261208_120000_full", "P"));
+    assert!(!run_dir_belongs_to("P_2026-1208-120000.000_full", "P"));
+    assert!(!run_dir_belongs_to(&format!("P_x_{ts}_full"), "P"));
+    assert!(!run_dir_belongs_to(
+        &format!("D__work_x_{ts}_full"),
+        "D__work"
+    ));
+}
+
+// ── 内容质量批（2026-12-08）：枢纽页喂入缩水保底 / 引擎导航节 /
+// 摘要输出校验 / Synth·FileDone 留痕补齐 ─────────────────────────────────
+
+fn child_page(info: &Path, dir: &str, body: &str) {
+    write_file(info, &format!("{dir}/TIANGONG.md"), body);
+}
+
+#[test]
+fn child_dir_rels_filters_and_sorts_direct_children() {
+    let listing = TreeListing {
+        dirs: vec![
+            "src/util".to_string(),
+            "src".to_string(),
+            "docs".to_string(),
+            ".".to_string(),
+            "src/deep/inner".to_string(),
+        ],
+        files: vec![],
+        truncated: false,
+    };
+    assert_eq!(
+        child_dir_rels(&listing, "."),
+        vec!["docs".to_string(), "src".to_string()]
+    );
+    // 只认直接子目录（parent_rel 是紧邻父）：孙目录 src/deep/inner 的
+    // 父是 src/deep，不算 src 的直接子目录（它由 src/deep 页自己喂）。
+    assert_eq!(
+        child_dir_rels(&listing, "src"),
+        vec!["src/util".to_string()]
+    );
+    assert!(child_dir_rels(&listing, "docs").is_empty());
+}
+
+/// 旧形态回归锁：48KB 字典序硬断把 crates/ 56 个子页喂到第 19 个后整份
+/// 丢弃（模型把其余写成「留白——详情待整理」假缺口）。缩水保底下 60 份
+/// 3KB 子页必须全部进场且全部计缩水。
+#[test]
+fn feed_child_docs_shrinks_instead_of_dropping() {
+    let info = TempDir::new().unwrap();
+    let mut docs = Vec::new();
+    for i in 0..60 {
+        let name = format!("c{i:02}");
+        child_page(
+            info.path(),
+            &name,
+            &format!("# 头部{name}\n{}", "x".repeat(3000)),
+        );
+        docs.push(name.clone());
+    }
+    let (sections, stats) = feed_child_docs(info.path(), &docs);
+    assert_eq!(stats.paged, 60);
+    assert_eq!(stats.clipped, 60, "每份 3KB 超均摊预算 → 全部计缩水");
+    for name in &docs {
+        assert!(
+            sections.contains(&format!("### 子目录 {name} 的 TIANGONG.md")),
+            "子页 {name} 被硬断丢弃（旧形态复发）"
+        );
+    }
+    assert!(sections.contains("缩水截取"));
+}
+
+#[test]
+fn feed_child_docs_no_clip_under_budget_and_empty_case() {
+    let info = TempDir::new().unwrap();
+    let docs = vec!["a".to_string(), "b".to_string()];
+    child_page(info.path(), "a", "# A\n内容甲");
+    child_page(info.path(), "b", "# B\n内容乙");
+    let (sections, stats) = feed_child_docs(info.path(), &docs);
+    assert_eq!((stats.paged, stats.clipped), (2, 0));
+    assert!(sections.contains("内容甲") && sections.contains("内容乙"));
+    assert!(!sections.contains("缩水截取"));
+    let (empty_sections, empty_stats) = feed_child_docs(info.path(), &[]);
+    assert!(empty_sections.is_empty());
+    assert_eq!(empty_stats.paged, 0);
+}
+
+#[test]
+fn child_page_first_line_strips_heading_and_cuts() {
+    let info = TempDir::new().unwrap();
+    assert_eq!(child_page_first_line(info.path(), "a"), None);
+    child_page(info.path(), "a", "\n\n# 模块 A：核心逻辑\n正文");
+    assert_eq!(
+        child_page_first_line(info.path(), "a").as_deref(),
+        Some("模块 A：核心逻辑")
+    );
+    child_page(info.path(), "b", &format!("# {}", "长".repeat(100)));
+    let got = child_page_first_line(info.path(), "b").unwrap();
+    assert!(got.ends_with('…'));
+    assert_eq!(got.chars().count(), 81, "80 字符 + 省略号");
+}
+
+#[test]
+fn build_child_listing_section_lists_all_with_first_lines() {
+    let info = TempDir::new().unwrap();
+    assert!(build_child_listing_section(info.path(), &[]).is_none());
+    child_page(info.path(), "a", "# 摘要一");
+    let section =
+        build_child_listing_section(info.path(), &["a".to_string(), "b".to_string()]).unwrap();
+    assert!(section.starts_with("## 子目录\n"));
+    assert!(section.contains("- `a/`：摘要一"));
+    assert!(
+        section.contains("- `b/`\n"),
+        "无子页目录只列名字：{section}"
+    );
+}
+
+#[test]
+fn strip_model_child_listing_exact_heading_only() {
+    assert_eq!(
+        strip_model_child_listing("# 根文档\n\n正文段。\n\n## 子目录\n- a/\n- b/\n"),
+        "# 根文档\n\n正文段。"
+    );
+    assert_eq!(strip_model_child_listing("正文\n###子目录\n垃圾"), "正文");
+    // 内容性标题（材料节标题同形态）不误吃
+    let keep = "# 报告\n\n## 子目录文档\n材料里有一节。\n";
+    assert_eq!(strip_model_child_listing(keep), keep.trim_end());
+    assert_eq!(strip_model_child_listing("正文段。"), "正文段。");
+}
+
+#[test]
+fn summary_is_chatter_matrix() {
+    // 真实事故同款（cluster-uat main.rs 首试回复，多词齐现）
+    let real = "无法提供摘要：该文件并非新的待摘要文件。若您希望我重新生成该文件的摘要，请明确确认；也可以直接请提供下一个文件。";
+    assert!(summary_is_chatter(real));
+    // 单命中 + 短文本 → 推脱
+    assert!(summary_is_chatter("若您希望继续，请回复。"));
+    // 单命中但长文本（正文引用中文注释）→ 不误伤
+    let long_quoting = format!(
+        "摘要：该文件实现了审批流。开头注释「请明确确认」……{}",
+        "详".repeat(500)
+    );
+    assert!(!summary_is_chatter(&long_quoting));
+    // 零命中 → 正常摘要
+    assert!(!summary_is_chatter("摘要：src/lib.rs——核心调度逻辑说明。"));
+}
+
+#[test]
+fn strip_outer_code_fence_matrix() {
+    // 整篇围栏剥除（真实事故形态：4 篇整篇包在 ```markdown 里）
+    assert_eq!(
+        strip_outer_code_fence("```markdown\n# 标题\n正文。\n```"),
+        "# 标题\n正文。"
+    );
+    // 未闭合围栏不动（store.rs.md 事故形态）
+    let unclosed = "```rust\nfn main() {}\n";
+    assert_eq!(strip_outer_code_fence(unclosed), unclosed);
+    // 围栏闭合后还有正文不动
+    let trailing = "```\n代码\n```\n后续说明。";
+    assert_eq!(strip_outer_code_fence(trailing), trailing);
+    // 正文内围栏不动（首行非围栏）
+    let inner = "# 标题\n```rust\nfn a() {}\n```\n结尾。";
+    assert_eq!(strip_outer_code_fence(inner), inner);
+    // 裸三行围栏剥除
+    assert_eq!(strip_outer_code_fence("```\n短内容\n```"), "短内容");
+    // 两行以内不动
+    assert_eq!(strip_outer_code_fence("```\n短\n"), "```\n短\n");
+}
+
+#[test]
+fn mark_if_cut_matrix() {
+    let long_cut = format!("开头。{}", "中".repeat(2100));
+    let marked = mark_if_cut(&long_cut);
+    assert!(marked.contains("[摘要可能因输出上限被截断]"));
+    // 正常收笔（终止标点）不误标
+    let long_ok = format!("{}。", "文".repeat(2100));
+    assert_eq!(mark_if_cut(&long_ok), long_ok);
+    let short = "短摘要。";
+    assert_eq!(mark_if_cut(short), short);
+}
+
+/// 推脱首试被弃置重试：二试正常摘要记 done，journal FileDone 带
+/// attempts=2 + 摘要字符数。
+#[tokio::test]
+async fn chatter_summary_rejected_then_retried() {
+    let stub = StubInvoker::auto().chatter_first_k(1).arc();
+    let rig = rig(stub);
+    write_file(&rig.code_root, "src/a.rs", "a");
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    let meta = wait_status(&rig, "done", 20_000).await;
+    assert!(meta.files.done.contains(&"src/a.rs".to_string()));
+    assert!(meta.files.gap.is_empty());
+    let comp = std::fs::read_to_string(rig.info_root.join("src/a.rs.md")).unwrap();
+    assert!(comp.starts_with("摘要："), "落盘的必须是正常摘要：{comp}");
+    let run_dir = rig.engine.workspace.join(meta.run_dir.as_deref().unwrap());
+    let events = read_journal(&run_dir);
+    let done_ev = events
+        .iter()
+        .find(|e| e["op"] == "FileDone" && e["path"] == "src/a.rs")
+        .expect("journal 必须有 src/a.rs 的 FileDone");
+    assert_eq!(done_ev["attempts"], 2, "首试推脱弃置，二试成功");
+    assert_eq!(done_ev["chars"], comp.chars().count());
+}
+
+/// 全部尝试都推脱 → 进 gap 且原因自带「推脱」（不静默吞）。
+#[tokio::test]
+async fn chatter_summary_all_attempts_fail_gaps_with_reason() {
+    let stub = StubInvoker::auto().chatter_first_k(99).arc();
+    let rig = make_rig(stub, |mut b| {
+        b["tiangong"]["file_retry"] = json!(1);
+        b
+    });
+    write_file(&rig.code_root, "src/a.rs", "a");
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    let meta = wait_status(&rig, "done", 20_000).await;
+    assert!(meta.files.done.is_empty());
+    assert_eq!(meta.files.gap.len(), 1);
+    assert!(
+        meta.files.gap[0].reason.contains("推脱"),
+        "gap 原因须自带定性：{}",
+        meta.files.gap[0].reason
+    );
+}
+
+/// 引擎确定性导航节：根页恰一个「## 子目录」节（stub 不写该节），
+/// 带子页首行描述；Synth 留痕带喂入三计数 + 输出字符数 + 追加旗标。
+#[tokio::test]
+async fn synth_journal_records_child_feed_and_listing() {
+    let stub = StubInvoker::auto().arc();
+    let rig = rig(stub);
+    write_file(&rig.code_root, "src/lib.rs", "pub fn a() {}");
+    rig.engine.generate(&root_of(&rig), GenMode::Full).unwrap();
+    let meta = wait_status(&rig, "done", 20_000).await;
+    let run_dir = rig.engine.workspace.join(meta.run_dir.as_deref().unwrap());
+    let events = read_journal(&run_dir);
+    let root_synth = events
+        .iter()
+        .find(|e| e["op"] == "Synth" && e["dir"] == ".")
+        .expect("journal 必须有根目录 Synth");
+    assert_eq!(root_synth["children_total"], 1);
+    assert_eq!(root_synth["children_paged"], 1);
+    assert_eq!(root_synth["children_clipped"], 0);
+    assert_eq!(root_synth["listing_appended"], true);
+    assert!(root_synth["output_chars"].as_u64().unwrap() > 0);
+    let root_doc = std::fs::read_to_string(rig.info_root.join("TIANGONG.md")).unwrap();
+    assert_eq!(root_doc.matches("## 子目录").count(), 1, "导航节恰一份");
+    assert!(
+        root_doc.contains("- `src/`：综合文档"),
+        "导航行带子页首行：{root_doc}"
+    );
 }

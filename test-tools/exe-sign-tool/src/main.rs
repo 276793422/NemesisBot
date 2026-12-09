@@ -134,7 +134,7 @@ fn main() -> Result<()> {
         Cmd::Sign { keys, target, out } => {
             let mat = bundle::SigningMaterial::load(&keys)?;
             let content = std::fs::read(&target)?;
-            // v4 Authenticode（S5-1）：PE → Certificate Table，ELF/raw → v4
+            // v4 Authenticode：PE → Certificate Table，ELF/raw → v4
             // footer 载体（分派在 sign_content_v4 内，与 verify 同源）。
             let signed =
                 verify::sign_content_v4(&content, &mat.leaf_sk, now_secs(), &mat.chain(), None)?;

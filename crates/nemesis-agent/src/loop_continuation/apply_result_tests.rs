@@ -4,7 +4,7 @@
 //! user 兜底；③ 合成快照→user 兜底；④ task_failed→"Error:" 文本。
 //! 另加：②.5 assistant tool_calls 在场但 tool 轮缺席→紧随后补 tool 轮
 //! （l5 复扫哨兵依赖）、图片引用补挂、幂等覆盖、dangling 兜底不产 tool turn、
-//! ⑤ 埋没聚焦（T8 并发回归根修：marker 不在尾部→替换+尾部聚焦轮）。
+//! ⑤ 埋没聚焦（并发回归根修：marker 不在尾部→替换+尾部聚焦轮）。
 
 use super::Applied;
 use super::apply_real_result_to_history;
@@ -173,7 +173,7 @@ fn repeated_delivery_overwrites_latest() {
     assert_eq!(tool.content, "第二版（最新）");
 }
 
-/// ⑤ 埋没聚焦（T8 并发回归根修）：marker 轮在场但不在历史尾部（并发
+/// ⑤ 埋没聚焦（并发回归根修）：marker 轮在场但不在历史尾部（并发
 /// 窗口内后续用户轮先跑完，尾部拖着别的任务的未决 async marker）→
 /// 原位替换 + 尾部补聚焦 user turn——模型按尾部作答，聚焦轮保证回复
 /// 对准被续行任务。

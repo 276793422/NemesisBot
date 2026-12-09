@@ -46,6 +46,13 @@ pub enum SecurityAction {
         #[command(subcommand)]
         action: RulesAction,
     },
+    /// （#38 链式访问控制）Manage chain policies
+    /// ({user → agent → tool/resource} 完整路径约束；声明命中的工具/实例
+    /// 必须全链匹配任一条，否则送审批卡；未声明工具不受影响)
+    Chains {
+        #[command(subcommand)]
+        action: ChainsAction,
+    },
     /// Manage saved approval rules (always-allow memory)
     Approvals {
         #[command(subcommand)]
@@ -71,6 +78,12 @@ pub enum SecurityAction {
     /// Reset security config to defaults
     #[command(name = "config-reset")]
     ConfigReset,
+    /// Run an environment baseline check now (#12; report to logs/security_baseline/)
+    Baseline,
+    /// Run a behavior baseline analysis now (#54; report to logs/behavior_baseline/)
+    Behavior,
+    /// Run a per-user behavior baseline analysis now (#55 UEBA; report to logs/user_behavior_baseline/)
+    UserBehavior,
     /// （引入）：安全校准——样本批量重放过规则
     /// 管线（**永不执行**），对照人工标注与（可选）guardian LLM 二审，产出
     /// 一致性报告到 workspace/logs/calibration/<ts>/（不改任何配置）。
@@ -154,6 +167,11 @@ pub enum RulesAction {
         operation: String,
         /// Target to test against rules
         target: String,
+        /// Resource instance identity to test against rules
+        /// (skill:<slug> / mcp:<server> / plugin:<slug>; rules with a
+        /// `resource` constraint are skipped when omitted)
+        #[arg(long)]
+        resource: Option<String>,
     },
 }
 
@@ -164,6 +182,51 @@ pub enum ApprovalsAction {
     List,
     /// Clear all saved approval rules
     Clear,
+}
+
+/// （#38 链式访问控制）链条声明管理动作。
+#[derive(clap::Subcommand)]
+pub enum ChainsAction {
+    /// List declared chains
+    List,
+    /// Add a chain rule (four glob dimensions; empty = unconstrained;
+    /// `tool` is the applicability anchor and must be non-empty)
+    Add {
+        /// Tool name glob (e.g. `web_fetch`, `mcp_*`)
+        #[arg(long)]
+        tool: String,
+        /// Resource instance glob (skill:<slug> / mcp:<server> / plugin:<slug>)
+        #[arg(long, default_value = "")]
+        resource: String,
+        /// Initiating user glob (e.g. `human`, `cluster:*`)
+        #[arg(long, default_value = "")]
+        user: String,
+        /// Source channel glob (e.g. `web`, `telegram`, `cluster`)
+        #[arg(long, default_value = "")]
+        source: String,
+        /// Comment
+        #[arg(long, default_value = "")]
+        comment: String,
+    },
+    /// Remove a chain rule by list index (1-based from `chains list`)
+    Remove {
+        /// Chain index
+        index: usize,
+    },
+    /// Preview chain evaluation for a request (PASS / APPROVAL / PASS-UNCONSTRAINED)
+    Test {
+        /// Tool name to test
+        tool: String,
+        /// Resource instance identity to test
+        #[arg(long, default_value = "")]
+        resource: String,
+        /// Initiating user to test
+        #[arg(long, default_value = "")]
+        user: String,
+        /// Source channel to test
+        #[arg(long, default_value = "")]
+        source: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -563,6 +626,7 @@ fn cmd_rules_test(
     rule_type: &str,
     operation: &str,
     target: &str,
+    resource: Option<&str>,
 ) -> Result<()> {
     if !VALID_RULE_TYPES.contains(&rule_type) {
         println!(
@@ -593,6 +657,10 @@ fn cmd_rules_test(
     println!("  Section:    {} ({})", section, rule_type);
     println!("  Operation:  {}", operation);
     println!("  Target:     {}", target);
+    println!(
+        "  Resource:   {}",
+        resource.unwrap_or("(未给——资源约束规则不参与)")
+    );
     println!();
 
     // CMD-01 对齐：与运行时 auditor 相同的 deny→ask→allow 三遍扫 +
@@ -649,6 +717,19 @@ fn cmd_rules_test(
                     continue;
                 }
                 let pattern = rule.get("pattern").and_then(|v| v.as_str()).unwrap_or("*");
+                // （#37 实例级权限）资源闸与 auditor 同源
+                // （`match_resource_rule`）：实例规则不打身份不明的请求
+                // （--resource 缺席 → 资源约束规则整体不参与，与运行时
+                // 「请求身份缺席 = 实例规则不命中」同一语义）。
+                let rule_resource = rule.get("resource").and_then(|v| v.as_str()).unwrap_or("");
+                if !rule_resource.is_empty() {
+                    let req_res = resource.unwrap_or("");
+                    if req_res.is_empty()
+                        || !nemesis_security::matcher::match_resource_rule(rule_resource, req_res)
+                    {
+                        continue;
+                    }
+                }
                 if pattern_matches(bucket, pattern) {
                     matched = Some((i, pattern.to_string(), action.to_string()));
                     break;
@@ -714,8 +795,179 @@ fn cmd_rules_test(
 }
 
 // ---------------------------------------------------------------------------
-// Approvals
+// （#38 链式访问控制）Chains sub-commands
 // ---------------------------------------------------------------------------
+
+/// 读盘上 chains 数组（真相源 = config.security.json 顶层键 `chains`）。
+fn read_chains(security_cfg: &std::path::Path) -> Result<Vec<serde_json::Value>> {
+    let cfg = read_rules_config(security_cfg)?;
+    Ok(cfg
+        .get("chains")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default())
+}
+
+fn cmd_chains_list(security_cfg: &std::path::Path) -> Result<()> {
+    let chains = read_chains(security_cfg)?;
+    println!("Chain Policies (#38 链式访问控制)");
+    println!("=====================================");
+    println!("File: {}", security_cfg.display());
+    if chains.is_empty() {
+        println!("(empty — 链条闸关闭，所有工具维持原样)");
+        return Ok(());
+    }
+    for (i, c) in chains.iter().enumerate() {
+        let g = |k: &str| {
+            c.get(k)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("*（任意）")
+        };
+        println!(
+            "  [{}] tool='{}' resource='{}' user='{}' source='{}'",
+            i + 1,
+            g("tool"),
+            g("resource"),
+            g("user"),
+            g("source")
+        );
+        if let Some(comment) = c
+            .get("comment")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            println!("      comment: {comment}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_chains_add(
+    security_cfg: &std::path::Path,
+    tool: &str,
+    resource: &str,
+    user: &str,
+    source: &str,
+    comment: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        !tool.trim().is_empty(),
+        "tool 是适用域锚点，必须非空（如 --tool web_fetch / --tool \"mcp_*\"）"
+    );
+    let _cfg_serial = nemesis_config::config_write_lock();
+    let mut cfg = read_rules_config(security_cfg)?;
+    let entry = serde_json::json!({
+        "tool": tool,
+        "resource": resource,
+        "user": user,
+        "source": source,
+        "comment": comment,
+    });
+    if !cfg.get("chains").is_some_and(|v| v.is_array()) {
+        cfg["chains"] = serde_json::Value::Array(vec![]);
+    }
+    cfg.get_mut("chains")
+        .and_then(|v| v.as_array_mut())
+        .expect("chains array ensured above")
+        .push(entry);
+    write_rules_config(security_cfg, &cfg)?;
+    println!("Chain added: tool='{tool}' resource='{resource}' user='{user}' source='{source}'");
+    println!("（运行中 gateway 需重启或重载 config.security.json 后生效）");
+    Ok(())
+}
+
+fn cmd_chains_remove(security_cfg: &std::path::Path, index: usize) -> Result<()> {
+    anyhow::ensure!(index >= 1, "index 从 1 开始（chains list 的编号）");
+    let _cfg_serial = nemesis_config::config_write_lock();
+    let mut cfg = read_rules_config(security_cfg)?;
+    let arr = cfg
+        .get_mut("chains")
+        .and_then(|v| v.as_array_mut())
+        .ok_or_else(|| anyhow::anyhow!("no chains declared"))?;
+    anyhow::ensure!(
+        index <= arr.len(),
+        "index {index} 超界（当前 {} 条）",
+        arr.len()
+    );
+    let removed = arr.remove(index - 1);
+    write_rules_config(security_cfg, &cfg)?;
+    println!("Removed chain [{index}]: {}", removed);
+    Ok(())
+}
+
+/// `security chains test` 预览：与 runtime `evaluate_chains` 同一真相源
+/// （matcher::match_resource_rule / match_chain_dim 薄委托）。三臂输出：
+/// PASS-UNCONSTRAINED（无适用链条）/ PASS（第 N 条全配）/ APPROVAL（适用
+/// 但无一全配 → 审批卡）。
+fn cmd_chains_test(
+    security_cfg: &std::path::Path,
+    tool: &str,
+    resource: &str,
+    user: &str,
+    source: &str,
+) -> Result<()> {
+    use nemesis_security::matcher::{match_chain_dim, match_resource_rule};
+    let chains = read_chains(security_cfg)?;
+    println!("Chain Policy Test");
+    println!("  tool='{tool}' resource='{resource}' user='{user}' source='{source}'");
+    let mut any_applicable = false;
+    for (idx, c) in chains.iter().enumerate() {
+        let dim = |k: &str| c.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        let c_tool = dim("tool");
+        let c_resource = dim("resource");
+        let c_user = dim("user");
+        let c_source = dim("source");
+        if c_tool.is_empty() || !match_resource_rule(c_tool, tool) {
+            continue;
+        }
+        let resource_ok = c_resource.is_empty()
+            || (!resource.is_empty() && match_resource_rule(c_resource, resource));
+        if !resource_ok {
+            continue;
+        }
+        any_applicable = true;
+        let user_ok = match_chain_dim(c_user, user);
+        let source_ok = match_chain_dim(c_source, source);
+        println!(
+            "  chain [{}] tool✓ resource{} user{} source{}",
+            idx + 1,
+            if c_resource.is_empty() {
+                "=*"
+            } else if resource_ok {
+                "✓"
+            } else {
+                "✗"
+            },
+            if c_user.is_empty() {
+                "=*"
+            } else if user_ok {
+                "✓"
+            } else {
+                "✗"
+            },
+            if c_source.is_empty() {
+                "=*"
+            } else if source_ok {
+                "✓"
+            } else {
+                "✗"
+            },
+        );
+        if user_ok && source_ok {
+            println!("  Result: PASS (chain [{}] fully matches)", idx + 1);
+            println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+            return Ok(());
+        }
+    }
+    if any_applicable {
+        println!("  Result: APPROVAL（适用链条无一全配 → 审批卡人工裁决）");
+    } else {
+        println!("  Result: PASS-UNCONSTRAINED（无适用链条，维持原样）");
+    }
+    println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    Ok(())
+}
 
 fn cmd_approve(security_cfg: &std::path::Path, id: &str) -> Result<()> {
     let pending_path = security_cfg
@@ -911,8 +1163,209 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
     let home = common::resolve_home(local);
     let cfg_path = common::config_path(&home);
     let security_cfg = common::security_config_path(&home);
+    // #59 静态加密：审计读面（security audit show/export/denied 直读链
+    // 文件）需要 DEK provider——装配点同款 setup（幂等：DEK 已在 vault
+    // 则跳过生成；总闸关 = 零副作用；vault 打不开 = WARN + 信封行按原
+    // 串放行被解析跳过，CLI 不炸不挂——vault_runtime 全族不交互 prompt）。
+    // compliance 闸（批 0 编译裁剪）：storage_enc_setup 模块 security ×
+    // compliance 双闸——security-only 下 utils 侧为 no-op stub，无需装配。
+    #[cfg(all(feature = "security", feature = "compliance"))]
+    crate::storage_enc_setup::setup(&home);
 
     match action {
+        // #12 环境基线核查（W3 批二 2026-12-05）：CLI 手动触发，与 WSAPI
+        // baseline.run 同源（manual 不受 security.baseline.enabled 闸——
+        // 显式意志）。沙盒探针随 sandbox feature 注入（字符串解耦映射）。
+        SecurityAction::Baseline => {
+            // compliance 闸（批 0 编译裁剪）：#12 环境基线 = W3 合规
+            // 增强包射程——裁剪态诚实报缺（枚举变体仍在，穷尽性保持）。
+            #[cfg(feature = "compliance")]
+            {
+                let raw = std::fs::read_to_string(&cfg_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                let workspace = common::workspace_path(&home);
+                #[cfg(feature = "sandbox")]
+                let probe: Option<Box<nemesis_security::baseline::SandboxProbe>> = {
+                    let hp = home.clone();
+                    Some(Box::new(move || {
+                        let (s, d) = nemesis_sandbox::baseline_probe(&hp);
+                        (
+                            nemesis_security::baseline::CheckStatus::from_str_lossy(s),
+                            d,
+                        )
+                    }))
+                };
+                #[cfg(not(feature = "sandbox"))]
+                let probe: Option<Box<nemesis_security::baseline::SandboxProbe>> = None;
+                let report = nemesis_security::baseline::run_baseline(
+                    &workspace,
+                    &home,
+                    &raw,
+                    "manual",
+                    probe.as_deref(),
+                );
+                println!(
+                    "🛡️ Environment Baseline ({})  —  {}",
+                    report.ts, report.trigger
+                );
+                println!(
+                    "   pass={} warn={} fail={} info={}",
+                    report.summary.pass,
+                    report.summary.warn,
+                    report.summary.fail,
+                    report.summary.info
+                );
+                for item in &report.items {
+                    let icon = match item.status {
+                        nemesis_security::baseline::CheckStatus::Pass => "✔",
+                        nemesis_security::baseline::CheckStatus::Warn => "⚠",
+                        nemesis_security::baseline::CheckStatus::Fail => "✘",
+                        nemesis_security::baseline::CheckStatus::Info => "ℹ",
+                    };
+                    println!("  [{icon}] {:<18} {}", item.id, item.detail);
+                }
+                println!(
+                    "   报告: {}",
+                    workspace
+                        .join("logs")
+                        .join(nemesis_security::baseline::REPORT_DIR)
+                        .display()
+                );
+            }
+            #[cfg(not(feature = "compliance"))]
+            println!(
+                "环境基线核查（security baseline）属合规增强包：当前构建未编译 security-compliance feature，子命令不可用"
+            );
+        }
+        // #54 行为统计基线（W5 2026-12-05）：CLI 手动触发，与 WSAPI
+        // security.behavior.run 同源（manual 不受 security.behavior_baseline
+        // .enabled 闸——显式意志）。阈值配置现读主 config.json（与 gateway
+        // 循环同源）。
+        SecurityAction::Behavior => {
+            // compliance 闸（批 0 编译裁剪）：#54 行为基线 = W5 合规
+            // 增强包射程——裁剪态诚实报缺。
+            #[cfg(feature = "compliance")]
+            {
+                let workspace = common::workspace_path(&home);
+                let cfg = nemesis_config::BehaviorBaselineConfig::read_from(&cfg_path)
+                    .unwrap_or_default();
+                let report =
+                    nemesis_security::behavior::run_behavior_baseline(&workspace, "manual", &cfg);
+                println!(
+                    "📊 Behavior Baseline ({})  —  {}",
+                    report.ts, report.trigger
+                );
+                println!(
+                    "   基线 {} 天总事件={}（活跃 {} 天）  今日={}（denied={}）  样本闸={}",
+                    report.baseline.window_days,
+                    report.baseline.total,
+                    report.baseline.valid_days,
+                    report.today.total,
+                    report.today.denied,
+                    if report.baseline_immature {
+                        "未达（建立期——只落报告不告警）"
+                    } else {
+                        "已达"
+                    }
+                );
+                if report.skipped_lines > 0 {
+                    println!(
+                        "   ⚠ 链解析跳行 {}（#59 信封 DEK 缺席 / 损坏行）",
+                        report.skipped_lines
+                    );
+                }
+                if report.deviations.is_empty() {
+                    println!("   ✔ 无阈值偏离");
+                } else {
+                    for d in &report.deviations {
+                        println!("  [⚠] {:<18} {}", d.kind, d.detail);
+                    }
+                }
+                println!(
+                    "   报告: {}",
+                    workspace
+                        .join("logs")
+                        .join(nemesis_security::behavior::REPORT_DIR)
+                        .display()
+                );
+            }
+            #[cfg(not(feature = "compliance"))]
+            println!(
+                "行为统计基线（security behavior）属合规增强包：当前构建未编译 security-compliance feature，子命令不可用"
+            );
+        }
+        // #55 UEBA（W5）：用户维度切片（复用 #54 基建：同一阈值族/同一样本
+        // 闸/同一告警面）。manual 不受 enabled 闸；匿名（空 user）不进用户
+        // 维度——聚合无语义，全局维度已覆盖。
+        SecurityAction::UserBehavior => {
+            // compliance 闸（批 0 编译裁剪）：#55 UEBA = W5 合规增强
+            // 包射程——裁剪态诚实报缺。
+            #[cfg(feature = "compliance")]
+            {
+                let workspace = common::workspace_path(&home);
+                let cfg = nemesis_config::BehaviorBaselineConfig::read_from(&cfg_path)
+                    .unwrap_or_default();
+                let report = nemesis_security::behavior::run_user_behavior_baseline(
+                    &workspace, "manual", &cfg,
+                );
+                println!(
+                    "📊 User Behavior Baseline ({})  —  {}",
+                    report.ts, report.trigger
+                );
+                println!(
+                    "   用户数={}  报告条目={}{}  链跳行={}",
+                    report.users_analyzed,
+                    report.users.len(),
+                    if report.truncated {
+                        "（已截断，只显示今日量前 100）"
+                    } else {
+                        ""
+                    },
+                    report.skipped_lines
+                );
+                if report.users.is_empty() {
+                    println!("   ✔ 链中无非空 user 事件（匿名流量不进用户维度）");
+                } else {
+                    for u in &report.users {
+                        if u.deviations.is_empty() {
+                            println!(
+                                "   ✔ {:<24} 今日={} denied={} 基线={}（{} 天）",
+                                u.user,
+                                u.today_total,
+                                u.today_denied,
+                                u.baseline_total,
+                                if u.baseline_immature {
+                                    "建立期"
+                                } else {
+                                    "成熟"
+                                }
+                            );
+                        } else {
+                            println!(
+                                "  [⚠] {:<24} 今日={} denied={} 基线={}",
+                                u.user, u.today_total, u.today_denied, u.baseline_total
+                            );
+                            for d in &u.deviations {
+                                println!("       {:<18} {}", d.kind, d.detail);
+                            }
+                        }
+                    }
+                }
+                println!(
+                    "   报告: {}",
+                    workspace
+                        .join("logs")
+                        .join(nemesis_security::behavior::USER_REPORT_DIR)
+                        .display()
+                );
+            }
+            #[cfg(not(feature = "compliance"))]
+            println!(
+                "用户行为基线（security user-behavior）属合规增强包：当前构建未编译 security-compliance feature，子命令不可用"
+            );
+        }
         SecurityAction::Status => {
             println!("🛡️ Security Status");
             println!("===============");
@@ -1174,7 +1627,10 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
                     if let Ok(data) = std::fs::read_to_string(&audit_path) {
                         let lines: Vec<&str> = data.lines().collect();
                         for line in lines.iter().rev().take(limit) {
-                            if let Ok(evt) = serde_json::from_str::<serde_json::Value>(line) {
+                            // #59：信封行解密后再解析（DEK 缺席=原串放行=跳行）。
+                            let line = nemesis_utils::storage_enc::decrypt_line(line);
+                            if let Ok(evt) = serde_json::from_str::<serde_json::Value>(line.trim())
+                            {
                                 println!(
                                     "  [{}] {} / {} -> {} ({})",
                                     evt.get("timestamp").and_then(|v| v.as_str()).unwrap_or("?"),
@@ -1200,7 +1656,9 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
                     let entries: Vec<serde_json::Value> = data
                         .lines()
                         .filter(|l| !l.trim().is_empty())
-                        .filter_map(|l| serde_json::from_str(l).ok())
+                        // #59：信封行解密后再解析（导出即脱密同语义）。
+                        .map(|l| nemesis_utils::storage_enc::decrypt_line(l).into_owned())
+                        .filter_map(|l| serde_json::from_str(&l).ok())
                         .collect();
                     let export = serde_json::json!({
                         "exported_at": chrono::Local::now().to_rfc3339(),
@@ -1227,7 +1685,9 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
                         let denied: Vec<_> = data
                             .lines()
                             .filter(|l| !l.trim().is_empty())
-                            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                            // #59：信封行解密后再过滤（DEK 缺席=原串放行=跳行）。
+                            .map(|l| nemesis_utils::storage_enc::decrypt_line(l).into_owned())
+                            .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
                             .filter(|e| {
                                 e.get("decision").and_then(|v| v.as_str()) == Some("denied")
                             })
@@ -1322,7 +1782,31 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
                 rule_type,
                 operation,
                 target,
-            } => cmd_rules_test(&security_cfg, &rule_type, &operation, &target)?,
+                resource,
+            } => cmd_rules_test(
+                &security_cfg,
+                &rule_type,
+                &operation,
+                &target,
+                resource.as_deref(),
+            )?,
+        },
+        SecurityAction::Chains { action } => match action {
+            ChainsAction::List => cmd_chains_list(&security_cfg)?,
+            ChainsAction::Add {
+                tool,
+                resource,
+                user,
+                source,
+                comment,
+            } => cmd_chains_add(&security_cfg, &tool, &resource, &user, &source, &comment)?,
+            ChainsAction::Remove { index } => cmd_chains_remove(&security_cfg, index)?,
+            ChainsAction::Test {
+                tool,
+                resource,
+                user,
+                source,
+            } => cmd_chains_test(&security_cfg, &tool, &resource, &user, &source)?,
         },
         SecurityAction::Approve { id } => cmd_approve(&security_cfg, &id)?,
         SecurityAction::Deny { id, reason } => {

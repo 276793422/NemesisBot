@@ -18,7 +18,7 @@ fn tail_file_missing_is_empty() {
 
 #[test]
 fn tail_file_non_utf8_lossy_not_empty() {
-    // F30 回归锁（2026-11-15 五审）：中文 Windows 上浏览器 stderr 是本地
+    // 回归锁（2026-11-15 五审）：中文 Windows 上浏览器 stderr 是本地
     // 代码页（GBK）——旧 read_to_string 严格 UTF-8 读取 Err → 尾部静默变
     // 空串，诊断现场整段丢失。字节读 + lossy 后 ASCII 骨架（路径/端口/
     // 错误码）保真。GBK 字节 =「中文错误 port 9222」。
@@ -35,7 +35,7 @@ fn tail_file_non_utf8_lossy_not_empty() {
 
 #[test]
 fn summary_projects_alive_dead_state() {
-    // F27 回归锁（2026-11-15 五审）：summary 的 alive 字段随 exited 旗标
+    // 回归锁（2026-11-15 五审）：summary 的 alive 字段随 exited 旗标
     // 翻转——用户手关窗口后 reaper ms 级置位，前端「已退出」渲染数据源。
     use crate::driver::DriverKind;
     let s = super::BrowserSession::test_with("bT", DriverKind::Edge, false, 1);
@@ -62,7 +62,7 @@ fn kill_process_bogus_pid_is_noop() {
     kill_process(u32::MAX);
 }
 
-// --- pid=0 守卫（F36，2026-11-15 六审）---
+// --- pid=0 守卫（2026-11-15 六审）---
 
 #[test]
 fn process_alive_zero_pid_is_false() {
@@ -78,7 +78,7 @@ fn kill_process_zero_pid_is_noop() {
     kill_process(0);
 }
 
-// --- 孤儿窗口收养（F37，2026-11-15 六审）---
+// --- 孤儿窗口收养（2026-11-15 六审）---
 
 /// 假 CDP HTTP 端点（收养探针打 GET /json/version；先读请求再写响应——
 /// 带未读数据 close 时 Windows 发 RST 冲掉响应，见 F28 坑位实录）。
@@ -100,7 +100,7 @@ fn spawn_canned_version_server() -> u16 {
 
 #[tokio::test]
 async fn spawn_adopts_orphan_browser_via_live_port_file() {
-    // F37 回归锁：端口文件在 + 端点活 = 不 spawn 直接收养（pid=0、端口
+    // 回归锁：端口文件在 + 端点活 = 不 spawn 直接收养（pid=0、端口
     // 来自文件、预清理不删文件）。executable 是不存在的路径——收养臂不
     // 触碰它，spawn 臂才会「启动浏览器」失败。
     use crate::cdp::DEVTOOLS_PORT_FILE;

@@ -820,7 +820,7 @@ fn seed_meta(ws: &std::path::Path, stem: &str, body: &str) {
     std::fs::write(dir.join(format!("{stem}.meta.json")), body).unwrap();
 }
 
-/// scope 分流（D5 回归锁）：sidecar `project_id` 非空 = 项目会话；
+/// scope 分流（回归锁）：sidecar `project_id` 非空 = 项目会话；
 /// sidecar 缺席 / project_id 空 / project_id 非字符串 / sidecar 损坏 JSON
 /// = 对话会话（诚实缺省）。对话 scope 收前三类，项目 scope 只收项目会话
 /// ——行互不串流。
@@ -930,7 +930,7 @@ fn collect_dialogue_after_wrapper_is_dialogue_scope() {
     assert_eq!(wrapper[0].content, "对话行");
 }
 
-/// v3 批次 6 双根聚合（D20 回归锁）：树内会话 chat_log（锚 meta + typed
+/// v3 批次 6 双根聚合（回归锁）：树内会话 chat_log（锚 meta + typed
 /// 树）与平面文件同权入采集；同 stem 平面残留剔除（树内是读面真相）；
 /// 树内条目的 scope 分流走虚拟平面路径（锚 meta 恒平面位）。
 #[test]

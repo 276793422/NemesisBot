@@ -20,7 +20,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-// #47 隔离章键（W2 批三）：与 nemesis_memory::quarantine::META_QUARANTINE
+// 隔离章键（批三）：与 nemesis_memory::quarantine::META_QUARANTINE
 // 同源字面量——JSONL 直读臂在 memory feature 关闭时也要能识别既有章
 // （章随 metadata 持久化，读面不依赖 manager 在场）。
 #[cfg(feature = "memory")]
@@ -168,7 +168,7 @@ impl ModuleHandler for MemoryHandler {
                 let content = crate::handlers::get_str(&data, "content")?;
                 self.entries_update(workspace, &id, &content, ctx).await
             }
-            // #47 隔离管理面（W2 批三）：清单（全内容 + 章）+ 人工放行
+            // 隔离管理面（批三）：清单（全内容 + 章）+ 人工放行
             // （摘章 → 召回恢复；episodic 臂归 memory_tools 工具面）。
             "entries.quarantine_list" => self.entries_quarantine_list(workspace, ctx).await,
             "entries.quarantine_release" => {
@@ -326,6 +326,47 @@ fn migrate_legacy_vector_store(workspace: &str) {
         ),
         Err(e) => tracing::warn!("[Memory] legacy vector store migration failed: {}", e),
     }
+}
+
+/// 态势视图隔离区在押数（2026-12-05）。读路径单一真相源 =
+/// `entries_quarantine_list` 同款双臂镜像（manager 在场且 vector 启用走
+/// manager；否则 JSONL 摘章扫描——臂条件与 entries_store 同源，vector 关
+/// 时 manager store 读空会假「为空」）。读失败 = None（security 侧投影
+/// available:false 诚实降级，不猜 0）。唯一消费方 = security handler
+/// `overview` 态势段——定义随消费方挂 security 闸（批 0 四组合矩阵实捕：
+/// security-off 组合下 dead_code）。
+#[cfg(feature = "security")]
+pub(crate) async fn quarantine_count(
+    workspace: &str,
+    ctx: &crate::ws_router::RequestContext,
+) -> Option<u64> {
+    #[cfg(feature = "memory")]
+    if let Some(mgr) = ctx.state.memory_manager.as_ref()
+        && mgr.is_vector_enabled()
+    {
+        return mgr.list_quarantined().await.ok().map(|v| v.len() as u64);
+    }
+    let jsonl_path = vector_store_jsonl_path(workspace);
+    let content = std::fs::read_to_string(&jsonl_path).ok()?;
+    Some(
+        content
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                if line.is_empty() {
+                    return None;
+                }
+                serde_json::from_str::<serde_json::Value>(line).ok()
+            })
+            // 章位键字面量与 META_QUARANTINE 同源（该 const cfg(memory) 门控，
+            // 本函数两 feature 形态共用 fallback 臂）。
+            .filter(|e| {
+                e.get("metadata")
+                    .and_then(|m| m.get("quarantine"))
+                    .is_some()
+            })
+            .count() as u64,
+    )
 }
 
 /// Read the `memory.enabled` field from the main config.json.
@@ -1071,7 +1112,7 @@ impl MemoryHandler {
                         continue;
                     }
                     if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) {
-                        // #47 隔离章过滤：JSONL 直读臂与 manager 臂同口径（召回面
+                        // 隔离章过滤：JSONL 直读臂与 manager 臂同口径（召回面
                         // 不见隔离条目；章随 metadata 持久化）。
                         if entry
                             .get("metadata")
@@ -1117,7 +1158,7 @@ impl MemoryHandler {
         // prefetch) and persists via the adapter at the manager's own JSONL.
         // Pre-fix this command raw-appended to <workspace>/memory/vector/ —
         // a path no reader ever loaded.
-        // #47 隔离批：走 store_entry_checked——命中照常入库（隔离态），
+        // 隔离批：走 store_entry_checked——命中照常入库（隔离态），
         // 命中章投影给前端做诚实回执。
         #[cfg(feature = "memory")]
         if let Some(mgr) = ctx.state.memory_manager.as_ref()
@@ -1160,7 +1201,7 @@ impl MemoryHandler {
         let id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Local::now().to_rfc3339();
 
-        // #47 隔离批（fallback 臂同源）：manager 在场（vector 关）也过内容闸
+        // 隔离批（fallback 臂同源）：manager 在场（vector 关）也过内容闸
         // ——命中照常落 JSONL 但盖章（章随 metadata 持久化，召回面识别）。
         let mut metadata = serde_json::Map::new();
         let mut quarantined = false;
@@ -1367,7 +1408,7 @@ impl MemoryHandler {
                 nemesis_memory::types::MemoryType::LongTerm,
                 content.to_string(),
             );
-            // #47 隔离批：编辑 = 内容变更 → 重新过内容闸（store_entry_checked
+            // 隔离批：编辑 = 内容变更 → 重新过内容闸（store_entry_checked
             // 语义同 entries_store；命中照常入库隔离态 + 章投影）。
             let (new_id, hit) = mgr
                 .store_entry_checked(entry)
@@ -1389,7 +1430,7 @@ impl MemoryHandler {
         Err("强化记忆未启用，无法编辑条目（需要重新生成向量）；可删除后重新添加".to_string())
     }
 
-    /// #47 隔离清单（管理面）：manager 在场走 `list_quarantined`（keyword +
+    /// 隔离清单（管理面）：manager 在场走 `list_quarantined`（keyword +
     /// vector 合并视图，全内容不截断章）；manager 缺席回落 JSONL 直扫
     /// （quarantine 章键过滤——章随 metadata 持久化，读面不依赖 manager）。
     async fn entries_quarantine_list(
@@ -1465,7 +1506,7 @@ impl MemoryHandler {
         ))
     }
 
-    /// #47 人工放行：摘章（manager 在场走 `release_quarantined` 双存储同步；
+    /// 人工放行：摘章（manager 在场走 `release_quarantined` 双存储同步；
     /// manager 缺席 = JSONL 行级改写摘章）。未隔离/不存在 = 诚实错误。
     async fn entries_quarantine_release(
         &self,

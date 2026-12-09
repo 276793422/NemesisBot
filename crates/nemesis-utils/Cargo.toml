@@ -19,6 +19,11 @@ parking_lot = { workspace = true }
 regex = { workspace = true }
 # instance_identity（W1 #31）：实例身份 UUID v4 生成。
 uuid = { workspace = true }
+# storage_enc（#59 静态加密）：行级信封 AES-256-GCM + nonce/ct 的 base64。
+# 纯 Rust 零 C 依赖（guest musl 交叉构建安全）；optional 随 compliance
+# feature 进出（裁剪态 = stub，两依赖整体退出编译图）。
+aes-gcm = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # B10（2026-10-18 存储韧性）：SQLite 打开面前置守卫模块的可选依赖——
 # 只有启用 `sqlite-preflight` feature 的消费方（nemesis-data / nemesis-board）
@@ -30,6 +35,14 @@ rusqlite = { workspace = true, optional = true }
 encoding_rs = "0.8"
 
 [features]
+# 安全合规增强包开关（批 0 编译裁剪，2026-12-06；默认关 opt-in——2026-12-06
+# 晚用户拍板翻转默认态，由 nemesisbot `security-compliance` 总开关显式转发）：
+# 射程 = storage_enc（#59 静态加密）+ prompt_eval（#16 提示词安全观测）两个
+# W1-W6 模块。裁剪态 = storage_enc 同名 no-op shim（行为 =「总闸关」逐字节
+# 一致：encrypt 恒明文、decrypt 恒透传——对增强版存量信封行诚实投影不可读）、
+# prompt_eval 模块整体退出编译。
+default = []
+compliance = ["dep:aes-gcm", "dep:base64"]
 sqlite-preflight = ["dep:rusqlite"]
 # 同 sqlite-preflight 模式：只有启用 `http` 的消费方才把 reqwest（含 ring C 代码）
 # 拉进依赖图，未启用方零成本。

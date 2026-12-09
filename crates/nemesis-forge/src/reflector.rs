@@ -414,7 +414,7 @@ impl Reflector {
             let total_tool_calls: usize = eligible.iter().map(|t| t.tool_steps.len()).sum();
             stats.avg_tool_calls_per_round = total_tool_calls as f64 / total_rounds.max(1.0);
 
-            // 步级时长池化（D2 同语义：轨迹级 span 会被长会话拉爆）。
+            // 步级时长池化（同语义：轨迹级 span 会被长会话拉爆）。
             let total_step_ms: i64 = eligible
                 .iter()
                 .flat_map(|t| t.tool_steps.iter())

@@ -53,7 +53,7 @@ fn validate_keeps_good_rules_and_collects_warnings() {
         fs_rule("dup", "C:/x", None), // id 重复（首条在前）
         fs_rule("dup", "C:/y", None), // id 重复（本条剔除）
         {
-            // 未知 kind（P1 放行集 fs/webhook/proc/sys 之外）→ 剔除。
+            // 未知 kind（放行集 fs/webhook/proc/sys 之外）→ 剔除。
             let mut r = fs_rule("kind", "C:/x", None);
             r.watch.kind = "quantum".to_string();
             r

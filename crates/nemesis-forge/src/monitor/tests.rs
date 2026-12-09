@@ -304,7 +304,7 @@ fn test_avg_rounds_empty() {
 
 #[test]
 fn test_success_rate() {
-    // 步级池化（D2）：sum(ok steps) / sum(all steps)。轨迹 1 = 1 失败步，
+    // 步级池化：sum(ok steps) / sum(all steps)。轨迹 1 = 1 失败步，
     // 轨迹 2/3 = 各 1 成功步 → 2/3。旧轨迹级「无 signals = 成功」语义
     // （单步失败拖垮整轨 20 步成功）已废。
     let traces = [
@@ -318,7 +318,7 @@ fn test_success_rate() {
 
 #[test]
 fn test_avg_duration() {
-    // 步级池化（D2）：跨轨迹步级 duration 均值 = (100+200+300)/3 = 200。
+    // 步级池化：跨轨迹步级 duration 均值 = (100+200+300)/3 = 200。
     // 旧轨迹级 first→last span 均值已废（长会话单次工具失败拉爆整轨）。
     let traces = [
         make_trace_with_steps(&[(true, 100)]),
@@ -1228,7 +1228,7 @@ fn test_build_conversation_traces_empty_input() {
 
 #[test]
 fn test_build_conversation_traces_single_session_multi_tools() {
-    // D2 事件粒度：total_rounds 只数 llm_turn 事件（tool_call 不计轮——
+    // 事件粒度：total_rounds 只数 llm_turn 事件（tool_call 不计轮——
     // 旧「事件总数代理」把工具密集会话的轮数灌水）；duration_ms = 会话
     // last−first 事件时间戳；ToolStep.duration_ms 从事件 data 提取。
     let events = vec![
@@ -1316,7 +1316,7 @@ fn test_build_conversation_traces_failure_emits_tool_error_signal() {
 
 #[test]
 fn test_build_conversation_traces_groups_by_session_in_order() {
-    // D2：各会话 total_rounds = 各自 llm_turn 事件数；插入序保持
+    // 各会话 total_rounds = 各自 llm_turn 事件数；插入序保持
     // （首次出现序）。
     let events = vec![
         make_trace_event(
@@ -1389,7 +1389,7 @@ fn test_build_conversation_traces_unparseable_timestamps_zero_duration() {
 
 #[test]
 fn test_build_conversation_traces_missing_tool_field_skips_step() {
-    // D2 新语义三面覆盖：缺 tool 字段的 tool_call 不产步也不计轮
+    // 新语义三面覆盖：缺 tool 字段的 tool_call 不产步也不计轮
     // （total_rounds 只数 llm_turn——旧「事件总数代理」已废）；
     // 正常 tool_call 只产步不计轮；llm_turn 只计轮不产步。
     let events = vec![
@@ -1479,11 +1479,11 @@ fn test_evaluate_outcomes_insufficient_does_not_overwrite_efficacy() {
     assert_eq!(after.samples_after, first.samples_after);
 }
 
-// ---- 缺陷整改批次新增单测（D1 跨偏移 / D3 长会话跨部署点）----
+// ---- 缺陷整改批次新增单测（跨偏移 / D3 长会话跨部署点）----
 
 #[test]
 fn test_ts_before_cross_offset_moment_order() {
-    // D1：双侧可解析 = 时刻序（跨时区偏移书写正确分桶）。
+    // 双侧可解析 = 时刻序（跨时区偏移书写正确分桶）。
     // 2026-10-22T10:00:00+08:00 与 2026-10-22T02:00:00Z 是同一时刻 →
     // 不严格早于（分桶落在 after 侧）。
     assert!(!ts_before(
@@ -1513,7 +1513,7 @@ fn test_ts_before_cross_offset_moment_order() {
 
 #[test]
 fn test_evaluate_artifact_splits_long_session_across_deploy_point() {
-    // D3 事件级切分：长命会话跨部署点 → 单条 matched trace 的
+    // 事件级切分：长命会话跨部署点 → 单条 matched trace 的
     // tool_steps / round_ts 按 deploy_time 拆 ≤2 条子轨迹，两侧非空各自
     // 成样本（旧行为整条轨迹挂 before 名下，稀释 after 指标）。
     let registry = Arc::new(Registry::new(crate::types::RegistryConfig::default()));
@@ -1582,7 +1582,7 @@ fn test_evaluate_artifact_splits_long_session_across_deploy_point() {
         o.sample_size_before, 1,
         "before 桶 = 部署点前事件切出的 1 条子轨迹"
     );
-    // 步级池化（D2）：before 1/2 成功；after 3/3 成功。
+    // 步级池化：before 1/2 成功；after 3/3 成功。
     assert!((o.success_before - 0.5).abs() < 1e-9);
     assert!((o.success_after - 1.0).abs() < 1e-9);
     // 拆桶后轮数 = 各侧 round_ts 计数（before 1 轮 / after 2 轮），

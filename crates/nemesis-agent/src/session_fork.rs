@@ -60,10 +60,10 @@ pub struct ForkInfo {
     pub kept_messages: usize,
     /// chat_log rows excluded from the fork (source keeps them).
     pub dropped_messages: usize,
-    /// WS9/P18：被排除内容中的完整 user 轮数（`dropped_messages` 行换算
+    /// 被排除内容中的完整 user 轮数（`dropped_messages` 行换算
     /// 成轮）——分支摘要触发阈值（≥3 轮）的判定输入。
     pub dropped_user_turns: usize,
-    /// F4（2026-09-26 复查）：被排除行的 **fork 时刻快照**（本次调用自己
+    /// （2026-09-26 复查） 被排除行的 **fork 时刻快照**（本次调用自己
     /// 读到的 rows[cut..]）。消费方（分支摘要生成）必须用它而不是回头重
     /// 读源日志——fork 与重读之间源会话若有新行落盘（活会话异步回复），
     /// kept_messages 计数切片到新日志会把 fork 之后的内容混进「遗弃转写」。
@@ -368,7 +368,7 @@ pub fn fork_session_opts(
         format!("写入新会话失败: {e}，fork 已完整回退（源会话未受影响）——请重试")
     })?;
 
-    // Boundary events on BOTH keys (U9 sidecar; new key = fresh ledger).
+    // Boundary events on BOTH keys (sidecar; new key = fresh ledger).
     chat_log::append_boundary_event(
         source_key,
         "session_fork_out",
@@ -389,7 +389,7 @@ pub fn fork_session_opts(
         ),
     );
 
-    // E4 (2026-09-05): 记录 fork 血缘到新 key 的 sidecar meta（parent +
+    // (2026-09-05): 记录 fork 血缘到新 key 的 sidecar meta（parent +
     // forked_at_turn）。Upsert 语义——随后 fork endpoint 写 title 时保留
     // 这两字段；旧 meta 文件（只有 title）不受影响。independent 形态跳过
     // （fork_session_opts 文档：生来无父分支）。
@@ -400,9 +400,9 @@ pub fn fork_session_opts(
     Ok(ForkInfo {
         kept_messages: cut,
         dropped_messages: total - cut,
-        // WS9/P18：丢弃行的完整 user 轮数（分支摘要阈值判定输入）。
+        // 丢弃行的完整 user 轮数（分支摘要阈值判定输入）。
         dropped_user_turns: row_user_turn_count(&rows[cut..]),
-        // F4：遗弃行快照随 ForkInfo 带出（见字段 doc）。
+        // 遗弃行快照随 ForkInfo 带出（见字段 doc）。
         dropped_rows: rows[cut..].to_vec(),
         at_turn: at,
         source_key: source_key.to_string(),

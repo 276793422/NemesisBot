@@ -1,9 +1,9 @@
 //! BrowserManager：会话注册表 + 操作事件环形缓冲（日志子页签「编排操作路」
 //! 数据源）+ 浏览器选择解析（计划 D3/D14/D15）。
 //!
-//! 选择解析序（D3）：显式配置（prefs.kind / prefs.executable）> Chrome（检测
+//! 选择解析序：显式配置（prefs.kind / prefs.executable）> Chrome（检测
 //! 到 = 用户主动安装的偏好信号）> 平台保底（Windows=Edge 系统组件必在；
-//! Linux=chromium）。Firefox 二期（D14）：选中即诚实报错，不进默认序。
+//! Linux=chromium）。Firefox 二期：选中即诚实报错，不进默认序。
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -106,7 +106,7 @@ impl BrowserManager {
         (self.prefs_getter)()
     }
 
-    /// 浏览器选择解析（D3 解析序）→ (kind, executable)。Firefox 二期诚实
+    /// 浏览器选择解析（解析序）→ (kind, executable)。Firefox 二期诚实
     /// 报错（kind 臂 + custom 两臂都闸，见 [`gecko_family_rejection`]）；
     /// 全未检出诚实报错（带已探测清单）。
     pub fn resolve_browser(
@@ -196,7 +196,7 @@ impl BrowserManager {
     ) -> Result<Arc<BrowserSession>, String> {
         let t0 = std::time::Instant::now();
         let (kind, executable) = self.resolve_browser(kind_override, executable_override)?;
-        // profile 单实例闸（F16，2026-11-15 三审）：同 kind 活体已在场则
+        // profile 单实例闸（2026-11-15 三审）：同 kind 活体已在场则
         // 诚实拒绝——profile 目录按 kind 定死（`<home>/browser/<slug>`），
         // 双实例撞同一 user-data-dir（SingletonLock 冲突：二号进程把 URL
         // 转发给一号后自退 = spawn 假失败；锁损坏形态 = cookie 库损坏）。

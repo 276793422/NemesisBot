@@ -435,7 +435,7 @@ pub(crate) async fn init_agent(
     // sender 全部 drop（gateway 收尾 SharedResources 释放）→ recv() Closed；
     // estop 冻结由 estop watcher（set_enabled → enqueue no-op）承担，泵不接
     // estop——release 后泵还活着，观察面无缝恢复（插件体系复查
-    // #1：此前泵从未接线，观察者插件在生产 gateway 收不到任何事件）。
+    // 此前泵从未接线，观察者插件在生产 gateway 收不到任何事件）。
     #[cfg(feature = "plugins-wasm")]
     if let Some(ref pm) = shared_resources.plugin_manager
         && let Some(ref tx) = shared_resources.agent_event_tx

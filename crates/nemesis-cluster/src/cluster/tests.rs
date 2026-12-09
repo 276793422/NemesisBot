@@ -5430,7 +5430,7 @@ fn test_with_workspace_respects_user_set_id() {
     assert!(!content.contains("node-")); // no auto-generated id
 }
 
-// F9(a) 回归锁（60s 地址池翻摆节拍器根修，2026-11-26 生产实锤）：
+// (a) 回归锁（60s 地址池翻摆节拍器根修，2026-11-26 生产实锤）：
 // 探针身份合入不得重排既有可用地址。生产时序：rendezvous 先以 iroh 形态
 // 入册 → G2 探针成功 → apply_probe_announce 携自报 LAN 地址合入。修复前
 // 池从载荷重建 = LAN 顶池头（iroh 池尾）→ 云端跨网盲取首个 → SYN 黑洞
@@ -5929,7 +5929,7 @@ fn test_merge_real_node_info_updates_address_for_dynamic_peer() {
     assert_eq!(p.base.address, "10.0.0.77:9000");
 }
 
-// F9(a) 第二漏斗回归锁：merge_real_node_info（web nodes.ping 身份合入）
+// (a) 第二漏斗回归锁：merge_real_node_info（web nodes.ping 身份合入）
 // 动态节点既有地址保序在前、自报数组只许追加——整组替换曾把 rendezvous
 // 入册的 iroh 兜底通路整个逐出池（比池尾降级更狠：iroh 直接消失）。
 #[test]
@@ -12605,7 +12605,7 @@ fn test_pick_auto_route_exploratory_neutral() {
 }
 
 // -----------------------------------------------------------------------
-// a（W2 #2）：security_level 节点身份携带（peers.toml 手工声明 →
+// a：security_level 节点身份携带（peers.toml 手工声明 →
 // announce wire → 注册表 → state.toml 持久化）。语义族同 tier：
 // 手工声明、无条件覆盖合并、静态身份回读。
 // -----------------------------------------------------------------------

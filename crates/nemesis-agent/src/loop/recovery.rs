@@ -334,13 +334,13 @@ impl AgentLoop {
                 // /model/reason 字段，不可被 partial 内容伪造。
                 let is_stream_interrupted = is_stream_interrupted_error(&err_lower);
                 let is_transport_connect_error = err_lower.contains("connect error");
-                // B29（2026-11-06 设计 §1.2 D2）：触发条件 = 分类器
+                // （2026-11-06 设计 §1.2 D2） 触发条件 = 分类器
                 // ContextOverflow ∪ 收窄后词表（token/context/length）。
                 // - 并集：providers 侧 classify 已把 overflow 文案族
                 //   （"prompt is too long"/中文「输入长度超出」等，单一
                 //   真相源 nemesis-utils::llm_error_class）归入
-                //   ContextOverflow——词表盲区由分类器补齐（G3）；
-                // - 词表去 "invalid"（G2 根修）：Format 类错误
+                //   ContextOverflow——词表盲区由分类器补齐；
+                // - 词表去 "invalid"（根修）：Format 类错误
                 //   （"invalid request format: ..."）不再误入压缩环承受
                 //   2 次必败重呼 + summary cache 被强制推进的破坏性副作用；
                 //   含 invalid 的 overflow 文案由 D1 文案族覆盖
@@ -818,7 +818,7 @@ impl AgentLoop {
             }
             // Force-compress: advance the summary cache (tail → SMALL_K_FORCE,
             // then → 0 on a second pass). History is not mutated.
-            // B29（2026-11-06 设计 §1.2 D3，G4 根修）：消费 force_compression
+            // （2026-11-06 设计 §1.2 D3，G4 根修） 消费 force_compression
             // 的返回值（bool 在参数化形态 force_compression_opts；prefer_small
             // =false 维持自动路径主模型语义，N2 注记同源）——false = 无可推进
             // 内容（tail 已到底/边界不可前移，未触达 LLM），上下文未变，重呼
@@ -1769,6 +1769,13 @@ impl AgentLoop {
                             api_base: String::new(),
                         })
                         .await;
+                        self.emit_llm_request_started(
+                            context,
+                            active_model,
+                            r_msgs.len(),
+                            r_tools.len(),
+                            turns_used + 1,
+                        );
                         let mut r_estop_rx = self.security.subscribe();
                         // ②A：hook 重呼同样包超时（cancel/estop 臂不
                         // 变，仍可打断超时等待）。

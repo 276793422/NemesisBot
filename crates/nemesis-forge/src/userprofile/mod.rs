@@ -103,10 +103,10 @@ impl SweepStats {
 /// sweeps_since_reflect 计数）、独立临界区落盘。scope 隔离：单 scope 失败
 /// warn 跳过，另一 scope 照常跑（学习侧旁路面，两个画像互不拖死）。
 ///
-/// 全局信号源（D6）：todos / 终端命令 / 遥测 / signals.jsonl / events.jsonl
+/// 全局信号源：todos / 终端命令 / 遥测 / signals.jsonl / events.jsonl
 /// rewind 计数不随会话分流（无会话归属，无法判 scope），只进对话 scope
 /// 信号流；项目 scope 只吃对话行纯函数挖掘器。教训/观察/ledger 三队列
-/// （D7）保持全局单文件，两个 scope 的反思共用同一知识底座。
+/// 保持全局单文件，两个 scope 的反思共用同一知识底座。
 ///
 /// 并发纪律（BUG-20261209-016）：本入口**无**在飞闸（测试专用裸入口）；
 /// 生产调用方（定时 tick / WSAPI 手动触发）必须走 [`sweep_once_exclusive`]。
@@ -215,7 +215,7 @@ pub fn sweep_once_exclusive(
     sweep_once_opts(cfg_path, workspace, rt, caller, opts)
 }
 
-/// 单 scope 的完整 sweep（D4）：独立快照/证据窗/行流/反思门/临界区/水线。
+/// 单 scope 的完整 sweep：独立快照/证据窗/行流/反思门/临界区/水线。
 fn sweep_scope_once(
     up_cfg: &nemesis_config::UserProfileConfig,
     workspace: &Path,
@@ -277,7 +277,7 @@ fn sweep_scope_once(
     signals.extend(mining::delegation_candidates(&rows));
     signals.extend(mining::work_domain_candidates(&rows));
     signals.extend(mining::model_switch_candidates(&rows));
-    // 全局信号源（D6，仅对话 scope）：todos / 终端 / 遥测 / signals.jsonl /
+    // 全局信号源（仅对话 scope）：todos / 终端 / 遥测 / signals.jsonl /
     // events rewind 无会话归属，不随会话分流。
     if scope == store::ProfileScope::Dialogue {
         // 返工节奏（批 B ⑨，rewind 用户读法）：rewind 计数 = events.jsonl
@@ -327,7 +327,7 @@ fn sweep_scope_once(
         }
     }
 
-    // LLM 反思通道（G1 重构）：持久化计数器到顶 **或** 窗内新增用户消息
+    // LLM 反思通道（重构）：持久化计数器到顶 **或** 窗内新增用户消息
     // ≥ min_new 触发；反思输入 = last_reflect_ms 之后的行（fallback 全窗）。
     // 失败/跳过**不清计数器**（计数器只表达「距上次成功反思的 sweep 数」
     // ——失败重置会让永不成功的反思通道永远够不到 20-sweep 闸）。

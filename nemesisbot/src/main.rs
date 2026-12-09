@@ -127,6 +127,15 @@ mod conflict_resolver;
 /// ——nemesis-connectors 整包随它进出（连带 nemesis-security）。
 #[cfg(feature = "connectors")]
 mod connector_tools;
+/// 5.3b 常态化内容安全巡检（批 5 2026-12-06）：gateway 装配期 spawn 周期
+/// 任务——内置题库（content_safety::bank）逐题喂出站审查漏斗（直调
+/// `review_outbound_with`，不经 agent 侧包装、不推进惩戒台账/审计链），
+/// 逐域命中面统计落 `logs/content_safety_patrol/` 台账。排程间隔
+/// `content_safety.patrol_interval_secs`（缺省 86400，0=关）。security ×
+/// compliance 双闸（批 0 编译裁剪）：消费 SecurityPlugin（security）+
+/// content_safety 漏斗（compliance）。
+#[cfg(all(feature = "security", feature = "compliance"))]
+mod content_safety_patrol;
 /// （凭据 vault）：凭据索要卡 broker——值不 transit 通道。
 /// 门控随 vault_runtime（security feature off = 无 vault 可落，卡片无意义；
 /// 触发点槽空走原错误路径零回归）。
@@ -156,6 +165,12 @@ mod estop_follower;
 /// rules 管理命令在所有平台可用）。
 #[cfg(feature = "eval")]
 mod eval_assessor;
+/// 自动加固（安全图谱）：eval 风险结论 → LLM 加固建议生成/落盘/
+/// 人工确认写回。模块本体纯逻辑跨平台（apply 是纯文件操作），生成侧
+/// 只被 Windows-only 的 eval 评估链调用。eval × compliance 双闸（批 0
+/// 编译裁剪 2026-12-06）：W5 合规增强包射程——eval-only 组合下整模块缺席。
+#[cfg(all(feature = "eval", feature = "compliance"))]
+mod eval_hardening;
 #[cfg(feature = "eval")]
 mod eval_worker;
 /// broadcast 事件收尾排干（Lagged 穿透）—— NDJSON 与 ACP update
@@ -238,7 +253,7 @@ mod loop_state_tool;
 /// 暴露给 Claude Code / Cursor 等客户端；式装配与 gateway 同源
 /// （安全 8 层全量生效，MCP 出口不是安全旁路）。
 mod mcp_serve;
-/// #47 记忆投毒隔离的内容闸桥（W2 批三）：注入检测 + eval 规则双信号
+/// 记忆投毒隔离的内容闸桥（批三）：注入检测 + eval 规则双信号
 /// 扫描，挂 `MemoryManager::set_content_gate`——可疑记忆入库隔离留取证。
 #[cfg(all(feature = "memory", feature = "security"))]
 mod memory_content_gate;
@@ -302,6 +317,13 @@ mod review_ledger;
 /// 与 commands::security 同闸。
 #[cfg(feature = "security")]
 mod security_calibrate;
+/// 处置联动执行器（批一）：#53 安全事件流 pre-rule tap 消费面——
+/// 窗口阈值判定 + 四动作（看板评论/worker 暂停派发/自动禁插件/自动禁
+/// 技能）+ 审计留痕 + 集群 pause/resume RPC handler 构造。缺省全关。
+/// security × compliance 双闸（批 0 编译裁剪 2026-12-06）：消费
+/// SecurityPlugin（security）+ alert/baseline/behavior 增强面（compliance）。
+#[cfg(all(feature = "security", feature = "compliance"))]
+mod security_response;
 /// SecurityPlugin 构造统一定义（gateway /
 /// headless `run` 共用，安全 9 层在无端口形态不降级）。
 mod security_setup;
@@ -309,12 +331,19 @@ mod security_setup;
 /// 人类闸=编排内 CRITICAL 审批卡）。主 loop 专属注册，编译闸=selfupdate。
 #[cfg(feature = "selfupdate")]
 mod selfupdate_tool;
-/// B38：残留会话组归档提示 sweep——灰组（项目已移除）/ inactive 组
+/// 残留会话组归档提示 sweep——灰组（项目已移除）/ inactive 组
 /// （注册表在、项目目录消失）纯扫描 + 报告（logs/maintenance/
 /// session-groups.json），零删除（会话是用户数据），启动扫一次 + 每 6h 一拍。
 mod session_group_sweeper;
 /// 会话执行统计聚合器（事件泵 + loop sink + 读侧）。
 mod session_stats;
+/// 静态加密（批二）装配点：`security.storage_encryption` 配置 →
+/// DEK provision（vault:storage/<component>）+ provider 注册。security ×
+/// compliance 双闸（批 0 编译裁剪 2026-12-06）：vault 宿主（security）+
+/// nemesis-utils::storage_enc 真实现（compliance；utils 侧裁剪态以 no-op
+/// stub 顶替，明文照旧）。
+#[cfg(all(feature = "security", feature = "compliance"))]
+mod storage_enc_setup;
 /// （devtool-upgrade）：Dashboard 审批管理器——auditor 的
 /// require_approval 走 dashboard 审批卡（AgentEvent 广播 + WSAPI respond）。
 /// 太微子系统 FFI 桥接层（2026-11-13 静态直链形态）：nemesis-taiwei 不再
@@ -1203,7 +1232,7 @@ async fn run_command(cli: Cli) -> Result<()> {
             let use_default = default || args.iter().any(|a| a == "default");
             let home = common::resolve_home(cli.local);
 
-            // `onboard template <场景>`（#5 安全模板）：分级 × 场景安全预设。
+            // `onboard template <场景>`（安全模板）：分级 × 场景安全预设。
             if let Some(pos) = args.iter().position(|a| a == "template") {
                 let scenario_str = args.get(pos + 1).map(String::as_str).unwrap_or("");
                 let scenario =
@@ -1607,7 +1636,10 @@ pub(crate) static APPROVAL_AUTO_SLOT_LOCK: std::sync::Mutex<()> = std::sync::Mut
 // （native warn 态检查读到 plugin_bridge 注入的 dev DLL
 // 路径，Allow 携带对象断言假红）。持锁跨整个用例体（env 必须活到用例内
 // 的 loader/闸读取完成）。获取侧 poison-aware，同上约定。
-#[cfg(test)]
+// 批 0 编译裁剪：三消费面（plugin_bridge / plugin_bootstrap_tests /
+// native_plugins_tests enforce 臂）全在 plugins-wasm 门后——锁随消费方
+// 同门，无插件构建下静态缺席（否则 dead_code 警告）。
+#[cfg(all(test, feature = "plugins-wasm"))]
 pub(crate) static WASM_HOST_DLL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // 全局 vault resolver 槽（nemesis_config 进程单例）触碰类测试的共享串行锁

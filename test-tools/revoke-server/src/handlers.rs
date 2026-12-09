@@ -349,7 +349,7 @@ pub async fn sign_upload(
         (sk, certs, vk)
     };
 
-    // v4 Authenticode 签发（S5-2）：PE → CMS + Certificate Table，ELF/raw → CMS +
+    // v4 Authenticode 签发：PE → CMS + Certificate Table，ELF/raw → CMS +
     // v4 footer 载体（分派在 sign_content_v4 内，与 verify 同源）；证书集随签名走。
     let signed_file = nemesis_verify::verify::sign_content_v4(
         &file_bytes,

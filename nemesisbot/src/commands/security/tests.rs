@@ -5,6 +5,7 @@
 #![allow(clippy::await_holding_lock)]
 
 use super::*;
+use crate::security_setup::parse_chains;
 
 // -------------------------------------------------------------------------
 // 预览路径臂语义组（BUG-20261109-013 回归锁）：preview_path_match 薄委托
@@ -473,7 +474,7 @@ fn test_cmd_rules_test_matching_rule() {
     ]);
     write_rules_config(&path, &cfg).unwrap();
 
-    cmd_rules_test(&path, "file", "write", "test.exe").unwrap();
+    cmd_rules_test(&path, "file", "write", "test.exe", None).unwrap();
 }
 
 #[test]
@@ -488,7 +489,7 @@ fn test_cmd_rules_test_no_matching_rule() {
     ]);
     write_rules_config(&path, &cfg).unwrap();
 
-    cmd_rules_test(&path, "file", "write", "test.txt").unwrap();
+    cmd_rules_test(&path, "file", "write", "test.txt", None).unwrap();
 }
 
 #[test]
@@ -496,7 +497,7 @@ fn test_cmd_rules_test_invalid_type() {
     let tmp = tempfile::TempDir::new().unwrap();
     let path = tmp.path().join("config.security.json");
     write_rules_config(&path, &default_security_config()).unwrap();
-    cmd_rules_test(&path, "invalid", "read", "test").unwrap();
+    cmd_rules_test(&path, "invalid", "read", "test", None).unwrap();
 }
 
 #[test]
@@ -515,8 +516,8 @@ fn test_cmd_rules_test_same_pattern_across_operations() {
     ]);
     write_rules_config(&path, &cfg).unwrap();
 
-    cmd_rules_test(&path, "file", "write", "test.log").unwrap();
-    cmd_rules_test(&path, "file", "read", "test.log").unwrap();
+    cmd_rules_test(&path, "file", "write", "test.log", None).unwrap();
+    cmd_rules_test(&path, "file", "read", "test.log", None).unwrap();
 }
 
 #[test]
@@ -533,11 +534,11 @@ fn test_cmd_rules_test_process_exec_normalization() {
     write_rules_config(&path, &cfg).unwrap();
 
     // 引号旗标变体与多余空白都应命中 deny 规则
-    cmd_rules_test(&path, "process", "exec", "rm \"-rf\" build/").unwrap();
-    cmd_rules_test(&path, "process", "exec", "rm  -rf    build/").unwrap();
+    cmd_rules_test(&path, "process", "exec", "rm \"-rf\" build/", None).unwrap();
+    cmd_rules_test(&path, "process", "exec", "rm  -rf    build/", None).unwrap();
 
     // CMD-12：复合命令非首段命中（预演与运行时 auditor 段切分语义一致）
-    cmd_rules_test(&path, "process", "exec", "echo hi && rm -rf build/").unwrap();
+    cmd_rules_test(&path, "process", "exec", "echo hi && rm -rf build/", None).unwrap();
 }
 
 // -------------------------------------------------------------------------
@@ -797,10 +798,10 @@ fn test_cmd_rules_test_all_match_types() {
     let path = dir.join("config.security.json");
     write_rules_config(&path, &default_security_config()).unwrap();
 
-    cmd_rules_test(&path, "file", "read", "test.txt").unwrap();
-    cmd_rules_test(&path, "directory", "create", "/tmp/test").unwrap();
-    cmd_rules_test(&path, "process", "exec", "ls").unwrap();
-    cmd_rules_test(&path, "network", "request", "example.com").unwrap();
+    cmd_rules_test(&path, "file", "read", "test.txt", None).unwrap();
+    cmd_rules_test(&path, "directory", "create", "/tmp/test", None).unwrap();
+    cmd_rules_test(&path, "process", "exec", "ls", None).unwrap();
+    cmd_rules_test(&path, "network", "request", "example.com", None).unwrap();
 }
 
 #[test]
@@ -1134,7 +1135,7 @@ fn test_cmd_rules_test_with_matching_deny_rule() {
     ]);
     write_rules_config(&path, &cfg).unwrap();
 
-    cmd_rules_test(&path, "file", "write", "malware.exe").unwrap();
+    cmd_rules_test(&path, "file", "write", "malware.exe", None).unwrap();
 }
 
 #[test]
@@ -1144,7 +1145,7 @@ fn test_cmd_rules_test_no_match() {
     let path = dir.join("config.security.json");
     write_rules_config(&path, &default_security_config()).unwrap();
 
-    cmd_rules_test(&path, "file", "read", "safe.txt").unwrap();
+    cmd_rules_test(&path, "file", "read", "safe.txt", None).unwrap();
 }
 
 // -------------------------------------------------------------------------
@@ -1600,6 +1601,7 @@ async fn test_s11b_run_rules_dispatch_arms() {
                 rule_type: "file".into(),
                 operation: "read".into(),
                 target: "x.txt".into(),
+                resource: None,
             },
         },
         false,
@@ -1788,7 +1790,7 @@ mod wave_b {
                 {"pattern":"*.txt","action":"allow"}
               ]}}"#,
         );
-        cmd_rules_test(&path, "file", "write", "a.txt").unwrap();
+        cmd_rules_test(&path, "file", "write", "a.txt", None).unwrap();
     }
 
     #[test]
@@ -1802,7 +1804,7 @@ mod wave_b {
               ]}}"#,
         );
         // ask 命中 → 诚实展示「requires approval」（不再谎报 treated as deny）。
-        cmd_rules_test(&path, "network", "request", "c2.evil.example").unwrap();
+        cmd_rules_test(&path, "network", "request", "c2.evil.example", None).unwrap();
     }
 
     #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
@@ -2312,7 +2314,7 @@ mod r10_arcs {
         let path = tmp.path().join("config.security.json");
         std::fs::write(&path, r#"{"file_rules":{"read":{"a":1}}}"#).unwrap();
 
-        cmd_rules_test(&path, "file", "read", "*.txt").expect("槽对象 → 无数组可比对 → Ok");
+        cmd_rules_test(&path, "file", "read", "*.txt", None).expect("槽对象 → 无数组可比对 → Ok");
     }
 
     /// config.json 是顶层数组时 Disable：as_object_mut 失败 → 整段编辑跳过、
@@ -2672,7 +2674,7 @@ mod w5r2 {
         let cfg = tmp.path().join("rules.json");
         w5_write_raw(&cfg, r#"{"file_rules": {"read": []}}"#);
         // BUG-20261205-059：非法 operation 拒绝臂退码非零。
-        let err = cmd_rules_test(&cfg, "file", "notanop", "x.txt").unwrap_err();
+        let err = cmd_rules_test(&cfg, "file", "notanop", "x.txt", None).unwrap_err();
         assert!(err.to_string().contains("Invalid file operation"), "{err}");
     }
 
@@ -2686,7 +2688,7 @@ mod w5r2 {
             &cfg,
             r#"{"file_rules": {"read": [{"pattern": "*.txt", "action": "bogus-action"}]}}"#,
         );
-        cmd_rules_test(&cfg, "file", "read", "x.txt").unwrap();
+        cmd_rules_test(&cfg, "file", "read", "x.txt", None).unwrap();
     }
 
     /// enable/disable：主配置没有 security 段（只有 agents.defaults）→
@@ -2895,6 +2897,7 @@ mod cov_sec {
                     rule_type: "process".to_string(),
                     operation: "exec".to_string(),
                     target: "rm -rf /tmp/cov-target".to_string(),
+                    resource: None,
                 },
             },
             false,
@@ -3056,4 +3059,152 @@ fn parse_pending_non_array_top_level_is_err() {
         parse_pending("").is_err(),
         "空文件（截断写残留）= 腐坏，报错"
     );
+}
+
+// （#37 实例级权限）cmd_rules_test 资源闸预览：--resource 给/不给两臂。
+// 闸语义本体（match_resource_rule + 身份缺席实例规则不参与）由
+// auditor/matcher 测试钉死，CLI 预览消费同一函数（单一真相源）——
+// 本组 smoke 钉「带资源约束规则的配置在两臂下不 panic、走通打印路径」。
+#[test]
+fn test_cmd_rules_test_with_resource_flag() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path().join("config");
+    let path = dir.join("config.security.json");
+
+    let mut cfg = default_security_config();
+    // 实例约束 deny：仅打 skill:dangerous-skill；+ 无约束 allow 兜底。
+    cfg["file_rules"]["write"] = serde_json::json!([
+        {"pattern": "**", "action": "deny", "resource": "skill:dangerous-skill"},
+        {"pattern": "**", "action": "allow"}
+    ]);
+    write_rules_config(&path, &cfg).unwrap();
+
+    // --resource 给定且匹配实例 → deny 规则参与（命中打印路径）。
+    cmd_rules_test(
+        &path,
+        "file",
+        "write",
+        "anything.txt",
+        Some("skill:dangerous-skill"),
+    )
+    .unwrap();
+    // --resource 给定但异实例 → deny 跳过，落到无约束 allow。
+    cmd_rules_test(
+        &path,
+        "file",
+        "write",
+        "anything.txt",
+        Some("skill:benign-skill"),
+    )
+    .unwrap();
+    // --resource 缺席 → 实例规则整体不参与（身份不明语义），落 allow。
+    cmd_rules_test(&path, "file", "write", "anything.txt", None).unwrap();
+}
+
+#[test]
+fn test_cmd_rules_test_resource_wildcard_family() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path().join("config");
+    let path = dir.join("config.security.json");
+
+    let mut cfg = default_security_config();
+    // mcp 家族通配 deny：任意 mcp:<server> 实例命中。
+    cfg["file_rules"]["write"] = serde_json::json!([
+        {"pattern": "**", "action": "deny", "resource": "mcp:*"}
+    ]);
+    write_rules_config(&path, &cfg).unwrap();
+
+    cmd_rules_test(&path, "file", "write", "x.txt", Some("mcp:github")).unwrap();
+    // plugin 家族 → 通配不命中 → default_action 路径。
+    cmd_rules_test(&path, "file", "write", "x.txt", Some("plugin:foo")).unwrap();
+}
+
+// ---- （#38 链式访问控制）chains 子命令 smoke ----
+
+#[test]
+fn test_cmd_chains_add_list_remove_roundtrip() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path().join("config");
+    let path = dir.join("config.security.json");
+
+    // add（写盘 + 空表骨架自动建）。
+    cmd_chains_add(&path, "web_fetch", "", "human", "web", "web 人工可用").unwrap();
+    cmd_chains_add(&path, "mcp_call", "mcp:github", "", "", "github 全通道").unwrap();
+
+    let chains = read_chains(&path).unwrap();
+    assert_eq!(chains.len(), 2, "两条链条必须都落盘");
+    assert_eq!(chains[0]["tool"], "web_fetch");
+    assert_eq!(chains[0]["user"], "human");
+    assert_eq!(chains[1]["resource"], "mcp:github");
+
+    // list（渲染 smoke：非空/空表两臂都不炸）。
+    cmd_chains_list(&path).unwrap();
+
+    // remove（1-based）。
+    cmd_chains_remove(&path, 1).unwrap();
+    let chains = read_chains(&path).unwrap();
+    assert_eq!(chains.len(), 1);
+    assert_eq!(chains[0]["tool"], "mcp_call", "删的是第 1 条（web_fetch）");
+
+    // 越界 remove 诚实报错。
+    assert!(cmd_chains_remove(&path, 5).is_err());
+
+    // 空 tool add 被 loud 拒（适用域锚点必填）。
+    assert!(cmd_chains_add(&path, "", "", "", "", "").is_err());
+}
+
+#[test]
+fn test_cmd_chains_test_three_arms() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path().join("config");
+    let path = dir.join("config.security.json");
+
+    let mut cfg = default_security_config();
+    cfg["chains"] = serde_json::json!([
+        {"tool": "web_fetch", "user": "human", "source": "web", "comment": "web 人工"},
+        {"tool": "exec", "resource": "", "user": "", "source": ""}
+    ]);
+    write_rules_config(&path, &cfg).unwrap();
+
+    // PASS 臂：全链匹配（打印匹配链条后提前返回）。
+    cmd_chains_test(&path, "web_fetch", "", "human", "web").unwrap();
+    // APPROVAL 臂：适用（tool 命中）但 user/source 不合。
+    cmd_chains_test(&path, "web_fetch", "", "someone", "telegram").unwrap();
+    // PASS-UNCONSTRAINED 臂：未声明工具不受影响。
+    cmd_chains_test(&path, "read_file", "", "anyone", "anywhere").unwrap();
+}
+
+#[test]
+fn test_cmd_chains_empty_file_is_functionally_off() {
+    // 无 chains 键（出厂/旧盘）→ list 空表 + test 全放行臂，不炸。
+    let tmp = tempfile::TempDir::new().unwrap();
+    let dir = tmp.path().join("config");
+    let path = dir.join("config.security.json");
+    write_rules_config(&path, &default_security_config()).unwrap();
+
+    cmd_chains_list(&path).unwrap();
+    cmd_chains_test(&path, "web_fetch", "", "human", "web").unwrap();
+    assert!(read_chains(&path).unwrap().is_empty());
+}
+
+// ---- （#38）parse_chains：空 tool 条目 loud 跳过 + 字段映射 ----
+
+#[test]
+fn test_parse_chains_skips_empty_tool_and_maps_fields() {
+    let raw = serde_json::json!([
+        {"tool": "web_fetch", "user": "human", "comment": "c1"},
+        {"user": "human", "source": "web"},
+        {"tool": "", "user": "human"},
+        {"tool": "exec"}
+    ]);
+    let parsed = parse_chains(raw.as_array().unwrap());
+    assert_eq!(parsed.len(), 2, "空/缺 tool 条目必须被跳过");
+    assert_eq!(parsed[0].tool, "web_fetch");
+    assert_eq!(parsed[0].user, "human");
+    assert_eq!(parsed[0].comment, "c1");
+    // 缺键维度 = 空串 = 不约束。
+    assert_eq!(parsed[0].resource, "");
+    assert_eq!(parsed[0].source, "");
+    assert_eq!(parsed[1].tool, "exec");
+    assert_eq!(parsed[1].user, "");
 }

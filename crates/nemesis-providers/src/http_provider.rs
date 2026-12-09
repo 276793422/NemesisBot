@@ -388,7 +388,7 @@ impl HttpProvider {
         // left on, the response carries `reasoning_content` (extracted at the parse
         // site below), stored on the turn and replayed — correct for thinking models.
 
-        // 强度翻译（U1，2026-11-09）：reasoning_effort 配置此前在本 lane 零
+        // 强度翻译（2026-11-09）：reasoning_effort 配置此前在本 lane 零
         // 消费——配置静默无效、杂务省 token 闸（aux 强制 off）落空。厂商
         // 保守翻译（GLM thinking / Qwen3 enable_thinking / DeepSeek 诚实跳过
         // / 未知走官方 reasoning_effort）+ extra_body 显式逃生舱（键级覆盖
@@ -424,7 +424,7 @@ impl HttpProvider {
     /// The returned `tokio::sync::mpsc::Receiver` will be closed when the
     /// stream ends (either naturally on `[DONE]` or on error).
     ///
-    /// J1 流式边界：
+    /// 流式边界：
     /// - HTTP 错误（status≥400）携带 `Retry-After` 头解析出的秒数（failover
     ///   侧冷却据此优先于公式退避）。
     /// - SSE 读错误分类为 `Timeout`（可 failover）而非 `Format`（不可重试）——
@@ -796,7 +796,7 @@ impl HttpProvider {
                             error = %e,
                             "[Provider] SSE stream read error"
                         );
-                        // J1：读错误（连接中断）是暂时性故障 → 可 failover；
+                        // 读错误（连接中断）是暂时性故障 → 可 failover；
                         // 诚实化（2026-10-13）：客户端超时→Timeout，其余读
                         // 错误→Unknown + "connect error: <根因链>"。旧分类
                         // Format 会直接放弃整条链。终止后 return（不走下方
@@ -1004,7 +1004,7 @@ impl HttpProvider {
                                     accumulated_reasoning.push_str("\n\n");
                                 }
                                 accumulated_reasoning.push_str(&th);
-                                // B3（2026-11-09）：剥离段同契约即时放行——
+                                // （2026-11-09） 剥离段同契约即时放行——
                                 // fragment chunk（delta 空 + finish None +
                                 // reasoning Some = 新增片段）；终态 chunk 仍带
                                 // 全文覆盖兜底。
@@ -1027,7 +1027,7 @@ impl HttpProvider {
                             parsed["choices"][0]["delta"]["reasoning_content"].as_str()
                         {
                             accumulated_reasoning.push_str(rc);
-                            // B3：reasoning_content 增量同契约即时放行（此前
+                            // reasoning_content 增量同契约即时放行（此前
                             // 全攒到终态一次发——high 档长思考期间界面静默）。
                             let chunk = StreamChunk {
                                 delta: String::new(),
@@ -1173,7 +1173,7 @@ impl HttpProvider {
                 }
             }
 
-            // J1：EOF 无 [DONE]（半截响应）——不悬挂 receiver。合成唯一
+            // EOF 无 [DONE]（半截响应）——不悬挂 receiver。合成唯一
             // final chunk：有累积 tool_calls 时一并 flush（finish_reason=
             // "tool_calls"，OpenAI 语义），否则纯 "stop"。单 chunk 而非
             // tool_calls chunk + stop chunk 两连发——覆盖式消费 final chunk

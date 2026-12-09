@@ -452,6 +452,9 @@ pub fn onboard_default(home: &Path, local: bool, mode: OnboardMode) -> anyhow::R
     // （缺省 true）；detached fire-and-forget（沙盒内自评，报告落
     // logs/eval/，触发流水落 logs/prompt_eval.log），失败不打扰 onboard
     // 主流程（非 Windows/沙盒未就绪由触发点诚实 SKIP 落日志）。
+    // compliance 闸（批 0 编译裁剪）：nemesis-utils::prompt_eval 属合规
+    // 增强包射程（无 stub 形态）——裁剪态整块缺席。
+    #[cfg(feature = "compliance")]
     {
         let raw_cfg = nemesis_utils::fsutil::read_config_string(common::config_path(home))
             .ok()

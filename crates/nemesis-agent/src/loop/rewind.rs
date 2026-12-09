@@ -289,7 +289,7 @@ impl AgentLoop {
         }
     }
 
-    /// B2 锚定定位（2026-11-11）。实现已抽为
+    /// 锚定定位（2026-11-11）。实现已抽为
     /// [`crate::chat_log::resolve_anchor_index`] 单一真相源（2026-11-23
     /// BUG-2 修复：fork HTTP 端点复用同款漂移防护），本方法保留薄委托
     /// （两个调用点与 e3_tests 的锚定面不变）。
@@ -372,7 +372,7 @@ impl AgentLoop {
         if rows.is_empty() {
             return Err("会话没有可回退的消息".to_string());
         }
-        // 锚定重定位先行（B2）：漂移的 index 在这里被纠正成真实行号；
+        // 锚定重定位先行：漂移的 index 在这里被纠正成真实行号；
         // 零命中 fail-closed，绝不按可能漂移的 index 盲截。
         let message_index = Self::resolve_anchor_index(&rows, message_index, anchor_content)?;
         if message_index >= rows.len() {
@@ -500,7 +500,7 @@ impl AgentLoop {
         if rows.is_empty() {
             return Err("会话没有可回退的消息".to_string());
         }
-        // 锚定重定位先行（B2）：前端「重新生成/撤销此问」的 turnStart 同
+        // 锚定重定位先行：前端「重新生成/撤销此问」的 turnStart 同
         // 受 live 计行漂移影响——前端重放 guard 拒绝重发的斜杠命令恰好就
         // 是漂移源，此入口是漂移的主受害路径。
         let message_index = Self::resolve_anchor_index(&rows, message_index, anchor_content)?;
@@ -844,7 +844,7 @@ impl AgentLoop {
         if let Some(store) = self.session_store() {
             store.clear_session(session_key);
         }
-        // （B2 实报锚定）历史被截断 → provider 锚点描述的整请求已不存在
+        // （实报锚定）历史被截断 → provider 锚点描述的整请求已不存在
         // （at_len 指向的轮次可能已被剪掉），作废回落纯估算，下轮实报重注入
         // （invalidate_provider_anchor 单点语义，与压缩采用/clear 同源）。
         self.invalidate_provider_anchor(session_key);

@@ -1973,16 +1973,17 @@ async fn select_target_rejects_unknown_process_name() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn select_target_rejects_nonexistent_pid_at_module_snapshot() {
+async fn select_target_rejects_nonexistent_pid_before_module_snapshot() {
     let ws = temp_ws("sel-pid");
     let mgr = SetupManager::new();
-    // 不存在的 pid：Toolhelp 模块快照诚实失败（不碰任何真实目标）
+    // 不存在的 pid：OpenProcess 阶段诚实拒绝（PEB 身份核对前置——快照之前
+    // 先取权威锚；旧实现拒绝点在模块快照，语义不变、拒绝点更早）
     let err = mgr
         .select_target(&ws, Some(0x7FFF_FFFF), None)
         .await
         .unwrap_err();
     assert!(
-        err.contains("模块快照失败") || err.contains("快照失败"),
+        err.contains("OpenProcess 失败") || err.contains("模块快照失败"),
         "实际：{err}"
     );
     assert!(mgr.state.lock().unwrap().is_none(), "预占已回收");
@@ -2112,6 +2113,51 @@ fn find_pid_by_name_and_main_module_locate_own_process() {
     assert_eq!(name.to_lowercase(), self_name.to_lowercase());
     // 不存在的 pid：快照失败诚实报错
     assert!(main_module(0x7FFF_FFFF).is_err());
+}
+
+/// PEB 身份核对回归锁（BUG 档 `2026-12-06_ziwei活体select_target可抢入ntdll
+/// 主模块窗口`）：对刚 spawn 的目标连续调 `main_module`，任何一次成功结果都
+/// 必是 exe 自身。启动窗口内 ToolHelp 模块快照可能只含一条 ntdll.dll——
+/// 旧实现无条件取首条，窗口命中即把主模块误绑成 ntdll（成功形态的错绑）；
+/// 修复后的硬不变量是「成功 ⇒ exe」，窗口期 Err 属合法形态（调用方重试
+/// 兜住）。满载下窗口命中概率上升（探针实录 400 次 spawn 9 次），CI 满载
+/// 天然高概率踩窗口——本用例在旧代码下满载会红、新代码下恒绿。
+#[cfg(windows)]
+#[test]
+fn main_module_rejects_non_exe_module_during_startup_window() {
+    use super::main_module;
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut child = std::process::Command::new("cmd.exe")
+        .args(["/K", "echo ziwei-mm-race"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .expect("spawn cmd");
+    let pid = child.id();
+    let mut saw_ok = false;
+    for _ in 0..80 {
+        if let Ok((_base, _size, path, name)) = main_module(pid) {
+            assert!(
+                path.to_lowercase().ends_with("cmd.exe"),
+                "主模块误绑非 exe（PEB 核对失效）：{path}"
+            );
+            assert!(
+                name.eq_ignore_ascii_case("cmd.exe"),
+                "模块名非目标 exe：{name}"
+            );
+            saw_ok = true;
+            break;
+        }
+        // Err = 启动窗口诚实失败——下一拍重试
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(saw_ok, "80 拍（约 2s）主模块始终未就绪：loader 异常？");
 }
 
 // ── 恶意 PE：节基址近顶 u32 加法溢出族（saturating 同族修复回归）────────

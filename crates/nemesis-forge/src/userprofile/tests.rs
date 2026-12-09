@@ -750,7 +750,7 @@ fn seed_session(ws: &Path, name: &str, project: bool, messages: &[&str]) {
     }
 }
 
-/// sweep 分流（D5 编排级回归锁）：对话/项目会话行互不串流——纠正确认度
+/// sweep 分流（编排级回归锁）：对话/项目会话行互不串流——纠正确认度
 /// 挖掘器 hits 恰等于本 scope 行数（3），串流会让任一侧变 6；两份画像
 /// 水线独立推进。
 #[test]
@@ -912,7 +912,7 @@ fn sweep_once_corrupted_project_profile_is_scope_isolated_error() {
     assert_eq!(std::fs::read_to_string(&ppath).unwrap(), "{corrupt");
 }
 
-/// 全局信号源只进对话 scope（D6 回归锁）：todo 快照（全局数据，无会话
+/// 全局信号源只进对话 scope（回归锁）：todo 快照（全局数据，无会话
 /// 归属）在对话画像落条目，项目画像零污染——项目会话行是中性消息、自身
 /// 无任何可挖信号。
 #[test]

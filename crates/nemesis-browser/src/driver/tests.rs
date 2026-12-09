@@ -66,7 +66,7 @@ fn js_exists_shape() {
 
 #[test]
 fn key_spec_wasd_and_form_keys() {
-    // F41 后小写 "w" 走 named 分支；大写 "W" 的 shift 包裹形态由下方
+    // 后小写 "w" 走 named 分支；大写 "W" 的 shift 包裹形态由下方
     // 专项测试锁定。
     let w = key_spec("w").unwrap();
     assert_eq!((w.key.as_str(), w.code.as_str(), w.vk), ("w", "KeyW", 87));
@@ -91,7 +91,7 @@ fn key_spec_ascii_fallback_and_reject() {
     assert!(key_spec("").is_err());
 }
 
-// --- F41 大写字母 shift 包裹（2026-11-16 八审）---
+// --- 大写字母 shift 包裹（2026-11-16 八审）---
 
 #[test]
 fn key_spec_uppercase_wraps_shift_and_preserves_case() {
@@ -132,7 +132,7 @@ fn key_spec_uppercase_wraps_shift_and_preserves_case() {
     assert!(!key_spec("5").unwrap().shifted);
 }
 
-// --- F46 keyDown 载荷 text 语义（2026-11-16 十审）---
+// --- keyDown 载荷 text 语义（2026-11-16 十审）---
 
 #[test]
 fn key_down_payload_enter_carries_carriage_return_f46() {
@@ -166,7 +166,7 @@ fn key_down_payload_text_semantics_f46() {
     assert!(txt("shift", "text").is_none());
     // 功能键：无 text 键（同上）。
     assert!(txt("escape", "text").is_none());
-    // F41 shift 包裹的大写：text 大写、unmodifiedText 去 shift 小写
+    // shift 包裹的大写：text 大写、unmodifiedText 去 shift 小写
     // （Chromium 无修饰键语义推断的输入）。
     assert_eq!(txt("A", "text").as_deref(), Some("A"));
     assert_eq!(txt("A", "unmodifiedText").as_deref(), Some("a"));
@@ -174,7 +174,7 @@ fn key_down_payload_text_semantics_f46() {
     assert_eq!(txt("a", "unmodifiedText").as_deref(), Some("a"));
 }
 
-// --- F50 keyDown 载荷 text 判据（2026-11-16 十二审）---
+// --- keyDown 载荷 text 判据（2026-11-16 十二审）---
 
 #[test]
 fn key_down_payload_function_keys_omit_text_field_f50() {
@@ -214,7 +214,7 @@ fn key_down_payload_function_keys_omit_text_field_f50() {
     }
 }
 
-// --- F50 第二段：modifiers 位掩码（2026-11-16 十二审活体实证）---
+// --- 第二段：modifiers 位掩码（2026-11-16 十二审活体实证）---
 
 #[test]
 fn key_payload_carries_modifier_bits_f50() {
@@ -260,7 +260,7 @@ fn key_payload_carries_modifier_bits_f50() {
     );
 }
 
-// --- F52 复合键名（2026-11-16 十三轮）---
+// --- 复合键名（2026-11-16 十三轮）---
 
 #[test]
 fn parse_combo_modifiers_and_upgrade_f52() {
@@ -342,7 +342,7 @@ fn truncate_char_boundary_safe() {
     assert!(s.contains("中中中"));
 }
 
-// --- retain_conns 死连接 GC（F31，2026-11-15 五审）---
+// --- retain_conns 死连接 GC（2026-11-15 五审）---
 
 /// 假 CDP WS 端点（握手即收——CdpConn 只需 connect 成功，测试不发帧；
 /// 连接持有防内核过早回收）。
@@ -366,7 +366,7 @@ async fn spawn_ws_server() -> u16 {
 
 #[tokio::test]
 async fn retain_conns_drops_entries_not_in_live_list() {
-    // F31 回归锁：手关 tab 后缓存 conn 永不触发 act 失败摘除（tab 没了就
+    // 回归锁：手关 tab 后缓存 conn 永不触发 act 失败摘除（tab 没了就
     // 不会再 act）——retain GC 只留存活清单内的条目，摘后可重连语义不变。
     use super::ChromiumCdpDriver;
     use crate::cdp::CdpConn;
@@ -390,14 +390,14 @@ async fn retain_conns_drops_entries_not_in_live_list() {
     assert!(d.conns.lock().is_empty());
 }
 
-// --- screenshot_params 坐标系归一（F32，2026-11-15 六审）---
+// --- screenshot_params 坐标系归一（2026-11-15 六审）---
 
 #[test]
 fn screenshot_params_css_px_clip_or_raw_fallback() {
     use super::screenshot_params;
     // 视口可读：clip scale:1 = 输出 CSS 像素图（与 Input 坐标 1:1——
     // 截图→视觉→坐标点击闭环的前提；DPR≠1 的缩放屏上裸截图恒脱靶）。
-    // F38：clip 锚滚动位置（文档坐标）而非 (0,0)——滚动页面上 (0,0)
+    // clip 锚滚动位置（文档坐标）而非 (0,0)——滚动页面上 (0,0)
     // 截的是文档顶部，与用户所见画面脱节。
     let with_v = screenshot_params(Some((1920.0, 1080.0)), (120.0, 340.0));
     assert_eq!(with_v["clip"]["scale"], serde_json::json!(1));
@@ -655,7 +655,7 @@ fn same_doc_navigation_fragment_only_vs_reload() {
     // 同文档无新文档）。完全同 URL（含 fragment 相同 / 双无）是刷新 =
     // 新文档导航（HTML 规范，timeOrigin 更新），必须走身份闸——旧实现只
     // 比去 fragment 的 base，刷新被误判同文档，wait_document_ready 首轮
-    // 撞旧文档 complete 假命中（F14 要防的形态在刷新动作上复活）。
+    // 撞旧文档 complete 假命中（要防的形态在刷新动作上复活）。
     // 刷新形态：base 同 + fragment 相同（含双无）→ 同文档判定必须 false。
     assert!(!is_same_doc_navigation(
         "https://a.com/page",
@@ -665,7 +665,7 @@ fn same_doc_navigation_fragment_only_vs_reload() {
         "https://a.com/page#top",
         "https://a.com/page#top"
     ));
-    // fragment 滚动形态：base 同 + fragment 差异 → true（F14 原意场景）。
+    // fragment 滚动形态：base 同 + fragment 差异 → true（原意场景）。
     assert!(is_same_doc_navigation(
         "https://a.com/page#top",
         "https://a.com/page#section-2"

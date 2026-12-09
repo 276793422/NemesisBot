@@ -751,7 +751,7 @@ async fn review_issue(
         nemesis_board::report::MAX_INLINE_BYTES + 8 * 1024,
         &prior_gaps,
     );
-    // 交付形态注记（D2，2026-12-01）：本地档 = 直接落盘无 changeset，
+    // 交付形态注记（2026-12-01）：本地档 = 直接落盘无 changeset，
     // 「变更边界」类约束按弱核对口径裁；集群档不注入（变更集合并段照常
     // 硬核对）。vision 路径复用同一 prompt，注记自然跟随。
     if let Some(note) = render_execution_form_note(effective_execution(
@@ -1582,7 +1582,7 @@ async fn review_issue(
                 || nemesis_workflow_core::dispatch::parse_local_receiver(&d.worker_id).is_some()
         }) {
             // 本机 worker / 本地档派发（接收者词 self / expert:<slug>，双档
-            // B2 后本地账本 worker_id = 接收者词而非节点 id）：工件就在本机
+            // 后本地账本 worker_id = 接收者词而非节点 id）：工件就在本机
             // （本地执行根 = 项目目录工作树），取证走执行型评审轮（或人工），
             // 不绕 peer_chat 自发自收——本地词若落下方集群取证臂，
             // dispatch_selfcheck 对着接收者词发 submit_peer_chat 必败
@@ -2440,7 +2440,7 @@ async fn review_issue(
                 // ── 接力确认分支（board.relay.enabled，默认关 = 下方现状停车
                 // 字节不变）：同因 UNSURE 达闸不再直接停车——先派后继节点
                 // 接力确认上游交付（D4/D5A/D8B/D9A），无后继走自继续阶梯
-                // （D5 用户补充），自继续打满停车（D10）。真相源：
+                // （用户补充），自继续打满停车。真相源：
                 // docs/PLAN/2026-12-01_看板接力确认机制.md。
                 // （target, is_self_relay, round）。
                 let mut relay_plan: Option<(String, bool, usize)> = None;
@@ -2453,7 +2453,7 @@ async fn review_issue(
                         cfg.relay.self_relay_max,
                     ) {
                         RelayBranch::Exhausted => {
-                            // D10 兜底：自继续打满停车（走既有 park 收口，
+                            // 兜底：自继续打满停车（走既有 park 收口，
                             // stop_kind 诚实分型 relay_exhausted；U-A 档案照落）。
                             fail_streaks.clear(issue_id);
                             let handoff_note = park_with_handoff(
@@ -3013,7 +3013,7 @@ async fn review_issue(
                         }),
                     );
                     info!("[BoardReview] issue {issue_id} 预算超限 → 停止重派转人工（{breach}）");
-                    // 邮件通知（B3 消费点②，计划 §6）：预算熔断停车 → 通知
+                    // 邮件通知（消费点②，计划 §6）：预算熔断停车 → 通知
                     // （config.mail.json notify.on 含 "board_budget" 才发；
                     // 尽力而为——停车主流程不被邮件阻塞，静态槽未安装 =
                     // 静默 no-op）。
@@ -3275,7 +3275,7 @@ pub(crate) fn record_auto_decide(
             obj.insert(k.clone(), v.clone());
         }
     }
-    // B33 授权血统（D1 拍板：血统从单子 origin 读，非规则现状态）——
+    // 授权血统（拍板：血统从单子 origin 读，非规则现状态）——
     // 单子出生时 origin_meta 已烧入 `rule_version={id}@{updated_at}` 与
     // `mode`（见 plan.rs autopilot_new_issue），本漏斗统一把它带上审计行：
     // 重派/验收/转人工沿用旧授权延续语义，血统戳取自单子行（不可变），

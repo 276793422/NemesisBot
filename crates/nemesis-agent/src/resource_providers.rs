@@ -190,7 +190,7 @@ impl GlobalResourceProvider for TodosProvider {
 }
 
 /// 会话文件变更（`file_changes` / 文件变更）。数据源 = chat_log assistant
-/// 行的声明式 `file_changes`（D3）——全量读者形态滑窗（与 fork/export
+/// 行的声明式 `file_changes`——全量读者形态滑窗（与 fork/export
 /// 同一读契约），按日志时间序收集；summary 保最近 5 条 + 全量计数。
 pub struct FileChangesProvider;
 
@@ -231,7 +231,7 @@ impl GlobalResourceProvider for FileChangesProvider {
 }
 
 /// 会话信息（`identity` / 会话信息）。数据源 = chat_log sidecar meta
-/// （E4 全量读：标题 / 分叉谱系 / 项目归属 / 未送达计数）。sidecar 缺席
+/// （全量读：标题 / 分叉谱系 / 项目归属 / 未送达计数）。sidecar 缺席
 /// （会话从未命名 / 无分叉 / 无项目的全新会话）= Empty。
 pub struct IdentityProvider;
 

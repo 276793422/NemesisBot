@@ -1,4 +1,4 @@
-//! Board CLI commands: issue, autopilot（W2 P3/P4 集成断言）。
+//! Board CLI commands: issue, autopilot（集成断言）。
 //!
 //! 直接操作 `--local` 工作空间的共享 SQLite store（`workspace/board/board.db`，
 //! BoardStore::open 自动建目录），不依赖运行中的 gateway。

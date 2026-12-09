@@ -433,7 +433,7 @@ impl ModuleHandler for SandboxHandler {
                 #[cfg(not(target_os = "windows"))]
                 let dacl_probe: serde_json::Value = serde_json::Value::Null;
                 // MXC 护栏后端段（2026-11-14）：编译态 + 探测报告 + 警告文案
-                // （D5 单一真相源——前端不硬编码）+ 当前策略面（D8 配置区）。
+                // （单一真相源——前端不硬编码）+ 当前策略面（配置区）。
                 // feature 关 = compiled:false（前端据型渲染置灰「未编译」卡，D12）。
                 #[cfg(feature = "sandbox-mxc")]
                 let mxc_section = {

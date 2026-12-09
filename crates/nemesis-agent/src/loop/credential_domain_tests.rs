@@ -594,7 +594,7 @@ async fn env_slot_out_of_domain_rejects() {
     assert!(!dump.contains(SECRET), "拒绝面不得出现真值: {dump}");
 }
 
-// ===== L26 路径分裂回归锁（2026-11-11，用户拍板案 A）=====
+// ===== 路径分裂回归锁（2026-11-11，用户拍板案 A）=====
 //
 // BUG 形态：CLI `vault bind` 写 `<workspace>/config/config.vault.json`，
 // 闸读 config.json 同目录——两侧各读各的，绑定生产永不生效。修复 = 闸

@@ -75,6 +75,14 @@ impl TiangongLlmInvoker for GatewayTiangongInvoker {
                 .map_err(InvokerError::Content)
         })
     }
+
+    /// 留痕用模型名：`chore_completion_ex(.., prefer_small=false)` 走的
+    /// 就是 loop 的 active_model（config_watch::resolve_summary_provider
+    /// 同源）——留痕记真名，不记「全局默认模型」这种展示标签。
+    fn model_name(&self) -> Option<String> {
+        let name = self.loop_slot.read().clone().map(|l| l.active_model())?;
+        (!name.is_empty()).then_some(name)
+    }
 }
 
 /// WSAPI 面适配器：引擎 → web crate 窄 trait 槽（JSON 进出）。
@@ -200,7 +208,7 @@ pub fn spawn_tiangong_surface(
     if marked > 0 {
         tracing::info!("[Gateway] tiangong: 重启遗留 running 任务标 interrupted ×{marked}");
     }
-    // estop release 自动续跑 watcher（B3 拍板 13：estop 是暂停不是取消）。
+    // estop release 自动续跑 watcher（拍板 13：estop 是暂停不是取消）。
     engine.attach_estop_release_watcher();
     // SSE 泵：引擎事件 → EventHub（Dashboard WS push + SSE 事件流同源）。
     // 引擎 drop（gateway 停机）→ recv 返回 None → 泵自然退出。

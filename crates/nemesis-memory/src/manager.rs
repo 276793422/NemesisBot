@@ -109,7 +109,7 @@ pub struct MemoryManager {
     data_dir: PathBuf,
     /// 召回质量闸（项2 P2；gateway 装配期注入，缺席 = 过滤直通）。
     recall_gate: RwLock<Option<Arc<crate::recall_gate::RecallGate>>>,
-    /// 内容闸（#47 记忆投毒隔离；gateway 装配期注入，缺席 = 写入直通）。
+    /// 内容闸（记忆投毒隔离；gateway 装配期注入，缺席 = 写入直通）。
     content_gate: RwLock<Option<Arc<dyn crate::quarantine::MemoryContentGate>>>,
 }
 
@@ -407,7 +407,7 @@ impl MemoryManager {
         }
     }
 
-    // -- 内容闸（#47 记忆投毒隔离）------------------------------------------
+    // -- 内容闸（记忆投毒隔离）------------------------------------------
 
     /// 注入内容闸（gateway 装配期调用；重复调用 = 替换）。闸缺席 = 写入
     /// 直通（升级零行为突变）。
@@ -1328,7 +1328,7 @@ impl MemoryManager {
     }
 
     /// Search episodic memories by text query.
-    /// 隔离 episode 对召回面不可见（#47）。
+    /// 隔离 episode 对召回面不可见。
     pub async fn search_episodic(&self, query: &str, limit: usize) -> Result<Vec<Episode>, String> {
         let mut eps = self.episodic.search(query, limit).await?;
         filter_quarantined_episodes(&mut eps);
@@ -1438,7 +1438,7 @@ impl MemoryManager {
         self.episodic.list_sessions().await
     }
 
-    // -- 隔离管理面（#47 记忆投毒隔离；WSAPI entries.quarantine_* 消费）-----
+    // -- 隔离管理面（记忆投毒隔离；WSAPI entries.quarantine_* 消费）-----
 
     /// 隔离条目清单（管理面）：[`Self::list_all_entries`] 合并视图 +
     /// quarantine 章过滤（`is_quarantined` fail-closed——章损坏也在列）。

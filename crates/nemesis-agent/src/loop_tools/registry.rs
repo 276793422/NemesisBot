@@ -11,8 +11,6 @@ use super::misc::ForgeBridgeTool;
 /// Register all default tools and return them as a HashMap.
 ///
 /// The default tools are:
-/// - `message` - Journal-only note（零投递：send 回调零生产接线，
-///   BUG-20261126-100——用户面内容走终局回复）
 /// - `read_file` - Read a file from disk
 /// - `write_file` - Write content to a file on disk
 /// - `list_dir` - List the contents of a directory
@@ -21,9 +19,13 @@ use super::misc::ForgeBridgeTool;
 /// - `create_dir` - Create a directory (and parents)
 /// - `delete_dir` - Remove a directory
 /// - `sleep` - Sleep for a specified duration
+///
+/// （2026-12-07 中途回复接线批）`message` 工具移出本基线集——改为
+/// [`register_shared_tools`] 内按 `SharedToolConfig::message_tools_enabled`
+/// 总闸注册（照 i2c/spi 同款纪律，默认 false 不注册）。生产路径全部走
+/// register_shared_tools；本函数直接调用方只剩测试。
 pub fn register_default_tools() -> HashMap<String, Box<dyn Tool>> {
     let mut tools: HashMap<String, Box<dyn Tool>> = HashMap::new();
-    tools.insert("message".to_string(), Box::new(MessageTool::new()));
     tools.insert("read_file".to_string(), Box::new(ReadFileTool::default()));
     tools.insert("write_file".to_string(), Box::new(WriteFileTool::default()));
     tools.insert(
@@ -235,7 +237,12 @@ pub struct SharedToolConfig {
     /// `tools.hardware.enabled`，默认 false——桌面/服务器部署不注册，
     /// IoT/嵌入式场景显式开）。
     pub hardware_tools_enabled: bool,
-    /// P8（2026-09-25 三批合并）：GPIO/I2C 地址访问策略（`tools.hardware`
+    /// （2026-12-07 中途回复接线批）message 工具注册总闸（config
+    /// `tools.message.enabled`，默认 false——默认部署工具不注册、模型
+    /// 不可见；需要中途回复能力的部署显式开。与 hardware_tools_enabled
+    /// 完全同款纪律）。
+    pub message_tools_enabled: bool,
+    /// （2026-09-25 三批合并） GPIO/I2C 地址访问策略（`tools.hardware`
     /// 段，agent_factory 从 config 构造）。None = 内置默认白名单
     /// （可自由寻址空间 0x08-0x77）。loop_tools 桩与 nemesis-tools 真实
     /// 实现共用同一 `HardwarePolicy` 统一定义。
@@ -332,6 +339,7 @@ impl std::fmt::Debug for SharedToolConfig {
                 &self.question_broker.as_ref().map(|_| "QuestionBrokerSlot"),
             )
             .field("hardware_tools_enabled", &self.hardware_tools_enabled)
+            .field("message_tools_enabled", &self.message_tools_enabled)
             .field(
                 "hardware_policy",
                 &self.hardware_policy.as_ref().map(|_| "HardwarePolicy"),
@@ -756,6 +764,23 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
             .unwrap_or_else(nemesis_tools::hardware::HardwarePolicy::builtin);
         tools.insert("i2c".to_string(), Box::new(I2CTool::with_policy(hw_policy)));
         tools.insert("spi".to_string(), Box::new(SPITool));
+    }
+
+    // message 工具（中途回复投递——2026-12-07 中途回复接线批）。
+    //
+    // ⚠️ 刻意默认关，不是遗漏（2026-12-07 用户拍板，勿当 bug 修回）：
+    // 中途回复是可选能力——默认部署把用户面内容留在终局回复（既有完成
+    // 语义/时间线折叠观感不变），message 注册后模型可能中途投递改变交互
+    // 形态，属部署主权决策。默认不注册 = 模型不可见，loop 侧投递接线点
+    // （execute_tool_batch 内按工具名识别）也永不命中，自然死。
+    //
+    // 开启方式：workspace/config/config.json 显式加
+    //   "tools": { "message": { "enabled": true } }
+    // 注册后中途回复三连（Work 时间线段 + jsonl 注记行 + 实时帧）只在
+    // 面向人的会话（web + IM 通道）执行；机器会话（内部通道 + rpc）整个
+    // 接线点跳过（工具结果照常回喂模型，零外部副作用）。
+    if config.message_tools_enabled {
+        tools.insert("message".to_string(), Box::new(MessageTool::new()));
     }
 
     // editor 开关（Full Access）围栏闸提取（editor 开关 × exec 围栏两层
@@ -1204,6 +1229,7 @@ pub fn register_extended_tools(
         exec_max_timeout_secs: None,
         question_broker: None,
         hardware_tools_enabled: false,
+        message_tools_enabled: false,
         hardware_policy: None,
         exec_deny_custom_enabled: false,
         exec_deny_custom_patterns: Vec::new(),

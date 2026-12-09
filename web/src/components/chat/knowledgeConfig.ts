@@ -61,32 +61,46 @@ export function validatePairRows(pairs: KnowledgePair[]): string {
   return ''
 }
 
-/** 保存载荷构造：空行剔除 + trim + spread 既有配置（其余键原样透传）。 */
-export function buildSavedConfig(
-  config: KnowledgeConfigFront,
-  enabled: boolean,
-  pairs: KnowledgePair[],
-): KnowledgeConfigFront {
-  const kept = pairs
+/** 保存载荷的配对行归一：空行剔除 + trim + 注入模式归一。保存载荷与
+ *  TiangongView 的「未保存修改」判定共用同一函数——判定与落盘同构
+ *  （空行/首尾空白/模式拼写归一不算未保存修改，两处各写一份 = 判定
+ *  与落盘漂移后「明明没改却打关」或「改了却不拦」）。 */
+export function savedPairRows(pairs: KnowledgePair[]): KnowledgePair[] {
+  return pairs
     .filter(p => p.code_root.trim() || p.info_root.trim())
     .map(p => ({
       code_root: p.code_root.trim(),
       info_root: p.info_root.trim(),
       tiangong_load: p.tiangong_load === 'full' ? 'full' : 'pointer',
     }))
-  return { ...config, enabled, pairs: kept }
 }
 
-/** knowledge.set 落盘（session_id 空串 = 主域）。返回合并后配置供
- *  saved 事件/父组件原位刷新。 */
+/** 保存载荷构造：行归一（savedPairRows）+ spread 既有配置（其余键原样透传）。 */
+export function buildSavedConfig(
+  config: KnowledgeConfigFront,
+  enabled: boolean,
+  pairs: KnowledgePair[],
+): KnowledgeConfigFront {
+  return { ...config, enabled, pairs: savedPairRows(pairs) }
+}
+
+/** knowledge.set 落盘。作用域路由（2026-12-07 发现①作用域错配修复）：
+ *  projectId 非空 = 项目作用域（`project_id` 显式臂——天工页按项目写
+ *  各自项目镜像 home 域配置）；否则按 sessionId（空串 = 主域）。
+ *  返回合并后配置供 saved 事件/父组件原位刷新。 */
 export async function saveKnowledgeConfig(
   request: (m: string, c: string, d?: unknown) => Promise<any>,
   sessionId: string,
   config: KnowledgeConfigFront,
   enabled: boolean,
   pairs: KnowledgePair[],
+  projectId?: string,
 ): Promise<KnowledgeConfigFront> {
   const merged = buildSavedConfig(config, enabled, pairs)
-  await request('knowledge', 'set', { session_id: sessionId || '', config: merged })
+  await request('knowledge', 'set', {
+    session_id: projectId ? '' : sessionId || '',
+    project_id: projectId || undefined,
+    config: merged,
+  })
   return merged
 }

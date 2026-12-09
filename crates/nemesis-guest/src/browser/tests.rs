@@ -233,7 +233,7 @@ fn extract_response_headers_malformed_status_line() {
 
 #[test]
 fn resolve_body_len_rejects_oversized_content_length() {
-    // F43 同族：谎报 Content-Length 的巨量一次性分配必须在 vec! 前拒绝
+    // 同族：谎报 Content-Length 的巨量一次性分配必须在 vec! 前拒绝
     // （usize 上限即 u64::MAX，直接分配 = abort guest）。超上限诚实报错。
     let err = super::resolve_body_len(Some(super::CDP_BODY_CAP + 1), "/json/list").unwrap_err();
     assert!(err.contains("exceeds cap"), "实际错误: {err}");

@@ -844,6 +844,7 @@ fn test_security_rule_serialization() {
         pattern: "/tmp/*".to_string(),
         action: "allow".to_string(),
         comment: "tmp access".to_string(),
+        ..Default::default()
     };
     let json = serde_json::to_string(&rule).unwrap();
     let de: SecurityRule = serde_json::from_str(&json).unwrap();
@@ -1233,4 +1234,83 @@ fn validate_path_existing_file_inside_workspace_ok() {
     std::fs::write(&f, "x").unwrap();
     let r = validate_path(f.to_str().unwrap(), ws.path().to_str().unwrap());
     assert!(r.is_ok(), "{r:?}");
+}
+
+/// （#37 实例级权限）extract_resource 提取序与声明表 round-trip：
+/// ① 注册期声明 lookup-first（覆盖 args 臂、重注册覆盖归属）；
+/// ② skill_manage/install_skill args 臂（name/slug，缺席=空串）；
+/// ③ mcp_call 内层扁平名回查声明表（不做字符串拆解）。
+/// zz_ 前缀探针 + 前缀批量撤销清理（全局静态表测试纪律）。
+#[test]
+fn test_extract_resource_declaration_and_args_arms() {
+    // ① 声明表 lookup-first：声明名优先于任何 args 臂。
+    let probe = "zz_w37_declared";
+    assert_eq!(tool_resource(probe), None, "未声明名内置表无此身份");
+    declare_tool_resource(probe, "plugin:probe-slug");
+    assert_eq!(tool_resource(probe).as_deref(), Some("plugin:probe-slug"));
+    assert_eq!(
+        extract_resource(probe, &serde_json::json!({"name": "whatever"})),
+        "plugin:probe-slug",
+        "声明优先——args 臂不覆盖声明表"
+    );
+    // 覆盖声明（重注册语义：MCP server 重载后归属新身份）。
+    declare_tool_resource(probe, "mcp:reloaded");
+    assert_eq!(tool_resource(probe).as_deref(), Some("mcp:reloaded"));
+    // 单名撤销恢复无声明态。
+    undeclare_tool_resource(probe);
+    assert_eq!(tool_resource(probe), None);
+
+    // ② skill_manage / install_skill args 臂。
+    assert_eq!(
+        extract_resource("skill_manage", &serde_json::json!({"name": "weather"})),
+        "skill:weather"
+    );
+    assert_eq!(
+        extract_resource("install_skill", &serde_json::json!({"slug": "github"})),
+        "skill:github"
+    );
+    assert_eq!(
+        extract_resource("install_skill", &serde_json::json!({"name": "github"})),
+        "skill:github"
+    );
+    // 实例名缺席/空串 = 身份不明（空串，不是 skill:）。
+    assert_eq!(extract_resource("skill_manage", &serde_json::json!({})), "");
+    assert_eq!(
+        extract_resource("skill_manage", &serde_json::json!({"name": ""})),
+        ""
+    );
+    assert_eq!(
+        extract_resource("install_skill", &serde_json::json!({})),
+        ""
+    );
+
+    // ③ mcp_call 元工具：内层扁平名回查声明表（声明过的动态工具）。
+    let inner = "zz_w37_mcp_inner";
+    declare_tool_resource(inner, "mcp:github");
+    assert_eq!(
+        extract_resource("mcp_call", &serde_json::json!({"tool": inner})),
+        "mcp:github"
+    );
+    // 内层名未声明 = 身份不明——mcp_call 永远走声明表不走字符串拆解。
+    assert_eq!(
+        extract_resource(
+            "mcp_call",
+            &serde_json::json!({"tool": "zz_w37_never_seen"})
+        ),
+        ""
+    );
+    // mcp_call 缺 tool 参数 = 身份不明。
+    assert_eq!(extract_resource("mcp_call", &serde_json::json!({})), "");
+
+    // 普通内置工具无实例面 = 空串（旧行为：无约束规则不受影响）。
+    assert_eq!(
+        extract_resource("read_file", &serde_json::json!({"path": "/x"})),
+        ""
+    );
+
+    // 清理：前缀批量撤销（探针全部摘除，不留全局态污染）。
+    undeclare_tool_resources_with_prefix("zz_w37_");
+    assert_eq!(tool_resource(inner), None);
+    // 单名撤销对未声明名是 no-op（不 panic）。
+    undeclare_tool_resource("zz_w37_never_declared");
 }

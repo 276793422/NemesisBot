@@ -249,7 +249,7 @@ fn web_fetch_declares_headers_slot() {
 // ---------------------------------------------------------------------------
 
 /// env 对象槽：`vault:` 叶子改写真值；`inject_credential_aliases_with_secrets`
-/// （P2 掩码合流）带回解析明文清单——只收集 vault 引用，字面量叶不收集。
+/// （掩码合流）带回解析明文清单——只收集 vault 引用，字面量叶不收集。
 #[test]
 fn env_slot_rewritten_and_secrets_collected() {
     let _g = VAULT_SLOT_LOCK.lock();
@@ -315,7 +315,7 @@ fn env_slot_unknown_leaf_fails_loud() {
 }
 
 /// env 槽全字面量：args 原样、明文清单为空——字面量本就在模型上下文里，
-/// P2 收集语义只认 vault 引用（无新增泄漏面）。
+/// 收集语义只认 vault 引用（无新增泄漏面）。
 #[test]
 fn env_slot_literal_only_no_secrets_collected() {
     let _g = VAULT_SLOT_LOCK.lock();

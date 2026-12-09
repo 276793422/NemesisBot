@@ -680,7 +680,7 @@ fn test_classify_message_error_unclassifiable_falls_back_unknown() {
     assert!(!e.is_retriable());
 }
 
-// B29/D1（2026-11-06）回归锁：上下文溢出归 Unknown 携带原文（不新增
+// （2026-11-06） 回归锁：上下文溢出归 Unknown 携带原文（不新增
 // FailoverError 变体——换 provider 大概率同溢，不轮转语义正确；loop 层
 // 靠分类结果/文案族路由进响应式压缩，不靠 Failover 变体）。
 #[test]

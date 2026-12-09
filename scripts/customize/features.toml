@@ -376,6 +376,38 @@ desc = "8 层安全 pipeline + ABAC + 审批弹窗 + guardian LLM judge + skill 
 category = "subsystems"
 default = true
 
+# NOTE: `security-compliance`（2026-12-06）：合规增强包总开关（W3-W6 安全
+# 能力：安全事件流/处置联动/环境基线/行为基线/内容安全出站/出侧语义审查/
+# 静态加密/executor 可验证凭据/eval 加固建议/prompt 安全常态化）。**不含**
+# 8 层基础防护（那归 security）。裁剪态 nemesis-security/nemesis-utils/
+# nemesis-prompts 侧合规模块退出编译（storage_enc 以 no-op stub 顶替），
+# 消费面（nemesisbot 装配点/WSAPI 面/Dashboard 增量面板）诚实缺席。
+# 与 cargo 侧镜像（check 门 MIRROR-DRIFT 规则）：cargo 的 security-compliance
+# **不拉 security**（合规增强可独立于 8 层基座组合——四组合矩阵验收形态），
+# 只 implies `compliance` 内部闸；转发链带 `?` 条件语法——不隐式拉回任何
+# 其他 feature 的裁剪形态（cluster 裁掉时集群侧合规接线静默跳过）。
+# ⚠ compliance 条目是内部闸：default 与 security-compliance 恒等（DEFAULT-
+# DRIFT 对账 + fresh .config 播种后 export validate 依赖检查），TUI 单开
+# compliance 不开 security-compliance = 编译必炸（bot cfg 块引用
+# compliance-gated crate API）——要关就两个一起关。
+# 默认关 opt-in（2026-12-06 晚用户拍板翻转默认态）：正常编译与 IoT/桌面全量
+# 预设均不带合规增强包，TUI 勾选或 `--features security-compliance` 显式启用。
+[[feature]]
+id = "compliance"
+label = "合规内部闸（随合规增强包）"
+desc = "内部编译闸（源码 cfg 统一名）。勿单独开关——跟随「合规增强包（W3-W6）」联动；单开不开合规增强包会编译失败"
+category = "subsystems"
+default = false
+depends = []
+
+[[feature]]
+id = "security-compliance"
+label = "合规增强包（W3-W6）"
+desc = "安全事件流+处置联动+环境基线+行为基线+内容安全+出侧审查+静态加密+executor 凭据+eval 加固+prompt 常态化（Security Dashboard 增量面板）。与 8 层基座独立可组合；默认关，合规场景显式勾选"
+category = "subsystems"
+default = false
+depends = ["compliance"]
+
 # NOTE: `scanner` 已从 security 拆出（2026-09-28）：病毒扫描 = 第 7 层（ClamAV + zip 依赖）。
 # implies security（第 7 层执行臂在 pipeline 内）。关闭后第 7 层诚实短路（构造时 WARN 注记，
 # 非静默），第 8 层审计链照常；`nemesisbot scanner` CLI + Scanner Dashboard 页随之消失。

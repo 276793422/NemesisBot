@@ -50,6 +50,15 @@ pub enum ModelAction {
         /// 能力；Omit = 走解析链（探针 > 名字关键词 > 默认放行）。
         #[arg(long)]
         vision: Option<String>,
+        /// 供应商合规档案：备案号（国标批 4 透明记录键，evidence pack 导出）。
+        #[arg(long)]
+        vendor_filing: Option<String>,
+        /// 供应商合规档案：协议声明（透明记录键）。
+        #[arg(long)]
+        vendor_agreement: Option<String>,
+        /// 供应商合规档案：数据来源声明（透明记录键）。
+        #[arg(long)]
+        vendor_data_source: Option<String>,
         /// Set as default model
         #[arg(long, default_value_t = false)]
         default: bool,
@@ -229,6 +238,9 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             role,
             stream,
             vision,
+            vendor_filing,
+            vendor_agreement,
+            vendor_data_source,
             default,
         } => {
             if !cfg_path.exists() {
@@ -361,6 +373,38 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                     entry["vision"] = serde_json::Value::String(p);
                 }
                 // Ok(None)（auto/空串显式传入）与缺省同形：不写键走解析链。
+            }
+            // 供应商合规档案三键（国标批 4）：CLI 记录入口。compliance 开：
+            // 非空 trim 落盘（raw extra flatten 通道，typed round-trip 不丢
+            // ——vision/stream 同族）；空串/缺省 = 不写键（键缺席 = 未备案
+            // 语义，evidence 投影按覆盖度如实报告）。compliance 关：显式
+            // flag loud 拒绝（机制随包裁剪——flag 是当次意志，不接受静默
+            // 忽略）。纯记录键——无运行期消费。
+            #[cfg(not(feature = "compliance"))]
+            {
+                if vendor_filing.is_some()
+                    || vendor_agreement.is_some()
+                    || vendor_data_source.is_some()
+                {
+                    anyhow::bail!(
+                        "--vendor-filing/--vendor-agreement/--vendor-data-source require a compliance-feature build (security-compliance)"
+                    );
+                }
+            }
+            #[cfg(feature = "compliance")]
+            {
+                for (key, val) in [
+                    ("vendor_filing", &vendor_filing),
+                    ("vendor_agreement", &vendor_agreement),
+                    ("vendor_data_source", &vendor_data_source),
+                ] {
+                    if let Some(v) = val {
+                        let v = v.trim();
+                        if !v.is_empty() {
+                            entry[key] = serde_json::Value::String(v.to_string());
+                        }
+                    }
+                }
             }
             // 集群专业职能框架：图像协议条目唯一消费点 = generate_image 工具
             // （经 tools.image_gen / 唯一 images-openai 条目解析），不能坐上
@@ -601,7 +645,7 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                 }
             }
 
-            // B39：保存时轻校验（WSAPI models.add 同源，probe_model_entry
+            // 保存时轻校验（WSAPI models.add 同源，probe_model_entry
             // SaveCheck 深度：HTTP lane 5s ping / CLI 型 lane 诚实 skip）。
             // 校验失败不拒存——条目已落盘，结果一行三态如实打印。
             {

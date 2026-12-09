@@ -1460,7 +1460,7 @@ fn make_dir_link_local(target: &Path, link: &Path) {
 
 #[test]
 fn test_mirror_listing_marks_links_without_size() {
-    // F3 防线（2026-12-04 边界批）：镜像里的链接条目 kind="link" 且不透
+    // 防线（2026-12-04 边界批）：镜像里的链接条目 kind="link" 且不透
     // size——不撒谎成 dir/file（枚举面不得双标，BUG-20261204-028 同族）；
     // 物理清单 [link] 行同形，模型读到的是同一个词表。
     let dir = tmp_dir("mirror_listing_link");

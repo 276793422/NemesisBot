@@ -392,7 +392,7 @@ fn sweep_wake_saturates_turns_on_bad_disk_value() {
 
 #[test]
 fn wake_after_restart_picks_up_past_due() {
-    // durable 语义（G5 同款单测面）：重启后 sweep 从盘上状态恢复——
+    // durable 语义（同款单测面）：重启后 sweep 从盘上状态恢复——
     // next_wake 已过期照样醒（不要求新鲜排程）。
     let dir = tempfile::tempdir().unwrap();
     let mut s = active("重启续跑");

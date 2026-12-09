@@ -1097,6 +1097,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "content-safety-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4568,6 +4582,7 @@ name = "nemesis-security"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "aho-corasick",
  "argon2",
  "async-trait",
  "base64 0.22.1",
@@ -4735,6 +4750,8 @@ dependencies = [
 name = "nemesis-utils"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
  "chrono",
  "encoding_rs",
  "parking_lot",
@@ -7040,9 +7057,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

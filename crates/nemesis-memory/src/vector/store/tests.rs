@@ -664,7 +664,7 @@ fn bug59_rewrite_persist_survives_residue_at_fixed_tmp_path() {
 // BUG-20261112-087 回归锁：持久层加载失败/单条失败的数据保全
 // ============================================================
 
-// M1：持久文件整体不可读（非 UTF-8 → read_to_string Err）→ load 置降级
+// 持久文件整体不可读（非 UTF-8 → read_to_string Err）→ load 置降级
 // 旗标 → 此后 rewrite 冻结全量覆写。旧实现：空索引照常覆写 = 磁盘历史
 // 整体覆没（数据销毁）。断言：改写请求后磁盘字节逐位不变。
 #[test]
@@ -696,7 +696,7 @@ fn bug87_load_failure_freezes_rewrite() {
     );
 }
 
-// M2 端到端：单条 embed 失败 → 原始行留档；无关条目的改写把留档行写回
+// 端到端：单条 embed 失败 → 原始行留档；无关条目的改写把留档行写回
 // （不静默抹掉）。旧实现：失败条目被逐出索引，一次无关 rewrite 后从
 // 磁盘永久消失。
 #[test]
@@ -750,7 +750,7 @@ fn bug87_failed_embed_line_survives_unrelated_rewrite() {
     );
 }
 
-// M2 delete 面：留档行按 id 同步摘除——删除留档条目后 rewrite 不把
+// delete 面：留档行按 id 同步摘除——删除留档条目后 rewrite 不把
 // 原始行写回（否则删除悄悄失效，条目复活）。
 #[test]
 fn bug87_delete_removes_unloaded_line_by_id() {

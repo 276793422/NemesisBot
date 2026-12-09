@@ -224,6 +224,15 @@ pub(crate) async fn build_security_plugin_with(
     home: &std::path::Path,
     security_enabled: bool,
 ) -> Option<Arc<nemesis_security::pipeline::SecurityPlugin>> {
+    // 静态加密装配（#59，W3 批二）：在主闸裁决**之前**——它有独立的
+    // 显式开关（security.storage_encryption.enabled），不受 security.level/
+    // enabled 管辖（off 档是管线语义；落盘加密是独立的用户意志）。DEK
+    // provision + provider 注册在安全插件构造前完成，链/日志首笔写入
+    // 即走信封。compliance 闸（批 0 编译裁剪）：storage_enc_setup 模块
+    // security × compliance 双闸——security-only 下 utils 侧为 no-op
+    // stub，无需装配。
+    #[cfg(all(feature = "security", feature = "compliance"))]
+    crate::storage_enc_setup::setup(home);
     if !security_enabled {
         info!("[Security] plugin disabled by configuration");
         return None;
@@ -393,6 +402,34 @@ pub(crate) async fn build_security_plugin_with(
     // Load security rules from config.security.json (mirrors Go's config loading)
     let sec_config_path = common::security_config_path(home);
     load_security_rules(&plugin, &sec_config_path);
+
+    // （5.3b，批 5 2026-12-06）常态化巡检排程：load_security_rules 的
+    // content_safety 装配臂极端早退（配置文件缺席且自愈失败）会留下 None
+    // 槽——此处兜底补缺省配置（本地词表默认开语义不因装配路径打折），
+    // 随后 patrol_interval_secs>0 即 spawn 周期巡检（内置题库喂审查漏斗 →
+    // 台账落 <workspace>/logs/content_safety_patrol/）。巡检直调漏斗——
+    // 不推进 6.5a 惩戒台账、不落审计链；sleep-first（短进程零开销）。
+    #[cfg(all(feature = "security", feature = "compliance"))]
+    {
+        if plugin.content_safety_config().is_none() {
+            plugin.set_content_safety_config(
+                nemesis_security::content_safety::ContentSafetyConfig::default(),
+            );
+        }
+        if let Some(cs) = plugin.content_safety_config()
+            && cs.patrol_interval_secs > 0
+        {
+            crate::content_safety_patrol::spawn_content_safety_patrol(
+                Arc::clone(&plugin),
+                common::workspace_path(home).join("logs"),
+                cs.patrol_interval_secs,
+            );
+            info!(
+                "[Security] content_safety patrol scheduled (interval={}s)",
+                cs.patrol_interval_secs
+            );
+        }
+    }
 
     // vault（计划）：config.security.json 的 typed
     // `limits` 段 → agent 限额注册表。缺省空表 = 全关；进程级滑动窗口，
@@ -574,15 +611,31 @@ pub(crate) async fn build_security_plugin_with(
 
 /// `security` feature 编译掉时的空桩：headless `run` 与 gateway 共用同一
 /// 调用点，返回 `None` = 无安全插件（与 feature 裁剪语义一致）。
+/// 静态加密配置显式开启时诚实 WARN（feature off = vault 无宿主，DEK
+/// 无处安放——明文照旧，不静默吞配置）。
 #[cfg(not(feature = "security"))]
-pub(crate) async fn build_security_plugin(_home: &std::path::Path) -> Option<()> {
+pub(crate) async fn build_security_plugin(home: &std::path::Path) -> Option<()> {
+    if read_home_config_raw(home)
+        .as_ref()
+        .and_then(|v| v.get("security"))
+        .and_then(|v| v.get("storage_encryption"))
+        .and_then(|v| v.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        tracing::warn!(
+            "[StorageEnc] security.storage_encryption.enabled=true 但 security feature 未编译——静态加密不可用，明文照旧"
+        );
+    }
     None
 }
 
 /// `security` feature 编译掉时的显式注入空桩（与 [`build_security_plugin_with`]
 /// 对称；生产路径不达，测试在非 security 组合下也不可达——签名对称保
-/// 调用点免 cfg 分叉）。
+/// 调用点免 cfg 分叉）。security-off 非测试构建无调用方 = 设计如此，
+/// 豁免 dead_code。
 #[cfg(not(feature = "security"))]
+#[allow(dead_code)]
 pub(crate) async fn build_security_plugin_with(
     _home: &std::path::Path,
     _security_enabled: bool,
@@ -787,6 +840,13 @@ pub(crate) fn parse_rules(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
+            // （#37 实例级权限）资源实例约束：缺键 = 空 = 任意实例（旧
+            // 行为）；非空走 auditor 资源闸（match_resource_rule 通配）。
+            resource: item
+                .get("resource")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
         });
     }
     rules
@@ -864,6 +924,116 @@ pub(crate) fn load_security_rules(
     if let Some(mode) = config.get("guardian_mode").and_then(|v| v.as_str()) {
         plugin.set_guardian_mode(mode);
         info!("[Security] guardian_mode: {}", mode);
+    }
+
+    // （W5 #50）出侧语义风险审查（guardian 出侧版，默认 false）：
+    // 覆盖面开关 + 故障姿态开关，键存在才注入——缺键 = false = 审查器
+    // 不装配（零 LLM 成本）。装配点（gateway set_output_reviewer）与
+    // 消费点（agent loop finish_message semantic_review_outbound）同读
+    // plugin 上这一份。
+    #[cfg(feature = "compliance")]
+    if let Some(enabled) = config
+        .get("output_semantic_review")
+        .and_then(|v| v.as_bool())
+    {
+        plugin.set_output_semantic_review(enabled);
+        info!("[Security] output_semantic_review: {}", enabled);
+    }
+    #[cfg(feature = "compliance")]
+    if let Some(policy) = config
+        .get("output_review_failure_policy")
+        .and_then(|v| v.as_str())
+    {
+        plugin.set_output_review_failure_policy(policy);
+        info!("[Security] output_review_failure_policy: {}", policy);
+    }
+
+    // （批 2 2026-12-06 类目化）出侧审查类目子集：裸 JSON 键
+    // `output_review_categories`（字符串数组）。空数组/缺键 = 空 Vec =
+    // 全类目（缺省语义不变——装配侧组装全类目常量形态）；未知 id
+    // WARN 丢弃；非字符串项 WARN 跳过；形状非法（非数组）WARN + 按
+    // 全类目处理。配置层在这里裁决完，插件只存结果（装配侧不再猜）。
+    #[cfg(feature = "compliance")]
+    {
+        let mut active: Vec<String> = Vec::new();
+        if let Some(v) = config.get("output_review_categories") {
+            match v.as_array() {
+                Some(arr) => {
+                    for item in arr {
+                        match item.as_str() {
+                            Some(id) => {
+                                if nemesis_prompts::output_review::CATEGORY_IDS.contains(&id) {
+                                    active.push(id.to_string());
+                                } else {
+                                    warn!(
+                                        "[Security] output_review_categories 未知类目 id `{}`，已丢弃（有效值：{}）",
+                                        id,
+                                        nemesis_prompts::output_review::CATEGORY_IDS.join(", ")
+                                    );
+                                }
+                            }
+                            None => {
+                                warn!("[Security] output_review_categories 含非字符串项，已跳过")
+                            }
+                        }
+                    }
+                }
+                None => warn!(
+                    "[Security] output_review_categories 形状非法（应为字符串数组），按全类目处理"
+                ),
+            }
+        }
+        plugin.set_output_review_categories(active);
+        let active_n = plugin.output_review_categories().len();
+        if active_n > 0 {
+            info!(
+                "[Security] output_review_categories: {} 类（其余关闭）",
+                active_n
+            );
+        }
+    }
+
+    // （W6 #17/#18/#19 → 批 5 语义升级 2026-12-06）内容安全出站审查：
+    // 裸 JSON 键 `content_safety` 段（object）整体注入——endpoint（规范化
+    // 审核端点）/ timeout_ms / failure_policy（open|closed）/ wordlist
+    //（#18 本地词表）/ templates（#19 代答模板覆盖）/ max_chars /
+    // builtin_wordlist（内置资产词表，缺省 true = 本地词表默认开）/
+    // patrol_interval_secs / strike（6.5a 惩戒阈值）。**段缺席也注入缺省
+    // 配置**（本地词表默认开——内置全域词表零网络成本参与出站扫描；
+    // onboard 旧部署点零迁移生效）。形状非法 loud WARN + 跳过（不猜不
+    // 静默）；is_enabled=false（builtin_wordlist=false 且端点/词表全空）
+    // 时诚实 log。
+    #[cfg(feature = "compliance")]
+    match config.get("content_safety") {
+        Some(v) => match serde_json::from_value::<
+            nemesis_security::content_safety::ContentSafetyConfig,
+        >(v.clone())
+        {
+            Ok(cs) => {
+                let enabled = cs.is_enabled();
+                plugin.set_content_safety_config(cs);
+                if enabled {
+                    info!("[Security] content_safety: enabled");
+                } else {
+                    info!(
+                        "[Security] content_safety segment present but disabled (builtin_wordlist=false, no endpoint, no wordlist)"
+                    );
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "[Security] content_safety 段形状非法，已跳过（不启用）: {}",
+                    e
+                );
+            }
+        },
+        None => {
+            let cs = nemesis_security::content_safety::ContentSafetyConfig::default();
+            plugin.set_content_safety_config(cs);
+            info!(
+                "[Security] content_safety: defaults (builtin wordlist on, no endpoint configured)"
+            );
+        }
     }
 
     // File rules
@@ -1024,7 +1194,63 @@ pub(crate) fn load_security_rules(
         info!("[Security] registry_rules loaded");
     }
 
+    // （#38 链式访问控制）链条声明表：顶层键 `chains`（可选数组）。解析
+    // 后 set_chains 热注入；空/缺键 = 功能关（旧行为字节不变）。
+    if let Some(chains) = config.get("chains").and_then(|v| v.as_array()) {
+        let parsed = parse_chains(chains);
+        let kept = parsed.len();
+        plugin.set_chains(parsed);
+        info!("[Security] chains loaded ({} rules)", kept);
+    }
+
     info!("[Security] config loaded from {}", config_path.display());
+}
+
+/// （#38 链式访问控制）解析 `chains` 数组：四维 glob 字段全部可选（缺键
+/// = 空 = 该维度不约束），`tool` 是适用域锚点——空 tool 条目 loud WARN
+/// 跳过（不进 runtime，否则该条要么永不适用要么被误当全局）。
+#[cfg(feature = "security")]
+pub(crate) fn parse_chains(
+    value: &[serde_json::Value],
+) -> Vec<nemesis_security::pipeline::ChainRule> {
+    let mut chains = Vec::new();
+    for (idx, item) in value.iter().enumerate() {
+        let tool = item
+            .get("tool")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if tool.is_empty() {
+            warn!(
+                "[Security] chains[{idx}] 缺少 tool 字符串字段（适用域锚点），已跳过（请补 tool，如 \"web_fetch\" / \"mcp_*\"）"
+            );
+            continue;
+        }
+        chains.push(nemesis_security::pipeline::ChainRule {
+            tool,
+            resource: item
+                .get("resource")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            user: item
+                .get("user")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            source: item
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            comment: item
+                .get("comment")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        });
+    }
+    chains
 }
 
 /// Load scanner full config from `config.scanner.json`.
@@ -1076,6 +1302,106 @@ pub(crate) fn load_scanner_full_config(
         .unwrap_or_default();
 
     Some(nemesis_security::scanner::ScannerFullConfig { enabled, engines })
+}
+
+/// B7（2026-10-13）：guardian judge / 出侧审查器共用的模型通道三级阶梯
+///（单一真相源；批 2 2026-12-06 从 `commands/gateway/runtime.rs` 迁入——
+/// 出侧审查器装配下沉 `bridges::attach_output_reviewer` 五入口同源后，
+/// lane 不再是 gateway runtime 私有件）。优先级：`agents.guardian_model`
+///（审计专用——审计点独立于 /compact 杂务，可单独选档）→
+/// `agents.small_model`（杂务通道，/compact 先例）→ 主模型。各级未配置 /
+/// 解析失败 / provider 构造失败 = 提示 + 落下一级，绝不阻断启动。返回
+/// (provider, model, 来源描述)。
+#[cfg(feature = "security")]
+pub(crate) fn resolve_guardian_judge_lane(
+    cfg: &nemesis_config::Config,
+    home: &std::path::Path,
+    main_provider: Arc<dyn nemesis_providers::router::LLMProvider>,
+    main_model: &str,
+) -> (
+    Arc<dyn nemesis_providers::router::LLMProvider>,
+    String,
+    String,
+) {
+    // 单级尝试：model_ref → resolve → FactoryConfig → create_provider。
+    // Err = 该级不可用的原因（调用方落下一级；两类失败消息在级内分别 warn）。
+    fn try_rung(
+        cfg: &nemesis_config::Config,
+        home: &std::path::Path,
+        model_ref: &str,
+    ) -> std::result::Result<(Arc<dyn nemesis_providers::router::LLMProvider>, String), String>
+    {
+        let resolution = nemesis_config::resolve_model_config(cfg, model_ref)
+            .map_err(|e| format!("not resolvable ({e})"))?;
+        let judge_factory_cfg = nemesis_providers::factory::FactoryConfig {
+            proxy: resolution.proxy.clone(),
+            stream_mode: resolution.stream_mode.clone(),
+            cache_breakpoints: resolution.cache_breakpoints,
+            extra_body: resolution.extra_body.clone(),
+            llm_ref: format!("{}/{}", resolution.provider_name, resolution.model_name),
+            api_key: resolution.api_key.clone(),
+            api_base: resolution.api_base.clone(),
+            workspace: home.join("workspace").to_string_lossy().to_string(),
+            connect_mode: resolution.connect_mode.clone(),
+            protocol: resolution.protocol.clone(),
+            timeout_secs: resolution.timeout_secs,
+            account_id: String::new(),
+            headers: std::collections::HashMap::new(),
+        };
+        let provider = nemesis_providers::factory::create_provider(&judge_factory_cfg)
+            .map_err(|e| format!("provider create failed ({e})"))?;
+        Ok((provider, resolution.model_name))
+    }
+
+    // 级 1：guardian_model 专用通道。
+    if let Some(guardian_ref) = cfg
+        .agents
+        .guardian_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match try_rung(cfg, home, guardian_ref) {
+            Ok((provider, model)) => {
+                return (provider, model, format!("guardian model '{guardian_ref}'"));
+            }
+            Err(e) => warn!(
+                "[Gateway] Guardian judge: agents.guardian_model '{}' {e}; falling to agents.small_model ladder",
+                guardian_ref
+            ),
+        }
+    }
+
+    // 级 2：small_model 杂务通道。
+    if let Some(small_ref) = cfg
+        .agents
+        .small_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match try_rung(cfg, home, small_ref) {
+            Ok((provider, model)) => {
+                return (provider, model, format!("small model '{small_ref}'"));
+            }
+            Err(e) => warn!(
+                "[Gateway] Guardian judge: agents.small_model '{}' {e}; falling back to the main model",
+                small_ref
+            ),
+        }
+    }
+
+    // 级 3：主模型回落（两级均未配置才 info 提示；失败落下的已有各自 warn）。
+    if cfg.agents.guardian_model.is_none() && cfg.agents.small_model.is_none() {
+        info!(
+            "[Gateway] Guardian judge: agents.guardian_model/agents.small_model not configured; using the main model (set agents.guardian_model to keep audit cost off the main model)"
+        );
+    }
+    (
+        main_provider,
+        main_model.to_string(),
+        "main model".to_string(),
+    )
 }
 
 #[cfg(all(test, feature = "security"))]

@@ -371,6 +371,10 @@ mod layer0_and_live_probe {
                     // 新段（2026-11-14 MXC 护栏后端）；本用例与 mxc 无关，
                     // 取缺省（network=open / egress 空）。
                     mxc: Default::default(),
+                    // 新字段（2026-12-05 #32 可验证凭据）；本用例与凭据无关，
+                    // 取缺省（enabled=true / ttl=25h）。
+                    credential: true,
+                    credential_ttl_secs: 90_000,
                 })
             })
             .expect("update store");

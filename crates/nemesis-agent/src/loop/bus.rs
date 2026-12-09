@@ -21,7 +21,7 @@ pub fn is_internal_channel(channel: &str) -> bool {
 pub const BUSY_MESSAGE: &str =
     "\u{23f3} AI is processing a previous request, please try again later";
 
-/// W6 优雅停机 drain：draining 置位后对外部通道新消息的诚实回执。
+/// 优雅停机 drain：draining 置位后对外部通道新消息的诚实回执。
 pub const DRAINING_RECEIPT: &str =
     "\u{23f4} 正在停机：新消息已停止受理（在途任务正常收尾），请稍后重试";
 
@@ -33,7 +33,7 @@ pub const DRAINING_RECEIPT: &str =
 const DRAIN_TIMEOUT_REPRESENTABLE_CAP: std::time::Duration =
     std::time::Duration::from_secs(30 * 365 * 86400);
 
-/// W6：在途 turn gauge 守卫——构造即 +1，Drop 即 -1（panic/abort 展开
+/// 在途 turn gauge 守卫——构造即 +1，Drop 即 -1（panic/abort 展开
 /// 路径也减账，gauge 不会单调漂移）。spawn 臂与 inline continuation 臂
 /// 共用（[`AgentLoop::spawn_turn_task`] / pump_dispatch Continuation 分支）。
 pub(crate) struct InFlightTurnGuard {
@@ -286,6 +286,7 @@ impl AgentLoop {
             skills_digest_state: std::sync::Arc::new(crate::skills_digest::DigestState::new()),
             insights_section_source: parking_lot::RwLock::new(None),
             knowledge_section_source: parking_lot::RwLock::new(None),
+            knowledge_handle: parking_lot::RwLock::new(None),
             inbox: std::sync::Arc::new(crate::inbox::Inbox::new(queue_size.max(1))),
             turn_task_handles: parking_lot::Mutex::new(Vec::new()),
             workspace_root: parking_lot::RwLock::new(None),
@@ -341,7 +342,7 @@ impl AgentLoop {
 
     /// Dispatch a cluster continuation: inline (permits=0) or spawned (permits>0).
     /// Called from both `run_bus_owned` (test) and `run_bus_arc` (production).
-    /// `pub(crate)`：delegate 台账终态回写测试直驱（D5，2026-11-03）。
+    /// `pub(crate)`：delegate 台账终态回写测试直驱（2026-11-03）。
     ///
     /// 续行回主路（2026-11-12）：执行体从 `handle_cluster_continuation`
     /// 迷你循环（LLM 硬编码 tools=0 + 裸 execute 绕 dispatch 瀑布）换成
@@ -419,7 +420,7 @@ impl AgentLoop {
     ///
     /// 闸序：load（只读学信封）→ estop 早期闸 → 空键 legacy 分支 →
     /// try_acquire ★（先于一切闸状态变更）→ busy 分臂 → 持 busy guard：
-    /// D5 台账 → claim 单飞 → final_persisted 幂等闸 → 相位机 confirm →
+    /// 台账 → claim 单飞 → final_persisted 幂等闸 → 相位机 confirm →
     /// inflight 标记 → merge 写回（崩溃安全网）→ 活体装配 → resume →
     /// finalize → 摘双 guard → drain → 出站直发 → final_persisted 打标 →
     /// finish_handling。
@@ -458,7 +459,7 @@ impl AgentLoop {
         // 出站不带节点徽章，行为与历史一致。
         let task_source_node = msg.metadata.get("source_node").cloned();
 
-        // L5（2026-10-12 内部专项 T0）：续行回灌的输出凭据/DLP 复扫。工具
+        // （2026-10-12 内部专项 T0） 续行回灌的输出凭据/DLP 复扫。工具
         // 输出回灌有三条路——直接回灌（tool_dispatch 主线，已有复扫）、
         // cluster 续行追加、子代理后台返回（`subagent_continuation:{task_id}`
         // 走同一续行机制）。本函数是后两条的单一汇合点，在此复扫一次即全
@@ -473,7 +474,7 @@ impl AgentLoop {
         #[cfg(not(feature = "security"))]
         let task_response = msg.content.clone();
 
-        // D5 台账三元组（一次计算，全部终局臂共用）。旧路径 registry.finish
+        // 台账三元组（一次计算，全部终局臂共用）。旧路径 registry.finish
         // 无条件先跑——estop/排队满等臂中止续行也必须带真实终态回写；
         // 唯一不回写的臂 = Queue/Steer 忙重投递（非终态，结局未定）。
         let reg_status = registry_status_of(msg);
@@ -591,7 +592,7 @@ impl AgentLoop {
 
         // 空键 legacy 分支：旧磁盘形态快照（session_key 字段诞生前落盘）
         // 无会话身份可闸/可装配——回主路装配没有主体（历史无从水合），
-        // 整支**原样委托旧迷你循环**（B2 保留的回滚面，参数未收窄）：
+        // 整支**原样委托旧迷你循环**（保留的回滚面，参数未收窄）：
         // 行为与改前逐字节一致（含丢失回执「以 error 结果续行 LLM 让
         // 模型自行向用户说明/重派」契约，adapters 丢失回执注入的回归锁
         // stale_bg_spawn_snapshot_* 钉的就是这段）。本分支之前仅只读
@@ -738,7 +739,7 @@ impl AgentLoop {
         // drain 前显式 drop（重注入队首要能过 gate 的 busy 判定）。
         let _busy_guard = super::admission::SessionBusyGuard::new(self, &cont.session_key);
 
-        // 子代理可见性（D5，2026-11-03）：delegate 任务终态回写（begin 在
+        // 子代理可见性（2026-11-03）：delegate 任务终态回写（begin 在
         // `__ASYNC__` marker 落地侧 save_async_continuation）。后台子代理
         // 续行（`subagent_continuation`）的 task_id 不在注册表（行 id 是
         // `subagent:{uuid}`）→ finish 静默 miss，语义正是「不在册不回写」。
@@ -1249,18 +1250,50 @@ impl AgentLoop {
             return;
         }
 
-        // W1 #26（2026-11-19 安全图谱批）：出站聊天文本复扫
+        // （2026-11-19 安全图谱批） 出站聊天文本复扫
         // （security.chat_scan.outbound，缺省 redact）——复用工具出侧
         // 同源双扫描器（rescan_pair），明文秘密不落 IM 通道。终局回复
         // 才扫（回执/错误文案不背）。位置在 RPC correlation 前缀组装
         // 之前：寻址语义不受脱敏改写影响。
-        #[cfg(feature = "security")]
+        // compliance 双闸（批 0 编译裁剪）：#26 出站复扫属合规增强包射程。
+        #[cfg(all(feature = "security", feature = "compliance"))]
         let response = if err.is_none() && !receipt {
             chat_guard_scan::guard_chat_outbound(
                 self.security.security_plugin.as_deref(),
                 self.current_chat_scan().1,
                 response,
             )
+        } else {
+            response
+        };
+
+        // （2026-12-05） 内容安全出站审查（#18 词表快路径
+        // → #17 规范化审核端点 → #19 分类代答模板替换）——W1
+        // 复扫之后、#50 语义审查之前同闸位（终局回复才审；回执/错误文案
+        // 不背）。裸键 security.content_safety 段配置；命中落审计链
+        //（hash-only）+ #53 告警。命中替换后短路 #50：省一次 LLM judge，
+        // 且代答模板本身无需语义审查（内容未变才进 #50）。
+        // 6.5a 惩戒（批 5 2026-12-06）：按 msg.session_key 归属记账（warn
+        // 注记/suspend 挂起），挂起期出站替换为挂起提示。
+        // compliance 双闸（批 0 编译裁剪）：#17/#50 出站审查属合规增强包射程。
+        #[cfg(all(feature = "security", feature = "compliance"))]
+        let response = if err.is_none() && !receipt {
+            let before = response.clone();
+            let after = chat_guard_scan::content_safety_outbound(
+                self.security.security_plugin.as_deref(),
+                &msg.session_key,
+                response,
+            )
+            .await;
+            if after == before {
+                chat_guard_scan::semantic_review_outbound(
+                    self.security.security_plugin.as_deref(),
+                    after,
+                )
+                .await
+            } else {
+                after
+            }
         } else {
             response
         };
@@ -1334,7 +1367,7 @@ impl AgentLoop {
                 message_type: String::new(),
                 meta: nemesis_types::channel::OutboundMeta {
                     model: Some(self.current_display_model()),
-                    // L2：会话键随行——web 通道 chat_event_log 按会话（非连接）
+                    // 会话键随行——web 通道 chat_event_log 按会话（非连接）
                     // 记录，断线重连后 chat.sync 才能寻址。
                     session_key: (!msg.session_key.is_empty()).then(|| msg.session_key.clone()),
                     source_node: None,
@@ -1420,13 +1453,13 @@ impl AgentLoop {
     /// D-4：并发上限信号量在**任务体内**获取（泵只 spawn 不等待）——超限
     /// 任务排队等许可，gate 的回执与出站路径照常即时；turn abort 时许可随
     /// future 释放。
-    /// W6：当前在途 turn 数（优雅停机 drain 的 gauge 读数）。
+    /// 当前在途 turn 数（优雅停机 drain 的 gauge 读数）。
     pub fn in_flight_turns(&self) -> usize {
         self.in_flight_turns
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// W6：进入停机 drain——置位后泵拒绝新 turn（外部通道诚实回执，
+    /// 进入停机 drain——置位后泵拒绝新 turn（外部通道诚实回执，
     /// 内部通道静默丢），在途 turn 照常收尾。幂等（重复置位无害）。
     pub fn begin_shutdown_drain(&self) {
         self.draining
@@ -1437,12 +1470,12 @@ impl AgentLoop {
         );
     }
 
-    /// W6：是否处于 drain 态。
+    /// 是否处于 drain 态。
     pub fn is_draining(&self) -> bool {
         self.draining.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// W6：有界等在途 turn 归零（100ms 轮询）。返回 true=已归零 /
+    /// 有界等在途 turn 归零（100ms 轮询）。返回 true=已归零 /
     /// false=超时（调用方明示在途数后走强制 teardown）。
     ///
     /// deadline 饱和（BUG-20261116-014）：timeout 可来自 config 超大值，
@@ -1515,7 +1548,7 @@ impl AgentLoop {
                 Some(p) => Some(p.acquire_owned().await),
                 None => None,
             };
-            // W6：任务体全程持 in-flight gauge（guard Drop 保证 panic/abort
+            // 任务体全程持 in-flight gauge（guard Drop 保证 panic/abort
             // 展开路径也减账）。许可等待段不计——那不是在执行 turn。
             let _gauge = InFlightTurnGuard::acquire(&gauge);
             // 资源看板 execution 类目（2026-11-17）：turn 任务体全程持
@@ -1563,12 +1596,12 @@ impl AgentLoop {
         self.running.store(true, Ordering::Release);
         info!("[AgentLoop] Bus consumption loop started");
 
-        // P32（cache-warmer）：默认关（agents.cache_warmer.enabled=false）→
+        // （cache-warmer） 默认关（agents.cache_warmer.enabled=false）→
         // 一次新鲜读后直接返回，无定时器、无任务对象（零副作用）。开 →
         // 周期扫描任务（TTL/经济闸/锁纪律见 cache_warmer.rs 模块注释）。
         self.spawn_cache_warmer_if_enabled();
 
-        // L8（内部专项总计划重评估）turn WAL 启动恢复：扫断头工具调用 →
+        // （内部专项总计划重评估） turn WAL 启动恢复：扫断头工具调用 →
         // 补 interrupted → agent 键会话合成续轮消息走**正常泵派发**（gate
         // /admission/busy 全语义同源）。在主循环消费前执行——续轮先于
         // 新消息起跑，与真实消息零差别。
@@ -1600,7 +1633,7 @@ impl AgentLoop {
         // 态卡 ⏱ 跨轮连续。仅认 hook_prompt 章（system 构造器专章，外部
         // 消息不可伪造）；非 hook 消息恒 None = 旧行为。
         let timeline_anchor = Self::timeline_anchor_ms(msg);
-        // W6 优雅停机 drain：关入口闸——draining 置位后拒绝新 turn（在途
+        // 优雅停机 drain：关入口闸——draining 置位后拒绝新 turn（在途
         // 照常收尾；与 estop「冻结 agent 活动」正交）。内部通道静默丢
         // （日志留痕，防系统通道被回执刷屏）；外部通道发诚实回执。零处理
         // 早退（rewrite/gate 都不进）。
@@ -1639,7 +1672,7 @@ impl AgentLoop {
                     "[AgentLoop] Handling cluster continuation for task {} (permits={})",
                     task_id, self.max_continuation_permits
                 );
-                // W6：inline continuation 也是在途 turn——gauge/timeline 在
+                // inline continuation 也是在途 turn——gauge/timeline 在
                 // 本栈帧覆盖到 dispatch 返回（inline 分支 await 到底 = 续行
                 // 全程）。spawn 臂（permits>0）的 gauge/timeline 在任务体内
                 // 自持（BUG-20261125-067：旧形态放本栈帧随 dispatch 返回
@@ -1722,7 +1755,7 @@ impl AgentLoop {
                 session_key,
                 receipt,
             } => {
-                // E6: 维护命令 — 会话已在 gate 获取，派独立
+                // 维护命令 — 会话已在 gate 获取，派独立
                 // task 执行（LLM 摘要可达分钟级，不得堵泵）；
                 // task 尾部释放会话。同串行路径：⏳ 先发、✓
                 // 后发，均不碰 sent_in_round。
@@ -1764,7 +1797,7 @@ impl AgentLoop {
                 node_id,
                 session_key,
             } => {
-                // K4: 用户直发远程编码任务派发 — 会话已在
+                // 用户直发远程编码任务派发 — 会话已在
                 // gate 获取，派独立 task 执行（RPC ACK 等待
                 // 可达分钟级，不得堵泵）；task 尾部释放会话
                 // （process_user_dispatch 内部负责）。
@@ -1813,7 +1846,7 @@ impl AgentLoop {
         }
     }
 
-    /// L8 turn WAL 启动恢复：`recover_and_finalize` 产出断头候选 →
+    /// turn WAL 启动恢复：`recover_and_finalize` 产出断头候选 →
     /// 预置键会话合成续轮消息（session_key 原样回填——route_message 对
     /// `is_preset_session_key` 命中键原样采纳，重路由确定性落回原会话）→
     /// 走 [`Self::pump_dispatch`] 正常闸门。非预置键（standalone fallback /
@@ -1987,7 +2020,7 @@ impl AgentLoop {
             let cont_model = self.active_model.read().clone();
             // BUG-20261106-041：estop 句柄（Arc clone 后放锁——guard 不跨 .await）。
             let cont_estop = self.security.estop.read().clone();
-            // L28：续行 cap 与主循环 chat_opts 同源。
+            // 续行 cap 与主循环 chat_opts 同源。
             let max_tokens_cap = self
                 .current_max_tokens_override(Some(&cont_model))
                 .unwrap_or(nemesis_types::capability::DEFAULT_MAX_TOKENS as u32);

@@ -178,7 +178,7 @@ fn cleanup_stale_port_file_removes_only_that_file() {
     cleanup_stale_port_file(dir.path());
 }
 
-// --- 缺省会话选择（F28，2026-11-15 五审：空/全死/死活混合三臂）---
+// --- 缺省会话选择（2026-11-15 五审：空/全死/死活混合三臂）---
 
 /// 假活 HTTP 端点（is_alive 的探测臂打 GET /json/version；canned 应答
 /// `{}` 即可过解析）。
@@ -190,7 +190,7 @@ fn spawn_canned_version_server() -> u16 {
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
         for stream in listener.incoming().flatten() {
             let mut s = stream;
-            // 必须先读掉请求再写响应（F28 锁的稳定性前提）：带着未读数据
+            // 必须先读掉请求再写响应（锁的稳定性前提）：带着未读数据
             // close 时 Windows 发 RST 而非 FIN，会冲掉排队中的响应 → 客户端
             // read 撞 os error 10053（WSAECONNABORTED）。读干净后 close 走
             // 优雅 FIN，响应字节完达。

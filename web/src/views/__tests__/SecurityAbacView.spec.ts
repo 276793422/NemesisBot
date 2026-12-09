@@ -16,8 +16,9 @@ import SecurityAbacView from '../SecurityAbacView.vue'
 function configResult() {
   return {
     default_action: 'deny',
+    chains: [] as any[],
     file_rules: {
-      read: [{ pattern: 'C:\\Projects\\**', action: 'allow', comment: '项目目录可读' }],
+      read: [{ pattern: 'C:\\Projects\\**', action: 'allow', comment: '项目目录可读', resource: '' }],
       write: [],
       delete: [],
     },
@@ -141,6 +142,70 @@ describe('SecurityAbacView 六族规则表', () => {
     const card = w.find('[data-test="editor-flags-card"]')
     expect(card.exists()).toBe(true)
     expect(card.text()).toContain('已开启')
+    w.unmount()
+  })
+
+  it('（#37 实例级权限）resource 列：既有规则保留 + 新填实例随整档写回', async () => {
+    const cfg = configResult()
+    // 既有规则带 resource（手写配置形态）——装载与保存都必须不丢。
+    cfg.file_rules.read[0].resource = 'mcp:github'
+    const w = await mountView(cfg)
+    const rows = w.find('[data-test="abac-rules-table"]').findAll('tbody tr')
+    const resourceInput = rows[0].find('[data-test="abac-rule-resource"]')
+    expect((resourceInput.element as HTMLInputElement).value).toBe('mcp:github')
+
+    // 新规则填实例约束 → 保存载荷带 resource。
+    await w.find('[data-test="abac-rule-add"]').trigger('click')
+    await flushPromises()
+    const rows2 = w.find('[data-test="abac-rules-table"]').findAll('tbody tr')
+    await rows2[1].findAll('input')[0].setValue('**')
+    await rows2[1].find('[data-test="abac-rule-resource"]').setValue('skill:weather-*')
+    requestMock.mockClear()
+    await w.find('[data-test="abac-save"]').trigger('click')
+    await flushPromises()
+    const payload = requestMock.mock.calls.find(c => c[1] === 'config.save')![2]
+    expect(payload.file_rules.read[0].resource).toBe('mcp:github')
+    expect(payload.file_rules.read[1].resource).toBe('skill:weather-*')
+    w.unmount()
+  })
+
+  it('（#38 链条策略）既有链条装载不丢 + 新增行随整档写回 + 空表显示关闭态', async () => {
+    const cfg = configResult()
+    // 手写配置形态：既有链条（缺省维度字段）必须装载进编辑器且保存不丢。
+    cfg.chains = [{ tool: 'web_fetch', user: 'human', source: 'web', comment: 'web 人工' }]
+    const w = await mountView(cfg)
+    const card = w.find('[data-test="abac-chains-card"]')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('1')
+    const rows = card.findAll('tbody tr')
+    expect(rows).toHaveLength(1)
+    expect((rows[0].find('[data-test="abac-chain-tool"]').element as HTMLInputElement).value).toBe('web_fetch')
+
+    // 加链条 + 填 tool/resource → 保存载荷带新行（缺省字段补空串）。
+    await w.find('[data-test="abac-chain-add"]').trigger('click')
+    await flushPromises()
+    const rows2 = w.find('[data-test="abac-chains-table"]').findAll('tbody tr')
+    expect(rows2).toHaveLength(2)
+    await rows2[1].find('[data-test="abac-chain-tool"]').setValue('mcp_call')
+    await rows2[1].find('[data-test="abac-chain-resource"]').setValue('mcp:github')
+    requestMock.mockClear()
+    await w.find('[data-test="abac-save"]').trigger('click')
+    await flushPromises()
+    const payload = requestMock.mock.calls.find(c => c[1] === 'config.save')![2]
+    expect(payload.chains).toHaveLength(2)
+    expect(payload.chains[0].tool).toBe('web_fetch')
+    expect(payload.chains[0].source).toBe('web')
+    expect(payload.chains[1].tool).toBe('mcp_call')
+    expect(payload.chains[1].resource).toBe('mcp:github')
+    w.unmount()
+  })
+
+  it('（#38 链条策略）无链条配置 → 空表关闭态占位', async () => {
+    const w = await mountView()
+    const card = w.find('[data-test="abac-chains-card"]')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('链条闸关闭')
+    expect(card.find('[data-test="abac-chains-table"]').exists()).toBe(false)
     w.unmount()
   })
 })

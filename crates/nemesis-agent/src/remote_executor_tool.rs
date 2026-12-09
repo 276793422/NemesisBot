@@ -188,6 +188,13 @@ pub type MxcSpawnFn = Arc<dyn Fn(MxcSpawnRequest) -> Result<MxcSpawnOutcome, Str
 ///   （fail-closed——用户显式选了 MXC，静默降级成 Sandboxie/裸跑 = 撒谎）。
 pub type MxcSpawnHook = Arc<dyn Fn() -> Result<Option<MxcSpawnFn>, String> + Send + Sync>;
 
+/// #32 可验证执行体凭据签发钩子（gateway 装配侧注入，2026-12-05）：每次
+/// spawn 前调用，返回**凭据 env 对清单**（token + 验证公钥两组——env 名
+/// 由装配侧统一拼装，nemesis-agent 刻意不依赖 nemesis-security，与
+/// strict_gate 决策闭包同款依赖方向）。`Err` = 签发失败 → fail-closed
+/// 拒绝执行（env 半注入宁可拒绝，不给无凭据 spawn 放行）。
+pub type CredentialIssuer = Arc<dyn Fn() -> Result<Vec<(String, String)>, String> + Send + Sync>;
+
 /// Spawn configuration for executor children. Holds no mutable state, so a
 /// single `Arc<ExecutorChannel>` is shared by every `RemoteExecutorTool`.
 pub struct ExecutorChannel {
@@ -273,6 +280,14 @@ pub struct ExecutorChannel {
     /// File not found）。`None` = 老网关/测试/裸构造 = 子进程不重定向
     /// （字节不变）。缺席不设 env（「缺省不设 env」家族纪律）。
     pub knowledge_config_path: Option<PathBuf>,
+    /// #32 可验证凭据签发钩子（2026-12-05，gateway 装配侧注入；见
+    /// [`CredentialIssuer`]）。`Some` 时 `env_pairs()` 追加凭据 env 对
+    /// （token + 公钥），子进程 spawn 时刻验签 fail-closed；签发失败 =
+    /// **拒绝执行**（`env_pairs` 是 fallible 强形态——全部四条 spawn 路径
+    /// （stdio/pipe/dacl/mxc）必然同源拿到凭据 env 或共同失败，未来新
+    /// 传输路径不可能忘）。`None` = 未注入（测试/裸构造/credential 关）=
+    /// 不设 env（子进程侧双 env 缺席 = 跳过校验，兼容语义闭环）。
+    pub credential_issuer: Option<CredentialIssuer>,
     /// Per-call hard timeout (the child must respond within this).
     pub timeout: Duration,
 }
@@ -307,6 +322,7 @@ impl ExecutorChannel {
             protect_log_tree_child: true,
             deny_patterns_child: None,
             knowledge_config_path: None,
+            credential_issuer: None,
             timeout: Duration::from_secs(24 * 3600),
         }
     }
@@ -414,6 +430,15 @@ impl ExecutorChannel {
         self
     }
 
+    /// 注入可验证凭据签发钩子（#32，2026-12-05；gateway 装配侧 exec_world
+    /// 与 runtime persistent 装配各一份；见 [`ExecutorChannel::credential_issuer`]
+    /// 与 [`CredentialIssuer`]）。注入即代表「本次 spawn 必须带凭据」——
+    /// 签发失败在 `env_pairs` 强形态下让全部传输路径共同拒绝执行。
+    pub fn with_credential_issuer(mut self, issuer: CredentialIssuer) -> Self {
+        self.credential_issuer = Some(issuer);
+        self
+    }
+
     /// Windows dispatch 通道判定（纯函数，单测可达）——盒 wrap 缺位
     /// 且用户态 fallback 判定可顶 → stdio + 用户态标记（子进程自装 ACL）；
     /// 其余（盒在场 / 未注入 / 判定 false）→ 管道（现状）。
@@ -422,10 +447,15 @@ impl ExecutorChannel {
         self.start_exe.is_none() && self.userland_fallback.as_ref().is_some_and(|f| f())
     }
 
-    /// 子进程 env 注入（stdio / 管道 / DACL 三条 spawn 路径同源——单一真
-    /// 相源；DACL 路径在此基础上再叠 userland 标记与台账标签，见
-    /// [`Self::spawn_and_call_dacl`]）。
-    fn env_pairs(&self) -> Vec<(String, String)> {
+    /// 子进程 env 注入（stdio / 管道 / DACL / mxc 四条 spawn 路径同源——
+    /// 单一真相源；DACL/mxc 路径在此基础上再叠 backend 标记，见
+    /// [`Self::spawn_and_call_dacl`] / [`Self::spawn_and_call_mxc`]）。
+    ///
+    /// **fallible 强形态（#32，2026-12-05）**：凭据签发钩子在场时本函数
+    /// 追加凭据 env 对，签发失败 → `Err`（fail-closed）。强形态的目的是
+    /// 结构性防遗漏——每条 spawn 路径（含未来新增的第 5 条）要么拿到完整
+    /// env（含凭据）要么共同失败，不存在「新路径忘带凭据 env」的静默旁路。
+    fn env_pairs(&self) -> Result<Vec<(String, String)>, String> {
         let mut env = vec![
             ("NEMESISBOT_ROLE".to_string(), "executor".to_string()),
             (
@@ -492,13 +522,26 @@ impl ExecutorChannel {
                 kp.to_string_lossy().into_owned(),
             ));
         }
-        env
+        // #32 可验证凭据（2026-12-05）：签发钩子在场 → 追加凭据 env 对
+        // （token + 验证公钥，env 名由装配侧闭包统一拼装——本 crate 不依赖
+        // nemesis-security）。签发失败 fail-closed：Err 传播到 build_command
+        // / 各 spawn 路径 → 拒绝执行（无凭据的 executor 子进程会因双 env
+        // 缺席被跳过校验——那是兼容语义，网关侧不得用「签发失败」钻进去）。
+        if let Some(issuer) = &self.credential_issuer {
+            let pairs = issuer()
+                .map_err(|e| format!("executor credential issue failed (fail-closed): {e}"))?;
+            env.extend(pairs);
+        }
+        Ok(env)
     }
 
     /// Build the spawn command. The wrap is controlled by `start_exe`:
     /// - `Some` → `Start.exe /box:<box> nemesisbot.exe` (.2 real box).
     /// - `None` → `nemesisbot.exe` directly (Layer 1 /.1 transport-only).
-    fn build_command(&self) -> Command {
+    ///
+    /// fallible（#32 强形态，见 [`Self::env_pairs`]）：env 组装失败 =
+    /// `Err`，spawn 不发生。
+    fn build_command(&self) -> Result<Command, String> {
         let mut cmd = if let Some(start) = &self.start_exe {
             let mut c = Command::new(start);
             c.arg(format!("/box:{}", self.box_name));
@@ -511,7 +554,7 @@ impl ExecutorChannel {
         } else {
             Command::new(&self.exe_path)
         };
-        cmd.envs(self.env_pairs());
+        cmd.envs(self.env_pairs()?);
         // Prevent a console window from flashing on each per-call spawn (every
         // tool call spawns a fresh child; without this, Windows pops a black
         // console window that disappears when the child exits).
@@ -520,7 +563,7 @@ impl ExecutorChannel {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        cmd
+        Ok(cmd)
     }
 
     /// Spawn a child, send one request, read one response, reap.
@@ -712,7 +755,7 @@ impl ExecutorChannel {
         request_line: &str,
         userland_sandbox: bool,
     ) -> Result<String, String> {
-        let mut cmd = self.build_command();
+        let mut cmd = self.build_command()?;
         if userland_sandbox {
             cmd.env("NEMESISBOT_EXECUTOR_SANDBOX", "1");
         }
@@ -805,7 +848,7 @@ impl ExecutorChannel {
         request_line: &str,
         tool: &str,
     ) -> Result<String, String> {
-        let mut env_extra = self.env_pairs();
+        let mut env_extra = self.env_pairs()?;
         env_extra.push(("NEMESISBOT_EXECUTOR_SANDBOX".to_string(), "1".to_string()));
         env_extra.push((
             "NEMESISBOT_SANDBOX_BACKEND".to_string(),
@@ -858,7 +901,7 @@ impl ExecutorChannel {
         })?;
         // 拒绝台账 backend 标签（审查三轮补齐）：stdio 路径 "sandboxie"、
         // DACL 路径 "workspace-dacl" 同一约定——MXC 拦截在台账里也要有归因。
-        let mut env_extra = self.env_pairs();
+        let mut env_extra = self.env_pairs()?;
         env_extra.push(("NEMESISBOT_SANDBOX_BACKEND".to_string(), "mxc".to_string()));
         let req = MxcSpawnRequest {
             exe: self.exe_path.clone(),
@@ -917,7 +960,7 @@ impl ExecutorChannel {
         // 2. Spawn the child with the pipe env. stdio is unused for transport
         //    (the pipe carries the JSON); null stdin/stdout, piped stderr for
         //    diagnosis.
-        let mut cmd = self.build_command();
+        let mut cmd = self.build_command()?;
         cmd.env("NEMESISBOT_EXECUTOR_PIPE", &pipe)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

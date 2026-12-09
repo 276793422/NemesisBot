@@ -612,3 +612,66 @@ fn guard_events_each_trigger_class_counts_once() {
     assert_eq!(read_nudges, 3, "reads 3/4/5 nudge");
     assert_eq!(g.guard_event_count(), 1 + 3);
 }
+
+/// #41 通用授权决策器：`max_failure_streak` = turn 内最坏签名连击数。
+#[test]
+fn max_failure_streak_tracks_worst_signature() {
+    let mut g = TurnGuard::new();
+    assert_eq!(g.max_failure_streak(), 0, "no failures = 0");
+    let err_a = "Error: error[E0432]: a";
+    let err_b = "Error: error[E0425]: b";
+    assert!(g.record_tool_outcome("exec", Some(err_a)).is_none());
+    assert!(g.record_tool_outcome("exec", Some(err_a)).is_none());
+    // 另一签名 1 次——最坏值仍取 2。
+    assert!(g.record_tool_outcome("grep", Some(err_b)).is_none());
+    assert_eq!(g.max_failure_streak(), 2);
+    // 最坏签名再 +1。
+    assert!(g.record_tool_outcome("exec", Some(err_a)).is_some()); // 阈值 3 nudge
+    assert_eq!(g.max_failure_streak(), 3);
+    // 清零单一签名后回落到次坏。
+    let (sig, _) = g
+        .fail_freq
+        .iter()
+        .find(|(s, c)| **c >= 3 && s.split('\x00').next() == Some("exec"))
+        .map(|(s, c)| (s.clone(), *c))
+        .expect("exec signature should be at 3");
+    g.clear_signature(&sig);
+    assert_eq!(g.max_failure_streak(), 1, "worst is now grep@1");
+}
+
+/// #41 跨 crate drift lock：policy_engine 升格阈值 == turn_guard 干预阶梯
+/// 锚（两族常量必须同源漂移——一侧改阈值另一侧测试即红，防「阶梯已放宽
+/// 而升格仍按旧锚」类语义分叉）。security feature 未开时无需锁（漂移升格
+/// 整体缺席）。compliance 双闸（批 0 编译裁剪）：阈值常量随 policy_engine
+/// 模块挂 compliance。
+#[test]
+#[cfg(all(feature = "security", feature = "compliance"))]
+fn drift_lock_policy_engine_thresholds_match_ladder_anchors() {
+    // 完整路径引用（非 use 别名）：锁的是 crate 间契约，不是本文件局部符号。
+    assert_eq!(
+        nemesis_security::policy_engine::ELEVATED_STRICT,
+        crate::turn_guard::ALTERNATING_LOOP_THRESHOLD,
+        "strict Elevated must anchor at the first ladder intervention"
+    );
+    let bounds = crate::turn_guard::LADDER_LEVEL_BOUNDS;
+    assert_eq!(
+        nemesis_security::policy_engine::ELEVATED_STANDARD,
+        bounds[0],
+        "standard Elevated anchors at ladder L1"
+    );
+    assert_eq!(
+        nemesis_security::policy_engine::ELEVATED_BASIC,
+        bounds[1],
+        "basic Elevated anchors at ladder L2"
+    );
+    assert_eq!(
+        nemesis_security::policy_engine::SEVERE_STRICT,
+        bounds[1],
+        "strict Severe anchors at ladder L2"
+    );
+    assert_eq!(
+        nemesis_security::policy_engine::SEVERE_BASIC,
+        bounds[2],
+        "basic/standard Severe anchors at ladder L3"
+    );
+}

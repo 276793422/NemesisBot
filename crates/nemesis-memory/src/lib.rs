@@ -13,7 +13,7 @@ pub mod graph;
 pub mod local_store;
 pub mod manager;
 pub mod memory_tools;
-// #47 记忆投毒隔离（W2 批三）：可疑记忆隔离态入库（metadata 章 +
+// 记忆投毒隔离（批三）：可疑记忆隔离态入库（metadata 章 +
 // 召回面全过滤 + 人工放行）；扫描器由宿主侧注入（MemoryContentGate）。
 pub mod quarantine;
 pub mod recall_gate;
@@ -40,7 +40,7 @@ mod w5_recency_protect_tests;
 #[cfg(test)]
 mod recall_gate_tests;
 
-// #47 记忆投毒隔离（章编解码 fail-closed / gate mock 写入隔离 / 放行可召回）测试。
+// 记忆投毒隔离（章编解码 fail-closed / gate mock 写入隔离 / 放行可召回）测试。
 #[cfg(test)]
 mod quarantine_tests;
 

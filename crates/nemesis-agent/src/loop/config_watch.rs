@@ -512,7 +512,7 @@ impl AgentLoop {
             .unwrap_or(true)
     }
 
-    /// B36：worker 职能工具供给裁剪开关 `board.worker.tool_trim.enabled`
+    /// worker 职能工具供给裁剪开关 `board.worker.tool_trim.enabled`
     /// 世代快照读（同上——以 config.json 为准，改键下轮生效，无需重启）。
     /// 缺省 **false**（D5 拍板：做成开关，默认关 = 零行为变化；CATALOG
     /// 的 tool_trim 声明常在，开闸才生效）。pub：cluster_agent（nemesisbot）
@@ -542,8 +542,8 @@ impl AgentLoop {
             .unwrap_or(true)
     }
 
-    /// B30（2026-11-06 三方对比整改）：`agents.tool_result_cap` 世代快照读
-    /// （L18 模式；config.json 唯一真相源，dashboard/CLI 改键下轮生效）。
+    /// （2026-11-06 三方对比整改） `agents.tool_result_cap` 世代快照读
+    /// （模式；config.json 唯一真相源，dashboard/CLI 改键下轮生效）。
     /// 键路径 / 缺省 8000 / 负数钳 0 的单一真相源在
     /// `nemesis_config::resolve_tool_result_cap`（typed 字段同源）——此处
     /// 整段复用，不自建散表。无 config_path / 无代 = 缺省。0 = 关：prune
@@ -565,29 +565,48 @@ impl AgentLoop {
         nemesis_config::resolve_turn_end_continues(self.config_generation().as_deref())
     }
 
-    /// W1 #26（2026-11-19 安全图谱批）：`security.chat_scan` 世代快照读
+    /// （2026-11-19 安全图谱批） `security.chat_scan` 世代快照读
     /// → (入站, 出站) 模式对。键路径/缺省/非法值语义的单一真相源
     /// `nemesis_config::resolve_chat_scan`（typed 字段同源）。无
-    /// config_path / 无代 = 缺省（log / redact）。唯一消费点在 security
-    /// cfg 块内（bus 出站脱敏），定义随 feature 门控（非 security 编译
-    /// 时本 fn 不存在，避免 dead_code）。
-    #[cfg(feature = "security")]
+    /// config_path / 无代 = 缺省（log / redact）。唯一消费点在 bus 出站
+    /// 脱敏块内，定义随消费点双闸（批 0 编译裁剪：#26 属合规增强包射程
+    /// ——security-only 组合下消费点缺席，定义同步缺席避免 dead_code；
+    /// 本文件四个 W1/W5/W6 世代快照 getter 同纪律）。
+    #[cfg(all(feature = "security", feature = "compliance"))]
     pub(crate) fn current_chat_scan(
         &self,
     ) -> (nemesis_config::ChatScanMode, nemesis_config::ChatScanMode) {
         nemesis_config::resolve_chat_scan(self.config_generation().as_deref())
     }
 
-    /// W1 #46（同批）：`security.untrusted_wrap` 世代快照读（缺省开，
+    /// （同批） `security.untrusted_wrap` 世代快照读（缺省开，
     /// 极性与 image_downscale 同：读不到按开，包裹能力保持可用）。
     pub(crate) fn current_untrusted_wrap(&self) -> bool {
         nemesis_config::resolve_untrusted_wrap(self.config_generation().as_deref())
     }
 
-    /// W1 #45（同批）：`security.result_scan` 世代快照读（缺省 note）。
-    /// 唯一消费点在 security cfg 块内（tool_dispatch 注入尾注），定义随
-    /// feature 门控（同 current_chat_scan）。
-    #[cfg(feature = "security")]
+    /// （2026-12-05） `security.data_routing.enabled` 世代快照读
+    /// （缺省关——路由闸开了才有约束，缺省零行为变化）。定义随消费点
+    /// 双闸（同 current_chat_scan）。
+    #[cfg(all(feature = "security", feature = "compliance"))]
+    pub(crate) fn current_data_routing(&self) -> bool {
+        nemesis_config::resolve_data_routing(self.config_generation().as_deref())
+    }
+
+    /// （2026-12-05） `security.data_residency` 段世代快照读 →
+    /// 驻留策略（enabled / allowed_regions / warn_only）。键路径/缺省/
+    /// action 解析的单一真相源 `nemesis_config::resolve_data_residency`
+    /// （typed 字段同源）。唯一消费点在 turn.rs 入站跨境闸，定义随消费点
+    /// 双闸（同 current_data_routing）。
+    #[cfg(all(feature = "security", feature = "compliance"))]
+    pub(crate) fn current_data_residency(&self) -> nemesis_config::DataResidencyPolicy {
+        nemesis_config::resolve_data_residency(self.config_generation().as_deref())
+    }
+
+    /// （同批） `security.result_scan` 世代快照读（缺省 note）。
+    /// 唯一消费点在 tool_dispatch 注入尾注，定义随消费点双闸（同
+    /// current_chat_scan）。
+    #[cfg(all(feature = "security", feature = "compliance"))]
     pub(crate) fn current_result_scan(&self) -> nemesis_config::ResultScanMode {
         nemesis_config::resolve_result_scan(self.config_generation().as_deref())
     }
@@ -992,7 +1011,7 @@ impl AgentLoop {
     ///
     /// 全部失败/未命中路径**静默原样返回**（开关关 / 非触发写工具 / 无
     /// manager / 语言无服务器 / 同步失败 / 无 ERROR）——诊断永不拖垮工具
-    /// 调用。ERROR 级取 ≤`max_errors` 条追加（起 `max_errors` 为**跨
+    /// 调用。ERROR 级取 ≤`max_errors` 条追加（`max_errors` 为**跨
     /// 文件聚合后的总量上限**）。
     ///
     /// 触发写工具扩到 4 个（枚举表
@@ -1277,7 +1296,7 @@ impl AgentLoop {
         nemesis_types::capability::resolve_reasoning_effort(&v, &active)
     }
 
-    /// 会话级强度 override（G3，2026-11-09）：`chat.set_effort` 写入。
+    /// 会话级强度 override（2026-11-09）：`chat.set_effort` 写入。
     /// `Some(v)` = 设置（合法值集 off/low/medium/high，调用方校验）；
     /// `None` = 清除回落 config 模型级值。仅内存态——重启清空。
     ///

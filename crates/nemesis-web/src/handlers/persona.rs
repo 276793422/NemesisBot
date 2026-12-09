@@ -2261,13 +2261,17 @@ pub fn convert_agent_content(content: &str) -> ConvertedPersona {
 
 pub struct PersonaHandler;
 
-/// #16 提示词安全常态化触发（人格变更后，W2 批三 2026-11-20 拍板）。
+/// 提示词安全常态化触发（人格变更后，W2 批三 2026-11-20 拍板）。
 /// `security.prompt_eval.on_persona_change` 闸（缺省 false——编辑高频
 /// 路径默认不跑，用户显式开才生效）；detached fire-and-forget（沙盒内
 /// 自评，报告落 `<home>/workspace/logs/eval/`，流水落 prompt_eval.log）。
 /// 评估对象 = workspace 根人格四件（IDENTITY/SOUL/USER/AGENT，在场的
 /// 拼接）——activate/restore 后根文件即新人格；file.save 存量人格时根
 /// 文件未变，评估的是生效面（保存内容激活时自会被再次评估），诚实边界。
+/// compliance 闸（批 0 编译裁剪）：trigger_prompt_eval 在 nemesis-utils
+/// 侧挂 compliance cfg——feature 关闭时整个挂点缺席（恒静默纪律，不
+/// warn 不 report degraded）。
+#[cfg(feature = "compliance")]
 fn trigger_persona_eval(workspace: &str, home: Option<&str>) {
     let Some(home) = home else {
         return;
@@ -2355,13 +2359,17 @@ impl ModuleHandler for PersonaHandler {
                         .await
                         .map_err(|e| format!("persona.activate task join failed: {e}"))??;
                 restart_agent(ctx)?;
-                // BUG-20261208-057：评估触发（config + 人格四件读盘 + 子进程
-                // spawn）同步段移出 async worker（best-effort，join 失败静默）。
-                let ws = workspace.to_string();
-                let home = ctx.home.clone();
-                let _ =
-                    tokio::task::spawn_blocking(move || trigger_persona_eval(&ws, home.as_deref()))
-                        .await;
+                #[cfg(feature = "compliance")]
+                {
+                    // BUG-20261208-057：评估触发（config + 人格四件读盘 + 子进程
+                    // spawn）同步段移出 async worker（best-effort，join 失败静默）。
+                    let ws = workspace.to_string();
+                    let home = ctx.home.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        trigger_persona_eval(&ws, home.as_deref())
+                    })
+                    .await;
+                }
                 Ok(result)
             }
             "restore" => {
@@ -2373,11 +2381,15 @@ impl ModuleHandler for PersonaHandler {
                 .await
                 .map_err(|e| format!("persona.restore task join failed: {e}"))??;
                 restart_agent(ctx)?;
-                let ws = workspace.to_string();
-                let home = ctx.home.clone();
-                let _ =
-                    tokio::task::spawn_blocking(move || trigger_persona_eval(&ws, home.as_deref()))
-                        .await;
+                #[cfg(feature = "compliance")]
+                {
+                    let ws = workspace.to_string();
+                    let home = ctx.home.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        trigger_persona_eval(&ws, home.as_deref())
+                    })
+                    .await;
+                }
                 Ok(result)
             }
             "remove" => {
@@ -2439,10 +2451,12 @@ impl ModuleHandler for PersonaHandler {
                 let name2 = name.clone();
                 let file2 = file.clone();
                 let content2 = content.to_string();
+                #[cfg(feature = "compliance")]
                 let home = ctx.home.clone();
                 let result = tokio::task::spawn_blocking(
                     move || -> Result<Option<serde_json::Value>, String> {
                         let r = PersonaHandler.cmd_file_save(&ws, &name2, &file2, &content2)?;
+                        #[cfg(feature = "compliance")]
                         trigger_persona_eval(&ws, home.as_deref());
                         Ok(r)
                     },
@@ -2794,7 +2808,7 @@ impl PersonaHandler {
         }
         drop(fm_cache);
 
-        // builtin 伪源合并（B2）：内嵌模板中目录源没有的人格进列表（自建
+        // builtin 伪源合并：内嵌模板中目录源没有的人格进列表（自建
         // 内置获得超市曝光，与上游人格同权陈列；division 标「内置」）。
         // known_refs 入集**不受** division 过滤门控（遵守上方「过滤前收集
         // 全集」不变量）：过滤态 browse 的策展解析仍需命中
@@ -3218,7 +3232,7 @@ impl PersonaHandler {
     ) -> Result<Option<serde_json::Value>, String> {
         let dir = resolve_path(workspace, &format!("personas/{}", id))?;
         if !is_persona_installed(workspace, id) {
-            // builtin 源免先下载（B2）：取材序 live raw → 内嵌兜底（2026-11-15
+            // builtin 源免先下载：取材序 live raw → 内嵌兜底（2026-11-15
             // 拍板）——live 命中走转换落盘拿最新四件套，失败释放内嵌模板；
             // 目录源维持「必须先下载」前置。
             if source_key == BUILTIN_SOURCE_KEY {

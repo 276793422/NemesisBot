@@ -125,7 +125,7 @@ fn test_validate_rejects_relative_and_unknown_mode_and_overlap() {
 
 #[test]
 fn test_validate_rejects_code_info_nesting() {
-    // F4 防线（2026-12-04 边界批）：code↔info 嵌套（含相等）全向 loud 拒。
+    // 防线（2026-12-04 边界批）：code↔info 嵌套（含相等）全向 loud 拒。
     fn one(code: String, info: String) -> KnowledgeConfig {
         KnowledgeConfig {
             enabled: true,
@@ -210,7 +210,7 @@ fn test_validate_rejects_code_info_nesting() {
 
 #[test]
 fn test_validate_rejects_info_info_overlap() {
-    // P1（2026-12-04 第二轮自查）：任两配对的知识库目录互为前缀（含相等、
+    // （2026-12-04 第二轮自查） 任两配对的知识库目录互为前缀（含相等、
     // 含跨配对）→ loud 拒——meta 互踩、full 孤儿清扫互删对方伴生、父库
     // 清扫下钻子库。与 code↔code 重叠检查同款组件级前缀语义。
     fn pair(code: String, info: String) -> KnowledgePair {
@@ -523,4 +523,181 @@ fn test_validate_rejects_bad_tiangong_numbers() {
         }))
         .is_err()
     );
+}
+
+// -------------------------------------------------------------------------
+// 运行面操作性校验（validate_knowledge_config_operational，2026-12-07 发现④）
+// -------------------------------------------------------------------------
+
+fn op_pair(code_root: &str, info_root: &str) -> KnowledgeConfig {
+    KnowledgeConfig {
+        enabled: true,
+        pairs: vec![KnowledgePair {
+            code_root: code_root.into(),
+            info_root: info_root.into(),
+            tiangong_load: TIANGONG_LOAD_POINTER.into(),
+        }],
+        tiangong: None,
+    }
+}
+
+#[test]
+fn test_operational_rejects_missing_code_root() {
+    let ws = tmp_dir("op_ws");
+    let cfg = op_pair(&abs_root("ghost_code"), &abs_root("ghost_info"));
+    let err = validate_knowledge_config_operational(&cfg, &ws).expect_err("不存在项目目录必须拒");
+    assert!(err.contains("项目目录不存在或不是目录"), "实际错误：{err}");
+}
+
+#[test]
+fn test_operational_rejects_code_root_is_file() {
+    let ws = tmp_dir("op_ws2");
+    let code_file = ws.parent().unwrap().join(format!(
+        "nemesis_knowledge_cfg_codefile_{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&code_file, b"x").unwrap();
+    let cfg = op_pair(&code_file.to_string_lossy(), &abs_root("info"));
+    let err = validate_knowledge_config_operational(&cfg, &ws).expect_err("文件形态必须拒");
+    assert!(err.contains("项目目录不存在或不是目录"), "实际错误：{err}");
+    let _ = std::fs::remove_file(&code_file);
+}
+
+#[test]
+fn test_operational_accepts_real_dir() {
+    let ws = tmp_dir("op_ws3");
+    let code = tmp_dir("op_code");
+    // info 不存在 = 放行（生成面 create_dir_all 建）。
+    let cfg = op_pair(&code.to_string_lossy(), &abs_root("fresh_info"));
+    validate_knowledge_config_operational(&cfg, &ws).expect("真实目录 + 缺席 info 必须放行");
+}
+
+#[test]
+fn test_operational_rejects_code_overlapping_workspace() {
+    // workspace 自身作为 code_root（相等 = 双向重叠）。
+    let ws = tmp_dir("op_ws4");
+    let cfg = op_pair(&ws.to_string_lossy(), &abs_root("info"));
+    let err = validate_knowledge_config_operational(&cfg, &ws).expect_err("重叠必须拒");
+    assert!(err.contains("重叠"), "实际错误：{err}");
+}
+
+#[test]
+fn test_operational_rejects_code_containing_workspace() {
+    // workspace 是 code_root 的子目录（code ⊇ ws 祖先形态）。
+    let code = tmp_dir("op_code5");
+    let ws = code.join("inner_ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let cfg = op_pair(&code.to_string_lossy(), &abs_root("info"));
+    let err = validate_knowledge_config_operational(&cfg, &ws).expect_err("祖先形态必须拒");
+    assert!(err.contains("重叠"), "实际错误：{err}");
+}
+
+#[test]
+fn test_operational_rejects_info_is_file() {
+    let ws = tmp_dir("op_ws6");
+    let code = tmp_dir("op_code6");
+    let info_file = ws.parent().unwrap().join(format!(
+        "nemesis_knowledge_cfg_infofile_{}.txt",
+        std::process::id()
+    ));
+    std::fs::write(&info_file, b"x").unwrap();
+    let cfg = op_pair(&code.to_string_lossy(), &info_file.to_string_lossy());
+    let err = validate_knowledge_config_operational(&cfg, &ws).expect_err("文件形态 info 必须拒");
+    assert!(err.contains("是文件"), "实际错误：{err}");
+    let _ = std::fs::remove_file(&info_file);
+}
+
+#[test]
+fn test_operational_rejects_info_containing_workspace() {
+    // info_root 罩住主工作区（info ⊇ ws）。
+    let info = tmp_dir("op_info7");
+    let ws = info.join("inner_ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let code = tmp_dir("op_code7");
+    let cfg = op_pair(&code.to_string_lossy(), &info.to_string_lossy());
+    let err = validate_knowledge_config_operational(&cfg, &ws).expect_err("info ⊇ ws 必须拒");
+    assert!(err.contains("包含主工作区"), "实际错误：{err}");
+}
+
+#[test]
+fn test_operational_info_inside_workspace_is_allowed() {
+    // workspace ⊇ info（知识库落在主工作区内部）= 放行（合法形态）。
+    let ws = tmp_dir("op_ws8");
+    let code = tmp_dir("op_code8");
+    let info = ws.join("kb_store");
+    let cfg = op_pair(&code.to_string_lossy(), &info.to_string_lossy());
+    validate_knowledge_config_operational(&cfg, &ws).expect("info 落主工作区内必须放行");
+}
+
+// ---- 拼写变体封堵（2026-12-08 三轮：operational 几何比对 canonical 化）----
+// 修复前几何比对是纯词法 path_components_prefix_of——8.3 短名/verbatim/
+// 尾点拼写变体与工作区指向同一真身却判「不重叠」→「主工作区不被吃进
+// 镜像面」闸被绕过；消费端 redirect 是 canonical 判定（闸松于消费）。
+
+#[test]
+#[cfg(windows)]
+fn test_operational_rejects_trailing_dot_spelling_variant() {
+    // Win32 路径归一剥组件尾点：`ws.` 与 ws 是同一目录（is_dir() 真），
+    // 词法不同、canonical 同——修复前可把工作区本体注册成 code_root/info。
+    let ws = tmp_dir("op_ws_dot");
+    let dotted = format!("{}.", ws.display());
+    // 变体作为 code_root（code↔ws 重叠臂）。
+    let cfg = op_pair(&dotted, &abs_root("info_dot"));
+    let err = validate_knowledge_config_operational(&cfg, &ws).expect_err("尾点变体必须拒");
+    assert!(err.contains("重叠"), "实际错误：{err}");
+    // 变体作为 info_root（info ⊇ ws 臂——info 实际就是工作区本体）。
+    let code = tmp_dir("op_code_dot");
+    let cfg2 = op_pair(&code.to_string_lossy(), &dotted);
+    let err2 = validate_knowledge_config_operational(&cfg2, &ws).expect_err("尾点变体 info 必须拒");
+    assert!(err2.contains("包含主工作区"), "实际错误：{err2}");
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&code);
+}
+
+#[test]
+#[cfg(windows)]
+fn test_operational_rejects_verbatim_spelling_variant() {
+    // verbatim（`\\?\` 前缀）拼写指向工作区本体：修复前 Prefix 组件结构
+    // 不同 → 词法 miss；canonicalize 成功臂剥前缀收敛到真身 → 重叠命中。
+    let ws = tmp_dir("op_ws_verbatim");
+    let verbatim = format!(r"\\?\{}", ws.display());
+    let cfg = op_pair(&verbatim, &abs_root("info_verbatim"));
+    let err = validate_knowledge_config_operational(&cfg, &ws).expect_err("verbatim 变体必须拒");
+    assert!(err.contains("重叠"), "实际错误：{err}");
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+#[cfg(unix)]
+fn test_operational_rejects_symlink_spelling_variant() {
+    // Unix 符号链接拼写指向工作区本体：canonicalize 解链收敛到真身。
+    let ws = tmp_dir("op_ws_link");
+    let link = ws
+        .parent()
+        .unwrap()
+        .join(format!("nemesis_knowledge_cfg_link_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&link);
+    std::os::unix::fs::symlink(&ws, &link).unwrap();
+    let cfg = op_pair(&link.to_string_lossy(), &abs_root("info_link"));
+    let err = validate_knowledge_config_operational(&cfg, &ws).expect_err("符号链接变体必须拒");
+    assert!(err.contains("重叠"), "实际错误：{err}");
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&link);
+}
+
+#[test]
+#[cfg(windows)]
+fn test_operational_trailing_dot_variant_nonexistent_info_still_caught() {
+    // 不存在路径的尾点变体（canonicalize 失败臂）：`ghost_info.` 尾点剥离
+    // 后与同目录已注册的真名碰撞形态不在此测——本测钉的是「不存在的
+    // 尾点 info 指向工作区本体拼写」：`ws.` 不存在（真身 ws 在）也必须
+    // 被词法尾点剥离臂抓到（生成期 create_dir_all 会把它建到真名上）。
+    let ws = tmp_dir("op_ws_dot_ghost");
+    let dotted_real = format!("{}.", ws.display());
+    std::fs::remove_dir_all(&ws).unwrap(); // 只留拼写，不留真身
+    let code = tmp_dir("op_code_dot_ghost");
+    let cfg = op_pair(&code.to_string_lossy(), &dotted_real);
+    let err = validate_knowledge_config_operational(&cfg, &ws).expect_err("不存在尾点变体也必须拒");
+    assert!(err.contains("包含主工作区"), "实际错误：{err}");
+    let _ = std::fs::remove_dir_all(&code);
 }

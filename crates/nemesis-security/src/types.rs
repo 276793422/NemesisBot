@@ -176,12 +176,19 @@ pub fn danger_level_of_slug(slug: &str) -> String {
 }
 
 /// Security rule for ABAC evaluation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SecurityRule {
     pub pattern: String,
     pub action: String,
     #[serde(default)]
     pub comment: String,
+    /// （实例级权限）资源实例约束：`skill:<slug>` / `mcp:<server>` /
+    /// `plugin:<slug>` 形态（`*` 通配，[`crate::matcher::match_resource_rule`]
+    /// 语义）。空 = 任意实例（旧行为字节不变）；非空 = 请求须携带匹配的
+    /// 资源身份才命中本规则——请求身份缺席（[`extract_resource`] 空）时
+    /// 实例规则不命中（实例规则不打身份不明的请求）。
+    #[serde(default)]
+    pub resource: String,
 }
 
 /// Tool invocation for security checks.
@@ -409,6 +416,108 @@ fn declared_tool_operation(tool_name: &str) -> Option<OperationType> {
         .copied()
 }
 
+// ---------------------------------------------------------------------------
+// （实例级权限）资源实例声明表 —— 与 DECLARED_TOOL_OPERATIONS 镜像形态
+// ---------------------------------------------------------------------------
+
+static DECLARED_TOOL_RESOURCES: OnceLock<RwLock<HashMap<String, String>>> = OnceLock::new();
+
+fn declared_resources() -> &'static RwLock<HashMap<String, String>> {
+    DECLARED_TOOL_RESOURCES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// 声明（或覆盖）一个工具名的资源实例身份（动态注册面在注册期
+/// 调用；重注册语义 = 覆盖）。身份形态 `mcp:<server>` / `plugin:<slug>`。
+/// MCP 扁平工具名（`mcp_{sanitize(server)}_{tool}`）反解 server 名有固有
+/// 歧义（`pet.v2` 与 `pet-v2` sanitize 同形；工具名自身也含 `_`）——
+/// 注册点有原始 server 名，身份必须在此钉死，不靠名字反解。
+pub fn declare_tool_resource(tool_name: &str, resource: &str) {
+    let mut map = declared_resources()
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    map.insert(tool_name.to_string(), resource.to_string());
+}
+
+/// 撤销资源声明（工具注销时调用；未声明过 = no-op）。
+pub fn undeclare_tool_resource(tool_name: &str) {
+    let mut map = declared_resources()
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    map.remove(tool_name);
+}
+
+/// 按前缀批量撤销资源声明（MCP server 重载 / 插件卸载场景）。
+pub fn undeclare_tool_resources_with_prefix(prefix: &str) {
+    let mut map = declared_resources()
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    map.retain(|name, _| !name.starts_with(prefix));
+}
+
+/// 读资源声明（进程级表 lookup；与 [`tool_resource`] 同源，供
+/// [`extract_resource`] 的 mcp_call 内层臂复用）。
+fn declared_tool_resource(tool_name: &str) -> Option<String> {
+    declared_resources()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(tool_name)
+        .cloned()
+}
+
+/// 工具的资源实例身份（声明表 lookup-first）。
+/// `None` = 无声明（消费方决定回落——[`extract_resource`] 落 args 提取，
+/// 身份仍不明则空串）。
+pub fn tool_resource(tool_name: &str) -> Option<String> {
+    declared_tool_resource(tool_name)
+}
+
+/// （实例级权限）工具调用的资源实例身份提取（管线 ABAC 评估前调用；
+/// 与 [`alert_target_for`] 同形态的纯函数 + 进程级声明表 lookup-first）。
+///
+/// 提取序：① 注册期声明（[`declare_tool_resource`]，MCP/插件动态工具）；
+/// ② 技能族 args 提取（`skill_manage`/`install_skill` 带实例名，臂形与
+/// [`alert_target_for`] 同源）；③ `mcp_call` 元工具的内层扁平名回查声明表。
+/// 身份不明 = 空串：实例规则（rule.resource 非空）不命中，无约束规则
+/// 维持旧行为——不拦不放，缺身份只是失去实例粒度。
+pub fn extract_resource(tool_name: &str, args: &serde_json::Value) -> String {
+    // ① 注册期声明优先（MCP/插件动态工具——注册点有原始身份）。
+    if let Some(r) = declared_tool_resource(tool_name) {
+        return r;
+    }
+    // ②/③ args 提取臂。
+    match tool_name {
+        "skill_manage" => {
+            if let Some(n) = args.get("name").and_then(|v| v.as_str())
+                && !n.is_empty()
+            {
+                return format!("skill:{n}");
+            }
+        }
+        "install_skill" => {
+            let n = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .or_else(|| args.get("slug").and_then(|v| v.as_str()));
+            if let Some(n) = n
+                && !n.is_empty()
+            {
+                return format!("skill:{n}");
+            }
+        }
+        // mcp_call 元工具：内层扁平名回查声明表（动态工具注册期已钉
+        // server 身份——反解有歧义，永远走声明不走字符串拆解）。
+        "mcp_call" => {
+            if let Some(inner) = args.get("tool").and_then(|v| v.as_str())
+                && let Some(r) = declared_tool_resource(inner)
+            {
+                return r;
+            }
+        }
+        _ => {}
+    }
+    String::new()
+}
+
 /// Map tool name to operation type.
 ///
 /// 查表顺序：进程级声明（动态注册面）→ 内置表。`None` 的消费方（管线）
@@ -497,7 +606,7 @@ pub fn tool_to_operation(tool_name: &str) -> Option<OperationType> {
         // 扫描/DLP/审计链全跑；不做 executor 隔离（不出 MOVE_TOOLS——
         // 沙盒断网反而打不通端点）。
         "generate_image" => Some(OperationType::NetworkRequest),
-        // 邮件 agent 工具（B4，2026-11-18）：主分档走 `MailTool::
+        // 邮件 agent 工具（2026-11-18）：主分档走 `MailTool::
         // operation_override` 按 action 投影（send=NetworkRequest /
         // list=read=Internal，workflow 三合一同款）——本静态表只兜底 args
         // 畸形 / action 缺失的调用（override None → 落本表），按最危险
@@ -795,6 +904,50 @@ pub fn extract_target(tool_name: &str, args: &serde_json::Value) -> String {
             .to_string(),
         _ => String::new(),
     }
+}
+
+/// 处置联动归因目标（`alert_target_for`，W3 批二）。
+///
+/// 与 [`extract_target`] 语义分轨：extract_target 服务审计链/ABAC
+/// （target=操作对象语义），本函数服务处置动作归因（target=「该禁谁」）。
+/// 差异面只有三处：
+/// - `skill_manage`：归因取技能名（`name` 键必填）——extract_target 对
+///   skill_manage 无臂（返回空串）；
+/// - `install_skill`：归因取安装目标名（`name` 优先回落 `slug`，schema
+///   两形态见 memory_skills 解析点）——extract_target 取 url/source（来源
+///   语义，禁用动作要的是技能名）；
+/// - `plugin.<slug>.<base>`：wasm 插件工具名第二段即 slug——处置禁用
+///   写 `config.plugin.wasm.json` 按键寻址，取 slug 非整名。
+///
+/// 其余工具一律回落 [`extract_target`]（exec/file 族事件归因沿用既有
+/// 语义——「禁用」动作对它们天然不适用，归因字段只作展示）。
+pub fn alert_target_for(tool_name: &str, args: &serde_json::Value) -> String {
+    match tool_name {
+        "skill_manage" => {
+            return args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+        }
+        "install_skill" => {
+            if let Some(n) = args.get("name").and_then(|v| v.as_str()) {
+                return n.to_string();
+            }
+            if let Some(s) = args.get("slug").and_then(|v| v.as_str()) {
+                return s.to_string();
+            }
+            return String::new();
+        }
+        _ => {}
+    }
+    if let Some(rest) = tool_name.strip_prefix("plugin.")
+        && let Some(slug) = rest.split('.').next()
+        && !slug.is_empty()
+    {
+        return slug.to_string();
+    }
+    extract_target(tool_name, args)
 }
 
 /// Extract URL from tool arguments.

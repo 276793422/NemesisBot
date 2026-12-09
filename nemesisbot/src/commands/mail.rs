@@ -1,4 +1,4 @@
-//! Mail command — 邮件基础设施 CLI（B3；feature=mail 门控）。
+//! Mail command — 邮件基础设施 CLI（feature=mail 门控）。
 //!
 //! 四族：`status`（三态只读）/ `list`（列信）/ `send`（发信）/ `addr`
 //! （地址注册制 add|remove|list）。读写信面在 CLI 进程内自装插件

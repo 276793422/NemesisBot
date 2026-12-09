@@ -92,6 +92,7 @@ fn deny_png_plugin() -> nemesis_security::pipeline::SecurityPlugin {
             pattern: "*.png".to_string(),
             action: "deny".to_string(),
             comment: "T5 test: deny png attach".to_string(),
+            ..Default::default()
         }],
         ..Default::default()
     })

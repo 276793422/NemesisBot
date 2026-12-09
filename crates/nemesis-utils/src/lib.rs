@@ -13,7 +13,7 @@ pub mod bootstrap;
 // v4 验签 strict 旗标、desktop child headless 旗标同源消费；程序内部协议
 // 标记（"1" 字面契约）不走本函数。
 pub mod env_flag;
-// 单机实例身份（W1 #31，2026-11-19）：workspace/identity.json 持久
+// 单机实例身份（2026-11-19）：workspace/identity.json 持久
 // instance_id——审计链（hash v2）/启动日志的归属锚点。
 pub mod instance_identity;
 // 子进程文本输出解码单一真相源（BUG-20261115-034）——exec 家族 stdout/
@@ -30,7 +30,7 @@ pub mod fsutil;
 // thread::sleep 退避重试段改走本 helper，不再手抄守卫副本。
 pub mod blocking;
 // 进程内活跃文件注册表（BUG-20261126-112）：「文件打开 ⇒ 路径在册」守卫
-// ——mtime TTL 清扫对活着但静默的长驻 append 句柄文件（B4 tee / PTY 审计）
+// ——mtime TTL 清扫对活着但静默的长驻 append 句柄文件（tee / PTY 审计）
 // 删除前跳过；Unix unlink 不受打开句柄阻挡，注册表是跨平台单一真相源。
 pub mod active_files;
 // TCP accept 循环韧性退避（BUG-20261122-019）：瞬态/资源耗尽/未知三分诊
@@ -77,8 +77,12 @@ pub mod message;
 // 的统一定义——1 MiB 丢头保尾，防高吞吐输出 OOM。
 pub mod pipe_cap;
 pub mod platform;
-// 提示词安全常态化触发（W2 批三 #16）：人格资产变更后 detached spawn
+// 提示词安全常态化触发（批三 #16）：人格资产变更后 detached spawn
 // `eval prompt`（fire-and-forget；非 Windows 恒 no-op + SKIP 落日志）。
+// compliance feature 门控（批 0 编译裁剪 2026-12-06）：W1-W6 增强包射程，
+// 裁剪态模块整体退出编译（消费点 nemesis-web persona / nemesisbot onboard
+// 同步 cfg 织入）。
+#[cfg(feature = "compliance")]
 pub mod prompt_eval;
 // 代理 URL 日志脱敏（SEC-002 口径，BUG-20261120-018 收口）：代理 URL 可
 // 携带 userinfo 凭据，日志/错误上下文只落 scheme 不落完整 URL——全仓
@@ -98,6 +102,18 @@ pub mod sse;
 // 存储世代化迁移链骨架（四条铁律的代码化
 // 模板——零接线，未来破坏性格式变更时按设计文档契约接线）。
 pub mod storage_gen;
+// 静态加密（批二）：敏感落盘组件（chat_log/audit_chain）的行级
+// AES-256-GCM 信封 + 读侧双形态探测。放本 crate 的原因同 degraded——
+// 写入方（nemesis-agent/nemesis-security/nemesis-forge/nemesis-web）与
+// DEK 宿主（gateway/vault）的共同下沉依赖；aes-gcm/base64 纯 Rust 零
+// C 依赖，不进 sqlite-preflight/http 那样的 feature 门。
+// compliance 双态声明（批 0 编译裁剪 2026-12-06）：裁剪态以同名 no-op
+// stub 顶替（行为 =「总闸关」逐字节一致，类型面完整防消费方 API 漂移）。
+#[cfg(feature = "compliance")]
+pub mod storage_enc;
+#[cfg(not(feature = "compliance"))]
+#[path = "storage_enc_stub.rs"]
+pub mod storage_enc;
 // 统一 WorkPool 设施（CPU 准入 max(1,N-1) /
 // reader-compute-writer 分池 / 双上限背压+类型化 overloaded / 取消三事实分离）。
 pub mod workpool;

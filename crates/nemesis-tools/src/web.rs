@@ -154,10 +154,7 @@ impl Tool for WebFetchTool {
                 // max_size——SSRF 闸只挡内网，公网恶意站可在核对前把任意
                 // 大 body 灌进内存。换用共享流式累计闸，超限在读入中途即断。
                 match nemesis_utils::http_cap::read_body_capped(response, max_size as u64).await {
-                    Ok(bytes) => {
-                        let content = String::from_utf8_lossy(&bytes);
-                        ToolResult::success(&content)
-                    }
+                    Ok(bytes) => success_result(url, &bytes),
                     Err(e) => ToolResult::error(&e),
                 }
             }
@@ -183,6 +180,42 @@ fn redirect_refetch_message(status: reqwest::StatusCode, location: &str) -> Stri
         status.canonical_reason().unwrap_or("Unknown"),
         location
     )
+}
+
+/// 成功响应 → ToolResult。compliance 增强包开启时前置 A.3a 来源归因头；
+/// 裁剪态（feature 关）输出与既往形态逐字节一致（纯 lossy 文本）。
+#[cfg(feature = "compliance")]
+fn success_result(url: &str, bytes: &[u8]) -> ToolResult {
+    let content = String::from_utf8_lossy(bytes);
+    ToolResult::success(&format!("{}{}", attribution_header(url), content))
+}
+
+#[cfg(not(feature = "compliance"))]
+fn success_result(_url: &str, bytes: &[u8]) -> ToolResult {
+    ToolResult::success(&String::from_utf8_lossy(bytes))
+}
+
+/// A.3a 来源归因头（compliance 增强包，2026-12-06 批 4）。
+///
+/// 国标 A.3a 要求生成内容引用外部来源时保留归因元数据。机制：web_fetch
+/// 成功获取的内容前置单行归因头（url/domain/fetched_at RFC3339），随工具
+/// 结果全文进入对话历史持久化——消费面零改动（nemesis-agent 历史存储本就
+/// 全文保留工具结果，元数据天然留存）。
+///
+/// url 展示形态取 url crate 解析后的规范形式（WHATWG 解析期剥 tab/换行，
+/// 保证单行头不被正文伪造拆行）；domain 取 host_str（userinfo 解析期分离、
+/// 端口不属 domain、大小写归一）；解析失败（execute 路径理论不可达——
+/// 已过 validate_url）诚实回退原文 + 空 domain，绝不 panic。
+#[cfg(feature = "compliance")]
+fn attribution_header(raw_url: &str) -> String {
+    let parsed = url::Url::parse(raw_url).ok();
+    let url_disp = parsed
+        .as_ref()
+        .map(|u| u.as_str().to_owned())
+        .unwrap_or_else(|| raw_url.to_owned());
+    let domain = parsed.as_ref().and_then(|u| u.host_str()).unwrap_or("");
+    let fetched_at = chrono::Utc::now().to_rfc3339();
+    format!("[来源归因] url={url_disp} | domain={domain} | fetched_at={fetched_at}\n\n")
 }
 
 /// Validate URL to prevent SSRF attacks（字面量闸）。
@@ -968,3 +1001,8 @@ fn url_decode_query_param(url: &str, param: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+
+// A.3a 来源归因（compliance 增强包）测试——裁剪态本文件整体退出编译；
+// 裁剪态零行为变化由上方既有套件（无 feature）零 diff 兜底。
+#[cfg(all(test, feature = "compliance"))]
+mod compliance_tests;

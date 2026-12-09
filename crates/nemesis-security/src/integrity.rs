@@ -14,6 +14,11 @@ use std::path::{Path, PathBuf};
 /// 版本必须同时改本常量与 `compute_event_hash` 的对应 `>=` 臂。
 pub const MAX_SUPPORTED_HASH_VERSION: u8 = 3;
 
+/// #59 静态加密组件名（信封 `kid` 字段 / `security.storage_encryption.
+/// components` 值域；`nemesis_utils::storage_enc` 的 encrypt/decrypt 都
+/// 以此寻 DEK——`vault:storage/audit_chain` 别名条目）。
+pub(crate) const STORAGE_ENC_COMPONENT: &str = "audit_chain";
+
 /// Audit event for the integrity chain.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
@@ -167,7 +172,8 @@ impl AuditChain {
     /// [`Self::load_segments`] **之前**，回载对账才生效；None = 锚面关闭）。
     /// 锚的父目录在注入时一次性创建（复核 2026-11-26：此前每次 append 在
     /// append_lock 内重跑 create_dir_all——热路径双倍 fs syscall；装配期
-    /// 一次建好，写失败路径 warn 诚实兜底）。语义见字段注释与
+    /// 一次建好，写失败路径 warn 诚实兜底；运行中父目录被外力删除由
+    /// append 的 NotFound 自愈臂兜底，2026-12-06）。语义见字段注释与
     /// [`Self::reconcile_anchor`]。
     pub fn set_anchor_path(&self, path: Option<PathBuf>) {
         if let Some(p) = &path
@@ -236,8 +242,8 @@ impl AuditChain {
         // 文件锁跨进程串行 + align_memory_with_disk_locked 把内存链尾/段游标
         // 采纳为盘上真实尾后续链。锚写（write_anchor_locked）随之入锁——
         // 此前双进程 truncate 写锚互覆（最后写者赢）一并根治。
-        with_chain_file_lock(&self.config.storage_path, || {
-            self.align_memory_with_disk_locked()?;
+        with_chain_file_lock(&self.config.storage_path, |dir_healed| {
+            self.align_memory_with_disk_locked(dir_healed)?;
             self.append_locked(
                 operation, tool_name, user, source, target, decision, reason, sign,
             )
@@ -357,15 +363,53 @@ impl AuditChain {
         // 盘脱节：verify 按盘上行链式校验从此必 FAIL，事发时刻零可见。
         let json = serde_json::to_string(&event)
             .map_err(|e| format!("audit event serialize failed: {e}"))?;
-        if let Err(e) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&storage_path)
-            .and_then(|mut f| {
-                use std::io::Write;
-                writeln!(f, "{json}")
-            })
+        // #59 静态加密：信封包在整行外侧（hash 公式零改动——哈希在
+        // compute_event_hash 已对明文字段算完）。闸关/DEK 缺席 = 原样
+        // 明文落盘（storage_enc 降级纪律）。
+        let line = nemesis_utils::storage_enc::encrypt_line(STORAGE_ENC_COMPONENT, &json);
+        // NotFound 自愈臂（vault create_retrying 同族环境灾害，2026-12-06
+        // 本机四连复现定性）：装配期一次建好的 storage 父目录会被**外力**
+        // 删掉（AV 扫描 / 临时区保留清理 / 并行测试会话清扫 .tmp*——vault
+        // 侧 CI 实录 2026-11-06/09/11/25 四次，本机 security-only 套件
+        // `integrity::tests` 连红复现，tempdir 金丝鸟窗口内被删实证外因）。
+        // NotFound 族（os error 3 = 父目录消失 / os error 2 = 段文件被删）
+        // → 重建父目录后重试**一次**：只失败臂触碰 fs（2026-11-26 摘热路径
+        // create_dir_all 的零税前提保持），盘先行纪律不变（内存链尾只在
+        // 真正落盘后推进）。重试仍失败 = 真实故障，照常上抛不吞。
+        let persist_line = || -> std::io::Result<()> {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&storage_path)
+                .and_then(|mut f| {
+                    use std::io::Write;
+                    writeln!(f, "{line}")
+                })
+        };
+        let mut persisted = persist_line();
+        if let Err(first) = persisted.as_ref()
+            && first.kind() == std::io::ErrorKind::NotFound
         {
+            // Windows 删除挂起幻影窗口（CLAUDE.md diff 自检速查既有条目）：
+            // RemoveDirectory 已受理但名字尚在删挂起态时 CreateDirectory
+            // 必败——单发重建+重试可能仍撞窗口（2026-12-06 套件实录一次
+            // 穿透），vault create_retrying 同款 3 发退避。退避只在失败
+            // 臂触碰 fs + 睡眠（append_lock 内，毫秒级，灾后恢复语义）。
+            for _ in 0..3 {
+                if let Some(parent) = storage_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                persisted = persist_line();
+                match persisted.as_ref() {
+                    Ok(()) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if let Err(e) = persisted {
             tracing::error!(
                 target: "nemesis_security::integrity",
                 segment = %storage_path.display(),
@@ -771,6 +815,9 @@ impl AuditChain {
         if self.config.storage_path.exists()
             && let Ok(content) = std::fs::read_to_string(&self.config.storage_path)
         {
+            // #59 静态加密：解密后再解析（导出物是明文 JSON——外部可
+            // 验证形态，导出即脱密是导出语义的一部分）。
+            let content = nemesis_utils::storage_enc::decrypt_content(&content);
             for line in content.lines() {
                 if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
                     all_events.push(event);
@@ -790,6 +837,8 @@ impl AuditChain {
             segment_files.sort();
             for path in segment_files {
                 if let Ok(content) = std::fs::read_to_string(&path) {
+                    // #59 静态加密：同主文件——解密后再解析。
+                    let content = nemesis_utils::storage_enc::decrypt_content(&content);
                     for line in content.lines() {
                         if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
                             all_events.push(event);
@@ -831,7 +880,10 @@ impl AuditChain {
         use std::io::Write;
         for event in &events {
             let json = serde_json::to_string(event).map_err(|e| e.to_string())?;
-            writeln!(f, "{}", json).map_err(|e| e.to_string())?;
+            // #59 静态加密：回写进在链存储走同款信封（与 append 单点
+            // 同源——导出文件本身仍是明文 JSON，导入侧 serde 直读不变）。
+            let line = nemesis_utils::storage_enc::encrypt_line(STORAGE_ENC_COMPONENT, &json);
+            writeln!(f, "{line}").map_err(|e| e.to_string())?;
         }
 
         Ok(count)
@@ -845,7 +897,7 @@ impl AuditChain {
         // 跨进程文件锁（BUG-20261206-081）：回载读到的链尾/段游标须是另一
         // 进程未在写的稳定视图；回载窗口期的外部推进由 append 侧锁内对齐
         // 兜底（align_memory_with_disk_locked）。
-        with_chain_file_lock(&self.config.storage_path, || {
+        with_chain_file_lock(&self.config.storage_path, |_| {
             let files = self.collect_segment_files();
             for path in &files {
                 // 撕裂尾防护（BUG-20261114-005）：断电/崩溃可撕裂任意历史段
@@ -899,6 +951,8 @@ impl AuditChain {
 
         for path in files {
             if let Ok(content) = std::fs::read_to_string(&path) {
+                // #59 静态加密：同 load_segments——解密后再解析。
+                let content = nemesis_utils::storage_enc::decrypt_content(&content);
                 for line in content.lines() {
                     if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
                         if count == index {
@@ -993,6 +1047,8 @@ impl AuditChain {
                 break;
             }
             if let Ok(content) = std::fs::read_to_string(&path) {
+                // #59 静态加密：同 load_segments——解密后再解析。
+                let content = nemesis_utils::storage_enc::decrypt_content(&content);
                 for line in content.lines() {
                     if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
                         events.push(event);
@@ -1046,6 +1102,12 @@ impl AuditChain {
             let seg_no = self.segment_no_of(path, &stem);
             let mut lines_this_seg: u64 = 0;
             if let Ok(content) = std::fs::read_to_string(path) {
+                // #59 静态加密：信封行先解密再解析（明文行零拷贝放行，
+                // 新旧行平滑共存）。DEK 不可用时信封行原样放行 → 解析
+                // 失败跳行 → 计数失配/verify 红（诚实可见，不假绿）。
+                // 本函数是扫描语义单一真相源（load 与 append 侧对齐共用），
+                // 解密在此单点覆盖两条消费路径。
+                let content = nemesis_utils::storage_enc::decrypt_content(&content);
                 for line in content.lines() {
                     if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
                         total += 1;
@@ -1090,7 +1152,7 @@ impl AuditChain {
     ///   追加——append-only 台账对「盘比内存少」没有安全的续链方向（把
     ///   内存尾写到短链上 = 悬挂 prev），由 append_or_observe 降级登记
     ///   可观测。
-    fn align_memory_with_disk_locked(&self) -> Result<(), String> {
+    fn align_memory_with_disk_locked(&self, dir_healed: bool) -> Result<(), String> {
         let mem_total = self.total_event_count();
         let mem_seg = self.segment_count().max(1);
         let mem_count = self.event_count();
@@ -1100,6 +1162,16 @@ impl AuditChain {
         if files.is_empty() {
             if mem_total == 0 {
                 return Ok(()); // 全新链（首启或他进程尚未落盘），无事可做。
+            }
+            if dir_healed {
+                // 目录曾被外力删除并已由锁自愈重建（2026-12-06 双线收敛
+                // 语义）：整链随目录一起消失 = 环境灾害（AV 扫描/临时区
+                // 清理）——自愈续链放行：内存链尾保留（新事件 prev 指向
+                // 被销毁事件的 hash，盘上断链缺口 = 防篡改证据，全量校验
+                // 必显形），审计记录不因灾后人未到而中断。链文件被单独
+                // 删除（目录完好）不走此臂 = 篡改嫌疑 fail-closed 拒追加
+                // （原 081 语义）。
+                return Ok(());
             }
             return Err(format!(
                 "audit chain files missing on disk while memory holds {mem_total} events — chain likely cleared externally; refusing to append (fail-closed)"
@@ -1246,28 +1318,59 @@ fn chain_lock_path(storage_path: &Path) -> PathBuf {
 /// （append 热路径一次 open + 一次 LockFileEx，无长持句柄）。
 fn with_chain_file_lock<T>(
     storage_path: &Path,
-    f: impl FnOnce() -> Result<T, String>,
+    f: impl FnOnce(bool) -> Result<T, String>,
 ) -> Result<T, String> {
     use fd_lock::RwLock;
     let lock_path = chain_lock_path(storage_path);
-    // 刻意不做 create_dir_all（BUG-20261206-081 修复期回归教训）：目录缺失
-    // = 落盘失败注入点（test_append_persist_failure_does_not_advance_chain
-    // 依赖 open 必失败），防御性建目录会抹平故障面；装配点
-    // （build_security_plugin）已显式自建链目录，锁文件 open 失败 = 诚实 Err。
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|e| format!("audit chain lock open failed ({lock_path:?}): {e}"))?;
+    // NotFound 自愈（2026-12-06 双线收敛）：外力删除**整个链目录**（AV 扫描/
+    // 临时区清理，vault 四实录同款现场）时锁 open 先于 persist 失败——自愈
+    // 必须覆盖锁获取，否则 append_body 内的重建臂不可达。命中 NotFound 重建
+    // 父目录后重试（三发退避，Windows 删除挂起幻影窗口，与 persist 臂同
+    // 款），并把「目录曾被重建」旗标传给调用方：append 侧对齐闸据此分路
+    // （旗标 = 自愈续链放行；无旗标 = 081 fail-closed 原语义——链文件被
+    // 单独删除而目录完好视同篡改嫌疑，拒追加让异常显形）。两条路盘上证据
+    // 都保留：自愈子链 prev 指向被销毁事件的 hash，全量校验必见缺口。
+    // NotADirectory/权限等不可自愈形态诚实 Err
+    // （test_append_persist_failure_does_not_advance_chain 的文件占位注入
+    // 依赖该区分）。
+    let open_lock = || {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+    };
+    let mut file = open_lock();
+    let mut dir_healed = false;
+    if let Err(first) = file.as_ref()
+        && first.kind() == std::io::ErrorKind::NotFound
+    {
+        for _ in 0..3 {
+            if let Some(parent) = lock_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            file = open_lock();
+            match file.as_ref() {
+                Ok(_) => {
+                    dir_healed = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let file = file.map_err(|e| format!("audit chain lock open failed ({lock_path:?}): {e}"))?;
     let mut lock = RwLock::new(file);
     // guard 借用 lock 本体——两者必须同 scope 存活（workspace_lease 同纪律），
     // guard Drop = 锁释放。
     let _guard = lock
         .write()
         .map_err(|e| format!("audit chain lock acquire failed ({lock_path:?}): {e}"))?;
-    f()
+    f(dir_healed)
 }
 
 /// 读段文件最后一行完整事件的 hash（BUG-20261206-081 对齐快路径）。
@@ -1360,24 +1463,27 @@ fn heal_segment_tail(path: &Path) -> Result<TailHeal, String> {
     let mut residue = vec![0u8; residue_len];
     f.read_exact(&mut residue)
         .map_err(|e| format!("heal read: {e}"))?;
-    // ① 残迹整体是完整事件 → 补换行恢复（证据零丢失）。
-    if let Ok(s) = std::str::from_utf8(&residue)
-        && let Ok(event) = serde_json::from_str::<AuditEvent>(s.trim_end_matches('\r'))
-    {
-        let mut af = std::fs::OpenOptions::new()
-            .append(true)
-            .open(path)
-            .map_err(|e| format!("heal open: {e}"))?;
-        use std::io::Write as _;
-        af.write_all(b"\n")
-            .map_err(|e| format!("heal newline: {e}"))?;
-        let _ = af.sync_all();
-        tracing::warn!(
-            target: "nemesis_security::integrity",
-            segment = %path.display(),
-            "[AuditChain] 撕裂尾自愈：尾区为丢换行的完整事件，已补换行恢复"
-        );
-        return Ok(TailHeal::Restored(Box::new(event)));
+    // ① 残迹整体是完整事件 → 补换行恢复（证据零丢失）。#59 静态加密：
+    // 信封行先解密再解析——DEK 可用则撕裂事件照常恢复；DEK 不可用 =
+    // 解析失败落 ② 截断（诚实丢弃，不可解密的事件无法自愈）。
+    if let Ok(s) = std::str::from_utf8(&residue) {
+        let plain = nemesis_utils::storage_enc::decrypt_line(s.trim_end_matches('\r'));
+        if let Ok(event) = serde_json::from_str::<AuditEvent>(plain.trim()) {
+            let mut af = std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .map_err(|e| format!("heal open: {e}"))?;
+            use std::io::Write as _;
+            af.write_all(b"\n")
+                .map_err(|e| format!("heal newline: {e}"))?;
+            let _ = af.sync_all();
+            tracing::warn!(
+                target: "nemesis_security::integrity",
+                segment = %path.display(),
+                "[AuditChain] 撕裂尾自愈：尾区为丢换行的完整事件，已补换行恢复"
+            );
+            return Ok(TailHeal::Restored(Box::new(event)));
+        }
     }
     // ② 截到最后 '\n'（残迹随截丢弃，丢弃量可观测）。
     let af = std::fs::OpenOptions::new()

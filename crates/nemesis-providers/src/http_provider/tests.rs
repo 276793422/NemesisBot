@@ -2334,7 +2334,7 @@ async fn test_b_chat_stream_silent_stall_hits_wall_clock_deadline() {
 }
 
 // ===========================================================================
-// B3（2026-11-09）思考增量 lane 契约：fragment chunk（delta 空 + finish
+// （2026-11-09） 思考增量 lane 契约：fragment chunk（delta 空 + finish
 // None + reasoning Some）= 新增片段即时放行；终态 chunk 仍带全文覆盖兜底。
 // 两发射源：delta.reasoning_content 字段（思考型模型）+ <think> 剥离器
 // （内联思考形态）。聚合侧最终结果与片段流之前完全一致。

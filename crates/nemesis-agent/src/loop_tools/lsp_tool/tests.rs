@@ -373,6 +373,7 @@ async fn c7_gate_and_write_deny_blocks_everything() {
                 pattern: "*.rs".to_string(),
                 action: "deny".to_string(),
                 comment: "C7 test: deny rs writes".to_string(),
+                ..Default::default()
             }],
             ..Default::default()
         }))

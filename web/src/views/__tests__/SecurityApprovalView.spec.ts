@@ -191,4 +191,101 @@ describe('SecurityApprovalView 审批记忆规则 + eval 规则', () => {
     expect(useToast().toasts.some(t => t.type === 'success' && t.message.includes('规则已添加'))).toBe(true)
     w.unmount()
   })
+
+  // ── #40 规则作用域列（全局 / 🧷 任务内）+ 带 scope 删除 ──────────────
+  // 规则身份 = (op, pattern, scope)：同一 (op, pattern) 的全局 / 任务内是
+  // 两条独立规则——删除任务内规则必须带 scope，缺键删的是全局那条。
+  const ruleCreatedAt = '2026-12-05T00:00:00Z'
+
+  it('#40: 规则表作用域列——全局行「全局」徽标，任务内行「🧷 任务内」+ 会话键缩略（完整键进 title）', async () => {
+    const sessionKey = 'cluster_rpc:node-b/task-40-abcdef'
+    const w = await mountWithRules({
+      approvalRules: [
+        { op: 'process_exec', pattern: 'cargo test *', action: 'allow', created_at: ruleCreatedAt },
+        { op: 'process_exec', pattern: 'cargo test *', action: 'allow', created_at: ruleCreatedAt, scope: sessionKey },
+      ],
+    })
+    const rows = w.find('[data-test="approval-rules-table"]').findAll('tbody tr')
+    expect(rows).toHaveLength(2)
+
+    const globalBadge = rows[0].find('[data-test="approval-rule-scope-global"]')
+    expect(globalBadge.exists()).toBe(true)
+    expect(globalBadge.text()).toBe('全局')
+    expect(rows[0].classes()).not.toContain('ar-scoped-row')
+
+    const scoped = rows[1].find('[data-test="approval-rule-scope-task"]')
+    expect(scoped.exists()).toBe(true)
+    expect(scoped.text()).toContain('任务内')
+    // 只展示会话键尾段；节点名等前段不进可见文本（完整键在 title）。
+    expect(scoped.text()).toContain('task-40-abcdef')
+    expect(scoped.text()).not.toContain('node-b')
+    expect(scoped.attributes('title')).toContain(sessionKey)
+    expect(rows[1].classes()).toContain('ar-scoped-row')
+    // 作用域说明在场（点明两类规则的来源与清除时机）。
+    const cardText = w.find('[data-test="approval-rules-card"]').text()
+    expect(cardText).toContain('全局规则对所有会话生效')
+    expect(cardText).toContain('会话删除或集群任务结束后自动清除')
+    w.unmount()
+  })
+
+  it('#40: 删除任务内规则 → approvals.remove 带 scope；删除全局规则不带 scope 键（confirm 文案区分）', async () => {
+    const sessionKey = 'agent:main:session:s-task-1'
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const w = await mountWithRules({
+      approvalRules: [
+        { op: 'process_exec', pattern: 'cargo test *', action: 'allow', created_at: ruleCreatedAt },
+        { op: 'process_exec', pattern: 'cargo test *', action: 'allow', created_at: ruleCreatedAt, scope: sessionKey },
+      ],
+    })
+    requestMock.mockClear()
+    const rows = w.find('[data-test="approval-rules-table"]').findAll('tbody tr')
+
+    await rows[1].find('button').trigger('click')
+    await flushPromises()
+    expect(requestMock).toHaveBeenCalledWith('security', 'approvals.remove', {
+      op: 'process_exec',
+      pattern: 'cargo test *',
+      scope: sessionKey,
+    })
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(confirmSpy.mock.calls[0][0]).toContain('任务内规则')
+    expect(confirmSpy.mock.calls[0][0]).toContain('s-task-1')
+
+    requestMock.mockClear()
+    await rows[0].find('button').trigger('click')
+    await flushPromises()
+    expect(requestMock).toHaveBeenCalledWith('security', 'approvals.remove', {
+      op: 'process_exec',
+      pattern: 'cargo test *',
+    })
+    expect(confirmSpy.mock.calls[1][0]).not.toContain('任务内规则')
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+
+  it('#40: 删除任务内规则 confirm 取消 → 不发请求', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const w = await mountWithRules({
+      approvalRules: [
+        { op: 'process_exec', pattern: 'cargo test *', action: 'allow', created_at: ruleCreatedAt, scope: 'agent:main:session:s1' },
+      ],
+    })
+    requestMock.mockClear()
+    await w.find('[data-test="approval-rule-remove-0"]').trigger('click')
+    await flushPromises()
+    expect(requestMock.mock.calls.some(c => c[1] === 'approvals.remove')).toBe(false)
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+
+  it('#40: 人工表单添加恒产全局规则（载荷无 scope 键）', async () => {
+    const w = await mountWithRules()
+    await w.find('input[placeholder*="操作类型"]').setValue('process_exec')
+    await w.find('input[placeholder*="匹配 pattern"]').setValue('cargo build *')
+    await w.find('[data-test="approval-rule-add"]').trigger('click')
+    await flushPromises()
+    const addCall = requestMock.mock.calls.find(c => c[1] === 'approvals.add')
+    expect(addCall![2]).toEqual({ op: 'process_exec', pattern: 'cargo build *', action: 'allow' })
+    w.unmount()
+  })
 })

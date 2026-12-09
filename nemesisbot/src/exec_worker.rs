@@ -85,6 +85,38 @@ pub async fn run() -> Result<()> {
 fn executor_main() -> Result<()> {
     let workspace = std::env::var("NEMESISBOT_EXECUTOR_WORKSPACE")
         .context("NEMESISBOT_EXECUTOR_WORKSPACE not set (executor role requires it)")?;
+    // #32 可验证凭据（2026-12-05，feature=security 门控）：spawn 时刻验签
+    // + claims 全查（sub/aud/exp/iat/jti/workspace 绑定），失败 fail-closed
+    // ——干净协议错误回给 gateway 的 parse_response → Err(resp.error)，模型
+    // /用户看到拒绝原因而非「子进程无响应」。插入点在 sandbox engage
+    // **之前**（被替换的二进制不得借任何沙盒/围栏路径先执行代码）；双 env
+    // 缺席 = 老网关 / executor.credential=false 兼容跳过（现状字节不变），
+    // 半注入 = loud 拒绝。盒内 re-exec 进程重跑 executor_main 会再验一次
+    // （同 env 同结果，语义正确）。feature 裁剪一致性：security/compliance
+    // 任一关 → executor_credential（合规增强包射程）缺席 → 本块随 cfg
+    // 消失，两侧一致 no-op。
+    #[cfg(all(feature = "security", feature = "compliance"))]
+    {
+        match nemesis_security::executor_credential::check_env_credential(std::path::Path::new(
+            &workspace,
+        )) {
+            nemesis_security::executor_credential::EnvCredentialStatus::Absent => {}
+            nemesis_security::executor_credential::EnvCredentialStatus::Valid(claims) => {
+                tracing::info!(
+                    jti = %claims.jti,
+                    exp = claims.exp,
+                    "[executor] 可验证凭据通过（Ed25519 验签 + workspace 绑定）"
+                );
+            }
+            nemesis_security::executor_credential::EnvCredentialStatus::Invalid(reason) => {
+                tracing::error!("[executor] 可验证凭据拒绝（fail-closed）: {reason}");
+                emit_error_response(&format!(
+                    "executor credential rejected (fail-closed): {reason}"
+                ));
+                return Ok(());
+            }
+        }
+    }
     // 仅 `sandbox` 构建的 engage() 使用（trim 构建下无消费方）。
     #[cfg_attr(not(feature = "sandbox"), allow(unused_variables))]
     let home = std::env::var_os("NEMESISBOT_EXECUTOR_HOME").map(std::path::PathBuf::from);

@@ -162,7 +162,7 @@ impl ModuleHandler for LogsHandler {
                 let session = crate::handlers::get_str(&data, "session")?;
                 self.session_detail(ctx, workspace, &session).await
             }
-            // M5（2026-09-05）：单会话用量聚合（tokens/cost）。`session_key`
+            // （2026-09-05） 单会话用量聚合（tokens/cost）。`session_key`
             // 优先（精确键直查）；否则 `session_id`（sid 或 chat_log stem）
             // 按 [`session_usage_key`] 构造。消费方：ChatPanel 头部常驻条。
             "session_usage" => {
@@ -177,7 +177,7 @@ impl ModuleHandler for LogsHandler {
                     .unwrap_or("");
                 self.session_usage(ctx, session_id, session_key.as_deref())
             }
-            // G2 (U9 ②): injection-ledger visibility. `injection_summary`
+            // injection-ledger visibility. `injection_summary`
             // aggregates the session's projection ledger (sources/positions,
             // NO raw content); `replay_verify` runs the byte-exact round
             // replay against the recorded raw request. Both depend only on
@@ -223,7 +223,7 @@ impl ModuleHandler for LogsHandler {
                 .await
                 .map_err(|e| format!("logs.replay_verify task join failed: {e}"))?
             }
-            // G3: spill 状态卡。`spill_status` 只读聚合 spill 树（文件数/
+            // spill 状态卡。`spill_status` 只读聚合 spill 树（文件数/
             // 字节/最老 mtime + 保留天数配置）；`spill_cleanup` 按配置保留
             // 期立即清理一次并返回删除数。依赖仅 nemesis-agent（非可选）。
             "spill_status" => {
@@ -240,7 +240,7 @@ impl ModuleHandler for LogsHandler {
                     .await
                     .map_err(|e| format!("logs.spill_cleanup task join failed: {e}"))?
             }
-            // T6 (U20): cross-session full-text search over session_logs.
+            // cross-session full-text search over session_logs.
             // Fresh-first: the mtime-incremental reindex runs before the
             // query so newly appended messages are findable (the FTS arm
             // does not fall back to a linear scan on an empty-but-stale
@@ -260,7 +260,7 @@ impl ModuleHandler for LogsHandler {
             "history_reindex" => tokio::task::spawn_blocking(move || LogsHandler.history_reindex())
                 .await
                 .map_err(|e| format!("logs.history_reindex task join failed: {e}"))?,
-            // C（2026-11-22 批二）：十七族日志占用统计（数据治理 TAB 占用
+            // C（2026-11-22 批二）：十八族日志占用统计（数据治理 TAB 占用
             // 条）。on-demand 递归游走，request_logs 675MB 级单次打开可接受
             // ——重活移阻塞线程（本文件顶部纪律）。
             "usage" => {
@@ -326,7 +326,7 @@ fn request_log_dir(workspace: &str) -> PathBuf {
     PathBuf::from(workspace).join("logs/request_logs")
 }
 
-/// v3 批次 3（B6）安全网一级目录名（写侧 request_logger observer 路由
+/// v3 批次 3安全网一级目录名（写侧 request_logger observer 路由
 /// 单点落位：不可解析归属的报文进 `request_logs/_no_session/{ts}_{rand}
 /// [_tag]/`）。读侧（`requests`/`request_detail`）用同一常量拼路径，id
 /// 以 `_no_session/{name}` 前缀编码 round-trip。
@@ -435,7 +435,7 @@ fn resolve_session_record_file(
     flat_dir.join(format!("{stem_eff}{flat_suffix}"))
 }
 
-/// v3 批次 3（B6）读侧：会话报文轮目录根 = meta 锚解析的会话 `home/llm`；
+/// v3 批次 3读侧：会话报文轮目录根 = meta 锚解析的会话 `home/llm`；
 /// 树内定形（id+home_type 双全）走树内位，存量绑定（只有 id，拍板 4）走
 /// 扁平位——写侧 `resolve_llm_log_dir` 同源两形态（BUG-20261204-031：
 /// 本地复抄此前漏掉扁平臂，存量绑定报文 no_recording 误报）。未绑定 /
@@ -467,7 +467,7 @@ fn resolve_session_llm_dir(workspace: &str, session: &str) -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
-/// G2: replay-ledger sidecar dir (`<workspace>/logs/boundary`)，与
+/// replay-ledger sidecar dir (`<workspace>/logs/boundary`)，与
 /// `PathManager::boundary_events_dir` 同经 nemesis-path 唯一拼接点，
 /// 由 handler 的 workspace 派生（测试不依赖全局 path manager）。
 fn boundary_dir(workspace: &str) -> PathBuf {
@@ -483,6 +483,9 @@ fn read_jsonl_lines(path: &Path) -> Vec<serde_json::Value> {
     };
     let mut out = Vec::new();
     for line in BufReader::new(file).lines().map_while(Result::ok) {
+        // 静态加密：信封行先解密再 parse（明文行零拷贝放行；DEK 取不到
+        // / 篡改行按原串放行由 parse 失败跳过——与 agent 侧读纪律同源）。
+        let line = nemesis_utils::storage_enc::decrypt_line(&line);
         let t = line.trim();
         if t.is_empty() {
             continue;
@@ -595,7 +598,7 @@ fn build_session_entry(
         "triggerCluster": false,
         "messages": [],
     });
-    // E4 (2026-09-05): fork 血缘回填（sidecar meta 的 parent/forked_at_turn，
+    // (2026-09-05): fork 血缘回填（sidecar meta 的 parent/forked_at_turn，
     // fork_session 成功路径写入）。父会话标题就地解析一次（父已删/无 meta
     // 时缺省——前端回退显示 parent key）。meta 恒平面位：父标题一律经平面
     // 侧车读（树内父会话同式命中）。
@@ -621,13 +624,13 @@ fn build_session_entry(
     if let Some(pp) = project_path {
         entry["projectPath"] = serde_json::Value::String(pp);
     }
-    // P2（2026-09-11）：未送达 assistant 回复数（sidecar meta）。0 不加
+    // （2026-09-11） 未送达 assistant 回复数（sidecar meta）。0 不加
     // 字段（对话组会话零增量）——前端以此渲染未读徽标。
     let undelivered = read_meta_undelivered(meta_jsonl);
     if undelivered > 0 {
         entry["undelivered"] = serde_json::Value::from(undelivered);
     }
-    // WS9/P17：谱系扩展字段（sidecar meta 一次读全取）。分叉缘由
+    // 谱系扩展字段（sidecar meta 一次读全取）。分叉缘由
     // （fork 端点 reason 入参）、最近一次回退记录、分支摘要预览（~160
     // chars 截断——列表行不扛全文，注入全文在 agent 侧 meta 真相源）。
     // 无字段不加 = 老会话/无谱系事实零增量。
@@ -642,7 +645,7 @@ fn build_session_entry(
         let preview: String = bs.chars().take(160).collect();
         entry["branchSummaryPreview"] = serde_json::Value::String(preview);
     }
-    // B11（2026-10-18 snooze）：暂停到点（sidecar meta）。无字段不加 =
+    // （2026-10-18 snooze） 暂停到点（sidecar meta）。无字段不加 =
     // 未暂停会话零增量——前端据此灰显 + ⏰ 到期徽标；note 跟随投影
     // （tooltip 展示）。
     if let Some((snoozed_until, snooze_note)) = read_meta_snooze(meta_jsonl) {
@@ -697,7 +700,7 @@ pub fn scan_session_logs(workspace: &str) -> Vec<serde_json::Value> {
             sessions.push(e);
         }
     }
-    // WS9/P17：祖先链补全（一次后处理遍历）。把带 `parent` 的条目升格成
+    // 祖先链补全（一次后处理遍历）。把带 `parent` 的条目升格成
     // 完整 lineage 组合视图：{parent_session_id, fork_point_seq, reason,
     // ancestors: [{id, title}...]}——真相源仍是 meta 的平面字段（parent/
     // forked_at_turn/fork_reason），此处只投影不落盘（无嵌套重复记账）。
@@ -791,7 +794,7 @@ fn read_meta_title(jsonl_path: &Path) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// E4 (2026-09-05): fork lineage from the sidecar meta —
+/// (2026-09-05): fork lineage from the sidecar meta —
 /// `(parent_session_key, forked_at_turn)`, both `None` for pre-E4 meta files
 /// (only `title`) or absent sidecars.
 fn read_meta_lineage(jsonl_path: &Path) -> (Option<String>, Option<usize>) {
@@ -831,7 +834,7 @@ fn read_meta_project(jsonl_path: &Path) -> (Option<String>, Option<String>) {
     }
 }
 
-/// P2（2026-09-11 真机日志）：未送达 assistant 回复计数 from the sidecar
+/// （2026-09-11 真机日志） 未送达 assistant 回复计数 from the sidecar
 /// meta（`mark_undelivered_reply` 打点 / `sessions.mark_delivered` 清零）。
 /// 无字段/缺席 sidecar = 0。
 fn read_meta_undelivered(jsonl_path: &Path) -> u32 {
@@ -844,7 +847,7 @@ fn read_meta_undelivered(jsonl_path: &Path) -> u32 {
         .unwrap_or(0)
 }
 
-/// B11（2026-10-18 snooze）：读 sidecar meta 里的暂停标记（`sessions.
+/// （2026-10-18 snooze） 读 sidecar meta 里的暂停标记（`sessions.
 /// snooze` 写入 / sweeper 或 `unsnooze` 摘除）。无字段/缺席 sidecar =
 /// None；返回 `(snoozed_until, snooze_note)`——note 跟随投影供前端
 /// tooltip 展示。
@@ -862,7 +865,7 @@ fn read_meta_snooze(jsonl_path: &Path) -> Option<(String, Option<String>)> {
             Some((String::from(until), note))
         })
 }
-/// WS9/P17：谱系扩展三字段一次 meta 读全取——`(fork_reason, last_rewind,
+/// 谱系扩展三字段一次 meta 读全取——`(fork_reason, last_rewind,
 /// branch_summary)`。缺席 sidecar / 旧形态文件 = 三 `None`（调用方逐项
 /// 判空，条目零增量）。`last_rewind` 以原样 JSON 对象透传（结构真相源在
 /// agent 侧 `RewindLineage`，这里只搬运不复制 schema）。
@@ -887,7 +890,7 @@ fn read_meta_lineage_ext(
     }
 }
 
-/// M5: 会话 id → `RequestLog.session_key`。接受 sid（`s1`，Dashboard
+/// 会话 id → `RequestLog.session_key`。接受 sid（`s1`，Dashboard
 /// sessions.list 语义）或 chat_log 文件 stem（`agent_main_session_s1`，
 /// scan_session_logs 的 id 语义）；构造规则与 chat handler / server.rs
 /// pump 同源（`agent:main:session:{sanitize(sid)}`）。
@@ -902,7 +905,7 @@ fn session_usage_key(session_id: &str) -> String {
     )
 }
 
-/// M5（2026-09-05）：会话条目就地回填 `tokens` / `cost` 两字段（best-effort
+/// （2026-09-05） 会话条目就地回填 `tokens` / `cost` 两字段（best-effort
 /// ——无 usage store 或单条聚合失败时静默跳过，字段缺省即前端不展示）。
 /// `logs.session_list`（日志页会话浏览器）与 `sessions.list`（聊天侧栏）
 /// 两个消费方共用同一实现。页 ≤limit 条、`request_logs.session_key` 有
@@ -1269,7 +1272,10 @@ fn collect_audit_segments(main_path: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(feature = "security")]
-fn read_all_audit_events(main_path: &Path) -> Vec<AuditEvent> {
+/// 链段全集读取（解密 + 解析单一真相源）：logs 链视图与 security
+/// residency.evidence（证据包，W6）共用——加密段读面分裂会重演
+/// 「诊断面把加密链读成残链」的 BUG 族。
+pub(crate) fn read_all_audit_events(main_path: &Path) -> Vec<AuditEvent> {
     let mut events = Vec::new();
     for path in collect_audit_segments(main_path) {
         // BUG-20261205-016：read_to_string 对无效 UTF-8 全量失败 = 整段审计
@@ -1282,12 +1288,30 @@ fn read_all_audit_events(main_path: &Path) -> Vec<AuditEvent> {
             if line.trim().is_empty() {
                 continue;
             }
-            if let Ok(ev) = serde_json::from_str::<AuditEvent>(line) {
+            // 静态加密：信封行解密后再解析（Dashboard 链视图与
+            // AuditChain 读面同源——不解密则加密链在诊断面读成残链）。
+            let line = nemesis_utils::storage_enc::decrypt_line(line);
+            if let Ok(ev) = serde_json::from_str::<AuditEvent>(line.trim()) {
                 events.push(ev);
             }
         }
     }
     events
+}
+
+/// 链文件里是否存在信封行（raw 扫描，不解密）。chain_verify 的诚实注记
+/// 消费：加密行在场 = 盘上是加密链；叠 DEK 不可用 = 部分行读不进来。
+#[cfg(feature = "security")]
+fn audit_chain_has_envelope_lines(main_path: &Path) -> bool {
+    collect_audit_segments(main_path).iter().any(|path| {
+        std::fs::read_to_string(path)
+            .map(|content| {
+                content
+                    .lines()
+                    .any(|l| l.starts_with(nemesis_utils::storage_enc::ENVELOPE_PREFIX))
+            })
+            .unwrap_or(false)
+    })
 }
 
 /// 事件 hash 单一真相源委托（BUG-20261102-305：此处原是
@@ -1404,7 +1428,7 @@ impl LogsHandler {
         }
 
         // (ts, id, dir, is_aux) 统一收集后按 ts 段「最近优先」排序分页。
-        // v3 批次 3（B6）读侧跟进：安全网报文住在 `_no_session/` 二级
+        // v3 批次 3读侧跟进：安全网报文住在 `_no_session/` 二级
         // （写侧 observer 路由单点），此前只扫一级 = B6 落位的报文对
         // Logs 页「LLM 调用」失明。二级条目 id 以固定前缀 `_no_session/`
         // 编码回传（detail 端对称拆分；前端拿到的 id 不透明）。
@@ -1793,6 +1817,21 @@ impl LogsHandler {
         let events = read_all_audit_events(&main_path);
         let total = events.len() as u64;
 
+        // 静态加密配套（W3 计划原文：加密链锁定时诚实报「需解锁
+        // vault」不猜）：盘上存在信封行而 DEK 当前取不到 → 加密段未
+        // 参与校验，结论不完整（计数偏小 / 在拼接点误报断裂）——注记
+        // 随响应带出。DEK 可用时加密段已随 read_all_audit_events 解密，
+        // 走同一条校验路径，注记恒 None。
+        let enc_note = if audit_chain_has_envelope_lines(&main_path)
+            && nemesis_utils::storage_enc::dek_unavailable("audit_chain")
+        {
+            Some(
+                "链文件含加密行但 DEK 当前不可用（vault 未解锁或未初始化）——加密段未参与本次校验，结论不完整；解锁 vault 后重新校验",
+            )
+        } else {
+            None
+        };
+
         let valid = nemesis_security::integrity::AuditChain::verify_chain(&events);
         if valid {
             return Ok(Some(serde_json::json!({
@@ -1800,6 +1839,7 @@ impl LogsHandler {
                 "total_segments": total,
                 "first_broken_index": null,
                 "broken_count": 0,
+                "note": enc_note,
             })));
         }
 
@@ -1826,10 +1866,11 @@ impl LogsHandler {
             "total_segments": total,
             "first_broken_index": first_broken,
             "broken_count": broken_count,
+            "note": enc_note,
         })))
     }
 
-    // T6 (U20): cross-session full-text search via the agent-side FTS5
+    // cross-session full-text search via the agent-side FTS5
     // index (crates/nemesis-agent/src/history_search.rs). NOTE: that module
     // resolves session_logs through the GLOBAL default path manager, not
     // this handler's `workspace` param — the two point at the same home in
@@ -1992,7 +2033,7 @@ impl LogsHandler {
         })))
     }
 
-    /// M5（2026-09-05）：`logs.session_usage` —— 单会话的 LLM 用量聚合
+    /// （2026-09-05） `logs.session_usage` —— 单会话的 LLM 用量聚合
     /// （请求条数 / 输入 token（完整输入 = prompt + cache_creation +
     /// cache_read，R2 2026-10-22 口径）/ 输出 token / 总成本）。
     /// 数据来自 `request_logs`（RequestLog.session_key 精确匹配）；无
@@ -2075,8 +2116,8 @@ impl LogsHandler {
                 if let Some(node) = ln["source_node"].as_str() {
                     msg["source_node"] = serde_json::Value::String(node.to_string());
                 }
-                // D3：本 turn 声明式文件工具的变更清单（消息↔文件变更映射；
-                // M3 会话级 diff 查看器的数据源）。缺字段 = 旧条目/无变更，
+                // 本 turn 声明式文件工具的变更清单（消息↔文件变更映射；
+                // 会话级 diff 查看器的数据源）。缺字段 = 旧条目/无变更，
                 // 不带该键。
                 if let Some(fc) = ln["file_changes"].as_array() {
                     msg["file_changes"] = serde_json::Value::Array(fc.clone());
@@ -2121,7 +2162,7 @@ impl LogsHandler {
         })))
     }
 
-    /// G2 (U9 ②): aggregate the session's projection ledger WITHOUT raw
+    /// aggregate the session's projection ledger WITHOUT raw
     /// content — per round: injection sources with final-vec positions and
     /// content sizes, summary-cache usage, the voice-append marker. This is
     /// the「本轮注入了什么」view the session browser lacked. `available:false`
@@ -2181,7 +2222,7 @@ impl LogsHandler {
                 "summary_covers_up_to":
                     rec.summary_as_of.as_ref().map(|s| s.covers_up_to),
             });
-            // L24: snapshot hashes when recorded (hash-only — the bodies live
+            // snapshot hashes when recorded (hash-only — the bodies live
             // in the content-addressed store, the panel stays a visibility
             // aid, not a second copy of the prompt bytes).
             if let Some(h) = &rec.system_prompt_sha256 {
@@ -2202,7 +2243,7 @@ impl LogsHandler {
         })))
     }
 
-    /// G2 (U9 ②): verify one recorded round end-to-end — rebuild the message
+    /// verify one recorded round end-to-end — rebuild the message
     /// list from the session store + projection ledger, then byte-compare
     /// against the recorded `NN.AI.Request.raw.json` `body.messages`.
     ///
@@ -2248,7 +2289,7 @@ impl LogsHandler {
         };
 
         // Locate the recorded request envelope.
-        // v3 批次 3（B6）读侧跟进（与 logs.requests 同根的失明修复）：树内
+        // v3 批次 3读侧跟进（与 logs.requests 同根的失明修复）：树内
         // 会话的报文住在会话 `llm/`（meta 锚解析；树内定形与存量绑定
         // 扁平位两形态），安全网落
         // `request_logs/_no_session/` 二级。自动匹配按会话 llm/ →
@@ -2297,7 +2338,7 @@ impl LogsHandler {
                         }
                     }
                 }
-                // ③ _no_session 二级（B6 安全网：不可解析归属的报文）
+                // ③ _no_session 二级（安全网：不可解析归属的报文）
                 if found.is_none() {
                     let ns = request_log_dir(workspace).join(NO_SESSION_DIR);
                     for dir in list_subdirs_sorted_desc(&ns).into_iter().take(200) {
@@ -2408,7 +2449,7 @@ impl LogsHandler {
         }
     }
 
-    /// G3: resolve the spill root the same way the agent factory points it —
+    /// resolve the spill root the same way the agent factory points it —
     /// the live loop's root first, else `<workspace>/logs/spill`（2026-08-31
     /// 迁回 workspace，U4 设计指定位置；restrict_to_workspace 内 agent 可回读）。
     fn spill_root_for(ctx: &RequestContext) -> Option<PathBuf> {
@@ -2423,7 +2464,7 @@ impl LogsHandler {
         ))
     }
 
-    /// G3 (spill 状态卡): read-only spill-tree aggregate + the retention
+    /// (spill 状态卡): read-only spill-tree aggregate + the retention
     /// config so the card can explain what cleanup WOULD do. root 由调用方
     /// 先经 [`Self::spill_root_for`] 解析（BUG-20261106-024：树 walk 移
     /// 阻塞线程）。
@@ -2440,7 +2481,7 @@ impl LogsHandler {
         })))
     }
 
-    /// G3 (spill 状态卡): run one retention sweep NOW (config retention; 0 =
+    /// (spill 状态卡): run one retention sweep NOW (config retention; 0 =
     /// disabled → no-op) and return the deleted count plus the fresh status.
     fn spill_cleanup(&self, root: &Path) -> Result<Option<serde_json::Value>, String> {
         let retention_days = spill_retention_days();
@@ -2460,13 +2501,13 @@ impl LogsHandler {
         })))
     }
 
-    /// C（2026-11-22 批二）：十七族日志占用统计（数据治理 TAB 占用条）。
+    /// C（2026-11-22 批二）：十八族日志占用统计（数据治理 TAB 占用条）。
     /// on-demand 递归游走，返回每族 `{bytes, entries}`；族→路径映射与
     /// 清扫器 `nemesisbot::logs_sweeper::sweep_workspace_logs` 同构（可独立
     /// resolver 的族复用 nemesis-path 写端真相源，无 resolver 的族与写端
     /// 同构拼装——清扫侧真相源在 nemesisbot crate，本表是读侧镜像；
     /// BUG-20261127-035：族增删两侧需同步，2026-11-24 补 forge_learn 族时
-    /// 曾漏本表）。
+    /// 曾漏本表；2026-12-07 补 content_safety_patrol 族两侧同批落地）。
     /// `entries` = 递归文件件数（目录不计数；heartbeat 单文件在场=1；
     /// ziwei 三根合计）。族缺席 = 0/0（诚实上报，不区分「没开过」与
     /// 「TTL 刚清完」）。纯只读，不动任何文件。
@@ -2484,7 +2525,7 @@ impl LogsHandler {
                 serde_json::json!({ "bytes": stats.0, "entries": stats.1 }),
             );
         };
-        // 十五目录族（次序 = 清扫器 sweep_workspace_logs 同构）。
+        // 十六目录族（次序 = 清扫器 sweep_workspace_logs 同构）。
         for (name, dir) in [
             (
                 "session_logs",
@@ -2523,6 +2564,14 @@ impl LogsHandler {
             // = `<ws>/forge/learn/{ts}_{trigger}/`，与清扫器 sweep_workspace_logs
             // 同构拼装（ziwei 跨根先例同款）。
             ("forge_learn", ws.join("forge").join("learn")),
+            // content_safety_patrol 第十八族（2026-12-07 国标巡检台账批，
+            // 与清扫器补族两侧同批）：`logs/content_safety_patrol/
+            // {UTC 秒级 ts}.json` 平铺报告文件族，写端
+            // content_safety_patrol.rs 同构拼装。
+            (
+                "content_safety_patrol",
+                logs_root.join("content_safety_patrol"),
+            ),
         ] {
             push(name, walk_dir_stats(&dir));
         }
@@ -2549,7 +2598,7 @@ impl LogsHandler {
     }
 }
 
-/// G3: retention config with the same default as `AgentDefaults`
+/// retention config with the same default as `AgentDefaults`
 /// (`default_spill_retention_days` = 7); the live ConfigStore when absent
 /// (tests / early boot) falls back to that default.
 fn spill_retention_days() -> u64 {
@@ -2879,7 +2928,7 @@ fn read_json_round(path: &Path) -> Option<usize> {
         .map(|v| v as usize)
 }
 
-/// G2 (U9 ②): cheap fingerprint check — does this request dir contain a raw
+/// cheap fingerprint check — does this request dir contain a raw
 /// request envelope for `round` whose role sequence matches the ledger record?
 /// The request envelope itself carries no session key, so role-sequence +
 /// round + messages-count is the identity proxy used to auto-locate it.
@@ -2902,7 +2951,7 @@ fn envelope_matches_round(
         .all(|(msg, role)| msg.get("role").and_then(|v| v.as_str()) == Some(role.as_str()))
 }
 
-/// G2 (U9 ②): read `body.messages` from the raw.json envelope in `dir` that
+/// read `body.messages` from the raw.json envelope in `dir` that
 /// carries the requested `round` (files are `{NN}.{TYPE}` pairs; only
 /// `AI.Request.raw.json` entries qualify). Returns None if no such file.
 fn read_round_envelope(dir: &Path, round: usize) -> Option<Vec<serde_json::Value>> {
@@ -3339,7 +3388,7 @@ fn parse_local_tool_results(content: &str) -> Vec<serde_json::Value> {
 #[cfg(all(test, feature = "security"))]
 mod tests;
 
-// T6 (U20) history_search/history_reindex tests. Deliberately NOT
+// history_search/history_reindex tests. Deliberately NOT
 // security-gated: these commands depend only on nemesis-agent (non-optional)
 // ——但 FTS 本体随 history-search feature 进出（rusqlite），测试随之门控。
 #[cfg(all(test, feature = "history-search"))]
@@ -3361,18 +3410,18 @@ mod wweb2_tests;
 #[cfg(all(test, any(feature = "memory", feature = "security")))]
 mod r4_tests;
 
-// G2（U9 注入/replay 可见性，2026-08-28）：injection_summary 聚合（无原文）
+// （注入/replay 可见性，2026-08-28） injection_summary 聚合（无原文）
 // + replay_verify 逐字节校验（指纹定位 + 显式 request_id + no_ledger）。
 // 不依赖 security/memory，纯 nemesis-agent replay 契约。
 #[cfg(test)]
 mod g2_tests;
 
-// G3（spill 状态卡，2026-08-28）：spill_status 只读聚合 + spill_cleanup
+// （spill 状态卡，2026-08-28） spill_status 只读聚合 + spill_cleanup
 // 按保留期立即清理。不依赖 security/memory。
 #[cfg(test)]
 mod g3_tests;
 
-// E4（fork 血缘标记，2026-09-05）：scan_session_logs 的 parent/parentTitle/
+// （fork 血缘标记，2026-09-05） scan_session_logs 的 parent/parentTitle/
 // forkedAtTurn 回填 + pre-E4 meta / 父会话已删的缺省分支。不依赖 security/memory。
 #[cfg(test)]
 mod e4_lineage_tests;
@@ -3383,7 +3432,7 @@ mod e4_lineage_tests;
 #[cfg(test)]
 mod project_binding_tests;
 
-// B11（2026-10-18 snooze）：scan_session_logs 的 snoozedUntil/snoozeNote
+// （2026-10-18 snooze） scan_session_logs 的 snoozedUntil/snoozeNote
 // 回填 + 无标记 meta / 无 meta 文件的零增量缺省。不依赖 security/memory。
 #[cfg(test)]
 mod b11_snooze_tests;
@@ -3405,7 +3454,7 @@ mod agt_tests;
 #[cfg(test)]
 mod cluster_task_detail_tests;
 
-// C（2026-11-22 批二）：logs.usage 十六族占用统计——族表齐全恰 16、
+// C（2026-11-22 批二）：logs.usage 十八族占用统计——族表齐全恰 18、
 // 逐族 bytes/entries 与盘上实测一致（单文件族/混合根族/缺席全零）、
 // totals=逐族合计。命令本体无 feature 门，测试同门。
 #[cfg(test)]

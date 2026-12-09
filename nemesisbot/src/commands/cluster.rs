@@ -1049,7 +1049,7 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
                         .collect()
                 })
                 .unwrap_or_default();
-            // 运行时后端形态（P5 第 4 步 ③）：值域校验对齐 tier 先例——
+            // 运行时后端形态（第 4 步 ③）：值域校验对齐 tier 先例——
             // 非法值 loud 拒绝；缺省 None = 未宣告（matcher fail-open 语义）。
             let runtime_backend_value = runtime_backend.map(|v| {
                 let v = v.trim().to_ascii_lowercase();
@@ -1077,7 +1077,7 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
                     // mandate 签名公钥声明（L13-a）：init 期无运行时签名密钥
                     //（L13-b 落地后真相源改为运行时 leaf key 派生），不写声明。
                     pubkey: None,
-                    // #2 档位基线：init 不写声明（缺省未宣告）。需要档位
+                    // 档位基线：init 不写声明（缺省未宣告）。需要档位
                     // 画像的部署手工编辑 peers.toml `[node].security_level`
                     // 或走 WSAPI `node.update_identity`（值域校验同源）。
                     security_level: None,
@@ -1106,7 +1106,7 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
             let subsystem = cluster_flag(&home, "enabled").unwrap_or(false);
             let main = main_cluster_flag(&home).unwrap_or(false);
             if subsystem && main {
-                // F4：存量已启用部署不自动生成（重跑 enable 静默换 token 会
+                // 存量已启用部署不自动生成（重跑 enable 静默换 token 会
                 // 拆散已互通的集群）——但空 token 必须至少 WARN 出声，否则
                 // 存量无鉴权状态永远无感知。
                 if read_cluster_token(&home).is_empty() {
@@ -1126,7 +1126,7 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
             if subsystem != main {
                 println!("Detected inconsistent enable flags; repaired.");
             }
-            // F4（2026-09-23）：enable 是集群进入可网络触达状态的时刻——
+            // （2026-09-23） enable 是集群进入可网络触达状态的时刻——
             // 空 token = RPC/UDP 发现层无鉴权裸奔，此处自动生成并打印
             // （非静默，带对端同步提示）。已启用部署的幂等早退路径不经过
             // 这里（存量配置不被改动）；跨节点 token 失配 = 节点互不可见，
@@ -1481,7 +1481,7 @@ async fn run_roaming(action: RoamingAction, home: &Path) -> Result<()> {
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("Trusted iroh:{hex}");
             if regime_was_off {
-                // L16：写入即建文件 = regime 激活唯一路径——一次性语义说明。
+                // 写入即建文件 = regime 激活唯一路径——一次性语义说明。
                 println!("  trust.toml 已创建 = 互信 allowlist regime 激活：");
                 println!("  - 发现链首见节点自动钉存（TOFU）；");
                 println!(
@@ -1625,7 +1625,7 @@ async fn run_roaming(action: RoamingAction, home: &Path) -> Result<()> {
     }
 }
 
-/// L16 管理面入参校验：剥 `iroh:` 前缀 → 64 hex + on-curve（`node_id_from_hex`
+/// 管理面入参校验：剥 `iroh:` 前缀 → 64 hex + on-curve（`node_id_from_hex`
 /// 同款）loud 拒绝。管理面入簿条目会实际影响插件 accept 闸——垃圾条目 =
 /// 无声死区（对端真 hex 对不上永不命中），必须在门口拦住。返回小写 hex
 /// （TOML 存储形态）。
@@ -2042,7 +2042,7 @@ async fn run_node(
         && let Some(peers_table) = doc.get("peers").and_then(|v| v.as_table())
     {
         for (key, val) in peers_table {
-            // B3 同款（与 gateway 装载器一致）：表键=字面 peer_id，不做有损
+            // 同款（与 gateway 装载器一致）：表键=字面 peer_id，不做有损
             // sanitize 替换——系统写盘（pair/占位升级）落的是字面键。
             let peer_id = key.clone();
             let addr = val.get("address").and_then(|v| v.as_str()).unwrap_or("");
@@ -2291,7 +2291,7 @@ fn read_cluster_token(home: &std::path::Path) -> String {
         .unwrap_or_default()
 }
 
-/// F4：token 空则生成 32 字节 CSPRNG token 并写回 config.cluster.json，
+/// token 空则生成 32 字节 CSPRNG token 并写回 config.cluster.json，
 /// 返回 `Some(新 token)`；非空不动配置返回 `None`。文件缺失 = 未 init，
 /// `update_cluster_config` 的 "not initialized" 错误照常上抛。
 fn ensure_cluster_token(home: &std::path::Path) -> Result<Option<String>> {

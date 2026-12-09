@@ -602,7 +602,7 @@ pub(super) struct ReviewCtx {
     pub(super) allow_selfcheck: bool,
     pub(super) evidence: Option<String>,
     pub(super) retry: u32,
-    /// v3 批次 3（B7）：被验收执行会话的会话键——评审 LLM 调用的报文
+    /// v3 批次 3：被验收执行会话的会话键——评审 LLM 调用的报文
     /// 随该会话落其 home/llm/。本机派发 = `board_dispatch:{task_id}`（会话
     /// 在本机真实存在）；远端派发/重评/二段 = None（派生键落 `_no_session`
     /// 安全网——执行会话在 worker 侧，master 侧无本地绑定，读侧解析恒

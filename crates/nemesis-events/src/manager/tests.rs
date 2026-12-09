@@ -336,7 +336,7 @@ fn disabled_rule_ingests_but_never_delivers() {
     assert!(st.pending.contains_key("r1"));
 }
 
-// ── P2 观测快照（EventsView 消费面）─────────────────────────────────
+// ── 观测快照（EventsView 消费面）─────────────────────────────────
 
 #[test]
 fn snapshot_expands_defaults_and_counts_pending() {

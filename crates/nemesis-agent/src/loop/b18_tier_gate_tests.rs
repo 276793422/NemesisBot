@@ -1,4 +1,4 @@
-// B18 工具缺失归因：内置工具 tier 白名单 dispatch 闸 + Unknown tool
+// 工具缺失归因：内置工具 tier 白名单 dispatch 闸 + Unknown tool
 // 轻归因测试。
 //
 // 覆盖面：

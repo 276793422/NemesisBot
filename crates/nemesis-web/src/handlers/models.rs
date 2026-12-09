@@ -503,6 +503,12 @@ impl ModelsHandler {
                     "context_window": raw.get("context_window").cloned().unwrap_or(serde_json::Value::Null),
                     // per-model 绝对压缩点（compact_context_tokens；缺省 = 窗口×75%）。
                     "compact_context_tokens": raw.get("compact_context_tokens").cloned().unwrap_or(serde_json::Value::Null),
+                    // 供应商合规档案三键（国标批 4）：透明记录键投影（缺省
+                    // null = 未设，attr 编辑器 seed/清除面与 compact_context_tokens
+                    // 同族；写入面 models.update_field 全构建可用）。
+                    "vendor_filing": raw.get("vendor_filing").cloned().unwrap_or(serde_json::Value::Null),
+                    "vendor_agreement": raw.get("vendor_agreement").cloned().unwrap_or(serde_json::Value::Null),
+                    "vendor_data_source": raw.get("vendor_data_source").cloned().unwrap_or(serde_json::Value::Null),
                     // （扩展计划）：fallback 链声明（字符串数组，回显
                     // only——编辑走 config.json / attr 编辑器；装配点
                     // agent_factory::wrap_fallback_chain）。
@@ -638,6 +644,41 @@ impl ModelsHandler {
             )?
         };
 
+        // 供应商合规档案三键（国标批 4，compliance 增强包）：可选透明记录
+        // 键（备案号/协议声明/数据来源声明）。compliance 开：非空 trim 后
+        // 随条目落盘（raw extra flatten 通道，typed round-trip 不丢——
+        // vision/stream 同族）；空 = 不写键（条目零噪音）。compliance 关：
+        // 提交即 loud 拒绝（机制随包裁剪，不接受静默丢弃——显式提交是
+        // 当次意志）。
+        #[cfg(feature = "compliance")]
+        let vendor = {
+            let mut m = std::collections::BTreeMap::new();
+            for key in ["vendor_filing", "vendor_agreement", "vendor_data_source"] {
+                let v = crate::handlers::get_opt_str(data, key)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if !v.is_empty() {
+                    m.insert(key.to_string(), v);
+                }
+            }
+            m
+        };
+        #[cfg(not(feature = "compliance"))]
+        {
+            for key in ["vendor_filing", "vendor_agreement", "vendor_data_source"] {
+                if !crate::handlers::get_opt_str(data, key)
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                {
+                    return Err(format!(
+                        "'{key}' requires a compliance-feature build (security-compliance)"
+                    ));
+                }
+            }
+        }
+
         // Raw RMW via the transaction entry (NOT typed save): preserves the
         // tier/size/real_name/context_window extras other entries may carry —
         // the typed ModelConfig does not model them, so a typed round-trip
@@ -685,6 +726,12 @@ impl ModelsHandler {
             if let Some(pin) = vision {
                 entry["vision"] = serde_json::Value::String(pin);
             }
+            // 供应商合规档案三键（非空才写键，缺省条目零噪音——键缺席 =
+            // 未备案语义，evidence 投影按覆盖度如实报告）。
+            #[cfg(feature = "compliance")]
+            for (key, val) in &vendor {
+                entry[key.as_str()] = serde_json::Value::String(val.clone());
+            }
 
             // parity: auto-fill context_window / max_output_tokens from the
             // models.dev catalog cache on an exact-key hit (silent no-op without
@@ -704,7 +751,7 @@ impl ModelsHandler {
             ))
         })?;
 
-        // B39：保存时轻校验（CLI `model add` 同源，`probe_model_entry`
+        // 保存时轻校验（CLI `model add` 同源，`probe_model_entry`
         // SaveCheck 深度）——**不拒存**：写盘已成功，探测结果（ok/fail/
         // skipped/unsupported 四态）只如实附在回执 `verify` 字段。
         // Err（调用方级失败，罕见）→ skipped 形态兜底，add 本身不失败。
@@ -1325,7 +1372,7 @@ impl ModelsHandler {
 
     /// 模型连通性测试（五项增强 ①：stub → 真实现）。
     ///
-    /// B39 起核心逻辑整体下沉到 [`probe_model_entry`]（单一真相源——
+    /// 核心逻辑整体下沉到 [`probe_model_entry`]（单一真相源——
     /// `models.add` 保存时轻校验与 CLI `model add` 同源共用）；本方法只
     /// 负责 WSAPI 形态：`data.timeout_secs` 覆盖（钳 1..=120）+ Option 包装。
     async fn test(
@@ -1507,9 +1554,29 @@ impl ModelsHandler {
                 }
                 serde_json::Value::String(s.to_string())
             }
+            "vendor_filing" | "vendor_agreement" | "vendor_data_source" => {
+                // 供应商合规档案三键（国标批 4，2026-12-06）：透明记录键
+                // （备案号/协议声明/数据来源声明）。空串 = 清除（Null 哨兵
+                // 移键，compact_context_tokens 同款）；非空 trim 落盘。
+                // 纯记录键——无运行期消费（compliance.evidence 投影时只读
+                // 汇总），无热切分支（不进上方 matches! 联动）。本臂无条件
+                // 编译（记录键全构建可用——Dashboard attr 编辑器同款通道）；
+                // models.add 的 vendor 提交通道仍随 compliance 包闸（裁剪态
+                // 提交即 loud 拒）。raw extra flatten 通道 typed round-trip
+                // 不丢（vision/stream 同族）。
+                let s = value
+                    .as_str()
+                    .ok_or_else(|| format!("{field} must be a string"))?;
+                let s = s.trim();
+                if s.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(s.to_string())
+                }
+            }
             _ => {
                 return Err(format!(
-                    "unknown field '{field}'. Supported: model_tier | reasoning_effort | model_size_b | real_name | context_window | compact_context_tokens | protocol | proxy | stream | api_base | vision"
+                    "unknown field '{field}'. Supported: model_tier | reasoning_effort | model_size_b | real_name | context_window | compact_context_tokens | protocol | proxy | stream | api_base | vision | vendor_filing | vendor_agreement | vendor_data_source"
                 ));
             }
         };
@@ -1758,13 +1825,13 @@ fn error_kind(msg: &str) -> &'static str {
         }
         Some(LlmErrorClass::Format) => "format",
         Some(LlmErrorClass::Overloaded) => "overloaded",
-        // B29/D1：上下文溢出单列 kind（前端可辨识，不冒充 format）。
+        // 上下文溢出单列 kind（前端可辨识，不冒充 format）。
         Some(LlmErrorClass::ContextOverflow) => "context_overflow",
         None => "other",
     }
 }
 
-// B39：保存时轻校验 + models.test 单一真相源
+// 保存时轻校验 + models.test 单一真相源
 //
 // `probe_model_entry` 三入口共用：WSAPI `models.test`（Interactive）、
 // `models.add` 写盘后轻校验（SaveCheck）、CLI `model add` 写盘后轻校验
@@ -1773,7 +1840,7 @@ fn error_kind(msg: &str) -> &'static str {
 // create_provider → max_tokens=16 ping）：协议 lane、流式配置、api_key
 // 引用（env:/yaml:/vault）全部与生产一致——测过 = 真能用。
 
-/// 探测深度（B39）。
+/// 探测深度。
 pub enum ProbeDepth {
     /// `models.test` 语义：lane 默认超时（HTTP 30s / CLI 型 lane 60s——
     /// spawn 成本），`Some(n)` 为调用方覆盖（已钳 1..=120）。
@@ -1787,7 +1854,7 @@ pub enum ProbeDepth {
 /// 保存时轻校验的 HTTP lane ping 预算（秒）——轻校验不当长测。
 const SAVE_CHECK_TIMEOUT_SECS: u64 = 5;
 
-/// 模型条目连通性探测核心（B39 单一真相源）。
+/// 模型条目连通性探测核心（单一真相源）。
 ///
 /// 返回值形态（`models.test` 前端圆点状态机的唯一输入；保存轻校验的
 /// `verify` 字段同形）：
@@ -2633,7 +2700,7 @@ async fn fire_probe_request(
     }
 }
 
-/// B39 启动缺 key 主动提问的应答执行体（nemesisbot runtime 装配期调用，
+/// 启动缺 key 主动提问的应答执行体（nemesisbot runtime 装配期调用，
 /// pub 供跨 crate）：写 key 进 config 对应条目（raw RMW 保留兄弟 extras，
 /// 与 add/set_default 同一事务口）→ [`ModelsHandler::apply_runtime_swap`]
 /// 唯一 chokepoint 热切（展示三字段 / provider / fallback 链 / default_slot
@@ -2861,7 +2928,7 @@ mod copy_rename_tests;
 #[cfg(test)]
 mod migrate_keys_tests;
 
-// B39 保存时轻校验 + 启动缺 key 应答执行体：probe_model_entry 四态
+// 保存时轻校验 + 启动缺 key 应答执行体：probe_model_entry 四态
 // （Err/skip/unsupported/死回环 connect fail）、add 回执 verify 不拒存、
 // runtime_fill_model_key 写盘+热切+条目不存在回滚。
 #[cfg(test)]
@@ -2873,3 +2940,9 @@ mod b39_probe_tests;
 // （缺条目/图像/非 HttpCompat skip/基准失败）+ list 标记面。
 #[cfg(test)]
 mod effort_probe_tests;
+
+// 供应商合规档案三键（国标批 4，2026-12-06）：add 三可选键落盘/缺省
+// 零噪音 + update_field set/clear/非串拒绝/Supported 清单。compliance
+// 门控（写入路径同闸；裁剪态整文件退出编译）。
+#[cfg(all(test, feature = "compliance"))]
+mod vendor_tests;

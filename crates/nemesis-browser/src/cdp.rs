@@ -32,7 +32,7 @@ pub const DEVTOOLS_PORT_FILE: &str = "DevToolsActivePort";
 
 /// spawn 后等待 DevToolsActivePort 出现的墙钟上限（秒）。
 pub const SPAWN_READY_SECS: u64 = 120;
-/// relaunch 接力宽限窗（F56，2026-11-24 测试机实证）：原始进程退出后，
+/// relaunch 接力宽限窗（2026-11-24 测试机实证）：原始进程退出后，
 /// 等接力进程写 DevToolsActivePort 的秒数。接力冷启动写盘通常 2-5s，
 /// 10s 覆盖慢机；真失败（无接力形态，如企业策略关 CDP）场景报错相应
 /// 延后等量时间——换确定性，可接受。
@@ -104,7 +104,7 @@ fn extract_content_length(head: &str) -> Result<usize, String> {
     Err("响应缺 Content-Length（chromium DevTools 端点恒带；缺席即异常）".to_string())
 }
 
-/// 响应体预分配上限（F43，2026-11-16 八审）：`vec![0u8; content_len]` 按
+/// 响应体预分配上限（2026-11-16 八审）：`vec![0u8; content_len]` 按
 /// 服务器谎报的 Content-Length 一次性分配——正常端点是自 spawn 的本机
 /// 浏览器（回环，响应 KB 级），上限只防异常端点巨量分配（/json/list 在
 /// 上百 tab 场景也就数百 KB，16MiB 是 50 倍余量）。

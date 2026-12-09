@@ -306,7 +306,7 @@ pub fn cli_overview() -> String {
 | model | 管理 LLM 模型 | add, list, remove, default, set-tier, probe, prices |
 | cron | 管理定时任务 | list, add, remove, enable, disable |
 | mcp | 管理 MCP 服务器 | list, add, remove, test, tools, resources, prompts, discover |
-| security | 管理安全设置 | status, enable, disable, config, audit, rules, approvals, scanner, test, approve, deny, pending |
+| security | 管理安全设置 | status, enable, disable, config, audit, rules, approvals, chains, scanner, test, approve, deny, pending, calibrate, baseline, behavior, user-behavior |
 | scanner | 管理病毒扫描引擎 | list, add, remove, check, install, clamav |
 | log | 管理日志配置 | llm (enable/disable/status/config/type), general (enable/disable/level/file/console) |
 | auth | 管理认证 | login, logout, status |
@@ -325,7 +325,7 @@ pub fn cli_overview() -> String {
 | quic | QUIC 漫游管理（与集群解耦） | relay, keygen, status |
 | system | 系统集成（安装器契约面） | register, unregister, status, cert |
 | vm | VM 环境自举（QEMU） | install, enable-accel, status, build-image |
-| eval | 沙盒安全评估（风险三分类） | prompt, skill, rules |
+| eval | 沙盒安全评估（风险三分类） | prompt, skill, rules, hardening |
 | ziwei | 紫微系统（三方程序受控接管） | list, show, setup, attach, detach, invoke |
 | voice | 本地语音管线 | status, setup, tts, stt, chat, devices |
 | memory | 管理增强内存 | enable, disable, status |
@@ -609,7 +609,18 @@ pub fn cli_detail(command: &str) -> Result<String, String> {
   approvals <操作>              审批记忆规则表:
     list / clear                「总是允许」落盘规则（approval_rules.json）
 
+  chains <操作>                 链式访问控制（#38）:
+    list                        列出已声明链
+    add --tool <T> --resource <R> --user <U> --source <S> --allow/--deny [--comment <C>]
+                                追加链规则（四维全可选，缺=通配）
+    remove <索引>               按 chains list 编号移除
+    test --tool <T> [--resource <R>] [--user <U>] [--source <S>]
+                                预演判定（与 runtime evaluate_chains 同一真相源，不执行）
+
   calibrate                     安全校准：样本批量重放过规则管线（永不执行）
+  baseline                      环境基线核查（立即跑一轮：OS/ACL/端口面/依赖版本/沙盒，报告落 logs/security_baseline/）
+  behavior                      行为基线分析（#54 AEBA：审计链 7 天滚动基线四维对比，报告落 logs/behavior_baseline/）
+  user-behavior                 用户维度行为基线分析（#55 UEBA，报告落 logs/user_behavior_baseline/）
 
 示例:
   nemesisbot security status
@@ -1004,7 +1015,9 @@ LLM 日志:
 子命令:
   prompt <文本> [--fail-on-risk]    沙盒内跑 agent 评估提示词（有风险/安全/未知）
   skill <名称>                      评估已安装技能（workspace→global→builtin 解析）
-  rules <操作>                      评估规则管理（new/list/show/add/edit/remove/enable/disable/reset）"#
+  rules <操作>                      评估规则管理（new/list/show/add/edit/remove/enable/disable/reset）
+  hardening <报告目录> [--yes]      应用风险评估报告的加固建议（展示→确认→写回技能 SKILL.md，
+                                    原文存 *.md.bak；仅本工作区盘上技能可写，builtin/提示词类诚实拒绝）"#
             .to_string()),
 
         "ziwei" => Ok(r#"## ziwei — 紫微系统（三方程序受控接管）

@@ -753,7 +753,7 @@ async fn anchor_fail_short_circuits_llm_and_redispatches() {
     assert_eq!(deps.store.list_dispatches(issue.id).unwrap().len(), 2);
 }
 
-// T30 回归锁（2026-11-05 ET 案例根修）：锚点短路输出是确定性 FAIL，
+// 回归锁（2026-11-05 ET 案例根修）：锚点短路输出是确定性 FAIL，
 // 不得被 B2b 的 F6 强制臂合成取证请求拖进取证尝试——强制臂语义是
 // 「锚点已过 + 语义评审仍嫌疑」，短路 = 锚点未过，不属强制臂射程。
 // 旧行为下强制臂对短路输出合成请求 → 真机集群取证派发成功 → 单据
@@ -1312,7 +1312,7 @@ fn b2a_tool_mode_only_for_local_worker_with_multi_turns() {
         pick_review_tool_mode(None, "node-a", 0),
         ReviewToolMode::NoTools
     );
-    // 双档混源（G3 根修）：本地档接收者词（self / expert:<slug>）工件就在
+    // 双档混源（根修）：本地档接收者词（self / expert:<slug>）工件就在
     // 本机项目目录工作树 → 与本机节点同臂 ReadOnly（此前落 EvidenceOnly，
     // 评审员缺 list_dir/grep/read_file 探索面 + 无变更集清单注入，视野系统性
     // 窄于集群单）。
@@ -3025,7 +3025,7 @@ fn record_auto_decide_writes_action_word_and_details_shape() {
     assert!(details.get("gap").is_some(), "extra 键合并进 details");
 }
 
-/// B33 授权血统（D1）：`record_auto_decide` 从单子 origin 读血统——
+/// 授权血统：`record_auto_decide` 从单子 origin 读血统——
 /// autopilot 单 details 带 `rule`（建单时烧入 origin_meta 的
 /// `rule_version={id}@{updated_at}`，取自单子行不可变，不随规则现状态
 /// 漂移——重派沿用旧授权延续语义）+ `origin_type`/`origin_id`；
@@ -12120,12 +12120,12 @@ async fn park_handoff_fires_notify_hook_when_configured() {
 
 // ---------- 双档混源 F2：本地接收者词不进集群取证自检 ----------
 
-/// G2 根修回归锁：本地档单（账本 worker_id = 接收者词 `self` /
+/// 根修回归锁：本地档单（账本 worker_id = 接收者词 `self` /
 /// `expert:<slug>`）评审挂取证需求时，旧行为落进集群取证臂——
 /// dispatch_selfcheck 对着接收者词发 submit_peer_chat 必败 → ⛔ 取证
 /// 派发失败 → 转人工兜底虽不悬挂，但「⛔ 取证派发失败」是假故障（工件
 /// 就在本机项目目录，取证该走执行型评审轮/人工，不该自发自收）。
-/// F2 后本地词直接跳过自检分支：无自检派发、无假故障评论，按现有结论
+/// 后本地词直接跳过自检分支：无自检派发、无假故障评论，按现有结论
 /// （UNSURE）正常转人工。
 #[tokio::test]
 async fn selfcheck_local_receiver_word_skips_dispatch_selfcheck() {
@@ -12189,7 +12189,7 @@ async fn selfcheck_local_receiver_word_skips_dispatch_selfcheck() {
 
 // ---------- 双档混源 F5：必检计划闸对本地档诚实跳过 ----------
 
-/// G5 根修回归锁：require_check_plan=true + 本地档交付（capture 恒传空
+/// 根修回归锁：require_check_plan=true + 本地档交付（capture 恒传空
 /// checks——「本地无 checks 捕获接线，诚实缺席」）——旧行为对账恒「未
 /// 执行」→ 本地单 PASS 恒降级 FAIL → 本地重派循环到熔断，本地档全自动
 /// 流转断裂。F5 后必检闸对本地接收者词诚实跳过 + 评论留痕，PASS 成立
@@ -12325,7 +12325,7 @@ fn f4_project_issue(
     issue
 }
 
-/// G4 根修回归锁：本地交付 = 项目目录工作树就地 diff（无 commit），收货
+/// 根修回归锁：本地交付 = 项目目录工作树就地 diff（无 commit），收货
 /// 后脏树残留 → 同项目下一个集群单的基线导出（HEAD 树）不含本次改动 →
 /// 陈旧基线 + 同文件编辑合并冲突。settle 在收货（AutoAccept）时把工作集
 /// 落一笔 commit，基线接续成立。集群单此处工作树已被合并同步，天然
@@ -12416,7 +12416,7 @@ fn settle_local_delivery_no_directory_or_non_git_is_noop() {
     let _ = std::fs::remove_dir_all(&deps.home);
 }
 
-/// F4 接线臂（AutoAccept 收货路径）：PASS + auto_accept 收货后项目工作树
+/// 接线臂（AutoAccept 收货路径）：PASS + auto_accept 收货后项目工作树
 /// 必须已落定——验收闭环即基线接续，不等下一个集群单合并前的兜底网。
 #[tokio::test]
 async fn local_delivery_auto_accept_commits_project_worktree() {
@@ -12461,7 +12461,7 @@ async fn local_delivery_auto_accept_commits_project_worktree() {
     let _ = std::fs::remove_dir_all(&deps.home);
 }
 
-// ---------- 交付形态注记（D2 拍板，2026-12-01） ----------
+// ---------- 交付形态注记（拍板，2026-12-01） ----------
 
 #[test]
 fn form_note_local_states_weak_check_policy() {

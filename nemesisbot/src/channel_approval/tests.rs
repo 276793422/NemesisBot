@@ -14,6 +14,7 @@
 // `#[tokio::test(flavor = "multi_thread")]`。
 
 use super::*;
+use nemesis_types::agent::{AgentEvent, ApprovalResponder};
 use nemesis_types::channel::InboundMessage;
 use std::sync::Arc;
 use std::time::Duration;
@@ -227,6 +228,300 @@ fn composite_routes_unregistered_synth_channel_to_default_when_whitelist_armed()
         1,
         "默认管理器未被 IM ask 触达"
     );
+}
+
+// ---------------------------------------------------------------------------
+// ③b ApprovalContext 生产链路透传（2026-12-05 根修回归锁）
+//
+// 缺陷形态：组合层对默认管理器调的是无 ctx 的 `request_approval_sync`——
+// 默认管理器（Dashboard 卡）虽早已消费 ApprovalContext，经组合层到达的
+// 恒是空 ctx：会话键空（任务粒度规则无作用域可写 / 续执行补裁回灌
+// 退化纯记账）、tool_args 空（差异预览永不产出）、batch_id 空（并行批
+// 不聚合）。gateway 生产路径 auditor 槽恒为组合管理器 → 上述能力在主
+// 路径全量失效（单测直测 WebApprovalManager 绕过了组合层，一直不可见）。
+// ---------------------------------------------------------------------------
+
+/// 只 override `_ctx` 形态的默认管理器 mock：组合层若调了无 ctx 旧方法，
+/// `ctx_calls` 不增而 `legacy_calls` 增——修复前的缺陷形态直接可断言。
+#[derive(Default)]
+struct CtxRecordingMock {
+    ctx_calls: std::sync::Mutex<Vec<ApprovalContext>>,
+    legacy_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ApprovalManager for CtxRecordingMock {
+    fn is_running(&self) -> bool {
+        true
+    }
+    fn request_approval_sync(
+        &self,
+        _request_id: &str,
+        _operation: &str,
+        _target: &str,
+        _risk_level: &str,
+        _reason: &str,
+        _timeout_secs: u64,
+    ) -> Result<ApprovalVerdict, String> {
+        self.legacy_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(ApprovalVerdict::approved())
+    }
+    fn request_approval_sync_ctx(
+        &self,
+        _request_id: &str,
+        _operation: &str,
+        _target: &str,
+        _risk_level: &str,
+        _reason: &str,
+        _timeout_secs: u64,
+        ctx: &ApprovalContext,
+    ) -> Result<ApprovalVerdict, String> {
+        self.ctx_calls.lock().unwrap().push(ctx.clone());
+        Ok(ApprovalVerdict::approved())
+    }
+}
+
+/// 字段全非空的 ctx（会话键/工具入参/批号都在场——任一字段被丢即可见）。
+fn rich_ctx(channel: &str, chat: &str) -> ApprovalContext {
+    ApprovalContext {
+        channel: channel.to_string(),
+        chat_id: chat.to_string(),
+        sender_id: "u1".to_string(),
+        session_key: "agent:main:session:ctx-fwd".to_string(),
+        tool_args: serde_json::json!({ "command": "cargo test -p x", "cwd": "C:/proj" }),
+        batch_id: "batch-ctx-fwd".to_string(),
+    }
+}
+
+fn assert_same_ctx(got: &ApprovalContext, want: &ApprovalContext, label: &str) {
+    assert_eq!(got.channel, want.channel, "{label}: channel");
+    assert_eq!(got.chat_id, want.chat_id, "{label}: chat_id");
+    assert_eq!(got.sender_id, want.sender_id, "{label}: sender_id");
+    assert_eq!(got.session_key, want.session_key, "{label}: session_key");
+    assert_eq!(got.tool_args, want.tool_args, "{label}: tool_args");
+    assert_eq!(got.batch_id, want.batch_id, "{label}: batch_id");
+}
+
+/// 落默认管理器的四类通道（web / 空 channel / 空 chat / 白名单外的合成
+/// 通道名）：ctx 必须以 `_ctx` 形态**逐字段完整**到达默认管理器。
+#[test]
+fn composite_forwards_full_ctx_to_default_for_web_and_synth_channels() {
+    let mock = Arc::new(CtxRecordingMock::default());
+    let bus = Arc::new(MessageBus::new());
+    let composite =
+        CompositeApprovalManager::new(mock.clone(), Arc::new(ChannelApprovalManager::new(bus)));
+    composite.set_outbound_channels(vec!["web".to_string(), "telegram".to_string()]);
+
+    let cases = [
+        ("web", "chat-web"),
+        ("", "chat-nochan"),
+        ("telegram", ""),
+        ("flow-engine", "flow-engine"),
+    ];
+    for (channel, chat) in cases {
+        let ctx = rich_ctx(channel, chat);
+        composite
+            .request_approval_sync_ctx(
+                "r",
+                "process_exec",
+                "cargo test -p x",
+                "HIGH",
+                "why",
+                5,
+                &ctx,
+            )
+            .unwrap();
+        let calls = mock.ctx_calls.lock().unwrap();
+        let got = calls
+            .last()
+            .unwrap_or_else(|| panic!("channel={channel:?} 未以 ctx 形态到达默认管理器"));
+        assert_same_ctx(got, &ctx, &format!("channel={channel:?}"));
+    }
+    assert_eq!(mock.ctx_calls.lock().unwrap().len(), cases.len());
+    assert_eq!(
+        mock.legacy_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "组合层不得对默认管理器调无 ctx 形态"
+    );
+}
+
+/// cluster 分支同源：看板注记照常触发（带 chat_id），且默认管理器收到
+/// 完整 ctx（worker 会话键 = 任务粒度规则的作用域来源）。
+#[test]
+fn composite_cluster_branch_forwards_ctx_and_fires_board_notifier() {
+    let mock = Arc::new(CtxRecordingMock::default());
+    let bus = Arc::new(MessageBus::new());
+    let composite =
+        CompositeApprovalManager::new(mock.clone(), Arc::new(ChannelApprovalManager::new(bus)));
+    let notices = Arc::new(std::sync::Mutex::new(Vec::<BoardAskNotice>::new()));
+    let sink = notices.clone();
+    composite.set_board_notifier(Arc::new(move |n: &BoardAskNotice| {
+        sink.lock().unwrap().push(n.clone());
+    }));
+
+    let ctx = rich_ctx("cluster", "cluster_rpc:node-x/board:21");
+    let v = composite
+        .request_approval_sync_ctx(
+            "req-cluster-ctx",
+            "file_write",
+            "/tmp/x",
+            "HIGH",
+            "ask",
+            5,
+            &ctx,
+        )
+        .unwrap();
+    assert!(v.approved);
+    {
+        let calls = mock.ctx_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_same_ctx(&calls[0], &ctx, "cluster");
+    }
+    assert_eq!(
+        mock.legacy_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    let got = notices.lock().unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].chat_id, "cluster_rpc:node-x/board:21");
+}
+
+/// 在册 IM 通道：ctx 完整送达**通道管理器**（默认管理器零触达）——修复
+/// 只改默认管理器分支，通道卡片路由不变。
+#[tokio::test(flavor = "multi_thread")]
+async fn composite_im_branch_still_routes_ctx_to_channel_card_only() {
+    let mock = Arc::new(CtxRecordingMock::default());
+    let bus = Arc::new(MessageBus::new());
+    let composite = Arc::new(CompositeApprovalManager::new(
+        mock.clone(),
+        Arc::new(ChannelApprovalManager::new(bus.clone())),
+    ));
+    composite.set_outbound_channels(vec!["web".to_string(), "telegram".to_string()]);
+
+    // 通道出站订阅：审批卡必须带完整 target 上总线（ctx 路由成立的旁证）。
+    let mut out = bus.subscribe_outbound();
+
+    let c = composite.clone();
+    let ctx = rich_ctx("telegram", "chat-im-9");
+    let handle = tokio::task::spawn_blocking(move || {
+        c.request_approval_sync_ctx(
+            "req-im-ctx",
+            "file_write",
+            "/tmp/im-target.txt",
+            "HIGH",
+            "policy",
+            1,
+            &ctx,
+        )
+    });
+
+    // 卡片出站（1s 后超时自动拒，不依赖回执）。
+    let card = tokio::time::timeout(Duration::from_secs(5), out.recv())
+        .await
+        .expect("审批卡出站")
+        .expect("outbound channel open");
+    assert!(
+        card.content.contains("/tmp/im-target.txt"),
+        "通道卡片带 target：{}",
+        card.content
+    );
+    let v = handle.await.unwrap().unwrap();
+    assert!(!v.approved, "IM 卡无回执 → 超时自动拒");
+    assert!(
+        mock.ctx_calls.lock().unwrap().is_empty(),
+        "默认管理器零触达"
+    );
+    assert_eq!(
+        mock.legacy_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+/// 生产形态回归锁：默认管理器 = 真 WebApprovalManager，经组合层发起的
+/// web ask → ApprovalRequested 事件与 pending 卡带会话键 / 差异预览 /
+/// 批号（修复前三者恒空：会话键 ""、无 preview、无 batch_id）。
+#[tokio::test]
+async fn composite_web_card_carries_session_key_preview_and_batch_through_real_default() {
+    let (btx, mut brx) = tokio::sync::broadcast::channel::<AgentEvent>(16);
+    let web = Arc::new(crate::web_approval::WebApprovalManager::new(
+        Some(btx),
+        None,
+        None,
+    ));
+    let composite = Arc::new(CompositeApprovalManager::new(
+        web.clone(),
+        Arc::new(ChannelApprovalManager::new(Arc::new(MessageBus::new()))),
+    ));
+    composite.set_outbound_channels(vec!["web".to_string()]);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let c = composite.clone();
+    std::thread::spawn(move || {
+        for id in ["req-cx-1", "req-cx-2"] {
+            let ctx = ApprovalContext {
+                channel: "web".to_string(),
+                chat_id: "legacy".to_string(),
+                sender_id: "web-user".to_string(),
+                session_key: "agent:main:session:legacy".to_string(),
+                tool_args: serde_json::json!({
+                    "command": format!("cargo test -p {id}"),
+                    "cwd": "C:/proj",
+                }),
+                batch_id: "batch-cx".to_string(),
+            };
+            let _ = tx.send(c.request_approval_sync_ctx(
+                id,
+                "process_exec",
+                &format!("cargo test -p {id}"),
+                "HIGH",
+                "rule: exec-test",
+                300,
+                &ctx,
+            ));
+        }
+    });
+
+    // 逐张：事件到达 → 字段断言 → 批准放行（线程才发下一张）。
+    for id in ["req-cx-1", "req-cx-2"] {
+        let ev = tokio::time::timeout(Duration::from_secs(5), brx.recv())
+            .await
+            .expect("ApprovalRequested 事件")
+            .expect("broadcast channel open");
+        let payload = serde_json::to_value(&ev).unwrap();
+        assert_eq!(payload["kind"], "ApprovalRequested", "{payload}");
+        assert_eq!(payload["data"]["request_id"], id);
+        assert_eq!(
+            payload["data"]["session_key"], "agent:main:session:legacy",
+            "会话键必须经组合层到达事件：{payload}"
+        );
+        assert_eq!(payload["data"]["chat_id"], "legacy");
+        assert_eq!(payload["data"]["batch_id"], "batch-cx");
+        assert_eq!(payload["data"]["preview_format"], "text");
+        let preview = payload["data"]["preview"].as_str().expect("preview 在场");
+        assert!(preview.contains(id), "预览带命令现场：{preview}");
+
+        let card = web
+            .pending()
+            .into_iter()
+            .find(|c| c["request_id"] == id)
+            .expect("pending 卡可见");
+        assert_eq!(card["session_key"], "agent:main:session:legacy");
+        assert_eq!(card["chat_id"], "legacy");
+        assert_eq!(card["batch_id"], "batch-cx");
+
+        assert!(web.respond(id, true, false, false, None).unwrap());
+        let v = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        assert!(v.approved);
+        // 同通道紧随其后的裁决事件（下一轮循环不误读成卡事件）。
+        let resolved = tokio::time::timeout(Duration::from_secs(5), brx.recv())
+            .await
+            .expect("ApprovalResolved 事件")
+            .expect("broadcast channel open");
+        let resolved = serde_json::to_value(&resolved).unwrap();
+        assert_eq!(resolved["kind"], "ApprovalResolved");
+        assert_eq!(resolved["data"]["request_id"], id);
+        assert_eq!(resolved["data"]["decision"], "approved");
+    }
 }
 
 // ---------------------------------------------------------------------------

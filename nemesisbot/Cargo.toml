@@ -26,6 +26,43 @@ default = [
     "checkpoint-git", "image-process", "history-search", "usage-store", "taskstore-sqlite",
     "events", "loop", "goals", "mail", "tiangong",
 ]
+# 安全合规增强包总开关（批 0 编译裁剪，2026-12-06；**默认关 opt-in**——当晚
+# 用户拍板把批 0 的默认态 A（默认全量带安全）翻转：正常编译与 IoT/定制编译
+# 均不带合规增强包，显式 `--features security-compliance` 或 customize TUI
+# 勾选才编进去）。射程 = W1-W6 安全增强全部机制（八 crate 织入面见
+# docs/REPORT/2026-12-06_安全增强编译裁剪开关计划.md）。裁剪态 = gateway
+# 装配点跳过、WSAPI/CLI 命令消失、前端 VITE_FEATURE_SECURITY_COMPLIANCE
+# 门控、config 段保留（typed round-trip 不抹键）。与 `security` 独立
+# （不强依赖——四组合矩阵验收）。dep:nemesis-security = compliance-only
+# 组合（security 关）下 bot 侧消费 alert/executor_credential 等增强域
+# 模块的依赖面（不带 security feature）。
+security-compliance = [
+    # 内部闸（源码 cfg 统一用 `compliance`——与其他 crate 同名同语义）；
+    # 用户面总开关 = security-compliance。
+    "compliance",
+    "dep:nemesis-security",
+    "nemesis-security/compliance",
+    "nemesis-agent/compliance",
+    # `?` 条件转发：nemesis-cluster 是 optional dep——cluster 裁掉（dep 不在
+    # 图）时静默跳过，不隐式把集群拉回依赖图（硬前提：compliance 总开关
+    # 不得破坏任意其他 feature 的裁剪形态）。
+    "nemesis-cluster?/compliance",
+    "nemesis-web/compliance",
+    "nemesis-utils/compliance",
+    "nemesis-prompts/compliance",
+    # A.3a 来源归因（批 4）：web_fetch 结果归因头（nemesis-tools web.rs）。
+    "nemesis-tools/compliance",
+]
+
+# 合规增强包内部闸（批 0 编译裁剪 2026-12-06）：源码 `#[cfg(feature =
+# "compliance")]` 的声明面。独立成 feature = 源码 cfg 名与各 crate 统一；
+# 日常组合经 security-compliance implies 它，不单独使用。default 数组显式
+# 列出 = customize check 门 DEFAULT-DRIFT 对账面（fresh .config 从 manifest
+# 播种 compliance=true 后，export validate 依赖 security-compliance 同开
+# ——两者默认值必须恒等，否则默认流程 fail-closed 拒导出）。
+# ⚠ TUI 单开 compliance 不开 security-compliance = 编译必炸（bot cfg
+# 块引用 compliance-gated crate API）——要关就两个一起关。
+compliance = []
 
 # Optional subsystems (on by default = current full build; drop with --no-default-features)
 migrate = ["dep:nemesis-migrate"]

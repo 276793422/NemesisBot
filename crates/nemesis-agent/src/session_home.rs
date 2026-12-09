@@ -79,7 +79,7 @@ pub fn resolve_session_home(workspace: &Path, session_key: &str) -> Option<PathB
     ))
 }
 
-/// v3 批次 3（B6/B8，2026-11-28）：报文面根解析——**读侧零副作用**。
+/// v3 批次 3（2026-11-28）：报文面根解析——**读侧零副作用**。
 ///
 /// 会话 `llm/` 轮目录的归属解析：键可解析（有 home——typed 定形会话或
 /// 存量绑定的扁平资产区）→ `Some(home/llm)`；未绑定 / 不分配档（subagent /

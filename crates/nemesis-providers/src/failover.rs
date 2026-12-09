@@ -478,7 +478,7 @@ pub fn classify_message_error(provider: &str, model: &str, msg: &str) -> Failove
         Some(LlmErrorClass::Billing) => FailoverError::Billing {
             provider: provider.to_string(),
         },
-        // B29/D1：上下文溢出归 Unknown 携带原文（不新增 FailoverError
+        // 上下文溢出归 Unknown 携带原文（不新增 FailoverError
         // 变体——换 provider 大概率同溢，不轮转语义正确；loop 层靠分类
         // 结果/文案族路由进响应式压缩，不靠 Failover 变体）。
         Some(LlmErrorClass::ContextOverflow) => FailoverError::Unknown {

@@ -114,7 +114,7 @@ pub struct AgentsConfig {
     /// 运行时改键下一轮生效。
     #[serde(default = "default_true")]
     pub image_downscale: bool,
-    /// B30（2026-11-06 三方对比整改）：工具结果统一 cap（字符数，默认
+    /// （2026-11-06 三方对比整改） 工具结果统一 cap（字符数，默认
     /// 8000，**0=关**）。dispatch 后跨工具兜底封顶——超 cap 截断 + 诚实
     /// 注记（`[结果截断: 原 N 字符]`），与 per-tool 语义窗口（read_file
     /// 行限 / exec 输出量限）正交叠加不替代。loop 侧 fresh-read（读法
@@ -202,6 +202,14 @@ pub struct AgentsConfig {
     /// 静默抹键（AgentsConfig 无 flatten extra 的同类预防）。
     #[serde(default)]
     pub experts: ExpertsModeConfig,
+    /// 技能禁用清单（`agents.skills_disabled`，#56 处置联动前置交付）。
+    /// 在册技能名从 loader 供给面（list_skills/load_skill → 工具面
+    /// skills_list/skills_info/find_skills 与技能上下文注入）过滤掉，
+    /// 返回 not-found 语义（诚实不存在，不暴露「被禁用」状态差异）。
+    /// 自动禁用技能动作追加条目；恢复 = 移除条目（既有 config 编辑
+    /// 面）。`#[serde(default)]` + Vec = 缺键空清单零迁移。
+    #[serde(default)]
+    pub skills_disabled: Vec<String>,
 }
 
 /// `agents.experts` 配置节：专家子代理模式总开关与无匹配专家自动降级。
@@ -293,6 +301,7 @@ impl Default for AgentsConfig {
             probe_effort_on_save: default_true(),
             probe_effort_refresh_days: default_probe_effort_refresh_days(),
             experts: ExpertsModeConfig::default(),
+            skills_disabled: Vec::new(),
         }
     }
 }
@@ -737,7 +746,7 @@ pub struct AgentDefaults {
     /// config.json），运行中改键下一轮生效。
     #[serde(default = "default_compact_keep_recent_tokens")]
     pub compact_keep_recent_tokens: i64,
-    /// B17（2026-11-08 七轮调研落地批次③）：任务边界压缩开关。
+    /// （2026-11-08 七轮调研落地批次③） 任务边界压缩开关。
     /// **true = 轮末触发点从压缩点（trigger，默认路径窗口 75%）提前到
     /// soft 位（trigger ×2/3，默认路径窗口 50%）**——压缩永远发生在任务
     /// 边界（此刻最终回复已出、下一任务未开始）且带足余量，中途撞

@@ -594,7 +594,7 @@ fn bare_error_status(
     use nemesis_providers::failover::FailoverError as FE;
     match e {
         FE::Timeout { .. }
-        // L02：流中断与 Timeout 同门（瞬态可重试）——同映射 504。
+        // 流中断与 Timeout 同门（瞬态可重试）——同映射 504。
         | FE::StreamInterrupted { .. } => {
             (axum::http::StatusCode::GATEWAY_TIMEOUT, "timeout")
         }

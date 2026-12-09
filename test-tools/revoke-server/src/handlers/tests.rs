@@ -951,7 +951,7 @@ async fn sign_upload_default_issuer_full_circle() {
     // 同口径——raw = SHA-256 全文件；PE 会走 authenticode digest，见 PE 专项测试）
     let expected_ch: [u8; 32] =
         nemesis_verify::verify::v4_content_digest(content).expect("v4_content_digest raw");
-    // v4 CMS 签发（S5-2）：sig_hash = SHA-256(SignerInfo.signature DER) 必然可解析
+    // v4 CMS 签发：sig_hash = SHA-256(SignerInfo.signature DER) 必然可解析
     let sig_hash: [u8; 32] = latest_sig_hash(&signed).expect("v4 CMS 签名可解析出 sig_hash");
     // 端到端 Valid：v4 验证管线（链到根锚 + digest + signedAttrs 验签）全过，
     // pubkey = 签名者（keygen leaf）证书 SPKI
@@ -1098,7 +1098,7 @@ async fn sign_upload_unknown_issuer_name_400() {
 }
 
 // ===========================================================================
-// PE 载体专项（S5-2）：/v1/sign 对 PE 输入产 Certificate Table 签名，registry
+// PE 载体专项：/v1/sign 对 PE 输入产 Certificate Table 签名，registry
 // content_hash 与 CMS messageDigest 同源（authenticode digest）——FileHash 吊销
 // 维度的一致性契约。（原 S12b「compute_l Some 分支」覆盖随 v4 签发切换迁至
 // nemesis-verify `sign_content_v4_elf_roundtrip_valid`——ELF 臂才走 compute_l。）

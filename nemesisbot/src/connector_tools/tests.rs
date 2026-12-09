@@ -1568,6 +1568,8 @@ fn test_should_push_covers_unknown_outcome() {
 /// 瀑布，executed 回执携带 manifest 声明 receipt_key 抠出的主键（
 /// 镜像 run_http）。桩工具模拟 MCP adapter 工具的注册/执行形态——瀑布
 /// 对注册表工具一律同路，MCP 侧真实性由 nemesis-mcp 自己的测试承载。
+/// 批 0 编译裁剪：走 security 门后的 set_loop 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_tool_binding_success_walks_waterfall_and_carries_receipt_key() {
     use nemesis_agent::r#loop::{LlmMessage, LlmProvider, LlmResponse};
@@ -1648,6 +1650,8 @@ tool = "mcp_stub__read_page"
 /// leniency e2e（验收 5 第三臂）：绑定工具在注册表缺席时——manifest 合法
 ///（parse 不查注册表），调用 = dispatch 诚实报错 `Error: Unknown tool`，
 /// 且工具侧落 error 回执（错误也是账；此前该族透传无账）。
+/// 批 0 编译裁剪：走 security 门后的 set_loop 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_tool_binding_unknown_tool_is_honest_error_with_receipt() {
     use nemesis_agent::r#loop::{LlmMessage, LlmProvider, LlmResponse};
@@ -1727,10 +1731,14 @@ tool = "mcp_absent__browser_click"
 // ===========================================================================
 
 /// mock 通道捕获的调用（peer, action, payload）。
+/// 批 0 编译裁剪：消费方全在 security 门后（远程执行面测试族）。
+#[cfg(feature = "security")]
 type CapturedCalls = Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>>;
 
 /// 构造 mock remote_call_fn（签名与 ClusterWiring.cluster_rpc_call_fn 同形），
 /// 每次调用记入 `calls` 并按 `respond` 同步应答。
+/// 批 0 编译裁剪：`set_remote_call_fn` 生产侧在 security 门后，同门。
+#[cfg(feature = "security")]
 fn mock_remote_fn(
     calls: CapturedCalls,
     respond: impl Fn(&str, &str, &serde_json::Value) -> Result<serde_json::Value, String>
@@ -1752,6 +1760,8 @@ fn mock_remote_fn(
 }
 
 /// 对端 worker 响应里的 executed 凭条（镜像测试的源形态）。
+/// 批 0 编译裁剪：消费方全在 security 门后，同门。
+#[cfg(feature = "security")]
 fn worker_receipt_json(outcome: &str, order_id: &str) -> serde_json::Value {
     serde_json::json!({
         "receipt_id": "wr-1770000000-abcd",
@@ -1769,6 +1779,8 @@ fn worker_receipt_json(outcome: &str, order_id: &str) -> serde_json::Value {
     })
 }
 
+/// 批 0 编译裁剪：走 security 门后的 set_remote_call_fn 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_remote_invoke_executed_mirrors_receipt_and_records_budget() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1873,6 +1885,8 @@ async fn test_remote_invoke_without_cluster_channel_is_honest_error() {
     assert!(receipts.is_empty(), "未尝试执行 = 无回执: {receipts:?}");
 }
 
+/// 批 0 编译裁剪：走 security 门后的 set_remote_call_fn 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_remote_invoke_rpc_failure_writes_unknown_receipt() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1910,6 +1924,8 @@ async fn test_remote_invoke_rpc_failure_writes_unknown_receipt() {
     );
 }
 
+/// 批 0 编译裁剪：走 security 门后的 set_remote_call_fn 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_remote_invoke_budget_blocked_never_leaves_master() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1941,6 +1957,8 @@ async fn test_remote_invoke_budget_blocked_never_leaves_master() {
     assert_eq!(receipts[0].outcome, "budget_blocked");
 }
 
+/// 批 0 编译裁剪：走 security 门后的 set_remote_call_fn 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_remote_invoke_denied_approval_is_transparent_ok_without_budget() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1983,6 +2001,8 @@ async fn test_remote_invoke_denied_approval_is_transparent_ok_without_budget() {
     );
 }
 
+/// 批 0 编译裁剪：走 security 门后的 set_remote_call_fn 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_remote_invoke_worker_error_text_prefix_stripped() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -2028,6 +2048,8 @@ async fn test_remote_invoke_worker_error_text_prefix_stripped() {
 /// 回执 envelope 缺 outcome = 结果未知（决策表第四臂，回检
 /// 补口）：请求可能已送达并在 B 端执行——不得按 "error" 兜底走 release
 /// 回吐预算（语义旁路）。落 "unknown" 镜像凭条 + 预算占用保留。
+/// 批 0 编译裁剪：走 security 门后的 set_remote_call_fn 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_remote_invoke_missing_outcome_retains_budget() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -2088,6 +2110,8 @@ async fn test_remote_invoke_missing_outcome_retains_budget() {
 /// 表 release 回吐预算），summary 带 `· ?]` 署名特征 + 拒因入账。与上一
 /// 测试构成对照：缺 outcome 且无 ⛔ 标记 = unknown 保留，⛔ 标记 = error
 /// 回吐。
+/// 批 0 编译裁剪：走 security 门后的 set_remote_call_fn 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_remote_invoke_estop_refusal_no_receipt_maps_to_error() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -2325,6 +2349,8 @@ async fn test_finance_qty_forms_rejected_before_budget() {
 
 /// 单点在远程分支之前：非法参数的远程调用不出线（mock RPC 零捕获）、
 /// 零额度、零回执——与本地路径同覆盖。
+/// 批 0 编译裁剪：走 security 门后的 set_remote_call_fn 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_remote_invoke_invalid_args_never_leaves_master() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -3074,6 +3100,8 @@ http = { method = "GET", path = "/data" }
 /// 修改；`set_invocation_depth` 注入的父深度透传给桥内 dispatch（经
 /// connector 绑定的 spawn 嵌套限制不重置）；tool_path_base 的相对 path
 /// 重写与直接执行同形（同一工作副本）。
+/// 批 0 编译裁剪：走 security 门后的 set_loop 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_tool_binding_preserves_context_and_propagates_depth() {
     use nemesis_agent::r#loop::{LlmMessage, LlmProvider, LlmResponse};
@@ -3392,6 +3420,8 @@ async fn test_find_emits_trust_field() {
 
 /// script 连接器清单（平台感知：慢命令臂 Windows=ping / Unix=sleep）。
 /// `clean` op 的命令故意撞命令守卫黑名单（rm_rf）——deny 臂用。
+/// 批 0 编译裁剪：全部消费测试（script 绑定族）在 security 门后，助手随同门。
+#[cfg(feature = "security")]
 fn script_manifest() -> String {
     let slow = if cfg!(windows) {
         "ping -n 3 127.0.0.1"
@@ -3434,6 +3464,8 @@ script = {{ command = "rm -rf marker.txt" }}
 
 /// 裸 AgentLoop + 真注册 `exec` 工具：script 绑定经 `run_tool_binding` 走
 /// 完整 dispatch 瀑布到 ExecTool——与生产 tool 绑定同路（不是直连执行器）。
+/// 批 0 编译裁剪：消费方全走 security 门后的 `set_loop`，同门。
+#[cfg(feature = "security")]
 fn loop_with_exec(ws: &Path) -> Arc<nemesis_agent::r#loop::AgentLoop> {
     use nemesis_agent::r#loop::{LlmMessage, LlmProvider, LlmResponse};
     use nemesis_agent::types::{AgentConfig, ChatOptions, ToolDefinition};
@@ -3469,6 +3501,8 @@ fn loop_with_exec(ws: &Path) -> Arc<nemesis_agent::r#loop::AgentLoop> {
 }
 
 /// 臂①：正常执行 + 占位符单遍展开 + capture 尾部截断进凭条 summary。
+/// 批 0 编译裁剪：走 security 门后的 set_loop 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_script_binding_executes_with_placeholder_expansion_and_capture() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -3504,6 +3538,8 @@ async fn test_script_binding_executes_with_placeholder_expansion_and_capture() {
 /// 臂②：超时诚实——ExecTool 超时收尸文本（无错误前缀）必须落 unknown
 /// 凭条（结果未知，可能已执行了一部分），绝不落 executed；模型侧收到
 /// 诚实 Err。回归锁：classify_tool_result 扩面前该文本落 Done = 假账。
+/// 批 0 编译裁剪：走 security 门后的 set_loop 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_script_binding_timeout_is_unknown_outcome_not_executed() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -3606,6 +3642,8 @@ async fn test_script_binding_command_guard_blocks_with_zero_side_effect() {
 
 /// 臂④：config `connectors.script.default_timeout_secs = 0` = 全局禁用
 /// script op（绑定分派层 Err——错误也是账：error 凭条 + 额度回吐）。
+/// 批 0 编译裁剪：走 security 门后的 set_loop 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_script_binding_config_zero_disables_script_ops() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -3639,6 +3677,8 @@ async fn test_script_binding_config_zero_disables_script_ops() {
 }
 
 /// 臂⑤：缺占位符实参——审批/预算之前响亮拒绝，零凭条零额度。
+/// 批 0 编译裁剪：走 security 门后的 set_loop 注入面。
+#[cfg(feature = "security")]
 #[tokio::test]
 async fn test_script_binding_missing_placeholder_arg_rejected_before_budget() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -3790,6 +3830,9 @@ fn test_workspace_template_desktopui_manifest_is_valid_and_disabled_by_default()
 // ---------------------------------------------------------------------------
 
 /// 独占接管 connector 模板（接管 `stub` server；显式 op 一个，其余走镜像）。
+/// 批 0 编译裁剪：全部消费测试（镜像族 + find 上限）在 security 门后，
+/// 模板随同门。
+#[cfg(feature = "security")]
 const EXCLUSIVE_MANIFEST: &str = r#"
 [connector]
 id = "excl"
@@ -3808,7 +3851,10 @@ action = "builtin.noop"
 "#;
 
 /// 桩 MCP 工具（同 tool 绑定 e2e 形态：JSON 返回带主键）。
+/// 批 0 编译裁剪：模块级实例只被 loop_with_snapshot 家族消费，同门。
+#[cfg(feature = "security")]
 struct StubPageTool;
+#[cfg(feature = "security")]
 #[async_trait::async_trait]
 impl Tool for StubPageTool {
     async fn execute(&self, _args: &str, _context: &RequestContext) -> Result<String, String> {
@@ -3818,6 +3864,8 @@ impl Tool for StubPageTool {
 
 /// 真 AgentLoop + 注册桩工具 + 直灌 MCP 工具快照（register_tool 不刷快照
 /// ——快照是 MCP 注册/reload 时整表重建的，测试按生产数据形态直灌）。
+/// 批 0 编译裁剪：消费方（镜像测试族）在 security 门后，家族同门。
+#[cfg(feature = "security")]
 fn loop_with_snapshot(
     names: &[(&str, serde_json::Value)],
 ) -> Arc<nemesis_agent::r#loop::AgentLoop> {
@@ -3830,6 +3878,8 @@ fn loop_with_snapshot(
 
 /// 带 annotations hints 的变体（description 也随参—— 检索词元测
 /// 需要英文词根描述）。
+/// 批 0 编译裁剪：家族同门（见 loop_with_snapshot）。
+#[cfg(feature = "security")]
 fn loop_with_snapshot_hints(
     entries: &[(&str, serde_json::Value, Option<bool>, Option<bool>)],
 ) -> Arc<nemesis_agent::r#loop::AgentLoop> {
@@ -3837,6 +3887,8 @@ fn loop_with_snapshot_hints(
 }
 
 /// 全参形态：hints + 每工具独立 description。
+/// 批 0 编译裁剪：家族同门（见 loop_with_snapshot）。
+#[cfg(feature = "security")]
 fn loop_with_snapshot_full(
     entries: &[(&str, serde_json::Value, Option<bool>, Option<bool>)],
     descriptions: &[&str],

@@ -9,7 +9,7 @@ fn build_command_no_start_exe_is_direct_spawn() {
     );
     assert!(ch.start_exe.is_none());
     // No error — direct spawn command is built.
-    let _ = ch.build_command();
+    let _ = ch.build_command().unwrap();
 }
 
 #[test]
@@ -22,7 +22,7 @@ fn build_command_with_start_exe_wraps() {
     .with_start_exe(PathBuf::from("/x/Start.exe"));
     assert!(ch.start_exe.is_some());
     // No error — Start.exe wrap command is built (.2 form).
-    let _ = ch.build_command();
+    let _ = ch.build_command().unwrap();
 }
 
 #[test]
@@ -851,7 +851,7 @@ fn env_pairs_writes_extra_roots_when_set() {
             PathBuf::from("/ws/agents/a1/home"),
             PathBuf::from("/other"),
         ]);
-    let pairs = ch.env_pairs();
+    let pairs = ch.env_pairs().unwrap();
     let got = pairs
         .iter()
         .find(|(k, _)| k == "NEMESISBOT_EXECUTOR_EXTRA_ROOTS")
@@ -869,7 +869,7 @@ fn env_pairs_writes_extra_roots_when_set() {
 fn env_pairs_omits_extra_roots_when_empty() {
     // 空 = 不设 env——子进程缺省空 vec，单根行为与旧版逐字节一致。
     let ch = ExecutorChannel::new(PathBuf::from("/x/nb"), "/ws".into(), Arc::new(|| false));
-    let pairs = ch.env_pairs();
+    let pairs = ch.env_pairs().unwrap();
     assert!(
         !pairs
             .iter()
@@ -886,7 +886,7 @@ fn env_pairs_omits_extra_roots_when_empty() {
 #[test]
 fn env_pairs_omits_restrict_env_when_default_true() {
     let ch = ExecutorChannel::new(PathBuf::from("/x/nb"), "/ws".into(), Arc::new(|| false));
-    let pairs = ch.env_pairs();
+    let pairs = ch.env_pairs().unwrap();
     assert!(
         !pairs
             .iter()
@@ -899,7 +899,7 @@ fn env_pairs_omits_restrict_env_when_default_true() {
 fn env_pairs_writes_zero_when_restrict_child_false() {
     let ch = ExecutorChannel::new(PathBuf::from("/x/nb"), "/ws".into(), Arc::new(|| false))
         .with_restrict_child(false);
-    let pairs = ch.env_pairs();
+    let pairs = ch.env_pairs().unwrap();
     assert_eq!(
         pairs
             .iter()
@@ -922,7 +922,7 @@ fn env_pairs_writes_deny_patterns_when_active() {
             "forbidden\\.exe".to_string(),
             "second[0-9]+".to_string(),
         ]));
-    let pairs = ch.env_pairs();
+    let pairs = ch.env_pairs().unwrap();
     let got = pairs
         .iter()
         .find(|(k, _)| k == "NEMESISBOT_EXECUTOR_DENY_PATTERNS")
@@ -937,7 +937,7 @@ fn env_pairs_writes_deny_patterns_when_active() {
 fn env_pairs_omits_deny_patterns_when_none_or_empty() {
     // None（默认/老网关）不写 env——子进程按内置默认词表装配，字节不变。
     let ch = ExecutorChannel::new(PathBuf::from("/x/nb"), "/ws".into(), Arc::new(|| false));
-    let pairs = ch.env_pairs();
+    let pairs = ch.env_pairs().unwrap();
     assert!(
         !pairs
             .iter()
@@ -949,7 +949,7 @@ fn env_pairs_omits_deny_patterns_when_none_or_empty() {
     // 内置默认词表，语义一致。
     let ch2 = ExecutorChannel::new(PathBuf::from("/x/nb"), "/ws".into(), Arc::new(|| false))
         .with_deny_patterns(Some(Vec::new()));
-    let pairs2 = ch2.env_pairs();
+    let pairs2 = ch2.env_pairs().unwrap();
     assert!(
         !pairs2
             .iter()
@@ -969,7 +969,7 @@ fn env_pairs_omits_deny_patterns_when_none_or_empty() {
 fn env_pairs_writes_knowledge_config_when_set() {
     let ch = ExecutorChannel::new(PathBuf::from("/x/nb"), "/ws".into(), Arc::new(|| false))
         .with_knowledge_config_path(Some(PathBuf::from("/ws/config/config.knowledge.json")));
-    let pairs = ch.env_pairs();
+    let pairs = ch.env_pairs().unwrap();
     assert_eq!(
         pairs
             .iter()
@@ -985,12 +985,81 @@ fn env_pairs_omits_knowledge_config_when_none() {
     // None（默认/老网关/项目 loop/集群 worker 臂）不写 env——子进程不
     // 重定向，字节不变（「缺省不设 env」家族纪律）。
     let ch = ExecutorChannel::new(PathBuf::from("/x/nb"), "/ws".into(), Arc::new(|| false));
-    let pairs = ch.env_pairs();
+    let pairs = ch.env_pairs().unwrap();
     assert!(
         !pairs
             .iter()
             .any(|(k, _)| k == "NEMESISBOT_EXECUTOR_KNOWLEDGE_CONFIG"),
         "None 形态不得写 env"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 可验证执行体凭据（2026-12-05）：签发钩子注入 → env_pairs 追加凭据
+// env 对；签发失败 → Err 传播（fail-closed 强形态）；无钩子 → 不设 env。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn env_pairs_appends_credential_pairs_from_issuer() {
+    let ch = ExecutorChannel::new(PathBuf::from("/x/nb"), "/ws".into(), Arc::new(|| false))
+        .with_credential_issuer(Arc::new(|| {
+            Ok(vec![
+                ("NEMESISBOT_EXECUTOR_CRED".to_string(), "tok".to_string()),
+                (
+                    "NEMESISBOT_EXECUTOR_CRED_PUBKEY".to_string(),
+                    "pk".to_string(),
+                ),
+            ])
+        }));
+    let pairs = ch.env_pairs().unwrap();
+    assert_eq!(
+        pairs
+            .iter()
+            .find(|(k, _)| k == "NEMESISBOT_EXECUTOR_CRED")
+            .map(|(_, v)| v.as_str()),
+        Some("tok"),
+        "issuer 产物必须原样进 env（token）"
+    );
+    assert_eq!(
+        pairs
+            .iter()
+            .find(|(k, _)| k == "NEMESISBOT_EXECUTOR_CRED_PUBKEY")
+            .map(|(_, v)| v.as_str()),
+        Some("pk"),
+        "issuer 产物必须原样进 env（公钥）"
+    );
+}
+
+#[test]
+fn env_pairs_issuer_failure_propagates_fail_closed() {
+    // 签发失败 → env_pairs Err → build_command Err → 全部 spawn 路径共同
+    // 拒绝执行（fail-closed 强形态：不给「无凭据 spawn」放行）。
+    let ch = ExecutorChannel::new(PathBuf::from("/x/nb"), "/ws".into(), Arc::new(|| false))
+        .with_credential_issuer(Arc::new(|| Err("signer gone".to_string())));
+    let err = ch.env_pairs().expect_err("issuer Err 必须传播");
+    assert!(
+        err.contains("executor credential issue failed"),
+        "msg: {err}"
+    );
+    assert!(err.contains("signer gone"), "根因必须保留在错误链: {err}");
+    let cmd_err = ch
+        .build_command()
+        .expect_err("build_command 同样 fail-closed");
+    assert!(cmd_err.contains("signer gone"), "msg: {cmd_err}");
+}
+
+#[test]
+fn env_pairs_omits_credential_env_without_issuer() {
+    // None（默认/测试/裸构造/credential 关）不写 env——子进程侧双 env
+    // 缺席 = 跳过校验（兼容语义闭环）。
+    let ch = ExecutorChannel::new(PathBuf::from("/x/nb"), "/ws".into(), Arc::new(|| false));
+    let pairs = ch.env_pairs().unwrap();
+    assert!(
+        !pairs
+            .iter()
+            .any(|(k, _)| k == "NEMESISBOT_EXECUTOR_CRED"
+                || k == "NEMESISBOT_EXECUTOR_CRED_PUBKEY"),
+        "无 issuer 形态不得写凭据 env"
     );
 }
 

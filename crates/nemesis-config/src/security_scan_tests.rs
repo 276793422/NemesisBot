@@ -770,3 +770,116 @@ fn restrict_resolver_env_override_wins_over_file_and_tier() {
     }
     assert!(!resolve_restrict_to_workspace_raw(Some(&cfg_off_absent)));
 }
+
+// W5 #28 敏感级路由：data_routing 解析（缺省关——开了才有约束）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn w5_data_routing_serde_default_off() {
+    let sec: SecurityFlagConfig = serde_json::from_str("{}").expect("empty parses");
+    assert!(!sec.data_routing.enabled, "键缺席 = 关（升级零行为变化）");
+    assert!(
+        !SecurityFlagConfig::default().data_routing.enabled,
+        "手写 Default 同向"
+    );
+    // 显式值 roundtrip 不丢。
+    let src = serde_json::json!({"security": {"data_routing": {"enabled": true}}});
+    let cfg: Config = serde_json::from_value(src).expect("parses");
+    assert!(cfg.security.as_ref().unwrap().data_routing.enabled);
+    let out = serde_json::to_value(&cfg).expect("ser");
+    assert_eq!(out["security"]["data_routing"]["enabled"], true);
+}
+
+#[test]
+fn w5_resolve_data_routing_defaults_off_explicit_wins() {
+    assert!(!resolve_data_routing(None));
+    assert!(!resolve_data_routing(Some(&serde_json::json!({}))));
+    assert!(!resolve_data_routing(Some(
+        &serde_json::json!({"security": {}})
+    )));
+    assert!(
+        resolve_data_routing(Some(&serde_json::json!(
+            {"security": {"data_routing": {"enabled": true}}}
+        ))),
+        "显式开 = 开"
+    );
+    assert!(
+        !resolve_data_routing(Some(&serde_json::json!(
+            {"security": {"data_routing": {"enabled": false}}}
+        ))),
+        "显式关 = 关"
+    );
+    // 非布尔值（写坏）按缺省关，不 panic。
+    assert!(!resolve_data_routing(Some(&serde_json::json!(
+        {"security": {"data_routing": {"enabled": "on"}}}
+    ))));
+}
+
+// ---------------------------------------------------------------------------
+// W6 #27 数据跨境：data_residency 解析（缺省关；action warn→warn_only）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn w6_data_residency_serde_default_off() {
+    let sec: SecurityFlagConfig = serde_json::from_str("{}").expect("empty parses");
+    assert!(!sec.data_residency.enabled, "键缺席 = 关（升级零行为变化）");
+    assert!(
+        !SecurityFlagConfig::default().data_residency.enabled,
+        "手写 Default 同向"
+    );
+    // 显式值 roundtrip 不丢（enabled + allowed_regions + action）。
+    let src = serde_json::json!({"security": {"data_residency": {
+        "enabled": true,
+        "allowed_regions": ["cn", "local"],
+        "action": "warn"
+    }}});
+    let cfg: Config = serde_json::from_value(src).expect("parses");
+    let dr = &cfg.security.as_ref().unwrap().data_residency;
+    assert!(dr.enabled);
+    assert_eq!(
+        dr.allowed_regions,
+        vec!["cn".to_string(), "local".to_string()]
+    );
+    assert_eq!(dr.action, "warn");
+    let out = serde_json::to_value(&cfg).expect("ser");
+    assert_eq!(
+        out["security"]["data_residency"]["allowed_regions"],
+        serde_json::json!(["cn", "local"])
+    );
+}
+
+#[test]
+fn w6_resolve_data_residency_arms() {
+    // 缺省 = 关 + 空允许集 + block（warn_only=false）。
+    let p = resolve_data_residency(None);
+    assert!(!p.enabled);
+    assert!(p.allowed_regions.is_empty());
+    assert!(!p.warn_only);
+    let p = resolve_data_residency(Some(&serde_json::json!({})));
+    assert!(!p.enabled && !p.warn_only);
+    // 显式开 + 允许集 + block 缺省。
+    let p = resolve_data_residency(Some(&serde_json::json!(
+        {"security": {"data_residency": {"enabled": true, "allowed_regions": ["CN", "local"]}}}
+    )));
+    assert!(p.enabled);
+    assert_eq!(
+        p.allowed_regions,
+        vec!["CN".to_string(), "local".to_string()]
+    );
+    assert!(!p.warn_only, "action 缺省 = block 档");
+    // warn 档（大小写宽容）。
+    let p = resolve_data_residency(Some(&serde_json::json!(
+        {"security": {"data_residency": {"enabled": true, "action": "WARN"}}}
+    )));
+    assert!(p.warn_only);
+    // 未知 action 回落 block（保护优先）。
+    let p = resolve_data_residency(Some(&serde_json::json!(
+        {"security": {"data_residency": {"enabled": true, "action": "audit"}}}
+    )));
+    assert!(!p.warn_only);
+    // 空串/非串区域条目被滤掉。
+    let p = resolve_data_residency(Some(&serde_json::json!(
+        {"security": {"data_residency": {"allowed_regions": ["cn", "", 3]}}}
+    )));
+    assert_eq!(p.allowed_regions, vec!["cn".to_string()]);
+}

@@ -66,6 +66,14 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [features]
+# 安全合规增强包开关（批 0 编译裁剪，2026-12-06）：射程 = node_sig 模块
+# （#33/#34 每请求签名 + #42 dispatch 验签漏斗 + trust.toml TOFU 钉存）。
+# 裁剪态 = node_sig 同名 no-op shim（验签恒过 / 出站恒不签 = W1-W6 之前的
+# 集群行为）；NodeSigConfig typed 段保留（config round-trip 不抹键）。
+# mandate 是老模块不在射程。默认关 opt-in（2026-12-06 晚用户拍板翻转默认态
+# ——由 nemesisbot `security-compliance` 总开关显式转发）。
+default = []
+compliance = []
 # A1 iroh 跨网 P2P 叠加层（2026-10-18 建档 → 2026-10-23 QUIC 插件化 M1/M2/M3
 # 渐次搬插件 → 2026-10-24 M4 **feature 删除**，拍板②「少一个 feature 少一分
 # 组合矩阵」）：iroh 端点/中继/名册全部在 plugin_roaming C-ABI 插件；cluster

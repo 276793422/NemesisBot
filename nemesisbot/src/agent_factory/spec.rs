@@ -345,7 +345,7 @@ pub fn build_agent_loop_from_spec(
     agent_loop.set_max_concurrent_turns(cfg.agents.defaults.max_concurrent_turns.max(0) as usize);
     agent_loop.set_tier(resolved_tier);
     agent_loop.set_config_path(config_path.clone());
-    // #2 安全分级：项目 loop 同主 loop——默认对话模式按档位（strict → plan）。
+    // 安全分级：项目 loop 同主 loop——默认对话模式按档位（strict → plan）。
     super::apply_default_chat_mode(&agent_loop, &cfg);
     // （凭据 vault）：项目 loop 同款 broker 注入（未
     // install = None 零回归；config 与主 loop 同一份）。provider_reloader
@@ -453,7 +453,7 @@ pub fn build_agent_loop_from_spec(
     // 画像（`config/user_profile_project.json`，仍在主 workspace 根）；
     // 对话会话的对话画像不受影响（scope 按 loop 归属分流）。
     agent_loop.set_profile_scope(nemesis_agent::r#loop::ProfileScope::Project);
-    // vault 域绑定 sidecar 权威路径（L26 修复 2026-11-11）：**主 workspace
+    // vault 域绑定 sidecar 权威路径（修复 2026-11-11）：**主 workspace
     // 锚**——项目 loop 的 workspace_root 是项目目录（上面一行），不可作
     // 推导根；恒走 SharedResources 单一推导点（与 CLI 写入侧同点）。
     agent_loop.set_vault_domain_config_path(shared.vault_domain_config_path());
@@ -706,9 +706,15 @@ pub fn build_agent_loop_from_spec(
     // 与 main 臂同锚（UAT 修正 2026-11-26——初版锚 exec_root 同病）。
     // 开关关 = None = 段缺席。
     if let Some(khandle) = knowledge_handle.clone() {
+        let decl_handle = khandle.clone();
         agent_loop.set_knowledge_section_source(std::sync::Arc::new(move || {
-            nemesis_agent::knowledge_decl_section(&khandle.get())
+            nemesis_agent::knowledge_decl_section(&decl_handle.get())
         }));
+        // 指令链水合 + 触碰失效 redirect 依据（2026-12-07 发现②最小修）：
+        // 项目/selfbuilt loop 与 main 臂同面注入——三件套读镜像优先、
+        // 写后触碰双查。None（句柄缺席 = 镜像记录缺位降级）= 本地直读
+        // 旧形态。
+        agent_loop.set_knowledge_handle(Some(khandle));
     }
     // 记忆分域：namespace 空（main/项目镜像）维持剥离——增强
     // 内存是主 workspace 资产，行为零变化；非空（自建 agent `agents/<id>`）

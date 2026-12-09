@@ -595,7 +595,7 @@ fn test_fork_inherits_project_binding() {
         )
     );
     let reopened = SessionStore::new_with_storage(dir.path());
-    // v3 双根感知（D21）：fork 预写锚（源 typed 锚继承）→ save 的写位分派
+    // v3 双根感知：fork 预写锚（源 typed 锚继承）→ save 的写位分派
     // 把 store json 落 singleton 树 `home/session.json`，不在本 store 的
     // tempdir 平面根下——重开 store 的枚举面（load_from_disk）只见自己根内
     // 文件，必须走 Z1 get_or_create 磁盘回填（读候选树内优先，与生产读路径

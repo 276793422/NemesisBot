@@ -13,9 +13,19 @@ edition.workspace = true
 # `scanner`（病毒扫描，第 7 层）已从 security 拆出：clamav + zip 依赖随它进出；
 # scanner 关时第 7 层诚实短路（构造时 WARN 注记，非静默），第 8 层审计链照常。
 [features]
+# compliance = 安全合规增强包（批 0 编译裁剪，2026-12-06；默认关 opt-in
+# ——2026-12-06 晚用户拍板翻转默认态：正常编译不携带，由 nemesisbot 的
+# `security-compliance` 总开关显式转发，或本 crate 单独 `--features
+# compliance`）。射程 = W1-W6 八个新模块（alert/baseline/behavior/
+# content_safety/endpoint_health/executor_credential/output_review/
+# policy_engine）。裁剪态 = 模块退出编译（alert 换同名 no-op shim——类型面
+# 保留行为恒直通，8 层核心 emit 点零织入；policy_engine 只剩纯函数，
+# auditor/pipeline 接线随 security）。8 层 pipeline/guardian/审批/estop
+# 等基础安全归 security feature，不在本射程。
 default = ["security", "scanner"]
 security = []
 scanner = ["security", "dep:zip"]
+compliance = []
 
 [dependencies]
 nemesis-types = { workspace = true }
@@ -27,6 +37,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 regex = { workspace = true }
+# 国标分期二爬坡（2026-12-07）：内置词表扩到 ≥1 万条程序性短语后，
+# 逐条 contains 逐条扫描退化（每条出站文本 × 万次子串搜索）；单遍自动化
+#（LazyLock 构建一次）+ find_overlapping 取最小 pattern 序保持既有
+#「数组序首个命中条目」语义逐字节不变。已在依赖树内（regex 传递依赖）。
+aho-corasick = { workspace = true }
 sha2 = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true }

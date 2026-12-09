@@ -244,7 +244,7 @@ pub async fn run_ac_draft(
 }
 
 // ---------------------------------------------------------------------------
-// P2 规格蒸馏（触点一）：体验型任务的规划入口在拆解前先蒸馏规格草案
+// 规格蒸馏（触点一）：体验型任务的规划入口在拆解前先蒸馏规格草案
 // 挂卡等人确认。闸判定与规格烧录在 web touchpoints（纯函数/store 操作），
 // 本模块只做 LLM 调用与分支落账。
 // ---------------------------------------------------------------------------
@@ -430,7 +430,7 @@ pub fn board_plan_model_swap(
 ///
 /// 设计注记（四入口覆盖面）：fire-and-forget 三入口（WSAPI `issue.plan` /
 /// autopilot `auto_plan` / 项目 `auto_start`）+ 重启恢复 + 触点恢复钩子
-/// （P2 规格确认续跑）走本函数；agent 工具 `board_issue plan` 是同步
+/// （规格确认续跑）走本函数；agent 工具 `board_issue plan` 是同步
 /// await 形态（agent 自盯结果，LLM 调用受 provider 600s 超时 + parse 3 轮
 /// 上限约束），不挂后台监视。
 pub fn spawn_plan_chain(
@@ -690,7 +690,7 @@ pub async fn execute_plan_chain(
             }),
         );
     }
-    // 规格触点分支（P2）：等人臂提前返回（拆解评论不发——发「已开始自动
+    // 规格触点分支：等人臂提前返回（拆解评论不发——发「已开始自动
     // 拆解」就是说谎）；进拆解臂把规格烧进单据后照常走 planner。
     {
         match spec_gate.1 {

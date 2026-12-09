@@ -498,7 +498,7 @@ impl AgentLoop {
         let hint_subagent = self.tools.read().contains_key("spawn");
         let mut spill_applied = false;
         let mut prune_hinted = false;
-        // B30（2026-11-06 三方对比整改）：cap 世代快照读（fresh-read，改键
+        // （2026-11-06 三方对比整改） cap 世代快照读（fresh-read，改键
         // 下轮生效）。0 = 关：prune 闸不裁；spill 层不受影响——那是可恢复
         // 性机制（≥65536 落盘 + locator），不是封顶闸。
         let tool_result_cap = self.current_tool_result_cap();
@@ -567,7 +567,7 @@ impl AgentLoop {
                             tc.name, tool_result_cap
                         );
                         prune_hinted = hint_subagent;
-                        // B30/X1：unhinted cap 裁剪与 const 纯重算**不同构**
+                        // unhinted cap 裁剪与 const 纯重算**不同构**
                         // 时才记投影（缺省 cap=8000 下 >8192 深超限与 legacy
                         // 逐字节同形 → 纯重算照常，ledger 零漂移；灰区
                         // ≤8192 或头尾预算收缩 → 必须记，否则重算 None/异形
@@ -757,9 +757,29 @@ impl AgentLoop {
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_default();
                     if name == "AGENTS.md" || name == "CLAUDE.md" {
+                        // 触碰 anchor（2026-12-07 发现② + 三轮同源化）：链加载
+                        // 与链水合（messages.rs build_messages）同源——带
+                        // knowledge handle 的 redirect 变体，保证「本地副本
+                        // 在场时 args 路径是本地、实际写入与链条目都是镜像」
+                        // 的路径也能在 anchor 判定里对上链条目。
+                        //
+                        // 语义如实注记：指令链 sections 每轮 build_messages
+                        // 都从盘重读，`invalidate_context_digests` 对指令链
+                        // 是结构性 no-op——本调用的现实作用是技能提醒基线
+                        // 重锚（P2-1 digest）+ 事件面 info 日志；不承诺也
+                        // 不依赖「链内容新鲜度由失效驱动」。
+                        let handle = self.knowledge_handle.read().clone();
                         let chain =
-                            crate::workspace_instructions::load_instruction_chain(root, root);
-                        if crate::workspace_instructions::path_is_on_chain(&chain, &touched) {
+                            crate::workspace_instructions::load_instruction_chain_with_redirect(
+                                root,
+                                root,
+                                handle.as_deref(),
+                            );
+                        if crate::workspace_instructions::path_touches_chain(
+                            &chain,
+                            &touched,
+                            handle.as_deref(),
+                        ) {
                             info!(
                                 "[AgentLoop] instruction-chain file touched: {} — context digest invalidated",
                                 touched.display()
@@ -792,6 +812,16 @@ impl AgentLoop {
         turn_guard: &mut crate::turn_guard::TurnGuard,
         context: &RequestContext,
     ) -> Option<AgentEvent> {
+        // 通用授权决策器：漂移信号喂入（per-call 节奏——本函数在批内
+        // 每 tool-call 循环调用一次）。喂 turn 内最坏签名连击数；安全段
+        // dispatch 侧 policy_engine::drift_escalation_gate 按档位阈值消费。
+        // 无 security 装配 = no-op（成本一次 RwLock 读，正常路径零分支）。
+        // compliance 双闸（批 0 编译裁剪）：漂移追踪属 #41 W5 增强包射程
+        //（SecurityPlugin 侧方法挂 compliance cfg）。
+        #[cfg(all(feature = "security", feature = "compliance"))]
+        if let Some(plugin) = self.security.security_plugin.as_deref() {
+            plugin.set_session_drift(&context.session_key, turn_guard.max_failure_streak());
+        }
         if let Some((sig, count)) = turn_guard.escalating_signature() {
             let approved = self
                 .ask_doom_loop_terminal(&sig, count, context)
@@ -1132,6 +1162,45 @@ impl AgentLoop {
             // 与 `Ok("Command timed out …")` 都是失败，不共用会把失败循环记成
             // 成功流。
             let tool_success = !crate::turn_guard::tool_result_indicates_error(&result);
+
+            // message 工具中途回复接线点（2026-12-07 中途回复接线批，拍板
+            // 3/5）：名为 message 的工具执行成功后，面向人的会话执行投递
+            // 三连（Work 时间线段 + jsonl 注记行 + 实时帧）；机器会话
+            // （内部通道 cli/system/subagent + rpc）整个跳过——工具结果
+            // 照常回喂模型，零外部副作用（B 端时间线无观看方、落盘与集群
+            // request_logger 全量转录重复、rpc 帧有 correlation 协议干扰
+            // 面）。工具未注册时（tools.message.enabled 默认关）dispatch
+            // 失败 → tool_success=false → 本点天然不触发。内容用工具原始
+            // 返回（MessageTool::execute 纯提取——不加 RPC 前缀：rpc 通道
+            // 不投帧，落盘/时间线/IM 都要干净文本）。置位 turn 级旗标 +
+            // 暂存内容（空终局收作终局的判定料，judge_final_answer 消费）。
+            if tool_success
+                && tc.name == "message"
+                && !is_internal_channel(&context.channel)
+                && context.channel != "rpc"
+                && !result.trim().is_empty()
+            {
+                st.mid_reply_sent = true;
+                st.mid_reply_contents.push(result.clone());
+                self.work_recorder
+                    .record_mid_reply(&context.session_key, &result);
+                crate::chat_log::append_mid_reply_note(&context.session_key, &result);
+                self.send_note_badge_frame(
+                    &context.channel,
+                    &context.chat_id,
+                    &context.session_key,
+                    "mid_reply",
+                    &result,
+                    Some(true),
+                )
+                .await;
+                info!(
+                    "[AgentLoop] mid-reply delivered via message tool ({} chars), channel '{}', session '{}'",
+                    result.len(),
+                    context.channel,
+                    context.session_key
+                );
+            }
 
             // Emit tool call observer event.
             self.emit_observer_sync(crate::loop_executor::ObserverEvent::ToolCall {

@@ -251,7 +251,7 @@ fn test_module_name() {
 }
 
 // ---------------------------------------------------------------------------
-// M4：fs.tree 目录树（懒展开 / 忽略表 / 500 上限 / 越权拒绝）
+// fs.tree 目录树（懒展开 / 忽略表 / 500 上限 / 越权拒绝）
 // ---------------------------------------------------------------------------
 
 fn tree(ws: &TempDir, path: &str, depth: u64) -> serde_json::Value {
@@ -352,7 +352,7 @@ fn tree_rejects_traversal_and_missing() {
     assert!(err.contains("workspace not found"), "{err}");
 }
 
-/// F7（2026-10-14）回归锁：绝对路径（含 Windows 盘符形态）显式拒绝——
+/// （2026-10-14） 回归锁：绝对路径（含 Windows 盘符形态）显式拒绝——
 /// `PathBuf::join` 遇绝对路径替换整个 root，此前只拒 `..` 时
 /// `fs.tree {path: "C:/Windows"}` 可列举任意目录。盘符形态是 Windows
 /// 语义（Unix 上归一化剥前导 `/` 后无绝对形态存活，闸不可达）。

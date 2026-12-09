@@ -1,4 +1,4 @@
-//! 强度翻译（U1，2026-11-09）：reasoning_effort 配置 → openai 兼容请求体补丁。
+//! 强度翻译（2026-11-09）：reasoning_effort 配置 → openai 兼容请求体补丁。
 //!
 //! 背景：强度配置（off/low/medium/high）在 anthropic/codex lane 已消费，
 //! 但 HttpCompat（openai 兼容，覆盖面最广的默认 lane）此前零消费——配置
