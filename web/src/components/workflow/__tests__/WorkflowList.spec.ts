@@ -124,8 +124,48 @@ describe('WorkflowList 工具栏动作', () => {
     expect(store.activeTab).toBe('canvas')
     expect(store.editingIsNew).toBe(true)
 
+    // BUG-20261209-030：编辑 = loadForEdit 成功后才进画布（数据先行）；
+    // get 挂起中用户已切走 → 落地不拽回；失败 → toast + 编辑缓冲清空
+    // fail-closed（旧形态：同步切画布/无条件切画布，画布残留上一个
+    // 工作流的陈旧编辑基座）。
+    store.setActiveTab('list')
+    let resolveGet!: (v: any) => void
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'get') return new Promise(resolve => { resolveGet = resolve })
+      return defaultImpl(_m, cmd)
+    })
     await w.findAll('button').find(b => b.text() === '编辑')!.trigger('click')
+    await flushPromises()
+    expect(requestMock).toHaveBeenCalledWith('workflow', 'get', { name: 'daily-report' })
+    expect(store.activeTab).toBe('list') // get 挂起中，不进画布
+    resolveGet({ workflow: WF_A })
+    await flushPromises()
     expect(store.activeTab).toBe('canvas')
+
+    // 导航尊重：get 挂起时用户已切到历史 → 落地不拽回画布（数据仍落）
+    store.setActiveTab('list')
+    let resolveGet2!: (v: any) => void
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'get') return new Promise(resolve => { resolveGet2 = resolve })
+      return defaultImpl(_m, cmd)
+    })
+    await w.findAll('button').find(b => b.text() === '编辑')!.trigger('click')
+    await flushPromises()
+    store.setActiveTab('history') // 用户先切走
+    resolveGet2({ workflow: WF_A })
+    await flushPromises()
+    expect(store.activeTab).toBe('history')
+    expect(store.editing?.name).toBe('daily-report')
+
+    // 加载失败 → 不切画布 + 编辑缓冲清空（fail-closed，防陈旧编辑基座写错目标）
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'get') return Promise.reject('ws down')
+      return defaultImpl(_m, cmd)
+    })
+    await w.findAll('button').find(b => b.text() === '编辑')!.trigger('click')
+    await flushPromises()
+    expect(store.activeTab).toBe('history')
+    expect(store.editing).toBeNull()
 
     await w.findAll('button').find(b => b.text() === '历史')!.trigger('click')
     expect(store.activeTab).toBe('history')
