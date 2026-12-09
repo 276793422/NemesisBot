@@ -2210,6 +2210,68 @@ mod w5r2 {
             "冻结保持时队列必须原样保留（未 pop）"
         );
     }
+
+    /// BUG-20261209-037 回归锁：解冻后 pop 中途失败必须**恢复冻结**——
+    /// 旧实现 `pop(..)?` 直接上抛，留下「已解冻 + 队列未回放」搁浅态
+    ///（BUG-20261201-118 同族残余）：下次 resume 走「未冻结」早退分支报
+    /// 「无需补合并」，pending_merges 永久搁浅。修复后 pop 失败恢复冻结，
+    /// 重试 resume 完整重走。旧实现此处 conflict_frozen=false 且报错不含
+    /// 「已恢复冻结」必红。
+    #[test]
+    fn w5_resume_pop_fail_refreezes_and_retry_replays() {
+        let f = fixture("w5b-pop-refreeze");
+        let pid = f.store.get_issue(f.issue_id).unwrap().project_id.unwrap();
+        f.store.set_project_conflict_frozen(pid, true).unwrap();
+        // 补合并收口要推进 InReview，Backlog→InReview 非法跳转会被 store
+        // 拒绝（让位语义）——重试重走臂前置（全矩阵同款）。
+        f.store
+            .transition_issue(f.issue_id, IssueStatus::InProgress, &Actor::agent("node-a"))
+            .unwrap();
+        let dir = f.deps.workspace.join("placed-w5b-pop");
+        std::fs::create_dir_all(&dir).unwrap();
+        f.store
+            .append_pending_merge(
+                pid,
+                nemesis_board::models::PendingMerge {
+                    task_id: "t-w5b-pop".into(),
+                    issue_id: f.issue_id,
+                    placement_dir: dir.display().to_string(),
+                    reason: "conflict_freeze".into(),
+                    parked_at_ms: 0,
+                },
+            )
+            .unwrap();
+        // 注入 pop 失败：BEFORE UPDATE OF pending_merges 触发器 RAISE——
+        // 只命中 pop/append 的队列回写 UPDATE，冻结切换（SET conflict_frozen）
+        // 不受影响（rusqlite dev-dep 直连同一 board.db，F2 注入先例同款）。
+        let conn = rusqlite::Connection::open(f.deps.workspace.join("board.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER bug037_pop_fail BEFORE UPDATE OF pending_merges ON project
+             BEGIN SELECT RAISE(ABORT, 'injected pop failure'); END;",
+        )
+        .unwrap();
+
+        let err = replay_pending_merges(&f.deps, pid).unwrap_err();
+        assert!(err.contains("补合并出队失败"), "{err}");
+        assert!(err.contains("已恢复冻结"), "{err}");
+
+        let project = f.store.get_project(pid).unwrap();
+        assert!(
+            project.conflict_frozen,
+            "pop 失败必须恢复冻结（旧实现留已解冻搁浅态）"
+        );
+        assert_eq!(
+            project.pending_merges.len(),
+            1,
+            "队列必须原样保留（store 契约：pop Err 不弹出）"
+        );
+
+        // 重试 resume 完整重走：摘除触发器后队列正常回放（merged=1）。
+        conn.execute_batch("DROP TRIGGER bug037_pop_fail;").unwrap();
+        let out = replay_pending_merges(&f.deps, pid).unwrap();
+        assert_eq!(out["merged"], serde_json::json!(1), "{out}");
+        assert_eq!(out["refrozen"], serde_json::json!(false), "{out}");
+    }
 }
 
 // ---------------------------------------------------------------------------
