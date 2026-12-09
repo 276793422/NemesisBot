@@ -2,9 +2,23 @@
 import { ref } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useWorkflowStore } from '../../stores/workflow'
+import { useToast } from '../../composables/useToast'
+import type { ExecutionSummary } from '../../types/workflow'
 
 const store = useWorkflowStore()
 const { runs, runsLoading, runsError, selectedRun } = storeToRefs(store)
+const toast = useToast()
+
+// BUG-20261209-030：store 动作改返回 {ok,error}，此处统一 toast 失败原因。
+async function openDetail(run: ExecutionSummary) {
+  const r = await store.fetchRunDetail(run.execution_id)
+  if (!r.ok) toast.error('加载执行详情失败: ' + r.error)
+}
+
+async function onCancelRun(run: ExecutionSummary) {
+  const r = await store.cancelRun(run.execution_id)
+  if (!r.ok) toast.error('取消执行失败: ' + r.error)
+}
 
 const filterWorkflow = ref('')
 const filterState = ref('')
@@ -91,13 +105,13 @@ function formatDate(s: string | null): string {
               <span v-else>—</span>
             </td>
             <td class="col-actions">
-              <button class="btn btn-small" @click="store.fetchRunDetail(run.execution_id)">
+              <button class="btn btn-small" @click="openDetail(run)">
                 详情
               </button>
               <button
                 v-if="run.state === 'Running' || run.state === 'Waiting'"
                 class="btn btn-small"
-                @click="store.cancelRun(run.execution_id)"
+                @click="onCancelRun(run)"
               >
                 取消
               </button>
