@@ -1509,6 +1509,48 @@ fn focus_result_if_buried(
     }
 }
 
+/// 快照回填转 history（BUG-20261209-020）：bus.rs `run_continuation_turn`
+/// store 空臂把快照消息转回 `ConversationTurn`——user 轮按序数补挂
+/// `image_refs_by_user_turn` 每轮引用（user 轮判定与
+/// [`derive_image_refs_by_user_turn`] 同源：role=="user" 且无
+/// tool_call_id）。此前恒空，多轮带图会话经回填沿更早轮图片无声丢失
+/// （四轮盲审修的磁盘恢复同类丢失面在本臂的残留；旧路径以消息字节
+/// 保真，本臂转换后反劣化）。快照引用少于 user 轮数（旧单层快照
+/// refs_by_turn 为空 / 手改损坏）时多出的轮诚实缺省——与
+/// [`rehydrate_images_by_user_turn`] 同纪律；结果点兜底图片仍走
+/// fallback_images（调用方），正常路径同形态。
+pub(crate) fn backfill_turns_from_snapshot(
+    messages: &[LlmMessage],
+    refs_by_turn: &[Vec<String>],
+) -> Vec<crate::types::ConversationTurn> {
+    let mut turn_idx = 0usize;
+    messages
+        .iter()
+        .filter(|m| m.role != "system")
+        .map(|m| {
+            let is_user_turn = m.role == "user" && m.tool_call_id.is_none();
+            let image_refs = if is_user_turn {
+                let refs = refs_by_turn.get(turn_idx).cloned().unwrap_or_default();
+                turn_idx += 1;
+                refs
+            } else {
+                Vec::new()
+            };
+            crate::types::ConversationTurn {
+                role: m.role.clone(),
+                content: m.content.clone(),
+                tool_calls: m.tool_calls.clone().unwrap_or_default(),
+                tool_call_id: m.tool_call_id.clone(),
+                timestamp: chrono::Local::now().to_rfc3339(),
+                reasoning_content: m.reasoning_content.clone(),
+                tool_name: None,
+                tool_result_projection: None,
+                image_refs,
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn apply_real_result_to_history(
     history: &mut Vec<crate::types::ConversationTurn>,
     tool_call_id: &str,

@@ -4373,3 +4373,114 @@ fn bg_spawn_task_id_survives_path_segment_sanitization_unchanged() {
         "id 含 sanitize 会变形的字符（恢复端/快照键一致性破坏）: {id}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261209-020：快照回填（bus.rs store 空臂）user 轮图片引用逐轮补挂
+// ---------------------------------------------------------------------------
+
+fn img_msg(role: &str, content: &str, paths: &[&str]) -> LlmMessage {
+    LlmMessage {
+        role: role.to_string(),
+        content: content.to_string(),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+        images: paths
+            .iter()
+            .map(|p| crate::image_attach::LlmImage {
+                path: p.to_string(),
+                media_type: "image/png".to_string(),
+                data: String::new(),
+            })
+            .collect(),
+    }
+}
+
+/// 两轮带图 user + assistant tool_call：每轮引用按序数补挂到对应 user 轮。
+#[test]
+fn backfill_attaches_per_turn_refs_in_order() {
+    let msgs = vec![
+        make_message("system", "sys"),
+        img_msg("user", "first", &["/a/one.png"]),
+        make_message("assistant", ""),
+        img_msg("user", "second", &["/b/two.png", "/b/two2.png"]),
+        make_message("assistant", ""),
+    ];
+    // 最后一条 assistant 带 tool_call（回填底座尾部形态）。
+    let mut with_call = msgs;
+    with_call[4].tool_calls = Some(vec![ToolCallInfo {
+        id: "tc_x".to_string(),
+        name: "cluster_rpc".to_string(),
+        arguments: "{}".to_string(),
+    }]);
+    let refs_by_turn = vec![
+        vec!["/a/one.png".to_string()],
+        vec!["/b/two.png".to_string(), "/b/two2.png".to_string()],
+    ];
+
+    let turns = backfill_turns_from_snapshot(&with_call, &refs_by_turn);
+    assert_eq!(turns.len(), 4, "system 不入回填历史");
+    assert_eq!(turns[0].role, "user");
+    assert_eq!(turns[0].image_refs, vec!["/a/one.png".to_string()]);
+    assert_eq!(turns[1].role, "assistant");
+    assert!(turns[1].image_refs.is_empty(), "assistant 轮不挂引用");
+    assert_eq!(turns[2].role, "user");
+    assert_eq!(
+        turns[2].image_refs,
+        vec!["/b/two.png".to_string(), "/b/two2.png".to_string()]
+    );
+    assert_eq!(turns[3].role, "assistant");
+    assert_eq!(
+        turns[3].tool_calls.len(),
+        1,
+        "tool_call 形态原样保留（结果注入兜底臂依赖）"
+    );
+}
+
+/// user 轮判定同源：role=="user" 但带 tool_call_id 的消息不占序数
+/// （与 derive_image_refs_by_user_turn 的过滤契约一致）。
+#[test]
+fn backfill_ordinal_skips_tool_call_id_user_messages() {
+    let mut msgs = vec![
+        img_msg("user", "real turn", &["/a/one.png"]),
+        make_message("user", "continuation-shaped user+tool_call_id"),
+        img_msg("user", "later turn", &["/c/three.png"]),
+    ];
+    msgs[1].tool_call_id = Some("tc_prev".to_string());
+    let refs_by_turn = vec![
+        vec!["/a/one.png".to_string()],
+        vec!["/c/three.png".to_string()],
+    ];
+
+    let turns = backfill_turns_from_snapshot(&msgs, &refs_by_turn);
+    assert_eq!(turns[0].image_refs, vec!["/a/one.png".to_string()]);
+    assert!(
+        turns[1].image_refs.is_empty(),
+        "tool_call_id user 轮不占序数、不挂引用"
+    );
+    assert_eq!(turns[2].image_refs, vec!["/c/three.png".to_string()]);
+}
+
+/// 旧单层快照（refs_by_turn 空）：逐轮引用诚实缺省（行为与修复前
+/// 一致），结果点兜底图片由调用方 fallback_images 承担。
+#[test]
+fn backfill_old_single_layer_snapshot_honest_default() {
+    let msgs = vec![
+        img_msg("user", "first", &["/a/one.png"]),
+        img_msg("user", "second", &["/b/two.png"]),
+    ];
+    let turns = backfill_turns_from_snapshot(&msgs, &[]);
+    assert!(turns.iter().all(|t| t.image_refs.is_empty()));
+}
+
+/// 快照引用少于 user 轮数（手改/损坏）：多出的轮诚实缺省不 panic。
+#[test]
+fn backfill_fewer_refs_than_user_turns_honest_default() {
+    let msgs = vec![
+        img_msg("user", "first", &["/a/one.png"]),
+        img_msg("user", "second", &["/b/two.png"]),
+    ];
+    let turns = backfill_turns_from_snapshot(&msgs, &[vec!["/a/one.png".to_string()]]);
+    assert_eq!(turns[0].image_refs, vec!["/a/one.png".to_string()]);
+    assert!(turns[1].image_refs.is_empty());
+}

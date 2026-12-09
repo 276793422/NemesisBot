@@ -895,23 +895,13 @@ impl AgentLoop {
             // 常，恢复边沿自愈进正常形态）。生产主形态 store 物化先行不
             // 进此臂。system 消息不入历史（system 每轮由
             // config/build_messages 自持供给）；快照内存侧带水合图片字节
-            // 的 images 不转（图片引用走 fallback_images 路径引用）。
-            live_history = cont
-                .messages
-                .iter()
-                .filter(|m| m.role != "system")
-                .map(|m| crate::types::ConversationTurn {
-                    role: m.role.clone(),
-                    content: m.content.clone(),
-                    tool_calls: m.tool_calls.clone().unwrap_or_default(),
-                    tool_call_id: m.tool_call_id.clone(),
-                    timestamp: chrono::Local::now().to_rfc3339(),
-                    reasoning_content: m.reasoning_content.clone(),
-                    tool_name: None,
-                    tool_result_projection: None,
-                    image_refs: Vec::new(),
-                })
-                .collect();
+            // 的 images 不转——user 轮图片引用按每轮序数补挂
+            // （BUG-20261209-020，见 backfill_turns_from_snapshot），结果
+            // 点兜底图片走 fallback_images。
+            live_history = crate::loop_continuation::backfill_turns_from_snapshot(
+                &cont.messages,
+                &cont.image_refs_by_user_turn,
+            );
         }
         // 兜底臂图片引用：快照最后一条 user 轮的引用（新形态）；旧单层
         // 形态回退 image_refs 全集。
