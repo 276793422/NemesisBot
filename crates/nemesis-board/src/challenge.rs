@@ -12,17 +12,23 @@
 //! 本模块只做纯判定；IO（评论扫描、工件文本读取、受理后的停车/建单）
 //! 由调用方（nemesisbot board_review / workflow-core dispatch）组装。
 //! 挑战类型受理路径（计划钦定）：`requirement_conflict` → 修订单回路
-//! （批 3 接管；批 2 受理终点 = 记账停车）；`capability_gap` → 默认执行
-//! 轨道升级，不建修订单。
+//! （批 3 接管；批 2 受理终点 = 记账停车）；`env_impossible` → 宿主环境
+//! 情况 A/B 分流（标准有效性闸批 5：AI 臆造自动修订自愈 / 用户原话硬
+//! 冲突停车交人）；`capability_gap` → 默认执行轨道升级，不建修订单。
 
 use sha2::{Digest, Sha256};
 
-/// 挑战类型（schema 值域，两臂受理路径不同——防「自报能力缺口绕过
+/// 挑战类型（schema 值域，三臂受理路径不同——防「自报能力缺口绕过
 /// 修订单直接砍需求」：capability_gap 默认不建修订单）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChallengeType {
     /// 需求级矛盾（约束冻结 × 验收不可达等）→ 修订单回路。
     RequirementConflict,
+    /// 宿主物理/权限/OS 不可补壁垒（标准有效性闸批 5）：须附客观命令
+    /// 输出（哪条命令、什么权限/环境缺失）。受理后走宿主环境分流——
+    /// 对照用户原始需求原文：AI 臆造脏标准自动修订自愈（情况 A），用户
+    /// 原话硬冲突停车交人（情况 B）；绝不落执行轨道空转重派。
+    EnvImpossible,
     /// 执行能力缺口 → 既有执行轨道升级（FAIL 重派/专家阶梯）。
     CapabilityGap,
 }
@@ -31,6 +37,7 @@ impl ChallengeType {
     pub fn as_str(&self) -> &'static str {
         match self {
             ChallengeType::RequirementConflict => "requirement_conflict",
+            ChallengeType::EnvImpossible => "env_impossible",
             ChallengeType::CapabilityGap => "capability_gap",
         }
     }
@@ -38,6 +45,7 @@ impl ChallengeType {
     fn parse(s: &str) -> Option<Self> {
         match s.trim() {
             "requirement_conflict" => Some(ChallengeType::RequirementConflict),
+            "env_impossible" => Some(ChallengeType::EnvImpossible),
             "capability_gap" => Some(ChallengeType::CapabilityGap),
             _ => None,
         }
@@ -145,7 +153,7 @@ fn parse_block_body(body: &[&str]) -> ChallengeIntake {
                 Some(t) => challenge_type = Some(t),
                 None => {
                     malformed = Some(format!(
-                        "type 值域非法：{v:?}（合法值 requirement_conflict | capability_gap）"
+                        "type 值域非法：{v:?}（合法值 requirement_conflict | env_impossible | capability_gap）"
                     ));
                 }
             }
@@ -220,7 +228,7 @@ fn parse_block_body(body: &[&str]) -> ChallengeIntake {
     }
     let Some(challenge_type) = challenge_type else {
         return ChallengeIntake::Malformed(
-            "缺少 type: 行（requirement_conflict | capability_gap）".into(),
+            "缺少 type: 行（requirement_conflict | env_impossible | capability_gap）".into(),
         );
     };
     if constraints.is_empty() {
@@ -311,7 +319,9 @@ pub fn render_challenge_schema() -> String {
     concat!(
         "```\n",
         "<CHALLENGE>\n",
-        "# type 二选一：requirement_conflict（需求级矛盾 → 系统建修订单自动修订重派）\n",
+        "# type 三选一：requirement_conflict（需求级矛盾 → 系统建修订单自动修订重派）\n",
+        "#              或 env_impossible（宿主物理/权限不可补壁垒 → 系统对照用户原话分流：\n",
+        "#                AI 臆造脏标准自动修订自愈；用户原话硬冲突停车交人；须附客观命令输出）\n",
         "#              或 capability_gap（执行能力缺口 → 执行轨升级，不建修订单）\n",
         "type: requirement_conflict\n",
         "constraints:\n",
@@ -774,7 +784,7 @@ pub fn render_amendment_schema() -> String {
     concat!(
         "```\n",
         "<AMENDMENT>\n",
-        "# files：工件修订（每文件一条）；target = 被修订工件（file:<工作区相对路径>）\n",
+        "# files：工件修订（每文件一条）；target = 被修订工件（file:<相对路径>；系统按主 workspace / 项目档案目录 / 执行根 code/ 三根依次定位——含或不含 code/ 前缀均合法）\n",
         "#        staged = 修订工作区内的修订后全文文件（相对路径）\n",
         "files:\n",
         "  - target: file:docs/prd.md\n",

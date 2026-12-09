@@ -31,6 +31,7 @@ pub mod finish;
 pub mod git_repo;
 pub mod handoff;
 pub mod home_manifest;
+pub mod host_env;
 pub mod intent;
 pub mod matcher;
 pub mod models;
@@ -125,6 +126,10 @@ pub use home_manifest::{
     readme_path as home_readme_path, reconcile_dispatch_references, record_dossier_export,
     record_reference, render_readme,
 };
+pub use host_env::{
+    HostEnvFacts, HostEnvScanResult, HostEnvViolation, detect_filler_artifact_tree,
+    detect_undeclared_output_paths, host_env_feasibility_scan, render_host_env_facts,
+};
 pub use intent::{
     ManualResumeIntentCheck, check_manual_resume_intent, intent_fingerprint,
     intent_fingerprint_in_store, intent_fingerprint_of_issue, latest_dispatch_target,
@@ -146,10 +151,10 @@ pub use node_perf::{
     predicted_durations, reorder_by_predicted_duration,
 };
 pub use planner::{
-    MAX_SUBISSUES, PLANNER_SYSTEM_PROMPT, PlanParseError, PlannedSubIssue,
-    build_planner_user_prompt, build_retry_prompt, feasibility_cross_scan,
-    feasibility_hint_comment, parse_plan, parse_plan_lenient, parse_touch_paths,
-    planner_system_prompt,
+    MAX_SUBISSUES, PLANNER_SYSTEM_PROMPT, PlanParseError, PlannedPlan, PlannedSubIssue,
+    ScopeExpansion, build_planner_user_prompt, build_retry_prompt, feasibility_cross_scan,
+    feasibility_hint_comment, parse_plan, parse_plan_lenient, parse_plan_with_scope,
+    parse_touch_paths, planner_system_prompt,
 };
 pub use relay_round::{
     CHALLENGE_NUDGE_LEGACY_MIGRATED, RELAY_ROUND_LEGACY_MIGRATED, migrate_legacy_nudges,
@@ -164,11 +169,12 @@ pub use review::{
     render_gap_with_ledger, selfcheck_request_text, strip_directive_lines,
 };
 pub use rework::{
-    ParsedTestVerdict, REVIEW_DIRECTIVE, ReworkAssessment, ReworkIntake, TestVerdict,
-    TestVerdictIntake, is_review_ticket, parse_review_target, parse_rework_assessment,
-    parse_test_verdict, render_rework_assessment_contract, render_rework_evidence_section,
-    render_test_verdict_contract, scan_issue_test_verdict, scan_project_test_verdicts,
-    test_verdict_downgrade_reason,
+    ParsedTestVerdict, REVIEW_DIRECTIVE, ReworkAssessment, ReworkIntake,
+    TEST_VERDICT_DEV_FIX_MAX_ROUNDS_PER_PROBLEM, TestVerdict, TestVerdictDisposition,
+    TestVerdictIntake, classify_test_verdict_outcome, is_review_ticket, parse_review_target,
+    parse_rework_assessment, parse_test_verdict, render_rework_assessment_contract,
+    render_rework_evidence_section, render_test_verdict_contract, scan_issue_test_verdict,
+    scan_project_test_verdicts, test_verdict_downgrade_reason,
 };
 pub use service::BoardService;
 pub use state_machine::{can_transition, validate_transition};
@@ -181,7 +187,7 @@ pub use team_memory::{
 };
 pub use touchpoint::{
     TouchpointAuditEvent, append_audit_event, can_transition as can_transition_touchpoint,
-    default_action_for,
+    default_action_for, default_action_for_payload,
 };
 pub use transient_retry::{
     DirectorRounds, design_flaw_reject_bump, design_flaw_reject_count, design_flaw_reject_key_for,

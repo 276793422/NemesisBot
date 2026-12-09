@@ -447,6 +447,10 @@ pub struct BoardAttendanceConfig {
     pub spec_timeout_secs: u64,
     /// 原型评审触点等待窗（默认 14400 = 4 小时；0 = 不超时）。
     pub prototype_timeout_secs: u64,
+    /// 标准确认触点等待窗（默认 43200 = 12 小时；0 = 不超时）：宿主环境
+    /// 不可达的用户原话标准 / AI 超范围扩展的人工裁决窗——标准涉及改需求
+    /// （接受缺口/砍掉扩展），给用户充分消化的时间，与规格窗同档。
+    pub criteria_timeout_secs: u64,
     /// 否决轮数上限（默认 2）：同单触点 `vetoed_local`/`vetoed_spec` 累计
     /// 达到上限 → 复验回卡后直接 parked_sync 熔断转人工（0 = 不限，不
     /// 建议——无限返工违背公理③）。计数存储在触点行 `veto_rounds` 列；
@@ -472,6 +476,7 @@ impl Default for BoardAttendanceConfig {
             mode: "unattended".into(),
             spec_timeout_secs: 43_200,
             prototype_timeout_secs: 14_400,
+            criteria_timeout_secs: 43_200,
             veto_max_rounds: 2,
             blocking_cap_secs: 259_200,
             unattended_auto_approve: true,
@@ -489,10 +494,12 @@ impl BoardAttendanceConfig {
     }
 
     /// 按 kind 取等待窗秒数（kind = `touchpoint.kind.as_str()` 的
-    /// `"spec"`/`"prototype"`；未知值回落 spec 窗——调用方类型层已保证值域）。
+    /// `"spec"`/`"prototype"`/`"criteria"`；未知值回落 spec 窗——
+    /// 调用方类型层已保证值域）。
     pub fn timeout_secs_for(&self, kind: &str) -> u64 {
         match kind {
             "prototype" => self.prototype_timeout_secs,
+            "criteria" => self.criteria_timeout_secs,
             _ => self.spec_timeout_secs,
         }
     }
@@ -1012,6 +1019,14 @@ pub struct BoardPlanConfig {
     /// 封顶 300s。退避期间 estop 触发即中断（写中断中断注记，重启恢复
     /// 链接手）。
     pub retry_backoff_secs: u64,
+    /// 超宿主环境验收标准开关（默认 false）。false = 拆解/PRD 定稿硬对账
+    /// 拦截「用户未明确提出且本机不可执行」的硬实测标准（如非管理员主机
+    /// 防火墙真断网重跑、异构 OS 实机验证），强制改写为本机等价可验证
+    /// 方案；true = 放行（仍要求显式标注环境缺口）。用户原话明确提出且
+    /// 本机做不到的标准不因本开关拦截——单独标注环境缺口交标准确认闸。
+    /// 消费点：`host_env_feasibility_scan` / `render_host_env_facts`
+    /// （nemesis-board `host_env` 模块单一真相源）。
+    pub allow_out_of_env_criteria: bool,
 }
 
 impl Default for BoardPlanConfig {
@@ -1025,6 +1040,7 @@ impl Default for BoardPlanConfig {
             restart_recover: true,
             retry_on_error: true,
             retry_backoff_secs: 30,
+            allow_out_of_env_criteria: false,
         }
     }
 }

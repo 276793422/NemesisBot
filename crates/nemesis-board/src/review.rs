@@ -169,6 +169,13 @@ pub struct ReviewOutput {
     /// （aggregate_verdicts）会置 true；单路输出与锚点短路合成恒 false。
     #[serde(default)]
     pub split_vote: bool,
+    /// 越权扩展发现（标准有效性闸批 2）：product-accuracy 分镜评审时
+    /// 上报的**超出用户原话范围的重型功能扩展**（与 planner 的
+    /// [`crate::planner::ScopeExpansion`] 同形）。缺字段 = 旧输出格式，
+    /// 宽容降级空数组（旧模型输出照常解析）；消费面 = 无 PRD 项目的
+    /// 确认闸情况 2 判定数据源（批 3 接线）。
+    #[serde(default)]
+    pub scope_expansions: Vec<crate::planner::ScopeExpansion>,
 }
 
 /// 从评审输出提取意图锚过粗问询文本（挑战回路批 6 AC-5 挂起点）。

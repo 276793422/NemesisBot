@@ -2093,6 +2093,7 @@ fn seed_plan(plan_id: &str, issue_id: i64, subs: Vec<nemesis_board::PlannedSubIs
             issue_id,
             subs,
             downgrades: Vec::new(),
+            scope_expansions: Vec::new(),
             created_at: Instant::now(),
         },
     );
@@ -3331,6 +3332,35 @@ async fn test_board_config_get_set_roundtrip() {
     let raw: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
     assert_eq!(raw["board"]["plan"]["auto_confirm"], true);
+
+    // plan.allow_out_of_env_criteria（标准有效性闸批 1）：缺省 false（拦），
+    // set true 落盘，回读 get 投影 plan 子对象。
+    let out = dispatch(&ctx, "config.get", serde_json::json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["plan"]["allow_out_of_env_criteria"], false);
+    let out = dispatch(
+        &ctx,
+        "config.set",
+        serde_json::json!({ "key": "plan.allow_out_of_env_criteria", "value": true }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["updated"], true);
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(raw["board"]["plan"]["allow_out_of_env_criteria"], true);
+    // 类型错拒绝。
+    let err = dispatch(
+        &ctx,
+        "config.set",
+        serde_json::json!({ "key": "plan.allow_out_of_env_criteria", "value": "yes" }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("布尔"), "{err}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4676,6 +4706,56 @@ async fn test_project_completion_eligible_matrix() {
     assert!(
         project_completion_eligible(&store, tv_review),
         "评审单（[REVIEW] 声明）FAIL 不挡收口（BUG 2026-12-08 回归锁）"
+    );
+
+    // 标准有效性闸批 5：真测试单 BLOCKED 挡收口（受阻≠通过——未真实验
+    // 证的项目不得假 completed；收口闸与 FAIL 同口径）。
+    let tv_blocked = store
+        .create_project(
+            "受阻项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap()
+        .id;
+    let blocked_ticket = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "黑盒验收受阻".to_string(),
+            creator: creator4.clone(),
+            project_id: Some(tv_blocked),
+            required_profession: Some("test-blackbox".to_string()),
+            ..nemesis_board::NewIssue::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(
+            blocked_ticket.id,
+            nemesis_board::models::IssueStatus::InProgress,
+            &creator4,
+        )
+        .unwrap();
+    store
+        .transition_issue(blocked_ticket.id, done_status, &creator4)
+        .unwrap();
+    let blocked_verdict =
+        "<TEST_VERDICT>BLOCKED</TEST_VERDICT>\n<TEST_BLOCKED_AC>AC-19</TEST_BLOCKED_AC>";
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: blocked_ticket.id,
+            author: nemesis_board::Actor::agent("self"),
+            content: blocked_verdict.into(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Comment,
+        })
+        .unwrap();
+    assert!(
+        !project_completion_eligible(&store, tv_blocked),
+        "真测试单 BLOCKED 挡收口（受阻≠通过，批 5 三值化收口闸）"
     );
 
     // completed 项目 → false（已收口不重触发）。
@@ -8501,6 +8581,9 @@ async fn agt_board_config_get_set_all_keys_and_rejections() {
         ("review.selfcheck", serde_json::json!(true)),
         ("review.auto_close_project", serde_json::json!(true)),
         ("plan.auto_confirm", serde_json::json!(true)),
+        // 超宿主环境验收标准开关 round-trip（默认 false=拦）。
+        ("plan.allow_out_of_env_criteria", serde_json::json!(true)),
+        ("plan.allow_out_of_env_criteria", serde_json::json!(false)),
         ("plan.model", serde_json::json!("big-model")),
         ("plan.model", serde_json::json!(null)),
         ("max_redispatch", serde_json::json!(7)),
@@ -12127,6 +12210,7 @@ async fn plan_query_list_and_get_full_fields() {
             issue_id: issue.id,
             subs: subs.clone(),
             downgrades: vec![(1, "dev:cpp:坏的".to_string())],
+            scope_expansions: Vec::new(),
             created_at: Instant::now(),
         },
     );
@@ -12251,6 +12335,7 @@ async fn plan_query_missing_and_expired_states() {
             issue_id: issue.id,
             subs: vec![sub("过期子单", vec![])],
             downgrades: Vec::new(),
+            scope_expansions: Vec::new(),
             created_at: stale,
         },
     );

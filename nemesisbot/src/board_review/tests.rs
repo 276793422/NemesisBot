@@ -2293,6 +2293,7 @@ fn f3_output(verdict: nemesis_board::ReviewVerdict, gap: &str) -> nemesis_board:
         intent_anchor_coarse: None,
         anchor_question: None,
         split_vote: false,
+        scope_expansions: Vec::new(),
     }
 }
 
@@ -2541,6 +2542,7 @@ fn pv(verdict: ReviewVerdict) -> nemesis_board::ReviewOutput {
         intent_anchor_coarse: None,
         anchor_question: None,
         split_vote: false,
+        scope_expansions: Vec::new(),
     }
 }
 
@@ -3600,6 +3602,7 @@ fn reasons_skipped_when_gap_carries_details() {
         intent_anchor_coarse: None,
         anchor_question: None,
         split_vote: false,
+        scope_expansions: Vec::new(),
     };
     let mut c1 = String::from("head");
     super::append_reasons_unless_gapped(&mut c1, &mk("客观锚点检查失败（明细在场）"));
@@ -15689,6 +15692,7 @@ fn test_review_output(
         intent_anchor_coarse: None,
         anchor_question: None,
         split_vote: false,
+        scope_expansions: Vec::new(),
     }
 }
 
@@ -16463,4 +16467,489 @@ fn v32_v33_comment_marker_protocol_not_machine_consumed() {
         "批4-4/4-5 评论 marker 纪律破口（机器事实一律读表，评论只留人读镜像）：\n{}",
         offenders.join("\n")
     );
+}
+
+// ---------------------------------------------------------------------------
+// 标准有效性闸批 6：分流全漏斗回归锁
+//（批 4 黑盒 FAIL 回流修码 + 批 5 宿主环境不可达自动裁决）
+// ---------------------------------------------------------------------------
+
+/// 黑盒测试单进评审态（批 6 夹具）：required_profession=test-blackbox +
+/// in_review 两跳 + 一条已完结派发（node-b）+ 交付回报。AC 刻意留空
+///（走 LLM 评审路径；锚点短路族另有专测）；派发先行、交付后行（秒级
+/// 时间戳窗口纪律，见 add_worker_delivery）。
+fn blackbox_ticket_in_review(
+    store: &nemesis_board::BoardStore,
+    title: &str,
+    parent_issue_id: Option<i64>,
+    delivery: &str,
+) -> nemesis_board::Issue {
+    use nemesis_board::{Actor, IssueStatus, NewIssue};
+    let reviewer = Actor::agent("node-a");
+    let issue = store
+        .create_issue(NewIssue {
+            title: title.to_string(),
+            priority: 2,
+            creator: reviewer.clone(),
+            parent_issue_id,
+            required_profession: Some("test-blackbox".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(issue.id, IssueStatus::InProgress, &reviewer)
+        .unwrap();
+    store
+        .transition_issue(issue.id, IssueStatus::InReview, &reviewer)
+        .unwrap();
+    seed_dispatch(store, "被测实现", issue.id, "node-b");
+    add_worker_delivery(store, issue.id, delivery);
+    store.get_issue(issue.id).unwrap()
+}
+
+/// 决策词全量查询（批 6 助手）：auto_decide 审计行的 decision 字段是否
+/// 出现过 `word`（decided_word 只取最后一条——负断言必须扫全量）。
+fn has_decision(store: &nemesis_board::BoardStore, issue_id: i64, word: &str) -> bool {
+    store
+        .list_activity(issue_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.action == "auto_decide")
+        .filter_map(|a| {
+            a.details
+                .as_deref()
+                .and_then(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+        })
+        .any(|v| v.get("decision").and_then(|x| x.as_str()) == Some(word))
+}
+
+/// 锁 1（批 4 全漏斗）：黑盒单评审判 PASS + 结论 FAIL（AC-19）→ 不翻
+/// FAIL 不甩人，首轮自动派生 dev 实现修复子单（解除禁改码约束、未通过
+/// 项随单下发），测试单挂起 Blocked；修订单落定（Done）后
+/// resume_source_after_remediation 唤醒源单重新派发（回重测闭环）。
+#[tokio::test]
+async fn test_verdict_fail_routes_blackbox_to_dev_fix_order_full_funnel() {
+    use nemesis_board::{IssueStatus, REMEDIATION_IMPL_ORIGIN_TYPE};
+    let (deps, _ws) = review_deps("std-gate-devfix");
+    let issue = blackbox_ticket_in_review(
+        &deps.store,
+        "黑盒回归测试单",
+        None,
+        "<TEST_VERDICT>FAIL</TEST_VERDICT>\n<TEST_FAILED_AC>AC-19</TEST_FAILED_AC>\n实测：19 加 23 得 41，验收场景 AC-19 未通过。",
+    );
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: None,
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("PASS", "全部用例执行完毕"),
+        }),
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("黑盒 FAIL 回流必须闭环");
+    assert!(reviewed);
+
+    // 修复子单在场：实现修复 origin + dev 职能 + 未通过项随单下发。
+    let children = deps.store.list_children(issue.id).unwrap();
+    let order = children
+        .iter()
+        .find(|c| c.title.starts_with("实现修复："))
+        .expect("首轮必须自动派生实现修复子单");
+    assert_eq!(
+        order.origin.as_ref().map(|o| o.origin_type.as_str()),
+        Some(REMEDIATION_IMPL_ORIGIN_TYPE),
+        "子单必须是实现修复补救单"
+    );
+    assert_eq!(
+        order.required_profession.as_deref(),
+        Some("dev"),
+        "修复子单职能必须是 dev（解除禁改码约束）"
+    );
+    assert!(
+        order.description.contains("AC-19"),
+        "未通过项必须随单下发: {}",
+        order.description
+    );
+    // 测试单不翻 FAIL：挂起 Blocked 等修码回流（评审 PASS 原样保留）。
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::Blocked,
+        "测试单必须挂起 Blocked（不翻 FAIL 原地重派测试员）"
+    );
+    assert_eq!(
+        decided_word(&deps.store, issue.id).as_deref(),
+        Some("test_verdict_dev_fix")
+    );
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    let details = audit
+        .iter()
+        .filter(|a| a.action == "auto_decide")
+        .find(|a| a.details.as_deref().unwrap_or("").contains("devfix:AC-19"))
+        .map(|a| a.details.as_deref().unwrap_or("").to_string())
+        .expect("必须有回流决策审计行");
+    assert!(
+        details.contains("problem_key"),
+        "问题键形态必须留痕: {details}"
+    );
+    // 账本留痕：同一问题第 1 轮回流计数（保险丝计数真相源）。
+    let ledger = super::remediation::RemediationLedger::load(&deps.workspace);
+    assert_eq!(
+        ledger.tried_actions_for(issue.id, "devfix:AC-19").len(),
+        1,
+        "回流必须记账"
+    );
+
+    // 修复子单落定（Done）→ 唤醒链：源单不再 Blocked 并重新派发。
+    deps.store
+        .transition_issue(
+            order.id,
+            IssueStatus::Done,
+            &nemesis_board::Actor::system("board-review"),
+        )
+        .unwrap();
+    let order_fresh = deps.store.get_issue(order.id).unwrap();
+    super::remediation::resume_source_after_remediation(&deps, &order_fresh, "node-a")
+        .expect("唤醒链必须闭环");
+    let source = deps.store.get_issue(issue.id).unwrap();
+    assert_ne!(
+        source.status,
+        IssueStatus::Blocked,
+        "修订单落定后源单必须自动唤醒（不再 Blocked）"
+    );
+    // 唤醒审计行：remediate_resumed 带 order 编号（派发臂夹具里无真节点
+    // 可能落 sweep 接力臂，行审计的 dispatched 标记两态皆合法——硬承诺
+    // 是「解除挂起 + 决策行在账」）。
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    let resumed = audit
+        .iter()
+        .filter(|a| a.action == "auto_decide")
+        .find(|a| {
+            a.details
+                .as_deref()
+                .unwrap_or("")
+                .contains("remediate_resumed")
+        })
+        .expect("必须留唤醒决策审计行");
+    let resumed_details = resumed.details.as_deref().unwrap_or("");
+    assert!(
+        resumed_details.contains(&order.number),
+        "唤醒审计必须带修订单号: {resumed_details}"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 锁 2（批 4 保险丝）：同一问题（未通过 AC 集合）已 3 轮修码不收敛 →
+/// 不再派生修复子单，停车交人（决策词 escalate_human + 保险丝评论）。
+#[tokio::test]
+async fn test_verdict_dev_fix_parks_after_three_rounds_same_problem() {
+    use nemesis_board::IssueStatus;
+    let (deps, _ws) = review_deps("std-gate-devfix-cap");
+    let issue = blackbox_ticket_in_review(
+        &deps.store,
+        "黑盒回归测试单（保险丝）",
+        None,
+        "<TEST_VERDICT>FAIL</TEST_VERDICT>\n<TEST_FAILED_AC>AC-19</TEST_FAILED_AC>\n实测仍未通过。",
+    );
+    // 预置账本：同问题已 3 轮回流（达 TEST_VERDICT_DEV_FIX_MAX_ROUNDS_PER_PROBLEM）。
+    let mut ledger = super::remediation::RemediationLedger::load(&deps.workspace);
+    for round in 1..=3 {
+        ledger.record(
+            issue.id,
+            super::remediation::RemediationAction::SpawnImplementation,
+            "devfix:AC-19",
+            round,
+            Some("NB-90".to_string()),
+        );
+    }
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: None,
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("PASS", "全部用例执行完毕"),
+        }),
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("保险丝路径必须闭环");
+    assert!(reviewed);
+
+    assert!(
+        deps.store
+            .list_children(issue.id)
+            .unwrap()
+            .iter()
+            .all(|c| !c.title.starts_with("实现修复：")),
+        "达上限后不得再派生修复子单"
+    );
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::InReview,
+        "保险丝停车保持 in_review 等人工"
+    );
+    assert_eq!(
+        decided_word(&deps.store, issue.id).as_deref(),
+        Some("escalate_human")
+    );
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    let details = audit
+        .iter()
+        .filter(|a| a.action == "auto_decide")
+        .find(|a| {
+            a.details
+                .as_deref()
+                .unwrap_or("")
+                .contains("test_verdict_dev_fix_rounds_exhausted")
+        })
+        .map(|a| a.details.as_deref().unwrap_or("").to_string())
+        .expect("必须有保险丝审计行");
+    assert!(
+        details.contains("devfix:AC-19"),
+        "停车现场必须带问题键: {details}"
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    let fuse = comments
+        .iter()
+        .find(|c| c.content.contains("⛔ 测试结论修码回流保险丝"))
+        .expect("必须落保险丝评论");
+    assert!(
+        fuse.content.contains("已 3 轮修码不收敛"),
+        "评论必须带同问题轮次: {}",
+        fuse.content
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 锁 3（批 5 情况 B）：BLOCKED 受阻 + 用户原话明确要求该环境条件
+///（父单描述含「防火墙」，受阻证据命中同一物理词）→ 停车交人，绝不
+/// 自动修订标准（用户需求主权），也不发最后通牒。
+#[tokio::test]
+async fn env_blocked_with_user_origin_parks_without_auto_amendment() {
+    use nemesis_board::{Actor, IssueStatus, NewIssue};
+    let (deps, _ws) = review_deps("std-gate-env-user-origin");
+    let parent = deps
+        .store
+        .create_issue(NewIssue {
+            title: "出网拦截验证".to_string(),
+            description: "产品需在启用防火墙的主机上验证出网拦截行为".to_string(),
+            priority: 2,
+            creator: Actor::agent("node-a"),
+            ..Default::default()
+        })
+        .unwrap();
+    let issue = blackbox_ticket_in_review(
+        &deps.store,
+        "黑盒环境验证单",
+        Some(parent.id),
+        "<TEST_VERDICT>BLOCKED</TEST_VERDICT>\n<TEST_BLOCKED_AC>AC-19</TEST_BLOCKED_AC>\n受阻：防火墙规则无法添加（netsh 被组策略拒绝）",
+    );
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: None,
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("PASS", "可执行项全部通过，仅环境受阻项除外"),
+        }),
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("情况 B 停车必须闭环");
+    assert!(reviewed);
+
+    assert_eq!(
+        decided_word(&deps.store, issue.id).as_deref(),
+        Some("env_blocked_user_origin_park"),
+        "用户原话要求的环境硬冲突必须停车交人"
+    );
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    let details = audit
+        .iter()
+        .filter(|a| a.action == "auto_decide")
+        .find(|a| {
+            a.details
+                .as_deref()
+                .unwrap_or("")
+                .contains("env_blocked_user_origin_park")
+        })
+        .map(|a| a.details.as_deref().unwrap_or("").to_string())
+        .expect("必须有情况 B 审计行");
+    assert!(
+        details.contains("\"user_origin\""),
+        "归因必须=用户原话: {details}"
+    );
+    assert!(
+        details.contains("env_physical"),
+        "缺口分类必须=env_physical: {details}"
+    );
+    assert!(
+        details.contains("physical_limit"),
+        "冻结原因必须=physical_limit: {details}"
+    );
+    assert!(details.contains("防火墙"), "命中物理词必须留痕: {details}");
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    let park = comments
+        .iter()
+        .find(|c| c.content.contains("🛑 宿主环境物理限制停车"))
+        .expect("必须落停车评论");
+    assert!(
+        park.content.contains("用户原始需求明确要求了该环境条件"),
+        "评论必须注记用户原话主权（bot 无权删改用户原话）: {}",
+        park.content
+    );
+    // 用户需求主权：不自动修订（无修订链、无修订评论），不发最后通牒。
+    let chains = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
+    assert!(
+        chains.chains_for(issue.id).is_empty(),
+        "用户原话命中时绝不自动建修订链"
+    );
+    assert!(
+        !comments
+            .iter()
+            .any(|c| c.content.contains("宿主环境受阻自动修订")),
+        "情况 B 不得出现自动修订评论"
+    );
+    assert!(
+        !has_decision(&deps.store, issue.id, nemesis_board::CHALLENGE_LASTCALL),
+        "停车路径不发最后通牒"
+    );
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::InReview,
+        "停车保持 in_review 等人工裁决"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 锁 4（批 5 情况 A）：BLOCKED 受阻 + 用户原话未提该环境条件 → 判定
+/// AI 臆造脏标准，自动建修订单自愈（不停车打扰用户），源单挂 Blocked
+/// 等修订生效后自动重跑。
+#[tokio::test]
+async fn env_blocked_without_user_origin_auto_amends() {
+    use nemesis_board::{Actor, IssueStatus, NewIssue};
+    let (deps, _ws) = review_deps("std-gate-env-auto-amend");
+    let parent = deps
+        .store
+        .create_issue(NewIssue {
+            title: "本地整数计算".to_string(),
+            description: "纯本地计算，无外部依赖与外设要求".to_string(),
+            priority: 2,
+            creator: Actor::agent("node-a"),
+            ..Default::default()
+        })
+        .unwrap();
+    let issue = blackbox_ticket_in_review(
+        &deps.store,
+        "黑盒环境验证单",
+        Some(parent.id),
+        "<TEST_VERDICT>BLOCKED</TEST_VERDICT>\n<TEST_BLOCKED_AC>AC-19</TEST_BLOCKED_AC>\n受阻：防火墙规则无法添加（netsh 被组策略拒绝）",
+    );
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: None,
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("PASS", "可执行项全部通过，仅环境受阻项除外"),
+        }),
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("情况 A 自动修订必须闭环");
+    assert!(reviewed);
+
+    assert_eq!(
+        decided_word(&deps.store, issue.id).as_deref(),
+        Some("env_blocked_auto_amendment"),
+        "非用户原话的环境硬冲突必须自动修订自愈（不停车）"
+    );
+    let chains = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
+    assert_eq!(
+        chains.chains_for(issue.id).len(),
+        1,
+        "情况 A 必须自动开修订链"
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    let note = comments
+        .iter()
+        .find(|c| c.content.contains("宿主环境受阻自动修订（情况 A）"))
+        .expect("必须落自动修订评论");
+    assert!(
+        note.content.contains("用户原始需求未要求该环境条件"),
+        "评论必须注记确定性词项对比未命中: {}",
+        note.content
+    );
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::Blocked,
+        "源单挂起 Blocked 等修订生效后自动重跑"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// 锁 5（批 5 × 最后通牒闸）：worker 循环声明携带不可补宿主环境实证
+///（REDISPATCH_LOOP 声明 + 物理词表命中）→ 跳过最后通牒（换人/换法补
+/// 不出物理墙），直接进宿主环境终局分流（情况 A 自动修订）。锚点失败
+/// 短路提供确定性 FAIL，全程无 LLM。
+#[tokio::test]
+async fn lastcall_skipped_when_loop_marker_carries_host_env_evidence() {
+    use nemesis_board::IssueStatus;
+    let (deps, _ws) = review_deps("std-gate-lastcall-skip");
+    write_board_config(&deps.home, r#"{"challenge":{"enabled":true}}"#);
+    let issue = issue_in_review(
+        &deps.store,
+        "端到端交付链",
+        "[CHECK] re:验收完成标志XYZ",
+        "## 结论\n交付完成",
+    );
+    seed_dispatch(&deps.store, "被测实现", issue.id, "node-b");
+    // worker 交付含行首循环标记 + 物理词（REDISPATCH_LOOP 前缀在
+    // detect 层剥除、分流层重拼——物理词表消费的是重拼后的全文）。
+    add_worker_delivery(
+        &deps.store,
+        issue.id,
+        "## 结论\n已尝试多轮仍失败\nREDISPATCH_LOOP: 防火墙规则无法添加（netsh 被组策略拒绝）\n已尝试方案：\n- 方案A：手动放行 失败",
+    );
+
+    let reviewed = review_issue(&deps, issue.id, ReviewCtx::first_stage())
+        .await
+        .expect("通牒跳过路径必须闭环");
+    assert!(reviewed);
+
+    // 不发最后通牒：无通牒决策审计行、无通牒评论。
+    assert!(
+        !has_decision(&deps.store, issue.id, nemesis_board::CHALLENGE_LASTCALL),
+        "声明携带宿主环境实证时不得再发最后通牒强逼一轮"
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        !comments
+            .iter()
+            .any(|c| c.content.contains(nemesis_board::CHALLENGE_LASTCALL_MARKER)),
+        "不得出现最后通牒评论"
+    );
+    // 直接进宿主环境分流（情况 A 自动修订）：修订链开、源单挂起。
+    assert_eq!(
+        decided_word(&deps.store, issue.id).as_deref(),
+        Some("env_blocked_auto_amendment")
+    );
+    let chains = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
+    assert_eq!(
+        chains.chains_for(issue.id).len(),
+        1,
+        "必须自动开修订链（自愈而非停车）"
+    );
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::Blocked,
+        "源单挂起 Blocked 等修订生效"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
 }

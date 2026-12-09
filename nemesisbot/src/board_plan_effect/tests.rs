@@ -473,7 +473,7 @@ async fn agt_run_planner_discussion_wait_hint_injected() {
         Box::new(AgtPromptCaptureProvider(seen.clone())),
         AgentConfig::default(),
     ));
-    run_planner(&al, &parent, Vec::new(), None, Some(600), None, None)
+    run_planner(&al, &parent, Vec::new(), None, Some(600), None, None, None)
         .await
         .unwrap();
     let first = seen.lock().unwrap()[0].clone();
@@ -505,6 +505,7 @@ async fn agt_run_planner_discussion_wait_hint_injected() {
         Some(600),
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -519,7 +520,7 @@ async fn agt_run_planner_discussion_wait_hint_injected() {
     );
 
     // None = 不渲染（无该段——传导面关断时不污染既有 prompt 字节）。
-    run_planner(&al, &parent, Vec::new(), None, None, None, None)
+    run_planner(&al, &parent, Vec::new(), None, None, None, None, None)
         .await
         .unwrap();
     let second = seen.lock().unwrap()[2].clone();
@@ -545,7 +546,7 @@ async fn agt_run_planner_surrender_llm_fail_and_success() {
         Box::new(AgtBadPlannerProvider),
         AgentConfig::default(),
     ));
-    let err = run_planner(&al, &parent, Vec::new(), None, None, None, None)
+    let err = run_planner(&al, &parent, Vec::new(), None, None, None, None, None)
         .await
         .unwrap_err();
     assert!(err.contains("连续 3 轮无法解析"), "{err}");
@@ -555,7 +556,7 @@ async fn agt_run_planner_surrender_llm_fail_and_success() {
         Box::new(AgtDownProvider),
         AgentConfig::default(),
     ));
-    let err2 = run_planner(&al_down, &parent, Vec::new(), None, None, None, None)
+    let err2 = run_planner(&al_down, &parent, Vec::new(), None, None, None, None, None)
         .await
         .unwrap_err();
     assert!(err2.contains("planner LLM 调用失败"), "{err2}");
@@ -565,10 +566,11 @@ async fn agt_run_planner_surrender_llm_fail_and_success() {
         Box::new(AgtGoodPlannerProvider),
         AgentConfig::default(),
     ));
-    let (subs, downgrades) = run_planner(
+    let (subs, downgrades, expansions) = run_planner(
         &al_ok,
         &parent,
         vec!["过往经验: 先补测试".into()],
+        None,
         None,
         None,
         None,
@@ -579,6 +581,10 @@ async fn agt_run_planner_surrender_llm_fail_and_success() {
     assert_eq!(subs.len(), 2);
     assert_eq!(subs[1].depends_on, vec![0]);
     assert!(downgrades.is_empty(), "严格可过的计划零降级");
+    assert!(
+        expansions.is_empty(),
+        "裸数组兜底形态无 scope_expansions 申报"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -606,6 +612,7 @@ async fn w5_run_planner_retry_appends_cluster_profile() {
         &parent,
         Vec::new(),
         Some("- PyWorker [role=worker tags=python]".to_string()),
+        None,
         None,
         None,
         None,
@@ -2631,5 +2638,331 @@ async fn recover_scan_accepts_retry_face_comment_prefix() {
     // 恢复链发车（夹具首评论是 🔄 面——恢复链的 🧩 是第一条「已开始」）。
     wait_for_comment(&store, hit.id, "已开始自动拆解", 1).await;
     RUNNING_PLANS.lock().retain(|_, r| r.issue_id != hit.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 标准确认触点（标准有效性闸批 3，无 PRD 流程）：拆解闸挂卡 + 续跑臂
+// ---------------------------------------------------------------------------
+// 触点漏斗层（respond 五动作/超时收口/workbench 投影）在 nemesis-web
+// touchpoint_tests 钉死；这里测 bot 侧效果语义：execute_plan_chain 的
+// 标准确认闸挂卡持有 + criteria_plan_resume 三臂。
+
+/// 恒输出含宿主环境判据的计划：安卓实机验证（外族 OS 词 × 实测强制词
+/// 共现——android 族与 windows/linux/macos 宿主都异族，跨平台确定性）。
+const AGT_PLAN_ENV_JSON: &str = r#"[{"title":"安卓启动耗时子单","description":"在安卓实机上验证冷启动耗时","acceptance_criteria":"安卓实机冷启动 ≤ 2s 实测通过"}]"#;
+
+struct AgtEnvPlannerProvider;
+
+#[async_trait::async_trait]
+impl LlmProvider for AgtEnvPlannerProvider {
+    async fn chat(
+        &self,
+        _: &str,
+        _: Vec<LlmMessage>,
+        _: Option<nemesis_agent::types::ChatOptions>,
+        _: Vec<nemesis_agent::types::ToolDefinition>,
+    ) -> Result<LlmResponse, String> {
+        Ok(LlmResponse {
+            finish_reason: None,
+            escalated_to: None,
+            content: AGT_PLAN_ENV_JSON.to_string(),
+            tool_calls: Vec::new(),
+            finished: true,
+            reasoning_content: None,
+            usage: None,
+            raw_request_body: None,
+            raw_response_body: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn criteria_gate_mount_holds_plan_and_hangs_card() {
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("crit-mount");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = test_store(&dir);
+    // 用户原话点名安卓真机（豁免词在场 → 命中归 user_explicit_gaps 确认
+    // 数据源，不是 AI 臆造违规）。
+    let parent = store
+        .create_issue(NewIssue {
+            title: "标准确认拆解单".into(),
+            description: "做个启动性能工具，我要求在安卓真机上看冷启动数据".into(),
+            acceptance_criteria: Some("输出冷启动耗时数据".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let hub = EventHub::new();
+    let al = Arc::new(AgentLoop::new(
+        Box::new(AgtEnvPlannerProvider),
+        AgentConfig::default(),
+    ));
+    let out = execute_plan_chain(
+        &store,
+        None,
+        al,
+        parent.clone(),
+        Actor::admin("agt"),
+        "crit-plan-mount",
+        None,
+        Some(&hub),
+        1,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        out["status"],
+        serde_json::json!("criteria_confirm"),
+        "{out}"
+    );
+    let tp_id = out["touchpoint_id"].as_i64().expect("touchpoint_id");
+    let tp = store.get_touchpoint(tp_id).unwrap().unwrap();
+    assert_eq!(tp.kind, TouchpointKind::Criteria);
+    assert_eq!(tp.status, TouchpointStatus::Pending);
+    let payload: serde_json::Value = serde_json::from_str(tp.payload.as_str()).unwrap();
+    assert_eq!(payload["origin"], "plan_confirm");
+    assert_eq!(payload["plan_id"], "crit-plan-mount");
+    let gaps = payload["gaps"].as_array().expect("gaps array");
+    assert!(
+        !gaps.is_empty() && gaps[0].as_str().unwrap().contains("安卓"),
+        "缺口应含安卓实机项: {gaps:?}"
+    );
+
+    // 持有计划在册（卡即窗口，无 TTL）；预览缓存不落（闸消费不进确认面板）。
+    let held = CRITERIA_HELD_PLANS.lock().get(&parent.id).cloned();
+    let held = held.expect("持有计划应在册");
+    assert_eq!(held.plan_id, "crit-plan-mount");
+    assert_eq!(held.subs.len(), 1);
+    assert!(
+        nemesis_workflow_core::plan_chain::consume_plan_preview("crit-plan-mount", parent.id)
+            .is_err(),
+        "标准确认挂卡时预览缓存不落（发车走持有表不走确认面板）"
+    );
+
+    // 挂卡评论 + 未物化子单 + 未走常规 planned 收尾评论。
+    let comments = store.list_comments(parent.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("拆解出的验收标准需要你确认")
+                && c.content.contains("宿主环境缺口")),
+        "缺标准确认挂卡评论: {comments:?}"
+    );
+    assert!(
+        !comments
+            .iter()
+            .any(|c| c.content.contains("planner 拆解完成")),
+        "criteria_confirm 早退不走常规 planned 收尾"
+    );
+    assert!(
+        store.list_children(parent.id).unwrap().is_empty(),
+        "确认前不物化子单"
+    );
+
+    CRITERIA_HELD_PLANS.lock().remove(&parent.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn criteria_resume_confirm_dispatches_held_plan() {
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("crit-confirm");
+    let store = test_store(&dir);
+    let parent = store
+        .create_issue(NewIssue {
+            title: "标准确认发车单".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let subs: Vec<nemesis_board::PlannedSubIssue> =
+        serde_json::from_str(AGT_PLAN_JSON).expect("plan json");
+    CRITERIA_HELD_PLANS.lock().insert(
+        parent.id,
+        HeldPlan {
+            plan_id: "crit-r1".into(),
+            subs: subs.clone(),
+            downgrades: vec![],
+        },
+    );
+
+    criteria_plan_resume(&store, None, None, None, None, parent.id, "confirm", "").expect("resume");
+
+    // 子单物化 + 确认评论 + 决策审计 + 持有表摘除。
+    assert_eq!(store.list_children(parent.id).unwrap().len(), 2);
+    let comments = store.list_comments(parent.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("标准确认通过") && c.content.contains("子单已建")),
+        "缺标准确认发车评论: {comments:?}"
+    );
+    let acts = store.list_activity(parent.id).unwrap();
+    assert!(
+        acts.iter().any(|a| a.action == "auto_decide"
+            && a.details
+                .as_deref()
+                .unwrap_or("")
+                .contains("criteria_confirm_dispatch")),
+        "缺 criteria_confirm_dispatch 决策审计: {acts:?}"
+    );
+    assert!(
+        CRITERIA_HELD_PLANS.lock().get(&parent.id).is_none(),
+        "发车后持有表应摘除"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn criteria_resume_confirm_without_held_plan_is_honest_err() {
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("crit-lost");
+    let store = test_store(&dir);
+    let parent = store
+        .create_issue(NewIssue {
+            title: "持有计划丢失单".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let err = criteria_plan_resume(&store, None, None, None, None, parent.id, "confirm", "")
+        .expect_err("持有计划缺席应诚实报错");
+    assert!(err.contains("持有计划已丢失"), "{err}");
+    // 诚实路径留痕：人工重拆指引评论在盘。
+    let comments = store.list_comments(parent.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("持有计划已丢失") && c.content.contains("重新拆解")),
+        "缺丢失指引评论: {comments:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn criteria_resume_cut_injects_directive_and_drops_held_plan() {
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("crit-cut");
+    let store = test_store(&dir);
+    let parent = store
+        .create_issue(NewIssue {
+            title: "砍扩展单".into(),
+            description: "做个计算器".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let subs: Vec<nemesis_board::PlannedSubIssue> =
+        serde_json::from_str(AGT_PLAN_ENV_JSON).expect("plan json");
+    CRITERIA_HELD_PLANS.lock().insert(
+        parent.id,
+        HeldPlan {
+            plan_id: "crit-cut-1".into(),
+            subs,
+            downgrades: vec![],
+        },
+    );
+
+    // agent_loop 缺席：重拆不发车（诚实 Err），但方向修订段已注入（裁决
+    // 留痕不依赖 agent 在场——重启后人工重拆也读得到裁决）。
+    let err = criteria_plan_resume(
+        &store,
+        None,
+        None,
+        None,
+        None,
+        parent.id,
+        "cut_expansions",
+        "GUI 面板超出我的原话范围",
+    )
+    .expect_err("agent 缺席应诚实报错");
+    assert!(err.contains("主 agent 未就绪"), "{err}");
+    let after = store.get_issue(parent.id).unwrap();
+    assert!(
+        after.description.contains("标准确认修订（人工裁决）")
+            && after.description.contains("GUI 面板超出我的原话范围"),
+        "方向修订段应注入描述: {}",
+        after.description
+    );
+    assert!(
+        CRITERIA_HELD_PLANS.lock().get(&parent.id).is_none(),
+        "砍扩展应摘除持有计划"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn criteria_resume_cut_spawns_replan_chain_with_loop() {
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("cut-cut-spawn");
+    let store = test_store(&dir);
+    let parent = store
+        .create_issue(NewIssue {
+            title: "砍扩展重拆单".into(),
+            description: "做个计算器".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let subs: Vec<nemesis_board::PlannedSubIssue> =
+        serde_json::from_str(AGT_PLAN_ENV_JSON).expect("plan json");
+    CRITERIA_HELD_PLANS.lock().insert(
+        parent.id,
+        HeldPlan {
+            plan_id: "cut-cut-1".into(),
+            subs,
+            downgrades: vec![],
+        },
+    );
+    // 良性 planner（无宿主判据的计划 → 重拆走常规 planned 路径收口）。
+    let al = Arc::new(AgentLoop::new(
+        Box::new(AgtGoodPlannerProvider),
+        AgentConfig::default(),
+    ));
+    criteria_plan_resume(
+        &store,
+        Some(al),
+        None,
+        None,
+        None,
+        parent.id,
+        "cut_expansions",
+        "扩展不要",
+    )
+    .expect("resume");
+
+    // 重拆链真实跑通：方向修订已注入 + 新链常规收尾评论落盘。
+    let after = store.get_issue(parent.id).unwrap();
+    assert!(
+        after.description.contains("标准确认修订（人工裁决）"),
+        "重拆前描述应带裁决段"
+    );
+    wait_for_comment(&store, parent.id, "planner 拆解完成", 1).await;
+    assert!(
+        CRITERIA_HELD_PLANS.lock().get(&parent.id).is_none(),
+        "重拆链成功路径不回填持有表"
+    );
+    RUNNING_PLANS.lock().retain(|_, r| r.issue_id != parent.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn criteria_resume_unknown_action_is_loud() {
+    let dir = unique_dir("crit-unknown");
+    let store = test_store(&dir);
+    let parent = store
+        .create_issue(NewIssue {
+            title: "未知动作单".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let err = criteria_plan_resume(&store, None, None, None, None, parent.id, "explode", "")
+        .expect_err("未知动作应 loud 拒绝");
+    assert!(err.contains("未知标准确认续跑动作"), "{err}");
+    assert!(err.contains("confirm"), "报错应列动作词表: {err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1174,13 +1174,30 @@ fn task_system_prompt(
     agent_loop: &AgentLoop,
     task: &nemesis_cluster::cluster_task::ClusterTask,
 ) -> AgentConfig {
+    // 宿主环境事实段（标准有效性闸批 1）：B 端本地探测 + 本机 config
+    // 现读（home = workspace 父目录，不跨 RPC 传大文本）——判据执行的
+    // 硬约束与 A 端 planner 同源。注入在稳定前缀之后、职能后缀之前
+    // （稳定前缀字节不动，prompt cache 前缀不变）。
+    let home = agent_loop
+        .workspace_root()
+        .and_then(|w| w.parent().map(|p| p.to_path_buf()));
+    let env_ctx = crate::board_host_env::host_env_context(home.as_deref()).unwrap_or_default();
     let Some(raw) = task
         .required_profession
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return config.clone();
+        // 无职能子单：稳定前缀 + 环境事实段（职能后缀缺席路径同注入——
+        // 非职能任务同样要按宿主能力执行判据）。
+        let mut cfg = config.clone();
+        cfg.system_prompt = Some(match config.system_prompt.as_deref() {
+            Some(prefix) if !prefix.trim().is_empty() => {
+                format!("{prefix}\n\n---\n\n{env_ctx}")
+            }
+            _ => env_ctx,
+        });
+        return cfg;
     };
     let slug = nemesis_prompts::professions::meta::normalize_slug(raw);
     let (contract, method) = load_profession_assets(agent_loop.workspace_root().as_deref(), &slug);
@@ -1210,10 +1227,13 @@ fn task_system_prompt(
         },
     );
     let mut cfg = config.clone();
-    cfg.system_prompt = Some(match config.system_prompt.as_deref() {
-        Some(prefix) if !prefix.trim().is_empty() => format!("{prefix}\n\n---\n\n{suffix}"),
-        _ => suffix,
-    });
+    let body = match config.system_prompt.as_deref() {
+        Some(prefix) if !prefix.trim().is_empty() => {
+            format!("{prefix}\n\n---\n\n{env_ctx}\n\n{suffix}")
+        }
+        _ => format!("{env_ctx}\n\n{suffix}"),
+    };
+    cfg.system_prompt = Some(body);
     // 工具面装配（先算后用）：fence 白名单打底（开关开且契约有围栏块），
     // 否则全注册表；trim 开闸 + CATALOG 有声明 → 从面里裁掉声明工具。
     // 显式全禁（Some(空)）→ question 哨兵形态（已是最大裁剪，trim 不叠加）。

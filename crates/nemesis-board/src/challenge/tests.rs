@@ -38,6 +38,40 @@ fn parse_capability_gap_type() {
 }
 
 #[test]
+fn parse_env_impossible_type() {
+    // 标准有效性闸批 5：宿主物理/权限不可补壁垒第三臂（须附客观命令输出）。
+    let text = "<CHALLENGE>\ntype: env_impossible\nconstraints:\n  - source: file:docs/prd.md\n    text_hash: -\n    evidence: netsh advfirewall 添加规则报 ACCESS DENIED，当前 shell ADMIN=NO\nproposal: 防火墙重跑场景换等价本机可验证方案\n</CHALLENGE>";
+    match parse_challenge_block(text) {
+        ChallengeIntake::Valid(b) => {
+            assert_eq!(b.challenge_type, ChallengeType::EnvImpossible);
+            assert_eq!(ChallengeType::EnvImpossible.as_str(), "env_impossible");
+            assert_eq!(
+                ChallengeType::parse("env_impossible"),
+                Some(ChallengeType::EnvImpossible)
+            );
+        }
+        other => panic!("env_impossible 应解析成功，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn challenge_type_value_domain_frozen() {
+    // 值域漂移哨：as_str/parse 双向 + schema 模板含全部合法值。
+    for t in [
+        ChallengeType::RequirementConflict,
+        ChallengeType::EnvImpossible,
+        ChallengeType::CapabilityGap,
+    ] {
+        assert_eq!(ChallengeType::parse(t.as_str()), Some(t));
+    }
+    let schema = render_challenge_schema();
+    assert!(schema.contains("requirement_conflict"));
+    assert!(schema.contains("env_impossible"));
+    assert!(schema.contains("capability_gap"));
+    assert!(schema.contains("三选一"), "schema type 注释应说明三选一");
+}
+
+#[test]
 fn parse_no_challenge_and_unclosed() {
     assert!(matches!(
         parse_challenge_block("普通交付文本，没有挑战块"),

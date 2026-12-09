@@ -97,6 +97,7 @@ fn pre_output(verdict: ReviewVerdict, gap: &str) -> ReviewOutput {
         intent_anchor_coarse: None,
         anchor_question: None,
         split_vote: false,
+        scope_expansions: Vec::new(),
     }
 }
 

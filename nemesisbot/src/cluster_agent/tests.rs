@@ -3326,11 +3326,26 @@ fn prof_task(slug: Option<&str>) -> ClusterTask {
 #[test]
 fn task_prompt_no_profession_keeps_prefix_unchanged() {
     let agent_loop = make_loop_without_session_store();
+    // 标准有效性闸批 1：无职能子单也注入宿主环境事实段（非职能任务同样
+    // 按宿主能力执行判据）——稳定前缀本身字节不变（prompt cache 契约），
+    // 环境段以分隔符追加、职能契约缺席。
     let cfg = super::task_system_prompt(&make_test_config(), &agent_loop, &prof_task(None));
-    assert_eq!(cfg.system_prompt.as_deref(), Some("test"));
-    // 空白 slug 同样走零成本路径（派发端理论不产生，防御臂）。
+    let prompt = cfg.system_prompt.as_deref().expect("Some");
+    assert!(prompt.starts_with("test\n\n---\n\n"), "{prompt}");
+    assert!(prompt.contains("# 宿主执行环境事实"), "{prompt}");
+    assert!(
+        !prompt.contains("# 执行职能"),
+        "无职能不得带职能契约：{prompt}"
+    );
+    // 空白 slug 同样走环境段注入路径（派发端理论不产生，防御臂）。
     let cfg = super::task_system_prompt(&make_test_config(), &agent_loop, &prof_task(Some("  ")));
-    assert_eq!(cfg.system_prompt.as_deref(), Some("test"));
+    let prompt = cfg.system_prompt.as_deref().expect("Some");
+    assert!(prompt.starts_with("test\n\n---\n\n"), "{prompt}");
+    assert!(prompt.contains("# 宿主执行环境事实"), "{prompt}");
+    assert!(
+        !prompt.contains("# 执行职能"),
+        "空白 slug 不得带职能契约：{prompt}"
+    );
 }
 
 #[test]

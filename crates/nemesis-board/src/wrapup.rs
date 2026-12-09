@@ -348,6 +348,7 @@ fn kind_label(kind: TouchpointKind) -> &'static str {
     match kind {
         TouchpointKind::Spec => "规格",
         TouchpointKind::Prototype => "原型",
+        TouchpointKind::Criteria => "标准确认",
     }
 }
 

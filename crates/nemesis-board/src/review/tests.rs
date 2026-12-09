@@ -526,6 +526,7 @@ fn out_with_criteria(gap: &str, criteria: Vec<CriterionVerdict>) -> ReviewOutput
         intent_anchor_coarse: None,
         anchor_question: None,
         split_vote: false,
+        scope_expansions: Vec::new(),
     }
 }
 
@@ -618,6 +619,7 @@ fn out_with_closure(
         intent_anchor_coarse: None,
         anchor_question: None,
         split_vote: false,
+        scope_expansions: Vec::new(),
     }
 }
 

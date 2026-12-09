@@ -573,6 +573,342 @@ pub(super) fn arm_unattended_review_guard(
     override_key.and_then(crate::unattended_approval::UnattendedApprovalGuard::arm)
 }
 
+/// 标准有效性闸批 5：宿主环境不可达终局分流（情况 A/B 单一入口）。
+///
+/// 消费方三处：测试结论 `BLOCKED` 第四臂（[`nemesis_board::classify_test_verdict_outcome`]）
+/// / 挑战 `env_impossible` 类型 / 携带不可补环境实证的 `capability_gap`
+///（含 lastcall 闸跳过后的直接分流）。铁律（已拍板 2026-12-09）：
+/// - **情况 B（用户原话确定性命中）→ 停车交人，绝不进自动修订**——用户
+///   需求主权（拍板 3 双保险第一层：确定性词项对比父单/项目伞单原文）；
+/// - **情况 A（用户原话没提 = AI 臆造脏标准）→ 自动修订自愈，不停车
+///   打扰用户**——合成受阻约束走既有 [`amendment::accept_and_create_amendment_order`]
+///   全自动修订单回路（用户原始需求原文 + 宿主环境事实注入 proposal，
+///   意图锚护栏禁弱化用户真需求）；同一单据修订链数超决策表预算
+///   （`EscalationState::max_amendment_rounds` 缺省 2）→ 冻结停车
+///   （统一处置决策表 `GapKind::EnvPhysical` 臂单一真相源）；
+/// - 无可识别环境实证 = 保守停车（fail-closed，不猜不盲改标准——修订
+///   幅度闸同口径提前分流）。
+///
+/// 停车统一 `stop_kind = "env_physical_limit"`（审计 `gap_kind=env_physical`、
+/// `freeze_reason=physical_limit`；reason 字段区分 user_origin / no_evidence /
+/// auto_amendment_rounds_exhausted 三形态）。
+///
+/// 返回恒 `Ok(true)` = 评审已终局处置，调用方直接 `return Ok(true)`。
+#[allow(clippy::too_many_arguments)]
+fn handle_env_blocked_flow(
+    deps: &BoardReviewDeps,
+    issue: &nemesis_board::Issue,
+    output: &nemesis_board::ReviewOutput,
+    reviewer: &Actor,
+    human_mention: &str,
+    round: u64,
+    evidence: &str,
+    blocked_label: &str,
+) -> Result<bool, String> {
+    let store = &deps.store;
+    let issue_id = issue.id;
+
+    // 用户原始需求原文合流（只读不落盘）：父单链（描述+验收标准）+ 项目
+    // 伞单（origin_type=project 顶层容器单）。去重不必要——探针 contains
+    // 语义，重复文本不改变判定。
+    let mut origin_text = String::new();
+    if let Some(parent_id) = issue.parent_issue_id
+        && let Ok(p) = store.get_issue(parent_id)
+    {
+        origin_text.push_str(&p.description);
+        origin_text.push('\n');
+        origin_text.push_str(p.acceptance_criteria.as_deref().unwrap_or(""));
+        origin_text.push('\n');
+    }
+    if let Some(pid) = issue.project_id {
+        let tops = store
+            .list_issues(&nemesis_board::models::IssueFilter {
+                project_id: Some(pid),
+                ..Default::default()
+            })
+            .unwrap_or_default();
+        if let Some(umbrella) = tops.iter().find(|i| {
+            i.parent_issue_id.is_none()
+                && i.origin
+                    .as_ref()
+                    .is_some_and(|o| o.origin_type == "project")
+        }) {
+            origin_text.push_str(&umbrella.description);
+            origin_text.push('\n');
+            origin_text.push_str(umbrella.acceptance_criteria.as_deref().unwrap_or(""));
+        }
+    }
+
+    let matched_key = remediation::match_unfixable_host_env(evidence);
+    let user_origin_hit =
+        matched_key.is_some_and(|k| remediation::user_origin_hits_host_env(k, &origin_text));
+
+    // 情况 B 臂 + 保守臂：确定性命中用户原话（需求主权，绝不自动修订）
+    // 或无可识别环境实证（fail-closed）→ 停车交人。
+    if matched_key.is_none() || user_origin_hit {
+        let reason = if user_origin_hit {
+            "user_origin"
+        } else {
+            "no_evidence"
+        };
+        let wording = if user_origin_hit {
+            "且用户原始需求明确要求了该环境条件（bot 无权删改用户原话）"
+        } else {
+            "受阻证据未识别出可自动修订的宿主环境实证（保守不盲改标准）"
+        };
+        let handoff_note = park_with_handoff(
+            deps,
+            &issue.number,
+            issue_id,
+            nemesis_board::handoff::HandoffSpec {
+                stop_kind: "env_physical_limit",
+                suggested_action: "manual_check",
+                hint: format!(
+                    "宿主环境物理限制（{blocked_label}）：验证依赖本机不可补的环境/权限条件，{wording}——人工裁决：修订标准 / 换环境 / 接受现状收口"
+                ),
+                resume_entry: "review.retrigger（number=NB-x，人工修订标准后复评）".into(),
+                environment: serde_json::json!({
+                    "matched_key": matched_key,
+                    "user_origin_hit": user_origin_hit,
+                }),
+                attempted: vec![serde_json::json!({
+                    "action": "env_blocked_route",
+                    "result": blocked_label,
+                })],
+            },
+        );
+        let mut comment = format!(
+            "{}🛑 宿主环境物理限制停车：{blocked_label}——{wording}，请人工裁决（修标准 / 换环境 / 接受现状收口）。\n{handoff_note}",
+            human_mention
+        );
+        append_reasons_unless_gapped(&mut comment, output);
+        store.add_comment(NewComment {
+            issue_id,
+            author: reviewer.clone(),
+            content: comment,
+            parent_id: None,
+            ctype: CommentType::Comment,
+        })?;
+        record_auto_decide(
+            deps,
+            issue_id,
+            "env_blocked_user_origin_park",
+            output.verdict.as_str(),
+            serde_json::json!({
+                "round": round,
+                "reason": reason,
+                "gap_kind": nemesis_board::disposition::GapKind::EnvPhysical.as_str(),
+                "freeze_reason": "physical_limit",
+                "matched_key": matched_key,
+                "blocked_label": blocked_label,
+            }),
+        );
+        warn!(
+            "[BoardReview] issue {issue_id} 宿主环境不可达分流（{reason}）→ 停车交人（不自动修订）"
+        );
+        return Ok(true);
+    }
+
+    // 情况 A 臂：AI 臆造脏标准 → 自动修订自愈。轮次预算走统一处置决策表
+    // EnvPhysical 臂（amendment_rounds_used = 既有挑战链数，超预算 = 冻结）。
+    let chain_ledger = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
+    let amendment_rounds_used =
+        u32::try_from(chain_ledger.chains_for(issue_id).len()).unwrap_or(u32::MAX);
+    let esc = nemesis_board::disposition::EscalationState {
+        amendment_rounds_used,
+        ..Default::default()
+    };
+    match nemesis_board::disposition::decide_disposition(
+        nemesis_board::disposition::GapKind::EnvPhysical,
+        &esc,
+    ) {
+        nemesis_board::disposition::Disposition::SpawnOrder { .. } => {
+            let matched = matched_key.unwrap_or("unknown");
+            let env_facts = crate::board_host_env::host_env_context(Some(&deps.home))
+                .unwrap_or_else(|| "（本机环境扫描暂不可用，以受阻证据为准）".into());
+            let mut issue_text = issue.description.clone();
+            issue_text.push('\n');
+            issue_text.push_str(issue.acceptance_criteria.as_deref().unwrap_or(""));
+            let block = nemesis_board::ChallengeBlock {
+                challenge_type: nemesis_board::ChallengeType::EnvImpossible,
+                constraints: vec![nemesis_board::ChallengeConstraint {
+                    source: format!("issue:{}", issue.number),
+                    text_hash: nemesis_board::text_hash_of(issue_text.as_bytes()),
+                    evidence: amendment::clipped(evidence, 600),
+                }],
+                proposal: format!(
+                    "宿主环境不可补（实证：{matched}）：把受阻验收方式（{blocked_label}）替换成本机等价可验证方案，或删除无用户需求依据的臆造标准条；不得弱化任何用户真需求（意图锚护栏）。\n用户原始需求原文（意图锚）：{}\n宿主环境事实：{env_facts}",
+                    amendment::clipped(&origin_text, 500)
+                ),
+            };
+            match amendment::accept_and_create_amendment_order(deps, issue, &block) {
+                Ok(order_number) => {
+                    store.add_comment(NewComment {
+                        issue_id,
+                        author: reviewer.clone(),
+                        content: format!(
+                            "{}📋 宿主环境受阻自动修订（情况 A）：{blocked_label}——用户原始需求未要求该环境条件（确定性词项对比未命中），判定为 AI 臆造脏标准，已自动建修订单（{order_number}）把不可执行的验收方式替换成本机等价可验证方案（意图锚护栏：不弱化用户真需求）。修订生效后本单自动恢复重跑，无需人工介入。",
+                            human_mention
+                        ),
+                        parent_id: None,
+                        ctype: CommentType::Comment,
+                    })?;
+                    record_auto_decide(
+                        deps,
+                        issue_id,
+                        "env_blocked_auto_amendment",
+                        output.verdict.as_str(),
+                        serde_json::json!({
+                            "round": round,
+                            "gap_kind": nemesis_board::disposition::GapKind::EnvPhysical.as_str(),
+                            "matched_key": matched_key,
+                            "amendment_round_used": amendment_rounds_used + 1,
+                            "order": order_number,
+                            "blocked_label": blocked_label,
+                        }),
+                    );
+                    warn!(
+                        "[BoardReview] issue {issue_id} 宿主环境受阻（情况 A，用户原话未提）→ 自动修订自愈（修订单 {order_number}）"
+                    );
+                    Ok(true)
+                }
+                Err(e) => {
+                    // S 类挂起：建单链路瞬态故障不编造结论，重放/复评重入
+                    //（与挑战受理建单失败同语义）。
+                    notify_selfheal_pending(
+                        deps,
+                        issue,
+                        SelfhealPending {
+                            kind: "宿主环境受阻·自动修订单建单失败",
+                            hint: format!(
+                                "情况 A 自动修订建单失败：{e}。重放/复评自动重入：网关重启启动重放 / \
+                                 review.retrigger（number={}）→ 分流重检 → 修订单重建",
+                                issue.number
+                            ),
+                            mail_key: "board_upgrade",
+                        },
+                    );
+                    store.add_comment(NewComment {
+                        issue_id,
+                        author: reviewer.clone(),
+                        content: format!(
+                            "{}📋 宿主环境受阻自动修订暂未成功（建单链路瞬态故障）：{blocked_label}——本单已挂起自动处理，网关重启启动重放或 review.retrigger（number=NB-N）会自动重入分流并重试建单，无需人工介入。",
+                            human_mention
+                        ),
+                        parent_id: None,
+                        ctype: CommentType::Comment,
+                    })?;
+                    warn!(
+                        "[BoardReview] issue {issue_id} 情况 A 自动修订单建单失败 → S 类挂起等自动重入"
+                    );
+                    Ok(true)
+                }
+            }
+        }
+        nemesis_board::disposition::Disposition::Freeze { .. } => {
+            // 修订预算烧尽仍撞同一环境墙 → 物理事实，冻结停车交人。
+            let handoff_note = park_with_handoff(
+                deps,
+                &issue.number,
+                issue_id,
+                nemesis_board::handoff::HandoffSpec {
+                    stop_kind: "env_physical_limit",
+                    suggested_action: "manual_check",
+                    hint: format!(
+                        "宿主环境物理限制（{blocked_label}）：自动修订已 {amendment_rounds_used} 轮仍不收敛——物理事实，冻结交人"
+                    ),
+                    resume_entry: "review.retrigger（number=NB-x，人工修订标准后复评）".into(),
+                    environment: serde_json::json!({
+                        "matched_key": matched_key,
+                        "amendment_rounds_used": amendment_rounds_used,
+                    }),
+                    attempted: vec![serde_json::json!({
+                        "action": "auto_amendment",
+                        "result": format!("{amendment_rounds_used} 轮修订仍受阻"),
+                    })],
+                },
+            );
+            let mut comment = format!(
+                "{}🛑 宿主环境物理限制停车：{blocked_label}——自动修订已 {amendment_rounds_used} 轮仍不收敛（物理事实），请人工裁决。\n{handoff_note}",
+                human_mention
+            );
+            append_reasons_unless_gapped(&mut comment, output);
+            store.add_comment(NewComment {
+                issue_id,
+                author: reviewer.clone(),
+                content: comment,
+                parent_id: None,
+                ctype: CommentType::Comment,
+            })?;
+            record_auto_decide(
+                deps,
+                issue_id,
+                "env_blocked_user_origin_park",
+                output.verdict.as_str(),
+                serde_json::json!({
+                    "round": round,
+                    "reason": "auto_amendment_rounds_exhausted",
+                    "gap_kind": nemesis_board::disposition::GapKind::EnvPhysical.as_str(),
+                    "freeze_reason": "physical_limit",
+                    "amendment_rounds_used": amendment_rounds_used,
+                    "blocked_label": blocked_label,
+                }),
+            );
+            warn!(
+                "[BoardReview] issue {issue_id} 情况 A 自动修订 {amendment_rounds_used} 轮不收敛 → 冻结停车交人"
+            );
+            Ok(true)
+        }
+        other => {
+            // 决策表对 EnvPhysical 只产 SpawnOrder/Freeze——不可达臂诚实
+            // 保守停车，不猜。
+            warn!(
+                "[BoardReview] issue {issue_id} 宿主环境分流决策表出现非预期臂（{other:?}）→ 保守停车"
+            );
+            let handoff_note = park_with_handoff(
+                deps,
+                &issue.number,
+                issue_id,
+                nemesis_board::handoff::HandoffSpec {
+                    stop_kind: "env_physical_limit",
+                    suggested_action: "manual_check",
+                    hint: format!("宿主环境受阻分流决策表非预期臂（{blocked_label}），保守停车"),
+                    resume_entry: "review.retrigger（number=NB-x）".into(),
+                    environment: serde_json::json!({ "matched_key": matched_key }),
+                    attempted: vec![serde_json::json!({
+                        "action": "env_blocked_route",
+                        "result": format!("非预期决策臂 {other:?}"),
+                    })],
+                },
+            );
+            store.add_comment(NewComment {
+                issue_id,
+                author: reviewer.clone(),
+                content: format!(
+                    "{}🛑 宿主环境受阻分流异常（{blocked_label}）：决策表出现非预期臂，保守停车。\n{handoff_note}",
+                    human_mention
+                ),
+                parent_id: None,
+                ctype: CommentType::Comment,
+            })?;
+            record_auto_decide(
+                deps,
+                issue_id,
+                "env_blocked_user_origin_park",
+                output.verdict.as_str(),
+                serde_json::json!({
+                    "round": round,
+                    "reason": "unexpected_disposition_arm",
+                    "gap_kind": nemesis_board::disposition::GapKind::EnvPhysical.as_str(),
+                    "freeze_reason": "physical_limit",
+                    "arm": format!("{other:?}"),
+                }),
+            );
+            Ok(true)
+        }
+    }
+}
+
 /// 执行一次完整验收。返回 `Ok(false)` = 未评审即跳过（配置关/状态已变/
 /// loop 未就绪/estop 冻结），`Ok(true)` = 评审闭环完成（含取证挂起）。
 async fn review_issue(
@@ -898,6 +1234,14 @@ async fn review_issue(
             &dir.to_string_lossy(),
         ));
     }
+    // 宿主环境事实段（标准有效性闸批 1）：评审员裁决可行性/环境类差距
+    // 前先看机器事实（管理员/GUI/网络隔离/工具链），不再凭空臆断本机
+    // 能力。allow=true 时 render 返回 None——与 planner/replan 同源口径：
+    // 显式放行则全链不注入约束。
+    if let Some(env_ctx) = crate::board_host_env::host_env_context(Some(&deps.home)) {
+        prompt.push('\n');
+        prompt.push_str(&env_ctx);
+    }
     // 父单口径注入（误升级根修）：返工单/子单被派的差距
     // 常引用父单验收标准的语义（如某条 AC「以台账+待人工签核清单为口径，
     // 不阻塞自动验收」），但该口径行只存在于父单 acceptance_criteria——
@@ -911,6 +1255,31 @@ async fn review_issue(
         && let Some(section) = render_parent_ac_section(&parent)
     {
         prompt.push_str(&section);
+    }
+    // PRD 定稿评审上下文（标准有效性闸批 2）：product 职能单强制注入
+    // 「用户原始需求原文」（父单/项目描述原话，非 planner 生成物）——
+    // 评审员逐条核查「每条重型/跨环境标准是否忠实于用户原话且宿主本机
+    // 可测」（宿主执行环境事实段已在上文统一注入，批 1）；盲目全收
+    // （「不采纳项：无」式照单全收）是产品契约明令禁止项，评审同口径
+    // 把关。原文缺席（无父单无项目/描述空）= 诚实跳过。
+    if prd_gate::is_prd_issue(issue.required_profession.as_deref()) {
+        let origin = issue
+            .parent_issue_id
+            .and_then(|pid| store.get_issue(pid).ok())
+            .map(|p| p.description)
+            .or_else(|| {
+                issue
+                    .project_id
+                    .and_then(|pid| store.get_project(pid).ok())
+                    .map(|p| p.description)
+            });
+        let origin = origin.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(origin) = origin {
+            prompt.push_str(&format!(
+                "\n## 用户原始需求原文（系统注入，标准忠实性对照基准）\n{}\n\n评审要求：逐条核对验收标准——每条重型/跨环境标准是否忠实于上述用户原话（不发明材料外需求）且宿主本机可测（对照上文宿主执行环境事实段）；AI 臆造的超宿主硬实测或形式主义凑数产物树必须记 FAIL。\n",
+                nemesis_utils::truncate(origin, 4000)
+            ));
+        }
     }
     // 二段评审：worker 取证回报作为待审数据拼入（证据是 worker LLM
     // 的输出，同样受数据/指令分离声明约束）。
@@ -1332,8 +1701,12 @@ async fn review_issue(
     // 保持纯文本）。无图 = 零改动走既有文本路径；锚点已 FAIL
     // 时短路优先，vision 不取图不烧 token。无默认模型槽 / 视觉调用硬失败
     // = prompt 注记（图已取回 master 本地，人工可看）按次回落文本评审。
+    // PRD 定稿硬对账（标准有效性闸批 2）：确定性机器对账先于 vision/LLM
+    // 语义评审（锚点短路同款形态，零 LLM 成本）——脏标准当场打回产品单。
+    let prd_gate_hits = prd_gate::gather_prd_gate(deps, &issue, project_fallback.as_deref());
+    let prd_gate_failed = !prd_gate_hits.is_empty();
     let anchors_failed = !anchor_results.is_empty() && !nemesis_board::all_passed(&anchor_results);
-    let vision_output = if anchors_failed {
+    let vision_output = if anchors_failed || prd_gate_failed {
         None
     } else {
         let review_images = crate::board_review_assets::collect_review_images(
@@ -1455,6 +1828,54 @@ async fn review_issue(
             intent_anchor_coarse: None,
             anchor_question: None,
             split_vote: false,
+            scope_expansions: Vec::new(),
+        }
+    } else if prd_gate_failed {
+        // PRD 定稿硬对账短路 FAIL（标准有效性闸批 2）：确定性核验命中
+        // 即打回，不烧 AI 语义评审——与锚点短路同构，照常流经下方 FAIL
+        // 漏斗（重派/预算/转人工）。
+        warn!(
+            "[BoardReview] issue {issue_id} PRD 定稿机器对账失败（{} 项命中）→ 短路 FAIL（跳过 AI 语义评审，脏标准当场打回产品单）",
+            prd_gate_hits.len()
+        );
+        let gap_detail = prd_gate_hits
+            .iter()
+            .enumerate()
+            .map(|(i, h)| format!("{}. [{}] {}", i + 1, h.kind, h.detail))
+            .collect::<Vec<_>>()
+            .join("\n");
+        nemesis_board::ReviewOutput {
+            verdict: nemesis_board::ReviewVerdict::Fail,
+            reasons: prd_gate_hits
+                .iter()
+                .map(|h| format!("PRD 对账: {}", h.detail))
+                .collect(),
+            // 命中条目自动成 FAIL 条目（[prd-gate] 标记），条目清单渲染/
+            // 重派反馈消费面与 LLM 评审输出同构（锚点短路同款）。
+            criteria: prd_gate_hits
+                .iter()
+                .map(|h| nemesis_board::CriterionVerdict {
+                    criterion: format!("[prd-gate] {}", h.detail),
+                    verdict: nemesis_board::ReviewVerdict::Fail,
+                    evidence: h.detail.clone(),
+                })
+                .collect(),
+            gap: format!(
+                "PRD 定稿机器对账失败（确定性核验，未进入 AI 语义评审）：\n{gap_detail}\n\
+                 请修订 PRD 后重新交付：将臆造的超宿主硬实测改写为本机等价可验证方案\
+                 （用户原话明确提出的项照写并标注「环境缺口：<缺什么>」，不得静默删除）；\
+                 删除凑数产物树与越界产物要求——验收载体是真实交付物与标准文字本身。"
+            ),
+            experience: None,
+            need_evidence: None,
+            evidence_request: None,
+            unknowns: Vec::new(),
+            // 对账短路无上一轮清单对账面（确定性核验，非 LLM 输出）。
+            gap_closure: Vec::new(),
+            intent_anchor_coarse: None,
+            anchor_question: None,
+            split_vote: false,
+            scope_expansions: Vec::new(),
         }
     } else if let Some(out) = vision_output {
         out
@@ -2237,24 +2658,11 @@ async fn review_issue(
             }
             _ => {}
         }
-        // 测试结论客观降级（批 5 数据面，同点消费；BUG 2026-12-08 主语
-        // 判定收口）：判定抽纯函数 test_verdict_downgrade_reason 单测钉
-        // 死。评审单（[REVIEW] 声明）豁免——结论对象 = 被评审文档，FAIL
-        // 是评审的正常产出而非本单交付失败（NB-6 实录：评审七项全 PASS
-        // 被旧规则机械覆盖 → 同因 3 轮熔断死锁）。测试单维持质量闸语义
-        //（评审判据错位 = 绿灯悖论根因，测试单验收「报告合格」不等于
-        // 被测对象达标）。
-        if let Some(reason) = nemesis_board::test_verdict_downgrade_reason(
-            output.verdict == nemesis_board::ReviewVerdict::Pass,
-            nemesis_board::is_review_ticket(
-                issue.required_profession.as_deref(),
-                issue.acceptance_criteria.as_deref(),
-            ),
-            &verdict_intake,
-        ) {
-            output.verdict = nemesis_board::ReviewVerdict::Fail;
-            output.reasons.push(reason);
-        }
+        // 测试结论降级消费已提升出重派轮（标准有效性闸批 4）：黑盒/禁改码
+        // 单首轮 FAIL 也要回流开发修码，白盒单首轮 FAIL 也要降级返工——
+        // 消费点见下方 `classify_test_verdict_outcome` 块（if is_rework_round
+        // 之外）。<REWORK_ASSESSMENT> 评估段契约仍限重派轮（上方 match，
+        // 首派交付本就无评估段，与派发侧 attempt≥2 渲染口径严格对齐）。
         // design_flawed / dev_blocked 归因路由（FAIL 态才有路由语义）。
         if output.verdict == nemesis_board::ReviewVerdict::Fail
             && let nemesis_board::ReworkIntake::Present(a) = &rework_intake
@@ -2479,6 +2887,234 @@ async fn review_issue(
         }
     }
 
+    // ==== 标准有效性闸批 4：测试结论处置（首轮即生效，提升出重派轮）====
+    // 主语判定 + 改码权分流抽纯函数 classify_test_verdict_outcome 单测钉
+    // 死（BUG 2026-12-08 语义模型不变：评审单豁免，测试单维持质量闸语义）。
+    let ticket_forbids_code_change = issue.required_profession.as_deref() == Some("test-blackbox")
+        || {
+            let rights_text = format!(
+                "{}\n{}",
+                issue.description,
+                issue.acceptance_criteria.as_deref().unwrap_or("")
+            );
+            remediation::source_forbids_code_change(&rights_text)
+        };
+    match nemesis_board::classify_test_verdict_outcome(
+        output.verdict == nemesis_board::ReviewVerdict::Pass,
+        nemesis_board::is_review_ticket(
+            issue.required_profession.as_deref(),
+            issue.acceptance_criteria.as_deref(),
+        ),
+        ticket_forbids_code_change,
+        &verdict_intake,
+    ) {
+        nemesis_board::TestVerdictDisposition::Proceed => {}
+        nemesis_board::TestVerdictDisposition::DowngradeToFail { reason } => {
+            output.verdict = nemesis_board::ReviewVerdict::Fail;
+            output.reasons.push(reason);
+        }
+        nemesis_board::TestVerdictDisposition::RouteToDevFix { failed_acs } => {
+            // 黑盒/禁改码单测出产品 bug：不翻 FAIL 原地重派测试员，也不甩
+            // 给用户——自动派生 dev 实现修复子单（解除禁改码约束，携带未
+            // 通过 AC 编号与报告证据），测试单挂起 Blocked；修订单落定后
+            // 既有 resume_source_after_remediation 链自动唤醒本单重测。
+            // 防死循环保险丝（已拍板 2026-12-09）：按「同一问题」维度计数
+            //（问题键 = 未通过 AC 编号集合），同一问题 3 轮修码不收敛才
+            // 停车交人；不同问题独立计数不共享上限；计数沿 remediation
+            // 既有留痕（remediation_history.json 账本），重启不丢。
+            let mut sorted_acs = failed_acs.clone();
+            sorted_acs.sort();
+            sorted_acs.dedup();
+            let problem_key = if sorted_acs.is_empty() {
+                "devfix:no-ac-list".to_string()
+            } else {
+                format!("devfix:{}", sorted_acs.join(","))
+            };
+            let mut ledger = remediation::RemediationLedger::load(&deps.workspace);
+            let rounds_for_problem = ledger.tried_actions_for(issue.id, &problem_key).len();
+            let orders_spawned = ledger.orders_spawned_count(issue.id);
+            if rounds_for_problem >= nemesis_board::TEST_VERDICT_DEV_FIX_MAX_ROUNDS_PER_PROBLEM
+                || orders_spawned >= remediation::MAX_REMEDIATION_ORDERS_PER_ISSUE
+            {
+                let ac_desc = if sorted_acs.is_empty() {
+                    "未列清单".to_string()
+                } else {
+                    sorted_acs.join("、")
+                };
+                let cap_desc = if rounds_for_problem
+                    >= nemesis_board::TEST_VERDICT_DEV_FIX_MAX_ROUNDS_PER_PROBLEM
+                {
+                    format!("同一问题（未通过项：{ac_desc}）已 {rounds_for_problem} 轮修码不收敛")
+                } else {
+                    format!(
+                        "本单累计补救子单已达全局上限 {}",
+                        remediation::MAX_REMEDIATION_ORDERS_PER_ISSUE
+                    )
+                };
+                let handoff_note = park_with_handoff(
+                    deps,
+                    &issue.number,
+                    issue_id,
+                    nemesis_board::handoff::HandoffSpec {
+                        stop_kind: "dev_fix_rounds_exhausted",
+                        suggested_action: "manual_check",
+                        hint: format!(
+                            "测试结论 FAIL 回流开发修码保险丝：{cap_desc}——人工核查实现修复子单/重评验收标准后复评或手动处理"
+                        ),
+                        resume_entry: "review.retrigger（number=NB-x，人工处理后复评）".into(),
+                        environment: last_dispatch_env(&dispatches),
+                        attempted: vec![serde_json::json!({
+                            "action": "dev_fix",
+                            "result": cap_desc,
+                        })],
+                    },
+                );
+                let mut comment = format!(
+                    "{}⛔ 测试结论修码回流保险丝：{cap_desc}，已停止继续派生修复子单，请人工裁决。\n{handoff_note}",
+                    human_mention
+                );
+                append_reasons_unless_gapped(&mut comment, &output);
+                store.add_comment(NewComment {
+                    issue_id,
+                    author: reviewer.clone(),
+                    content: comment,
+                    parent_id: None,
+                    ctype: CommentType::Comment,
+                })?;
+                record_auto_decide(
+                    deps,
+                    issue_id,
+                    "escalate_human",
+                    output.verdict.as_str(),
+                    serde_json::json!({
+                        "round": round,
+                        "reason": "test_verdict_dev_fix_rounds_exhausted",
+                        "problem_key": problem_key,
+                        "rounds_for_problem": rounds_for_problem,
+                        "orders_spawned": orders_spawned,
+                        "failed_acs": failed_acs,
+                        "reasons": render_reasons(&output.reasons),
+                    }),
+                );
+                warn!("[BoardReview] issue {issue_id} 测试结论修码回流保险丝：{cap_desc} → 转人工");
+                return Ok(true);
+            }
+            // 证据随单下发：未通过 AC 编号 + 报告证据摘要进 output.reasons
+            //（实现修复子单任务描述渲染 reasons；测试单结论不翻 FAIL，
+            // 评审 PASS 原样保留）。
+            output.reasons.push(format!(
+                "测试结论 FAIL（被测对象未通过必做验收场景）：未通过项 {ac_desc2}",
+                ac_desc2 = if sorted_acs.is_empty() {
+                    "（未列清单——按报告正文逐项处理）".to_string()
+                } else {
+                    sorted_acs.join("、")
+                }
+            ));
+            output.reasons.push(format!(
+                "测试报告证据摘要：{}",
+                amendment::clipped(&worker_report, 360)
+            ));
+            let ctx = remediation::RemediationContext {
+                deps,
+                cfg: &cfg,
+                issue: &issue,
+                output: &output,
+                comments: &comments,
+                reviewer: &reviewer,
+                human_mention: &human_mention,
+                round,
+                worker_report: &worker_report,
+                signature: &problem_key,
+                loop_note: None,
+            };
+            match remediation::try_spawn_remediation_order(
+                &ctx,
+                remediation::RemediationOrderKind::Implementation,
+            ) {
+                Ok(Some(order_number)) => {
+                    ledger.record(
+                        issue.id,
+                        remediation::RemediationAction::SpawnImplementation,
+                        &problem_key,
+                        round,
+                        Some(order_number.clone()),
+                    );
+                    record_auto_decide(
+                        deps,
+                        issue_id,
+                        "test_verdict_dev_fix",
+                        output.verdict.as_str(),
+                        serde_json::json!({
+                            "round": round,
+                            "problem_key": problem_key,
+                            "rounds_for_problem": rounds_for_problem + 1,
+                            "failed_acs": failed_acs,
+                            "order": order_number,
+                            "reasons": render_reasons(&output.reasons),
+                        }),
+                    );
+                    return Ok(true);
+                }
+                Ok(None) => {
+                    // 前置不满足（急停中 / 单据形态豁免）→ 沿用降级返工
+                    // 语义，诚实注记路由未生效，不编造回流假象。
+                    output.verdict = nemesis_board::ReviewVerdict::Fail;
+                    output.reasons.push(
+                        "实现修复子单建单前置不满足（急停中或单据形态豁免），按降级返工处理"
+                            .to_string(),
+                    );
+                }
+                Err(e) => {
+                    // 建单机制故障 → S 类自愈挂起（机制故障不编造结论）。
+                    notify_selfheal_pending(
+                        deps,
+                        &issue,
+                        SelfhealPending {
+                            kind: "测试结论回流·实现修复子单建单失败",
+                            hint: format!(
+                                "黑盒/禁改码单测出产品 bug，实现修复子单建单失败：{e}。\
+                                 重放/复评自动重入：网关重启启动重放 / review.retrigger（number={}）。",
+                                issue.number
+                            ),
+                            mail_key: "board_upgrade",
+                        },
+                    );
+                    return Ok(true);
+                }
+            }
+        }
+        nemesis_board::TestVerdictDisposition::HandleEnvBlocked { blocked_acs } => {
+            // 标准有效性闸批 5 第四臂：BLOCKED = 环境/权限受阻（非产品缺
+            // 陷）——改码权与本臂无关（受阻 = 无法验证，不是改不改码的问
+            // 题）。进宿主环境终局分流：用户原话溯源（父单链 + 项目伞单）
+            // → 情况 A（AI 臆造脏标准）自动修订自愈不停车 / 情况 B（用户
+            // 原话确定性命中）停车交人不盲改。证据 = 交付全文（含 BLOCKED
+            // 标记与客观命令输出，context 闸 + 物理词匹配在 helper 内）。
+            let blocked_label = if blocked_acs.is_empty() {
+                "测试结论 BLOCKED（受阻项未列清单）".to_string()
+            } else {
+                format!("测试结论 BLOCKED（受阻项：{}）", blocked_acs.join("、"))
+            };
+            output.reasons.push(format!(
+                "测试结论 BLOCKED（环境受阻非产品缺陷）：{blocked_label}——进入宿主环境分流（用户原话溯源 → 情况 A 自动修订 / 情况 B 停车交人）"
+            ));
+            output.reasons.push(format!(
+                "受阻报告证据摘要：{}",
+                amendment::clipped(&worker_report, 360)
+            ));
+            return handle_env_blocked_flow(
+                deps,
+                &issue,
+                &output,
+                &reviewer,
+                &human_mention,
+                round,
+                &worker_report,
+                &blocked_label,
+            );
+        }
+    }
+
     let unlimited = cfg.unlimited_mode;
     let action = decide_review_action(
         output.verdict,
@@ -2498,6 +3134,28 @@ async fn review_issue(
     ) && is_prototype_gate_target(&issue)
     {
         let gated = run_prototype_gate(deps, issue_id, round).await?;
+        if gated {
+            return Ok(true);
+        }
+    }
+    // 标准确认闸（标准有效性闸批 3）：PRD 定稿单的收货/转人工结论在落
+    // 地前先过「标准确认」人工触点——PRD 正文含用户原话显式缺口（情况 1）
+    // 或机器对账违规兜底时合成确认卡，人裁决后才继续（确认/超时默认 =
+    // 带缺口收货；否决 = 按原意见重派返工）。AI 臆造违规不进卡（批 2
+    // prd_gate 已当场打回，这里只兜 violations）。闸返回 true = 本轮周期
+    // 已被消费（卡已挂 / 在途卡等待）；false = 让位（无缺口不卡、开关
+    // 放行不卡 → 常规臂继续）。
+    if matches!(
+        action,
+        ReviewAction::AutoAccept | ReviewAction::SuggestManual
+    ) && prd_gate::is_prd_issue(issue.required_profession.as_deref())
+    {
+        let gated = criteria_gate::run_criteria_gate(
+            deps,
+            &issue,
+            project_fallback.as_deref(),
+            matches!(action, ReviewAction::AutoAccept),
+        )?;
         if gated {
             return Ok(true);
         }
@@ -2543,41 +3201,7 @@ async fn review_issue(
             // （最新轮 confirmed / rejected——reject 退回后上游自纠收货，
             // 接力没有确认任何东西）= no-op。best-effort：读/关失败不 `?`
             // 中断已完成的收货（收货是既成事实，决策审计已在上方落）。
-            if let Ok(rounds) = store.list_relay_rounds(issue_id)
-                && relay_closure_due(&rounds)
-                && let Some(latest) = rounds.last()
-            {
-                let upstream = if latest.upstream.trim().is_empty() {
-                    // 迁移回落轮上游缺失 → 旧兜底同源（尾派发执行者）。
-                    dispatches
-                        .last()
-                        .map(|d| d.worker_id.clone())
-                        .unwrap_or_default()
-                } else {
-                    latest.upstream.clone()
-                };
-                match store.close_relay_round(
-                    latest.id,
-                    nemesis_board::RelayRoundState::Confirmed,
-                    NewComment {
-                        issue_id,
-                        author: Actor::system("board-review"),
-                        content: format!(
-                            "✅ 接力确认闭合：上游 {upstream} 的交付经后继核验验收通过，本单收货"
-                        ),
-                        parent_id: None,
-                        ctype: CommentType::System,
-                    },
-                ) {
-                    Ok(Some(_)) => {
-                        info!("[BoardReview] issue {issue_id} 接力确认闭合（上游 {upstream}）")
-                    }
-                    Ok(None) => {} // 并发闭合竞态：轮已被关，不落评论
-                    Err(e) => warn!(
-                        "[BoardReview] issue {issue_id} 接力确认闭合落账失败（收货不受影响）：{e}"
-                    ),
-                }
-            }
+            close_relay_round_if_due(store, issue_id, &dispatches);
         }
         ReviewAction::SuggestManual => {
             clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
@@ -2762,10 +3386,12 @@ async fn review_issue(
                         // 记录不在此账本——已迁 board.db `challenge_gate` 表）。
                         let chain_ledger =
                             nemesis_board::ChallengeChainLedger::load(&deps.workspace);
-                        // hash 解析（intake 时效门 IO 组装）：file: 双根
-                        // （主 workspace ∪ 项目档案目录——锚点双检同款）读
-                        // 字节现算；issue: → 单据文本（描述+验收标准）现算；
-                        // 其他形态/解析失败 = None（时效门弹回 + 指引教格式）。
+                        // hash 解析（intake 时效门 IO 组装）：file: 三根
+                        // （主 workspace ∪ 项目档案目录 ∪ 执行根 code/——
+                        // amendment::amendment_target_roots 单一真相源，与
+                        // 生效面 locate 同序）读字节现算；issue: → 单据文本
+                        // （描述+验收标准）现算；其他形态/解析失败 = None
+                        // （时效门弹回 + 指引教格式）。
                         let primary_root = resolve_anchor_root(deps).to_path_buf();
                         let project_root = issue
                             .project_id
@@ -2774,10 +3400,11 @@ async fn review_issue(
                         let resolve_hash = |source: &str| -> Option<String> {
                             if let Some(rel) = source.strip_prefix("file:") {
                                 let rel = rel.trim();
-                                for root in std::iter::once(primary_root.as_path())
-                                    .chain(project_root.as_deref())
-                                {
-                                    if let Ok(abs) = nemesis_board::resolve_subtree_path(root, rel)
+                                for root in amendment::amendment_target_roots(
+                                    &primary_root,
+                                    project_root.as_deref(),
+                                ) {
+                                    if let Ok(abs) = nemesis_board::resolve_subtree_path(&root, rel)
                                         && let Ok(bytes) = std::fs::read(&abs)
                                     {
                                         return Some(nemesis_board::text_hash_of(&bytes));
@@ -3026,6 +3653,42 @@ async fn review_issue(
                                 if block.challenge_type
                                     == nemesis_board::ChallengeType::CapabilityGap
                                 {
+                                    // 标准有效性闸批 5：能力缺口挑战携带不可补
+                                    // 宿主环境实证（ADMIN=NO / 防火墙 / 无 GPU
+                                    // 等，context 闸 + 物理词表双重约束）= 补能
+                                    // 力补不出环境条件——走宿主环境终局分流而非
+                                    // 执行轨道空转（重派/专家阶梯/换人都换不来
+                                    // 管理员权限）。
+                                    let env_evidence = format!(
+                                        "<CHALLENGE>\n{}",
+                                        block
+                                            .constraints
+                                            .iter()
+                                            .map(|c| c.evidence.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    );
+                                    if remediation::match_unfixable_host_env(&env_evidence)
+                                        .is_some()
+                                    {
+                                        let blocked_label = format!(
+                                            "挑战 capability_gap 携带不可补宿主环境实证（修订方向：{}）",
+                                            amendment::clipped(&block.proposal, 120)
+                                        );
+                                        output.reasons.push(format!(
+                                            "挑战受理 capability_gap（环境实证命中物理词表）：{blocked_label}——进入宿主环境分流（不落执行轨道空转）"
+                                        ));
+                                        return handle_env_blocked_flow(
+                                            deps,
+                                            &issue,
+                                            &output,
+                                            &reviewer,
+                                            &human_mention,
+                                            round,
+                                            &env_evidence,
+                                            &blocked_label,
+                                        );
+                                    }
                                     // capability_gap：受理留痕后 fall through——
                                     // 既有执行轨道（FAIL 重派/专家阶梯/熔断）继续
                                     // 处置，修订单回路永不从 capability_gap 建单
@@ -3055,6 +3718,43 @@ async fn review_issue(
                                     );
                                     warn!(
                                         "[BoardReview] issue {issue_id} 能力缺口挑战受理 → 执行轨道继续"
+                                    );
+                                }
+                                if block.challenge_type
+                                    == nemesis_board::ChallengeType::EnvImpossible
+                                {
+                                    // 标准有效性闸批 5：宿主环境不可补壁垒受理
+                                    // 即终局分流（情况 A 自动修订 / 情况 B 停车），
+                                    // 绝不落执行轨道空转重派——环境条件不是重派/
+                                    // 专家阶梯能补的。证据 = 约束证据全文
+                                    //（<CHALLENGE> 前缀 = context 闸声明形态）+
+                                    // 修订方向（物理词匹配在 helper 内）。
+                                    let env_evidence = format!(
+                                        "<CHALLENGE>\n{}\n{}",
+                                        block
+                                            .constraints
+                                            .iter()
+                                            .map(|c| c.evidence.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("\n"),
+                                        block.proposal
+                                    );
+                                    let blocked_label = format!(
+                                        "挑战 env_impossible（宿主环境不可补壁垒；修订方向：{}）",
+                                        amendment::clipped(&block.proposal, 120)
+                                    );
+                                    output.reasons.push(format!(
+                                        "挑战受理 env_impossible：{blocked_label}——进入宿主环境分流"
+                                    ));
+                                    return handle_env_blocked_flow(
+                                        deps,
+                                        &issue,
+                                        &output,
+                                        &reviewer,
+                                        &human_mention,
+                                        round,
+                                        &env_evidence,
+                                        &blocked_label,
                                     );
                                 }
                             }
@@ -3173,6 +3873,28 @@ async fn review_issue(
             {
                 clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
                 if lastcall_eligible {
+                    // 标准有效性闸批 5：声明已携带不可补宿主环境实证
+                    //（REDISPATCH_LOOP 前缀过 context 闸 + 物理词表命中）
+                    // → 不发最后通牒强逼多烧一轮（换人/换法补不出管理员权
+                    // 限），直接进宿主环境终局分流。
+                    let loop_evidence = format!("REDISPATCH_LOOP:{marker}");
+                    if remediation::match_unfixable_host_env(&loop_evidence).is_some() {
+                        let blocked_label =
+                            format!("worker 循环声明携带不可补宿主环境实证（卡点：{marker}）");
+                        output.reasons.push(format!(
+                            "循环声明命中物理词表：{blocked_label}——跳过最后通牒，直接进宿主环境分流"
+                        ));
+                        return handle_env_blocked_flow(
+                            deps,
+                            &issue,
+                            &output,
+                            &reviewer,
+                            &human_mention,
+                            round,
+                            &loop_evidence,
+                            &blocked_label,
+                        );
+                    }
                     // 通牒落板走 add_challenge_nudge（载荷行 = dispatch 注入
                     // 面；通牒史闩 = CHALLENGE_LASTCALL 审计行，批 4 起评论
                     // 不再被机器消费）。
@@ -4306,6 +5028,55 @@ pub(crate) fn race_yield_due(deps: &BoardReviewDeps, issue_id: i64, scene: &str)
     }
 }
 
+/// 接力确认闭合（D6A）共享 helper：本次收货的是一单**未闭合**接力轮的
+/// 交付（最新轮 open）→ 关轮 + 落人读确认评论——上游交付经后继核验通过
+/// 的凭证，同时是自继续计数的打断锚点。无接力轮 / 已闭合（最新轮
+/// confirmed / rejected——reject 退回后上游自纠收货，接力没有确认任何
+/// 东西）= no-op。best-effort：读/关失败不 `?` 中断已完成的收货（收货是
+/// 既成事实，决策审计已在调用方落）。AutoAccept 臂与标准确认 resume
+/// 确认臂（criteria_gate）共用。
+pub(crate) fn close_relay_round_if_due(
+    store: &nemesis_board::store::BoardStore,
+    issue_id: i64,
+    dispatches: &[nemesis_board::models::DispatchRecord],
+) {
+    if let Ok(rounds) = store.list_relay_rounds(issue_id)
+        && relay_closure_due(&rounds)
+        && let Some(latest) = rounds.last()
+    {
+        let upstream = if latest.upstream.trim().is_empty() {
+            // 迁移回落轮上游缺失 → 旧兜底同源（尾派发执行者）。
+            dispatches
+                .last()
+                .map(|d| d.worker_id.clone())
+                .unwrap_or_default()
+        } else {
+            latest.upstream.clone()
+        };
+        match store.close_relay_round(
+            latest.id,
+            nemesis_board::RelayRoundState::Confirmed,
+            NewComment {
+                issue_id,
+                author: Actor::system("board-review"),
+                content: format!(
+                    "✅ 接力确认闭合：上游 {upstream} 的交付经后继核验验收通过，本单收货"
+                ),
+                parent_id: None,
+                ctype: CommentType::System,
+            },
+        ) {
+            Ok(Some(_)) => {
+                info!("[BoardReview] issue {issue_id} 接力确认闭合（上游 {upstream}）")
+            }
+            Ok(None) => {} // 并发闭合竞态：轮已被关，不落评论
+            Err(e) => {
+                warn!("[BoardReview] issue {issue_id} 接力确认闭合落账失败（收货不受影响）：{e}")
+            }
+        }
+    }
+}
+
 /// 决策审计：`auto_decide` 活动落库（决策流视图 `board.audit.list` 的
 /// 数据源；`rollback_decision` 只认本 action）。details = JSON：
 /// `{decision, verdict,..extra}` 合并 + B33 授权血统（单子带 origin 时
@@ -4403,6 +5174,15 @@ mod llm_review;
 mod negotiation;
 mod notify;
 mod parent_project;
+// PRD 定稿验收前置硬对账（标准有效性闸批 2）：product 职能单交付时
+// 确定性机器对账（宿主可行性 × 凑数产物树 × [TOUCH] 越界）先于 AI
+// 语义评审——脏标准当场打回产品单，绝不流进后面的开发/测试单。
+mod prd_gate;
+// 标准确认触点（标准有效性闸批 3）：PRD 评审收货前 + 无 PRD 流程拆解
+// 后挂「标准确认」人工卡——用户原话显式缺口 / 超范围扩展由人裁决
+// （确认/超时默认=带缺口继续；否决=重派返工）。prd 复评闸两臂 +
+// plan 持有计划三臂。
+mod criteria_gate;
 mod prototype_gate;
 mod relay;
 // 自主补救升级链（已停用，流程恢复）：评审环全量回退为停车转人工后
@@ -4425,6 +5205,7 @@ pub mod ripple;
 // 各子模块项经 pub(crate) use 保持原 board_review:crate 内路径不变
 // （子模块均无 pub 项，pub use 会报重导出可见性告警）。
 pub(crate) use anchors::*;
+pub(crate) use criteria_gate::*;
 pub(crate) use decision::*;
 pub(crate) use director::*;
 pub(crate) use evidence::*;

@@ -29,6 +29,85 @@ fn parse_plan_tolerates_markdown_fence_and_prose() {
     assert_eq!(plan[0].title, "任务A");
 }
 
+// ---------------------------------------------------------------------------
+// parse_plan_with_scope：双形态解析（对象主形态 + 裸数组兜底，批 2）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scope_plan_object_shape_carries_expansions() {
+    let raw = r#"{
+        "subs": [
+            {"title":"做计算器界面","description":"GUI 骨架","depends_on":[]},
+            {"title":"写单元测试","description":"核心逻辑测试","depends_on":[0]}
+        ],
+        "scope_expansions": [
+            {"feature":"主题商店","reason":"提升产品观感"}
+        ]
+    }"#;
+    let plan = parse_plan_with_scope(raw).expect("对象形态应通过");
+    assert_eq!(plan.subs.len(), 2);
+    assert_eq!(plan.subs[1].depends_on, vec![0]);
+    assert_eq!(plan.scope_expansions.len(), 1);
+    assert_eq!(plan.scope_expansions[0].feature, "主题商店");
+    assert_eq!(plan.scope_expansions[0].reason, "提升产品观感");
+}
+
+#[test]
+fn scope_plan_bare_array_fallback_yields_empty_expansions() {
+    let raw = "以下是计划：\n```json\n[{\"title\":\"任务A\",\"depends_on\":[]}]\n```";
+    let plan = parse_plan_with_scope(raw).expect("裸数组兜底形态应通过");
+    assert_eq!(plan.subs.len(), 1);
+    assert!(
+        plan.scope_expansions.is_empty(),
+        "裸数组兜底 = 无扩展申报：{:?}",
+        plan.scope_expansions
+    );
+}
+
+#[test]
+fn scope_plan_object_inside_prose_and_fence() {
+    let raw =
+        "拆解如下：\n```json\n{\"subs\":[{\"title\":\"A\"}],\"scope_expansions\":[]}\n```\n完毕。";
+    let plan = parse_plan_with_scope(raw).expect("围栏+杂散文字包裹的对象应被容忍");
+    assert_eq!(plan.subs.len(), 1);
+    assert!(plan.scope_expansions.is_empty());
+}
+
+#[test]
+fn scope_plan_malformed_object_is_error_with_repair_hint() {
+    let err =
+        parse_plan_with_scope(r#"{"subs": [{"title": "A",},]}"#).expect_err("坏 JSON 对象必须报错");
+    assert!(
+        err.message.contains("JSON 解析失败"),
+        "回灌文本须可自纠: {err}"
+    );
+}
+
+#[test]
+fn scope_plan_object_with_empty_subs_is_error() {
+    let err = parse_plan_with_scope(r#"{"subs": [], "scope_expansions": []}"#)
+        .expect_err("空 subs 必须报错");
+    assert!(
+        err.message.contains("至少"),
+        "校验语义与旧契约一致（subs 非空）: {err}"
+    );
+}
+
+#[test]
+fn scope_plan_legacy_parse_drops_expansions() {
+    // 旧签名兼容：对象形态喂 parse_plan 只取 subs，申报丢弃不炸。
+    let raw = r#"{"subs":[{"title":"A"}],"scope_expansions":[{"feature":"X"}]}"#;
+    let subs = parse_plan(raw).expect("旧签名应照常解析对象形态");
+    assert_eq!(subs.len(), 1);
+}
+
+#[test]
+fn scope_expansion_reason_defaults_when_missing() {
+    let raw = r#"{"subs":[{"title":"A"}],"scope_expansions":[{"feature":"只写 feature 的条目"}]}"#;
+    let plan = parse_plan_with_scope(raw).expect("缺 reason 字段应 serde default 宽容");
+    assert_eq!(plan.scope_expansions[0].reason, "");
+}
+
 /// （编写陷阱防线）拆解管线 sanity：AC 内的 ` # ` 注释锚点
 /// 原样透传——planner 产出的 AC 文本逐字落 PlannedSubIssue，不剥离注释
 /// （注释剥离是 anchor 解析层的职责，拆解层不做二次加工）。
@@ -233,13 +312,14 @@ fn planner_user_prompt_renders_sections() {
         &[],
         None,
         None,
+        None,
     );
     assert!(prompt.contains("# 父任务"));
     assert!(prompt.contains("标题：实现登录"));
     assert!(prompt.contains("登录接口 + 前端表单"));
     assert!(prompt.contains("null 用户名返回 400"));
     assert!(!prompt.contains("团队经验"), "空经验不得渲染该段");
-    assert!(prompt.ends_with("只输出 JSON 数组。"));
+    assert!(prompt.ends_with("只输出符合格式的 JSON 对象。"));
 }
 
 #[test]
@@ -249,6 +329,7 @@ fn planner_user_prompt_injects_team_experience() {
         "",
         None,
         &["cargo 镜像用 rsproxy".to_string()],
+        None,
         None,
         None,
     );
@@ -516,6 +597,28 @@ fn system_prompt_declares_requirement_fidelity_and_self_check() {
     }
 }
 
+/// 有效标准三原则（标准有效性闸批 2）：planner 必须声明宿主可行性边界
+/// 与契约对齐原则（PRD 交付物形态与各单 [TOUCH] 契约一致、禁凑数清单
+/// 文件树）——拆解期拦截臆造标准的提示面回归锁。
+#[test]
+fn system_prompt_declares_valid_criteria_principles() {
+    for marker in [
+        "有效标准三原则",
+        "宿主可行性原则",
+        "宿主执行环境事实",
+        "等价证据",
+        "环境缺口",
+        "契约对齐原则",
+        "[TOUCH]",
+        "凑数",
+    ] {
+        assert!(
+            PLANNER_SYSTEM_PROMPT.contains(marker),
+            "system prompt 必须含有效标准三原则标记 {marker}（批 2 机器对账的提示面）"
+        );
+    }
+}
+
 /// 职能框架同步钉：完整形态 `planner_system_prompt()`（基础契约 +
 /// 拆解方法论段）必须 (a) 在 schema 里声明 `required_profession` 字段，
 /// (b) 值域清单逐 slug 覆盖 nemesis-prompts 内置目录 CATALOG——prompt 是
@@ -564,7 +667,7 @@ fn planner_prompt_under_soft_budget() {
 #[test]
 fn planner_user_prompt_renders_cluster_profile() {
     let profile = "- Alex [role=worker tags=python]\n- Bob [role=worker tags=node]";
-    let prompt = build_planner_user_prompt("标题", "描述", None, &[], Some(profile), None);
+    let prompt = build_planner_user_prompt("标题", "描述", None, &[], Some(profile), None, None);
     assert!(prompt.contains("# 可用执行节点"));
     assert!(prompt.contains("Alex"));
     assert!(prompt.contains("拆解必须"), "约束语必须出现");
@@ -572,7 +675,7 @@ fn planner_user_prompt_renders_cluster_profile() {
 
 #[test]
 fn planner_user_prompt_no_profile_no_section() {
-    let prompt = build_planner_user_prompt("标题", "描述", None, &[], None, None);
+    let prompt = build_planner_user_prompt("标题", "描述", None, &[], None, None, None);
     assert!(!prompt.contains("可用执行节点"), "无画像不得渲染空段");
 }
 
@@ -581,7 +684,7 @@ fn planner_user_prompt_no_profile_no_section() {
 #[test]
 fn planner_user_prompt_injects_project_exec_root_note() {
     let ctx = nemesis_prompts::board::project_exec_root_note(r"C:\proj\计算器4");
-    let prompt = build_planner_user_prompt("标题", "描述", None, &[], None, Some(&ctx));
+    let prompt = build_planner_user_prompt("标题", "描述", None, &[], None, Some(&ctx), None);
     assert!(prompt.contains("# 项目目录与执行根"));
     assert!(prompt.contains(r"C:\proj\计算器4"), "项目目录路径必须在场");
     assert!(
@@ -597,8 +700,8 @@ fn planner_user_prompt_injects_project_exec_root_note() {
 /// None / 空串 = 零注入字节：prompt 与历史形态一致（非项目单保 prompt cache）。
 #[test]
 fn planner_user_prompt_no_project_context_zero_injection() {
-    let baseline = build_planner_user_prompt("标题", "描述", None, &[], None, None);
-    let empty = build_planner_user_prompt("标题", "描述", None, &[], None, Some("   "));
+    let baseline = build_planner_user_prompt("标题", "描述", None, &[], None, None, None);
+    let empty = build_planner_user_prompt("标题", "描述", None, &[], None, Some("   "), None);
     assert_eq!(baseline, empty, "空串 project_context 不得产生任何字节");
     assert!(!baseline.contains("执行根"), "无注入不得出现执行根段");
 }
@@ -706,6 +809,56 @@ fn three_way_shared_touch_reports_all_pairs() {
         err.message.matches("没有依赖边").count(),
         3,
         "0-1/0-2/1-2 三对全列: {err}"
+    );
+}
+
+/// 传递串行（链上穿插中间任务）放行：0 初稿 → 1 评审 → 2 定稿同写
+/// prd.md，0-2 无直接边但传递可达（拓扑序强制先后）——planner 自然
+/// 计划形态，直接边检查曾误杀（2026-12-09 NB-17 真机 18/18 误拒实证）。
+#[test]
+fn shared_touch_transitive_chain_is_accepted() {
+    let raw = r#"[
+        {"title":"PRD 初稿","acceptance_criteria":"[TOUCH] docs/prd.md","depends_on":[]},
+        {"title":"可测性评审","acceptance_criteria":"评审通过后放行","depends_on":[0]},
+        {"title":"整改定稿","acceptance_criteria":"[TOUCH] docs/prd.md","depends_on":[1]}
+    ]"#;
+    let plan = parse_plan(raw).expect("传递串行应放行（有依赖链=不并行）");
+    assert_eq!(plan.len(), 3);
+}
+
+/// 长链 + 分支汇合形态（真实 planner 输出形状）放行：main.rs 由 8 骨架
+/// → 9 锁文件 → 10 核心 → 11 集成四段链串行（11 触 main.rs，8 也触），
+/// 8-11 传递可达；另一路径组（a.md/b.md 各自独立）不干扰。
+#[test]
+fn shared_touch_long_chain_with_branches_is_accepted() {
+    let raw = r#"[
+        {"title":"骨架","acceptance_criteria":"[TOUCH] src/main.rs","depends_on":[]},
+        {"title":"锁文件","acceptance_criteria":"锁定依赖版本","depends_on":[0]},
+        {"title":"核心","acceptance_criteria":"实现计算","depends_on":[1]},
+        {"title":"集成","acceptance_criteria":"[TOUCH] src/main.rs","depends_on":[2]},
+        {"title":"文档A","acceptance_criteria":"[TOUCH] a.md","depends_on":[]},
+        {"title":"文档B","acceptance_criteria":"[TOUCH] b.md","depends_on":[]}
+    ]"#;
+    parse_plan(raw).expect("0-3 传递串行应放行；独立路径组不受影响");
+}
+
+/// 混合形态：一对传递串行放行、另一对真并行仍拦——报错只点名无序对。
+#[test]
+fn mixed_transitive_and_parallel_only_reports_parallel_pair() {
+    let raw = r#"[
+        {"title":"初稿","acceptance_criteria":"[TOUCH] docs/p.md","depends_on":[]},
+        {"title":"定稿","acceptance_criteria":"[TOUCH] docs/p.md","depends_on":[0]},
+        {"title":"并行甲","acceptance_criteria":"[TOUCH] q.h","depends_on":[]},
+        {"title":"并行乙","acceptance_criteria":"[TOUCH] q.h","depends_on":[]}
+    ]"#;
+    let err = parse_plan(raw).expect_err("q.h 真并行仍须拦下");
+    assert!(
+        !err.message.contains("docs/p.md"),
+        "传递串行对不得误报: {err}"
+    );
+    assert!(
+        err.message.contains("q.h") && err.message.contains("第 2 和第 3"),
+        "只点名真并行对 2-3: {err}"
     );
 }
 
@@ -958,6 +1111,7 @@ fn planner_prompt_declares_required_capabilities_contract() {
         None,
         &[],
         Some("节点甲 role=worker tags=rust caps=chrome,docker"),
+        None,
         None,
     );
     assert!(

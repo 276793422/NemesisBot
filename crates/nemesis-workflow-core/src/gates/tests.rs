@@ -363,6 +363,7 @@ fn 闸五_计划闸_待确认臂带plan提示与ttl() {
                 ..nemesis_board::PlannedSubIssue::default()
             }],
             downgrades: Vec::new(),
+            scope_expansions: Vec::new(),
             created_at: std::time::Instant::now(),
         },
     );

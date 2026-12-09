@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nemesis_board::PlannedSubIssue;
+use nemesis_board::{PlannedSubIssue, ScopeExpansion};
 
 // ---------------------------------------------------------------------------
 // ⑩ plan 两段式拆解运行态（Swarm）
@@ -27,6 +27,10 @@ pub struct PlanPreview {
     /// 末轮宽和降级明细：`(子单序号, 原始非法值)`——人工确认发车时
     /// 随 confirm_plan 落系统评论（auto_confirm 直发路径同源）。
     pub downgrades: Vec<(usize, String)>,
+    /// planner 输出的越权扩展申报（标准有效性闸批 2：超出用户原话的
+    /// 重型功能扩展）——预览投影/`board.plan_ready` 事件透传给确认面，
+    /// 批 3 确认闸情况 2 判定数据源。空 = 无申报。
+    pub scope_expansions: Vec<ScopeExpansion>,
     pub created_at: std::time::Instant,
 }
 

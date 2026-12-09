@@ -1123,3 +1123,72 @@ fn amendment_review_prompt_declares_anchor_coarse_contract() {
     );
     assert!(rp.contains("anchor_question"));
 }
+
+/// 三根定位（真机 NB-39 R2 实证根修）：code/ 在场项目，target 不含 code/
+/// 前缀（执行根形态）经第三根命中；含 code/ 前缀（档案目录形态，与源单
+/// AC 锚点同形态）经第二根命中——同文件两形态定位等价；三根全 miss =
+/// 诚实拒（修订不凭空造文件）。
+#[test]
+fn locate_amendment_target_triple_root_and_all_miss() {
+    let (deps, _ws) = crate::board_review::tests::review_deps("am-locate3");
+    let store = deps.store.as_ref();
+    let (project, proj_dir) = board_project_with_dir(store, &deps.home, "locate3", true);
+    std::fs::create_dir_all(proj_dir.join("code").join("docs")).unwrap();
+    std::fs::write(proj_dir.join("code").join("docs").join("report.md"), "x").unwrap();
+    let primary = deps.workspace.clone();
+    let proj_root = project_archive_root(project.directory.as_deref()).unwrap();
+    // 执行根形态（schema 示例同款，不含 code/ 前缀）→ 第三根命中。
+    let expected = proj_dir
+        .join("code")
+        .join("docs")
+        .join("report.md")
+        .canonicalize()
+        .unwrap();
+    let hit = locate_amendment_target(&primary, Some(&proj_root), "docs/report.md").unwrap();
+    assert_eq!(hit, expected);
+    // 档案目录形态（AC 锚点同款，含 code/ 前缀）→ 第二根命中，同一文件。
+    let hit2 = locate_amendment_target(&primary, Some(&proj_root), "code/docs/report.md").unwrap();
+    assert_eq!(hit2, hit);
+    // 三根全 miss → 诚实拒。
+    let err = locate_amendment_target(&primary, Some(&proj_root), "docs/absent.md").unwrap_err();
+    assert!(err.contains("三根均未命中"), "{err}");
+    // 非项目（无档案目录）= 单根：档案目录下的文件不可达（行为与旧实现一致）。
+    assert!(locate_amendment_target(&primary, None, "docs/report.md").is_err());
+}
+
+/// 评审提示词 files 节必须带 target 三根语义注记（真机 NB-39 R1 实证：
+/// 评审 LLM 缺语义依据时自行发明「工作区根 = code/」并要求改写合法
+/// target——注记在场即堵死该失败模式）。
+#[test]
+fn amendment_review_prompt_declares_target_root_semantics() {
+    let (deps, _ws) = crate::board_review::tests::review_deps("am-prompt-roots");
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "根语义注记源单");
+    let order = amendment_order_in_review(store, &source, None);
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&deps.workspace);
+    let chain = ledger.open_chain(source.id, order.id);
+    let block = nemesis_board::AmendmentBlock {
+        files: vec![nemesis_board::AmendmentFile {
+            target: "file:docs/report.md".into(),
+            staged: "report.revised.md".into(),
+        }],
+        ..Default::default()
+    };
+    let prompt = build_amendment_review_prompt(
+        &source,
+        &order,
+        &chain,
+        3,
+        &block,
+        Path::new("nonexistent-scratch"),
+        "交付正文",
+    );
+    assert!(
+        prompt.contains("三根依次定位"),
+        "files 节必须带三根定位语义注记"
+    );
+    assert!(
+        prompt.contains("不得以路径形态为由要求改写或判 FAIL"),
+        "files 节必须带评审不得纠偏合法 target 的禁令"
+    );
+}

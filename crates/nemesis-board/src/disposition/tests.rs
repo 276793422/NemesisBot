@@ -231,6 +231,7 @@ fn classify_review_gap_priority_order() {
         intent_anchor_coarse: None,
         anchor_question: None,
         split_vote,
+        scope_expansions: Vec::new(),
     };
 
     // 1-1-1 竞争分裂（split_vote，决议一/二核心场景）→ 判据不可判定。

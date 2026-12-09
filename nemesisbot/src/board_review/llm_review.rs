@@ -488,6 +488,7 @@ pub(super) fn aggregate_verdicts(
         intent_anchor_coarse,
         anchor_question,
         split_vote,
+        scope_expansions: Vec::new(),
     }
 }
 

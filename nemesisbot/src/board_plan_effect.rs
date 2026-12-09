@@ -74,6 +74,20 @@ use nemesis_workflow_core::plan_chain::{
 /// 绑定目录（调用方查 store 传入）；Some 时渲染执行根事实段进拆解材料
 /// （判据出生即按 code/ 布局写，激活 PLANNER_SYSTEM_PROMPT code/ 段适用
 /// 前提）。None = 零注入（非项目单 prompt 字节与历史一致）。
+///
+/// `host_env`（标准有效性闸批 1）：宿主执行环境事实（探测 + config 现读
+/// 开关，调用方经 `board_host_env::host_env_facts` 组装）。Some 时：
+/// ①渲染 `# 宿主执行环境事实` 段进拆解材料；②严格轮（round 0/1）解析
+/// 成功后跑 `host_env_feasibility_scan`——AI 臆造违规（用户未提的超宿主
+/// 硬实测）直接回灌 planner 自纠，不落库；宽和轮（round 2）只告警留痕。
+/// 用户原话明确提出的缺口（`user_explicit_gaps`）不拦（批 3 确认闸
+/// 数据源）。None = 零注入 + 跳过扫描（存量测试字节与历史一致）。
+///
+/// 返回值第三元 `scope_expansions`（标准有效性闸批 2）：planner 输出的
+/// 越权扩展申报（超出用户原话的重型功能扩展）——严格轮取自对象形态
+/// `scope_expansions` 字段，宽和轮取自宽和解析；批 3 确认闸情况 2 判定
+/// 数据源（经 PlanPreview 缓存与 `board.plan_ready` 事件透传）。
+#[allow(clippy::too_many_arguments)]
 pub async fn run_planner(
     agent_loop: &Arc<AgentLoop>,
     parent: &nemesis_board::Issue,
@@ -82,7 +96,16 @@ pub async fn run_planner(
     discussion_wait_secs: Option<u32>,
     model_swap: Option<&(std::sync::Arc<dyn LlmProvider>, String)>,
     project_directory: Option<&str>,
-) -> Result<(Vec<nemesis_board::PlannedSubIssue>, Vec<(usize, String)>), String> {
+    host_env: Option<&nemesis_board::HostEnvFacts>,
+) -> Result<
+    (
+        Vec<nemesis_board::PlannedSubIssue>,
+        Vec<(usize, String)>,
+        Vec<nemesis_board::ScopeExpansion>,
+    ),
+    String,
+> {
+    let host_env_context = host_env.map(nemesis_board::render_host_env_facts);
     let mut prompt = nemesis_board::build_planner_user_prompt(
         &parent.title,
         &parent.description,
@@ -93,6 +116,7 @@ pub async fn run_planner(
             .filter(|d| !d.trim().is_empty())
             .map(nemesis_prompts::board::project_exec_root_note)
             .as_deref(),
+        host_env_context.as_deref(),
     );
     if let Some(secs) = discussion_wait_secs {
         // 等待事件化 2026-12-02 批 4：节奏模板条件注入——本地档（无集群
@@ -151,7 +175,7 @@ pub async fn run_planner(
                             lp.downgraded
                         );
                     }
-                    Ok((lp.plan, lp.downgraded))
+                    Ok((lp.plan, lp.downgraded, lp.scope_expansions))
                 }
                 Err(e) => {
                     let msg = e.message;
@@ -159,8 +183,44 @@ pub async fn run_planner(
                 }
             };
         }
-        match nemesis_board::parse_plan(&raw) {
-            Ok(subs) => return Ok((subs, Vec::new())),
+        match nemesis_board::parse_plan_with_scope(&raw) {
+            Ok(plan) => {
+                let subs = plan.subs;
+                // 标准有效性闸（批 1）：严格轮解析成功后跑宿主环境可行性
+                // 扫描——AI 臆造违规回灌自纠（不消耗解析轮预算语义：本轮
+                // 已解析成功，回灌走剩余轮）；干净/仅用户原话缺口 → 放行
+                // （缺口是批 3 确认闸数据源，不是拦截面）。
+                if let Some(env) = host_env {
+                    let texts: Vec<String> = subs
+                        .iter()
+                        .map(|s| {
+                            format!("{}\n{}\n{}", s.title, s.description, s.acceptance_criteria)
+                        })
+                        .collect();
+                    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+                    let scan = nemesis_board::host_env_feasibility_scan(
+                        &refs,
+                        env,
+                        Some(&parent.description),
+                    );
+                    if !scan.violations.is_empty() {
+                        prompt.push_str(&format!(
+                            "\n\n---\n\n{}\n\n请修正后重新输出：只输出符合格式的 \
+                             JSON（{{\"subs\": [...], \"scope_expansions\": [...]}} \
+                             对象或子任务 JSON 数组），不要任何其他文字或解释。",
+                            scan.render()
+                        ));
+                        tracing::warn!(
+                            "[Board] planner 严格轮环境可行性扫描命中 {} 条 AI 臆造违规，回灌自纠 issue={}",
+                            scan.violations.len(),
+                            parent.id
+                        );
+                        last_err = "宿主环境可行性扫描命中违规".to_string();
+                        continue;
+                    }
+                }
+                return Ok((subs, Vec::new(), plan.scope_expansions));
+            }
             Err(e) => {
                 // 重试轮在基提示词**之后追加**回灌段（任务卡/等待预算/R-9
                 // 约束/集群画像全部保留）——此前整段替换成 build_retry_prompt
@@ -985,7 +1045,7 @@ pub async fn execute_plan_chain(
         .and_then(|pid| store.get_project(pid).ok())
         .and_then(|p| p.directory)
         .filter(|d| !d.trim().is_empty());
-    let (subs, downgrades) = match run_planner(
+    let (subs, downgrades, scope_expansions) = match run_planner(
         &agent_loop,
         &issue,
         team_experience,
@@ -993,14 +1053,15 @@ pub async fn execute_plan_chain(
         Some(board_discussion_wait_secs(home)),
         plan_model_swap.as_ref(),
         project_directory.as_deref(),
+        Some(&crate::board_host_env::host_env_facts(home)),
     )
     .await
     {
-        Ok((subs, downgrades)) => {
+        Ok((subs, downgrades, scope_expansions)) => {
             // U-B：planner 成功 = 端点活证据（连击清零/封存解除——生产里
             // 封存期到不了这里：入口闸已拦）。
             record_llm_success(&ub_cfg);
-            (subs, downgrades)
+            (subs, downgrades, scope_expansions)
         }
         Err(e) => {
             // U-B：planner 失败喂封存判定；恰好触发封存 = 全部在途工作写
@@ -1281,6 +1342,143 @@ pub async fn execute_plan_chain(
             }
         }
     }
+    // 标准确认闸（标准有效性闸批 3，无 PRD 流程挂点）：拆解产出命中
+    // 「用户原话显式缺口（情况 1）」或「超范围扩展申报（情况 2）」→ 挂
+    // 标准确认卡，完整计划持有（无 TTL，卡即窗口），plan_ready 不发、
+    // 预览缓存不落、auto_confirm 不走——人裁决后才继续（确认/超时默认 =
+    // 按持有计划发车；砍扩展/否决 = 按用户原话范围重拆）。AI 臆造违规
+    // 在 PRD 流程已由批 2 prd_gate 当场打回；此处 violations 臂是无 PRD
+    // 流程的机器对账兜底（同样进卡，人看得见）。卡挂失败 = fail-closed
+    // 整链报错（闸失效不该静默放行脏标准进派发）。
+    {
+        let env = crate::board_host_env::host_env_facts(home);
+        let mut texts: Vec<String> = Vec::new();
+        for s in &subs {
+            texts.push(s.description.clone());
+            texts.push(s.acceptance_criteria.clone());
+        }
+        let text_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        // 无 PRD 流程：父单自身 description 就是用户原始需求原文（planner
+        // 的直接输入；与 prd_gate 的 parent-desc 推导链不同源——这里没有
+        // 上游单据）。
+        let scan = nemesis_board::host_env_feasibility_scan(
+            &text_refs,
+            &env,
+            Some(issue.description.trim()),
+        );
+        let mut gaps: Vec<String> = scan.user_explicit_gaps.clone();
+        for v in &scan.violations {
+            gaps.push(format!("（机器对账）[{}] {}", v.pattern_id, v.evidence));
+        }
+        let expansions_json: Vec<serde_json::Value> = scope_expansions
+            .iter()
+            .map(|e| serde_json::json!({ "feature": e.feature, "reason": e.reason }))
+            .collect();
+        if !gaps.is_empty() || !expansions_json.is_empty() {
+            let payload = serde_json::json!({
+                "origin": "plan_confirm",
+                "gaps": gaps,
+                "expansions": expansions_json,
+                "plan_id": plan_id,
+            })
+            .to_string();
+            let cfg = live_attendance_config();
+            let card = {
+                // 卡挂失败前先别动持有表（失败臂里回滚）。
+                nemesis_web::handlers::board::touchpoints::create_criteria_card(
+                    store,
+                    &cfg,
+                    &actor,
+                    issue.id,
+                    issue.project_id,
+                    &payload,
+                )
+            };
+            match card {
+                Ok(tp) => {
+                    CRITERIA_HELD_PLANS.lock().insert(
+                        issue.id,
+                        HeldPlan {
+                            plan_id: plan_id.to_string(),
+                            subs: subs.clone(),
+                            downgrades: downgrades.clone(),
+                        },
+                    );
+                    let gap_render = if gaps.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "\n**宿主环境缺口（用户原话显式，bot 无权代删）**：\n{}",
+                            gaps.iter()
+                                .map(|g| format!("- {g}"))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        )
+                    };
+                    let exp_render = if scope_expansions.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "\n**超出你原话范围的扩展（planner 申报）**：\n{}",
+                            scope_expansions
+                                .iter()
+                                .map(|e| format!("- {}（{}）", e.feature, e.reason))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        )
+                    };
+                    if let Err(ce) = store.add_comment(NewComment {
+                        issue_id: issue.id,
+                        author: Actor::system("board"),
+                        content: format!(
+                            "📐 拆解出的验收标准需要你确认（{plan_id}）：{gap_render}{exp_render}\n\n请到工作台处理「标准确认」卡：确认=按计划发车（缺口照干）；砍扩展/否决=按你的原话范围重新拆解。超时默认：{}",
+                            if scope_expansions.is_empty() {
+                                "接受缺口继续"
+                            } else {
+                                "砍掉扩展只按原话干"
+                            },
+                        ),
+                        parent_id: None,
+                        ctype: CommentType::System,
+                    }) {
+                        tracing::warn!(
+                            "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
+                            issue.id
+                        );
+                    }
+                    if let Some(hub) = hub {
+                        hub.publish(
+                            "board.criteria_confirm",
+                            serde_json::json!({
+                                "plan_id": plan_id,
+                                "issue_id": issue.id,
+                                "touchpoint_id": tp.id,
+                            }),
+                        );
+                    }
+                    return Ok(serde_json::json!({
+                        "status": "criteria_confirm",
+                        "touchpoint_id": tp.id,
+                        "kind": "criteria",
+                        "phase": "criteria-confirm",
+                        "message": "标准确认卡已挂起（工作台处理；确认后按持有计划发车，砍扩展/否决后按用户原话范围重拆）",
+                    }));
+                }
+                Err(e) => {
+                    // fail-closed：卡挂不起来 = 确认窗口不存在，脏标准不能
+                    // 静默放行进派发。整链诚实报错（拆解评论已在上游发过
+                    // 「已开始拆解」，这里补一条失败评论给入口）。
+                    tracing::warn!(
+                        "[Board] 标准确认卡挂起失败 issue={}：{e}（整链 fail-closed 报错）",
+                        issue.id
+                    );
+                    return Err(format!(
+                        "标准确认卡挂起失败：{e}（确认窗口不存在，不静默放行；请稍后重拆）"
+                    ));
+                }
+            }
+        }
+    }
     let count = subs.len();
     // 旗标前置：plan_ready 载荷要带 auto_confirm（前端据此直接进
     // 「发车中」态而不是渲染确认按钮），故先读后发。
@@ -1301,6 +1499,7 @@ pub async fn execute_plan_chain(
                 issue_id: issue.id,
                 subs: subs.clone(),
                 downgrades: downgrades.clone(),
+                scope_expansions: scope_expansions.clone(),
                 created_at: std::time::Instant::now(),
             },
         );
@@ -1317,6 +1516,7 @@ pub async fn execute_plan_chain(
                 "plan_id": plan_id,
                 "issue_id": issue.id,
                 "subs": subs.clone(),
+                "scope_expansions": scope_expansions.clone(),
                 "auto_confirm": auto_confirm,
             }),
         );
@@ -1474,6 +1674,195 @@ pub async fn execute_plan_chain(
                 "拆解完成但自动发车失败：{e}（预览已保留，可人工确认）"
             ))
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 标准确认触点（标准有效性闸批 3，无 PRD 流程）：持有计划 + 确认后续跑
+// ---------------------------------------------------------------------------
+
+/// 标准确认闸持有的完整计划（无 PRD 流程确认卡期间挂起）。卡片本身是
+/// 窗口（与规格窗同档语义）；刻意不进 [`PLAN_CACHE`]——PLAN_TTL 600s
+/// 远小于 criteria 触点超时窗（默认 12h），复用缓存会让超时前预览静默
+/// 失效。entries 按 issue_id 键（同单重拆 replace-on-insert）；收口
+/// （确认/砍扩展/否决）臂 pop。
+#[derive(Debug, Clone)]
+pub(crate) struct HeldPlan {
+    pub plan_id: String,
+    pub subs: Vec<nemesis_board::PlannedSubIssue>,
+    pub downgrades: Vec<(usize, String)>,
+}
+
+pub(crate) static CRITERIA_HELD_PLANS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<i64, HeldPlan>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+/// 标准确认续跑（无 PRD 流程三臂；由 board_review::criteria_gate 路由，
+/// web touchpoints 收口漏斗经 S4 槽回调）。`action` = confirm /
+/// timeout_default（payload 派生后仍落此词表）→ 按持有计划发车；
+/// cut_expansions / veto_local → 注入方向修订 + 按用户原话范围重拆。
+pub(crate) fn criteria_plan_resume(
+    store: &Arc<BoardStore>,
+    agent_loop: Option<Arc<AgentLoop>>,
+    cluster: Option<Arc<nemesis_cluster::cluster::Cluster>>,
+    hub: Option<Arc<EventHub>>,
+    home: Option<&std::path::Path>,
+    issue_id: i64,
+    action: &str,
+    reason: &str,
+) -> Result<(), String> {
+    match action {
+        "confirm" | "proceed_with_gaps" => {
+            // 确认/超时默认（proceed_with_gaps）：摘持有计划按原样发车
+            // （镜像 execute_plan_chain auto_confirm 臂——候选池/执行面
+            // 现构，父单状态机由 confirm_plan 权威推进）。
+            let held = CRITERIA_HELD_PLANS.lock().remove(&issue_id);
+            let Some(held) = held else {
+                // 进程重启 = 内存持有表丢失（诚实路径：人工重拆，不猜）。
+                let msg = "📐 标准确认收到，但持有计划已丢失（进程重启）：请重新拆解（issue.plan）后确认发车";
+                let _ = store.add_comment(NewComment {
+                    issue_id,
+                    author: Actor::system("board"),
+                    content: msg.to_string(),
+                    parent_id: None,
+                    ctype: CommentType::System,
+                });
+                return Err("持有计划已丢失（标准确认卡跨进程重启无效），请重新拆解".to_string());
+            };
+            let issue = store.get_issue(issue_id)?;
+            let candidates = cluster
+                .as_ref()
+                .map(|c| {
+                    nemesis_workflow_core::selector::merge_granted_tags(
+                        store,
+                        project_dispatch_candidates(c),
+                    )
+                })
+                .unwrap_or_default();
+            let backend_of = |t: &str| nemesis_workflow_core::backend::owning_backend_for_remote(t);
+            let subs = held.subs;
+            let downgrades = held.downgrades;
+            let count = subs.len();
+            match confirm_plan(
+                store,
+                &candidates,
+                &backend_of,
+                &issue,
+                subs,
+                &Actor::system("board"),
+                &downgrades,
+            ) {
+                Ok(mut out) => {
+                    if let Err(ce) = store.add_comment(NewComment {
+                        issue_id,
+                        author: Actor::system("board"),
+                        content: format!(
+                            "📐 标准确认通过（缺口已留档照干）：{} 子单已建，{} 已派",
+                            out.get("created")
+                                .and_then(|v| v.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0),
+                            out.get("dispatched").and_then(|v| v.as_u64()).unwrap_or(0),
+                        ),
+                        parent_id: None,
+                        ctype: CommentType::System,
+                    }) {
+                        tracing::warn!("[Board] 系统评论落库失败 issue={issue_id}：{ce}");
+                    }
+                    if let Err(ae) = store.add_activity(
+                        issue_id,
+                        &Actor::system("board"),
+                        "auto_decide",
+                        Some(
+                            &serde_json::json!({
+                                "decision": "criteria_confirm_dispatch",
+                                "verdict": "plan",
+                                "subs": count,
+                            })
+                            .to_string(),
+                        ),
+                    ) {
+                        tracing::warn!("[Board] auto_decide 活动落库失败 issue={issue_id}：{ae}");
+                    }
+                    nemesis_workflow_core::funnel::archive_handoff_best_effort(&issue.number);
+                    out["status"] = serde_json::json!("dispatched");
+                    out["plan_id"] = serde_json::json!(held.plan_id);
+                    out["subs"] = serde_json::json!(count);
+                    tracing::info!("[Board] 标准确认发车 issue={issue_id} subs={count}");
+                    Ok(())
+                }
+                Err(e) => {
+                    let err_short: String = e.chars().take(200).collect();
+                    let _ = store.add_comment(NewComment {
+                        issue_id,
+                        author: Actor::system("board"),
+                        content: format!("⚠️ 标准确认通过但发车失败：{err_short}（子单若部分已建请人工核对后重试/重拆）"),
+                        parent_id: None,
+                        ctype: CommentType::System,
+                    });
+                    if let Some(hub) = hub {
+                        hub.publish(
+                            "board.plan_failed",
+                            serde_json::json!({
+                                "plan_id": held.plan_id,
+                                "issue_id": issue_id,
+                                "error": format!("标准确认发车失败：{e}"),
+                            }),
+                        );
+                    }
+                    Err(format!("标准确认发车失败：{e}"))
+                }
+            }
+        }
+        "cut_expansions" | "veto_local" => {
+            // 砍扩展 / 否决：摘持有计划（废）→ 注入方向修订段 → 按用户
+            // 原话范围重拆（S1 spawn 全新链；planner 的 scope_expansions
+            // 申报面对注入后的原话纪律段如实收敛或再次申报——再申报再挂
+            // 卡，人循环裁决，无自动放行）。
+            let _dropped = CRITERIA_HELD_PLANS.lock().remove(&issue_id);
+            let mut issue = store.get_issue(issue_id)?;
+            let directive = match action {
+                "cut_expansions" => format!(
+                    "\n\n## 📐 标准确认修订（人工裁决）\n\n以下扩展**超出我的原话范围**，已裁决砍掉，实现时不得包含（再次申报将被再次确认）：\n\n{reason}\n\n请严格按上方原话范围拆解，不做任何未声明的扩展。"
+                ),
+                _ => format!(
+                    "\n\n## 📐 标准确认修订（人工裁决）\n\n本人否决了当前拆解结果，原因：{reason}\n\n请严格按上方原话范围重新拆解，砍掉一切未声明的扩展与不可行判据。"
+                ),
+            };
+            issue.description.push_str(&directive);
+            if let Err(pe) = store.update_issue(
+                issue.id,
+                &nemesis_board::IssuePatch {
+                    description: Some(issue.description.clone()),
+                    ..Default::default()
+                },
+                &Actor::system("board"),
+            ) {
+                tracing::warn!("[Board] 标准确认修订段写回失败 issue={issue_id}：{pe}");
+            }
+            // 裁决评论已由 web 收口漏斗落（↩️/✂️ 形态），续跑侧不重复——
+            // 这里只做方向注入 + 重拆。
+            let agent_loop = agent_loop.ok_or_else(|| {
+                "主 agent 未就绪，无法重新拆解（稍后在工作台重试或手动 issue.plan）".to_string()
+            })?;
+            let plan_id = format!("plan-{}-{}", issue.id, now_ms());
+            let cfg = nemesis_workflow_core::plan_chain::plan_chain_cfg(home);
+            let env = Arc::new(PlanChainEnv {
+                store: store.clone(),
+                cluster,
+                agent_loop,
+                issue,
+                actor: Actor::system("board"),
+                home: home.map(std::path::Path::to_path_buf),
+                hub,
+                estop: None,
+            });
+            spawn_plan_chain(env, plan_id, 1, cfg);
+            Ok(())
+        }
+        other => Err(format!(
+            "未知标准确认续跑动作 \"{other}\"（可选：confirm / proceed_with_gaps / cut_expansions / veto_local）"
+        )),
     }
 }
 

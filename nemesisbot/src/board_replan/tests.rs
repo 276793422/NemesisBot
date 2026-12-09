@@ -723,6 +723,7 @@ fn prompt_carries_evidence_materials() {
         &children,
         &deps.store,
         "sweep_freeze（触发单 NB-2）",
+        None,
     );
     assert!(p.contains("触发源：sweep_freeze（触发单 NB-2）"), "{p}");
     assert!(p.contains("## 根任务背景"));
@@ -799,7 +800,7 @@ fn replan_user_prompt_injects_exec_root_note_for_project_issue() {
             ..Default::default()
         })
         .unwrap();
-    let prompt = build_replan_user_prompt(&root, &[], &deps.store, "评审连续 FAIL");
+    let prompt = build_replan_user_prompt(&root, &[], &deps.store, "评审连续 FAIL", None);
     assert!(
         prompt.contains("# 项目目录与执行根"),
         "项目单重规划 prompt 必须含执行根段: {prompt}"
@@ -821,7 +822,7 @@ fn replan_user_prompt_no_exec_root_note_for_non_project_issue() {
     let (deps, dir) = replan_deps("replan_exec_root_none");
     let creator = Actor::system("board");
     let root = mk_issue(&deps.store, "根单", None, &creator);
-    let prompt = build_replan_user_prompt(&root, &[], &deps.store, "评审连续 FAIL");
+    let prompt = build_replan_user_prompt(&root, &[], &deps.store, "评审连续 FAIL", None);
     assert!(
         !prompt.contains("执行根"),
         "非项目单不得出现执行根段: {prompt}"

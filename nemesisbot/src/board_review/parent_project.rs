@@ -224,6 +224,13 @@ pub(super) async fn review_parent_issue(
         prompt.push('\n');
         prompt.push_str(&nemesis_prompts::board::project_exec_root_note(&dir));
     }
+    // 宿主环境事实段（标准有效性闸批 1）：父单收口评审裁决子单差距是否
+    // 可接受前，先看宿主机器事实。allow=true 时 render 返回 None——与
+    // planner/replan/子单评审同源口径：显式放行则全链不注入约束。
+    if let Some(env_ctx) = crate::board_host_env::host_env_context(Some(&deps.home)) {
+        prompt.push('\n');
+        prompt.push_str(&env_ctx);
+    }
 
     // 测试结论汇总（技术总监机制计划批 5，收口判据归位）：实单测试
     // 结论面显式进收口评审输入——FAIL 项评审判据必须逐条回应（绿灯
@@ -234,21 +241,29 @@ pub(super) async fn review_parent_issue(
         let rows: Vec<String> = nemesis_board::scan_project_test_verdicts(store, pid)
             .iter()
             .map(|(n, v, acs)| {
+                // 第三字段按结论取对应清单（批 5）：Blocked=受阻项、其余=未
+                // 通过项；措辞随结论走（受阻≠未通过，语义不混装）。
+                let tag = if *v == nemesis_board::TestVerdict::Blocked {
+                    "受阻"
+                } else {
+                    "未通过"
+                };
                 format!(
                     "- {n}: {}{}",
                     v.as_str(),
                     if acs.is_empty() {
                         String::new()
                     } else {
-                        format!("（未通过：{}）", acs.join("、"))
+                        format!("（{tag}：{}）", acs.join("、"))
                     }
                 )
             })
             .collect();
         prompt.push_str(&format!(
             "\n## 实单测试结论（客观数据，判定必须与之一致）\n{}\n\
-             存在 FAIL 结论时：未修复前不得判 PASS；若认为该项已被后续修复覆盖，\
-             必须指明修复单据号与复测证据。\n",
+             存在 FAIL/BLOCKED 结论时：未修复/未解除受阻前不得判 PASS；若认为\
+             该项已被后续修复覆盖，必须指明修复单据号与复测证据；BLOCKED = \
+             环境/权限受阻未经真实验证，不得视作已达成。\n",
             rows.join("\n")
         ));
     }
@@ -393,6 +408,7 @@ pub(super) async fn review_parent_issue(
             intent_anchor_coarse: None,
             anchor_question: None,
             split_vote: false,
+            scope_expansions: Vec::new(),
         }
     } else {
         if !anchor_results.is_empty() {
@@ -1174,19 +1190,32 @@ pub(super) async fn review_project_completion(
         prompt.push('\n');
         prompt.push_str(&nemesis_prompts::board::project_exec_root_note(dir));
     }
+    // 宿主环境事实段（标准有效性闸批 1）：项目收口评审与父单/子单同款
+    // 口径。allow=true 时 render 返回 None（全链不注入约束）。
+    if let Some(env_ctx) = crate::board_host_env::host_env_context(Some(&deps.home)) {
+        prompt.push('\n');
+        prompt.push_str(&env_ctx);
+    }
 
     // 测试结论汇总（技术总监机制计划批 5，收口判据归位）：与父单同款——
     // 实单测试结论面显式进项目收口评审输入。
     let test_rows: Vec<String> = nemesis_board::scan_project_test_verdicts(store, project_id)
         .iter()
         .map(|(n, v, acs)| {
+            // 第三字段按结论取对应清单（批 5）：Blocked=受阻项、其余=未通过
+            // 项；措辞随结论走（受阻≠未通过，语义不混装）。
+            let tag = if *v == nemesis_board::TestVerdict::Blocked {
+                "受阻"
+            } else {
+                "未通过"
+            };
             format!(
                 "- {n}: {}{}",
                 v.as_str(),
                 if acs.is_empty() {
                     String::new()
                 } else {
-                    format!("（未通过：{}）", acs.join("、"))
+                    format!("（{tag}：{}）", acs.join("、"))
                 }
             )
         })
@@ -1194,8 +1223,9 @@ pub(super) async fn review_project_completion(
     if !test_rows.is_empty() {
         prompt.push_str(&format!(
             "\n## 实单测试结论（客观数据，判定必须与之一致）\n{}\n\
-             存在 FAIL 结论时：未修复前不得判 completed；若认为该项已被后续修复覆盖，\
-             必须指明修复单据号与复测证据。\n",
+             存在 FAIL/BLOCKED 结论时：未修复/未解除受阻前不得判 completed；若认为\
+             该项已被后续修复覆盖，必须指明修复单据号与复测证据；BLOCKED = \
+             环境/权限受阻未经真实验证，不得视作已达成。\n",
             test_rows.join("\n")
         ));
     }
@@ -1309,6 +1339,7 @@ pub(super) async fn review_project_completion(
             intent_anchor_coarse: None,
             anchor_question: None,
             split_vote: false,
+            scope_expansions: Vec::new(),
         }
     } else {
         if !anchor_results.is_empty() {

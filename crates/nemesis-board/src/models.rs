@@ -787,6 +787,9 @@ pub enum TouchpointKind {
     Spec,
     /// 原型里程碑：首个可运行构建，过机器行为闸后人工方向校验。
     Prototype,
+    /// 标准确认（标准有效性闸批 3）：宿主环境不可达的用户原话标准 /
+    /// AI 超范围扩展的人工裁决（接受缺口 / 砍掉扩展 / 返工）。
+    Criteria,
 }
 
 impl TouchpointKind {
@@ -794,6 +797,7 @@ impl TouchpointKind {
         match self {
             TouchpointKind::Spec => "spec",
             TouchpointKind::Prototype => "prototype",
+            TouchpointKind::Criteria => "criteria",
         }
     }
     /// 数据库字符串 → 枚举（命名避开 `FromStr::from_str` 歧义，clippy 纪律）。
@@ -801,6 +805,7 @@ impl TouchpointKind {
         match s {
             "spec" => Some(TouchpointKind::Spec),
             "prototype" => Some(TouchpointKind::Prototype),
+            "criteria" => Some(TouchpointKind::Criteria),
             _ => None,
         }
     }

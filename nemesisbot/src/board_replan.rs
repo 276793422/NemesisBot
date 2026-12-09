@@ -179,13 +179,16 @@ pub(crate) fn sweep_unknown_block_candidates(
     out
 }
 
-/// 证据材料：根任务 + 子单现状（失败分类/差距/未裁决 unknown/[TOUCH]）
-/// + 资源冲突（同一 [TOUCH] 声明被多单重复声明）。
+/// 证据材料：根任务 + 子单现状（失败分类/差距/未裁决 unknown/[TOUCH]）与
+/// 资源冲突（同一 [TOUCH] 声明被多单重复声明）。`host_env_context` =
+/// `# 宿主执行环境事实` 段（标准有效性闸批 1：改判据的 replan 与首拆
+/// 同硬约束）；None = 零注入。
 fn build_replan_user_prompt(
     root: &nemesis_board::Issue,
     children: &[nemesis_board::Issue],
     store: &nemesis_board::BoardStore,
     trigger_note: &str,
+    host_env_context: Option<&str>,
 ) -> String {
     use nemesis_board::review::truncate_bytes;
     let mut p = String::new();
@@ -224,6 +227,13 @@ fn build_replan_user_prompt(
     {
         p.push('\n');
         p.push_str(&nemesis_prompts::board::project_exec_root_note(&dir));
+    }
+    // 宿主环境事实段（标准有效性闸批 1）：改判据的硬约束与首拆同源。
+    if let Some(ctx) = host_env_context
+        && !ctx.trim().is_empty()
+    {
+        p.push('\n');
+        p.push_str(ctx);
     }
 
     p.push_str("\n## 子单现状\n");
@@ -440,7 +450,13 @@ pub(crate) async fn draft_replan_proposal(
     let trigger_note = format!("{trigger_source}（触发单 {}）", trigger.number);
 
     // ---- 起草 ----
-    let mut prompt = build_replan_user_prompt(&root, &children, store, &trigger_note);
+    let mut prompt = build_replan_user_prompt(
+        &root,
+        &children,
+        store,
+        &trigger_note,
+        crate::board_host_env::host_env_context(Some(&deps.home)).as_deref(),
+    );
     // 看板项目会话化（批次 2）：重规划报文随项目会话 home。
     let output = run_replan_llm(
         &agent_loop,
@@ -639,7 +655,13 @@ async fn draft_safe_auto_replan(
         "{trigger_source}（触发单 {}，受限自动重规划）",
         trigger.number
     );
-    let mut prompt = build_replan_user_prompt(&root, &children, store, &trigger_note);
+    let mut prompt = build_replan_user_prompt(
+        &root,
+        &children,
+        store,
+        &trigger_note,
+        crate::board_host_env::host_env_context(Some(&deps.home)).as_deref(),
+    );
     let raw_output = run_replan_llm(
         &agent_loop,
         &mut prompt,
@@ -805,7 +827,13 @@ async fn draft_project_level_replan(
         "{trigger_source}（触发单 {}，项目级推倒重来）",
         trigger.number
     );
-    let mut prompt = build_replan_user_prompt(&root, &children, store, &trigger_note);
+    let mut prompt = build_replan_user_prompt(
+        &root,
+        &children,
+        store,
+        &trigger_note,
+        crate::board_host_env::host_env_context(Some(&deps.home)).as_deref(),
+    );
     let raw_output = run_replan_llm(
         &agent_loop,
         &mut prompt,

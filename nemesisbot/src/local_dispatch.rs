@@ -650,6 +650,14 @@ impl ExecutionBackend for GatewayLocalExecutor {
             }
         };
 
+        // 宿主环境事实段（标准有效性闸批 1）：worker 执行判据的硬约束与
+        // planner 同源（探测 + config 现读）——项目臂与主持人回落臂都注入。
+        prompt = format!(
+            "{}{}",
+            crate::board_host_env::host_env_context(Some(&self.home)).unwrap_or_default(),
+            prompt
+        );
+
         // 在途取消令牌（cancel(task_id) 直达执行链；任务收口自清）。
         let cancel_token = Arc::new(tokio_util::sync::CancellationToken::new());
         self.cancel_tokens

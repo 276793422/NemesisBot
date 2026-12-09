@@ -700,6 +700,30 @@ pub(crate) async fn init_post_agent(
                     ))
                 },
             ));
+            // S4：标准确认续跑槽（标准有效性闸批 3）。与 S1-S3 同款无状态
+            // 闭包——环境全在请求体（agent_loop/cluster/hub/home 每调用
+            // 由 web 臂新鲜传），闭包只补 BoardReviewDeps（进程级单件）。
+            // prd 两臂走 board_review::criteria_gate（复用 AutoAccept 收货
+            // 链）；plan 三臂走 board_plan_effect 持有计划。全链同步（
+            // fire_resume 是 sync 闭包契约，宿主在 tokio worker 线程——
+            // 禁 block_on）。无条件安装（S1-S3 先例：槽空 = headless/CLI
+            // 形态诚实降级）。
+            let criteria_deps = replay_sweep_deps.clone();
+            nemesis_web::handlers::board::effect_seams::install_criteria_resume(
+                std::sync::Arc::new(move |req| {
+                    crate::board_review::run_criteria_resume(
+                        &criteria_deps,
+                        req.agent_loop,
+                        req.cluster,
+                        req.hub,
+                        req.home,
+                        req.issue_id,
+                        req.touchpoint_id,
+                        &req.action,
+                        &req.human_input,
+                    )
+                }),
+            );
 
             let sweep_task_deps = replay_sweep_deps.clone();
             let sweep_cluster = cluster.clone();

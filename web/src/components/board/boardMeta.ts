@@ -333,6 +333,7 @@ export interface TouchpointRow {
 export const TOUCHPOINT_KIND_LABEL: Record<string, string> = {
   spec: '🎯 规格确认',
   prototype: '🧪 原型评审',
+  criteria: '📏 标准确认',
 }
 
 export function touchpointKindLabel(kind: string): string {
@@ -354,10 +355,13 @@ export function touchpointStatusLabel(s: string): string {
   return TOUCHPOINT_STATUS_LABEL[s] || s
 }
 
-/** 超时默认动作 → 人话（镜像 touchpoint.rs default_action_for 值域）。 */
+/** 超时默认动作 → 人话（镜像 touchpoint.rs default_action_for 值域 +
+ * criteria 载荷派生两值）。 */
 export const TOUCHPOINT_DEFAULT_ACTION_LABEL: Record<string, string> = {
   proceed_with_draft: '按草案继续',
   proceed_current_version: '按当前版继续',
+  proceed_with_gaps: '接受缺口继续',
+  cut_expansions: '砍掉扩展重拆',
 }
 
 export function touchpointDefaultActionLabel(a: string): string {
@@ -398,6 +402,16 @@ export function touchpointCardSummary(row: TouchpointRow): string {
   }
   if (row.touchpoint.kind === 'prototype') {
     return typeof p?.summary === 'string' && p.summary ? p.summary : ''
+  }
+  if (row.touchpoint.kind === 'criteria') {
+    // 缺口/扩展条数合成（计数不是内容，不泄正文；对齐 spec 面先例）。
+    const ng = Array.isArray(p?.gaps) ? p.gaps.length : null
+    const ne = Array.isArray(p?.expansions) ? p.expansions.length : null
+    if (ng == null && ne == null) return ''
+    const parts: string[] = []
+    if (ng != null && ng > 0) parts.push(`缺口 ${ng} 条`)
+    if (ne != null && ne > 0) parts.push(`扩展 ${ne} 条`)
+    return parts.join(' · ') || '无缺口无扩展'
   }
   const na = Array.isArray(p?.assumptions) ? p.assumptions.length : null
   const nc = Array.isArray(p?.acceptance_checks) ? p.acceptance_checks.length : null

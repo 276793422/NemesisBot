@@ -61,6 +61,10 @@ mod approval_preview;
 /// 主 agent——评审链 EvidenceOnly/ReadOnly 白名单消费；档案根围栏只读）。
 #[cfg(all(feature = "board", feature = "cluster"))]
 mod board_evidence_tool;
+/// 看板标准有效性闸批 1：宿主执行环境探测（OnceLock 一次探测 + config
+/// 现读开关）——planner/replan/派发/worker/评审全链路注入的单一事实源。
+#[cfg(all(feature = "board", feature = "cluster"))]
+mod board_host_env;
 /// 全自动流转：board_issue 工具（仅注册进主 agent——「对 master 说
 /// 一句话建单」入口；create 复用 WSAPI issue.create 解析，plan 复用
 /// execute_plan_chain 四入口统一定义）。

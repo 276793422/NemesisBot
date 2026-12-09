@@ -870,7 +870,7 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     unlimited_mode: false,
     max_redispatch: 2,
     dispatch_timeout_secs: 3600,
-    plan: { auto_confirm: false, model: null },
+    plan: { auto_confirm: false, model: null, allow_out_of_env_criteria: false },
     review: { max_turns: 1, max_unsure_streak: 2, selfcheck: false, auto_close_project: false },
     budget: { max_subissues_per_parent: 20, max_total_redispatch: 0, wall_clock_budget_secs: 0 },
     relay: { enabled: false, self_relay_max: 2 },
@@ -893,7 +893,7 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     return w
   }
 
-  it('渲染 12 个自动化开关 + 兜底档位下拉 + 参数默认值', async () => {
+  it('渲染 14 个自动化开关 + 兜底档位下拉 + 参数默认值', async () => {
     const w = await mountPanel({})
     expect(w.text()).toContain('拆解自动发车')
     expect(w.text()).toContain('使用本地专家')
@@ -907,6 +907,7 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     expect(w.text()).toContain('接力确认（评审无法定案时换人核验）')
     expect(w.text()).toContain('无限模式')
     expect(w.text()).toContain('收口自动导出任务档案')
+    expect(w.text()).toContain('允许超宿主环境验收标准')
     expect(w.text()).toContain('无人匹配兜底派发')
     expect(w.text()).toContain('验收 FAIL 重派上限')
     expect(w.text()).toContain('预算护栏')
@@ -916,14 +917,16 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     // 2026-12-01 接力确认：新增 relay.enabled；
     // 2026-12-02 锚点执行总闸进配置页（exec_anchors_enabled）+
     // 专家自动阶梯（expert_auto，拆解后派发匹配位）；
-    // 2026-12-03 挑战回路（challenge.enabled，无限模式之前）。
+    // 2026-12-03 挑战回路（challenge.enabled，无限模式之前）；
+    // 2026-12-09 标准有效性闸：plan.allow_out_of_env_criteria（toggles 末尾）。
     const checked = w.findAll('input[type="checkbox"]')
-    expect(checked.length).toBe(13)
+    expect(checked.length).toBe(14)
     // fullFlags：auto_review=true 开，其余关（toggles 顺序：[0]=plan.auto_confirm、
     // [1]=expert_auto、[2]=auto_review、[3]=auto_accept、[4]=auto_close_parent、
     // [5]=review.selfcheck、[6]=review.exec_anchors_enabled、[7]=review.auto_close_project、
     // [8]=conflict_auto_resolve、[9]=relay.enabled、[10]=challenge.enabled、
-    // [11]=unlimited_mode、[12]=dossier.auto_on_complete）。
+    // [11]=unlimited_mode、[12]=dossier.auto_on_complete、
+    // [13]=plan.allow_out_of_env_criteria）。
     expect((checked[0].element as HTMLInputElement).checked).toBe(false)
     expect((checked[2].element as HTMLInputElement).checked).toBe(true)
     expect((checked[8].element as HTMLInputElement).checked).toBe(false)
@@ -937,6 +940,9 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     expect((checked[6].element as HTMLInputElement).checked).toBe(true)
     // challenge.enabled 缺省 = 开（同源 `!== false` 归一）。
     expect((checked[10].element as HTMLInputElement).checked).toBe(true)
+    // allow_out_of_env_criteria 缺省 = 关（`!!` 归一，与服务端 BoardPlanConfig
+    // ::default false 同源）。
+    expect((checked[13].element as HTMLInputElement).checked).toBe(false)
   })
 
   it('兜底档位下拉：默认 off、切档保存字符串、off 隐藏钉住输入框', async () => {
@@ -1148,6 +1154,23 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     const w2 = await mountPanel({ expert_auto: false })
     const box2 = w2.findAll('input[type="checkbox"]')[1]
     expect((box2.element as HTMLInputElement).checked).toBe(false)
+  })
+
+  // 标准有效性闸（2026-12-09 plan.allow_out_of_env_criteria：开关进配置页，
+  // 缺省关；toggles 末位下标 13）。
+  it('允许超宿主环境标准开关：默认关 → 开启发 config.set + 显式 true 回读', async () => {
+    const w = await mountPanel({})
+    expect(w.text()).toContain('允许超宿主环境验收标准')
+    const box = w.findAll('input[type="checkbox"]')[13]
+    expect((box.element as HTMLInputElement).checked).toBe(false)
+    await box.setValue(true)
+    await flushPromises()
+    const call = requestMock.mock.calls.find((c) => c[2]?.key === 'plan.allow_out_of_env_criteria')!
+    expect(call[2]).toEqual({ key: 'plan.allow_out_of_env_criteria', value: true })
+    // 服务端已显式下发 true → 回读显示开。
+    const w2 = await mountPanel({ plan: { auto_confirm: false, model: null, allow_out_of_env_criteria: true } })
+    const box2 = w2.findAll('input[type="checkbox"]')[13]
+    expect((box2.element as HTMLInputElement).checked).toBe(true)
   })
 
   it('模型别名清空 → config.set plan.model=null；填值 → 字符串', async () => {

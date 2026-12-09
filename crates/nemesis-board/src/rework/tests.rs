@@ -66,6 +66,23 @@ fn test_verdict_fail_with_ac_list() {
         TestVerdictIntake::Present(p) => {
             assert_eq!(p.verdict, TestVerdict::Fail);
             assert_eq!(p.failed_acs, vec!["AC-01", "AC-20", "AC-34", "AC-35"]);
+            assert!(p.blocked_acs.is_empty());
+        }
+        other => panic!("期望 Present，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn test_verdict_blocked_with_ac_list() {
+    // 标准有效性闸批 5 三值化：BLOCKED + 受阻清单行（分隔符容错与 FAIL
+    // 清单同族）。
+    let text = "<TEST_VERDICT>BLOCKED</TEST_VERDICT>\n<TEST_BLOCKED_AC>AC-19 AC-22，AC-23</TEST_BLOCKED_AC>\n正文：netsh 添加规则 ACCESS DENIED（ADMIN=NO）";
+    match parse_test_verdict(text) {
+        TestVerdictIntake::Present(p) => {
+            assert_eq!(p.verdict, TestVerdict::Blocked);
+            assert_eq!(TestVerdict::Blocked.as_str(), "BLOCKED");
+            assert_eq!(p.blocked_acs, vec!["AC-19", "AC-22", "AC-23"]);
+            assert!(p.failed_acs.is_empty());
         }
         other => panic!("期望 Present，实际 {other:?}"),
     }
@@ -127,7 +144,13 @@ fn test_verdict_contract_domain_frozen() {
     let contract = render_test_verdict_contract();
     assert!(contract.contains("<TEST_VERDICT>PASS</TEST_VERDICT>"));
     assert!(contract.contains("<TEST_VERDICT>FAIL</TEST_VERDICT>"));
+    assert!(contract.contains("<TEST_VERDICT>BLOCKED</TEST_VERDICT>"));
     assert!(contract.contains("<TEST_FAILED_AC>"));
+    assert!(contract.contains("<TEST_BLOCKED_AC>"));
+    // 值域双向哨（批 5 三值）。
+    for v in [TestVerdict::Pass, TestVerdict::Fail, TestVerdict::Blocked] {
+        assert_eq!(TestVerdict::parse(v.as_str()), Some(v));
+    }
 }
 
 // ---- parse_review_target / is_review_ticket（BUG 2026-12-08）----
@@ -236,4 +259,110 @@ fn downgrade_not_fired_without_fail_or_pass_review() {
     );
     let pass = parse_test_verdict("<TEST_VERDICT>PASS</TEST_VERDICT>");
     assert_eq!(test_verdict_downgrade_reason(true, false, &pass), None);
+}
+
+// ---------------------------------------------------------------------------
+// 标准有效性闸批 4：classify_test_verdict_outcome 三臂 + 回流上限常量
+// ---------------------------------------------------------------------------
+
+#[test]
+fn classify_routes_blackbox_fail_to_dev_fix() {
+    // 评审 PASS + 黑盒单 + 结论 FAIL = 回流开发修码（不翻 FAIL 不甩人，
+    // 携带未通过 AC 编号）。改码权与职能双轨：源单禁改码的白盒单同样回流。
+    let intake = parse_test_verdict(
+        "<TEST_VERDICT>FAIL</TEST_VERDICT>\n<TEST_FAILED_AC>AC-19,AC-21</TEST_FAILED_AC>",
+    );
+    match classify_test_verdict_outcome(true, false, true, &intake) {
+        TestVerdictDisposition::RouteToDevFix { failed_acs } => {
+            assert_eq!(failed_acs, vec!["AC-19".to_string(), "AC-21".to_string()]);
+        }
+        other => panic!("期望 RouteToDevFix，实际 {other:?}"),
+    }
+    let plain = parse_test_verdict("<TEST_VERDICT>FAIL</TEST_VERDICT>");
+    assert!(matches!(
+        classify_test_verdict_outcome(true, false, true, &plain),
+        TestVerdictDisposition::RouteToDevFix { .. }
+    ));
+}
+
+#[test]
+fn classify_downgrades_whitebox_fail_with_code_rights() {
+    // 评审 PASS + 有改产品源码权 + 结论 FAIL = 沿用降级返工语义。
+    let intake = parse_test_verdict(
+        "<TEST_VERDICT>FAIL</TEST_VERDICT>\n<TEST_FAILED_AC>AC-03</TEST_FAILED_AC>",
+    );
+    match classify_test_verdict_outcome(true, false, false, &intake) {
+        TestVerdictDisposition::DowngradeToFail { reason } => {
+            assert!(reason.contains("AC-03"), "降级理由应携带未通过项: {reason}");
+        }
+        other => panic!("期望 DowngradeToFail，实际 {other:?}"),
+    }
+}
+
+#[test]
+fn classify_proceeds_on_review_fail_ticket_or_clean_verdict() {
+    let fail = parse_test_verdict("<TEST_VERDICT>FAIL</TEST_VERDICT>");
+    // 评审本身判 FAIL → Proceed（评审已否，无需分类）。
+    assert_eq!(
+        classify_test_verdict_outcome(false, false, true, &fail),
+        TestVerdictDisposition::Proceed
+    );
+    // 评审单（[REVIEW] 声明）→ Proceed（结论对象 = 被评审文档，BUG
+    // 2026-12-08 主语判定不变）。
+    assert_eq!(
+        classify_test_verdict_outcome(true, true, false, &fail),
+        TestVerdictDisposition::Proceed
+    );
+    // 结论 PASS / Absent / Malformed → Proceed。
+    let pass = parse_test_verdict("<TEST_VERDICT>PASS</TEST_VERDICT>");
+    assert_eq!(
+        classify_test_verdict_outcome(true, false, true, &pass),
+        TestVerdictDisposition::Proceed
+    );
+    assert_eq!(
+        classify_test_verdict_outcome(true, false, true, &TestVerdictIntake::Absent),
+        TestVerdictDisposition::Proceed
+    );
+    assert_eq!(
+        classify_test_verdict_outcome(
+            true,
+            false,
+            true,
+            &parse_test_verdict("<TEST_VERDICT>ok</TEST_VERDICT>")
+        ),
+        TestVerdictDisposition::Proceed
+    );
+}
+
+#[test]
+fn classify_routes_blocked_to_env_branch_regardless_of_code_rights() {
+    // 批 5 第四臂：BLOCKED = 环境受阻（非产品缺陷），改码权与本臂无关
+    //（黑盒/白盒/禁改码同走情况 A/B 分流——分流在评审端 IO 面）。
+    let blocked = parse_test_verdict(
+        "<TEST_VERDICT>BLOCKED</TEST_VERDICT>\n<TEST_BLOCKED_AC>AC-19,AC-22</TEST_BLOCKED_AC>",
+    );
+    for forbids in [true, false] {
+        match classify_test_verdict_outcome(true, false, forbids, &blocked) {
+            TestVerdictDisposition::HandleEnvBlocked { blocked_acs } => {
+                assert_eq!(blocked_acs, vec!["AC-19".to_string(), "AC-22".to_string()]);
+            }
+            other => panic!("期望 HandleEnvBlocked，实际 {other:?}"),
+        }
+    }
+    // 主语判定不变：评审单 / 评审已否 → Proceed（BLOCKED 不越主语闸）。
+    assert_eq!(
+        classify_test_verdict_outcome(true, true, false, &blocked),
+        TestVerdictDisposition::Proceed
+    );
+    assert_eq!(
+        classify_test_verdict_outcome(false, false, false, &blocked),
+        TestVerdictDisposition::Proceed
+    );
+}
+
+#[test]
+fn dev_fix_round_cap_is_three_per_problem() {
+    // 已拍板 2026-12-09：同一问题（未通过 AC 集合）3 轮修码不收敛才停车
+    // 交人；不同问题独立计数。常量与全局补救子单总闸并存不冲突。
+    assert_eq!(TEST_VERDICT_DEV_FIX_MAX_ROUNDS_PER_PROBLEM, 3);
 }

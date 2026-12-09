@@ -126,11 +126,13 @@ pub fn project_completion_eligible(store: &Arc<BoardStore>, project_id: i64) -> 
     // completed；修复后复测 PASS = 最新结论覆盖 → 资格恢复）。评审单
     //（[REVIEW] 声明，BUG 2026-12-08）在扫描器内跳过：结论对象是被评审
     // 文档，FAIL 是评审正常产出，不挡收口。
+    // 标准有效性闸批 5：BLOCKED（环境/权限不可验证受阻）同样挡收口——
+    // 「受阻」不是「通过」，未验证项目不得假 completed（受阻单的处置
+    // 走批 5 情况 A/B 分流：自动修订或停车交人，收口闸只管不假绿）。
     let verdicts = nemesis_board::scan_project_test_verdicts(store, project_id);
-    if verdicts
-        .iter()
-        .any(|(_, v, _)| *v == nemesis_board::TestVerdict::Fail)
-    {
+    if verdicts.iter().any(|(_, v, _)| {
+        *v == nemesis_board::TestVerdict::Fail || *v == nemesis_board::TestVerdict::Blocked
+    }) {
         return false;
     }
     true
@@ -643,6 +645,7 @@ fn plan_preview_json(plan_id: &str, p: &PlanPreview, now: std::time::Instant) ->
             })
             .collect::<Vec<_>>(),
         "downgrades": p.downgrades,
+        "scope_expansions": p.scope_expansions,
         "created_ms": elapsed_ms,
         "ttl_remaining_secs": PLAN_TTL.as_secs().saturating_sub(elapsed_ms / 1000),
     })

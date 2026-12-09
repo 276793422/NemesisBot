@@ -30,7 +30,13 @@ interface BoardFlags {
   dispatch_fallback_target: string | null
   max_redispatch: number
   dispatch_timeout_secs: number
-  plan: { auto_confirm: boolean; model: string | null }
+  plan: {
+    auto_confirm: boolean
+    model: string | null
+    /** 允许超宿主环境验收标准（缺省 false，与后端 BoardPlanConfig::default 同源）：
+     *  true = 标准有效性闸放行，planner/评审链不再注入宿主环境事实约束 */
+    allow_out_of_env_criteria: boolean
+  }
   review: {
     max_turns: number
     max_unsure_streak: number
@@ -94,6 +100,7 @@ async function load() {
       plan: {
         auto_confirm: !!r?.plan?.auto_confirm,
         model: r?.plan?.model ?? null,
+        allow_out_of_env_criteria: !!r?.plan?.allow_out_of_env_criteria,
       },
       review: {
         // 0=不限（取证到能下结论为止）——与后端 BoardReviewConfig::default 同源。
@@ -221,6 +228,12 @@ const toggles = computed(() =>
           label: '收口自动导出任务档案',
           desc: '项目收口后自动把全部任务记录（活动/评论/派发/执行档案/用量）整合到 workspace/logs/dossiers/ 自包含目录，离线可读',
           value: flags.value.dossier_auto_on_complete,
+        },
+        {
+          key: 'plan.allow_out_of_env_criteria',
+          label: '允许超宿主环境验收标准',
+          desc: '关闭（默认）= 拆解/改派时对本机环境事实（管理员/GUI/网络隔离/工具链）做可行性扫描：AI 臆造本机做不到的验收标准当场打回自纠，用户自己点名的环境缺口照常标注。开启 = 全链跳过该扫描与约束注入，验收标准不再受宿主环境事实对账',
+          value: flags.value.plan.allow_out_of_env_criteria,
         },
       ]
     : [],

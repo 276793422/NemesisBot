@@ -27,8 +27,12 @@
 //! `seal.rs` 封存内核且**只对项目档案目录跑**（SealRequest 铁律：主
 //! workspace 禁 add -A——standalone 单只写文件不 commit）。
 //!
-//! 双根定位单一规则：与受理侧 resolve_hash 同序（主 workspace 优先、项目
-//! 档案目录 fallback）——挑战证据引用哪一份，修订就改哪一份，确定性无歧义。
+//! 目标定位单一规则：[`amendment_target_roots`] 三根（主 workspace 优先、
+//! 项目档案目录次之、执行根 code/ 回探）——受理侧 resolve_hash 与生效面
+//! locate 同源消费，含或不含 code/ 前缀的相对路径都确定命中。真机实证
+//! （NB-39 R2）：评审 LLM 曾按 schema 示例把合法的 code/ 前缀 target
+//! 「纠正」成执行根形态，旧双根在执行根形态恒 miss → amendment_apply_failed
+//! 停车；三根定位 + schema/评审提示词语义注记三面同口径后闭环。
 //!
 //! 源单恢复不走 `sync_parent_status` 父单联动：修订单终态转移全部走
 //! store 直转（不经 writeback），挑战链自己管源单恢复（Blocked→Todo→
@@ -1157,7 +1161,9 @@ fn build_amendment_review_prompt(
     if block.files.is_empty() {
         s.push_str("（无工件修订）\n");
     } else {
-        s.push_str("#### files（工件修订）\n");
+        s.push_str(
+            "#### files（工件修订；target 按主 workspace / 项目档案目录 / 执行根 code/ 三根依次定位，含或不含 code/ 前缀均合法，不得以路径形态为由要求改写或判 FAIL）\n",
+        );
         for f in &block.files {
             s.push_str(&format!("- target：{}\n", f.target));
             if let Ok(text) = std::fs::read_to_string(scratch.join(&f.staged)) {
@@ -1291,9 +1297,10 @@ impl AmendmentApplied {
 }
 
 /// 修订生效面（挑战回路统一铁律：工件/单据文本落盘的唯一入口）。
-/// files 双根定位（主 workspace 优先 = 受理侧 resolve_hash 同序）→ staged
-/// 全文写盘；issues 作用域闸（源单/其子单/同项目）→ staged 新文本 patch；
-/// seal 只对项目档案目录跑（主 workspace 禁 add -A，SealRequest 铁律）。
+/// files 三根定位（[`amendment_target_roots`] 单一真相源 = 受理侧
+/// resolve_hash 同序）→ staged 全文写盘；issues 作用域闸（源单/其子单/
+/// 同项目）→ staged 新文本 patch；seal 只对项目档案目录跑（SealRequest
+/// 铁律：主 workspace 禁 add -A，standalone 单只写文件不 commit）。
 /// 涟漪对账由调用方（review_amendment_order PASS 有块臂）在生效落盘后
 /// 启动（ripple::start_ripple_reconciliation，best-effort 生效不受阻）。
 fn apply_amendment(
@@ -1393,7 +1400,27 @@ fn apply_amendment(
     Ok(applied)
 }
 
-/// files 双根定位（主 workspace 优先、项目档案目录 fallback——受理侧
+/// files 定位根序（单一真相源）：主 workspace 优先 → 项目档案目录次之 →
+/// 执行根（档案目录下 `code/` 在场时）回探；受理侧 resolve_hash 与生效面
+/// locate 同源消费，含或不含 `code/` 前缀的相对路径都确定命中（真机
+/// NB-39 R2 实证：worker 两形态都出现过，旧双根在执行根形态恒 miss）。
+/// 非项目（无档案目录）= 只有主 workspace 一根，行为与旧实现一致。
+pub(crate) fn amendment_target_roots(
+    primary_root: &Path,
+    project_root: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = vec![primary_root.to_path_buf()];
+    if let Some(root) = project_root {
+        roots.push(root.to_path_buf());
+        let exec = root.join("code");
+        if exec.is_dir() {
+            roots.push(exec);
+        }
+    }
+    roots
+}
+
+/// files 三根定位（根序单一真相源 [`amendment_target_roots`]；受理侧
 /// resolve_hash 同序）。都不在场 = 拒（修订不凭空造文件：挑战事实面引用
 /// 的是既有工件，新增工件超出修订射程）。
 fn locate_amendment_target(
@@ -1401,15 +1428,15 @@ fn locate_amendment_target(
     project_root: Option<&Path>,
     rel: &str,
 ) -> Result<PathBuf, String> {
-    for root in std::iter::once(primary_root).chain(project_root) {
-        if let Ok(abs) = nemesis_board::resolve_subtree_path(root, rel)
+    for root in amendment_target_roots(primary_root, project_root) {
+        if let Ok(abs) = nemesis_board::resolve_subtree_path(&root, rel)
             && abs.is_file()
         {
             return Ok(abs);
         }
     }
     Err(format!(
-        "修订目标工件不在场：{rel}（主 workspace 与项目档案目录双根均未命中；修订只改既有工件，不新增）"
+        "修订目标工件不在场：{rel}（主 workspace / 项目档案目录 / 执行根三根均未命中；修订只改既有工件，不新增）"
     ))
 }
 

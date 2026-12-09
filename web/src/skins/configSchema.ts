@@ -176,6 +176,7 @@ const FIELDS: Record<string, Omit<SchemaField, 'key' | 'default'>> = {
   'board.attendance.veto_max_rounds': { label: '否决轮数上限（0=不限）', type: 'number', range: { min: 0, max: 10, step: 1 } },
   'board.attendance.blocking_cap_secs': { label: '停车场熔断兜底窗（秒，0=不兜底）', type: 'number', range: { min: 0, max: 2_592_000, step: 600 } },
   'board.attendance.unattended_auto_approve': { label: '无人值守自动放行（session_allow_all 任务窗）', type: 'boolean' },
+  'board.plan.allow_out_of_env_criteria': { label: '允许超宿主环境验收标准（拆解环境对账闸豁免）', type: 'boolean' },
 }
 
 /** 通道显示名（`channels.<id>.*` 分组标题用）。 */

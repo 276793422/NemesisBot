@@ -84,6 +84,30 @@ pub struct PlannedSubIssue {
     pub milestone: bool,
 }
 
+/// 越权扩展申报（标准有效性闸批 2）：planner 输出的结构化字段，申报
+/// **超出用户原话范围的重型功能扩展**（例：用户要计算器、计划加了主题
+/// 商店/账号体系/云同步）。空 = 无越权扩展；非空 = 无 PRD 项目的批 3
+/// 确认闸情况 2 判定数据源（PRD 项目走 product-accuracy 镜同名字段）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ScopeExpansion {
+    /// 扩展内容一句话。
+    pub feature: String,
+    /// 为什么值得加（一句话）。
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// planner 输出包装（批 2）：对象形态 `{"subs": [...], "scope_expansions":
+/// [...]}`（主形态）；裸数组（旧形态）兼容兜底——扩展恒空。字段级校验
+/// 与旧契约完全一致（subs 逐项同 [`parse_plan`]）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlannedPlan {
+    #[serde(default)]
+    pub subs: Vec<PlannedSubIssue>,
+    #[serde(default)]
+    pub scope_expansions: Vec<ScopeExpansion>,
+}
+
 /// 解析失败的原因（`message` 直接回灌给 LLM，必须人读且指明怎么改）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanParseError {
@@ -96,22 +120,77 @@ impl std::fmt::Display for PlanParseError {
     }
 }
 
-/// 解析 + 校验 planner 的 LLM 输出。
+/// 从 LLM 原始输出中提取 JSON 值文本（对象或数组，批 2 对象主形态）：
+/// 剥 ``` 围栏、丢弃围栏外文字。对象形态取首个 `{` 到末个 `}`；数组形态
+/// 取首个 `[` 到末个 `]`；两者都在时取更早出现的开头（对象内部的
+/// subs 数组不会早于对象自身的 `{`）。
+fn extract_json_value(raw: &str) -> Option<String> {
+    let obj_start = raw.find('{');
+    let arr_start = raw.find('[');
+    let obj_first = match (obj_start, arr_start) {
+        (Some(o), Some(a)) => o < a,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => return None,
+    };
+    if obj_first {
+        let start = obj_start?;
+        let end = raw.rfind('}')?;
+        (end >= start).then(|| raw[start..=end].to_string())
+    } else {
+        let start = arr_start?;
+        let end = raw.rfind(']')?;
+        (end >= start).then(|| raw[start..=end].to_string())
+    }
+}
+
+/// 解析 + 校验 planner 的 LLM 输出（含越权扩展申报，标准有效性闸批 2）。
 ///
-/// 容忍：markdown 代码围栏（```json … ```）、前后杂散文字（取第一个
-/// `[` 到最后一个 `]`）。校验：非空、数量上限、title 非空、depends_on
-/// 界内、不自引用、无循环依赖。
-pub fn parse_plan(raw: &str) -> Result<Vec<PlannedSubIssue>, PlanParseError> {
-    let json_text = extract_json_array(raw).ok_or_else(|| PlanParseError {
-        message: "输出中找不到 JSON 数组（应以 '[' 开头、']' 结尾）。请只输出 JSON 数组本身。"
+/// 形态：对象 `{"subs": [...], "scope_expansions": [...]}`（主形态）或
+/// 裸数组（旧形态兼容，扩展恒空）。容忍：markdown 代码围栏、前后杂散
+/// 文字。校验：subs 非空、数量上限、title 非空、depends_on 界内、
+/// 不自引用、无循环依赖。
+pub fn parse_plan_with_scope(raw: &str) -> Result<PlannedPlan, PlanParseError> {
+    let json_text = extract_json_value(raw).ok_or_else(|| PlanParseError {
+        message: "输出中找不到 JSON（应为 {\"subs\": [...], \"scope_expansions\": [...]} 对象或子任务 JSON 数组）。请只输出 JSON 本身。"
             .to_string(),
     })?;
-
-    let mut plan: Vec<PlannedSubIssue> =
-        serde_json::from_str(&json_text).map_err(|e| PlanParseError {
-            message: format!("JSON 解析失败：{e}。请检查引号/逗号/字段类型，只输出 JSON 数组。"),
+    let (mut plan, scope_expansions) = if json_text.trim_start().starts_with('{') {
+        let parsed: PlannedPlan = serde_json::from_str(&json_text).map_err(|e| PlanParseError {
+            message: format!("JSON 解析失败：{e}。请检查引号/逗号/字段类型，只输出 JSON 本身。"),
         })?;
+        (parsed.subs, parsed.scope_expansions)
+    } else {
+        let plan: Vec<PlannedSubIssue> =
+            serde_json::from_str(&json_text).map_err(|e| PlanParseError {
+                message: format!(
+                    "JSON 解析失败：{e}。请检查引号/逗号/字段类型，只输出 JSON 本身。"
+                ),
+            })?;
+        (plan, Vec::new())
+    };
 
+    validate_strict_plan(&mut plan)?;
+
+    Ok(PlannedPlan {
+        subs: plan,
+        scope_expansions,
+    })
+}
+
+/// 解析 + 校验 planner 的 LLM 输出（旧签名兼容：只取计划，丢弃越权
+/// 扩展申报；需要申报的消费方走 [`parse_plan_with_scope`]）。
+///
+/// 容忍：markdown 代码围栏（```json … ```）、前后杂散文字（对象形态取
+/// 首个 `{` 到末个 `}`，数组形态取第一个 `[` 到最后一个 `]`）。校验：
+/// 非空、数量上限、title 非空、depends_on 界内、不自引用、无循环依赖。
+pub fn parse_plan(raw: &str) -> Result<Vec<PlannedSubIssue>, PlanParseError> {
+    parse_plan_with_scope(raw).map(|p| p.subs)
+}
+
+/// 严格臂逐项校验内核（[`parse_plan_with_scope`] 单一消费方）：字段级
+/// 校验与旧 parse_plan 完全一致。
+fn validate_strict_plan(plan: &mut [PlannedSubIssue]) -> Result<(), PlanParseError> {
     if plan.is_empty() {
         return Err(PlanParseError {
             message: "拆解结果为空数组。请至少拆解出 1 个子任务。".to_string(),
@@ -190,11 +269,11 @@ pub fn parse_plan(raw: &str) -> Result<Vec<PlannedSubIssue>, PlanParseError> {
             ),
         });
     }
-    detect_cycle(&plan)?;
-    analyze_shared_touch(&plan)?;
-    variant_gambling_error(&plan)?;
+    detect_cycle(plan)?;
+    analyze_shared_touch(plan)?;
+    variant_gambling_error(plan)?;
 
-    Ok(plan)
+    Ok(())
 }
 
 /// 校验臂内核：`required_profession` 非空时格式必须合法（slug 语法
@@ -288,29 +367,42 @@ fn review_marker_format_error(
         })
 }
 
-/// 宽和解析结果（[`parse_plan_lenient`] 专用）：计划 + 降级清单。
+/// 宽和解析结果（[`parse_plan_lenient`] 专用）：计划 + 降级清单 + 越权
+/// 扩展申报（批 2：末轮是拆解链的最终输出面，申报必须跟着活下来——
+/// 无 PRD 项目的批 3 确认闸数据源）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct LenientPlan {
     pub plan: Vec<PlannedSubIssue>,
     /// 降级明细：`(子单序号, 原始非法值)`。落库层逐条写 issue 系统评论
     /// 「required_profession=`…` 非法，已降级无职能」+ WARN。
     pub downgraded: Vec<(usize, String)>,
+    /// 越权扩展申报（对象形态输出时提取；裸数组恒空）。
+    pub scope_expansions: Vec<ScopeExpansion>,
 }
 
-/// 末轮宽和臂：与 [`parse_plan`] 同一解析与全部校验，唯一差别 =
-/// `required_profession` 格式非法**不报错**——该子单职能置空照常收进
-/// 计划，降级明细随结果返回。仅供回灌预算（首跑+≤2）耗尽的最后一轮
-/// 使用；严格版 [`parse_plan`] 是常规路径。
+/// 末轮宽和臂：与 [`parse_plan_with_scope`] 同一解析与全部校验，唯一
+/// 差别 = `required_profession` 格式非法**不报错**——该子单职能置空照常
+/// 收进计划，降级明细随结果返回。仅供回灌预算（首跑+≤2）耗尽的最后一轮
+/// 使用；严格版 [`parse_plan_with_scope`] 是常规路径。
 pub fn parse_plan_lenient(raw: &str) -> Result<LenientPlan, PlanParseError> {
-    let json_text = extract_json_array(raw).ok_or_else(|| PlanParseError {
-        message: "输出中找不到 JSON 数组（应以 '[' 开头、']' 结尾）。请只输出 JSON 数组本身。"
+    let json_text = extract_json_value(raw).ok_or_else(|| PlanParseError {
+        message: "输出中找不到 JSON（应为 {\"subs\": [...], \"scope_expansions\": [...]} 对象或子任务 JSON 数组）。请只输出 JSON 本身。"
             .to_string(),
     })?;
-
-    let mut plan: Vec<PlannedSubIssue> =
-        serde_json::from_str(&json_text).map_err(|e| PlanParseError {
-            message: format!("JSON 解析失败：{e}。请检查引号/逗号/字段类型，只输出 JSON 数组。"),
+    let (mut plan, scope_expansions) = if json_text.trim_start().starts_with('{') {
+        let parsed: PlannedPlan = serde_json::from_str(&json_text).map_err(|e| PlanParseError {
+            message: format!("JSON 解析失败：{e}。请检查引号/逗号/字段类型，只输出 JSON 本身。"),
         })?;
+        (parsed.subs, parsed.scope_expansions)
+    } else {
+        let plan: Vec<PlannedSubIssue> =
+            serde_json::from_str(&json_text).map_err(|e| PlanParseError {
+                message: format!(
+                    "JSON 解析失败：{e}。请检查引号/逗号/字段类型，只输出 JSON 本身。"
+                ),
+            })?;
+        (plan, Vec::new())
+    };
 
     if plan.is_empty() {
         return Err(PlanParseError {
@@ -414,16 +506,37 @@ pub fn parse_plan_lenient(raw: &str) -> Result<LenientPlan, PlanParseError> {
     analyze_shared_touch(&plan)?;
     variant_gambling_error(&plan)?;
 
-    Ok(LenientPlan { plan, downgraded })
+    Ok(LenientPlan {
+        plan,
+        downgraded,
+        scope_expansions,
+    })
 }
 
 /// 共享文件分析（看板项目档案 goal，拆解期第 1 层冲突防线）：
-/// [TOUCH] 声明聚合——两个子任务声明写同一路径且**无直接依赖边**
-/// （互不 depends_on）= 并行改同一文件，回传合并必然冲突 → 校验失败
-/// 回灌重试（复用既有 PLAN_BAD 机制与重试预算）。有依赖边=串行执行，
-/// 后者拿到的基线已含前者的合入，不拦。路径匹配与调度层 [TOUCH] 互斥
-/// 同口径：trim 后精确相等。
+/// [TOUCH] 声明聚合——两个子任务声明写同一路径且**无串行保证** = 并行改
+/// 同一文件，回传合并必然冲突 → 校验失败回灌重试（复用既有 PLAN_BAD
+/// 机制与重试预算）。串行保证 = 直接依赖边（互不 depends_on 不成立）**或
+/// 传递可达**（沿 depends_on 链任一方可达另一方——拓扑序强制一前一后，
+/// 后者拿到的基线已含前者的合入，与直接边同保证；链中穿插中间任务
+/// （初稿→评审→定稿）是 planner 的自然计划形态，直接边检查会误杀合法
+/// 计划，2026-12-09 NB-17 真机 18/18 误拒实证）。路径匹配与调度层
+/// [TOUCH] 互斥同口径：trim 后精确相等。
 fn analyze_shared_touch(plan: &[PlannedSubIssue]) -> Result<(), PlanParseError> {
+    // 传递可达集（detect_cycle 已先行——DAG 上沿 depends_on 收全部祖先，
+    // reach[i] = i 的全部传递依赖，即必然先于 i 完成的子任务）。
+    let reach: Vec<std::collections::BTreeSet<usize>> = (0..plan.len())
+        .map(|i| {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut stack: Vec<usize> = plan[i].depends_on.clone();
+            while let Some(x) = stack.pop() {
+                if seen.insert(x) {
+                    stack.extend(plan[x].depends_on.iter().copied());
+                }
+            }
+            seen
+        })
+        .collect();
     // path -> 声明它的子任务序号列表。
     let mut owners: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
     for (i, sub) in plan.iter().enumerate() {
@@ -438,8 +551,11 @@ fn analyze_shared_touch(plan: &[PlannedSubIssue]) -> Result<(), PlanParseError> 
         }
         for (a_idx, &a) in subs.iter().enumerate() {
             for &b in subs.iter().skip(a_idx + 1) {
-                let has_edge = plan[a].depends_on.contains(&b) || plan[b].depends_on.contains(&a);
-                if !has_edge {
+                let serialized = plan[a].depends_on.contains(&b)
+                    || plan[b].depends_on.contains(&a)
+                    || reach[a].contains(&b)
+                    || reach[b].contains(&a);
+                if !serialized {
                     violations.push(format!(
                         "第 {a} 和第 {b} 个子任务都声明写「{path}」但没有依赖边（并行执行会在合并时冲突）"
                     ));
@@ -456,16 +572,6 @@ fn analyze_shared_touch(plan: &[PlannedSubIssue]) -> Result<(), PlanParseError> 
             violations.join("；")
         ),
     })
-}
-
-/// 从 LLM 原始输出中提取 JSON 数组文本：剥 ``` 围栏、丢弃围栏外文字。
-fn extract_json_array(raw: &str) -> Option<String> {
-    let start = raw.find('[')?;
-    let end = raw.rfind(']')?;
-    if end < start {
-        return None;
-    }
-    Some(raw[start..=end].to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -647,6 +753,11 @@ pub(crate) fn detect_cycle(plan: &[PlannedSubIssue]) -> Result<(), PlanParseErro
 /// planner 走「非项目单」分支把判据写成「项目根目录」，worker 按 code/
 /// 树交付后锚点必 MISS）。`None` = 零注入字节（非项目单 prompt 与历史
 /// 一致，保 prompt cache 与存量测试）。
+///
+/// `host_env_context` 是 `# 宿主执行环境事实` 段（`nemesis_board::
+/// render_host_env_facts` 的产物，标准有效性闸批 1）：验收标准制定的
+/// 硬约束——planner 只能写本机可执行的判据。`None` = 零注入字节（存量
+/// 测试 / 探测缺席路径 prompt 与历史一致）。
 pub fn build_planner_user_prompt(
     title: &str,
     description: &str,
@@ -654,6 +765,7 @@ pub fn build_planner_user_prompt(
     team_experience: &[String],
     cluster_profile: Option<&str>,
     project_context: Option<&str>,
+    host_env_context: Option<&str>,
 ) -> String {
     let mut prompt = String::new();
     prompt.push_str("# 父任务\n");
@@ -679,6 +791,13 @@ pub fn build_planner_user_prompt(
         prompt.push('\n');
         prompt.push_str(ctx);
     }
+    // 宿主环境事实段紧跟执行根（同为「判据制定硬约束」语义块）。
+    if let Some(ctx) = host_env_context
+        && !ctx.trim().is_empty()
+    {
+        prompt.push('\n');
+        prompt.push_str(ctx);
+    }
     if !team_experience.is_empty() {
         prompt.push_str("\n# 团队经验（历史沉淀，拆解时参考）\n");
         for exp in team_experience {
@@ -699,7 +818,7 @@ pub fn build_planner_user_prompt(
              写明运行环境假设。\n"
         ));
     }
-    prompt.push_str("\n请拆解上述父任务，只输出 JSON 数组。");
+    prompt.push_str("\n请拆解上述父任务，只输出符合格式的 JSON 对象。");
     prompt
 }
 

@@ -84,7 +84,7 @@ pub fn parse_rework_assessment(delivery_text: &str) -> ReworkIntake {
     ReworkIntake::Absent
 }
 
-/// 测试结论解析三态（值域 PASS|FAIL）。
+/// 测试结论解析三态（值域 PASS|FAIL|BLOCKED，标准有效性闸批 5 三值化）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum TestVerdictIntake {
     Absent,
@@ -92,11 +92,15 @@ pub enum TestVerdictIntake {
     Malformed(String),
 }
 
-/// 测试结论二值。
+/// 测试结论三值（标准有效性闸批 5）：PASS = 全过；FAIL = 存在未通过
+/// 必做场景（产品 bug 维度，回流开发修码或降级返工）；BLOCKED = 宿主
+/// 环境/权限不可验证受阻（非产品 bug 维度——走情况 A/B 分流：AI 臆造
+/// 脏标准自动修订自愈，用户原话硬冲突停车交人）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestVerdict {
     Pass,
     Fail,
+    Blocked,
 }
 
 impl TestVerdict {
@@ -104,6 +108,7 @@ impl TestVerdict {
         match self {
             TestVerdict::Pass => "PASS",
             TestVerdict::Fail => "FAIL",
+            TestVerdict::Blocked => "BLOCKED",
         }
     }
 
@@ -111,27 +116,35 @@ impl TestVerdict {
         match s.trim() {
             "PASS" => Some(TestVerdict::Pass),
             "FAIL" => Some(TestVerdict::Fail),
+            "BLOCKED" => Some(TestVerdict::Blocked),
             _ => None,
         }
     }
 }
 
-/// 测试结论解析：verdict 行 + FAIL 时的未通过 AC 清单行（可选）。
+/// 测试结论解析：verdict 行 + FAIL 未通过清单行 / BLOCKED 受阻清单行
+///（各自可选，缺席 = 空表）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedTestVerdict {
     pub verdict: TestVerdict,
     /// `<TEST_FAILED_AC>` 行的逗号分隔编号（FAIL 时约定附；缺席 = 空表）。
     pub failed_acs: Vec<String>,
+    /// `<TEST_BLOCKED_AC>` 行的逗号分隔编号（BLOCKED 时约定附；缺席 = 空表）。
+    pub blocked_acs: Vec<String>,
 }
 
-/// `<TEST_VERDICT>PASS|FAIL</TEST_VERDICT>` + 可选 `<TEST_FAILED_AC>` 单行解析。
+/// `<TEST_VERDICT>PASS|FAIL|BLOCKED</TEST_VERDICT>` + 可选
+/// `<TEST_FAILED_AC>` / `<TEST_BLOCKED_AC>` 单行解析。
 pub fn parse_test_verdict(delivery_text: &str) -> TestVerdictIntake {
     const OPEN: &str = "<TEST_VERDICT>";
     const CLOSE: &str = "</TEST_VERDICT>";
     const AC_OPEN: &str = "<TEST_FAILED_AC>";
     const AC_CLOSE: &str = "</TEST_FAILED_AC>";
+    const BLOCKED_OPEN: &str = "<TEST_BLOCKED_AC>";
+    const BLOCKED_CLOSE: &str = "</TEST_BLOCKED_AC>";
     let mut verdict: Option<TestVerdict> = None;
     let mut failed_acs: Vec<String> = Vec::new();
+    let mut blocked_acs: Vec<String> = Vec::new();
     for line in delivery_text.lines() {
         let t = line.trim();
         if t.starts_with(OPEN) && t.ends_with(CLOSE) {
@@ -143,7 +156,7 @@ pub fn parse_test_verdict(delivery_text: &str) -> TestVerdictIntake {
                 Some(v) => verdict = Some(v),
                 None => {
                     return TestVerdictIntake::Malformed(format!(
-                        "测试结论值域非法：{inner:?}（合法值 PASS | FAIL）"
+                        "测试结论值域非法：{inner:?}（合法值 PASS | FAIL | BLOCKED）"
                     ));
                 }
             }
@@ -159,12 +172,25 @@ pub fn parse_test_verdict(delivery_text: &str) -> TestVerdictIntake {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
             );
+        } else if t.starts_with(BLOCKED_OPEN) && t.ends_with(BLOCKED_CLOSE) {
+            let inner = t
+                .strip_prefix(BLOCKED_OPEN)
+                .and_then(|s| s.strip_suffix(BLOCKED_CLOSE))
+                .unwrap_or("");
+            blocked_acs.extend(
+                inner
+                    .split([',', '，', ';', ' '])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            );
         }
     }
     match verdict {
         Some(v) => TestVerdictIntake::Present(ParsedTestVerdict {
             verdict: v,
             failed_acs,
+            blocked_acs,
         }),
         None => TestVerdictIntake::Absent,
     }
@@ -184,11 +210,14 @@ pub fn render_rework_assessment_contract(attempt: u32) -> String {
 }
 
 /// 测试结论契约渲染（B 端 test-whitebox/test-blackbox 职能提示词段）。
+/// 标准有效性闸批 5 三值语义（仅用于测试单——评审单结论对象是被评审
+/// 文档，不走本契约）。
 pub fn render_test_verdict_contract() -> String {
     "\n## 测试结论（必答）\n\
-交付文本中必须包含**单独一行**整体结论（二选一，格式严格）：\n\
+交付文本中必须包含**单独一行**整体结论（三选一，格式严格）：\n\
 `<TEST_VERDICT>PASS</TEST_VERDICT>` —— 被测对象通过全部必做验收场景；\n\
-`<TEST_VERDICT>FAIL</TEST_VERDICT>` —— 存在未通过的必做场景：另加一行未通过项清单（逗号分隔编号），如 `<TEST_FAILED_AC>AC-01,AC-20</TEST_FAILED_AC>`，并在正文逐项说明证据缺口。\n\
+`<TEST_VERDICT>FAIL</TEST_VERDICT>` —— 存在未通过的必做场景（产品缺陷维度）：另加一行未通过项清单（逗号分隔编号），如 `<TEST_FAILED_AC>AC-01,AC-20</TEST_FAILED_AC>`，并在正文逐项说明证据缺口；\n\
+`<TEST_VERDICT>BLOCKED</TEST_VERDICT>` —— 宿主环境/权限导致无法验证（非产品缺陷）：另加一行受阻项清单（逗号分隔编号），如 `<TEST_BLOCKED_AC>AC-22</TEST_BLOCKED_AC>`，并在正文附**客观命令输出**证明卡点（哪条命令、什么权限/环境缺失）；不要用 BLOCKED 掩盖产品缺陷——能测的部分必须测完并如实报告。\n\
 结论必须如实：报告是证据载体，被测对象是否达标由结论行表达，二者缺一不可。\n\
 缺此行 = 交付不完整，验收按差距处理。\n".to_string()
 }
@@ -264,7 +293,8 @@ pub fn is_review_ticket(
 ///    死锁熔断：NB-6 实录）；
 /// 3. 测试单 + 结论 FAIL → 降级（测试单验收「报告合格」不等于被测对象
 ///    达标——评审判据错位 = 绿灯悖论根因）；
-/// 4. 其余（无结论 / 结论值坏 / 结论 PASS）→ 不降级。
+/// 4. 其余（无结论 / 结论值坏 / 结论 PASS / 结论 BLOCKED——受阻走批 5
+///    情况 A/B 分流，不属质量降级）→ 不降级。
 pub fn test_verdict_downgrade_reason(
     review_verdict_pass: bool,
     review_ticket: bool,
@@ -290,6 +320,76 @@ pub fn test_verdict_downgrade_reason(
     ))
 }
 
+/// 测试结论处置分类（标准有效性闸批 4 三臂 + 批 5 第四臂单一真相源，
+/// 评审端消费）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum TestVerdictDisposition {
+    /// 不特殊处置：按评审 verdict 原语义走。评审本身判 FAIL/UNSURE、
+    /// `[REVIEW]` 评审单（结论对象 = 被评审文档）、或结论 PASS/Absent/
+    /// Malformed（交付不完整差距走交付契约闸，不在此分类）。
+    Proceed,
+    /// 评审 PASS + 测试结论 FAIL + 本单无改产品源码权（`test-blackbox`
+    /// 职能或源单禁改码约束）→ 回流开发修码：自动派生 dev 实现修复子单
+    /// 携带未通过 AC 编号与报告证据，测试单挂起 Blocked 等修复后自动
+    /// 唤醒重测——不翻 FAIL 原地重派测试员，也不甩给用户。
+    RouteToDevFix { failed_acs: Vec<String> },
+    /// 评审 PASS + 测试结论 FAIL + 本单有权改产品源码 → 沿用原降级
+    /// 返工语义（测试单验收「报告合格」不等于被测对象达标——评审判据
+    /// 错位 = 绿灯悖论根因；FAIL 证据随重派下发同一单据下一轮）。
+    DowngradeToFail { reason: String },
+    /// 评审 PASS + 测试结论 BLOCKED（环境/权限不可验证受阻，批 5）→
+    /// 情况 A/B 分流（评审端组装：对照用户原始需求原文判定 AI 臆造
+    /// 脏标准走自动修订自愈，用户原话硬冲突停车交人——纯分类层只认
+    /// 受阻事实并携带受阻清单，用户原话溯源是 IO 面，不在纯函数内）。
+    HandleEnvBlocked { blocked_acs: Vec<String> },
+}
+
+/// 黑盒/禁改码单测出产品 bug 的自动修码重试上限（同一问题维度，已拍板
+/// 2026-12-09）：问题键 = 未通过 AC 编号集合，同一问题 3 轮修码不收敛
+/// 才停车交人；不同问题独立计数不共享上限。与仓库全局
+/// `MAX_REMEDIATION_ORDERS_PER_ISSUE`（单单派生补救子单总闸）并存不冲突。
+pub const TEST_VERDICT_DEV_FIX_MAX_ROUNDS_PER_PROBLEM: usize = 3;
+
+/// 测试结论处置分类（纯函数）：主语判定（[`test_verdict_downgrade_reason`]
+/// 同源语义）+ 改码权分流 + 环境受阻分流。判定顺序：
+/// 1. 评审本身否了（FAIL/UNSURE）/ `[REVIEW]` 评审单 / 结论 PASS、Absent、
+///    Malformed → [`TestVerdictDisposition::Proceed`]；
+/// 2. 测试单 + 结论 BLOCKED → [`TestVerdictDisposition::HandleEnvBlocked`]
+///    （改码权与本臂无关：受阻 = 无法验证，不是产品缺陷也不是报告缺陷）；
+/// 3. 测试单 + 结论 FAIL + 无改产品源码权 → [`TestVerdictDisposition::RouteToDevFix`]；
+/// 4. 测试单 + 结论 FAIL + 有改产品源码权 → [`TestVerdictDisposition::DowngradeToFail`]。
+pub fn classify_test_verdict_outcome(
+    review_pass: bool,
+    review_ticket: bool,
+    ticket_forbids_code_change: bool,
+    intake: &TestVerdictIntake,
+) -> TestVerdictDisposition {
+    if !review_pass || review_ticket {
+        return TestVerdictDisposition::Proceed;
+    }
+    let TestVerdictIntake::Present(tv) = intake else {
+        return TestVerdictDisposition::Proceed;
+    };
+    if tv.verdict == TestVerdict::Blocked {
+        return TestVerdictDisposition::HandleEnvBlocked {
+            blocked_acs: tv.blocked_acs.clone(),
+        };
+    }
+    if tv.verdict != TestVerdict::Fail {
+        return TestVerdictDisposition::Proceed;
+    }
+    if ticket_forbids_code_change {
+        return TestVerdictDisposition::RouteToDevFix {
+            failed_acs: tv.failed_acs.clone(),
+        };
+    }
+    match test_verdict_downgrade_reason(review_pass, review_ticket, intake) {
+        Some(reason) => TestVerdictDisposition::DowngradeToFail { reason },
+        // 按构造不可达（Proceed 各臂已先行排除）——防御性落 Proceed 不猜。
+        None => TestVerdictDisposition::Proceed,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 测试结论扫描器（技术总监机制计划批 5）：bot 数据面消费——资格闸
 // （带病收口不可能）与 FAIL 降级共用单点。评论流是真相源，解析器是
@@ -312,9 +412,11 @@ pub fn scan_issue_test_verdict(
     None
 }
 
-/// 项目实单测试结论汇总（资格闸输入）：`(issue_number, verdict, failed_acs)`。
-/// 跳过无测试结论的单（非测试单不挡收口）；跳过评审单（[REVIEW] 声明，
-/// 结论对象是被评审文档，不挡收口——见本模块头语义模型）。
+/// 项目实单测试结论汇总（资格闸输入）：`(issue_number, verdict, notable_acs)`。
+/// 第三字段按结论取对应清单：FAIL → 未通过项；BLOCKED → 受阻项
+///（批 5；消费方展示时按 verdict 选措辞）。跳过无测试结论的单（非测试单
+/// 不挡收口）；跳过评审单（[REVIEW] 声明，结论对象是被评审文档，不挡
+/// 收口——见本模块头语义模型）。
 pub fn scan_project_test_verdicts(
     store: &crate::store::BoardStore,
     project_id: i64,
@@ -337,7 +439,12 @@ pub fn scan_project_test_verdicts(
             continue;
         }
         if let Some((_, p)) = scan_issue_test_verdict(store, i.id) {
-            out.push((i.number.clone(), p.verdict, p.failed_acs));
+            let acs = if p.verdict == TestVerdict::Blocked {
+                p.blocked_acs
+            } else {
+                p.failed_acs
+            };
+            out.push((i.number.clone(), p.verdict, acs));
         }
     }
     out

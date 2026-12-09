@@ -11,6 +11,7 @@ fn missing_section_defaults() {
     assert_eq!(cfg.attendance.mode, "unattended");
     assert_eq!(cfg.attendance.spec_timeout_secs, 43_200);
     assert_eq!(cfg.attendance.prototype_timeout_secs, 14_400);
+    assert_eq!(cfg.attendance.criteria_timeout_secs, 43_200);
     assert_eq!(cfg.attendance.veto_max_rounds, 2);
     assert_eq!(cfg.attendance.blocking_cap_secs, 259_200);
 }
@@ -63,6 +64,8 @@ fn timeout_secs_by_kind() {
     let cfg = BoardAttendanceConfig::default();
     assert_eq!(cfg.timeout_secs_for("spec"), 43_200);
     assert_eq!(cfg.timeout_secs_for("prototype"), 14_400);
+    // 标准确认窗（批 3）：与规格窗同档 12h。
+    assert_eq!(cfg.timeout_secs_for("criteria"), 43_200);
     // 未知 kind 回落 spec 窗（值域在类型层保证，此处是纵深防御）。
     assert_eq!(cfg.timeout_secs_for(""), 43_200);
 }

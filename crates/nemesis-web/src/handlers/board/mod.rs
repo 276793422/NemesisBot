@@ -2180,6 +2180,11 @@ fn board_config_set(
                 board.review.required_checks = rules;
             }
             "plan.auto_confirm" => board.plan.auto_confirm = need_bool(value)?,
+            // 超宿主环境验收标准开关（默认 false）：false = 拆解/PRD 定稿
+            // 硬对账拦截「用户未明确提出且本机不可执行」的硬实测标准。
+            "plan.allow_out_of_env_criteria" => {
+                board.plan.allow_out_of_env_criteria = need_bool(value)?
+            }
             // planner 终态失败自动重试闸（默认开）+ 退避基数秒（默认 30，
             // ×2^(attempt-1) 封顶 300；0=不等待立即重试）。
             "plan.retry_on_error" => board.plan.retry_on_error = need_bool(value)?,
@@ -2392,7 +2397,7 @@ fn board_config_set(
                  dispatch_fallback_target / fingerprint_weighting / \
                  max_redispatch / dispatch_timeout_secs / worker_max_inflight / \
                  worker.tool_trim.enabled / \
-                 plan.auto_confirm / plan.model / review.max_turns / \
+                 plan.auto_confirm / plan.allow_out_of_env_criteria / plan.model / review.max_turns / \
                  review.max_unsure_streak / review.selfcheck / \
                  review.require_delivery_evidence / \
                  review.require_check_plan / \

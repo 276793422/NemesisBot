@@ -201,6 +201,8 @@ const IMPLEMENTATION_GAP_KEYS: &[&str] = &[
 ];
 
 /// 物理/硬件/OS 不可补环境限制关键词（区分于可补软件依赖缺失）。
+/// 标准有效性闸批 5 扩展：管理员权限墙 / 防火墙·网络隔离 / 缺 Linux
+/// 环境 / 缺 GPU（计算器9 NB-16 实录形态：ADMIN=NO 装不了防火墙重跑）。
 const PHYSICAL_LIMIT_KEYS: &[&str] = &[
     "显示设备",
     "DisplayConfig",
@@ -220,7 +222,28 @@ const PHYSICAL_LIMIT_KEYS: &[&str] = &[
     "只提供 100%",
     "物理显示",
     "物理环境",
+    // ---- 批 5 扩展（宿主权限/网络/OS/GPU 墙）----
+    "ADMIN=NO",
+    "无管理员权限",
+    "需要管理员权限",
+    "管理员拒绝",
+    "UAC",
+    "防火墙",
+    "网络隔离",
+    "无法联网",
+    "无 Linux 环境",
+    "无 Linux",
+    "无 GPU",
+    "GPU 不可用",
 ];
+
+/// 受阻上下文声明标记（标准有效性闸批 5）：物理限制关键词**仅限已声明
+/// 受阻的上下文**消费——四形态 = 挑战块 / worker 循环声明 /
+/// `dev_blocked` 评估值 / `BLOCKED` 测试结论。防误伤：普通交付/编译
+/// 报错里的「防火墙」「150%」等词不构成环境实证（例如产品本身就是
+/// 防火墙管理工具，PASS 证据里必然出现该词）。
+const BLOCKED_CONTEXT_MARKERS: &[&str] =
+    &["<CHALLENGE>", "REDISPATCH_LOOP", "dev_blocked", "BLOCKED"];
 
 /// 可补软件依赖/工具/配置缺失关键词（导向 `SpawnEnvironment`）。
 const FIXABLE_ENV_KEYS: &[&str] = &[
@@ -318,6 +341,58 @@ pub(crate) fn classify_environment_remedy(evidence_text: &str) -> EnvRemedy {
     } else {
         EnvRemedy::PhysicalLimit
     }
+}
+
+/// 宿主不可补环境实证识别（标准有效性闸批 5 单一入口）：文本处于已声明
+/// 受阻上下文（[`BLOCKED_CONTEXT_MARKERS`]）且命中至少一条
+/// [`PHYSICAL_LIMIT_KEYS`] → 返回首个命中词。否则 `None`——调用方按
+/// 「无可识别环境实证」保守处理（情况 B 形态停车，不进自动修订：修订
+/// 幅度闸本就拒绝无边界证据的修订，此处提前分流保持口径一致）。
+pub(crate) fn match_unfixable_host_env(text: &str) -> Option<&'static str> {
+    if !BLOCKED_CONTEXT_MARKERS.iter().any(|m| text.contains(m)) {
+        return None;
+    }
+    PHYSICAL_LIMIT_KEYS
+        .iter()
+        .copied()
+        .find(|k| text.contains(*k))
+}
+
+/// 用户原话确定性探针表（标准有效性闸批 5 拍板 3 双保险第一层）：
+/// 物理限制词 → 用户原始需求文本中的确定性命中词（大小写不敏感
+/// contains）。命中 =「用户原话明确要求了该环境条件」→ 情况 B 停车交人，
+/// **绝不进自动修订**（用户需求主权）；未命中 ≠ 用户没提——转由修订单
+/// LLM 复核（意图锚护栏）兜底（情况 A）。键必须与 [`PHYSICAL_LIMIT_KEYS`]
+/// 条目精确同名（`match_unfixable_host_env` 返回值查表）。
+const HOST_ENV_ORIGIN_PROBES: &[(&str, &[&str])] = &[
+    ("防火墙", &["防火墙", "firewall"]),
+    (
+        "网络隔离",
+        &["网络隔离", "隔离网络", "内网", "离网", "air-gap", "air gap"],
+    ),
+    ("无法联网", &["联网", "外网", "internet", "在线"]),
+    ("无 Linux 环境", &["linux"]),
+    ("无 Linux", &["linux"]),
+    ("无 GPU", &["gpu", "显卡", "cuda"]),
+    ("GPU 不可用", &["gpu", "显卡", "cuda"]),
+    ("ADMIN=NO", &["管理员", "admin", "提权", "uac"]),
+    ("无管理员权限", &["管理员", "admin", "提权", "uac"]),
+    ("需要管理员权限", &["管理员", "admin", "提权", "uac"]),
+    ("管理员拒绝", &["管理员", "admin", "提权", "uac"]),
+    ("UAC", &["管理员", "admin", "提权", "uac"]),
+];
+
+/// 用户原话确定性命中判定（纯函数，批 5 拍板 3）：`matched_key` =
+/// [`match_unfixable_host_env`] 返回的物理限制词；`user_origin_text` =
+/// 父单/项目伞单原始需求文本合流（描述 + 验收标准）。大小写不敏感
+///（win/linux/GPU 大小写混写是常态）。
+pub(crate) fn user_origin_hits_host_env(matched_key: &str, user_origin_text: &str) -> bool {
+    let lower = user_origin_text.to_lowercase();
+    HOST_ENV_ORIGIN_PROBES
+        .iter()
+        .filter(|(key, _)| *key == matched_key)
+        .flat_map(|(_, probes)| probes.iter())
+        .any(|p| lower.contains(&p.to_lowercase()))
 }
 
 /// 幅度闸裁决结果（批2 核心防线）。
@@ -1267,15 +1342,19 @@ fn freeze_escalation_exhausted(
 }
 
 /// 补救子单分型（批3 实现修订单 vs 批4 环境补齐单共用一套健壮建单骨架）。
+/// `pub(crate)`：标准有效性闸批 4 测试结论回流臂（mod.rs RouteToDevFix）
+/// 直呼 [`try_spawn_remediation_order`] 消费——补救模块评审环主链入口
+/// （execute_remediation / execute_escalation_ladder）仍停用零调用，本
+/// 开放只面向测试结论回流这一窄入口。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RemediationOrderKind {
+pub(crate) enum RemediationOrderKind {
     Implementation,
     Environment,
 }
 
 /// 批3/批4 共享建单骨架：幂等检查 → 建补救子单 → 执行档继承 → 先派发后挂起
 /// 源单（时序铁律同 `amendment.rs`）→ 升级报告评论 + 审计 + 异步通知。
-fn try_spawn_remediation_order(
+pub(crate) fn try_spawn_remediation_order(
     ctx: &RemediationContext<'_>,
     kind: RemediationOrderKind,
 ) -> Result<Option<String>, String> {
@@ -1307,11 +1386,22 @@ fn try_spawn_remediation_order(
 
     let gap_text = {
         let g = nemesis_board::render_gap_with_criteria(ctx.output);
-        if g.trim().is_empty() {
+        let mut text = if g.trim().is_empty() {
             super::render_reasons(&ctx.output.reasons)
         } else {
             g
+        };
+        // 证据随单下发（标准有效性闸批 4）：回流臂把未通过 AC 编号与
+        // 报告证据摘要追加进 reasons——评审 gap 之外必须逐条进任务描述，
+        // 修复方才知道改什么（gap 非空也不得挤掉 evidence 行）。
+        let reasons = super::render_reasons(&ctx.output.reasons);
+        if !reasons.trim().is_empty() && !text.contains(&reasons) {
+            if !text.trim().is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&reasons);
         }
+        text
     };
     let (origin_type, action, gap_class, title_prefix, profession, description, acceptance) =
         match kind {
