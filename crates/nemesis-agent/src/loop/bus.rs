@@ -2026,6 +2026,11 @@ impl AgentLoop {
                 .unwrap_or(nemesis_types::capability::DEFAULT_MAX_TOKENS as u32);
             // L28+：阶梯封顶与主循环同源。
             let max_tokens_ceiling = self.current_max_output_ceiling();
+            // BUG-20261204-023：续行温度与主循环 chat_opts 同源。
+            let cont_temperature = self.current_temperature();
+            // BUG-20261208-068：agent 事件广播 sender（Option clone 后放锁——
+            // guard 不跨 .await），续行轮 LlmRequestStarted 与主循环轮对齐。
+            let cont_event_tx = self.agent_event_tx.read().clone();
             if let Some(ref tx) = self.outbound_tx {
                 crate::loop_continuation::handle_cluster_continuation(
                     mgr.as_ref(),
@@ -2046,7 +2051,8 @@ impl AgentLoop {
                     task_source_node,
                     cont_estop.as_deref(),
                     // BUG-20261204-023：续行温度与主循环 chat_opts 同源。
-                    self.current_temperature(),
+                    cont_temperature,
+                    cont_event_tx,
                 )
                 .await;
             }

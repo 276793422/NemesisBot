@@ -1645,6 +1645,11 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
     // 一致（接活前主循环/续行恒 0.7；接活后续行跟随配置值，缺键 0.7
     // 零漂移）。
     temperature: f32,
+    // BUG-20261208-068：全局 agent 事件广播 sender（WASM 观察者通道消费）。
+    // 续行轮与主循环轮并排广播 LlmRequestStarted——此前只有 legacy
+    // ObserverEvent::LlmRequest，B47 声称的 1:1 对齐在续行位点是盲区。
+    // None（未装配：CLI / B 端 worker / 单元测试）= 静默 no-op。
+    agent_event_tx: Option<tokio::sync::broadcast::Sender<nemesis_types::agent::AgentEvent>>,
 ) {
     // Generate trace_id for observer event correlation.
     let trace_id = format!(
@@ -1878,6 +1883,19 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
             .to_conversation_event();
             let mgr = Arc::clone(mgr);
             tokio::spawn(async move { mgr.emit(event).await });
+        }
+        // BUG-20261208-068：与上方 legacy ObserverEvent::LlmRequest 并排广播
+        // AgentEvent::LlmRequestStarted（零内容体：只带计数/模型/轮次；
+        // 会话键与上方 ConversationStart 观察事件同形）。
+        if let Some(tx) = agent_event_tx.as_ref() {
+            let _ = tx.send(nemesis_types::agent::AgentEvent::LlmRequestStarted {
+                session_key: format!("continuation-{task_id}"),
+                chat_id: String::new(),
+                model: model.to_string(),
+                message_count: messages.len(),
+                tool_count: 0,
+                round: iteration as u32,
+            });
         }
 
         let round_start = std::time::Instant::now();
