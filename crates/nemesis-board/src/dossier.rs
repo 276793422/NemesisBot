@@ -1123,7 +1123,10 @@ fn render_readme(
             i.status,
             i.priority,
             assignee,
-            i.title.replace('|', "\\|")
+            // BUG-20261209-036：标题可含换行（create_issue 只查 trim 非空），
+            // 只转义 `|` 漏 `\n`/`\r`——README 任务树表被拆行破表。消毒统一
+            // 走 nemesis_utils::sanitize::md_table_cell（与 wrapup 同源）。
+            nemesis_utils::sanitize::md_table_cell(&i.title)
         );
     }
 

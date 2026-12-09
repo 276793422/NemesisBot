@@ -1387,3 +1387,39 @@ fn test_write_jsonl_issues_ordered_numerically_not_lexicographic() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn readme_task_tree_title_newline_sanitized() {
+    // BUG-20261209-036：标题可含换行（create_issue 只查 trim 非空），
+    // README 任务树表必须把 `\n`/`\r` 折叠为空格——旧实现只转义 `|`，
+    // 标题带换行会把表格行拆成多行破表。
+    let (store, dir) = temp_store("readmenl");
+    let ws = temp_dir("wsnl");
+    let parent = store
+        .create_issue(new_issue("导出行一\n导出行二"))
+        .expect("create");
+    let child = store
+        .create_issue(NewIssue {
+            parent_issue_id: Some(parent.id),
+            ..new_issue("带|竖线\r\n回车")
+        })
+        .expect("create child");
+    let out_root = ws.join("logs").join("dossiers");
+    let outcome =
+        export_issue_tree(&store, &parent.number, &ws, &out_root, &NO_USAGE, None).expect("export");
+    let readme = std::fs::read_to_string(outcome.root.join("README.md")).unwrap();
+    let rows: Vec<&str> = readme
+        .lines()
+        .filter(|l| l.starts_with(&format!("| {} ", parent.number)))
+        .collect();
+    assert_eq!(rows.len(), 1, "父单标题换行不得拆行：{readme}");
+    assert!(rows[0].contains("导出行一 导出行二"), "{rows:?}");
+    let child_rows: Vec<&str> = readme
+        .lines()
+        .filter(|l| l.starts_with(&format!("| {} ", child.number)))
+        .collect();
+    assert_eq!(child_rows.len(), 1, "子单标题 CRLF 不得拆行：{readme}");
+    assert!(child_rows[0].contains(r"带\|竖线  回车"), "{child_rows:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+}
