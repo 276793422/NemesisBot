@@ -828,6 +828,41 @@ fn snapshot_rule_view_detail_hides_webhook_token() {
     assert!(sy.detail.contains("90%"));
 }
 
+#[test]
+fn snapshot_rule_view_detail_fractional_threshold_not_rounded_to_zero() {
+    // BUG-20261209-028：below 缺省（above≤10 取一半，如 above=1.0 → 0.5）
+    // 此前被 `{v:.0}` 渲染成 "0%"——detail「回落 < 0%」暗示滞回永不回落，
+    // 与引擎真值失真。显示面最小一位小数、整值去尾。
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    let mut r = sys_rule("sy1", "cpu", 1.0, 0.0);
+    r.watch.below = None; // 缺省臂：above/2 = 0.5
+    st.rules = vec![r];
+    let snap = st.snapshot();
+    let sy = snap.rules.iter().find(|r| r.id == "sy1").unwrap();
+    assert!(
+        sy.detail.contains("≥ 1%"),
+        "整值 above 去尾显示: {}",
+        sy.detail
+    );
+    assert!(
+        sy.detail.contains("回落 < 0.5%"),
+        "缺省 below 0.5 不得被整值化: {}",
+        sy.detail
+    );
+    assert!(!sy.detail.contains("< 0%"), "禁止 0.5 → 0 失真");
+}
+
+#[test]
+fn fmt_pct_trims_integral_tail_and_keeps_fraction() {
+    use super::fmt_pct;
+    assert_eq!(fmt_pct(1.0), "1");
+    assert_eq!(fmt_pct(90.0), "90");
+    assert_eq!(fmt_pct(0.5), "0.5");
+    assert_eq!(fmt_pct(20.0), "20");
+    assert_eq!(fmt_pct(69.7), "69.7");
+    assert_eq!(fmt_pct(26.9), "26.9");
+}
+
 #[tokio::test]
 async fn reload_reconciles_proc_offset_and_sys_firing_state() {
     use crate::rules::save_rules;

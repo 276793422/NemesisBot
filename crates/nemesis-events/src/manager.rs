@@ -125,6 +125,18 @@ const CONTENT_READ_CAP: u64 = 1024 * 1024;
 /// 全局每小时投递上限（跨规则合计；0=不限）。规则级上限在 deliver.max_per_hour。
 pub const DEFAULT_GLOBAL_HOURLY_CAP: u32 = 60;
 
+/// sys 阈值显示格式化：一位小数、整值去尾（1→"1"，0.5→"0.5"）。
+/// BUG-20261209-028：此前 `{v:.0}` 把 below 缺省 0.5（above≤10 取一半，
+/// BUG-20261121-033）渲染成 "0%"——detail「回落 < 0%」暗示滞回永不回落，
+/// 与引擎真值（manager.rs sample_sys 消费同源 sys_below_or_default）失真。
+fn fmt_pct(v: f64) -> String {
+    let s = format!("{v:.1}");
+    match s.strip_suffix(".0") {
+        Some(t) => t.to_string(),
+        None => s,
+    }
+}
+
 /// sys 采样快照（泵线程内构建；sample_sys 消费）。
 pub struct SysSample {
     /// 全局 CPU 使用率%（sysinfo 双刷新增量口径；首轮 0.0 基态）。
@@ -537,13 +549,10 @@ impl ManagerState {
                         "sys" => format!(
                             "{} ≥ {}%（回落 < {}%）",
                             r.watch.metric.as_deref().unwrap_or("?"),
-                            r.watch
-                                .above
-                                .map(|v| format!("{v:.0}"))
-                                .unwrap_or_else(|| "?".into()),
+                            r.watch.above.map(fmt_pct).unwrap_or_else(|| "?".into()),
                             r.watch
                                 .sys_below_or_default()
-                                .map(|v| format!("{v:.0}"))
+                                .map(fmt_pct)
                                 .unwrap_or_else(|| "?".into())
                         ),
                         "probe" => format!(
@@ -1000,13 +1009,17 @@ impl ManagerState {
                 self.sys_state
                     .insert(id.clone(), SysWatchState { firing: true });
                 self.stats.sys_triggered += 1;
-                let payload = format!("{metric} 使用率 {value:.1}%（触发阈值 ≥ {above:.0}%）");
+                let payload = format!(
+                    "{metric} 使用率 {value:.1}%（触发阈值 ≥ {}%）",
+                    fmt_pct(above)
+                );
                 self.push_pending(&id, &payload, now_ms, 0);
             } else if !now_firing && was {
                 self.sys_state
                     .insert(id.clone(), SysWatchState { firing: false });
                 tracing::debug!(
-                    "[Events] sys rule {id}: {metric} 回落 {value:.1}%（< {below:.0}%），回 normal 可再触发"
+                    "[Events] sys rule {id}: {metric} 回落 {value:.1}%（< {}%），回 normal 可再触发",
+                    fmt_pct(below)
                 );
             } else if !self.sys_state.contains_key(&id) {
                 // 首轮基态落账（未触发也记 normal，滞回从这一刻起算）。
