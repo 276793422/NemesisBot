@@ -10,7 +10,9 @@ use std::path::Path;
 use super::bridge;
 use super::reflection;
 use super::store;
-use super::{SweepOpts, sweep_once, sweep_once_opts};
+use super::{
+    SweepOpts, SweepStats, sweep_once, sweep_once_exclusive, sweep_once_opts, try_begin_sweep,
+};
 use crate::reflector_llm::LLMCaller;
 
 /// 固定响应 mock caller（编排测试不测 LLM 本身，测路由）。
@@ -1018,6 +1020,42 @@ impl LLMCaller for CaptureAndRespond {
         self.prompts.lock().unwrap().push(_user_prompt.to_string());
         Ok(self.resp.clone())
     }
+}
+
+/// 在飞闸（BUG-20261209-016）：持闸 → 独占入口诚实报忙（忙文本可识别），
+/// 裸入口不受闸影响（编排测试并发跑不互踩）；释放 → 独占入口可重入。
+/// enabled + 无锚 = 双 scope no-op Ok，正好当空载载体。
+#[test]
+fn sweep_exclusive_busy_gate_opens_and_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    std::fs::write(
+        ws.join("config.json"),
+        r#"{"user_profile": {"enabled": true}}"#,
+    )
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let handle = rt.handle().clone();
+
+    let held = try_begin_sweep().expect("首取应成功");
+    let opts = SweepOpts {
+        force_reflect: true,
+    };
+    let err = sweep_once_exclusive(&ws.join("config.json"), ws, &handle, None, opts).unwrap_err();
+    assert!(err.contains("已在进行中"), "忙文本诚实可识别: {err}");
+    let bare = sweep_once(&ws.join("config.json"), ws, &handle, None).unwrap();
+    assert_eq!(bare, SweepStats::default(), "裸入口无闸照常");
+
+    drop(held);
+    let stats = sweep_once_exclusive(
+        &ws.join("config.json"),
+        ws,
+        &handle,
+        None,
+        SweepOpts::default(),
+    )
+    .unwrap();
+    assert_eq!(stats, SweepStats::default(), "释放后独占入口可重入");
 }
 
 /// force 放宽触发闸（不放宽空窗闸）：闸关死（计数 4 < 20 / 消息 12 < 25）

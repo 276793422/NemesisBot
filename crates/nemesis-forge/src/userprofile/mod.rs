@@ -108,6 +108,9 @@ impl SweepStats {
 /// 信号流；项目 scope 只吃对话行纯函数挖掘器。教训/观察/ledger 三队列
 /// （D7）保持全局单文件，两个 scope 的反思共用同一知识底座。
 ///
+/// 并发纪律（BUG-20261209-016）：本入口**无**在飞闸（测试专用裸入口）；
+/// 生产调用方（定时 tick / WSAPI 手动触发）必须走 [`sweep_once_exclusive`]。
+///
 /// 两段式（四路评审 B- 根修，随迁保留）：信号收集（确定性信号挖掘 + LLM
 /// 反思，含 30s+ 墙钟的 LLM 调用）全程**锁外**——`config_write_lock` 是
 /// 进程级互斥锁，持锁跨 LLM 会把 dashboard config 保存整段卡死；收集到的
@@ -124,7 +127,8 @@ pub fn sweep_once(
 }
 
 /// [`sweep_once`] 的 opts 形态（批次一：手动触发经 `force_reflect` 绕过
-/// 反思触发闸；编排层其余语义不变）。
+/// 反思触发闸；编排层其余语义不变）。同样无在飞闸（测试/独占入口内部
+/// 复用），生产调用方走 [`sweep_once_exclusive`]。
 pub fn sweep_once_opts(
     cfg_path: &Path,
     workspace: &Path,
@@ -155,6 +159,60 @@ pub fn sweep_once_opts(
         }
     }
     Ok(stats)
+}
+
+// ---- 并发在飞闸（BUG-20261209-016）----
+//
+// 定时 tick（nemesisbot/profile_service.rs 每小时）与手动触发（WSAPI
+// profile.reflect_now）是两条并发入口。两段式 sweep 的短临界区
+// （config_write_lock + fresh load）只消灭「RMW 丢写」，拦不住两条入口
+// 同时锁外采集同一证据窗：同批信号双份进反思（双份 LLM 消耗）、AI 结论
+// 两次 upsert（content+category 合并 → hits 双计）、decay/截断双跑。
+// 进程级 RAII 在飞闸：独占入口 try 一下，忙 = 诚实拒绝（定时 tick 跳过
+// 本拍——水线未动，下拍照常补采，at-least-once 不破；手动触发报忙请
+// 稍后再试）。原子量 + Drop guard：panic（spawn_blocking JoinError 上抛
+// 路径）自动释放，不会卡死后续所有 sweep。
+
+static SWEEP_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// sweep 在飞 guard（RAII）：持有多久闸就关多久；Drop 释放，panic 安全。
+pub struct SweepGuard;
+
+impl Drop for SweepGuard {
+    fn drop(&mut self) {
+        SWEEP_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 尝试独占一拍 sweep：`None` = 已有 sweep 在飞（调用方诚实跳过/报忙）。
+pub fn try_begin_sweep() -> Option<SweepGuard> {
+    SWEEP_IN_FLIGHT
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_ok()
+        .then_some(SweepGuard)
+}
+
+/// [`sweep_once_opts`] 的生产独占形态：定时 tick 与手动触发两条并发入口
+/// 必须走这里（在飞闸端到端串行化）。忙 = `Err`（文本含「已在进行中」，
+/// 调用方透传给用户或 warn 跳过）。测试走裸入口 [`sweep_once`]/
+/// [`sweep_once_opts`]（无闸——本地 cargo test 多线程并发跑编排测试，
+/// 进程级闸会互踩假红；生产入口恰好两条，均已接闸）。
+pub fn sweep_once_exclusive(
+    cfg_path: &Path,
+    workspace: &Path,
+    rt: &tokio::runtime::Handle,
+    caller: Option<&std::sync::Arc<dyn crate::reflector_llm::LLMCaller>>,
+    opts: SweepOpts,
+) -> Result<SweepStats, String> {
+    let _guard = try_begin_sweep().ok_or_else(|| {
+        "画像总结已在进行中（定时扫描或手动触发尚在运行），请稍后再试".to_string()
+    })?;
+    sweep_once_opts(cfg_path, workspace, rt, caller, opts)
 }
 
 /// 单 scope 的完整 sweep（D4）：独立快照/证据窗/行流/反思门/临界区/水线。
