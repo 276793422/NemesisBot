@@ -874,16 +874,71 @@ async fn persist_triples_dedupes_identical_keys_on_save() {
 
     let t = GraphTriple::new("s".into(), "p".into(), "o".into());
     store.add_triple(t.clone()).await.unwrap();
-    store.add_triple(t.clone()).await.unwrap(); // same key → save-side dedup
+    store.add_triple(t.clone()).await.unwrap(); // BUG-20261209-032: 幂等去重
 
-    // In-memory keeps every push; the JSONL snapshot dedupes by key.
+    // 内存与磁盘同一不变量：同一 (subject, predicate, object) 只有一份。
+    //（旧缺陷钉「In-memory keeps every push」= 内存累积副本、仅写盘面
+    // seen 去重——已随 BUG-20261209-032 修正。）
     let all = store.list_triples("s").await.unwrap();
+    assert_eq!(all.len(), 1, "duplicate adds must not accumulate in memory");
     let raw = std::fs::read_to_string(dir.path().join("triples.jsonl")).unwrap_or_default();
     let on_disk = raw.lines().filter(|l| !l.trim().is_empty()).count();
+    assert_eq!(on_disk, 1, "dup keys collapse on disk");
+}
+
+#[tokio::test]
+async fn bug32_add_triple_idempotent_dedup_memory_side() {
+    let store = InMemoryGraphStore::new();
+
+    let t = GraphTriple::new("a".into(), "knows".into(), "b".into());
+    store.add_triple(t.clone()).await.unwrap();
+    store.add_triple(t.clone()).await.unwrap();
+    store.add_triple(t.clone()).await.unwrap();
+
+    // query_bfs 是唯一能看到重复边实例的读面（triple_count/list/search
+    // 全部自带 seen 去重）——重复 add 旧形态在此翻出 3 条相同路径。
+    let result = store.query_bfs("a", 1).await.unwrap();
     assert_eq!(
-        on_disk,
-        std::cmp::min(all.len(), 1),
-        "dup keys collapse on disk"
+        result.paths.len(),
+        1,
+        "duplicate adds must not duplicate BFS paths"
+    );
+    assert_eq!(result.paths[0][0].object, "b");
+
+    // 其余读面一致性锁。
+    assert_eq!(store.triple_count().await.unwrap(), 1);
+    let listed = store.list_triples("a").await.unwrap();
+    assert_eq!(listed.len(), 1);
+}
+
+#[tokio::test]
+async fn bug32_add_triple_case_differs_keeps_two_entries() {
+    // raw-case 语义钉：大小写不同的 (subject, predicate, object) 是两条
+    // 不同三元组——内存查重与磁盘 seen 键同源 raw-case，本测试钉「不越
+    // 权归一」（全库既有 raw-case 语义，与 persist/load 一致）。
+    let store = InMemoryGraphStore::new();
+    store
+        .add_triple(GraphTriple::new(
+            "Alice".into(),
+            "knows".into(),
+            "Bob".into(),
+        ))
+        .await
+        .unwrap();
+    store
+        .add_triple(GraphTriple::new(
+            "alice".into(),
+            "knows".into(),
+            "bob".into(),
+        ))
+        .await
+        .unwrap();
+
+    let result = store.query_bfs("alice", 1).await.unwrap();
+    assert_eq!(
+        result.paths.len(),
+        2,
+        "case-differing triples stay distinct"
     );
 }
 
