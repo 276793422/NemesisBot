@@ -1422,7 +1422,10 @@ fn default_max_results() -> i64 {
     5
 }
 fn default_detail_level() -> LlmDetailLevel {
-    LlmDetailLevel::Full
+    // 出厂裁拍 = 精简档（BUG-20261209-027：2026-11-22 根治批只同步了
+    // onboard 臂，typed 缺席默认漏同步残留 Full——与「全量档由用户显式
+    // 改」的裁拍相反）。
+    LlmDetailLevel::Truncated
 }
 fn default_log_level() -> String {
     "INFO".to_string()

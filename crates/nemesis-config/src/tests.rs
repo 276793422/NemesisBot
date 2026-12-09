@@ -1233,7 +1233,8 @@ fn test_logging_sub_configs_default_match_serde() {
 
     let l = LlmLogConfig::default();
     let l2: LlmLogConfig = serde_json::from_str("{}").unwrap();
-    assert_eq!(l.detail_level, LlmDetailLevel::Full);
+    // BUG-20261209-027：缺席默认 = 出厂精简档（Truncated）。
+    assert_eq!(l.detail_level, LlmDetailLevel::Truncated);
     assert_eq!(l.detail_level, l2.detail_level);
 }
 
@@ -1678,8 +1679,9 @@ fn test_llm_log_config_default() {
     let cfg = LlmLogConfig::default();
     assert!(!cfg.enabled);
     assert!(cfg.log_dir.is_empty());
-    // BUG-20261107-014 手写 Default 收敛后与字段级 serde 默认同值（Full）。
-    assert_eq!(cfg.detail_level, LlmDetailLevel::Full);
+    // BUG-20261107-014 手写 Default 收敛后与字段级 serde 默认同值；
+    // BUG-20261209-027 缺席默认改出厂精简档（Truncated）。
+    assert_eq!(cfg.detail_level, LlmDetailLevel::Truncated);
 }
 
 #[test]
@@ -3045,8 +3047,9 @@ fn test_llm_log_config_defaults_v2() {
     let cfg = LlmLogConfig::default();
     assert!(!cfg.enabled);
     assert!(cfg.log_dir.is_empty());
-    // BUG-20261107-014 手写 Default 收敛后与字段级 serde 默认同值（Full）。
-    assert_eq!(cfg.detail_level, LlmDetailLevel::Full);
+    // BUG-20261107-014 手写 Default 收敛后与字段级 serde 默认同值；
+    // BUG-20261209-027 缺席默认改出厂精简档（Truncated）。
+    assert_eq!(cfg.detail_level, LlmDetailLevel::Truncated);
 }
 
 // detail_level 值域根治（2026-11-22）：typed LlmDetailLevel 的迁移/自愈/闸门

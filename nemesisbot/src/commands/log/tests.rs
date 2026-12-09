@@ -14,10 +14,13 @@ fn make_config(tmp: &TempDir) -> std::path::PathBuf {
 fn test_default_logging_config_structure() {
     let cfg = default_logging_config();
     assert_eq!(cfg["llm"]["enabled"], false);
-    assert_eq!(cfg["llm"]["detail_level"], "full");
+    // BUG-20261209-027：缺席默认 = 出厂精简档。
+    assert_eq!(cfg["llm"]["detail_level"], "truncated");
     assert_eq!(cfg["general"]["enabled"], true);
     assert_eq!(cfg["general"]["level"], "INFO");
     assert_eq!(cfg["general"]["console"], true);
+    // BUG-20261209-027：CLI 物化 logging 段带模板同值 file——文件层不缺席。
+    assert_eq!(cfg["general"]["file"], "logs/gateway/nemesisbot.log");
 }
 
 #[test]
@@ -409,7 +412,8 @@ fn test_default_logging_config_completeness() {
     // LLM section
     assert!(cfg.get("llm").is_some());
     assert_eq!(cfg["llm"]["enabled"], false);
-    assert_eq!(cfg["llm"]["detail_level"], "full");
+    // BUG-20261209-027：缺席默认 = 出厂精简档。
+    assert_eq!(cfg["llm"]["detail_level"], "truncated");
     assert_eq!(cfg["llm"]["log_dir"], "logs/request_logs");
 
     // General section
@@ -457,9 +461,10 @@ fn test_cmd_llm_enable_with_empty_log_dir() {
     let data: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
     assert_eq!(data["logging"]["llm"]["enabled"], true);
-    // Empty fields should be filled with defaults
+    // Empty fields should be filled with defaults（缺席默认=精简档，
+    // BUG-20261209-027）
     assert_eq!(data["logging"]["llm"]["log_dir"], "logs/request_logs");
-    assert_eq!(data["logging"]["llm"]["detail_level"], "full");
+    assert_eq!(data["logging"]["llm"]["detail_level"], "truncated");
 }
 
 #[test]
@@ -946,7 +951,7 @@ mod wave_a {
         let data: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(data["logging"]["llm"]["log_dir"], "logs/request_logs");
-        assert_eq!(data["logging"]["llm"]["detail_level"], "full");
+        assert_eq!(data["logging"]["llm"]["detail_level"], "truncated");
         assert_eq!(data["logging"]["llm"]["enabled"], true);
         // 原 general 段保留。
         assert_eq!(data["logging"]["general"]["enabled"], true);
@@ -965,7 +970,7 @@ mod wave_a {
         let data: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(data["logging"]["llm"]["log_dir"], "logs/request_logs");
-        assert_eq!(data["logging"]["llm"]["detail_level"], "full");
+        assert_eq!(data["logging"]["llm"]["detail_level"], "truncated");
         assert_eq!(data["logging"]["llm"]["enabled"], true);
     }
 
@@ -1108,8 +1113,8 @@ mod wave_c {
         );
         assert!(std::path::Path::new(written).exists(), "log_dir 目录被创建");
         assert_eq!(
-            data["logging"]["llm"]["detail_level"], "full",
-            "保持注入默认"
+            data["logging"]["llm"]["detail_level"], "truncated",
+            "保持注入默认（精简档，BUG-20261209-027）"
         );
         assert_eq!(data["logging"]["general"]["level"], "WARN", "原字段保留");
     }
@@ -1139,8 +1144,8 @@ fn r10_llm_enable_fills_explicit_empty_string_fields() {
     let data: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
     assert_eq!(
-        data["logging"]["llm"]["detail_level"], "full",
-        "显式空串必须被填成默认 full"
+        data["logging"]["llm"]["detail_level"], "truncated",
+        "显式空串必须被填成默认（精简档，BUG-20261209-027）"
     );
     assert_eq!(data["logging"]["llm"]["log_dir"], "logs/request_logs");
     assert_eq!(data["logging"]["llm"]["enabled"], true);

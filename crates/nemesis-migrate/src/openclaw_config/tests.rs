@@ -616,6 +616,26 @@ fn test_convert_config_skeleton_matches_factory_defaults() {
         config["mcp"]["enabled"], true,
         "MCP 子系统开关必须与出厂模板（true）一致，不得因缺段走 unwrap_or(false)"
     );
+    // BUG-20261209-027 扩项：logging 段。缺段时 general.file 走缺席语义
+    // （None = 不装文件层）与模板效果面分叉（迁移装机丢 Dashboard 日志
+    // 历史文件层）；llm.detail_level 同批缺席漏同步（typed 默认残留 Full，
+    // 与出厂精简档裁拍相反）。骨架显式落模板出厂值。
+    assert_eq!(
+        config["logging"]["llm"]["detail_level"], "truncated",
+        "迁移装机 LLM 日志档位必须等于出厂精简档，不得独享 Full"
+    );
+    assert_eq!(
+        config["logging"]["llm"]["enabled"], false,
+        "迁移装机 LLM 日志开关必须与出厂模板（false）一致"
+    );
+    assert_eq!(
+        config["logging"]["general"]["file"], "logs/gateway/nemesisbot.log",
+        "迁移装机 general 日志文件层必须与出厂模板同值装配，不得因缺段不装文件层"
+    );
+    assert_eq!(
+        config["logging"]["general"]["enable_console"], true,
+        "迁移装机 general 控制台层必须与出厂模板同值"
+    );
 }
 
 #[test]

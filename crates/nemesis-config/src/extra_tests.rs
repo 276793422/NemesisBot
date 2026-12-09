@@ -714,7 +714,8 @@ fn extra_serde_default_max_results_for_perplexity() {
 fn extra_serde_default_detail_level_for_llm_log() {
     let json = r#"{}"#;
     let cfg: LlmLogConfig = serde_json::from_str(json).unwrap();
-    assert_eq!(cfg.detail_level, LlmDetailLevel::Full);
+    // BUG-20261209-027：缺席默认 = 出厂精简档（Truncated）。
+    assert_eq!(cfg.detail_level, LlmDetailLevel::Truncated);
 }
 
 #[test]

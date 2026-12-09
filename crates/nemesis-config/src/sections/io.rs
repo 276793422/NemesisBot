@@ -816,7 +816,7 @@ pub fn default_config() -> Config {
             llm: Some(LlmLogConfig {
                 enabled: false,
                 log_dir: "logs/request_logs".to_string(),
-                detail_level: LlmDetailLevel::Full,
+                detail_level: default_detail_level(),
                 save_raw: false,
             }),
             general: None,

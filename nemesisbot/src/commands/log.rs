@@ -174,13 +174,16 @@ fn default_logging_config() -> serde_json::Value {
     serde_json::json!({
         "llm": {
             "enabled": false,
-            "detail_level": "full",
+            // 出厂裁拍 = 精简档（BUG-20261209-027，与模板/typed 缺省同值）。
+            "detail_level": "truncated",
             "log_dir": "logs/request_logs"
         },
         "general": {
             "enabled": true,
             "level": "INFO",
-            "file": "",
+            // 与出厂模板同值：CLI 物化 logging 段不得让文件层缺席（模板
+            // 显式装配——迁移/CLI 路径与 onboard 不得分叉，BUG-20261209-027）。
+            "file": "logs/gateway/nemesisbot.log",
             "console": true,
             "enable_console": true
         }
@@ -225,7 +228,9 @@ fn cmd_llm_enable(cfg_path: &std::path::Path, workspace: &std::path::Path) -> Re
     if logging.get("llm").is_none() {
         logging["llm"] = serde_json::json!({
             "enabled": false,
-            "detail_level": "full",
+            // 缺席填充 = 出厂精简档（BUG-20261209-027）：enable 不等于
+            // 显式选全量档，缺席键不逬 full。
+            "detail_level": "truncated",
             "log_dir": "logs/request_logs"
         });
     }
@@ -252,7 +257,7 @@ fn cmd_llm_enable(cfg_path: &std::path::Path, workspace: &std::path::Path) -> Re
         {
             llm.insert(
                 "detail_level".to_string(),
-                serde_json::Value::String("full".to_string()),
+                serde_json::Value::String("truncated".to_string()),
             );
         }
     }
@@ -268,7 +273,7 @@ fn cmd_llm_enable(cfg_path: &std::path::Path, workspace: &std::path::Path) -> Re
         .get("llm")
         .and_then(|l| l.get("detail_level"))
         .and_then(|v| v.as_str())
-        .unwrap_or("full");
+        .unwrap_or("truncated");
 
     let display_dir = resolve_path(log_dir, workspace);
 
@@ -319,7 +324,8 @@ fn cmd_llm_status(cfg_path: &std::path::Path, workspace: &std::path::Path) -> Re
             log_dir = "logs/request_logs".to_string();
         }
         if detail.is_empty() {
-            detail = "full".to_string();
+            // 展示面与 typed 缺席语义同值（BUG-20261209-027 精简档裁拍）。
+            detail = "truncated".to_string();
         }
 
         let resolved_dir = resolve_path(&log_dir, workspace);
@@ -368,7 +374,7 @@ fn cmd_llm_status(cfg_path: &std::path::Path, workspace: &std::path::Path) -> Re
         }
     } else {
         println!("  Status:        Disabled");
-        println!("  Using defaults: detail_level=full, log_dir=logs/request_logs");
+        println!("  Using defaults: detail_level=truncated, log_dir=logs/request_logs");
         println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
     }
     Ok(())
@@ -387,7 +393,8 @@ fn cmd_llm_config(
     if logging.get("llm").is_none() {
         logging["llm"] = serde_json::json!({
             "enabled": false,
-            "detail_level": "full",
+            // 缺席填充 = 出厂精简档（BUG-20261209-027）。
+            "detail_level": "truncated",
             "log_dir": "logs/request_logs"
         });
     }
@@ -430,7 +437,7 @@ fn cmd_llm_config(
             .get("llm")
             .and_then(|l| l.get("detail_level"))
             .and_then(|v| v.as_str())
-            .unwrap_or("full");
+            .unwrap_or("truncated");
         let current_dir = logging
             .get("llm")
             .and_then(|l| l.get("log_dir"))
@@ -457,7 +464,8 @@ fn cmd_llm_type(cfg_path: &std::path::Path, log_type: &str) -> Result<()> {
             if logging.get("llm").is_none() {
                 logging["llm"] = serde_json::json!({
                     "enabled": false,
-                    "detail_level": "full",
+                    // 缺席填充 = 出厂精简档（BUG-20261209-027）。
+                    "detail_level": "truncated",
                     "log_dir": "logs/request_logs",
                     "save_raw": true
                 });

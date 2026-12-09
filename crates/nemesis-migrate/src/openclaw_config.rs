@@ -101,7 +101,15 @@ pub fn convert_config(data: &HashMap<String, Value>) -> (Value, Vec<String>) {
         // 出厂姿态镜像：security=false（default_config() 与模板一致）/
         // mcp=true（模板显式值）——显式落键而非依赖缺席语义（见上注释）。
         "security": {"enabled": false},
-        "mcp": {"enabled": true}
+        "mcp": {"enabled": true},
+        // logging 段显式落键 = 模板出厂值（BUG-20261209-027）：缺段时
+        // general.file 走缺席语义（None = 不装文件层）与模板效果面分叉，
+        // 迁移装机丢 Dashboard 日志历史文件层；llm.detail_level 同批缺席
+        // 漏同步（typed 默认残留 Full，与出厂精简档裁拍相反）。
+        "logging": {
+            "llm": {"enabled": false, "log_dir": "logs/request_logs", "detail_level": "truncated", "save_raw": false},
+            "general": {"enabled": true, "enable_console": true, "level": "INFO", "file": "logs/gateway/nemesisbot.log"}
+        }
     });
 
     // Process agents.defaults
