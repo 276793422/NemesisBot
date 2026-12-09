@@ -1022,8 +1022,11 @@ fn spec_from_project_carries_extra_dirs_and_record_form_is_empty() {
 /// `build_project_agent_loop` 必须把注册表 `entry.extra_dirs` 注入
 /// `AgentLoop::workspace_extra_dirs`（且不混入 `agent_home` / `<ws>/agents`
 /// 等内部放行根）；无附加目录项目与主 loop 均保持空 Vec。
-#[test]
-fn build_project_agent_loop_injects_only_user_extra_dirs_into_loop() {
+/// BUG-20261209-035：须 tokio::test——build_* 路径含 spawn_daily_spill_cleanup
+/// 的 tokio::spawn（shared.rs），同步 #[test] 无 runtime 上下文必炸
+/// （「there is no reactor running」；nextest 一测一进程，once-guard 救不了）。
+#[tokio::test]
+async fn build_project_agent_loop_injects_only_user_extra_dirs_into_loop() {
     let home = unique_home("extra_vis");
     write_mini_model_config(&home);
     let project_dir = home.join("proj_a");
