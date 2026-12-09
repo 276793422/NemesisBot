@@ -2075,6 +2075,77 @@ async fn fire_autopilot_plan_chain_filled_slot_writes_preview() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// BUG-20261209-039：同 issue 重复拆解 → 新预览插入前摘除同 issue 旧预览
+/// （issue_plan 契约「新 plan_id 覆盖旧预览」此前未实现——PLAN_CACHE 只按
+/// TTL 清扫，重复拆解后 plan.list find 恢复到最旧预览）。
+#[tokio::test]
+async fn agt_execute_plan_chain_evicts_stale_preview_for_same_issue() {
+    // 写/读进程级 plan 全局——串行持锁 + 开场清残留（与派发闸测试同纪律）。
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("agt-chain-evict");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = test_store(&dir);
+    let parent = store
+        .create_issue(NewIssue {
+            title: "重复拆解父单".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let al = Arc::new(AgentLoop::new(
+        Box::new(AgtGoodPlannerProvider),
+        AgentConfig::default(),
+    ));
+    let hub = EventHub::new();
+
+    // 预置同 issue 旧预览（回拨 120s，TTL 600s 内存活）；纪元余量不足诚实跳过。
+    let Some(older) = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(120))
+    else {
+        eprintln!("SKIP 驱逐断言：系统刚启动，Instant 纪元余量不足 120s");
+        return;
+    };
+    PLAN_CACHE.lock().insert(
+        "agt-plan-stale".to_string(),
+        PlanPreview {
+            issue_id: parent.id,
+            subs: Vec::new(),
+            downgrades: Vec::new(),
+            created_at: older,
+        },
+    );
+
+    let out = execute_plan_chain(
+        &store,
+        None,
+        al,
+        parent.clone(),
+        Actor::admin("agt"),
+        "agt-plan-fresh",
+        None,
+        Some(&hub),
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["status"], serde_json::json!("planned"), "{out}");
+    let cache = PLAN_CACHE.lock();
+    assert!(
+        cache.contains_key("agt-plan-fresh"),
+        "新预览应入缓存: {:?}",
+        cache.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !cache.contains_key("agt-plan-stale"),
+        "同 issue 旧预览应被摘除（BUG-20261209-039）: {:?}",
+        cache.keys().collect::<Vec<_>>()
+    );
+    drop(cache);
+    // 防御清理：static 进程级共享。
+    PLAN_CACHE.lock().remove("agt-plan-fresh");
+    RUNNING_PLANS.lock().retain(|_, r| r.issue_id != parent.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// autopilot 发车降级臂（web 空槽测试的语义腿迁入）：moderator 槽空 →
 /// WARN + 系统评论 + skipped JSON（cron 回调不炸，下轮触发自动恢复）。
 #[tokio::test]

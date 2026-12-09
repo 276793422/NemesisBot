@@ -2182,6 +2182,69 @@ async fn issue_plan_confirm_unknown_plan_id_rejected() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// BUG-20261209-039：plan.list 排序契约——新拆解在前（真实 created_at
+/// 降序），running 条目追加垫底。此前按投影字段 created_ms（age）整表
+/// Reverse = 最旧在前，与「刚出的计划等确认」意图相反——旧实现下
+/// pl-order-old（回拨 120s）必排第一，本测试红。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn plan_list_newest_first_ordering() {
+    // 写/读进程级 plan 全局——串行持锁 + 开场清残留（与派发闸测试同纪律）。
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("plan-list-order");
+    let ctx = make_ctx_with_board(&dir);
+    let store = store_of(&ctx);
+    let issue = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "排序父单".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    // 旧预览回拨 120s（TTL 600s 内存活）；纪元余量不足诚实跳过。
+    let Some(older) = Instant::now().checked_sub(std::time::Duration::from_secs(120)) else {
+        eprintln!("SKIP 排序断言：系统刚启动，Instant 纪元余量不足 120s");
+        return;
+    };
+    super::PLAN_CACHE.lock().insert(
+        "pl-order-old".to_string(),
+        super::PlanPreview {
+            issue_id: issue.id,
+            subs: vec![sub("旧子单", vec![])],
+            downgrades: Vec::new(),
+            created_at: older,
+        },
+    );
+    seed_plan("pl-order-new", issue.id, vec![sub("新子单", vec![])]);
+    let out = dispatch(
+        &ctx,
+        "plan.list",
+        serde_json::json!({ "issue_id": issue.id }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ids: Vec<&str> = out["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["plan_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids.first().copied(),
+        Some("pl-order-new"),
+        "新拆解应在前（BUG-20261209-039）: {ids:?}"
+    );
+    assert!(
+        ids.contains(&"pl-order-old"),
+        "旧预览仍在 TTL 内应保留: {ids:?}"
+    );
+    // 防御清理：static 进程级共享。
+    super::PLAN_CACHE.lock().remove("pl-order-old");
+    super::PLAN_CACHE.lock().remove("pl-order-new");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(feature = "cluster")]
 #[tokio::test]
 async fn issue_plan_confirm_wrong_issue_preserves_cache_and_consumes_once() {
@@ -10615,6 +10678,58 @@ async fn w5_project_auto_start_seam_contract() {
     let got = calls.lock().unwrap();
     assert_eq!(got.len(), 1, "S1 接缝应恰好调用一次: {got:?}");
     assert_eq!(got[0].0, issue.id, "接缝 issue_id 应对号: {got:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// BUG-20261209-038：S1 接缝发车失败 → 项目照建语义——父单 Ok 返回 +
+/// 系统评论留痕（此前 `.map_err(..)?` 把已建项目信息吞成裸 Err，违反
+/// agent 缺席臂同款「项目已建成是事实，不因 planner 缺席回滚」哲学）。
+#[cfg(feature = "cluster")]
+#[tokio::test]
+async fn w5_project_auto_start_spawn_fail_degrades_with_comment() {
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("w5-autostart-degrade");
+    let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").unwrap());
+    let al = Arc::new(AgentLoop::new(
+        Box::new(AgtGoodPlannerProvider),
+        AgentConfig::default(),
+    ));
+    let ctx = agt_make_ctx_ex(
+        &dir,
+        nemesis_board::BoardService::new(store.clone(), NodeRole::Coordinator),
+        None,
+        Some(al),
+        None,
+    );
+    effect_seams::install_plan_chain_spawn(Arc::new(
+        |_req| Err("LLM 端点封存（注入）".to_string()),
+    ));
+    let actor = Actor::admin("w5");
+    let proj = store
+        .create_project(
+            "w5 降级项目",
+            "desc",
+            None,
+            "",
+            "",
+            Some(&dir.join("bp-w5-degrade").to_string_lossy()),
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+    let issue =
+        super::spawn_project_auto_start(&store, &ctx, &actor, "w5 降级项目", "desc", None, proj.id)
+            .expect("发车失败必须降级 Ok（BUG-20261209-038），不得吞已建项目");
+    assert_eq!(issue.project_id, Some(proj.id));
+    let cms = store.list_comments(issue.id).unwrap();
+    assert!(
+        cms.iter().any(|c| c.content.contains("自动拆解发车失败")),
+        "父单应留发车失败系统评论: {:?}",
+        cms.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+    // 防御复位：缝恢复 no-op Ok，避免 Err 缝污染后续用例。
+    effect_seams::install_plan_chain_spawn(Arc::new(|_req| Ok(())));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
