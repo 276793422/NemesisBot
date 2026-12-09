@@ -1161,3 +1161,110 @@ async fn sign_upload_pe_carrier_full_circle_digest_consistency() {
     let expected_hex = hex_str(&nemesis_verify::pe::authenticode_digest(&pe).unwrap()[..]);
     assert_eq!(recs[0].content_hash, expected_hex);
 }
+
+// ===================== hex 指纹大小写归一（请求侧）=====================
+
+/// 请求侧归一：大写 hex 请求命中小写 CRL 行（compute_status 四维 or_else 链
+/// 各维独立验证）；trusted gate 同样大小写不敏感；publisher 自由文本保持
+/// 精确匹配（大写请求不命中小写行）。
+#[test]
+fn compute_status_request_hex_case_insensitive() {
+    let crl = crl_with(vec![
+        crl_entry(RevDim::KeyFp, "abc123", 111, "by-key"),
+        crl_entry(RevDim::SigHash, "def456", 222, "by-sig"),
+        crl_entry(RevDim::FileHash, "ghi789", 333, "by-file"),
+        crl_entry(RevDim::Publisher, "AcmeCorp", 444, "by-publisher"),
+    ]);
+    let empty_tkl = tkl_with(vec![]);
+    // 大写 hex 请求 → 命中小写行
+    let cases = [
+        (
+            verify_req(Some("ABC123"), None, None, None),
+            111u64,
+            "by-key",
+        ),
+        (verify_req(None, Some("DEF456"), None, None), 222, "by-sig"),
+        (verify_req(None, None, Some("GHI789"), None), 333, "by-file"),
+    ];
+    for (req, at, reason) in cases {
+        let (code, got_at, got_reason) = compute_status(&crl, &empty_tkl, &req, 1000);
+        assert_eq!(code, "revoked", "大写请求必须命中小写行");
+        assert_eq!(got_at, Some(at));
+        assert_eq!(got_reason.as_deref(), Some(reason));
+    }
+    // publisher 文本维度不归一：大小写不一致不命中（精确语义保留）
+    let (code, _, _) = compute_status(
+        &crl,
+        &empty_tkl,
+        &verify_req(None, None, None, Some("acmecorp")),
+        1000,
+    );
+    assert_eq!(code, "valid");
+    let (code, _, _) = compute_status(
+        &crl,
+        &empty_tkl,
+        &verify_req(None, None, None, Some("AcmeCorp")),
+        1000,
+    );
+    assert_eq!(code, "revoked");
+    // trusted gate 大小写不敏感：库里大写 key_fp（经 upsert 归一后是小写，
+    // 此处直接构造 TrustedKeyList 模拟旧数据大写行）+ 请求大写 → 互认放行
+    let tkl = tkl_with(vec![TrustedKey {
+        key_fp: "AA11".into(),
+        status: KeyStatus::Active,
+        not_after: None,
+    }]);
+    let (code, _, _) = compute_status(
+        &crl_with(vec![]),
+        &tkl,
+        &verify_req(Some("aa11"), None, None, None),
+        1000,
+    );
+    assert_eq!(code, "valid", "大写库行 + 小写请求必须互认（请求侧归一）");
+    let (code, _, _) = compute_status(
+        &crl_with(vec![]),
+        &tkl,
+        &verify_req(Some("AA11"), None, None, None),
+        1000,
+    );
+    assert_eq!(code, "valid", "大写库行 + 大写请求必须互认（双侧归一）");
+}
+
+/// /v1/crl/query 端到端：大写请求值命中经 store 归一的小写吊销行。
+#[tokio::test]
+async fn crl_query_accepts_uppercase_request_values() {
+    let state = setup();
+    state
+        .store
+        .add_revoke(crl_entry(RevDim::SigHash, "deadbeef", 777, "leak"))
+        .unwrap();
+    let Json(signed) = crl_query(
+        State(state.clone()),
+        Json(OcspReq {
+            key_fp: None,
+            sig_hash: Some("DEADBEEF".into()),
+            content_hash: None,
+            publisher: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let r = &signed.payload;
+    assert_eq!(r.code, "revoked", "大写 sig_hash 请求必须命中小写吊销行");
+    assert_eq!(r.dim, Some(RevDim::SigHash));
+    assert_eq!(r.value.as_deref(), Some("deadbeef"));
+    assert_eq!(r.revoked_at, Some(777));
+    // 混合大小写同样命中
+    let Json(s2) = crl_query(
+        State(state),
+        Json(OcspReq {
+            key_fp: None,
+            sig_hash: Some("DeAdBeEf".into()),
+            content_hash: None,
+            publisher: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(s2.payload.code, "revoked");
+}
