@@ -115,8 +115,12 @@ impl NodeExecutor for LoopNodeExecutor {
         // `WorkflowContext::new` 落全空默认值，loop 体里的 tool 子节点经
         // SecureExecutor 透传的 RequestContext 三键全空（审批卡无法回源触发
         // 会话 / 会话级豁免不命中 / 归因清空），fresh run 即中招。
-        let local_wf_ctx =
-            WorkflowContext::new_with_identity(wf_ctx.identity().clone(), context.clone());
+        // BUG-20261206-083：local_wf_ctx 还必须继承父 node_results——
+        // `new_with_identity` 以空 node_results 起步且 body 子节点从不记账，
+        // body 内 condition 子节点的可证性判定（eval_condition_with_falsifiability
+        // 的 completed 集合）恒空：引用已完成节点输出中不存在的字段（顶层
+        // 承诺 Err 诚实失败）在 body 内静默降级 Ok(false)。整克隆继承。
+        let local_wf_ctx = wf_ctx.clone();
         let mut local_ctx = context.clone();
         let mut last_output = serde_json::Value::Null;
         let mut actual_iterations: usize = 0;

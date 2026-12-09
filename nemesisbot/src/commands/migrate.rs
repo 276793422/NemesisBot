@@ -85,6 +85,18 @@ fn backup_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// src 与 dst 内容相同（幂等短路判定，BUG-20261205-039）。
+/// 读侧任一失败按「不同」处理——保守走备份+覆盖原路径。
+fn files_identical(src: &Path, dst: &Path) -> bool {
+    if !dst.exists() {
+        return false;
+    }
+    match (std::fs::read(src), std::fs::read(dst)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// persona 三件套源定位。
 ///
 /// OpenClaw 的真实布局把人格文件写在 **workspace 根**（上游 agent-create.ts
@@ -193,6 +205,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path, refresh: bool) -> Result<u32> {
         } else {
             // Skip if target exists and not refreshing
             if !refresh && dst_path.exists() {
+                continue;
+            }
+            // BUG-20261205-039：refresh 覆盖前内容已相同则跳过——重跑同一
+            // 迁移不再把 .bak 顶成上一跑写入的内容（同 backup_file 注释）。
+            if files_identical(&src_path, &dst_path) {
                 continue;
             }
             // BUG-20261123-027：refresh 覆盖前先备份——对齐本命令 config 臂 /
@@ -578,6 +595,29 @@ pub fn run(options: MigrateOptions, local: bool) -> Result<()> {
         let ws_dst = common::workspace_path(&nemesis_home);
         let _ = std::fs::create_dir_all(&ws_dst);
 
+        // Individual files (IDENTITY.md, SOUL.md, USER.md)——落 workspace 根
+        // 。备份后覆盖（对齐 config 臂纪律）：迁移本意
+        // 就是用真实人格替换 onboard 模板占位，无 refresh 闸不是遗漏而是
+        // 刻意——加闸会让重跑迁移永远保留占位模板；旧值由.bak 兜底。
+        // 必须先于下方 workspace 递归复制（BUG-20261205-037）：OpenClaw 真实
+        // 布局 persona 就在 workspace 根，复制先跑会把 persona 文件先带进
+        // 目标，persona 臂再跑就成了「对自己刚复制的内容自备份自覆盖」——
+        // 首次迁移凭空出现 .bak 冗余文件、计数虚高；先写 persona 后，
+        // refresh=false 的递归复制按已存在跳过，各臂只写一次。
+        for (_label, src) in &persona_sources {
+            let dst = ws_dst.join(src.file_name().unwrap());
+            // 幂等短路（BUG-20261205-039）：重跑同一迁移（源未变）时
+            // dst 已是同内容，跳过 backup+copy——否则 .bak 被「上一跑写入
+            // 的内容」顶掉，用户迁移前的原始备份丢失。
+            if files_identical(src, &dst) {
+                continue;
+            }
+            backup_file(&dst)?;
+            std::fs::copy(src, &dst)?;
+            migrated_files += 1;
+            println!("  Migrated {} -> {}", src.display(), dst.display());
+        }
+
         // Workspace directory.
         if workspace_src.exists() {
             let count = copy_dir_recursive(&workspace_src, &ws_dst, options.refresh)?;
@@ -607,18 +647,6 @@ pub fn run(options: MigrateOptions, local: bool) -> Result<()> {
             migrated_files += count;
             migrated_dirs += 1;
             println!("  Migrated skills ({} files) -> {}", count, dst.display());
-        }
-
-        // Individual files (IDENTITY.md, SOUL.md, USER.md)——落 workspace 根
-        // 。备份后覆盖（对齐 config 臂纪律）：迁移本意
-        // 就是用真实人格替换 onboard 模板占位，无 refresh 闸不是遗漏而是
-        // 刻意——加闸会让重跑迁移永远保留占位模板；旧值由.bak 兜底。
-        for (_label, src) in &persona_sources {
-            let dst = ws_dst.join(src.file_name().unwrap());
-            backup_file(&dst)?;
-            std::fs::copy(src, &dst)?;
-            migrated_files += 1;
-            println!("  Migrated {} -> {}", src.display(), dst.display());
         }
     }
 

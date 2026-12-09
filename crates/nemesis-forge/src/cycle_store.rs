@@ -205,17 +205,14 @@ impl CycleStore {
                 let date_part = name_str.trim_end_matches(".jsonl");
                 if date_part < cutoff_str.as_str() {
                     // BUG-20261118-145：单文件删除失败不中断整个 sweep
-                    //（Windows AV/索引器瞬时句柄是常态不是异常；同族
-                    // 对照组 reflector::cleanup_reports 等均为逐文件
-                    // 容错）。旧代码 `?` 硬上浮 = 余下文件全部漏删且
-                    // caller 无感知。
-                    match tokio::fs::remove_file(file_entry.path()).await {
-                        Ok(()) => removed += 1,
-                        Err(e) => tracing::warn!(
-                            error = %e,
-                            path = %file_entry.path().display(),
-                            "[CycleStore] cleanup remove failed, skipping file"
-                        ),
+                    //（Windows AV/索引器瞬时句柄是常态不是异常）。旧代码
+                    // `?` 硬上浮 = 余下文件全部漏删且 caller 无感知。
+                    // BUG-20261205-071：裸单发删除换 fsutil 韧性包装
+                    //（BUG-20261201-128 同族收敛——128 横扫锚 std::fs
+                    // 形态漏掉本 tokio::fs 位点）；失败 WARN 由包装
+                    // 内部落，逐文件跳过语义不变。
+                    if nemesis_utils::fsutil::remove_file_resilient_async(file_entry.path()).await {
+                        removed += 1;
                     }
                 }
             }

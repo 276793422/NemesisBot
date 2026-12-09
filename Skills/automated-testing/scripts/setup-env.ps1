@@ -95,30 +95,23 @@ if ($LASTEXITCODE -ne 0) {
 }
 Copy-Item "target\release\nemesisbot.exe" "test-tools\autotest\"
 
-# 编译 WebSocket 客户端（Rust 项目）
+# 编译 WebSocket 客户端（Rust 项目；workspace member，从仓库根构建——
+# BUG-20261207-045：旧流程 cd 进 member 目录后在本地探测 target\release\
+# （member 目录无 target\，产物落仓库根 target\）三候选名全 miss = 静默
+# 跳过拷贝且终检不覆盖该产物）
 Write-Host "[3/3] Compiling WebSocket client..."
-Set-Location "test-tools\websocket-client"
-cargo build --release
+cargo build --release -p websocket-client
 if ($LASTEXITCODE -ne 0) {
     Write-Host "ERROR: Failed to compile WebSocket client"
-    Set-Location $ProjectRoot
     Write-Host "SETUP_FAILURE"
     exit 1
 }
-# 复制编译产物
-$wsBins = @("websocket_chat_client", "websocket-client", "ws_client")
-foreach ($binName in $wsBins) {
-    $binPath = "target\release\${binName}.exe"
-    if (Test-Path $binPath) {
-        Copy-Item $binPath "..\autotest\websocket_chat_client.exe"
-        break
-    }
-}
-Set-Location $ProjectRoot
+Copy-Item "target\release\websocket-client.exe" "test-tools\autotest\websocket_chat_client.exe"
 
 # 验证编译产物
 if (-not (Test-Path "test-tools\autotest\testaiserver.exe") -or
-    -not (Test-Path "test-tools\autotest\nemesisbot.exe")) {
+    -not (Test-Path "test-tools\autotest\nemesisbot.exe") -or
+    -not (Test-Path "test-tools\autotest\websocket_chat_client.exe")) {
     Write-Host "ERROR: Compilation artifacts missing"
     Write-Host "SETUP_FAILURE"
     exit 1

@@ -21,6 +21,9 @@ pub fn set_forge_test_runner(
     *FORGE_TEST_RUNNER.write() = Some(runner);
 }
 
+/// 无状态 handler（`_priv` 占位）；derive Copy 是为了 spawn_blocking
+/// 闭包能按值带走实例（BUG-20261208-057：IO 命令臂整体移出 async worker）。
+#[derive(Clone, Copy)]
 pub struct ForgeHandler {
     _priv: (),
 }
@@ -77,12 +80,36 @@ impl ModuleHandler for ForgeHandler {
     ) -> Result<Option<serde_json::Value>, String> {
         let home = require_home(ctx)?;
         let workspace = require_workspace(ctx)?;
+        // BUG-20261208-057：以下 IO 命令臂经 spawn_blocking 移出 async worker
+        // （forge 目录 jsonl/registry/反思报告读写、经验统计全量读盘、K1 测试
+        // runner 进程级同步等待；join 失败映射命令名错误面）。async forge
+        // 实例臂（learn.run）不包。
         match cmd {
-            "status" => self.status(home, workspace, ctx),
-            "stats" => self.stats(home, workspace),
+            "status" => {
+                let home = home.to_string();
+                let ws = workspace.to_string();
+                let ctx2 = ctx.clone();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.status(&home, &ws, &ctx2))
+                    .await
+                    .map_err(|e| format!("forge.status task join failed: {e}"))?
+            }
+            "stats" => {
+                let home = home.to_string();
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.stats(&home, &ws))
+                    .await
+                    .map_err(|e| format!("forge.stats task join failed: {e}"))?
+            }
             "config.save" => {
                 let data = data.ok_or("missing data")?;
-                self.config_save(home, &data, ctx)
+                let home = home.to_string();
+                let ctx2 = ctx.clone();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.config_save(&home, &data, &ctx2))
+                    .await
+                    .map_err(|e| format!("forge.config.save task join failed: {e}"))?
             }
             // S8：评审/反思走 aux 账本——data_store 穿线（None = 不落账）。
             // A5：学习闭环状态权威源 = Forge 运行时旗标（热切后 config
@@ -110,7 +137,13 @@ impl ModuleHandler for ForgeHandler {
                     return Err("技能行为测试（forge.test）被拒绝：急停（estop）冻结中".into());
                 }
                 let data = data.ok_or("missing data")?;
-                forge_test_cmd(home, workspace, &data, ctx.state.data_store.clone())
+                let home = home.to_string();
+                let ws = workspace.to_string();
+                let data_store = ctx.state.data_store.clone();
+                // BUG-20261208-057：K1 runner 进程级同步等待移出 async worker。
+                tokio::task::spawn_blocking(move || forge_test_cmd(&home, &ws, &data, data_store))
+                    .await
+                    .map_err(|e| format!("forge.test task join failed: {e}"))?
             }
             // 学习对话手动触发（自学习铺路批次三）。显式用户动作即用户意
             // 志：不受 learn.enabled 总闸约束（该闸只管 cycle 自动周期）。
@@ -150,103 +183,177 @@ impl ModuleHandler for ForgeHandler {
             }
 
             // 失败重放（C 线）：提取/待审列表/确认入库（执行面归 CLI）。
-            "replay_list" => forge_replay_list(workspace),
+            "replay_list" => {
+                let ws = workspace.to_string();
+                tokio::task::spawn_blocking(move || forge_replay_list(&ws))
+                    .await
+                    .map_err(|e| format!("forge.replay_list task join failed: {e}"))?
+            }
             "replay_confirm" => {
                 let name = data
                     .as_ref()
                     .and_then(|d| d.get("name"))
-                    .and_then(|v| v.as_str());
-                let n = nemesis_forge::replay::confirm(Path::new(workspace), name)?;
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let ws = workspace.to_string();
+                // BUG-20261208-057：重放入库（读 WAL + 写待审区）移出 async worker。
+                let n = tokio::task::spawn_blocking(move || {
+                    nemesis_forge::replay::confirm(Path::new(&ws), name.as_deref())
+                })
+                .await
+                .map_err(|e| format!("forge.replay_confirm task join failed: {e}"))??;
                 Ok(Some(serde_json::json!({ "confirmed": n })))
             }
             "replay_extract" => {
-                let recs = nemesis_forge::replay::extract_failures(Path::new(workspace))?;
-                let cases: Vec<_> = recs
-                    .iter()
-                    .map(nemesis_forge::replay::to_test_case)
-                    .collect();
-                let auto = load_forge_config(workspace).replay_auto_ingest;
-                let (dest, total) =
-                    nemesis_forge::replay::ingest(Path::new(workspace), &cases, auto)?;
-                Ok(Some(serde_json::json!({
-                    "extracted": cases.len(),
-                    "dest": dest,
-                    "total": total,
-                })))
+                let ws = workspace.to_string();
+                // BUG-20261208-057：WAL 全量扫描移出 async worker。
+                let out =
+                    tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+                        let recs = nemesis_forge::replay::extract_failures(Path::new(&ws))?;
+                        let cases: Vec<_> = recs
+                            .iter()
+                            .map(nemesis_forge::replay::to_test_case)
+                            .collect();
+                        let auto = load_forge_config(&ws).replay_auto_ingest;
+                        let (dest, total) =
+                            nemesis_forge::replay::ingest(Path::new(&ws), &cases, auto)?;
+                        Ok(serde_json::json!({
+                            "extracted": cases.len(),
+                            "dest": dest,
+                            "total": total,
+                        }))
+                    })
+                    .await
+                    .map_err(|e| format!("forge.replay_extract task join failed: {e}"))??;
+                Ok(Some(out))
             }
 
             // Experiences
-            "experiences.stats" => self.experiences_stats(workspace),
+            "experiences.stats" => {
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.experiences_stats(&ws))
+                    .await
+                    .map_err(|e| format!("forge.experiences.stats task join failed: {e}"))?
+            }
 
             // 洞察台账治理面（自学习铺路批次一，2026-11-24）。store 是
             // 路径视图按调用现构造（RMW 由 forge 侧模块级全局写锁串行）。
             "insights.list" => {
-                let store = nemesis_forge::insights::InsightStore::new(Path::new(workspace));
-                let filter = match data
+                let ws = workspace.to_string();
+                let status_raw: Option<String> = data
                     .as_ref()
                     .and_then(|d| d.get("status"))
                     .and_then(|v| v.as_str())
-                {
-                    Some(s) => nemesis_forge::insights::parse_status(s)?,
-                    None => None,
-                };
-                let entries = store.list(filter)?;
-                // 实效统计随行（自学习铺路批次四）：纠正率 delta 前后窗
-                // 对照最近一次 refresh_stats 落盘值；从未刷新 = null。
-                Ok(Some(
-                    serde_json::json!({ "entries": entries, "stats": store.stats() }),
-                ))
+                    .map(String::from);
+                // BUG-20261208-057：台账全量读盘移出 async worker。
+                let out =
+                    tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+                        let store = nemesis_forge::insights::InsightStore::new(Path::new(&ws));
+                        let filter = match status_raw.as_deref() {
+                            Some(s) => nemesis_forge::insights::parse_status(s)?,
+                            None => None,
+                        };
+                        let entries = store.list(filter)?;
+                        // 实效统计随行（自学习铺路批次四）：纠正率 delta 前后窗
+                        // 对照最近一次 refresh_stats 落盘值；从未刷新 = null。
+                        Ok(serde_json::json!({ "entries": entries, "stats": store.stats() }))
+                    })
+                    .await
+                    .map_err(|e| format!("forge.insights.list task join failed: {e}"))??;
+                Ok(Some(out))
             }
             "insights.update" => {
                 let data = data.ok_or("missing data")?;
-                let id = data
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .ok_or("missing id")?;
-                let action = data
-                    .get("action")
-                    .and_then(|v| v.as_str())
-                    .ok_or("missing action")?;
-                let store = nemesis_forge::insights::InsightStore::new(Path::new(workspace));
-                let entry = match action {
-                    // 人工权威三动作：晋升 / 否决 / 退役（原因缺省 superseded）。
-                    "promote" => store.promote(id)?,
-                    "veto" => store.veto(id)?,
-                    "retire" => {
-                        let reason = data
-                            .get("reason")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("superseded");
-                        let r = nemesis_forge::insights::parse_retire_reason(reason)?;
-                        store.retire(id, r)?
-                    }
-                    other => {
-                        return Err(format!(
-                            "未知 insights.update action `{other}`（支持 promote|veto|retire）"
-                        ));
-                    }
-                };
-                Ok(Some(serde_json::json!({ "entry": entry })))
+                let ws = workspace.to_string();
+                // BUG-20261208-057：台账 RMW 写移出 async worker。
+                let out = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+                    let id = data
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .ok_or("missing id")?;
+                    let action = data
+                        .get("action")
+                        .and_then(|v| v.as_str())
+                        .ok_or("missing action")?;
+                    let store = nemesis_forge::insights::InsightStore::new(Path::new(&ws));
+                    let entry = match action {
+                        // 人工权威三动作：晋升 / 否决 / 退役（原因缺省 superseded）。
+                        "promote" => store.promote(id)?,
+                        "veto" => store.veto(id)?,
+                        "retire" => {
+                            let reason = data
+                                .get("reason")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("superseded");
+                            let r = nemesis_forge::insights::parse_retire_reason(reason)?;
+                            store.retire(id, r)?
+                        }
+                        other => {
+                            return Err(format!(
+                                "未知 insights.update action `{other}`（支持 promote|veto|retire）"
+                            ));
+                        }
+                    };
+                    Ok(serde_json::json!({ "entry": entry }))
+                })
+                .await
+                .map_err(|e| format!("forge.insights.update task join failed: {e}"))??;
+                Ok(Some(out))
             }
 
             // Reflections
-            "reflections.list" => self.reflections_list(workspace),
-            "reflections.latest" => self.reflections_latest(workspace),
+            "reflections.list" => {
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.reflections_list(&ws))
+                    .await
+                    .map_err(|e| format!("forge.reflections.list task join failed: {e}"))?
+            }
+            "reflections.latest" => {
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.reflections_latest(&ws))
+                    .await
+                    .map_err(|e| format!("forge.reflections.latest task join failed: {e}"))?
+            }
 
             // Learning cycles
-            "cycles.list" => self.cycles_list(workspace),
+            "cycles.list" => {
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.cycles_list(&ws))
+                    .await
+                    .map_err(|e| format!("forge.cycles.list task join failed: {e}"))?
+            }
 
             // Registry (artifacts)
-            "registry.list" => self.registry_list(workspace),
+            "registry.list" => {
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.registry_list(&ws))
+                    .await
+                    .map_err(|e| format!("forge.registry.list task join failed: {e}"))?
+            }
             "registry.update" => {
                 let data = data.ok_or("missing data")?;
-                self.registry_update(workspace, &data)
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.registry_update(&ws, &data))
+                    .await
+                    .map_err(|e| format!("forge.registry.update task join failed: {e}"))?
             }
 
             // Learning
             "learning.toggle" => {
                 let data = data.ok_or("missing data")?;
-                self.learning_toggle(home, workspace, &data, ctx)
+                let home = home.to_string();
+                let ws = workspace.to_string();
+                let ctx2 = ctx.clone();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.learning_toggle(&home, &ws, &data, &ctx2))
+                    .await
+                    .map_err(|e| format!("forge.learning.toggle task join failed: {e}"))?
             }
 
             // 高级配置写面（2026-11-08 配置页补全批次 2）：ForgeView 高级
@@ -254,14 +361,28 @@ impl ModuleHandler for ForgeHandler {
             // 只写主 config.json 不覆盖 side-file）。路径白名单见
             // [`FORGE_CONFIG_SET_PATHS`]——整档替换不提供（side-file 有 60+
             // 键，逐键白名单防整档误写）。
-            "config.get" => forge_advanced_config_get(workspace),
+            "config.get" => {
+                let ws = workspace.to_string();
+                tokio::task::spawn_blocking(move || forge_advanced_config_get(&ws))
+                    .await
+                    .map_err(|e| format!("forge.config.get task join failed: {e}"))?
+            }
             "config.set" => {
                 let data = data.ok_or("missing data")?;
-                forge_advanced_config_set(workspace, &data)
+                let ws = workspace.to_string();
+                tokio::task::spawn_blocking(move || forge_advanced_config_set(&ws, &data))
+                    .await
+                    .map_err(|e| format!("forge.config.set task join failed: {e}"))?
             }
 
             // Artifacts (legacy, kept for compat)
-            "artifacts" => self.artifacts(workspace),
+            "artifacts" => {
+                let ws = workspace.to_string();
+                let this = *self;
+                tokio::task::spawn_blocking(move || this.artifacts(&ws))
+                    .await
+                    .map_err(|e| format!("forge.artifacts task join failed: {e}"))?
+            }
 
             _ => Err(format!("unknown command: forge.{}", cmd)),
         }
@@ -710,13 +831,19 @@ impl ForgeHandler {
         }
 
         // Read experiences
-        let content = std::fs::read_to_string(&exp_file)
-            .map_err(|e| format!("failed to read experiences: {}", e))?;
-        let experiences: Vec<nemesis_forge::types::CollectedExperience> = content
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .filter_map(|l| serde_json::from_str(l).ok())
-            .collect();
+        // BUG-20261208-057：经验台账全量读盘移出 async worker。
+        let experiences: Vec<nemesis_forge::types::CollectedExperience> =
+            tokio::task::spawn_blocking(move || -> Result<Vec<_>, String> {
+                let content = std::fs::read_to_string(&exp_file)
+                    .map_err(|e| format!("failed to read experiences: {}", e))?;
+                Ok(content
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .filter_map(|l| serde_json::from_str(l).ok())
+                    .collect())
+            })
+            .await
+            .map_err(|e| format!("forge.reflect task join failed: {e}"))??;
 
         if experiences.is_empty() {
             return Ok(Some(serde_json::json!({

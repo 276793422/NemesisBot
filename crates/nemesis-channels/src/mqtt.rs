@@ -263,9 +263,19 @@ impl std::fmt::Debug for MqttChannel {
 impl MqttChannel {
     /// 创建 MQTT 通道。构造期做 config 校验（快速失败，不注册半成品）。
     pub fn new(
-        config: MqttChannelConfig,
+        mut config: MqttChannelConfig,
         bus_sender: tokio::sync::broadcast::Sender<InboundMessage>,
     ) -> Result<Self> {
+        // BUG-20261206-072：`~` 前缀证书路径构造期展开（154 单一真相源）。
+        config.ca_cert_path = nemesis_config::expand_tilde(&config.ca_cert_path)
+            .to_string_lossy()
+            .to_string();
+        config.client_cert_path = nemesis_config::expand_tilde(&config.client_cert_path)
+            .to_string_lossy()
+            .to_string();
+        config.client_key_path = nemesis_config::expand_tilde(&config.client_key_path)
+            .to_string_lossy()
+            .to_string();
         if config.broker_host.trim().is_empty() {
             return Err(NemesisError::Channel(
                 "mqtt broker_host 不能为空".to_string(),

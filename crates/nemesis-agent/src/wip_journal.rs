@@ -85,8 +85,9 @@ impl WipEvent {
 
     /// 人类可读单行（注入节渲染用；模型读原文，不回 JSON）。
     fn render_line(&self) -> String {
+        // BUG-20261208-077：ts_ms 为毫秒时间戳，须走 timestamp_millis_opt 而非按秒解析。
         let time = chrono::Local
-            .timestamp_opt(self.ts_ms() as i64, 0)
+            .timestamp_millis_opt(self.ts_ms() as i64)
             .single()
             .map(|d| d.format("%H:%M:%S").to_string())
             .unwrap_or_else(|| format!("ts={}", self.ts_ms()));

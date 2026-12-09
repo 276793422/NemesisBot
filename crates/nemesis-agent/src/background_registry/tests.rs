@@ -1578,3 +1578,44 @@ async fn test_tee_log_sweep_spares_active_job_mirror() {
     );
     assert!(!path.exists());
 }
+
+/// BUG-20261205-004 回归锁：estop engage = 全部在跑后台任务收杀
+/// （watcher 置 kill 旗标、监督任务走停止阶梯收尸）；release 不复活。
+/// 冻结广度对齐 PTY/delegate/exec_tree/vm_display 先例——B4 此前是
+/// 唯一未接 estop 的执行体家族。
+#[tokio::test]
+async fn estop_engage_kills_running_jobs() {
+    let _serial = TEST_LOCK.lock().await;
+    let reg = std::sync::Arc::new(BackgroundProcessRegistry::new());
+    let estop = std::sync::Arc::new(crate::estop::EstopState::new());
+    reg.attach_estop(estop.clone());
+
+    let started = reg.start(long_cmd(), "/", false).await.unwrap();
+    let id = started["job_id"].as_u64().unwrap();
+    assert_eq!(
+        reg.output(id, 0).await.unwrap()["running"].as_bool(),
+        Some(true)
+    );
+
+    estop.trigger();
+
+    // watcher 置旗 + 监督任务停止阶梯收尸。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let out = reg.output(id, 0).await.unwrap();
+        if out["running"].as_bool() == Some(false) {
+            assert_eq!(out["killed"].as_bool(), Some(true));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "estop engage should terminate running background job"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    // release 不复活：条目终态保持（对齐 exec_tree watcher「释放不动作」）。
+    estop.release();
+    let after = reg.output(id, 0).await.unwrap();
+    assert_eq!(after["running"].as_bool(), Some(false));
+}

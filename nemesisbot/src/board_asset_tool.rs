@@ -434,7 +434,9 @@ impl BoardAssetTool {
         };
         match download {
             Ok(()) => {
-                let (final_path, size) = self.finalize_download(&dest, asset_ref, &expected_sha)?;
+                let (final_path, size) = self
+                    .finalize_download(&dest, asset_ref, &expected_sha)
+                    .await?;
                 Ok(format!(
                     "Asset `{asset_ref}` downloaded and sha256-verified ({size} bytes) → {}",
                     final_path.display()
@@ -443,20 +445,20 @@ impl BoardAssetTool {
             Err(e) => {
                 if !is_connection_level_error(&e) {
                     // HTTP 业务错 / 本地 IO 错：通路没问题，换通路无意义。
-                    let _ = nemesis_utils::fsutil::remove_file_resilient(&dest);
+                    let _ = nemesis_utils::fsutil::remove_file_resilient_async(&dest).await;
                     return Err(format!("download failed: {e}"));
                 }
                 // 连接级失败 → 集群 RPC 兜底（需要集群句柄 + bundle 带来
                 // 的提供方 node_id，两者缺一诚实报缺）。
                 let Some(cluster) = self.cluster.as_ref() else {
-                    let _ = nemesis_utils::fsutil::remove_file_resilient(&dest);
+                    let _ = nemesis_utils::fsutil::remove_file_resilient_async(&dest).await;
                     return Err(format!(
                         "download failed: {e} — provider unreachable over HTTP, \
                          and this node has no cluster connection for RPC fallback"
                     ));
                 };
                 let Some(node_id) = node_id.filter(|s| !s.is_empty()) else {
-                    let _ = nemesis_utils::fsutil::remove_file_resilient(&dest);
+                    let _ = nemesis_utils::fsutil::remove_file_resilient_async(&dest).await;
                     return Err(format!(
                         "download failed: {e} — provider unreachable over HTTP, \
                          and the reference bundle carries no node_id (legacy \
@@ -481,7 +483,7 @@ impl BoardAssetTool {
                         final_path.display()
                     )),
                     Err(rpc_err) => {
-                        let _ = nemesis_utils::fsutil::remove_file_resilient(&dest);
+                        let _ = nemesis_utils::fsutil::remove_file_resilient_async(&dest).await;
                         Err(format!(
                             "download failed: {e}; cluster RPC fallback via \
                              `{node_id}` also failed: {rpc_err}"
@@ -498,7 +500,7 @@ impl BoardAssetTool {
     /// （此前 rename 失败与校验读失败经 `?` 直上抛漏清，半截内容留在
     /// 盘面；横扫四轮修复）。清理尽力而为：瞬时句柄占用下的残留交
     /// sweep_stale_parts 按龄兜底。
-    fn finalize_download(
+    async fn finalize_download(
         &self,
         dest: &Path,
         asset_ref: &str,
@@ -506,7 +508,8 @@ impl BoardAssetTool {
     ) -> Result<(PathBuf, u64), String> {
         let result = self.finalize_step(dest, asset_ref, expected_sha);
         if result.is_err() {
-            let _ = nemesis_utils::fsutil::remove_file_resilient(dest);
+            // BUG-20261207-001：_async 变体，睡眠退避不堵 worker。
+            let _ = nemesis_utils::fsutil::remove_file_resilient_async(dest).await;
         }
         result
     }
@@ -638,7 +641,7 @@ impl BoardAssetTool {
             std::fs::create_dir_all(parent).map_err(|e| format!("mkdir: {e}"))?;
         }
         std::fs::write(dest, &buf).map_err(|e| format!("write {}: {e}", dest.display()))?;
-        self.finalize_download(dest, asset_ref, expected_sha)
+        self.finalize_download(dest, asset_ref, expected_sha).await
     }
 
     /// publish：workspace 边界自查（本工具是把文件分发给其他节点的出口，

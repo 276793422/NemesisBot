@@ -340,6 +340,49 @@ async fn test_invalid_json_phase_drops_items_honestly() {
     assert!(tp.contains("我觉得 p1 是洞察"));
 }
 
+// BUG-20261209-034 回归锁：阶段 4 Unparseable 的中止点 = 阶段 4 本身
+// （与阶段 1/2/3 Unparseable 分支记 N 同形；旧值 3 无一致语义）。
+#[tokio::test]
+async fn test_phase4_unparseable_records_abort_point() {
+    let _serial = TEST_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let caller = ScriptedCaller::new(vec![
+        Ok(P1_TWO.into()),
+        Ok(P2_INSIGHT_SKILL.into()),
+        Ok(P3_KEEP_BOTH.into()),
+        Ok("我觉得定稿如下：p1 很好，直接采用。".into()),
+        Ok("（还是自然语言……）p1 值得沉淀。".into()),
+    ]);
+    let out = run(
+        &caller,
+        &pack_of("候选"),
+        &store_in(&dir.path().join("ws")),
+        "",
+        &|| false,
+        &dir.path().join("t"),
+        &dir.path().join("learn.lock"),
+        8192,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.phases_completed, 4, "中止点=阶段4");
+    assert!(
+        out.dropped
+            .iter()
+            .any(|d| d.contains("阶段 4（定稿）两次输出均非合法 JSON")),
+        "{:?}",
+        out.dropped
+    );
+    assert_eq!(
+        caller.seen().len(),
+        5,
+        "阶段1-3 各一次 + 阶段4 一次原始 + 一次重试"
+    );
+    assert!(out.insights.is_empty() && out.skills.is_empty());
+}
+
 #[tokio::test]
 async fn test_transport_failure_aborts_with_trace() {
     let _serial = TEST_LOCK.lock().await;

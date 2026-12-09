@@ -103,13 +103,12 @@ description: 定义 NemesisBot Rust 项目的构建流程，包括环境准备�
 
    **方式 A: 使用构建脚本（推荐，自动注入版本信息）**
    ```bash
-   # Windows
-   build.bat
-   build.bat mybot.exe           # 指定输出文件名
-   build.bat powershell          # 使用 PowerShell 编译
+   # Windows（build.bat 是 scripts/ 下平台构建脚本的调度器，BUG-20261207-046）
+   build.bat win
+   scripts\build-windows.bat     # 直调（支持 --clean / --skip-plugin / --skip-ziwei）
 
    # Linux/macOS
-   ./build.sh
+   ./scripts/build-linux.sh
    ```
 
    构建脚本会自动：
@@ -223,7 +222,7 @@ description: 定义 NemesisBot Rust 项目的构建流程，包括环境准备�
 
 **使用构建脚本（推荐）**:
 ```batch
-build.bat
+build.bat win
 ```
 
 ### 使用 Cargo 直接构建
@@ -241,9 +240,7 @@ cargo build --workspace --release
 
 ### 指定输出文件名
 
-```batch
-build.bat my-bot.exe
-```
+当前构建脚本不支持自定义输出文件名参数——产物固定输出到 `bin/bin_windows/`（Windows）或 `bin/bin_linux/`（Linux/macOS）（BUG-20261207-046：旧文档声称的 `build.bat my-bot.exe` 参数形态在现接口下报 Unknown argument）。
 
 ---
 
@@ -252,9 +249,9 @@ build.bat my-bot.exe
 ```
 NemesisBot_Rust/
 ├── Cargo.toml            # Workspace 根配置
-├── build.bat             # 构建脚本（Windows，带版本注入）
-├── build.sh              # 构建脚本（Linux/macOS）
-├── crates/               # 核心模块（34 个 crate）
+├── build.bat             # 构建入口（分发到 scripts/ 下平台构建脚本）
+├── scripts/              # 平台构建脚本（build-windows.bat / build-linux.sh 等）
+├── crates/               # 核心模块（55 个 crate）
 │   ├── nemesis-agent/    # Agent 引擎
 │   ├── nemesis-bus/      # 消息总线
 │   ├── nemesis-channels/ # 通道实现
@@ -285,7 +282,7 @@ NemesisBot_Rust/
    - 必须在项目根目录执行构建
 
 2. **版本信息**
-   - 推荐使用 build.bat/build.sh 自动注入版本信息
+   - 推荐使用构建脚本（`build.bat win` / `scripts\build-windows.bat` / `scripts/build-linux.sh`）自动注入版本信息
    - Git 提交哈希必须正确获取
 
 3. **错误处理**
@@ -345,7 +342,7 @@ NemesisBot_Rust/
 1. **第一步**: 确认当前目录是否在项目根目录
 2. **第二步**: 检查 Rust 环境是否配置正确
 3. **第三步**: 收集构建所需的版本信息
-4. **第四步**: 执行编译命令（推荐使用 build.bat）
+4. **第四步**: 执行编译命令（推荐使用 `build.bat win` 或平台构建脚本）
 5. **第五步**: 验证构建结果
 6. **第六步**: 生成构建报告并汇报
 
@@ -390,7 +387,7 @@ cargo build --release -p nemesisbot
 
 ## 🔧 版本注入说明
 
-构建脚本（build.bat/build.sh）通过环境变量注入版本信息：
+构建脚本（`scripts/build-windows.bat`、`scripts/build-linux.sh`）通过环境变量注入版本信息：
 
 - `NEMESISBOT_VERSION`: 版本号（从 git tag 提取）
 - `NEMESISBOT_GIT_COMMIT`: Git 提交哈希
@@ -403,14 +400,12 @@ cargo build --release -p nemesisbot
 ## ✅ 快速构建命令
 
 ```batch
-# 默认构建（推荐，带版本注入）
-build.bat
+# Windows 构建（推荐，带版本注入；build.bat 为调度器）
+build.bat win
+scripts\build-windows.bat        # 直调（支持 --clean / --skip-plugin）
 
-# 指定输出文件名
-build.bat my-custom-name.exe
-
-# 使用 PowerShell 编译
-build.bat powershell
+# Linux/macOS 构建
+./scripts/build-linux.sh
 
 # 使用 Cargo 直接编译（无版本注入）
 cargo build --release -p nemesisbot

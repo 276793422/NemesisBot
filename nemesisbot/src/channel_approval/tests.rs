@@ -954,6 +954,72 @@ async fn watcher_unknown_id_gets_not_found_notice() {
     );
 }
 
+/// BUG-20261205-005 回归锚：在飞审批收到**全量 request_id** 回执
+/// （用户从日志抄全 id 而非卡上短编号）→ 必须给「仍在等待批复 + 短编号
+/// 指引」诚实通知，不得误走重启补裁路径——stale 抢记会让审计记批准、
+/// 真 ask 超时静默拒（审计与结果背离）。随后短编号回执照常裁决。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watcher_full_id_reply_to_live_ask_gets_short_id_guidance() {
+    let bus = Arc::new(MessageBus::new());
+    let mgr = Arc::new(ChannelApprovalManager::new(bus.clone()));
+    mgr.spawn_watcher();
+    let mut out_rx = bus.subscribe_outbound();
+
+    // 生产形态：request_id = 前缀-{uuid}（带连字符）；短编号 = 前 8 字符
+    // "limit-55"（同样带连字符——旧闸侧字符集假设即栽在这类形态上）。
+    let full_id = "limit-550e8400-e29b-41d4-a716-446655440000";
+    let mgr_for_ask = mgr.clone();
+    let ask = std::thread::spawn(move || {
+        mgr_for_ask
+            .request_approval_sync_ctx(
+                full_id,
+                "file_write",
+                "/tmp/x",
+                "HIGH",
+                "full-id guidance test",
+                120,
+                &CTX_IM(),
+            )
+            .unwrap()
+    });
+
+    let card = next_outbound(&mut out_rx).await;
+    let id_line = card
+        .content
+        .lines()
+        .find(|l| l.starts_with("编号: "))
+        .expect("card has id line");
+    assert_eq!(id_line["编号: ".len()..].trim(), "limit-55");
+
+    // 全量 id 回执（map 键是短编号 → get miss → 修复前误入 stale 路径）。
+    bus.publish_inbound(inbound(
+        "telegram",
+        "chat-9",
+        &format!("/approve {full_id}"),
+    ));
+    let notice = next_outbound(&mut out_rx).await;
+    assert!(
+        notice.content.contains("仍在等待批复"),
+        "须给在飞指引，实际: {}",
+        notice.content
+    );
+    assert!(
+        notice.content.contains("limit-55"),
+        "须指回卡上短编号，实际: {}",
+        notice.content
+    );
+    assert!(
+        !notice.content.contains("重启前请求") && !notice.content.contains("未找到"),
+        "不得误标重启补裁/未找到，实际: {}",
+        notice.content
+    );
+
+    // ask 未被误拒（在飞保持）→ 短编号回执照常裁决。
+    bus.publish_inbound(inbound("telegram", "chat-9", "/approve limit-55"));
+    let verdict = ask.join().unwrap();
+    assert!(verdict.approved);
+}
+
 /// 等待方已弃等（超时摘牌前回执已到）的竞态兜底：tx.send Err → watcher
 /// 静默 continue，不回执通知（摘牌归超时方）。直挂一个接收端已丢弃的
 /// pending（测试子模块可触私有结构）确定性命中该臂。

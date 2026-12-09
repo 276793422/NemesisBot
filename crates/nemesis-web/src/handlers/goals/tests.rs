@@ -175,27 +175,110 @@ async fn create_get_list_roundtrip() {
 
 #[tokio::test]
 async fn create_md_write_failure_leaves_registry_untouched() {
-    // BUG-20261124-037：内容先于登记提交（与 goal_tool::add 同源同序）——
-    // md 写失败（workspace/goals 被同名文件占位 → atomic write
-    // create_dir_all 必败，确定性注入）时闭包 Err = update_registry 整表
-    // 放弃不落盘，注册表不留无内容 Active 条目（旧序楔死：评估永久
-    // skip "md file missing" + create 拒新建，需人工删）。
+    // BUG-20261124-037 精确路径（BUG-20261206-087 拆分变体二，与
+    // goal_tool::add 同源同序）：goals 目录可扫描但 goal.md 写失败
+    //（确定性注入，见 [`block_goal_md_write`]）→ 内容先于登记提交：
+    // 闭包 Err = update_registry 整表放弃不落盘，注册表不留无内容
+    // Active 条目（旧序楔死：评估永久 skip "md file missing" + create
+    // 拒新建，需人工删）。解除注入后可正常建。
+    // （旧注入形态 workspace/goals 占位文件在 BUG-20261205-051 Result 化
+    // 后走的是 alloc_id 扫描失败臂，md 写从未发生——037 断言腐烂实录。）
     let home = tempfile::tempdir().unwrap();
     let ctx = make_ctx(home.path());
     let _g = isolate(home.path(), SESSION_KEY);
     let ws = home.path().join("workspace");
-    std::fs::write(ws.join("goals"), b"not a directory").unwrap();
+    let goals = ws.join("goals");
+    std::fs::create_dir(&goals).unwrap();
+    if !block_goal_md_write(&goals) {
+        // 注入不可行（大小写敏感文件系统 / root 对 chmod 免疫）：037 精确
+        // 变体诚实跳过；「失败不落注册表」语义由不可扫描变体覆盖。
+        eprintln!("skip: 本机无法确定性注入 goal.md 写失败");
+        return;
+    }
     let err = create_goal(&ctx, "bench-goal-a").await.unwrap_err();
     assert!(err.contains("goal.md"), "unexpected: {err}");
     assert!(
         !ws.join("config").join("goals.json").exists(),
         "md 写失败后注册表不得落盘（楔死形态残留）"
     );
-    // 恢复占位后可正常建（无楔死残留，id 从 G1 起）。
-    std::fs::remove_file(ws.join("goals")).unwrap();
+    unblock_goal_md_write(&goals);
+    // 恢复后可正常建（无楔死残留，id 从 G1 起）。
     let out = create_goal(&ctx, "bench-goal-a").await.unwrap();
     assert_eq!(out["created"].as_bool(), Some(true));
     assert_eq!(out["id"].as_str(), Some("G1"));
+}
+
+/// BUG-20261206-087 拆分变体一：goals 目录不可扫描（占位文件形态）→
+/// alloc_id 扫描失败（BUG-20261205-051 Result 化语义：id 集未知时不冒险
+/// 分配），错误带目录现场，注册表不落盘。失败发生在 md 写之前——本变体
+/// 不再断 "goal.md"（那是变体二的断言）。
+#[tokio::test]
+async fn create_goals_dir_unscannable_leaves_registry_untouched() {
+    let home = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(home.path());
+    let _g = isolate(home.path(), SESSION_KEY);
+    let ws = home.path().join("workspace");
+    std::fs::write(ws.join("goals"), b"not a directory").unwrap();
+    let err = create_goal(&ctx, "bench-goal-a").await.unwrap_err();
+    assert!(err.contains("扫描 goals 目录"), "unexpected: {err}");
+    assert!(
+        err.contains(nemesis_goals::goals_dir(&ws).to_string_lossy().as_ref()),
+        "错误必须带 goals 目录现场: {err}"
+    );
+    assert!(
+        !ws.join("config").join("goals.json").exists(),
+        "扫描失败后注册表不得落盘"
+    );
+}
+
+/// 037 精确变体的确定性注入（BUG-20261206-087）：goals 目录可扫描但
+/// goal.md 写失败。Windows = 大小写碰撞目录 `g1.goal.md`（alloc_id 只认
+/// 大写 G 前缀，注入物对 id 分配不可见；大小写不敏感文件系统上 rename
+/// 落 `G1.goal.md` 必撞已存在目录）；unix = 目录 chmod 0o555（r 位保留
+/// 扫描可读，临时文件创建必 EACCES）。返回 false = 本机注入不可行
+/// （大小写敏感文件系统 / root 对 chmod 免疫），调用方诚实跳过。
+fn block_goal_md_write(goals_dir: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        let collision = goals_dir.join("g1.goal.md");
+        std::fs::create_dir(&collision).unwrap();
+        // 探针：目标名实测写不进才算注入成立（大小写敏感文件系统拦不住，
+        // 探针文件此时是真文件，须清掉再放弃）。
+        match std::fs::File::create(goals_dir.join("G1.goal.md")) {
+            Ok(_) => {
+                drop(std::fs::remove_file(goals_dir.join("G1.goal.md")));
+                std::fs::remove_dir(&collision).unwrap();
+                false
+            }
+            Err(_) => true,
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(goals_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // 探针：root 对 chmod 免疫，实测写不进才算注入成立。
+        match std::fs::File::create(goals_dir.join(".r4119_probe")) {
+            Ok(_) => {
+                drop(std::fs::remove_file(goals_dir.join(".r4119_probe")));
+                std::fs::set_permissions(goals_dir, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                false
+            }
+            Err(_) => true,
+        }
+    }
+}
+
+/// 解除 [`block_goal_md_write`] 注入（测试恢复段调用，不可失败化 unwrap）。
+fn unblock_goal_md_write(goals_dir: &std::path::Path) {
+    #[cfg(windows)]
+    std::fs::remove_dir(goals_dir.join("g1.goal.md")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(goals_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
 #[tokio::test]

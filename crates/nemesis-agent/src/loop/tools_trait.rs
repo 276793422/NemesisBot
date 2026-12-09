@@ -546,12 +546,12 @@ impl AgentLoop {
     /// 天×模型 upsert，`models.health` 数据源——worker 端 validation_budget
     /// 失败沉淀为可观测的长期趋势，供 tier 校准决策）。无 data_store 静默
     /// 跳过；写失败只 warn——审计是增值动作，不反压轮次。
-    pub(crate) fn record_tool_validation_stats(&self, failed: bool) {
-        if let Some(ref ds) = self.data_store {
-            let model = self.active_model.read().clone();
-            if let Err(e) = ds.record_tool_validation(&model, failed) {
-                tracing::warn!("[AgentLoop] record_tool_validation failed: {e}");
-            }
+    /// BUG-20261208-074：按本轮实效模型归账，避免 detached 模型覆盖记到主模型。
+    pub(crate) fn record_tool_validation_stats(&self, model: &str, failed: bool) {
+        if let Some(ref ds) = self.data_store
+            && let Err(e) = ds.record_tool_validation(model, failed)
+        {
+            tracing::warn!("[AgentLoop] record_tool_validation failed: {e}");
         }
     }
 
@@ -572,15 +572,15 @@ impl AgentLoop {
     /// （`guard_event_stats` 天×模型 upsert，`models.health` 按「原地打转」
     /// 口径消费——tier 校准建议的数据面）。0 事件不写行；无 data_store
     /// 静默跳过；写失败只 warn——审计是增值动作，不反压轮次。
-    pub(crate) fn record_guard_events_stats(&self, events: u32) {
+    /// BUG-20261208-074：按本轮实效模型归账，避免 detached 模型覆盖记到主模型。
+    pub(crate) fn record_guard_events_stats(&self, model: &str, events: u32) {
         if events == 0 {
             return;
         }
-        if let Some(ref ds) = self.data_store {
-            let model = self.active_model.read().clone();
-            if let Err(e) = ds.record_guard_events(&model, events) {
-                tracing::warn!("[AgentLoop] record_guard_events failed: {e}");
-            }
+        if let Some(ref ds) = self.data_store
+            && let Err(e) = ds.record_guard_events(model, events)
+        {
+            tracing::warn!("[AgentLoop] record_guard_events failed: {e}");
         }
     }
 
@@ -659,9 +659,10 @@ pub(crate) fn registered_server_prefixes(
 // ---------------------------------------------------------------------------
 
 /// MCP 图像落盘槽构造：root 在场 → 返回槽闭包（[`nemesis_mcp::adapter::McpImageSink`]）
-/// ——字节超 25MB 帽 / magic 非图片 / mime 未知 / 落盘失败 → None（adapter
-/// 回落旧占位注记）；成功 → 内容寻址命名 `mcp_{sha8}_{millis}.{ext}` 落
-/// `{root}/temp/mcp/`，返回绝对路径文本（adapter 产 `[Image saved: <path>]`
+/// ——字节超 25MB 帽 / magic 非图片 / mime 不在可存四格式（BUG-20261209-019：
+/// 与水合链同口径，bmp 类 mime 回落产物会假 saved 真永废）/ 落盘失败 → None
+/// （adapter 回落旧占位注记）；成功 → 内容寻址命名 `mcp_{sha8}_{millis}.{ext}`
+/// 落 `{root}/temp/mcp/`，返回绝对路径文本（adapter 产 `[Image saved: <path>]`
 /// 注记，由 [`crate::mcp_bridge::McpToolBridge`] 解析推 `tool_images` 槽）。
 /// root 缺席（standalone/测试构造时序）→ None = 旧占位行为（零回归）。
 pub(crate) fn mcp_image_sink_for_root(
@@ -693,6 +694,10 @@ pub(crate) fn mcp_image_sink_for_root(
 }
 
 /// mime → 图片扩展名映射（`mcp_image_sink_for_root` 的 magic 嗅探回落）。
+/// 只允许**水合链可消费**的四格式（与 `ext_from_magic` 签名表 /
+/// `media_type_for_path` 同口径）：mime 回落产出的扩展名若不在其中，落盘
+/// 后每轮水合必 NotImage → `[图片已失效]` 占位死循环（BUG-20261209-019：
+/// image/bmp 臂产物全管线无处消费，sink 假 saved、真永废）。
 pub(crate) fn ext_from_mime(mime: &str) -> Option<&'static str> {
     let m = mime
         .split(';')
@@ -705,7 +710,6 @@ pub(crate) fn ext_from_mime(mime: &str) -> Option<&'static str> {
         "image/jpeg" | "image/jpg" => Some("jpg"),
         "image/gif" => Some("gif"),
         "image/webp" => Some("webp"),
-        "image/bmp" => Some("bmp"),
         _ => None,
     }
 }

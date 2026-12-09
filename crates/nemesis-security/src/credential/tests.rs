@@ -1589,3 +1589,83 @@ fn test_fourth_sweep_redact_face_preserves_doc_forms() {
         "redact 面真实 azure tenant GUID 必须打码"
     );
 }
+
+#[test]
+fn test_bug_20261208_070_template_pair_and_db_authority_boundaries() {
+    // BUG-20261208-070：收紧模板对边界、DB authority 边界与全量 PEM 标记检查。
+    let scanner = Scanner::new(true, "block");
+
+    // 1. 强口令含逆序/内嵌模板符号，L4 scan 与 redact 双面必须命中。
+    for real in [
+        r#"password = "K9}x7#pQ${2m""#,
+        r#"password = "p9>kX7!mQ<2z""#,
+        r#"password = "Ab9<cD#7>eF2""#,
+        r#"password = "Kj8nR2${a}pQ9wZ5""#,
+        r#"password = "${x}Kj8nR2pQ9wZ5}""#,
+        r#"password = "<P@ss!w0rd#9>""#,
+        "postgres://admin:K9}x7#pQ${2m@prod.db/app",
+        "postgres://admin:Ab9<cD#7>eF2@prod.db/app",
+        // user 为模板但 pass 为真实硬编码口令
+        "postgres://${DB_USER}:Kj8nR2pQ9wZ5@prod.db/app",
+        "mongodb://<user>:Kj8nR2pQ9wZ5@prod.db:27017/app",
+        // query/path 含 `@` + `${...}` 越界拉长 pass 试图绕过
+        "postgres://admin:Kj8nR2pQ9wZ5@prod.db/app?env=${APP_ENV}&owner=ops@corp.com",
+        "postgres://admin:Kj8nR2pQ9wZ5@prod.db?env=${APP_ENV}&owner=ops@corp.com",
+    ] {
+        assert!(
+            scanner.scan_content(real).has_matches,
+            "真实凭据不得被豁免: {real:?}"
+        );
+        assert!(
+            scanner
+                .redact_content(real)
+                .contains("[REDACTED_CREDENTIAL]"),
+            "redact 面真实凭据必须打码: {real:?}"
+        );
+    }
+
+    // 红证对照：合法整值模板与带 query `@` 的良性教程串仍豁免且不打码。
+    for placeholder in [
+        r#"password = "${DB_PASSWORD}""#,
+        r#"password = "${{ secrets.DB_PASSWORD }}""#,
+        r#"password = "<your-password-here>""#,
+        "postgres://${DB_USER}:${DB_PASSWORD}@localhost/db",
+        "postgres://user:password@localhost/app?owner=dev@example.com",
+    ] {
+        assert!(
+            !scanner.scan_content(placeholder).has_matches,
+            "合法占位符不得误拦: {placeholder:?}"
+        );
+        assert_eq!(
+            scanner.redact_content(placeholder),
+            placeholder,
+            "合法占位符不得打码: {placeholder:?}"
+        );
+    }
+
+    // 2. 前文示意 PEM 不得掩护后文真实 GCP SA JSON。
+    let decoy_plus_real = concat!(
+        "// example format:\n",
+        "// -----BEGIN PRIVATE KEY-----\n// XXXX\n// -----END PRIVATE KEY-----\n",
+        r#"{"type": "service_account", "project_id": "prod", "#,
+        r#""private_key": "-----BEGIN PRIVATE KEY-----\n"#,
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDdktVWS0ceTW\n",
+        r#"-----END PRIVATE KEY-----\n"}"#,
+    );
+    let r = scanner.scan_content(decoy_plus_real);
+    assert!(
+        r.matches
+            .iter()
+            .any(|m| m.pattern_name == "gcp_service_account"),
+        "前文示意 PEM 不得豁免后文真实 gcp_service_account: {:?}",
+        r.matches
+    );
+    let decoy_only = concat!(
+        "// -----BEGIN PRIVATE KEY-----\n// XXXX\n",
+        r#"{"type": "service_account", "private_key": "-----BEGIN PRIVATE KEY-----\n<your-key>"}"#,
+    );
+    assert!(
+        !scanner.scan_content(decoy_only).has_matches,
+        "全为示意 PEM 的 SA 模板仍应豁免"
+    );
+}

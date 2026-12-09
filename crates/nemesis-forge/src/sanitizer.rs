@@ -21,9 +21,12 @@ use regex::Regex;
 // 不匹配（JWT 非 hex，RE_HEX_SECRET 救不了；既有 bearer 测试恰为键值对
 // 形态或纯 hex token 而双双误绿）。清洗器宁可过红不可漏（false positive
 // 过红无害、false negative 是跨集群泄漏面），bearer+超长串误红可接受。
+// BUG-20261209-033: 分支① keyword 与分隔符间允许 JSON 引号——
+// `"api_key": "sk-…"` 是 tool args 摘要的原生形态，旧正则要求 keyword
+// 后紧跟 [:=]，该形态整体漏匹配。
 static RE_API_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)((api[_-]?key|apikey|token|secret|authorization|bearer)\s*[:=]\s*|bearer\s+)['"]?[A-Za-z0-9_.\-]{20,}['"]?"#,
+        r#"(?i)((api[_-]?key|apikey|token|secret|authorization|bearer)\s*['"]?\s*[:=]\s*|bearer\s+)['"]?[A-Za-z0-9_.\-]{20,}['"]?"#,
     )
     .expect("invalid api key regex")
 });

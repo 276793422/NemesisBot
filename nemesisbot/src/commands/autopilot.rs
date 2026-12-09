@@ -359,6 +359,8 @@ pub fn run(action: AutopilotAction, local: bool) -> Result<()> {
             }
         }
         AutopilotAction::Runs { id } => {
+            // BUG-20261205-058：存在性前置——不存在的 id 此前谎报「从未运行」。
+            store.get_autopilot(id).map_err(err)?;
             let issues = store
                 .list_issues_by_origin("autopilot", &id.to_string(), 20)
                 .map_err(err)?;

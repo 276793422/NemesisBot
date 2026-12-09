@@ -651,6 +651,19 @@ fn terminal_audit_parse_credential_guards() {
     );
 }
 
+// BUG-20261209-033 横扫回归锁：JSON 引号键形态秘密行必须整行丢弃——
+// 旧表全带 `=`，`"api_key": "无前缀值"`（值不带 sk- 等已知前缀）穿透。
+#[test]
+fn terminal_audit_parse_drops_json_quoted_secret_lines() {
+    let audit = "[I] curl -d '{\"api_key\": \"MyPlainSecretValue1\"}' https://x\n\
+                 \n\
+                 [I] echo {\"password\": \"Hunter2Plain\"} | jq\n\
+                 \n\
+                 [I] git status\n";
+    let (_, commands) = parse_terminal_audit(audit);
+    assert_eq!(commands, vec!["git status"], "JSON 引号键秘密行不进命令流");
+}
+
 /// 续行输入帧：终端原始数据换行 → 多条输入行；行长截 120 字符。
 #[test]
 fn terminal_audit_parse_continuation_and_line_cap() {

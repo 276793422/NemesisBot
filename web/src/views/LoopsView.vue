@@ -148,9 +148,9 @@ onUnmounted(() => {
     <div class="card" style="margin-bottom: var(--space-4);">
       <div class="card-body">
         <p style="font-size: var(--text-sm); color: var(--text-secondary); margin: 0;">
-          自配速 durable loop：agent 绑定会话自主排程唤醒（<code>loop_wakeup</code> 排下次、<code>loop_finish</code> 收尾），
+          自配速 durable loop：agent 经 <code>loops</code> 单工具六 action 自管（create 建循环 / wakeup 排下次 / status 查账 / pause 暂停 / finish 收尾 / delete 清理自建循环），
           gateway 驱动器按排程注入「继续你的目标」。防失控：预算三维保险丝（次数/墙钟/token）→ 耗尽自动进停车场；
-          暂停/恢复只有人能操作；急停期间全部冻结。状态真相源 <code>workspace/loops/*.json</code>。
+          agent 建的循环 agent 才能删；恢复（resume）只有人能操作；急停期间全部冻结。状态真相源 <code>workspace/loops/*.json</code>。
         </p>
       </div>
     </div>
@@ -215,12 +215,12 @@ onUnmounted(() => {
         </div>
         <div class="card-body">
           <div v-if="loops.length === 0" class="empty-state" data-testid="loops-empty">
-            <p>暂无循环——用「新建循环」绑定一个已有会话，或让 agent 用 loop_wakeup 工具自排程</p>
+            <p>暂无循环——用「新建循环」绑定一个已有会话，或让 agent 用 loops(action=create) 工具自建</p>
           </div>
           <div v-else class="table-wrap">
             <table>
               <thead>
-                <tr><th>ID</th><th>目标</th><th>状态</th><th>下次唤醒</th><th>预算（次数/墙钟/token）</th><th>绑定会话</th><th>操作</th></tr>
+                <tr><th>ID</th><th>目标</th><th>状态</th><th>创建者</th><th>下次唤醒</th><th>预算（次数/墙钟/token）</th><th>绑定会话</th><th>操作</th></tr>
               </thead>
               <tbody>
                 <tr v-for="(l, idx) in loops" :key="l.id" :data-testid="'loop-row-' + idx" style="cursor: pointer;" @click="openDetail(l.id)">
@@ -228,6 +228,9 @@ onUnmounted(() => {
                   <td style="max-width: 260px; word-break: break-all;">{{ l.goal }}</td>
                   <td>
                     <span class="badge" :class="statusCls(l.status)" :data-testid="'loop-status-' + idx">{{ statusLabel(l.status) }}</span>
+                  </td>
+                  <td style="font-size: var(--text-xs); white-space: nowrap;">
+                    <span :data-testid="'loop-creator-' + idx" :title="l.created_by === 'agent' ? 'agent 自建（agent 可自行删除）' : '用户创建（agent 不可删）'">{{ l.created_by === 'agent' ? '🤖 agent' : '👤 用户' }}</span>
                   </td>
                   <td style="font-size: var(--text-xs); white-space: nowrap;">{{ l.next_wake || '-' }}<template v-if="l.cron"> (cron {{ l.cron }})</template></td>
                   <td style="font-size: var(--text-xs); white-space: nowrap;">

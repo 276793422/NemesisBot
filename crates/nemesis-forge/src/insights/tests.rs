@@ -816,3 +816,29 @@ fn test_add_candidate_wrapper_still_works() {
     );
     assert_eq!(store.list(None).unwrap().len(), 1);
 }
+
+// BUG-20261205-052 回归锁：当日序号 u32::MAX 手放条目 → next_id 诚实 Err
+// （旧形态 max+1 debug panic / release 回绕 000，无状态扫描后续条目全撞 id）。
+#[test]
+fn next_id_overflow_errs() {
+    let now = chrono::Local::now();
+    let prefix = format!("ins-{}-", now.format("%Y%m%d"));
+    let e = InsightEntry {
+        id: format!("{prefix}4294967295"),
+        fingerprint: "deadbeef".into(),
+        statement: "溢出条目".into(),
+        category: "general".into(),
+        evidence: String::new(),
+        source: InsightSource::Manual,
+        confidence: 1.0,
+        occurrences: 1,
+        first_seen: String::new(),
+        last_seen: String::new(),
+        status: InsightStatus::Active,
+        retire_reason: None,
+        activated_at: None,
+        scope: None,
+    };
+    let err = next_id(&[e], now).expect_err("耗尽必须诚实 Err");
+    assert!(err.contains("耗尽"), "{err}");
+}

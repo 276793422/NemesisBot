@@ -609,6 +609,8 @@ async fn session(ws: WsStream, params: &BridgeClientParams, timing: LoopTiming) 
         node_type: identity.as_ref().map(|i| i.node_type.clone()),
         rpc_port: identity.as_ref().map(|i| i.rpc_port),
         addresses: identity.as_ref().map(|i| i.addresses.clone()),
+        professions: identity.as_ref().map(|i| i.professions.clone()),
+        tier: identity.as_ref().and_then(|i| i.tier.clone()),
     }) {
         Ok(s) => s,
         Err(e) => {

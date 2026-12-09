@@ -731,6 +731,168 @@ async fn continuation_persists_session_history_to_store() {
 }
 
 // ---------------------------------------------------------------------------
+// ⑬ 快照回填臂 user 轮图片引用逐轮保真（BUG-20261209-020）
+// ---------------------------------------------------------------------------
+
+/// 回填臂触达构造：jsonl 只落 system 行（snooze 回执同款真实形态——
+/// alive 闸过、投影过滤后 store 空 → has_substantive=false → 回填臂
+/// 触发）。快照两轮带图 user（LlmImage.path 指向 tempdir 真实 PNG）+
+/// assistant tool_call：断言续行 LLM 请求里两条 user 轮各自水合出
+/// 修复前恒 Vec::new() 丢失的图片引用。
+#[tokio::test]
+async fn backfill_arm_restores_per_turn_image_refs() {
+    let _logs = crate::test_support::capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let png_a = dir.path().join("a.png");
+    let png_b = dir.path().join("b.png");
+    let png_magic: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    std::fs::write(&png_a, png_magic).unwrap();
+    std::fs::write(&png_b, png_magic).unwrap();
+    let path_a = png_a.to_string_lossy().to_string();
+    let path_b = png_b.to_string_lossy().to_string();
+
+    // alive 闸过（jsonl 首行非空）+ 投影零消息（system 行不入历史）
+    // → store 空 → 回填臂触发。不 append user/assistant 行（会进投影
+    // 使 has_substantive=true 走正常臂，测不到回填）。
+    crate::chat_log::append_chat_log("hssnap", "system", "snooze receipt row");
+
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut agent_loop = AgentLoop::new_bus(
+        Box::new(HandoffProvider::new(
+            vec![hs_resp("backfill final")],
+            calls.clone(),
+        )),
+        hs_config(),
+        out_tx,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    let mgr = std::sync::Arc::new(crate::loop_continuation::ContinuationManager::new());
+    // 快照消息带已水合图片字节（生产 = build_messages 产物同形态）；
+    // derive_image_refs_by_user_turn 从 images[].path 派生每轮引用。
+    let img = |p: &str| crate::image_attach::LlmImage {
+        path: p.to_string(),
+        media_type: "image/png".to_string(),
+        data: "cHdu".to_string(),
+    };
+    mgr.save_continuation(
+        "hsimg",
+        vec![
+            LlmMessage {
+                role: "user".to_string(),
+                content: "first turn with image".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                images: vec![img(&path_a)],
+            },
+            LlmMessage {
+                role: "assistant".to_string(),
+                content: String::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                images: Vec::new(),
+            },
+            LlmMessage {
+                role: "user".to_string(),
+                content: "second turn with image".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                images: vec![img(&path_b)],
+            },
+            LlmMessage {
+                role: "assistant".to_string(),
+                content: String::new(),
+                tool_calls: Some(vec![ToolCallInfo {
+                    id: "tc_hsimg".to_string(),
+                    name: "cluster_rpc".to_string(),
+                    arguments: "{}".to_string(),
+                }]),
+                tool_call_id: None,
+                reasoning_content: None,
+                images: Vec::new(),
+            },
+        ],
+        "tc_hsimg",
+        "web",
+        "chatHS",
+        "hssnap",
+        "",
+    )
+    .await;
+    agent_loop.set_continuation_manager(mgr);
+
+    let msg = hs_msg(
+        &format!(
+            "{}hsimg",
+            nemesis_types::constants::CLUSTER_CONTINUATION_PREFIX
+        ),
+        "task result text",
+        std::collections::HashMap::new(),
+    );
+    in_tx.send(msg).await.unwrap();
+    drop(in_tx);
+    agent_loop.run_bus_owned(in_rx).await;
+
+    let out = out_rx.recv().await.expect("continuation final published");
+    assert!(out.content.contains("backfill final"));
+
+    // 回填触发的直接证据：续行请求含两轮 user（store 投影空，轮只能
+    // 来自快照回填）且各自带图水合成功。按内容挑出（时间/环境注入也是
+    // user 角色消息，按裸角色过滤会数进去）。
+    let calls = calls.lock().unwrap().clone();
+    assert!(!calls.is_empty(), "续行 LLM 调用必须发生");
+    let users: Vec<&LlmMessage> = calls[0]
+        .messages
+        .iter()
+        .filter(|m| {
+            m.role == "user"
+                && (m.content == "first turn with image" || m.content == "second turn with image")
+        })
+        .collect();
+    assert_eq!(
+        users.len(),
+        2,
+        "回填臂必须把两条 user 轮带入续行请求，实际 {:?}",
+        calls[0]
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(users[0].content, "first turn with image");
+    assert_eq!(users[1].content, "second turn with image");
+    assert_eq!(
+        users[0]
+            .images
+            .iter()
+            .map(|i| i.path.as_str())
+            .collect::<Vec<_>>(),
+        vec![path_a.as_str()],
+        "第一轮图片引用必须按序数补挂（修复前恒空=无声丢失）"
+    );
+    assert_eq!(
+        users[1]
+            .images
+            .iter()
+            .map(|i| i.path.as_str())
+            .collect::<Vec<_>>(),
+        vec![path_b.as_str()],
+        "第二轮图片引用必须按序数补挂"
+    );
+    assert!(
+        !users[0].images[0].data.is_empty(),
+        "引用必须真实水合成字节（占位降级=文件路径失效）"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // ⑨ 失败任务：错误文本（"Error: {error}"）进续行 LLM 上下文
 // ---------------------------------------------------------------------------
 

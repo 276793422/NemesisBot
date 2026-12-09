@@ -93,62 +93,109 @@ fn test_status_model_parsing_no_provider() {
     assert!(provider_counts.is_empty());
 }
 
+// BUG-20261206-085：安全/Forge/默认模型摘要改直测真函数 `summary()`（env
+// 钉住 > 文件键的生效值）——旧形态是影子复制，把「裸读 raw」钉成契约。
 #[test]
 fn test_status_security_enabled_default() {
     let cfg = serde_json::json!({});
-    let security_enabled = cfg
-        .get("security")
-        .and_then(|s| s.get("enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    assert!(security_enabled);
+    assert!(super::summary(&cfg).security_enabled);
 }
 
 #[test]
 fn test_status_security_disabled() {
     let cfg = serde_json::json!({"security": {"enabled": false}});
-    let security_enabled = cfg
-        .get("security")
-        .and_then(|s| s.get("enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    assert!(!security_enabled);
+    assert!(!super::summary(&cfg).security_enabled);
 }
 
 #[test]
 fn test_status_forge_disabled_default() {
     let cfg = serde_json::json!({});
-    let forge_enabled = cfg
-        .get("forge")
-        .and_then(|f| f.get("enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    assert!(!forge_enabled);
+    assert!(!super::summary(&cfg).forge_enabled);
 }
 
 #[test]
 fn test_status_forge_enabled() {
     let cfg = serde_json::json!({"forge": {"enabled": true}});
-    let forge_enabled = cfg
-        .get("forge")
-        .and_then(|f| f.get("enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    assert!(forge_enabled);
+    assert!(super::summary(&cfg).forge_enabled);
 }
 
 #[test]
 fn test_status_default_model_extraction() {
-    let cfg = serde_json::json!({"default_model": "openai/gpt-4"});
-    let model = cfg.get("default_model").and_then(|v| v.as_str());
-    assert_eq!(model, Some("openai/gpt-4"));
+    let cfg = serde_json::json!({"agents": {"defaults": {"llm": "openai/gpt-4"}}});
+    assert_eq!(
+        super::summary(&cfg).default_model.as_deref(),
+        Some("openai/gpt-4")
+    );
 }
 
 #[test]
 fn test_status_no_default_model() {
     let cfg = serde_json::json!({});
-    let model = cfg.get("default_model").and_then(|v| v.as_str());
-    assert!(model.is_none());
+    assert_eq!(super::summary(&cfg).default_model, None);
+}
+
+/// 顶层 `default_model` 是装配层从不消费的死键——残留时不得被当真显示。
+#[test]
+fn test_status_top_level_default_model_dead_key_not_displayed() {
+    let cfg = serde_json::json!({
+        "default_model": "dead/key",
+        "agents": {"defaults": {"llm": "live/model"}}
+    });
+    assert_eq!(
+        super::summary(&cfg).default_model.as_deref(),
+        Some("live/model")
+    );
+    let cfg = serde_json::json!({"default_model": "dead/key"});
+    assert_eq!(super::summary(&cfg).default_model, None);
+}
+
+/// env 钉住（`NEMESISBOT_AGENTS_DEFAULTS_LLM` / `NEMESISBOT_FORGE_ENABLED`）
+/// 压过文件键——显示与 gateway 运行态同源。
+#[test]
+fn test_status_summary_env_pins_override_file() {
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            // SAFETY: env 写窗口由 GLOBAL_STATE_LOCK 串行化。
+            unsafe {
+                std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_LLM");
+                std::env::remove_var("NEMESISBOT_FORGE_ENABLED");
+            }
+        }
+    }
+    let _reset = Reset;
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_LLM", "env/model");
+        std::env::set_var("NEMESISBOT_FORGE_ENABLED", "true");
+    }
+    let cfg = serde_json::json!({
+        "agents": {"defaults": {"llm": "file/model"}},
+        "forge": {"enabled": false}
+    });
+    let s = super::summary(&cfg);
+    assert_eq!(s.default_model.as_deref(), Some("env/model"));
+    assert!(s.forge_enabled, "env=true 压过文件 false");
+
+    // 反向：env=false 压过文件 true。
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var("NEMESISBOT_FORGE_ENABLED", "false");
+    }
+    assert!(!super::summary(&serde_json::json!({"forge": {"enabled": true}})).forge_enabled);
+
+    // env 空串 = 不钉（io.rs set-but-empty 政策）→ 文件键生效。
+    // SAFETY: 同上。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_LLM", "");
+    }
+    assert_eq!(
+        super::summary(&cfg).default_model.as_deref(),
+        Some("file/model")
+    );
 }
 
 #[test]
@@ -198,6 +245,10 @@ fn test_model_key_no_key_field() {
 
 #[test]
 fn test_status_run_with_temp_config() {
+    // summary() 读 env（默认引用/Forge 钉住值）——与同文件 env 用例串行。
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::TempDir::new().unwrap();
     let home = tmp.path().join(".nemesisbot");
     let cfg_path = home.join("config.json");
@@ -206,7 +257,7 @@ fn test_status_run_with_temp_config() {
     std::fs::create_dir_all(&workspace).unwrap();
 
     let cfg = serde_json::json!({
-        "default_model": "test/model-1",
+        "agents": {"defaults": {"llm": "test/model-1"}},
         "model_list": [
             {"model": "openai/gpt-4", "api_key": "sk-test123"},
             {"model": "anthropic/claude", "api_key": ""}
@@ -220,9 +271,11 @@ fn test_status_run_with_temp_config() {
     let data = std::fs::read_to_string(&cfg_path).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&data).unwrap();
 
-    // Default model
-    let model = parsed.get("default_model").and_then(|v| v.as_str());
-    assert_eq!(model, Some("test/model-1"));
+    // Default model / Security / Forge（BUG-20261206-085：真函数 summary）
+    let summary = super::summary(&parsed);
+    assert_eq!(summary.default_model.as_deref(), Some("test/model-1"));
+    assert!(!summary.security_enabled);
+    assert!(summary.forge_enabled);
 
     // Model count
     let models = parsed.get("model_list").and_then(|v| v.as_array()).unwrap();
@@ -248,22 +301,6 @@ fn test_status_run_with_temp_config() {
     }
     assert_eq!(provider_counts["openai"], (1, true));
     assert_eq!(provider_counts["anthropic"], (1, false));
-
-    // Security
-    let security_enabled = parsed
-        .get("security")
-        .and_then(|s| s.get("enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    assert!(!security_enabled);
-
-    // Forge
-    let forge_enabled = parsed
-        .get("forge")
-        .and_then(|f| f.get("enabled"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    assert!(forge_enabled);
 }
 
 #[test]

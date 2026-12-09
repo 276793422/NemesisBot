@@ -635,11 +635,16 @@ pub fn tool_to_operation(tool_name: &str) -> Option<OperationType> {
         "board_claim" | "board_discuss" | "board_asset" => {
             Some(OperationType::NetworkRequest)
         }
-        // goal/loop 排程/插件提案（BUG-20261125-050 同批补齐）：goal 写
-        // goals/*.md + 注册表（delete/disable 还写 config.json 开关）、
-        // loop_wakeup/loop_finish 写 loops 排程、plugin_propose 写提案
-        // 文件（装配漏斗另有审批卡）→ FileWrite。
-        "goal" | "loop_wakeup" | "loop_finish" | "plugin_propose" => {
+        // goal/loops/events 排程/插件提案（BUG-20261125-050 同批补齐；2026-12-09
+        // loops 三工具收编为单工具六 action、events 工具族批 B 同批补齐，
+        // 混合 action 按工具名粒度映射取保守写面档——status/history 查询
+        // 随之同档，审计噪音略增、无卡不受影响）：
+        // goal 写 goals/*.md + 注册表（delete/disable 还写 config.json 开关）、
+        // loops 写 loops/*.json 排程（create/pause/finish/delete 全为状态
+        // 变更面）、events 写 config/events.json 规则（add/delete 全为状态
+        // 变更面；webhook token 明文凭据写入面）、plugin_propose 写提案文件
+        // （装配漏斗另有审批卡）→ FileWrite。
+        "goal" | "loops" | "events" | "plugin_propose" => {
             Some(OperationType::FileWrite)
         }
         // mcp_call（BUG-20261125-050 同批补齐）：stdio 臂（command 在场）
@@ -677,13 +682,23 @@ pub fn tool_to_operation(tool_name: &str) -> Option<OperationType> {
             Some(OperationType::Internal)
         }
         // 纯读/静态查询/纯声明面（BUG-20261125-050 同批补齐）：
-        // loop_status 只读排程、plugin_search 只读搜索、present_files/
+        // plugin_search 只读搜索、present_files/
         // present_plan 纯声明（零复制零改动）、tools_schema_get 静态
-        // schema 查询 → Internal（LOW，8 层照跑）。
-        | "loop_status" | "plugin_search" | "present_files" | "present_plan"
+        // schema 查询 → Internal（LOW，8 层照跑）。（loops 单工具六 action
+        // 2026-12-09 收编后含读（status）含写（create/pause/finish/delete），
+        // 按工具名粒度取保守档归 FileWrite——不再在本臂。）
+        | "plugin_search" | "present_files" | "present_plan"
         | "tools_schema_get" => {
             Some(OperationType::Internal)
         }
+        // Forge 自学习单工具（BUG-20261209-014 补表）：create/update 写
+        // 工件（FileWrite 分支）、build_mcp build/install/uninstall 起
+        // 构建工具链 + 装卸 MCP server（ProcessExec 分支）——按最危险
+        // 分支挂档（mail 同款「宁过勿漏」惯例）→ ProcessExec。此前无
+        // 静态表条目无 override → None 落管线 fail-closed（CRITICAL 同档
+        // 但 plan 模式 declared_write 臂放行——stale-cache 调用绕过
+        // Plan 闸，本条补齐后两处同源）。
+        "forge" => Some(OperationType::ProcessExec),
         // 紫微系统：ziwei_bridge 元工具（配置期操作者，每步审批卡）——
         // Ziwei=CRITICAL 让 guardian/approval 全链照跑。动态子工具
         // （profile.tools[] 固化面）在注册期经 declare_tool_operation

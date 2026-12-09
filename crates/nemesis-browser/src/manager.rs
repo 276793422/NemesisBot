@@ -119,7 +119,9 @@ impl BrowserManager {
         // 拿着 Chromium 旗标启动 Firefox（--user-data-dir 它根本不认），
         // 死在莫名其妙的调试端口等待上。
         if let Some(exe) = executable_override.filter(|s| !s.trim().is_empty()) {
-            let p = PathBuf::from(exe.trim());
+            // BUG-20261206-072：`~` 前缀路径展开（154 单一真相源）——展开后
+            // 存在性检查与错误信息都指向真实路径。
+            let p = nemesis_config::expand_tilde(exe.trim());
             if !p.is_file() {
                 return Err(format!("自定义浏览器路径不存在: {}", p.display()));
             }
@@ -133,7 +135,8 @@ impl BrowserManager {
         } else {
             let prefs = self.prefs();
             if !prefs.executable.trim().is_empty() {
-                let p = PathBuf::from(prefs.executable.trim());
+                // BUG-20261206-072：同 override 臂——~ 前缀展开后再查存在性。
+                let p = nemesis_config::expand_tilde(prefs.executable.trim());
                 if !p.is_file() {
                     return Err(format!("配置的浏览器路径不存在: {}", p.display()));
                 }

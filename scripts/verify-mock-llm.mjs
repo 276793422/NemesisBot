@@ -264,14 +264,17 @@ function recordEvidence(body) {
   // 「Interrupted Turn Scene（中断现场恢复）」瞬态节——wip-resume.spec
   // 据此断言中断现场真进了 LLM 请求（后端注入链真实生效）。
   const hasWipScene = text.includes('Interrupted Turn Scene')
-  const line = `${new Date().toISOString()} last_role=${lastRole(body)} route=${routeRequest(body)} wf_edit_section=${hasSection} yaml_like=${hasTargetYaml} caps_like=${hasCapabilities} open_files=${hasOpenFiles} wip_scene=${hasWipScene} msgs=${(body?.messages ?? []).length}\n`
+  // 项目附加目录（2026-12-08）：检查 # Environment 快照里的 extra_dirs 注入节，
+  // 供 extra-dirs-visibility-visual.spec 端到端核对真实网关请求体与缓存边界。
+  const hasExtraDirs = text.includes('extra_dirs (')
+  const line = `${new Date().toISOString()} last_role=${lastRole(body)} route=${routeRequest(body)} wf_edit_section=${hasSection} yaml_like=${hasTargetYaml} caps_like=${hasCapabilities} open_files=${hasOpenFiles} wip_scene=${hasWipScene} extra_dirs=${hasExtraDirs} msgs=${(body?.messages ?? []).length}\n`
   try {
     fs.appendFileSync(EVIDENCE, line)
   } catch {
     /* 证据文件写不进不影响服务 */
   }
-  // 把完整请求 dump 下来（V4/V8/I5 人工核对注入内容）
-  if (hasSection || hasOpenFiles || hasWipScene) {
+  // 把完整请求 dump 下来（V4/V8/I5/extra_dirs 人工核对注入内容）
+  if (hasSection || hasOpenFiles || hasWipScene || hasExtraDirs) {
     try {
       fs.writeFileSync(EVIDENCE.replace(/\.log$/, '.last-request.json'), JSON.stringify(body, null, 2))
     } catch {

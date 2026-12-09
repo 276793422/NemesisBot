@@ -1,8 +1,10 @@
 //! Loop 状态对象 schema（`<workspace>/loops/{id}.json`）。
 //!
 //! 计划钦定形态：goal / status / plan / progress_log / next_wake /
-//! budget / spent。`paused`/`parked` 仅人置（WSAPI/CLI）；agent 工具面
-//! 只有 wakeup（排程）/status（读）/finish（收尾）——防自锁。
+//! budget / spent。`paused`/`parked` 的 resume 仅人置（WSAPI/CLI）；
+//! agent 工具面（`loops` 单工具六 action，2026-12-09 收编）有
+//! create/wakeup（排程）/status（读）/pause/finish（收尾）/delete
+//! （自建自清）——resume 不进 agent 面（防自锁）。
 
 use serde::{Deserialize, Serialize};
 
@@ -35,12 +37,13 @@ pub fn cap_text(s: &str) -> String {
 pub enum LoopStatus {
     /// 运行中：驱动器按 next_wake 唤醒。
     Active,
-    /// 人为暂停（CLI/WSAPI；agent 无此能力——防自锁）。
+    /// 暂停：人经 CLI/WSAPI 置，或 agent `loops(action=pause)` 置（可逆）；
+    /// **resume 仅人**（agent 工具面无恢复——防自锁）。
     Paused,
     /// 停车场：预算耗尽 / 目标会话缺席时驱动器自动置（诚实停车留痕）；
     /// 人 resume 解除。
     Parked,
-    /// agent `loop_finish` 收尾。
+    /// agent `loops(action=finish)` 收尾。
     Done,
     /// 预留（无生产写入点）。
     Failed,
@@ -86,8 +89,8 @@ pub struct LoopSpent {
 
 /// 墙钟已耗秒（`started_at_ms` 起算，跨重启；时钟倒挂钳 0）。换算的
 /// **单一真相源**：预算闸（[`crate::wake::budget_exhausted`]）与全部展示
-/// 面（CLI `loop show` / WSAPI `loops.list`·`get` / `loop_status` 工具）
-/// 同源消费。墙钟是时间的派生物不是事件累计物——[`LoopSpent`] 不落盘
+/// 面（CLI `loop show` / WSAPI `loops.list`·`get` / `loops(action=status)`
+/// 工具）同源消费。墙钟是时间的派生物不是事件累计物——[`LoopSpent`] 不落盘
 /// 此值（旧状态文件遗留的同名字段反序列化时忽略，落盘恒无此键；此前
 /// 存在的 `spent.wall_clock_secs` 字段零写入点却四处展示恒 0，是账面
 /// 谎报，BUG-20261129-032 删除，展示面改为本函数现算）。
@@ -101,6 +104,28 @@ pub struct ProgressEntry {
     pub text: String,
 }
 
+/// 创建者二分（2026-12-09 收编拍板，goals 机制先例）：`user` = 人经
+/// CLI/WSAPI 创建；`agent` = agent `loops(action=create)` 自建。消费点 =
+/// agent `loops(action=delete)` 的删除闸——**agent 只能删自己创建的**，
+/// 用户创建的诚实拒绝并指路人工通道。`finish`/`pause` 不做创建者限制
+/// （绑定会话内收尾/暂停是正常工作流且非删除——2026-12-09 裁决点）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoopCreator {
+    #[default]
+    User,
+    Agent,
+}
+
+impl LoopCreator {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LoopCreator::User => "user",
+            LoopCreator::Agent => "agent",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoopState {
     /// `L1`/`L2`…（[`store::alloc_id`] 分配，文件名 `{id}.json`）。
@@ -111,7 +136,11 @@ pub struct LoopState {
     /// 按 session_key 反查绑定）。
     pub session_key: String,
     pub status: LoopStatus,
-    /// agent 自维护的计划文本（loop_wakeup 可带 note 更新）。
+    /// 创建者（[`LoopCreator`]；`#[serde(default)]` = user——存量 loop
+    /// 文件缺字段自动视为用户创建，agent 不可删，安全侧倾斜）。
+    #[serde(default)]
+    pub created_by: LoopCreator,
+    /// agent 自维护的计划文本（loops(action=wakeup) 可带 plan 更新）。
     #[serde(default)]
     pub plan: String,
     /// 追加式进度日志（环形截断 [`PROGRESS_LOG_CAP`]；唤醒消息带尾部）。
@@ -121,7 +150,7 @@ pub struct LoopState {
     #[serde(default)]
     pub next_wake_ms: Option<i64>,
     /// 周期 cron 表达式（Some 时每次唤醒后重算 next_wake；None = 一次性
-    /// 排程，唤醒后 agent 须再 loop_wakeup 才有下次——自配速核心）。
+    /// 排程，唤醒后 agent 须再 loops(action=wakeup) 才有下次——自配速核心）。
     #[serde(default)]
     pub cron: Option<String>,
     pub budget: LoopBudget,
@@ -132,7 +161,7 @@ pub struct LoopState {
     /// usage 台账现值 - 基线填 spent.tokens，只算 loop 期间消耗）。
     #[serde(default)]
     pub tokens_base: u64,
-    /// loop_finish 收尾总结。
+    /// loops(action=finish) 收尾总结。
     #[serde(default)]
     pub finish_summary: Option<String>,
 }
@@ -144,6 +173,7 @@ impl LoopState {
             goal: cap_text(&goal),
             session_key,
             status: LoopStatus::Active,
+            created_by: LoopCreator::User,
             plan: String::new(),
             progress_log: Vec::new(),
             next_wake_ms: None,

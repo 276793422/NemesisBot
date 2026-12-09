@@ -126,12 +126,26 @@ export const useWorkflowStore = defineStore('workflow', () => {
   }
 
   // === Actions: editor ===
-  async function loadForEdit(name: string) {
-    const resp = await api.get(name)
-    editing.value = resp.workflow
-    editingDirty.value = false
-    editingIsNew.value = false
-    validationErrors.value = []
+  // BUG-20261209-030：返回 {ok,error}（对齐主流契约）+ seq 闸（后点击
+  // 胜出，陈旧落地不覆盖新意图）；失败清空编辑缓冲 fail-closed——否则
+  // 画布残留上一个工作流的定义，保存会按陈旧 name 写错目标。
+  // superseded=true = 该次点击已被更新的编辑点击取代（视图侧静默不 toast）。
+  let loadForEditSeq = 0
+  async function loadForEdit(name: string): Promise<{ ok: true } | { ok: false; error: string; superseded?: boolean }> {
+    const seq = ++loadForEditSeq
+    try {
+      const resp = await api.get(name)
+      if (seq !== loadForEditSeq) return { ok: false, error: '', superseded: true }
+      editing.value = resp.workflow
+      editingDirty.value = false
+      editingIsNew.value = false
+      validationErrors.value = []
+      return { ok: true }
+    } catch (e) {
+      if (seq !== loadForEditSeq) return { ok: false, error: '', superseded: true }
+      editing.value = null
+      return { ok: false, error: typeof e === 'string' ? e : String(e) }
+    }
   }
 
   function startNewWorkflow() {
@@ -280,12 +294,15 @@ export const useWorkflowStore = defineStore('workflow', () => {
     return runsInflight
   }
 
-  async function fetchRunDetail(executionId: string) {
+  // BUG-20261209-030：对齐 store 主流契约（返回 {ok,error} 而非 throw），
+  // 模板直调点才有错误面（此前失败零反馈）。
+  async function fetchRunDetail(executionId: string): Promise<{ ok: true } | { ok: false; error: string }> {
     try {
       selectedRun.value = await api.status(executionId)
+      return { ok: true }
     } catch (e) {
       selectedRun.value = null
-      throw e
+      return { ok: false, error: typeof e === 'string' ? e : String(e) }
     }
   }
 
@@ -307,14 +324,25 @@ export const useWorkflowStore = defineStore('workflow', () => {
     }
   }
 
-  async function cancelRun(executionId: string) {
-    await api.cancel(executionId)
+  async function cancelRun(executionId: string): Promise<{ ok: true } | { ok: false; error: string }> {
+    try {
+      await api.cancel(executionId)
+    } catch (e) {
+      return { ok: false, error: typeof e === 'string' ? e : String(e) }
+    }
+    // 取消已成功，详情刷新 best-effort
     await fetchRunDetail(executionId)
+    return { ok: true }
   }
 
-  async function resumeRun(executionId: string, review: Record<string, unknown>) {
-    await api.resume(executionId, review)
+  async function resumeRun(executionId: string, review: Record<string, unknown>): Promise<{ ok: true } | { ok: false; error: string }> {
+    try {
+      await api.resume(executionId, review)
+    } catch (e) {
+      return { ok: false, error: typeof e === 'string' ? e : String(e) }
+    }
     await fetchRunDetail(executionId)
+    return { ok: true }
   }
 
   // === Actions: agentGen（对话生成草稿面板） ===

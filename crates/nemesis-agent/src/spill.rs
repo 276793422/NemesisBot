@@ -93,7 +93,10 @@ pub fn spill_tool_result(
     if file.write_all(result.as_bytes()).is_err() {
         // Remove the partial file so the locator never points at a truncated
         // spill; the caller falls back to the pruned inline form.
-        let _ = nemesis_utils::fsutil::remove_file_resilient(&path);
+        // BUG-20261207-001：写败清理改单次删除——本 fn 在 async agent loop
+        // 上直跑，不能走含 thread::sleep 退避的韧性删除；孤儿半截件无读者，
+        // TTL 清扫兜底。
+        let _ = std::fs::remove_file(&path);
         return SpillOutcome::SpillFailed;
     }
     let preview: String = result.chars().take(SPILL_PREVIEW_CHARS).collect();
@@ -167,7 +170,9 @@ pub fn save_tool_output(
                     .map_err(|e| {
                         // 半截残件比覆盖更糟（locator 指向截断文件）——对齐
                         // `spill_tool_result` 的写败清理语义。
-                        let _ = nemesis_utils::fsutil::remove_file_resilient(&path);
+                        // BUG-20261207-001：单次删除，异步上下文不走
+                        // thread::sleep 退避；TTL 清扫兜底。
+                        let _ = std::fs::remove_file(&path);
                         format!("write spill failed: {e}")
                     });
             }

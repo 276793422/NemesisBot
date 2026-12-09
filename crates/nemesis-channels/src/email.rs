@@ -196,9 +196,13 @@ impl EmailChannel {
     /// `bus_sender` is used to publish inbound emails read from IMAP
     /// (parity with external/qq/matrix channels' `(cfg, messageBus)` shape).
     pub fn new(
-        config: EmailConfig,
+        mut config: EmailConfig,
         bus_sender: tokio::sync::broadcast::Sender<InboundMessage>,
     ) -> Result<Self> {
+        // BUG-20261206-072：`~` 前缀证书路径构造期展开（154 单一真相源）。
+        config.ca_cert_path = nemesis_config::expand_tilde(&config.ca_cert_path)
+            .to_string_lossy()
+            .to_string();
         if config.imap_host.is_empty() || config.smtp_host.is_empty() {
             return Err(NemesisError::Channel(
                 "email imap_host and smtp_host are required".to_string(),

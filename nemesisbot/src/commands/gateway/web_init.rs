@@ -168,6 +168,10 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
         index_file: "index.html".to_string(),
     };
     let mut web_server = nemesis_web::server::WebServer::new(web_config);
+    // BUG-20261205-008：bind 走查 49001 预留随 WebSocket 通道启用态走——
+    // 通道禁用时 49001 是普通候选端口，显式配置的 web 端口 49001 照常
+    // 尝试（不强行改写用户显式端口段）；启用时保持预留防御纵深。
+    web_server.set_reserve_ws_port(cfg.channels.websocket.enabled);
     // channels.web.heartbeat_interval → WS 保活 ping 间隔（秒）。此前 server
     // 侧硬编码 30s、config 键纯装饰（BUG-20261110-055 接线）。负值截 0 后
     // 由 setter 统一回落缺省（tokio interval(0) panic 防护）；上界钳 30 天
@@ -330,6 +334,8 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
                         "category": "general",
                         "capabilities": [],
                         "node_type": "agent",
+                        "professions": members_cluster.professions(),
+                        "tier": members_cluster.tier(),
                     })];
                     for n in members_cluster.list_nodes() {
                         let port = n
@@ -361,6 +367,8 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
                             "category": n.base.category,
                             "capabilities": n.capabilities,
                             "node_type": n.node_type,
+                            "professions": n.professions,
+                            "tier": n.tier,
                         }));
                     }
                     serde_json::json!({ "members": members })

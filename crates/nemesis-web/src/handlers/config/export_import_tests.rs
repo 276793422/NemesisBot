@@ -346,6 +346,9 @@ async fn import_rejects_traversal_and_skips_non_whitelist() {
     zw.write_all(br#"{"evil": true}"#).unwrap();
     zw.start_file("workspace/config/ok.json", opts).unwrap();
     zw.write_all(br#"{"ok": 1}"#).unwrap();
+    // BUG-20261208-058：保留设备名主干条目（白名单内形态，靠名称闸拦截）。
+    zw.start_file("workspace/config/CON.json", opts).unwrap();
+    zw.write_all(br#"{"con": 1}"#).unwrap();
     zw.start_file("extra/file.txt", opts).unwrap();
     zw.write_all(b"noise").unwrap();
     zw.finish().unwrap();
@@ -365,6 +368,16 @@ async fn import_rejects_traversal_and_skips_non_whitelist() {
         skipped.iter().any(|s| s["path"] == "../evil.json"
             && s["reason"].as_str().unwrap().contains("path traversal")),
         "traversal 条目拒绝: {skipped:?}"
+    );
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["path"] == "workspace/config/CON.json"
+                && s["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reserved device name")),
+        "保留设备名条目拒绝: {skipped:?}"
     );
     assert!(
         skipped.iter().any(|s| s["path"] == "extra/file.txt"

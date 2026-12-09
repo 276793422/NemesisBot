@@ -735,3 +735,27 @@ async fn b084_top_level_reply_root_equals_parent() {
         "顶层帖 root cid 来自父帖 getRecord 响应"
     );
 }
+
+// BUG-20261207-010 回归锁:Debug 输出脱敏会话凭据,非敏感字段保留。
+#[test]
+fn test_session_response_debug_redacts_jwt() {
+    let resp = BlueskySessionResponse {
+        did: "did:plc:abc".to_string(),
+        handle: "alice.bsky.social".to_string(),
+        access_jwt: "jwt_secret_material".to_string(),
+        refresh_jwt: Some("refresh_secret_material".to_string()),
+        active: Some(true),
+    };
+    let dbg = format!("{:?}", resp);
+    assert!(!dbg.contains("jwt_secret_material"));
+    assert!(!dbg.contains("refresh_secret_material"));
+    assert!(dbg.contains("<redacted>"));
+    assert!(dbg.contains("alice.bsky.social"));
+    // 序列化路径不变(登录响应解析不受 Debug 脱敏影响)
+    let json = serde_json::json!({
+        "did": "did:plc:x", "handle": "h",
+        "accessJwt": "aj", "refreshJwt": "rj"
+    });
+    let parsed: BlueskySessionResponse = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed.access_jwt, "aj");
+}

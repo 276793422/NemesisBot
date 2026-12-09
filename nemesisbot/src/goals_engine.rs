@@ -11,7 +11,10 @@
 //!
 //! 并发防护：进程级评估互斥锁 + chat_log total 行数单调 cursor（同一
 //! turn 的多条终局帧只评第一次；人在场的新消息推进 cursor → 下一轮
-//! 评估）。estop 冻结期跳过评估（goal 状态不动，release 后下一 turn
+//! 评估）。合格触发帧 spawn 独立评估任务（BUG-20261207-013：select 臂
+//! 不得被分钟级评估 LLM 阻塞——阻塞即触发帧/事件帧广播 Lagged 永久丢
+//! 失 = goal 自主链静默断链），eval_lock（tokio Mutex FIFO）串行真实
+//! 评估。estop 冻结期跳过评估（goal 状态不动，release 后下一 turn
 //! 照常）；评估途中急停在预算落账**之前**拦截（丢弃本轮 CONTINUE：
 //! 不扣轮数预算、不注入——enable 只解 blocked 不重置 rounds_used，
 //! 先扣后弃等于预算永久虚耗）。
@@ -89,6 +92,28 @@ pub fn spawn_goals_engine(
     agent_event_rx: tokio::sync::broadcast::Receiver<nemesis_types::agent::AgentEvent>,
     conv_router: nemesis_web::SharedConvRouter,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_goals_engine_with_engine(
+        bus,
+        main_loop_ref,
+        estop,
+        workspace,
+        agent_event_rx,
+        conv_router,
+    )
+    .0
+}
+
+/// 装配变体：同时返回引擎句柄（回归锁需要从外部持 eval_lock 模拟评估
+/// 慢、检查 tool_calls 消费面；生产走 [`spawn_goals_engine`] 薄壳）。
+#[cfg(feature = "goals")]
+pub(crate) fn spawn_goals_engine_with_engine(
+    bus: Arc<nemesis_bus::MessageBus>,
+    main_loop_ref: Arc<parking_lot::RwLock<Option<Arc<nemesis_agent::r#loop::AgentLoop>>>>,
+    estop: Arc<nemesis_agent::estop::EstopState>,
+    workspace: PathBuf,
+    agent_event_rx: tokio::sync::broadcast::Receiver<nemesis_types::agent::AgentEvent>,
+    conv_router: nemesis_web::SharedConvRouter,
+) -> (tokio::task::JoinHandle<()>, Arc<GoalsEngine>) {
     let engine = Arc::new(GoalsEngine {
         bus,
         main_loop_ref,
@@ -99,7 +124,9 @@ pub fn spawn_goals_engine(
         cursors: tokio::sync::Mutex::new(HashMap::new()),
         tool_calls: std::sync::Mutex::new(HashMap::new()),
     });
-    tokio::spawn(async move {
+    let task_engine = Arc::clone(&engine);
+    let handle = tokio::spawn(async move {
+        let engine = task_engine;
         let mut outbound_rx = engine.bus.subscribe_outbound();
         let mut event_rx = agent_event_rx;
         loop {
@@ -113,7 +140,21 @@ pub fn spawn_goals_engine(
                             outbound.meta.occupies,
                         ) {
                             let key = outbound.meta.session_key.clone().unwrap_or_default();
-                            engine.evaluate(&key).await;
+                            // 独立任务评估（BUG-20261207-013）：select 臂不得被
+                            // 分钟级评估 LLM 阻塞——内联 await 会把 watcher 停在
+                            // 评估窗（单次 ≤300s 墙钟 ×3 次尝试）里，期间出站
+                            // 触发帧堆积进广播缓冲，溢出即 Lagged 永久丢失：丢
+                            // 的正是 goal 会话的 turn 终局触发帧 → Continue 注
+                            // 入不发 → 自主链静默断链（无人值守是本模块主场景，
+                            // 且本 watcher 无 SSE 同款 resync 兜底，丢帧不可恢
+                            // 复）。事件帧同理：256 容量 = 128 次工具调用，并
+                            // 发重 turn（max_tool_iterations 默认不限）轻松打
+                            // 穿 → 下一轮评估材料缺工具调用。spawn 后循环微秒
+                            // 级返回继续消费；评估串行由 eval_lock 保证（tokio
+                            // Mutex FIFO，触发帧顺序 = 评估顺序），排队任务量
+                            // 以广播缓冲容量为上界，burst 安全。
+                            let eng = Arc::clone(&engine);
+                            tokio::spawn(async move { eng.evaluate(&key).await });
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -146,7 +187,9 @@ pub fn spawn_goals_engine(
             }
         }
         tracing::info!("[Goals] engine watcher exited (bus closed)");
-    })
+    });
+
+    (handle, engine)
 }
 
 /// 注入入站 chat_id 解析（回归锚 BUG-20261117-goals-echo）：委托
@@ -160,7 +203,7 @@ fn inject_chat_id(router: &nemesis_web::SharedConvRouter, session_key: &str) -> 
 }
 
 #[cfg(feature = "goals")]
-struct GoalsEngine {
+pub(crate) struct GoalsEngine {
     bus: Arc<nemesis_bus::MessageBus>,
     /// 主 loop 引用（与 AppState 同源的 `Arc<RwLock<Option<Arc<AgentLoop>>>>`，
     /// agent 重启自动跟进；评估 LLM 调用与注入都经它解析）。

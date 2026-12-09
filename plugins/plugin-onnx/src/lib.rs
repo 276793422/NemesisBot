@@ -161,8 +161,13 @@ fn l2_normalize(vec: &mut [f32]) {
 ///    d. Create ONNX session
 ///    e. Set dim=0 (inferred from first plugin_embed call)
 /// 5. Return E_OK
+/// # Safety
+///
+/// `model_dir` 必须为 null（→ 当前目录）或指向合法 NUL 结尾 UTF-8 C 字符串；
+/// `host` 必须为 null 或指向进程生命周期内有效的 [`HostServices`] vtable。
+/// （BUG-20261207-044：not_unsafe_ptr_arg_deref 补标 unsafe。）
 #[no_mangle]
-pub extern "C" fn plugin_init(model_dir: *const c_char, host: *const HostServices) -> i32 {
+pub unsafe extern "C" fn plugin_init(model_dir: *const c_char, host: *const HostServices) -> i32 {
     // Store host pointer (even if null)
     HOST_PTR.store(host as *mut HostServices, Ordering::SeqCst);
 
@@ -322,8 +327,12 @@ pub extern "C" fn plugin_init(model_dir: *const c_char, host: *const HostService
 /// `dim`: Expected embedding dimension (must match model output).
 ///
 /// Returns: 0 on success, negative error code on failure.
+/// # Safety
+///
+/// `text` 必须指向合法 NUL 结尾 UTF-8 C 字符串；`out` 必须可安全写入 `dim` 个 f32。
+/// （BUG-20261207-044：not_unsafe_ptr_arg_deref 补标 unsafe。）
 #[no_mangle]
-pub extern "C" fn plugin_embed(text: *const c_char, out: *mut f32, dim: i32) -> i32 {
+pub unsafe extern "C" fn plugin_embed(text: *const c_char, out: *mut f32, dim: i32) -> i32 {
     if text.is_null() || out.is_null() {
         log_msg(4, "plugin_embed: null pointer argument");
         return E_NULL_PTR;

@@ -123,32 +123,16 @@ fn check_valid_at(c: &Certificate, now: u64, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// 含私钥材料的 JSON 落盘（unix 0600；Windows 沿用用户目录 ACL 默认收敛）。
+/// 含私钥材料的 JSON 落盘（原子写 0600；Windows ACL 沿用用户目录默认收敛）。
 /// `pub(crate)`：全量包 [`crate::keygen::KeyHierarchy::save`] 同源消费——
-/// 全量包敏感度最高（三级私钥俱全），裸 `fs::write` 会落 umask 默认权限
-/// （Linux 常态 0644 = 同机其他用户可读），。
+/// 全量包敏感度最高（三级私钥俱全）；撕裂 = 半截 keys.json = 密钥体系
+/// 不可重生成损坏（BUG-20261206-104）。
 pub(crate) fn save_private_json(j: &KeyHierarchyJson, path: &str) -> Result<()> {
     let json = serde_json::to_vec_pretty(j)?;
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(&json)?;
-        // 覆盖已存在的宽权限文件（旧版本产物 0644）时 open(O_CREAT) 不改
-        // mode——显式收紧（新文件 create-time mode 已是 0600，幂等）。
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, json)?;
-    }
-    Ok(())
+    // BUG-20261206-104：原子写（同族：auth.json 凭据面 / BUG-102 签名产物面）——
+    // rename 换 inode 覆盖，存量宽权限旧文件（早期 0644 产物）一并收紧 0600。
+    nemesis_utils::write_file_atomic(path, &json, 0o600)
+        .map_err(|e| anyhow!("{} 写失败: {}", path, e))
 }
 
 // ---------------------------------------------------------------------------

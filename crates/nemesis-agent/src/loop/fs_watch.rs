@@ -128,6 +128,23 @@ impl AgentLoop {
         self.workspace_root.read().clone()
     }
 
+    /// 注入项目附加放行目录清单（2026-12-08 单一真相源）：仅项目 loop 从
+    /// 注册表 `extra_dirs` 注入，空路径项防御性滤除。同时驱动每轮
+    /// `# Environment` 快照展示与文件工具越界拒绝时的允许根目录提示。
+    pub fn set_workspace_extra_dirs(&self, dirs: Vec<std::path::PathBuf>) {
+        let cleaned = dirs
+            .into_iter()
+            .filter(|d| !d.as_os_str().is_empty())
+            .collect();
+        *self.workspace_extra_dirs.write() = cleaned;
+    }
+
+    /// 返回当前 loop 的用户级附加放行目录清单（主/集群/headless/无附加目录
+    /// 项目为空 Vec）。
+    pub fn workspace_extra_dirs(&self) -> Vec<std::path::PathBuf> {
+        self.workspace_extra_dirs.read().clone()
+    }
+
     /// 注入会话资产区根（`agents/<id>/home` 树所在 workspace）。项目 loop
     /// 装配时从主 workspace 注入——项目 loop 的 workspace_root 是项目目录
     /// （用户真实工作树），资产区树不得落进去（2026-11-16 污染修复；

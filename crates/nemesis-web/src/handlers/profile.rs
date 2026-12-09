@@ -439,11 +439,13 @@ impl ProfileHandler {
             return Err("反思 caller 不可用（无可用模型）：请检查模型配置后再试".to_string());
         };
         let cfg_path = crate::handlers::config::config_path(&home);
+        // sweep 独占形态（BUG-20261209-016）：与定时 tick 在飞闸互斥，
+        // 忙 = 诚实报忙（防同窗双采 + 双份反思 LLM 消耗 + hits 双计）。
         // sweep_once 内含 Handle::block_on——必须放 blocking 线程（async
         // 上下文直接调 = block_on 嵌套）。
         let rt = tokio::runtime::Handle::current();
         let stats = tokio::task::spawn_blocking(move || {
-            nemesis_forge::userprofile::sweep_once_opts(
+            nemesis_forge::userprofile::sweep_once_exclusive(
                 &cfg_path,
                 &ws,
                 &rt,

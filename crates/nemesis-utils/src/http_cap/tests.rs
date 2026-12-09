@@ -353,3 +353,101 @@ fn blocking_reader_stops_consuming_reader_on_over_cap() {
     // 8192 缓冲一读即超限：恰好 1 次 read 后断，不再拖尾。
     assert_eq!(r.reads, 1, "must abort after the first over-cap read");
 }
+
+// ---- read_json_capped / JsonBodyError（BUG-20261207-040：json 语法糖帽化）----
+
+#[derive(serde::Deserialize, PartialEq, Debug)]
+struct JsonProbe {
+    a: u32,
+}
+
+#[tokio::test]
+async fn test_read_json_capped_ok() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/f"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(r#"{"a": 7}"#))
+        .mount(&server)
+        .await;
+    let resp = reqwest::get(format!("{}/f", server.uri())).await.unwrap();
+    let out: JsonProbe = super::read_json_capped(resp, 1024).await.unwrap();
+    assert_eq!(out, JsonProbe { a: 7 });
+}
+
+#[tokio::test]
+async fn test_read_json_capped_exceeds_limit_variant() {
+    // 分型核心：超帽错误由类型承载，Display 复用家族 `exceeds limit` 契约子串。
+    let server = wiremock::MockServer::start().await;
+    let big = "x".repeat(10_000);
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/big"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(big))
+        .mount(&server)
+        .await;
+    let resp = reqwest::get(format!("{}/big", server.uri())).await.unwrap();
+    match super::read_json_capped::<JsonProbe>(resp, 1024).await {
+        Err(super::JsonBodyError::ExceedsLimit { cap }) => {
+            assert_eq!(cap, 1024);
+            let msg = super::JsonBodyError::ExceedsLimit { cap }.to_string();
+            assert!(msg.contains("exceeds limit"), "msg: {msg}");
+            assert!(msg.contains("aborted mid-read"), "msg: {msg}");
+        }
+        other => panic!("expected ExceedsLimit, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_read_json_capped_serde_error_message() {
+    // 体量在帽内但 JSON 反序列化失败 → Serde 态，Display 带 `invalid JSON body` 前缀。
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/bad"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("not-json"))
+        .mount(&server)
+        .await;
+    let resp = reqwest::get(format!("{}/bad", server.uri())).await.unwrap();
+    let err = super::read_json_capped::<JsonProbe>(resp, 1024)
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("invalid JSON body"), "msg: {msg}");
+}
+
+#[tokio::test]
+async fn test_read_json_capped_transport_variant_on_truncated_body() {
+    // content-length 声明 > 实际写出 + 连接关闭 → 读体中途传输失败（Transport 态）。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut req = vec![0u8; 8192];
+        let mut got = 0usize;
+        loop {
+            let n = sock.read(&mut req[got..]).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            got += n;
+            if req[..got].windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        // 声明 1MB，只写 8 字节即关闭——客户端读体失败。
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            1_048_576
+        );
+        let _ = sock.write_all(head.as_bytes()).await;
+        let _ = sock.write_all(b"{\"a\": 1}").await;
+        // drop sock → 连接关闭
+    });
+
+    let resp = reqwest::get(format!("http://{addr}/")).await.unwrap();
+    match super::read_json_capped::<JsonProbe>(resp, 1024 * 1024).await {
+        Err(super::JsonBodyError::Transport(_)) => {}
+        other => panic!("expected Transport, got {other:?}"),
+    }
+
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), server).await;
+}

@@ -52,7 +52,10 @@
 
 use crate::api_handlers::AppState;
 use crate::proxy_keys::{ProxyCaller, proxy_lane_session_key};
-use crate::proxy_usage::{ProxyUsageRecord, proxy_execution_model, record_proxy_usage};
+use crate::proxy_usage::{
+    ProxyUsageRecord, UsageTailOutcome, proxy_execution_model, receive_terminal_with_usage_tail,
+    record_proxy_usage,
+};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use nemesis_agent::r#loop::DetachedOpts;
@@ -1099,13 +1102,22 @@ async fn bare_forward_stream(
                     None,
                 )));
             }
-            if let Some(f) = &chunk.finish_reason {
+            if let Some(f) = chunk.finish_reason.clone() {
+                // 终帧先持有：宽限接收 usage 尾帧后再记账/投递
+                //（BUG-20261208-051）；停机令牌触发则回循环顶的 biased
+                // 停机臂收口。
+                let terminal = match receive_terminal_with_usage_tail(&mut rx, chunk, &shutdown_token)
+                    .await
+                {
+                    UsageTailOutcome::Terminal(c) => c,
+                    UsageTailOutcome::Shutdown => continue,
+                };
                 // 终帧：空 delta + finish_reason + usage（OpenAI wire 形态）。
                 record_proxy_usage(
                     ds_block.as_deref(),
                     ProxyUsageRecord {
                         execution_model: &execution_model_stream,
-                        usage: chunk.usage.as_ref(),
+                        usage: terminal.usage.as_ref(),
                         latency_ms: started.elapsed().as_millis() as u64,
                         is_streaming: true,
                         status_code: 200,
@@ -1117,8 +1129,8 @@ async fn bare_forward_stream(
                 yield Ok(SseEvent::default().data(bare_final_chunk_json(
                     &id,
                     &model_echo,
-                    f,
-                    chunk.usage.as_ref(),
+                    &f,
+                    terminal.usage.as_ref(),
                 )));
                 finish_sent = true;
                 break;

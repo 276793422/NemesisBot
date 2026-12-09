@@ -41,7 +41,9 @@ crate::debug_redact::impl_redacted_debug!(BlueskyConfig {
 });
 
 /// Session response.
-#[derive(Debug, Deserialize)]
+// BUG-20261207-010:access_jwt/refresh_jwt 是会话凭据,Debug 走脱敏宏
+// (SEC-002 纪律;BUG-20261207-002 通道横扫漏网位点)。
+#[derive(Deserialize)]
 pub struct BlueskySessionResponse {
     pub did: String,
     pub handle: String,
@@ -54,6 +56,12 @@ pub struct BlueskySessionResponse {
     pub refresh_jwt: Option<String>,
     pub active: Option<bool>,
 }
+
+crate::debug_redact::impl_redacted_debug!(BlueskySessionResponse {
+    plain { did, handle, active }
+    secret { access_jwt }
+    opt_secret { refresh_jwt }
+});
 
 /// Notifications response.
 #[derive(Debug, Deserialize)]
@@ -228,10 +236,10 @@ impl BlueskyChannel {
             )));
         }
 
-        let session: BlueskySessionResponse = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("bluesky session parse failed: {e}")))?;
+        let session: BlueskySessionResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| NemesisError::Channel(format!("bluesky session parse failed: {e}")))?;
 
         *self.access_token.write() = session.access_jwt.clone();
         let did = self.config.did.clone().unwrap_or(session.did.clone());
@@ -269,7 +277,7 @@ impl BlueskyChannel {
             return Err(NemesisError::Channel(format!("getRecord error: {body}")));
         }
 
-        resp.json()
+        nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
             .await
             .map_err(|e| NemesisError::Channel(format!("getRecord parse failed: {e}")))
     }
@@ -349,10 +357,10 @@ impl BlueskyChannel {
             return Err(NemesisError::Channel(format!("createRecord error: {body}")));
         }
 
-        let result: CreateRecordResponse = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("createRecord parse failed: {e}")))?;
+        let result: CreateRecordResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| NemesisError::Channel(format!("createRecord parse failed: {e}")))?;
 
         Ok(result.uri)
     }
@@ -522,7 +530,15 @@ impl Channel for BlueskyChannel {
                 if token.is_empty() || own_did.is_empty() {
                     match http.post(&session_url).json(&session_body).send().await {
                         Ok(resp) if resp.status().is_success() => {
-                            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                            // 失败/超帽落 Value::default()（Null）——空 token 臂
+                            // 诚实退避，语义与旧 unwrap_or_default 一致。
+                            let body: serde_json::Value =
+                                nemesis_utils::http_cap::read_json_capped(
+                                    resp,
+                                    crate::base::API_JSON_BODY_CAP,
+                                )
+                                .await
+                                .unwrap_or_default();
                             let tok = body["accessJwt"].as_str().unwrap_or("").to_string();
                             let did = body["did"].as_str().unwrap_or("").to_string();
                             if tok.is_empty() {
@@ -591,7 +607,12 @@ impl Channel for BlueskyChannel {
 
                 backoff = std::time::Duration::from_secs(1);
 
-                let body: serde_json::Value = match resp.json().await {
+                let body: serde_json::Value = match nemesis_utils::http_cap::read_json_capped(
+                    resp,
+                    crate::base::API_JSON_BODY_CAP,
+                )
+                .await
+                {
                     Ok(b) => b,
                     // BUG-20261129-046（BUG-20261125-031 同族）：解析失败诚实告警
                     // 而非静默 continue；poll_dur 在 loop 头节流，无洪水风险。

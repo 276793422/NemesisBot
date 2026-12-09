@@ -511,8 +511,9 @@ impl Tool for InstallSkillTool {
             // force = 先卸旧再装。经 installer.uninstall：边界校验 +
             // lockfile 记账同步移除（与 web force 的.skill-rollback 事务化
             // 同族语义；卸失败诚实报错，旧技能不动）。
-            installer
-                .uninstall(slug)
+            // BUG-20261207-001：uninstall 内部走 remove_dir_all_retry（睡眠
+            // 退避），守卫 offload 不堵 agent loop worker。
+            nemesis_utils::blocking::run_off_worker(|| installer.uninstall(slug))
                 .map_err(|e| format!("failed to remove existing skill '{}': {}", slug, e))?;
         }
 
@@ -945,12 +946,21 @@ impl Tool for SkillManageTool {
             .await?;
         }
 
+        // BUG-20261207-001：create/remove_file/delete 三臂走韧性删除（thread::sleep
+        // 退避），守卫 offload 不堵 agent loop worker；patch/edit/write_file
+        // 是裸 fs+原子写（无退避）保持直跑。
         match action {
-            "create" => self.do_create(&skill_dir, name, &v),
+            "create" => {
+                nemesis_utils::blocking::run_off_worker(|| self.do_create(&skill_dir, name, &v))
+            }
             "patch" | "edit" => self.do_patch(&skill_dir, name, &v),
             "write_file" => self.do_write_file(&skill_dir, name, &v),
-            "remove_file" => self.do_remove_file(&skill_dir, name, &v),
-            "delete" => self.do_delete(&skill_dir, name),
+            "remove_file" => nemesis_utils::blocking::run_off_worker(|| {
+                self.do_remove_file(&skill_dir, name, &v)
+            }),
+            "delete" => {
+                nemesis_utils::blocking::run_off_worker(|| self.do_delete(&skill_dir, name))
+            }
             other => Err(format!(
                 "unknown action '{}' (valid: create, patch, edit, write_file, remove_file, delete)",
                 other

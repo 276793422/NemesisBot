@@ -38,6 +38,10 @@ pub struct FsWatcher {
     watcher: Option<notify::RecommendedWatcher>,
     /// 当前已挂监听的根集合（差分基准）。
     armed: BTreeSet<PathBuf>,
+    /// reconcile 告警去重（根消失 / 重挂失败各一次性；条件解除后清除）。
+    /// 周期对账若无去重，永久缺席的根会以每周期一条的速率刷 warn
+    /// （BUG-20261117-063 同族纪律：告警洪水刷穿 SSE 日志桥）。
+    reconcile_warned: BTreeSet<PathBuf>,
     pub stats: Arc<ChannelStats>,
 }
 
@@ -68,6 +72,7 @@ impl FsWatcher {
         Ok(Self {
             watcher: Some(watcher),
             armed: BTreeSet::new(),
+            reconcile_warned: BTreeSet::new(),
             stats,
         })
     }
@@ -118,6 +123,58 @@ impl FsWatcher {
             let _ = &mut w; // drop 即停
         }
         self.armed.clear();
+        self.reconcile_warned.clear();
+    }
+
+    /// 周期监听存活对账（BUG-20261205-014）：在监根被外部删除后句柄无痕死亡
+    /// 而 armed 基准仍含该根 → rearm 永不重挂；消失根摘基准 + 一次性 warn，
+    /// 存活缺席根重挂（兼把 BUG-20261202-004 失败根重试提速到每周期）。
+    /// 诚实边界：路径存在但监听内部已死（句柄耗尽等）无 API 可探测。
+    /// 细节见 docs/BUG_FIX 同编号文档。
+    pub fn reconcile(&mut self, roots: &BTreeSet<PathBuf>) {
+        let Some(w) = self.watcher.as_mut() else {
+            return; // 已停机：诚实 no-op
+        };
+        // 臂 1：消失根摘基准（下次对账/重载差分可重挂）。
+        let vanished: Vec<PathBuf> = self.armed.iter().filter(|r| !r.exists()).cloned().collect();
+        for gone in &vanished {
+            if let Err(e) = w.unwatch(gone) {
+                tracing::debug!("[Events] reconcile unwatch {:?} note: {e}", gone);
+            }
+            self.armed.remove(gone);
+            if self.reconcile_warned.insert(gone.clone()) {
+                tracing::warn!(
+                    "[Events] watched root {} vanished（监听已死，摘出基准；目录回来后自动重挂）",
+                    gone.display()
+                );
+            }
+        }
+        // 臂 2：存活缺席根重挂（差分先收进 Vec——插入 armed 需可变借用，
+        // 不能持 difference 迭代借用）。
+        let fresh_roots: Vec<PathBuf> = roots.difference(&self.armed).cloned().collect();
+        for fresh in &fresh_roots {
+            if !fresh.exists() {
+                continue; // 目录缺席（004 失败根常态 / 刚摘除未重建）：下周期再试
+            }
+            match w.watch(fresh, RecursiveMode::Recursive) {
+                Ok(()) => {
+                    tracing::info!(
+                        "[Events] reconcile re-watch {} (recursive)",
+                        fresh.display()
+                    );
+                    self.armed.insert(fresh.clone());
+                    self.reconcile_warned.remove(fresh);
+                }
+                Err(e) => {
+                    if self.reconcile_warned.insert(fresh.clone()) {
+                        tracing::warn!(
+                            "[Events] reconcile watch {} failed: {e}（不进基准，下周期重试）",
+                            fresh.display()
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

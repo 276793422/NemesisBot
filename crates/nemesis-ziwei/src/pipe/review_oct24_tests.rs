@@ -69,3 +69,21 @@ async fn r5_timeout_poisons_link_no_stale_reply_attribution() {
     client.abort();
     let _ = client.await;
 }
+
+#[test]
+fn parse_handshake_rejects_u32_overflow_proto_and_pid() {
+    // BUG-20261209-006：proto=(1<<32)+1 不得回绕冒充 PROTO_VERSION(1)；pid 超 u32 同理归 0。
+    let overflow_proto = format!(
+        r#"{{"proto":{},"token":"tok","arch":"x64","pid":1234}}"#,
+        (1u64 << 32) + u64::from(PROTO_VERSION)
+    );
+    let hs = parse_handshake(&overflow_proto);
+    assert_eq!(hs.proto, 0, "超 u32 域 proto 不得回绕成合法 PROTO_VERSION");
+    assert_ne!(hs.proto, PROTO_VERSION);
+    assert_eq!(hs.pid, 1234);
+
+    let overflow_pid = r#"{"proto":1,"token":"tok","arch":"x64","pid":4294967296}"#;
+    let hs2 = parse_handshake(overflow_pid);
+    assert_eq!(hs2.proto, PROTO_VERSION);
+    assert_eq!(hs2.pid, 0);
+}

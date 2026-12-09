@@ -1535,7 +1535,8 @@ pub fn create_chat_log_exclusive(
 /// 失败即整体放弃（不做部分改写，防静默丢行）；重写窗口内跳过（与绕闸
 /// 追加方同一守卫）；落盘走 [`truncate_chat_log_rows`] 的原子重写出口
 /// （行数不变；被改写行的原始字节按 T6 保守方向入账一条 Truncate 记录
-/// ——原行确实被替换，审计诚实）。失败仅 warn——历史视图缺图片 chip
+/// ——原行确实被替换，审计诚实；改写后的新行按 append 语义补账
+/// （BUG-20261205-003，sha-only））。失败仅 warn——历史视图缺图片 chip
 /// 的既有宽容语义，不阻塞轮次。
 pub fn patch_last_user_row_images(session_key: &str, images: &[String]) {
     if images.is_empty() || history_rewrite_active(session_key) {
@@ -1562,7 +1563,8 @@ pub fn patch_last_user_row_images(session_key: &str, images: &[String]) {
             }
         }
     }
-    let patched = rows.iter_mut().rev().any(|row| {
+    let mut patched_row: Option<Value> = None;
+    for row in rows.iter_mut().rev() {
         let is_user = row.get("role").and_then(|r| r.as_str()) == Some("user");
         let has_images = row.get("images").is_some();
         let is_steer = row.get("steer").and_then(|s| s.as_bool()).unwrap_or(false);
@@ -1573,14 +1575,13 @@ pub fn patch_last_user_row_images(session_key: &str, images: &[String]) {
                     .map(|p| Value::String(p.clone()))
                     .collect::<Vec<_>>(),
             );
-            true
-        } else {
-            false
+            patched_row = Some(row.clone());
+            break;
         }
-    });
-    if !patched {
-        return;
     }
+    let Some(patched) = patched_row else {
+        return;
+    };
     let n = truncate_chat_log_rows(session_key, &rows);
     // 调用方同款全量校验（n != cut）：原子写失败返回 0，序列化跳行使
     // n < len——任一非全量都视为回补未生效（对齐「不做部分改写」契约）。
@@ -1589,7 +1590,18 @@ pub fn patch_last_user_row_images(session_key: &str, images: &[String]) {
             "[chat_log] user 行 images 回补未全量落盘（{n}/{} 行）: {session_key}",
             rows.len()
         );
+        return;
     }
+    // BUG-20261205-003：改写后的行按 append 语义补账——truncate 重写的
+    // 差集只记旧版被删行，新版行若无此事件，账本对会话现状的重建缺行。
+    crate::event_ledger::ledger_record(
+        session_key,
+        crate::event_ledger::LedgerOp::Append,
+        "chat_log",
+        vec![crate::event_ledger::LedgerRow::from_chat_row(
+            &patched, false,
+        )],
+    );
 }
 
 /// （devtool-upgrade 阶段 5） 把会话 jsonl **原位截断**为 `kept` 里
@@ -1669,7 +1681,8 @@ pub fn truncate_chat_log_rows(session_key: &str, kept: &[Value]) -> usize {
     // rename 生效后才记账（截断真正发生）。原行按序与 kept 序列化串
     // 前缀匹配；未匹配上的 = 被删行，全文（含解析不出 JSON 的裸行）入账。
     // 序列化两侧同走 serde_json::to_string(Value)（同 key 排序/转义），字节
-    // 可比。差集记账是保守方向：匹配错位只会多记「被删」，不会漏记。
+    // 可比。差集记账是保守方向：匹配错位只会多记「被删」，不会漏记
+    // （等长重写走下标精确比对，见 ledger_truncate_diff）。
     ledger_truncate_diff(session_key, &raw_lines, &kept_lines);
     // FTS 懒索引：整体重写后 DB 旧行 seq 与新文件行号失配，增量插入的
     // MAX(seq)+1 基线不可信——摘除登记让增量钩子让位，下次全量 reindex
@@ -1681,23 +1694,36 @@ pub fn truncate_chat_log_rows(session_key: &str, kept: &[Value]) -> usize {
 
 /// （扩展计划 D5） 把 raw_lines 相对 kept_lines 的差集（=被删行）全文
 /// 入账（truncate op）。truncate_chat_log_rows 与 clear_chat_log 共用。
+/// BUG-20261205-003：等长重写（原位改写行，如 images 回补）按下标逐一
+/// 比对只记被替换行——前缀算法会把改写位点之后的行全部误记「被删」。
 fn ledger_truncate_diff(session_key: &str, raw_lines: &[String], kept_lines: &[String]) {
-    let mut deleted_rows = Vec::new();
-    let mut ptr = 0usize;
-    for line in raw_lines {
-        if ptr < kept_lines.len() && line == &kept_lines[ptr] {
-            ptr += 1;
-            continue;
-        }
+    let deleted_row = |line: &String| {
         let role = serde_json::from_str::<Value>(line)
             .ok()
             .and_then(|v| v.get("role").and_then(|r| r.as_str()).map(String::from))
             .unwrap_or_default();
-        deleted_rows.push(crate::event_ledger::LedgerRow {
+        crate::event_ledger::LedgerRow {
             role,
             content_sha256: crate::event_ledger::sha256_hex(line.as_bytes()),
             content: Some(line.clone()),
-        });
+        }
+    };
+    let mut deleted_rows = Vec::new();
+    if raw_lines.len() == kept_lines.len() {
+        for (line, kept) in raw_lines.iter().zip(kept_lines.iter()) {
+            if line != kept {
+                deleted_rows.push(deleted_row(line));
+            }
+        }
+    } else {
+        let mut ptr = 0usize;
+        for line in raw_lines {
+            if ptr < kept_lines.len() && line == &kept_lines[ptr] {
+                ptr += 1;
+                continue;
+            }
+            deleted_rows.push(deleted_row(line));
+        }
     }
     if !deleted_rows.is_empty() {
         crate::event_ledger::ledger_record(

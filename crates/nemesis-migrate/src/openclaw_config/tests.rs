@@ -616,6 +616,26 @@ fn test_convert_config_skeleton_matches_factory_defaults() {
         config["mcp"]["enabled"], true,
         "MCP 子系统开关必须与出厂模板（true）一致，不得因缺段走 unwrap_or(false)"
     );
+    // BUG-20261209-027 扩项：logging 段。缺段时 general.file 走缺席语义
+    // （None = 不装文件层）与模板效果面分叉（迁移装机丢 Dashboard 日志
+    // 历史文件层）；llm.detail_level 同批缺席漏同步（typed 默认残留 Full，
+    // 与出厂精简档裁拍相反）。骨架显式落模板出厂值。
+    assert_eq!(
+        config["logging"]["llm"]["detail_level"], "truncated",
+        "迁移装机 LLM 日志档位必须等于出厂精简档，不得独享 Full"
+    );
+    assert_eq!(
+        config["logging"]["llm"]["enabled"], false,
+        "迁移装机 LLM 日志开关必须与出厂模板（false）一致"
+    );
+    assert_eq!(
+        config["logging"]["general"]["file"], "logs/gateway/nemesisbot.log",
+        "迁移装机 general 日志文件层必须与出厂模板同值装配，不得因缺段不装文件层"
+    );
+    assert_eq!(
+        config["logging"]["general"]["enable_console"], true,
+        "迁移装机 general 控制台层必须与出厂模板同值"
+    );
 }
 
 #[test]
@@ -856,5 +876,94 @@ fn test_convert_config_defaults_model_partial_match_only_matching_provider() {
     assert_eq!(
         zhipu_entry["model"].as_str().unwrap(),
         "zhipu/glm-4.7-flash"
+    );
+}
+
+// BUG-20261205-038：无 model_name 键的条目（CLI fallback 从 models.yaml
+// 生成的 {"model": name} 形态）旧去重双边 .get("model_name") 恒 None——
+// None==None 命中让同批条目只活第一条。修复后键=model_name 优先、model
+// 回退，无键条目各自按 model 字段去重，不同名全部入列。
+#[test]
+fn test_merge_config_model_only_entries_not_deduped() {
+    let mut existing = serde_json::json!({ "model_list": [] });
+    let incoming = serde_json::json!({
+        "model_list": [
+            {"model": "a"}, {"model": "b"}, {"model": "c"}
+        ]
+    });
+    merge_config(&mut existing, &incoming);
+    let models = existing["model_list"].as_array().unwrap();
+    assert_eq!(models.len(), 3, "三个不同名无键条目必须全部入列");
+}
+
+// BUG-20261205-040：maixcam port=18790（OpenClaw 旧默认）与 gateway 出厂
+// 18790 撞号——骨架特意落 8888，回填循环不得把旧默认盖回；其余 port
+// 尊重 incoming。
+#[test]
+fn test_convert_config_maixcam_old_default_port_replaced() {
+    let data = serde_json::from_value::<HashMap<String, Value>>(serde_json::json!({
+        "channels": {
+            "maixcam": {"enabled": true, "host": "1.2.3.4", "port": 18790}
+        }
+    }))
+    .unwrap();
+    let (config, warnings) = convert_config(&data);
+    assert_eq!(
+        config["channels"]["maixcam"]["port"].as_i64(),
+        Some(8888),
+        "旧默认 18790 必须被骨架值 8888 替换"
+    );
+    assert_eq!(
+        config["channels"]["maixcam"]["host"].as_str(),
+        Some("1.2.3.4"),
+        "非撞号字段照常回填"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("18790")),
+        "必须留警告: {:?}",
+        warnings
+    );
+
+    // 用户真显式改过的 port（非 18790）尊重 incoming。
+    let data2 = serde_json::from_value::<HashMap<String, Value>>(serde_json::json!({
+        "channels": {"maixcam": {"enabled": true, "port": 9000}}
+    }))
+    .unwrap();
+    let (config2, _) = convert_config(&data2);
+    assert_eq!(config2["channels"]["maixcam"]["port"].as_i64(), Some(9000));
+}
+
+// BUG-20261205-041：defaults.llm 形态同源对齐（025 的横向漏修位点）——
+// OpenClaw 上游 agent-create.ts 真实写 defaults.llm；providers.zhipu 在场
+// 时 model_list 条目必须与 llm 同源（bare 名），而非固定表 flash 预设。
+#[test]
+fn test_convert_config_llm_form_aligned_with_provider_entry() {
+    let data = serde_json::from_value::<HashMap<String, Value>>(serde_json::json!({
+        "agents": {"defaults": {"llm": "zhipu/glm-4.7"}},
+        "providers": {"zhipu": {"api_key": "k1"}}
+    }))
+    .unwrap();
+    let (config, _) = convert_config(&data);
+    let models = config["model_list"].as_array().unwrap();
+    assert_eq!(models.len(), 1, "zhipu provider 必须产出条目");
+    assert_eq!(
+        models[0]["model_name"].as_str(),
+        Some("glm-4.7"),
+        "条目 bare 名必须与 llm 同源（非固定表 glm-4.7-flash 预设）"
+    );
+    assert_eq!(models[0]["model"].as_str(), Some("zhipu/glm-4.7"));
+
+    // 裸名 llm（无 provider/ 前缀）同款对齐。
+    let data2 = serde_json::from_value::<HashMap<String, Value>>(serde_json::json!({
+        "agents": {"defaults": {"llm": "glm-4.7"}},
+        "providers": {"zhipu": {"api_key": "k1"}}
+    }))
+    .unwrap();
+    let (config2, _) = convert_config(&data2);
+    let models2 = config2["model_list"].as_array().unwrap();
+    assert_eq!(
+        models2[0]["model_name"].as_str(),
+        Some("glm-4.7"),
+        "裸名 llm 经 infer_provider 前缀化后同款对齐"
     );
 }

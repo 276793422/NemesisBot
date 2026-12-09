@@ -4,7 +4,7 @@
 //! Windows = `windows-sys` `GetDiskFreeSpaceExW`（workspace 已有 0.59），
 //! unix = `libc::statvfs`。
 //!
-//! 消费形态见 `loop/src/commands/gateway/services.rs`（gateway 装配点）：
+//! 消费形态见 `nemesisbot/src/commands/gateway/services.rs`（gateway 装配点）：
 //! 周期 tick → [`volume_free_bytes`] → [`evaluate`] → 升档时告警 +
 //! `/ready` 检查项。本 crate 不带事件面（health 是低层 crate，不拉 web）。
 

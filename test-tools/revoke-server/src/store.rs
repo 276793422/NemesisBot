@@ -217,7 +217,7 @@ impl RevocationStore for SqliteStore {
         let row = conn
             .query_row(
                 "SELECT dim, value, revoked_at, reason FROM crl_entries WHERE dim=? AND value=?",
-                params![dim_str(dim), value],
+                params![dim_str(dim), normalize_hex_value(dim, value.to_string())],
                 |r| {
                     Ok(CrlEntry {
                         dim: parse_dim(&r.get::<_, String>(0)?),
@@ -237,7 +237,7 @@ impl RevocationStore for SqliteStore {
             "INSERT OR REPLACE INTO crl_entries(dim, value, revoked_at, reason) VALUES(?,?,?,?)",
             params![
                 dim_str(entry.dim),
-                entry.value,
+                normalize_hex_value(entry.dim, entry.value),
                 entry.revoked_at as i64,
                 entry.reason
             ],
@@ -283,7 +283,7 @@ impl RevocationStore for SqliteStore {
         conn.execute(
             "INSERT OR REPLACE INTO trusted_keys(key_fp, status, not_after) VALUES(?,?,?)",
             params![
-                key.key_fp,
+                normalize_hex_value(RevDim::KeyFp, key.key_fp),
                 status_str(key.status),
                 key.not_after.map(|v| v as i64)
             ],
@@ -453,7 +453,16 @@ impl RevocationStore for SqliteStore {
         let conn = self.conn.lock();
         conn.execute(
             "INSERT OR REPLACE INTO signatures(sig_hash, key_fp, publisher, signed_at, content_hash, user_name, issuer_name, registered_at) VALUES(?,?,?,?,?,?,?,?)",
-            params![rec.sig_hash, rec.key_fp, rec.publisher, rec.signed_at as i64, rec.content_hash, rec.user_name, rec.issuer_name, rec.registered_at as i64],
+            params![
+                normalize_hex_value(RevDim::SigHash, rec.sig_hash.clone()),
+                normalize_hex_value(RevDim::KeyFp, rec.key_fp.clone()),
+                rec.publisher,
+                rec.signed_at as i64,
+                normalize_hex_value(RevDim::FileHash, rec.content_hash.clone()),
+                rec.user_name,
+                rec.issuer_name,
+                rec.registered_at as i64
+            ],
         )?;
         Ok(())
     }
@@ -489,6 +498,19 @@ pub fn dim_str(d: RevDim) -> &'static str {
         RevDim::SigHash => "sig_hash",
         RevDim::FileHash => "file_hash",
         RevDim::Publisher => "publisher",
+    }
+}
+
+/// hex 指纹归一：key_fp / sig_hash / file_hash 三维是 hex 串，存取统一小写。
+/// 全链路精确匹配（crl_match `==`、trusted gate `==`）对大小写敏感，而
+/// 手工录入面（admin 表单/curl）不保证小写——大写指纹入库后与生成面
+/// （hex 小写）永久静默失配：CRL 表里可见、永不命中、零反馈。publisher
+/// 是自由文本（发布者名），大小写语义保留原样。
+pub fn normalize_hex_value(dim: RevDim, value: impl Into<String>) -> String {
+    let v = value.into();
+    match dim {
+        RevDim::KeyFp | RevDim::SigHash | RevDim::FileHash => v.to_lowercase(),
+        RevDim::Publisher => v,
     }
 }
 fn parse_dim(s: &str) -> RevDim {

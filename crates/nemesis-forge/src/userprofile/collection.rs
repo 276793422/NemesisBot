@@ -720,6 +720,17 @@ const INPUT_SECRET_PATTERNS: &[&str] = &[
     "apisecret",
     "access_key=",
     "private_key=",
+    // JSON 引号键形态（`"api_key": "v"`——旧表全带 `=`，该形态整族穿透；
+    // BUG-20261209-033 横扫对齐 sanitizer 同款修复；宁过红丢行）
+    "\"api_key\":",
+    "\"apikey\":",
+    "\"token\":",
+    "\"password\":",
+    "\"passwd\":",
+    "\"pwd\":",
+    "\"secret\":",
+    "\"access_key\":",
+    "\"private_key\":",
 ];
 
 /// 终端会话命令投影（单 PTY 审计文件清洗后的命令行集）。

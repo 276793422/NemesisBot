@@ -531,8 +531,8 @@ struct AcpSession {
     driver: Box<dyn PromptDriver>,
     /// 在飞 turn 的取消令牌（cancel 通知取走并触发；轮间清空）。
     cancel: Mutex<Option<CancellationToken>>,
-    /// 同会话串行（spec：一轮未完不发下一轮）。
-    turn_lock: tokio::sync::Mutex<()>,
+    /// 同会话串行（spec：一轮未完不发下一轮）；Arc 化见 BUG-20261208-069。
+    turn_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// 会话表容量上限（BUG-20261117-072）：每个 session/new 走一次完整 K1
@@ -551,6 +551,7 @@ struct SessionStub {
 
 /// prompt 侧会话解析失败两态：真未知（-32602，原语义）vs 逐出后重装
 /// 失败（-32603，装配层错误——该会话确实存在过，错误语义必须可区分）。
+#[derive(Debug)]
 enum SessionLookupFailure {
     Unknown,
     RebuildFailed(String),
@@ -646,7 +647,7 @@ impl AcpServerCore {
                         Arc::new(AcpSession {
                             driver,
                             cancel: Mutex::new(None),
-                            turn_lock: tokio::sync::Mutex::new(()),
+                            turn_lock: Arc::new(tokio::sync::Mutex::new(())),
                         }),
                     );
                 self.send(make_result(id, json!({"sessionId": session_id})))
@@ -673,8 +674,9 @@ impl AcpServerCore {
             self.send(make_error(id, -32602, "missing sessionId")).await;
             return;
         };
-        let session = match self.get_or_rebuild_session(&sid).await {
-            Ok(s) => s,
+        // BUG-20261208-069：返回即持 turn_lock owned guard，防窗内被并发逐出成孤儿 Arc。
+        let (session, _guard) = match self.get_or_rebuild_session(&sid).await {
+            Ok(pair) => pair,
             Err(SessionLookupFailure::Unknown) => {
                 self.send(make_error(id, -32602, &format!("unknown sessionId: {sid}")))
                     .await;
@@ -703,8 +705,7 @@ impl AcpServerCore {
             }
         };
 
-        // 同会话串行；锁住后才登记本轮 cancel token（cancel 只打在飞轮）。
-        let _guard = session.turn_lock.lock().await;
+        // guard 已由 get_or_rebuild_session 持有；锁住后才登记本轮 cancel token。
         let token = CancellationToken::new();
         *session.cancel.lock().expect("cancel lock poisoned") = Some(token.clone());
 
@@ -770,6 +771,7 @@ impl AcpServerCore {
     /// - turn 在飞者不可逐（`turn_lock.try_lock()` 即取即放探针，
     ///   `agents/runtime.rs` watchdog_tick 同款避让）——逐出在飞会话 =
     ///   Arc 虽仍存活但 cancel 令牌永失联，session/cancel 表现成挂死；
+    ///   已返回给 prompt 的会话 guard 已在手（BUG-20261208-069），同样避让；
     /// - cwd 存根不删：被逐会话下次 prompt 走 [`Self::get_or_rebuild_session`]
     ///   透明重装（session_key 持久在 session_logs，历史续上）；
     /// - 全部在飞（无可逐受害者）= 软上限：warn 留痕、照常放行新会话，
@@ -799,6 +801,7 @@ impl AcpServerCore {
                         // 已逐出（存根保留）或装配窗口——跳过。
                         continue;
                     };
+                    // BUG-20261208-069：借用 try_lock 与 owned guard 互斥，已返回会话同样避让。
                     if sess.turn_lock.try_lock().is_err() {
                         continue; // turn 在飞，避让
                     }
@@ -833,16 +836,114 @@ impl AcpServerCore {
     /// 并发同 sid 双 prompt 重装：`entry()` 竞态败者丢弃自装结果复用
     /// 胜者（`agents/runtime.rs` get_or_spawn 同款形态）。重装全程不持
     /// std 锁跨 await（factory.create 内部完整装配耗时不受限）。
+    ///
+    /// 返回 `(session, owned guard)`（BUG-20261208-069）：sessions 锁内取锁，
+    /// 杜绝返回窗及等待窗内的孤儿 Arc 逐出竞态。
     async fn get_or_rebuild_session(
         &self,
         sid: &str,
-    ) -> Result<Arc<AcpSession>, SessionLookupFailure> {
-        // 命中：先取先放 sessions，再单独碰 stubs 盖章（锁序不嵌套反向）。
-        let existing = {
-            let sessions = self.sessions.lock().expect("sessions lock poisoned");
-            sessions.get(sid).cloned()
-        };
-        if let Some(s) = existing {
+    ) -> Result<(Arc<AcpSession>, tokio::sync::OwnedMutexGuard<()>), SessionLookupFailure> {
+        loop {
+            // 命中：sessions 锁内取 Arc + try_lock_owned；stubs 盖章单独碰（锁序不嵌套反向）。
+            let (existing, guard) = {
+                let sessions = self.sessions.lock().expect("sessions lock poisoned");
+                let s = sessions.get(sid).cloned();
+                let guard = s
+                    .as_ref()
+                    .and_then(|s| Arc::clone(&s.turn_lock).try_lock_owned().ok());
+                (s, guard)
+            };
+            if let Some(s) = existing {
+                let guard = match guard {
+                    Some(g) => g,
+                    None => {
+                        let g = Arc::clone(&s.turn_lock).lock_owned().await;
+                        // 等锁期间若会话已被并发逐出，释锁重试避免返回孤儿 Arc。
+                        let still_present = self
+                            .sessions
+                            .lock()
+                            .expect("sessions lock poisoned")
+                            .get(sid)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &s));
+                        if !still_present {
+                            drop(g);
+                            continue;
+                        }
+                        g
+                    }
+                };
+                if let Some(stub) = self
+                    .session_stubs
+                    .lock()
+                    .expect("session stubs lock poisoned")
+                    .get_mut(sid)
+                {
+                    stub.last_used = Instant::now();
+                }
+                return Ok((s, guard));
+            }
+            // miss：查 cwd 存根——真未知会话维持 -32602 语义。
+            let cwd = {
+                let stubs = self
+                    .session_stubs
+                    .lock()
+                    .expect("session stubs lock poisoned");
+                stubs.get(sid).map(|s| s.cwd.clone())
+            };
+            let Some(cwd) = cwd else {
+                return Err(SessionLookupFailure::Unknown);
+            };
+            // 存根命中：透明重装（不持锁跨 await）。
+            let gate = Arc::new(PermissionGate::new(
+                sid.to_string(),
+                self.outbound.clone(),
+                Arc::clone(&self.pending),
+            ));
+            let driver = self
+                .factory
+                .create(cwd, sid.to_string(), gate)
+                .await
+                .map_err(SessionLookupFailure::RebuildFailed)?;
+            let fresh = Arc::new(AcpSession {
+                driver,
+                cancel: Mutex::new(None),
+                turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+            });
+            // 入册（竞态败者复用胜者）+ 同锁取 guard + 回到有界纪律（排除自身防窄竞态自逐）。
+            let (session, guard) = {
+                let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
+                match sessions.entry(sid.to_string()) {
+                    Entry::Occupied(e) => {
+                        let s = e.get().clone();
+                        let guard = Arc::clone(&s.turn_lock).try_lock_owned().ok();
+                        (s, guard)
+                    }
+                    Entry::Vacant(e) => {
+                        e.insert(Arc::clone(&fresh));
+                        let guard = Arc::clone(&fresh.turn_lock)
+                            .try_lock_owned()
+                            .expect("fresh turn_lock must be unlocked");
+                        (fresh, Some(guard))
+                    }
+                }
+            };
+            let guard = match guard {
+                Some(g) => g,
+                None => {
+                    let g = Arc::clone(&session.turn_lock).lock_owned().await;
+                    let still_present = self
+                        .sessions
+                        .lock()
+                        .expect("sessions lock poisoned")
+                        .get(sid)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &session));
+                    if !still_present {
+                        drop(g);
+                        continue;
+                    }
+                    g
+                }
+            };
             if let Some(stub) = self
                 .session_stubs
                 .lock()
@@ -851,57 +952,9 @@ impl AcpServerCore {
             {
                 stub.last_used = Instant::now();
             }
-            return Ok(s);
+            self.evict_idle_session(Some(sid));
+            return Ok((session, guard));
         }
-        // miss：查 cwd 存根——真未知会话维持 -32602 语义。
-        let cwd = {
-            let stubs = self
-                .session_stubs
-                .lock()
-                .expect("session stubs lock poisoned");
-            stubs.get(sid).map(|s| s.cwd.clone())
-        };
-        let Some(cwd) = cwd else {
-            return Err(SessionLookupFailure::Unknown);
-        };
-        // 存根命中：透明重装（不持锁跨 await）。
-        let gate = Arc::new(PermissionGate::new(
-            sid.to_string(),
-            self.outbound.clone(),
-            Arc::clone(&self.pending),
-        ));
-        let driver = self
-            .factory
-            .create(cwd, sid.to_string(), gate)
-            .await
-            .map_err(SessionLookupFailure::RebuildFailed)?;
-        let fresh = Arc::new(AcpSession {
-            driver,
-            cancel: Mutex::new(None),
-            turn_lock: tokio::sync::Mutex::new(()),
-        });
-        // 入册（竞态败者复用胜者）+ 盖章 + 回到有界纪律（排除自身防窄
-        // 竞态自逐）。
-        let session = {
-            let mut sessions = self.sessions.lock().expect("sessions lock poisoned");
-            match sessions.entry(sid.to_string()) {
-                Entry::Occupied(e) => e.get().clone(),
-                Entry::Vacant(e) => {
-                    e.insert(Arc::clone(&fresh));
-                    fresh
-                }
-            }
-        };
-        if let Some(stub) = self
-            .session_stubs
-            .lock()
-            .expect("session stubs lock poisoned")
-            .get_mut(sid)
-        {
-            stub.last_used = Instant::now();
-        }
-        self.evict_idle_session(Some(sid));
-        Ok(session)
     }
 
     async fn dispatch(self: &Arc<Self>, msg: Value) {
@@ -1330,8 +1383,11 @@ impl PromptDriver for LoopDriver {
             let loop_ = Arc::clone(&self.agent_loop);
             let inst = Arc::clone(&self.instance);
             let cancel_for_run = cancel.clone();
+            // run 用的克隆进 spawn（loop_ 本体留给收尾的 work 桶收口，
+            // BUG-20261207-031）。
+            let loop_for_run = Arc::clone(&loop_);
             let mut handle = tokio::spawn(async move {
-                loop_
+                loop_for_run
                     .run_with_trace(
                         &inst,
                         &text,
@@ -1375,6 +1431,10 @@ impl PromptDriver for LoopDriver {
                     },
                 }
             };
+            // BUG-20261207-031 work 桶收口：prompt 直调 run_with_trace（不经
+            // finalize_turn_shared 的 finish 收口点），turn 结束取走桶防残留
+            // 到进程结束（编辑器长会话同键多轮，begin 逐轮重置不兜底）。
+            let _ = loop_.work_recorder().finish(&self.session_key);
             // 收尾排干残余工具事件（完成先行发生于 try_recv——最后的
             // tool_end 不丢，编辑器侧不留悬空 in_progress 工具卡；排干后
             // future 结束、sink drop、泵排尽退出，顺序即「update 先于响应」）。

@@ -251,7 +251,7 @@ fn w_run_fire_creates_issue_and_runs_lists_history() {
         .unwrap_or_else(|e| e.into_inner());
     let th = TempHomeEnv::new();
     let store = reopen_store(&th.home);
-    // 空库 Runs → 「从未运行」早退臂（autopilot.rs:271-273）。
+    // 空历史 Runs → 「从未运行」早退臂（规则在场）。
     let id = seed_rule(&store, "fired", "", true, AUTOPILOT_MODE_LIVE);
     run(AutopilotAction::Runs { id }, false).unwrap();
     drop(store);
@@ -271,6 +271,18 @@ fn w_run_fire_creates_issue_and_runs_lists_history() {
     drop(store);
     // Runs 非空臂。
     run(AutopilotAction::Runs { id }, false).unwrap();
+}
+
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[test]
+fn w_run_runs_nonexistent_rule_rejected() {
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _th = TempHomeEnv::new();
+    // BUG-20261205-058：不存在 id 拒绝（Err），不再谎报「从未运行」。
+    let err = run(AutopilotAction::Runs { id: 999 }, false).unwrap_err();
+    assert!(err.to_string().contains("not found"), "{err}");
 }
 
 #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)

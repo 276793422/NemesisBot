@@ -278,6 +278,9 @@ pub(crate) fn scenario_model(name: &str) -> &'static str {
         // tiangong_full_chain：三角色桩（盘点/摘要/综合按提示词判别），
         // 天工引擎直调全局默认模型（chore lane）——热切桩即可全链跑。
         "tiangong_full_chain" => "testai-tiangong-1.0",
+        // events_tool_chain：agent 会话自管 events 四 action 全链（批 B/C
+        // 活体验收，marker 分叉对话机——ADD/WATCH/CLEANUP 三流）。
+        "events_tool_chain" => "testai-events-tool-1.0",
         _ => "testai-1.1",
     }
 }

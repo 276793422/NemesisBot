@@ -499,6 +499,8 @@ struct BareSlotProvider {
     reply: Option<SlotLlmResponse>,
     error: Option<SlotError>,
     stream_chunks: Vec<Result<StreamChunk, SlotError>>,
+    /// 脚本发完后保持流不关（复刻终帧后挂死的上游）。
+    hold_stream_open: bool,
 }
 
 #[derive(Clone)]
@@ -516,6 +518,7 @@ impl BareSlotProvider {
             reply: None,
             error: None,
             stream_chunks: Vec::new(),
+            hold_stream_open: false,
         })
     }
 
@@ -543,6 +546,17 @@ fn slot_with_stream(
 ) -> Arc<BareSlotProvider> {
     let mut inner = Arc::try_unwrap(p).ok().expect("builder needs sole owner");
     inner.stream_chunks = chunks;
+    Arc::new(inner)
+}
+
+/// builder：脚本回放后保持流不关（终帧后挂死上游的夹具）。
+fn slot_with_stream_holding(
+    p: Arc<BareSlotProvider>,
+    chunks: Vec<Result<StreamChunk, SlotError>>,
+) -> Arc<BareSlotProvider> {
+    let mut inner = Arc::try_unwrap(p).ok().expect("builder needs sole owner");
+    inner.stream_chunks = chunks;
+    inner.hold_stream_open = true;
     Arc::new(inner)
 }
 
@@ -621,11 +635,15 @@ impl SlotProvider for BareSlotProvider {
         });
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         let chunks = self.stream_chunks.clone();
+        let hold_open = self.hold_stream_open;
         tokio::spawn(async move {
             for c in chunks {
                 if tx.send(c).await.is_err() {
                     break;
                 }
+            }
+            if hold_open {
+                std::future::pending::<()>().await;
             }
         });
         rx
@@ -1513,6 +1531,195 @@ async fn bare_lane_ledger_row_legacy_shape_without_caller() {
     assert!(
         proxy_logs(&ds, "proxy:bot-a:").is_empty(),
         "无 caller 请求不得出现 caller 段账行"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261208-051：usage 尾帧（OpenAI include_usage 形态——终态 finish 之后
+// choices 空的专用 chunk，finish 帧自身 usage 为 null）并入终帧 + 落账
+// ---------------------------------------------------------------------------
+
+/// include_usage 尾帧（http_provider 终态后帧闸的转发形态：空 delta、无
+/// finish_reason、仅 usage）。
+fn usage_tail_chunk(prompt: i64, completion: i64) -> Result<StreamChunk, SlotError> {
+    Ok(StreamChunk {
+        usage: Some(UsageInfo {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn bare_stream_usage_tail_frame_merges_into_final_chunk_and_ledger() {
+    let (_dir, ds) = open_store();
+    let provider = slot_with_stream(
+        BareSlotProvider::new(),
+        vec![
+            Ok(StreamChunk {
+                delta: "HE".to_string(),
+                ..Default::default()
+            }),
+            // finish 帧 usage 为 null（OpenAI 语义）。
+            Ok(StreamChunk {
+                finish_reason: Some("stop".to_string()),
+                ..Default::default()
+            }),
+            usage_tail_chunk(11, 7),
+        ],
+    );
+    let (state, _) = with_streaming(ledger_state(ds.clone()), provider);
+
+    let (status, _, text) =
+        resp_text(api_chat_completions(&state, &body(&bare_request(true))).await).await;
+    assert_eq!(status, 200);
+    let finals: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("\"finish_reason\":\"stop\""))
+        .collect();
+    assert_eq!(finals.len(), 1, "恰一个终帧: {text}");
+    let v: serde_json::Value = serde_json::from_str(
+        finals[0]
+            .trim()
+            .strip_prefix("data: ")
+            .expect("SSE data 行"),
+    )
+    .unwrap();
+    assert_eq!(v["choices"][0]["finish_reason"], "stop");
+    assert_eq!(
+        v["usage"]["prompt_tokens"], 11,
+        "终帧必须携带尾帧 usage: {text}"
+    );
+    assert_eq!(v["usage"]["completion_tokens"], 7);
+    assert_eq!(v["usage"]["total_tokens"], 18);
+    assert!(text.contains("data: [DONE]"), "{text}");
+
+    let rows = proxy_logs(&ds, "proxy:openai-api:");
+    assert_eq!(rows.len(), 1, "恰一笔账");
+    assert_eq!(rows[0].status_code, 200);
+    assert_eq!(rows[0].input_tokens, 11, "尾帧 usage 必须落账");
+    assert_eq!(rows[0].output_tokens, 7);
+}
+
+#[tokio::test]
+async fn bare_stream_usage_tail_after_noise_frame_still_merges() {
+    // 终帧与尾帧之间夹一个无 usage 的帧：不得当作「没有尾帧」提前收口。
+    let (_dir, ds) = open_store();
+    let provider = slot_with_stream(
+        BareSlotProvider::new(),
+        vec![
+            Ok(StreamChunk {
+                finish_reason: Some("stop".to_string()),
+                ..Default::default()
+            }),
+            Ok(StreamChunk::default()),
+            usage_tail_chunk(11, 7),
+        ],
+    );
+    let (state, _) = with_streaming(ledger_state(ds.clone()), provider);
+
+    let (status, _, text) =
+        resp_text(api_chat_completions(&state, &body(&bare_request(true))).await).await;
+    assert_eq!(status, 200);
+    assert!(
+        text.contains("\"total_tokens\":18"),
+        "终帧必须携带尾帧 usage: {text}"
+    );
+    assert_eq!(
+        text.matches("\"finish_reason\":\"stop\"").count(),
+        1,
+        "恰一个终帧: {text}"
+    );
+    assert!(text.contains("data: [DONE]"), "{text}");
+    let rows = proxy_logs(&ds, "proxy:openai-api:");
+    assert_eq!(rows.len(), 1, "恰一笔账");
+    assert_eq!(rows[0].input_tokens, 11);
+    assert_eq!(rows[0].output_tokens, 7);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bare_stream_hanging_upstream_after_finish_is_bounded_by_grace() {
+    // 终帧后上游挂死（不发尾帧也不关流）：流必须在一个宽限窗内收口；
+    // 上游没给 usage → 记 0 不造数。
+    let (_dir, ds) = open_store();
+    let provider = slot_with_stream_holding(
+        BareSlotProvider::new(),
+        vec![Ok(StreamChunk {
+            finish_reason: Some("stop".to_string()),
+            ..Default::default()
+        })],
+    );
+    let (state, _) = with_streaming(ledger_state(ds.clone()), provider);
+
+    let started = tokio::time::Instant::now();
+    let (status, _, text) = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        resp_text(api_chat_completions(&state, &body(&bare_request(true))).await),
+    )
+    .await
+    .expect("挂死上游必须在宽限窗内收口");
+    assert_eq!(status, 200);
+    assert!(text.contains("\"finish_reason\":\"stop\""), "{text}");
+    assert!(text.contains("data: [DONE]"), "{text}");
+    let elapsed = started.elapsed();
+    let grace = crate::proxy_usage::USAGE_TAIL_GRACE;
+    assert!(elapsed >= grace, "宽限窗内照等尾帧：{elapsed:?}");
+    assert!(
+        elapsed < grace + std::time::Duration::from_secs(1),
+        "不得超宽限窗：{elapsed:?}"
+    );
+
+    let rows = proxy_logs(&ds, "proxy:openai-api:");
+    assert_eq!(rows.len(), 1, "恰一笔账");
+    assert_eq!(rows[0].status_code, 200);
+    assert_eq!(
+        (rows[0].input_tokens, rows[0].output_tokens),
+        (0, 0),
+        "上游没给 usage 不造数"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bare_stream_shutdown_during_usage_tail_wait_takes_shutdown_arm() {
+    // 宽限窗内停机：走既有停机臂（带内注记 + 合成 stop + [DONE]）——上游
+    // 终帧不再投递，不落账。
+    let (_dir, ds) = open_store();
+    let provider = slot_with_stream_holding(
+        BareSlotProvider::new(),
+        vec![Ok(StreamChunk {
+            finish_reason: Some("stop".to_string()),
+            ..Default::default()
+        })],
+    );
+    let (state, _) = with_streaming(ledger_state(ds.clone()), provider);
+    let token = state.event_hub.shutdown_token();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        token.cancel();
+    });
+
+    let started = tokio::time::Instant::now();
+    let (status, _, text) = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        resp_text(api_chat_completions(&state, &body(&bare_request(true))).await),
+    )
+    .await
+    .expect("停机必须即时收口");
+    assert_eq!(status, 200);
+    assert!(text.contains("[nemesis server shutting down]"), "{text}");
+    assert!(text.contains("\"finish_reason\":\"stop\""), "{text}");
+    assert!(text.contains("data: [DONE]"), "{text}");
+    assert!(
+        started.elapsed() < crate::proxy_usage::USAGE_TAIL_GRACE,
+        "停机即收口，不等宽限窗：{:?}",
+        started.elapsed()
+    );
+    assert!(
+        proxy_logs(&ds, "proxy:openai-api:").is_empty(),
+        "停机不落账"
     );
 }
 

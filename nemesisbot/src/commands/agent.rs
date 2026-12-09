@@ -460,37 +460,43 @@ pub async fn run(
                     );
                 }
                 let cfg_path = common::config_path(&home);
-                if cfg_path.exists() {
-                    let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
-                    let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
-                    // BUG-20261201-112 同族：缺 agents/defaults 键补建 +
-                    // 非对象诚实拒绝（旧形态无 ensure，缺键 = 静默跳过 →
-                    // 原样写回 → 照印「Concurrent mode set to: ...」假成功，
-                    // 运行时缺段回落 steer——用户显式设 reject/queue 静默
-                    // 不生效）。
-                    let defaults = ensure_agents_defaults(&mut cfg).map_err(anyhow::Error::msg)?;
-                    defaults.insert(
-                        "concurrent_request_mode".to_string(),
-                        serde_json::Value::String(mode.clone()),
+                if !cfg_path.exists() {
+                    // BUG-20261205-062 同族第二处：无 config 时旧形态
+                    // exists 守卫跳写后照印 "Concurrent mode set to"（假
+                    // 成功）——对齐 LLM 臂同款 bail。
+                    anyhow::bail!(
+                        "Configuration not found. Run 'nemesisbot onboard default' first."
                     );
-                    // Inbox capacity applies to queue AND steer (both use
-                    // the per-session inbox; reject bounces, no inbox).
-                    if mode == "queue" || mode == "steer" {
-                        defaults.insert(
-                            "queue_size".to_string(),
-                            serde_json::json!(queue_size.unwrap_or(8)),
-                        );
-                    }
-                    // 统一原子写入（主 config.json）。
-                    nemesis_utils::write_file_atomic(
-                        &cfg_path.to_string_lossy(),
-                        serde_json::to_string_pretty(&cfg)
-                            .unwrap_or_default()
-                            .as_bytes(),
-                        0o600,
-                    )
-                    .map_err(anyhow::Error::msg)?;
                 }
+                let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
+                let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
+                // BUG-20261201-112 同族：缺 agents/defaults 键补建 +
+                // 非对象诚实拒绝（旧形态无 ensure，缺键 = 静默跳过 →
+                // 原样写回 → 照印「Concurrent mode set to: ...」假成功，
+                // 运行时缺段回落 steer——用户显式设 reject/queue 静默
+                // 不生效）。
+                let defaults = ensure_agents_defaults(&mut cfg).map_err(anyhow::Error::msg)?;
+                defaults.insert(
+                    "concurrent_request_mode".to_string(),
+                    serde_json::Value::String(mode.clone()),
+                );
+                // Inbox capacity applies to queue AND steer (both use
+                // the per-session inbox; reject bounces, no inbox).
+                if mode == "queue" || mode == "steer" {
+                    defaults.insert(
+                        "queue_size".to_string(),
+                        serde_json::json!(queue_size.unwrap_or(8)),
+                    );
+                }
+                // 统一原子写入（主 config.json）。
+                nemesis_utils::write_file_atomic(
+                    &cfg_path.to_string_lossy(),
+                    serde_json::to_string_pretty(&cfg)
+                        .unwrap_or_default()
+                        .as_bytes(),
+                    0o600,
+                )
+                .map_err(anyhow::Error::msg)?;
                 if mode == "queue" || mode == "steer" {
                     println!(
                         "Concurrent mode set to: {} (queue size: {})",

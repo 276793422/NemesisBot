@@ -553,6 +553,11 @@ async fn projects_add_remove_dir_route_through_bridge_with_honest_notes() {
         "note must state the not-hot-applied semantics: {}",
         out["note"]
     );
+    assert!(
+        out["note"].as_str().unwrap().contains("模型可见目录清单"),
+        "add_dir note must cover both fence and model dir listing: {}",
+        out["note"]
+    );
     {
         let state = mock.inner.lock();
         assert_eq!(
@@ -579,6 +584,12 @@ async fn projects_add_remove_dir_route_through_bridge_with_honest_notes() {
     assert!(
         out["note"].as_str().unwrap().contains("未删除"),
         "note must state the no-delete semantics: {}",
+        out["note"]
+    );
+    assert!(
+        out["note"].as_str().unwrap().contains("不热生效")
+            && out["note"].as_str().unwrap().contains("模型可见目录清单"),
+        "remove_dir note must explicitly state restart requirement for fence & listing: {}",
         out["note"]
     );
     {

@@ -312,8 +312,7 @@ fn test_self_ref_nonexistent_and_empty_and_other_not_flagged() {
 // 并发测试会竞态——静态锁串行。
 #[test]
 fn test_self_ref_bare_name_resolved_via_path_is_detected() {
-    static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _serial = PATH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _serial = PATH_MUTATION_LOCK.lock().unwrap_or_else(|p| p.into_inner());
 
     let exe = std::env::current_exe().unwrap();
     let exe_dir = exe.parent().expect("exe 有父目录").to_path_buf();
@@ -352,6 +351,84 @@ fn test_self_ref_bare_name_resolved_via_path_is_detected() {
         "无扩展名 bare-name（PATHEXT 补全形态）必须判自引用（BUG-20261202-049）"
     );
 }
+
+// BUG-20261208-050 回归锁：部署目录不在 PATH 的裸名形态（双击/解压部署
+// 常态）。CreateProcess bare-name 搜索首项是父进程应用目录、PATH 是末项；
+// which 只查 PATH → 049 修复对该形态无牙（spawn 经应用目录命中本程序，
+// fork bomb 复活；实证 log/r4226_probe_createprocess3.log：唯一命名副本
+// 三前提全 false 下 bare-name spawn Ok）。复刻部署形态：从 PATH 剔除
+// exe 目录后裸 stem / 裸全名调用，五项镜像解析必须经①应用目录臂命中。
+#[cfg(windows)]
+#[test]
+fn test_self_ref_bare_name_app_dir_detected_bug20261208_050() {
+    let _serial = PATH_MUTATION_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let exe = std::env::current_exe().unwrap();
+    let exe_dir = exe.parent().expect("exe 有父目录").to_path_buf();
+    let stem = exe
+        .file_stem()
+        .expect("exe 有 stem")
+        .to_string_lossy()
+        .into_owned();
+    let full = exe
+        .file_name()
+        .expect("exe 有文件名")
+        .to_string_lossy()
+        .into_owned();
+
+    // 从 PATH 剔除 exe 目录（canonicalize 归一比对，容 \\?\ 前缀/大小写差异）
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let exe_dir_canon = std::fs::canonicalize(&exe_dir).ok();
+    let stripped = std::env::split_paths(&orig_path)
+        .filter(|seg| {
+            if *seg == exe_dir {
+                return false;
+            }
+            let seg_canon = std::fs::canonicalize(seg).ok();
+            seg_canon.is_some() && seg_canon == exe_dir_canon
+        })
+        .collect::<Vec<_>>();
+    let stripped = std::env::join_paths(stripped).unwrap_or_else(|_| orig_path.clone().into());
+    unsafe {
+        std::env::set_var("PATH", &stripped);
+    }
+    // 前提断言：剔除后 which 对两个形态都 miss（= 旧 which-only 实现必然
+    // 返回 false → 本测试在修复前必红；前提不成立说明环境异常）
+    assert!(
+        which::which(&stem).is_err(),
+        "剔除 deps 后 PATH 不应解析到测试进程 stem（环境异常）"
+    );
+    assert!(
+        which::which(&full).is_err(),
+        "剔除 deps 后 PATH 不应解析到测试进程全名（环境异常）"
+    );
+    let detected_stem = McpManager::is_self_referential_command(&stem);
+    let detected_full = McpManager::is_self_referential_command(&full);
+    unsafe {
+        std::env::set_var("PATH", &orig_path);
+    }
+
+    assert!(
+        detected_stem,
+        "部署目录不在 PATH 时裸 stem 必须经应用目录臂判自引用（BUG-20261208-050）"
+    );
+    assert!(
+        detected_full,
+        "部署目录不在 PATH 时裸全名必须经应用目录臂判自引用（BUG-20261208-050）"
+    );
+}
+
+// R4226 实证记录（BUG-20261208-050 立案依据，探针测试已退役）：
+// 唯一命名 exe 副本放父进程应用目录（deps），PATH/cwd/System32 三前提全
+// false 下 bare-name spawn Ok exit 0 = CreateProcess 应用目录臂存在而
+// which 同名 miss（log/r4226_probe_createprocess3.log）。is_self_referential
+// 的 bare-name 解析因此改为镜像 CreateProcess 五项顺序（①应用目录②cwd
+// ③System32④Windows⑤PATH），正式回归锁见
+// test_self_ref_bare_name_app_dir_detected_bug20261208_050。
+
+// PATH 进程级全局态的串行闸：049/050 两个改 PATH 的测试共用同一把
+// （函数内 static 各自成锁不互斥，必须模块级共享；unix 侧 049 也改 PATH）。
+static PATH_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn test_discover_tools_rejects_self_referential_server() {

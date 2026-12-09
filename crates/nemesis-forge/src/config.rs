@@ -84,6 +84,10 @@ pub struct ForgeConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectionConfig {
     /// Fields to sanitize when collecting experiences.
+    ///
+    /// BUG-20261209-033 注记：当前无消费点——记录面脱敏走
+    /// `Collector::persist_and_store` 的 Sanitizer 正则清洗（值级形态
+    /// 匹配，不依赖字段名）；本键保留待用。
     #[serde(default = "default_sanitize_fields")]
     pub sanitize_fields: Vec<String>,
 

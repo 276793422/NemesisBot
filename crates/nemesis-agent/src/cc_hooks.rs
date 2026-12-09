@@ -649,7 +649,12 @@ pub fn add_session_hook(
             }
         }
     }
-    let id = format!("h{}", max + 1);
+    // BUG-20261205-055：手放 h<usize::MAX> 使 max+1 debug panic / release
+    // 回绕 h0（组内 id 撞车，按 id 删钩子误删），checked_add 诚实 Err。
+    let id = max
+        .checked_add(1)
+        .map(|n| format!("h{n}"))
+        .ok_or_else(|| "hook id 空间已耗尽（usize::MAX 已在用），无法分配新 id".to_string())?;
     let matcher_trim = matcher.trim();
     let group = CcHookGroup {
         matcher: if matcher_trim.is_empty() {

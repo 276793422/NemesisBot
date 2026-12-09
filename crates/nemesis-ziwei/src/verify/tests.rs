@@ -150,3 +150,150 @@ fn write_once_report_dedups_same_hash() {
 // 注：stale/degraded 全链（锚投票 → 状态机 → 通知/事件 → 一次性去重）依赖
 // 真实 PE 镜像做锚重扫——实弹覆盖在 tests/ziwei_m5_live.rs（dummy-draw 真
 // 夹具），此处不留假 PE。
+
+#[test]
+fn decode_utf16_in_buf_uses_wchar_count_and_checks_bounds() {
+    // BUG-20261209-001：奇数偏移 + 完整 WCHAR 计数解码，且越界/空指针返回 None。
+    let text = "Microsoft® Windows® Operating System";
+    let wchars: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0xAAu8]; // 故意 1 字节偏移测非对齐安全读取
+    for u in &wchars {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    let ptr = unsafe { buf.as_ptr().add(1) as *const std::ffi::c_void };
+    let decoded = super::decode_utf16_in_buf(&buf, ptr, wchars.len()).expect("应完整解码");
+    assert_eq!(decoded, text);
+
+    // 越界 wchar_len 与空指针/外部指针必须安全拒绝
+    assert!(super::decode_utf16_in_buf(&buf, ptr, wchars.len() + 1).is_none());
+    assert!(super::decode_utf16_in_buf(&buf, std::ptr::null(), 1).is_none());
+    let outside = 0u16;
+    assert!(
+        super::decode_utf16_in_buf(&buf, &outside as *const u16 as *const std::ffi::c_void, 1)
+            .is_none()
+    );
+}
+
+#[test]
+fn fn_evaluable_anchors_all_hit_rejects_empty_bb_hash_only_and_partial() {
+    // BUG-20261209-005：空锚、仅 bb_hash 锚、部分命中锚均不得误判为全命中。
+    use nemesis_ziwei_rev::recover::AnchorRescan;
+
+    let mk = |index: usize, function: &str, hit: bool, note: &str| AnchorRescan {
+        index,
+        function: function.to_string(),
+        kind: "byte_pattern".to_string(),
+        hit,
+        found_rva: hit.then_some(0x1000),
+        hit_count: usize::from(hit),
+        note: note.to_string(),
+    };
+
+    assert!(!super::fn_evaluable_anchors_all_hit(&[], "fn_empty"));
+
+    let rows = vec![
+        mk(0, "fn_bb_only", false, "bb_hash(v1 未重扫)"),
+        mk(1, "fn_partial", true, "ok"),
+        mk(2, "fn_partial", false, "miss"),
+        mk(3, "fn_ok", true, "ok"),
+        mk(4, "fn_ok", true, "ok"),
+    ];
+    assert!(!super::fn_evaluable_anchors_all_hit(&rows, "fn_bb_only"));
+    assert!(!super::fn_evaluable_anchors_all_hit(&rows, "fn_partial"));
+    assert!(super::fn_evaluable_anchors_all_hit(&rows, "fn_ok"));
+    assert_eq!(
+        super::hit_functions_from_rescan(&rows),
+        vec!["fn_ok".to_string()],
+        "hit_functions 只应返回全部可评估锚命中的函数"
+    );
+}
+
+#[test]
+fn normalize_hex_pattern_strips_all_whitespace_and_uppercases() {
+    // BUG-20261209-005：与 parse_pattern 一致去全部空白并大小写归一。
+    assert_eq!(
+        super::normalize_hex_pattern("90\t90\n48\r\n8b a0"),
+        "9090488BA0"
+    );
+}
+
+fn minimal_valid_x64_pe() -> Vec<u8> {
+    let mut f = vec![0u8; 0x600];
+    f[0..2].copy_from_slice(b"MZ");
+    f[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    f[0x80..0x84].copy_from_slice(b"PE\0\0");
+    f[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    f[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+    f[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+    f[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes());
+    let opt = 0x98usize;
+    f[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+    f[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+    f[opt + 24..opt + 32].copy_from_slice(&0x1400_0000u64.to_le_bytes());
+    f[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+    f[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+    f[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+    f[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes());
+    f[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+    let sec = opt + 240;
+    f[sec..sec + 5].copy_from_slice(b".text");
+    f[sec + 8..sec + 12].copy_from_slice(&0x100u32.to_le_bytes());
+    f[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    f[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes());
+    f[sec + 20..sec + 24].copy_from_slice(&0x400u32.to_le_bytes());
+    f[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+    f[0x400] = 0xC3;
+    f
+}
+
+#[test]
+fn recover_confirm_refuses_empty_functions_and_zero_anchor_functions() {
+    // BUG-20261209-005：无函数或函数无任何可评估锚时，recover_confirm 不得将 Stale 误升 Active。
+    let ws = tempdir("recover-empty");
+    let store = ProfileStore::new(&ws);
+    let exe = ws.join("minimal.exe");
+    std::fs::write(&exe, minimal_valid_x64_pe()).expect("write minimal pe");
+
+    // 1) functions 为空
+    let empty_anchors = nemesis_ziwei_profile::anchors::AnchorSet {
+        profile_id: "zw-pro-vt0002".to_string(),
+        anchors: Vec::new(),
+    };
+    let mut p_empty = minimal_profile(Some("0".repeat(64)));
+    p_empty.profile_id = "zw-pro-vt0002".to_string();
+    p_empty.status = ProfileStatus::Stale;
+    p_empty.functions.clear();
+    store.save(&p_empty, Some(&empty_anchors)).unwrap();
+    let out = super::recover_confirm(&store, &ws, &p_empty.profile_id, &exe, &[]).unwrap();
+    assert_eq!(out["all_recovered"], false);
+    assert_eq!(
+        store.load(&p_empty.profile_id).unwrap().status,
+        ProfileStatus::Stale
+    );
+
+    // 2) 有函数但 anchors.json 为空
+    let empty_anchors2 = nemesis_ziwei_profile::anchors::AnchorSet {
+        profile_id: "zw-pro-vt0003".to_string(),
+        anchors: Vec::new(),
+    };
+    let mut p_no_anchor = minimal_profile(Some("0".repeat(64)));
+    p_no_anchor.profile_id = "zw-pro-vt0003".to_string();
+    p_no_anchor.status = ProfileStatus::Stale;
+    store.save(&p_no_anchor, Some(&empty_anchors2)).unwrap();
+    let out = super::recover_confirm(
+        &store,
+        &ws,
+        &p_no_anchor.profile_id,
+        &exe,
+        &["推送".to_string()],
+    )
+    .unwrap();
+    assert_eq!(out["all_recovered"], false);
+    assert_eq!(out["per_function"][0]["anchors_hit"], false);
+    assert_eq!(
+        store.load(&p_no_anchor.profile_id).unwrap().status,
+        ProfileStatus::Stale
+    );
+
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&ws);
+}

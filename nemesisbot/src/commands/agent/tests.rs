@@ -1220,32 +1220,6 @@ async fn test_s11b_run_set_concurrent_mode_steer() {
     assert_eq!(cfg["agents"]["defaults"]["queue_size"], 8);
 }
 
-#[tokio::test]
-async fn test_s11b_run_set_concurrent_mode_no_config_ok() {
-    let _guard = crate::GLOBAL_STATE_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let th = s11b_agent_home_env();
-    // 无 config.json → 跳过写盘，仍 Ok
-    run(
-        Some(AgentSetCommand::Set {
-            action: AgentSetAction::ConcurrentMode {
-                mode: "reject".to_string(),
-                queue_size: None,
-            },
-        }),
-        None,
-        "s11b".to_string(),
-        false,
-        false,
-        false,
-        false,
-    )
-    .await
-    .unwrap();
-    assert!(!th.home.join("config.json").exists());
-}
-
 // ===========================================================================
 // wave_b（coverage 补测）：build_agent_loop 的 skills / registry /
 // RequestLogger 分支 + run() CLI 开关臂 + 本地回环 mock LLM 全流程。
@@ -2135,4 +2109,40 @@ fn r11_ensure_agents_defaults_rejects_non_object_shapes() {
     let mut cfg = serde_json::json!({"agents": {"defaults": [1]}});
     let err = ensure_agents_defaults(&mut cfg).unwrap_err();
     assert!(err.contains("defaults 段不是 JSON 对象"), "got: {err}");
+}
+
+// -------------------------------------------------------------------------
+// BUG-20261205-062 同族第二处：set concurrent-mode 无 config 假成功
+// -------------------------------------------------------------------------
+
+// 旧形态：exists 守卫跳写 + 守卫外照印 "Concurrent mode set to"（假成功，
+// config 从未落盘）。修复后无 config 必须 loud Err（对齐 LLM 臂 bail 形态）。
+#[tokio::test]
+async fn test_set_concurrent_mode_without_config_errors() {
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    unsafe { std::env::set_var("NEMESISBOT_HOME", tmp.path()) };
+    let home = tmp.path().join(".nemesisbot");
+    let r = run(
+        Some(AgentSetCommand::Set {
+            action: AgentSetAction::ConcurrentMode {
+                mode: "queue".to_string(),
+                queue_size: Some(4),
+            },
+        }),
+        None,
+        "default".to_string(),
+        false,
+        false,
+        false,
+        false,
+    )
+    .await;
+    assert!(
+        r.is_err(),
+        "set concurrent-mode without config must fail loudly (062)"
+    );
+    assert!(!crate::common::config_path(&home).exists());
 }

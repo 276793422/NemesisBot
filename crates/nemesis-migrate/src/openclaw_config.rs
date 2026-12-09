@@ -101,7 +101,15 @@ pub fn convert_config(data: &HashMap<String, Value>) -> (Value, Vec<String>) {
         // 出厂姿态镜像：security=false（default_config() 与模板一致）/
         // mcp=true（模板显式值）——显式落键而非依赖缺席语义（见上注释）。
         "security": {"enabled": false},
-        "mcp": {"enabled": true}
+        "mcp": {"enabled": true},
+        // logging 段显式落键 = 模板出厂值（BUG-20261209-027）：缺段时
+        // general.file 走缺席语义（None = 不装文件层）与模板效果面分叉，
+        // 迁移装机丢 Dashboard 日志历史文件层；llm.detail_level 同批缺席
+        // 漏同步（typed 默认残留 Full，与出厂精简档裁拍相反）。
+        "logging": {
+            "llm": {"enabled": false, "log_dir": "logs/request_logs", "detail_level": "truncated", "save_raw": false},
+            "general": {"enabled": true, "enable_console": true, "level": "INFO", "file": "logs/gateway/nemesisbot.log"}
+        }
     });
 
     // Process agents.defaults
@@ -142,12 +150,34 @@ pub fn convert_config(data: &HashMap<String, Value>) -> (Value, Vec<String>) {
     // 引用在 model_name 精确 / model 精确 / CI / bare-suffix 四层查表全不
     // 命中 → 首启静默换模型或落无 key inference fallback。provider 匹配时
     // 条目与 llm 同源取值；缺省 / provider 不匹配维持固定表预设。
+    // BUG-20261205-041（025 的横向漏修位点）：defaults.llm 形态同源对齐
+    // ——OpenClaw 上游 agent-create.ts 真实写的是 defaults.llm，只有
+    // defaults.model 的旧配置走 025 原臂。llm 带 provider/ 前缀时拆
+    // (provider, bare)；裸名时按名推断 provider。判定与取值同源。
     let defaults_model = data
         .get("agents")
         .and_then(|v| v.get("defaults"))
         .and_then(|v| v.get("model"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let defaults_llm = data
+        .get("agents")
+        .and_then(|v| v.get("defaults"))
+        .and_then(|v| v.get("llm"))
+        .and_then(|v| v.as_str());
+    let (effective_provider, effective_bare): (String, String) = if !defaults_model.is_empty() {
+        (
+            infer_provider_from_model(defaults_model).to_string(),
+            defaults_model.to_string(),
+        )
+    } else if let Some(llm) = defaults_llm {
+        match llm.split_once('/') {
+            Some((p, b)) => (p.to_string(), b.to_string()),
+            None => (infer_provider_from_model(llm).to_string(), llm.to_string()),
+        }
+    } else {
+        (String::new(), String::new())
+    };
 
     // Process providers
     if let Some(providers) = data.get("providers").and_then(|v| v.as_object()) {
@@ -179,16 +209,15 @@ pub fn convert_config(data: &HashMap<String, Value>) -> (Value, Vec<String>) {
                 "gemini" => ("gemini/gemini-2.0-flash-exp", "gemini-2.0-flash"),
                 _ => continue,
             };
-            let (model_identifier, model_name) = if !defaults_model.is_empty()
-                && infer_provider_from_model(defaults_model) == name.as_str()
-            {
-                (
-                    format!("{}/{}", name, defaults_model),
-                    defaults_model.to_string(),
-                )
-            } else {
-                (model_identifier.to_string(), model_name.to_string())
-            };
+            let (model_identifier, model_name) =
+                if !effective_bare.is_empty() && effective_provider == name.as_str() {
+                    (
+                        format!("{}/{}", name, effective_bare),
+                        effective_bare.clone(),
+                    )
+                } else {
+                    (model_identifier.to_string(), model_name.to_string())
+                };
 
             if !api_key.is_empty() || !api_base.is_empty() {
                 let mc = serde_json::json!({
@@ -237,6 +266,23 @@ pub fn convert_config(data: &HashMap<String, Value>) -> (Value, Vec<String>) {
                         // Copy known fields
                         for (key, value) in c_map {
                             if key != "enabled" {
+                                // maixcam port=18790 是 OpenClaw 旧默认撞号值
+                                // （BUG-20261107-015：与 gateway 出厂 18790 冲突，
+                                // 骨架特意落 8888）——原样回填会让骨架修复失效，
+                                // 迁移产物首启 gateway bind 失败。旧默认非用户
+                                // 显式意图，回填时替换为骨架值并警告；其余值
+                                // （用户真显式改过）尊重。
+                                if name == "maixcam"
+                                    && key == "port"
+                                    && value.as_i64() == Some(18790)
+                                {
+                                    warnings.push(
+                                        "maixcam port 18790 conflicts with gateway default, \
+                                         using 8888"
+                                            .to_string(),
+                                    );
+                                    continue;
+                                }
                                 channel[key.clone()] = value.clone();
                             }
                         }
@@ -293,6 +339,14 @@ pub fn convert_config(data: &HashMap<String, Value>) -> (Value, Vec<String>) {
     (config, warnings)
 }
 
+/// merge_config 的 model_list 去重键（BUG-20261205-038）：
+/// model_name 优先、model 字段回退（CLI fallback 条目只有 model）。
+fn model_dedup_key(m: &Value) -> Option<&str> {
+    m.get("model_name")
+        .and_then(|v| v.as_str())
+        .or_else(|| m.get("model").and_then(|v| v.as_str()))
+}
+
 /// Merge an incoming NemesisBot config into an existing one.
 /// Models are added only if not present. Channels: enabled existing wins,
 /// disabled/missing existing is filled from incoming (three-branch contract
@@ -307,11 +361,17 @@ pub fn merge_config(existing: &mut Value, incoming: &Value) {
             .and_then(|v| v.as_array_mut()),
         incoming.get("model_list").and_then(|v| v.as_array()),
     ) {
+        // 去重键双字段同源（BUG-20261205-038）：CLI fallback 从 models.yaml
+        // 生成的条目只有 "model" 字段（无 model_name），旧实现双边
+        // .get("model_name") 恒 None——None==None 命中让同批无键条目只活
+        // 第一条，其余静默丢失。键 = model_name 优先、model 回退；两侧键都
+        // 拿不到（畸形条目）不去重直接追加——宁多勿丢。
         for model in incoming_models {
-            let model_name = model.get("model_name").and_then(|v| v.as_str());
-            let exists = existing_models
-                .iter()
-                .any(|m| m.get("model_name").and_then(|v| v.as_str()) == model_name);
+            let model_name = model_dedup_key(model);
+            let exists = model_name.is_some()
+                && existing_models
+                    .iter()
+                    .any(|m| model_dedup_key(m) == model_name);
             if !exists {
                 existing_models.push(model.clone());
             }

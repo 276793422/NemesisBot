@@ -471,3 +471,40 @@ fn grace_reinsert_ghost_is_reaped_when_waiter_gives_up() {
         );
     });
 }
+
+// ---------------------------------------------------------------------------
+// RMW 串行锁（BUG-20261209-022）：persist_credential 共用
+// nemesis_security::vault::VAULT_IO_LOCK 单一真相源
+// ---------------------------------------------------------------------------
+
+/// 锁可见性（确定性锚）：持共享锁期间 persist_credential 必须阻塞——盘上
+/// 不得出现新条目；放锁后完成且条目在盘。守卫缺失（回归形态）= 写立即
+/// 推进、持锁窗口内条目提前在盘 → 首断言红。
+#[test]
+fn persist_credential_blocks_while_shared_vault_io_lock_held() {
+    with_passphrase(|| {
+        let dir = tempfile::tempdir().unwrap();
+        create_fixture(&dir);
+        let io_guard = nemesis_security::vault::VAULT_IO_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let ws = dir.path().to_path_buf();
+        let h = std::thread::spawn(move || {
+            let ok = persist_credential(&ws, "lk-broker-key", "v-broker").is_ok();
+            let _ = tx.send(ok);
+            ok
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let raw = std::fs::read_to_string(vault_file(&dir)).unwrap();
+        assert!(
+            !raw.contains("lk-broker-key"),
+            "持锁期间 persist_credential 不得落盘: {raw}"
+        );
+        drop(io_guard);
+        assert!(h.join().unwrap(), "放锁后写入必须成功");
+        assert!(rx.try_recv().unwrap_or(false), "writer 线程完成信号缺失");
+        let raw = std::fs::read_to_string(vault_file(&dir)).unwrap();
+        assert!(raw.contains("lk-broker-key"), "放锁后条目必须在盘");
+    });
+}

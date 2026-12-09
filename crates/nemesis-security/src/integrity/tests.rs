@@ -1363,10 +1363,13 @@ fn test_bug374_chain_restart_replays_tail_from_disk() {
     );
 }
 
-/// 反向语义：回载缺失形态（不调 load_segments 直接续写）
-/// 必然产生断链——钉住缺陷机理本身，防未来有人误删回载接线后测试静默变绿。
+/// 无回载续写（BUG-20261206-081 语义升级回归锁）：不调 load_segments 直接
+/// append **不再断链**——append 的跨进程对齐采纳盘上链尾续写（原 BUG-374
+/// 钉死的「无回载必断链」缺陷形态被对齐消除；load 路径的链尾回载语义由
+/// test_bug374_chain_restart_replays_tail_from_disk 继续钉住——回载仍是
+/// 重启后内存计数/段游标的正道，对齐是兜底而非替代）。
 #[test]
-fn test_bug374_without_replay_chain_breaks() {
+fn test_bug374_without_replay_now_self_heals() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("audit.jsonl");
     let make_config = || AuditChainConfig {
@@ -1375,13 +1378,13 @@ fn test_bug374_without_replay_chain_breaks() {
     };
 
     let chain = AuditChain::new(make_config());
-    chain
+    let e1 = chain
         .append("file_read", "read_file", "u", "cli", "/t1", "allowed", "r1")
         .unwrap();
 
-    // 不回载直接续写（旧缺陷形态）：盘上链在衔接点断裂
+    // 不回载直接续写（原缺陷形态）：对齐采纳盘上链尾，链保持连续
     let restarted = AuditChain::new(make_config());
-    restarted
+    let e2 = restarted
         .append("file_read", "read_file", "u", "cli", "/t2", "allowed", "r2")
         .unwrap();
 
@@ -1391,9 +1394,13 @@ fn test_bug374_without_replay_chain_breaks() {
         .map(|l| serde_json::from_str(l).expect("parse event"))
         .collect();
     assert_eq!(events.len(), 2);
+    assert_eq!(
+        e2.prev_hash, e1.hash,
+        "无回载续写必须采纳盘上链尾作 prev（对齐兜底）"
+    );
     assert!(
-        !AuditChain::verify_chain(&events),
-        "无回载续写的盘上链必须 verify FAIL（缺陷机理钉死）"
+        AuditChain::verify_chain(&events),
+        "无回载续写的盘上链必须 verify 通过（BUG-20261206-081 对齐消除原断链缺陷）"
     );
 }
 

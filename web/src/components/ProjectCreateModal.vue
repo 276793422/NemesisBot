@@ -42,6 +42,8 @@ const inlineError = ref('')
 const busy = ref(false)
 /** 摘除进行中的目录（防重复点击）。 */
 const removing = ref('')
+/** 本次弹窗内已发生目录增删：强化提示重启网关或重建项目才会对在跑会话生效。 */
+const pendingRestart = ref(false)
 
 /** 绝对路径形态：Windows 盘符（C:/ 或 C:\）或 POSIX 根（/）。仅形态校验，
  *  不判存在性（后端权威）。 */
@@ -109,8 +111,9 @@ async function submitAddDir() {
   try {
     const project = await sessionStore.addProjectDir(target.id, p)
     path.value = ''
-    // 后端 note = 诚实生效时机声明，原文透传（不代拟「已生效」）。
-    toast.success(`目录已添加到「${project.name}」。${NOTE_EFFECTIVE}`)
+    pendingRestart.value = true
+    // 后端 note = 诚实生效时机声明，warn 级别 + 较长展示时间防误以为已热生效。
+    toast.warn(`目录已添加到「${project.name}」。${NOTE_EFFECTIVE}`, 7000)
     emit('updated', project)
   } catch (e: any) {
     const msg = typeof e === 'string' ? e : e?.message || '添加目录失败'
@@ -128,7 +131,8 @@ async function removeDir(dir: string) {
   removing.value = dir
   try {
     const project = await sessionStore.removeProjectDir(target.id, dir)
-    toast.success(`目录已从「${project.name}」解除放行。${NOTE_EFFECTIVE}`)
+    pendingRestart.value = true
+    toast.warn(`目录已从「${project.name}」解除放行。${NOTE_EFFECTIVE}`, 7000)
     emit('updated', project)
   } catch (e: any) {
     toast.error(typeof e === 'string' ? e : e?.message || '移除目录失败')
@@ -137,7 +141,7 @@ async function removeDir(dir: string) {
 }
 
 /** 生效时机诚实声明（add/remove 共用；与后端 note 口径一致）。 */
-const NOTE_EFFECTIVE = '在跑的项目围栏不热生效——重启网关或重建项目后生效'
+const NOTE_EFFECTIVE = '在跑的项目围栏与模型可见目录清单不热生效——重启网关或重建项目后生效'
 </script>
 
 <template>
@@ -151,11 +155,25 @@ const NOTE_EFFECTIVE = '在跑的项目围栏不热生效——重启网关或�
       <div class="modal-body">
         <template v-if="isAddDir">
           <p class="hint">
-            附加放行目录：项目组会话的读写围栏在项目目录之外额外放行该目录
-            （资产库/共享盘等）。目录内容不出现在文件树、不进 checkpoint 快照
-            （rewind 不覆盖它）；对在跑的项目围栏不热生效——重启网关或重建
-            项目后生效。
+            附加放行目录：在项目目录之外额外放行该目录（资产库/共享盘等），
+            生效后文件工具可直接访问，模型也会在环境快照中直接看到其完整路径。
+            目录内容不出现在文件树、不进 checkpoint 快照（rewind 不覆盖它）；
+            对在跑的项目不热生效。
           </p>
+          <div
+            class="restart-notice"
+            :class="{ 'is-pending': pendingRestart }"
+            data-test="restart-notice"
+            role="status"
+          >
+            <span class="restart-notice-icon" aria-hidden="true">⚠</span>
+            <span v-if="pendingRestart">
+              已写入项目配置，但<strong>不会对当前运行中的项目会话热生效</strong>——请<strong>重启网关</strong>或<strong>重建项目</strong>，新的放行围栏与模型可见目录清单才会生效。
+            </span>
+            <span v-else>
+              生效时机：新增或移除附加目录<strong>不会对在跑的项目热生效</strong>，需<strong>重启网关</strong>或<strong>重建项目</strong>后，放行围栏与模型可见目录清单才会同步更新。
+            </span>
+          </div>
           <div v-if="(project?.extra_dirs ?? []).length" class="extra-list">
             <div v-for="d in project?.extra_dirs ?? []" :key="d" class="extra-row">
               <span class="extra-path" :title="d">{{ d }}</span>
@@ -332,5 +350,29 @@ const NOTE_EFFECTIVE = '在跑的项目围栏不热生效——重启网关或�
 .extra-remove:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+/* 生效时机醒目提醒条（add-dir 模式：不热生效，需重启网关或重建项目）。 */
+.restart-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  border: 1px solid var(--warning);
+  border-left-width: 3px;
+  border-radius: 4px;
+  background: var(--warning-bg);
+  color: var(--text-primary, inherit);
+}
+.restart-notice.is-pending {
+  box-shadow: 0 0 0 1px var(--warning);
+}
+.restart-notice-icon {
+  flex-shrink: 0;
+  color: var(--warning);
+  font-size: 13px;
+  line-height: 1.4;
 }
 </style>

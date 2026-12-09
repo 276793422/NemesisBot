@@ -107,7 +107,9 @@ pub fn derive_source_name(url: &str) -> Result<String> {
     Ok(name)
 }
 
-/// 注册远程源并克隆/拉取到本地缓存。同名已存在 = 拒（改 URL 先删再加）。
+/// 注册远程源并克隆/拉取到本地缓存。同名异 URL = 拒（先 remove-source 再加，
+/// 或用 --name 区分）；同名同 URL = 拉取更新（显式 `--branch` 与在册不同也
+/// 拒——flag 是当次意志，不静默纠偏）。
 pub fn add_source(
     workspace: &Path,
     url: &str,
@@ -128,6 +130,10 @@ pub fn add_source(
         }
         None => derive_source_name(url)?,
     };
+    // BUG-20261207-047：显式性必须在遮蔽前捕获——下方 `branch` 立即被
+    // unwrap_or("main") 遮蔽成 String，同名臂将永远看不到「用户是否显式
+    // 给了 branch」，这是旧实现静默丢旗标的结构性根源。
+    let branch_explicit = branch;
     let branch = branch.unwrap_or("main").to_string();
     let mut sources = load_sources(workspace);
     if let Some(existing) = sources.iter().find(|s| s.name == name) {
@@ -136,6 +142,19 @@ pub fn add_source(
                 "源 `{}` 已存在且 URL 不同（{}）——换仓库请用 --name 区分，或先 remove-source",
                 name,
                 existing.url
+            );
+        }
+        // BUG-20261207-047：同名同 URL 重加时显式 --branch 与在册 branch 不同
+        // 必须 loud 拒——旧实现静默丢旗标继续拉 existing.branch（flag 是当次
+        // 意志，不静默纠偏；与上方 URL 不同臂的 loud 处理对称）。改 branch =
+        // remove-source 后重加。未显式给 branch（None）= 幂等重加，不比对。
+        if let Some(b) = branch_explicit
+            && b != existing.branch
+        {
+            anyhow::bail!(
+                "源 `{}` 已存在且 branch 不同（在册 {}，请求 {b}）——改 branch 请先 remove-source 再加，或用 --name 区分",
+                name,
+                existing.branch
             );
         }
         // 同名同 URL = 拉取更新语义（clone_or_pull 走 fetch+reset）。

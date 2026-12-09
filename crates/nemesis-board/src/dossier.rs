@@ -937,14 +937,19 @@ fn walk_has_dir(root: &Path, name: &str) -> bool {
     false
 }
 
-/// jsonl 落盘（按 (issue, ts, id) 排序 = 跨 issue 稳定时间线）。
+/// jsonl 落盘（按 issue 编号**数值**序 = 跨 issue 稳定时间线；同 crate
+/// 其余出口（任务树/timeline）同一 convention——直排字典序在 N≥10 错乱
+///（"NB-10" < "NB-2"），单一真相源 [`crate::models::issue_number_sort_key`]。
+/// 单据内部保持 store 返回序（活动/评论/派发各自的时间线序）——sort 稳定）。
 fn write_jsonl<T>(
     path: &Path,
     rows: &[(String, T)],
     render: impl Fn(&(String, T)) -> serde_json::Value,
 ) -> Result<(), String> {
     let mut sorted: Vec<&(String, T)> = rows.iter().collect();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    sorted.sort_by(|a, b| {
+        crate::models::issue_number_sort_key(&a.0).cmp(&crate::models::issue_number_sort_key(&b.0))
+    });
     let mut body = String::new();
     for row in sorted {
         body.push_str(&render(row).to_string());
@@ -1118,7 +1123,10 @@ fn render_readme(
             i.status,
             i.priority,
             assignee,
-            i.title.replace('|', "\\|")
+            // BUG-20261209-036：标题可含换行（create_issue 只查 trim 非空），
+            // 只转义 `|` 漏 `\n`/`\r`——README 任务树表被拆行破表。消毒统一
+            // 走 nemesis_utils::sanitize::md_table_cell（与 wrapup 同源）。
+            nemesis_utils::sanitize::md_table_cell(&i.title)
         );
     }
 

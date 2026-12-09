@@ -459,15 +459,25 @@ pub async fn test_cli_skills_validate(ws: &TestWorkspace, bin: &Path) -> Vec<Tes
             "Missing validation header",
         ));
     }
-    if val_missing.stdout_contains("does not exist") || val_missing.stdout_contains("not found") {
+    // BUG-20261208-061：059 后消息在 stderr + 退码非零（bail!→main eprintln!+exit(1)），旧 oracle 钉 stdout 契约漏翻。
+    if val_missing.stderr_contains("does not exist") && !val_missing.success() {
         results.push(pass(
             &format!("{}/missing_path", suite),
-            "Reports path does not exist",
+            "Reports path does not exist (stderr) + non-zero exit",
         ));
     } else {
         results.push(fail(
             &format!("{}/missing_path", suite),
-            format!("Unexpected: '{}'", val_missing.stdout_first_line()),
+            format!(
+                "Unexpected: stderr='{}' exit={}",
+                val_missing
+                    .stderr
+                    .trim()
+                    .chars()
+                    .take(200)
+                    .collect::<String>(),
+                val_missing.exit_code
+            ),
         ));
     }
 

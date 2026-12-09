@@ -2774,3 +2774,16 @@ async fn bug20261123_043_refresh_success_body_over_cap_is_err_not_unbounded_read
         "error must be the cap abort, not a parse/transport failure: {err}"
     );
 }
+
+// BUG-20261207-010 回归锁:Debug 输出脱敏 authorization_code/code_verifier。
+#[test]
+fn test_device_token_response_debug_redacts_secrets() {
+    let resp = super::DeviceTokenResponse {
+        authorization_code: "ac_secret_material".to_string(),
+        code_verifier: "cv_secret_material".to_string(),
+    };
+    let dbg = format!("{:?}", resp);
+    assert!(!dbg.contains("ac_secret_material"));
+    assert!(!dbg.contains("cv_secret_material"));
+    assert!(dbg.contains("<redacted>"));
+}

@@ -64,10 +64,11 @@ fi
 echo "=== devkit 示例名单: ${EXAMPLES[*]}"
 
 # ---- standalone sdk 的字段值：从根 Cargo.toml 抠取（与主仓库同源同点）------
-EDITION=$(grep -E '^edition = ' "$REPO_ROOT/Cargo.toml" | head -1 | sed 's/.*= *"//;s/".*//')
-WIT_BINDGEN=$(grep -E '^wit-bindgen = ' "$REPO_ROOT/Cargo.toml" | head -1 | sed 's/.*= *"//;s/".*//')
+# BUG-20261207-014: || true 防 set -e 在 grep 无匹配时静默杀脚本（下方空判 ❌ 退出才是设计路径）
+EDITION=$(grep -E '^edition = ' "$REPO_ROOT/Cargo.toml" | head -1 | sed 's/.*= *"//;s/".*//' || true)
+WIT_BINDGEN=$(grep -E '^wit-bindgen = ' "$REPO_ROOT/Cargo.toml" | head -1 | sed 's/.*= *"//;s/".*//' || true)
 SERDE_VER=$(grep -E '^serde = ' "$REPO_ROOT/Cargo.toml" | head -1 \
-  | sed 's/.*version *= *"\([^"]*\)".*/\1/')
+  | sed 's/.*version *= *"\([^"]*\)".*/\1/' || true)
 [ -n "$EDITION" ] && [ -n "$WIT_BINDGEN" ] && [ -n "$SERDE_VER" ] \
   || { echo "❌ 从根 Cargo.toml 抠取 edition/wit-bindgen/serde 版本失败"; exit 1; }
 echo "=== standalone sdk: edition=$EDITION wit-bindgen=$WIT_BINDGEN serde=$SERDE_VER"

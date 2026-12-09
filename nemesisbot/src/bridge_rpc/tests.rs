@@ -220,6 +220,8 @@ async fn hub_sink_response_wakes_pending_via_bridge_send() {
             node_type: "agent".into(),
             rpc_port: 12345,
             addresses: vec![],
+            professions: vec![],
+            tier: None,
         }),
     });
 
@@ -390,7 +392,8 @@ async fn member_sync_merges_registry_and_member_table() {
     dev.attach_uplink(up_tx);
     assert!(!BridgeSend::bridge_online(dev.as_ref(), "node-hub"));
 
-    // hub 广播摘要：hub 自身 + 另一桥入成员 + 离线成员 + 本机自己。
+    // hub 广播摘要：hub 自身（不带 professions/tier 键 = 老版本 hub 兼容臂）
+    // + 另一桥入成员（带全职能/档位）+ 离线成员 + 本机自己。
     let payload = serde_json::json!({
         "members": [
             {"node_id": "node-hub", "name": "VpsHub", "online": true,
@@ -400,7 +403,8 @@ async fn member_sync_merges_registry_and_member_table() {
             {"node_id": "node-peer", "name": "PeerDev", "online": true,
              "via_bridge": true, "addresses": ["10.0.0.9"], "rpc_port": 21961,
              "role": "worker", "category": "general",
-             "capabilities": [], "node_type": "agent"},
+             "capabilities": [], "node_type": "agent",
+             "professions": ["dev:cpp"], "tier": "big"},
             {"node_id": "node-dead", "name": "DeadPeer", "online": false,
              "via_bridge": true, "addresses": ["10.0.0.9"], "rpc_port": 21962,
              "role": "worker", "category": "general",
@@ -443,6 +447,18 @@ async fn member_sync_merges_registry_and_member_table() {
     );
     assert_eq!(peer.addresses, vec!["10.0.0.9".to_string()]);
     assert_eq!(peer.base.address, "10.0.0.9:21961");
+    // 职能/档位透传（BUG-20261207-032：profession matcher 硬条件与 tier 闸
+    // 的数据源——此前链路丢弃，桥接 worker 恒走松弛阶梯 + fail-open）。
+    assert_eq!(peer.professions, vec!["dev:cpp".to_string()]);
+    assert_eq!(peer.tier.as_deref(), Some("big"));
+    // 老版本 hub 快照缺键 = 零值兼容（不炸、不误报职能）。
+    let hub_entry = cluster
+        .list_nodes()
+        .into_iter()
+        .find(|n| n.base.id == "node-hub")
+        .expect("hub 条目应存在");
+    assert!(hub_entry.professions.is_empty());
+    assert!(hub_entry.tier.is_none());
 
     // 成员表：hub + peer 在表（自己/离线成员不在）→ bridge_online 判定。
     assert!(BridgeSend::bridge_online(dev.as_ref(), "node-hub"));
@@ -542,6 +558,8 @@ fn forward_env() -> ForwardEnv {
             // rpc_port 非 0（BridgeClusterSink 对 0 有防预闸——不写映射）。
             rpc_port: 21961,
             addresses: vec![],
+            professions: vec![],
+            tier: None,
         }),
     });
     relay
@@ -560,6 +578,8 @@ fn forward_env() -> ForwardEnv {
             node_type: "agent".into(),
             rpc_port: 21962,
             addresses: vec![],
+            professions: vec![],
+            tier: None,
         }),
     });
 

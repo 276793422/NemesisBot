@@ -119,6 +119,11 @@ pub struct WatchSpec {
 /// probe 探测周期下限（秒）——低于此值的 interval 加载期剔除。
 pub const PROBE_MIN_INTERVAL_SECS: u64 = 5;
 
+/// probe 单次探测超时上界（秒）：0 与超大值同为「永不超时」——探测任务会被
+/// 静默端点永久吊死且按周期无界堆积（BUG-20261205-015，interval 上下界
+/// BUG-20261117-053 同族算术护栏）。细节见 docs/BUG_FIX 同编号文档。
+pub const PROBE_MAX_TIMEOUT_SECS: u64 = 3600;
+
 const DEFAULT_PROBE_INTERVAL_SECS: u64 = 60;
 const DEFAULT_PROBE_TIMEOUT_SECS: u64 = 10;
 
@@ -219,6 +224,17 @@ pub fn rule_matches(rule: &EventRule, path: &Path) -> bool {
 pub struct LoadedRules {
     pub rules: Vec<EventRule>,
     pub warnings: Vec<String>,
+}
+
+/// rules.json 写者互斥锁（进程内静态 mutex）：WSAPI `events.rules.save`
+///（整档替换）与 agent 工具 `events` add/delete（load→改→save RMW）并发
+/// 写同一文件时的串行化点——后写者整档覆盖会静默吞掉先写者的规则，两路
+/// 写面共持同锁才成立（hooks `cc_hooks::lock_hooks_file` 同款先例，锁住
+/// 本体收在 crate 内让两个消费面无障碍共取）。读侧不需锁——save_rules
+/// 原子写，读者只见完整旧档或完整新档。
+pub fn lock_rules_file() -> std::sync::MutexGuard<'static, ()> {
+    static RULES_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    RULES_FILE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// 加载 + 校验。文件不存在 = 空规则集（首次启动正常态，非错误）；
@@ -371,9 +387,14 @@ pub fn validate(rules: Vec<EventRule>) -> LoadedRules {
                     ));
                     continue;
                 }
-                if r.watch.timeout_secs.is_some_and(|t| t == 0) {
-                    out.warnings
-                        .push(format!("{tag}: watch.timeout_secs=0（永不超时）非法，剔除"));
+                if r.watch
+                    .timeout_secs
+                    .is_some_and(|t| t == 0 || t > PROBE_MAX_TIMEOUT_SECS)
+                {
+                    // 0 与超大值同为「永不超时」（BUG-20261205-015）
+                    out.warnings.push(format!(
+                        "{tag}: watch.timeout_secs ∈ [1, {PROBE_MAX_TIMEOUT_SECS}]（0 与超大值同为「永不超时」——探测任务会吊死且无界堆积），剔除"
+                    ));
                     continue;
                 }
                 true

@@ -63,3 +63,11 @@ fn alert_rate_limit_constant_sane() {
     );
     assert!(ALERT_RATE_LIMIT <= Duration::from_secs(300));
 }
+
+#[test]
+fn is_same_live_session_returns_none_for_dead_weak() {
+    // BUG-20261209-004：弱引用失效（原会话已卸载）时，身份核对恒返回 None。
+    let mgr = SessionManager::new(std::path::Path::new("."), None, 2);
+    let dead: Weak<Session> = Weak::new();
+    assert!(is_same_live_session(&mgr, "p", &dead).is_none());
+}

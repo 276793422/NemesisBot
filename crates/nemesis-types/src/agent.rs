@@ -403,10 +403,16 @@ pub enum AgentEvent {
     /// （2026-12-04） LLM 请求发起只读观测事件（WASM observer 通道）。
     ///
     /// 主 loop 每次向 LLM 发起逻辑请求前（`run_loop.rs` 首呼与 `recovery.rs`
-    /// post-hook 重呼，与 `ObserverEvent::LlmRequest` 1:1 对齐）经
-    /// `agent_event_tx` 广播。严守「零内容体」纪律：仅携带结构化元数据
-    /// （会话键/模型名/消息条数/工具个数/1-based 轮次），不含任何消息正文、
-    /// prompt、工具 schema 或凭据。
+    /// post-hook 重呼）与集群续行每迭代（`loop_continuation.rs`，
+    /// BUG-20261208-068 穿线补全）经 `agent_event_tx` 广播。严守「零内容体」
+    /// 纪律：仅携带结构化元数据（会话键/模型名/消息条数/工具个数/1-based
+    /// 轮次），不含任何消息正文、prompt、工具 schema 或凭据。
+    ///
+    /// **已知限制（BUG-20261208-068 臂 B，诚实收窄）**：压缩 aux 调用
+    /// （`loop/compact.rs` standalone summarizer）**不广播**本事件——该路径
+    /// 只发 legacy `ObserverEvent::LlmRequest`。原「与
+    /// `ObserverEvent::LlmRequest` 1:1 对齐」声称由此收窄为「turn 路径 +
+    /// 续行路径对齐」，压缩维护调用是否属插件关注面待真实需求再评估。
     ///
     /// 消费面：仅 `nemesis-plugins-wasm::observer` 投影为 `type: "llm_request"`
     /// 投给 WASM 观察者插件；web 事件泵显式 `continue` 忽略（不入

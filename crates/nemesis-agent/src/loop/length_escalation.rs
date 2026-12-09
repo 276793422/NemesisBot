@@ -111,7 +111,8 @@ impl AgentLoop {
             .as_ref()
             .and_then(|o| o.max_tokens)
             .map(|t| t as u64);
-        let ceiling = self.current_max_output_ceiling();
+        // BUG-20261208-075：封顶钳至 wire u32::MAX，防止超 u32 重发同值并消除翻倍溢出。
+        let ceiling = self.current_max_output_ceiling().min(u32::MAX as u64);
         let mut attempt: u32 = 0;
         let resp = loop {
             // messages/tools 按 attempts 克隆（原件保持完好供重试）：常规
@@ -149,7 +150,9 @@ impl AgentLoop {
             let burned = r.finish_reason.as_deref() == Some("length")
                 && r.content.trim().is_empty()
                 && (r.tool_calls.is_empty() || tool_args_all_truncated(&r.tool_calls, &tools));
-            let next = current.map(|c| (c * 2).max(ESCALATION_FLOOR));
+            let next = current
+                .and_then(|c| c.checked_mul(2))
+                .map(|n| n.max(ESCALATION_FLOOR));
             // 终止三态：非烧穿形态（非空截断 → 既有续写机制接管）/ estop
             // 挂起（LLM 活动冻结）/ 起点 max_tokens 未知 / 翻倍超封顶。
             // 超封顶仍空 = 现行失败语义收口（空输出 guard 终局，文案经

@@ -34,6 +34,14 @@ pub struct BridgeClusterIdentity {
     pub rpc_port: u16,
     /// 本机网卡地址清单（同网段直连仲裁用）。
     pub addresses: Vec<String>,
+    /// 自报职能清单（专业职能框架 slug；`#[serde(default)]` 兼容旧 hello/旧快照——
+    /// 空清单 = 未宣告，matcher 硬条件按精确匹配不命中）。
+    #[serde(default)]
+    pub professions: Vec<String>,
+    /// 自报档位（role_tier 口径；`#[serde(default)]` 兼容旧载荷——None = 未宣告，
+    /// tier 闸对 None fail-open）。
+    #[serde(default)]
+    pub tier: Option<String>,
 }
 
 /// 身份事件：设备上线（登记成功）/ 离线（断开、心跳踢、开关踢）。

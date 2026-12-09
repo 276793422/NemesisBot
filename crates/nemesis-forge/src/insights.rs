@@ -374,8 +374,9 @@ impl InsightStore {
             self.save_ledger(&ledger)?;
             return Ok((out, activated));
         }
+        let id = next_id(&ledger.entries, now)?;
         let entry = InsightEntry {
-            id: next_id(&ledger.entries, now),
+            id,
             fingerprint: fp,
             statement: statement.to_string(),
             category,
@@ -635,7 +636,12 @@ pub fn fingerprint(statement: &str) -> String {
 
 /// 生成下一条目 id：`ins-<yyyymmdd>-<seq:03>`，seq = 同日最大序号 +1
 /// （全量扫描；删除不留洞不影响——序号只求唯一不求连续）。
-fn next_id(entries: &[InsightEntry], now: chrono::DateTime<chrono::Local>) -> String {
+/// BUG-20261205-052：u32::MAX 手放条目使 max+1 debug panic / release 回绕
+/// 000（无状态扫描每次同号，后续条目全撞 id），checked_add 诚实 Err。
+fn next_id(
+    entries: &[InsightEntry],
+    now: chrono::DateTime<chrono::Local>,
+) -> Result<String, String> {
     let prefix = format!("ins-{}-", now.format("%Y%m%d"));
     let mut max_seq = 0u32;
     for e in entries {
@@ -646,7 +652,12 @@ fn next_id(entries: &[InsightEntry], now: chrono::DateTime<chrono::Local>) -> St
             max_seq = max_seq.max(seq);
         }
     }
-    format!("{prefix}{:03}", max_seq + 1)
+    max_seq
+        .checked_add(1)
+        .map(|n| format!("{prefix}{n:03}"))
+        .ok_or_else(|| {
+            "insight id 空间已耗尽（当日序号 u32::MAX 已在用），无法分配新 id".to_string()
+        })
 }
 
 /// 报错文案里的 statement 截断（只用于人读错误，120 字上限之外再截 60）。

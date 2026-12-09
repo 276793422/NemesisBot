@@ -134,6 +134,49 @@ async fn test_jsonl_persistence() {
     assert!(content.contains("file_write"));
 }
 
+// BUG-20261209-033 回归锁：记录面脱敏——密钥在落盘/入库前必须被清洗
+// （内存面 + JSONL 落盘面双断言；session_key 是分组键不脱敏）。
+#[tokio::test]
+async fn test_record_redacts_secrets_in_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("experiences.jsonl");
+    let mut config = CollectorConfig::default();
+    config.persistence_path = path.to_string_lossy().to_string();
+    let collector = Collector::new(config);
+
+    let mut exp = make_experience(
+        "exec",
+        r#"{"api_key": "sk-abcdefghijklmnopqrstuvwxyz012345"}"#,
+        true,
+    );
+    exp.output_summary = "ok; Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOnt9.sig".into();
+    collector.record(exp).await;
+
+    let got = &collector.experiences()[0].experience;
+    assert!(
+        got.input_summary.contains("[REDACTED]")
+            && !got.input_summary.contains("sk-abcdefghijklmnopqrstuvwxyz"),
+        "input summary leaked secret: {}",
+        got.input_summary
+    );
+    assert!(
+        got.output_summary.contains("[REDACTED]") && !got.output_summary.contains("eyJzdWIiOnt9"),
+        "output summary leaked token: {}",
+        got.output_summary
+    );
+    assert_eq!(got.session_key, "sess-test");
+
+    let disk = tokio::fs::read_to_string(&path).await.unwrap();
+    assert!(
+        !disk.contains("sk-abcdefghijklmnopqrstuvwxyz") && !disk.contains("eyJzdWIiOnt9"),
+        "jsonl leaked secret: {disk}"
+    );
+    assert!(
+        disk.contains("[REDACTED]"),
+        "jsonl missing redaction: {disk}"
+    );
+}
+
 #[tokio::test]
 async fn test_load_from_file() {
     let dir = tempfile::tempdir().unwrap();

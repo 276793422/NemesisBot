@@ -2939,6 +2939,29 @@ fn test_board_wake_state_path_layout() {
     assert!(board_wake_state_path(&home).starts_with(workspace_data_dir(&home)));
 }
 
+/// BUG-20261206-095 回归锁：类型段是路径组件，值域必须白名单收窄——
+/// 路径形态（`..`/绝对路径）、未知词、大小写漂移、空串一律落存量扁平位
+/// （恢复侧曾从盘上清单原样取值 join，可把整树搬出 workspace）。
+#[test]
+fn test_typed_agent_home_type_segment_whitelist_confines() {
+    let ws = std::path::PathBuf::from("/tmp/home_x/workspace");
+    let flat = ws.join("agents").join("a1b2c3d4").join("home");
+    for bad in ["../esc", "/abs", "C:\\abs", "Projects", "", ".."] {
+        assert_eq!(
+            resolve_typed_agent_home_in_workspace(&ws, Some(bad), "a1b2c3d4"),
+            flat,
+            "非法类型段 {bad:?} 必须落扁平位（不得进 join）"
+        );
+    }
+    assert_eq!(
+        resolve_typed_agent_home_in_workspace(&ws, Some("project"), "a1b2c3d4"),
+        ws.join("agents")
+            .join("project")
+            .join("a1b2c3d4")
+            .join("home")
+    );
+}
+
 #[test]
 fn test_agent_paths_layout() {
     // agent 实体区布局统一定义。实体 home 钉死
@@ -3092,6 +3115,47 @@ fn test_workspace_ignored_images_runtime_dir() {
     assert!(is_workspace_ignored(&PathBuf::from("Images").join("b.PNG")));
     // 普通文件名只做组件匹配不吃前缀：imagesque.png 是普通文件不误伤。
     assert!(!is_workspace_ignored(&PathBuf::from("imagesque.png")));
+}
+
+#[test]
+fn test_workspace_ignored_sessions_state_runtime_dirs() {
+    // BUG-20261206-093 红证：sessions/state 是运行时属主子树——
+    // SessionStore 每轮 save（`sessions/*.json`）、todowrite
+    // （`sessions/todo_*.json`）、chat_dedup sidecar（`sessions/*.dedup.json`）、
+    // gateway.json（`state/gateway.json`）全落这两棵树，且都不是
+    // write_file 族工具写（self-write 窗口不覆盖）。表漏 → fs_watcher
+    // 每轮把系统自己的写当「外部修改（非本会话操作）」注入
+    // <external_changes> 上下文段（污染 + 挤占 ≤32 缓冲逐出真外部变更）；
+    // @补全会话 JSON 当项目文件列出；checkpoint 影子库每轮收会话 JSON 噪声。
+    let sess = PathBuf::from("sessions").join("web_chat1.json");
+    assert!(
+        is_workspace_ignored(&sess),
+        "sessions/ 运行时属主子树必须整棵忽略: {}",
+        sess.display()
+    );
+    let todo = PathBuf::from("sessions").join("todo_agent_main_session_x.json");
+    assert!(is_workspace_ignored(&todo), "sessions/todo 必须命中");
+    let dedup = PathBuf::from("sessions").join("web_chat1.dedup.json");
+    assert!(
+        is_workspace_ignored(&dedup),
+        "sessions/dedup sidecar 必须命中"
+    );
+    let st = PathBuf::from("state").join("gateway.json");
+    assert!(is_workspace_ignored(&st), "state/ 运行时状态必须整棵忽略");
+    let deep = PathBuf::from("sub").join("sessions").join("a.json");
+    assert!(is_workspace_ignored(&deep), "深层 sessions 组件必须命中");
+    // 大小写不敏感契约同表内其他项。
+    assert!(is_workspace_ignored(
+        &PathBuf::from("Sessions").join("a.json")
+    ));
+    assert!(is_workspace_ignored(
+        &PathBuf::from("State").join("gateway.json")
+    ));
+    // 普通文件名只做组件匹配不吃前缀。
+    assert!(!is_workspace_ignored(&PathBuf::from("sessions_notes.md")));
+    assert!(!is_workspace_ignored(
+        &PathBuf::from("src").join("state.rs")
+    ));
 }
 
 #[test]

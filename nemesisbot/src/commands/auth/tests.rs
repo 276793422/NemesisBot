@@ -303,7 +303,9 @@ mod run_arm {
                 false,
             )
             .await
-            .expect("stdin EOF → 空输入取消，Ok");
+            .expect_err(
+                "stdin EOF → 空输入取消=登录未发生=bail（BUG-20261207-036：CLI 族契约退码 1）",
+            );
             assert!(
                 !home.join("auth.json").exists(),
                 "取消路径不得落盘 auth.json"
@@ -458,6 +460,8 @@ mod run_arm {
 //   ② issuer 接缝 + 死端点 —— NEMESISBOT_OAUTH_ISSUER 指 127.0.0.1:9（discard，
 //     本机必拒），device-code 流 POST {issuer}/api/accounts/deviceauth/
 //     usercode 立即连接拒绝 → 同样回落；stdin 只喂 "\n" → 空 token 取消臂。
+//     注入通道=run_cli_with_stdin_env 显式 env（BUG-20261207-037：父进程级
+//     env 钉住会被 harness 的 NEMESISBOT_* 子进程剥离吞掉，显式 .env 键豁免）。
 // ===========================================================================
 
 mod r9_zero {
@@ -492,31 +496,10 @@ mod r9_zero {
     }
 
     /// 同上，但方向相反：设置一个值并在 Drop 时恢复旧值。
-    struct EnvVarSet {
-        name: &'static str,
-        saved: Option<String>,
-    }
-
-    impl EnvVarSet {
-        fn set(name: &'static str, val: &str) -> Self {
-            let saved = std::env::var(name).ok();
-            unsafe {
-                std::env::set_var(name, val);
-            }
-            Self { name, saved }
-        }
-    }
-
-    impl Drop for EnvVarSet {
-        fn drop(&mut self) {
-            unsafe {
-                match self.saved.take() {
-                    Some(v) => std::env::set_var(self.name, v),
-                    None => std::env::remove_var(self.name),
-                }
-            }
-        }
-    }
+    /// （BUG-20261207-037：seam 注入改走 run_cli_with_stdin_env 显式 env——
+    /// 进程级钉住会被 harness NEMESISBOT_* 子进程剥离（092）吞掉，本结构
+    /// 已无消费点删除；EnvVarRemoved 保留——prebind 测试需要变量缺席语义，
+    /// 与剥离方向同向不冲突。）
 
     #[tokio::test]
     async fn openai_browser_flow_prebind_falls_back_to_paste_token_and_saves() {
@@ -595,23 +578,39 @@ mod r9_zero {
 
         // issuer 接缝指向本机 discard 端口 9：device-code HTTP 请求立即
         // 连接拒绝（零外网）。这同时实证了接缝本身生效——若接缝失效会去打真
-        // auth.openai.com（网络依赖，无法作为断言）。
-        let _issuer = EnvVarSet::set("NEMESISBOT_OAUTH_ISSUER", "http://127.0.0.1:9");
-
+        // auth.openai.com（网络依赖，无法作为断言）。注入通道=run_cli_with_stdin_env
+        // 显式 env（BUG-20261207-037：进程级 EnvVarSet 钉住被 harness 092 剥离
+        // 吞掉后，本测试曾静默打到真端点）。
         let out = ws
-            .run_cli_with_stdin(
+            .run_cli_with_stdin_env(
                 &bin,
                 &["auth", "login", "--provider", "openai", "--device-code"],
                 "\n",
                 30,
+                &[("NEMESISBOT_OAUTH_ISSUER", "http://127.0.0.1:9")],
             )
             .await;
 
-        assert!(out.success(), "取消路径是正常收尾（rc 0）\n{:?}", out);
+        // BUG-20261207-037：seam 有效性钉——真端点响应（区域封锁 JSON）出现
+        // 即注入失效（退化为网络依赖测试）。
+        assert!(
+            !out.stdout.contains("unsupported_country_region_territory"),
+            "打到真 auth.openai.com = issuer 注入失效（seam 通道被剥离吞掉）\n{:?}",
+            out
+        );
+
+        // BUG-20261207-036：取消=登录未发生=失败（007 同文件 CLI 族契约），
+        // 旧断言把 rc 0 钉成「取消=成功」契约——缺陷形态被钉死，本批改齐。
+        assert!(!out.success(), "空输入取消必须非零退码\n{:?}", out);
         assert!(out.stdout_contains("Using device code flow..."));
         assert!(out.stdout_contains("OAuth flow failed"));
         assert!(out.stdout_contains("Enter openai API token"));
-        assert!(out.stdout_contains("No token entered. Login cancelled."));
+        assert!(
+            out.stderr.contains("No token entered. Login cancelled."),
+            "取消消息须进 stderr（错误链）\nstderr: {}\nstdout: {}",
+            out.stderr,
+            out.stdout
+        );
         assert!(
             !ws.home().join("auth.json").exists(),
             "取消不得落盘 auth.json"

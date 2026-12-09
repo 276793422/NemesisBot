@@ -1018,6 +1018,55 @@ fn spec_from_project_carries_extra_dirs_and_record_form_is_empty() {
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&dir);
 }
 
+/// 项目附加目录可见性工厂接线锁（2026-12-08）：
+/// `build_project_agent_loop` 必须把注册表 `entry.extra_dirs` 注入
+/// `AgentLoop::workspace_extra_dirs`（且不混入 `agent_home` / `<ws>/agents`
+/// 等内部放行根）；无附加目录项目与主 loop 均保持空 Vec。
+/// BUG-20261209-035：须 tokio::test——build_* 路径含 spawn_daily_spill_cleanup
+/// 的 tokio::spawn（shared.rs），同步 #[test] 无 runtime 上下文必炸
+/// （「there is no reactor running」；nextest 一测一进程，once-guard 救不了）。
+#[tokio::test]
+async fn build_project_agent_loop_injects_only_user_extra_dirs_into_loop() {
+    let home = unique_home("extra_vis");
+    write_mini_model_config(&home);
+    let project_dir = home.join("proj_a");
+    let extra_dir = home.join("shared_assets");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::create_dir_all(&extra_dir).unwrap();
+
+    let shared = shared_for(&home);
+    let session_store = Arc::new(nemesis_agent::session::SessionStore::new_in_memory());
+
+    // 1. 带 extra_dirs 的项目 loop → loop 侧精确拿到同一列表。
+    let mut entry_with = entry_for("p_extra_vis1", &project_dir);
+    entry_with.extra_dirs = vec![extra_dir.to_string_lossy().to_string()];
+    let loop_with = build_project_agent_loop(&shared, &entry_with, Arc::clone(&session_store))
+        .expect("project loop with extra_dirs builds");
+    assert_eq!(
+        loop_with.workspace_extra_dirs(),
+        vec![extra_dir.clone()],
+        "项目 loop 必须精确注入用户 extra_dirs，不得混入内部 Bot 域放行根"
+    );
+
+    // 2. 无 extra_dirs 的项目 loop → 空 Vec（与基线逐字节一致）。
+    let entry_plain = entry_for("p_extra_vis2", &project_dir);
+    let loop_plain = build_project_agent_loop(&shared, &entry_plain, session_store)
+        .expect("plain project loop builds");
+    assert!(
+        loop_plain.workspace_extra_dirs().is_empty(),
+        "无附加目录项目 loop 不得写入任何 workspace_extra_dirs"
+    );
+
+    // 3. 主 loop → 空 Vec。
+    let main_loop = build_agent_loop(&shared).expect("main loop builds");
+    assert!(
+        main_loop.workspace_extra_dirs().is_empty(),
+        "主 loop 不得设置 workspace_extra_dirs"
+    );
+
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
+}
+
 /// 记忆选域闸（姊妹函数 [`super::memory_manager_for_data_dir`]）：
 /// 总开关关（shared.memory_manager None）→ 项目域不旁路恒 None（
 /// 「旧数据不管」语义：增强内存不开就谁都没有）；开关开 → manager 在位
@@ -1250,4 +1299,76 @@ async fn project_loop_knowledge_handle_wired_via_agent_home() {
     );
 
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
+}
+
+/// BUG-20261206-079 回归：围栏档位联动——off 档（restrict 键缺席）时
+/// 主/项目 loop 的 discipline 证伪 exec 围栏联动放开（restrict_exec=false，
+/// 与主 loop WorkspaceBoundary 同语义）；显式 true 照读（显式键永远优先，
+/// 围栏无主闸例外）。此前集群/项目 loop 读 typed 字段（缺席恒 true），
+/// off 档不联动，三 loop 语义分叉。
+#[tokio::test]
+async fn off_level_discipline_restrict_follows_tier_resolver() {
+    // off + 键缺席 → 放开（联动）
+    let home = unique_home("off_disc");
+    write_mini_model_config_extra(
+        &home,
+        serde_json::json!({
+            "security": { "level": "off" },
+            "agents": {
+                "defaults": { "spill_retention_days": 3 },
+                "discipline": { "enabled": true }
+            }
+        }),
+    );
+    let project_dir = home.join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let shared = shared_for(&home);
+
+    let main_loop = build_agent_loop(&shared).expect("main loop builds");
+    let main_disc = main_loop
+        .discipline_state()
+        .expect("discipline wired on main loop");
+    assert!(
+        !main_disc.restrict_exec(),
+        "off 档缺席 → 主 loop discipline 证伪围栏联动放开"
+    );
+
+    let project_loop = build_project_agent_loop(
+        &shared,
+        &entry_for("p_offdisc01", &project_dir),
+        main_loop.session_store().cloned().unwrap(),
+    )
+    .expect("project loop builds");
+    let proj_disc = project_loop
+        .discipline_state()
+        .expect("discipline wired on project loop");
+    assert!(
+        !proj_disc.restrict_exec(),
+        "off 档缺席 → 项目 loop discipline 证伪围栏联动放开"
+    );
+
+    // off + 显式 restrict=true → 显式键照读（显式键永远优先）
+    let home2 = unique_home("off_disc_explicit");
+    write_mini_model_config_extra(
+        &home2,
+        serde_json::json!({
+            "security": { "level": "off" },
+            "agents": {
+                "defaults": { "spill_retention_days": 3, "restrict_to_workspace": true },
+                "discipline": { "enabled": true }
+            }
+        }),
+    );
+    let shared2 = shared_for(&home2);
+    let main_loop2 = build_agent_loop(&shared2).expect("main loop builds (explicit)");
+    assert!(
+        main_loop2
+            .discipline_state()
+            .expect("discipline wired (explicit)")
+            .restrict_exec(),
+        "off + 显式 restrict=true → 显式键照读（围栏不随档位放开）"
+    );
+
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home2);
 }

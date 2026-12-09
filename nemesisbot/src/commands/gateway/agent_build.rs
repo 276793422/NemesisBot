@@ -243,6 +243,10 @@ pub(crate) async fn init_agent(
                 .join("background"),
         ),
     );
+    // BUG-20261205-004：estop 联动——急停 = 全部 B4 后台任务收杀（对齐
+    // PTY/delegate/exec_tree/vm_display 先例；watcher 首任务 start 时
+    // lazy spawn，release 不动作）。
+    background_registry.attach_estop(std::sync::Arc::clone(&estop));
     // 常驻执行体监督器单例（进程无关构造，execute 按需 spawn 子进程）。
     // exe/布局解析与 exec_world 通道装配同源（current_exe + common 路径单一
     // 真相源）；watchdog 是 manager 级任务，init_agent 一次性启动（死槽清理
@@ -288,6 +292,9 @@ pub(crate) async fn init_agent(
         home: home.clone(),
         // gateway 固定 canonical 布局（显式写出，不依赖 fallback）。
         workspace: home.join("workspace"),
+        // events 工具 webhook 回执 URL 基座（display host 已解析可达形态；
+        // 端口被占走查时回执注记指向启动横幅实际监听）。
+        web_base_url: Some(format!("http://{}:{}", web.web_display_host, web.web_port)),
         // 入口形态（gap ⑤）：gateway = 交互常驻（缺省，渲染字节不变）。
         entrance: nemesis_agent::prompt::Entrance::Interactive,
         bus: bus.clone(),

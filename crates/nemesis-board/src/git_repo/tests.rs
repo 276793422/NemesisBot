@@ -1155,6 +1155,113 @@ fn apply_patch_new_branch_empty_patch_is_honest_error_no_residue() {
 }
 
 #[test]
+fn apply_patch_new_branch_new_file_patch_leaves_no_untracked_residue() {
+    // BUG-20261205-009 回归锁：patch **新增**文件（不在 head 树）在交付
+    // commit 后 reset --hard 回原位——裸 reset 只写不删（BUG-20261112-104
+    // 同款机制的对偶面），新增文件沦为 untracked 残留；入口脏闸先于幂等
+    // 复用路径，push/PR 失败后的重试会被自己的残留卡死。既有测试全走
+    // 「修改已跟踪文件」形态（reset 写回），恰好绕开。
+    let root = seeded_repo("apply-newfile");
+    let base_sha = head(&root);
+    let patch = b"diff --git a/added_delivery.txt b/added_delivery.txt\nnew file mode 100644\n--- /dev/null\n+++ b/added_delivery.txt\n@@ -0,0 +1 @@\n+delivered new file\n".to_vec();
+
+    let commit_hex =
+        apply_patch_new_branch(&root, "nemesis/task-nf", &patch, "new file delivery").unwrap();
+
+    assert_ne!(commit_hex, base_sha);
+    assert_eq!(head(&root), base_sha, "基线 HEAD 不动");
+    // 交付分支树上确实有新增文件（commit 内容面不受复位影响）。
+    {
+        let repo = Repository::open(&root).unwrap();
+        let delivered = repo
+            .find_branch("nemesis/task-nf", git2::BranchType::Local)
+            .unwrap()
+            .get()
+            .peel_to_commit()
+            .unwrap();
+        assert!(
+            delivered
+                .tree()
+                .unwrap()
+                .get_path(Path::new("added_delivery.txt"))
+                .is_ok()
+        );
+    }
+    // 工作区零残留：新增文件已随复位移除（裸 reset 残留 untracked）。
+    assert!(
+        !root.join("added_delivery.txt").exists(),
+        "patch 新增文件必须随复位移除，不得残留 untracked"
+    );
+    assert!(
+        workdir_is_clean(&root).unwrap(),
+        "复位后工作区必须干净（脏闸不再挡重试）"
+    );
+    // 幂等复用路径可达：同 patch 重放（push/PR 失败后重试续作语义）。
+    let again =
+        apply_patch_new_branch(&root, "nemesis/task-nf", &patch, "new file delivery").unwrap();
+    assert_eq!(again, commit_hex, "同 patch 重试必须复用同一 commit");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn apply_patch_new_branch_nested_new_file_patch_leaves_no_residue() {
+    // BUG-20261205-009 配套：嵌套目录形态的新增文件（交付新模块/新测试
+    // 的常见形态）同样零残留；同时证明 add_all(["*"]) 会暂存嵌套新增件
+    //（若 "*" 不递归，tree 会缺件 → 空交付误报，此处一并兜住）。
+    let root = seeded_repo("apply-nested-newfile");
+    let base_sha = head(&root);
+    let patch = b"diff --git a/src/new_module.rs b/src/new_module.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/new_module.rs\n@@ -0,0 +1 @@\n+pub fn delivered() {}\n".to_vec();
+
+    let commit_hex =
+        apply_patch_new_branch(&root, "nemesis/task-nn", &patch, "nested delivery").unwrap();
+
+    assert_ne!(commit_hex, base_sha);
+    {
+        let repo = Repository::open(&root).unwrap();
+        let delivered = repo
+            .find_branch("nemesis/task-nn", git2::BranchType::Local)
+            .unwrap()
+            .get()
+            .peel_to_commit()
+            .unwrap();
+        assert!(
+            delivered
+                .tree()
+                .unwrap()
+                .get_path(Path::new("src/new_module.rs"))
+                .is_ok(),
+            "嵌套新增文件必须进交付 commit 树"
+        );
+    }
+    assert!(!root.join("src/new_module.rs").exists(), "工作区不得残留");
+    assert!(workdir_is_clean(&root).unwrap(), "复位后工作区必须干净");
+    let again =
+        apply_patch_new_branch(&root, "nemesis/task-nn", &patch, "nested delivery").unwrap();
+    assert_eq!(again, commit_hex, "同 patch 重试必须复用同一 commit");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn commit_worktree_ingest_gate_rejects_83_short_name_file() {
+    // BUG-20261205-010 回归锁：写侧入树闸与读侧（export walk_tree）及变更
+    // 集闸（merge_changeset）同源 validate_rel_path——`x~1` 形态文件此前被
+    // 静默 commit 入树，随后基线导出永久 Err，错误文案还误指「变更集路径」。
+    // fail-fast 入树前，零残留。
+    let root = seeded_repo("ingest-gate");
+    let base = head(&root);
+    write(&root, "logo~1.png", "fake png bytes\n");
+    let err = commit_worktree(&root, "bad name").unwrap_err();
+    assert!(err.contains("8.3 短名"), "{err}");
+    assert!(err.contains("logo~1.png"), "{err}");
+    assert_eq!(head(&root), base, "拒绝路径不得产 commit");
+    // 删除违规文件后正常文件照常 commit（闸只拦异常形态，不扩大化）。
+    std::fs::remove_file(root.join("logo~1.png")).unwrap();
+    write(&root, "docs/ok.md", "# fine\n");
+    assert!(commit_worktree(&root, "ok").unwrap().is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn apply_patch_new_branch_then_push_full_chain() {
     let origin = seeded_repo("apply-chain-origin");
     // bare 推送靶（libgit2 本地传输不支持推非 bare，同 push_branch 测试纪律）。

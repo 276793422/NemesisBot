@@ -857,6 +857,70 @@ async fn test_browse_pagination_no_more() {
     assert!(result.next_cursor.is_none());
 }
 
+// ============================================================
+// BUG-20261207-038：browse 分页入参归一边界（外部 cursor/limit 直达）
+// ============================================================
+
+#[test]
+fn test_browse_page_cursor_boundaries() {
+    assert_eq!(normalize_browse_page(""), 1);
+    assert_eq!(normalize_browse_page("abc"), 1);
+    assert_eq!(normalize_browse_page("3"), 3);
+    // 负数/零页码钳到 1（负页 → mul 负 → has_more 恒真向上走）
+    assert_eq!(normalize_browse_page("-5"), 1);
+    assert_eq!(normalize_browse_page("0"), 1);
+    // 超 i64 范围 cursor → parse 失败落 1
+    assert_eq!(normalize_browse_page("99999999999999999999"), 1);
+    // i64::MAX 直达：归一保留，溢出由下游 saturating 算术吸收
+    assert_eq!(normalize_browse_page("9223372036854775807"), i64::MAX);
+    assert_eq!(i64::MAX.saturating_mul(100), i64::MAX);
+    assert_eq!(i64::MAX.saturating_add(1), i64::MAX);
+}
+
+#[test]
+fn test_browse_page_size_zero_defaults_to_20() {
+    // limit=0 → 20（page*0 < total_count 恒真 = 零条目无限翻页；同族缺省）
+    assert_eq!(normalize_browse_page_size(0), 20);
+    assert_eq!(normalize_browse_page_size(1), 1);
+    assert_eq!(normalize_browse_page_size(20), 20);
+    assert_eq!(normalize_browse_page_size(1000), 100);
+}
+
+#[tokio::test]
+async fn test_browse_i64_max_cursor_no_panic_sane_cursor() {
+    // 修复前：cursor 直达 i64::MAX → page*page_size / page+1 溢出
+    // （debug panic；release 包装成恒真 has_more）。修复后 saturating：
+    // page*page_size 饱和到 i64::MAX > total_count → 无下页。
+    let server = MockServer::start().await;
+    let body = r#"{"Code":200,"Data":{"SkillList":[{"Name":"a"}],"TotalCount":100},"Message":"ok","Success":true}"#;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let reg = make_registry_pointing_at(&server).await;
+    let result = reg
+        .browse(&BrowseSort::Trending, 10, "9223372036854775807")
+        .await
+        .unwrap();
+    assert!(result.next_cursor.is_none());
+}
+
+#[tokio::test]
+async fn test_browse_zero_limit_returns_items_not_infinite_cursor() {
+    // 修复前：limit=0 → page_size=0 → page*0 < total_count 恒真 →
+    // 零条目也发 next_cursor（无限翻页）。修复后页大小缺省 20。
+    let server = MockServer::start().await;
+    let body = r#"{"Code":200,"Data":{"SkillList":[{"Name":"a","DisplayName":"A","Description":"x"}],"TotalCount":100},"Message":"ok","Success":true}"#;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let reg = make_registry_pointing_at(&server).await;
+    let result = reg.browse(&BrowseSort::Trending, 0, "").await.unwrap();
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.next_cursor.unwrap(), "2");
+}
+
 #[tokio::test]
 async fn test_browse_cursor_parsed_as_page() {
     let server = MockServer::start().await;

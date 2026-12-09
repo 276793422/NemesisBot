@@ -353,6 +353,16 @@ pub async fn run(
         cfg.clone(),
         config_path,
     ));
+    // 急停态：进程级共享 + 跟随器镜像 gateway（与 acp/mcp-serve 同源
+    // ——headless 同样不是急停旁路；Default 的孤立新建态 = 急停闸
+    // 在位却无人可达）。BUG-20261205-004：同一 Arc 下穿 B4 后台注册表
+    // ——headless 的后台任务同样吃急停收杀。
+    let estop = bind_estop(home);
+    // BUG-20261205-004：estop 联动——急停 = 全部 B4 后台任务收杀。attach
+    // 在 literal 前完成（literal 会 move 走 Arc）；headless 退出路径既有
+    // kill_all 收尾，本行补齐「急停中途」面；watcher 首任务 start 时
+    // lazy spawn，release 不动作。
+    let estop_for_registry = std::sync::Arc::clone(&estop);
     let shared = Arc::new(crate::agent_factory::SharedResources {
         home: home.to_path_buf(),
         workspace: workspace_dir.clone(),
@@ -364,10 +374,7 @@ pub async fn run(
         // 入口形态（gap ⑤）：headless 单任务——无交互界面、跑完即退的
         // 语境说明随身份基座注入（pro 体系；classic 忽略）。
         entrance: nemesis_agent::prompt::Entrance::Headless,
-        // 急停态：进程级共享 + 跟随器镜像 gateway（与 acp/mcp-serve 同源
-        // ——headless 同样不是急停旁路；Default 的孤立新建态 = 急停闸
-        // 在位却无人可达）。
-        estop: bind_estop(home),
+        estop,
         // 专家子代理资源层（2026-11-13）：与 gateway 同型装配——headless
         // 不是专家旁路（批次④闭环测试补齐）。workspace/experts/ 目录即
         // 注册表，目录缺席 = 空名册常态。
@@ -378,6 +385,7 @@ pub async fn run(
         )),
         ..Default::default()
     });
+    shared.background_registry.attach_estop(estop_for_registry);
     let agent_loop = crate::agent_factory::build_agent_loop(&shared)
         .map_err(|e| anyhow::anyhow!("failed to build agent loop: {}", e))?;
 

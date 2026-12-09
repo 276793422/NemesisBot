@@ -104,7 +104,8 @@ impl TraceStore {
         // cleanup 持旧快照 → clear 删文件 → cleanup 写回 = 已清空内容复活。
         let _w = self.write_lock.lock().await;
         if self.path.exists() {
-            tokio::fs::remove_file(&self.path).await?;
+            // BUG-20261208-060：瞬时句柄单发删除假失败，走 fsutil 重试内核。
+            nemesis_utils::fsutil::remove_file_retry_async(&self.path).await?;
         }
         Ok(())
     }
@@ -152,7 +153,8 @@ impl TraceStore {
             // write_file_atomic（唯一临时名 + rename）：崩溃面收敛为
             // 「旧文件或新文件」，不产半截文件。
             if kept.is_empty() {
-                tokio::fs::remove_file(&self.path).await?;
+                // BUG-20261208-060：瞬时句柄单发删除假失败，走 fsutil 重试内核。
+                nemesis_utils::fsutil::remove_file_retry_async(&self.path).await?;
             } else {
                 let mut content = String::new();
                 for event in &kept {

@@ -1238,6 +1238,65 @@ async fn test_file_wrapper_delete_file() {
     assert!(!std::path::Path::new(&file_path).exists());
 }
 
+// BUG-20261208-060 端到端回归：delete_file 走 fsutil 重试内核后，AV/索引器
+// 瞬时句柄（share_mode(0) 独占持有模拟）在释放窗口内应恢复删除成功；与
+// fsutil::tests::file_retry_recovers_after_transient_share_violation 同技术。
+#[cfg(windows)]
+#[tokio::test]
+async fn test_file_wrapper_delete_recovers_after_transient_share_violation() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = std::fs::canonicalize(dir.path())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let file_path = ws_path(&ws, "held_delete_me.txt");
+    std::fs::write(&file_path, "to be deleted").unwrap();
+
+    let opened = std::sync::Arc::new(AtomicBool::new(false));
+    let opened2 = opened.clone();
+    let f2 = file_path.clone();
+    let releaser = std::thread::spawn(move || {
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&f2)
+            .unwrap();
+        opened2.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(800));
+        drop(held);
+    });
+    while !opened.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let config = AuditorConfig {
+        enabled: true,
+        default_action: "allow".to_string(),
+        ..Default::default()
+    };
+    let auditor = std::sync::Arc::new(SecurityAuditor::new(config));
+    let mw = SecurityMiddleware::with_preset(
+        auditor,
+        "test_user",
+        "cli",
+        &ws,
+        PermissionPreset::Unrestricted,
+    );
+    let wrapper = SecureFileWrapper::new(&mw);
+    let result = wrapper.delete_file(&file_path).await;
+    assert!(
+        result.is_ok(),
+        "瞬时句柄释放后 delete_file 应重试恢复成功: {:?}",
+        result
+    );
+    assert!(!std::path::Path::new(&file_path).exists());
+    releaser.join().unwrap();
+}
+
 #[tokio::test]
 async fn test_file_wrapper_read_directory() {
     let dir = tempfile::tempdir().unwrap();
@@ -1798,10 +1857,15 @@ fn test_is_operation_allowed() {
 
 #[test]
 fn test_export_audit_log_invalid_path() {
+    // BUG-20261209-023：原字面 /nonexistent/dir/file.log 被 auditor 的
+    // create_dir_all(parent)+write 真实落盘（本机驱动器根 C:\nonexistent
+    // 污染源之一）。改 tempdir 嵌套路径，同样覆盖父目录创建链，随 Drop 清理。
     let mw = make_middleware(PermissionPreset::Standard);
-    let result = mw.export_audit_log("/nonexistent/dir/file.log");
-    // May fail due to path not existing
-    let _ = result;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("nested/dir/file.log");
+    let result = mw.export_audit_log(&target.to_string_lossy());
+    assert!(result.is_ok(), "{result:?}");
+    assert!(dir.path().join("nested/dir/file.log").exists());
 }
 
 #[test]

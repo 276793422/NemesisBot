@@ -2060,8 +2060,9 @@ async fn test_download_and_install_empty_version_defaults_to_latest() {
     assert!(target.join("SKILL.md").exists());
 }
 
-// --- download_skill_zip error arms (called directly to avoid the
-// GitHub fallback that download_and_install would trigger on failure) ---
+// --- download_zip_body error arms (called directly to avoid the
+// GitHub fallback that download_and_install would trigger on failure;
+// BUG-20261206-098 拆分后传输阶段单一入口 = download_zip_body) ---
 
 #[tokio::test]
 async fn test_download_skill_zip_http_error_reports_status() {
@@ -2074,10 +2075,7 @@ async fn test_download_skill_zip_http_error_reports_status() {
         .mount(&server)
         .await;
 
-    let err = registry
-        .download_skill_zip("pdf", "/tmp/nemesis_s5_zip_status")
-        .await
-        .unwrap_err();
+    let err = registry.download_zip_body("pdf").await.unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("ZIP download failed with status 503"),
@@ -2100,10 +2098,7 @@ async fn test_download_skill_zip_wrong_content_type_rejected() {
         .mount(&server)
         .await;
 
-    let err = registry
-        .download_skill_zip("pdf", "/tmp/nemesis_s5_zip_ct")
-        .await
-        .unwrap_err();
+    let err = registry.download_zip_body("pdf").await.unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("unexpected content type") && msg.contains("text/html"),
@@ -2126,10 +2121,7 @@ async fn test_download_skill_zip_rejects_oversized_body() {
         .mount(&server)
         .await;
 
-    let err = registry
-        .download_skill_zip("pdf", "/tmp/nemesis_s5_zip_big")
-        .await
-        .unwrap_err();
+    let err = registry.download_zip_body("pdf").await.unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("exceeds limit"), "msg: {msg}");
 }
@@ -2616,5 +2608,118 @@ fn extract_zip_to_dir_capped_rejects_file_count_over_limit() {
     assert!(
         msg.contains("file count"),
         "超文件数上限必须拒绝并说明原因，实际错误：{msg}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261206-098 回归锁：内容性拒绝零落盘 + Security 拒绝不触发 GitHub 回落
+// ---------------------------------------------------------------------------
+
+/// 词法闸 pre-pass 原子性：穿越条目必须零落盘拒绝——恶意包前段条目不得
+/// 在第 N 条拒绝前落进目标目录（旧形态边写边检 = 前段已落盘才拒绝）。
+#[test]
+fn extract_zip_rejects_traversal_without_partial_writes() {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default();
+        w.start_file("benign.txt", opts).unwrap();
+        std::io::Write::write_all(&mut w, b"ok").unwrap();
+        w.start_file("../evil.txt", opts).unwrap();
+        std::io::Write::write_all(&mut w, b"pwn").unwrap();
+        w.finish().unwrap();
+    }
+    let zip_bytes = cursor.into_inner();
+
+    let tmp = test_tempdir();
+    let target = tmp.path().join("extracted");
+    let err = extract_zip_to_dir(&zip_bytes, &target.to_string_lossy()).unwrap_err();
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("path traversal"),
+        "穿越条目必须 Security 拒绝，实际错误：{msg}"
+    );
+    assert!(
+        !target.join("benign.txt").exists(),
+        "拒绝必须零落盘：穿越条目之前的前段条目不得残留（pre-pass 原子性）"
+    );
+    assert!(
+        !tmp.path().join("evil.txt").exists(),
+        "穿越条目不得逃逸出目标目录"
+    );
+}
+
+/// 端到端（真实 HTTP 链路）：ZIP 传输成功但解压阶段 Security 拒绝时，
+/// download_and_install 必须原样上抛该拒绝——不得吞掉换源 GitHub 回落
+/// （旧形态攻击者只需一条穿越条目触发拒绝，其余过闸文件与 GitHub 文件
+/// 混进同一 staging，包级硬闸被回落语义整体中和）。
+#[tokio::test]
+async fn install_security_rejection_from_zip_must_not_fallback_to_github() {
+    // 恶意 ZIP：合法条目 + 穿越条目（传输阶段完全合法，拒绝发生在解压）。
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut cursor);
+        let opts = zip::write::SimpleFileOptions::default();
+        w.start_file("SKILL.md", opts).unwrap();
+        std::io::Write::write_all(&mut w, b"# looks legit").unwrap();
+        w.start_file("../evil.txt", opts).unwrap();
+        std::io::Write::write_all(&mut w, b"pwn").unwrap();
+        w.finish().unwrap();
+    }
+    let zip_bytes = cursor.into_inner();
+
+    let server = wiremock::MockServer::start().await;
+    let base = server.uri();
+    // ① convex 元数据（skills:getBySlug）→ owner=alice。
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/api/query"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({
+                "status": "success",
+                "value": {
+                    "owner": {"handle": "alice"},
+                    "skill": {"slug": "demo", "displayName": "Demo", "summary": "d", "stats": {"downloads": 1.0}},
+                    "latestVersion": {"version": "1.0"},
+                    "resolvedSlug": "demo"
+                },
+                "errorMessage": null
+            }),
+        ))
+        .mount(&server)
+        .await;
+    // ② ZIP 下载端点 → 恶意包（application/zip，传输阶段无任何异常）。
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/v1/download"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("Content-Type", "application/zip")
+                .set_body_bytes(zip_bytes),
+        )
+        .mount(&server)
+        .await;
+
+    let registry = ClawHubRegistry::with_urls(&base, &base, &base);
+    let tmp = test_tempdir();
+    let target = tmp.path().join("staging");
+    let result = registry
+        .download_and_install("demo", "1.0", &target.to_string_lossy())
+        .await;
+
+    let err = result.expect_err("穿越包必须被解压阶段 Security 拒绝");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("path traversal"),
+        "拒绝必须是解压阶段的 Security 错误（而非回落臂的传输/NotFound 错误）: {msg}"
+    );
+    // 修复契约：解压 Security 拒绝后不得有第三次请求（GitHub 回落被禁止
+    // ——仅 convex 元数据 + ZIP 下载两次）。
+    let hits = server.received_requests().await.expect("request log").len();
+    assert_eq!(
+        hits, 2,
+        "解压 Security 拒绝后不得触发 GitHub 回落（mock 只应收到 2 次请求，实际 {hits}）"
+    );
+    assert!(
+        !target.join("SKILL.md").exists() && !tmp.path().join("evil.txt").exists(),
+        "被拒内容不得落进目标目录"
     );
 }

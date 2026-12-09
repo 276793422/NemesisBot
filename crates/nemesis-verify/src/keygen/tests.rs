@@ -120,8 +120,8 @@ fn save_full_hierarchy_is_0600_and_tightens_preexisting() {
     let m = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(m, 0o600, "新落盘 keys.json 必须 0600，got {:o}", m);
 
-    // ② 存量宽权限文件覆盖写：显式收紧到 0600（open(O_CREAT) 不改已存在
-    // 文件的 mode，靠 set_permissions 收尾；旧版本产物 0644 的修复路径）。
+    // ② 存量宽权限文件覆盖写：rename 换 inode 覆盖收紧到 0600
+    // （旧版本产物 0644 的修复路径；BUG-20261206-104 前靠 set_permissions 收尾）。
     std::fs::write(&path, b"stale").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     kh.save(path_str).unwrap();

@@ -135,3 +135,19 @@ fn test_validate_secret_key_detection() {
     assert!(!result.stage.passed);
     assert!(result.stage.errors.iter().any(|e| e.contains("secret key")));
 }
+
+// BUG-20261209-033 横扫回归锁：JSON 引号键形态必须命中——键名带闭合引号
+// 时旧正则（裸键名直接接 [:=]）不命中，密钥载荷技能可过建闸部署。
+#[test]
+fn test_security_check_detects_json_quoted_key() {
+    let validator = StaticValidator::new();
+    for content in [
+        r#"{"api_key": "sk-1234567890abcdef"}"#,
+        r#"config = {"secret_key": "my_super_secret_value_here"}"#,
+        // 裸键冒号 + 引号值（YAML 形态，修复前后都应命中——防回退锚）。
+        "api_key: \"sk-1234567890abcdef\"",
+    ] {
+        let result = validator.validate(ArtifactKind::Script, "leaky", content);
+        assert!(!result.stage.passed, "must flag secret in: {content}");
+    }
+}

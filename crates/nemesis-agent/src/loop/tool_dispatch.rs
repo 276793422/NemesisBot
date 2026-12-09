@@ -9,6 +9,46 @@ use super::*;
 /// 找字符边界——中英文混排不会被拦腰截成乱码。
 const SPAWN_INHERIT_BUDGET_BYTES: usize = 16 * 1024;
 
+/// 项目附加目录越界拒绝纠偏（2026-12-08，单一真相源）：
+///
+/// 当文件/搜索/读图/LSP 工具（含远程 executor 子进程直通回来的同名错误）
+/// 返回 `validate_workspace_path` 越界拒绝，且本 loop 配置了用户级
+/// `extra_dirs` 时，追加当前允许访问的根目录清单（主工作区 + 用户附加
+/// 目录），让模型在路径误判后一跳定位，不必反复枚举试错。
+///
+/// 不变量：
+/// - `extra_dirs` 为空（主/集群/headless/无附加目录项目）原样返回，逐字节不变；
+/// - 非围栏拒绝错误或 `ExecTool` 的 `"is outside workspace"` 拒绝不命中
+///   [`crate::loop_tools::OUTSIDE_WORKSPACE_DENIAL_MARKER`]，原样返回；
+/// - 只读 `AgentLoop::workspace_extra_dirs`，绝不泄漏 `WorkspaceBoundary::extra_roots`
+///   里的内部 Bot 域路径。
+pub(crate) fn enrich_outside_workspace_denial<'a>(
+    err: &'a str,
+    workspace_root: Option<&std::path::Path>,
+    extra_dirs: &[std::path::PathBuf],
+) -> std::borrow::Cow<'a, str> {
+    let non_empty_extras: Vec<&std::path::PathBuf> = extra_dirs
+        .iter()
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect();
+    if non_empty_extras.is_empty()
+        || !err.contains(crate::loop_tools::OUTSIDE_WORKSPACE_DENIAL_MARKER)
+    {
+        return std::borrow::Cow::Borrowed(err);
+    }
+    let mut out = String::from(err);
+    out.push_str("\nAllowed roots for file tools (use full absolute paths for extra dirs):");
+    if let Some(root) = workspace_root
+        && !root.as_os_str().is_empty()
+    {
+        out.push_str(&format!("\n  - {} (workspace)", root.display()));
+    }
+    for dir in non_empty_extras {
+        out.push_str(&format!("\n  - {} (extra_dir)", dir.display()));
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// 尾部截取（字符边界安全）：超预算时从 `len - budget` 起找第一个 char
 /// boundary；找不到（理论上不可能，最坏逐字节前进）回退整串。
 pub(crate) fn tail_char_safe(s: &str, budget: usize) -> &str {
@@ -1079,9 +1119,17 @@ impl AgentLoop {
         // rename op 是跨文件改内容——同受 Plan 拦截（其余 lsp op 只读）。
         // （WASM 插件框架）：声明驱动第三析取——动态注册工具
         // （`plugin.*` / MCP 等）不在 PLAN_MODE_WRITE_TOOLS 白名单里，按
-        // 操作声明表裁决：声明为写/删/进程/注册表类操作即拦（对既有
-        // 白名单 / lsp 两臂纯增量；read/network 声明与未声明工具不受影响；
-        // 白名单工具排除在此外——它们的 plans/ 放行例外由第一臂承载）。
+        // 操作档裁决（BUG-20261209-014 反转：枚举写档多处漏臂——
+        // HardwareI2C/HardwareSPI/Ziwei/SystemInstall 均不在枚举集，活工具
+        // i2c/spi（hardware enabled）/ziwei_bridge/selfupdate_apply 的
+        // plan 模式 stale-cache 调用静默过闸）。现取「放行读面白名单」：
+        // 凡非「读类/网络请求/纯编排」即拦——写/删/进程/注册表/硬件/系统/
+        // 紫微全覆盖，OperationType 新增 variant 默认进拦截面（fail-closed），
+        // 不再依赖新增档同步改本表；NetworkDownload 维持拦截（BUG-20261204-002：
+        // 下载/装技能效果面是落盘写）。None（无声明无静态表）维持放行——
+        // 幻觉名走 dispatch 的 unknown-tool 回灌；真实具名工具一律落静态表
+        // （forge 同批补表 ProcessExec）或注册期声明。白名单工具排除在
+        // 外——它们的 plans/ 放行例外由第一臂承载。
         #[cfg(feature = "security")]
         let declared_write = !Self::PLAN_MODE_WRITE_TOOLS.contains(&tool_call.name.as_str())
             // todowrite 被静态表归 FileWrite，但其目标是工具
@@ -1101,22 +1149,21 @@ impl AgentLoop {
             // （BUG-20261129-001：WASM 框架第三臂经静态表把 spawn 本体
             // 100% 拒，供给↔分发契约失配——R13 修 cron/todowrite 时漏网。）
             && tool_call.name != "spawn"
-            && (matches!(
-                nemesis_security::types::tool_to_operation(&tool_call.name),
+            && (match nemesis_security::types::tool_to_operation(&tool_call.name) {
+                // 放行读面：文件/目录/注册表读、网络请求（plan 契约内
+                // 允许联网调研）、纯会话编排面（与供给表口径一致）。
                 Some(
-                    nemesis_security::types::OperationType::FileWrite
-                        | nemesis_security::types::OperationType::FileDelete
-                        | nemesis_security::types::OperationType::DirCreate
-                        | nemesis_security::types::OperationType::DirDelete
-                        | nemesis_security::types::OperationType::ProcessExec
-                        | nemesis_security::types::OperationType::ProcessSpawn
-                        | nemesis_security::types::OperationType::RegistryWrite
-                        // BUG-20261204-002：下载/装技能的效果面是落盘写，
-                        // 网络类静态档不掩落盘效果（plan 模式两者不供给，
-                        // 拦的只是 stale-cache 路径）。
-                        | nemesis_security::types::OperationType::NetworkDownload
-                ),
-            )
+                    nemesis_security::types::OperationType::FileRead
+                        | nemesis_security::types::OperationType::DirRead
+                        | nemesis_security::types::OperationType::RegistryRead
+                        | nemesis_security::types::OperationType::NetworkRequest
+                        | nemesis_security::types::OperationType::Internal,
+                ) => false,
+                // 其余全部操作档（写/删/进程/注册表写/硬件/系统/紫微/
+                // 下载）= 写类，拦。
+                Some(_) => true,
+                None => false,
+            }
             // connector 投影臂（行动代理）：op_override 的 op_type slug
             // 落写类即拦——投影是管线裁决依据，Plan 闸必须同源消费（否则
             // connector_invoke 的写类 op 在 Plan 模式漏过管线前的免费闸）。
@@ -1689,6 +1736,10 @@ impl AgentLoop {
         // 钩子路径解析边界快照（Arc 克隆进 'static 闭包；与工具表同一
         // 实例，dispatch 时刻读一次即可——边界启动期装配、运行期不变）。
         let hook_boundary = self.workspace_boundary.read().clone();
+        // 项目附加目录越界纠偏快照（2026-12-08）：与 # Environment 快照读同一
+        // 字段 `workspace_extra_dirs`，不含内部 Bot 域根；Arc 封装进 'static 闭包。
+        let dispatch_workspace_root = std::sync::Arc::new(self.workspace_root.read().clone());
+        let dispatch_extra_dirs = std::sync::Arc::new(self.workspace_extra_dirs.read().clone());
         // 本 turn 声明式文件变更的收集桶（Arc 捕获进 'static Fn 闭包）。
         let turn_fc = Arc::clone(&self.turn_file_changes);
         // 凭据发卡恢复面（broker = None 的 headless/裸构建走原错误
@@ -1725,6 +1776,8 @@ impl AgentLoop {
             let vault_domain_path = vault_domain_path.clone();
             let turn_fc = turn_fc.clone();
             let hook_boundary = hook_boundary.clone();
+            let dispatch_workspace_root = std::sync::Arc::clone(&dispatch_workspace_root);
+            let dispatch_extra_dirs = std::sync::Arc::clone(&dispatch_extra_dirs);
             let cred_broker = cred_broker.clone();
             let cred_guard = Arc::clone(&cred_guard);
             #[cfg(feature = "security")]
@@ -1748,6 +1801,8 @@ impl AgentLoop {
                 let vault_domain_path = vault_domain_path.clone();
                 let turn_fc = turn_fc.clone();
                 let hook_boundary = hook_boundary.clone();
+                let dispatch_workspace_root = std::sync::Arc::clone(&dispatch_workspace_root);
+                let dispatch_extra_dirs = std::sync::Arc::clone(&dispatch_extra_dirs);
                 let cred_broker = cred_broker.clone();
                 let cred_guard = Arc::clone(&cred_guard);
                 #[cfg(feature = "security")]
@@ -2426,6 +2481,11 @@ impl AgentLoop {
                                     }
                                 }
                                 Err(err) => {
+                                    let err = enrich_outside_workspace_denial(
+                                        &err,
+                                        dispatch_workspace_root.as_deref(),
+                                        &dispatch_extra_dirs,
+                                    );
                                     warn!("[AgentLoop] Tool {} error: {}", call.name, err);
                                     if tool_was_registered {
                                         crate::hooks::run_post_failure_hooks(&hooks, &call, &err)

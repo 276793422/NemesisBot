@@ -687,8 +687,9 @@ impl crate::r#loop::AgentLoop {
         *self.discipline.write() = Some(state);
     }
 
-    /// 借出纪律态（gate 臂用；None = 未启用）。
-    pub(crate) fn discipline_state(&self) -> Option<Arc<DisciplineState>> {
+    /// 借出纪律态（gate 臂用；None = 未启用）。pub：装配测试断言
+    /// restrict_exec 等效果面（BUG-20261206-079 off 档联动回归）。
+    pub fn discipline_state(&self) -> Option<Arc<DisciplineState>> {
         self.discipline.read().clone()
     }
 }

@@ -73,6 +73,9 @@ function upsertFromPayload(data: any) {
   const existing = pendingQuestions.findIndex(q => q.question_id === data.question_id)
   const age = typeof data.age_secs === 'number' ? data.age_secs : 0
   const timeout = typeof data.timeout_secs === 'number' ? data.timeout_secs : 0
+  // 裁决窗口已过的死条目不种卡（BUG-20261205-068，审批侧同族闸的横向补齐）：
+  // 种进来 expiresAt<=now、1s 内必被摘，表现即「刷新页面闪一下提问卡」。
+  if (timeout > 0 && age >= timeout) return
   const entry: PendingQuestion = {
     question_id: data.question_id,
     question: String(data.question ?? ''),

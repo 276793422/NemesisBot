@@ -356,7 +356,7 @@ mod layer0_and_live_probe {
         store
             .update(|c| {
                 c.executor = Some(nemesis_config::ExecutorSeparationConfig {
-                    enabled: true,
+                    enabled: Some(true), // BUG-20261207-021：三态字段显式意志落 Some
                     sandbox: true,
                     allow_network: false,
                     strict: false,

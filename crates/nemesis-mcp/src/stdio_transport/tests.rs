@@ -1622,3 +1622,26 @@ async fn reconnect_reaps_leftover_child_from_eof_poisoning() {
     // 4. 收尾：杀掉 connect 新起的 server 进程（测试不留活进程）。
     let _ = t.close().await;
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261206-072：`~` 前缀命令路径构造期展开（154 单一真相源）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bug072_tilde_command_expands_home() {
+    let t = StdioTransport::new("~/bin/server.js", vec![], vec![]);
+    let expected = nemesis_config::expand_tilde("~/bin/server.js")
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(t.command, expected);
+    assert!(!t.command.starts_with('~'), "字面 ~ 应已展开");
+}
+
+#[test]
+fn bug072_plain_command_unchanged() {
+    // 非 ~ 形态字节不变（裸命令名/含参串 no-op 邻接契约锁）。
+    let t = StdioTransport::new("npx", vec![], vec![]);
+    assert_eq!(t.command, "npx");
+    let t2 = StdioTransport::new("python ./server.py", vec![], vec![]);
+    assert_eq!(t2.command, "python ./server.py");
+}

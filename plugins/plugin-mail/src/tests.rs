@@ -1065,3 +1065,672 @@ async fn client_send_rejects_envelope_address_injection() {
         .expect_err("畸形发件地址必须被拒");
     assert!(err.contains("发件地址非法"), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261205-024 有界行读（先限长后缓冲）
+// ---------------------------------------------------------------------------
+
+/// DATA 单行 3000 字节（minified HTML / data URI / 未折行 base64 真实形态）
+/// 必须收下——旧行限长沿用命令行 2KB 帽，超长载荷行被静默断连（无应答）。
+#[tokio::test]
+async fn smtp_data_long_line_accepted() {
+    let (_dir, store) = temp_store();
+    store.addr_add("zoo@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_smtp(store.clone(), 10 * 1024 * 1024).await;
+
+    let (mut r, mut w) = smtp_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "EHLO t").await;
+    let _ = recv_line(&mut r).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "MAIL FROM:<a@b.c>").await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "DATA").await;
+    let _ = recv_line(&mut r).await; // 354
+
+    let long_line = "x".repeat(3000);
+    w.write_all(
+        format!("Subject: long\r\n\r\n{long_line}\r\n")
+            .into_bytes()
+            .as_slice(),
+    )
+    .await
+    .expect("payload");
+    send_line(&mut w, ".").await;
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("250"), "超 2KB 单行载荷应收下：{resp}");
+
+    let q = MailQuery::default();
+    let items = store.list(&q).unwrap();
+    assert_eq!(items.len(), 1);
+    let (_meta, body) = store.read(&items[0].id).unwrap();
+    assert!(body.contains(&long_line), "长行完整入库");
+}
+
+/// 非 UTF-8 载荷 = 550 应答（不静默断连）+ 排干后会话存活。
+#[tokio::test]
+async fn smtp_data_non_utf8_rejected_with_reply_and_session_survives() {
+    let (_dir, store) = temp_store();
+    store.addr_add("zoo@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_smtp(store, 10 * 1024 * 1024).await;
+
+    let (mut r, mut w) = smtp_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "EHLO t").await;
+    let _ = recv_line(&mut r).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "MAIL FROM:<a@b.c>").await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "DATA").await;
+    let _ = recv_line(&mut r).await; // 354
+
+    // 非 UTF-8 字节（0xFF/0xFE）进载荷。
+    w.write_all(b"Subject: bad\r\n\r\n\xff\xfe binary \r\n.\r\n")
+        .await
+        .expect("payload");
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("550"), "非 UTF-8 载荷应 550：{resp}");
+    // 会话存活：NOOP 有应答（修复前静默断连，到不了这里）。
+    send_line(&mut w, "NOOP").await;
+    assert!(recv_line(&mut r).await.starts_with("250"), "排干后会话存活");
+}
+
+/// 命令行 >2KB 无 \n 洪泛：服务端先限长后缓冲 → 主动断开（不驻留无限内存
+/// 也不回 500 洪泛——单行无终止符时连应答都发不出）。
+#[tokio::test]
+async fn smtp_overlong_command_line_closes_connection() {
+    let (_dir, store) = temp_store();
+    let (port, _tx) = spawn_smtp(store, 10 * 1024 * 1024).await;
+
+    let (mut r, mut w) = smtp_session(port).await;
+    let _ = recv_line(&mut r).await;
+    // 3000 字节无换行（旧 read_line 会全量缓冲整行后才判 >2048——N GB 同理驻留）。
+    w.write_all(vec![b'a'; 3000].as_slice())
+        .await
+        .expect("write");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let mut line = String::new();
+    let n = r.read_line(&mut line).await.unwrap_or(0);
+    assert_eq!(n, 0, "超限命令行应收口连接");
+}
+
+/// POP3 同族：命令行 >2KB → 断开（有界读原语同源）。
+#[tokio::test]
+async fn pop3_overlong_command_line_closes_connection() {
+    let (_dir, store) = temp_store();
+    seed_two_mailboxes(&store);
+    let (port, _tx) = spawn_pop3(store, "").await;
+
+    let (mut r, mut w) = pop3_session(port).await;
+    let _ = recv_line(&mut r).await;
+    w.write_all(vec![b'a'; 3000].as_slice())
+        .await
+        .expect("write");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let mut line = String::new();
+    let n = r.read_line(&mut line).await.unwrap_or(0);
+    assert_eq!(n, 0, "POP3 超限命令行应收口连接");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261205-026 未认证态 QUIT（RFC 1939 §4 AUTHORIZATION 态合法命令）
+// ---------------------------------------------------------------------------
+
+/// 密码模式连接后不认证直接 QUIT = +OK 干净收口（修复前被认证闸挡成
+/// -ERR，客户端只能等 idle 超时挂 600s）。
+#[tokio::test]
+async fn pop3_quit_without_auth_closes_cleanly() {
+    let (_dir, store) = temp_store();
+    seed_two_mailboxes(&store);
+    let (port, _tx) = spawn_pop3(store, "pw").await;
+
+    let (mut r, mut w) = pop3_session(port).await;
+    assert!(recv_line(&mut r).await.starts_with("+OK"));
+    send_line(&mut w, "QUIT").await;
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("+OK"), "未认证 QUIT 须 +OK：{resp}");
+    // 服务端收口 = EOF。
+    let mut line = String::new();
+    let n = r.read_line(&mut line).await.unwrap_or(0);
+    assert_eq!(n, 0, "QUIT 后应 EOF");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261205-025 552 后排干 + 会话失步
+// ---------------------------------------------------------------------------
+
+/// 超限 552 后余下载荷被排干（不当命令解析）+ 会话完全可用（新事务可投递）。
+#[tokio::test]
+async fn smtp_oversize_552_then_session_stays_synced_and_usable() {
+    let (_dir, store) = temp_store();
+    store.addr_add("zoo@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_smtp(store.clone(), 64).await;
+
+    let (mut r, mut w) = smtp_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "EHLO t").await;
+    let _ = recv_line(&mut r).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "MAIL FROM:<a@b.c>").await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "DATA").await;
+    let _ = recv_line(&mut r).await; // 354
+
+    // 3 行 40 字节（行 2 累计破 64 → 552；行 3 + "." 留在在途 = 排干对象）。
+    for _ in 0..3 {
+        w.write_all(format!("{}\r\n", "x".repeat(40)).into_bytes().as_slice())
+            .await
+            .expect("payload");
+    }
+    send_line(&mut w, ".").await;
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("552"), "超限应 552：{resp}");
+
+    // 失步面：552 后 NOOP 必答 250（旧行为余下载荷当命令 → 500/错乱）。
+    send_line(&mut w, "NOOP").await;
+    assert!(recv_line(&mut r).await.starts_with("250"), "排干后会话同步");
+
+    // 同会话新事务完整可走（信封已清 + 排干不残留状态）。
+    send_line(&mut w, "MAIL FROM:<a@b.c>").await;
+    assert!(recv_line(&mut r).await.starts_with("250"));
+    send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
+    assert!(recv_line(&mut r).await.starts_with("250"));
+    send_line(&mut w, "DATA").await;
+    let _ = recv_line(&mut r).await;
+    w.write_all(b"Subject: after-552\r\n\r\nok\r\n")
+        .await
+        .expect("payload");
+    send_line(&mut w, ".").await;
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("250"), "552 后新事务可投递：{resp}");
+    let q = MailQuery::default();
+    let items = store.list(&q).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].subject, "after-552");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261205-029 RCPT 去重 + 上限
+// ---------------------------------------------------------------------------
+
+/// 同事务重复 RCPT 幂等 250 + 只投一份。
+#[tokio::test]
+async fn smtp_rcpt_duplicate_delivers_once() {
+    let (_dir, store) = temp_store();
+    store.addr_add("zoo@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_smtp(store.clone(), 10 * 1024 * 1024).await;
+
+    let (mut r, mut w) = smtp_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "EHLO t").await;
+    let _ = recv_line(&mut r).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "MAIL FROM:<a@b.c>").await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
+    assert!(recv_line(&mut r).await.starts_with("250"));
+    // 大小写变体同址重复 = 幂等 250（不叠投）。
+    send_line(&mut w, "RCPT TO:<ZOO@CORP.EXAMPLE>").await;
+    assert!(recv_line(&mut r).await.starts_with("250"), "重复 RCPT 幂等");
+    send_line(&mut w, "DATA").await;
+    let _ = recv_line(&mut r).await;
+    w.write_all(b"Subject: once\r\n\r\nx\r\n")
+        .await
+        .expect("payload");
+    send_line(&mut w, ".").await;
+    assert!(recv_line(&mut r).await.starts_with("250"));
+
+    let q = MailQuery::default();
+    assert_eq!(store.list(&q).unwrap().len(), 1, "重复 RCPT 只投一份");
+}
+
+/// rcpt_admission 纯函数判定面（Admit/Duplicate/AtCap 100 帽）。
+#[test]
+fn smtp_rcpt_admission_surface() {
+    use crate::smtp_server::{MAX_RCPTS_PER_TRANSACTION, RcptAdmission, rcpt_admission};
+    let mut rcpts: Vec<String> = Vec::new();
+    assert!(matches!(
+        rcpt_admission(&rcpts, "a@corp.example"),
+        RcptAdmission::Admit
+    ));
+    rcpts.push("a@corp.example".into());
+    assert!(matches!(
+        rcpt_admission(&rcpts, "a@corp.example"),
+        RcptAdmission::Duplicate
+    ));
+    // 100 帽：满 100 后 Admit → AtCap。
+    for i in 1..MAX_RCPTS_PER_TRANSACTION {
+        rcpts.push(format!("u{i}@corp.example"));
+    }
+    assert_eq!(rcpts.len(), MAX_RCPTS_PER_TRANSACTION);
+    assert!(matches!(
+        rcpt_admission(&rcpts, "new@corp.example"),
+        RcptAdmission::AtCap
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261205-028 地址大小写不敏感全链
+// ---------------------------------------------------------------------------
+
+/// addr_add 归一小写 + 大小写变体重注册幂等 + addr_remove 不区分大小写。
+#[test]
+fn addr_add_lowercases_and_case_variants_are_idempotent() {
+    let (_dir, store) = temp_store();
+    store.addr_add("Zoo@Corp.Example", &domains()).unwrap();
+    let addrs = store.list_addresses().unwrap();
+    assert_eq!(addrs.len(), 1, "大小写变体重注册 = 幂等");
+    assert_eq!(addrs[0].address, "zoo@corp.example", "注册即小写规范形");
+    store.addr_add("zoo@corp.example", &domains()).unwrap();
+    assert_eq!(store.list_addresses().unwrap().len(), 1);
+    // 注销不区分大小写。
+    store.addr_remove("ZOO@CORP.EXAMPLE").unwrap();
+    assert!(store.list_addresses().unwrap().is_empty());
+}
+
+/// SMTP RCPT 大小写变体命中注册表规范形 → 投递进注册原形目录（一份）。
+#[tokio::test]
+async fn smtp_rcpt_case_variant_delivers_to_canonical_mailbox() {
+    let (_dir, store) = temp_store();
+    store.addr_add("zoo@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_smtp(store.clone(), 10 * 1024 * 1024).await;
+
+    let (mut r, mut w) = smtp_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "EHLO t").await;
+    let _ = recv_line(&mut r).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "MAIL FROM:<a@b.c>").await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "RCPT TO:<Zoo@Corp.Example>").await;
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("250"), "大小写变体须命中注册表：{resp}");
+    send_line(&mut w, "DATA").await;
+    let _ = recv_line(&mut r).await;
+    w.write_all(b"Subject: case\r\n\r\nx\r\n")
+        .await
+        .expect("payload");
+    send_line(&mut w, ".").await;
+    assert!(recv_line(&mut r).await.starts_with("250"));
+
+    // 只有一封，落在注册原形目录（规范形投递）。
+    let q = MailQuery::default();
+    let items = store.list(&q).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].mailbox, "zoo@corp.example");
+    let canonical_dir = store.root().join("zoo@corp.example");
+    assert!(canonical_dir.exists(), "投递进注册原形目录");
+    // 盘上名字断言（read_dir 回真实创建名；Windows exists() 大小写折叠，
+    // 探测变体拼写恒 true 是假阳性——不能用作「没开错别库」的证据）。
+    let stray = store.root().read_dir().unwrap().flatten().any(|e| {
+        let n = e.file_name().to_string_lossy().to_lowercase();
+        n.ends_with("@corp.example") && n != "zoo@corp.example"
+    });
+    assert!(!stray, "不得按 RCPT 拼写开错别库目录");
+}
+
+/// POP3 USER 大小写变体 → +OK 且只见规范形库。
+#[tokio::test]
+async fn pop3_user_case_variant_maps_canonical_mailbox() {
+    let (_dir, store) = temp_store();
+    seed_two_mailboxes(&store);
+    let (port, _tx) = spawn_pop3(store.clone(), "").await;
+
+    let (mut r, mut w) = pop3_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "USER ZOO@CORP.EXAMPLE").await;
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("+OK"), "USER 大小写变体须命中：{resp}");
+    send_line(&mut w, "STAT").await;
+    let resp = recv_line(&mut r).await;
+    assert!(
+        resp.starts_with("+OK 1 "),
+        "只见规范形 zoo 库（1 封）：{resp}"
+    );
+}
+
+/// record 显式库走规范形：未注册诚实拒；大小写变体落注册原形。
+#[test]
+fn record_explicit_mailbox_must_be_registered_and_canonical() {
+    let (_dir, store) = temp_store();
+    store.addr_add("zoo@corp.example", &domains()).unwrap();
+    // 未注册显式库 = 诚实拒（修复前任意合法地址直投 = 信永不可见 + 去重
+    // 索引已记，重试同 id 永久丢信）。
+    let meta = serde_json::json!({
+        "mailbox": "ghost@corp.example",
+        "message_id": "<ghost-1@x.com>",
+        "body": "x",
+    });
+    assert!(store.record(&meta).is_err(), "未注册显式库必须拒");
+    // 大小写变体 = 命中规范形。
+    let meta = serde_json::json!({
+        "mailbox": "ZOO@CORP.EXAMPLE",
+        "message_id": "<case-1@x.com>",
+        "body": "x",
+    });
+    let out = store.record(&meta).unwrap();
+    assert_eq!(
+        out.get("mailbox"),
+        Some(&serde_json::json!("zoo@corp.example"))
+    );
+    let q = MailQuery::default();
+    assert_eq!(store.list(&q).unwrap().len(), 1);
+    // 盘上名字断言（Windows exists() 大小写折叠——同上，不能用路径探测）。
+    let stray = store.root().read_dir().unwrap().flatten().any(|e| {
+        let n = e.file_name().to_string_lossy().to_lowercase();
+        n.ends_with("@corp.example") && n != "zoo@corp.example"
+    });
+    assert!(!stray, "不开错别库");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261205-032 信封复位 + 本地错误临时类
+// ---------------------------------------------------------------------------
+
+/// DATA 完成后信封清空：裸 DATA（无 MAIL）= 503，不再重投上一封。
+#[tokio::test]
+async fn smtp_envelope_cleared_after_data_and_ehlo() {
+    let (_dir, store) = temp_store();
+    store.addr_add("zoo@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_smtp(store.clone(), 10 * 1024 * 1024).await;
+
+    let (mut r, mut w) = smtp_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "EHLO t").await;
+    let _ = recv_line(&mut r).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "MAIL FROM:<a@b.c>").await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "DATA").await;
+    let _ = recv_line(&mut r).await;
+    w.write_all(b"Subject: first\r\n\r\nx\r\n")
+        .await
+        .expect("payload");
+    send_line(&mut w, ".").await;
+    assert!(recv_line(&mut r).await.starts_with("250"));
+
+    // 事务收尾信封已清：裸 DATA = 503（修复前重投上一封）。
+    send_line(&mut w, "DATA").await;
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("503"), "DATA 后信封必须已清：{resp}");
+    // MAIL 复位 + RCPT 可再来（信封流转正常）。
+    send_line(&mut w, "MAIL FROM:<a@b.c>").await;
+    assert!(recv_line(&mut r).await.starts_with("250"));
+    // EHLO 清信封：MAIL 后 EHLO → RCPT/DATA 走 503。
+    send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "EHLO t2").await;
+    let _ = recv_line(&mut r).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "DATA").await;
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("503"), "EHLO 后信封必须已清：{resp}");
+
+    // 全程只投了一封。
+    let q = MailQuery::default();
+    assert_eq!(store.list(&q).unwrap().len(), 1);
+}
+
+/// RCPT 无 MAIL = 503（修复前裸 RCPT 放行 250）。
+#[tokio::test]
+async fn smtp_rcpt_without_mail_is_503() {
+    let (_dir, store) = temp_store();
+    store.addr_add("zoo@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_smtp(store, 10 * 1024 * 1024).await;
+
+    let (mut r, mut w) = smtp_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "EHLO t").await;
+    let _ = recv_line(&mut r).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("503"), "无 MAIL 的 RCPT 应 503：{resp}");
+    // MAIL 后同址 RCPT 放行（503 不污染会话）。
+    send_line(&mut w, "MAIL FROM:<a@b.c>").await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
+    assert!(recv_line(&mut r).await.starts_with("250"));
+}
+
+/// 注册表读取失败 = 451 临时类且不计 RCPT 失败闸（修复前 550 永久类 +
+/// 计闸 → 本地故障演变成 421 断开）。
+#[tokio::test]
+async fn smtp_local_error_is_transient_451_not_counted() {
+    let (dir, store) = temp_store();
+    store.addr_add("zoo@corp.example", &domains()).unwrap();
+    let settings = SmtpSettings {
+        enabled: true,
+        local_domains: domains(),
+        max_rcpt_failures: 1,
+        ..Default::default()
+    };
+    let (port, _tx) = spawn_smtp_full(store, settings).await;
+
+    // 注册表文件写坏（故障注入）。
+    std::fs::write(dir.path().join("addresses.json"), "not-json").expect("corrupt");
+
+    let (mut r, mut w) = smtp_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "EHLO t").await;
+    let _ = recv_line(&mut r).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "MAIL FROM:<a@b.c>").await;
+    let _ = recv_line(&mut r).await;
+
+    // 反复本地错误 = 451（临时类），不计闸 → 不出 421（max_rcpt_failures=1
+    // ——修复前第一次 550 计闸、第二次就 421 断开）。
+    for i in 0..3 {
+        send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
+        let resp = recv_line(&mut r).await;
+        assert!(
+            resp.starts_with("451"),
+            "第 {i} 次本地错误应 451 临时类：{resp}"
+        );
+    }
+    // 会话仍存活。
+    send_line(&mut w, "NOOP").await;
+    assert!(recv_line(&mut r).await.starts_with("250"));
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261205-033 PASS 原始参数（空白密码）
+// ---------------------------------------------------------------------------
+
+/// 配置含首尾空白的密码：raw 形态命中；trim 形态宽容命中（宽松客户端）。
+#[tokio::test]
+async fn pop3_pass_with_surrounding_spaces_matches() {
+    let (_dir, store) = temp_store();
+    seed_two_mailboxes(&store);
+    // 配置密码含首尾空白。
+    let (port, _tx) = spawn_pop3(store, " secret ").await;
+
+    let (mut r, mut w) = pop3_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "USER zoo@corp.example").await;
+    let _ = recv_line(&mut r).await;
+    // 原样发送（raw 参数 = " secret "）——修复前 arg.trim 判死。
+    w.write_all(b"PASS  secret \r\n").await.expect("write");
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("+OK"), "空白密码 raw 形态须命中：{resp}");
+    send_line(&mut w, "STAT").await;
+    assert!(recv_line(&mut r).await.starts_with("+OK 1 "));
+}
+
+/// trim 形态宽容臂：密码无空白、客户端多打空格 → 仍命中；错密码仍拒。
+#[tokio::test]
+async fn pop3_pass_trim_form_tolerant_and_wrong_rejected() {
+    let (_dir, store) = temp_store();
+    seed_two_mailboxes(&store);
+    let (port, _tx) = spawn_pop3(store, "plain").await;
+
+    let (mut r, mut w) = pop3_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "USER zoo@corp.example").await;
+    let _ = recv_line(&mut r).await;
+    // 多打空格（宽松客户端）——trim 臂命中。
+    w.write_all(b"PASS  plain \r\n").await.expect("write");
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("+OK"), "trim 臂宽容命中：{resp}");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261205-034 TRANSACTION 快照定格（Option 哨兵）
+// ---------------------------------------------------------------------------
+
+/// 空库快照不重建：STAT 定格 0 后新到信不可见，新会话可见。
+#[tokio::test]
+async fn pop3_empty_mailbox_snapshot_freezes_for_session() {
+    let (_dir, store) = temp_store();
+    store.addr_add("zoo@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_pop3(store.clone(), "").await;
+
+    let (mut r, mut w) = pop3_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "USER zoo@corp.example").await;
+    let _ = recv_line(&mut r).await;
+    // 空库首查定格 0。
+    send_line(&mut w, "STAT").await;
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("+OK 0 "), "空库 STAT：{resp}");
+    // 会话中途新到信。
+    store
+        .deliver(
+            "zoo@corp.example",
+            "From: a@x.com\r\nSubject: late\r\n\r\nx\r\n",
+        )
+        .unwrap();
+    // 同会话再查：仍定格 0（修复前 is_empty() 哨兵每命令重建 → 中途新信可见）。
+    send_line(&mut w, "STAT").await;
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("+OK 0 "), "快照必须定格：{resp}");
+    send_line(&mut w, "LIST").await;
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("+OK 0 "), "LIST 同款定格：{resp}");
+    // 新会话可见。
+    drop((r, w));
+    let (mut r, mut w) = pop3_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "USER zoo@corp.example").await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "STAT").await;
+    let resp = recv_line(&mut r).await;
+    assert!(resp.starts_with("+OK 1 "), "新会话见新信：{resp}");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261205-036 RETR/TOP 回源重定位
+// ---------------------------------------------------------------------------
+
+/// 会话中途 mark_read（new→cur 平移）后 RETR 仍可读（回源按 id 重定位）。
+#[tokio::test]
+async fn pop3_retr_survives_mid_session_mark_read() {
+    let (_dir, store) = temp_store();
+    store.addr_add("zoo@corp.example", &domains()).unwrap();
+    let id = store
+        .deliver(
+            "zoo@corp.example",
+            "From: a@x.com\r\nSubject: moved\r\n\r\nbody-here\r\n",
+        )
+        .unwrap();
+    let (port, _tx) = spawn_pop3(store.clone(), "").await;
+
+    let (mut r, mut w) = pop3_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "USER zoo@corp.example").await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "STAT").await;
+    assert!(recv_line(&mut r).await.starts_with("+OK 1 "));
+    // dashboard 侧把信标已读（文件 new→cur 平移——快照路径失效）。
+    store.mark_read(&id).unwrap();
+    // 修复前 RETR 按快照旧路径读 → -ERR message unreadable。
+    send_line(&mut w, "RETR 1").await;
+    let head = recv_line(&mut r).await;
+    assert!(head.starts_with("+OK"), "平移后 RETR 须回源可读：{head}");
+    let payload = read_multiline(&mut r).await;
+    assert!(payload.contains("body-here"), "载荷完整：{payload:?}");
+    // TOP 同臂。
+    send_line(&mut w, "TOP 1 5").await;
+    let head = recv_line(&mut r).await;
+    assert!(head.starts_with("+OK"), "平移后 TOP 须回源可读：{head}");
+    let _ = read_multiline(&mut r).await;
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261205-035 list query 解析 + server_start override 按段合并
+// ---------------------------------------------------------------------------
+
+/// parse_list_query：空 = 全默认（契约「空 = 默认主库全量」）；坏 JSON 诚实 Err。
+#[test]
+fn parse_list_query_shapes() {
+    use crate::store::parse_list_query;
+    let q = parse_list_query("").unwrap();
+    assert_eq!(q.mailbox, None);
+    assert!(!q.unread_only);
+    assert_eq!(q.limit, None);
+    let q = parse_list_query("   ").unwrap();
+    assert_eq!(q.mailbox, None);
+    let q = parse_list_query("{}").unwrap();
+    assert_eq!(q.mailbox, None);
+    let q = parse_list_query(r#"{"limit":3,"unread_only":true}"#).unwrap();
+    assert_eq!(q.limit, Some(3));
+    assert!(q.unread_only);
+    assert!(parse_list_query("not-json").is_err());
+}
+
+/// server_start override 按段在场合并：只带 smtp 段时 pop3 保持 init 配置
+/// （修复前整体替换把 pop3 静默打到 serde default enabled:false）。
+#[test]
+fn server_start_override_merges_per_section() {
+    use crate::MailConfig;
+    let base = MailConfig {
+        enabled: true,
+        smtp: SmtpSettings {
+            enabled: true,
+            port: 2525,
+            local_domains: domains(),
+            ..Default::default()
+        },
+        pop3: Pop3Settings {
+            enabled: true,
+            port: 1110,
+            password: "pw".into(),
+            ..Default::default()
+        },
+        client: ClientSettings::default(),
+    };
+    // 只带 smtp 段：smtp 覆盖、pop3 回落 base。
+    let (smtp, pop3) =
+        crate::resolved_face_cfgs(&base, r#"{"smtp":{"enabled":true,"port":2600}}"#).unwrap();
+    assert_eq!(smtp.port, 2600);
+    assert!(pop3.enabled, "缺席段必须回落 init 配置");
+    assert_eq!(pop3.password, "pw");
+    assert_eq!(pop3.port, 1110);
+    // 空 = 全 base。
+    let (smtp, pop3) = crate::resolved_face_cfgs(&base, "").unwrap();
+    assert!(smtp.enabled && pop3.enabled);
+    let (smtp, pop3) = crate::resolved_face_cfgs(&base, "  {}  ").unwrap();
+    assert!(smtp.enabled && pop3.enabled);
+    // null 段 = 回落 base（显式 null 不视作覆盖）。
+    let (smtp, pop3) = crate::resolved_face_cfgs(&base, r#"{"smtp":null}"#).unwrap();
+    assert!(smtp.enabled && pop3.enabled);
+    // 全段覆盖仍工作。
+    let (smtp, pop3) = crate::resolved_face_cfgs(
+        &base,
+        r#"{"smtp":{"enabled":false},"pop3":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert!(!smtp.enabled && !pop3.enabled);
+    // 坏 JSON = 诚实 Err。
+    assert!(crate::resolved_face_cfgs(&base, "not-json").is_err());
+    // 非对象形态 = 诚实 Err。
+    assert!(crate::resolved_face_cfgs(&base, "[1,2]").is_err());
+}

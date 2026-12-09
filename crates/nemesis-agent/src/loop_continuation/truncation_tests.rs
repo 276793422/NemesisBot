@@ -221,6 +221,7 @@ async fn run_continuation(
         None, // source_node
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
     outbound_rx
@@ -399,6 +400,7 @@ async fn run_continuation_with_ceiling(
         None,
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
     outbound_rx
@@ -471,4 +473,141 @@ fn test_bug20261121023_saturate_cap_u32_no_wraparound() {
     assert_eq!(saturate_cap_u32(u32::MAX as u64 + 1), u32::MAX);
     // 回归锚点：裸 as 的回绕形态与饱和形态必须可区分。
     assert_ne!((1u64 << 33) as u32, saturate_cap_u32(1 << 33));
+}
+
+/// BUG-20261208-075 横向同族锁：续行循环在 ceiling > u32::MAX（如 u64::MAX）且
+/// 初始 cap 已达 u32::MAX 时，不得把 effective_cap 虚升到 2*u32::MAX（wire
+/// 恒发 u32::MAX 却打伪装翻倍日志并污染报错 token_cap）。
+#[tokio::test]
+async fn bug_20261208_075_continuation_ceiling_above_u32_max_no_phantom_escalation() {
+    let _logs = capture_logs();
+    // 连续两轮空截断触发 empty_length_streak==2 收口：第 1 轮后进入升档检查，
+    // 修复前 effective_cap 虚升为 2*u32::MAX，第 2 轮终局文案报出 8589934590；
+    // 修复后封顶钳位到 u32::MAX，终局文案如实报 4294967295。
+    let provider = ScriptedProvider::new(vec![
+        truncated_empty_resp(u32::MAX),
+        truncated_empty_resp(u32::MAX),
+    ]);
+    let manager = ContinuationManager::new();
+    let task = format!("bug075_cont_{}", std::process::id());
+    manager
+        .save_continuation(
+            &task,
+            vec![make_message("user", "do work")],
+            "tc_0",
+            "web",
+            "chat-bug075",
+            "",
+            "",
+        )
+        .await;
+    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel(64);
+    handle_cluster_continuation(
+        &manager,
+        &task,
+        "task result",
+        false,
+        None,
+        &provider,
+        "test-model",
+        u32::MAX,
+        u64::MAX,
+        &HashMap::new(),
+        &outbound_tx,
+        None,
+        None,
+        true,
+        None,
+        None,
+        0.7,
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
+    )
+    .await;
+    assert_eq!(provider.call_count(), 2);
+    let out = outbound_rx.try_recv().expect("empty-streak outbound sent");
+    assert!(
+        out.content.contains(&u32::MAX.to_string()),
+        "终局文案应如实报告 u32::MAX 上限: {}",
+        out.content
+    );
+    assert!(
+        !out.content.contains(&(u32::MAX as u64 * 2).to_string()),
+        "不得出现超 u32::MAX 虚升档上限: {}",
+        out.content
+    );
+}
+
+/// BUG-20261208-068：续行轮 LlmRequestStarted 广播位点覆盖——B47 声称的
+/// 「与 ObserverEvent::LlmRequest 1:1 对齐」此前只覆盖 turn 路径两位点，
+/// 续行（cluster peer_chat 生产路径）对 WASM 观察者是系统性盲区。穿线
+/// sender 后续行每迭代一发（零内容体：只带计数/模型/轮次）。
+#[tokio::test]
+async fn bug_20261208_068_continuation_broadcasts_llm_request_started() {
+    let _logs = capture_logs();
+    let provider = ScriptedProvider::new(vec![full_resp("done")]);
+    let manager = ContinuationManager::new();
+    let task = format!("bug068_cont_{}", std::process::id());
+    manager
+        .save_continuation(
+            &task,
+            vec![
+                make_message("user", "do work"),
+                make_message("assistant", "working"),
+            ],
+            "tc_0",
+            "web",
+            "chat-bug068",
+            "",
+            "",
+        )
+        .await;
+    let (outbound_tx, _outbound_rx) = tokio::sync::mpsc::channel(64);
+    let (event_tx, mut event_rx) =
+        tokio::sync::broadcast::channel::<nemesis_types::agent::AgentEvent>(16);
+    handle_cluster_continuation(
+        &manager,
+        &task,
+        "task result",
+        false,
+        None,
+        &provider,
+        "test-model",
+        u32::MAX,
+        u64::MAX,
+        &HashMap::new(),
+        &outbound_tx,
+        None,
+        None,
+        true,
+        None,
+        None,
+        0.7,
+        Some(event_tx),
+    )
+    .await;
+    assert_eq!(provider.call_count(), 1, "单轮终局");
+
+    let mut seen = 0;
+    while let Ok(ev) = event_rx.try_recv() {
+        match ev {
+            nemesis_types::agent::AgentEvent::LlmRequestStarted {
+                session_key,
+                chat_id,
+                model,
+                message_count,
+                tool_count,
+                round,
+            } => {
+                assert_eq!(session_key, format!("continuation-{task}"));
+                assert!(chat_id.is_empty(), "零内容体纪律：chat_id 不出宿主");
+                assert_eq!(model, "test-model");
+                assert_eq!(tool_count, 0, "续行首轮工具数如实为 0");
+                assert_eq!(round, 1);
+                assert!(message_count >= 2, "消息计数如实: {message_count}");
+                seen += 1;
+            }
+            other => panic!("续行路径不该广播其他 agent 事件: {other:?}"),
+        }
+    }
+    assert_eq!(seen, 1, "续行每迭代恰发一枚 LlmRequestStarted");
 }

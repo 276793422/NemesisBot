@@ -747,3 +747,37 @@ async fn tls_garbage_ca_fails_pem_parse() {
         "错误应指向 PEM 解析: {err}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261206-072：`~` 前缀证书路径构造期展开（154 单一真相源）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn bug072_cert_paths_tilde_expand_at_construction() {
+    let mut cfg = mock_channel_config(1883, vec![]);
+    cfg.use_tls = true;
+    cfg.ca_cert_path = "~/certs/ca.pem".to_string();
+    cfg.client_cert_path = "~/certs/client.pem".to_string();
+    cfg.client_key_path = "~/certs/client.key".to_string();
+    let (tx, _rx) = tokio::sync::broadcast::channel(16);
+    let ch = MqttChannel::new(cfg, tx).expect("构造通过");
+    let expand = |s: &str| {
+        nemesis_config::expand_tilde(s)
+            .to_string_lossy()
+            .to_string()
+    };
+    assert_eq!(ch.config.ca_cert_path, expand("~/certs/ca.pem"));
+    assert_eq!(ch.config.client_cert_path, expand("~/certs/client.pem"));
+    assert_eq!(ch.config.client_key_path, expand("~/certs/client.key"));
+    assert!(!ch.config.ca_cert_path.starts_with('~'), "字面 ~ 应已展开");
+}
+
+#[tokio::test]
+async fn bug072_cert_paths_plain_form_unchanged() {
+    // 非 ~ 形态字节不变（展开 no-op 邻接契约锁）。
+    let mut cfg = mock_channel_config(1883, vec![]);
+    cfg.ca_cert_path = "/etc/mqtt/ca.pem".to_string();
+    let (tx, _rx) = tokio::sync::broadcast::channel(16);
+    let ch = MqttChannel::new(cfg, tx).expect("构造通过");
+    assert_eq!(ch.config.ca_cert_path, "/etc/mqtt/ca.pem");
+}

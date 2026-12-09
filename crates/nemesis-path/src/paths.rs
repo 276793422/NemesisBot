@@ -643,8 +643,11 @@ pub fn resolve_agent_home_in_workspace(workspace: &Path, agent_id: &str) -> Path
 /// 在场）或 `agents/{id}/home`（类型段 None = 存量扁平位，拍板 4 永久
 /// 保留）。类型段值域 = `nemesis_path::session_kind::TYPE_SEGMENTS` 八值
 /// （chat/project/im/cluster/board/workflow/acp/heartbeat——固定小写词，
-/// 与自建 agent 的 hex id 同层不撞名）。`agent_id` 消毒同
-/// [`resolve_agent_home_in_workspace`]（单一真相源，白名单替换）。
+/// 与自建 agent 的 hex id 同层不撞名），并按该白名单收窄：白名单外一律
+/// 落存量扁平位——类型段是路径组件，调用方传入的值未必可信（如从盘上
+/// 清单取值），`..`/绝对路径形态进不了 join（BUG-20261206-095）。
+/// `agent_id` 消毒同 [`resolve_agent_home_in_workspace`]（单一真相源，
+/// 白名单替换）。
 ///
 /// 注意：`None` 臂（扁平位）是**会话**存量语义（2026-11-30 实体 home
 /// 收口后实体不再落扁平位——实体走 [`resolve_agent_home_in_workspace`]
@@ -656,12 +659,12 @@ pub fn resolve_typed_agent_home_in_workspace(
     agent_id: &str,
 ) -> PathBuf {
     let id = nemesis_utils::sanitize::sanitize_agent_id(agent_id);
-    match type_segment {
-        Some(t) if !t.is_empty() => resolve_agents_root_in_workspace(workspace)
+    match type_segment.filter(|t| crate::session_kind::is_valid_type_segment(t)) {
+        Some(t) => resolve_agents_root_in_workspace(workspace)
             .join(t)
             .join(id)
             .join(HOME_SEGMENT),
-        _ => resolve_agents_root_in_workspace(workspace)
+        None => resolve_agents_root_in_workspace(workspace)
             .join(id)
             .join(HOME_SEGMENT),
     }
@@ -1281,6 +1284,12 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
 /// 快照/恢复旧链文件会把链尾回卷造成断链，且链文件不该出现在用户可
 /// rewind 的快照面；fs_watcher 把链追加当外部修改注入上下文；@补全把
 /// 链段当项目文件列出）。
+/// 补 `sessions`（BUG-20261206-093：SessionStore 每轮 save / todowrite /
+/// chat_dedup sidecar 全落此目录且都不是 write_file 族工具写——self-write
+/// 窗口不覆盖，漏表=每轮把系统自己的写谎报成「外部修改（非本会话操作）」
+/// 注入 `<external_changes>`，并挤占 ≤32 缓冲逐出真外部变更）。
+/// 补 `state`（同族：gateway.json 等运行时状态，布局定义即运行时属主，
+/// 见 [`resolve_state_dir_in_workspace`]）。
 pub const WORKSPACE_IGNORED_DIRS: &[&str] = &[
     ".git",
     "node_modules",
@@ -1308,6 +1317,11 @@ pub const WORKSPACE_IGNORED_DIRS: &[&str] = &[
     // 上下文、@补全会把树内固定名（chat_log.jsonl/todo.json 等）当项目
     // 文件列出——整树属主，与 logs 同款忽略。
     "agents",
+    // BUG-20261206-093：运行时状态/会话恢复目录（SessionStore 每轮 save、
+    // todowrite、chat_dedup sidecar、gateway.json），非项目内容，与 logs
+    // 同款整树忽略。
+    "sessions",
+    "state",
 ];
 
 /// 文件扩展名忽略（如 `*.jsonl` 会话流水、sqlite 主/侧车文件）。

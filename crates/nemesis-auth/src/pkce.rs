@@ -4,10 +4,28 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 
 /// PKCE code pair.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PkceCodes {
     pub code_verifier: String,
     pub code_challenge: String,
+}
+
+// BUG-20261207-010:code_verifier 是 RFC 7636 凭据(challenge 本就是公开值),
+// Debug 手写脱敏(SEC-002 纪律)。
+impl std::fmt::Debug for PkceCodes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |s: &str| {
+            if s.is_empty() {
+                "<empty>"
+            } else {
+                "<redacted>"
+            }
+        };
+        f.debug_struct("PkceCodes")
+            .field("code_verifier", &redact(&self.code_verifier))
+            .field("code_challenge", &self.code_challenge)
+            .finish()
+    }
 }
 
 /// Generate a new PKCE code pair.

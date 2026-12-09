@@ -78,15 +78,20 @@ type PublishPluginManager = nemesis_plugins_wasm::registry::PluginManager;
 #[cfg(not(feature = "plugins-wasm"))]
 enum PublishPluginManager {}
 
-/// 发布协议声明（flow 模板 publish 步 args 解析产物；哑结构——全部是渲染
-/// 后的字面量，宿主不做任何域解释）。域剥离批 C-3：创建/对账的 op 名、
-/// args 形状、结果引用路径、匹配比较式全部来自模板声明。
+/// 发布协议声明（flow 模板 publish 步 args 解析产物；哑结构——全部是
+/// 模板字面量 + token 表，宿主不做任何域解释）。域剥离批 C-3：创建/对账
+/// 的 op 名、args 形状、结果引用路径、匹配比较式全部来自模板声明。
 #[derive(Debug)]
 pub(crate) struct PublishProtocol {
     /// 创建发布条目的 connector op（如 `create_pull`——域知识在模板）。
     pub create_op: String,
-    /// 创建 op 的请求体（模板声明 + parse 期 token 渲染；值恒为字符串）。
+    /// 创建 op 的请求体（模板字面量；执行期经统一 lookup 单遍渲染，值恒
+    /// 为字符串）。
     pub create_args: BTreeMap<String, String>,
+    /// 实例侧事实 token 表（BUG-20261207-026：`{{title}}`/`{{ext_key}}`/
+    /// `{{board_issue}}` 等解析值原样透传——publish 执行期并入统一 lookup
+    /// **单遍**渲染；外部文本进值后无人重扫，两遍渲染注入面归零）。
+    pub instance_tokens: BTreeMap<String, String>,
     /// 结果 JSON 中取「外部条目号」的 JSON path（`$.number` 形态）。
     pub result_ref: String,
     /// 结果 JSON 中取「人读链接」的 JSON path（缺席 = 不取链接）。
@@ -113,6 +118,7 @@ impl Default for PublishProtocol {
         Self {
             create_op: String::new(),
             create_args: BTreeMap::new(),
+            instance_tokens: BTreeMap::new(),
             result_ref: String::new(),
             result_url: None,
             reconcile_op: String::new(),
@@ -134,6 +140,27 @@ impl Default for PublishProtocol {
 pub(crate) enum OpRoute {
     Native(String),
     Plugin { slug: String, op: String },
+}
+
+/// 发布模板统一渲染 lookup（BUG-20261207-026）：运行时四键优先（commit/
+/// base_sha/branch/task_id——git 步之后才存在的事实），实例侧事实表兜底
+/// （`{{title}}` 等）；两者皆无 = None（token 原样保留，渲染原语契约）。
+/// 配 [`crate::flow_proto::render_tokens`] 单遍使用——插入值不回扫，外部
+/// 文本（issue 标题等）中的 `{{...}}` 不会被二次展开。
+pub(crate) fn publish_token_lookup<'a>(
+    commit: &'a str,
+    base_sha: &'a str,
+    branch: &'a str,
+    task_id: &'a str,
+    instance_tokens: &'a BTreeMap<String, String>,
+) -> impl Fn(&str) -> Option<String> + 'a {
+    move |key: &str| match key {
+        "commit" => Some(commit.to_string()),
+        "base_sha" => Some(base_sha.to_string()),
+        "branch" => Some(branch.to_string()),
+        "task_id" => Some(task_id.to_string()),
+        other => instance_tokens.get(other).cloned(),
+    }
 }
 
 /// `plugin:<slug>:<op>` 步骤引用解析（cfg 双版，R8 复评整改）：wasm 形态
@@ -717,17 +744,21 @@ pub(crate) async fn publish_task_delivery(
         }
     }
 
-    // ⑤ 发布条目创建 + unknown 对账。运行期 token 第二遍渲染（git 步之后
-    // commit/base_sha 才存在；branch/task_id 幂等重渲；未知 token 保持字面
-    // 量——渲染原语契约，畸形声明由解析期校验兜底）。
+    // ⑤ 发布条目创建 + unknown 对账。运行期 token 统一**单遍**渲染
+    //（BUG-20261207-026：运行时四键 + 实例侧事实表合并 lookup——不存在
+    // 「第二遍」；渲染插入值不回扫，外部文本中的 {{...}} 保持字面量）。
+    // 未知 token 原样保留（渲染原语契约，畸形声明由解析期校验兜底）。
     let rt = |tpl: &str| {
-        crate::flow_proto::render_tokens(tpl, |key: &str| match key {
-            "commit" => Some(commit_hex.clone()),
-            "base_sha" => Some(expected_base.clone()),
-            "branch" => Some(branch.clone()),
-            "task_id" => Some(task_id.clone()),
-            _ => None,
-        })
+        crate::flow_proto::render_tokens(
+            tpl,
+            publish_token_lookup(
+                &commit_hex,
+                &expected_base,
+                &branch,
+                &task_id,
+                &protocol.instance_tokens,
+            ),
+        )
     };
     let mut create_args = serde_json::Map::new();
     for (k, v) in &protocol.create_args {

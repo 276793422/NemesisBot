@@ -623,7 +623,10 @@ async fn test_callback_message_json_post_publishes_inbound() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
-    let v: serde_json::Value = resp.json().await.unwrap();
+    let v: serde_json::Value =
+        nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+            .await
+            .unwrap();
     assert_eq!(v["errcode"], 0);
 
     // bus 侧收到结构化入站消息

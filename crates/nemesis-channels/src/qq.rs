@@ -84,11 +84,18 @@ impl Default for QQConfig {
 }
 
 /// QQ access token response.
-#[derive(Debug, Deserialize)]
-struct AccessTokenResponse {
-    access_token: Option<String>,
-    expires_in: Option<u64>,
+// BUG-20261207-002:access_token 是凭据,Debug 走脱敏宏(SEC-002 纪律)。
+#[derive(Deserialize)]
+pub(crate) struct AccessTokenResponse {
+    pub(crate) access_token: Option<String>,
+    pub(crate) expires_in: Option<u64>,
 }
+
+crate::debug_redact::impl_redacted_debug!(AccessTokenResponse {
+    plain { expires_in }
+    secret {}
+    opt_secret { access_token }
+});
 
 /// QQ WebSocket gateway response.
 #[derive(Debug, Deserialize)]
@@ -321,10 +328,10 @@ impl QQChannel {
         // 吞成 Ok(空串)——HTTP 真因（401/403）消失，下游只剩误导性的
         // "QQ access token not available"。显式回报 HTTP 状态。
         let status = resp.status();
-        let body: AccessTokenResponse = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("QQ auth parse failed: {e}")))?;
+        let body: AccessTokenResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| NemesisError::Channel(format!("QQ auth parse failed: {e}")))?;
         if !status.is_success() {
             return Err(NemesisError::Channel(format!(
                 "QQ auth failed: HTTP {status}"
@@ -515,7 +522,12 @@ impl QQChannel {
                         }
                     };
 
-                    let body: AccessTokenResponse = match resp.json().await {
+                    let body: AccessTokenResponse = match nemesis_utils::http_cap::read_json_capped(
+                        resp,
+                        crate::base::API_JSON_BODY_CAP,
+                    )
+                    .await
+                    {
                         Ok(b) => b,
                         Err(e) => {
                             warn!(error = %e, "[QQChannel] auth parse failed, backing off");
@@ -573,7 +585,12 @@ impl QQChannel {
                         continue;
                     }
 
-                    let body: WsGatewayResponse = match resp.json().await {
+                    let body: WsGatewayResponse = match nemesis_utils::http_cap::read_json_capped(
+                        resp,
+                        crate::base::API_JSON_BODY_CAP,
+                    )
+                    .await
+                    {
                         Ok(b) => b,
                         Err(e) => {
                             warn!(error = %e, "[QQChannel] gateway parse failed, backing off");

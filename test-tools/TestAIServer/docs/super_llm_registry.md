@@ -57,12 +57,13 @@ super-llm 是**单模型多场景路由器**：按全历史 user 消息标记扫
 | `<KB_TEST>` + 谓词 `# 天工` | 知识库重定向（read/write/edit 工具调用；tool 轮 `KB_DECL=<bool> KB_RESULT=…`）。谓词 = 声明注入面镜像（任意消息任意角色——与来源模型「不挑注入形态」同构）。约束与旧模型相同：勿在 kb 声明工作区跑非 kb 场景 | testai-kb-1.0 | `<KB_TEST>{"op":"read","path":"docs/a.md"}</KB_TEST>`；声明经 system-reminder 到达 |
 | `<EXPERT_E2E`（不带闭括号）/ `*_CHILD_TASK` | 集群职能框架双角色：master spawn 调用（:EXPERT/:ADHOC/:PLAIN 变体）；子代理职能对话机 | testai-expert-1.0 | `<EXPERT_E2E:EXPERT> 发车` / `EXPERT_CHILD_TASK 实现…` |
 | `<STEER_E2E>` / `STEER_CHILD_TASK` / `[父代理指令]` | 子代理飞行中驾驶双角色：master spawn 后台子代理（park 停等）；子代理 list_dir 保活轮换 + ≥12 轮 `STEER_TIMEOUT`；注入轮 `STEER_OK:<原文>`。**委托壳内 sleep 1s 复刻来源模型 Delay()**（bench 注入窗口依赖轮距） | testai-steer-1.0 | `bench: <STEER_E2E> 派子代理` / `STEER_CHILD_TASK 调查…` |
-| `LOOPBENCH:FINISH/PARK/ESTOP` | durable loop 三流（唤醒轮「[循环:」消息引用 goal 原文 → 标记每轮在场）；排程是 loop_wakeup 工具调用参数（模型 Process 内零 sleep） | testai-loop-1.0 | `LOOPBENCH:FINISH 目标：…` |
+| `LOOPBENCH:FINISH/PARK/ESTOP/SELF` | durable loop 四流（唤醒轮「[循环:」消息引用 goal 原文 → 标记每轮在场；SELF=单 turn 自建→暂停→删除）；排程是 `loops` 单工具 action=wakeup 参数（模型 Process 内零 sleep） | testai-loop-1.0 | `LOOPBENCH:FINISH 目标：…` |
 | `BOOTFLOW:HAPPY/WL/ESTOP` | agent 自举插件三流（propose 审批卡→热装→立即调用；白名单拒绝；急停兜底） | testai-bootstrap-1.0 | `BOOTFLOW:HAPPY 开始` |
 | `MEMSTORE:` / `MEMQUERY:` / `MEMFORGET:` | 记忆三操作（store 载荷是 JSON 字符串数组；回执轮 `MEMRECEIPT:`） | testai-mem-1.0 | `MEMSTORE: ["事实一","事实二"]` |
 | `描述这张图` | 视觉回程：统计全部非空 image_url parts → `VISION_OK:<n>` / `NO_IMAGE`（覆盖 agent-bench + e2e V6/V6N 三驱动） | testai-vision-1.0 | `bench: 描述这张图`（可带图片 Parts） |
 | `bench docs 探针` | 工作区指令水合：DOCSLIFT_PROTOCOL_V1 经 AGENTS.md 水合进包装消息（激活扫描跳包装）——**路由锚 = 探针用户消息文本**（双臂在场）；DOCS 计数由委托复刻 → `DOCS_OK:<n>` / `DOCS_MISSING:1` | testai-docslift-1.0 | `bench docs 探针：报告 DOCS 状态` |
 | `bench 标识符登记` / `bench 第二轮` / `bench 第三轮` + 谓词（system/真实 user 含摘要指令标记） | 压缩标识符存活双模式：chat 探针 → `IDS_SEEN:<csv>`/`IDS_NONE`；摘要指令（谓词命中）→ 核「标识符保全」规则在场 → `SUMMARY_IDS:<csv>`/`SUMMARY_IDS_NONE`/规则缺席 `SUMMARY_RULE_MISSING`。谓词先行裁决防「摘要指令+历史转录含旧标记」被误路由到 8.5 | testai-sum-1.0 | `bench 标识符登记：issue NB-42 …`；压缩请求走谓词 |
+| `EVTBENCH:ADD/WATCH/CLEANUP` | events 会话自管工具全链（ADD=action=add 建规则；注入轮「[事件:」消息带 完整载荷 路径 → read_file 记录 → history 对账 → `CHAIN_OK`；CLEANUP=delete 用户规则被拒→删自建→list 空 → `CLEANED`）。注入模板自带 :WATCH marker 保持续路由 | testai-events-tool-1.0 | `bench events: EVTBENCH:ADD 建规则` |
 
 ## 流控扩展（非场景，模型级接口）
 

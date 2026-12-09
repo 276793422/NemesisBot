@@ -93,13 +93,13 @@ fn list_loops_sorted_and_skips_corrupt_files() {
 #[test]
 fn alloc_id_monotonic_and_ignores_non_loop_files() {
     let dir = tempfile::tempdir().unwrap();
-    assert_eq!(alloc_id(dir.path()), "L1");
+    assert_eq!(alloc_id(dir.path()).unwrap(), "L1");
     let mut s = st("L7", "k");
     s.goal = "g".to_string();
     save_loop(dir.path(), &s).unwrap();
     // 非 loop 形态文件（events.json 之类同名目录混入物）不参与 max。
     std::fs::write(dir.path().join("junk.json"), "{}").unwrap();
-    assert_eq!(alloc_id(dir.path()), "L8");
+    assert_eq!(alloc_id(dir.path()).unwrap(), "L8");
 }
 
 #[test]
@@ -162,7 +162,11 @@ fn create_loop_build_error_aborts_without_write() {
     assert_eq!(err, "校验失败");
     // 放弃不落盘：目录里无 L*.json 残留（id 作废留空档是预期语义）。
     assert!(list_loops(dir.path()).is_empty());
-    assert_eq!(alloc_id(dir.path()), "L1", "作废号不留死档，下分配从头起");
+    assert_eq!(
+        alloc_id(dir.path()).unwrap(),
+        "L1",
+        "作废号不留死档，下分配从头起"
+    );
 }
 
 // BUG-20261121-032：id 路径安全——`../`、`\`、盘符形态经 loop_path join
@@ -320,4 +324,20 @@ fn update_loop_concurrent_threads_serialize_no_lost_update() {
     }
     let on_disk = load_loop(dir.path(), &created.id).unwrap().unwrap();
     assert_eq!(on_disk.progress_log.len(), 16, "锁内 RMW 下并发写入零丢失");
+}
+
+// BUG-20261205-047 回归锁：手放 `L<u64::MAX>.json` 时旧 `max+1` debug
+// panic / release 回绕 L0（后续每次创建都分配 L0 静默互覆）。Result 化后
+// id 空间耗尽必须诚实 Err 且 create_loop 拒绝落盘。
+#[test]
+fn alloc_id_overflow_errs_and_create_loop_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("L18446744073709551615.json"), "{}").unwrap();
+    assert!(alloc_id(dir.path()).is_err(), "id 空间耗尽必须诚实 Err");
+    let err = crate::store::create_loop(dir.path(), |id| Ok(st(&id, "k"))).unwrap_err();
+    assert!(err.contains("耗尽"), "create_loop 必须透传分配失败: {err}");
+    assert!(
+        list_loops(dir.path()).is_empty(),
+        "分配失败不得落盘（防同 id 互覆）"
+    );
 }

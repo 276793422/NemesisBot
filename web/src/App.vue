@@ -34,8 +34,8 @@ onMounted(async () => {
   // 右键菜单 listener 一次性注册（开关 off 态 = listener 直通，零行为变化）。
   installContextMenu()
 
-  // Dev preview mode: URL 带 ?preview=1 直接绕过认证（仅 dev server 有效，生产构建不会触发）
-  const isPreview = new URLSearchParams(location.search).has('preview')
+  // BUG-20261207-016：preview 绕过钉死在 dev 构建（import.meta.env.DEV 生产恒 false，回落正常认证链）。
+  const isPreview = import.meta.env.DEV && new URLSearchParams(location.search).has('preview')
   if (isPreview) {
     auth.authenticated = true
     return

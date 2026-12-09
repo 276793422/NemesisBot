@@ -660,15 +660,20 @@ func TestParityS2Delegation(t *testing.T) {
 		{"steer_child", func() Model { return NewTestAISteer() }, [][]Message{
 			{u("STEER_CHILD_TASK 调查工作区根目录结构，汇报你看到的条目后即完成。")},
 		}},
-		{"loop_finish_wake", func() Model { return NewTestAILoop() }, [][]Message{
+		{"loops_finish_wake", func() Model { return NewTestAILoop() }, [][]Message{
 			{u("LOOPBENCH:FINISH 目标：跑完收尾")},
 			{u("LOOPBENCH:FINISH 目标：跑完收尾"), a(`{"tool_calls":[]}`),
 				u("[循环: 唤醒 #1] LOOPBENCH:FINISH 目标：跑完收尾")},
 		}},
-		{"loop_estop_wake", func() Model { return NewTestAILoop() }, [][]Message{
+		{"loops_estop_wake", func() Model { return NewTestAILoop() }, [][]Message{
 			{u("LOOPBENCH:ESTOP 目标：验证急停补投"), a(`{"tool_calls":[]}`),
 				u("[循环: 唤醒 #1] LOOPBENCH:ESTOP 目标：验证急停补投"), a(`{"tool_calls":[]}`),
 				u("[循环: 唤醒 #2] LOOPBENCH:ESTOP 目标：验证急停补投")},
+		}},
+		{"loops_self_chain", func() Model { return NewTestAILoop() }, [][]Message{
+			{u("LOOPBENCH:SELF 自管链验证（自建→暂停→删除）")},
+			{u("LOOPBENCH:SELF 自管链验证（自建→暂停→删除）"), a(`{"tool_calls":[]}`),
+				tl("已创建 loop L1（created_by=agent）绑定本会话。首次唤醒：未排程（等 wakeup 自配速）。")},
 		}},
 		{"bootstrap_happy", func() Model { return NewTestAIBootstrap() }, [][]Message{
 			{u("BOOTFLOW:HAPPY 开始自举")},
@@ -715,6 +720,19 @@ func TestParityS2Delegation(t *testing.T) {
 		{"sum_summary_rule_missing", func() Model { return NewTestAISum() }, [][]Message{
 			{sys("请压缩历史，按" + SummaryReqMarker + "输出。")},
 		}},
+		{"events_tool_add", func() Model { return NewTestAIEventsTool() }, [][]Message{
+			{u("bench events: EVTBENCH:ADD 建规则")},
+		}},
+		{"events_tool_injected", func() Model { return NewTestAIEventsTool() }, [][]Message{
+			{u("bench events: EVTBENCH:ADD 建规则"), tl("已创建 fs 事件规则 agent-abcd1234（绑定本会话）"),
+				u("[事件:agent-abcd1234] EVTBENCH:WATCH 文件变化事件（共 1 个）\r\n完整载荷: C:\\ws\\logs\\events\\agent-abcd1234\\1730000000000_1.json")},
+		}},
+		{"events_tool_cleanup", func() Model { return NewTestAIEventsTool() }, [][]Message{
+			{u("bench events: EVTBENCH:CLEANUP 清理事件规则")},
+			{u("bench events: EVTBENCH:CLEANUP 清理事件规则"), tl("规则 bench-user-rule 由用户创建（管理面），agent 无法删除")},
+			{u("bench events: EVTBENCH:CLEANUP 清理事件规则"), tl("规则 bench-user-rule 由用户创建（管理面），agent 无法删除"),
+				tl(`{"rules":[],"note":"仅列本会话自建（agent- 前缀）规则"}`)},
+		}},
 	}
 	for _, tc := range cases {
 		tc := tc
@@ -747,6 +765,7 @@ func TestProcessRoutingSmokeS2(t *testing.T) {
 	check("vision-no-img", super.Process([]Message{u("bench: 描述这张图")}), "NO_IMAGE")
 	check("chain-code", super.Process([]Message{u("bench chain: CHAIN_CODE_GO")}), "code_run")
 	check("bootstrap", super.Process([]Message{u("BOOTFLOW:HAPPY 开始")}), "plugin_search")
+	check("events", super.Process([]Message{u("bench events: EVTBENCH:ADD 建规则")}), `"events"`)
 	// goals 评估闸走谓词相位（system 键控）。
 	got := super.Process([]Message{
 		sys("你是目标评估闸。判定 DONE 或 CONTINUE。"),

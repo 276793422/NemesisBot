@@ -316,7 +316,15 @@ impl CredentialResponder for WebCredentialBroker {
 
 /// 写一条凭据进 vault。返回是否为覆盖（轮换）。卡片提交 = 显式轮换意图，
 /// 不做 force 二次确认（模块头注）。
+///
+/// RMW 串行锁（BUG-20261209-022）：open→set→save 整文件读改写，与 WSAPI
+/// vault.set / B4 writer / WASM secret-set 同文件并发——共用
+/// `nemesis_security::vault::VAULT_IO_LOCK` 单一真相源（本位点 10-18
+/// 引入，早于 10-24 RMW 横扫，当轮清单漏列）。
 fn persist_credential(workspace: &Path, alias: &str, value: &str) -> Result<bool, String> {
+    let _io = nemesis_security::vault::VAULT_IO_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let path = nemesis_path::resolve_vault_path_in_workspace(workspace);
     let passphrase = std::env::var("NEMESISBOT_VAULT_PASSPHRASE")
         .ok()

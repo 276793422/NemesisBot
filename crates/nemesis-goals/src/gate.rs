@@ -188,6 +188,7 @@ pub fn build_round_message(id: &str, round: u64, max_rounds: u64, gap: Option<&s
 ///
 /// 保护面（仅 WriteDelete family 消费，读放行）：
 /// - `config/goals.json` 注册表恒拒（agent 无状态写面）；
+/// - `config/` 目录节点本身恒拒（父目录删除连带注册表，BUG-20261206-073）；
 /// - `goals/{id}.goal.md` 人建拒（只读，改走 Dashboard）、agent 自建放行；
 /// - `goals/{id}.evals.jsonl` 评估台账恒拒；
 /// - `goals/` 下其余任何路径（杂散新文件/子目录）与 `goals` 目录本身
@@ -224,9 +225,19 @@ pub fn fence_denial(
                 _ => Some("goals/ 目录内不允许子目录或批量写入".to_string()),
             }
         }
-        ["config", name] if name.eq_ignore_ascii_case(GOALS_REGISTRY_FILE) => {
-            Some("目标注册表（config/goals.json）由系统维护，agent 不可写".to_string())
-        }
+        // BUG-20261206-073：config 目录节点同拒（delete_dir 整删连带注册表，
+        // goals 目录节点同款防护）+ 头段大小写折叠（消费方 canonicalize 返回
+        // 磁盘真实大小写，Windows 盘上 Config/ 与 config/ 同目录；goals
+        // 头段同域先例）。
+        [head, rest @ ..] if head.eq_ignore_ascii_case("config") => match rest {
+            [] => {
+                Some("config/ 目录由系统维护（含目标注册表），agent 不可整体删除或重建".to_string())
+            }
+            [name] if name.eq_ignore_ascii_case(GOALS_REGISTRY_FILE) => {
+                Some("目标注册表（config/goals.json）由系统维护，agent 不可写".to_string())
+            }
+            _ => None,
+        },
         _ => None,
     }
 }

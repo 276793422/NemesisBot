@@ -89,9 +89,10 @@ impl ImportReport {
 /// zero plaintext leakage.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KeySource {
-    /// `"env"` | `"yaml"` | `"inline"` | `"none"`.
+    /// `"env"` | `"yaml"` | `"vault"` | `"inline"` | `"none"`.
     pub kind: String,
-    /// `env:` → the VAR name; `yaml:` → the alias; `inline`/`none` → empty.
+    /// `env:` → the VAR name; `yaml:`/`vault:` → the alias; `inline`/`none` → empty.
+    /// （BUG-20261205-069：值集原文漏 `vault`。）
     #[serde(rename = "ref")]
     pub reference: String,
 }

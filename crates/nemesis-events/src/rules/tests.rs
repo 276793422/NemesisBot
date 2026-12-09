@@ -334,6 +334,14 @@ fn probe_rules_require_type_target_interval_and_timeout() {
         probe_rule(Some("http"), Some("https://a.example.com"), Some(4), None),
         // timeout=0（永不超时）
         probe_rule(Some("http"), Some("https://a.example.com"), None, Some(0)),
+        // timeout 超上界（BUG-20261205-015：超大值同为「永不超时」——探测
+        // 任务被静默端点永久吊死且按周期无界堆积）
+        probe_rule(
+            Some("http"),
+            Some("https://a.example.com"),
+            None,
+            Some(3601),
+        ),
     ]);
     assert_eq!(
         out.rules.len(),
@@ -350,7 +358,15 @@ fn probe_rules_require_type_target_interval_and_timeout() {
     assert!(out.warnings.iter().any(|w| w.contains("probe_type")));
     assert!(out.warnings.iter().any(|w| w.contains("host:port")));
     assert!(out.warnings.iter().any(|w| w.contains("interval_secs")));
-    assert!(out.warnings.iter().any(|w| w.contains("timeout_secs=0")));
+    assert!(
+        out.warnings.iter().any(|w| w.contains("timeout_secs")),
+        "timeout=0 与 timeout=3601 都要被剔除"
+    );
+    assert_eq!(
+        out.warnings.len(),
+        10,
+        "7 条字段非法 + interval 下界 + timeout 两界"
+    );
 }
 
 #[test]

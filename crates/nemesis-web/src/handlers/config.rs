@@ -98,12 +98,27 @@ impl ModuleHandler for ConfigHandler {
             #[cfg(feature = "security")]
             "export" => {
                 let data = data.ok_or("missing data")?;
-                self.export(ctx, &data)
+                // BUG-20261208-057：export 全程同步盘 IO（白名单读 + zip 落盘
+                // + sync_all），移出 async worker。
+                let home = home.to_string();
+                let workspace = crate::handlers::require_workspace(ctx)?.to_string();
+                let version = ctx.state.version.clone();
+                tokio::task::spawn_blocking(move || {
+                    Self::export(&home, &workspace, &version, &data)
+                })
+                .await
+                .map_err(|e| format!("config.export task join failed: {e}"))?
             }
             #[cfg(feature = "security")]
             "import" => {
                 let data = data.ok_or("missing data")?;
-                self.import(ctx, &data)
+                // BUG-20261208-057：import 全程同步盘 IO（zip 解包 + 写前备份
+                // + 落盘，全程持 std 写串行锁），整段移出 async worker。
+                let home = home.to_string();
+                let workspace = crate::handlers::require_workspace(ctx)?.to_string();
+                tokio::task::spawn_blocking(move || Self::import(&home, &workspace, &data))
+                    .await
+                    .map_err(|e| format!("config.import task join failed: {e}"))?
             }
             _ => Err(format!("unknown command: config.{}", cmd)),
         }
@@ -326,7 +341,8 @@ fn classify_import_entry(name: &str) -> Option<ImportEntryKind> {
 }
 
 /// zip 条目名安全闸（分类前第一道）：拒 Windows 反斜杠分隔 / 绝对形态 /
-/// 盘符冒号 / `..` 段 / 空段。命中即 skipped（不炸整包——其余条目照常）。
+/// 盘符冒号 / `..` 段 / 空段 / Windows 保留设备名主干。命中即 skipped
+/// （不炸整包——其余条目照常）。
 #[cfg(feature = "security")]
 fn reject_import_entry_name(name: &str) -> Option<String> {
     if name.contains('\\') {
@@ -343,6 +359,15 @@ fn reject_import_entry_name(name: &str) -> Option<String> {
     }
     if name.split('/').any(|seg| seg.is_empty()) {
         return Some("empty path segment".into());
+    }
+    // BUG-20261208-058：保留设备名主干（纯词法闸此前拦不住 CON/NUL——
+    // 老系统写设备静默缺件、Win11 落真实文件；真相源 zip_util 跨平台一致拒绝）。
+    // BUG-20261209-009：闭包直呼函数 → 冗余闭包（redundant_closure 门禁红）。
+    if name
+        .split('/')
+        .any(nemesis_utils::zip_util::is_windows_reserved_stem)
+    {
+        return Some("windows reserved device name".into());
     }
     None
 }
@@ -476,12 +501,11 @@ impl ConfigHandler {
     /// 面不搬数据；read_dir 结果显式排序（顺序是平台实现细节）。
     #[cfg(feature = "security")]
     fn export(
-        &self,
-        ctx: &RequestContext,
+        home: &str,
+        workspace: &str,
+        version: &str,
         data: &serde_json::Value,
     ) -> Result<Option<serde_json::Value>, String> {
-        let home = require_home(ctx)?;
-        let workspace = crate::handlers::require_workspace(ctx)?;
         let include_persona = data
             .get("include_persona")
             .and_then(|v| v.as_bool())
@@ -562,7 +586,7 @@ impl ConfigHandler {
         let (level, _) = nemesis_config::resolve_security_level_checked(raw.as_ref());
         let manifest = serde_json::json!({
             "created_at": chrono::Utc::now().to_rfc3339(),
-            "app_version": ctx.state.version,
+            "app_version": version,
             "level": level.as_str(),
             "redacted": redact,
             "files": entries
@@ -625,12 +649,10 @@ impl ConfigHandler {
     /// marker 还原 + store 对账。全程持 config 写串行锁（与并发写者互斥）。
     #[cfg(feature = "security")]
     fn import(
-        &self,
-        ctx: &RequestContext,
+        home: &str,
+        workspace: &str,
         data: &serde_json::Value,
     ) -> Result<Option<serde_json::Value>, String> {
-        let home = require_home(ctx)?;
-        let workspace = crate::handlers::require_workspace(ctx)?;
         let raw_path = data
             .get("path")
             .and_then(|v| v.as_str())
@@ -880,17 +902,9 @@ pub async fn handle_config_zip_upload(
 
     // 落盘：uploads/cfg_{millis}_{seq:04x}.zip（写后关 fd 即落盘；同毫秒
     // 并发上传用进程内原子序号防互覆——image upload 同款）。
+    // BUG-20261208-057：mkdir+写盘移出 async worker（image upload 同款纪律）。
     let workspace = transfer_workspace(&state);
     let uploads_dir = nemesis_path::resolve_uploads_dir_in_workspace(&workspace);
-    std::fs::create_dir_all(&uploads_dir).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "error": "upload_dir_create_failed",
-                "message": format!("创建 uploads 目录失败: {}", e),
-            })),
-        )
-    })?;
     static CONFIG_ZIP_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let seq = CONFIG_ZIP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let id = format!(
@@ -899,26 +913,51 @@ pub async fn handle_config_zip_upload(
         seq & 0xffff
     );
     let dest = uploads_dir.join(&id);
-    std::fs::write(&dest, &body).map_err(|e| {
+    let body_len = body.len();
+    let dest = tokio::task::spawn_blocking(
+        move || -> Result<PathBuf, (StatusCode, Json<serde_json::Value>)> {
+            std::fs::create_dir_all(&uploads_dir).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": "upload_dir_create_failed",
+                        "message": format!("创建 uploads 目录失败: {}", e),
+                    })),
+                )
+            })?;
+            std::fs::write(&dest, &body).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": "write_failed",
+                        "message": format!("写入上传文件失败: {}", e),
+                    })),
+                )
+            })?;
+            Ok(dest)
+        },
+    )
+    .await
+    .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
-                "error": "write_failed",
-                "message": format!("写入上传文件失败: {}", e),
+                "error": "upload_task_failed",
+                "message": format!("上传落盘任务失败: {}", e),
             })),
         )
-    })?;
+    })??;
 
     tracing::info!(
         file = %dest.display(),
-        size = body.len(),
+        size = body_len,
         "[Config] config backup zip stored (pending import)"
     );
 
     Ok(Json(serde_json::json!({
         "id": id,
         "path": dest.to_string_lossy(),
-        "size": body.len(),
+        "size": body_len,
     })))
 }
 
@@ -966,9 +1005,11 @@ pub async fn handle_config_export_download(
 
     let workspace = transfer_workspace(&state);
     let path = workspace.join("logs").join("config_exports").join(raw);
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    // BUG-20261208-057：zip 读取移出 async worker（导出包可达导入整包上限）。
+    let read_path = path.clone();
+    let bytes = match tokio::task::spawn_blocking(move || std::fs::read(&read_path)).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             return (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({
@@ -978,12 +1019,22 @@ pub async fn handle_config_export_download(
             )
                 .into_response();
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({
                     "error": "read_failed",
                     "message": format!("读取导出包失败: {}", e),
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": "read_task_failed",
+                    "message": format!("读取导出包任务失败: {}", e),
                 })),
             )
                 .into_response();

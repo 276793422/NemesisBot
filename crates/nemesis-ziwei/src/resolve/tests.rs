@@ -48,6 +48,16 @@ fn find_in_pattern_longer_than_window() {
     assert_eq!(find_in(&[0x01, 0x02], &bytes, &mask), None);
 }
 
+#[test]
+fn match_at_and_find_in_reject_mismatched_lengths_without_panic() {
+    // BUG-20261209-006：bytes/mask 长度失配或 data 短于 pattern 时返回 false/None，不得 OOB panic 或截断误判。
+    assert_eq!(find_in(&[0x90, 0x90, 0x90], &[0x90], &[0, 1]), None);
+    assert_eq!(find_in(&[0x90, 0x90, 0x90], &[0x90, 0x90], &[1]), None);
+    assert!(!match_at(&[0x90], &[0x90, 0x90], &[1, 1]));
+    assert!(!match_at(&[0x90, 0x90], &[0x90], &[1, 1]));
+    assert!(!match_at(&[0x90, 0x90], &[0x90, 0x90], &[1]));
+}
+
 // ── conv_to_code ───────────────────────────────────────────────────────
 
 #[test]

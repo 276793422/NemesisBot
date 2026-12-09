@@ -448,10 +448,19 @@ pub fn validate_workspace_path(
         return Ok(resolved);
     }
     Err(format!(
-        "access denied: path '{}' is outside the workspace",
-        path
+        "access denied: path '{}' {}",
+        path, OUTSIDE_WORKSPACE_DENIAL_MARKER
     ))
 }
+
+/// `validate_workspace_path` 越界拒绝文案的稳定子串锚点（单一真相源）。
+///
+/// dispatch 侧 [`crate::r#loop::enrich_outside_workspace_denial`] 用此常量
+/// 识别文件/搜索/读图/LSP 工具触碰围栏外路径的拒绝错误，并在存在项目级
+/// `extra_dirs` 时附带允许访问的根目录清单；刻意与 `ExecTool` 的
+/// `"is outside workspace"`（无 `"the"`）区分，不对不支持 `extra_dirs` 的
+/// shell `cwd` 误报可访问清单。
+pub(crate) const OUTSIDE_WORKSPACE_DENIAL_MARKER: &str = "is outside the workspace";
 
 /// A tool that writes content to a file on disk.
 ///

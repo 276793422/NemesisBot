@@ -55,6 +55,177 @@ fn normalize_strips_unsafe_symbols() {
     assert_eq!(out, "测试");
 }
 
+// ---------------------------------------------------------------------------
+// BUG-20261207-039：有 ASCII 等价物的字符必须先归一再过滤，不能当白名单外
+// 字符丢弃（英文词界粘连 / 数字内容静默丢失）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn normalize_folds_whitespace_class_to_word_boundary() {
+    // 换行/回车/制表/NBSP/全角空格都是词界，不是非法字符
+    assert_eq!(normalize_tts_text("Hello\nWorld"), "Hello World");
+    assert_eq!(normalize_tts_text("Hello\r\nWorld"), "Hello World");
+    assert_eq!(normalize_tts_text("Hello\tWorld"), "Hello World");
+    assert_eq!(normalize_tts_text("Hello\u{00A0}World"), "Hello World");
+    assert_eq!(normalize_tts_text("Hello\u{3000}World"), "Hello World");
+}
+
+#[test]
+fn normalize_treats_whitespace_run_as_one_word_boundary() {
+    // 空格与空白类混排的游程 = 一个词界（不产生连续空格）
+    assert_eq!(normalize_tts_text("Hello \n World"), "Hello World");
+    assert_eq!(normalize_tts_text("Hello\n\t\u{00A0}World"), "Hello World");
+    assert_eq!(normalize_tts_text("Hello  World"), "Hello World");
+    // 首尾不是词界：行首/行尾空白不留悬空空格
+    assert_eq!(normalize_tts_text("\n\tHello World\r\n"), "Hello World");
+    assert_eq!(normalize_tts_text("  hello world  "), "hello world");
+}
+
+#[test]
+fn normalize_whitespace_run_keeps_cjk_space_rules() {
+    // 折成空格后照走既有三类规则：CJK 两侧不留空格，且规则看穿整个游程
+    assert_eq!(normalize_tts_text("你好\n世界"), "你好世界");
+    assert_eq!(normalize_tts_text("周五 \n下午"), "周五下午");
+    assert_eq!(normalize_tts_text("hello \n世界"), "hello世界");
+    assert_eq!(normalize_tts_text("hello  世界"), "hello世界");
+    // 被剥字符后的孤儿空格规则不变
+    assert_eq!(normalize_tts_text("你好😀\n世界"), "你好世界");
+    // 标点之间的空白不是词界：相邻标点去重照常生效
+    assert_eq!(normalize_tts_text("你好！\n，世界"), "你好!世界");
+    assert_eq!(normalize_tts_text("真的吗？ !"), "真的吗?");
+}
+
+#[test]
+fn normalize_folds_fullwidth_alnum_to_ascii() {
+    // 全角字母数字是内容：丢弃 = 静默丢内容（"共３个" → "共个"）
+    assert_eq!(normalize_tts_text("共３个文件"), "共3个文件");
+    assert_eq!(normalize_tts_text("版本Ｖ２发布"), "版本V2发布");
+    assert_eq!(
+        normalize_tts_text("Ｈｅｌｌｏ\u{3000}Ｗｏｒｌｄ"),
+        "Hello World"
+    );
+    // 全角空格是空白类：英文词界保留
+    assert_eq!(normalize_tts_text("hello\u{3000}world"), "hello world");
+}
+
+#[test]
+fn normalize_keeps_latin_word_boundary_after_stripped_char() {
+    // 被剥字符（emoji / markdown 星号 / 符号）对词界裁决透明：
+    // 两侧实字符都是非 CJK 时空格必须保留，否则单词粘连
+    assert_eq!(
+        normalize_tts_text("this is **very** important"),
+        "this is very important"
+    );
+    assert_eq!(normalize_tts_text("hello😀 world"), "hello world");
+    assert_eq!(
+        normalize_tts_text("I love pizza🍕 do you"),
+        "I love pizza do you"
+    );
+    assert_eq!(normalize_tts_text("hello 【world"), "hello world");
+    assert_eq!(normalize_tts_text("3😀 4"), "3 4");
+    // 后一个实字符是 CJK：即便中间隔着被剥字符，也不留 CJK 旁的空格
+    assert_eq!(normalize_tts_text("hello 【世界"), "hello世界");
+    assert_eq!(normalize_tts_text("abc😀 你好"), "abc你好");
+}
+
+#[test]
+fn fold_ascii_equivalent_boundaries() {
+    // 空白类 → ASCII 空格
+    assert_eq!(fold_ascii_equivalent('\n'), ' ');
+    assert_eq!(fold_ascii_equivalent('\u{3000}'), ' ');
+    // 全角 ASCII 字母数字区间边界（０９ ＡＺ ａｚ）
+    assert_eq!(fold_ascii_equivalent('０'), '0');
+    assert_eq!(fold_ascii_equivalent('９'), '9');
+    assert_eq!(fold_ascii_equivalent('Ａ'), 'A');
+    assert_eq!(fold_ascii_equivalent('Ｚ'), 'Z');
+    assert_eq!(fold_ascii_equivalent('ａ'), 'a');
+    assert_eq!(fold_ascii_equivalent('ｚ'), 'z');
+    // 区间外原样返回：汉字、半角、全角标点/符号（交由既有映射与安全过滤处置）
+    assert_eq!(fold_ascii_equivalent('汉'), '汉');
+    assert_eq!(fold_ascii_equivalent('a'), 'a');
+    assert_eq!(fold_ascii_equivalent('：'), '：');
+    assert_eq!(fold_ascii_equivalent('（'), '（');
+    assert_eq!(fold_ascii_equivalent('％'), '％');
+}
+
+// ---------------------------------------------------------------------------
+// 性质测试：任意输入下归一输出的不变量 + 幂等。字母表覆盖白名单内各类字符
+// 与各类被剥/折叠字符；穷举长度 ≤3 + 确定性伪随机长串（无 rand 依赖）。
+// ---------------------------------------------------------------------------
+
+/// 探针字母表：拉丁字母数字 / CJK / 全角与半角标点 / 各类空白 / 被剥符号 / 全角字母数字
+const PROBE_ALPHABET: &[char] = &[
+    'a', 'Z', '3', '你', '好', '世', '。', '，', '！', '.', '!', '?', ':', '-', '\'', '"', '(',
+    ')', ' ', '\n', '\t', '\u{00A0}', '\u{3000}', '【', '😀', '３', 'Ｂ',
+];
+
+fn assert_normalize_invariants(input: &str) {
+    let out = normalize_tts_text(input);
+    let chars: Vec<char> = out.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        assert!(
+            is_tts_safe(c),
+            "{input:?} → {out:?}: 漏出非白名单字符 {c:?}"
+        );
+        if i + 1 < chars.len() {
+            assert!(
+                !(is_tts_punct(c) && is_tts_punct(chars[i + 1])),
+                "{input:?} → {out:?}: 相邻标点未去重"
+            );
+        }
+        if c == ' ' {
+            let prev = i.checked_sub(1).and_then(|p| chars.get(p)).copied();
+            let next = chars.get(i + 1).copied();
+            let is_word_boundary = matches!((prev, next), (Some(p), Some(n))
+                if !(is_cjk(p) || is_cjk(n) || (is_tts_punct(p) && is_tts_punct(n))));
+            assert!(
+                is_word_boundary,
+                "{input:?} → {out:?}: 空格不是词界（prev={prev:?} next={next:?}）"
+            );
+        }
+    }
+    assert_eq!(
+        normalize_tts_text(&out),
+        out,
+        "{input:?} → {out:?}: 归一不幂等"
+    );
+}
+
+#[test]
+fn normalize_invariants_exhaustive_short_strings() {
+    let k = PROBE_ALPHABET.len();
+    for len in 1..=3usize {
+        for mut n in 0..k.pow(len as u32) {
+            let mut s = String::new();
+            for _ in 0..len {
+                s.push(PROBE_ALPHABET[n % k]);
+                n /= k;
+            }
+            assert_normalize_invariants(&s);
+        }
+    }
+}
+
+#[test]
+fn normalize_invariants_random_long_strings() {
+    // 64 位 LCG（Knuth 常数），种子固定 → 失败可复现
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize
+    };
+    for _ in 0..20_000 {
+        let len = next() % 16;
+        let mut s = String::new();
+        for _ in 0..len {
+            s.push(PROBE_ALPHABET[next() % PROBE_ALPHABET.len()]);
+        }
+        assert_normalize_invariants(&s);
+    }
+}
+
 // ===========================================================================
 // 覆盖率冲刺：引擎构造分支 + FFI 结构甄别
 //

@@ -948,6 +948,33 @@ fn find_connector_fallback_resolves_dir_id_mismatch() {
 }
 
 #[test]
+fn find_connector_empty_dir_does_not_shadow_fallback_scan() {
+    // BUG-20261206-103：`connectors/<id>/` 空目录在场时，直达臂曾提前
+    // return Invalid 遮蔽兜底扫描——同 id 的 dir≠id 存量条目「scan 可列出、
+    // find 不可调用」（create_connector 注释点名的死链形态）。修复后扫描
+    // 先行，未命中才回损坏态/NotFound（三态语义保留）。
+    let ws = tmpws();
+    // 空目录占位（无 manifest），同 id 的手放目录 dir≠id。
+    std::fs::create_dir_all(ws.path().join(CONNECTORS_DIR).join("shadow-id")).expect("mkdir");
+    write_connector(&ws, "hand-made", &min_toml_for("shadow-id"));
+
+    // 兜底轨命中：不因空目录报 Invalid。
+    let (c, _) = find_connector(ws.path(), "shadow-id").expect("fallback despite empty dir");
+    assert_eq!(c.id, "shadow-id");
+
+    // 无兜底命中时空目录仍是损坏态 Invalid（文案保留），未知 id 仍 NotFound。
+    std::fs::create_dir_all(ws.path().join(CONNECTORS_DIR).join("half")).expect("mkdir");
+    assert!(matches!(
+        find_connector(ws.path(), "half"),
+        Err(ConnectorLookupError::Invalid { .. })
+    ));
+    assert!(matches!(
+        find_connector(ws.path(), "ghost"),
+        Err(ConnectorLookupError::NotFound { .. })
+    ));
+}
+
+#[test]
 fn corrupt_sidecar_falls_back_to_manifest_enabled_default() {
     // 边界补强：坏 JSON sidecar = 空表降级（读路径永不报错），
     // enabled 回落清单缺省——停用缺省不被静默翻转成启用（观测面 WARN

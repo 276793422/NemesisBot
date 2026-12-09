@@ -53,7 +53,15 @@ pub(crate) fn test_restore_passphrase_env() {
 /// 平台默认模式自动建库（DPAPI 免口令；argon2id 无 env 口令 = 诚实 Err）。
 /// domain 记 `agent`——与 `plugin`（WASM secret-set）并列的来源标记。
 /// 值不落日志：错误串只含别名与根因，不含 value。
+///
+/// RMW 串行锁（BUG-20261209-022）：open→set→save 整文件读改写，与 WSAPI
+/// vault.set / WASM secret-set / 凭据卡 broker 同文件并发——共用
+/// `nemesis_security::vault::VAULT_IO_LOCK` 单一真相源，否则并发各持旧
+/// 快照互相整文件覆盖、先落盘条目静默丢失。
 pub fn write_alias_at(path: &Path, alias: &str, value: &str) -> Result<(), String> {
+    let _io = nemesis_security::vault::VAULT_IO_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut store =
         open_or_create_unlocked_at(path).map_err(|e| format!("凭据写入失败（{alias}）：{e}"))?;
     store

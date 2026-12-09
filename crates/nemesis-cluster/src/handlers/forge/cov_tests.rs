@@ -48,8 +48,10 @@ fn receive_reflection_invalid_filename_sanitized_and_stored() {
         .filter_map(|r| r["filename"].as_str())
         .collect();
     assert_eq!(names.len(), 1, "实际: {names:?}");
+    // NUL（控制字符）进 hash 区分分支（BUG-20261205-017 塌缩碰撞修复）：
+    // `co\0v` → `co_v_<16hex>`，远端节点名变体不再同落一段。
     assert!(
-        names[0].starts_with("remote-co_v-") && names[0].ends_with(".json"),
-        "文件名 = 消毒段（NUL → _）: {names:?}"
+        names[0].starts_with("remote-co_v_") && names[0].ends_with(".json"),
+        "文件名 = 消毒段（控制字符 hash 区分）: {names:?}"
     );
 }

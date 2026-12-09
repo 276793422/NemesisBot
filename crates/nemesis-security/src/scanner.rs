@@ -694,7 +694,9 @@ impl InstallableEngine for ClamAVEngine {
             ));
         }
 
-        let total_size = response.content_length();
+        // BUG-20261205-070：Content-Length: 0 归一为未知——Some(0) 会让下方
+        // 进度除零出 "inf%"（与 bootstrap::known_total_size 同族纪律）。
+        let total_size = response.content_length().filter(|t| *t > 0);
         let dir_path = Path::new(dir);
 
         // Create temp file in target directory

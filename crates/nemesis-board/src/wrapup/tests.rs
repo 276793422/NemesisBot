@@ -282,3 +282,21 @@ fn report_lists_issues_in_numeric_order() {
     let p10 = report.find("NB-10").expect("NB-10 in report");
     assert!(p9 < p10, "报告编号顺序应为数值序（NB-9 在 NB-10 前）");
 }
+
+#[test]
+fn table_cell_survives_newline_and_carriage_return_title() {
+    // BUG-20261209-036：标题可含换行（create_issue 只查 trim 非空），表格
+    // 单元格必须把 `\n`/`\r` 折叠为空格（`\r` 与 `\n` 同为 CommonMark 行
+    // 结尾）——否则汇报包「做了什么」表被拆行破表。
+    let store = temp_store("cellnl");
+    let project = make_project(&store, "换行标题");
+    let a = make_issue(&store, "第一行\n第二行", project.id);
+    let b = make_issue(&store, "回车行\r尾", project.id);
+    mark_done(&store, a.id);
+    mark_done(&store, b.id);
+    let report = render_project_report(&store, project.id, &[]).unwrap();
+    let rows = report.lines().filter(|l| l.starts_with("| NB-")).count();
+    assert_eq!(rows, 2, "标题换行/回车不得拆行：{report}");
+    assert!(report.contains("第一行 第二行"));
+    assert!(report.contains("回车行 尾"));
+}

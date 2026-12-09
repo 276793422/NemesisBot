@@ -107,13 +107,16 @@ fn sweep_tick(
             None
         }
     };
-    // sweep_once 返回双 scope 结构化 stats；tick 契约保持 usize = 全部
-    // scope 采集的用户消息数（调用方只用作日志观测）。
-    let stats = userprofile::sweep_once(
+    // sweep 返回双 scope 结构化 stats；tick 契约保持 usize = 全部
+    // scope 采集的用户消息数（调用方只用作日志观测）。独占形态
+    // （BUG-20261209-016）：与 WSAPI profile.reflect_now 在飞闸互斥——
+    // 手动触发进行中时本 tick 诚实报忙跳过（水线未动，下拍补采）。
+    let stats = userprofile::sweep_once_exclusive(
         &crate::common::config_path(home),
         &workspace,
         rt,
         caller.as_ref(),
+        userprofile::SweepOpts::default(),
     )?;
     Ok(stats.total_user_messages())
 }

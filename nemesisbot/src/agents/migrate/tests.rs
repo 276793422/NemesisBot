@@ -1122,3 +1122,72 @@ fn sweep_reactivate_branch_keeps_source_entities() {
     assert!(home.join("notes.md").is_file(), "回滚分支资产逐字节保留");
     assert!(memory.is_dir(), "回滚分支 memory 原样保留");
 }
+
+// ---------------------------------------------------------------------------
+// RMW 串行锁（BUG-20261209-022）：import_into_vault 共用
+// nemesis_security::vault::VAULT_IO_LOCK 单一真相源
+// ---------------------------------------------------------------------------
+
+/// 锁可见性（确定性锚）：持共享锁期间 import_into_vault 必须阻塞——目标
+/// 条目不得在盘；放锁后完成且条目在盘。守卫缺失（回归形态）= 导入立即
+/// 推进、持锁窗口内条目提前在盘 → 首断言红。
+#[cfg(feature = "security")]
+#[test]
+fn import_into_vault_blocks_while_shared_vault_io_lock_held() {
+    let _root = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mode = nemesis_security::vault::VaultStore::default_mode();
+    let needs_pw = mode == nemesis_security::vault::VaultMode::Argon2id;
+    if needs_pw {
+        unsafe { std::env::set_var("NEMESISBOT_VAULT_PASSPHRASE", "rt-test-pw") };
+    }
+    // 源 vault（显式 Argon2id 跨平台一致）→ 导出 blob（一次性口令包裹）。
+    let src_dir = tempfile::tempdir().unwrap();
+    let src_vp = nemesis_path::resolve_vault_path_in_workspace(&src_dir.path().join("ws"));
+    std::fs::create_dir_all(src_vp.parent().unwrap()).unwrap();
+    let mut src = nemesis_security::vault::VaultStore::create(
+        &src_vp,
+        nemesis_security::vault::VaultMode::Argon2id,
+        Some("mig-once-pw"),
+    )
+    .unwrap();
+    src.set("agent/mig/cred", "mig-secret", "agent", "")
+        .unwrap();
+    src.save().unwrap();
+    let blob = src
+        .export_entries(&["agent/mig/cred".to_string()], "mig-once-pw")
+        .unwrap();
+
+    // 目标 vault（平台默认模式，先在位）→ 导入面纯走 import+save。
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = crate::common::workspace_path(tmp.path());
+    let vp = nemesis_path::resolve_vault_path_in_workspace(&ws);
+    std::fs::create_dir_all(vp.parent().unwrap()).unwrap();
+    let pw = if needs_pw { Some("rt-test-pw") } else { None };
+    nemesis_security::vault::VaultStore::create(&vp, mode, pw).unwrap();
+
+    let io_guard = nemesis_security::vault::VAULT_IO_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let h = std::thread::spawn(move || {
+        let ok = super::import_into_vault(&ws, &blob, "mig-once-pw").is_ok();
+        let _ = tx.send(ok);
+        ok
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let raw = std::fs::read_to_string(&vp).unwrap();
+    assert!(
+        !raw.contains("agent/mig/cred"),
+        "持锁期间 import_into_vault 不得落盘: {raw}"
+    );
+    drop(io_guard);
+    assert!(h.join().unwrap(), "放锁后导入必须成功");
+    assert!(rx.try_recv().unwrap_or(false), "导入线程完成信号缺失");
+    let raw = std::fs::read_to_string(&vp).unwrap();
+    assert!(raw.contains("agent/mig/cred"), "放锁后条目必须在盘");
+    if needs_pw {
+        unsafe { std::env::remove_var("NEMESISBOT_VAULT_PASSPHRASE") };
+    }
+}

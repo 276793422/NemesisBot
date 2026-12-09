@@ -34,6 +34,15 @@ pub(crate) fn usage_full_input(usage: &crate::loop_executor::ObserverUsageInfo) 
         .saturating_add(read)
 }
 
+/// BUG-20261205-067：历史已有完全相同的 assistant notice 则跳过入史
+/// （持续态预算闸每条消息撞闸，防停机 notice 无限堆积；出站 Error 照常）。
+pub(crate) fn notice_already_in_history(instance: &AgentInstance, notice: &str) -> bool {
+    instance
+        .get_history()
+        .iter()
+        .any(|t| t.role == "assistant" && t.content == notice)
+}
+
 impl AgentLoop {
     /// `agents.defaults.session_token_budget` fresh-read（模式，
     /// config.json 唯一依据——改键下一轮生效，无快照表）。
@@ -95,7 +104,9 @@ impl AgentLoop {
                 used, budget, session_key
             );
             let notice = crate::token_budget::hard_stop_notice(used, budget);
-            instance.add_assistant_message(&notice, Vec::new(), None);
+            if !notice_already_in_history(instance, &notice) {
+                instance.add_assistant_message(&notice, Vec::new(), None);
+            }
             return Some(AgentEvent::Error(context.format_rpc_message(&notice)));
         }
         // soft：used*4 >= budget*3（75%），saturating 防溢出；一次性闩防 nag。

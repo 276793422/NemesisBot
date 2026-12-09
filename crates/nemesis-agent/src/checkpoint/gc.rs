@@ -177,13 +177,24 @@ impl CheckpointStore {
         *self.gc_hooks.lock() = Some(GcHooks { cfg, extra_trees });
     }
 
+    /// 装配 gc 运行期门闸（BUG-20261207-028）：per-sweep 活值否决——
+    /// 返回 true = 本轮 sweep 放行；false = 诚实跳过。集群成员资格可运行
+    /// 期变更（托盘/仪表盘启停），boot 期「不装配」判定会漂移；装配点在
+    /// standalone 形态注入现读 config 的门闸兜住运行期入队方向（BUG-95
+    /// 双写入者竞态）。多次调用覆盖；None（未调用）= 无门闸。
+    pub fn set_gc_gate(&self, gate: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self.gc_gate.lock() = Some(gate);
+    }
+
     /// gc 是否已装配且启用（诚实自省面：factory 集群闸测试 / 运维面用）。
+    /// 注意：只反映 boot 装配态，不含运行期门闸（门闸否决见 gc_now 报告）。
     pub fn gc_armed(&self) -> bool {
         self.gc_hooks.lock().as_ref().is_some_and(|h| h.cfg.enabled)
     }
 
-    /// 跑一轮 gc（装配且 enabled 才真正执行）。同步、可重入安全（并发
-    /// 触发后到者诚实跳过）；git 重建失败零破坏（不清索引不删镜像）。
+    /// 跑一轮 gc（装配且 enabled 才真正执行；门闸否决同样诚实跳过）。
+    /// 同步、可重入安全（并发触发后到者诚实跳过）；git 重建失败零破坏
+    ///（不清索引不删镜像）。
     pub fn gc_now(&self) -> CheckpointGcReport {
         // 钩子读取（短锁）：配置与闭包句柄克隆出来，锁不跨 gc 主体。
         let (cfg, extra_fn) = {
@@ -196,6 +207,13 @@ impl CheckpointStore {
             }
             (h.cfg.clone(), h.extra_trees.clone())
         };
+        // 运行期门闸（BUG-20261207-028，锁外求值——闭包自带的锁不归 gc 管）：
+        // false = 集群等双写入者风险在场，本轮诚实跳过。
+        if let Some(gate) = self.gc_gate.lock().clone()
+            && !gate()
+        {
+            return CheckpointGcReport::skipped("gc 门闸否决（集群运行中，双写入者闸）");
+        }
         if self
             .gc_running
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)

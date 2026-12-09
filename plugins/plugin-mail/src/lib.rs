@@ -395,25 +395,47 @@ pub(crate) fn is_loopback_bind(bind: &str) -> bool {
     matches!(bind, "127.0.0.1" | "::1" | "localhost")
 }
 
+/// server_start override 合并（BUG-20261205-035：按段在场的 override 只覆盖
+/// 在场段，缺席段回落 init 配置——旧形态整体替换，`{"smtp":{...}}` 会把
+/// pop3 静默打到 serde default enabled:false 而不再监听）。
+fn resolved_face_cfgs(
+    base: &MailConfig,
+    override_json: &str,
+) -> Result<(smtp_server::SmtpSettings, pop3_server::Pop3Settings), String> {
+    let trimmed = override_json.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return Ok((base.smtp.clone(), base.pop3.clone()));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("override JSON 解析失败: {e}"))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "override JSON 须为对象形态".to_string())?;
+    let face = |key: &str| -> Result<Option<serde_json::Value>, String> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(x) => Ok(Some(x.clone())),
+        }
+    };
+    let smtp_cfg = match face("smtp")? {
+        None => base.smtp.clone(),
+        Some(x) => {
+            serde_json::from_value(x).map_err(|e| format!("override smtp 段解析失败: {e}"))?
+        }
+    };
+    let pop3_cfg = match face("pop3")? {
+        None => base.pop3.clone(),
+        Some(x) => {
+            serde_json::from_value(x).map_err(|e| format!("override pop3 段解析失败: {e}"))?
+        }
+    };
+    Ok((smtp_cfg, pop3_cfg))
+}
+
 fn server_start_impl(override_json: &str) -> Result<String, String> {
     with_state(|st| {
-        let trimmed = override_json.trim();
-        let override_cfg: Option<MailConfig> = if trimmed.is_empty() || trimmed == "{}" {
-            None
-        } else {
-            Some(
-                serde_json::from_str(trimmed)
-                    .map_err(|e| format!("override JSON 解析失败: {e}"))?,
-            )
-        };
-        let smtp_cfg = override_cfg
-            .as_ref()
-            .map(|c| c.smtp.clone())
-            .unwrap_or_else(|| st.cfg.read().smtp.clone());
-        let pop3_cfg = override_cfg
-            .as_ref()
-            .map(|c| c.pop3.clone())
-            .unwrap_or_else(|| st.cfg.read().pop3.clone());
+        let base = st.cfg.read().clone();
+        let (smtp_cfg, pop3_cfg) = resolved_face_cfgs(&base, override_json)?;
 
         // ---- 准入闸阶段（bind 前零副作用纯判定 + TLS 装配；失败 = 拒绝启动
         // 且旧服务不动——配置校验失败不产生「服务被停」副作用）----
@@ -685,8 +707,7 @@ pub unsafe extern "C" fn mail_list(arg: *const c_char) -> *const c_char {
 
 fn list_impl(query_json: &str) -> Result<String, String> {
     with_state(|st| {
-        let q: store::MailQuery =
-            serde_json::from_str(query_json).map_err(|e| format!("query JSON 解析失败: {e}"))?;
+        let q = store::parse_list_query(query_json)?;
         let items = st.store.list(&q)?;
         Ok(serde_json::json!({"ok": true, "items": items}).to_string())
     })

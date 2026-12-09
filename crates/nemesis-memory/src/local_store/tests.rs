@@ -30,6 +30,36 @@ fn test_tokenize_unicode() {
     assert!(tokens.contains(&"world".to_string()));
 }
 
+#[test]
+fn test_tokenize_cjk_split_single_rune() {
+    // BUG-20261207-018: CJK 单字切分（retrieval::tokens 真相源），
+    // 中文不再整串成单 token。
+    let tokens = tokenize("用户喜欢咖啡");
+    assert_eq!(tokens, vec!["用", "户", "喜", "欢", "咖", "啡"]);
+}
+
+/// BUG-20261207-018: 中文 query 必须命中中文 content（TfIdf 侧，
+/// 修复前 keyword 检索恒零命中）。
+#[tokio::test]
+async fn test_query_matches_chinese_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.jsonl");
+    let store = TfIdfLocalStore::new(&path).await.unwrap();
+    store
+        .store(make_entry(MemoryType::LongTerm, "用户喜欢喝咖啡"))
+        .await
+        .unwrap();
+    let result = store.query("咖啡", None, 10).await.unwrap();
+    assert!(
+        result
+            .entries
+            .iter()
+            .any(|e| e.entry.content == "用户喜欢喝咖啡"),
+        "chinese query must hit chinese content, got total={}",
+        result.total
+    );
+}
+
 #[tokio::test]
 async fn test_local_store_new_creates_fresh() {
     let dir = tempfile::tempdir().unwrap();

@@ -1099,14 +1099,19 @@ mod wave_r10_stdio_subprocess {
         };
         let tmp = tempfile::tempdir().expect("tempdir workspace");
 
-        let mut child = Command::new(&bin)
-            .env("NEMESISBOT_ROLE", "executor")
+        let mut cmd = Command::new(&bin);
+        // BUG-20261206-092：剥父进程 env 钉住值（不触并发 env 测试的临时
+        // home）。BUG-20261206-094：strip 顺序无关（显式 set 的键恒保留），
+        // 仍统一放在显式 env 之前。
+        test_harness::strip_nemesisbot_env(&mut cmd);
+        cmd.env("NEMESISBOT_ROLE", "executor")
             // 绝对路径 tempdir 工作空间；生产 spawn 形态同款 env 键
             .env("NEMESISBOT_EXECUTOR_WORKSPACE", tmp.path())
             .env_remove("NEMESISBOT_EXECUTOR_PIPE")
             .env_remove("NEMESISBOT_EXECUTOR_SANDBOX")
             .env_remove("NEMESISBOT_EXECUTOR_REEXEC")
-            .env_remove("NEMESISBOT_EXECUTOR_HOME")
+            .env_remove("NEMESISBOT_EXECUTOR_HOME");
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1161,11 +1166,18 @@ mod wave_r10_stdio_subprocess {
             );
             std::thread::sleep(Duration::from_millis(100));
         };
-        assert_eq!(
-            lines.len(),
-            2,
-            "exactly one response per request line expected, got:\n{lines:?}"
-        );
+        // BUG-20261206-094：断言前先收齐 stderr/退码现场（此前该失败路径
+        // 只打空 stdout，现场随 panic 丢失）。
+        let child_err = err_handle
+            .join()
+            .unwrap_or_else(|_| "<stderr join failed>".to_string());
+        if lines.len() != 2 {
+            let status = child.try_wait().ok().flatten();
+            panic!(
+                "exactly one response per request line expected, got:\n{lines:?}\n\
+                 child status: {status:?}\nchild stderr:\n{child_err}"
+            );
+        }
 
         // 行①：坏 JSON → "bad request line:..." 且 ok=false
         let r1: serde_json::Value = serde_json::from_str(&lines[0])
@@ -1202,16 +1214,16 @@ mod wave_r10_stdio_subprocess {
         match status_opt {
             Some(status) => assert!(
                 status.success(),
-                "child must exit cleanly on stdin EOF, got {status}; stderr:\n{}",
-                err_handle.join().unwrap_or_default()
+                "child must exit cleanly on stdin EOF, got {status}; stderr:\n{child_err}"
             ),
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("executor child didn't exit after stdin EOF within 30s");
+                panic!(
+                    "executor child didn't exit after stdin EOF within 30s; stderr:\n{child_err}"
+                );
             }
         }
-        drop(err_handle);
     }
 }
 

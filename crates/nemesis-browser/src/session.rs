@@ -138,7 +138,8 @@ impl BrowserSession {
         // 上方收养臂已接走）。
         let port_file = profile_dir.join(cdp::DEVTOOLS_PORT_FILE);
         if port_file.exists() {
-            let _ = nemesis_utils::fsutil::remove_file_resilient(&port_file);
+            // BUG-20261207-001：async fn 内改 _async 变体，睡眠退避不堵 worker。
+            let _ = nemesis_utils::fsutil::remove_file_resilient_async(&port_file).await;
         }
 
         let stderr_log = std::fs::OpenOptions::new()

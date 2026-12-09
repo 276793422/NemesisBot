@@ -310,3 +310,35 @@ mod windows_daemon {
         ));
     }
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261206-072：find_executable 的 `~` 前缀安装路径展开
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bug072_find_executable_tilde_expands_home() {
+    // `~` 前缀安装路径先展开再 join 引擎名；期望值经同源 expand_tilde
+    // 计算（不硬编码 home）。Path 比较规避分隔符差异。
+    let got = super::find_executable("~/clamav", "clamdscan");
+    let exe_name = if cfg!(target_os = "windows") {
+        "clamdscan.exe"
+    } else {
+        "clamdscan"
+    };
+    let expected = nemesis_config::expand_tilde("~/clamav").join(exe_name);
+    assert_eq!(std::path::Path::new(&got), expected);
+    assert!(!got.starts_with('~'), "字面 ~ 应已展开: {got}");
+}
+
+#[test]
+fn bug072_find_executable_plain_path_unchanged() {
+    // 非 ~ 形态不经 home 展开（no-op 邻接契约锁）。
+    let got = super::find_executable("/opt/clamav", "clamdscan");
+    let exe_name = if cfg!(target_os = "windows") {
+        "clamdscan.exe"
+    } else {
+        "clamdscan"
+    };
+    let expected = std::path::Path::new("/opt/clamav").join(exe_name);
+    assert_eq!(std::path::Path::new(&got), expected);
+}

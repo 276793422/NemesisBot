@@ -380,7 +380,8 @@ impl Default for WorkflowRuntimeConfig {
 /// 2026-10-27 整改批次三；2026-11-06 三轮横扫补 gateway/cluster_logs/eval、
 /// capture/dreaming/calibration/deliveries 与 heartbeat/ziwei/
 /// exec_checkpoints 十族；2026-11-24 自学习留痕补 forge_learn 第十七族；
-/// 2026-12-07 国标巡检台账补 content_safety_patrol 第十八族）。
+/// 2026-12-07 国标巡检台账补 content_safety_patrol 第十八族；2026-12-09
+/// 事件载荷记录账本补 events 第十九族。
 /// 每族 = 保留天数，`0 = 该族关闭清扫`；缺键 = 全默认。清扫器（nemesisbot
 /// logs_sweeper）启动扫一次 + 每 6h 一拍，每族每拍限量 200 件防 IO 尖峰。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -447,6 +448,11 @@ pub struct LogsTtlConfig {
     /// 内容安全巡检台账（`logs/content_safety_patrol/{UTC 秒级 ts}.json`
     /// 平铺报告文件族，逐份巡检报告整文件删）。默认 30。
     pub content_safety_patrol: u64,
+    /// 事件载荷记录账本（`logs/events/{rule_id}/{ts_ms}_{seq}.json`，
+    /// **目录族**：TTL 锚在规则目录层——规则目录 mtime 随新记录写入刷新，
+    /// 活跃规则保命、冷规则整目录清；record.rs 自身还有 keep-last-100
+    /// rolling 上限，两层是独立护栏）。默认 30。
+    pub events: u64,
     /// 会话 home 树 TTL（v3 批次 5 / C18：锚 meta 命中的会话生命周期归
     /// 本键管——树新鲜（树目录 + 顶层条目 mtime 最大值在 TTL 内）= 整会
     /// 话保命；树死亡 = 整树 + 锚 meta + 平面 jsonl 残留一并进回收站（可
@@ -486,6 +492,7 @@ impl Default for LogsTtlConfig {
             exec_checkpoints: 1,
             forge_learn: 30,
             content_safety_patrol: 30,
+            events: 30,
             session_tree: 30,
             session_tree_cluster: 7,
             session_tree_board: 0,

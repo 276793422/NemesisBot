@@ -315,7 +315,9 @@ impl AgentLoop {
     pub async fn clear_session(&self, session_key: &str) -> Result<String, String> {
         // jsonl 清空失败诚实报错（旧形态 warn-only 后
         // 照样回「✓ 已清空」，jsonl 残留 + store 先清 = self-heal 复活）。
-        crate::chat_log::clear_chat_log(session_key)?;
+        // BUG-20261208-052：clear_chat_log 全量 jsonl 读 + 截断写，
+        // run_off_worker 移出 tokio worker（sessions.clear 同源纪律）。
+        nemesis_utils::blocking::run_off_worker(|| crate::chat_log::clear_chat_log(session_key))?;
         if let Some(ref store) = self.session_store {
             store.clear_session(session_key);
         }

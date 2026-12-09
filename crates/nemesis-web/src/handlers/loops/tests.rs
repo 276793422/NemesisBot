@@ -155,6 +155,8 @@ async fn create_get_list_roundtrip() {
     assert_eq!(got["status"].as_str(), Some("active"));
     assert_eq!(got["goal"].as_str(), Some("把仓库 issue 清零"));
     assert_eq!(got["session_key"].as_str(), Some(SESSION_KEY));
+    // 创建者投影：人面 create = user（agent 只能删自建——2026-12-09 二分）。
+    assert_eq!(got["created_by"].as_str(), Some("user"));
     // create 留痕 progress_log 一条。
     assert_eq!(got["progress_log"].as_array().unwrap().len(), 1);
 
@@ -166,6 +168,7 @@ async fn create_get_list_roundtrip() {
     assert_eq!(list["total"].as_u64(), Some(1));
     assert_eq!(list["loops"][0]["id"].as_str(), Some("L1"));
     assert_eq!(list["loops"][0]["status"].as_str(), Some("active"));
+    assert_eq!(list["loops"][0]["created_by"].as_str(), Some("user"));
 }
 
 #[tokio::test]

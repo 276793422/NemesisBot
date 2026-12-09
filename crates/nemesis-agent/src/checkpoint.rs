@@ -373,6 +373,12 @@ pub struct CheckpointStore {
     /// gc 钩子（config 开关 + undo/redo 栈下界查询闭包）。None = 未装
     /// 配（gc 全路径零触碰）；`cfg.enabled=false` 同样零触碰。默认关。
     gc_hooks: Mutex<Option<crate::checkpoint::gc::GcHooks>>,
+    /// gc 运行期门闸（BUG-20261207-028）：per-sweep 活值否决闭包，None =
+    /// 无门闸（旧行为）。集群成员资格可运行期变更（托盘/仪表盘启停先写
+    /// config 再起停），boot 期「不装配」快照会漂移——装配点在
+    /// standalone 形态注入门闸（现读 config cluster.enabled）兜住运行期
+    /// 入队方向（BUG-95 双写入者竞态复活面）。
+    gc_gate: Mutex<Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>>,
     /// gc 互斥（truncate 触发与周期拍并发时后到者诚实跳过）。
     gc_running: std::sync::atomic::AtomicBool,
 }
@@ -496,6 +502,7 @@ impl CheckpointStore {
                 seen: HashMap::new(),
             }),
             gc_hooks: Mutex::new(None),
+            gc_gate: Mutex::new(None),
             gc_running: std::sync::atomic::AtomicBool::new(false),
         };
         store.load();
@@ -2172,8 +2179,11 @@ impl CheckpointStore {
         };
 
         // ----：repo 锁内做 tree diff + checkout，随即放锁 ----
+        // BUG-20261207-001：git 段守卫 offload——含首次 git_backend() 装配
+        // 期 heal（remove_file_retry 睡眠退避）与 git2 同步 checkout，
+        // 本 fn 在 async loop worker 上直跑。
         #[cfg(feature = "checkpoint-git")]
-        let mut result = match self.git_backend() {
+        let mut result = nemesis_utils::blocking::run_off_worker(|| match self.git_backend() {
             Some(gb) => {
                 // （BUG-20261119-205）：持 op_lock——git_restore 内部
                 // write_current_tree + checkout_tree 与并发会话 begin 的
@@ -2198,7 +2208,7 @@ impl CheckpointStore {
                 );
                 RestoreReport::default()
             }
-        };
+        });
         // checkpoint-git 关：git 时代索引（tree Some）诚实 no-op，不误删。
         #[cfg(not(feature = "checkpoint-git"))]
         let mut result: RestoreReport = {

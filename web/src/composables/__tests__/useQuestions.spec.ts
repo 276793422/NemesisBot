@@ -7,6 +7,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 //   其他错误（后端校验拒绝，请求留在 pending 可重试）→ 卡片保留；
 // - `question-resolved` 广播 → 静默摘卡；
 // - 倒计时到期 → pruneExpired 摘卡片（服务端已超时放行）；
+// - BUG-20261205-068：age>=timeout 死条目（仲裁宽限窗暴露面）不种卡；
 // - B8（提问两形态）：fields 规约（type/required/options 缺省）+ respondForm
 //   通路（成功/unknown 摘卡/校验拒绝留卡）。
 // useSSE / useWSAPI / useToast 全部打桩。
@@ -291,5 +292,45 @@ describe('useQuestions', () => {
     await vi.waitFor(() =>
       expect(pendingQuestions.map(q => q.question_id)).toEqual(['q-late']),
     )
+  })
+
+  // -------------------------------------------------------------------------
+  // BUG-20261205-068：裁决窗口已过的死条目不种卡（审批侧同族闸横向补齐）。
+  // BUG-20261118-088 仲裁宽限窗（timeout 到点后 2s）内条目仍留册，
+  // question.pending 快照会吐 age>=timeout 的死行；无闸时种进来
+  // expiresAt<=now、1s 内被 pruneExpired 摘走 = 「刷新页面闪一下提问卡」。
+  // -------------------------------------------------------------------------
+
+  it('补拉 pending 混批：age>=timeout 死条目不种卡，活条目照常入列', async () => {
+    wsapiRequest.mockResolvedValue({
+      pending: [
+        makePayload('q-dead-1', { timeout_secs: 60, age_secs: 60 }),
+        makePayload('q-dead-2', { timeout_secs: 60, age_secs: 61 }),
+        makePayload('q-alive', { timeout_secs: 60, age_secs: 30 }),
+      ],
+    })
+    const { pendingQuestions, initQuestions } = useQuestions()
+    initQuestions()
+    // waitFor 活条目证明补拉确实处理过（0 断言不空转）；死条目被闸拦在列外。
+    await vi.waitFor(() =>
+      expect(pendingQuestions.map(q => q.question_id)).toEqual(['q-alive']),
+    )
+  })
+
+  it('SSE question-asked 死事件（age>=timeout）不种卡；活事件与终级卡不受闸影响', () => {
+    const { pendingQuestions, initQuestions } = useQuestions()
+    initQuestions()
+    // 宽限窗内死行（age 恰等于 timeout）与已过窗死行都不种。
+    fireQuestion(makePayload('q-dead-sse', { timeout_secs: 60, age_secs: 60 }))
+    expect(pendingQuestions).toHaveLength(0)
+    fireQuestion(makePayload('q-dead-sse2', { timeout_secs: 60, age_secs: 65 }))
+    expect(pendingQuestions).toHaveLength(0)
+    // 活事件照常入列。
+    fireQuestion(makePayload('q-alive-sse', { timeout_secs: 60, age_secs: 59 }))
+    expect(pendingQuestions.map(q => q.question_id)).toEqual(['q-alive-sse'])
+    // 终级卡（timeout_secs=0）不设裁决窗，闸永不拦（age 任意大）。
+    fireQuestion(makePayload('q-terminal-guard', { timeout_secs: 0, age_secs: 9999 }))
+    expect(pendingQuestions.map(q => q.question_id)).toEqual(['q-alive-sse', 'q-terminal-guard'])
+    expect(pendingQuestions[1].expiresAt).toBe(Number.POSITIVE_INFINITY)
   })
 })

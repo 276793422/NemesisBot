@@ -11,6 +11,18 @@ const createProjectMock = vi.fn()
 // removeProjectDir（store 内部调本 mock 的同名方法）。
 const addProjectDirMock = vi.fn()
 const removeProjectDirMock = vi.fn()
+const toastSuccessMock = vi.fn()
+const toastWarnMock = vi.fn()
+const toastErrorMock = vi.fn()
+
+vi.mock('../../composables/useToast', () => ({
+  useToast: () => ({
+    info: vi.fn(),
+    success: (...a: any[]) => toastSuccessMock(...a),
+    warn: (...a: any[]) => toastWarnMock(...a),
+    error: (...a: any[]) => toastErrorMock(...a),
+  }),
+}))
 
 vi.mock('../../composables/useChatApi', () => ({
   useChatApi: () => ({
@@ -38,6 +50,9 @@ beforeEach(() => {
   createProjectMock.mockReset()
   addProjectDirMock.mockReset()
   removeProjectDirMock.mockReset()
+  toastSuccessMock.mockReset()
+  toastWarnMock.mockReset()
+  toastErrorMock.mockReset()
 })
 
 async function mountAndFill(name: string, path: string) {
@@ -99,15 +114,18 @@ describe('ProjectCreateModal (L6++ G5)', () => {
     w.unmount()
   })
 
-  it('成功 → emit created + close（modal 关闭，无残留）', async () => {
+  it('成功 → emit created + close（modal 关闭，无残留；create 模式不显示重启横幅）', async () => {
     createProjectMock.mockResolvedValue({
       project: { id: 'p9', name: '计费服务', path: 'C:/x/billing', created_at: 't', running: true },
     })
     const w = await mountAndFill('计费服务', 'C:/x/billing')
+    expect(w.find('[data-test="restart-notice"]').exists()).toBe(false)
     await w.find('.btn.primary').trigger('click')
     await flushPromises()
     expect(w.emitted('created')![0][0]).toMatchObject({ id: 'p9', name: '计费服务' })
     expect(w.emitted('close')).toHaveLength(1)
+    expect(toastSuccessMock).toHaveBeenCalledTimes(1)
+    expect(toastWarnMock).not.toHaveBeenCalled()
     w.unmount()
   })
 })
@@ -132,19 +150,26 @@ async function mountAddDir(project: any = ADD_DIR_PROJECT) {
 }
 
 describe('ProjectCreateModal add-dir mode (D 批围栏多根)', () => {
-  it('标题带项目名 + 只有一个路径输入（无名称框）+ 诚实 hint', async () => {
+  it('标题带项目名 + 只有一个路径输入（无名称框）+ 醒目重启横幅与诚实 hint', async () => {
     const w = await mountAddDir()
     expect(w.find('.modal-header h3').text()).toContain('添加目录')
     expect(w.find('.modal-header h3').text()).toContain('计费服务')
     // add-dir 只有一个 form-input（路径）；名称输入不渲染。
     expect(w.findAll('.form-input')).toHaveLength(1)
-    // hint 声明不进文件树/checkpoint + 不热生效（诚实边界）。
+    // 顶部重启生效横幅常驻显示（初始未标 pending）。
+    const banner = w.find('[data-test="restart-notice"]')
+    expect(banner.exists()).toBe(true)
+    expect(banner.classes()).not.toContain('is-pending')
+    expect(banner.text()).toContain('不会对在跑的项目热生效')
+    expect(banner.text()).toContain('重启网关')
+    expect(banner.text()).toContain('模型可见目录清单')
+    // hint 声明不进文件树/checkpoint + 模型自动可见边界 + 不热生效。
     expect(w.find('.hint').text()).toContain('不进 checkpoint')
     expect(w.find('.hint').text()).toContain('不热生效')
     w.unmount()
   })
 
-  it('空路径/相对路径 → 行内提示，不发请求；绝对路径 → addProjectDir(project.id, path)', async () => {
+  it('空路径/相对路径 → 行内提示，不发请求；绝对路径 → addProjectDir + pending 横幅 + warn toast', async () => {
     let w = await mountAddDir()
     await w.find('.btn.primary').trigger('click')
     expect(w.find('.inline-error').text()).toContain('路径')
@@ -169,10 +194,20 @@ describe('ProjectCreateModal add-dir mode (D 批围栏多根)', () => {
     expect((w.find('.form-input').element as HTMLInputElement).value).toBe('')
     expect(w.emitted('close')).toBeUndefined()
     expect(w.emitted('updated')).toHaveLength(1)
+    // 顶部横幅升级为待重启强调态，且弹出警告级 toast 提醒重启。
+    const banner = w.find('[data-test="restart-notice"]')
+    expect(banner.classes()).toContain('is-pending')
+    expect(banner.text()).toContain('已写入项目配置')
+    expect(banner.text()).toContain('请重启网关或重建项目')
+    expect(toastWarnMock).toHaveBeenCalledTimes(1)
+    expect(toastWarnMock.mock.calls[0][0]).toContain('不热生效')
+    expect(toastWarnMock.mock.calls[0][0]).toContain('模型可见目录清单')
+    expect(toastWarnMock.mock.calls[0][1]).toBe(7000)
+    expect(toastSuccessMock).not.toHaveBeenCalled()
     w.unmount()
   })
 
-  it('已有 extra_dirs 渲染列表；✕（confirm）→ removeProjectDir + emit updated', async () => {
+  it('已有 extra_dirs 渲染列表；✕（confirm）→ removeProjectDir + pending 横幅 + warn toast', async () => {
     vi.stubGlobal('confirm', () => true)
     removeProjectDirMock.mockResolvedValue({
       project: { ...ADD_DIR_PROJECT, extra_dirs: [] },
@@ -186,6 +221,11 @@ describe('ProjectCreateModal add-dir mode (D 批围栏多根)', () => {
     await flushPromises()
     expect(removeProjectDirMock).toHaveBeenCalledWith('p-dir-01', 'D:/assets/lib')
     expect(w.emitted('updated')).toHaveLength(1)
+    expect(w.find('[data-test="restart-notice"]').classes()).toContain('is-pending')
+    expect(toastWarnMock).toHaveBeenCalledTimes(1)
+    expect(toastWarnMock.mock.calls[0][0]).toContain('解除放行')
+    expect(toastWarnMock.mock.calls[0][0]).toContain('不热生效')
+    expect(toastWarnMock.mock.calls[0][1]).toBe(7000)
     vi.unstubAllGlobals()
     w.unmount()
   })

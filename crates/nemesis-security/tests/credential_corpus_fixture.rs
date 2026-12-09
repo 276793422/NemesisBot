@@ -736,6 +736,9 @@ fn dlp_real_forms_still_block() {
         // BUG-20261113-124 伴生：裸 `$` 真实口令（无 `${…}` 对）必须保持
         // block——validator 与 Layer 4 同源（is_placeholder_db_credential）。
         ("database_connection_string", "postgres://admin:Pa$$w0rd@prod-db.internal/app".into()),
+        // BUG-20261208-070：user 模板配真实口令与 query 含 `@`+`${…}` 越界不得降级。
+        ("database_connection_string", "postgres://${DB_USER}:Kj8nR2pQ9wZ5@prod-db.internal/app".into()),
+        ("database_connection_string", "postgres://admin:Kj8nR2pQ9wZ5@prod.db/app?env=${APP_ENV}&owner=ops@corp.com".into()),
     ];
     for (rule, sample) in &cases {
         let r = dlp.scan_text(sample);

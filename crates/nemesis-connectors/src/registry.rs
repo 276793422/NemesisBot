@@ -202,14 +202,11 @@ pub fn find_connector(
     let dir = workspace.join(CONNECTORS_DIR).join(id);
     let manifest_path = dir.join(MANIFEST_FILE);
     if !manifest_path.exists() {
-        // 目录存在但无 manifest 也是 NotFound 之外的损坏态
-        if dir.is_dir() {
-            return Err(ConnectorLookupError::Invalid {
-                id: id.to_string(),
-                error: format!("缺少 {MANIFEST_FILE}"),
-            });
-        }
         // 直达未命中 → 清单 id 兜底扫描（见函数注记）。
+        // BUG-20261206-103：扫描必须先于损坏态判定——`connectors/<id>/`
+        // 空目录（或无 manifest 目录）在场时提前 return Invalid 会遮蔽兜
+        // 底轨，dir≠id 的存量条目「scan 可列出、find 不可调用」正是
+        // create_connector 注释点名的死链形态。
         for loaded in scan_connectors(workspace) {
             let Some(c) = loaded.connector else {
                 continue;
@@ -221,6 +218,13 @@ pub fn find_connector(
                 return Err(ConnectorLookupError::Disabled { id: id.to_string() });
             }
             return Ok((c, loaded.trust));
+        }
+        // 扫描未命中再回损坏态/不存在态（文案与三态语义不变）。
+        if dir.is_dir() {
+            return Err(ConnectorLookupError::Invalid {
+                id: id.to_string(),
+                error: format!("缺少 {MANIFEST_FILE}"),
+            });
         }
         return Err(ConnectorLookupError::NotFound { id: id.to_string() });
     }

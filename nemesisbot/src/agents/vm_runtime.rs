@@ -2129,10 +2129,14 @@ fn qcow2_backing_file(p: &Path) -> Option<String> {
 }
 
 /// overlays 根下是否存在合法 qcow2 的 backing 指针命中目标文件名
-/// （BUG-20261126-114：promote ④ 中途失败/崩溃中间态的活 backing 判定）。
+/// （BUG-20261126-114：promote ④ 中途失败/崩溃中间态的活 backing 判定；
+/// BUG-20261206-074 起 promote_staging 覆盖闸同源消费）。
 /// 按文件名段比较——qemu-img 存的是 rebase -b 传入的路径，workspace
 /// 迁移后绝对路径漂移不影响文件名匹配；无 overlay 目录 = 无引用面。
-fn any_overlay_backing_targets(workspace: &Path, target_name: Option<&std::ffi::OsStr>) -> bool {
+pub(crate) fn any_overlay_backing_targets(
+    workspace: &Path,
+    target_name: Option<&std::ffi::OsStr>,
+) -> bool {
     let Some(target_name) = target_name else {
         return false;
     };

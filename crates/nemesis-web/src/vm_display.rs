@@ -345,16 +345,19 @@ async fn handle_vm_display_socket(
     // 情形由 manager().track 的带外 abort 兜底（会话任务已被 track）。
     let auth_token = state.auth_token.clone();
     let socket = match crate::ws_auth::authenticate_socket(socket, "VmDisplay", |frame| {
-        if auth_token.is_empty() {
-            return Ok(());
-        }
-        let supplied = frame.token.as_deref().unwrap_or_default();
-        if crate::api_handlers::verify_token(supplied, &auth_token) {
+        // token 校验是恒时比较（内存操作）——同步裁决包 ready future 即可
+        // （异步化签名 BUG-20261205-064：主 WS pwd 臂需 spawn_blocking）。
+        Box::pin(std::future::ready(if auth_token.is_empty() {
             Ok(())
         } else {
-            tracing::warn!("[VmDisplay] first-frame authentication failed");
-            Err(())
-        }
+            let supplied = frame.token.as_deref().unwrap_or_default();
+            if crate::api_handlers::verify_token(supplied, &auth_token) {
+                Ok(())
+            } else {
+                tracing::warn!("[VmDisplay] first-frame authentication failed");
+                Err(())
+            }
+        }))
     })
     .await
     {

@@ -1581,3 +1581,52 @@ fn test_third_sweep_redact_face_preserves_doc_forms() {
         );
     }
 }
+
+#[test]
+fn test_bug_20261208_070_dlp_scan_and_redact_symmetry() {
+    // BUG-20261208-070：DLP 检出与打码两面与 L4 豁免收紧同步。
+    let engine = DlpEngine::new(true, "block");
+    for real in [
+        "postgres://${DB_USER}:Kj8nR2pQ9wZ5@prod.db/app",
+        "postgres://admin:Kj8nR2pQ9wZ5@prod.db/app?env=${APP_ENV}&owner=ops@corp.com",
+        r#"password = "Ab9<cD#7>eF2""#,
+        r#"password = "K9}x7#pQ${2m""#,
+    ] {
+        let scan = engine.scan_text(real);
+        assert!(
+            scan.matches
+                .iter()
+                .any(|m| m.category == "credential" && m.effective_action == "block"),
+            "DLP 必须拦截真实凭据: {real:?} -> {:?}",
+            scan.matches
+        );
+        assert_ne!(
+            engine.redact_content(real),
+            real,
+            "DLP redact 必须打码真实凭据: {real:?}"
+        );
+    }
+
+    // 对照：query 含 `@` 的良性教程 DB 串仍 demote 且 DB 连接串本体不被打码。
+    let benign = "postgres://user:password@localhost/app?tag=@v1";
+    let scan = engine.scan_text(benign);
+    assert!(
+        !scan
+            .matches
+            .iter()
+            .any(|m| m.rule_name == "database_connection_string" && m.effective_action == "block"),
+        "良性教程串（query 含 @）不得 block: {:?}",
+        scan.matches
+    );
+    assert_eq!(
+        engine.redact_content(benign),
+        benign,
+        "良性教程串（query 含 @）不得被打码"
+    );
+    let benign_email = "postgres://user:password@localhost/app?owner=dev@example.com";
+    let redacted_email = engine.redact_content(benign_email);
+    assert!(
+        redacted_email.starts_with("postgres://user:password@localhost/app?owner="),
+        "仅 email PII 打码，DB 教程串本体必须保留: {redacted_email:?}"
+    );
+}

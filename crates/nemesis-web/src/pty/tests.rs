@@ -114,7 +114,15 @@ async fn start_server(state: Arc<AppState>) -> std::net::SocketAddr {
         .route("/ws/pty", axum::routing::get(handle_pty_upgrade))
         .with_state(state);
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        // BUG-20261206-086：与生产 server.rs 同形挂载（ConnectInfo 扩展在位）——
+        // 裸 Router 形态下夹具与生产静默分叉，handler 一旦提取 ConnectInfo
+        //（限流/审计）测试必 500。
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     addr
 }
@@ -548,6 +556,101 @@ async fn roundtrip_echo_via_real_pty() {
     .await
     .expect("send command");
     read_until_marker(&mut ws, &marker, Duration::from_secs(20)).await;
+    let _ = ws.close(None).await;
+}
+
+/// BUG-20261207-012 回归钉（Windows 可跑形态）：多帧粘贴经 8KB 分片 +
+/// 有界通道 send().await 背压**全部有序抵达** shell——分片丢尾、乱序、
+/// 跨帧错位都在此处红。载荷 64 行 × 4002 字节 ≈ 256KB（4×64KB 帧）：刻意
+/// 压在 PowerShell PSReadLine 可消化的量级（多行粘贴整体进编辑缓冲、逐键
+/// 重绘 O(n²)，MB 级载荷 ConPTY 渲染远超 nextest 120s 单测预算——超容量
+/// 背压形态由下方 cfg(unix) 变体钉）。空格行 = shell 逐行 no-op（行宽
+/// 4002 < Unix canonical 4096 缓冲上限）+ 末行 echo 标记。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_frame_paste_delivers_all_bytes_in_order() {
+    let _g = TEST_LOCK.lock().await;
+    install_terminal_override();
+    ensure_test_manager();
+
+    let addr = start_server(make_state("", None)).await;
+    let mut ws = connect_pty(addr, None).await;
+
+    let marker = format!(
+        "nbt-paste-ok-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    // 64 行 × 4002 字节 ≈ 256KB：4×64KB 帧、32 个 8KB 分片——多帧有序性 +
+    // 分片边界正确性都覆盖（不超通道容量；超容量背压形态归 cfg(unix) 变体）。
+    let mut payload = String::new();
+    for _ in 0..64 {
+        payload.push_str(&" ".repeat(4000));
+        payload.push_str("\r\n");
+    }
+    payload.push_str(&format!("echo {marker}\r\n"));
+    assert!(payload.len() > 64 * 1024, "multi-frame payload required");
+
+    tokio::time::sleep(Duration::from_millis(800)).await; // 等 shell 起来
+    // 64KB 分帧发送（真实 xterm 粘贴形态；单帧 > 1MB 会撞 WS_MAX_FRAME_SIZE
+    // 协议闸被服务端正确拒连）。
+    for frame in payload.as_bytes().chunks(64 * 1024) {
+        ws.send(WsMessage::Binary(frame.to_vec().into()))
+            .await
+            .expect("send paste frame");
+    }
+    // tty 回显全量粘贴 + PSReadLine 渲染：给足墙钟（256KB 实测秒级）。
+    read_until_marker(&mut ws, &marker, Duration::from_secs(90)).await;
+    let _ = ws.close(None).await;
+}
+
+/// BUG-20261207-012 回归钉（超容量形态，Unix-only）：总量 > 输入通道字节容量
+/// （256×8KB≈2MB）的粘贴必须经满通道 send().await 背压**无丢失**送达——满通道
+/// 挂起 → 写泵排空 → 恢复，任何丢片/断续形态在此红。Windows 不跑：PowerShell
+/// PSReadLine 对 MB 级多行粘贴逐键重绘 O(n²)，实测 2.2MB 载荷 ConPTY 渲染
+/// >5min，远超 nextest 120s 单测预算；POSIX shell 逐行即时消费使同载荷秒级
+/// 完成。Linux nightly 全量跑兜底。
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bounded_input_channel_overflow_no_loss() {
+    let _g = TEST_LOCK.lock().await;
+    install_terminal_override();
+    ensure_test_manager();
+
+    let addr = start_server(make_state("", None)).await;
+    let mut ws = connect_pty(addr, None).await;
+
+    let marker = format!(
+        "nbt-paste-ok-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    // 550 行 × 4002 字节 ≈ 2.2MB > 2MB 容量：末尾 13+ 个分片必须经背压
+    // 排空后送达。空格行逐行 no-op；换行用 \n（POSIX shell canonical 行缓冲）。
+    let mut payload = String::new();
+    for _ in 0..550 {
+        payload.push_str(&" ".repeat(4000));
+        payload.push('\n');
+    }
+    payload.push_str(&format!("echo {marker}\n"));
+    assert!(
+        payload.len() > 256 * 8192,
+        "payload must exceed input channel byte capacity, got {}",
+        payload.len()
+    );
+
+    tokio::time::sleep(Duration::from_millis(800)).await; // 等 shell 起来
+    // 64KB 分帧发送（真实 xterm 粘贴形态；单帧 > 1MB 会撞 WS_MAX_FRAME_SIZE
+    // 协议闸被服务端正确拒连）。
+    for frame in payload.as_bytes().chunks(64 * 1024) {
+        ws.send(WsMessage::Binary(frame.to_vec().into()))
+            .await
+            .expect("send paste frame");
+    }
+    read_until_marker(&mut ws, &marker, Duration::from_secs(90)).await;
     let _ = ws.close(None).await;
 }
 

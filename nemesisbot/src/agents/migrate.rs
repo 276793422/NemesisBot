@@ -937,6 +937,13 @@ pub fn handle_migrate_commit(
 /// 二进制（vault 面缺席 = 无可导入）。
 #[cfg(feature = "security")]
 fn import_into_vault(workspace: &Path, blob: &[u8], passphrase: &str) -> Result<(), String> {
+    // RMW 串行锁（BUG-20261209-022）：open→import→save 整文件读改写，在
+    // gateway 进程内跑（B 端接收迁移），与 WSAPI vault.set / B4 writer /
+    // WASM secret-set / 凭据卡 broker 同文件并发——共用
+    // `nemesis_security::vault::VAULT_IO_LOCK` 单一真相源。
+    let _io = nemesis_security::vault::VAULT_IO_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let vp = nemesis_path::resolve_vault_path_in_workspace(workspace);
     if !vp.exists() {
         #[cfg(target_os = "windows")]

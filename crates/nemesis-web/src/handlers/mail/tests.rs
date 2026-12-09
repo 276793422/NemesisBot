@@ -6,7 +6,8 @@
 //! - 槽 None（插件未装载）= 业务命令诚实报错，绝不假成功；
 //! - status / config_get / config_set 三豁免（先于句柄闸：缺席也要能查态/
 //!   能配——空态卡引导闭环）；
-//! - 入参组参数缺省（list query 四键齐）与 require_id 纯函数臂；
+//! - 入参组参数缺省（list query 缺省省 limit/offset 键走插件默认）与
+//!   require_id 纯函数臂；
 //! - 热装载通路（2026-11-20）：hint 探针精确化 / 热装载成功与失败回传 /
 //!   停用与已装载的重启语义 / AppState 装配期槽合流读（2026-11-20 双槽）。
 //!
@@ -266,33 +267,35 @@ fn require_id_extracts_and_rejects() {
 }
 
 #[test]
-fn list_query_defaults_all_four_keys_present() {
-    // list 无 data = 四键齐全的默认 query（插件侧按缺省值解释）——
-    // 字面构造处漏键会让插件侧 serde default 语义漂移，这里钉死。
-    let d = None::<serde_json::Value>;
-    let d = d.unwrap_or(serde_json::json!({}));
-    let q = serde_json::json!({
-        "mailbox": d.get("mailbox").and_then(|v| v.as_str()).unwrap_or(""),
-        "unread_only": d.get("unread_only").and_then(|v| v.as_bool()).unwrap_or(false),
-        "limit": d.get("limit").and_then(|v| v.as_u64()).unwrap_or(0),
-        "offset": d.get("offset").and_then(|v| v.as_u64()).unwrap_or(0),
-    });
+fn list_query_omits_limit_offset_when_absent() {
+    // BUG-20261205-020：缺省**不得**带 limit/offset 键——强写 0 会被插件
+    // `.unwrap_or(50).max(1)` 钳成 1 条返回；省键走插件默认 50（与 CLI
+    // `mail list` 默认一致）。mailbox/unread_only 恒带键（与插件缺省一致）。
+    let q = build_list_query(&serde_json::json!({}));
     let obj = q.as_object().unwrap();
-    assert_eq!(obj.len(), 4);
+    assert_eq!(obj.len(), 2, "缺省只带 mailbox/unread_only 两键: {q}");
     assert_eq!(obj["mailbox"], "");
     assert_eq!(obj["unread_only"], false);
-    assert_eq!(obj["limit"], 0);
-    assert_eq!(obj["offset"], 0);
-    // 部分覆盖：只传 limit 时其余键仍按缺省填充。
-    let d = serde_json::json!({"limit": 5});
-    let q = serde_json::json!({
-        "mailbox": d.get("mailbox").and_then(|v| v.as_str()).unwrap_or(""),
-        "unread_only": d.get("unread_only").and_then(|v| v.as_bool()).unwrap_or(false),
-        "limit": d.get("limit").and_then(|v| v.as_u64()).unwrap_or(0),
-        "offset": d.get("offset").and_then(|v| v.as_u64()).unwrap_or(0),
-    });
+    assert!(obj.get("limit").is_none(), "缺省不得带 limit 键: {q}");
+    assert!(obj.get("offset").is_none(), "缺省不得带 offset 键: {q}");
+
+    // 部分覆盖：只传 limit → limit 透传，offset 仍省键。
+    let q = build_list_query(&serde_json::json!({"limit": 5}));
     assert_eq!(q["limit"], 5);
+    assert!(
+        q.get("offset").is_none(),
+        "只传 limit 时 offset 仍省键: {q}"
+    );
     assert_eq!(q["mailbox"], "");
+
+    // 双显式：两键都透传（offset=0 显式给值也照带——用户意志优先于缺省）。
+    let q = build_list_query(&serde_json::json!({"limit": 10, "offset": 0}));
+    assert_eq!(q["limit"], 10);
+    assert_eq!(q["offset"], 0);
+
+    // 非数值形态（字符串 "50"）不进键——宁省键走插件默认也不透传坏值。
+    let q = build_list_query(&serde_json::json!({"limit": "50"}));
+    assert!(q.get("limit").is_none(), "字符串 limit 省键: {q}");
 }
 
 // ── 配置面：config_get / config_set（先于句柄闸——插件缺席可配）───────

@@ -91,7 +91,15 @@ impl SkillSigner {
         });
         let sig_json =
             serde_json::to_string_pretty(&sig_data).map_err(NemesisError::Serialization)?;
-        std::fs::write(&sig_path, sig_json).map_err(NemesisError::Io)?;
+        // BUG-20261206-102：原子写——.signature 是持久信任状态（重签依赖
+        // 私钥在手，非公钥/meta 那类可重生成产物），撕裂 = skill 验签失败
+        // 拒收。与同函数私钥写同纪律（BUG-20261120-034 同族）。
+        nemesis_utils::write_file_atomic(
+            sig_path.to_string_lossy().as_ref(),
+            sig_json.as_bytes(),
+            0o644,
+        )
+        .map_err(NemesisError::Other)?;
 
         debug!("Signed skill at {}", skill_path);
         Ok(())

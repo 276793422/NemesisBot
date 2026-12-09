@@ -234,6 +234,13 @@ impl SetupManager {
     /// 可用；快照/差分依赖真实基址，见 [`Self::require_live_info`]。
     fn require_info(&self, workspace: &Path) -> Result<SetupInfo, String> {
         if let Some(st) = self.state.lock().unwrap().as_ref() {
+            // BUG-20261209-003：select_target 预占窗口内拒绝消费占位态，防半初始化 draft 被并发写入或提交。
+            if st.reserved {
+                return Err(
+                    "向导正在初始化（select_target 预占中）：等当前 select_target 完成后再继续"
+                        .to_string(),
+                );
+            }
             return Ok(st.info.clone());
         }
         let id = latest_draft_id(workspace).ok_or("无活跃配置向导：先 select_target")?;
@@ -487,7 +494,15 @@ impl SetupManager {
                     continue;
                 }
                 let want = (sec.vsize as u64).min(SECTION_CAP);
-                let bytes = read_addr(&session, info.module_base + sec.rva as u64, want).await?;
+                // BUG-20261209-006：节基址溢出 u64 时记截断跳过，不回绕读错地址。
+                let Some(sec_addr) = info.module_base.checked_add(sec.rva as u64) else {
+                    truncated.push(format!(
+                        "{}: 节地址溢出（base={:#x} + rva={:#x}）",
+                        sec.name, info.module_base, sec.rva
+                    ));
+                    continue;
+                };
+                let bytes = read_addr(&session, sec_addr, want).await?;
                 if (bytes.len() as u64) < sec.vsize as u64 {
                     truncated.push(format!(
                         "{}: 读到 {}/{} 字节（上限或读失败截断）",
@@ -1367,6 +1382,8 @@ impl SetupManager {
                         funcs.push(json!(fname));
                         shown += 1;
                         if shown >= LIST_MAX_ROWS {
+                            // BUG-20261209-003：截断前先落入当前 DLL 已收集函数，防首个大 DLL 整表被丢弃为空。
+                            rows.push(json!({"dll": d.dll, "funcs": funcs}));
                             break 'walk;
                         }
                     }
@@ -1818,12 +1835,11 @@ impl SetupManager {
                     Some(i) => i,
                     None => continue,
                 };
-                let current = read_addr(
-                    &session,
-                    info.module_base + sec.rva as u64,
-                    before.len() as u64,
-                )
-                .await?;
+                // BUG-20261209-006：节基址溢出 u64 时跳过，不回绕读错地址。
+                let Some(sec_addr) = info.module_base.checked_add(sec.rva as u64) else {
+                    continue;
+                };
+                let current = read_addr(&session, sec_addr, before.len() as u64).await?;
                 for pg in diff::page_diff(before, &current, sec.rva, 0x1000) {
                     if pages.len() >= DIFF_PAGE_CAP {
                         truncated = true;
@@ -2731,7 +2747,7 @@ fn text_bounds(img: &ImageMap) -> Option<(u32, u32)> {
 
 // ── 管道分块读（windows）────────────────────────────────────────────────
 
-/// 分块读目标内存（≤1MB/帧；读不到/提前 EOF 诚实截断返回已有部分）。
+/// 分块读目标内存（≤1MB/帧；读不到/提前 EOF 诚实截断返回已有部分；每块带 CMD_TIMEOUT 止损）。
 #[cfg(windows)]
 async fn read_addr(
     session: &crate::session::Session,
@@ -2742,12 +2758,35 @@ async fn read_addr(
         return Ok(Vec::new());
     }
     let mut link = session.link().lock().await;
+    read_addr_on_link(&mut link, addr, len, crate::session::CMD_TIMEOUT).await
+}
+
+/// BUG-20261209-003/006：分块读核心——逐块带超时（防目标停摆永久占用 session.link 阻塞 detach/estop）并做 addr+off 溢出检查。
+#[cfg(windows)]
+async fn read_addr_on_link(
+    link: &mut crate::pipe::PipeLink,
+    addr: u64,
+    len: u64,
+    chunk_timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::with_capacity(len.min(SECTION_CAP) as usize);
     let mut off = 0u64;
     while off < len {
+        let Some(read_at) = addr.checked_add(off) else {
+            return Err(format!("读内存地址溢出（addr=0x{addr:X} + off=0x{off:X}）"));
+        };
         let n = (len - off).min(CHUNK_BYTES) as u32;
-        let part = crate::pipe::read_mem(&mut link, addr + off, n)
+        let part = tokio::time::timeout(chunk_timeout, crate::pipe::read_mem(link, read_at, n))
             .await
+            .map_err(|_| {
+                format!(
+                    "读内存 0x{addr:X}+{off} 超时（{}s）：目标停摆，链路已不可靠，请重建会话",
+                    chunk_timeout.as_secs()
+                )
+            })?
             .map_err(|e| format!("读内存 0x{addr:X}+{off} 失败：{e}"))?;
         if part.is_empty() {
             break; // 读不到就停（诚实截断）

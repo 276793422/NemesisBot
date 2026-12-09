@@ -213,7 +213,7 @@ impl ModuleHandler for GoalsHandler {
                             existing.status.as_str()
                         ));
                     }
-                    let id = alloc_id(&ws);
+                    let id = alloc_id(&ws)?;
                     // BUG-20261124-037：内容先于登记提交（与 goal_tool::add
                     // 同源同序）——md 写失败时闭包 Err = update_registry 整表
                     // 放弃不落盘，注册表不留无内容的 Active 条目（旧序楔死：

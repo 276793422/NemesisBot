@@ -1518,7 +1518,7 @@ impl Cluster {
         };
         let role_str = ph.base.role.as_role_str();
         let category = ph.base.category.clone();
-        let changed = self.handle_discovered_node(
+        let changed = self.handle_discovered_node_ex(
             real_id,
             &name,
             addresses,
@@ -1528,6 +1528,19 @@ impl Cluster {
             ph.tags.clone(),
             vec![],
             &ph.node_type,
+            // 职能/档位随占位继承（BUG-20261207-032：占位条目由 UDP announce
+            // 经 ex 全量注册产生，自带 professions/tier；升级丢字段 = 真实
+            // 条目职能空窗到下轮 announce 才自愈）。agents 等扩展字段不
+            // 持久化在占位升级路径，恒零值。
+            ph.professions.clone(),
+            ph.tier.clone(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            "",
         );
         if changed {
             tracing::info!(

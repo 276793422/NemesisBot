@@ -123,13 +123,20 @@ struct DingTalkConversationMessage {
 /// "no access_token in response"、流 loop Step 1 取 `unwrap_or_default()`
 /// 空串 → "auth returned empty token, backing off" 死循环，通道永远无法上线。
 /// alias 保留 snake_case 形态兼容（同文件身份字段双形态惯例）。
-#[derive(Debug, Deserialize)]
-struct AccessTokenResponse {
+// BUG-20261207-002:access_token 是凭据,Debug 走脱敏宏(SEC-002 纪律)。
+#[derive(Deserialize)]
+pub(crate) struct AccessTokenResponse {
     #[serde(rename = "accessToken", alias = "access_token")]
-    access_token: Option<String>,
+    pub(crate) access_token: Option<String>,
     #[serde(rename = "expireIn", alias = "expire_in")]
-    expire_in: Option<i64>,
+    pub(crate) expire_in: Option<i64>,
 }
+
+crate::debug_redact::impl_redacted_debug!(AccessTokenResponse {
+    plain { expire_in }
+    secret {}
+    opt_secret { access_token }
+});
 
 /// Markdown reply request.
 #[derive(Serialize)]
@@ -227,10 +234,10 @@ impl DingTalkChannel {
         // 吞成 Ok(空串)——HTTP 真因（401/403）消失，下游只剩误导性的
         // "token 不可用"。显式回报 HTTP 状态。
         let status = resp.status();
-        let body: AccessTokenResponse = resp
-            .json()
-            .await
-            .map_err(|e| NemesisError::Channel(format!("dingtalk auth parse failed: {e}")))?;
+        let body: AccessTokenResponse =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| NemesisError::Channel(format!("dingtalk auth parse failed: {e}")))?;
         if !status.is_success() {
             return Err(NemesisError::Channel(format!(
                 "dingtalk auth failed: HTTP {status}"
@@ -283,11 +290,14 @@ impl DingTalkChannel {
         // 200+errcode!=0 信封（关键词过滤/过期 sessionWebhook 均回 HTTP 200）
         // ——wecom 同族协议（其头注释钦定同族并实现同款检查）。仅查 HTTP
         // status 会把业务失败静默吞成成功：消息丢失而 bot 自认已送达。
-        let payload: serde_json::Value = resp.json().await.map_err(|e| {
-            NemesisError::Channel(crate::base::redact_url_secrets(format!(
-                "dingtalk reply 响应解析失败: {e}"
-            )))
-        })?;
+        let payload: serde_json::Value =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| {
+                    NemesisError::Channel(crate::base::redact_url_secrets(format!(
+                        "dingtalk reply 响应解析失败: {e}"
+                    )))
+                })?;
         let errcode = payload.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
         if errcode != 0 {
             let errmsg = payload.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");
@@ -329,11 +339,14 @@ impl DingTalkChannel {
         }
 
         // errcode 闸（BUG-20261119-181）：与 send_direct_reply 同面同口径。
-        let payload: serde_json::Value = resp.json().await.map_err(|e| {
-            NemesisError::Channel(crate::base::redact_url_secrets(format!(
-                "dingtalk text reply 响应解析失败: {e}"
-            )))
-        })?;
+        let payload: serde_json::Value =
+            nemesis_utils::http_cap::read_json_capped(resp, crate::base::API_JSON_BODY_CAP)
+                .await
+                .map_err(|e| {
+                    NemesisError::Channel(crate::base::redact_url_secrets(format!(
+                        "dingtalk text reply 响应解析失败: {e}"
+                    )))
+                })?;
         let errcode = payload.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
         if errcode != 0 {
             let errmsg = payload.get("errmsg").and_then(|v| v.as_str()).unwrap_or("");
@@ -531,10 +544,24 @@ impl DingTalkChannel {
                     .await
                 {
                     Ok(resp) => {
-                        if let Ok(body) = resp.json::<AccessTokenResponse>().await {
-                            body.access_token.unwrap_or_default()
-                        } else {
-                            String::new()
+                        // BUG-20261208-067：解析失败吞成空串会误报成「empty
+                        // token」（R736 同理），加专门 parse-failed 臂。
+                        match nemesis_utils::http_cap::read_json_capped::<AccessTokenResponse>(
+                            resp,
+                            crate::base::API_JSON_BODY_CAP,
+                        )
+                        .await
+                        {
+                            Ok(body) => body.access_token.unwrap_or_default(),
+                            Err(e) => {
+                                warn!(error = %e, "[DingTalkChannel] auth parse failed, backing off");
+                                tokio::select! {
+                                    _ = tokio::time::sleep(backoff) => {}
+                                    _ = &mut cancel_rx => break,
+                                }
+                                backoff = (backoff * 2).min(MAX_BACKOFF);
+                                continue;
+                            }
                         }
                     }
                     Err(e) => {
@@ -579,7 +606,14 @@ impl DingTalkChannel {
                 {
                     Ok(resp) => {
                         if resp.status().is_success() {
-                            if let Ok(body) = resp.json::<serde_json::Value>().await {
+                            // BUG-20261208-066：泛型 T 用法不可推断，恢复迁移丢失的 turbofish。
+                            if let Ok(body) = nemesis_utils::http_cap::read_json_capped::<
+                                serde_json::Value,
+                            >(
+                                resp, crate::base::API_JSON_BODY_CAP
+                            )
+                            .await
+                            {
                                 // Parse the stream connection response
                                 // The response contains an endpoint for the event stream
                                 if let Some(endpoint) = body

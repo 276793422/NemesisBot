@@ -11,7 +11,7 @@ use tracing::{debug, error, info, warn};
 use nemesis_types::channel::OutboundMessage;
 use nemesis_types::error::{NemesisError, Result};
 
-use crate::base::{BaseChannel, Channel};
+use crate::base::{BaseChannel, Channel, EventDedup};
 
 // ---------------------------------------------------------------------------
 // Web server operations trait (dependency injection)
@@ -148,8 +148,10 @@ pub struct WebChannel {
     /// WARN 的 session_id 集合。标签页关闭/重连后旧 chat_id 失效是常态
     /// （ConvRouter latest-wins 设计的预期后果，正文已落 chat_log 可经
     /// 历史加载恢复），逐轮 ERROR 刷屏无信息量——每目标只 WARN 一次，
-    /// 后续降 debug。
-    dead_targets: parking_lot::Mutex<std::collections::HashSet<String>>,
+    /// 后续降 debug。BUG-20261209-010：改用 base::EventDedup（cap 1024
+    /// 有界 FIFO）——旧 HashSet insert-only 形态在长跑网关上逐 reconnect
+    /// 无界积累（websocket 同族 BUG-20261205-007 reader_tasks 泄漏教训）。
+    dead_targets: EventDedup,
 }
 
 impl WebChannel {
@@ -160,7 +162,7 @@ impl WebChannel {
             config,
             server: parking_lot::RwLock::new(None),
             running: AtomicBool::new(false),
-            dead_targets: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            dead_targets: EventDedup::new(),
         }
     }
 
@@ -175,9 +177,11 @@ impl WebChannel {
     }
 
     /// 死目标会话一次性留痕——同 session_id 首次 WARN
-    /// （带恢复路径说明），之后 debug。跨消息去重靠 `dead_targets` 集合。
-    fn note_dead_target(&self, session_id: &str, chat_id: &str) {
-        let first = self.dead_targets.lock().insert(session_id.to_string());
+    /// （带恢复路径说明），之后 debug。跨消息去重靠 `dead_targets`
+    /// （EventDedup 有界 FIFO，超窗淘汰后同一目标再 WARN 一次）。返回
+    /// 是否首次记录（测试探针）。
+    fn note_dead_target(&self, session_id: &str, chat_id: &str) -> bool {
+        let first = self.dead_targets.check_and_record(session_id);
         if first {
             warn!(
                 session_id = %session_id,
@@ -191,6 +195,7 @@ impl WebChannel {
                 "[WebChannel] outbound target session still gone; message kept in chat history only"
             );
         }
+        first
     }
 
     /// Get a reference to the web server implementation, if set.

@@ -859,8 +859,8 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
                     }
                     generate_token(length).map_err(|e| anyhow::anyhow!(e))?
                 } else {
-                    println!("Error: provide a token value or use --generate.");
-                    return Ok(());
+                    // BUG-20261205-059：自称 Error 却 Ok(())=退码假成功。
+                    anyhow::bail!("provide a token value or use --generate.");
                 };
                 let cfg_path = common::cluster_config_path(&home);
                 if cfg_path.exists() {
@@ -2052,6 +2052,25 @@ async fn run_node(
                 .get("category")
                 .and_then(|v| v.as_str())
                 .unwrap_or("general");
+            // 静态声明职能/档位（BUG-20261207-032 同族：PeerConfig schema
+            // 明言 [peers.X] 手工声明走这两个键，此前 CLI 装载器不读）。
+            // 形态同 gateway 装载器：trim + 滤空；非法 slug 由 matcher
+            // 精确匹配天然不命中（不另设校验闸）。
+            let professions: Vec<String> = val
+                .get("professions")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let tier = val
+                .get("tier")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             if addr.is_empty() {
                 continue;
             }
@@ -2064,7 +2083,7 @@ async fn run_node(
                 "[Node] Loading static peer: {} ({}) addr={} rpc_port={}",
                 name, peer_id, addr, rp
             );
-            cluster.handle_discovered_node(
+            cluster.handle_discovered_node_ex(
                 &peer_id,
                 name,
                 addresses,
@@ -2074,6 +2093,15 @@ async fn run_node(
                 vec![],
                 vec![],
                 "unknown",
+                professions,
+                tier,
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                "",
             );
         }
     }

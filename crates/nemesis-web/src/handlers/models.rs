@@ -381,7 +381,6 @@ fn save_config(home: &str, config: &mut nemesis_config::Config) -> Result<(), St
 }
 
 /// set_default 运行时热切参数（canonical_swap_params 返回值）。
-#[derive(Debug)]
 struct SwapParams {
     llm_ref: String,
     model: String,
@@ -401,6 +400,33 @@ struct SwapParams {
     /// per-model 请求体逃生舱（extra_body 键）：仅 HttpCompat lane 消费，
     /// 构造期消费。缺省 Null = 零合并。
     extra_body: serde_json::Value,
+}
+
+// BUG-20261207-002:api_key 是明文凭据、proxy 可嵌 userinfo 凭据,
+// Debug 手写脱敏(SEC-002 纪律;nemesis-web 无同族宏)。
+impl std::fmt::Debug for SwapParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |s: &str| {
+            if s.is_empty() {
+                "<empty>"
+            } else {
+                "<redacted>"
+            }
+        };
+        f.debug_struct("SwapParams")
+            .field("llm_ref", &self.llm_ref)
+            .field("model", &self.model)
+            .field("api_key", &redact(&self.api_key))
+            .field("api_base", &self.api_base)
+            .field("connect_mode", &self.connect_mode)
+            .field("protocol", &self.protocol)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("proxy", &redact(&self.proxy))
+            .field("stream_mode", &self.stream_mode)
+            .field("cache_breakpoints", &self.cache_breakpoints)
+            .field("extra_body", &self.extra_body)
+            .finish()
+    }
 }
 
 impl ModelsHandler {
@@ -915,12 +941,36 @@ impl ModelsHandler {
             // 精确名命中压倒软匹配——认领不了指向复制体的引用（否则
             // defaults.llm 会被偷给复制体 + 凭空热切，实障）。
             let is_owner = |v: &str| !v.is_empty() && entry_index_by_ref(&list_ro, v) == Some(idx);
-            let old_llm = cfg
-                .pointer("/agents/defaults/llm")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let old_llm = nemesis_config::resolve_default_llm_ref(Some(&*cfg));
             let was_default = is_owner(&old_llm);
+            // BUG-20261206-085：env 钉住的默认引用无法由本程序同步改写——
+            // 改名/换 ID 会改变其解析结果时写盘前拒绝（闭包 Err 不落盘）。
+            if let Some(env_ref) = nemesis_config::env_default_llm_ref() {
+                let mut after = list_ro.clone();
+                after[idx]["model_name"] = serde_json::Value::String(new_name.to_string());
+                if let Some(nm) = &new_model {
+                    after[idx]["model"] = serde_json::Value::String(nm.clone());
+                }
+                let resolved_before = entry_index_by_ref(&list_ro, &env_ref);
+                let resolved_after = entry_index_by_ref(&after, &env_ref);
+                if resolved_before != resolved_after {
+                    return Err(if resolved_before == Some(idx) {
+                        format!(
+                            "model '{}' 是环境变量 NEMESISBOT_AGENTS_DEFAULTS_LLM 钉住的默认模型，\
+                             改名/换 ID 会让该引用悬空（env 无法由本程序改写，重启后默认模型\
+                             解析失败）；请先更新环境变量",
+                            entry_ref_identity(&list_ro[idx])
+                        )
+                    } else {
+                        format!(
+                            "model '{}' 改名/换 ID 后会被环境变量 NEMESISBOT_AGENTS_DEFAULTS_LLM \
+                             钉住的默认模型引用 '{env_ref}' 解析命中（默认模型将在重启后静默\
+                             切换到它）；请先更新环境变量",
+                            entry_ref_identity(&list_ro[idx])
+                        )
+                    });
+                }
+            }
 
             // 第二趟（写）：三处引用同步（键缺席 = 本来就没指向，跳过不造键）
             // + model_name 改名。
@@ -977,13 +1027,7 @@ impl ModelsHandler {
             // 守卫：禁止删除当前默认模型。否则 agents.defaults.llm 变成悬空引用，
             // 下次启动 get_effective_llm → resolve_model_config 找不到模型直接失败。
             // 归属判定与摘除机制见闭包内注释（按下标比对 + remove(idx)）。
-            let default_llm = cfg
-                .get("agents")
-                .and_then(|a| a.get("defaults"))
-                .and_then(|d| d.get("llm"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let default_llm = nemesis_config::resolve_default_llm_ref(Some(&*cfg));
             let list = cfg
                 .get_mut("model_list")
                 .and_then(|v| v.as_array_mut())
@@ -1007,10 +1051,19 @@ impl ModelsHandler {
                 entry_index_by_ref(list, &default_llm) == Some(idx)
             };
             if is_default {
-                return Err(format!(
+                let mut msg = format!(
                     "cannot delete default model '{}'. Switch the default to another model first.",
                     identity
-                ));
+                );
+                // BUG-20261206-085：env 钉住的默认引用不随文件键切换——改指环境变量。
+                if nemesis_config::env_default_llm_ref()
+                    .is_some_and(|r| entry_index_by_ref(list, &r) == Some(idx))
+                {
+                    msg.push_str(
+                        " (the default is pinned by env NEMESISBOT_AGENTS_DEFAULTS_LLM: update that environment variable instead)",
+                    );
+                }
+                return Err(msg);
             }
 
             list.remove(idx);
@@ -1534,11 +1587,7 @@ impl ModelsHandler {
         // 在写盘后传播成半状态。
         let (entry_is_default, entry_swap_ref, final_cfg) =
             super::config::update_raw_config(home, |cfg| {
-                let default_llm = cfg
-                    .pointer("/agents/defaults/llm")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let default_llm = nemesis_config::resolve_default_llm_ref(Some(&*cfg));
                 let list = cfg
                     .get_mut("model_list")
                     .and_then(|v| v.as_array_mut())

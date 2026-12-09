@@ -491,15 +491,20 @@ pub(super) fn plan_list(
     let now = std::time::Instant::now();
     let mut cache = PLAN_CACHE.lock();
     cache.retain(|_, p| now.duration_since(p.created_at) <= PLAN_TTL);
-    let mut plans: Vec<serde_json::Value> = cache
+    // BUG-20261209-039：新拆解在前——按真实 created_at（Instant）降序投影
+    // 后再追加 running 条目；此前按投影字段 created_ms（age）整表 Reverse，
+    // age 越大越大 → 最旧在前，与「刚出的计划等确认」意图相反。
+    let mut ready: Vec<(std::time::Instant, serde_json::Value)> = cache
         .iter()
         .filter(|(_, p)| issue_id.is_none_or(|id| p.issue_id == id))
-        .map(|(plan_id, p)| plan_preview_json(plan_id, p, now))
+        .map(|(plan_id, p)| (p.created_at, plan_preview_json(plan_id, p, now)))
         .collect();
     drop(cache);
+    ready.sort_by_key(|(created, _)| std::cmp::Reverse(*created));
+    let mut plans: Vec<serde_json::Value> = ready.into_iter().map(|(_, v)| v).collect();
     // running 条目（拆解中）与 ready 并列：PLAN_CACHE 完成后才写入，缺此
     // 查询「正在跑」返回空——编排者无法区分拆解中与没跑（「停着」事故）。
-    // created_ms 置 0 → 排序自然垫底（ready 等确认的在前）。
+    // 追加在 ready 之后自然垫底（不参与排序）。
     for (plan_id, r) in RUNNING_PLANS.lock().iter() {
         if issue_id.is_none_or(|id| r.issue_id == id) {
             plans.push(serde_json::json!({
@@ -513,8 +518,6 @@ pub(super) fn plan_list(
             }));
         }
     }
-    // 新拆解在前（编排者关注的是"刚出的计划等确认"）。
-    plans.sort_by_key(|v| std::cmp::Reverse(v["created_ms"].as_u64().unwrap_or(0)));
     // issue_number 附属（issue 可能已被删，best-effort 不炸列表）。
     for v in &mut plans {
         if let Some(id) = v["issue_id"].as_i64()
@@ -1508,8 +1511,9 @@ pub fn fire_autopilot(
 /// 全自动流转 /：项目自动启动——建父单（title=项目名、origin=project、
 /// acceptance_criteria 透传、project_id 绑定）并后台触发 plan 链（与 WSAPI
 /// `issue.plan` 同一 `execute_plan_chain`，/ 共源）。返回创建的父单。
-/// agent 未运行时诚实降级：父单照建 + 系统评论注明未拆解（项目已建成是
-/// 事实，不因 planner 缺席回滚），不报错。
+/// agent 未运行或自动拆解发车失败时诚实降级：父单照建 + 系统评论注明
+/// （项目已建成是事实，不因 planner 缺席回滚——BUG-20261209-038 同款
+/// 哲学覆盖发车失败臂），不报错。
 #[cfg(feature = "cluster")]
 pub(super) fn spawn_project_auto_start(
     store: &Arc<BoardStore>,
@@ -1558,7 +1562,10 @@ pub(super) fn spawn_project_auto_start(
     };
     let plan_id = format!("plan-{}", uuid::Uuid::new_v4());
     // ④-d：发车经 S1 接缝回调 bot 效果层（同 issue.plan plan 臂）。
-    effect_seams::plan_chain_spawn(effect_seams::PlanChainSpawnRequest {
+    // BUG-20261209-038：发车失败不吞已建项目（与上方 agent 缺席臂同哲学
+    // ——此前 `?` 把已建项目信息吞成裸 Err，重试必撞「项目名已存在」）；
+    // 降级 = WARN + 父单系统评论留痕 + Ok 返回，看板可见可手动拆解。
+    if let Err(e) = effect_seams::plan_chain_spawn(effect_seams::PlanChainSpawnRequest {
         store: store.clone(),
         issue: issue.clone(),
         actor: actor.clone(),
@@ -1567,8 +1574,26 @@ pub(super) fn spawn_project_auto_start(
         cluster: ctx.state.cluster.clone(),
         hub: Some(ctx.state.event_hub.clone()),
         plan_id: plan_id.clone(),
-    })
-    .map_err(|e| format!("父单 #{} 已创建但自动拆解发车失败：{e}", issue.number))?;
+    }) {
+        tracing::warn!(
+            "[Board] 项目自动启动 issue={}：自动拆解发车失败：{e}",
+            issue.id
+        );
+        if let Err(ce) = store.add_comment(NewComment {
+            issue_id: issue.id,
+            author: Actor::system("board"),
+            content: format!(
+                "🤖 项目自动启动已建父单，但自动拆解发车失败：{e}（可在看板手动拆解）"
+            ),
+            parent_id: None,
+            ctype: CommentType::System,
+        }) {
+            tracing::warn!(
+                "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
+                issue.id
+            );
+        }
+    }
     Ok(issue)
 }
 

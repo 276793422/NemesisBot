@@ -14,6 +14,11 @@ const activeTab = ref('documents')
 const documents = ref<DocEntry[]>([])
 const docContent = ref('')
 const docPath = ref('')
+// BUG-20261209-029：内容真相源路径（docContent 实际所属文件，与 docPath
+// 在 openDocument 响应里成对落定）+ 编辑来源（editContent 复制自哪份）。
+// 保存闸：任一与 docPath 不一致即拒绝——杜绝把 A 文件内容写进 B 文件。
+const contentPath = ref('')
+const editSource = ref('')
 const editing = ref(false)
 const editContent = ref('')
 
@@ -94,26 +99,44 @@ async function loadDocuments() {
 }
 
 async function openDocument(path: string) {
+  // BUG-20261209-029：切文件即退出编辑（同 IdentityView loadDoc 语义）——
+  // 否则编辑态跨文件存活，editContent 是 A 文件内容而 docPath 已指 B。
+  editing.value = false
   try {
     const data = await request('memory', 'document.get', { path })
     docContent.value = data?.content || ''
     docPath.value = path
+    contentPath.value = path
   } catch (e: any) {
     toast.error('读取失败: ' + e)
   }
 }
 
 function startEdit() {
+  // 编辑来源按当前内容真相源捕获——响应落地前的复制会被保存闸拒绝。
+  editSource.value = contentPath.value
   editContent.value = docContent.value
   editing.value = true
 }
 
 async function saveDocument() {
+  if (!docPath.value) return
+  // BUG-20261209-029 保存闸：编辑内容不属于当前文件（切换后未重开编辑 /
+  // 加载窗口内复制）→ 拒绝，从源头杜绝跨文件覆盖。
+  if (contentPath.value !== docPath.value || editSource.value !== docPath.value) {
+    toast.error('编辑内容不属于当前文件，已取消保存')
+    return
+  }
+  const path = docPath.value
   try {
-    await request('memory', 'document.save', { path: docPath.value, content: editContent.value })
+    await request('memory', 'document.save', { path, content: editContent.value })
     toast.success('已保存')
-    docContent.value = editContent.value
-    editing.value = false
+    // 完成分支按入口捕获的身份收束——保存在飞切文件不动新文件的
+    // 展示层与编辑态（BUG-20261209-029）。
+    if (docPath.value === path) {
+      docContent.value = editContent.value
+      editing.value = false
+    }
     await loadDocuments()
   } catch (e: any) {
     toast.error('保存失败: ' + e)

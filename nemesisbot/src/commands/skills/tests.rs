@@ -290,7 +290,17 @@ fn test_cmd_source_list_no_file() {
 
 #[test]
 fn test_cmd_validate_nonexistent_path() {
-    cmd_validate("/nonexistent/path").unwrap();
+    // BUG-20261205-059 契约：路径不存在拒绝臂退码非零。838c67fa7 只更新了
+    // test_cmd_validate_nonexistent / run_skills_validate_variants 两处断言，
+    // 本测试漏更——merge 进 main 后首次全仓跑（shard 6）暴露。
+    // BUG-20261209-023：字面 /nonexistent/path 的「不存在」前提不可靠——
+    // nemesis-security 测试族曾向 /nonexistent/* 写真实文件，本机残留
+    // C:\nonexistent\path 使路径实际存在、拒绝臂不触发。改用 tempdir 内
+    // 从未创建的子路径，「不存在」由构造保证，不依赖全局文件系统状态。
+    let tmp = TempDir::new().unwrap();
+    let missing = tmp.path().join("no-such-skill-dir");
+    let err = cmd_validate(&missing.to_string_lossy()).unwrap_err();
+    assert!(err.to_string().contains("Path does not exist"), "{err}");
 }
 
 #[test]
@@ -305,6 +315,94 @@ fn test_cmd_validate_with_skill_md() {
     .unwrap();
 
     cmd_validate(&skill_dir.to_string_lossy()).unwrap();
+}
+
+// -------------------------------------------------------------------------
+// BUG-20261205-056 / BUG-20261205-057 回归锁
+// -------------------------------------------------------------------------
+
+// BUG-20261205-057：steps 双形态判定——`steps:` YAML 键与 `## ` 小节标题
+// 都算有步骤（权威模板 workspace/skills/ 全为小节形态，旧单键检查对生态
+// 恒 false）。
+#[test]
+fn test_skill_has_steps_dual_shape() {
+    assert!(skill_has_steps("steps:\n- a"));
+    assert!(skill_has_steps("---\nname: x\n---\n\n## Steps\n\n1. do"));
+    assert!(skill_has_steps("## Workflow\n\n1. fetch"));
+    assert!(!skill_has_steps(
+        "---\nname: x\ndescription: y\n---\n\nplain body only"
+    ));
+    assert!(!skill_has_steps("# Title\n\nno sections"));
+}
+
+// BUG-20261205-056：LintWarning 渲染含全部诊断字段（此前 CLI 只报计数，
+// 内容不可见）。
+#[test]
+fn test_format_lint_warning_includes_fields() {
+    let w = nemesis_skills::lint::LintWarning {
+        category: nemesis_skills::lint::LintCategory::Recon,
+        message: "possible port scan".to_string(),
+        pattern: "nmap".to_string(),
+        pattern_id: "RECN-001".to_string(),
+        line: Some(3),
+        matched_text: "nmap -sS target".to_string(),
+        severity: nemesis_skills::lint::LintSeverity::Medium,
+        file: Some("scripts/scan.sh".to_string()),
+    };
+    let s = format_lint_warning(&w);
+    assert!(s.contains("medium/recon"), "s: {s}");
+    assert!(s.contains("RECN-001"), "s: {s}");
+    assert!(s.contains("line 3"), "s: {s}");
+    assert!(s.contains("[file: scripts/scan.sh]"), "s: {s}");
+    assert!(s.contains("possible port scan"), "s: {s}");
+    assert!(s.contains("nmap -sS target"), "s: {s}");
+}
+
+// BUG-20261205-056：matched_text 超 100 字符截断（省略号收尾）。
+#[test]
+fn test_format_lint_warning_truncates_matched() {
+    let long = "x".repeat(300);
+    let w = nemesis_skills::lint::LintWarning {
+        category: nemesis_skills::lint::LintCategory::Destructive,
+        message: "m".to_string(),
+        pattern: "p".to_string(),
+        pattern_id: "DEST-001".to_string(),
+        line: None,
+        matched_text: long.clone(),
+        severity: nemesis_skills::lint::LintSeverity::Low,
+        file: None,
+    };
+    let s = format_lint_warning(&w);
+    assert!(!s.contains("line "), "s: {s}");
+    assert!(s.contains('…'), "s: {s}");
+    assert!(s.chars().count() < long.len(), "s: {s}");
+}
+
+// BUG-20261205-057：install-builtin 生成物 = 权威形态（frontmatter
+// name/description + `## Steps` 小节），生成即过自家 steps/description 判定；
+// loader 面同理（get_skill_metadata 能读出 description）。
+#[test]
+fn test_cmd_install_builtin_generates_canonical_shape() {
+    let tmp = TempDir::new().unwrap();
+    let skills_dir = tmp.path().join("skills");
+
+    cmd_install_builtin(&skills_dir, Some("calculator")).unwrap();
+
+    let content = std::fs::read_to_string(skills_dir.join("calculator").join("SKILL.md")).unwrap();
+    assert!(
+        content.starts_with("---\n"),
+        "frontmatter missing: {content}"
+    );
+    assert!(content.contains("name: calculator"), "s: {content}");
+    assert!(content.contains("description: Mathematical calculations"));
+    assert!(content.contains("## Steps"));
+    assert!(skill_has_steps(&content));
+
+    let meta =
+        nemesis_skills::loader::get_skill_metadata(&skills_dir.join("calculator").join("SKILL.md"))
+            .unwrap();
+    assert_eq!(meta.name, "calculator");
+    assert_eq!(meta.description, "Mathematical calculations");
 }
 
 // -------------------------------------------------------------------------
@@ -1013,7 +1111,13 @@ fn test_cmd_validate_file_directly() {
 
 #[test]
 fn test_cmd_validate_nonexistent() {
-    cmd_validate("/nonexistent/path/to/skill").unwrap();
+    // BUG-20261205-059：路径不存在拒绝臂退码非零（自称 Error 却 Ok 假成功）。
+    // BUG-20261209-023：字面 /nonexistent 前提不可靠（同 BUG 见
+    // test_cmd_validate_nonexistent_path 注记）——改 tempdir 从未创建子路径。
+    let tmp = TempDir::new().unwrap();
+    let missing = tmp.path().join("no-such-skill");
+    let err = cmd_validate(&missing.to_string_lossy()).unwrap_err();
+    assert!(err.to_string().contains("Path does not exist"), "{err}");
 }
 
 #[test]
@@ -1536,14 +1640,23 @@ fn test_run_skills_validate_variants() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let th = temp_home_env();
-    // 路径不存在
-    run(
+    // 路径不存在 → 拒绝且退码非零（BUG-20261205-059：自称 Error 却 Ok 假成功）
+    // BUG-20261209-023：原 Z:/no/such/path 依赖「Z: 盘不存在」的机器前提，
+    // 有映射盘的机器即翻红——改 tempdir 内从未创建的子路径。
+    let miss_path = th.home.join("no-such-path-validate");
+    let miss_err = run(
         SkillsAction::Validate {
-            path: "Z:/no/such/path".into(),
+            path: miss_path.to_string_lossy().to_string(),
         },
         false,
-    )
-    .unwrap();
+    );
+    assert!(
+        miss_err.is_err()
+            && miss_err
+                .unwrap_err()
+                .to_string()
+                .contains("Path does not exist")
+    );
     // 目录带 SKILL.md
     let skill_dir = th.home.join("vskill");
     std::fs::create_dir_all(&skill_dir).unwrap();
@@ -2743,9 +2856,12 @@ mod r10_wave {
         );
         let cfg = skills_cfg_of(&home);
 
-        cmd_source_add(&cfg, R10_URL)
+        // BUG-20261205-059：重名拒绝臂自称 Error，改 bail 后必须 Err
+        //（拒绝语义不变：不加新条目不写 legacy）。
+        let dup_err = cmd_source_add(&cfg, R10_URL)
             .await
-            .expect("重名时提前返回 Ok（打印 Error 后结束）");
+            .expect_err("重名拒绝臂必须 Err（非零退码）");
+        assert!(dup_err.to_string().contains("already exists"), "{dup_err}");
 
         let saved: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();

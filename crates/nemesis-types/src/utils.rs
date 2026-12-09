@@ -100,6 +100,30 @@ pub fn ceil_char_boundary(s: &str, min_start: usize) -> usize {
     i
 }
 
+/// 审批卡回执语法解析——**格式单一权威定义**（BUG-20261205-005）：
+/// `/approve <id>` / `/deny <id>`，id 非空且不含空白。返回 (是否批准, id)。
+///
+/// 两个消费方共享本函数，禁止各自复制解析面：
+/// - `nemesis-web::remote_approval`（watcher/relay 裁决面）；
+/// - `nemesis-agent` loop 入站闸（吞回执防 agent 对话，静态确认）。
+///
+/// 注意：真实生产短编号 = request_id 前 8+ 字符（前缀形态 `limit-`、
+/// `creduse-`、`cred-` 等带连字符），id 形态只约束「非空、无空白」，
+/// 不要加字符集/长度假设——曾因闸侧自创「纯字母数字」假设把带连字符
+/// 短编号的回执漏进 agent 对话轮。
+pub fn parse_approval_reply(content: &str) -> Option<(bool, &str)> {
+    let trimmed = content.trim();
+    let (approved, rest) = if let Some(rest) = trimmed.strip_prefix("/approve ") {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("/deny ") {
+        (false, rest)
+    } else {
+        return None;
+    };
+    let id = rest.trim();
+    (!id.is_empty() && !id.chars().any(char::is_whitespace)).then_some((approved, id))
+}
+
 /// Truncate string to max byte length with ellipsis, UTF-8 safe.
 ///
 /// Finds the largest char boundary not exceeding `max_len` before slicing.

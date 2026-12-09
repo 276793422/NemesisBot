@@ -59,7 +59,7 @@ fn row_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalJournalEntry> {
         target: r.get(4)?,
         risk_level: r.get(5)?,
         reason: r.get(6)?,
-        payload: serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null),
+        payload: crate::db::decode_payload_warned("approval payload", &payload_str),
         status: r.get(8)?,
         created_at: r.get(9)?,
         decided_at: r.get(10)?,

@@ -3,10 +3,12 @@ import { ref, onMounted } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useWorkflowStore } from '../../stores/workflow'
 import { useWSAPI } from '../../composables/useWSAPI'
+import { useToast } from '../../composables/useToast'
 
 const store = useWorkflowStore()
 const { workflows, driverStatus, listLoading, listError, hasUndrivenTriggers } = storeToRefs(store)
 const { request } = useWSAPI()
+const toast = useToast()
 
 function refresh() {
   store.clearListCache()
@@ -18,9 +20,15 @@ function startNew() {
   store.setActiveTab('canvas')
 }
 
-function editWorkflow(name: string) {
-  store.loadForEdit(name)
-  store.setActiveTab('canvas')
+async function editWorkflow(name: string) {
+  // BUG-20261209-030：数据先行（get 成功才进画布）+ 导航尊重（用户已
+  // 切走不拽回）+ 被更新点击取代时静默。
+  const r = await store.loadForEdit(name)
+  if (!r.ok) {
+    if (!r.superseded) toast.error('加载工作流失败: ' + r.error)
+    return
+  }
+  if (store.activeTab === 'list') store.setActiveTab('canvas')
 }
 
 function viewHistory(name: string) {

@@ -25,8 +25,9 @@
 //! ## 三层防护方案
 //!
 //! 第一层 — 文本白名单（`normalize_tts_text`）：
-//!   只保留 CJK 汉字、ASCII 字母数字、已验证安全的中英文标点，
-//!   禁止任意两个标点相邻。所有不在白名单的字符直接过滤。
+//!   先归一再过滤：全角标点、全角字母数字、空白类字符折成 ASCII 等价物
+//!   （BUG-20261207-039）。之后只保留 CJK 汉字、ASCII 字母数字、已验证安全
+//!   的中英文标点，禁止任意两个标点相邻。不在白名单的字符直接过滤。
 //!   这是最有效的防线，正常情况下到此为止。
 //!
 //! 第二层 — C++ try/catch shim（`cpp/safe_ffi.cpp`）：
@@ -513,44 +514,60 @@ impl Drop for TtsEngine {
 /// Pre-process text for kokoro TTS: strip characters the model can't handle
 /// and ensure no two punctuation marks are adjacent (causes C++ exception).
 fn normalize_tts_text(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut last_was_punct = false;
-    let mut prev_stripped = false; // 上一字符是否被剥（如 emoji）
-    let mut prev_emitted_cjk = false; // 上一个**保留**的字符是否 CJK
-    let mut iter = text.chars().peekable();
-    while let Some(raw) = iter.next() {
+    // 第一遍：归一 + 白名单过滤。空白游程（空格/换行/tab/NBSP…）折叠成一个空格
+    // 标记；被剥字符不占位——它们对第二遍的词界裁决不可见。
+    let mut visible: Vec<char> = Vec::with_capacity(text.len());
+    for raw in text.chars() {
         // 全角标点 → ASCII：Kokoro 词表只有 ASCII 标点，全角（？ ！ 等）会触发
         // sherpa "Unknown token" C++ 异常。先转成 ASCII 再走下面的安全过滤。
-        let ch = map_fullwidth_punct(raw);
-        if !is_tts_safe(ch) {
-            prev_stripped = true;
+        // BUG-20261207-039：空白类/全角字母数字同样先折成 ASCII 等价物再过滤。
+        let ch = fold_ascii_equivalent(map_fullwidth_punct(raw));
+        if ch == ' ' {
+            if !visible.ends_with(&[' ']) {
+                visible.push(' ');
+            }
             continue;
         }
-        // 空格处理：Kokoro 中文路径下，CJK 之间的 ASCII 空格会触发 "Unknown token"
-        // （见文件顶部 issue 2223）。原先只删"被剥字符后的孤儿空格"，漏掉了用户/LLM
-        // 在中文之间手打的空格——"3日 周五"这类整句都会播放失败。三类空格都去掉：
-        //   (a) 紧跟被剥字符后的"孤儿空格"；
-        //   (b) 前一个保留字符是 CJK（"3日 周五" → "3日周五"）；
-        //   (c) 后一个字符是 CJK（"周五 下午" 从后看命中）。
-        // 英文单词之间的空格（前后都不是 CJK）保留——Kokoro 英文路径需要。
+        if !is_tts_safe(ch) {
+            continue;
+        }
+        visible.push(ch);
+    }
+    // 行尾空白不是词界
+    if visible.last() == Some(&' ') {
+        visible.pop();
+    }
+
+    // 第二遍：相邻标点去重 + 空格裁决。
+    // 空格处理：Kokoro 中文路径下，CJK 旁的 ASCII 空格会触发 "Unknown token"
+    // （见文件顶部 issue 2223）——"3日 周五"这类整句都会播放失败。空格按两侧
+    // **实字符**裁决：前一个保留字符与后一个可见字符都不是 CJK 才保留
+    // （"3日 周五" → "3日周五"、"周五 下午"从后看命中；英文单词之间需要保留）。
+    // BUG-20261207-039：裁决改按两侧实字符（连续空白算一个词界、被剥字符透明、
+    // 标点之间不留空格），不再按「上一字符是否被剥」处理序标志删空格。
+    let mut result = String::with_capacity(text.len());
+    let mut last_was_punct = false;
+    let mut prev_emitted_cjk = false; // 上一个**保留**的字符是否 CJK
+    let mut pending_space = false;
+    for ch in visible {
         if ch == ' ' {
-            let next_is_cjk = iter.peek().is_some_and(|&n| is_cjk(n));
-            if prev_stripped || prev_emitted_cjk || next_is_cjk {
-                prev_stripped = false;
-                continue;
-            }
+            pending_space = true;
+            continue;
         }
-        prev_stripped = false;
-        if is_tts_punct(ch) {
-            if last_was_punct {
-                continue;
-            }
-            last_was_punct = true;
-        } else {
-            last_was_punct = false;
+        let is_punct = is_tts_punct(ch);
+        // 相邻标点去重，先于空格裁决——被去重的标点对词界透明，标点之间因此不留空格
+        if is_punct && last_was_punct {
+            continue;
         }
-        prev_emitted_cjk = is_cjk(ch);
+        if pending_space {
+            if !result.is_empty() && !prev_emitted_cjk && !is_cjk(ch) {
+                result.push(' ');
+            }
+            pending_space = false;
+        }
         result.push(ch);
+        last_was_punct = is_punct;
+        prev_emitted_cjk = is_cjk(ch);
     }
     result
 }
@@ -585,6 +602,20 @@ fn map_fullwidth_punct(ch: char) -> char {
         '；' => ';',
         '：' => ':',
         c => c,
+    }
+}
+
+/// 有精确 ASCII 等价物的字符先归一再过滤。
+/// BUG-20261207-039：空白类与全角字母数字此前被当白名单外字符丢弃（词界粘连/内容丢失）。
+fn fold_ascii_equivalent(ch: char) -> char {
+    if ch.is_whitespace() {
+        return ' ';
+    }
+    match ch {
+        '\u{FF10}'..='\u{FF19}' | '\u{FF21}'..='\u{FF3A}' | '\u{FF41}'..='\u{FF5A}' => {
+            char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch)
+        }
+        _ => ch,
     }
 }
 

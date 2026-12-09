@@ -20,7 +20,12 @@
 //!   该列自起未再消费）。
 
 use crate::api_handlers::AppState;
+use nemesis_providers::failover::FailoverError;
+use nemesis_providers::http_provider::StreamChunk;
 use nemesis_providers::types::UsageInfo;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 /// 一次代理转发的记账载荷（调用点持有的一切转发事实）。
 pub(crate) struct ProxyUsageRecord<'a> {
@@ -93,6 +98,60 @@ pub(crate) fn record_proxy_usage(ds: Option<&nemesis_data::DataStore>, rec: Prox
     if let Err(e) = ds.insert_request_log(&log) {
         tracing::warn!("[proxy-usage] 记账失败（不影响代理响应）：{e}");
     }
+}
+
+/// usage 尾帧宽限窗（BUG-20261208-051）：终帧 usage 为空时最多等这么久收
+/// 上游 include_usage 尾帧——正常态尾帧紧跟 finish 帧到达（≈零延迟），只有
+/// 挂死上游才付满整窗。
+pub(crate) const USAGE_TAIL_GRACE: Duration = Duration::from_millis(1500);
+
+/// `receive_terminal_with_usage_tail` 的结果。
+pub(crate) enum UsageTailOutcome {
+    /// 终帧（usage 已尽力并入）。
+    Terminal(StreamChunk),
+    /// 宽限窗内停机令牌触发——调用方走各自既有停机臂。
+    Shutdown,
+}
+
+/// 终帧 usage 尾帧宽限接收（BUG-20261208-051，两条裸代理 lane 共用）。
+///
+/// OpenAI include_usage 语义下流式 usage 不在 finish 帧上（该帧 usage 为
+/// null）而在其后 `choices: []` 的专用 chunk，provider 把它转发成
+/// `usage: Some` 的独立 StreamChunk——终帧即记账/终止会把它整个丢弃。
+///
+/// - 终帧自带 usage → 零等待原样返回；
+/// - 否则在 [`USAGE_TAIL_GRACE`] 总预算内等 `usage: Some` 的帧并入终帧；
+///   其间的无 usage 帧与终态后传输错误（BUG-20261120-003 终态唯一性）
+///   视为噪音继续等；上游关流 / 预算耗尽 → 终帧原样返回（usage 仍空时
+///   调用方照旧记 0，不造数）；
+/// - 预算内停机令牌触发 → [`UsageTailOutcome::Shutdown`]。
+pub(crate) async fn receive_terminal_with_usage_tail(
+    rx: &mut mpsc::Receiver<Result<StreamChunk, FailoverError>>,
+    mut terminal: StreamChunk,
+    shutdown_token: &CancellationToken,
+) -> UsageTailOutcome {
+    if terminal.usage.is_some() {
+        return UsageTailOutcome::Terminal(terminal);
+    }
+    let deadline = tokio::time::Instant::now() + USAGE_TAIL_GRACE;
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_token.cancelled() => return UsageTailOutcome::Shutdown,
+            _ = tokio::time::sleep_until(deadline) => break,
+            item = rx.recv() => match item {
+                Some(Ok(c)) => {
+                    if c.usage.is_some() {
+                        terminal.usage = c.usage;
+                        break;
+                    }
+                }
+                Some(Err(_)) => {}
+                None => break,
+            },
+        }
+    }
+    UsageTailOutcome::Terminal(terminal)
 }
 
 /// 执行模型解析统一定义：调用方点名优先（sse_chat 的 req.model），

@@ -154,7 +154,22 @@ impl SearchCache {
                 }
 
                 let similarity = jaccard_similarity(&query_trigrams, &entry.trigrams);
-                if similarity > 0.7 && similarity > best_score {
+                if similarity <= 0.7 {
+                    continue;
+                }
+                // BUG-20261208-065：平分由 HashMap 迭代序（RandomState）决定
+                // 选中条目——同查询同缓存态跨重启/缓存增长重排返回不同结果
+                // （task_result_store LOW-6 同类先例）。平局钉字典序更小键；
+                // `==` 是纯函数输出的精确平局检测（相同 inter/union 计数
+                // 位等），非意外浮点比较。
+                let wins = match &best_match {
+                    None => true,
+                    Some(current) => {
+                        similarity > best_score
+                            || (similarity == best_score && key.as_str() < current.as_str())
+                    }
+                };
+                if wins {
                     best_match = Some(key.clone());
                     best_score = similarity;
                 }

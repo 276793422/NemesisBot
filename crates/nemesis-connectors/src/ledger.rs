@@ -129,7 +129,9 @@ pub fn save_ledger(workspace: &Path, ledger: &BrokerLedger) -> Result<(), String
 
 impl BrokerLedger {
     /// 下一订单号（按现存最大序号 +1，删除不重号）。
-    pub fn next_order_id(&self) -> String {
+    /// BUG-20261205-054：u64::MAX 手放订单号使 max+1 debug panic / release
+    /// 回绕 NB-ORD-0（无状态扫描每次同号，后续订单全撞号），checked_add 诚实 Err。
+    pub fn next_order_id(&self) -> Result<String, String> {
         let mut max = 0u64;
         for o in &self.orders {
             if let Some(n) = o.order_id.strip_prefix("NB-ORD-")
@@ -138,7 +140,9 @@ impl BrokerLedger {
                 max = max.max(v);
             }
         }
-        format!("NB-ORD-{}", max + 1)
+        max.checked_add(1)
+            .map(|n| format!("NB-ORD-{n}"))
+            .ok_or_else(|| "订单号空间已耗尽（u64::MAX 已在用），无法分配新订单号".to_string())
     }
 
     /// 模拟买入（即时成交）。
@@ -204,8 +208,9 @@ impl BrokerLedger {
             });
         pos.qty = new_qty;
         pos.avg_cost = new_avg;
+        let order_id = self.next_order_id()?;
         let order = OrderRecord {
-            order_id: self.next_order_id(),
+            order_id,
             ts: ts.to_string(),
             side: OrderSide::Buy,
             symbol: symbol.to_string(),
@@ -267,8 +272,9 @@ impl BrokerLedger {
         if pos.qty <= 0.0 {
             self.positions.remove(symbol);
         }
+        let order_id = self.next_order_id()?;
         let order = OrderRecord {
-            order_id: self.next_order_id(),
+            order_id,
             ts: ts.to_string(),
             side: OrderSide::Sell,
             symbol: symbol.to_string(),

@@ -37,6 +37,22 @@ const FORMAT_VERSION: u32 = 1;
 /// DEK 包裹的 AAD 域分隔串。
 const DEK_AAD: &[u8] = b"nemesisbot-vault-dek-v1";
 
+/// vault.enc 进程内写路径互斥（RMW 串行锁）——**全进程写者的单一真相源**。
+///
+/// vault 写面是「open→内存改→save 整文件」的读改写序列，并发各持旧快照
+/// 互相整文件覆盖，先落盘的条目静默丢失（BUG-20261024-07）。锁必须全
+/// 写者共用一把：WSAPI `vault.set`/`vault.remove`/`vault.bind`/`unbind`、
+/// WSAPI `models.migrate_keys`（nemesis-web handlers 经本符号 re-export）、
+/// B4 question 凭据写入（`vault_runtime::write_alias_at`）、WASM 插件
+/// secret-set（`plugin_bridge::VaultPluginSecretWriter`）、凭据卡 broker
+/// （`credential_broker::persist_credential`）、agent 迁移导入
+/// （`agents/migrate::import_into_vault`）。跨进程（CLI ∥ gateway）不在
+/// 本锁语义内（与 share 面同一诚实边界）。
+///
+/// 锁后全部是同步调用（[`VaultStore`] 为同步 API），无跨 await 持锁；
+/// 守卫统一 `.unwrap_or_else(|e| e.into_inner())`（poisoned 恢复）。
+pub static VAULT_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Vault 错误。所有变体都可对用户诚实展示。
 #[derive(Debug, thiserror::Error)]
 pub enum VaultError {

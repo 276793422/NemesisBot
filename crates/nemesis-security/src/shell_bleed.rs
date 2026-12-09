@@ -46,9 +46,13 @@ const SCRIPT_EXTS: &[&str] = &[
 fn env_ref_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
+        // BUG-20261208-071：补充 PowerShell `${env:VAR}` / `$env:VAR` 与 `GetEnvironmentVariable` 形态（须先于裸 `$VAR`）。
         Regex::new(
             r#"(?x)
-\$\{([A-Za-z_][A-Za-z0-9_]*)\}
+\$\{(?i:env):([A-Za-z_][A-Za-z0-9_]*)\}
+| \$(?i:env):([A-Za-z_][A-Za-z0-9_]*)
+| (?i:GetEnvironmentVariable)\s*\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]
+| \$\{([A-Za-z_][A-Za-z0-9_]*)\}
 | \$ENV\{['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?\}
 | process\.env\.([A-Za-z_][A-Za-z0-9_]*)
 | process\.env\s*\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]
@@ -242,33 +246,28 @@ fn scan_one_script(
     }
 }
 
-/// 从命令行提取脚本候选 token（引号感知分词 + 分隔符切分 + 扩展名过滤）。
+/// 从命令行提取脚本候选 token（引号感知单遍分词 + 扩展名过滤）。
 fn extract_script_tokens(command: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    // && / || / 单个 & /; / | / 换行皆视作命令边界（引号内的边界符会被
-    // 误切——代价只是该候选解析失败落入 skipped，best-effort）。
-    let normalized = command.replace("&&", ";").replace("||", ";");
-    for segment in normalized.split([';', '|', '&', '\n']) {
-        for tok in tokenize_segment(segment) {
-            if is_script_candidate(&tok) {
-                out.push(tok);
-            }
-        }
-    }
-    out
+    tokenize_command(command)
+        .into_iter()
+        .filter(|tok| is_script_candidate(tok))
+        .collect()
 }
 
-/// 引号感知分词：引号内空白不切分（"my script.py" 保持单 token）。
-fn tokenize_segment(segment: &str) -> Vec<String> {
+/// 引号感知单遍分词：引号内字符原样保留，引号外按空白及 shell 元分隔符切分。
+// BUG-20261208-071：把 `(` `)` `` ` `` `<` `>` 纳入引号外分词界，防止命令替换/子壳/重定向吞掉脚本候选。
+fn tokenize_command(command: &str) -> Vec<String> {
     let mut toks = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    for c in segment.chars() {
+    for c in command.chars() {
         match quote {
             Some(q) if c == q => quote = None,
             Some(_) => cur.push(c),
             None if c == '"' || c == '\'' => quote = Some(c),
-            None if c.is_whitespace() => {
+            None if c.is_whitespace()
+                || matches!(c, ';' | '|' | '&' | '(' | ')' | '`' | '<' | '>') =>
+            {
                 if !cur.is_empty() {
                     toks.push(std::mem::take(&mut cur));
                 }

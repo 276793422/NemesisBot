@@ -188,7 +188,7 @@ fn w5_default_impl_delegates_to_new() {
 }
 
 /// CLI fallback（无 global store）：home 下无 config.json → 读失败 →
-/// 四开关全默认 false（142-144 臂），不 panic。
+/// 四开关全默认（enabled=None 缺席形态 + 其余 false，142-144 臂），不 panic。
 #[test]
 fn w5_current_executor_missing_config_defaults_to_all_false() {
     if nemesis_config::global().is_some() {
@@ -198,10 +198,11 @@ fn w5_current_executor_missing_config_defaults_to_all_false() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("no-config-here"); // 故意不存在
     let e = current_executor(&home);
-    assert!(
-        !e.enabled && !e.sandbox && !e.allow_network && !e.strict,
-        "{e:?}"
+    assert_eq!(
+        e.enabled, None,
+        "BUG-20261207-021：默认形态 = None（键缺席，档位查表语义）"
     );
+    assert!(!e.sandbox && !e.allow_network && !e.strict, "{e:?}");
 }
 
 /// Windows 无用户态后端 → self_test 诚实报 supported:false，不 spawn

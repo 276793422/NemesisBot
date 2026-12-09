@@ -211,6 +211,29 @@ fn test_sanitize_bearer_header_form() {
     assert!(result3.contains("[REDACTED]"));
 }
 
+// BUG-20261209-033 回归锁：JSON 引号形态 `"api_key": "sk-…"` 必须命中——
+// tool args 摘要的原生形态是原始 JSON，keyword 与值之间隔着 JSON 引号，
+// 旧正则 keyword 后必须紧跟 [:=]，该形态整体漏匹配。
+#[test]
+fn test_sanitize_json_quoted_key_value_form() {
+    let sanitizer = Sanitizer::new();
+    let result = sanitizer.sanitize(r#"{"api_key": "sk-abcdefghijklmnopqrstuvwxyz012345"}"#);
+    assert!(
+        result.contains("[REDACTED]"),
+        "JSON quoted key-value form must be redacted: {result}"
+    );
+    assert!(
+        !result.contains("sk-abcdefghijklmnopqrstuvwxyz"),
+        "secret leaked: {result}"
+    );
+    // 单引号（Python dict 形态）同族命中
+    let result2 = sanitizer.sanitize("{'token': 'abcdefghij0123456789ABCDE'}");
+    assert!(
+        result2.contains("[REDACTED]"),
+        "single-quoted form must be redacted: {result2}"
+    );
+}
+
 #[test]
 fn test_sanitize_localhost() {
     // Localhost is no longer a pattern (matching Go behavior).

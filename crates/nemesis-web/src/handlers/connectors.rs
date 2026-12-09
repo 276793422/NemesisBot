@@ -439,6 +439,11 @@ async fn cmd_undo(ctx: &RequestContext, data: Option<&Value>) -> Result<Option<V
              （若撤销未生效，请人工核对对端状态后另行处理）"
         ));
     }
+    // BUG-20261207-019：并发双撤销互斥（进程级在飞占坑）——is_undone
+    // 标记派发后才落，闸到标记的间隙横跨完整外部派发时长，双击双发双双
+    // 过闸 = 双反向 op（双退款）。guard Drop 释放（提前返回/panic 均覆盖）。
+    let _undo_inflight = nemesis_connectors::state::try_begin_undo(&r.receipt_id)
+        .ok_or_else(|| format!("凭条 {receipt_id} 的撤销正在执行中——请等待当前撤销完成后再试"))?;
 
     // 域 C：清单声明 undo → 反向 op（凭条主键值回填）。：结果按行动
     // 账本新凭条结构化判定——不嗅探文本。

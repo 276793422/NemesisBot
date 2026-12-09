@@ -473,15 +473,32 @@ impl GraphStore for InMemoryGraphStore {
         let subject = triple.subject.to_lowercase();
         let object = triple.object.to_lowercase();
 
-        self.triples_by_subject
-            .entry(subject)
-            .or_default()
-            .push(triple.clone());
+        // BUG-20261209-032: 内存侧幂等去重——同一 (subject, predicate,
+        // object) 已存在则跳过 push（raw-case 比较与 persist 写盘面 seen
+        // 去重键同源，keep-first 语义对齐）。旧形态无条件 push，重复 add
+        // 在内存累积副本 → query_bfs 路径重复展示；写盘面 seen 去重只保证
+        // 磁盘单行，内存/磁盘不变量失配（副本重启自愈）。查重与 push 同持
+        // subject 分片写锁（原子，防并发双 push）；self-loop（s==o）第一
+        // 块先 drop 守卫再进 object 索引，避免 DashMap 同分片重入死锁。
+        let duplicate = {
+            let mut vec = self.triples_by_subject.entry(subject).or_default();
+            let dup = vec.iter().any(|t| {
+                t.subject == triple.subject
+                    && t.predicate == triple.predicate
+                    && t.object == triple.object
+            });
+            if !dup {
+                vec.push(triple.clone());
+            }
+            dup
+        };
 
-        self.triples_by_object
-            .entry(object)
-            .or_default()
-            .push(triple);
+        if !duplicate {
+            self.triples_by_object
+                .entry(object)
+                .or_default()
+                .push(triple);
+        }
 
         if self.persistence_dir.is_some()
             && let Err(e) = self.persist_triples()

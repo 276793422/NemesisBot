@@ -196,6 +196,22 @@ fn undone_marker_roundtrip_and_shape_guard() {
     assert_eq!(entries.len(), 1, "只落了合法标记");
 }
 
+// BUG-20261207-019：撤销在飞互斥——占坑期间同凭条二占被拒（并发双撤销
+// 双反向 op 的互斥面），不同凭条互不影响，guard Drop（含提前返回路径）
+// 自动释放后可再占。
+#[test]
+fn undo_inflight_interlock_blocks_concurrent_and_releases_on_drop() {
+    let g = try_begin_undo("RCPT-T-019");
+    assert!(g.is_some(), "首占成功");
+    assert!(
+        try_begin_undo("RCPT-T-019").is_none(),
+        "在飞期间同凭条二占被拒"
+    );
+    assert!(try_begin_undo("RCPT-T-OTHER").is_some(), "不同凭条互不影响");
+    drop(g);
+    assert!(try_begin_undo("RCPT-T-019").is_some(), "Drop 后可再占");
+}
+
 // BUG-20261120-025 横向同族回归锁：记事本「带 BOM 的 UTF-8」保存的
 // sidecar——旧形态裸 read_to_string 的前导 \u{FEFF} 会让 parse 失败走空表
 // 降级臂 = 停用位意志静默丢失（本函数注释点名的「意志丢失风险」被 BOM

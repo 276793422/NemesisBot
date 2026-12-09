@@ -167,8 +167,11 @@ impl TaskDb {
             status: r.get(3)?,
             action: r.get(4)?,
             peer_id: r.get(5)?,
-            payload: serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null),
-            result: result_str.and_then(|s| serde_json::from_str(&s).ok()),
+            payload: crate::db::decode_payload_warned("run payload", &payload_str),
+            // 存量 result 解码对齐 044 纪律：损坏降级 Some(Null) 但必须
+            // warn——静默 .ok() 把「有结果但读不出」伪装成「无结果」
+            // （BUG-20261209-026）。
+            result: result_str.map(|s| crate::db::decode_payload_warned("run result", &s)),
             created_at: r.get(8)?,
             completed_at: r.get(9)?,
         })
@@ -285,7 +288,10 @@ impl TaskDb {
                         started_at: r.get(5)?,
                         finished_at: r.get(6)?,
                         error: r.get(7)?,
-                        usage: usage_str.and_then(|s| serde_json::from_str(&s).ok()),
+                        // 同上：损坏 usage 降级 Some(Null) + warn，不静默
+                        // 伪装 None（BUG-20261209-026）。
+                        usage: usage_str
+                            .map(|s| crate::db::decode_payload_warned("attempt usage", &s)),
                     })
                 })
                 .map_err(|e| format!("tasks.db list attempts failed: {e}"))?;

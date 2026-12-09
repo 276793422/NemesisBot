@@ -251,3 +251,29 @@ fn test_provider_display_name_additional() {
     assert_eq!(provider_display_name("github"), "github");
     assert_eq!(provider_display_name(""), "");
 }
+
+// BUG-20261207-010 回归锁:Debug 输出脱敏 token 材料,序列化路径不变。
+#[test]
+fn test_credential_debug_redacts_token_material() {
+    let cred = AuthCredential {
+        access_token: "at_secret_material".to_string(),
+        refresh_token: Some("rt_secret_material".to_string()),
+        expires_at: None,
+        provider: "openai".to_string(),
+        auth_method: "api_key".to_string(),
+        account_id: Some("acct_1".to_string()),
+    };
+    let dbg = format!("{:?}", cred);
+    assert!(!dbg.contains("at_secret_material"));
+    assert!(!dbg.contains("rt_secret_material"));
+    assert!(dbg.contains("<redacted>"));
+    // 非敏感字段保留(诊断可用)
+    assert!(dbg.contains("openai"));
+    assert!(dbg.contains("acct_1"));
+    // Serialize 路径不变(auth.json 存储不受 Debug 脱敏影响)
+    let json = serde_json::to_string(&cred).unwrap();
+    assert!(json.contains("at_secret_material"));
+    let back: AuthCredential = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.access_token, cred.access_token);
+    assert_eq!(back.refresh_token, cred.refresh_token);
+}

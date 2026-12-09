@@ -332,3 +332,66 @@ fn resolve_and_status_hit_system_branch_via_path_probe() {
         std::env::set_var("PATH", old);
     }
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261207-007 回归锁：extract_release 的守卫 offload 在多线程 runtime
+//（block_in_place 臂）下同样保持错误传播。既有 propagation 测试跑在
+// #[tokio::test]（current_thread → run_off_worker 内联臂），此测试补
+// block_in_place 臂（BUG-172 家族修复的守卫双路覆盖）。
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn extract_release_propagates_error_on_multithread_runtime() {
+    let _log = crate::test_util::capture_logs();
+    let tmp = tempfile::tempdir().unwrap();
+    // cached 假 7z（where.exe 副本）→ resolve 命中 cached 臂绝不下载；
+    // 假 installer 必然非零退出 → 错误经 offload 包装原样传播。
+    let seven_zip_dir = tmp.path().join("7z");
+    std::fs::create_dir_all(&seven_zip_dir).unwrap();
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let real_where = std::path::Path::new(&windir)
+        .join("System32")
+        .join("where.exe");
+    std::fs::copy(&real_where, seven_zip_dir.join("7z.exe")).unwrap();
+    let installer = tmp.path().join("Sandboxie-Classic-fake.exe");
+    std::fs::write(&installer, b"fake-installer").unwrap();
+
+    let err = extract_release(&installer, tmp.path()).await.unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("7z extraction failed"), "{msg}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn extract_release_propagates_error_on_multithread_runtime() {
+    let _log = crate::test_util::capture_logs();
+    let tmp = tempfile::tempdir().unwrap();
+    let seven_zip_dir = tmp.path().join("7z");
+    std::fs::create_dir_all(&seven_zip_dir).unwrap();
+    std::fs::write(seven_zip_dir.join("7z.exe"), "#!/bin/sh\nexit 3\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            seven_zip_dir.join("7z.exe"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let installer = tmp.path().join("Sandboxie-Classic-fake.exe");
+    std::fs::write(&installer, b"fake-installer").unwrap();
+
+    // spawn 层瞬态错有界重试（fork EAGAIN 家族，见既有 unix propagation 测试）。
+    let mut attempts = 0;
+    let err = loop {
+        attempts += 1;
+        match extract_release(&installer, tmp.path()).await {
+            Err(e) if attempts < 3 && format!("{e:#}").starts_with("spawn 7z at ") => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            other => break other.unwrap_err(),
+        }
+    };
+    let msg = format!("{err:#}");
+    assert!(msg.contains("7z extraction failed"), "actual err: {msg}");
+}

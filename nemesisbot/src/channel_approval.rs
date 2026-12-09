@@ -229,7 +229,17 @@ impl ChannelApprovalManager {
                     Some(_) => {
                         Adjudication::WrongChat(format!("⚠ 审批 {id} 不属于本对话，无法在此批复。"))
                     }
-                    None => Adjudication::Stale(verb == "approve"),
+                    None => {
+                        // 全量 id 打中在飞审批（map 键是短编号）：给诚实指引
+                        // 而非误标「重启前请求」——stale 路径台账抢记会让
+                        // 审计记批准、真 ask 超时静默拒（BUG-20261205-005）。
+                        match map.iter().find(|(_, e)| e.request_id == id) {
+                            Some((short, _)) => Adjudication::WrongChat(format!(
+                                "⚠ 审批 {id} 仍在等待批复：请回复审批卡上的短编号 {short}。"
+                            )),
+                            None => Adjudication::Stale(verb == "approve"),
+                        }
+                    }
                 }
             };
             // (是否摘牌, 通知文案)。Race=false：等待方已弃等，摘牌归超时方。
@@ -686,27 +696,12 @@ impl ApprovalManager for ChannelApprovalManager {
     }
 }
 
-/// 回执语法解析（统一定义 = `nemesis_web::remote_approval::parse_approval_reply`
-/// —— 起看板评论回源共用同一格式；此处只做 verb 形态适配）。返回 (verb, id)。
+/// 回执语法解析（格式单一权威 = `nemesis_types::utils::parse_approval_reply`
+/// ——BUG-20261205-005 上收；起看板评论回源共用同一格式；此处只做 verb
+/// 形态适配）。返回 (verb, id)。
 fn parse_reply(content: &str) -> Option<(&'static str, &str)> {
-    #[cfg(feature = "cluster")]
-    {
-        nemesis_web::remote_approval::parse_approval_reply(content)
-            .map(|(approved, id)| (if approved { "approve" } else { "deny" }, id))
-    }
-    #[cfg(not(feature = "cluster"))]
-    {
-        let trimmed = content.trim();
-        if let Some(rest) = trimmed.strip_prefix("/approve ") {
-            let id = rest.trim();
-            (!id.is_empty() && !id.chars().any(char::is_whitespace)).then_some(("approve", id))
-        } else if let Some(rest) = trimmed.strip_prefix("/deny ") {
-            let id = rest.trim();
-            (!id.is_empty() && !id.chars().any(char::is_whitespace)).then_some(("deny", id))
-        } else {
-            None
-        }
-    }
+    nemesis_types::utils::parse_approval_reply(content)
+        .map(|(approved, id)| (if approved { "approve" } else { "deny" }, id))
 }
 
 /// （机制加固）：cluster 通道 ask 的看板可见化通知载荷。

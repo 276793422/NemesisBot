@@ -370,7 +370,11 @@ describe('MemoryView 文档记忆 TAB（gap 补测）', () => {
     await flushPromises()
     expect(useToast().toasts.some(t => t.message.includes('读取失败'))).toBe(true)
 
+    // BUG-20261209-029 保存闸下的合法状态：内容真相源与编辑来源须与
+    // docPath 一致（未加载过的文件不可保存）。
     ;(w.vm as any).docPath = 'a.md'
+    ;(w.vm as any).contentPath = 'a.md'
+    ;(w.vm as any).editSource = 'a.md'
     await (w.vm as any).saveDocument()
     await flushPromises()
     expect(useToast().toasts.some(t => t.message.includes('保存失败'))).toBe(true)

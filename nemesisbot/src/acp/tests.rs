@@ -1543,6 +1543,169 @@ async fn evicted_session_rebuild_failure_maps_32603_vs_unknown_32602() {
     assert_eq!(frame["error"]["code"], -32602, "frame: {frame}");
 }
 
+/// BUG-20261208-069：已返回会话在进入 turn 前不可被并发 evict 逐出（重装+命中双路径，含释放后可逐红证对照）。
+#[tokio::test]
+async fn returned_session_is_not_evictable_before_prompt_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::channel::<Value>(16);
+    let pending = Arc::new(PendingPermissions::new());
+    let core = AcpServerCore {
+        sessions: Mutex::new(HashMap::new()),
+        session_stubs: Mutex::new(HashMap::new()),
+        outbound: tx,
+        pending: Arc::clone(&pending),
+        factory: Arc::new(FakeFactory {
+            script: vec![FakeAction::Finish(TurnOutcome::Completed("ok".into()))],
+            created: Arc::new(Mutex::new(Vec::new())),
+            perm_log: Arc::new(Mutex::new(Vec::new())),
+        }),
+        version: "test".to_string(),
+    };
+
+    // 31 个在飞会话占满至 cap-1；S 只留存根。
+    let mut held: Vec<tokio::sync::OwnedMutexGuard<()>> = Vec::new();
+    {
+        let mut sessions = core.sessions.lock().unwrap();
+        for i in 0..MAX_ACP_SESSIONS - 1 {
+            let gate = Arc::new(PermissionGate::new(
+                format!("busy-{i}"),
+                core.outbound.clone(),
+                Arc::clone(&pending),
+            ));
+            let s = Arc::new(AcpSession {
+                driver: Box::new(FakeDriver {
+                    actions: vec![FakeAction::Finish(TurnOutcome::Completed("ok".into()))],
+                    gate,
+                    perm_log: Arc::new(Mutex::new(Vec::new())),
+                }),
+                cancel: Mutex::new(None),
+                turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+            });
+            held.push(
+                Arc::clone(&s.turn_lock)
+                    .try_lock_owned()
+                    .expect("新锁必空闲"),
+            );
+            sessions.insert(format!("busy-{i}"), s);
+        }
+    }
+    core.session_stubs.lock().unwrap().insert(
+        "S".to_string(),
+        SessionStub {
+            cwd: dir.path().to_path_buf(),
+            last_used: Instant::now(),
+        },
+    );
+
+    // 1. 重装路径：返回值即持 guard，并发 evict 不得逐出 S。
+    let (_s, guard) = core
+        .get_or_rebuild_session("S")
+        .await
+        .expect("存根在，重装必成功");
+    core.evict_idle_session(None);
+    assert!(
+        core.sessions.lock().unwrap().contains_key("S"),
+        "重装路径已返回会话不得被并发逐出"
+    );
+
+    // 2. 命中路径：释放上一轮 guard 后再解析已入册的 S，同样不可逐。
+    drop(guard);
+    let (_s2, guard2) = core
+        .get_or_rebuild_session("S")
+        .await
+        .expect("在册会话命中必成功");
+    core.evict_idle_session(None);
+    assert!(
+        core.sessions.lock().unwrap().contains_key("S"),
+        "命中路径已返回会话不得被并发逐出"
+    );
+
+    // 3. 红证对照：释放 guard 后空闲会话 S 必须可被逐出。
+    drop(guard2);
+    core.evict_idle_session(None);
+    assert!(
+        !core.sessions.lock().unwrap().contains_key("S"),
+        "释放 guard 后空闲会话必须可被逐出"
+    );
+    drop(held);
+}
+
+/// BUG-20261208-069：同 sid 等 turn_lock 期间原会话被逐出时，等待者不得返回孤儿 Arc，须重试重装。
+#[tokio::test]
+async fn waiter_rebuilds_when_session_evicted_before_turn_lock_acquired() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::channel::<Value>(16);
+    let pending = Arc::new(PendingPermissions::new());
+    let created = Arc::new(Mutex::new(Vec::new()));
+    let core = Arc::new(AcpServerCore {
+        sessions: Mutex::new(HashMap::new()),
+        session_stubs: Mutex::new(HashMap::new()),
+        outbound: tx,
+        pending: Arc::clone(&pending),
+        factory: Arc::new(FakeFactory {
+            script: vec![FakeAction::Finish(TurnOutcome::Completed("ok".into()))],
+            created: Arc::clone(&created),
+            perm_log: Arc::new(Mutex::new(Vec::new())),
+        }),
+        version: "test".to_string(),
+    });
+
+    let gate = Arc::new(PermissionGate::new(
+        "S".to_string(),
+        core.outbound.clone(),
+        Arc::clone(&pending),
+    ));
+    let old = Arc::new(AcpSession {
+        driver: Box::new(FakeDriver {
+            actions: vec![FakeAction::Finish(TurnOutcome::Completed("ok".into()))],
+            gate,
+            perm_log: Arc::new(Mutex::new(Vec::new())),
+        }),
+        cancel: Mutex::new(None),
+        turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+    });
+    let first_guard = Arc::clone(&old.turn_lock)
+        .try_lock_owned()
+        .expect("新锁必空闲");
+    core.sessions
+        .lock()
+        .unwrap()
+        .insert("S".to_string(), Arc::clone(&old));
+    core.session_stubs.lock().unwrap().insert(
+        "S".to_string(),
+        SessionStub {
+            cwd: dir.path().to_path_buf(),
+            last_used: Instant::now(),
+        },
+    );
+
+    // 第二个 prompt 命中 old 但撞上 first_guard，挂起等锁。
+    let core_bg = Arc::clone(&core);
+    let handle = tokio::spawn(async move { core_bg.get_or_rebuild_session("S").await });
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // 模拟原会话在等待窗内被逐出后再释锁。
+    core.sessions.lock().unwrap().remove("S");
+    drop(first_guard);
+
+    let (returned, _guard2) = handle.await.unwrap().expect("存根仍在，重试透明重装必成功");
+    assert!(
+        !Arc::ptr_eq(&old, &returned),
+        "等待者不得返回已被逐出的孤儿 Arc"
+    );
+    assert!(
+        core.sessions
+            .lock()
+            .unwrap()
+            .get("S")
+            .is_some_and(|cur| Arc::ptr_eq(cur, &returned)),
+        "重装后的会话必须在册且与返回 Arc 同源"
+    );
+    assert_eq!(created.lock().unwrap().len(), 1, "应恰好触发一次透明重装");
+}
+
 #[tokio::test]
 async fn soft_cap_when_all_turns_in_flight_admits_new_session() {
     // 挂起脚本收尾显式 Finish(Cancelled)——取消轮只有响应帧、无收尾

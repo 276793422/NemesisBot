@@ -9,7 +9,7 @@
 //! （默认 60s，窗口常量 [`ALERT_RATE_LIMIT`] 单点定义）。
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use nemesis_ziwei_profile::{DataStructure, PollMode, Primitive, Profile, ToolDef};
@@ -50,13 +50,20 @@ pub async fn attach_and_schedule(
         .attach_with_struct_addrs(profile, pid, struct_addrs)
         .await?;
     if let Some(sink) = manager.event_sink() {
-        let handles = spawn_poll_tasks(manager.clone(), profile, &session, sink, manager.capture());
-        let count = handles.len();
-        session.set_poll_tasks(handles);
-        tracing::info!(
-            "[ziwei] poll 调度已启动（profile={} 任务数={count}）",
-            profile.profile_id
-        );
+        // BUG-20261209-004：先核对会话仍在册且未易主再派生 poll，并借 set_poll_tasks 封槽兜底并发 detach。
+        let still_current = manager
+            .get(&profile.profile_id)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &session));
+        if still_current {
+            let handles =
+                spawn_poll_tasks(manager.clone(), profile, &session, sink, manager.capture());
+            let count = handles.len();
+            session.set_poll_tasks(handles);
+            tracing::info!(
+                "[ziwei] poll 调度已启动（profile={} 任务数={count}）",
+                profile.profile_id
+            );
+        }
     }
     Ok(session)
 }
@@ -69,7 +76,6 @@ pub fn spawn_poll_tasks(
     sink: EventSink,
     capture: Arc<CaptureStore>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    let _ = session; // 会话身份由 manager 按 profile_id 路由；参数保留以明确语义
     let mut handles = Vec::new();
     for tool in &profile.tools {
         if tool.action.primitive != Primitive::PollReport {
@@ -94,6 +100,7 @@ pub fn spawn_poll_tasks(
         let interval = Duration::from_secs(tool.action.interval_secs.unwrap_or(2).max(1));
         let ctx = PollCtx {
             manager: manager.clone(),
+            session: Arc::downgrade(session),
             profile_id: profile.profile_id.clone(),
             profile_name: profile.name.clone(),
             tool: tool.clone(),
@@ -110,6 +117,7 @@ pub fn spawn_poll_tasks(
 /// 单工具轮询上下文（任务内自有；无共享可变态）。
 struct PollCtx {
     manager: Arc<SessionManager>,
+    session: Weak<Session>,
     profile_id: String,
     profile_name: String,
     tool: ToolDef,
@@ -119,10 +127,22 @@ struct PollCtx {
     capture: Arc<CaptureStore>,
 }
 
+/// BUG-20261209-004：校验当前注册会话与本 poll 归属会话为同一实例，防重附加后跨 PID 误读旧地址。
+fn is_same_live_session(
+    manager: &SessionManager,
+    profile_id: &str,
+    own: &Weak<Session>,
+) -> Option<Arc<Session>> {
+    let own = own.upgrade()?;
+    let cur = manager.get(profile_id)?;
+    Arc::ptr_eq(&cur, &own).then_some(own)
+}
+
 /// poll 主循环（on_change / every 两模式；出错退避一个 interval 续跑）。
 async fn poll_loop(ctx: PollCtx) {
     let PollCtx {
         manager,
+        session,
         profile_id,
         profile_name,
         tool,
@@ -131,19 +151,27 @@ async fn poll_loop(ctx: PollCtx) {
         sink,
         capture,
     } = ctx;
-    let Some(addr) = resolve_struct_addr(&manager, &profile_id, &tool) else {
+    let Some(own) = is_same_live_session(&manager, &profile_id, &session) else {
+        return;
+    };
+    let Some(addr) = resolve_struct_addr(&own, &tool) else {
         return; // 停用：warn 已发
     };
+    drop(own);
     let on_change = tool.action.mode.unwrap_or(PollMode::OnChange) == PollMode::OnChange;
     let mut last: Option<serde_json::Value> = None;
     let mut last_alert: Option<Instant> = None;
     loop {
         tokio::time::sleep(interval).await;
+        // 读前先核对归属会话身份：detach 或重附加到新 PID 时立刻退场。
+        if is_same_live_session(&manager, &profile_id, &session).is_none() {
+            return;
+        }
         let v = match manager.read_struct(&profile_id, addr, &ds).await {
             Ok(v) => v,
             Err(e) => {
-                // 会话没了（detach 中）→ 静默退场；瞬时读错 → 退避续跑
-                if manager.get(&profile_id).is_none() {
+                // 会话没了或已换代 → 静默退场；瞬时读错 → 退避续跑
+                if is_same_live_session(&manager, &profile_id, &session).is_none() {
                     return;
                 }
                 tracing::debug!("[ziwei] poll {} 读失败（退避续跑）：{e}", tool.tool_name);
@@ -186,9 +214,8 @@ async fn poll_loop(ctx: PollCtx) {
 }
 
 /// 解析工具的结构地址（会话注入映射；缺失/为零 = None + 一次性 warn）。
-fn resolve_struct_addr(manager: &SessionManager, profile_id: &str, tool: &ToolDef) -> Option<u64> {
+fn resolve_struct_addr(session: &Session, tool: &ToolDef) -> Option<u64> {
     let name = tool.action.addr.strip_prefix("struct:")?;
-    let session = manager.get(profile_id)?;
     let addr = session.struct_addr(name)?;
     if addr == 0 {
         tracing::warn!(

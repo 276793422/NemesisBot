@@ -1040,7 +1040,9 @@ pub fn retry_merge_for_issue(
 /// `pending_merges`（按完成顺序 pop）→ 返回摘要（调用方据此决定是否
 /// 继续恢复派发）。补合并再冲突 → **重新冻结** + 冲突单走漏斗停车
 ///（resume 是人工在场流程，再冲突回到人工，不进 auto 硬解）+ 剩余队列
-/// 原地保留（逐条 pop 的天然性质）。
+/// 原地保留（逐条 pop 的天然性质）。pop 中途失败（DB 故障/队列损坏，
+/// store 侧队列原样保留）→ 同样恢复冻结再报错（BUG-20261209-037），
+/// resume 重入完整重走。
 pub fn replay_pending_merges(
     deps: &BoardReviewDeps,
     project_id: i64,
@@ -1098,7 +1100,27 @@ pub fn replay_pending_merges(
     let mut superseded = 0usize;
     let mut parked: Vec<String> = Vec::new();
     let mut refrozen = false;
-    while let Some(entry) = store.pop_pending_merge(project_id)? {
+    loop {
+        let entry = match store.pop_pending_merge(project_id) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Err(e) => {
+                // BUG-20261209-037（BUG-20261201-118 同族残余）：pop 中途失败
+                // （store 契约：Err 路径队列原样保留）发生在解冻之后 = 「已解
+                // 冻 + 队列未回放」搁浅态复活——下次 resume 走「未冻结」早退
+                // 报「无需补合并」。恢复冻结再上抛，resume 重入完整重走。
+                let refrozen_ok = store.set_project_conflict_frozen(project_id, true).is_ok();
+                if !refrozen_ok {
+                    tracing::warn!("[BoardArchive] pop 失败后恢复冻结也失败（冻结缺位，人工兜底）");
+                }
+                let note = if refrozen_ok {
+                    "已恢复冻结，重试 resume 完整重走"
+                } else {
+                    "恢复冻结失败，需人工处理"
+                };
+                return Err(format!("补合并出队失败（队列原样保留，{note}）: {e}"));
+            }
+        };
         match replay_one_pending(deps, project_id, &root, &entry) {
             PendingReplay::Merged => merged += 1,
             PendingReplay::Superseded => superseded += 1,

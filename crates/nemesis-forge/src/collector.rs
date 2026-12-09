@@ -84,6 +84,13 @@ impl Collector {
     /// /flush/aggregates.jsonl）整体移除——aggregates 全仓零读者，
     /// 是 write-only 死数据（审计 -a）。本函数只承担落盘 + 内存入库。
     async fn persist_and_store(&self, experience: Experience, hash: String) {
+        // BUG-20261209-033: 记录面脱敏单一咽喉，摘要先清洗再落盘/入内存；
+        // session_key 是分组键（pattern/monitor/replay），刻意不碰。
+        let sanitizer = crate::sanitizer::Sanitizer::new();
+        let mut experience = experience;
+        experience.input_summary = sanitizer.sanitize(&experience.input_summary);
+        experience.output_summary = sanitizer.sanitize(&experience.output_summary);
+
         let ce = CollectedExperience {
             experience,
             dedup_hash: hash,

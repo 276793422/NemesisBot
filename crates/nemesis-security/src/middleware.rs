@@ -795,7 +795,14 @@ impl<'a> SecureFileWrapper<'a> {
             "[Security] File delete: path={}",
             path,
         );
-        tokio::fs::remove_file(&validated)
+        // 「删不存在文件要报错」契约由前置检查保留（fsutil 重试变体把
+        // NotFound 吞成成功）。
+        if tokio::fs::metadata(&validated).await.is_err() {
+            return Err(format!("file not found: {}", path));
+        }
+        // BUG-20261208-060：瞬时句柄（Defender/索引器）单发删除假失败，
+        // 对齐 delete_directory（BUG-20261123-018）走 fsutil 重试内核。
+        nemesis_utils::fsutil::remove_file_retry_async(&validated)
             .await
             .map_err(|e| format!("failed to delete file: {}", e))
     }

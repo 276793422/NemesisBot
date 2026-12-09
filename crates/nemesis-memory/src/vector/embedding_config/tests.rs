@@ -276,3 +276,29 @@ fn test_default_create_atomic_no_tmp_residue() {
         serde_json::from_str(&raw).expect("默认创建臂落盘产物应可解析（裸写撕裂会留下半截 JSON）");
     assert_eq!(parsed["enabled"], false);
 }
+
+// BUG-20261209-015 回归钉：similarity_threshold / max_results 两键此前
+// 无任何消费点（config.set 丢弃 / config.get 硬编码 / StoreConfig 硬编码
+// 三段死管线），现 persist → StoreConfig init → query 全链打通。
+
+#[test]
+fn test_recall_params_serde_defaults() {
+    // 缺席两键的存量配置文件 → serde default（与旧硬编码一致，零迁移）。
+    let raw = r#"{"enabled": true, "active": "medium"}"#;
+    let config: EmbeddingConfig = serde_json::from_str(raw).unwrap();
+    assert!((config.similarity_threshold - 0.7).abs() < f64::EPSILON);
+    assert_eq!(config.max_results, 10);
+}
+
+#[test]
+fn test_recall_params_save_reload_roundtrip() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let mut config = load_embedding_config(temp_dir.path());
+    config.similarity_threshold = 0.42;
+    config.max_results = 23;
+    save_embedding_config(&config, temp_dir.path());
+
+    let reloaded = load_embedding_config(temp_dir.path());
+    assert!((reloaded.similarity_threshold - 0.42).abs() < f64::EPSILON);
+    assert_eq!(reloaded.max_results, 23);
+}

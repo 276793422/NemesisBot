@@ -115,9 +115,9 @@ async fn level_get_off_reports_disabled_and_open_boundary() {
     let ctx = make_ctx(&dir);
     let mut raw = read_raw(dir.path());
     raw["security"] = serde_json::json!({ "level": "off" });
-    // 出厂序列化把 restrict_to_workspace: true 显式物化（typed bool 无
-    // skip）——显式键照读是另一条语义（边界测试已盖）。这里测「键缺席」
-    // 形态，须先把物化键摘掉。
+    // BUG-20261207-021 三态化后出厂序列化（Config::default → None）天然
+    // skip 该键；这里的摘键步骤保留为防御性 no-op——测试钉「键缺席」形态，
+    // 与夹具序列化形态解耦。
     if let Some(d) = raw
         .get_mut("agents")
         .and_then(|a| a.get_mut("defaults"))

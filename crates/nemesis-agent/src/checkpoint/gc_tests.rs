@@ -279,6 +279,36 @@ fn gc_armed_reflects_hooks_and_enabled() {
     assert!(store.gc_armed());
 }
 
+// BUG-20261207-028 回归钉：运行期门闸 per-sweep 否决——装配后集群入队
+//（门闸闭）→ sweep 诚实跳过零触碰；门闸开 → 照常清扫。门闸缺席（None）
+// 旧行为不变（既有矩阵兜底）。
+#[test]
+fn gc_gate_vetoes_sweep_while_closed_and_passes_when_open() {
+    let now = chrono::Utc::now();
+    let old = (now - chrono::Duration::days(400)).to_rfc3339();
+    let (_d, root, cp_dir) = json_fixture(&[(1, old.as_str()), (2, old.as_str())]);
+    let store = CheckpointStore::new(Some(cp_dir.clone()), root.clone());
+    let (cfg, extras) = gc_hooks(true, 1, 0, vec![]);
+    store.set_gc(cfg, extras);
+
+    // 门闸闭（运行期集群入队形态）：诚实跳过，零触碰。
+    store.set_gc_gate(Arc::new(|| false));
+    let r0 = store.gc_now();
+    assert!(
+        r0.skipped.as_deref().unwrap().contains("门闸否决"),
+        "闭门闸必须否决，实际: {:?}",
+        r0.skipped
+    );
+    assert_eq!(store.list_meta().len(), 2);
+
+    // 门闸开（standalone 形态）：照常清扫（keep_turns=1 保最新，清 1 条）。
+    store.set_gc_gate(Arc::new(|| true));
+    let r1 = store.gc_now();
+    assert!(r1.skipped.is_none(), "开门闸应放行，实际: {:?}", r1.skipped);
+    assert_eq!(r1.dropped_turns, 1);
+    assert_eq!(store.list_meta().len(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // git 影子形态（checkpoint-git）
 // ---------------------------------------------------------------------------

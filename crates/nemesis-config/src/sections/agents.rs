@@ -690,8 +690,12 @@ impl Default for FormatOnSaveConfig {
 pub struct AgentDefaults {
     #[serde(default)]
     pub workspace: String,
-    #[serde(default = "default_true")]
-    pub restrict_to_workspace: bool,
+    /// 三态 `Option<bool>`（BUG-20261207-021，同 executor.enabled）：`None`
+    /// = 键缺席（落盘 skip，档位联动活——缺席 → `level != Off`），
+    /// `Some(b)` = 显式意志永远生效（off 档显式 true 收紧围栏）。生产读面
+    /// 一律走 [`nemesis_config::resolve_restrict_to_workspace_raw`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restrict_to_workspace: Option<bool>,
     #[serde(default)]
     pub llm: String,
     #[serde(default = "default_max_tokens")]
@@ -788,7 +792,7 @@ impl Default for AgentDefaults {
     fn default() -> Self {
         Self {
             workspace: String::new(),
-            restrict_to_workspace: true,
+            restrict_to_workspace: None,
             llm: String::new(),
             max_tokens: default_max_tokens(),
             temperature: default_temperature(),

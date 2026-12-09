@@ -1588,3 +1588,149 @@ fn trash_entry_count() -> usize {
         .map(|rd| rd.filter_map(|e| e.ok()).count())
         .unwrap_or(0)
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261206-095：恢复侧清单可信闸（类型段白名单 + home id 受控形态）
+// ---------------------------------------------------------------------------
+
+/// 逃逸测试夹具：workspace 钉在 root 的 `ws/` 子目录——篡改清单的 `../`
+/// 逃逸目标落 `root/esc`（root 内随 Drop 自清理、workspace 外可断言）。
+struct EscWsTemp {
+    root: PathBuf,
+    loc: TrashLocations,
+}
+
+impl EscWsTemp {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "nb_trash_esc_{}_{:x}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            tag
+        ));
+        let ws = root.join("ws");
+        let logs = ws.join("session_logs");
+        let boundary = ws.join("boundary");
+        let trash = ws.join("trash");
+        let sessions = ws.join("sessions");
+        let ledger = ws.join("event_ledger");
+        let capture = ws.join("capture");
+        for d in [&logs, &boundary, &trash, &sessions, &ledger, &capture] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let loc = TrashLocations::with_dirs(trash, logs, boundary, sessions, ledger, capture, ws);
+        Self { root, loc }
+    }
+
+    fn entry_dir(&self, entry: &str) -> PathBuf {
+        self.loc.trash_root().join(entry)
+    }
+}
+
+impl Drop for EscWsTemp {
+    fn drop(&mut self) {
+        let _ = nemesis_utils::fsutil::remove_dir_all_retry(&self.root);
+    }
+}
+
+/// 手工造整树回收站条目（清单三元组取受控合法形态 + `home/` 树 + 锚
+/// meta），返回 (entry 名, key, home_id)——调用方随后篡改清单模拟盘上
+/// 可写域攻击（trash_restore_in 分派树臂需要的最小完整条目）。
+fn craft_tree_entry(loc: &TrashLocations, tag: &str) -> (String, String, String) {
+    let key = web_key(tag);
+    let hid = home_id_hex(tag);
+    let entry = format!(
+        "1700000000000_{}",
+        nemesis_utils::sanitize::sanitize_path_segment(&key)
+    );
+    let d = loc.trash_root().join(&entry);
+    std::fs::create_dir_all(d.join("home")).unwrap();
+    std::fs::write(
+        d.join("home").join("chat_log.jsonl"),
+        "{\"role\":\"user\",\"content\":\"m1\"}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("trash.json"),
+        serde_json::json!({
+            "original_session_key": key,
+            "deleted_at_ms": 1_700_000_000_000u64,
+            "message_count": 1,
+            "bytes": 33u64,
+            "source": "single",
+            "todo": false,
+            "tree": true,
+            "home_id": hid,
+            "home_type": "project",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        d.join("meta.json"),
+        serde_json::json!({ "title": "esc", "home_agent_id": hid, "home_type": "project" })
+            .to_string(),
+    )
+    .unwrap();
+    (entry, key, hid)
+}
+
+/// 篡改条目清单的某字段（清单是盘上文件 = agent 可写域，缺陷前提）。
+fn tamper_manifest(entry_dir: &std::path::Path, field: &str, value: serde_json::Value) {
+    let p = entry_dir.join("trash.json");
+    let mut mf: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    mf[field] = value;
+    std::fs::write(&p, mf.to_string()).unwrap();
+}
+
+/// BUG-20261206-095 回归锁（红证形态：修复前恢复成功，整树被 rename 到
+/// workspace 外 `root/esc/<id>/home`）：清单 `home_type` 是盘上文件内容，
+/// 曾不经校验直拼树落点——`../` 相对形态把「恢复」变成对 workspace 外的
+/// `create_dir_all` + 整树搬运。修复后必须诚实拒绝（条目保留可 purge），
+/// workspace 外零写入、受控原落点零写入。
+#[test]
+fn restore_rejects_manifest_escape_home_type() {
+    let t = EscWsTemp::new("esc-type");
+    let (entry, key, hid) = craft_tree_entry(&t.loc, "esctype");
+    tamper_manifest(
+        &t.entry_dir(&entry),
+        "home_type",
+        serde_json::json!("../esc"),
+    );
+
+    let err = trash_restore_in(&t.loc, &entry, None)
+        .expect_err("篡改 home_type 的恢复必须拒绝（树落点不可信）");
+    assert!(err.contains("清单损坏"), "{err}");
+    assert!(!t.root.join("esc").exists(), "workspace 外不得建目录");
+    assert!(
+        !t.loc.home_tree_path(Some("project"), &hid).exists(),
+        "受控原落点不得被写（拒绝须发生在任何移动之前）"
+    );
+    assert!(t.entry_dir(&entry).is_dir(), "条目保留（可 purge）");
+    assert!(!t.loc.meta_path(&key).exists(), "meta 未回键");
+}
+
+/// BUG-20261206-095 回归锁（id 分量）：清单 home_id 非 32-hex 受控形态 =
+/// 清单损坏，同诚实拒绝（id 虽经 resolver 消毒不可逃逸，信任边界仍按
+/// 三元组整体验——损坏清单不得静默落到消毒后的垃圾位）。
+#[test]
+fn restore_rejects_manifest_corrupt_home_id() {
+    let t = EscWsTemp::new("esc-id");
+    let (entry, key, _) = craft_tree_entry(&t.loc, "escid");
+    tamper_manifest(
+        &t.entry_dir(&entry),
+        "home_id",
+        serde_json::json!("../other"),
+    );
+
+    let err = trash_restore_in(&t.loc, &entry, None).expect_err("损坏 home_id 的恢复必须拒绝");
+    assert!(err.contains("清单损坏"), "{err}");
+    assert!(t.entry_dir(&entry).is_dir(), "条目保留（可 purge）");
+    assert!(!t.loc.meta_path(&key).exists(), "meta 未回键");
+}

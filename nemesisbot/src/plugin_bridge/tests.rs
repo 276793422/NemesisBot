@@ -1405,3 +1405,53 @@ async fn takeover_fallback_raises_card_and_retries_with_truth() {
         "接管态不得发卡"
     );
 }
+
+// ---------------------------------------------------------------------------
+// RMW 串行锁（BUG-20261209-022）：VaultPluginSecretWriter::write 共用
+// nemesis_security::vault::VAULT_IO_LOCK 单一真相源
+// ---------------------------------------------------------------------------
+
+/// 锁可见性（确定性锚）：持共享锁期间 secret-set 写面必须阻塞——盘上不得
+/// 出现新条目；放锁后完成且条目在盘。守卫缺失（回归形态）= 写立即推进、
+/// 持锁窗口内条目提前在盘 → 首断言红。
+#[test]
+fn plugin_secret_writer_blocks_while_shared_vault_io_lock_held() {
+    let _root = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mode = nemesis_security::vault::VaultStore::default_mode();
+    let needs_pw = mode == nemesis_security::vault::VaultMode::Argon2id;
+    if needs_pw {
+        unsafe { std::env::set_var("NEMESISBOT_VAULT_PASSPHRASE", "pw-bridge-lk") };
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let writer = VaultPluginSecretWriter::for_home(tmp.path());
+    let vp = nemesis_path::resolve_vault_path_in_workspace(&common::workspace_path(tmp.path()));
+    std::fs::create_dir_all(vp.parent().unwrap()).unwrap();
+    let io_guard = nemesis_security::vault::VAULT_IO_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    let h = std::thread::spawn(move || {
+        use nemesis_plugins_wasm::host_impl::SecretWriter as _;
+        let ok = writer.write("plugin/lk/blocked", "v-blocked").is_ok();
+        let _ = tx.send(ok);
+        ok
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    if vp.exists() {
+        let raw = std::fs::read_to_string(&vp).unwrap();
+        assert!(
+            !raw.contains("plugin/lk/blocked"),
+            "持锁期间 secret-set 写面不得落盘: {raw}"
+        );
+    }
+    drop(io_guard);
+    assert!(h.join().unwrap(), "放锁后写入必须成功");
+    assert!(rx.try_recv().unwrap_or(false), "writer 线程完成信号缺失");
+    let raw = std::fs::read_to_string(&vp).unwrap();
+    assert!(raw.contains("plugin/lk/blocked"), "放锁后条目必须在盘");
+    if needs_pw {
+        unsafe { std::env::remove_var("NEMESISBOT_VAULT_PASSPHRASE") };
+    }
+}

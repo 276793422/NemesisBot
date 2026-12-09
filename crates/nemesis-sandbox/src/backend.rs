@@ -371,7 +371,8 @@ pub enum WindowsBackendKind {
 /// config `executor.backend` 的解析结果（[`parse_executor_backend`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutorBackendChoice {
-    /// 缺省/空/`auto`：Sandboxie 就绪优先，否则 acl 回落（决策表见模块文档）。
+    /// 缺省/空/`auto`：Sandboxie 就绪 → Sandboxie；否则 None（不回落
+    /// ACL——显式钉 acl 才启用，契约，见下方决策表）。
     Auto,
     /// 显式钉 Sandboxie；未就绪 = 诚实 None，不悄悄改道。
     Sandboxie,

@@ -4,9 +4,10 @@
 use std::path::PathBuf;
 
 use super::{
-    BaselineManifest, DivergedEntry, FileSync, SyncExclusion, baseline_dir, case_gate_pairs,
-    diverged_verdict, git_available, git_check_ignore, host_fs_case_insensitive, load_baseline,
-    pack_tar_blocking, parse_index_modes, safe_rel, select_files,
+    BaselineManifest, DivergedEntry, FileSync, HostChangeKind, ParkedGateAction, SyncExclusion,
+    baseline_dir, case_gate_pairs, diverged_verdict, git_available, git_check_ignore,
+    host_fs_case_insensitive, load_baseline, pack_tar_blocking, parked_gate_action,
+    parse_index_modes, safe_rel, select_files,
 };
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -848,6 +849,57 @@ fn diverged_parked_host_missing_then_host_appears_is_merge() {
         diverged_verdict(&e, None, Some("VM1")),
         super::DivergedVerdict::KeepParked
     ));
+}
+
+// ---------------------------------------------------------------------------
+// 挂起预检门内动作（BUG-20261207-024：收敛 Upsert 采纳进基线，不回分类）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parked_gate_converged_upsert_adopts_vm_sha_not_reclassified() {
+    // 用户手动合并 = 把宿主改成 VM 版内容 → 收敛解挂。修复前放回 effective
+    // 重分类：classify 只看 VM 是否偏离基线（v≠b）→ 再判 Conflict → 审批卡
+    // 无限重弹。修复后采纳 VM 指纹进基线（下轮 aligned 短路静默终止）。
+    let e = parked_entry("HOST_OLD", "VM1");
+    assert_eq!(
+        parked_gate_action(&HostChangeKind::Upsert, &e, Some("VM1"), Some("VM1")),
+        ParkedGateAction::AdoptConverged("VM1".to_string())
+    );
+}
+
+#[test]
+fn parked_gate_converged_delete_goes_through_classify_terminal() {
+    // Delete 收敛（两侧都没了）：走分类 DeleteOnVm 幂等终止——不放采纳表。
+    let e = parked_entry("", "VM1");
+    assert_eq!(
+        parked_gate_action(&HostChangeKind::Delete, &e, None, None),
+        ParkedGateAction::ReleaseConverged
+    );
+    // Upsert + 扫描后文件消失的窄竞态（hash 双 None）：放回分类按实际磁盘态。
+    let e2 = parked_entry("HOST_OLD", "VM1");
+    assert_eq!(
+        parked_gate_action(&HostChangeKind::Upsert, &e2, None, None),
+        ParkedGateAction::ReleaseConverged
+    );
+}
+
+#[test]
+fn parked_gate_other_verdicts_pass_through_unchanged() {
+    // KeepParked / 手动合并解挂行为与修复前一致（只改收敛分支）。
+    let e = parked_entry("HOST_OLD", "VM1");
+    assert_eq!(
+        parked_gate_action(&HostChangeKind::Upsert, &e, Some("HOST_OLD"), Some("VM9")),
+        ParkedGateAction::KeepParked
+    );
+    assert_eq!(
+        parked_gate_action(&HostChangeKind::Upsert, &e, Some("HOST_NEW"), Some("VM1")),
+        ParkedGateAction::ReleaseMerged
+    );
+    // 手动删除宿主文件 = 合并意志，照旧放回分类（VM 仍在 → DeleteOnVm）。
+    assert_eq!(
+        parked_gate_action(&HostChangeKind::Delete, &e, None, Some("VM1")),
+        ParkedGateAction::ReleaseMerged
+    );
 }
 
 // ---------------------------------------------------------------------------

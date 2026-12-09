@@ -233,6 +233,38 @@ fn reconcile_advance_limit_key_from_protocol() {
     assert_eq!(reconcile_advance(2, 3, &p), ReconcilePaging::Inconclusive);
 }
 
+/// 统一渲染 lookup（BUG-20261207-026）回归钉：运行时四键优先 + 实例侧
+/// 事实表兜底 + **单遍不回扫**——实例表值（来自外部 issue 标题等）携带的
+/// `{{...}}` 字样保持字面量，不进第二遍展开；实例表同名列（branch/task_id）
+/// 被运行时四键覆盖；未知 token 原样保留。
+#[test]
+fn publish_token_lookup_merges_instance_tokens_without_rescan() {
+    let instance_tokens = BTreeMap::from([
+        (
+            "title".to_string(),
+            "修复 {{branch}} 泄漏 {{commit}}".to_string(),
+        ),
+        ("ext_key".to_string(), "EXT-9".to_string()),
+        // 同名钉优先级：实例表 branch 被运行时键压住。
+        ("branch".to_string(), "stale-branch".to_string()),
+    ]);
+    let lookup = publish_token_lookup(
+        "c0ffee",
+        "b4d000",
+        "nemesis/task-T9",
+        "T9",
+        &instance_tokens,
+    );
+    let out = crate::flow_proto::render_tokens(
+        "[{{title}}|{{ext_key}}|{{branch}}|{{task_id}}|{{unknown}}]",
+        lookup,
+    );
+    assert_eq!(
+        out, "[修复 {{branch}} 泄漏 {{commit}}|EXT-9|nemesis/task-T9|T9|{{unknown}}]",
+        "外部文本中的运行时 token 不被二次展开（单遍渲染契约）；同名键运行时优先"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 协议缺席 = 诚实报错（域剥离批 C-3：宿主无内置发布协议）
 // ---------------------------------------------------------------------------

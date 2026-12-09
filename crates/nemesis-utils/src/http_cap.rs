@@ -136,6 +136,68 @@ pub fn read_body_capped_blocking<R: std::io::Read>(
     Ok(out)
 }
 
+/// 成功响应体有帽 JSON 反序列化的分型错误（BUG-20261207-040）：在
+/// [`BodyReadError`] 两态上补 serde 解析态。Display 消息形态与家族契约
+/// 对齐——超限臂原样复用 `exceeds limit` 子串（273 既有测试断言）、
+/// 传输臂走脱敏真相源（BUG-20261202-037 同款）、解析臂新引入
+/// `invalid JSON body` 前缀。
+#[derive(Debug)]
+pub enum JsonBodyError {
+    /// 响应体读取传输失败（连接中断/超时等）。
+    Transport(reqwest::Error),
+    /// 累计超 `cap`，读取中途断开。
+    ExceedsLimit { cap: u64 },
+    /// 响应体已完整读入但 JSON 反序列化失败（原 `resp.json::<T>()` 的
+    /// Err 面；此时体量已在帽内，不构成灌流面）。
+    Serde(serde_json::Error),
+}
+
+impl std::fmt::Display for JsonBodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(e) => write!(
+                f,
+                "failed to read response body: {}",
+                crate::http_redact::reqwest_error_for_log(e)
+            ),
+            Self::ExceedsLimit { cap } => {
+                write!(f, "response exceeds limit (>{cap} bytes); aborted mid-read")
+            }
+            Self::Serde(e) => write!(f, "invalid JSON body: {e}"),
+        }
+    }
+}
+
+impl From<BodyReadError> for JsonBodyError {
+    fn from(e: BodyReadError) -> Self {
+        match e {
+            BodyReadError::Transport(e) => Self::Transport(e),
+            BodyReadError::ExceedsLimit { cap } => Self::ExceedsLimit { cap },
+        }
+    }
+}
+
+/// 成功响应体「有帽读入 → JSON 反序列化」单一入口（BUG-20261207-040）。
+///
+/// reqwest 的 `resp.json::<T>()` 是「无界 `bytes()` 全量缓冲 + serde 解析」
+/// 的语法糖：本仓库 `.text()/.bytes()` 成功体形态已全数帽化（024/056/043/
+/// 007 家族），但 json 语法糖形态躲过了 056 的横扫词表（`\.text().await |
+/// .bytes().await` 不含 `.json(`）——通道域 40+ 处成功体位点全部裸奔。
+/// 本函数读循环复用 [`read_body_capped_typed`]（超帽读入中途断开，内存
+/// 峰值 = 已到达前缀），读完再 `from_slice` 反序列化；错误三态见
+/// [`JsonBodyError`]，调用方按各自错误体系 map（Display 文本可直接进
+/// 既有 `map_err` 文案槽位）。
+///
+/// 帽值语义归属各子系统既有拍板（release_fetch.rs 注释先例）：机制在本
+/// 模块，帽值常量由消费方子系统定义。
+pub async fn read_json_capped<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    cap: u64,
+) -> Result<T, JsonBodyError> {
+    let bytes = read_body_capped_typed(response, cap).await?;
+    serde_json::from_slice(&bytes).map_err(JsonBodyError::Serde)
+}
+
 /// 错误响应体有帽读取（BUG-20261113-164 单一真相源）。
 ///
 /// 错误体只喂错误消息摘要（`from_status` 取 200 字符）与日志——全量读入

@@ -277,6 +277,15 @@ impl MemoryToolExecutor {
         }
 
         let memory_type = args["memory_type"].as_str().unwrap_or("all").to_string();
+        // BUG-20261209-031: 未知 memory_type 此前跳过全部三段、输出空结果
+        // 仍 success（模型误报「没有记忆」）——对齐 memory_store/list/forget
+        // 的显式报错（全工具面此前唯一的静默空例外）。
+        if !matches!(memory_type.as_str(), "all" | "episodic" | "graph") {
+            return MemoryToolResult::err(format!(
+                "unknown memory_type: {} (use 'all', 'episodic' or 'graph')",
+                memory_type
+            ));
+        }
         let limit = args["limit"].as_u64().unwrap_or(10).min(50) as usize;
         let limit = if limit == 0 { 10 } else { limit };
 
@@ -417,15 +426,69 @@ impl MemoryToolExecutor {
             .unwrap_or("episodic")
             .to_string();
 
-        // Approval gate — never bypassed by YOLO/auto (enforced by the gate impl).
-        let store_preview = format!(
-            "store {} memory: {}",
-            memory_type,
-            args["content"]
-                .as_str()
-                .or_else(|| args["entity_name"].as_str())
-                .unwrap_or("(graph triple)")
-        );
+        // BUG-20261209-031: 形状预检前置——无内容可写的调用直接诚实报错，
+        // 不消耗审批卡（此前 degenerate 调用先弹审批、批准后才在 store_*
+        // 臂失败）。
+        let t_sub = args["triple_subject"].as_str().unwrap_or("");
+        let t_pred = args["triple_predicate"].as_str().unwrap_or("");
+        let t_obj = args["triple_object"].as_str().unwrap_or("");
+        match memory_type.as_str() {
+            "episodic" => {
+                if args["content"].as_str().unwrap_or("").is_empty() {
+                    return MemoryToolResult::err("content is required for episodic memory");
+                }
+            }
+            "graph" => {
+                let has_entity = args["entity_name"].as_str().is_some_and(|s| !s.is_empty());
+                let has_triple = !t_sub.is_empty() && !t_pred.is_empty() && !t_obj.is_empty();
+                if !has_entity && !has_triple {
+                    return MemoryToolResult::err(
+                        "for graph memory, provide entity_name and/or triple_subject+triple_predicate+triple_object",
+                    );
+                }
+            }
+            other => {
+                return MemoryToolResult::err(format!(
+                    "unknown memory_type: {} (use 'episodic' or 'graph')",
+                    other
+                ));
+            }
+        }
+
+        // BUG-20261209-031: 审批预览呈现写入内容本体——graph 臂此前无论
+        // entity/triple 一律回退 "(graph triple)" 占位（三元组三字段全盲，
+        // 人审在零信息上签字）；episodic 臂全量回显不截断。
+        let store_body = match memory_type.as_str() {
+            "graph" => {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(name) = args["entity_name"].as_str().filter(|s| !s.is_empty()) {
+                    let typ = args["entity_type"].as_str().unwrap_or("concept");
+                    let props = args["entity_properties"].as_object().map(|obj| {
+                        obj.iter()
+                            .filter_map(|(k, v)| v.as_str().map(|s| format!("{}={}", k, s)))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    });
+                    let props_note = match props.as_deref() {
+                        Some(p) if !p.is_empty() => {
+                            format!(", props: {}", truncate_text(p, 120))
+                        }
+                        _ => String::new(),
+                    };
+                    parts.push(format!("entity {name} ({typ}{props_note})"));
+                }
+                if !t_sub.is_empty() && !t_pred.is_empty() && !t_obj.is_empty() {
+                    parts.push(format!("triple {t_sub} --[{t_pred}]--> {t_obj}"));
+                }
+                if parts.is_empty() {
+                    "(no entity/triple fields)".to_string()
+                } else {
+                    parts.join("; ")
+                }
+            }
+            _ => truncate_text(args["content"].as_str().unwrap_or(""), 200).to_string(),
+        };
+        let store_preview = format!("store {} memory: {}", memory_type, store_body);
         if !self.check_store_approved(&store_preview).await {
             return MemoryToolResult::err(
                 "memory_store denied: pending human approval (not approved)",
@@ -598,8 +661,10 @@ impl MemoryToolExecutor {
             }
 
             let confidence = args["confidence"].as_f64().unwrap_or(1.0);
-            let confidence = if confidence > 0.0 && confidence <= 1.0 {
-                confidence
+            // BUG-20261209-031: 越界钳回 [0,1]（schema 文档域）——旧形态把
+            // 0.0/负值反转成 1.0（最大置信），显式零置信被存成满置信。
+            let confidence = if confidence.is_finite() {
+                confidence.clamp(0.0, 1.0)
             } else {
                 1.0
             };

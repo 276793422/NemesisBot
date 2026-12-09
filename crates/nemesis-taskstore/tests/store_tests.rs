@@ -630,6 +630,150 @@ fn delivery_merge_payload_shallow_merge_and_missing_key_errs() {
     );
 }
 
+// BUG-20261209-026：存量 payload 损坏（外部篡改/历史坏行）时合并不得静默
+// 丢 patch——降级空对象落 patch 并写回；旧形态 unwrap_or(Null) 让 patch
+// 整体跳过且 UPDATE 写回无注记对象仍返回 Ok（假成功）。
+#[test]
+fn merge_degrades_corrupt_stored_payload_and_lands_patch() {
+    let (_dir, path) = temp_db("deliveries_merge_corrupt");
+    let db = TaskDb::open(&path).expect("open");
+    assert!(
+        db.record_delivery(
+            "review",
+            Some("run-x"),
+            "run-x:review",
+            &serde_json::json!({"branch": "b"}),
+            false
+        )
+        .expect("record")
+    );
+    // 公开 API 只写合法 JSON；坏行用原始 SQL 造（模拟外部篡改）。
+    let raw = rusqlite::Connection::open(&path).expect("raw open");
+    raw.execute(
+        "UPDATE deliveries SET payload = '{bad json' WHERE idempotency_key = 'run-x:review'",
+        [],
+    )
+    .expect("corrupt payload");
+
+    let merged = db
+        .merge_delivery_payload("run-x:review", &serde_json::json!({"note": "n1"}))
+        .expect("merge on corrupt payload must land patch, not silent-drop");
+    assert_eq!(merged["note"], "n1", "patch 落在降级空对象上");
+    let rec = db
+        .delivery_by_key("run-x:review")
+        .expect("read")
+        .expect("present");
+    assert_eq!(
+        rec.payload["note"], "n1",
+        "写回值 = 返回值（无 Ok 假成功差口）"
+    );
+    assert!(
+        rec.payload.get("branch").is_none(),
+        "损坏原值不可读，降级后不复活旧键"
+    );
+}
+
+// 同族：合法 JSON 但非对象（null 形态）——同降级路径，不得静默丢 patch。
+#[test]
+fn merge_degrades_non_object_stored_payload_and_lands_patch() {
+    let (_dir, path) = temp_db("deliveries_merge_nonobject");
+    let db = TaskDb::open(&path).expect("open");
+    assert!(
+        db.record_delivery(
+            "review",
+            Some("run-y"),
+            "run-y:review",
+            &serde_json::json!(null),
+            false
+        )
+        .expect("record")
+    );
+    let merged = db
+        .merge_delivery_payload("run-y:review", &serde_json::json!({"note": "n2"}))
+        .expect("merge on non-object payload");
+    assert_eq!(merged["note"], "n2");
+    let rec = db
+        .delivery_by_key("run-y:review")
+        .expect("read")
+        .expect("present");
+    assert_eq!(rec.payload["note"], "n2", "非对象存量同落 patch");
+}
+
+// 同上（publish 臂）：损坏/非对象存量 payload 下发布落账不得静默丢引用
+// ——「status=published 而 payload 无引用」的半行账恰是本函数 doc 要杜绝
+// 的形态。
+#[test]
+fn publish_with_payload_degrades_non_object_stored_payload() {
+    let (_dir, path) = temp_db("deliveries_publish_nonobject");
+    let db = TaskDb::open(&path).expect("open");
+    assert!(
+        db.record_delivery(
+            "branch",
+            Some("run-z"),
+            "run-z:branch",
+            &serde_json::json!({}),
+            false
+        )
+        .expect("record")
+    );
+    let raw = rusqlite::Connection::open(&path).expect("raw open");
+    raw.execute(
+        "UPDATE deliveries SET payload = '[1,2]' WHERE idempotency_key = 'run-z:branch'",
+        [],
+    )
+    .expect("non-object payload");
+
+    let merged = db
+        .mark_delivery_published_with_payload(
+            "run-z:branch",
+            &serde_json::json!({"external_ref": 9}),
+        )
+        .expect("publish-with-payload on non-object stored payload");
+    assert_eq!(merged["external_ref"], 9);
+    let rec = db
+        .delivery_by_key("run-z:branch")
+        .expect("read")
+        .expect("present");
+    assert_eq!(rec.status, "published");
+    assert_eq!(rec.payload["external_ref"], 9, "引用随发布落库");
+}
+
+// BUG-20261209-026：runs.result / attempts.usage 损坏 JSON 降级 Some(Null)
+// 但必须 warn（对齐 044 行读纪律）——旧形态静默 .ok() 把「有记录读不出」
+// 伪装成「无记录」（None）。
+#[test]
+fn run_decode_corrupt_result_and_usage_degrade_to_null() {
+    let (_dir, path) = temp_db("runs_decode_corrupt");
+    let db = TaskDb::open(&path).expect("open");
+    let raw = rusqlite::Connection::open(&path).expect("raw open");
+    raw.execute(
+        "INSERT INTO runs (id, kind, status, created_at, result) \
+         VALUES ('r-bad', 'x', 'succeeded', 't', '{broken')",
+        [],
+    )
+    .expect("raw run insert");
+    raw.execute(
+        "INSERT INTO attempts (run_id, seq, worker, status, started_at, usage_json) \
+         VALUES ('r-bad', 1, 'w', 'succeeded', 't', 'not-json')",
+        [],
+    )
+    .expect("raw attempt insert");
+
+    let run = db.get_run("r-bad").expect("run present");
+    assert!(
+        matches!(run.result, Some(serde_json::Value::Null)),
+        "损坏 result 降级 Some(Null)，不伪装 None: {:?}",
+        run.result
+    );
+    let attempts = db.attempts_of("r-bad").expect("attempts");
+    assert_eq!(attempts.len(), 1);
+    assert!(
+        matches!(attempts[0].usage, Some(serde_json::Value::Null)),
+        "损坏 usage 降级 Some(Null)，不伪装 None: {:?}",
+        attempts[0].usage
+    );
+}
+
 #[test]
 fn delivery_confirm_then_reject_overrides() {
     let (_dir, path) = temp_db("deliveries_conf_rej");
@@ -1680,4 +1824,74 @@ fn r48_merge_rmw_uses_immediate_transaction() {
         .merge_delivery_payload("run-1:k", &serde_json::json!({"note": "x"}))
         .expect("merge after lock release");
     assert_eq!(merged["note"], "x");
+}
+
+// BUG-20261205-042：confirm 必须同步清 notify_outbox 重试债（事务臂行为
+// 锁）——义务走完终点，箱内残留会让已确认交付仍被重投一次。
+#[test]
+fn confirm_clears_notify_outbox_debt() {
+    let (_dir, path) = temp_db("confirm_outbox");
+    let db = TaskDb::open(&path).expect("open");
+    let payload = serde_json::json!({"k": "v"});
+    assert!(
+        db.record_delivery("ck", Some("rt"), "ck", &payload, true)
+            .expect("record")
+    );
+    db.notify_enqueue_failure("ck", "m", "boom")
+        .expect("enqueue");
+    {
+        let conn = rusqlite_conn(&path);
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM notify_outbox WHERE delivery_key = 'ck'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "enqueue 后箱内必须有重试债");
+    }
+    assert!(db.confirm_delivery("ck").expect("confirm"));
+    {
+        let conn = rusqlite_conn(&path);
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM notify_outbox WHERE delivery_key = 'ck'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "confirm 必须同步清箱（重试债不得残留）");
+    }
+    let rec = db.delivery_by_key("ck").expect("read").expect("present");
+    assert_eq!(rec.notify_state, "confirmed");
+}
+
+// BUG-20261205-044：行级 payload 损坏降级 Null 且读取不炸（warn 可观测性
+// 由 decode_payload_warned 实现，黑盒锁降级行为）。
+#[test]
+fn corrupted_payload_row_degrades_to_null_not_err() {
+    let (_dir, path) = temp_db("corrupt_payload");
+    let db = TaskDb::open(&path).expect("open");
+    let payload = serde_json::json!({"ok": true});
+    assert!(
+        db.record_delivery("cp", Some("rt"), "cp", &payload, false)
+            .expect("record")
+    );
+    {
+        let conn = rusqlite_conn(&path);
+        conn.execute(
+            "UPDATE deliveries SET payload = '{broken' WHERE idempotency_key = 'cp'",
+            [],
+        )
+        .unwrap();
+    }
+    let rec = db
+        .delivery_by_key("cp")
+        .expect("损坏 payload 不得让读取 Err")
+        .expect("present");
+    assert_eq!(
+        rec.payload,
+        serde_json::Value::Null,
+        "损坏 payload 降级 Null"
+    );
 }

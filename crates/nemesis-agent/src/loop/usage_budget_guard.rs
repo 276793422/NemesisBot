@@ -142,7 +142,10 @@ impl AgentLoop {
             "[用量配额已达上限] {detail}。agent 停车（usage.budget.mode=reject）：请调整 config.json 配额、切换计费维度或等待自然窗口重置后继续。"
         );
         tracing::warn!("[AgentLoop] usage budget breach (terminal): {detail}");
-        instance.add_assistant_message(&notice, Vec::new(), None);
+        // BUG-20261205-067：同 token_budget——同文 notice 已入史则跳过。
+        if !super::token_budget::notice_already_in_history(instance, &notice) {
+            instance.add_assistant_message(&notice, Vec::new(), None);
+        }
         Some(AgentEvent::Error(context.format_rpc_message(&notice)))
     }
 }

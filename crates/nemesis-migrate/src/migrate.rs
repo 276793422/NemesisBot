@@ -248,6 +248,11 @@ pub fn execute(
             FullMigrationActionType::Backup => {
                 let bak_path = format!("{}.bak", action.destination);
                 if let Some(ref src) = action.source {
+                    // 幂等短路（BUG-20261205-039）：重跑同一迁移（源未变）
+                    // 跳过 backup+copy——.bak 不被上一跑写入的内容顶掉。
+                    if crate::content_identical(Path::new(src), Path::new(&action.destination)) {
+                        continue;
+                    }
                     match copy_file(&action.destination, &bak_path) {
                         Ok(()) => {
                             result.backups_created += 1;

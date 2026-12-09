@@ -91,6 +91,85 @@ fn place_staging_sync(staging: &Path, target: &Path) -> Result<()> {
     }
 }
 
+/// staging 遗孤清扫同步逻辑体（BUG-20261206-097：从
+/// [`SkillInstaller::sweep_stale_staging`] 抽出——函数内含
+/// `remove_dir_all_resilient` 韧性删除（退避最坏 ~4.4s/条），async 调用方
+/// 必须经 spawn_blocking 包装（BUG-20261118-172 家族纪律）。
+fn sweep_stale_staging_sync(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    // 时钟早于 epoch+24h（无 RTC 虚机/容器时钟漂到 1970-01-01）时
+    // checked_sub 返 None——裸减 `now - 24h` 在此场景 panic。cutoff
+    // 拿不到时跳过本轮清扫：best-effort 清扫（见函数文档）保守不删，
+    // 与同文件 new_install_tx 的 unwrap_or(0) 同一容错哲学。
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(Duration::from_secs(24 * 3600))
+    else {
+        debug!("sweeping skill staging skipped: system clock earlier than epoch+24h");
+        return;
+    };
+    for ent in entries.flatten() {
+        let stale = ent
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|t| t < cutoff)
+            .unwrap_or(false);
+        if stale {
+            debug!("sweeping stale skill staging: {}", ent.path().display());
+            nemesis_utils::fsutil::remove_dir_all_resilient(ent.path());
+        }
+    }
+}
+
+/// 回滚备份恢复式清扫同步逻辑体（BUG-20261206-097：从
+/// [`SkillInstaller::recover_stale_rollbacks`] 抽出——函数内含韧性删除 +
+/// rename，async 调用方必须经 spawn_blocking 包装）。
+fn recover_stale_rollbacks_sync(workspace: &Path) -> Vec<PathBuf> {
+    let mut recovered = Vec::new();
+    let Ok(entries) = std::fs::read_dir(workspace.join(".skill-rollback")) else {
+        return recovered;
+    };
+    for ent in entries.flatten() {
+        let backup = ent.path();
+        if SkillInstaller::inflight_backup_registered(&backup) {
+            debug!(
+                "skipping in-flight skill rollback backup: {}",
+                backup.display()
+            );
+            continue;
+        }
+        // 备份命名 `<slug>.old-<pid>-<millis>`；按**最后一个** ".old-" 分隔
+        // 取 slug 段（split('.') 首段切分对含点 slug
+        // 错误——"my.skill.old-…" 被解析成 "my"，恢复错名 / 误删唯一备份；
+        // slug 本身可合法含点）。无 ".old-" 标记的外来文件跳过不碰。
+        let Some(slug) = ent
+            .file_name()
+            .to_string_lossy()
+            .rsplit_once(".old-")
+            .map(|(slug, _)| slug.to_string())
+        else {
+            continue;
+        };
+        if slug.is_empty() {
+            continue;
+        }
+        let target = workspace.join("skills").join(&slug);
+        if target.exists() {
+            debug!("removing stale skill rollback backup: {}", backup.display());
+            nemesis_utils::fsutil::remove_dir_all_resilient(&backup);
+        } else if std::fs::rename(&backup, &target).is_ok() {
+            info!("recovered skill rollback backup to {}", target.display());
+            recovered.push(target);
+        } else {
+            warn!(
+                "failed to recover skill rollback backup {} (kept for retry)",
+                backup.display()
+            );
+        }
+    }
+    recovered
+}
+
 /// GitHub 安装结果（pinned 路径）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallOutcome {
@@ -278,31 +357,14 @@ impl SkillInstaller {
     /// 安装开始时清扫 staging 根下 24h 前的残留事务目录（崩溃/断电遗孤；
     /// 成功与失败路径各自清理自己的，正常不积累）。best-effort：清扫失败
     /// 不影响本次安装。
-    fn sweep_stale_staging(&self) {
+    ///
+    /// BUG-20261206-097：同步体 [`sweep_stale_staging_sync`] 含韧性删除
+    /// （退避最坏 ~4.4s/条）——本方法被 plan_github_install / install 两条
+    /// **async** 装配路径直调，直跑同步体会阻塞 tokio worker（BUG-20261118-172
+    /// 排除判据失实漏网点：当时误记「仅测试调用方」）。经 spawn_blocking 隔离。
+    async fn sweep_stale_staging(&self) {
         let root = self.workspace.join(".skill-staging");
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            return;
-        };
-        // 时钟早于 epoch+24h（无 RTC 虚机/容器时钟漂到 1970-01-01）时
-        // checked_sub 返 None——裸减 `now - 24h` 在此场景 panic。cutoff
-        // 拿不到时跳过本轮清扫：best-effort 清扫（见函数文档）保守不删，
-        // 与同文件 new_install_tx 的 unwrap_or(0) 同一容错哲学。
-        let Some(cutoff) = std::time::SystemTime::now().checked_sub(Duration::from_secs(24 * 3600))
-        else {
-            debug!("sweeping skill staging skipped: system clock earlier than epoch+24h");
-            return;
-        };
-        for ent in entries.flatten() {
-            let stale = ent
-                .metadata()
-                .and_then(|m| m.modified())
-                .map(|t| t < cutoff)
-                .unwrap_or(false);
-            if stale {
-                debug!("sweeping stale skill staging: {}", ent.path().display());
-                nemesis_utils::fsutil::remove_dir_all_resilient(ent.path());
-            }
-        }
+        let _ = tokio::task::spawn_blocking(move || sweep_stale_staging_sync(&root)).await;
     }
 
     /// force 更新回滚备份根（`.skill-rollback/`）——与
@@ -349,50 +411,17 @@ impl SkillInstaller {
     /// 识别并跳过——调用时机约束由**代码强制**（此前只是注释约定，并发安装
     /// 期间调用会把刚建的新备份误判遗孤搬回原位、毁掉在途更新）。真遗孤 =
     /// 本进程未登记（上次进程死在窗口内，登记表随进程消失）→ 照常恢复。
-    pub fn recover_stale_rollbacks(&self) -> Vec<PathBuf> {
-        let mut recovered = Vec::new();
-        let Ok(entries) = std::fs::read_dir(self.rollback_root()) else {
-            return recovered;
-        };
-        for ent in entries.flatten() {
-            let backup = ent.path();
-            if Self::inflight_backup_registered(&backup) {
-                debug!(
-                    "skipping in-flight skill rollback backup: {}",
-                    backup.display()
-                );
-                continue;
-            }
-            // 备份命名 `<slug>.old-<pid>-<millis>`；按**最后一个** ".old-" 分隔
-            // 取 slug 段（split('.') 首段切分对含点 slug
-            // 错误——"my.skill.old-…" 被解析成 "my"，恢复错名 / 误删唯一备份；
-            // slug 本身可合法含点）。无 ".old-" 标记的外来文件跳过不碰。
-            let Some(slug) = ent
-                .file_name()
-                .to_string_lossy()
-                .rsplit_once(".old-")
-                .map(|(slug, _)| slug.to_string())
-            else {
-                continue;
-            };
-            if slug.is_empty() {
-                continue;
-            }
-            let target = self.workspace.join("skills").join(&slug);
-            if target.exists() {
-                debug!("removing stale skill rollback backup: {}", backup.display());
-                nemesis_utils::fsutil::remove_dir_all_resilient(&backup);
-            } else if std::fs::rename(&backup, &target).is_ok() {
-                info!("recovered skill rollback backup to {}", target.display());
-                recovered.push(target);
-            } else {
-                warn!(
-                    "failed to recover skill rollback backup {} (kept for retry)",
-                    backup.display()
-                );
-            }
-        }
-        recovered
+    ///
+    /// BUG-20261206-097：同步体 [`recover_stale_rollbacks_sync`] 含韧性删除
+    /// 与 rename——web 安装 handler（nemesis-web `handlers/skills.rs`
+    /// install_with_ctx）async 直调阻塞 tokio worker（BUG-172 家族）。
+    /// 经 spawn_blocking 隔离；spawn 本身失败（join error）= 空 Vec 诚实
+    /// 返回（best-effort 清扫语义不变）。
+    pub async fn recover_stale_rollbacks(&self) -> Vec<PathBuf> {
+        let workspace = self.workspace.clone();
+        tokio::task::spawn_blocking(move || recover_stale_rollbacks_sync(&workspace))
+            .await
+            .unwrap_or_default()
     }
 
     /// 提交前 digest 复核——staging 现内容必须与审批通过的逐文件 sha256
@@ -636,7 +665,7 @@ impl SkillInstaller {
         // 下载到 staging（SHA 同时充当 trees API 与 raw URL 的 ref）。
         // 逐事务唯一目录——旧共享形态下，plan 阶段产出审批卡后，另一
         // 并发安装的预清理/下载会换写本计划的内容源（approve-A 装-B）。
-        self.sweep_stale_staging();
+        self.sweep_stale_staging().await;
         let tx = Self::new_install_tx();
         let staging = self.staging_dir_tx(&slug, &tx);
         if let Err(e) = crate::github_tree::download_skill_tree_from_github(
@@ -1019,7 +1048,7 @@ impl SkillInstaller {
         // 下载到 staging（审批通过前不落 skills）。
         // 逐事务唯一目录 + 残留清扫——旧共享形态下，plan 产出审批卡后
         // 另一并发安装的预清理/下载会换写本计划的内容源（approve-A 装-B）。
-        self.sweep_stale_staging();
+        self.sweep_stale_staging().await;
         let tx = Self::new_install_tx();
         let staging = self.staging_dir_tx(slug, &tx);
         let dl_result = match registry

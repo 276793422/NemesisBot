@@ -294,12 +294,16 @@ fn decode_scalar(
 fn unix_to_json(v: u64, is_ms: bool) -> serde_json::Value {
     use chrono::TimeZone;
     let secs = if is_ms { v / 1000 } else { v };
+    // BUG-20261209-006：超 i64 域时间戳返回 Null，避免裸 as i64 把 u64::MAX 回绕成 1969 年。
+    let Ok(secs_i64) = i64::try_from(secs) else {
+        return serde_json::Value::Null;
+    };
     let nsecs = if is_ms {
         ((v % 1000) * 1_000_000) as u32
     } else {
         0
     };
-    match chrono::Utc.timestamp_opt(secs as i64, nsecs) {
+    match chrono::Utc.timestamp_opt(secs_i64, nsecs) {
         chrono::LocalResult::Single(dt) => serde_json::Value::String(dt.to_rfc3339()),
         _ => serde_json::Value::Null,
     }

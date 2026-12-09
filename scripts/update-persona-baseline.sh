@@ -28,7 +28,8 @@ echo "== 人格超市基线快照刷新 =="
 echo "上游: $REPO_URL ($BRANCH)"
 
 # 1. 取上游 commit（指纹；ls-remote 失败 = 诚实退出，不瞎刷）
-COMMIT="$(git ls-remote "$REPO_URL.git" "$BRANCH" 2>/dev/null | awk '{print $1; exit}')"
+# BUG-20261207-014: || true 防 set -e 在 ls-remote 失败时静默杀脚本（下方带信息 exit 1 才是设计路径）
+COMMIT="$(git ls-remote "$REPO_URL.git" "$BRANCH" 2>/dev/null | awk '{print $1; exit}' || true)"
 if [ -z "$COMMIT" ]; then
     echo "ERROR: 无法探测上游 commit（离线？仓库被删？）——基线保持不动" >&2
     exit 1

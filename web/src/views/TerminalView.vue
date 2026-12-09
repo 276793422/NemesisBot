@@ -74,9 +74,11 @@ let term: Terminal | null = null
 let fit: FitAddon | null = null
 let resizeObserver: ResizeObserver | null = null
 let disposed = false
-// S26 首帧认证窗口闸：auth_ok 前 resize/control 帧会被服务端按 auth 失败
-// 计数（3 次断开），一律不发。
+// S26 首帧认证窗口闸：auth_ok 前任何业务帧（resize/键盘输入）都会被服务
+// 端按 auth 失败计数（3 次断开，Binary 同计）——resize 丢弃（auth_ok 后
+// sendResize 补发最新尺寸）；键盘输入入队，auth_ok 后按序回放。
 let ptyAuthed = false
+let pendingInput: Uint8Array[] = []
 
 function ptyToken(): string {
   // token 真相源 = auth store 的内存 token（本会话主 WS 正是用它通过认证）。
@@ -122,6 +124,11 @@ function connect() {
         ptyAuthed = true
         status.value = 'connected'
         term?.writeln('')
+        // 认证窗口内积压的键入按序回放（useWebSocket flushQueue 同款语义）
+        while (pendingInput.length > 0) {
+          const chunk = pendingInput.shift()
+          if (chunk && sock.readyState === WebSocket.OPEN) sock.send(chunk)
+        }
         sendResize()
       } else if (frame?.type === 'auth_err') {
         term?.write('\r\n\x1b[31m[认证被拒：凭据无效]\x1b[0m\r\n')
@@ -147,6 +154,8 @@ function connect() {
 function disconnect() {
   if (ws) { ws.close(); ws = null }
   ptyAuthed = false
+  // 手动断开 = 终结语义：旧积压不得经重连复活（useWebSocket disconnect 同款）
+  pendingInput = []
   status.value = 'disconnected'
 }
 
@@ -170,8 +179,13 @@ onMounted(async () => {
   term.open(container.value)
   term.writeln(WELCOME.replace(/\r\n/g, '\r\n'))
   term.onData((data) => {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(new TextEncoder().encode(data))
+    if (!ws || ws.readyState !== WebSocket.OPEN) return
+    const bytes = new TextEncoder().encode(data)
+    if (ptyAuthed) {
+      ws.send(bytes)
+    } else {
+      // BUG-20261207-022：认证窗口键入入队等 auth_ok 回放——直发会被服务端按认证失败计数（3 键断连）
+      pendingInput.push(bytes)
     }
   })
   // 容器尺寸变化 → fit + 通知 PTY resize

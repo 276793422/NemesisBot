@@ -120,6 +120,8 @@ fn copy_rejects_collision_and_missing_source() {
 
 #[test]
 fn rename_updates_entry_and_syncs_all_references() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -150,6 +152,8 @@ fn rename_updates_entry_and_syncs_all_references() {
 
 #[test]
 fn rename_matches_model_string_identity_too() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     // defaults.llm 存的是 model 串（vendor/model）而非别名——身份匹配
     // 必须覆盖（与 delete/set_default 多形态比对同口径）。
     let dir = tempfile::tempdir().unwrap();
@@ -178,6 +182,8 @@ fn rename_matches_model_string_identity_too() {
 
 #[test]
 fn rename_rejects_collision_and_missing() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -207,6 +213,8 @@ fn rename_rejects_collision_and_missing() {
 
 #[test]
 fn rename_of_default_is_allowed_and_config_hot_follows() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     // 方案 B：改到当前默认模型 = 允许，defaults.llm 跟着新名走。
     // m1 的 provider（qwen 前缀 + 有 key）可构造 provider 但热切链路里
     // create_provider 只构造不联网；agent_loop 为 None 时 loop/Forge 联动
@@ -411,6 +419,8 @@ async fn test_missing_model_is_command_error() {
 
 #[test]
 fn rename_with_new_model_changes_model_field_too() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -434,6 +444,8 @@ fn rename_with_new_model_changes_model_field_too() {
 
 #[test]
 fn rename_model_only_allows_unchanged_name() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     // 只换模型不动显示名（new_name == name）：重名检查必须排除自身——
     // 首版把这种情况误判成 already exists（换模型唯一路径被堵）。
     let dir = tempfile::tempdir().unwrap();
@@ -458,6 +470,8 @@ fn rename_model_only_allows_unchanged_name() {
 
 #[test]
 fn rename_default_with_new_model_swaps_and_config_follows() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     // 默认模型改 display 名 + 换 LLM ID：盘上引用跟新名，热切从 config
     // 重解析（新 model 串生效）。
     let dir = tempfile::tempdir().unwrap();
@@ -484,6 +498,8 @@ fn rename_default_with_new_model_swaps_and_config_follows() {
 
 #[test]
 fn rename_new_model_empty_string_is_loud_reject() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -530,6 +546,8 @@ fn copy_with_new_model_overrides_copy_model_field() {
 
 #[test]
 fn rename_new_model_rejects_traversal_identifier_before_touching_config() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), SEED);
     let h = ModelsHandler::new();
@@ -576,6 +594,7 @@ fn copy_new_model_rejects_traversal_identifier_before_touching_config() {
 
 #[test]
 fn new_model_validation_allows_bare_and_vendor_names() {
+    let _env = super::tests::models_env_lock();
     // 宽松档契约与 add 同源：裸名（dashboard 既有契约）与 vendor/model 都放行
     // （happy path 详测见上方 new_model 扩展段，此处只钉校验器档位——
     // 严格档会拆裸名契约，BUG-20261104-361 首版教训）。
@@ -623,6 +642,7 @@ fn assert_default_is(dir: &tempfile::TempDir, h: &ModelsHandler, want: &str) {
 
 #[test]
 fn repro_copy_then_set_default_sticks_no_model_change() {
+    let _env = super::tests::models_env_lock();
     // 形态 A：复制不改模型串。
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), &repro_seed("glm"));
@@ -641,6 +661,7 @@ fn repro_copy_then_set_default_sticks_no_model_change() {
 
 #[test]
 fn repro_copy_then_set_default_sticks_with_model_change() {
+    let _env = super::tests::models_env_lock();
     // 形态 B：复制时换模型串（用户报障时的实际操作）。
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), &repro_seed("glm"));
@@ -663,6 +684,7 @@ fn repro_copy_then_set_default_sticks_with_model_change() {
 
 #[test]
 fn repro_default_llm_was_model_string_then_copy_set_default() {
+    let _env = super::tests::models_env_lock();
     // 形态 C：defaults.llm 存的是 model 串（CLI add --default 形态）而非
     // 显示名——复制 + 设默认后仍应落显示名并唯一命中复制体。
     let dir = tempfile::tempdir().unwrap();
@@ -701,6 +723,8 @@ const THEFT_SEED: &str = r#"{
 
 #[test]
 fn rename_copy_with_shared_model_does_not_steal_default_pointer() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     // 主锁：改名复制体（含换模型）不得把 defaults.llm 认领走——精确名
     // 命中压倒软匹配，指向原始条目名的引用原样保留、不触发 was_default。
     let dir = tempfile::tempdir().unwrap();
@@ -738,6 +762,8 @@ fn rename_copy_with_shared_model_does_not_steal_default_pointer() {
 
 #[test]
 fn rename_original_default_with_copy_sibling_still_follows() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     // 反向锁：精确名命中不受兄弟软匹配干扰——改名真默认时引用照常跟随。
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), THEFT_SEED);
@@ -765,6 +791,7 @@ fn rename_original_default_with_copy_sibling_still_follows() {
 
 #[test]
 fn list_and_proxy_mark_only_exact_owner_when_copy_shares_model() {
+    let _env = super::tests::models_env_lock();
     // 复制体共享模型串时不再双行同标默认（list + proxy_overview 两展示面）。
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), THEFT_SEED);
@@ -796,6 +823,8 @@ fn list_and_proxy_mark_only_exact_owner_when_copy_shares_model() {
 
 #[test]
 fn update_field_on_copy_shared_model_no_false_swap() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     // 改复制体的 stream（热切触发字段）不得假热切：此前误判成默认 → 运行
     // 时槽被切到复制体、内存/磁盘默认分叉。ctx.state.model_name 初值
     // "test-model" 当哨兵；热切成功 = 变为 de-prefixed 模型串。
@@ -831,6 +860,8 @@ fn update_field_on_copy_shared_model_no_false_swap() {
 
 #[test]
 fn delete_copy_with_shared_model_is_allowed() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     // 复制体共享模型串时此前被误判「默认模型」删不掉；真默认照样挡。
     let dir = tempfile::tempdir().unwrap();
     write_config(dir.path(), THEFT_SEED);
@@ -849,6 +880,8 @@ fn delete_copy_with_shared_model_is_allowed() {
 
 #[test]
 fn delete_first_entry_allowed_when_default_elsewhere() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     // first_name 位置臂只在 defaults.llm 为空时兜底——默认在别处时第一条
     // 可删（此前位置臂无条件生效，第一条恒删不掉）。
     let dir = tempfile::tempdir().unwrap();
@@ -872,6 +905,8 @@ fn delete_first_entry_allowed_when_default_elsewhere() {
 
 #[test]
 fn delete_position_fallback_still_blocked_when_default_unset() {
+    let _env = super::tests::models_env_lock();
+    super::tests::models_env_clear();
     // defaults.llm 为空的老配置：list[0] 位置默认兜底保留（旧行为不丢）。
     let dir = tempfile::tempdir().unwrap();
     write_config(
@@ -912,4 +947,105 @@ fn ref_owner_pass_order_exact_beats_soft() {
         ("b".to_string(), "w/x".to_string()),
     ];
     assert_eq!(ref_owner(&alias_entries, "x").as_deref(), Some("a"));
+}
+
+// ---- BUG-20261206-085：env 钉住默认引用的改名守卫 ----
+// env 钉住的默认引用无法由本程序同步改写：改名/换 ID 改变其解析结果时
+// 写盘前拒绝（悬空 = 重启默认模型解析失败；被接上 = 重启默认静默切换）。
+
+/// env 钉住的默认条目改名 = 引用悬空 → 拒绝且不落盘，信息点名 env 键。
+#[test]
+fn rename_of_env_pinned_default_rejected() {
+    let _env = super::tests::models_env_lock();
+    let _pin = super::tests::EnvPinGuard;
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), SEED);
+    // SAFETY: env 写窗口由 MODELS_ENV_LOCK 串行化。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_LLM", "m1");
+    }
+    let h = ModelsHandler::new();
+    let err = h
+        .rename(
+            &home_str(&dir),
+            &serde_json::json!({ "name": "m1", "new_name": "m1x" }),
+            &make_ctx(&dir),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("NEMESISBOT_AGENTS_DEFAULTS_LLM"),
+        "拒绝信息必须点名 env 键: {err}"
+    );
+    // 不落盘。
+    let cfg = read_config_raw(dir.path());
+    assert_eq!(cfg["model_list"][0]["model_name"], "m1");
+}
+
+/// env 悬空引用被改名「接上」（重启后默认静默切换到改名条目）→ 拒绝。
+#[test]
+fn rename_catching_dangling_env_ref_rejected() {
+    let _env = super::tests::models_env_lock();
+    let _pin = super::tests::EnvPinGuard;
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), SEED);
+    // 悬空 env 引用（部署笔误形态）：此前解析不到任何条目。
+    // SAFETY: env 写窗口由 MODELS_ENV_LOCK 串行化。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_LLM", "zz-envpin-r4119");
+    }
+    let h = ModelsHandler::new();
+    let err = h
+        .rename(
+            &home_str(&dir),
+            &serde_json::json!({ "name": "m2", "new_name": "zz-envpin-r4119" }),
+            &make_ctx(&dir),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("NEMESISBOT_AGENTS_DEFAULTS_LLM"),
+        "拒绝信息必须点名 env 键: {err}"
+    );
+    let cfg = read_config_raw(dir.path());
+    assert_eq!(cfg["model_list"][1]["model_name"], "m2", "不落盘");
+}
+
+/// 不改变 env 引用解析结果的改名放行：非钉住条目改名（悬空引用保持悬空）
+/// 与钉住条目只换 model 串（别名解析不变）。
+#[test]
+fn rename_not_touching_env_ref_resolution_allowed() {
+    let _env = super::tests::models_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), SEED);
+    // SAFETY: env 写窗口由 MODELS_ENV_LOCK 串行化；Drop 守卫保证失败路径
+    // 也清场（unwind 必然执行），不泄漏进并行测试。
+    let _pin = super::tests::EnvPinGuard;
+    // 悬空引用：改 m2 → m2x，解析前后都 None（不得被「接上」）。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_LLM", "zz-envpin-r4119");
+    }
+    let h = ModelsHandler::new();
+    h.rename(
+        &home_str(&dir),
+        &serde_json::json!({ "name": "m2", "new_name": "m2x" }),
+        &make_ctx(&dir),
+    )
+    .unwrap()
+    .unwrap();
+    let cfg = read_config_raw(dir.path());
+    assert_eq!(cfg["model_list"][1]["model_name"], "m2x");
+
+    // 钉住条目只换 model 串（rename 的可选 new_model 参数）：别名 "m1"
+    // 解析前后都命中本条目 → 放行。
+    unsafe {
+        std::env::set_var("NEMESISBOT_AGENTS_DEFAULTS_LLM", "m1");
+    }
+    h.rename(
+        &home_str(&dir),
+        &serde_json::json!({ "name": "m1", "new_name": "m1", "new_model": "qwen/qwen3-32b" }),
+        &make_ctx(&dir),
+    )
+    .unwrap()
+    .unwrap();
+    let cfg = read_config_raw(dir.path());
+    assert_eq!(cfg["model_list"][0]["model"], "qwen/qwen3-32b");
 }

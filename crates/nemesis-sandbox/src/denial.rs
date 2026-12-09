@@ -119,9 +119,12 @@ pub fn append_denial(workspace: &Path, record: &DenialRecord) -> std::io::Result
 /// 缺失 = 空 vec；损坏行（半截写入 / 手工编辑弄坏）诚实跳过——不炸不整文件
 /// 作废。WSAPI 层负责把结果反转为「最新在前」展示。
 pub fn read_denials(workspace: &Path, limit: usize) -> Vec<DenialRecord> {
-    let Ok(raw) = std::fs::read_to_string(ledger_path(workspace)) else {
+    // BUG-20261205-016：read_to_string 对无效 UTF-8 全量失败 = 台账静默变
+    // 空；lossy 解码让坏行落进既有逐行 JSON 容错、好行照常回收。
+    let Ok(raw) = std::fs::read(ledger_path(workspace)) else {
         return Vec::new();
     };
+    let raw = String::from_utf8_lossy(&raw);
     let mut parsed: Vec<DenialRecord> = raw
         .lines()
         .filter(|l| !l.trim().is_empty())

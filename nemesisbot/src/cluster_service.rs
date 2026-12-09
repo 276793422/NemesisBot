@@ -461,7 +461,20 @@ fn spawn_results_midnight_sweeper(cluster: Arc<Cluster>) {
                 );
                 break;
             }
-            let swept = sweep_stale_results_tick(cluster.result_store());
+            // BUG-20261207-001：清扫段 spawn_blocking offload——
+            // sweep_older_than 逐条目韧性删除（睡眠退避）不堵 worker。
+            let store = std::sync::Arc::clone(cluster.result_store());
+            let swept = match tokio::task::spawn_blocking(move || sweep_stale_results_tick(&store))
+                .await
+            {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::warn!(
+                        "[ClusterAdapter] rpc_cache results midnight sweep join failed (skip): {e}"
+                    );
+                    0
+                }
+            };
             if swept > 0 {
                 tracing::debug!(
                     "[ClusterAdapter] rpc_cache results midnight cleanup swept {} stale files",

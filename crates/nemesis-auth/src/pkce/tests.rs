@@ -96,3 +96,13 @@ fn test_generate_code_verifier_is_not_empty() {
     let verifier = generate_code_verifier();
     assert!(!verifier.is_empty());
 }
+
+// BUG-20261207-010 回归锁:Debug 输出脱敏 verifier,challenge 公开值保留。
+#[test]
+fn test_pkce_codes_debug_redacts_verifier() {
+    let pkce = generate_pkce();
+    let debug_str = format!("{:?}", pkce);
+    assert!(!debug_str.contains(&pkce.code_verifier));
+    assert!(debug_str.contains("<redacted>"));
+    assert!(debug_str.contains(&pkce.code_challenge));
+}

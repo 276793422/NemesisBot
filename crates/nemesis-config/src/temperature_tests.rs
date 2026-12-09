@@ -38,6 +38,14 @@ fn temperature_typed_roundtrip_preserves_explicit_values() {
 
 #[test]
 fn temperature_resolve_valid_values() {
+    // BUG-20261206-088：resolve_temperature 读 env（023 接活的 env 臂），
+    // 无 env 断言必须持进程级锁 + 清场（并行 env 测试互踩实录见
+    // security_scan_tests::off_restrict_resolver_three_states）。
+    let _guard = GLOBAL_STATE_LOCK.lock().unwrap();
+    // SAFETY: env 写窗口由 GLOBAL_STATE_LOCK 串行化。
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_TEMPERATURE");
+    }
     for v in [0.0f64, 0.3, 1.0, 2.0] {
         let raw: serde_json::Value = serde_json::from_str(&format!(
             r#"{{"agents": {{"defaults": {{"temperature": {v}}}}}}}"#
@@ -49,6 +57,11 @@ fn temperature_resolve_valid_values() {
 
 #[test]
 fn temperature_resolve_defaults_on_missing_or_garbage() {
+    let _guard = GLOBAL_STATE_LOCK.lock().unwrap();
+    // SAFETY: env 写窗口由 GLOBAL_STATE_LOCK 串行化。
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_TEMPERATURE");
+    }
     // 缺顶层 / 缺 agents / 缺 defaults / 缺 temperature 键 → 缺省。
     let empty: serde_json::Value = serde_json::from_str("{}").expect("parses");
     assert_eq!(resolve_temperature(Some(&empty)), DEFAULT_TEMPERATURE);
@@ -65,6 +78,11 @@ fn temperature_resolve_defaults_on_missing_or_garbage() {
 
 #[test]
 fn temperature_resolve_out_of_range_falls_to_default() {
+    let _guard = GLOBAL_STATE_LOCK.lock().unwrap();
+    // SAFETY: env 写窗口由 GLOBAL_STATE_LOCK 串行化。
+    unsafe {
+        std::env::remove_var("NEMESISBOT_AGENTS_DEFAULTS_TEMPERATURE");
+    }
     // 越域（<0 或 >2，与 UI 表单 0-2 校验同界）→ 缺省 0.7，不透传坏值。
     for v in [-0.5f64, 2.5, 100.0] {
         let raw: serde_json::Value = serde_json::from_str(&format!(

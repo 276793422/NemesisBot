@@ -144,7 +144,11 @@ impl ModuleHandler for SelfupdateHandler {
                     mgr.store_check(c.clone());
                 }
                 if let Some(obj) = v.as_object_mut() {
-                    obj.insert("pending".to_string(), pending_value());
+                    // BUG-20261207-004:load_pending 内含韧性删除,守卫 offload。
+                    obj.insert(
+                        "pending".to_string(),
+                        nemesis_utils::blocking::run_off_worker(pending_value),
+                    );
                 }
                 Ok(Some(v))
             }
@@ -293,7 +297,8 @@ impl ModuleHandler for SelfupdateHandler {
                     "wired": wired,
                     "journal_phase": journal_phase,
                     "platform_supported": crate::selfupdate::apply_supported(),
-                    "pending": pending_value(),
+                    // BUG-20261207-004:load_pending 内含韧性删除,守卫 offload。
+                    "pending": nemesis_utils::blocking::run_off_worker(pending_value),
                     "download": download_v,
                     "cached_check": cached_v,
                     "last_apply_error": apply_err_v,

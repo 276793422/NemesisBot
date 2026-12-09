@@ -28,14 +28,14 @@ fn test_global_state_default() {
 #[test]
 fn test_null_text_returns_error() {
     let mut buf = [0.0f32; 64];
-    let result = plugin_embed(std::ptr::null(), buf.as_mut_ptr(), 64);
+    let result = unsafe { plugin_embed(std::ptr::null(), buf.as_mut_ptr(), 64) };
     assert_eq!(result, E_NULL_PTR);
 }
 
 #[test]
 fn test_null_out_returns_error() {
     let text = std::ffi::CString::new("hello").unwrap();
-    let result = plugin_embed(text.as_ptr(), std::ptr::null_mut(), 64);
+    let result = unsafe { plugin_embed(text.as_ptr(), std::ptr::null_mut(), 64) };
     assert_eq!(result, E_NULL_PTR);
 }
 
@@ -43,16 +43,22 @@ fn test_null_out_returns_error() {
 fn test_embed_before_init_returns_error() {
     let text = std::ffi::CString::new("hello").unwrap();
     let mut buf = [0.0f32; 64];
-    let result = plugin_embed(text.as_ptr(), buf.as_mut_ptr(), 64);
+    let result = unsafe { plugin_embed(text.as_ptr(), buf.as_mut_ptr(), 64) };
     assert_eq!(result, E_NOT_INIT);
 }
 
 #[test]
 fn test_init_null_model_dir_with_null_host() {
     // With no model files in current dir, init should fail
-    let result = plugin_init(std::ptr::null(), std::ptr::null());
-    // Either fails because model.onnx not found, or succeeds if in test-data
-    assert!(result != E_OK || result == E_OK, "should not crash");
+    let result = unsafe { plugin_init(std::ptr::null(), std::ptr::null()) };
+    // Either fails because model.onnx not found, or succeeds if in test-data.
+    // BUG-20261207-044：原 `result != E_OK || result == E_OK` 恒真（clippy
+    // overly_complex_bool_expr deny 编译失败）；钉死 plugin_init 对 null
+    // model_dir 的合法值集（null→当前目录：有模型=E_OK，无=E_INIT）。
+    assert!(
+        matches!(result, E_OK | E_INIT),
+        "init should return E_OK (model files present) or E_INIT (not found), got {result}"
+    );
     // Cleanup
     plugin_free();
 }
@@ -61,7 +67,7 @@ fn test_init_null_model_dir_with_null_host() {
 fn test_init_nonexistent_model_dir_no_host() {
     // model_dir doesn't exist → model.onnx not found → E_INIT
     let model_dir = std::ffi::CString::new("/nonexistent/path").unwrap();
-    let result = plugin_init(model_dir.as_ptr(), std::ptr::null());
+    let result = unsafe { plugin_init(model_dir.as_ptr(), std::ptr::null()) };
     assert_eq!(result, E_INIT, "nonexistent dir should return E_INIT");
     // Cleanup
     plugin_free();
@@ -79,7 +85,7 @@ fn test_init_after_free_returns_error() {
     if PERMANENTLY_FREED.load(Ordering::SeqCst) {
         // Already freed by a previous test — re-init should fail
         let model_dir = std::ffi::CString::new("/nonexistent").unwrap();
-        let result = plugin_init(model_dir.as_ptr(), std::ptr::null());
+        let result = unsafe { plugin_init(model_dir.as_ptr(), std::ptr::null()) };
         assert_eq!(result, E_INIT, "re-init after free should return E_INIT");
     }
     // If not permanently freed, just skip — this test is only meaningful
@@ -201,11 +207,11 @@ fn test_all_model_scenarios() {
 
     // ---- Init via plugin_init with model_dir pointing to test-data ----
     let model_dir_cstr = std::ffi::CString::new(model_dir.as_str()).unwrap();
-    let init_result = plugin_init(model_dir_cstr.as_ptr(), std::ptr::null());
+    let init_result = unsafe { plugin_init(model_dir_cstr.as_ptr(), std::ptr::null()) };
     assert_eq!(init_result, E_OK, "plugin_init should succeed");
 
     // ---- Scenario: Idempotent init (ref count) ----
-    let init2 = plugin_init(model_dir_cstr.as_ptr(), std::ptr::null());
+    let init2 = unsafe { plugin_init(model_dir_cstr.as_ptr(), std::ptr::null()) };
     assert_eq!(init2, E_OK, "second plugin_init should succeed (ref count)");
     assert!(INIT_COUNT.load(Ordering::SeqCst) >= 2);
     plugin_free();
@@ -215,7 +221,7 @@ fn test_all_model_scenarios() {
     {
         let text = std::ffi::CString::new("hello world").unwrap();
         let mut buf = vec![0.0f32; 384];
-        let result = plugin_embed(text.as_ptr(), buf.as_mut_ptr(), 384);
+        let result = unsafe { plugin_embed(text.as_ptr(), buf.as_mut_ptr(), 384) };
         assert_eq!(result, E_OK);
         let non_zero = buf.iter().filter(|&&v| v != 0.0).count();
         assert!(non_zero > 0, "Embedding should have non-zero values");
@@ -226,7 +232,7 @@ fn test_all_model_scenarios() {
     {
         let text = std::ffi::CString::new("test embedding").unwrap();
         let mut buf = vec![0.0f32; 384];
-        let result = plugin_embed(text.as_ptr(), buf.as_mut_ptr(), 384);
+        let result = unsafe { plugin_embed(text.as_ptr(), buf.as_mut_ptr(), 384) };
         assert_eq!(result, E_OK);
         assert_eq!(buf.len(), 384);
         println!("[model-test] correct dimension — PASS");
@@ -236,7 +242,7 @@ fn test_all_model_scenarios() {
     {
         let text = std::ffi::CString::new("verify normalization").unwrap();
         let mut buf = vec![0.0f32; 384];
-        let result = plugin_embed(text.as_ptr(), buf.as_mut_ptr(), 384);
+        let result = unsafe { plugin_embed(text.as_ptr(), buf.as_mut_ptr(), 384) };
         assert_eq!(result, E_OK);
         let l2_norm: f32 = buf.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!(
@@ -252,8 +258,8 @@ fn test_all_model_scenarios() {
         let text = std::ffi::CString::new("deterministic test").unwrap();
         let mut buf1 = vec![0.0f32; 384];
         let mut buf2 = vec![0.0f32; 384];
-        let r1 = plugin_embed(text.as_ptr(), buf1.as_mut_ptr(), 384);
-        let r2 = plugin_embed(text.as_ptr(), buf2.as_mut_ptr(), 384);
+        let r1 = unsafe { plugin_embed(text.as_ptr(), buf1.as_mut_ptr(), 384) };
+        let r2 = unsafe { plugin_embed(text.as_ptr(), buf2.as_mut_ptr(), 384) };
         assert_eq!(r1, E_OK);
         assert_eq!(r2, E_OK);
         for (i, (a, b)) in buf1.iter().zip(buf2.iter()).enumerate() {
@@ -275,7 +281,7 @@ fn test_all_model_scenarios() {
         for text_str in &texts {
             let text = std::ffi::CString::new(*text_str).unwrap();
             let mut buf = vec![0.0f32; 384];
-            let result = plugin_embed(text.as_ptr(), buf.as_mut_ptr(), 384);
+            let result = unsafe { plugin_embed(text.as_ptr(), buf.as_mut_ptr(), 384) };
             assert_eq!(result, E_OK);
             embeddings.push(buf);
         }
@@ -308,14 +314,14 @@ fn test_all_model_scenarios() {
     {
         let text = std::ffi::CString::new("should fail").unwrap();
         let mut buf = vec![0.0f32; 384];
-        let result = plugin_embed(text.as_ptr(), buf.as_mut_ptr(), 384);
+        let result = unsafe { plugin_embed(text.as_ptr(), buf.as_mut_ptr(), 384) };
         assert_eq!(result, E_NOT_INIT, "embed after free should fail");
         println!("[model-test] embed after free fails — PASS");
     }
 
     // ---- Scenario: re-init after free fails ----
     {
-        let result = plugin_init(model_dir_cstr.as_ptr(), std::ptr::null());
+        let result = unsafe { plugin_init(model_dir_cstr.as_ptr(), std::ptr::null()) };
         assert_eq!(result, E_INIT, "re-init after free should fail");
         println!("[model-test] re-init after free fails — PASS");
     }

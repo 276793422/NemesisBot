@@ -41,6 +41,16 @@ fn test_tool_to_operation_git_grep_classified() {
     assert_eq!(tool_to_operation("grep"), Some(OperationType::FileRead));
 }
 
+/// BUG-20261209-014 回归钉：forge 单工具（create/update 写工件 +
+/// build_mcp build/install/uninstall 起构建工具链）必须有具名档——
+/// 按最危险分支挂 ProcessExec。此前无静态表条目无 override → None：
+/// 管线靠 fail-closed 兜住（CRITICAL 同档）但 plan 模式 declared_write
+/// 臂按 None 放行，stale-cache 调用绕过 Plan 闸。
+#[test]
+fn test_tool_to_operation_forge_classified() {
+    assert_eq!(tool_to_operation("forge"), Some(OperationType::ProcessExec));
+}
+
 /// 集群专业职能框架：generate_image 分类为 NetworkRequest（MEDIUM）——
 /// 注入检测/凭据扫描/DLP/审计链全跑；审计 target = output 相对路径。
 #[test]
@@ -120,28 +130,27 @@ fn test_tool_to_operation_inventory_complete() {
         tool_to_operation("board_asset"),
         Some(OperationType::NetworkRequest)
     );
-    // goal/loop 排程/插件提案：工作区/配置写 → FileWrite。
+    // goal/loops/events 排程/插件提案：工作区/配置写 → FileWrite（loops 单
+    // 工具六 action 2026-12-09 收编、events 工具族批 B 同批补齐，混合
+    // action 取保守写面档）。
     assert_eq!(tool_to_operation("goal"), Some(OperationType::FileWrite));
-    assert_eq!(
-        tool_to_operation("loop_wakeup"),
-        Some(OperationType::FileWrite)
-    );
-    assert_eq!(
-        tool_to_operation("loop_finish"),
-        Some(OperationType::FileWrite)
-    );
+    assert_eq!(tool_to_operation("loops"), Some(OperationType::FileWrite));
+    assert_eq!(tool_to_operation("events"), Some(OperationType::FileWrite));
     assert_eq!(
         tool_to_operation("plugin_propose"),
         Some(OperationType::FileWrite)
     );
-    // mcp_call HTTP 臂（stdio 臂经 operation_override 投影 process_exec）。
+    // 旧三工具名退役后不得残留映射（未知名落 fail-closed CRITICAL——改名
+    // 漏改点兜底）。
+    assert_eq!(tool_to_operation("loop_wakeup"), None);
+    assert_eq!(tool_to_operation("loop_status"), None);
+    assert_eq!(tool_to_operation("loop_finish"), None);
     assert_eq!(
         tool_to_operation("mcp_call"),
         Some(OperationType::NetworkRequest)
     );
     // 纯读/静态查询/纯声明面 → Internal。
     for name in [
-        "loop_status",
         "plugin_search",
         "present_files",
         "present_plan",
