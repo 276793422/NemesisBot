@@ -207,11 +207,15 @@ function startEdit() {
 }
 
 async function saveContent() {
-  const cmd = activeTab.value === 'boot' ? 'boot.save' : 'heartbeat.save'
+  // BUG-20261209-029：目标身份在保存入口按值捕获——完成分支不得重读
+  // activeTab（保存在飞切 TAB 会把 BOOT 文本串写进 heartbeatContent，
+  // 再编辑保存即持久化进 HEARTBEAT.md）。
+  const tab = activeTab.value
+  const cmd = tab === 'boot' ? 'boot.save' : 'heartbeat.save'
   try {
     await request('tasks', cmd, { content: editContent.value })
     toast.success('已保存')
-    if (activeTab.value === 'boot') bootContent.value = editContent.value
+    if (tab === 'boot') bootContent.value = editContent.value
     else heartbeatContent.value = editContent.value
     editing.value = false
   } catch (e: any) {

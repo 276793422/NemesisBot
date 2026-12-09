@@ -174,6 +174,8 @@ const personas = ref<PersonaInfo[]>([])
 // File editing state
 const editingFile = ref('')
 const editContent = ref('')
+// BUG-20261209-029：editContent 复制自哪个人格目录（保存闸与激活目录比对）
+const editSourceDir = ref('')
 const fileContents = ref<Record<string, string>>({})
 
 // Local preview state
@@ -241,6 +243,9 @@ async function loadPersonas() {
 }
 
 function startEdit(file: string) {
+  // BUG-20261209-029：编辑来源按当前激活人格目录捕获——人格切换后旧
+  // 编辑会话的保存会被目录闸拒绝，不把旧人格内容写进新人格同名文件。
+  editSourceDir.value = currentPersona.value?.active_dir || ''
   editingFile.value = file
   editContent.value = fileContents.value[file] || ''
 }
@@ -248,25 +253,36 @@ function startEdit(file: string) {
 function cancelEdit() {
   editingFile.value = ''
   editContent.value = ''
+  editSourceDir.value = ''
 }
 
 async function saveFile() {
   if (!editingFile.value || !currentPersona.value) return
+  // BUG-20261209-029 保存闸：编辑内容不属于当前激活人格（切换后未重开
+  // 编辑）→ 拒绝；目标文件按值捕获，完成分支不重读 editingFile。
+  if (editSourceDir.value !== currentPersona.value.active_dir) {
+    toast.error('编辑内容不属于当前人格，已取消保存')
+    return
+  }
+  const file = editingFile.value
   try {
     await request('persona', 'file.save', {
       name: currentPersona.value.active_dir,
-      file: editingFile.value,
+      file,
       content: editContent.value,
     })
-    fileContents.value[editingFile.value] = editContent.value
+    fileContents.value[file] = editContent.value
     toast.success('保存成功')
-    editingFile.value = ''
+    if (editingFile.value === file) editingFile.value = ''
   } catch (e: any) {
     toast.error('保存失败: ' + (e.message || e))
   }
 }
 
 async function activatePersona(dir: string) {
+  // BUG-20261209-029：切人格即关闭编辑会话——否则旧人格的 editContent
+  // 会跨人格存活，保存时被写进新人格同名文件。
+  cancelEdit()
   try {
     await request('persona', 'activate', { name: dir })
     toast.success('人格已切换')

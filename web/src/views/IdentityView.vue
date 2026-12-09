@@ -13,6 +13,8 @@ const activeDoc = ref('')
 const docContent = ref('')
 const editing = ref(false)
 const editContent = ref('')
+// BUG-20261209-029：editContent 复制自哪份文档（保存闸与 activeDoc 比对）
+const editSource = ref('')
 const loading = ref(true)
 
 async function loadDocs() {
@@ -57,24 +59,32 @@ async function loadDoc(name: string) {
 }
 
 function startEdit() {
+  // BUG-20261209-029：编辑来源按当前内容真相源捕获——切换后、响应落地
+  // 前点「编辑」复制的是旧文档内容，仅靠 contentDoc 闸挡不住这个窗口。
+  editSource.value = contentDoc.value
   editContent.value = docContent.value
   editing.value = true
 }
 
 async function saveDoc() {
-  // 内容不属于当前文档（加载中 / 失败回退窗口）→ 拒绝保存，
-  // 从源头杜绝把 A 文档的内容写进 B 文档。
-  if (contentDoc.value !== activeDoc.value) {
+  // BUG-20261209-029 保存闸：内容不属于当前文档（加载中 / 切换后未重开
+  // 编辑）→ 拒绝保存，从源头杜绝把 A 文档的内容写进 B 文档。
+  if (contentDoc.value !== activeDoc.value || editSource.value !== activeDoc.value) {
     toast.error('文档内容尚未加载完成，已取消保存')
     return
   }
+  const name = activeDoc.value
   try {
-    await request('identity', 'save', { name: activeDoc.value, content: editContent.value })
+    await request('identity', 'save', { name, content: editContent.value })
     toast.success('已保存')
-    docContent.value = editContent.value
-    editing.value = false
+    // 完成分支按入口捕获的身份镜像，不重读 activeDoc——保存在飞切文档
+    // 会把旧内容盖进新文档展示层，再编辑保存即落盘。
+    if (activeDoc.value === name) {
+      docContent.value = editContent.value
+      editing.value = false
+    }
     // 新建文件后刷新 exists 标志。
-    const info = docs.value.find(d => d.name === activeDoc.value)
+    const info = docs.value.find(d => d.name === name)
     if (info && !info.exists) {
       await loadDocs()
     }

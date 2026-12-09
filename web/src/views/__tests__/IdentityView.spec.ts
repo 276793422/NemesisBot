@@ -129,11 +129,20 @@ describe('IdentityView 指令链（G5）', () => {
     expect(requestMock.mock.calls.filter(c => c[1] === 'save').length).toBe(0)
     expect(useToast().toasts.some(t => t.type === 'error')).toBe(true)
 
-    // ③ get 返回后窗口关闭 → 内容与文档一致，保存恢复放行
+    // ③ get 返回后窗口关闭，但编辑会话是在窗口内打开的（编辑来源仍是
+    // AGENT.md）→ 保存仍拒绝（BUG-20261209-029：陈旧编辑基座不得写进
+    // 新文档——textarea 基座是 A 的内容，保存即把 A 派生内容写进 B）。
     resolveGet!({ name: 'IDENTITY.md', content: '# IDENTITY.md 内容' })
     await flushPromises()
     expect(vm.contentDoc).toBe('IDENTITY.md')
     expect(vm.docContent).toBe('# IDENTITY.md 内容')
+    await w.findAll('button').find(b => b.text() === '保存')!.trigger('click')
+    await flushPromises()
+    expect(requestMock.mock.calls.filter(c => c[1] === 'save').length).toBe(0)
+
+    // ④ 取消并重开编辑（编辑来源按已落地的新内容捕获）→ 保存恢复放行
+    await w.findAll('button').find(b => b.text() === '取消')!.trigger('click')
+    await w.findAll('button').find(b => b.text() === '编辑')!.trigger('click')
     await w.findAll('button').find(b => b.text() === '保存')!.trigger('click')
     await flushPromises()
     expect(requestMock.mock.calls.filter(c => c[1] === 'save').length).toBe(1)
