@@ -464,6 +464,10 @@ impl PeerChatHandler {
                 // a ④：派发代际号（可选键，旧 A 端不带 → None）。
                 // 随任务存进 task_list，回调时原样回声给 A 端写回闸。
                 dispatch_generation: payload.get("dispatch_generation").and_then(|v| v.as_i64()),
+                // 无人值守自动放行旗标（可选键，旧 A 端不带 → None）。
+                // true = 无人值守看板任务，cluster_agent 执行窗按它给
+                // worker 会话挂会话级放行守卫。
+                board_unattended: payload.get("board_unattended").and_then(|v| v.as_bool()),
                 // 受理时刻——崩溃恢复重提按它排序（FIFO 跨重启延续）。
                 created_at: chrono::Local::now().to_rfc3339(),
             };

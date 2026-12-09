@@ -29,6 +29,9 @@ fn test_init_db_creates_file_and_tables() {
         "channel_member",
         "channel_message",
         "asset",
+        "challenge_gate",
+        "relay_round",
+        "challenge_nudge",
     ] {
         assert!(
             tables.iter().any(|t| t == expected),
@@ -536,6 +539,170 @@ fn test_migration_v17_to_v18_adds_required_capabilities() {
         )
         .unwrap();
     assert_eq!(set, r#"["chrome","docker"]"#);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// v32（批4-4 评论去 IPC 化）：v31 旧库迁移补 `challenge_gate` 表
+/// （挑战入口关闭记录——每单至多一条，issue_id 主键）；新表可写可读
+///（迁移 round-trip）。
+#[test]
+fn test_migration_v31_to_v32_adds_challenge_gate_table() {
+    let dir = unique_dir("migrate-v31-v32");
+    let path = dir.join("board.db");
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        // 最新库手工退回 v31 形态（拆掉 v32 新表 + 回写版本），模拟
+        // 真实存量库（v31 升级前没有 challenge_gate）。
+        let conn = init_db(&path).unwrap();
+        conn.execute_batch("DROP TABLE challenge_gate").unwrap();
+        conn.pragma_update(None, "user_version", 31).unwrap();
+    }
+    let conn = init_db(&path).unwrap();
+    let v: i32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, SCHEMA_VERSION, "迁移到 v32");
+    let table: String = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='challenge_gate'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("v32 补 challenge_gate 表");
+    assert_eq!(table, "challenge_gate");
+    // 新表可写可读（foreign_keys 恒开：先有单据行）。
+    conn.execute(
+        "INSERT INTO issue (number, title, creator_type, creator_id, position, created_at, updated_at)
+         VALUES ('NB-1', 'gate载体', 'admin', 'admin', 1, 1, 1)",
+        [],
+    )
+    .unwrap();
+    let issue_id: i64 = conn
+        .query_row("SELECT id FROM issue WHERE number='NB-1'", [], |r| r.get(0))
+        .unwrap();
+    conn.execute(
+        "INSERT INTO challenge_gate (issue_id, intent_hash, chains, closed_at)
+         VALUES (?1, 'h', 2, 123)",
+        [issue_id],
+    )
+    .unwrap();
+    let (chains, closed_at): (i64, i64) = conn
+        .query_row(
+            "SELECT chains, closed_at FROM challenge_gate WHERE issue_id = ?1",
+            [issue_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((chains, closed_at), (2, 123));
+    // 外键闸：单据不存在的 gate 行拒绝写入（gate 对不存在的单无意义）。
+    let fk = conn.execute(
+        "INSERT INTO challenge_gate (issue_id, intent_hash, chains, closed_at)
+         VALUES (99999, 'h', 2, 123)",
+        [],
+    );
+    assert!(fk.is_err(), "foreign_keys 恒开：无单据的 gate 行必拒");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// v33（批4 评论去 IPC 化）：v32 旧库迁移补 `relay_round`（接力轮次生命
+/// 周期）+ `challenge_nudge`（挑战诱导段）两表；新表可写可读（迁移
+/// round-trip），外键闸对无单据的行生效。
+#[test]
+fn test_migration_v32_to_v33_adds_relay_round_and_challenge_nudge_tables() {
+    let dir = unique_dir("migrate-v32-v33");
+    let path = dir.join("board.db");
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        // 最新库手工退回 v32 形态（拆掉 v33 新表 + 回写版本），模拟真实
+        // 存量库（v33 之前接力轮次/诱导段只活在评论文本里）。
+        let conn = init_db(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE challenge_nudge;
+             DROP TABLE relay_round;
+             DROP INDEX IF EXISTS idx_relay_round_issue;",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 32).unwrap();
+    }
+    let conn = init_db(&path).unwrap();
+    let v: i32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, SCHEMA_VERSION, "迁移到 v33");
+    for table in ["relay_round", "challenge_nudge"] {
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("v33 补 {table} 表：{e}"));
+        assert_eq!(name, table);
+    }
+    let index: String = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_relay_round_issue'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("v33 补 relay_round (issue_id, id) 索引");
+    assert_eq!(index, "idx_relay_round_issue");
+    // 新表可写可读（foreign_keys 恒开：先有单据行 + 评论行）。
+    conn.execute(
+        "INSERT INTO issue (number, title, creator_type, creator_id, position, created_at, updated_at)
+         VALUES ('NB-1', '接力载体', 'admin', 'admin', 1, 1, 1)",
+        [],
+    )
+    .unwrap();
+    let issue_id: i64 = conn
+        .query_row("SELECT id FROM issue WHERE number='NB-1'", [], |r| r.get(0))
+        .unwrap();
+    conn.execute(
+        "INSERT INTO comment (issue_id, author_type, author_id, content, ctype, created_at)
+         VALUES (?1, 'system', 'board-review', '接力派发通知', 'system', 7)",
+        [issue_id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO relay_round
+             (issue_id, form, upstream, target, self_round, state, anchor_comment_id, created_at, closed_at)
+         VALUES (?1, 'handoff', 'node-a', 'node-b', 0, 'open', 1, 7, NULL)",
+        [issue_id],
+    )
+    .unwrap();
+    let (form, state, closed_at): (String, String, Option<i64>) = conn
+        .query_row(
+            "SELECT form, state, closed_at FROM relay_round WHERE issue_id = ?1",
+            [issue_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (form.as_str(), state.as_str(), closed_at),
+        ("handoff", "open", None)
+    );
+    conn.execute(
+        "INSERT INTO challenge_nudge (issue_id, content, created_at) VALUES (?1, '诱导段', 8)",
+        [issue_id],
+    )
+    .unwrap();
+    let content: String = conn
+        .query_row(
+            "SELECT content FROM challenge_nudge WHERE issue_id = ?1",
+            [issue_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(content, "诱导段");
+    // 外键闸：单据不存在的行拒绝写入。
+    for sql in [
+        "INSERT INTO relay_round
+             (issue_id, form, upstream, target, self_round, state, anchor_comment_id, created_at)
+         VALUES (99999, 'handoff', 'a', 'b', 0, 'open', 1, 1)",
+        "INSERT INTO challenge_nudge (issue_id, content, created_at) VALUES (99999, 'x', 1)",
+    ] {
+        assert!(conn.execute(sql, []).is_err(), "foreign_keys 恒开：{sql}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

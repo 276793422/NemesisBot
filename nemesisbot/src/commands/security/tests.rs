@@ -1269,6 +1269,25 @@ async fn test_s11b_run_status_with_configs() {
     run(SecurityAction::Status, false).await.unwrap();
 }
 
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[tokio::test]
+async fn test_s11b_run_status_off_level_materialized_enabled() {
+    // BUG-20261210-007：off 档 + typed 落盘物化 enabled:true——总闸显示走
+    // resolver 生效值（恒关例外压过物化键），不因裸读误报 enabled。
+    // 判别臂（快照 false/true 三臂）在 nemesis-web overview_tests 回归锁。
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = s11b_temp_home_env();
+    let cfg_path = crate::common::config_path(&th.home);
+    std::fs::write(
+        &cfg_path,
+        r#"{"security": {"level": "off", "enabled": true}}"#,
+    )
+    .unwrap();
+    run(SecurityAction::Status, false).await.unwrap();
+}
+
 // --------------------------- Enable / Disable -----------------------------
 
 #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)

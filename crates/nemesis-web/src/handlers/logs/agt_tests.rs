@@ -164,6 +164,7 @@ fn agt_projection_record(round: usize, session_key: &str) -> RequestProjectionRe
         voice_append: None,
         summary_as_of: None,
         vision_projected: false,
+        vision_source: None,
         system_prompt_sha256: None,
         tools_sha256: None,
     }

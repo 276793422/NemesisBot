@@ -162,7 +162,7 @@ async fn message_tool_set_context_and_stored_fallback() {
         .execute(r#"{"content":"hello covw6"}"#, &empty_ctx())
         .await
         .unwrap();
-    assert_eq!(out, "hello covw6");
+    assert_eq!(out, format!("{}hello covw6", MID_REPLY_RESULT_PREFIX));
 }
 
 // ---------------------------------------------------------------------------

@@ -162,8 +162,15 @@ pub fn write_side_handoff(
         attempted,
     };
     let chain = nemesis_board::handoff::verdict_chain_from(store, issue.id);
-    if let Err(e) = nemesis_board::handoff::write_handoff(ws, &issue.number, issue.id, &spec, chain)
-    {
+    let intent_hash = nemesis_board::intent_fingerprint_in_store(store, issue, None);
+    if let Err(e) = nemesis_board::handoff::write_handoff_with_intent(
+        ws,
+        &issue.number,
+        issue.id,
+        &spec,
+        chain,
+        Some(&intent_hash),
+    ) {
         tracing::warn!("[Board] {} 停车档案写失败（评论照发）：{e}", issue.number);
     }
 }
@@ -173,10 +180,19 @@ pub fn write_side_handoff(
 /// needs_user 徽标随之熄灭）。best-effort：失败只 WARN 不阻塞动作——档案
 /// 残留只影响徽标时效，status 闸（done/cancelled/backlog 不亮牌）兜底正确性。
 pub fn archive_handoff_best_effort(issue_number: &str) {
-    if let Some(ws) = handoff_workspace_root()
-        && let Err(e) = nemesis_board::handoff::archive_handoff(ws, issue_number)
-    {
-        tracing::warn!("[Board] {} 停车档案归档失败（动作照常）：{e}", issue_number);
+    if let Some(ws) = handoff_workspace_root() {
+        archive_handoff_best_effort_in(ws, issue_number);
+    }
+}
+
+/// [`archive_handoff_best_effort`] 的可测内核（HANDOFF_WORKSPACE 是进程
+/// 级 OnceLock——判定/动作逻辑走纯函数、全局接线由 gateway 装配保证，
+/// 同 [`scan_live_handoffs_in`] 先例）。消费方：薄壳 + 「plan 确认发车
+/// 清档」回归锁（缺陷⑦：拆解确认 = 恢复动作，needs_user 徽标必须熄灭
+/// ——清档接线断掉时本锁红）。
+pub fn archive_handoff_best_effort_in(workspace: &std::path::Path, issue_number: &str) {
+    if let Err(e) = nemesis_board::handoff::archive_handoff(workspace, issue_number) {
+        tracing::warn!("[Board] {issue_number} 停车档案归档失败（动作照常）：{e}");
     }
 }
 

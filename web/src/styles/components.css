@@ -415,6 +415,15 @@
   box-shadow: inset 0 0 0 1px var(--border);
 }
 
+/* ⛔ 等人（waiting_gap 中信号）：黄字 in_review 但子树含终局缺口
+   （cancelled 在场、非全 done）——与普通「评审中」黄字区分（缺口
+   挂起形态；warning 系描边，不抢 ✋ 待你决策的实底脉冲最高权重）。 */
+.badge-waiting {
+  background: var(--warning-bg);
+  color: var(--warning);
+  box-shadow: inset 0 0 0 1px var(--warning);
+}
+
 /* ===== Toast Notifications ===== */
 .toast-container {
   position: fixed;

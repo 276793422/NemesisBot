@@ -430,6 +430,12 @@ pub(super) fn build_shared_tool_config(
             // agent 工具写删族不得触碰）。
             protect_log_tree: true,
         })),
+        // F2 睡眠累计预算（等待事件化计划 2026-12-02）：本装配器覆盖的
+        // 形态（主 loop / 对话组 / 集群 worker / run/acp headless）默认
+        // 无界（用户交互场景 sleep 合法）——预算闸只由 worker 专属装配臂
+        // 覆盖（集群 worker 臂在 cluster.rs 依 board.worker 配置改写本
+        // 字段；项目 loop 臂在 spec.rs 同款）。
+        sleep_budget: None,
         // 知识库重定向句柄（read/write/edit/multiedit 四文件工具接线；
         // None = 功能不存在，行为与引入前一致）。实体相关：调用方决定
         // （main/selfbuilt 传 Some，集群 worker/项目 loop 传 None）。

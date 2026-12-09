@@ -99,6 +99,13 @@ pub(crate) enum BoardIssueCommand {
     Plan {
         issue_ref: String,
     },
+    Status {
+        issue_ref: String,
+        status: String,
+    },
+    RetriggerReview {
+        issue_ref: String,
+    },
 }
 
 /// args JSON → 结构化子命令（缺字段 / 空 title / 非法 priority 一律诚实报错
@@ -156,8 +163,50 @@ pub(crate) fn parse_board_issue_args(args: &str) -> Result<BoardIssueCommand, St
             }
             Ok(BoardIssueCommand::Plan { issue_ref })
         }
+        "status" => {
+            let issue_ref = v
+                .get("issue")
+                .and_then(|x| x.as_str())
+                .or_else(|| v.get("issue_id").and_then(|x| x.as_str()))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if issue_ref.is_empty() {
+                return Err("status requires \"issue\" (numeric id or NB-<n>)".to_string());
+            }
+            // 只放行终态转移（done/cancelled）：联动面（父单同步/补派波/
+            // 级联阻塞/封存）只在这两个落定点触发；非终态推列是人工编排
+            // 语义，走 Dashboard 拖拽，agent 无需。
+            let status = v
+                .get("status")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if !matches!(status.as_str(), "done" | "cancelled") {
+                return Err(format!(
+                    "status requires \"done\" or \"cancelled\" (got {status:?})"
+                ));
+            }
+            Ok(BoardIssueCommand::Status { issue_ref, status })
+        }
+        "retrigger_review" => {
+            let issue_ref = v
+                .get("issue")
+                .and_then(|x| x.as_str())
+                .or_else(|| v.get("issue_id").and_then(|x| x.as_str()))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if issue_ref.is_empty() {
+                return Err(
+                    "retrigger_review requires \"issue\" (numeric id or NB-<n>)".to_string()
+                );
+            }
+            Ok(BoardIssueCommand::RetriggerReview { issue_ref })
+        }
         other => Err(format!(
-            "unknown subcommand {other:?} (expected \"create\" or \"plan\")"
+            "unknown subcommand {other:?} (expected \"create\", \"plan\", \"status\" or \"retrigger_review\")"
         )),
     }
 }
@@ -188,12 +237,19 @@ impl BoardIssueTool {
 #[async_trait::async_trait]
 impl nemesis_agent::r#loop::Tool for BoardIssueTool {
     fn description(&self) -> String {
-        "Create a board issue or run AI planning on an existing one. \
-         Use `create` when the user asks to file a task/issue on the board \
-         (\"帮我在看板建个单…\"); use `plan` to decompose a parent issue into \
-         sub-issues with the planner and (if board.plan.auto_confirm is on) \
-         auto-dispatch them. Returns the created issue number, or the plan \
-         result (plan_id / sub-issue count / dispatch status)."
+        "Create a board issue, run AI planning on an existing one, settle an issue to a \
+         terminal state, or re-trigger the system review pipeline. Use `create` when the \
+         user asks to file a task/issue on the board (\"帮我在看板建个单…\"); use `plan` \
+         to decompose a parent issue into sub-issues with the planner and (if \
+         board.plan.auto_confirm is on) auto-dispatch them; use `status` to settle an \
+         issue as done/cancelled after adjudication (triggers the full settlement \
+         cascade: parent sync, re-dispatch wave, cascade cancel, archive); use \
+         `retrigger_review` to run the system review pipeline on a stuck in_review \
+         issue (async verdict posted as system comments, with retry budget and \
+         park-with-handoff guarantees) — 复评/验收重触发一律走此动作，不要用 \
+         board_wait 等评审应答（0 派发单没有应答者，等待必然超时）. Returns the \
+         created issue number, the plan result (plan_id / sub-issue count / dispatch \
+         status), the settled issue, or a retrigger confirmation."
             .to_string()
     }
 
@@ -209,15 +265,16 @@ impl nemesis_agent::r#loop::Tool for BoardIssueTool {
             "properties": {
                 "subcommand": {
                     "type": "string",
-                    "enum": ["create", "plan"],
-                    "description": "\"create\" = file a new issue; \"plan\" = decompose an existing issue with the planner."
+                    "enum": ["create", "plan", "status", "retrigger_review"],
+                    "description": "\"create\" = file a new issue; \"plan\" = decompose an existing issue with the planner; \"status\" = settle an existing issue to a terminal state; \"retrigger_review\" = run the system review pipeline on a stuck in_review issue (async verdict, no waiting for responders)."
                 },
                 "title": { "type": "string", "description": "create: issue title (concise imperative). Required for create." },
                 "description": { "type": "string", "description": "create: background / context for the task." },
                 "acceptance_criteria": { "type": "string", "description": "create: optional acceptance criteria (one per line)." },
                 "priority": { "type": "integer", "enum": [0, 1, 2, 3], "description": "create: 0=low 1=medium (default) 2=high 3=urgent." },
-                "project_id": { "type": "integer", "description": "create: optional project to attach the issue to." },
-                "issue": { "type": "string", "description": "plan: parent issue reference, numeric id or NB-<n> number. Required for plan." }
+                "project_id": { "type": "integer", "description": "create: optional project to attach the issue to. REQUIRED-IN-PRACTICE for execution issues (acceptance criteria with exec: anchors) — dispatch is rejected without it because anchor verification runs at the project root." },
+                "issue": { "type": "string", "description": "plan/status/retrigger_review: issue reference, numeric id or NB-<n> number. Required for plan, status and retrigger_review." },
+                "status": { "type": "string", "enum": ["done", "cancelled"], "description": "status: target terminal state. Required for status." }
             },
             "required": ["subcommand"]
         })
@@ -250,9 +307,25 @@ impl nemesis_agent::r#loop::Tool for BoardIssueTool {
                     issue.number,
                     issue.id
                 );
+                // 无项目归属注记（NB-52 三连链修复①）：执行型单据（带 exec
+                // 类锚点）的锚点执行根 = 项目目录，未挂项目回落主 workspace
+                // 根——worker 在项目目录跑通的验证命令评审端必然错根失败
+                // （could not find Cargo.toml 假 FAIL 烧熔断实证）。建单不
+                // 强制（手工单/讨论单合法无项目），但建单结果必须让 agent
+                // 当轮看到后果与补救路径（issue.update project_id）。
+                let project_note = if issue.project_id.is_none() {
+                    "\n⚠ 无项目归属：执行型单据（验收标准含 exec: 锚点）派发会被拒绝——锚点执行根=项目目录，未挂项目会与 worker 实际工作目录错位。补挂路径：Dashboard 单据编辑器 / WSAPI issue.update（project_id 字段）；若目标项目已明确，建议直接重建并带 project_id。"
+                } else {
+                    ""
+                };
                 Ok(format!(
-                    "已建单 {}：{}\n状态 {} · 优先级 {} · 项目 {:?}\n可继续用 board_issue plan 对它做 AI 拆解。",
-                    issue.number, issue.title, issue.status, issue.priority, issue.project_id,
+                    "已建单 {}：{}\n状态 {} · 优先级 {} · 项目 {:?}{}\n可继续用 board_issue plan 对它做 AI 拆解。",
+                    issue.number,
+                    issue.title,
+                    issue.status,
+                    issue.priority,
+                    issue.project_id,
+                    project_note,
                 ))
             }
             BoardIssueCommand::Plan { issue_ref } => {
@@ -271,10 +344,97 @@ impl nemesis_agent::r#loop::Tool for BoardIssueTool {
                     &plan_id,
                     self.home_ref(),
                     self.hub.as_deref(),
-                    1, // attempt：agent 工具入口无后台超时监视，恒首发
+                    1,    // attempt：agent 工具入口无后台超时监视，恒首发
+                    None, // respawn：同步入口无自动重试（park_ctx 有注明）
+                    None, // estop：同步入口退避不可中断（本就无退避重试）
                 )
                 .await?;
                 Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()))
+            }
+            BoardIssueCommand::Status { issue_ref, status } => {
+                let issue = self.resolve_issue(&issue_ref)?;
+                let to = match status.as_str() {
+                    "done" => nemesis_board::models::IssueStatus::Done,
+                    _ => nemesis_board::models::IssueStatus::Cancelled,
+                };
+                // 挑战挂起闸（WSAPI issue.status 同款）：源单挑战处理中禁止
+                // 翻状态（防修订期间并发状态漂移）。
+                if nemesis_web::handlers::board::is_challenge_suspended(&self.store, &issue) {
+                    let num =
+                        nemesis_web::handlers::board::active_amendment_child(&self.store, issue.id)
+                            .map(|a| a.number)
+                            .unwrap_or_default();
+                    return Err(
+                        nemesis_web::handlers::board::challenge_suspended_status_error(&num),
+                    );
+                }
+                let issue = self.store.transition_issue(issue.id, to, &self.actor())?;
+                // 已裁决（通过/取消）= 恢复动作之一：归档停车档案（清「在
+                // 等人」徽标；best-effort）。
+                nemesis_web::handlers::board::archive_handoff_best_effort(&issue.number);
+                // NB-55 修复②：agent 收场回到联动正路——此前 board_issue 只有
+                // create/plan，agent 转移单据唯一路径是落 CLI，CLI 直写 store
+                // 绕过 on_issue_settled（cascade.rs 已知边界）→ 父单联动丢失
+                // 静默卡死。此处走 WSAPI issue.status 同款全家桶（父单同步 +
+                // 补派波 + 级联阻塞 + 项目收口触发）。
+                let cascaded = nemesis_web::handlers::board::on_issue_settled(
+                    &self.store,
+                    self.cluster.as_ref(),
+                    issue.id,
+                    &self.actor(),
+                );
+                tracing::info!(
+                    "[BoardIssueTool] settled issue {} -> {} via agent tool (cascade-blocked: {})",
+                    issue.number,
+                    issue.status,
+                    cascaded.join(", ")
+                );
+                let cascade_note = if cascaded.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n级联阻塞：{}", cascaded.join("、"))
+                };
+                Ok(format!(
+                    "已收场 {}：{}\n状态 {} · 项目 {:?}{}\n父单/项目联动已触发（子树全落定时父单进评审）。",
+                    issue.number, issue.title, issue.status, issue.project_id, cascade_note,
+                ))
+            }
+            BoardIssueCommand::RetriggerReview { issue_ref } => {
+                // 权威闸（与 REVIEW_RETRIGGER_HOOK 闭包内同源判定）：非权威
+                // 节点（fleet worker）不跑评审——工具侧先行诚实报错，而非
+                // 钩子内静默 no-op 让 agent 误以为已触发。standalone（无
+                // 集群引用）= 本机即权威。
+                if let Some(c) = &self.cluster
+                    && !crate::commands::gateway::post_agent::board_orchestration_authority(
+                        true,
+                        c.role().as_str(),
+                    )
+                {
+                    return Err(
+                        "本节点非 board 编排权威（worker 本地看板仅 dashboard 视图），复评触发应在 master/权威节点执行"
+                            .to_string(),
+                    );
+                }
+                let issue = self.resolve_issue(&issue_ref)?;
+                let escalated = nemesis_web::handlers::board::retrigger_issue_review(
+                    &self.store,
+                    issue.clone(),
+                    self.actor(),
+                )
+                .map_err(|e| format!("复评触发失败：{e}"))?;
+                tracing::info!(
+                    "[BoardIssueTool] retrigger_review issue {} via agent tool (escalated_reopen={escalated})",
+                    issue.number
+                );
+                Ok(format!(
+                    "已触发 {} 的系统评审管线（异步，{}）。评审结论/缺口将以系统评论落到单据——管线自带失败重试预算与停车保证（评审自身失败自动停车转人工），**无需等待、也不要用 board_wait 等评审应答**：0 派发单在 standalone 下没有应答者，广播等待必然超时。若单据带未闭合的人工裁决缺口（如子单 cancelled），复评会诚实注明缺口而非强出结论。",
+                    issue.number,
+                    if escalated {
+                        "escalated 打回重开，返工预算已重置"
+                    } else {
+                        "复评入口"
+                    },
+                ))
             }
         }
     }

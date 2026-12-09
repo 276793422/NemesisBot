@@ -5,11 +5,13 @@ import { useToast } from '../../composables/useToast'
 import { useBoardChanged } from '../../composables/useBoardChanged'
 import { PRIORITY_LABEL, PRIORITY_BADGE, STATUS_BADGE, statusLabel } from './boardMeta'
 
-// 「需要人的事」（B35 注意力经济）：聚合面只显示需要人的信号，四组泳道。
+// 「需要人的事」（B35 注意力经济）：聚合面只显示需要人的信号，五组泳道。
 // 数据源 = board.needs_human.list（一次返回，避免四处信号四连发拉全量）：
 // - escalated 待裁决：停车档案在场（✋）或 🤷 评审转人工
 // - fused 冻结：🛑 重派熔断停车
 // - plan_failed 拆解失败：planner 链耗尽，可手动重拆
+// - challenge_pending 挑战处理中：源单挂起 + 活跃修订单在场（挑战回路
+//   批 3）——回路自锁无需人工（评审通过自动恢复派发），注意力面可见
 // - shadow 影子待 promote：影子规则已触发过（B34），确认行为后转全真
 // 终态（done/cancelled）单后端已排除；空态 = 无需人工介入。
 
@@ -44,6 +46,7 @@ interface NeedsHuman {
     escalated: IssueRow[]
     fused: IssueRow[]
     plan_failed: IssueRow[]
+    challenge_pending: IssueRow[]
     shadow: ShadowRule[]
   }
   total: number
@@ -82,6 +85,7 @@ const GROUP_META: Record<string, { label: string; icon: string; hint: string }> 
   escalated: { label: '待裁决', icon: '✋', hint: '停车档案在场或验收转人工，需要人下结论' },
   fused: { label: '冻结', icon: '🛑', hint: '重派熔断停车，转人工处置' },
   plan_failed: { label: '拆解失败', icon: '🧩', hint: 'planner 链耗尽，可手动重拆或人工建子单' },
+  challenge_pending: { label: '挑战处理中', icon: '⚔', hint: '挑战回路自锁：活跃修订单正在修订单据，评审通过后自动恢复派发（无需人工）' },
   shadow: { label: '影子待转正', icon: '🎭', hint: '影子模式规则已触发过，确认行为符合预期后转全真' },
 }
 
@@ -102,7 +106,7 @@ useBoardChanged(() => load(true))
       data-test="needs-human-empty"
     >
       <h3>无需人工介入</h3>
-      <p>所有在跑任务都按计划流转；需要人的信号（待裁决/冻结/拆解失败/影子待转正）会出现在这里</p>
+      <p>所有在跑任务都按计划流转；需要人的信号（待裁决/冻结/拆解失败/挑战挂起/影子待转正）会出现在这里</p>
     </div>
 
     <div v-else class="lanes" data-test="needs-human-lanes">
@@ -145,7 +149,7 @@ useBoardChanged(() => load(true))
         </template>
         <template v-else>
           <div
-            v-for="row in data.groups[key as 'escalated' | 'fused' | 'plan_failed']"
+            v-for="row in data.groups[key as 'escalated' | 'fused' | 'plan_failed' | 'challenge_pending']"
             :key="key + '-' + row.id"
             class="lane-item"
           >

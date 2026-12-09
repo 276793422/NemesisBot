@@ -85,6 +85,11 @@ nemesis-connectors = { workspace = true, optional = true }
 nemesis-state = { workspace = true }
 nemesis-data = { workspace = true }
 nemesis-path = { workspace = true }
+# （vision 闸 lane 感知）通道载图判定与 provider 选路**同源**：
+# lane_carries_images 消费 resolve_provider_selection（协议→lane 单点裁决），
+# 生产代码从 dev-deps 升正依赖（此前 agent 只经 types 的 LlmProvider trait
+# 解耦 providers 实现——编译依赖不破坏该解耦，trait 注入照旧）。
+nemesis-providers = { workspace = true }
 # T9（多模态 goal 2026-09-03）：URL 图片拉取走共享连接池（超时/UA/连接复用）。
 parking_lot = { workspace = true }
 # I1（devtool-upgrade 阶段 3）：workspace fs watcher（跨平台递归 watch）。
@@ -140,7 +145,6 @@ libc = "0.2"
 nemesis-goals = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 mockall = { workspace = true }
-nemesis-providers = { workspace = true }
 # usage-store 行为测试经 dev-dependencies 带回真 SQLite 账本（resolver 2：
 # dev-dep features 不泄漏到正常构建——正常构建按需编译空账本 stub）。
 nemesis-data = { workspace = true, features = ["usage-store"] }

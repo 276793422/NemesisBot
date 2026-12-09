@@ -263,15 +263,33 @@
   },
   "board": {
     "auto_review": true,
+    "attendance": {
+      "mode": "unattended",
+      "spec_timeout_secs": 43200,
+      "prototype_timeout_secs": 14400,
+      "veto_max_rounds": 2,
+      "blocking_cap_secs": 259200,
+      "unattended_auto_approve": true
+    },
+    "challenge": {
+      "enabled": true,
+      "max_amendment_rounds": 2,
+      "max_chains_per_project": 5,
+      "max_chains_per_issue": 2,
+      "replan_min_scope": 2
+    },
     "auto_accept": false,
     "auto_close_parent": false,
+    "expert_auto": true,
     "max_redispatch": 2,
     "review": {
       "max_turns": 0,
       "selfcheck": false,
       "auto_close_project": false,
       "checkers": 1,
-      "tier": "thorough"
+      "tier": "thorough",
+      "exec_anchors_enabled": true,
+      "exec_anchor_timeout_secs": 120
     },
     "budget": {
       "max_subissues_per_parent": 20,
@@ -279,6 +297,9 @@
       "wall_clock_budget_secs": 0,
       "max_tokens_per_parent": 0
     },
-    "relay": { "enabled": false, "self_relay_max": 2 }
+    "relay": { "enabled": false, "self_relay_max": 2 },
+    "plan": {
+      "allow_out_of_env_criteria": false
+    }
   }
 }

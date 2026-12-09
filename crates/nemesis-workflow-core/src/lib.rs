@@ -32,11 +32,13 @@
 pub mod backend;
 pub mod cascade;
 pub mod dispatch;
+pub mod expert_match;
 pub mod funnel;
 pub mod gates;
 pub mod identity;
 pub mod lifecycle;
 pub mod plan_chain;
+pub mod seal;
 pub mod selector;
 pub mod state_machine;
 pub mod touchpoints;

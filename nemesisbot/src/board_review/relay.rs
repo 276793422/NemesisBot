@@ -1,23 +1,28 @@
 // ---------------------------------------------------------------------------
 // 看板接力确认机制（relay-confirm）：同因 UNSURE 达闸后的换人验证闭环。
-// 本文件是纯函数层（接力包组装 / 三值处置标记解析 / 自继续计数 / 分支决
+// 本文件是纯函数层（接力包组装 / 三值处置标记解析 / 轮次表判读 / 分支决
 // 策）；接线在 mod.rs UNSURE 闸臂（触发派发）与消耗侧（reject 退回 /
-// relay_confirmed 闭合）。设计真相源：docs/PLAN/2026-12-01_看板接力确认机制.md
-// （拍板 D3-D11）。
+// 接力确认闭合）。设计真相源：
+// 2026-12-01_看板评审UNSURE根修与接力确认机制交付报告（拍板 D3-D11）。
+//
+// 接力生命周期账本 = board.db `relay_round` 表（统一异常处置工作流批 4：
+// 此前是三条系统评论的 marker 行——闭合判定 / reject 消耗 / 自继续计数全
+// 靠扫评论文本，通知文案成了机器契约；现读结构化行，评论只留人读镜像）。
+// 旧 marker 行的解析知识只活在 `nemesis_board::relay_round`（启动期一次性
+// 迁移）；本文件不持有任何 relay marker 字面量（纪律测试钉住）。
 // ---------------------------------------------------------------------------
 
 use super::*;
 
-/// 接力派发系统评论 marker 行（审计锚点；计数/闭合/上游回查都锚它）。
-pub(crate) const RELAY_DISPATCH_MARKER: &str = "relay: dispatch";
-/// 换人接力形态词（marker 行内）。
-pub(crate) const RELAY_FORM_HANDOFF: &str = "handoff";
-/// 自继续形态词（marker 行内）。
-pub(crate) const RELAY_FORM_SELF: &str = "self-relay";
-/// 接力确认闭合 marker（AutoAccept 臂落；去重锚点）。
-pub(crate) const RELAY_CONFIRMED_MARKER: &str = "relay: confirmed";
 /// worker 侧三值处置标记（接力包契约下发；最终回复单独一行）。
 pub(crate) const RELAY_DISPOSAL_MARKER: &str = "RELAY_DISPOSAL:";
+
+/// 决策审计词（activity_log `auto_decide` 行 details 顶层 `decision`）：
+/// UNSURE 达闸接力派发 / reject 退回原 worker。bot 本地决策词（挑战族八词
+/// 真相源在 `nemesis_board::decision`）——字面量只许落在这里，其余引用走
+/// 常量（纪律测试钉住）。
+pub(crate) const DECISION_RELAY_DISPATCH: &str = "relay_dispatch";
+pub(crate) const DECISION_RELAY_REJECT_REDISPATCH: &str = "relay_reject_redispatch";
 
 /// 交接包内上游交付汇报截断上限（chars；交付评论同量级预算）。
 pub(crate) const RELAY_PACKAGE_DELIVERY_CAP: usize = 8 * 1024;
@@ -101,119 +106,116 @@ pub(crate) fn relay_branch(
     }
 }
 
-/// 从评论线程（时间升序）尾部向前数**连续**自继续接力轮数。
-/// 打断条件（向前扫遇到即停）：换人接力 marker / relay_confirmed marker /
-/// `admin` 作者评论（人工介入=新信息=计数作废）。worker 交付 / 评审意见
-/// 等 agent/system 评论不打断（它们是两轮接力之间的正常流程噪声）。
-pub(crate) fn count_consecutive_self_relay(comments: &[nemesis_board::Comment]) -> usize {
-    let mut n = 0usize;
-    for c in comments.iter().rev() {
-        if c.author.kind == "admin" {
-            break;
-        }
-        if c.content.contains(RELAY_CONFIRMED_MARKER) {
-            break;
-        }
-        if c.content.contains(RELAY_DISPATCH_MARKER) {
-            if c.content.contains(RELAY_FORM_SELF) {
-                n += 1;
-                continue;
-            }
-            break; // 换人接力 marker 打断（换人后自继续计数重新起算）
-        }
-    }
-    n
+/// reject 消耗侧判定产物：待退回的接力轮 + 退回三要素（D8B/D9A）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RelayReject {
+    /// 被退回的接力轮（退回派发成功即置 rejected——生命周期闭合，同一
+    /// reject 不可重扫，防 A↔B 乒乓）。
+    pub round_id: i64,
+    /// 上游 worker（退回目标；取自轮行）。
+    pub upstream: String,
+    /// 移交差距清单（空串 = 接力 worker 未附，调用方诚实降级为无清单退回）。
+    pub gap_list: String,
+    /// 作出 reject 处置的接力 worker id。
+    pub relay_worker: String,
 }
 
-/// 最近一次接力派发的上游 worker（reject 退回目标；D9A）。从评论线程
-/// （时间升序）向前扫最新一条 relay dispatch marker，提取「上游 <x>」段；
-/// 无接力 marker / 段缺失 = None（调用方诚实降级）。
-pub(crate) fn last_relay_upstream(comments: &[nemesis_board::Comment]) -> Option<String> {
-    let line = comments
-        .iter()
-        .rev()
-        .find(|c| c.content.contains(RELAY_DISPATCH_MARKER))
-        .map(|c| c.content.as_str())?;
-    let line = line
-        .lines()
-        .find(|l| l.contains(RELAY_DISPATCH_MARKER))
-        .map(str::trim)?;
-    let rest = line.split("上游 ").nth(1)?;
-    let upstream = rest.trim_end_matches('）').trim();
-    (!upstream.is_empty()).then(|| upstream.to_string())
-}
-
-/// reject 退回系统评论 marker（reject 消耗侧落；接力生命周期锚点之一—
-/// 落下后旧接力轮的 reject 处置标记不再被重扫，防同一 reject 重复退回
-/// / A↔B 乒乓）。
-pub(crate) const RELAY_REJECT_MARKER: &str = "relay: reject";
-
-/// 接力生命周期锚点谓词（dispatch / reject / confirmed 三 marker 任一），
-/// 作为 reject 消耗侧与闭合判定的单一真相源（BUG-20261203-012）。
-pub(crate) fn is_relay_anchor(c: &nemesis_board::Comment) -> bool {
-    c.content.contains(RELAY_DISPATCH_MARKER)
-        || c.content.contains(RELAY_REJECT_MARKER)
-        || c.content.contains(RELAY_CONFIRMED_MARKER)
-}
-
-/// reject 消耗侧判定（纯读，单测钉死；D8B/D9A）：最近一条接力生命周期
-/// 锚点（[`is_relay_anchor`]）是**换人接力**（handoff 形态 dispatch）且其
-/// 后有 agent 落下的 `RELAY_DISPOSAL: reject` 处置 →
-/// `Some((上游 worker, 移交差距清单, 接力 worker id))`。其余形态 → None。
+/// reject 消耗侧判定（纯读，单测钉死；D8B/D9A）：**最新一轮**仍 open、为
+/// **换人接力**（handoff）且上游在场，且其锚点之后有 agent 落下的
+/// `RELAY_DISPOSAL: reject` 处置 → [`RelayReject`]。其余形态 → None
+/// （自继续轮 reject 不可达 / 已闭合轮不再重扫 / 上游缺失退回无目标）。
 pub(crate) fn relay_reject_retarget(
+    rounds: &[nemesis_board::RelayRound],
     comments: &[nemesis_board::Comment],
-) -> Option<(String, String, String)> {
-    let idx = comments.iter().rposition(is_relay_anchor)?;
-    let anchor = &comments[idx];
-    if !anchor.content.contains(RELAY_DISPATCH_MARKER)
-        || !anchor.content.contains(RELAY_FORM_HANDOFF)
+) -> Option<RelayReject> {
+    let round = rounds.last()?;
+    if round.state != nemesis_board::RelayRoundState::Open
+        || round.form != nemesis_board::RelayForm::Handoff
+        || round.upstream.trim().is_empty()
     {
         return None;
     }
-    let upstream = last_relay_upstream(comments)?;
-    for c in comments.iter().skip(idx + 1) {
+    for c in comments.iter().filter(|c| c.id > round.anchor_comment_id) {
         if c.author.kind != "agent" {
             continue;
         }
         if let Some(RelayDisposal::Reject) = parse_relay_disposal(&c.content) {
-            let gap = extract_reject_gap_list(&c.content).unwrap_or_default();
-            return Some((upstream, gap, c.author.id.clone()));
+            let gap_list = extract_reject_gap_list(&c.content).unwrap_or_default();
+            return Some(RelayReject {
+                round_id: round.id,
+                upstream: round.upstream.clone(),
+                gap_list,
+                relay_worker: c.author.id.clone(),
+            });
         }
     }
     None
 }
 
-/// 接力闭合判定（BUG-20261203-012）：最新生命周期锚点（[`is_relay_anchor`]）
-/// 为 dispatch 时返回 true；confirmed / reject / 无锚点均返回 false。
-pub(crate) fn relay_closure_due(comments: &[nemesis_board::Comment]) -> bool {
-    comments
+/// 接力闭合判定（BUG-20261203-012 表行版）：最新一轮仍 open → true；
+/// 已闭合（confirmed / rejected）/ 无轮 = false（reject 退回后上游自纠
+/// 收货不落接力确认——接力没有确认任何东西）。
+pub(crate) fn relay_closure_due(rounds: &[nemesis_board::RelayRound]) -> bool {
+    rounds
+        .last()
+        .is_some_and(|r| r.state == nemesis_board::RelayRoundState::Open)
+}
+
+/// 从轮次表（id 升序）尾部向前数**连续**自继续接力轮数。打断条件（向前
+/// 扫遇到即停）：已确认轮（接力闭环 = 计数作废）/ 锚点之后有人工
+/// （admin）评论（人工介入 = 新信息 = 计数作废）/ 换人接力轮（换人后自
+/// 继续重新起算）。worker 交付 / 评审意见等 agent/system 评论不打断
+/// （它们是两轮接力之间的正常流程噪声）。
+pub(crate) fn count_consecutive_self_relay(
+    rounds: &[nemesis_board::RelayRound],
+    comments: &[nemesis_board::Comment],
+) -> usize {
+    let admin_cut = comments
         .iter()
-        .rev()
-        .find(|c| is_relay_anchor(c))
-        .is_some_and(|c| c.content.contains(RELAY_DISPATCH_MARKER))
+        .filter(|c| c.author.kind == "admin")
+        .map(|c| c.id)
+        .max();
+    let mut n = 0usize;
+    for r in rounds.iter().rev() {
+        if r.state == nemesis_board::RelayRoundState::Confirmed {
+            break;
+        }
+        if admin_cut.is_some_and(|cut| cut > r.anchor_comment_id) {
+            break;
+        }
+        if r.form == nemesis_board::RelayForm::Handoff {
+            break;
+        }
+        n += 1;
+    }
+    n
 }
 
 /// reject 消耗侧执行（D9A）：按移交差距清单退回原 worker 定向整改。
 /// 返回值语义与 `review_issue` 一致（Ok(false)=未处理让位 / Ok(true)=本
-/// 轮闭环）。预算闸刻意缺席：reject 退回每个接力轮至多一次（退回即换
-/// 生命周期锚，同一 reject 不可重扫），有界性由锚点保证，不占重派预算
-/// 口径——预算保险丝管的是「盲目重试」的放大，reject 是定向纠错。
+/// 轮闭环）。预算闸刻意缺席：reject 退回每个接力轮至多一次（退回派发成
+/// 功即把该轮置 rejected，同一 reject 不可重扫），有界性由轮次生命周期
+/// 保证，不占重派预算口径——预算保险丝管的是「盲目重试」的放大，reject
+/// 是定向纠错。
 pub(crate) fn relay_reject_redispatch(
     deps: &BoardReviewDeps,
     issue: &nemesis_board::Issue,
-    upstream: &str,
-    gap_list: &str,
-    relay_worker: &str,
+    reject: &RelayReject,
 ) -> Result<bool, String> {
     let store = &deps.store;
     let issue_id = issue.id;
+    let RelayReject {
+        round_id,
+        upstream,
+        gap_list,
+        relay_worker,
+    } = reject;
     let reviewer = Actor::agent(deps.identity.node_id());
     // estop 检查点：急停中不发车（接力发车/重派臂同纪律）。
     if estop_fuse_engaged(deps, issue_id, ParkedKind::Issue) {
         return Ok(false);
     }
-    if store.has_active_dispatch(issue_id).unwrap_or(false) {
-        info!("[BoardReview] issue {issue_id} reject 退回让位（在途派发已接管）");
+    if race_yield_due(deps, issue_id, "reject 退回前") {
         return Ok(true);
     }
     // 退回载荷走 review_feedback 通道（渲染进派发 prompt「上轮验收意见」
@@ -240,65 +242,91 @@ pub(crate) fn relay_reject_redispatch(
         Some(&feedback),
     ) {
         Ok(_) => {
-            store.add_comment(NewComment {
-                issue_id,
-                author: Actor::system("board-review"),
-                content: format!(
-                    "↩️ 接力 worker {relay_worker} 判定上游交付方向性错误（reject），已按移交差距清单退回原 worker {upstream} 定向整改（上游新交付后走常规评审）。\n{RELAY_REJECT_MARKER} → redispatch {upstream}（退回上游，接力 {relay_worker}）"
-                ),
-                parent_id: None,
-                ctype: CommentType::System,
-            })?;
+            // 退回即把该轮置 rejected（生命周期闭合；行 + 人读镜像评论同
+            // 一事务，同一 reject 不再被重扫）。`?` 传播与旧实现一致（旧
+            // 镜像评论落盘失败同样让本轮 Err——派发已发出，下轮复评重走
+            // 本臂一次，轮闭合后收敛）。
+            let closed = store.close_relay_round(
+                *round_id,
+                nemesis_board::RelayRoundState::Rejected,
+                NewComment {
+                    issue_id,
+                    author: Actor::system("board-review"),
+                    content: format!(
+                        "↩️ 接力 worker {relay_worker} 判定上游交付方向性错误（reject），已按移交差距清单退回原 worker {upstream} 定向整改（上游新交付后走常规评审）。"
+                    ),
+                    parent_id: None,
+                    ctype: CommentType::System,
+                },
+            )?;
             record_auto_decide(
                 deps,
                 issue_id,
-                "relay_reject_redispatch",
+                DECISION_RELAY_REJECT_REDISPATCH,
                 "reject",
                 serde_json::json!({
                     "relay_worker": relay_worker,
                     "upstream": upstream,
                     "has_gap_list": !gap_list.trim().is_empty(),
+                    "round_already_closed": closed.is_none(),
                 }),
             );
-            warn!("[BoardReview] issue {issue_id} 接力 reject → 退回原 worker {upstream} 整改");
+            if closed.is_none() {
+                // 轮已被并发闭合（AutoAccept 收货先落地的竞态窗口）——退回
+                // 派发已发出无法撤回，审计行照落，下一轮评审按最新轮状态裁决。
+                warn!(
+                    "[BoardReview] issue {issue_id} 接力 reject 退回完成，但该轮已被并发闭合（竞态窗口）"
+                );
+            } else {
+                warn!("[BoardReview] issue {issue_id} 接力 reject → 退回原 worker {upstream} 整改");
+            }
             Ok(true)
         }
         Err(e) => {
-            // Err 三分诊（镜像重派臂）。退回失败不能静默落回常规评审——
+            // Err 三分诊（单实现）。退回失败不能静默落回常规评审——
             // 接力 worker 的方向性否定结论已在案，把该交付送进验收等于让
-            // 评审去裁「reject 是否合理」而无人能裁，诚实转人工。
-            if deps.estop.is_engaged() {
-                debug!(
-                    "[BoardReview] issue {issue_id} reject 退回受阻（estop 生效，留待 release 后复评）：{e}"
-                );
-                return Ok(false);
+            // 评审去裁「reject 是否合理」而无人能裁。
+            match triage_dispatch_err(deps, issue_id, "reject 退回", &e) {
+                DispatchErrTriage::EstopFrozen => Ok(false),
+                DispatchErrTriage::RaceYield => Ok(true),
+                DispatchErrTriage::RealFailure => {
+                    // S 类挂起（终局收口 goal + 机制链指令）：reject 退回
+                    //（水平挑战：接力 worker 判上游方向性错误 → 定向打回）
+                    // 派发面基础设施失败，非交付质量问题——评审保持
+                    // in_review（交付不回灌验收），恢复链（网关重启启动
+                    // 重放 / review.retrigger）自动重入重裁退回。不落停车
+                    // 档案、不落决策记录（重放守卫不挡）。
+                    if let Ok(issue) = store.get_issue(issue_id) {
+                        notify_selfheal_pending(
+                            deps,
+                            &issue,
+                            SelfhealPending {
+                                kind: "接力 reject 退回挂起（派发失败）",
+                                hint: format!(
+                                    "接力 worker 已判定上游 {upstream} 方向性错误，退回派发失败（基础设施故障）：{e}\n\n评审保持 in_review；恢复后自动重入：网关重启启动重放 / review.retrigger（number={}，重评重新裁决退回）",
+                                    issue.number
+                                ),
+                                mail_key: "board_upgrade",
+                            },
+                        );
+                        if let Err(ce) = store.add_comment(NewComment {
+                            issue_id,
+                            author: Actor::system("board-review"),
+                            content: format!(
+                                "⏸ 接力 reject 退回挂起自动处理（派发失败：{e}，评审保持 in_review）：接力 worker 对上游 {upstream} 的方向性否定结论已在案，恢复后自动重入（网关重启启动重放 / review.retrigger），无需人工裁决。"
+                            ),
+                            parent_id: None,
+                            ctype: CommentType::System,
+                        }) {
+                            warn!("[BoardReview] issue {issue_id} reject 退回挂起评论落库失败：{ce}");
+                        }
+                    }
+                    warn!(
+                        "[BoardReview] issue {issue_id} 接力 reject 退回派发失败：{e}（挂起自动处理）"
+                    );
+                    Ok(true)
+                }
             }
-            if store.has_active_dispatch(issue_id).unwrap_or(false) {
-                info!("[BoardReview] issue {issue_id} reject 退回竞态让位（在途派发已接管）：{e}");
-                return Ok(true);
-            }
-            let msg = format!(
-                "⛔ 接力 reject 退回派发失败：{e}（接力 worker 已判定上游方向性错误，请人工处置）"
-            );
-            store.add_comment(NewComment {
-                issue_id,
-                author: Actor::system("board-review"),
-                content: msg,
-                parent_id: None,
-                ctype: CommentType::System,
-            })?;
-            record_auto_decide(
-                deps,
-                issue_id,
-                "escalate_human",
-                "reject",
-                serde_json::json!({
-                    "stop_kind": "relay_reject_dispatch_failed",
-                    "error": e,
-                }),
-            );
-            warn!("[BoardReview] issue {issue_id} 接力 reject 退回派发失败：{e}");
-            Ok(true)
         }
     }
 }

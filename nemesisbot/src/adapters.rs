@@ -214,6 +214,9 @@ struct RuntimeWiring {
     approval_responder: Option<Arc<dyn nemesis_types::agent::ApprovalResponder>>,
     question_responder: Option<Arc<dyn nemesis_types::agent::QuestionResponder>>,
     question_asker: Option<Arc<dyn nemesis_types::agent::QuestionAsker>>,
+    /// doom 终级卡前置总监裁决 hook（2026-12-10 批2；board+cluster 构建
+    /// 才有装配点——其余 feature 形态恒 None，字段零害）。
+    doom_director_hook: Option<Arc<dyn nemesis_agent::turn_guard::DoomDirectorHook>>,
 }
 
 /// Adapter wrapping `nemesis_agent::AgentLoop` to implement the
@@ -398,6 +401,23 @@ impl AgentLoopServiceAdapter {
         }
     }
 
+    /// 装配 doom 终级卡前置总监裁决 hook（2026-12-10 批2；post_agent
+    /// board 权威闸内构造 DoomDirectorBridge 后调用）。stash + 打当前
+    /// loop，重启重放。仅 board+cluster 构建存在装配点。
+    #[cfg_attr(not(all(feature = "board", feature = "cluster")), allow(dead_code))]
+    pub fn wire_doom_director_hook(
+        &self,
+        hook: Arc<dyn nemesis_agent::turn_guard::DoomDirectorHook>,
+    ) {
+        {
+            let mut w = self.runtime_wiring.lock().unwrap();
+            w.doom_director_hook = Some(hook.clone());
+        }
+        if let Some(loop_arc) = self.state.lock().unwrap().agent_loop.clone() {
+            loop_arc.set_doom_director_hook(hook);
+        }
+    }
+
     /// 把 stash 的运行期接线重放到重建出的 loop（start() 重建分支调用；
     /// 预建分支同样调用无害——同值覆盖）。审批接线在场才置
     /// interactive_approval（对齐装配块 cfg 语义：非 security 构建恒 false）。
@@ -412,6 +432,9 @@ impl AgentLoopServiceAdapter {
         }
         if let Some(ref asker) = w.question_asker {
             loop_arc.set_question_asker(asker.clone());
+        }
+        if let Some(ref hook) = w.doom_director_hook {
+            loop_arc.set_doom_director_hook(hook.clone());
         }
     }
 

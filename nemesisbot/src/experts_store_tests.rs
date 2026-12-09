@@ -789,3 +789,45 @@ fn crlf_expert_md_loads_into_roster() {
         d.prompt()
     );
 }
+
+// ---------------------------------------------------------------------------
+// 缺陷⑤回归锁：policy_now mtime 缓存——mtime 未变走缓存（返回值语义与
+// 现读不可区分），盘上改键（mtime 变化）即重读新值（fresh-read 不退化）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn policy_now_mtime_cache_refreshes_on_change() {
+    let (_t, s, cfg_path) = store_with_config();
+    std::fs::write(
+        &cfg_path,
+        r#"{"agents":{"experts":{"enabled":false,"degrade":true,"notify":false}}}"#,
+    )
+    .unwrap();
+
+    let p1 = s.policy_now();
+    assert!(!p1.enabled);
+    // 同 mtime 二次调用 = 缓存命中（值一致）。
+    let p2 = s.policy_now();
+    assert_eq!(p1, p2);
+
+    // 盘上改键（模拟 dashboard/CLI 直写 config.json）→ mtime 前进 → 重读。
+    std::fs::write(
+        &cfg_path,
+        r#"{"agents":{"experts":{"enabled":true,"degrade":false,"notify":true}}}"#,
+    )
+    .unwrap();
+    // 显式推进 mtime：防文件系统 mtime 粒度粗（FAT 2s）时两写同戳。
+    let fwd = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&cfg_path)
+        .unwrap()
+        .set_modified(fwd)
+        .unwrap();
+
+    let p3 = s.policy_now();
+    assert!(
+        p3.enabled && !p3.degrade && p3.notify,
+        "改键后 policy_now 必须读到新值（fresh-read 不因缓存退化）: {p3:?}"
+    );
+}

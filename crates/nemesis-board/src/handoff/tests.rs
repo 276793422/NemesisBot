@@ -192,7 +192,7 @@ fn test_archive_never_touches_other_issues_files() {
 
 #[test]
 fn test_stop_kind_label_covers_catalog_and_falls_back() {
-    // 13 个 stop_kind 全目录 + 未知兜底。
+    // 基础 13 个 stop_kind + 未知兜底（生产值域全覆盖见下一测试）。
     assert_eq!(stop_kind_label("unsure_streak"), "连续不确定");
     assert_eq!(stop_kind_label("fail_streak"), "连续失败熔断");
     assert_eq!(stop_kind_label("budget"), "预算耗尽");
@@ -217,9 +217,13 @@ fn test_stop_kind_label_covers_catalog_and_falls_back() {
 /// 停车（转人工停车场常客）的 needs_user 徽标/详情页全部落兜底「停车待
 /// 处理」，语义丢失；模块注释声称的枚举稳定词表（供 Forge Reflect 远期
 /// 消费）与生产漂移。本测试钉住生产值域 ⊆ 词表，防再漂移。
+///
+/// 清单是硬编码（本 crate 测试扫不到 nemesisbot 源码）：2026-12 二次回填
+/// 挑战回路五型 + 评审链其余四型（此前同样落兜底）；新增停车路径时此处
+/// 与 `stop_kind_label` 必须成对改。
 #[test]
 fn test_stop_kind_label_covers_production_kinds() {
-    const PRODUCTION_KINDS: [(&str, &str); 16] = [
+    const PRODUCTION_KINDS: [(&str, &str); 29] = [
         ("unsure_streak", "连续不确定"),
         ("fail_streak", "连续失败熔断"),
         ("budget", "预算耗尽"),
@@ -238,6 +242,23 @@ fn test_stop_kind_label_covers_production_kinds() {
         ("redispatch_budget", "重派预算耗尽"),
         // 必需检查契约闸（既定项 B）：
         ("required_checks", "必需检查未满足"),
+        // 挑战回路（批 2-6）：
+        ("challenge_accepted", "挑战受理待修订"),
+        ("amendment_unsure", "修订评审待裁决"),
+        ("amendment_apply_failed", "修订生效失败"),
+        ("intent_anchor_coarse", "意图锚过粗待确认"),
+        ("challenge_replan", "挑战触发重规划"),
+        ("challenge_budget_exhausted", "挑战修订预算耗尽"),
+        ("challenge_project_chain_limit", "项目挑战链超限"),
+        // 评审链其余停车分型：
+        ("relay_exhausted", "自继续耗尽"),
+        ("fail_class_freeze", "失败类别冻结"),
+        ("range_gap", "范围缺口"),
+        ("prototype_gate_streak", "原型闸连续失败"),
+        // 安全拦截处置闭环（批3）：
+        ("security_denied", "安全拦截停车"),
+        // 技术总监链终态（流程恢复）：
+        ("director_exhausted", "技术总监穷尽"),
     ];
     for (kind, label) in PRODUCTION_KINDS {
         assert_eq!(
@@ -248,4 +269,26 @@ fn test_stop_kind_label_covers_production_kinds() {
     }
     // 真未知值兜底语义保留（防御网不拆）。
     assert_eq!(stop_kind_label("something_new"), "停车待处理");
+}
+
+#[test]
+fn test_write_handoff_with_intent_roundtrip_and_legacy_fallback() {
+    let ws = temp_dir("intent-hash");
+    // 1. 显式 intent_hash 落盘可读。
+    write_handoff_with_intent(&ws, "NB-11", 11, &spec(), Vec::new(), Some("abc123def"))
+        .expect("write with intent");
+    let doc = read_handoff(&ws, "NB-11").expect("read");
+    assert_eq!(handoff_intent_hash(&doc), Some("abc123def"));
+
+    // 2. 旧形态（None 或空串）不写键，读出 None（诚实降级）。
+    write_handoff(&ws, "NB-12", 12, &spec(), Vec::new()).expect("write legacy");
+    let legacy = read_handoff(&ws, "NB-12").expect("read legacy");
+    assert!(legacy.get("intent_hash").is_none());
+    assert_eq!(handoff_intent_hash(&legacy), None);
+
+    write_handoff_with_intent(&ws, "NB-13", 13, &spec(), Vec::new(), Some("   "))
+        .expect("write blank");
+    let blank = read_handoff(&ws, "NB-13").expect("read blank");
+    assert_eq!(handoff_intent_hash(&blank), None);
+    let _ = std::fs::remove_dir_all(&ws);
 }

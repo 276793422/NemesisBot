@@ -222,9 +222,22 @@ fn ensure_scaffold_first_run_creates_all_and_idempotent() {
     assert!(root.join("project.json").exists());
     assert!(root.join("timeline.jsonl").exists());
     assert!(root.join(".gitignore").exists());
-    for sub in ["docs/review", "artifacts", "records"] {
+    for sub in ["docs/review", "artifacts", "records", "code"] {
         assert!(root.join(sub).is_dir(), "{sub} 必须存在");
     }
+    // code/ 树形改造（计划 2026-12-03 #1）：code/ 种子 README 在场且口径 =
+    // 「worker 交付区（执行根）+ 仓库根相对锚点形态」；根 README 提及 code/。
+    let code_readme = root.join("code").join("README.md");
+    assert!(code_readme.is_file(), "code/README.md 种子必须存在");
+    let code_readme_text = std::fs::read_to_string(&code_readme).unwrap();
+    assert!(code_readme_text.contains("worker 交付区"));
+    assert!(code_readme_text.contains("file:code/"));
+    assert!(code_readme_text.contains("code/docs/"));
+    let root_readme_text = std::fs::read_to_string(root.join("README.md")).unwrap();
+    assert!(
+        root_readme_text.contains("code/"),
+        "根 README 必须描述 code/ 目录"
+    );
     // manifest 内容落盘正确。
     let m = read_manifest(&root).expect("manifest 可读");
     assert_eq!(m.project_id, 7);
@@ -236,6 +249,7 @@ fn ensure_scaffold_first_run_creates_all_and_idempotent() {
     // 幂等：用户改动不被覆盖（语义），fresh=false。
     std::fs::write(root.join("timeline.jsonl"), b"user data").unwrap();
     std::fs::write(root.join(".gitignore"), b"user rules").unwrap();
+    std::fs::write(root.join("code").join("README.md"), b"worker note").unwrap();
     assert!(!ensure_scaffold(&root, 9, "renamed", "done").unwrap());
     assert_eq!(
         std::fs::read(root.join("timeline.jsonl")).unwrap(),
@@ -244,6 +258,11 @@ fn ensure_scaffold_first_run_creates_all_and_idempotent() {
     assert_eq!(
         std::fs::read(root.join(".gitignore")).unwrap(),
         b"user rules"
+    );
+    assert_eq!(
+        std::fs::read(root.join("code").join("README.md")).unwrap(),
+        b"worker note",
+        "code/README.md 用户改动不得被种子覆盖"
     );
     // project.json 未重建（保留首次内容）。
     assert_eq!(read_manifest(&root).unwrap().project_id, 7);
@@ -407,6 +426,17 @@ fn git_baseline_inits_repo_and_commits_head() {
         tree.get_path(std::path::Path::new(".gitignore")).is_err(),
         ".gitignore 自排除，不入基线"
     );
+    // 脚手架种子入基线（code/ 树形改造 #7）：README 与 code/README.md 是
+    // 初始工作集的一部分——基线树缺种子会让 worker 首轮 diff 带上种子增行。
+    assert!(
+        tree.get_path(std::path::Path::new("README.md")).is_ok(),
+        "README.md 种子入基线"
+    );
+    assert!(
+        tree.get_path(std::path::Path::new("code/README.md"))
+            .is_ok(),
+        "code/README.md 种子入基线"
+    );
     assert_eq!(
         head.message().unwrap(),
         "基线：项目登记时初始状态（系统初始化）"
@@ -453,16 +483,43 @@ fn git_baseline_includes_existing_user_files() {
 }
 
 #[test]
+fn git_baseline_exempts_board_projects_subtree() {
+    // 豁免臂（board-uat3 计算器R2 事故）：路径任一组件为 board-projects
+    // = 系统自有子树（checkpoint 忽略表成员），嵌套仓库无害 → 正常 init。
+    // 默认分配目录 `<workspace>/board-projects/<名>` 由此获得基线——基线
+    // 缺席 = pin_local_baseline None = 交付证据闸必熔断。
+    let outer = temp_root("git-baseline-exempt");
+    let auto = outer.join("board-projects").join("p1");
+    std::fs::create_dir_all(&auto).unwrap();
+    assert!(
+        ensure_git_baseline(&auto, std::slice::from_ref(&outer)).unwrap(),
+        "默认分配形态（forbidden 根/board-projects/p）= 豁免 init"
+    );
+    assert!(auto.join(".git").exists(), "豁免 = 仓库在场");
+
+    // 真实嵌套形态：home/workspace/board-projects/p1，forbidden=[home]
+    // （workspace ⊂ home，workspace 根不是末段）——组件扫描照常豁免。
+    let deep = outer.join("workspace").join("board-projects").join("p2");
+    std::fs::create_dir_all(&deep).unwrap();
+    assert!(
+        ensure_git_baseline(&deep, std::slice::from_ref(&outer)).unwrap(),
+        "深层嵌套形态 = 组件级豁免照常命中"
+    );
+
+    let _ = std::fs::remove_dir_all(&outer);
+}
+
+#[test]
 fn git_baseline_skips_inside_forbidden_root() {
-    // 嵌套守卫：目录在 forbidden 根（主 workspace/home）内部 = 跳过 +
-    // 不建 .git（自动分配目录 <workspace>/board-projects/ 天然命中——
-    // 嵌套仓库污染 checkpoint 影子库语义，宁可捕获缺席不错误嵌套）。
+    // 嵌套守卫收窄后（board-projects 子树已豁免）：用户手选的 forbidden
+    // 根内部**非自有子树**目录 = 跳过 + 不建 .git（非自有子树的嵌套仓库
+    // 污染 checkpoint 影子库语义，宁可捕获缺席不错误嵌套）。
     let outer = temp_root("git-baseline-nested");
-    let inner = outer.join("board-projects").join("p1");
+    let inner = outer.join("plain").join("p1");
     std::fs::create_dir_all(&inner).unwrap();
 
     let created = ensure_git_baseline(&inner, std::slice::from_ref(&outer)).unwrap();
-    assert!(!created, "forbidden 根内部 = 跳过");
+    assert!(!created, "forbidden 根内部非自有子树 = 跳过");
     assert!(!inner.join(".git").exists(), "跳过 = 不产生嵌套仓库");
 
     // 外部目录不受影响（守卫只挡内部）。

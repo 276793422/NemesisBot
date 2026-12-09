@@ -51,6 +51,59 @@ pub async fn read_success_body(resp: reqwest::Response) -> Result<String, Succes
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// 读侧绝对墙钟线（NB-123 同族收口，2026-12-02 批 A）：从 `timeout_secs`
+/// 算成功体读路径的 deadline。NB-123（2026-10-16）实证 reqwest 0.12.28
+/// client 级 `.timeout()` 在流式读路径（`bytes_stream()` / `chunk()` 循环）
+/// 不兜底——上游静默停流（响应头已到、body 不来或半途停发）时读体永久
+/// 挂死，配置的超时形同虚设。
+///
+/// BUG-20261119-178：`timeout_secs == 0` 的「不限」语义**不存在**——生产
+/// 构造链 0 恒被 factory `effective_timeout` 归一为 lane 默认 600；直接
+/// 构造传 0 时 client 级挂 `.timeout(ZERO)`（reqwest 0.12.28
+/// `total_timeout.map(tokio::time::sleep)` 无 ZERO 特判）= 连接阶段立即
+/// 超时，与「不限」相反。此处 0 → `None` 仅为防御保留（不产生 deadline，
+/// 勿当逃生口使用）。
+pub fn read_deadline(timeout_secs: u64) -> Option<tokio::time::Instant> {
+    if timeout_secs == 0 {
+        None
+    } else {
+        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs))
+    }
+}
+
+/// 成功体读取 + 读侧墙钟统一包装（全 lane 调用点单一收口）：
+/// deadline 到线 = [`FailoverError::Timeout`]（可重试/可故障转移，与
+/// anthropic/http lane 的 SSE 流 deadline 臂同门语义）；读体 future 被
+/// drop 即连接关闭，内存峰值仍受 [`RESPONSE_BODY_LIMIT_BYTES`] 帽约束。
+/// `deadline = None`（防御路径）退化为无墙钟直读。错误归位
+/// （transport / 超限 / 超时三态）一并收口，调用点一行接入。
+pub async fn read_success_body_deadline(
+    resp: reqwest::Response,
+    deadline: Option<tokio::time::Instant>,
+    provider: &str,
+    model: &str,
+) -> Result<String, FailoverError> {
+    let read = read_success_body(resp);
+    let out = match deadline {
+        Some(dl) => match tokio::time::timeout_at(dl, read).await {
+            Ok(r) => r,
+            Err(_) => {
+                tracing::warn!(
+                    provider,
+                    model,
+                    "[Provider] success body read exceeded wall-clock deadline"
+                );
+                return Err(FailoverError::Timeout {
+                    provider: provider.to_string(),
+                    model: model.to_string(),
+                });
+            }
+        },
+        None => read.await,
+    };
+    out.map_err(|e| to_failover_error(provider, model, e))
+}
+
 /// 分型错误 → [`FailoverError`]（provider 位点统一的 map_err 端点）。
 ///
 /// - `Transport` → `transport_error`（真超时→Timeout；连接失败→Unknown +

@@ -53,6 +53,10 @@ pub const INJECTION_GRACE_NUDGE: &str = "grace_nudge";
 pub const INJECTION_DEGENERATE_NUDGE: &str = "degenerate_nudge";
 /// Ledger source tag: the prose-repetition nudge (transient, appended).
 pub const INJECTION_REPETITION_NUDGE: &str = "repetition_nudge";
+/// Ledger source tag (2026-12-10 doom 卡接入技术总监前置裁决计划 批1):
+/// the doom-loop director directive (transient system injection, appended;
+/// one-shot — cleared once the model produces tool calls).
+pub const INJECTION_DOOM_DIRECTIVE: &str = "doom_directive";
 /// Ledger source tag (steer phase, 2026-11-21): the mid-turn interjection
 /// contract (transient system injection, re-built every phase round, gone
 /// once the phase closes).
@@ -120,6 +124,9 @@ pub struct BuildAnnotation {
     /// 在 fold 后用同一共享纯函数重放投影——占位文本是投影视图的一部分，
     /// 不重放则字节对不上。
     pub vision_projected: bool,
+    /// （vision 闸 lane 感知）：投影生效时的判定来源。`None` = 未投影。
+    /// replay 按此重放同一文案形态（lane 判否说通道、模型级判否说模型）。
+    pub vision_source: Option<nemesis_types::capability::VisionSource>,
 }
 
 /// One ledger row: the projection of one LLM round's request.
@@ -150,6 +157,12 @@ pub struct RequestProjectionRecord {
     /// `false` = 无投影，向后兼容）。
     #[serde(default)]
     pub vision_projected: bool,
+    /// （vision 闸 lane 感知）：投影生效时的判定来源（`VisionSource`
+    /// as_str 形态）。lane 概念引入前的老记录没有此键——缺键且
+    /// `vision_projected=true` → 那时只有模型级判否，重放按模型级文案
+    /// （字节一致）。
+    #[serde(default)]
+    pub vision_source: Option<String>,
     /// 本请求 system prompt 的内容寻址哈希（sha256 hex；正文快照在
     /// objects/system_prompt/<hash>.txt）。None = 请求无 system 首条（诚实
     /// 留空）。豁免轮（cron/heartbeat/internal）不落台账故无此字段。
@@ -500,7 +513,20 @@ pub fn rebuild_request_messages_in(
             .rposition(|t| t.role == "user")
             .filter(|&i| i > 0)
             .filter(|_| folded.first().is_some_and(|t| t.role == "system"));
-        crate::r#loop::project_turns_for_no_vision(&mut folded, vision_last_user_idx);
+        // （vision 闸 lane 感知）：按账本记录的判定来源重放同一文案形态。
+        // 老记录缺键（lane 概念引入前）→ 模型级文案（历史字节一致）。
+        let vision_source = if rec.vision_source.as_deref()
+            == Some(nemesis_types::capability::VisionSource::Lane.as_str())
+        {
+            nemesis_types::capability::VisionSource::Lane
+        } else {
+            nemesis_types::capability::VisionSource::DefaultAllow
+        };
+        crate::r#loop::project_turns_for_no_vision(
+            &mut folded,
+            vision_last_user_idx,
+            vision_source,
+        );
     }
 
     let mut view: Vec<LlmMessage> = folded[..rec.history_len_at_build]

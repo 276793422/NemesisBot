@@ -103,6 +103,45 @@ describe('BoardNeedsHumanPanel（需要人的事）', () => {
     expect(shadowLane.find('[data-test="promote-btn"]').exists()).toBe(true)
   })
 
+  it('挑战处理中泳道（挑战回路批 3）：blocked 源单行带 reason、needs_user=null 走 reason 臂', async () => {
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'board.needs_human.list')
+        return Promise.resolve({
+          groups: {
+            escalated: [],
+            fused: [],
+            plan_failed: [],
+            challenge_pending: [
+              row({
+                id: 14,
+                number: 'NB-14',
+                title: '挑战挂起单',
+                status: 'blocked',
+                reason: '挑战处理中：活跃修订单正在修订单据，评审通过后自动恢复派发',
+                needs_user: null,
+              }),
+            ],
+            shadow: [],
+          },
+          total: 1,
+        })
+      return Promise.resolve({})
+    })
+    const w = mount(BoardNeedsHumanPanel)
+    await flushPromises()
+    const lane = w.find('[data-test="lane-challenge_pending"]')
+    expect(lane.exists()).toBe(true)
+    expect(lane.text()).toContain('挑战处理中')
+    expect(lane.text()).toContain('挑战回路自锁：活跃修订单正在修订单据，评审通过后自动恢复派发（无需人工）')
+    expect(lane.text()).toContain('NB-14')
+    expect(lane.text()).toContain('挑战处理中：活跃修订单正在修订单据，评审通过后自动恢复派发')
+    // 徽标计数 = 1
+    expect(lane.find('.badge').text()).toBe('1')
+    // blocked 徽标语义（STATUS_BADGE.blocked = badge-error）
+    expect(lane.find('.badge.badge-error').exists()).toBe(true)
+    w.unmount()
+  })
+
   it('转正：promote-btn → autopilot.update {id, mode: live} → 成功提示 + 重拉', async () => {
     requestMock.mockImplementation((_m: string, cmd: string) => {
       if (cmd === 'board.needs_human.list')

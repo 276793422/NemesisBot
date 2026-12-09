@@ -309,8 +309,9 @@ fn 自动波_显式指派档位交叉冲突双向拒绝() {
             &actor(),
         )
         .expect("assign");
-    let err1 = dispatch_subissue_auto_core(None, &store, &[], &backend_of, i1.id, &actor(), false)
-        .expect_err("本地档指派集群节点应档位冲突拒绝");
+    let err1 =
+        dispatch_subissue_auto_core(None, &store, &[], &backend_of, &[], i1.id, &actor(), false)
+            .expect_err("本地档指派集群节点应档位冲突拒绝");
     assert!(
         err1.contains("档位冲突") && err1.contains("本地档") && err1.contains("node-b36"),
         "错误应指明指派档位冲突：{err1}"
@@ -329,8 +330,9 @@ fn 自动波_显式指派档位交叉冲突双向拒绝() {
             &actor(),
         )
         .expect("assign");
-    let err2 = dispatch_subissue_auto_core(None, &store, &[], &backend_of, i2.id, &actor(), false)
-        .expect_err("集群档指派 self 应档位冲突拒绝");
+    let err2 =
+        dispatch_subissue_auto_core(None, &store, &[], &backend_of, &[], i2.id, &actor(), false)
+            .expect_err("集群档指派 self 应档位冲突拒绝");
     assert!(
         err2.contains("档位冲突") && err2.contains("集群档") && err2.contains("self"),
         "错误应指明指派档位冲突：{err2}"
@@ -353,9 +355,17 @@ fn 自动波_本地档无指派_默认self发车() {
         crate::backend::execution_backend_by_id(node)
     };
 
-    let out =
-        dispatch_subissue_auto_core(None, &store, &[], &backend_of, issue.id, &actor(), false)
-            .expect("自动波本地档默认 self 应成功");
+    let out = dispatch_subissue_auto_core(
+        None,
+        &store,
+        &[],
+        &backend_of,
+        &[],
+        issue.id,
+        &actor(),
+        false,
+    )
+    .expect("自动波本地档默认 self 应成功");
     let out = out.expect("应有派发结果");
     assert_eq!(out["dispatched"], true);
     let after = store.get_issue(issue.id).expect("get");

@@ -35,7 +35,17 @@ pub static DEFAULT_DENY_PATTERNS: std::sync::LazyLock<HashMap<OperationType, Vec
                 // 表内决策）。
                 r"\brm\s+(-[rf]{1,2}\b|--(recursive|force)\b)",
                 r"\bdel\s+.*?/[fq]\b",
-                r"\b(format|mkfs|diskpart)\b",
+                // format 族：语义单一真相源 nemesis_types::danger_patterns
+                // ——format 必须带盘符目标（裸 `\bformat\b` 会把
+                // `--format json` / `git format-patch` 误判为格式化命令；
+                // 本表旧形态无 `\s` 门槛本就拦得住 `mkfs.ext4` 与裸
+                // `diskpart`，统一后覆盖口径不变或更严，消除的是 format
+                // 误伤与层间判定漂移）。
+                // 本表当前无生产消费点（规则面由 pipeline/security_setup
+                // 配置注入），作为 pub API 参考表面照常对齐；语义保持
+                // 「Equivalent to Go's DefaultDenyPatterns」结构对齐注记
+                // （BUG-20261201-122 同族先例）。
+                nemesis_types::danger_patterns::DISK_FORMAT_FAMILY,
                 r"\bdd\s+if=",
                 r"\b(shutdown|reboot|poweroff)\b",
                 r"\bsudo\b",
@@ -2349,7 +2359,10 @@ fn is_safe_command_internal(command: &str) -> (bool, String) {
             // BUG-20261201-122 同族修复（与 DEFAULT_DENY_PATTERNS 同构）。
             r"(?i)\brm\s+(-[rf]{1,2}\b|--(recursive|force)\b)",
             r"(?i)\bdel\s+.*?/[fq]\b",
-            r"(?i)\b(format|mkfs)\b",
+            // format 族：语义单一真相源 nemesis_types::danger_patterns
+            // （format 必须带盘符目标；与 types::is_safe_command 同款
+            // 对齐，补齐 diskpart）。
+            nemesis_types::danger_patterns::DISK_FORMAT_FAMILY,
             r"(?i)\bdd\s+if=",
             r"(?i)\b(shutdown|reboot|poweroff)\b",
             r"(?i)\bsudo\b",

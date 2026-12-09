@@ -73,15 +73,27 @@ pub(super) fn extract_ban_section(text: &str) -> Option<String> {
 /// 服务端预取：读架构工件（`docs/architecture.md`）禁令节，作为引用
 /// 文本段拼进评审 prompt——**不依赖评审 agent 自己去读**（三机部署下评审
 /// 通常是 NoTools 纯文本形态，「让评审员自己读」在这条路上没有牙齿）。
-/// 双根解析与 [`nemesis_board::run_anchors_dual`] 同源：主根 workspace 优先，
-/// 项目目录 fallback（同款：档案管线交付集合并在项目目录）。
-/// 双根都读不到/节缺席 → None（评审照常，无禁令可核由 lens 清单诚实声明）。
+/// 归一化根链与 [`nemesis_board::run_anchors_dual`] 同源（2026-12-07 根序
+/// 机械归一，消费面收编）：`<项目>/code/docs/architecture.md`（执行根）→
+/// `<项目>/docs/architecture.md`（项目目录，档案管线合并产物）→
+/// `<workspace>/docs/architecture.md`（工作区）。架构工件按 code/ 树形
+/// 契约落 code/docs/ 是常态（NB-6 同族：执行根不在旧双根里 = 禁令节
+/// 恒「无法核对」的诚实降级被当常态）。
+/// 全链读不到/节缺席 → None（评审照常，无禁令可核由 lens 清单诚实声明）。
 pub(super) fn prefetch_ban_section(
     workspace: &std::path::Path,
     project_fallback: Option<&std::path::Path>,
 ) -> Option<String> {
-    for root in [Some(workspace), project_fallback] {
-        let Some(root) = root else { continue };
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(dir) = project_fallback {
+        let code = dir.join("code");
+        if code.is_dir() {
+            roots.push(code);
+        }
+        roots.push(dir.to_path_buf());
+    }
+    roots.push(workspace.to_path_buf());
+    for root in roots {
         let path = root.join("docs").join("architecture.md");
         if let Ok(text) = std::fs::read_to_string(&path)
             && let Some(section) = extract_ban_section(&text)

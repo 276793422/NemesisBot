@@ -199,3 +199,53 @@ fn test_w4c_gh_messages_to_prompt_serializes_roles() {
     assert_eq!(v[0]["role"], "user");
     assert_eq!(v[0]["content"], "hello");
 }
+
+// NB-123 同族收口（2026-12-02 批 A）：本 lane 只有 client 级 .timeout()，
+// chunk() 读循环上游静默停流时永久挂死——读侧墙钟到线必须产 Timeout。
+#[tokio::test]
+async fn test_github_copilot_body_stall_hits_wall_clock_deadline() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // 先读掉请求头（\r\n\r\n 为止）再写响应——规范 HTTP 时序。
+        let mut req = vec![0u8; 8192];
+        let _ = sock.read(&mut req).await;
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let first = b"{\"content\": \"par";
+        sock.write_all(format!("{:x}\r\n", first.len()).as_bytes())
+            .await
+            .unwrap();
+        sock.write_all(first).await.unwrap();
+        sock.write_all(b"\r\n").await.unwrap();
+        let _ = sock.flush().await;
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+    });
+
+    let provider = GitHubCopilotProvider::new(GitHubCopilotConfig {
+        uri: format!("http://{addr}"),
+        connect_mode: String::new(),
+        default_model: "copilot-model".to_string(),
+        timeout_secs: 2,
+    });
+    let messages = vec![Message::text("user", "hi")];
+    let wait = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let result = tokio::time::timeout_at(
+        wait,
+        provider.chat(&messages, &[], "m", &ChatOptions::default()),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("挂死流既未完成也未报错（15s 墙钟失效）"));
+    match result.unwrap_err() {
+        FailoverError::Timeout { provider, model } => {
+            assert_eq!(provider, "github-copilot");
+            assert_eq!(model, "copilot-model");
+        }
+        other => panic!("预期 Timeout，得到 {other:?}"),
+    }
+}

@@ -18,6 +18,7 @@ use nemesis_agent::r#loop::AgentLoop;
 use nemesis_agent::turn_guard::ESCALATION_MARKER;
 use nemesis_agent::types::AgentConfig;
 use nemesis_agent::types::AgentEvent;
+use nemesis_agent::types::ConversationTurn;
 use nemesis_cluster::cluster_task::{
     ClusterTaskList, ClusterWorkQueue, DequeueOutcome, TaskStatus,
 };
@@ -433,6 +434,7 @@ async fn execute_new_task(
             "error",
             "",
             &notice,
+            false,
             None,
             None,
             None,
@@ -442,6 +444,18 @@ async fn execute_new_task(
         nemesis_utils::blocking::run_off_worker(|| task_list.complete_task(&task.task_id)); // BUG-20261207-001：守卫 offload，韧性删除睡眠退避不堵 worker
         return Ok(());
     }
+
+    // 无人值守执行窗守卫（BUG 2026-12-03）：A 端无人值守判定随 wire
+    // 下行（board_unattended 顶层键；旧 A 端缺席 = None = 旧行为逐张
+    // 审批卡）。任务会话挂会话级全部放行，本函数任意退出臂（success/
+    // error/async/cancel 回调）经 Drop 摘除。用户已手工接管 = 不接管；
+    // 状态槽缺席（无 security 面）= 无守卫诚实降级。
+    #[cfg(feature = "security")]
+    let _unattended_guard = (task.board_unattended == Some(true))
+        .then(|| crate::unattended_approval::UnattendedApprovalGuard::arm(&task.source.session_key))
+        .flatten();
+    #[cfg(not(feature = "security"))]
+    let _unattended_guard = ();
 
     // b：mandate 执行面守卫装配（B 端前置闸验签产物随任务投影；任务无
     // mandate = 不装配 = 旧行为）。set/take 对称——run 结束摘除，违规记录
@@ -553,6 +567,7 @@ async fn execute_new_task(
             "error",
             "",
             "cancelled",
+            false,
             None,
             None,
             None,
@@ -711,6 +726,7 @@ async fn execute_new_task(
         status.1,
         &result,
         &status.0,
+        history_saw_security_denial(&conversation),
         usage,
         delivery,
         context.tool_path_base.as_deref(),
@@ -765,6 +781,15 @@ async fn resume_task(
         .as_deref()
         .ok_or("No callback_result")?;
     instance.replace_tool_result(tool_call_id, callback_result);
+
+    // 无人值守执行窗守卫（续行腿）：旗标随 ClusterTask serde 走（async 挂
+    // 起快照往返保真），每腿独立挂/摘——同 execute_new_task 语义。
+    #[cfg(feature = "security")]
+    let _unattended_guard = (task.board_unattended == Some(true))
+        .then(|| crate::unattended_approval::UnattendedApprovalGuard::arm(&task.source.session_key))
+        .flatten();
+    #[cfg(not(feature = "security"))]
+    let _unattended_guard = ();
 
     // b：mandate 守卫续行腿重新装配（授权面不变；token 基线/调用计数
     // 按本腿重新快照——多跳任务的每腿预算口径是「本腿 delta」，终局时限
@@ -862,6 +887,7 @@ async fn resume_task(
             "error",
             "",
             "cancelled",
+            false,
             None,
             None,
             None,
@@ -1011,6 +1037,7 @@ async fn resume_task(
         status.1,
         &result,
         &status.0,
+        history_saw_security_denial(&conversation),
         usage,
         delivery,
         context.tool_path_base.as_deref(),
@@ -1184,13 +1211,30 @@ fn task_system_prompt(
     agent_loop: &AgentLoop,
     task: &nemesis_cluster::cluster_task::ClusterTask,
 ) -> AgentConfig {
+    // 宿主环境事实段（标准有效性闸批 1）：B 端本地探测 + 本机 config
+    // 现读（home = workspace 父目录，不跨 RPC 传大文本）——判据执行的
+    // 硬约束与 A 端 planner 同源。注入在稳定前缀之后、职能后缀之前
+    // （稳定前缀字节不动，prompt cache 前缀不变）。
+    let home = agent_loop
+        .workspace_root()
+        .and_then(|w| w.parent().map(|p| p.to_path_buf()));
+    let env_ctx = crate::board_host_env::host_env_context(home.as_deref()).unwrap_or_default();
     let Some(raw) = task
         .required_profession
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return config.clone();
+        // 无职能子单：稳定前缀 + 环境事实段（职能后缀缺席路径同注入——
+        // 非职能任务同样要按宿主能力执行判据）。
+        let mut cfg = config.clone();
+        cfg.system_prompt = Some(match config.system_prompt.as_deref() {
+            Some(prefix) if !prefix.trim().is_empty() => {
+                format!("{prefix}\n\n---\n\n{env_ctx}")
+            }
+            _ => env_ctx,
+        });
+        return cfg;
     };
     let slug = nemesis_prompts::professions::meta::normalize_slug(raw);
     let (contract, method) = load_profession_assets(agent_loop.workspace_root().as_deref(), &slug);
@@ -1220,10 +1264,13 @@ fn task_system_prompt(
         },
     );
     let mut cfg = config.clone();
-    cfg.system_prompt = Some(match config.system_prompt.as_deref() {
-        Some(prefix) if !prefix.trim().is_empty() => format!("{prefix}\n\n---\n\n{suffix}"),
-        _ => suffix,
-    });
+    let body = match config.system_prompt.as_deref() {
+        Some(prefix) if !prefix.trim().is_empty() => {
+            format!("{prefix}\n\n---\n\n{env_ctx}\n\n{suffix}")
+        }
+        _ => format!("{env_ctx}\n\n{suffix}"),
+    };
+    cfg.system_prompt = Some(body);
     // 工具面装配（先算后用）：fence 白名单打底（开关开且契约有围栏块），
     // 否则全注册表；trim 开闸 + CATALOG 有声明 → 从面里裁掉声明工具。
     // 显式全禁（Some(空)）→ question 哨兵形态（已是最大裁剪，trim 不叠加）。
@@ -1302,6 +1349,18 @@ fn truncate_str(s: &str, max_len: usize) -> String {
 /// 共用——两处口径必须一致，否则 worker 按 tool_path_base 写对的相对
 /// 路径，回传时却按进程 cwd 读不到（根修：交付回传面此前
 /// 对相对路径形同虚设）。
+///
+/// **code/ 目录树形改造裁定（2026-12-03 计划 #3 实施偏差，评审留痕）**：
+/// B 端基准**保持 exec_dir（仓库根相对）不切 code/**——worker 的文件
+/// 工具相对路径、交付清单路径、`file:` 锚点三面共用**同一仓库根相对
+/// 形态**（`code/src/main.rs`），零歧义。若基准切 code/（计划原文），
+/// worker 照锚点形态把 `code/src/main.rs` 抄进 write_file 会静默落
+/// `<exec>/code/code/src/main.rs`（围栏内无报错、位置错、锚点 MISS →
+/// 假 FAIL 烧重派预算）——静默错位比 exec 摩擦（`cargo test` 在仓库根
+/// 报 could not find Cargo.toml，worker 看得见会自愈 cd）危害大。
+/// exec 摩擦已由评审端 exec 锚 cwd=code/（anchor.rs #4）覆盖；changeset
+/// 落 code/ 子树的本意由 worker 契约布局行
+///（nemesis-prompts professions/cluster_worker.md 工作区纪律）达成。
 fn cluster_task_path_base(
     agent_loop: &AgentLoop,
     task: &nemesis_cluster::cluster_task::ClusterTask,
@@ -1584,6 +1643,7 @@ async fn send_task_callback(
     status: &str,
     response: &str,
     error: &str,
+    saw_security_denial: bool,
     usage: Option<serde_json::Value>,
     delivery: Option<serde_json::Value>,
     path_base: Option<&std::path::Path>,
@@ -1591,7 +1651,8 @@ async fn send_task_callback(
 ) {
     // P2A：终结失败分类随 error 回调上行（success =
     // None，字段不落），A 端验收重派决策据此避免同 worker 同模型盲重派。
-    let fail_class = classify_terminal_failure(status, response, error);
+    // 批3：deny 会话证据置顶覆盖（resolve_fail_class，识别即冻结）。
+    let fail_class = resolve_fail_class(status, response, error, saw_security_denial);
     tracing::info!(
         task_id = %task.task_id,
         status = %status,
@@ -1820,6 +1881,38 @@ async fn deliver_files_back(
 ///
 /// 解析顺序：worker 六词自报桥（`失败类别：` 前缀，最具体的信号）优先于
 /// 系统侧稳定前缀——worker 明确说了类别，系统侧前缀不覆盖。
+/// deny 反馈证据扫描（批3 处置闭环，worker 侧）：会话历史 tool 轮命中
+/// 安全管线 deny 稳定签名 = 本任务执行期间有工具调用被安全 8 层拦停。
+/// deny 文本回灌对话是模型能看到它的前提（tool_dispatch deny 臂渲染），
+/// 因此 tool 轮内容（原始工具输出，不裁剪不溢出）是可靠证据点；
+/// assistant/user 轮的引用不认（模型复述/告知用户的文本不算执行证据
+/// ——防「模型讨论 deny」误触发）。
+fn history_saw_security_denial(history: &[ConversationTurn]) -> bool {
+    history.iter().any(|t| {
+        t.role == "tool"
+            && t.content
+                .contains(crate::board_review::SECURITY_DENY_SIGNATURE)
+    })
+}
+
+/// 终结失败分类裁决（批3 置顶覆盖）：会话证据命中安全拦截签名时
+/// fail_class 钉死 `security_denied`（优先于六词自报桥与系统前缀——系统
+/// 逐字证据 > 模型自述；无人值守窗内残余 deny = 用户显式 deny 规则 /
+/// 结构性硬墙 / fail-closed，绕用户 deny 规则改道不是无人值守职权）。
+/// 无 deny 证据 = 既有分类链原样（兼容不变）。success 回调不受影响
+/// （success-with-deny 的温和报告路径由 A 端评论扫描停车臂兜住）。
+fn resolve_fail_class(
+    status: &str,
+    response: &str,
+    error: &str,
+    saw_security_denial: bool,
+) -> Option<&'static str> {
+    if status == "error" && saw_security_denial {
+        return Some("security_denied");
+    }
+    classify_terminal_failure(status, response, error)
+}
+
 fn classify_terminal_failure(status: &str, response: &str, error: &str) -> Option<&'static str> {
     if status != "error" {
         return None;
@@ -1969,6 +2062,7 @@ async fn handle_task_error(
         "error",
         "",
         error_msg,
+        false,
         None,
         None,
         None,

@@ -15,6 +15,7 @@ fn mk_preview(issue_id: i64, created_at: std::time::Instant) -> PlanPreview {
             ..nemesis_board::PlannedSubIssue::default()
         }],
         downgrades: Vec::new(),
+        scope_expansions: Vec::new(),
         created_at,
     }
 }

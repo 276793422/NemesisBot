@@ -258,8 +258,21 @@ fn test_create_default_heartbeat_template() {
     assert!(path.exists());
 
     let content = std::fs::read_to_string(&path).unwrap();
-    assert!(content.contains("Heartbeat Check List"));
-    assert!(content.contains("heartbeat tasks below this line"));
+    // 兜底模板单一真相源 = nemesisbot/workspace/HEARTBEAT.md：纯中文注释
+    // 形态（缺失=关语义——用户没写任务就是没任务，模板不喂示例任务）。
+    // 断言三件：中文标题在场 + 纯注释（is_heartbeat_file_empty 判真，
+    // 心跳 API 调用被闸）+ 与工作空间模板字节一致。
+    assert!(content.contains("# HEARTBEAT.md"));
+    assert!(content.contains("保持此文件为空"));
+    assert!(
+        svc.is_heartbeat_file_empty(content.as_bytes()),
+        "兜底模板必须纯注释：缺失=关，不得驱动心跳执行虚构任务"
+    );
+    assert_eq!(
+        content,
+        include_str!("../../../../nemesisbot/workspace/HEARTBEAT.md"),
+        "兜底模板与工作空间模板单一真相源字节一致"
+    );
 }
 
 /// BUG-20261115-006 回归锁：文件已在场时 create_default_heartbeat_template
@@ -1418,10 +1431,13 @@ fn test_build_prompt_creates_file_when_missing() {
     // File should now exist
     assert!(heartbeat_path.exists());
 
-    // Second call should read the file and return a prompt
+    // Second call re-reads the created file：兜底模板纯中文注释（缺失=关）
+    // → 空判闸命中，不驱动 LLM。
     let prompt2 = svc.build_prompt();
-    assert!(prompt2.contains("Heartbeat Check"));
-    assert!(prompt2.contains("heartbeat tasks below this line"));
+    assert!(
+        prompt2.is_empty(),
+        "兜底模板必须纯注释：缺失=关，心跳不得执行模板虚构任务"
+    );
 }
 
 #[test]

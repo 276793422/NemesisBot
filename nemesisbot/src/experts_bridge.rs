@@ -5,6 +5,12 @@
 //! 编辑模态走 `get`；`get` 带 prompt 全文）+ ExpertUpsert 反序列化容错。
 //! gateway 启动装配注入静态槽（`agent_build.rs`）；CLI/headless 不注入 =
 //! WSAPI 诚实报错，无旁路。
+//!
+//! 随 `board` feature 进出（skins 文件级门控先例）：trait 签名引用
+//! board-feature 的 `nemesis-workflow-core`（两 crate 侧同为 optional 依赖），
+//! 非 board 形态整文件不进编译。
+
+#![cfg(feature = "board")]
 
 use crate::experts_store::{ExpertFull, ExpertUpsert, ExpertsStore};
 use nemesis_web::handlers::experts::ExpertsBridge;
@@ -124,5 +130,25 @@ impl ExpertsBridge for ExpertsStore {
 
     fn config_set(&self, data: &serde_json::Value) -> Result<serde_json::Value, String> {
         ExpertsStore::set_mode_policy(self, data)
+    }
+
+    fn auto_roster(&self) -> Vec<nemesis_workflow_core::expert_match::LocalExpertCandidate> {
+        // 专家模式闸（fresh-read 现读同源）：模式关 = 名册投影为空 =
+        // 阶梯直跳 self（计划兼容性三臂之一；显式 expert:<slug> 定向
+        // 不受影响——spawn 面有自己的策略闸）。
+        if !self.policy_now().enabled {
+            return Vec::new();
+        }
+        self.list()
+            .iter()
+            .filter(|e| e.enabled)
+            .map(
+                |e| nemesis_workflow_core::expert_match::LocalExpertCandidate {
+                    slug: e.slug.clone(),
+                    tags: e.tags.clone(),
+                    model: e.model.clone(),
+                },
+            )
+            .collect()
     }
 }

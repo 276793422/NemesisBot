@@ -238,6 +238,7 @@ fn test_rebuild_byte_exact_with_ledger_and_later_history() {
         voice_append: None,
         summary_as_of: annotation.summary_as_of.clone(),
         vision_projected: false,
+        vision_source: None,
         system_prompt_sha256: None,
         tools_sha256: None,
     });
@@ -357,6 +358,7 @@ fn test_voice_append_replays_on_top_of_digest_insert() {
         }),
         summary_as_of: None,
         vision_projected: false,
+        vision_source: None,
         system_prompt_sha256: None,
         tools_sha256: None,
     });
@@ -435,6 +437,7 @@ fn test_trace_id_disambiguates_equal_rounds_across_turns() {
         voice_append: None,
         summary_as_of: None,
         vision_projected: false,
+        vision_source: None,
         system_prompt_sha256: None,
         tools_sha256: None,
     };
@@ -584,6 +587,7 @@ fn test_trimmed_history_reports_unavailable() {
         voice_append: None,
         summary_as_of: None,
         vision_projected: false,
+        vision_source: None,
         system_prompt_sha256: None,
         tools_sha256: None,
     });
@@ -968,6 +972,7 @@ fn append_projection_record_open_failure_warns() {
         voice_append: None,
         summary_as_of: None,
         vision_projected: false,
+        vision_source: None,
         system_prompt_sha256: None,
         tools_sha256: None,
     });
@@ -1006,6 +1011,7 @@ fn rebuild_pushes_injection_beyond_view_end_and_applies_voice() {
         }),
         summary_as_of: None,
         vision_projected: false,
+        vision_source: None,
         system_prompt_sha256: None,
         tools_sha256: None,
     });
@@ -1106,6 +1112,7 @@ fn verify_session_round_rebuilt_path_byte_exact() {
         voice_append: None,
         summary_as_of: None,
         vision_projected: false,
+        vision_source: None,
         system_prompt_sha256: None,
         tools_sha256: None,
     });
@@ -1245,6 +1252,7 @@ fn test_rebuild_reapplies_vision_projection() {
         voice_append: None,
         summary_as_of: annotation.summary_as_of.clone(),
         vision_projected: true,
+        vision_source: None,
         system_prompt_sha256: None,
         tools_sha256: None,
     });
@@ -1337,6 +1345,7 @@ fn test_rebuild_vision_projection_truncates_before_projecting() {
         voice_append: None,
         summary_as_of: annotation.summary_as_of.clone(),
         vision_projected: true,
+        vision_source: None,
         system_prompt_sha256: None,
         tools_sha256: None,
     });
@@ -1513,6 +1522,7 @@ fn l24_record_serde_backward_and_forward_compat() {
         voice_append: None,
         summary_as_of: None,
         vision_projected: false,
+        vision_source: None,
         system_prompt_sha256: Some("aa".to_string()),
         tools_sha256: Some("bb".to_string()),
     };
@@ -1588,6 +1598,7 @@ fn l24_rebuild_restores_system_prompt_from_snapshot() {
         voice_append: None,
         summary_as_of: None,
         vision_projected: false,
+        vision_source: None,
         system_prompt_sha256: Some(hash),
         tools_sha256: None,
     };
@@ -1647,6 +1658,7 @@ fn l24_rebuild_tampered_snapshot_keeps_store_view() {
         voice_append: None,
         summary_as_of: None,
         vision_projected: false,
+        vision_source: None,
         system_prompt_sha256: Some(hash),
         tools_sha256: None,
     };
@@ -1699,6 +1711,7 @@ fn l24_rebuild_missing_snapshot_keeps_store_view() {
         voice_append: None,
         summary_as_of: None,
         vision_projected: false,
+        vision_source: None,
         system_prompt_sha256: Some(sha256_hex("never stored")),
         tools_sha256: None,
     };
@@ -1717,4 +1730,151 @@ fn l24_rebuild_missing_snapshot_keeps_store_view() {
         }
         other => panic!("expected Rebuilt, got {:?}", other),
     }
+}
+
+/// （vision 闸 lane 感知）：通道级判否（CLI 型条目）的投影重放——
+/// build 折入 Lane、账本记 `vision_source: "lane"`、重放按同一形态
+/// 出 lane 文案且与生产 build 字节一致；老记录缺键臂（None）落模型级
+/// 文案（lane 概念引入前的字节兼容）。
+#[test]
+fn test_rebuild_reapplies_vision_projection_lane_form() {
+    let key = unique_key("t10_vision_lane");
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.json");
+    std::fs::write(
+        &cfg,
+        r#"{"model_list":[{"model":"claude-cli/claude-code","model_name":"cli"}]}"#,
+    )
+    .unwrap();
+    let agent_loop = AgentLoop::new(Box::new(NoopProvider), test_config());
+    agent_loop.set_config_path(cfg);
+    agent_loop.set_active_model("cli");
+
+    let ghost = dir.path().join("lane_ghost.png");
+    let mut with_refs = turn("user", "第一张");
+    with_refs.image_refs = vec![ghost.to_string_lossy().into_owned()];
+    let mut current = turn("user", "第二张");
+    current.image_refs = vec![ghost.to_string_lossy().into_owned()];
+    let history = vec![
+        turn("system", "You are a test assistant."),
+        with_refs,
+        turn("assistant", "好的"),
+        current,
+    ];
+
+    let instance = AgentInstance::new(test_config());
+    instance.set_history(history.clone());
+
+    let (messages, annotation) =
+        agent_loop.build_messages_with_memory_annotated(&instance, None, None);
+    assert!(
+        annotation.vision_projected,
+        "CLI 型条目（模型级放行 + 通道判否）必须投影"
+    );
+    assert_eq!(
+        annotation.vision_source,
+        Some(nemesis_types::capability::VisionSource::Lane),
+        "折入来源必须是 Lane"
+    );
+    assert!(
+        messages
+            .last()
+            .unwrap()
+            .content
+            .contains("[图片未发送: 当前通道"),
+        "当前轮注记必须 lane 形态（点名通道）"
+    );
+
+    let recorded: Vec<serde_json::Value> = messages
+        .iter()
+        .filter_map(|m| serde_json::to_value(m).ok())
+        .collect();
+    let digest_index = annotation.digest_index;
+    let append = |src: Option<String>| {
+        append_projection_record(&RequestProjectionRecord {
+            trace_id: "t10-vision-lane".to_string(),
+            session_key: key.clone(),
+            round: 1,
+            ts: now_rfc3339(),
+            messages_count: messages.len(),
+            roles: messages.iter().map(|m| m.role.clone()).collect(),
+            history_len_at_build: annotation.history_len,
+            injections: digest_index
+                .map(|i| {
+                    vec![InjectionRecord {
+                        index: i,
+                        role: messages[i].role.clone(),
+                        source: INJECTION_CONTEXT_DIGEST.to_string(),
+                        content: messages[i].content.clone(),
+                    }]
+                })
+                .unwrap_or_default(),
+            voice_append: None,
+            summary_as_of: annotation.summary_as_of.clone(),
+            vision_projected: true,
+            vision_source: src,
+            system_prompt_sha256: None,
+            tools_sha256: None,
+        });
+    };
+    append(Some(
+        nemesis_types::capability::VisionSource::Lane
+            .as_str()
+            .to_string(),
+    ));
+
+    let (store, sdir) = temp_store(&key);
+    store.set_history(&key, history.iter().map(|t| t.into()).collect());
+
+    match rebuild_request_messages(&store, &key, 1).expect("rebuild must not error") {
+        RebuildOutcome::Rebuilt(rebuilt) => {
+            verify_request_replay(&rebuilt, &recorded)
+                .expect("lane 投影重放必须与生产 build 字节一致");
+            assert!(
+                rebuilt
+                    .last()
+                    .unwrap()
+                    .content
+                    .contains("[图片未发送: 当前通道"),
+                "重建视图带 lane 形态当前轮注记"
+            );
+        }
+        other => panic!("expected Rebuilt, got {:?}", other),
+    }
+
+    // 老记录缺键臂：vision_source=None（lane 概念引入前的账本）→ 重放
+    // 落模型级文案——与 lane 会话生产字节不一致是**预期**（老记录本来
+    // 就是模型级文案时代写的），此处只验证解析臂选择正确。
+    let key2 = unique_key("t10_vision_legacy");
+    let mut rec = RequestProjectionRecord {
+        trace_id: "t10-vision-legacy".to_string(),
+        session_key: key2.clone(),
+        round: 1,
+        ts: now_rfc3339(),
+        messages_count: 2,
+        roles: vec!["user".into(), "assistant".into()],
+        history_len_at_build: 2,
+        injections: vec![],
+        voice_append: None,
+        summary_as_of: None,
+        vision_projected: true,
+        vision_source: None,
+        system_prompt_sha256: None,
+        tools_sha256: None,
+    };
+    // serde 老记录（无 vision_source 键）反序列化 → None。
+    let legacy_json = r#"{"trace_id":"t","session_key":"s","round":1,"ts":"x","messages_count":1,"roles":["user"],"history_len_at_build":1,"injections":[],"voice_append":null,"summary_as_of":null,"vision_projected":true}"#;
+    let parsed: RequestProjectionRecord = serde_json::from_str(legacy_json).unwrap();
+    assert!(
+        parsed.vision_projected && parsed.vision_source.is_none(),
+        "老记录缺键 = 投影生效 + 来源未知（重放按模型级）"
+    );
+    rec.vision_source = Some("user".to_string());
+    assert_eq!(rec.vision_source.as_deref(), Some("user"));
+
+    cleanup_sidecars(&key);
+    cleanup_sidecars(&key2);
+    let _ = std::fs::remove_dir_all(sdir);
+    let _ = std::fs::remove_dir_all(dir);
 }

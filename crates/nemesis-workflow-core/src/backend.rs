@@ -61,6 +61,14 @@ pub struct DispatchRequest {
     pub prev_assignee: Option<AssignmentType>,
     /// 派发前指派对象快照（同上，worker id）。
     pub prev_assignee_id: Option<String>,
+    /// 无人值守自动放行旗标（BUG：无人值守看板 worker 会话不自动挂审批
+    /// 放行）：核心在派发入口按三态解析（单据 > 项目 > 全局 mode，纯内核
+    /// `BoardAttendanceConfig::resolve_unattended_pure`）∩ 配置闸
+    /// `attendance.unattended_auto_approve` 计算好后随请求下行——backend
+    /// 自行消费（集群形态转 wire 载荷 `board_unattended` 键；本地形态
+    /// 直接挂会话级放行守卫）。false = attended/关闸（旧行为：高危操作
+    /// 逐张审批卡）。
+    pub board_unattended: bool,
 }
 
 /// submit 受理结果。
@@ -232,6 +240,7 @@ pub fn owning_backend_for_remote(target: &str) -> Option<Arc<dyn ExecutionBacken
         prev_status: IssueStatus::Backlog,
         prev_assignee: None,
         prev_assignee_id: None,
+        board_unattended: false,
     };
     EXECUTION_BACKENDS
         .read()
@@ -253,6 +262,12 @@ pub fn clear_execution_backends() {
 /// 触碰注册表的测试首行取锁，background_registry TEST_LOCK 同款纪律）。
 /// tokio Mutex：同步测试用 `blocking_lock()`，异步测试（派发链 self 臂
 /// 回归锁）用 `lock().await` 全程持有——注册表清场与派发中途读取互斥。
+///
+/// **多锁全序纪律（AB-BA 死锁实录 2026-12-03）**：同一测试还需其他测试
+/// 锁（如 web 侧 `PLAN_TEST_LOCK`）时，本锁**必须最先取**——全部双锁
+/// 测试（fake_flow + 派发闸家族）按 registry→plan 全序排列，任何倒置
+/// 都会在并行调度下与先取本锁的测试互持成环，双双挂死并堵死全部后续
+/// 持锁测试。新测试取锁前先对齐本全序。
 ///
 /// **cfg 说明**：原 web 侧为 `#[cfg(test)]`——B2.2 下沉后消费者横跨两个
 /// crate（核心自有测试 + web/bot 测试经再导出面），cfg(test) 会随非测试

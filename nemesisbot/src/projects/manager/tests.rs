@@ -858,6 +858,90 @@ async fn reload_providers_swaps_running_project_loop_model() {
 }
 
 // ---------------------------------------------------------------------------
+// restart_all：安全档位/人格热生效联动（stop+spawn 全量重建，2026-12-05）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn restart_all_rebuilds_running_loops_and_skips_stopped() {
+    let home = unique_home("restart_all");
+    write_mini_model_config(&home);
+    let project_dir = home.join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let mgr = manager_for(&home);
+    let entry = registry::ProjectEntry {
+        id: "p_rstall1".to_string(),
+        name: "rstall".to_string(),
+        path: project_dir.clone(),
+        created_at: "2026-12-05T00:00:00Z".to_string(),
+        instructions_trusted: true,
+        extra_dirs: Vec::new(),
+        missing_since: None,
+    };
+    mgr.spawn_project(&entry).expect("spawn succeeds");
+    let pid = entry.id.clone();
+    // 注册表落条目（restart_all 经 find_project 查注册表；生产形态
+    // start_all 全部从注册表 spawn，fixture 同步落盘对齐）。
+    let reg = mgr.registry_path().to_path_buf();
+    let mut file = registry::try_load_projects(&reg)
+        .expect("registry load")
+        .unwrap_or_default();
+    file.projects.push(entry.clone());
+    registry::save_projects(&reg, &file).expect("registry save");
+    let before = mgr.project_loop(&pid).expect("loop running");
+
+    // 全量重启：返回 1（在跑数量），且重建出**新实例**——stop+spawn 序列
+    // 真重建（构造期按盘上 config 重新裁决），不是幂等跳过旧 Arc。
+    assert_eq!(mgr.restart_all(), 1, "one running loop must be restarted");
+    let after = mgr.project_loop(&pid).expect("loop running after restart");
+    assert!(
+        !Arc::ptr_eq(&before, &after),
+        "restart_all must rebuild the loop (new instance), not reuse the old Arc"
+    );
+
+    // 未在跑的 loop 不动：显式 stop 后 restart_all = 0（不 resurrect），
+    // 与「未在跑的下次 spawn 自然读新 config」语义一致。
+    mgr.stop_project(&pid);
+    assert_eq!(mgr.restart_all(), 0, "stopped loops must stay stopped");
+    assert!(mgr.project_loop(&pid).is_none());
+}
+
+#[tokio::test]
+async fn restart_all_stops_registry_less_lazy_loops_without_rebuild() {
+    let home = unique_home("restart_all_lazy");
+    write_mini_model_config(&home);
+    let project_dir = home.join("proj_lazy");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let mgr = manager_for(&home);
+    // board 派发懒装配形态：ensure_project_loop 按 entry 直接 spawn，
+    // 注册表**不落条目**（board-{pid} 不在 projects.json）。
+    let entry = registry::ProjectEntry {
+        id: "board-9".to_string(),
+        name: "lazyboard".to_string(),
+        path: project_dir.clone(),
+        created_at: "2026-12-05T00:00:00Z".to_string(),
+        instructions_trusted: true,
+        extra_dirs: Vec::new(),
+        missing_since: None,
+    };
+    mgr.spawn_project(&entry).expect("spawn succeeds");
+    let pid = entry.id.clone();
+    assert!(mgr.project_loop(&pid).is_some(), "lazy loop running");
+    // 注册表保持为空（生产 board 命名空间形态）。
+
+    // restart_all：懒装配 loop 仅 stop 摘条目（不重建、不计入返回数）——
+    // 下次 ensure_project_loop 按最新 config 懒重建（构造期重新裁决）。
+    assert_eq!(
+        mgr.restart_all(),
+        0,
+        "registry-less lazy loops stop without rebuild"
+    );
+    assert!(
+        mgr.project_loop(&pid).is_none(),
+        "lazy loop must be stopped (removed) so next use rebuilds with fresh config"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // wave_a：route_one 转发/不可用回路、bridge_should_skip、
 // display_label 三级回落、max_projects 读取链、ProjectsBridge list/rename/
 // remove 薄委托。

@@ -176,6 +176,10 @@ fn truncate_reason(c: &str) -> String {
 ///   system 评论含 🤷。
 /// - **fused 冻结**：最后 system 评论含 🛑（重派熔断，转人工处置）。
 /// - **plan_failed 拆解失败**：最后 system 评论含「拆解失败」/「拆解超时」。
+/// - **challenge_pending 挑战挂起**（挑战回路批 3）：Blocked + 活跃修订单
+///   在场（与派发闸挂起文案同判定）——回路自锁无需人工（评审通过自动
+///   恢复），但注意力面应当可见修订进展（判定与评论子串解耦：结构化
+///   谓词不随文案漂移）。
 /// - **shadow 影子待 promote**（规则维度，B34/D2-D3 拍板产物）：mode=shadow
 ///   且触发过（last_run_at 在场）且启用的规则——单子历史按 origin 反查，
 ///   这里给规则清单。
@@ -187,7 +191,38 @@ pub(super) fn aggregate_needs_human(
     let mut escalated = Vec::new();
     let mut fused = Vec::new();
     let mut plan_failed = Vec::new();
+    let mut challenge_pending = Vec::new();
     for issue in &issues {
+        // ⓪ 挑战挂起：Blocked + 活跃修订单（子单里 origin_type=
+        // challenge_amendment 且未到终态）——与 dispatch_gates 挑战挂起
+        // 文案同一谓词；终态已在上游 needs_human_group_for 排除，这里
+        // 再挡一次（Blocked 非终态恒真，防御性一致）。
+        if issue.status == nemesis_board::IssueStatus::Blocked
+            && store
+                .list_children(issue.id)
+                .unwrap_or_default()
+                .iter()
+                .any(|c| {
+                    c.origin.as_ref().is_some_and(|o| {
+                        o.origin_type == nemesis_board::AMENDMENT_ORIGIN_TYPE
+                            && !matches!(
+                                c.status,
+                                nemesis_board::IssueStatus::Done
+                                    | nemesis_board::IssueStatus::Cancelled
+                            )
+                    })
+                })
+        {
+            challenge_pending.push(serde_json::json!({
+                "id": issue.id,
+                "number": issue.number,
+                "title": issue.title,
+                "status": issue.status.as_str(),
+                "priority": issue.priority,
+                "reason": "挑战处理中：活跃修订单正在修订单据，评审通过后自动恢复派发",
+            }));
+            continue;
+        }
         // ① 待裁决：档案在场（needs_user_projection 自带状态闸）优先。
         let nu = needs_user_projection(handoffs, issue);
         let last_sys = store.last_system_comment(issue.id)?;
@@ -230,12 +265,14 @@ pub(super) fn aggregate_needs_human(
             })
         })
         .collect();
-    let total = escalated.len() + fused.len() + plan_failed.len() + shadow.len();
+    let total =
+        escalated.len() + fused.len() + plan_failed.len() + challenge_pending.len() + shadow.len();
     Ok(serde_json::json!({
         "groups": {
             "escalated": escalated,
             "fused": fused,
             "plan_failed": plan_failed,
+            "challenge_pending": challenge_pending,
             "shadow": shadow,
         },
         "total": total,

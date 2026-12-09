@@ -45,6 +45,34 @@ fn test_strict_mode() {
     assert!(guard.check("rm - something").is_err());
 }
 
+// --- 词边界误伤修复（NB-52 R3 worker 绕行实录）---------------------------
+//
+// strict 词表 `format ` 本意拦磁盘格式化动词（`format C:`），纯子串匹配
+// 把 PowerShell 参数位 `-Format`（标准时间戳格式化）也拦了——worker 被
+// 逼成 `.ToString()` 绕行。修后：前邻 `-` 的参数位放行，动词位照拦。
+#[test]
+fn test_strict_format_word_boundary() {
+    let guard = Guard::with_config(GuardConfig {
+        strict_mode: true,
+        ..Default::default()
+    });
+    // 参数位（前邻 `-`）：合法时间戳格式化放行（原始引号形态；归一化
+    // 剥引号形态 `get-date -format yyyy-mm-dd hh:mm:ss` 走同一判定）。
+    assert!(
+        guard
+            .check("Get-Date -Format 'yyyy-MM-dd HH:mm:ss'")
+            .is_ok(),
+        "-Format parameter position must not trigger the `format ` keyword"
+    );
+    assert!(guard.check("get-date -format yyyy-mm-dd").is_ok());
+    // 动词位照拦（用非盘符参数避开 blocklist 盘符形态，专测 strict 层）。
+    assert!(guard.check("format /q").is_err());
+    assert!(guard.check("echo hi; format /q").is_err());
+    // 词边界特例只豁免 `-` 前邻：其它撞名命令位（dotnet format 是真命令）
+    // 维持拦截。
+    assert!(guard.check("dotnet format --verify-no-changes").is_err());
+}
+
 #[test]
 fn test_list_entries() {
     let guard = Guard::new(true);

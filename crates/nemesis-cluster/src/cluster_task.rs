@@ -124,6 +124,14 @@ pub struct ClusterTask {
     /// 兼容），回声缺席 = A 端写回闸放行。
     #[serde(default)]
     pub dispatch_generation: Option<i64>,
+    /// 无人值守自动放行旗标（BUG：无人值守看板 worker 会话不自动挂审批
+    /// 放行）——A 端派发载荷顶层 `board_unattended`（true = 本任务是
+    /// 无人值守看板任务），B 端按它给 `task.source.session_key` 挂会话级
+    /// 全部放行守卫（cluster_agent 执行窗 RAII，审计归因保持
+    /// `session_allow_all`）。None = 上行 payload 无此键（旧 A 端兼容，
+    /// 不挂守卫 = 旧行为逐张审批卡）。
+    #[serde(default)]
+    pub board_unattended: Option<bool>,
     /// 受理时刻（RFC3339，本地时区）。崩溃恢复重提按它排序——FIFO 执行
     /// 顺序跨重启延续（DashMap iter 序是平台细节，2026-11-14 审查发现
     /// A）。serde default 兼容旧 tasks.json（缺键 = 空串，排序时解析

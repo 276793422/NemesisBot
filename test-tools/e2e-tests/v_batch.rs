@@ -88,12 +88,13 @@ const V5S_HEALTH_PORT: u16 = 18796;
 
 /// 只发送一条聊天消息（不等回复）——busy/追发场景需要把「发」和「等」
 /// 拆开：追发必须在 turn 1 还在跑的时候进队列，不能等 turn 1 的回复。
+/// 带 harness 每进程稳定 sid（2026-12-04 无锚拒绝守卫配套）。
 async fn ws_send_chat(stream: &mut test_harness::WsStream, content: &str) -> Result<()> {
     let msg = serde_json::json!({
         "type": "message",
         "module": "chat",
         "cmd": "send",
-        "data": { "content": content },
+        "data": { "content": content, "session_id": test_harness::harness_session_id() },
         "timestamp": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1685,7 +1686,7 @@ async fn ws_send_chat_with_media(
         "type": "message",
         "module": "chat",
         "cmd": "send",
-        "data": { "content": content, "media": media },
+        "data": { "content": content, "media": media, "session_id": test_harness::harness_session_id() },
         "timestamp": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()

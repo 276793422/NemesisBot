@@ -300,10 +300,13 @@ fn gc_decision_table() {
 // 磁盘 GC：孤儿 overlay / 陈旧换装残留
 // ---------------------------------------------------------------------------
 
-/// 三碰 [`IMAGE_SWAP_GATE`] 的测试（决策表 + bug196 两臂）用模块级锁串行：
-/// sweep_disk_garbage 对该闸是 `try_lock` 撞闸即跳过（闸忙返回 0），cargo
-/// 并行调度下持闸测试与验「闸空闲」测试同跑会互踩假红（同
-/// background_registry TEST_LOCK 先例，全量）。
+/// 路径可能持有 [`IMAGE_SWAP_GATE`] 的测试用模块级锁串行：sweep_disk_garbage
+/// 对该闸是 `try_lock` 撞闸即跳过（闸忙返回 0），cargo 并行调度下持闸测试与
+/// 验「闸空闲」测试同跑会互踩假红（同 background_registry TEST_LOCK 先例，
+/// 全量）。在册五则：决策表 + bug196 两臂 + bug2997 + start_gate_blocks_
+/// same_agent_only（agent-2 臂走完整启动路径）+ unavailable_vm_does_not_
+/// fallback_to_host（call_guest→ensure_running）——BUG-20261210-005：后两
+/// 者此前漏列，亚毫秒持闸窗与验「闸空闲」sweep 相撞 = bug2997 假红。
 static GC_GATE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// sweep_disk_garbage 决策表：引用三族（run 目录名 / 记录 sanitize id /
@@ -869,6 +872,8 @@ fn persistent_execution_subset_gate_and_config_off() {
 #[cfg(windows)]
 #[tokio::test]
 async fn unavailable_vm_does_not_fallback_to_host() {
+    // BUG-20261210-005：call_guest→ensure_running 完整启动路径会真持 IMAGE_SWAP_GATE
+    let _serial = GC_GATE_TEST_LOCK.lock().await;
     use nemesis_agent::r#loop::Tool;
     use nemesis_agent::remote_executor_tool::{
         ExecutorChannel, PersistentRoute, RemoteExecutorTool,
@@ -1175,6 +1180,8 @@ async fn start_gate_released_on_failure_path() {
 /// 影响（闸是 per-agent 的，不是全局）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn start_gate_blocks_same_agent_only() {
+    // BUG-20261210-005：agent-2 臂走完整启动路径，加速裁决放行时会真持 IMAGE_SWAP_GATE
+    let _serial = GC_GATE_TEST_LOCK.lock().await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg = tmp.path().join("config.json");
     write_config(&cfg, &full_vm_json(true));

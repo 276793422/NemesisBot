@@ -223,6 +223,59 @@ impl ProjectLoopManager {
         }
     }
 
+    /// 全量重启在跑项目 loop（安全档位切换 / 人格激活的热生效联动，
+    /// 2026-12-05）：项目 loop 是常驻实例，`security.level.set` apply 与
+    /// persona.activate 此前只重启主 Agent——项目会话侧的安全管线与人格
+    /// 停在装配期旧值（spec.rs 档位计划 §2.2.1「维持到 gateway 进程重启」
+    /// 诚实边界的消除）。
+    ///
+    /// 对每个**在跑**项目 loop 走 stop + spawn 序列（spawn 幂等闸
+    /// `state.contains_key` 要求先 stop 摘条目；重建构造期按盘上 config
+    /// 重新裁决安全档位与人格文件）。显式重启不走
+    /// [`Self::supervisor_restart_project`]——panic 监督熔断计数只属于
+    /// 异常恢复语义，用户显式切档不该吃熔断。未在跑的 loop 不动（下次
+    /// spawn 自然读新 config）。逐项 best-effort：单项失败 warn 继续，
+    /// 返回成功重启数。
+    ///
+    /// 注册表无条目的在跑 loop（board 派发懒装配面 `board-{pid}`——不在
+    /// projects.json，或条目已删的边缘态）：仅 stop 摘条目不重建——board
+    /// loop 本就是「懒装配、非持久」生命周期（`ensure_project_loop` 在场
+    /// 即用/缺席即 spawn），摘除后随下次派发按最新 config 自动重建。
+    pub fn restart_all(&self) -> usize {
+        let ids: Vec<String> = {
+            let state = self.state.lock().unwrap();
+            state.keys().cloned().collect()
+        };
+        let mut restarted = 0usize;
+        for id in ids {
+            self.stop_project(&id);
+            match registry::find_project(&self.registry_path, &id) {
+                Some(entry) => match self.spawn_project(&entry) {
+                    Ok(()) => {
+                        info!(
+                            id = %id,
+                            "[ProjectLoops] 项目 loop 已按最新配置重建（档位/人格热生效联动）"
+                        );
+                        restarted += 1;
+                    }
+                    Err(e) => error!(
+                        id = %id,
+                        "[ProjectLoops] 项目 loop 重建失败（重启网关时生效）: {e}"
+                    ),
+                },
+                None => {
+                    // 懒装配面（board-{pid}）或条目已删：stop 已在上方完成
+                    // （摘条目即终态——下次使用按新 config 懒重建），仅留痕。
+                    info!(
+                        id = %id,
+                        "[ProjectLoops] 项目 loop 已停止（懒装配面，随下次使用按最新配置重建）"
+                    );
+                }
+            }
+        }
+        restarted
+    }
+
     /// 启动全部项目 loop（gateway 装配期调用一次）。注册表缺失/损坏走
     /// lenient 读（空表），目录消失的项目 warn + skip 不炸启动。同时从
     /// meta sidecar 扫出归属索引。
@@ -1323,6 +1376,10 @@ impl nemesis_web::handlers::projects::ProjectsBridge for ProjectLoopManager {
 
     fn reload_provider_all(&self) {
         ProjectLoopManager::reload_providers(self);
+    }
+
+    fn restart_all_loops(&self) -> usize {
+        ProjectLoopManager::restart_all(self)
     }
 
     fn knowledge_config_path(&self, project_id: &str) -> Option<std::path::PathBuf> {

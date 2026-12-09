@@ -240,10 +240,15 @@ ws://127.0.0.1:49000/ws
   "module": "chat",
   "cmd": "send",
   "data": {
-    "content": "<FILE_OP>{\"operation\":\"file_write\",\"path\":\"/tmp/test.txt\",\"risk_level\":\"HIGH\"}</FILE_OP>"
+    "content": "<FILE_OP>{\"operation\":\"file_write\",\"path\":\"/tmp/test.txt\",\"risk_level\":\"HIGH\"}</FILE_OP>",
+    "session_id": "approval-e2e-1"
   }
 }
 ```
+
+> `session_id` 必带（2026-12-04 起）：无锚 chat.send（不带 session_id）会被
+> 服务端守卫拒绝并回 `system/error` 帧——web 聊天面「身份是持久化对话的代价」。
+> 同一轮测试的多条消息用同一个 session_id 保持会话连续。
 
 **auth_token**: 在 `onboard default --local` 的输出中获取（例如 `276793422`）
 

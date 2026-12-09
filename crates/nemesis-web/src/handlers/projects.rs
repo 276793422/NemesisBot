@@ -100,6 +100,18 @@ pub trait ProjectsBridge: Send + Sync {
     /// （绝不把能用的 loop 换成 NullProvider）。default no-op——bridge 侧
     /// 测试假件零改动。
     fn reload_provider_all(&self) {}
+    /// 重启全部在跑项目 loop（2026-12-05 档位热生效联动）：项目 loop 是
+    /// 常驻实例，不随主 Agent 重启——安全档位切换（`security.level.set`
+    /// apply）与人格激活（persona.activate）此前只覆盖主 loop，项目会话
+    /// 侧的安全管线/人格停留在装配期旧值。实现方对每个在跑项目 loop 走
+    /// stop + spawn 序列（spawn 构造期按盘上 config 重新裁决），显式重启
+    /// 不吃 panic 监督熔断计数；注册表无条目的懒装配 loop（board 派发面
+    /// `board-{pid}`）仅 stop——随下次派发按新 config 自动重建。返回实际
+    /// 重启数量（失败逐项 warn 不中断）。default 0——bridge 侧测试假件
+    /// 零改动。
+    fn restart_all_loops(&self) -> usize {
+        0
+    }
     /// 项目镜像 home 域知识库配置路径（知识库项目臂 2026-12-01，
     /// `knowledge.get/set` 项目臂消费）。实现方查镜像记录（kind=project +
     /// project_id 匹配）取 home_path → home 域构建器派生（与装配侧

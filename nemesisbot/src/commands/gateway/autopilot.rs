@@ -97,7 +97,7 @@ pub(crate) fn sweep_dispatch_timeouts(
     max_redispatch: u32,
 ) -> Vec<i64> {
     use crate::board_review::{
-        FailClassPolicy, latest_fail_class, pick_sweep_switch_target, redispatch_policy,
+        FailClassPolicy, pick_sweep_switch_target, redispatch_policy, resolve_latest_fail_class,
     };
 
     // B1.5 漏斗收编：竞态赢者落定三件套（原 sweep_fail_settle）与回流
@@ -220,7 +220,11 @@ pub(crate) fn sweep_dispatch_timeouts(
                 // 行 → 预选与臂内判定同源同值）；瞬态/无分类按原 worker 重试。
                 let switch_pre = offline_triggered
                     || matches!(
-                        latest_fail_class(
+                        resolve_latest_fail_class(
+                            // 列优先（批4-1）：此刻本 round 写回未落（记录仍
+                            // dispatched），列恒 NULL → 评论 parse 回落（此前
+                            // 轮次）；与臂内判定同源同值。
+                            &store.list_dispatches(record.issue_id).unwrap_or_default(),
                             &store.list_comments(record.issue_id).unwrap_or_default()
                         ),
                         Some(f) if redispatch_policy(f) != FailClassPolicy::TransientRetry
@@ -245,6 +249,49 @@ pub(crate) fn sweep_dispatch_timeouts(
                     let mut load = store.count_active_dispatch_by_worker().unwrap_or_default();
                     if let Some(slot) = load.get_mut(&rec_key) {
                         *slot = slot.saturating_sub(1);
+                    }
+                    // 超时豁免（满载互卡死锁根修）：load 里同样「已超时/离线
+                    // 过期」的其他 dispatched 记录是假占用——执行链活着会在
+                    // deadline 写回，超时即执行已死的证据，它们自己就是本
+                    // sweep 的待收场对象，不该阻塞本记录处置。不剔除的话，
+                    // 同 worker 多条孤儿互相占槽（cap=1 时 A 卡 B、B 卡 A），
+                    // sweep 永不处置 → 死锁（实录 2026-12-05：进程被杀留下
+                    // 双孤儿，NB-81/NB-82 每 20s 双暂缓循环永不解）。
+                    // - 判据与主判定同口径；`timeout_secs > 0` 前置：0=不限
+                    //   时没有「超时」概念（生产 0=关 sweep 不进来；测试用
+                    //   0 造「全部立即超时」夹具语义，豁免不生效保住满载闸
+                    //   测试面）；离线过期（OFFLINE_GRACE_SECS）是独立死亡
+                    //   证据，不受此前置约束。
+                    // - 遍历用现查（与 count 同源同时点），不用 tick 快照——
+                    //   同 tick 内先前记录可能已被 settle（快照还是
+                    //   dispatched），拿快照豁免会过度扣除真载荷槽位。
+                    // - record 自己已在上方扣除，不重复；未超时记录照常计数
+                    //   （worker 真载荷不被打扰）。TOCTOU 小窗同既有闸语义：
+                    //   load-shedding 启发式，不是正确性不变量。
+                    if timeout_secs > 0
+                        && let Ok(actives) = store.list_active_dispatches()
+                    {
+                        for other in actives.iter() {
+                            if other.task_id == record.task_id {
+                                continue;
+                            }
+                            let other_age = now.saturating_sub(other.dispatched_at.max(0) as u64);
+                            let other_offline = cluster
+                                .get_peer(&other.worker_id)
+                                .map(|p| !p.is_online())
+                                .unwrap_or(false);
+                            let other_expired = other_age >= timeout_secs
+                                || (other_offline && other_age >= OFFLINE_GRACE_SECS);
+                            if !other_expired {
+                                continue;
+                            }
+                            let other_key = cluster
+                                .canonical_peer_id(&other.worker_id)
+                                .unwrap_or_else(|| other.worker_id.clone());
+                            if let Some(slot) = load.get_mut(&other_key) {
+                                *slot = slot.saturating_sub(1);
+                            }
+                        }
                     }
                     if nemesis_workflow_core::selector::inflight_full(&load, &canonical, cap) {
                         // 去重：最后一条 system 评论已是满载暂缓说明 → 不
@@ -319,7 +366,8 @@ pub(crate) fn sweep_dispatch_timeouts(
         }
         // 失败分类 → 冻结类（unknown_side_effect / token_budget）不自动重派。
         let comments = store.list_comments(rec.issue_id).unwrap_or_default();
-        let fc = latest_fail_class(&comments);
+        let dispatches = store.list_dispatches(rec.issue_id).unwrap_or_default();
+        let fc = resolve_latest_fail_class(&dispatches, &comments);
         if fc.map(redispatch_policy) == Some(FailClassPolicy::Freeze) {
             sweep_freeze_park(
                 deps,
@@ -421,24 +469,35 @@ pub(crate) fn sweep_dispatch_timeouts(
                 );
             }
             Err(e) => {
-                // 重派失败：诚实留痕 + 回落评审链；estop 竞态窗口不回流
-                // （评审链自会按 estop 停车，push 无行为差）。
-                if let Err(ce) = store.add_comment(nemesis_board::NewComment {
-                    issue_id: rec.issue_id,
-                    author: nemesis_board::Actor::system("board-sweep"),
-                    content: format!(
-                        "🔁 {reason}；监察环自动重派 → {target} 失败：{e}；回落验收评审链定夺（task {}）。",
-                        rec.task_id
-                    ),
-                    parent_id: None,
-                    ctype: nemesis_board::CommentType::System,
-                }) {
-                    warn!("[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）", rec.issue_id);
-                }
-                let estop_now = deps.estop.is_engaged();
-                if !estop_now && nemesis_web::handlers::board::reflow_to_review(store, rec.issue_id)
-                {
-                    for_review.push(rec.issue_id);
+                // 派发 Err 三分诊（单实现）：estop / 竞态在途静默让位
+                // （评审链自会按 estop 停车、并发触发源数秒内自己发车——
+                // 对瞬时态写「回落评审链」评论是撒谎）；真失败诚实留痕 +
+                // 回落评审链。
+                match crate::board_review::triage_dispatch_err(
+                    deps,
+                    rec.issue_id,
+                    "sweep 自治重派",
+                    &e,
+                ) {
+                    crate::board_review::DispatchErrTriage::EstopFrozen => {}
+                    crate::board_review::DispatchErrTriage::RaceYield => {}
+                    crate::board_review::DispatchErrTriage::RealFailure => {
+                        if let Err(ce) = store.add_comment(nemesis_board::NewComment {
+                            issue_id: rec.issue_id,
+                            author: nemesis_board::Actor::system("board-sweep"),
+                            content: format!(
+                                "🔁 {reason}；监察环自动重派 → {target} 失败：{e}；回落验收评审链定夺（task {}）。",
+                                rec.task_id
+                            ),
+                            parent_id: None,
+                            ctype: nemesis_board::CommentType::System,
+                        }) {
+                            warn!("[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）", rec.issue_id);
+                        }
+                        if nemesis_web::handlers::board::reflow_to_review(store, rec.issue_id) {
+                            for_review.push(rec.issue_id);
+                        }
+                    }
                 }
             }
         }

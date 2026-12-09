@@ -2599,3 +2599,31 @@ fn verdict_missing_cert_with_abnormal_exit_aborts() {
         EventsStreamVerdict::Abort(_)
     ));
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261210-002 回归锁：compliance 裁剪态（默认关 opt-in）`eval hardening`
+// 必须诚实 bail 而非落入 windows-only match 的 unreachable! panic（此前
+// clap 变体无 cfg、cfg 前置臂不编译 → 退码 101，实机复现）。compliance 开态
+// 此路径不可达（前置臂 run_apply 处理），故 fn 上挂 not(feature="compliance")。
+// ---------------------------------------------------------------------------
+#[cfg(all(target_os = "windows", not(feature = "compliance")))]
+#[tokio::test]
+async fn hardening_without_compliance_bails_honestly() {
+    let action = EvalAction::Hardening {
+        report_dir: PathBuf::from(r"C:\definitely-not-a-report-dir"),
+        yes: true,
+        local: false,
+    };
+    let err = run(action, false)
+        .await
+        .expect_err("trimmed build must bail honestly, not panic");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("security-compliance"),
+        "bail 文案必须点名 feature 与恢复路径: {msg}"
+    );
+    assert!(
+        msg.contains("合规增强包"),
+        "bail 文案必须说明功能归属: {msg}"
+    );
+}

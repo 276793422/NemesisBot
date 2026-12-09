@@ -1494,9 +1494,15 @@ impl AgentLoop {
             Some(m) => m.to_string(),
             None => self.active_model.read().clone(),
         };
-        self.config_generation()
-            .map(|v| nemesis_types::capability::resolve_active_vision(&v, &active))
-            .unwrap_or_else(nemesis_types::capability::vision_default_allow)
+        let cfg = self.config_generation();
+        let model = cfg
+            .as_ref()
+            .map(|v| nemesis_types::capability::resolve_active_vision(v, &active))
+            .unwrap_or_else(nemesis_types::capability::vision_default_allow);
+        // （vision 闸 lane 感知）：模型级解析折入通道维度——CLI 型 lane
+        // 的 wire 载不了图，模型说支持也发不出去（此前 provider 4xx 才
+        // 暴露）。effective = 模型 ∧ 通道。
+        fold_lane_into_vision(model, lane_carries_images(cfg.as_deref(), &active))
     }
 
     /// per-model summarizer prefix-reuse switch (summarizer_prefix_reuse,
@@ -1703,4 +1709,84 @@ pub(crate) fn stream_concat_retry_from_value(config: Option<&serde_json::Value>)
         .and_then(|v| v.pointer("/agents/stream_concat_retry"))
         .and_then(|x| x.as_bool())
         != Some(false)
+}
+
+// ===========================================================================
+// （vision 闸 lane 感知）通道载图能力——模型级 vision 解析的通道折入
+// ===========================================================================
+
+/// 通道载图解析纯函数：active 模型条目的接入形态能否随请求承载图片
+/// 字节。协议推导与 provider 构造**同源**，且复刻生产两段式推导链：
+/// config 层把条目 `model` 归一成 provider 限定 ref（含 `/` → 前缀小写
+/// 直通；裸名 → `infer_provider_from_model` 补前缀，gateway ctx.rs 等
+/// 17 处生产构造点 `llm_ref = provider_name/model_name` 同款），factory
+/// 层 `resolve_provider_selection` 吃该 ref 裁决 ProviderType——CLI 前缀
+/// 早退 / 显式协议 / 前缀推断的优先级由该函数单点裁决，这里不复制判定
+/// 逻辑，杜绝「lane 判断与 factory 实际选路漂移」。
+///
+/// fail-open 放行（返回 true）：config 缺席 / 条目缺失 / model 字段为空 /
+/// 协议解析失败时保持现状（模型级解析独裁）——通道维度只在有把握时才
+/// 收窄能力，解析不出来不额外拦。HTTP 型 lane 恒 true（wire 本来就载图），
+/// 所以放行向量与旧行为逐字节兼容。
+pub(crate) fn lane_carries_images(cfg: Option<&serde_json::Value>, active_alias: &str) -> bool {
+    let Some(v) = cfg else {
+        return true;
+    };
+    let Some(entry) = nemesis_types::capability::find_model_entry(v, active_alias) else {
+        return true;
+    };
+    let model_field = entry
+        .get("model")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    if model_field.is_empty() {
+        return true;
+    }
+    // config 层同款归一（provider_resolver::resolve_from_model_config 的
+    // 拆分规则）：前缀段小写 + 裸名补推断前缀。
+    let llm_ref = if model_field.contains('/') {
+        let (prefix, rest) = model_field.split_once('/').unwrap_or(("", &model_field));
+        format!("{}/{}", prefix.to_lowercase(), rest)
+    } else {
+        format!(
+            "{}/{}",
+            nemesis_config::provider_resolver::infer_provider_from_model(&model_field),
+            model_field
+        )
+    };
+    let protocol = entry
+        .get("protocol")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let fc = nemesis_providers::factory::FactoryConfig {
+        llm_ref,
+        protocol,
+        ..Default::default()
+    };
+    match nemesis_providers::factory::resolve_provider_selection(&fc) {
+        Ok(sel) => sel.provider_type.carries_images(),
+        // 解析失败 = 通道维度无判据 → 放行（模型级 4xx 兜底不变）。
+        Err(_) => true,
+    }
+}
+
+/// 折入纯函数：effective = 模型 ∧ 通道。
+/// - 模型级判否（supported=false）→ 原样保留（来源归因不换手：判否
+///   原因是模型自身配置/探测，文案该说模型）；
+/// - 模型级放行 + 通道判否 → `supported=false, source=Lane`；
+/// - 其余（双方放行）→ 原样。
+pub(crate) fn fold_lane_into_vision(
+    model: nemesis_types::capability::VisionResolution,
+    lane_carries: bool,
+) -> nemesis_types::capability::VisionResolution {
+    if model.supported && !lane_carries {
+        nemesis_types::capability::VisionResolution {
+            supported: false,
+            source: nemesis_types::capability::VisionSource::Lane,
+        }
+    } else {
+        model
+    }
 }

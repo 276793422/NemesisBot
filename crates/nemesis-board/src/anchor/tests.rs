@@ -173,46 +173,123 @@ fn legacy_prose_pattern_still_installs() {
     assert_eq!(anchors.len(), 1);
 }
 
-/// FAIL 面编写诊断：prose 形模式未命中 → 明细带 ` # ` 提示；命中 / ASCII
-/// 纯模式未命中 → 不加（PASS 不噪音、无嫌疑不提示）。
+/// R3 反馈分流（NB-6，2026-12-02）worker 面契约：re: FAIL 恒为可执行指引
+///（把验收行补进交付评论——不分嫌疑，判定对象就是评论）；文件正则 FAIL
+/// 保持纯事实形态；编写诊断（疑似描述混入）不进任何 worker 文本。
 #[test]
-fn fail_detail_carries_prose_hint_only_for_prose_patterns() {
+fn fail_feedback_is_actionable_guidance_without_authoring_notes() {
     let ws = temp_workspace("prose-hint");
     let (prose, _, _) = parse_anchors("[CHECK] re:交付完成 包含测试报告");
     let results = run_anchors(&prose, &ws, "随便什么交付文本");
     assert!(!results[0].passed);
     assert!(
-        results[0].detail.contains("疑似描述混入") && results[0].detail.contains("` # `"),
-        "prose 模式 FAIL 必须带编写面诊断: {}",
+        results[0].detail.contains("你的交付评论必须包含一行匹配")
+            && results[0]
+                .detail
+                .contains("请把该验收行补进交付评论后重新交付"),
+        "re: FAIL 必须是可执行指引: {}",
+        results[0].detail
+    );
+    assert!(
+        !results[0].detail.contains("疑似描述混入"),
+        "编写诊断不得进 worker FAIL 文本: {}",
         results[0].detail
     );
 
     let results = run_anchors(&prose, &ws, "交付完成 包含测试报告");
     assert!(results[0].passed, "{}", results[0].detail);
     assert!(
-        !results[0].detail.contains("疑似描述混入"),
-        "PASS 不带提示: {}",
+        !results[0].detail.contains("你的交付评论"),
+        "PASS 不带指引: {}",
         results[0].detail
+    );
+
+    // ASCII 纯模式 FAIL 同带指引（恒定形态——可执行动作不因 pattern 长相变化）。
+    let (ascii, _, _) = parse_anchors("[CHECK] re:^done$");
+    let results = run_anchors(&ascii, &ws, "not done");
+    assert!(!results[0].passed);
+    assert!(
+        results[0]
+            .detail
+            .contains("请把该验收行补进交付评论后重新交付"),
+        "ASCII 模式 FAIL 同为可执行指引: {}",
+        results[0].detail
+    );
+
+    // 文件正则臂：纯事实形态（对象明确），无编写诊断无评论指引。
+    write_file(&ws, "out/a.md", "内容不含目标");
+    let (file_re, _, _) = parse_anchors("[CHECK] file:out/a.md re:完成 且有总结");
+    let results = run_anchors(&file_re, &ws, "");
+    assert!(!results[0].passed);
+    assert!(
+        results[0].detail.contains("文件未命中") && !results[0].detail.contains("疑似描述混入"),
+        "文件正则 FAIL 为纯事实: {}",
+        results[0].detail
+    );
+    assert!(
+        !results[0].detail.contains("你的交付评论"),
+        "文件锚点反馈不指向评论: {}",
+        results[0].detail
+    );
+}
+
+/// R3 反馈分流审计面契约：编写诊断（疑似描述混入）只由
+/// `render_anchor_authoring_notes` 产出（正则类 FAIL + prose 形模式），
+/// ASCII 模式 / PASS / 非正则类（contains:）零诊断。
+#[test]
+fn authoring_notes_render_only_for_prose_regex_failures() {
+    let ws = temp_workspace("authoring-notes");
+    let (prose, _, _) = parse_anchors("[CHECK] re:交付完成 包含测试报告");
+    let results = run_anchors(&prose, &ws, "随便什么交付文本");
+    assert!(!results[0].passed);
+    let notes = render_anchor_authoring_notes(&results);
+    assert!(
+        notes.contains("疑似描述混入") && notes.contains("` # `"),
+        "prose 正则 FAIL 须产编写诊断: {notes}"
     );
 
     let (ascii, _, _) = parse_anchors("[CHECK] re:^done$");
     let results = run_anchors(&ascii, &ws, "not done");
     assert!(!results[0].passed);
     assert!(
-        !results[0].detail.contains("疑似描述混入"),
-        "ASCII 纯模式无嫌疑不加提示: {}",
-        results[0].detail
+        render_anchor_authoring_notes(&results).is_empty(),
+        "ASCII 纯模式无嫌疑零诊断"
     );
 
-    // 文件正则臂同款：prose 模式未命中 → 提示进明细。
+    // PASS 零诊断（PASS 不噪音）。
+    let results = run_anchors(&prose, &ws, "交付完成 包含测试报告");
+    assert!(results[0].passed);
+    assert!(
+        render_anchor_authoring_notes(&results).is_empty(),
+        "PASS 零诊断"
+    );
+
+    // 非正则类（contains:）FAIL 不产编写诊断（关键词不是模式，无「混入」概念）。
+    let (contains, _, _) = parse_anchors("[CHECK] file:out/a.md contains:完成");
     write_file(&ws, "out/a.md", "内容不含目标");
-    let (file_re, _, _) = parse_anchors("[CHECK] file:out/a.md re:完成 且有总结");
-    let results = run_anchors(&file_re, &ws, "");
+    let results = run_anchors(&contains, &ws, "");
     assert!(!results[0].passed);
     assert!(
-        results[0].detail.contains("疑似描述混入"),
-        "文件正则臂 FAIL 同带诊断: {}",
-        results[0].detail
+        render_anchor_authoring_notes(&results).is_empty(),
+        "contains: 类 FAIL 零编写诊断"
+    );
+}
+
+/// worker 面端到端回归锁：render_anchor_failures（FAIL 短路评论体，
+/// gap → 重派反馈）含可执行指引形态，「疑似描述混入」永不出现。
+#[test]
+fn worker_facing_failure_rendering_carries_guidance_not_authoring_notes() {
+    let ws = temp_workspace("worker-facing-render");
+    let (prose, _, _) = parse_anchors("[CHECK] re:交付完成 包含测试报告");
+    let results = run_anchors(&prose, &ws, "随便什么交付文本");
+    let rendered = render_anchor_failures(&results);
+    assert!(
+        rendered.contains("你的交付评论必须包含一行匹配"),
+        "worker 面渲染须含可执行指引: {rendered}"
+    );
+    assert!(
+        !rendered.contains("疑似描述混入"),
+        "worker 面渲染不得出现编写诊断: {rendered}"
     );
 }
 
@@ -500,6 +577,16 @@ fn has_file_anchor_and_content_regex_predicate_matrix() {
     // 无锚点 / 空串 → false（零回归面：无锚点的单完全走旧路径）。
     assert!(!has_file_anchor("普通验收标准，无锚点行"));
     assert!(!has_file_anchor(""));
+    // exec 谓词（NB-52 修复②回归锁）：纯 exec / 混合含 exec → true；
+    // file:/re:/无锚点 → false。
+    assert!(has_exec_anchor("[CHECK] exec:cargo test"));
+    assert!(has_exec_anchor(
+        "[CHECK] file:out/plan.md exists\n[CHECK] exec:cargo test"
+    ));
+    assert!(!has_exec_anchor("[CHECK] re:交付完成"));
+    assert!(!has_exec_anchor("[CHECK] file:src/lib.rs exists"));
+    assert!(!has_exec_anchor("普通验收标准，无锚点行"));
+    assert!(!has_exec_anchor(""));
     // 非法正则的 re: 行回落语义项 → 不算锚点。
     assert!(!has_file_anchor("[CHECK] re:[非法正则"));
     // 路径不安全的 file: 行被解析期拒绝（回落语义项 + 告警）→ 不算锚点，
@@ -533,9 +620,11 @@ fn dual_root_fallback_exists_passes_with_note() {
     );
 }
 
-/// 主根命中 → 不查 fallback（优先语义：明细无「项目目录」字样）。
+/// 两根都有文件（无 code/）→ 项目目录优先命中并标注来源（归一化根链
+/// 根序：项目目录在工作区之前——档案管线合并产物是挂项目单子的主
+/// 落点，语义重于首跑件遗留物；旧「workspace 优先」形态已退役）。
 #[test]
-fn dual_root_primary_hit_skips_fallback() {
+fn dual_root_project_dir_takes_precedence() {
     let ws = temp_workspace("dual-ws-p");
     let proj = temp_workspace("dual-proj-p");
     write_file(&ws, "src/a.js", "primary");
@@ -544,13 +633,19 @@ fn dual_root_primary_hit_skips_fallback() {
     let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
     assert!(results[0].passed, "{}", results[0].detail);
     assert!(
-        !results[0].detail.contains("项目目录"),
-        "主根命中不得标注 fallback: {}",
+        results[0].detail.contains("项目目录"),
+        "项目目录优先命中必须标注来源: {}",
+        results[0].detail
+    );
+    assert!(
+        !results[0].detail.contains("执行根"),
+        "code/ 缺席时不得出现执行根标注: {}",
         results[0].detail
     );
 }
 
-/// 两根都缺席 → 失败，明细为主根侧错误（不泄露 fallback 探测噪声）。
+/// 两根都缺席 → 失败，明细为链首根侧错误（单一失败归因，不拼接逐根
+/// 探测噪声；无项目归属时链首 = 工作区，与旧单根行为一致）。
 #[test]
 fn dual_root_both_miss_fails_with_primary_detail() {
     let ws = temp_workspace("dual-ws-m");
@@ -558,8 +653,16 @@ fn dual_root_both_miss_fails_with_primary_detail() {
     let (anchors, _, _) = parse_anchors("[CHECK] file:src/missing.js exists");
     let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
     assert!(!results[0].passed, "{}", results[0].detail);
+    // 项目目录在场 = 链首根是项目目录（code/ 缺席），失败明细取链首根侧。
+    let proj_only = run_anchors(&anchors, &proj, "");
+    assert_eq!(
+        results[0].detail, proj_only[0].detail,
+        "失败明细 = 链首根（项目目录）侧"
+    );
+    // 无项目归属 = 链首根是工作区，与旧单根行为逐字节一致。
+    let no_proj = run_anchors_dual(&anchors, &ws, None, "");
     let legacy = run_anchors(&anchors, &ws, "");
-    assert_eq!(results[0].detail, legacy[0].detail, "失败明细 = 主根侧");
+    assert_eq!(no_proj[0].detail, legacy[0].detail, "失败明细 = 工作区侧");
 }
 
 /// FileContains：主根文件在但不含关键词、项目目录文件含 → 过（内容类
@@ -622,6 +725,179 @@ fn dual_root_content_regex_unaffected() {
         "## 结论\n交付完成，全部验收项达标",
     );
     assert!(hit[0].passed, "{}", hit[0].detail);
+}
+
+// ---------- 归一化根链：执行根（NB-6 十一轮锚点战争根修）----------
+
+/// NB-6 回归锁（2026-12-07 根序机械归一）：判据按 code/ 契约坐标系编写
+/// （`file:docs/prd.md`），worker 按契约落盘到 `<项目>/code/docs/prd.md`，
+/// workspace 与项目目录都没有该文件——旧双根 `[workspace, 项目目录]`
+/// 根本不含执行根，十一轮 FAIL → 11 次重写 → 挑战链 3 单全灭 → 阶梯③
+/// 项目级推倒重来。归一链下执行根置首，一次命中，明细带「执行根归一」
+/// 审计标记。
+#[test]
+fn normalized_chain_exec_root_hit_passes_with_marker() {
+    let ws = temp_workspace("norm-ws-exec");
+    let proj = temp_workspace("norm-proj-exec");
+    write_file(
+        &proj,
+        "code/docs/prd-variant-B.md",
+        "# PRD 变体 B\n\n按 code/ 树形契约交付。",
+    );
+    let (anchors, _, _) = parse_anchors("[CHECK] file:docs/prd-variant-B.md exists");
+    let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
+    assert!(
+        results[0].passed,
+        "契约落盘必须经执行根一次命中（十一轮 FAIL 根修）: {}",
+        results[0].detail
+    );
+    assert!(
+        results[0].detail.contains("执行根归一"),
+        "执行根命中明细必须带归一审计标记: {}",
+        results[0].detail
+    );
+}
+
+/// 归一链是旧双根的严格超集：文件只在 workspace（首跑件直写）而项目
+/// code/ 在场 → 链尾工作区根兜住，**不制造新 FAIL**；刀4b §3.6 卫生闸
+/// 起明细带「契约外落点」WARN 注记（判定不翻，可见性追加——旧单根
+/// 无契约知识故明细不再逐字节一致，刀1 逐字节断言随之退役）。
+#[test]
+fn normalized_chain_strict_superset_workspace_hit_warns_off_contract() {
+    let ws = temp_workspace("norm-ws-sup");
+    let proj = temp_workspace("norm-proj-sup");
+    write_file(&proj, "code/README.md", "# tree project");
+    write_file(&ws, "legacy/first-run.md", "首跑件直写主 workspace");
+    let (anchors, _, _) = parse_anchors("[CHECK] file:legacy/first-run.md exists");
+    let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
+    assert!(
+        results[0].passed,
+        "工作区根兜底不得缺席（严格超集）: {}",
+        results[0].detail
+    );
+    assert!(
+        results[0].detail.contains("契约外落点"),
+        "契约在场 + 命中非执行根必须带卫生闸 WARN 注记: {}",
+        results[0].detail
+    );
+    assert!(
+        results[0].detail.contains("不作失败判定"),
+        "WARN 注记必须声明不翻判定（诚实边界）: {}",
+        results[0].detail
+    );
+    assert!(
+        !results[0].detail.contains("执行根归一"),
+        "命中根是工作区，不得出现执行根标记: {}",
+        results[0].detail
+    );
+}
+
+/// §3.6 卫生闸场景 B（刀4b）：执行根命中但项目目录存在平铺旧版副本
+/// → PASS 保持 +「契约外副本在场」WARN（不冤枉守约者，也不静默放过
+/// 违例副本）。副本探测按存在性（旧版本同样算漂移风险），项目目录
+/// 命中的旧版本不拖累执行根谓词。
+#[test]
+fn normalized_chain_exec_root_hit_warns_contract_external_copy() {
+    let ws = temp_workspace("norm-ws-copy");
+    let proj = temp_workspace("norm-proj-copy");
+    write_file(&proj, "code/docs/prd.md", "# PRD v2（契约交付）");
+    write_file(&proj, "docs/prd.md", "# PRD 旧版平铺交付");
+    let (anchors, _, _) = parse_anchors("[CHECK] file:docs/prd.md exists");
+    let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
+    assert!(
+        results[0].passed,
+        "副本在场不得翻判定（WARN-only）: {}",
+        results[0].detail
+    );
+    assert!(results[0].detail.contains("执行根归一"));
+    assert!(
+        results[0].detail.contains("契约外副本"),
+        "执行根命中 + 违约副本必须带卫生闸 WARN: {}",
+        results[0].detail
+    );
+    assert!(
+        results[0].detail.contains("项目目录"),
+        "副本来源根必须可见: {}",
+        results[0].detail
+    );
+}
+
+/// §3.6 卫生闸场景 A（刀4b）：树形契约在场但只有平铺落点命中（档案
+/// 管线合并产物或首跑件直写，机械不可分）→ PASS 保持 +「契约外落点」
+/// WARN 注记。**不 FAIL 不重派**——判据机械改写原案经裁剪否决（NB-22
+/// 双根核验根修的存在前提），注记 = 机械可见性上限。
+#[test]
+fn normalized_chain_contract_present_flat_hit_warns_not_fails() {
+    let ws = temp_workspace("norm-ws-flatv");
+    let proj = temp_workspace("norm-proj-flatv");
+    write_file(&proj, "code/README.md", "# tree project");
+    write_file(
+        &proj,
+        "docs/prd.md",
+        "# 平铺交付（合并产物或违例，机械不可分）",
+    );
+    let (anchors, _, _) = parse_anchors("[CHECK] file:docs/prd.md exists");
+    let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
+    assert!(
+        results[0].passed,
+        "违约落点命中不得翻判定（档案管线合法性）: {}",
+        results[0].detail
+    );
+    assert!(results[0].detail.contains("项目目录"));
+    assert!(
+        results[0].detail.contains("契约外落点"),
+        "契约在场 + 平铺命中必须带卫生闸 WARN: {}",
+        results[0].detail
+    );
+    assert!(
+        results[0].detail.contains("档案管线合并产物"),
+        "不可分性声明必须在场（诚实边界）: {}",
+        results[0].detail
+    );
+    // 内容类同构：FileContains 平铺命中同样 WARN 不 FAIL。
+    let (anchors, _, _) = parse_anchors("[CHECK] file:docs/prd.md contains:平铺交付");
+    let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
+    assert!(results[0].passed, "{}", results[0].detail);
+    assert!(
+        results[0].detail.contains("契约外落点"),
+        "内容类契约外落点命中同带 WARN: {}",
+        results[0].detail
+    );
+}
+
+/// 内容类同构：FileContains 的关键词文件按契约落 code/docs/，执行根
+/// 置首一次命中；项目目录里的旧版本不拖累（谓词未命中不短路）。
+#[test]
+fn normalized_chain_content_class_exec_root_hit() {
+    let ws = temp_workspace("norm-ws-cc");
+    let proj = temp_workspace("norm-proj-cc");
+    write_file(&proj, "docs/api.md", "旧版无鉴权章节");
+    write_file(&proj, "code/docs/api.md", "## 鉴权\n\nBearer token 必填。");
+    let (anchors, _, _) = parse_anchors("[CHECK] file:docs/api.md contains:鉴权");
+    let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
+    assert!(results[0].passed, "{}", results[0].detail);
+    assert!(
+        results[0].detail.contains("执行根归一"),
+        "内容类执行根命中同带归一标记: {}",
+        results[0].detail
+    );
+}
+
+/// 执行根回落臂：项目目录存在但 code/ 缺席（旧平铺项目）→ 链中无执行
+/// 根，项目目录直命且不标执行根（回落语义，平铺项目零扰动）。
+#[test]
+fn normalized_chain_flat_project_falls_back_to_project_dir() {
+    let ws = temp_workspace("norm-ws-flat");
+    let proj = temp_workspace("norm-proj-flat");
+    write_file(&proj, "docs/plan.md", "# 平铺项目交付");
+    let (anchors, _, _) = parse_anchors("[CHECK] file:docs/plan.md exists");
+    let results = run_anchors_dual(&anchors, &ws, Some(&proj), "");
+    assert!(results[0].passed, "{}", results[0].detail);
+    assert!(
+        results[0].detail.contains("项目目录") && !results[0].detail.contains("执行根"),
+        "平铺项目回落项目目录且不标执行根: {}",
+        results[0].detail
+    );
 }
 
 // ---------- exec: 锚点（策略闸 / 超时 / 输出截断 / 跳过注记）----------
@@ -805,6 +1081,95 @@ fn exec_anchor_runs_in_project_root_when_present() {
     assert!(file_results[0].passed, "{}", file_results[0].detail);
 }
 
+/// exec 执行根 cwd 偏好（code/ 树形改造 #4）：锚点根下 `code/` 在场时
+/// cwd = code/（构建/测试命令的自然 cwd = 代码根）；缺席回落锚点根
+/// （旧平铺项目无损）。
+#[test]
+fn exec_anchor_cwd_prefers_code_dir_when_present() {
+    let ws = temp_workspace("exec-code-cwd");
+    // code/ 在场 + 标记文件只放 code/ 内——探针成功 = cwd 确实在 code/。
+    std::fs::create_dir_all(ws.join("code")).unwrap();
+    write_file(&ws, "code/marker.txt", "x");
+    let probe = if cfg!(windows) {
+        "if exist marker.txt (exit 0) else (exit 7)"
+    } else {
+        "test -f marker.txt"
+    };
+    let results = run_anchors_dual_ext(
+        &exec_anchor(probe),
+        &ws,
+        None,
+        "",
+        &ExecAnchorPolicy::Enabled { timeout_secs: 30 },
+    )
+    .0;
+    assert!(
+        results[0].passed,
+        "code/ 在场时 exec cwd 须为 code/: {}",
+        results[0].detail
+    );
+
+    // 回落臂：无 code/（旧平铺）→ cwd = 锚点根，标记文件放根。
+    let flat = temp_workspace("exec-flat-cwd");
+    write_file(&flat, "marker.txt", "x");
+    let results = run_anchors_dual_ext(
+        &exec_anchor(probe),
+        &flat,
+        None,
+        "",
+        &ExecAnchorPolicy::Enabled { timeout_secs: 30 },
+    )
+    .0;
+    assert!(
+        results[0].passed,
+        "无 code/ 时 exec cwd 须回落锚点根: {}",
+        results[0].detail
+    );
+}
+
+/// exec cwd 偏好 + project_root 双根组合：anchor_root 取项目目录在场
+/// 优先，再探其下 code/——workspace 根的 code/ 不参与（防跨根误判）。
+#[test]
+fn exec_anchor_cwd_code_dir_follows_project_root() {
+    let ws = temp_workspace("exec-code-ws");
+    let proj = temp_workspace("exec-code-proj");
+    // workspace 根 code/ 有标记；项目目录 code/ 无标记 → 探针失败证明
+    // cwd = proj/code/（不会回落 workspace 根的 code/）。
+    std::fs::create_dir_all(ws.join("code")).unwrap();
+    std::fs::create_dir_all(proj.join("code")).unwrap();
+    write_file(&ws, "code/marker.txt", "x");
+    let probe = if cfg!(windows) {
+        "if exist marker.txt (exit 0) else (exit 7)"
+    } else {
+        "test -f marker.txt"
+    };
+    let results = run_anchors_dual_ext(
+        &exec_anchor(probe),
+        &ws,
+        Some(&proj),
+        "",
+        &ExecAnchorPolicy::Enabled { timeout_secs: 30 },
+    )
+    .0;
+    assert!(
+        !results[0].passed,
+        "exec cwd 不得回落 workspace 根的 code/（anchor_root=项目目录在场优先）: {}",
+        results[0].detail
+    );
+
+    // 对照：标记放项目目录 code/ → 同一探针通过（cwd = proj/code/）。
+    write_file(&proj, "code/marker.txt", "x");
+    let results = run_anchors_dual_ext(
+        &exec_anchor(probe),
+        &ws,
+        Some(&proj),
+        "",
+        &ExecAnchorPolicy::Enabled { timeout_secs: 30 },
+    )
+    .0;
+    assert!(results[0].passed, "{}", results[0].detail);
+}
+
 /// exec/re 锚点不计入拓扑约束谓词（exec 锚点 worker 自证 + master
 /// 重放，跨节点安全；E2E-1 实证：exec 误计入 → 派发全体停车）。
 /// 只有 file: 三形态（存在/正则/包含）才是拓扑约束。
@@ -917,6 +1282,80 @@ fn exec_anchor_env_skips_when_tool_missing() {
             && results.1[0].contains("definitely-not-a-tool-xyz")
             && results.1[0].contains("不计失败"),
         "注记须带工具名与不计失败语义: {}",
+        results.1[0]
+    );
+}
+
+/// 环境型失败分类器（纯函数）：只认「项目清单缺失」窄特征（cargo 新旧
+/// 两形态 / npm / yarn / make）；宽泛的 no-such-file 类特征刻意不入表
+/// （会把真交付缺陷也豁免——宁漏勿滥）。
+#[test]
+fn env_mismatch_signature_classifier() {
+    assert_eq!(
+        env_mismatch_signature(&"error: could not find `Cargo.toml` in directory X".to_lowercase()),
+        Some("could not find `cargo.toml`")
+    );
+    assert_eq!(
+        env_mismatch_signature(&"error: could not find Cargo.toml in directory X".to_lowercase()),
+        Some("could not find cargo.toml")
+    );
+    assert_eq!(
+        env_mismatch_signature(&"npm error could not read package.json: enoent ...".to_lowercase()),
+        Some("could not read package.json")
+    );
+    assert_eq!(
+        env_mismatch_signature(&"error Couldn't find a package.json file in ...".to_lowercase()),
+        Some("couldn't find a package.json")
+    );
+    assert_eq!(
+        env_mismatch_signature(
+            &"make: *** No targets specified and no makefile found.  Stop.".to_lowercase()
+        ),
+        Some("no makefile found")
+    );
+    // 非「清单缺失」失败（真交付缺陷）不豁免——回落 FAIL 链。
+    assert_eq!(
+        env_mismatch_signature("assertion `left == right` failed at tests/x.rs:3"),
+        None
+    );
+    assert_eq!(
+        env_mismatch_signature("error[E0308]: mismatched types"),
+        None
+    );
+    assert_eq!(
+        env_mismatch_signature("no such file or directory: missing_test.rs"),
+        None
+    );
+}
+
+/// 环境型失败识别（NB-52 三连链修复③）：cargo 在无 Cargo.toml 的执行根
+/// 启动即败 = 执行根错位（非交付质量问题）→ EnvMismatch 同 EnvSkip 通道
+/// （不进结果组——无 FAIL 重派冤案；注记明示归因指路补挂项目）。cargo
+/// 缺席的环境 = 探针 EnvSkip 分支先行，本用例诚实跳过（环境不满足不假红）。
+#[test]
+fn exec_anchor_env_mismatch_when_manifest_missing() {
+    let ws = temp_workspace("exec-envmismatch");
+    let results = run_anchors_dual_ext(
+        &exec_anchor("cargo test"),
+        &ws,
+        None,
+        "",
+        &ExecAnchorPolicy::Enabled { timeout_secs: 60 },
+    );
+    if results.1.iter().any(|n| n.contains("环境依赖缺失")) {
+        return; // cargo 缺席 = EnvSkip 通道，非本用例形态（诚实跳过不假红）
+    }
+    assert!(
+        results.0.is_empty(),
+        "EnvMismatch 不得进结果组（无 FAIL 冤案）: {:?}",
+        results.0
+    );
+    assert_eq!(results.1.len(), 1, "须有诚实注记: {:?}", results.1);
+    assert!(
+        results.1[0].contains("环境不匹配")
+            && results.1[0].contains("非交付质量问题")
+            && results.1[0].contains("project_id"),
+        "注记须区分归因（环境错位非 worker 质量）并指路: {}",
         results.1[0]
     );
 }
@@ -1388,4 +1827,59 @@ fn required_checks_render_includes_rule_and_reason() {
     assert!(text.contains("未声明"));
     assert!(text.contains("`npm test`（规则 全局兜底）"));
     assert!(text.contains("被跳过"));
+}
+
+// ---------- R2 锚点契约块（NB-6 根修） ----------
+
+/// AC 无锚点 = None（prompt 字节与无锚点时一致，不破 prompt cache）。
+#[test]
+fn contract_block_none_without_anchors() {
+    assert!(anchor_contract_block(None).is_none());
+    assert!(anchor_contract_block(Some("")).is_none());
+    assert!(anchor_contract_block(Some("必须包含回归测试")).is_none());
+    // 无法解析的 [CHECK] 行回落语义项，不产出锚点 → 仍 None。
+    assert!(anchor_contract_block(Some("[CHECK] file:../outside exists")).is_none());
+}
+
+/// 单类锚点：契约段只渲染对应类别说明（re: 独占 / file: 三形态同段）。
+#[test]
+fn contract_block_renders_only_present_kinds() {
+    let re_only = anchor_contract_block(Some("[CHECK] re:交付完成 # 汇报结论")).unwrap();
+    assert!(re_only.contains("[验收锚点契约（系统注入，交付前必读）]"));
+    assert!(
+        re_only.contains("匹配的是你的**交付评论**文本"),
+        "{re_only}"
+    );
+    assert!(!re_only.contains("匹配的是**交付文件**"), "{re_only}");
+    assert!(!re_only.contains("exec: 锚点在锚点根目录"), "{re_only}");
+
+    let file_only = anchor_contract_block(Some(
+        "[CHECK] file:docs/api.md contains:鉴权\n[CHECK] file:src/lib.rs exists",
+    ))
+    .unwrap();
+    assert!(
+        file_only.contains("匹配的是**交付文件**的存在/内容"),
+        "{file_only}"
+    );
+    assert!(
+        !file_only.contains("匹配的是你的**交付评论**文本"),
+        "{file_only}"
+    );
+    assert!(!file_only.contains("exec: 锚点在锚点根目录"), "{file_only}");
+}
+
+/// 全类锚点：三类说明齐全 + 交付自检行 + 契约结束标记。
+#[test]
+fn contract_block_full_form_lists_all_kinds_and_selfcheck() {
+    let ac = "[CHECK] file:docs/api.md contains:鉴权\n\
+              [CHECK] re:交付完成\n\
+              [CHECK] exec:cargo test";
+    let b = anchor_contract_block(Some(ac)).unwrap();
+    assert!(b.contains("匹配的是你的**交付评论**文本"), "{b}");
+    assert!(b.contains("匹配的是**交付文件**的存在/内容"), "{b}");
+    assert!(b.contains("exec: 锚点在锚点根目录执行命令"), "{b}");
+    assert!(b.contains("自检对象必须与锚点对象一致"), "{b}");
+    assert!(b.contains("[契约结束]"), "{b}");
+    // 纯函数：同入参同输出（OnceLock/随机性回归防线）。
+    assert_eq!(b, anchor_contract_block(Some(ac)).unwrap());
 }

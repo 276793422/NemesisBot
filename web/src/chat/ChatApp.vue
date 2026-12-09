@@ -6,12 +6,30 @@
 // ② ChatPanel 仅被模板字符串引用（非代码引用），Rollup tree-shake 直接剔除。
 // 改为标准 SFC（<template> 构建期编译 + 显式组件引用）；登录卡复用
 // AuthOverlay（与 Dashboard 单一真相源，不再手搓重复登录表单）。
-import { onMounted } from 'vue'
+import { onMounted, watch } from 'vue'
 import AuthOverlay from '../components/AuthOverlay.vue'
 import ChatPanel from '../components/ChatPanel.vue'
 import { useAuthStore } from '../stores/auth'
+import { useSessionStore } from '../stores/session'
 
 const auth = useAuthStore()
+const sessionStore = useSessionStore()
+
+// standalone 页会话身份（2026-12-04 legacy 大桶根修）：无锚 chat.send 服务端
+// 已拒绝（web 聊天面「身份是持久化对话的代价」）——每浏览器在 localStorage
+// 持久化一个会话 sid，跨刷新续用同一会话。旧全局共享 legacy 大桶的「跨刷新
+// 续读」语义由浏览器级私有会话承接，且不再与其他访客/编排流量混居。挂载前
+// hydrate，保证 ChatPanel 首拉历史带锚（fetchList 不在 standalone 运行，
+// currentId 即身份，列表缺席无碍）。
+const SAVED_SID_KEY = 'nemesisbot_chat_session_id'
+const savedSid = localStorage.getItem(SAVED_SID_KEY)
+if (savedSid) sessionStore.switchTo(savedSid)
+watch(
+  () => sessionStore.currentId,
+  (sid) => {
+    if (sid) localStorage.setItem(SAVED_SID_KEY, sid)
+  },
+)
 
 onMounted(async () => {
   // Auto-login（与 App.vue 的 localStorage 分支同语义；桌面端 token 注入、

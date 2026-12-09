@@ -675,6 +675,16 @@ pub(crate) async fn init_services(
                     );
                 }),
             );
+            // 拦截处置闭环批2：mail 出口——告警事件直写 mail 插件档案库
+            // （security 分库 .eml，与框架无关且框架无法抹除的证据面，
+            // 用户裁定）。handle 缺席 = 静默跳过（静态槽派发时读取，热
+            // 装载成功后自动开始记录）；record 失败单条 warn 尽力而为。
+            nemesis_security::alert::register_outlet(
+                "mail",
+                Arc::new(|event: &nemesis_security::SecurityAlertEvent| {
+                    crate::gateway_alert_mail::deliver(event);
+                }),
+            );
             let hub_for_digest = web_server.event_hub().clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));

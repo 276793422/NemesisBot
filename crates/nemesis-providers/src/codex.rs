@@ -149,8 +149,20 @@ impl CodexProvider {
     ) -> serde_json::Value {
         let mut input_items = Vec::new();
         let mut instructions = String::new();
+        // 工具输出图缓冲（Phase 5 E2 同构，本 lane 视觉支持）：Responses wire
+        // 的 function_call_output.output 必须是字符串，图不能内嵌——工具结果
+        // 消息的图像 part 逐条缓冲，工具结果组结束（下一条非 tool-result
+        // 元素 / 流末）时合成一条 user message（input_image）插入，图照常
+        // 到达模型 vision 通路。无图像的消息流零变化（缓冲恒空，不插合成）。
+        let mut pending_tool_images: Vec<ContentPart> = Vec::new();
 
         for msg in messages {
+            let is_tool_result = msg.role == "tool" || msg.tool_call_id.is_some();
+            if !is_tool_result && !pending_tool_images.is_empty() {
+                // 工具结果组结束：先插合成 user 消息（图像），再排本条。
+                input_items.push(codex_hoisted_image_message(&pending_tool_images));
+                pending_tool_images.clear();
+            }
             match msg.role.as_str() {
                 "system" => {
                     // 多条 system 合并（非 last-wins 覆写）：hook 重呼会在
@@ -171,20 +183,24 @@ impl CodexProvider {
                 }
                 "user" => {
                     if let Some(ref tc_id) = msg.tool_call_id {
-                        // 同族降级（二次回归）：function_call_output
-                        // 的 output 必须是字符串，Parts 走文本视图 + 诚实注记
-                        //（Text 形态返回原串，字节不变；图像进 tool_result 属）。
+                        // function_call_output 的 output 必须是字符串：纯文本
+                        // 视图（`[图片: <path>]` 标注 part 随文本保留，模型能
+                        // 对应图与工具结果），图像缓冲待提升（下方合成消息）。
                         input_items.push(serde_json::json!({
                             "type": "function_call_output",
                             "call_id": tc_id,
-                            "output": msg.content.to_prompt_text_with_image_note()
+                            "output": msg.content.to_text()
                         }));
+                        buffer_image_parts(&msg.content, &mut pending_tool_images);
                     } else {
                         input_items.push(serde_json::json!({
                             "type": "message",
                             "role": "user",
-                            // 该 provider 未实现 vision 数组 → 图像按诚实降级
-                            "content": msg.content.to_prompt_text_with_image_note()
+                            // 视觉通路（codex lane 补齐）：带图 Parts →
+                            // input_text + input_image 数组（ Responses API
+                            // 官方形态）；无图保持字符串（字节不变，prompt
+                            // cache 前缀不动）。
+                            "content": codex_user_content_value(&msg.content)
                         }));
                     }
                 }
@@ -225,18 +241,24 @@ impl CodexProvider {
                 }
                 "tool" => {
                     if let Some(ref tc_id) = msg.tool_call_id {
-                        // 同族降级（二次回归）：function_call_output
-                        // 的 output 必须是字符串，Parts 走文本视图 + 诚实注记
-                        //（Text 形态返回原串，字节不变；图像进 tool_result 属）。
+                        // function_call_output 的 output 必须是字符串：纯文本
+                        // 视图（标注 part 随文本保留），图像缓冲待提升。
+                        // 携 tool_call_id 的 user 同构（上方 user 分支）。
                         input_items.push(serde_json::json!({
                             "type": "function_call_output",
                             "call_id": tc_id,
-                            "output": msg.content.to_prompt_text_with_image_note()
+                            "output": msg.content.to_text()
                         }));
+                        buffer_image_parts(&msg.content, &mut pending_tool_images);
                     }
                 }
                 _ => {}
             }
+        }
+
+        if !pending_tool_images.is_empty() {
+            // 流末仍挂着未提升图像（历史以工具结果收尾的罕见形态）——补插。
+            input_items.push(codex_hoisted_image_message(&pending_tool_images));
         }
 
         let effective_instructions = if instructions.is_empty() {
@@ -343,6 +365,84 @@ impl CodexProvider {
             // Timeout——21s 恒定超时误导排查两天）。
             .map_err(|e| transport_error("codex", model, &e))
     }
+}
+
+/// user message content 值（codex lane 视觉支持）：
+/// - 无图（`Text` 或纯 text Parts）→ 字符串文本视图，与历史 wire 字节一致
+///   （prompt cache 前缀不动）；
+/// - 带图 Parts → parts 数组：Text → `input_text`；Image → `input_image`
+///   （Responses API 官方 user message 视觉形态，data URI / Url 原样）。
+fn codex_user_content_value(content: &MessageContent) -> serde_json::Value {
+    let has_image = match content {
+        MessageContent::Parts(parts) => {
+            parts.iter().any(|p| matches!(p, ContentPart::Image { .. }))
+        }
+        MessageContent::Text(_) => false,
+    };
+    if !has_image {
+        return serde_json::Value::String(content.to_prompt_text_with_image_note());
+    }
+    let MessageContent::Parts(parts) = content else {
+        return serde_json::Value::String(content.to_prompt_text_with_image_note());
+    };
+    serde_json::Value::Array(
+        parts
+            .iter()
+            .map(|p| match p {
+                ContentPart::Text { text } => {
+                    serde_json::json!({ "type": "input_text", "text": text })
+                }
+                ContentPart::Image { image, detail } => codex_input_image_value(image, *detail),
+            })
+            .collect(),
+    )
+}
+
+/// `ContentPart::Image` → Responses API `input_image` 值（平铺形态——
+/// 与 chat/completions 的嵌套 `image_url` 对象不同，Responses 的
+/// image_url 是平铺字符串；Base64 → data URI，Url 原样；detail 透传）。
+fn codex_input_image_value(image: &ImageSource, detail: Option<ImageDetail>) -> serde_json::Value {
+    let url = match image {
+        ImageSource::Url(u) => u.clone(),
+        ImageSource::Base64 { media_type, data } => format!("data:{media_type};base64,{data}"),
+    };
+    let mut v = serde_json::json!({ "type": "input_image", "image_url": url });
+    if let Some(d) = detail {
+        v["detail"] = serde_json::json!(d);
+    }
+    v
+}
+
+/// 工具结果消息的图像 part 入缓冲（提升机制，见 build_request_body 注释）。
+fn buffer_image_parts(content: &MessageContent, buf: &mut Vec<ContentPart>) {
+    if let MessageContent::Parts(parts) = content {
+        buf.extend(
+            parts
+                .iter()
+                .filter(|p| matches!(p, ContentPart::Image { .. }))
+                .cloned(),
+        );
+    }
+}
+
+/// 工具结果组结束的合成 user message：`[工具输出图片]` 标注 + 全部缓冲图像
+/// 的 input_image（与 HttpCompat hoisting 语义一致——多图并一条合成消息）。
+fn codex_hoisted_image_message(images: &[ContentPart]) -> serde_json::Value {
+    let mut content = vec![serde_json::json!({
+        "type": "input_text",
+        "text": "[工具输出图片]",
+    })];
+    content.extend(images.iter().map(|p| match p {
+        ContentPart::Text { text } => {
+            serde_json::json!({ "type": "input_text", "text": text })
+        }
+        ContentPart::Image { image, detail } => codex_input_image_value(image, *detail),
+    }));
+    serde_json::json!({
+        "type": "message",
+        "role": "user",
+        "content": content,
+    })
 }
 
 /// Result of resolving a model name for the Codex backend.
@@ -754,24 +854,28 @@ fn parse_sse_text(text: &str, model: &str) -> Result<crate::types::LLMResponse, 
 /// SSE 聚合解析入口：读完整事件流文本后走 `parse_sse_text`。
 /// 本接口（`chat()`）本就等完整补全才返回，增量处理无收益；关键在请求侧
 /// `stream: true` 让响应头/事件块持续到达，绕开中转链路的墙钟超时。
+/// `deadline` = 读侧绝对墙钟线（`body_cap::read_deadline`）——SSE 聚合读
+/// 走 `chunk()` 循环，client 级 `.timeout()` 不兜底（NB-123），到线即
+/// Timeout（可重试/可故障转移）。
 async fn parse_sse_response(
     resp: reqwest::Response,
     model: &str,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<crate::types::LLMResponse, FailoverError> {
     // 中途断流：客户端超时→Timeout；其余读错误诚实携带根因链（同 send 臂）。
     // 成功体有帽（BUG-20261115-024）：超限中途断开→Unknown + 前缀锚（可重试）。
-    let text = crate::body_cap::read_success_body(resp)
-        .await
-        .map_err(|e| crate::body_cap::to_failover_error("codex", model, e))?;
+    let text = crate::body_cap::read_success_body_deadline(resp, deadline, "codex", model).await?;
     parse_sse_text(&text, model)
 }
 
 /// 响应解码（自 chat() 抽出，effort 降档重试跳复用同一分派）。
 /// Content-type 分派（流式线缆）：SSE 走聚合解析；
 /// application/json（服务端忽略 stream 回整包）走既有 json 路径。
+/// `deadline` 语义见 [`parse_sse_response`]（NB-123 同族收口）。
 async fn decode_codex_response(
     resp: reqwest::Response,
     model: &str,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<LLMResponse, FailoverError> {
     let content_type = resp
         .headers()
@@ -780,7 +884,7 @@ async fn decode_codex_response(
         .unwrap_or("")
         .to_ascii_lowercase();
     if content_type.contains("text/event-stream") {
-        return parse_sse_response(resp, model).await;
+        return parse_sse_response(resp, model, deadline).await;
     }
 
     // body 读取与 JSON 解析拆分：resp.json() 一步把
@@ -789,9 +893,7 @@ async fn decode_codex_response(
     // SSE 聚合路径早已 transport_error，此路径此前未对齐）。现传输失败
     // →transport_error（可重试）；解析失败→Format 带 body 摘要。
     // 成功体有帽（BUG-20261115-024）：超限中途断开→Unknown + 前缀锚。
-    let raw = crate::body_cap::read_success_body(resp)
-        .await
-        .map_err(|e| crate::body_cap::to_failover_error("codex", model, e))?;
+    let raw = crate::body_cap::read_success_body_deadline(resp, deadline, "codex", model).await?;
     let data: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| FailoverError::Format {
             provider: "codex".to_string(),
@@ -919,7 +1021,13 @@ impl LLMProvider for CodexProvider {
                         retry_after2,
                     ));
                 }
-                return decode_codex_response(resp2, &resolved_model).await;
+                return decode_codex_response(
+                    resp2,
+                    &resolved_model,
+                    // 重试跳复用同一读侧墙钟线（effort 降档重试与主跳同约束）。
+                    crate::body_cap::read_deadline(self.config.timeout_secs),
+                )
+                .await;
             }
             return Err(FailoverError::classify_http_error_body(
                 "codex",
@@ -930,7 +1038,14 @@ impl LLMProvider for CodexProvider {
             ));
         }
 
-        decode_codex_response(resp, &resolved_model).await
+        decode_codex_response(
+            resp,
+            &resolved_model,
+            // 读侧墙钟（NB-123 同族收口）：SSE 聚合/JSON 两臂的 chunk() 读
+            // 循环 client 级 .timeout() 不兜底，到线即 Timeout（可重试）。
+            crate::body_cap::read_deadline(self.config.timeout_secs),
+        )
+        .await
     }
 
     fn stream_preferred(&self, _model: &str) -> bool {

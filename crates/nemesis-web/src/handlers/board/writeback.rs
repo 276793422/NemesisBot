@@ -435,6 +435,15 @@ pub fn write_back_board_dispatch(
         );
     }
     let reported_error = status == "error" || delivery_guard_tripped;
+    // 失败分类合成（单一真相源，列与评论标记行共用）：worker 结构化产出
+    // 优先；空 + 交付守卫拦截 = 守卫合成值；两者皆无 = 无分类。
+    let fail_class_final = if !fail_class.is_empty() {
+        fail_class.to_string()
+    } else if delivery_guard_tripped {
+        "delivery_guard_terminal_text".to_string()
+    } else {
+        String::new()
+    };
 
     let terminal = if reported_error {
         dispatch_state::FAILED
@@ -443,6 +452,22 @@ pub fn write_back_board_dispatch(
     };
     match bstore.finish_dispatch(task_id, terminal) {
         Ok(true) => {
+            // v31 评论去 IPC 化（批 4）：写回终结即落 `fail_class` 结构化列
+            // ——失败 = worker 结构化产出 / 交付守卫合成值 / 空串（显式
+            // 未分类）；成功 = 空串（显式无失败分类）。消费端
+            // （resolve_latest_fail_class）列非 NULL 即权威、不做评论回扫：
+            // 空串把「本轮没有失败分类」也落成结构化事实。此前成功写回
+            // 不落列（NULL）→ 消费端回落评论回扫 → 历史轮次的冻结类失败
+            // （token_budget / security_denied）在人工处置后的新一轮评审
+            // FAIL 上复活、原类名再冻结一次（单据从此每次质量返工都被
+            // 旧类名劫持停车）。下方评论标记行只是人读镜像；NULL 行 =
+            // 列协议未覆盖的落定路径与升级前旧数据（消费端保留评论
+            // 回落）。列写失败不炸写回（评论镜像仍完整，消费端回落评论）。
+            if let Err(e) =
+                bstore.set_dispatch_outcome(task_id, Some(&fail_class_final), None, None)
+            {
+                warn!("[Gateway] board dispatch fail_class 列写入失败 (task_id={task_id}): {e}");
+            }
             // 派发账本收口（DONE→succeeded / FAILED→failed；幂等 CAS，
             // 重复写回不翻账）。账本未安装=零变化。
             nemesis_taskstore::ledger::settle_run(
@@ -471,10 +496,8 @@ pub fn write_back_board_dispatch(
                 } else {
                     format!("⛔ worker 汇报失败：\n\n{response}")
                 };
-                if !fail_class.is_empty() {
-                    c.push_str(&format!("\n\nfail_class: {fail_class}"));
-                } else if delivery_guard_tripped {
-                    c.push_str("\n\nfail_class: delivery_guard_terminal_text");
+                if !fail_class_final.is_empty() {
+                    c.push_str(&format!("\n\nfail_class: {fail_class_final}"));
                 }
                 (CommentType::Comment, c)
             } else if nemesis_board::parse_delivery_report(response).is_some() {

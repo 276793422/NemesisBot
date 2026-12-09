@@ -286,6 +286,46 @@ fn network_rule_raw_fallback_keeps_url_style_patterns() {
     assert!(!match_network_rule("*.github.com", ""));
 }
 
+// ---- glob_contains / find_keyword_verb_position 词边界（2026-12-04）----
+
+#[test]
+fn test_glob_contains_format_param_boundary() {
+    // ABAC 内层载荷规则匹配（auditor interpreter_inner 唯一消费点）：
+    // `format *` 子串语义下参数位 `-Format o` 是格式化参数不是磁盘
+    // 格式化命令，不命中（与 command.rs 守卫词表同一不变量单一真相源）。
+    let payload = "(get-filehash docs/prd.md -algorithm sha256).hash; (get-filehash tests/gui-smoke.ps1 -algorithm sha256).hash; get-date -format o";
+    assert!(
+        !glob_contains("format *", payload),
+        "-Format 参数位不得命中 format * deny 规则"
+    );
+    // 动词位维持拦截：命令首词 / 复合段非首词
+    assert!(glob_contains("format *", "format c: /q"));
+    assert!(glob_contains("format *", "echo x && format d: /y"));
+    // 参数位在前、动词位在后：跳过参数位后仍须命中
+    assert!(glob_contains(
+        "format *",
+        "get-date -format o; format e: /q"
+    ));
+    // 其余段维持纯子串语义（词边界特例仅 format）
+    assert!(glob_contains(
+        "rm -r*",
+        "import os; os.system('rm -rf /data')"
+    ));
+    assert!(!glob_contains("rm -r*", "import os; os.system('ls /data')"));
+}
+
+#[test]
+fn test_find_keyword_verb_position_boundary_arms() {
+    assert_eq!(find_keyword_verb_position("format c:", "format "), Some(0));
+    assert_eq!(find_keyword_verb_position("-format o", "format "), None);
+    // 参数位在前：跳过后命中动词位（返回偏移相对整串）
+    assert_eq!(
+        find_keyword_verb_position("x -format o; format c:", "format "),
+        Some(13)
+    );
+    assert_eq!(find_keyword_verb_position("no hit here", "format "), None);
+}
+
 // ---- （#37 实例级权限）match_resource_rule ----
 
 #[test]

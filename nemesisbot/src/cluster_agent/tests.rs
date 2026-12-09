@@ -180,6 +180,7 @@ fn make_build_context_task(task_id: &str) -> ClusterTask {
         async_usage_stash: None,
         mandate: None,
         dispatch_generation: None,
+        board_unattended: None,
         created_at: chrono::Local::now().to_rfc3339(),
     }
 }
@@ -563,6 +564,7 @@ mod loop_e2e {
             async_usage_stash: None,
             mandate: None,
             dispatch_generation: None,
+            board_unattended: None,
             created_at: chrono::Local::now().to_rfc3339(),
         }
     }
@@ -999,6 +1001,7 @@ mod loop_e2e {
             "success",
             "done-work",
             "",
+            false,
             None,
             None,
             None,
@@ -1262,6 +1265,7 @@ mod wave_b {
             async_usage_stash: None,
             mandate: None,
             dispatch_generation: None,
+            board_unattended: None,
             created_at: chrono::Local::now().to_rfc3339(),
         }
     }
@@ -2260,6 +2264,95 @@ fn test_classify_exec_fallback_environmental_features() {
 }
 
 // ---------------------------------------------------------------------------
+// 批3 安全拦截处置闭环：deny 证据扫描 + fail_class 置顶覆盖
+// ---------------------------------------------------------------------------
+
+/// deny 签名在 tool 轮 = 执行证据（deny 文本回灌对话是模型能看到它的前提）。
+#[test]
+fn test_history_saw_security_denial_tool_turn() {
+    let history = vec![
+        make_turn("user", "干活", vec![]),
+        make_turn("assistant", "调工具", vec![]),
+        make_turn(
+            "tool",
+            "⛔ SECURITY BLOCKED [layer:command|policy:deny_list] 命令被拒绝\nDo NOT retry the same call unchanged.",
+            vec![],
+        ),
+        make_turn("assistant", "已按反馈改道，任务完成", vec![]),
+    ];
+    assert!(super::history_saw_security_denial(&history));
+}
+
+/// assistant/user 轮的引用不认：模型复述/告知用户的文本不算执行证据
+/// （防「模型讨论 deny」误触发）。
+#[test]
+fn test_history_saw_security_denial_non_tool_turn_ignored() {
+    let history = vec![
+        make_turn(
+            "assistant",
+            "操作被拒绝：⛔ SECURITY BLOCKED [layer:command|policy:x]，已按您的意志跳过",
+            vec![],
+        ),
+        make_turn("user", "好的，⛔ SECURITY BLOCKED 是什么意思？", vec![]),
+    ];
+    assert!(!super::history_saw_security_denial(&history));
+}
+
+/// 干净历史 / 空历史 = false（兼容不变）。
+#[test]
+fn test_history_saw_security_denial_clean_history() {
+    assert!(!super::history_saw_security_denial(&[]));
+    let clean = vec![
+        make_turn("user", "干活", vec![]),
+        make_turn("tool", "命令执行成功，退出码 0", vec![]),
+        make_turn("assistant", "完成", vec![]),
+    ];
+    assert!(!super::history_saw_security_denial(&clean));
+}
+
+/// deny 证据置顶覆盖：error + deny 证据 → security_denied（优先于
+/// ESCALATION_MARKER 系统前缀——deny 循环升级时两者同场，安全拦截归因
+/// 必须赢，否则落 escalation 的换节点策略继续盲重派）。
+#[test]
+fn test_resolve_fail_class_denial_overrides_escalation() {
+    let fc = super::resolve_fail_class(
+        "error",
+        &format!(
+            "{}exec 在本任务中已 6 次报相同错误…",
+            nemesis_agent::turn_guard::ESCALATION_MARKER
+        ),
+        "",
+        true,
+    );
+    assert_eq!(fc, Some("security_denied"));
+    // 六词自报桥同样被覆盖（系统逐字证据 > 模型自述）。
+    let fc2 = super::resolve_fail_class("error", "失败类别：参数问题 改不动", "", true);
+    assert_eq!(fc2, Some("security_denied"));
+}
+
+/// 无 deny 证据 = 既有分类链原样（兼容不变）；success + deny 证据 =
+/// None（success-with-deny 温和报告路径不由 fail_class 承载，归 A 端
+/// 评论扫描停车臂）。
+#[test]
+fn test_resolve_fail_class_without_denial_unchanged() {
+    let fc = super::resolve_fail_class(
+        "error",
+        "",
+        &format!(
+            "{}exec 在本任务中已 6 次报相同错误…",
+            nemesis_agent::turn_guard::ESCALATION_MARKER
+        ),
+        false,
+    );
+    assert_eq!(fc, Some("escalation"));
+    assert_eq!(
+        super::resolve_fail_class("success", "已交付", "", true),
+        None,
+        "success 回调不落 fail_class（既有语义）；deny 归 A 端停车臂"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // （集群无人值守硬化）：重派入口拒接判定（session_budget_rejection）
 // ---------------------------------------------------------------------------
 
@@ -2389,6 +2482,7 @@ mod wave_d {
             async_usage_stash: None,
             mandate: None,
             dispatch_generation: None,
+            board_unattended: None,
             created_at: chrono::Local::now().to_rfc3339(),
         }
     }
@@ -3456,6 +3550,7 @@ fn prof_task(slug: Option<&str>) -> ClusterTask {
         async_usage_stash: None,
         mandate: None,
         dispatch_generation: None,
+        board_unattended: None,
         created_at: chrono::Local::now().to_rfc3339(),
     }
 }
@@ -3463,11 +3558,26 @@ fn prof_task(slug: Option<&str>) -> ClusterTask {
 #[test]
 fn task_prompt_no_profession_keeps_prefix_unchanged() {
     let agent_loop = make_loop_without_session_store();
+    // 标准有效性闸批 1：无职能子单也注入宿主环境事实段（非职能任务同样
+    // 按宿主能力执行判据）——稳定前缀本身字节不变（prompt cache 契约），
+    // 环境段以分隔符追加、职能契约缺席。
     let cfg = super::task_system_prompt(&make_test_config(), &agent_loop, &prof_task(None));
-    assert_eq!(cfg.system_prompt.as_deref(), Some("test"));
-    // 空白 slug 同样走零成本路径（派发端理论不产生，防御臂）。
+    let prompt = cfg.system_prompt.as_deref().expect("Some");
+    assert!(prompt.starts_with("test\n\n---\n\n"), "{prompt}");
+    assert!(prompt.contains("# 宿主执行环境事实"), "{prompt}");
+    assert!(
+        !prompt.contains("# 执行职能"),
+        "无职能不得带职能契约：{prompt}"
+    );
+    // 空白 slug 同样走环境段注入路径（派发端理论不产生，防御臂）。
     let cfg = super::task_system_prompt(&make_test_config(), &agent_loop, &prof_task(Some("  ")));
-    assert_eq!(cfg.system_prompt.as_deref(), Some("test"));
+    let prompt = cfg.system_prompt.as_deref().expect("Some");
+    assert!(prompt.starts_with("test\n\n---\n\n"), "{prompt}");
+    assert!(prompt.contains("# 宿主执行环境事实"), "{prompt}");
+    assert!(
+        !prompt.contains("# 执行职能"),
+        "空白 slug 不得带职能契约：{prompt}"
+    );
 }
 
 #[test]

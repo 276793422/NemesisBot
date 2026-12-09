@@ -3948,6 +3948,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
  "tracing",
 ]
 
@@ -4931,6 +4932,7 @@ version = "0.1.0"
 dependencies = [
  "nemesis-board",
  "nemesis-config",
+ "nemesis-path",
  "nemesis-prompts",
  "nemesis-taskstore",
  "nemesis-utils",
@@ -7652,6 +7654,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "futures",
+ "notify",
  "reqwest",
  "serde_json",
  "tempfile",

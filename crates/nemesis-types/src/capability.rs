@@ -469,7 +469,9 @@ pub struct VisionResolution {
     pub source: VisionSource,
 }
 
-/// vision 判定来源。解析序（钉死）：`User > Probe > Name > DefaultAllow`。
+/// vision 判定来源。解析序（钉死）：`User > Probe > Name > DefaultAllow`，
+/// 之后经 lane 折入（折入点在 nemesis-agent `current_vision_override`——
+/// types 不依赖 providers，通道维度在那边消费 `ProviderType::carries_images`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisionSource {
     /// config.json 条目 `vision`——用户钉死，最大权威（宽容解析，
@@ -483,6 +485,11 @@ pub enum VisionSource {
     /// 由 provider 4xx 兜底 + 错误文案提示可跑 `model probe` 实测或钉
     /// `vision: "no"`。
     DefaultAllow,
+    /// 通道级判否：模型层面说支持，但当前接入形态的 wire 载不了图
+    /// （CLI 型三 lane——模型在用户本机 CLI 里跑，图片字节没有上行
+    /// 通路）。只在模型级放行 + 通道判否时出现；模型级判否保留自己的
+    /// source（原因归因不换手）。
+    Lane,
 }
 
 impl VisionSource {
@@ -492,6 +499,7 @@ impl VisionSource {
             VisionSource::Probe => "probe",
             VisionSource::Name => "name",
             VisionSource::DefaultAllow => "default_allow",
+            VisionSource::Lane => "lane",
         }
     }
 }

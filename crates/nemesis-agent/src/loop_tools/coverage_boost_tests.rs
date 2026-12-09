@@ -18,12 +18,13 @@ async fn test_message_tool_pure_extraction() {
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
 
     // JSON content 提取；工具本体零投递零置位（callback 机制已随
-    // BUG-20261126-100 清理退役，投递由 loop 侧接线点完成）。
+    // BUG-20261126-100 清理退役，投递由 loop 侧接线点完成）。结果带
+    // 投递确认前缀（BUG-20261210-009）。
     let result = tool
         .execute(r#"{"content": "test message"}"#, &ctx)
         .await
         .unwrap();
-    assert_eq!(result, "test message");
+    assert_eq!(result, format!("{}test message", MID_REPLY_RESULT_PREFIX));
 }
 
 #[tokio::test]
@@ -37,7 +38,7 @@ async fn test_message_tool_empty_context_channels_ignored() {
         .execute(r#"{"content": "fallback test"}"#, &ctx)
         .await
         .unwrap();
-    assert_eq!(result, "fallback test");
+    assert_eq!(result, format!("{}fallback test", MID_REPLY_RESULT_PREFIX));
 }
 
 #[tokio::test]
@@ -53,13 +54,14 @@ async fn test_message_tool_rpc_formatting() {
     assert!(formatted.contains("[rpc:test-correlation-123]"));
     assert!(formatted.contains("response"));
 
-    // Test execution——工具本体不做前缀（接线点投递干净文本；前缀格式化
-    // 只在 rpc 通道响应路径由 finish_message 消费）。
+    // Test execution——工具本体不做 RPC 前缀（接线点投递干净文本；RPC
+    // 格式化只在 rpc 通道响应路径由 finish_message 消费）。结果带投递
+    // 确认前缀（BUG-20261210-009）。
     let result = tool
         .execute(r#"{"content": "response"}"#, &ctx)
         .await
         .unwrap();
-    assert_eq!(result, "response");
+    assert_eq!(result, format!("{}response", MID_REPLY_RESULT_PREFIX));
     assert!(!result.contains("[rpc:"));
 }
 
@@ -138,7 +140,7 @@ async fn test_list_empty_directory() {
 
 #[tokio::test]
 async fn test_sleep_tool() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
 
     // Test with seconds (minimum 1 second)
@@ -153,7 +155,7 @@ async fn test_sleep_tool() {
 
 #[tokio::test]
 async fn test_sleep_tool_invalid_duration() {
-    let tool = SleepTool;
+    let tool = SleepTool::default();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
 
     // Test with invalid duration (should still work but handle parsing)
@@ -246,7 +248,9 @@ mod message_tool_edge_cases {
         let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
 
         let result = tool.execute(r#"{"content": ""}"#, &ctx).await.unwrap();
-        assert_eq!(result, "");
+        // 空载荷同带前缀（BUG-20261210-009：前缀在场 = execute 真跑过；
+        // 接线点 filter 空白载荷不投递）。
+        assert_eq!(result, MID_REPLY_RESULT_PREFIX);
     }
 
     #[tokio::test]

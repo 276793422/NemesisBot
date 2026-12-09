@@ -27,8 +27,10 @@ use nemesis_board::models::{
     CommentType, IssueStatus, NewComment, NewNotification, Touchpoint, TouchpointKind,
     TouchpointStatus, notification_kind,
 };
-use nemesis_board::touchpoint::{TouchpointAuditEvent, default_action_for};
-use nemesis_config::{AttendanceMode, BoardAttendanceConfig};
+use nemesis_board::touchpoint::{
+    TouchpointAuditEvent, default_action_for, default_action_for_payload,
+};
+use nemesis_config::BoardAttendanceConfig;
 
 use super::*;
 
@@ -103,22 +105,19 @@ pub(crate) fn blocking_cap_ms(cfg: &BoardAttendanceConfig) -> i64 {
 
 /// 无人值守三态解析（计划 §4）：任务级 `Some` > 项目级 `Some` > 全局
 /// mode；None = 未表态逐级继承。任务级覆盖是建单时的一次性意志，项目级
-/// 是「别再问我」的就地翻转落点。
+/// 是「别再问我」的就地翻转落点。优先级顺序单一真相源 =
+/// [`BoardAttendanceConfig::resolve_unattended_pure`]（workflow-core 派发
+/// 臂同源消费）——本函数只承载 store 查表。
 pub fn resolve_unattended(
     store: &BoardStore,
     issue: &nemesis_board::models::Issue,
     cfg: &BoardAttendanceConfig,
 ) -> Result<bool, String> {
-    if let Some(u) = issue.unattended {
-        return Ok(u);
-    }
-    if let Some(pid) = issue.project_id {
-        let project = store.get_project(pid)?; // 行缺失 = Err（诚实失败）
-        if let Some(u) = project.unattended {
-            return Ok(u);
-        }
-    }
-    Ok(cfg.normalized_mode()? == AttendanceMode::Unattended)
+    let project_flag = match issue.project_id {
+        Some(pid) => store.get_project(pid)?.unattended, // 行缺失 = Err（诚实失败）
+        None => None,
+    };
+    cfg.resolve_unattended_pure(issue.unattended, project_flag)
 }
 
 fn audit_has(audit_json: &str, action: &str) -> bool {
@@ -142,6 +141,10 @@ fn system_actor() -> Actor {
 fn default_action_note(action: &str) -> &'static str {
     match action {
         "proceed_current_version" => "按当前版本继续",
+        // 标准确认（批 3）两值：扩展沉默即砍（只按用户原话范围干）；
+        // 纯缺口沉默即接受（缺口已留档，评审复评时如实知会）。
+        "cut_expansions" => "砍掉超范围扩展，只按用户原话范围重新拆解",
+        "proceed_with_gaps" => "接受缺口继续（缺口已留档）",
         _ => "按草案继续发车（假设清单已留档）",
     }
 }
@@ -198,7 +201,32 @@ fn kind_label(kind: TouchpointKind) -> &'static str {
     match kind {
         TouchpointKind::Spec => "规格确认",
         TouchpointKind::Prototype => "原型评审",
+        TouchpointKind::Criteria => "标准确认",
     }
+}
+
+/// 标准确认卡挂卡（批 3 统一入口）：create_touchpoint_card 薄包装，
+/// deadline 按 criteria 窗换算（12h；0=不超时）。payload 形态两臂：
+/// prd_review `{"origin":"prd_review","gaps":[...],"intercepted":...}` /
+/// plan_confirm `{"origin":"plan_confirm","gaps":[...],"expansions":[...],
+/// "plan_id":...}`——由调用方（评审闸 / 拆解闸）组装。
+pub fn create_criteria_card(
+    store: &BoardStore,
+    cfg: &BoardAttendanceConfig,
+    actor: &Actor,
+    issue_id: i64,
+    project_id: Option<i64>,
+    payload: &str,
+) -> Result<Touchpoint, String> {
+    create_touchpoint_card(
+        store,
+        actor,
+        issue_id,
+        project_id,
+        TouchpointKind::Criteria,
+        payload,
+        deadline_from_cfg(now_ms(), cfg, TouchpointKind::Criteria),
+    )
 }
 
 /// 无人值守直通挂卡（无人值守是默认态——卡照建、照按默认收口，全程
@@ -247,10 +275,11 @@ pub fn create_and_default_touchpoint(
 // ---------------------------------------------------------------------------
 
 /// 人工动作词表（`workbench.respond` 的 `action`）：
-/// `confirm` / `revise_spec` / `rework_local` / `cancel` / `mute`。
+/// `confirm` / `revise_spec` / `rework_local` / `cut_expansions`（标准
+/// 确认专用：砍掉 AI 超范围扩展，只按用户原话范围干） / `cancel` / `mute`。
 /// 返回收口后的触点 + 承载单状态。
 pub fn respond_touchpoint(
-    store: &BoardStore,
+    store: &Arc<nemesis_board::BoardStore>,
     cfg: &BoardAttendanceConfig,
     actor: &Actor,
     touchpoint_id: i64,
@@ -271,10 +300,13 @@ pub fn respond_touchpoint(
         "confirm" => respond_confirm(store, actor, &tp),
         "revise_spec" => respond_revise_spec(store, cfg, actor, &tp, &issue, payload),
         "rework_local" => respond_rework_local(store, cfg, actor, &tp, &issue, payload),
+        "cut_expansions" if tp.kind == TouchpointKind::Criteria => {
+            respond_cut_expansions(store, cfg, actor, &tp, &issue, payload)
+        }
         "cancel" => respond_cancel(store, actor, &tp, payload),
         "mute" => respond_mute(store, actor, &tp, &issue),
         other => Err(format!(
-            "未知触点动作 \"{other}\"（可选：confirm / revise_spec / rework_local / cancel / mute）"
+            "未知触点动作 \"{other}\"（可选：confirm / revise_spec / rework_local / cut_expansions / cancel / mute）"
         )),
     }
 }
@@ -298,7 +330,13 @@ fn respond_confirm(
         parent_id: None,
         ctype: CommentType::System,
     })?;
-    store.transition_issue(tp.issue_id, settled_issue_status(tp.kind), actor)?;
+    // criteria 不走通用落位：承载单处置按 origin 分臂在续跑侧裁决
+    // （prd_review → 复评收货 done；plan_confirm → 持有计划发车、父单
+    // 留 in_review 等子单回流）。通用落位会先动状态、续跑侧再动一次
+    // = 状态机冲突，故跳过。
+    if tp.kind != TouchpointKind::Criteria {
+        store.transition_issue(tp.issue_id, settled_issue_status(tp.kind), actor)?;
+    }
     fire_resume(&TouchpointResume {
         issue_id: tp.issue_id,
         touchpoint_id: tp.id,
@@ -388,10 +426,11 @@ fn respond_rework_local(
         .get("recheck")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if tp.kind == TouchpointKind::Prototype {
-        // 原型臂：不重挂本卡——落账后交恢复钩子证据回灌重派（机器闸
-        // 复验取代人工复验，P3 语义），熔断计数跨卡求和。
-        return respond_rework_local_prototype(store, cfg, actor, tp, issue, reason, recheck);
+    if tp.kind != TouchpointKind::Spec {
+        // 原型/标准确认臂：不重挂本卡——落账后交恢复钩子（原型=证据回灌
+        // 重派；标准确认=按否决原因注入指令重拆/重评），机器闸复验取代
+        // 人工复验，熔断计数跨同 kind 卡求和。
+        return respond_rework_local_machine_gate(store, cfg, actor, tp, issue, reason, recheck);
     }
     // spec 臂：同触点行内重挂（原载荷原版本），否决计数行内累计。
     if veto_meltdown(tp.veto_rounds + 1, cfg) {
@@ -437,12 +476,13 @@ fn respond_rework_local(
     respond_result(store, tp.id)
 }
 
-/// prototype 局部返工臂：熔断计数 = 本单全部原型触点的 veto_rounds 求
-/// 和 +1（每次机器周期挂新卡、卡内计数恒从 0 起，跨卡求和才反映真实
-/// 否决轮数——「改完再看」复验诉求随否决落账，机器闸复验时经
-/// [`latest_rework_recheck`] 读取）；落账 VetoedLocal 后触发恢复钩子
-/// 证据回灌重派，**不重挂本卡**。
-fn respond_rework_local_prototype(
+/// 原型/标准确认局部返工臂（机器闸复验语义）：熔断计数 = 本单全部**同
+/// kind** 触点的 veto_rounds 求和 +1（每次机器周期挂新卡、卡内计数恒从
+/// 0 起，跨卡求和才反映真实否决轮数——「改完再看」复验诉求随否决落账，
+/// 机器闸复验时经 [`latest_rework_recheck`] 读取）；落账 VetoedLocal 后
+/// 触发恢复钩子（prototype=证据回灌重派 / criteria=注入指令重拆重评），
+/// **不重挂本卡**。
+fn respond_rework_local_machine_gate(
     store: &BoardStore,
     cfg: &BoardAttendanceConfig,
     actor: &Actor,
@@ -455,7 +495,7 @@ fn respond_rework_local_prototype(
         .list_touchpoints_by_issue(tp.issue_id)
         .unwrap_or_default()
         .iter()
-        .filter(|t| t.kind == TouchpointKind::Prototype)
+        .filter(|t| t.kind == tp.kind)
         .map(|t| t.veto_rounds)
         .sum();
     if veto_meltdown(rounds_before + 1, cfg) {
@@ -501,9 +541,72 @@ fn respond_rework_local_prototype(
     respond_result(store, tp.id)
 }
 
+/// 砍掉扩展（criteria 专用动作）：用户裁决「AI 超范围扩展不要，只按我
+/// 原话范围干」——落账 VetoedLocal（否决=注入方向，同一状态机语义）+
+/// 审计动作 `cut_expansions`，续跑侧丢弃持有计划 + 把扩展清单注记进单据
+/// 描述 + S1 重拆（下一轮 planner 服从描述注记；若仍扩展则新卡、
+/// veto_rounds 累计 → 熔断有界）。熔断闸与机器闸臂同口径（跨同 kind 卡
+/// 求和）。
+fn respond_cut_expansions(
+    store: &BoardStore,
+    cfg: &BoardAttendanceConfig,
+    actor: &Actor,
+    tp: &Touchpoint,
+    issue: &nemesis_board::models::Issue,
+    payload: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let reason = payload
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("砍掉超范围扩展，只按用户原话范围干")
+        .to_string();
+    let rounds_before: i64 = store
+        .list_touchpoints_by_issue(tp.issue_id)
+        .unwrap_or_default()
+        .iter()
+        .filter(|t| t.kind == tp.kind)
+        .map(|t| t.veto_rounds)
+        .sum();
+    if veto_meltdown(rounds_before + 1, cfg) {
+        return park_for_meltdown(store, cfg, actor, tp, issue, "cut_expansions");
+    }
+    let human_input = serde_json::json!({
+        "action": "cut_expansions",
+        "reason": reason,
+    })
+    .to_string();
+    store.transition_touchpoint(tp.id, TouchpointStatus::VetoedLocal, &human_input)?;
+    store.append_touchpoint_audit(
+        tp.id,
+        TouchpointAuditEvent::new(
+            now_ms(),
+            human_audit_actor(actor),
+            "cut_expansions",
+            &reason,
+        ),
+    )?;
+    store.add_comment(NewComment {
+        issue_id: tp.issue_id,
+        author: actor.clone(),
+        content: format!("✂️ 砍掉超范围扩展已裁决：{reason}；按用户原话范围重新拆解"),
+        parent_id: None,
+        ctype: CommentType::System,
+    })?;
+    fire_resume(&TouchpointResume {
+        issue_id: tp.issue_id,
+        touchpoint_id: tp.id,
+        kind: tp.kind,
+        action: "cut_expansions",
+        human_input,
+    });
+    respond_result(store, tp.id)
+}
+
 /// 取消：整单取消（承载单 → cancelled；触点终态不重开）。
 fn respond_cancel(
-    store: &BoardStore,
+    store: &Arc<nemesis_board::BoardStore>,
     actor: &Actor,
     tp: &Touchpoint,
     payload: &serde_json::Value,
@@ -533,6 +636,28 @@ fn respond_cancel(
         ctype: CommentType::System,
     })?;
     store.transition_issue(tp.issue_id, IssueStatus::Cancelled, actor)?;
+    // 落定联动（mixed 悬挂死锁横向扫同类根修，走全仓单一出口）：用户主权
+    // 取消与 issue.cancel 同源语义——直写 Cancelled 不接联动 = 依赖本单的
+    // backlog 单死链（依赖闸只认 done）+ 本单父单无人 sync（无下游时
+    // 父单黄字悬挂）。on_issue_settled = 父单同步 + 项目收口触发 +
+    // settle_dispatch_downlink（cancelled 分支内部即 cascade_block_
+    // dependents 级联阻塞——批 2 反转：环节不可抹除，下游以 Blocked +
+    // ⛔ 留痕显形等待恢复）。触点面无 ctx/cluster 槽，cluster 传 None =
+    // 集群侧动作诚实降级（在途派发下行 task_cancel 跳过——触点承载单
+    // 是停车单，通常无在途派发，代价可忽略；传导断路/父单同步/留痕全
+    // 在机制内）。
+    #[cfg(feature = "cluster")]
+    {
+        let cascaded = super::on_issue_settled(store, None, tp.issue_id, actor);
+        if !cascaded.is_empty() {
+            tracing::info!(
+                "[Board] 触点取消（承载单 {}）级联阻塞下游 {} 单：{}",
+                tp.issue_id,
+                cascaded.len(),
+                cascaded.join("、")
+            );
+        }
+    }
     respond_result(store, tp.id)
 }
 
@@ -818,8 +943,11 @@ pub fn sweep_touchpoint_timeouts_with_config(
 
 /// 超时/静音/硬顶共用收口：按默认动作收口 + 系统评论 + inbox 通报 +
 /// 续跑钩子 + 承载单按 kind 落位。`origin` 进审计 detail（timeout/mute/blocking_cap）。
+/// criteria：默认动作按**载荷派生**（扩展非空=cut_expansions / 否则
+/// proceed_with_gaps），承载单通用落位跳过（分臂处置在续跑侧——prd 复评
+/// 收货 done / plan 发车父单留位）。
 fn timeout_default(store: &BoardStore, tp: &Touchpoint, origin: &str) -> bool {
-    let action = default_action_for(tp.kind);
+    let action = default_action_for_payload(tp.kind, &tp.payload);
     let human_input = serde_json::json!({ "default_action": action, "origin": origin }).to_string();
     if let Err(e) =
         store.transition_touchpoint(tp.id, TouchpointStatus::TimeoutDefaulted, &human_input)
@@ -854,8 +982,10 @@ fn timeout_default(store: &BoardStore, tp: &Touchpoint, origin: &str) -> bool {
     );
     // 承载单按 kind 落位（规格单回 in_progress 续拆解链、原型单 done；
     // 系统操作者不触发 NB-CODE-012 审计——InReview 来源本来就在验收链语义内）。
-    if let Err(e) =
-        store.transition_issue(tp.issue_id, settled_issue_status(tp.kind), &system_actor())
+    // criteria 跳过：分臂处置在续跑侧。
+    if tp.kind != TouchpointKind::Criteria
+        && let Err(e) =
+            store.transition_issue(tp.issue_id, settled_issue_status(tp.kind), &system_actor())
     {
         tracing::warn!("[Touchpoint] 承载单落位失败 issue={}: {e}", tp.issue_id);
     }
@@ -883,10 +1013,14 @@ fn origin_note(origin: &str) -> &'static str {
 /// - **规格点火单**：方向已定、流水线还要走 → 回 in_progress（规划入口
 ///   回位），由恢复钩子续跑 planner → confirm → 派发——提前 done 会把
 ///   自动验收/自动收父单链骗成「已完工」。
+/// - **标准确认单**：生产路径不可达（confirm/timeout_default 对 criteria
+///   跳过通用落位，分臂处置在续跑侧）；防御臂回落 in_progress（复评链
+///   还要走，绝不提前 done 骗收口）。
 fn settled_issue_status(kind: TouchpointKind) -> IssueStatus {
     match kind {
         TouchpointKind::Spec => IssueStatus::InProgress,
         TouchpointKind::Prototype => IssueStatus::Done,
+        TouchpointKind::Criteria => IssueStatus::InProgress,
     }
 }
 
@@ -1153,6 +1287,24 @@ pub(super) fn ensure_touchpoint_resume_hook_installed(state: Arc<crate::api_hand
             // veto_local 证据回灌重派（机器闸复验取代人工复验）。
             return prototype_resume(&state, &store, r);
         }
+        if r.kind == TouchpointKind::Criteria {
+            // 标准确认续跑（标准有效性闸批 3）：按收口动作分派 bot 侧
+            // criteria_resume（prd 复评闸 / plan 持有计划两臂）——环境经
+            // S4 请求体注入（agent_loop/cluster/hub/home 新鲜读 AppState），
+            // 槽空 = 诚实 Err（fire_resume warn-only 留痕）。
+            return super::effect_seams::criteria_resume(
+                super::effect_seams::CriteriaResumeRequest {
+                    issue_id: r.issue_id,
+                    touchpoint_id: r.touchpoint_id,
+                    action: r.action.to_string(),
+                    human_input: r.human_input.clone(),
+                    agent_loop: state.agent_loop.read().clone(),
+                    cluster: state.cluster.clone(),
+                    hub: Some(state.event_hub.clone()),
+                    home: state.home.clone().map(std::path::PathBuf::from),
+                },
+            );
+        }
         // 新鲜读单据：确认/默认已把承载单回 in_progress；人工已挪走
         // （cancel/done 等）→ 尊重人工意图，不续跑。
         let issue = match store.get_issue(r.issue_id) {
@@ -1189,14 +1341,14 @@ pub(super) fn ensure_touchpoint_resume_hook_installed(state: Arc<crate::api_hand
     }));
     if ok {
         tracing::info!(
-            "[Touchpoint] 恢复钩子已装配（spec→规划链续跑；prototype→级联收口/证据回灌重派）"
+            "[Touchpoint] 恢复钩子已装配（spec→规划链续跑；prototype→级联收口/证据回灌重派；criteria→标准确认续跑）"
         );
     }
 }
 
 /// prototype 触点续跑（机器闸接线）：按收口动作分派——
 /// - `confirm`/`timeout_default`：承载单已按 [`settled_issue_status`] 落账
-///   （原型 = done），补级联收口（父单同步/依赖单补派/级联取消）。
+///   （原型 = done），补级联收口（父单同步/依赖单补派/级联阻塞）。
 /// - `veto_local`：局部返工否决 → 证据回灌重派（沿用最后一次派发的
 ///   worker——改的是它交付的原型；无派发记录回落 self 本机），否决原因
 ///   经 `review_feedback` 渲染进 dispatch prompt → 机器闸复验取代人工
@@ -1423,7 +1575,7 @@ pub fn touchpoint_workbench_payload(
         "overdue": tp.status == TouchpointStatus::Pending
             && tp.deadline_ms > 0
             && now >= tp.deadline_ms,
-        "default_action": default_action_for(tp.kind),
+        "default_action": default_action_for_payload(tp.kind, &tp.payload),
         "unattended": unattended,
         "timeout_secs": cfg.timeout_secs_for(tp.kind.as_str()),
     }))

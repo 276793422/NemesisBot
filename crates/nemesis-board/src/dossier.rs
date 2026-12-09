@@ -1035,7 +1035,11 @@ fn render_timeline(
         let _ = writeln!(
             out,
             "\n## {} {}  `[{}]`",
-            issue.number, issue.title, issue.status
+            issue.number,
+            // BUG-20261210-003：timeline 标题行同族补消毒——换行标题把标题行
+            // 拆成正文行（create_issue 只查 trim 非空，036 已证可入）。
+            nemesis_utils::sanitize::md_table_cell(&issue.title),
+            issue.status
         );
 
         let extra = archive_events
@@ -1056,22 +1060,44 @@ fn render_timeline(
 /// 结构化事件 → 人读 markdown 行（图标按源；时刻 = master 本机时间）。
 fn render_timeline_line(ev: &crate::timeline::TimelineEvent) -> String {
     let ts = fmt_ts(ev.ts);
+    // BUG-20261210-008：timeline 正文行插值统一走 md_table_cell 消毒——
+    // dispatch/archive summary 内嵌 worker 名（announce/peers 无字符集校验，
+    // 003 修复注释亲证 R76 同源），换行标题/派发名把正文行拆成独立行（markdown
+    // 结构污染）。与 003 的 timeline `##` 标题行同一消毒纪律（正文上下文复用
+    // md_table_cell，`\|` 渲染还原为 `|` 无视觉差异）。评论 summary 为首行
+    // 截断天然无换行，actor/summary 同纪律照消（author id 与首行内 `|`/`\r`
+    // 同族严谨度）。
     match ev.source {
-        "comment" => format!("- `{}` 💬[{}]（{}）{}", ts, ev.kind, ev.actor, ev.summary),
-        "dispatch" => format!("- `{}` 📤 {}", ts, ev.summary),
-        "archive" => format!("- `{}` **{}** {}", ts, ev.kind, ev.summary),
+        "comment" => format!(
+            "- `{}` 💬[{}]（{}）{}",
+            ts,
+            nemesis_utils::sanitize::md_table_cell(&ev.kind),
+            nemesis_utils::sanitize::md_table_cell(&ev.actor),
+            nemesis_utils::sanitize::md_table_cell(&ev.summary)
+        ),
+        "dispatch" => format!(
+            "- `{}` 📤 {}",
+            ts,
+            nemesis_utils::sanitize::md_table_cell(&ev.summary)
+        ),
+        "archive" => format!(
+            "- `{}` **{}** {}",
+            ts,
+            nemesis_utils::sanitize::md_table_cell(&ev.kind),
+            nemesis_utils::sanitize::md_table_cell(&ev.summary)
+        ),
         // activity / cluster_task / continuation 及未来新增源：机械行形态。
         _ => {
             let detail = ev.detail.as_deref().unwrap_or("");
             format!(
                 "- `{}` **{}**（{}）{}",
                 ts,
-                ev.kind,
-                ev.actor,
+                nemesis_utils::sanitize::md_table_cell(&ev.kind),
+                nemesis_utils::sanitize::md_table_cell(&ev.actor),
                 if detail.is_empty() {
                     String::new()
                 } else {
-                    format!(" — {detail}")
+                    format!(" — {}", nemesis_utils::sanitize::md_table_cell(detail))
                 }
             )
         }
@@ -1104,7 +1130,10 @@ fn render_readme(
         let _ = writeln!(
             out,
             "\n## 项目\n\n- {}（状态 {}，id {}）",
-            p.name, p.status, p.id
+            // BUG-20261210-003：项目名用户可控，同族补消毒（换行拆行）。
+            nemesis_utils::sanitize::md_table_cell(&p.name),
+            p.status,
+            p.id
         );
     }
 
@@ -1122,7 +1151,11 @@ fn render_readme(
             i.number,
             i.status,
             i.priority,
-            assignee,
+            // BUG-20261210-003：assignee（worker/节点名用户可控，R76 已证无
+            // 字符集校验）与标题同表同险——`|` 破列、换行拆行；036 只修了
+            // 标题列漏了相邻指派列（横向扫描不完整）。消毒统一走
+            // nemesis_utils::sanitize::md_table_cell（单一真相源）。
+            nemesis_utils::sanitize::md_table_cell(&assignee),
             // BUG-20261209-036：标题可含换行（create_issue 只查 trim 非空），
             // 只转义 `|` 漏 `\n`/`\r`——README 任务树表被拆行破表。消毒统一
             // 走 nemesis_utils::sanitize::md_table_cell（与 wrapup 同源）。

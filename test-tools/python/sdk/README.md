@@ -45,7 +45,7 @@ same as any gateway.
 Verified against `nemesis-web` sources (`websocket_handler.rs`,
 `server.rs`, Vue `ChatPanel.vue`):
 
-- send: `{"type":"message","module":"chat","cmd":"send","data":{"content":"…"}}`
+- send: `{"type":"message","module":"chat","cmd":"send","data":{"content":"…","session_id":"…"}}`（`session_id` 必带——无锚发送会被服务端守卫拒绝，2026-12-04 起）
 - reply: `{"type":"message","module":"chat","cmd":"receive","data":{"role":"assistant","content":"…"}}`
 - error: `{"type":"system","module":"error","cmd":"notify","…}`
 

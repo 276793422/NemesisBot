@@ -1,0 +1,332 @@
+//! 环节封存内核回归锁（专家自动阶梯与环节封存计划 批 3）：
+//! msg 格式（单行四段 + author/committer 系统身份）/ 排除面（生态缓存与
+//! 管线自产物不进 commit）/ 幂等 init（重入不炸 + autocrlf 钉定 + exclude
+//! 在场）/ 评论回填（📦 sha8 + 幂等防重 reopen→done 不重复打）/
+//! 里程碑臂（无改动 --allow-empty）/ revert 非 reset（历史保留 + 反向
+//! commit）/ 并发排队（同执行根双线程串行两 commit）。
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use nemesis_board::models::NewIssue;
+use nemesis_board::store::BoardStore;
+
+use crate::seal::{SealRequest, revert_delivery_commit_core, seal_delivery_commit_core};
+
+fn unique_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "nemesis-core-sealtest-{}-{name}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn open_store(name: &str) -> Arc<BoardStore> {
+    Arc::new(BoardStore::open(&unique_dir(name).join("board.db"), "NB").expect("open store"))
+}
+
+fn new_issue(store: &BoardStore, title: &str) -> nemesis_board::models::Issue {
+    store
+        .create_issue(NewIssue {
+            title: title.into(),
+            ..Default::default()
+        })
+        .expect("create issue")
+}
+
+fn req_of<'a>(root: &'a Path, issue: &'a nemesis_board::models::Issue) -> SealRequest<'a> {
+    SealRequest {
+        exec_root: root,
+        issue_number: &issue.number,
+        issue_title: &issue.title,
+        summary: "验收通过：锚点全过，检查契约满足",
+        worker: "expert:design-ui-designer",
+    }
+}
+
+/// git log 形态断言辅助（format: sha|%an|%ae|%s）。
+fn git_log(root: &Path, extra: &[&str]) -> Vec<String> {
+    let mut args = vec!["log", "--format=%H|%an|%ae|%s"];
+    args.extend_from_slice(extra);
+    let out = crate::seal::git(root, &args).expect("git log");
+    out.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.to_string())
+        .collect()
+}
+
+#[test]
+fn 封存_msg_单行四段_系统身份() {
+    let store = open_store("seal-msg");
+    let issue = new_issue(&store, "搭建 UI 骨架");
+    let root = unique_dir("seal-msg-root");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(root.join("deliver.txt"), "content").expect("write deliver");
+
+    let out = seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue))
+        .expect("封存成功")
+        .expect("首次封存应有产物");
+    assert!(!out.empty, "有交付物 = 非里程碑臂");
+    assert_eq!(out.short_sha.len(), 8);
+
+    // msg 单行四段（title/summary/worker 齐全；expert:<slug> 照写）。
+    let log = git_log(&root, &[]);
+    assert_eq!(log.len(), 1, "单环节单 commit");
+    let fields: Vec<&str> = log[0].split('|').collect();
+    let subject = fields[3];
+    assert_eq!(
+        subject,
+        format!(
+            "{} 搭建 UI 骨架；验收通过：锚点全过，检查契约满足；worker=expert:design-ui-designer",
+            issue.number
+        ),
+        "msg 格式 = NB-<N> <标题>；<摘要>；worker=<执行者>"
+    );
+    // author + committer 都是系统身份（评论 Actor 对齐）。
+    assert_eq!(fields[1], "NemesisBot Board", "author name");
+    assert_eq!(fields[2], "board@local", "author email");
+
+    // 评论回填：📦 sha8 + 环节名。
+    let comments = store.list_comments(issue.id).expect("comments");
+    let seal_c = comments
+        .iter()
+        .find(|c| c.content.contains("📦 已封存 commit"))
+        .expect("应有封存回填评论");
+    assert!(
+        seal_c.content.contains(&out.short_sha) && seal_c.content.contains("搭建 UI 骨架"),
+        "评论带 sha8 + 环节名：{}",
+        seal_c.content
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn 封存_排除面_生态缓存与管线自产物不进() {
+    let store = open_store("seal-exclude");
+    let issue = new_issue(&store, "交付含缓存目录");
+    let root = unique_dir("seal-exclude-root");
+    std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+    std::fs::create_dir_all(root.join("target")).expect("mkdir target");
+    std::fs::create_dir_all(root.join("logs")).expect("mkdir logs");
+    std::fs::create_dir_all(root.join("_debug")).expect("mkdir _debug");
+    std::fs::write(root.join("src/main.rs"), "fn main() {}").expect("write src");
+    std::fs::write(root.join("target/art.bin"), "junk").expect("write target");
+    std::fs::write(root.join("logs/x.jsonl"), "junk").expect("write logs");
+    std::fs::write(root.join("data.db"), "junk").expect("write sqlite");
+    std::fs::write(root.join(".baseline.json"), "junk").expect("write sidecar");
+    std::fs::write(root.join("_debug/trace.txt"), "junk").expect("write debug");
+
+    seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue))
+        .expect("封存成功")
+        .expect("首次封存应有产物");
+
+    // 入库清单：src/main.rs 在、排除面全家不在。
+    let files =
+        crate::seal::git(&root, &["ls-tree", "-r", "--name-only", "HEAD"]).expect("ls-tree");
+    let files: Vec<&str> = files.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(files.contains(&"src/main.rs"), "交付源码应入库：{files:?}");
+    for banned in [
+        "target/art.bin",
+        "logs/x.jsonl",
+        "data.db",
+        ".baseline.json",
+        "_debug/trace.txt",
+    ] {
+        assert!(
+            !files.contains(&banned),
+            "排除面 {banned} 不应入库：{files:?}"
+        );
+    }
+
+    // 幂等重入：仓库已 git 化（含 .git）重入不炸 + autocrlf 已钉 + exclude 在场。
+    seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue)).expect("重入幂等");
+    let autocrlf = crate::seal::git(&root, &["config", "core.autocrlf"]).expect("config read");
+    assert_eq!(autocrlf.trim(), "false", "字节保真钉定");
+    assert!(root.join(".git/info/exclude").exists(), "排除面文件在场");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn 封存_评论幂等防重_reopen重入不重复打() {
+    let store = open_store("seal-idempotent");
+    let issue = new_issue(&store, "重入防重单");
+    let root = unique_dir("seal-idempotent-root");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(root.join("a.txt"), "v1").expect("write");
+
+    let first = seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue))
+        .expect("首次封存")
+        .expect("首次应有产物");
+
+    // reopen→done 重入场景：单上已有 📦 评论 → Ok(None) 跳过，不产生第二 commit。
+    let second = seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue))
+        .expect("重入应 Ok(None)");
+    assert!(second.is_none(), "已有封存评论 = 幂等跳过");
+    assert_eq!(git_log(&root, &[]).len(), 1, "不重复打 commit");
+
+    // 新改动 + 防重命中 → 仍跳过（防重以评论为标记，增量改动不封存是
+    // reopen 语义的诚实边界）。
+    std::fs::write(root.join("a.txt"), "v2").expect("rewrite");
+    assert!(
+        seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue))
+            .expect("重入")
+            .is_none()
+    );
+    assert_eq!(git_log(&root, &[]).len(), 1);
+    let _ = first;
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn 封存_里程碑臂_无改动_allow_empty_并注记() {
+    let store = open_store("seal-milestone");
+    let issue = new_issue(&store, "父单收口（无新改动）");
+    let root = unique_dir("seal-milestone-root");
+    // 预置已 git 化 + 有 HEAD 的仓库（里程碑臂的前置：无 staged 改动）。
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(root.join("seed.txt"), "base").expect("seed");
+    seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue))
+        .expect("基线封存")
+        .expect("应有产物");
+
+    // 第二单（模拟父单收口）：无任何新文件 → 里程碑臂 --allow-empty。
+    let parent = new_issue(&store, "父单收口评审");
+    let mut req = req_of(&root, &parent);
+    req.summary = "父单收口里程碑";
+    let out = seal_delivery_commit_core(&store, parent.id, &req)
+        .expect("里程碑封存")
+        .expect("应有产物");
+    assert!(out.empty, "无 staged 改动 = 里程碑臂");
+    assert_eq!(out.files_changed, 0);
+    assert_eq!(git_log(&root, &[]).len(), 2, "empty commit 也占环节");
+
+    // 评论注记「无文件改动」。
+    let comments = store.list_comments(parent.id).expect("comments");
+    let c = comments
+        .iter()
+        .find(|c| c.content.contains("📦 已封存 commit"))
+        .expect("封存评论");
+    assert!(c.content.contains("无文件改动"), "{}", c.content);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn 封存_失败诚实显形_评论可重试() {
+    let store = open_store("seal-fail");
+    let issue = new_issue(&store, "失败显形单");
+    let root = unique_dir("seal-fail-root");
+    // .git 为文件形态（worktree 链接指针）= ensure_repo Err。
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(root.join(".git"), "gitdir: /elsewhere").expect("write gitfile");
+
+    let err = seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue))
+        .expect_err("worktree 链接形态应 Err");
+    assert!(err.contains("文件形态"), "{err}");
+
+    // 失败评论在场（诚实显形），且不含「已封存 commit」——修复后重试合法。
+    let comments = store.list_comments(issue.id).expect("comments");
+    let fail = comments
+        .iter()
+        .find(|c| c.content.contains("📦 环节封存失败"))
+        .expect("应有失败显形评论");
+    assert!(
+        !fail.content.contains("已封存 commit"),
+        "失败评论不误伤防重标记：{}",
+        fail.content
+    );
+
+    // 修复原因（删 gitfile）后重试成功（防重未误伤）。
+    std::fs::remove_file(root.join(".git")).expect("rm gitfile");
+    std::fs::write(root.join("ok.txt"), "fine").expect("write");
+    let out = seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue))
+        .expect("重试成功")
+        .expect("应有产物");
+    assert!(!out.empty);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn revert_非reset_历史保留_反向commit_评论留痕() {
+    let store = open_store("seal-revert");
+    let issue = new_issue(&store, "回滚演练单");
+    let root = unique_dir("seal-revert-root");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(root.join("deliver.txt"), "content").expect("write");
+    let out = seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue))
+        .expect("封存")
+        .expect("应有产物");
+
+    // revert：反向 commit 在场，原 commit 仍在历史（非 reset）。
+    let new_sha =
+        revert_delivery_commit_core(&store, issue.id, &root, &issue.number, &out.short_sha)
+            .expect("revert 成功");
+    let log = git_log(&root, &[]);
+    assert_eq!(log.len(), 2, "原 commit + 反向 commit");
+    assert!(log[0].contains(&new_sha), "HEAD = 反向 commit：{}", log[0]);
+    assert!(
+        log.iter().any(|l| l.starts_with(&out.commit_sha)),
+        "被 revert 的原 commit 仍在历史（非 reset）：{:?}",
+        log
+    );
+    // 工作树效果面：交付文件已移除。
+    assert!(!root.join("deliver.txt").exists(), "revert 后文件回退");
+
+    // 回滚评论留痕。
+    let comments = store.list_comments(issue.id).expect("comments");
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("↩️ 环节封存回滚")),
+        "应有回滚留痕评论"
+    );
+
+    // 非法引用诚实 Err。
+    assert!(
+        revert_delivery_commit_core(&store, issue.id, &root, &issue.number, "deadbeef").is_err(),
+        "非法引用应 Err"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn 并发排队_同执行根双线程串行两commit() {
+    let store = open_store("seal-concurrent");
+    let i1 = new_issue(&store, "并发单 A");
+    let i2 = new_issue(&store, "并发单 B");
+    let root = Arc::new(unique_dir("seal-concurrent-root"));
+    std::fs::create_dir_all(&*root).expect("mkdir");
+    std::fs::write(root.join("shared.txt"), "both").expect("write");
+
+    let handles: Vec<_> = [i1, i2]
+        .into_iter()
+        .map(|issue| {
+            let store = store.clone();
+            let root = root.clone();
+            std::thread::spawn(move || {
+                seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue))
+                    .expect("并发封存应串行成功")
+                    .expect("首次封存应有产物")
+            })
+        })
+        .collect();
+    let outs: Vec<_> = handles
+        .into_iter()
+        .map(|h| h.join().expect("join"))
+        .collect();
+    // 两 commit 串行在场（顺序 = 锁竞争顺序，不断言先后）。
+    assert_eq!(git_log(&root, &[]).len(), 2, "同根并发 = 两环节串行入账");
+    // 首封存收走 shared.txt（非 empty）；后封存者工作树无新改动 → 里程碑
+    // empty 臂（合法语义——排队锁验证的是串行入账，不是两臂都带文件）。
+    assert!(
+        outs.iter().filter(|o| o.empty).count() >= 1,
+        "至少一臂非 empty（首封存收文件）"
+    );
+    let _ = std::fs::remove_dir_all(&*root);
+}

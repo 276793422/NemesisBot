@@ -2697,6 +2697,7 @@ fn inflight_task() -> ClusterTask {
         async_usage_stash: None,
         mandate: None,
         dispatch_generation: None,
+        board_unattended: None,
         created_at: chrono::Local::now().to_rfc3339(),
     }
 }

@@ -245,8 +245,14 @@ fn rehydrate_images_by_user_turn(messages: &mut [LlmMessage], refs_by_turn: &[Ve
 /// 在 `handle_cluster_continuation` 调 LLM 前按 active 模型的 vision
 /// 解析结果统一投影：带图消息清空 `images` 并追加占位文本（最后一条
 /// user 轮「未发送」、其余「已省略」，与 turn 级投影同语义同措辞）；
-/// 已含同文占位则不重复堆叠。
-pub fn project_messages_for_no_vision(messages: &mut [LlmMessage]) {
+/// 已含同文占位则不重复堆叠。文案经
+/// [`crate::r#loop::vision_projection_notes`] 单一出口按 source 分叉
+/// （通道级判否说通道）。
+pub fn project_messages_for_no_vision(
+    messages: &mut [LlmMessage],
+    source: nemesis_types::capability::VisionSource,
+) {
+    let (note_current, note_history) = crate::r#loop::vision_projection_notes(source);
     let last_user_pos = messages
         .iter()
         .rposition(|m| m.role == "user" && m.tool_call_id.is_none());
@@ -256,9 +262,9 @@ pub fn project_messages_for_no_vision(messages: &mut [LlmMessage]) {
         }
         m.images.clear();
         let note = if Some(i) == last_user_pos {
-            "[图片未发送: 当前模型 vision=no（不支持图像输入），图片已忽略]"
+            note_current
         } else {
-            "[图片已省略: 当前模型仅支持文本]"
+            note_history
         };
         if m.content.contains(note) {
             continue;
@@ -1671,7 +1677,9 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
     outbound_tx: &tokio::sync::mpsc::Sender<nemesis_types::channel::OutboundMessage>,
     observer_manager: Option<Arc<nemesis_observer::Manager>>,
     session_store: Option<&SessionStore>,
-    vision_supported: bool,
+    // F-F：active 模型 vision 解析（已折入通道维度——resolution 含
+    // source，投影文案按判定来源分叉：通道级判否说通道）。
+    vision: nemesis_types::capability::VisionResolution,
     // 集群续行归属：实际干活的 worker 节点名（回调 metadata
     // source_node，恢复发布同款）。缺席 = 旧快照/非集群路径，出站不带。
     source_node: Option<&str>,
@@ -1860,8 +1868,8 @@ pub async fn handle_cluster_continuation<T: ToolLookup>(
     // （内存快照的已水合字节 / 磁盘重水合）绕过了 build_messages 的
     // 投影——正常轮被保护、恢复轮裸奔 → provider 4xx。调 LLM 前按 active
     // 模型的 vision 解析结果统一投影（supported / 默认放行 = 零改动）。
-    if !vision_supported {
-        project_messages_for_no_vision(&mut messages);
+    if !vision.supported {
+        project_messages_for_no_vision(&mut messages, vision.source);
     }
 
     // 5. Run the continuation LLM + tool loop.

@@ -3332,7 +3332,8 @@ mod gated {
         // BUG-20261208-059：drop→断言窗口存在竞态——本地并行 cargo test
         // 下其他锚测试可在窗口内合法持锁（非守卫泄漏），裸 try_lock 一次
         // 即断言=随机假红。bounded 重试等待锁回归：守卫真泄漏（永不释放）
-        // 才会在预算内等不到 → 红。
+        // 才会在预算内等不到 → 红。（2026-12-02 有界 try_lock_for 形态的
+        // 同题先行修复，被本版有界重试取代。）
         let mut released = false;
         for _ in 0..200 {
             if crate::skins::tests::ANCHOR_ENV_LOCK.try_lock().is_some() {

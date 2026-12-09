@@ -111,6 +111,7 @@ fn fresh_state() -> TurnState {
         turn_guard: crate::turn_guard::TurnGuard::new(),
         degenerate_nudge_pending: None,
         repetition_nudge_pending: None,
+        doom_escalation: crate::turn_guard::DoomEscalationState::default(),
         steer_escape_used: false,
         steer_phase_active: false,
         steer_exempt_rounds: 0,

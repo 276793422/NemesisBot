@@ -22,6 +22,22 @@ pub enum ProviderType {
     GitHubCopilot,
 }
 
+impl ProviderType {
+    /// 该 wire 协议能否随请求承载图片字节（HTTP 型 lane 全部能——
+    /// `image_url` part 是各家 HTTP API 通行形态；CLI 型三 lane 不能——
+    /// 模型在用户本机 CLI 子进程里跑，图片没有上行通路）。
+    ///
+    /// 穷举 match：新增 lane 变体时编译器强制回答此问——漏答 = 编译
+    /// 失败，不靠人记。消费点 = nemesis-agent vision 解析的通道折入
+    /// （`current_vision_override`）。
+    pub fn carries_images(&self) -> bool {
+        match self {
+            ProviderType::HttpCompat | ProviderType::Anthropic | ProviderType::Codex => true,
+            ProviderType::ClaudeCli | ProviderType::CodexCli | ProviderType::GitHubCopilot => false,
+        }
+    }
+}
+
 /// Resolved provider selection from config.
 /// SEC-002（BUG-20261111-068 家族 providers 侧补漏）：api_key 脱敏。
 #[derive(Clone)]

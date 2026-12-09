@@ -42,57 +42,57 @@
     "write": [
       {
         "pattern": "/etc/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/usr/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/bin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/sbin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/boot/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/System/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/Library/**",
-        "action": "deny"
+        "action": "ask"
       }
     ],
     "delete": [
       {
         "pattern": "/etc/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/usr/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/bin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/sbin/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/System/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "/Library/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "*",
@@ -160,7 +160,7 @@
       },
       {
         "pattern": "*sudo*",
-        "action": "deny"
+        "action": "ask"
       }
     ],
     "spawn": [
@@ -172,13 +172,13 @@
     "kill": [
       {
         "pattern": "*",
-        "action": "deny"
+        "action": "ask"
       }
     ],
     "suspend": [
       {
         "pattern": "*",
-        "action": "deny"
+        "action": "ask"
       }
     ]
   },

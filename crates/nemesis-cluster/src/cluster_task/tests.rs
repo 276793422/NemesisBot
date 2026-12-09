@@ -18,8 +18,42 @@ fn make_task(task_id: &str, status: TaskStatus) -> ClusterTask {
         async_usage_stash: None,
         mandate: None,
         dispatch_generation: None,
+        board_unattended: None,
         created_at: chrono::Local::now().to_rfc3339(),
     }
+}
+
+// ---- 无人值守自动放行旗标（BUG 2026-12-03）wire 兼容 ----
+
+#[test]
+fn test_board_unattended_serde_roundtrip_and_old_payload_compat() {
+    // Some(true) → JSON 顶层键在场（B 端 payload / tasks.json 同一结构）。
+    let mut task = make_task("t-att", TaskStatus::Pending);
+    task.board_unattended = Some(true);
+    let json = serde_json::to_string(&task).unwrap();
+    assert!(
+        json.contains(r#""board_unattended":true"#),
+        "顶层 wire 键必须序列化: {json}"
+    );
+    let back: ClusterTask = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.board_unattended, Some(true));
+
+    // 旧 payload 缺键 → None（旧 A 端兼容，不挂守卫 = 旧行为）。
+    let old: ClusterTask = serde_json::from_str(
+        &serde_json::to_string(&make_task("t-old", TaskStatus::Pending)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(old.board_unattended, None);
+    let stripped = serde_json::to_value(make_task("t-strip", TaskStatus::Pending)).unwrap();
+    let stripped = match stripped {
+        serde_json::Value::Object(mut m) => {
+            m.remove("board_unattended");
+            m
+        }
+        other => panic!("task 必须序列化为 object: {other:?}"),
+    };
+    let no_key: ClusterTask = serde_json::from_value(serde_json::Value::Object(stripped)).unwrap();
+    assert_eq!(no_key.board_unattended, None);
 }
 
 #[test]

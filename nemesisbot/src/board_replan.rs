@@ -15,7 +15,7 @@
 //!   autonomous 过策略闸（动作数/取消在途/目标解析三闸，任一不过 =
 //!   冻结 + 审计评论 + 站内通知——宁可停不可闯）后才执行。
 //! - **执行单一真相源**：cancel 走 store 状态机 + `spawn_task_cancel` /
-//!   `on_issue_settled`（级联取消/补派/父单联动同款）；modify 走
+//!   `on_issue_settled`（级联阻塞/补派/父单联动同款）；modify 走
 //!   `update_issue`；add 走 `confirm_plan`（依赖映射/发波/父单 sync 全
 //!   复用）——不另搓第二套。
 //!
@@ -179,13 +179,16 @@ pub(crate) fn sweep_unknown_block_candidates(
     out
 }
 
-/// 证据材料：根任务 + 子单现状（失败分类/差距/未裁决 unknown/[TOUCH]）
-/// + 资源冲突（同一 [TOUCH] 声明被多单重复声明）。
+/// 证据材料：根任务 + 子单现状（失败分类/差距/未裁决 unknown/[TOUCH]）与
+/// 资源冲突（同一 [TOUCH] 声明被多单重复声明）。`host_env_context` =
+/// `# 宿主执行环境事实` 段（标准有效性闸批 1：改判据的 replan 与首拆
+/// 同硬约束）；None = 零注入。
 fn build_replan_user_prompt(
     root: &nemesis_board::Issue,
     children: &[nemesis_board::Issue],
     store: &nemesis_board::BoardStore,
     trigger_note: &str,
+    host_env_context: Option<&str>,
 ) -> String {
     use nemesis_board::review::truncate_bytes;
     let mut p = String::new();
@@ -212,6 +215,26 @@ fn build_replan_user_prompt(
         .map(|s| truncate_bytes(s, FIELD_EXCERPT_BYTES))
         .unwrap_or_else(|| "（未提供）".to_string());
     p.push_str(&format!("\n## 根任务验收标准\n{ac}\n"));
+    // 判据编写链执行根适配（BUG 2026-12-07 批次二）：项目单注入执行根
+    // 事实段——replan 改判据时不再复刻「项目根目录」错误世界观（计算器4
+    // 23 轮死结的直接成因之一：重规划改写 AC 后判据依旧与 worker 执行根
+    // 错位）。非项目单 / 目录空 = 零注入字节（prompt 形态与历史一致）。
+    if let Some(dir) = root
+        .project_id
+        .and_then(|pid| store.get_project(pid).ok())
+        .and_then(|p| p.directory)
+        .filter(|d| !d.trim().is_empty())
+    {
+        p.push('\n');
+        p.push_str(&nemesis_prompts::board::project_exec_root_note(&dir));
+    }
+    // 宿主环境事实段（标准有效性闸批 1）：改判据的硬约束与首拆同源。
+    if let Some(ctx) = host_env_context
+        && !ctx.trim().is_empty()
+    {
+        p.push('\n');
+        p.push_str(ctx);
+    }
 
     p.push_str("\n## 子单现状\n");
     for c in children {
@@ -222,7 +245,8 @@ fn build_replan_user_prompt(
             c.status.as_str()
         ));
         let comments = store.list_comments(c.id).unwrap_or_default();
-        if let Some(fc) = crate::board_review::latest_fail_class(&comments) {
+        let dispatches = store.list_dispatches(c.id).unwrap_or_default();
+        if let Some(fc) = crate::board_review::resolve_latest_fail_class(&dispatches, &comments) {
             p.push_str(&format!("- 最近失败分类：{fc}\n"));
         }
         // 最新差距引用（评审 FAIL 评论的「## 差距」段取尾；`Split<&str>`
@@ -426,7 +450,13 @@ pub(crate) async fn draft_replan_proposal(
     let trigger_note = format!("{trigger_source}（触发单 {}）", trigger.number);
 
     // ---- 起草 ----
-    let mut prompt = build_replan_user_prompt(&root, &children, store, &trigger_note);
+    let mut prompt = build_replan_user_prompt(
+        &root,
+        &children,
+        store,
+        &trigger_note,
+        crate::board_host_env::host_env_context(Some(&deps.home)).as_deref(),
+    );
     // 看板项目会话化（批次 2）：重规划报文随项目会话 home。
     let output = run_replan_llm(
         &agent_loop,
@@ -500,6 +530,363 @@ pub(crate) async fn draft_replan_proposal(
         version,
         trigger_source,
         cfg,
+    )?;
+    Ok(true)
+}
+
+/// 零停车受限自动重规划动作过滤（纯函数，PLAN §三 4 铁律）：只保留对
+/// **未开工子单（Backlog/Todo）**的 cancel/modify 以及 add 新增动作；
+/// `Done`/`InProgress`/`InReview`/`Blocked`/`Cancelled` 一律不动（剔除），
+/// 确保自动重规划不破坏已完成工作、不打断在途执行。
+pub(crate) fn filter_safe_replan_actions(
+    children: &[nemesis_board::Issue],
+    output: &nemesis_board::replan::ReplanOutput,
+) -> nemesis_board::replan::ReplanOutput {
+    let safe_actions = output
+        .actions
+        .iter()
+        .filter(|a| match a.op {
+            Some(nemesis_board::replan::ReplanOp::Add) => true,
+            Some(
+                nemesis_board::replan::ReplanOp::Cancel | nemesis_board::replan::ReplanOp::Modify,
+            ) => children
+                .iter()
+                .find(|c| c.number == a.number.trim())
+                .is_some_and(|c| {
+                    matches!(
+                        c.status,
+                        nemesis_board::IssueStatus::Backlog | nemesis_board::IssueStatus::Todo
+                    )
+                }),
+            None => false,
+        })
+        .cloned()
+        .collect();
+    nemesis_board::replan::ReplanOutput {
+        analysis: output.analysis.clone(),
+        actions: safe_actions,
+    }
+}
+
+/// 零停车升级行动链 `AutoReplan` 入口（批4）：前置就绪即 fire-and-forget
+/// 起草并在受限安全集（仅未开工子单 + 新增）下自动应用，不受 assisted
+/// 仅提案等待卡死；前置未就绪（estop / replan 关 / 无评审引擎 / 无 runtime）
+/// 返回 `false`，由调用方按动作阶梯切下一动作。
+///
+/// 【已停用（流程恢复）】唯一调用方 = remediation 升级阶梯（评审环已
+/// 全量回退为停车转人工，不再调用）——机制本体保留备查，勿删。
+#[allow(dead_code)]
+pub(crate) fn spawn_safe_auto_replan(
+    deps: BoardReviewDeps,
+    trigger_issue_id: i64,
+    trigger_source: &'static str,
+) -> bool {
+    if deps.estop.is_engaged() {
+        return false;
+    }
+    let flags = match crate::board_review::load_board_flags(&deps.home) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    if !flags.replan.enabled {
+        return false;
+    }
+    if deps.moderator_loop.read().is_none() {
+        return false;
+    }
+    if tokio::runtime::Handle::try_current().is_err() {
+        return false;
+    }
+    let store = deps.store.clone();
+    let node_id = deps.identity.node_id().to_string();
+    crate::board_review::spawn_watched(
+        store,
+        node_id,
+        Some(trigger_issue_id),
+        "零停车受限重规划",
+        async move {
+            match draft_safe_auto_replan(&deps, trigger_issue_id, trigger_source).await {
+                Ok(_) => {}
+                Err(e) => warn!(
+                    "[BoardReplan] issue {trigger_issue_id} 零停车自动重规划失败（{trigger_source}）：{e}"
+                ),
+            }
+        },
+    );
+    true
+}
+
+/// 零停车受限重规划执行体（bypass assisted pending 阻塞、保 in-flight 去重、
+/// 过滤受限安全动作子集后走 `autonomous_execute` 单一执行真相源）。
+async fn draft_safe_auto_replan(
+    deps: &BoardReviewDeps,
+    trigger_issue_id: i64,
+    trigger_source: &str,
+) -> Result<bool, String> {
+    if deps.estop.is_engaged() {
+        return Ok(false);
+    }
+    let flags = crate::board_review::load_board_flags(&deps.home)?;
+    if !flags.replan.enabled {
+        return Ok(false);
+    }
+    let Some(agent_loop) = deps.moderator_loop.read().clone() else {
+        return Ok(false);
+    };
+    let store = &deps.store;
+    let trigger = store.get_issue(trigger_issue_id)?;
+    let root = match trigger.parent_issue_id {
+        Some(pid) => store.get_issue(pid)?,
+        None => trigger.clone(),
+    };
+    let _inflight = match claim_replan_inflight(root.id) {
+        Some(g) => g,
+        None => {
+            info!(
+                "[BoardReplan] {} 零停车重规划已在飞（去重），跳过",
+                root.number
+            );
+            return Ok(false);
+        }
+    };
+    let version = proposal_state(store, root.id)?.version;
+    let children = store.list_children(root.id)?;
+    let trigger_note = format!(
+        "{trigger_source}（触发单 {}，受限自动重规划）",
+        trigger.number
+    );
+    let mut prompt = build_replan_user_prompt(
+        &root,
+        &children,
+        store,
+        &trigger_note,
+        crate::board_host_env::host_env_context(Some(&deps.home)).as_deref(),
+    );
+    let raw_output = run_replan_llm(
+        &agent_loop,
+        &mut prompt,
+        crate::board_review::board_project_log_key(root.project_id).as_deref(),
+    )
+    .await?;
+    let safe_output = filter_safe_replan_actions(&children, &raw_output);
+    let proposal_comment = nemesis_board::replan::render_proposal_comment(
+        version,
+        &safe_output.analysis,
+        &safe_output.actions,
+        &trigger_note,
+    );
+    store.add_comment(nemesis_board::NewComment {
+        issue_id: root.id,
+        author: replan_actor(),
+        content: format!(
+            "{proposal_comment}\n（零停车受限自动重规划：已自动过滤终态与在途子单，仅对未开工子单与新增项应用）"
+        ),
+        parent_id: None,
+        ctype: nemesis_board::CommentType::System,
+    })?;
+    crate::board_review::record_auto_decide(
+        deps,
+        root.id,
+        "replan_auto_safe",
+        trigger_source,
+        serde_json::json!({
+            "version": version,
+            "raw_actions": raw_output.actions.len(),
+            "safe_actions": safe_output.actions.len(),
+            "trigger_issue": trigger.number,
+        }),
+    );
+    if safe_output.actions.is_empty() {
+        info!(
+            "[BoardReplan] {} 零停车受限重规划 v{version} 过滤后无安全可执行动作（raw={}）",
+            root.number,
+            raw_output.actions.len()
+        );
+        return Ok(true);
+    }
+    // 处置链重设计批 2（缺陷⑨，D3 拍板）：不再强开 allow_cancel_active
+    // ——自动重规划只能 add/modify（safe 臂 modify 限未开工，已由
+    // filter_safe_replan_actions 剔除）；取消动作一律回灌策略闸（缺省
+    // allow_cancel_active=false → 闸 B 拒绝 → 🛑 REPLAN_BLOCKED 审计留
+    // 现场）。环节是资产不是消耗品：取消须人工 issue.cancel 或用户显式
+    // 配置 board.replan.allow_cancel_active=true 放行。
+    autonomous_execute(
+        deps,
+        &root,
+        &children,
+        &safe_output,
+        version,
+        trigger_source,
+        &flags.replan,
+    )?;
+    Ok(true)
+}
+
+/// 升级阶梯③级入口（刀4，2026-12-07 起 = **人工闸授权臂**：决策表不再
+/// 自动供给项目级推倒，唯一调用点 `remediation.rs` 闸臂在 admin
+/// `[TEARDOWN_APPROVED]` 授权标记在场后才进本入口）：镜像
+/// [`spawn_safe_auto_replan`] 的前置守卫（estop / replan 总闸 / 评审引擎 /
+/// runtime），fire-and-forget 起草**全量**重规划。前置未就绪返回 `false`，
+/// 升级阶梯按 advance-on-reject 推进到冻结。
+///
+/// 【已停用（流程恢复）】唯一调用方 = remediation 升级阶梯（评审环已
+/// 全量回退为停车转人工，不再调用）——机制本体保留备查，勿删。
+#[allow(dead_code)]
+pub(crate) fn spawn_project_level_replan(
+    deps: BoardReviewDeps,
+    trigger_issue_id: i64,
+    trigger_source: &'static str,
+) -> bool {
+    if deps.estop.is_engaged() {
+        return false;
+    }
+    let flags = match crate::board_review::load_board_flags(&deps.home) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    if !flags.replan.enabled {
+        return false;
+    }
+    if deps.moderator_loop.read().is_none() {
+        return false;
+    }
+    if tokio::runtime::Handle::try_current().is_err() {
+        return false;
+    }
+    let store = deps.store.clone();
+    let node_id = deps.identity.node_id().to_string();
+    crate::board_review::spawn_watched(
+        store,
+        node_id,
+        Some(trigger_issue_id),
+        "升级阶梯项目级推倒重来",
+        async move {
+            match draft_project_level_replan(&deps, trigger_issue_id, trigger_source).await {
+                Ok(_) => {}
+                Err(e) => warn!(
+                    "[BoardReplan] issue {trigger_issue_id} 项目级重拆解失败（{trigger_source}）：{e}"
+                ),
+            }
+        },
+    );
+    true
+}
+
+/// 项目级推倒重来执行体：与 [`draft_safe_auto_replan`] 的三点差异——
+/// ① 锚点走到 issue 树根（受限级只上跳一层到直接父单；推倒重来是对整棵
+/// 交付树重新拆解）；② **不过** [`filter_safe_replan_actions`]（受限安全集
+/// 只保护在途子单，推倒重来的定义就是连在途一起重排——策略闸
+/// [`evaluate_policy_gates`] 仍全量把守；批 2 反转：取消动作不再强开放行
+/// 闸，随用户配置 `board.replan.allow_cancel_active` 走——缺省 false =
+/// 自动路径不取消环节（I1 环节不可抹除），取消落 🛑 REPLAN_BLOCKED 审计
+/// 等人工）；③ 审计 decision=`replan_project_auto`、评论口径「项目级
+/// 推倒重来」。诚实边界：预算在**发起**时落账（at-most-once），策略闸拒绝
+/// （如新增超 `board.replan.max_new_subissues`）不退预算——下次评审升级
+/// 阶梯直达冻结，BLOCKED 评论与 replan_blocked 审计留现场。
+async fn draft_project_level_replan(
+    deps: &BoardReviewDeps,
+    trigger_issue_id: i64,
+    trigger_source: &str,
+) -> Result<bool, String> {
+    if deps.estop.is_engaged() {
+        return Ok(false);
+    }
+    let flags = crate::board_review::load_board_flags(&deps.home)?;
+    if !flags.replan.enabled {
+        return Ok(false);
+    }
+    let Some(agent_loop) = deps.moderator_loop.read().clone() else {
+        return Ok(false);
+    };
+    let store = &deps.store;
+    let trigger = store.get_issue(trigger_issue_id)?;
+    // 锚点走到树根（防环护栏 16 层——issue 树正常深度个位数，护栏只为
+    // 脏数据不悬挂）。
+    let mut root = trigger.clone();
+    let mut hops = 0usize;
+    while let Some(pid) = root.parent_issue_id {
+        if hops >= 16 {
+            break;
+        }
+        root = store.get_issue(pid)?;
+        hops += 1;
+    }
+    let _inflight = match claim_replan_inflight(root.id) {
+        Some(g) => g,
+        None => {
+            info!(
+                "[BoardReplan] {} 项目级重拆解已在飞（去重），跳过",
+                root.number
+            );
+            return Ok(false);
+        }
+    };
+    let version = proposal_state(store, root.id)?.version;
+    let children = store.list_children(root.id)?;
+    let trigger_note = format!(
+        "{trigger_source}（触发单 {}，项目级推倒重来）",
+        trigger.number
+    );
+    let mut prompt = build_replan_user_prompt(
+        &root,
+        &children,
+        store,
+        &trigger_note,
+        crate::board_host_env::host_env_context(Some(&deps.home)).as_deref(),
+    );
+    let raw_output = run_replan_llm(
+        &agent_loop,
+        &mut prompt,
+        crate::board_review::board_project_log_key(root.project_id).as_deref(),
+    )
+    .await?;
+    let proposal_comment = nemesis_board::replan::render_proposal_comment(
+        version,
+        &raw_output.analysis,
+        &raw_output.actions,
+        &trigger_note,
+    );
+    store.add_comment(nemesis_board::NewComment {
+        issue_id: root.id,
+        author: replan_actor(),
+        content: format!(
+            "{proposal_comment}\n（项目级推倒重来：全量重新拆解，含在途子单重排；策略闸照常把守，取消动作随 board.replan.allow_cancel_active 配置放行，缺省拒绝——环节不可抹除）"
+        ),
+        parent_id: None,
+        ctype: nemesis_board::CommentType::System,
+    })?;
+    crate::board_review::record_auto_decide(
+        deps,
+        root.id,
+        "replan_project_auto",
+        trigger_source,
+        serde_json::json!({
+            "version": version,
+            "actions": raw_output.actions.len(),
+            "trigger_issue": trigger.number,
+            "root_issue": root.number,
+            "scope": "project_level",
+        }),
+    );
+    if raw_output.actions.is_empty() {
+        info!(
+            "[BoardReplan] {} 项目级重拆解 v{version} 无可执行动作",
+            root.number
+        );
+        return Ok(true);
+    }
+    // 推倒重来 = 连在途子单一起重排；批 2 反转（缺陷⑨）：不再强开
+    // allow_cancel_active——取消动作随用户配置走（缺省 false = 闸 B 拒绝
+    // + 🛑 审计留现场），终态子单不复活（cancel 只对非终态生效，
+    // 见 evaluate_policy_gates 闸 B 终态恒过语义），策略闸其余维度照常。
+    autonomous_execute(
+        deps,
+        &root,
+        &children,
+        &raw_output,
+        version,
+        trigger_source,
+        &flags.replan,
     )?;
     Ok(true)
 }
@@ -631,7 +1018,7 @@ fn autonomous_execute(
         match store.transition_issue(child.id, nemesis_board::IssueStatus::Cancelled, &actor) {
             Ok(_) => {
                 cancelled.push(child.number.clone());
-                // 落定联动单一出口（父单 sync + 级联取消 + 项目收口 notify）。
+                // 落定联动单一出口（父单 sync + 级联阻塞 + 项目收口 notify）。
                 nemesis_web::handlers::board::on_issue_settled(
                     store,
                     Some(&deps.cluster),

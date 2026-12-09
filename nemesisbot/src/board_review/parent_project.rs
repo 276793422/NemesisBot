@@ -101,42 +101,79 @@ pub(super) async fn review_parent_issue(
         } else {
             String::new()
         };
-        // U-A：缺陷闸门停车档案（修复闭环后人工收口；worker 侧修好即
-        // [FIXED] 闭环，无需重派）。
-        let handoff_note = park_with_handoff(
-            deps,
-            &parent.number,
-            parent_id,
-            nemesis_board::handoff::HandoffSpec {
-                stop_kind: "defect_gate",
-                suggested_action: "manual_check",
-                hint: format!(
-                    "子树存在 {} 条未闭环 P0/P1 缺陷声明：worker 修复闭环（[FIXED]）后人工收口父单",
-                    defects.len()
-                ),
-                resume_entry: "人工收口（子单 [FIXED] 闭环后父单设 done）".into(),
-                environment: serde_json::json!({ "unclosed_defects": defects.len() }),
-                attempted: vec![],
-            },
-        );
-        let msg = format!(
-            "{mention}🚨 [缺陷闸门] 子任务交付中存在 {n} 条未闭环缺陷声明（交付/评论**行首** `[P0]`/`[P1]` 声明、`[FIXED]` 闭环），父单自动收口转人工，修复闭环后请人工收口：\n\n{body}{handoff_note}",
-            n = defects.len(),
-            body = render_defect_gate_comment(&defects),
-        );
+        // 缺陷清单先落评论（总监档案与人工现场共用的事实底座；裁决类
+        // 出口先总监后人工，修复闭环 vs 接受裁剪是判断题非物理极限）。
+        let body = render_defect_gate_comment(&defects);
         store.add_comment(NewComment {
             issue_id: parent_id,
             author: Actor::system("board-review"),
-            content: msg,
+            content: format!(
+                "{mention}🚨 [缺陷闸门] 子任务交付中存在 {n} 条未闭环缺陷声明（交付/评论**行首** `[P0]`/`[P1]` 声明、`[FIXED]` 闭环）：\n\n{body}",
+                n = defects.len(),
+            ),
             parent_id: None,
             ctype: CommentType::System,
         })?;
-        record_auto_decide(
+        // 裁决者前置（停车出口接总监修复计划批 3）：loop 缺席 / 总监环节
+        // 故障 = S 类自愈挂起（不落牌不落档案，恢复链自动重入）；穷尽 =
+        // 按原臂档案亮人工牌。
+        let arm_spec = nemesis_board::handoff::HandoffSpec {
+            stop_kind: "defect_gate",
+            suggested_action: "manual_check",
+            hint: format!(
+                "子树存在 {} 条未闭环 P0/P1 缺陷声明：worker 修复闭环（[FIXED]）后人工收口父单",
+                defects.len()
+            ),
+            resume_entry: "人工收口（子单 [FIXED] 闭环后父单设 done）".into(),
+            environment: serde_json::json!({ "unclosed_defects": defects.len() }),
+            attempted: vec![],
+        };
+        match adjudicate_or_park(
             deps,
-            parent_id,
-            "parent_defect_gate",
-            "escalate",
-            serde_json::json!({ "unclosed_defects": defects.len() }),
+            &parent,
+            resolve_issue_review_loop(deps, &parent).as_ref(),
+            &format!(
+                "缺陷闸门：父单 {} 子树 {} 条未闭环 P0/P1 缺陷声明——worker 修复闭环还是接受裁剪属裁决题，请读档案裁决归因并给三要素指令（诊断证据/解决方案/验收判据）。",
+                parent.number,
+                defects.len()
+            ),
+            &Actor::system("board-review"),
+            &mention,
+            Some(arm_spec),
+        )
+        .await
+        {
+            AdjudicatedExit::RemedyDispatched { attribution, note } => {
+                record_auto_decide(
+                    deps,
+                    parent_id,
+                    "director_dispatch",
+                    "escalate",
+                    serde_json::json!({
+                        "trigger_arm": "defect_gate",
+                        "unclosed_defects": defects.len(),
+                        "attribution": attribution,
+                        "note": note,
+                    }),
+                );
+            }
+            AdjudicatedExit::Parked => {
+                // 原始审计行补记（防抖/重放去重按行名匹配——terminal_close
+                // 落的 escalate_human 行在前，原始行在后保「最新 = 本臂原
+                // 语义」，旧审计面零漂移）。
+                record_auto_decide(
+                    deps,
+                    parent_id,
+                    "parent_defect_gate",
+                    "escalate",
+                    serde_json::json!({ "unclosed_defects": defects.len() }),
+                );
+            }
+            AdjudicatedExit::PendingSelfheal => {}
+        }
+        warn!(
+            "[BoardReview] 父单 {parent_id} 子树存在 {} 条未闭环缺陷声明 → 总监前置（原缺陷闸门停车臂）",
+            defects.len()
         );
         return Ok(true);
     }
@@ -213,6 +250,60 @@ pub(super) async fn review_parent_issue(
     )) {
         prompt.push_str(&note);
     }
+    // 判据路径坐标系（BUG 2026-12-07 批次四，父单收口）：项目归属父单
+    // 注入执行根事实段——判据目录词按 code/ 执行根解释；非项目单零注入。
+    if let Some(dir) = parent
+        .project_id
+        .and_then(|pid| store.get_project(pid).ok())
+        .and_then(|p| p.directory)
+        .filter(|d| !d.trim().is_empty())
+    {
+        prompt.push('\n');
+        prompt.push_str(&nemesis_prompts::board::project_exec_root_note(&dir));
+    }
+    // 宿主环境事实段（标准有效性闸批 1）：父单收口评审裁决子单差距是否
+    // 可接受前，先看宿主机器事实。allow=true 时 render 返回 None——与
+    // planner/replan/子单评审同源口径：显式放行则全链不注入约束。
+    if let Some(env_ctx) = crate::board_host_env::host_env_context(Some(&deps.home)) {
+        prompt.push('\n');
+        prompt.push_str(&env_ctx);
+    }
+
+    // 测试结论汇总（技术总监机制计划批 5，收口判据归位）：实单测试
+    // 结论面显式进收口评审输入——FAIL 项评审判据必须逐条回应（绿灯
+    // 悖论封堵：「背景目标达成」不再能绕过测试结论）。
+    if let Some(pid) = parent.project_id
+        && !nemesis_board::scan_project_test_verdicts(store, pid).is_empty()
+    {
+        let rows: Vec<String> = nemesis_board::scan_project_test_verdicts(store, pid)
+            .iter()
+            .map(|(n, v, acs)| {
+                // 第三字段按结论取对应清单（批 5）：Blocked=受阻项、其余=未
+                // 通过项；措辞随结论走（受阻≠未通过，语义不混装）。
+                let tag = if *v == nemesis_board::TestVerdict::Blocked {
+                    "受阻"
+                } else {
+                    "未通过"
+                };
+                format!(
+                    "- {n}: {}{}",
+                    v.as_str(),
+                    if acs.is_empty() {
+                        String::new()
+                    } else {
+                        format!("（{tag}：{}）", acs.join("、"))
+                    }
+                )
+            })
+            .collect();
+        prompt.push_str(&format!(
+            "\n## 实单测试结论（客观数据，判定必须与之一致）\n{}\n\
+             存在 FAIL/BLOCKED 结论时：未修复/未解除受阻前不得判 PASS；若认为\
+             该项已被后续修复覆盖，必须指明修复单据号与复测证据；BLOCKED = \
+             环境/权限受阻未经真实验证，不得视作已达成。\n",
+            rows.join("\n")
+        ));
+    }
 
     // ---- 客观锚点双检（父单同款）：先便宜后昂贵 ----
     // 父单验收输入 = 子单交付汇总段；锚点全过 → 摘要拼进 prompt 仍审语义；
@@ -243,57 +334,41 @@ pub(super) async fn review_parent_issue(
         .project_id
         .and_then(|pid| store.get_project(pid).ok())
         .and_then(|p| project_archive_root(p.directory.as_deref()).ok());
-    // 三态分流（父单同款）：根全不可达 = 基础设施故障，转人工不产出
-    // 锚点 FAIL（父单无重派承接单位，FAIL 合成只会污染子单结论叙事）。
+    // 三态分流（父单同款）：根全不可达 = 基础设施故障，挂起自动处理，
+    // 不产出锚点 FAIL（父单无重派承接单位，FAIL 合成只会污染子单结论叙事）。
     if let Err(root_err) = nemesis_board::validate_anchor_roots(
         &anchors,
         resolve_anchor_root(deps),
         parent_fallback.as_deref(),
     ) {
         warn!(
-            "[BoardReview] 父单 {parent_id} 锚点根不可达（基础设施故障）→ 转人工，不产出锚点 FAIL：{root_err}"
+            "[BoardReview] 父单 {parent_id} 锚点根不可达（基础设施故障）→ 挂起自动处理（牌不亮），不产出锚点 FAIL：{root_err}"
         );
-        let mention = if parent.creator.kind == "admin" {
-            format!("@{} ", parent.creator.id)
-        } else {
-            String::new()
-        };
-        let parent_dispatches = store.list_dispatches(parent_id).unwrap_or_default();
-        let handoff_note = park_with_handoff(
+        // S 类自愈挂起（终局收口·消灭等人牌）：基础设施故障的恢复是自动
+        // 的（工作区/档案目录修复后网关重启启动重放自动重入），无需人裁
+        // 决——不写停车档案、不落审计行（重放守卫不挡，环境修复后自动
+        // 续评）；首拍三通道通知（告知非请求）+ 父单线程挂起评论。
+        notify_selfheal_pending(
             deps,
-            &parent.number,
-            parent_id,
-            nemesis_board::handoff::HandoffSpec {
-                stop_kind: "infra",
-                suggested_action: "retry",
-                hint: "父单收口锚点主根与项目目录均不可达（基础设施故障，非交付质量问题）：核查工作区/项目档案目录是否被移动或删除，修好后复评".into(),
-                resume_entry: "review.retrigger（number=NB-x，环境修复后复评）".into(),
-                environment: last_dispatch_env(&parent_dispatches),
-                attempted: vec![serde_json::json!({
-                    "action": "validate_anchor_roots",
-                    "result": root_err.to_string(),
-                })],
+            &parent,
+            SelfhealPending {
+                kind: "父单收口挂起（锚点根不可达）",
+                hint: format!(
+                    "父单收口的客观锚点检查无法执行：锚点主根与项目目录均不可达（基础设施故障，非交付质量问题）。\n\n{root_err}\n\n核查工作区/项目档案目录是否被移动或删除；恢复后自动重入：网关重启启动重放 / review.retrigger（number={}）",
+                    parent.number
+                ),
+                mail_key: "board_upgrade",
             },
-        );
-        let msg = format!(
-            "{mention}🧭 父单收口的客观锚点检查无法执行：锚点主根与项目目录均不可达（基础设施故障，非交付质量问题），请人工核查工作区环境后裁决。\n\n{root_err}{handoff_note}"
         );
         store.add_comment(nemesis_board::NewComment {
             issue_id: parent_id,
             author: nemesis_board::Actor::system("board-review"),
-            content: msg,
+            content: format!(
+                "⏸ 父单收口挂起自动处理（infra）：锚点主根与项目目录均不可达（基础设施故障，非交付质量问题）。\n\n{root_err}\n\n核查工作区/项目档案目录；恢复后自动重入（网关重启启动重放 / review.retrigger），无需人工裁决。"
+            ),
             parent_id: None,
             ctype: CommentType::System,
         })?;
-        // 决策审计（补齐，子单同款）：转人工终局决策落记录——
-        // 重放守卫据此判已定案，不跨重启反复重评审。
-        record_auto_decide(
-            deps,
-            parent_id,
-            "escalate_human",
-            "indeterminate",
-            serde_json::json!({ "reason": "anchor_root_missing", "detail": root_err }),
-        );
         return Ok(true);
     }
     // exec 策略闸（父单同款：默认关闭 = 跳过注记）。
@@ -367,6 +442,10 @@ pub(super) async fn review_parent_issue(
             evidence_request: None,
             unknowns: Vec::new(),
             gap_closure: Vec::new(),
+            intent_anchor_coarse: None,
+            anchor_question: None,
+            split_vote: false,
+            scope_expansions: Vec::new(),
         }
     } else {
         if !anchor_results.is_empty() {
@@ -381,10 +460,25 @@ pub(super) async fn review_parent_issue(
             warn!("[BoardReview] 父单 {parent_id} 主 agent 未就绪，跳过收口验收（人工兜底）");
             return Ok(false);
         };
-        // 父单收口预算块（恒纯文本单轮——见下方工具模式注释）。
-        prompt.push_str(&render_review_budget_block(ReviewToolMode::NoTools));
-        // 父单收口恒纯文本（执行型验收只适用子单——父单工件分散在
-        // 多个子单的 worker 会话，master 就地读文件无从对应）。
+        // 父单收口预算块（2026-12-04 NB-50 定性·A 修复：随工具模式分流——
+        // 原硬编码 NoTools 的理由「父单工件分散在多个子单的 worker 会话，
+        // master 就地读文件无从对应」在双档混源后不成立：本地档工件就在
+        // 主工作区/项目目录（评审根=项目目录，read_file 直接可达），集群档
+        // 工件已合并进项目目录（board_evidence_read 档案围栏可达）。NB-50
+        // 终局 UNSURE×2 实证：NoTools 评审员面对 60K 节选预算未覆盖
+        // src/engine.rs/lib.rs/Cargo.toml 时只能诚实报「材料未展示」转人工
+        // ——有工具即可自取到能下结论为止（UNSURE 纪律「严禁猜 PASS」照常
+        // 兜底，取证工具只是消灭「结构性无法核对」）。模式解析与子单同源
+        // 单点（pick_review_tool_mode）：最新派发 worker 本地/本地接收词 →
+        // ReadOnly 全只读白名单；远端 → EvidenceOnly 档案围栏；无派发史 →
+        // NoTools 历史形态字节等价。
+        let parent_dispatches = store.list_dispatches(parent_id)?;
+        let tool_mode = pick_review_tool_mode(
+            parent_dispatches.last().map(|d| d.worker_id.as_str()),
+            deps.identity.node_id(),
+            eff_review.max_turns,
+        );
+        prompt.push_str(&render_review_budget_block(tool_mode));
         // /：父单职能分镜（父单通常无职能 = None）+ 预取禁令节（镜 1
         // 多检查员时消费）。
         let review_lens = nemesis_prompts::board::review_lens_for_profession(
@@ -398,7 +492,7 @@ pub(super) async fn review_parent_issue(
         match run_review_panel(
             &agent_loop,
             &prompt,
-            ReviewToolMode::NoTools,
+            tool_mode,
             eff_review.checkers,
             nemesis_prompts::board::parse_review_tier(&cfg.review.tier),
             review_lens,
@@ -408,6 +502,11 @@ pub(super) async fn review_parent_issue(
             // 看板项目会话化（2026-12-01 批次 2）：父单收口评审报文随
             // 项目会话 home（物化兜底后落 home/llm/）。
             super::board_project_log_key(parent.project_id).as_deref(),
+            // 无人值守评审取证守卫（BUG 2026-12-03 与子单同源接线）：放开
+            // 取证工具后评审可能出审批卡面——无人值守判定成立 ∩ 自动放行开
+            // → 确定性会话键 + 守卫武装（Drop=任务窗摘除）；NoTools/非无
+            // 人值守 = None 历史行为字节等价。
+            review_unattended_override(store, &parent, &cfg.attendance).as_deref(),
         )
         .await
         {
@@ -436,26 +535,23 @@ pub(super) async fn review_parent_issue(
                         &last_err,
                     );
                 }
-                // U-A：评审自身失败也是停车路径（父单无重评链——文本
-                // 单轮），落停车档案 + 评论注记，resume=review.retrigger。
-                let handoff_note = park_with_handoff(
+                // S 类自愈挂起（终局收口·消灭等人牌）：评审自身失败是瞬态
+                // 持态——sweep 重放/网关重启重放自动收口，无需人裁决。不写
+                // 停车档案（牌不亮）；首拍三通道通知 + 父单线程挂起评论。
+                notify_selfheal_pending(
                     deps,
-                    &parent.number,
-                    parent_id,
-                    nemesis_board::handoff::HandoffSpec {
-                        stop_kind: "retry_exhausted",
-                        suggested_action: "retry",
-                        hint: "父单收口验收评审自身失败（非交付质量问题）：核查模型端点/评审配置后复评".into(),
-                        resume_entry: "review.retrigger（number=NB-x，环境修复后复评）".into(),
-                        environment: serde_json::json!({ "review_tier": cfg.review.tier }),
-                        attempted: vec![serde_json::json!({
-                            "action": "review_panel",
-                            "result": last_err.to_string(),
-                        })],
+                    &parent,
+                    SelfhealPending {
+                        kind: "父单收口挂起（验收评审自身失败）",
+                        hint: format!(
+                            "父单收口验收评审自身失败（非交付质量问题）：{last_err}\n\n核查模型端点/评审配置；若已触发端点封存，探针恢复后自动续评；否则恢复后自动重入：网关重启启动重放 / review.retrigger（number={}）",
+                            parent.number
+                        ),
+                        mail_key: "board_upgrade",
                     },
                 );
                 let comment = format!(
-                    "🤷 父单收口验收无法完成（验收评审自身失败），请人工裁决。\n\n原因：{last_err}{handoff_note}"
+                    "⏸ 父单收口挂起自动处理（验收评审自身失败，非交付质量问题）：{last_err}\n\n恢复后自动重入（端点封存则探针续评；否则网关重启启动重放 / review.retrigger），无需人工裁决。"
                 );
                 post_review_comment(store, parent_id, deps.identity.node_id(), &comment)?;
                 return Ok(true);
@@ -506,6 +602,7 @@ pub(super) async fn review_parent_issue(
                 }
                 return Ok(false);
             }
+
             store.add_comment(NewComment {
                 issue_id: parent_id,
                 author: reviewer.clone(),
@@ -619,40 +716,19 @@ pub(super) async fn review_parent_issue(
                     }
                 }
             }
-            // U-A：父单无重派承接单位，FAIL/UNSURE = 收口停车（父单结论
-            // 需要人核查子单后定夺）。FAIL 且承接被拒（配置关/预算用满/
-            // 派发失败）时评论注记拒绝原因。
-            let handoff_note = park_with_handoff(
-                deps,
-                &parent.number,
-                parent_id,
-                nemesis_board::handoff::HandoffSpec {
-                    stop_kind: "parent_unresolved",
-                    suggested_action: "manual_check",
-                    hint: format!(
-                        "父单收口验收 {}：核查各子单结论后人工定 done 或重开子单（父单不派发、无重派承接单位）",
-                        verdict.as_str()
-                    ),
-                    resume_entry: "review.retrigger（number=NB-x，子单处理完后复评）".into(),
-                    environment: serde_json::json!({
-                        "verdict": verdict.as_str(),
-                        "gap": if verdict == nemesis_board::ReviewVerdict::Fail { output.gap.trim().to_string() } else { String::new() },
-                    }),
-                    attempted: vec![],
-                },
-            );
-            let mut comment = format!(
-                "{human_mention}🤷 父单收口验收未定案（{ver}），请人工裁决。\n",
-                ver = verdict.as_str()
-            );
+            // 裁决类出口先总监后人工（停车出口接总监修复计划批 3）：父单
+            // 收口 FAIL/UNSURE 无承接单位 = 判断题（收口差距归因），先总监
+            // 裁决；穷尽才落人工牌。差距与返工账目先落评论——总监档案与
+            // 人工现场共用的事实底座（bot 摆证据，不托付 LLM 回忆）。
+            let mut context = format!("🤷 父单收口验收未定案（{ver}）。\n", ver = verdict.as_str());
             if verdict == nemesis_board::ReviewVerdict::Fail {
                 // c §③：人读评论用渲染后条目清单（旧格式回落 gap 原文）。
-                comment.push_str(&format!(
+                context.push_str(&format!(
                     "\n差距：\n{}\n",
                     nemesis_board::render_gap_with_criteria(&output)
                 ));
             }
-            append_reasons_unless_gapped(&mut comment, &output);
+            append_reasons_unless_gapped(&mut context, &output);
             // 说清楚（用户裁决）：升级必须带自动返工全程账目
             //（试了几轮、哪些返工单）——不是一句「未定案」就让用户盲裁。
             // 前缀两种形态都认（存量半角单，同轮数清点宽容逻辑）。
@@ -662,7 +738,7 @@ pub(super) async fn review_parent_issue(
                 .collect();
             if !rem_children.is_empty() {
                 let nums: Vec<&str> = rem_children.iter().map(|c| c.number.as_str()).collect();
-                comment.push_str(&format!(
+                context.push_str(&format!(
                     "\n已自动返工 {} 轮（预算 {max}）：{}\n",
                     rem_children.len(),
                     nums.join("、"),
@@ -670,46 +746,83 @@ pub(super) async fn review_parent_issue(
                 ));
             }
             if let Some(note) = &remediation_declined {
-                comment.push_str(&format!(
-                    "\n（{note}——请检查各子单结论后人工定 done 或重开子单）"
-                ));
+                context.push_str(&format!("\n（{note}）"));
             } else {
-                comment.push_str(
-                    "\n（父单不派发、无重派承接单位——请检查各子单结论后人工定 done 或重开子单）",
-                );
+                context.push_str("\n（父单不派发、无重派承接单位）");
             }
-            comment.push_str(
+            // 打回重开操作指引是事实性续做入口（批 3 评论契约：非裁决 ask
+            // ——「请人工裁决」语义由 🎩 终局评论承载，续做机制留在事实面）。
+            context.push_str(
                 "\n（打回重开：决策面板「复评」/ review.retrigger —— 打回后自动验收重新开始，返工轮数预算重置）",
             );
-            comment.push_str(&handoff_note);
             store.add_comment(NewComment {
                 issue_id: parent_id,
                 author: reviewer.clone(),
-                content: comment,
+                content: context,
                 parent_id: None,
                 ctype: CommentType::Comment,
             })?;
-            record_auto_decide(
+            let arm_spec = nemesis_board::handoff::HandoffSpec {
+                stop_kind: "parent_unresolved",
+                suggested_action: "manual_check",
+                hint: format!(
+                    "父单收口验收 {}：核查各子单结论后人工定 done 或重开子单（父单不派发、无重派承接单位）",
+                    verdict.as_str()
+                ),
+                resume_entry: "review.retrigger（number=NB-x，子单处理完后复评）".into(),
+                environment: serde_json::json!({
+                    "verdict": verdict.as_str(),
+                    "gap": if verdict == nemesis_board::ReviewVerdict::Fail { output.gap.trim().to_string() } else { String::new() },
+                }),
+                attempted: vec![],
+            };
+            match adjudicate_or_park(
                 deps,
-                parent_id,
-                "parent_escalate_human",
-                verdict.as_str(),
-                serde_json::json!({ "reasons": render_reasons(&output.reasons) }),
-            );
+                &parent,
+                resolve_issue_review_loop(deps, &parent).as_ref(),
+                &format!(
+                    "父单 {} 收口验收 verdict={} 未定案——子单已全部终态、返工承接不可用，收口差距归因（需求/拆解/执行/验收判据）是裁决题，请读档案裁决并给三要素指令（诊断证据/解决方案/验收判据）。",
+                    parent.number,
+                    verdict.as_str()
+                ),
+                &reviewer,
+                human_mention.as_str(),
+                Some(arm_spec),
+            )
+            .await
+            {
+                AdjudicatedExit::RemedyDispatched { attribution, note } => {
+                    record_auto_decide(
+                        deps,
+                        parent_id,
+                        "director_dispatch",
+                        verdict.as_str(),
+                        serde_json::json!({
+                            "trigger_arm": "parent_unresolved",
+                            "attribution": attribution,
+                            "note": note,
+                            "reasons": render_reasons(&output.reasons),
+                        }),
+                    );
+                }
+                AdjudicatedExit::Parked => {
+                    // 原始审计行补记（循环升级防抖按行名匹配最新行——
+                    // terminal_close 的 escalate_human 行在前，原始行在后
+                    // 保「最新 = 本臂原语义」）。
+                    record_auto_decide(
+                        deps,
+                        parent_id,
+                        "parent_escalate_human",
+                        verdict.as_str(),
+                        serde_json::json!({ "reasons": render_reasons(&output.reasons) }),
+                    );
+                }
+                AdjudicatedExit::PendingSelfheal => {}
+            }
             info!(
-                "[BoardReview] 父单 {parent_id} 收口验收 verdict={} → 转人工（保持 in_review）",
+                "[BoardReview] 父单 {parent_id} 收口验收 verdict={} → 总监前置（原转人工臂）",
                 verdict.as_str()
             );
-            // 触发点②：父单收口评审 FAIL 转人工 → 重规划起草
-            //（UNSURE 是证据缺口不是计划缺口，不触发；返工承接已覆盖 FAIL
-            // 可返工形态，本钩子只承接承接失败/被拒/预算用尽的残留流）。
-            if verdict == nemesis_board::ReviewVerdict::Fail {
-                crate::board_replan::spawn_replan_draft(
-                    deps.clone(),
-                    parent_id,
-                    "parent_review_fail",
-                );
-            }
         }
     }
     Ok(true)
@@ -731,6 +844,39 @@ pub(crate) fn spawn_project_review(deps: BoardReviewDeps, project_id: i64) {
             Err(e) => warn!("[BoardReview] 项目 {project_id} 收口验收失败：{e}（人工兜底）"),
         }
     });
+}
+
+/// 人工裁剪授权标记（刀2 遗留件，暂停使用）：admin 在项目任一父单发表含
+/// 该标记的评论 = 人工确认接受当前 cancelled 范围裁剪。验收停车流程恢复
+/// 后（范围裁剪闸退役，回到范围缺口停车等人工），评审侧不再消费此标记
+/// ——代码保留：未来若要「授权后免停车直收口」可复用。系统永不自写该
+/// 标记（I5 人工检查点——授权只能来自 admin actor）。
+#[allow(dead_code)]
+pub(crate) const SCOPE_CUT_APPROVED_MARKER: &str = "[SCOPE_CUT_APPROVED]";
+
+/// 范围裁剪人工授权探测（纯 store 查询，暂停使用）：任一父单存在
+/// **admin** 评论含 [`SCOPE_CUT_APPROVED_MARKER`] → Some（授权来源摘要，
+/// 注记引用）；全无 → None（agent/system 评论不算授权——标记词出现在
+/// worker 汇报或系统注记里不构成人工意志）。
+#[allow(dead_code)]
+fn find_scope_cut_authorization(
+    store: &nemesis_board::BoardStore,
+    parents: &[nemesis_board::Issue],
+) -> Option<String> {
+    for p in parents {
+        let Ok(comments) = store.list_comments(p.id) else {
+            continue;
+        };
+        for cm in comments {
+            if cm.author.kind == "admin" && cm.content.contains(SCOPE_CUT_APPROVED_MARKER) {
+                return Some(format!(
+                    "父单 {} 评论 #{}（{}）",
+                    p.number, cm.id, cm.author.id
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// 项目收口汇总验收。返回 `Ok(false)` = 未评审即跳过（配置关/项目已
@@ -826,13 +972,19 @@ pub(super) async fn review_project_completion(
     // 现 warn+Ok(false) 纯日志跳过，无人值守模式看板零可见（转人工无落
     // 点）；现对齐缺陷闸门同款停车面——缺口评论落全部顶层父单 + 停车档案
     // + auto_decide 审计（审计同时供重放去重，不重复升级）。
+    // cancelled 清单只列业务实单（批 2 辅助单排除）：修订单/涟漪单/补救单/
+    // 返工单取消是各自辅助链的正常收尾；伞单同排（容器单无工作语义）。
     let project_issues = store.list_issues(&nemesis_board::models::IssueFilter {
         project_id: Some(project_id),
         ..Default::default()
     })?;
     let cancelled: Vec<&nemesis_board::Issue> = project_issues
         .iter()
-        .filter(|c| c.status == IssueStatus::Cancelled)
+        .filter(|c| {
+            c.status == IssueStatus::Cancelled
+                && !nemesis_web::handlers::board::is_umbrella_issue(c)
+                && !nemesis_web::handlers::board::is_auxiliary_issue(c)
+        })
         .collect();
     if !cancelled.is_empty() {
         warn!(
@@ -851,52 +1003,151 @@ pub(super) async fn review_project_completion(
             n = cancelled.len(),
             listing = listing,
         );
+        // 中性事实评论前置（批 3 评论契约：裁决前落事实底座——总监档案
+        // 采集面与人工可见面共用）：缺口清单落全部顶层父单（旧臂形态，
+        // 裁决出口只接管「去向」不吞「证据」）。
         for p in &parents {
             let human_mention = if p.creator.kind == "admin" {
                 format!("@{} ", p.creator.id)
             } else {
                 String::new()
             };
-            // U-A：范围缺口停车档案随父单落盘（评论载体 = resume 载体）。
-            let handoff_note = park_with_handoff(
-                deps,
-                &p.number,
-                p.id,
-                nemesis_board::handoff::HandoffSpec {
-                    stop_kind: "range_gap",
-                    suggested_action: "manual_check",
-                    hint: format!(
-                        "项目「{}」存在 {} 张 cancelled 单：重开（issue.reopen）补交付，或接受范围裁剪后人工将项目设为 completed",
-                        project.name,
-                        cancelled.len()
-                    ),
-                    resume_entry: "人工收口（范围裁决后项目设 completed / cancelled 单重开续做）"
-                        .into(),
-                    environment: serde_json::json!({
-                        "project_id": project.id,
-                        "cancelled": cancelled.iter().map(|c| c.number.clone()).collect::<Vec<_>>(),
-                    }),
-                    attempted: vec![],
-                },
-            );
             store.add_comment(NewComment {
                 issue_id: p.id,
                 author: reviewer.clone(),
-                content: format!("{human_mention}{body}{handoff_note}"),
+                content: format!("{human_mention}{body}"),
                 parent_id: None,
                 ctype: CommentType::Comment,
             })?;
-            record_auto_decide(
-                deps,
-                p.id,
-                "project_range_gap",
-                "escalate",
-                serde_json::json!({
-                    "project_id": project_id,
-                    "cancelled": cancelled.len()
-                }),
-            );
         }
+        // 裁决类出口先总监后人工（停车出口接总监修复计划批 3）：范围缺口
+        // （重开补交付 vs 接受裁剪）是裁决题。多父单项目 = 载体单（首张
+        // 父单）裁决一次——总监方案按载体单落主流程，重复裁决会重复开
+        // 修订单/重复触发复评；其余父单镜像可见性与审计对齐。
+        if let Some(carrier) = parents.first() {
+            let carrier_mention = if carrier.creator.kind == "admin" {
+                format!("@{} ", carrier.creator.id)
+            } else {
+                String::new()
+            };
+            let arm_spec = nemesis_board::handoff::HandoffSpec {
+                stop_kind: "range_gap",
+                suggested_action: "manual_check",
+                hint: format!(
+                    "项目「{}」存在 {} 张 cancelled 单：重开（issue.reopen）补交付，或接受范围裁剪后人工将项目设为 completed",
+                    project.name,
+                    cancelled.len()
+                ),
+                resume_entry: "人工收口（范围裁决后项目设 completed / cancelled 单重开续做）"
+                    .into(),
+                environment: serde_json::json!({
+                    "project_id": project.id,
+                    "cancelled": cancelled.iter().map(|c| c.number.clone()).collect::<Vec<_>>(),
+                }),
+                attempted: vec![],
+            };
+            match adjudicate_or_park(
+                deps,
+                carrier,
+                resolve_issue_review_loop(deps, carrier).as_ref(),
+                &format!(
+                    "范围缺口：项目「{}」交付树存在 {} 张 cancelled 实单（{}）——重开补交付还是接受裁剪属裁决题，请读档案裁决并给三要素指令（诊断证据/解决方案/验收判据）。",
+                    project.name,
+                    cancelled.len(),
+                    cancelled
+                        .iter()
+                        .map(|c| c.number.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、")
+                ),
+                &reviewer,
+                &carrier_mention,
+                Some(arm_spec.clone()),
+            )
+            .await
+            {
+                AdjudicatedExit::RemedyDispatched { attribution, note } => {
+                    for p in &parents {
+                        if p.id != carrier.id {
+                            // 镜像父单可见性评论（裁决落载体单，镜像贴指针）。
+                            store.add_comment(NewComment {
+                                issue_id: p.id,
+                                author: reviewer.clone(),
+                                content: format!(
+                                    "🎩 技术总监已就项目「{name}」范围缺口在载体单 {c} 裁决并落地：{note}",
+                                    name = project.name,
+                                    c = carrier.number,
+                                ),
+                                parent_id: None,
+                                ctype: CommentType::Comment,
+                            })?;
+                        }
+                        record_auto_decide(
+                            deps,
+                            p.id,
+                            "director_dispatch",
+                            "escalate",
+                            serde_json::json!({
+                                "project_id": project_id,
+                                "trigger_arm": "range_gap",
+                                "carrier": carrier.number,
+                                "attribution": attribution,
+                                "note": note,
+                                "cancelled": cancelled.len(),
+                            }),
+                        );
+                    }
+                }
+                AdjudicatedExit::Parked => {
+                    // 载体已由 terminal_close 统一落档案+🎩 评论+邮件+
+                    // escalate_human 审计；镜像父单照旧落停车档案+缺口评论；
+                    // 全部父单补记原始审计行（project_id 保项目级重放去重，
+                    // 行名保既有审计面零漂移）。
+                    let mut mirror_spec = arm_spec.clone();
+                    mirror_spec.attempted.push(serde_json::json!({
+                        "action": "director",
+                        "result": format!("技术总监已裁决并穷尽（总裁决落载体 {}）", carrier.number),
+                    }));
+                    for p in &parents {
+                        if p.id != carrier.id {
+                            let human_mention = if p.creator.kind == "admin" {
+                                format!("@{} ", p.creator.id)
+                            } else {
+                                String::new()
+                            };
+                            // U-A：范围缺口停车档案随父单落盘（评论载体 =
+                            // resume 载体）。
+                            let handoff_note =
+                                park_with_handoff(deps, &p.number, p.id, mirror_spec.clone());
+                            // 缺口清单已前置落全部父单（批 3 事实评论），镜像
+                            // 评论只补停车档案指针，不重复正文。
+                            store.add_comment(NewComment {
+                                issue_id: p.id,
+                                author: reviewer.clone(),
+                                content: format!("{human_mention}{handoff_note}"),
+                                parent_id: None,
+                                ctype: CommentType::Comment,
+                            })?;
+                        }
+                        record_auto_decide(
+                            deps,
+                            p.id,
+                            "project_range_gap",
+                            "escalate",
+                            serde_json::json!({
+                                "project_id": project_id,
+                                "cancelled": cancelled.len()
+                            }),
+                        );
+                    }
+                }
+                AdjudicatedExit::PendingSelfheal => {}
+            }
+        }
+        warn!(
+            "[BoardReview] 项目 {project_id} 存在 {} 张 cancelled 单（范围缺口）→ 总监前置（原转人工臂）",
+            cancelled.len()
+        );
         return Ok(true);
     }
 
@@ -914,8 +1165,9 @@ pub(super) async fn review_project_completion(
             project_defects.len()
         );
         let reviewer = Actor::agent(deps.identity.node_id());
+        // 缺陷清单先落全部父单（总监档案与人工现场共用的事实底座）。
         let body = format!(
-            "🚨 [缺陷闸门] 项目「{name}」交付中存在 {n} 条未闭环缺陷声明（交付/评论**行首** `[P0]`/`[P1]` 声明、`[FIXED]` 闭环），项目自动收口转人工，修复闭环后请人工收口：\n\n{list}",
+            "🚨 [缺陷闸门] 项目「{name}」交付中存在 {n} 条未闭环缺陷声明（交付/评论**行首** `[P0]`/`[P1]` 声明、`[FIXED]` 闭环）：\n\n{list}",
             name = project.name,
             n = project_defects.len(),
             list = render_defect_gate_comment(&project_defects),
@@ -926,45 +1178,132 @@ pub(super) async fn review_project_completion(
             } else {
                 String::new()
             };
-            // U-A：缺陷闸门停车档案随父单落盘（评论载体 = resume 载体）。
-            let handoff_note = park_with_handoff(
-                deps,
-                &p.number,
-                p.id,
-                nemesis_board::handoff::HandoffSpec {
-                    stop_kind: "defect_gate",
-                    suggested_action: "manual_check",
-                    hint: format!(
-                        "项目「{}」存在 {} 条未闭环 P0/P1 缺陷声明：worker 修复闭环（[FIXED]）后人工收口项目",
-                        project.name,
-                        project_defects.len()
-                    ),
-                    resume_entry: "人工收口（缺陷闭环后项目设 completed）".into(),
-                    environment: serde_json::json!({
-                        "project_id": project.id,
-                        "unclosed_defects": project_defects.len(),
-                    }),
-                    attempted: vec![],
-                },
-            );
             store.add_comment(NewComment {
                 issue_id: p.id,
                 author: reviewer.clone(),
-                content: format!("{human_mention}{body}{handoff_note}"),
+                content: format!("{human_mention}{body}"),
                 parent_id: None,
                 ctype: CommentType::Comment,
             })?;
-            record_auto_decide(
-                deps,
-                p.id,
-                "project_defect_gate",
-                "escalate",
-                serde_json::json!({
-                    "project_id": project_id,
-                    "unclosed_defects": project_defects.len()
-                }),
-            );
         }
+        // 裁决类出口先总监后人工（停车出口接总监修复计划批 3）：缺陷闭环
+        // vs 接受裁剪是裁决题。多父单项目 = 载体单裁决一次，其余父单镜像。
+        if let Some(carrier) = parents.first() {
+            let carrier_mention = if carrier.creator.kind == "admin" {
+                format!("@{} ", carrier.creator.id)
+            } else {
+                String::new()
+            };
+            let arm_spec = nemesis_board::handoff::HandoffSpec {
+                stop_kind: "defect_gate",
+                suggested_action: "manual_check",
+                hint: format!(
+                    "项目「{}」存在 {} 条未闭环 P0/P1 缺陷声明：worker 修复闭环（[FIXED]）后人工收口项目",
+                    project.name,
+                    project_defects.len()
+                ),
+                resume_entry: "人工收口（缺陷闭环后项目设 completed）".into(),
+                environment: serde_json::json!({
+                    "project_id": project.id,
+                    "unclosed_defects": project_defects.len(),
+                }),
+                attempted: vec![],
+            };
+            match adjudicate_or_park(
+                deps,
+                carrier,
+                resolve_issue_review_loop(deps, carrier).as_ref(),
+                &format!(
+                    "缺陷闸门：项目「{}」交付树 {} 条未闭环 P0/P1 缺陷声明——worker 修复闭环还是接受裁剪属裁决题，请读档案裁决归因并给三要素指令（诊断证据/解决方案/验收判据）。",
+                    project.name,
+                    project_defects.len()
+                ),
+                &reviewer,
+                &carrier_mention,
+                Some(arm_spec.clone()),
+            )
+            .await
+            {
+                AdjudicatedExit::RemedyDispatched { attribution, note } => {
+                    for p in &parents {
+                        if p.id != carrier.id {
+                            // 镜像父单可见性评论（裁决落载体单，镜像贴指针）。
+                            store.add_comment(NewComment {
+                                issue_id: p.id,
+                                author: reviewer.clone(),
+                                content: format!(
+                                    "🎩 技术总监已就项目「{name}」缺陷闸门在载体单 {c} 裁决并落地：{note}",
+                                    name = project.name,
+                                    c = carrier.number,
+                                ),
+                                parent_id: None,
+                                ctype: CommentType::Comment,
+                            })?;
+                        }
+                        record_auto_decide(
+                            deps,
+                            p.id,
+                            "director_dispatch",
+                            "escalate",
+                            serde_json::json!({
+                                "project_id": project_id,
+                                "trigger_arm": "defect_gate",
+                                "carrier": carrier.number,
+                                "attribution": attribution,
+                                "note": note,
+                                "unclosed_defects": project_defects.len(),
+                            }),
+                        );
+                    }
+                }
+                AdjudicatedExit::Parked => {
+                    // 载体已由 terminal_close 统一收口；镜像父单照旧落停车
+                    // 档案；全部父单补记原始审计行（project_id 保项目级重放
+                    // 去重，行名保既有审计面零漂移）。
+                    let mut mirror_spec = arm_spec.clone();
+                    mirror_spec.attempted.push(serde_json::json!({
+                        "action": "director",
+                        "result": format!("技术总监已裁决并穷尽（总裁决落载体 {}）", carrier.number),
+                    }));
+                    for p in &parents {
+                        if p.id != carrier.id {
+                            let human_mention = if p.creator.kind == "admin" {
+                                format!("@{} ", p.creator.id)
+                            } else {
+                                String::new()
+                            };
+                            // U-A：缺陷闸门停车档案随父单落盘（评论载体 =
+                            // resume 载体）。缺陷清单已前置落全部父单（批 3
+                            // 事实评论），镜像评论只补档案指针不重复正文。
+                            let handoff_note =
+                                park_with_handoff(deps, &p.number, p.id, mirror_spec.clone());
+                            store.add_comment(NewComment {
+                                issue_id: p.id,
+                                author: reviewer.clone(),
+                                content: format!("{human_mention}{handoff_note}"),
+                                parent_id: None,
+                                ctype: CommentType::Comment,
+                            })?;
+                        }
+                        record_auto_decide(
+                            deps,
+                            p.id,
+                            "project_defect_gate",
+                            "escalate",
+                            serde_json::json!({
+                                "project_id": project_id,
+                                "unclosed_defects": project_defects.len()
+                            }),
+                        );
+                    }
+                }
+                AdjudicatedExit::PendingSelfheal => {}
+            }
+        }
+        warn!(
+            "[BoardReview] 项目 {project_id} 存在 {} 条未闭环缺陷声明 → 总监前置（原转人工臂）",
+            project_defects.len()
+        );
         return Ok(true);
     }
 
@@ -1003,6 +1342,7 @@ pub(super) async fn review_project_completion(
         project.execution,
         super::resolve_anchor_root(deps),
     );
+
     summary.push_str(&format!(
         "## 顶层任务完成情况汇总（共 {} 个）\n",
         parents.len()
@@ -1089,6 +1429,56 @@ pub(super) async fn review_project_completion(
     if let Some(note) = super::render_execution_form_note(project.execution) {
         prompt.push_str(&note);
     }
+    // 判据路径坐标系（BUG 2026-12-07 批次四，项目收口）：项目聚合判据
+    // 目录词按 code/ 执行根解释（目录绑定不可变，project.directory 缺席
+    // = 零注入）。
+    if let Some(dir) = project
+        .directory
+        .as_deref()
+        .filter(|d| !d.trim().is_empty())
+    {
+        prompt.push('\n');
+        prompt.push_str(&nemesis_prompts::board::project_exec_root_note(dir));
+    }
+    // 宿主环境事实段（标准有效性闸批 1）：项目收口评审与父单/子单同款
+    // 口径。allow=true 时 render 返回 None（全链不注入约束）。
+    if let Some(env_ctx) = crate::board_host_env::host_env_context(Some(&deps.home)) {
+        prompt.push('\n');
+        prompt.push_str(&env_ctx);
+    }
+
+    // 测试结论汇总（技术总监机制计划批 5，收口判据归位）：与父单同款——
+    // 实单测试结论面显式进项目收口评审输入。
+    let test_rows: Vec<String> = nemesis_board::scan_project_test_verdicts(store, project_id)
+        .iter()
+        .map(|(n, v, acs)| {
+            // 第三字段按结论取对应清单（批 5）：Blocked=受阻项、其余=未通过
+            // 项；措辞随结论走（受阻≠未通过，语义不混装）。
+            let tag = if *v == nemesis_board::TestVerdict::Blocked {
+                "受阻"
+            } else {
+                "未通过"
+            };
+            format!(
+                "- {n}: {}{}",
+                v.as_str(),
+                if acs.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{tag}：{}）", acs.join("、"))
+                }
+            )
+        })
+        .collect();
+    if !test_rows.is_empty() {
+        prompt.push_str(&format!(
+            "\n## 实单测试结论（客观数据，判定必须与之一致）\n{}\n\
+             存在 FAIL/BLOCKED 结论时：未修复/未解除受阻前不得判 completed；若认为\
+             该项已被后续修复覆盖，必须指明修复单据号与复测证据；BLOCKED = \
+             环境/权限受阻未经真实验证，不得视作已达成。\n",
+            test_rows.join("\n")
+        ));
+    }
 
     // ---- 客观锚点双检（父单/子单同款）：workspace 根，先便宜后昂贵 ----
     let (anchors, _semantic_fallback, rejected_anchors) = nemesis_board::parse_anchors(&joined_ac);
@@ -1101,69 +1491,44 @@ pub(super) async fn review_project_completion(
     // 双根核验（子单/父单同款，锚点全败根修）：项目收口锚点核的也是
     // 全项目产物（子单变更集都在项目目录）。
     let project_fallback = project_archive_root(project.directory.as_deref()).ok();
-    // 三态分流（项目收口同款）：根全不可达 = 基础设施故障，转人工——
-    // 缺口评论落全部顶层父单（项目无 comment 载体，惯例同款）。
+    // 三态分流（项目收口同款）：根全不可达 = 基础设施故障 → S 类挂起
+    // （恢复全自动，无需裁决）：首拍通知 + ⏸ 评论留痕，不落决策记录
+    // （重放守卫不挡，环境恢复后网关重启启动重放 / review.retrigger 自动重入）。
     if let Err(root_err) = nemesis_board::validate_anchor_roots(
         &anchors,
         resolve_anchor_root(deps),
         project_fallback.as_deref(),
     ) {
         warn!(
-            "[BoardReview] 项目 {project_id} 锚点根不可达（基础设施故障）→ 转人工，不产出锚点 FAIL：{root_err}"
+            "[BoardReview] 项目 {project_id} 锚点根不可达（基础设施故障）→ 挂起自动处理（牌不亮）：{root_err}"
         );
         let reviewer = Actor::agent(deps.identity.node_id());
-        let body = format!(
-            "🏛 项目「{name}」收口的客观锚点检查无法执行：锚点主根与项目目录均不可达（基础设施故障，非交付质量问题），请人工核查工作区环境后裁决。\n\n{root_err}",
-            name = project.name,
-        );
         for p in parents {
-            let human_mention = if p.creator.kind == "admin" {
-                format!("@{} ", p.creator.id)
-            } else {
-                String::new()
-            };
-            // U-A：每个顶层父单各自落停车档案（父单是续做载体，项目无
-            // comment 面——resume 入口按父单走）。
-            let handoff_note = park_with_handoff(
+            // S 类：不落停车档案、不落决策记录——挂起是可自动重入的过渡态。
+            notify_selfheal_pending(
                 deps,
-                &p.number,
-                p.id,
-                nemesis_board::handoff::HandoffSpec {
-                    stop_kind: "infra",
-                    suggested_action: "retry",
+                &p,
+                SelfhealPending {
+                    kind: "项目收口挂起（锚点根不可达）",
                     hint: format!(
-                        "项目「{}」收口锚点主根与项目目录均不可达（基础设施故障）：核查工作区/项目档案目录后复评",
-                        project.name
+                        "项目「{}」收口的客观锚点检查无法执行：锚点主根与项目目录均不可达（基础设施故障，非交付质量问题）。\n\n{root_err}\n\n核查工作区/项目档案目录是否被移动或删除；恢复后自动重入：网关重启启动重放 / review.retrigger（number={}）",
+                        project.name, p.number
                     ),
-                    resume_entry: "review.retrigger（number=NB-x，环境修复后复评）".into(),
-                    environment: serde_json::json!({ "project_id": project.id, "project_name": project.name }),
-                    attempted: vec![serde_json::json!({
-                        "action": "validate_anchor_roots",
-                        "result": root_err.to_string(),
-                    })],
+                    mail_key: "board_upgrade",
                 },
             );
-            store.add_comment(NewComment {
+            if let Err(e) = store.add_comment(NewComment {
                 issue_id: p.id,
                 author: reviewer.clone(),
-                content: format!("{human_mention}{body}{handoff_note}"),
+                content: format!(
+                    "⏸ 项目「{}」收口挂起自动处理（infra）：锚点主根与项目目录均不可达（基础设施故障）：{root_err}\n\n恢复后自动重入：网关重启启动重放 / review.retrigger（number={}）。",
+                    project.name, p.number
+                ),
                 parent_id: None,
-                ctype: CommentType::Comment,
-            })?;
-            // 决策审计（补齐，项目收口 LLM 臂同款）：转人工终局
-            // 决策按父单落记录（project_review_already_concluded 据此判项目
-            // 评审已定案，不跨重启反复重评审）。
-            record_auto_decide(
-                deps,
-                p.id,
-                "project_escalate_human",
-                "indeterminate",
-                serde_json::json!({
-                    "project_id": project.id,
-                    "reason": "anchor_root_missing",
-                    "detail": root_err,
-                }),
-            );
+                ctype: CommentType::System,
+            }) {
+                warn!("[BoardReview] 项目收口挂起评论落库失败 issue={}：{e}", p.id);
+            }
         }
         return Ok(true);
     }
@@ -1221,6 +1586,10 @@ pub(super) async fn review_project_completion(
             evidence_request: None,
             unknowns: Vec::new(),
             gap_closure: Vec::new(),
+            intent_anchor_coarse: None,
+            anchor_question: None,
+            split_vote: false,
+            scope_expansions: Vec::new(),
         }
     } else {
         if !anchor_results.is_empty() {
@@ -1256,6 +1625,8 @@ pub(super) async fn review_project_completion(
             // 看板项目会话化（2026-12-01 批次 2）：项目收口评审报文随
             // 项目会话 home（物化兜底后落 home/llm/）。
             super::board_project_log_key(Some(project_id)).as_deref(),
+            // NoTools 无工具调用 = 无审批卡面，无需无人值守守卫/键覆盖。
+            None,
         )
         .await
         {
@@ -1295,38 +1666,28 @@ pub(super) async fn review_project_completion(
                         }),
                     );
                 }
-                // 解析失败 → 全部顶层父单写转人工评论（项目无评论表，
-                // 落在父单线程里人必然看得）。U-A：停车档案随父单落盘。
+                // 解析失败 → S 类挂起（恢复全自动，无需裁决）：首拍通知
+                // + ⏸ 评论留痕（项目无评论表，落在父单线程里人必然看得）。
+                // 不落停车档案、不落决策记录——重放守卫不挡，恢复后自动重入。
                 let comment_head = format!(
-                    "🏛 项目「{}」收口验收无法完成（验收评审自身失败），请人工裁决。\n\n原因：{last_err}",
+                    "⏸ 项目「{}」收口挂起自动处理（验收评审自身失败，非交付质量问题）：{last_err}\n\n恢复后自动重入（端点封存则探针续评；否则网关重启启动重放 / review.retrigger），无需人工裁决。",
                     project.name
                 );
                 for p in &parents {
-                    let handoff_note = park_with_handoff(
+                    notify_selfheal_pending(
                         deps,
-                        &p.number,
-                        p.id,
-                        nemesis_board::handoff::HandoffSpec {
-                            stop_kind: "retry_exhausted",
-                            suggested_action: "retry",
+                        p,
+                        SelfhealPending {
+                            kind: "项目收口挂起（验收评审自身失败）",
                             hint: format!(
-                                "项目「{}」收口验收评审自身失败（非交付质量问题）：核查模型端点/评审配置后复评",
-                                project.name
+                                "项目「{}」收口验收评审自身失败（非交付质量问题）：{last_err}\n\n核查模型端点/评审配置；若已触发端点封存，探针恢复后自动续评；否则恢复后自动重入：网关重启启动重放 / review.retrigger（number={}）",
+                                project.name, p.number
                             ),
-                            resume_entry: "review.retrigger（number=NB-x，环境修复后复评）".into(),
-                            environment: serde_json::json!({ "project_id": project.id, "review_tier": cfg.review.tier }),
-                            attempted: vec![serde_json::json!({
-                                "action": "review_panel",
-                                "result": last_err.to_string(),
-                            })],
+                            mail_key: "board_upgrade",
                         },
                     );
-                    let _ = post_review_comment(
-                        store,
-                        p.id,
-                        deps.identity.node_id(),
-                        &format!("{comment_head}{handoff_note}"),
-                    );
+                    let _ =
+                        post_review_comment(store, p.id, deps.identity.node_id(), &comment_head);
                 }
                 return Ok(true);
             }
@@ -1340,18 +1701,20 @@ pub(super) async fn review_project_completion(
         &output.experience,
     );
 
-    apply_project_review_outcome(deps, &project, &parents, &output)?;
+    apply_project_review_outcome(deps, &project, &parents, &output).await?;
     Ok(true)
 }
 
 /// 三态落盘（独立 fn 供单测直测，不经 LLM）：
 /// - PASS → 项目 completed（`board.review.auto_close_project` 本身即收口
 ///   授权，评论注明）。
-/// - FAIL/UNSURE → completed 回滚 in_progress（状态机合法转移，
-///   预留）；已在 in_progress 的不动；archived 完全不动（只 warn）。缺口
-///   评论落全部顶层父单（@各自创建者；LLM gap 无法可靠映射到具体父单，
-///   诚实全量留痕），**不自动重开父单、不重派**（边界）。
-pub(super) fn apply_project_review_outcome(
+/// - FAIL/UNSURE → 总监前置（停车出口接总监修复计划批 3：收口未定案 =
+///   裁决题），穷尽后停车转人工（流程恢复）：completed 回滚 in_progress；
+///   载体父单由 terminal_close 统一落停车档案，镜像父单照旧落档案 +
+///   「收口验收未定案」评论 + `project_escalate_human` 审计——不自动重开
+///   父单、不重派，人工检查各任务结论后处置（完成后人工设 completed）。
+///   （原同步 fn 转 async：FAIL/UNSURE 臂接裁决者前置需要 await。）
+pub(super) async fn apply_project_review_outcome(
     deps: &BoardReviewDeps,
     project: &nemesis_board::models::Project,
     parents: &[nemesis_board::Issue],
@@ -1516,82 +1879,156 @@ pub(super) fn apply_project_review_outcome(
                     project.id
                 );
             }
-            let mut comment = format!(
-                "🏛 项目「{name}」收口验收未定案（{ver}），请人工裁决。\n",
+            // 差距与原因先落全部父单（总监档案与人工现场共用的事实底座；
+            // 裁决类出口先总监后人工，批 3）。
+            let mut context = format!(
+                "🏛 项目「{name}」收口验收未定案（{ver}）。\n",
                 name = project.name,
                 ver = verdict.as_str()
             );
             if output.verdict == nemesis_board::ReviewVerdict::Fail {
                 // c §③：人读评论用渲染后条目清单（旧格式回落 gap 原文）。
-                comment.push_str(&format!(
+                context.push_str(&format!(
                     "\n差距：\n{}\n",
                     nemesis_board::render_gap_with_criteria(output)
                 ));
             }
-            append_reasons_unless_gapped(&mut comment, output);
-            comment.push_str(
-                "\n（项目级验收不自动重开父单、不重派——请检查各任务结论后人工处置；\
-处置完成后项目可人工设 completed）",
-            );
+            append_reasons_unless_gapped(&mut context, output);
+            context.push_str("\n（项目级验收不自动重开父单、不重派——处置方案见后续总监裁决）");
             for p in parents {
-                let human_mention = if p.creator.kind == "admin" {
-                    format!("@{} ", p.creator.id)
-                } else {
-                    String::new()
-                };
-                // U-A：缺口落在哪个父单，停车档案就落在哪个父单（resume
-                // 载体与评论载体一致）。
-                let handoff_note = park_with_handoff(
-                    deps,
-                    &p.number,
-                    p.id,
-                    nemesis_board::handoff::HandoffSpec {
-                        stop_kind: "project_unresolved",
-                        suggested_action: "manual_check",
-                        hint: format!(
-                            "项目「{}」收口验收 {}：检查各任务结论后人工处置，完成后项目可人工设 completed",
-                            project.name,
-                            verdict.as_str()
-                        ),
-                        resume_entry: format!(
-                            "review.retrigger（project_id={}，处置后复评）",
-                            project.id
-                        ),
-                        environment: serde_json::json!({
-                            "project_id": project.id,
-                            "project_name": project.name,
-                            "verdict": verdict.as_str(),
-                            "gap": if output.verdict == nemesis_board::ReviewVerdict::Fail { output.gap.trim().to_string() } else { String::new() },
-                        }),
-                        attempted: vec![],
-                    },
-                );
                 store.add_comment(NewComment {
                     issue_id: p.id,
                     author: reviewer.clone(),
-                    content: format!("{human_mention}{comment}{handoff_note}"),
+                    content: context.clone(),
                     parent_id: None,
                     ctype: CommentType::Comment,
                 })?;
             }
+            // 多父单项目 = 载体单裁决一次（总监方案按载体单落主流程，重复
+            // 裁决会重复开修订单/重复触发复评），其余父单镜像可见性与审计。
+            if let Some(carrier) = parents.first() {
+                let carrier_mention = if carrier.creator.kind == "admin" {
+                    format!("@{} ", carrier.creator.id)
+                } else {
+                    String::new()
+                };
+                let arm_spec = nemesis_board::handoff::HandoffSpec {
+                    stop_kind: "project_unresolved",
+                    suggested_action: "manual_check",
+                    hint: format!(
+                        "项目「{}」收口验收 {}：检查各任务结论后人工处置，完成后项目可人工设 completed",
+                        project.name,
+                        verdict.as_str()
+                    ),
+                    resume_entry: format!(
+                        "review.retrigger（project_id={}，处置后复评）",
+                        project.id
+                    ),
+                    environment: serde_json::json!({
+                        "project_id": project.id,
+                        "project_name": project.name,
+                        "verdict": verdict.as_str(),
+                        "gap": if output.verdict == nemesis_board::ReviewVerdict::Fail { output.gap.trim().to_string() } else { String::new() },
+                    }),
+                    attempted: vec![],
+                };
+                match adjudicate_or_park(
+                    deps,
+                    carrier,
+                    resolve_issue_review_loop(deps, carrier).as_ref(),
+                    &format!(
+                        "项目收口验收未定案：项目「{}」全部实单已终态但收口验收 verdict={}——收口差距归因（需求/拆解/执行/验收判据）是裁决题，请读档案裁决并给三要素指令（诊断证据/解决方案/验收判据）。",
+                        project.name,
+                        verdict.as_str()
+                    ),
+                    &reviewer,
+                    &carrier_mention,
+                    Some(arm_spec.clone()),
+                )
+                .await
+                {
+                    AdjudicatedExit::RemedyDispatched { attribution, note } => {
+                        for p in parents {
+                            if p.id != carrier.id {
+                                // 镜像父单可见性评论（裁决落载体单，镜像贴
+                                // 指针）。
+                                store.add_comment(NewComment {
+                                    issue_id: p.id,
+                                    author: reviewer.clone(),
+                                    content: format!(
+                                        "🎩 技术总监已就项目「{name}」收口未定案在载体单 {c} 裁决并落地：{note}",
+                                        name = project.name,
+                                        c = carrier.number,
+                                    ),
+                                    parent_id: None,
+                                    ctype: CommentType::Comment,
+                                })?;
+                            }
+                            record_auto_decide(
+                                deps,
+                                p.id,
+                                "director_dispatch",
+                                verdict.as_str(),
+                                serde_json::json!({
+                                    "project_id": project.id,
+                                    "trigger_arm": "project_unresolved",
+                                    "carrier": carrier.number,
+                                    "attribution": attribution,
+                                    "note": note,
+                                    "reasons": render_reasons(&output.reasons),
+                                }),
+                            );
+                        }
+                    }
+                    AdjudicatedExit::Parked => {
+                        // 载体已由 terminal_close 统一收口；镜像父单照旧落
+                        // 停车档案+缺口评论；全部父单补记原始审计行
+                        //（project_id 保项目级重放去重，行名保既有审计面）。
+                        let mut mirror_spec = arm_spec.clone();
+                        mirror_spec.attempted.push(serde_json::json!({
+                            "action": "director",
+                            "result": format!("技术总监已裁决并穷尽（总裁决落载体 {}）", carrier.number),
+                        }));
+                        for p in parents {
+                            if p.id != carrier.id {
+                                let human_mention = if p.creator.kind == "admin" {
+                                    format!("@{} ", p.creator.id)
+                                } else {
+                                    String::new()
+                                };
+                                // U-A：缺口落在哪个父单，停车档案就落在哪个
+                                // 父单（resume 载体与评论载体一致）。
+                                let handoff_note =
+                                    park_with_handoff(deps, &p.number, p.id, mirror_spec.clone());
+                                store.add_comment(NewComment {
+                                    issue_id: p.id,
+                                    author: reviewer.clone(),
+                                    content: format!("{human_mention}{context}{handoff_note}"),
+                                    parent_id: None,
+                                    ctype: CommentType::Comment,
+                                })?;
+                            }
+                            record_auto_decide(
+                                deps,
+                                p.id,
+                                "project_escalate_human",
+                                verdict.as_str(),
+                                serde_json::json!({
+                                    "project_id": project.id,
+                                    "reasons": render_reasons(&output.reasons),
+                                }),
+                            );
+                        }
+                    }
+                    AdjudicatedExit::PendingSelfheal => {}
+                }
+            }
             info!(
-                "[BoardReview] 项目 {} 收口验收 verdict={} → 缺口评论 {} 条父单，转人工",
+                "[BoardReview] 项目 {} 收口验收 verdict={} → 总监前置（原转人工臂，{} 条父单）",
                 project.id,
                 verdict.as_str(),
                 parents.len()
             );
-            for p in parents {
-                record_auto_decide(
-                    deps,
-                    p.id,
-                    "project_escalate_human",
-                    verdict.as_str(),
-                    serde_json::json!({
-                        "project_id": project.id,
-                        "reasons": render_reasons(&output.reasons),
-                    }),
-                );
-            }
         }
     }
     Ok(())
@@ -1644,6 +2081,28 @@ pub(super) fn auto_accept_and_settle(
         }) {
             warn!("[BoardReview] issue {issue_id} unknown 销账显形评论写入失败：{e}");
         }
+    }
+    // 批3/批4 补救子单（remediation_impl / remediation_env）落定闭环：
+    // 先把本地工作树改动落定 commit，再自动唤醒挂起源单（Blocked → Todo →
+    // dispatch），跳过常规 on_issue_settled 避免源单被误当作普通父单同步。
+    if let Ok(settled) = store.get_issue(issue_id)
+        && super::remediation::is_remediation_subissue(&settled)
+    {
+        let last_task = store
+            .list_dispatches(issue_id)
+            .ok()
+            .and_then(|ds| ds.last().map(|d| d.task_id.clone()));
+        super::settle_local_delivery_worktree(deps, &settled, last_task.as_deref());
+        super::remediation::resume_source_after_remediation(
+            deps,
+            &settled,
+            deps.identity.node_id(),
+        )?;
+        info!(
+            "[BoardReview] 补救子单 {} PASS → done + 已唤醒源单",
+            settled.number
+        );
+        return Ok(());
     }
     nemesis_web::handlers::board::on_issue_settled(store, Some(&deps.cluster), issue_id, &reviewer);
     info!("[BoardReview] issue {issue_id} PASS → done（auto_accept）+ settle 联动");
@@ -1732,11 +2191,20 @@ pub(crate) fn spawn_estop_resume_watcher(deps: BoardReviewDeps) {
                         ParkedKind::Project => "项目",
                     }
                 );
-                match kind {
-                    ParkedKind::Issue => spawn_board_review(deps.clone(), *issue_id),
-                    ParkedKind::Parent => spawn_parent_review(deps.clone(), *issue_id),
-                    ParkedKind::Project => spawn_project_review(deps.clone(), *issue_id),
-                }
+                // 恢复统一入口（批 3）：守卫链单实现（estop 已释放此处
+                // 直通目标态闸 → 发车）。
+                let req = match kind {
+                    ParkedKind::Issue => ResumeRequest::Issue {
+                        issue_id: *issue_id,
+                    },
+                    ParkedKind::Parent => ResumeRequest::Parent {
+                        parent_id: *issue_id,
+                    },
+                    ParkedKind::Project => ResumeRequest::Project {
+                        project_id: *issue_id,
+                    },
+                };
+                request_resume(&deps, req);
             }
             // /（看板项目档案 goal）：急停挂起的合并补跑——PLACED 注册表
             // 里尚存的条目（estop 触发时合并被拒、条目保留）逐个重试；在途
@@ -1894,8 +2362,13 @@ pub(crate) fn replay_stuck_reviews(deps: &BoardReviewDeps, skip: &[(ParkedKind, 
                         "[BoardReview] 评审重放：issue {}（{}）in_review 无评审结论 → 重放验收",
                         issue.number, issue.title
                     );
-                    spawn_board_review(deps.clone(), issue.id);
-                    replayed += 1;
+                    // 恢复统一入口（批 3）：只在 Launched 计数（estop 停车/
+                    // 状态让位不是「已重放」）。
+                    if request_resume(deps, ResumeRequest::Issue { issue_id: issue.id })
+                        == ResumeOutcome::Launched
+                    {
+                        replayed += 1;
+                    }
                 } else if children.iter().all(|c| c.status == IssueStatus::Done) {
                     if parked_awake(ParkedKind::Parent, issue.id) {
                         continue;
@@ -1904,8 +2377,15 @@ pub(crate) fn replay_stuck_reviews(deps: &BoardReviewDeps, skip: &[(ParkedKind, 
                         "[BoardReview] 评审重放：父单 {}（{}）全子单 done 无收口结论 → 重放收口验收",
                         issue.number, issue.title
                     );
-                    spawn_parent_review(deps.clone(), issue.id);
-                    replayed += 1;
+                    if request_resume(
+                        deps,
+                        ResumeRequest::Parent {
+                            parent_id: issue.id,
+                        },
+                    ) == ResumeOutcome::Launched
+                    {
+                        replayed += 1;
+                    }
                 }
             }
         }
@@ -1955,8 +2435,15 @@ pub(crate) fn replay_stuck_reviews(deps: &BoardReviewDeps, skip: &[(ParkedKind, 
                 "[BoardReview] 评审重放：项目 {}「{}」全父单 done 无收口结论 → 重放项目收口",
                 project.id, project.name
             );
-            spawn_project_review(deps.clone(), project.id);
-            replayed += 1;
+            if request_resume(
+                deps,
+                ResumeRequest::Project {
+                    project_id: project.id,
+                },
+            ) == ResumeOutcome::Launched
+            {
+                replayed += 1;
+            }
         }
     }
     if replayed > 0 {
@@ -2011,7 +2498,9 @@ pub(crate) fn spawn_project_summary(deps: BoardReviewDeps, project_id: i64) {
 }
 
 /// 任务档案自动导出（goal）：项目收口后把全项目任务记录整合
-/// 成自包含目录（`<workspace>/logs/dossiers/`）。与 spawn_project_summary
+/// 成自包含目录（`dossier::export_project_dossier` 返回的 outcome.root
+/// 落点——项目会话 home/dossiers/ 优先，主 workspace logs/dossiers/ 兜底；
+/// 日志必须记 outcome.root 实际路径，不猜固定目录）。与 spawn_project_summary
 /// 同源双路径触发（自动 PASS / 人工 project.update → completed 两处调用
 /// 点）。纯本机整合（board.db + 项目档案 + 收件箱 + 账本），LLM 零参与
 /// ——不受 estop/tier 闸（档案是保留证据，不是 agent 活动）；
@@ -2031,16 +2520,86 @@ pub(crate) fn spawn_project_dossier(deps: BoardReviewDeps, project_id: i64) {
         if !flags.dossier.auto_on_complete {
             return;
         }
-        if let Err(e) = export_project_dossier(&deps, project_id) {
-            warn!("[BoardReview] 项目 {project_id} 档案自动导出失败（不阻塞收口）: {e}");
-            dossier_fail_note(&deps, project_id, &e);
-        } else {
-            info!(
-                "[BoardReview] 项目 {project_id} 任务档案已自动导出到 {}/logs/dossiers/",
-                deps.workspace.display()
-            );
+        match export_project_dossier(&deps, project_id) {
+            Err(e) => {
+                warn!("[BoardReview] 项目 {project_id} 档案自动导出失败（不阻塞收口）: {e}");
+                dossier_fail_note(&deps, project_id, &e);
+            }
+            Ok(outcome) => {
+                info!(
+                    "[BoardReview] 项目 {project_id} 任务档案已自动导出到 {}",
+                    outcome.root.display()
+                );
+                dossier_visibility_note(&deps, project_id, &outcome);
+            }
         }
     });
+}
+
+/// 档案可见性双臂（BUG 2026-12-07 根修：归家设计保留——档案本体落项目
+/// 会话 home/dossiers/，但主 workspace `logs/dossiers/` 零可见性 + 评论
+/// 不带路径 = 操作员按旧文档口径的位置找不到档案）：
+/// a) 主 workspace logs/dossiers/ 落/更新 `<项目名>_dossier索引.md`——
+///    一行指向实际绝对路径（覆盖写，最新导出为准；IO 失败只 warn 不阻塞）；
+/// b) 顶层父单（伞单优先）落一条系统评论带实际路径——评论是操作员的
+///    可观测主面，日志没人翻。
+fn dossier_visibility_note(
+    deps: &BoardReviewDeps,
+    project_id: i64,
+    outcome: &nemesis_board::dossier::DossierOutcome,
+) {
+    let Ok(project) = deps.store.get_project(project_id) else {
+        return;
+    };
+    // 臂 a：主 workspace 索引（指路文件，不复制档案本体）。
+    if let Some(root_str) = outcome.root.to_str() {
+        let idx_dir = deps.workspace.join("logs").join("dossiers");
+        let idx = idx_dir.join(format!("{}_dossier索引.md", project.name));
+        let content = format!(
+            "# {} 任务档案索引\n\n- 实际路径：`{}`\n\n档案本体随项目会话 home 落位（看板项目会话化「批次 4 归家」设计），本索引仅指路不复制内容。\n",
+            project.name, root_str,
+        );
+        if std::fs::create_dir_all(&idx_dir).is_ok()
+            && let Err(e) = std::fs::write(&idx, content)
+        {
+            warn!("[BoardReview] 档案索引写失败（不影响档案本体）：{e}");
+        }
+    }
+    // 臂 b：顶层父单系统评论带路径（伞单优先，同 post_agent 修复3 的
+    // target 选取逻辑；无顶层父单 = 异常态，静默跳过）。
+    let tops: Vec<nemesis_board::Issue> = deps
+        .store
+        .list_issues(&nemesis_board::models::IssueFilter {
+            project_id: Some(project_id),
+            ..Default::default()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| i.parent_issue_id.is_none())
+        .collect();
+    let Some(target) = tops
+        .iter()
+        .find(|i| {
+            i.origin
+                .as_ref()
+                .is_some_and(|o| o.origin_type == "project")
+        })
+        .or_else(|| tops.first())
+    else {
+        return;
+    };
+    if let Err(e) = deps.store.add_comment(NewComment {
+        issue_id: target.id,
+        author: Actor::system("board"),
+        content: format!(
+            "📦 任务档案已自动导出：`{}`（主 workspace logs/dossiers/ 有同名索引文件指路）",
+            outcome.root.display()
+        ),
+        parent_id: None,
+        ctype: CommentType::System,
+    }) {
+        warn!("[BoardReview] 档案路径评论落库失败（不影响流程）：{e}");
+    }
 }
 
 /// 项目汇报包（计划 §8）：项目收口后机器自动产出六节 markdown 报告

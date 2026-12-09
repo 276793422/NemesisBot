@@ -666,11 +666,12 @@ impl AgentLoop {
         // 标志随投影台账落盘，replay 用同一共享纯函数重放。
         let mut turns = turns;
         // BUG-20261208-074：detached 覆盖模型按实效模型解析 vision，避免读到主模型开关。
-        let vision_projected = !self
-            .current_vision_override(instance.detached_model_name().as_deref())
-            .supported;
+        // （vision 闸 lane 感知）：resolution 已折入通道维度（CLI 型 lane
+        // 判否 source=Lane），文案按 source 分叉。
+        let vision = self.current_vision_override(instance.detached_model_name().as_deref());
+        let vision_projected = !vision.supported;
         if vision_projected {
-            project_turns_for_no_vision(&mut turns, last_user_idx);
+            project_turns_for_no_vision(&mut turns, last_user_idx, vision.source);
         }
 
         let mut annotation = crate::replay::BuildAnnotation {
@@ -681,6 +682,11 @@ impl AgentLoop {
                 text: c.text.clone(),
             }),
             vision_projected,
+            vision_source: if vision_projected {
+                Some(vision.source)
+            } else {
+                None
+            },
         };
 
         // time/env becomes the FIRST section of the merged context
@@ -1280,19 +1286,22 @@ pub(crate) fn turn_to_request_message_in(
 /// 同输入同输出（无时钟/无 IO）：历史前缀字节稳定保 prompt cache；占位写入
 /// 的是**投影视图**——历史持久化的 image_refs 不动，切回 vision 模型图片
 /// 原样回来。`last_user_idx` 用与 build 注入点判定完全相同的表达式。
+/// `source` 选注记形态（[`vision_projection_notes`] 单一出口）。
 pub(crate) fn project_turns_for_no_vision(
     turns: &mut [crate::types::ConversationTurn],
     last_user_idx: Option<usize>,
+    source: nemesis_types::capability::VisionSource,
 ) {
+    let (note_current, note_history) = vision_projection_notes(source);
     for (i, turn) in turns.iter_mut().enumerate() {
         if turn.image_refs.is_empty() {
             continue;
         }
         turn.image_refs.clear();
         let note = if Some(i) == last_user_idx {
-            "[图片未发送: 当前模型 vision=no（不支持图像输入），图片已忽略]"
+            note_current
         } else {
-            "[图片已省略: 当前模型仅支持文本]"
+            note_history
         };
         if turn.content.trim().is_empty() {
             turn.content.push_str(note);
@@ -1300,5 +1309,25 @@ pub(crate) fn project_turns_for_no_vision(
             turn.content.push('\n');
             turn.content.push_str(note);
         }
+    }
+}
+
+/// （vision 闸 lane 感知）判否注记**单一出口**：按判定来源分叉文案——
+/// 模型级判否说模型（历史形态逐字节不变，replay 字节一致回归锁），
+/// 通道级判否（source=Lane，CLI 型接入 wire 载不了图）说通道。两点消费
+/// （上方 turn 级投影 / loop_continuation 的 message 级投影）一律经此
+/// 取文案，杜绝劈叉。返回（本轮注记, 历史轮注记）。
+pub(crate) fn vision_projection_notes(
+    source: nemesis_types::capability::VisionSource,
+) -> (&'static str, &'static str) {
+    match source {
+        nemesis_types::capability::VisionSource::Lane => (
+            "[图片未发送: 当前通道不支持图像传输，图片已忽略]",
+            "[图片已省略: 当前通道仅支持文本]",
+        ),
+        _ => (
+            "[图片未发送: 当前模型 vision=no（不支持图像输入），图片已忽略]",
+            "[图片已省略: 当前模型仅支持文本]",
+        ),
     }
 }

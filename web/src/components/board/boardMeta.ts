@@ -133,6 +133,11 @@ const INTERNAL_ORIGINS = new Set([
   'cli',
   'board',
   'manual',
+  // 挑战回路系统建单（challenge.rs AMENDMENT_ORIGIN_TYPE /
+  // RIPPLE_ORIGIN_TYPE）：修订单与涟漪对账单是系统内部单据，不亮外部
+  // 🔗 徽标（challenge_amendment 另驱动派发闸挂起识别，此处仅管徽标）。
+  'challenge_amendment',
+  'ripple_reconcile',
 ])
 
 export function isInternalOrigin(t: string): boolean {
@@ -214,6 +219,11 @@ export interface IssueRow {
   } | null
   plan_ready?: { plan_id: string; subs_count: number; created_age_secs: number } | null
   attention?: boolean
+  /** 等人缺口（mixed 悬挂语义层，issue.list 附带）：黄字 in_review 且
+   *  子树含终局缺口（cancelled 在场、非全 done）=「⛔ 等人」徽标数据源
+   *  ——与普通「评审中」区分（缺口挂起形态；纯在途子树 sync 不推
+   *  in_review，黄字必然伴随 cancelled）。 */
+  waiting_gap?: boolean
 }
 
 // ---- 决策可见性 helper（镜像 crates/nemesis-board/src/handoff.rs
@@ -239,6 +249,23 @@ export const STOP_KIND_LABEL: Record<string, string> = {
   unsure: '单轮评审不确定',
   redispatch_budget: '重派预算耗尽',
   required_checks: '必需检查未满足',
+  // 挑战回路（与后端 handoff.rs stop_kind_label 同步——挑战受理挂起 /
+  // 修订评审待裁决 / 修订生效失败 / 意图锚过粗保守拒 / 终局三分流）。
+  challenge_accepted: '挑战受理待修订',
+  amendment_unsure: '修订评审待裁决',
+  amendment_apply_failed: '修订生效失败',
+  intent_anchor_coarse: '意图锚过粗待确认',
+  challenge_replan: '挑战触发重规划',
+  challenge_budget_exhausted: '挑战修订预算耗尽',
+  challenge_project_chain_limit: '项目挑战链超限',
+  // 评审链其余停车分型（接力自继续 / 失败类别冻结 / 父单范围缺口 /
+  // 原型闸熔断——后端同表既有值，前端补齐镜像防落兜底）。
+  relay_exhausted: '自继续耗尽',
+  fail_class_freeze: '失败类别冻结',
+  range_gap: '范围缺口',
+  prototype_gate_streak: '原型闸连续失败',
+  // 技术总监链终态（流程恢复：内外全穷尽仍无法收口 → 停车转人工）。
+  director_exhausted: '技术总监穷尽',
 }
 
 export function stopKindLabel(stopKind: string | undefined | null): string {
@@ -250,6 +277,9 @@ export const SUGGESTED_ACTION_LABEL: Record<string, string> = {
   manual_check: '人工核查后裁决',
   retry: '重试/复评',
   redispatch: '重新派发',
+  // 挑战回路终局 replan 臂停车（amendment.rs）：重规划已异步触发，
+  // 无人值守等新计划落地；人工接管走 issue.dispatch。
+  await_replan: '等待重规划落地',
 }
 
 export function suggestedActionLabel(a: string | undefined | null): string {
@@ -303,6 +333,7 @@ export interface TouchpointRow {
 export const TOUCHPOINT_KIND_LABEL: Record<string, string> = {
   spec: '🎯 规格确认',
   prototype: '🧪 原型评审',
+  criteria: '📏 标准确认',
 }
 
 export function touchpointKindLabel(kind: string): string {
@@ -324,10 +355,13 @@ export function touchpointStatusLabel(s: string): string {
   return TOUCHPOINT_STATUS_LABEL[s] || s
 }
 
-/** 超时默认动作 → 人话（镜像 touchpoint.rs default_action_for 值域）。 */
+/** 超时默认动作 → 人话（镜像 touchpoint.rs default_action_for 值域 +
+ * criteria 载荷派生两值）。 */
 export const TOUCHPOINT_DEFAULT_ACTION_LABEL: Record<string, string> = {
   proceed_with_draft: '按草案继续',
   proceed_current_version: '按当前版继续',
+  proceed_with_gaps: '接受缺口继续',
+  cut_expansions: '砍掉扩展重拆',
 }
 
 export function touchpointDefaultActionLabel(a: string): string {
@@ -368,6 +402,16 @@ export function touchpointCardSummary(row: TouchpointRow): string {
   }
   if (row.touchpoint.kind === 'prototype') {
     return typeof p?.summary === 'string' && p.summary ? p.summary : ''
+  }
+  if (row.touchpoint.kind === 'criteria') {
+    // 缺口/扩展条数合成（计数不是内容，不泄正文；对齐 spec 面先例）。
+    const ng = Array.isArray(p?.gaps) ? p.gaps.length : null
+    const ne = Array.isArray(p?.expansions) ? p.expansions.length : null
+    if (ng == null && ne == null) return ''
+    const parts: string[] = []
+    if (ng != null && ng > 0) parts.push(`缺口 ${ng} 条`)
+    if (ne != null && ne > 0) parts.push(`扩展 ${ne} 条`)
+    return parts.join(' · ') || '无缺口无扩展'
   }
   const na = Array.isArray(p?.assumptions) ? p.assumptions.length : null
   const nc = Array.isArray(p?.acceptance_checks) ? p.acceptance_checks.length : null

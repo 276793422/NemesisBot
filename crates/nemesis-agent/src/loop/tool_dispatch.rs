@@ -143,17 +143,30 @@ pub(crate) fn is_image_result_tool(tool: &str) -> bool {
 }
 
 /// (Phase 5 图像工具层) vision 前置闸（值形态）——产出图片的工具在
-/// vision=no 的模型面前零 IO 拒绝。串行派发路径消费（图片工具全部非
+/// vision 判否面前零 IO 拒绝。串行派发路径消费（图片工具全部非
 /// parallel-safe，并行批天然不含它们——`tool_is_parallel_safe` fail-closed
-/// 默认值兜底）。`vision_allows` = `resolve_active_vision` 的放行判定。
-pub(crate) fn vision_gated_image_tool_refusal(vision_allows: bool, tool: &str) -> Option<String> {
-    if is_image_result_tool(tool) && !vision_allows {
-        return Some(format!(
-            "Error: tool '{tool}' produces image output, but the current model does not support \
+/// 默认值兜底）。`vision` = `current_vision_override` 的完整解析（含
+/// 来源）：文案按判定来源分叉——模型级判否说模型（历史文案逐字节不变），
+/// 通道级判否（Lane，CLI 型接入）说通道。
+pub(crate) fn vision_gated_image_tool_refusal(
+    vision: nemesis_types::capability::VisionResolution,
+    tool: &str,
+) -> Option<String> {
+    if is_image_result_tool(tool) && !vision.supported {
+        return Some(match vision.source {
+            nemesis_types::capability::VisionSource::Lane => format!(
+                "Error: tool '{tool}' produces image output, but the current transport channel \
+cannot carry images — the image would never reach any model. Refused without side effects. \
+If you need image content, ask the user to switch to an HTTP-type model channel, or work from \
+the text-only information available. Do NOT retry this tool."
+            ),
+            _ => format!(
+                "Error: tool '{tool}' produces image output, but the current model does not support \
 vision input (vision=no) — the image would never reach any model. Refused without side effects. \
 If you need image content, ask the user to switch to a vision-capable model, or work from the \
 text-only information available. Do NOT retry this tool."
-        ));
+            ),
+        });
     }
     None
 }

@@ -13,6 +13,16 @@ use super::*;
 /// ——回调签名不带 session_key 且需装配期接线，loop 侧按名识别是单一归宿。
 pub struct MessageTool;
 
+/// 工具结果的投递确认前缀（BUG-20261210-009）：execute 的 Ok 结果 =
+/// `前缀 + content`，**不再是裸内容回显**。原因：工具结果被下游按前缀
+/// 做语义判定（`tool_result_indicates_error` 的 Error:/Exit code:/ organ
+/// 8a/8b 的 `__ASYNC__:`/`__BG_SPAWN__:`）——裸内容形态下，以这些前缀
+/// 开头的**合法消息文本**会被误判成工具失败（中途回复三连静默跳过 +
+/// turn_guard 失败环误计）。前缀形态让工具结果恢复「工具自己撰写」的
+/// 语义（同 subagent/spawn 的包装形态），载荷与结果信号分离；投递内容
+/// 由 loop 侧接线点剥前缀取回（单一真相源常量）。
+pub const MID_REPLY_RESULT_PREFIX: &str = "delivered: ";
+
 impl MessageTool {
     /// Create a new MessageTool.
     pub fn new() -> Self {
@@ -64,18 +74,19 @@ impl Tool for MessageTool {
     // 全部由 loop 侧接线点从 RequestContext 取用，工具本体零状态。
 
     async fn execute(&self, args: &str, _context: &RequestContext) -> Result<String, String> {
-        // Extract content from arguments（纯提取——返回值即工具结果回喂
-        // 模型；投递三连在 loop 侧接线点，不在工具执行体内）。
-        if let Some(c) = serde_json::from_str::<serde_json::Value>(args)
+        // Extract content from arguments，再以确认前缀包裹返回
+        // （BUG-20261210-009：裸内容回显与错误前缀/器官标记判定撞形；
+        // 投递内容由接线点剥前缀取回）。
+        let content = match serde_json::from_str::<serde_json::Value>(args)
             .ok()
             .and_then(|v| {
                 v.get("content")
                     .and_then(|c| c.as_str())
                     .map(str::to_string)
-            })
-        {
-            return Ok(c);
-        }
-        Ok(args.to_string())
+            }) {
+            Some(c) => c,
+            None => args.to_string(),
+        };
+        Ok(format!("{}{}", MID_REPLY_RESULT_PREFIX, content))
     }
 }

@@ -55,9 +55,48 @@ pub fn estop_frozen_error() -> String {
 // 纯移动零语义）
 // ---------------------------------------------------------------------------
 
-/// 派发五闸（B1.4 镜像合一的单一真相源）：estop / 冲突冻结 / 状态 /
-/// 已有未完结派发 / 未确认计划。本地与集群两臂共用同一实现（此前
-/// dispatch_issue_core 与 dispatch_issue_local 各持一份镜像，
+/// 挑战挂起单点谓词（挑战回路批 3/批 6）：返回单据下活跃中的修订单
+/// （`origin_type == AMENDMENT_ORIGIN_TYPE` 且状态非 Done/Cancelled）。
+/// 派发闸、人工翻状态闸（`issue.status` / `issue.move`）、`needs_human`
+/// 聚合、`issue.decision` 投影与 `challenge.reject` 全部共用本单点，
+/// 杜绝挂起判定在多处各自拼装漂移。
+pub fn active_amendment_child(
+    store: &nemesis_board::store::BoardStore,
+    issue_id: i64,
+) -> Option<nemesis_board::Issue> {
+    use nemesis_board::models::IssueStatus;
+    store
+        .list_children(issue_id)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|c| {
+            c.origin.as_ref().is_some_and(|o| {
+                o.origin_type == nemesis_board::AMENDMENT_ORIGIN_TYPE
+                    && !matches!(c.status, IssueStatus::Done | IssueStatus::Cancelled)
+            })
+        })
+}
+
+/// 单据是否处于「挑战处理中（挂起）」态：`status == Blocked` 且存在至少
+/// 一条未达终态的修订单子单。
+pub fn is_challenge_suspended(
+    store: &nemesis_board::store::BoardStore,
+    issue: &nemesis_board::Issue,
+) -> bool {
+    issue.status == nemesis_board::models::IssueStatus::Blocked
+        && active_amendment_child(store, issue.id).is_some()
+}
+
+/// 挑战挂起期人工操作（翻状态/拖拽/重派）被拒的统一错误文案。
+pub fn challenge_suspended_status_error(amendment_number: &str) -> String {
+    format!(
+        "该单处于挑战处理中（Blocked）：活跃修订单 {amendment_number} 正在修订单据，禁止人工翻状态或直接重派；\
+         评审通过后系统将自动恢复派发，若需否决挑战请使用「驳回挑战并带反馈重派」"
+    )
+}
+
+/// 派发五闸（混源单一真相源：estop / 冲突冻结 / 状态 / 已有未完结派发 /
+/// 未确认计划。此前 dispatch_issue_core 与 dispatch_issue_local 各持一份镜像，
 /// 语义漂移风险随镜像数线性增长）。target="self" 与远端目标过完全
 /// 相同的闸；返回过闸后的单据。
 pub fn dispatch_gates(
@@ -94,6 +133,16 @@ pub fn dispatch_gates(
         | IssueStatus::Todo
         | IssueStatus::InProgress
         | IssueStatus::InReview => {}
+        IssueStatus::Blocked => {
+            // 挑战挂起专属文案（挑战回路批 3/批 6 单点谓词）：子单里有
+            // 活跃修订单 = Blocked 是挑战回路自锁。
+            if active_amendment_child(store, issue_id).is_some() {
+                return Err(
+                    "该单处于挑战处理中（Blocked）：活跃修订单正在修订单据——修订评审通过后系统自动恢复本单派发，无需人工干预；修订单详情见本单子单「修订：」".into(),
+                );
+            }
+            return Err(format!("issue 处于 {} 状态，不可派发", issue.status));
+        }
         other => return Err(format!("issue 处于 {other} 状态，不可派发")),
     }
 

@@ -1423,3 +1423,154 @@ fn readme_task_tree_title_newline_sanitized() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261210-003 回归锁：BUG-20261209-036 只消毒了任务树标题列，漏了相邻
+// 指派列——assignee（worker/节点名，CLI --assignee 与 peers.toml 均用户可控，
+// R76 已证无字符集校验）带 `|` 破列、带换行拆行；timeline.md 标题行与
+// README 项目名 bullet 对同类输入同险。三处统一走 md_table_cell。
+// ---------------------------------------------------------------------------
+#[test]
+fn readme_assignee_cell_and_timeline_heading_sanitized() {
+    let (store, dir) = temp_store("assigneeesc");
+    let ws = temp_dir("wsesc");
+    let issue = store
+        .create_issue(NewIssue {
+            title: "标题一\n标题二".into(),
+            assignee: Some(crate::assignment::AssignmentType::Worker),
+            assignee_id: Some("pipe|injector\r\nline2".into()),
+            ..new_issue("占位")
+        })
+        .expect("create");
+    let out_root = ws.join("logs").join("dossiers");
+    let outcome =
+        export_issue_tree(&store, &issue.number, &ws, &out_root, &NO_USAGE, None).expect("export");
+
+    // README 任务树：指派列转义 `|` + 折叠换行，行数恒 1
+    let readme = std::fs::read_to_string(outcome.root.join("README.md")).unwrap();
+    let rows: Vec<&str> = readme
+        .lines()
+        .filter(|l| l.starts_with(&format!("| {} ", issue.number)))
+        .collect();
+    assert_eq!(rows.len(), 1, "指派列换行不得拆行：{readme}");
+    assert!(
+        rows[0].contains(r"worker/pipe\|injector  line2"),
+        "指派列必须转义 | 并折叠换行: {rows:?}"
+    );
+
+    // timeline.md：标题行折叠为单行
+    let timeline = std::fs::read_to_string(outcome.root.join("timeline.md")).unwrap();
+    let headings: Vec<&str> = timeline
+        .lines()
+        .filter(|l| l.starts_with(&format!("## {} ", issue.number)))
+        .collect();
+    assert_eq!(headings.len(), 1, "timeline 标题行换行不得拆行：{timeline}");
+    assert!(headings[0].contains("标题一 标题二"), "{headings:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn readme_project_bullet_name_sanitized() {
+    let (store, dir) = temp_store("projesc");
+    let ws = temp_dir("wsproj");
+    let project = store
+        .create_project(
+            "项目名一\n项目名二",
+            "",
+            None,
+            "x",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .expect("project");
+    let _issue = store
+        .create_issue(NewIssue {
+            project_id: Some(project.id),
+            ..new_issue("普通标题")
+        })
+        .expect("issue");
+    let outcome =
+        export_project(&store, project.id, &ws, &ws.join("out"), &NO_USAGE, None).expect("export");
+    let readme = std::fs::read_to_string(outcome.root.join("README.md")).unwrap();
+    let bullets: Vec<&str> = readme
+        .lines()
+        .filter(|l| l.starts_with("- 项目名"))
+        .collect();
+    assert_eq!(bullets.len(), 1, "项目名换行不得拆行：{readme}");
+    assert!(bullets[0].contains("项目名一 项目名二"), "{bullets:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261210-008 回归锁：003 消毒了 README 指派列/timeline 标题行/项目名，
+// 漏了 timeline.md 正文 dispatch 行——summary 内嵌 worker 名（announce/
+// peers 无字符集校验，R76 同源），换行 worker 名把 dispatch 正文行拆成
+// 独立行（markdown 结构污染）。render_timeline_line 全臂统一 md_table_cell。
+// ---------------------------------------------------------------------------
+#[test]
+fn timeline_dispatch_line_worker_name_newline_sanitized() {
+    let (store, dir) = temp_store("tlworkeres");
+    let ws = temp_dir("wstlworker");
+    let issue = store.create_issue(new_issue("普通任务")).expect("create");
+    store
+        .insert_dispatch(
+            "task-tl-1",
+            issue.id,
+            "Node\r\nB|injector",
+            &Actor::admin("tester"),
+        )
+        .expect("dispatch");
+    let out_root = ws.join("logs").join("dossiers");
+    let outcome =
+        export_issue_tree(&store, &issue.number, &ws, &out_root, &NO_USAGE, None).expect("export");
+
+    let timeline = std::fs::read_to_string(outcome.root.join("timeline.md")).unwrap();
+    let rows: Vec<&str> = timeline.lines().filter(|l| l.contains("📤")).collect();
+    assert_eq!(rows.len(), 1, "dispatch 行换行不得拆行：{timeline}");
+    assert!(
+        rows[0].contains(r"Node  B\|injector"),
+        "dispatch 行 worker 名必须折叠换行并转义 |：{rows:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn timeline_comment_and_activity_lines_sanitized() {
+    // 评论行 actor/summary 与 activity 机械行同纪律（author id 用户可控、
+    // details JSON 串经 `|` 同族转义）——非换行判别臂，钉消毒纪律不漂移。
+    let (store, dir) = temp_store("tlcomment");
+    let ws = temp_dir("wstlcomment");
+    let issue = store.create_issue(new_issue("普通任务")).expect("create");
+    store
+        .add_comment(NewComment {
+            issue_id: issue.id,
+            author: Actor::admin("tricky\r\nauthor"),
+            content: "评论首行\n第二行".to_string(),
+            parent_id: None,
+            ctype: CommentType::Comment,
+        })
+        .expect("comment");
+    let out_root = ws.join("logs").join("dossiers");
+    let outcome =
+        export_issue_tree(&store, &issue.number, &ws, &out_root, &NO_USAGE, None).expect("export");
+
+    let timeline = std::fs::read_to_string(outcome.root.join("timeline.md")).unwrap();
+    let rows: Vec<&str> = timeline.lines().filter(|l| l.contains("💬")).collect();
+    assert_eq!(rows.len(), 1, "评论行换行不得拆行：{timeline}");
+    assert!(
+        rows[0].contains("tricky  author"),
+        "评论行 author 必须折叠换行：{rows:?}"
+    );
+    assert!(
+        rows[0].contains("评论首行") && !rows[0].contains("第二行"),
+        "评论 summary 首行截断语义保持：{rows:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+}

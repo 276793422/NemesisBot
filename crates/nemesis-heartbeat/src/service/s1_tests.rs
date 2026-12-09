@@ -372,12 +372,14 @@ fn test_s1_build_prompt_static_missing_file_creates_template() {
     let template = dir.path().join("HEARTBEAT.md");
     assert!(template.exists(), "missing file must create the template");
     let content = std::fs::read_to_string(&template).unwrap();
-    assert!(content.contains("Heartbeat Check List"));
+    // 兜底模板单一真相源 = nemesisbot/workspace/HEARTBEAT.md（纯中文注释）。
+    assert!(content.contains("# HEARTBEAT.md"));
+    assert!(content.contains("保持此文件为空"));
 
-    // Second read now has real (non-comment) content → prompt is built.
+    // Second read：注释-only 模板过空判闸 → prompt 恒空（缺失=关，
+    // 不得驱动 LLM 执行模板虚构任务）。
     let prompt2 = build_prompt_from_workspace(&ws);
-    assert!(prompt2.contains("Heartbeat Check"));
-    assert!(prompt2.contains("Current time:"));
+    assert!(prompt2.is_empty());
 }
 
 #[test]

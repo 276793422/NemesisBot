@@ -634,6 +634,32 @@ pub(crate) fn render_parent_ac_section(parent: &nemesis_board::Issue) -> Option<
     ))
 }
 
+/// 评审窗口 cut 单一计算点：`max(最新派发 dispatched_at, 最新恢复动作
+/// 系统评论 created_at)`。
+///
+/// 轮次绑定的死循环根修二段（NB-49 二次停车实证）：`review.retrigger`
+/// 与 `board.resume` 续做收口都**不产生新派发行**——只按
+/// `dispatches.last().dispatched_at` 取窗，重评窗口不推进，旧轮 worker
+/// 升级声明/挑战块永久命中，人工处置（复评/续做）后重评必二次停车。
+/// 恢复动作评论时刻是比派发更晚的人工处置锚——两者取 max，处置后的
+/// 重评从处置时刻起算新轮。标记常量单一真相源 =
+/// [`nemesis_board::RECOVERY_ACTION_MARKERS`]（构造点同源引用）。
+/// None = 无派发史且无恢复动作，扫全量（旧行为）。
+pub(crate) fn review_window_cut(
+    store: &nemesis_board::BoardStore,
+    issue_id: i64,
+    dispatches: &[nemesis_board::models::DispatchRecord],
+) -> Result<Option<i64>, String> {
+    let dispatch_cut = dispatches.last().map(|d| d.dispatched_at);
+    let recovery_cut = nemesis_board::latest_recovery_action_at(&store.list_comments(issue_id)?);
+    Ok(match (dispatch_cut, recovery_cut) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    })
+}
+
 /// （机制加固）：worker 循环升级标记检测。重派任务卡带轮次
 /// 与契约（见 `build_dispatch_prompt` 重派轮次段）：worker 判断同一问题
 /// 反复重派无解时，交付文本写行首 `REDISPATCH_LOOP:` 标记行 + 已尝试清单。
@@ -680,6 +706,161 @@ pub(crate) fn detect_worker_loop_marker(
         }
     }
     Ok(found)
+}
+
+/// 安全拦截证据扫描（批3 处置闭环）：worker 侧评论（含交付评论）中命中
+/// deny 反馈签名 [`SECURITY_DENY_SIGNATURE`] 的行——worker 的工具调用被
+/// 安全 8 层拦停时 deny 文本回灌对话，模型据此告知用户；这些行出现在
+/// worker 交付/失败评论里 = 本轮执行被安全策略墙挡过。返回去重后的证据
+/// 行（每行截断 200 字符，超 4 行取最新 4 行防刷屏）。
+///
+/// 防自触发（同 [`detect_worker_loop_marker`] 哲学）：只认 **worker 侧**
+/// 评论——作者 kind=agent 且 id ≠ 本评审方节点 id；评审员/master 自己的
+/// 停车评论（按计划要引用被拦原文）与系统/管理员评论一律不触发。
+///
+/// 轮次绑定（同 [`detect_worker_loop_marker`]）：`dispatched_before`
+/// 之前的评论属于已收束的旧轮——旧轮拦截已由重派/人工处置答复，不得
+/// 阻塞新轮。None = 无派发史，扫全量。
+///
+/// 误报方向保守：签名含 emoji 已收窄纯文本提及面；残余极端情况
+/// （worker 引用仓库内带 emoji 的定义行）落在「该停没停 vs 不该停停了」
+/// 的后一侧——停车转人工符合处置闭环的取向。
+///
+/// 【生产链路已停用（流程恢复）】评审环回退停车转人工后生产零调用方；
+/// 保留=tests.rs 仍在引用（安全拦截取证纯函数），勿删。
+#[allow(dead_code)]
+pub(crate) fn security_denial_evidence(
+    store: &nemesis_board::BoardStore,
+    issue_id: i64,
+    reviewer_node_id: &str,
+    dispatched_before: Option<i64>,
+) -> Result<Vec<String>, String> {
+    const CAP: usize = 4;
+    let mut lines: Vec<String> = Vec::new();
+    for cm in store.list_comments(issue_id)? {
+        let is_worker_side = cm.author.kind == "agent" && cm.author.id != reviewer_node_id;
+        if !is_worker_side {
+            continue;
+        }
+        if dispatched_before.is_some_and(|cut| cm.created_at < cut) {
+            continue;
+        }
+        for line in cm.content.lines() {
+            if line.contains(SECURITY_DENY_SIGNATURE) {
+                let t = nemesis_utils::truncate(line.trim(), 200);
+                if !lines.contains(&t) {
+                    lines.push(t);
+                }
+            }
+        }
+    }
+    if lines.len() > CAP {
+        lines = lines.split_off(lines.len() - CAP);
+    }
+    Ok(lines)
+}
+
+/// 挑战块检测（挑战回路计划批 2）：worker 侧评论（kind=agent 且 id ≠
+/// 评审节点，轮次绑定与 [`detect_worker_loop_marker`] 同语义——块只约束
+/// 它所在的那一轮）里找 `<CHALLENGE>` 结构化挑战并解析。返回**最新一条
+/// 含块评论**的解析态——`Valid`/`Malformed` 都要透出（坏块必须显式拒带
+/// 指引，不许静默当无挑战）；无块 = `None`。解析/intake 判定单一真相源
+/// 在 `nemesis_board::challenge`（本函数只做评论扫描 IO）。
+pub(crate) fn detect_challenge_block(
+    store: &nemesis_board::BoardStore,
+    issue_id: i64,
+    reviewer_node_id: &str,
+    dispatched_before: Option<i64>,
+) -> Result<Option<nemesis_board::ChallengeIntake>, String> {
+    let mut found: Option<nemesis_board::ChallengeIntake> = None;
+    for cm in store.list_comments(issue_id)? {
+        let is_worker_side = cm.author.kind == "agent" && cm.author.id != reviewer_node_id;
+        if !is_worker_side {
+            continue;
+        }
+        if dispatched_before.is_some_and(|cut| cm.created_at < cut) {
+            continue;
+        }
+        let intake = nemesis_board::parse_challenge_block(&cm.content);
+        if !matches!(intake, nemesis_board::ChallengeIntake::NoChallenge) {
+            found = Some(intake);
+        }
+    }
+    Ok(found)
+}
+
+/// 挑战回路关闭态的喊停声明提取：`board.challenge.enabled=false` 时块
+/// 视同旧循环 marker 停车——取解析态的可读声明（Valid = proposal；
+/// Malformed = 占位说明）供 marker 臂按 worker_loop 停车路径处理
+/// （worker 的结构化挑战不能因回路关闭被静默吞掉）。
+pub(crate) fn challenge_declaration_text(
+    intake: &nemesis_board::ChallengeIntake,
+) -> Option<String> {
+    match intake {
+        nemesis_board::ChallengeIntake::NoChallenge => None,
+        nemesis_board::ChallengeIntake::Valid(b) => Some(format!(
+            "挑战块（挑战回路已关闭，按循环喊停处理）：{}",
+            b.proposal
+        )),
+        nemesis_board::ChallengeIntake::Malformed(_) => {
+            Some("挑战块（挑战回路已关闭且块格式不完整，按循环喊停处理）".to_string())
+        }
+    }
+}
+
+/// 挑战出口从未有效使用判定（环境不可达验收自动裁决 2026-12-04 批 B：
+/// 停车臂最后通牒分支的前置闸，全量扫不轮次绑定）。**false = 出口已用尽
+/// 或已走通，声明 = 知情坚持，照旧停车**：
+/// - 通牒已发过（[`nemesis_board::CHALLENGE_LASTCALL`] 决策审计行在账）
+///   ——每单至多一次的硬闸；
+/// - 挑战曾被受理（[`nemesis_board::CHALLENGE_EXIT_EXERCISED`] 五词任一
+///   在账）——出口已真实走通。
+///
+/// **true = 出口从未诚实可用**：从未有 worker 侧 `<CHALLENGE>` 提交，或
+/// 有提交但存在格式弹回（[`nemesis_board::CHALLENGE_REJECTED`] 行
+/// reason=[`nemesis_board::CHALLENGE_REJECT_REASON_MALFORMED`]——模板 BUG
+/// 期照官方模板提交必被拒，格式门挡在证据门之前，格式弹回史 = 模板从未
+/// 可用，NB-50/53/59 实证）。注意：证据门/时效门被拒（通用拒因）不算格
+/// 式弹回——那说明格式已过关、模板诚实可用，此后的声明是知情坚持。
+///
+/// 批 4 评论去 IPC 化：通牒史/受理史/格式弹回史全部改读 `activity_log`
+/// 决策行（决策词常量 + [`nemesis_board::challenge_exit_never_usable`]
+/// 真值函数单一裁决）；`<CHALLENGE>` 提交史仍扫评论（worker 线格式合法，
+/// 见统一异常处置计划 R 清单 L1 类）。**有意精化**：旧实现扫「⛔ 挑战块
+/// 格式不合法」评论 + 只认旧形态「📋 挑战受理」评论——「格式弹回史 +
+/// 后来有效受理」的单会被误判再发通牒；新口径以决策行为准，走通史压倒
+/// 格式弹回史。
+pub(crate) fn challenge_exit_never_usable(
+    store: &nemesis_board::BoardStore,
+    issue_id: i64,
+    reviewer_node_id: &str,
+) -> Result<bool, String> {
+    // 出口已用尽（通牒已发）或已走通（走通集任一受理路径在账）。
+    let mut exercised = store.has_auto_decide(issue_id, nemesis_board::CHALLENGE_LASTCALL)?;
+    for word in nemesis_board::CHALLENGE_EXIT_EXERCISED {
+        if store.has_auto_decide(issue_id, word)? {
+            exercised = true;
+        }
+    }
+    // 格式弹回史：`challenge_rejected` 行里 reason=malformed 的那批。
+    let format_trapped = store
+        .auto_decide_details(issue_id, nemesis_board::CHALLENGE_REJECTED)?
+        .iter()
+        .any(|v| {
+            v.get("reason").and_then(|r| r.as_str())
+                == Some(nemesis_board::CHALLENGE_REJECT_REASON_MALFORMED)
+        });
+    // 提交史仍读评论（worker 线格式；决策表无此维度）。
+    let attempted = store.list_comments(issue_id)?.iter().any(|cm| {
+        cm.author.kind == "agent"
+            && cm.author.id != reviewer_node_id
+            && cm.content.contains("<CHALLENGE>")
+    });
+    Ok(nemesis_board::challenge_exit_never_usable(
+        attempted,
+        format_trapped,
+        exercised,
+    ))
 }
 
 /// [`try_parent_remediation`] 结果：Taken = 已承接（父单不转人工）；
@@ -765,7 +946,10 @@ pub(super) fn try_parent_remediation(
         nemesis_utils::truncate(parent.title.trim(), 40)
     );
     let description = format!(
-        "父单 {num} 收口评审未通过，本单为第 {round}/{max} 轮自动返工承接——逐条闭合下列评审差距/证据缺口，不要扩大范围：\n\n{task_text}",
+        "父单 {num} 收口评审未通过，本单为第 {round}/{max} 轮自动返工承接；返工单落定后系统自动复评父单收口。\n\n\
+         **评估与挑战**：先评估可完成性——能完成则逐条闭合下列差距/证据缺口，不要扩大范围；\
+         评估后确认无法完成（需求矛盾/架构不可行/物理不可能）不要硬造交付，在交付评论申报 \
+         <CHALLENGE> 挑战（带可复现证据），由上层（架构师/需求方）修订后再战：\n\n{task_text}",
         num = parent.number,
     );
     let acceptance = format!(
@@ -799,6 +983,7 @@ pub(super) fn try_parent_remediation(
         store,
         &candidates,
         &backend_of,
+        &nemesis_web::handlers::experts::live_experts_roster(),
         rem.id,
         &nemesis_board::Actor::system("board-review"),
         true,

@@ -10,6 +10,7 @@ pub mod channel;
 pub mod cluster;
 pub mod config;
 pub mod constants;
+pub mod danger_patterns;
 pub mod error;
 pub mod forge;
 pub mod memory;
@@ -38,6 +39,9 @@ mod additional_tests;
 
 #[cfg(test)]
 mod constants_tests;
+
+#[cfg(test)]
+mod danger_patterns_tests;
 
 #[cfg(test)]
 mod memory_tests;

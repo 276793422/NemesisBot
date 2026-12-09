@@ -118,11 +118,21 @@ async fn main() -> Result<()> {
         eprintln!("Authenticated.");
     }
 
-    // Build protocol message: {type: "message", module: "chat", cmd: "send", data: {content, session_id?}}
+    // Build protocol message: {type: "message", module: "chat", cmd: "send", data: {content, session_id}}
+    // 无锚拒绝守卫配套（2026-12-04 legacy 大桶根修）：--session_id 缺省时自动
+    // 铸造一次性 sid（进程 id + 启动毫秒），不再落全局共享桶。
+    let sid = args.session_id.clone().unwrap_or_else(|| {
+        format!(
+            "wssend-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        )
+    });
     let mut data = serde_json::json!({ "content": content });
-    if let Some(sid) = &args.session_id {
-        data["session_id"] = serde_json::Value::String(sid.clone());
-    }
+    data["session_id"] = serde_json::Value::String(sid);
     let msg = serde_json::json!({
         "type": "message",
         "module": "chat",

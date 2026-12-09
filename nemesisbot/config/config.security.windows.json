@@ -24,83 +24,83 @@
     "read": [
       {
         "pattern": "C:/Windows/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/Program Files/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/Program Files (x86)/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/ProgramData/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/Users/*/AppData/Roaming/Microsoft/Protect/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/Users/*/AppData/Local/Microsoft/Credentials/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/Windows/System32/config/**",
-        "action": "deny"
+        "action": "ask"
       }
     ],
     "write": [
       {
         "pattern": "C:/Windows/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/Program Files/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/Program Files (x86)/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/ProgramData/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/Users/*/AppData/Roaming/Microsoft/Protect/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/Boot/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/EFI/**",
-        "action": "deny"
+        "action": "ask"
       }
     ],
     "delete": [
       {
         "pattern": "C:/Windows/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/Program Files/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/Program Files (x86)/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/ProgramData/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "C:/Boot/**",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "*",
@@ -132,67 +132,67 @@
       },
       {
         "pattern": "rm -r*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "rm -fr*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "rm --recursive*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "rm -rf *",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "format *",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "remove-item*-recurse*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "rd /s*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "del /s*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "erase /s*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "robocopy*/mir*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "diskpart*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "cipher /w*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "vssadmin delete shadows*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "wevtutil cl*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "schtasks /delete*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "sc delete*",
-        "action": "deny"
+        "action": "ask"
       },
       {
         "pattern": "Remove-Item*",
@@ -232,13 +232,13 @@
     "kill": [
       {
         "pattern": "*",
-        "action": "deny"
+        "action": "ask"
       }
     ],
     "suspend": [
       {
         "pattern": "*",
-        "action": "deny"
+        "action": "ask"
       }
     ]
   },
@@ -308,13 +308,13 @@
       },
       {
         "pattern": "HKEY_LOCAL_MACHINE/**",
-        "action": "deny"
+        "action": "ask"
       }
     ],
     "delete": [
       {
         "pattern": "*",
-        "action": "deny"
+        "action": "ask"
       }
     ]
   },

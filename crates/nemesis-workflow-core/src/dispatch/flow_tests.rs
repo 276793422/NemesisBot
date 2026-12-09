@@ -247,6 +247,7 @@ fn flow钉住满载停车进池_sweep重派钉住同一节点() {
         &store,
         &[candidate()],
         &bof2,
+        &[], // 专家名册：本测不涉专家阶梯（空名册直跳 self 语义）
         issue.id,
         &actor(),
         true,

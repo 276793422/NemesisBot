@@ -482,3 +482,150 @@ async fn fake_backend_drives_full_flow_dispatch_writeback_review_settle() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 批4-1（评论去 IPC 化）：写回终结即落 `fail_class` 结构化列，四态——
+/// ① worker 结构化产出（status=error + fail_class）→ 列=原值 + 评论
+/// 保留人读镜像标记行；② 交付守卫拦截（status=done + 系统终态文本）→
+/// 列=守卫合成值 `delivery_guard_terminal_text`（KNOWN 外，值域白名单
+/// 语义在消费端 nemesisbot 侧）；③ 成功写回 → 列=空串（显式无失败
+/// 分类）；④ 失败但无分类 → 列=空串（显式未分类）。空串是**权威值**：
+/// 消费端列非 NULL 即不做评论回扫——③④ 若留 NULL，历史轮次的冻结类
+/// 失败会在新一轮评审 FAIL 上复活。直接 store.insert_dispatch 造行
+/// （不经执行面——写回面的列语义独立于执行面编排，fake_flow 主测试
+/// 已证编排链路）。
+#[test]
+fn writeback_lands_fail_class_column_four_states() {
+    let (store, dir) = make_store("wb-col");
+    let actor = Actor::agent("wb-col-worker");
+    let mk = |title: &str| {
+        store
+            .create_issue(NewIssue {
+                title: title.into(),
+                description: "列写入自证载体".into(),
+                creator: actor.clone(),
+                ..Default::default()
+            })
+            .unwrap()
+    };
+
+    // ① error + worker 结构化产出 → 列=原值 + 评论镜像标记行。
+    let i1 = mk("列态1-worker产出");
+    store
+        .insert_dispatch("wb-col-t1", i1.id, "self", &actor)
+        .unwrap();
+    let g1 = store.get_dispatch("wb-col-t1").unwrap().unwrap().generation;
+    let out = write_back_board_dispatch(
+        &Some(store.clone()),
+        &dir,
+        "wb-col-t1",
+        "error",
+        "上游 LLM 全部超时",
+        "llm_timeout",
+        Some(g1),
+    );
+    assert!(out.settled);
+    let rec = store.get_dispatch("wb-col-t1").unwrap().unwrap();
+    assert_eq!(
+        rec.fail_class.as_deref(),
+        Some("llm_timeout"),
+        "worker 结构化产出落列"
+    );
+    assert!(
+        store
+            .list_comments(i1.id)
+            .unwrap()
+            .iter()
+            .any(|cm| cm.content.contains("fail_class: llm_timeout")),
+        "评论标记行人读镜像保留"
+    );
+
+    // ② 交付守卫拦截（status 成功 + 系统终态文本）→ 守卫合成值。
+    let i2 = mk("列态2-守卫合成");
+    store
+        .insert_dispatch("wb-col-t2", i2.id, "self", &actor)
+        .unwrap();
+    let g2 = store.get_dispatch("wb-col-t2").unwrap().unwrap().generation;
+    let out = write_back_board_dispatch(
+        &Some(store.clone()),
+        &dir,
+        "wb-col-t2",
+        "done",
+        "⛔ 任务中止 (E-STOP)：急停触发",
+        "",
+        Some(g2),
+    );
+    assert!(out.settled);
+    let rec = store.get_dispatch("wb-col-t2").unwrap().unwrap();
+    assert_eq!(
+        rec.fail_class.as_deref(),
+        Some("delivery_guard_terminal_text"),
+        "守卫合成值落列（消费端白名单过滤语义保留）"
+    );
+    assert!(
+        store
+            .list_comments(i2.id)
+            .unwrap()
+            .iter()
+            .any(|cm| cm.content.contains("⛔ 交付守卫拦截")),
+        "守卫拦截评论在场"
+    );
+
+    // ③ 成功写回 → 列=空串（显式无失败分类，权威值非 NULL）。
+    let i3 = mk("列态3-成功空串");
+    store
+        .insert_dispatch("wb-col-t3", i3.id, "self", &actor)
+        .unwrap();
+    let g3 = store.get_dispatch("wb-col-t3").unwrap().unwrap().generation;
+    let out = write_back_board_dispatch(
+        &Some(store.clone()),
+        &dir,
+        "wb-col-t3",
+        "done",
+        "交付文本包含 DONE-MARKER",
+        "",
+        Some(g3),
+    );
+    assert!(out.settled);
+    let rec = store.get_dispatch("wb-col-t3").unwrap().unwrap();
+    assert_eq!(
+        rec.fail_class.as_deref(),
+        Some(""),
+        "成功写回落空串（显式无失败分类）——不得留 NULL"
+    );
+    assert!(rec.gap_kind.is_none() && rec.gaps_json.is_none());
+
+    // ④ 失败但无分类（worker 未给 fail_class、守卫未触发）→ 列=空串，
+    //    评论无标记行。
+    let i4 = mk("列态4-失败无分类");
+    store
+        .insert_dispatch("wb-col-t4", i4.id, "self", &actor)
+        .unwrap();
+    let g4 = store.get_dispatch("wb-col-t4").unwrap().unwrap().generation;
+    let out = write_back_board_dispatch(
+        &Some(store.clone()),
+        &dir,
+        "wb-col-t4",
+        "error",
+        "任务执行中断，未给出分类",
+        "",
+        Some(g4),
+    );
+    assert!(out.settled);
+    let rec = store.get_dispatch("wb-col-t4").unwrap().unwrap();
+    assert_eq!(
+        rec.fail_class.as_deref(),
+        Some(""),
+        "未分类失败落空串（显式未分类）——不得留 NULL"
+    );
+    assert!(
+        !store
+            .list_comments(i4.id)
+            .unwrap()
+            .iter()
+            .any(|cm| cm.content.contains("fail_class: ")),
+        "无分类失败评论不带标记行（镜像只在有分类时写）"
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

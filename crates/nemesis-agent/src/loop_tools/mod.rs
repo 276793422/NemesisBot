@@ -112,6 +112,11 @@ mod exec_async_stdio_tests;
 // 默认词表/替换语义/全无效回落/execute 拒绝面/异步同源）。
 #[cfg(test)]
 mod exec_deny_tests;
+// 磁盘格式化判定跨层 drift 测试（format 判定语义单一真相源批次：
+// 五处检测点同向量同判定——exec deny 词表 / ABAC deny 参考表 /
+// is_safe_command ×2 / 命令守卫参照）。
+#[cfg(test)]
+mod disk_format_drift_tests;
 // exec 段两键热读测试（2026-11-20 C4 热生效语义）：path 缺席=构造期
 // 旧行为 / mtime 现读 / 读坏保持上次值 / 装配臂同源语义 / execute 端到端。
 #[cfg(test)]

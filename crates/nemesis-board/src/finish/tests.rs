@@ -135,8 +135,59 @@ fn fail_class_marker_distinguishes_cond2() {
     cleanup(&dir);
 }
 
+/// 批4（4-3，评论去 IPC 化）：② 失败分类判定列优先——派发行 `fail_class`
+/// 列在手即权威（无评论标记行同样算收尾）；空串是写回面「显式无分类 /
+/// 成功写回」权威值，不算带分类；列全空（升级前旧单据）回落评论标记行
+///（上一用例 `fail_class_marker_distinguishes_cond2` 钉住回落臂）。
 #[test]
-fn cancelled_child_triggers_cond5_only() {
+fn fail_class_column_authoritative_and_empty_string_is_not_a_class() {
+    let (store, dir) = temp_store("cond2-column-first");
+    // 列在手 + 无任何评论标记行 → 已收尾（② 不触发；① 仍触发）。
+    let a = make_child(&store, "列在手无评论");
+    set_status(&store, a.id, IssueStatus::InProgress);
+    store
+        .insert_dispatch("task-fc-col-1", a.id, "node-c", &Actor::agent("node-a"))
+        .unwrap();
+    store
+        .finish_dispatch("task-fc-col-1", crate::models::dispatch_state::FAILED)
+        .unwrap();
+    store
+        .set_dispatch_outcome("task-fc-col-1", Some("environmental"), None, None)
+        .unwrap();
+    let subtree = refresh(&store, &[a.id]);
+    let gaps = evaluate_parent_finish(&store, &subtree);
+    assert!(gaps.iter().any(|g| g.contains("① ")), "{gaps:?}");
+    assert!(
+        !gaps.iter().any(|g| g.contains("② ")),
+        "列在手即权威，无评论标记行也算收尾: {gaps:?}"
+    );
+
+    // 空串（显式无分类）不算带分类 → ② 照常触发。
+    let b = make_child(&store, "空串显式无分类");
+    set_status(&store, b.id, IssueStatus::InProgress);
+    store
+        .insert_dispatch("task-fc-col-2", b.id, "node-c", &Actor::agent("node-a"))
+        .unwrap();
+    store
+        .finish_dispatch("task-fc-col-2", crate::models::dispatch_state::FAILED)
+        .unwrap();
+    store
+        .set_dispatch_outcome("task-fc-col-2", Some(""), None, None)
+        .unwrap();
+    let subtree = refresh(&store, &[b.id]);
+    let gaps = evaluate_parent_finish(&store, &subtree);
+    assert!(
+        gaps.iter().any(|g| g.contains("② ")),
+        "空串 = 显式无分类，不得当带分类放行: {gaps:?}"
+    );
+    cleanup(&dir);
+}
+
+/// ⑤ cancelled 缺口闸：子树含 cancelled = 范围缺口需人工裁决（父单不
+/// 自动收口、不自动取消——停车等人）。收口面对 done ∪ cancelled 子树产出
+/// ⑤（不夹带 ①②——cancelled 仍是终态、视作已收尾）。
+#[test]
+fn cancelled_child_blocks_finish_with_cond5_gap() {
     let (store, dir) = temp_store("cond5-cancelled");
     let done = make_child(&store, "已完成");
     let gone = make_child(&store, "已取消");
@@ -146,15 +197,11 @@ fn cancelled_child_triggers_cond5_only() {
     let gaps = evaluate_parent_finish(&store, &subtree);
     assert!(
         gaps.iter().any(|g| g.contains("⑤ 子树存在 cancelled 缺口")),
-        "cancelled 缺口必须触发 ⑤: {gaps:?}"
+        "done ∪ cancelled 子树必须触发 ⑤（范围缺口需人工裁决）: {gaps:?}"
     );
     assert!(
-        !gaps.iter().any(|g| g.contains("① ")),
-        "cancelled 是终态，不得触发 ①: {gaps:?}"
-    );
-    assert!(
-        !gaps.iter().any(|g| g.contains("② 子树存在未收尾失败单")),
-        "cancelled 视作已收尾，不得触发 ②: {gaps:?}"
+        !gaps.iter().any(|g| g.contains("① ") || g.contains("② ")),
+        "cancelled 仍是终态：①② 不得触发: {gaps:?}"
     );
     cleanup(&dir);
 }
@@ -420,8 +467,10 @@ fn done_adjudication_requires_done_target_and_survives_reopen() {
     cleanup(&dir);
 }
 
+/// 入口面 ⑤ cancelled 缺口闸：cancelled 子单阻塞入口面（不烧 LLM token
+/// 提前让位——范围缺口要人裁决，父单不进收口评审）。
 #[test]
-fn entry_predicate_blocks_on_cancelled() {
+fn entry_predicate_blocks_on_cancelled_with_cond5_gap() {
     let (store, dir) = temp_store("entry-cancelled");
     let done = make_child(&store, "已完成");
     let gone = make_child(&store, "已取消");
@@ -429,15 +478,79 @@ fn entry_predicate_blocks_on_cancelled() {
     set_status(&store, gone.id, IssueStatus::Cancelled);
     let subtree = refresh(&store, &[done.id, gone.id]);
     let entry = evaluate_parent_entry_finish(&store, &subtree);
+    let c5 = entry
+        .iter()
+        .find(|g| g.contains("⑤ "))
+        .expect("cancelled 子单必须触发入口面 ⑤（范围缺口需人工裁决）");
+    assert!(c5.contains(&gone.number), "{c5}");
+    assert_eq!(entry.len(), 1, "只允许 ⑤ 在场: {entry:?}");
+    cleanup(&dir);
+}
+
+/// ⑤ 辅助单豁免：修订单（origin 标记）/ 返工单（标题前缀）取消不算缺口
+/// ——临时工序的正常收场，不阻塞父单收口；业务实单取消照常触发 ⑤。
+#[test]
+fn cancelled_auxiliary_children_do_not_trigger_cond5() {
+    let (store, dir) = temp_store("cond5-aux");
+    let done = make_child(&store, "已完成");
+    let rework = make_child(&store, "返工：补差距");
+    let order = store
+        .create_issue(NewIssue {
+            title: "修订单".to_string(),
+            creator: Actor::agent("node-a"),
+            origin: Some(crate::models::TaskOrigin {
+                origin_type: crate::challenge::AMENDMENT_ORIGIN_TYPE.to_string(),
+                origin_id: "NB-1".to_string(),
+                origin_meta: Default::default(),
+            }),
+            ..NewIssue::default()
+        })
+        .unwrap();
+    let real_gone = make_child(&store, "被取消的实单");
+    set_status(&store, done.id, IssueStatus::Done);
+    for id in [rework.id, order.id, real_gone.id] {
+        set_status(&store, id, IssueStatus::Cancelled);
+    }
+    let subtree = refresh(&store, &[done.id, rework.id, order.id, real_gone.id]);
+    let gaps = evaluate_parent_finish(&store, &subtree);
+    let c5 = gaps
+        .iter()
+        .find(|g| g.contains("⑤ "))
+        .expect("业务实单取消仍必须触发 ⑤（范围缺口需人工裁决）");
+    assert!(c5.contains(&real_gone.number), "{c5}");
     assert!(
-        entry
-            .iter()
-            .any(|g| g.contains("⑤ 子树存在 cancelled 缺口")),
-        "入口面必须对 cancelled 缺口触发 ⑤: {entry:?}"
+        !c5.contains(&rework.number) && !c5.contains(&order.number),
+        "辅助单取消不得计入 ⑤: {c5}"
     );
+    let entry = evaluate_parent_entry_finish(&store, &subtree);
+    assert_eq!(entry.len(), 1, "入口面同样只允许 ⑤ 在场: {entry:?}");
+    cleanup(&dir);
+}
+
+/// ⑤ 辅助单豁免（全辅助）：子树只有 done 实单 + 取消的辅助单 = 全部
+/// 条件满足，父单可正常收口。
+#[test]
+fn cancelled_auxiliary_only_subtree_passes_finish() {
+    let (store, dir) = temp_store("cond5-aux-only");
+    let done = make_child(&store, "已完成");
+    let order = store
+        .create_issue(NewIssue {
+            title: "涟漪对账单".to_string(),
+            creator: Actor::agent("node-a"),
+            origin: Some(crate::models::TaskOrigin {
+                origin_type: crate::challenge::RIPPLE_ORIGIN_TYPE.to_string(),
+                origin_id: "NB-2".to_string(),
+                origin_meta: Default::default(),
+            }),
+            ..NewIssue::default()
+        })
+        .unwrap();
+    set_status(&store, done.id, IssueStatus::Done);
+    set_status(&store, order.id, IssueStatus::Cancelled);
+    let subtree = refresh(&store, &[done.id, order.id]);
     assert!(
-        !entry.iter().any(|g| g.contains("① ") || g.contains("④ ")),
-        "cancelled 是终态且无 unknown，入口面不得夹带其他条件: {entry:?}"
+        evaluate_parent_finish(&store, &subtree).is_empty(),
+        "取消的辅助单不得阻塞收口"
     );
     cleanup(&dir);
 }

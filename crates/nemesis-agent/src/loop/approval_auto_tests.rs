@@ -108,7 +108,10 @@ async fn escalation_auto_approve_does_not_bypass_terminal_card() {
 
     let ctx = RequestContext::new("cluster", "chat1", "user1", "session1");
     let mut guard = escalating_guard();
-    let verdict = agent_loop.check_escalation(&mut guard, &ctx).await;
+    let mut doom = crate::turn_guard::DoomEscalationState::default();
+    let verdict = agent_loop
+        .check_escalation(&mut guard, &ctx, &mut doom)
+        .await;
     assert!(
         matches!(verdict, Some(AgentEvent::Done(_))),
         "免打扰开也压不掉终级卡：无 asker = 停车（不自动批准）"
@@ -116,6 +119,10 @@ async fn escalation_auto_approve_does_not_bypass_terminal_card() {
     assert!(
         guard.escalating_signature().is_some(),
         "停车 = 签名保留（无「清签名继续」分支）"
+    );
+    assert!(
+        doom.card_shown,
+        "终级卡亮过即置回合闸（含 fail-closed 无人应答尝试）"
     );
 }
 
@@ -131,7 +138,10 @@ async fn escalation_ignores_doom_loop_config_gate() {
 
     let ctx = RequestContext::new("cluster", "chat1", "user1", "session1");
     let mut guard = escalating_guard();
-    let verdict = agent_loop.check_escalation(&mut guard, &ctx).await;
+    let mut doom = crate::turn_guard::DoomEscalationState::default();
+    let verdict = agent_loop
+        .check_escalation(&mut guard, &ctx, &mut doom)
+        .await;
     assert!(
         matches!(verdict, Some(AgentEvent::Done(_))),
         "doom_loop_approval=false 不影响终级卡路径（fail-closed 停车）"

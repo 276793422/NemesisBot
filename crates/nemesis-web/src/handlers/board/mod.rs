@@ -123,6 +123,87 @@ fn parse_project_type_opt(data: &serde_json::Value) -> Result<String, String> {
     }
 }
 
+/// 单据复评触发的**单一入口**（WSAPI `review.retrigger` 单据臂与
+/// board_issue `retrigger_review` agent 工具共用——NB-55 修复：master
+/// 复评不再靠 @all 广播 + board_wait 等人应答，0 派发单在 standalone
+/// 拓扑下结构性没有应答者，等待必然超时且无人跟进；改走本入口 = 系统
+/// 评审管线异步出结论，管线自带失败重试预算与 park_with_handoff 停车
+/// 保证，终局有出口）。
+///
+/// 流程：in_review 入口闸 → escalated 打回重开（remediation_reset 纪元
+/// 键，必须先于 hook 落定：评审侧防抖守卫读活动流 + try_parent_remediation
+/// 读纪元键）→ 留痕系统评论（必须先于 hook 发车：循环升级防抖靠「升级后
+/// 有 admin 活动」放行人工复评）→ REVIEW_RETRIGGER_HOOK 发车 → 停车
+/// 档案归档。返回 escalated_reopen 旗标供调用方组装各自响应形态。
+pub fn retrigger_issue_review(
+    store: &Arc<BoardStore>,
+    issue: nemesis_board::Issue,
+    actor: Actor,
+) -> Result<bool, String> {
+    if issue.status != IssueStatus::InReview {
+        return Err(format!(
+            "issue {} 当前状态为 {}，仅 in_review 单子可重触发评审",
+            issue.number,
+            issue.status.as_str()
+        ));
+    }
+    // 打回重开（用户裁决）：最近 auto_decide =
+    // parent_escalate_human 的单，retrigger = 人工打回升级——
+    // 返工轮数预算重置（board_meta 纪元键），自动验收重新开始。
+    let escalated = matches!(
+        store.latest_auto_decide(issue.id)?,
+        Some((_, ref d)) if d == "parent_escalate_human"
+    );
+    if escalated {
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        store.set_meta(
+            &format!("remediation_reset:{}", issue.id),
+            &epoch.to_string(),
+        )?;
+    }
+    let hook = REVIEW_RETRIGGER_HOOK
+        .get()
+        .ok_or("评审重触发钩子未安装（gateway 未装配 board 评审依赖或非 master 节点）")?;
+    // 留痕：触发记录进单据（决策流/审计可）——必须在
+    // hook 发车之前落库（评审侧循环升级防抖守卫靠「升级后有
+    // admin 活动」放行人工复评）。
+    tracing::info!(
+        "[Board] review.retrigger issue={} by {}/{} escalated_reopen={escalated}",
+        issue.number,
+        actor.kind,
+        actor.id
+    );
+    let note = if escalated {
+        // 文案前缀 = RECOVERY_RETRIGGER_ESCALATED 单一真相源
+        //（bot 评审窗口 cut 按此锚推进，见 nemesis-board models）。
+        format!(
+            "{}——自动验收重新开始，返工预算已重置",
+            nemesis_board::RECOVERY_RETRIGGER_ESCALATED
+        )
+    } else {
+        nemesis_board::RECOVERY_RETRIGGER_REVIEW.to_string()
+    };
+    if let Err(ce) = store.add_comment(NewComment {
+        issue_id: issue.id,
+        author: actor,
+        content: note,
+        parent_id: None,
+        ctype: CommentType::System,
+    }) {
+        tracing::warn!(
+            "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
+            issue.id
+        );
+    }
+    hook(issue.id);
+    // 复评启动 = 「等裁决」现场已被消费：归档停车档案。
+    archive_handoff_best_effort(&issue.number);
+    Ok(escalated)
+}
+
 /// 附件文件名消毒：取路径最后一段（防目录穿越），拒空/`.`/`..`/控制字符/
 /// 超长。只保留基本名，原始名存 attachment.filename 供展示。
 fn sanitize_filename(name: &str) -> Result<String, String> {
@@ -158,6 +239,8 @@ impl ModuleHandler for BoardHandler {
             "issue.status",
             "issue.move",
             "issue.dispatch",
+            "issue.edit_and_dispatch",
+            "challenge.reject",
             "issue.cancel",
             "issue.cancel_dispatch",
             "issue.reopen",
@@ -281,6 +364,56 @@ impl ModuleHandler for BoardHandler {
                 // 查询（仅 in_progress 单，indexed）。
                 let handoffs = scan_live_handoffs();
                 let plan_ready = plan_ready_by_issue();
+                // 等人缺口徽标批量投影（黄字区分——mixed 悬挂语义层）：
+                // 全表三列一次读 + 内存子树聚合，不 N+1。判定与 sync 缺口
+                // 评论/铃铛同款：in_review 单的子树含 cancelled 且非全 done
+                // = 黄字等人单（缺口挂起形态——纯在途子树 sync 不推
+                // in_review，黄字 in_review 必然伴随 cancelled 在场）。
+                let waiting_gap: std::collections::HashSet<i64> = {
+                    let mut children_by_parent: std::collections::HashMap<i64, Vec<i64>> =
+                        std::collections::HashMap::new();
+                    let mut status_by_id: std::collections::HashMap<i64, String> =
+                        std::collections::HashMap::new();
+                    for (id, parent, status) in store.issue_parent_status_briefs()? {
+                        status_by_id.insert(id, status);
+                        if let Some(p) = parent {
+                            children_by_parent.entry(p).or_default().push(id);
+                        }
+                    }
+                    let mut set = std::collections::HashSet::new();
+                    for issue in &issues {
+                        if issue.status != IssueStatus::InReview {
+                            continue;
+                        }
+                        let mut stack: Vec<i64> = children_by_parent
+                            .get(&issue.id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut seen = std::collections::HashSet::new();
+                        let mut has_cancelled = false;
+                        let mut all_done = !stack.is_empty();
+                        while let Some(id) = stack.pop() {
+                            if !seen.insert(id) {
+                                continue;
+                            }
+                            match status_by_id.get(&id).map(String::as_str) {
+                                Some("done") => {}
+                                Some("cancelled") => {
+                                    has_cancelled = true;
+                                    all_done = false;
+                                }
+                                _ => all_done = false,
+                            }
+                            if let Some(kids) = children_by_parent.get(&id) {
+                                stack.extend(kids.iter().copied());
+                            }
+                        }
+                        if has_cancelled && !all_done {
+                            set.insert(issue.id);
+                        }
+                    }
+                    set
+                };
                 for issue in &issues {
                     let mut v =
                         serde_json::to_value(issue).map_err(|e| format!("serialize issue: {e}"))?;
@@ -317,6 +450,12 @@ impl ModuleHandler for BoardHandler {
                         // 强信号：停车等裁决（✋ 待你决策徽标数据源）。
                         if let Some(nu) = needs_user_projection(&handoffs, issue) {
                             obj.insert("needs_user".to_string(), nu);
+                        }
+                        // 等人缺口（黄字区分）：黄字 in_review + 子树含终局
+                        // 缺口 = 「⛔ 等人」徽标数据源（区别于普通审核中——
+                        // 修复 mixed 悬挂后黄字必然伴随 cancelled 在场）。
+                        if waiting_gap.contains(&issue.id) {
+                            obj.insert("waiting_gap".to_string(), serde_json::json!(true));
                         }
                         // 人工触点：活卡轻投影（badge/置顶/倒计时数据源；
                         // 全量触点走 touchpoint.list / workbench.get）。None
@@ -614,6 +753,18 @@ impl ModuleHandler for BoardHandler {
                     .and_then(|v| v.as_i64())
                     .ok_or("missing field: id")?;
                 let to = parse_status(&data)?;
+                // 挑战挂起闸（挑战回路验收标准 11）：源单挑战处理中禁止人工
+                // 翻状态（防修订期间并发状态漂移）——出口只有评审通过自动
+                // 恢复与「驳回挑战并带反馈重派」。
+                {
+                    let cur = store.get_issue(id)?;
+                    if is_challenge_suspended(&store, &cur) {
+                        let num = active_amendment_child(&store, id)
+                            .map(|a| a.number)
+                            .unwrap_or_default();
+                        return Err(challenge_suspended_status_error(&num));
+                    }
+                }
                 let issue = store.transition_issue(id, to, &actor)?;
                 // 已裁决（通过/取消）= 恢复动作之一：归档停车档案（清「在
                 // 等人」徽标；best-effort，下同）。
@@ -642,6 +793,16 @@ impl ModuleHandler for BoardHandler {
                     .get("position")
                     .and_then(|v| v.as_i64())
                     .ok_or("missing field: position")?;
+                // 挑战挂起闸（同 issue.status：拖拽跨列 = 状态转移，同拒）。
+                {
+                    let cur = store.get_issue(id)?;
+                    if is_challenge_suspended(&store, &cur) {
+                        let num = active_amendment_child(&store, id)
+                            .map(|a| a.number)
+                            .unwrap_or_default();
+                        return Err(challenge_suspended_status_error(&num));
+                    }
+                }
                 let issue = store.move_issue(id, to, position, &actor)?;
                 // 拖到终态同 issue.status（已裁决 → 归档停车档案）。
                 if matches!(to, IssueStatus::Done | IssueStatus::Cancelled) {
@@ -660,10 +821,16 @@ impl ModuleHandler for BoardHandler {
             // 绑定入 issue_dispatch 表；worker 回报经 peer_chat_callback 由
             // gateway 写回看板（成功 → 结果评论 + in_review，失败 → 失败评论）。
             "issue.dispatch" => issue_dispatch(&store, actor, ctx, data).await,
+            // 行内编辑 + 保存并重派（挑战回路批 6 三通道之一）：patch 落盘
+            // 后走派发共享管线（免「需求已变化」警告——改单即知情确认）。
+            "issue.edit_and_dispatch" => issue_edit_and_dispatch(&store, actor, ctx, data).await,
+            // 驳回回灌（拍板 #3 无纯否决通道）：非空 reason 必填，终点 =
+            // 源单带反馈重派。
+            "challenge.reject" => challenge_reject(&store, actor, ctx, data).await,
             // 取消进行中的派发：A 侧派发/issue 双终态 + 下行
             // task_cancel 让 worker abort。赢竞态才动账（worker 恰好回报则
-            // 拒绝取消，issue 保持写回的状态）。响应带 cascade_cancelled
-            //（被级联取消的子单编号清单）。
+            // 拒绝取消，issue 保持写回的状态）。响应带 cascade_blocked
+            //（被级联阻塞的子单编号清单——批 2 反转：级联阻塞非取消）。
             "issue.cancel" => issue_cancel(&store, actor, ctx, data).await,
             // 只撤派发、单据存活：与 issue.cancel（连单终杀）互补——
             // 派错节点换人重派 / worker 假死不等超时 sweep 的轻量出口。
@@ -1165,10 +1332,11 @@ impl ModuleHandler for BoardHandler {
                     0, &name, "active",
                 )?;
                 // git 基线（BUG 2026-12-01 #4）：登记即锚——交付捕获/diff
-                // 管线的基线从「WARN 缺席」变真锚点。嵌套守卫（目录在
-                // workspace/home 内部跳过 + WARN，自动分配目录属预期回落）
-                // 在 ensure_git_baseline 内部；best-effort——基线缺席不阻断
-                // 建项目（与捕获链 WARN 纪律同源）。
+                // 管线的基线从「WARN 缺席」变真锚点。嵌套守卫在
+                // ensure_git_baseline 内部：board-projects 自有子树豁免
+                // （默认分配目录由此获得基线；checkpoint 忽略表罩住嵌套
+                // 无害），workspace/home 内其余位置跳过 + WARN。
+                // best-effort——基线缺席不阻断建项目（与捕获链 WARN 纪律同源）。
                 let forbidden_roots: Vec<std::path::PathBuf> =
                     [Some(workspace.to_string()), ctx.home.clone()]
                         .into_iter()
@@ -1563,6 +1731,10 @@ impl ModuleHandler for BoardHandler {
                     .and_then(|v| v.as_i64())
                     .ok_or("missing field: activity_id")?;
                 let issue = store.rollback_decision(activity_id)?;
+                // 环节封存回滚衔接（批 3）：决策回滚后同向 revert 单上
+                // 📦 封存 commit（revert 非 reset，历史保留）。exec_root
+                // 裁决与跳过面在 seal 侧统一（seal_revert_on_rollback）。
+                seal_revert_on_rollback(&store, &issue);
                 tracing::info!(
                     "[Board] audit.rollback activity={activity_id} issue={} → in_review",
                     issue.number
@@ -1684,67 +1856,12 @@ impl ModuleHandler for BoardHandler {
                 } else {
                     return Err("review.retrigger 需要 number（NB-N）或 id 之一".into());
                 };
-                if issue.status != IssueStatus::InReview {
-                    return Err(format!(
-                        "issue {} 当前状态为 {}，仅 in_review 单子可重触发评审",
-                        issue.number,
-                        issue.status.as_str()
-                    ));
-                }
-                // 打回重开（用户裁决）：最近 auto_decide =
-                // parent_escalate_human 的单，retrigger = 人工打回升级——
-                // 返工轮数预算重置（board_meta 纪元键），自动验收重新开始。
-                // 必须先于 hook 落定：评审侧防抖守卫读活动流（admin 评论
-                // 晚于升级才放行）+ try_parent_remediation 读纪元键。
-                let escalated = matches!(
-                    store.latest_auto_decide(issue.id)?,
-                    Some((_, ref d)) if d == "parent_escalate_human"
-                );
-                if escalated {
-                    let epoch = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as i64;
-                    store.set_meta(
-                        &format!("remediation_reset:{}", issue.id),
-                        &epoch.to_string(),
-                    )?;
-                }
-                let hook = REVIEW_RETRIGGER_HOOK.get().ok_or(
-                    "评审重触发钩子未安装（gateway 未装配 board 评审依赖或非 master 节点）",
-                )?;
-                // 留痕：人工触发记录进单据（决策流/审计可）——必须在
-                // hook 发车之前落库（评审侧循环升级防抖守卫靠「升级后有
-                // admin 活动」放行人工复评）。
-                tracing::info!(
-                    "[Board] review.retrigger issue={} by {}/{} escalated_reopen={escalated}",
-                    issue.number,
-                    actor.kind,
-                    actor.id
-                );
-                let note = if escalated {
-                    "🔁 人工打回升级停车（review.retrigger）——自动验收重新开始，返工预算已重置"
-                        .to_string()
-                } else {
-                    "🔁 人工触发重新验收评审（review.retrigger）".to_string()
-                };
-                if let Err(ce) = store.add_comment(NewComment {
-                    issue_id: issue.id,
-                    author: actor,
-                    content: note,
-                    parent_id: None,
-                    ctype: CommentType::System,
-                }) {
-                    tracing::warn!(
-                        "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
-                        issue.id
-                    );
-                }
-                hook(issue.id);
-                // 复评启动 = 「等裁决」现场已被消费：归档停车档案。
-                archive_handoff_best_effort(&issue.number);
+                // NB-55 修复：流程收进 [`retrigger_issue_review`] 单一入口
+                //（与 board_issue retrigger_review agent 工具共用）。
+                let number = issue.number.clone();
+                let escalated = retrigger_issue_review(&store, issue, actor.clone())?;
                 Ok(Some(
-                    serde_json::json!({ "retriggered": true, "issue": issue.number, "escalated_reopen": escalated }),
+                    serde_json::json!({ "retriggered": true, "issue": number, "escalated_reopen": escalated }),
                 ))
             }
             // U-B（无人值守）：端点不可用封存观测 + 手动放行。
@@ -1902,6 +2019,10 @@ fn board_config_set(
             "auto_accept" => board.auto_accept = need_bool(value)?,
             "auto_close_parent" => board.auto_close_parent = need_bool(value)?,
             "allow_local_dispatch" => board.allow_local_dispatch = need_bool(value)?,
+            // 本地档专家自动阶梯（专家自动阶梯计划；默认 true）。false 回
+            // 旧形态：自动派发无显式指派恒 self 通用子代理，专家仅显式
+            // `expert:<slug>` 定向可命中。
+            "expert_auto" => board.expert_auto = need_bool(value)?,
             "unlimited_mode" => {
                 let v = need_bool(value)?;
                 // 矛盾态硬拒（关闭方向）：autonomy=autonomous
@@ -1931,6 +2052,13 @@ fn board_config_set(
             }
             // / 冲突漏斗全局开关（false=human 档：冻结转人工）。
             "conflict_auto_resolve" => board.conflict_auto_resolve = need_bool(value)?,
+            // 无人值守自动放行闸（BUG 2026-12-03；默认 true）。false = 无人
+            // 值守派发/评审会话不自动挂会话级放行（旧行为逐张审批卡超时拒
+            // 绝）；gateway 启动 warn 指路。attendance.mode 不在此设（考勤
+            // 模式走 issue/project 触点面，全局 mode 只读投影）。
+            "attendance.unattended_auto_approve" => {
+                board.attendance.unattended_auto_approve = need_bool(value)?;
+            }
             // 重派决策量化（灰度默认关；true = 换节点重派叠加
             // worker × 任务类型成功率指纹三档权重）。
             "fingerprint_weighting" => board.fingerprint_weighting = need_bool(value)?,
@@ -1979,8 +2107,8 @@ fn board_config_set(
             "review.require_check_plan" => {
                 board.review.require_check_plan = need_bool(value)?;
             }
-            // exec 锚点开关 + 超时（默认关=诚实 skipped 注记，
-            // 不进结果组；开=锚点命令在项目根执行，exit 0=过）。
+            // exec 锚点开关 + 超时（缺省开=锚点命令在锚点根执行，exit 0=过；
+            // 关=诚实 skipped 注记，不进结果组）。
             "review.exec_anchors_enabled" => board.review.exec_anchors_enabled = need_bool(value)?,
             "review.exec_anchor_timeout_secs" => {
                 board.review.exec_anchor_timeout_secs = value
@@ -1998,6 +2126,28 @@ fn board_config_set(
                 board.relay.self_relay_max =
                     u32::try_from(value.as_u64().ok_or("relay.self_relay_max 需要非负整数")?)
                         .map_err(|_| "relay.self_relay_max 超出 u32 范围")?;
+            }
+            // 需求级挑战回路（挑战回路批 7）：总开关 + 链内修订轮数上限 +
+            // 项目级链计数上限（外圈保险丝）。issue 级链上限
+            // （max_chains_per_issue）与 replan 触发阈值（replan_min_scope）
+            // 刻意不入白名单（config-only 运维旋钮：语义需配合提示词节奏
+            // 理解，Dashboard 误改面窄收益小）。
+            "challenge.enabled" => board.challenge.enabled = need_bool(value)?,
+            "challenge.max_amendment_rounds" => {
+                board.challenge.max_amendment_rounds = u32::try_from(
+                    value
+                        .as_u64()
+                        .ok_or("challenge.max_amendment_rounds 需要非负整数")?,
+                )
+                .map_err(|_| "challenge.max_amendment_rounds 超出 u32 范围")?;
+            }
+            "challenge.max_chains_per_project" => {
+                board.challenge.max_chains_per_project = u32::try_from(
+                    value
+                        .as_u64()
+                        .ok_or("challenge.max_chains_per_project 需要非负整数")?,
+                )
+                .map_err(|_| "challenge.max_chains_per_project 超出 u32 范围")?;
             }
             // 必需检查契约（项 B「必需的必须跑」）：whole-map
             // 键——value = 整个 {匹配键: [必需锚点 id 列表]} 对象（匹配键可含
@@ -2030,6 +2180,19 @@ fn board_config_set(
                 board.review.required_checks = rules;
             }
             "plan.auto_confirm" => board.plan.auto_confirm = need_bool(value)?,
+            // 超宿主环境验收标准开关（默认 false）：false = 拆解/PRD 定稿
+            // 硬对账拦截「用户未明确提出且本机不可执行」的硬实测标准。
+            "plan.allow_out_of_env_criteria" => {
+                board.plan.allow_out_of_env_criteria = need_bool(value)?
+            }
+            // planner 终态失败自动重试闸（默认开）+ 退避基数秒（默认 30，
+            // ×2^(attempt-1) 封顶 300；0=不等待立即重试）。
+            "plan.retry_on_error" => board.plan.retry_on_error = need_bool(value)?,
+            "plan.retry_backoff_secs" => {
+                board.plan.retry_backoff_secs = value
+                    .as_u64()
+                    .ok_or("plan.retry_backoff_secs 需要非负整数")?;
+            }
             // 任务档案：项目收口自动导出（默认开）。
             "dossier.auto_on_complete" => board.dossier.auto_on_complete = need_bool(value)?,
             "plan.model" => {
@@ -2070,6 +2233,15 @@ fn board_config_set(
                 // 消费侧（run_review_panel）同样收敛，这里前置拒绝给出明确文案。
                 if board.review.checkers < 1 || board.review.checkers > 5 {
                     return Err("review.checkers 需要在 1..=5 范围内".to_string());
+                }
+                // 偶数不硬拒（配置主权），但一次性 WARN 提示改奇数（决议一
+                // 2026-12-05）：奇数消灭对称平票；偶数平票落 split_vote/
+                // UNSURE 走判据修订阶梯，能走通但浪费一拍对称票。
+                if board.review.checkers > 1 && board.review.checkers % 2 == 0 {
+                    tracing::warn!(
+                        "[Board] review.checkers={} 为偶数：多检查员建议奇数编制（如 3），偶数编制可能对称分裂（PASS×n / FAIL×n），全票通过制下分裂不定案、将走判据修订阶梯（决议二）",
+                        board.review.checkers
+                    );
                 }
             }
             "budget.max_subissues_per_parent" => {
@@ -2220,11 +2392,12 @@ fn board_config_set(
             _ => {
                 return Err(format!(
                     "未知或不允许的 board 配置键：{key}（允许：auto_review / auto_accept / \
-                 auto_close_parent / allow_local_dispatch / unlimited_mode / autonomy / conflict_auto_resolve / dispatch_fallback / \
+                 auto_close_parent / allow_local_dispatch / expert_auto / unlimited_mode / autonomy / conflict_auto_resolve / \
+                 attendance.unattended_auto_approve / dispatch_fallback / \
                  dispatch_fallback_target / fingerprint_weighting / \
                  max_redispatch / dispatch_timeout_secs / worker_max_inflight / \
                  worker.tool_trim.enabled / \
-                 plan.auto_confirm / plan.model / review.max_turns / \
+                 plan.auto_confirm / plan.allow_out_of_env_criteria / plan.model / review.max_turns / \
                  review.max_unsure_streak / review.selfcheck / \
                  review.require_delivery_evidence / \
                  review.require_check_plan / \
@@ -2232,6 +2405,7 @@ fn board_config_set(
                  review.auto_close_project / review.checkers / review.required_checks / \
                  review.professions.<slug>.* / \
                  relay.enabled / relay.self_relay_max / \
+                 challenge.enabled / challenge.max_amendment_rounds / challenge.max_chains_per_project / \
                  budget.max_subissues_per_parent / \
                  budget.max_total_redispatch / budget.max_send_retries / budget.wall_clock_budget_secs / \
                  budget.max_tokens_per_parent / discussion.*）"
@@ -2401,7 +2575,8 @@ pub use nemesis_workflow_core::identity::*;
 // EstopState 签名 shim 留在 core_state（同名单以本模块 shim 为准）。
 pub use nemesis_workflow_core::funnel::*;
 pub use nemesis_workflow_core::gates::{
-    EstopProbe, board_estop_engaged, dispatch_gates, estop_dispatch_frozen, estop_frozen_error,
+    EstopProbe, active_amendment_child, board_estop_engaged, challenge_suspended_status_error,
+    dispatch_gates, estop_dispatch_frozen, estop_frozen_error, is_challenge_suspended,
 };
 // B2.2 下沉（步③-b）：项目状态联动（core cascade，零集群类型纯效果面）。
 pub use nemesis_workflow_core::cascade::link_project_on_dispatch;

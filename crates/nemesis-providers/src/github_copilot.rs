@@ -132,11 +132,16 @@ impl LLMProvider for GitHubCopilotProvider {
         // 会把断连伪装成「空内容 + 成功」假成功（finish_reason=stop、零报错）
         // ——比伪装 Format 更糟，agent 拿到空回复无从重试。
         // 成功体有帽（BUG-20261115-024）：超限中途断开→Unknown + 前缀锚（可重试）。
-        let content: String = crate::body_cap::read_success_body(resp)
-            .await
-            .map_err(|e| {
-                crate::body_cap::to_failover_error("github-copilot", &self.config.default_model, e)
-            })?;
+        // 读侧墙钟（NB-123 同族收口，2026-12-02 批 A）：本 lane 只有
+        // client 级 .timeout()，chunk() 读循环上游静默停流时永久挂死——
+        // deadline 到线即 Timeout（可重试/可故障转移）。
+        let content: String = crate::body_cap::read_success_body_deadline(
+            resp,
+            crate::body_cap::read_deadline(self.config.timeout_secs),
+            "github-copilot",
+            &self.config.default_model,
+        )
+        .await?;
 
         Ok(LLMResponse {
             content,
