@@ -2038,8 +2038,9 @@ impl AgentLoop {
                     tx,
                     self.observer_manager.clone(),
                     self.session_store.as_ref().map(|v| v.as_ref()),
-                    // F-F：active 模型 vision 解析。
-                    self.current_vision().supported,
+                    // F-F：active 模型 vision 解析（lane 感知折入后的
+                    // 完整 resolution——投影文案按判定来源分叉）。
+                    self.current_vision(),
                     task_source_node,
                     cont_estop.as_deref(),
                     // BUG-20261204-023：续行温度与主循环 chat_opts 同源。

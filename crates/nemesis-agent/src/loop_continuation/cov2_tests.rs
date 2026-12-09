@@ -63,13 +63,13 @@ fn project_no_vision_skips_duplicate_note() {
             data: "AAAA".to_string(),
         }],
     }];
-    project_messages_for_no_vision(&mut msgs);
+    project_messages_for_no_vision(&mut msgs, nemesis_types::capability::VisionSource::User);
     // 图片被清、占位只出现一次（second pass 场景同效）。
     assert!(msgs[0].images.is_empty());
     assert_eq!(msgs[0].content.matches(note).count(), 1);
 
     // 再跑一遍（images 已空 → 早退 continue），内容不再变。
-    project_messages_for_no_vision(&mut msgs);
+    project_messages_for_no_vision(&mut msgs, nemesis_types::capability::VisionSource::User);
     assert_eq!(msgs[0].content.matches(note).count(), 1);
 }
 
@@ -222,7 +222,7 @@ async fn claim_failure_early_returns_without_processing() {
         &outbound_tx,
         None,
         None,
-        true,
+        nemesis_types::capability::vision_default_allow(),
         None,
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)

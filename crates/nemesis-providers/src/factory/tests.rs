@@ -789,3 +789,50 @@ fn test_create_provider_cli_lane_bad_key_not_rejected() {
         "CLI lane 不消费 api_key，不应被守卫误拒"
     );
 }
+
+// （vision 闸 lane 感知）通道载图能力：HTTP 型三 lane 载图（image_url
+// part 是各家 HTTP API 通行形态）、CLI 型三 lane 不载（模型在用户本机
+// CLI 子进程里跑，图片没有上行通路）。穷举钉死六个现有答案——新增
+// 变体时编译器强制 carries_images 回答，此测试钉答案不许悄悄翻面。
+#[test]
+fn test_provider_type_carries_images_six_variants() {
+    assert!(ProviderType::HttpCompat.carries_images());
+    assert!(ProviderType::Anthropic.carries_images());
+    assert!(ProviderType::Codex.carries_images());
+    assert!(!ProviderType::ClaudeCli.carries_images());
+    assert!(!ProviderType::CodexCli.carries_images());
+    assert!(!ProviderType::GitHubCopilot.carries_images());
+}
+
+// 选路→载图的端到端口径：别名/协议进 resolve_provider_selection 落到
+// 的 lane 类型，与 carries_images 的答案逐向量对上（agent 侧
+// lane_carries_images 消费的正是这条同源路径）。
+#[test]
+fn test_provider_selection_carries_images_by_alias_and_protocol() {
+    let case = |llm_ref: &str, protocol: &str| {
+        let cfg = FactoryConfig {
+            proxy: String::new(),
+            llm_ref: llm_ref.to_string(),
+            protocol: protocol.to_string(),
+            api_key: "test-key".to_string(),
+            ..Default::default()
+        };
+        resolve_provider_selection(&cfg)
+            .unwrap()
+            .provider_type
+            .carries_images()
+    };
+    // HTTP 型：前缀推断三向 + 裸名默认 + 显式协议两向。
+    assert!(case("anthropic/claude-x", ""));
+    assert!(case("codex/gpt-5.6", ""));
+    assert!(case("openai/gpt-x", ""));
+    assert!(case("glm-5", ""));
+    assert!(case("glm-5", "responses"));
+    assert!(case("glm-5", "anthropic"));
+    // CLI 型：前缀早退三向（显式 protocol 不影响 CLI 型——CLI 是本地
+    // 进程不是 wire 协议）。
+    assert!(!case("claude-cli/claude-code", ""));
+    assert!(!case("claude-cli/claude-code", "anthropic"));
+    assert!(!case("codex-cli/codex", ""));
+    assert!(!case("github_copilot/gh", ""));
+}

@@ -751,10 +751,13 @@ fn test_resolved_codex_model_debug() {
     assert!(debug.contains("gpt-4o"));
 }
 
-// 二次回归回归锁：function_call_output 的 output 必须是字符串，
-// Parts 走文本视图 + 诚实注记（同族），无 base64 泄漏；Text 形态保持原字节。
+// 回归锁（codex lane 视觉支持 2026-12-09，取代旧「降级注记」锁）：
+// function_call_output 的 output 仍是字符串（wire 合法约束不放松），纯文本
+// 视图（`[图片: <path>]` 标注 part 随文本保留）；图像不再降级注记，缓冲至
+// 工具组结束合成 user 消息（input_image data URI）上行。连续两条带图工具
+// 结果 → 单次 flush 合并。
 #[test]
-fn test_build_request_body_tool_output_with_parts_degrades_to_text_note() {
+fn test_build_request_body_tool_output_with_parts_hoists_images() {
     let provider = CodexProvider::new(CodexConfig::default());
     let mk = |tool_call_id: Option<String>| Message {
         role: "tool".to_string(),
@@ -783,13 +786,31 @@ fn test_build_request_body_tool_output_with_parts_degrades_to_text_note() {
     ];
     let body = provider.build_request_body(&messages, &[], "gpt-4o", &ChatOptions::default());
     let raw = serde_json::to_string(&body).unwrap();
-    assert!(!raw.contains("aGVsbG8="), "base64 泄漏进请求: {raw}");
+    // 占位注记退役：有真图上行时不再产「不支持视觉输入」文案。
+    assert!(!raw.contains("不支持视觉输入"), "占位注记应退役: {raw}");
     let input = body["input"].as_array().unwrap();
+    // 两条 function_call_output（文本视图）+ 流末一条合成 user（两图合并）。
+    assert_eq!(input.len(), 3, "2 fco + 1 合成消息: {input:?}");
     assert_eq!(input[0]["type"], "function_call_output");
     assert_eq!(input[1]["type"], "function_call_output");
     let out = input[0]["output"].as_str().expect("output 必须是字符串");
     assert!(out.starts_with("工具输出"));
-    assert!(out.contains("1 张图片"));
+    // output 内无 base64（图在合成消息的 input_image 里，不拼进字符串）。
+    assert!(!out.contains("aGVsbG8="), "base64 不得拼进 output: {out}");
+    // 合成 user：content 数组 = input_text 标注 + 两张 input_image。
+    assert_eq!(input[2]["type"], "message");
+    assert_eq!(input[2]["role"], "user");
+    let content = input[2]["content"].as_array().expect("合成 content 为数组");
+    assert_eq!(content[0]["type"], "input_text");
+    assert_eq!(content[0]["text"], "[工具输出图片]");
+    assert_eq!(content.len(), 3, "标注 + 两图: {content:?}");
+    for part in content.iter().skip(1) {
+        assert_eq!(part["type"], "input_image");
+        assert_eq!(
+            part["image_url"], "data:image/png;base64,aGVsbG8=",
+            "data URI 形态"
+        );
+    }
 }
 
 #[test]
@@ -1386,4 +1407,313 @@ fn test_parse_codex_response_negative_usage_clamped() {
         "负 cached 钳 0（既有 clamp 上界联动）"
     );
     assert_eq!(u.total_tokens, 0);
+}
+
+// ---------------------------------------------------------------------------
+// codex lane 视觉支持（2026-12-09 看图 BUG 修复）：user 带图 input_image、
+// 工具图 hoisting、无图字节零漂移。
+// ---------------------------------------------------------------------------
+
+/// user Parts 带图 → content 数组（input_text + input_image data URI），
+/// 占位注记退役。
+#[test]
+fn test_build_request_body_user_image_parts_input_image() {
+    let provider = CodexProvider::new(CodexConfig::default());
+    let messages = vec![Message {
+        role: "user".to_string(),
+        content: MessageContent::Parts(vec![
+            ContentPart::Text {
+                text: "看这张图".to_string(),
+            },
+            ContentPart::Image {
+                image: ImageSource::Base64 {
+                    media_type: "image/png".to_string(),
+                    data: "aGVsbG8=".to_string(),
+                },
+                detail: Some(ImageDetail::High),
+            },
+        ]),
+        tool_calls: vec![],
+        tool_call_id: None,
+        timestamp: None,
+        reasoning_content: None,
+        extra: HashMap::new(),
+    }];
+    let body = provider.build_request_body(&messages, &[], "gpt-4o", &ChatOptions::default());
+    let raw = serde_json::to_string(&body).unwrap();
+    assert!(!raw.contains("不支持视觉输入"), "占位注记应退役: {raw}");
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 1);
+    assert_eq!(input[0]["type"], "message");
+    assert_eq!(input[0]["role"], "user");
+    let content = input[0]["content"].as_array().expect("带图 content 为数组");
+    assert_eq!(content.len(), 2);
+    assert_eq!(
+        content[0],
+        serde_json::json!({"type": "input_text", "text": "看这张图"})
+    );
+    assert_eq!(content[1]["type"], "input_image");
+    assert_eq!(content[1]["image_url"], "data:image/png;base64,aGVsbG8=");
+    assert_eq!(
+        content[1]["detail"], "high",
+        "detail 透传（Responses 平铺）"
+    );
+}
+
+/// user 带图（ImageSource::Url）→ image_url 原样透传（不做 data URI 包装）。
+#[test]
+fn test_build_request_body_user_url_image_passthrough() {
+    let provider = CodexProvider::new(CodexConfig::default());
+    let messages = vec![Message {
+        role: "user".to_string(),
+        content: MessageContent::Parts(vec![
+            ContentPart::Text {
+                text: "看".to_string(),
+            },
+            ContentPart::Image {
+                image: ImageSource::Url("https://example.com/a.png".to_string()),
+                detail: None,
+            },
+        ]),
+        tool_calls: vec![],
+        tool_call_id: None,
+        timestamp: None,
+        reasoning_content: None,
+        extra: HashMap::new(),
+    }];
+    let body = provider.build_request_body(&messages, &[], "gpt-4o", &ChatOptions::default());
+    let content = body["input"][0]["content"].as_array().unwrap();
+    assert_eq!(content[1]["type"], "input_image");
+    assert_eq!(content[1]["image_url"], "https://example.com/a.png");
+    assert!(content[1].get("detail").is_none(), "None 不传 detail");
+}
+
+/// user 纯文本 → content 保持字符串（字节兼容现网请求，prompt cache 前缀）。
+#[test]
+fn test_build_request_body_user_plain_text_string_unchanged() {
+    let provider = CodexProvider::new(CodexConfig::default());
+    let messages = vec![Message {
+        role: "user".to_string(),
+        content: "Hello".into(),
+        tool_calls: vec![],
+        tool_call_id: None,
+        timestamp: None,
+        reasoning_content: None,
+        extra: HashMap::new(),
+    }];
+    let body = provider.build_request_body(&messages, &[], "gpt-4o", &ChatOptions::default());
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 1);
+    assert_eq!(
+        input[0]["content"],
+        serde_json::Value::String("Hello".to_string()),
+        "无图 content 必须保持字符串形态"
+    );
+}
+
+/// 全无图混合序列（system/user/assistant(tool_calls)/tool/user）→
+/// input 序列与修复前形态逐项相等（golden：视觉支持不得扰动无图流）。
+#[test]
+fn test_build_request_body_no_image_golden() {
+    let provider = CodexProvider::new(CodexConfig::default());
+    let messages = vec![
+        Message {
+            role: "system".to_string(),
+            content: "sys".into(),
+            tool_calls: vec![],
+            tool_call_id: None,
+            timestamp: None,
+            reasoning_content: None,
+            extra: HashMap::new(),
+        },
+        Message {
+            role: "user".to_string(),
+            content: "ask".into(),
+            tool_calls: vec![],
+            tool_call_id: None,
+            timestamp: None,
+            reasoning_content: None,
+            extra: HashMap::new(),
+        },
+        Message {
+            role: "assistant".to_string(),
+            content: "let me check".into(),
+            tool_calls: vec![ToolCall {
+                id: "call_1".to_string(),
+                call_type: Some("function".to_string()),
+                function: Some(FunctionCall {
+                    name: "read_image".to_string(),
+                    arguments: "{}".to_string(),
+                }),
+                name: Some("read_image".to_string()),
+                arguments: None,
+            }],
+            tool_call_id: None,
+            timestamp: None,
+            reasoning_content: None,
+            extra: HashMap::new(),
+        },
+        Message {
+            role: "tool".to_string(),
+            content: "tool result".into(),
+            tool_calls: vec![],
+            tool_call_id: Some("call_1".to_string()),
+            timestamp: None,
+            reasoning_content: None,
+            extra: HashMap::new(),
+        },
+        Message {
+            role: "user".to_string(),
+            content: "next".into(),
+            tool_calls: vec![],
+            tool_call_id: None,
+            timestamp: None,
+            reasoning_content: None,
+            extra: HashMap::new(),
+        },
+    ];
+    let body = provider.build_request_body(&messages, &[], "gpt-4o", &ChatOptions::default());
+    let input = body["input"].as_array().unwrap();
+    // 无图流不插合成消息：user / assistant 正文 / function_call / tool(fco) / user。
+    // （assistant 携 tool_calls 且正文非空 → message + function_call 两元素，
+    // 修复前既有行为。）
+    let types: Vec<&str> = input.iter().filter_map(|v| v["type"].as_str()).collect();
+    assert_eq!(
+        types,
+        vec![
+            "message",
+            "message",
+            "function_call",
+            "function_call_output",
+            "message"
+        ],
+        "无图流零变化: {input:?}"
+    );
+    assert_eq!(input[0]["content"], "ask");
+    assert_eq!(input[1]["content"], "let me check");
+    assert_eq!(input[3]["output"], "tool result");
+    assert_eq!(input[4]["content"], "next");
+    // instructions 合并语义不变（system "sys" → body.instructions）。
+    assert_eq!(body["instructions"], "sys");
+}
+
+/// flush 时机：tool 带图后跟 user → 合成消息插在 user 之前（非流末补插），
+/// 且 assistant(下一轮) 之前同样生效。
+#[test]
+fn test_build_request_body_tool_group_flush_before_next_message() {
+    let provider = CodexProvider::new(CodexConfig::default());
+    let mk_tool = |call_id: &str| Message {
+        role: "tool".to_string(),
+        content: MessageContent::Parts(vec![
+            ContentPart::Text {
+                text: "结果".to_string(),
+            },
+            ContentPart::Image {
+                image: ImageSource::Base64 {
+                    media_type: "image/jpeg".to_string(),
+                    data: "anM=".to_string(),
+                },
+                detail: None,
+            },
+        ]),
+        tool_calls: vec![],
+        tool_call_id: Some(call_id.to_string()),
+        timestamp: None,
+        reasoning_content: None,
+        extra: HashMap::new(),
+    };
+    let messages = vec![
+        mk_tool("call_1"),
+        Message {
+            role: "user".to_string(),
+            content: "继续".into(),
+            tool_calls: vec![],
+            tool_call_id: None,
+            timestamp: None,
+            reasoning_content: None,
+            extra: HashMap::new(),
+        },
+    ];
+    let body = provider.build_request_body(&messages, &[], "gpt-4o", &ChatOptions::default());
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 3, "fco + 合成user + user: {input:?}");
+    assert_eq!(input[0]["type"], "function_call_output");
+    assert_eq!(input[1]["type"], "message");
+    assert_eq!(input[1]["role"], "user", "合成消息");
+    assert_eq!(
+        input[1]["content"][1]["image_url"],
+        "data:image/jpeg;base64,anM="
+    );
+    assert_eq!(input[2]["content"], "继续", "真实 user 排在合成消息之后");
+}
+
+/// user 携 tool_call_id 带图（tool-result 双形态之二）：output 字符串 +
+/// 图 hoisting，同样不再产注记。
+#[test]
+fn test_build_request_body_user_tool_call_id_with_image_hoists() {
+    let provider = CodexProvider::new(CodexConfig::default());
+    let messages = vec![Message {
+        role: "user".to_string(),
+        content: MessageContent::Parts(vec![
+            ContentPart::Text {
+                text: "输出".to_string(),
+            },
+            ContentPart::Image {
+                image: ImageSource::Base64 {
+                    media_type: "image/png".to_string(),
+                    data: "aGVsbG8=".to_string(),
+                },
+                detail: None,
+            },
+        ]),
+        tool_calls: vec![],
+        tool_call_id: Some("call_9".to_string()),
+        timestamp: None,
+        reasoning_content: None,
+        extra: HashMap::new(),
+    }];
+    let body = provider.build_request_body(&messages, &[], "gpt-4o", &ChatOptions::default());
+    let raw = serde_json::to_string(&body).unwrap();
+    assert!(!raw.contains("不支持视觉输入"), "占位注记应退役: {raw}");
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2, "fco + 流末合成: {input:?}");
+    assert_eq!(input[0]["type"], "function_call_output");
+    assert_eq!(input[0]["call_id"], "call_9");
+    assert_eq!(input[0]["output"], "输出", "output 为纯文本视图");
+    assert_eq!(input[1]["role"], "user");
+    assert_eq!(
+        input[1]["content"][1]["image_url"],
+        "data:image/png;base64,aGVsbG8="
+    );
+}
+
+/// assistant 带图（防御位，agent 侧不产此形态）→ 保留诚实注记、无
+/// input_image（与 anthropic lane 同口径，最小 diff）。
+#[test]
+fn test_build_request_body_assistant_image_defensive_note() {
+    let provider = CodexProvider::new(CodexConfig::default());
+    let messages = vec![Message {
+        role: "assistant".to_string(),
+        content: MessageContent::Parts(vec![
+            ContentPart::Text {
+                text: "嗯".to_string(),
+            },
+            ContentPart::Image {
+                image: ImageSource::Base64 {
+                    media_type: "image/png".to_string(),
+                    data: "aGVsbG8=".to_string(),
+                },
+                detail: None,
+            },
+        ]),
+        tool_calls: vec![],
+        tool_call_id: None,
+        timestamp: None,
+        reasoning_content: None,
+        extra: HashMap::new(),
+    }];
+    let body = provider.build_request_body(&messages, &[], "gpt-4o", &ChatOptions::default());
+    let raw = serde_json::to_string(&body).unwrap();
+    assert!(raw.contains("1 张图片"), "assistant 防御位注记保留: {raw}");
+    assert!(!raw.contains("aGVsbG8="), "防御位图不上行: {raw}");
 }

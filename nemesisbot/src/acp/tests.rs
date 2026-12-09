@@ -655,6 +655,83 @@ async fn prompt_to_unknown_session_errors() {
 // AcpApprovalManager（ACP 桥；multi_thread：block_in_place 依赖）
 // ---------------------------------------------------------------------------
 
+/// 内存审批台账假件（BUG-20261210-006 回归锁：台账决策面口径断言）。
+/// 按 [`nemesis_types::approval_journal::ApprovalJournal`] 语义契约实现：
+/// 条件更新只在未裁决行上生效（先到先得）。
+#[cfg(feature = "security")]
+use nemesis_types::approval_journal::ApprovalJournal;
+
+#[cfg(feature = "security")]
+struct MemJournal {
+    entries: std::sync::Mutex<Vec<nemesis_types::approval_journal::ApprovalJournalEntry>>,
+}
+
+#[cfg(feature = "security")]
+impl nemesis_types::approval_journal::ApprovalJournal for MemJournal {
+    fn record_pending(
+        &self,
+        entry: &nemesis_types::approval_journal::ApprovalJournalEntry,
+    ) -> Result<(), String> {
+        self.entries.lock().unwrap().push(entry.clone());
+        Ok(())
+    }
+
+    fn record_decision(
+        &self,
+        id: &str,
+        decision: nemesis_types::approval_journal::ApprovalDecision,
+        note: Option<&str>,
+        decided_by: &str,
+    ) -> Result<bool, String> {
+        let now = chrono::Local::now().to_rfc3339();
+        for e in self.entries.lock().unwrap().iter_mut() {
+            if e.id == id && e.decided_at.is_none() {
+                e.status = decision.as_str().to_string();
+                e.decided_at = Some(now);
+                e.decision_note = note.map(|s| s.to_string());
+                e.decided_by = Some(decided_by.to_string());
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn entry(
+        &self,
+        id: &str,
+    ) -> Result<nemesis_types::approval_journal::ApprovalJournalEntry, String> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+            .ok_or_else(|| format!("no entry: {id}"))
+    }
+
+    fn pending_entries(&self) -> Vec<nemesis_types::approval_journal::ApprovalJournalEntry> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.decided_at.is_none())
+            .cloned()
+            .collect()
+    }
+
+    fn find_pending(
+        &self,
+        id_or_short: &str,
+    ) -> Option<nemesis_types::approval_journal::ApprovalJournalEntry> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.id == id_or_short && e.decided_at.is_none())
+            .cloned()
+    }
+}
+
 #[cfg(feature = "security")]
 #[tokio::test(flavor = "multi_thread")]
 async fn approval_manager_maps_verdicts_and_fails_closed() {
@@ -667,9 +744,15 @@ async fn approval_manager_maps_verdicts_and_fails_closed() {
         tx,
         Arc::clone(&pending),
     ));
+    let journal = Arc::new(MemJournal {
+        entries: std::sync::Mutex::new(Vec::new()),
+    });
     let mgr = AcpApprovalManager {
         gate,
-        journal: None,
+        journal: Some(Arc::clone(&journal)
+            as std::sync::Arc<
+                dyn nemesis_types::approval_journal::ApprovalJournal,
+            >),
     };
 
     // 批准路径：后台 100ms 后回 allow_once。
@@ -686,13 +769,62 @@ async fn approval_manager_maps_verdicts_and_fails_closed() {
         .unwrap();
     assert!(v.approved);
     assert!(v.note.is_none());
+    // 台账面（BUG-20261210-006）：批准 → approved。
+    let e1 = journal.entry("r1").unwrap();
+    assert_eq!(e1.status, "approved");
+    assert_eq!(e1.decided_by.as_deref(), Some("acp-editor"));
 
     // 超时路径：无人 resolve → 失败关闭（denied + note）。
+    // BUG-20261210-004 回归锁：超时 note 必须归因「未获用户裁决」，
+    // 不得写「user rejected」伪造用户动作（web/channel 桥 timed out 同族）。
     let v2 = mgr
         .request_approval_sync("r2", "exec", "t", "HIGH", "why", 1)
         .unwrap();
     assert!(!v2.approved);
-    assert!(v2.note.is_some());
+    let note2 = v2.note.as_deref().unwrap_or_default();
+    assert!(
+        note2.contains("fail-closed") && note2.contains("no user decision"),
+        "超时 note 必须归因未获用户裁决（BUG-20261210-004），实际: {note2}"
+    );
+    assert!(
+        !note2.contains("user rejected"),
+        "超时 note 不得伪造用户拒绝（BUG-20261210-004）"
+    );
+    // 台账面（BUG-20261210-006）：FailClosed 归 Expired + note 归因 +
+    // decided_by "timeout"——对齐 web/channel 超时臂口径（此前 Denied+None
+    // 与 journal 头注释钦定口径分叉）。
+    let e2 = journal.entry("r2").unwrap();
+    assert_eq!(e2.status, "expired", "FailClosed 台账必须归 Expired");
+    let jn2 = e2.decision_note.as_deref().unwrap_or_default();
+    assert!(
+        jn2.contains("fail-closed") && jn2.contains("无决策"),
+        "台账 note 必须保留真实归因，实际: {jn2}"
+    );
+    assert_eq!(e2.decided_by.as_deref(), Some("timeout"));
+
+    // 显式拒绝路径：编辑器回 reject_once → Denied + 用户拒绝话术保留。
+    // （v1→perm-0、v2 超时消耗 perm-1、v3→perm-2——同实例全局计数。）
+    let p3 = Arc::clone(&pending);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(p3.resolve(
+            "perm-2",
+            Some(&json!({"outcome": {"outcome": "selected", "optionId": "reject_once"}}))
+        ));
+    });
+    let v3 = mgr
+        .request_approval_sync("r3", "exec", "t", "HIGH", "why", 5)
+        .unwrap();
+    assert!(!v3.approved);
+    assert_eq!(
+        v3.note.as_deref(),
+        Some("user rejected via editor (ACP)"),
+        "显式拒绝话术保留（BUG-20261210-004 后仅 FailClosed 换归因）"
+    );
+    // 台账面（BUG-20261210-006）：显式拒绝 → denied（真实用户裁决）。
+    let e3 = journal.entry("r3").unwrap();
+    assert_eq!(e3.status, "denied");
+    assert_eq!(e3.decided_by.as_deref(), Some("acp-editor"));
 }
 
 /// BUG-20261201-161 回归锁：ACP 审批桥必须**双写**——auditor 自身的
@@ -778,7 +910,9 @@ async fn gate_denies_when_outbound_closed() {
     let o = gate
         .request("exec", "t", "HIGH", "why", Duration::from_secs(1))
         .await;
-    assert_eq!(o, PermissionOutcome::Denied);
+    // BUG-20261210-004：断连 = 未获用户决定 → FailClosed（非 Denied——
+    // 审计归因不得伪造「user rejected」）。
+    assert_eq!(o, PermissionOutcome::FailClosed);
     // 同族：register 先于 send，发送失败早退臂也必须自清条目。
     assert!(
         pending.inner.lock().unwrap().is_empty(),
@@ -810,11 +944,12 @@ async fn gate_timeout_removes_own_pending_entry() {
     let (tx, mut rx) = mpsc::channel::<Value>(16);
     let pending = Arc::new(PendingPermissions::new());
     let gate = PermissionGate::new("s1".to_string(), tx, Arc::clone(&pending));
-    // 无人应答 → 短超时 Denied。
+    // 无人应答 → 短超时失败关闭（BUG-20261210-004：FailClosed 非
+    // Denied——超时不是用户拒绝）。
     let o = gate
         .request("exec", "t", "HIGH", "why", Duration::from_millis(50))
         .await;
-    assert_eq!(o, PermissionOutcome::Denied);
+    assert_eq!(o, PermissionOutcome::FailClosed);
     assert!(
         pending.inner.lock().unwrap().is_empty(),
         "超时条目必须被失败臂自清（M13）"

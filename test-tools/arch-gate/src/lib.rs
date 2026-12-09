@@ -41,9 +41,14 @@ pub fn rules() -> Vec<(&'static str, Rule)> {
             ]),
         ),
         // R4: provider 层只认类型 + 叶子工具 crate。T2a（扩展计划 D4，
-        // 2026-09-24）：错误分类纯逻辑下沉 nemesis-utils（agent 的
-        // nemesis-providers 是 dev-dep，生产代码不可引用——单一真相源
-        // 只能落公共叶子），providers 保留薄富化委托。
+        // 2026-09-24）：错误分类纯逻辑下沉 nemesis-utils（错误分类单一
+        // 真相源落公共叶子，providers 保留薄富化委托——该设计不因下述
+        // 依赖升级而变：utils 仍在更低层，两侧同消费）。
+        // 2026-12-10（vision 闸 lane 感知批）：agent 的 nemesis-providers
+        // 从 dev-dep 升正依赖——通道载图判定与 provider 选路同源
+        // （lane_carries_images 消费 resolve_provider_selection 单点）。
+        // R3 对 agent 是黑名单制、providers 不在列，本矩阵无需改规则；
+        // 依赖方向仍无环（providers 只认 types/utils）。
         (
             "nemesis-providers",
             Rule::Only(&["nemesis-types", "nemesis-utils"]),

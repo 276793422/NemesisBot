@@ -989,3 +989,119 @@ async fn bug_20261208_074_detached_model_swap_attributes_usage_vision_and_stats(
         "detached 覆盖模型 vision=no 必须触发 vision_projected"
     );
 }
+
+// ===========================================================================
+// （vision 闸 lane 感知）：通道载图判定 + 模型∧通道折入
+// ===========================================================================
+
+/// `lane_carries_images` 推导矩阵：协议推导与 factory 同源
+/// （resolve_provider_selection），此处逐向量钉 alias/protocol → 载图
+/// 答案；fail-open 两臂（config 缺席 / 条目缺失）恒放行。
+#[test]
+fn lane_carries_images_matrix() {
+    use crate::r#loop::config_watch::lane_carries_images;
+    let carries = |cfg: Option<&serde_json::Value>, alias: &str| lane_carries_images(cfg, alias);
+    let cfg = serde_json::json!({
+        "model_list": [
+            {"model": "openai/gpt-x", "model_name": "gpt-x"},
+            {"model": "glm-5", "model_name": "glm5"},
+            {"model": "anthropic/claude-x", "model_name": "claude-x"},
+            {"model": "claude-cli/claude-code", "model_name": "cli"},
+            {"model": "codex-cli/codex", "model_name": "codexcli"},
+            {"model": "github_copilot/gh", "model_name": "gh"},
+            {"model": "zhipu/x", "model_name": "resp", "protocol": "responses"},
+            {"model": "zhipu/y", "model_name": "expl-anthropic", "protocol": "anthropic"},
+            {"model": "claude-cli/claude-code", "model_name": "cli-anthropic", "protocol": "anthropic"}
+        ]
+    });
+    // HTTP 型三前缀 + 裸名默认 + 显式协议两向 → 载图。
+    assert!(carries(Some(&cfg), "gpt-x"));
+    assert!(carries(Some(&cfg), "glm5"));
+    assert!(carries(Some(&cfg), "claude-x"));
+    assert!(carries(Some(&cfg), "resp"));
+    assert!(carries(Some(&cfg), "expl-anthropic"));
+    // CLI 型三前缀 → 不载（显式 protocol 不翻转 CLI 型）。
+    assert!(!carries(Some(&cfg), "cli"));
+    assert!(!carries(Some(&cfg), "codexcli"));
+    assert!(!carries(Some(&cfg), "gh"));
+    assert!(
+        !carries(Some(&cfg), "cli-anthropic"),
+        "CLI 是本地进程不是 wire 协议——显式 protocol 不得翻转 CLI 判定"
+    );
+    // fail-open 两臂：config 缺席 / 条目缺失（别名不存在）。
+    assert!(carries(None, "whatever"));
+    assert!(carries(Some(&cfg), "no-such-alias"));
+}
+
+/// `fold_lane_into_vision` 聚合语义：effective = 模型 ∧ 通道；
+/// 模型级判否保留自身 source（原因归因不换手），只有
+/// 「模型放行 + 通道判否」才产出 Lane。
+#[test]
+fn fold_lane_into_vision_aggregation() {
+    use crate::r#loop::config_watch::fold_lane_into_vision;
+    use nemesis_types::capability::{VisionResolution, VisionSource};
+    let res = |supported: bool, source: VisionSource| VisionResolution { supported, source };
+
+    // 模型放行 + 通道判否 → Lane。
+    assert_eq!(
+        fold_lane_into_vision(res(true, VisionSource::Name), false),
+        res(false, VisionSource::Lane)
+    );
+    // 模型级判否：通道无论是否载图，原样保留（User/DefaultAllow 同理）。
+    assert_eq!(
+        fold_lane_into_vision(res(false, VisionSource::User), true),
+        res(false, VisionSource::User)
+    );
+    assert_eq!(
+        fold_lane_into_vision(res(false, VisionSource::User), false),
+        res(false, VisionSource::User)
+    );
+    assert_eq!(
+        fold_lane_into_vision(res(false, VisionSource::DefaultAllow), false),
+        res(false, VisionSource::DefaultAllow)
+    );
+    // 双放行 → 原样。
+    assert_eq!(
+        fold_lane_into_vision(res(true, VisionSource::Probe), true),
+        res(true, VisionSource::Probe)
+    );
+}
+
+/// AgentLoop 级折入端到端：CLI 型条目（模型级放行）build 时投影生效
+/// 且 annotation 记 Lane；vision:no 的 HTTP 条目记模型级 source。
+#[test]
+fn current_vision_folds_lane_into_projection_annotation() {
+    use nemesis_types::capability::VisionSource;
+
+    // CLI 条目 + 名字认不出（DefaultAllow 放行）→ lane 折入判否。
+    let (_d, loop_) = loop_with_config(serde_json::json!({
+        "model_list": [{"model": "claude-cli/claude-code", "model_name": "cli"}]
+    }));
+    loop_.set_active_model("cli");
+    let vision = loop_.current_vision();
+    assert!(
+        !vision.supported && vision.source == VisionSource::Lane,
+        "CLI 型条目必须折入通道判否（got {:?})",
+        vision
+    );
+
+    // vision:no 的 HTTP 条目 → 模型级 User source（归因不换手）。
+    let (_d2, loop2) = loop_with_config(serde_json::json!({
+        "model_list": [{"model": "x/plain", "model_name": "plain", "vision": "no"}]
+    }));
+    loop2.set_active_model("plain");
+    let vision2 = loop2.current_vision();
+    assert!(
+        !vision2.supported && vision2.source == VisionSource::User,
+        "模型级判否保留 User source（got {:?})",
+        vision2
+    );
+
+    // HTTP + 无 vision 键 + 名字认不出 → 双放行（DefaultAllow）零折入。
+    let (_d3, loop3) = loop_with_config(serde_json::json!({
+        "model_list": [{"model": "x/plain", "model_name": "plain"}]
+    }));
+    loop3.set_active_model("plain");
+    let vision3 = loop3.current_vision();
+    assert!(vision3.supported && vision3.source == VisionSource::DefaultAllow);
+}

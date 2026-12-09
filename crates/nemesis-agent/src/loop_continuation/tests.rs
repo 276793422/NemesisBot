@@ -738,9 +738,9 @@ async fn test_handle_cluster_continuation_no_data() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -794,9 +794,9 @@ async fn test_handle_cluster_continuation_simple_response() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -854,9 +854,9 @@ async fn test_handle_cluster_continuation_failed_task() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -940,9 +940,9 @@ async fn test_handle_cluster_continuation_with_tool_calls() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -1005,9 +1005,9 @@ async fn test_continuation_empty_final_content_gets_fallback_outbound() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node
-        None, // estop
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node
+        None,                                              // estop
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -1076,8 +1076,8 @@ async fn test_continuation_estop_engaged_at_entry_no_llm_call() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node
         Some(&estop),
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
@@ -1161,8 +1161,8 @@ async fn test_continuation_estop_midway_stops_next_round() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node
         Some(&estop),
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
@@ -1211,9 +1211,9 @@ async fn test_handle_cluster_continuation_llm_error() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -1285,9 +1285,9 @@ async fn test_handle_cluster_continuation_unknown_tool() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -1643,9 +1643,9 @@ async fn test_handle_cluster_continuation_failed_task_no_error_msg() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -1723,9 +1723,9 @@ async fn test_handle_cluster_continuation_writes_session_log() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -1806,9 +1806,9 @@ async fn test_handle_cluster_continuation_writes_session_store_when_provided() {
         &outbound_tx,
         None,
         Some(store.as_ref()),
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -1879,9 +1879,9 @@ async fn test_handle_cluster_continuation_skips_log_when_session_key_empty() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -2037,9 +2037,9 @@ async fn test_disk_recovery_preserves_session_key_for_handle() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -2183,9 +2183,9 @@ async fn test_handle_cluster_continuation_emits_observer_events() {
         &outbound_tx,
         Some(Arc::clone(&observer)),
         None,
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -2242,9 +2242,9 @@ async fn test_handle_cluster_continuation_persists_to_session_store() {
         &outbound_tx,
         None,
         Some(&store),
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -3000,9 +3000,9 @@ async fn final_outbound_send_error_warns_no_panic() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -3063,9 +3063,9 @@ async fn handle_continuation_with_observer_manager_persists_and_sends() {
         &outbound_tx,
         Some(Arc::new(nemesis_observer::Manager::new())),
         Some(&store),
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -3541,7 +3541,10 @@ fn ff_projection_strips_images_and_notes_by_turn_position() {
         },
     ];
 
-    crate::loop_continuation::project_messages_for_no_vision(&mut messages);
+    crate::loop_continuation::project_messages_for_no_vision(
+        &mut messages,
+        nemesis_types::capability::VisionSource::User,
+    );
 
     assert!(messages[0].images.is_empty(), "历史轮图应被剥离");
     assert!(
@@ -3566,9 +3569,15 @@ fn ff_projection_is_idempotent() {
         images: vec![l1_image(png)],
         ..make_message("user", "带图")
     }];
-    crate::loop_continuation::project_messages_for_no_vision(&mut messages);
+    crate::loop_continuation::project_messages_for_no_vision(
+        &mut messages,
+        nemesis_types::capability::VisionSource::User,
+    );
     let once = messages[0].content.clone();
-    crate::loop_continuation::project_messages_for_no_vision(&mut messages);
+    crate::loop_continuation::project_messages_for_no_vision(
+        &mut messages,
+        nemesis_types::capability::VisionSource::User,
+    );
     assert_eq!(messages[0].content, once, "重复投影不得堆叠占位行");
 }
 
@@ -3632,11 +3641,14 @@ async fn ff_handler_projects_images_when_vision_unsupported() {
         &outbound_tx,
         None,
         None,
-        false, // vision_supported = false → 投影
-        None,  // source_node
-        None,  // estop（测试未接线 = 不设闸，旧行为）
-        0.7,   // BUG-20261204-023: continuation temperature (default, zero drift)
-        None,  // agent_event_tx（BUG-20261208-068：测试未接线）
+        nemesis_types::capability::VisionResolution {
+            supported: false,
+            source: nemesis_types::capability::VisionSource::User,
+        }, // 模型级判否 → 投影
+        None, // source_node
+        None, // estop（测试未接线 = 不设闸，旧行为）
+        0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
+        None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
     .await;
     let counts = provider_no_vision.seen_image_counts();
@@ -3691,9 +3703,9 @@ async fn ff_handler_projects_images_when_vision_unsupported() {
         &outbound_tx,
         None,
         None,
-        true, // vision_supported = true → 零改动
-        None, // source_node
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // 放行 → 零改动
+        None,                                              // source_node
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -4024,9 +4036,9 @@ async fn test_handle_cluster_continuation_final_persisted_flag_skips_rerun() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
-        None, // source_node（归属断言见专项测试）
-        None, // estop（测试未接线 = 不设闸，旧行为）
+        nemesis_types::capability::vision_default_allow(), // F-F vision
+        None,                                              // source_node（归属断言见专项测试）
+        None,                                              // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)
         None, // agent_event_tx（BUG-20261208-068：测试未接线）
     )
@@ -4097,7 +4109,7 @@ async fn test_cluster_continuation_source_node_flows_to_outbound_meta() {
         &outbound_tx,
         None,
         None,
-        true,           // F-F vision_supported
+        nemesis_types::capability::vision_default_allow(), // F-F vision
         Some("node-b"), // worker 节点名（gateway Route 2 metadata 透传）
         None,           // estop（测试未接线 = 不设闸，旧行为）
         0.7,            // BUG-20261204-023: continuation temperature (default, zero drift)
@@ -4157,7 +4169,7 @@ async fn test_cluster_continuation_no_source_node_meta_absent() {
         &outbound_tx,
         None,
         None,
-        true, // F-F vision_supported
+        nemesis_types::capability::vision_default_allow(), // F-F vision
         None, // 缺席 = 旧发布方/非集群 → 出站不带节点键
         None, // estop（测试未接线 = 不设闸，旧行为）
         0.7,  // BUG-20261204-023: continuation temperature (default, zero drift)

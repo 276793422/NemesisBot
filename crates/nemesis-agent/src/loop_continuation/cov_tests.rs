@@ -171,7 +171,7 @@ fn project_no_vision_notes_last_user_differently() {
     msgs[0].images.push(fake.clone());
     msgs[1].images.push(fake);
 
-    project_messages_for_no_vision(&mut msgs);
+    project_messages_for_no_vision(&mut msgs, nemesis_types::capability::VisionSource::User);
 
     // 非最后 user 轮 → 「已省略」注记；最后 user 轮 → 「vision=no」注记。
     assert!(msgs[0].images.is_empty() && msgs[1].images.is_empty());
@@ -190,7 +190,7 @@ fn project_no_vision_notes_last_user_differently() {
 
     // 幂等：重复投影不堆叠注记。
     let before = msgs[1].content.clone();
-    project_messages_for_no_vision(&mut msgs);
+    project_messages_for_no_vision(&mut msgs, nemesis_types::capability::VisionSource::User);
     assert_eq!(msgs[1].content, before);
 }
 

@@ -389,6 +389,10 @@ fn get_blocklist() -> &'static BlockList {
             ),
             // format：只拦带盘符/设备目标的形态——裸 `\bformat\b` 会误伤
             // `git format-patch`、`npm run format`、`dotnet format`。
+            // 语义单一真相源：nemesis_types::danger_patterns::FORMAT_CMD /
+            // MKFS_CMD（本条目与其语义一致——单一 (?i) 罩联合组的等价
+            // 写法；判定漂移由 nemesis-agent tests/disk_format_drift_tests.rs
+            // 钉死）。
             ("format", r"(?i)(\bformat\s+[a-z]:|\bmkfs)"),
             ("dd", r"(?i)\bdd\s.*(if|of)="),
             ("shutdown", r"(?i)\b(shutdown|reboot|poweroff|halt)\b"),

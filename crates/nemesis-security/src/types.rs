@@ -1034,7 +1034,11 @@ pub fn is_safe_command(command: &str) -> (bool, String) {
         let raw = [
             r"(?i)\brm\s+-[rf]{1,2}\b",
             r"(?i)\bdel\s+/[fq]\b",
-            r"(?i)\b(format|mkfs)\b",
+            // format 族：语义单一真相源 nemesis_types::danger_patterns
+            // （format 必须带盘符目标，`--format json` 等旗标形态放行；
+            // 常量自带 (?i)，与同数组其余条目口径一致），并补齐 diskpart
+            // （消除与自家 deny 参考表的词表差）。
+            nemesis_types::danger_patterns::DISK_FORMAT_FAMILY,
             r"(?i)\bdd\s+if=",
             r"(?i)\b(shutdown|reboot|poweroff)\b",
             r"(?i)\bsudo\b",

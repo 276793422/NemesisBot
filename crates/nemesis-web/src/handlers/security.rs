@@ -2642,13 +2642,15 @@ impl SecurityHandler {
         })
     }
 
-    /// security.enabled 总闸（**主 config.json**，typed Config.security；
-    /// 缺省 true）。与层开关同为**重启网关生效**（装配期快照：插件装配
-    /// 点唯一 = gateway init_agent Step 9b，`security.enabled=false` 启动
-    /// = 插件不装配；运行期 dispatch 闸是内存旗标（execute_inner），
-    /// `set_enabled`/`reload_config` 生产零调用——后者是 R537 观察④
-    /// 钉住区，真热语义是否改造待用户裁决）——前端标「重启网关生效」
-    /// （BUG-20261126-099）。home 缺席/主 config 读不了 =
+    /// security.enabled 总闸（**主 config.json**）。**显示生效值走
+    /// `resolve_security_enabled_raw`**（BUG-20261210-007：raw 裸读丢 off 档
+    /// 恒关例外与 `NEMESISBOT_SECURITY_ENABLED` env 钉住，显示与运行态矛盾；
+    /// 同页 executor_snapshot 同纪律）。与层开关同为**重启网关生效**（装配
+    /// 期快照：插件装配点唯一 = gateway init_agent Step 9b，
+    /// `security.enabled=false` 启动 = 插件不装配；运行期 dispatch 闸是内存
+    /// 旗标（execute_inner），`set_enabled`/`reload_config` 生产零调用——
+    /// 后者是 R537 观察④钉住区，真热语义是否改造待用户裁决）——前端标
+    /// 「重启网关生效」（BUG-20261126-099）。home 缺席/主 config 读不了 =
     /// `available:false`（诚实降级，不猜默认值冒充读到了）。
     #[cfg(feature = "security")]
     fn global_switch_snapshot(ctx: &RequestContext) -> serde_json::Value {
@@ -2658,11 +2660,7 @@ impl SecurityHandler {
         match crate::handlers::config::read_raw_config(home) {
             Ok(raw) => serde_json::json!({
                 "available": true,
-                "enabled": raw
-                    .get("security")
-                    .and_then(|s| s.get("enabled"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true),
+                "enabled": nemesis_config::resolve_security_enabled_raw(Some(&raw)),
             }),
             Err(_) => serde_json::json!({ "available": false }),
         }
