@@ -1370,16 +1370,15 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
             println!("🛡️ Security Status");
             println!("===============");
 
-            let enabled = if cfg_path.exists() {
+            let raw = if cfg_path.exists() {
                 let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
-                let cfg: serde_json::Value = serde_json::from_str(&data)?;
-                cfg.get("security")
-                    .and_then(|s| s.get("enabled"))
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true)
+                Some(serde_json::from_str::<serde_json::Value>(&data)?)
             } else {
-                true
+                None
             };
+            // BUG-20261210-007：总闸显示走 resolver 生效值（off 档恒关例外 +
+            // env 钉住），raw 裸读显示与运行态装配闸矛盾。
+            let enabled = nemesis_config::resolve_security_enabled_raw(raw.as_ref());
 
             println!(
                 "  Security module: {}",
