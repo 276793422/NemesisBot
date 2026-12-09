@@ -14,6 +14,9 @@
 //! {ts}_{trigger}/`，写端在 forge 域不在 logs/ 根下——ziwei 跨根先例）。
 //! 2026-12-07 国标巡检台账补第十八族 **content_safety_patrol**（
 //! `logs/content_safety_patrol/{UTC 秒级 ts}.json` 平铺巡检报告文件族）。
+//! 2026-12-09 事件记录账本补第十九族 **events**（`logs/events/
+//! {rule_id}/` 规则目录族，mtime 随新记录刷新——活跃规则保命、冷规则
+//! 整目录清；record.rs keep-last-100 是独立的第一道护栏）。
 //! 本模块按
 //! `config.logs`（[`nemesis_config::LogsTtlConfig`]）逐族保留天数清扫：
 //! 启动扫一次 + 每 6h 一拍（与 uploads sweeper 同拍），每族每拍限量
@@ -105,7 +108,7 @@ const SWEEP_INTERVAL_SECS: u64 = 6 * 3600;
 /// 一天的秒数。
 const DAY_SECS: u64 = 86400;
 
-/// 十八族 TTL 值集（清扫循环每拍从 config 现读——2026-11-20 热生效语义，
+/// 十九族 TTL 值集（清扫循环每拍从 config 现读——2026-11-20 热生效语义，
 /// 改键下拍生效无需重启；struct 本身仍是值快照，热度在读侧 `read_logs_ttl`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogsTtl {
@@ -155,6 +158,10 @@ pub struct LogsTtl {
     /// `logs/content_safety_patrol/` 内容安全巡检台账（`{UTC 秒级 ts}.json`
     /// 平铺报告文件族）保留天数（0=族关）。
     pub content_safety_patrol: u64,
+    /// `logs/events/{rule_id}/` 事件载荷记录账本目录族保留天数（0=族关；
+    /// TTL 锚在规则目录层，目录 mtime 随新记录刷新——活跃规则保命、冷
+    /// 规则整目录清；record.rs keep-last-100 是独立的第一道护栏）。
+    pub events: u64,
     /// 会话 home 树 TTL（v3 批次 5 / C18：锚会话生命周期键；树新鲜保命、
     /// 树死亡整树进回收站。cluster worker 会话走 `session_tree_cluster`）。
     pub session_tree: u64,
@@ -189,6 +196,7 @@ impl Default for LogsTtl {
             exec_checkpoints: 1,
             forge_learn: 30,
             content_safety_patrol: 30,
+            events: 30,
             session_tree: 30,
             session_tree_cluster: 7,
             session_tree_board: 0,
@@ -219,6 +227,7 @@ impl LogsTtl {
                 exec_checkpoints: c.exec_checkpoints,
                 forge_learn: c.forge_learn,
                 content_safety_patrol: c.content_safety_patrol,
+                events: c.events,
                 session_tree: c.session_tree,
                 session_tree_cluster: c.session_tree_cluster,
                 session_tree_board: c.session_tree_board,
@@ -227,7 +236,7 @@ impl LogsTtl {
         }
     }
 
-    /// 十八族全 0 = 完全不装配清扫任务。
+    /// 十九族全 0 = 完全不装配清扫任务。
     pub fn all_disabled(&self) -> bool {
         self.session_logs == 0
             && self.boundary == 0
@@ -247,6 +256,7 @@ impl LogsTtl {
             && self.exec_checkpoints == 0
             && self.forge_learn == 0
             && self.content_safety_patrol == 0
+            && self.events == 0
             && self.session_tree == 0
             && self.session_tree_cluster == 0
             && self.session_tree_board == 0
@@ -274,6 +284,7 @@ enum Family {
     ExecCheckpoints,
     ForgeLearn,
     ContentSafetyPatrol,
+    Events,
 }
 
 impl Family {
@@ -297,13 +308,15 @@ impl Family {
             Family::ExecCheckpoints => "exec_checkpoints",
             Family::ForgeLearn => "forge_learn",
             Family::ContentSafetyPatrol => "content_safety_patrol",
+            Family::Events => "events",
         }
     }
 
     /// request_logs / trash / eval / calibration 的条目是目录（整目录删）；
     /// exec_checkpoints（`{task_id}.git/`）、ziwei 的 profile 报告树
-    /// （`{profile}/`）与 forge_learn（`{ts}_{trigger}/` 学习对话留痕）
-    /// 同构目录族（ziwei 的 notify.jsonl 走
+    /// （`{profile}/`）、forge_learn（`{ts}_{trigger}/` 学习对话留痕）与
+    /// events（`{rule_id}/` 事件记录规则目录，mtime 随新记录刷新——活跃
+    /// 规则保命、冷规则整目录清）同构目录族（ziwei 的 notify.jsonl 走
     /// [`sweep_single_file`]，不经此判定）；其余族是文件（cluster_logs /
     /// capture 双层走专用函数，不经此判定）。
     fn entries_are_dirs(&self) -> bool {
@@ -316,6 +329,7 @@ impl Family {
                 | Family::Ziwei
                 | Family::ExecCheckpoints
                 | Family::ForgeLearn
+                | Family::Events
         )
     }
 }
@@ -964,7 +978,7 @@ fn sweep_ziwei(ws: &Path, ttl_days: u64, now: SystemTime) -> SweepStats {
     stats
 }
 
-/// 十八族全量扫一轮（纯文件系统操作，无全局态——测试直接打临时 workspace）。
+/// 十九族全量扫一轮（纯文件系统操作，无全局态——测试直接打临时 workspace）。
 /// 返回每族统计（零删除的族也在列，调用方决定日志口径）。
 fn sweep_workspace_logs(ws: &Path, ttl: &LogsTtl, now: SystemTime) -> Vec<(Family, SweepStats)> {
     let logs_root = nemesis_path::logs_dir_in_workspace(ws);
@@ -1038,6 +1052,7 @@ fn sweep_workspace_logs(ws: &Path, ttl: &LogsTtl, now: SystemTime) -> Vec<(Famil
             content_safety_patrol_dir,
             ttl.content_safety_patrol,
         ),
+        (Family::Events, logs_root.join("events"), ttl.events),
     ]
     .into_iter()
     .map(|(family, dir, days)| {
@@ -1066,7 +1081,7 @@ fn sweep_workspace_logs(ws: &Path, ttl: &LogsTtl, now: SystemTime) -> Vec<(Famil
         (family, stats)
     })
     .collect();
-    // 非目录形态的两族后补（单文件 / 混合根），保持十八族统计齐全。
+    // 非目录形态的两族后补（单文件 / 混合根），保持十九族统计齐全。
     swept.push((
         Family::Heartbeat,
         sweep_single_file(
@@ -1110,6 +1125,7 @@ fn run_sweep_once(ttl: &LogsTtl) {
                     Family::ExecCheckpoints => ttl.exec_checkpoints,
                     Family::ForgeLearn => ttl.forge_learn,
                     Family::ContentSafetyPatrol => ttl.content_safety_patrol,
+                    Family::Events => ttl.events,
                 },
                 "[LogsSweeper] 清扫完成"
             );
@@ -1150,13 +1166,14 @@ pub fn spawn_logs_sweeper(config_path: std::path::PathBuf) {
                 exec_checkpoints_days = ttl.exec_checkpoints,
                 forge_learn_days = ttl.forge_learn,
                 content_safety_patrol_days = ttl.content_safety_patrol,
+                events_days = ttl.events,
                 interval_secs = SWEEP_INTERVAL_SECS,
-                "[LogsSweeper] logs 十八族 TTL 清扫装配（每拍现读 config，改键下拍生效）"
+                "[LogsSweeper] logs 十九族 TTL 清扫装配（每拍现读 config，改键下拍生效）"
             );
         }
         Some(_) => {
             info!(
-                "[LogsSweeper] logs 十八族 TTL 全 0 —— 清扫待命（每拍现读 config，改键下拍生效）"
+                "[LogsSweeper] logs 十九族 TTL 全 0 —— 清扫待命（每拍现读 config，改键下拍生效）"
             );
         }
         None => {
@@ -1166,7 +1183,7 @@ pub fn spawn_logs_sweeper(config_path: std::path::PathBuf) {
         }
     }
     tokio::spawn(async move {
-        // BUG-20261118-172：run_sweep_once 是重阻塞 sync 清扫（十八族遍历，
+        // BUG-20261118-172：run_sweep_once 是重阻塞 sync 清扫（十九族遍历，
         // Trash 族经 trash_purge_in → fsutil::remove_file_retry /
         // remove_dir_all_retry 的 thread::sleep 退避最坏 ~4.4s/条目）——
         // 直跑 tokio worker 会阻塞 executor。fsutil.rs LOW-5 家族纪律：
@@ -1202,7 +1219,7 @@ pub fn spawn_logs_sweeper(config_path: std::path::PathBuf) {
     });
 }
 
-/// 现读 config `logs` 段解析十八族 TTL（热生效语义的读侧）。`None` =
+/// 现读 config `logs` 段解析十九族 TTL（热生效语义的读侧）。`None` =
 /// config 读失败（含缺文件）——本拍跳过清扫（BUG-20261127-034：删除面的
 /// 失败回落必须保守。旧形态回落 `LogsTtl::default()`，用户把族设 0（关）
 /// 或长保留时，一次并发改写窗口/坏 config 就会让该拍按**默认值**删掉用户

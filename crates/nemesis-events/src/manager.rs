@@ -23,9 +23,12 @@
 //!    watch 段对账保留）；
 //! 2. ingest channel 里的 fs 事件 / webhook 推送 / probe 结果；
 //! 3. proc（1s）/ sys（2s）/ probe 到期检查（1s）轮询臂；
-//! 4. [`ManagerState::run_cycle`]：estop 冻结 → 丢弃全部 pending（诚实计数）；
-//!    未冻结 → 到期 buffer 过三闸（冷却 / per-rule 小时窗 / 全局小时窗）→
-//!    按 kind 渲染 → 注入闭包（false = 会话缺席，诚实失败留痕不重试排队）。
+//! 4. [`ManagerState::run_cycle`]：estop 冻结 → 丢弃全部 pending（诚实计数，
+//!    不落记录——flush 从未发生）；未冻结 → 到期 buffer 逐条处理：渲染 →
+//!    reserve 记录路径 → 三闸（冷却 / per-rule 小时窗 / 全局小时窗，任一
+//!    拦截 = 全量记录落盘带 `gate_result` 后 continue）→ 注入闭包（true =
+//!    交付 + 记录 `delivered`；false = 会话缺席，记录 `dropped_delivery`，
+//!    不重试排队）。落盘开启时交付消息带「完整载荷」路径行（[`crate::record`]）。
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -350,6 +353,9 @@ pub struct ManagerState {
     content_warned: HashSet<String>,
     /// sys 采样当前值（泵每次采样覆写；`snapshot()` 透传展示面）。
     pub last_sys: Option<SysCurrentView>,
+    /// 记录账本写入器（批 C 落盘）。缺省 disabled（no-op，交付消息不带
+    /// 「完整载荷」行）；gateway 装配 records_dir 时在 start() 接线。
+    pub record_sink: crate::record::RecordSink,
 }
 
 impl ManagerState {
@@ -371,6 +377,7 @@ impl ManagerState {
             content_state: HashMap::new(),
             content_warned: HashSet::new(),
             last_sys: None,
+            record_sink: crate::record::RecordSink::disabled(),
         }
     }
 
@@ -578,20 +585,29 @@ impl ManagerState {
         }
     }
 
-    /// 统一 pending 入队（多源共用）。`payload` 语义随源：fs=变更路径，
-    /// webhook=外部载荷（截断后），proc=命中行/启动通知，sys=预渲染摘要。
-    /// `debounce_ms` > 0 时同载荷去重折叠（fs 语义）；0 = 不折叠
-    /// （webhook/proc/sys：相同载荷是不同事件，逐条计数）。
-    fn push_pending(&mut self, rule_id: &str, payload: &str, now_ms: u64, debounce_ms: u64) {
+    /// 统一 pending 入队（多源共用）。`summary` = 内联预览原文（{paths}/
+    /// {payload} 渲染源：fs=变更路径，webhook=载荷预览（截 1024B），proc=
+    /// 命中行（截 512B）/启动通知，sys=预渲染摘要）；`full` = 全量原文
+    /// （批 C 记录落盘源——内联截断不再吞全量，webhook/proc 带 8KB 上界，
+    /// fs 与 summary 相同）。`debounce_ms` > 0 时同载荷去重折叠（fs 语义）；
+    /// 0 = 不折叠（webhook/proc/sys：相同载荷是不同事件，逐条计数）。
+    fn push_pending(
+        &mut self,
+        rule_id: &str,
+        summary: &str,
+        full: &str,
+        now_ms: u64,
+        debounce_ms: u64,
+    ) {
         let entry = self
             .pending
             .entry(rule_id.to_string())
             .or_insert_with(|| MergeBuffer::new(now_ms));
-        if debounce_ms > 0 && entry.duplicate(payload, now_ms, debounce_ms) {
+        if debounce_ms > 0 && entry.duplicate(summary, now_ms, debounce_ms) {
             self.stats.deduped += 1;
             return;
         }
-        entry.push(payload, now_ms);
+        entry.push(summary, full, now_ms);
     }
 
     /// 一条 fs 事件：规则匹配 + 可选 content_pattern 新增行过滤 + 同路径
@@ -618,7 +634,7 @@ impl ManagerState {
             {
                 continue;
             }
-            self.push_pending(&id, &ev.path, ev.at_ms, debounce);
+            self.push_pending(&id, &ev.path, &ev.path, ev.at_ms, debounce);
         }
     }
 
@@ -650,9 +666,13 @@ impl ManagerState {
             self.stats.webhook_unmatched += 1;
             return matched;
         }
-        let payload = truncate_annotated(payload, WEBHOOK_PAYLOAD_MAX);
+        // 内联预览仍截 1024B（消息体积护栏不变）；全量截 8KB（与 webhook
+        // HTTP body 上限对齐——HTTP 层已保证 ≤8KB，此处截断是防御性的，正常
+        // 路径 full = 原文无截断注记）。预览/全量都算一次，逐规则复用。
+        let full = truncate_annotated(payload, crate::record::FULL_PAYLOAD_ENTRY_MAX);
+        let summary = truncate_annotated(payload, WEBHOOK_PAYLOAD_MAX);
         for id in &matched {
-            self.push_pending(id, &payload, now_ms, 0);
+            self.push_pending(id, &summary, &full, now_ms, 0);
         }
         matched
     }
@@ -850,7 +870,7 @@ impl ManagerState {
             word(out.up),
             out.detail
         );
-        self.push_pending(&out.rule_id, &payload, now_ms, 0);
+        self.push_pending(&out.rule_id, &payload, &payload, now_ms, 0);
     }
 
     /// proc 源采样（每 [`PROC_SAMPLE_EVERY`] tick）：逐规则经 [`ProcReaderFn`]
@@ -919,11 +939,13 @@ impl ManagerState {
                         } else {
                             String::new()
                         };
+                        // 命中行先收原文（512B 内联截断移到 push_pending 处——
+                        // 批 C：全量原文要进记录落盘，不能在读 borrow 内先截掉）
                         let hits: Vec<String> = parts
                             .iter()
                             .filter(|l| !l.is_empty())
                             .filter(|l| state.regex.is_match(l))
-                            .map(|l| truncate_annotated(l, PROC_LINE_MAX))
+                            .cloned()
                             .collect();
                         let start_notify = notify_start && running && !state.seen_running;
                         if start_notify {
@@ -949,12 +971,23 @@ impl ManagerState {
                         st.offset = next_offset;
                     }
                     if start_notify {
-                        self.push_pending(&id, &format!("[后台任务 #{job_id} 已启动]"), now_ms, 0);
+                        self.push_pending(
+                            &id,
+                            &format!("[后台任务 #{job_id} 已启动]"),
+                            &format!("[后台任务 #{job_id} 已启动]"),
+                            now_ms,
+                            0,
+                        );
                     }
                     if !hits.is_empty() {
                         self.stats.proc_lines_matched += hits.len() as u64;
                         for line in hits {
-                            self.push_pending(&id, &line, now_ms, 0);
+                            // 内联 512B cap 保持（消息体积护栏）；全量 8KB cap
+                            // （记录面——超长行截断注记诚实标注实际保留字节）。
+                            let full =
+                                truncate_annotated(&line, crate::record::FULL_PAYLOAD_ENTRY_MAX);
+                            let summary = truncate_annotated(&line, PROC_LINE_MAX);
+                            self.push_pending(&id, &summary, &full, now_ms, 0);
                         }
                     }
                 }
@@ -1013,7 +1046,7 @@ impl ManagerState {
                     "{metric} 使用率 {value:.1}%（触发阈值 ≥ {}%）",
                     fmt_pct(above)
                 );
-                self.push_pending(&id, &payload, now_ms, 0);
+                self.push_pending(&id, &payload, &payload, now_ms, 0);
             } else if !now_firing && was {
                 self.sys_state
                     .insert(id.clone(), SysWatchState { firing: false });
@@ -1063,35 +1096,8 @@ impl ManagerState {
             };
             let count = buf.count();
             let paths = buf.paths().to_vec();
-            // 闸 1：per-rule 冷却（0=关）。冷却期内爆发不投递（丢弃计数，
-            // 不排队不合并——项1 验收钦定语义）。
-            let gate = self.cooldowns.entry(id.clone()).or_default();
-            if !gate.allow(now_ms, rule.deliver.cooldown_secs_or_default()) {
-                self.stats.dropped_cooldown += count as u64;
-                tracing::debug!("[Events] rule {id}: cooldown active, dropped {count} event(s)");
-                continue;
-            }
-            // 闸 2：per-rule 小时窗（0=不限）。
-            let hw = self.hour_windows.entry(id.clone()).or_default();
-            if !hw.allow(now_ms, rule.deliver.max_per_hour_or_default()) {
-                self.stats.dropped_hourly += count as u64;
-                tracing::warn!(
-                    "[Events] rule {id}: per-rule hourly cap hit, dropped {count} event(s)"
-                );
-                continue;
-            }
-            // 闸 3：全局小时窗（跨规则合计；0=不限）。
-            if !self.global_window.allow(now_ms, self.global_hourly_cap) {
-                self.stats.dropped_hourly += count as u64;
-                tracing::warn!(
-                    "[Events] global hourly cap ({}) hit, dropped {count} event(s)",
-                    self.global_hourly_cap
-                );
-                continue;
-            }
-            // 渲染按 kind 分派：fs 走原路径（字节不变，prompt cache/既有
-            // 测试锚定）；proc 带 {line}/{job_id}；webhook/sys 的 buffer
-            // 载荷即 {payload}（外部原文 / 预渲染摘要）。
+            // 渲染提前到闸判定前（纯函数无副作用）——被闸丢弃的 flush 同样
+            // 带内联预览原文落记录，「为什么没收到」的账自含答案（批 C）。
             let rendered = match rule.watch.kind.as_str() {
                 "fs" => crate::deliver::render_prompt(&rule.deliver.prompt, count, &paths),
                 "proc" => crate::deliver::render_prompt_vars(
@@ -1111,13 +1117,80 @@ impl ManagerState {
                     &[("payload", paths.join("\n"))],
                 ),
             };
-            let content = crate::deliver::compose_content(&id, &rendered);
+            // 记录落盘 reserve（批 C）：分配 seq + 路径（落盘关闭 = None →
+            // 交付消息走旧形态逐字节不变）。commit 在闸裁决后。
+            let reserved = self.record_sink.reserve(&id, now_ms);
+            // 闸 1：per-rule 冷却（0=关）。冷却期内爆发不投递（丢弃计数，
+            // 不排队不合并——项1 验收钦定语义）。
+            let cooldown_open = self
+                .cooldowns
+                .entry(id.clone())
+                .or_default()
+                .allow(now_ms, rule.deliver.cooldown_secs_or_default());
+            if !cooldown_open {
+                self.stats.dropped_cooldown += count as u64;
+                tracing::debug!("[Events] rule {id}: cooldown active, dropped {count} event(s)");
+                write_flush_record(
+                    rule,
+                    now_ms,
+                    crate::record::GateResult::DroppedCooldown,
+                    &buf,
+                    &rendered,
+                    reserved,
+                );
+                continue;
+            }
+            // 闸 2：per-rule 小时窗（0=不限）。
+            let hourly_open = self
+                .hour_windows
+                .entry(id.clone())
+                .or_default()
+                .allow(now_ms, rule.deliver.max_per_hour_or_default());
+            if !hourly_open {
+                self.stats.dropped_hourly += count as u64;
+                tracing::warn!(
+                    "[Events] rule {id}: per-rule hourly cap hit, dropped {count} event(s)"
+                );
+                write_flush_record(
+                    rule,
+                    now_ms,
+                    crate::record::GateResult::DroppedHourly,
+                    &buf,
+                    &rendered,
+                    reserved,
+                );
+                continue;
+            }
+            // 闸 3：全局小时窗（跨规则合计；0=不限）。
+            if !self.global_window.allow(now_ms, self.global_hourly_cap) {
+                self.stats.dropped_hourly += count as u64;
+                tracing::warn!(
+                    "[Events] global hourly cap ({}) hit, dropped {count} event(s)",
+                    self.global_hourly_cap
+                );
+                write_flush_record(
+                    rule,
+                    now_ms,
+                    crate::record::GateResult::DroppedGlobal,
+                    &buf,
+                    &rendered,
+                    reserved,
+                );
+                continue;
+            }
+            // 交付（消息带「完整载荷」路径行——模型 read_file 该路径即得全量）。
+            let content = match &reserved {
+                Some((_, p)) => crate::deliver::compose_content_with_record(&id, &rendered, p),
+                None => crate::deliver::compose_content(&id, &rendered),
+            };
             if injector(&rule.deliver.session_key, &content) {
                 // 冷却/小时窗只在成功投递时记账（诚实失败不消耗配额不启动冷却）。
                 if let Some(gate) = self.cooldowns.get_mut(&id) {
                     gate.record(now_ms);
                 }
-                hw.record(now_ms);
+                if let Some(hw) = self.hour_windows.get_mut(&id) {
+                    hw.record(now_ms);
+                }
                 self.global_window.record(now_ms);
                 self.stats.delivered_events += count as u64;
                 self.stats.delivered_messages += 1;
@@ -1125,14 +1198,73 @@ impl ManagerState {
                     "[Events] rule {id}: delivered {count} event(s) -> {}",
                     rule.deliver.session_key
                 );
+                write_flush_record(
+                    rule,
+                    now_ms,
+                    crate::record::GateResult::Delivered,
+                    &buf,
+                    &rendered,
+                    reserved,
+                );
             } else {
                 self.stats.dropped_delivery += count as u64;
                 tracing::warn!(
                     "[Events] rule {id}: delivery failed (session {} absent?), dropped {count} event(s)",
                     rule.deliver.session_key
                 );
+                write_flush_record(
+                    rule,
+                    now_ms,
+                    crate::record::GateResult::DroppedDelivery,
+                    &buf,
+                    &rendered,
+                    reserved,
+                );
             }
         }
+    }
+}
+
+/// flush 记录落盘（批 C）。`reserved` = reserve 产物（None = 落盘关闭，全程
+/// no-op）。写失败 WARN 不影响交付。自由函数形态（非方法）：调用点持有
+/// `self.rules` 的共享借用（rule），`&mut self` 方法会整体冲突——字段级
+/// 不相交借用只在自由函数参数下合法。
+fn write_flush_record(
+    rule: &crate::rules::EventRule,
+    now_ms: u64,
+    gate: crate::record::GateResult,
+    buf: &MergeBuffer,
+    summary: &str,
+    reserved: Option<(u64, std::path::PathBuf)>,
+) {
+    let Some((seq, path)) = reserved else {
+        return;
+    };
+    // fs 语义条目去重（同路径突发窗折叠）；webhook/proc/sys/probe 逐事件
+    // 原文不去重。proc 记 job_id（background_registry 坐标）。
+    let dedupe_entries = rule.watch.kind == "fs";
+    let job_id = (rule.watch.kind == "proc")
+        .then_some(rule.watch.job_id)
+        .flatten();
+    let rec = crate::record::assemble(
+        seq,
+        now_ms,
+        gate,
+        &rule.id,
+        &rule.watch.kind,
+        &rule.deliver.session_key,
+        buf.count(),
+        summary,
+        buf.full_entries(),
+        buf.full_omitted(),
+        dedupe_entries,
+        job_id,
+    );
+    if let Err(e) = crate::record::commit(&path, &rec) {
+        tracing::warn!(
+            "[Events] rule {}: 记录落盘失败（交付不受影响）: {e}",
+            rule.id
+        );
     }
 }
 
@@ -1159,6 +1291,9 @@ pub struct EventWatchManager {
     /// workspace 根）。None = 继承进程 cwd（旧行为）——gateway 部署形态
     /// cwd 不可预测，相对路径探测命令随部署形态漂移（false-alert 风险）。
     working_dir: Option<PathBuf>,
+    /// 记录账本落盘根（批 C：`<ws>/logs/events`，gateway 装配）。None（缺省
+    /// /测试装配）= 落盘关闭——交付消息不带「完整载荷」行（旧形态锚定）。
+    records_dir: Option<PathBuf>,
 }
 
 impl EventWatchManager {
@@ -1178,6 +1313,7 @@ impl EventWatchManager {
             proc_reader: None,
             terminal: None,
             working_dir: None,
+            records_dir: None,
         }
     }
 
@@ -1208,6 +1344,13 @@ impl EventWatchManager {
     /// workspace 根）。None = 继承进程 cwd（旧行为）。
     pub fn with_working_dir(mut self, working_dir: Option<PathBuf>) -> Self {
         self.working_dir = working_dir;
+        self
+    }
+
+    /// 记录账本落盘根（批 C：gateway 装配传 `<ws>/logs/events`）。None（缺省
+    /// /测试装配）= 落盘关闭，交付消息不带「完整载荷」行（旧形态锚定）。
+    pub fn with_records_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.records_dir = Some(dir.into());
         self
     }
 
@@ -1262,6 +1405,15 @@ impl EventWatchManager {
             }
             let mut st = ManagerState::new(self.global_hourly_cap);
             st.load_rules(&self.rules_path);
+            // 记录账本接线（批 C）：落盘开启时 reserve/commit 全量记录；关闭
+            // = disabled no-op（交付消息旧形态）。
+            st.record_sink = match self.records_dir.take() {
+                Some(dir) => {
+                    tracing::info!("[Events] 记录落盘开启: {}", dir.display());
+                    crate::record::RecordSink::new(dir)
+                }
+                None => crate::record::RecordSink::disabled(),
+            };
             watcher.rearm(&st.watch_roots());
             // sys 采样器（泵线程独占）：CPU% 增量口径靠连续两次 refresh 的
             // 间隔（采样周期 2s，足够）；磁盘挂载表 10s 刷新。

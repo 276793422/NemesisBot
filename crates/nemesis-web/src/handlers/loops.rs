@@ -3,11 +3,13 @@
 //! （项5，2026-11-16 质变计划）。
 //!
 //! 状态真相源 `<workspace>/loops/{id}.json`（nemesis-loop store；gateway
-//! 驱动器与 agent 三工具同读同写）。本面是**人**的管理面：create/update/
-//! pause/resume/remove——`paused`/`parked` 仅人可置/解（agent 工具面无此
-//! 能力，防自锁），resume 是停车场预算调整后的解除入口（配合 update 改
-//! budget——update 的 budget 按**字段合并**：缺席 = 保留现值，显式 0 =
-//! 刻意设不限；create 的 budget 缺席字段 = default 0 = 不限）。
+//! 驱动器与 agent `loops` 单工具六 action 同读同写）。本面是**人**的管理
+//! 面：create/update/pause/resume/remove——resume 仅人可解（agent 面有
+//! pause 但无 resume，防自锁），resume 是停车场预算调整后的解除入口
+//! （配合 update 改 budget——update 的 budget 按**字段合并**：缺席 = 保留
+//! 现值，显式 0 = 刻意设不限；create 的 budget 缺席字段 = default 0 =
+//! 不限）。`remove` 是 agent delete 创建者二分（2026-12-09 收编）的人工
+//! 通道——用户创建的 loop 只能经本面移除。
 //!
 //! estop 语义：人控面不在 estop 冻结范围（急停冻结 agent 活动与注入，
 //! 人的管理操作是带外通道）；驱动器/工具侧的冻结在各自入口判定。
@@ -124,6 +126,7 @@ fn summary_view(st: &LoopState, now_ms: i64) -> serde_json::Value {
         "id": st.id,
         "goal": st.goal,
         "status": st.status.as_str(),
+        "created_by": st.created_by.as_str(),
         "session_key": st.session_key,
         "next_wake": st.next_wake_ms.map(nemesis_loop::format_wake_time),
         "cron": st.cron,
@@ -173,6 +176,7 @@ impl ModuleHandler for LoopsHandler {
                     "id": st.id,
                     "goal": st.goal,
                     "status": st.status.as_str(),
+                    "created_by": st.created_by.as_str(),
                     "session_key": st.session_key,
                     "plan": st.plan,
                     "progress_log": st.progress_log.iter().map(|e| serde_json::json!({

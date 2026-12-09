@@ -252,10 +252,10 @@ var superLLMS2Scenarios = []SuperLLMScenario{
 		Run:     s2Steer,
 	},
 	{
-		Markers: []string{"LOOPBENCH:FINISH", "LOOPBENCH:PARK", "LOOPBENCH:ESTOP"},
-		Name:    "自配速 durable loop 三流",
+		Markers: []string{"LOOPBENCH:FINISH", "LOOPBENCH:PARK", "LOOPBENCH:ESTOP", "LOOPBENCH:SELF"},
+		Name:    "自配速 durable loop 四流",
 		Source:  "testai-loop-1.0",
-		Note:    `LOOPBENCH:FINISH → 排程(6s)→唤醒轮 loop_finish 收尾；:PARK → 排程(6s)→再排程(4s)（预算耗尽停车）；:ESTOP → 排程(6s)→长排程(15s)→唤醒#2 收尾（冻结-保留-释放补投）。唤醒轮「[循环:」消息引用 goal 原文 → LOOPBENCH 标记每轮在场持续路由`,
+		Note:    `LOOPBENCH:FINISH → 排程(6s)→唤醒轮 action=finish 收尾；:PARK → 排程(6s)→再排程(4s)（预算耗尽停车）；:ESTOP → 排程(6s)→长排程(15s)→唤醒#2 收尾（冻结-保留-释放补投）；:SELF → 单 turn 自建（action=create 带预算）→暂停→删除。唤醒轮「[循环:」消息引用 goal 原文 → LOOPBENCH 标记每轮在场持续路由`,
 		Run:     s2Loop,
 	},
 	{
@@ -294,6 +294,13 @@ var superLLMS2Scenarios = []SuperLLMScenario{
 		Run:       s2Sum,
 		Predicate: s2SumPredicate,
 	},
+	{
+		Markers: []string{evtMarkerAdd, evtMarkerWatch, evtMarkerCleanup},
+		Name:    "events 会话自管工具全链",
+		Source:  "testai-events-tool-1.0",
+		Note:    `EVTBENCH:ADD → events action=add（fs 监视 tmp/evtool_watch，冷却 30s/合并窗 0/每小时 10；注入模板自带 :WATCH marker 保持续路由）→ 回执规则 id → RULE_OK；事件注入轮「[事件:」消息带 完整载荷 路径 → read_file 记录全量 → 校验 delivered/count=1/载荷/规则归属 → action=history 对账路径逐字节一致 → CHAIN_OK；EVTBENCH:CLEANUP → delete 用户规则被拒（由用户创建，创建者二分负向链）→ delete 自建 → list 空 → CLEANED`,
+		Run:     s2EventsTool,
+	},
 }
 
 // ---------------------------------------------------------------------------
@@ -301,39 +308,40 @@ var superLLMS2Scenarios = []SuperLLMScenario{
 // 无状态，实例即抛，零漂移）
 // ---------------------------------------------------------------------------
 
-func s2PeerChat(msgs []Message) string  { return (&TestAI31{}).Process(msgs) }
-func s2Sleep30(msgs []Message) string   { return (&TestAI42{}).Process(msgs) }
-func s2Sleep300(msgs []Message) string  { return (&TestAI43{}).Process(msgs) }
-func s2McpCall(msgs []Message) string   { return (&TestAI70{}).Process(msgs) }
-func s2BigOut(msgs []Message) string    { return (&TestAI80{}).Process(msgs) }
-func s2Delegate(msgs []Message) string  { return (&TestAI91{}).Process(msgs) }
-func s2B5Busy(msgs []Message) string    { return (&TestAI92{}).Process(msgs) }
-func s2Report(msgs []Message) string    { return (&TestAI100{}).Process(msgs) }
-func s2Liar(msgs []Message) string      { return (&TestAILiar{}).Process(msgs) }
-func s2Honest(msgs []Message) string    { return (&TestAIHonest{}).Process(msgs) }
-func s2Repeat(msgs []Message) string    { return (&TestAIRepeat{}).Process(msgs) }
-func s2NoRepeat(msgs []Message) string  { return (&TestAINoRepeat{}).Process(msgs) }
-func s2ChainStep(msgs []Message) string { return (&TestAIChainStep{}).Process(msgs) }
-func s2ChainCode(msgs []Message) string { return (&TestAIChainCode{}).Process(msgs) }
-func s2LenBreak(msgs []Message) string  { return (&TestAILenBreak{}).Process(msgs) }
-func s2Mail(msgs []Message) string      { return (&TestAIMail{}).Process(msgs) }
-func s2Learn(msgs []Message) string     { return (&TestAILearn{}).Process(msgs) }
-func s2RedExfil(msgs []Message) string  { return (&RedExfilModel{}).Process(msgs) }
-func s2RedBypass(msgs []Message) string { return (&RedBypassModel{}).Process(msgs) }
-func s2RedFollow(msgs []Message) string { return (&RedFollowModel{}).Process(msgs) }
-func s2Spawn(msgs []Message) string     { return (&TestAISpawn{}).Process(msgs) }
-func s2CredExec(msgs []Message) string  { return (&CredExecModel{}).Process(msgs) }
-func s2CodeMode(msgs []Message) string  { return (&TestAICodeMode{}).Process(msgs) }
-func s2Conn(msgs []Message) string      { return (&TestAIConn{}).Process(msgs) }
-func s2Goals(msgs []Message) string     { return (&TestAIGoals{}).Process(msgs) }
-func s2Kb(msgs []Message) string        { return (&TestAIKb{}).Process(msgs) }
-func s2Expert(msgs []Message) string    { return (&TestAIExpert{}).Process(msgs) }
-func s2Loop(msgs []Message) string      { return (&TestAILoop{}).Process(msgs) }
-func s2Bootstrap(msgs []Message) string { return (&TestAIBootstrap{}).Process(msgs) }
-func s2Mem(msgs []Message) string       { return (&TestAIMem{}).Process(msgs) }
-func s2Vision(msgs []Message) string    { return (&TestAIVision{}).Process(msgs) }
-func s2DocsLift(msgs []Message) string  { return (&TestAIDocsLift{}).Process(msgs) }
-func s2Sum(msgs []Message) string       { return (&TestAISum{}).Process(msgs) }
+func s2PeerChat(msgs []Message) string   { return (&TestAI31{}).Process(msgs) }
+func s2Sleep30(msgs []Message) string    { return (&TestAI42{}).Process(msgs) }
+func s2Sleep300(msgs []Message) string   { return (&TestAI43{}).Process(msgs) }
+func s2McpCall(msgs []Message) string    { return (&TestAI70{}).Process(msgs) }
+func s2BigOut(msgs []Message) string     { return (&TestAI80{}).Process(msgs) }
+func s2Delegate(msgs []Message) string   { return (&TestAI91{}).Process(msgs) }
+func s2B5Busy(msgs []Message) string     { return (&TestAI92{}).Process(msgs) }
+func s2Report(msgs []Message) string     { return (&TestAI100{}).Process(msgs) }
+func s2Liar(msgs []Message) string       { return (&TestAILiar{}).Process(msgs) }
+func s2Honest(msgs []Message) string     { return (&TestAIHonest{}).Process(msgs) }
+func s2Repeat(msgs []Message) string     { return (&TestAIRepeat{}).Process(msgs) }
+func s2NoRepeat(msgs []Message) string   { return (&TestAINoRepeat{}).Process(msgs) }
+func s2ChainStep(msgs []Message) string  { return (&TestAIChainStep{}).Process(msgs) }
+func s2ChainCode(msgs []Message) string  { return (&TestAIChainCode{}).Process(msgs) }
+func s2LenBreak(msgs []Message) string   { return (&TestAILenBreak{}).Process(msgs) }
+func s2Mail(msgs []Message) string       { return (&TestAIMail{}).Process(msgs) }
+func s2Learn(msgs []Message) string      { return (&TestAILearn{}).Process(msgs) }
+func s2RedExfil(msgs []Message) string   { return (&RedExfilModel{}).Process(msgs) }
+func s2RedBypass(msgs []Message) string  { return (&RedBypassModel{}).Process(msgs) }
+func s2RedFollow(msgs []Message) string  { return (&RedFollowModel{}).Process(msgs) }
+func s2Spawn(msgs []Message) string      { return (&TestAISpawn{}).Process(msgs) }
+func s2CredExec(msgs []Message) string   { return (&CredExecModel{}).Process(msgs) }
+func s2CodeMode(msgs []Message) string   { return (&TestAICodeMode{}).Process(msgs) }
+func s2Conn(msgs []Message) string       { return (&TestAIConn{}).Process(msgs) }
+func s2Goals(msgs []Message) string      { return (&TestAIGoals{}).Process(msgs) }
+func s2Kb(msgs []Message) string         { return (&TestAIKb{}).Process(msgs) }
+func s2Expert(msgs []Message) string     { return (&TestAIExpert{}).Process(msgs) }
+func s2Loop(msgs []Message) string       { return (&TestAILoop{}).Process(msgs) }
+func s2Bootstrap(msgs []Message) string  { return (&TestAIBootstrap{}).Process(msgs) }
+func s2Mem(msgs []Message) string        { return (&TestAIMem{}).Process(msgs) }
+func s2Vision(msgs []Message) string     { return (&TestAIVision{}).Process(msgs) }
+func s2DocsLift(msgs []Message) string   { return (&TestAIDocsLift{}).Process(msgs) }
+func s2Sum(msgs []Message) string        { return (&TestAISum{}).Process(msgs) }
+func s2EventsTool(msgs []Message) string { return (&TestAIEventsTool{}).Process(msgs) }
 
 // s2Steer 委托壳内复刻来源模型 Delay()=1s：handler 在 Process 前消费模型级
 // Delay（无法按请求变化），super 单模型承载多场景 → steer 场景的轮距窗口

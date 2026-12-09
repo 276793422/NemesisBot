@@ -74,6 +74,10 @@ impl ModuleHandler for EventsHandler {
                         .unwrap_or(serde_json::Value::Null),
                 )
                 .map_err(|e| format!("rules schema invalid: {e}"))?;
+                // rules.json 写者互斥（2026-12-09 events 工具批）：本面整档
+                // 替换与 agent 工具 events add/delete 的 RMW 共持同锁——无锁
+                // 时后写者整档覆盖会静默吞掉先写者的规则。
+                let _guard = nemesis_events::lock_rules_file();
                 nemesis_events::save_rules(&path, &rules)
                     .map_err(|e| format!("save failed: {e}"))?;
                 // 落盘后回读校验（泵会以同一入口重载）——warnings 随响应给前端

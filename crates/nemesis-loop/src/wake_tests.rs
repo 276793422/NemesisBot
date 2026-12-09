@@ -1,7 +1,7 @@
 //! wake 纯逻辑单测：唤醒计算（delay/cron/互斥）、预算三维、sweep 裁决
 //! （到期唤醒 / cron 重算 / estop 冻结 / 预算停车 / cron 失效停车）。
 
-use crate::state::{LoopState, LoopStatus, ProgressEntry};
+use crate::state::{LoopCreator, LoopState, LoopStatus, ProgressEntry};
 use crate::wake::{budget_exhausted, compute_next_wake, sweep_loop, SweepOutcome, WAKE_MARKER};
 use chrono::Timelike;
 
@@ -169,8 +169,8 @@ fn sweep_wake_message_carries_progress_tail() {
     };
     assert!(message.contains("完成步骤A"));
     assert!(message.contains("完成步骤B"));
-    assert!(message.contains("loop_wakeup"));
-    assert!(message.contains("loop_finish"));
+    assert!(message.contains("loops(action=wakeup)"));
+    assert!(message.contains("loops(action=finish)"));
 }
 
 #[test]
@@ -417,6 +417,7 @@ fn sweep_wake_message_caps_legacy_oversize_texts() {
         goal: "G".repeat(5000),
         session_key: "agent:main:session:a".to_string(),
         status: LoopStatus::Active,
+        created_by: LoopCreator::default(),
         plan: String::new(),
         progress_log: vec![ProgressEntry {
             at_ms: 0,

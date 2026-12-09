@@ -226,6 +226,17 @@ pub struct LoadedRules {
     pub warnings: Vec<String>,
 }
 
+/// rules.json 写者互斥锁（进程内静态 mutex）：WSAPI `events.rules.save`
+///（整档替换）与 agent 工具 `events` add/delete（load→改→save RMW）并发
+/// 写同一文件时的串行化点——后写者整档覆盖会静默吞掉先写者的规则，两路
+/// 写面共持同锁才成立（hooks `cc_hooks::lock_hooks_file` 同款先例，锁住
+/// 本体收在 crate 内让两个消费面无障碍共取）。读侧不需锁——save_rules
+/// 原子写，读者只见完整旧档或完整新档。
+pub fn lock_rules_file() -> std::sync::MutexGuard<'static, ()> {
+    static RULES_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    RULES_FILE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// 加载 + 校验。文件不存在 = 空规则集（首次启动正常态，非错误）；
 /// 读取/解析失败 = Err（调用方实施「保留旧规则」的重载策略）。
 pub fn load_rules(path: &Path) -> Result<LoadedRules, String> {

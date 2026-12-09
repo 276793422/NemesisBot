@@ -90,5 +90,19 @@ pub fn compose_content(rule_id: &str, rendered: &str) -> String {
     format!("[事件:{rule_id}] {rendered}")
 }
 
+/// 落盘开启时的交付形态（批 C）：正文 + 「完整载荷」路径行——模型 read_file
+/// 该路径即得全量（内联截断的缺口由记录面补齐）。落盘关闭（disabled sink
+/// → reserve None）走 [`compose_content`] 旧形态，消息逐字节不变。
+pub fn compose_content_with_record(
+    rule_id: &str,
+    rendered: &str,
+    record_path: &std::path::Path,
+) -> String {
+    format!(
+        "[事件:{rule_id}] {rendered}\n完整载荷: {}",
+        record_path.display()
+    )
+}
+
 #[cfg(test)]
 mod tests;
