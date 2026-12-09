@@ -1613,7 +1613,10 @@ pub async fn execute_plan_chain(
     // 白写；且不落才能保证派发窗口内 plan.list 永远无 ready 预览）。
     if !auto_confirm {
         let mut cache = PLAN_CACHE.lock();
-        cache.retain(|_, p| p.created_at.elapsed() <= PLAN_TTL);
+        // BUG-20261209-039：同 issue 旧预览先摘——issue_plan 契约「新
+        // plan_id 覆盖旧预览」此前未实现（只按 TTL 清扫），重复拆解后
+        // plan.list find 恢复到最旧预览。
+        cache.retain(|_, p| p.created_at.elapsed() <= PLAN_TTL && p.issue_id != issue.id);
         cache.insert(
             plan_id.to_string(),
             PlanPreview {

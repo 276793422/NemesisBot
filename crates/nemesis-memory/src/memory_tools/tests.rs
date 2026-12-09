@@ -26,6 +26,22 @@ impl MemoryApprovalGate for AllowGate {
     }
 }
 
+/// A gate that approves everything and records the preview strings it saw
+/// (BUG-20261209-031: 审批卡内容断言).
+struct CapturingGate {
+    previews: std::sync::Mutex<Vec<String>>,
+}
+#[async_trait::async_trait]
+impl MemoryApprovalGate for CapturingGate {
+    async fn approve_store(&self, preview: &str) -> bool {
+        self.previews.lock().unwrap().push(preview.to_string());
+        true
+    }
+    async fn approve_forget(&self, _preview: &str) -> bool {
+        true
+    }
+}
+
 #[tokio::test]
 async fn test_store_denied_when_gate_rejects() {
     let dir = tempfile::tempdir().unwrap();
@@ -707,7 +723,124 @@ async fn test_store_graph_triple_with_confidence() {
 }
 
 #[tokio::test]
-async fn test_store_graph_triple_zero_confidence_clamped() {
+async fn test_store_graph_triple_zero_confidence_kept() {
+    // BUG-20261209-031: 0.0 在 schema 文档域 [0,1] 内，原样保留（旧缺陷钉
+    // 把 0.0/负值钳成 1.0 = 显式零置信被存成满置信；负值→0.0、>1→1.0）。
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::manager::Config::new(dir.path());
+    let mgr = Arc::new(MemoryManager::new(&config));
+    let executor = MemoryToolExecutor::new(mgr.clone());
+
+    for (name, sent, expected) in [("Bob", 0.0, 0.0), ("Carol", -0.5, 0.0), ("Dave", 1.5, 1.0)] {
+        let result = executor
+            .execute(
+                "memory_store",
+                &serde_json::json!({
+                    "memory_type": "graph",
+                    "triple_subject": name,
+                    "triple_predicate": "likes",
+                    "triple_object": "Tea",
+                    "confidence": sent
+                }),
+                "",
+            )
+            .await;
+        assert!(result.success, "sent {}: {}", sent, result.content);
+        let triples = mgr.search_graph(name, 10).await.unwrap();
+        let t = triples
+            .iter()
+            .find(|t| t.subject == name)
+            .unwrap_or_else(|| panic!("triple for {} not found", name));
+        assert!(
+            (t.confidence - expected).abs() < f64::EPSILON,
+            "sent {} -> stored {}, want {}",
+            sent,
+            t.confidence,
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_store_graph_approval_preview_shows_triple_fields() {
+    // BUG-20261209-031: graph 三元组写入的审批卡必须呈现 (s, p, o) 本体
+    // ——旧形态一律 "(graph triple)" 占位（人审零内容盲签）。
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::manager::Config::new(dir.path());
+    let mgr = Arc::new(MemoryManager::new(&config));
+    let executor = MemoryToolExecutor::new(mgr);
+    let gate = Arc::new(CapturingGate {
+        previews: std::sync::Mutex::new(Vec::new()),
+    });
+    executor.set_approval_gate(gate.clone());
+
+    let result = executor
+        .execute(
+            "memory_store",
+            &serde_json::json!({
+                "memory_type": "graph",
+                "triple_subject": "Alice",
+                "triple_predicate": "works_at",
+                "triple_object": "Company"
+            }),
+            "",
+        )
+        .await;
+    assert!(result.success, "got: {}", result.content);
+
+    let previews = gate.previews.lock().unwrap();
+    assert_eq!(previews.len(), 1);
+    assert!(previews[0].contains("Alice"), "got: {}", previews[0]);
+    assert!(previews[0].contains("works_at"), "got: {}", previews[0]);
+    assert!(previews[0].contains("Company"), "got: {}", previews[0]);
+    assert!(
+        !previews[0].contains("(graph triple)"),
+        "got: {}",
+        previews[0]
+    );
+}
+
+#[tokio::test]
+async fn test_store_graph_approval_preview_shows_entity_fields() {
+    // BUG-20261209-031: entity 写入的审批卡呈现 name/type/properties 摘要
+    //（旧形态只回显 name，properties 全盲）。
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::manager::Config::new(dir.path());
+    let mgr = Arc::new(MemoryManager::new(&config));
+    let executor = MemoryToolExecutor::new(mgr);
+    let gate = Arc::new(CapturingGate {
+        previews: std::sync::Mutex::new(Vec::new()),
+    });
+    executor.set_approval_gate(gate.clone());
+
+    let result = executor
+        .execute(
+            "memory_store",
+            &serde_json::json!({
+                "memory_type": "graph",
+                "entity_name": "Alice",
+                "entity_type": "person",
+                "entity_properties": {"city": "Tokyo"}
+            }),
+            "",
+        )
+        .await;
+    assert!(result.success, "got: {}", result.content);
+
+    let previews = gate.previews.lock().unwrap();
+    assert_eq!(previews.len(), 1);
+    assert!(
+        previews[0].contains("entity Alice (person"),
+        "got: {}",
+        previews[0]
+    );
+    assert!(previews[0].contains("city=Tokyo"), "got: {}", previews[0]);
+}
+
+#[tokio::test]
+async fn test_execute_search_unknown_memory_type_errors() {
+    // BUG-20261209-031: memory_search 未知 memory_type 诚实报错（旧形态
+    // 跳过全部三段输出空结果仍 success，模型误报「没有记忆」）。
     let dir = tempfile::tempdir().unwrap();
     let config = crate::manager::Config::new(dir.path());
     let mgr = Arc::new(MemoryManager::new(&config));
@@ -715,19 +848,66 @@ async fn test_store_graph_triple_zero_confidence_clamped() {
 
     let result = executor
         .execute(
-            "memory_store",
-            &serde_json::json!({
-                "memory_type": "graph",
-                "triple_subject": "Bob",
-                "triple_predicate": "likes",
-                "triple_object": "Tea",
-                "confidence": 0.0
-            }),
+            "memory_search",
+            &serde_json::json!({"query": "x", "memory_type": "semantic"}),
             "",
         )
         .await;
-    // confidence=0.0 is not in (0.0, 1.0] range, so it's clamped to 1.0
-    assert!(result.success);
+    assert!(!result.success);
+    assert!(
+        result.content.contains("unknown memory_type"),
+        "got: {}",
+        result.content
+    );
+}
+
+#[tokio::test]
+async fn test_store_degenerate_calls_skip_approval() {
+    // BUG-20261209-031: 形状预检前置——无内容可写的调用直接报错，审批卡
+    // 不被触发（CapturingGate 零记录）。
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::manager::Config::new(dir.path());
+    let mgr = Arc::new(MemoryManager::new(&config));
+    let executor = MemoryToolExecutor::new(mgr);
+    let gate = Arc::new(CapturingGate {
+        previews: std::sync::Mutex::new(Vec::new()),
+    });
+    executor.set_approval_gate(gate.clone());
+
+    // graph 无 entity 无 triple
+    let r1 = executor
+        .execute(
+            "memory_store",
+            &serde_json::json!({"memory_type": "graph"}),
+            "",
+        )
+        .await;
+    assert!(!r1.success);
+    // episodic 空 content
+    let r2 = executor
+        .execute(
+            "memory_store",
+            &serde_json::json!({"memory_type": "episodic", "content": ""}),
+            "",
+        )
+        .await;
+    assert!(!r2.success);
+    // 未知 memory_type
+    let r3 = executor
+        .execute(
+            "memory_store",
+            &serde_json::json!({"memory_type": "unknown"}),
+            "",
+        )
+        .await;
+    assert!(!r3.success);
+
+    let previews = gate.previews.lock().unwrap();
+    assert!(
+        previews.is_empty(),
+        "degenerate calls must not consume approval cards, got: {:?}",
+        previews
+    );
 }
 
 // ============================================================

@@ -1,11 +1,12 @@
 //! Durable loop 管理 CLI（`loop` 子命令；`loop` feature 门控；项5）。
 //!
-//! 与 WSAPI handlers/loops.rs、gateway 驱动器、agent 三工具共用同一状态
-//! 真相源 `<workspace>/loops/{id}.json`（nemesis-loop store）。pause/resume
-//! 是**人**的操作（agent 工具面无暂停/恢复——防自锁）；resume 是停车场
-//! 预算调整后的解除入口（配合 update 语义：本 CLI 的 create 不改既有
-//! budget，调预算/改目标走本 CLI `loop update` 或 WSAPI `loops.update`
-//! ——BUG-20261202-042 补齐 CLI update 后不再依赖手编状态文件）。
+//! 与 WSAPI handlers/loops.rs、gateway 驱动器、agent `loops` 单工具六
+//! action 共用同一状态真相源 `<workspace>/loops/{id}.json`（nemesis-loop
+//! store）。本 CLI 是**人**的操作面（agent 面无 resume——防自锁；delete
+//! 创建者二分：agent 只删自建）；resume 是停车场预算调整后的解除入口
+//! （配合 update 语义：本 CLI 的 create 不改既有 budget，调预算/改目标走
+//! 本 CLI `loop update` 或 WSAPI `loops.update`——BUG-20261202-042 补齐
+//! CLI update 后不再依赖手编状态文件）。
 //!
 //! create 绑定校验：`--session` 必填（sanitize 成 session_key），
 //! `session_occupied`（jsonl ∥ meta）不占用 = 拒绝——不静默绑死会话。
@@ -32,7 +33,7 @@ pub enum LoopAction {
         /// 绑定的会话 ID（sanitize 成 agent:main:session:{id}；会话必须在场）
         #[arg(long)]
         session: String,
-        /// 首次唤醒延迟秒（缺省 = 不排程，等 agent loop_wakeup 自配速）
+        /// 首次唤醒延迟秒（缺省 = 不排程，等 agent loops(action=wakeup) 自配速）
         #[arg(long, default_value_t = 0)]
         delay_secs: u64,
         /// 周期 cron 表达式（与 --delay-secs 互斥；本地时区）
@@ -237,7 +238,7 @@ fn cmd_create(
     );
     match st.next_wake_ms {
         Some(ms) => println!("  首次唤醒:   {}", nemesis_loop::format_wake_time(ms)),
-        None => println!("  首次唤醒:   未排程（等 agent loop_wakeup 自配速）"),
+        None => println!("  首次唤醒:   未排程（等 agent loops(action=wakeup) 自配速）"),
     }
     println!();
     println!("gateway 在跑时驱动器按排程注入唤醒；急停期间冻结，release 后补投。");
@@ -255,8 +256,8 @@ fn cmd_list(dir: &Path) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<5} {:<8} {:<28} {:<24} 目标",
-        "ID", "状态", "下次唤醒", "绑定会话"
+        "{:<5} {:<8} {:<7} {:<28} {:<24} 目标",
+        "ID", "状态", "创建者", "下次唤醒", "绑定会话"
     );
     for st in &all {
         let wake = st
@@ -264,9 +265,10 @@ fn cmd_list(dir: &Path) -> Result<()> {
             .map(nemesis_loop::format_wake_time)
             .unwrap_or_else(|| "-".to_string());
         println!(
-            "{:<5} {:<8} {:<28} {:<24} {}",
+            "{:<5} {:<8} {:<7} {:<28} {:<24} {}",
             st.id,
             st.status.as_str(),
+            st.created_by.as_str(),
             wake,
             st.session_key,
             truncate(&st.goal, 40)
@@ -285,6 +287,10 @@ fn cmd_show(dir: &Path, id: &str) -> Result<()> {
     println!("─────────────────────────────────────");
     println!("  目标:       {}", st.goal);
     println!("  状态:       {}", st.status.as_str());
+    println!(
+        "  创建者:     {}（agent 建的才能被 agent 删）",
+        st.created_by.as_str()
+    );
     println!("  会话:       {}", st.session_key);
     if !st.plan.is_empty() {
         println!("  计划:       {}", st.plan);
@@ -359,7 +365,7 @@ fn cmd_pause_resume(dir: &Path, id: &str, pause: bool) -> Result<()> {
             st.status = nemesis_loop::LoopStatus::Active;
             st.push_progress(ts, "[resumed] 人经 CLI 恢复".to_string());
             if st.next_wake_ms.is_none() && st.cron.is_none() {
-                println!("  注意：当前未排程——agent 下一次 loop_wakeup 或编辑状态文件后才会被唤醒");
+                println!("  注意：当前未排程——agent 下一次 loops(action=wakeup) 或编辑状态文件后才会被唤醒");
             }
         }
         st.updated_at_ms = ts;

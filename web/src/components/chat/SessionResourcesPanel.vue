@@ -941,7 +941,7 @@ function subagentElapsed(row: Record<string, unknown>): string {
         :key="d"
         class="srp-sub srp-sub-link srp-extra-dir"
         data-test="srp-extra-dir"
-        :title="`${d}（附加放行目录，点击在文件管理器中打开；重启网关后围栏生效）`"
+        :title="`${d}（附加放行目录，点击在文件管理器中打开；重启网关后围栏与模型目录清单生效）`"
         @click="openPathInExplorer(d)"
       >└ 附加：{{ truncPath(d, 28) }}</div>
       <!-- 会话自身目录（2026-12-01）：v3 typed 实体树 home（identity

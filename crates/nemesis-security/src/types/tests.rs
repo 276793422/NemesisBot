@@ -130,28 +130,27 @@ fn test_tool_to_operation_inventory_complete() {
         tool_to_operation("board_asset"),
         Some(OperationType::NetworkRequest)
     );
-    // goal/loop 排程/插件提案：工作区/配置写 → FileWrite。
+    // goal/loops/events 排程/插件提案：工作区/配置写 → FileWrite（loops 单
+    // 工具六 action 2026-12-09 收编、events 工具族批 B 同批补齐，混合
+    // action 取保守写面档）。
     assert_eq!(tool_to_operation("goal"), Some(OperationType::FileWrite));
-    assert_eq!(
-        tool_to_operation("loop_wakeup"),
-        Some(OperationType::FileWrite)
-    );
-    assert_eq!(
-        tool_to_operation("loop_finish"),
-        Some(OperationType::FileWrite)
-    );
+    assert_eq!(tool_to_operation("loops"), Some(OperationType::FileWrite));
+    assert_eq!(tool_to_operation("events"), Some(OperationType::FileWrite));
     assert_eq!(
         tool_to_operation("plugin_propose"),
         Some(OperationType::FileWrite)
     );
-    // mcp_call HTTP 臂（stdio 臂经 operation_override 投影 process_exec）。
+    // 旧三工具名退役后不得残留映射（未知名落 fail-closed CRITICAL——改名
+    // 漏改点兜底）。
+    assert_eq!(tool_to_operation("loop_wakeup"), None);
+    assert_eq!(tool_to_operation("loop_status"), None);
+    assert_eq!(tool_to_operation("loop_finish"), None);
     assert_eq!(
         tool_to_operation("mcp_call"),
         Some(OperationType::NetworkRequest)
     );
     // 纯读/静态查询/纯声明面 → Internal。
     for name in [
-        "loop_status",
         "plugin_search",
         "present_files",
         "present_plan",

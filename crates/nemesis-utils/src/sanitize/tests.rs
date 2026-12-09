@@ -1,6 +1,6 @@
 use super::{
-    escape_closing_tag, escape_like, redact_url_secrets, sanitize_csv, sanitize_path_segment,
-    sanitize_tsv, sanitize_url_for_log,
+    escape_closing_tag, escape_like, md_table_cell, redact_url_secrets, sanitize_csv,
+    sanitize_path_segment, sanitize_tsv, sanitize_url_for_log,
 };
 
 #[test]
@@ -720,4 +720,17 @@ fn sanitize_url_log_masks_userinfo_when_path_or_fragment_has_at() {
         sanitize_url_for_log("https://example.com#email@domain.com"),
         "https://example.com#email@domain.com"
     );
+}
+
+#[test]
+fn md_table_cell_escapes_pipe_and_line_breaks() {
+    // BUG-20261209-036：`|` 转义 + `\n`/`\r` 折叠为空格——自由文本进
+    // markdown 表格单元格前的统一消毒面。
+    assert_eq!(md_table_cell("a|b"), r"a\|b");
+    assert_eq!(md_table_cell("a\nb"), "a b");
+    // CommonMark 把裸 `\r` 也视为行结尾——只处理 `\n` 会留下裸 `\r` 继续破表。
+    assert_eq!(md_table_cell("a\rb"), "a b");
+    assert_eq!(md_table_cell("a\r\nb"), "a  b");
+    assert_eq!(md_table_cell("normal"), "normal");
+    assert_eq!(md_table_cell(""), "");
 }

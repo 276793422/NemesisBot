@@ -708,7 +708,9 @@ pub async fn run(
                     transcript.push_str(r);
                     transcript.push_str("\n\n---\n\n");
                 }
-                outcome.phases_completed = 3;
+                // BUG-20261209-034: 阶段 4 是中止点本身——与阶段 1/2/3
+                // Unparseable 分支同形记 N（旧值 3 无一致语义）。
+                outcome.phases_completed = 4;
                 outcome
                     .dropped
                     .push("阶段 4（定稿）两次输出均非合法 JSON，全部条目放弃".into());

@@ -302,6 +302,16 @@ pub fn escape_like(needle: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// Markdown 表格单元格消毒（BUG-20261209-036）：`|` 破坏列对齐；`\n`/`\r`
+/// 把一行拆成多行破表（CommonMark 将 `\r`、`\r\n` 与 `\n` 同视为行结尾，
+/// 只处理 `\n` 会留下裸 `\r` 继续破表）。自由文本（标题/评论等 LLM/用户
+/// 来源）插进 `| … |` 行前必须过这里。统一定义：nemesis-board dossier
+/// README 任务树表与 wrapup 收口报告表共用（此前两处各自实现、dossier 版
+/// 漏换行处理 = 同族严谨度漂移；escape_like 同款提升先例）。
+pub fn md_table_cell(s: &str) -> String {
+    s.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
 /// 闭合标签逃逸（ASCII 大小写折叠）：content 中出现 `</{tag}>`（**大小写
 /// 不敏感**；标签名与 `>` 之间允许 ASCII 空白 run，如 `</{tag} >`）→ 在
 /// `<` 后插 `\` 变成 `<\/{tag}>`，防外部/仓库可控内容伪造闭合标签提前逃出

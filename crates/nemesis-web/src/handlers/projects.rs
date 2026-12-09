@@ -385,7 +385,7 @@ impl ModuleHandler for ProjectsHandler {
                 let info = bridge.add_dir(&project_id, &dir)?;
                 Ok(Some(serde_json::json!({
                     "project": info,
-                    "note": "已写入注册表；在跑的项目 loop 围栏不热生效——重启网关或重建项目后生效",
+                    "note": "已写入注册表；在跑的项目 loop 围栏与模型可见目录清单不热生效——重启网关或重建项目后生效",
                 })))
             }
             "remove_dir" => {
@@ -393,10 +393,10 @@ impl ModuleHandler for ProjectsHandler {
                 let project_id = crate::handlers::get_str(&data, "project_id")?;
                 let dir = crate::handlers::get_str(&data, "dir")?;
                 let info = bridge.remove_dir(&project_id, &dir)?;
-                // 文案与 remove 项目同语义：摘列表不动磁盘。
+                // 文案与 remove 项目同语义：摘列表不动磁盘；生效时机明示。
                 Ok(Some(serde_json::json!({
                     "project": info,
-                    "note": "仅解除放行（摘列表），未删除目录内任何文件；围栏生效时机同 add_dir",
+                    "note": "仅解除放行（摘列表），未删除目录内任何文件；在跑的项目围栏与模型可见目录清单不热生效——重启网关或重建项目后生效",
                 })))
             }
             "open_dir" => {

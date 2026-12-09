@@ -1758,7 +1758,13 @@ pub(crate) async fn init_post_agent(
                         >,
                     >
             }) as nemesis_events::ProcReaderFn
-        });
+        })
+        // 事件载荷记录账本（2026-12-09 事件落盘批）：flush 逐条落
+        // `<ws>/logs/events/{rule_id}/`，gate_result 标注闸裁决 + 「完整载荷」
+        // 行指路（logs 树宿主写既有语义；TTL 清扫进 logs_sweeper Events 族）。
+        .with_records_dir(
+            nemesis_path::logs_dir_in_workspace(&shared_resources.workspace_dir()).join("events"),
+        );
         // 泵观测快照句柄注入 web 面（P2：events.status 读泵统计/规则/在攒）。
         web_server.set_events_snapshot(events_mgr.snapshot_handle());
         // webhook 事件源提交句柄注入 web 面静态槽（HTTP POST
@@ -1779,7 +1785,7 @@ pub(crate) async fn init_post_agent(
     // "system"；在场判定 session_occupied——jsonl ∥ meta 双形态，新建未
     // 发言的会话也算在场，区别于 events 的 chat_log_exists 语义）。estop
     // 冻结期 sweep 恒零动作（唤醒留到期，release 后下一轮补投——不过期
-    // 不丢失）；loop_wakeup 工具侧同步拒绝（双保险）。
+    // 不丢失）；loops 工具 wakeup 面同步拒绝（双保险）。
     // token 维：budget.max_tokens 显式配置的 loop 才查 usage 台账
     // （aggregate_session_usage 现值 − tokens_base 基线 = loop 期间消耗；
     // 基线在 loop create 时由创建方写入）。save 失败只 warn（下轮重试，

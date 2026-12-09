@@ -186,6 +186,12 @@ mod eval_worker;
 /// broadcast 事件收尾排干（Lagged 穿透）—— NDJSON 与 ACP update
 /// 泵共用的统一定义。
 mod event_drain;
+/// 事件驱动唤醒规则——`events` 单工具四 action：add/delete/list/history
+/// （2026-12-09 会话自管工具族批 B；结构自会话——schema 无 session_key
+/// 入参，宿主覆写；kind 白名单 fs/webhook/proc；delete 创建者二分只删
+/// 自建；estop 冻结增删；history 回查批 C 记录账本）。
+#[cfg(feature = "events")]
+mod events_tool;
 mod exec_worker;
 /// 统一执行世界：executor 通道装配统一定义 + workflow 引擎的
 /// ExecutionWorld 桥（world 部分 `sandbox` feature 门控）。
@@ -255,10 +261,11 @@ mod local_dispatch;
 /// / boundary / request_logs / terminal / event_ledger 按 `config.logs.ttl`
 /// 逐族保留天数清扫（0=族关），启动扫一次 + 每 6h 一拍，每族每拍限量。
 mod logs_sweeper;
-/// 自配速 durable loop（项5）：loop_wakeup/loop_status/loop_finish 三工具
-/// （绑定活跃 loop 的会话专属；按 session_key 反查绑定，未绑定诚实报）。
+/// 自配速 durable loop（项5）：`loops` 单工具六 action——create/wakeup/
+/// status/pause/finish/delete（绑定活跃 loop 的会话专属；按 session_key
+/// 反查绑定，未绑定诚实报；delete 创建者二分——只删自建）。
 #[cfg(feature = "loop")]
-mod loop_state_tool;
+mod loops_tool;
 /// stdio MCP server——NemesisBot 能力经 MCP 协议
 /// 暴露给 Claude Code / Cursor 等客户端；式装配与 gateway 同源
 /// （安全 8 层全量生效，MCP 出口不是安全旁路）。

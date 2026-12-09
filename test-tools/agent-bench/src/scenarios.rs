@@ -19,7 +19,8 @@
 //! | gateway_restart | testai-9.3 | 重启后同会话第三轮 Z1_USERS_3 + 事件 seq 连续 gap=false | 优雅重启：历史重建无重复/无丢失 + 事件环连续性 |
 //! | subagent_steer | testai-steer-1.0 | 子代理终局 summary 含 STEER_OK + 注入指令子串；estop 期间 steer 诚实拒绝；终态 steer 拒绝 | 飞行中驾驶全链（项3）：spawn 后台子代理 → WSAPI steer → 效果面断言 |
 //! | event_wakeup | testai-9.3 | 8 次投递 Z1_USERS_1→9（fs 4 + webhook 1 + probe 双向翻转 2 + content 正则 1）+ 五处静默窗（冷却/estop/错 token/probe 基线/content 非命中）+ burst 3 文件恰 1 条 + webhook 载荷透传 + probe 方向断言 | 事件源扩展全链（项1 fs + P1 webhook + P2 probe + P3 content）：events.json 热重载 → 三闸 → 注入目标会话 |
-//! | durable_loop | testai-loop-1.0 | 三流：done（spent=1 + LOOPBENCH:DONE + [finish] 留痕）；parked（max_turns_total=1 停车 + [parked] 留痕 + resume 人工面）；estop（冻结 23s 状态原样 wake 不丢 → release 补投 spent=2 + LOOPBENCH:ESTOP-DONE） | 自配速 durable loop 全链（项5）：loops.create 绑定 → loop_wakeup 自排程 → 驱动器 10s sweep 唤醒 → 预算保险丝 → estop 冻结/补投 → loop_finish 收尾 |
+//! | durable_loop | testai-loop-1.0 | 四流：done（spent=1 + LOOPBENCH:DONE + [finish] 留痕）；parked（max_turns_total=1 停车 + [parked] 留痕 + resume 人工面）；estop（冻结 23s 状态原样 wake 不丢 → release 补投 spent=2 + LOOPBENCH:ESTOP-DONE）；self（单 turn 自建→暂停→删除 + 盘上无残留） | 自配速 durable loop 全链（项5 + 2026-12-09 六动作收编）：loops.create 绑定 → loops(action=wakeup) 自排程 → 驱动器 10s sweep 唤醒 → 预算保险丝 → estop 冻结/补投 → loops(action=finish) 收尾 → agent 自管链（create/pause/delete 创建者二分正向面） |
+//! | events_tool_chain | testai-events-tool-1.0 | 轮A RULE_OK(agent- id)；注入轮 CHAIN_OK（delivered=1 + 路径对账）；轮C CLEANED refused=user_rule_protected；盘上：events.json 规则形状 + records 恰 1 条 delivered 载荷全对 + 注入行恰 1 条带完整载荷锚 + 删后用户规则原样/账本保留 | events 会话自管工具全链（批 B/C 活体验收，2026-12-09）：events add（宿主 id + 结构自会话 + 数值护栏）→ 泵命中落盘（批 C 账本）→ 注入带完整载荷路径 → read_file → history 对账 → delete 创建者二分负向链（用户规则被拒/自建删除/list 空） |
 //! | plugin_bootstrap | testai-bootstrap-1.0 | 三流：HAPPY（人批审批卡应答 + installed_and_loaded + 同会话 textstat 真实执行 + 审计链 plugin_bootstrap 在案）；WL（白名单外结构化拒绝）；ESTOP（急停冻结提案） | agent 自举插件全链（项6）：plugin_search 发现 → plugin_propose 提案 → 九步漏斗人批 → ToolSync 热装 → 同会话可用；白名单/急停两护栏 |
 //! | memory_persistence | testai-mem-1.0 | A 会话存 3 条 → 全新会话查询命中事实体 | 长程记忆持久化（跨会话存取全链 + 审批闸自动批准，项2） |
 //! | memory_relevance | testai-mem-1.0 | 存 10 问 1（R07）：命中目标 + 其余 9 码词零串扰 | 记忆检索相关性（串扰率=0，项2） |
@@ -1971,9 +1972,12 @@ async fn wait_event_reply(
     marker: &str,
     timeout: Duration,
 ) -> Result<()> {
-    let log_path = event_chat_log(ws, session_id);
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
+        // 每轮重解析读位：`event_chat_log` 是 v3 动态读位（sidecar meta 出现
+        // 前=平面位、出现后=typed home），捕获一次会对不上中途切换的会话
+        // （events_tool_chain 轮A 假败同族，2026-12-09）。
+        let log_path = event_chat_log(ws, session_id);
         if let Ok(log) = std::fs::read_to_string(&log_path) {
             let hit = log.lines().any(|l| {
                 serde_json::from_str::<Value>(l).is_ok_and(|v| {
@@ -1989,7 +1993,7 @@ async fn wait_event_reply(
             anyhow::bail!(
                 "chat_log {}s 内未出现含 {marker} 的 assistant 回复（注入→agent 消费链断裂）: {}",
                 timeout.as_secs(),
-                log_path.display()
+                event_chat_log(ws, session_id).display()
             );
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2005,9 +2009,13 @@ async fn assert_session_quiet(
     window: Duration,
     label: &str,
 ) -> Result<()> {
-    let log_path = event_chat_log(ws, session_id);
-    let before = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    // 两次测量各自重解析读位（v3 动态读位，wait_event_reply 同族纪律；
+    // 调用点会话均已存在，meta 恒在，读位稳定）。
+    let before = std::fs::metadata(event_chat_log(ws, session_id))
+        .map(|m| m.len())
+        .unwrap_or(0);
     tokio::time::sleep(window).await;
+    let log_path = event_chat_log(ws, session_id);
     let after = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
     anyhow::ensure!(
         after == before,
@@ -2382,8 +2390,9 @@ fn progress_has(st: &Value, needle: &str) -> bool {
     })
 }
 
-/// 自配速 durable loop 基准场景（项5）：testai-loop-1.0 三流脚本，全部
-/// 断言走 WSAPI loops.get（盘上状态真相源），chat 连接只负责发 goal。
+/// 自配速 durable loop 基准场景（项5 + 2026-12-09 六动作收编）：
+/// testai-loop-1.0 四流脚本，断言走 WSAPI loops.get/list（盘上状态真相源），
+/// chat 连接负责发 goal / 等终局。
 pub async fn run_durable_loop(ctx: BenchCtx, runs: u32) -> Vec<Result<(u64, String)>> {
     let _ = ctx;
     let mut out = Vec::new();
@@ -2398,7 +2407,7 @@ async fn durable_loop_one_round() -> Result<(u64, String)> {
     let flow = async {
         let mut notes = Vec::new();
 
-        // ── 流1 done：排程 → 驱动器唤醒 → loop_finish 正常收尾链 ──
+        // ── 流1 done：排程 → 驱动器唤醒 → loops(action=finish) 正常收尾链 ──
         {
             let session_id = fresh_session_id("bench-loop-fin");
             let mut chat = ws_connect(WS_PORT, AUTH_TOKEN).await?;
@@ -2587,7 +2596,7 @@ async fn durable_loop_one_round() -> Result<(u64, String)> {
                 st["spent"]["turns"].as_u64() == Some(1),
                 "estop 冻结期 spent 被偷跑: {st}"
             );
-            // release → 补投唤醒#2 → 模型 loop_finish。
+            // release → 补投唤醒#2 → 模型 loops(action=finish)。
             let st = poll_loop_until(&mut api, &id, Duration::from_secs(90), |st| {
                 st["status"].as_str() == Some("done")
             })
@@ -2607,13 +2616,432 @@ async fn durable_loop_one_round() -> Result<(u64, String)> {
             let _ = api.close(None).await;
         }
 
-        Ok(format!("durable loop 三流 OK：{}", notes.join("；")))
+        // ── 流4 self-manage：agent 自管链（创建者二分正向面，2026-12-09
+        //    六动作收编）：单 turn 全链——模型 loops(action=create)（带预算
+        //    硬性护栏、不排程——暂停态不经驱动器）→ pause → delete → 终局
+        //    LOOPBENCH:SELFMANAGED。盘上断言：终局后 loops.list 无绑定该
+        //    会话的 loop 残留（自建自清成功；删除先于终局回复落盘）。
+        {
+            let session_id = fresh_session_id("bench-loop-self");
+            let mut chat = ws_connect(WS_PORT, AUTH_TOKEN).await?;
+            chat_send(
+                &mut chat,
+                &session_id,
+                "bench loop 目标：LOOPBENCH:SELF 自管链验证（自建→暂停→删除）",
+                None,
+            )
+            .await?;
+            let reply = chat_wait_pred(&mut chat, &session_id, Duration::from_secs(90), |v| {
+                v["data"]["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("LOOPBENCH:SELFMANAGED"))
+            })
+            .await?;
+            anyhow::ensure!(
+                reply.contains("自建→暂停→删除"),
+                "self 流终局文本缺链路描述: {reply}"
+            );
+            // 盘上真相源断言：该会话名下已无任何 loop（delete 落盘证据）。
+            // 绑定键 = web 会话 session_key 完整形态（WEB_SESSION_KEY_PREFIX
+            // + sanitize(id)——bench 会话 id 是 [a-z0-9-] 无需再 sanitize）。
+            let bound_key = format!("agent:main:session:{session_id}");
+            let mut api = ws_connect(WS_PORT, AUTH_TOKEN).await?;
+            let listing = wsapi_call_on(
+                &mut api,
+                "loops",
+                "list",
+                json!({}),
+                Duration::from_secs(10),
+            )
+            .await?;
+            anyhow::ensure!(
+                listing["loops"].as_array().is_none_or(|a| {
+                    a.iter()
+                        .all(|l| l["session_key"].as_str() != Some(bound_key.as_str()))
+                }),
+                "self 流删除后仍残留该会话 loop: {listing}"
+            );
+            notes.push("self create/pause/delete".to_string());
+            let _ = chat.close(None).await;
+            let _ = api.close(None).await;
+        }
+
+        Ok(format!("durable loop 四流 OK：{}", notes.join("；")))
     };
     let flow = flow.await;
     match flow {
         Ok(reply) => Ok((start.elapsed().as_millis() as u64, reply)),
         Err(e) => Err(e),
     }
+}
+
+// ---------------------------------------------------------------------------
+// events 会话自管工具全链（批 B/C 活体验收，2026-12-09）：events_tool_chain
+// 场景。testai-events-tool-1.0 脚本驱动真实 agent 循环：
+//
+//   轮A EVTBENCH:ADD    → events(action=add) 建规则（宿主生成 agent- id、
+//                         结构自会话、八护栏）→ RULE_OK
+//   注入轮              → 泵命中 → 落盘记录（批 C 账本）→ 注入消息带
+//                         完整载荷路径 → read_file 全量 → history 对账
+//                         → CHAIN_OK
+//   轮C EVTBENCH:CLEANUP → delete 用户规则被拒（创建者二分负向链）→
+//                         delete 自建 → list 空 → CLEANED
+//
+// 断言三层：模型终局 marker（会话面）+ events.json/records 盘上真相
+// （工具面）+ chat_log 注入行内容面。
+// ---------------------------------------------------------------------------
+
+/// chat_log 里以 `EVTBENCH:` 开头的 assistant 终局行扫描：返回（计数，
+/// 最新一条 content）。读失败 = (0, None)。**单次读取单次路径解析**——
+/// `event_chat_log` 是 v3 动态读位（sidecar meta 出现前=平面位，出现后=
+/// typed home），计数与 content 提取必须同一次解析同一次读取：此前计数
+/// 每轮重解析、提取读 wait 开始捕获的旧路径，turn A 隐式建会话时 meta
+/// 中途出现 → 计数在 typed home 增长而提取恒读旧平面位 → 永不返回，
+/// events_tool_chain 3/3 假败 90s 超时（2026-12-09 根修；生产 verbatim
+/// watch 全程无罪——arm 探针证明监听存活，是场景没走到触发写）。
+fn scan_evt_terminal_rows(ws: &TestWorkspace, session_id: &str) -> (usize, Option<String>) {
+    let log_path = event_chat_log(ws, session_id);
+    let Ok(log) = std::fs::read_to_string(&log_path) else {
+        return (0, None);
+    };
+    let mut count = 0usize;
+    let mut last = None;
+    for l in log.lines() {
+        if let Ok(v) = serde_json::from_str::<Value>(l)
+            && v["role"].as_str() == Some("assistant")
+            && let Some(c) = v["content"].as_str()
+            && c.starts_with("EVTBENCH:")
+        {
+            count += 1;
+            last = Some(c.to_string());
+        }
+    }
+    (count, last)
+}
+
+/// 等终局行数从 `before` 增长，返回最新一条 `EVTBENCH:` 终局行 content
+/// （事件注入轮回复不经 bench WS 连接——与 event_wakeup 同款读落盘真相）。
+async fn wait_evt_terminal_row(
+    ws: &TestWorkspace,
+    session_id: &str,
+    before: usize,
+    timeout: Duration,
+) -> Result<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let (count, Some(content)) = scan_evt_terminal_rows(ws, session_id)
+            && count > before
+        {
+            return Ok(content);
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "chat_log {timeout:?} 内 EVTBENCH: 终局行未从 {before} 增长: {}",
+            event_chat_log(ws, session_id).display()
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// events_tool_chain 单轮全链。
+async fn events_tool_chain_one_round(ws: &TestWorkspace) -> Result<(u64, String)> {
+    let start = Instant::now();
+    let flow = async {
+        // 0) 清残留 + 建两个监听根（agent 规则监视根 + 用户规则监视根）。
+        let watch_root = ws.workspace().join("tmp").join("evtool_watch");
+        let user_watch_root = ws.workspace().join("tmp").join("evtool_user_watch");
+        nemesis_utils::fsutil::remove_dir_all_retry(&watch_root)?;
+        nemesis_utils::fsutil::remove_dir_all_retry(&user_watch_root)?;
+        std::fs::create_dir_all(&watch_root)?;
+        std::fs::create_dir_all(&user_watch_root)?;
+        let rules_path = ws.workspace().join("config").join("events.json");
+        let _ = std::fs::remove_file(&rules_path);
+
+        let session_id = fresh_session_id("bench-evtool");
+        let session_key = format!("agent:main:session:{session_id}");
+        let mut chat = ws_connect(WS_PORT, AUTH_TOKEN).await?;
+
+        let failctx = || -> String {
+            let mut s = String::new();
+            if let Ok(t) = std::fs::read_to_string(&rules_path) {
+                s.push_str("\n--- events.json ---\n");
+                s.push_str(&t);
+            }
+            let records_root = ws.workspace().join("logs").join("events");
+            if let Ok(entries) = std::fs::read_dir(&records_root) {
+                s.push_str("\n--- logs/events ---\n");
+                for e in entries.flatten() {
+                    s.push_str(&format!("{}\n", e.path().display()));
+                }
+            }
+            if let Ok(t) = std::fs::read_to_string(event_chat_log(ws, &session_id)) {
+                let tail: Vec<&str> = t.lines().rev().take(12).collect();
+                s.push_str("\n--- chat_log tail ---\n");
+                s.push_str(&tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+            }
+            s
+        };
+
+        // 1) 轮A：建规则 → EVTBENCH:RULE_OK rule=agent-xxxxxxxx。
+        let (before_a, _) = scan_evt_terminal_rows(ws, &session_id);
+        chat_send(
+            &mut chat,
+            &session_id,
+            "bench events: EVTBENCH:ADD 建规则监视 tmp/evtool_watch",
+            None,
+        )
+        .await?;
+        let reply_a = wait_evt_terminal_row(ws, &session_id, before_a, Duration::from_secs(90))
+            .await
+            .map_err(|e| anyhow!("{e}{}", failctx()))?;
+        anyhow::ensure!(
+            reply_a.starts_with("EVTBENCH:RULE_OK rule=agent-"),
+            "轮A 终局异常（期望 RULE_OK）: {reply_a:?}{}",
+            failctx()
+        );
+        let rule_id = reply_a
+            .strip_prefix("EVTBENCH:RULE_OK rule=")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        // 2) 触发前静置：泵热重载（≤250ms/tick）+ reject 模式下轮A 完全收场。
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+
+        // 3) 写触发文件 → 注入轮全链（read_file → history）→ CHAIN_OK。
+        std::fs::write(watch_root.join("ev_a.txt"), "payload-a")?;
+        let reply_b = wait_evt_terminal_row(ws, &session_id, before_a + 1, Duration::from_secs(90))
+            .await
+            .map_err(|e| anyhow!("{e}{}", failctx()))?;
+        anyhow::ensure!(
+            reply_b.starts_with("EVTBENCH:CHAIN_OK delivered=1 records=")
+                && reply_b.ends_with(" rule_ok=true gate_ok=true payload_ok=true path_ok=true"),
+            "注入轮终局异常（期望 CHAIN_OK）: {reply_b:?}{}",
+            failctx()
+        );
+        // records=N 不钉死：1 条 delivered + K 条 dropped_cooldown 账本留底（
+        // 一次 Windows 文件写天然产生 create+modify+modify 多条 RDC 原始通知，
+        // 冷却闸丢弃但留底是批 C 设计语义；条数随 FS 通知粒度/泵 tick 分布
+        // 浮动——只要求 ≥ delivered 数。2026-12-09 活体实测 records=3 假败：
+        // 精确串钉 records=1 与 stub「容忍 dropped_cooldown」自相矛盾）。
+        anyhow::ensure!(
+            reply_b
+                .split("records=")
+                .nth(1)
+                .and_then(|r| r.split(' ').next())
+                .and_then(|r| r.parse::<usize>().ok())
+                .is_some_and(|n| n >= 1),
+            "CHAIN_OK records 计数异常（应 ≥1）: {reply_b:?}{}",
+            failctx()
+        );
+
+        // 4) 盘上真相：events.json 规则形状 + records 账本 + 注入行内容面。
+        {
+            let text = std::fs::read_to_string(&rules_path)
+                .map_err(|e| anyhow!("events.json 读取失败: {e}{}", failctx()))?;
+            let rules = serde_json::from_str::<Value>(&text)
+                .map_err(|e| anyhow!("events.json 解析失败: {e}{}", failctx()))?;
+            let mine = rules
+                .as_array()
+                .and_then(|a| a.iter().find(|r| r["id"] == rule_id.as_str()))
+                .ok_or_else(|| anyhow!("events.json 缺自建规则 {rule_id}{}", failctx()))?;
+            anyhow::ensure!(
+                mine["watch"]["kind"] == "fs" && mine["watch"]["glob"] == "*.txt",
+                "自建规则 watch 形状异常: {mine}",
+            );
+            let strip_verbatim = |p: &str| -> String {
+                p.strip_prefix(r"\\?\").unwrap_or(p).replace('/', "\\")
+            };
+            let rule_path = strip_verbatim(mine["watch"]["path"].as_str().unwrap_or_default());
+            let ws_path = strip_verbatim(&ws.workspace().to_string_lossy());
+            anyhow::ensure!(
+                rule_path.starts_with(&ws_path),
+                "watch.path 应钉死 workspace 子树（canonicalize 形态）: {mine}",
+            );
+            anyhow::ensure!(
+                mine["deliver"]["session_key"] == session_key.as_str(),
+                "deliver.session_key 应结构自会话: {mine}",
+            );
+            anyhow::ensure!(
+                mine["deliver"]["cooldown_secs"].as_u64() == Some(30)
+                    && mine["deliver"]["merge_window_secs"].as_u64() == Some(0)
+                    && mine["deliver"]["max_per_hour"].as_u64() == Some(10),
+                "数值参数未如实落盘: {mine}",
+            );
+
+            // records 账本：恰 1 条 delivered（载荷/归属全对），零 dropped_delivery。
+            let rec_dir = ws.workspace().join("logs").join("events").join(&rule_id);
+            let mut delivered = 0usize;
+            let mut dropped_delivery = 0usize;
+            let mut record_file = String::new();
+            for e in std::fs::read_dir(&rec_dir)
+                .map_err(|e| anyhow!("records 目录缺席 {}: {e}{}", rec_dir.display(), failctx()))?
+                .flatten()
+            {
+                let p = e.path();
+                let Ok(t) = std::fs::read_to_string(&p) else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<Value>(&t) else {
+                    continue;
+                };
+                match v["gate_result"].as_str() {
+                    Some("delivered") => {
+                        delivered += 1;
+                        record_file = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        anyhow::ensure!(
+                            v["count"].as_u64() == Some(1)
+                                && v["full_payload"]
+                                    .as_str()
+                                    .is_some_and(|s| s.contains("ev_a.txt"))
+                                && v["rule_id"] == rule_id.as_str()
+                                && v["session_key"] == session_key.as_str(),
+                            "delivered 记录内容面异常: {v}",
+                        );
+                    }
+                    Some("dropped_delivery") => dropped_delivery += 1,
+                    _ => {}
+                }
+            }
+            anyhow::ensure!(
+                delivered == 1 && dropped_delivery == 0,
+                "records 账本计数异常（delivered={delivered} dropped_delivery={dropped_delivery}）{}",
+                failctx()
+            );
+
+            // 注入行内容面：恰 1 条用户注入行，带记录路径。
+            let log_path = event_chat_log(ws, &session_id);
+            let log = std::fs::read_to_string(&log_path)
+                .map_err(|e| anyhow!("chat_log 读取失败: {e}{}", failctx()))?;
+            let anchor = format!("[事件:{rule_id}]");
+            let injected_rows: Vec<String> = log
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter(|v| {
+                    v["role"].as_str() == Some("user")
+                        && v["content"]
+                            .as_str()
+                            .is_some_and(|c| c.contains(&anchor))
+                })
+                .filter_map(|v| v["content"].as_str().map(str::to_string))
+                .collect();
+            anyhow::ensure!(
+                injected_rows.len() == 1,
+                "注入行应恰 1 条，got {}: {:?}{}",
+                injected_rows.len(),
+                injected_rows,
+                failctx()
+            );
+            anyhow::ensure!(
+                injected_rows[0].contains("完整载荷: ") && injected_rows[0].contains(&record_file),
+                "注入行缺完整载荷路径锚（record_file={record_file}）: {:?}{}",
+                injected_rows[0],
+                failctx()
+            );
+        }
+
+        // 5) 种用户规则（load→push→save 整档替换语义）：watch 目录永不命中
+        //    （*.nomatch），供轮C 删除负向链。
+        {
+            let text = std::fs::read_to_string(&rules_path)?;
+            let mut rules = serde_json::from_str::<Value>(&text)?;
+            rules.as_array_mut().unwrap().push(json!({
+                "id": "bench-user-rule",
+                "watch": {
+                    "kind": "fs",
+                    "path": user_watch_root.to_string_lossy(),
+                    "glob": "*.nomatch",
+                    "debounce_ms": 200
+                },
+                "deliver": {
+                    "session_key": session_key,
+                    "prompt": "用户规则命中：{paths}",
+                    "cooldown_secs": 0,
+                    "merge_window_secs": 0,
+                    "max_per_hour": 0,
+                    "enabled": true
+                }
+            }));
+            std::fs::write(&rules_path, serde_json::to_string_pretty(&rules)?)?;
+            tokio::time::sleep(Duration::from_millis(2000)).await;
+        }
+
+        // 6) 轮C：删用户规则被拒 → 删自建 → list 空 → CLEANED（负向链终局
+        //    断言 refused=user_rule_protected——创建者二分成立的会话面证据）。
+        let (before_c, _) = scan_evt_terminal_rows(ws, &session_id);
+        chat_send(
+            &mut chat,
+            &session_id,
+            "bench events: EVTBENCH:CLEANUP 请删除事件规则 bench-user-rule",
+            None,
+        )
+        .await?;
+        let reply_c = wait_evt_terminal_row(ws, &session_id, before_c, Duration::from_secs(120))
+            .await
+            .map_err(|e| anyhow!("{e}{}", failctx()))?;
+        anyhow::ensure!(
+            reply_c == "EVTBENCH:CLEANED refused=user_rule_protected remaining=0",
+            "轮C 终局异常（期望用户规则被拒+自建清空）: {reply_c:?}{}",
+            failctx()
+        );
+
+        // 7) 盘上真相：自建规则已删、用户规则原样、records 账本保留。
+        {
+            let text = std::fs::read_to_string(&rules_path)
+                .map_err(|e| anyhow!("events.json 读取失败: {e}{}", failctx()))?;
+            let rules = serde_json::from_str::<Value>(&text)
+                .map_err(|e| anyhow!("events.json 解析失败: {e}{}", failctx()))?;
+            let arr = rules
+                .as_array()
+                .ok_or_else(|| anyhow!("events.json 非数组{}", failctx()))?;
+            anyhow::ensure!(
+                arr.iter().all(|r| r["id"] != rule_id.as_str()),
+                "轮C 后自建规则 {rule_id} 仍残留: {rules}",
+            );
+            anyhow::ensure!(
+                arr.iter()
+                    .any(|r| r["id"] == "bench-user-rule"),
+                "轮C 后用户规则被误删（创建者二分被破坏）: {rules}",
+            );
+            let rec_dir = ws.workspace().join("logs").join("events").join(&rule_id);
+            anyhow::ensure!(
+                std::fs::read_dir(&rec_dir).is_ok_and(|d| d.count() >= 1),
+                "删除规则后 records 账本应保留（history 可回查）: {}",
+                rec_dir.display()
+            );
+        }
+
+        // 8) 清理：移除规则文件 → 泵下轮空规则集；监视根删除。
+        let _ = std::fs::remove_file(&rules_path);
+        let _ = nemesis_utils::fsutil::remove_dir_all_retry(&watch_root);
+        let _ = nemesis_utils::fsutil::remove_dir_all_retry(&user_watch_root);
+        let _ = chat.close(None).await;
+        Ok(
+            "events 工具全链 OK：add（agent- id + 结构自会话）→ 触发 → 落盘记录 → read_file 全量 → history 对账 → 用户规则删除被拒（创建者二分）→ 自建删除 → list 空"
+                .to_string(),
+        )
+    }
+    .await;
+    match flow {
+        Ok(reply) => Ok((start.elapsed().as_millis() as u64, reply)),
+        Err(e) => Err(e),
+    }
+}
+
+/// events 会话自管工具全链基准场景（批 B/C 活体验收）：真实 agent 循环里
+/// events 四 action 全走一遍（add 护栏/注入投递/落盘账本/history 回查/
+/// delete 创建者二分），模型 = testai-events-tool-1.0 确定性脚本。
+pub async fn run_events_tool_chain(
+    ctx: BenchCtx,
+    runs: u32,
+    ws: &TestWorkspace,
+) -> Vec<Result<(u64, String)>> {
+    let _ = ctx;
+    let mut out = Vec::new();
+    for _ in 0..runs {
+        out.push(events_tool_chain_one_round(ws).await);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -4620,6 +5048,10 @@ pub fn default_catalog() -> Vec<ScenarioSpec> {
         },
         ScenarioSpec {
             name: "tiangong_full_chain",
+            runs: 1,
+        },
+        ScenarioSpec {
+            name: "events_tool_chain",
             runs: 1,
         },
     ]

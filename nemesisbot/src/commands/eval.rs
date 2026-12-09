@@ -135,6 +135,18 @@ pub async fn run(action: EvalAction, cli_local: bool) -> Result<()> {
         return crate::eval_hardening::run_apply(&report_dir, yes, local || cli_local);
     }
 
+    // BUG-20261210-002：compliance 裁剪态（默认关 opt-in）此臂不编译而 clap
+    // 变体仍在——此前落入 windows-only match 的 unreachable! panic（退码 101，
+    // 实机复现）。诚实 bail：状态与恢复路径一句话说清。
+    #[cfg(not(feature = "compliance"))]
+    if let EvalAction::Hardening { report_dir, .. } = action {
+        let _ = report_dir;
+        bail!(
+            "`nemesisbot eval hardening` 属合规增强包（security-compliance feature 未编译）：\
+             以 --features security-compliance 重编或 customize 勾选合规增强包后可用"
+        );
+    }
+
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (action, cli_local); // silence unused params on non-Windows

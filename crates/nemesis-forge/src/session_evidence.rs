@@ -874,6 +874,9 @@ pub fn build_evidence_pack(
     let failures: Vec<&Experience> = experiences.iter().filter(|e| !e.success).collect();
     let start = failures.len().saturating_sub(EXPERIENCE_DIGEST_MAX_ITEMS);
     if failures.len() > start {
+        // BUG-20261209-033: 摘要入包前脱敏——新记录已在 Collector 落库前清洗，
+        // 历史盘上记录仍原始，此层兜底（与第⑤节「证据块已脱敏」口径对齐）。
+        let sanitizer = crate::sanitizer::Sanitizer::new();
         let mut s = format!(
             "## 最近失败经验（{} / {} 条失败）\n",
             failures.len() - start,
@@ -883,8 +886,8 @@ pub fn build_evidence_pack(
             s.push_str(&format!(
                 "- [{}] {} → {}\n",
                 truncate_chars(&e.tool_name, 24),
-                truncate_chars(&e.input_summary, 80),
-                truncate_chars(&e.output_summary, 80)
+                truncate_chars(&sanitizer.sanitize(&e.input_summary), 80),
+                truncate_chars(&sanitizer.sanitize(&e.output_summary), 80)
             ));
         }
         sections.push(s);
@@ -916,6 +919,11 @@ pub fn build_evidence_pack(
         text.push('\n');
         text.push_str(&s);
     }
+    // BUG-20261209-033: 包级出站脱敏单一咽喉——候选/教训/任务目标的对话
+    // 原文（用户可能粘贴密钥）与历史记录在进云 LLM 前统一清洗；id 形态
+    // （cand-/ins-/les- 前缀、纳秒十进制）无 32+hex 连续段不受误红。
+    let sanitizer = crate::sanitizer::Sanitizer::new();
+    let text = sanitizer.sanitize(&text);
     EvidencePack {
         text,
         truncated,

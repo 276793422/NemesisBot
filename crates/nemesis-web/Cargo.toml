@@ -187,8 +187,8 @@ board = ["dep:nemesis-board", "dep:nemesis-workflow-core"]
 # 关 = handler 整体退出注册表面（events.status 形态=unknown command）。
 events = ["dep:nemesis-events"]
 # 自配速 durable loop 管理面（loops.* 七命令 WSAPI；由 nemesisbot 的 loop
-# feature 穿透）。关 = handler 整体退出注册表面；agent 工具面（loop_wakeup/
-# loop_status/loop_finish）在 nemesisbot 侧独立门控，两侧同 feature 名同开。
+# feature 穿透）。关 = handler 整体退出注册表面；agent 工具面（loops 单工具
+# 六 action）在 nemesisbot 侧独立门控，两侧同 feature 名同开。
 loop = ["dep:nemesis-loop"]
 # 邮件基础设施管理面（mailbox.* WSAPI；由 nemesisbot 的 mail feature 穿透）。
 # 关 = handler 整体退出注册表面；plugin_mail 装载臂在 nemesisbot 侧恒编译

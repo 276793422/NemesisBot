@@ -1035,6 +1035,7 @@ describe('附加放行目录显示（2026-11-25：注册表 extra_dirs 投影）
     expect(rows.length).toBe(2)
     expect(rows[0].text()).toContain('C:/Zoo')
     expect(rows[0].classes()).toContain('srp-extra-dir')
+    expect(rows[0].attributes('title')).toContain('重启网关后围栏与模型目录清单生效')
     await rows[0].trigger('click')
     await flushPromises()
     expect(fsOpenCall()).toEqual(['fs', 'open', { path: 'C:/Zoo' }])

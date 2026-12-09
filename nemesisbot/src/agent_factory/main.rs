@@ -776,32 +776,26 @@ pub fn build_agent_loop(
         }
     }
 
-    // 8e. 自配速 durable loop（项5）：loop_wakeup/loop_status/loop_finish
-    // 三工具（主 agent 专属——绑定模型按 session_key 反查；项目 loop 工具
-    // 子集不带，loop 绑定项目会话 P1 不支持）。loops 目录 = <workspace>/loops
-    // （与 gateway 驱动器同一目录——工具写排程、驱动器 sweep 到期，双侧
-    // 经盘上状态文件交接，无共享内存依赖）。estop 冻结期 wakeup 拒绝。
+    // 8e. 自配速 durable loop（项5）：`loops` 单工具六 action——
+    // create/wakeup/status/pause/finish/delete（主 agent 专属——绑定模型按
+    // session_key 反查；项目 loop 工具子集不带，loop 绑定项目会话 P1 不
+    // 支持）。loops 目录 = <workspace>/loops（与 gateway 驱动器同一目录
+    // ——工具写排程、驱动器 sweep 到期，双侧经盘上状态文件交接，无共享
+    // 内存依赖）。estop 冻结期 create/pause/wakeup 拒绝（delete 允许）；
+    // delete 创建者二分（只删 created_by=agent）。token 基线记账走
+    // shared.data_store（usage 台账与 gateway/CLI 同源）。
     #[cfg(feature = "loop")]
     {
         let loops_dir = nemesis_loop::loops_dir(&workspace_dir);
         agent_loop.register_tool(
-            crate::loop_state_tool::WAKEUP_TOOL_NAME.to_string(),
-            Box::new(crate::loop_state_tool::LoopWakeupTool::new(
-                loops_dir.clone(),
+            crate::loops_tool::TOOL_NAME.to_string(),
+            Box::new(crate::loops_tool::LoopsTool::new(
+                loops_dir,
                 std::sync::Arc::clone(&shared.estop),
+                shared.data_store.clone(),
             )),
         );
-        agent_loop.register_tool(
-            crate::loop_state_tool::STATUS_TOOL_NAME.to_string(),
-            Box::new(crate::loop_state_tool::LoopStatusTool::new(
-                loops_dir.clone(),
-            )),
-        );
-        agent_loop.register_tool(
-            crate::loop_state_tool::FINISH_TOOL_NAME.to_string(),
-            Box::new(crate::loop_state_tool::LoopFinishTool::new(loops_dir)),
-        );
-        info!("[AgentFactory] durable loop tools registered (loop_wakeup/loop_status/loop_finish)");
+        info!("[AgentFactory] durable loops tool registered (six actions)");
     }
 
     // 8f. agent 自举插件（项6）：plugin_search / plugin_propose 两工具
@@ -864,6 +858,32 @@ pub fn build_agent_loop(
             Box::new(crate::mail_tool::MailTool::new()),
         );
         info!("[AgentFactory] mail tool registered (mail send/list/read)");
+    }
+
+    // 8i. 事件驱动唤醒 agent 工具（2026-12-09 会话自管工具族批 B）：
+    // `events` 单工具四 action（add/delete/list/history——结构自会话：
+    // schema 无 session_key 入参，宿主覆写；kind 白名单 fs/webhook/proc；
+    // fs 路径 workspace 子树裁决；webhook token 宿主生成；proc 只监控本
+    // 会话后台作业；delete/history 创建者二分只动自建；estop 冻结增删；
+    // cooldown/max_per_hour agent 面加严）。仅主 agent（项目 loop 工具
+    // 子集不带、cluster worker agent 不装：事件交付目标是主会话，同 8g
+    // 边界）。min_tier=normal 双闸（mail 8h 同款形态）。records_dir =
+    // 批 C 记录账本根（history/list 读侧与 RecordSink 写侧同源推导）。
+    // web_base_url 缺席（headless run/acp）= webhook 回执只带路径。
+    #[cfg(feature = "events")]
+    {
+        agent_loop.register_tool(
+            crate::events_tool::TOOL_NAME.to_string(),
+            Box::new(crate::events_tool::EventsTool::new(
+                workspace_dir.join("config").join("events.json"),
+                nemesis_path::logs_dir_in_workspace(&workspace_dir).join("events"),
+                workspace_dir.clone(),
+                Arc::clone(&shared.estop),
+                Arc::clone(&shared.background_registry),
+                shared.web_base_url.clone(),
+            )),
+        );
+        info!("[AgentFactory] events tool registered (events add/delete/list/history)");
     }
 
     // 9. Continuation manager (disk-persisted — new instance).

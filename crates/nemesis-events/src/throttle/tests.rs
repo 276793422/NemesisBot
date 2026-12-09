@@ -64,7 +64,7 @@ fn hour_window_zero_is_unlimited() {
 #[test]
 fn merge_buffer_flushes_after_quiet_window_and_zero_is_immediate() {
     let mut b = MergeBuffer::new(1000);
-    b.push("a.txt", 1100);
+    b.push("a.txt", "a.txt", 1100);
     assert!(!b.should_flush(1100 + 5_000 - 1, 5));
     assert!(b.should_flush(1100 + 5_000, 5));
     assert!(b.should_flush(9999, 0)); // 0 = 立即投
@@ -74,20 +74,43 @@ fn merge_buffer_flushes_after_quiet_window_and_zero_is_immediate() {
 fn merge_buffer_counts_all_but_lists_capped() {
     let mut b = MergeBuffer::new(0);
     for i in 0..(MAX_PATHS_LISTED as u32 + 5) {
-        b.push(&format!("f{i}.txt"), i as u64);
+        let p = format!("f{i}.txt");
+        b.push(&p, &p, i as u64);
     }
     assert_eq!(b.count(), MAX_PATHS_LISTED as u32 + 5);
     assert_eq!(b.paths().len(), MAX_PATHS_LISTED);
 }
 
 #[test]
+fn merge_buffer_full_entries_keep_everything_up_to_cap() {
+    // 批 C 全量面：内联清单 8 条封顶只管消息体积；full_entries 逐事件追加
+    // 不去重，上限 MAX_ENTRIES_PER_RECORD 超出 omitted 诚实计数。
+    let mut b = MergeBuffer::new(0);
+    for i in 0..(crate::record::MAX_ENTRIES_PER_RECORD as u32 + 3) {
+        let p = format!("f{i}.txt");
+        b.push(&p, &p, i as u64);
+    }
+    assert_eq!(
+        b.full_entries().len(),
+        crate::record::MAX_ENTRIES_PER_RECORD
+    );
+    assert_eq!(b.full_omitted(), 3);
+    assert_eq!(b.count(), crate::record::MAX_ENTRIES_PER_RECORD as u32 + 3);
+    // 同 payload 重复事件不去重（webhook/proc 原文语义）
+    let mut b2 = MergeBuffer::new(0);
+    b2.push("same", "same", 1);
+    b2.push("same", "same", 2);
+    assert_eq!(b2.full_entries(), &["same".to_string(), "same".to_string()]);
+}
+
+#[test]
 fn merge_buffer_duplicate_folds_same_path_within_debounce() {
     let mut b = MergeBuffer::new(1000);
     assert!(!b.duplicate("a.txt", 1000, 500)); // 首见不折叠
-    b.push("a.txt", 1000);
+    b.push("a.txt", "a.txt", 1000);
     // duplicate 命中即滑动刷新 last_seen（持续写盘一直折叠）
     assert!(b.duplicate("a.txt", 1200, 500)); // 200ms 内同路径 → 折叠（刷至 1200）
-    b.push("a.txt", 1400);
+    b.push("a.txt", "a.txt", 1400);
     assert!(b.duplicate("a.txt", 1500, 500)); // 100ms → 折叠（刷至 1500）
     assert!(!b.duplicate("a.txt", 2001, 500)); // 501ms → 不折叠
     assert!(!b.duplicate("b.txt", 2001, 500)); // 不同路径不折叠
@@ -98,8 +121,8 @@ fn merge_buffer_duplicate_folds_same_path_within_debounce() {
 fn merge_buffer_debounce_zero_disables_folding() {
     let mut b = MergeBuffer::new(0);
     assert!(!b.duplicate("a.txt", 0, 0));
-    b.push("a.txt", 0);
+    b.push("a.txt", "a.txt", 0);
     assert!(!b.duplicate("a.txt", 1, 0)); // 0 = 不折叠
-    b.push("a.txt", 1);
+    b.push("a.txt", "a.txt", 1);
     assert_eq!(b.count(), 2);
 }

@@ -81,3 +81,46 @@ fn wall_clock_elapsed_secs_clamps_clock_skew() {
     assert_eq!(wall_clock_elapsed_secs(10_000, 9_999), 0);
     assert_eq!(wall_clock_elapsed_secs(5_000, 5_000), 0);
 }
+
+// ── created_by 创建者二分（2026-12-09 收编）────────────────────────
+
+#[test]
+fn created_by_defaults_to_user_and_serde_compat() {
+    use crate::state::LoopCreator;
+
+    // `LoopState::new` 默认 user（人创建）；agent create 显式置 agent。
+    let st = LoopState::new(
+        "L1".to_string(),
+        "ok".to_string(),
+        "agent:main:session:a".to_string(),
+        0,
+    );
+    assert_eq!(st.created_by, LoopCreator::User);
+    assert_eq!(st.created_by.as_str(), "user");
+
+    // 存量兼容：升级前落盘的旧状态文件缺 `created_by` 键 → 反序列化
+    // 回落 user（agent 不可删，安全侧倾斜）——这是删除闸的正确性前提。
+    let legacy = serde_json::json!({
+        "id": "L1",
+        "goal": "旧 loop",
+        "session_key": "agent:main:session:a",
+        "status": "active",
+        "budget": {},
+        "spent": {},
+        "started_at_ms": 0,
+        "updated_at_ms": 0
+    });
+    let parsed: LoopState = serde_json::from_value(legacy).unwrap();
+    assert_eq!(parsed.created_by, LoopCreator::User);
+
+    // round-trip：agent 创建的写盘读回仍是 agent。
+    let mut mine = LoopState::new(
+        "L2".to_string(),
+        "ok".to_string(),
+        "agent:main:session:a".to_string(),
+        0,
+    );
+    mine.created_by = LoopCreator::Agent;
+    let back: LoopState = serde_json::from_value(serde_json::to_value(&mine).unwrap()).unwrap();
+    assert_eq!(back.created_by, LoopCreator::Agent);
+}

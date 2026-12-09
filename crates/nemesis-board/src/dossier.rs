@@ -1035,7 +1035,11 @@ fn render_timeline(
         let _ = writeln!(
             out,
             "\n## {} {}  `[{}]`",
-            issue.number, issue.title, issue.status
+            issue.number,
+            // BUG-20261210-003：timeline 标题行同族补消毒——换行标题把标题行
+            // 拆成正文行（create_issue 只查 trim 非空，036 已证可入）。
+            nemesis_utils::sanitize::md_table_cell(&issue.title),
+            issue.status
         );
 
         let extra = archive_events
@@ -1104,7 +1108,10 @@ fn render_readme(
         let _ = writeln!(
             out,
             "\n## 项目\n\n- {}（状态 {}，id {}）",
-            p.name, p.status, p.id
+            // BUG-20261210-003：项目名用户可控，同族补消毒（换行拆行）。
+            nemesis_utils::sanitize::md_table_cell(&p.name),
+            p.status,
+            p.id
         );
     }
 
@@ -1122,8 +1129,15 @@ fn render_readme(
             i.number,
             i.status,
             i.priority,
-            assignee,
-            i.title.replace('|', "\\|")
+            // BUG-20261210-003：assignee（worker/节点名用户可控，R76 已证无
+            // 字符集校验）与标题同表同险——`|` 破列、换行拆行；036 只修了
+            // 标题列漏了相邻指派列（横向扫描不完整）。消毒统一走
+            // nemesis_utils::sanitize::md_table_cell（单一真相源）。
+            nemesis_utils::sanitize::md_table_cell(&assignee),
+            // BUG-20261209-036：标题可含换行（create_issue 只查 trim 非空），
+            // 只转义 `|` 漏 `\n`/`\r`——README 任务树表被拆行破表。消毒统一
+            // 走 nemesis_utils::sanitize::md_table_cell（与 wrapup 同源）。
+            nemesis_utils::sanitize::md_table_cell(&i.title)
         );
     }
 

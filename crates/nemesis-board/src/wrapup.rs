@@ -356,9 +356,11 @@ fn kind_label(kind: TouchpointKind) -> &'static str {
 // 小工具
 // ---------------------------------------------------------------------------
 
-/// 表格单元格消毒（`|` 与换行会破表）。
+/// 表格单元格消毒（`|` 与换行会破表）。统一定义委托
+/// `nemesis_utils::sanitize::md_table_cell`（BUG-20261209-036：本实现原漏
+/// `\r`——CommonMark 把 `\r` 与 `\n` 同视为行结尾，与 dossier 版同族漂移）。
 fn cell(s: &str) -> String {
-    s.replace('|', "\\|").replace('\n', " ")
+    nemesis_utils::sanitize::md_table_cell(s)
 }
 
 /// rune 安全截断（先 trim 再按字符数截——中文/emoji 不劈半）。
