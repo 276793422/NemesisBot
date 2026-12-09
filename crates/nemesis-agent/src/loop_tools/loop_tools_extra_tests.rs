@@ -1516,7 +1516,9 @@ async fn test_message_tool_callback_called_with_non_rpc_channel() {
     let tool = MessageTool::new();
     let ctx = RequestContext::new("discord", "ch-1", "u", "s");
     let r = tool.execute(r#"{"content": "hello"}"#, &ctx).await.unwrap();
-    assert_eq!(r, "hello"); // 纯提取——无 RPC 前缀、无 callback 面
+    // BUG-20261210-009：结果 = 投递确认前缀 + content（接线点剥前缀取
+    // 投递内容）；无 RPC 前缀、无 callback 面。
+    assert_eq!(r, format!("{}hello", MID_REPLY_RESULT_PREFIX));
     // rpc 通道同形态（前缀只在 finish_message 响应路径由通道侧消费）。
     let mut rpc_ctx = RequestContext::new("rpc", "ch-1", "u", "s");
     rpc_ctx.correlation_id = Some("corr-x".to_string());
@@ -1524,7 +1526,7 @@ async fn test_message_tool_callback_called_with_non_rpc_channel() {
         .execute(r#"{"content": "hello"}"#, &rpc_ctx)
         .await
         .unwrap();
-    assert_eq!(r2, "hello");
+    assert_eq!(r2, format!("{}hello", MID_REPLY_RESULT_PREFIX));
     assert!(!r2.contains("[rpc:"));
 }
 

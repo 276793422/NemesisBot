@@ -1171,33 +1171,39 @@ impl AgentLoop {
             // 照常回喂模型，零外部副作用（B 端时间线无观看方、落盘与集群
             // request_logger 全量转录重复、rpc 帧有 correlation 协议干扰
             // 面）。工具未注册时（tools.message.enabled 默认关）dispatch
-            // 失败 → tool_success=false → 本点天然不触发。内容用工具原始
-            // 返回（MessageTool::execute 纯提取——不加 RPC 前缀：rpc 通道
-            // 不投帧，落盘/时间线/IM 都要干净文本）。置位 turn 级旗标 +
-            // 暂存内容（空终局收作终局的判定料，judge_final_answer 消费）。
-            if tool_success
-                && tc.name == "message"
+            // 失败 → 结果无投递确认前缀 → 本点天然不触发。投递内容 =
+            // 剥 MID_REPLY_RESULT_PREFIX 后的载荷（BUG-20261210-009：
+            // 旧形态直接拿工具原始返回，与错误前缀/器官标记判定撞形——
+            // 内容以 Error:/Exit code:/__ASYNC__: 等开头时被误判失败静默
+            // 跳过；前缀在场 = dispatch 真跑过 execute 的成功信号，同时
+            // 对齐「不加 RPC 前缀：落盘/时间线/IM 都要干净文本」）。置位
+            // turn 级旗标 + 暂存内容（空终局收作终局的判定料，
+            // judge_final_answer 消费）。
+            if tc.name == "message"
                 && !is_internal_channel(&context.channel)
                 && context.channel != "rpc"
-                && !result.trim().is_empty()
+                && let Some(mid_reply_content) = result
+                    .strip_prefix(crate::loop_tools::MID_REPLY_RESULT_PREFIX)
+                    .map(str::to_string)
+                    .filter(|c| !c.trim().is_empty())
             {
                 st.mid_reply_sent = true;
-                st.mid_reply_contents.push(result.clone());
+                st.mid_reply_contents.push(mid_reply_content.clone());
                 self.work_recorder
-                    .record_mid_reply(&context.session_key, &result);
-                crate::chat_log::append_mid_reply_note(&context.session_key, &result);
+                    .record_mid_reply(&context.session_key, &mid_reply_content);
+                crate::chat_log::append_mid_reply_note(&context.session_key, &mid_reply_content);
                 self.send_note_badge_frame(
                     &context.channel,
                     &context.chat_id,
                     &context.session_key,
                     "mid_reply",
-                    &result,
+                    &mid_reply_content,
                     Some(true),
                 )
                 .await;
                 info!(
                     "[AgentLoop] mid-reply delivered via message tool ({} chars), channel '{}', session '{}'",
-                    result.len(),
+                    mid_reply_content.len(),
                     context.channel,
                     context.session_key
                 );

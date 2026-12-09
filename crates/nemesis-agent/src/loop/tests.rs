@@ -9771,6 +9771,107 @@ async fn mid_reply_frame_persists_and_empty_final_adopts_it() {
     );
 }
 
+/// 撞形回归锁（BUG-20261210-009）：message 投递内容以错误前缀开头
+/// （"Error: 登录模块 401（阶段结论）"——合法的阶段结论文本）时，中途回复
+/// 三连（徽标帧 + jsonl 注记 + work 回复轮）与空终局收作**全走通**。
+/// 修复前裸内容形态下工具结果 = "Error: …" → `tool_result_indicates_error`
+/// 判失败 → 接线点整点静默跳过（模型以为已送达）+ turn_guard 失败环误计
+/// + observer 记失败；修复后 execute 返回投递确认前缀形态（结果与载荷
+/// 分离），前缀在场 = dispatch 成功信号，本测试在修复前红、修复后绿。
+#[tokio::test]
+async fn mid_reply_error_prefixed_content_still_delivered() {
+    let key = format!(
+        "agent:test:session:mid_reply_err_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel(16);
+    let provider = MockLlmProvider::new(vec![
+        // 第一轮：中途调 message 投递**以 "Error:" 开头的阶段结论**。
+        LlmResponse {
+            finish_reason: None,
+            escalated_to: None,
+            content: String::new(),
+            tool_calls: vec![ToolCallInfo {
+                id: "mr_1".to_string(),
+                name: "message".to_string(),
+                arguments: r#"{"content":"Error: 登录模块 401（阶段结论）"}"#.to_string(),
+            }],
+            finished: false,
+            reasoning_content: None,
+            usage: None,
+            raw_request_body: None,
+            raw_response_body: None,
+        },
+        // 第二轮：空终局（收作终局拍板的命中形态）。
+        LlmResponse {
+            finish_reason: None,
+            escalated_to: None,
+            content: String::new(),
+            tool_calls: Vec::new(),
+            finished: true,
+            reasoning_content: None,
+            usage: None,
+            raw_request_body: None,
+            raw_response_body: None,
+        },
+    ]);
+    let mut agent_loop = AgentLoop::new_bus(
+        Box::new(provider),
+        test_config(),
+        outbound_tx,
+        ConcurrentMode::Steer,
+        8,
+        0,
+    );
+    agent_loop.register_tool(
+        "message".to_string(),
+        Box::new(crate::loop_tools::MessageTool::new()),
+    );
+
+    let msg = make_inbound("跑个长任务", "web", "chat1", "user1", &key);
+    let (_id, _resp, _err, _) = agent_loop.process_inbound_message(&msg).await;
+
+    // ① 徽标帧照常发出，content = 剥前缀后的投递载荷（含 "Error:" 原文）。
+    let mut found_frame = false;
+    while let Ok(frame) = outbound_rx.try_recv() {
+        if frame.meta.note_kind.as_deref() == Some("mid_reply") {
+            assert_eq!(frame.content, "Error: 登录模块 401（阶段结论）");
+            found_frame = true;
+        }
+    }
+    assert!(
+        found_frame,
+        "Error: 开头的合法消息必须照常投递（修复前被错误前缀启发式吞掉）"
+    );
+
+    // ② jsonl 注记行 + ④ 空终局收作终局。
+    crate::test_home::ensure_redirected();
+    let path = crate::chat_log::log_path(&key);
+    let rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .expect("session jsonl must exist")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let note_idx = rows
+        .iter()
+        .position(|r| r.get("note_kind").and_then(|v| v.as_str()) == Some("mid_reply"))
+        .expect("mid_reply note row must be persisted");
+    assert_eq!(rows[note_idx]["content"], "Error: 登录模块 401（阶段结论）");
+    let final_idx = rows
+        .iter()
+        .position(|r| r["role"] == "assistant")
+        .expect("assistant final row must be persisted");
+    assert_eq!(
+        rows[final_idx]["content"].as_str(),
+        Some("Error: 登录模块 401（阶段结论）"),
+        "空终局收作终局对撞形内容同样生效"
+    );
+}
+
 /// message 中途回复 + 非空终局：终局保持终局（收作终局拍板只对空终局
 /// 生效），中途回复照常落盘（注记行 + work 回复轮）。
 #[tokio::test]

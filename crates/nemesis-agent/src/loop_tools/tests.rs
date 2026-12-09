@@ -10,11 +10,11 @@ async fn test_message_tool_with_json() {
         .execute(r#"{"content": "Hello, world!"}"#, &ctx)
         .await
         .unwrap();
-    assert_eq!(result, "Hello, world!");
+    assert_eq!(result, format!("{}Hello, world!", MID_REPLY_RESULT_PREFIX));
 
-    // Fallback: raw args.
+    // Fallback: raw args（同前缀包裹）。
     let result = tool.execute("plain text", &ctx).await.unwrap();
-    assert_eq!(result, "plain text");
+    assert_eq!(result, format!("{}plain text", MID_REPLY_RESULT_PREFIX));
 }
 
 #[tokio::test]
@@ -968,7 +968,7 @@ async fn test_message_tool_extracts_content_from_json() {
     let tool = MessageTool::new();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     let result = tool.execute(r#"{"content": "note"}"#, &ctx).await.unwrap();
-    assert_eq!(result, "note");
+    assert_eq!(result, format!("{}note", MID_REPLY_RESULT_PREFIX));
 }
 
 #[tokio::test]
@@ -976,7 +976,7 @@ async fn test_message_tool_non_json_args_passthrough() {
     let tool = MessageTool::new();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     let result = tool.execute("plain text", &ctx).await.unwrap();
-    assert_eq!(result, "plain text");
+    assert_eq!(result, format!("{}plain text", MID_REPLY_RESULT_PREFIX));
 }
 
 #[tokio::test]
@@ -984,19 +984,22 @@ async fn test_message_tool_json_without_content_field_passthrough() {
     let tool = MessageTool::new();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     let result = tool.execute(r#"{"text": "x"}"#, &ctx).await.unwrap();
-    assert_eq!(result, r#"{"text": "x"}"#);
+    assert_eq!(
+        result,
+        format!("{}{}", MID_REPLY_RESULT_PREFIX, r#"{"text": "x"}"#)
+    );
 }
 
 // rpc 上下文：工具本体不做 RPC 前缀（接线点投递干净文本——前缀只对
 // rpc 通道响应匹配有意义，而 rpc 通道整个接线点跳过，落盘/时间线/IM
-// 都要干净文本）。
+// 都要干净文本）。结果仍带投递确认前缀（BUG-20261210-009）。
 #[tokio::test]
 async fn test_message_tool_rpc_context_no_prefix() {
     let tool = MessageTool::new();
     let mut ctx = RequestContext::new("rpc", "chat1", "user1", "sess1");
     ctx.correlation_id = Some("corr-123".to_string());
     let result = tool.execute(r#"{"content": "hello"}"#, &ctx).await.unwrap();
-    assert_eq!(result, "hello");
+    assert_eq!(result, format!("{}hello", MID_REPLY_RESULT_PREFIX));
     assert!(!result.contains("[rpc:corr-123]"));
 }
 
@@ -1009,7 +1012,7 @@ async fn test_message_tool_set_context_trait_default_noop() {
     tool.set_context("discord", "channel-abc");
     let ctx = RequestContext::new("", "", "user1", "sess1");
     let result = tool.execute(r#"{"content": "test"}"#, &ctx).await.unwrap();
-    assert_eq!(result, "test");
+    assert_eq!(result, format!("{}test", MID_REPLY_RESULT_PREFIX));
 }
 
 // --- extract_path and extract_path_and_content coverage ---
@@ -2187,7 +2190,10 @@ async fn test_message_tool_raw_args() {
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     let result = tool.execute("just some text", &ctx).await;
     assert!(result.is_ok());
-    assert_eq!(result.unwrap(), "just some text");
+    assert_eq!(
+        result.unwrap(),
+        format!("{}just some text", MID_REPLY_RESULT_PREFIX)
+    );
 }
 
 #[test]
@@ -3208,7 +3214,10 @@ async fn test_message_tool_json_without_content_field() {
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     let result = tool.execute(r#"{"other": "value"}"#, &ctx).await.unwrap();
     // Should fall back to raw args
-    assert_eq!(result, r#"{"other": "value"}"#);
+    assert_eq!(
+        result,
+        format!("{}{}", MID_REPLY_RESULT_PREFIX, r#"{"other": "value"}"#)
+    );
 }
 
 // =========================================================================
@@ -3631,7 +3640,10 @@ async fn test_message_tool_json_without_content_field_v2() {
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     let result = tool.execute(r#"{"other": "value"}"#, &ctx).await.unwrap();
     // Falls back to raw args
-    assert_eq!(result, r#"{"other": "value"}"#);
+    assert_eq!(
+        result,
+        format!("{}{}", MID_REPLY_RESULT_PREFIX, r#"{"other": "value"}"#)
+    );
 }
 
 #[tokio::test]
@@ -3639,7 +3651,9 @@ async fn test_message_tool_with_empty_content() {
     let tool = MessageTool::new();
     let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
     let result = tool.execute(r#"{"content": ""}"#, &ctx).await.unwrap();
-    assert_eq!(result, "");
+    // 空载荷同样带前缀（前缀在场 = execute 真跑过；接线点 filter 空
+    // 白载荷不投递三连，本测试钉的是工具契约本身）。
+    assert_eq!(result, MID_REPLY_RESULT_PREFIX);
 }
 
 #[tokio::test]
