@@ -462,8 +462,25 @@ impl TaskDb {
                 .optional()
                 .map_err(|e| format!("tasks.db read delivery failed: {e}"))?
                 .ok_or_else(|| format!("delivery {idempotency_key} not found"))?;
-            let mut payload: serde_json::Value =
-                serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null);
+            // 存量 payload 解码：损坏/非对象降级空对象但必须 warn（BUG-
+            // 20261209-026，与行读侧 decode_payload_warned 同族纪律）——静默
+            // unwrap_or(Null) 会让 patch 整体跳过且 UPDATE 写回无注记对象
+            // 返回 Ok 假成功。
+            let mut payload: serde_json::Value = match serde_json::from_str(&payload_str) {
+                Ok(v @ serde_json::Value::Object(_)) => v,
+                Ok(other) => {
+                    tracing::warn!(
+                        "tasks.db delivery {idempotency_key} stored payload not an object (降级空对象): {other}"
+                    );
+                    serde_json::Value::Object(serde_json::Map::new())
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "tasks.db delivery {idempotency_key} stored payload decode failed (降级空对象): {e}"
+                    );
+                    serde_json::Value::Object(serde_json::Map::new())
+                }
+            };
             if let (Some(obj), Some(patch_obj)) = (payload.as_object_mut(), patch.as_object()) {
                 for (k, v) in patch_obj {
                     obj.insert(k.clone(), v.clone());
@@ -507,8 +524,25 @@ impl TaskDb {
                 .optional()
                 .map_err(|e| format!("tasks.db read delivery failed: {e}"))?
                 .ok_or_else(|| format!("delivery {idempotency_key} not found"))?;
-            let mut payload: serde_json::Value =
-                serde_json::from_str(&payload_str).unwrap_or(serde_json::Value::Null);
+            // 存量 payload 解码：损坏/非对象降级空对象但必须 warn（BUG-
+            // 20261209-026，与行读侧 decode_payload_warned 同族纪律）——静默
+            // unwrap_or(Null) 会让 patch 整体跳过且 UPDATE 写回无注记对象
+            // 返回 Ok 假成功。
+            let mut payload: serde_json::Value = match serde_json::from_str(&payload_str) {
+                Ok(v @ serde_json::Value::Object(_)) => v,
+                Ok(other) => {
+                    tracing::warn!(
+                        "tasks.db delivery {idempotency_key} stored payload not an object (降级空对象): {other}"
+                    );
+                    serde_json::Value::Object(serde_json::Map::new())
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "tasks.db delivery {idempotency_key} stored payload decode failed (降级空对象): {e}"
+                    );
+                    serde_json::Value::Object(serde_json::Map::new())
+                }
+            };
             if let (Some(obj), Some(patch_obj)) = (payload.as_object_mut(), patch.as_object()) {
                 for (k, v) in patch_obj {
                     obj.insert(k.clone(), v.clone());
