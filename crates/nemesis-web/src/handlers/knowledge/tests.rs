@@ -87,7 +87,7 @@ fn make_ctx(ws_dir: &std::path::Path) -> RequestContext {
 fn resolve_scope_main_when_no_session() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = make_ctx(dir.path());
-    let (scope, path) = resolve_scope(&ctx, None).unwrap();
+    let (scope, path, _ws) = resolve_scope(&ctx, None, None).unwrap();
     assert_eq!(scope, "main");
     assert_eq!(
         path,
@@ -101,7 +101,7 @@ fn resolve_scope_main_when_empty_or_plain_session() {
     let ctx = make_ctx(dir.path());
     // 空串与普通会话键（无 agents: 前缀、无 bridge 归属）都落主槽。
     for sid in ["", "agent:main:session:abc"] {
-        let (scope, _) = resolve_scope(&ctx, Some(sid)).unwrap();
+        let (scope, _, _) = resolve_scope(&ctx, None, Some(sid)).unwrap();
         assert_eq!(scope, "main", "session_id={sid:?} 应落主槽");
     }
 }
@@ -110,7 +110,7 @@ fn resolve_scope_main_when_empty_or_plain_session() {
 fn resolve_scope_agent_arm() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = make_ctx(dir.path());
-    let (scope, path) = resolve_scope(&ctx, Some("agents:alpha:session:s1")).unwrap();
+    let (scope, path, _ws) = resolve_scope(&ctx, None, Some("agents:alpha:session:s1")).unwrap();
     assert_eq!(scope, "agent");
     // 实体段布局（2026-11-30 收口）：agents/agent/<id>/home/config。
     assert_eq!(
@@ -130,7 +130,7 @@ fn resolve_scope_workspace_missing_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let mut ctx = make_ctx(dir.path());
     ctx.workspace = None;
-    let err = resolve_scope(&ctx, None).unwrap_err();
+    let err = resolve_scope(&ctx, None, None).unwrap_err();
     assert!(err.contains("workspace not available"));
 }
 
@@ -228,12 +228,13 @@ fn resolve_scope_project_arm_missing_mirror_record_errors() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = make_ctx(dir.path());
     // 未注册 bridge：哨兵键也落主槽（三分第 2 臂不命中）。
-    let (scope, _) = resolve_scope(&ctx, Some("agent:main:session:__kb_sentinel__")).unwrap();
+    let (scope, _, _) =
+        resolve_scope(&ctx, None, Some("agent:main:session:__kb_sentinel__")).unwrap();
     assert_eq!(scope, "main");
     // 注册 bridge：哨兵键命中项目归属；镜像记录缺位（默认 None 实现）
     // → 诚实报错。
     set_projects_bridge_for_test(Some(Arc::new(OwnerBridge)));
-    let result = resolve_scope(&ctx, Some("agent:main:session:__kb_sentinel__"));
+    let result = resolve_scope(&ctx, None, Some("agent:main:session:__kb_sentinel__"));
     // assert 前先摘桥（进程级共享槽——即使 assert 失败也不污染兄弟测试）。
     set_projects_bridge_for_test(None);
     let err = result.unwrap_err();
@@ -257,9 +258,9 @@ fn resolve_scope_project_arm_resolves_mirror_home_config() {
     set_projects_bridge_for_test(Some(Arc::new(ProjectKbBridge {
         config_path: config_path.clone(),
     })));
-    let result = resolve_scope(&ctx, Some("agent:main:session:__kb_sentinel__"));
+    let result = resolve_scope(&ctx, None, Some("agent:main:session:__kb_sentinel__"));
     set_projects_bridge_for_test(None);
-    let (scope, path) = result.unwrap();
+    let (scope, path, _ws) = result.unwrap();
     assert_eq!(scope, "project");
     assert_eq!(path, config_path);
 }
@@ -282,9 +283,9 @@ fn resolve_scope_bare_session_id_normalized_to_full_key() {
         config_path: config_path.clone(),
     })));
     // 裸 sid（线上形态，不含 ':'）——归一化后命中项目归属。
-    let result = resolve_scope(&ctx, Some("__kb_sentinel__"));
+    let result = resolve_scope(&ctx, None, Some("__kb_sentinel__"));
     set_projects_bridge_for_test(None);
-    let (scope, path) = result.unwrap();
+    let (scope, path, _ws) = result.unwrap();
     assert_eq!(scope, "project", "裸 sid 必须归一化后命中项目臂");
     assert_eq!(path, config_path);
 }
@@ -328,10 +329,13 @@ async fn get_returns_default_config() {
 async fn set_roundtrip_and_readback() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = make_ctx(dir.path());
+    // code_root 必须真实存在（操作性校验 2026-12-07 发现④）：第二 tempdir
+    // 做项目目录（系统 temp 天然在 workspace 外，不撞 ↔ workspace 重叠拒）。
+    let code_dir = tempfile::tempdir().unwrap();
     let cfg = serde_json::json!({
         "enabled": true,
         "pairs": [{
-            "code_root": abs_root("proj-a"),
+            "code_root": code_dir.path().to_string_lossy(),
             "info_root": abs_root("proj-a-info"),
             "tiangong_load": "full",
         }],
@@ -363,6 +367,97 @@ async fn set_roundtrip_and_readback() {
             .join("config.knowledge.json")
             .exists()
     );
+}
+
+/// 操作性校验（2026-12-07 发现④）：code_root 不存在（打错字）当场 loud 拒，
+/// 不落盘——此前要到生成发车才被 resolve_pair 拒。
+#[tokio::test]
+async fn set_rejects_nonexistent_code_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(dir.path());
+    let cfg = serde_json::json!({
+        "enabled": true,
+        "pairs": [{
+            "code_root": abs_root("no-such-project"),
+            "info_root": abs_root("no-such-project-info"),
+        }],
+    });
+    let err = KnowledgeHandler
+        .handle_cmd(
+            "set",
+            Some(serde_json::json!({ "session_id": "", "config": cfg })),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("项目目录不存在或不是目录"), "实际错误：{err}");
+    assert!(
+        !dir.path()
+            .join("config")
+            .join("config.knowledge.json")
+            .exists()
+    );
+}
+
+/// 操作性校验：code_root 与主 workspace 重叠（把 bot 主工作区吃进镜像面）
+/// loud 拒。
+#[tokio::test]
+async fn set_rejects_code_root_overlapping_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(dir.path());
+    // workspace 自身作为 code_root（双向重叠的相等形态）。
+    let cfg = serde_json::json!({
+        "enabled": true,
+        "pairs": [{
+            "code_root": dir.path().to_string_lossy(),
+            "info_root": abs_root("ws-info"),
+        }],
+    });
+    let err = KnowledgeHandler
+        .handle_cmd(
+            "set",
+            Some(serde_json::json!({ "session_id": "", "config": cfg })),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("重叠"), "实际错误：{err}");
+}
+
+/// project_id 显式臂（2026-12-07 发现①作用域错配）：天工页按项目登记——
+/// 显式 project_id 直达项目镜像 home 域配置，不经 session 归属推导。
+#[test]
+fn resolve_scope_explicit_project_id_arm() {
+    let _serial = BRIDGE_TEST_LOCK.lock();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(dir.path());
+    let config_path = dir
+        .path()
+        .join("agents")
+        .join("project-home")
+        .join("config")
+        .join("config.knowledge.json");
+    set_projects_bridge_for_test(Some(Arc::new(ProjectKbBridge {
+        config_path: config_path.clone(),
+    })));
+    let result = resolve_scope(&ctx, Some("p-kb"), None);
+    set_projects_bridge_for_test(None);
+    let (scope, path, _ws) = result.unwrap();
+    assert_eq!(scope, "project");
+    assert_eq!(path, config_path);
+}
+
+/// project_id 显式臂：项目不存在 / 镜像记录缺位 = 诚实报错。
+#[test]
+fn resolve_scope_explicit_project_id_unknown_errors() {
+    let _serial = BRIDGE_TEST_LOCK.lock();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(dir.path());
+    set_projects_bridge_for_test(Some(Arc::new(OwnerBridge)));
+    let result = resolve_scope(&ctx, Some("ghost-project"), None);
+    set_projects_bridge_for_test(None);
+    let err = result.unwrap_err();
+    assert!(err.contains("项目不存在"), "实际错误：{err}");
 }
 
 #[tokio::test]
@@ -413,8 +508,8 @@ async fn unknown_command_rejected() {
 fn resolve_scope_confines_traversal_agent_id() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = make_ctx(dir.path());
-    let (scope, path) =
-        resolve_scope(&ctx, Some(r"agents:..\..\evil:session:x")).expect("agent 臂命中");
+    let (scope, path, _ws) =
+        resolve_scope(&ctx, None, Some(r"agents:..\..\evil:session:x")).expect("agent 臂命中");
     assert_eq!(scope, "agent");
     assert!(
         path.starts_with(dir.path().join("agents")),

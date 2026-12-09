@@ -14,9 +14,12 @@
 //   tiangong.backups 清单 + 恢复（confirm + 孤儿禁用）/删除（confirm）；
 //   孤儿 = 配对已删/已改的历史备份（matched_code_root null）。
 // 【配对】= knowledge.get/set 一等编辑面（2026-12-04 用户拍板从弹窗
-//   升级为 TAB——配对管理是主用面不该藏在弹窗里）。编辑逻辑与聊天
+//   升级为 TAB——配对管理是主用面不该藏在弹窗里）。2026-12-07 起
+//   按作用域分档维护：顶部下拉选作用域（主工作区 / 各注册项目），
+//   加载与保存走各自 config.knowledge.json（project_id 显式臂）；TAB1
+//   卡片带作用域徽标，生成按钮按所在作用域总开关门控。编辑逻辑与聊天
 //   资源窗的 KnowledgeSettingsModal 同源（knowledgeConfig.ts 共享模块，
-//   抹键回归 B2 的逻辑面单一真相源）；弹窗仍保留给聊天侧。
+//   抹键回归 B2 的逻辑面单一真相源）；弹窗仍保留给聊天侧（会话作用域）。
 //
 // 状态词表（tiangong_engine.rs 单一真相源的前端镜像）：
 //   idle/running/done/budget_parked/paused/cancelled/failed/interrupted；
@@ -30,6 +33,7 @@ import { useSessionStore } from '../stores/session'
 import {
   normalizePairRows,
   saveKnowledgeConfig,
+  savedPairRows,
   validatePairRows,
 } from '../components/chat/knowledgeConfig'
 import type { KnowledgeConfigFront, KnowledgePair } from '../components/chat/knowledgeConfig'
@@ -50,6 +54,11 @@ interface PairOverview {
   code_root: string
   info_root: string
   tiangong_load: string
+  /** 所属作用域 id（'main' = 主工作区；否则项目 id——跨作用域 2026-12-07）。
+   *  旧网关缺省 → 按 main 处理。 */
+  scope?: string
+  /** 作用域显示名（项目名；main 同 id）。 */
+  scope_name?: string
   version: number
   status: string
   phase: string
@@ -81,6 +90,33 @@ const kbEnabled = ref(false)
 const kbPairs = ref<KnowledgePair[]>([])
 const kbError = ref('')
 const kbBusy = ref(false)
+
+// ── 作用域（2026-12-07 发现①作用域错配修复）：知识库配置按作用域分档
+// ── 存放（main = 主 workspace config；每个注册项目 = 镜像 home config）。
+// ── TAB3 顶部下拉选作用域，加载/保存都按选中项路由（project_id 显式臂）。
+
+/** 作用域选项（main 恒在首位 + 注册项目）。 */
+const kbScopes = computed(() => [
+  { id: 'main', name: '主工作区' },
+  ...sessionStore.projects.map(p => ({ id: p.id, name: p.name || p.id })),
+])
+/** 当前编辑的作用域 id。 */
+const kbActiveScope = ref('main')
+
+/** TAB1 生成门控：scope id → 该作用域知识库总开关 enabled（未拉到 = true
+ *  宽松放行，引擎 resolve_pair 是权威闸——前端只是提前提示）。 */
+const scopeEnabled = ref<Record<string, boolean>>({})
+
+function pairScopeId(p: PairOverview): string {
+  return p.scope || 'main'
+}
+function pairScopeName(p: PairOverview): string {
+  if (pairScopeId(p) === 'main') return '主工作区'
+  return p.scope_name || sessionStore.projects.find(x => x.id === p.scope)?.name || p.scope!
+}
+function pairScopeDisabled(p: PairOverview): boolean {
+  return scopeEnabled.value[pairScopeId(p)] === false
+}
 
 /** code_root 下拉候选：已注册项目目录（SessionResourcesPanel 同款盘点；
  *  主 workspace 由 store 自带，此处只补项目目录）。 */
@@ -117,11 +153,35 @@ async function kbSave(): Promise<void> {
   }
   if (!kbInfo.value || kbBusy.value) return
   kbBusy.value = true
+  // 作用域/开关/基座代次在 await 前捕获（2026-12-08 三轮）：
+  // - 保存目标 = 编辑态所属作用域（kbLoadedScope），不是下拉当前值——
+  //   加载在途期间编辑行仍是旧作用域的，保存必须跟着行走（在途窗口里
+  //   保存钮已禁用，这里是正确性兜底）；服务端保存照落发起时的意志。
+  // - 本地回灌仅在基座未被再水合时落（kbHydratedSeq 同代），防旧作用域
+  //   合并结果盖掉已切到的新作用域水合基座；基线同步重锚到已落盘状态
+  //  （保存在途期间的新编辑与基线仍不同 = 仍算未保存修改）。
+  const sid = kbLoadedScope
+  const enabledAt = kbEnabled.value
+  const baseSeq = kbHydratedSeq
   try {
-    const merged = await saveKnowledgeConfig(request, '', kbInfo.value.config, kbEnabled.value, kbPairs.value)
+    const projectId = sid === 'main' ? undefined : sid
+    const merged = await saveKnowledgeConfig(
+      request,
+      '',
+      kbInfo.value.config,
+      enabledAt,
+      kbPairs.value,
+      projectId,
+    )
     // 本地同步合并结果（含透传键），避免再拉一次 get。
-    kbInfo.value = { ...kbInfo.value, config: merged }
-    toast.success('知识库配置已保存（声明与重定向热生效；项目与知识库目录围栏放行重启网关后生效）')
+    if (baseSeq === kbHydratedSeq) {
+      kbInfo.value = { ...kbInfo.value, config: merged }
+      kbBase = JSON.stringify({ enabled: enabledAt, pairs: merged.pairs })
+    }
+    scopeEnabled.value = { ...scopeEnabled.value, [sid]: enabledAt }
+    toast.success(
+      `知识库配置已保存（${sid === 'main' ? '主工作区' : '项目'}作用域；声明与重定向热生效；项目与知识库目录围栏放行重启网关后生效）`,
+    )
     // 配对增删影响 TAB1 卡片与 TAB2 下拉——轻刷新列表（不转全页 loading）。
     await loadList()
   } catch (e: unknown) {
@@ -320,22 +380,104 @@ async function loadList(): Promise<void> {
     const data = await request('tiangong', 'list')
     pairs.value = (data?.pairs ?? []) as PairOverview[]
     available.value = true
+    // 作用域总开关盘点（TAB1 生成门控 2026-12-07 发现⑤）：对列表里出现的
+    // 每个 distinct 作用域拉一次 knowledge.get（main=主域 / 项目=project_id）。
+    // 拉失败（旧网关无 project_id 臂等）= 该作用域保持宽松放行。
+    const scopeIds = [...new Set(pairs.value.map(pairScopeId))]
+    await Promise.all(
+      scopeIds.map(async sid => {
+        try {
+          const req = sid === 'main' ? { session_id: '' } : { project_id: sid }
+          const info = (await request('knowledge', 'get', req)) as KbInfo
+          scopeEnabled.value = { ...scopeEnabled.value, [sid]: info.config?.enabled ?? false }
+        } catch {
+          /* 宽松放行——引擎侧权威闸兜底 */
+        }
+      }),
+    )
   } catch {
     available.value = false
   }
 }
 
+// ── 编辑态一致性（2026-12-08 三轮）：编辑态（kbEnabled/kbPairs/kbInfo）
+// ── 只属于「最后一次水合它的那次加载」——下拉当前值在加载在途期间可能
+// ── 已经领先于编辑态，保存与「未保存修改」判定一律以水合作用域为准。
+
+/** 知识库配置加载代次（作用域快速连切的无序响应守卫，2026-12-08 三轮）。 */
+let kbLoadSeq = 0
+/** 当前编辑态来自哪一代加载（水合/诚实降级时烙上自己的代次；-1 = 尚未
+ *  水合）。保存回灌以它为闸：保存发起后只要编辑态被再水合过，合并结果
+ *  就不得落回（防旧作用域合并结果盖掉新作用域水合基座）。 */
+let kbHydratedSeq = -1
+/** 编辑态所属作用域（= kbHydratedSeq 那次加载选中的作用域）。 */
+let kbLoadedScope = 'main'
+/** 已水合/已保存编辑态的快照基线（'' = 尚未水合，无可丢失的编辑）。 */
+let kbBase = ''
+/** 配置加载在途（水合期间禁用保存——下拉已显示新作用域而编辑行还是
+ *  旧作用域的，这个窗口里发起保存只会制造困惑；正确性由 kbLoadedScope
+ *  兜底，这里是体验闸）。 */
+const kbLoading = ref(false)
+
+/** 编辑态快照：{ 开关, 行归一后的配对 }——与保存载荷同构（savedPairRows
+ *  共享归一：判定与落盘不会漂移成「明明没改却打关」或「改了却不拦」）。 */
+function kbSnapshot(): string {
+  return JSON.stringify({ enabled: kbEnabled.value, pairs: savedPairRows(kbPairs.value) })
+}
+/** 当前作用域是否有未保存修改（编辑态 ≠ 最近一次水合/保存的基线）。 */
+function kbDirty(): boolean {
+  return kbBase !== '' && kbSnapshot() !== kbBase
+}
+
 async function loadKb(): Promise<void> {
+  const seq = ++kbLoadSeq
+  // 作用域在 await 前捕获：请求臂与水合归属同源——晚到的旧作用域响应
+  // 不得覆写编辑态，否则下一次保存会把 A 作用域 pairs 写进 B 作用域
+  // 配置（跨作用域写穿）。
+  const sid = kbActiveScope.value
+  kbLoading.value = true
   try {
-    kbInfo.value = (await request('knowledge', 'get', { session_id: '' })) as KbInfo
+    const req = sid === 'main' ? { session_id: '' } : { project_id: sid }
+    const info = (await request('knowledge', 'get', req)) as KbInfo
+    if (seq !== kbLoadSeq) return
+    kbInfo.value = info
     kbSupported.value = true
     // 编辑态水合（刷新 = 以盘上真相为准；保存成功后回灌同值无害）。
     kbEnabled.value = kbInfo.value.config?.enabled ?? false
     kbPairs.value = normalizePairRows(kbInfo.value.config?.pairs)
     kbError.value = ''
   } catch {
+    if (seq !== kbLoadSeq) return
     kbSupported.value = false
+  } finally {
+    if (seq === kbLoadSeq) {
+      // 水合（成功臂 = 盘上真相；失败臂 = 诚实降级态）即基线：此后与基线
+      // 不同才算未保存修改。失败臂下编辑行不可见，锚定当前（旧）快照 =
+      // 净态，切走时不会误打「未保存修改」关。
+      kbLoadedScope = sid
+      kbHydratedSeq = seq
+      kbBase = kbSnapshot()
+      kbLoading.value = false
+    }
   }
+}
+
+/** 切换作用域 → 重拉该作用域配置（下拉 @change 驱动；v-model 的 change
+ *  监听先于本处理器注册，进入时 kbActiveScope 已是下拉新值）。 */
+async function onKbScopeChange(e: Event): Promise<void> {
+  // 未保存修改守卫（2026-12-08 三轮）：切换 = 编辑态被目标作用域的盘上
+  // 配置整体替换，当前作用域未保存的修改会静默丢失。拒绝 = 模型与下拉
+  // DOM 一并拨回编辑态所属作用域（change 已把两者推到新值）。
+  const sel = e.target as HTMLSelectElement | null
+  if (kbActiveScope.value !== kbLoadedScope && kbDirty()) {
+    const back = kbLoadedScope
+    if (!window.confirm('当前作用域有未保存的配对修改，切换作用域将丢弃这些修改。\n确定切换吗？')) {
+      kbActiveScope.value = back
+      if (sel) sel.value = back
+      return
+    }
+  }
+  await loadKb()
 }
 
 async function loadStatus(): Promise<void> {
@@ -360,6 +502,8 @@ async function loadStatus(): Promise<void> {
 
 async function load(): Promise<void> {
   loading.value = true
+  // 作用域下拉需要项目注册表（kbScopes / TAB1 徽标映射；5s 缓存幂等）。
+  if (sessionStore.projects.length === 0) await sessionStore.fetchProjects()
   await Promise.all([loadList(), loadKb(), loadBackups()])
   // 自动选中：既有选择保留；否则选生成中的，再否则第一个。
   if (!taskRoot.value) {
@@ -379,6 +523,14 @@ async function refreshTask(): Promise<void> {
 
 async function doGenerate(p: PairOverview, mode: 'full' | 'incremental'): Promise<void> {
   if (actionBusy.value) return
+  // 作用域总开关闸（2026-12-07 发现⑤）：所在作用域知识库功能未启用 =
+  // 生成按钮本已禁用；这里兜底拦一次（引擎 resolve_pair 同款语义）。
+  if (pairScopeDisabled(p)) {
+    toast.error(
+      `该配对所在作用域（${pairScopeName(p)}）的知识库功能未启用——请先到「配对」TAB 切换到该作用域并打开总开关。`,
+    )
+    return
+  }
   // 可续跑态（预算停车/暂停/中断）的全量重发 = 作废停车进度从零重跑——
   // confirm 打关防手误。引擎侧语义保留（停车态新全量是合法重建路径，且
   // 引擎 cancel 对停车态诚实拒绝「没有在跑任务」——硬禁用会堵死「弃进度
@@ -536,8 +688,9 @@ watch(taskRoot, () => {
             <div class="card-body">
               <p style="font-size: var(--text-sm); color: var(--text-secondary); margin: 0;">
                 天工 = 把项目内缺失的引导文件（AGENTS.md / CLAUDE.md / TIANGONG.md）生成到知识库目录的镜像副本，
-                AI 经指针声明或全文注入按需阅读。配对（项目目录 ↔ 知识库目录）在
-                <strong>配对</strong>TAB 中维护，与聊天资源窗的知识库设置同源。
+                AI 经指针声明或全文注入按需阅读。配对（项目目录 ↔ 知识库目录）按<strong>作用域</strong>存放——
+                主工作区一份、每个注册项目各一份（各自 config.knowledge.json 互不干扰），
+                在<strong>配对</strong>TAB 中切换作用域维护。
               </p>
               <p style="font-size: var(--text-sm); color: var(--text-secondary); margin: var(--space-2) 0 0;">
                 <strong>适用场景</strong>——代码仓库与文档/知识库希望<strong>分库存放</strong>（文档独立管理、发布或共享，代码树不被
@@ -553,17 +706,22 @@ watch(taskRoot, () => {
           </div>
 
           <p v-if="!pairs.length" class="empty-state" data-testid="tiangong-empty">
-            尚无知识库配对——请在「配对」TAB 中添加项目目录与知识库目录。
+            尚无知识库配对——请在「配对」TAB 中选择作用域，添加项目目录与知识库目录。
           </p>
 
           <div
             v-for="(p, i) in pairs"
-            :key="p.code_root"
+            :key="pairScopeId(p) + ':' + p.code_root"
             class="card pair-card"
             :data-testid="`pair-card-${i}`"
           >
             <div class="card-body">
               <div class="pair-head">
+                <span
+                  class="chip st-muted"
+                  :data-testid="`pair-scope-${i}`"
+                  :title="pairScopeDisabled(p) ? '该作用域知识库功能未启用——到「配对」TAB 启用后可生成' : `配对存放在 ${pairScopeName(p)} 作用域`"
+                >{{ pairScopeName(p) }}</span>
                 <strong class="pair-root" :title="p.code_root">{{ p.code_root }}</strong>
                 <span class="chip" :class="statusCls(p.status)" :data-testid="`pair-status-${i}`">{{ statusLabel(p.status) }}</span>
                 <span v-if="p.is_running" class="chip st-running" :data-testid="`pair-running-${i}`">{{ phaseLabel(p.phase) }}</span>
@@ -581,15 +739,19 @@ watch(taskRoot, () => {
                 <button
                   class="btn btn-primary"
                   :data-testid="`pair-generate-${i}`"
-                  :disabled="p.is_running || actionBusy"
-                  :title="RESUMABLE.includes(p.status) ? '存在可续跑任务：重新生成将作废停车进度（点击后需确认）' : ''"
+                  :disabled="p.is_running || actionBusy || pairScopeDisabled(p)"
+                  :title="pairScopeDisabled(p)
+                    ? `作用域「${pairScopeName(p)}」知识库功能未启用——到「配对」TAB 切换到该作用域打开总开关后可生成`
+                    : RESUMABLE.includes(p.status) ? '存在可续跑任务：重新生成将作废停车进度（点击后需确认）' : ''"
                   @click="doGenerate(p, 'full')"
                 >生成</button>
                 <button
                   class="btn"
                   :data-testid="`pair-incremental-${i}`"
-                  :disabled="p.is_running || actionBusy || !p.anchored_commit"
-                  :title="p.anchored_commit ? '基于版本锚 diff 增量更新' : '无版本锚定（首次生成后可用）'"
+                  :disabled="p.is_running || actionBusy || !p.anchored_commit || pairScopeDisabled(p)"
+                  :title="pairScopeDisabled(p)
+                    ? `作用域「${pairScopeName(p)}」知识库功能未启用`
+                    : p.anchored_commit ? '基于版本锚 diff 增量更新' : '无版本锚定（首次生成后可用）'"
                   @click="doGenerate(p, 'incremental')"
                 >增量更新</button>
                 <button
@@ -788,20 +950,35 @@ watch(taskRoot, () => {
           </template>
         </template>
 
-        <!-- TAB3 配对（knowledge.get/set 一等编辑面；与聊天资源窗弹窗同源） -->
+        <!-- TAB3 配对（knowledge.get/set 一等编辑面；按作用域分档维护） -->
         <template v-else-if="activeTab === 'kb'">
           <div class="card" data-testid="kbtab-card">
             <div class="card-body">
+              <div class="kb-scope-row">
+                <label class="form-label" for="kb-scope-select">配置作用域</label>
+                <select
+                  id="kb-scope-select"
+                  v-model="kbActiveScope"
+                  class="form-input"
+                  data-testid="kb-scope-select"
+                  @change="onKbScopeChange"
+                >
+                  <option v-for="s in kbScopes" :key="s.id" :value="s.id">{{ s.name }}</option>
+                </select>
+                <span class="hint" style="margin: 0;">每份作用域独立的 config.knowledge.json——主工作区与各项目互不干扰。</span>
+              </div>
+
               <p class="hint">
-                知识库 = 把项目内缺失的引导文件（AGENTS.md / CLAUDE.md / TIANGONG.md）
-                重定向到知识库目录的镜像副本。本地已有的文件优先，不镜像；AI 会在
-                上下文里看到「本项目存在天工引导文件」的提示并按需自行阅读。
+                知识库 = 项目引导文件（AGENTS.md / CLAUDE.md / TIANGONG.md）的知识库镜像。<strong>以知识库为主</strong>：
+                镜像里已有的文件，AI 读写的都是镜像副本（本地旧副本不再被读取）；镜像里没有的文件，AI 读仍走本地，
+                首次写入（write_file）会在镜像侧创建，编辑已有本地副本（edit_file）需先用 write_file 写入镜像侧。
+                AI 会在上下文里看到「本项目存在天工引导文件」的提示并按需自行阅读。
               </p>
 
               <template v-if="kbSupported">
                 <label class="form-switch">
                   <input v-model="kbEnabled" type="checkbox" data-testid="kbtab-enabled" />
-                  <span>启用知识库重定向（总开关，默认关闭）</span>
+                  <span>启用知识库重定向（{{ kbActiveScope === 'main' ? '主工作区' : '项目' }}作用域总开关，默认关闭）</span>
                 </label>
 
                 <div v-if="kbPairs.length" class="pair-list">
@@ -845,11 +1022,12 @@ watch(taskRoot, () => {
                   <p>· 声明扫描粒度：项目根目录 + 一级子目录（更深层级请写进 TIANGONG 内容引导 AI）。</p>
                   <p>· 声明注入与路径重定向：保存后热生效，无需重启。</p>
                   <p>· 配对目录（项目目录 + 知识库目录）的围栏放行：重启网关后生效。</p>
+                  <p>· 项目目录不得与主工作区重叠（镜像面不吃主工作区）；知识库目录路径不能已被文件占用。</p>
                   <p class="kb-config-path" :title="kbInfo?.config_path" data-testid="kbtab-path">配置文件：{{ kbInfo?.config_path || '—' }}</p>
                 </div>
                 <div v-if="kbError" class="inline-error" data-testid="kbtab-error">{{ kbError }}</div>
                 <div class="kbtab-actions">
-                  <button class="btn btn-primary" :disabled="kbBusy" data-testid="kbtab-save" @click="kbSave">
+                  <button class="btn btn-primary" :disabled="kbBusy || kbLoading" data-testid="kbtab-save" @click="kbSave">
                     {{ kbBusy ? '保存中…' : '保存配对' }}
                   </button>
                 </div>
@@ -868,6 +1046,21 @@ watch(taskRoot, () => {
 <style scoped>
 .pair-card {
   margin-bottom: var(--space-3);
+}
+/* —— TAB3 作用域选择（2026-12-07 发现①）—— */
+.kb-scope-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+.kb-scope-row .form-label {
+  margin: 0;
+  white-space: nowrap;
+}
+.kb-scope-row .form-input {
+  width: auto;
+  min-width: 180px;
 }
 /* —— TAB3 配对编辑器（KnowledgeSettingsModal 同族布局，全页加宽）—— */
 .hint {

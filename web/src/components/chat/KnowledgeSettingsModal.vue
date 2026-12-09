@@ -122,9 +122,11 @@ async function save() {
       </div>
       <div class="modal-body">
         <p class="hint">
-          知识库 = 把项目内缺失的引导文件（AGENTS.md / CLAUDE.md / TIANGONG.md）
-          重定向到知识库目录的镜像副本。本地已有的文件优先，不镜像；AI 会在
-          上下文里看到「本项目存在天工引导文件」的提示并按需自行阅读。
+          知识库 = 项目引导文件（AGENTS.md / CLAUDE.md / TIANGONG.md）的知识库镜像。<strong>以知识库为主</strong>：
+          镜像里已有的文件，AI 读写的都是镜像副本（本地旧副本不再被读取）；镜像里没有的文件，AI 读仍走本地，
+          首次写入（write_file）会在镜像侧创建，编辑已有本地副本（edit_file）需先用 write_file 写入镜像侧。
+          AI 会在上下文里看到「本项目存在天工引导文件」的提示并按需自行阅读。
+          这里编辑的是当前会话所属作用域的配置；各项目的独立配置请到天工页「配对」TAB 按作用域维护。
         </p>
         <label class="form-switch">
           <input v-model="enabled" type="checkbox" data-test="kb-enabled" />

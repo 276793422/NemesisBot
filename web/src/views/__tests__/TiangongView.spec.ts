@@ -18,6 +18,16 @@
 //   恢复/删除 confirm 打关 + 载荷透传（{code_root, archive} / {archive}）；
 //   SSE task_started → 备份清单重拉（引擎备份先于事件落盘）。
 // - 配对编辑面在 TAB3（配对），聊天资源窗继续用 KnowledgeSettingsModal。
+// - TAB3 作用域路由 + 乱序响应守卫（2026-12-07 发现① / 2026-12-08 三轮）：
+//   下拉切到项目作用域 → knowledge.get 走 project_id 臂、保存走 project_id 臂
+//   （session_id 置空）；快速连切时晚到的旧作用域响应（成功/失败两臂）不得
+//   覆写当前作用域编辑态；保存在途期间切作用域，旧作用域合并结果不得盖掉
+//   新作用域水合基座（kbLoadSeq 加载代次守卫的回归锁）。e2e home 无注册
+//   项目、下拉恒只有主工作区一项——作用域切换只有这里钉。
+// - TAB3 切作用域的未保存修改守卫（2026-12-08 三轮第六项发现）：切换 =
+//   编辑态被目标作用域盘上配置整体替换——水合/保存即基线（savedPairRows
+//   与保存载荷同构），脏态切换 confirm 打关、拒绝拨回且修改保留；保存
+//   成功重锚基线（切换不再打关）、保存在途期间的新编辑仍是未保存修改。
 // 后端行为由 nemesis-web handlers/tiangong/tests.rs + nemesisbot
 // tiangong_engine 测试钉住。
 import { mount, flushPromises } from '@vue/test-utils'
@@ -90,6 +100,84 @@ function statusEnvelope(over: Record<string, unknown> = {}) {
     },
     is_running: false,
     ...over,
+  }
+}
+
+/** 作用域夹具（TAB3 作用域路由回归锁共用，2026-12-08 三轮）：注册项目 p1；
+ *  knowledge.get 按臂分派——`{ session_id: '' }` = main、`{ project_id }` = 项目。
+ *  `gates.holdNextMainGet` / `gates.holdNextSet` 置 true = 恰好下一次对应请求
+ *  挂起（消费即复位），由 releaseMain / rejectMain / releaseSet 放行；
+ *  `gates.failNextSet` 置 true = 恰好下一次 set 抛错（保存失败臂）。 */
+const SCOPE_MAIN = { code: 'C:\\proj-main', kb: 'C:\\kb-main', maxFiles: 2000 }
+const SCOPE_P1 = { code: 'C:\\proj-p1', kb: 'C:\\kb-p1', maxFiles: 777 }
+
+function kbInfoOf(s: { code: string; kb: string; maxFiles: number }, scope: string) {
+  return {
+    scope,
+    config_path: `C:\\ws\\${scope}\\config\\config.knowledge.json`,
+    config: {
+      enabled: true,
+      pairs: [{ code_root: s.code, info_root: s.kb, tiangong_load: 'pointer' }],
+      tiangong: {
+        max_files_per_run: s.maxFiles,
+        concurrency: 4,
+        file_retry: 2,
+        single_file_read_cap_bytes: 524288,
+      },
+    },
+  }
+}
+
+function installScopeMock() {
+  let releaseMain: () => void = () => {}
+  let rejectMain: (e: unknown) => void = () => {}
+  let releaseSet: () => void = () => {}
+  const mainGate = new Promise<void>((resolve, reject) => {
+    releaseMain = resolve
+    rejectMain = reject
+  })
+  const setGate = new Promise<void>(resolve => {
+    releaseSet = resolve
+  })
+  const gates = { holdNextMainGet: false, holdNextSet: false, failNextSet: false }
+  const calls: { module: string; cmd: string; data: any }[] = []
+  requestMock.mockImplementation(async (m: string, cmd: string, data?: any) => {
+    calls.push({ module: m, cmd, data })
+    if (m === 'projects' && cmd === 'list') {
+      return {
+        projects: [{ id: 'p1', name: '项目P1', path: 'C:\\proj-p1', enabled: true }],
+        count: 1,
+      }
+    }
+    if (m === 'tiangong' && cmd === 'list') return { pairs: [pair()] }
+    if (m === 'tiangong' && cmd === 'status') return statusEnvelope()
+    if (m === 'knowledge' && cmd === 'get') {
+      const isMain = data?.project_id === undefined
+      if (isMain && gates.holdNextMainGet) {
+        gates.holdNextMainGet = false
+        await mainGate
+      }
+      return isMain ? kbInfoOf(SCOPE_MAIN, 'main') : kbInfoOf(SCOPE_P1, 'project')
+    }
+    if (m === 'knowledge' && cmd === 'set') {
+      if (gates.failNextSet) {
+        gates.failNextSet = false
+        throw new Error('保存失败（模拟）')
+      }
+      if (gates.holdNextSet) {
+        gates.holdNextSet = false
+        await setGate
+      }
+      return data.config
+    }
+    return {}
+  })
+  return {
+    gates,
+    calls,
+    releaseMain: () => releaseMain(),
+    rejectMain: (e: unknown) => rejectMain(e),
+    releaseSet: () => releaseSet(),
   }
 }
 
@@ -172,7 +260,9 @@ describe('TiangongView · TAB1 知识库列表', () => {
   it('可续跑态全量重发 → confirm 打关：拒绝不发车 / 接受透传 full + title 提示', async () => {
     requestMock.mockImplementation(async (_m: string, cmd: string) => {
       if (cmd === 'list') return { pairs: [pair({ status: 'budget_parked', phase: 'summarizing' })] }
-      if (cmd === 'get') return { scope: 'main', config_path: 'x', config: { enabled: false, pairs: [] } }
+      // enabled:true（2026-12-07 作用域总开关门控后）：本例断言的是「可续跑态
+      // 重发 confirm 打关」，须越过作用域未启用的按钮禁用闸才能触达。
+      if (cmd === 'get') return { scope: 'main', config_path: 'x', config: { enabled: true, pairs: [] } }
       if (cmd === 'status')
         return statusEnvelope({ meta: { ...statusEnvelope().meta, status: 'budget_parked', phase: 'summarizing' } })
       return {}
@@ -199,6 +289,24 @@ describe('TiangongView · TAB1 知识库列表', () => {
     w.unmount()
   })
 
+  it('作用域总开关未启用 → 生成/增量禁用 + title 作用域文案（2026-12-07 发现⑤门控）', async () => {
+    requestMock.mockImplementation(async (_m: string, cmd: string) => {
+      if (cmd === 'list') return { pairs: [pair()] }
+      if (cmd === 'get') return { scope: 'main', config_path: 'x', config: { enabled: false, pairs: [] } }
+      if (cmd === 'status') return statusEnvelope()
+      return {}
+    })
+    const w = await mountView()
+    // 作用域徽标 title 提示未启用。
+    expect(w.find('[data-testid="pair-scope-0"]').attributes('title')).toContain('知识库功能未启用')
+    // 生成/增量双双禁用 + title 带作用域名（main 作用域展示「主工作区」）。
+    expect(w.find('[data-testid="pair-generate-0"]').attributes('disabled')).toBeDefined()
+    expect(w.find('[data-testid="pair-generate-0"]').attributes('title')).toContain('作用域「主工作区」知识库功能未启用')
+    expect(w.find('[data-testid="pair-incremental-0"]').attributes('disabled')).toBeDefined()
+    expect(w.find('[data-testid="pair-incremental-0"]').attributes('title')).toContain('作用域「主工作区」知识库功能未启用')
+    w.unmount()
+  })
+
   it('无版本锚定 → 增量按钮禁用 + 无锚注记；有锚+脏 → 锚点行显脏注记', async () => {
     requestMock.mockImplementation(async (_m: string, cmd: string) => {
       if (cmd === 'list')
@@ -208,7 +316,10 @@ describe('TiangongView · TAB1 知识库列表', () => {
             pair({ code_root: 'C:\\proj-b', info_root: 'C:\\kb-b', anchored_dirty: true }),
           ],
         }
-      if (cmd === 'get') return { scope: 'main', config_path: 'x', config: { enabled: false, pairs: [] } }
+      // enabled:true（2026-12-07 作用域总开关门控后）：本例断言的是「无版本
+      // 锚定」的增量禁用 title，须越过作用域未启用的闸（否则 title 被门控
+      // 文案占据）。
+      if (cmd === 'get') return { scope: 'main', config_path: 'x', config: { enabled: true, pairs: [] } }
       if (cmd === 'status')
         return statusEnvelope({
           meta: { ...statusEnvelope().meta, anchored_commit: 'abc123def4567890', anchored_dirty: true },
@@ -665,6 +776,195 @@ describe('TiangongView · TAB3 配对（knowledge.get/set 一等编辑面）', (
     await flushPromises()
     expect(w.find('[data-testid="kbtab-unsupported"]').exists()).toBe(true)
     expect(w.find('[data-testid="kbtab-save"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  // ── 作用域路由 + 乱序响应守卫（三轮竞态修复的回归锁）──────────────────
+  // 两份作用域配置的配对与 tiangong.max_files_per_run 都不同：配对行指认
+  // 编辑态归属，透传段指认 kbInfo 基座归属——两类写穿各有断言面。
+
+  it.each([
+    ['成功', 'resolve'],
+    ['失败', 'reject'],
+  ] as const)(
+    '作用域快速连切：晚到的旧作用域 knowledge.get %s 不得覆写当前作用域编辑态',
+    async (_label, outcome) => {
+      const fx = installScopeMock()
+      const w = await mountView()
+      await w.find('[data-testid="tiangong-tab-kb"]').trigger('click')
+      await flushPromises()
+      const select = w.find('[data-testid="kb-scope-select"]')
+      const codeRoots = () =>
+        w.findAll('[data-testid="kbtab-pair"]').map(r => (r.find('input').element as HTMLInputElement).value)
+      // 下拉 = 主工作区 + 注册项目；切到 p1 → get 走 project_id 臂，编辑态水合项目配置。
+      expect(select.findAll('option').map(o => o.attributes('value'))).toEqual(['main', 'p1'])
+      await select.setValue('p1')
+      await flushPromises()
+      expect(codeRoots()).toEqual(['C:\\proj-p1'])
+      const projGets = fx.calls.filter(c => c.module === 'knowledge' && c.cmd === 'get' && c.data?.project_id === 'p1')
+      expect(projGets.length).toBe(1)
+
+      // main → p1 快速连切：main 的 get 慢（挂起），p1 的 get 先回并水合。
+      fx.gates.holdNextMainGet = true
+      await select.setValue('main')
+      await select.setValue('p1')
+      await flushPromises()
+      expect(codeRoots()).toEqual(['C:\\proj-p1'])
+      // main 的响应此刻才晚到——过期代次必须被丢弃。
+      if (outcome === 'resolve') fx.releaseMain()
+      else fx.rejectMain(new Error('boom'))
+      await flushPromises()
+      // 成功晚到不得把 main 配对写进编辑态（下一次保存 = 跨作用域写穿）；
+      // 失败晚到不得把编辑面打成「不可用」。
+      expect(w.find('[data-testid="kbtab-unsupported"]').exists()).toBe(false)
+      expect(codeRoots()).toEqual(['C:\\proj-p1'])
+
+      // 保存 → 落 p1 作用域；配对与透传段都是 p1 自己的。
+      await w.find('[data-testid="kbtab-save"]').trigger('click')
+      await flushPromises()
+      const setCalls = fx.calls.filter(c => c.module === 'knowledge' && c.cmd === 'set')
+      expect(setCalls.length).toBe(1)
+      expect(setCalls[0]?.data.session_id).toBe('')
+      expect(setCalls[0]?.data.project_id).toBe('p1')
+      expect(setCalls[0]?.data.config.pairs).toEqual([
+        { code_root: 'C:\\proj-p1', info_root: 'C:\\kb-p1', tiangong_load: 'pointer' },
+      ])
+      expect(setCalls[0]?.data.config.tiangong.max_files_per_run).toBe(777)
+      w.unmount()
+    },
+  )
+
+  it('保存在途期间切作用域：旧作用域合并结果不得盖掉新作用域的水合基座', async () => {
+    const fx = installScopeMock()
+    fx.gates.holdNextSet = true
+    const w = await mountView()
+    await w.find('[data-testid="tiangong-tab-kb"]').trigger('click')
+    await flushPromises()
+    // main 作用域发起保存（set 在途挂起）。
+    await w.find('[data-testid="kbtab-save"]').trigger('click')
+    await flushPromises()
+    const sets = () => fx.calls.filter(c => c.module === 'knowledge' && c.cmd === 'set')
+    expect(sets().length).toBe(1)
+    expect(sets()[0]?.data.session_id).toBe('')
+    expect(sets()[0]?.data.project_id).toBeUndefined()
+    // 在途期间切到 p1 → 编辑态与 kbInfo 基座都水合 p1 配置。
+    await w.find('[data-testid="kb-scope-select"]').setValue('p1')
+    await flushPromises()
+    // 在途保存此刻才回——回灌必须因代次过期而跳过。
+    fx.releaseSet()
+    await flushPromises()
+    expect((w.find('[data-testid="kbtab-save"]').element as HTMLButtonElement).disabled).toBe(false)
+    // p1 作用域保存：载荷的透传段必须是 p1 自己的（无守卫 = main 的合并结果
+    // 盖掉基座 → p1 的 config 被 spread 上 main 的 max_files_per_run=2000）。
+    await w.find('[data-testid="kbtab-save"]').trigger('click')
+    await flushPromises()
+    expect(sets().length).toBe(2)
+    expect(sets()[1]?.data.session_id).toBe('')
+    expect(sets()[1]?.data.project_id).toBe('p1')
+    expect(sets()[1]?.data.config.pairs).toEqual([
+      { code_root: 'C:\\proj-p1', info_root: 'C:\\kb-p1', tiangong_load: 'pointer' },
+    ])
+    expect(sets()[1]?.data.config.tiangong.max_files_per_run).toBe(777)
+    w.unmount()
+  })
+
+  // ── 切作用域的未保存修改守卫（2026-12-08 三轮第六项发现的回归锁）────
+  // 缺陷：批一引入作用域下拉后，切换 = 编辑态被目标作用域盘上配置整体
+  // 替换，未保存的行内修改被静默丢弃。修复 = 水合/保存即基线（与保存
+  // 载荷同构的 savedPairRows 归一），脏态切换 confirm 打关。
+
+  it('切作用域的未保存修改守卫：净态不打关；脏态 confirm 打关——拒绝拨回且修改保留 / 接受正常切换', async () => {
+    const fx = installScopeMock()
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const w = await mountView()
+    await w.find('[data-testid="tiangong-tab-kb"]').trigger('click')
+    await flushPromises()
+    const select = w.find('[data-testid="kb-scope-select"]')
+    const sel = () => (select.element as HTMLSelectElement).value
+    const codeRoots = () =>
+      w.findAll('[data-testid="kbtab-pair"]').map(r => (r.find('input').element as HTMLInputElement).value)
+    const getGets = () => fx.calls.filter(c => c.module === 'knowledge' && c.cmd === 'get').length
+    // 净态（水合即基线）：往返切换都不打关。
+    await select.setValue('p1')
+    await flushPromises()
+    expect(codeRoots()).toEqual(['C:\\proj-p1'])
+    await select.setValue('main')
+    await flushPromises()
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(codeRoots()).toEqual(['C:\\proj-main'])
+    // 行内修改（未保存）→ 切换打关；拒绝 → 下拉拨回 main、修改保留、无请求发出。
+    await w.find('[data-testid="kbtab-pair"] input').setValue('C:\\proj-edited')
+    const getsBefore = getGets()
+    await select.setValue('p1')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(confirmSpy.mock.calls[0]?.[0]).toContain('未保存')
+    expect(sel()).toBe('main')
+    expect(codeRoots()).toEqual(['C:\\proj-edited'])
+    expect(getGets()).toBe(getsBefore)
+    // 接受 → 正常切换到目标作用域并水合项目配置。
+    confirmSpy.mockReturnValue(true)
+    await select.setValue('p1')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(2)
+    expect(sel()).toBe('p1')
+    expect(codeRoots()).toEqual(['C:\\proj-p1'])
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+
+  it('保存成功 → 基线重锚（切换不打关）；保存失败 → 仍是未保存修改（切换照常打关）', async () => {
+    const fx = installScopeMock()
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const w = await mountView()
+    await w.find('[data-testid="tiangong-tab-kb"]').trigger('click')
+    await flushPromises()
+    // 编辑 → 保存成功 → 切换不打关（基线已重锚到落盘状态）。
+    await w.find('[data-testid="kbtab-pair"] input').setValue('C:\\proj-edited')
+    await w.find('[data-testid="kbtab-save"]').trigger('click')
+    await flushPromises()
+    expect(fx.calls.some(c => c.module === 'knowledge' && c.cmd === 'set')).toBe(true)
+    await w.find('[data-testid="kb-scope-select"]').setValue('p1')
+    await flushPromises()
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect((w.find('[data-testid="kb-scope-select"]').element as HTMLSelectElement).value).toBe('p1')
+    // 项目作用域上再编辑 → 保存失败（模拟）→ 修改仍未保存 → 切换打关、拒绝拨回。
+    fx.gates.failNextSet = true
+    await w.find('[data-testid="kbtab-pair"] input').setValue('C:\\proj-edited-2')
+    await w.find('[data-testid="kbtab-save"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="kb-scope-select"]').setValue('main')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(confirmSpy.mock.calls[0]?.[0]).toContain('未保存')
+    expect((w.find('[data-testid="kb-scope-select"]').element as HTMLSelectElement).value).toBe('p1')
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+
+  it('保存在途期间的新编辑在保存成功后仍是未保存修改（基线重锚 = 落盘态，非保存后快照）', async () => {
+    const fx = installScopeMock()
+    fx.gates.holdNextSet = true
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const w = await mountView()
+    await w.find('[data-testid="tiangong-tab-kb"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="kbtab-pair"] input').setValue('C:\\proj-edited')
+    await w.find('[data-testid="kbtab-save"]').trigger('click')
+    await flushPromises()
+    // 保存仍在途：此时再改行 → 落盘的是 edited，编辑态是 edited-2。
+    await w.find('[data-testid="kbtab-pair"] input').setValue('C:\\proj-edited-2')
+    fx.releaseSet()
+    await flushPromises()
+    // 保存成功回灌与基线重锚不得吞掉在途期间的新编辑 → 切换打关、拒绝、编辑保留。
+    await w.find('[data-testid="kb-scope-select"]').setValue('p1')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect((w.find('[data-testid="kb-scope-select"]').element as HTMLSelectElement).value).toBe('main')
+    expect((w.find('[data-testid="kbtab-pair"] input').element as HTMLInputElement).value).toBe(
+      'C:\\proj-edited-2',
+    )
+    confirmSpy.mockRestore()
     w.unmount()
   })
 })

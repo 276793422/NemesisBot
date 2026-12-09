@@ -149,10 +149,10 @@ for (const f of names.filter(x => x.endsWith(".log"))) {
 
 ## 知识库重定向（天工引导）
 
-开启知识库后（用户在 Dashboard 资产盘点页配置 `config.knowledge.json`），`read_file` / `write_file` / `edit_file` / `multiedit` 四工具对项目三件套（AGENTS.md / CLAUDE.md / TIANGONG.md）有 overlay 语义：
+开启知识库后（用户在 Dashboard 天工页/资源窗配置 `config.knowledge.json`），`read_file` / `write_file` / `edit_file` / `multiedit` 四工具对项目三件套（AGENTS.md / CLAUDE.md / TIANGONG.md）有**「以知识库为主」**的镜像语义：
 
-- 本地已有该文件 → 照常，知识库旁路。
-- 本地没有且路径在配置的项目目录子树内 → 自动落到知识库目录的同构镜像（如 `C:/works/proj/src/AGENTS.md` 本地缺失 → 读到 `D:/kb/proj/src/AGENTS.md`）。写入同样落镜像，项目目录零新增文件。
-- 上下文里会看到「# 天工」存在性声明（本项目有 TIANGONG.md 引导文件，含层级地图/知识地图/行为规则，按需阅读）；配置为全文模式时根层 TIANGONG.md 全文直接注入。
-- 只有上述四工具重定向；`list_dir` / shell / `grep` 不重定向——直接 read 镜像路径即可。配置保存即时生效（无需重启）；项目目录与知识库目录的围栏放行需重启网关。
+- 镜像里已有该文件 → 读与写都落在知识库镜像副本上（本地旧副本不再被读取——不要试图编辑本地副本，它已被镜像遮蔽）。
+- 镜像里没有该文件 → 读写照常走本地路径；首次写入（write/edit）会在镜像侧自动创建同构副本（如写 `C:/works/proj/src/AGENTS.md` → 同时落 `D:/kb/proj/src/AGENTS.md`），项目目录侧不残留新文件。
+- 上下文里会看到「# 天工」存在性声明（本项目有 TIANGONG.md 引导文件，含层级地图/知识地图/行为规则，按需阅读）；配置为全文模式时根层 TIANGONG.md 全文直接注入。指令链水合（AGENTS.md/CLAUDE.md 注入）同样镜像优先。
+- 只有上述四工具走镜像语义；`list_dir` / shell / `grep` 看到的是物理视图（本地侧），确认文件是否在镜像里请用 `read_file` / `list_dir` 工具核对知识库路径。配置保存即时生效（无需重启）；项目目录与知识库目录的围栏放行需重启网关。
 

@@ -243,11 +243,13 @@ const knowledgeBadge = computed(() => {
   return c?.enabled ? `开 · ${c.pairs?.length ?? 0} 配对` : '关'
 })
 
-/** code_root 下拉候选盘点：当前会话工作目录（主会话 = 主 workspace，
- *  项目会话 = 项目目录）+ 全部注册项目目录。 */
+/** code_root 下拉候选盘点：注册项目目录 + 项目会话当前目录（= 项目目录）。
+ *  主 workspace 不进候选（2026-12-07 发现④：镜像面不得吃进主工作区——
+ *  后端 operational 校验会拒其作 code_root，候选里给等于诱导踩雷）；
+ *  只有项目会话的 workdir（= 项目目录）合法入选。 */
 const knowledgeDirOptions = computed(() => {
   const opts = new Set<string>()
-  if (workdir.value) opts.add(workdir.value)
+  if (workdir.value && resolvedProject.value) opts.add(workdir.value)
   for (const p of sessionStore.projects) if (p.path) opts.add(p.path)
   return [...opts]
 })

@@ -566,6 +566,11 @@ pub fn build_agent_loop(
             nemesis_agent::knowledge_decl_section(&khandle.get())
         }));
     }
+    // 指令链水合 + 触碰失效 redirect 依据（2026-12-07 发现②最小修）：与
+    // 声明段同面注入——三件套读形态镜像优先（AGENTS.md/CLAUDE.md 镜像
+    // 在场读镜像，条目路径 = 实际生效源），写后触碰失效双查（Write
+    // flavor）。未注入 = 本地直读旧形态（headless/测试）。
+    agent_loop.set_knowledge_handle(Some(knowledge_handle.clone()));
     // 写后钩子路径解析边界与工具表同一 Arc（单一
     // 权威定义——format-on-save / 诊断回灌与执行器同一落点）。
     if let Some(ref boundary) = tool_config.workspace_boundary {

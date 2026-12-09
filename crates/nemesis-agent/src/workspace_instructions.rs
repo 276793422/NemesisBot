@@ -6,10 +6,12 @@
 //! same build_messages injection point — one message, two sections, so the
 //! change-digest decision covers the union and the prefix stays stable).
 //!
-//! Refresh is TOUCH-DRIVEN (no fs watcher): the dispatch path invalidates a
-//! session's digest when a read_file/write_file/edit_file call touches a
-//! file that is on the chain. On the next build_messages the chain is
-//! re-read and re-injected. Restart re-injects once (in-process state).
+//! Refresh needs no invalidation protocol: sections are RE-READ FROM DISK
+//! on every build_messages, so file touches (local editor, fs watcher, or
+//! the agent itself) are picked up naturally on the next build — the
+//! dispatch-path touch check (`path_touches_chain`) is a no-op anchor for
+//! the chain (its real consumers are the skills-digest baseline re-anchor
+//! and the info event log). Restart re-injects once (in-process state).
 //! Both limitations are the documented per-goal trade-offs.
 
 use std::path::{Path, PathBuf};
@@ -63,6 +65,19 @@ pub const UNTRUSTED_INSTRUCTIONS_BANNER: &str = "# ⚠ Untrusted Workspace Instr
 /// its sibling renders once — per-directory duplicate collapse).
 /// Unreadable entries are skipped (never fail the conversation for this).
 pub fn load_instruction_chain(workspace_root: &Path, cwd: &Path) -> Vec<(PathBuf, String)> {
+    load_instruction_chain_with_redirect(workspace_root, cwd, None)
+}
+
+/// redirect-aware 变体（2026-12-07 知识库创建流程检查发现②最小修）：指令
+/// 链水合同走「以知识库为主」语义——三件套读形态镜像优先（镜像在场读
+/// 镜像；缺席回落本地），条目路径 = 实际生效源（render 的
+/// "Instructions from:" 自动显示真实来源，不再展示被遮蔽的本地旧副本）。
+/// handle = None 与 [`load_instruction_chain`] 逐字节一致。
+pub fn load_instruction_chain_with_redirect(
+    workspace_root: &Path,
+    cwd: &Path,
+    handle: Option<&crate::knowledge::KnowledgeHandle>,
+) -> Vec<(PathBuf, String)> {
     // Directory list: workspace root → … → cwd. If cwd is not inside the
     // workspace, fall back to just the workspace root.
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -79,7 +94,7 @@ pub fn load_instruction_chain(workspace_root: &Path, cwd: &Path) -> Vec<(PathBuf
 
     let mut out: Vec<(PathBuf, String)> = Vec::new();
     for dir in dirs {
-        out.extend(load_dir_instruction_files(&dir));
+        out.extend(load_dir_instruction_files_with_redirect(&dir, handle));
     }
     out
 }
@@ -90,23 +105,57 @@ pub fn load_instruction_chain(workspace_root: &Path, cwd: &Path) -> Vec<(PathBuf
 /// the single truth for "what does this directory instruct" — the chain
 /// loader is just the root→cwd fold over it.
 pub fn load_dir_instruction_files(dir: &Path) -> Vec<(PathBuf, String)> {
-    let agents = dir.join("AGENTS.md");
-    let claude = dir.join("CLAUDE.md");
-    let agents_content = std::fs::read_to_string(&agents).ok();
-    let claude_content = std::fs::read_to_string(&claude).ok();
-    match (agents_content, claude_content) {
-        (Some(a), Some(c)) => {
-            // Per-directory duplicate collapse.
-            if a.trim() == c.trim() {
-                vec![(agents, a)]
-            } else {
-                vec![(agents, a), (claude, c)]
+    load_dir_instruction_files_with_redirect(dir, None)
+}
+
+/// redirect-aware 变体（发现②）：单目录三件套读，镜像优先。每名先过
+/// `maybe_redirect_path`（Read flavor——镜像在场返回镜像路径、缺席回落
+/// 本地路径，回落逻辑在 redirect 纯函数内），再读实际生效源；同目录
+/// duplicate collapse 与本地形态同规则（同内容折叠保先到 = AGENTS.md
+/// 配置序）。
+pub fn load_dir_instruction_files_with_redirect(
+    dir: &Path,
+    handle: Option<&crate::knowledge::KnowledgeHandle>,
+) -> Vec<(PathBuf, String)> {
+    let Some(handle) = handle else {
+        // 无重定向能力 = 旧形态（本地直读）。
+        let agents = dir.join("AGENTS.md");
+        let claude = dir.join("CLAUDE.md");
+        let agents_content = std::fs::read_to_string(&agents).ok();
+        let claude_content = std::fs::read_to_string(&claude).ok();
+        return match (agents_content, claude_content) {
+            (Some(a), Some(c)) => {
+                if a.trim() == c.trim() {
+                    vec![(agents, a)]
+                } else {
+                    vec![(agents, a), (claude, c)]
+                }
             }
+            (Some(a), None) => vec![(agents, a)],
+            (None, Some(c)) => vec![(claude, c)],
+            (None, None) => Vec::new(),
+        };
+    };
+    let mut out: Vec<(PathBuf, String)> = Vec::new();
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let local = dir.join(name);
+        let effective = crate::knowledge::maybe_redirect_path(
+            &local,
+            Some(handle),
+            crate::knowledge::KnowledgeRedirectFlavor::Read,
+        );
+        if let Ok(content) = std::fs::read_to_string(&effective) {
+            // Per-directory duplicate collapse（保先到）。
+            if out
+                .first()
+                .is_some_and(|(_, prev)| prev.trim() == content.trim())
+            {
+                continue;
+            }
+            out.push((effective, content));
         }
-        (Some(a), None) => vec![(agents, a)],
-        (None, Some(c)) => vec![(claude, c)],
-        (None, None) => Vec::new(),
     }
+    out
 }
 
 /// Escape a literal `</system-reminder>` inside instruction content so
@@ -174,6 +223,32 @@ pub fn path_is_on_chain(chain: &[(PathBuf, String)], touched: &Path) -> bool {
     chain
         .iter()
         .any(|(p, _)| canonicalize_for_compare(p) == canon)
+}
+
+/// redirect-aware 触碰判定（2026-12-07 发现② + 三轮同源化）：dispatch 侧
+/// 触碰 anchor 按工具 args 路径判「是否在链上」，而链水合是镜像优先
+/// （Read flavor）——本地副本在场时 args 路径是本地、链条目是镜像，
+/// 单查 args 路径会对不上链条目（anchor 判定与注入面不同源）。touched
+/// 与其 Write 形态 effective 路径任一在链上即判命中。
+///
+/// 语义如实注记（三轮更正）：指令链 sections 每轮 build_messages 从盘
+/// 重读，`invalidate_context_digests` 对指令链是结构性 no-op——本判定的
+/// 现实消费面是技能提醒基线重锚（P2-1）与 info 事件日志，不承诺链内容
+/// 新鲜度。handle = None 时与 [`path_is_on_chain`] 等价。
+pub fn path_touches_chain(
+    chain: &[(PathBuf, String)],
+    touched: &Path,
+    handle: Option<&crate::knowledge::KnowledgeHandle>,
+) -> bool {
+    if path_is_on_chain(chain, touched) {
+        return true;
+    }
+    let effective = crate::knowledge::maybe_redirect_path(
+        touched,
+        handle,
+        crate::knowledge::KnowledgeRedirectFlavor::Write,
+    );
+    effective.as_path() != touched && path_is_on_chain(chain, &effective)
 }
 
 #[cfg(test)]

@@ -253,6 +253,94 @@ pub fn validate_knowledge_config(cfg: &KnowledgeConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// canonical-or-lexical 归一（2026-12-08 三轮：operational 校验的几何比对
+/// 与消费端 redirect 的双侧 canonicalize 同源——BUG-20261204-038 同族在
+/// 新代码的复发封堵）。规则：
+/// - `canonicalize` 成功 → 真实拼写 + 剥 `\\?\` verbatim 前缀（8.3 短名/
+///   verbatim/大小写/符号链接拼写变体全部收敛到盘上真身）；
+/// - 失败（路径不存在/权限）→ 词法形态 + 尾部点空格剥离（Windows Win32
+///   路径归一会剥组件尾部 `.`/空格：`ws.` 经 create_dir_all 实际建出
+///   `ws`——不剥则「工作区不被吃进镜像面」闸可被不存在的尾点拼写预注册
+///   绕过，生成期落盘后消费端 canonicalize 一解析即命中真名）。
+///
+/// nemesis-config 不依赖 nemesis-path（依赖图方向约束），此处本地实现
+/// 最小形态；语义对齐 nemesis-path `canonicalize_for_compare` 的成功臂。
+fn canonical_or_lexical(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        let s = c.as_os_str().to_string_lossy();
+        return match s.strip_prefix(r"\\?\") {
+            Some(rest) => PathBuf::from(rest),
+            None => c,
+        };
+    }
+    // canonicalize 失败 → 词法 + 尾部点空格剥离（全组件，Win32 归一纪律）。
+    p.components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy().into_owned();
+            let trimmed = s.trim_end_matches(['.', ' ']);
+            if trimmed.is_empty() || trimmed == s {
+                PathBuf::from(s)
+            } else {
+                PathBuf::from(trimmed)
+            }
+        })
+        .collect::<PathBuf>()
+}
+
+/// 运行面操作性校验（保存面前置，`validate_knowledge_config` 之后的第二道
+/// ——纯形状校验无盘上事实，此处带 `workspace_root` 核对环境。2026-12-07
+/// 知识库创建流程检查发现④：此前保存面不校验 code_root 存在性，注释声称
+/// 「后端权威判定」实际只在生成入口 resolve_pair 才拒，登记后到发车才发现
+/// 项目目录打错字。规则：
+/// - code_root 必须已存在且是目录（登记即验，错字当场 loud 拒）；
+/// - code_root ↔ workspace 双向重叠拒绝（bot 主工作区不能被吃进镜像面，
+///   反向同理——镜像扫主工作区 = 库自喂）；几何比对走 [`canonical_or_lexical`]
+///   （三轮封堵：纯词法可被 8.3 短名/verbatim/尾点拼写变体绕过，而消费端
+///   redirect 是 canonical 判定——闸松于消费 = 登记放过、运行期穿帮）；
+/// - info_root 已存在但不是目录（是文件）拒绝；不存在放行（生成面
+///   create_dir_all 建）；
+/// - info_root 是 workspace 的祖先（或相等）拒绝——知识库不能罩住主工作区。
+pub fn validate_knowledge_config_operational(
+    cfg: &KnowledgeConfig,
+    workspace_root: &Path,
+) -> Result<(), String> {
+    for (i, p) in cfg.pairs.iter().enumerate() {
+        let label = format!("配对 {}", i + 1);
+        let code = Path::new(&p.code_root);
+        let info = Path::new(&p.info_root);
+        if !code.is_dir() {
+            return Err(format!(
+                "{label}：项目目录不存在或不是目录（{}）——请先确认路径（登记时即校验，避免发车才失败）",
+                p.code_root
+            ));
+        }
+        let ws_n = canonical_or_lexical(workspace_root);
+        let code_n = canonical_or_lexical(code);
+        let info_n = canonical_or_lexical(info);
+        if path_components_prefix_of(&code_n, &ws_n) || path_components_prefix_of(&ws_n, &code_n) {
+            return Err(format!(
+                "{label}：项目目录与主工作区重叠（{} ↔ {}）：代码镜像面不能包含或落在主工作区内",
+                p.code_root,
+                workspace_root.display()
+            ));
+        }
+        if info.is_file() {
+            return Err(format!(
+                "{label}：知识库目录路径已存在且是文件（{}）——请换一个目录路径",
+                p.info_root
+            ));
+        }
+        if path_components_prefix_of(&info_n, &ws_n) {
+            return Err(format!(
+                "{label}：知识库目录包含主工作区（{} ⊇ {}）：知识库目录必须在主工作区之外",
+                p.info_root,
+                workspace_root.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 组件级前缀 strip：`full` 的前缀部分与 `prefix` 逐组件相等（Windows
 /// 大小写不敏感，其余平台敏感）时返回剩余后缀。`Some(_)` 即「full 在
 /// prefix 子树内」。比 `Path::strip_prefix` 严——后者大小写敏感，会在
