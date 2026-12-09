@@ -90,12 +90,18 @@ pub fn write_plan_milestone(store: &BoardStore, parent: &Issue, subs: &[PlannedS
     body.push_str(&format!(
         "- 父单：{} {}\n- 子单数：{}\n- 生成：{}（master 本机时间）\n\n## 子单清单\n\n",
         parent.number,
-        parent.title,
+        // BUG-20261210-010：标题人控可含换行，单行 bullet/heading 需消毒。
+        nemesis_utils::sanitize::md_table_cell(&parent.title),
         subs.len(),
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
     ));
     for (i, sub) in subs.iter().enumerate() {
-        body.push_str(&format!("### 子{}：{}\n\n", i, sub.title));
+        body.push_str(&format!(
+            "### 子{}：{}\n\n",
+            i,
+            // BUG-20261210-010：同上（子单标题）。
+            nemesis_utils::sanitize::md_table_cell(&sub.title)
+        ));
         if !sub.description.trim().is_empty() {
             body.push_str(&format!("{}\n\n", sub.description.trim()));
         }
