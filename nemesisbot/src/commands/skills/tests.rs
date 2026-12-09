@@ -290,7 +290,11 @@ fn test_cmd_source_list_no_file() {
 
 #[test]
 fn test_cmd_validate_nonexistent_path() {
-    cmd_validate("/nonexistent/path").unwrap();
+    // BUG-20261205-059 契约：路径不存在拒绝臂退码非零。838c67fa7 只更新了
+    // test_cmd_validate_nonexistent / run_skills_validate_variants 两处断言，
+    // 本测试漏更——merge 进 main 后首次全仓跑（shard 6）暴露。
+    let err = cmd_validate("/nonexistent/path").unwrap_err();
+    assert!(err.to_string().contains("Path does not exist"), "{err}");
 }
 
 #[test]
