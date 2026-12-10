@@ -107,7 +107,12 @@ impl Sanitizer {
         // Detect home directory
         let home_dir = std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))
-            .ok();
+            .ok()
+            .map(std::path::PathBuf::from)
+            // BUG-20261211-004 同族：env 链全缺时落真源 dirs::home_dir()
+            //（workspace 单一真相源纪律）——缺失导致 home 路径漏脱敏。
+            .or_else(dirs::home_dir)
+            .map(|p| p.to_string_lossy().into_owned());
 
         Self {
             patterns,

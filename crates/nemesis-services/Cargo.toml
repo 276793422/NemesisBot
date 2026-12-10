@@ -17,6 +17,7 @@ tracing = { workspace = true }
 thiserror = { workspace = true }
 parking_lot = { workspace = true }
 futures = { workspace = true }
+dirs = { workspace = true }  # BUG-20261211-004：home fallback 落单一真相源（删自写 mod home stub）
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }
