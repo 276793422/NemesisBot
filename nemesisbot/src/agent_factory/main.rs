@@ -828,10 +828,11 @@ pub fn build_agent_loop(
     }
 
     // 8g. 目标系统 agent 工具（2026-11-17）：`goal` 单工具三 action
-    //（主 agent 专属——项目 loop 工具子集不带、cluster worker agent 不装：
-    // 目标绑定主会话，worker 会话无 goals 语义；同 8c/8f 边界）。
-    // config_path 注入 disable 的 allow_agent_disable 热读（config.json
-    // 单一真相源）。tier 策略：不进 tier_allowed_tools（仅 big 全量档可见）。
+    //（主 agent + 项目 loop 同装（2026-12-10 放开项目会话，spec.rs 项目
+    // 装配同源注册）；cluster worker agent 不装：目标绑定会话，worker
+    // 远端任务会话无 goals 语义）。config_path 注入 disable 的
+    // allow_agent_disable 热读（config.json 单一真相源）。tier 策略：
+    // 不进 tier_allowed_tools（仅 big 全量档可见）。
     #[cfg(feature = "goals")]
     {
         agent_loop.register_tool(

@@ -1033,6 +1033,23 @@ pub fn build_agent_loop_from_spec(
     // scope 圈定组；项目会话同样只能给自己设）。落盘即热更（桥恒在，
     // 即刻生效语义）。
     register_hooks_tool(&agent_loop, shared);
+    // 目标系统 agent 工具（2026-12-10 放开项目会话）：goal 单工具三
+    // action 与主 loop 同源。治理资产恒锚主 workspace（goals/{id}.goal.md
+    // + config/goals.json + evals 单一真相源，与 connector 治理面同款锚定
+    // ——项目会话的 goal 绑定走自己的 session_key，评估闸引擎全局订阅
+    // bus outbound + AgentEvent 广播按 session_key 匹配，天然覆盖项目
+    // 会话，无 per-loop 装配）。文件守卫不设防：主 ws goals/ 对项目
+    // loop 文件工具本就界外（restrict 拒绝，见上方 goals_guard=None）。
+    // tier 策略与主 loop 一致：不进 tier_allowed_tools（仅 big 全量档可见）。
+    // cluster worker loop 仍不装（远端任务会话无 goals 语义）。
+    #[cfg(feature = "goals")]
+    agent_loop.register_plugin_tool(
+        crate::goal_tool::GOAL_TOOL_NAME.to_string(),
+        std::sync::Arc::new(crate::goal_tool::GoalTool::new(
+            shared.workspace_dir(),
+            Some(shared.home.join("config.json")),
+        )),
+    );
     // fs watcher 锚项目目录（外部编辑注记只看项目内变更）。
     let _ = AgentLoop::start_fs_watcher(&agent_loop, &cfg.agents.fs_watcher);
     // ASM-08：装配自检（与主/集群 loop 同一闸，=甲）。

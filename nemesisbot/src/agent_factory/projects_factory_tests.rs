@@ -876,6 +876,44 @@ async fn assert_governance_wired(agent_loop: &Arc<nemesis_agent::r#loop::AgentLo
 }
 
 // ---------------------------------------------------------------------------
+// 目标系统放开项目会话（2026-12-10）：goal 工具主 loop + 项目 loop 同装
+//（此前项目 loop 不注册，项目会话「没有 goal 工具」诚实报错——用户裁决
+// 为缺陷）。治理资产恒锚主 workspace：项目 loop 的 goal 注册表/goal.md/
+// evals 都落主 workspace（shared.workspace_dir()），与主 loop 同一份单一
+// 真相源。cluster worker loop 仍不装（远端任务会话无 goals 语义）。
+// ---------------------------------------------------------------------------
+
+/// 主 loop 与项目 loop 都注册 goal 工具（注册表面断言；tier 可见性走
+/// 既有白名单语义——goal 不进 tier_allowed_tools，仅 big 全量档供给，
+/// 两 loop 一致，此处不重复断言）。
+#[cfg(feature = "goals")]
+#[tokio::test]
+async fn goal_tool_wired_into_main_and_project_loops() {
+    let home = unique_home("goals");
+    write_mini_model_config(&home);
+    let project_dir = home.join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let shared = shared_for(&home);
+
+    let main_loop = build_agent_loop(&shared).expect("main loop builds");
+    assert!(
+        main_loop.tool_names().iter().any(|n| n == "goal"),
+        "主 loop 必须注册 goal 工具，实际 {:?}",
+        main_loop.tool_names()
+    );
+
+    let project = entry_for("goals-proj", &project_dir);
+    let session_store = main_loop.session_store().cloned().unwrap();
+    let project_loop =
+        build_project_agent_loop(&shared, &project, session_store).expect("project loop builds");
+    assert!(
+        project_loop.tool_names().iter().any(|n| n == "goal"),
+        "项目 loop 必须注册 goal 工具（2026-12-10 放开项目会话），实际 {:?}",
+        project_loop.tool_names()
+    );
+}
+
+// ---------------------------------------------------------------------------
 // /（项目 home 收编 → 惰性物化 2026-11-30）：装配零落盘 + 数据面路由
 // ---------------------------------------------------------------------------
 
