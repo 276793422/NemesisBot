@@ -605,7 +605,7 @@ pub fn confirm_plan_core(
         // 无消费方，清零（防上游误标把普通单挂进原型闸）。档位判定走
         // `is_experience_quality` 单一真相源（与规格闸/原型闸同口径）。
         let milestone = parent.is_experience_quality() && sub.milestone;
-        // BUG-20261211-011：落库中断臂补父单系统评论留痕（与 step3 派发失败
+        // BUG-20261211-012：落库中断臂补父单系统评论留痕（与 step3 派发失败
         // 臂同纪律——不回滚整批、不放回预览防重复建单），Err 照常上抛。
         let created = match store.create_issue(nemesis_board::NewIssue {
             title: sub.title.clone(),
@@ -720,7 +720,7 @@ pub fn confirm_plan_core(
             .filter(|&&d| d < id_by_idx.len() && d != idx)
             .map(|&d| id_by_idx[d])
             .collect();
-        // BUG-20261211-011：依赖边挂载中断臂补父单系统评论留痕——缺依赖边
+        // BUG-20261211-012：依赖边挂载中断臂补父单系统评论留痕——缺依赖边
         // 的子单依赖闸恒过，会被补派/sweep 提前派出执行残缺批次；Err 照常上抛。
         if let Err(e) = store.set_issue_dependencies(id_by_idx[idx], &deps) {
             tracing::warn!(
@@ -809,7 +809,7 @@ pub fn confirm_plan_core(
         );
     }
 
-    // BUG-20261211-011：拆解/落库/派发已全部落定——尾部视图组装是显示层
+    // BUG-20261211-012：拆解/落库/派发已全部落定——尾部视图组装是显示层
     // 事实，失败降级最小视图不反转调用结果（BUG-20261202-009 同原则）；
     // `?` 上抛会让调用方误判整批确认失败，而预览已消费不可重试。
     let minimal_parent_view = || {

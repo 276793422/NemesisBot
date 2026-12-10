@@ -100,7 +100,7 @@ fn config_readers_default_direction_on_missing_home() {
 }
 
 // ---------------------------------------------------------------------------
-// BUG-20261211-011：confirm_plan_core 落库/依赖边中断臂父单留痕 + 尾部视图
+// BUG-20261211-012：confirm_plan_core 落库/依赖边中断臂父单留痕 + 尾部视图
 // 降级回归锁。故障面 = 对 board.db 开第二连接装 SQLite 触发器 RAISE(ABORT) /
 // DROP TABLE（与 dispatch/claim_abort_tests 同形态），复刻「部分批次已落库
 // 后中断」与「全部落定后视图组装炸」两个窗口。无后端/空候选 → step3 派发
