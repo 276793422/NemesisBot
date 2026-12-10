@@ -1168,12 +1168,16 @@ impl SessionsHandler {
                         .into_iter()
                         .filter_map(|p| {
                             let name = p.file_name()?.to_str()?.to_string();
-                            let files: Vec<String> = std::fs::read_dir(&p)
+                            // BUG-20261210-032：概览臂 files 必须显式排序（详情臂
+                            // 同款）——read_dir 顺序是平台实现细节，直回前端顺序
+                            // 跨平台不稳定。
+                            let mut files: Vec<String> = std::fs::read_dir(&p)
                                 .ok()?
                                 .filter_map(|e| e.ok())
                                 .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
                                 .map(|e| e.file_name().to_string_lossy().to_string())
                                 .collect();
+                            files.sort();
                             Some(serde_json::json!({
                                 "name": name,
                                 "is_aux": name.ends_with("_aux"),

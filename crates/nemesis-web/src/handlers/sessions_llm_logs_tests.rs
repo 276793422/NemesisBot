@@ -158,6 +158,40 @@ fn oversized_file_is_truncated_not_dropped() {
     assert_eq!(files[0]["content"], "");
 }
 
+/// BUG-20261210-032 回归锁：概览臂（round=None）每轮 files 数组必须显式
+/// 排序——read_dir 顺序是平台实现细节（NTFS 插入序 vs ext4 哈希序），
+/// 夹具按创建序乱序写盘（02 在 00 之前）断言回传仍按名升序（详情臂同款纪律）。
+#[test]
+fn round_overview_files_sorted_independent_of_creation_order() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _g = isolate(tmp.path());
+    let (key, ws) = seed_bound_session("ovsort");
+    let home = nemesis_agent::session_home::resolve_session_home(Path::new(&ws), &key)
+        .expect("绑定会话可解析");
+    write_round(
+        &home,
+        "2026-11-28_07-00-00.000007_ff",
+        &[
+            ("02.AI.Response.md", "answer"),
+            ("00.request.md", "question"),
+            ("01.AI.Request.md", "request"),
+        ],
+    );
+
+    let out = SessionsHandler::llm_logs_view(&ws, &key, None)
+        .unwrap()
+        .unwrap();
+    let rounds = out["rounds"].as_array().expect("rounds array");
+    assert_eq!(rounds.len(), 1);
+    let files = rounds[0]["files"].as_array().expect("files array");
+    let names: Vec<&str> = files.iter().map(|f| f.as_str().unwrap_or("")).collect();
+    assert_eq!(
+        names,
+        vec!["00.request.md", "01.AI.Request.md", "02.AI.Response.md"],
+        "概览臂 files 必须按名升序（创建序无关）"
+    );
+}
+
 #[test]
 fn traversal_round_name_is_honest_not_found() {
     let tmp = tempfile::TempDir::new().unwrap();
