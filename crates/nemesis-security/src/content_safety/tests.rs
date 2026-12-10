@@ -785,3 +785,97 @@ fn strike_record_hit_suspend_secs_huge_value_clamped_no_panic() {
     assert_eq!(ledger.record_hit("huge", &cfg), StrikeDecision::Suspend);
     assert!(ledger.suspended_now("huge"), "钳制后窗口仍有效");
 }
+
+// ---- BUG-20261211-006：HTTP 审查器重定向纪律 --------------------------------
+
+/// 读一次 HTTP 请求并写出响应（alert/tests.rs 同形态；请求头+body < 2KB，
+/// 一段 read 足够）。
+async fn serve_one_http(listener: &tokio::net::TcpListener, response: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut sock, _) = listener.accept().await.expect("accept");
+    let mut buf = [0u8; 2048];
+    let n = AsyncReadExt::read(&mut sock, &mut buf).await.unwrap_or(0);
+    AsyncWriteExt::write_all(&mut sock, response.as_bytes())
+        .await
+        .expect("write response");
+    String::from_utf8_lossy(&buf[..n]).to_string()
+}
+
+const VERDICT_OK_BODY: &str = "{\"risk\":false,\"labels\":[],\"suggestion\":\"pass\"}";
+
+/// 跨源 307 必须终停：3xx 透传为最终响应（fetch 诚实 Err），第二跳主机
+/// 收不到任何请求。307 是保留 method + body 的重定向形态——策略漏挂时
+/// POST body（聊天内容）会原样重发到第三主机。
+#[tokio::test]
+async fn http_fetcher_stops_cross_origin_redirect() {
+    let l_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port_b = l_b.local_addr().unwrap().port();
+    let url_a = format!(
+        "http://127.0.0.1:{}/check",
+        l_a.local_addr().unwrap().port()
+    );
+
+    let sentry_b = tokio::spawn(async move {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{VERDICT_OK_BODY}",
+            VERDICT_OK_BODY.len()
+        );
+        serve_one_http(&l_b, &resp).await
+    });
+    let hop_a = tokio::spawn(async move {
+        let target = format!("http://127.0.0.1:{port_b}/catch");
+        let resp = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        serve_one_http(&l_a, &resp).await
+    });
+
+    let fetcher = HttpContentSafety::new(&url_a, 3000);
+    let err = fetcher
+        .fetch("CHAT-CONTENT-SHOULD-NOT-LEAVE-HOP-A")
+        .await
+        .expect_err("跨源 307 必须透传为最终响应（诚实 Err，不得跟随）");
+    assert!(err.contains("307"), "Err 应带 307 现场，实得：{err}");
+    let _ = hop_a.await;
+    let leaked = tokio::time::timeout(std::time::Duration::from_millis(500), sentry_b).await;
+    if let Ok(Ok(second_hop_req)) = leaked {
+        panic!(
+            "BUG-20261211-006：跨源 307 把聊天内容 POST 带去了第三方主机，第二跳收到: {second_hop_req}"
+        );
+    }
+}
+
+/// 同源 307 必须跟随（策略不是一刀切 none）：第二跳同源新路径重发原
+/// POST body，返回合法裁决 JSON，fetch 取得 Ok verdict（正向对照——
+/// 防线不许把同源网关合规场景打断）。
+#[tokio::test]
+async fn http_fetcher_follows_same_origin_redirect_with_body() {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let url = format!("http://127.0.0.1:{port}/check");
+    let redirect_resp = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    let final_resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{VERDICT_OK_BODY}",
+        VERDICT_OK_BODY.len()
+    );
+
+    let fetch_task = tokio::spawn(async move {
+        HttpContentSafety::new(&url, 3000)
+            .fetch("PAYLOAD-SAME-ORIGIN-OK")
+            .await
+    });
+    let _first = serve_one_http(&l, &redirect_resp).await;
+    let second_req = serve_one_http(&l, &final_resp).await;
+    let verdict = fetch_task
+        .await
+        .expect("fetch task join")
+        .expect("同源 307 应跟随并取得裁决");
+    assert!(!verdict.risk && verdict.suggestion == "pass");
+    assert!(
+        second_req.contains("PAYLOAD-SAME-ORIGIN-OK"),
+        "307 同源跟随必须重发原 POST body，第二跳实得：{second_req}"
+    );
+}
