@@ -536,8 +536,30 @@ export const useChatStore = defineStore('chat', () => {
       typeof oldestIdx === 'number' ? { ...m, rowIndex: oldestIdx + row } : m
     const sameText = (a: ChatMessage, b: ChatMessage) =>
       a.role === b.role && String(a.content ?? '') === String(b.content ?? '')
+    // BUG-20261210-037 批次后行种子：视图尾可比批次尾更新（历史拉取在飞窗
+    // 内落地的 live 帧 / 未落盘乐观行）——首对比失配且批次内无校验行（该行
+    // 不在快照里），零认领前置会把「批次=视图严格前缀」形态整批重复渲染 +
+    // 行号锚错位。先从视图尾向深处扫**批次尾行**（深度 64，跳过瞬态回执/
+    // 纯前端 error 行）：命中 = 视图尾部存在批次后行，行走改从命中点起，
+    // 命中点之后的行（批次后行）原样保留在重建结果尾部；未命中 = 不相交
+    // 形态（批次行都不在视图里），维持零认领保守前置旧行为。
+    let postBatch: ChatMessage[] = []
     let i = history.length - 1
     let j = view.length - 1
+    if (history.length > 0 && view.length > 0) {
+      const tail = history[history.length - 1]
+      const seedLimit = Math.max(-1, view.length - 1 - 64)
+      let s = view.length - 1
+      while (s > seedLimit) {
+        const v = view[s]
+        if (v.occupies !== false && v.role !== 'error' && sameText(tail, v)) break
+        s--
+      }
+      if (s > seedLimit) {
+        postBatch = view.slice(s + 1)
+        j = s
+      }
+    }
     // 认领段重建缓冲：行走时从尾向前收集（unshift 头插恢复原序）——
     // 匹配行换批次副本，批次侧跳过行照常渲染（断线窗口真行），视图侧
     // 跳过的瞬态行原样保留。
@@ -589,9 +611,10 @@ export const useChatStore = defineStore('chat', () => {
       return 0
     }
     // 批次里视图没有的更旧前缀按 prependHistory 语义插入认领段之前
-    //（即视图自身那些行的原位——视图尾与批次尾对齐后，两前缀同源）。
+    //（即视图自身那些行的原位——视图尾与批次尾对齐后，两前缀同源）；
+    // 种子锚定命中时批次后行（视图比批次多出的更新尾部）保留在最尾。
     const prefix = history.slice(0, i + 1).map((m, k) => num(m, k))
-    messages.value = [...view.slice(0, j + 1), ...prefix, ...rebuilt]
+    messages.value = [...view.slice(0, j + 1), ...prefix, ...rebuilt, ...postBatch]
     recomputeNextRowIndex()
     return claimedCount
   }
