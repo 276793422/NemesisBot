@@ -172,6 +172,35 @@ export const useChatStore = defineStore('chat', () => {
       setBusy(useSessionStore().currentId, v)
     },
   })
+  // （2026-12-10 会话列表实时状态显示）服务端忙/闲表——**显示层专用**，
+  // 与发送闸 `busyBySid` 语义分离：busyBySid 是本端本地知识（本窗口发出的
+  // turn 的发送闸），serverBusyBySid 是全局面（`session_busy` SSE 增量 +
+  // `sessions.status` 快照重播种），覆盖其他窗口/刷新后存续 turn/后台入口
+  // 触发的 web 会话 turn。按值合并幂等（重复 busy=false 无害——后端
+  // release_session 防御性重复释放也会发 false）。会话删除随
+  // dropSessionState 清表项。
+  const serverBusyBySid = ref<Record<string, boolean>>({})
+
+  function isServerBusy(sessionId: string | null): boolean {
+    return !!sessionId && serverBusyBySid.value[sessionId] === true
+  }
+
+  function setServerBusy(sessionId: string | null, v: boolean) {
+    if (!sessionId) return
+    if (serverBusyBySid.value[sessionId] === v) return
+    serverBusyBySid.value = { ...serverBusyBySid.value, [sessionId]: v }
+  }
+
+  /** 批量重播种（sessions.status 快照回包）：表内已有项只接受显式翻转，
+   *  缺席项按快照补齐。known sids 之外的陈旧表项不在此清理（会话删除走
+   *  dropSessionState）。 */
+  function seedServerBusy(statuses: Record<string, boolean>) {
+    const next = { ...serverBusyBySid.value }
+    for (const [sid, busy] of Object.entries(statuses)) {
+      next[sid] = busy
+    }
+    serverBusyBySid.value = next
+  }
   // H2：当前会话的 todo 清单（TodoPanel 渲染；会话切换时 reset 清空）。
   const todos = ref<TodoItem[]>([])
   // 2026-10-30 Work 时间线（ChatPanel 长任务时间线改造）：进行中 turn 的
@@ -332,6 +361,11 @@ export const useChatStore = defineStore('chat', () => {
       delete next[sessionId]
       busyBySid.value = next
     }
+    if (serverBusyBySid.value[sessionId] !== undefined) {
+      const next = { ...serverBusyBySid.value }
+      delete next[sessionId]
+      serverBusyBySid.value = next
+    }
     clearInflightTurn(sessionId)
   }
 
@@ -346,6 +380,7 @@ export const useChatStore = defineStore('chat', () => {
   /** W3：登出等「一次清掉所有会话」场景的全量版。 */
   function dropAllSessionState() {
     busyBySid.value = {}
+    serverBusyBySid.value = {}
     inflightTurns.value = {}
     draftBySid.clear()
   }
@@ -978,6 +1013,10 @@ export const useChatStore = defineStore('chat', () => {
     dropAllSessionState,
     isBusy,
     setBusy,
+    serverBusyBySid,
+    isServerBusy,
+    setServerBusy,
+    seedServerBusy,
     ingestWorkRoundText,
     ingestSteerNote,
     ingestSteerResponse,

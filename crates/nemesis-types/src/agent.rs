@@ -429,6 +429,24 @@ pub enum AgentEvent {
         /// 本 turn 内 1-based 轮次（与 `ObserverEvent::LlmRequest.round` 同源）。
         round: u32,
     },
+    /// 会话忙/闲翻转（2026-12-10 会话列表实时状态显示）：turn 准入
+    /// （`try_acquire_session` 成功置 busy=true）发 `busy: true`，回合
+    /// 收尾释放（`release_session` 无排队摘除条目）发 `busy: false`——
+    /// 发布点只在状态转移函数内部，所有准入路径（web/IM/集群回调/
+    /// 后台任务）与 panic-Drop 释放自动覆盖，无遗漏面。
+    ///
+    /// 消费面：web pump 专臂转 SSE `session_busy`（全局广播）+ WS push
+    /// 定向房间；**不入 `chat_event_log` 环**（瞬态态不入回放，防旧环帧
+    /// 重放出过期状态——重连基线走 `sessions.status` 快照重播种）。
+    /// `chat_id` 在转移函数处不可得恒空串（路由靠 `session_key` 注入
+    /// `dashboard_session_id`）；`agent_event_tx` 未装配（CLI / B 端
+    /// worker）= 不发布，no-op。
+    SessionBusyChanged {
+        session_key: String,
+        chat_id: String,
+        /// true = turn 准入（会话进入执行中）；false = 回合收尾释放。
+        busy: bool,
+    },
 }
 
 /// H1（devtool-upgrade 阶段 2）：单条 todo（todowrite 全量提交语义）。
@@ -502,6 +520,9 @@ impl AgentEvent {
             AgentEvent::SystemNotice { chat_id, .. } => chat_id,
             // LLM 请求发起只读观测事件绑定发起会话。
             AgentEvent::LlmRequestStarted { chat_id, .. } => chat_id,
+            // 忙/闲翻转在状态转移函数处发（转移函数只持 session_key），
+            // chat_id 恒空串；路由靠 session_key 注入 dashboard 身份。
+            AgentEvent::SessionBusyChanged { chat_id, .. } => chat_id,
         }
     }
 
@@ -536,6 +557,8 @@ impl AgentEvent {
             AgentEvent::SystemNotice { session_key, .. } => Some(session_key),
             // LLM 请求发起只读观测事件绑发起会话。
             AgentEvent::LlmRequestStarted { session_key, .. } => Some(session_key),
+            // 忙/闲翻转绑转移中的会话。
+            AgentEvent::SessionBusyChanged { session_key, .. } => Some(session_key),
         }
     }
 
@@ -562,6 +585,7 @@ impl AgentEvent {
             AgentEvent::ExpertDegraded { .. } => "ExpertDegraded",
             AgentEvent::SystemNotice { .. } => "SystemNotice",
             AgentEvent::LlmRequestStarted { .. } => "LlmRequestStarted",
+            AgentEvent::SessionBusyChanged { .. } => "SessionBusyChanged",
         }
     }
 }

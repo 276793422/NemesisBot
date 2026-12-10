@@ -1058,3 +1058,85 @@ async fn estop_engaged_class_arms_still_stash_and_queue() {
     al.inbox.clear(key);
     crate::chat_log::delete_chat_log(key);
 }
+
+// ---------------------------------------------------------------------------
+// （2026-12-10 会话列表实时状态显示）：忙/闲翻转事件发布——置位/释放/
+// 强停三个转移点各发 SessionBusyChanged；tx 未装配 = no-op 不炸。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn session_busy_changed_events_on_transitions() {
+    let al = AgentLoop::new(Box::new(CovQuietProvider), test_config());
+    let key = "agent:main:session:busyevt";
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    al.set_agent_event_tx(Some(tx));
+
+    // 置位：busy=true 事件（session_key 路由；chat_id 转移函数处恒空串）。
+    assert!(al.try_acquire_session(key));
+    let ev = rx.try_recv().expect("acquire 应发 busy=true 事件");
+    match ev {
+        nemesis_types::agent::AgentEvent::SessionBusyChanged {
+            session_key,
+            chat_id,
+            busy,
+        } => {
+            assert_eq!(session_key, key);
+            assert_eq!(chat_id, "", "chat_id 在转移函数处不可得恒空串");
+            assert!(busy);
+        }
+        other => panic!("expect SessionBusyChanged, got {}", other.kind()),
+    }
+
+    // 重复 acquire（busy 拒入）：状态无翻转 → 不重复发。
+    assert!(!al.try_acquire_session(key));
+    assert!(rx.try_recv().is_err(), "busy 拒入不重复发事件");
+
+    // 释放：busy=false 事件。
+    assert!(!al.release_session(key));
+    let ev = rx.try_recv().expect("release 应发 busy=false 事件");
+    match ev {
+        nemesis_types::agent::AgentEvent::SessionBusyChanged {
+            session_key, busy, ..
+        } => {
+            assert_eq!(session_key, key);
+            assert!(!busy);
+        }
+        other => panic!("expect SessionBusyChanged, got {}", other.kind()),
+    }
+
+    // 强停清账：对每个 busy 条目发 busy=false（侧栏徽标随事件退场）。
+    assert!(al.try_acquire_session(key));
+    let _ = rx.try_recv();
+    al.clear_session_busy();
+    let ev = rx.try_recv().expect("clear 应发 busy=false 事件");
+    match ev {
+        nemesis_types::agent::AgentEvent::SessionBusyChanged {
+            session_key, busy, ..
+        } => {
+            assert_eq!(session_key, key);
+            assert!(!busy);
+        }
+        other => panic!("expect SessionBusyChanged, got {}", other.kind()),
+    }
+
+    // 排队消耗路径（queue_length>0）：保持 busy 不发翻转事件。
+    al.session_busy.lock().insert(
+        key.to_string(),
+        SessionBusyState {
+            busy: true,
+            queue_length: 1,
+        },
+    );
+    let _ = rx.try_recv();
+    assert!(al.release_session(key), "queue remaining → stays busy");
+    assert!(
+        rx.try_recv().is_err(),
+        "排队消耗不发翻转事件（busy 态未变）"
+    );
+
+    // tx 未装配：全部转移 no-op 不炸（CLI / B 端 worker 纪律）。
+    let al2 = AgentLoop::new(Box::new(CovQuietProvider), test_config());
+    assert!(al2.try_acquire_session(key));
+    assert!(!al2.release_session(key));
+    al2.clear_session_busy();
+}

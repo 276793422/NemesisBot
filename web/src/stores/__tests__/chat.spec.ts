@@ -1161,3 +1161,74 @@ describe('chat store replaceMessages keepLiveState (缺陷 D)', () => {
     expect(store.messages[2].content).toBe('子代理回复')
   })
 })
+
+// （2026-12-10 会话列表实时状态显示）服务端忙/闲表——显示层专用，与
+// 发送闸 busyBySid 语义分离。事件管增量（session_busy SSE → setServerBusy），
+// 快照管基线（sessions.status → seedServerBusy）。
+
+describe('chat store serverBusy (会话列表实时状态)', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  it('starts idle and flips via setServerBusy', () => {
+    const store = useChatStore()
+    expect(store.isServerBusy('s1')).toBe(false)
+    store.setServerBusy('s1', true)
+    expect(store.isServerBusy('s1')).toBe(true)
+    store.setServerBusy('s1', false)
+    expect(store.isServerBusy('s1')).toBe(false)
+  })
+
+  it('ignores null/empty sid', () => {
+    const store = useChatStore()
+    // @ts-expect-error 防御面：null sid 不炸
+    store.setServerBusy(null, true)
+    expect(Object.keys(store.serverBusyBySid)).toHaveLength(0)
+  })
+
+  it('is idempotent on repeated flips (release 防御性重复发 false 无害)', () => {
+    const store = useChatStore()
+    store.setServerBusy('s1', false)
+    expect(store.isServerBusy('s1')).toBe(false)
+    store.setServerBusy('s1', true)
+    store.setServerBusy('s1', true)
+    expect(store.isServerBusy('s1')).toBe(true)
+  })
+
+  it('setServerBusy does not touch the send-gate busyBySid (语义分离)', () => {
+    const store = useChatStore()
+    store.setServerBusy('s1', true)
+    expect(store.isBusy('s1')).toBe(false)
+    store.setBusy('s1', true)
+    store.setServerBusy('s1', false)
+    expect(store.isBusy('s1')).toBe(true)
+  })
+
+  it('seedServerBusy bulk-merges the snapshot', () => {
+    const store = useChatStore()
+    store.setServerBusy('s1', true)
+    store.seedServerBusy({ s1: false, s2: true, s3: true })
+    expect(store.isServerBusy('s1')).toBe(false)
+    expect(store.isServerBusy('s2')).toBe(true)
+    expect(store.isServerBusy('s3')).toBe(true)
+  })
+
+  it('dropSessionState clears the server-busy entry for that session only', () => {
+    const store = useChatStore()
+    store.setServerBusy('s1', true)
+    store.setServerBusy('s2', true)
+    store.dropSessionState('s1')
+    expect(store.isServerBusy('s1')).toBe(false)
+    expect(store.isServerBusy('s2')).toBe(true)
+  })
+
+  it('dropAllSessionState clears the whole table (logout path)', () => {
+    const store = useChatStore()
+    store.setServerBusy('s1', true)
+    store.setServerBusy('s2', true)
+    store.dropAllSessionState()
+    expect(store.isServerBusy('s1')).toBe(false)
+    expect(store.isServerBusy('s2')).toBe(false)
+  })
+})

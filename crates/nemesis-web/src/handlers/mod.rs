@@ -268,6 +268,11 @@ mod sessions_l22_tests;
 #[cfg(test)]
 mod sessions_list_order_tests;
 
+// （2026-12-10 会话列表实时状态显示）：sessions.status 批量忙/闲
+// 快照——缺参 bail / loop 缺席 false 诚实缺省 / loop 在场 busy 投影。
+#[cfg(test)]
+mod sessions_busy_tests;
+
 // v3 批次 3：sessions.llm_logs 报文直读——轮清单/轮详情/封顶
 // 截断/穿越拒绝/未绑定键空清单。
 #[cfg(test)]

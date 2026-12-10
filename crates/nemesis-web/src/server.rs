@@ -3051,6 +3051,26 @@ pub async fn pump_agent_events(
                     }
                     continue;
                 }
+                // （2026-12-10 会话列表实时状态显示）会话忙/闲翻转 → SSE
+                // `session_busy` 全局广播（多窗口天然一致）。不入
+                // chat_event_log 环（瞬态态不入回放，防旧环帧重放漂过期
+                // 状态——重连基线走 `sessions.status` 快照重播种）；不走
+                // 默认 tool_event 路径；不发 WS push 定向房间——chat_id 在
+                // 状态转移函数处恒空串（cron/IM/其他窗口入口无法定位发起
+                // 连接），侧栏消费走 SSE 已覆盖多窗口一致性。
+                if let nemesis_types::agent::AgentEvent::SessionBusyChanged {
+                    session_key,
+                    busy,
+                    ..
+                } = &event
+                {
+                    let mut payload = serde_json::json!({ "busy": *busy });
+                    if let Some(sid) = dashboard_session_id(session_key) {
+                        payload["session_id"] = serde_json::Value::String(sid.to_string());
+                    }
+                    event_hub.publish("session_busy", payload);
+                    continue;
+                }
                 // （2026-12-04） LLM 请求发起元数据仅服务 WASM observer
                 // 事件泵，不推前端 WS / SSE、不入 chat_event_log 环（防污染
                 // 前端对话视图与补拉环）。

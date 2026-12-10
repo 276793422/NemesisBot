@@ -52,6 +52,7 @@ impl ModuleHandler for SessionsHandler {
             "trash_purge_all",
             "stats",
             "llm_logs",
+            "status",
         ]
     }
 
@@ -182,6 +183,35 @@ impl ModuleHandler for SessionsHandler {
                 Ok(Some(
                     serde_json::json!({ "sessions": web, "bindings": bindings }),
                 ))
+            }
+            "status" => {
+                // （2026-12-10 会话列表实时状态显示）批量忙/闲快照：前端
+                // 重播种基线（列表装载 / session.created / resync 后调用，
+                // 与 `session_busy` SSE 增量互补——事件管增量、快照管基线）。
+                // 入参只收客户端已知 sid 列表——不扫 jsonl（BUG-20261102-302
+                // 热路径纪律），纯内存查询。loop 解析失败（loop 缺席 / 项目
+                // 不可用）= false 诚实缺省：无 loop 引擎即无在飞回合。
+                let d = data.as_ref().ok_or_else(|| "missing data".to_string())?;
+                let ids = d
+                    .get("session_ids")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| "missing session_ids".to_string())?;
+                let mut statuses = serde_json::Map::new();
+                for id in ids {
+                    let Some(sid) = id.as_str() else {
+                        continue;
+                    };
+                    let session_key = format!(
+                        "{}{}",
+                        WEB_SESSION_KEY_PREFIX,
+                        nemesis_agent::session::SessionStore::sanitize_session_id(sid)
+                    );
+                    let busy = crate::handlers::projects::resolve_session_loop(ctx, &session_key)
+                        .map(|al| al.is_session_busy(&session_key))
+                        .unwrap_or(false);
+                    statuses.insert(sid.to_string(), serde_json::Value::Bool(busy));
+                }
+                Ok(Some(serde_json::json!({ "statuses": statuses })))
             }
             "mark_delivered" => {
                 // （2026-09-11 真机日志） 前端拉取会话历史后清零未送达
