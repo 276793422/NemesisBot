@@ -340,3 +340,47 @@ fn download_file_impl_cap_exceeded_is_loud_error() {
     );
     let _ = std::fs::remove_file(&dest_path);
 }
+
+// ==================== BUG-20261211-005：host 回调 C ABI panic 屏障 ====================
+// 回调体 panic 的 unwind 穿 extern "C" 边界 = 宿主进程 abort。屏障机制级回归锁
+// 在 ffi_barrier/tests.rs；这里经 vtable 函数指针打真实回调 host_log——
+// subscriber 在 event 内 panic 即一次真实的回调体 panic（屏障缺失时本测试
+// 直接 abort 测试进程，是进程级红不是断言红）。
+
+/// event 落盘即 panic 的 subscriber。
+struct PanickingSubscriber;
+
+impl tracing::Subscriber for PanickingSubscriber {
+    fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, _event: &tracing::Event<'_>) {
+        panic!("subscriber exploded");
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[test]
+fn log_callback_survives_panicking_subscriber() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    let log = hs.log.unwrap();
+    let tag = CString::new("tag").unwrap();
+    let msg = CString::new("hello").unwrap();
+
+    // vtable 函数指针直调真实回调；with_default 是线程级作用域，并行安全。
+    tracing::subscriber::with_default(PanickingSubscriber, || {
+        for lvl in 0..6 {
+            log(lvl, tag.as_ptr(), msg.as_ptr());
+        }
+    });
+
+    // 屏障拦下 panic 后回调仍可用（没有毒化任何进程级状态）。
+    log(2, tag.as_ptr(), msg.as_ptr());
+}

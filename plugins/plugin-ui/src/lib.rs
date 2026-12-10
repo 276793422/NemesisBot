@@ -8,9 +8,13 @@
 //!
 //! All content (HTML, URLs, init scripts) is provided by the host process.
 //!
+//! 导出体内 panic 不穿 C 边界（BUG-20261211-005）：整型导出兜底 `PLUGIN_ERR_PANIC`（6），
+//! 可用性探测兜底 0、指针导出兜底 NULL，void 导出吞掉并留痕——宿主进程不 abort。
+//!
 //! Build: `cargo build --release` → plugin-ui.dll
 //! Place alongside nemesisbot.exe in plugins/ subdirectory.
 
+mod ffi_barrier;
 mod host_services;
 
 #[cfg(not(target_os = "linux"))]
@@ -25,6 +29,7 @@ mod appindicator_glib;
 #[cfg(target_os = "linux")]
 mod tray;
 
+use ffi_barrier::barrier;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicPtr, Ordering};
@@ -131,6 +136,8 @@ pub const PLUGIN_ERR_WEBVIEW2: i32 = 2;
 pub const PLUGIN_ERR_WINDOW: i32 = 3;
 /// Unknown window type.
 pub const PLUGIN_ERR_UNKNOWN_TYPE: i32 = 5;
+/// Internal panic caught at the C ABI boundary (export body panicked).
+pub const PLUGIN_ERR_PANIC: i32 = 6;
 
 // ---------------------------------------------------------------------------
 // C ABI exports — Unified Plugin Interface
@@ -144,6 +151,15 @@ pub const PLUGIN_ERR_UNKNOWN_TYPE: i32 = 5;
 /// Returns: 0 on success, negative error code on failure.
 #[no_mangle]
 pub unsafe extern "C" fn plugin_init(config_dir: *const c_char, host: *const HostServices) -> i32 {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("plugin_init", || unsafe {
+        plugin_init_impl(config_dir, host)
+    })
+    .unwrap_or(PLUGIN_ERR_PANIC)
+}
+
+/// [`plugin_init`] 的函数体（屏障壳内调用）。
+unsafe fn plugin_init_impl(config_dir: *const c_char, host: *const HostServices) -> i32 {
     // Store host pointer
     HOST_PTR.store(host as *mut HostServices, Ordering::SeqCst);
 
@@ -174,6 +190,12 @@ pub unsafe extern "C" fn plugin_init(config_dir: *const c_char, host: *const Hos
 /// Idempotent — safe to call multiple times.
 #[no_mangle]
 pub extern "C" fn plugin_free() {
+    // BUG-20261211-005：导出 panic 屏障（void 导出——吞 + 留痕）。
+    barrier("plugin_free", plugin_free_impl);
+}
+
+/// [`plugin_free`] 的函数体（屏障壳内调用）。
+fn plugin_free_impl() {
     HOST_PTR.store(std::ptr::null_mut(), Ordering::SeqCst);
     log_msg(2, "plugin_free: resources released");
 }
@@ -187,6 +209,12 @@ pub extern "C" fn plugin_free() {
 /// Returns: 1 = available, 0 = not available.
 #[no_mangle]
 pub extern "C" fn plugin_check_available() -> i32 {
+    // BUG-20261211-005：导出 panic 屏障，兜底 0（不可用——保守）。
+    barrier("plugin_check_available", plugin_check_available_impl).unwrap_or(0)
+}
+
+/// [`plugin_check_available`] 的函数体（屏障壳内调用）。
+fn plugin_check_available_impl() -> i32 {
     #[cfg(target_os = "windows")]
     {
         use std::path::PathBuf;
@@ -218,6 +246,12 @@ pub extern "C" fn plugin_check_available() -> i32 {
 /// The returned pointer is valid for the lifetime of the DLL.
 #[no_mangle]
 pub extern "C" fn plugin_get_version() -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障，兜底 NULL。
+    barrier("plugin_get_version", plugin_get_version_impl).unwrap_or(std::ptr::null())
+}
+
+/// [`plugin_get_version`] 的函数体（屏障壳内调用）。
+fn plugin_get_version_impl() -> *const c_char {
     static VERSION: std::sync::OnceLock<CString> = std::sync::OnceLock::new();
     let cstr = VERSION.get_or_init(|| CString::new(PLUGIN_VERSION).unwrap());
     cstr.as_ptr()
@@ -232,6 +266,15 @@ pub extern "C" fn plugin_get_version() -> *const c_char {
 /// This function blocks until the window is closed or `plugin_request_close()` is called.
 #[no_mangle]
 pub extern "C" fn plugin_create_window(config_json: *const c_char) -> i32 {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("plugin_create_window", || {
+        plugin_create_window_impl(config_json)
+    })
+    .unwrap_or(PLUGIN_ERR_PANIC)
+}
+
+/// [`plugin_create_window`] 的函数体（屏障壳内调用）。
+fn plugin_create_window_impl(config_json: *const c_char) -> i32 {
     // Reset close flag for this invocation
     CLOSE_REQUESTED.store(false, Ordering::SeqCst);
 
@@ -287,6 +330,12 @@ pub extern "C" fn plugin_create_window(config_json: *const c_char) -> i32 {
 /// will detect this flag and close the window.
 #[no_mangle]
 pub extern "C" fn plugin_request_close() {
+    // BUG-20261211-005：导出 panic 屏障（void 导出——吞 + 留痕）。
+    barrier("plugin_request_close", plugin_request_close_impl);
+}
+
+/// [`plugin_request_close`] 的函数体（屏障壳内调用）。
+fn plugin_request_close_impl() {
     CLOSE_REQUESTED.store(true, Ordering::SeqCst);
 }
 
@@ -296,6 +345,15 @@ pub extern "C" fn plugin_request_close() {
 /// handler when the parent wants to deduplicate windows).
 #[no_mangle]
 pub extern "C" fn plugin_request_bring_to_front() {
+    // BUG-20261211-005：导出 panic 屏障（void 导出——吞 + 留痕）。
+    barrier(
+        "plugin_request_bring_to_front",
+        plugin_request_bring_to_front_impl,
+    );
+}
+
+/// [`plugin_request_bring_to_front`] 的函数体（屏障壳内调用）。
+fn plugin_request_bring_to_front_impl() {
     // Set the flag for the event loop's periodic check — the GTK/tao window
     // must only be touched from the main thread, and both window backends
     // poll this flag there (window.rs / window_gtk.rs). Called from the
@@ -311,6 +369,16 @@ pub extern "C" fn plugin_request_bring_to_front() {
 /// The returned pointer is valid until the next call to `plugin_create_window()`.
 #[no_mangle]
 pub extern "C" fn plugin_get_approval_result() -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障，兜底 NULL（= 无结果，宿主按拒绝处置）。
+    barrier(
+        "plugin_get_approval_result",
+        plugin_get_approval_result_impl,
+    )
+    .unwrap_or(std::ptr::null())
+}
+
+/// [`plugin_get_approval_result`] 的函数体（屏障壳内调用）。
+fn plugin_get_approval_result_impl() -> *const c_char {
     let guard = APPROVAL_RESULT.lock().unwrap_or_else(|e| e.into_inner());
     match guard.as_ref() {
         Some(cstr) => cstr.as_ptr(),

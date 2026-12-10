@@ -27,6 +27,7 @@ use std::os::raw::{c_char, c_int};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use nemesis_plugin::ffi_barrier::barrier;
 use nemesis_plugin::vm_display::{
     HOST_VM_DISPLAY_ABI_VERSION, HOST_VM_DISPLAY_ABI_VERSION as ABI, HostVmDisplayVTable,
     INIT_SYMBOL, PORT_QUERY_ERR_INTERNAL, PORT_QUERY_ERR_NO_DISPLAY, PORT_QUERY_ERR_NOT_RUNNING,
@@ -67,28 +68,36 @@ static LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 // ---------------------------------------------------------------------------
 // vtable 函数实现（extern "C"，读模块级静态）
 // ---------------------------------------------------------------------------
+// BUG-20261211-005：每个回调包 panic 屏障——回调体 panic 的 unwind 会穿
+// extern "C" 边界把 gateway 整个 abort。
 
 extern "C" fn host_log(level: i32, tag: *const c_char, msg: *const c_char) {
     // tracing target 必须字面量——tag 并入消息体（插件 tag 保留可观测）。
-    let tag = unsafe { CStr::from_ptr(tag) }.to_string_lossy();
-    let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
-    match level {
-        0 => tracing::trace!(target: "plugin_vm", "[{tag}] {msg}"),
-        1 => tracing::debug!(target: "plugin_vm", "[{tag}] {msg}"),
-        2 => tracing::info!(target: "plugin_vm", "[{tag}] {msg}"),
-        3 => tracing::warn!(target: "plugin_vm", "[{tag}] {msg}"),
-        _ => tracing::error!(target: "plugin_vm", "[{tag}] {msg}"),
-    }
+    barrier("plugin_vm host_log", || {
+        let tag = unsafe { CStr::from_ptr(tag) }.to_string_lossy();
+        let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
+        match level {
+            0 => tracing::trace!(target: "plugin_vm", "[{tag}] {msg}"),
+            1 => tracing::debug!(target: "plugin_vm", "[{tag}] {msg}"),
+            2 => tracing::info!(target: "plugin_vm", "[{tag}] {msg}"),
+            3 => tracing::warn!(target: "plugin_vm", "[{tag}] {msg}"),
+            _ => tracing::error!(target: "plugin_vm", "[{tag}] {msg}"),
+        }
+    });
 }
 
 extern "C" fn host_get_workspace_dir(buf: *mut c_char, buf_len: usize) -> i32 {
-    let Some(ws) = WORKSPACE_ROOT.get() else {
-        return -1;
-    };
-    let Some(s) = ws.to_str() else {
-        return -1;
-    };
-    write_cstr(buf, buf_len, s)
+    // panic 兜底 -1（契约既有「workspace 不可得」词汇内，屏障已留痕）。
+    barrier("plugin_vm host_get_workspace_dir", || {
+        let Some(ws) = WORKSPACE_ROOT.get() else {
+            return -1;
+        };
+        let Some(s) = ws.to_str() else {
+            return -1;
+        };
+        write_cstr(buf, buf_len, s)
+    })
+    .unwrap_or(-1)
 }
 
 /// C 字符串写入（截断 = -1，与 HostServices.get_workspace_dir 同款约定）。
@@ -108,34 +117,40 @@ fn write_cstr(buf: *mut c_char, buf_len: usize, s: &str) -> i32 {
 }
 
 extern "C" fn host_display_port_query(agent_id: *const c_char) -> i32 {
-    let Some(sup) = SUPERVISOR.get() else {
-        return PORT_QUERY_ERR_INTERNAL;
-    };
-    if agent_id.is_null() {
-        return PORT_QUERY_ERR_UNKNOWN;
-    }
-    let agent = unsafe { CStr::from_ptr(agent_id) }.to_string_lossy();
-    // registry 记录是显示端口的落盘真相源（spawn 时写入）；运行闸 = 槽内
-    // 在册（VM 停了端口就没了，不在槽内一律报未运行）。
-    let running: std::collections::HashSet<String> = sup.running_agents().into_iter().collect();
-    if !running.contains(agent.as_ref()) {
-        return PORT_QUERY_ERR_NOT_RUNNING;
-    }
-    for (record, is_running) in sup.instance_status_all() {
-        if record.agent_id == agent && is_running {
-            return match record.display_port {
-                Some(port) => port as i32,
-                None => PORT_QUERY_ERR_NO_DISPLAY,
-            };
+    // panic 兜底 PORT_QUERY_ERR_INTERNAL（契约既有「supervisor 不可得」词汇）。
+    barrier("plugin_vm host_display_port_query", || {
+        let Some(sup) = SUPERVISOR.get() else {
+            return PORT_QUERY_ERR_INTERNAL;
+        };
+        if agent_id.is_null() {
+            return PORT_QUERY_ERR_UNKNOWN;
         }
-    }
-    PORT_QUERY_ERR_UNKNOWN
+        let agent = unsafe { CStr::from_ptr(agent_id) }.to_string_lossy();
+        // registry 记录是显示端口的落盘真相源（spawn 时写入）；运行闸 = 槽内
+        // 在册（VM 停了端口就没了，不在槽内一律报未运行）。
+        let running: std::collections::HashSet<String> = sup.running_agents().into_iter().collect();
+        if !running.contains(agent.as_ref()) {
+            return PORT_QUERY_ERR_NOT_RUNNING;
+        }
+        for (record, is_running) in sup.instance_status_all() {
+            if record.agent_id == agent && is_running {
+                return match record.display_port {
+                    Some(port) => port as i32,
+                    None => PORT_QUERY_ERR_NO_DISPLAY,
+                };
+            }
+        }
+        PORT_QUERY_ERR_UNKNOWN
+    })
+    .unwrap_or(PORT_QUERY_ERR_INTERNAL)
 }
 
 extern "C" fn host_audit_event(event: *const c_char, detail: *const c_char) {
-    let event = unsafe { CStr::from_ptr(event) }.to_string_lossy();
-    let detail = unsafe { CStr::from_ptr(detail) }.to_string_lossy();
-    tracing::info!(target: "plugin_vm", "[audit] {event} {detail}");
+    barrier("plugin_vm host_audit_event", || {
+        let event = unsafe { CStr::from_ptr(event) }.to_string_lossy();
+        let detail = unsafe { CStr::from_ptr(detail) }.to_string_lossy();
+        tracing::info!(target: "plugin_vm", "[audit] {event} {detail}");
+    });
 }
 
 fn build_vtable() -> HostVmDisplayVTable {
@@ -223,7 +238,7 @@ pub fn load_plugin_vm(
         if rc != 0 {
             return LoadOutcome::Rejected(format!(
                 "plugin_vm_display_init 失败（rc={rc}）：-2 = host ABI 不匹配（插件过旧/过新，\
-                 双向闸拒绝）"
+                 双向闸拒绝） / -3 = 内部失败（含 panic 屏障兜底，见插件 stderr）"
             ));
         }
         // ---- 双向闸 host 侧半边 ----

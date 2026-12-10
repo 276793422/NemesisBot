@@ -32,6 +32,7 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::RwLock;
 
+use nemesis_plugin::ffi_barrier::barrier;
 use nemesis_plugin::mail::{
     self, HOST_MAIL_ABI_VERSION, HostMailVTable, MAIL_ABI_VERSION_SYMBOL, MAIL_ADDR_ADD_SYMBOL,
     MAIL_ADDR_LIST_SYMBOL, MAIL_ADDR_REMOVE_SYMBOL, MAIL_DELETE_SYMBOL, MAIL_INIT_SYMBOL,
@@ -102,31 +103,39 @@ pub fn set_audit_sink(sink: AuditSink) {
 // ---------------------------------------------------------------------------
 // vtable 函数实现（extern "C"，读模块级静态）
 // ---------------------------------------------------------------------------
+// BUG-20261211-005：每个回调包 panic 屏障——sink 闭包（审计链/WS push）在
+// 插件线程上 panic，unwind 会穿 extern "C" 边界把 gateway 整个 abort。
 
 extern "C" fn host_log(level: i32, tag: *const c_char, msg: *const c_char) {
     // tracing target 必须字面量——tag 并入消息体（转发不落盘，
     // 插件不落自己的日志文件）。
-    let tag = unsafe { CStr::from_ptr(tag) }.to_string_lossy();
-    let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
-    match level {
-        MAIL_LOG_TRACE => tracing::trace!(target: "plugin_mail", "[{tag}] {msg}"),
-        MAIL_LOG_DEBUG => tracing::debug!(target: "plugin_mail", "[{tag}] {msg}"),
-        MAIL_LOG_INFO => tracing::info!(target: "plugin_mail", "[{tag}] {msg}"),
-        MAIL_LOG_WARN => tracing::warn!(target: "plugin_mail", "[{tag}] {msg}"),
-        _ => tracing::error!(target: "plugin_mail", "[{tag}] {msg}"),
-    }
+    barrier("plugin_mail host_log", || {
+        let tag = unsafe { CStr::from_ptr(tag) }.to_string_lossy();
+        let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
+        match level {
+            MAIL_LOG_TRACE => tracing::trace!(target: "plugin_mail", "[{tag}] {msg}"),
+            MAIL_LOG_DEBUG => tracing::debug!(target: "plugin_mail", "[{tag}] {msg}"),
+            MAIL_LOG_INFO => tracing::info!(target: "plugin_mail", "[{tag}] {msg}"),
+            MAIL_LOG_WARN => tracing::warn!(target: "plugin_mail", "[{tag}] {msg}"),
+            _ => tracing::error!(target: "plugin_mail", "[{tag}] {msg}"),
+        }
+    });
 }
 
 /// home 根回调（契约：邮件库 = `<home>/mail/`，插件自拼子目录——结构性
 /// 隔离的路径锚点）。返回写入字节数（>0 成功 / -1 缓冲不足）。
+/// panic 兜底 -1（契约既有「home 不可得」词汇内，屏障已留痕）。
 extern "C" fn host_get_home_dir(buf: *mut c_char, buf_len: usize) -> i32 {
-    let Some(home) = HOME_ROOT.get() else {
-        return -1;
-    };
-    let Some(s) = home.to_str() else {
-        return -1;
-    };
-    write_cstr(buf, buf_len, s)
+    barrier("plugin_mail host_get_home_dir", || {
+        let Some(home) = HOME_ROOT.get() else {
+            return -1;
+        };
+        let Some(s) = home.to_str() else {
+            return -1;
+        };
+        write_cstr(buf, buf_len, s)
+    })
+    .unwrap_or(-1)
 }
 
 /// C 字符串写入（截断 = -1，roaming 同款约定——契约同文长度语义勿改）。
@@ -148,39 +157,45 @@ fn write_cstr(buf: *mut c_char, buf_len: usize, s: &str) -> i32 {
 extern "C" fn host_audit_event(event: *const c_char, detail: *const c_char) {
     // 审计事件分发：槽在 = 进安全审计链（gateway 注入 append_direct_audit_event
     // 闭包）；槽空 = tracing 留痕（链未启用/测试形态——事件不丢形态）。
-    let event = unsafe { CStr::from_ptr(event) }
-        .to_string_lossy()
-        .into_owned();
-    let detail = unsafe { CStr::from_ptr(detail) }
-        .to_string_lossy()
-        .into_owned();
-    let sink = AUDIT_SINK.read().clone();
-    match sink {
-        Some(f) => f(&event, &detail),
-        None => tracing::info!(target: "plugin_mail", "[audit] {event} {detail}"),
-    }
+    barrier("plugin_mail host_audit_event", || {
+        let event = unsafe { CStr::from_ptr(event) }
+            .to_string_lossy()
+            .into_owned();
+        let detail = unsafe { CStr::from_ptr(detail) }
+            .to_string_lossy()
+            .into_owned();
+        let sink = AUDIT_SINK.read().clone();
+        match sink {
+            Some(f) => f(&event, &detail),
+            None => tracing::info!(target: "plugin_mail", "[audit] {event} {detail}"),
+        }
+    });
 }
 
 extern "C" fn host_notify_mail_in(meta_json: *const c_char) {
-    let meta = unsafe { CStr::from_ptr(meta_json) }
-        .to_string_lossy()
-        .into_owned();
-    let sink = NOTIFY_IN_SINK.read().clone();
-    match sink {
-        Some(f) => f(&meta),
-        None => tracing::info!(target: "plugin_mail", "[mail_in] {meta}"),
-    }
+    barrier("plugin_mail host_notify_mail_in", || {
+        let meta = unsafe { CStr::from_ptr(meta_json) }
+            .to_string_lossy()
+            .into_owned();
+        let sink = NOTIFY_IN_SINK.read().clone();
+        match sink {
+            Some(f) => f(&meta),
+            None => tracing::info!(target: "plugin_mail", "[mail_in] {meta}"),
+        }
+    });
 }
 
 extern "C" fn host_notify_mail_sent(result_json: *const c_char) {
-    let result = unsafe { CStr::from_ptr(result_json) }
-        .to_string_lossy()
-        .into_owned();
-    let sink = NOTIFY_SENT_SINK.read().clone();
-    match sink {
-        Some(f) => f(&result),
-        None => tracing::info!(target: "plugin_mail", "[mail_sent] {result}"),
-    }
+    barrier("plugin_mail host_notify_mail_sent", || {
+        let result = unsafe { CStr::from_ptr(result_json) }
+            .to_string_lossy()
+            .into_owned();
+        let sink = NOTIFY_SENT_SINK.read().clone();
+        match sink {
+            Some(f) => f(&result),
+            None => tracing::info!(target: "plugin_mail", "[mail_sent] {result}"),
+        }
+    });
 }
 
 /// 契约要求 vtable 进程生命周期有效（宿主 static）——static 构造。
@@ -437,7 +452,7 @@ pub fn load_mail_plugin(home: &Path, config_dir: &Path) -> MailLoadOutcome {
     if let Err(e) = handle.init(&HOST_VTABLE, &config_json) {
         let msg = format!(
             "mail_init 失败：{e}（-1 空指针 / -2 ABI 失配 / -3 配置解析失败 / \
-             -4 home 不可得 / -5 runtime 创建失败）"
+             -4 home 不可得 / -5 runtime 创建失败 / -6 panic 屏障兜底）"
         );
         tracing::error!("[plugin-mail] {msg}");
         return MailLoadOutcome::Rejected(msg);
