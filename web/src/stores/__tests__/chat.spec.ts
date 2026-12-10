@@ -1270,7 +1270,7 @@ describe('chat store serverBusy (会话列表实时状态)', () => {
 
   it('ignores null/empty sid', () => {
     const store = useChatStore()
-    // @ts-expect-error 防御面：null sid 不炸
+    // null sid 类型即合法（签名 string|null），此处验证运行时防御面不炸
     store.setServerBusy(null, true)
     expect(Object.keys(store.serverBusyBySid)).toHaveLength(0)
   })
