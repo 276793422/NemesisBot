@@ -1583,8 +1583,9 @@ pub fn patch_last_user_row_images(session_key: &str, images: &[String]) {
         return;
     };
     let n = truncate_chat_log_rows(session_key, &rows);
-    // 调用方同款全量校验（n != cut）：原子写失败返回 0，序列化跳行使
-    // n < len——任一非全量都视为回补未生效（对齐「不做部分改写」契约）。
+    // 调用方同款全量校验（n != cut）：原子写失败/前置读取拒绝返回
+    // usize::MAX 未生效哨兵（BUG-20261211-007），序列化跳行使 n < len
+    // ——任一非全量都视为回补未生效（对齐「不做部分改写」契约）。
     if n != rows.len() {
         tracing::warn!(
             "[chat_log] user 行 images 回补未全量落盘（{n}/{} 行）: {session_key}",
@@ -1631,6 +1632,13 @@ fn read_plain_lines_for_ledger(path: &std::path::Path) -> Result<Vec<String>, St
         .map_err(|e| format!("read: {e}"))
 }
 
+/// 原位截断/重写会话日志（verbatim 保留 kept 行，被删行全文入账）。
+///
+/// 返回实写行数；**前置读取拒绝或原子写失败 = `usize::MAX` 未生效哨兵**
+/// （BUG-20261211-007：0 是「写 0 行成功」的合法值——空 kept 清空、以及
+/// cut=0 调用方（undo_last_turn 单轮会话 / rewind_before_message 首轮
+/// 重新生成）的 `n != cut` 等式校验拿 0 会把「未生效」误判成功。哨兵
+/// 只在失败臂出现，既有等式校验天然拦截，重试安全）。
 pub fn truncate_chat_log_rows(session_key: &str, kept: &[Value]) -> usize {
     let path = log_path(session_key);
     if let Some(parent) = path.parent() {
@@ -1642,8 +1650,12 @@ pub fn truncate_chat_log_rows(session_key: &str, kept: &[Value]) -> usize {
     // 可比（信封逐行新 nonce，密文形态永不字节相等；不解密则保留行也
     // 会被误记「被删」），被删行全文按明文入账（与加密前语义一致）。
     // BUG-20261211-001：前置读取 fail-closed——open 失败或读行 IO Err 时
-    // 拒绝重写（return 0 = 未生效，调用方按 commit_failed/未生效处理，
-    // 重试安全）。旧形态 unwrap_or_default + map_while 截断后照常覆写：
+    // 拒绝重写（BUG-20261211-007：失败臂返回 usize::MAX 未生效哨兵，不是
+    // 0——0 是「写 0 行」的合法成功值，cut=0 调用方（rewind_last_turn
+    // 单轮会话 / rewind_before_message 首轮重新生成）拿 0 与成功不可区分
+    // → checkpoint 退役/store 清缓存/谱系落账照跑而 jsonl 未动 = 状态
+    // 分裂。哨兵只可能出现在失败臂，调用方既有 `n != cut` 等式校验天然
+    // 拦截）。旧形态 unwrap_or_default + map_while 截断后照常覆写：
     // AV 瞬时锁窗穿越（open 失败→锁释放→原子写成功）= 原行丢失且账本
     // 零/缺记录，与上方「永不丢已提交数据」保障直接矛盾。
     let raw_lines: Vec<String> = match read_plain_lines_for_ledger(&path) {
@@ -1657,7 +1669,7 @@ pub fn truncate_chat_log_rows(session_key: &str, kept: &[Value]) -> usize {
                 "chat_log",
                 format!("truncate pre-read failed: {} ({e})", path.display()),
             );
-            return 0;
+            return usize::MAX;
         }
     };
     let kept_lines: Vec<String> = kept
@@ -1700,7 +1712,8 @@ pub fn truncate_chat_log_rows(session_key: &str, kept: &[Value]) -> usize {
             "chat_log",
             format!("truncate rewrite failed: {} ({e})", path.display()),
         );
-        return 0;
+        // BUG-20261211-007：失败臂同哨兵（0 是「写 0 行成功」合法值）。
+        return usize::MAX;
     }
     // rename 生效后才记账（截断真正发生）。原行按序与 kept 序列化串
     // 前缀匹配；未匹配上的 = 被删行，全文（含解析不出 JSON 的裸行）入账。

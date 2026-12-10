@@ -218,11 +218,12 @@ fn truncate_chat_log_rows_keeps_subset_then_clears() {
 
 /// truncate_chat_log_rows：前置读取 fail-closed（BUG-20261211-001）——
 /// log_path 为目录时两平台必走拒绝臂（Windows open 目录 Err；Linux open
-/// 成功但读行 EISDIR Err）→ 0 且原位不动、不留 tmp。（旧注释「rename
-/// 失败臂」在 pre-read 拒绝防线后不再可达，rename 失败语义由
-/// write_file_atomic 自身测试覆盖。）
+/// 成功但读行 EISDIR Err）→ usize::MAX 未生效哨兵（BUG-20261211-007：
+/// 0 是「写 0 行成功」合法值，哨兵才与成功不可区分）且原位不动、不留
+/// tmp。（旧注释「rename 失败臂」在 pre-read 拒绝防线后不再可达，
+/// rename 失败语义由 write_file_atomic 自身测试覆盖。）
 #[test]
-fn truncate_pre_read_failure_returns_zero() {
+fn truncate_pre_read_failure_rejects_rewrite() {
     let key = cov_key("trunc_dir");
     delete_chat_log(&key);
     append_chat_log(&key, "user", "keep me");
@@ -233,7 +234,7 @@ fn truncate_pre_read_failure_returns_zero() {
     std::fs::write(path.join("cov_guard"), b"x").expect("guard file");
 
     let kept = vec![serde_json::json!({"role": "user", "content": "x"})];
-    assert_eq!(truncate_chat_log_rows(&key, &kept), 0);
+    assert_eq!(truncate_chat_log_rows(&key, &kept), usize::MAX);
     // 拒绝臂断言现场：目录原样在位（清空/重写未执行），无 tmp 残留。
     assert!(path.join("cov_guard").exists(), "目录被破坏（重写误执行）");
     let tmp_left = std::fs::read_dir(path.parent().expect("parent"))
