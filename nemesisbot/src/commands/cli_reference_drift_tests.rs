@@ -5,7 +5,10 @@
 //! 不变量（nemesis-agent 的 `cli_overview`/`cli_detail` 手写目录 vs 实际 CLI）：
 //! 1. 每个非 hidden 顶层命令名在概览文本中出现（词边界）；
 //! 2. `cli_detail(name)` 对每个非 hidden 顶层命令返回 Ok（match 臂在场）；
-//! 3. 每个非 hidden 顶层命令的直接子命令名在对应详情文本中出现（词边界）。
+//! 3. 每个非 hidden 子命令名在对应详情文本中出现（词边界）——含**嵌套
+//!    子命令组递归**（depth-3+，如 `scanner clamav install` /
+//!    `cluster roaming trust-add` / `forge insights promote`；目录按顶层
+//!    命令单臂承载全树，BUG-20261210-023 从两层断言递归化）。
 //!
 //! 新增/改名命令漏更新目录时本测试红——把 mcp.rs 里「Keep data in sync」
 //! 的注释自警变成机器闸。默认 feature 集 = 全量构建，本测试即覆盖全命令面。
@@ -35,6 +38,28 @@ fn contains_word(haystack: &str, word: &str) -> bool {
         from = at + 1;
     }
     false
+}
+
+/// 递归断言（BUG-20261210-023）：嵌套子命令组（depth-3+，如
+/// `scanner clamav install` / `forge insights promote`）的每个非 hidden
+/// 子命令名同样出现在根命令的 cli_detail 文本里——目录按顶层命令单臂
+/// 承载全树，两层断言对三级组是盲区（015 型漂移可在深度 3 静默复发）。
+fn assert_subcommand_word(
+    detail: &str,
+    root: &str,
+    cmd: &clap::Command,
+    problems: &mut Vec<String>,
+) {
+    let sub_name = cmd.get_name();
+    if cmd.is_hide_set() || sub_name == "help" {
+        return;
+    }
+    if !contains_word(detail, sub_name) {
+        problems.push(format!("cli_detail[{root}] 缺子命令 `{sub_name}`"));
+    }
+    for nested in cmd.get_subcommands() {
+        assert_subcommand_word(detail, root, nested, problems);
+    }
 }
 
 #[test]
@@ -86,13 +111,7 @@ fn cli_reference_catalog_covers_all_commands() {
         match nemesis_agent::loop_tools::cli_detail(name) {
             Ok(detail) => {
                 for sub in cmd.get_subcommands() {
-                    let sub_name = sub.get_name();
-                    if sub.is_hide_set() || sub_name == "help" {
-                        continue;
-                    }
-                    if !contains_word(&detail, sub_name) {
-                        problems.push(format!("cli_detail[{name}] 缺子命令 `{sub_name}`"));
-                    }
+                    assert_subcommand_word(&detail, name, sub, &mut problems);
                 }
             }
             Err(_) => problems.push(format!("cli_detail 缺命令 `{name}` 的臂")),

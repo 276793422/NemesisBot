@@ -60,9 +60,18 @@ security-compliance = [
 # 列出 = customize check 门 DEFAULT-DRIFT 对账面（fresh .config 从 manifest
 # 播种 compliance=true 后，export validate 依赖 security-compliance 同开
 # ——两者默认值必须恒等，否则默认流程 fail-closed 拒导出）。
-# ⚠ TUI 单开 compliance 不开 security-compliance = 编译必炸（bot cfg
-# 块引用 compliance-gated crate API）——要关就两个一起关。
-compliance = []
+# ⚠ 单开 compliance 曾编译必炸——BUG-20261210-024 已补家族透传修复。
+compliance = [
+    "dep:nemesis-security",
+    "nemesis-security/compliance",
+    "nemesis-agent/compliance",
+    # `?` 条件转发：optional dep，裁剪态（dep 不在图）静默跳过，不隐式拉回。
+    "nemesis-cluster?/compliance",
+    "nemesis-web/compliance",
+    "nemesis-utils/compliance",
+    "nemesis-prompts/compliance",
+    "nemesis-tools/compliance",
+]
 
 # Optional subsystems (on by default = current full build; drop with --no-default-features)
 migrate = ["dep:nemesis-migrate"]

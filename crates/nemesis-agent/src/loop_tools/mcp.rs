@@ -470,13 +470,24 @@ pub fn cli_detail(command: &str) -> Result<String, String> {
 
   identity <操作>               节点身份管理:
     show                        显示运行时身份（peers.toml [node] 段 + 覆盖态）
+    edit                        从模板创建身份供编辑（打印文件路径）
+    reset                       重置为默认身份
 
   firewall <操作>               集群端口防火墙规则管理
 
   node                          启动轻量集群节点（发现+RPC，无 LLM）
     --id / --port / --name / --role / --category
 
-  roaming <操作>                iroh 跨网漫游管理（身份密钥归 `quic keygen`）
+  roaming <操作>                iroh 跨网漫游管理（身份密钥归 `quic keygen`）:
+    status / enable / disable   状态/启用/停用
+    trust-add <node_id>         节点入信任簿（写盘即激活互信 allowlist regime）
+    trust-list                  信任簿全量（trusted/revoked + regime 状态）
+    revoke <node_id>            吊销节点（不采信 announce / 拒新连接 / 出站 veto）
+    unrevoke <node_id>          撤销吊销（重信需显式 trust-add）
+    mandate-list                mandate 公钥钉存全量（L13-a）
+    mandate-pin <node_id> <pubkey>  强制钉存/轮换 mandate 公钥
+    mandate-revoke <node_id>    吊销 mandate 公钥（一票否决验签）
+    mandate-unrevoke <node_id>  撤销 mandate 吊销（pin 保留）
 
   peers <操作>                  管理对等节点:
     list / add / remove / enable / disable
@@ -540,14 +551,17 @@ pub fn cli_detail(command: &str) -> Result<String, String> {
     status / enable / disable
     history --limit <N>
 
-  learn [话题]                  学习对话（扫描→组包→四阶段对话→沉淀）
+  learn run                     手动触发学习对话（扫描→组包→四阶段对话→沉淀）
   test <技能> [--test 名]       技能行为回归测试（A 线回归网；无 tests 段诚实跳过）
   replay-extract                turn WAL 失败记录提取为重放用例（C 线）
   replay-list                   列出重放用例（pending/confirmed）
   replay-confirm [名]           确认 pending 用例入回归集
   replay-run                    重放已确认失败用例（断言零错误）
   optimize <技能> --op <算子>   微优化候选生成（D 线；reorder_constraints/add_example/clarify_constraints/inject_failure_case）
-  insights <操作>               洞察台账管理
+  insights <操作>               洞察台账管理:
+    list [--status all|candidate|active|retired]  列台账
+    promote <id>                候选 → active（人工权威面）
+    veto <id>                   否决 → retired（同指纹再提案永久压制）
 
 示例:
   nemesisbot forge status
@@ -607,7 +621,9 @@ pub fn cli_detail(command: &str) -> Result<String, String> {
   deny <id> [原因]              拒绝待审批操作
   pending                       列出待审批操作
 
-  scanner <操作>                病毒扫描引擎管理（独立 `scanner` 命令更全）
+  scanner <操作>                病毒扫描引擎管理（独立 `scanner` 命令更全）:
+    list / add / remove / check / install
+    clamav <install|enable|disable|update|test|info>  ClamAV 引擎组
   approvals <操作>              审批记忆规则表:
     list / clear                「总是允许」落盘规则（approval_rules.json）
 
@@ -805,7 +821,10 @@ LLM 日志:
 用法: `nemesisbot agent <子命令>`
 
 子命令:
-  set    设置 agent 配置项"#
+  set <配置项>                  设置 agent 配置:
+    llm <vendor/model>          设默认对话模型
+    concurrent-mode <reject|queue|steer> [--queue-size N]
+                                并发消息模式（queue/steer 档可选队列容量）"#
             .to_string()),
 
         "assets" => Ok(r#"## assets — 资产盘点快照 / AI-BOM（只读）
@@ -919,7 +938,7 @@ LLM 日志:
   status            DLL 在场/总闸/名册/句柄（只读）
   list              列出邮件（可过滤）
   send              发送邮件（正文来自 --body 或 --stdin）
-  addr <操作>       地址簿管理"#
+  addr <操作>       地址簿管理: add <地址> / remove <地址> / list"#
             .to_string()),
 
         "autopilot" => Ok(r#"## autopilot — 看板定时建单规则（cron 触发）
@@ -993,7 +1012,9 @@ LLM 日志:
   register           注册系统集成（ARP 卸载面板/开机自启/快捷方式；逐项 best-effort）
   unregister         注销系统集成（幂等）
   status             查看集成状态（ARP/自启/快捷方式各条目）
-  cert               信任根证书库管理（独立操作，默认永不安装）"#
+  cert <操作>        信任根证书库管理（独立操作，默认永不安装）:
+    install <cert> / uninstall <cert> / status <cert>
+    （install 触发系统确认框；Windows=HKCU Root，Linux 需 root）"#
             .to_string()),
 
         "vm" => Ok(r#"## vm — VM 环境自举（QEMU）
@@ -1030,7 +1051,13 @@ config `ziwei.enabled` 运行闸默认关。
 
 子命令:
   list / show <名>           Profile 列表 / 详情
-  setup                      进入配置期（步骤化子命令）
+  setup <步骤>               进入配置期（步骤化子命令，全部经 gateway /api/internal 转发）:
+    select-target <目标>       第 1 步：选目标进程（exe 名或 PID）
+    snapshot / analyze         第 2/3 步：内存快照 / 分析
+    diff / candidates          第 4a/4b 步：差分窗口 / 定位候选清单
+    annotate <rva> <语义名>    第 5a 步：标注函数（锚 pattern/imm/conv/note 可选）
+    define-struct <file> / define-tool <file>   第 5b/5c 步：定义结构 / 子工具
+    commit / abort             第 6 步：提交 draft / 放弃向导
   attach                     使用期附加（经 gateway 转发）
   detach                     卸载会话（降险动作）
   status                     活动会话列表
