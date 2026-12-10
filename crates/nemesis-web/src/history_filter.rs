@@ -10,6 +10,18 @@
 //! - 场景 B（reject 模式 turn 进行中）：history 不再排进项目 loop 的
 //!   串行队列，10s 前端围栏内必然应答。
 //!
+//! **执行形态（BUG-20261210-016）**：serve 以独立 tokio 任务分离派发，
+//! `inspect` 立即返回 `Intercepted`。web 入站泵
+//! （`process_messages_with_router`）是**单任务串行 while-let 循环**，
+//! 过滤器在泵内被 await——read_chat_log 是全文件扫描 + 全行 JSON 解析
+//! （BUG-20261102-302 定性：即使 limit=1 也要读完全文件算 total），大
+//! 日志（编码会话多 MB，IoT 端更慢）的读会把**全部连接的后续 web 入站**
+//! （任意会话的 chat.send）扣在泵里排队。分离派发后读时长只影响该条
+//! history 应答的到达时刻（前端按 request_id 关联 + HD 归属丢弃迟到帧），
+//! 不再横向耦合其他入站流量；并发读上限与 WSAPI 每请求独立 spawn 同口径
+//! （authenticated 面），出站帧经 bus.publish_outbound 汇合点不变。
+//! A1 seq 采样顺序（读历史**之后**采样环尾）保持在任务内部，语义不变。
+//!
 //! 解析/组装走 [`nemesis_agent::history`] 共享件（与 loop 内路径
 //! `handle_history_request` 同源，防漂移）；transport 走
 //! `bus.publish_outbound`（message_type="history"），与 loop 的
@@ -31,14 +43,18 @@ impl HistoryFilter {
     }
 
     /// 就地服务一条 history 请求（解析 → 读页 → 采样 → 组装 → 出站）。
-    async fn serve(&self, msg: &InboundMessage) {
+    ///
+    /// 关联函数 + owned 入参（BUG-20261210-016）：调用方以独立任务分离
+    /// 派发，future 必须 'static——bus 与消息所有权随任务迁移。
+    async fn serve(bus: std::sync::Arc<nemesis_bus::MessageBus>, msg: InboundMessage) {
         let req = match HistoryRequest::parse(&msg.content) {
             Ok(r) => r,
             Err(e) => {
                 // 与 loop 内路径同形态：诚实回空页（request_id=""、
                 // session_id=None → 空串），不静默丢。
                 warn!("[HistoryFilter] Failed to parse history request: {}", e);
-                self.publish(
+                Self::publish(
+                    &bus,
                     msg.chat_id.clone(),
                     "",
                     &Vec::<serde_json::Value>::new(),
@@ -90,7 +106,8 @@ impl HistoryFilter {
         // 同序——剔除推断的前提是 assistant 入环点在 chat_log 落盘之后）。
         let last_seq = crate::chat_event_log::latest_seq(&session_key);
 
-        let intercepted = self.publish(
+        let intercepted = Self::publish(
+            &bus,
             msg.chat_id.clone(),
             &req.request_id,
             &page,
@@ -104,14 +121,14 @@ impl HistoryFilter {
             info!(
                 session_key = %session_key,
                 total_count = total_count,
-                "[HistoryFilter] history served in-place（未进入 bus 扇出）"
+                "[HistoryFilter] history served（分离任务，未进入 bus 扇出）"
             );
         }
     }
 
     /// 组装并发布出站响应。返回 false = 组装失败（已 error!，无帧可发）。
     fn publish(
-        &self,
+        bus: &std::sync::Arc<nemesis_bus::MessageBus>,
         chat_id: String,
         request_id: &str,
         messages: &[serde_json::Value],
@@ -133,7 +150,7 @@ impl HistoryFilter {
             error!("[HistoryFilter] Failed to marshal history response");
             return false;
         };
-        self.bus.publish_outbound(OutboundMessage {
+        bus.publish_outbound(OutboundMessage {
             channel: "web".to_string(),
             chat_id,
             content,
@@ -159,7 +176,13 @@ impl Filter<InboundMessage> for HistoryFilter {
         if msg.metadata.get("request_type").map(String::as_str) != Some("history") {
             return FilterDecision::Pass;
         }
-        self.serve(msg).await;
+        // BUG-20261210-016：分离派发——泵串行循环内 await 大日志读会把
+        // 全部 web 入站扣队（详见模块头注释）。决策本身（Intercepted）
+        // 与读结果无关，立即返回；应答帧异步到达（request_id 关联 +
+        // HD 归属丢弃迟到帧，前端契约本就异步）。
+        let bus = self.bus.clone();
+        let msg = msg.clone();
+        tokio::spawn(async move { Self::serve(bus, msg).await });
         FilterDecision::Intercepted
     }
 }

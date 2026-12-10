@@ -509,6 +509,11 @@ impl ModelsHandler {
                     "vendor_filing": raw.get("vendor_filing").cloned().unwrap_or(serde_json::Value::Null),
                     "vendor_agreement": raw.get("vendor_agreement").cloned().unwrap_or(serde_json::Value::Null),
                     "vendor_data_source": raw.get("vendor_data_source").cloned().unwrap_or(serde_json::Value::Null),
+                    // 敏感级路由/驻留申报声明键（BUG-20261210-015 入口补齐）：
+                    // 投影（缺省 null = 未设）；写入面 models.update_field /
+                    // models.add 全构建可用。
+                    "data_class": raw.get("data_class").cloned().unwrap_or(serde_json::Value::Null),
+                    "region": raw.get("region").cloned().unwrap_or(serde_json::Value::Null),
                     // （扩展计划）：fallback 链声明（字符串数组，回显
                     // only——编辑走 config.json / attr 编辑器；装配点
                     // agent_factory::wrap_fallback_chain）。
@@ -725,6 +730,38 @@ impl ModelsHandler {
             )?;
             if let Some(pin) = vision {
                 entry["vision"] = serde_json::Value::String(pin);
+            }
+            // 敏感级路由/驻留申报声明键（BUG-20261210-015 入口补齐）：可选
+            // 显式提交，缺省不写键 = 未声明（data_class 不设限 / region 未
+            // 申报）。归一走统一定义 normalize_data_class_write /
+            // normalize_region_write（与 CLI add/set 命令、update_field 同源）；
+            // 非法值 loud 拒绝（与 stream 同形）。消费面（chat_guard_scan 双闸）
+            // 随合规增强包编译裁剪——vendor 三键同款闸：compliance 关时显式
+            // 提交 loud 拒绝（机制随包裁剪，不接受静默忽略——静默收键 =
+            // 以为设了闸其实放行）；空串/auto 归一为清除两态构建均无害。
+            let data_class = nemesis_types::capability::normalize_data_class_write(
+                data.get("data_class").unwrap_or(&serde_json::Value::Null),
+            )?;
+            let region = nemesis_types::capability::normalize_region_write(
+                data.get("region").unwrap_or(&serde_json::Value::Null),
+            )?;
+            #[cfg(not(feature = "compliance"))]
+            {
+                if data_class.is_some() || region.is_some() {
+                    return Err(
+                        "'data_class'/'region' require a compliance-feature build (security-compliance)"
+                            .to_string(),
+                    );
+                }
+            }
+            #[cfg(feature = "compliance")]
+            {
+                if let Some(c) = data_class {
+                    entry["data_class"] = serde_json::Value::String(c);
+                }
+                if let Some(r) = region {
+                    entry["region"] = serde_json::Value::String(r);
+                }
             }
             // 供应商合规档案三键（非空才写键，缺省条目零噪音——键缺席 =
             // 未备案语义，evidence 投影按覆盖度如实报告）。
@@ -1518,6 +1555,55 @@ impl ModelsHandler {
                     None => serde_json::Value::Null,
                 }
             }
+            "data_class" => {
+                // 敏感级路由声明键（BUG-20261210-015 入口补齐）：public|
+                // internal|sensitive 归一 canonical 小写；"auto"/空串/null =
+                // 清除（Null 哨兵移键 = 不设限）；未知值 loud 拒绝。归一走
+                // 统一定义 normalize_data_class_write（与 CLI add/set 命令、
+                // 读取侧 parse_data_class_field 同源）。mtime 重读族（tier/
+                // vision 同族），不进热切臂。合规增强包闸：消费面
+                // （chat_guard_scan 路由闸）随包裁剪——裁剪态 loud 拒绝显式
+                // 写入（静默收键 = 以为设了闸其实放行）。
+                let normalized_class =
+                    nemesis_types::capability::normalize_data_class_write(value)?;
+                #[cfg(not(feature = "compliance"))]
+                if normalized_class.is_some() {
+                    return Err(
+                        "'data_class' requires a compliance-feature build (security-compliance)"
+                            .to_string(),
+                    );
+                }
+                #[cfg(feature = "compliance")]
+                match normalized_class {
+                    Some(c) => serde_json::Value::String(c),
+                    None => serde_json::Value::Null,
+                }
+                #[cfg(not(feature = "compliance"))]
+                serde_json::Value::Null
+            }
+            "region" => {
+                // 数据驻留区域申报键（BUG-20261210-015 入口补齐）：自由文本
+                // trim 落盘（允许集比对在 residency 闸内大小写不敏感）；
+                // 空串/null = 清除申报（Null 哨兵移键 = 未申报，闸开启时按
+                // 违规处置）。归一走统一定义 normalize_region_write（与 CLI
+                // add/set 命令同源）。mtime 重读族，不进热切臂。合规增强包
+                // 闸：裁剪态 loud 拒绝显式写入（同 data_class）。
+                let normalized_region = nemesis_types::capability::normalize_region_write(value)?;
+                #[cfg(not(feature = "compliance"))]
+                if normalized_region.is_some() {
+                    return Err(
+                        "'region' requires a compliance-feature build (security-compliance)"
+                            .to_string(),
+                    );
+                }
+                #[cfg(feature = "compliance")]
+                match normalized_region {
+                    Some(r) => serde_json::Value::String(r),
+                    None => serde_json::Value::Null,
+                }
+                #[cfg(not(feature = "compliance"))]
+                serde_json::Value::Null
+            }
             "proxy" => {
                 // 代理设置页：空串 = 清除（直连）；非空做前缀校验——白名单
                 // 单一真相源 = nemesis_config::proxy_file::PROXY_PREFIXES
@@ -1576,7 +1662,7 @@ impl ModelsHandler {
             }
             _ => {
                 return Err(format!(
-                    "unknown field '{field}'. Supported: model_tier | reasoning_effort | model_size_b | real_name | context_window | compact_context_tokens | protocol | proxy | stream | api_base | vision | vendor_filing | vendor_agreement | vendor_data_source"
+                    "unknown field '{field}'. Supported: model_tier | reasoning_effort | model_size_b | real_name | context_window | compact_context_tokens | protocol | proxy | stream | api_base | vision | data_class | region | vendor_filing | vendor_agreement | vendor_data_source"
                 ));
             }
         };

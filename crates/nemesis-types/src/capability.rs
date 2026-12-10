@@ -1082,5 +1082,53 @@ pub fn resolve_model_region(cfg: &serde_json::Value, active_alias: &str) -> Opti
     }
 }
 
+/// `data_class` 写入侧归一（BUG-20261210-015 入口补齐）：public|internal|
+/// sensitive 大小写不敏感归一 canonical 小写；空串/"auto"/null = 清除
+/// （Ok(None) → 写侧移键）；未知值 loud 拒绝——显式提交是当次意志，不做
+/// 静默纠偏。与读取侧 parse_data_class_field 同源值集；读取侧宽容
+/// （非法落 None = 放行缺省）是既有路由闸设计，写入侧严格是刻意分工：
+/// 手改存量照旧宽容，新写入不许把 typo 钉成「以为设了闸其实是放行」。
+pub fn normalize_data_class_write(v: &serde_json::Value) -> Result<Option<String>, String> {
+    match v {
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+                return Ok(None);
+            }
+            match s.to_ascii_lowercase().as_str() {
+                "public" => Ok(Some("public".to_string())),
+                "internal" => Ok(Some("internal".to_string())),
+                "sensitive" => Ok(Some("sensitive".to_string())),
+                other => Err(format!(
+                    "unknown data_class '{other}'. Supported: public | internal | sensitive (or empty/auto to clear)"
+                )),
+            }
+        }
+        serde_json::Value::Null => Ok(None),
+        _ => Err(
+            "invalid data_class value type. Supported: public | internal | sensitive | auto(清除)"
+                .to_string(),
+        ),
+    }
+}
+
+/// `region` 写入侧归一：自由文本 trim（申报值是运营者对端点驻留地的
+/// 事实描述，无值集约束——允许集比对在 residency 闸内大小写不敏感）；
+/// 空串/null = 清除（Ok(None) → 写侧移键）。
+pub fn normalize_region_write(v: &serde_json::Value) -> Result<Option<String>, String> {
+    match v {
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(s.to_string()))
+            }
+        }
+        serde_json::Value::Null => Ok(None),
+        _ => Err("invalid region value type. Supported: free-form text or empty(清除)".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests;

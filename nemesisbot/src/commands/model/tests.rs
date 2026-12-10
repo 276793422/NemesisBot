@@ -1058,6 +1058,8 @@ async fn test_s11b_run_add_no_config_bails() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -1090,6 +1092,8 @@ async fn test_s11b_run_add_invalid_format_bails() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -1129,6 +1133,8 @@ async fn test_s11b_run_add_basic_writes_entry() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -1169,6 +1175,8 @@ async fn test_s11b_run_add_full_fields() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -1212,6 +1220,8 @@ async fn test_s11b_run_add_default_flag_sets_llm() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -1255,6 +1265,8 @@ async fn test_s11b_run_add_auto_default_skipped_when_default_exists() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -1289,6 +1301,8 @@ async fn test_s11b_run_add_duplicate_replaces() {
                 role: None,
                 stream: None,
                 vision: None,
+                data_class: None,
+                region: None,
                 vendor_filing: None,
                 vendor_agreement: None,
                 vendor_data_source: None,
@@ -1331,6 +1345,8 @@ async fn test_fi_readd_preserves_tier_vision_and_probe_assets() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -1362,6 +1378,8 @@ async fn test_fi_readd_preserves_tier_vision_and_probe_assets() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -1401,6 +1419,8 @@ async fn test_fi_new_add_still_tags_auto_tier() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -1439,6 +1459,8 @@ async fn test_fi_readd_legacy_entry_without_tier_stays_absent() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -1487,6 +1509,8 @@ async fn test_s11b_run_add_catalog_hit_fills_context_window() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -2356,6 +2380,8 @@ mod wave_b {
                 role: None,
                 stream: None,
                 vision: None,
+                data_class: None,
+                region: None,
                 vendor_filing: None,
                 vendor_agreement: None,
                 vendor_data_source: None,
@@ -3391,6 +3417,8 @@ mod wave_a {
                 role: None,
                 stream: None,
                 vision: None,
+                data_class: None,
+                region: None,
                 vendor_filing: None,
                 vendor_agreement: None,
                 vendor_data_source: None,
@@ -3429,6 +3457,8 @@ mod wave_a {
                 role: None,
                 stream: None,
                 vision: None,
+                data_class: None,
+                region: None,
                 vendor_filing: None,
                 vendor_agreement: None,
                 vendor_data_source: None,
@@ -3583,6 +3613,8 @@ mod w5b2 {
                 role: None,
                 stream: None,
                 vision: None,
+                data_class: None,
+                region: None,
                 vendor_filing: None,
                 vendor_agreement: None,
                 vendor_data_source: None,
@@ -3612,6 +3644,8 @@ mod w5b2 {
                 role: None,
                 stream: None,
                 vision: None,
+                data_class: None,
+                region: None,
                 vendor_filing: None,
                 vendor_agreement: None,
                 vendor_data_source: None,
@@ -3906,6 +3940,8 @@ async fn test_ws5_provider_add_autofills_preset() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -3963,6 +3999,8 @@ async fn test_ws5_provider_add_alias_and_case_insensitive() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -4004,6 +4042,8 @@ async fn test_ws5_provider_add_explicit_flags_win() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -4050,6 +4090,8 @@ async fn test_ws5_provider_add_unknown_family_bails_with_families() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -4088,6 +4130,8 @@ async fn test_ws5_provider_add_requires_model_or_provider() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -4128,6 +4172,8 @@ async fn test_ws5_provider_add_empty_default_model_bails() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -4167,6 +4213,8 @@ mod n6_role {
             role,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -4367,6 +4415,8 @@ mod n6_role {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -4444,6 +4494,8 @@ mod n6_role {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -4516,6 +4568,8 @@ mod cov_m4 {
                 role: None,
                 stream: Some("banana".into()),
                 vision: None,
+                data_class: None,
+                region: None,
                 vendor_filing: None,
                 vendor_agreement: None,
                 vendor_data_source: None,
@@ -4546,6 +4600,8 @@ mod cov_m4 {
                 role: None,
                 stream: None,
                 vision: None,
+                data_class: None,
+                region: None,
                 vendor_filing: None,
                 vendor_agreement: None,
                 vendor_data_source: None,
@@ -4580,6 +4636,8 @@ mod cov_m4 {
                 role: Some("utility".into()),
                 stream: None,
                 vision: None,
+                data_class: None,
+                region: None,
                 vendor_filing: None,
                 vendor_agreement: None,
                 vendor_data_source: None,
@@ -4614,6 +4672,8 @@ mod cov_m4 {
                 role: None,
                 stream: None,
                 vision: None,
+                data_class: None,
+                region: None,
                 vendor_filing: None,
                 vendor_agreement: None,
                 vendor_data_source: None,
@@ -4651,6 +4711,8 @@ mod cov_m4 {
                 role: None,
                 stream: None,
                 vision: None,
+                data_class: None,
+                region: None,
                 vendor_filing: None,
                 vendor_agreement: None,
                 vendor_data_source: None,
@@ -5001,6 +5063,8 @@ async fn test_s11b_add_vision_flag_persists() {
             role: None,
             stream: None,
             vision: Some("no".into()),
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -5028,6 +5092,8 @@ async fn test_s11b_add_vision_flag_persists() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -5055,6 +5121,8 @@ async fn test_s11b_add_vision_flag_persists() {
             role: None,
             stream: None,
             vision: Some("sometimes".into()),
+            data_class: None,
+            region: None,
             vendor_filing: None,
             vendor_agreement: None,
             vendor_data_source: None,
@@ -5065,6 +5133,257 @@ async fn test_s11b_add_vision_flag_persists() {
     .await
     .unwrap_err();
     assert!(err.to_string().contains("Invalid --vision value"));
+    assert_eq!(
+        s11b_read_cfg(&th.home)["model_list"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "非法值拒绝后不得新增条目"
+    );
+}
+
+/// （BUG-20261210-015 入口补齐）：set-data-class 三态矩阵——宽容形态归一
+/// canonical 小写落盘；auto/空串清除移键；未知档位 loud 拒绝盘上不动；
+/// 模型不存在诚实报错。
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[cfg(feature = "compliance")]
+// 裁剪态写路径 loud bail（见 model.rs cfg 分支），断言态只对 compliance 构建有意义
+#[tokio::test]
+async fn test_s11b_run_setdataclass_matrix() {
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = s11b_temp_home_env();
+    s11b_write_cfg(
+        &th.home,
+        serde_json::json!({"model_list": [{"model": "x/m1", "model_name": "m1"}]}),
+    );
+    // 大写 INTERNAL → 归一 "internal" 落盘。
+    super::run(
+        super::ModelAction::SetDataClass {
+            name: "m1".into(),
+            class: "INTERNAL".into(),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s11b_read_cfg(&th.home)["model_list"][0]["data_class"],
+        "internal"
+    );
+    // trim + 大小写折叠。
+    super::run(
+        super::ModelAction::SetDataClass {
+            name: "m1".into(),
+            class: " Sensitive ".into(),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s11b_read_cfg(&th.home)["model_list"][0]["data_class"],
+        "sensitive"
+    );
+    // auto → 清除移键（键缺席 = 不设限，与 update_field Null 哨兵口径一致）。
+    super::run(
+        super::ModelAction::SetDataClass {
+            name: "m1".into(),
+            class: "auto".into(),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        s11b_read_cfg(&th.home)["model_list"][0]
+            .get("data_class")
+            .is_none(),
+        "auto 清除必须移键而非写 null"
+    );
+    // 未知档位 loud 拒绝，盘上保持无键（typo 不得把「设闸」钉成「放行」）。
+    let err = super::run(
+        super::ModelAction::SetDataClass {
+            name: "m1".into(),
+            class: "top-secret".into(),
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("Invalid data_class value"));
+    assert!(
+        s11b_read_cfg(&th.home)["model_list"][0]
+            .get("data_class")
+            .is_none()
+    );
+    // 模型不存在诚实报错。
+    let err = super::run(
+        super::ModelAction::SetDataClass {
+            name: "nope".into(),
+            class: "public".into(),
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("Model not found"));
+}
+
+/// （BUG-20261210-015 入口补齐）：set-region 自由文本 trim 落盘（无值集
+/// 约束，允许集比对在 residency 闸内）；空串清除移键；模型不存在诚实报错。
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[cfg(feature = "compliance")]
+// 裁剪态写路径 loud bail（见 model.rs cfg 分支），断言态只对 compliance 构建有意义
+#[tokio::test]
+async fn test_s11b_run_setregion_matrix() {
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = s11b_temp_home_env();
+    s11b_write_cfg(
+        &th.home,
+        serde_json::json!({"model_list": [{"model": "x/m1", "model_name": "m1"}]}),
+    );
+    // trim 落盘，大小写原样保留（比对在闸内做）。
+    super::run(
+        super::ModelAction::SetRegion {
+            name: "m1".into(),
+            region: "  Local  ".into(),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(s11b_read_cfg(&th.home)["model_list"][0]["region"], "Local");
+    // 空串清除移键（未申报形态）。
+    super::run(
+        super::ModelAction::SetRegion {
+            name: "m1".into(),
+            region: String::new(),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        s11b_read_cfg(&th.home)["model_list"][0]
+            .get("region")
+            .is_none(),
+        "空串清除必须移键而非写 null"
+    );
+    // 模型不存在诚实报错。
+    let err = super::run(
+        super::ModelAction::SetRegion {
+            name: "nope".into(),
+            region: "cn".into(),
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("Model not found"));
+}
+
+/// （BUG-20261210-015 入口补齐）：add --data-class/--region 落盘矩阵——
+/// 宽容形态归一 + trim 落盘；缺省不写键 = 未声明语义；非法档位 loud 拒绝
+/// 不落盘。
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[cfg(feature = "compliance")]
+// 裁剪态写路径 loud bail（见 model.rs cfg 分支），断言态只对 compliance 构建有意义
+#[tokio::test]
+async fn test_s11b_add_data_class_region_flags_persist() {
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = s11b_temp_home_env();
+    s11b_write_cfg(
+        &th.home,
+        serde_json::json!({"model_list": [], "agents": {"defaults": {"llm": ""}}}),
+    );
+    // --data-class INTERNAL + --region "  cn  " → 归一 + trim 落盘。
+    super::run(
+        super::ModelAction::Add {
+            model: Some("test/testai-1.1".into()),
+            provider: None,
+            key: Some("k".into()),
+            base: Some("http://127.0.0.1:1".into()),
+            proxy: None,
+            auth: None,
+            protocol: None,
+            role: None,
+            stream: None,
+            vision: None,
+            data_class: Some("INTERNAL".into()),
+            region: Some("  cn  ".into()),
+            vendor_filing: None,
+            vendor_agreement: None,
+            vendor_data_source: None,
+            default: false,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let first = &s11b_read_cfg(&th.home)["model_list"][0];
+    assert_eq!(first["data_class"], "internal");
+    assert_eq!(first["region"], "cn", "trim 落盘");
+    // 不带 flag 的条目不写键（data_class = 不设限 / region = 未申报语义）。
+    super::run(
+        super::ModelAction::Add {
+            model: Some("test/testai-1.2".into()),
+            provider: None,
+            key: Some("k".into()),
+            base: Some("http://127.0.0.1:1".into()),
+            proxy: None,
+            auth: None,
+            protocol: None,
+            role: None,
+            stream: None,
+            vision: None,
+            data_class: None,
+            region: None,
+            vendor_filing: None,
+            vendor_agreement: None,
+            vendor_data_source: None,
+            default: false,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let second = &s11b_read_cfg(&th.home)["model_list"][1];
+    assert!(
+        second.get("data_class").is_none() && second.get("region").is_none(),
+        "缺省 flag 不得写键（未声明语义）"
+    );
+    // 非法档位 loud 报错退出，不落盘。
+    let err = super::run(
+        super::ModelAction::Add {
+            model: Some("test/testai-5.0".into()),
+            provider: None,
+            key: Some("k".into()),
+            base: Some("http://127.0.0.1:1".into()),
+            proxy: None,
+            auth: None,
+            protocol: None,
+            role: None,
+            stream: None,
+            vision: None,
+            data_class: Some("top-secret".into()),
+            region: None,
+            vendor_filing: None,
+            vendor_agreement: None,
+            vendor_data_source: None,
+            default: false,
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("Invalid --data-class value"));
     assert_eq!(
         s11b_read_cfg(&th.home)["model_list"]
             .as_array()
@@ -5227,6 +5546,8 @@ async fn test_s11b_run_add_vendor_flags_persist() {
             role: None,
             stream: None,
             vision: None,
+            data_class: None,
+            region: None,
             vendor_filing: Some("  京网信备 2026-001 号  ".into()),
             vendor_agreement: None,
             vendor_data_source: Some("供应商自有语料".into()),
