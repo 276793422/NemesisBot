@@ -1617,6 +1617,20 @@ pub fn patch_last_user_row_images(session_key: &str, images: &[String]) {
 /// 重建时自愈。
 ///
 /// 返回写入行数。`kept` 为空 = 清空文件（保留文件本身，会话仍可用）。
+///
+/// BUG-20261211-001：账本前置读取（fail-closed）——文件打开失败或任一行
+/// 读取 IO Err 即 Err，破坏性操作（clear/truncate 重写）绝不在「原文件
+/// 内容未知」状态下执行。decrypt_line 自身失败按明文放行（storage_enc
+/// 语义，不产生 Err），不进本函数错误面。
+fn read_plain_lines_for_ledger(path: &std::path::Path) -> Result<Vec<String>, String> {
+    let f = fs::File::open(path).map_err(|e| format!("open: {e}"))?;
+    std::io::BufReader::new(f)
+        .lines()
+        .map(|l| l.map(|l| nemesis_utils::storage_enc::decrypt_line(&l).into_owned()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("read: {e}"))
+}
+
 pub fn truncate_chat_log_rows(session_key: &str, kept: &[Value]) -> usize {
     let path = log_path(session_key);
     if let Some(parent) = path.parent() {
@@ -1627,15 +1641,25 @@ pub fn truncate_chat_log_rows(session_key: &str, kept: &[Value]) -> usize {
     // 静态加密：信封行先解密——T6 差集记账与 kept 的明文序列化串
     // 可比（信封逐行新 nonce，密文形态永不字节相等；不解密则保留行也
     // 会被误记「被删」），被删行全文按明文入账（与加密前语义一致）。
-    let raw_lines: Vec<String> = fs::File::open(&path)
-        .map(|f| {
-            std::io::BufReader::new(f)
-                .lines()
-                .map(|l| l.map(|l| nemesis_utils::storage_enc::decrypt_line(&l).into_owned()))
-                .map_while(Result::ok)
-                .collect()
-        })
-        .unwrap_or_default();
+    // BUG-20261211-001：前置读取 fail-closed——open 失败或读行 IO Err 时
+    // 拒绝重写（return 0 = 未生效，调用方按 commit_failed/未生效处理，
+    // 重试安全）。旧形态 unwrap_or_default + map_while 截断后照常覆写：
+    // AV 瞬时锁窗穿越（open 失败→锁释放→原子写成功）= 原行丢失且账本
+    // 零/缺记录，与上方「永不丢已提交数据」保障直接矛盾。
+    let raw_lines: Vec<String> = match read_plain_lines_for_ledger(&path) {
+        Ok(lines) => lines,
+        Err(e) => {
+            tracing::warn!(
+                "[chat_log] truncate 前置读取失败，拒绝重写 ({}): {e}",
+                path.display()
+            );
+            nemesis_utils::degraded::report(
+                "chat_log",
+                format!("truncate pre-read failed: {} ({e})", path.display()),
+            );
+            return 0;
+        }
+    };
     let kept_lines: Vec<String> = kept
         .iter()
         .filter_map(|v| serde_json::to_string(v).ok())
@@ -2084,15 +2108,27 @@ pub fn clear_chat_log(session_key: &str) -> Result<(), String> {
     // （扩展计划 D5） 清空即全删——清空前取原始行，成功后全额按
     // truncate 语义入账（被清内容全文可从账本找回，与 rewind 同一保障）。
     // 静态加密：信封行先解密再入账（账本按明文全文，与加密前一致）。
-    let raw_lines: Vec<String> = fs::File::open(&path)
-        .map(|f| {
-            std::io::BufReader::new(f)
-                .lines()
-                .map(|l| l.map(|l| nemesis_utils::storage_enc::decrypt_line(&l).into_owned()))
-                .map_while(Result::ok)
-                .collect()
-        })
-        .unwrap_or_default();
+    // BUG-20261211-001：前置读取 fail-closed——open 失败或读行 IO Err 时
+    // 拒绝清空（内容保留，可重试）。旧形态 unwrap_or_default 空 vec /
+    // map_while 截断后照常清空 = 账本零/缺记录，注释声称的「全文可从
+    // 账本找回」保障破。
+    let raw_lines: Vec<String> = match read_plain_lines_for_ledger(&path) {
+        Ok(lines) => lines,
+        Err(e) => {
+            tracing::warn!(
+                "[chat_log] clear 前置读取失败，拒绝清空 ({}): {e}",
+                path.display()
+            );
+            nemesis_utils::degraded::report(
+                "chat_log",
+                format!("clear pre-read failed: {} ({e})", path.display()),
+            );
+            return Err(format!(
+                "清空会话日志失败（前置读取失败，内容已保留）({}): {e}",
+                path.display()
+            ));
+        }
+    };
     if let Err(e) = fs::write(&path, "") {
         tracing::warn!("[chat_log] Failed to clear {}: {}", path.display(), e);
         nemesis_utils::degraded::report(
