@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】安全长尾域检出为游离域：校准/内容巡逻（security_calibrate、
+//! content_safety_patrol）现住主模块 nemesisbot/src，无归属 crate。未来要修复、独立、继续整合。
+//!
 //! （2026-10-21 引入）：安全校准——规则层 × guardian LLM
 //! 二审的一致性标定。
 //!

@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】紫微域检出为游离域：工具面现住主模块 nemesisbot/src，未回归归属
+//! crate（nemesis-ziwei 系列 + ziwei-agent-dll）。未来要修复、独立、继续整合。
+//!
 //! 紫微动态工具桥：profile.tools[] → AgentLoop 工具注册表。
 //!
 //! 依赖方向：nemesis-ziwei 不依赖 nemesis-agent——桥在本

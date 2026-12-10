@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】连接器/流程域检出为游离域：域逻辑现住主模块 nemesisbot/src，未
+//! 回归归属 crate（nemesis-connectors）。未来要修复、独立、继续整合。
+//!
 //! 声明式 flow 引擎（域剥离批 C）——宿主侧通用剧本执行器。
 //!
 //! `[[flow.template]]` 段在这里变成可执行流水线：gateway 装配期 spawn 周期

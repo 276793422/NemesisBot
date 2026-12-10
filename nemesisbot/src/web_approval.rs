@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】审批/提问域检出为游离域：web_approval/channel_approval/
+//! approval_preview/question_broker 现住主模块 nemesisbot/src，无归属 crate。未来要修复、独立、继续整合。
+//!
 //! （devtool-upgrade）：Dashboard 审批管理器。
 //!
 //! 实现 `nemesis_security::auditor::ApprovalManager`（auditor → manager 方向：

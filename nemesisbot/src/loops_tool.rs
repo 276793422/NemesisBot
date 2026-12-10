@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】自配速 loop（loops）域检出为游离域：现住主模块 nemesisbot/src，
+//! 无归属 crate。未来要修复、独立、继续整合。
+//!
 //! 自配速 durable loop（项5）：`loops` 单工具六 action——
 //! `create` / `wakeup` / `status` / `pause` / `finish` / `delete`。
 //!

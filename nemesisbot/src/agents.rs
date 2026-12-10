@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】Agent 实体域检出为游离域：管理逻辑现住主模块 nemesisbot/src，未
+//! 回归归属 crate（nemesis-taskstore，store 在家、管理纪律在外）。未来要修复、独立、继续整合。
+//!
 //! Agent 持久实体管理器。
 //!
 //! 记录以 tasks.db `agents` 表为准（[`nemesis_taskstore::SqliteAgentsStore`]）；

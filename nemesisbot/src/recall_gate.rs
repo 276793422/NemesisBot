@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】记忆长尾域检出为游离域：召回闸/记忆闸（recall_gate、
+//! memory_content_gate）现住主模块 nemesisbot/src，无归属 crate。未来要修复、独立、继续整合。
+//!
 //! 项2 P2 召回质量闸的 gateway 侧装配：`memory.recall_gate` 配置 → 小模型
 //! 判定通道 → `RecallGate`（挂 `MemoryManager`）。
 //!

@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】MCP 域检出为游离域：域逻辑现住主模块 nemesisbot/src，未回归归属
+//! crate（nemesis-mcp）。未来要修复、独立、继续整合。
+//!
 //! `nemesisbot mcp-serve` —— stdio MCP server。
 //!
 //! 把 NemesisBot 的能力作为 MCP（Model Context Protocol）server 通过 stdio

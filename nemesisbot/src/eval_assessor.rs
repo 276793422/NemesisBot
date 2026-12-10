@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】eval 域检出为游离域：assessor/worker/hardening 现住主模块
+//! nemesisbot/src，无归属 crate。未来要修复、独立、继续整合。
+//!
 //! eval 结果评估器（assessor）——规则驱动三分类。
 //!
 //! Plan: eval-result-assessor

@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】交付闸域检出为游离域：gate/hygiene/ledger 现住主模块
+//! nemesisbot/src，无归属 crate。未来要修复、独立、继续整合。
+//!
 //! （持久 Agent 实体 -c，2026-10-17）：worker 侧交付分支捕获。
 //!
 //! PLAN「分支/PR 」的 B 端半边：任务执行前记基线 tree（git 形态才有

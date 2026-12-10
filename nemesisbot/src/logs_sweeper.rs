@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】日志清扫域检出为游离域：域逻辑现住主模块 nemesisbot/src，无归属
+//! crate（引擎整体未建家）。未来要修复、独立、继续整合。
+//!
 //! M7/M8（2026-10-27 整改批次三）：logs 统一 TTL 清扫器。
 //!
 //! 首批六族（session_logs / boundary / request_logs / terminal /

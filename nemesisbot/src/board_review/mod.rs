@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】看板域检出为游离域：域逻辑现住主模块 nemesisbot/src（本目录 3.8 万行
+//! + 顶层 board_* 等），未回归归属 crate（nemesis-board，现仅数据层在家）。未来要修复、独立、继续整合。
+//!
 //! Swarm：验收 agent 编排层（批作业三态处置）。
 //!
 //! 触发链：worker 回报 → `write_back_board_dispatch` 写回 in_review →

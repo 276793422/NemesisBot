@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】集群/桥接域检出为游离域：域逻辑现住主模块 nemesisbot/src，未回归
+//! 归属 crate（nemesis-cluster）。未来要修复、独立、继续整合。
+//!
 //! Cluster agent event loop.
 //!
 //! Processes cluster tasks from the work queue using a full AgentLoop.

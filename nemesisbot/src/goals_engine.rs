@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】目标（goals）域检出为游离域：goals_engine/goal_tool 现住主模块
+//! nemesisbot/src，无归属 crate。未来要修复、独立、继续整合。
+//!
 //! 目标系统评估闸驱动器（gateway 侧；feature=`goals`）。
 //!
 //! 计划真相源：`docs/REPORT/2026-11-16_目标系统计划.md`（D-Q0~Q12）。

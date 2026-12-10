@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】会话域（统计/分组清扫）检出为游离域：域逻辑现住主模块
+//! nemesisbot/src，未回归归属 crate（nemesis-session）。未来要修复、独立、继续整合。
+//!
 //! （2026-11-01）：会话执行统计聚合器——事件侧（AgentEvent broadcast
 //! 订阅）+ loop 侧（[`nemesis_agent::SessionStatsSink`] 实现）双路累计，
 //! 节流落盘到 session sidecar meta 的 `stats` 字段（写路径单一收口
