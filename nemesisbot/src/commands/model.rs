@@ -352,13 +352,30 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                 entry["api_key"] = serde_json::Value::String(k.clone());
             }
             if let Some(b) = &base {
-                entry["api_base"] = serde_json::Value::String(b.clone());
+                // BUG-20261210-017：--base 写入闸（update_field api_base 臂
+                // 同源）——非 http(s):// 端点写入期 loud 拒绝，不再拖到首轮
+                // LLM 调用晚失败；空串 = 未设语义不落键（显式 flag 不触发
+                // 家族预设回退）。
+                let b = b.trim();
+                nemesis_config::proxy_file::validate_model_api_base_write(b)
+                    .map_err(anyhow::Error::msg)?;
+                if !b.is_empty() {
+                    entry["api_base"] = serde_json::Value::String(b.to_string());
+                }
             } else if let Some(p) = preset {
                 // 未给 --base：家族预设端点自动补上（显式 flag 恒优先）。
                 entry["api_base"] = serde_json::Value::String(p.api_base.to_string());
             }
             if let Some(p) = &proxy {
-                entry["proxy"] = serde_json::Value::String(p.clone());
+                // BUG-20261210-017：--proxy 写入闸（update_field proxy 臂同
+                // 源）——socks:// 等不支持 scheme 写入期 loud 拒绝，不等
+                // provider 构造期 warn 回落直连制造「以为走了代理」假象。
+                let p = p.trim();
+                nemesis_config::proxy_file::validate_model_proxy_write(p)
+                    .map_err(anyhow::Error::msg)?;
+                if !p.is_empty() {
+                    entry["proxy"] = serde_json::Value::String(p.to_string());
+                }
             }
             if let Some(a) = &auth {
                 entry["auth_method"] = serde_json::Value::String(a.clone());

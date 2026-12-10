@@ -1359,6 +1359,92 @@ async fn add_without_protocol_stays_empty_and_invalid_rejected() {
     );
 }
 
+// BUG-20261210-017：add 面 proxy/api_base 写入闸（与 update_field 两臂同源）---
+
+#[tokio::test]
+async fn add_rejects_unsupported_proxy_scheme_loud() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), SEED);
+    let h = ModelsHandler::new();
+
+    // socks://（BUG-20261114-064 除名 scheme）写入期 loud 拒绝，不落盘。
+    let err = h
+        .add(
+            &home_str(&dir),
+            &serde_json::json!({
+                "name": "px1", "model": "zhipu/glm-4.7", "key": "k",
+                "base_url": "http://127.0.0.1:1", "proxy": "socks://legacy:1080"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("proxy must start with"), "got: {err}");
+    assert!(
+        read_config_raw(dir.path())["model_list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["model_name"] != "px1"),
+        "拒绝不落盘"
+    );
+}
+
+#[tokio::test]
+async fn add_rejects_non_http_api_base_loud() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), SEED);
+    let h = ModelsHandler::new();
+
+    // 非 http(s):// 端点写入期 loud 拒绝（不拖到首轮 LLM 调用晚失败）。
+    let err = h
+        .add(
+            &home_str(&dir),
+            &serde_json::json!({
+                "name": "px2", "model": "zhipu/glm-4.7", "key": "k",
+                "base_url": "localhost:8080/v1"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("api_base must start with"), "got: {err}");
+    assert!(
+        read_config_raw(dir.path())["model_list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["model_name"] != "px2"),
+        "拒绝不落盘"
+    );
+}
+
+#[tokio::test]
+async fn add_accepts_valid_proxy_and_base_and_trims() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), SEED);
+    let h = ModelsHandler::new();
+
+    h.add(
+        &home_str(&dir),
+        &serde_json::json!({
+            "name": "px3", "model": "zhipu/glm-4.7", "key": "k",
+            "base_url": "  http://127.0.0.1:1/v1  ",
+            "proxy": "  socks5://127.0.0.1:1080  "
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let e = read_config_raw(dir.path())["model_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model_name"] == "px3")
+        .unwrap()
+        .clone();
+    assert_eq!(e["api_base"], "http://127.0.0.1:1/v1");
+    assert_eq!(e["proxy"], "socks5://127.0.0.1:1080");
+}
+
 // per-model 流式开关（stream 键）：add / update_field 契约 ---
 
 #[tokio::test]

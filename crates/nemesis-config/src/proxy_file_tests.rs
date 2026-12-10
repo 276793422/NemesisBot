@@ -304,3 +304,46 @@ fn scheme_supported_helper_pins_reqwest_surface() {
         "no_proxy 豁免表不是代理值"
     );
 }
+
+#[test]
+fn validate_model_proxy_write_pins_value_set() {
+    // BUG-20261210-017：per-model add 面 proxy 写入闸（update_field 臂同源）。
+    assert!(validate_model_proxy_write("").is_ok());
+    assert!(
+        validate_model_proxy_write("   ").is_ok(),
+        "trim 后空 = 清除/直连"
+    );
+    for ok in ["http://a:1", "https://a:1", "socks5://a:1", "socks5h://a:1"] {
+        assert!(validate_model_proxy_write(ok).is_ok(), "{ok}");
+    }
+    for bad in [
+        "socks://a:1",
+        "ftp://a:1",
+        "localhost:1080",
+        "127.0.0.1:1080",
+    ] {
+        let err = validate_model_proxy_write(bad).unwrap_err();
+        assert!(err.contains("http://"), "错误信息带合法前缀提示：{err}");
+    }
+}
+
+#[test]
+fn validate_model_api_base_write_pins_value_set() {
+    // BUG-20261210-017：per-model add 面 api_base 写入闸（update_field 臂同源）。
+    assert!(validate_model_api_base_write("").is_ok());
+    assert!(
+        validate_model_api_base_write("   ").is_ok(),
+        "trim 后空 = 未设"
+    );
+    assert!(validate_model_api_base_write("http://127.0.0.1:1/v1").is_ok());
+    assert!(validate_model_api_base_write("https://api.example.com").is_ok());
+    for bad in [
+        "localhost:8080/v1",
+        "socks5://a:1",
+        "ftp://a:1",
+        "127.0.0.1:8080",
+    ] {
+        let err = validate_model_api_base_write(bad).unwrap_err();
+        assert!(err.contains("http://"), "错误信息带合法前缀提示：{err}");
+    }
+}

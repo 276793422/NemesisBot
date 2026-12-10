@@ -626,8 +626,18 @@ impl ModelsHandler {
         // 此校验（出口有 sanitize_csv/sanitize_path_segment）。
         nemesis_utils::sanitize::validate_model_entry_name(&model)?;
         let api_key = crate::handlers::get_str(data, "key")?;
-        let api_base = crate::handlers::get_opt_str(data, "base_url").unwrap_or_default();
-        let proxy = crate::handlers::get_opt_str(data, "proxy").unwrap_or_default();
+        // BUG-20261210-017：写入闸与 update_field proxy/api_base 两臂同源——
+        // 裸写把 socks:// 直连假象 / 非 http 端点钉进盘，晚失败难归因。
+        let api_base = crate::handlers::get_opt_str(data, "base_url")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        nemesis_config::proxy_file::validate_model_api_base_write(&api_base)?;
+        let proxy = crate::handlers::get_opt_str(data, "proxy")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        nemesis_config::proxy_file::validate_model_proxy_write(&proxy)?;
         // LLM 协议选择器：可选显式协议，缺省 = 自动推断（空串）。
         // 值集校验/归一走单一权威定义；未知值 loud 拒绝。
         let protocol = nemesis_types::capability::normalize_model_protocol(
@@ -1614,12 +1624,8 @@ impl ModelsHandler {
                 // 构造时消费——改默认模型的代理后需 set_default 热切或重启
                 // 网关生效（前端代理页已自动跟发 set_default）。
                 let s = value.as_str().ok_or("proxy must be a string")?.trim();
-                if !s.is_empty() && !nemesis_config::proxy_file::scheme_supported(s) {
-                    return Err(format!(
-                        "proxy must start with {} (or be empty to clear)",
-                        nemesis_config::proxy_file::PROXY_PREFIXES.join(" | ")
-                    ));
-                }
+                // BUG-20261210-017：校验委托单一真相源（add 面同源）。
+                nemesis_config::proxy_file::validate_model_proxy_write(s)?;
                 serde_json::Value::String(s.to_string())
             }
             "api_base" => {
@@ -1632,12 +1638,8 @@ impl ModelsHandler {
                 // provider 构造时消费——改默认条目走既有热切联动（下方
                 // matches! 臂已并入）。
                 let s = value.as_str().ok_or("api_base must be a string")?.trim();
-                if !s.is_empty() && !s.starts_with("http://") && !s.starts_with("https://") {
-                    return Err(
-                        "api_base must start with http:// | https:// (or be empty to reset to provider-prefix auto-detection)"
-                            .to_string(),
-                    );
-                }
+                // BUG-20261210-017：校验委托单一真相源（add 面同源）。
+                nemesis_config::proxy_file::validate_model_api_base_write(s)?;
                 serde_json::Value::String(s.to_string())
             }
             "vendor_filing" | "vendor_agreement" | "vendor_data_source" => {

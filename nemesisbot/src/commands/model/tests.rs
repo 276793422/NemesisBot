@@ -1195,6 +1195,134 @@ async fn test_s11b_run_add_full_fields() {
 
 #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
 #[tokio::test]
+async fn test_s11b_run_add_bad_proxy_scheme_bails() {
+    // BUG-20261210-017：--proxy 写入闸——socks:// 写入期 loud 拒绝
+    //（不等 provider 构造期 warn 回落直连制造「以为走了代理」假象）。
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = s11b_temp_home_env();
+    s11b_write_cfg(&th.home, serde_json::json!({"model_list": []}));
+    let err = super::run(
+        super::ModelAction::Add {
+            model: Some("zhipu/glm-4.7".into()),
+            provider: None,
+            key: Some("k".into()),
+            base: None,
+            proxy: Some("socks://legacy:1080".into()),
+            auth: None,
+            protocol: None,
+            role: None,
+            stream: None,
+            vision: None,
+            data_class: None,
+            region: None,
+            vendor_filing: None,
+            vendor_agreement: None,
+            vendor_data_source: None,
+            default: false,
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("proxy must start with"),
+        "错误带合法前缀提示：{err}"
+    );
+    assert!(
+        s11b_read_cfg(&th.home)["model_list"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "拒绝不落盘"
+    );
+}
+
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[tokio::test]
+async fn test_s11b_run_add_bad_base_bails() {
+    // BUG-20261210-017：--base 写入闸——非 http(s):// 端点写入期 loud 拒绝。
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = s11b_temp_home_env();
+    s11b_write_cfg(&th.home, serde_json::json!({"model_list": []}));
+    let err = super::run(
+        super::ModelAction::Add {
+            model: Some("zhipu/glm-4.7".into()),
+            provider: None,
+            key: Some("k".into()),
+            base: Some("localhost:8080/v1".into()),
+            proxy: None,
+            auth: None,
+            protocol: None,
+            role: None,
+            stream: None,
+            vision: None,
+            data_class: None,
+            region: None,
+            vendor_filing: None,
+            vendor_agreement: None,
+            vendor_data_source: None,
+            default: false,
+        },
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("api_base must start with"),
+        "错误带合法前缀提示：{err}"
+    );
+    assert!(
+        s11b_read_cfg(&th.home)["model_list"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "拒绝不落盘"
+    );
+}
+
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[tokio::test]
+async fn test_s11b_run_add_socks5_proxy_and_trim_writes() {
+    // BUG-20261210-017：合法 socks5:// 通过 + trim 后落盘。
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = s11b_temp_home_env();
+    s11b_write_cfg(&th.home, serde_json::json!({"model_list": []}));
+    super::run(
+        super::ModelAction::Add {
+            model: Some("zhipu/glm-4.7".into()),
+            provider: None,
+            key: Some("k".into()),
+            base: Some("  http://127.0.0.1:1/v1  ".into()),
+            proxy: Some("  socks5://127.0.0.1:1080  ".into()),
+            auth: None,
+            protocol: None,
+            role: None,
+            stream: None,
+            vision: None,
+            data_class: None,
+            region: None,
+            vendor_filing: None,
+            vendor_agreement: None,
+            vendor_data_source: None,
+            default: false,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let e = &s11b_read_cfg(&th.home)["model_list"][0];
+    assert_eq!(e["api_base"], "http://127.0.0.1:1/v1");
+    assert_eq!(e["proxy"], "socks5://127.0.0.1:1080");
+}
+
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[tokio::test]
 async fn test_s11b_run_add_default_flag_sets_llm() {
     let _guard = crate::GLOBAL_STATE_LOCK
         .lock()
