@@ -166,14 +166,16 @@ pub fn new_project_id() -> String {
 }
 
 /// 规范化 + 校验项目路径：非空、绝对、存在且为目录、canonical 后不与主
-/// workspace 或已有项目重叠（相等或任一为另一的祖先——防围栏嵌套歧义）；
-/// 与已有项目 extra_dirs 精确相等放行（共享）、嵌套拒绝。返回 canonical
-/// 路径（剥 verbatim，围栏比较层同表示）。
-pub fn canonicalize_project_path(
-    raw: &str,
-    main_workspace: &Path,
-    existing: &[ProjectEntry],
-) -> Result<PathBuf> {
+/// workspace 重叠（相等或任一为另一的祖先——主工作区是 bot 自身家宅：
+/// config/审批规则/审计链/会话档案/checkpoint 库所在地，任何项目围栏不得
+/// 罩住）。项目与项目之间（主根↔主根、主根↔附加目录）任意相等/嵌套/交叉
+/// **全部放行**（2026-12-10 用户裁决，取代旧「围栏嵌套歧义禁令」：目录
+/// 交叉是用户自己的注册行为，围栏按会话归属项目单点裁决、运行期无歧义；
+/// 同项目多会话共享目录本就合法，跨项目交叉不引入新风险类别；checkpoint
+/// 影子库按项目 id 分库互不干扰——已知边界=A 回滚会连共享树里 B 的文件
+/// 一起还原，与同项目跨会话回滚同类）。返回 canonical 路径（剥 verbatim，
+/// 围栏比较层同表示）。
+pub fn canonicalize_project_path(raw: &str, main_workspace: &Path) -> Result<PathBuf> {
     let raw = raw.trim();
     if raw.is_empty() {
         bail!("项目路径不能为空");
@@ -189,32 +191,10 @@ pub fn canonicalize_project_path(
     let ws = canonicalize_for_compare(main_workspace);
     if paths_overlap(&ws, &canon) {
         bail!(
-            "项目目录与主工作区重叠: {}（围栏嵌套歧义，禁止）",
-            canon.display()
+            "项目目录不得覆盖主工作区（bot 自身所在目录，配置/审计/会话档案所在地）: {} 与 {} 重叠；请在主工作区之外选择项目目录",
+            canon.display(),
+            ws.display()
         );
-    }
-    for e in existing {
-        if paths_overlap(&e.path, &canon) {
-            bail!(
-                "项目目录与项目「{}」重叠: {} vs {}",
-                e.name,
-                e.path.display(),
-                canon.display()
-            );
-        }
-        // 已有 extra_dirs：精确相等 = 共享（项目主根挂为别人附加目录，
-        // 与 add_dir 侧同规则——建项顺序无关）；嵌套拒绝（围栏嵌套歧义）。
-        for d in &e.extra_dirs {
-            let d_canon = canonicalize_for_compare(Path::new(d));
-            if d_canon != canon && paths_overlap(&d_canon, &canon) {
-                bail!(
-                    "项目目录与项目「{}」的附加目录嵌套重叠: {} vs {}（围栏嵌套歧义，禁止）",
-                    e.name,
-                    d,
-                    canon.display()
-                );
-            }
-        }
     }
     Ok(canon)
 }
@@ -251,7 +231,7 @@ pub fn build_new_entry(
             "项目数已达上限（{max}）：每项目一个常驻执行引擎，如需更多请调大 config projects.max"
         );
     }
-    let path = canonicalize_project_path(raw_path, main_workspace, &file.projects)?;
+    let path = canonicalize_project_path(raw_path, main_workspace)?;
     Ok(ProjectEntry {
         id: new_project_id(),
         name,
@@ -335,19 +315,13 @@ pub fn set_project_trust(path: &Path, id: &str, trusted: bool) -> Result<Project
 }
 
 /// 校验附加放行目录（add_dir 入参）：非空、绝对、存在且为目录、canonical
-/// 后与主 workspace 任何重叠拒绝；与项目主根/已有 extra_dir **精确相等 =
-/// 共享放行**、**嵌套（祖先/后代）拒绝**（围栏嵌套歧义禁令）。规则单一化
-/// （2026-11-25 用户裁决）：精确相等共享是合法工作流（同一资产目录挂多个
-/// 项目），旧「跨项目相等防呆拒绝（先摘再加）」只能搬不能共享、挡住真实
-/// 用法且报错误导（`C:\Zoo vs C:\Zoo`），弃用；围栏执行面 per-loop 判界，
-/// 共享不产生越权。返回 canonical 字符串（与 [`ProjectEntry::extra_dirs`]
-/// 存储同表示）。自己的已有 extra_dir 精确相等在下方跳过后由
-/// [`add_project_dir`] 以「已存在」诚实报错。
-pub fn canonicalize_extra_dir(
-    raw: &str,
-    main_workspace: &Path,
-    existing: &[ProjectEntry],
-) -> Result<String> {
+/// 后与主 workspace 任何重叠拒绝（同 create 侧——bot 家宅不可罩）。其余
+/// **全部放行**（2026-12-10 用户裁决，规则单一化演进终点：2026-11-25 精确
+/// 相等共享放行 → 2026-12-10 嵌套交叉全放行）——与任何项目主根 / 任何项目
+/// 附加目录相等或嵌套交叉均合法；精确重复**自己**已有 extra_dir 由
+/// [`add_project_dir`] 以「已存在」诚实报错。返回 canonical 字符串（与
+/// [`ProjectEntry::extra_dirs`] 存储同表示）。
+pub fn canonicalize_extra_dir(raw: &str, main_workspace: &Path) -> Result<String> {
     let raw = raw.trim();
     if raw.is_empty() {
         bail!("附加目录路径不能为空");
@@ -363,37 +337,10 @@ pub fn canonicalize_extra_dir(
     let ws = canonicalize_for_compare(main_workspace);
     if paths_overlap(&ws, &canon) {
         bail!(
-            "附加目录与主工作区重叠: {}（围栏嵌套歧义，禁止）",
-            canon.display()
+            "附加目录不得覆盖主工作区（bot 自身所在目录，配置/审计/会话档案所在地）: {} 与 {} 重叠；请在主工作区之外选择目录",
+            canon.display(),
+            ws.display()
         );
-    }
-    for e in existing {
-        // 项目主根：精确相等 = 共享（把别的项目的主根挂为自己的放行目录）；
-        // 嵌套拒绝（围栏嵌套歧义）。
-        if e.path != canon && paths_overlap(&e.path, &canon) {
-            bail!(
-                "附加目录与项目「{}」主根嵌套重叠: {} vs {}（围栏嵌套歧义，禁止）",
-                e.name,
-                e.path.display(),
-                canon.display()
-            );
-        }
-        for d in &e.extra_dirs {
-            let d_canon = canonicalize_for_compare(Path::new(d));
-            if d_canon == canon {
-                // 精确相等：自己的 = 重复添加（add_project_dir 报「已存在」）；
-                // 别人的 = 跨项目共享，放行。
-                continue;
-            }
-            if paths_overlap(&d_canon, &canon) {
-                bail!(
-                    "附加目录与项目「{}」的附加目录嵌套重叠: {} vs {}（围栏嵌套歧义，禁止）",
-                    e.name,
-                    d,
-                    canon.display()
-                );
-            }
-        }
     }
     Ok(canon.to_string_lossy().into_owned())
 }
@@ -410,7 +357,7 @@ pub fn add_project_dir(
 ) -> Result<ProjectEntry> {
     let _serial = REGISTRY_WRITE_LOCK.lock();
     let mut file = try_load_projects(path)?.unwrap_or_default();
-    let canon = canonicalize_extra_dir(raw, main_workspace, &file.projects)?;
+    let canon = canonicalize_extra_dir(raw, main_workspace)?;
     let entry = file
         .projects
         .iter_mut()

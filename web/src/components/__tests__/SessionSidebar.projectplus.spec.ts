@@ -2,9 +2,10 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { mount, flushPromises } from '@vue/test-utils'
 
-// D 批（2026-11-19）围栏多根：＋项目按钮语义分叉——当前会话属某项目 →
-// 打开该项目的「添加目录」弹窗（ProjectCreateModal mode=add-dir）；非项目
-// 会话/无选中 → 原语义「新建项目」。tooltip 随语义走。
+// 2026-12-10 用户裁决（取代 D 批 2026-11-19 分叉语义）：侧栏项目区 ＋ 按钮
+// **恒 = 新建项目**，不随当前会话类型分叉。项目会话里加放行目录的入口归
+// 资源窗「＋项目」（SessionResourcesPanel，分叉语义保留在该处）——否则项目
+// 会话里侧栏没有新建项目的入口。tooltip 恒「新建项目」。
 
 const listMock = vi.fn()
 const listProjectsMock = vi.fn()
@@ -58,36 +59,14 @@ async function mountWithStore(sessions: any[], projects: any[]) {
   return w
 }
 
-describe('SessionSidebar ＋项目按钮语义分叉（D 批围栏多根）', () => {
-  it('当前会话属项目 → add-dir 弹窗（project prop = 该项目）', async () => {
+describe('SessionSidebar ＋项目按钮恒新建项目（2026-12-10）', () => {
+  it('当前会话属项目 → 仍新建项目弹窗（mode 缺省 create，不分叉）', async () => {
     const w = await mountWithStore(
       [{ id: 's1', firstMessage: '项目会话', projectId: 'p-plus-01' }],
       [PROJECT],
     )
     const store = useSessionStore()
     store.switchTo('s1')
-    await flushPromises()
-
-    expect(w.find('.project-create-btn').attributes('title')).toContain('添加放行目录')
-    await w.find('.project-create-btn').trigger('click')
-
-    const modal = w.findComponent(ProjectCreateModal)
-    expect(modal.exists()).toBe(true)
-    expect(modal.props('mode')).toBe('add-dir')
-    expect((modal.props('project') as any).id).toBe('p-plus-01')
-    w.unmount()
-  })
-
-  it('当前会话非项目 → 新建项目弹窗（mode 缺省 create）', async () => {
-    const w = await mountWithStore(
-      [
-        { id: 's1', firstMessage: '项目会话', projectId: 'p-plus-01' },
-        { id: 's2', firstMessage: '普通会话' },
-      ],
-      [PROJECT],
-    )
-    const store = useSessionStore()
-    store.switchTo('s2')
     await flushPromises()
 
     expect(w.find('.project-create-btn').attributes('title')).toBe('新建项目')
@@ -100,18 +79,34 @@ describe('SessionSidebar ＋项目按钮语义分叉（D 批围栏多根）', ()
     w.unmount()
   })
 
-  it('projectId 指向已移除项目（注册表无此 id）→ 回退新建项目（不误导）', async () => {
+  it('当前会话非项目 → 新建项目弹窗', async () => {
     const w = await mountWithStore(
-      [{ id: 's1', firstMessage: '孤儿项目会话', projectId: 'p-gone' }],
+      [{ id: 's1', firstMessage: '项目会话', projectId: 'p-plus-01' }, { id: 's2', firstMessage: '普通会话' }],
       [PROJECT],
     )
     const store = useSessionStore()
-    store.switchTo('s1')
+    store.switchTo('s2')
+    await flushPromises()
+
+    expect(w.find('.project-create-btn').attributes('title')).toBe('新建项目')
+    await w.find('.project-create-btn').trigger('click')
+
+    const modal = w.findComponent(ProjectCreateModal)
+    expect(modal.props('mode')).toBeUndefined()
+    w.unmount()
+  })
+
+  it('无选中会话 → 新建项目弹窗；整个组件树只挂一个 ProjectCreateModal', async () => {
+    const w = await mountWithStore(
+      [{ id: 's1', firstMessage: '项目会话', projectId: 'p-plus-01' }],
+      [PROJECT],
+    )
     await flushPromises()
 
     await w.find('.project-create-btn').trigger('click')
-    const modal = w.findComponent(ProjectCreateModal)
-    expect(modal.props('mode')).toBeUndefined()
+    const modals = w.findAllComponents(ProjectCreateModal)
+    expect(modals.length).toBe(1)
+    expect(modals[0].props('mode')).toBeUndefined()
     w.unmount()
   })
 })
