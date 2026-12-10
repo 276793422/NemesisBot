@@ -302,3 +302,108 @@ fn open_sqlite_store_old_version_migrates_with_backup() {
     // 手法③：迁移前轮换备份在场。
     assert!(p.with_extension("db.bak.1").exists(), "迁移前备份落盘");
 }
+
+// ------------------------------------------------------- BUG-20261211-008
+
+/// migrate_step 拿锁后重读幂等：并发先到者已推进版本时本步跳过（Ok(false)），
+/// 不重复执行已提交步（ALTER 步否则撞 duplicate column 瞬态失败）。
+#[test]
+fn migrate_step_skips_when_version_already_advanced() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = temp_db(dir.path(), "mstep_idempotent");
+    let conn = rusqlite::Connection::open(&p).unwrap();
+    // 模拟并发先到者：v1 表 + v2 ALTER 已提交 + 版本戳已到 2。
+    conn.execute_batch(FACADE_MIGRATIONS[0].sql).unwrap();
+    conn.execute_batch(FACADE_MIGRATIONS[1].sql).unwrap();
+    conn.pragma_update(None, "user_version", 2).unwrap();
+
+    // 后到者拿打开时快照判定 current=1 < 2，照常调用 migrate_step(v2)：
+    // 拿锁后重读 = 2 ≥ 2 → 跳过（修复前这里 duplicate column Err）。
+    let applied = migrate_step(&conn, 2, "Facade schema v2", FACADE_MIGRATIONS[1].sql).unwrap();
+    assert!(!applied, "已推进版本必须跳过而非重复执行");
+    // 版本戳未被改动；表结构完好（列在）。
+    let v: i32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 2);
+    let n: i32 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('items') WHERE name='tag'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1, "先到者提交的列原样在位");
+}
+
+/// 并发双开同一旧版库：两线程同时 open_sqlite_store，后到者拿锁后重读
+/// 跳过已提交步 → 双双成功（修复前 duplicate column 瞬态失败）。
+#[test]
+fn open_sqlite_store_concurrent_open_both_succeed() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = temp_db(dir.path(), "facade_concurrent");
+    // 手工构造 v1 库：两个连接的打开时快照都是 1 < 2，都会进迁移链。
+    {
+        let conn = rusqlite::Connection::open(&p).unwrap();
+        conn.execute_batch(FACADE_MIGRATIONS[0].sql).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+    }
+    let p1 = p.clone();
+    let p2 = p.clone();
+    std::thread::scope(|s| {
+        let h1 = s
+            .spawn(move || open_sqlite_store(&p1, &facade_spec(), &["PRAGMA busy_timeout = 5000"]));
+        let h2 = s
+            .spawn(move || open_sqlite_store(&p2, &facade_spec(), &["PRAGMA busy_timeout = 5000"]));
+        let c1 = h1.join().unwrap();
+        let c2 = h2.join().unwrap();
+        let (v1, v2) = (c1.unwrap(), c2.unwrap());
+        for c in [&v1, &v2] {
+            let v: i32 = c
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 2, "并发双开双方都见到已迁移版本");
+        }
+    });
+    // 库内容完好：v2 列在。
+    let conn = rusqlite::Connection::open(&p).unwrap();
+    let n: i32 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('items') WHERE name='tag'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+/// 迁移链尾步缺失 → loud Err（链末无条件版本戳会谎报已迁移，缺步
+/// schema 变更永不执行 → 运行期 no such column 的防线）。
+#[test]
+fn open_sqlite_store_rejects_migration_chain_tail_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = temp_db(dir.path(), "facade_tail_gap");
+    let spec = StoreSpec {
+        schema_version: 3,
+        migrations: FACADE_MIGRATIONS, // 链只到 v2，schema_version 谎称 3
+        ..facade_spec()
+    };
+    let err = open_sqlite_store(&p, &spec, &[]).unwrap_err();
+    assert!(
+        err.contains("尾步版本 2 ≠ schema_version 3"),
+        "链完整性拒绝文案: {err}"
+    );
+}
+
+/// schema_version > 0 但迁移链为空 → loud Err。
+#[test]
+fn open_sqlite_store_rejects_empty_migrations() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = temp_db(dir.path(), "facade_empty_chain");
+    let spec = StoreSpec {
+        migrations: &[],
+        ..facade_spec()
+    };
+    let err = open_sqlite_store(&p, &spec, &[]).unwrap_err();
+    assert!(err.contains("迁移链为空"), "空链拒绝文案: {err}");
+}
