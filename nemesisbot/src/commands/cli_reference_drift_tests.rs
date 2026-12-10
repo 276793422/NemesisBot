@@ -8,7 +8,12 @@
 //! 3. 每个非 hidden 子命令名在对应详情文本中出现（词边界）——含**嵌套
 //!    子命令组递归**（depth-3+，如 `scanner clamav install` /
 //!    `cluster roaming trust-add` / `forge insights promote`；目录按顶层
-//!    命令单臂承载全树，BUG-20261210-023 从两层断言递归化）。
+//!    命令单臂承载全树，BUG-20261210-023 从两层断言递归化）；
+//! 4. **组块域断言**（BUG-20261210-025）：有下级的组（depth-2+），其子
+//!    命令名必须出现在**本组的缩进块**里，而非详情文本任意位置——裸
+//!    contains_word 会被同臂其他位置的词碰撞 vacuously 放过（`firewall
+//!    add` 被 peers add 放过、`setup status` 被 ziwei 顶层 status 放过，
+//!    两者都是 023 递归枚举漏网的真缺口）。
 //!
 //! 新增/改名命令漏更新目录时本测试红——把 mcp.rs 里「Keep data in sync」
 //! 的注释自警变成机器闸。默认 feature 集 = 全量构建，本测试即覆盖全命令面。
@@ -44,6 +49,10 @@ fn contains_word(haystack: &str, word: &str) -> bool {
 /// `scanner clamav install` / `forge insights promote`）的每个非 hidden
 /// 子命令名同样出现在根命令的 cli_detail 文本里——目录按顶层命令单臂
 /// 承载全树，两层断言对三级组是盲区（015 型漂移可在深度 3 静默复发）。
+///
+/// 组块域断言（BUG-20261210-025）：有下级的组，子命令名不再对整个
+/// `detail` 做 contains_word（会被同臂其他位置的词碰撞 vacuously 放过），
+/// 而是必须落在**本组的缩进块**里。
 fn assert_subcommand_word(
     detail: &str,
     root: &str,
@@ -57,9 +66,69 @@ fn assert_subcommand_word(
     if !contains_word(detail, sub_name) {
         problems.push(format!("cli_detail[{root}] 缺子命令 `{sub_name}`"));
     }
-    for nested in cmd.get_subcommands() {
-        assert_subcommand_word(detail, root, nested, problems);
+    let children: Vec<&clap::Command> = cmd
+        .get_subcommands()
+        .filter(|c| !c.is_hide_set() && c.get_name() != "help")
+        .collect();
+    if children.is_empty() {
+        return;
     }
+    let blocks = group_blocks(detail, sub_name);
+    if blocks.is_empty() {
+        problems.push(format!(
+            "cli_detail[{root}] 组 `{sub_name}` 在目录中无缩进块（组名未以行形式出现）"
+        ));
+        return;
+    }
+    let joined = blocks.join("\n");
+    for child in children {
+        if !contains_word(&joined, child.get_name()) {
+            problems.push(format!(
+                "cli_detail[{root}] 组 `{sub_name}` 缺子命令 `{}`（组块内未见）",
+                child.get_name()
+            ));
+        }
+        assert_subcommand_word(&joined, root, child, problems);
+    }
+}
+
+/// 提取目录中 `group` 的缩进块：组名所在行 + 更深缩进的后续行（或同
+/// 缩进、行首词仍为组名的续行——log llm/general 的多行形态）；空行或
+/// 同缩进其他内容行终止。返回全部出现位置的块（组名可能在示例行再
+/// 现一次——块做并集，真文档块与示例块都算在场证据）。
+fn group_blocks(detail: &str, group: &str) -> Vec<String> {
+    let lines: Vec<&str> = detail.lines().collect();
+    fn indent_of(l: &str) -> usize {
+        l.len() - l.trim_start_matches(' ').len()
+    }
+    fn first_word(l: &str) -> &str {
+        l.trim_start_matches(' ')
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .next()
+            .unwrap_or("")
+    }
+    let mut blocks = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if !contains_word(line, group) {
+            continue;
+        }
+        let ind = indent_of(line);
+        let mut block = String::from(*line);
+        for l in lines.iter().skip(i + 1) {
+            if l.trim().is_empty() {
+                break;
+            }
+            let li = indent_of(l);
+            if li > ind || (li == ind && first_word(l) == group) {
+                block.push('\n');
+                block.push_str(l);
+            } else {
+                break;
+            }
+        }
+        blocks.push(block);
+    }
+    blocks
 }
 
 #[test]
