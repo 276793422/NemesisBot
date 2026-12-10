@@ -575,7 +575,7 @@ mod linux_tray {
 /// 打开 Dashboard
 /// 打开聊天
 /// ───────────
-/// NemesisBot (windows)   [disabled]
+/// NemesisBot (<os>)   [disabled]
 /// ───────────
 /// 退出
 /// ```
@@ -841,8 +841,11 @@ impl PlatformTray {
         let release_item =
             tray_icon::menu::MenuItem::with_id("release", "✓ 释放急停 (Release)", true, None);
         let sep2 = tray_icon::menu::PredefinedMenuItem::separator();
+        // BUG-20261210-041：not(linux) 路径覆盖 Windows+macOS，标签按编译
+        // 目标 OS 取——旧硬编码 "(windows)" 在 macOS 托盘显示错误平台名。
+        let version_label = format!("NemesisBot ({})", std::env::consts::OS);
         let version_item =
-            tray_icon::menu::MenuItem::with_id("version", "NemesisBot (windows)", false, None);
+            tray_icon::menu::MenuItem::with_id("version", &version_label, false, None);
         let sep3 = tray_icon::menu::PredefinedMenuItem::separator();
         let quit_item = tray_icon::menu::MenuItem::with_id("quit", "退出", true, None);
 

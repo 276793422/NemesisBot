@@ -379,10 +379,19 @@ fn extra_handle_message_request_handler_returns_error_response() {
     let text = serde_json::to_string(&request).unwrap();
     WebSocketClient::handle_message(&text, "test", &pending, &dispatcher, &send_tx_opt);
 
-    // Nothing should be sent on send channel since dispatch returned Err
-    // (handle_message just logs the error)
-    let try_result = send_rx.try_recv();
-    assert!(try_result.is_err());
+    // BUG-20261210-039：handler Err 现在回 JSON-RPC error response
+    // （旧形态 dispatch Err 被静默丢弃、调用方零响应烧满 30s 超时；
+    //   本测旧形态断言「什么都不发」，钉的是缺陷本身，已随修复改契）。
+    let resp_str = send_rx
+        .try_recv()
+        .expect("handler Err must produce an error response on the send channel");
+    let resp: Message = serde_json::from_str(&resp_str).unwrap();
+    assert!(resp.is_error_response());
+    assert_eq!(resp.id.as_deref(), Some("req-1"));
+    assert_eq!(
+        resp.error.unwrap().code,
+        crate::websocket::protocol::ERR_INTERNAL
+    );
 }
 
 #[test]
