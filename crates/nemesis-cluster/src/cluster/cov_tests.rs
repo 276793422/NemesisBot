@@ -637,3 +637,26 @@ async fn poll_stale_times_out_past_safety_net_publishes_bus() {
             .starts_with("cluster_continuation:cov-timeout")
     );
 }
+
+// BUG-20261210-036：health_check_interval_secs 有效值裁决——u64 巨值进
+// interval() 首拍 Instant 算术溢出 panic（探针任务死 = 集群健康监控永久
+// 失效；BUG-20261116-001 broadcast_interval 同面，本值此前漏钳）。
+// 0=关闭由调用方闸（不进本函数），>0 钳 30 天上界。
+#[test]
+fn effective_health_check_interval_secs_clamps_huge_value() {
+    assert_eq!(
+        effective_health_check_interval_secs(120),
+        Duration::from_secs(120),
+        "常规值保真"
+    );
+    assert_eq!(
+        effective_health_check_interval_secs(u64::MAX),
+        Duration::from_secs(MAX_TICK_INTERVAL_SECS),
+        "巨值钳上界"
+    );
+    assert_eq!(
+        effective_health_check_interval_secs(MAX_TICK_INTERVAL_SECS),
+        Duration::from_secs(MAX_TICK_INTERVAL_SECS),
+        "上界值本身保真"
+    );
+}

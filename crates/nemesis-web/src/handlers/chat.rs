@@ -90,6 +90,12 @@ impl ModuleHandler for ChatHandler {
                 "events": events,
             })));
         }
+        // BUG-20261210-035：未知命令前置闸（L1 commands() 注册表即单一
+        // 真相源，实现集与清单一致）——旧顺序 session_id 提取先于命令
+        // 匹配，未知命令无 session_id 时错诊为 missing session_id。
+        if !self.commands().contains(&cmd) {
+            return Err(format!("unknown chat cmd: {cmd}"));
+        }
         let session_id = data
             .as_ref()
             .and_then(|d| d.get("session_id"))

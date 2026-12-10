@@ -5,7 +5,9 @@
 //! `config.transparency.json`）；公众阅读面 = `GET /api/transparency`
 //! （crate::transparency 公开端点，config 闸 fail-closed）。
 //!
-//! `set` 全量覆盖 + 自动盖 `updated_at` 时间戳；`get` 返回全貌（管理面
+//! `set` 为 PATCH 式部分合并（给出字段覆盖、缺字段保留现值，BUG-20261210-042
+//! 修复期间 doc 措辞归真——旧文「全量覆盖」与实形态相悖）+ 自动盖
+//! `updated_at` 时间戳；`get` 返回全貌（管理面
 //! 可见 enabled 与全部字段，无脱敏——字段本身即部署方意图公开内容）。
 
 use crate::transparency::{load_config, save_config};
@@ -46,8 +48,12 @@ impl ModuleHandler for TransparencyHandler {
             }
             "set" => {
                 let data = data.unwrap_or(serde_json::Value::Null);
+                // BUG-20261210-042：RMW 全程罩锁——旧形态 load+modify 在锁外，
+                // 并发 set 互相丢更新（lost update）；对齐 charter/automations
+                // 同族纪律（锁先取，load→modify→save 全程锁内）。
+                let _g = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let mut cfg = load_config(&workspace);
-                // 全量覆盖语义：data 给什么写什么，缺字段保留现值（部分
+                // PATCH 式部分合并：给出字段覆盖，缺字段保留现值（部分
                 // 更新对多字段声明面更友好）；enabled 是唯一闸字段。
                 if let Some(v) = data.get("enabled").and_then(|v| v.as_bool()) {
                     cfg.enabled = v;
@@ -65,10 +71,8 @@ impl ModuleHandler for TransparencyHandler {
                     }
                 }
                 cfg.updated_at = chrono::Utc::now().format("%Y-%m-%d").to_string();
-                {
-                    let _g = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                    save_config(&workspace, &cfg)?;
-                }
+                save_config(&workspace, &cfg)?;
+                drop(_g);
                 tracing::info!(
                     "[feedback/transparency] disclosure page enabled={}",
                     cfg.enabled

@@ -306,3 +306,65 @@ async fn content_over_cap_is_rejected() {
         "拒绝发生在落盘前——目录不创建"
     );
 }
+
+// BUG-20261210-043 回归锁：并发 submit 零丢失零重号（LEDGER_WRITE_LOCK
+// RMW 纪律）+ save 后无 tmp 残留（write_file_atomic 原子形态——旧形态裸
+// std::fs::write 截断覆写，写一半残留半截 JSON 被 load fail-open 放大成
+// 台账全量丢失）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_submits_all_persist_without_tmp_leftovers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Arc::new(make_ctx(tmp.path()));
+    let h = Arc::new(FeedbackHandler);
+    let n = 24;
+    let barrier = Arc::new(tokio::sync::Barrier::new(n));
+    let joins: Vec<_> = (0..n)
+        .map(|i| {
+            let ctx = ctx.clone();
+            let h = h.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                h.handle_cmd(
+                    "submit",
+                    Some(serde_json::json!({
+                        "category": "并发",
+                        "content": format!("并发投诉 {i}"),
+                    })),
+                    &ctx,
+                )
+                .await
+                .expect("并发 submit 成功臂")
+                .expect("submit 有回执")
+            })
+        })
+        .collect();
+    for j in joins {
+        j.await.expect("任务未 panic");
+    }
+    let list = h
+        .handle_cmd("list", None, &ctx)
+        .await
+        .expect("list 成功臂")
+        .unwrap();
+    assert_eq!(list["total"], serde_json::json!(n), "并发 submit 零丢失");
+    let mut ids: Vec<String> = list["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    let before_dedup = ids.len();
+    ids.dedup();
+    assert_eq!(ids.len(), before_dedup, "id 无重号（next_id RMW 罩锁）");
+    // 原子写形态：save 走 write_file_atomic（create_new 唯一 tmp + rename
+    // 内建失败清理）——目录里不允许残留 .tmp。
+    let feedback_dir = tmp.path().join("feedback");
+    let leftovers: Vec<String> = std::fs::read_dir(&feedback_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name.contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "无 tmp 残留: {leftovers:?}");
+}

@@ -843,6 +843,94 @@ describe('chat store A1/A2/②③ history-vs-live merge', () => {
     expect(store.messages[0].work).toEqual(serverWork)
   })
 
+  // --- BUG-20261210-037 批次后行种子：批次=视图严格前缀形态不再整批重复 ---
+
+  it('BUG-20261210-037①: batch strict prefix of view (post-snapshot live tail) claims instead of duplicating', () => {
+    const store = useChatStore()
+    // 在飞窗形态：q1/a1 已落盘且经 live 帧渲染，q-live 是拉取在飞窗内
+    // 落盘的乐观行（快照里没有）。旧逻辑首对比失配 + 批次内无校验行 →
+    // 零认领前置 → q1/a1 整批重复。
+    store.addMessage({ role: 'user', content: 'q1', timestamp: 't', optimistic: true })
+    store.addMessage({ role: 'assistant', content: 'a1', timestamp: 't', seq: 3 })
+    store.addMessage({ role: 'user', content: 'q-live', timestamp: 't', optimistic: true })
+    const claimed = store.mergeHistoryTail(
+      [
+        { role: 'user', content: 'q1', timestamp: 'srv' },
+        { role: 'assistant', content: 'a1', timestamp: 'srv' },
+      ],
+      null,
+    )
+    expect(claimed).toBe(2)
+    expect(store.messages.map(m => m.content)).toEqual(['q1', 'a1', 'q-live'])
+    expect(store.messages.filter(m => m.content === 'q1')).toHaveLength(1)
+  })
+
+  it('BUG-20261210-037②: rows beyond the batch window stay in place, prefix inserts between', () => {
+    const store = useChatStore()
+    // 视图更旧行（x0）超出批次窗口（全量拉取也是尾窗）、批次 q1 是视图
+    // 丢帧行——种子锚定 a1 后行走认领 a1，q1 走更旧前缀插入，x0 与
+    // 批次后行 q-live 原位保留。
+    store.addMessage({ role: 'user', content: 'x0', timestamp: 't' })
+    store.addMessage({ role: 'assistant', content: 'a1', timestamp: 't', seq: 3 })
+    store.addMessage({ role: 'user', content: 'q-live', timestamp: 't', optimistic: true })
+    const claimed = store.mergeHistoryTail(
+      [
+        { role: 'user', content: 'q1', timestamp: 'srv' },
+        { role: 'assistant', content: 'a1', timestamp: 'srv' },
+      ],
+      5,
+    )
+    expect(claimed).toBe(1)
+    expect(store.messages.map(m => m.content)).toEqual(['x0', 'q1', 'a1', 'q-live'])
+    expect(store.messages.map(m => m.rowIndex)).toEqual([undefined, 5, 6, undefined])
+  })
+
+  it('BUG-20261210-037③: transient receipts in the post-batch tail preserved, seed scan skips them', () => {
+    const store = useChatStore()
+    // 批次后行区里夹瞬态回执：种子扫描跳过瞬态锚定到 a1，瞬态与乐观行
+    // 一起保留在重建结果尾部。
+    store.addMessage({ role: 'user', content: 'q1', timestamp: 't', optimistic: true })
+    store.addMessage({ role: 'assistant', content: 'a1', timestamp: 't', seq: 3 })
+    store.addMessage(frame('assistant', '⏳ 正在处理…', false))
+    store.addMessage({ role: 'user', content: 'q-live', timestamp: 't', optimistic: true })
+    store.mergeHistoryTail(
+      [
+        { role: 'user', content: 'q1', timestamp: 'srv' },
+        { role: 'assistant', content: 'a1', timestamp: 'srv' },
+      ],
+      null,
+    )
+    expect(store.messages.map(m => m.content)).toEqual([
+      'q1',
+      'a1',
+      '⏳ 正在处理…',
+      'q-live',
+    ])
+  })
+
+  it('BUG-20261210-037④: batch tail absent from view (mixed divergence) keeps conservative prepend', () => {
+    const store = useChatStore()
+    // 批次尾 a1 不在视图（断线窗口丢帧）且视图尾 x-live 是批次后行——
+    // 种子锚定失败 → 维持零认领保守前置（现状语义，宁可不删不错删）。
+    store.addMessage({ role: 'user', content: 'q1', timestamp: 't' })
+    store.addMessage({ role: 'assistant', content: 'x-live', timestamp: 't', seq: 9 })
+    store.mergeHistoryTail(
+      [
+        { role: 'user', content: 'q0', timestamp: 'srv' },
+        { role: 'user', content: 'q1', timestamp: 'srv' },
+        { role: 'assistant', content: 'a1', timestamp: 'srv' },
+      ],
+      null,
+    )
+    expect(store.messages.map(m => m.content)).toEqual([
+      'q0',
+      'q1',
+      'a1',
+      'q1',
+      'x-live',
+    ])
+  })
+
   // --- ③ consumeReplayRow：sync 补拉的环事件认领本地未确认形态 ---
 
   it('③ user replay event claims optimistic unconfirmed row and stamps seq', () => {

@@ -63,6 +63,18 @@ pub trait MessageBus: Send + Sync {
 pub const DEFAULT_UDP_PORT: u16 = 11949;
 pub const DEFAULT_RPC_PORT: u16 = 21949;
 pub const DEFAULT_BROADCAST_INTERVAL: Duration = Duration::from_secs(30);
+
+/// 周期类 config 时长的钳制上界（秒，30 天）：config u64 巨值进
+/// interval() / Instant 算术溢出 panic（BUG-20261210-036；
+/// BUG-20261116-001 钳制族同上界语义）。
+pub(crate) const MAX_TICK_INTERVAL_SECS: u64 = 30 * 24 * 3600;
+
+/// health_check_interval_secs 有效值裁决（BUG-20261210-036 单一裁决点）：
+/// 0=关闭由调用方闸（不进本函数）；>0 钳 30 天上界防 interval() 首拍
+/// Instant 算术溢出 panic。
+pub(crate) fn effective_health_check_interval_secs(raw: u64) -> Duration {
+    Duration::from_secs(raw.min(MAX_TICK_INTERVAL_SECS))
+}
 /// #56 处置联动 RPC action 名（单一真相源）：worker 自暂停通知（接收方
 /// 把节点标记进自己的暂停注册表 + 旗标闸决定是否代挂看板评论）。
 pub const ACTION_SECURITY_WORKER_PAUSE: &str = "security_worker_pause";
@@ -795,7 +807,11 @@ impl Cluster {
         // 主动健康探针循环（health_check_interval_secs=0 关闭）。
         if app_cfg.health_check_interval_secs > 0 {
             self.start_health_check_loop(
-                Duration::from_secs(app_cfg.health_check_interval_secs),
+                // BUG-20261210-036：上界钳制——u64 巨值进 interval() 首拍
+                // Instant 算术溢出 panic（探针任务死 = 集群健康监控永久
+                // 失效；BUG-20261116-001 broadcast_interval 同面已钳，
+                // 本值漏钳）。
+                effective_health_check_interval_secs(app_cfg.health_check_interval_secs),
                 app_cfg.health_check_failure_threshold,
             );
         }

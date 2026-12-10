@@ -159,3 +159,55 @@ fn unknown_command_rejected() {
     let reg = TransparencyHandler.commands();
     assert_eq!(reg, &["get", "set"]);
 }
+
+// BUG-20261210-042 回归锁：并发 set 零丢更新。旧形态 load+modify 在锁外
+// （仅 save 锁内）——barrier 同步的并发 set 在 load 段互相踩踏，最后 save
+// 者覆盖全部前序字段（lost update）；修复后 RMW 全程罩锁 → 串行合并全存活。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_sets_merge_without_lost_update() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Arc::new(make_ctx(tmp.path()));
+    let h = Arc::new(TransparencyHandler);
+    let fields = [
+        "service_name",
+        "operator",
+        "contact",
+        "statement",
+        "ai_disclosure",
+        "data_retention",
+    ];
+    let barrier = Arc::new(tokio::sync::Barrier::new(fields.len()));
+    let joins: Vec<_> = fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let ctx = ctx.clone();
+            let h = h.clone();
+            let barrier = barrier.clone();
+            let field = *field;
+            let val = format!("v-{i}");
+            tokio::spawn(async move {
+                barrier.wait().await;
+                h.handle_cmd("set", Some(serde_json::json!({ field: val })), &ctx)
+                    .await
+                    .expect("并发 set 成功臂")
+                    .expect("set 有回执");
+            })
+        })
+        .collect();
+    for j in joins {
+        j.await.expect("任务未 panic");
+    }
+    let cfg = h
+        .handle_cmd("get", None, &ctx)
+        .await
+        .expect("get 成功臂")
+        .unwrap();
+    for (i, field) in fields.iter().enumerate() {
+        assert_eq!(
+            cfg[*field],
+            serde_json::json!(format!("v-{i}")),
+            "并发 set 后字段 {field} 必须全存活（lost update 回归锁）"
+        );
+    }
+}

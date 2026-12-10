@@ -73,6 +73,43 @@ fn test_dispatch_response_returns_error() {
 }
 
 // ============================================================
+// BUG-20261210-039：handler Err 转 error response
+// （旧形态 Err 传播 → server.rs 读循环丢弃 → 子端零响应烧满 30s 超时）
+// ============================================================
+
+#[test]
+fn test_handler_err_becomes_error_response() {
+    let dispatcher = Dispatcher::new();
+    dispatcher.register("boom", |_msg| Err("state channel gone".to_string()));
+
+    let msg = Message::new_request("boom", serde_json::Value::Null);
+    let resp = dispatcher
+        .dispatch(&msg)
+        .unwrap()
+        .expect("handler Err must still produce a response");
+    assert!(resp.is_error_response());
+    let err = resp.error.expect("error payload");
+    assert_eq!(err.code, crate::websocket::protocol::ERR_INTERNAL);
+    assert_eq!(err.message, "state channel gone");
+    // id 原样回传，保持请求-响应关联
+    assert_eq!(resp.id.as_deref(), msg.id.as_deref());
+}
+
+#[test]
+fn test_fallback_err_becomes_error_response() {
+    let dispatcher = Dispatcher::new();
+    dispatcher.set_fallback(|_msg| Err("fallback failed".to_string()));
+
+    let msg = Message::new_request("anything", serde_json::Value::Null);
+    let resp = dispatcher
+        .dispatch(&msg)
+        .unwrap()
+        .expect("fallback Err must still produce a response");
+    assert!(resp.is_error_response());
+    assert_eq!(resp.error.unwrap().message, "fallback failed");
+}
+
+// ============================================================
 // Additional tests for ~92% coverage
 // ============================================================
 
@@ -125,9 +162,14 @@ fn test_handler_returns_error() {
     dispatcher.register("fail", |_msg| Err("handler error".to_string()));
 
     let msg = Message::new_request("fail", serde_json::Value::Null);
-    let result = dispatcher.dispatch(&msg);
-    assert!(result.is_err());
-    assert!(result.unwrap_err().contains("handler error"));
+    // BUG-20261210-039：handler Err 转 error response 诚实回执
+    // （旧形态 Err 传播 → server.rs 读循环丢弃 → 子端零响应烧满超时；
+    //   本测旧形态钉的是缺陷本身，已随修复改契）。
+    let resp = dispatcher.dispatch(&msg).unwrap().expect("must respond");
+    assert!(resp.is_error_response());
+    let err = resp.error.expect("error payload");
+    assert_eq!(err.code, crate::websocket::protocol::ERR_INTERNAL);
+    assert!(err.message.contains("handler error"));
 }
 
 #[test]

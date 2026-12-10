@@ -769,3 +769,19 @@ fn bank_domain_alignment() {
         );
     }
 }
+
+// BUG-20261210-036：suspend_secs config 巨值钳制——u64::MAX 在
+// `Instant::now() + Duration` 算术溢出 panic（BUG-20261114-057/20261116-001
+// 同面）。record_hit 消费点 min(30 天) 诚实退化：判定照常 Suspend、
+// 挂起窗口有界（suspended_now 立即为真）。
+#[test]
+fn strike_record_hit_suspend_secs_huge_value_clamped_no_panic() {
+    let ledger = StrikeLedger::new();
+    let cfg = StrikeConfig {
+        suspend_hits: 1,
+        suspend_secs: u64::MAX,
+        ..StrikeConfig::default()
+    };
+    assert_eq!(ledger.record_hit("huge", &cfg), StrikeDecision::Suspend);
+    assert!(ledger.suspended_now("huge"), "钳制后窗口仍有效");
+}
