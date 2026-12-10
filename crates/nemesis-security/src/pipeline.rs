@@ -1116,6 +1116,13 @@ impl SecurityPlugin {
         // 注册期钉死）+ 技能族 args 提取；身份不明 = 空串——实例规则
         // （rule.resource 非空）不命中，无约束规则维持旧行为。
         let resource = crate::types::extract_resource(&invocation.tool_name, &invocation.args);
+        // BUG-20261210-019：告警会话键随行（metadata approval_session_key，
+        // 主 dispatch/lsp 构造点填入；缺键辅助路径 = 空串诚实归因）。
+        let alert_session = invocation
+            .metadata
+            .get("approval_session_key")
+            .cloned()
+            .unwrap_or_default();
 
         // Layer 1: Injection Detection
         if let Some(ref detector) = self.injection_detector {
@@ -1133,6 +1140,7 @@ impl SecurityPlugin {
                     "injection_detector",
                     &invocation.tool_name,
                     &alert_target,
+                    &alert_session,
                     None,
                 );
                 return (
@@ -1177,6 +1185,7 @@ impl SecurityPlugin {
                 "command_guard",
                 &invocation.tool_name,
                 &alert_target,
+                &alert_session,
                 None,
             );
             guard_force = Some(reason);
@@ -1218,6 +1227,7 @@ impl SecurityPlugin {
                 "preexec_scan",
                 &invocation.tool_name,
                 &alert_target,
+                &alert_session,
                 None,
             );
             preexec_force = Some(reason);
@@ -1255,6 +1265,7 @@ impl SecurityPlugin {
                     "sensitive_read",
                     &invocation.tool_name,
                     &alert_target,
+                    &alert_session,
                     None,
                 );
                 sensitive_force = Some(reason);
@@ -1369,6 +1380,7 @@ impl SecurityPlugin {
                 "abac",
                 &invocation.tool_name,
                 &alert_target,
+                &alert_session,
                 is_ask_surface.then_some("warn"),
             );
             // auditor 的 err 是自由文本策略理由：summary/policy 都携带原文，
@@ -1400,6 +1412,7 @@ impl SecurityPlugin {
                 "credential_scanner",
                 &invocation.tool_name,
                 &alert_target,
+                &alert_session,
                 None,
             );
             return (
@@ -1455,6 +1468,7 @@ impl SecurityPlugin {
                         "dlp_engine",
                         &invocation.tool_name,
                         &alert_target,
+                        &alert_session,
                         None,
                     );
                     return (
@@ -1485,6 +1499,7 @@ impl SecurityPlugin {
                     "dlp_engine",
                     &invocation.tool_name,
                     &alert_target,
+                    &alert_session,
                     None,
                 );
             }
@@ -1507,6 +1522,7 @@ impl SecurityPlugin {
                     "ssrf_guard",
                     &invocation.tool_name,
                     &alert_target,
+                    &alert_session,
                     None,
                 );
                 return (
@@ -1667,6 +1683,7 @@ impl SecurityPlugin {
                         "virus_scanner",
                         tool_name.as_str(),
                         &crate::types::alert_target_for(&tool_name, &args),
+                        &alert_session,
                         None,
                     );
                 }
@@ -1701,6 +1718,7 @@ impl SecurityPlugin {
                 "pipeline",
                 &invocation.tool_name,
                 &alert_target,
+                &alert_session,
                 None,
             );
         }
@@ -1732,6 +1750,7 @@ impl SecurityPlugin {
         policy: &str,
         tool_name: &str,
         alert_target: &str,
+        session_key: &str,
         alert_level: Option<&str>,
     ) {
         {
@@ -1744,8 +1763,9 @@ impl SecurityPlugin {
             }
         }
         // #53 安全事件流（W3 批一）：denied 漏斗是 ①–⑦ 层拦截的单一汇聚
-        // 点——观测者形态只多发一份告警事件，不动拦截语义。管线事件无会话
-        // 语境（session_key 空）。级别：alert_level 覆盖优先（批2 ask 桶
+        // 点——观测者形态只多发一份告警事件，不动拦截语义。BUG-20261210-
+        // 019：会话键随行（session_key 参数，execute_inner 从 invocation
+        // metadata 提取）。级别：alert_level 覆盖优先（批2 ask 桶
         // =warn），缺省按操作 danger 解析。#56（W3 批二）：emit → emit_
         // attributed，tool_name/target 进事件供处置执行器归因。
         if decision == "denied" {
@@ -1753,7 +1773,7 @@ impl SecurityPlugin {
                 crate::alert::AlertKind::PipelineIntercept,
                 crate::alert::AlertLevel::parse(alert_level.unwrap_or(danger))
                     .unwrap_or(crate::alert::AlertLevel::Medium),
-                "",
+                session_key,
                 operation,
                 tool_name,
                 alert_target,
