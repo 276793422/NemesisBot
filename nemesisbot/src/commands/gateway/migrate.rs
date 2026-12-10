@@ -99,12 +99,13 @@ pub(crate) fn migrate_legacy_workflow_dir(
     // Best-effort cleanup: remove legacy dir if empty (ignoring the
     // now-empty checkpoints/ subdir). Don't touch non-empty dir — user may
     // have files we don't recognise.
-    let _ = std::fs::remove_dir(legacy_root.join("checkpoints"));
+    // BUG-20261210-028：CLI/gateway 一次性迁移位点，瞬时句柄走韧性退避。
+    nemesis_utils::fsutil::remove_dir_resilient(legacy_root.join("checkpoints"));
     if std::fs::read_dir(&legacy_root)
         .map(|mut e| e.next().is_none())
         .unwrap_or(false)
     {
-        let _ = std::fs::remove_dir(&legacy_root);
+        nemesis_utils::fsutil::remove_dir_resilient(&legacy_root);
         info!("[Gateway] Migration complete; removed empty legacy workflow dir");
     } else {
         warn!(

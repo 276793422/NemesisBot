@@ -1,5 +1,5 @@
 //! #56 处置联动执行器（W3 批一；计划真相源
-//! `docs/PLAN/2026-11-20_安全图谱W3运行时运营批计划.md` §三）。
+//! `docs/REPORT/2026-11-20_安全图谱W3运行时运营批计划.md` §三）。
 //!
 //! 消费 #53 安全事件流：以 [`nemesis_security::alert::register_response_tap`]
 //! pre-rule tap 形态挂在 emit 漏斗上（内置规则只放 critical 全量，HIGH 级

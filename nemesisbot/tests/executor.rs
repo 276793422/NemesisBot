@@ -13,7 +13,7 @@
 //! rejected by the child itself, defense-in-depth ahead of the Sandboxie box.
 //! Tests below must write INSIDE `workspace()`.
 //!
-//! See `docs/PLAN/2026-07-08_executor-separation.md`.
+//! See `docs/REPORT/2026-07-08_executor-separation.md`.
 
 use std::path::PathBuf;
 use std::sync::Arc;

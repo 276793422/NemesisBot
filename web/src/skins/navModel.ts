@@ -1,7 +1,7 @@
 /**
  * 导航模型（宿主侧单一真相源）。
  *
- * P2b 契约层（docs/PLAN/2026-09-29_newui-style-skin-and-script-skin.md §6）：
+ * P2b 契约层（docs/REPORT/2026-09-29_newui-style-skin-and-script-skin.md §6）：
  * 皮肤脚本只对这份结构化模型编程（`window.NemesisSkin.nav.model()`），
  * 不许抓取宿主 DOM——宿主内部重构（Sidebar 换实现/路由重组）不破契约。
  * Sidebar.vue 与契约 API 都消费本模块（单一真相源，两处列表漂移 = 测试红）。

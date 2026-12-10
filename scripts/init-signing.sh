@@ -2,7 +2,7 @@
 # ============================================================================
 # init-signing.sh — v4 签名体系一次性初始化（纯操作脚本，不改任何仓库代码）
 #
-# 对应计划: docs/PLAN/2026-09-23_ci-v4-signing-integration.md §6（P2 操作单）
+# 对应计划: docs/REPORT/2026-09-23_ci-v4-signing-integration.md §6（P2 操作单）
 # 原则: 原计划中所有网页 UI 操作全部命令行化（gh CLI）；唯一保留的手动步骤是
 #       「root 私钥入密码管理器/冷备」——依赖用户所选密码管理器产品，无法通用
 #       cmd 化。脚本把该步骤的待办文件整理到 Ceremony 目录并打印清单。
@@ -21,7 +21,7 @@
 #   clean     销毁 Ceremony 目录明文私钥（必须 --yes；执行前确认 root 已入保险库！）
 #   all       build → keygen → secrets → cert → dispatch → verify（clean 永远单独跑）
 #
-# 密钥红线（docs/PLAN/2026-09-23_ci-v4-signing-integration.md §10）:
+# 密钥红线（docs/REPORT/2026-09-23_ci-v4-signing-integration.md §10）:
 #   本脚本产生的任何私钥文件绝不放进仓库目录；Ceremony 目录默认在仓库外。
 # ============================================================================
 set -euo pipefail

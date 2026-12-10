@@ -1,6 +1,6 @@
 //! 会话资源盘点（session resources）——Provider 注册制共享类型。
 //!
-//! 设计真相源：`docs/PLAN/2026-11-17_会话资源盘点看板计划.md`（§3.1/§3.2）。
+//! 设计真相源：`docs/REPORT/2026-11-17_会话资源盘点看板计划.md`（§3.1/§3.2）。
 //! 本模块只承载**契约**：trait 两变体（Global / PerLoop）、元数据、类目视图、
 //! 注册表与 per-loop 最小查询抽象（[`SessionLoopApi`]）。全部是共享类型——
 //! 零 IO、零进程副作用，实现方（各子系统 crate）与消费方（nemesis-web

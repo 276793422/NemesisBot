@@ -1,6 +1,6 @@
 //! 人工触点 responder 漏斗 + 超时 sweep + 恢复钩子槽（看板人工触点体系 P1）。
 //!
-//! 设计文档：`docs/PLAN/2026-11-07_board-human-touchpoints.md` §4/§5/§6.4/§6.5。
+//! 设计文档：`docs/REPORT/2026-11-07_board-human-touchpoints.md` §4/§5/§6.4/§6.5。
 //! 三公理落地：
 //! ① **机器永不死锁**——恢复钩子未装配时漏斗诚实降级（收口 + warn，不留
 //!    pending 死锁面）；sweep 锚定绝对 deadline（estop 冻结不白等）。

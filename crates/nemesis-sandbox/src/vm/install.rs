@@ -803,7 +803,9 @@ async fn install_qemu_archive(
     //    删除早已用 resilient_async——此处是同族漏网点）。
     let _ = nemesis_utils::fsutil::remove_dir_all_resilient_async(&unpack).await;
     let _ = nemesis_utils::fsutil::remove_file_resilient_async(&installer).await;
-    let _ = tokio::fs::remove_dir(&dirs.work_dir).await;
+    // BUG-20261210-028：work_dir 空壳摘除同走 async 韧性包装（097 修复补了
+    // 目录树/文件两行，同函数内单层目录这行再漏网——同一铁信号的二次实录）。
+    let _ = nemesis_utils::fsutil::remove_dir_resilient_async(&dirs.work_dir).await;
 
     tracing::info!(
         "[vm-install] QEMU 就绪：{}（{version}）",

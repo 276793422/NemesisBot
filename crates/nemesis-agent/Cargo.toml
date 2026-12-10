@@ -6,7 +6,7 @@ edition.workspace = true
 
 # Class C 子系统 feature（默认全开 = 现状；可通过 `--no-default-features` 关闭）。
 # 这些 crate 被 nemesis-agent 硬引用，所以 agent 自身也要开 feature 体系并在源码里 cfg-gate。
-# 见 docs/PLAN/2026-07-01_feature-trimming-and-build-configurator.md Phase 5。
+# 见 docs/REPORT/2026-07-01_feature-trimming-and-build-configurator.md Phase 5。
 [features]
 default = ["codemode", "forge", "memory", "workflow", "security", "lsp", "checkpoint-git", "image-process", "history-search"]
 # 安全合规增强包（批 0 编译裁剪，2026-12-06；默认关 opt-in——2026-12-06 晚

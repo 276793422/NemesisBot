@@ -3,7 +3,7 @@ REM ============================================================================
 REM init-signing.bat -- v4 signing system one-time initialization (pure ops
 REM script; touches no repository code).
 REM
-REM Companion of: docs/PLAN/2026-09-23_ci-v4-signing-integration.md (P2 runbook)
+REM Companion of: docs/REPORT/2026-09-23_ci-v4-signing-integration.md (P2 runbook)
 REM Same stages / same semantics as scripts/init-signing.sh, ported natively.
 REM
 REM !! THIS FILE MUST STAY PURE ASCII (no Chinese, no emoji, no box drawing).

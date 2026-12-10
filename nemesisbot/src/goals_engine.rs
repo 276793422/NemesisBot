@@ -1,6 +1,6 @@
 //! 目标系统评估闸驱动器（gateway 侧；feature=`goals`）。
 //!
-//! 计划真相源：`docs/PLAN/2026-11-16_目标系统计划.md`（D-Q0~Q12）。
+//! 计划真相源：`docs/REPORT/2026-11-16_目标系统计划.md`（D-Q0~Q12）。
 //!
 //! 职责单一：**watcher**——订阅 bus outbound（带会话键的终局回复 = turn
 //! 结束）触发评估闸；订阅 AgentEvent（ToolStarted/ToolFinished）按
