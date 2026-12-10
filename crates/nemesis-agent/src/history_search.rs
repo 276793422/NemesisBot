@@ -513,6 +513,18 @@ fn index_one_jsonl(path: &std::path::Path, stem: &str) -> (bool, bool) {
             return;
         }
         // Re-indexing a changed file: clear its rows first.
+        // BUG-20261211-009 读侧失败臂加固①：先开文件再做 DELETE——open
+        // 失败（Windows AV/索引器瞬时排他锁是常态不是异常）在任何 DB
+        // 变更前让位：旧行原样保留（陈旧但完整 > 清空），且不登记 mtime
+        // （下轮重试整文件重建）。旧序（DELETE → open）在 open 失败臂
+        // 会把「旧行已清 + 零行插入 + mtime 登记」固化成持久空索引——
+        // 后续 reindex 按 fresh 跳过，会话在 FTS 里失踪到 mtime 再变
+        // （静默会话永久失踪；FTS 正常返回空 → 线性兜底也不触发），正是
+        // BUG-20261115-029 注释点名的「半途失败仍登记 mtime」毒化形态
+        // 的读侧残留（其修复只堵了下方插行臂）。
+        let Ok(file) = std::fs::File::open(path) else {
+            return;
+        };
         // BUG-20261115-029 横向加固：清旧行失败 = 库写锁被外部持有
         // （另一进程并开同库且锁未被 busy_timeout 窗口消化）。此时
         // 继续 INSERT 会在未清空的旧行上叠加重复行（DELETE-first
@@ -527,23 +539,30 @@ fn index_one_jsonl(path: &std::path::Path, stem: &str) -> (bool, bool) {
         {
             return;
         }
-        if let Ok(file) = std::fs::File::open(path) {
-            for (seq, line) in std::io::BufReader::new(file)
-                .lines()
-                .map_while(Result::ok)
-                .enumerate()
+        // BUG-20261211-009 读侧失败臂加固②（读完整性闸）：行读 IO 失败
+        // （磁盘瞬态等）= 半索引——与下方插行失败臂同纪律：不登记 mtime
+        // （部分行留 DB，下轮 DELETE-first 整文件重建自愈），否则尾部
+        // 缺口持久到 mtime 再变（029 注释原文形态）。解密/解析失败行
+        // 照旧跳行（明文放行语义，不构成读失败）。
+        let mut fully_read = true;
+        for (seq, line) in std::io::BufReader::new(file).lines().enumerate() {
+            let Ok(line) = line else {
+                fully_read = false;
+                break;
+            };
+            // BUG-20261115-029 横向加固：插行失败（BUSY 残余/
+            // 磁盘满等瞬态）不登记 mtime——登记会让后续 reindex
+            // 恒跳过本文件，半索引尾部缺口持久到 mtime 再变；
+            // 不登记则下轮 DELETE-first 整文件重建自愈（幂等）。
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(
+                nemesis_utils::storage_enc::decrypt_line(&line).trim(),
+            ) && insert_row(conn, stem, seq, &v).is_err()
             {
-                // BUG-20261115-029 横向加固：插行失败（BUSY 残余/
-                // 磁盘满等瞬态）不登记 mtime——登记会让后续 reindex
-                // 恒跳过本文件，半索引尾部缺口持久到 mtime 再变；
-                // 不登记则下轮 DELETE-first 整文件重建自愈（幂等）。
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(
-                    nemesis_utils::storage_enc::decrypt_line(&line).trim(),
-                ) && insert_row(conn, stem, seq, &v).is_err()
-                {
-                    return;
-                }
+                return;
             }
+        }
+        if !fully_read {
+            return;
         }
         indexed.insert(stem.to_string(), mtime);
         did_index = true;
