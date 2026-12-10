@@ -386,3 +386,107 @@ async fn git_push_vs_local_git_split() {
     assert_eq!(unknowns[0].call_id, "call-git-push");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261211-010：读完整性闸——前置读取失败放弃整个恢复面（文件原样保留，
+// 下次启动重试）。旧行为：代文件读失败静默当空代，恢复照常执行且 drain
+// 无条件删 .old → 读侧漏掉的记录永久丢失（BUG-20261211-001 同族）。
+// ---------------------------------------------------------------------------
+
+/// Windows 形态：wal.jsonl 被 AV/索引器瞬时排他锁占用（share_mode(0) 独占
+/// 句柄是确定性替身）→ 活跃代读不到。毒化链：.old 照常扫描恢复 + drain
+/// 重写 wal.jsonl 失败（rename 被独占锁挡）仍无条件删 .old → .old 记录
+/// 永久丢失。修复后：整体 fail-closed（零候选、不 drain、两代原样保留）。
+#[cfg(windows)]
+#[tokio::test]
+async fn recover_open_failure_aborts_and_preserves_generations() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tmp_dir("recover-lock");
+    let wal = TurnWal::open(&dir).expect("open");
+    // .old 代残留一条 finished 记录（直接落盘，模拟上一代）。
+    let old_fin = WalRecord {
+        ts_ms: now_ms(),
+        session_key: "agent:main:session:s-oldfin".into(),
+        channel: "web".into(),
+        chat_id: "chat-oldfin".into(),
+        user: "tester".into(),
+        call_id: "call-oldfin".into(),
+        tool: "exec".into(),
+        args_preview: "old finished work".into(),
+        state: STATE_FINISHED.into(),
+        ok: Some(true),
+    };
+    std::fs::write(
+        &wal.old_path,
+        format!("{}\n", serde_json::to_string(&old_fin).unwrap()),
+    )
+    .expect("write .old");
+    // 活跃代放断头 started（走真实 log 路径）。
+    let c = call("hung");
+    wal.log(&c, STATE_ADMITTED, "locked gen work", None);
+    wal.log(&c, STATE_STARTED, "locked gen work", None);
+    // 释放 wal 自身 append 句柄（子模块直访 file 槽），再拿独占锁模拟
+    // AV 瞬时排他占用。
+    {
+        let mut guard = match wal.file.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = None;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&wal.path)
+        .expect("acquire exclusive handle");
+    // sanity：独占数据锁不挡 FILE_READ_ATTRIBUTES——open 失败臂必须可达，
+    // 否则测的是别的东西。
+    assert!(std::fs::metadata(&wal.path).is_ok(), "metadata 应仍可达");
+
+    let candidates = wal.recover_and_finalize();
+    assert!(
+        candidates.is_empty(),
+        "扫描不完整必须放弃恢复面（零候选）: {candidates:?}"
+    );
+    drop(lock);
+    // .old 记录原样保留（旧行为：drain 重写失败仍无条件删 .old）。
+    assert!(wal.old_path.exists(), ".old 代必须原样保留");
+    let old_recs = read_lines(&wal.old_path);
+    assert_eq!(
+        old_recs.len(),
+        1,
+        ".old finished 记录不得丢失: {old_recs:?}"
+    );
+    assert_eq!(old_recs[0].state, STATE_FINISHED);
+    // 活跃代原样（未被 drain 重写）。
+    let cur = read_lines(wal.path());
+    assert_eq!(cur.len(), 2, "活跃代不得被重写: {cur:?}");
+    assert_eq!(cur[1].state, STATE_STARTED);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Unix 形态：.old 位点是目录——File::open(目录) 成功但首行读 EISDIR =
+/// 行读截断臂（Windows 上同注入是 open 拒绝臂，两臂互补；与既有轮转失败
+/// 测试同款确定性注入）。旧行为：.old 静默当空代，照常恢复 + drain 重写
+/// wal.jsonl（started → 补 interrupted）。修复后：fail-closed，零候选、
+/// wal.jsonl 原样。
+#[cfg(unix)]
+#[tokio::test]
+async fn recover_read_failure_aborts_and_preserves_generations() {
+    let dir = tmp_dir("recover-trunc");
+    let wal = TurnWal::open(&dir).expect("open");
+    std::fs::create_dir_all(&wal.old_path).expect("make .old a dir");
+    let c = call("hung");
+    wal.log(&c, STATE_ADMITTED, "truncated scan work", None);
+    wal.log(&c, STATE_STARTED, "truncated scan work", None);
+
+    let candidates = wal.recover_and_finalize();
+    assert!(
+        candidates.is_empty(),
+        "扫描不完整（行读截断）必须放弃恢复面: {candidates:?}"
+    );
+    let cur = read_lines(wal.path());
+    assert_eq!(cur.len(), 2, "活跃代原样保留: {cur:?}");
+    assert_eq!(cur[1].state, STATE_STARTED, "不得被 drain 补写收尾");
+    let _ = std::fs::remove_dir_all(&dir);
+}

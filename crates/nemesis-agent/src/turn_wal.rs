@@ -303,14 +303,36 @@ impl TurnWal {
 
     /// 读取两代文件（.old 在前），按 call_id 分组归并，返回全部记录
     /// （保持文件顺序）。坏行跳过并计数。
-    fn read_all(&self) -> (Vec<WalRecord>, usize) {
+    ///
+    /// 第三返回值 = 读完整性（BUG-20261211-010）：NotFound 是合法缺代不
+    /// 影响；open 真失败（Windows AV/索引器瞬时排他锁是常态）与行读 IO
+    /// 截断都把内容定性为「未知」→ complete=false，调用方必须放弃整个
+    /// 恢复面（断头判定与 drain 都建立在扫描完整的前提上）。JSON 解析
+    /// 失败不算——那是行内容问题，文件本身已完整读毕（坏行容忍契约）。
+    fn read_all(&self) -> (Vec<WalRecord>, usize, bool) {
         let mut records = Vec::new();
         let mut bad = 0usize;
+        let mut complete = true;
         for p in [&self.old_path, &self.path] {
-            let Ok(f) = std::fs::File::open(p) else {
-                continue;
+            let f = match std::fs::File::open(p) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    // BUG-20261211-010：代文件读不到 ≠ 该代内容为空——
+                    // 读侧失败不归类（旧行为 continue 静默当空代）。
+                    tracing::warn!("[TurnWal] 恢复扫描打开失败（{}）: {e}", p.display());
+                    complete = false;
+                    continue;
+                }
             };
-            for line in BufReader::new(f).lines().map_while(Result::ok) {
+            for line in BufReader::new(f).lines() {
+                let Ok(line) = line else {
+                    // BUG-20261211-010：行读 IO 失败 = 半读截断，尾部内容未知
+                    // （旧 map_while(Result::ok) 静默截断零痕迹）。
+                    tracing::warn!("[TurnWal] 恢复扫描行读失败（{}），尾部截断", p.display());
+                    complete = false;
+                    break;
+                };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -321,19 +343,35 @@ impl TurnWal {
                 }
             }
         }
-        (records, bad)
+        (records, bad, complete)
     }
 
     /// 崩溃恢复（gateway 启动早期调用一次）：
+    /// 0. 读完整性闸（BUG-20261211-010，BUG-20261211-001 同族纪律）：扫描
+    ///    不完整（代文件被瞬时锁占用 / 行读截断）= 断头判定不可信（漏读的
+    ///    started 会误产候选、漏读的 finished 会把已完成调用误判断头），
+    ///    且 drain 会重写 wal.jsonl 并删 .old——不完整数据上的收尾 = 记录
+    ///    永久丢失。整体 fail-closed：不产候选、不补收尾、不 drain，文件
+    ///    原样保留下次启动重试（TTL 按 ts_ms 判定，窗内记录仍可恢复）；
     /// 1. 扫描两代文件，按 call_id 找「无 finished 收尾」的断头调用；
     /// 2. TTL 内的 → 补写 interrupted 行 + 返回续轮候选；
     ///    TTL 外的 → 仅 WARN（诚实放弃，不续轮）；
     /// 3. drain 重写：wal.jsonl 只保留本次补写的 interrupted 行（供再次
     ///    崩溃时留痕），删除.old，保证恢复幂等（二次调用零候选）。
     pub fn recover_and_finalize(&self) -> Vec<ResumeCandidate> {
-        let (records, bad) = self.read_all();
+        let (records, bad, complete) = self.read_all();
         if bad > 0 {
             tracing::warn!("[TurnWal] 恢复扫描跳过 {bad} 条坏行");
+        }
+        // BUG-20261211-010：读完整性闸——前置读取失败不得照常执行破坏性
+        // 收尾（重写 wal.jsonl + 删 .old），否则读侧漏掉的记录永久丢失。
+        if !complete {
+            tracing::warn!(
+                "[TurnWal] 恢复扫描不完整（代文件被瞬时占用或读取截断），\
+                 放弃本次恢复与 drain（WAL 原样保留，下次启动重试）: {}",
+                self.path.display()
+            );
+            return Vec::new();
         }
         // BUG-20261107-017：受检换算（同族 BUG-20261024-11 cron --every 先例、
         // spill.rs retention saturating_mul 先例）——u64 乘法溢出 debug panic /
