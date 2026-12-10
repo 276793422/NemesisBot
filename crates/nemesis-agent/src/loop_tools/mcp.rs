@@ -375,6 +375,8 @@ pub fn cli_detail(command: &str) -> Result<String, String> {
   set-real-name <name> <名> 设真实模型名（opaque 别名辅助检测）
   set-stream <name> <auto|yes|no>  per-model 流式开关
   set-vision <name> <auto|yes|no>  per-model 图像输入钉死（auto/空清除回解析链：探针>名字关键词>默认放行）
+  set-data-class <name> <auto|public|internal|sensitive>  per-model 敏感级申报（security.data_routing 开启时入站路由闸比对请求敏感级；auto/空清除回不设限）
+  set-region <name> <区域>  per-model 数据驻留区域申报（自由文本如 cn/eu/local；residency 闸开启时未申报=目的地未知=违规；空串清除）
   set-compact-context <name> <N>   per-model 绝对压缩点（token）
   set-effort <name> <档位>  设推理努力档位（off 清除）
   probe <name>              能力探针（8 题实测写回 tier + vision_probe）
