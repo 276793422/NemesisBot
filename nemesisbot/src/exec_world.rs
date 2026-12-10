@@ -369,7 +369,7 @@ pub fn build_executor_channel_with_extra_roots(
         }
     };
 
-    // ── MXC 护栏后端选择（2026-11-14，docs/PLAN/2026-11-14_mxc-sandbox-integration.md）──
+    // ── MXC 护栏后端选择（2026-11-14，docs/REPORT/2026-11-14_mxc-sandbox-integration.md）──
     // **装配期一次读**（重启生效语义，D6——与 restrict_child 同点同源）：
     // backend="mxc" 时 Sandboxie 盒不挂（will_attach 强制 false）、DACL hook
     // 不注入——mxc 是独立后端，不与 Sandboxie/DACL 叠。默认 "auto"/"native"

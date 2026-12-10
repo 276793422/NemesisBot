@@ -473,7 +473,9 @@ pub fn cli_detail(command: &str) -> Result<String, String> {
     edit                        从模板创建身份供编辑（打印文件路径）
     reset                       重置为默认身份
 
-  firewall <操作>               集群端口防火墙规则管理
+  firewall <操作>               集群端口防火墙规则管理:
+    add / remove [--udp-port <口>] [--tcp-port <口>]
+                                防火墙规则增删（UDP 发现默认 11949 / TCP RPC 默认 21949）
 
   node                          启动轻量集群节点（发现+RPC，无 LLM）
     --id / --port / --name / --role / --category
@@ -1058,6 +1060,7 @@ config `ziwei.enabled` 运行闸默认关。
     annotate <rva> <语义名>    第 5a 步：标注函数（锚 pattern/imm/conv/note 可选）
     define-struct <file> / define-tool <file>   第 5b/5c 步：定义结构 / 子工具
     commit / abort             第 6 步：提交 draft / 放弃向导
+    status                     查看当前向导状态
   attach                     使用期附加（经 gateway 转发）
   detach                     卸载会话（降险动作）
   status                     活动会话列表

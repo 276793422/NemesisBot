@@ -360,7 +360,8 @@ fn remove_migrated_legacy_files(config_dir: &Path, pending: &[std::path::PathBuf
         }
     }
     if !pending.is_empty() {
-        // 目录空了顺手清掉（失败不致命——残留空目录下次迁移再试）。
-        let _ = std::fs::remove_dir(config_dir.join(LEGACY_INSTANCE_DIR));
+        // 目录空了顺手清掉（失败不致命——残留空目录下次迁移再试；
+        // BUG-20261210-028 瞬时句柄走韧性退避，重试对非空必败不误伤护栏）。
+        nemesis_utils::fsutil::remove_dir_resilient(config_dir.join(LEGACY_INSTANCE_DIR));
     }
 }

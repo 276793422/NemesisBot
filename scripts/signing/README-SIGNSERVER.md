@@ -29,7 +29,7 @@ curl http://127.0.0.1:7878/v1/health
 - 管理面：`web/admin.html`（登录 + CRL / 吊销 / trusted-keys / 审计）
 - 验证端挂吊销查询：`exe-sign-tool verify --root-cert certs/root_cert.der
   --revocation-url http://<你的服务器> --target <文件>`
-- 详细 API 与参数：仓库内 `docs/PLAN/2026-07-20_cloud-signing-service.md`
+- 详细 API 与参数：仓库内 `docs/REPORT/2026-07-20_cloud-signing-service.md`
 
 ## 安全边界（诚实声明）
 

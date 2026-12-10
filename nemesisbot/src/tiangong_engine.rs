@@ -1,6 +1,6 @@
 //! 天工知识库引擎（gateway 侧；feature=`tiangong`）。
 //!
-//! 计划真相源：`docs/PLAN/2026-12-03_天工系统计划.md`。三阶段流水线
+//! 计划真相源：`docs/REPORT/2026-12-03_天工系统计划.md`。三阶段流水线
 //! （盘点 → 逐文件摘要 → 分层综合）程序主导生成知识库：自有提示词
 //! （nemesis-prompts::tiangong）、引擎执行、不经主 agent。
 //!
@@ -1899,8 +1899,10 @@ fn clear_info_root(info_root: &Path) -> Result<(), String> {
             nemesis_utils::fsutil::remove_dir_all_resilient(&p)
         } else if ft.is_symlink() {
             // 链接条目：remove_file 删文件链接；目录链接/管辖点回落
-            // remove_dir（同样只删 reparse 点）。
-            nemesis_utils::fsutil::remove_file_resilient(&p) || std::fs::remove_dir(&p).is_ok()
+            // remove_dir（同样只删 reparse 点）。BUG-20261210-028：回落臂
+            // 同走韧性变体（一次性清扫位点）。
+            nemesis_utils::fsutil::remove_file_resilient(&p)
+                || nemesis_utils::fsutil::remove_dir_resilient(&p)
         } else {
             nemesis_utils::fsutil::remove_file_resilient(&p)
         };

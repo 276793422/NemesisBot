@@ -188,8 +188,9 @@ pub fn run_audit(home: &Path, delete: bool, yes: bool) -> Result<()> {
             println!("  🗑 已删除 {}/{}", e.type_segment, e.id);
             // 空壳摘除：{类型} 根清空后 rmdir（非空即败 = 竞态护栏）；
             // agents/ 共享根不碰（扁平存量 home 同住）。
+            // BUG-20261210-028：audit CLI 一次性位点，瞬时句柄走韧性退避。
             let root = nemesis_path::resolve_agents_root_in_workspace(&ws).join(e.type_segment);
-            let _ = std::fs::remove_dir(&root);
+            nemesis_utils::fsutil::remove_dir_resilient(&root);
         } else {
             failed += 1;
             println!(

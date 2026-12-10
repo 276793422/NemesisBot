@@ -9,7 +9,7 @@ name = "nemesisbot"
 path = "src/main.rs"
 
 # ---------------------------------------------------------------------------
-# Feature trimming — see docs/PLAN/2026-07-01_feature-trimming-and-build-configurator.md
+# Feature trimming — see docs/REPORT/2026-07-01_feature-trimming-and-build-configurator.md
 # ---------------------------------------------------------------------------
 # Channel backends are forwarded to nemesis-channels. Build a custom set with
 #   cargo build -p nemesisbot --no-default-features \

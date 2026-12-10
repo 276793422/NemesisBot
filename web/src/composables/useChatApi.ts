@@ -358,8 +358,9 @@ export function useChatApi() {
       request('projects', 'open_dir', { project_id }),
 
     /** 添加附加放行目录（围栏多根，2026-11-19 D 批）。校验链在后端
-     *  （绝对路径/存在/重叠/上限）；响应 note 声明「不热生效——重启网关
-     *  或重建项目后生效」。移除用 removeProjectDir（摘列表不动磁盘）。 */
+     *  （绝对路径/存在/主 workspace 重叠拒绝/自身已有 extra_dir 去重/上限；
+     *  与其他项目交叉放行，2026-12-10 裁决）；响应 note 声明「不热生效——
+     *  重启网关或重建项目后生效」。移除用 removeProjectDir（摘列表不动磁盘）。 */
     addProjectDir: (project_id: string, dir: string): Promise<{ project: ProjectInfo; note: string }> =>
       request('projects', 'add_dir', { project_id, dir }),
 

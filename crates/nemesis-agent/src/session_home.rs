@@ -171,13 +171,14 @@ pub fn migrate_stale_project_session_home(workspace: &Path, session_key: &str) {
                 );
             }
         }
-        // 项目侧空壳摘除（best-effort，只删空目录；Windows 瞬时句柄静默跳过）。
+        // 项目侧空壳摘除（best-effort，只删空目录；fsutil 韧性重试
+        // BUG-20261210-028——迁移一次性位点无「下一拍」，瞬时句柄退避而非裸单发）。
         // `<project>/agents/<id>` → `<project>/agents` 两层都试——修复版 bug
         // 会话在项目目录留下完整 `agents/` 骨架，搬空后应归位。
         if let Some(shell) = legacy_home.parent() {
-            let _ = std::fs::remove_dir(shell);
+            nemesis_utils::fsutil::remove_dir_resilient(shell);
             if let Some(grand) = shell.parent() {
-                let _ = std::fs::remove_dir(grand);
+                nemesis_utils::fsutil::remove_dir_resilient(grand);
             }
         }
         tracing::info!("[session_home] 存量项目资产树已迁回主 workspace: {id}");
@@ -270,10 +271,11 @@ pub fn migrate_stale_project_session_todo(workspace: &Path, session_key: &str) {
 
 /// 项目侧空壳摘除（best-effort `remove_dir` 只删空目录）：todo 搬走后
 /// `{project}/sessions/` 若已被搬空则归位；用户自己的内容永不触碰
-/// （非空 / Windows 瞬时句柄失败均静默跳过）。
+/// （非空即败护栏原样；瞬时句柄走韧性退避 BUG-20261210-028——惰性迁移
+/// 一次性位点无「下一拍重试」）。
 fn remove_project_sessions_shell(legacy_todo: &Path) {
     if let Some(sessions_dir) = legacy_todo.parent() {
-        let _ = std::fs::remove_dir(sessions_dir);
+        nemesis_utils::fsutil::remove_dir_resilient(sessions_dir);
     }
 }
 
@@ -485,15 +487,15 @@ pub fn fork_copy_session_home(
 /// fork 失败臂清扫：home 树韧性删除 + `agents/<id>/` 空壳父目录摘除。
 /// create_dir_all(dst_home) 建了两层（父壳 + home），只删 home 层会留下
 /// 空壳父目录（真场景压测实锚：独占锁打断复制后 `agents/<uuid>/` 滞留）。
-/// 父壳摘除 = best-effort `remove_dir`（只删空目录）：非空（不该发生）或
-/// Windows 瞬时句柄失败均静默跳过——空壳无绑定指向、sessions.list 不可见，
-/// 残留无害。
+/// 父壳摘除 = best-effort `remove_dir`（只删空目录）：非空（不该发生）
+/// 诚实失败，瞬时句柄走韧性退避（BUG-20261210-028——fork 失败清扫一次性
+/// 位点无「下一拍」）——空壳无绑定指向、sessions.list 不可见，残留无害。
 fn cleanup_fork_dst(dst_home: &Path) {
     if !nemesis_utils::fsutil::remove_dir_all_resilient(dst_home) {
         tracing::warn!("[session_home] fork 失败后目标树清扫未净: {:?}", dst_home);
     }
     if let Some(parent) = dst_home.parent() {
-        let _ = std::fs::remove_dir(parent);
+        nemesis_utils::fsutil::remove_dir_resilient(parent);
     }
 }
 

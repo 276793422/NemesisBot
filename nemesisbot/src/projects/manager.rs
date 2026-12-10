@@ -1167,7 +1167,8 @@ impl nemesis_web::handlers::projects::ProjectsBridge for ProjectLoopManager {
         name: &str,
         path: &str,
     ) -> Result<nemesis_web::handlers::projects::ProjectInfo, String> {
-        // 校验链（路径存在→canonicalize→重叠→上限）+ 写 registry 在
+        // 校验链（路径存在→canonicalize→主 workspace 重叠拒绝→上限）+
+        // 写 registry 在
         // registry::create_project；成功后立即 spawn loop（失败时注册表
         // 条目保留——重启 start_all 会重试，错误文案照实回显）。
         let entry = registry::create_project(

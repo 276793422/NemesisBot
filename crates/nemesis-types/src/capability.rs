@@ -774,7 +774,9 @@ fn detect_tier_from_keywords(name: &str) -> Option<ModelTier> {
 /// Tool names exposed to the model at each tier (small-model-tool-robustness
 /// plan,). An empty slice means "no filtering" — Tier A (Big) and
 /// unresolved Auto see the full toolset. Tier C (Mini) sees a core 13; Tier B
-/// (Normal) a mid ~23 set. Tools not present at runtime are simply skipped.
+/// (Normal) a mid 37-tool set (BUG-20261210-029 对账修正：此前注释 ~23 已陈旧；
+/// 下方工具臂是唯一真相源，勿在行文里维护计数). Tools not present at runtime
+/// are simply skipped.
 ///
 /// Sixth-batch sweep: the CLI-delegation tools (`claude_code`, `codex_delegate`)
 /// are Normal-tier and above. Delegation means composing a self-contained task

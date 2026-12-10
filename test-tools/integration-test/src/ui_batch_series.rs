@@ -5,7 +5,7 @@
 //! + WebSocket WSAPI / HTTP 端点，覆盖 §九.3 要求的三类断言：
 //!   字段透传落盘、值校验拒绝非法值、get/set 往返。
 //!
-//! 覆盖矩阵（对应 docs/PLAN/2026-08-24_ui-batch-acceptance-plan.md）：
+//! 覆盖矩阵（对应 docs/REPORT/2026-08-24_ui-batch-acceptance-plan.md）：
 //! - P1-1..4  memory config.get/set（auto_inject / auto_inject_top_k）
 //! - P1-5     tasks cron.add/update/list（max_rounds 三态 + jobs.json 落盘）
 //! - P2-1..2  coding lsp_status / config

@@ -1,6 +1,6 @@
 //! `nemesisbot eval` — prompt / skill security behaviour assessment.
 //!
-//! Plan: docs/PLAN/2026-08-14_eval-prompt-skill-security-assessment.md
+//! Plan: docs/REPORT/2026-08-14_eval-prompt-skill-security-assessment.md
 //! Four-layer architecture (command process / LLM proxy / sandboxed agent /
 //! monitor shell), all coordinated here (plan Step 6):
 //!

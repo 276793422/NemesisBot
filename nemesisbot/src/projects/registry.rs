@@ -61,9 +61,9 @@ pub struct ProjectEntry {
     /// 附加放行根（围栏多根，2026-11-19 D 批）：canonical 绝对路径字符串
     /// （与 `path` 同表示——剥 verbatim + 归一 8.3）。项目 loop 的
     /// `WorkspaceBoundary.extra_roots` 注入（主根之外 bot 可读写的目录——
-    /// 资产库/交付盘等）。serde default 零迁移；无重叠由 `add_project_dir`
-    /// 校验保证（对主 workspace / 任何项目主根 / 任何已有 extra_dir 双向
-    /// 不重叠）。
+    /// 资产库/交付盘等）。serde default 零迁移；唯一禁令（对主 workspace
+    /// 任何重叠拒绝）由 `add_project_dir` 校验保证——与其他项目主根/附加
+    /// 目录相等或嵌套交叉放行（2026-12-10 用户裁决，规则单一化演进终点）。
     /// **诚实边界**：extra_dirs 不进 checkpoint 快照（影子库枚举走
     /// workspace root）、不进前端文件树（fs.tree root=项目目录）——rewind/
     /// undo 对 extra_dirs 的变更无回退网，文件树可见性不在多根范围。

@@ -5,7 +5,7 @@
 //! 触点语义放 `board_touchpoints` 表）。触点单本体 = 普通 issue：决定史
 //! 评论、状态转移、任务树全部复用既有单据面，本模块只管触点语义字段。
 //!
-//! 设计文档：`docs/PLAN/2026-11-07_board-human-touchpoints.md` §5。
+//! 设计文档：`docs/REPORT/2026-11-07_board-human-touchpoints.md` §5。
 //! 三条公理：无人值守是默认态（机器永不死锁）；关门不锁门（超时=收口
 //! 不是丢弃，迟到输入=变更管理走评论）；否决=注入方向（同范围连续
 //! veto_max_rounds 次否决且无机械进展 → parked_sync 熔断停车）。

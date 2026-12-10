@@ -1,7 +1,7 @@
 //! 召回质量闸（项2 P2）：top-k 召回 → 一次批量小模型判相关（保留/丢弃）
 //! → 过滤后注入。
 //!
-//! 语义契约（`docs/PLAN/2026-11-16_质变级能力开发计划.md` 五）：
+//! 语义契约（`docs/REPORT/2026-11-16_质变级能力开发计划.md` 五）：
 //! - gate 缺席/关 = 直通现状（`MemoryManager::filter_recall_hits` 原样返回）；
 //! - 成本闸：候选数 < `min_candidates` = 不花 token 直通；
 //! - 同 query+候选集短窗缓存复用判定（TTL `cache_secs`，默认 300s）；
