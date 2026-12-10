@@ -163,14 +163,17 @@ pub struct BoardFlagConfig {
     /// in_review 自动触发验收 agent（Swarm +；默认 true）。删除本键即回
     /// 「纯人工验收」。
     pub auto_review: bool,
-    /// 验收 PASS 是否自动 done（Swarm +；默认 false = 人工签字放行）。
+    /// 验收 PASS 是否自动 done（Swarm +；默认 true——终局收口 goal 批 3
+    /// 撤最后一个人工闸：PASS 后「待人工确认」与流程自主收口直接冲突。
+    /// config 显式 false 仍保留人工签字通道）。
     pub auto_accept: bool,
     /// FAIL 重派上限，超次转 UNSURE 等人工（Swarm）。
     pub max_redispatch: u32,
     /// 子单全部落定后父单自动收口（全自动流转；默认 false = 停 in_review
     /// 等人工）。true 时父单进 in_review 即触发一次汇总验收（输入=全部子单
     /// 结论 + 各子单最新交付汇报），PASS 自动 done；FAIL/UNSURE 转人工。
-    /// 存在 cancelled 子单的父单不适用（范围缺口必须人工裁决）。
+    /// 含 cancelled 子单的父单：范围裁剪在各自终局收口时已裁决，父单走
+    /// 如实终局分支（terminal:parent_range_gap），不再要求人工裁决范围缺口。
     pub auto_close_parent: bool,
     /// 无限模式（全自动流转；用户裁定；默认 false = 护栏生效）。
     /// true：max_redispatch 视为 ∞（FAIL 无限重派）、UNSURE 带「无法定案」
@@ -210,6 +213,13 @@ pub struct BoardFlagConfig {
     /// 派发面（集群部署开闸后 master 本机也进池参与匹配——执行位置变化
     /// 必须是用户决策）。
     pub allow_local_dispatch: bool,
+    /// 本地档专家自动阶梯（专家自动阶梯计划；默认 **true** = 新默认）：
+    /// 本地档自动派发无显式指派时优先匹配已雇用专家（职能/标签词面对应，
+    /// L1 双匹配 → L2 profession → L3 tags 词面逐级降级，全灭落 self 通用
+    /// 子代理）。false 回旧形态（自动派发恒 self，专家仅显式
+    /// `expert:<slug>` 定向）。名册空 / 专家模式关
+    /// （`agents.experts.enabled=false`）同效直跳 self——投影面已归零。
+    pub expert_auto: bool,
     /// 验收 agent 行为配置（全自动流转；`board.review` 段）。
     pub review: BoardReviewConfig,
     /// 自动流转预算保险丝（全自动流转；`board.budget` 段；0 = 该项关闭）。
@@ -242,6 +252,80 @@ pub struct BoardFlagConfig {
     pub notify: BoardNotifyConfig,
     /// 接力确认（`board.relay` 段；看板接力确认机制）。
     pub relay: BoardRelayConfig,
+    /// 需求级挑战回路（`board.challenge` 段）。
+    pub challenge: BoardChallengeConfig,
+    /// 升级阶梯预算（`board.escalation` 段；决议二「不允许有人裁」）。
+    pub escalation: BoardEscalationConfig,
+}
+
+/// 需求级挑战回路配置（`board.challenge` 段）。
+///
+/// Default（enabled=true）= 挑战面开放：worker 交付文本里的
+/// `<CHALLENGE>` 块被评审面识别并走 intake 门；enabled=false = 块视同
+/// 旧循环 marker 停车 + 不注入挑战诱导段（完全关回路）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BoardChallengeConfig {
+    /// 挑战回路总开关（默认 true；批次表钦定默认开放）。
+    pub enabled: bool,
+    /// 链内修订轮数上限（`max_amendment_rounds`，缺省 2；修订评审拒绝
+    /// 计轮，超限 = 链失败 → 挑战源单停车落人工诊断包。第 2 轮强制
+    /// 复合检查的判据也按此键推导——「第 N 轮起复合」N = 本键）。
+    pub max_amendment_rounds: u32,
+    /// 项目级挑战链计数上限（`max_chains_per_project`，缺省 5）：项目下
+    /// 全部挑战链（跨源单，含对账升级的新链）达上限 = 新挑战直接落人工
+    /// 诊断包——「修订→对账→新挑战→新修订」全局乒乓的总量兜底（外圈
+    /// 保险丝；issue 级掐单点死循环见 `max_chains_per_issue`）。
+    pub max_chains_per_project: u32,
+    /// 同一挑战源单链上限（`max_chains_per_issue`，缺省 2）：单源单累计
+    /// 终结链数（settled+failed）达上限 = 挑战入口关闭，直到 intent 指纹
+    /// 变化（单据被改过）才重开；关闭期重派走廉价确认臂（worker 一轮
+    /// 确认替代多轮全量尝试）。
+    pub max_chains_per_issue: u32,
+    /// replan 臂触发阈值（`replan_min_scope`，缺省 2）：链内矛盾涉及
+    /// 环节数（修订包影响面单据数）≥N 即提前触发 replan（不等修订预算
+    /// 耗尽）——多环节矛盾 = 计划结构错，从零重排比逐环修订更省。
+    pub replan_min_scope: u32,
+}
+
+impl Default for BoardChallengeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_amendment_rounds: 2,
+            max_chains_per_project: 5,
+            max_chains_per_issue: 2,
+            replan_min_scope: 2,
+        }
+    }
+}
+
+/// 升级阶梯预算配置（`board.escalation` 段；决议二 2026-12-05「不允许
+/// 有人裁」）。判据不可判定（CriterionUndecidable）沿职能阶梯上溯：
+/// ①判据修订 →②受限重规划 →③项目级推倒重来 →烧尽冻结+通知。
+///
+/// ①级预算**不在本段**——修订上限与修订单回路同源（复用
+/// `board.challenge.max_amendment_rounds`），单一真相源不重复；
+/// 本段只管②③级。Default 与决策表 `EscalationState::default()` 逐值
+/// 相等（config 缺省 = 决策表默认，不引入第二套隐含语义）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct BoardEscalationConfig {
+    /// 受限重规划（②级，架构级换实现路线）预算上限（缺省 2）：同一议题
+    /// 跨签名累计（换失败签名不重置——签名换形不得让预算永烧不尽）。
+    pub max_replan_rounds: u32,
+    /// 项目级推倒重来（③级，重新拆解）预算上限（缺省 1）：②烧尽后
+    /// 一次性全量重规划；再败 = 组织内矛盾消化阶梯烧尽 → 冻结+通知。
+    pub max_project_replan_rounds: u32,
+}
+
+impl Default for BoardEscalationConfig {
+    fn default() -> Self {
+        Self {
+            max_replan_rounds: 2,
+            max_project_replan_rounds: 1,
+        }
+    }
 }
 
 /// 停车推送配置（`board.notify` 段）。出站走现成 ChannelManager 派发面
@@ -313,7 +397,7 @@ impl Default for BoardFlagConfig {
             plan: BoardPlanConfig::default(),
             dossier: BoardDossierConfig::default(),
             auto_review: true,
-            auto_accept: false,
+            auto_accept: true,
             max_redispatch: 2,
             auto_close_parent: false,
             unlimited_mode: false,
@@ -322,6 +406,7 @@ impl Default for BoardFlagConfig {
             dispatch_fallback_target: None,
             worker_max_inflight: 1,
             allow_local_dispatch: false,
+            expert_auto: true,
             review: BoardReviewConfig::default(),
             budget: BoardBudgetConfig::default(),
             archive: BoardArchiveConfig::default(),
@@ -333,6 +418,8 @@ impl Default for BoardFlagConfig {
             worker: BoardWorkerConfig::default(),
             notify: BoardNotifyConfig::default(),
             relay: BoardRelayConfig::default(),
+            challenge: BoardChallengeConfig::default(),
+            escalation: BoardEscalationConfig::default(),
         }
     }
 }
@@ -360,6 +447,10 @@ pub struct BoardAttendanceConfig {
     pub spec_timeout_secs: u64,
     /// 原型评审触点等待窗（默认 14400 = 4 小时；0 = 不超时）。
     pub prototype_timeout_secs: u64,
+    /// 标准确认触点等待窗（默认 43200 = 12 小时；0 = 不超时）：宿主环境
+    /// 不可达的用户原话标准 / AI 超范围扩展的人工裁决窗——标准涉及改需求
+    /// （接受缺口/砍掉扩展），给用户充分消化的时间，与规格窗同档。
+    pub criteria_timeout_secs: u64,
     /// 否决轮数上限（默认 2）：同单触点 `vetoed_local`/`vetoed_spec` 累计
     /// 达到上限 → 复验回卡后直接 parked_sync 熔断转人工（0 = 不限，不
     /// 建议——无限返工违背公理③）。计数存储在触点行 `veto_rounds` 列；
@@ -369,6 +460,14 @@ pub struct BoardAttendanceConfig {
     /// parked_sync 超过该时长 → 定期通报（通知不自动恢复——恢复只走
     /// 显式回滚/人工 respond 路径）。
     pub blocking_cap_secs: u64,
+    /// 无人值守自动放行闸（默认 true）：无人值守判定成立（三态解析，
+    /// [`Self::resolve_unattended_pure`]）的看板会话（worker 执行会话 /
+    /// master 评审取证会话）自动挂「会话级全部放行」（session_allow_all
+    /// 内存态，任务窗 RAII 摘除——审计归因保持 `session_allow_all` 不
+    /// 变）。false = 关（旧行为：高危操作逐张审批卡，无人值守语义失效，
+    /// 卡 300s 超时自动拒）。关闸只关「自动放行」，不关无人值守本身
+    /// （触点超时收口等考勤行为不受影响）。
+    pub unattended_auto_approve: bool,
 }
 
 impl Default for BoardAttendanceConfig {
@@ -377,8 +476,10 @@ impl Default for BoardAttendanceConfig {
             mode: "unattended".into(),
             spec_timeout_secs: 43_200,
             prototype_timeout_secs: 14_400,
+            criteria_timeout_secs: 43_200,
             veto_max_rounds: 2,
             blocking_cap_secs: 259_200,
+            unattended_auto_approve: true,
         }
     }
 }
@@ -393,12 +494,33 @@ impl BoardAttendanceConfig {
     }
 
     /// 按 kind 取等待窗秒数（kind = `touchpoint.kind.as_str()` 的
-    /// `"spec"`/`"prototype"`；未知值回落 spec 窗——调用方类型层已保证值域）。
+    /// `"spec"`/`"prototype"`/`"criteria"`；未知值回落 spec 窗——
+    /// 调用方类型层已保证值域）。
     pub fn timeout_secs_for(&self, kind: &str) -> u64 {
         match kind {
             "prototype" => self.prototype_timeout_secs,
+            "criteria" => self.criteria_timeout_secs,
             _ => self.spec_timeout_secs,
         }
+    }
+
+    /// 无人值守三态解析**纯内核**（优先级单一真相源）：任务级 `Some` >
+    /// 项目级 `Some` > 全局 mode。`None` = 未表态逐级继承。查表（store 读
+    /// issue/project 行）留给调用方——本函数只钉优先级顺序与 mode 判定，
+    /// 消费方（web touchpoints / workflow-core 派发 / 评审取证臂）逐级
+    /// 查表后进这里，顺序漂移在类型层不成立。
+    pub fn resolve_unattended_pure(
+        &self,
+        issue: Option<bool>,
+        project: Option<bool>,
+    ) -> std::result::Result<bool, String> {
+        if let Some(u) = issue {
+            return Ok(u);
+        }
+        if let Some(u) = project {
+            return Ok(u);
+        }
+        Ok(self.normalized_mode()? == AttendanceMode::Unattended)
     }
 }
 
@@ -440,6 +562,34 @@ pub struct BoardWorkerConfig {
     /// 不产生任何行为）。经 config mtime 热感知（check_config_reload 同链），
     /// 改动无需重启。
     pub tool_trim: BoardToolTrimConfig,
+    /// worker 形态 sleep 累计预算秒数（F2 睡眠治理，等待事件化计划
+    /// 2026-12-02）：board 派发 worker loop（项目 loop / 集群 worker loop）
+    /// 的**单 loop 累计** sleep 总秒数上限——治理「不该等的时候乱等」
+    /// （mini 模型无视任务模板自创长眠循环）。超限 = 诚实截断 + 回灌定稿
+    /// 指引（Ok 文本非 Err——模型自行走「按已有信息定稿注记评审不足」
+    /// 分支）。三态：None（缺省）= 按 `board.discussion.review_wait_secs`
+    /// 现读值 × 2 派生（等两轮评审等待的余量；见
+    /// [`Self::resolved_sleep_budget_secs`]）；显式 0 = 关（无界，旧行为）；
+    /// 显式 n = 钉死 n。**主对话 loop / run/acp headless 不装配该闸**
+    /// （用户交互场景 sleep 合法——定时轮询等；闸只进纯 worker 形态）。
+    #[serde(default)]
+    pub max_sleep_total_secs: Option<u64>,
+}
+
+impl BoardWorkerConfig {
+    /// F2 睡眠预算解析（单一真相源，装配点共用）：返回 None = 不装配预算
+    /// 闸（无界）。三态映射见 [`BoardWorkerConfig::max_sleep_total_secs`]。
+    pub fn resolved_sleep_budget_secs(&self, review_wait_secs: u32) -> Option<u64> {
+        match self.max_sleep_total_secs {
+            Some(0) => None,
+            Some(n) => Some(n),
+            // 派生值 0（review_wait_secs=0 不等直接裁决）同「关」语义。
+            None => {
+                let derived = 2 * u64::from(review_wait_secs);
+                (derived > 0).then_some(derived)
+            }
+        }
+    }
 }
 
 /// 职能工具供给裁剪（`board.worker.tool_trim` 段）。
@@ -513,11 +663,13 @@ pub struct BoardReviewConfig {
     /// （保留注入防线与三态 JSON 契约，关闭取证/经验）。无法识别的值安全
     /// 回落 thorough（宁可全量也不放水）。
     pub tier: String,
-    /// exec: 锚点执行开关（+ 激活；代码默认 false = 安全缺省不变，
-    /// 三机环境配置开启）。开启后 `[CHECK] exec:<命令>` 在锚点根目录以子进程
-    /// 执行，退出码 0 = 过。planner 对可运行时验证的子单应产出此形态（
-    /// 改动二），危险命令形态解析期黑名单拒绝；环境依赖缺失诚实跳过不进
-    /// 失败集（探针闸）。
+    /// exec: 锚点执行开关（+ 激活；代码默认 **true**（2026-12-02 用户
+    /// 拍板翻开——exec 锚点定性为验收取证面开关，与安全 8 层危险闸零关系，
+    /// worker 命令照常走全管线；内置防线已齐：危险命令黑名单/单条超时/
+    /// 输出截尾/环境探针诚实 SKIP）。开启后 `[CHECK] exec:<命令>` 在锚点
+    /// 根目录以子进程执行，退出码 0 = 过。planner 对可运行时验证的子单应
+    /// 产出此形态（改动二），危险命令形态解析期黑名单拒绝；环境依赖缺失
+    /// 诚实跳过不进失败集（探针闸）。
     pub exec_anchors_enabled: bool,
     /// exec: 锚点单条执行超时秒数（默认 120；超时 = 不过 + kill）。
     pub exec_anchor_timeout_secs: u64,
@@ -540,9 +692,10 @@ pub struct BoardReviewConfig {
     /// BUG-20261205-069：原文档顺序写反，与 resolve_for_profession 实测语义相反）。
     /// slug 先精确匹配再裸 family 回落
     /// （`dev:cpp` 无精确键时落 `dev` 键——自定义 spec 项继承 family 预设）。
-    /// 代码内置预设：`product`（max_turns=0 + checkers=2 + selfcheck=true，
-    /// 需求源头单全维加强）、`test-blackbox`（checkers=2，人工级防线双
-    /// 检查员防单评委漏判）——config 同名键**逐维度覆盖**内置预设。
+    /// 代码内置预设：`product`（max_turns=0 + checkers=3 + selfcheck=true，
+    /// 需求源头单全维加强）、`test-blackbox`（checkers=3，人工级防线
+    /// 三检查员防漏判；奇数编制消灭对称平票——无多数走判据修订阶梯）——
+    /// config 同名键**逐维度覆盖**内置预设。
     /// 缺键零迁移（`#[serde(default)]`，空 map = 全部走全局/内置）。
     #[serde(default)]
     pub professions: std::collections::BTreeMap<String, BoardProfessionReviewPreset>,
@@ -680,7 +833,9 @@ fn builtin_profession_presets() -> [(&'static str, BoardProfessionReviewPreset);
             "product",
             BoardProfessionReviewPreset {
                 max_turns: Some(0),
-                checkers: Some(2),
+                // 三人奇数编制（决议一 2026-12-05）：奇数消灭对称平票，
+                // 1-1-1 无多数走判据修订阶梯而非等人。
+                checkers: Some(3),
                 selfcheck: Some(true),
             },
         ),
@@ -688,7 +843,7 @@ fn builtin_profession_presets() -> [(&'static str, BoardProfessionReviewPreset);
             "test-blackbox",
             BoardProfessionReviewPreset {
                 max_turns: None,
-                checkers: Some(2),
+                checkers: Some(3),
                 selfcheck: None,
             },
         ),
@@ -732,7 +887,9 @@ impl Default for BoardReviewConfig {
             auto_close_project: false,
             checkers: 1,
             tier: "thorough".to_string(),
-            exec_anchors_enabled: false,
+            // 2026-12-02 用户拍板翻开（验收取证面开关，非安全闸；防线内
+            // 置——黑名单/超时/截尾/环境探针 SKIP）。看板配置页可关。
+            exec_anchors_enabled: true,
             exec_anchor_timeout_secs: 120,
             failure_retries: 1,
             max_unsure_streak: 2,
@@ -836,9 +993,9 @@ pub struct BoardPlanConfig {
     /// 超时处置链见 `timeout_reattempt`。计时起点 = 单次链的 started_at
     ///（重拆后重置）——这是「单次拆解」阈值，不是累计。
     pub timeout_secs: u64,
-    /// 拆解重试上限（默认 3；0 = 不限）。超时重拆达到上限后停车：父单评论
-    ///「拆解连续超时」+ `board.plan_failed` 事件 + RUNNING_PLANS 摘除，
-    /// 等人工重拆——停车而非无限烧 LLM。
+    /// 拆解重试上限（默认 5；0 = 不限）。超时重拆/失败重试达到上限后停车：
+    /// 父单评论「拆解连续超时」+ `board.plan_failed` 事件 + RUNNING_PLANS
+    /// 摘除 + 待决交接转人工，等人工重拆——停车而非无限烧 LLM。
     pub max_attempts: u32,
     /// 拆解超时是否自动重拆（默认 true）。false = 超时不重拆，直接转人工
     /// 评论（现行为补强前的语义，保留开关）。
@@ -851,6 +1008,27 @@ pub struct BoardPlanConfig {
     /// false = 关回旧行为。手动 cancel 的单子状态非 backlog/todo 天然排除；
     /// 恢复拆解同受 `max_attempts` 闸。
     pub restart_recover: bool,
+    /// planner **终态失败**自动重试总闸（默认 true）。此前终态失败
+    ///（LLM 端点不可用封存例外）直接停车转人工——无人值守语义下一次
+    /// 瞬时失败即断流。true 时失败臂先写「🔄 planner 拆解失败」评论 +
+    /// 指数退避（`retry_backoff_secs`）后同链重试（attempt+1），达
+    /// `max_attempts` 上限才停车转人工（与超时重拆共用上限）。false =
+    /// 关回「失败即停车」旧行为。
+    pub retry_on_error: bool,
+    /// 失败重试基础退避秒数（默认 30；0 = 失败立即重试不等）。实际等待 =
+    /// base × 2^(attempt-1)，封顶 300s（5 分钟）——attempt1 等 30s、
+    /// attempt2 等 60s、attempt3 等 120s、attempt4 等 240s、attempt5 起
+    /// 封顶 300s。退避期间 estop 触发即中断（写中断中断注记，重启恢复
+    /// 链接手）。
+    pub retry_backoff_secs: u64,
+    /// 超宿主环境验收标准开关（默认 false）。false = 拆解/PRD 定稿硬对账
+    /// 拦截「用户未明确提出且本机不可执行」的硬实测标准（如非管理员主机
+    /// 防火墙真断网重跑、异构 OS 实机验证），强制改写为本机等价可验证
+    /// 方案；true = 放行（仍要求显式标注环境缺口）。用户原话明确提出且
+    /// 本机做不到的标准不因本开关拦截——单独标注环境缺口交标准确认闸。
+    /// 消费点：`host_env_feasibility_scan` / `render_host_env_facts`
+    /// （nemesis-board `host_env` 模块单一真相源）。
+    pub allow_out_of_env_criteria: bool,
 }
 
 impl Default for BoardPlanConfig {
@@ -859,9 +1037,12 @@ impl Default for BoardPlanConfig {
             model: None,
             auto_confirm: false,
             timeout_secs: 1200,
-            max_attempts: 3,
+            max_attempts: 5,
             timeout_reattempt: true,
             restart_recover: true,
+            retry_on_error: true,
+            retry_backoff_secs: 30,
+            allow_out_of_env_criteria: false,
         }
     }
 }
@@ -914,6 +1095,12 @@ pub struct BoardDiscussionConfig {
     /// 契约里按职能自选）。消费面 = 定稿单任务提示词渲染（master config
     /// 经 planner/派发描述传给 worker，worker 本地 config 不作数）。
     pub review_wait_secs: u32,
+    /// board_wait 等待收场落痕系统评论（boardwait 落痕计划 2026-12-03）：
+    /// 等待证据由基础设施落痕（system/board 身份单条评论携带起止墙钟、
+    /// 预算、结果）——评审员读看板线程即可独立核实，根治「无法核实
+    /// board_wait 实际执行」类 UNSURE。缺省 **on**（无人值守闭环的关键
+    /// 证据面；off = 不落痕，评审回落 worker 自述证据形态）。
+    pub wait_trace_comment: bool,
 }
 
 impl Default for BoardDiscussionConfig {
@@ -924,6 +1111,7 @@ impl Default for BoardDiscussionConfig {
             hourly_budget_per_node: 20,
             rate_limit_per_min: 12,
             review_wait_secs: 1800,
+            wait_trace_comment: true,
         }
     }
 }

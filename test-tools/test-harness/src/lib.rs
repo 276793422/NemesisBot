@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use futures::{SinkExt, StreamExt};
+use notify::Watcher;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -491,11 +492,135 @@ pub async fn graceful_shutdown_gateway(port: u16, token: &str) -> Result<()> {
 // Test workspace
 // ---------------------------------------------------------------------------
 
+/// 带删除观测的 TempDir 包装（2026-12-06 节点 config.json 单文件删除取证仪器）。
+///
+/// 背景：cluster-uat 全量多轮出现「节点 `<home>/config.json` 消失」（全程
+/// 静默无日志；2026-12-06 run6 仪器实跑后定性反转——home 顶层健康形态就是
+/// `{config.json, workspace}`，不存在整树擦除）。套件 main 以
+/// `std::process::exit` 收尾（不 unwind）→ **套件级** TestWorkspace（四节点
+/// ws_a..ws_d）正常流程**永不 Drop**——Drop 打印 = 必然异常析构通道，打印带
+/// 调用回溯；异常 Drop 同时 `keep()` 放弃删除责任（保护现场）。
+/// **内部级**（VM/T-MIG 等测试自建、测试函数作用域内正常析构）走
+/// [`TrackedTempDir::new_internal`]——Drop 静默走 tempfile 默认删除，不产
+/// 假阳性（run6 首跑 8 次全部为内部级正常析构的教训）。
+struct TrackedTempDir {
+    inner: Option<tempfile::TempDir>,
+    /// true = 内部级（测试作用域内正常析构，Drop 静默删除）；
+    /// false = 套件级（永不 Drop，Drop = 异常观测点）。
+    internal: bool,
+}
+
+impl TrackedTempDir {
+    fn new() -> Result<Self> {
+        Self::with_internal(false)
+    }
+
+    /// 内部级：测试函数自建自清的工作区（正常 Drop = 生命周期语义）。
+    fn new_internal() -> Result<Self> {
+        Self::with_internal(true)
+    }
+
+    fn with_internal(internal: bool) -> Result<Self> {
+        // NEMESIS_UAT_WS_ROOT：root 迁出 %TEMP%（隔离「按 .tmp* 路径形态
+        // 狩猎的外部删除者」假设空间；现场留在项目目录，随时可取证）。
+        let inner = match std::env::var_os("NEMESIS_UAT_WS_ROOT") {
+            Some(dir) => {
+                let dir = PathBuf::from(dir);
+                std::fs::create_dir_all(&dir)
+                    .with_context(|| format!("create ws root {}", dir.display()))?;
+                tempfile::Builder::new()
+                    .prefix("nbws-")
+                    .tempdir_in(&dir)
+                    .context("create tracked tempdir")?
+            }
+            None => tempfile::TempDir::new().context("create tracked tempdir")?,
+        };
+        Ok(Self {
+            inner: Some(inner),
+            internal,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        self.inner
+            .as_ref()
+            .map(|t| t.path())
+            .unwrap_or_else(|| Path::new(""))
+    }
+}
+
+impl Drop for TrackedTempDir {
+    fn drop(&mut self) {
+        let Some(t) = self.inner.take() else {
+            return;
+        };
+        // 内部级：Drop = 测试函数作用域结束的正常生命周期，静默走 tempfile
+        // 默认删除（不打印不 keep——run6 首跑 8 次假阳性的降噪修正）。
+        if self.internal {
+            return; // t 在此自然 Drop → tempfile 常规删除
+        }
+        // 套件级正常流程永不走到这里（套件 main 以 process::exit 收尾）。
+        // 走到 = 异常析构通道，回溯直接点名调用方；保留现场不删。
+        let kept = t.keep();
+        let bt = std::backtrace::Backtrace::capture();
+        eprintln!(
+            "!! UNEXPECTED-WS-DROP !! suite-level TestWorkspace dropped while suite alive — tree KEPT for forensics: {}\nbacktrace:\n{}",
+            kept.display(),
+            bt
+        );
+    }
+}
+
+/// 文件系统删除哨兵（2026-12-06 整树擦除取证仪器）：递归 watch 给定目录，
+/// 所有 Remove 类事件实时打 stdout（毫秒时间戳 + 归属标签 + 路径）。
+///
+/// 删除者的行动序列（文件级 + 精确顺序）与套件/gateway 活动对时 = 定性
+/// 依据；ReadDirectoryChangesW 用户态实现，不需要管理员权限。Create/
+/// Modify 不打（gateway 运行时 wal/log/chat_log 每秒都在写，噪声淹没）。
+/// 返回 watcher 保活句柄集——drop 即停表；单根 init 失败 = 打印跳过
+/// （观测缺失诚实报告，不阻塞套件）。
+pub fn spawn_fs_sentinels(roots: Vec<(&'static str, PathBuf)>) -> Vec<notify::RecommendedWatcher> {
+    let mut out = Vec::new();
+    for (label, root) in roots {
+        let cb_label = label.to_string();
+        let watcher =
+            notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
+                let Ok(ev) = res else { return };
+                if !matches!(ev.kind, notify::EventKind::Remove(_)) {
+                    return;
+                }
+                let ts = chrono::Local::now().format("%H:%M:%S%.3f");
+                for p in &ev.paths {
+                    println!("[FS-DEL] {ts} [{cb_label}] {}", p.display());
+                }
+            });
+        let mut watcher = match watcher {
+            Ok(w) => w,
+            Err(e) => {
+                println!("  [FS-SENTINEL] {label} init failed: {e}（观测缺失）");
+                continue;
+            }
+        };
+        if let Err(e) = watcher.watch(&root, notify::RecursiveMode::Recursive) {
+            println!("  [FS-SENTINEL] {label} watch failed: {e}（观测缺失）");
+            continue;
+        }
+        println!(
+            "  [FS-SENTINEL] {label} armed: {} (recursive, Remove-only)",
+            root.display()
+        );
+        out.push(watcher);
+    }
+    out
+}
+
 /// An isolated test workspace with a .nemesisbot directory.
 pub struct TestWorkspace {
-    /// 仅保活：Drop 时递归删除临时目录（路径读取一律走 [`Self::root`]）。
+    /// 仅保活：正常流程永不 Drop（套件 main 以 `std::process::exit` 收尾，
+    /// 不 unwind）；Drop 观测与现场保护见 [`TrackedTempDir`]。路径读取
+    /// 一律走 [`Self::root`]，禁止再摸 `temp_dir.path()`。
     #[allow(dead_code)]
-    temp_dir: tempfile::TempDir,
+    temp_dir: TrackedTempDir,
     /// 长名形态的工作区根（无 8.3 短名组件、无 `\\?\` 前缀）。
     ///
     /// 本机 TEMP 常见 8.3 短名形态（`C:\Users\LOCALA~1\AppData\Local\Temp`），
@@ -533,8 +658,20 @@ fn strip_verbatim(s: &str) -> String {
 
 impl TestWorkspace {
     /// Create a new isolated test workspace.
+    ///
+    /// **套件级**：正常流程永不 Drop（套件 main 以 process::exit 收尾），
+    /// Drop = 异常观测点（打印回溯 + 保现场）。VM/T-MIG 等测试自建自清的
+    /// 内部工作区用 [`TestWorkspace::new_internal`]。
     pub fn new() -> Result<Self> {
-        let temp_dir = tempfile::TempDir::new()?;
+        let temp_dir = TrackedTempDir::new()?;
+        let root = long_form_path(temp_dir.path());
+        Ok(Self { temp_dir, root })
+    }
+
+    /// 内部级工作区：测试函数作用域内正常析构（Drop = 静默删除，不产
+    /// 异常观测假阳性）。其余行为与 [`TestWorkspace::new`] 一致。
+    pub fn new_internal() -> Result<Self> {
+        let temp_dir = TrackedTempDir::new_internal()?;
         let root = long_form_path(temp_dir.path());
         Ok(Self { temp_dir, root })
     }
@@ -903,6 +1040,23 @@ pub async fn ws_connect(port: u16, token: &str) -> Result<WsStream> {
     Ok(stream)
 }
 
+/// Per-process stable session id for harness-sent `chat.send` frames.
+///
+/// 无锚拒绝守卫配套（2026-12-04 legacy 大桶根修）：服务端已拒绝不带
+/// session_id 的 chat.send。harness 侧每进程铸造一个稳定 sid（pid + 进程
+/// 启动毫秒）全程复用——旧「全体共享 legacy 大桶」的多轮连续性语义由
+/// 「全体共享一个命名会话」等价承接，消费方零改动；pid+启动毫秒保证
+/// 跨进程唯一。
+pub fn harness_session_id() -> String {
+    static HARNESS_SID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HARNESS_SID
+        .get_or_init(|| {
+            let millis = chrono::Utc::now().timestamp_millis();
+            format!("harness-{}-{}", std::process::id(), millis)
+        })
+        .clone()
+}
+
 /// Send a chat message via WebSocket and wait for a response.
 pub async fn ws_send_and_recv(
     stream: &mut tokio_tungstenite::WebSocketStream<
@@ -911,12 +1065,17 @@ pub async fn ws_send_and_recv(
     content: &str,
     timeout_secs: u64,
 ) -> Result<String> {
+    // 无锚拒绝守卫配套（2026-12-04 legacy 大桶根修）：服务端已拒绝不带
+    // session_id 的 chat.send——每进程铸造一个稳定 sid 全程复用。旧语义
+    // （全部调用共享 legacy 大桶、多轮连续性成立）由「全体共享一个命名
+    // 会话」等价承接，消费方零改动；pid+启动毫秒保证跨进程唯一。
     let msg = json!({
         "type": "message",
         "module": "chat",
         "cmd": "send",
         "data": {
-            "content": content
+            "content": content,
+            "session_id": harness_session_id(),
         },
         "timestamp": chrono::Local::now().to_rfc3339()
     });

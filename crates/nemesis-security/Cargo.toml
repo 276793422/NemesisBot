@@ -25,7 +25,7 @@ edition.workspace = true
 default = ["security", "scanner"]
 security = []
 scanner = ["security", "dep:zip"]
-compliance = []
+compliance = ["nemesis-prompts/compliance", "nemesis-utils/compliance"]
 
 [dependencies]
 nemesis-types = { workspace = true }

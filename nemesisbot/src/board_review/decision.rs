@@ -38,6 +38,32 @@ impl RedispatchTargetChoice {
 /// - `board.fingerprint_weighting=true` 时匹配器排序先过指纹稳定
 ///   加权（[`fingerprint_weighted_ranked`]：prefer 提前 / avoid 靠后，
 ///   非排除），再取历史未用者——成功率先行，匹配器名次是基础序。
+///
+/// # 换人池修正（技术总监机制计划批 1）
+///
+/// 架构师/产品职能不进重派池——它们只作协商/修订方（计算器 1 教训：
+/// 换人换到架构师专家**亲手写 GUI 代码**，13 轮 0 轮动过设计）。本单
+/// 自身要求该职能时不过滤（否则无候选——修订单/产品修订单的定向派发
+/// 不受影响，本过滤只挂重派面）。
+pub(crate) fn filter_out_designer_roles(
+    issue: &nemesis_board::Issue,
+    candidates: Vec<nemesis_board::PeerCandidate>,
+) -> Vec<nemesis_board::PeerCandidate> {
+    let required = issue.required_profession.as_deref().unwrap_or("");
+    if required == "architecture" || required == "product" {
+        return candidates;
+    }
+    candidates
+        .into_iter()
+        .filter(|c| {
+            !c.professions.iter().any(|p| {
+                let n = nemesis_prompts::professions::meta::normalize_slug(p);
+                n == "architecture" || n == "product"
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn pick_redispatch_target(
     deps: &BoardReviewDeps,
     issue: &nemesis_board::Issue,
@@ -74,7 +100,11 @@ pub(crate) fn pick_redispatch_target(
     let historical: std::collections::HashSet<&str> =
         dispatches.iter().map(|d| d.worker_id.as_str()).collect();
     // B2.4 编排穿透收敛：候选投影（matcher 单一入口）+ 核心 rank pub API。
-    let candidates = nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster);
+    // 换人池修正（批 1）：架构师/产品不进重派池（filter_out_designer_roles）。
+    let candidates = filter_out_designer_roles(
+        issue,
+        nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster),
+    );
     let ranked =
         nemesis_workflow_core::selector::rank_dispatch_candidates(&deps.store, &candidates, issue);
     let ranked = fingerprint_weighted_ranked(deps, issue, ranked);
@@ -124,7 +154,11 @@ pub(crate) fn pick_sweep_switch_target(
     exclude_worker: &str,
 ) -> Option<String> {
     // B2.4 编排穿透收敛：候选投影（matcher 单一入口）+ 核心 rank pub API。
-    let candidates = nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster);
+    // 换人池修正（批 1）：架构师/产品不进重派池。
+    let candidates = filter_out_designer_roles(
+        issue,
+        nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster),
+    );
     let ranked =
         nemesis_workflow_core::selector::rank_dispatch_candidates(&deps.store, &candidates, issue);
     let ranked = fingerprint_weighted_ranked(deps, issue, ranked);
@@ -325,16 +359,28 @@ pub(crate) fn budget_breach(
     cfg: &nemesis_config::BoardFlagConfig,
 ) -> Option<String> {
     let budget = &cfg.budget;
-    // 维度 1：父单子单数上限（planner 过度拆解的硬闸）。
+    // 维度 1：父单子单数上限（planner 过度拆解的硬闸）。挑战族豁免
+    // （挑战回路批 4）：修订单/涟漪对账单是一致性维护机器动作，不占
+    // planner 拆解预算（挑战回路计划钦定配额旁路）——计数前按挑战族
+    // origin 过滤（is_challenge_family_origin 单点谓词）。
     if budget.max_subissues_per_parent > 0
         && let Ok(children) = deps.store.list_children(issue.id)
-        && children.len() > budget.max_subissues_per_parent as usize
     {
-        return Some(format!(
-            "子单数 {} 超过 board.budget.max_subissues_per_parent={}",
-            children.len(),
-            budget.max_subissues_per_parent
-        ));
+        let counted = children
+            .iter()
+            .filter(|c| {
+                !c.origin.as_ref().is_some_and(|o| {
+                    is_challenge_family_origin(o)
+                        || nemesis_board::is_auxiliary_child_origin(&o.origin_type)
+                })
+            })
+            .count();
+        if counted > budget.max_subissues_per_parent as usize {
+            return Some(format!(
+                "子单数 {} 超过 board.budget.max_subissues_per_parent={}",
+                counted, budget.max_subissues_per_parent
+            ));
+        }
     }
     // 维度 2：父单全链累计派发次数（父单 + 全部子单的 dispatch 记录，
     // 含首轮）。查父链失败 = 预算检查不完整 → 诚实按无预算放行（预算是
@@ -490,6 +536,14 @@ pub(crate) fn decide_review_action(
 // 校验预算耗尽连烧两轮重派预算）。
 // ---------------------------------------------------------------------------
 
+/// 安全管线 deny 反馈的稳定签名（识别刻度）。worker 侧工具被安全 8 层
+/// 拦截时，deny 文本以该前缀回灌对话（tool_dispatch.rs deny 臂渲染，
+/// discipline.rs / tool_adapter.rs / lsp_tool.rs 同款字面量——四处渲染
+/// 形态在 nemesis-agent 侧保持一致；本 crate 不 import nemesis-agent 的
+/// 私有字面量，用字面量定义并在此单一收口）。签名含 emoji：纯文本提及
+/// （如 worker grep 本仓库源码命中的结果行）不含 emoji，不触发。
+pub(crate) const SECURITY_DENY_SIGNATURE: &str = "⛔ SECURITY BLOCKED";
+
 /// ② 分类→重派策略映射（b 泛化，替代原 CAPABILITY_FAIL_CLASSES
 /// 三值集合）：fail_class → 重派处置语义的统一定义。分类存在时映射表
 /// 优先于纯预算逻辑；无分类（None）保持现状预算逻辑（兼容不变）。
@@ -517,6 +571,12 @@ pub(crate) fn redispatch_policy(fc: &str) -> FailClassPolicy {
     match fc {
         "environmental" | "resource_conflict" => FailClassPolicy::SwitchNode,
         "unknown_side_effect" | "token_budget" => FailClassPolicy::Freeze,
+        // 安全拦截（批3）：worker 被安全管线拦停 = 策略墙（同目标重派必
+        // 再拦）；无人值守窗内残余 deny = 用户显式 deny 规则 / 结构性硬墙
+        // / fail-closed——绕用户 deny 规则改道不是无人值守有权做的事。
+        // unlimited 不豁免（Freeze 语义，unlimited 放大的是重派次数不设限，
+        // 不是「无视安全策略墙」）。
+        "security_denied" => FailClassPolicy::Freeze,
         "llm_timeout" | "llm_rate_limit" | "llm_failure" | "empty_result" => {
             FailClassPolicy::TransientRetry
         }
@@ -525,41 +585,67 @@ pub(crate) fn redispatch_policy(fc: &str) -> FailClassPolicy {
     }
 }
 
+/// 已知失败类值白名单（双端同步纪律：与 classify_terminal_failure 的
+/// 值集同步演化——该函数发出什么，这里才认什么；llm_rate_limit 补认、
+/// token_budget、② b 补 environmental/resource_conflict/unknown_side_effect
+/// ——环境特征细分 + worker 六词自报桥）。
+pub(crate) const KNOWN_FAIL_CLASSES: [&str; 13] = [
+    "validation_budget",
+    "llm_timeout",
+    "llm_failure",
+    "llm_rate_limit",
+    "empty_result",
+    "escalation",
+    "token_budget",
+    // b（三期）：worker 侧 mandate 执行面守卫终局
+    //（授权面/时限/预算违规——同目标重派授权状态不变，大概率复现）。
+    "mandate_violation",
+    "exec_failed",
+    // ② b：环境/资源类（worker 六词自报 + exec
+    // 兜底环境特征细分——换节点重试有意义）与副作用不明类（当前无 B 端
+    // 自动生产者，识别即冻结不自动重派，防伪造面同步收口）。
+    "environmental",
+    "resource_conflict",
+    "unknown_side_effect",
+    // 批3：安全拦截（worker 会话证据命中 deny 签名时由
+    // resolve_fail_class 置顶覆盖产出）——重派必再拦，识别即冻结。
+    "security_denied",
+];
+
 /// 从评论线程提取最新一条结构化失败分类（write_back_board_dispatch 在
 /// ⛔ 失败评论尾部落 `fail_class: <class>` 标记行，gateway.rs 唯一写入点）。
 /// 只认已知类值（防 worker 文本/人工评论误触发未知值）；找不到 = None
 ///（旧 worker / 无失败评论路径）。扫描自最新评论起——重派轮次取最新失败。
+/// 批4-1 起本函数是**回落臂**：列在手的新单据走
+/// [`resolve_latest_fail_class`]（评论标记行降级为人读镜像）。
 pub(crate) fn latest_fail_class(comments: &[nemesis_board::Comment]) -> Option<&'static str> {
-    // 与 classify_terminal_failure 的值集同步演化（该函数发出什么，这里才
-    // 认什么；llm_rate_limit 补认、token_budget、
-    // ② b 补 environmental/resource_conflict/
-    // unknown_side_effect——环境特征细分 + worker 六词自报桥）。
-    const KNOWN: [&str; 12] = [
-        "validation_budget",
-        "llm_timeout",
-        "llm_failure",
-        "llm_rate_limit",
-        "empty_result",
-        "escalation",
-        "token_budget",
-        // b（三期）：worker 侧 mandate 执行面守卫终局
-        //（授权面/时限/预算违规——同目标重派授权状态不变，大概率复现）。
-        "mandate_violation",
-        "exec_failed",
-        // ② b：环境/资源类（worker 六词自报 + exec
-        // 兜底环境特征细分——换节点重试有意义）与副作用不明类（当前无 B 端
-        // 自动生产者，识别即冻结不自动重派，防伪造面同步收口）。
-        "environmental",
-        "resource_conflict",
-        "unknown_side_effect",
-    ];
     comments.iter().rev().find_map(|c| {
         c.content.lines().find_map(|line| {
             let t = line.trim();
             let v = t.strip_prefix("fail_class: ")?;
-            KNOWN.iter().find(|k| **k == v.trim()).copied()
+            KNOWN_FAIL_CLASSES.iter().find(|k| **k == v.trim()).copied()
         })
     })
+}
+
+/// 失败分类唯一收口（批4-1 评论去 IPC 化）：列优先 + 评论 parse 回落。
+/// 最新派发行 `fail_class` 列**非 NULL 即权威**（写回漏斗写回终结即
+/// 落列：失败 = 分类值，成功 / 未分类失败 = 空串）——不做评论线程回扫
+/// （历史轮次的失败类不复活：冻结类失败人工处置后，新一轮交付的评审
+/// FAIL 不得被旧类名再冻结一次；列值不在 KNOWN 白名单 = None——空串 /
+/// 守卫合成值同语义，列是传输不做值域校验，白名单语义在消费端）。列
+/// 为 NULL = 列协议未覆盖的行（升级前旧数据 / sweep 超时落定 / 发送
+/// 失败回滚 / 列写失败 / 在途行）→ 评论标记行 parse 回落（此前轮次
+/// 最近一次分类——sweep 前置预判「此前轮次分类」的既有语义，零迁移
+/// 过渡）。
+pub(crate) fn resolve_latest_fail_class(
+    dispatches: &[nemesis_board::models::DispatchRecord],
+    comments: &[nemesis_board::Comment],
+) -> Option<&'static str> {
+    if let Some(v) = dispatches.last().and_then(|d| d.fail_class.as_deref()) {
+        return KNOWN_FAIL_CLASSES.iter().find(|k| **k == v).copied();
+    }
+    latest_fail_class(comments)
 }
 
 /// 失败类别的转人工建议文案（与类值一一对应；未知类走兜底）。② b
@@ -587,6 +673,9 @@ pub(super) fn capability_fail_hint(fc: &str) -> &'static str {
         }
         "unknown_side_effect" => {
             "可选处置：\n- 人工检查失败报告中的副作用描述，确认影响范围\n- 处置干净（清理/回滚）后人工重派；影响不明时不要盲目重派"
+        }
+        "security_denied" => {
+            "可选处置：\n- 查看失败评论中被拦截的操作原文，人工确认拦截是否合理\n- 若属误伤（任务必需操作被策略挡下），调整安全策略/deny 规则后人工重派\n- 拦截合理则不要改道绕行——调整任务形态或人工执行"
         }
         _ => "请人工检查 worker 状态后裁决（重派 / 换节点 / 调整模型）。",
     }
@@ -745,7 +834,8 @@ pub(super) fn spawn_review_retry(deps: BoardReviewDeps, issue_id: i64, attempt: 
 /// `<workspace>/board/handoffs/<NB-x>.json`）+ 返回人可读评论的档案注记
 /// 尾巴。verdict_chain 从 U-C timeline 聚合提取（每轮决策全程链，单一
 /// 真相源）。写失败只 WARN + 返回空串——停车评论照发（停车优先，档案
-/// 缺席诚实）；全部停车分支收口本函数。
+/// 缺席诚实）。流程恢复后停车站点（评审链各停车闸 / 修订单结构前置 /
+/// 总监穷尽等）统一经本函数落档案。
 pub(crate) fn park_with_handoff(
     deps: &BoardReviewDeps,
     issue_number: &str,
@@ -766,12 +856,27 @@ pub(crate) fn park_with_handoff(
         },
     );
     let chain = nemesis_board::handoff::verdict_chain_from(&deps.store, issue_id);
-    match nemesis_board::handoff::write_handoff(
+    // 意图指纹随档案落盘（挑战回路批 6 C 线数据源）：重派前的停车现场
+    // 记住「当时的需求」，人工通道据此做「需求已变化」双向警告；取指纹
+    // 失败不阻断停车（档案缺 intent_hash = 旧形态诚实降级）。
+    let intent_hash = match deps.store.get_issue(issue_id) {
+        Ok(issue) => Some(nemesis_board::intent_fingerprint_in_store(
+            &deps.store,
+            &issue,
+            None,
+        )),
+        Err(e) => {
+            warn!("[BoardReview] {issue_number} 停车意图指纹取值失败（档案不带哈希）：{e}");
+            None
+        }
+    };
+    match nemesis_board::handoff::write_handoff_with_intent(
         &deps.workspace,
         issue_number,
         issue_id,
         &spec,
         chain,
+        intent_hash.as_deref(),
     ) {
         Ok(path) => format!(
             "\n\n📋 停车现场已存档：{}（人工续做：对本节点说「继续 {issue_number}」；\
@@ -786,8 +891,69 @@ pub(crate) fn park_with_handoff(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 终局收口内核（终局收口 goal 批 1）已随流程恢复（2026-12-08）整体退役：
+// 决策尾巴不再自动终局取消——验收反复不过一律停车等人（档案 + ⛔ 评论）。
+// 级联落定出口 on_issue_settled 仍由人工 issue.cancel / 看板工具 /
+// 修订单取消等取消路径共用（语义不变）。
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// S 类自愈挂起通知（终局收口 goal 批 2）：瞬态故障持态站点（评审重试
+// 烧尽 → sweep 重放自愈 / infra → 端点恢复探针自愈）的恢复是全自动的、
+// 无需任何人裁决——挂起语义保留，但**不再写 handoff 档案**（牌永不亮）；
+// 首拍仍发三通道通知（铃铛 + mail + 出站推送），告知非请求。
+// ---------------------------------------------------------------------------
+
+/// 挂起通知上下文（S 类站点首拍三通道）。
+pub(crate) struct SelfhealPending<'a> {
+    /// 挂起类别标签（评论/通知标题行，如「评审重试烧尽」）。
+    pub kind: &'a str,
+    /// 正文：原因 + 恢复链路说明（多行人读）。
+    pub hint: String,
+    /// mail 白名单键（默认 `board_upgrade`）。
+    pub mail_key: &'a str,
+}
+
+/// S 类挂起首拍通知（best-effort 三通道；不写档案不落审计——挂起不是
+/// 决策，恢复链路会自动续跑，续跑结果照常走既有评论/审计面）。
+pub(crate) fn notify_selfheal_pending(
+    deps: &BoardReviewDeps,
+    issue: &nemesis_board::Issue,
+    pending: SelfhealPending<'_>,
+) {
+    let body = format!("⏸ {}（{}）\n\n{}", issue.number, pending.kind, pending.hint);
+    // ① 站内铃铛。
+    if let Err(e) = deps.store.notify_dispatch_event(
+        issue.id,
+        nemesis_board::notification_kind::REMEDIATION_ALERT,
+        &body,
+    ) {
+        warn!("[BoardReview] issue {} 挂起站内通知失败：{e}", issue.id);
+    }
+    // ② mail。
+    crate::mail_notify::try_notify(
+        pending.mail_key,
+        &format!("[看板挂起] {} {}", issue.number, pending.kind),
+        &body,
+    );
+    // ③ 出站推送（stop_kind=selfheal_pending——推送面语义位，非牌）。
+    super::notify::emit_park_notice(
+        &deps.home,
+        &super::notify::ParkNotice {
+            issue_number: issue.number.clone(),
+            issue_id: issue.id,
+            stop_kind: "selfheal_pending",
+            suggested_action: "auto_retry",
+            hint: pending.hint.chars().take(400).collect(),
+            resume_entry: "review.retrigger".to_string(),
+        },
+    );
+}
+
 /// 环境快照默认字段（最后派发 worker + 状态）——handoff `environment`
-/// 的公共底座；调用方可按需补节点/模型细节。
+/// 的公共底座；调用方可按需补节点/模型细节。停车站点（评审链各停车闸 /
+/// 修订单 c 臂 / 总监穷尽）填 environment 的共用助手。
 pub(super) fn last_dispatch_env(
     dispatches: &[nemesis_board::models::DispatchRecord],
 ) -> serde_json::Value {

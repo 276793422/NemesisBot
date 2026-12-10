@@ -598,3 +598,52 @@ fn request_detail_sanitizes_traversal_id() {
         .unwrap();
     assert_eq!(out["model"], "model-ok");
 }
+
+// 2026-12-04 legacy 大桶根修配套：启动归档——legacy 大桶文件改名 .bak
+// 移出会话命名空间（scan 只枚举 *.jsonl、meta 锚只认 *.meta.json），
+// 文件本体保留可查；目标已存在 = 跳过不覆盖（幂等）。
+#[test]
+fn legacy_bucket_archive_moves_files_out_of_session_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_str().unwrap();
+    let log_dir = nemesis_path::resolve_session_logs_dir_in_workspace(dir.path());
+    std::fs::create_dir_all(&log_dir).unwrap();
+    std::fs::write(log_dir.join("agent_main_session_legacy.jsonl"), "{}\n").unwrap();
+    std::fs::write(log_dir.join("agent_main_session_legacy.meta.json"), "{}").unwrap();
+
+    // 归档前列表可见（复现旧泄漏面：协议噪音会话出现在 sessions.list）
+    let before = scan_session_logs(ws);
+    assert_eq!(before.len(), 1);
+
+    archive_unanchored_legacy_bucket(ws);
+
+    // 归档后 scan 不再命中；盘上是 .bak 文件（本体保留可查）
+    let after = scan_session_logs(ws);
+    assert!(
+        after.is_empty(),
+        "archived bucket must not be listed: {after:?}"
+    );
+    assert!(
+        log_dir
+            .join("agent_main_session_legacy.jsonl.bak")
+            .is_file()
+    );
+    assert!(
+        log_dir
+            .join("agent_main_session_legacy.meta.json.bak")
+            .is_file()
+    );
+    assert!(!log_dir.join("agent_main_session_legacy.jsonl").exists());
+
+    // 幂等：目标已存在时跳过不覆盖（.bak 内容不动，新落的老形态文件保留）
+    std::fs::write(
+        log_dir.join("agent_main_session_legacy.jsonl.bak"),
+        "archived",
+    )
+    .unwrap();
+    std::fs::write(log_dir.join("agent_main_session_legacy.jsonl"), "{}\n").unwrap();
+    archive_unanchored_legacy_bucket(ws);
+    assert!(log_dir.join("agent_main_session_legacy.jsonl").is_file());
+    let bak = std::fs::read_to_string(log_dir.join("agent_main_session_legacy.jsonl.bak")).unwrap();
+    assert_eq!(bak, "archived");
+}

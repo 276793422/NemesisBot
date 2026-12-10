@@ -256,6 +256,41 @@ fn test_save_and_load_security_config() {
 }
 
 #[test]
+fn test_security_config_factory_deny_marker_roundtrip_and_skip() {
+    // 迁移标记（2026-12-04 拦截处置闭环批1）：typed 字段的存在只为
+    // Dashboard typed round-trip 不丢键——标记被抹掉则重启迁移重跑会
+    // 翻转用户显式改回的 deny。true 落盘 + 回读保真；缺省 false 不落盘
+    // （未迁移部署字节不变）。
+    let _guard = GLOBAL_STATE_LOCK.lock().unwrap();
+    assert!(
+        !SecurityConfig::default().factory_deny_demoted_to_ask,
+        "默认必须 false（未迁移态）"
+    );
+    let default_json = serde_json::to_string(&SecurityConfig::default()).unwrap();
+    assert!(
+        !default_json.contains("factory_deny_demoted_to_ask"),
+        "缺省标记应 skip 序列化: {default_json}"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.security.json");
+    let cfg = SecurityConfig {
+        factory_deny_demoted_to_ask: true,
+        ..Default::default()
+    };
+    save_security_config(&path, &cfg).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        raw.contains("factory_deny_demoted_to_ask"),
+        "true 须落盘: {raw}"
+    );
+    let loaded = load_security_config(&path).unwrap();
+    assert!(loaded.factory_deny_demoted_to_ask, "回读保真");
+    // 老配置文件（无标记键）容忍缺省。
+    let legacy: SecurityConfig = serde_json::from_str(r#"{"default_action": "allow"}"#).unwrap();
+    assert!(!legacy.factory_deny_demoted_to_ask, "缺键 = 未迁移");
+}
+
+#[test]
 fn test_security_config_approvals_auto_approve_default_off_and_roundtrip() {
     // 免打扰（Part 2）：approvals.auto_approve 缺省关
     // （现行为零变化——弹卡照旧），显式 true 落盘 + 回读保真。
@@ -4136,19 +4171,20 @@ fn test_board_required_checks_default_empty_and_roundtrip() {
 
 #[test]
 fn test_profession_review_preset_builtin_defaults() {
-    // 内置预设：product 单全维加强（不限取证 + 双检查员 + 自检挂起）；
-    // test-blackbox 双检查员（人工级防线防单评委漏判）；dev/test-whitebox
-    // 无内置预设 = 全局默认。空 map + 缺段两形态一致。
+    // 内置预设：product 单全维加强（不限取证 + 三检查员 + 自检挂起）；
+    // test-blackbox 三检查员（人工级防线多人防漏判，奇数编制消灭对称
+    // 平票——决议一 2026-12-05）；dev/test-whitebox 无内置预设 = 全局
+    // 默认。空 map + 缺段两形态一致。
     let cfg: BoardFlagConfig = serde_json::from_str("{}").unwrap();
     let review = &cfg.review;
 
     let product = review.resolve_for_profession(Some("product"));
     assert_eq!(product.max_turns, 0, "product 内置：不限取证");
-    assert_eq!(product.checkers, 2, "product 内置：双检查员");
+    assert_eq!(product.checkers, 3, "product 内置：三检查员（奇数）");
     assert!(product.selfcheck, "product 内置：自检挂起开");
 
     let blackbox = review.resolve_for_profession(Some("test-blackbox"));
-    assert_eq!(blackbox.checkers, 2, "test-blackbox 内置：双检查员");
+    assert_eq!(blackbox.checkers, 3, "test-blackbox 内置：三检查员（奇数）");
     assert_eq!(blackbox.max_turns, review.max_turns, "未设维度沿用全局");
     assert_eq!(blackbox.selfcheck, review.selfcheck, "未设维度沿用全局");
 
@@ -4159,7 +4195,7 @@ fn test_profession_review_preset_builtin_defaults() {
 
     // 大小写不敏感（与派发 matcher 同口径）。
     let upper = review.resolve_for_profession(Some("Product"));
-    assert_eq!(upper.checkers, 2);
+    assert_eq!(upper.checkers, 3);
 }
 
 #[test]

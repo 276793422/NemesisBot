@@ -92,6 +92,49 @@ fn plan_milestone_writes_docs_plan_md_with_dependencies() {
     assert!(tl.contains("\"kind\":\"plan\""), "timeline plan 事件: {tl}");
 }
 
+/// BUG-20261210-010：plan.md 单行插值（父单 bullet / 子单 heading）此前
+/// 零消毒——人控标题可含换行（create_issue 只查 trim 非空）/竖线，拆坏
+/// 行结构。回归锁：md_table_cell 折行 + 转义，bullet 与 heading 各单行。
+#[test]
+fn plan_milestone_sanitizes_titles() {
+    let store = temp_store("plansani");
+    let (pid, _issue, root) = fixture(&store, "saniproj");
+    let parent = store
+        .create_issue(NewIssue {
+            title: "父|题\n父二行".to_string(),
+            description: "说明".to_string(),
+            project_id: Some(pid),
+            ..Default::default()
+        })
+        .unwrap();
+    let subs = vec![PlannedSubIssue {
+        required_profession: String::new(),
+        required_backend: String::new(),
+        required_capabilities: vec![],
+        title: "子|题\n子二行".into(),
+        description: "正文".into(),
+        required_role: String::new(),
+        required_tags: vec![],
+        acceptance_criteria: String::new(),
+        depends_on: vec![],
+        milestone: false,
+    }];
+    write_plan_milestone(&store, &parent, &subs);
+    let md = std::fs::read_to_string(root.join("docs").join("plan.md")).unwrap();
+    let bullets = md.lines().filter(|l| l.starts_with("- 父单：")).count();
+    assert_eq!(bullets, 1, "父单 bullet 不得被标题换行拆开：{md}");
+    assert!(
+        md.contains(&format!("- 父单：{} 父\\|题 父二行", parent.number)),
+        "父单标题须消毒：{md}"
+    );
+    let headings = md.lines().filter(|l| l.starts_with("### 子0：")).count();
+    assert_eq!(headings, 1, "子单 heading 不得被标题换行拆开：{md}");
+    assert!(
+        md.contains("### 子0：子\\|题 子二行"),
+        "子单标题须消毒：{md}"
+    );
+}
+
 #[test]
 fn dispatch_and_delivery_and_review_milestones_land_in_records() {
     let store = temp_store("mile");

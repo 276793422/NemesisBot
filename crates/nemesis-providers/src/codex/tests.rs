@@ -1298,6 +1298,92 @@ fn test_parse_codex_response_hostile_usage_saturates_no_panic() {
     assert!(u.prompt_tokens > 0);
 }
 
+// ---------------------------------------------------------------------------
+// NB-123 同族收口（2026-12-02 批 A）：成功体读路径（SSE 聚合 chunk() 循环 /
+// JSON 臂）加读侧绝对墙钟（body_cap::read_success_body_deadline）——上游
+// 响应头已到后静默停流时，client 级 .timeout() 不兜底（reqwest 0.12.28
+// 实证），到线必须产 Timeout（可重试），不再永久挂死。
+// ---------------------------------------------------------------------------
+
+/// 挂死服务器：发 200 响应头 + 可选首块后永久静默（120s >> 测试墙钟）。
+async fn spawn_stalling_server(content_type: &str, first_chunk: &[u8]) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ct = content_type.to_string();
+    let first = first_chunk.to_vec();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // 先读掉请求头（\r\n\r\n 为止）再写响应——规范 HTTP 时序。
+        let mut req = vec![0u8; 8192];
+        let _ = sock.read(&mut req).await;
+        sock.write_all(
+            format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        if !first.is_empty() {
+            sock.write_all(format!("{:x}\r\n", first.len()).as_bytes())
+                .await
+                .unwrap();
+            sock.write_all(&first).await.unwrap();
+            sock.write_all(b"\r\n").await.unwrap();
+        }
+        let _ = sock.flush().await;
+        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+    });
+    addr
+}
+
+/// 挂死流契约断言：15s 内必须收 Timeout{provider="codex"}。
+async fn assert_codex_stall_yields_timeout(base_url: String) {
+    let provider = CodexProvider::new(CodexConfig {
+        api_key: "k".into(),
+        account_id: String::new(),
+        default_model: String::new(),
+        base_url,
+        enable_web_search: false,
+        timeout_secs: 2,
+        proxy: None,
+        stream_mode: String::new(),
+    });
+    let messages = vec![Message::text("user", "hi")];
+    let wait = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    let result = tokio::time::timeout_at(
+        wait,
+        provider.chat(&messages, &[], "gpt-4o", &ChatOptions::default()),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("挂死流既未完成也未报错（15s 墙钟失效，读路径仍无界）"));
+    let err = result.unwrap_err();
+    match err {
+        FailoverError::Timeout { provider, model } => {
+            assert_eq!(provider, "codex");
+            assert_eq!(model, "gpt-4o");
+        }
+        other => panic!("预期 Timeout，得到 {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_codex_sse_stall_hits_wall_clock_deadline() {
+    // SSE 臂：响应头 + 一帧事件后静默停流（auto 语义 stream:true 线缆）。
+    let addr = spawn_stalling_server(
+        "text/event-stream",
+        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+    )
+    .await;
+    assert_codex_stall_yields_timeout(format!("http://{addr}")).await;
+}
+
+#[tokio::test]
+async fn test_codex_json_body_stall_hits_wall_clock_deadline() {
+    // JSON 臂（服务端忽略 stream 回整包）：半截 body 后静默。
+    let addr = spawn_stalling_server("application/json", b"{\"id\":").await;
+    assert_codex_stall_yields_timeout(format!("http://{addr}")).await;
+}
+
 // R2099 横向排查（BUG-20261121-016 同族）：codex lane Responses usage
 // 负值钳 0——敌意/故障端点负报数不流入计价。
 #[test]

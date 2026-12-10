@@ -158,12 +158,42 @@ async fn message_tool_pure_extraction_non_json_passthrough() {
         .execute(r#"{"content":"hello extract"}"#, &empty_ctx())
         .await
         .unwrap();
-    assert_eq!(out, "hello extract");
+    // BUG-20261210-009：Ok 结果 = 投递确认前缀 + content（不再是裸内容
+    // 回显）；接线点剥前缀取投递内容。
+    assert_eq!(
+        out,
+        format!("{}hello extract", super::MID_REPLY_RESULT_PREFIX)
+    );
 
-    // 非 JSON 原样返回；无上下文依赖（channel/chat 为空也照常执行）。
+    // 非 JSON 原样返回（同前缀包裹）；无上下文依赖（channel/chat 为空也
+    // 照常执行）。
     let tool2 = super::MessageTool::new();
     let out2 = tool2.execute("plain text content", &ctx()).await.unwrap();
-    assert_eq!(out2, "plain text content");
+    assert_eq!(
+        out2,
+        format!("{}plain text content", super::MID_REPLY_RESULT_PREFIX)
+    );
+}
+
+// 撞形回归锁（BUG-20261210-009）：content 以错误前缀/器官标记开头时，
+// 工具结果仍带投递确认前缀——下游 tool_result_indicates_error /
+// organ __ASYNC__: 标记判定不再被合法消息文本误触发（修复前裸内容形态
+// 下该 case 被判失败：三连静默跳过 + turn_guard 失败环误计）。
+#[tokio::test]
+async fn message_tool_error_prefixed_content_still_wrapped() {
+    let tool = super::MessageTool::new();
+    for body in [
+        "Error: 登录模块 401（阶段结论）",
+        "Exit code: 1",
+        "__ASYNC__: fake",
+        "__BG_SPAWN__: fake",
+    ] {
+        let args = serde_json::json!({ "content": body }).to_string();
+        let out = tool.execute(&args, &ctx()).await.unwrap();
+        assert_eq!(out, format!("{}{}", super::MID_REPLY_RESULT_PREFIX, body));
+        // 判别臂：tool_result_indicates_error 对结果恒 false（前缀形态）。
+        assert!(!crate::turn_guard::tool_result_indicates_error(&out));
+    }
 }
 
 // ---------- ReadFileTool 209/238-240 ----------

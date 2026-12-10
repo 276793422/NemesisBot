@@ -621,6 +621,12 @@ pub fn tool_to_operation(tool_name: &str) -> Option<OperationType> {
         "spi" => Some(OperationType::HardwareSPI),
         // 看板数据面（workspace 内 SQLite 建单/流转/评论 + 拆解派发）。
         "board_issue" => Some(OperationType::FileWrite),
+        // 评审回复等待原语（等待事件化 2026-12-02）：主分档走
+        // `BoardWaitTool::operation_override` 按 action 投影（post=FileWrite /
+        // wait=Internal，workflow/mail 同款）——本静态表只兜底 args 畸形 /
+        // action 缺失的调用（override None → 落本表），按写能力分支挂
+        // FileWrite（宁过勿漏——board.db 写面）。
+        "board_wait" => Some(OperationType::FileWrite),
         // 评审取证读（board 评审链 evidence-on-demand）：项目档案根围栏内
         // 的只读文本读取（resolve_subtree_path 单点收紧，与锚点同闸）——
         // FileRead=LOW 让 8 层全跑（注入检测/凭据扫描/DLP/审计链）。
@@ -909,6 +915,28 @@ pub fn extract_target(tool_name: &str, args: &serde_json::Value) -> String {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string(),
+        // sleep 审计臂（F1 睡眠可观测，等待事件化计划 2026-12-02）：
+        // Internal 档此前无臂 → target 恒空——worker 睡眠等待时「看起来
+        // 卡死」，审计面无法区分「睡眠等待中」与「真挂」。target =
+        // `sleep(<seconds>s)` 形态（秒数进审计链，3 秒内定性）。
+        "sleep" => format!(
+            "sleep({}s)",
+            args.get("seconds").and_then(|v| v.as_u64()).unwrap_or(0)
+        ),
+        // board_wait 审计臂（等待事件化计划 2026-12-02，同上族）：post/wait
+        // 两 action 的 target = `{action}@{issue}` 形态——审计链可见 worker
+        // 在哪张单上发邀请/等回复（FileWrite 兜底档不得空 target，mail
+        // 对象标识同纪律）；content 是自由文本，注入检测/凭据扫描层已全文
+        // 过筛，不重复进 target 字段。
+        "board_wait" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("?");
+            let issue = args
+                .get("issue")
+                .or_else(|| args.get("issue_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            format!("{action}@{issue}")
+        }
         _ => String::new(),
     }
 }

@@ -250,6 +250,24 @@ pub struct DispatchRecord {
     /// issue 已有派发行数计算）。随派发下行到 worker、写回原样回声——
     /// 写回闸据此拒绝旧代迟到回调覆盖新一代派发状态。
     pub generation: i64,
+    /// worker 失败分类（v31，评论去 IPC 化）：写回漏斗终结失败派发时
+    /// 落列（B 端结构化产出 + 交付守卫合成值）；`None` = 该行无失败
+    /// 产出（成功派发/旧行）。机器消费（重派决策 fail_class 词表过滤）
+    /// 走列；评论标记行降级为人读镜像。**值域不经列层校验**——列是
+    /// 传输，白名单语义在消费端保留（未知值照旧被过滤）。
+    #[serde(default)]
+    pub fail_class: Option<String>,
+    /// 评审缺口类（v31）：评审漏斗落 ❌ 重派评论时落列
+    ///（[`crate::disposition`] GapKind 词）。`None` = 无评审产出。
+    #[serde(default)]
+    pub gap_kind: Option<String>,
+    /// 跨轮缺口清单 JSON（v31）：评审漏斗结转后清单（`Vec<LedgerItem>`
+    /// serde JSON，parse/render 互逆形态）。评审轮机器消费（缺口清账
+    /// 注入）走列；评论标记段降级为人读镜像。`None` = 无清单（首评/
+    /// 旧行/清单空）。只有评审节点写列——B 端/worker/人工不触本列，
+    /// 旧评论作者限定防伪造语义在列形态天然成立。
+    #[serde(default)]
+    pub gaps_json: Option<String>,
 }
 
 /// 自检取证在途路由持久行（表 `selfcheck_pending`）。
@@ -282,6 +300,141 @@ pub struct PlaytestPendingRow {
     pub status: Option<String>,
     /// 回调试玩报告正文（与 status 同批烧入）。
     pub response: Option<String>,
+    pub created_at: i64,
+}
+
+/// 挑战入口关闭记录（表 `challenge_gate`，v32 评论去 IPC 化）：源单终结
+/// 挑战链数达 `challenge.max_chains_per_issue` 后入口关闭的**机器事实**——
+/// 行在场 = 入口关闭中（每单至多一条，`issue_id` 主键）。重开判据 =
+/// 源单现算 intent 指纹 ≠ [`Self::intent_hash`]（关闭时点锚，单据内容
+/// 变化后自动重开）。机器消费面三处（bot 挑战受理闸 / dispatch 廉价
+/// 确认段 / 人工重派意图检查）全部读本表；「⛔ 挑战入口关闭」评论只是
+/// 人读通知，不承载解析契约。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChallengeGate {
+    pub issue_id: i64,
+    /// 关闭时点的源单 intent 指纹（`intent::intent_fingerprint` 产物）。
+    pub intent_hash: String,
+    /// 关闭时点的终结挑战链数（廉价确认段文案素材）。
+    pub chains: u32,
+    /// 首次关闭时刻（Unix 秒；重复收口不改写）。
+    pub closed_at: i64,
+}
+
+/// 接力轮次形态（表 `relay_round.form`，v33 评论去 IPC 化；线值
+/// `handoff` | `self-relay`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RelayForm {
+    /// 换人接力：后继节点核查并续完上游交付。
+    Handoff,
+    /// 自继续：无可换后继，原 worker 带前轮基础自继续。
+    SelfRelay,
+}
+
+impl RelayForm {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RelayForm::Handoff => "handoff",
+            RelayForm::SelfRelay => "self-relay",
+        }
+    }
+
+    /// 库内线值解析（未知值 = None——调用方诚实报错不猜）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "handoff" => Some(RelayForm::Handoff),
+            "self-relay" => Some(RelayForm::SelfRelay),
+            _ => None,
+        }
+    }
+}
+
+/// 接力轮次生命周期状态（表 `relay_round.state`，线值 `open` |
+/// `confirmed` | `rejected`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayRoundState {
+    /// 接力派发成功、后继交付尚未定案（闭合判定 / reject 消耗的资格态）。
+    Open,
+    /// 后继（或自继续）交付验收通过，本单收货。
+    Confirmed,
+    /// 接力 worker 判定上游交付方向性错误，已退回原 worker 定向整改
+    ///（仅 `Handoff` 形态可到达）。
+    Rejected,
+}
+
+impl RelayRoundState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RelayRoundState::Open => "open",
+            RelayRoundState::Confirmed => "confirmed",
+            RelayRoundState::Rejected => "rejected",
+        }
+    }
+
+    /// 库内线值解析（未知值 = None——调用方诚实报错不猜）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "open" => Some(RelayRoundState::Open),
+            "confirmed" => Some(RelayRoundState::Confirmed),
+            "rejected" => Some(RelayRoundState::Rejected),
+            _ => None,
+        }
+    }
+}
+
+/// 接力确认轮次（表 `relay_round`，v33 评论去 IPC 化）：同因 UNSURE 达闸
+/// 后的换人验证闭环一轮的**机器事实**。一行 = 一轮接力：开轮（接力派发
+/// 成功）→ 终态两臂（[`RelayRoundState::Confirmed`] 收货 /
+/// [`RelayRoundState::Rejected`] 退回上游）。机器消费面四处（闭合判定 /
+/// reject 消耗判定 / 自继续连续计数 / 上游回查）全部读本表；「🔀 接力」
+/// 「✅ 接力确认闭合」「↩️ 接力 reject 退回」三条系统评论只是人读镜像，
+/// 不承载解析契约——行与镜像评论同一事务落库，不存在「评论落了账本
+/// 没落」的错配态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayRound {
+    pub id: i64,
+    pub issue_id: i64,
+    pub form: RelayForm,
+    /// 开轮时的上游 worker（reject 退回目标 / 闭合评论文案素材）。
+    pub upstream: String,
+    /// 接力目标（`Handoff` = 后继节点 id；`SelfRelay` = 上游 worker）。
+    pub target: String,
+    /// 自继续轮次序号（`Handoff` 恒 0）。
+    pub self_round: u32,
+    pub state: RelayRoundState,
+    /// 开轮人读通知评论 id（人工介入判据的时序锚：其后出现 admin 评论 =
+    /// 自继续计数作废）。镜像面软引用，不设外键。
+    pub anchor_comment_id: i64,
+    pub created_at: i64,
+    /// 终态落定时刻（`Open` = None）。
+    pub closed_at: Option<i64>,
+}
+
+/// 开轮输入（[`crate::store::BoardStore::open_relay_round`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRelayRound {
+    pub issue_id: i64,
+    pub form: RelayForm,
+    pub upstream: String,
+    pub target: String,
+    pub self_round: u32,
+}
+
+/// 挑战诱导段（表 `challenge_nudge`，v33 评论去 IPC 化）：评审面落板的
+/// 挑战诱导段原文——dispatch 组装随重派包注入 worker 提示词的载荷。
+/// 每单至多一条（`issue_id` 主键），写入 = 覆盖为最新。机器消费面两处
+/// （评审「已诱导过」闩 = 行在场 / dispatch 载荷 = 行 `content` 且
+/// [`Self::created_at`] 不早于最新派发时点）全部读本表；四个落板点的
+/// 诱导评论只是人读镜像。轮次绑定语义不变：载荷只对紧随其后那一次
+/// 重派生效。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChallengeNudge {
+    pub issue_id: i64,
+    /// 诱导段原文（schema 全文 + 分叉指令；逐字随包）。
+    pub content: String,
+    /// 落板时刻（Unix 秒；轮次绑定判据的锚）。
     pub created_at: i64,
 }
 
@@ -410,6 +563,39 @@ pub struct Comment {
     pub parent_id: Option<i64>,
     pub ctype: CommentType,
     pub created_at: i64,
+}
+
+/// 恢复动作系统评论稳定文案（评审窗口锚单一真相源）。
+///
+/// 恢复动作（人工 `review.retrigger` / `board.resume` 续做收口）是对旧轮
+/// 结果的人工处置——处置时刻开启的新一轮评审必须从处置时刻起算轮次窗口
+/// （`board_resume` 与 retrigger 都**不产生新派发行**，最新派发
+/// `dispatched_at` 锚不推进：旧轮 worker 升级声明/挑战块永久命中，重评
+/// 二次停车死循环，NB-49 实证）。构造点（web `review.retrigger` 两臂 +
+/// `board.resume` 完成臂）与消费点（bot 评审窗口 cut 计算）必须引用同一
+/// 常量——文案改动只动这里。
+pub const RECOVERY_RETRIGGER_ESCALATED: &str = "🔁 人工打回升级停车（review.retrigger）";
+pub const RECOVERY_RETRIGGER_REVIEW: &str = "🔁 人工触发重新验收评审（review.retrigger）";
+pub const RECOVERY_RESUME_DONE: &str = "🔄 停车续做（board.resume）完成：";
+pub const RECOVERY_ACTION_MARKERS: &[&str] = &[
+    RECOVERY_RETRIGGER_ESCALATED,
+    RECOVERY_RETRIGGER_REVIEW,
+    RECOVERY_RESUME_DONE,
+];
+
+/// 从评论组提取最新恢复动作时刻（纯函数）：`ctype=System` 且内容含任一
+/// [`RECOVERY_ACTION_MARKERS`] 的最新 `created_at`；无恢复动作 = `None`。
+pub fn latest_recovery_action_at(comments: &[Comment]) -> Option<i64> {
+    comments
+        .iter()
+        .filter(|cm| {
+            cm.ctype == CommentType::System
+                && RECOVERY_ACTION_MARKERS
+                    .iter()
+                    .any(|m| cm.content.contains(m))
+        })
+        .map(|cm| cm.created_at)
+        .max()
 }
 
 /// 时间线条目（表 `activity_log`；details 为 JSON 字符串）。
@@ -601,6 +787,9 @@ pub enum TouchpointKind {
     Spec,
     /// 原型里程碑：首个可运行构建，过机器行为闸后人工方向校验。
     Prototype,
+    /// 标准确认（标准有效性闸批 3）：宿主环境不可达的用户原话标准 /
+    /// AI 超范围扩展的人工裁决（接受缺口 / 砍掉扩展 / 返工）。
+    Criteria,
 }
 
 impl TouchpointKind {
@@ -608,6 +797,7 @@ impl TouchpointKind {
         match self {
             TouchpointKind::Spec => "spec",
             TouchpointKind::Prototype => "prototype",
+            TouchpointKind::Criteria => "criteria",
         }
     }
     /// 数据库字符串 → 枚举（命名避开 `FromStr::from_str` 歧义，clippy 纪律）。
@@ -615,6 +805,7 @@ impl TouchpointKind {
         match s {
             "spec" => Some(TouchpointKind::Spec),
             "prototype" => Some(TouchpointKind::Prototype),
+            "criteria" => Some(TouchpointKind::Criteria),
             _ => None,
         }
     }
@@ -775,6 +966,8 @@ pub mod notification_kind {
     pub const TOUCHPOINT_TIMEOUT: &str = "touchpoint_timeout";
     /// 项目汇报包就绪（收口自动产出；收件人 = admin，正文含报告摘要）。
     pub const REPORT_READY: &str = "report_ready";
+    /// 零停车升级行动链异步通知（主链继续流转不阻塞，供用户知情或异步介入）。
+    pub const REMEDIATION_ALERT: &str = "remediation_alert";
 }
 
 /// 站内通知（表 `notification`；收件人是多态 Actor）。

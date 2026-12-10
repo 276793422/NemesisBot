@@ -870,9 +870,11 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     unlimited_mode: false,
     max_redispatch: 2,
     dispatch_timeout_secs: 3600,
-    plan: { auto_confirm: false, model: null },
+    plan: { auto_confirm: false, model: null, allow_out_of_env_criteria: false },
     review: { max_turns: 1, max_unsure_streak: 2, selfcheck: false, auto_close_project: false },
     budget: { max_subissues_per_parent: 20, max_total_redispatch: 0, wall_clock_budget_secs: 0 },
+    relay: { enabled: false, self_relay_max: 2 },
+    challenge: { enabled: true, max_amendment_rounds: 2, max_chains_per_project: 5 },
     discussion: {
       retention_days: 30,
       max_agent_turns_per_thread: 12,
@@ -891,35 +893,56 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     return w
   }
 
-  it('渲染 10 个自动化开关 + 兜底档位下拉 + 参数默认值', async () => {
+  it('渲染 14 个自动化开关 + 兜底档位下拉 + 参数默认值', async () => {
     const w = await mountPanel({})
     expect(w.text()).toContain('拆解自动发车')
+    expect(w.text()).toContain('使用本地专家')
     expect(w.text()).toContain('自动验收')
     expect(w.text()).toContain('PASS 自动收货')
     expect(w.text()).toContain('父单自动收口')
     expect(w.text()).toContain('验收取证')
+    expect(w.text()).toContain('exec 锚点验收')
     expect(w.text()).toContain('项目自动收口')
     expect(w.text()).toContain('合并冲突 AI 自动解决')
     expect(w.text()).toContain('接力确认（评审无法定案时换人核验）')
     expect(w.text()).toContain('无限模式')
     expect(w.text()).toContain('收口自动导出任务档案')
+    expect(w.text()).toContain('允许超宿主环境验收标准')
     expect(w.text()).toContain('无人匹配兜底派发')
     expect(w.text()).toContain('验收 FAIL 重派上限')
     expect(w.text()).toContain('预算护栏')
     expect(w.text()).toContain('任务墙钟时限')
     // 2026-09-29 兜底档位三档化：dispatch_fallback 从 checkbox 列表移出为
     // 独立 select；2026-09-29 任务档案：新增 dossier.auto_on_complete；
-    // 2026-12-01 接力确认：新增 relay.enabled（第 10 个）。
+    // 2026-12-01 接力确认：新增 relay.enabled；
+    // 2026-12-02 锚点执行总闸进配置页（exec_anchors_enabled）+
+    // 专家自动阶梯（expert_auto，拆解后派发匹配位）；
+    // 2026-12-03 挑战回路（challenge.enabled，无限模式之前）；
+    // 2026-12-09 标准有效性闸：plan.allow_out_of_env_criteria（toggles 末尾）。
     const checked = w.findAll('input[type="checkbox"]')
-    expect(checked.length).toBe(10)
-    // fullFlags：auto_review=true 开，其余关（toggles 顺序：[0]=plan.auto_confirm、[1]=auto_review、[6]=conflict_auto_resolve、[7]=relay.enabled、[8]=unlimited_mode、[9]=dossier.auto_on_complete）。
+    expect(checked.length).toBe(14)
+    // fullFlags：auto_review=true 开，其余关（toggles 顺序：[0]=plan.auto_confirm、
+    // [1]=expert_auto、[2]=auto_review、[3]=auto_accept、[4]=auto_close_parent、
+    // [5]=review.selfcheck、[6]=review.exec_anchors_enabled、[7]=review.auto_close_project、
+    // [8]=conflict_auto_resolve、[9]=relay.enabled、[10]=challenge.enabled、
+    // [11]=unlimited_mode、[12]=dossier.auto_on_complete、
+    // [13]=plan.allow_out_of_env_criteria）。
     expect((checked[0].element as HTMLInputElement).checked).toBe(false)
-    expect((checked[1].element as HTMLInputElement).checked).toBe(true)
-    expect((checked[6].element as HTMLInputElement).checked).toBe(false)
-    expect((checked[7].element as HTMLInputElement).checked).toBe(false)
+    expect((checked[2].element as HTMLInputElement).checked).toBe(true)
     expect((checked[8].element as HTMLInputElement).checked).toBe(false)
+    expect((checked[9].element as HTMLInputElement).checked).toBe(false)
+    expect((checked[11].element as HTMLInputElement).checked).toBe(false)
     // dossier 缺省 = 开（config 未下发该键时前端默认 true，与服务端默认一致）。
-    expect((checked[9].element as HTMLInputElement).checked).toBe(true)
+    expect((checked[12].element as HTMLInputElement).checked).toBe(true)
+    // expert_auto 缺省 = 开（`!== false` 归一，与服务端 BoardFlagConfig::default 同源）。
+    expect((checked[1].element as HTMLInputElement).checked).toBe(true)
+    // exec_anchors_enabled 缺省 = 开（同源 `!== false` 归一）。
+    expect((checked[6].element as HTMLInputElement).checked).toBe(true)
+    // challenge.enabled 缺省 = 开（同源 `!== false` 归一）。
+    expect((checked[10].element as HTMLInputElement).checked).toBe(true)
+    // allow_out_of_env_criteria 缺省 = 关（`!!` 归一，与服务端 BoardPlanConfig
+    // ::default false 同源）。
+    expect((checked[13].element as HTMLInputElement).checked).toBe(false)
   })
 
   it('兜底档位下拉：默认 off、切档保存字符串、off 隐藏钉住输入框', async () => {
@@ -969,7 +992,7 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
 
   it('开关切换 → config.set {key, value} 即时保存 + 成功 toast', async () => {
     const w = await mountPanel({})
-    await w.findAll('input[type="checkbox"]')[2].setValue(true) // auto_accept
+    await w.findAll('input[type="checkbox"]')[3].setValue(true) // auto_accept
     await flushPromises()
     const call = requestMock.mock.calls.find((c) => c[1] === 'config.set')!
     expect(call[2]).toEqual({ key: 'auto_accept', value: true })
@@ -984,13 +1007,13 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     })
     const w = mount(BoardConfigPanel)
     await flushPromises()
-    await w.findAll('input[type="checkbox"]')[1].setValue(false) // auto_review → false 被拒
+    await w.findAll('input[type="checkbox"]')[2].setValue(false) // auto_review → false 被拒
     await flushPromises()
     expect(useToast().toasts.some((t) => t.type === 'error')).toBe(true)
     // 失败后重拉，开关回滚为服务端真实值 true。
     const gets = requestMock.mock.calls.filter((c) => c[1] === 'config.get')
     expect(gets.length).toBe(2)
-    expect((w.findAll('input[type="checkbox"]')[1].element as HTMLInputElement).checked).toBe(true)
+    expect((w.findAll('input[type="checkbox"]')[2].element as HTMLInputElement).checked).toBe(true)
   })
 
   it('无限模式开 → 警示条出现；auto_accept 关附 PASS 仍等人工提示', async () => {
@@ -1044,13 +1067,14 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
 
   it('自治模式开着时关 unlimited → 前端拦截不发 config.set', async () => {
     const w = await mountPanel({ unlimited_mode: true, autonomy: 'autonomous' })
-    // toggles 顺序：[8]=unlimited_mode（[7]=relay.enabled，2026-12-01 接力确认插入）。
-    await w.findAll('input[type="checkbox"]')[8].setValue(false)
+    // toggles 顺序：[11]=unlimited_mode（[9]=relay.enabled、[10]=challenge.enabled
+    // 2026-12-03 插入；[1]=expert_auto 2026-12-02 插入）。
+    await w.findAll('input[type="checkbox"]')[11].setValue(false)
     await flushPromises()
     expect(useToast().toasts.some((t) => t.type === 'warn')).toBe(true)
     expect(requestMock.mock.calls.some((c) => c[1] === 'config.set')).toBe(false)
     // 回读后开关回滚为 true（服务端真实值）。
-    expect((w.findAll('input[type="checkbox"]')[8].element as HTMLInputElement).checked).toBe(true)
+    expect((w.findAll('input[type="checkbox"]')[11].element as HTMLInputElement).checked).toBe(true)
   })
 
   it('数字参数修改 → config.set 提交数值', async () => {
@@ -1091,8 +1115,8 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
   it('接力确认开关：默认关 → 开启发 config.set relay.enabled=true', async () => {
     const w = await mountPanel({})
     expect(w.text()).toContain('接力确认（评审无法定案时换人核验）')
-    // toggles 顺序：[7]=relay.enabled（见「渲染 10 个自动化开关」注释）。
-    const box = w.findAll('input[type="checkbox"]')[7]
+    // toggles 顺序：[9]=relay.enabled（见「渲染 12 个自动化开关」注释）。
+    const box = w.findAll('input[type="checkbox"]')[9]
     expect((box.element as HTMLInputElement).checked).toBe(false)
     await box.setValue(true)
     await flushPromises()
@@ -1113,6 +1137,40 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     // 关闭接力确认 → 旋钮行随 v-if 隐藏（无探测面）。
     const w2 = await mountPanel({ relay: { enabled: false, self_relay_max: 5 } })
     expect(w2.findAll('.param-row').some((r) => r.text().includes('接力自继续轮数上限'))).toBe(false)
+  })
+
+  // 专家自动阶梯（2026-12-02 expert_auto：开关进配置页，缺省开）。
+  it('使用本地专家开关：默认开 → 关闭发 config.set expert_auto=false + 显式 false 回读', async () => {
+    // 缺省（config 未下发键）= 开，与服务端 BoardFlagConfig::default 同源。
+    const w = await mountPanel({})
+    expect(w.text()).toContain('使用本地专家')
+    const box = w.findAll('input[type="checkbox"]')[1]
+    expect((box.element as HTMLInputElement).checked).toBe(true)
+    await box.setValue(false)
+    await flushPromises()
+    const call = requestMock.mock.calls.find((c) => c[2]?.key === 'expert_auto')!
+    expect(call[2]).toEqual({ key: 'expert_auto', value: false })
+    // 服务端已显式下发 false → 回读显示关。
+    const w2 = await mountPanel({ expert_auto: false })
+    const box2 = w2.findAll('input[type="checkbox"]')[1]
+    expect((box2.element as HTMLInputElement).checked).toBe(false)
+  })
+
+  // 标准有效性闸（2026-12-09 plan.allow_out_of_env_criteria：开关进配置页，
+  // 缺省关；toggles 末位下标 13）。
+  it('允许超宿主环境标准开关：默认关 → 开启发 config.set + 显式 true 回读', async () => {
+    const w = await mountPanel({})
+    expect(w.text()).toContain('允许超宿主环境验收标准')
+    const box = w.findAll('input[type="checkbox"]')[13]
+    expect((box.element as HTMLInputElement).checked).toBe(false)
+    await box.setValue(true)
+    await flushPromises()
+    const call = requestMock.mock.calls.find((c) => c[2]?.key === 'plan.allow_out_of_env_criteria')!
+    expect(call[2]).toEqual({ key: 'plan.allow_out_of_env_criteria', value: true })
+    // 服务端已显式下发 true → 回读显示开。
+    const w2 = await mountPanel({ plan: { auto_confirm: false, model: null, allow_out_of_env_criteria: true } })
+    const box2 = w2.findAll('input[type="checkbox"]')[13]
+    expect((box2.element as HTMLInputElement).checked).toBe(true)
   })
 
   it('模型别名清空 → config.set plan.model=null；填值 → 字符串', async () => {

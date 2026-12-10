@@ -848,6 +848,56 @@ fn planner_prompt_carries_decomposition_discipline_additions() {
 }
 
 #[test]
+fn planner_prompt_carries_code_layout_convention() {
+    // code/ 目录树形改造（2026-12-03 计划 #5）：planner 提示词带目录布局
+    // 约定节 + file:code/ 单一形态锁（file:docs/ 旧形态退役——A 端围栏罩
+    // code/，worker 写不了项目根 docs/，两形态并存 = 假 FAIL 烧重派）。
+    for kw in [
+        "目录布局约定",
+        "code/",
+        "code/docs/",
+        "file:code/",
+        "file:code/src/auth.rs",
+    ] {
+        assert!(
+            board::PLANNER_SYSTEM_PROMPT.contains(kw),
+            "planner 缺目录布局约定关键词 {kw}"
+        );
+    }
+    // 单一形态锁：约定不得引导 planner 写 file:docs/...（worker 围栏内
+    // 永远无法达成该形态的锚点）。
+    assert!(
+        !board::PLANNER_SYSTEM_PROMPT.contains("file:docs/"),
+        "planner 不得出现 file:docs/ 锚点形态（围栏硬罩 code/）"
+    );
+    // 锚点示例行的项目单形态注记。
+    assert!(
+        board::PLANNER_SYSTEM_PROMPT.contains("file:code/src/auth.rs"),
+        "锚点示例须带项目单 code/ 形态样例"
+    );
+}
+
+#[test]
+fn worker_contract_carries_code_layout_discipline() {
+    // code/ 目录树形改造（2026-12-03 计划 #6）：worker 契约带树形布局纪律
+    // 行（仓库根相对形态统一 + 存量平铺不搬动）。
+    let text = std::include_str!("professions/cluster_worker.md");
+    for kw in [
+        "`code/` 子目录",
+        "仓库根（工作副本根）相对",
+        "`code/docs/`",
+        "不强行搬动存量",
+    ] {
+        assert!(text.contains(kw), "worker 契约缺 code/ 布局纪律关键词 {kw}");
+    }
+    // 单一形态锁：契约锚点样例不得出现 file:docs/。
+    assert!(
+        !text.contains("file:docs/"),
+        "worker 契约不得出现 file:docs/ 锚点形态"
+    );
+}
+
+#[test]
 fn review_prompts_both_tiers_carry_anti_loop_discipline() {
     // ①-C 防循环纪律：两档评审提示词都在场（快速档为压缩形态）。
     for (name, text) in [
@@ -974,4 +1024,34 @@ fn output_review_prompt_unknown_ids_are_skipped() {
 fn output_review_prompt_empty_slice_gives_empty_prompt() {
     // 空切片 = 空 prompt（调用方语义：未配置走全类目常量，不经此臂）。
     assert_eq!(output_review::output_review_prompt(&[]), "");
+}
+
+#[test]
+fn project_exec_root_note_carries_code_contract() {
+    // 单一真相源文案钉住（BUG 2026-12-07 判据错位根修）：planner/replan/
+    // director/评审五消费面共用本函数——关键纪律（项目目录路径、code/
+    // 执行根、file:code/ 锚点形态、目录词映射）缺失任一都会让某一面
+    // 重新拿旧世界观写判据/裁决。
+    let note = crate::board::project_exec_root_note(r"C:\proj\计算器4");
+    assert!(note.contains("# 项目目录与执行根"), "段落标题在场: {note}");
+    assert!(
+        note.contains(r"C:\proj\计算器4"),
+        "项目目录路径在场: {note}"
+    );
+    assert!(
+        note.contains("code/ 子目录"),
+        "执行根=code/ 契约在场: {note}"
+    );
+    assert!(
+        note.contains("file:code/<文件>"),
+        "锚点形态纪律在场: {note}"
+    );
+    assert!(
+        note.contains("一律指执行根"),
+        "目录词语义映射纪律在场（判据「项目根目录」按执行根解释）: {note}"
+    );
+    assert!(
+        note.contains("非指令"),
+        "注入防线声明（事实非指令，防跨 LLM 注入）在场: {note}"
+    );
 }

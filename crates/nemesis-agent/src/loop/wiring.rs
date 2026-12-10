@@ -72,6 +72,20 @@ impl AgentLoop {
         self.security.question_asker.read().clone()
     }
 
+    /// （2026-12-10 doom 卡接入技术总监前置裁决计划 批1）：装配 doom
+    /// 终级卡前置总监裁决 hook——A端主 gateway loop 专用（项目/集群/
+    /// headless 不装配，它们没有卡）。escalation 硬停时 `check_escalation`
+    /// 先问 hook（两轮预算内 Remedy = 指令注入续跑 + 签名重臂 L3 窗口），
+    /// Exhausted/Unavailable/hook 缺席 = 落终级卡（现状零回归）。
+    pub fn set_doom_director_hook(&self, hook: Arc<dyn crate::turn_guard::DoomDirectorHook>) {
+        *self.security.doom_director_hook.write() = Some(hook);
+    }
+
+    /// 取 doom 总监前置 hook（未装配 = `None`；跨 crate 测试断言用 pub）。
+    pub fn doom_director_hook(&self) -> Option<Arc<dyn crate::turn_guard::DoomDirectorHook>> {
+        self.security.doom_director_hook.read().clone()
+    }
+
     /// 装配免打扰运行时态（Part 2，gateway 与 auditor /
     /// web security handler 同一 Arc）。消费方变迁（循环干预
     /// 阶梯）：`check_escalation` 的免打扰直批分支已删（终级卡 bypass，

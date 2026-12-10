@@ -13,13 +13,14 @@
 //!   done 前的终检（评审耗时数分钟，子树状态可能变化，落盘前以新鲜子树
 //!   重验全部条件，宁阻塞不盲收口）。两处共用同一实现，杜绝口径漂移。
 //!
-//! 五条件（[`evaluate_parent_finish`] 返回未满足项的人读描述，空 = 全部
+//! 四条件（[`evaluate_parent_finish`] 返回未满足项的人读描述，空 = 全部
 //! 满足）：
 //! ① 子树闭包全终态——每单 ∈ {done, cancelled}；
-//! ② 无未收尾失败单——非 done 单必须有 cancelled 终态或 `fail_class: `
-//!    标记行（⛔ 失败评论的结构化分类行，gateway 写回唯一写入点）；注：
-//!    在 ① 在场的收口面里 ② 恒空（非终态已被 ① 计），保留以对齐计划公式
-//!    与谓词矩阵测试；
+//! ② 无未收尾失败单——非 done 单必须有 cancelled 终态或失败分类（批 4
+//!    评论去 IPC 化：`issue_dispatch.fail_class` 列优先，列全空回落
+//!    `fail_class: ` 标记行——⛔ 失败评论的人读镜像，gateway 写回唯一
+//!    写入点）；注：子树全终态时 ② 恒空（非终态已被 ① 计），保留以对齐
+//!    计划公式与谓词矩阵测试；
 //! ③ 无活跃派发——逐单 `get_active_dispatch` = None（queued/running 在途
 //!    即阻塞，防「单已落定、新代派发又起飞」的窗口期收口）；
 //! ④ 未决 unknown 清单为空或已裁决——`unknown: ` 标记行（c ③
@@ -30,8 +31,10 @@
 //!    普通 agent/system 评论不裁决，裁决评论在标记之前不算（评论按 id
 //!    升序 = 插入序比较，created_at 秒级粒度同秒不可靠）；reopen 后落的
 //!    新批次在其后 done 之前仍阻塞（评论时序天然隔离新旧批次）；
-//! ⑤ cancelled 缺口闸——子树含 cancelled = 不满足（范围缺口要人裁决；
-//!    原 review_parent_issue 的 cancelled 检查并入谓词，语义不变）。
+//! ⑤ cancelled 缺口闸——业务实单子树含 cancelled = 不满足（范围缺口要人
+//!    裁决；原 review_parent_issue 的 cancelled 检查并入谓词，语义不变；
+//!    辅助单（修订单/涟漪单/补救单/返工单，[`crate::is_auxiliary_issue`]）
+//!    取消不算缺口——它们是挂在执行单下方的临时工序，取消是正常收场）。
 //!
 //! 谓词在正常路径恒真（全 done 子树、无在途派发、无未裁决 unknown），
 //! 不改变既有收口行为。不满足 → 调用方阻塞 + [`write_finish_gap_comment`]
@@ -79,25 +82,15 @@ fn closure_gaps(store: &BoardStore, subtree: &[Issue]) -> Vec<String> {
         gaps.push(format!("① 子树存在未终态单据：{}", fmt_nums(&non_terminal)));
     }
 
-    // ② 未收尾失败单：非 done 单有 cancelled 终态**或** fail_class 标记行
+    // ② 未收尾失败单：非 done 单有 cancelled 终态**或**失败分类收尾
     //    即收尾（cancelled 视作已收尾，范围缺口归 ⑤ 管）；其余须带
-    //    fail_class 标记。评论读失败按无标记处理 = fail-closed，宁阻塞
-    //    不盲收口。注：收口面里 ① 在场时 ② 恒空（非终态已被 ① 计），
+    //    失败分类。失败分类判定 [`has_fail_class_closure`]（列优先 +
+    //    评论标记行回落）按「无分类」处理 = fail-closed，宁阻塞不盲
+    //    收口。注：收口面里子树全终态时 ② 恒空（非终态已被 ① 计），
     //    保留以对齐计划公式与谓词矩阵测试。
     let unwrapped: Vec<String> = non_terminal
         .iter()
-        .filter(|c| {
-            !store
-                .list_comments(c.id)
-                .map(|cs| {
-                    cs.iter().any(|cm| {
-                        cm.content
-                            .lines()
-                            .any(|l| l.trim().starts_with(FAIL_CLASS_LINE_PREFIX))
-                    })
-                })
-                .unwrap_or(false)
-        })
+        .filter(|c| !has_fail_class_closure(store, c.id))
         .map(|c| format!("{}（{}）", c.number, c.status))
         .collect();
     if !unwrapped.is_empty() {
@@ -108,6 +101,40 @@ fn closure_gaps(store: &BoardStore, subtree: &[Issue]) -> Vec<String> {
     }
 
     gaps
+}
+
+/// 单据是否带失败分类（② 判定，批 4 评论去 IPC 化后的 fail_class 链
+/// 最后一个评论消费点收口）：
+/// - **列优先**：`issue_dispatch` 任一行 `fail_class` 列非空 = 权威在列
+///   （写回漏斗写回终结即落列；空串是写回面的「显式无分类」权威值，
+///   不算带分类）；
+/// - **评论回落**：列全空（升级前旧单据 / 列协议未覆盖的落定路径）→
+///   评论 `fail_class: ` 标记行（gateway 写回唯一写入点的人读镜像）。
+///
+/// 两源读失败均按「无分类」处理 = fail-closed（宁阻塞不盲收口，与 ③④
+/// 同款公理）。
+fn has_fail_class_closure(store: &BoardStore, issue_id: i64) -> bool {
+    let column = store
+        .list_dispatches(issue_id)
+        .map(|ds| {
+            ds.iter().any(|d| {
+                d.fail_class
+                    .as_deref()
+                    .is_some_and(|f| !f.trim().is_empty())
+            })
+        })
+        .unwrap_or(false);
+    column
+        || store
+            .list_comments(issue_id)
+            .map(|cs| {
+                cs.iter().any(|cm| {
+                    cm.content
+                        .lines()
+                        .any(|l| l.trim().starts_with(FAIL_CLASS_LINE_PREFIX))
+                })
+            })
+            .unwrap_or(false)
 }
 
 /// unknown 批次裁决判定（双通道，[`unadjudicated_unknown_batches`] 的
@@ -224,10 +251,12 @@ pub fn evaluate_parent_entry_finish(store: &BoardStore, subtree: &[Issue]) -> Ve
         ));
     }
 
-    // ⑤ cancelled 缺口闸：子树含 cancelled = 范围缺口需人工裁决。
+    // ⑤ cancelled 缺口闸：业务实单子树含 cancelled = 范围缺口需人工裁决。
+    //    辅助单（修订单/涟漪单/补救单/返工单）取消不计——临时工序的正常
+    //    收场不是业务缺口（与 web 父单联动的实单口径同源）。
     let cancelled: Vec<&Issue> = subtree
         .iter()
-        .filter(|c| c.status == IssueStatus::Cancelled)
+        .filter(|c| c.status == IssueStatus::Cancelled && !crate::is_auxiliary_issue(c))
         .collect();
     if !cancelled.is_empty() {
         let listing = cancelled

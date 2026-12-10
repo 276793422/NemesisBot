@@ -345,6 +345,48 @@ fn session_log_dir(workspace: &str) -> PathBuf {
     nemesis_path::resolve_session_logs_dir_in_workspace(Path::new(workspace))
 }
 
+/// 无锚 legacy 大桶启动归档（2026-12-04 根修配套，幂等）。
+///
+/// 无锚 chat.send 已在 websocket_handler 读循环守卫拒绝（`is_unanchored_chat_send`
+/// ——web 聊天面「身份是持久化对话的代价」，协议噪音不再物化进共享大桶）；
+/// 历史遗留的 `agent_main_session_legacy.jsonl`（+ `.meta.json` sidecar）在此
+/// 一次性改名移出会话命名空间（`.bak` 后缀，scan 只枚举 `*.jsonl`、meta 锚
+/// 只认 `*.meta.json` 后缀，两者都不再命中），列表/详情/历史读不再发现它，
+/// 文件本体保留可查。目标已存在时不动（绝不覆盖）。best-effort：失败只
+/// warn 不阻塞网关启动（旧文件残留 = 旧形态，不影响新语义）。
+pub fn archive_unanchored_legacy_bucket(workspace: &str) {
+    let dir = session_log_dir(workspace);
+    for name in [
+        "agent_main_session_legacy.jsonl",
+        "agent_main_session_legacy.meta.json",
+    ] {
+        let src = dir.join(name);
+        if !src.is_file() {
+            continue;
+        }
+        let dst = dir.join(format!("{name}.bak"));
+        if dst.exists() {
+            tracing::warn!(
+                "[session_logs] legacy bucket archive skipped: {} already exists",
+                dst.display()
+            );
+            continue;
+        }
+        match std::fs::rename(&src, &dst) {
+            Ok(()) => tracing::info!(
+                "[session_logs] legacy unanchored bucket archived: {} -> {}",
+                src.display(),
+                dst.display()
+            ),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "[session_logs] legacy bucket archive failed: {}",
+                src.display()
+            ),
+        }
+    }
+}
+
 /// 树内会话 home 固定文件名（真相源 `nemesis-agent::chat_log::home_files`；
 /// nemesis-web 不依赖 agent crate 内部模块，字面量与对齐测试钉住）。
 const CHAT_LOG_FILE: &str = "chat_log.jsonl";

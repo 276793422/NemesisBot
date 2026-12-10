@@ -245,9 +245,30 @@ pub fn ensure_scaffold(
     status: &str,
 ) -> Result<bool, String> {
     let fresh = !root.join("project.json").exists();
-    for sub in ["docs/review", "artifacts", "records"] {
+    for sub in ["docs/review", "artifacts", "records", "code"] {
         std::fs::create_dir_all(root.join(sub))
             .map_err(|e| format!("创建档案子目录 {sub} 失败: {e}"))?;
+    }
+    // code/ 目录树形改造（2026-12-03 计划 #1）：代码进 `code/`，系统档案
+    // 留根。两个 README 都是种子写法（文件不存在才写，worker 用自己的
+    // 项目 README 覆盖 = 使命完成；幂等，存量项目补目录不覆盖已有文件）。
+    // 不动 .gitignore——两个 md 不在排除面，天然进基线（首派发基线含
+    // code/，防拍平的第二份契约）。
+    let code_readme = root.join("code").join("README.md");
+    if !code_readme.exists() {
+        std::fs::write(
+            &code_readme,
+            "# code/\n\n本目录是 worker 交付区：源码/构建脚本/测试放本目录顶层（常规项目结构），设计文档/测试报告放本目录下 docs/（仓库形态 code/docs/）。\n交付锚点按仓库根相对路径写 `file:code/...`；勿把代码拍平到项目根（根目录是系统档案区：project.json/timeline.jsonl/records/artifacts）。\n",
+        )
+        .map_err(|e| format!("创建 code/README.md 失败: {e}"))?;
+    }
+    let root_readme = root.join("README.md");
+    if !root_readme.exists() {
+        std::fs::write(
+            &root_readme,
+            "# 看板项目目录\n\n本目录由看板系统管理：\n\n- `code/` —— worker 交付区（执行根；源码/构建/测试在 code/ 顶层，worker 文档在 code/docs/）\n- `docs/` —— 系统评审投影（plan/review/summary，系统写入，勿手工编辑）\n- `artifacts/`、`records/` —— 系统工件与执行档案\n- `project.json`、`timeline.jsonl`、`.gitignore` —— 系统档案（不入 git 跟踪树）\n\n代码不要放在根目录：一律进 `code/`；worker 的设计文档/测试报告也进 `code/docs/`。\n",
+        )
+        .map_err(|e| format!("创建 README.md 失败: {e}"))?;
     }
     if fresh {
         let manifest = ProjectManifest {
@@ -307,11 +328,16 @@ pub fn ensure_scaffold(
 /// calc_proj 事故放大器）。
 ///
 /// - 目录已有 `.git`（用户自带仓库）= 尊重现状，no-op（false）；
-/// - 目录与 `forbidden` 根（主 workspace / home）**双向嵌套**（目录在根
-///   内部，或目录是根的祖先，BUG-20261203-014）= 跳过 + WARN
-///   （嵌套仓库污染 checkpoint 影子库语义；自动分配目录
-///   `<workspace>/board-projects/` 天然在 workspace 内，属预期回落，
-///   交付捕获诚实缺席）；
+/// - 路径任一组件为 `board-projects` = **豁免**（系统自有子树，与
+///   `nemesis_path::WORKSPACE_IGNORED_DIRS` 组件级语义一致——快照/
+///   fs_watcher/@补全全部不见该树，嵌套仓库不再污染 checkpoint 影子库；
+///   而 git 基线是交付捕获的锚点：本地 `pin_local_baseline` 钉 HEAD、
+///   集群 `ensure_repo` 导出 HEAD 树，缺席 = 交付证据闸必熔断，board-uat3
+///   计算器R2 实录。默认分配目录 `<workspace>/board-projects/` 由此获得
+///   基线）；
+/// - 其余目录与 `forbidden` 根（主 workspace / home）**双向嵌套**（目录
+///   在根内部，或目录是根的祖先，BUG-20261203-014）= 跳过 + WARN（用户
+///   手选的 workspace 内非自有子树目录仍受嵌套守卫保护）；
 /// - 其余 = init + `add_all`（尊重 .gitignore——投影件/垃圾不入基线，
 ///   `.gitignore` 自排除）+ 基线提交。用户选已有目录时现有文件进基线
 ///   = 初始状态锚（goal：用户选已有目录作初始基线保留）。
@@ -323,22 +349,32 @@ pub fn ensure_git_baseline(root: &Path, forbidden: &[PathBuf]) -> Result<bool, S
         return Ok(false);
     }
     let canonical_root = nemesis_path::canonicalize_for_compare(root);
-    for f in forbidden {
-        let cf = nemesis_path::canonicalize_for_compare(f);
-        // 双向包含（BUG-20261203-014）：项目目录在 forbidden 根**内部**
-        // 或是 forbidden 根的**祖先**都跳过——后者 git init 会落在祖先
-        // 目录上、add_all 把整个子树（含 forbidden 根）全量暂存进基线。
-        if canonical_root == cf
-            || canonical_root.starts_with(&cf)
-            || cf.starts_with(&canonical_root)
-        {
-            tracing::warn!(
-                "[BoardArchive] 项目目录 {} 与 {} 嵌套——跳过 git 基线初始化\
-                 （嵌套仓库污染 checkpoint 影子库语义；交付捕获将缺席）",
-                root.display(),
-                f.display()
-            );
-            return Ok(false);
+    // 系统自有子树豁免（board-uat3 计算器R2 事故）：任一组件名为
+    // board-projects（大小写不敏感，与忽略表 eq_ignore_ascii_case 同口径）
+    // = 该树已被 checkpoint 忽略表罩住，嵌套仓库无害。
+    let component_exempt = canonical_root.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(BOARD_PROJECTS_DIR))
+    });
+    if !component_exempt {
+        for f in forbidden {
+            let cf = nemesis_path::canonicalize_for_compare(f);
+            // 双向包含（BUG-20261203-014）：项目目录在 forbidden 根**内部**
+            // 或是 forbidden 根的**祖先**都跳过——后者 git init 会落在祖先
+            // 目录上、add_all 把整个子树（含 forbidden 根）全量暂存进基线。
+            if canonical_root == cf
+                || canonical_root.starts_with(&cf)
+                || cf.starts_with(&canonical_root)
+            {
+                tracing::warn!(
+                    "[BoardArchive] 项目目录 {} 与 {} 嵌套——跳过 git 基线初始化\
+                     （非自有子树的嵌套仓库污染 checkpoint 影子库语义；交付捕获将缺席）",
+                    root.display(),
+                    f.display()
+                );
+                return Ok(false);
+            }
         }
     }
     let repo = git2::Repository::init(root)

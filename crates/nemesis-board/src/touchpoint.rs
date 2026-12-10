@@ -21,6 +21,41 @@ pub fn default_action_for(kind: TouchpointKind) -> &'static str {
         TouchpointKind::Spec => "proceed_with_draft",
         // 原型按当前版继续（方向校验缺席 = 记录沉默，机器不停）。
         TouchpointKind::Prototype => "proceed_current_version",
+        // 标准确认静态兜底 = 接受缺口继续（同关门不锁门；payload 在场时
+        // 一律走 [`criteria_default_action_from_payload`] 载荷派生）。
+        TouchpointKind::Criteria => "proceed_with_gaps",
+    }
+}
+
+/// criteria 触点载荷派生的超时默认动作（标准有效性闸批 3）：
+/// 扩展非空 = `cut_expansions`（AI 超范围扩展沉默即砍，只按用户原话范围
+/// 干）；否则 = `proceed_with_gaps`（用户原话缺口沉默即接受继续——机器
+/// 不代答改需求，也不死等）。损坏载荷 = 静态兜底同值。纯函数，测试直打。
+pub fn criteria_default_action_from_payload(payload_json: &str) -> &'static str {
+    let parsed: serde_json::Value = serde_json::from_str(if payload_json.trim().is_empty() {
+        "{}"
+    } else {
+        payload_json
+    })
+    .unwrap_or(serde_json::Value::Null);
+    let has_expansions = parsed
+        .get("expansions")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    if has_expansions {
+        "cut_expansions"
+    } else {
+        "proceed_with_gaps"
+    }
+}
+
+/// 按载荷派生的默认动作统一入口（kind × payload → 动作词；单一真相源）：
+/// criteria 走载荷派生，其余 kind 载荷无关走 [`default_action_for`]。
+/// 超时收口 / workbench 投影共用本函数，杜绝两处口径漂移。
+pub fn default_action_for_payload(kind: TouchpointKind, payload_json: &str) -> &'static str {
+    match kind {
+        TouchpointKind::Criteria => criteria_default_action_from_payload(payload_json),
+        other => default_action_for(other),
     }
 }
 

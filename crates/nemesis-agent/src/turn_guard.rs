@@ -47,6 +47,81 @@ pub const LADDER_LEVEL_BOUNDS: [u32; 3] = [6, 12, 18];
 /// （跨 crate 识别依赖）。
 pub const ESCALATION_MARKER: &str = "检测到循环无法打破：";
 
+/// （2026-12-10 doom 卡接入技术总监前置裁决计划 批1）：终级卡前置总监
+/// 裁决的两轮预算上限——与 board_review/director.rs 的 `DIRECTOR_MAX_ROUNDS`
+/// 同教义（两轮无法处理才升级人工，用户 2026-12-10 拍板方案1）。消费在
+/// loop 侧 `check_escalation` 前置臂（`doom_director_hook`）。
+pub const DOOM_DIRECTOR_MAX_ROUNDS: u32 = 2;
+
+/// （2026-12-10 批1）：总监 Remedy 后签名重臂的目标值——L3 区起点
+/// （[`LADDER_LEVEL_BOUNDS`][2]）。不清零：给模型 6 次尝试窗口到硬停 24，
+/// 窗口烧完再次触发 escalation（第 2 轮 hook / 终级卡）。最坏总账
+/// 24 + 6 + 6 = 36 次失败到人，有界。
+pub const DOOM_REARM_TARGET: u32 = LADDER_LEVEL_BOUNDS[2];
+
+/// （2026-12-10 批1）：总监指令注入的消息前缀——与 [`ESCALATION_MARKER`]
+/// 同款稳定前缀纪律（测试/审计识别依赖）。bot 侧总监渲染的三要素指令
+/// （evidence+directives+acceptance）以此前缀注入 system 消息。
+pub const DOOM_DIRECTIVE_PREFIX: &str = "[director directive] ";
+
+/// （2026-12-10 批1）：末次失败错误摘录上限（字符数）——error_tail 供
+/// 总监读现场，够定位即可，防超长堆栈/二进制噪声灌入 LLM 档案。
+pub const DOOM_ERROR_TAIL_CAP: usize = 480;
+
+/// （2026-12-10 批1）doom 终级卡前置总监裁决的返回。
+#[derive(Debug, Clone)]
+pub enum DoomDirectorVerdict {
+    /// 总监给出三要素指令——注入续跑 + 签名重臂 [`DOOM_REARM_TARGET`]。
+    Remedy { directive: String },
+    /// 总监穷尽（不可行 / 第 2 轮指纹与第 1 轮相同 / 解析烧完两轮预算）
+    /// ——落终级卡。
+    Exhausted,
+    /// 总监不可用（caller 解析失败 / issue 锚解析失败 / 权威不在场）
+    /// ——落终级卡（fail-closed，与「无锚直达卡」同形）。
+    Unavailable,
+}
+
+/// （2026-12-10 批1）doom 终级卡前置 hook 契约：bot 侧（nemesisbot）在
+/// A端主 gateway loop 装配闭包（session_key → board 任务锚 → 总监两轮
+/// 裁决，进程内直调零新 RPC）；未装配 = `None` = 现状直达卡，零回归。
+/// 闭包侧负责 director LLM 调用与记账（🎩 评论 / record_auto_decide
+/// 审计行），agent 侧只消费 verdict——计数与记录分两层（计划 3.2）。
+#[async_trait::async_trait]
+pub trait DoomDirectorHook: Send + Sync {
+    /// `sig` = `\x00` 分隔的 `(tool, 错误首行)` 签名（与 `fail_freq` 键
+    /// 同源）；`count` = 硬停时累计次数（恒 ≥ [`ALTERNATING_LOOP_HARD_STOP`]）；
+    /// `error_tail` = 末次失败错误摘录（≤ [`DOOM_ERROR_TAIL_CAP`] 字符）；
+    /// `round` = 本 turn 内已派发指令的轮数（0-based——桥接侧指纹去重的
+    /// 依据：round 0 记指纹、round 1 比对，同指纹 = [`DoomDirectorVerdict::Exhausted`]）；
+    /// `context` = 请求上下文（session_key 是 board 任务锚解析入口）。
+    async fn adjudicate(
+        &self,
+        sig: &str,
+        count: u32,
+        error_tail: Option<&str>,
+        round: u32,
+        context: &crate::context::RequestContext,
+    ) -> DoomDirectorVerdict;
+}
+
+/// （2026-12-10 批1）doom 终级卡的 loop 侧 per-turn 状态：两轮总监预算、
+/// 回合闸、待注入指令槽。每 turn 随 `TurnState` 新建（turn 完即重置，
+/// 下个 turn 预算自然刷新）。计数与记录分两层：这里只计数；board 侧
+/// `doom:` 前缀键只落记录（评论/审计，clear_issue_ledgers 覆盖），见
+/// 计划 3.2。
+#[derive(Default)]
+pub struct DoomEscalationState {
+    /// 总监已派发指令的轮数（只计 Remedy 臂；上限 [`DOOM_DIRECTOR_MAX_ROUNDS`]，
+    /// Exhausted/Unavailable 不消耗预算——它们直接落卡）。
+    pub rounds: u32,
+    /// 回合闸：终级卡已亮过（含无人应答的 fail-closed 尝试与批准续跑）
+    /// ——后续 doom 直达卡不再问总监，防「总监→卡→人批→总监」乒乓。
+    pub card_shown: bool,
+    /// 待注入总监指令（一次性：下一轮消息构建注入，模型产生工具调用
+    /// 的有进展点清除；与 ⑦ 退化 nudge 同款瞬时模式）。
+    pub directive_pending: Option<String>,
+}
+
 /// ④ Per-turn threshold for the storm guard: the same `(tool, error)` failing
 /// this many times **consecutively** (no intervening success or different
 /// error) is a death-spiral — nudge. Lower priority than ⑥ (consecutive is a
@@ -149,6 +224,11 @@ pub struct TurnGuard {
     /// 经 `finalize_turn` 落 usage 账本 `guard_event_stats` 表，
     /// `models.health` 按「原地打转」口径消费（tier 校准建议）。
     guard_events: u32,
+    /// （2026-12-10 doom 卡接入技术总监前置裁决计划 批1）：末次失败的
+    /// 错误**尾部**摘录（供 doom 总监前置 hook 读现场，[`Self::last_error_tail`]）。
+    /// 只在 `record_tool_outcome` 失败臂更新，cap [`DOOM_ERROR_TAIL_CAP`]
+    /// 字符；成功不清——escalation 触发点必然紧跟一次失败。
+    last_error_tail: Option<String>,
 }
 
 impl TurnGuard {
@@ -179,6 +259,15 @@ impl TurnGuard {
             Some(e) => e,
         };
         let sig = error_signature(tool, error);
+
+        // （2026-12-10 批1，同日复审修正）：记录末次失败**尾部**摘录——
+        // doom 总监前置 hook 的现场输入。诊断负载在错误文本尾部（exec 失败
+        // 形态 `{stdout}\nSTDERR:\n{stderr}\nExit code: N`，stderr 在后段；
+        // cargo 构建连败时头 480 字符只会截到 Compiling/Downloaded 进度
+        // 噪声）——截尾保诊断，截头喂给总监的只有噪声。
+        let total = error.chars().count();
+        let skip = total.saturating_sub(DOOM_ERROR_TAIL_CAP);
+        self.last_error_tail = Some(error.chars().skip(skip).collect());
 
         // ⑥ Alternating — cumulative across the whole turn. Nudge text is
         // level-keyed (循环干预阶梯)：count is the ladder, no separate
@@ -307,6 +396,22 @@ impl TurnGuard {
     /// 豁免该循环）。故意不清其它签名：其它循环的累计证据仍然有效。
     pub fn clear_signature(&mut self, sig: &str) {
         self.fail_freq.remove(sig);
+    }
+
+    /// （2026-12-10 批1）：总监 Remedy 后把签名计数**重臂**到指定值——
+    /// 与 [`Self::clear_signature`] 的全部区别就在不清零：生产消费恒用
+    /// [`DOOM_REARM_TARGET`]（L3 区起点 18），给模型 6 次尝试窗口到硬停
+    /// 24；窗口内烧完再次触发 escalation（第 2 轮 hook / 终级卡）。
+    /// 只动目标签名，其它签名的累计证据原样保留（与 clear 对称）。
+    pub fn rearm_signature(&mut self, sig: &str, count: u32) {
+        self.fail_freq.insert(sig.to_string(), count);
+    }
+
+    /// （2026-12-10 批1）：末次失败错误摘录（`record_tool_outcome` 失败
+    /// 臂更新，cap [`DOOM_ERROR_TAIL_CAP`] 字符；成功不清——escalation
+    /// 触发点必然紧跟一次失败）。
+    pub fn last_error_tail(&self) -> Option<&str> {
+        self.last_error_tail.as_deref()
     }
 
     /// ⑤ Record a successful write-like tool call; returns a nudge if this

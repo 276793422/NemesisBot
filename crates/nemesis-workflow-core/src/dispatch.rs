@@ -25,6 +25,51 @@ use crate::selector::{
 };
 use std::sync::Arc;
 
+/// live config → `board.attendance` 段（web touchpoints 同款读取口径；
+/// 测试/CLI 无单例 → 回落全默认——onboard 前零配置形态即用，与
+/// 「无人值守默认态」语义一致）。
+fn live_attendance_config() -> nemesis_config::BoardAttendanceConfig {
+    nemesis_config::load_live()
+        .and_then(|c| c.board)
+        .map(|b| b.attendance)
+        .unwrap_or_default()
+}
+
+/// 无人值守自动放行旗标解析（BUG：无人值守看板 worker 会话不自动挂审批
+/// 放行）：三态解析（单据 > 项目 > 全局 mode；优先级纯内核
+/// `BoardAttendanceConfig::resolve_unattended_pure` 单一真相源，web
+/// touchpoints 同源消费）∩ 配置闸 `attendance.unattended_auto_approve`
+/// （默认开）。项目行查表失败 = lenient 回落全局 mode——放行判定查表
+/// 失败不为派发停车，按 attended 处理（宁可多弹审批卡，不可静默放行）。
+fn resolve_board_unattended(
+    store: &Arc<nemesis_board::store::BoardStore>,
+    issue: &nemesis_board::Issue,
+) -> bool {
+    resolve_board_unattended_with(&live_attendance_config(), store, issue)
+}
+
+/// 可注入内核（测试缝；live 包装只读 config 委托到这里）。
+fn resolve_board_unattended_with(
+    attendance: &nemesis_config::BoardAttendanceConfig,
+    store: &Arc<nemesis_board::store::BoardStore>,
+    issue: &nemesis_board::Issue,
+) -> bool {
+    if !attendance.unattended_auto_approve {
+        return false;
+    }
+    let project_flag = match issue.project_id {
+        Some(pid) => store
+            .get_project(pid)
+            .ok()
+            .map(|p| p.unattended)
+            .unwrap_or(None),
+        None => None,
+    };
+    attendance
+        .resolve_unattended_pure(issue.unattended, project_flag)
+        .unwrap_or(false)
+}
+
 /// 本地档接收者词表（看板执行团队双档 B2）：`self` = 通用子代理（LLM
 /// 自选角色 spawn 面执行）；`expert:<slug>` = 专家子代理（persona 商店
 /// 在册专家，slug 定向）。`None` = 非本地接收者形态（集群节点名/id）——
@@ -66,12 +111,16 @@ pub fn parse_local_receiver(word: &str) -> Option<LocalReceiver> {
 /// 不渲染，prompt 字节与历史一致）。重派任务卡告知轮次 + 循环升级契约：
 /// worker 不知道自己是第几回挨打，就无法判断「同一问题反复重派无解」，
 /// 只会静默再写一轮（无限重写循环的 worker 侧根因）。
+/// `challenge_nudge`（挑战回路计划批 2）：挑战诱导段原文（评审面在同签名
+/// FAIL 连续 ≥2 拍落板的系统评论，组装侧轮次绑定后传入）。`None` = 不渲染
+///（首派 / 无诱导段，prompt 字节与历史一致）。
 pub fn build_dispatch_prompt(
     issue: &nemesis_board::Issue,
     assets_section: Option<&str>,
     review_feedback: Option<&str>,
     experience_section: Option<&str>,
     attempt: Option<u32>,
+    challenge_nudge: Option<&str>,
 ) -> String {
     let mut p = format!(
         "{} {}\n\n## 标题\n{}\n",
@@ -94,6 +143,17 @@ pub fn build_dispatch_prompt(
             _ => "（未提供——完成判据以背景描述为准，无法客观判定时在自检结果中说明）",
         }
     ));
+    // R2 锚点契约块（NB-6 根修，2026-12-02）：AC 含 [CHECK] 锚点时注入
+    // 判定对象契约——worker 第 1 轮即知「评论类查评论、文件类查文件、
+    // 命令类实跑命令」。nemesis-board anchor::anchor_contract_block 单点
+    // 实现（本地档与集群档 prompt 同源：手动派发/FAIL 重派/autopilot 全走
+    // dispatch_issue_core 单一漏斗）；AC 无锚点 = None 不注入（prompt 字节
+    // 与历史一致，不破 prompt cache）。
+    if let Some(block) =
+        nemesis_board::anchor::anchor_contract_block(issue.acceptance_criteria.as_deref())
+    {
+        p.push_str(&block);
+    }
     // Swarm （检视 2）：重派上下文延续——上轮验收差距原文随包走。
     if let Some(feedback) = review_feedback
         && !feedback.trim().is_empty()
@@ -121,6 +181,39 @@ pub fn build_dispatch_prompt(
     if let Some(section) = experience_section {
         p.push_str(section);
     }
+    // 挑战诱导段（挑战回路计划批 2）：评审面落板的诱导段原文随包走——
+    // worker 看到挑战书 schema + 分叉指令（同签名 FAIL 连续 ≥2 的下一拍
+    // 有「诚实升级」的合法出口，而不是第 3 拍直接熔断）。
+    if let Some(nudge) = challenge_nudge {
+        p.push_str(&format!("\n## 系统提示（挑战诱导）\n{}\n", nudge.trim()));
+    }
+    // 返工评估段契约（技术总监机制计划批 1）：重派轮（attempt ≥ 2）必答
+    // ——worker 先评估按当前任务定义能否完成（feasible / dev_blocked /
+    // design_flawed 三选一），设计问题第一拍路由协商不撞墙。首派不渲染
+    //（prompt 字节与历史一致）。
+    if let Some(n) = attempt
+        && n >= 2
+    {
+        p.push_str(&nemesis_board::rework::render_rework_assessment_contract(n));
+    }
+    // 测试结论契约（技术总监机制计划批 1）：test-whitebox / test-blackbox
+    // 职能单据交付必带 `<TEST_VERDICT>` 整体结论行——报告是证据载体，
+    // 被测对象是否达标由结论行表达；FAIL 另附未通过 AC 清单。评审单
+    //（[REVIEW] 声明，BUG 2026-12-08）豁免：结论对象是被评审文档，评审
+    // 结论写报告正文即可——机器数据面不消费本契约，注入了反而诱导 worker
+    // 把对文档的 FAIL 判定落进会被 bot 机械降级的通道。非测试职能不渲染
+    //（prompt 字节与历史一致）。
+    if issue
+        .required_profession
+        .as_deref()
+        .is_some_and(|p| p.starts_with("test-"))
+        && !nemesis_board::rework::is_review_ticket(
+            issue.required_profession.as_deref(),
+            issue.acceptance_criteria.as_deref(),
+        )
+    {
+        p.push_str(&nemesis_board::rework::render_test_verdict_contract());
+    }
     p.push_str(
         "\n## 交付物要求\n\
          - 列出所有改动/新建文件的完整路径\n\
@@ -131,6 +224,64 @@ pub fn build_dispatch_prompt(
          最终回复会原样写回看板任务，是唯一回传渠道。\n"
     ));
     p
+}
+
+/// 挑战诱导段组装（挑战回路计划批 2；批 4 评论去 IPC 化）：读
+/// `challenge_nudge` 载荷行（每单至多一行，写 = 覆盖为最新；落板的诱导
+/// 评论只是人读镜像，不再被机器消费）。轮次绑定 = 行
+/// `created_at` 不早于最新派发（`dispatched_at`）——诱导段只对紧随其后
+/// 那一次重派生效（prompt 组装发生在派发开账**之前**，list_dispatches
+/// 拿到的最后一行就是刚失败的那轮，评审时点写的诱导行 created_at 必不
+/// 早于它，时序自然成立）；首派无派发史 = `None` 不过滤（历史无载荷行
+/// 时自然 `None`）。空载荷行不渲染标题（`content.trim()` 为空诚实
+/// `None`）。查库失败诚实降级 `None`（诱导是增值段，任何异常都不阻断
+/// 派发主线）。
+fn challenge_nudge_section(
+    store: &nemesis_board::store::BoardStore,
+    issue_id: i64,
+    dispatched_cut: Option<i64>,
+) -> Option<String> {
+    let nudge = store.challenge_nudge_of(issue_id).ok()??;
+    let content = nudge.content.trim();
+    if content.is_empty() {
+        return None;
+    }
+    dispatched_cut
+        .is_none_or(|cut| nudge.created_at >= cut)
+        .then(|| content.to_string())
+}
+
+/// 挑战入口关闭期的廉价确认段组装（挑战回路计划批 5 同源单链上限）：
+/// 读 board.db 入口关闭记录（`store.challenge_gate_of`——批 4 评论去 IPC
+/// 化：此前解析 `CHALLENGE_GATE_MARKER` 系统评论首行投影，评论首行成了
+/// 机器契约）→ 源单现算 intent 指纹比对。匹配（单据未修订）= 入口仍
+/// 关闭，渲染确认前置段（告知既往链史、引导 worker 输出确认块而非
+/// 重复已知不可行路径；bot 侧受理闸对确认块只记账不重开链）；不匹配
+/// （单据被修订过）= 入口自动重开（bot 侧受理闸清账），此处不注入。
+/// 与挑战诱导段的语义差异：诱导段轮次绑定（一次诱导一次响应），gate
+/// 是入口状态面——持续生效直到 intent 变化，故**不做轮次绑定**（gate
+/// 落账于链收口时点，早于其后每次重派的 dispatched_at，按轮次过滤会恒
+/// 滤空）。查库失败诚实降级 None（确认段是增值面，任何异常都不阻断
+/// 派发主线）。
+fn cheap_confirm_section(
+    store: &nemesis_board::store::BoardStore,
+    issue: &nemesis_board::Issue,
+) -> Option<String> {
+    let gate = store.challenge_gate_of(issue.id).ok()??;
+    let current_intent = nemesis_board::intent_fingerprint_in_store(store, issue, None);
+    if current_intent != gate.intent_hash {
+        return None;
+    }
+    let chains = gate.chains;
+    Some(format!(
+        "## 系统提示（挑战入口关闭·廉价确认）\n\
+         此单曾有已终结挑战链 {chains} 条，矛盾未解且需求未变（挑战入口关闭中），\
+         既往诊断包见本单「🛑 挑战修订预算耗尽」停车评论。\
+         若本次执行障碍与既往一致，直接在交付评论输出 <CHALLENGE> 确认块（格式同挑战书 schema，\
+         可引用既往证据）即可——勿重复已知不可行路径；\
+         若障碍有实质新变化，仍按完整挑战书（带可复现证据）申报；\
+         若任务其实可以完成，正常执行交付。"
+    ))
 }
 
 /// dispatch prompt 的「## 任务资产」段渲染（Swarm 层 1）。签发
@@ -504,6 +655,25 @@ pub fn dispatch_issue_core(
         return Err(reason);
     }
 
+    // 执行型单据项目归属闸（NB-52 错根链修复②，fail-closed）：集群档 +
+    // AC 含 exec: 锚点 + 单据无项目归属 = 拒绝派发。exec 锚点评审重放
+    // 执行根 = 单据项目目录（无项目回落权威端主 workspace 根）——集群
+    // worker 在项目目录交付的产物，权威端在主 workspace 根重放必然错根
+    // 失败（NB-52 实证链：could not find Cargo.toml 假 FAIL → 烧熔断 →
+    // 停车转人工）。本地档不经此闸（本地 worker 执行根与权威端同机
+    // workspace，无项目时锚点重放根与 worker 根天然一致）。手动派发 /
+    // FAIL 重派 / autopilot / planner 补派 / sweep / flow 全调用方过本
+    // 单点生效；预检拒同款零副作用（begin/claim 未发生）。
+    if issue.project_id.is_none()
+        && let Some(ac) = issue.acceptance_criteria.as_deref()
+        && nemesis_board::anchor::has_exec_anchor(ac)
+    {
+        return Err(format!(
+            "执行型单据缺项目归属：验收标准含 exec: 锚点但单据未挂项目（issue id={}）。exec 锚点评审重放在单据项目目录执行，未挂项目会回落主 workspace 根、与 worker 交付目录错位（假 FAIL）。补挂后重派：Dashboard 单据编辑器 / WSAPI issue.update（project_id 字段）",
+            issue.id
+        ));
+    }
+
     // .5：经验注入段在 prompt 组装前检索（命中计数待发车成功后落）。
     let (experience_section, experience_ids) = render_issue_experience_section(store, &issue);
 
@@ -511,8 +681,19 @@ pub fn dispatch_issue_core(
     // 首派 0 行 → None（不渲染重派段）；重派 → Some(N) 渲染轮次 + 循环
     // 升级契约。行数口径含失败派发——worker 需要的是「这是第几回」的完整
     // 感知，UNAVAILABLE 等未跑完的尝试同样计入挨打次数。
-    let attempt_count = store.list_dispatches(issue.id)?.len() as u32;
+    let dispatch_rows = store.list_dispatches(issue.id)?;
+    let attempt_count = dispatch_rows.len() as u32;
     let attempt = (attempt_count > 0).then_some(attempt_count + 1);
+    // 挑战确认/诱导段（挑战回路计划批 2/5）：入口关闭期廉价确认段优先
+    //（gate 生效时替代诱导段——确认段直接引导确认块，不重复诱导）；入口
+    // 未关 / intent 已变 = 回落常规诱导段。
+    let challenge_nudge = cheap_confirm_section(store, &issue).or_else(|| {
+        challenge_nudge_section(
+            store,
+            issue.id,
+            dispatch_rows.last().map(|d| d.dispatched_at),
+        )
+    });
 
     let prompt = build_dispatch_prompt(
         &issue,
@@ -520,6 +701,7 @@ pub fn dispatch_issue_core(
         review_feedback,
         experience_section.as_deref(),
         attempt,
+        challenge_nudge.as_deref(),
     );
 
     // 1. 受理第一段：铸造 task_id（集群 backend = submit_peer_chat 任务
@@ -540,6 +722,7 @@ pub fn dispatch_issue_core(
         prev_status: issue.status,
         prev_assignee: issue.assignee,
         prev_assignee_id: issue.assignee_id.clone(),
+        board_unattended: resolve_board_unattended(store, &issue),
     };
     let task_id = backend.begin(&req)?;
 
@@ -753,14 +936,26 @@ pub fn dispatch_issue_local(
     // .5：经验注入段在 prompt 组装前检索（镜像 core）。
     let (experience_section, experience_ids) = render_issue_experience_section(store, &issue);
     // 重派轮次 = 历史派发行数 + 1（镜像 core）。
-    let attempt_count = store.list_dispatches(issue.id)?.len() as u32;
+    let dispatch_rows = store.list_dispatches(issue.id)?;
+    let attempt_count = dispatch_rows.len() as u32;
     let attempt = (attempt_count > 0).then_some(attempt_count + 1);
+    // 挑战确认/诱导段（挑战回路计划批 2/5，镜像 core）：入口关闭期廉价
+    // 确认段优先（gate 生效时替代诱导段）；入口未关 / intent 已变 = 回落
+    // 常规诱导段（轮次绑定最新派发行）。
+    let challenge_nudge = cheap_confirm_section(store, &issue).or_else(|| {
+        challenge_nudge_section(
+            store,
+            issue.id,
+            dispatch_rows.last().map(|d| d.dispatched_at),
+        )
+    });
     let prompt = build_dispatch_prompt(
         &issue,
         render_dispatch_assets_section(store, issue.id)?.as_deref(),
         review_feedback,
         experience_section.as_deref(),
         attempt,
+        challenge_nudge.as_deref(),
     );
 
     // 本地 task id：`local-` 前缀 + uuid（写回路由按 issue_dispatch 表的
@@ -779,6 +974,7 @@ pub fn dispatch_issue_local(
         prev_status: issue.status,
         prev_assignee: issue.assignee,
         prev_assignee_id: issue.assignee_id.clone(),
+        board_unattended: resolve_board_unattended(store, &issue),
     };
     let task_id = backend.begin(&req)?;
 
@@ -1181,6 +1377,7 @@ pub fn dispatch_subissue_auto_core(
     store: &Arc<nemesis_board::store::BoardStore>,
     candidates: &[nemesis_board::PeerCandidate],
     backend_of: &dyn Fn(&str) -> Option<Arc<dyn ExecutionBackend>>,
+    experts: &[crate::expert_match::LocalExpertCandidate],
     issue_id: i64,
     actor: &Actor,
     notify_park: bool,
@@ -1263,14 +1460,45 @@ pub fn dispatch_subissue_auto_core(
         }
     }
 
-    // 目标解析：本地档 = 显式指派（本地词，预检已保证形态）> "self"
-    // （通用子代理；自动池 = ["self"] 常量——匹配器/兜底阶梯是集群档
-    // 专属，专家不进自动池，定向靠显式 expert:<slug> 指派）；集群档 =
-    // 显式 worker 指派 > 匹配器 > 兜底开关（阶梯原样）。
+    // 目标解析：本地档 = 显式指派（本地词，预检已保证形态）> 专家自动
+    // 阶梯（专家自动阶梯计划；config 键 board.expert_auto 缺省 true——
+    // 名册投影跑 L1 双匹配 → L2 profession → L3 tags 词面，全灭落
+    // "self"；键关 / 名册空【含专家模式关——投影面已归零】= 直跳 self
+    // 旧行为。命中/全灭均落 🎯/📐 系统评论留痕，失败不反噬派发——与
+    // 兜底 ⚠ 评论同纪律）；集群档 = 显式 worker 指派 > 匹配器 > 兜底
+    // 开关（阶梯原样，集群档 matcher 语义不动——计划：阶梯对集群档不
+    // 直接生效）。
     let target = if effective_tier == ExecutionTier::Local {
         match (&issue.assignee, &issue.assignee_id) {
             (Some(AssignmentType::Worker), Some(wid)) => wid.clone(),
-            _ => "self".to_string(),
+            _ => {
+                let expert_auto = board_cfg.is_none_or(|c| c.expert_auto);
+                if !expert_auto || experts.is_empty() {
+                    "self".to_string()
+                } else {
+                    let outcome = crate::expert_match::match_expert_ladder(
+                        issue.required_profession.as_deref(),
+                        &issue.required_tags,
+                        experts,
+                    );
+                    if let Err(ce) = store.add_comment(nemesis_board::NewComment {
+                        issue_id: issue.id,
+                        author: nemesis_board::Actor::system("board"),
+                        content: outcome.render_comment(
+                            issue.required_profession.as_deref(),
+                            &issue.required_tags,
+                        ),
+                        parent_id: None,
+                        ctype: nemesis_board::CommentType::System,
+                    }) {
+                        tracing::warn!(
+                            "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
+                            issue.id
+                        );
+                    }
+                    outcome.target.unwrap_or_else(|| "self".to_string())
+                }
+            }
         }
     } else {
         match (&issue.assignee, &issue.assignee_id) {
@@ -1478,6 +1706,7 @@ pub fn sweep_parked_dispatches_core(
     store: &Arc<nemesis_board::store::BoardStore>,
     candidates: &[nemesis_board::PeerCandidate],
     backend_of: &dyn Fn(&str) -> Option<Arc<dyn ExecutionBackend>>,
+    experts: &[crate::expert_match::LocalExpertCandidate],
     llm_frozen: bool,
     actor: &Actor,
     notify_park: bool,
@@ -1511,6 +1740,7 @@ pub fn sweep_parked_dispatches_core(
             store,
             candidates,
             backend_of,
+            experts,
             *id,
             actor,
             notify_park,
@@ -1754,6 +1984,7 @@ pub fn sweep_parked_dispatches_core(
                         store,
                         candidates,
                         backend_of,
+                        experts,
                         id,
                         actor,
                         notify_park,
@@ -1856,6 +2087,18 @@ mod tier_tests;
 
 #[cfg(test)]
 mod claim_abort_tests;
+
+#[cfg(test)]
+mod expert_auto_tests;
+
+#[cfg(test)]
+mod prompt_nudge_tests;
+
+#[cfg(test)]
+mod unattended_tests;
+
+#[cfg(test)]
+mod test_verdict_contract_tests;
 
 #[cfg(test)]
 mod flow_tests;

@@ -287,6 +287,12 @@ useBoardChanged(() => load(true))
                 title="执行档案停滞（哨兵）：交付已收但变更集未合入——先观察，持续停滞再人工介入"
                 data-test="attention-badge"
               >⚠ 停滞</span>
+              <span
+                v-if="issue.waiting_gap"
+                class="badge badge-waiting"
+                title="等人缺口：子任务存在终局缺口（已取消的单），父单收口挂起等缺口处置（reopen 补交付或如实终局）——非普通审核中"
+                data-test="waiting-gap-badge"
+              >⛔ 等人</span>
             </div>
             <div class="kanban-card-meta">
               <!-- C2（goal P1）：环节徽标——后端 issue.list 附 stage（单一真相源 issue_stage） -->

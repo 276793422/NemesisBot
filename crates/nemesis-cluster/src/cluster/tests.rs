@@ -7669,6 +7669,7 @@ async fn test_set_cluster_task_queue_routes_callback_to_work_queue() {
         async_usage_stash: None,
         mandate: None,
         dispatch_generation: None,
+        board_unattended: None,
         created_at: chrono::Local::now().to_rfc3339(),
     });
     tl.save_async_state(
@@ -7743,6 +7744,7 @@ async fn test_callback_routing_with_full_work_queue_logs_error() {
         async_usage_stash: None,
         mandate: None,
         dispatch_generation: None,
+        board_unattended: None,
         created_at: chrono::Local::now().to_rfc3339(),
     });
     tl.save_async_state(

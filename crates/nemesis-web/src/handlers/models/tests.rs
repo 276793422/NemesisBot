@@ -1359,6 +1359,92 @@ async fn add_without_protocol_stays_empty_and_invalid_rejected() {
     );
 }
 
+// BUG-20261210-017：add 面 proxy/api_base 写入闸（与 update_field 两臂同源）---
+
+#[tokio::test]
+async fn add_rejects_unsupported_proxy_scheme_loud() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), SEED);
+    let h = ModelsHandler::new();
+
+    // socks://（BUG-20261114-064 除名 scheme）写入期 loud 拒绝，不落盘。
+    let err = h
+        .add(
+            &home_str(&dir),
+            &serde_json::json!({
+                "name": "px1", "model": "zhipu/glm-4.7", "key": "k",
+                "base_url": "http://127.0.0.1:1", "proxy": "socks://legacy:1080"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("proxy must start with"), "got: {err}");
+    assert!(
+        read_config_raw(dir.path())["model_list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["model_name"] != "px1"),
+        "拒绝不落盘"
+    );
+}
+
+#[tokio::test]
+async fn add_rejects_non_http_api_base_loud() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), SEED);
+    let h = ModelsHandler::new();
+
+    // 非 http(s):// 端点写入期 loud 拒绝（不拖到首轮 LLM 调用晚失败）。
+    let err = h
+        .add(
+            &home_str(&dir),
+            &serde_json::json!({
+                "name": "px2", "model": "zhipu/glm-4.7", "key": "k",
+                "base_url": "localhost:8080/v1"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("api_base must start with"), "got: {err}");
+    assert!(
+        read_config_raw(dir.path())["model_list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["model_name"] != "px2"),
+        "拒绝不落盘"
+    );
+}
+
+#[tokio::test]
+async fn add_accepts_valid_proxy_and_base_and_trims() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), SEED);
+    let h = ModelsHandler::new();
+
+    h.add(
+        &home_str(&dir),
+        &serde_json::json!({
+            "name": "px3", "model": "zhipu/glm-4.7", "key": "k",
+            "base_url": "  http://127.0.0.1:1/v1  ",
+            "proxy": "  socks5://127.0.0.1:1080  "
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let e = read_config_raw(dir.path())["model_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model_name"] == "px3")
+        .unwrap()
+        .clone();
+    assert_eq!(e["api_base"], "http://127.0.0.1:1/v1");
+    assert_eq!(e["proxy"], "socks5://127.0.0.1:1080");
+}
+
 // per-model 流式开关（stream 键）：add / update_field 契约 ---
 
 #[tokio::test]
@@ -1866,6 +1952,255 @@ async fn add_persists_vision_and_rejects_invalid() {
             .iter()
             .all(|m| m["model_name"] != "badv")
     );
+}
+
+/// （BUG-20261210-015 入口补齐）：update_field data_class 臂——三值宽容形态
+/// 归一 canonical 小写落盘；auto/空串/null = 清除移键（Null 哨兵，不写 null
+/// 字节垃圾 = 不设限）；非法值 loud 拒绝文件不动（typo 不得把「设闸」钉成
+/// 「放行」）。compliance 门控（写入路径同闸，裁剪态 loud 拒绝由 cfg 分支
+/// 承担，断言态只对 compliance 构建有意义）。
+#[cfg(feature = "compliance")]
+#[test]
+fn update_field_data_class_set_clear_reject() {
+    let _env = models_env_lock();
+    models_env_clear();
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), SEED);
+    let h = ModelsHandler::new();
+    let home = home_str(&dir);
+    let m1 = || read_config_raw(dir.path())["model_list"][0].clone();
+
+    // 大写 INTERNAL 归一 internal 落盘；trim + 大小写折叠。
+    h.update_field(
+        &home,
+        &serde_json::json!({ "name": "m1", "field": "data_class", "value": "INTERNAL" }),
+        &make_ctx(&dir),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(m1()["data_class"], "internal");
+    h.update_field(
+        &home,
+        &serde_json::json!({ "name": "m1", "field": "data_class", "value": " Sensitive " }),
+        &make_ctx(&dir),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(m1()["data_class"], "sensitive");
+
+    // auto = 清除 → 键被移除（Null 哨兵移键，不写 `"data_class": null`）。
+    h.update_field(
+        &home,
+        &serde_json::json!({ "name": "m1", "field": "data_class", "value": "auto" }),
+        &make_ctx(&dir),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(m1().get("data_class").is_none(), "auto 清除必须移键");
+
+    // 空串与 JSON null 同样清除移键。
+    for clear in [serde_json::json!(""), serde_json::json!(null)] {
+        h.update_field(
+            &home,
+            &serde_json::json!({ "name": "m1", "field": "data_class", "value": "public" }),
+            &make_ctx(&dir),
+        )
+        .unwrap()
+        .unwrap();
+        h.update_field(
+            &home,
+            &serde_json::json!({ "name": "m1", "field": "data_class", "value": clear }),
+            &make_ctx(&dir),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            m1().get("data_class").is_none(),
+            "清除值 {clear} 必须移键而非写 null"
+        );
+    }
+
+    // 非法值 loud 拒（未知档位 / 非字符串类型），文件不动。
+    for bad in [serde_json::json!("top-secret"), serde_json::json!(42)] {
+        h.update_field(
+            &home,
+            &serde_json::json!({ "name": "m1", "field": "data_class", "value": "public" }),
+            &make_ctx(&dir),
+        )
+        .unwrap()
+        .unwrap();
+        let err = h
+            .update_field(
+                &home,
+                &serde_json::json!({ "name": "m1", "field": "data_class", "value": bad }),
+                &make_ctx(&dir),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("unknown data_class") || err.contains("invalid data_class"),
+            "非法值须 loud 拒，got: {err}"
+        );
+        assert_eq!(m1()["data_class"], "public", "非法值拒绝后文件必须保持原值");
+    }
+
+    // 未知字段报错清单含 data_class 与 region（可发现性）。
+    let err = h
+        .update_field(
+            &home,
+            &serde_json::json!({ "name": "m1", "field": "no_such_field", "value": 1 }),
+            &make_ctx(&dir),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("data_class") && err.contains("region"),
+        "未知字段错误须列出 data_class/region，got: {err}"
+    );
+}
+
+/// （BUG-20261210-015 入口补齐）：update_field region 臂——自由文本 trim 落盘
+/// （无值集约束，允许集比对在 residency 闸内）；空串/null = 清除移键（未申报
+/// 形态）；非字符串 loud 拒绝文件不动。compliance 门控同上。
+#[cfg(feature = "compliance")]
+#[test]
+fn update_field_region_trim_clear_reject() {
+    let _env = models_env_lock();
+    models_env_clear();
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), SEED);
+    let h = ModelsHandler::new();
+    let home = home_str(&dir);
+    let m1 = || read_config_raw(dir.path())["model_list"][0].clone();
+
+    // trim 落盘，大小写原样保留（比对在闸内做）。
+    h.update_field(
+        &home,
+        &serde_json::json!({ "name": "m1", "field": "region", "value": "  cn  " }),
+        &make_ctx(&dir),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(m1()["region"], "cn");
+
+    // 空串与 JSON null 清除移键（未申报形态）。
+    for clear in [
+        serde_json::json!(""),
+        serde_json::json!(null),
+        serde_json::json!("   "),
+    ] {
+        h.update_field(
+            &home,
+            &serde_json::json!({ "name": "m1", "field": "region", "value": "eu" }),
+            &make_ctx(&dir),
+        )
+        .unwrap()
+        .unwrap();
+        h.update_field(
+            &home,
+            &serde_json::json!({ "name": "m1", "field": "region", "value": clear }),
+            &make_ctx(&dir),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            m1().get("region").is_none(),
+            "清除值 {clear} 必须移键而非写 null"
+        );
+    }
+
+    // 非字符串 loud 拒，文件不动。
+    h.update_field(
+        &home,
+        &serde_json::json!({ "name": "m1", "field": "region", "value": "cn" }),
+        &make_ctx(&dir),
+    )
+    .unwrap()
+    .unwrap();
+    let err = h
+        .update_field(
+            &home,
+            &serde_json::json!({ "name": "m1", "field": "region", "value": 42 }),
+            &make_ctx(&dir),
+        )
+        .unwrap_err();
+    assert!(err.contains("invalid region"), "got: {err}");
+    assert_eq!(m1()["region"], "cn", "非法值拒绝后文件必须保持原值");
+}
+
+/// （BUG-20261210-015 入口补齐）：models.add data_class/region 键条件写入
+/// ——宽容形态归一落盘 / 缺省不写键 = 未声明 / 非法值 loud 拒绝不落盘。
+/// compliance 门控同上。
+#[cfg(feature = "compliance")]
+#[tokio::test]
+async fn add_persists_data_class_and_region() {
+    let dir = tempfile::tempdir().unwrap();
+    write_config(dir.path(), SEED);
+    let h = ModelsHandler::new();
+
+    h.add(
+        &home_str(&dir),
+        &serde_json::json!({
+            "name": "dc1", "model": "test/testai-1.1", "key": "k",
+            "data_class": "INTERNAL", "region": "  cn  ",
+            "base_url": "http://127.0.0.1:1"
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let new = read_config_raw(dir.path())["model_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model_name"] == "dc1")
+        .unwrap()
+        .clone();
+    assert_eq!(new["data_class"], "internal", "宽容形态归一 canonical 小写");
+    assert_eq!(new["region"], "cn", "trim 落盘");
+
+    // 缺省不写键（data_class = 不设限 / region = 未申报语义）。
+    assert!(
+        read_config_raw(dir.path())["model_list"][0]
+            .get("data_class")
+            .is_none(),
+        "兄弟条目不得被塞 data_class 键"
+    );
+    assert!(
+        read_config_raw(dir.path())["model_list"][0]
+            .get("region")
+            .is_none(),
+        "兄弟条目不得被塞 region 键"
+    );
+
+    // 非法值 loud 拒绝，不落盘。
+    let err = h
+        .add(
+            &home_str(&dir),
+            &serde_json::json!({ "name": "baddc", "model": "x/y", "key": "k", "data_class": "top-secret" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("unknown data_class"), "got: {err}");
+    assert!(
+        read_config_raw(dir.path())["model_list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["model_name"] != "baddc")
+    );
+
+    // list 投影：已声明条目带键，未声明条目 null。
+    let listed = h.list(&home_str(&dir)).unwrap().unwrap();
+    let rows = listed["models"].as_array().unwrap();
+    let dc1 = rows
+        .iter()
+        .find(|m| m["model_name"] == "dc1")
+        .unwrap()
+        .clone();
+    assert_eq!(dc1["data_class"], "internal");
+    assert_eq!(dc1["region"], "cn");
+    let m1row = rows.iter().find(|m| m["model_name"] == "m1").unwrap();
+    assert!(m1row["data_class"].is_null(), "未声明条目投影 null");
+    assert!(m1row["region"].is_null(), "未声明条目投影 null");
 }
 
 /// BUG-20261204-029：同名条目 raw extras 索引必须首条优先——typed 面

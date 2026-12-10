@@ -2,11 +2,14 @@
 // workbench.get/respond 的 kind dispatch 同构——route param 形态
 // `touchpoint-{kind}` 与后端 kind_of strip_prefix 对齐；default_action
 // 镜像 crates/nemesis-board/src/touchpoint.rs default_action_for
-// （spec→proceed_with_draft / prototype→proceed_current_version）。
+// （spec→proceed_with_draft / prototype→proceed_current_version；
+// criteria 的默认动作由载荷派生——组件内按 expansions 是否非空展示，
+// 见 CriteriaWorkbench defaultActionLabel）。
 // 新 kind = 数组加一行（组件 + 标签），视图骨架零改动。
 import { markRaw, type Component } from 'vue'
 import SpecWorkbench from './SpecWorkbench.vue'
 import PrototypeWorkbench from './PrototypeWorkbench.vue'
+import CriteriaWorkbench from './CriteriaWorkbench.vue'
 
 export interface WorkbenchKindDef {
   /** 后端 kind serde 值（workbench.get/respond 的 kind 参数）。 */
@@ -39,6 +42,17 @@ export const WORKBENCH_KINDS: WorkbenchKindDef[] = [
     component: markRaw(PrototypeWorkbench),
     defaultAction: 'proceed_current_version',
     defaultActionLabel: '按当前版继续',
+  },
+  {
+    kind: 'criteria',
+    fullKind: 'touchpoint-criteria',
+    label: '标准确认',
+    icon: '📏',
+    component: markRaw(CriteriaWorkbench),
+    // 静态兜底文案；实际默认动作由载荷派生（扩展非空 = cut_expansions，
+    // 否则 proceed_with_gaps）——组件内 defaultActionLabel 按载荷展示。
+    defaultAction: 'proceed_with_gaps',
+    defaultActionLabel: '接受缺口继续',
   },
 ]
 

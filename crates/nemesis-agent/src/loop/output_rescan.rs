@@ -44,9 +44,12 @@ pub(crate) struct RescanHit {
 
 /// 输出侧复扫入口：`None`（安全模块未装配/未启用）= 原样返回。
 /// 命中时在返回脱敏文本之外落审计链台账（`plugin` 在场 + 链启用）。
+/// `session_key` 随告警 emit 走（BUG-20261210-018）：cooldown 键 =
+/// (rule_id, session_key)，传 "" 会把全部会话塌缩成同一冷却键。
 pub(crate) fn rescan_tool_output(
     plugin: Option<&SecurityPlugin>,
     tool_name: &str,
+    session_key: &str,
     result: String,
 ) -> String {
     let Some(plugin) = plugin else {
@@ -84,7 +87,7 @@ pub(crate) fn rescan_tool_output(
         nemesis_security::alert::emit(
             nemesis_security::AlertKind::OutboundRescanHit,
             nemesis_security::AlertLevel::High,
-            "",
+            session_key,
             tool_name,
             format!("{}: {summary}", hit.kind),
         );

@@ -20,6 +20,9 @@ interface BoardFlags {
   /** 自治模式总开关（AOR 批三 5.1）：assisted=辅助（默认）/ autonomous=自治 */
   autonomy: 'assisted' | 'autonomous'
   conflict_auto_resolve: boolean
+  /** 本地档专家自动阶梯（缺省 true，与后端 BoardFlagConfig::default 同源）：
+   *  自动派发无显式指派时优先匹配已雇用专家；false 回旧形态恒通用子代理 */
+  expert_auto: boolean
   /** 项目收口自动导出任务档案（logs/dossiers/ 自包含目录） */
   dossier_auto_on_complete: boolean
   /** 兜底派发档位：off=停车 / role=丢职能保角色（默认） / full=全松弛 */
@@ -27,13 +30,21 @@ interface BoardFlags {
   dispatch_fallback_target: string | null
   max_redispatch: number
   dispatch_timeout_secs: number
-  plan: { auto_confirm: boolean; model: string | null }
+  plan: {
+    auto_confirm: boolean
+    model: string | null
+    /** 允许超宿主环境验收标准（缺省 false，与后端 BoardPlanConfig::default 同源）：
+     *  true = 标准有效性闸放行，planner/评审链不再注入宿主环境事实约束 */
+    allow_out_of_env_criteria: boolean
+  }
   review: {
     max_turns: number
     max_unsure_streak: number
     selfcheck: boolean
     auto_close_project: boolean
     checkers: number
+    /** exec: 锚点执行总闸（验收取证面；缺省 true，与后端 BoardReviewConfig::default 同源） */
+    exec_anchors_enabled: boolean
     /** 必需检查契约：{匹配标签: [必需锚点 id]}；空串键 = 全局兜底规则 */
     required_checks: Record<string, string[]>
   }
@@ -48,6 +59,13 @@ interface BoardFlags {
   relay: {
     enabled: boolean
     self_relay_max: number
+  }
+  /** 需求级挑战回路：总开关 + 链内修订轮数 + 项目链计数上限（外圈保险丝）。
+   *  max_chains_per_issue / replan_min_scope 是 config-only 运维旋钮，不进页面。 */
+  challenge: {
+    enabled: boolean
+    max_amendment_rounds: number
+    max_chains_per_project: number
   }
   discussion: {
     retention_days: number
@@ -72,6 +90,8 @@ async function load() {
       // 自治模式总开关（AOR 批三 5.1）：非 autonomous 一律归一 assisted。
       autonomy: r?.autonomy === 'autonomous' ? 'autonomous' : 'assisted',
       conflict_auto_resolve: !!r?.conflict_auto_resolve,
+      // 缺省开（与后端 BoardFlagConfig::default 同源）——非 false 一律 true。
+      expert_auto: r?.expert_auto !== false,
       dossier_auto_on_complete: r?.dossier?.auto_on_complete !== false,
       dispatch_fallback: normalizeFallbackMode(r?.dispatch_fallback),
       dispatch_fallback_target: r?.dispatch_fallback_target ?? null,
@@ -80,6 +100,7 @@ async function load() {
       plan: {
         auto_confirm: !!r?.plan?.auto_confirm,
         model: r?.plan?.model ?? null,
+        allow_out_of_env_criteria: !!r?.plan?.allow_out_of_env_criteria,
       },
       review: {
         // 0=不限（取证到能下结论为止）——与后端 BoardReviewConfig::default 同源。
@@ -89,6 +110,8 @@ async function load() {
         selfcheck: !!r?.review?.selfcheck,
         auto_close_project: !!r?.review?.auto_close_project,
         checkers: r?.review?.checkers ?? 1,
+        // exec: 锚点总闸（缺省开，与后端 BoardReviewConfig::default 同源）。
+        exec_anchors_enabled: r?.review?.exec_anchors_enabled !== false,
         required_checks: r?.review?.required_checks ?? {},
       },
       budget: {
@@ -101,6 +124,12 @@ async function load() {
       relay: {
         enabled: !!r?.relay?.enabled,
         self_relay_max: r?.relay?.self_relay_max ?? 2,
+      },
+      challenge: {
+        // 缺省开（与后端 BoardChallengeConfig::default 同源）——非 false 一律 true。
+        enabled: r?.challenge?.enabled !== false,
+        max_amendment_rounds: r?.challenge?.max_amendment_rounds ?? 2,
+        max_chains_per_project: r?.challenge?.max_chains_per_project ?? 5,
       },
       discussion: {
         retention_days: r?.discussion?.retention_days ?? 30,
@@ -117,8 +146,8 @@ async function load() {
   }
 }
 
-// 开关组（渲染顺序 = 自动化链路顺序：拆解 → 验收 → 收货 → 父单收口 →
-// 取证/项目收口（P4）→ 无限模式）。
+// 开关组（渲染顺序 = 自动化链路顺序：拆解 → 派发匹配（本地专家）→ 验收 →
+// 收货 → 父单收口 → 取证/项目收口（P4）→ 无限模式）。
 const toggles = computed(() =>
   flags.value
     ? [
@@ -127,6 +156,12 @@ const toggles = computed(() =>
           label: '拆解自动发车',
           desc: 'AI 拆解完成后自动确认子单并派发，不再等人工点确认（拆解失败仍会转人工）',
           value: flags.value.plan.auto_confirm,
+        },
+        {
+          key: 'expert_auto',
+          label: '使用本地专家',
+          desc: '自动派发没有显式指派执行者时，优先按子单职能/标签匹配已雇用的专家来执行（专家职能精确匹配 → 职能 → 标签词面逐级降级，全不命中落通用子代理）；关闭 = 自动派发一律走通用子代理，专家只在拆解计划显式点名 expert:<slug> 时执行。专家名册为空或专家模式未启用时本开关无效果',
+          value: flags.value.expert_auto,
         },
         {
           key: 'auto_review',
@@ -153,6 +188,12 @@ const toggles = computed(() =>
           value: flags.value.review.selfcheck,
         },
         {
+          key: 'review.exec_anchors_enabled',
+          label: 'exec 锚点验收（命令实测）',
+          desc: '验收标准里的 [CHECK] exec: 锚点在本机锚点根目录实测执行（退出码 0 = 过）：构建/测试类命令按交付物技术栈自动核验。危险命令形态被黑名单拒绝，环境缺工具时诚实跳过不计失败；关闭后 exec: 锚点一律跳过（验收回落语义评审）',
+          value: flags.value.review.exec_anchors_enabled,
+        },
+        {
           key: 'review.auto_close_project',
           label: '项目自动收口',
           desc: '项目下全部顶层任务完成后 AI 汇总验收整个项目：PASS 自动 completed；FAIL/UNSURE 项目回退 in_progress 并 @创建人列缺口（不自动重开任务）',
@@ -171,6 +212,12 @@ const toggles = computed(() =>
           value: flags.value.relay.enabled,
         },
         {
+          key: 'challenge.enabled',
+          label: '挑战回路（验收可质疑需求）',
+          desc: '验收发现「单子做对了但需求本身有问题」时可发起挑战：自动修订任务单据（标题/描述/验收标准）并重新派发，修订通过后恢复流转。每条链修订轮数与项目链总数有上限护栏，打满转人工',
+          value: flags.value.challenge.enabled,
+        },
+        {
           key: 'unlimited_mode',
           label: '无限模式',
           desc: '验收 FAIL 无限重派（不看重派上限）、UNSURE 继续重派不转人工。预算护栏失效，急停开关随时可止血。上方「自治模式」开启时不可关闭（自治前置要求无限模式）',
@@ -181,6 +228,12 @@ const toggles = computed(() =>
           label: '收口自动导出任务档案',
           desc: '项目收口后自动把全部任务记录（活动/评论/派发/执行档案/用量）整合到 workspace/logs/dossiers/ 自包含目录，离线可读',
           value: flags.value.dossier_auto_on_complete,
+        },
+        {
+          key: 'plan.allow_out_of_env_criteria',
+          label: '允许超宿主环境验收标准',
+          desc: '关闭（默认）= 拆解/改派时对本机环境事实（管理员/GUI/网络隔离/工具链）做可行性扫描：AI 臆造本机做不到的验收标准当场打回自纠，用户自己点名的环境缺口照常标注。开启 = 全链跳过该扫描与约束注入，验收标准不再受宿主环境事实对账',
+          value: flags.value.plan.allow_out_of_env_criteria,
         },
       ]
     : [],
@@ -460,7 +513,7 @@ onMounted(load)
         <div class="param-row">
           <div class="flag-text">
             <div class="flag-label">验收检查员数量</div>
-            <div class="flag-desc">每次验收并行请多位检查员独立评审后多数票裁决（平票转人工）；1 = 单检查员。最大 5，每多一位多一倍评审开销</div>
+            <div class="flag-desc">每次验收并行请多位检查员独立评审，全票通过（一票否决）；分裂票走判据修订阶梯，不转人工。1 = 单检查员。最大 5，每多一位多一倍评审开销</div>
           </div>
           <input
             class="form-input param-input"
@@ -495,6 +548,34 @@ onMounted(load)
             min="0"
             :value="flags.relay.self_relay_max"
             @change="onNumber('relay.self_relay_max', $event)"
+          />
+        </div>
+        <div v-if="flags.challenge.enabled" class="param-row">
+          <div class="flag-text">
+            <div class="flag-label">挑战修订轮数上限</div>
+            <div class="flag-desc">同一条挑战链里修订单最多自动修订轮数（每轮 = 修订单据 → 重派 → 评审裁决），打满转人工；防止「改了又改」无限修订</div>
+          </div>
+          <input
+            class="form-input param-input"
+            type="number"
+            min="1"
+            max="10"
+            :value="flags.challenge.max_amendment_rounds"
+            @change="onNumber('challenge.max_amendment_rounds', $event)"
+          />
+        </div>
+        <div v-if="flags.challenge.enabled" class="param-row">
+          <div class="flag-text">
+            <div class="flag-label">项目挑战链总数上限</div>
+            <div class="flag-desc">一个项目内允许发起的挑战链总数（外圈保险丝：挑战只修单据不干活，链条泛滥说明需求侧问题该人来裁决）；0 = 关闭此护栏</div>
+          </div>
+          <input
+            class="form-input param-input"
+            type="number"
+            min="0"
+            max="50"
+            :value="flags.challenge.max_chains_per_project"
+            @change="onNumber('challenge.max_chains_per_project', $event)"
           />
         </div>
         <div class="param-row">

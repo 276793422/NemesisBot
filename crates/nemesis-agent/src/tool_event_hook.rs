@@ -56,7 +56,9 @@ pub struct ToolEventHook {
     /// dispatch 尾部出侧复扫同源同 plugin）。`None`（测试 / 无安全构建）
     /// = 预览原样截断，行为不变。只作用于**预览副本**——返回给 dispatch
     /// 的原始 result 不经此处（权威复扫在 dispatch 尾，语义不变）。
-    sanitize: Option<std::sync::Arc<dyn Fn(&str, &str) -> String + Send + Sync>>,
+    /// 闭包形态 `(tool, session_key, result) -> preview`（session 随复扫
+    /// 命中进告警冷却键，BUG-20261210-018）。
+    sanitize: Option<std::sync::Arc<dyn Fn(&str, &str, &str) -> String + Send + Sync>>,
     /// wip 侧车共享句柄——必须与 AgentLoop 同一实例（loop 注册、hook 追加；
     /// 两实例 = 注册表不互通 = 零写）。`new_with_sanitizer` 第 4 参强制
     /// 生产装配点显式传值（防 FactoryConfig stream_mode 式静默漏接——
@@ -82,7 +84,7 @@ impl ToolEventHook {
     pub fn new_with_sanitizer(
         tx: broadcast::Sender<AgentEvent>,
         work: crate::work_timeline::WorkRecorder,
-        sanitize: Option<std::sync::Arc<dyn Fn(&str, &str) -> String + Send + Sync>>,
+        sanitize: Option<std::sync::Arc<dyn Fn(&str, &str, &str) -> String + Send + Sync>>,
         wip: crate::wip_journal::WipJournal,
     ) -> Self {
         Self {
@@ -169,7 +171,7 @@ impl ToolHook for ToolEventHook {
         // 上下文拿到的已是脱敏后文本——观测面与上下文口径分裂。净化器
         // 缺席（测试/无安全构建）= 原样截断，行为不变。
         let preview_source = match &self.sanitize {
-            Some(f) => f(&tool, &result),
+            Some(f) => f(&tool, &session_key, &result),
             None => result.clone(),
         };
 

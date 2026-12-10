@@ -18,10 +18,10 @@ use nemesis_config::BoardAttendanceConfig;
 
 use super::tests::{make_ctx_with_board, unique_dir};
 use super::touchpoints::{
-    TouchpointResume, blocking_cap_ms, create_and_default_touchpoint, create_touchpoint_card,
-    deadline_from_cfg, install_touchpoint_resume_hook, latest_rework_recheck, list_touchpoints,
-    now_ms, resolve_unattended, respond_touchpoint, sweep_touchpoint_timeouts_with_config,
-    touchpoint_workbench_payload,
+    TouchpointResume, blocking_cap_ms, create_and_default_touchpoint, create_criteria_card,
+    create_touchpoint_card, deadline_from_cfg, install_touchpoint_resume_hook,
+    latest_rework_recheck, list_touchpoints, now_ms, resolve_unattended, respond_touchpoint,
+    sweep_touchpoint_timeouts_with_config, touchpoint_workbench_payload,
 };
 use crate::handlers::workbench::WorkbenchHandler;
 use crate::ws_router::{ModuleHandler, RequestContext};
@@ -34,9 +34,9 @@ const REMIND_AFTER_MS: i64 = 600_000;
 // 夹具
 // ---------------------------------------------------------------------------
 
-fn open_store(name: &str) -> (std::path::PathBuf, BoardStore) {
+fn open_store(name: &str) -> (std::path::PathBuf, Arc<BoardStore>) {
     let dir = unique_dir(name);
-    let store = BoardStore::open(&dir.join("board.db"), "NB").expect("open store");
+    let store = Arc::new(BoardStore::open(&dir.join("board.db"), "NB").expect("open store"));
     (dir, store)
 }
 
@@ -1737,4 +1737,260 @@ fn test_unattended_direct_settle_is_silent_and_audited() {
         IssueStatus::InReview,
         "helper 不转移承载单——收货语义归调用方"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 标准确认卡（标准有效性闸批 3）：漏斗层组合语义
+// ---------------------------------------------------------------------------
+// 挂卡两臂载荷形态（评审闸/拆解闸组装，板上单一真相源 nemesis-board
+// touchpoint::default_action_for_payload 已钉派生纯函数；这里测 web 漏斗
+// 层：respond 五动作对 criteria 的分臂 + 超时收口 + workbench 投影）。
+
+const CRITERIA_PRD_PAYLOAD: &str = r#"{"origin":"prd_review","gaps":["需要 root 权限装网络隔离驱动"],"intercepted":"auto_accept"}"#;
+const CRITERIA_PLAN_PAYLOAD: &str = r#"{"origin":"plan_confirm","gaps":[],"expansions":[{"feature":"GUI 面板","reason":"AI 补全"}],"plan_id":"plan-1-1"}"#;
+
+fn hang_criteria(
+    store: &BoardStore,
+    issue_id: i64,
+    payload: &str,
+) -> nemesis_board::models::Touchpoint {
+    create_criteria_card(
+        store,
+        &att_cfg(),
+        &Actor::system("board"),
+        issue_id,
+        None,
+        payload,
+    )
+    .expect("hang criteria card")
+}
+
+#[test]
+fn test_criteria_confirm_leaves_issue_in_review() {
+    let (_dir, store) = open_store("tp-criteria-confirm");
+    let issue = in_review_issue(&store, "标准确认收货单", None);
+    let tp = hang_criteria(&store, issue.id, CRITERIA_PRD_PAYLOAD);
+
+    let out = respond_touchpoint(
+        &store,
+        &att_cfg(),
+        &Actor::admin("human"),
+        tp.id,
+        "confirm",
+        &serde_json::json!({}),
+    )
+    .expect("confirm");
+    assert_eq!(out["touchpoint"]["status"], "confirmed");
+    // criteria 不走通用落位：承载单处置在续跑侧分臂（prd → 复评收货 done
+    // / plan → 持有计划发车），漏斗层不动单据状态。
+    assert_eq!(out["issue_status"], "in_review");
+    assert_eq!(
+        store.get_issue(issue.id).unwrap().status,
+        IssueStatus::InReview,
+        "criteria 确认不得被通用落位推动"
+    );
+    let fresh = store.get_touchpoint(tp.id).unwrap().unwrap();
+    assert!(fresh.audit.contains("\"confirm\""), "audit 缺 confirm");
+    let comments = store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("标准确认确认：继续执行")),
+        "缺标准确认评论"
+    );
+}
+
+#[test]
+fn test_criteria_cut_expansions_records_veto() {
+    let (_dir, store) = open_store("tp-criteria-cut");
+    let issue = in_review_issue(&store, "砍扩展单", None);
+    let tp = hang_criteria(&store, issue.id, CRITERIA_PLAN_PAYLOAD);
+
+    let out = respond_touchpoint(
+        &store,
+        &att_cfg(),
+        &Actor::admin("human"),
+        tp.id,
+        "cut_expansions",
+        &serde_json::json!({ "reason": "扩展超出我的原话" }),
+    )
+    .expect("cut_expansions");
+    assert_eq!(out["touchpoint"]["status"], "vetoed_local");
+    assert_eq!(out["issue_status"], "in_review", "砍扩展不动承载单");
+    let fresh = store.get_touchpoint(tp.id).unwrap().unwrap();
+    assert!(
+        fresh.audit.contains("\"cut_expansions\"") && fresh.audit.contains("扩展超出我的原话"),
+        "audit 缺 cut_expansions+原因: {}",
+        fresh.audit
+    );
+    let human: serde_json::Value = serde_json::from_str(fresh.human_input.as_str()).unwrap();
+    assert_eq!(human["action"], "cut_expansions");
+    assert_eq!(human["reason"], "扩展超出我的原话");
+    let comments = store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("砍掉超范围扩展已裁决")
+                && c.content.contains("扩展超出我的原话")),
+        "缺砍扩展裁决评论"
+    );
+}
+
+#[test]
+fn test_criteria_rework_local_goes_machine_gate() {
+    let (_dir, store) = open_store("tp-criteria-rework");
+    let issue = in_review_issue(&store, "标准确认否决单", None);
+    let tp = hang_criteria(&store, issue.id, CRITERIA_PRD_PAYLOAD);
+
+    // criteria 非 spec → 机器闸臂：落账否决不重挂（同原型臂），续跑交
+    // 恢复钩子。TOUCHPOINT_RESUME_HOOK 是进程级单例、装配与否取决于同
+    // 进程并行测试的装配顺序，评论尾注两种形态都合法，不硬编码断言。
+    let out = respond_touchpoint(
+        &store,
+        &att_cfg(),
+        &Actor::admin("human"),
+        tp.id,
+        "rework_local",
+        &serde_json::json!({ "reason": "这条判据本机做不到，改判据" }),
+    )
+    .expect("rework_local");
+    assert_eq!(out["touchpoint"]["status"], "vetoed_local");
+    assert_eq!(out["touchpoint"]["veto_rounds"], 1);
+    assert_eq!(out["issue_status"], "in_review");
+    let fresh = store.get_touchpoint(tp.id).unwrap().unwrap();
+    assert!(
+        fresh.audit.contains("\"veto_local\"") && fresh.audit.contains("这条判据本机做不到"),
+        "audit 缺 veto_local+原因: {}",
+        fresh.audit
+    );
+    let comments = store.list_comments(issue.id).unwrap();
+    let note = comments
+        .iter()
+        .find(|c| c.content.contains("局部返工已记录"))
+        .expect("缺局部返工评论");
+    assert!(
+        note.content.contains("证据回灌重派") || note.content.contains("恢复钩子未装配"),
+        "评论尾注应注明续跑去向（armed/unarmed 二选一）：{}",
+        note.content
+    );
+}
+
+#[test]
+fn test_criteria_timeout_defaults_to_proceed_with_gaps() {
+    let (_dir, store) = open_store("tp-criteria-timeout-prd");
+    let issue = in_review_issue(&store, "缺口沉默单", None);
+    // 过期钟直接建行（create_criteria_card 的窗是 now+12h，造不出过去钟）。
+    let tp = store
+        .create_touchpoint(&nemesis_board::models::NewTouchpoint {
+            issue_id: issue.id,
+            project_id: None,
+            kind: TouchpointKind::Criteria,
+            deadline_ms: now_ms() - 1_000,
+            payload: CRITERIA_PRD_PAYLOAD.into(),
+        })
+        .expect("hang overdue criteria card");
+
+    let stats = sweep_touchpoint_timeouts_with_config(&att_cfg(), &store, now_ms());
+    assert_eq!(stats.checked, 1);
+    assert_eq!(stats.defaulted, 1);
+
+    // prd_review 载荷无扩展 → 默认动作 proceed_with_gaps（沉默即接受缺口）。
+    let fresh = store.get_touchpoint(tp.id).unwrap().unwrap();
+    assert_eq!(fresh.status, TouchpointStatus::TimeoutDefaulted);
+    let human: serde_json::Value = serde_json::from_str(fresh.human_input.as_str()).unwrap();
+    assert_eq!(human["default_action"], "proceed_with_gaps");
+    // criteria 跳过通用落位：承载单停 in_review，分臂处置在续跑侧。
+    assert_eq!(
+        store.get_issue(issue.id).unwrap().status,
+        IssueStatus::InReview
+    );
+    let comments = store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("已按默认继续") && c.content.contains("接受缺口继续")),
+        "缺缺口接受默认收口通报"
+    );
+}
+
+#[test]
+fn test_criteria_timeout_defaults_to_cut_expansions_when_expansions_present() {
+    let (_dir, store) = open_store("tp-criteria-timeout-plan");
+    let issue = in_review_issue(&store, "扩展沉默单", None);
+    let tp = store
+        .create_touchpoint(&nemesis_board::models::NewTouchpoint {
+            issue_id: issue.id,
+            project_id: None,
+            kind: TouchpointKind::Criteria,
+            deadline_ms: now_ms() - 1_000,
+            payload: CRITERIA_PLAN_PAYLOAD.into(),
+        })
+        .expect("hang overdue criteria card");
+
+    let stats = sweep_touchpoint_timeouts_with_config(&att_cfg(), &store, now_ms());
+    assert_eq!(stats.defaulted, 1);
+
+    // plan_confirm 载荷带扩展 → 默认动作 cut_expansions（AI 超范围扩展
+    // 沉默即砍——机器不代答放行扩展）。
+    let fresh = store.get_touchpoint(tp.id).unwrap().unwrap();
+    let human: serde_json::Value = serde_json::from_str(fresh.human_input.as_str()).unwrap();
+    assert_eq!(human["default_action"], "cut_expansions");
+    let comments = store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("已按默认继续") && c.content.contains("砍掉超范围扩展")),
+        "缺砍扩展默认收口通报"
+    );
+    assert_eq!(
+        store.get_issue(issue.id).unwrap().status,
+        IssueStatus::InReview
+    );
+}
+
+#[test]
+fn test_cut_expansions_rejected_on_spec_kind() {
+    let (_dir, store) = open_store("tp-cut-on-spec");
+    let issue = in_review_issue(&store, "规格单误用砍扩展", None);
+    let tp = hang(
+        &store,
+        issue.id,
+        None,
+        TouchpointKind::Spec,
+        now_ms() + 3_600_000,
+    );
+    let err = respond_touchpoint(
+        &store,
+        &att_cfg(),
+        &Actor::admin("human"),
+        tp.id,
+        "cut_expansions",
+        &serde_json::json!({}),
+    )
+    .expect_err("spec 卡无扩展可砍，应 loud 拒绝");
+    assert!(
+        err.contains("未知触点动作"),
+        "cut_expansions 仅 criteria 合法，spec 卡应落未知动作词表：{err}"
+    );
+    let fresh = store.get_touchpoint(tp.id).unwrap().unwrap();
+    assert_eq!(fresh.status, TouchpointStatus::Pending, "误用不落账");
+}
+
+#[test]
+fn test_criteria_workbench_payload_projects_default_action() {
+    let (_dir, store) = open_store("tp-criteria-workbench");
+    let issue = in_review_issue(&store, "标准确认工作台单", None);
+    let prd_tp = hang_criteria(&store, issue.id, CRITERIA_PRD_PAYLOAD);
+    let plan_tp = hang_criteria(&store, issue.id, CRITERIA_PLAN_PAYLOAD);
+
+    // prd_review：默认动作 = 接受缺口继续；窗 = criteria 12h。
+    let out = touchpoint_workbench_payload(&store, &att_cfg(), prd_tp.id).unwrap();
+    assert_eq!(out["touchpoint"]["kind"], "criteria");
+    assert_eq!(out["default_action"], "proceed_with_gaps");
+    assert_eq!(out["timeout_secs"], 43_200);
+    assert_eq!(out["overdue"], false);
+
+    // plan_confirm：默认动作 = 砍扩展（扩展非空沉默即砍）。
+    let out = touchpoint_workbench_payload(&store, &att_cfg(), plan_tp.id).unwrap();
+    assert_eq!(out["default_action"], "cut_expansions");
 }

@@ -1,0 +1,395 @@
+//! git 环节封存内核（专家自动阶梯与环节封存计划 目标二）。
+//!
+//! **统一铁律（用户拍板，最高优先约束）**：本地档与集群档共用唯一实现，
+//! 装配侧只投影参数（exec_root + issue 快照 + 结论摘要），对齐
+//! `dispatch_subissue_auto_core` 混源形态先例（core 统一编排 + 装配侧候选
+//! 投影）。严禁装配侧各写一套 git 序列。
+//!
+//! 语义：每笔子单验收 PASS（auto accept 或人工确认）→ 执行根立即 commit
+//! （msg = `NB-<N> <标题>；<验收结论摘要>；worker=<执行者>`，一行）；父单
+//! 收口 = 里程碑 commit（无新改动时 `--allow-empty` 打标——内核恒打
+//! commit，staged 为空自动 empty，环节链在 git log 完整可溯）。评论回填
+//! `📦 已封存 commit <sha8>：NB-<N> <标题>`——回溯按名回查执行根 git log。
+//!
+//! 回滚语义：revert（反向 commit，历史保留）而非 reset（抹历史）。
+//!
+//! 实现形态：git CLI spawn（PATH 在场即用；零新依赖——workflow-core 不引
+//! git2，保持轻编译）。幂等 init 同 bot 侧 `ensure_exec_repo` 纪律：init +
+//! 钉 `core.autocrlf=false`（字节保真）+ 写仓库本地排除面。排除面单一真相
+//! 源 = `nemesis-path::is_workspace_ignored` 表（本模块投影为 `.git/info/
+//! exclude` 行——git CLI 无 add 回调，必须文件形态生效）+ exec 管线自产物
+//! 两行（`.baseline.json` / `_debug/`，与 bot 侧 `EXEC_REPO_EXCLUDE` 同面）。
+//!
+//! 并发：项目级 commit 串行锁（同执行根多单并发验收排队封存，防环节分界
+//! 交错——commit 顺序 = 验收顺序）。锁键 = canonicalize 后的 exec_root。
+//!
+//! 失败语义：诚实显形——失败写系统评论「📦 环节封存失败：<原因>」后返回
+//! Err，装配侧 warn 不反噬验收链（封存是证据面增强，不是验收的闸门）。
+//! 幂等防重：单上已有 📦 封存回填评论 = 返回 `Ok(None)` 跳过（reopen→done
+//! 重入不重复打 commit；失败评论不含该字样，失败后修复原因重试合法）。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use nemesis_board::store::BoardStore;
+
+/// 封存请求（装配侧投影：exec_root 由 web 侧 `Project.directory` 单点
+/// 裁决——显式目录 = 用户项目工作区（本地档）；不填 = 自动分配
+/// `<workspace>/board-projects/<安全化项目名>/`（集群档 A 端档案目录，
+/// worker 变更集经 git2 合并管线汇聚于此）。summary/worker 由装配侧从
+/// 验收上下文取）。
+pub struct SealRequest<'a> {
+    /// 执行根（封存对象仓库）。装配侧必须保证**不是主 workspace**——主
+    /// workspace 是 bot 自身工作区（可能是用户仓库），绝不对它 add -A。
+    /// 集群档语义注记：档案合并管线（nemesis-board `git_repo`，git2）已
+    /// 把该目录 git 化且每次合并即 commit（author=nemesis-board）——封存
+    /// commit 叠加其上作环节标记（staged 恒空 = empty 臂）；本地档封存
+    /// commit 则承载环节实际增量。
+    pub exec_root: &'a Path,
+    /// 单号（`Issue.number`，"NB-3" 形态，照写进 msg 首段）。
+    pub issue_number: &'a str,
+    /// 单标题（msg 第二段；单行清洗由内核做）。
+    pub issue_title: &'a str,
+    /// 验收结论摘要（msg 第三段；装配侧投影：auto accept = 验收理由首条，
+    /// 人工确认 = 评论摘录或缺省「人工确认验收通过」）。
+    pub summary: &'a str,
+    /// 执行者（`assignee_id` 照写：`expert:<slug>` / `self` / 节点名）。
+    pub worker: &'a str,
+}
+
+/// 封存产物（评论回填 + 装配侧日志消费）。
+#[derive(Debug)]
+pub struct SealOutcome {
+    /// 全长 commit SHA。
+    pub commit_sha: String,
+    /// 短 SHA（前 8 位，评论回填形态）。
+    pub short_sha: String,
+    /// true = 里程碑臂（staged 为空，`--allow-empty` 打标）。
+    pub empty: bool,
+    /// 本环节入库文件数（staged 列表行数；empty 臂 = 0）。
+    pub files_changed: usize,
+}
+
+/// 项目级 commit 串行锁表（键 = canonicalize 后的 exec_root）。
+fn seal_locks() -> &'static parking_lot::Mutex<HashMap<PathBuf, Arc<parking_lot::Mutex<()>>>> {
+    static LOCKS: std::sync::OnceLock<
+        parking_lot::Mutex<HashMap<PathBuf, Arc<parking_lot::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+/// 取执行根的串行锁 Arc（先短持外层表锁取/插，再长持内层锁——标准双锁）。
+fn seal_lock_for(root: &Path) -> Arc<parking_lot::Mutex<()>> {
+    let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut m = seal_locks().lock();
+    m.entry(key)
+        .or_insert_with(|| Arc::new(parking_lot::Mutex::new(())))
+        .clone()
+}
+
+/// git CLI 单调用（cwd=root；stderr 携带进错误；Windows 钉 CREATE_NO_WINDOW
+/// 防闪窗——与 bot 侧 spawn 纪律同源）。
+fn git(root: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(root).args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("git 进程启动失败（PATH 无 git？）: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {} 失败: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// 仓库本地排除面内容（`.git/info/exclude`）。
+///
+/// 单一真相源纪律：生态缓存目录/扩展名**投影自**
+/// [`nemesis_path::WORKSPACE_IGNORED_DIRS`] / [`nemesis_path::WORKSPACE_IGNORED_EXTS`]
+/// （与 exec 基线仓库 add 回调同一真相源——两形态（回调剪枝/文件排除）
+/// 内容恒一致）；`.baseline.json` / `_debug/` 是 exec 管线自产物（与 bot 侧
+/// `EXEC_REPO_EXCLUDE` 同面）。git CLI 的 `add -A` 无回调，排除必须以文件
+/// 形态生效；写文件会覆盖 exec 基线仓库的两行版 exclude——本内容是超集，
+/// 语义兼容（基线捕获侧回调照常剪枝，双保险不受影响）。
+pub fn seal_exclude_content() -> String {
+    let mut s = String::from(
+        "# nemesisbot 看板环节封存：管线自产物 + 生态缓存排除。\n\
+         # 生态缓存目录/扩展名投影自 is_workspace_ignored 表（单一真相源）；\n\
+         # 前两行与 exec 基线仓库同面（管线自产物）。\n\
+         .baseline.json\n\
+         _debug/\n",
+    );
+    for d in nemesis_path::WORKSPACE_IGNORED_DIRS {
+        s.push_str(d);
+        s.push_str("/\n");
+    }
+    for e in nemesis_path::WORKSPACE_IGNORED_EXTS {
+        s.push_str("*.");
+        s.push_str(e);
+        s.push('\n');
+    }
+    s
+}
+
+/// 单行清洗（commit msg 是单行：换行 → 空格 + 空白折叠）。
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 幂等就绪执行根仓库：init（未 git 化时）+ 钉 `core.autocrlf=false` +
+/// 写排除面。`.git` 为**文件**形态（linked worktree/submodule 链接指针）=
+/// Err（init/open 语义歧义，同 bot 侧 `ensure_exec_repo` 裁决，不碰）。
+fn ensure_repo(root: &Path) -> Result<(), String> {
+    let dot_git = root.join(".git");
+    if dot_git.exists() && !dot_git.is_dir() {
+        return Err(format!(
+            ".git 为文件形态（worktree 链接？），封存仓库不可用：{}",
+            dot_git.display()
+        ));
+    }
+    if !dot_git.is_dir() {
+        git(root, &["init"])?;
+    }
+    // 行尾保真：每次重钉（幂等；用户仓库可能带全局 autocrlf=true）。
+    git(root, &["config", "core.autocrlf", "false"])?;
+    let info_dir = dot_git.join("info");
+    std::fs::create_dir_all(&info_dir)
+        .and_then(|()| std::fs::write(info_dir.join("exclude"), seal_exclude_content()))
+        .map_err(|e| format!("封存排除面写入失败: {e}"))?;
+    Ok(())
+}
+
+/// 环节封存内核（唯一实现）。
+///
+/// 返回 `Ok(None)` = 幂等跳过（单上已有封存回填评论）；`Ok(Some)` = 封存
+/// 完成（评论已回填）；`Err` = 封存失败（失败评论已落，装配侧 warn）。
+pub fn seal_delivery_commit_core(
+    store: &BoardStore,
+    issue_id: i64,
+    req: &SealRequest<'_>,
+) -> Result<Option<SealOutcome>, String> {
+    // 幂等防重：单上已有 📦 封存回填评论 = 已封存（reopen→done 重入不再打）。
+    let already = store
+        .list_comments(issue_id)
+        .map_err(|e| format!("封存防重检查失败（评论读取）: {e}"))?;
+    if already
+        .iter()
+        .any(|c| c.content.contains("📦 已封存 commit"))
+    {
+        return Ok(None);
+    }
+
+    match seal_inner(req) {
+        Ok(outcome) => {
+            // 评论回填（sha8 + 环节名；无改动臂注明）。失败只 warn——
+            // commit 已成，回填缺席可观测（git log 是真相源）。empty 臂
+            // 两种成因同一注记：父单收口里程碑 / 集群档子单（变更已由
+            // 档案管线 merge commit 收走，封存 = 环节标记）——中性文案
+            // 不预设成因。
+            let note = if outcome.empty {
+                "（无文件改动）"
+            } else {
+                ""
+            };
+            let content = format!(
+                "📦 已封存 commit {}{}：{} {}",
+                outcome.short_sha,
+                note,
+                req.issue_number,
+                one_line(req.issue_title)
+            );
+            if let Err(e) = store.add_comment(nemesis_board::NewComment {
+                issue_id,
+                author: nemesis_board::Actor::system("board"),
+                content,
+                parent_id: None,
+                ctype: nemesis_board::CommentType::System,
+            }) {
+                tracing::warn!(
+                    issue = %req.issue_number,
+                    error = %e,
+                    "[Seal] 封存评论回填失败（commit 已成，git log 为真相源）"
+                );
+            }
+            Ok(Some(outcome))
+        }
+        Err(reason) => {
+            // 失败诚实显形：评论（不含「已封存 commit」字样——防重不误伤
+            // 合法重试）+ Err 上抛（装配侧 warn，不反噬验收链）。
+            let content = format!("📦 环节封存失败：{}", one_line(&reason));
+            if let Err(e) = store.add_comment(nemesis_board::NewComment {
+                issue_id,
+                author: nemesis_board::Actor::system("board"),
+                content,
+                parent_id: None,
+                ctype: nemesis_board::CommentType::System,
+            }) {
+                tracing::warn!(
+                    issue = %req.issue_number,
+                    error = %e,
+                    "[Seal] 封存失败评论写入失败（失败原因仅日志可见）"
+                );
+            }
+            Err(reason)
+        }
+    }
+}
+
+/// 封存 git 序列（持项目锁；评论面在 `seal_delivery_commit_core` 处理）。
+fn seal_inner(req: &SealRequest<'_>) -> Result<SealOutcome, String> {
+    // 持锁 = MutexGuard（不是 Arc——`let _ = arc` 只 move 所有权不互斥，
+    // 首版正是这个错让 init/commit 裸奔，并发测试当场咬出）。Arc 先绑定
+    // 再 lock（MutexGuard 借用 Arc，临时值不能在语句内速朽）。
+    let lock = seal_lock_for(req.exec_root);
+    let _guard = lock.lock();
+    ensure_repo(req.exec_root)?;
+
+    // add -A（排除面已生效于 exclude 文件）。
+    git(req.exec_root, &["add", "-A"])?;
+
+    // 变化检测：有 HEAD 用 diff --cached；unborn（首封存）用 index 条目。
+    let head_exists = git(req.exec_root, &["rev-parse", "--verify", "HEAD"]).is_ok();
+    let staged = if head_exists {
+        git(req.exec_root, &["diff", "--cached", "--name-only"])?
+    } else {
+        git(req.exec_root, &["ls-files", "--cached"])?
+    };
+    let staged_list = staged.lines().filter(|l| !l.trim().is_empty()).count();
+    let empty = staged_list == 0;
+    if empty && !head_exists {
+        // 空目录首封存（全被排除/无文件）——无环节内容，empty 基线 commit
+        // 纯污染。诚实报错（装配侧已有失败评论面）。
+        return Err("执行根为空（无可封存内容），跳过首封存".to_string());
+    }
+
+    // commit msg：`NB-<N> <标题>；<摘要>；worker=<执行者>` 单行。
+    let msg = format!(
+        "{} {}；{}；worker={}",
+        req.issue_number,
+        one_line(req.issue_title),
+        one_line(req.summary),
+        one_line(req.worker)
+    );
+    let mut args: Vec<&str> = vec![
+        "-c",
+        "user.name=NemesisBot Board",
+        "-c",
+        "user.email=board@local",
+        "commit",
+    ];
+    if empty {
+        args.push("--allow-empty");
+    }
+    args.push("--author=NemesisBot Board <board@local>");
+    args.push("-m");
+    args.push(&msg);
+    git(req.exec_root, &args)?;
+
+    let commit_sha = git(req.exec_root, &["rev-parse", "HEAD"])?
+        .trim()
+        .to_string();
+    let short_sha = commit_sha.get(..8).unwrap_or(&commit_sha).to_string();
+    tracing::info!(
+        issue = %req.issue_number,
+        sha = %short_sha,
+        empty,
+        files = staged_list,
+        "[Seal] 环节封存完成"
+    );
+    Ok(SealOutcome {
+        commit_sha,
+        short_sha,
+        empty,
+        files_changed: staged_list,
+    })
+}
+
+/// 环节封存回滚内核：revert（反向 commit，历史保留）而非 reset。
+///
+/// `sha` 接受全 sha / 短 sha（git rev-parse 解析）。冲突 = `git revert
+/// --abort` + Err（人工处理——revert 撞后续环节改动是真实可能，自动化不
+/// 猜合并语义）。成功后评论留痕（回滚动作可审计）。revert commit 的
+/// author/committer 钉系统身份（`-c user.name/email`，自动化动作归因 +
+/// 不依赖全局 git config——机器无全局身份时 revert 照常成立）。
+pub fn revert_delivery_commit_core(
+    store: &BoardStore,
+    issue_id: i64,
+    exec_root: &Path,
+    issue_number: &str,
+    sha: &str,
+) -> Result<String, String> {
+    let lock = seal_lock_for(exec_root);
+    let _guard = lock.lock();
+    let dot_git = exec_root.join(".git");
+    if !dot_git.is_dir() {
+        return Err(format!(
+            "执行根无 git 仓库（该环节可能未封存过）：{}",
+            exec_root.display()
+        ));
+    }
+    // 解析引用（短 sha / 全 sha / 非法输入统一过 rev-parse）。
+    let resolve = format!("{sha}^{{commit}}");
+    let full = git(exec_root, &["rev-parse", "--verify", &resolve])
+        .map_err(|_| format!("引用不可解析为 commit：{sha}"))?;
+    let full = full.trim().to_string();
+    let reverting = git(
+        exec_root,
+        &[
+            "-c",
+            "user.name=NemesisBot Board",
+            "-c",
+            "user.email=board@local",
+            "revert",
+            "--no-edit",
+            &full,
+        ],
+    );
+    if let Err(e) = reverting {
+        // 冲突/失败：abort 回净工作树（best-effort），诚实报错。
+        let _ = git(exec_root, &["revert", "--abort"]);
+        return Err(format!(
+            "revert 失败（已 abort，需人工处理）: {}",
+            one_line(&e)
+        ));
+    }
+    let new_sha = git(exec_root, &["rev-parse", "HEAD"])?.trim().to_string();
+    let old_short = full.get(..8).unwrap_or(&full).to_string();
+    let new_short = new_sha.get(..8).unwrap_or(&new_sha).to_string();
+    let content = format!(
+        "↩️ 环节封存回滚：revert {} → 反向 commit {}（{}）",
+        old_short, new_short, issue_number
+    );
+    if let Err(e) = store.add_comment(nemesis_board::NewComment {
+        issue_id,
+        author: nemesis_board::Actor::system("board"),
+        content,
+        parent_id: None,
+        ctype: nemesis_board::CommentType::System,
+    }) {
+        tracing::warn!(
+            issue = %issue_number,
+            error = %e,
+            "[Seal] revert 回滚评论写入失败（revert 已成，git log 为真相源）"
+        );
+    }
+    tracing::info!(
+        issue = %issue_number,
+        reverted = %old_short,
+        new = %new_short,
+        "[Seal] 环节封存回滚完成（revert 非 reset，历史保留）"
+    );
+    Ok(new_sha)
+}
+
+#[cfg(test)]
+mod tests;

@@ -353,6 +353,8 @@ pub(crate) async fn init_agent(
             );
             // 管理面 WSAPI 桥（experts.*）静态槽注入——plugins_wasm
             // INSTALLER 槽同款先例；gateway 生命周期单发（OnceLock 首胜）。
+            // 桥随 board feature 进出（experts_bridge.rs 文件级 #![cfg] 同源）。
+            #[cfg(feature = "board")]
             nemesis_web::handlers::experts::set_experts_bridge(experts_store.clone());
             Some(experts_store)
         },

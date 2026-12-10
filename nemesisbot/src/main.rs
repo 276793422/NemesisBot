@@ -61,6 +61,10 @@ mod approval_preview;
 /// 主 agent——评审链 EvidenceOnly/ReadOnly 白名单消费；档案根围栏只读）。
 #[cfg(all(feature = "board", feature = "cluster"))]
 mod board_evidence_tool;
+/// 看板标准有效性闸批 1：宿主执行环境探测（OnceLock 一次探测 + config
+/// 现读开关）——planner/replan/派发/worker/评审全链路注入的单一事实源。
+#[cfg(all(feature = "board", feature = "cluster"))]
+mod board_host_env;
 /// 全自动流转：board_issue 工具（仅注册进主 agent——「对 master 说
 /// 一句话建单」入口；create 复用 WSAPI issue.create 解析，plan 复用
 /// execute_plan_chain 四入口统一定义）。
@@ -91,6 +95,12 @@ mod board_review_assets;
 /// 数据面/闸在 nemesis-web board_unavailable（同源）。
 #[cfg(all(feature = "board", feature = "cluster"))]
 mod board_unavailable;
+/// 评审回复等待原语（等待事件化 2026-12-02）：board_wait 工具——本地
+/// 派发 worker 的讨论发帖（post）+ 阻塞等回复（wait，事件唤醒 + 轮询
+/// 兜底 + 预算超时诚实）。注册面：主 loop + 项目 loop（cluster worker
+/// 不装——跨节点事件传导首批不做，内核单点 nemesis_board::wait）。
+#[cfg(all(feature = "board", feature = "cluster"))]
+mod board_wait_tool;
 /// 反向桥客户端（goal：节点显示名 + 反向桥与多设备汇聚，一期）：
 /// 出站连远端中继、hello 握手、退避重连、conn 泵（本机 web server 字节流
 /// 搬运）、access_check 比对。旁路——任何失败不影响本机 dashboard。
@@ -369,6 +379,13 @@ mod tiangong_engine;
 /// 泵 + post_agent 装配入口。
 #[cfg(feature = "tiangong")]
 mod tiangong_gateway;
+/// 无人值守自动放行守卫（BUG 2026-12-03 无人值守看板worker会话不自动挂审批
+/// 放行）：三处无人值守执行窗（本地派发 detached / 集群 B 端 / 主端评审
+/// 取证）给任务会话挂「会话级全部放行」内存态，任务窗 RAII 摘除。消费方
+/// 全在 cluster 面（local_dispatch / cluster_agent / board_review），
+/// 类型面随 nemesis-security——双门同闭。
+#[cfg(all(feature = "cluster", feature = "security"))]
+mod unattended_approval;
 /// vault（计划）：进程级 `vault:<alias>` 解析器注入。
 /// 门控随 nemesis-security（security feature off 时 `vault:` 引用诚实报
 /// "解析器未安装"，明文/env/yaml 链路不受影响）。
@@ -442,6 +459,13 @@ mod mail_plugin_loader;
 /// 邮件通知钩子（B3 消费点静态槽：estop 急停通知 + board 预算熔断通知；
 /// config.mail.json notify 段白名单驱动，缺省静默）。
 mod mail_notify;
+
+/// 安全告警 mail 出口（拦截处置闭环批2）：alert hub "mail" 出口——告警
+/// 事件直写 mail 插件档案库（security 分库 .eml，与框架无关且框架无法
+/// 抹除的证据面）；handle 缺席静默跳过，热装载后自动生效。随 security
+/// feature 裁剪（出口唯一装配点在 services.rs security 闸内）。
+#[cfg(feature = "security")]
+mod gateway_alert_mail;
 
 /// `mail` agent 工具（B4：单工具三 action send/list/read——无 delete，
 /// schema 层面不存在；min_tier=normal 双闸；handle 缺席 = 不注册）。

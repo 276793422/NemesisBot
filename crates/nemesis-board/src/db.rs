@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use std::path::Path;
 
-const SCHEMA_VERSION: i32 = 30;
+const SCHEMA_VERSION: i32 = 33;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS board_meta (
@@ -535,6 +535,82 @@ ALTER TABLE issue ADD COLUMN execution TEXT;
 const SCHEMA_V30: &str = r#"
 ALTER TABLE project ADD COLUMN project_type TEXT NOT NULL DEFAULT 'project-dev';
 "#;
+
+/// v31（评论去 IPC 化，统一异常处置工作流批 4）：`issue_dispatch` 加
+/// 评审产出结构化三列——`fail_class`（worker 失败分类，写回漏斗落）
+/// / `gap_kind`（评审缺口类，评审漏斗落）/ `gaps_json`（跨轮缺口清单
+/// JSON，评审漏斗落）。此前 fail_class 与缺口清单都只经评论文本标记行
+/// 中转（`fail_class: <class>` 行 / 【评审差距】标记段），消费端逐行
+/// parse——评论是人的可读面不是机器 IPC 面；列化后机器消费走列，
+/// 评论降级为人读镜像。全部 NULL-able（旧行 = 无产出，消费端回落
+/// 评论解析——存量单据中途升级零迁移）。
+const SCHEMA_V31: &str = r#"
+ALTER TABLE issue_dispatch ADD COLUMN fail_class TEXT;
+ALTER TABLE issue_dispatch ADD COLUMN gap_kind TEXT;
+ALTER TABLE issue_dispatch ADD COLUMN gaps_json TEXT;
+"#;
+
+/// v32（评论去 IPC 化，统一异常处置工作流批 4）：`challenge_gate` 表——
+/// 挑战入口关闭记录（行在场 = 入口关闭中；`issue_id` 主键 = 每单至多
+/// 一条；`intent_hash` = 关闭时点的源单 intent 指纹锚，现算指纹 ≠ 锚 =
+/// 单据被改过 → 清行重开）。此前 gate 住 `<workspace>/board/
+/// challenge_chains.json` 的 `gates` 段，dispatch prompt 组装侧（无
+/// workspace 根）靠解析「⛔ 挑战入口关闭」评论首行 `chains=N | intent=
+/// HASH` 投影——评论首行成了机器契约。入表后机器消费面三处（bot 受理
+/// 闸 / dispatch 廉价确认段 / 人工重派意图检查）全部走表，评论降级为
+/// 人读通知；存量 JSON `gates` 段由 gateway 启动一次性迁入
+/// （`challenge_chain::migrate_legacy_gates`）。
+const SCHEMA_V32: &str = r#"
+CREATE TABLE IF NOT EXISTS challenge_gate (
+    issue_id    INTEGER PRIMARY KEY REFERENCES issue(id),
+    intent_hash TEXT NOT NULL,
+    chains      INTEGER NOT NULL,
+    closed_at   INTEGER NOT NULL
+);
+"#;
+
+/// v33（评论去 IPC 化，统一异常处置工作流批 4）：接力轮次与挑战诱导两
+/// 张结构化记录表——此前两者的机器事实都只以系统评论文本中转。
+///
+/// `relay_round`：接力确认轮次生命周期（同因 UNSURE 达闸后的换人验证闭
+/// 环）。一行 = 一轮接力：`open`（接力派发成功）→ `confirmed`（后继/
+/// 自继续交付验收通过，本单收货）| `rejected`（接力 worker 判上游方向性
+/// 错误，退回原 worker）。此前靠三条系统评论的 marker 行
+/// （`relay: dispatch` / `relay: reject` / `relay: confirmed`）当生命周期
+/// 锚点：闭合判定/reject 消耗/自继续连续计数/上游回查全部扫评论流——
+/// 评论落了账本没落（或反之）即状态错配，且 marker 行成了机器契约。
+/// 入表后四个判定全部读表；`anchor_comment_id` = 开轮时落的人读通知评论
+/// id（人工介入判据的时序锚：其后出现 admin 评论 = 计数作废），
+/// **不设外键**（评论是镜像面，行存续不绑定镜像存续）。
+///
+/// `challenge_nudge`：挑战诱导段（每单至多一条，`issue_id` 主键，写 =
+/// 覆盖为最新）。四个落板点（普通诱导 / 证据拒因弹回 / 格式弹回 / 最后
+/// 通牒）的评论正文都以「⚡ 挑战诱导（失败第」开头，dispatch 组装靠
+/// `starts_with(marker)` 找最新一条当注入载荷、评审靠 `contains(marker)`
+/// 当「已诱导过」闩——诱导评论的前缀文本同时是闩和载荷载体。入表后闩 =
+/// 行在场、载荷 = 行 `content`；评论降级为人读镜像。
+const SCHEMA_V33: &str = r#"
+CREATE TABLE IF NOT EXISTS relay_round (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    issue_id          INTEGER NOT NULL REFERENCES issue(id),
+    form              TEXT NOT NULL,
+    upstream          TEXT NOT NULL,
+    target            TEXT NOT NULL,
+    self_round        INTEGER NOT NULL DEFAULT 0,
+    state             TEXT NOT NULL,
+    anchor_comment_id INTEGER NOT NULL,
+    created_at        INTEGER NOT NULL,
+    closed_at         INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_relay_round_issue ON relay_round (issue_id, id);
+
+CREATE TABLE IF NOT EXISTS challenge_nudge (
+    issue_id   INTEGER PRIMARY KEY REFERENCES issue(id),
+    content    TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+"#;
+
 /// migrate_step + 成功日志 `[BoardStore] {note}`，门面按序跳过已应用步）。
 const fn mig(
     version: i32,
@@ -682,6 +758,21 @@ static BOARD_MIGRATIONS: &[nemesis_utils::sqlite_preflight::Migration] = &[
         30,
         SCHEMA_V30,
         "Database migrated to v30 (project type: project.project_type, immutable after create)",
+    ),
+    mig(
+        31,
+        SCHEMA_V31,
+        "Database migrated to v31 (dispatch review outcome columns: fail_class/gap_kind/gaps_json)",
+    ),
+    mig(
+        32,
+        SCHEMA_V32,
+        "Database migrated to v32 (challenge gate table: challenge_gate)",
+    ),
+    mig(
+        33,
+        SCHEMA_V33,
+        "Database migrated to v33 (relay round + challenge nudge tables: relay_round, challenge_nudge)",
     ),
 ];
 

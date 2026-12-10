@@ -19,7 +19,8 @@
 //! - 远端状态只在**变化**时应用（trigger/release 幂等，但避免无谓唤醒
 //!   agent loop 的 watch 订阅者）；
 //! - 急停生效延迟上界 ≈ 轮询间隔（POLL_SECS）+ 一轮 LLM 内的检查点
-//!   间隔（loop 顶 + 工具 dispatch 双检查点）。
+//!   间隔（loop 顶 + 工具 dispatch 双检查点）；engage 先于本进程启动时
+//!   首轮立即探测，不进首窗等待（BUG-20261210-013）。
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -131,9 +132,9 @@ async fn poll_with(
     Ok(v.get("engaged").and_then(|e| e.as_bool()))
 }
 
-/// 启动后台跟随任务：每 [`POLL_SECS`] 秒发现 + 轮询 + 镜像，直到进程
-/// 退出。日志走 stderr（stdio 协议通道纪律），且只在**状态翻转**时
-/// 打印（不刷屏）。
+/// 启动后台跟随任务：首轮立即发现 + 轮询 + 镜像（BUG-20261210-013），
+/// 此后每 [`POLL_SECS`] 秒一轮，直到进程退出。日志走 stderr（stdio
+/// 协议通道纪律），且只在**状态翻转**时打印（不刷屏）。
 pub fn spawn(
     estop: Arc<nemesis_agent::estop::EstopState>,
     home: std::path::PathBuf,
@@ -144,17 +145,24 @@ pub fn spawn(
         let mut announced_following = false;
         let mut announced_unreachable = false;
         let mut announced_shape_broken = false;
+        let mut first = true;
         loop {
-            // BUG-20261115-023：终态令牌等待点——cancel 后 break 不再
-            // re-park timer（家族纪律见 shutdown.rs 模块文档）。
-            if !terminal_loop_tick(
-                terminal_cancel_token(),
-                tokio::time::sleep(Duration::from_secs(POLL_SECS)),
-            )
-            .await
-            {
-                break;
+            if !first {
+                // BUG-20261115-023：终态令牌等待点——cancel 后 break 不再
+                // re-park timer（家族纪律见 shutdown.rs 模块文档）。
+                if !terminal_loop_tick(
+                    terminal_cancel_token(),
+                    tokio::time::sleep(Duration::from_secs(POLL_SECS)),
+                )
+                .await
+                {
+                    break;
+                }
             }
+            // 首轮跳过等待立即探测（BUG-20261210-013）：sleep-first 让
+            // 「先 engage 后启动」的急停在首个 POLL_SECS 窗口不可见，
+            // 短任务（headless 常态 ~2s 跑完）整程躲过镜像 = 旁路窗口。
+            first = false;
             let Some(target) = discover(&home) else {
                 if announced_following {
                     eprintln!("estop-follower: gateway state 消失（停机？），等待重新发现");

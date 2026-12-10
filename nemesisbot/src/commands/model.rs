@@ -50,6 +50,15 @@ pub enum ModelAction {
         /// 能力；Omit = 走解析链（探针 > 名字关键词 > 默认放行）。
         #[arg(long)]
         vision: Option<String>,
+        /// 敏感级路由声明（#28）：public | internal | sensitive。声明该模型
+        /// 允许处理的最高数据敏感级；Omit/empty/auto = 不声明（不设限）。
+        /// 消费点：security.data_routing 开启时的入站路由闸。
+        #[arg(long)]
+        data_class: Option<String>,
+        /// 数据驻留区域申报（#27，自由文本如 cn/eu/local）。residency 闸
+        /// 开启时未申报 = 目的地未知 = 违规；Omit = 不申报。
+        #[arg(long)]
+        region: Option<String>,
         /// 供应商合规档案：备案号（国标批 4 透明记录键，evidence pack 导出）。
         #[arg(long)]
         vendor_filing: Option<String>,
@@ -117,6 +126,21 @@ pub enum ModelAction {
         name: String,
         /// One of: auto | yes | no（别名 true/false）
         vision: String,
+    },
+    /// 敏感级路由声明（BUG-20261210-015 入口补齐）：public | internal |
+    /// sensitive。声明该模型允许处理的最高数据敏感级（security.data_routing
+    /// 开启时入站路由闸比对请求敏感级）；auto 或空串清除回不设限。
+    SetDataClass {
+        name: String,
+        /// One of: auto | public | internal | sensitive
+        class: String,
+    },
+    /// 数据驻留区域申报（BUG-20261210-015 入口补齐，自由文本如 cn/eu/
+    /// local）。residency 闸开启时未申报 = 目的地未知 = 违规；空串清除申报。
+    SetRegion {
+        name: String,
+        /// 自由文本区域名（如 cn / eu / local），空串清除
+        region: String,
     },
     /// per-model 绝对压缩点（compact_context_tokens）：设 N =
     /// 上下文到 N token 即压缩（不乘比例，解决「1M 模型但 200K 压一次」）；
@@ -238,6 +262,8 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             role,
             stream,
             vision,
+            data_class,
+            region,
             vendor_filing,
             vendor_agreement,
             vendor_data_source,
@@ -326,13 +352,30 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                 entry["api_key"] = serde_json::Value::String(k.clone());
             }
             if let Some(b) = &base {
-                entry["api_base"] = serde_json::Value::String(b.clone());
+                // BUG-20261210-017：--base 写入闸（update_field api_base 臂
+                // 同源）——非 http(s):// 端点写入期 loud 拒绝，不再拖到首轮
+                // LLM 调用晚失败；空串 = 未设语义不落键（显式 flag 不触发
+                // 家族预设回退）。
+                let b = b.trim();
+                nemesis_config::proxy_file::validate_model_api_base_write(b)
+                    .map_err(anyhow::Error::msg)?;
+                if !b.is_empty() {
+                    entry["api_base"] = serde_json::Value::String(b.to_string());
+                }
             } else if let Some(p) = preset {
                 // 未给 --base：家族预设端点自动补上（显式 flag 恒优先）。
                 entry["api_base"] = serde_json::Value::String(p.api_base.to_string());
             }
             if let Some(p) = &proxy {
-                entry["proxy"] = serde_json::Value::String(p.clone());
+                // BUG-20261210-017：--proxy 写入闸（update_field proxy 臂同
+                // 源）——socks:// 等不支持 scheme 写入期 loud 拒绝，不等
+                // provider 构造期 warn 回落直连制造「以为走了代理」假象。
+                let p = p.trim();
+                nemesis_config::proxy_file::validate_model_proxy_write(p)
+                    .map_err(anyhow::Error::msg)?;
+                if !p.is_empty() {
+                    entry["proxy"] = serde_json::Value::String(p.to_string());
+                }
             }
             if let Some(a) = &auth {
                 entry["auth_method"] = serde_json::Value::String(a.clone());
@@ -373,6 +416,45 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                     entry["vision"] = serde_json::Value::String(p);
                 }
                 // Ok(None)（auto/空串显式传入）与缺省同形：不写键走解析链。
+            }
+            // 敏感级路由声明（BUG-20261210-015 入口补齐）：归一走单一真相源
+            // normalize_data_class_write（与 CLI set-data-class / web
+            // update_field / 读取侧 parse_data_class_field 同源值集）。消费面
+            // （chat_guard_scan 路由闸）随合规增强包编译裁剪——vendor 三键
+            // 同款闸：compliance 关时显式 flag loud 拒绝（机制随包裁剪，flag
+            // 是当次意志，不接受静默忽略——静默收键 = 以为设了闸其实放行）；
+            // 空串/auto 归一为清除与缺省同形不写键，两态构建均无害放行。
+            #[cfg(not(feature = "compliance"))]
+            {
+                if data_class.is_some() || region.is_some() {
+                    anyhow::bail!(
+                        "--data-class/--region require a compliance-feature build (security-compliance)"
+                    );
+                }
+            }
+            #[cfg(feature = "compliance")]
+            {
+                if let Some(dc) = &data_class {
+                    let normalized = nemesis_types::capability::normalize_data_class_write(
+                        &serde_json::json!(dc),
+                    )
+                    .map_err(|e| anyhow::anyhow!("Invalid --data-class value '{}'. {}", dc, e))?;
+                    if let Some(c) = normalized {
+                        entry["data_class"] = serde_json::Value::String(c);
+                    }
+                }
+                // 数据驻留区域申报（BUG-20261210-015 入口补齐）：自由文本
+                // trim 落盘；空串不写键 = 不申报（residency 闸开启时按违规
+                // 处置）。
+                if let Some(rg) = &region {
+                    let normalized = nemesis_types::capability::normalize_region_write(
+                        &serde_json::json!(rg),
+                    )
+                    .map_err(|e| anyhow::anyhow!("Invalid --region value '{}'. {}", rg, e))?;
+                    if let Some(r) = normalized {
+                        entry["region"] = serde_json::Value::String(r);
+                    }
+                }
             }
             // 供应商合规档案三键（国标批 4）：CLI 记录入口。compliance 开：
             // 非空 trim 落盘（raw extra flatten 通道，typed round-trip 不丢
@@ -1176,6 +1258,115 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                 );
             } else {
                 anyhow::bail!("Model not found: {}", name);
+            }
+        }
+        ModelAction::SetDataClass { name, class } => {
+            // 合规增强包闸（BUG-20261210-015）：消费面（chat_guard_scan 路由
+            // 闸）随 security-compliance 编译裁剪——裁剪态 loud 拒绝子命令
+            // （机制随包裁剪，静默收键 = 以为设了闸其实放行）。
+            #[cfg(not(feature = "compliance"))]
+            {
+                anyhow::bail!(
+                    "敏感级路由声明（data_class）属合规增强包：模型 {} (值 {}) 未能设置——当前构建未编译 security-compliance feature，子命令不可用",
+                    name,
+                    class
+                );
+            }
+            #[cfg(feature = "compliance")]
+            {
+                if name.trim().is_empty() {
+                    anyhow::bail!("模型名不能为空");
+                }
+                if !cfg_path.exists() {
+                    anyhow::bail!("Configuration not found.");
+                }
+                // 归一走统一定义 normalize_data_class_write（与 model add
+                // --data-class / web update_field / 读取侧 parse_data_class_field
+                // 同源值集）：auto/空串清除（移键落盘——键缺席 = 不设限），三值
+                // 归一 canonical 小写写盘，未知值 loud 拒绝——flag 是用户当次
+                // 意志，不静默纠偏（读取侧宽容落 None 是既有数据容忍，不接受
+                // 新写入）。每轮 config mtime 重读，下一轮生效。
+                let normalized = nemesis_types::capability::normalize_data_class_write(
+                    &serde_json::json!(class),
+                )
+                .map_err(|e| anyhow::anyhow!("Invalid data_class value '{}'. {}", class, e))?;
+                let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
+                let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
+                let updated = update_model_entry(&mut cfg, &name, |e| {
+                    match normalized.clone() {
+                        Some(c) => e["data_class"] = serde_json::Value::String(c),
+                        None => {
+                            // 清除 = 移键（写 Null 会留 `"key": null` 字节垃圾）。
+                            if let Some(obj) = e.as_object_mut() {
+                                obj.remove("data_class");
+                            }
+                        }
+                    }
+                });
+                if updated {
+                    // 统一原子写入。
+                    write_config_atomic(&cfg_path, &cfg)?;
+                    let shown = normalized.unwrap_or_else(|| "auto(清除)".to_string());
+                    println!(
+                        "✓ {} → data_class={} (每轮 config 重读，下一轮生效)",
+                        name, shown
+                    );
+                } else {
+                    anyhow::bail!("Model not found: {}", name);
+                }
+            }
+        }
+        ModelAction::SetRegion { name, region } => {
+            // 合规增强包闸（BUG-20261210-015）：消费面（chat_guard_scan
+            // residency 闸）随 security-compliance 编译裁剪——裁剪态 loud
+            // 拒绝子命令（机制随包裁剪，静默收键 = 以为申报了其实未申报）。
+            #[cfg(not(feature = "compliance"))]
+            {
+                anyhow::bail!(
+                    "数据驻留区域申报（region）属合规增强包：模型 {} (值 {}) 未能申报——当前构建未编译 security-compliance feature，子命令不可用",
+                    name,
+                    region
+                );
+            }
+            #[cfg(feature = "compliance")]
+            {
+                if name.trim().is_empty() {
+                    anyhow::bail!("模型名不能为空");
+                }
+                if !cfg_path.exists() {
+                    anyhow::bail!("Configuration not found.");
+                }
+                // 归一走统一定义 normalize_region_write（与 model add --region /
+                // web update_field 同源）：自由文本 trim 落盘，空串清除（移键
+                // 落盘）。无值集约束——允许集比对在 residency 闸内大小写不敏感。
+                // 每轮 config mtime 重读，下一轮生效。
+                let normalized =
+                    nemesis_types::capability::normalize_region_write(&serde_json::json!(region))
+                        .map_err(|e| anyhow::anyhow!("Invalid region value '{}'. {}", region, e))?;
+                let data = nemesis_utils::fsutil::read_config_string(&cfg_path)?;
+                let mut cfg: serde_json::Value = serde_json::from_str(&data)?;
+                let updated = update_model_entry(&mut cfg, &name, |e| {
+                    match normalized.clone() {
+                        Some(r) => e["region"] = serde_json::Value::String(r),
+                        None => {
+                            // 清除 = 移键（写 Null 会留 `"key": null` 字节垃圾）。
+                            if let Some(obj) = e.as_object_mut() {
+                                obj.remove("region");
+                            }
+                        }
+                    }
+                });
+                if updated {
+                    // 统一原子写入。
+                    write_config_atomic(&cfg_path, &cfg)?;
+                    let shown = normalized.unwrap_or_else(|| "(清除)".to_string());
+                    println!(
+                        "✓ {} → region={} (每轮 config 重读，下一轮生效)",
+                        name, shown
+                    );
+                } else {
+                    anyhow::bail!("Model not found: {}", name);
+                }
             }
         }
         ModelAction::SetCompactContext { name, tokens } => {

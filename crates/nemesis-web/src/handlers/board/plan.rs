@@ -57,13 +57,17 @@ pub(super) fn issue_needs_attention(store: &BoardStore, issue: &nemesis_board::I
 // 拆解的确定性/效果面（消费经 glob 解析，无漂移）。
 
 /// 项目收口资格的实单全集（BUG 2026-12-01 扁平树兼容，单一真相源）：
-/// 项目全部非伞单单据（**不限深度**）。旧口径取「顶层实单」——隐含
-/// 「层级树 + 父单收口闸保证子树闭包」前提；伞单直挂实单的扁平树
+/// 项目全部非伞单、非辅助单单据（**不限深度**）。旧口径取「顶层实单」——
+/// 隐含「层级树 + 父单收口闸保证子树闭包」前提；伞单直挂实单的扁平树
 ///（planner 把全部子单直挂伞单）顶层实单为空，四处资格闸同死
 ///（eligible 恒 false / retrigger 报无顶层实单 / 评审防御复核 WARN 跳过 /
 /// 启动重放跳过）→ 项目收口永不发车。实单全集对健康层级树是等价超集
 ///（父单收口闸保证顶层 done ⇒ 子树终态闭包，多出的实单必已 done），
 /// 对扁平树是唯一正确的资格面。
+/// 处置链重设计批 2（缺陷③同族）：辅助单（[`is_auxiliary_issue`]）同步
+/// 排除——修订单/涟漪单/补救单挂在实单下方，收场终态（应用成功/失败
+/// 取消）不代表业务进度；混入会把挑战链正常收尾误判成范围缺口（计算器
+/// 击杀链「18 张 cancelled」注记污染源之一）。
 pub fn project_real_issues(store: &Arc<BoardStore>, project_id: i64) -> Vec<nemesis_board::Issue> {
     store
         .list_issues(&nemesis_board::models::IssueFilter {
@@ -72,8 +76,20 @@ pub fn project_real_issues(store: &Arc<BoardStore>, project_id: i64) -> Vec<neme
         })
         .unwrap_or_default()
         .into_iter()
-        .filter(|i| !is_umbrella_issue(i))
+        .filter(|i| !is_umbrella_issue(i) && !is_auxiliary_issue(i))
         .collect()
+}
+
+/// 辅助单判定（处置链重设计批 2，单一真相源）：修订单/涟漪对账单/补救
+/// 子单（origin 四类，[`nemesis_board::is_auxiliary_child_origin`]）∪
+/// 返工单（无 origin 标记，仅标题前缀「返工：」识别——evidence.rs /
+/// parent_project.rs 计数先例同款双前缀）。辅助单是挂载在执行单下方的
+/// 临时工序：其终态不代表业务进度，父单/项目收口判定、周期对账治愈
+/// 签名一律排除（消费面：[`project_real_issues`]、cascade.rs
+/// sync_one_parent / reconcile_parent_status_all、nemesisbot 侧
+/// parent_project.rs 收口判定——跨 crate，须 pub）。
+pub fn is_auxiliary_issue(issue: &nemesis_board::Issue) -> bool {
+    nemesis_board::is_auxiliary_issue(issue)
 }
 
 /// 项目收口触发的聚合前置检查（纯 store 查询；单测直测）：项目存在、
@@ -98,10 +114,28 @@ pub fn project_completion_eligible(store: &Arc<BoardStore>, project_id: i64) -> 
         return false;
     }
     let reals = project_real_issues(store, project_id);
-    !reals.is_empty()
-        && reals
+    if reals.is_empty()
+        || !reals
             .iter()
             .all(|p| matches!(p.status, IssueStatus::Done | IssueStatus::Cancelled))
+    {
+        return false;
+    }
+    // 技术总监机制计划批 5（收口判据归位）：任一实单最新测试结论 = FAIL
+    // → 不 eligible（计算器 3 形态封死——黑盒验收不通过的项目不可能
+    // completed；修复后复测 PASS = 最新结论覆盖 → 资格恢复）。评审单
+    //（[REVIEW] 声明，BUG 2026-12-08）在扫描器内跳过：结论对象是被评审
+    // 文档，FAIL 是评审正常产出，不挡收口。
+    // 标准有效性闸批 5：BLOCKED（环境/权限不可验证受阻）同样挡收口——
+    // 「受阻」不是「通过」，未验证项目不得假 completed（受阻单的处置
+    // 走批 5 情况 A/B 分流：自动修订或停车交人，收口闸只管不假绿）。
+    let verdicts = nemesis_board::scan_project_test_verdicts(store, project_id);
+    if verdicts.iter().any(|(_, v, _)| {
+        *v == nemesis_board::TestVerdict::Fail || *v == nemesis_board::TestVerdict::Blocked
+    }) {
+        return false;
+    }
+    true
 }
 
 /// 伞单判定（容器单；修复2 单一真相源）：origin_type=project 的顶层
@@ -115,19 +149,22 @@ pub fn is_umbrella_issue(issue: &nemesis_board::Issue) -> bool {
         .is_some_and(|o| o.origin_type == "project")
 }
 
-/// 项目收口触发面：顶层父单落 done 时调用（on_issue_settled 与
-/// review_parent_issue PASS→done 两条路径）。前置检查不过 = no-op；
+/// 项目收口触发面：**任何单落定**（done/cancelled）时调用（on_issue_settled
+/// 与 review_parent_issue PASS→done 两条路径）。前置检查不过 = no-op；
 /// 过了才 fire hook（旗标判定在 hook 内）。
 /// B1.5 零 cfg 纪律解除 cfg 门（store-only 体 + 钩子槽，回灌接缝消费）。
+/// BUG 2026-12-07 时序缺口根修：触发面从「只有顶层父单落 done」扩展为
+/// 「任何单落定都检查项目资格」——此前竞态窗口（顶层父单先收口、返工/
+/// 复审链生子单后收场）会永久错过唯一触发事件：子单收场只向上 sync 父单
+/// （父单已终态早退），项目收口面再无人走到，全终态项目挂 in_progress 且
+/// 零指引（指路评论代码在场却永不执行）。幂等由下游保证：旗标关臂 marker
+/// 评论同项目一次；旗标开臂评审内部「已收口跳过」+ estop/封存闸。
 pub fn notify_project_review_on_parent_done(store: &Arc<BoardStore>, issue_id: i64) {
     let Ok(issue) = store.get_issue(issue_id) else {
         return;
     };
-    // 只有顶层父单是项目收口的触发面（子单 done 走父单聚合）。
-    let Some(project_id) = (issue.parent_issue_id.is_none())
-        .then_some(issue.project_id)
-        .flatten()
-    else {
+    // 无项目归属（主工作区散单）不触发；顶层/子单/伞单落定都进资格检查。
+    let Some(project_id) = issue.project_id.filter(|v| *v > 0) else {
         return;
     };
     if !project_completion_eligible(store, project_id) {
@@ -380,8 +417,21 @@ pub async fn project_resume(
             continue;
         }
         // FINDING B：查询失败保守=视为父单（不落叶子恢复派发；对齐下行保守默认）。
-        if has_children_conservative(store.list_children(issue.id)) {
-            continue; // 父单：恢复作用在叶子派发单元。
+        // 辅助子单过滤（零停车）：修订单/涟漪单/补救单不算业务子单——仅挂
+        // 辅助子单的源单仍是叶子派发单元。
+        let has_business_children =
+            has_children_conservative(store.list_children(issue.id).map(|children| {
+                children
+                    .into_iter()
+                    .filter(|c| {
+                        !c.origin.as_ref().is_some_and(|o| {
+                            nemesis_board::is_auxiliary_child_origin(&o.origin_type)
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        if has_business_children {
+            continue; // 父单：恢复作用在叶子派发单元（仅挂辅助子单的源单仍是叶子）。
         }
         if store.has_active_dispatch(issue.id).unwrap_or(true) {
             continue; // 查询失败保守=视为有在途（不重复派）。
@@ -598,6 +648,7 @@ fn plan_preview_json(plan_id: &str, p: &PlanPreview, now: std::time::Instant) ->
             })
             .collect::<Vec<_>>(),
         "downgrades": p.downgrades,
+        "scope_expansions": p.scope_expansions,
         "created_ms": elapsed_ms,
         "ttl_remaining_secs": PLAN_TTL.as_secs().saturating_sub(elapsed_ms / 1000),
     })
@@ -785,6 +836,14 @@ pub(super) async fn board_resume(
         .read()
         .clone()
         .ok_or("agent 未运行，无法执行续做")?;
+    // 急停 Loud 闸（恢复统一入口批 3：人工直接入口显式报错形态——bot 内
+    // 部恢复路径 estop 中走停车场接力，这里 web 侧够不到 bot 停车场，
+    // 受理了也发不了车，诚实拒绝优于假受理）。
+    if let Some(estop) = ctx.state.estop.as_ref()
+        && estop.is_engaged()
+    {
+        return Err("急停（estop）生效中，续做暂不受理——释放急停后重试".into());
+    }
     let issue = if let Ok(number) = get_str(data, "number") {
         store.get_issue_by_number(&number)?
     } else if let Some(id) = data.get("id").and_then(|v| v.as_i64()) {
@@ -843,7 +902,22 @@ pub(super) async fn board_resume(
                     "[Board] board.resume {number} 完成（{} 字）",
                     text.chars().count()
                 );
-                format!("🔄 停车续做（board.resume）完成：\n\n{text}")
+                // 续做结论落**新交付记录**（NB-49 死循环根修二段 B）：语义
+                // 评审读「最新一次交付」（CommentType::Delivery 最新一条，
+                // 按 ctype 取不按作者过滤）——ops 续做只落系统评论不产新
+                // 交付时，重评输入仍是修复前旧交付（旧升级声明永久带偏
+                // 语义评审，锚点全过也判 FAIL）。作者 = system("board")：
+                // system 交付语义 = 续做回流（非 worker 冒名）。
+                if let Err(e) = store.add_comment(nemesis_board::NewComment {
+                    issue_id,
+                    author: nemesis_board::Actor::system("board"),
+                    content: text.clone(),
+                    parent_id: None,
+                    ctype: nemesis_board::CommentType::Delivery,
+                }) {
+                    tracing::warn!("[Board] board.resume {number} 续做交付评论落库失败：{e}");
+                }
+                format!("{}\n\n{text}", nemesis_board::RECOVERY_RESUME_DONE)
             }
             Err(e) => {
                 tracing::warn!("[Board] board.resume {number} 执行失败：{e}");
@@ -865,6 +939,13 @@ pub(super) async fn board_resume(
         "[Board] board.resume issue={} by {actor_info} 受理（后台执行）",
         issue.number
     );
+    // 受理即归档旧停车档案（恢复类动作收口，issue.dispatch 确认 /
+    // issue.plan 确认 / reopen 族同款）：needs_human 队列以「活跃档案在场」
+    // 为「在等人」判据——续做已发车 = 机器在管，徽标必须让位，否则看板
+    // 「等我决策」与「续做结论已落评论」并存自相矛盾。续做失败由评审重停
+    // （park_with_handoff 重写活跃档案）自动回队，失败回归可见。档案内容
+    // 已读入续做提示词，archive/ 带时间戳副本不丢现场。
+    archive_handoff_best_effort(&issue.number);
     Ok(Some(serde_json::json!({
         "accepted": true,
         "issue": issue.number,
@@ -1003,6 +1084,7 @@ pub fn confirm_plan(
         store,
         candidates,
         backend_of,
+        &crate::handlers::experts::live_experts_roster(),
         parent,
         subs,
         actor,

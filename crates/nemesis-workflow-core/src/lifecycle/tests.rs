@@ -263,8 +263,16 @@ fn 触发源矩阵_停车去重候选到波派发父单联动() {
     let (_parent, child) = parent_with_planner_child(&store, "矩阵");
 
     // 波1：零候选 + notify_park=true → 停车（候选 1、派 0、败 0）。
-    let r =
-        sweep_parked_dispatches_core(None, &store, &[], &noop_backend_of, false, &actor(), true);
+    let r = sweep_parked_dispatches_core(
+        None,
+        &store,
+        &[],
+        &noop_backend_of,
+        &[],
+        false,
+        &actor(),
+        true,
+    );
     assert_eq!(r, (1, 0, 0), "波1 应停车：{r:?}");
     let comments = store.list_comments(child.id).expect("comments");
     assert_eq!(comments.len(), 1, "波1 应落一条 ⏸ 停车评论");
@@ -280,8 +288,16 @@ fn 触发源矩阵_停车去重候选到波派发父单联动() {
     assert_eq!(parent.status, IssueStatus::Blocked, "停车应联动父单受阻");
 
     // 波2：重复 sweep → ⏸ 去重（评论数不变，不每 tick 刷屏）。
-    let r =
-        sweep_parked_dispatches_core(None, &store, &[], &noop_backend_of, false, &actor(), true);
+    let r = sweep_parked_dispatches_core(
+        None,
+        &store,
+        &[],
+        &noop_backend_of,
+        &[],
+        false,
+        &actor(),
+        true,
+    );
     assert_eq!(r, (1, 0, 0), "波2 仍是停车候选：{r:?}");
     assert_eq!(
         store.list_comments(child.id).expect("comments").len(),
@@ -296,6 +312,7 @@ fn 触发源矩阵_停车去重候选到波派发父单联动() {
         &store,
         &one_worker_candidates(),
         &backend_of_b35,
+        &[],
         false,
         &actor(),
         true,
@@ -358,8 +375,16 @@ fn 停车评论_后端闸补救指引() {
         .expect("钉集群档（子单）");
 
     // 零候选停车 → ⏸ 评论附后端闸补救指引。
-    let r =
-        sweep_parked_dispatches_core(None, &store, &[], &noop_backend_of, false, &actor(), true);
+    let r = sweep_parked_dispatches_core(
+        None,
+        &store,
+        &[],
+        &noop_backend_of,
+        &[],
+        false,
+        &actor(),
+        true,
+    );
     assert_eq!(r, (1, 0, 0), "零候选应停车：{r:?}");
     let comments = store.list_comments(child.id).expect("comments");
     assert_eq!(comments.len(), 1, "应落一条 ⏸ 停车评论");
@@ -375,8 +400,16 @@ fn 停车评论_后端闸补救指引() {
     // 对照：无闸单（required_backend 空）的停车评论不含指引段。
     let store2 = open_store("lifecycle-no-hint");
     let (_p, child2) = parent_with_planner_child(&store2, "无指引");
-    let r =
-        sweep_parked_dispatches_core(None, &store2, &[], &noop_backend_of, false, &actor(), true);
+    let r = sweep_parked_dispatches_core(
+        None,
+        &store2,
+        &[],
+        &noop_backend_of,
+        &[],
+        false,
+        &actor(),
+        true,
+    );
     assert_eq!(r, (1, 0, 0), "零候选应停车：{r:?}");
     let c2 = &store2.list_comments(child2.id).expect("comments")[0].content;
     assert!(!c2.contains("若为后端闸"), "无闸单不得带后端闸指引：{c2}");
@@ -396,6 +429,7 @@ fn 封存闸_llm_frozen短路零副作用() {
         &store,
         &one_worker_candidates(),
         &backend_of_b35,
+        &[],
         true,
         &actor(),
         true,
@@ -422,6 +456,7 @@ fn 封存闸_llm_frozen短路零副作用() {
         &store,
         &one_worker_candidates(),
         &backend_of_b35,
+        &[],
         false,
         &actor(),
         true,
@@ -456,6 +491,7 @@ fn 并发双波_串行闸恰好一次派发() {
                 &store,
                 &candidates,
                 &backend_of_b35,
+                &[],
                 false,
                 &actor(),
                 true,
@@ -467,6 +503,7 @@ fn 并发双波_串行闸恰好一次派发() {
                 &store,
                 &candidates,
                 &backend_of_b35,
+                &[],
                 false,
                 &actor(),
                 true,

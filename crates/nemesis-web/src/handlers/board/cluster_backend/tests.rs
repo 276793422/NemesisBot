@@ -77,6 +77,7 @@ fn req(target: &str) -> DispatchRequest {
         prev_status: nemesis_board::IssueStatus::Backlog,
         prev_assignee: None,
         prev_assignee_id: None,
+        board_unattended: false,
     }
 }
 
@@ -222,4 +223,48 @@ fn 注册多槽_混源归属路由() {
         Some("local".into())
     );
     clear_execution_backends();
+}
+
+// ---- 无人值守自动放行旗标下行（BUG 2026-12-03）----
+
+#[test]
+fn begin载荷无人值守旗标下行_关时键缺席() {
+    let cluster = make_cluster();
+    seed_peer(&cluster, "node-a", "A", NodeStatus::Online);
+    let backend =
+        ClusterExecutionBackend::new_with_store(cluster.clone(), make_store("unattended"));
+
+    // true → begin（submit_peer_chat 纯内存铸造）mints 的任务 payload 顶层
+    // 带 board_unattended=true（B 端 peer_chat_handler 按它挂放行守卫）。
+    let mut r = req("node-a");
+    r.board_unattended = true;
+    let task_id = backend.begin(&r).expect("begin 纯内存铸造");
+    let minted = cluster
+        .task_manager()
+        .get_task(&task_id)
+        .expect("begin 后任务必须已铸造");
+    assert_eq!(
+        minted.payload.get("board_unattended"),
+        Some(&serde_json::json!(true))
+    );
+
+    // false → 键**缺席**（不是 false）：wire 面最小化，旧 B 端无键可读，
+    // 兼容语义与「缺键 = None = 旧行为」对齐。
+    let task_id_plain = backend.begin(&req("node-a")).expect("begin 第二铸");
+    let plain = cluster
+        .task_manager()
+        .get_task(&task_id_plain)
+        .expect("第二铸必须在场");
+    assert_eq!(
+        plain.payload.get("board_unattended"),
+        None,
+        "旗标关 = 键缺席（旧 B 端兼容最小面）"
+    );
+
+    // submit 臂 wire 键与 begin 臂同一 `req.board_unattended` 驱动（两条
+    // 独立 `if req.board_unattended` 注入同形字面量）——bare cluster 无
+    // RPC client，submit 在载荷组装后即 fail-closed Err，wire 包不可内省；
+    // 本测试断言 begin 面直接钉住，submit 面由同 flag 同形注入保证。
+    let _ = backend.cancel(&task_id, "测试收尾");
+    let _ = backend.cancel(&task_id_plain, "测试收尾");
 }

@@ -35,6 +35,169 @@ pub(super) async fn issue_dispatch(
     // F-：急停中拒绝发车（护栏，最便宜也最根本的一闸先行）。
     refuse_dispatch_when_estopped(ctx)?;
     let data = data.ok_or("missing data")?;
+    let confirm_intent = data
+        .get("confirm_intent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    manual_dispatch_with_intent_gate(store, actor, ctx, &data, confirm_intent, false).await
+}
+
+/// C 线意图哈希判定输入快照（挑战回路批 6）：停车档案/入口关闭锚/终结
+/// 链数——判定所需的全部读面一次取齐（纯读不落盘）。
+#[cfg(feature = "cluster")]
+struct ManualResumeInputs {
+    parked_intent_hash: Option<String>,
+    gate_intent_hash: Option<String>,
+    terminal_chain_count: usize,
+}
+
+/// C 线判定输入读取。入口关闭锚读 board.db `challenge_gate` 表（批4-4
+/// 评论去 IPC 化——与 workspace 在场与否无关；读失败按无锚降级 +
+/// warn，判定落到各自的保守臂）。停车档案/终结链数随 workspace 走，
+/// workspace 缺席 = None/0（单测/极简装配诚实降级为旧无警告行为）。
+#[cfg(feature = "cluster")]
+fn manual_resume_inputs(
+    store: &BoardStore,
+    workspace: Option<&str>,
+    issue: &nemesis_board::Issue,
+) -> ManualResumeInputs {
+    let gate_intent_hash = match store.challenge_gate_of(issue.id) {
+        Ok(Some(gate)) => Some(gate.intent_hash),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(
+                "[Board] issue {} 入口关闭记录读取失败，按无锚降级：{e}",
+                issue.number
+            );
+            None
+        }
+    };
+    match workspace {
+        Some(ws) => {
+            let ledger = nemesis_board::ChallengeChainLedger::load(std::path::Path::new(ws));
+            let parked =
+                nemesis_board::handoff::read_handoff(std::path::Path::new(ws), &issue.number)
+                    .ok()
+                    .and_then(|doc| {
+                        nemesis_board::handoff::handoff_intent_hash(&doc).map(str::to_string)
+                    });
+            ManualResumeInputs {
+                parked_intent_hash: parked,
+                gate_intent_hash,
+                terminal_chain_count: ledger.terminal_chain_count(issue.id),
+            }
+        }
+        None => ManualResumeInputs {
+            parked_intent_hash: None,
+            gate_intent_hash,
+            terminal_chain_count: 0,
+        },
+    }
+}
+
+/// 意图指纹 8 字符短形态（审计评论人读；全文在停车档案 JSON）。
+#[cfg(feature = "cluster")]
+fn short_hash(h: &str) -> String {
+    h.chars().take(8).collect()
+}
+
+/// C 线确认拦截载荷（前端弹确认框后带 `confirm_intent: true` 重发）。
+#[cfg(feature = "cluster")]
+fn confirmation_payload(
+    store: &BoardStore,
+    issue: &nemesis_board::Issue,
+    check: &nemesis_board::ManualResumeIntentCheck,
+) -> Result<serde_json::Value, String> {
+    let (reason, message) = match check {
+        nemesis_board::ManualResumeIntentCheck::IntentChanged { message, .. } => {
+            ("intent_changed", message.clone())
+        }
+        nemesis_board::ManualResumeIntentCheck::UnchangedWithTerminalChain { message, .. } => {
+            ("unchanged_with_terminal_chain", message.clone())
+        }
+        nemesis_board::ManualResumeIntentCheck::Clear => {
+            return Err("内部错误：Clear 不产生确认载荷".into());
+        }
+    };
+    let mut payload = serde_json::json!({
+        "confirmation_required": true,
+        "require": "confirm_intent",
+        "reason": reason,
+        "message": message,
+        "issue": issue_to_view(store, issue)?,
+    });
+    if let nemesis_board::ManualResumeIntentCheck::IntentChanged {
+        parked_hash,
+        current_hash,
+        ..
+    } = check
+    {
+        payload["parked_intent_hash"] = serde_json::Value::String(parked_hash.clone());
+        payload["current_intent_hash"] = serde_json::Value::String(current_hash.clone());
+    }
+    if let nemesis_board::ManualResumeIntentCheck::UnchangedWithTerminalChain {
+        terminal_chain_count,
+        ..
+    } = check
+    {
+        payload["terminal_chain_count"] = serde_json::json!(terminal_chain_count);
+    }
+    Ok(payload)
+}
+
+/// C 线确认审计评论（确认重派留痕——人工决策点进单据时间线）。
+#[cfg(feature = "cluster")]
+fn record_confirm_audit(
+    store: &BoardStore,
+    issue_id: i64,
+    check: &nemesis_board::ManualResumeIntentCheck,
+) {
+    let note = match check {
+        nemesis_board::ManualResumeIntentCheck::IntentChanged {
+            parked_hash,
+            current_hash,
+            ..
+        } => format!(
+            "🧭 人工重派确认：需求已变化（intent {} → {}），按新需求重派",
+            short_hash(parked_hash),
+            short_hash(current_hash)
+        ),
+        nemesis_board::ManualResumeIntentCheck::UnchangedWithTerminalChain {
+            terminal_chain_count,
+            ..
+        } => format!(
+            "🧭 人工重派确认：需求未变且已有 {terminal_chain_count} 条终结挑战链，\
+             人工确认原样重派（风险已知）"
+        ),
+        nemesis_board::ManualResumeIntentCheck::Clear => return,
+    };
+    if let Err(e) = store.add_comment(NewComment {
+        issue_id,
+        author: Actor::system("board"),
+        content: note,
+        parent_id: None,
+        ctype: CommentType::System,
+    }) {
+        tracing::warn!("[Board] 确认审计评论落库失败 issue={issue_id}：{e}（流程照常）");
+    }
+}
+
+/// 人工派发共享管线（挑战回路批 6 C 线）：目标解析 → 意图哈希双向警告
+/// 闸（警告未确认 = 拦截返回确认载荷，零副作用）→ 挑战终局停车源单解挂
+/// （Blocked→Todo）→ [`dispatch_issue_core`] → 失败账清零。
+///
+/// `skip_intent_changed_warn`：行内编辑「保存并重派」通道传 true（改单
+/// 本身即知情确认，免「需求已变化」警告）；「需求未变 + 已终结链」提示
+/// 不受该旗标豁免（改单未真改意图的防呆，纯函数语义）。
+#[cfg(feature = "cluster")]
+pub(super) async fn manual_dispatch_with_intent_gate(
+    store: &Arc<BoardStore>,
+    actor: Actor,
+    ctx: &RequestContext,
+    data: &serde_json::Value,
+    confirm_intent: bool,
+    skip_intent_changed_warn: bool,
+) -> Result<Option<serde_json::Value>, String> {
     let id = data
         .get("id")
         .and_then(|v| v.as_i64())
@@ -43,7 +206,7 @@ pub(super) async fn issue_dispatch(
 
     // 目标解析：显式 target 优先，否则取 worker 指派；manager_self 由
     // coordinator 本机执行（autopilot），不支持远端派发。
-    let target = match get_opt_str(&data, "target") {
+    let target = match get_opt_str(data, "target") {
         Some(t) if !t.trim().is_empty() => t.to_string(),
         Some(_) => return Err("target 不能为空".to_string()),
         None => match (&issue.assignee, &issue.assignee_id) {
@@ -54,6 +217,39 @@ pub(super) async fn issue_dispatch(
             _ => return Err("缺少派发目标：提供 target 或先把 issue 指派给 worker".to_string()),
         },
     };
+
+    // ---- C 线意图哈希双向警告闸（挑战回路批 6）----
+    // 纯读判定先行：警告未确认时返回确认载荷（零副作用——解挂/派发都不
+    // 发生，用户取消确认框 = 单据原样）。warning 恒不硬阻断：带
+    // `confirm_intent: true` 重发即过（审计评论留痕）。
+    let inputs = manual_resume_inputs(store, ctx.state.workspace.as_deref(), &issue);
+    let current = nemesis_board::intent_fingerprint_in_store(store, &issue, Some(&target));
+    let check = nemesis_board::check_manual_resume_intent(
+        inputs.parked_intent_hash.as_deref(),
+        &current,
+        inputs.terminal_chain_count,
+        inputs.gate_intent_hash.as_deref(),
+        skip_intent_changed_warn,
+    );
+    if !matches!(check, nemesis_board::ManualResumeIntentCheck::Clear) {
+        if !confirm_intent {
+            return Ok(Some(confirmation_payload(store, &issue, &check)?));
+        }
+        record_confirm_audit(store, id, &check);
+    }
+
+    // ---- 挑战终局停车源单解挂（挑战回路批 6）----
+    // 终结挑战链（或入口关闭记录）在账的 Blocked 单 = 挑战回路终局停车
+    // （预算耗尽诊断包 / 人工驳回遗留）——人工重派即明确恢复意图，
+    // Blocked→Todo 后走正常派发闸。挑战处理中（活跃修订单在场）不在射程
+    // ——dispatch_gates 状态闸以「挑战处理中」专属文案拒绝。无挑战证据的
+    // Blocked 单保持旧行为（状态闸拒绝，防误解用户手动拉黑的单）。
+    if issue.status == IssueStatus::Blocked && !is_challenge_suspended(store, &issue) {
+        let challenge_parked = inputs.terminal_chain_count > 0 || inputs.gate_intent_hash.is_some();
+        if challenge_parked {
+            store.transition_issue(id, IssueStatus::Todo, &actor)?;
+        }
+    }
 
     let cluster = ctx.state.cluster.clone();
     // BUG-20261125-063：core 内含 git 仓库操作（ensure_repo/head_commit_hex/
@@ -71,11 +267,19 @@ pub(super) async fn issue_dispatch(
         .map_err(|e| format!("派发任务执行失败: {e}"))??
     };
     // D：手动重派 = 人类明确意图 → 失败账清零（「人工处理后计数作废」
-    // 在手动路径成真；熔断停车后 reopen 重派不再因存量 count 秒熔断）。与评
-    // 审链同源同一 JSON（以 nemesis-board fail_streak 为准）；清账失败不
+    // 在手动路径成真；熔断停车后 reopen 重派不再因存量 count 秒熔断）。
+    // 批4-2 清账漏斗（nemesis-board `transient_retry` 三件套齐清）：除盘上
+    // 熔断账外，进程内瞬态计数 + unlimited 告警去重集与评审链同进程——
+    // 此前只清熔断账，残留计数顶格下一轮自动瞬态重试预算。清账失败不
     // 阻断派发结果（护栏非主路径）。workspace 未注入 = 跳过（测试形态）。
     if let Some(ws) = ctx.state.workspace.as_deref() {
-        nemesis_board::fail_streak::FailStreakLedger::load(std::path::Path::new(ws)).clear(id);
+        let mut ledger =
+            nemesis_board::fail_streak::FailStreakLedger::load(std::path::Path::new(ws));
+        nemesis_board::transient_retry::clear_issue_ledgers(
+            &mut ledger,
+            std::path::Path::new(ws),
+            id,
+        );
     }
     Ok(Some(out))
 }
@@ -192,6 +396,238 @@ pub(super) async fn issue_dispatch(
 ) -> Result<Option<serde_json::Value>, String> {
     Err("issue.dispatch 需要集群支持（cluster feature 未编译）".to_string())
 }
+
+// ---------------------------------------------------------------------------
+// 人工通道（挑战回路批 6）：行内编辑保存并重派 + 驳回回灌
+// ---------------------------------------------------------------------------
+
+/// `issue.edit_and_dispatch` 实现（cluster 编译时）：行内编辑（描述/AC/
+/// 标题等 patch 字段）+「保存并重派」闭环（挑战回路批 6 三通道之一）。
+/// 编辑先落盘、后走 [`manual_dispatch_with_intent_gate`] 派发（skip=
+/// true：改单本身即知情确认，免「需求已变化」警告）。挑战处理中
+/// （活跃修订单在场）在编辑落盘**之前**拒绝——挂起期单据内容由修订
+/// 评审生效面独占写，人工行内编辑不允许旁落。
+#[cfg(feature = "cluster")]
+pub(super) async fn issue_edit_and_dispatch(
+    store: &Arc<BoardStore>,
+    actor: Actor,
+    ctx: &RequestContext,
+    data: Option<serde_json::Value>,
+) -> Result<Option<serde_json::Value>, String> {
+    // 急停护栏（本命令含派发面，与 issue.dispatch 同闸先行）。
+    refuse_dispatch_when_estopped(ctx)?;
+    let data = data.ok_or("missing data")?;
+    reject_nested_patch(&data)?;
+    let id = data
+        .get("id")
+        .and_then(|v| v.as_i64())
+        .ok_or("missing field: id")?;
+    let issue = store.get_issue(id)?;
+    if is_challenge_suspended(store, &issue) {
+        let num = active_amendment_child(store, id)
+            .map(|a| a.number)
+            .unwrap_or_default();
+        return Err(challenge_suspended_status_error(&num));
+    }
+    let confirm_intent = data
+        .get("confirm_intent")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    // 编辑落盘（扁平 patch 字段复用 build_patch 单一解析；空 patch =
+    // 无改动纯重派，合法）。
+    let patch = build_patch(&data)?;
+    store.update_issue(id, &patch, &actor)?;
+    let out = manual_dispatch_with_intent_gate(
+        store,
+        actor,
+        ctx,
+        &data,
+        confirm_intent,
+        true, // 行内编辑通道：免「需求已变化」警告（IntentChanged 臂）
+    )
+    .await?;
+    // 确认拦截 = 派发未发生：停车档案保留（还在等人），原样返回载荷。
+    if out
+        .as_ref()
+        .is_some_and(|v| v.get("confirmation_required").is_some())
+    {
+        return Ok(out);
+    }
+    // 派发成功 = 停车已由人工处置收口：归档停车档案（清「在等人」徽标）。
+    archive_handoff_best_effort(&issue.number);
+    Ok(out)
+}
+
+/// `issue.edit_and_dispatch`（未编译 cluster）：同 issue.dispatch。
+#[cfg(not(feature = "cluster"))]
+pub(super) async fn issue_edit_and_dispatch(
+    _store: &Arc<BoardStore>,
+    _actor: Actor,
+    _ctx: &RequestContext,
+    _data: Option<serde_json::Value>,
+) -> Result<Option<serde_json::Value>, String> {
+    Err("issue.edit_and_dispatch 需要集群支持（cluster feature 未编译）".to_string())
+}
+
+/// `challenge.reject` 实现（cluster 编译时）：驳回回灌（挑战回路批 6，
+/// 拍板 #3 无纯否决通道）——驳回理由必须非空，终点 = 源单带反馈重派。
+/// 步骤：修订单取消 → 挑战链收口（settled：人工裁定挑战不成立）→
+/// 源单解挂（Blocked→Todo）→ 源单带反馈重派（`review_feedback` 走既有
+/// 派发提示词「上轮验收意见」段）。全程系统评论留痕。
+///
+/// 竞态诚实边界：修订单评审在飞时驳回 = 评审后续动作以诚实失败收场
+/// （链已收口 → record_round None → 停车档案写 Cancelled 单失败 WARN），
+/// 不产生部分修订——生效面只在评审 PASS 后运行，驳回收口先于/并发于
+/// 评审结论时评审结论不可达生效面（链状态闸）。
+#[cfg(feature = "cluster")]
+pub(super) async fn challenge_reject(
+    store: &Arc<BoardStore>,
+    actor: Actor,
+    ctx: &RequestContext,
+    data: Option<serde_json::Value>,
+) -> Result<Option<serde_json::Value>, String> {
+    // 急停护栏（终点含派发）。
+    refuse_dispatch_when_estopped(ctx)?;
+    let data = data.ok_or("missing data")?;
+    // 驳回理由必填非空（拍板 #3：驳回必须带回信息，无纯否决）。
+    let reason = get_opt_str(&data, "reason")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or("驳回必须携带非空 reason（反馈回灌重派，无纯否决通道）")?;
+    let issue = if let Ok(number) = get_str(&data, "number") {
+        store.get_issue_by_number(&number)?
+    } else if let Some(id) = data.get("id").and_then(|v| v.as_i64()) {
+        store.get_issue(id)?
+    } else {
+        return Err("challenge.reject 需要 number（NB-N）或 id 之一".into());
+    };
+    // 只对「挑战处理中」单生效（活跃修订单在场）；否则诚实拒绝——
+    // 对无挑战单调用 = 调用方状态认知错误，不静默当普通重派。
+    let Some(order) = active_amendment_child(store, issue.id) else {
+        return Err(format!(
+            "该单（{}）没有进行中的挑战（无活跃修订单），无需驳回",
+            issue.number
+        ));
+    };
+    if !is_challenge_suspended(store, &issue) {
+        return Err(format!(
+            "该单（{}）修订单 {} 未在挂起期（源单状态 {}），驳回通道不适用",
+            issue.number, order.number, issue.status
+        ));
+    }
+
+    // ① 修订单取消（评审回路随链收口诚实短路——见函数头竞态注记）。
+    store.transition_issue(order.id, IssueStatus::Cancelled, &actor)?;
+    // ①' 级联阻塞修订单下游依赖单（mixed 悬挂死锁横向扫同类根修；批 2
+    // 反转：级联阻塞取代级联取消——环节不可抹除）：直写 Cancelled 不接
+    // 级联 = 修订单若有拆解子单/依赖单则同款死链（依赖闸只认 done）。
+    // 与 issue.cancel 同一级联机制（传导断路/父单同步/留痕全对齐），
+    // 不另搓；下游冻结等待恢复，人工可 reopen/status 回 todo。
+    let cascaded =
+        super::cascade_block_dependents(store, ctx.state.cluster.as_ref(), order.id, &actor);
+    if !cascaded.is_empty() {
+        tracing::info!(
+            "[Board] 挑战驳回（修订单 {}）级联阻塞下游 {} 单：{}",
+            order.number,
+            cascaded.len(),
+            cascaded.join("、")
+        );
+    }
+    // ② 挑战链收口：人工裁定挑战不成立（原需求正确）→ settled。
+    if let Some(ws) = ctx.state.workspace.as_deref() {
+        let mut ledger = nemesis_board::ChallengeChainLedger::load(std::path::Path::new(ws));
+        ledger.close_chain(issue.id, "settled");
+    }
+    // ③ 评论留痕：源单（决策 + 反馈全文）+ 修订单（取消原因）。
+    if let Err(e) = store.add_comment(NewComment {
+        issue_id: issue.id,
+        author: Actor::system("board"),
+        content: format!(
+            "🚫 挑战已人工驳回（修订单 {} 已取消）：按原需求带反馈重派。\n\n**驳回反馈（回灌重派）**：{reason}",
+            order.number
+        ),
+        parent_id: None,
+        ctype: CommentType::System,
+    }) {
+        tracing::warn!("[Board] 驳回评论落库失败 issue={}：{e}（流程照常）", issue.id);
+    }
+    if let Err(e) = store.add_comment(NewComment {
+        issue_id: order.id,
+        author: Actor::system("board"),
+        content: format!(
+            "🚫 修订单取消：挑战被人工驳回（反馈已回灌源单 {} 重派）",
+            issue.number
+        ),
+        parent_id: None,
+        ctype: CommentType::System,
+    }) {
+        tracing::warn!(
+            "[Board] 修订单取消评论落库失败 issue={}：{e}（流程照常）",
+            order.id
+        );
+    }
+    // ④ 源单解挂（挑战受理挂起的 Blocked 由本通道唯一解除）。
+    store.transition_issue(issue.id, IssueStatus::Todo, &Actor::system("board"))?;
+    // ⑤ 带反馈重派（拍板 #3 终点）。目标解析同 issue.dispatch
+    //（显式 target > worker 指派）。
+    let target = match get_opt_str(&data, "target") {
+        Some(t) if !t.trim().is_empty() => t.to_string(),
+        Some(_) => return Err("target 不能为空".to_string()),
+        None => match (&issue.assignee, &issue.assignee_id) {
+            (Some(AssignmentType::Worker), Some(wid)) => wid.clone(),
+            (Some(AssignmentType::ManagerSelf), _) => {
+                return Err("manager_self 指派由 coordinator 本机执行，不支持远端派发".to_string());
+            }
+            _ => return Err("缺少派发目标：提供 target 或先把 issue 指派给 worker".to_string()),
+        },
+    };
+    let cluster = ctx.state.cluster.clone();
+    let store2 = store.clone();
+    let target2 = target.clone();
+    let reason2 = reason.to_string();
+    let source_id = issue.id;
+    let out = {
+        let actor2 = actor.clone();
+        tokio::task::spawn_blocking(move || {
+            dispatch_issue_core(
+                &store2,
+                cluster.as_ref(),
+                source_id,
+                &target2,
+                &actor2,
+                Some(&reason2),
+            )
+        })
+        .await
+        .map_err(|e| format!("派发任务执行失败: {e}"))?
+    };
+    // 派发失败（含状态/集群闸拒绝）：收口已生效（修订单取消 + 链 settled +
+    // 源单 Todo），评论已留痕——诚实报错，人工按评论续做（Todo 可直接重派）。
+    let out = out?;
+    // ⑥ 停车档案归档（源单历史停车档案随驳回收口清「在等人」）。
+    archive_handoff_best_effort(&issue.number);
+    let issue = store.get_issue(issue.id)?;
+    Ok(Some(serde_json::json!({
+        "rejected": true,
+        "cancelled_order": order.number,
+        "redispatched": true,
+        "feedback": reason,
+        "target": target,
+        "issue": issue_to_view(store, &issue)?,
+        "dispatch": out,
+    })))
+}
+
+/// `challenge.reject`（未编译 cluster）：同 issue.dispatch。
+#[cfg(not(feature = "cluster"))]
+pub(super) async fn challenge_reject(
+    _store: &Arc<BoardStore>,
+    _actor: Actor,
+    _ctx: &RequestContext,
+    _data: Option<serde_json::Value>,
+) -> Result<Option<serde_json::Value>, String> {
+    Err("challenge.reject 需要集群支持（cluster feature 未编译）".to_string())
+}
 // 项目状态联动（active → in_progress 首派语义，伴生效果失败只 WARN）：
 // 本体已下沉 core cascade（B2.2 ③-b，零集群类型 store+project_id 纯效果
 // 面）——mod.rs 单名再导出，handlers::board:: 与 super:: 路径照常解析。
@@ -253,11 +689,16 @@ pub(super) fn dispatch_subissue_auto_with_config(
         .map(|c| matcher_candidates(store, c))
         .unwrap_or_default();
     let backend_of = |t: &str| cluster.and_then(|c| resolve_remote_backend(t, Some(c), store));
+    // 测试专用薄壳传空名册：专家阶梯不参与本壳测试（EXPERTS_BRIDGE 是
+    // 进程级 OnceLock——专家面测试的 mock 桥会跨测试泄漏，板测试须对
+    // 名册投影盲保持确定性 self 语义；生产消费方 cascade/sweep 直调带
+    // live_experts_roster 投影）。
     nemesis_workflow_core::dispatch::dispatch_subissue_auto_core(
         board_cfg,
         store,
         &candidates,
         &backend_of,
+        &[],
         issue_id,
         actor,
         notify_park,
@@ -322,6 +763,7 @@ pub fn sweep_parked_dispatches_with_config(
         store,
         &candidates,
         &backend_of,
+        &crate::handlers::experts::live_experts_roster(),
         super::unavailable::frozen_now(),
         actor,
         notify_park,

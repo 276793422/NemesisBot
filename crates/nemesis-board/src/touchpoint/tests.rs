@@ -87,6 +87,64 @@ fn default_action_per_kind() {
         default_action_for(TouchpointKind::Prototype),
         "proceed_current_version"
     );
+    assert_eq!(
+        default_action_for(TouchpointKind::Criteria),
+        "proceed_with_gaps"
+    );
+}
+
+#[test]
+fn criteria_default_action_derived_from_payload() {
+    // 扩展非空 = 砍掉扩展（AI 超范围沉默即砍，只按用户原话范围干）。
+    let with_expansions = r#"{"origin":"plan_confirm","gaps":[],"expansions":[
+        {"feature":"主题切换","reason":"同族惯例"}]}"#;
+    assert_eq!(
+        criteria_default_action_from_payload(with_expansions),
+        "cut_expansions"
+    );
+    // 空扩展数组 / 缺键 / 纯缺口 = 接受缺口继续。
+    assert_eq!(
+        criteria_default_action_from_payload(r#"{"gaps":["管理员权限"],"expansions":[]}"#),
+        "proceed_with_gaps"
+    );
+    assert_eq!(
+        criteria_default_action_from_payload(r#"{"origin":"prd_review","gaps":["AC-19"]}"#),
+        "proceed_with_gaps"
+    );
+    // 损坏载荷 / 空载荷 = 静态兜底同值（不炸不猜）。
+    assert_eq!(
+        criteria_default_action_from_payload("not json"),
+        "proceed_with_gaps"
+    );
+    assert_eq!(
+        criteria_default_action_from_payload(""),
+        "proceed_with_gaps"
+    );
+}
+
+#[test]
+fn default_action_for_payload_routes_by_kind() {
+    // criteria 走载荷派生。
+    assert_eq!(
+        default_action_for_payload(
+            TouchpointKind::Criteria,
+            r#"{"expansions":[{"feature":"x","reason":"y"}]}"#
+        ),
+        "cut_expansions"
+    );
+    assert_eq!(
+        default_action_for_payload(TouchpointKind::Criteria, "{}"),
+        "proceed_with_gaps"
+    );
+    // 其余 kind 载荷无关。
+    assert_eq!(
+        default_action_for_payload(TouchpointKind::Spec, r#"{"expansions":[1]}"#),
+        "proceed_with_draft"
+    );
+    assert_eq!(
+        default_action_for_payload(TouchpointKind::Prototype, "{}"),
+        "proceed_current_version"
+    );
 }
 
 #[test]

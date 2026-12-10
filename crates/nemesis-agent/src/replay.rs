@@ -53,6 +53,10 @@ pub const INJECTION_GRACE_NUDGE: &str = "grace_nudge";
 pub const INJECTION_DEGENERATE_NUDGE: &str = "degenerate_nudge";
 /// Ledger source tag: the prose-repetition nudge (transient, appended).
 pub const INJECTION_REPETITION_NUDGE: &str = "repetition_nudge";
+/// Ledger source tag (2026-12-10 doom 卡接入技术总监前置裁决计划 批1):
+/// the doom-loop director directive (transient system injection, appended;
+/// one-shot — cleared once the model produces tool calls).
+pub const INJECTION_DOOM_DIRECTIVE: &str = "doom_directive";
 /// Ledger source tag (steer phase, 2026-11-21): the mid-turn interjection
 /// contract (transient system injection, re-built every phase round, gone
 /// once the phase closes).

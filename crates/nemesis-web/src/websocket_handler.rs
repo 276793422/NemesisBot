@@ -820,6 +820,24 @@ pub async fn handle_websocket(
                         }
                         match handle_text_message(&session_id, &sender_id, &chat_id, raw) {
                             Ok(Some(incoming)) => {
+                                // 无锚 chat.send 守卫（2026-12-04 legacy 大桶根修）：
+                                // web 聊天面「身份是持久化对话的代价」——不带
+                                // session_id 的发送是协议错误（缺必填字段，同
+                                // client_msg_id 先例），回错误帧直发发起连接，
+                                // 不进 bus、不物化进全局共享 legacy 大桶。
+                                if is_unanchored_chat_send(&incoming) {
+                                    tracing::warn!(
+                                        session_id = %session_id,
+                                        "[WebSocket] chat.send rejected: missing session_id"
+                                    );
+                                    let error_msg = build_error_message(
+                                        "chat.send requires session_id: web conversations are identity-scoped. Create one via sessions.create (or pass session_id) instead of relying on the shared unanchored bucket",
+                                    );
+                                    let _ = send_queue
+                                        .send_bounded(error_msg, WS_BROADCAST_TIMEOUT)
+                                        .await;
+                                    continue;
+                                }
                                 // Forward to the bus bridge via the inbound channel
                                 if let Some(ref tx) = state.inbound_tx {
                                     if let Err(e) = tx.send(incoming.clone()) {
@@ -976,6 +994,20 @@ pub fn handle_text_message(
 }
 
 // Message module dispatch
+
+/// 无锚 chat.send 判定（纯函数，读循环守卫与测试共用单一真相源）。
+///
+/// chat.send（无 `request_type` metadata——history_request 恒带）且
+/// metadata 无 session_id / session_id 为空 = 无锚。判定口径与 server.rs
+/// 咽喉点及 agent.rs inbox_status 同款：只判 is_empty、不 trim。
+pub(crate) fn is_unanchored_chat_send(incoming: &IncomingMessage) -> bool {
+    !incoming.metadata.contains_key("request_type")
+        && incoming
+            .metadata
+            .get("session_id")
+            .map(|s| s.is_empty())
+            .unwrap_or(true)
+}
 
 /// Dispatch messages with type=="message".
 fn handle_message_module(

@@ -47,6 +47,10 @@ pub(crate) struct TurnState {
     pub(crate) degenerate_nudge_pending: Option<String>,
     /// ⑧ 待再注入的跨轮行文重复 nudge（同上瞬时模式）。
     pub(crate) repetition_nudge_pending: Option<String>,
+    /// （2026-12-10 doom 卡接入技术总监前置裁决计划 批1）：doom 终级卡
+    /// 前置总监裁决的 per-turn 状态（两轮预算 + 回合闸 + 待注入指令槽）。
+    /// 每 turn 新建——预算自然刷新；board 侧 `doom:` 键是记录层，见计划 3.2。
+    pub(crate) doom_escalation: crate::turn_guard::DoomEscalationState,
     /// 一次性 escape-hatch 闩（Accept 分支：终答在即但有未认领
     /// steer——多给一轮，防 `!` 刷屏无限续 turn）。
     pub(crate) steer_escape_used: bool,
@@ -219,6 +223,7 @@ impl AgentLoop {
             turn_guard: crate::turn_guard::TurnGuard::new(),
             degenerate_nudge_pending: None,
             repetition_nudge_pending: None,
+            doom_escalation: crate::turn_guard::DoomEscalationState::default(),
             steer_escape_used: false,
             steer_phase_active: false,
             steer_exempt_rounds: 0,
@@ -1499,6 +1504,7 @@ impl AgentLoop {
         let grace_round = st.grace_round;
         let degenerate_nudge_pending = &st.degenerate_nudge_pending;
         let repetition_nudge_pending = &st.repetition_nudge_pending;
+        let doom_directive_pending = &st.doom_escalation.directive_pending;
         let log_boundaries = st.log_boundaries;
         // P3.1 (sixth batch): auto-inject memory prefetch — async search
         // against the CURRENT (latest) user message, done OUTSIDE
@@ -1601,6 +1607,31 @@ impl AgentLoop {
                 role: "system".to_string(),
                 source: crate::replay::INJECTION_REPETITION_NUDGE.to_string(),
                 content: nudge.clone(),
+            });
+        }
+
+        // （2026-12-10 doom 卡接入技术总监前置裁决计划 批1）：总监指令
+        // 一次性注入。check_escalation 的 Remedy 臂置入 pending，本轮消
+        // 息构建注入，模型产生工具调用（有进展点，tool_batch organ 处）
+        // 后清除——与 ⑦/⑧ 同款瞬时模式（不进 history / session_log）。
+        // 指令文本由 bot 侧总监渲染（evidence+directives+acceptance 三要
+        // 素），agent 侧只透传并加稳定前缀；role=system（治理层话语，
+        // 不冒充用户）。尾部追加——同族形态保 T8 replay ledger 索引不位移。
+        if let Some(directive) = doom_directive_pending {
+            let text = format!("{}{}", crate::turn_guard::DOOM_DIRECTIVE_PREFIX, directive);
+            messages.push(LlmMessage {
+                role: "system".to_string(),
+                content: text.clone(),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                images: Vec::new(),
+            });
+            replay_injections.push(crate::replay::InjectionRecord {
+                index: messages.len() - 1,
+                role: "system".to_string(),
+                source: crate::replay::INJECTION_DOOM_DIRECTIVE.to_string(),
+                content: text,
             });
         }
 

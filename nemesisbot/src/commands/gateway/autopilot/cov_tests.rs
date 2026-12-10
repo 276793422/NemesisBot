@@ -762,3 +762,159 @@ fn sweep_assisted_mode_skips_inflight_gate() {
     let rec = store.get_dispatch("cov-full-1").unwrap().expect("记录仍在");
     assert_eq!(rec.state, nemesis_board::models::dispatch_state::FAILED);
 }
+
+// ---------------------------------------------------------------------------
+// cov 补测：满载闸超时豁免（满载互卡死锁根修，2026-12-05）。同 worker 多条
+// 「已超时」孤儿 dispatched 记录互相占槽（cap=1 时 A 卡 B、B 卡 A），sweep
+// 每 tick 双暂缓永不处置。根修：load 计算剔除同样已超时的记录（超时=执行
+// 链已死证据——活着会在 deadline 写回；孤儿是假占用，自己就是待收场对象）。
+// ---------------------------------------------------------------------------
+
+/// 回填 dispatched_at（rusqlite 直改，tempdir sqlite）。
+fn backfill_dispatched_at(tmp: &tempfile::TempDir, task_id: &str, minus_secs: i64) {
+    let conn = rusqlite::Connection::open(tmp.path().join("board.db")).unwrap();
+    conn.execute(
+        "UPDATE issue_dispatch SET dispatched_at = dispatched_at - ?1 WHERE task_id = ?2",
+        rusqlite::params![minus_secs, task_id],
+    )
+    .unwrap();
+}
+
+/// 双孤儿解环：同 worker 两条**都超时**的 dispatched 记录（cap=1）——修复前
+/// 互相占槽永不处置（每 tick 双暂缓）；修复后超时记录豁免互不阻塞，两条
+/// 都收场（offline cluster 重派必败 → 逐条回落评审链）。
+#[cfg(all(feature = "board", feature = "cluster"))]
+#[test]
+fn sweep_inflight_gate_exempts_timed_out_peers_deadlock_broken() {
+    let (tmp, store) = temp_store();
+    // 双单：各自一条 dispatched 记录，同 worker，双双回填超时。
+    let issue_a = cov_issue(&store);
+    store
+        .transition_issue(
+            issue_a,
+            nemesis_board::IssueStatus::InProgress,
+            &nemesis_board::Actor::system("cov"),
+        )
+        .unwrap();
+    store
+        .insert_dispatch(
+            "cov-orphan-a",
+            issue_a,
+            "worker-x",
+            &nemesis_board::Actor::system("cov"),
+        )
+        .unwrap();
+    let issue_b = cov_issue(&store);
+    store
+        .transition_issue(
+            issue_b,
+            nemesis_board::IssueStatus::InProgress,
+            &nemesis_board::Actor::system("cov"),
+        )
+        .unwrap();
+    store
+        .insert_dispatch(
+            "cov-orphan-b",
+            issue_b,
+            "worker-x",
+            &nemesis_board::Actor::system("cov"),
+        )
+        .unwrap();
+    backfill_dispatched_at(&tmp, "cov-orphan-a", 4000);
+    backfill_dispatched_at(&tmp, "cov-orphan-b", 4000);
+
+    let cluster = offline_cluster(tmp.path());
+    let deps = mk_deps(&tmp, &store, &cluster);
+    // timeout_secs=3600（正值——豁免仅正值口径生效；0=不限时无超时概念，
+    // 满载闸保守不放，既有 timeout_secs=0 测试面不受影响）。
+    let mut for_review = sweep_dispatch_timeouts(&deps, 3600, true, 2);
+    for_review.sort();
+
+    let mut expect = vec![issue_a, issue_b];
+    expect.sort();
+    assert_eq!(
+        for_review, expect,
+        "双孤儿必须双双解卡收场（重派 offline 必败回落评审链）"
+    );
+    assert!(
+        store.list_active_dispatches().unwrap().is_empty(),
+        "两条孤儿记录都不得再保持 dispatched"
+    );
+    assert_eq!(
+        store
+            .get_dispatch("cov-orphan-a")
+            .unwrap()
+            .expect("在场")
+            .state,
+        nemesis_board::models::dispatch_state::FAILED
+    );
+    assert_eq!(
+        store
+            .get_dispatch("cov-orphan-b")
+            .unwrap()
+            .expect("在场")
+            .state,
+        nemesis_board::models::dispatch_state::FAILED
+    );
+}
+
+/// 真载荷保护不回归：超时孤儿 + **未超时**真任务同 worker（cap=1）——
+/// 未超时记录不豁免（worker 真载荷不被打扰），孤儿仍暂缓等槽位释放。
+#[cfg(all(feature = "board", feature = "cluster"))]
+#[test]
+fn sweep_inflight_gate_still_defers_when_peer_not_timed_out() {
+    let (tmp, store) = temp_store();
+    let issue_a = cov_issue(&store);
+    store
+        .transition_issue(
+            issue_a,
+            nemesis_board::IssueStatus::InProgress,
+            &nemesis_board::Actor::system("cov"),
+        )
+        .unwrap();
+    store
+        .insert_dispatch(
+            "cov-orphan-a",
+            issue_a,
+            "worker-x",
+            &nemesis_board::Actor::system("cov"),
+        )
+        .unwrap();
+    // 占槽者：fresh（未超时）。
+    let other = cov_issue(&store);
+    store
+        .insert_dispatch(
+            "cov-live-1",
+            other,
+            "worker-x",
+            &nemesis_board::Actor::system("cov"),
+        )
+        .unwrap();
+    backfill_dispatched_at(&tmp, "cov-orphan-a", 4000);
+
+    let cluster = offline_cluster(tmp.path());
+    let deps = mk_deps(&tmp, &store, &cluster);
+    let for_review = sweep_dispatch_timeouts(&deps, 3600, true, 2);
+
+    assert!(
+        for_review.is_empty(),
+        "真载荷在场 → 孤儿仍暂缓：{for_review:?}"
+    );
+    let rec = store
+        .get_dispatch("cov-orphan-a")
+        .unwrap()
+        .expect("记录仍在");
+    assert_eq!(
+        rec.state,
+        nemesis_board::models::dispatch_state::DISPATCHED,
+        "未超时真任务占槽 → 孤儿不得被处置"
+    );
+    let comments = store.list_comments(issue_a).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("在途派发已达上限") && c.content.contains("自动派发暂缓")),
+        "必须有满载暂缓评论，实际：{:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
+}

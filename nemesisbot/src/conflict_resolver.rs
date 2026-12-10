@@ -468,12 +468,21 @@ async fn redispatch_after_failed_resolve(
             "[ConflictResolver] 冲突重派发车"
         ),
         Err(e) => {
-            fallback_freeze(
-                &deps,
-                &issue,
-                &task_id,
-                &format!("冲突重派发车失败（{e}），转人工"),
-            );
+            // 派发 Err 三分诊（单实现）：estop 冻结 / 竞态在途静默让位
+            // （estop 停车登记链自会接住、并发触发源数秒内自己发车——
+            // 冻结态下再落项目冻结是跟急停语义打架）；真失败回落 human 档。
+            match crate::board_review::triage_dispatch_err(&deps, issue.id, "冲突重派", &e) {
+                crate::board_review::DispatchErrTriage::EstopFrozen => {}
+                crate::board_review::DispatchErrTriage::RaceYield => {}
+                crate::board_review::DispatchErrTriage::RealFailure => {
+                    fallback_freeze(
+                        &deps,
+                        &issue,
+                        &task_id,
+                        &format!("冲突重派发车失败（{e}），转人工"),
+                    );
+                }
+            }
         }
     }
 }

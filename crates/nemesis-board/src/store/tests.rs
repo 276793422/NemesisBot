@@ -3,8 +3,8 @@
 use super::*;
 use crate::assignment::{Actor, AssignmentType};
 use crate::models::{
-    CommentType, ExecutionTier, IssueFilter, IssuePatch, IssueStatus, NewComment, NewIssue,
-    priority,
+    ChallengeNudge, CommentType, ExecutionTier, IssueFilter, IssuePatch, IssueStatus, NewComment,
+    NewIssue, NewRelayRound, RelayForm, RelayRound, RelayRoundState, priority,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1080,6 +1080,625 @@ fn test_dispatch_crud_lifecycle() {
 }
 
 #[test]
+fn test_dispatch_outcome_columns_coalesce_and_roundtrip() {
+    // 批4-1 结构化落列（v31）：fail_class / gap_kind / gaps_json 三列
+    // 独立写入——COALESCE None=不动该列（worker 写回面只管 fail_class、
+    // 评审面只管 gap_kind/gaps_json，两写入面分列互不覆盖）+ round-trip
+    //（SELECT 读取还原 Option 字段 + 重开库持久化）。
+    let (store, dir) = temp_store("dispatch-outcome-cols");
+    let issue = store.create_issue(new_issue("结构化列")).unwrap();
+    store
+        .insert_dispatch("task-o1", issue.id, "node-b", &admin())
+        .unwrap();
+
+    // 全 None = 三列不动（保持 NULL）。
+    store
+        .set_dispatch_outcome("task-o1", None, None, None)
+        .unwrap();
+    let rec = store.get_dispatch("task-o1").unwrap().unwrap();
+    assert!(
+        rec.fail_class.is_none() && rec.gap_kind.is_none() && rec.gaps_json.is_none(),
+        "全 None 写入不动任何列"
+    );
+
+    // worker 写回面：只落 fail_class，另两列不动。
+    store
+        .set_dispatch_outcome("task-o1", Some("llm_timeout"), None, None)
+        .unwrap();
+    let rec = store.get_dispatch("task-o1").unwrap().unwrap();
+    assert_eq!(rec.fail_class.as_deref(), Some("llm_timeout"));
+    assert!(rec.gap_kind.is_none() && rec.gaps_json.is_none());
+
+    // 评审面：只落 gap_kind/gaps_json——fail_class 保留不被 NULL 覆盖。
+    store
+        .set_dispatch_outcome(
+            "task-o1",
+            None,
+            Some("evidence_missing"),
+            Some(r#"[{"id":"G1","text":"缺验收证据"}]"#),
+        )
+        .unwrap();
+    let rec = store.get_dispatch("task-o1").unwrap().unwrap();
+    assert_eq!(
+        rec.fail_class.as_deref(),
+        Some("llm_timeout"),
+        "列分权：评审面 NULL 不覆盖 worker 列"
+    );
+    assert_eq!(rec.gap_kind.as_deref(), Some("evidence_missing"));
+    let items: Vec<crate::LedgerItem> =
+        serde_json::from_str(rec.gaps_json.as_deref().unwrap()).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, "G1");
+    assert_eq!(items[0].text, "缺验收证据");
+
+    // 重开库 round-trip（持久化面）。
+    drop(store);
+    let store2 = BoardStore::open(&dir.join("board.db"), "NB").unwrap();
+    let rec = store2.get_dispatch("task-o1").unwrap().unwrap();
+    assert_eq!(rec.fail_class.as_deref(), Some("llm_timeout"));
+    assert_eq!(rec.gap_kind.as_deref(), Some("evidence_missing"));
+    assert!(rec.gaps_json.is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 批4-4 挑战入口关闭记录入表（v32 评论去 IPC 化）：close（set-or-keep
+/// 首关锚）/ 读 / 清 / 清后重开 + 重开库持久化。关闭锚以**首次**关闭
+/// 为准——重复收口不改锚（锚漂移会让「intent 变化重开」判据失真）。
+#[test]
+fn test_challenge_gate_close_is_set_or_keep_read_clear_and_persist() {
+    let (store, dir) = temp_store("challenge-gate");
+    let issue = store.create_issue(new_issue("入口关闭记录")).unwrap();
+
+    // 无记录 = 入口开放。
+    assert!(store.challenge_gate_of(issue.id).unwrap().is_none());
+
+    // 首次关闭：just_closed=true，字段 round-trip。
+    let (gate, just_closed) = store.close_challenge_gate(issue.id, "intent-a", 2).unwrap();
+    assert!(just_closed, "首次关闭");
+    assert_eq!(gate.issue_id, issue.id);
+    assert_eq!(gate.intent_hash, "intent-a");
+    assert_eq!(gate.chains, 2);
+    assert!(gate.closed_at > 0);
+
+    // 重复关闭（不同 intent / 链数）= 不动，锚保持首次值。
+    let (again, just_closed) = store.close_challenge_gate(issue.id, "intent-b", 3).unwrap();
+    assert!(!just_closed, "重复收口不是首关");
+    assert_eq!(again, gate, "set-or-keep：锚/链数/关闭时刻全部不改");
+
+    // 读取面返回同一记录。
+    assert_eq!(store.challenge_gate_of(issue.id).unwrap(), Some(gate));
+
+    // 清账 = 重开；再清幂等（无记录 = false）。
+    assert!(store.clear_challenge_gate(issue.id).unwrap());
+    assert!(store.challenge_gate_of(issue.id).unwrap().is_none());
+    assert!(!store.clear_challenge_gate(issue.id).unwrap());
+
+    // 清后重开 = 新锚（intent 变化后再次达上限是新的一轮关闭）。
+    let (reopened, just_closed) = store.close_challenge_gate(issue.id, "intent-b", 3).unwrap();
+    assert!(just_closed);
+    assert_eq!(reopened.intent_hash, "intent-b");
+    assert_eq!(reopened.chains, 3);
+
+    // 重开库 round-trip（持久化面）。
+    drop(store);
+    let store2 = BoardStore::open(&dir.join("board.db"), "NB").unwrap();
+    assert_eq!(store2.challenge_gate_of(issue.id).unwrap(), Some(reopened));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 系统评论夹具（接力 / 诱导镜像评论同款作者与类型）。
+fn system_comment(issue_id: i64, content: &str) -> NewComment {
+    NewComment {
+        issue_id,
+        author: Actor::system("board-review"),
+        content: content.to_string(),
+        parent_id: None,
+        ctype: CommentType::System,
+    }
+}
+
+fn relay_round(issue_id: i64, form: RelayForm, self_round: u32) -> NewRelayRound {
+    NewRelayRound {
+        issue_id,
+        form,
+        upstream: "node-b".to_string(),
+        target: if form == RelayForm::SelfRelay {
+            "node-b".to_string()
+        } else {
+            "node-c".to_string()
+        },
+        self_round,
+    }
+}
+
+/// 批4-5 接力轮次入表（v33 评论去 IPC 化）：开轮（行 + 镜像评论同一事务、
+/// 开轮时点 = 评论时点）/ 列举（id 升序 = 开轮时序）/ 闭合（只收终态、
+/// `WHERE state='open'` 原子占轮、重复闭合返 None 且不落评论）/ 重开库
+/// 持久化。
+#[test]
+fn test_relay_round_open_list_close_and_persist() {
+    let (store, dir) = temp_store("relay-round");
+    let issue = store.create_issue(new_issue("接力确认")).unwrap();
+
+    // 无轮次。
+    assert!(store.list_relay_rounds(issue.id).unwrap().is_empty());
+
+    // 空镜像评论拒绝（与 add_comment 同款校验）。
+    assert!(
+        store
+            .open_relay_round(
+                &relay_round(issue.id, RelayForm::Handoff, 0),
+                system_comment(issue.id, "  ")
+            )
+            .is_err()
+    );
+    assert!(store.list_relay_rounds(issue.id).unwrap().is_empty());
+
+    let (r1, c1) = store
+        .open_relay_round(
+            &relay_round(issue.id, RelayForm::SelfRelay, 1),
+            system_comment(issue.id, "🔀 自继续"),
+        )
+        .unwrap();
+    assert_eq!(r1.state, RelayRoundState::Open);
+    assert_eq!(r1.form, RelayForm::SelfRelay);
+    assert_eq!(
+        (r1.upstream.as_str(), r1.target.as_str()),
+        ("node-b", "node-b")
+    );
+    assert_eq!(r1.self_round, 1);
+    assert_eq!(r1.anchor_comment_id, c1.id, "锚 = 镜像评论 id");
+    assert_eq!(r1.created_at, c1.created_at, "开轮时点 = 镜像评论时点");
+    assert!(r1.closed_at.is_none());
+
+    let (r2, _) = store
+        .open_relay_round(
+            &relay_round(issue.id, RelayForm::Handoff, 0),
+            system_comment(issue.id, "🔀 换人接力"),
+        )
+        .unwrap();
+    assert_eq!(
+        store.list_relay_rounds(issue.id).unwrap(),
+        vec![r1.clone(), r2.clone()],
+        "id 升序 = 开轮时序"
+    );
+
+    // 闭合只收终态。
+    assert!(
+        store
+            .close_relay_round(r2.id, RelayRoundState::Open, system_comment(issue.id, "x"))
+            .is_err()
+    );
+
+    // 首次闭合：行转终态 + 镜像评论落库。
+    let comments_before = store.list_comments(issue.id).unwrap().len();
+    let closed = store
+        .close_relay_round(
+            r2.id,
+            RelayRoundState::Rejected,
+            system_comment(issue.id, "↩️ reject 退回"),
+        )
+        .unwrap()
+        .expect("首次闭合");
+    assert_eq!(closed.state, RelayRoundState::Rejected);
+    assert!(closed.closed_at.is_some());
+    let comments = store.list_comments(issue.id).unwrap();
+    assert_eq!(comments.len(), comments_before + 1);
+    assert_eq!(comments.last().unwrap().content, "↩️ reject 退回");
+
+    // 重复闭合 = None、不落评论、状态不被改写。
+    assert!(
+        store
+            .close_relay_round(
+                r2.id,
+                RelayRoundState::Confirmed,
+                system_comment(issue.id, "✅ 闭合")
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.list_comments(issue.id).unwrap().len(), comments.len());
+    assert_eq!(
+        store.list_relay_rounds(issue.id).unwrap()[1].state,
+        RelayRoundState::Rejected
+    );
+
+    // 不存在的轮 = None。
+    assert!(
+        store
+            .close_relay_round(
+                99999,
+                RelayRoundState::Confirmed,
+                system_comment(issue.id, "✅")
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // 重开库持久化。
+    drop(store);
+    let store2 = BoardStore::open(&dir.join("board.db"), "NB").unwrap();
+    let reopened = store2.list_relay_rounds(issue.id).unwrap();
+    assert_eq!(reopened.len(), 2);
+    assert_eq!(reopened[0].state, RelayRoundState::Open);
+    assert_eq!(reopened[1], closed);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 批4-5 镜像评论与轮次必须同单：跨单 = 拒绝且**事务回滚**（镜像评论、
+/// 状态转移都不落）——行与镜像同生同灭的不变量靠事务保住。
+#[test]
+fn test_relay_round_cross_issue_mirror_comment_rolls_back() {
+    let (store, dir) = temp_store("relay-round-xissue");
+    let a = store.create_issue(new_issue("甲")).unwrap();
+    let b = store.create_issue(new_issue("乙")).unwrap();
+
+    // 开轮：评论属于乙、轮次属于甲。
+    let err = store
+        .open_relay_round(
+            &relay_round(a.id, RelayForm::Handoff, 0),
+            system_comment(b.id, "🔀"),
+        )
+        .unwrap_err();
+    assert!(err.contains("不符"), "{err}");
+    assert!(store.list_relay_rounds(a.id).unwrap().is_empty());
+    assert!(
+        store.list_comments(b.id).unwrap().is_empty(),
+        "镜像评论随事务回滚"
+    );
+
+    // 闭合：用乙的评论闭合甲的轮。
+    let (round, _) = store
+        .open_relay_round(
+            &relay_round(a.id, RelayForm::Handoff, 0),
+            system_comment(a.id, "🔀"),
+        )
+        .unwrap();
+    assert!(
+        store
+            .close_relay_round(
+                round.id,
+                RelayRoundState::Confirmed,
+                system_comment(b.id, "✅")
+            )
+            .is_err()
+    );
+    assert_eq!(
+        store.list_relay_rounds(a.id).unwrap()[0].state,
+        RelayRoundState::Open,
+        "状态转移随事务回滚"
+    );
+    assert!(store.list_comments(b.id).unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 批4-5 迁移迁入面：单据不存在跳过（foreign_keys 恒开不硬写）/ 已有轮次
+/// 行的单据整单跳过 / 历史时点原样保留 / 旗标同事务落库。
+#[test]
+fn test_relay_round_import_skips_missing_and_kept_issues() {
+    let (store, dir) = temp_store("relay-round-import");
+    let a = store.create_issue(new_issue("迁入载体")).unwrap();
+    let b = store.create_issue(new_issue("已有轮次")).unwrap();
+    let (_, _) = store
+        .open_relay_round(
+            &relay_round(b.id, RelayForm::Handoff, 0),
+            system_comment(b.id, "🔀"),
+        )
+        .unwrap();
+    let legacy = |issue_id: i64, state: RelayRoundState| RelayRound {
+        id: 0,
+        issue_id,
+        form: RelayForm::Handoff,
+        upstream: "node-old".to_string(),
+        target: "node-new".to_string(),
+        self_round: 0,
+        state,
+        anchor_comment_id: 1,
+        created_at: 5,
+        closed_at: None,
+    };
+    let imported = store
+        .import_relay_rounds(
+            &[
+                legacy(a.id, RelayRoundState::Open),
+                legacy(a.id, RelayRoundState::Rejected),
+                legacy(b.id, RelayRoundState::Confirmed),
+                legacy(99999, RelayRoundState::Open),
+            ],
+            "relay_import_test_flag",
+        )
+        .unwrap();
+    assert_eq!(imported, 2, "甲两轮迁入；乙整单跳过；单据不存在跳过");
+    let a_rounds = store.list_relay_rounds(a.id).unwrap();
+    assert_eq!(a_rounds.len(), 2);
+    assert_eq!(a_rounds[0].state, RelayRoundState::Open);
+    assert_eq!(a_rounds[1].state, RelayRoundState::Rejected);
+    assert_eq!(
+        (a_rounds[1].created_at, a_rounds[1].closed_at),
+        (5, None),
+        "历史时点原样保留"
+    );
+    assert_eq!(a_rounds[1].upstream, "node-old");
+    assert_eq!(
+        store.list_relay_rounds(b.id).unwrap().len(),
+        1,
+        "已有行不翻倍"
+    );
+    assert_eq!(
+        store.get_meta("relay_import_test_flag").unwrap().as_deref(),
+        Some("1")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 批4-5 挑战诱导段入表（v33 评论去 IPC 化）：非诱导评论拒绝进表（评论
+/// 不落库）/ 写入 = 覆盖为最新（每单至多一条，镜像评论逐条保留）/ 迁入
+/// OR IGNORE + 旗标同事务。
+#[test]
+fn test_challenge_nudge_requires_marker_and_keeps_latest() {
+    let (store, dir) = temp_store("challenge-nudge");
+    let issue = store.create_issue(new_issue("挑战诱导")).unwrap();
+    assert!(store.challenge_nudge_of(issue.id).unwrap().is_none());
+
+    // 非诱导评论拒绝进表，评论也不落库。
+    assert!(
+        store
+            .add_challenge_nudge(system_comment(issue.id, "普通系统评论"))
+            .is_err()
+    );
+    assert!(store.challenge_nudge_of(issue.id).unwrap().is_none());
+    assert!(store.list_comments(issue.id).unwrap().is_empty());
+
+    let older = crate::challenge::render_nudge_comment(2, None);
+    let newer = crate::challenge::render_nudge_comment(3, Some("REDISPATCH_LOOP: 卡点"));
+    let first = store
+        .add_challenge_nudge(system_comment(issue.id, &older))
+        .unwrap();
+    let row = store
+        .challenge_nudge_of(issue.id)
+        .unwrap()
+        .expect("诱导段落库");
+    assert_eq!(row.issue_id, issue.id);
+    assert_eq!(row.content, older.trim(), "载荷 = 正文 trim");
+    assert_eq!(row.created_at, first.created_at);
+
+    // 再落 = 覆盖为最新；镜像评论逐条保留（人读历史不丢）。
+    let second = store
+        .add_challenge_nudge(system_comment(issue.id, &newer))
+        .unwrap();
+    let row = store.challenge_nudge_of(issue.id).unwrap().unwrap();
+    assert_eq!(row.content, newer.trim());
+    assert_eq!(row.created_at, second.created_at);
+    assert_eq!(store.list_comments(issue.id).unwrap().len(), 2);
+
+    // 迁入：已有载荷行的单据跳过、单据不存在跳过、旗标同事务。
+    let other = store.create_issue(new_issue("另一单")).unwrap();
+    let imported = store
+        .import_challenge_nudges(
+            &[
+                ChallengeNudge {
+                    issue_id: issue.id,
+                    content: "stale".to_string(),
+                    created_at: 1,
+                },
+                ChallengeNudge {
+                    issue_id: other.id,
+                    content: "payload".to_string(),
+                    created_at: 2,
+                },
+                ChallengeNudge {
+                    issue_id: 99999,
+                    content: "ghost".to_string(),
+                    created_at: 3,
+                },
+            ],
+            "nudge_import_test_flag",
+        )
+        .unwrap();
+    assert_eq!(imported, 1);
+    assert_eq!(
+        store.challenge_nudge_of(issue.id).unwrap().unwrap().content,
+        newer.trim(),
+        "已有行不被迁入覆盖"
+    );
+    assert_eq!(
+        store.challenge_nudge_of(other.id).unwrap().unwrap().content,
+        "payload"
+    );
+    assert!(store.get_meta("nudge_import_test_flag").unwrap().is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 批4-5 决策审计探针：`count_auto_decide` 按 details JSON 的 decision 词
+/// 精确计数——details 缺席 / 非 JSON / 无该字段 / 非字符串不计；其他
+/// action 不计；与 `latest_auto_decide` 同一解析。
+#[test]
+fn test_count_auto_decide_by_decision_word() {
+    let (store, dir) = temp_store("auto-decide-count");
+    let issue = store.create_issue(new_issue("决策审计")).unwrap();
+    let agent = Actor::agent("node-a");
+    let decide =
+        |decision: &str| serde_json::json!({ "decision": decision, "verdict": "fail" }).to_string();
+    // 同一决策词下按 reason 分型（challenge_exit_never_usable 的格式弹回史
+    // = challenge_rejected 行里 reason == malformed）。
+    let reject = |reason: &str| {
+        serde_json::json!({ "decision": "challenge_rejected", "verdict": "reject", "reason": reason })
+            .to_string()
+    };
+    store
+        .add_activity(issue.id, &agent, "auto_decide", Some(&reject("证据缺失")))
+        .unwrap();
+    store
+        .add_activity(issue.id, &agent, "auto_decide", Some(&reject("malformed")))
+        .unwrap();
+    let rejected = store
+        .auto_decide_details(issue.id, "challenge_rejected")
+        .unwrap();
+    assert_eq!(rejected.len(), 2, "同词两行都返回");
+    assert_eq!(
+        rejected[0].get("reason").and_then(|r| r.as_str()),
+        Some("证据缺失"),
+        "按行 id 升序"
+    );
+    assert_eq!(
+        rejected[1].get("reason").and_then(|r| r.as_str()),
+        Some("malformed")
+    );
+    assert!(
+        rejected
+            .iter()
+            .any(|d| d.get("reason").and_then(|r| r.as_str()) == Some("malformed")),
+        "调用方在 Rust 侧按 reason 二次筛"
+    );
+    assert!(
+        store
+            .auto_decide_details(issue.id, "challenge_accept")
+            .unwrap()
+            .is_empty()
+    );
+    for _ in 0..2 {
+        store
+            .add_activity(
+                issue.id,
+                &agent,
+                "auto_decide",
+                Some(&decide("challenge_rejected")),
+            )
+            .unwrap();
+    }
+    store
+        .add_activity(
+            issue.id,
+            &agent,
+            "auto_decide",
+            Some(&decide("challenge_lastcall")),
+        )
+        .unwrap();
+    // 其他 action 携带同形 details 不计。
+    store
+        .add_activity(
+            issue.id,
+            &agent,
+            "commented",
+            Some(&decide("challenge_rejected")),
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .count_auto_decide(issue.id, "challenge_rejected")
+            .unwrap(),
+        4,
+        "两条夹具行 + 两条 reason 分型行"
+    );
+    assert_eq!(
+        store
+            .count_auto_decide(issue.id, "challenge_lastcall")
+            .unwrap(),
+        1
+    );
+    assert!(
+        store
+            .has_auto_decide(issue.id, "challenge_lastcall")
+            .unwrap()
+    );
+    assert!(
+        !store
+            .has_auto_decide(issue.id, "challenge_accepted")
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .count_auto_decide(issue.id, "challenge_reject")
+            .unwrap(),
+        0,
+        "精确匹配不前缀匹配"
+    );
+
+    // 非法 details 行不计；latest_auto_decide 与之同一解析（最新行非法 → 空串）。
+    for bad in [
+        None,
+        Some("not json"),
+        Some(r#"{"verdict":"fail"}"#),
+        Some(r#"{"decision":42}"#),
+    ] {
+        store
+            .add_activity(issue.id, &agent, "auto_decide", bad)
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .count_auto_decide(issue.id, "challenge_rejected")
+            .unwrap(),
+        4
+    );
+    assert_eq!(
+        store
+            .auto_decide_details(issue.id, "challenge_rejected")
+            .unwrap()
+            .len(),
+        4,
+        "非法行不进 details 结果"
+    );
+    assert_eq!(store.latest_auto_decide(issue.id).unwrap().unwrap().1, "");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 批4-5 迁移扫描面：评论文本含任一针串的单据 id（去重升序）；空针串 /
+/// 无命中 = 空。
+#[test]
+fn test_issue_ids_with_comment_containing_distinct_sorted() {
+    let (store, dir) = temp_store("comment-needle");
+    let first = store.create_issue(new_issue("先建")).unwrap();
+    let second = store.create_issue(new_issue("后建")).unwrap();
+    store
+        .add_comment(system_comment(second.id, "含 needle-one 的评论"))
+        .unwrap();
+    store
+        .add_comment(system_comment(second.id, "另一条也含 needle-one"))
+        .unwrap();
+    store
+        .add_comment(system_comment(second.id, "含 needle-two"))
+        .unwrap();
+    store
+        .add_comment(system_comment(first.id, "只有 needle-two"))
+        .unwrap();
+    assert_eq!(
+        store
+            .issue_ids_with_comment_containing(&["needle-one", "needle-two"])
+            .unwrap(),
+        vec![first.id, second.id],
+        "去重 + 按 issue_id 升序"
+    );
+    assert_eq!(
+        store
+            .issue_ids_with_comment_containing(&["needle-one"])
+            .unwrap(),
+        vec![second.id]
+    );
+    assert!(
+        store
+            .issue_ids_with_comment_containing(&[])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .issue_ids_with_comment_containing(&["no-such-needle"])
+            .unwrap()
+            .is_empty()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_dispatch_generation_v22_legacy_db_upgrades_existing_rows_to_zero() {
     // v23 迁移回归（a ④）：真实 v23 库手工降级成 v22 形态
     // （issue_dispatch 去 generation 列 + user_version 回拨 22）→ 重开
@@ -1106,6 +1725,9 @@ fn test_dispatch_generation_v22_legacy_db_upgrades_existing_rows_to_zero() {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "ALTER TABLE issue_dispatch DROP COLUMN generation;
+             ALTER TABLE issue_dispatch DROP COLUMN fail_class;
+             ALTER TABLE issue_dispatch DROP COLUMN gap_kind;
+             ALTER TABLE issue_dispatch DROP COLUMN gaps_json;
              ALTER TABLE autopilot DROP COLUMN mode;
              ALTER TABLE issue DROP COLUMN quality;
              ALTER TABLE issue DROP COLUMN unattended;
@@ -1116,6 +1738,9 @@ fn test_dispatch_generation_v22_legacy_db_upgrades_existing_rows_to_zero() {
              ALTER TABLE project DROP COLUMN project_type;
              DROP TABLE IF EXISTS board_touchpoints;
              DROP TABLE IF EXISTS playtest_pending;
+             DROP TABLE IF EXISTS challenge_gate;
+             DROP TABLE IF EXISTS relay_round;
+             DROP TABLE IF EXISTS challenge_nudge;
              PRAGMA user_version = 22;",
         )
         .unwrap();

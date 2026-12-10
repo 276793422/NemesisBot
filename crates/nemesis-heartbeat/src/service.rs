@@ -488,29 +488,11 @@ impl HeartbeatService {
             return;
         }
 
-        let default_content = r#"# Heartbeat Check List
-
-This file contains tasks for the heartbeat service to check periodically.
-
-## Examples
-
-- Check for unread messages
-- Review upcoming calendar events
-- Check device status (e.g., MaixCam)
-
-## Instructions
-
-- Execute ALL tasks listed below. Do NOT skip any task.
-- For simple tasks (e.g., report current time), respond directly.
-- For complex tasks that may take time, use the spawn tool to create a subagent.
-- The spawn tool is async - subagent results will be sent to the user automatically.
-- After spawning a subagent, CONTINUE to process remaining tasks.
-- Only respond with HEARTBEAT_OK when ALL tasks are done AND nothing needs attention.
-
----
-
-Add your heartbeat tasks below this line:
-"#;
+        // 兜底模板单一真相源 = 工作空间模板 HEARTBEAT.md（编译期嵌入，
+        // 与 onboard 落盘的文件字节一致）：纯中文注释形态——用户没写任务
+        // 就是没任务，不该由兜底模板喂示例任务驱动心跳空跑。（旧英文
+        // 「示例任务」模板退役：全新安装首次心跳即执行虚构任务。）
+        let default_content = include_str!("../../../nemesisbot/workspace/HEARTBEAT.md");
 
         if let Err(e) = std::fs::write(&heartbeat_path, default_content) {
             self.log_error(&format!("Failed to create default HEARTBEAT.md: {}", e));
@@ -970,29 +952,9 @@ fn create_default_heartbeat_template_static(workspace: &str) {
         return;
     }
 
-    let default_content = r#"# Heartbeat Check List
-
-This file contains tasks for the heartbeat service to check periodically.
-
-## Examples
-
-- Check for unread messages
-- Review upcoming calendar events
-- Check device status (e.g., MaixCam)
-
-## Instructions
-
-- Execute ALL tasks listed below. Do NOT skip any task.
-- For simple tasks (e.g., report current time), respond directly.
-- For complex tasks that may take time, use the spawn tool to create a subagent.
-- The spawn tool is async - subagent results will be sent to the user automatically.
-- After spawning a subagent, CONTINUE to process remaining tasks.
-- Only respond with HEARTBEAT_OK when ALL tasks are done AND nothing needs attention.
-
----
-
-Add your heartbeat tasks below this line:
-"#;
+    // 兜底模板单一真相源 = 工作空间模板 HEARTBEAT.md（与上方方法版
+    // twin 同一 include_str!——两处兜底字节恒等，不许再漂移）。
+    let default_content = include_str!("../../../nemesisbot/workspace/HEARTBEAT.md");
 
     if let Err(e) = std::fs::write(&heartbeat_path, default_content) {
         tracing::warn!("[Heartbeat] Failed to create default HEARTBEAT.md: {}", e);

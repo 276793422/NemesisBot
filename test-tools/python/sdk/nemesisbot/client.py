@@ -33,6 +33,7 @@ import shutil
 import signal
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Optional
 
@@ -285,6 +286,11 @@ class NemesisBot:
         # auth 帧，等服务端 auth_ok 才发业务帧（auth_err / 断开 / 超时均
         # 报错）。空 token 发裸 {"type":"auth"}（引导态形态）。
         uri = f"ws://127.0.0.1:{self.ws_port}/ws"
+        # 无锚拒绝守卫配套（2026-12-04 legacy 大桶根修）：服务端已拒绝不带
+        # session_id 的 chat.send——每实例一个稳定 sid（docstring「single
+        # conversation」语义保留：同实例多轮对话共享同一会话）。
+        if not getattr(self, "_chat_session_id", None):
+            self._chat_session_id = f"sdk-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         async with websockets.connect(uri, open_timeout=10) as ws:
             auth_frame: dict = {"type": "auth"}
             if self.auth_token:
@@ -309,7 +315,7 @@ class NemesisBot:
                 "type": "message",
                 "module": "chat",
                 "cmd": "send",
-                "data": {"content": prompt},
+                "data": {"content": prompt, "session_id": self._chat_session_id},
             }
             await ws.send(json.dumps(send_frame))
             # BUG-20261129-041：timeout 是「等到助手回复」的整轮上限，不是

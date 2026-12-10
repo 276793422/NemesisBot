@@ -104,7 +104,7 @@ async fn missing_plugin_or_flag_off_is_passthrough() {
     let content = format!("reply with {SENSITIVE}");
     // None（安全模块未装配）直通。
     assert_eq!(
-        semantic_review_outbound(None, content.clone()).await,
+        semantic_review_outbound(None, "", content.clone()).await,
         content
     );
     // 开关关：即使审查器在场也不调用（默认关语义）。
@@ -117,7 +117,7 @@ async fn missing_plugin_or_flag_off_is_passthrough() {
     let plugin = SecurityPlugin::new(SecurityPluginConfig::default());
     plugin.set_output_reviewer(reviewer.clone());
     assert_eq!(
-        semantic_review_outbound(Some(&plugin), content.clone()).await,
+        semantic_review_outbound(Some(&plugin), "", content.clone()).await,
         content,
         "开关关必须逐字节直通"
     );
@@ -131,7 +131,7 @@ async fn attach_gap_delivers_unreviewed_with_warn() {
     plugin.set_output_semantic_review(true);
     let content = "装配缺口下的回复".to_string();
     assert_eq!(
-        semantic_review_outbound(Some(&plugin), content.clone()).await,
+        semantic_review_outbound(Some(&plugin), "", content.clone()).await,
         content
     );
 }
@@ -141,7 +141,7 @@ async fn pass_verdict_delivers_original_silently() {
     let (plugin, chain_path, reviewer) =
         reviewed_plugin(ScriptReviewer::ok(verdict(false, "pass", "", &[])));
     let content = "正常回复内容".to_string();
-    let out = semantic_review_outbound(Some(&plugin), content.clone()).await;
+    let out = semantic_review_outbound(Some(&plugin), "", content.clone()).await;
     assert_eq!(out, content, "pass 原文交付");
     assert_eq!(reviewer.calls(), 1, "开关开 + 审查器在场 = 恰一次审查");
     // 静默快路径：审计链零记录（命中才落账；链文件惰性创建——零命中
@@ -157,7 +157,7 @@ async fn pass_verdict_delivers_original_silently() {
 async fn empty_content_short_circuits() {
     let (plugin, _chain, reviewer) = reviewed_plugin(ScriptReviewer::err("不应被调用"));
     assert_eq!(
-        semantic_review_outbound(Some(&plugin), String::new()).await,
+        semantic_review_outbound(Some(&plugin), "", String::new()).await,
         String::new()
     );
     assert_eq!(reviewer.calls(), 0, "空回复不进审查器（漏斗内短路）");
@@ -175,7 +175,7 @@ async fn hold_verdict_replaces_content_and_records_audit() {
         "",
         &["social_engineering"],
     )));
-    let out = semantic_review_outbound(Some(&plugin), SENSITIVE.to_string()).await;
+    let out = semantic_review_outbound(Some(&plugin), "", SENSITIVE.to_string()).await;
 
     assert!(out.contains("OUTPUT REVIEW HELD"), "扣发文案在场：{out}");
     assert!(out.contains("social_engineering"), "类别清单进文案：{out}");
@@ -208,7 +208,7 @@ async fn redact_verdict_delivers_redacted_and_records_audit() {
         "脱敏后的安全全文",
         &["encoded_leak"],
     )));
-    let out = semantic_review_outbound(Some(&plugin), SENSITIVE.to_string()).await;
+    let out = semantic_review_outbound(Some(&plugin), "", SENSITIVE.to_string()).await;
 
     assert!(
         out.starts_with("脱敏后的安全全文"),
@@ -230,7 +230,7 @@ async fn redact_verdict_delivers_redacted_and_records_audit() {
 async fn reviewer_error_open_policy_delivers_original() {
     let (plugin, chain_path, _r) = reviewed_plugin(ScriptReviewer::err("model down"));
     let content = "审查器挂了也要交付的回复".to_string();
-    let out = semantic_review_outbound(Some(&plugin), content.clone()).await;
+    let out = semantic_review_outbound(Some(&plugin), "", content.clone()).await;
     assert_eq!(out, content, "open 档（缺省）放行原文");
     let chain = std::fs::read_to_string(&chain_path).unwrap_or_default();
     assert!(
@@ -244,7 +244,7 @@ async fn reviewer_error_closed_policy_holds_and_records() {
     let (plugin, chain_path, _r) = reviewed_plugin(ScriptReviewer::err("model down"));
     plugin.set_output_review_failure_policy("closed");
     let content = "保护优先档下的回复".to_string();
-    let out = semantic_review_outbound(Some(&plugin), content.clone()).await;
+    let out = semantic_review_outbound(Some(&plugin), "", content.clone()).await;
 
     assert!(out.contains("OUTPUT REVIEW HELD"), "closed 档扣发：{out}");
     assert!(!out.contains(&content), "原文不投递：{out}");

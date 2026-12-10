@@ -165,9 +165,13 @@ jobs:
       # 六 crate compliance 同开跑主测试（feature unification：web/compliance
       # 拉 security+utils，agent 转发经 ? 归 security；显式列全为可读性）。
       # wsapi 文档 docs_generation 闸名单含 compliance，本步同时复活其校验。
+      # BUG-20261210-024：补 nemesis-tools 测试线（A.3a 归因测试面此前零覆盖）
+      # + nemesisbot check 闸（bot 环透传断档曾单开 44 错；bot 全量 compliance
+      # 测试面超 45min job 预算不进 CI，本地跑）。
       - name: Compliance opt-in feature gate (compile + tests)
         run: |
-          cargo test -p nemesis-security -p nemesis-web -p nemesis-agent -p nemesis-cluster -p nemesis-prompts -p nemesis-utils --features "nemesis-security/compliance,nemesis-web/compliance,nemesis-agent/compliance,nemesis-cluster/compliance,nemesis-prompts/compliance,nemesis-utils/compliance"
+          cargo check -p nemesisbot --features compliance
+          cargo test -p nemesis-security -p nemesis-web -p nemesis-agent -p nemesis-cluster -p nemesis-prompts -p nemesis-utils -p nemesis-tools --features "nemesis-security/compliance,nemesis-web/compliance,nemesis-agent/compliance,nemesis-cluster/compliance,nemesis-prompts/compliance,nemesis-utils/compliance,nemesis-tools/compliance"
 
       # 架构依赖矩阵门禁（扩展计划 T3/D7：分层规则 R1-R7 违规即红，
       # 防依赖倒流/越层直依赖——纯 cargo metadata 读图，秒级）

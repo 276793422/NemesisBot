@@ -487,7 +487,9 @@ async function loadDecision() {
     decision.value = null // 旧后端无此命令 / 集群未启用 → 无面板（诚实降级）
   }
   if (props.issueId !== id) return // 过期响应守卫：换单后别触发旧单的子单加载
-  if (isParentishStop.value) void loadChildren()
+  // 父单/项目停车（打回下拉）或 Blocked（挑战源单判定：活跃修订单派生，
+  // challengeActive 依赖 childrenList——挑战受理挂起的源单恒 Blocked）。
+  if (isParentishStop.value || decision.value?.status === 'blocked') void loadChildren()
 }
 
 // 父单/项目停车（parent_unresolved / project_unresolved）→ 面板给中间档。
@@ -585,7 +587,7 @@ const decisionActions = computed<DecisionAction[]>(() => {
   const cancelAct: DecisionAction = {
     key: 'cancel',
     label: '✖ 取消',
-    title: '取消该单（级联取消子单）',
+    title: '取消该单（下游依赖/子单级联阻塞，恢复通路畅通）',
     cls: 'btn-danger',
     run: actCancel,
   }
@@ -731,10 +733,11 @@ async function actRedispatch() {
       return
     }
     if (!(await flushDecisionNote())) return
-    const r = await request('board', 'issue.dispatch', {
+    const r = await dispatchThroughIntentGate('issue.dispatch', {
       id: d.id,
       target: decisionTarget.value,
     })
+    if (!r) return // 意图确认卡接管（C 线双向警告，零副作用拦截）
     toast.success(`已重派（task ${(r?.task_id || '').slice(0, 8)}…），等 worker 回报后自动写回`)
     decisionTarget.value = ''
     await afterDecisionAction()
@@ -1132,6 +1135,18 @@ async function confirmPlan() {
   }
 }
 
+// 挑战回路批 6 人工通道状态（编辑并重派 / 驳回回灌 / 意图确认卡）。
+// 声明前置于 issueId watch：watch 带 immediate，注册时同步执行回调重置
+// 这些状态——状态声明若滞后于 watch 会踩 TDZ ReferenceError（整个弹层炸）。
+const manualTarget = ref('')
+const rejectOpen = ref(false)
+const rejectReason = ref('')
+const editDispatchOpen = ref(false)
+const editTitle = ref('')
+const editDesc = ref('')
+const editAc = ref('')
+const intentConfirm = ref<IntentConfirmState | null>(null)
+
 watch(
   () => props.issueId,
   (id) => {
@@ -1147,6 +1162,12 @@ watch(
     childPick.value = null
     childFeedback.value = ''
     childrenList.value = []
+    // 挑战回路批 6 人工通道状态（编辑并重派 / 驳回回灌 / 意图确认卡）。
+    intentConfirm.value = null
+    editDispatchOpen.value = false
+    rejectOpen.value = false
+    rejectReason.value = ''
+    manualTarget.value = ''
     if (id != null) {
       detail.value = null
       newComment.value = ''
@@ -1303,10 +1324,11 @@ async function dispatchIssue() {
   if (!detail.value || !dispatchTarget.value || busy.value) return
   busy.value = true
   try {
-    const r = await request('board', 'issue.dispatch', {
+    const r = await dispatchThroughIntentGate('issue.dispatch', {
       id: detail.value.id,
       target: dispatchTarget.value,
     })
+    if (!r) return // 意图确认卡接管（C 线双向警告，零副作用拦截）
     toast.success(`已派发（task ${(r?.task_id || '').slice(0, 8)}…），等 worker 回报后自动写回`)
     dispatchTarget.value = ''
     await loadDetail()
@@ -1315,6 +1337,160 @@ async function dispatchIssue() {
     toast.error('派发失败: ' + e)
   } finally {
     busy.value = false
+  }
+}
+
+// --- 挑战回路批 6 人工通道（行内编辑+保存并重派 / 驳回回灌 / 意图确认卡）---
+// 后端真相源：handlers/board/dispatch.rs（issue.edit_and_dispatch /
+// challenge.reject / issue.dispatch C 线意图闸——警告未确认 = 零副作用拦截）。
+
+// 挑战处理中判定（前端派生，与后端 workflow-core gates::active_amendment_child
+// 同构）：子单 origin=challenge_amendment 且未达终态。childrenList 由
+// loadDecision 拉取（blocked 单也拉——挑战源单恒 Blocked）。
+const activeAmendment = computed(() =>
+  childrenList.value.find(
+    (c: any) =>
+      c.parent_issue_id === detail.value?.id &&
+      c.origin?.origin_type === 'challenge_amendment' &&
+      !['done', 'cancelled'].includes(c.status),
+  ),
+)
+const challengeActive = computed(() => !!activeAmendment.value)
+
+// 人工通道重派目标（编辑并重派 / 驳回回灌两子卡共用；与决策面板
+// decisionTarget 分开——两个面板并存时不互串）。状态声明见 issueId watch
+// 上方的挑战通道状态块（TDZ 前置说明）。
+
+// 驳回回灌（challenge.reject）：理由必填（拍板 #3 无纯否决通道）；目标留空 =
+// 后端回落 worker 原指派（缺席诚实报错）。终点 = 修订单取消 + 链收口（settled）
+// + 源单解挂带反馈重派。
+
+function toggleReject() {
+  rejectOpen.value = !rejectOpen.value
+  if (rejectOpen.value) {
+    rejectReason.value = ''
+    manualTarget.value = ''
+  }
+}
+
+async function rejectChallenge() {
+  const d = detail.value
+  if (!d || busy.value) return
+  const reason = rejectReason.value.trim()
+  if (!reason) {
+    toast.warn('驳回反馈必填——无纯否决通道，反馈将作为「上轮验收意见」回灌重派')
+    return
+  }
+  busy.value = true
+  try {
+    const payload: Record<string, any> = { id: d.id, reason }
+    if (manualTarget.value) payload.target = manualTarget.value
+    await request('board', 'challenge.reject', payload)
+    toast.success(`挑战已驳回：修订单已取消，${d.number} 已带反馈重派`)
+    rejectOpen.value = false
+    rejectReason.value = ''
+    manualTarget.value = ''
+    await afterDecisionAction()
+  } catch (e: any) {
+    toast.error('驳回失败: ' + e)
+  } finally {
+    busy.value = false
+  }
+}
+
+// 行内编辑 + 保存并重派（issue.edit_and_dispatch）：编辑先落盘、后过意图闸
+// （skip=true——改单本身即知情确认，免「需求已变化」警告）。
+
+function toggleEditDispatch() {
+  editDispatchOpen.value = !editDispatchOpen.value
+  if (editDispatchOpen.value) {
+    editTitle.value = detail.value?.title || ''
+    editDesc.value = detail.value?.description || ''
+    editAc.value = detail.value?.acceptance_criteria || ''
+    manualTarget.value = ''
+  }
+}
+
+async function saveAndDispatch() {
+  const d = detail.value
+  if (!d || busy.value) return
+  if (!editTitle.value.trim()) {
+    toast.warn('标题不能为空')
+    return
+  }
+  busy.value = true
+  try {
+    const payload: Record<string, any> = {
+      id: d.id,
+      title: editTitle.value.trim(),
+      description: editDesc.value,
+      acceptance_criteria: editAc.value,
+    }
+    if (manualTarget.value) payload.target = manualTarget.value
+    const r = await dispatchThroughIntentGate('issue.edit_and_dispatch', payload)
+    if (!r) return // 意图确认卡接管（「需求未变+终结链」防呆不豁免）
+    toast.success(`已保存并重派（task ${(r?.task_id || '').slice(0, 8)}…），等 worker 回报后自动写回`)
+    editDispatchOpen.value = false
+    manualTarget.value = ''
+    await afterDecisionAction()
+  } catch (e: any) {
+    toast.error('保存并重派失败: ' + e)
+  } finally {
+    busy.value = false
+  }
+}
+
+// 意图确认卡（C 线意图哈希双向警告）：dispatch / edit_and_dispatch 返回
+// confirmation_required 时置位（后端零副作用拦截）。确认 = confirm_intent:true
+// 重发（后端落审计评论）；取消按通道语义提示——派发零副作用原样，编辑通道
+// 注意编辑已落盘（先落盘后过闸）。
+interface IntentConfirmState {
+  cmd: string
+  payload: Record<string, any>
+  info: any
+}
+// intentConfirm 状态声明见 issueId watch 上方的挑战通道状态块。
+
+async function dispatchThroughIntentGate(
+  cmd: string,
+  payload: Record<string, any>,
+): Promise<any | null> {
+  const r = await request('board', cmd, payload)
+  if (r?.confirmation_required) {
+    intentConfirm.value = { cmd, payload: { ...payload, confirm_intent: true }, info: r }
+    return null
+  }
+  return r
+}
+
+async function confirmIntent() {
+  const ic = intentConfirm.value
+  if (!ic || busy.value) return
+  busy.value = true
+  try {
+    const r = await request('board', ic.cmd, ic.payload)
+    intentConfirm.value = null
+    toast.success(`已确认重派（task ${(r?.task_id || '').slice(0, 8)}…），等 worker 回报后自动写回`)
+    if (editDispatchOpen.value) editDispatchOpen.value = false
+    manualTarget.value = ''
+    await afterDecisionAction()
+  } catch (e: any) {
+    toast.error('确认重派失败: ' + e)
+  } finally {
+    busy.value = false
+  }
+}
+
+function cancelIntent() {
+  const ic = intentConfirm.value
+  intentConfirm.value = null
+  if (ic?.cmd === 'issue.edit_and_dispatch') {
+    // 编辑先落盘后过闸：拦截点在编辑之后——改动已保存，仅派发未发生。
+    toast.info('已取消重派——注意：编辑内容已保存，单据未重派')
+    void loadDetail()
+    changed()
+  } else {
+    toast.info('已取消——意图警告未确认，单据保持原样')
   }
 }
 
@@ -1456,6 +1632,30 @@ async function downloadAttachment(a: AttachmentRow) {
           <span class="muted">创建者：{{ detail.creator.kind }}/{{ detail.creator.id }}</span>
           <span class="muted" v-if="detail.origin">来源：{{ detail.origin.origin_type }}/{{ detail.origin.origin_id }}</span>
           <span class="muted">更新：{{ fmtTime(detail.updated_at) }}</span>
+        </div>
+
+        <!-- ═══ 第零层「意图确认卡」（挑战回路批 6 C 线）：issue.dispatch /
+             issue.edit_and_dispatch 意图哈希双向警告未确认时，后端零副作用
+             拦截并返回确认载荷——这里弹卡；确认 = confirm_intent:true 重发
+             （后端落审计评论），取消按通道语义处置（派发零副作用原样 /
+             编辑已落盘需提示）。置顶于决策面板之上（modal 级优先）。 ═══ -->
+        <div v-if="intentConfirm" class="decision-panel" data-test="intent-confirm-card">
+          <div class="decision-head">
+            <span class="badge badge-decision">🧭 意图确认</span>
+            <span class="badge badge-neutral">{{ intentConfirm.info.reason === 'intent_changed' ? '需求已变化' : '需求未变 + 已有终结挑战链' }}</span>
+          </div>
+          <div class="reason-card">
+            <div class="reason-line">{{ intentConfirm.info.message }}</div>
+            <div class="muted reason-sub">
+              <span v-if="intentConfirm.info.reason === 'intent_changed'">停车时意图 {{ String(intentConfirm.info.parked_intent_hash || '').slice(0, 8) }} → 当前意图 {{ String(intentConfirm.info.current_intent_hash || '').slice(0, 8) }}</span>
+              <span v-else>已终结挑战链 {{ intentConfirm.info.terminal_chain_count ?? '?' }} 条——原样重派可能重蹈覆辙</span>
+            </div>
+            <div class="muted reason-sub">确认 = 按当前需求重派（确认将留痕进单据时间线）；取消 = {{ intentConfirm.cmd === 'issue.edit_and_dispatch' ? '单据不重派（注意：编辑内容已保存）' : '单据保持原样（未产生任何改动）' }}</div>
+          </div>
+          <div class="decision-actions">
+            <button class="btn btn-sm btn-primary" :disabled="busy" data-test="intent-confirm-yes" @click="confirmIntent">🚚 确认重派</button>
+            <button class="btn btn-sm btn-ghost" :disabled="busy" data-test="intent-confirm-no" @click="cancelIntent">✖ 取消</button>
+          </div>
         </div>
 
         <!-- ═══ 第一层「需要你」（F2 决策面板，2026-10-15 批）：只在真有
@@ -1612,7 +1812,7 @@ async function downloadAttachment(a: AttachmentRow) {
               :title="d.status === 'done'
                 ? `${d.number} 已完成，依赖已满足`
                 : d.status === 'cancelled'
-                  ? `${d.number} 已取消：本单将永远无法开工（正常应已被级联取消）`
+                  ? `${d.number} 已取消：本单将永远无法开工（正常应已被级联阻塞）`
                   : `${d.number} 未完成（${statusLabel(d.status)}），完成后本单才可派发`"
             >{{ d.status === 'done' ? `✓ ${d.number}` : d.status === 'cancelled' ? `⚠ ${d.number} 已取消` : `🔒 等 ${d.number}（${statusLabel(d.status)}）` }}</span>
           </div>
@@ -1622,6 +1822,38 @@ async function downloadAttachment(a: AttachmentRow) {
              指派/派发/档案/拆解收拢为一组，与记录层视觉分离。 ═══ -->
         <div class="ops-group">
         <div class="layer-head">⚙ 你来操作</div>
+
+        <!-- 挑战处理中（挑战回路批 6）：源单 Blocked + 活跃修订单（前端派生
+             判定与后端 active_amendment_child 同构）。回路自锁——评审通过自动
+             恢复派发；人工否决走「驳回并带反馈重派」（challenge.reject，理由
+             必填回灌）。挂起期状态转移/直接重派/编辑都被后端诚实拒绝。 -->
+        <div class="form-group" v-if="challengeActive" data-test="challenge-active-block">
+          <label class="form-label">⚔ 挑战处理中</label>
+          <div class="anchor-warn-bar">
+            活跃修订单 <strong>{{ activeAmendment?.number }}</strong> 正在修订单据（源单挂起）。评审通过后系统自动恢复本单派发；若认为挑战不成立，可驳回挑战并带反馈重派。
+          </div>
+          <div v-if="rejectOpen" class="decision-subcard" data-test="challenge-reject-subcard">
+            <div class="form-label">驳回反馈（必填）——回灌源单按原需求重派，worker 将看到此反馈</div>
+            <textarea
+              v-model="rejectReason"
+              class="form-textarea"
+              style="min-height: 56px;"
+              placeholder="为什么挑战不成立、原需求哪里是对的——修订单将取消，反馈作为「上轮验收意见」回灌重派"
+              data-test="challenge-reject-reason"
+            ></textarea>
+            <select v-model="manualTarget" class="form-select" style="max-width: 280px;" data-test="challenge-reject-target">
+              <option value="">重派目标：留空 = 按原指派…</option>
+              <option v-for="n in redispatchTargetOptions" :key="'cr-' + n.value" :value="n.value">{{ n.label }}</option>
+            </select>
+            <div class="decision-actions">
+              <button class="btn btn-sm btn-danger" :disabled="busy" data-test="challenge-reject-run" @click="rejectChallenge">🚫 驳回并带反馈重派</button>
+              <button class="btn btn-sm btn-ghost" :disabled="busy" @click="rejectOpen = false">收起</button>
+            </div>
+          </div>
+          <div v-else class="assign-row">
+            <button class="btn btn-sm" :disabled="busy" data-test="challenge-reject-toggle" @click="toggleReject">🚫 驳回挑战（否决修订，带反馈重派）</button>
+          </div>
+        </div>
 
         <!-- 状态转移 -->
         <div class="form-group" v-if="allowedTargets(detail.status).length">
@@ -1773,6 +2005,32 @@ async function downloadAttachment(a: AttachmentRow) {
             >⏹ 撤回派发</button>
             <span v-if="effectiveExecution === 'local'" class="muted">本地档：任务由本机任务级独立 agent 执行（与集群成员身份无关）；派发到集群节点会被档位冲突拒绝</span>
             <span v-else class="muted">派发后 issue 转进行中；worker 回报 → 自动写结果评论并转评审中</span>
+          </div>
+        </div>
+
+        <!-- 编辑并重派（挑战回路批 6 人工通道）：改标题/描述/验收标准后保存并
+             重派（issue.edit_and_dispatch——编辑即知情确认，后端免「需求已变化」
+             警告；「需求未变+终结链」防呆提示不豁免，仍走意图确认卡）。挑战终局
+             停车的单由此恢复；挑战处理中（活跃修订单在场）编辑被后端挂起闸拒绝
+             （修订单据内容由修订评审独占写），该场景下入口直接隐藏。 -->
+        <div class="form-group" v-if="!challengeActive && detail.status !== 'done' && detail.status !== 'cancelled'">
+          <label class="form-label">编辑并重派</label>
+          <div v-if="!editDispatchOpen" class="assign-row">
+            <button class="btn btn-sm" :disabled="busy" data-test="edit-dispatch-toggle" @click="toggleEditDispatch">✏️ 编辑并重派</button>
+            <span class="muted">改标题/描述/验收标准后保存并重派（编辑即知情确认；挑战终局停车的单由此恢复派发）</span>
+          </div>
+          <div v-else class="decision-subcard" data-test="edit-dispatch-subcard">
+            <input v-model="editTitle" class="form-input" style="max-width: 100%;" placeholder="标题" data-test="edit-dispatch-title" />
+            <textarea v-model="editDesc" class="form-textarea" style="min-height: 64px;" placeholder="描述" data-test="edit-dispatch-desc"></textarea>
+            <textarea v-model="editAc" class="form-textarea" style="min-height: 64px;" placeholder="验收标准（留空 = 清除）" data-test="edit-dispatch-ac"></textarea>
+            <select v-model="manualTarget" class="form-select" style="max-width: 280px;" data-test="edit-dispatch-target">
+              <option value="">重派目标：留空 = 按原指派…</option>
+              <option v-for="n in redispatchTargetOptions" :key="'ed-' + n.value" :value="n.value">{{ n.label }}</option>
+            </select>
+            <div class="decision-actions">
+              <button class="btn btn-sm btn-primary" :disabled="busy" data-test="edit-dispatch-run" @click="saveAndDispatch">💾 保存并重派</button>
+              <button class="btn btn-sm btn-ghost" :disabled="busy" @click="editDispatchOpen = false">收起</button>
+            </div>
           </div>
         </div>
 

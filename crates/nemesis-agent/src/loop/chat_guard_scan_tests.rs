@@ -81,7 +81,7 @@ fn w1_outbound_redact_via_security_plugin_end_to_end() {
     });
     let reply = format!("leaked {AWS_KEY} and card {VISA}");
     let out =
-        super::chat_guard_scan::guard_chat_outbound(Some(&plugin), ChatScanMode::Redact, reply);
+        super::chat_guard_scan::guard_chat_outbound(Some(&plugin), ChatScanMode::Redact, "", reply);
     assert!(
         !out.contains(AWS_KEY) && !out.contains(VISA),
         "双样本都遮蔽：{out}"
@@ -106,7 +106,7 @@ fn w1_outbound_clean_reply_byte_identical() {
 fn w1_outbound_none_plugin_passthrough() {
     let reply = format!("key={AWS_KEY}");
     let out =
-        super::chat_guard_scan::guard_chat_outbound(None, ChatScanMode::Redact, reply.clone());
+        super::chat_guard_scan::guard_chat_outbound(None, ChatScanMode::Redact, "", reply.clone());
     assert_eq!(out, reply, "安全模块未装配 = 原样返回");
     assert_eq!(
         guard_chat_outbound_with(None, None, ChatScanMode::Redact, String::new()),
@@ -521,6 +521,7 @@ fn w6_residency_gate_disabled_low_and_nocfg_arms() {
             &policy(false, &["cn"], false),
             Some(&cfg),
             "cn-m",
+            "",
             &secret
         ),
         None
@@ -534,6 +535,7 @@ fn w6_residency_gate_disabled_low_and_nocfg_arms() {
             &policy(true, &["cn"], false),
             Some(&cfg),
             "cn-m",
+            "",
             "今天天气不错，任务已完成。"
         ),
         None
@@ -547,6 +549,7 @@ fn w6_residency_gate_disabled_low_and_nocfg_arms() {
             &policy(true, &["cn"], false),
             None,
             "cn-m",
+            "",
             &secret
         ),
         None
@@ -574,6 +577,7 @@ fn w6_residency_gate_region_matrix() {
             &p,
             Some(&cfg),
             "cn-m",
+            "",
             &secret
         ),
         None
@@ -586,6 +590,7 @@ fn w6_residency_gate_region_matrix() {
             &p,
             Some(&cfg),
             "CN-UPPER",
+            "",
             &secret
         ),
         None,
@@ -599,6 +604,7 @@ fn w6_residency_gate_region_matrix() {
         &p,
         Some(&cfg),
         "us-m",
+        "",
         &secret,
     )
     .expect("us-m 不在允许集必须被拒");
@@ -616,6 +622,7 @@ fn w6_residency_gate_region_matrix() {
         &p,
         Some(&cfg),
         "unset-m",
+        "",
         &secret,
     )
     .expect("未申报必须被拒");
@@ -629,6 +636,7 @@ fn w6_residency_gate_region_matrix() {
             &p,
             Some(&cfg),
             "empty-m",
+            "",
             &secret
         )
         .is_some()
@@ -643,6 +651,7 @@ fn w6_residency_gate_region_matrix() {
             &strict,
             Some(&cfg),
             "cn-m",
+            "",
             &secret
         )
         .is_some()
@@ -664,6 +673,7 @@ fn w6_residency_gate_warn_arm_passes_but_records() {
             &policy(true, &["cn"], true),
             Some(&cfg),
             "us-m",
+            "",
             &secret
         ),
         None,
@@ -695,6 +705,7 @@ fn w6_residency_gate_block_arm_records_audit() {
         &policy(true, &["cn"], false),
         Some(&cfg),
         "unset-m",
+        "",
         &secret,
     )
     .expect("未申报 + block 档必须拒");
@@ -712,6 +723,7 @@ fn w6_residency_gate_block_arm_records_audit() {
             &policy(true, &["cn"], false),
             Some(&cfg_cn),
             "cn-m",
+            "",
             &secret
         ),
         None
@@ -726,4 +738,90 @@ fn w6_residency_gate_block_arm_records_audit() {
             .count(),
         "放行路径零台账新增"
     );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261210-018 回归锁：chat 族告警 cooldown 键 = (rule_id, session_key)。
+// emit 侧传 "" 曾把全部会话塌缩成同一冷却键——60s 窗口内第二个会话的同类
+// 违规被吞，#53 流只见第一条。两个不同 session 各自首发必须都到出口；
+// 同 session 窗口内重复违规被冷却抑制（键语义本来的目的）。
+// 注：nemesis-security 的 HUB_TEST_LOCK 是 pub(crate) 不可跨 crate 取；
+// agent 测试二进制内只有本用例断言 HUB 投递计数，且出口按 summary 里的
+// pin 模型名过滤，并发用例的告警不会污染计数；首尾 reset 还原全局态。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn w6_residency_alert_cooldown_isolated_per_session() {
+    use nemesis_config::SecurityAlertsConfig;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (scanner, engine, _) = detectors();
+    let secret = format!("key={AWS_KEY}");
+    let cfg = region_cfg(&[("pin-collapsed-model", Some("us"))]);
+    let pol = policy(true, &["cn"], false);
+    let counter = std::sync::Arc::new(AtomicUsize::new(0));
+    nemesis_security::alert::reset_for_tests();
+    nemesis_security::alert::configure(
+        &SecurityAlertsConfig {
+            enabled: true,
+            webhooks: Vec::new(),
+            // 0 = DEFAULT_COOLDOWN（60s）；本用例全部发射都在窗口内。
+            cooldown_secs: 0,
+            budget_per_min: 0,
+            rules: Vec::new(),
+        },
+        std::env::temp_dir().join("nb-agent-alert-pin"),
+    );
+    let counter2 = std::sync::Arc::clone(&counter);
+    nemesis_security::alert::register_outlet(
+        "r4466-pin",
+        std::sync::Arc::new(move |e: &nemesis_security::SecurityAlertEvent| {
+            if e.summary.contains("pin-collapsed-model") {
+                counter2.fetch_add(1, Ordering::SeqCst);
+            }
+        }),
+    );
+    // 两个不同会话同类违规：各自首发都要到出口（修复前第二个被 "" 塌缩冷却吞掉）。
+    data_residency_gate(
+        None,
+        Some(&scanner),
+        Some(&engine),
+        &pol,
+        Some(&cfg),
+        "pin-collapsed-model",
+        "pin-sess-a",
+        &secret,
+    );
+    data_residency_gate(
+        None,
+        Some(&scanner),
+        Some(&engine),
+        &pol,
+        Some(&cfg),
+        "pin-collapsed-model",
+        "pin-sess-b",
+        &secret,
+    );
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        2,
+        "不同 session 的同类违规各自首发都必须到 #53 出口（cooldown 键必须带 session）"
+    );
+    // 同会话窗口内重复违规：冷却抑制。
+    data_residency_gate(
+        None,
+        Some(&scanner),
+        Some(&engine),
+        &pol,
+        Some(&cfg),
+        "pin-collapsed-model",
+        "pin-sess-a",
+        &secret,
+    );
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        2,
+        "同 session 冷却窗口内重复违规被抑制"
+    );
+    nemesis_security::alert::reset_for_tests();
 }

@@ -49,6 +49,12 @@ func (m *TestAIBoard) Process(messages []Message) string {
 		return m.planner.Process(messages)
 	case strings.Contains(input, "验收 agent（reviewer）"):
 		return m.review.Process(messages)
+	// 技术总监机制计划批 6：协商器/总监调用（默认模型场景下落本桩）——
+	// 按 prompt 签名转发专用桩（架构师裁决 JSON / 总监结论 JSON）。
+	case strings.Contains(input, "你是技术总监") && strings.Contains(input, "attribution"):
+		return negotiationOrDirector(messages)
+	case strings.Contains(input, "revision_directives") && strings.Contains(input, "裁决"):
+		return negotiationOrDirector(messages)
 	default:
 		return m.masterProcess(messages)
 	}
@@ -205,10 +211,48 @@ func (m *TestAIBoard) masterProcess(messages []Message) string {
 	}
 	// 职能契约回显（兜底位——以上对话机都不命中才生效；A 端 master 对话
 	// 无职能后缀，恒走 boardAckText，零行为变化）。
-	if slug := extractProfessionSlug(input); slug != "" {
-		return "收到。职能=" + slug + "。" + boardAckText
+	// 技术总监机制计划批 6：返工契约适配——prompt 含评估段契约（重派轮
+	// 必答）时交付尾部追加 <REWORK_ASSESSMENT> 行；含测试结论契约
+	//（test-* 职能必答）时追加 <TEST_VERDICT> 行。marker 控制值
+	//（埋在单据描述/AC 里，随 prompt 原样进 worker 输入）。
+	tail := ""
+	if strings.Contains(input, "返工评估（第") {
+		switch {
+		case strings.Contains(input, "<ASSESS_DESIGN_FLAWED>"):
+			tail += "\n<REWORK_ASSESSMENT>design_flawed</REWORK_ASSESSMENT>\n依据：按当前设计该点物理不可达（复现输出在场，穷尽文档内方法）。"
+		case strings.Contains(input, "<ASSESS_DEV_BLOCKED>"):
+			tail += "\n<REWORK_ASSESSMENT>dev_blocked</REWORK_ASSESSMENT>\n受阻：环境缺依赖 X，换环境或换方法可解。"
+		default:
+			tail += "\n<REWORK_ASSESSMENT>feasible</REWORK_ASSESSMENT>"
+		}
 	}
-	return boardAckText
+	if strings.Contains(input, "测试结论（必答）") {
+		if strings.Contains(input, "<TEST_FAIL>") {
+			tail += "\n<TEST_VERDICT>FAIL</TEST_VERDICT>\n<TEST_FAILED_AC>AC-01,AC-20</TEST_FAILED_AC>"
+		} else {
+			tail += "\n<TEST_VERDICT>PASS</TEST_VERDICT>"
+		}
+	}
+	if slug := extractProfessionSlug(input); slug != "" {
+		return "收到。职能=" + slug + "。" + boardAckText + tail
+	}
+	return boardAckText + tail
+}
+
+// negotiationOrDirector — 协商/总监 prompt 转发（默认模型场景）：
+// 总监签名（「你是技术总监」+ attribution 契约）→ 总监桩；其余含
+// revision_directives 契约的 → 协商桩（worker 陈述步无该契约，走文本臂）。
+func negotiationOrDirector(messages []Message) string {
+	var buf strings.Builder
+	for _, msg := range messages {
+		buf.WriteString(msg.Content)
+		buf.WriteString("\n")
+	}
+	input := buf.String()
+	if strings.Contains(input, "你是技术总监") && strings.Contains(input, "attribution") {
+		return NewTestAIDirector().Process(messages)
+	}
+	return NewTestAINegotiation().Process(messages)
 }
 
 // extractBoardClaimIssue 从消息全文抠 <BOARD_CLAIM>NB-n</BOARD_CLAIM> 标记

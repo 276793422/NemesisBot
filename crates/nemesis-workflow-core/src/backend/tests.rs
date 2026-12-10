@@ -41,6 +41,7 @@ impl FakeBackend {
             prev_status: nemesis_board::IssueStatus::Backlog,
             prev_assignee: None,
             prev_assignee_id: None,
+            board_unattended: false,
         }
     }
 }

@@ -1256,3 +1256,37 @@ fn test_bug055_ws_ping_interval_configure_and_fallback() {
     configure_ws_ping_interval(DEFAULT_WS_PING_INTERVAL_SECS);
     assert_eq!(ws_ping_interval_secs(), DEFAULT_WS_PING_INTERVAL_SECS);
 }
+
+// ---- 2026-12-04 legacy 大桶根修：无锚 chat.send 守卫判定矩阵 ----
+
+#[test]
+fn test_unanchored_chat_send_guard_matrix() {
+    // 裸 chat.send（无 session_id）= 无锚 → 拒绝
+    let raw = br#"{"type":"message","module":"chat","cmd":"send","data":{"content":"hi"}}"#;
+    let incoming = handle_text_message("s1", "web:s1", "web:s1", raw)
+        .unwrap()
+        .unwrap();
+    assert!(is_unanchored_chat_send(&incoming));
+
+    // 空 session_id 同判（只判 is_empty、不 trim——与 server.rs 咽喉点同口径）
+    let raw = br#"{"type":"message","module":"chat","cmd":"send","data":{"content":"hi","session_id":""}}"#;
+    let incoming = handle_text_message("s1", "web:s1", "web:s1", raw)
+        .unwrap()
+        .unwrap();
+    assert!(is_unanchored_chat_send(&incoming));
+
+    // 带 session_id = 有锚 → 放行
+    let raw = br#"{"type":"message","module":"chat","cmd":"send","data":{"content":"hi","session_id":"conv-1"}}"#;
+    let incoming = handle_text_message("s1", "web:s1", "web:s1", raw)
+        .unwrap()
+        .unwrap();
+    assert!(!is_unanchored_chat_send(&incoming));
+    assert_eq!(incoming.metadata.get("session_id").unwrap(), "conv-1");
+
+    // history_request 恒带 request_type metadata → 守卫不误伤（即使无 session_id）
+    let raw = br#"{"type":"message","module":"chat","cmd":"history_request","data":{"request_id":"r1","limit":10}}"#;
+    let incoming = handle_text_message("s1", "web:s1", "web:s1", raw)
+        .unwrap()
+        .unwrap();
+    assert!(!is_unanchored_chat_send(&incoming));
+}

@@ -322,3 +322,90 @@ fn parse_priority_domain_matrix() {
     assert!(priority::parse_priority(Some(&serde_json::json!("high"))).is_err());
     assert!(priority::parse_priority(Some(&serde_json::json!(1.5))).is_err());
 }
+
+// --- 恢复动作窗口锚（NB-49 死循环根修二段）----------------------------------
+
+fn mk_comment(ctype: CommentType, content: &str, created_at: i64) -> Comment {
+    Comment {
+        id: 0,
+        issue_id: 1,
+        author: crate::assignment::Actor::system("board"),
+        content: content.to_string(),
+        parent_id: None,
+        ctype,
+        created_at,
+    }
+}
+
+/// `latest_recovery_action_at` 语义钉死：只认 `ctype=System` 且内容含
+/// 恢复标记的评论（用户普通评论引用原文不算）；多条取最新；无 = None。
+#[test]
+fn latest_recovery_action_at_semantics() {
+    // 无评论 = None。
+    assert_eq!(latest_recovery_action_at(&[]), None);
+    // System + 三种恢复标记 → 命中。
+    assert_eq!(
+        latest_recovery_action_at(&[mk_comment(
+            CommentType::System,
+            "🔁 人工触发重新验收评审（review.retrigger）",
+            100
+        )]),
+        Some(100)
+    );
+    // 打回升级臂（带后缀）→ 前缀匹配命中。
+    assert_eq!(
+        latest_recovery_action_at(&[mk_comment(
+            CommentType::System,
+            "🔁 人工打回升级停车（review.retrigger）——自动验收重新开始，返工预算已重置",
+            100
+        )]),
+        Some(100)
+    );
+    // 续做完成臂 → 命中。
+    assert_eq!(
+        latest_recovery_action_at(&[mk_comment(
+            CommentType::System,
+            "🔄 停车续做（board.resume）完成：\n\n四门禁全绿",
+            100
+        )]),
+        Some(100)
+    );
+    // 非 System 类型（普通评论引用原文）→ 不算（防用户 chatter 推进窗口）。
+    assert_eq!(
+        latest_recovery_action_at(&[mk_comment(
+            CommentType::Comment,
+            "🔄 停车续做（board.resume）完成：这句只是引用",
+            100
+        )]),
+        None
+    );
+    // 多条恢复动作 → 取最新。
+    assert_eq!(
+        latest_recovery_action_at(&[
+            mk_comment(
+                CommentType::System,
+                "🔁 人工触发重新验收评审（review.retrigger）",
+                100
+            ),
+            mk_comment(
+                CommentType::System,
+                "🔄 停车续做（board.resume）完成：二次续做",
+                300
+            ),
+        ]),
+        Some(300)
+    );
+    // 恢复动作与普通评论混排 → 只看恢复动作。
+    assert_eq!(
+        latest_recovery_action_at(&[
+            mk_comment(CommentType::Comment, "普通讨论", 50),
+            mk_comment(
+                CommentType::System,
+                "🔁 人工触发重新验收评审（review.retrigger）",
+                100
+            ),
+            mk_comment(CommentType::Comment, "后续普通讨论", 200),
+        ]),
+        Some(100)
+    );
+}

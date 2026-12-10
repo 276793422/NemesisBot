@@ -521,8 +521,9 @@ pub fn build_agent_loop_from_spec(
     {
         // off 档 loop 级裁决（2026-12-02 安全档位批）：与主/集群 loop 同源
         // 单点（loop_security_enabled）——off 期间新建的项目 loop 同样不挂
-        // 管线；既有项目 loop 不随主 Agent 重启，维持到 gateway 进程重启
-        // （诚实边界，档位计划 §2.2.1）。
+        // 管线。既有项目 loop 的档位热生效由 level_set / persona.activate
+        // 的 apply 臂联动重启（2026-12-05 缺口修复：restart_all_loops
+        // stop+spawn 全量重建，本裁决在重建构造期生效）；gateway 重启兜底。
         if super::loop_security_enabled(shared)
             && let Some(ref plugin) = shared.security_plugin
         {
@@ -699,6 +700,22 @@ pub fn build_agent_loop_from_spec(
     // bot 域产物根（截图 temp / web_fetch spill）：同上数据归属视角——
     // None = 回落 workspace（主 loop 零变化），项目臂显式主 workspace。
     tool_config.bot_artifacts_root = Some(shared.workspace_dir());
+    // F2 睡眠累计预算（等待事件化计划 2026-12-02）：项目 loop 是本地派发
+    // worker 形态（评审等待的正路 = board_wait action=wait 事件化阻塞；
+    // 预算只兜模型绕开正路硬睡的情形）——装配 sleep 累计预算闸。三态
+    // 解析单点 = BoardWorkerConfig::resolved_sleep_budget_secs（显式 0=
+    // 关 / 显式 n=钉死 / 缺省 = review_wait_secs×2 派生）。与集群 worker
+    // 臂（cluster.rs）同一 config 键同一解析——严禁两套。
+    if let Some(total) = cfg.board.as_ref().and_then(|b| {
+        b.worker
+            .resolved_sleep_budget_secs(b.discussion.review_wait_secs)
+    }) {
+        tool_config.sleep_budget = Some(nemesis_agent::loop_tools::SleepBudget::new(total));
+        info!(
+            project = %spec.display_name,
+            "[AgentFactory] project loop sleep budget armed: {total}s total (board.worker.max_sleep_total_secs)"
+        );
+    }
     // 剥离：skills/forge 不挂项目 loop（None 覆盖对 cfg 双臂类型
     // 都成立——字段在 feature 关闭时本就是 Option<>）。工具集差异 =
     // 项目 prompt 更短 + 两 loop 共有工具 schema 交集字节一致（测试钉死）。
@@ -868,6 +885,36 @@ pub fn build_agent_loop_from_spec(
         if !spec.tool_policy_allow.is_empty() {
             agent_loop.set_tool_policy_allow(spec.tool_policy_allow.clone());
         }
+    }
+
+    // 评审回复等待原语（等待事件化 2026-12-02）：board_wait 工具（post 发
+    // 讨论评论 + wait 阻塞等回复）——本地派发 worker（项目 loop）的评审
+    // 等待入口，替代「sleep 预算盲睡」节奏。self 身份 = `worker:{项目名}`
+    // （wait 过滤锚：自己发的邀请评论不唤醒自己，同 kind 精确等值——用户
+    // admin/评审 agent 评论正常醒）。store 未装配（board feature 裁掉）=
+    // 不注册零影响；cluster worker loop（cluster.rs 形态）不装——跨节点
+    // 事件传导首批不做（集群档维持既有节奏，后续接同一内核严禁两套）。
+    #[cfg(all(feature = "board", feature = "cluster"))]
+    if let Some(ref board_store) = shared.board_store {
+        // 落痕开关从 board.discussion.wait_trace_comment 透传（缺省 on——
+        // 等待证据由基础设施落痕，boardwait 落痕计划 2026-12-03）。
+        let board_wait_trace = cfg
+            .board
+            .as_ref()
+            .map(|b| b.discussion.wait_trace_comment)
+            .unwrap_or(true);
+        agent_loop.register_tool(
+            crate::board_wait_tool::TOOL_NAME.to_string(),
+            Box::new(crate::board_wait_tool::BoardWaitTool::new_with_trace(
+                board_store.clone(),
+                format!("worker:{}", spec.display_name),
+                board_wait_trace,
+            )),
+        );
+        info!(
+            project = %spec.display_name,
+            "[AgentFactory] board_wait tool registered (project loop worker)"
+        );
     }
 
     // Checkpoint 影子库：turn 记录 + git 影子库都落主 workspace

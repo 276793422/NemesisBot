@@ -1102,6 +1102,34 @@ impl SecurityHandler {
                     "[Security] agent restarted; security.level='{}' now effective",
                     level.as_str()
                 );
+                // 常驻执行面联动（2026-12-05 缺口修复）：项目 loop 与集群
+                // loop 不随主 Agent 重启，此前档位切换后它们的管线停在装配
+                // 期旧值（典型症状：off 后看板派发面照打安全告警）。项目
+                // loop 走 stop+spawn 全量重建（构造期按盘上 config 重新裁
+                // 决）；board 派发懒装配面仅 stop（下次派发懒重建）；
+                // bridge 未装配（headless/测试）= 0 诚实跳过。
+                let restarted = crate::handlers::projects::projects_bridge()
+                    .map(|b| b.restart_all_loops())
+                    .unwrap_or(0);
+                if restarted > 0 {
+                    tracing::info!(
+                        "[Security] security.level='{}' 联动重启项目 loop x{}",
+                        level.as_str(),
+                        restarted
+                    );
+                }
+                // 集群 loop 联动：只在运行中重启（借鉴 persona/cluster 的
+                // 语义——绝不为应用档位而启动一个停止的集群）；重建构造期
+                // 重新裁决（loop_security_enabled 单点）。
+                if let Some(csvc) = ctx.state.cluster_service.as_ref() {
+                    let running =
+                        nemesis_services::bot_service::LifecycleService::is_running(csvc.as_ref());
+                    if running && let Err(e) = csvc.stop().and_then(|_| csvc.start()) {
+                        tracing::warn!(
+                            "[Security] 集群 loop 档位联动重启失败（重启网关生效）: {e}"
+                        );
+                    }
+                }
                 Ok(serde_json::json!({
                     "level": level.as_str(),
                     "saved": true,

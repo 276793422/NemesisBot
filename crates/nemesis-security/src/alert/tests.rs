@@ -50,35 +50,31 @@ fn capture_outlet(counter: Arc<AtomicUsize>) -> Arc<dyn Fn(&SecurityAlertEvent) 
 // ---------------------------------------------------------------------------
 
 #[test]
-fn builtin_rule_only_critical_when_no_rules() {
+fn builtin_routes_all_levels_when_no_rules() {
     let _serial = TEST_LOCK.lock();
     reset_for_tests();
     let cfg = minimal_cfg(Vec::new());
     configure(&cfg, std::env::temp_dir().join("alert-test-builtin"));
-    // critical 命中内置规则；high 不命中。
+    // 批2 扩级：内置规则全量——critical/high/medium(warn)/low 都命中
+    // （出厂不按级别吞事件；2026-12-04 拦截处置闭环，原「仅 critical」
+    // 会吞 ask 桶 warn 与硬 deny high）。
     emit(AlertKind::EstopTriggered, AlertLevel::Critical, "", "", "x");
     emit(AlertKind::ApprovalDenied, AlertLevel::High, "s1", "", "y");
     // 出口没注册 → 无可断言的派发计数；这里断言路由判定本身。
     let mut st = HUB.lock();
-    let ev_critical = SecurityAlertEvent::now(
-        AlertKind::EstopTriggered,
-        AlertLevel::Critical,
-        "",
-        "",
-        String::new(),
-    );
-    assert_eq!(
-        first_matching_rule(&st, &ev_critical).as_deref(),
-        Some(BUILTIN_RULE_ID)
-    );
-    let ev_high = SecurityAlertEvent::now(
-        AlertKind::ApprovalDenied,
-        AlertLevel::High,
-        "s1",
-        "",
-        String::new(),
-    );
-    assert_eq!(first_matching_rule(&st, &ev_high), None);
+    for (kind, level) in [
+        (AlertKind::EstopTriggered, AlertLevel::Critical),
+        (AlertKind::ApprovalDenied, AlertLevel::High),
+        (AlertKind::PipelineIntercept, AlertLevel::Medium),
+        (AlertKind::LoopGovernance, AlertLevel::Low),
+    ] {
+        let ev = SecurityAlertEvent::now(kind, level, "", "", String::new());
+        assert_eq!(
+            first_matching_rule(&st, &ev).as_deref(),
+            Some(BUILTIN_RULE_ID),
+            "builtin must route {level:?} (no-rule factory posture routes everything)"
+        );
+    }
     st.enabled = false;
 }
 
@@ -155,7 +151,7 @@ fn cooldown_suppresses_same_rule_and_session() {
     configure(&cfg, std::env::temp_dir().join("alert-test-cooldown"));
     let counter = Arc::new(AtomicUsize::new(0));
     register_outlet("test", capture_outlet(counter.clone()));
-    // 内置规则只路由 critical（rules 空）——用 critical 级事件测 cooldown。
+    // 内置规则全量路由（rules 空，批2 扩级）——用 critical 级事件测 cooldown。
     // cooldown 键 = (rule_id, session_key)：kind 不同、rule 同、session 同照样压。
     emit(
         AlertKind::EstopTriggered,
@@ -221,7 +217,7 @@ fn digest_materializes_on_window_expiry_via_pump() {
     configure(&cfg, std::env::temp_dir().join("alert-test-digest"));
     let counter = Arc::new(AtomicUsize::new(0));
     register_outlet("test", capture_outlet(counter.clone()));
-    // 内置规则只路由 critical（rules 空）——两条都用 critical 才能走到
+    // 内置规则全量路由（rules 空，批2 扩级）——两条都用 critical 才能走到
     // budget 面；不同 session 绕开 cooldown（cooldown_secs=0 = 缺省 60s）。
     emit(
         AlertKind::EstopTriggered,
@@ -668,4 +664,124 @@ fn jsonl_append_repairs_torn_tail_next_event_stays_parseable() {
 
     reset_for_tests();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 人读补尾（2026-12-04 用户纪律）：出站复扫告警必须自带情况说明 + 修复
+/// 机会指引；其余 kind 原样透传不受影响。
+#[test]
+fn outbound_rescan_summary_humanized_with_fix_guidance() {
+    // ⑤DLP 仅观测 → 说明 + ⑤ 层修复指引。
+    let dlp_observe = "tool.output.dlp_rescan: output rescan: 14 match(es), rules=[phone_international]; observe-only (action != block/redact), content untouched";
+    let out = humanize_outbound_rescan("outbound_rescan_hit", dlp_observe);
+    assert!(out.contains(dlp_observe), "遥测原文必须保留: {out}");
+    assert!(out.contains("仅观测"), "必须说明处置档位: {out}");
+    assert!(out.contains("修复机会"), "必须给出修复机会: {out}");
+    assert!(out.contains("⑤DLP"), "必须按编号指路到 DLP 层: {out}");
+
+    // ④凭据观测 → 指路到凭据扫描层。
+    let cred_observe = "tool.output.credential_rescan: output rescan: 1 match(es), rules=[aws_key]; observe-only (action != block/redact), content untouched";
+    let out = humanize_outbound_rescan("outbound_rescan_hit", cred_observe);
+    assert!(
+        out.contains("④凭据扫描"),
+        "凭据命中必须指路凭据扫描层: {out}"
+    );
+
+    // 已脱敏 → 说明无需处理。
+    let dlp_redacted =
+        "tool.output.dlp_rescan: output rescan: 2 match(es), rules=[credit_card]; content redacted";
+    let out = humanize_outbound_rescan("outbound_rescan_hit", dlp_redacted);
+    assert!(
+        out.contains("自动脱敏") && out.contains("无需处理"),
+        "脱敏档说明: {out}"
+    );
+
+    // 其余 kind 原样透传。
+    let raw = "pipeline layer 3 deny";
+    assert_eq!(
+        humanize_outbound_rescan("pipeline_intercept", raw),
+        raw,
+        "非出站复扫事件不补尾"
+    );
+}
+
+/// 观测档治理（2026-12-04 用户纪律：观测档降频降档不刷屏）——走 emit_event
+/// 全漏斗断言派发事件形态：规则清单去重（14 连同名 → 名×N）+ 级别压 Low
+/// + 人话补尾在场。
+#[test]
+fn observe_rescan_event_dedups_rules_and_clamps_level() {
+    let _serial = TEST_LOCK.lock();
+    reset_for_tests();
+    let cfg = minimal_cfg(Vec::new());
+    configure(&cfg, std::env::temp_dir().join("alert-test-observe-shape"));
+    let got = Arc::new(std::sync::Mutex::new(Vec::<SecurityAlertEvent>::new()));
+    let sink = got.clone();
+    register_outlet(
+        "test",
+        Arc::new(move |e: &SecurityAlertEvent| {
+            sink.lock().unwrap().push(e.clone());
+        }),
+    );
+    let summary = "tool.output.dlp_rescan: output rescan: 14 match(es), rules=[phone_international,phone_international,checksum_rule]; observe-only (action != block/redact), content untouched";
+    emit_event(SecurityAlertEvent::now(
+        AlertKind::OutboundRescanHit,
+        AlertLevel::High,
+        "worker-session",
+        "read_file",
+        summary.to_string(),
+    ));
+    let events = got.lock().unwrap();
+    assert_eq!(events.len(), 1, "观测档事件必须派发一次");
+    let ev = &events[0];
+    assert_eq!(ev.level, "low", "观测档级别必须压 Low（遥测不是警情）");
+    assert!(
+        ev.summary
+            .contains("rules=[phone_international×2,checksum_rule]"),
+        "同名规则必须合并 ×N: {}",
+        ev.summary
+    );
+    assert!(ev.summary.contains("仅观测"), "人话补尾必须在场");
+    assert!(ev.summary.contains("修复机会"), "修复指引必须在场");
+    drop(events);
+    reset_for_tests();
+}
+
+/// 观测档 per-session 15min 冷却：同会话窗内第二条被吞（不刷屏）；异会话
+/// 独立窗不受牵连；同会话**脱敏档**（content redacted）走常规 (rule, session)
+/// 键，不受观测窗压制。
+#[test]
+fn observe_rescan_cooldown_suppresses_repeat_per_session() {
+    let _serial = TEST_LOCK.lock();
+    reset_for_tests();
+    let cfg = minimal_cfg(Vec::new());
+    configure(&cfg, std::env::temp_dir().join("alert-test-observe-cool"));
+    let counter = Arc::new(AtomicUsize::new(0));
+    register_outlet("test", capture_outlet(counter.clone()));
+    let observe = |session: &str| {
+        emit_event(SecurityAlertEvent::now(
+            AlertKind::OutboundRescanHit,
+            AlertLevel::High,
+            session,
+            "read_file",
+            "tool.output.dlp_rescan: output rescan: 3 match(es), rules=[phone_international]; observe-only (action != block/redact), content untouched".to_string(),
+        ))
+    };
+    observe("s1");
+    observe("s1"); // 15min 窗内同会话 → 吞
+    observe("s2"); // 异会话独立窗
+    assert_eq!(counter.load(Ordering::SeqCst), 2, "同会话窗内重复必须被吞");
+    // 同会话脱敏档：常规键，不受观测窗压制。
+    emit_event(SecurityAlertEvent::now(
+        AlertKind::OutboundRescanHit,
+        AlertLevel::Medium,
+        "s1",
+        "read_file",
+        "tool.output.dlp_rescan: output rescan: 1 match(es), rules=[credit_card]; content redacted"
+            .to_string(),
+    ));
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        3,
+        "脱敏档走常规键不受观测窗压制"
+    );
+    reset_for_tests();
 }

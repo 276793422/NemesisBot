@@ -17,8 +17,10 @@
 //!
 //! ```text
 //! 产生点 emit(kind, level, session, tool, summary)
-//!   → 规则路由（eval_rules 求值原语；rules 空 = 内置 critical 全量）
-//!   → cooldown 闸（同 (rule, session) 缺省 60s）
+//!   → 规则路由（eval_rules 求值原语；rules 空 = 内置**全量**——批2
+//!     扩级，出厂不按级别吞事件）
+//!   → cooldown 闸（同 (rule, session) 缺省 60s；出站复扫**观测档**例外：
+//!     (observe_rescan, session) 15min 窗 + 级别压 Low + 规则清单去重）
 //!   → jsonl 落盘（<dir>/<YYYY-MM-DD>.jsonl，按日轮转；写失败走
 //!     nemesis-utils degraded 登记 → /ready + system-alert SSE）
 //!   → 各出口 budget 闸（每出口每分钟缺省 20，超出累计 digest）
@@ -59,8 +61,19 @@ pub use crate::alert_types::{AlertDigest, AlertKind, AlertLevel, SecurityAlertEv
 
 const DEFAULT_COOLDOWN: Duration = Duration::from_secs(60);
 const DEFAULT_BUDGET_PER_MIN: u32 = 20;
-/// 内置规则（rules 空 / 未配置时启用）：critical 级全量告警。
-const BUILTIN_RULE_ID: &str = "__builtin_critical__";
+/// 出站复扫**观测档** per-session 冷却（15 分钟）：观测档命中是遥测不是
+/// 警情——60s×(rule,session) 冷却挡不住高频读码会话的成批低置信误报
+/// （2026-12-04 用户纪律：观测档降频降档不刷屏；冷却窗内事件被吞，
+/// jsonl 治理面留窗首条 + 首条人话说明已给出处置指引）。
+const OBSERVE_RESCAN_COOLDOWN: Duration = Duration::from_secs(900);
+/// 观测档冷却键 rule_id 槽位常量：全部观测事件按 (此键, session) 共窗，
+/// 同会话不同规则也不再连环发射。
+const OBSERVE_RESCAN_COOLDOWN_KEY: &str = "observe_rescan";
+/// 内置规则（rules 空 / 未配置时启用）：**全量告警**（2026-12-04 拦截
+/// 处置闭环批2 扩级，原「仅 critical」——出厂姿态拦截/告警面按用户三
+/// 原则必须全量可观测，warn 级 ask 桶与 high 级硬 deny 不再被出厂路由
+/// 吞掉；风暴由 cooldown + budget 闸压制，jsonl 全量留底）。
+const BUILTIN_RULE_ID: &str = "__builtin_all__";
 /// webhook 出口的注册名（budget 计数键）。
 const WEBHOOK_OUTLET: &str = "webhook";
 
@@ -270,6 +283,82 @@ pub fn emit(
     ));
 }
 
+/// 出站复扫命中的人读补尾（2026-12-04 用户纪律：告警不得只发遥测原文，
+/// 必须自带情况说明 + 修复机会指引）。仅对 `outbound_rescan_hit` 生效，
+/// 其余 kind 原样返回。按命中类别（④凭据扫描 / ⑤DLP）与处置档位
+/// （已脱敏 / 仅观测）分叉指引；规则路由与冷却判定发生在本补尾之前，
+/// 路由字段匹配语义不受影响。
+fn humanize_outbound_rescan(kind: &str, summary: &str) -> String {
+    if kind != AlertKind::OutboundRescanHit.as_str() {
+        return summary.to_string();
+    }
+    if summary.contains("content redacted") {
+        return format!(
+            "{summary}。情况说明：命中内容已按规则自动脱敏，原文未进入模型上下文，无需处理。"
+        );
+    }
+    let layer_hint = if summary.contains("credential_rescan") {
+        "安全设置→安全分层 ④凭据扫描 的「处置动作」可改为 redact（脱敏）或 block（拦截）"
+    } else {
+        "安全设置→安全分层 ⑤DLP 的「处置动作/低置信动作」可改为 redact（脱敏）或 block（拦截）；低置信规则（如电话号码形态）的常见误报来源是校验和/备案号等长数字串，确认误报可忽略或收窄规则"
+    };
+    format!(
+        "{summary}。情况说明：工具输出中检出疑似敏感信息，当前处置为仅观测——内容未拦截未遮蔽，原文已进入模型上下文与会话历史。修复机会：{layer_hint}，或清理来源文件中的真实敏感数据。"
+    )
+}
+
+/// 出站复扫 summary 的 `rules=[...]` 清单去重：同规则多命中合并为
+/// `名×N`（如 14 连 `phone_international` → `phone_international×14`），
+/// 保持首次出现顺序与其余文本逐字节不变。无清单段或解析失败 = 原样
+/// 返回（telemetry summary 形态演化时诚实降级，不猜）。
+fn dedup_rescan_rules(summary: &str) -> String {
+    const MARKER: &str = "rules=[";
+    let Some(start) = summary.find(MARKER) else {
+        return summary.to_string();
+    };
+    let rest = &summary[start + MARKER.len()..];
+    let Some(end) = rest.find(']') else {
+        return summary.to_string();
+    };
+    let list = &rest[..end];
+    if list.is_empty() {
+        return summary.to_string();
+    }
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for name in list.split(',') {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !counts.contains_key(name) {
+            order.push(name.to_string());
+        }
+        *counts.entry(name.to_string()).or_insert(0) += 1;
+    }
+    let merged = order
+        .iter()
+        .map(|n| match counts.get(n) {
+            Some(&1) => n.clone(),
+            Some(&c) => format!("{n}×{c}"),
+            None => n.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{}{}{}",
+        &summary[..start + MARKER.len()],
+        merged,
+        &rest[end..]
+    )
+}
+
+/// 出站复扫命中是否为**观测档**（action != block/redact，内容未拦截未
+/// 遮蔽）——telemetry summary 的稳定字面量锚点。
+fn is_observe_rescan(event: &SecurityAlertEvent) -> bool {
+    event.kind == AlertKind::OutboundRescanHit.as_str() && event.summary.contains("observe-only")
+}
+
 /// 带归因发射入口（处置联动用，2026-12-05）。`tool_name`/`target`
 /// 进事件结构随 jsonl 落盘随出口派发，处置执行器据此定位「该禁谁」。
 /// 其余语义与 [`emit`] 完全同源。
@@ -315,20 +404,45 @@ pub fn emit_event(event: SecurityAlertEvent) {
 
     let plan = {
         let mut st = HUB.lock();
-        // 规则路由（AND 条件组；rules 空 = 内置 critical 全量）。
+        // 规则路由（AND 条件组；rules 空 = 内置全量——批2 扩级）。
         let Some(rule_id) = first_matching_rule(&st, &event) else {
             return;
         };
-        // cooldown 闸（同 (rule, session)）。
-        let key = (rule_id.clone(), event.session_key.clone());
+        // cooldown 闸：常规事件按 (rule, session) 60s 窗；出站复扫**观测档**
+        // 按 (observe_rescan, session) 15min 窗（遥测降频，2026-12-04）。
+        let observe = is_observe_rescan(&event);
+        let (key, window) = if observe {
+            (
+                (
+                    OBSERVE_RESCAN_COOLDOWN_KEY.to_string(),
+                    event.session_key.clone(),
+                ),
+                OBSERVE_RESCAN_COOLDOWN,
+            )
+        } else {
+            ((rule_id.clone(), event.session_key.clone()), st.cooldown)
+        };
         let due = match st.cooldowns.get(&key) {
-            Some(t) => t.elapsed() >= st.cooldown,
+            Some(t) => t.elapsed() >= window,
             None => true,
         };
         if !due {
             return;
         }
         st.cooldowns.insert(key, Instant::now());
+        // 观测档治理：规则清单去重（14 连同名 → 名×N）+ 级别压 Low（遥测
+        // 不是警情，横幅不按 High 渲染）。
+        let mut event = event;
+        if observe {
+            event.summary = dedup_rescan_rules(&event.summary);
+            if AlertLevel::parse(&event.level).is_some_and(|l| l != AlertLevel::Low) {
+                event.level = AlertLevel::Low.as_str().to_string();
+            }
+        }
+        // 人读补尾（2026-12-04 用户纪律：出站复扫告警不得只发遥测原文，必须
+        // 自带情况说明 + 修复机会指引）。在规则路由/冷却判定之后追加——路由
+        // 字段匹配仍吃原始 summary，补尾不影响路由语义。
+        event.summary = humanize_outbound_rescan(&event.kind, &event.summary);
         // 各出口 budget 闸 + 派发计划（锁内只做簿记，锁外派发；出口列表
         // 先快照——budget 簿记需要 &mut，不能在遍历借用里调）。
         let outlet_snapshot: Vec<(String, Arc<dyn Fn(&SecurityAlertEvent) + Send + Sync>)> = st
@@ -364,11 +478,12 @@ pub fn emit_event(event: SecurityAlertEvent) {
     }
 }
 
-/// 规则路由：返回首个命中规则的 id（rules 空 = 内置 critical 全量规则）。
+/// 规则路由：返回首个命中规则的 id（rules 空 = 内置**全量**规则——
+/// 批2 扩级，任何级别都告警，出厂不吞事件）。
 fn first_matching_rule(st: &HubState, event: &SecurityAlertEvent) -> Option<String> {
     if st.rules.is_empty() {
-        // 内置规则：level=critical。
-        return (event.level == "critical").then(|| BUILTIN_RULE_ID.to_string());
+        // 内置规则：级别不限（全量；用户规则可收窄）。
+        return Some(BUILTIN_RULE_ID.to_string());
     }
     let record = serde_json::to_value(event).ok()?;
     for rule in &st.rules {
@@ -585,5 +700,7 @@ pub fn status_for_tests() -> (usize, Vec<String>) {
     )
 }
 
+// `pub(crate)`：pipeline/tests 的 ask 桶告警测试共用本模块的 HUB 串行
+// 锁（两把锁无互斥，并行调度下照样互踩）。
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

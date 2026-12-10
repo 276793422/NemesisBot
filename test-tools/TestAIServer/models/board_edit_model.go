@@ -95,8 +95,12 @@ func (m *TestAIBoardEdit) Process(messages []Message) string {
 			}
 		}
 		// edit_file 成功锚「File edited」/ write_file 成功锚「wrote N bytes」。
+		// 交付契约（技术总监机制批 1）：重派轮（attempt≥2）评审闸要求交付
+		// 必带 <REWORK_ASSESSMENT> 单行——桩是死脚本不读契约指令，段直接
+		// 恒带（首派轮闸不消费，恒带无副作用；缺段会把正流 PASS 降级成
+		// FAIL 死循环，run15 T-MRG-4/5 双红实证）。
 		if strings.Contains(last.Content, "File edited") || strings.Contains(last.Content, "wrote ") {
-			return "FILE_EDIT_DONE 已按任务要求完成文件编辑，交付完成。"
+			return "FILE_EDIT_DONE 已按任务要求完成文件编辑，交付完成。\n<REWORK_ASSESSMENT>feasible</REWORK_ASSESSMENT>"
 		}
 		return "FILE_EDIT_FAILED " + last.Content
 	}

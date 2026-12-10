@@ -148,6 +148,41 @@ fn test_config_security_other_is_valid_json() {
     assert!(cfg.is_object());
 }
 
+/// 出厂模板零 deny（2026-12-04 拦截处置闭环批1）：出厂规则定位 = 防呆
+/// 底线非用户意志，deny 是审批射程外的结构性死端（审批卡/无人值守
+/// allow_all/免打扰都够不到）——四平台模板全部 `*_rules` 段条目动作
+/// 必须是 allow/ask，deny 回潮即红。
+#[test]
+fn test_config_security_templates_have_no_deny_rules() {
+    for (plat, raw) in [
+        ("windows", CONFIG_SECURITY_WINDOWS),
+        ("linux", CONFIG_SECURITY_LINUX),
+        ("darwin", CONFIG_SECURITY_DARWIN),
+        ("other", CONFIG_SECURITY_OTHER),
+    ] {
+        let cfg: serde_json::Value = serde_json::from_str(raw).unwrap();
+        for (top, section) in cfg.as_object().unwrap() {
+            if !top.ends_with("_rules") {
+                continue;
+            }
+            for (sub, entries) in section.as_object().unwrap() {
+                let Some(arr) = entries.as_array() else {
+                    continue;
+                };
+                for r in arr {
+                    let action = r["action"].as_str().unwrap_or_default();
+                    assert_ne!(
+                        action,
+                        "deny",
+                        "{plat}: {top}.{sub} factory rule {} must not deny (ask is the factory posture)",
+                        r["pattern"].as_str().unwrap_or_default()
+                    );
+                }
+            }
+        }
+    }
+}
+
 // -------------------------------------------------------------------------
 // Embedded personality files
 // -------------------------------------------------------------------------

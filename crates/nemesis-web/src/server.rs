@@ -1528,6 +1528,12 @@ impl WebServer {
             );
             format!("invalid listen address: {}", e)
         })?;
+        // 无锚 legacy 大桶启动归档（2026-12-04 根修配套）：无锚 chat.send 已在
+        // websocket_handler 读循环拒绝，历史遗留的共享大桶文件在此移出会话
+        // 命名空间（幂等，best-effort 不阻塞启动）。
+        if let Some(ws) = self.config.workspace.as_deref() {
+            crate::handlers::logs::archive_unanchored_legacy_bucket(ws);
+        }
         let app = self.build_router();
         // bind 失败端口走查（幽灵占用/TIME_WAIT 恢复）：49000~50000 带内
         // 循环往复、绕满一圈才 loud 失败；详见 bind_with_port_walk。
@@ -1599,6 +1605,12 @@ impl WebServer {
             );
             format!("invalid listen address: {}", e)
         })?;
+        // 无锚 legacy 大桶启动归档（2026-12-04 根修配套）：无锚 chat.send 已在
+        // websocket_handler 读循环拒绝，历史遗留的共享大桶文件在此移出会话
+        // 命名空间（幂等，best-effort 不阻塞启动）。
+        if let Some(ws) = self.config.workspace.as_deref() {
+            crate::handlers::logs::archive_unanchored_legacy_bucket(ws);
+        }
         let app = self.build_router();
         // bind 失败端口走查（幽灵占用/TIME_WAIT 恢复）：49000~50000 带内
         // 循环往复、绕满一圈才 loud 失败；详见 bind_with_port_walk。
@@ -2267,14 +2279,16 @@ pub async fn process_messages_with_router(
                 nemesis_agent::session::SessionStore::sanitize_session_id(sid)
             ),
             // No session_id → the single shared default conversation "legacy".
-            // This is the ONLY web inbound chokepoint (process_messages handles
-            // every Dashboard WS message), so routing the default here guarantees
-            // EVERY web conversation lands in `agent:main:session:*` and thus
-            // shows up in the session list (sessions.list filters on that
-            // prefix). Must stay in lockstep with loop.rs handle_history_request
-            // (same legacy fallback) so chat-write and history-read share a key.
-            // Formerly `web:{chat_id}`, which the route resolver collapsed to
-            // `agent:main:main` — invisible to the list (the bug).
+            // ⚠ 2026-12-04 根修后本臂只剩**历史读**流量：无锚 chat.send 已在
+            // websocket_handler 读循环守卫拒绝（is_unanchored_chat_send——
+            // 「身份是持久化对话的代价」，协议噪音不再物化进本大桶），本臂
+            // 对无锚历史读（handle_history_request 回退，nemesis-agent 侧
+            // lockstep）继续成立；历史存量文件由
+            // logs::archive_unanchored_legacy_bucket 启动归档移出列表命名
+            // 空间。历史设计注记：曾把「无锚会话对列表不可见」当 bug 修掉
+            // （"invisible to the list"），从而造出全局共享可列出大桶——
+            // standalone 页/编排帧/建会话失败降级三路流量混居正是那次修复
+            // 的逆向代价。
             _ => format!("{}legacy", WEB_SESSION_KEY_PREFIX),
         };
 

@@ -1633,9 +1633,14 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                         autonomous,
                         max_redispatch,
                     ) {
-                        crate::board_review::spawn_board_review(
-                            sweep_deps.clone(),
-                            review_issue_id,
+                        // 恢复统一入口（批 3）：回落评审链经单一守卫链
+                        // （estop 停车/状态让位在入口收敛，漏斗内守卫保留
+                        // 作纵深防御）。
+                        crate::board_review::request_resume(
+                            &sweep_deps,
+                            crate::board_review::ResumeRequest::Issue {
+                                issue_id: review_issue_id,
+                            },
                         );
                     }
                     // 触发点④：子树全终态但 FINISH 谓词被未

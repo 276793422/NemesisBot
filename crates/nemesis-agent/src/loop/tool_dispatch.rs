@@ -2681,6 +2681,7 @@ impl AgentLoop {
         let result = output_rescan::rescan_tool_output(
             self.security.security_plugin.as_deref(),
             &tool_call.name,
+            &context.session_key,
             result,
         );
         // ①：敏感环境变量引用的事后提示（放行语义，见上文 scan 位点）——

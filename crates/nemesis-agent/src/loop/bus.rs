@@ -224,6 +224,7 @@ impl AgentLoop {
                 approval_responder: parking_lot::RwLock::new(None),
                 question_responder: parking_lot::RwLock::new(None),
                 question_asker: parking_lot::RwLock::new(None),
+                doom_director_hook: parking_lot::RwLock::new(None),
                 credential_broker: parking_lot::RwLock::new(None),
                 credential_card_guard: Arc::new(
                     crate::r#loop::credential_injection::CredentialCardGuard::new(),
@@ -470,6 +471,7 @@ impl AgentLoop {
         let task_response = output_rescan::rescan_tool_output(
             self.security.security_plugin.as_deref(),
             "cluster_continuation",
+            &msg.session_key,
             msg.content.clone(),
         );
         #[cfg(not(feature = "security"))]
@@ -1252,6 +1254,7 @@ impl AgentLoop {
             chat_guard_scan::guard_chat_outbound(
                 self.security.security_plugin.as_deref(),
                 self.current_chat_scan().1,
+                &msg.session_key,
                 response,
             )
         } else {
@@ -1279,6 +1282,7 @@ impl AgentLoop {
             if after == before {
                 chat_guard_scan::semantic_review_outbound(
                     self.security.security_plugin.as_deref(),
+                    &msg.session_key,
                     after,
                 )
                 .await

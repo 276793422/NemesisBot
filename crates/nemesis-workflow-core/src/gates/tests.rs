@@ -363,6 +363,7 @@ fn 闸五_计划闸_待确认臂带plan提示与ttl() {
                 ..nemesis_board::PlannedSubIssue::default()
             }],
             downgrades: Vec::new(),
+            scope_expansions: Vec::new(),
             created_at: std::time::Instant::now(),
         },
     );
@@ -375,4 +376,49 @@ fn 闸五_计划闸_待确认臂带plan提示与ttl() {
     // 清理：摘除后全闸放行。
     PLAN_CACHE.lock().remove(plan_id);
     dispatch_gates(&store, issue.id).expect("清理后应放行");
+}
+
+// 挑战挂起专属文案（挑战回路批 3）：Blocked + 活跃修订单在场 → 文案点名
+// 「挑战处理中」与自动恢复路径；无修订单 Blocked → 通用文案不变。
+#[test]
+fn b32_blocked_with_active_amendment_gets_challenge_copy() {
+    let (store, src) = seeded_store("b32-chal-blocked");
+    let a = actor();
+    store
+        .transition_issue(src.id, IssueStatus::Blocked, &a)
+        .unwrap();
+
+    // 无修订单：通用文案。
+    let err = dispatch_gates(&store, src.id).expect_err("blocked 必须拒派");
+    assert!(
+        err.contains("不可派发") && !err.contains("挑战处理中"),
+        "{err}"
+    );
+
+    // 活跃修订单（origin=challenge_amendment，in_progress 未终态）：专属文案。
+    let order = store
+        .create_issue(NewIssue {
+            title: "修订：NB-x（R1）".into(),
+            parent_issue_id: Some(src.id),
+            origin: Some(nemesis_board::TaskOrigin {
+                origin_type: nemesis_board::AMENDMENT_ORIGIN_TYPE.into(),
+                origin_id: src.number.clone(),
+                origin_meta: Default::default(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(order.id, IssueStatus::InProgress, &a)
+        .unwrap();
+    let err = dispatch_gates(&store, src.id).expect_err("blocked 必须拒派");
+    assert!(err.contains("挑战处理中"), "{err}");
+    assert!(err.contains("自动恢复"), "{err}");
+
+    // 修订单落终态（done）：Blocked 回到通用文案（挂起已无对象）。
+    store
+        .transition_issue(order.id, IssueStatus::Done, &a)
+        .unwrap();
+    let err = dispatch_gates(&store, src.id).expect_err("blocked 必须拒派");
+    assert!(!err.contains("挑战处理中"), "{err}");
 }

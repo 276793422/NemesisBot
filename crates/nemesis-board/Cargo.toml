@@ -10,6 +10,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
+# 等待事件化（2026-12-02）：wait 注册表用 tokio::sync::mpsc（工具侧
+# tokio::select 阻塞等待臂需要 async recv）；store notify 臂走同步 try_send。
+tokio = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
 getrandom = "0.2"
