@@ -4290,7 +4290,7 @@ fn output_preview_sanitizer_masks_real_credential_when_plugin_present() {
     // is_canonical_doc_example 刻意放行（文档占位符不是泄漏），此处用
     // 非 example 形态的真实键格式断言遮蔽。
     let raw = "aws_key = AKIAQWERNMXC7H2K9PL4 and more content here to pass length gate";
-    let out = sanitize("read_file", raw);
+    let out = sanitize("read_file", "web:s11:main", raw);
     assert!(
         !out.contains("AKIAQWERNMXC7H2K9PL4"),
         "净化器必须遮蔽真实凭据形态: {out}"
@@ -4300,7 +4300,7 @@ fn output_preview_sanitizer_masks_real_credential_when_plugin_present() {
         "出侧脱敏标记必须在位: {out}"
     );
     // 无命中文本直通（净化器不改写干净输出）。
-    let clean = sanitize("read_file", "plain output without secrets");
+    let clean = sanitize("read_file", "web:s11:main", "plain output without secrets");
     assert_eq!(clean, "plain output without secrets");
 }
 

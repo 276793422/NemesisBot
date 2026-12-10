@@ -237,7 +237,7 @@ async fn sanitizer_masks_result_preview_but_not_chain_return() {
     let hook = ToolEventHook::new_with_sanitizer(
         tx,
         work.clone(),
-        Some(Arc::new(|_tool: &str, r: &str| {
+        Some(Arc::new(|_tool: &str, _session: &str, r: &str| {
             r.replace("sk-live-abcdef0123456789", "[REDACTED]")
         })),
         crate::wip_journal::WipJournal::default(),
@@ -296,7 +296,7 @@ async fn sanitizer_runs_before_truncation() {
     let hook = ToolEventHook::new_with_sanitizer(
         tx,
         crate::work_timeline::WorkRecorder::default(),
-        Some(Arc::new(move |_tool: &str, r: &str| {
+        Some(Arc::new(move |_tool: &str, _session: &str, r: &str| {
             if r.contains(&secret_for_closure) {
                 "[REDACTED_ALL]".to_string()
             } else {

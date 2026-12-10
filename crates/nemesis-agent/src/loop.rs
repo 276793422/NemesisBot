@@ -1398,11 +1398,18 @@ impl AgentLoop {
     #[cfg(feature = "security")]
     pub fn output_preview_sanitizer(
         &self,
-    ) -> Option<std::sync::Arc<dyn Fn(&str, &str) -> String + Send + Sync>> {
+    ) -> Option<std::sync::Arc<dyn Fn(&str, &str, &str) -> String + Send + Sync>> {
         let plugin = self.security.security_plugin.clone()?;
+        // BUG-20261210-018：session 随净化走——hook 预览臂的复扫命中也按
+        // 会话进告警冷却键，不再全局塌缩。
         Some(std::sync::Arc::new(
-            move |tool: &str, result: &str| -> String {
-                output_rescan::rescan_tool_output(Some(plugin.as_ref()), tool, result.to_string())
+            move |tool: &str, session_key: &str, result: &str| -> String {
+                output_rescan::rescan_tool_output(
+                    Some(plugin.as_ref()),
+                    tool,
+                    session_key,
+                    result.to_string(),
+                )
             },
         ))
     }
@@ -1410,7 +1417,7 @@ impl AgentLoop {
     #[cfg(not(feature = "security"))]
     pub fn output_preview_sanitizer(
         &self,
-    ) -> Option<std::sync::Arc<dyn Fn(&str, &str) -> String + Send + Sync>> {
+    ) -> Option<std::sync::Arc<dyn Fn(&str, &str, &str) -> String + Send + Sync>> {
         None
     }
 
