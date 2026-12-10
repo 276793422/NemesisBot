@@ -93,7 +93,8 @@ pub fn enable_main_memory_switch(workspace: &TestWorkspace) -> Result<()> {
 /// 2. Run `onboard default --local`
 /// 3. Add test AI model
 pub async fn setup_basic_workspace(nemesisbot_bin: &Path) -> Result<TestWorkspace> {
-    let ws = TestWorkspace::new()?;
+    // BUG-20261210-033：测试作用域用 new_internal，套件级 Drop 是异常观测点。
+    let ws = TestWorkspace::new_internal()?;
 
     // Initialize workspace
     let output = ws.run_cli(nemesisbot_bin, &["onboard", "default"]).await;

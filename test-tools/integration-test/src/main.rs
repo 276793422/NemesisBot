@@ -978,9 +978,8 @@ async fn main() -> Result<()> {
     let all_passed = print_results(&all_results);
     println!("{}", "=".repeat(60));
 
-    if !all_passed {
-        std::process::exit(1);
-    }
-
-    Ok(())
+    // BUG-20261210-034：无条件 process::exit 收尾（cluster-uat/agent-bench
+    // 同款）——成功路径正常返回会 unwind 析构套件级工作区，触发
+    // UNEXPECTED-WS-DROP 假阳性并泄漏现场树。
+    std::process::exit(if all_passed { 0 } else { 1 });
 }
