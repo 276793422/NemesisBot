@@ -18,8 +18,13 @@ fn test_keypair_debug_redacts_private_key() {
         "Debug 不得包含私钥明文: {dbg}"
     );
     for i in (4..=16).step_by(4) {
+        // BUG-20261210-013：片段扫描 haystack 剔除公钥字段——公钥按定义
+        // 非秘密（下方断言要求原样展示），随机 keypair 下 priv[..4] 撞入
+        // 64hex 公钥窗口的概率 ≈61/65536≈0.09%（CI 实证一次假红）；脱敏
+        // 本体（private_key 字段）仍须零片段泄漏，故只在剔除公钥后的串上扫。
+        let dbg_wo_pub = dbg.replace(&kp.public_key, "");
         assert!(
-            !dbg.contains(&kp.private_key[..i]),
+            !dbg_wo_pub.contains(&kp.private_key[..i]),
             "Debug 不得包含私钥前 {i} 字符片段: {dbg}"
         );
     }
