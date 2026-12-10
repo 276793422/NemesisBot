@@ -1770,3 +1770,99 @@ async fn bug_20261114_047_rename_over_cap_file_goes_to_errors() {
     assert_eq!(outcome.files[0].new_text, "zz main\n\nfunc main() {}\n");
     let _ = mgr.shutdown_all().await;
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261211-013：shutdown_all 撞上 in-flight request（inner 锁被占）时，
+// close_session 的 try_lock 失败臂不得只依赖 kill_on_drop——它只回收直接
+// 子进程（cmd shim），shim-wrapped 服务器（python 孙进程）会孤儿化持有宿
+// 主管道（同文件 kill_tree 文档注释自述的失败模式；recovery 路径 4 处都
+// 强制 tree-kill，本臂是漏网站点）。修复 = 失败臂 spawn detached task 等
+// 锁后 tree-kill。红：guard 释放后 python 孤儿存活；绿：树杀收网。
+// Windows 形态测试（.cmd shim 结构 + PID 存在性断言）；POSIX shim 用 exec
+// 同 PID 无孙进程面，本臂修复代码跨平台无害。
+// ---------------------------------------------------------------------------
+
+/// 查某 PID 的直接子进程 PID（Get-CimInstance；握手已完成必然已起）。
+#[cfg(windows)]
+fn windows_child_pid(parent: u32) -> Option<u32> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            &format!(
+                "(Get-CimInstance Win32_Process -Filter 'ParentProcessId={parent}').ProcessId"
+            ),
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// 轮询等待某 PID 消失（tasklist /FI 精确过滤；查询失败保守视为仍在）。
+/// async sleep 让出调度——同步 sleep 会把 current_thread runtime 饿死，
+/// detached tree-kill task 永远得不到执行窗口（首版实测踩中）。
+#[cfg(windows)]
+async fn wait_pid_gone(pid: u32, budget: Duration) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let start = std::time::Instant::now();
+    while start.elapsed() < budget {
+        let alive = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                // CSV 形态 "python.exe","12345",...；INFO 头 = PID 不存在。
+                s.contains(&format!("\"{pid}\""))
+            })
+            .unwrap_or(true);
+        if !alive {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    false
+}
+
+// multi_thread 双 worker：detached tree-kill task 必须与测试轮询并行调度
+// （current_thread 下两者串行互等）。
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_all_during_inflight_request_still_tree_kills_grandchild() {
+    let (dir, _path) = plant_fake_gopls("default");
+    let mgr = LspManager::new(Some(Duration::from_secs(30)), None);
+    let go = dir.path().join("main.go");
+    mgr.query(LspOp::Hover, &go, 0, 0).await.unwrap();
+
+    let session = mgr.sessions.lock().await.values().next().unwrap().clone();
+    let shim_pid = session.inner.lock().await.child.id().expect("shim pid");
+    let py_pid = windows_child_pid(shim_pid).expect("python grandchild pid");
+
+    // 占住 inner 锁 = 模拟 in-flight request（真实场景：agent loop 查询
+    // 在飞时 gateway teardown 调 shutdown_all）。
+    let guard = session.inner.lock().await;
+    // close_session：shutdown request 排队 5s 超时（拿不到锁）→ try_lock
+    // 失败 → 修复臂 detached task 入场。
+    let closed = mgr.shutdown_all().await;
+    assert_eq!(closed, 1);
+    assert_eq!(
+        mgr.session_count().await,
+        0,
+        "session must be evicted from the table"
+    );
+    drop(guard); // 释放锁 → detached task 拿锁 tree-kill
+
+    assert!(
+        wait_pid_gone(py_pid, Duration::from_secs(10)).await,
+        "grandchild python (pid {py_pid}) must be tree-killed after the in-flight guard drops"
+    );
+}
