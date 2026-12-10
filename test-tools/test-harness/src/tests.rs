@@ -11,7 +11,8 @@ static COUNTER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn workspace_paths_are_consistent() {
-    let ws = TestWorkspace::new().unwrap();
+    // BUG-20261210-033：测试作用域用 new_internal，套件级 Drop 是异常观测点。
+    let ws = TestWorkspace::new_internal().unwrap();
     assert!(ws.path().exists());
     let home = ws.home().to_string_lossy().to_string();
     assert!(home.ends_with(".nemesisbot"), "home: {}", home);
@@ -188,7 +189,7 @@ fn long_form_path_resolves_short_name_via_verbatim_strip() {
     // 8.3 短名环境（如 LOCALA~1）：canonicalize 得到 verbatim 长名，剥前缀
     // 后必须是存在的常规路径（真实 canonicalize 往返，覆盖纯函数测试之外
     // 的组合路径）。
-    let ws = TestWorkspace::new().unwrap();
+    let ws = TestWorkspace::new_internal().unwrap(); // BUG-20261210-033
     let root = ws.root;
     assert!(root.exists(), "root must exist: {}", root.display());
     assert!(!root.as_os_str().to_string_lossy().starts_with(r"\\?\"));

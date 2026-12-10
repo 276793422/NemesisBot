@@ -10,7 +10,8 @@ use test_harness::TestWorkspace;
 /// 构造一个带 .nemesisbot home 的最小工作区（等价 onboard 后形态——
 /// write_bench_config 直接写 config.json，父目录必须先存在）。
 fn fresh_ws() -> TestWorkspace {
-    let ws = TestWorkspace::new().expect("temp workspace");
+    // BUG-20261210-033：测试作用域用 new_internal，套件级 Drop 是异常观测点。
+    let ws = TestWorkspace::new_internal().expect("temp workspace");
     std::fs::create_dir_all(ws.home()).expect("create .nemesisbot home");
     ws
 }
