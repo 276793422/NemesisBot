@@ -559,11 +559,23 @@ fn exec_command_tokens(command: &str) -> Vec<String> {
 
 /// 危险命令形态闸（解析期，FS/平台无关）：命中黑名单 = `Err(reason)`
 /// （调用方按 RejectedAnchor 通道处置）。环境变量前缀（`FOO=bar`）与
-/// 路径形态首 token（`./scripts/run.sh`）不参与黑名单匹配。
+/// 相对路径形态首 token（`./scripts/run.sh`）不参与黑名单匹配；绝对路径
+/// 形态 token 整体拒绝（BUG-20261211-027）——含路径 token 一律跳过会让
+/// `/usr/bin/curl`、`C:\Windows\System32\cmd.exe` 整个绕过黑名单（网络
+/// 外联/删除/任意代码全部失效），而锚点命令不经安全 8 层，此闸是唯一
+/// 形态防线。
 pub fn validate_exec_anchor_command(command: &str) -> Result<(), String> {
     for tok in exec_command_tokens(command) {
-        if tok.contains('=') || tok.contains('/') || tok.contains('\\') {
-            continue; // 环境变量赋值 / 带路径的脚本调用不按裸词匹配
+        if tok.contains('=') {
+            continue; // 环境变量赋值（`FOO=bar cmd`）
+        }
+        if absolute_path_token(&tok) {
+            return Err(format!(
+                "exec 锚点拒绝绝对路径命令「{tok}」：验证命令只允许 PATH 内命令名或工作区内相对脚本路径（绝对路径形态可整体绕过危险词黑名单）"
+            ));
+        }
+        if tok.contains('/') || tok.contains('\\') {
+            continue; // 相对路径的脚本调用不按裸词匹配（del.js 不误伤）
         }
         if EXEC_ANCHOR_BLOCKED_TOKENS.contains(&tok.as_str()) {
             return Err(format!(
@@ -572,6 +584,20 @@ pub fn validate_exec_anchor_command(command: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// 绝对路径形态 token（[`validate_exec_anchor_command`] 的拒绝臂）：
+/// - 多段 Unix 绝对路径（`/usr/bin/curl`）——单段 `/c` 视作 Windows
+///   switch（`findstr /C:"…"` 高频合法形态）放行，宁漏罕见单段形态；
+/// - `~/` home 展开（执行语义越出锚点根，不受交付物约束）；
+/// - UNC（`\\host\share`）/ Windows 根相对（`\foo`）/ 盘符（`C:\…`）。
+fn absolute_path_token(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    (tok.starts_with('/') && tok[1..].contains('/'))
+        || tok.starts_with("~/")
+        || tok.starts_with("\\\\")
+        || tok.starts_with('\\')
+        || (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic())
 }
 
 /// 决策链三态分流：锚点执行前先验根有效性。主根与 fallback 根**都不
