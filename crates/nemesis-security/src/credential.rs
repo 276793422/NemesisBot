@@ -392,7 +392,10 @@ fn get_credential_patterns() -> &'static CredentialPatterns {
             // 的文案闭引号与下一行 JiraError(" 的开引号被跨行配对，中间两行正常代码
             // 被当成"密钥值"误拦（2026-11-10 实录：只读 Jira 脚本写入被 credential_scanner
             // 硬拦，复现 match=pass...or("）。密钥值单行内出现，禁 \n 无真实漏检面。
-            ("secret_assignment", r#"(?i)(?:password|secret|token|api_key|apikey|private_key|access_key)\s*[=:]\s*['"][^'"\n]{8,}['"]"#),
+            // `passphrase|pass`（BUG-20261211-028）：`DB_PASS="明文"` / `GPG_PASSPHRASE="…"`
+            // 赋值形态此前漏拦（与 env_sanitize 词表同族漏词）；长词放前防
+            // `pass` 先吞（PASSPHRASE= 的 pass 后非 [=:] 本就不命中，顺序防御）。
+            ("secret_assignment", r#"(?i)(?:password|passphrase|secret|token|api_key|apikey|private_key|access_key|pass)\s*[=:]\s*['"][^'"\n]{8,}['"]"#),
             // Heroku
             ("heroku_key", r"(?i)heroku\s*[=:]\s*[a-f0-9-]{36}"),
             // Netlify
