@@ -653,12 +653,22 @@ fn variant_gambling_error(plan: &[PlannedSubIssue]) -> Result<(), PlanParseError
             if cluster.len() < MIN_CLUSTER {
                 continue;
             }
-            let prefix = char_prefix(titles[i], p);
+            // 簇真正共享前缀 = 全体成员与锚的最小公共前缀（BUG-20261211-026）：
+            // 某成员分叉早于种子对前缀 p 时，按 p 截尾段会把该成员的**正文
+            // 中段**误当尾段（假变体标记可把 hits 从 1 推到 2 → 误拦）；min
+            // 保证每成员尾段都是相对真正共享前缀的余段（入簇条件保证 min ≥
+            // MIN_PREFIX_CHARS）。
+            let shared = cluster
+                .iter()
+                .map(|&k| common_prefix_chars(titles[i], titles[k]))
+                .min()
+                .unwrap_or(p);
+            let prefix = char_prefix(titles[i], shared);
             // 尾段按 char 数截取（成员可能在与 i 更早的位置分叉，字节切片
-            // 会越界/撕裂——统一 skip(p) 拿余段）。
+            // 会越界/撕裂——统一 skip(shared) 拿余段）。
             let tails: Vec<String> = cluster
                 .iter()
-                .map(|&k| titles[k].chars().skip(p).collect())
+                .map(|&k| titles[k].chars().skip(shared).collect())
                 .collect();
             let distinct = tails.iter().collect::<std::collections::HashSet<_>>().len() >= 2;
             let hits = tails.iter().filter(|t| variant_tail_marked(t)).count();
