@@ -643,11 +643,23 @@ impl AgentLoop {
     /// 性质（prompt cache 只失效尾部）依赖 append-only。空 session_key
     /// 跳过（无会话归属的调用无处挂账）。进程内存态：重启即清，模型重取
     /// 即回（诚实边界，不持久化）。
+    ///
+    /// 有界纪律（BUG-20261212-041，与 compact_state / effort_overrides 同
+    /// 约定）：会话键此前完全无驱逐——每个取过 schema 的会话留一条直到
+    /// 重启，24/7 网关下按会话数无界累积（MCP 惰性供给会话清单可达百余
+    /// 工具名）。超限且是新会话键时整体 clear（账清 = 会话回落「未取
+    /// schema」态，模型重取即回——与重启同一恢复路径，无不变量破坏）。
+    /// 已在账会话的 append 不触发 clear（前缀稳定性质不受有界化影响）。
     pub(crate) fn record_schema_unlock(&self, session_key: &str, tool: &str) {
         if session_key.is_empty() {
             return;
         }
         let mut ledger = self.tool_schema_unlocks.write();
+        if ledger.len() > super::compact::SESSION_STATE_MAX_ENTRIES
+            && !ledger.contains_key(session_key)
+        {
+            ledger.clear();
+        }
         let entry = ledger.entry(session_key.to_string()).or_default();
         if !entry.iter().any(|n| n == tool) {
             entry.push(tool.to_string());

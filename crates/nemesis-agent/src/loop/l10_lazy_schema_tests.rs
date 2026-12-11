@@ -670,3 +670,32 @@ async fn messages_integration_unlock_section_injected_and_gated() {
         "无 session_key 不注入"
     );
 }
+
+/// BUG-20261212-041：解锁账有界（与 compact_state / effort_overrides 同
+/// 约定）——超 SESSION_STATE_MAX_ENTRIES 且是新会话键时整体 clear；已在账
+/// 会话的 append 不触发 clear（前缀稳定不受有界化影响）。
+#[test]
+fn unlock_ledger_bounded_whole_clear_on_overflow() {
+    let al = l10_loop();
+    let max = super::compact::SESSION_STATE_MAX_ENTRIES;
+    for i in 0..=max {
+        al.record_schema_unlock(&format!("agent:main:session:s{i}"), "read_file");
+    }
+    assert_eq!(al.tool_schema_unlocks.read().len(), max + 1);
+    // 已在账会话追加：不触发 clear（条目数不变、清单增长）。
+    al.record_schema_unlock("agent:main:session:s0", "multiedit");
+    assert_eq!(al.tool_schema_unlocks.read().len(), max + 1);
+    assert_eq!(
+        al.tool_schema_unlocks
+            .read()
+            .get("agent:main:session:s0")
+            .map(|v| v.len()),
+        Some(2)
+    );
+    // 新会话键入账触发整体 clear（账清 = 回落未取态，模型重取即回）。
+    al.record_schema_unlock("agent:main:session:overflow", "read_file");
+    let ledger = al.tool_schema_unlocks.read();
+    assert_eq!(ledger.len(), 1);
+    assert!(ledger.contains_key("agent:main:session:overflow"));
+    assert!(!ledger.contains_key("agent:main:session:s0"));
+}
