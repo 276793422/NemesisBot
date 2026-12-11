@@ -66,8 +66,10 @@ sub pkg_root_of {
 }
 
 # 某 package Cargo.toml 中 [[test]] 声明的 path（相对 package 根，posix 化）。
-# 块范围语义与旧 sed 版一致：[[test]] 头开启，遇到下一个非 [[ 开头的节头
-# 关闭；连续多个 [[test]] 块由同一开关覆盖。
+# 块范围语义：[[test]] 头开启；**任何其他节头关闭**——单括号 [section] 与
+# 双括号 [[bin]]/[[bench]] 等均关块（BUG-20261212-050：旧形态只关单括号，
+# [[test]] 后随 [[bin]] 的 path 行被吞进豁免名单 → bin 目标文件内联违规
+# 逃逸=门禁假阴性，夹具实证）；连续多个 [[test]] 块由同一开关覆盖。
 sub declared_test_paths {
     my ($root) = @_;
     return @{ $cache{$root} } if exists $cache{$root};
@@ -76,6 +78,7 @@ sub declared_test_paths {
         my $in_block = 0;
         while (my $ln = <$fh>) {
             if ($ln =~ /^\s*\[\[test\]\]/) { $in_block = 1; next; }
+            if ($ln =~ /^\s*\[\[/)         { $in_block = 0; next; }  # BUG-20261212-050：[[bin]] 等其他双括号节头也关块
             if ($ln =~ /^\s*\[[^[]/)       { $in_block = 0; next; }
             if ($in_block && $ln =~ /^\s*path\s*=\s*"([^"]*)"/) {
                 (my $p = $1) =~ tr{\\}{/};
