@@ -1,0 +1,55 @@
+# 内置 DeepSeek 适配器（chat.deepseek.com）
+#
+# ⚠ 选择器以真站 DOM 实测校准（2026-12-11 M2 活体实录，playwright 挂
+# 网关驱动浏览器 dump 真实 DOM）。数组形态 = 按序候选。
+
+[site]
+id = "deepseek"
+name = "DeepSeek 官网"
+url = "https://chat.deepseek.com/"
+
+[input]
+# M2 实测（2026-12-11）：真站输入框已无 #chat-input id——裸 <textarea>
+# 无 id，类名是构建哈希（_27c9245，不稳定），placeholder =
+# 「给 DeepSeek 发送消息」。首候选按 placeholder 锚定（语义稳定），
+# 纯 textarea 兜底。
+selector = ["textarea[placeholder*='DeepSeek']", "textarea"]
+kind = "textarea"
+max_chars = 60000
+
+[send]
+# 回车发送（DeepSeek 输入框 Enter 直发、Shift+Enter 换行）——免追
+# 哈希类名发送钮；发送失败会以「首字超窗」诚实暴露。
+enter_to_send = true
+
+[completion]
+# 不给停止钮选择器，纯静默窗口判定（quiet_ms 全局 2000ms）。
+# 真站实测（2026-12-11）：停止钮 aria-label 未见稳定形态，保持静默窗口。
+
+[reply]
+# M2 实测（2026-12-11）：DeepSeek 已迁 ds- 设计系统——div.markdown-body
+# 计数恒 0；助手消息容器 = ds-markdown 族（div.ds-markdown）。取最后
+# 一个匹配；markdown-body 保留为历史形态兜底。
+selector = ["div.ds-markdown", "div.markdown-body"]
+
+[new_chat]
+# v0：导航回根路由 = 新会话（SPA 通用兜底，免追侧栏按钮类名）。
+navigate_url = "https://chat.deepseek.com/"
+
+# 模型名 = webchat/deepseek-<变体>（site=deepseek、变体段=首个 - 后全部）。
+[model_variants.chat]
+# 缺省形态（V3），无 toggle——声明 default 使其可路由（裸
+# webchat/deepseek 别名也路由到这里）。
+default = true
+quiet_ms = 2000
+
+[model_variants.reasoner]
+# DeepThink(R1)：v0 无可靠 toggle 选择器且未声明 default = true → 不可
+# 路由（不出现在 /v1/models，请求路由到它诚实 400）；M2 校准 toggle 后
+# 即生效（长思考 quiet 需调大）。
+quiet_ms = 8000
+
+[challenge]
+# 登录墙/人机验证检测：密码框/手机号框在聊天页出现 = 未登录态。
+selectors = ["input[type='password']", "input[type='tel']"]
+hint = "DeepSeek 未登录或遇到人机验证：请打开网关浏览器窗口人工登录一次（登录态存专用 profile，一次即可）"

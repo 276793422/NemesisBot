@@ -387,7 +387,7 @@ async fn system_commands_returns_registry_via_dispatch() {
 /// 刷新 wsapi-commands.md 的带全闸 feature 命令（SKIP 提示与生成物头部同源）。
 const DOCS_GEN_CMD: &str = "cargo test -p nemesis-web --features \"compliance,board,connectors,cluster,\
 workflow,memory,security,scanner,forge,voice,voice-capture,sandbox,skins,plugins-wasm,lsp,\
-vm,ziwei,events,loop,goals,mail,browser,tiangong\" docs_generation";
+vm,ziwei,events,loop,goals,mail,browser,tiangong,webchat\" docs_generation";
 
 #[test]
 fn docs_generation_writes_wsapi_commands_md() {
@@ -427,6 +427,7 @@ fn docs_generation_writes_wsapi_commands_md() {
         "browser",  // 浏览器接管管理面（不带 browser 重跑会把 browser.* 八命令整模块冲没）
         "profile", // 用户习惯画像（Forge 化重构后随 forge gate；不带会把 profile.* 九命令整模块冲没）
         "tiangong", // 天工知识库生成面（2026-12-03 计划 B2；不带会把 tiangong.* 六命令整模块冲没）
+        "webchat", // web 通道管理面（M1.5 进程内通道批；不带会把 webchat.* 三命令整模块冲没）
         "feedback", // 投诉举报通道（国标 6.4 批 3；不带 compliance 会把 feedback.* 六命令整模块冲没）
         "transparency", // 服务透明度管理面（国标 6.2 批 3；不带 compliance 会把 transparency.* 两命令整模块冲没）
     ];

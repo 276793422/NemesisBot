@@ -3,9 +3,15 @@ import { ref, computed, onMounted } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
 import { groupModelsByFamily } from '../utils/providerFamilies'
+// 【启动web通道】卡片（M1.5 webchat 批）——webchat feature 裁剪时整卡消失。
+import WebChatCard from '../components/WebChatCard.vue'
 
 const { request } = useWSAPI()
 const toast = useToast()
+
+// webchat 前端闸（VITE_FEATURE_WEBSOCKET 由 customize 从 features.toml 生成；
+// 全量构建无 .env = undefined = 含卡片）。
+const webchatEnabled = import.meta.env.VITE_FEATURE_WEBSOCKET !== 'false'
 
 // Backend returns: model_name, model, api_base, api_key (masked), proxy, is_default
 // + P3-2 raw extras (null = 未设置) + catalog_match (exact-key hit, nullable)
@@ -767,6 +773,9 @@ onMounted(() => {
       </div>
     </div>
     <div class="page-body">
+      <!-- 【启动web通道】卡片（M1.5 webchat 批）：零配置站点入口；
+           引擎未装配（feature 裁剪/headless）组件内自隐藏。 -->
+      <WebChatCard v-if="webchatEnabled" />
       <!-- G4 (U15)：key 来源说明 + 明文迁移引导 -->
       <div class="key-source-hint">
         <span>🔐 Key 来源：</span>

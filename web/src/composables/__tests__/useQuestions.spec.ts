@@ -257,7 +257,7 @@ describe('useQuestions', () => {
   it('终级卡 timeout_secs=0：expiresAt=∞，倒计时推进永不本地摘卡，仅 resolved 能摘', () => {
     const { pendingQuestions, initQuestions } = useQuestions()
     initQuestions()
-    fireQuestion(makePayload('q-terminal', { timeout_secs: 0 }))
+    fireQuestion(makePayload('q-terminal', { timeout_secs: 0, question: '循环无法打破：exec 已 24 次报相同错误，是否继续？' }))
     expect(pendingQuestions).toHaveLength(1)
     expect(isTerminalQuestion(pendingQuestions[0])).toBe(true)
     expect(pendingQuestions[0].expiresAt).toBe(Number.POSITIVE_INFINITY)
@@ -271,9 +271,14 @@ describe('useQuestions', () => {
     expect(pendingQuestions).toHaveLength(0)
   })
 
-  it('isTerminalQuestion：timeout_secs=0 = true，有超时 = false', () => {
-    expect(isTerminalQuestion({ timeout_secs: 0 })).toBe(true)
-    expect(isTerminalQuestion({ timeout_secs: 120 })).toBe(false)
+  it('isTerminalQuestion：doom-loop 前缀 + timeout_secs=0 = true；缺一不可', () => {
+    // 双闸齐活（doom-loop 终极停车卡）。
+    expect(isTerminalQuestion({ timeout_secs: 0, question: '循环无法打破：exec 已 24 次报相同错误，是否继续？' })).toBe(true)
+    // timeout_secs=0 但无 doom-loop 前缀 = 良性卡（启动缺 key 提问，
+    // 2026-12-11 误挂红色头部实录）。
+    expect(isTerminalQuestion({ timeout_secs: 0, question: '默认模型 "x" 未配置 API key' })).toBe(false)
+    // doom-loop 前缀但有超时窗口 = 非终级（历史上不存在该形态，判 false 保常态）。
+    expect(isTerminalQuestion({ timeout_secs: 120, question: '循环无法打破：exec 已 24 次报相同错误，是否继续？' })).toBe(false)
   })
 
   // BUG-20261115-028 回归锁：L2 resync 契约——断线窗口滑出 1000 帧重放环后

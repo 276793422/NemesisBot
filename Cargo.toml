@@ -51,6 +51,7 @@ members = [
     "crates/nemesis-voice",
     "crates/nemesis-lsp",
     "crates/nemesis-browser",
+    "crates/nemesis-webchat",
     "crates/nemesis-board",
     "crates/nemesis-connectors",
     "nemesisbot",
@@ -258,6 +259,7 @@ nemesis-skills = { path = "crates/nemesis-skills", default-features = false }
 nemesis-mcp = { path = "crates/nemesis-mcp" }
 nemesis-lsp = { path = "crates/nemesis-lsp" }
 nemesis-browser = { path = "crates/nemesis-browser" }
+nemesis-webchat = { path = "crates/nemesis-webchat" }
 nemesis-agent = { path = "crates/nemesis-agent", default-features = false }
 nemesis-channels = { path = "crates/nemesis-channels" }
 nemesis-forge = { path = "crates/nemesis-forge" }

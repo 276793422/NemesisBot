@@ -210,6 +210,10 @@ browser = ["dep:nemesis-browser"]
 # nemesisbot 的 tiangong feature 穿透）。真实闸 = handlers/tiangong.rs
 # 整模块 cfg 门控（B2 落地；引擎槽 gateway 装配注入）。
 tiangong = []
+# webchat 通道管理面（webchat.* WSAPI + Dashboard 模型页卡片后端；由
+# nemesisbot 的 webchat feature 穿透）。真实闸 = handlers/webchat.rs
+# 整模块 cfg 门控（M1.5 进程内通道批；引擎槽 gateway 装配注入）。
+webchat = []
 
 [dev-dependencies]
 tempfile = "3"

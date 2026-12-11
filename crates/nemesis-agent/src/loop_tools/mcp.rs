@@ -294,6 +294,7 @@ pub fn cli_overview() -> String {
 | gateway | 启动网关服务（Web UI + 全部子系统） | --local |
 | run | headless 单任务（跑完即退，无端口） | --format json, --mode plan |
 | acp | ACP 编辑器接入（stdio JSON-RPC） | — |
+| webchat | 网页聊天驱动网关（本机 OpenAI 兼容面驱动网页聊天站） | --bind |
 | mcp-serve | 把本 bot 暴露为 stdio MCP 服务器 | — |
 | agent | Agent 配置管理 | set |
 | status | 显示系统状态 | — |
@@ -809,6 +810,13 @@ LLM 日志:
 用法: `nemesisbot acp`
 
 以 stdio ndjson JSON-RPC 提供 ACP server（Zed 等编辑器客户端接入）。审批桥接到编辑器 permission 请求（超时/断连=拒绝）。"#
+            .to_string()),
+
+        "webchat" => Ok(r#"## webchat — 网页聊天驱动网关
+
+用法: `nemesisbot webchat [--bind ADDR]`
+
+本机 OpenAI 兼容网关（默认 127.0.0.1:15750，只绑 loopback），内部用真浏览器驱动网页聊天站（首个站点 DeepSeek）。bot 侧一行接入：`model add --model webchat/deepseek-chat --protocol openai --base http://127.0.0.1:15750 --key local --stream yes`。登录态 = 专用浏览器 profile 人工登录一次（检测到登录墙会诚实报错提示人工处理）。配置 `<home>/webchat/config.toml`，站点适配器 `<home>/webchat/adapters/*.toml`。"#
             .to_string()),
 
         "mcp-serve" => Ok(r#"## mcp-serve — stdio MCP 服务器形态

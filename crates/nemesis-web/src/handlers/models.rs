@@ -1889,6 +1889,7 @@ fn lane_label(t: nemesis_providers::factory::ProviderType) -> &'static str {
         ProviderType::ClaudeCli => "claude-cli",
         ProviderType::CodexCli => "codex-cli",
         ProviderType::GitHubCopilot => "copilot",
+        ProviderType::WebChat => "webchat",
     }
 }
 
@@ -2027,20 +2028,28 @@ pub async fn probe_model_entry(
         match nemesis_providers::factory::resolve_provider_selection(&factory_cfg) {
             Ok(sel) => {
                 let label = lane_label(sel.provider_type);
-                let cli = matches!(
+                // 本地装配型 lane（CLI 三型 + webchat 进程内通道）：SaveCheck
+                // 不做连通性校验——spawn/浏览器 turn 成本大于轻校验预算，
+                // 运行期首报为准。webchat 的 Interactive 探测 = 经 hook 真
+                // 实最小 turn（登录态缺失时诚实报 action_required）。
+                let local_lane = matches!(
                     sel.provider_type,
                     nemesis_providers::factory::ProviderType::ClaudeCli
                         | nemesis_providers::factory::ProviderType::CodexCli
                         | nemesis_providers::factory::ProviderType::GitHubCopilot
+                        | nemesis_providers::factory::ProviderType::WebChat
                 );
                 match depth {
-                    ProbeDepth::Interactive(ov) => (label, ov.unwrap_or(if cli { 60 } else { 30 })),
+                    ProbeDepth::Interactive(ov) => {
+                        (label, ov.unwrap_or(if local_lane { 60 } else { 30 }))
+                    }
                     ProbeDepth::SaveCheck => {
-                        if cli {
+                        if local_lane {
                             return Ok(serde_json::json!({
                                 "name": name, "status": "skipped", "lane": label,
-                                "detail": "CLI 型 lane 保存时不做连通性校验\
-                                           （spawn 成本大于轻校验预算）——运行期首报为准",
+                                "detail": "本地装配型 lane（CLI/webchat）保存时不做\
+                                           连通性校验（spawn/浏览器成本大于轻校验\
+                                           预算）——运行期首报为准",
                             }));
                         }
                         (label, SAVE_CHECK_TIMEOUT_SECS)
@@ -2879,7 +2888,9 @@ pub(crate) fn entry_index_by_ref(list: &[serde_json::Value], name: &str) -> Opti
 /// 各经 [`entry_index_by_ref`] 同源解析、比对解析出的下标（无别名条目
 /// 的归属名都是 ""，按名比对会互相误认）。展示面（list/proxy_overview
 /// 默认徽标）仍走 [`ref_owner`] 按名归属（typed 侧，既有行为）。
-fn entry_ref_identity(entry: &serde_json::Value) -> String {
+/// pub(crate)：webchat disable 回落（被删条目默认判定 + 剩余首条引用）
+/// 复用同一身份语义——勿在 webchat.rs 分叉出第二套判定。
+pub(crate) fn entry_ref_identity(entry: &serde_json::Value) -> String {
     let alias = entry
         .get("model_name")
         .and_then(|v| v.as_str())

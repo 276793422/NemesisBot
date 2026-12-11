@@ -24,7 +24,7 @@ default = [
     "terminal", "skins", "plugins-wasm", "codemode", "selfupdate",
     "pricing-embed", "verify", "web-static", "lsp", "browser",
     "checkpoint-git", "image-process", "history-search", "usage-store", "taskstore-sqlite",
-    "events", "loop", "goals", "mail", "tiangong",
+    "events", "loop", "goals", "mail", "tiangong", "webchat",
 ]
 # 安全合规增强包总开关（批 0 编译裁剪，2026-12-06；**默认关 opt-in**——当晚
 # 用户拍板把批 0 的默认态 A（默认全量带安全）翻转：正常编译与 IoT/定制编译
@@ -105,6 +105,13 @@ mail = ["nemesis-web/mail"]
 # dep:zip = full 重建前老库备份（B3，备份是覆盖性破坏的唯一回退面）。
 # 关 = 引擎不装配、WSAPI 退出注册表面。
 tiangong = ["nemesis-web/tiangong", "dep:zip"]
+# webchat = 网页聊天驱动通道（2026-12-11 计划 M1/M1.5）：①独立形态
+# `nemesisbot webchat <site>` 子命令拉起本地 OpenAI 兼容网关（127.0.0.1:15750，
+# 真浏览器驱动网页聊天站，第三方客户端借道）；②进程内原生 lane（M1.5）——
+# `protocol = "webchat"` 模型条目经 lane hook 进程内解析执行（模型页卡片
+# 启用即默认）。穿透 nemesis-web/webchat = webchat.* WSAPI（卡片后端）。
+# 关 = 子命令不进 CLI 面、lane hook 不装配、WSAPI 退出注册表面。
+webchat = ["dep:nemesis-webchat", "nemesis-web/webchat"]
 # voice = 语音本体（STT/TTS/VAD/标点/声纹/云转写，缓冲区与文件驱动）；
 # voice-capture = 设备 IO（麦克风采集/扬声器播放/AEC/loopback，cpal+wasapi）。
 # capture 不隐含在 voice 里——IoT 可只留转写不带设备 IO；全量构建两者都开。
@@ -338,6 +345,7 @@ nemesis-web = { workspace = true }
 nemesis-lsp = { workspace = true, optional = true }
 # 浏览器接管框架（browser feature 门控；穿透 nemesis-web/browser）
 nemesis-browser = { workspace = true, optional = true }
+nemesis-webchat = { workspace = true, optional = true }
 nemesis-health = { workspace = true, optional = true }
 nemesis-data = { workspace = true }
 nemesis-heartbeat = { workspace = true, optional = true }

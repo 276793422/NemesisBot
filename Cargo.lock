@@ -4892,6 +4892,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "nemesis-webchat"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures",
+ "nemesis-browser",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 0.8.2",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "nemesis-workflow"
 version = "0.1.0"
 dependencies = [
@@ -5057,6 +5073,7 @@ dependencies = [
  "nemesis-verify",
  "nemesis-voice",
  "nemesis-web",
+ "nemesis-webchat",
  "nemesis-workflow",
  "nemesis-workflow-core",
  "nemesis-ziwei",

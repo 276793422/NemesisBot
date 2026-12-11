@@ -31,6 +31,7 @@ pub mod fallback_provider;
 pub mod github_copilot;
 /// 图像生成独立 lane（images-openai；集群专业职能框架）。
 pub mod images;
+pub mod lane_hook;
 pub mod model_ref;
 pub mod think_strip;
 pub mod tool_call_extract;

@@ -20,12 +20,16 @@ pub enum ProviderType {
     ClaudeCli,
     CodexCli,
     GitHubCopilot,
+    /// webchat 进程内 lane（M1.5）：无 HTTP wire，构造经 lane hook 短路
+    /// 进宿主进程的浏览器引擎（lane_hook.rs）。仅 gateway 进程可用。
+    WebChat,
 }
 
 impl ProviderType {
     /// 该 wire 协议能否随请求承载图片字节（HTTP 型 lane 全部能——
     /// `image_url` part 是各家 HTTP API 通行形态；CLI 型三 lane 不能——
-    /// 模型在用户本机 CLI 子进程里跑，图片没有上行通路）。
+    /// 模型在用户本机 CLI 子进程里跑，图片没有上行通路）。webchat 同理
+    /// 不能：网页输入框只接受文本，图片 part 拍平层诚实注记忽略。
     ///
     /// 穷举 match：新增 lane 变体时编译器强制回答此问——漏答 = 编译
     /// 失败，不靠人记。消费点 = nemesis-agent vision 解析的通道折入
@@ -33,7 +37,10 @@ impl ProviderType {
     pub fn carries_images(&self) -> bool {
         match self {
             ProviderType::HttpCompat | ProviderType::Anthropic | ProviderType::Codex => true,
-            ProviderType::ClaudeCli | ProviderType::CodexCli | ProviderType::GitHubCopilot => false,
+            ProviderType::ClaudeCli
+            | ProviderType::CodexCli
+            | ProviderType::GitHubCopilot
+            | ProviderType::WebChat => false,
         }
     }
 }
@@ -242,6 +249,11 @@ pub fn resolve_provider_selection(cfg: &FactoryConfig) -> Result<ProviderSelecti
                      agent 默认模型槽）"
                     .to_string());
             }
+            // webchat：进程内 lane（M1.5）。api_base 无意义（无 HTTP wire），
+            // 不做默认推断；构造分发在 create_provider 咽喉点走 lane hook。
+            "webchat" => {
+                sel.provider_type = ProviderType::WebChat;
+            }
             _ => unreachable!("normalize_model_protocol only returns the canonical set"),
         }
         return Ok(sel);
@@ -396,6 +408,11 @@ pub fn create_provider(cfg: &FactoryConfig) -> Result<Arc<dyn LLMProvider>, Stri
             };
             Arc::new(HttpProvider::new(http_cfg))
         }
+        // webchat 进程内 lane（M1.5）：本 crate 不知道 nemesis-webchat/
+        // nemesis-browser 的存在——构造经宿主（gateway 装配期）注入的
+        // lane hook 短路（lane_hook.rs 依赖倒挂）。hook 缺席 = loud 诚实
+        // 报错（headless 入口未装配浏览器引擎），不静默降级。
+        ProviderType::WebChat => crate::lane_hook::construct_webchat_provider(cfg)?,
     };
 
     Ok(provider)

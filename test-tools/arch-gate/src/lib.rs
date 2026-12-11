@@ -206,6 +206,10 @@ pub fn rules() -> Vec<(&'static str, Rule)> {
             "nemesis-browser",
             Rule::Only(&["nemesis-config", "nemesis-utils"]),
         ),
+        // webchat 网关：浏览器驱动底座之上、bot 主装配之下——只准依赖
+        // nemesis-browser（engine 直接消费 CdpConn/BrowserSession/
+        // BrowserManager/WebAction；config/adapter/error 等自带）。
+        ("nemesis-webchat", Rule::Only(&["nemesis-browser"])),
         ("nemesis-plugin", Rule::Only(&["nemesis-http-pool"])),
         (
             "nemesis-desktop",
