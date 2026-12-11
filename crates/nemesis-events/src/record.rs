@@ -166,7 +166,10 @@ pub fn commit(path: &Path, rec: &EventRecord) -> Result<(), String> {
 /// 记录目录段净化：规则 id 来自 events.json（校验只管非空唯一，不管字符
 /// 集）——路径段只放行 `[A-Za-z0-9._-]`，其余折叠 `_`（记录 body 的
 /// `rule_id` 字段保留真名；净化折叠理论上可碰撞，碰撞只混目录不混账——
-/// 记录自证身份）。
+/// 记录自证身份）。**纯点形态 `".."`/`"."` 折 `_`**（BUG-20261212-037）：
+/// `/` 已折叠使斜杠越权不可达，但 `..` 恰好整段存活 → `root.join("..")`
+/// 逃出 events 根一级（records 写进 `<ws>/logs/`）——净化器没守住自己的
+/// 包容契约。
 fn sanitize_rule_dir(rule_id: &str) -> String {
     let mut out: String = rule_id
         .chars()
@@ -178,8 +181,8 @@ fn sanitize_rule_dir(rule_id: &str) -> String {
             }
         })
         .collect();
-    if out.is_empty() {
-        out.push('_');
+    if out.is_empty() || out == "." || out == ".." {
+        out = "_".to_string();
     }
     out
 }

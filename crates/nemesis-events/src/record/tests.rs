@@ -153,6 +153,13 @@ fn reserve_sanitizes_rule_dir_segment() {
     assert_eq!(p, dir.path().join("a_b").join("6_2.json"));
     let (_, p) = sink.reserve("", 7).unwrap();
     assert_eq!(p, dir.path().join("_").join("7_3.json"));
+    // BUG-20261212-037 回归锁：纯点形态（白名单放行 '.' 的唯一危险存活形
+    // 态——'/' 已折叠使斜杠越权不可达，但 `..` 整段存活 → root.join("..")
+    // 逃出 events 根一级）。"." / ".." 必须折 `_`。
+    let (_, p) = sink.reserve("..", 8).unwrap();
+    assert_eq!(p, dir.path().join("_").join("8_4.json"));
+    let (_, p) = sink.reserve(".", 9).unwrap();
+    assert_eq!(p, dir.path().join("_").join("9_5.json"));
 }
 
 #[test]
