@@ -308,6 +308,18 @@ pub fn validate(rules: Vec<EventRule>) -> LoadedRules {
                     ));
                     continue;
                 }
+                // BUG-20261212-039：空白包裹 token 通过上面的非空校验，但
+                // 运行期 ingest_webhook 按原值常量时间精确比对
+                // （verify_token）——调用方送 trim 形态必 401，规则装载
+                // 零告警永不命中 = 静默死规则（glob 空白同纪律 loud 剔除）。
+                if let Some(t) = r.watch.token.as_deref()
+                    && t.trim() != t
+                {
+                    out.warnings.push(format!(
+                        "{tag}: watch.token 含首尾空白（运行期按原值精确比对，空白包裹永不命中），剔除"
+                    ));
+                    continue;
+                }
                 true
             }
             "proc" => {
@@ -365,6 +377,20 @@ pub fn validate(rules: Vec<EventRule>) -> LoadedRules {
                     r.watch.probe_type.as_deref(),
                     Some("http") | Some("tcp") | Some("command")
                 );
+                // BUG-20261212-039：tcp 目标按原值连接（TcpStream::connect），
+                // 空白包裹必连接失败恒 down（首探只定基态 → 永无翻转 = 静默
+                // 死规则）。http 臂 URL 解析器自 trim、command 臂空白切分自
+                // 忽略——两臂空白无害放行（宽容面刻意收窄到致死形态，既有
+                // 可用配置零回归）。
+                if let Some(t) = r.watch.target.as_deref()
+                    && r.watch.probe_type.as_deref() == Some("tcp")
+                    && t.trim() != t
+                {
+                    out.warnings.push(format!(
+                        "{tag}: watch.target 含首尾空白（tcp 按原值连接，空白包裹恒 down 永无翻转），剔除"
+                    ));
+                    continue;
+                }
                 let target = r.watch.target.as_deref().map(str::trim).unwrap_or("");
                 let target_ok = match r.watch.probe_type.as_deref() {
                     Some("http") => target.starts_with("http://") || target.starts_with("https://"),
@@ -407,7 +433,7 @@ pub fn validate(rules: Vec<EventRule>) -> LoadedRules {
             }
             other => {
                 out.warnings.push(format!(
-                    "{tag}: watch.kind={other:?} 未知（fs/webhook/proc/sys 之外），剔除"
+                    "{tag}: watch.kind={other:?} 未知（放行集 fs/webhook/proc/sys/probe 之外），剔除"
                 ));
                 continue;
             }
