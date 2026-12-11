@@ -6538,7 +6538,13 @@ async fn main() {
                         "model",
                         "add",
                         "--model",
-                        "test/testai-review-1.0",
+                        // 总监前置（停车出口接总监修复计划批1-2，2026-12-09 落地）：
+                        // FAIL 预算耗尽终局先经技术总监裁决，组合模型才带总监桩
+                        // 链（「你是技术总监」签名路由 director JSON）——旧
+                        // testai-review-1.0 无总监链，总监环节必故障 → S 类
+                        // 自愈挂起（不落档案不落牌）→ 停车断言永假红
+                        // （R4626 实录：27 失败主根因之一）。
+                        "test/testai-board-1.0",
                         "--base",
                         &format!("http://127.0.0.1:{}/v1", ai_server_port()),
                         "--key",
@@ -6548,7 +6554,7 @@ async fn main() {
                 )
                 .await;
             if !out.success() {
-                return fail("T28", format!("A review model add failed: {}", out.stderr));
+                return fail("T28", format!("A board model add failed: {}", out.stderr));
             }
             gw_a.kill().await;
             gw_a = match start_gateway_and_wait("Gateway-A", &gateway_bin, ws_a.path(), &NODES[0])
@@ -6613,7 +6619,7 @@ async fn main() {
                 "issue.create",
                 json!({ "execution": "cluster",
                     "title": "T28FAILFUSE 验收保险丝 e2e",
-                    "description": "cluster-uat T28①：FAIL→重派→预算耗尽→停车转人工。",
+                    "description": "cluster-uat T28①：FAIL→重派→预算耗尽→停车转人工。<DIR_INFEASIBLE>",
                     "acceptance_criteria": "交付物必须包含 <REVIEW_FAIL> 验收锚点材料。",
                 }),
                 15,
@@ -6675,7 +6681,19 @@ async fn main() {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 n = dispatch_count(fail_issue);
             }
-            let text = comments_text(&mut ws, fail_issue).await;
+            // 总监终局牌落评轮询（批1-2 契约：人工牌前必有总监裁决痕迹——
+            // 🤷 事实评论先落、总监裁决+停车牌异步后落；stub 0 延迟但走
+            // 整条异步评审链，轮询 30s 防竞态）。
+            let dl_dir = tokio::time::Instant::now() + Duration::from_secs(30);
+            let text = loop {
+                let t = comments_text(&mut ws, fail_issue).await;
+                if t.contains("📋 停车现场已存档")
+                    || tokio::time::Instant::now() >= dl_dir
+                {
+                    break t;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            };
             let status = match issue_status_of(&mut ws, fail_issue).await {
                 Ok(s) => s,
                 Err(e) => return fail("T28", format!("issue.get(FAIL) failed: {e}")),
@@ -6708,8 +6726,10 @@ async fn main() {
                     format!("停车评论应带停车档案注记: {}", trunc(&text, 400)),
                 );
             }
-            // 退役漏斗回归锁：自动补救升级链已拆——这些评论一律不得再现。
-            for stale in ["⛔ 终局收口", "⏫ 升级阶梯", "🎩 技术总监"] {
+            // 退役漏斗回归锁：自动补救升级链已拆——⛔/⏫ 一律不得再现。
+            // 「🎩 技术总监」已按批1-2 反转为**必须出现**（递进梯子
+            // 程序化裁决→总监→人工；总监穷尽停车牌带原臂档案）。
+            for stale in ["⛔ 终局收口", "⏫ 升级阶梯"] {
                 if text.contains(stale) {
                     return fail(
                         "T28",
@@ -6717,6 +6737,13 @@ async fn main() {
                             trunc(&text, 400)),
                     );
                 }
+            }
+            if !text.contains("🎩 技术总监") {
+                return fail(
+                    "T28",
+                    format!("预算耗尽终局应先经技术总监裁决（人工牌前必有总监痕迹）: {}",
+                        trunc(&text, 400)),
+                );
             }
             // 停车档案效果面：<workspace>/board/handoffs/<NB-x>.json 在场
             // 且 stop_kind=redispatch_budget。
@@ -6823,7 +6850,7 @@ async fn main() {
                 "issue.create",
                 json!({ "execution": "cluster",
                     "title": "T28UNSUREHUMAN 验收无法定案 e2e",
-                    "description": "cluster-uat T28③：UNSURE→转人工停车。",
+                    "description": "cluster-uat T28③：UNSURE→转人工停车。<DIR_INFEASIBLE>",
                     "acceptance_criteria": "按 <REVIEW_UNSURE> 锚点处理。",
                 }),
                 15,
@@ -6876,7 +6903,18 @@ async fn main() {
                     break;
                 }
             }
-            let text_unsure = comments_text(&mut ws, unsure_issue).await;
+            // 总监终局牌落评轮询（同 T28①：UNSURE 终局也走批1-2 总监前置，
+            // 🤷 事实评论先落、总监穷尽停车牌异步后落）。
+            let dl_un = tokio::time::Instant::now() + Duration::from_secs(30);
+            let text_unsure = loop {
+                let t = comments_text(&mut ws, unsure_issue).await;
+                if t.contains("📋 停车现场已存档")
+                    || tokio::time::Instant::now() >= dl_un
+                {
+                    break t;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            };
             let status = match issue_status_of(&mut ws, unsure_issue).await {
                 Ok(s) => s,
                 Err(e) => return fail("T28", format!("issue.get(UNSURE) failed: {e}")),
@@ -7611,7 +7649,7 @@ async fn main() {
                 "issue.create",
                 json!({ "execution": "cluster",
                     "title": "T30ANCHORFAIL 锚点短路 e2e",
-                    "description": "cluster-uat T30③：交付文本锚点必不命中，验收先锚点短路 FAIL，重派预算耗尽后停车等人。",
+                    "description": "cluster-uat T30③：交付文本锚点必不命中，验收先锚点短路 FAIL，重派预算耗尽后停车等人。<DIR_INFEASIBLE>",
                     "acceptance_criteria": "交付说明文本。\n[CHECK] re:UAT30FAILNEEDLE",
                 }),
                 15,
@@ -7702,15 +7740,36 @@ async fn main() {
                     ),
                 );
             }
+            // 总监终局牌落评轮询（批1-2 契约同 T28①：预算耗尽终局先经
+            // 技术总监裁决，停车牌异步后落；<DIR_INFEASIBLE> 钉 feasible=false
+            // 确定性落「判不可达成」终局）。
+            let dl_t30 = tokio::time::Instant::now() + Duration::from_secs(30);
+            let t_final = loop {
+                let t = comments_text(&mut ws, fail_issue).await;
+                if t.contains("📋 停车现场已存档")
+                    || tokio::time::Instant::now() >= dl_t30
+                {
+                    break t;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            };
             // 退役漏斗回归锁：终局收口/升级阶梯不应再出现（流程恢复后停车等人）。
-            let t_final = comments_text(&mut ws, fail_issue).await;
-            for stale in ["⛔ 终局收口", "⏫ 升级阶梯", "🎩 技术总监"] {
+            // 「🎩 技术总监」已按批1-2 反转为必须出现（递进梯子：程序化裁决→
+            // 总监→人工）。
+            for stale in ["⛔ 终局收口", "⏫ 升级阶梯"] {
                 if t_final.contains(stale) {
                     return fail(
                         "T30",
                         format!("③退役漏斗文案「{stale}」不应出现（停车等人语义）"),
                     );
                 }
+            }
+            if !t_final.contains("🎩 技术总监") {
+                return fail(
+                    "T30",
+                    format!("③预算耗尽终局应先经技术总监裁决（人工牌前必有总监痕迹）: {}",
+                        trunc(&t_final, 400)),
+                );
             }
             let archive = ws_a
                 .home()
@@ -8616,7 +8675,7 @@ async fn main() {
                 "issue.create",
                 json!({ "execution": "cluster",
                     "title": "T34SWITCH 换节点重派 e2e",
-                    "description": "cluster-uat T34：连续同节点 FAIL → 换节点重派。",
+                    "description": "cluster-uat T34：连续同节点 FAIL → 换节点重派。<DIR_INFEASIBLE>",
                     "acceptance_criteria": "交付说明文本。\n<REVIEW_FAIL>",
                 }),
                 15,
@@ -8683,6 +8742,19 @@ async fn main() {
                     format!("缺两轮 FAIL 重派评论（第 1/2 + 第 2/2）: {}", trunc(&text, 400)),
                 );
             }
+            // 总监终局牌落评轮询（批1-2 契约同 T28①：换节点 FAIL 预算耗尽
+            // 终局先经技术总监裁决，停车牌异步后落）。
+            let mut text = text;
+            let dl_t34 = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                if text.contains("📋 停车现场已存档")
+                    || tokio::time::Instant::now() >= dl_t34
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                text = comments_text(&mut ws, d3_issue).await;
+            }
             // 停车评论义务：预算耗尽 + 档案注记（人工知道卡在哪、怎么继续）。
             if !text.contains("重派预算已耗尽（2 次）") || !text.contains("📋 停车现场已存档") {
                 return fail(
@@ -8691,13 +8763,21 @@ async fn main() {
                 );
             }
             // 退役漏斗回归锁：终局收口/升级阶梯不应再出现（停车等人语义）。
-            for stale in ["⛔ 终局收口", "⏫ 升级阶梯", "🎩 技术总监"] {
+            // 「🎩 技术总监」已按批1-2 反转为必须出现。
+            for stale in ["⛔ 终局收口", "⏫ 升级阶梯"] {
                 if text.contains(stale) {
                     return fail(
                         "T34",
                         format!("退役漏斗文案「{stale}」不应出现（停车等人语义）: {}", trunc(&text, 400)),
                     );
                 }
+            }
+            if !text.contains("🎩 技术总监") {
+                return fail(
+                    "T34",
+                    format!("预算耗尽终局应先经技术总监裁决（人工牌前必有总监痕迹）: {}",
+                        trunc(&text, 400)),
+                );
             }
             if d3_number.is_empty() {
                 return fail("T34", format!("issue.create 响应缺 number: {created}"));
@@ -9049,36 +9129,50 @@ async fn main() {
             {
                 return fail("T35", format!("②config.set(auto_review=false) failed: {e}"));
             }
-            // 计数稳定判定（在飞轮次至多再派 1 次；连续两采样相等即停稳）。
-            let mut stable = 0;
-            for _ in 0..10 {
-                tokio::time::sleep(Duration::from_secs(6)).await;
-                if dispatch_count(fuse2) == stable {
-                    break;
+            // 断言体独立成块收集结论（fail-safe 复位闸：auto_review=false 一旦
+            // 落盘，无论断言成败都必须复位——2026-12-11 R4626 实录：早退
+            // return fail() 跳过尾部复位把 false 泄漏给后续全部测试，评审
+            // 漏斗在 auto_review 检查点静默跳过（debug 级）→ 22 个测试
+            // in_review 雪崩）。
+            let verdict2: Result<String, String> = async {
+                // 计数稳定判定（在飞轮次至多再派 1 次；连续两采样相等即停稳）。
+                let mut stable = 0;
+                for _ in 0..10 {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    if dispatch_count(fuse2) == stable {
+                        break;
+                    }
+                    stable = dispatch_count(fuse2);
                 }
-                stable = dispatch_count(fuse2);
-            }
-            let final_n = dispatch_count(fuse2);
-            if final_n < 3 {
-                return fail("T35", format!("②停链后派发数应 ≥3，实际 {final_n}"));
-            }
-            let text = comments_text(&mut ws, fuse2).await;
-            if text.contains("🛑 自动重派预算超限") {
-                return fail(
-                    "T35",
-                    format!("②无限模式下超限应降级 WARN 继续（不落 🛑 预算超限停车评论）: {}", trunc(&text, 400)),
-                );
-            }
-            for stale in ["⛔ 终局收口", "⏫ 升级阶梯", "🎩 技术总监"] {
-                if text.contains(stale) {
-                    return fail(
-                        "T35",
-                        format!("②退役漏斗文案「{stale}」不应出现（停车等人语义）: {}", trunc(&text, 400)),
-                    );
+                let final_n = dispatch_count(fuse2);
+                if final_n < 3 {
+                    return Err(format!("②停链后派发数应 ≥3，实际 {final_n}"));
                 }
+                let text = comments_text(&mut ws, fuse2).await;
+                if text.contains("🛑 自动重派预算超限") {
+                    return Err(format!(
+                        "②无限模式下超限应降级 WARN 继续（不落 🛑 预算超限停车评论）: {}",
+                        trunc(&text, 400)
+                    ));
+                }
+                // 退役漏斗回归锁：⛔/⏫ 不得再现。「🎩 技术总监」已按批1-2
+                // 反转为合法（换节点未命中臂总监前置，本场景无 marker →
+                // RemedyDispatched 修订单续转，🎩 介入评论落线程）。
+                for stale in ["⛔ 终局收口", "⏫ 升级阶梯"] {
+                    if text.contains(stale) {
+                        return Err(format!(
+                            "②退役漏斗文案「{stale}」不应出现（停车等人语义）: {}",
+                            trunc(&text, 400)
+                        ));
+                    }
+                }
+                Ok(format!(
+                    "②无限模式超限 WARN 继续（issue {fuse2} 派发 {final_n} 次无 🛑，auto_review 停链）"
+                ))
             }
+            .await;
 
-            // 复位（套件末位测试，防御性恢复默认态）。
+            // 复位（fail-safe：verdict 成败都执行，防 auto_review=false 泄漏）。
             for (key, value) in [
                 ("unlimited_mode", json!(false)),
                 ("auto_review", json!(true)),
@@ -9093,13 +9187,15 @@ async fn main() {
                 )
                 .await;
             }
-            pass(
-                "T35",
-                format!(
-                    "预算保险丝 OK：①墙钟超限即 🛑 熔断停车等人（issue {fuse1} 派发数恒 1，🛑+超限项+停车档案，in_review）；\
-                     ②无限模式超限 WARN 继续（issue {fuse2} 派发 {final_n} 次无 🛑，auto_review 停链）"
+            match verdict2 {
+                Err(e) => fail("T35", e),
+                Ok(s) => pass(
+                    "T35",
+                    format!(
+                        "预算保险丝 OK：①墙钟超限即 🛑 熔断停车等人（issue {fuse1} 派发数恒 1，🛑+超限项+停车档案，in_review）；{s}"
+                    ),
                 ),
-            )
+            }
         })
         .await,
     );
@@ -9304,7 +9400,7 @@ async fn main() {
                 "issue.create",
                 json!({
                     "title": "T36FAIL 父单1",
-                    "description": "cluster-uat T36② 手工父单。",
+                    "description": "cluster-uat T36② 手工父单。<DIR_INFEASIBLE>",
                     "project_id": pid_fail,
                 }),
                 15,
@@ -9381,6 +9477,35 @@ async fn main() {
                     break;
                 }
             }
+            // 总监终局牌落评轮询（批1-3 契约：收口终局先经总监前置，
+            // 🎩 停车牌带档案注记异步后落；<DIR_INFEASIBLE> 钉判不可达成）。
+            let dl_t36 = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let got2 = ws_api_request(
+                    &mut ws,
+                    "board",
+                    "comment.list",
+                    json!({ "issue_id": parent_fail }),
+                    10,
+                )
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("comments").and_then(|c| c.as_array()).map(|arr| {
+                        arr.iter()
+                            .filter_map(|c| c.get("content").and_then(|v| v.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n---\n")
+                    })
+                })
+                .unwrap_or_default();
+                if got2.contains("📋 停车现场已存档")
+                    || tokio::time::Instant::now() >= dl_t36
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
             // 停车等人：父单保持 done（停车只落评论 + 档案 + 转人工审计，
             // 不动状态）；项目不收口（保持 active，人工处置后再设
             // completed）；逐父单落停车档案 stop_kind=project_unresolved。
@@ -9416,13 +9541,22 @@ async fn main() {
             })
             .unwrap_or_default();
             // 退役漏斗回归锁：终局收口/升级阶梯不应再出现（停车等人语义）。
-            for stale in ["⛔ 终局收口", "⏫ 升级阶梯", "🎩 技术总监"] {
+            // 「🎩 技术总监」已按批1-3 反转为必须出现（收口链终局同样先经
+            // 总监前置裁决，<DIR_INFEASIBLE> 钉判不可达成 → 停车牌）。
+            for stale in ["⛔ 终局收口", "⏫ 升级阶梯"] {
                 if text.contains(stale) {
                     return fail(
                         "T36",
                         format!("②退役漏斗文案「{stale}」不应出现（停车等人语义）: {}", trunc(&text, 400)),
                     );
                 }
+            }
+            if !text.contains("🎩 技术总监") {
+                return fail(
+                    "T36",
+                    format!("②收口终局应先经技术总监裁决（人工牌前必有总监痕迹）: {}",
+                        trunc(&text, 400)),
+                );
             }
             if !text.contains("📋 停车现场已存档") {
                 return fail(

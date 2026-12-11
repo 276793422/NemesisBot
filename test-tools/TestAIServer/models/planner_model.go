@@ -488,6 +488,9 @@ func plannerProfSinglePlan(parentTitle, prof, desc, ac string) []plannerSub {
 // plannerProfPlan 职能非法枚举计划（<PLAN_PROF_BAD> / <PLAN_PROF_BAD_STUBBORN>）：
 // 3 子任务链 0→1→2，子任务2 required_profession = prof 参数（合法值 =
 // 自愈轮输出；"dev;cpp" = 非法，slug 语法非法 → 解析期拒绝）。
+// DependsOn 必须真串行（0→1→2 边）：变体对赌机械闸放行契约 =
+// depends_on 串行化链不拦，留空会被判「并行对赌」整计划拒绝
+// （BUG-20261211-025）。
 // marker 非空时把该标记（完整激活标记，含 STUBBORN 形态）内嵌进子任务2
 // 描述——build_retry_prompt 只回携带上一次输出（不带原始任务文本），
 // 回灌轮分支探测的是 prev 里的内嵌标记，必须与激活标记同形。自愈轮
@@ -514,7 +517,7 @@ func plannerProfPlan(parentTitle string, prof string, marker string) []plannerSu
 			RequiredTags:       []string{},
 			RequiredProfession: prof,
 			AcceptanceCriteria: "回复包含：P2完成",
-			DependsOn:          []int{},
+			DependsOn:          []int{0},
 		},
 		{
 			Title:              parentTitle + " · 子任务3：普通单",
@@ -522,7 +525,7 @@ func plannerProfPlan(parentTitle string, prof string, marker string) []plannerSu
 			RequiredRole:       "worker",
 			RequiredTags:       []string{},
 			AcceptanceCriteria: "回复包含：P3完成",
-			DependsOn:          []int{},
+			DependsOn:          []int{1},
 		},
 	}
 }

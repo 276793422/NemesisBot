@@ -345,6 +345,20 @@ func TestPlannerProfMarkers(t *testing.T) {
 	if got, _ := badSubs[1]["required_profession"].(string); got != "dev;cpp" {
 		t.Fatalf("first round sub2 profession = %q, want dev;cpp", got)
 	}
+	// 0→1→2 真链（depends_on 边）：变体对赌机械闸放行契约 = depends_on
+	// 串行化链不拦；留空 = 「并行对赌」整计划拒绝（BUG-20261211-025）。
+	wantDeps := [][]int{{}, {0}, {1}}
+	for i, wd := range wantDeps {
+		rawDeps, _ := badSubs[i]["depends_on"].([]interface{})
+		if len(rawDeps) != len(wd) {
+			t.Fatalf("sub %d depends_on len = %d, want %d (0→1→2 chain must stay real)", i, len(rawDeps), len(wd))
+		}
+		for j, d := range wd {
+			if got, _ := rawDeps[j].(float64); int(got) != d {
+				t.Fatalf("sub %d depends_on[%d] = %v, want %d", i, j, rawDeps[j], d)
+			}
+		}
+	}
 	retryBad := retryPromptFixture("required_profession \"dev;cpp\" 不符合 slug 语法。", badRaw)
 	healSubs := plannerParseJSON(t, m.Process([]Message{{Role: "user", Content: retryBad}}), "healed round")
 	if got, _ := healSubs[1]["required_profession"].(string); got != "dev:cpp" {
