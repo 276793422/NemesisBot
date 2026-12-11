@@ -1,5 +1,6 @@
 import { ref } from 'vue'
 import { useWSAPI } from './useWSAPI'
+import { useToast } from './useToast'
 
 /**
  * 语音工具栏状态单例（2026-11-19 资源窗九键全迁）。
@@ -41,6 +42,9 @@ export const silenceTimeout = ref(3.0)
 
 export function useVoiceControls() {
   const { request } = useWSAPI()
+  // BUG-20261212-056：失败诚实面——此前起动/保存/实时切换失败全部空
+  // catch 静默（按钮点了没反应 / 持久化漂移无提示）。
+  const toast = useToast()
 
   /** 配置持久化（read-merge-write：chat_config_set 是整文件替换语义——
    *  只写 3 个键会把 realtime 块静默抹掉。读不到全文就中止：以空 base
@@ -48,7 +52,10 @@ export function useVoiceControls() {
   async function saveVoiceConfig() {
     try {
       const cur = await request('voice', 'chat_config_get').catch(() => null)
-      if (!cur) return
+      if (!cur) {
+        toast.error('语音配置读取失败，本次开关未持久化')
+        return
+      }
       const merged = {
         ...((cur as Record<string, unknown>) ?? {}),
         dictation_enabled: voiceDictation.value,
@@ -56,7 +63,9 @@ export function useVoiceControls() {
         playback_enabled: voicePlayback.value,
       }
       await request('voice', 'chat_config_set', merged)
-    } catch {}
+    } catch (e) {
+      toast.error('语音配置保存失败: ' + e)
+    }
   }
 
   /** 幂等初始化：配置恢复显示 + 引擎就绪位 + 静音超时（失败 = 按钮禁用）。 */
@@ -104,7 +113,9 @@ export function useVoiceControls() {
       try {
         await request('voice', 'stt_to_input_start')
         voiceDictation.value = true
-      } catch {}
+      } catch (e) {
+        toast.error('听写启动失败: ' + e)
+      }
     }
     void saveVoiceConfig()
   }
@@ -127,7 +138,9 @@ export function useVoiceControls() {
           session_id: sessionId,
         })
         voiceDialogue.value = true
-      } catch {}
+      } catch (e) {
+        toast.error('语音对话启动失败: ' + e)
+      }
     }
     void saveVoiceConfig()
   }
@@ -155,6 +168,7 @@ export function useVoiceControls() {
       const cur = await request('voice', 'chat_config_get').catch(() => null)
       if (!cur) {
         voiceRealtime.value = !voiceRealtime.value
+        toast.error('语音配置读取失败，实时语音开关未生效')
         return
       }
       const base = (cur as Record<string, unknown>) as Record<string, unknown>
@@ -165,8 +179,9 @@ export function useVoiceControls() {
           enabled: voiceRealtime.value,
         },
       })
-    } catch {
+    } catch (e) {
       voiceRealtime.value = !voiceRealtime.value
+      toast.error('实时语音切换失败，已回滚: ' + e)
     }
   }
 
