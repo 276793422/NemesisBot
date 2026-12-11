@@ -353,8 +353,12 @@ set TARGETS_OK=0
 set "NEEDED_TARGETS=aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android"
 set MISSING_COUNT=0
 
+REM BUG-20261212-053: bare `rustup | findstr` pipes kill the whole script
+REM (rc 255) when rustup is missing - dump once, findstr the file per target.
+set "SA_TARGETS=%TEMP%\nb-sa-rustup-targets-%RANDOM%.tmp"
+rustup target list --installed 2>nul > "%SA_TARGETS%"
 for %%t in (%NEEDED_TARGETS%) do (
-    rustup target list --installed 2>nul | findstr /c:"%%t" >nul 2>&1
+    findstr /c:"%%t" "%SA_TARGETS%" >nul 2>&1
     if not errorlevel 1 (
         echo   [OK]   %%t
     ) else (
@@ -363,6 +367,7 @@ for %%t in (%NEEDED_TARGETS%) do (
         set "MISSING_!MISSING_COUNT!=%%t"
     )
 )
+del /q "%SA_TARGETS%" 2>nul
 
 if !MISSING_COUNT! gtr 0 (
     echo.
@@ -375,6 +380,8 @@ if !MISSING_COUNT! gtr 0 (
                 echo   [OK]   !MISSING_%%i! installed
             ) else (
                 echo   [FAIL] !MISSING_%%i! install failed
+                REM BUG-20261212-051: count install failures into ISSUES (summary honesty)
+                set /a ISSUES+=1
             )
         )
     ) else (

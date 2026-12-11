@@ -145,7 +145,11 @@ if errorlevel 1 (
     for /f "tokens=*" %%i in ('cargo ndk --version 2^>nul') do echo   [OK]   cargo-ndk: %%i
 )
 
-rustup target list --installed 2>nul | findstr /c:"%RUST_TARGET%" >nul 2>&1
+REM BUG-20261212-053: bare `rustup | findstr` pipes kill the whole script
+REM (rc 255) when rustup is missing - dump once, findstr the file.
+set "BA_TARGETS=%TEMP%\nb-ba-rustup-targets-%RANDOM%.tmp"
+rustup target list --installed 2>nul > "%BA_TARGETS%"
+findstr /c:"%RUST_TARGET%" "%BA_TARGETS%" >nul 2>&1
 if errorlevel 1 (
     echo   [MISS] Rust target %RUST_TARGET% not installed
     echo.
@@ -154,6 +158,7 @@ if errorlevel 1 (
 ) else (
     echo   [OK]   Rust target: %RUST_TARGET%
 )
+del /q "%BA_TARGETS%" 2>nul
 
 if "%ANDROID_NDK_HOME%"=="" (
     echo   [WARN] ANDROID_NDK_HOME not set

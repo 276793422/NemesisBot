@@ -160,9 +160,11 @@ else
     echo ""
     info "Installing ${#MISSING_PACKAGES[@]} missing packages..."
 
-    $SUDO DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    # BUG-20261212-052：set -e 下安装失败会裸退，跳过下方逐包验证与手工提示
+    # （设计内降级路径）——按 BUG-20261207-014 同类先例加守卫，失败交给验证块上报。
+    $SUDO DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
 
-    $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y "${MISSING_PACKAGES[@]}"
+    $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y "${MISSING_PACKAGES[@]}" || true
 
     # Verify installation
     ALL_OK=true
@@ -207,11 +209,12 @@ if [ "$RUST_INSTALLED" = false ]; then
         info "DRY RUN: would install Rust via rustup"
     else
         info "Installing Rust toolchain via rustup..."
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+        # BUG-20261212-052：失败守卫——下方 rustc/cargo 验证块才是设计内上报路径
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable || true
 
         # Source the newly installed env
         # shellcheck disable=SC1090
-        [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+        [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env" || true
 
         if command -v rustc >/dev/null 2>&1; then
             ok "rustc installed: $(rustc --version)"
@@ -268,19 +271,20 @@ if [ "$NODE_INSTALLED" = false ]; then
         case "$DISTRO" in
             ubuntu|debian|linuxmint|pop)
                 # Install NodeSource setup script for Node 20.x LTS
-                $SUDO DEBIAN_FRONTEND=noninteractive apt-get update -qq
-                $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl
-                curl -fsSL https://deb.nodesource.com/setup_20.x | $SUDO -E bash -
-                $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs
+                # BUG-20261212-052：失败守卫——下方 node 验证块才是设计内上报路径
+                $SUDO DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
+                $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl || true
+                curl -fsSL https://deb.nodesource.com/setup_20.x | $SUDO -E bash - || true
+                $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs || true
                 ;;
             *)
                 # Fallback: try nvm-style install
                 info "Distro '$DISTRO' not directly supported for NodeSource"
                 info "Attempting nvm install..."
-                curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
+                curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash || true
                 # shellcheck disable=SC1090
-                [ -f "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh"
-                nvm install --lts
+                [ -f "$HOME/.nvm/nvm.sh" ] && . "$HOME/.nvm/nvm.sh" || true
+                nvm install --lts || true
                 ;;
         esac
 
