@@ -424,6 +424,12 @@ fn attach_with_handle(
             VirtualFreeEx(hp, base, 0, 0x8000); // MEM_RELEASE
             return Err(ZiweiAttachError::Write(err));
         }
+        // BUG-20261211-030：stub/参数页写完即收紧 RWX→RX（执行只需 E；参数
+        // 块对 stub 只读；与 lib.rs EP 劫持注入页同一纪律与同一 helper）。
+        // 尽力语义：失败仅 warn，不影响注入。
+        if !super::tighten_remote_page_rx(hp, base_addr, alloc_size) {
+            tracing::warn!("注入页 RWX→RX 收紧失败，页残留可写（特征面）");
+        }
 
         let thread = CreateRemoteThread(
             hp,
