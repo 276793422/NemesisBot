@@ -16,6 +16,7 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
@@ -166,6 +167,9 @@ impl Default for EmailConfig {
 struct EmailMessageInfo {
     sender_email: String,
     subject: String,
+    /// 插入序号（BUG-20261211-016）：超帽按序号升序淘汰最旧（DashMap 迭代序
+    /// 跨进程不稳定，裸 iter().take(n) 淘汰哪一半不确定）。
+    seq: u64,
 }
 
 /// Email channel using IMAP polling and SMTP sending.
@@ -174,13 +178,17 @@ pub struct EmailChannel {
     base: Arc<BaseChannel>,
     config: EmailConfig,
     running: Arc<parking_lot::RwLock<bool>>,
-    seen_uids: Arc<parking_lot::RwLock<HashMap<String, bool>>>,
+    /// 已收 Message-ID 去重表。value 存插入序号：超帽按序号升序淘汰最旧
+    /// （BUG-20261211-016，HashMap 迭代序随机）。
+    seen_uids: Arc<parking_lot::RwLock<HashMap<String, u64>>>,
+    seen_seq: Arc<AtomicU64>,
     /// Maps chat_id -> EmailMessageInfo for reply routing.
     ///
     /// 必须 `Arc<DashMap>`——裸 `DashMap::clone()` 是逐
     /// shard 深拷贝，start() 交给 IMAP 轮询任务的副本与 send() 读的原表
     /// 分叉，回复线索写入恒不可见（Re: 主题静默落默认值）。
     sender_map: Arc<dashmap::DashMap<String, EmailMessageInfo>>,
+    sender_seq: Arc<AtomicU64>,
     /// Message bus sender for publishing inbound emails。
     ///
     /// 与 external/qq/matrix 通道同构：收件必须发布到总线进 agent loop。
@@ -232,7 +240,9 @@ impl EmailChannel {
             config,
             running: Arc::new(parking_lot::RwLock::new(false)),
             seen_uids: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            seen_seq: Arc::new(AtomicU64::new(0)),
             sender_map: Arc::new(dashmap::DashMap::new()),
+            sender_seq: Arc::new(AtomicU64::new(0)),
             bus_sender,
             cancel_tx: parking_lot::Mutex::new(None),
         })
@@ -328,23 +338,19 @@ impl EmailChannel {
     /// seen_uids 去重图容量帽。键为机器键（每封收件的 Message-ID 一条目），
     /// 无淘汰则随收件量线性增长、永不回收 = 长驻进程内存慢漏。
     /// 家族纪律对齐（mastodon/nostr/signal 同款 10000→5000 修剪；bluesky 500
-    /// 全清）：超帽修剪 5000 条（HashMap 任意序）——去重语义只需覆盖近期
-    /// 重投递窗口，保护窗缩短为最近约 5000 封，可接受。
+    /// 全清）：超帽按插入序号升序淘汰最旧 5000 条（BUG-20261211-016——
+    /// HashMap 迭代序随机，裸 keys().take(n) 淘汰哪一半不确定；保护窗 =
+    /// 最近约 5000 封，去重语义只需覆盖近期重投递窗口）。
     const SEEN_UIDS_MAX_ENTRIES: usize = 10_000;
     const SEEN_UIDS_PRUNE_COUNT: usize = 5_000;
 
     /// 超帽修剪（两个插入点共用：mark_seen + start_poll_loop 内联插入）。
-    fn prune_seen_uids(map: &mut HashMap<String, bool>) {
-        if map.len() > Self::SEEN_UIDS_MAX_ENTRIES {
-            let keys: Vec<String> = map
-                .keys()
-                .take(Self::SEEN_UIDS_PRUNE_COUNT)
-                .cloned()
-                .collect();
-            for key in keys {
-                map.remove(&key);
-            }
-        }
+    fn prune_seen_uids(map: &mut HashMap<String, u64>) {
+        crate::dedup_cache::evict_oldest_by_seq(
+            map,
+            Self::SEEN_UIDS_MAX_ENTRIES,
+            Self::SEEN_UIDS_PRUNE_COUNT,
+        );
     }
 
     /// poll_interval 有效值：0（显式关/未配置）回落默认 30s——tokio
@@ -360,27 +366,38 @@ impl EmailChannel {
     /// 进程内存慢漏（与 seen_uids 同族，家族纪律同款 10000→5000 修剪；
     /// 线索语义只需覆盖近期通信窗口，修剪后旧联系人回信主题回落默认值，
     /// 回复投递不受影响——地址仍在 chat_id）。
+    /// BUG-20261211-016：按 value 里的插入序号升序淘汰最旧（DashMap 迭代序
+    /// 跨进程不稳定，裸 iter().take(n) 会把新近联系人的线索错杀）。
     const SENDER_MAP_MAX_ENTRIES: usize = 10_000;
     const SENDER_MAP_PRUNE_COUNT: usize = 5_000;
 
-    /// 超帽修剪（插入点共用）。
+    /// 超帽修剪（插入点共用）。BUG-20261211-016：触发闸与淘汰语义内聚于
+    /// 共享 helper（对 DashMap 先快照 seq，helper 返回被淘汰键清单后按清单
+    /// 同步删除）。DashMap 迭代序跨进程不稳定，裸 iter().take(n) 会把新近
+    /// 联系人的线索错杀。
     fn prune_sender_map(map: &dashmap::DashMap<String, EmailMessageInfo>) {
-        if map.len() > Self::SENDER_MAP_MAX_ENTRIES {
-            let keys: Vec<String> = map
-                .iter()
-                .take(Self::SENDER_MAP_PRUNE_COUNT)
-                .map(|e| e.key().clone())
-                .collect();
-            for key in keys {
-                map.remove(&key);
-            }
+        if map.len() <= Self::SENDER_MAP_MAX_ENTRIES {
+            return;
+        }
+        let mut snapshot: HashMap<String, u64> = map
+            .iter()
+            .map(|e| (e.key().clone(), e.value().seq))
+            .collect();
+        let evicted = crate::dedup_cache::evict_oldest_by_seq(
+            &mut snapshot,
+            Self::SENDER_MAP_MAX_ENTRIES,
+            Self::SENDER_MAP_PRUNE_COUNT,
+        );
+        for key in evicted {
+            map.remove(&key);
         }
     }
 
     /// Marks a message ID as seen.
     pub fn mark_seen(&self, message_id: &str) {
+        let seq = self.seen_seq.fetch_add(1, Ordering::Relaxed);
         let mut map = self.seen_uids.write();
-        map.insert(message_id.to_string(), true);
+        map.insert(message_id.to_string(), seq);
         Self::prune_seen_uids(&mut map);
     }
 
@@ -703,7 +720,9 @@ impl EmailChannel {
         let running = self.running.clone();
         let config = self.config.clone();
         let seen_uids = self.seen_uids.clone();
+        let seen_seq = self.seen_seq.clone();
         let sender_map = self.sender_map.clone();
+        let sender_seq = self.sender_seq.clone();
         // 收件发布面需要 allow-list 与 bus，一并共享进任务。
         let base = Arc::clone(&self.base);
         let bus_sender = self.bus_sender.clone();
@@ -799,8 +818,10 @@ impl EmailChannel {
                                                     // 入表（"" 键互吞），退化为每轮重试+warn
                                                     //（有界、可观测）。
                                                     if !message_id.is_empty() {
+                                                        let seq =
+                                                            seen_seq.fetch_add(1, Ordering::Relaxed);
                                                         let mut map = seen_uids.write();
-                                                        map.insert(message_id.clone(), true);
+                                                        map.insert(message_id.clone(), seq);
                                                         Self::prune_seen_uids(&mut map);
                                                     }
                                                     continue;
@@ -825,6 +846,8 @@ impl EmailChannel {
                                                     EmailMessageInfo {
                                                         sender_email: sender_email.clone(),
                                                         subject: reply_subject,
+                                                        seq: sender_seq
+                                                            .fetch_add(1, Ordering::Relaxed),
                                                     },
                                                 );
                                                 // BUG-20261113-127：插入点容量帽
@@ -859,8 +882,10 @@ impl EmailChannel {
                                                 continue;
                                             }
                                             if !message_id.is_empty() {
+                                                let seq =
+                                                    seen_seq.fetch_add(1, Ordering::Relaxed);
                                                 let mut map = seen_uids.write();
-                                                map.insert(message_id.clone(), true);
+                                                map.insert(message_id.clone(), seq);
                                                 Self::prune_seen_uids(&mut map);
                                             }
 

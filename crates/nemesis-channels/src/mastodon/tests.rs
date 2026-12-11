@@ -137,8 +137,13 @@ fn mastodon_mention_json(id: &str, username: &str, content: &str) -> serde_json:
     })
 }
 
-fn seen_map() -> std::sync::Arc<parking_lot::RwLock<HashMap<String, bool>>> {
+fn seen_map() -> std::sync::Arc<parking_lot::RwLock<HashMap<String, u64>>> {
     std::sync::Arc::new(parking_lot::RwLock::new(HashMap::new()))
+}
+
+/// 插入序号源（BUG-20261211-016）：去重表 value 存登记序号，超限按序号升序淘汰。
+fn seen_seq() -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+    std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0))
 }
 
 /// BUG-20261113-149：allow_from 白名单闸——白名单外 mention 不发布；
@@ -146,6 +151,7 @@ fn seen_map() -> std::sync::Arc<parking_lot::RwLock<HashMap<String, bool>>> {
 #[test]
 fn test_bug149_ingest_notification_allow_from_gate() {
     let seen = seen_map();
+    let seq = seen_seq();
     let bus = test_bus();
     let mut rx = bus.subscribe();
 
@@ -154,7 +160,7 @@ fn test_bug149_ingest_notification_allow_from_gate() {
 
     // 白名单外：不发布
     assert!(!MastodonChannel::ingest_notification(
-        &notif, &seen, &allowed, &bus
+        &notif, &seen, &seq, &allowed, &bus
     ));
     assert!(rx.try_recv().is_err());
     // 白名单外 mention 不应消耗去重表（闸在去重前）
@@ -165,6 +171,7 @@ fn test_bug149_ingest_notification_allow_from_gate() {
     assert!(MastodonChannel::ingest_notification(
         &notif_alice,
         &seen,
+        &seq,
         &allowed,
         &bus
     ));
@@ -179,6 +186,7 @@ fn test_bug149_ingest_notification_allow_from_gate() {
 #[test]
 fn test_bug149_ingest_notification_empty_allow_from_allows_all() {
     let seen = seen_map();
+    let seq = seen_seq();
     let bus = test_bus();
     let mut rx = bus.subscribe();
 
@@ -186,6 +194,7 @@ fn test_bug149_ingest_notification_empty_allow_from_allows_all() {
     assert!(MastodonChannel::ingest_notification(
         &notif,
         &seen,
+        &seq,
         &[],
         &bus
     ));
@@ -197,6 +206,7 @@ fn test_bug149_ingest_notification_empty_allow_from_allows_all() {
 #[test]
 fn test_bug150_mark_mentions_seen_baseline_then_dedup() {
     let seen = seen_map();
+    let seq = seen_seq();
     let bus = test_bus();
     let mut rx = bus.subscribe();
 
@@ -211,7 +221,7 @@ fn test_bug150_mark_mentions_seen_baseline_then_dedup() {
     ];
 
     // 首轮基线：全标已见（follow 类型不标），零发布
-    MastodonChannel::mark_mentions_seen(&notifications, &seen);
+    MastodonChannel::mark_mentions_seen(&notifications, &seen, &seq);
     assert!(rx.try_recv().is_err(), "baseline must not publish");
     assert!(seen.read().contains_key("old-1"));
     assert!(seen.read().contains_key("old-2"));
@@ -221,6 +231,7 @@ fn test_bug150_mark_mentions_seen_baseline_then_dedup() {
     assert!(!MastodonChannel::ingest_notification(
         &notifications[0],
         &seen,
+        &seq,
         &[],
         &bus
     ));
@@ -277,5 +288,65 @@ async fn b019_start_stop_maintain_base_running_flag_and_guard_duplicate_start() 
     assert!(
         !ch.base.is_running(),
         "stop 后 trait is_running 必须为 false"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261211-016 回归锁：去重缓存超限淘汰按插入序（最旧出局、最新保留）。
+// 修复前 HashMap 迭代序随进程随机种子漂移，裸 keys().take(5000) 淘汰的是
+// 随机的一半——新近通知的去重记录可能被错杀（重复回复）、最旧反而保留。
+
+#[test]
+fn b016_overflow_evicts_oldest_via_mark_seen() {
+    let config = MastodonConfig {
+        server: "http://127.0.0.1:1".to_string(),
+        access_token: "t".to_string(),
+        allow_from: Vec::new(),
+    };
+    let ch = MastodonChannel::new(config, test_bus()).unwrap();
+    for i in 0..10001 {
+        ch.mark_seen(&format!("n{i}"));
+    }
+    // 前 5000 条（最旧）淘汰、其余保留
+    assert!(!ch.is_seen("n0"), "最旧必须淘汰");
+    assert!(!ch.is_seen("n4999"), "淘汰边界：第 5000 条出局");
+    assert!(ch.is_seen("n5000"), "保留边界：第 5001 条起保留");
+    assert!(ch.is_seen("n10000"), "最新必须保留");
+}
+
+#[test]
+fn b016_overflow_evicts_oldest_via_ingest_notification() {
+    let seen = seen_map();
+    let seq = seen_seq();
+    let bus = test_bus();
+    // 空正文 mention：去重登记后走「内容为空」诚实丢弃，不进总线（聚焦去重面）
+    for i in 0..10001 {
+        let notif = mastodon_mention_json(&format!("n{i}"), "alice", "");
+        assert!(
+            !MastodonChannel::ingest_notification(&notif, &seen, &seq, &[], &bus),
+            "空正文不发布"
+        );
+    }
+    assert!(!seen.read().contains_key("n0"), "最旧必须淘汰");
+    assert!(seen.read().contains_key("n5000"), "保留边界");
+    assert!(seen.read().contains_key("n10000"), "最新必须保留");
+    assert_eq!(seen.read().len(), 5001);
+}
+
+#[test]
+fn b016_mark_mentions_seen_registers_seq_order() {
+    // 基线登记同样带序号（与 ingest 同表，超限时同淘汰语义）
+    let seen = seen_map();
+    let seq = seen_seq();
+    let notifications = vec![
+        mastodon_mention_json("old-1", "alice", "<p>a</p>"),
+        mastodon_mention_json("old-2", "bob", "<p>b</p>"),
+    ];
+    MastodonChannel::mark_mentions_seen(&notifications, &seen, &seq);
+    let map = seen.read();
+    assert_eq!(map.len(), 2);
+    assert!(
+        map["old-1"] < map["old-2"],
+        "登记序号必须反映窗口顺序（old-1 先于 old-2）"
     );
 }

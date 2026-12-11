@@ -9,6 +9,7 @@ use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tracing::{debug, info, warn};
@@ -222,7 +223,10 @@ pub struct QQChannel {
     running: Arc<parking_lot::RwLock<bool>>,
     /// 已处理消息 ID 去重表（Arc 槽位：spawn 闭包与实例方法共享同一张表）。
     /// QQ 网关 at-least-once：RESUMED 重放未 ack 事件会重复投递同一 msg_id。
-    processed_ids: Arc<parking_lot::RwLock<HashMap<String, bool>>>,
+    /// value 存插入序号：超限按序号升序淘汰最旧（BUG-20261211-016，
+    /// HashMap 迭代序随机）。
+    processed_ids: Arc<parking_lot::RwLock<HashMap<String, u64>>>,
+    processed_seq: Arc<AtomicU64>,
     access_token: Arc<parking_lot::RwLock<String>>,
     /// Bus sender for publishing inbound messages to the agent engine.
     bus_sender: broadcast::Sender<InboundMessage>,
@@ -255,6 +259,7 @@ impl QQChannel {
             http: crate::base::outbound_http_client()?,
             running: Arc::new(parking_lot::RwLock::new(false)),
             processed_ids: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            processed_seq: Arc::new(AtomicU64::new(0)),
             access_token: Arc::new(parking_lot::RwLock::new(String::new())),
             bus_sender,
             cancel_tx: parking_lot::Mutex::new(None),
@@ -263,25 +268,27 @@ impl QQChannel {
 
     /// Checks if a message ID is a duplicate.
     pub fn is_duplicate(&self, message_id: &str) -> bool {
-        Self::dedup_check(&self.processed_ids, message_id)
+        Self::dedup_check(&self.processed_ids, &self.processed_seq, message_id)
     }
 
     /// 去重查表核心（静态形态：spawn 闭包持有的 Arc 槽位与实例方法同源）。
     /// 重复返回 `true`（is_duplicate 语义），首见登记后返回 `false`。
-    fn dedup_check(map: &parking_lot::RwLock<HashMap<String, bool>>, message_id: &str) -> bool {
+    /// 超限按插入序号升序淘汰最旧一半（BUG-20261211-016：HashMap 迭代序
+    /// 随机，裸 keys().take(n) 淘汰哪一半不确定）。查重与登记同一写锁。
+    fn dedup_check(
+        map: &parking_lot::RwLock<HashMap<String, u64>>,
+        seq: &AtomicU64,
+        message_id: &str,
+    ) -> bool {
+        let seq = seq.fetch_add(1, Ordering::Relaxed);
         let mut m = map.write();
         if m.contains_key(message_id) {
             return true;
         }
-        m.insert(message_id.to_string(), true);
+        m.insert(message_id.to_string(), seq);
 
-        // Simple cleanup: limit map size
-        if m.len() > 10000 {
-            let keys: Vec<String> = m.keys().take(5000).cloned().collect();
-            for key in keys {
-                m.remove(&key);
-            }
-        }
+        // BUG-20261211-016：HashMap 迭代序随机，超限按插入序号淘汰最旧一半。
+        crate::dedup_cache::evict_oldest_by_seq(&mut m, 10000, 5000);
 
         false
     }
@@ -289,8 +296,12 @@ impl QQChannel {
     /// 分派前去重判定（BUG-20261125-032 接线点）：msg_id 非空查表——首见
     /// 放行并登记、重复丢弃；msg_id 为空恒放行——无键可查，若把空 ID 也
     /// 登记，所有无 ID 消息会被折叠成一条（每批只活一条）。
-    fn should_dispatch(map: &parking_lot::RwLock<HashMap<String, bool>>, msg_id: &str) -> bool {
-        msg_id.is_empty() || !Self::dedup_check(map, msg_id)
+    fn should_dispatch(
+        map: &parking_lot::RwLock<HashMap<String, u64>>,
+        seq: &AtomicU64,
+        msg_id: &str,
+    ) -> bool {
+        msg_id.is_empty() || !Self::dedup_check(map, seq, msg_id)
     }
 
     /// 循环尾退避等待：睡满 `backoff` 返回 true；等待期间取消被触发
@@ -480,6 +491,7 @@ impl QQChannel {
         let bus_sender = self.bus_sender.clone();
         let allow_from = self.config.allow_from.clone();
         let processed_ids = self.processed_ids.clone();
+        let processed_seq = self.processed_seq.clone();
 
         tokio::spawn(async move {
             let mut cancel_rx = cancel_rx;
@@ -813,6 +825,7 @@ impl QQChannel {
                                                                         .unwrap_or("");
                                                                     if Self::should_dispatch(
                                                                         &processed_ids,
+                                                                        &processed_seq,
                                                                         msg_id,
                                                                     ) {
                                                                         Self::handle_c2c_message(
@@ -833,6 +846,7 @@ impl QQChannel {
                                                                         .unwrap_or("");
                                                                     if Self::should_dispatch(
                                                                         &processed_ids,
+                                                                        &processed_seq,
                                                                         msg_id,
                                                                     ) {
                                                                         Self::handle_group_message(

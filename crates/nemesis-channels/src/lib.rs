@@ -13,6 +13,12 @@ mod debug_redact;
 #[cfg(test)]
 mod debug_redact_tests;
 
+/// 通道去重缓存超限淘汰（BUG-20261211-016）：「按插入序淘汰最旧、保留
+/// 最新」的单一真相源——std HashMap 迭代序随进程随机种子漂移，裸
+/// `keys().take(n)` 淘汰的是随机的一半。恒编译（消费方按各自 feature
+/// 门控，本模块零依赖开销）。
+mod dedup_cache;
+
 /// 手写 webhook 服务器的最小 HTTP 请求有界重组读（BUG-20261126-106）：
 /// wechat/line 手写 `handle_connection` 共用的单一真相源，单次 read 不耐
 /// TCP 分段的根修。恒编译（消费方按各自 feature 门控，本模块零依赖开销）。
