@@ -11,6 +11,8 @@
 //! - str_ref：可读数据节文本扫描（UTF-8 字节序列）；
 //! - import_call_seq：导入表存在性判定（v1 不校验调用序列顺序，诚实注记）；
 //! - bb_hash：v1 显式不支持——从投票中剔除并注记（不冒充 miss）。
+//!   未知锚种类同治（BUG-20261212-049：结构化 `excluded` 标记，消费方
+//!   不再做注记前缀字符串匹配）。
 //!
 //! 判定（[`RecoverVerdict::verdict`]）只由**受支持的锚**投票：全命中 =
 //! recoverable（可进用户确认）；有 miss = partially_recoverable；全 miss =
@@ -37,6 +39,14 @@ pub struct AnchorRescan {
     pub hit_count: usize,
     /// 语义/方法注记（确定性证据 + v1 边界诚实声明）。
     pub note: String,
+    /// 从投票剔除（BUG-20261212-049：bb_hash 与未知锚种类的结构化标记——
+    /// 消费方单一真相源。旧形态消费方按 `note` 前缀字符串匹配 `bb_hash`
+    /// 剔除，未知锚种类注记写「从投票剔除」实现却按 miss 计票（注记与
+    /// 行为自相矛盾，模块头「不冒充 miss」原则被防御分支自己违反；
+    /// profile 前向新增 AnchorType 变体时三处消费点会静默拖偏 verdict）。
+    /// 序列化形态不变（skip）。
+    #[serde(skip)]
+    pub excluded: bool,
 }
 
 /// 找回判定汇总。
@@ -115,9 +125,9 @@ pub fn rescan(file: &[u8], anchors: &[AnchorLite]) -> Result<RecoverVerdict, Str
     })
 }
 
-/// bb_hash（v1 不支持）：不进投票，注记诚实声明。
+/// 从投票剔除判定（结构化标记单一真相源；bb_hash 与未知锚种类同治）。
 fn unsupported(r: &AnchorRescan) -> bool {
-    r.note.starts_with("bb_hash")
+    r.excluded
 }
 
 /// 单锚扫描分派。
@@ -135,6 +145,7 @@ fn scan_anchor(
         found_rva: None,
         hit_count: 0,
         note: String::new(),
+        excluded: false,
     };
     match a.kind.as_str() {
         "byte_pattern" => {
@@ -257,10 +268,15 @@ fn scan_anchor(
             };
         }
         "bb_hash" => {
+            r.excluded = true;
             r.note =
                 "bb_hash 重扫 v1 未实现（归一化基本块哈希依赖反汇编级重建）——本锚从投票剔除".into();
         }
         other => {
+            // BUG-20261212-049：未知锚种类与 bb_hash 同治——结构化剔除（旧
+            // 形态注记写「从投票剔除」但 unsupported 只认 bb_hash 前缀，
+            // 未知 kind 实际按 miss 计票，注记与行为自相矛盾）。
+            r.excluded = true;
             r.note = format!("未知锚种类 {other:?}（从投票剔除）");
         }
     }

@@ -238,7 +238,9 @@ pub fn verify_profile(
     let scans: Vec<AnchorScanResult> = verdict_raw
         .per_anchor
         .iter()
-        .filter(|r| !r.note.starts_with("bb_hash"))
+        // BUG-20261212-049：剔除判定走结构化 excluded 标记（bb_hash 与
+        // 未知锚种类同治；旧形态按 note 前缀字符串匹配只认 bb_hash）。
+        .filter(|r| !r.excluded)
         .map(|r| AnchorScanResult {
             function: r.function.clone(),
             kind: nemesis_ziwei_profile::anchors::AnchorType::BytePattern, // 投票只按 matched 计数，kind 载体无语义
@@ -555,7 +557,8 @@ fn fn_evaluable_anchors_all_hit(
     let mut evaluable = 0usize;
     for r in per_anchor
         .iter()
-        .filter(|r| r.function == semantic && !r.note.starts_with("bb_hash"))
+        // BUG-20261212-049：结构化 excluded 标记（同上，替换注记前缀匹配）。
+        .filter(|r| r.function == semantic && !r.excluded)
     {
         evaluable += 1;
         if !r.hit {

@@ -130,6 +130,34 @@ fn bb_hash_excluded_from_vote() {
     assert!(v.per_anchor[0].note.contains("v1 未实现"));
 }
 
+/// BUG-20261212-049 回归锁：未知锚种类与 bb_hash 同治——结构化剔除出
+/// 投票，不冒充 miss。旧形态注记写「从投票剔除」但 unsupported 只认
+/// bb_hash 前缀，未知 kind 实际按 miss 计票（profile 前向新增 AnchorType
+/// 变体时 verdict 被防御分支静默拖偏且报告谎称已剔除）。突变验证：
+/// 摘掉未知分支的 `r.excluded = true` 本测必红（anchors_supported 2≠1）。
+#[test]
+fn unknown_kind_excluded_from_vote() {
+    let file = test_pe_file();
+    let anchors = vec![
+        anchor("byte_pattern", "sled_fn", |a| {
+            a.pattern = Some("90 90 90 90 90 90 90 90 C3".into());
+        }),
+        anchor("api_offset_v2", "future_fn", |a| a.value = Some(7)),
+    ];
+    let v = rescan(&file, &anchors).unwrap();
+    assert_eq!(v.anchors_total, 2);
+    assert_eq!(
+        v.anchors_supported, 1,
+        "未知锚种类不得计入支持集（注记承诺剔除，实现必须同口径）"
+    );
+    assert_eq!(v.anchors_hit, 1);
+    assert_eq!(v.verdict, "recoverable", "唯一受支持锚命中 = recoverable");
+    let unk = &v.per_anchor[1];
+    assert!(unk.excluded, "结构化剔除标记必须置位");
+    assert!(unk.note.contains("从投票剔除"));
+    assert!(!unk.hit, "剔除锚不得冒充 miss 参与投票");
+}
+
 #[test]
 fn mixed_verdicts() {
     let file = test_pe_file();
