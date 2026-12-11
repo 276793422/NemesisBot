@@ -245,7 +245,14 @@ pub struct VersionInfo {
 }
 
 pub static VERSION_INFO: VersionInfo = VersionInfo {
-    version: env!("CARGO_PKG_VERSION"),
+    // 发布版本真相源：构建脚本 NEMESISBOT_VERSION 注入（git describe tag），
+    // 缺席/空 = 回落 cargo 包版本（本地 dev 构建常态）。
+    // BUG-20261212-043：此前无条件读 CARGO_PKG_VERSION，脚本注入通道死信
+    // （build-android.bat 设了 env 但 build.rs 从不转发，版本恒显包版本）。
+    version: match option_env!("NEMESISBOT_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => env!("CARGO_PKG_VERSION"),
+    },
     git_commit: env!("NEMESISBOT_GIT_COMMIT"),
     build_time: env!("NEMESISBOT_BUILD_TIME"),
     rust_version: env!("NEMESISBOT_RUSTC_VERSION"),

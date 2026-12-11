@@ -99,6 +99,11 @@ if git rev-parse --short HEAD >/dev/null 2>&1; then
     GIT_COMMIT="$(git rev-parse --short HEAD)"
 fi
 
+# BUG-20261212-043: forward the tag version into the binary (nemesisbot
+# build.rs forwards NEMESISBOT_VERSION to rustc-env; absent = package
+# version fallback). Banner-only before - binary never saw the tag.
+export NEMESISBOT_VERSION="$VERSION"
+
 # 编译期价目表内嵌：下载在下方 Step 2.5 预下载块完成（clean 之后、
 # cargo 之前，会话内唯一网络点）；失败自动快照兜底，见 nemesis-data/build.rs
 

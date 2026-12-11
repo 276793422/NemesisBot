@@ -89,6 +89,11 @@ for /f "tokens=*" %%i in ('git describe --tags --abbrev=0 2^>nul') do set VERSIO
 set GIT_COMMIT=unknown
 for /f "tokens=*" %%i in ('git rev-parse --short HEAD 2^>nul') do set GIT_COMMIT=%%i
 
+REM BUG-20261212-043: forward the tag version into the binary (nemesisbot
+REM build.rs forwards NEMESISBOT_VERSION to rustc-env; absent = package
+REM version fallback). Banner-only before - binary never saw the tag.
+set "NEMESISBOT_VERSION=%VERSION%"
+
 REM Compile-time pricing table embed: value set in the pre-download block
 REM below (after clean, before any cargo build) - see nemesis-data\build.rs
 REM (download latest LiteLLM table for embedding; falls back to repo snapshot
