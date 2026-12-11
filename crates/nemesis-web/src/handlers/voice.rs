@@ -138,6 +138,11 @@ fn aec_filter_length_from_cfg(voice_cfg: &serde_json::Value) -> i32 {
 /// 会变成另一个合法 speaker（4294967303 → 7 = 静默换声），域外回落
 /// default（与 aec_filter_length 的 filter 守卫同形态；语义有效性由
 /// TTS 引擎裁决）。
+///
+/// 随调用方门控（BUG-20261211-022）：voice handler 面整段
+/// `cfg(target_os = "windows")`——helper 不门控则 Linux clippy 面下
+/// 零调用 = dead_code 真红（本文件同款纪律：全部门控件同门）。
+#[cfg(target_os = "windows")]
 pub(crate) fn speaker_id_or(v: Option<u64>, default: u32) -> u32 {
     v.filter(|v| *v <= u32::MAX as u64)
         .unwrap_or(default as u64) as u32
