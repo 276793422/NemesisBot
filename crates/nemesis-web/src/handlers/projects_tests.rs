@@ -19,7 +19,8 @@ use crate::api_handlers::AppState;
 use crate::events::EventHub;
 use crate::handlers::projects::{
     BRIDGE_TEST_LOCK, ProjectInfo, ProjectsBridge, ProjectsHandler, install_projects_bridge,
-    project_root_for_session, resolve_session_loop, set_projects_bridge_for_test,
+    owned_session_cc_bridge, project_root_for_session, resolve_session_cc_bridge,
+    resolve_session_loop, set_projects_bridge_for_test,
 };
 use crate::session::SessionManager;
 use crate::ws_router::{ModuleHandler, RequestContext};
@@ -1011,4 +1012,122 @@ async fn projects_remove_delete_sessions_cascades_and_default_keeps_files() {
         out["note"]
     );
     drop(g);
+}
+
+// BUG-20261212-042：SessionEnd 桥归属解析（resolve_session_cc_bridge /
+// owned_session_cc_bridge）——项目会话的钩子必须由项目 loop 自己的桥
+// （project_dir=项目目录，hook cwd 契约）触发，主桥会把它们跑在主工作区。
+
+/// 给 loop 挂一个独立 CcHookBridge（temp config dir 无 hooks.json =
+/// armed 空快照；project_dir 唯一化便于断言归属）。
+fn bridge_for(project_dir: &str) -> Arc<nemesis_agent::cc_hooks::CcHookBridge> {
+    let cfg = std::env::temp_dir().join(format!(
+        "nb-042-{}",
+        project_dir.replace(['/', ':', ' '], "_")
+    ));
+    nemesis_agent::cc_hooks::CcHookBridge::load_from_dir(
+        &cfg,
+        std::path::PathBuf::from(project_dir),
+    )
+}
+
+#[tokio::test]
+async fn resolve_cc_bridge_bound_session_uses_project_loop_bridge() {
+    let (g, mock) = BridgeGuard::with_mock();
+    mock.inner
+        .lock()
+        .bound
+        .insert(SENTINEL_KEY.to_string(), SENTINEL_PID.to_string());
+    let project_bridge = bridge_for("C:/mock/proj/dir");
+    mock.project_loop()
+        .set_cc_hooks_bridge(project_bridge.clone());
+    let main_loop = noop_agent_loop();
+    let main_bridge = bridge_for("C:/main/ws");
+    main_loop.set_cc_hooks_bridge(main_bridge.clone());
+    let ctx = make_ctx(Some(main_loop));
+
+    let resolved =
+        resolve_session_cc_bridge(&ctx, SENTINEL_KEY).expect("bound session must resolve");
+    assert!(
+        Arc::ptr_eq(&resolved, &project_bridge),
+        "bound session must fire the PROJECT loop's bridge (cwd contract)"
+    );
+    drop(g);
+}
+
+#[tokio::test]
+async fn resolve_cc_bridge_unbound_falls_back_to_main_bridge() {
+    let (g, _mock) = BridgeGuard::with_mock(); // bridge 在，哨兵键无归属
+    let main_loop = noop_agent_loop();
+    let main_bridge = bridge_for("C:/main/ws");
+    main_loop.set_cc_hooks_bridge(main_bridge.clone());
+    let ctx = make_ctx(Some(main_loop));
+
+    let resolved = resolve_session_cc_bridge(&ctx, "agent:main:session:unbound_042")
+        .expect("unbound session must fall back to main bridge");
+    assert!(
+        Arc::ptr_eq(&resolved, &main_bridge),
+        "unbound → main bridge"
+    );
+    drop(g);
+}
+
+#[tokio::test]
+async fn resolve_cc_bridge_unavailable_project_falls_back_to_main_bridge() {
+    let (g, mock) = BridgeGuard::with_mock();
+    mock.inner
+        .lock()
+        .bound
+        .insert(SENTINEL_KEY.to_string(), SENTINEL_PID.to_string());
+    mock.inner
+        .lock()
+        .missing_loops
+        .insert(SENTINEL_PID.to_string());
+    let main_loop = noop_agent_loop();
+    let main_bridge = bridge_for("C:/main/ws");
+    main_loop.set_cc_hooks_bridge(main_bridge.clone());
+    let ctx = make_ctx(Some(main_loop));
+
+    // 归属命中但 loop 不可用（已移除/目录消失）→ 回退主桥（hooks.json
+    // 共享，scope 清除仍正确；delete 路径不因解析失败被阻断）。
+    let resolved = resolve_session_cc_bridge(&ctx, SENTINEL_KEY)
+        .expect("unavailable project must degrade to main bridge, not error");
+    assert!(
+        Arc::ptr_eq(&resolved, &main_bridge),
+        "degraded → main bridge"
+    );
+    drop(g);
+}
+
+#[tokio::test]
+async fn owned_cc_bridge_hit_and_miss() {
+    let (g, mock) = BridgeGuard::with_mock();
+    mock.inner
+        .lock()
+        .bound
+        .insert(SENTINEL_KEY.to_string(), SENTINEL_PID.to_string());
+    let project_bridge = bridge_for("C:/mock/proj/dir");
+    mock.project_loop()
+        .set_cc_hooks_bridge(project_bridge.clone());
+
+    let hit = owned_session_cc_bridge(SENTINEL_KEY).expect("bound key resolves via owner");
+    assert!(
+        Arc::ptr_eq(&hit, &project_bridge),
+        "owner hit → project bridge"
+    );
+
+    assert!(
+        owned_session_cc_bridge("agent:main:session:unbound_042b").is_none(),
+        "unbound key → None (caller falls back to main bridge)"
+    );
+    drop(g);
+}
+
+#[tokio::test]
+async fn owned_cc_bridge_without_bridge_is_none() {
+    let _g = BridgeGuard::empty();
+    assert!(
+        owned_session_cc_bridge("agent:main:session:any_042c").is_none(),
+        "no bridge installed → None"
+    );
 }

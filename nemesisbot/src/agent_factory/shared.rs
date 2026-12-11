@@ -1857,7 +1857,12 @@ pub(super) fn spawn_daily_cleanup(
                     let keys = removed.clone();
                     tokio::spawn(async move {
                         for key in &keys {
-                            bridge.on_session_end(key, "expired").await;
+                            // BUG-20261212-042：SessionEnd 桥按归属取（项目/
+                            // agents loop 各有自己的 CcHookBridge）；未装配/
+                            // 未命中回落主桥。
+                            let b = nemesis_web::handlers::projects::owned_session_cc_bridge(key)
+                                .unwrap_or_else(|| std::sync::Arc::clone(&bridge));
+                            b.on_session_end(key, "expired").await;
                         }
                     });
                 }

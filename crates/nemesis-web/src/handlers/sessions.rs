@@ -1434,11 +1434,10 @@ pub(crate) async fn delete_session_body(
     }
     // 方言 SessionEnd（观察型，2026-08-29 T3）：显式删除也触发
     // （桥经 AgentLoop 的 cc_hooks_bridge 访问；未装配 = 跳过）。
-    // 先把桥 Arc 克隆出 guard 作用域，再 await（guard 不跨 await）。
-    let session_end_bridge = {
-        let guard = ctx.state.agent_loop.read();
-        guard.as_ref().and_then(|al| al.cc_hooks_bridge())
-    };
+    // BUG-20261212-042：桥按会话归属取（项目/agents loop 各有自己的
+    // CcHookBridge，project_dir=归属根；主桥会把项目会话钩子跑在主工作区）
+    // ——解析失败回退主桥，详见 resolve_session_cc_bridge。
+    let session_end_bridge = crate::handlers::projects::resolve_session_cc_bridge(ctx, session_key);
     if let Some(bridge) = session_end_bridge {
         bridge.on_session_end(session_key, "deleted").await;
     }
