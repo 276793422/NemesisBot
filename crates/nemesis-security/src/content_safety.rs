@@ -108,7 +108,14 @@ impl HttpContentSafety {
 #[async_trait::async_trait]
 impl ContentSafetyFetcher for HttpContentSafety {
     async fn fetch(&self, text: &str) -> Result<SafetyVerdict, String> {
-        let client = reqwest::Client::new();
+        // BUG-20261211-006：挂跨源终停——307/308 跨源重定向会把 POST body
+        // （聊天内容）原样重发到第三主机；providers 六 lane 同信任级均已挂
+        // no_cross_host_redirect_policy，本面此前脱防（裸 Client::new()）。
+        // 构建失败 fail-closed 诚实报错，绝不回退跟随重定向的裸 client。
+        let client = reqwest::Client::builder()
+            .redirect(nemesis_utils::http_redirect::no_cross_host_redirect_policy())
+            .build()
+            .map_err(|e| format!("content safety client build failed: {e}"))?;
         let resp = client
             .post(&self.endpoint)
             .timeout(self.timeout)

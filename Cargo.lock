@@ -4233,6 +4233,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "dirs",
  "filetime",
  "mockall",
  "nemesis-config",
@@ -4622,6 +4623,7 @@ dependencies = [
 name = "nemesis-services"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "futures",
  "nemesis-config",
  "nemesis-types",

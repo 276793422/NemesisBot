@@ -161,6 +161,7 @@ fn test_error_codes() {
     assert_eq!(PLUGIN_ERR_WEBVIEW2, 2);
     assert_eq!(PLUGIN_ERR_WINDOW, 3);
     assert_eq!(PLUGIN_ERR_UNKNOWN_TYPE, 5);
+    assert_eq!(PLUGIN_ERR_PANIC, 6);
 }
 
 #[test]

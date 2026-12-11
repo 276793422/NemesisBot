@@ -809,4 +809,20 @@ mod voice_extra_tests {
             "闸放行后应继续原路径报错: {res}"
         );
     }
+
+    /// BUG-20261211-020 回归锁：speaker u64→u32 域守卫。修复前裸 `as u32`
+    /// 把 4294967303 静默截断成 7（合法 speaker = 静默换声）；域外必须回落
+    /// default，域内值原样通过。
+    #[test]
+    fn bug_20261211_020_speaker_domain_guard() {
+        use crate::handlers::voice::speaker_id_or;
+        // 超域回落 default（u32::MAX + 7 若截断恰好落回合法值 7）
+        assert_eq!(speaker_id_or(Some(4_294_967_303), 45), 45);
+        assert_eq!(speaker_id_or(Some(u64::MAX), 45), 45);
+        // 域内值原样通过（engine 语义有效性仍由 TTS 引擎裁决）
+        assert_eq!(speaker_id_or(Some(7), 45), 7);
+        assert_eq!(speaker_id_or(Some(0), 45), 0);
+        // 键缺席回落 default
+        assert_eq!(speaker_id_or(None, 45), 45);
+    }
 }

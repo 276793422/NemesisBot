@@ -32,6 +32,7 @@ use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use nemesis_plugin::ffi_barrier::barrier;
 use nemesis_plugin::roaming::{
     self, HOST_ROAMING_ABI_VERSION, HostRoamingVTable, ROAMING_ABI_VERSION_SYMBOL,
     ROAMING_CLOSE_CONN_SYMBOL, ROAMING_DIAL_SYMBOL, ROAMING_ENDPOINT_START_SYMBOL,
@@ -68,29 +69,37 @@ static HANDLE: OnceLock<RoamingPluginHandle> = OnceLock::new();
 // ---------------------------------------------------------------------------
 // vtable 函数实现（extern "C"，读模块级静态）
 // ---------------------------------------------------------------------------
+// BUG-20261211-005：每个回调包 panic 屏障——桥漏斗/日志侧在插件线程上
+// panic，unwind 会穿 extern "C" 边界把 gateway 整个 abort。
 
 extern "C" fn host_log(level: i32, tag: *const c_char, msg: *const c_char) {
     // tracing target 必须字面量——tag 并入消息体（转发不落盘，
     // 插件不落自己的日志文件）。
-    let tag = unsafe { CStr::from_ptr(tag) }.to_string_lossy();
-    let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
-    match level {
-        ROAMING_LOG_TRACE => tracing::trace!(target: "plugin_roaming", "[{tag}] {msg}"),
-        ROAMING_LOG_DEBUG => tracing::debug!(target: "plugin_roaming", "[{tag}] {msg}"),
-        ROAMING_LOG_INFO => tracing::info!(target: "plugin_roaming", "[{tag}] {msg}"),
-        ROAMING_LOG_WARN => tracing::warn!(target: "plugin_roaming", "[{tag}] {msg}"),
-        _ => tracing::error!(target: "plugin_roaming", "[{tag}] {msg}"),
-    }
+    barrier("plugin_roaming host_log", || {
+        let tag = unsafe { CStr::from_ptr(tag) }.to_string_lossy();
+        let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
+        match level {
+            ROAMING_LOG_TRACE => tracing::trace!(target: "plugin_roaming", "[{tag}] {msg}"),
+            ROAMING_LOG_DEBUG => tracing::debug!(target: "plugin_roaming", "[{tag}] {msg}"),
+            ROAMING_LOG_INFO => tracing::info!(target: "plugin_roaming", "[{tag}] {msg}"),
+            ROAMING_LOG_WARN => tracing::warn!(target: "plugin_roaming", "[{tag}] {msg}"),
+            _ => tracing::error!(target: "plugin_roaming", "[{tag}] {msg}"),
+        }
+    });
 }
 
 extern "C" fn host_get_workspace_dir(buf: *mut c_char, buf_len: usize) -> i32 {
-    let Some(ws) = WORKSPACE_ROOT.get() else {
-        return -1;
-    };
-    let Some(s) = ws.to_str() else {
-        return -1;
-    };
-    write_cstr(buf, buf_len, s)
+    // panic 兜底 -1（契约既有「workspace 不可得」词汇内，屏障已留痕）。
+    barrier("plugin_roaming host_get_workspace_dir", || {
+        let Some(ws) = WORKSPACE_ROOT.get() else {
+            return -1;
+        };
+        let Some(s) = ws.to_str() else {
+            return -1;
+        };
+        write_cstr(buf, buf_len, s)
+    })
+    .unwrap_or(-1)
 }
 
 /// C 字符串写入（截断 = -1，vm-display 同款约定）。
@@ -111,9 +120,11 @@ fn write_cstr(buf: *mut c_char, buf_len: usize, s: &str) -> i32 {
 
 extern "C" fn host_audit_event(event: *const c_char, detail: *const c_char) {
     // 审计事件透传 tracing（审计链接线随 / 拨号/入站面一起进）。
-    let event = unsafe { CStr::from_ptr(event) }.to_string_lossy();
-    let detail = unsafe { CStr::from_ptr(detail) }.to_string_lossy();
-    tracing::info!(target: "plugin_roaming", "[audit] {event} {detail}");
+    barrier("plugin_roaming host_audit_event", || {
+        let event = unsafe { CStr::from_ptr(event) }.to_string_lossy();
+        let detail = unsafe { CStr::from_ptr(detail) }.to_string_lossy();
+        tracing::info!(target: "plugin_roaming", "[audit] {event} {detail}");
+    });
 }
 
 extern "C" fn host_notify_incoming(conn_id: u64, port: u16, remote_hex: *const c_char) {
@@ -122,21 +133,23 @@ extern "C" fn host_notify_incoming(conn_id: u64, port: u16, remote_hex: *const c
     // EndpointId hex）——经桥分发给受理器漏斗（server 臂消费），日志留痕。
     // 桥面随 cluster feature——关裁剪形态无受理器，事件
     // 无消费方，留痕丢弃（插件下 tick 自愈语义不受影响）。
-    let remote = if remote_hex.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(remote_hex) }
-            .to_string_lossy()
-            .into_owned()
-    };
-    #[cfg(feature = "cluster")]
-    nemesis_cluster::roaming::plugin_bridge::dispatch_incoming(conn_id, port, &remote);
-    #[cfg(not(feature = "cluster"))]
-    let _ = (&conn_id, &port, &remote);
-    tracing::info!(
-        target: "plugin_roaming",
-        "[incoming] conn={conn_id} port={port} remote=iroh:{remote}"
-    );
+    barrier("plugin_roaming host_notify_incoming", || {
+        let remote = if remote_hex.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(remote_hex) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        #[cfg(feature = "cluster")]
+        nemesis_cluster::roaming::plugin_bridge::dispatch_incoming(conn_id, port, &remote);
+        #[cfg(not(feature = "cluster"))]
+        let _ = (&conn_id, &port, &remote);
+        tracing::info!(
+            target: "plugin_roaming",
+            "[incoming] conn={conn_id} port={port} remote=iroh:{remote}"
+        );
+    });
 }
 
 extern "C" fn host_notify_members(json: *const c_char) {
@@ -144,12 +157,14 @@ extern "C" fn host_notify_members(json: *const c_char) {
     // merge_rendezvous_members）。漏斗未挂载（集群装配前/已停机）时桥内
     // debug 丢弃——插件下 tick 重推全量包，自愈语义无需补发。
     // 桥面随 cluster feature——关裁剪形态留痕丢弃。
-    let json = unsafe { CStr::from_ptr(json) }.to_string_lossy();
-    #[cfg(feature = "cluster")]
-    nemesis_cluster::roaming::plugin_bridge::dispatch_members_json(&json);
-    #[cfg(not(feature = "cluster"))]
-    let _ = &json;
-    tracing::debug!(target: "plugin_roaming", "[members] {json}");
+    barrier("plugin_roaming host_notify_members", || {
+        let json = unsafe { CStr::from_ptr(json) }.to_string_lossy();
+        #[cfg(feature = "cluster")]
+        nemesis_cluster::roaming::plugin_bridge::dispatch_members_json(&json);
+        #[cfg(not(feature = "cluster"))]
+        let _ = &json;
+        tracing::debug!(target: "plugin_roaming", "[members] {json}");
+    });
 }
 
 /// 契约要求 vtable 进程生命周期有效（宿主用 static）——static 构造，
@@ -342,7 +357,7 @@ pub fn load_roaming_plugin(
     if rc != 0 {
         let msg = format!(
             "roaming_init 失败（rc={rc}）：-1 空指针 / -2 ABI 失配 / -3 配置解析失败 / \
-             -4 workspace 不可得 / -5 runtime 创建失败"
+             -4 workspace 不可得 / -5 runtime 创建失败 / -6 panic 屏障兜底"
         );
         tracing::error!("[plugin-roaming] {msg}");
         return RoamingLoadOutcome::Rejected(msg);

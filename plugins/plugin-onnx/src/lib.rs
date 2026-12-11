@@ -10,10 +10,15 @@
 //!
 //! Pipeline: tokenize → ONNX inference → mean pooling → L2 normalize
 //!
+//! 导出体内 panic 不穿 C 边界（BUG-20261211-005）：整型导出兜底
+//! `E_PANIC`（-7），void 导出吞掉并留痕——宿主进程不 abort。
+//!
 //! Build: `cargo build --release` → plugin_onnx.dll
 
+mod ffi_barrier;
 mod host_services;
 
+use ffi_barrier::barrier;
 use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::path::Path;
@@ -46,6 +51,8 @@ const E_INFER: i32 = -4;
 const E_DIM: i32 = -5;
 /// Initialization failed (model load, session creation, etc.).
 const E_INIT: i32 = -6;
+/// Internal panic caught at the C ABI boundary (export body panicked).
+const E_PANIC: i32 = -7;
 
 // ---------------------------------------------------------------------------
 // Global state
@@ -168,6 +175,15 @@ fn l2_normalize(vec: &mut [f32]) {
 /// （BUG-20261207-044：not_unsafe_ptr_arg_deref 补标 unsafe。）
 #[no_mangle]
 pub unsafe extern "C" fn plugin_init(model_dir: *const c_char, host: *const HostServices) -> i32 {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("plugin_init", || unsafe {
+        plugin_init_impl(model_dir, host)
+    })
+    .unwrap_or(E_PANIC)
+}
+
+/// [`plugin_init`] 的函数体（屏障壳内调用）。
+unsafe fn plugin_init_impl(model_dir: *const c_char, host: *const HostServices) -> i32 {
     // Store host pointer (even if null)
     HOST_PTR.store(host as *mut HostServices, Ordering::SeqCst);
 
@@ -333,6 +349,15 @@ pub unsafe extern "C" fn plugin_init(model_dir: *const c_char, host: *const Host
 /// （BUG-20261207-044：not_unsafe_ptr_arg_deref 补标 unsafe。）
 #[no_mangle]
 pub unsafe extern "C" fn plugin_embed(text: *const c_char, out: *mut f32, dim: i32) -> i32 {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("plugin_embed", || unsafe {
+        plugin_embed_impl(text, out, dim)
+    })
+    .unwrap_or(E_PANIC)
+}
+
+/// [`plugin_embed`] 的函数体（屏障壳内调用）。
+unsafe fn plugin_embed_impl(text: *const c_char, out: *mut f32, dim: i32) -> i32 {
     if text.is_null() || out.is_null() {
         log_msg(4, "plugin_embed: null pointer argument");
         return E_NULL_PTR;
@@ -555,6 +580,12 @@ pub unsafe extern "C" fn plugin_embed(text: *const c_char, out: *mut f32, dim: i
 /// Safe to call multiple times (idempotent when count is already zero).
 #[no_mangle]
 pub extern "C" fn plugin_free() {
+    // BUG-20261211-005：导出 panic 屏障（void 导出——吞 + 留痕）。
+    barrier("plugin_free", plugin_free_impl);
+}
+
+/// [`plugin_free`] 的函数体（屏障壳内调用）。
+fn plugin_free_impl() {
     let count = INIT_COUNT.load(Ordering::SeqCst);
     if count <= 0 {
         return;

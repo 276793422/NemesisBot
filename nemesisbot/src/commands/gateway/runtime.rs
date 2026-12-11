@@ -1621,15 +1621,21 @@ pub(crate) async fn run_runtime(
     // Step 24 善后全部跳过。补一条与托盘 Quit 同源的信号臂。
     // 注意：msys/bash `&` 起的后台子进程继承 SIG_IGN(SIGINT)，该启动方式下
     // 本臂不会触发（Start-Process / 前台控制台启动则有效）。
+    // BUG-20261211-003：信号面从仅 ctrl_c 扩为统一停机信号面——SIGTERM
+    // （Unix kill/systemd/docker stop）、SIGHUP（终端关闭）、Windows
+    // CTRL_CLOSE/LOGOFF/SHUTDOWN 此前走默认处置=进程立即终止，Step 24
+    // 全量 teardown（通道/external/LSP/PTY 子进程收尸、clamd kill、
+    // gateway.state 清理）全部跳过。注册/等待契约见 ShutdownSignalSet。
     #[cfg(not(target_os = "android"))]
     {
         let svc_mgr_signal = Arc::clone(&svc_mgr);
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                info!("[Gateway] Ctrl+C received, initiating graceful shutdown");
-                trigger_global_shutdown();
-                svc_mgr_signal.shutdown();
-            }
+            crate::commands::gateway::shutdown::ShutdownSignalSet::register()
+                .wait()
+                .await;
+            info!("[Gateway] shutdown signal received, initiating graceful shutdown");
+            trigger_global_shutdown();
+            svc_mgr_signal.shutdown();
         });
     }
 

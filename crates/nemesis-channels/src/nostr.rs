@@ -442,8 +442,10 @@ pub struct NostrChannel {
     config: NostrConfig,
     keys: NostrKeys,
     running: Arc<parking_lot::RwLock<bool>>,
-    /// 已处理事件 id 去重（relay 重连重放防御）。
-    seen_events: Arc<parking_lot::RwLock<HashMap<String, bool>>>,
+    /// 已处理事件 id 去重（relay 重连重放防御）。value 存插入序号：
+    /// 超限按序号升序淘汰最旧（BUG-20261211-016，HashMap 迭代序随机）。
+    seen_events: Arc<parking_lot::RwLock<HashMap<String, u64>>>,
+    seen_seq: Arc<AtomicU64>,
     /// 各 relay 连接的出站帧通道（按连接 id 存取，断线摘除）。
     sinks: Arc<parking_lot::Mutex<HashMap<u64, mpsc::Sender<String>>>>,
     bus_sender: broadcast::Sender<InboundMessage>,
@@ -493,6 +495,7 @@ impl NostrChannel {
             keys,
             running: Arc::new(parking_lot::RwLock::new(false)),
             seen_events: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            seen_seq: Arc::new(AtomicU64::new(0)),
             sinks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             bus_sender,
         })
@@ -767,11 +770,28 @@ struct NostrEventProcessor {
     keys: NostrKeys,
     x_only_pub: String,
     base: BaseChannel,
-    seen_events: Arc<parking_lot::RwLock<HashMap<String, bool>>>,
+    seen_events: Arc<parking_lot::RwLock<HashMap<String, u64>>>,
+    seen_seq: Arc<AtomicU64>,
     bus_sender: broadcast::Sender<InboundMessage>,
 }
 
 impl NostrEventProcessor {
+    /// 去重登记：首见返回 false（放行并登记）、重复返回 true（丢弃）。
+    /// 超限按插入序号升序淘汰最旧一半（BUG-20261211-016：HashMap 迭代序
+    /// 随机，裸 keys().take(n) 淘汰哪一半不确定）。查重与登记同一写锁，
+    /// check-then-act 原子。
+    fn register_seen(&self, event_id: &str) -> bool {
+        let seq = self.seen_seq.fetch_add(1, Ordering::Relaxed);
+        let mut seen = self.seen_events.write();
+        if seen.contains_key(event_id) {
+            return true;
+        }
+        seen.insert(event_id.to_string(), seq);
+        // BUG-20261211-016：HashMap 迭代序随机，超限按插入序号淘汰最旧一半。
+        crate::dedup_cache::evict_oldest_by_seq(&mut seen, 10000, 5000);
+        false
+    }
+
     fn process_relay_event(&self, event: &NostrEvent) {
         if event.kind != NOSTR_KIND_DM {
             return;
@@ -826,18 +846,8 @@ impl NostrEventProcessor {
         }
 
         // 去重（relay 重连会重放窗口内事件）。
-        {
-            let mut seen = self.seen_events.write();
-            if seen.contains_key(&event.id) {
-                return;
-            }
-            seen.insert(event.id.clone(), true);
-            if seen.len() > 10000 {
-                let keys: Vec<String> = seen.keys().take(5000).cloned().collect();
-                for key in keys {
-                    seen.remove(&key);
-                }
-            }
+        if self.register_seen(&event.id) {
+            return;
         }
 
         let content = match decrypt_dm(&self.keys, &event.pubkey, &event.content) {
@@ -880,6 +890,7 @@ impl NostrChannel {
             x_only_pub: self.keys.x_only_pub.clone(),
             base: BaseChannel::with_allow_list("nostr", self.config.allow_from.clone()),
             seen_events: self.seen_events.clone(),
+            seen_seq: self.seen_seq.clone(),
             bus_sender: self.bus_sender.clone(),
         }
     }

@@ -8,13 +8,20 @@ use std::os::raw::c_char;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::appindicator_glib::*;
+use crate::ffi_barrier::barrier;
 use crate::host_services::TrayCallbacks;
 
 use gtk::prelude::*;
 
 static TRAY_RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// 导出体 panic 被 C ABI 边界拦下（`plugin_tray_create_indicator` 的兜底码）。
+/// 码表：-1 null 参数 / -2 配置解析失败 / -3 线程 spawn 失败 / -4 panic 屏障兜底。
+const TRAY_ERR_PANIC: i32 = -4;
+
 /// 检测 GTK 是否可能可用（不实际初始化）。
+///
+/// BUG-20261211-005：纯常量导出（无可 panic 语句），屏障清单豁免项。
 #[no_mangle]
 pub extern "C" fn plugin_tray_init() -> i32 {
     0
@@ -46,6 +53,18 @@ struct TrayConfigJson {
 /// 创建原生托盘指示器。
 #[no_mangle]
 pub extern "C" fn plugin_tray_create_indicator(
+    config_json: *const c_char,
+    callbacks: *const TrayCallbacks,
+) -> i32 {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("plugin_tray_create_indicator", || {
+        plugin_tray_create_indicator_impl(config_json, callbacks)
+    })
+    .unwrap_or(TRAY_ERR_PANIC)
+}
+
+/// [`plugin_tray_create_indicator`] 的函数体（屏障壳内调用）。
+fn plugin_tray_create_indicator_impl(
     config_json: *const c_char,
     callbacks: *const TrayCallbacks,
 ) -> i32 {
@@ -146,9 +165,13 @@ fn run_gtk_event_loop(config: TrayConfigJson, callbacks: TrayCallbacks) {
         }
 
         let id = item_cfg.id.clone();
+        // BUG-20261211-005：gtk-rs 回调蹦床是 extern "C"——闭包内 panic 就地拦下，
+        // 不穿回 GTK 栈（点击丢弃并留痕）。
         menu_item.connect_activate(move |_| {
-            let c_id = std::ffi::CString::new(id.clone()).unwrap_or_default();
-            on_menu_click(user_data as *mut std::os::raw::c_void, c_id.as_ptr());
+            let _ = barrier("tray menu_click", || {
+                let c_id = std::ffi::CString::new(id.clone()).unwrap_or_default();
+                on_menu_click(user_data as *mut std::os::raw::c_void, c_id.as_ptr());
+            });
         });
 
         menu.append(&menu_item);
@@ -236,6 +259,12 @@ fn prepare_icon(config: &TrayConfigJson) -> Option<(String, String)> {
 /// 销毁托盘指示器。
 #[no_mangle]
 pub extern "C" fn plugin_tray_destroy() {
+    // BUG-20261211-005：导出 panic 屏障（void 导出——吞 + 留痕）。
+    barrier("plugin_tray_destroy", plugin_tray_destroy_impl);
+}
+
+/// [`plugin_tray_destroy`] 的函数体（屏障壳内调用）。
+fn plugin_tray_destroy_impl() {
     if TRAY_RUNNING.load(Ordering::SeqCst) {
         gtk::main_quit();
     }

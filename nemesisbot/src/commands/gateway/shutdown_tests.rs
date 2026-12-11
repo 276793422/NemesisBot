@@ -68,6 +68,30 @@ async fn test_terminal_tick_cancel_preempts_ready_wait() {
     assert!(!terminal_loop_tick(&token, std::future::ready(())).await);
 }
 
+/// 统一停机信号面注册契约（BUG-20261211-003）：平台可用信号全部注册
+/// 成功（SIGTERM/SIGHUP 或 CTRL_CLOSE/LOGOFF/SHUTDOWN）且 drop（注销订阅）
+/// 无 panic。`wait()` 阻塞语义不可在测试内调用（挂死）；注册/drop 是
+/// run_runtime 信号臂在 spawn 后首个 await 前的真实执行面——注册失败
+/// expect panic 即停机臂死亡，本测试钉住「注册 API 与信号集在本仓库
+/// tokio 配置下可用」。信号 slot 为 per-signal/per-event 独立实例，
+/// 与同进程其他测试无串扰（本文件不消费全局令牌，符合模块纪律）。
+#[tokio::test]
+async fn test_shutdown_signal_set_register_and_drop() {
+    let set = super::shutdown::ShutdownSignalSet::register();
+    // 注册成功即通过（expect panic = 红）；显式 drop 走注销路径。
+    drop(set);
+}
+
+/// Ctrl+C 臂并发注册不冲突：register + ctrl_c() 各自独立订阅槽
+/// （tokio per-event broadcast），两次注册无 panic 且互不挤掉。
+#[tokio::test]
+async fn test_shutdown_signal_set_coexists_with_ctrl_c() {
+    let _set = super::shutdown::ShutdownSignalSet::register();
+    let _ctrl = tokio::signal::ctrl_c();
+    // 双活注册完成即通过——run_runtime 信号臂（set.wait 内联 ctrl_c 臂）
+    // 与其他组件对 ctrl_c 的独立监听（cluster.rs watch / quic.rs）共存。
+}
+
 /// 全局令牌：单实例契约——`terminal_cancel_token()` 重复取回同一指针
 /// （27 个调用点 + 收口点消费的是同一个 OnceLock 实例，cancel 才能一次
 /// 触达全部循环）。cancel 幂等性（双重调用无害）用**局部令牌**证明——

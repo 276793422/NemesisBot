@@ -13,6 +13,7 @@ fn test_error_code_constants() {
     assert_eq!(E_INFER, -4);
     assert_eq!(E_DIM, -5);
     assert_eq!(E_INIT, -6);
+    assert_eq!(E_PANIC, -7);
 }
 
 #[test]

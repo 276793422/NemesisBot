@@ -159,3 +159,76 @@ fn refresh_roaming_config_honest_in_both_environments() {
         "refresh 必须诚实成功（未装载 no-op / 已装载 init 重入）: {r:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261211-005：宿主回调 C ABI panic 屏障
+// ---------------------------------------------------------------------------
+
+/// event 落盘即 panic 的 subscriber（模拟内部状态坏死的日志层）。
+struct PanickingSubscriber;
+
+impl tracing::Subscriber for PanickingSubscriber {
+    fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, _event: &tracing::Event<'_>) {
+        panic!("subscriber exploded");
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[test]
+fn callbacks_survive_panicking_subscriber() {
+    // 经 vtable 函数指针直调真实回调：回调体都以 tracing 收尾，subscriber
+    // 在 event 内 panic = 一次真实的回调体 panic。屏障缺失时 unwind 穿
+    // extern "C" 边界 = 测试进程 abort（进程级红不是断言红）。
+    let tag = CString::new("roaming").unwrap();
+    let msg = CString::new("hello").unwrap();
+    let json = CString::new("{}").unwrap();
+    tracing::subscriber::with_default(PanickingSubscriber, || {
+        for lvl in 0..6 {
+            (HOST_VTABLE.log.unwrap())(lvl, tag.as_ptr(), msg.as_ptr());
+        }
+        (HOST_VTABLE.audit_event.unwrap())(tag.as_ptr(), msg.as_ptr());
+        (HOST_VTABLE.notify_incoming.unwrap())(7, 0, std::ptr::null());
+        (HOST_VTABLE.notify_members.unwrap())(json.as_ptr());
+    });
+    // 屏障拦下后回调仍可用（没有毒化任何进程级状态）。
+    (HOST_VTABLE.audit_event.unwrap())(tag.as_ptr(), msg.as_ptr());
+}
+
+#[test]
+fn workspace_dir_callback_null_buffer_returns_minus_1() {
+    // WORKSPACE_ROOT 未 set / null 缓冲 = -1（契约既有词汇）；panic 兜底与
+    // 之同码（兜底臂本身无可注入的 panic 源，机制级锁在 ffi_barrier tests）。
+    let n = (HOST_VTABLE.get_workspace_dir.unwrap())(std::ptr::null_mut(), 0);
+    assert_eq!(n, -1);
+}
+
+/// 桥漏斗（集群 merge_rendezvous_members / server 受理臂）在插件循环线程
+/// 上被本回调调用——sink 闭包内 panic 是 notify_* 最现实的 panic 源。
+#[cfg(feature = "cluster")]
+#[test]
+fn bridge_sink_panic_does_not_cross_ffi_boundary() {
+    use nemesis_cluster::roaming::plugin_bridge::{self, IncomingConn};
+    plugin_bridge::set_incoming_sink(std::sync::Arc::new(|_: &IncomingConn| {
+        panic!("incoming sink exploded")
+    }));
+    plugin_bridge::set_members_sink(std::sync::Arc::new(|_: &str| {
+        panic!("members sink exploded")
+    }));
+    let json = CString::new("{}").unwrap();
+    (HOST_VTABLE.notify_incoming.unwrap())(7, 0, std::ptr::null());
+    (HOST_VTABLE.notify_members.unwrap())(json.as_ptr());
+
+    // 复位：incoming 清回 None；members 无 clear 面，挂回与「未挂载」等价
+    // 的空操作（本测试进程无成员包消费方）。
+    plugin_bridge::clear_incoming_sink();
+    plugin_bridge::set_members_sink(std::sync::Arc::new(|_: &str| {}));
+}

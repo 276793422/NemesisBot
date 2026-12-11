@@ -252,9 +252,15 @@ pub(crate) async fn run_relay_server(home: &Path) -> Result<(), String> {
     }
     println!("就绪。Ctrl-C 停机。");
 
-    tokio::signal::ctrl_c()
-        .await
-        .map_err(|e| format!("监听 Ctrl-C 失败: {e}"))?;
+    // BUG-20261211-003 同族横扫：中继常驻面停机信号从仅 Ctrl-C 扩为统一
+    // 信号面——SIGTERM（Unix kill/systemd stop）、SIGHUP、Windows
+    // CTRL_CLOSE/LOGOFF/SHUTDOWN 此前走默认处置=进程裸死，roaming_stop
+    // 优雅收尾（HTTP/QUIC 监听关闭 + shutdown_plugin_roaming 终态收尾）
+    // 被跳过。复用 gateway 停机信号集（BUG-20261211-003，注册/等待契约
+    // 见 ShutdownSignalSet 文档；CTRL_BREAK 刻意不注册保持硬停语义）。
+    crate::commands::gateway::shutdown::ShutdownSignalSet::register()
+        .wait()
+        .await;
     println!("停机中…");
     match roaming_stop().await {
         Ok(_) => println!("已停机。"),

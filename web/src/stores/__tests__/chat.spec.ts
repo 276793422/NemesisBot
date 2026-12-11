@@ -1319,4 +1319,40 @@ describe('chat store serverBusy (会话列表实时状态)', () => {
     expect(store.isServerBusy('s1')).toBe(false)
     expect(store.isServerBusy('s2')).toBe(false)
   })
+
+  // BUG-20261211-015：seed 携带请求发送时刻序号——发送之后才到达的事件
+  // 不得被陈旧快照回包压过（快照求值后 turn 收尾的 busy=false 事件先到、
+  // 回包后到 → 空闲会话徽标永久卡忙）。
+  it('seed skips entries with a fresher event than the seed send point', () => {
+    const store = useChatStore()
+    const seqAtSend = store.serverBusyEventSeq // 请求发送时刻（尚无事件）
+    store.setServerBusy('s1', true) // 发送后才到达的事件
+    store.seedServerBusy({ s1: false }, seqAtSend)
+    expect(store.isServerBusy('s1')).toBe(true) // 新事件胜出
+  })
+
+  it('seed still overwrites events older than the seed send point (resync 纠偏)', () => {
+    const store = useChatStore()
+    store.setServerBusy('s1', true) // 断线前的旧事件
+    const seqAtSend = store.serverBusyEventSeq // 重连后快照请求发送
+    store.seedServerBusy({ s1: false }, seqAtSend)
+    expect(store.isServerBusy('s1')).toBe(false) // 快照纠正陈旧事件值
+  })
+
+  it('seed without sentSeq keeps legacy overwrite behavior', () => {
+    const store = useChatStore()
+    store.setServerBusy('s1', true)
+    store.seedServerBusy({ s1: false })
+    expect(store.isServerBusy('s1')).toBe(false)
+  })
+
+  it('dropSessionState clears the event-arrival record too', () => {
+    const store = useChatStore()
+    const seqAtSend = store.serverBusyEventSeq // 请求发送时刻（尚无事件）
+    store.setServerBusy('s1', true) // 到达序号 > 发送时刻：seed 本会跳过
+    store.dropSessionState('s1') // 清表项 + 到达记录
+    store.seedServerBusy({ s1: true }, seqAtSend)
+    // 到达记录已清：守卫不再拦，快照值正常落表（若未清则跳过 → false 红）。
+    expect(store.isServerBusy('s1')).toBe(true)
+  })
 })

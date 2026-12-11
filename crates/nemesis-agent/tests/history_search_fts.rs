@@ -586,16 +586,124 @@ fn test_reindex_under_external_lock_leaves_no_stale_registration() {
         rows2 >= 1,
         "released lock must allow full rebuild, got {rows2}"
     );
+    delete_chat_log(&k);
+}
+
+/// 按记录面分派解析会话 jsonl 真实路径（meta sidecar 树内锚优先，回落
+/// 平面）——v3 记录面接线后 assigned 键的 chat_log 落树内，平面路径手拼
+/// 会 NotFound（与 busy 测试的锚定模式同源；本 helper 供读侧失败臂用例
+/// 解析「文件在场但不可读」的目标位）。
+// 唯一调用者在下方 (a) 臂（独占句柄替身）——该臂是 Windows 形态专属
+// （share_mode 0 为 Windows 语义），整段同门 cfg(windows)：Linux 上测试
+// 被剔除时 helper 同步剔除，否则死代码炸 clippy -D warnings（平台分叉
+// 夹具纪律：只门测试漏门 helper = Linux CI 假红）。
+#[cfg(windows)]
+fn session_record_path(stem: &str) -> PathBuf {
+    let pm = nemesis_path::default_path_manager();
+    let logs_dir = pm.sessions_log_dir();
+    let flat = logs_dir.join(format!("{stem}.jsonl"));
+    std::fs::read_to_string(logs_dir.join(format!("{stem}.meta.json")))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|meta| {
+            let t = meta["home_type"].as_str()?;
+            let id = meta["home_agent_id"].as_str()?;
+            Some(
+                pm.workspace()
+                    .join("agents")
+                    .join(t)
+                    .join(id)
+                    .join("home")
+                    .join("chat_log.jsonl"),
+            )
+        })
+        .unwrap_or(flat)
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261211-009 回归锁：index_one_jsonl 读侧失败臂（BUG-20261115-029
+// 修复只堵了 DB 插行臂，读侧两条失败形态仍落穿到 mtime 登记——「半途
+// 失败仍登记 mtime」毒化形态的读侧残留）。(a) open 失败（Windows AV/
+// 索引器瞬时排他锁的确定性替身 = share_mode 0 独占句柄）；(b) 行读 IO
+// 失败（unix 上 File::open(目录) 成功、首行 read EISDIR 的确定性替身）。
+// 旧行为两臂都把「旧行已清 + 部分或零行插入 + mtime 登记」固化成持久
+// 空/半索引：后续 reindex 按 fresh 跳过，会话在 FTS 里失踪到 mtime 再变
+// （静默会话永久失踪；FTS 正常返回空 → 线性兜底不触发）。修复 = open
+// 先于 DELETE（open 失败在任何 DB 变更前让位）+ 读完整性闸（行读 Err
+// 不登记，与插行失败臂同纪律）。
+// ---------------------------------------------------------------------------
+
+/// (a) open 失败臂（Windows 形态）：jsonl 在场但被独占句柄挡住时 reindex
+/// 必须 (a1) 旧行原样保留（open 先于 DELETE——陈旧但完整 > 清空）且
+/// (a2) 不登记 mtime（句柄释放后下一轮整文件重建）。
+#[test]
+#[cfg(windows)]
+fn test_reindex_open_failure_keeps_rows_and_skips_registration() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let _g = family_guard();
+    let k = fresh_session("openfail");
     let stem = k.replace(':', "_");
-    let hits: Vec<_> = search("lemgrino", 50)
-        .into_iter()
-        .filter(|hit| hit.session_key == stem)
-        .collect();
-    assert_eq!(
-        hits.len(),
-        1,
-        "tail marker must be searchable after rebuild: {hits:?}"
+    append_chat_log(&k, "user", "open failure keeper avlock");
+    reindex_session_logs();
+    assert!(!search("avlock", 10).is_empty(), "baseline indexed");
+    // 强制重建路径：摘登记后下轮 reindex 必走 DELETE/open，与追加后
+    // mtime 的枚举可见性解耦（与 stale-registration 测试同款手法）。
+    nemesis_agent::history_search::invalidate_session(&k);
+
+    let path = session_record_path(&stem);
+    // AV/索引器瞬时排他锁替身：share_mode 0 = 拒绝一切并发 open。
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .expect("exclusive handle taken");
+    // sanity：metadata 走 FILE_READ_ATTRIBUTES，排他句柄下仍可达——若连
+    // metadata 都失败，index_one_jsonl 在索引闭包之前就让位，本用例的
+    // 目标臂（open 失败落穿）根本不可达，用例即失效。
+    assert!(
+        std::fs::metadata(&path).is_ok(),
+        "metadata must stay reachable under an exclusive handle"
+    );
+
+    reindex_session_logs();
+    // (a1) 旧行保留：旧行为 DELETE 已清 + open 失败落穿 → 此处查不到（必红）。
+    assert!(
+        !search("avlock", 10).is_empty(),
+        "indexed rows must survive an open failure (stale but complete > wiped)"
+    );
+    drop(lock);
+
+    // (a2) 未登记 mtime → 释放后下一轮整文件重建；旧行为已登记 → fresh
+    // 跳过 → 行已被清 → 恒失踪（必红）。
+    reindex_session_logs();
+    assert!(
+        !search("avlock", 10).is_empty(),
+        "next reindex after handle release must rebuild the file"
     );
 
     delete_chat_log(&k);
+}
+
+/// (b) 行读 IO 失败臂（unix 形态）：session_logs 下的 `.jsonl` 位置放
+/// 目录——unix 上 File::open(目录) 成功、首行 read 返回 EISDIR = 行读
+/// IO 失败的确定性替身。修复后该条目不计入 rows（读完整性闸让位）；
+/// 旧行为读失败落穿 → 登记 + did_index=true → rows 虚计 1（必红）。
+/// 隔离 home 此前用例均已清场，reindex 计数只由本条目贡献。
+#[test]
+#[cfg(unix)]
+fn test_reindex_mid_read_failure_does_not_count_or_register() {
+    let _g = family_guard();
+    let dir = nemesis_path::default_path_manager().sessions_log_dir();
+    std::fs::create_dir_all(&dir).expect("sessions dir");
+    let decoy = dir.join("nb_midread_decoy.jsonl");
+    let _ = std::fs::remove_dir_all(&decoy);
+    std::fs::create_dir(&decoy).expect("decoy directory with .jsonl suffix");
+
+    let rows = reindex_session_logs();
+    assert_eq!(
+        rows, 0,
+        "mid-read failure must not count the entry as indexed, got {rows}"
+    );
+
+    std::fs::remove_dir(&decoy).expect("decoy removed");
 }

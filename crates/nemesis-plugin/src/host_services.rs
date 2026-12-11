@@ -15,6 +15,8 @@ use std::os::raw::{c_char, c_void};
 use std::path::Path;
 use std::sync::OnceLock;
 
+use crate::ffi_barrier::barrier;
+
 /// Host services vtable — host 导出给 plugin 的通用能力接口。
 #[repr(C)]
 pub struct HostServices {
@@ -83,8 +85,12 @@ pub struct HostServices {
 // Host-side implementation
 // ---------------------------------------------------------------------------
 
-/// Current vtable version. Increment when adding new functions.
+/// 当前 vtable 版本。每新增一批函数 +1。
 pub const HOST_SERVICES_VERSION: u32 = 2;
+
+/// barrier 兜底返回码（-9）：回调体内部 panic。负数=错误，与各回调既有
+/// 错误码词汇（-1/-2/-3）不冲突。
+const HOST_E_PANIC: i32 = -9;
 
 // Static storage for path pointers (process-lifetime, set once)
 // Wrap raw pointer in a Send+Sync newtype for static storage.
@@ -131,36 +137,44 @@ pub fn build_host_services(workspace_dir: &Path) -> HostServices {
 // ---- Log implementation ----
 
 extern "C" fn host_log(level: i32, tag: *const c_char, msg: *const c_char) {
-    if tag.is_null() || msg.is_null() {
-        return;
-    }
-    let tag = unsafe { CStr::from_ptr(tag) }.to_string_lossy();
-    let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
-    match level {
-        0 => tracing::trace!(tag = %tag, "{}", msg),
-        1 => tracing::debug!(tag = %tag, "{}", msg),
-        2 => tracing::info!(tag = %tag, "{}", msg),
-        3 => tracing::warn!(tag = %tag, "{}", msg),
-        _ => tracing::error!(tag = %tag, "{}", msg),
-    }
+    barrier("host_log", || {
+        if tag.is_null() || msg.is_null() {
+            return;
+        }
+        let tag = unsafe { CStr::from_ptr(tag) }.to_string_lossy();
+        let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
+        match level {
+            0 => tracing::trace!(tag = %tag, "{}", msg),
+            1 => tracing::debug!(tag = %tag, "{}", msg),
+            2 => tracing::info!(tag = %tag, "{}", msg),
+            3 => tracing::warn!(tag = %tag, "{}", msg),
+            _ => tracing::error!(tag = %tag, "{}", msg),
+        }
+    });
 }
 
 // ---- Path implementations ----
 
 extern "C" fn host_get_workspace_dir(buf: *mut c_char, buf_len: usize) -> i32 {
-    let ptr = WORKSPACE_DIR_PTR
-        .get()
-        .map(|s| s.0)
-        .unwrap_or(std::ptr::null_mut());
-    write_cstr_to_buf(ptr, buf, buf_len)
+    barrier("host_get_workspace_dir", || {
+        let ptr = WORKSPACE_DIR_PTR
+            .get()
+            .map(|s| s.0)
+            .unwrap_or(std::ptr::null_mut());
+        write_cstr_to_buf(ptr, buf, buf_len)
+    })
+    .unwrap_or(HOST_E_PANIC)
 }
 
 extern "C" fn host_get_plugin_config_dir(buf: *mut c_char, buf_len: usize) -> i32 {
-    let ptr = CONFIG_DIR_PTR
-        .get()
-        .map(|s| s.0)
-        .unwrap_or(std::ptr::null_mut());
-    write_cstr_to_buf(ptr, buf, buf_len)
+    barrier("host_get_plugin_config_dir", || {
+        let ptr = CONFIG_DIR_PTR
+            .get()
+            .map(|s| s.0)
+            .unwrap_or(std::ptr::null_mut());
+        write_cstr_to_buf(ptr, buf, buf_len)
+    })
+    .unwrap_or(HOST_E_PANIC)
 }
 
 extern "C" fn host_get_plugin_data_dir(
@@ -171,27 +185,30 @@ extern "C" fn host_get_plugin_data_dir(
     if plugin_name.is_null() || buf.is_null() {
         return -1;
     }
-    let plugin = unsafe { CStr::from_ptr(plugin_name) }.to_string_lossy();
-    let ws_ptr = WORKSPACE_DIR_PTR
-        .get()
-        .map(|s| s.0)
-        .unwrap_or(std::ptr::null_mut());
-    let ws = if ws_ptr.is_null() {
-        return -2;
-    } else {
-        unsafe { CStr::from_ptr(ws_ptr) }
-            .to_string_lossy()
-            .to_string()
-    };
+    barrier("host_get_plugin_data_dir", || {
+        let plugin = unsafe { CStr::from_ptr(plugin_name) }.to_string_lossy();
+        let ws_ptr = WORKSPACE_DIR_PTR
+            .get()
+            .map(|s| s.0)
+            .unwrap_or(std::ptr::null_mut());
+        let ws = if ws_ptr.is_null() {
+            return -2;
+        } else {
+            unsafe { CStr::from_ptr(ws_ptr) }
+                .to_string_lossy()
+                .to_string()
+        };
 
-    let data_dir = Path::new(&*ws).join("plugins").join(&*plugin);
-    let _ = std::fs::create_dir_all(&data_dir);
+        let data_dir = Path::new(&*ws).join("plugins").join(&*plugin);
+        let _ = std::fs::create_dir_all(&data_dir);
 
-    let cstr = match std::ffi::CString::new(data_dir.to_str().unwrap_or("")) {
-        Ok(c) => c,
-        Err(_) => return -3,
-    };
-    write_cstr_to_buf(cstr.as_ptr(), buf, buf_len)
+        let cstr = match std::ffi::CString::new(data_dir.to_str().unwrap_or("")) {
+            Ok(c) => c,
+            Err(_) => return -3,
+        };
+        write_cstr_to_buf(cstr.as_ptr(), buf, buf_len)
+    })
+    .unwrap_or(HOST_E_PANIC)
 }
 
 // ---- File operations ----
@@ -200,19 +217,25 @@ extern "C" fn host_file_exists(path: *const c_char) -> i32 {
     if path.is_null() {
         return -1;
     }
-    let p = unsafe { CStr::from_ptr(path) }.to_string_lossy();
-    if Path::new(&*p).exists() { 1 } else { 0 }
+    barrier("host_file_exists", || {
+        let p = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+        if Path::new(&*p).exists() { 1 } else { 0 }
+    })
+    .unwrap_or(HOST_E_PANIC)
 }
 
 extern "C" fn host_file_size(path: *const c_char) -> i64 {
     if path.is_null() {
         return -1;
     }
-    let p = unsafe { CStr::from_ptr(path) }.to_string_lossy();
-    match std::fs::metadata(&*p) {
-        Ok(meta) => meta.len() as i64,
-        Err(_) => -1,
-    }
+    barrier("host_file_size", || {
+        let p = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+        match std::fs::metadata(&*p) {
+            Ok(meta) => meta.len() as i64,
+            Err(_) => -1,
+        }
+    })
+    .unwrap_or(HOST_E_PANIC as i64)
 }
 
 /// 插件 host 下载硬上限（BUG-20261119-183）：此前走无帽 `download_file`
@@ -225,9 +248,12 @@ extern "C" fn host_download_file(url: *const c_char, dest_path: *const c_char) -
     if url.is_null() || dest_path.is_null() {
         return -1;
     }
-    let url_str = unsafe { CStr::from_ptr(url) }.to_string_lossy();
-    let dest_str = unsafe { CStr::from_ptr(dest_path) }.to_string_lossy();
-    host_download_file_impl(&url_str, &dest_str, PLUGIN_DOWNLOAD_MAX_BYTES)
+    barrier("host_download_file", || {
+        let url_str = unsafe { CStr::from_ptr(url) }.to_string_lossy();
+        let dest_str = unsafe { CStr::from_ptr(dest_path) }.to_string_lossy();
+        host_download_file_impl(&url_str, &dest_str, PLUGIN_DOWNLOAD_MAX_BYTES)
+    })
+    .unwrap_or(HOST_E_PANIC)
 }
 
 /// 实现体（测试缝：max_bytes 显式传入，测试用小帽实跑帽闸）。
@@ -250,11 +276,14 @@ fn host_download_file_impl(url: &str, dest_path: &str, max_bytes: u64) -> i32 {
 }
 
 extern "C" fn host_free_string(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        unsafe {
-            let _ = std::ffi::CString::from_raw(ptr);
-        }
+    if ptr.is_null() {
+        return;
     }
+    // BUG-20261211-005：体本身无 panic 路径，屏障按「每个 shim catch_unwind」
+    // 纪律统一接线（void 回调——panic 吞掉后不穿插件帧）。
+    barrier("host_free_string", || unsafe {
+        let _ = std::ffi::CString::from_raw(ptr);
+    });
 }
 
 // ---- Helpers ----

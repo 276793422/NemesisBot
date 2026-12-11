@@ -380,59 +380,63 @@ mod linux_tray {
         if user_data.is_null() || menu_id.is_null() {
             return;
         }
-        let cbs = unsafe { &*(user_data as *const Callbacks) };
-        let id = unsafe { CStr::from_ptr(menu_id) }
-            .to_string_lossy()
-            .into_owned();
+        // BUG-20261211-005：C ABI panic 屏障——菜单回调闭包 panic 不得穿
+        // 边界 abort gateway（吞 + 留痕）。
+        nemesis_plugin::ffi_barrier::barrier("plugin_ui on_menu_click", || {
+            let cbs = unsafe { &*(user_data as *const Callbacks) };
+            let id = unsafe { CStr::from_ptr(menu_id) }
+                .to_string_lossy()
+                .into_owned();
 
-        match id.as_str() {
-            "start" => {
-                if let Some(ref cb) = cbs.on_start {
-                    cb();
+            match id.as_str() {
+                "start" => {
+                    if let Some(ref cb) = cbs.on_start {
+                        cb();
+                    }
                 }
-            }
-            "stop" => {
-                if let Some(ref cb) = cbs.on_stop {
-                    cb();
+                "stop" => {
+                    if let Some(ref cb) = cbs.on_stop {
+                        cb();
+                    }
                 }
-            }
-            "cluster_start" => {
-                if let Some(ref cb) = cbs.on_cluster_start {
-                    cb();
+                "cluster_start" => {
+                    if let Some(ref cb) = cbs.on_cluster_start {
+                        cb();
+                    }
                 }
-            }
-            "cluster_stop" => {
-                if let Some(ref cb) = cbs.on_cluster_stop {
-                    cb();
+                "cluster_stop" => {
+                    if let Some(ref cb) = cbs.on_cluster_stop {
+                        cb();
+                    }
                 }
-            }
-            "dashboard" => {
-                if let Some(ref cb) = cbs.on_open_dashboard {
-                    cb();
+                "dashboard" => {
+                    if let Some(ref cb) = cbs.on_open_dashboard {
+                        cb();
+                    }
                 }
-            }
-            "chat" => {
-                if let Some(ref cb) = cbs.on_open_chat {
-                    cb();
+                "chat" => {
+                    if let Some(ref cb) = cbs.on_open_chat {
+                        cb();
+                    }
                 }
-            }
-            "estop" => {
-                if let Some(ref cb) = cbs.on_estop {
-                    cb();
+                "estop" => {
+                    if let Some(ref cb) = cbs.on_estop {
+                        cb();
+                    }
                 }
-            }
-            "release" => {
-                if let Some(ref cb) = cbs.on_release {
-                    cb();
+                "release" => {
+                    if let Some(ref cb) = cbs.on_release {
+                        cb();
+                    }
                 }
-            }
-            "quit" => {
-                if let Some(ref cb) = cbs.on_quit {
-                    cb();
+                "quit" => {
+                    if let Some(ref cb) = cbs.on_quit {
+                        cb();
+                    }
                 }
+                _ => {}
             }
-            _ => {}
-        }
+        });
     }
 
     pub fn run_via_plugin_ui(

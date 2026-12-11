@@ -22,9 +22,14 @@
 //! `{"ok":false,"err_code":"...","err_msg":"..."}`。
 //!
 //! init 返回码：0 成功 / -1 空指针 / -2 ABI 失配 / -3 配置解析失败 /
-//! -4 home 不可得 / -5 runtime 创建失败。
+//! -4 home 不可得 / -5 runtime 创建失败 / -6 panic 屏障兜底。
+//!
+//! 导出体内 panic 不穿 C 边界（BUG-20261211-005）：init 兜底 -6、JSON 导出
+//! 兜底 `{"ok":false,"err_code":"internal_panic",...}`，void 导出吞掉并留痕
+//! ——宿主进程不 abort。
 
 mod client;
+mod ffi_barrier;
 mod mail;
 mod pop3_server;
 mod smtp_server;
@@ -37,6 +42,7 @@ mod tests;
 
 pub use mail::*;
 
+use ffi_barrier::barrier;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
@@ -250,7 +256,21 @@ fn cstr_arg(arg: *const c_char) -> String {
 // 生命周期（3）
 // ---------------------------------------------------------------------------
 
+/// 导出体 panic 被 C ABI 边界拦下（`mail_init` 的兜底码，BUG-20261211-005）。
+const MAIL_INIT_ERR_PANIC: c_int = -6;
+
+/// JSON 导出的屏障兜底出口（`err_code = internal_panic`——宿主 loader 走
+/// err_code 解析路径，语义诚实于 NULL 或假成功）。
+fn panic_out() -> *const c_char {
+    set_out(&err_json(
+        "internal_panic",
+        "导出体内 panic（屏障拦下，宿主进程不受影响）",
+    ))
+}
+
 /// 读 ABI 版本（宿主装载闸第一道）。
+///
+/// BUG-20261211-005：纯常量导出（无可 panic 语句），屏障清单豁免项。
 #[unsafe(no_mangle)]
 pub extern "C" fn mail_abi_version() -> u32 {
     HOST_MAIL_ABI_VERSION
@@ -267,6 +287,15 @@ pub unsafe extern "C" fn mail_init(
     vtable: *const HostMailVTable,
     config_json: *const c_char,
 ) -> c_int {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_init", || unsafe {
+        mail_init_impl(vtable, config_json)
+    })
+    .unwrap_or(MAIL_INIT_ERR_PANIC)
+}
+
+/// [`mail_init`] 的函数体（屏障壳内调用）。
+unsafe fn mail_init_impl(vtable: *const HostMailVTable, config_json: *const c_char) -> c_int {
     if vtable.is_null() || config_json.is_null() {
         return -1;
     }
@@ -357,6 +386,12 @@ pub unsafe extern "C" fn mail_init(
 /// **estop 不触达本函数**（契约同文——信箱照常收发，急停冻结的是 agent）。
 #[unsafe(no_mangle)]
 pub extern "C" fn mail_shutdown() {
+    // BUG-20261211-005：导出 panic 屏障（void 导出——吞 + 留痕）。
+    barrier("mail_shutdown", mail_shutdown_impl);
+}
+
+/// [`mail_shutdown`] 的函数体（屏障壳内调用）。
+fn mail_shutdown_impl() {
     let st = STATE.lock().take();
     let Some(st) = st else { return };
     stop_all_servers(&st);
@@ -385,6 +420,15 @@ pub extern "C" fn mail_shutdown() {
 /// `arg` 须为 NUL 结尾合法 C 串指针或 null（内部 `cstr_arg` 收口）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mail_server_start(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_server_start", || unsafe {
+        mail_server_start_impl(arg)
+    })
+    .unwrap_or_else(panic_out)
+}
+
+/// [`mail_server_start`] 的函数体（屏障壳内调用）。
+unsafe fn mail_server_start_impl(arg: *const c_char) -> *const c_char {
     let arg = cstr_arg(arg);
     finish(server_start_impl(&arg))
 }
@@ -591,6 +635,12 @@ fn server_start_impl(override_json: &str) -> Result<String, String> {
 /// 无裸指针入参；宿主调用侧遵守模块头线程纪律（spawn_blocking）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mail_server_stop() -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_server_stop", || unsafe { mail_server_stop_impl() }).unwrap_or_else(panic_out)
+}
+
+/// [`mail_server_stop`] 的函数体（屏障壳内调用）。
+unsafe fn mail_server_stop_impl() -> *const c_char {
     finish(server_stop_impl())
 }
 
@@ -608,6 +658,15 @@ fn server_stop_impl() -> Result<String, String> {
 /// 无裸指针入参；宿主调用侧遵守模块头线程纪律（spawn_blocking）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mail_server_status() -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_server_status", || unsafe {
+        mail_server_status_impl()
+    })
+    .unwrap_or_else(panic_out)
+}
+
+/// [`mail_server_status`] 的函数体（屏障壳内调用）。
+unsafe fn mail_server_status_impl() -> *const c_char {
     finish(server_status_impl())
 }
 
@@ -659,6 +718,16 @@ pub unsafe extern "C" fn mail_send(
     subject: *const c_char,
     body: *const c_char,
 ) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_send", || unsafe { mail_send_impl(to, subject, body) }).unwrap_or_else(panic_out)
+}
+
+/// [`mail_send`] 的函数体（屏障壳内调用）。
+unsafe fn mail_send_impl(
+    to: *const c_char,
+    subject: *const c_char,
+    body: *const c_char,
+) -> *const c_char {
     let (to, subject, body) = (cstr_arg(to), cstr_arg(subject), cstr_arg(body));
     finish(send_impl(&to, &subject, &body))
 }
@@ -701,6 +770,12 @@ fn send_impl(to: &str, subject: &str, body: &str) -> Result<String, String> {
 /// `arg` 须为 NUL 结尾合法 C 串指针或 null（内部 `cstr_arg` 收口）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mail_list(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_list", || unsafe { mail_list_impl(arg) }).unwrap_or_else(panic_out)
+}
+
+/// [`mail_list`] 的函数体（屏障壳内调用）。
+unsafe fn mail_list_impl(arg: *const c_char) -> *const c_char {
     let arg = cstr_arg(arg);
     finish(list_impl(&arg))
 }
@@ -719,6 +794,12 @@ fn list_impl(query_json: &str) -> Result<String, String> {
 /// `arg` 须为 NUL 结尾合法 C 串指针或 null（内部 `cstr_arg` 收口）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mail_read(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_read", || unsafe { mail_read_impl(arg) }).unwrap_or_else(panic_out)
+}
+
+/// [`mail_read`] 的函数体（屏障壳内调用）。
+unsafe fn mail_read_impl(arg: *const c_char) -> *const c_char {
     let id = cstr_arg(arg);
     finish(read_impl(&id))
 }
@@ -736,6 +817,12 @@ fn read_impl(id: &str) -> Result<String, String> {
 /// `arg` 须为 NUL 结尾合法 C 串指针或 null（内部 `cstr_arg` 收口）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mail_mark_read(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_mark_read", || unsafe { mail_mark_read_impl(arg) }).unwrap_or_else(panic_out)
+}
+
+/// [`mail_mark_read`] 的函数体（屏障壳内调用）。
+unsafe fn mail_mark_read_impl(arg: *const c_char) -> *const c_char {
     let id = cstr_arg(arg);
     finish(mark_read_impl(&id))
 }
@@ -753,6 +840,12 @@ fn mark_read_impl(id: &str) -> Result<String, String> {
 /// `arg` 须为 NUL 结尾合法 C 串指针或 null（内部 `cstr_arg` 收口）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mail_delete(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_delete", || unsafe { mail_delete_impl(arg) }).unwrap_or_else(panic_out)
+}
+
+/// [`mail_delete`] 的函数体（屏障壳内调用）。
+unsafe fn mail_delete_impl(arg: *const c_char) -> *const c_char {
     let id = cstr_arg(arg);
     finish(delete_impl(&id))
 }
@@ -772,6 +865,12 @@ fn delete_impl(id: &str) -> Result<String, String> {
 /// 无裸指针入参；宿主调用侧遵守模块头线程纪律（spawn_blocking）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mail_stats() -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_stats", || unsafe { mail_stats_impl() }).unwrap_or_else(panic_out)
+}
+
+/// [`mail_stats`] 的函数体（屏障壳内调用）。
+unsafe fn mail_stats_impl() -> *const c_char {
     finish(stats_impl())
 }
 
@@ -785,6 +884,12 @@ fn stats_impl() -> Result<String, String> {
 /// `arg` 须为 NUL 结尾合法 C 串指针或 null（内部 `cstr_arg` 收口）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mail_record(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_record", || unsafe { mail_record_impl(arg) }).unwrap_or_else(panic_out)
+}
+
+/// [`mail_record`] 的函数体（屏障壳内调用）。
+unsafe fn mail_record_impl(arg: *const c_char) -> *const c_char {
     let meta = cstr_arg(arg);
     finish(record_impl(&meta))
 }
@@ -812,6 +917,12 @@ fn record_impl(meta_json: &str) -> Result<String, String> {
 /// `arg` 须为 NUL 结尾合法 C 串指针或 null（内部 `cstr_arg` 收口）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mail_addr_add(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_addr_add", || unsafe { mail_addr_add_impl(arg) }).unwrap_or_else(panic_out)
+}
+
+/// [`mail_addr_add`] 的函数体（屏障壳内调用）。
+unsafe fn mail_addr_add_impl(arg: *const c_char) -> *const c_char {
     let arg = cstr_arg(arg);
     finish(addr_add_impl(&arg))
 }
@@ -840,6 +951,12 @@ fn addr_add_impl(arg_json: &str) -> Result<String, String> {
 /// `arg` 须为 NUL 结尾合法 C 串指针或 null（内部 `cstr_arg` 收口）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mail_addr_remove(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_addr_remove", || unsafe { mail_addr_remove_impl(arg) }).unwrap_or_else(panic_out)
+}
+
+/// [`mail_addr_remove`] 的函数体（屏障壳内调用）。
+unsafe fn mail_addr_remove_impl(arg: *const c_char) -> *const c_char {
     let address = cstr_arg(arg);
     finish(addr_remove_impl(&address))
 }
@@ -861,6 +978,12 @@ fn addr_remove_impl(address: &str) -> Result<String, String> {
 /// 无裸指针入参；宿主调用侧遵守模块头线程纪律（spawn_blocking）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mail_addr_list() -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_addr_list", || unsafe { mail_addr_list_impl() }).unwrap_or_else(panic_out)
+}
+
+/// [`mail_addr_list`] 的函数体（屏障壳内调用）。
+unsafe fn mail_addr_list_impl() -> *const c_char {
     finish(addr_list_impl())
 }
 

@@ -259,8 +259,10 @@ fn test_new_manager_with_corrupted_state_file() {
 
 #[test]
 fn test_new_manager_with_empty_state_file() {
-    // 空 JSON 同样是损坏面（半截写残留），会触发 BUG-20261114-026 的
-    // warn 臂——同理必须持 guard 防 callsite interest 缓存互踩。
+    // 零字节文件走 load() 的空串早退臂返回 Ok（空态，同 BUG-20261119-190
+    // 契约族），不 emit——guard 为防御性持有（防未来该臂加 warn 时
+    // callsite interest 缓存互踩）。（BUG-20261211-014：原注释误称空文件
+    // 「会触发 BUG-20261114-026 的 warn 臂」，与 load() 空串早退臂矛盾。）
     let _capture_serial = CAPTURE_SERIAL_W26
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

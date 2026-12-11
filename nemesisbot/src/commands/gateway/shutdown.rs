@@ -89,3 +89,89 @@ pub(crate) async fn terminal_loop_tick<W: Future>(token: &CancellationToken, wai
         _ = wait => true,
     }
 }
+
+// ---------------------------------------------------------------------------
+// 统一优雅停机信号面（BUG-20261211-003）
+// ---------------------------------------------------------------------------
+
+/// 停机信号注册集：构造即注册，`wait` 消费后按首个到达信号返回。
+///
+/// 此前 gateway 唯一注册 = `ctrl_c()`（Windows CTRL_C_EVENT / Unix SIGINT），
+/// 其余真实停机源全部走默认处置 = **进程立即终止**，Step 24 全量 teardown
+/// 跳过：通道/external/LSP/PTY 子进程孤儿化、clamd 孤儿占 3310 破坏下次
+/// gateway 启动、gateway.state 残留指向死进程（cron/estop/dashboard/selfupdate/
+/// vm/ziwei 七个 CLI 读侧误指向）。补齐面：
+/// - Unix：SIGTERM（`kill` 默认 / systemd stop / docker stop）、SIGHUP
+///   （终端关闭）；
+/// - Windows：CTRL_CLOSE（点 X 关控制台）、CTRL_LOGOFF、CTRL_SHUTDOWN。
+///
+/// 平台诚实边界：
+/// - Windows CTRL_CLOSE 的 OS 清理窗 ≈5s（超时 TerminateProcess）——全量
+///   teardown（drain 30s / 通道 stop 10s）到不了，能抢到的是前段快速收尾；
+///   这不是本函数能解的平台天花板，真实保底是「不裸死」本身。
+/// - 进程加载 user32.dll（托盘 winit）时 Windows 对 CTRL_LOGOFF/CTRL_SHUTDOWN
+///   **不送达** handler（MSDN HandlerRoutine 已知限制）——注册仍保留：
+///   服务/无 GUI 会话形态可送达，CTRL_CLOSE 不受此限。
+/// - CTRL_BREAK **刻意不注册**：deployment-troubleshooting §6.3 把它定为
+///   外部硬停手段（实验验证），保留默认终止语义。
+/// - 注册失败（同类型 handler 已注册等）= `expect` fail-fast：静默丢单臂
+///   让停机面残缺不可观测，panic 至少留痕（gateway 本函数只装配一次，
+///   无冲突条件）。
+pub(crate) struct ShutdownSignalSet {
+    #[cfg(windows)]
+    close: tokio::signal::windows::CtrlClose,
+    #[cfg(windows)]
+    logoff: tokio::signal::windows::CtrlLogoff,
+    #[cfg(windows)]
+    sdown: tokio::signal::windows::CtrlShutdown,
+    #[cfg(unix)]
+    term: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    hup: tokio::signal::unix::Signal,
+}
+
+#[cfg(not(target_os = "android"))]
+impl ShutdownSignalSet {
+    /// 注册全部平台可用停机信号（ctrl_c/SIGINT 由 `wait` 内联等待）。
+    pub(crate) fn register() -> Self {
+        #[cfg(windows)]
+        return Self {
+            close: tokio::signal::windows::ctrl_close().expect("register CTRL_CLOSE handler"),
+            logoff: tokio::signal::windows::ctrl_logoff().expect("register CTRL_LOGOFF handler"),
+            sdown: tokio::signal::windows::ctrl_shutdown().expect("register CTRL_SHUTDOWN handler"),
+        };
+        #[cfg(unix)]
+        return Self {
+            term: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("register SIGTERM handler"),
+            hup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                .expect("register SIGHUP handler"),
+        };
+    }
+
+    /// 阻塞至任一停机信号到达（含 Ctrl+C/SIGINT 臂）。
+    ///
+    /// ctrl_c 的 `Err`（监听失效）也让该臂 ready → 触发停机：用户停机
+    /// 意图已明（按了 Ctrl+C / 收到信号），优雅收尾失效时停机仍优于
+    /// 静默失去停机能力（与旧 `if is_ok()` 的 Err 不停机语义相反，旧
+    /// 语义会挂死在无响应态）。
+    pub(crate) async fn wait(mut self) {
+        #[cfg(windows)]
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = self.close.recv() => {}
+                _ = self.logoff.recv() => {}
+                _ = self.sdown.recv() => {}
+            }
+        }
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = self.term.recv() => {}
+                _ = self.hup.recv() => {}
+            }
+        }
+    }
+}
