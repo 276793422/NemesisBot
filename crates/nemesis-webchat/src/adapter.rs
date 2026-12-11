@@ -165,12 +165,27 @@ fn slug_ok(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
+/// 站点 id slug：`[a-z0-9_]+`——**不含连字符**（BUG-20261211-032）。
+/// 模型名 `webchat/<site>-<variant>` 的反解（openai::split_model_id）
+/// 取首个 `-` 前为 site 段；site id 含 `-` 会被错位反解 → 装载成功、
+/// 进 /v1/models，但每次 resolve 400（配置面静默、运行面全断）。该不
+/// 变式曾在三处文档声明却从未校验，在此单点执行。
+fn site_slug_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
 impl AdapterSpec {
     /// 加载期全量校验：任一失败点名列全（Err 一次带多行）。
     pub fn validate(&self) -> Result<(), String> {
         let mut errs: Vec<String> = Vec::new();
-        if !slug_ok(&self.site.id) {
-            errs.push(format!("site.id 非法 slug: {:?}", self.site.id));
+        if !site_slug_ok(&self.site.id) {
+            errs.push(format!(
+                "site.id 非法 slug（[a-z0-9_]，不含连字符——模型名 \
+                 webchat/<site>-<variant> 按首个 '-' 反解 site 段）: {:?}",
+                self.site.id
+            ));
         }
         if self.site.name.trim().is_empty() {
             errs.push("site.name 为空".to_string());

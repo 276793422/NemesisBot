@@ -95,6 +95,35 @@ fn valid_spec_passes_all_checks() {
     spec.validate().expect("合法声明必须通过");
 }
 
+/// BUG-20261211-032 回归锁：site.id 必须不含连字符——模型名反解
+/// （openai::split_model_id 取首个 '-' 前为 site 段）会把带 '-' 的
+/// site id 错位成 site/variant 两段。旧实现 slug_ok 允许 '-'：适配器
+/// 装载成功且进 /v1/models，但每次 resolve_site_variant 400（配置面
+/// 静默、运行面全断）。变体 key 连字符仍合法（deepseek-chat 形态）。
+#[test]
+fn validate_rejects_hyphen_in_site_id_but_allows_in_variant_key() {
+    let bad_toml = valid_base_toml().replace("id = \"testsite\"", "id = \"my-site\"");
+    let bad: AdapterSpec = toml::from_str(&bad_toml).unwrap();
+    let err = bad.validate().expect_err("site.id 含连字符必须装配期拒绝");
+    assert!(err.contains("连字符"), "报错须点名连字符不变式: {err}");
+
+    // 下划线仍合法（裸站点名形态 webchat/<site> 不经过 '-' 反解）。
+    let ok_toml = valid_base_toml().replace("id = \"testsite\"", "id = \"my_site\"");
+    let ok: AdapterSpec = toml::from_str(&ok_toml).unwrap();
+    ok.validate().expect("下划线 site id 合法");
+
+    // 变体 key 含连字符仍合法（变体段取首个 '-' 后的全部）。
+    let v_toml = valid_base_toml()
+        .replace("id = \"testsite\"", "id = \"my_site\"")
+        .replace(
+            "[model_variants.chat]",
+            "[model_variants.chat]\n\n[model_variants.reasoner-x]",
+        );
+    let v: AdapterSpec = toml::from_str(&v_toml).unwrap();
+    v.validate().expect("变体 key 含连字符合法");
+    assert!(v.has_variant("reasoner-x"));
+}
+
 #[test]
 fn validate_collects_all_errors_at_once() {
     let bad = r#"
