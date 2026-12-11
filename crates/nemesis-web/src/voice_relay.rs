@@ -80,8 +80,13 @@ pub fn apply_realtime_config(realtime: &serde_json::Value) {
 pub fn init_realtime_hot(config_dir: &std::path::Path) {
     let path = config_dir.join(CHAT_CONFIG_FILENAME);
     if !path.exists() {
-        let _ = std::fs::create_dir_all(config_dir);
-        let _ = std::fs::write(&path, DEFAULT_CHAT_CONFIG);
+        // BUG-20261212-055：原子写（同 handlers/voice.rs ensure_chat_config）
+        // ——裸写失败残留空文件会永久短路重物化。
+        let _ = nemesis_utils::write_file_atomic(
+            &path.to_string_lossy(),
+            DEFAULT_CHAT_CONFIG.as_bytes(),
+            0o644,
+        );
     }
     let cfg = nemesis_utils::fsutil::read_config_string(&path)
         .ok()

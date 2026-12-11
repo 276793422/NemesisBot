@@ -307,7 +307,14 @@ pub(crate) async fn run_runtime(
             // 也不自愈），下次启动重试物化。
             let privacy = crate::taiwei_bridge::privacy_md();
             if !privacy.is_empty() {
-                let _ = std::fs::write(&taiwei_privacy, privacy);
+                // BUG-20261212-055：原子写——裸写失败残留 0 字节文件 =
+                // exists() 短路，上面要防的「空隐私声明永久驻留」恰由
+                // 写失败形态实现；原子写失败无残留，下次启动重试。
+                let _ = nemesis_utils::write_file_atomic(
+                    &taiwei_privacy.to_string_lossy(),
+                    privacy.as_bytes(),
+                    0o644,
+                );
             }
         }
         crate::taiwei_bridge::spawn_startup(&home, &taiwei_ws, common::VERSION_INFO.version);

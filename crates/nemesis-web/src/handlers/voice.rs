@@ -749,10 +749,13 @@ impl ModuleHandler for VoiceHandler {
 fn ensure_voice_config(config_dir: &std::path::Path) -> PathBuf {
     let path = config_dir.join(VOICE_CONFIG_FILENAME);
     if !path.exists() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, DEFAULT_VOICE_CONFIG);
+        // BUG-20261212-055：原子写（失败无残留，父目录 helper 内建）——裸写
+        // 失败残留 0 字节文件 = exists() 永久短路，默认模板永不物化。
+        let _ = nemesis_utils::write_file_atomic(
+            &path.to_string_lossy(),
+            DEFAULT_VOICE_CONFIG.as_bytes(),
+            0o644,
+        );
     }
     path
 }
@@ -770,10 +773,12 @@ fn read_voice_config(config_dir: &std::path::Path) -> serde_json::Value {
 fn ensure_chat_config(config_dir: &std::path::Path) -> PathBuf {
     let path = config_dir.join(CHAT_CONFIG_FILENAME);
     if !path.exists() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, DEFAULT_CHAT_CONFIG);
+        // BUG-20261212-055：原子写（同 ensure_voice_config）。
+        let _ = nemesis_utils::write_file_atomic(
+            &path.to_string_lossy(),
+            DEFAULT_CHAT_CONFIG.as_bytes(),
+            0o644,
+        );
     }
     path
 }
