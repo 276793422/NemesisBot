@@ -752,6 +752,54 @@ async fn pop3_dele_quit_really_deletes() {
     assert_eq!(store.list(&q_bot).unwrap().len(), 1, "bot 库历史信保留");
 }
 
+/// BUG-20261212-044：DELE 后**不得重编号**（RFC 1939 §3 明文禁止）——
+/// 旧实现 filter 掉 deleted 后按压缩序号取信：DELE 1 再 RETR 2 = 空号
+/// -ERR（正确应为 2 号信本身）；对已删号重复 DELE 会把无辜后继信标记
+/// 删除（filtered[1] 指到下一封）。真号语义：1 恒是原 1 号（已删 →
+/// -ERR），2 恒是原 2 号。
+#[tokio::test]
+async fn pop3_dele_does_not_renumber() {
+    let (_dir, store) = temp_store();
+    seed_two_mailboxes(&store);
+    let (port, _tx) = spawn_pop3(store.clone(), "").await;
+
+    let (mut r, mut w) = pop3_session(port).await;
+    let _ = recv_line(&mut r).await;
+    send_line(&mut w, "DELE 1").await;
+    assert!(recv_line(&mut r).await.starts_with("+OK"));
+
+    // 已删号再取 = -ERR（真号定位，不静默错位到后继）。
+    send_line(&mut w, "RETR 1").await;
+    assert!(
+        recv_line(&mut r).await.starts_with("-ERR"),
+        "已删 1 号 RETR 必须 -ERR"
+    );
+    send_line(&mut w, "DELE 1").await;
+    assert!(
+        recv_line(&mut r).await.starts_with("-ERR"),
+        "已删 1 号重复 DELE 必须 -ERR（不得误删 2 号）"
+    );
+
+    // 2 号恒是原 2 号（bot 的信）——重编号禁令的取信面回归锁。
+    send_line(&mut w, "RETR 2").await;
+    let head = recv_line(&mut r).await;
+    assert!(head.starts_with("+OK"), "RETR 2 应答：{head}");
+    let payload = read_multiline(&mut r).await;
+    assert!(
+        payload.contains("bot-body") && payload.contains("for-bot"),
+        "2 号恒为原 bot 信：{payload:?}"
+    );
+
+    // LIST 无参跳过 deleted 但保留真号（2 号行 = "2 ..."）。
+    send_line(&mut w, "LIST").await;
+    let _ = recv_line(&mut r).await; // +OK 1 <octets>
+    let listing = read_multiline(&mut r).await;
+    assert!(
+        listing.starts_with("2 "),
+        "LIST 必须保留真号（2 号行）：{listing:?}"
+    );
+}
+
 #[tokio::test]
 async fn pop3_password_gate() {
     let (_dir, store) = temp_store();
