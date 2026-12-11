@@ -323,6 +323,40 @@ fn reload_drops_pending_of_removed_rules() {
 }
 
 #[test]
+fn reload_drops_gate_state_of_removed_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.json");
+    // 三闸全 0（冷却/合并窗/per-hour 关）→ run_cycle(0) 即时投递入账
+    crate::rules::save_rules(
+        &path,
+        &[
+            rule_with("r1", "C:/logs", 0, 0, 0),
+            rule_with("r2", "C:/other", 0, 0, 0),
+        ],
+    )
+    .unwrap();
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    st.load_rules(&path);
+    st.ingest(ev("C:/logs/a.txt", 0));
+    st.ingest(ev("C:/other/b.txt", 0));
+    // 投递成功 → 两规则的冷却/小时窗闸状态入账
+    let (hits, _c, inj) = ok_injector();
+    st.run_cycle(0, false, &inj);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(st.cooldowns.contains_key("r1") && st.cooldowns.contains_key("r2"));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    crate::rules::save_rules(&path, &[rule_with("r1", "C:/logs", 0, 0, 0)]).unwrap(); // r2 消失
+    st.check_reload(&path);
+    assert!(st.cooldowns.contains_key("r1"), "存活规则闸状态保留");
+    assert!(!st.cooldowns.contains_key("r2"), "消失规则冷却必须丢弃");
+    assert!(st.hour_windows.contains_key("r1"));
+    assert!(
+        !st.hour_windows.contains_key("r2"),
+        "消失规则小时窗必须丢弃"
+    );
+}
+
+#[test]
 fn disabled_rule_ingests_but_never_delivers() {
     let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
     let mut r = rule("r1", "C:/logs");

@@ -407,6 +407,14 @@ impl ManagerState {
                         self.stats.dropped_reload += b.into_count() as u64;
                     }
                 }
+                // 闸状态对账（BUG-20261212-038）：冷却/小时窗与同文件其余
+                // per-rule 状态族同约定——规则消失即丢（pending 诚实计数、
+                // proc/sys/probe/content 语义对账均如此）。残留 = 慢泄漏
+                // （历史规则 id 集合只增不减）+ 同 id 重建静默继承旧冷却/
+                // 配额（滑动窗 ≤1h 内无解释节流）。闸内无事件载荷，免入账。
+                self.cooldowns.retain(|id, _| new_ids.contains(id.as_str()));
+                self.hour_windows
+                    .retain(|id, _| new_ids.contains(id.as_str()));
                 // proc/sys/probe/content 采样状态对账：watch 段未变的规则保留
                 // 采样进度（offset 不回退 → 不重扫历史输出不重复触发），变更/
                 // 消失的丢弃（新 pattern 重新编译、新阈值滞回基态从 normal 重置、
