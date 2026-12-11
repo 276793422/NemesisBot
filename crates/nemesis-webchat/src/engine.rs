@@ -347,7 +347,16 @@ impl Engine {
                     .default_variant_id()
                     .or_else(|| routable.first().cloned())
                     .unwrap_or_default();
-                let default_variant = self.cfg.default_variant(&spec.site.id, &fb);
+                // 单变体站点（空变体表）：缺省变体投影恒空串——assemble/
+                // resolve 同源语义（config 显式缺省对无可切变体的站点不参
+                // 与）。BUG-20261212-035（033 横扫补齐）：广告面未收敛，
+                // config 手写 default_variant 时 enable_site 会经本投影推
+                // 荐变体形态 model id，独立网关对同形态 400。
+                let default_variant = if spec.model_variants.is_empty() {
+                    String::new()
+                } else {
+                    self.cfg.default_variant(&spec.site.id, &fb)
+                };
                 let model_ids = if routable.is_empty() {
                     // 单变体站点：裸形态（gateway assemble 同款）。
                     vec![format!("webchat/{}", spec.site.id)]

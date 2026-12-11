@@ -297,4 +297,14 @@ hint = "请先登录"
     );
     let (site, variant) = engine2.resolve_site_variant("webchat/single").unwrap();
     assert_eq!((site.as_str(), variant.as_str()), ("single", ""));
+    // BUG-20261212-035：广告面同源收敛——config 手写 default_variant 时
+    // list_sites 投影恒空串（enable_site 据此推荐裸形态 model id，独立
+    // 网关同形态放行）。旧实现投影 config 值 → 推荐变体形态 → 网关 400。
+    let briefs = engine2.list_sites();
+    let brief = briefs
+        .iter()
+        .find(|b| b.id == "single")
+        .expect("single 在册");
+    assert_eq!(brief.default_variant, "", "单变体站点缺省变体投影恒空串");
+    assert_eq!(brief.model_ids, vec!["webchat/single".to_string()]);
 }
