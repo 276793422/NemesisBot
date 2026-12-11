@@ -38,8 +38,8 @@ fn to_flat_maps_roles_and_text_content() {
 }
 
 #[test]
-fn map_err_follows_http_lane_status_semantics() {
-    // 400 族 → Format 类 Unknown（"status 400: " 前缀 + 200 截断）。
+fn map_err_status_semantics_upstream_terminal_no_retry() {
+    // 400 族 → Format 类 Unknown（"status 400: " 前缀 + 200 截断）——HTTP lane 同判。
     let e = WebChatError::bad_request("未知站点");
     let m = crate::webchat_provider::map_err(&e, "webchat/deepseek-chat");
     let msg = format!("{m}");
@@ -52,10 +52,16 @@ fn map_err_follows_http_lane_status_semantics() {
     assert!(msg.contains("请先登录"), "403 原因须保留: {msg}");
     // 可重试性：403 不可重试（人工动作面重试无意义）。
     assert!(!m.is_retriable(), "Forbidden 不可重试");
-    // 502 族 → Overloaded 可重试。
+    // 502（Upstream）**刻意偏离 HTTP lane 的 Overloaded 可重试判**：
+    // webchat turn 非幂等（重试=重跑注入+发送，真站重复发送风险），
+    // 前缀化 Unknown 终态不重试、原因直达用户（map_err 文档 = 根修
+    // 真相源，2026-12-11 实测批）。
     let e = WebChatError::upstream("站点上游故障");
     let m = crate::webchat_provider::map_err(&e, "webchat/deepseek-chat");
-    assert!(m.is_retriable(), "Overloaded 可重试");
+    assert!(!m.is_retriable(), "Upstream 终态不重试");
+    let msg = format!("{m}");
+    assert!(msg.contains("webchat 驱动失败"), "原因直达用户: {msg}");
+    assert!(msg.contains("站点上游故障"), "reason 保留: {msg}");
 }
 
 #[test]
