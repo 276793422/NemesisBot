@@ -307,10 +307,19 @@ fn build_messages_with_summary() {
         false,
     );
 
-    // system + current = 2
-    assert_eq!(messages.len(), 2);
+    // system + 摘要独立 user turn + current = 3（F1 层解耦：摘要不再合并
+    // 进 system prompt，见 project_history_for_request 同款形态）。
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0].role, "system");
     assert!(
-        messages[0]
+        !messages[0]
+            .content
+            .contains("Previous conversation summary here."),
+        "system prompt 不得再携带摘要"
+    );
+    assert_eq!(messages[1].role, "user");
+    assert!(
+        messages[1]
             .content
             .contains("Previous conversation summary here.")
     );

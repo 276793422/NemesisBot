@@ -141,3 +141,88 @@ fn b17_raw_json_resolver_matches_typed_surface() {
         "agents": {"defaults": {"compact_boundary": 1}}
     }))));
 }
+
+// ---------------------------------------------------------------------------
+// （2026-12-11 压缩根本重构 F4）compact_chain_timeout_secs：链级 deadline。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn f4_serde_default_is_180_when_key_absent() {
+    let cfg: Config = serde_json::from_str("{}").expect("empty config parses");
+    assert_eq!(
+        cfg.agents.defaults.compact_chain_timeout_secs, DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS,
+        "缺键 = 缺省 180"
+    );
+    // Default impl 同源（手写 Default 不走 serde，两处必须一致）。
+    assert_eq!(
+        AgentDefaults::default().compact_chain_timeout_secs,
+        DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS
+    );
+}
+
+#[test]
+fn f4_typed_roundtrip_preserves_explicit_values() {
+    for v in [-5i64, 0, 1, 180, 3600] {
+        let src = serde_json::json!({
+            "agents": {"defaults": {"compact_chain_timeout_secs": v}}
+        });
+        let cfg: Config = serde_json::from_value(src).expect("parses");
+        assert_eq!(cfg.agents.defaults.compact_chain_timeout_secs, v);
+        // round-trip：显式值（尤其 0=关）不得被缺省覆盖。
+        let out = serde_json::to_value(&cfg).expect("serializes");
+        assert_eq!(
+            out["agents"]["defaults"]["compact_chain_timeout_secs"]
+                .as_i64()
+                .expect("typed i64 survives roundtrip"),
+            v,
+            "显式 {v} 必须在 save roundtrip 后保留"
+        );
+    }
+}
+
+#[test]
+fn f4_raw_json_resolver_matches_typed_surface() {
+    // 缺 config / 缺 agents / 缺 defaults / 缺键 → 缺省 180。
+    assert_eq!(
+        resolve_compact_chain_timeout_secs(None),
+        DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS as u64
+    );
+    assert_eq!(
+        resolve_compact_chain_timeout_secs(Some(&serde_json::json!({}))),
+        DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS as u64
+    );
+    assert_eq!(
+        resolve_compact_chain_timeout_secs(Some(&serde_json::json!({
+            "agents": {}
+        }))),
+        DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS as u64
+    );
+    // 显式值透传；0 = 关（显式 opt-out）。
+    assert_eq!(
+        resolve_compact_chain_timeout_secs(Some(&serde_json::json!({
+            "agents": {"defaults": {"compact_chain_timeout_secs": 0}}
+        }))),
+        0
+    );
+    assert_eq!(
+        resolve_compact_chain_timeout_secs(Some(&serde_json::json!({
+            "agents": {"defaults": {"compact_chain_timeout_secs": 60}}
+        }))),
+        60
+    );
+    // 负数 → 按缺省（负数不得关闭安全网——与 keep_recent_tokens 的
+    // 负→0 分工刻意：那是关降级路径，这里是关保险）。
+    assert_eq!(
+        resolve_compact_chain_timeout_secs(Some(&serde_json::json!({
+            "agents": {"defaults": {"compact_chain_timeout_secs": -7}}
+        }))),
+        DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS as u64
+    );
+    // 类型怪（字符串）→ 缺省，不炸。
+    assert_eq!(
+        resolve_compact_chain_timeout_secs(Some(&serde_json::json!({
+            "agents": {"defaults": {"compact_chain_timeout_secs": "off"}}
+        }))),
+        DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS as u64
+    );
+}

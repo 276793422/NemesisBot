@@ -634,6 +634,43 @@ fn default_compact_keep_recent_tokens() -> i64 {
     DEFAULT_COMPACT_KEEP_RECENT_TOKENS
 }
 
+/// （2026-12-11 上下文压缩根本重构 F4）压缩链级 deadline 缺省（秒）。
+/// 单次摘要调用的内层界是 agent 侧 `AUX_SUMMARY_TIMEOUT`（300s）；本键
+/// 约束**整条链**（multipart 两段+merge、增量两段顺序链）的总墙钟——
+/// 压缩不该有把轮子 inline 绑死十几分钟的权力（BUG-20261211-023 直接
+/// 死因）。
+pub const DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS: i64 = 180;
+
+/// [`DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS`] 的 serde 缺省函数形态。
+fn default_compact_chain_timeout_secs() -> i64 {
+    DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS
+}
+
+/// raw config JSON 读取 `agents.defaults.compact_chain_timeout_secs`
+/// （压缩链级 deadline，秒）。
+///
+/// 与 [`resolve_compact_keep_recent_tokens`] 同模式——AgentLoop compact
+/// 域 fresh-read raw JSON，键路径与缺省值必须和 typed 字段单源，这里就是
+/// 那个单源。缺键/缺段/非数 → 缺省 180；**0 = 关**（显式 opt-out）；
+/// 负数无语义 → 按缺省（**负数不得关闭安全网**——与
+/// keep_recent_tokens 的负→0 分工刻意：那是关降级路径，这里是关保险）。
+pub fn resolve_compact_chain_timeout_secs(cfg: Option<&serde_json::Value>) -> u64 {
+    cfg.and_then(|v| {
+        v.get("agents")?
+            .get("defaults")?
+            .get("compact_chain_timeout_secs")?
+            .as_i64()
+    })
+    .map(|n| {
+        if n < 0 {
+            DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS as u64
+        } else {
+            n as u64
+        }
+    })
+    .unwrap_or(DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS as u64)
+}
+
 /// raw config JSON 读取 `agents.defaults.compact_keep_recent_tokens`。
 ///
 /// AgentLoop 的 compact 域走 fresh-read raw JSON（同 `current_max_tokens`

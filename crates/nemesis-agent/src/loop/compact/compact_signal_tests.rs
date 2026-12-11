@@ -45,6 +45,22 @@ fn turn(role: &str, content: &str) -> crate::types::ConversationTurn {
     }
 }
 
+/// 工具往返对：assistant(tool_calls=[id]) + tool(id)。投影后的
+/// repair_tool_message_pairs 会丢弃孤儿 tool（无匹配 assistant 调用），
+/// 尾段工具测试必须成对构造。
+fn tool_pair(id: &str, answer: &str, result: &str) -> Vec<crate::types::ConversationTurn> {
+    let mut a = turn("assistant", answer);
+    a.tool_calls = vec![crate::types::ToolCallInfo {
+        id: id.to_string(),
+        name: "exec".to_string(),
+        arguments: "{}".to_string(),
+    }];
+    let mut t = turn("tool", result);
+    t.tool_call_id = Some(id.to_string());
+    t.tool_name = Some("exec".to_string());
+    vec![a, t]
+}
+
 /// 计数 + 队列回复的 mock provider：队列按序消费；耗尽 → Err fallback。
 /// 计数器是 `Arc` 共享的（agent_loop 把 provider 装箱成 trait object 后
 /// 具体类型被抹掉——断言「守卫暂停后 provider 不再被调」走共享计数器）。
@@ -109,6 +125,43 @@ fn keep_tokens_config(tag: &str, keep: usize) -> std::path::PathBuf {
         &path,
         serde_json::json!({
             "agents": {"defaults": {"compact_keep_recent_tokens": keep}},
+            "model_list": [{"model_name": "test-model", "context_window": 100}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+/// keep + per-model `summarizer_prefix_reuse: true` 配置（F3 grounding
+/// multipart 形态用——false/缺省走 bare 单调用形态）。
+fn prefix_reuse_config(tag: &str, keep: usize) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "nemesis_test_compact_prefix_reuse_{tag}_{}.json",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "agents": {"defaults": {"compact_keep_recent_tokens": keep}},
+            "model_list": [{"model_name": "test-model", "context_window": 100, "summarizer_prefix_reuse": true}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+/// keep + F4 链级 deadline（`compact_chain_timeout_secs`）配置。
+fn chain_timeout_config(tag: &str, keep: usize, secs: i64) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "nemesis_test_compact_chain_to_{tag}_{}.json",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "agents": {"defaults": {"compact_keep_recent_tokens": keep, "compact_chain_timeout_secs": secs}},
             "model_list": [{"model_name": "test-model", "context_window": 100}]
         })
         .to_string(),
@@ -698,9 +751,9 @@ async fn b2_effective_summary_adopted_and_counter_resets() {
     let cache = instance
         .get_summary_cache()
         .expect("有效摘要（省幅 83% ≥ 5%）被采用");
-    // user-first 钳制：raw=8（预算只装 a8）回退到最近 user（7），尾巴
-    // 保留 [u7, a8] 最后一组问答。
-    assert_eq!(cache.covers_up_to, 7);
+    // F2（钳制删除）：raw=8（预算只装 a8）直接采纳，尾段以 assistant
+    // 开头合法（wire 首条非 system = 摘要 user turn）。
+    assert_eq!(cache.covers_up_to, 8);
     assert_eq!(cache.text, "SUMMARY");
     let np = agent_loop
         .compact_state
@@ -776,8 +829,8 @@ async fn b2_baseline_is_estimate_axis_not_inflated_provider_signal() {
         .maybe_update_summary(&instance, "s", "web", "c", true)
         .await;
     let cache = instance.get_summary_cache().expect("有效摘要不被误弃");
-    // user-first 钳制：raw=8 回退到最近 user（7），尾巴保留 [u7, a8]。
-    assert_eq!(cache.covers_up_to, 7);
+    // F2（钳制删除）：raw=8 直接采纳（尾首 assistant 合法）。
+    assert_eq!(cache.covers_up_to, 8);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let _ = std::fs::remove_file(&cfg_path);
 }
@@ -1015,9 +1068,10 @@ async fn noop_prefix_gate_blocks_then_opens_as_history_grows() {
         "空转不计失败（旧代码此处 +1，两轮烧掉 stuck 闩）"
     );
 
-    // 历史长过尾巴预算（3 组问答）→ 闸门放开，摘要发生。user-first 钳制
-    // 下可折叠区必须含至少一组完整问答：keep=30 边界到 4（保留 [a4,u5,a6]
-    // 30 tok），钳制回退到最近 user（3）→ 折叠区 [system, u1, a2] 含问答。
+    // 历史长过尾巴预算（3 组问答）→ 闸门放开，摘要发生。F2（钳制删除）
+    // 后边界到 4（保留 [a4, u5, a6] 30 tok），折叠区 [system, u1, a2, u3]
+    // 含问答——尾段以 assistant 开头合法（wire 首条非 system = 摘要
+    // user turn）。
     instance.set_history(vec![
         turn("system", &huge_system),
         turn("user", &"x".repeat(40)),
@@ -1036,7 +1090,7 @@ async fn noop_prefix_gate_blocks_then_opens_as_history_grows() {
         "边界前进到含问答的有效轮后闸门放开，摘要调用发生"
     );
     let cache = instance.get_summary_cache().expect("有效前进 → 摘要被采用");
-    assert_eq!(cache.covers_up_to, 3);
+    assert_eq!(cache.covers_up_to, 4);
     let failures_after = agent_loop
         .compact_state
         .lock()
@@ -1288,10 +1342,10 @@ async fn round_top_uses_standard_trigger_even_boundary_on() {
         "83 ≥ 标准触发位 75 → 中途压缩照常发生"
     );
     let cache = instance.get_summary_cache().expect("标准触发位之上应压缩");
-    // keep=10 只装最后一条（10 tok），raw 边界 = len-1 = 8；但中途轴 user
-    // 边界回退到不越过最后一条 user（idx 7）——当前交换（user+assistant 回
-    // 复）必须留在逐字尾部，否则下一请求 assistant 开头（anthropic 400）。
-    assert_eq!(cache.covers_up_to, 7);
+    // keep=10 只装最后一条（10 tok），raw 边界 = len-1 = 8；F2（钳制删除）
+    // 后 8 直接采纳——旧「中途轴 user 边界」（user-first 钳制）已随层解耦
+    // 删除：当前交换折进摘要合法（wire 首条非 system = 摘要 user turn）。
+    assert_eq!(cache.covers_up_to, 8);
     assert_eq!(cache.text, "SUMMARY");
     let _ = std::fs::remove_file(&cfg_path);
 }
@@ -1341,11 +1395,12 @@ async fn mid_turn_user_boundary_skips_when_only_system_foldable() {
     let _ = std::fs::remove_file(&cfg_path);
 }
 
-/// 中途轴 user 边界 · 正常折叠形态：多轮交换后停在当前 user 消息之前——
-/// 老交换折进摘要、当前交换（user+assistant）留在逐字尾部，投影后首条
-/// 非 system 消息恒为 user。
+/// 中途轴折叠 · F2（user-first 钳制删除）后正常形态：折叠边界只对
+/// 「省多少」负责，可越过最后一条 user——u3 折进摘要，尾段仅剩
+/// assistant 起头的 a3。投影后首条非 system 消息 = 摘要独立 user turn
+/// （F1 层解耦），wire 恒合法，无需数据层迁就。
 #[tokio::test]
-async fn mid_turn_user_boundary_folds_old_exchanges_keeps_current() {
+async fn mid_turn_boundary_folds_through_last_exchange() {
     let (provider, calls) = QueueProvider::boxed(vec![Ok("SUMMARY".to_string())]);
     let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
     let agent_loop = AgentLoop::new_bus(
@@ -1377,8 +1432,8 @@ async fn mid_turn_user_boundary_folds_old_exchanges_keeps_current() {
     assert_eq!(calls.load(Ordering::SeqCst), 1, "超阈值 → 中途压缩发生");
     let cache = instance.get_summary_cache().expect("应折叠老交换");
     assert_eq!(
-        cache.covers_up_to, 5,
-        "折叠停在最后一条 user（idx 5）之前：u3/a3 留在尾部"
+        cache.covers_up_to, 6,
+        "折叠越过最后一条 user（idx 5）：u3 折进摘要，尾段仅 assistant 起头的 a3（F1 后合法 wire）"
     );
     let projected = crate::r#loop::compact::project_history_for_request(
         &instance.get_history(),
@@ -1390,17 +1445,17 @@ async fn mid_turn_user_boundary_folds_old_exchanges_keeps_current() {
             .find(|t| t.role != "system")
             .map(|t| t.role.as_str()),
         Some("user"),
-        "投影后首条非 system 消息必须是 user（assistant 开头 = anthropic 400 形态）"
+        "投影后首条非 system 消息必须是 user（摘要独立 turn 保证——尾段 assistant 开头不再 400）"
     );
     let _ = std::fs::remove_file(&cfg_path);
 }
 
-/// force 应急链 user-first 钳制：上下文错误环的折叠同样无条件回退到
-/// ≤ new_c 的最近 user 轮（轴无关，2026-11-27 live 400 根修同款规则）。
-/// raw_c=7（tail 8 > SMALL_K_FORCE，history[7]=tool 回退到 assistant 6）
-/// → 最近 user ≤ 6 = idx 5 → covers=5，重试请求以 user 开头。
+/// force 应急链 · F2（user-first 钳制删除）：折叠边界 = token_budget +
+/// tool_safe，assistant 起头尾段合法。raw_c=7（tail 8 > SMALL_K_FORCE，
+/// history[7]=tool → tool_safe 回退到 6）→ covers=6，尾段 = [a3(idx6),
+/// tool, tool]。重试请求以摘要独立 user turn 开头，恒合法。
 #[tokio::test]
-async fn force_clamps_to_user_boundary() {
+async fn force_follows_tool_safe_boundary() {
     let (provider, _calls) = QueueProvider::boxed(vec![Ok("FSUM".to_string())]);
     let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
     let agent_loop = AgentLoop::new_bus(
@@ -1430,8 +1485,8 @@ async fn force_clamps_to_user_boundary() {
     assert!(advanced, "有可推进内容 → 已发起摘要");
     let cache = instance.get_summary_cache().expect("force 应推进 covers");
     assert_eq!(
-        cache.covers_up_to, 5,
-        "折叠回退到最后一条 user（idx 5），u5 之后留在尾部——重试请求 user 开头"
+        cache.covers_up_to, 6,
+        "tool_safe 回退到 6 即最终边界（钳制已删，F2）——尾段 [a3, tool, tool] assistant 起头合法"
     );
 }
 
@@ -1563,8 +1618,8 @@ async fn success_adoption_clears_failure_axis_no_latch_on_successive_successes()
     assert_eq!(instance.get_summary_cache().unwrap().covers_up_to, 7);
 
     // 轮 2：历史增长 2 轮（边界可前进）→ 重新锚定 → 触发 → tick 不再把
-    // 上轮成功误记账（修复点）→ 摘要再成功。user-first 钳制：raw=9（assistant）
-    // 回退到最近 user（8），尾巴保留 [u8, a9]。
+    // 上轮成功误记账（修复点）→ 摘要再成功。F2 钳制删除：raw=9（assistant）
+    // 不回退，covers=9，尾段仅 [a9]（assistant 起头，F1 后合法）。
     let mut hist = instance.get_history();
     hist.push(turn("user", &"x".repeat(40)));
     hist.push(turn("assistant", &"x".repeat(40)));
@@ -1573,7 +1628,7 @@ async fn success_adoption_clears_failure_axis_no_latch_on_successive_successes()
     agent_loop
         .maybe_update_summary(&instance, "s", "web", "c", true)
         .await;
-    assert_eq!(instance.get_summary_cache().unwrap().covers_up_to, 8);
+    assert_eq!(instance.get_summary_cache().unwrap().covers_up_to, 9);
 
     // 轮 3：同构再一轮——旧代码此处 tick failures=2 置闩、provider 不被调。
     let mut hist = instance.get_history();
@@ -1852,6 +1907,660 @@ async fn deadman_rescue_low_water_gated_and_cooldown_expiry_retries() {
         calls.load(Ordering::SeqCst),
         4,
         "高水位+冷却到期 → 救援真实发起（1 尝试 + 1 Err 重试）"
+    );
+    let _ = std::fs::remove_file(&cfg_path);
+}
+
+// ---------------------------------------------------------------------------
+// 层解耦修复（BUG-20261211-023 / F1-F5）
+// ---------------------------------------------------------------------------
+
+/// F1 投影层解耦 · 事故几何：covers 越过最后一条 user、尾段 = 无 user 的
+/// 长工具尾。投影后 out[0] = system 逐字节原样（不含摘要）、out[1] =
+/// 摘要独立 user turn、尾段逐字节保留——wire 的第一条非 system 消息结构性
+/// 恒为 user，与尾段几何无关。无 system 变体：摘要 turn 打头（out[0] =
+/// user），无合成 system。
+#[test]
+fn f1_projection_user_first_with_userless_tool_tail() {
+    // 尾段 = 连续两组工具往返（无 user——事故几何）；成对构造否则 repair
+    // 会把孤儿 tool 丢掉（Pass 1），无法检验「无 user 尾」本身。
+    let mut history = vec![
+        turn("system", "SYS-PROMPT"),
+        turn("user", "u1"),
+        turn("assistant", "a1"),
+        turn("user", "u2"),
+    ];
+    history.extend(tool_pair("c1", "a2", "t1"));
+    history.extend(tool_pair("c2", "a3", "t2"));
+    let projected =
+        crate::r#loop::compact::project_history_for_request(&history, Some(("OLDSUM", 4)));
+    assert_eq!(projected[0].role, "system");
+    assert_eq!(
+        projected[0].content, "SYS-PROMPT",
+        "system 逐字节原样（不再合并摘要）"
+    );
+    assert!(
+        !projected[0].content.contains("Summary"),
+        "system prompt 不含摘要标记"
+    );
+    assert_eq!(projected[1].role, "user");
+    assert!(
+        projected[1]
+            .content
+            .starts_with("## Summary of Previous Conversation"),
+        "摘要 = 紧跟 system 的独立 user turn"
+    );
+    assert!(projected[1].content.contains("OLDSUM"));
+    // covers=4 → 尾段 = [a2, tool c1, a3, tool c2]（无 user——事故几何）
+    // 逐字节保留、工具对完好（assistant 调用与 tool 结果都在场）。
+    let tail = &projected[2..];
+    assert_eq!(tail.len(), 4);
+    assert_eq!(tail[0].role, "assistant");
+    assert_eq!(tail[0].content, "a2");
+    assert_eq!(tail[1].role, "tool");
+    assert_eq!(tail[1].content, "t1");
+    assert_eq!(tail[2].content, "a3");
+    assert_eq!(tail[3].content, "t2");
+
+    // 无 system 变体：摘要 turn 打头，无合成 system。
+    let no_sys = vec![turn("user", "u1"), turn("assistant", "a1")];
+    let projected2 =
+        crate::r#loop::compact::project_history_for_request(&no_sys, Some(("NOSUM", 1)));
+    assert_eq!(projected2[0].role, "user");
+    assert!(
+        projected2[0]
+            .content
+            .starts_with("## Summary of Previous Conversation")
+    );
+    assert!(projected2[0].content.contains("NOSUM"));
+    assert_eq!(projected2[1].role, "assistant");
+    assert_eq!(projected2[1].content, "a1");
+}
+
+/// 计数 + 队列回复 + 捕获请求 wire 的 mock provider（F3 增量链 wire 断言用）。
+struct CaptureProvider {
+    replies: std::sync::Mutex<std::collections::VecDeque<Result<String, String>>>,
+    calls: Arc<AtomicUsize>,
+    requests: Arc<std::sync::Mutex<Vec<Vec<LlmMessage>>>>,
+}
+
+impl CaptureProvider {
+    fn boxed(
+        replies: Vec<Result<String, String>>,
+    ) -> (
+        Box<dyn LlmProvider>,
+        Arc<AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<Vec<LlmMessage>>>>,
+    ) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Box::new(Self {
+                replies: std::sync::Mutex::new(replies.into()),
+                calls: Arc::clone(&calls),
+                requests: Arc::clone(&requests),
+            }),
+            calls,
+            requests,
+        )
+    }
+}
+
+#[async_trait]
+impl LlmProvider for CaptureProvider {
+    async fn chat(
+        &self,
+        _model: &str,
+        messages: Vec<LlmMessage>,
+        _options: Option<crate::types::ChatOptions>,
+        _tools: Vec<crate::types::ToolDefinition>,
+    ) -> Result<LlmResponse, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests.lock().unwrap().push(messages);
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err("queue exhausted".to_string()))?;
+        Ok(LlmResponse {
+            finish_reason: None,
+            escalated_to: None,
+            content: reply,
+            tool_calls: Vec::new(),
+            finished: true,
+            reasoning_content: None,
+            usage: None,
+            raw_request_body: None,
+            raw_response_body: None,
+        })
+    }
+}
+
+/// F3 单调用增量链：existing 非空 + 非 grounding + 切片 ≤10 条有效 → 1 次
+/// UPDATE 调用。wire = 单 user 消息（切片正文数据化 + 指令内嵌旧摘要），
+/// **不含切片外内容**（不再全前缀重摘）；采纳 covers 前进。
+#[tokio::test]
+async fn f3_incremental_single_call_embeds_old_summary_not_full_prefix() {
+    // 已覆盖段 45 字符（≈11 tok）：x*35 + 标记；新增段 41 字符（≈10 tok）。
+    let covered = |m: &str| turn("user", &format!("{}{m}", "x".repeat(35)));
+    let new_turn = |m: &str, role: &str| turn(role, &format!("{}{m}", "x".repeat(36)));
+    let mut instance = AgentInstance::new(test_config());
+    instance.set_context_window(100); // threshold = 75
+    instance.set_history(vec![
+        turn("system", "system prompt!"),
+        covered("COVERED-U1"),
+        turn("assistant", &"x".repeat(40)),
+        covered("COVERED-U2"),
+        turn("assistant", &"x".repeat(40)),
+        covered("COVERED-U3"),
+        turn("assistant", &"x".repeat(40)),
+        covered("COVERED-U4"),
+        turn("assistant", &"x".repeat(40)),
+    ]); // est ≈ 3 + 8×11 = 91 ≥ 75 → 轮 1 触发（existing 空 = 全前缀首次折叠）
+
+    let (provider, calls, requests) =
+        CaptureProvider::boxed(vec![Ok("OLD-SUM".to_string()), Ok("NEW-SUM".to_string())]);
+    let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
+    let agent_loop = AgentLoop::new_bus(
+        provider,
+        test_config(),
+        outbound_tx,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    let cfg_path = keep_tokens_config("f3single", 10);
+    agent_loop.set_config_path(cfg_path.clone());
+
+    // 轮 1：existing 空 → 全前缀 bare 单调用，covers=8。
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(instance.get_summary_cache().unwrap().covers_up_to, 8);
+
+    // 轮 2：新增 8 轮（tail ≈ 80 ≥ 75 触发；keep=10 → 边界推进到 16）。
+    let mut hist = instance.get_history();
+    for i in 1..=4 {
+        hist.push(new_turn(&format!("NEWU{i}"), "user"));
+        hist.push(new_turn(&format!("NEWA{i}"), "assistant"));
+    }
+    instance.set_history(hist);
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "增量链单调用（非 3 调用全前缀重摘）"
+    );
+    let cache = instance.get_summary_cache().expect("增量摘要被采纳");
+    assert_eq!(cache.covers_up_to, 16, "covers 越过全部新增轮");
+    assert_eq!(cache.text, "NEW-SUM");
+
+    // wire 断言：第 2 次调用 = 单 user 消息，含切片正文 + 旧摘要指令，
+    // 不含切片外内容。
+    let wire = &requests.lock().unwrap()[1];
+    assert_eq!(wire.len(), 1, "增量 wire = 单 user 消息（裸串接形态）");
+    assert_eq!(wire[0].role, "user");
+    let content = &wire[0].content;
+    assert!(content.contains("上一版摘要"), "UPDATE 指令携带旧摘要");
+    assert!(content.contains("OLD-SUM"), "旧摘要内嵌指令（非前置拼接）");
+    assert!(
+        content.contains("NEWU1") && content.contains("NEWU4"),
+        "切片正文在场"
+    );
+    assert!(!content.contains("NEWA4"), "逐字尾部（NEWA4）不进折叠切片");
+    assert!(
+        !content.contains("COVERED-U1") && !content.contains("COVERED-U4"),
+        "不含切片外内容——不再全前缀重摘"
+    );
+
+    // grounding 计数：增量采纳 +1。
+    let sg = agent_loop
+        .compact_state
+        .lock()
+        .get("s")
+        .unwrap()
+        .since_grounding;
+    assert_eq!(sg, 1, "增量采纳 +1（未达校准点继续增量）");
+    let _ = std::fs::remove_file(&cfg_path);
+}
+
+/// F3 两段链：切片 >10 条有效 → 对半分 2 次顺序 UPDATE（无 merge 调用）；
+/// 第二调用的指令内嵌第一响应（running 摘要）。
+#[tokio::test]
+async fn f3_incremental_two_call_chain() {
+    let new_turn = |m: &str, role: &str| turn(role, &format!("{}{m}", "x".repeat(36)));
+    let mut instance = AgentInstance::new(test_config());
+    instance.set_context_window(100);
+    instance.set_history(vec![
+        turn("system", "system prompt!"),
+        turn("user", &"x".repeat(40)),
+        turn("assistant", &"x".repeat(40)),
+        turn("user", &"x".repeat(40)),
+        turn("assistant", &"x".repeat(40)),
+        turn("user", &"x".repeat(40)),
+        turn("assistant", &"x".repeat(40)),
+        turn("user", &"x".repeat(40)),
+        turn("assistant", &"x".repeat(40)),
+    ]);
+
+    let (provider, calls, requests) = CaptureProvider::boxed(vec![
+        Ok("OLD-SUM".to_string()),
+        Ok("CHAIN-HEAD".to_string()),
+        Ok("CHAIN-FINAL".to_string()),
+    ]);
+    let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
+    let agent_loop = AgentLoop::new_bus(
+        provider,
+        test_config(),
+        outbound_tx,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    let cfg_path = keep_tokens_config("f3chain", 10);
+    agent_loop.set_config_path(cfg_path.clone());
+
+    // 轮 1：首次折叠（covers=8）。
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+    assert_eq!(instance.get_summary_cache().unwrap().covers_up_to, 8);
+
+    // 轮 2：新增 12 轮（切片 valid 12 > 10 → 两段链）。
+    let mut hist = instance.get_history();
+    for i in 1..=6 {
+        hist.push(new_turn(&format!("NU{i}"), "user"));
+        hist.push(new_turn(&format!("NA{i}"), "assistant"));
+    }
+    instance.set_history(hist);
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "两段链 = 2 次调用（无 merge）"
+    );
+    let cache = instance.get_summary_cache().expect("链摘要被采纳");
+    assert_eq!(cache.covers_up_to, 20);
+    assert_eq!(cache.text, "CHAIN-FINAL", "链终值 = 第二响应");
+
+    let reqs = requests.lock().unwrap();
+    let wire1_content = &reqs[1][0].content;
+    assert!(
+        wire1_content.contains("NU1") && wire1_content.contains("NU3"),
+        "第一段 = 前半切片（NA3 落后半，对半分界在 NU3|NA3 之间）"
+    );
+    assert!(
+        wire1_content.contains("OLD-SUM"),
+        "第一段 existing = 旧摘要"
+    );
+    let wire2_content = &reqs[2][0].content;
+    assert!(
+        wire2_content.contains("NA3") && wire2_content.contains("NU6"),
+        "第二段 = 后半切片（NA6 留逐字尾部不进切片）"
+    );
+    assert!(
+        wire2_content.contains("CHAIN-HEAD"),
+        "第二段 existing = 第一响应"
+    );
+    assert!(
+        !wire2_content.contains("NU1") && !wire2_content.contains("NA6"),
+        "第二段不含前半切片、不含逐字尾部"
+    );
+    let _ = std::fs::remove_file(&cfg_path);
+}
+
+/// F3 grounding 节奏：since_grounding 达 COMPACT_GROUNDING_EVERY_ADOPTIONS →
+/// 强制全前缀校准（prefix_reuse 形态 = multipart 3 调用，wire 含最早覆盖轮），
+/// 采纳后计数归零；随后增量采纳 1 调用 +1。
+#[tokio::test]
+async fn f3_grounding_cadence_full_prefix_then_reset() {
+    let new_turn = |m: &str, role: &str| turn(role, &format!("{}{m}", "x".repeat(36)));
+    let mut instance = AgentInstance::new(test_config());
+    instance.set_context_window(100);
+    // system + 8 已覆盖轮 + 12 新增轮；预置摘要 covers=8。
+    let mut history = vec![turn("system", "system prompt!")];
+    for i in 1..=4 {
+        history.push(turn("user", &format!("{}COVERED-U{i}", "x".repeat(30))));
+        history.push(turn("assistant", &"x".repeat(40)));
+    }
+    instance.set_history(history);
+    instance.set_summary_cache(Some(crate::instance::SummaryCache {
+        covers_up_to: 8,
+        text: "OLD-SUM".to_string(),
+    }));
+
+    let (provider, calls, requests) = CaptureProvider::boxed(vec![
+        Ok("P1".to_string()),
+        Ok("P2".to_string()),
+        Ok("MERGED".to_string()),
+        Ok("INC".to_string()),
+    ]);
+    let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
+    let agent_loop = AgentLoop::new_bus(
+        provider,
+        test_config(),
+        outbound_tx,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    let cfg_path = prefix_reuse_config("f3ground", 10);
+    agent_loop.set_config_path(cfg_path.clone());
+    // 预置校准点：since_grounding = 8。
+    {
+        let mut states = agent_loop.compact_state.lock();
+        let st = states.entry("s".to_string()).or_default();
+        st.since_grounding = COMPACT_GROUNDING_EVERY_ADOPTIONS;
+    }
+
+    // 轮 1：12 条新增（tail 120 ≥ 75 触发）→ grounding 全前缀 multipart。
+    let mut hist = instance.get_history();
+    for i in 1..=6 {
+        hist.push(new_turn(&format!("GU{i}"), "user"));
+        hist.push(new_turn(&format!("GA{i}"), "assistant"));
+    }
+    instance.set_history(hist);
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "grounding 校准 = multipart 3 调用"
+    );
+    let cache = instance.get_summary_cache().unwrap();
+    assert_eq!(cache.covers_up_to, 20);
+    assert_eq!(cache.text, "MERGED");
+    // 全前缀 wire：part1 含最早覆盖轮（与增量切片的本质区别）。
+    {
+        let reqs = requests.lock().unwrap();
+        let w1 = reqs[0]
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<String>();
+        assert!(
+            w1.contains("COVERED-U1"),
+            "grounding 重摘全前缀（含最早覆盖轮）"
+        );
+    }
+    let sg = agent_loop
+        .compact_state
+        .lock()
+        .get("s")
+        .unwrap()
+        .since_grounding;
+    assert_eq!(sg, 0, "grounding 采纳后归零");
+
+    // 轮 2：再 8 条 → 增量单调用，计数 +1。
+    let mut hist = instance.get_history();
+    for i in 1..=4 {
+        hist.push(new_turn(&format!("HU{i}"), "user"));
+        hist.push(new_turn(&format!("HA{i}"), "assistant"));
+    }
+    instance.set_history(hist);
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 4, "增量 = 单调用");
+    assert_eq!(instance.get_summary_cache().unwrap().text, "INC");
+    let sg = agent_loop
+        .compact_state
+        .lock()
+        .get("s")
+        .unwrap()
+        .since_grounding;
+    assert_eq!(sg, 1, "增量采纳 +1");
+    let _ = std::fs::remove_file(&cfg_path);
+}
+
+/// F4 链级 deadline fail-open：极小 timeout + 慢 provider → 整链超时放弃
+/// （None 走失败臂：covers 不动、墙钟 ≈ timeout；failure 计数在下一轮 ⑩
+/// 处按「摘要无效果」入账——连续两轮超时后 consecutive_failures == 1）；
+/// timeout=0 = 不包裹（慢调用完整跑完、摘要正常采用）。
+#[tokio::test]
+async fn f4_chain_deadline_fail_open_and_zero_disables() {
+    struct SlowProvider {
+        delay_ms: u64,
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl LlmProvider for SlowProvider {
+        async fn chat(
+            &self,
+            _model: &str,
+            _messages: Vec<LlmMessage>,
+            _options: Option<crate::types::ChatOptions>,
+            _tools: Vec<crate::types::ToolDefinition>,
+        ) -> Result<LlmResponse, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+            Ok(LlmResponse {
+                finish_reason: None,
+                escalated_to: None,
+                content: "SLOW-SUM".to_string(),
+                tool_calls: Vec::new(),
+                finished: true,
+                reasoning_content: None,
+                usage: None,
+                raw_request_body: None,
+                raw_response_body: None,
+            })
+        }
+    }
+    let mk_history = |instance: &AgentInstance| {
+        let mut h = vec![turn("system", "system prompt!")];
+        for _ in 0..4 {
+            h.push(turn("user", &"x".repeat(40)));
+            h.push(turn("assistant", &"x".repeat(40)));
+        }
+        instance.set_history(h);
+    };
+
+    // 臂 1：timeout=1s，provider 慢 3s → 链超时放弃。
+    let calls1 = Arc::new(AtomicUsize::new(0));
+    let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
+    let agent_loop = AgentLoop::new_bus(
+        Box::new(SlowProvider {
+            delay_ms: 3000,
+            calls: Arc::clone(&calls1),
+        }),
+        test_config(),
+        outbound_tx,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    let cfg_to = chain_timeout_config("f4to", 10, 1);
+    agent_loop.set_config_path(cfg_to.clone());
+    let mut instance = AgentInstance::new(test_config());
+    instance.set_context_window(100);
+    mk_history(&instance);
+
+    let started = std::time::Instant::now();
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        calls1.load(Ordering::SeqCst),
+        2,
+        "两轮都真实发起（链每轮重试）"
+    );
+    assert!(
+        instance.get_summary_cache().is_none(),
+        "超时放弃：covers 不推进"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "链在 deadline 处放弃（两轮各 ≈1s，慢调用 3s 未拖满）"
+    );
+    // failure 入账走下一轮 ⑩（summarize_was_ineffective(last=signal,
+    // signal) = 无进展）——单轮超时后为 0，连续两轮后 == 1。
+    let failures = agent_loop
+        .compact_state
+        .lock()
+        .get("s")
+        .unwrap()
+        .consecutive_failures;
+    assert_eq!(failures, 1, "连续两轮超时 → 失败轴入账 1");
+
+    // 臂 2：timeout=0（关）→ 不包裹，慢调用完整跑完、摘要采用。
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let (outbound_tx2, _) = tokio::sync::mpsc::channel(16);
+    let agent_loop2 = AgentLoop::new_bus(
+        Box::new(SlowProvider {
+            delay_ms: 500,
+            calls: Arc::clone(&calls2),
+        }),
+        test_config(),
+        outbound_tx2,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    let cfg_off = chain_timeout_config("f4off", 10, 0);
+    agent_loop2.set_config_path(cfg_off.clone());
+    let mut instance2 = AgentInstance::new(test_config());
+    instance2.set_context_window(100);
+    mk_history(&instance2);
+    agent_loop2
+        .maybe_update_summary(&instance2, "s", "web", "c", true)
+        .await;
+    let cache = instance2
+        .get_summary_cache()
+        .expect("timeout=0 不包裹：慢摘要正常采用");
+    assert_eq!(cache.text, "SLOW-SUM");
+    let _ = std::fs::remove_file(&cfg_to);
+    let _ = std::fs::remove_file(&cfg_off);
+}
+
+/// 事故几何 e2e（验收锚）：covers 后为无 user 的长工具尾 + 压力过线 →
+/// covers 越过最后一条 user 真实前进（不再被钳回 covers+1 自旋）；链
+/// 单调用（非 3 调用同窗口重摘）。
+#[tokio::test]
+async fn incident_geometry_userless_tool_tail_advances_and_single_call() {
+    let mut history = vec![turn("system", "system prompt!")];
+    for _ in 0..2 {
+        history.push(turn("user", &"x".repeat(40)));
+        history.push(turn("assistant", &"x".repeat(40)));
+    }
+    for i in 0..7 {
+        history.push(turn("tool", &format!("{}TOOL{i}", "x".repeat(32))));
+    }
+    let mut instance = AgentInstance::new(test_config());
+    instance.set_context_window(100); // threshold = 75
+    instance.set_history(history); // est ≈ 3 + 4×10 + 7×9 = 106 ≥ 75
+
+    let (provider, calls, _requests) = CaptureProvider::boxed(vec![Ok("INCIDENT-SUM".to_string())]);
+    let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
+    let agent_loop = AgentLoop::new_bus(
+        provider,
+        test_config(),
+        outbound_tx,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    let cfg_path = keep_tokens_config("incident", 10);
+    agent_loop.set_config_path(cfg_path.clone());
+
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "单调用（事故形态是每轮 3 调用同窗口重摘）"
+    );
+    let cache = instance
+        .get_summary_cache()
+        .expect("无 user 工具尾下 covers 真实前进（死区消失）");
+    assert_eq!(
+        cache.covers_up_to, 4,
+        "covers=4 > 最后一条 user（idx 3）——旧钳制钉回 3 的自旋死区已消除"
+    );
+    assert_eq!(cache.text, "INCIDENT-SUM");
+    let _ = std::fs::remove_file(&cfg_path);
+}
+
+/// F5 折叠增量短路（相对门槛）：折叠切片 est（50）连无进展守卫的 5% 门槛
+/// （(1000+100)×5% = 55）都够不到 → 零 LLM 调用、covers 不动、不计失败、
+/// 「增量太小」注记单发（第二轮同几何不再发）。
+#[tokio::test]
+async fn f5_no_increment_short_circuit_zero_calls_one_shot_note() {
+    let mut instance = AgentInstance::new(test_config());
+    instance.set_context_window(100);
+    instance.set_history(vec![
+        turn("system", "system prompt!"),
+        // idx1：恰好 50 tok（= window/2 上限内，过 worthwhile 闸）。
+        turn("user", &"x".repeat(200)),
+        // idx2：50 tok——boundary keep=10 时最后一条无条件保留 → new_c=2，
+        // tail = 100 ≥ 75 触发，fold slice = [1..2) = 50 tok。
+        turn("assistant", &"x".repeat(200)),
+    ]);
+    instance.set_summary_cache(Some(crate::instance::SummaryCache {
+        covers_up_to: 1,
+        // est 1000 → floor = (1000 + 100)×5% = 55 > fold_increment 50。
+        text: "S".repeat(4000),
+    }));
+
+    let (provider, calls, _requests) = CaptureProvider::boxed(vec![]);
+    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel(32);
+    let agent_loop = AgentLoop::new_bus(
+        provider,
+        test_config(),
+        outbound_tx,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    let cfg_path = keep_tokens_config("f5skip", 10);
+    agent_loop.set_config_path(cfg_path.clone());
+
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "守卫弃用判决前移到闸门口——LLM 链一次不烧"
+    );
+    let cache = instance.get_summary_cache().expect("setup 种入的缓存仍在");
+    assert_eq!(cache.covers_up_to, 1, "covers 不动（短路不推进折叠边界）");
+    let failures = agent_loop
+        .compact_state
+        .lock()
+        .get("s")
+        .unwrap()
+        .consecutive_failures;
+    assert_eq!(failures, 0, "短路不计失败（不烧 stuck 闩）");
+    let mut notes = Vec::new();
+    while let Ok(msg) = outbound_rx.try_recv() {
+        notes.push(msg.content);
+    }
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n.contains("[自动摘要跳过]"))
+            .count(),
+        1,
+        "注记单发：第一轮发、第二轮同几何不再发（实际 {notes:?}）"
     );
     let _ = std::fs::remove_file(&cfg_path);
 }

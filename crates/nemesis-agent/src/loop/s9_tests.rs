@@ -332,8 +332,10 @@ async fn build_messages_with_memory_annotation_merges_sections() {
         None,
     );
     assert!(!messages.is_empty());
-    // 摘要折进首条 system 消息。
-    assert!(messages[0].content.contains("covered prefix summary"));
+    // F1：摘要 = system 之后的独立 user turn（不再折进首条 system 消息）。
+    assert_eq!(messages[1].role, "user");
+    assert!(messages[1].content.contains("covered prefix summary"));
+    assert!(!messages[0].content.contains("covered prefix summary"));
     // memory 命中注入成 system-reminder（6035-6041 合并臂）。
     let joined = messages
         .iter()
@@ -1617,6 +1619,7 @@ async fn summarize_bare_concat_owned_error_arm() {
         ledger: &[],
     };
     let out = summarize_bare_concat_owned(
+        "summarize-bare-concat",
         &[&t1, &t2],
         &update,
         &ErrProvider,
