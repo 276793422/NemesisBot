@@ -18,6 +18,12 @@ fn sensitive_names_match_blacklist_patterns() {
     // 泄漏检测识别（两道防线同源词表同漏）。
     assert!(is_sensitive_env_name("MYSQL_PASSWD"));
     assert!(is_sensitive_env_name("ftp_passwd"));
+    // PASS 子串（BUG-20261211-028）：不带 WD 的更常见形态此前同漏——
+    // MYSQL_PASS / DB_PASS / GPG_PASSPHRASE（PASS 后跟 PHR 非 WD）。
+    assert!(is_sensitive_env_name("MYSQL_PASS"));
+    assert!(is_sensitive_env_name("DB_PASS"));
+    assert!(is_sensitive_env_name("GPG_PASSPHRASE"));
+    assert!(is_sensitive_env_name("db_pass"));
     assert!(is_sensitive_env_name("GOOGLE_CREDENTIALS"));
     assert!(is_sensitive_env_name("NEMESISBOT_ROLE"));
     assert!(is_sensitive_env_name("NEMESISBOT_EXECUTOR_PIPE"));

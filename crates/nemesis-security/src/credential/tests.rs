@@ -285,6 +285,34 @@ fn test_scan_content_multibyte_value_no_panic() {
     );
 }
 
+/// pass/passphrase 赋值形态硬拦（BUG-20261211-028 回归钉）：词表此前只有
+/// password/passwd 家族，`DB_PASS="明文"` / `GPG_PASSPHRASE="…"` 字面凭据
+/// 写盘漏拦（与 env_sanitize 剥离词表同族漏词）。PASSPORT/PASSED 类正文
+/// 词不误伤（pass 后非 [=:] 不构成赋值）。
+#[test]
+fn test_secret_assignment_pass_and_passphrase_detected() {
+    let scanner = Scanner::new(true, "block");
+    for content in [
+        r#"DB_PASS="Wq4tN8xV2bM6""#,
+        r#"GPG_PASSPHRASE = 'hunter2secret'"#,
+        r#"export MYSQL_PASS="p4ssw0rd12345""#,
+    ] {
+        let result = scanner.scan_content(content);
+        assert!(result.has_matches, "pass 形态赋值必须命中: {content}");
+    }
+    // 正文词不误伤：PASSPORT/PASSED 后跟的不是 [=:]。
+    let clean = scanner.scan_content(r#"PASSPORT_ID="A12345678""#);
+    assert!(
+        !clean.has_matches,
+        "PASSPORT 类正文词不得误拦: {:?}",
+        clean
+            .matches
+            .iter()
+            .map(|m| &m.pattern_name)
+            .collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn test_mongodb_connection_detected() {
     let scanner = Scanner::new(true, "block");
