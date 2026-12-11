@@ -289,6 +289,18 @@ impl TaskDb {
         let from: i64 = tx
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(|e| format!("tasks.db re-read user_version failed: {e}"))?;
+        // 锁内重守卫（BUG-20261212-048）：锁外 [current > LATEST] 检查与锁内
+        // 重读之间存在竞态窗口——更高版本的构建（另一进程，LATEST 更大）可在
+        // 本进程过闸后、拿锁前完成迁移并推进 user_version。旧实现此处只把
+        // from 喂给迁移循环（空循环），随后**无条件** stamp LATEST = 把更高
+        // 版本盖回旧值：下次高版本构建 open 时重放迁移 ALTER 撞重复列 =
+        // 库永久打不开。锁内重读是权威值，必须与锁外同闸。
+        if from > LATEST_SCHEMA_VERSION {
+            return Err(format!(
+                "tasks.db was written by a newer version (user_version={from} > \
+                 {LATEST_SCHEMA_VERSION}, re-read under lock); refusing to touch it"
+            ));
+        }
         for v in (from + 1)..=LATEST_SCHEMA_VERSION {
             let sql = match v {
                 1 => SCHEMA_V1,
@@ -300,8 +312,12 @@ impl TaskDb {
             tx.execute_batch(sql)
                 .map_err(|e| format!("tasks.db migration to v{v} failed: {e}"))?;
         }
-        tx.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)
-            .map_err(|e| format!("tasks.db stamp user_version failed: {e}"))?;
+        // 条件盖章：实际推进了迁移才写版本号（from == LATEST 的竞态输者
+        // 空循环后不再无条件回写——同守卫的另一半）。
+        if from < LATEST_SCHEMA_VERSION {
+            tx.pragma_update(None, "user_version", LATEST_SCHEMA_VERSION)
+                .map_err(|e| format!("tasks.db stamp user_version failed: {e}"))?;
+        }
         tx.commit()
             .map_err(|e| format!("tasks.db migration commit failed: {e}"))?;
         Ok(conn)
