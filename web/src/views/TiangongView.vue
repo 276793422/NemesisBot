@@ -12,7 +12,7 @@
 //   用户拍板）——tiangong.open_dir 后端放行集合收在已知配对根，不 spawn
 //   explorer 对任意路径。历史备份区（2026-12-04 第二轮自查 P4/P5）：
 //   tiangong.backups 清单 + 恢复（confirm + 孤儿禁用）/删除（confirm）；
-//   孤儿 = 配对已删/已改的历史备份（matched_code_root null）。
+//   matched_code_root 为 null 表示当前无法确认归属。
 // 【配对】= knowledge.get/set 一等编辑面（2026-12-04 用户拍板从弹窗
 //   升级为 TAB——配对管理是主用面不该藏在弹窗里）。2026-12-07 起
 //   按作用域分档维护：顶部下拉选作用域（主工作区 / 各注册项目），
@@ -239,7 +239,7 @@ const RESUMABLE = ['budget_parked', 'paused', 'interrupted']
 
 // ── TAB2 历史备份（P4/P5 2026-12-04 第二轮自查）─────────────────────────
 
-/** 备份清单行（engine BackupEntry 前端镜像；matched_code_root null = 孤儿）。 */
+/** 备份清单行，matched_code_root 为 null 表示当前无法确认归属。 */
 interface BackupEntry {
   archive: string
   matched_code_root: string | null
@@ -278,8 +278,7 @@ function fmtBackupTime(s: string | null): string {
   return Number.isNaN(d.getTime()) ? s : d.toLocaleString()
 }
 
-/** 孤儿备份 = 生成它的配对已删/已改（prefix 归属匹配不中）——历史备份
- * 仍可删除，无法恢复（恢复需要已知配对承载，防误植 zip 挂到错库上）。 */
+/** 归属不明的备份仍可手动删除。 */
 function isOrphan(b: BackupEntry): boolean {
   return !b.matched_code_root
 }
@@ -915,14 +914,14 @@ watch(taskRoot, () => {
                           v-else
                           class="chip st-warn"
                           data-testid="backup-orphan"
-                          title="生成该备份的配对已删除或已改——备份无法恢复，可在此删除"
-                        >旧库目录（配对已删/已改）</span>
+                          title="该备份缺少归属记录，或原配对已失效"
+                        >归属待确认</span>
                       </td>
                       <td class="bk-actions">
                         <button
                           class="btn"
                           :disabled="backupBusy || isOrphan(b)"
-                          :title="isOrphan(b) ? '配对已不存在，无法恢复' : '恢复此备份（覆盖当前知识库目录，当前库先自动备份）'"
+                          :title="isOrphan(b) ? '无法确认备份归属，无法恢复' : '恢复此备份（覆盖当前知识库目录，当前库先自动备份）'"
                           @click="doBackupRestore(b)"
                         >恢复</button>
                         <button class="btn danger" :disabled="backupBusy" @click="doBackupDelete(b)">删除</button>

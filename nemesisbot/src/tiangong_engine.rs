@@ -34,7 +34,7 @@
 //! 仓内内联测试纪律合法形态）。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -45,6 +45,7 @@ use nemesis_config::knowledge::{
 };
 use nemesis_prompts::tiangong as prompts;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 
 // ── 清单常量（计划 §二：B1 定清单）───────────────────────────────────────
@@ -805,19 +806,18 @@ pub fn within_info_root(info_root: &Path, candidate: &Path) -> bool {
 /// 路径等价（组件级；Windows 大小写不敏感，其余平台敏感）。pair 引用键
 /// （code_root 绝对路径 = pair 身份，计划 §六）的比对入口。
 pub fn same_path(a: &str, b: &str) -> bool {
-    let norm = |p: &Path| -> Vec<String> {
-        p.components()
-            .map(|c| {
-                let s = c.as_os_str().to_string_lossy().into_owned();
-                if cfg!(windows) {
-                    s.to_ascii_lowercase()
-                } else {
-                    s
-                }
-            })
-            .collect()
-    };
-    norm(Path::new(a)) == norm(Path::new(b))
+    path_identity_components(a).eq(path_identity_components(b))
+}
+
+fn path_identity_components(path: &str) -> impl Iterator<Item = String> + '_ {
+    Path::new(path).components().map(|component| {
+        let name = component.as_os_str().to_string_lossy().into_owned();
+        if cfg!(windows) {
+            name.to_ascii_lowercase()
+        } else {
+            name
+        }
+    })
 }
 
 /// 树枚举产物（相对路径，'/' 分隔；"." 代表根目录）。
@@ -1378,7 +1378,7 @@ fn run_dir_prefix(code_root_label: &str) -> String {
     nemesis_utils::sanitize_path_segment(code_root_label)
 }
 
-/// 留痕目录名归属判定（严格形态，`backup_belongs_to` 同族纪律）：引擎
+/// 留痕目录名归属判定（严格形态）：引擎
 /// 产物名恒为 `{prefix}_{ts}_{kind}`，ts 恒为 `%Y%m%d-%H%M%S%.3f`
 /// （8 位日期 + `-` + 6 位时刻 + `.` + 3 位毫秒），kind ∈ [`RUN_KINDS`]。
 /// 裸 `starts_with(prefix_)` 会被 sanitize 前缀碰撞打穿——code root
@@ -1719,7 +1719,7 @@ fn info_root_has_content(info_root: &Path) -> bool {
 
 /// full 重建前 zip 备份。**专用平递归 walker，不做 ignore 剪枝**——
 /// info_root 镜像里伴生可能住在 build/ 等被剪目录下，剪枝会静默漏备份。
-/// 保留最近 5 份（按同 pair 前缀；文件名内嵌 ts → 字典序即时间序）。
+/// 保留同一项目最近 5 份有归属记录的备份。
 fn zip_backup_library(
     workspace: &Path,
     code_root_label: &str,
@@ -1729,24 +1729,26 @@ fn zip_backup_library(
     let dir = backup_dir_of(workspace);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建备份目录失败: {e}"))?;
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f");
-    let prefix = nemesis_utils::sanitize_path_segment(code_root_label);
-    // 版本补零 6 位：版本 ≥10 后「v9 > v10」字典序翻转会误删最新备份——
-    // 补零后字典序 = 数值序，「字典序即时间序」不变量对全值域成立。
-    let name = format!("{prefix}_v{version:06}_{ts}.zip");
+    let owner = backup_owner_id(code_root_label, info_root.to_string_lossy().as_ref());
+    let nonce = uuid::Uuid::new_v4().simple();
+    let name = format!("{owner}_v{version:06}_{ts}-{nonce}.zip");
     let path = dir.join(&name);
-    let file = std::fs::File::create(&path).map_err(|e| format!("创建备份文件失败: {e}"))?;
+    let file = std::fs::File::create_new(&path).map_err(|e| format!("创建备份文件失败: {e}"))?;
     let mut zw = zip::ZipWriter::new(std::io::BufWriter::new(file));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
     let mut count = 0usize;
-    let result = zip_walk(info_root, info_root, &mut zw, &options, &mut count)
+    let result = zw
+        .set_comment(owner.as_str())
+        .map_err(|e| format!("写入备份归属失败: {e}"))
+        .and_then(|()| zip_walk(info_root, info_root, &mut zw, &options, &mut count))
         .and_then(|()| zw.finish().map_err(|e| format!("zip finish 失败: {e}")));
     if let Err(e) = result {
         // 半成品备份诚实删除（不留畸形回退面）。
         let _ = std::fs::remove_file(&path);
         return Err(e);
     }
-    prune_backups(&dir, &prefix, 5);
+    prune_backups(&dir, &owner, 5);
     tracing::info!("[Tiangong] full 前备份完成（{}）", path.display());
     Ok(path)
 }
@@ -1794,8 +1796,8 @@ fn zip_walk(
     Ok(())
 }
 
-/// 保留最近 keep 份（同 prefix 前缀内；名称 desc 取前 keep，其余韧性删除）。
-fn prune_backups(dir: &Path, prefix: &str, keep: usize) {
+/// 只清理文件名与 ZIP 内归属一致的本项目备份。
+fn prune_backups(dir: &Path, owner: &str, keep: usize) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1804,7 +1806,10 @@ fn prune_backups(dir: &Path, prefix: &str, keep: usize) {
         // file_type() 不穿越链接（同族横扫）：只认实体备份文件。
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| backup_belongs_to(n, prefix) && n.ends_with(".zip"))
+        .filter(|name| {
+            backup_name_owner(name) == Some(owner)
+                && read_backup_owner(&dir.join(name), name) == Some(owner)
+        })
         .collect();
     names.sort();
     names.reverse();
@@ -1821,8 +1826,7 @@ fn prune_backups(dir: &Path, prefix: &str, keep: usize) {
 pub struct BackupEntry {
     /// 文件名（恢复/删除操作的定位键）。
     pub archive: String,
-    /// 归属 code_root（前缀正算命中）；None = 孤儿（配对已删/已改名的
-    /// 旧库目录，P5 可见性——可删不可恢复）。
+    /// 已确认归属的 code_root。None 表示无法确认归属或当前配对已失效。
     pub matched_code_root: Option<String>,
     /// 版本号（文件名 v 段，None = 非引擎产物形态）。
     pub version: Option<u64>,
@@ -1831,8 +1835,7 @@ pub struct BackupEntry {
     pub size_bytes: u64,
 }
 
-/// 备份文件名解析（引擎产物形态 `{prefix}_v{6位}_{ts}.zip`；prefix 内含
-/// `_`，从尾部解析）。返回 (version, ts 原文)；非引擎产物形态两 None。
+/// 从文件名取出版本和时间，兼容旧命名以便展示历史备份。
 fn parse_backup_name(name: &str) -> (Option<u64>, Option<String>) {
     let none = (None, None);
     let Some(stem) = name.strip_suffix(".zip") else {
@@ -1841,29 +1844,65 @@ fn parse_backup_name(name: &str) -> (Option<u64>, Option<String>) {
     let Some(ts_pos) = stem.rfind('_') else {
         return none;
     };
-    let ts = stem[ts_pos + 1..].to_string();
+    let ts = &stem[ts_pos + 1..];
+    // 新文件带唯一后缀，展示与旧版时间保持一致。
+    let ts = if backup_name_owner(name).is_some() {
+        ts.rsplit_once('-').map_or(ts, |(time, _)| time)
+    } else {
+        ts
+    };
     let head = &stem[..ts_pos];
     let Some(v_pos) = head.rfind("_v") else {
         return none;
     };
     let v = &head[v_pos + 2..];
-    let version = if v.len() == 6 {
+    let version = if v.len() >= 6 && v.bytes().all(|b| b.is_ascii_digit()) {
         v.parse::<u64>().ok()
     } else {
         None
     };
-    (version, Some(ts))
+    (version, Some(ts.to_string()))
 }
 
-/// 备份名归属判定（严格形态，单一真相源）：引擎产物名恒为
-/// `{prefix}_v{6位}_{ts}.zip`——前缀命中之外要求 rest 以 `_v` 开头。
-/// 裸 `starts_with` 会被 sanitize 前缀碰撞打穿（`D:\work`/`D:\workflow`
-/// → `D__work` 是 `D__workflow` 的真前缀）：清单误归属、跨库恢复放行、
-/// prune 跨项目误删三面同源（2026-12-04 第三轮自查）。归属判定、恢复
-/// 入口闸、prune 候选过滤三处必须统一走本函数。
-fn backup_belongs_to(name: &str, prefix: &str) -> bool {
-    name.strip_prefix(prefix)
-        .is_some_and(|rest| rest.starts_with("_v"))
+/// 同时绑定代码目录和知识库目录。两条路径都沿用配对的路径等价规则。
+fn backup_owner_id(code_root: &str, info_root: &str) -> String {
+    let mut digest = Sha256::new();
+    for path in [code_root, info_root] {
+        for component in path_identity_components(path) {
+            digest.update((component.len() as u64).to_le_bytes());
+            digest.update(component.as_bytes());
+        }
+        // 路径组件非空，零长度标记两条路径的边界。
+        digest.update(0u64.to_le_bytes());
+    }
+    format!("tg2-{:x}", digest.finalize())
+}
+
+fn backup_name_owner(name: &str) -> Option<&str> {
+    let (head, _) = name.strip_suffix(".zip")?.rsplit_once('_')?;
+    let (owner, version) = head.rsplit_once("_v")?;
+    let digest = owner.strip_prefix("tg2-")?;
+    (digest.len() == 64
+        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        && version.len() >= 6
+        && version.bytes().all(|b| b.is_ascii_digit()))
+    .then_some(owner)
+}
+
+/// 旧 ZIP 没有独立的归属记录，清洗后的文件名不足以证明它属于当前项目。
+fn verified_backup_owner<'a, R: Read + Seek>(
+    zip: &zip::ZipArchive<R>,
+    name: &'a str,
+) -> Option<&'a str> {
+    let owner = backup_name_owner(name)?;
+    (zip.comment() == owner.as_bytes()).then_some(owner)
+}
+
+fn read_backup_owner<'a>(path: &Path, name: &'a str) -> Option<&'a str> {
+    backup_name_owner(name)?;
+    let file = std::fs::File::open(path).ok()?;
+    let zip = zip::ZipArchive::new(file).ok()?;
+    verified_backup_owner(&zip, name)
 }
 
 /// 备份文件名严格校验（恢复/删除共用入口闸）：仅组件名（无分隔符/../
@@ -2246,23 +2285,23 @@ impl TiangongEngine {
 
     // ── 备份管理面（2026-12-04 第二轮自查）───────────────────────
 
-    /// 备份清单：全量列出备份目录，逐条投影归属（matched_code_root =
-    /// 前缀正算命中某配对；None = 孤儿——配对已删/已改名的旧库目录，
-    /// 可见性）。孤儿备份可下载/删除但不可恢复（恢复必须有活跃配对）。
+    /// 列出备份目录。无法确认归属的备份仍可查看和手动删除。
     pub fn backups(&self) -> Result<Vec<BackupEntry>, String> {
         let dir = backup_dir_of(&self.workspace);
         if !dir.is_dir() {
             return Ok(Vec::new());
         }
-        // 归属正算（与 zip_backup_library 同源同参：sanitize(code_root)）。
-        // 跨作用域（2026-12-07 发现①）：全部作用域 pairs 都参与归属。
-        let mut prefixes: Vec<(String, String)> = Vec::new();
+        let mut owners = HashMap::new();
+        let mut active_roots = BTreeSet::new();
+        // 恢复入口按 code_root 选择首个启用的配对，列表按相同顺序投影。
         for sc in self.scope_configs() {
-            for p in &sc.cfg.pairs {
-                prefixes.push((
-                    nemesis_utils::sanitize_path_segment(&p.code_root),
-                    p.code_root.clone(),
-                ));
+            if !sc.cfg.enabled {
+                continue;
+            }
+            for p in sc.cfg.pairs {
+                if active_roots.insert(path_identity_components(&p.code_root).collect::<Vec<_>>()) {
+                    owners.insert(backup_owner_id(&p.code_root, &p.info_root), p.code_root);
+                }
             }
         }
         let mut out: Vec<BackupEntry> = Vec::new();
@@ -2276,10 +2315,9 @@ impl TiangongEngine {
             if !name.ends_with(".zip") {
                 continue;
             }
-            let matched = prefixes
-                .iter()
-                .find(|(pfx, _)| backup_belongs_to(&name, pfx))
-                .map(|(_, cr)| cr.clone());
+            let matched = read_backup_owner(&e.path(), &name)
+                .and_then(|owner| owners.get(owner))
+                .cloned();
             let (version, created_at) = parse_backup_name(&name);
             let size_bytes = e.metadata().map(|m| m.len()).unwrap_or(0);
             out.push(BackupEntry {
@@ -2290,14 +2328,16 @@ impl TiangongEngine {
                 size_bytes,
             });
         }
-        // 新的在前（字典序 = 时间序，文件名内嵌补零版本 + ts）。
-        out.sort_by(|a, b| b.archive.cmp(&a.archive));
+        out.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.archive.cmp(&a.archive))
+        });
         Ok(out)
     }
 
     /// 从备份恢复知识库（覆盖当前 info_root）。全链防御：
-    /// ①活跃配对 + 非在跑 + 停车现场保护；②文件名严格校验 + 严格归属
-    /// 匹配（`{prefix}_v` 形态，拒绝跨库/前缀碰撞串扰/手植 zip）；③slip
+    /// ①活跃配对 + 非在跑 + 停车现场保护；②文件名与 ZIP 内归属校验；③slip
     /// 防御先于任何破坏（全部条目名先验）；④恢复前先把当前库 zip 备份
     /// （覆盖性破坏的回退面，与 full 前备份同源）；⑤清空走 symlink 防线
     /// + 韧性删除。恢复带回旧 meta（快照自洽）。
@@ -2308,8 +2348,11 @@ impl TiangongEngine {
     pub fn backup_restore(&self, code_root: &str, archive: &str) -> Result<(), String> {
         let (pair, _cfg) = self.resolve_pair(code_root)?;
         validate_archive_name(archive)?;
-        let prefix = nemesis_utils::sanitize_path_segment(&pair.code_root);
-        if !backup_belongs_to(archive, &prefix) {
+        let owner = backup_owner_id(&pair.code_root, &pair.info_root);
+        let Some(archive_owner) = backup_name_owner(archive) else {
+            return Err(format!("备份缺少可验证的项目归属（{archive}），拒绝恢复"));
+        };
+        if archive_owner != owner {
             return Err(format!("备份不属于该配对（{archive}），拒绝跨库恢复"));
         }
         if parse_backup_name(archive).0.is_none() {
@@ -2351,6 +2394,11 @@ impl TiangongEngine {
         }
         let file = std::fs::File::open(&path).map_err(|e| format!("打开备份失败: {e}"))?;
         let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("备份解析失败: {e}"))?;
+        if verified_backup_owner(&zip, archive) != Some(owner.as_str()) {
+            return Err(format!(
+                "备份内容与文件名的项目归属不一致（{archive}），拒绝恢复"
+            ));
+        }
         // slip 防御先于任何破坏：全部条目名先验，任一非法整体拒绝。
         let mut entries: Vec<(String, usize)> = Vec::new();
         for i in 0..zip.len() {
