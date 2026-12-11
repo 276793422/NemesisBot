@@ -49,8 +49,8 @@ pub use record::{
     EventRecord, GateResult, RECORD_VERSION, RecordSink, read_rule_records, rule_record_dir,
 };
 pub use rules::{
-    DeliverSpec, EventRule, LoadedRules, WatchSpec, load_rules, lock_rules_file, rule_matches,
-    save_rules, validate,
+    DeliverSpec, EventRule, LoadedRules, WatchSpec, load_rules, lock_rules_file, parse_rules,
+    rule_matches, save_rules, validate,
 };
 pub use throttle::{CooldownGate, HourWindow, MergeBuffer};
 pub use watcher::{FsWatcher, RawFsEvent};

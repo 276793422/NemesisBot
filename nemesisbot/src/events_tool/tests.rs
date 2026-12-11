@@ -624,3 +624,79 @@ async fn history_empty_state_distinguishes_no_rules_vs_no_records() {
     assert!(v["records"].as_array().expect("records").is_empty());
     assert!(v["note"].as_str().expect("note").contains("暂无触发记录"));
 }
+
+// ── BUG-20261212-040：raw RMW 坏规则保盘 ─────────────────────────────
+
+/// 种一条「解析合法、校验剔除」的坏规则（session_key 非 preset 形态）。
+fn seed_broken_rule(rules_path: &Path, id: &str) {
+    let rule = EventRule {
+        id: id.to_string(),
+        watch: WatchSpec {
+            kind: "webhook".to_string(),
+            token: Some("tok".to_string()),
+            ..WatchSpec::default()
+        },
+        deliver: deliver_for("bare-session-id", "坏规则模板"),
+    };
+    let rules = vec![rule];
+    nemesis_events::save_rules(rules_path, &rules).expect("seed broken rule");
+}
+
+#[tokio::test]
+async fn add_preserves_invalid_sibling_rule() {
+    let (_d, rules_path, records_dir, ws) = temp_ws();
+    std::fs::create_dir_all(ws.join("logs")).expect("watch root");
+    seed_broken_rule(&rules_path, "user-broken");
+    let tool = make_tool(
+        rules_path.clone(),
+        records_dir,
+        ws,
+        Arc::new(EstopState::new()),
+    );
+    let out = add_fs(&tool, "logs", SESSION_KEY)
+        .await
+        .expect("add 应成功");
+    assert!(out.contains("已创建"), "receipt: {out}");
+    // 盘上坏规则必须还在（管理面契约：留盘 + 装载告警，用户自修材料不丢）。
+    let raw = nemesis_events::parse_rules(&rules_path).expect("raw reload");
+    assert!(
+        raw.iter().any(|r| r.id == "user-broken"),
+        "坏规则必须保盘，实得 ids={:?}",
+        raw.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+    );
+    assert_eq!(raw.len(), 2, "坏规则 + 新 agent 规则");
+    // 泵装载面照常剔除坏规则（语义不被破坏）。
+    let loaded = nemesis_events::load_rules(&rules_path).expect("load");
+    assert_eq!(loaded.rules.len(), 1);
+    assert!(!loaded.warnings.is_empty(), "坏规则装载告警在场");
+}
+
+#[tokio::test]
+async fn delete_preserves_invalid_sibling_rule() {
+    let (_d, rules_path, records_dir, ws) = temp_ws();
+    seed_broken_rule(&rules_path, "user-broken");
+    // 先 add 一条 agent 规则（raw RMW 下坏规则已在盘）。
+    std::fs::create_dir_all(ws.join("logs")).expect("watch root");
+    let tool = make_tool(
+        rules_path.clone(),
+        records_dir,
+        ws,
+        Arc::new(EstopState::new()),
+    );
+    add_fs(&tool, "logs", SESSION_KEY).await.expect("add");
+    let raw_before = nemesis_events::parse_rules(&rules_path).expect("raw");
+    let agent_id = raw_before
+        .iter()
+        .find(|r| r.id.starts_with("agent-"))
+        .expect("agent rule")
+        .id
+        .clone();
+    // 删除 agent 规则——坏规则必须原样保盘。
+    let del = serde_json::json!({"action": "delete", "rule_id": agent_id});
+    tool.execute(&del.to_string(), &ctx(SESSION_KEY))
+        .await
+        .expect("delete 应成功");
+    let raw_after = nemesis_events::parse_rules(&rules_path).expect("raw reload");
+    assert_eq!(raw_after.len(), 1, "只剩坏规则");
+    assert_eq!(raw_after[0].id, "user-broken", "坏规则保盘");
+}

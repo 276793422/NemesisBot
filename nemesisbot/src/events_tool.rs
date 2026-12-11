@@ -393,13 +393,14 @@ impl EventsTool {
             enabled: Some(true),
         };
 
-        // RMW 锁内：load → 计数闸 → 生成 id → 并入全集 → rules.rs 同源
-        // 校验 → save。load Err（坏文件）= 诚实失败，绝不整档覆盖旧规则
-        //（hooks RMW 纪律同款）。
+        // RMW 锁内：parse（raw，坏规则保盘——BUG-20261212-040）→ 计数闸
+        // → 生成 id → 并入全集 → rules.rs 同源校验（只裁决新规则存活）→
+        // save **合并全集**（含既有坏规则——管理面契约「坏规则留盘 + 装载
+        // 告警」，agent 操作不得静默抹掉用户自修材料）。parse Err（坏
+        // JSON）= 诚实失败，绝不整档覆盖旧规则（hooks RMW 纪律同款）。
         let _guard = nemesis_events::lock_rules_file();
-        let loaded = nemesis_events::load_rules(&self.rules_path)?;
-        if loaded
-            .rules
+        let raw_rules = nemesis_events::parse_rules(&self.rules_path)?;
+        if raw_rules
             .iter()
             .filter(|r| r.id.starts_with(AGENT_RULE_PREFIX))
             .count()
@@ -409,7 +410,7 @@ impl EventsTool {
                 "agent 创建规则总数已达 {MAX_AGENT_RULES} 上限——先 events(action=delete) 清理不再需要的规则"
             ));
         }
-        let existing_ids: HashSet<&str> = loaded.rules.iter().map(|r| r.id.as_str()).collect();
+        let existing_ids: HashSet<&str> = raw_rules.iter().map(|r| r.id.as_str()).collect();
         let id = loop {
             let candidate = format!("{AGENT_RULE_PREFIX}{}", random_hex(RULE_ID_BYTES)?);
             if !existing_ids.contains(candidate.as_str()) {
@@ -427,11 +428,12 @@ impl EventsTool {
             rule.deliver.merge_window_secs_or_default(),
             rule.deliver.max_per_hour_or_default(),
         );
-        let mut rules = loaded.rules;
-        rules.push(rule);
-        let validated = nemesis_events::validate(rules);
-        // 新规则必须活过 rules.rs 同源校验（剔除 = 参数被校验器拒绝——把
-        // 剔除原因如实回灌给模型自纠，不静默吞）。
+        let mut merged = raw_rules;
+        merged.push(rule);
+        // 校验只在裁决面跑（新规则必须活过 rules.rs 同源校验——剔除 =
+        // 参数被校验器拒绝，剔除原因如实回灌给模型自纠，不静默吞）；
+        // 保存面用合并全集（坏规则保盘，见上）。
+        let validated = nemesis_events::validate(merged.clone());
         if !validated.rules.iter().any(|r| r.id == id) {
             let marker = format!("id={id:?}");
             let why = validated
@@ -442,7 +444,7 @@ impl EventsTool {
                 .unwrap_or_else(|| "校验剔除（原因未回收）".to_string());
             return Err(format!("规则未过校验（rules.rs 同源校验器剔除）：{why}"));
         }
-        nemesis_events::save_rules(&self.rules_path, &validated.rules)?;
+        nemesis_events::save_rules(&self.rules_path, &merged)?;
 
         Ok(format!(
             "已创建 {kind} 事件规则 {id}（绑定本会话，命中后注入本会话）。{receipt_extra}\n注入模板：{prompt}\n防风暴：冷却 {cd}s / 合并窗 {mw}s / 每小时上限 {mph}。泵热重载 ≤250ms 感知（rules.json mtime）。",
@@ -463,14 +465,12 @@ impl EventsTool {
             .ok_or("缺少 rule_id（必填——events(action=list) 可见本会话规则清单）")?;
 
         let _guard = nemesis_events::lock_rules_file();
-        let loaded = nemesis_events::load_rules(&self.rules_path)?;
-        let rule = loaded
-            .rules
-            .iter()
-            .find(|r| r.id == rule_id)
-            .ok_or_else(|| {
-                format!("规则 {rule_id} 不存在（events(action=list) 查看本会话规则）")
-            })?;
+        // raw RMW（BUG-20261212-040）：坏规则保盘——删除只摘目标，不得
+        // 顺带抹掉文件里既有的坏规则（管理面契约「留盘 + 装载告警」）。
+        let raw_rules = nemesis_events::parse_rules(&self.rules_path)?;
+        let rule = raw_rules.iter().find(|r| r.id == rule_id).ok_or_else(|| {
+            format!("规则 {rule_id} 不存在（events(action=list) 查看本会话规则）")
+        })?;
         // 创建者二分（2026-12-09 用户拍板核心约束，双保险）：第一道 =
         // `agent-` 前缀（宿主生成 id 的来源标记——用户规则永不带）；第二道
         // = deliver.session_key 精确匹配本会话。
@@ -485,11 +485,7 @@ impl EventsTool {
                 rule.deliver.session_key
             ));
         }
-        let rules: Vec<EventRule> = loaded
-            .rules
-            .into_iter()
-            .filter(|r| r.id != rule_id)
-            .collect();
+        let rules: Vec<EventRule> = raw_rules.into_iter().filter(|r| r.id != rule_id).collect();
         nemesis_events::save_rules(&self.rules_path, &rules)?;
         Ok(format!(
             "规则 {rule_id} 已删除（agent 自建自清）。泵热重载 ≤250ms 感知；落盘记录保留（logs/events/，history 仍可回查，TTL 清扫负责收敛）。"

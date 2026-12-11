@@ -237,16 +237,25 @@ pub fn lock_rules_file() -> std::sync::MutexGuard<'static, ()> {
     RULES_FILE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// 解析不校验（BUG-20261212-040）：读 + serde 反序列化，**不做语义校验**
+/// （坏规则原样返回）。RMW 写面（events 工具 add/delete）用它保住盘上
+/// 既有坏规则——管理面 WSAPI `rules.save` 契约是「坏规则留盘 + 装载
+/// 告警」（泵每次装载 WARN，用户自修材料不丢）；agent 面 RMW 若走
+/// [`load_rules`]（合法子集）再保存，会把坏规则静默从盘上抹掉——违反
+/// 文件锁注释自己的原则（「后写者不再静默吞掉先写者的规则」）。文件
+/// 不存在 = 空集；读取/解析失败 = Err（调用方诚实失败，绝不整档覆盖）。
+pub fn parse_rules(path: &Path) -> Result<Vec<EventRule>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
 /// 加载 + 校验。文件不存在 = 空规则集（首次启动正常态，非错误）；
 /// 读取/解析失败 = Err（调用方实施「保留旧规则」的重载策略）。
 pub fn load_rules(path: &Path) -> Result<LoadedRules, String> {
-    if !path.exists() {
-        return Ok(LoadedRules::default());
-    }
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let parsed: Vec<EventRule> =
-        serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
-    Ok(validate(parsed))
+    Ok(validate(parse_rules(path)?))
 }
 
 /// 校验（去重 id / kind 白名单 / 非空必填 / session_key preset 形态），
