@@ -114,8 +114,9 @@ impl Routes {
                 variant: r.variant.clone(),
             };
         }
-        // 站点段 = 最长匹配的已登记 site id（site id 允许 '-'，取首个
-        // '-' 前会把 foo-bar 站切错）。
+        // 站点段 = 最长匹配的已登记 site id（site id 自 BUG-20261211-032
+        // 起校验不含 '-'；最长匹配仍保留——站点归属判定不依赖首个 '-'
+        // 切分，是比 split_model_id 更一般的防御形态）。
         let seg = openai::variant_of_model(model_name);
         let site = self
             .all_sites
