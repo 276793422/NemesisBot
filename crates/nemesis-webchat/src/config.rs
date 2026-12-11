@@ -134,15 +134,13 @@ impl WebChatConfig {
     }
 
     /// 保存（M1.5 enable/disable 写回：站点 enabled 状态持久化的唯一
-    /// 写点）。父目录缺席自动创建（首启无 `webchat/` 目录的工作区）。
+    /// 写点）。父目录缺席自动创建；**原子写**（tmp+sync+rename 家族规范
+    /// ——裸 fs::write 的撕写窗口崩溃会损 config.toml，下次启动 loud
+    /// 拒装配，全部 webchat 模型死到用户手删文件；BUG-20261211-031）。
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("建配置目录 {}: {e}", parent.display()))?;
-        }
         let raw = toml::to_string_pretty(self)
             .map_err(|e| format!("序列化配置 {}: {e}", path.display()))?;
-        std::fs::write(path, raw).map_err(|e| format!("写配置 {}: {e}", path.display()))
+        nemesis_utils::write_file_atomic(&path.to_string_lossy(), raw.as_bytes(), 0o600)
     }
 
     /// 某站点是否启用（适配器在册 + config enabled 双闸）。

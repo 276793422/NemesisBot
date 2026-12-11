@@ -208,8 +208,13 @@ pub fn rules() -> Vec<(&'static str, Rule)> {
         ),
         // webchat 网关：浏览器驱动底座之上、bot 主装配之下——只准依赖
         // nemesis-browser（engine 直接消费 CdpConn/BrowserSession/
-        // BrowserManager/WebAction；config/adapter/error 等自带）。
-        ("nemesis-webchat", Rule::Only(&["nemesis-browser"])),
+        // BrowserManager/WebAction；config/adapter/error 等自带）+
+        // nemesis-utils（基建叶，配置持久化原子写家族规范；
+        // BUG-20261211-031）。
+        (
+            "nemesis-webchat",
+            Rule::Only(&["nemesis-browser", "nemesis-utils"]),
+        ),
         ("nemesis-plugin", Rule::Only(&["nemesis-http-pool"])),
         (
             "nemesis-desktop",

@@ -4900,6 +4900,7 @@ dependencies = [
  "axum",
  "futures",
  "nemesis-browser",
+ "nemesis-utils",
  "serde",
  "serde_json",
  "tempfile",

@@ -106,3 +106,38 @@ fn queue_cap_zero_maps_to_four() {
     assert_eq!(QueueConfig { cap: 1 }.effective_cap(), 1);
     assert_eq!(QueueConfig { cap: 9 }.effective_cap(), 9);
 }
+
+/// BUG-20261211-031 回归锁：save 必须走原子写家族规范——save→load
+/// roundtrip 成立 + 父目录缺席自动创建 + 落盘后无 tmp 残留（rename 消费
+/// 、失败臂清理）。旧实现裸 fs::write：撕写窗口崩溃损 config.toml →
+/// 下次启动 loud 拒装配，全部 webchat 模型死到用户手删文件。
+#[test]
+fn save_roundtrip_atomic_no_tmp_residue() {
+    let dir = tempfile::tempdir().unwrap();
+    // 父目录缺席形态（首启无 webchat/ 目录的工作区）——原子 helper 自建。
+    let p = dir.path().join("webchat").join("config.toml");
+    let mut cfg = WebChatConfig::default();
+    cfg.sites.insert(
+        "kimi".to_string(),
+        crate::config::SiteConfig {
+            enabled: true,
+            default_variant: String::new(),
+        },
+    );
+    cfg.save(&p).expect("save 成功（含父目录自建）");
+    let back = WebChatConfig::load_or_default(&p).expect("roundtrip 解析");
+    assert!(back.site_enabled("kimi"), "新插站点持久化");
+    assert!(back.site_enabled("deepseek"), "默认站点持久化");
+    // 无 tmp 残留；read_dir 消费显式排序（顺序是平台实现细节）。
+    let mut residue: Vec<String> = std::fs::read_dir(dir.path().join("webchat"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    residue.sort();
+    assert_eq!(
+        residue,
+        vec!["config.toml".to_string()],
+        "落盘后目录应只剩 config.toml（无 tmp 残留）: {residue:?}"
+    );
+}
