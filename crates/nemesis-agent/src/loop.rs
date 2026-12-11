@@ -980,8 +980,12 @@ pub struct AgentLoop {
     /// 解锁账（tools_schema_get 取回成功的工具名，按解锁顺序 append、只增
     /// 不减、去重）。schema_unlock_section 渲染累积注记的落点——
     /// append-only 保证字节前缀稳定（prompt cache 只失效尾部）。进程内存
-    /// 态：重启即清，模型重取即回（诚实边界，不持久化）。
-    tool_schema_unlocks: parking_lot::RwLock<std::collections::HashMap<String, Vec<String>>>,
+    /// 态：重启即清，模型重取即回（诚实边界，不持久化）。有界（
+    /// BUG-20261212-041）：超 compact::SESSION_STATE_MAX_ENTRIES（512）
+    /// 时按 anchor LRU 逐出最旧会话——本账是活会话拿到完整 schema 的唯一
+    /// 供给面（工具定义折叠会话无关），不用整体 clear 打掉全部活会话。
+    tool_schema_unlocks:
+        parking_lot::RwLock<std::collections::HashMap<String, tool_defs::SchemaUnlocks>>,
     /// 对话生成：工作流引擎引用（渲染 workflow_edit 命名会话的当前定义块 +
     /// agent_factory 装配；None = 引擎未装配，命名会话诚实注明）。
     #[cfg(feature = "workflow")]

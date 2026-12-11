@@ -481,7 +481,7 @@ async fn dispatch_success_renders_schema_and_records_unlock() {
     {
         let ledger = al.tool_schema_unlocks.read();
         let entry = ledger.get("agent:main:session:l10").expect("解锁账落账");
-        assert_eq!(entry, &vec!["read_file".to_string()]);
+        assert_eq!(entry.names, vec!["read_file".to_string()]);
     }
     // 幂等：重复取不去重即重复渲染——账面只增不减且去重。
     let _ = fetch(&al, "read_file").await;
@@ -489,7 +489,7 @@ async fn dispatch_success_renders_schema_and_records_unlock() {
     {
         let ledger = al.tool_schema_unlocks.read();
         let entry = ledger.get("agent:main:session:l10").unwrap();
-        assert_eq!(entry.len(), 1, "去重：重复取回不重复记账");
+        assert_eq!(entry.names.len(), 1, "去重：重复取回不重复记账");
     }
     // 注记节随之渲染。
     let section = al.schema_unlock_section(Some("agent:main:session:l10"));
@@ -671,31 +671,56 @@ async fn messages_integration_unlock_section_injected_and_gated() {
     );
 }
 
-/// BUG-20261212-041：解锁账有界（与 compact_state / effort_overrides 同
-/// 约定）——超 SESSION_STATE_MAX_ENTRIES 且是新会话键时整体 clear；已在账
-/// 会话的 append 不触发 clear（前缀稳定不受有界化影响）。
+/// BUG-20261212-041：解锁账有界（LRU 淘汰——同族 cache_warmer
+/// `MAX_WARM_CANDIDATES` 约定）——账满且是新会话键时逐出 anchor 最旧的
+/// 单条（损失钉在最陈旧会话，活会话注记节不受牵连）；已在账会话的
+/// append 只推 anchor 不触发淘汰，且推 anchor 后成为最新（不再是最旧）。
 #[test]
-fn unlock_ledger_bounded_whole_clear_on_overflow() {
+fn unlock_ledger_bounded_lru_eviction_on_overflow() {
     let al = l10_loop();
     let max = super::compact::SESSION_STATE_MAX_ENTRIES;
-    for i in 0..=max {
+    for i in 0..max {
         al.record_schema_unlock(&format!("agent:main:session:s{i}"), "read_file");
     }
-    assert_eq!(al.tool_schema_unlocks.read().len(), max + 1);
-    // 已在账会话追加：不触发 clear（条目数不变、清单增长）。
+    assert_eq!(al.tool_schema_unlocks.read().len(), max);
+    // 已在账会话追加：不触发淘汰（条目数不变、清单增长、anchor 推新——
+    // s0 由最旧变最新）。
     al.record_schema_unlock("agent:main:session:s0", "multiedit");
-    assert_eq!(al.tool_schema_unlocks.read().len(), max + 1);
+    assert_eq!(al.tool_schema_unlocks.read().len(), max);
     assert_eq!(
         al.tool_schema_unlocks
             .read()
             .get("agent:main:session:s0")
-            .map(|v| v.len()),
+            .map(|u| u.names.len()),
         Some(2)
     );
-    // 新会话键入账触发整体 clear（账清 = 回落未取态，模型重取即回）。
+    // 新会话键入账触发 LRU 逐出：s0 刚推过 anchor，被逐的是次旧段里的
+    // 一条（Instant 刻度平局时 min_by_key 取 HashMap 迭代序随机者——断
+    // 言只数存量不点名，平局鲁棒）。
     al.record_schema_unlock("agent:main:session:overflow", "read_file");
     let ledger = al.tool_schema_unlocks.read();
-    assert_eq!(ledger.len(), 1);
+    assert_eq!(ledger.len(), max);
     assert!(ledger.contains_key("agent:main:session:overflow"));
-    assert!(!ledger.contains_key("agent:main:session:s0"));
+    assert!(ledger.contains_key("agent:main:session:s0"), "最新锚点存活");
+    assert_eq!(
+        ledger
+            .keys()
+            .filter(|k| k.starts_with("agent:main:session:s"))
+            .count(),
+        max - 1,
+        "s 段恰被逐出一条（anchor 最旧者，平局时任一）"
+    );
+    drop(ledger);
+    // 上界不再回弹：继续入新键再逐出一条。
+    al.record_schema_unlock("agent:main:session:overflow2", "read_file");
+    let ledger = al.tool_schema_unlocks.read();
+    assert_eq!(ledger.len(), max);
+    assert!(ledger.contains_key("agent:main:session:overflow2"));
+    assert_eq!(
+        ledger
+            .keys()
+            .filter(|k| k.starts_with("agent:main:session:s"))
+            .count(),
+        max - 2
+    );
 }

@@ -22,6 +22,15 @@ pub(crate) struct PrecomputedTool {
     pub(crate) duration_ms: u64,
 }
 
+/// 惰性 schema 解锁账的单会话值体（BUG-20261212-041 有界化形态）：
+/// `names` append-only 保前缀稳定；`anchor` = 最近一次解锁时刻，LRU
+/// 淘汰锚点（超限时逐出最旧会话，损失钉在单条而非整体 clear）。
+#[derive(Debug, Clone)]
+pub(crate) struct SchemaUnlocks {
+    pub(crate) names: Vec<String>,
+    pub(crate) anchor: std::time::Instant,
+}
+
 // 并行批双上限（手法3 背压的形态）。
 // 取宽值防回归：128 调用 / 8 MiB 覆盖任何现实批（模型输出级别的 args），
 // 只有病态大包才被诚实拒绝。
@@ -644,26 +653,38 @@ impl AgentLoop {
     /// 跳过（无会话归属的调用无处挂账）。进程内存态：重启即清，模型重取
     /// 即回（诚实边界，不持久化）。
     ///
-    /// 有界纪律（BUG-20261212-041，与 compact_state / effort_overrides 同
-    /// 约定）：会话键此前完全无驱逐——每个取过 schema 的会话留一条直到
-    /// 重启，24/7 网关下按会话数无界累积（MCP 惰性供给会话清单可达百余
-    /// 工具名）。超限且是新会话键时整体 clear（账清 = 会话回落「未取
-    /// schema」态，模型重取即回——与重启同一恢复路径，无不变量破坏）。
-    /// 已在账会话的 append 不触发 clear（前缀稳定性质不受有界化影响）。
+    /// 有界纪律（BUG-20261212-041，同族 cache_warmer `MAX_WARM_CANDIDATES`
+    /// LRU 约定而非整体 clear）：超限且是新会话键时逐出 anchor 最旧的一
+    /// 条——损失钉在单个最陈旧会话（该会话回落「未取 schema」态，模型
+    /// 重取即回，与重启同一恢复路径）。**不用整体 clear**：活会话拿到
+    /// 完整 schema 的唯一供给面就是本账渲染的注记节（工具定义折叠是会话
+    /// 无关的），整体 clear 会把当时所有活会话的注记节一并打掉——回到
+    /// 本功能注释写明要防的「模型无法持续对齐参数形态」失败态。已在账
+    /// 会话的 append 只推 anchor，不触发淘汰。
     pub(crate) fn record_schema_unlock(&self, session_key: &str, tool: &str) {
         if session_key.is_empty() {
             return;
         }
         let mut ledger = self.tool_schema_unlocks.write();
-        if ledger.len() > super::compact::SESSION_STATE_MAX_ENTRIES
+        if ledger.len() >= super::compact::SESSION_STATE_MAX_ENTRIES
             && !ledger.contains_key(session_key)
+            && let Some(oldest) = ledger
+                .iter()
+                .min_by_key(|(_, u)| u.anchor)
+                .map(|(k, _)| k.clone())
         {
-            ledger.clear();
+            ledger.remove(&oldest);
         }
-        let entry = ledger.entry(session_key.to_string()).or_default();
-        if !entry.iter().any(|n| n == tool) {
-            entry.push(tool.to_string());
+        let entry = ledger
+            .entry(session_key.to_string())
+            .or_insert_with(|| SchemaUnlocks {
+                names: Vec::new(),
+                anchor: std::time::Instant::now(),
+            });
+        if !entry.names.iter().any(|n| n == tool) {
+            entry.names.push(tool.to_string());
         }
+        entry.anchor = std::time::Instant::now();
     }
 
     /// 建设：渲染「已解锁 schema 注记」节（build_messages 消费）。
@@ -687,7 +708,7 @@ impl AgentLoop {
             _ => return String::new(),
         };
         let names = match self.tool_schema_unlocks.read().get(key) {
-            Some(v) if !v.is_empty() => v.clone(),
+            Some(u) if !u.names.is_empty() => u.names.clone(),
             _ => return String::new(),
         };
         let tools_guard = self.tools.read();
