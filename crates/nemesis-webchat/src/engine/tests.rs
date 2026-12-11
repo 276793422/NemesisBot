@@ -232,3 +232,69 @@ async fn probe_login_unknown_site_is_unknown_not_error() {
         other => panic!("未知站点应得 Unknown，实得 {other:?}"),
     }
 }
+
+/// BUG-20261212-033 回归锁：单变体站点（空变体表）裸形态必须可解析——
+/// gateway assemble 对同形态放行（裸路由 variant=""）、list_sites/
+/// enable_site 也以裸形态作为单变体站点的 model id 投影。旧实现
+/// default_variant_id()/routable.first() 双 None → 400「无可路由变体」
+/// （进程内 lane 对自己广告的形态报错——lane 分歧）。config 显式缺省
+/// 对单变体站点不参与（assemble 同源——无可切变体）。
+#[test]
+fn resolve_site_variant_bare_form_single_variant_site() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("single.toml"),
+        r#"
+[site]
+id = "single"
+name = "单变体站"
+url = "https://chat.example.com/"
+
+[input]
+selector = "textarea#in"
+
+[send]
+enter_to_send = true
+
+[completion]
+
+[reply]
+selector = "div.msg"
+
+[new_chat]
+navigate_url = "https://chat.example.com/"
+
+[challenge]
+selectors = "input[type='password']"
+hint = "请先登录"
+"#,
+    )
+    .unwrap();
+    let engine = super::Engine::new(
+        &PathBuf::from("Z:/wc-test-home"),
+        WebChatConfig::default(),
+        load_adapters(dir.path()).expect("装载"),
+    );
+    let (site, variant) = engine.resolve_site_variant("webchat/single").unwrap();
+    assert_eq!((site.as_str(), variant.as_str()), ("single", ""));
+    // 无前缀形态同判（进程内 lane 宽容入口）。
+    let (site, variant) = engine.resolve_site_variant("single").unwrap();
+    assert_eq!((site.as_str(), variant.as_str()), ("single", ""));
+    // config 显式缺省对单变体站点不参与（assemble 同源）——指向任意名
+    // 都不拒、路由到缺省形态。
+    let mut cfg = WebChatConfig::default();
+    cfg.sites.insert(
+        "single".to_string(),
+        crate::config::SiteConfig {
+            enabled: true,
+            default_variant: "nonexistent".to_string(),
+        },
+    );
+    let engine2 = super::Engine::new(
+        &PathBuf::from("Z:/wc-test-home"),
+        cfg,
+        load_adapters(dir.path()).expect("装载"),
+    );
+    let (site, variant) = engine2.resolve_site_variant("webchat/single").unwrap();
+    assert_eq!((site.as_str(), variant.as_str()), ("single", ""));
+}

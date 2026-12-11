@@ -168,34 +168,44 @@ impl Engine {
                     ))
                 })?;
                 let routable = spec.routable_variants();
-                let fb = spec
-                    .default_variant_id()
-                    .or_else(|| routable.first().cloned())
-                    .ok_or_else(|| {
-                        WebChatError::bad_request(format!(
-                            "站点 {} 无可路由变体（适配器变体校准检查）",
-                            spec.site.id
-                        ))
-                    })?;
-                // config 显式缺省须可路由（gateway assemble 同款校验）。
-                let configured = self
-                    .cfg
-                    .sites
-                    .get(&spec.site.id)
-                    .map(|s| s.default_variant.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                let variant = match configured {
-                    Some(cv) => {
-                        if !routable.contains(&cv) {
-                            return Err(WebChatError::bad_request(format!(
-                                "config sites.{}.default_variant 指向不可路由变体 {cv:?}\
-                                 （可路由：{routable:?}）",
+                // 单变体站点（空变体表）：裸形态即缺省形态——gateway
+                // assemble 同源语义（无可切变体，config 显式缺省不参与）。
+                // BUG-20261212-033：旧实现 default_variant_id() 与
+                // routable.first() 双 None → 400「无可路由变体」，对
+                // list_sites/enable_site 自己广告的裸 model id 报错
+                // （独立网关同一形态放行——lane 分歧）。
+                let variant = if spec.model_variants.is_empty() {
+                    String::new()
+                } else {
+                    let fb = spec
+                        .default_variant_id()
+                        .or_else(|| routable.first().cloned())
+                        .ok_or_else(|| {
+                            WebChatError::bad_request(format!(
+                                "站点 {} 无可路由变体（适配器变体校准检查）",
                                 spec.site.id
-                            )));
+                            ))
+                        })?;
+                    // config 显式缺省须可路由（gateway assemble 同款校验）。
+                    let configured = self
+                        .cfg
+                        .sites
+                        .get(&spec.site.id)
+                        .map(|s| s.default_variant.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    match configured {
+                        Some(cv) => {
+                            if !routable.contains(&cv) {
+                                return Err(WebChatError::bad_request(format!(
+                                    "config sites.{}.default_variant 指向不可路由变体 {cv:?}\
+                                     （可路由：{routable:?}）",
+                                    spec.site.id
+                                )));
+                            }
+                            cv
                         }
-                        cv
+                        None => fb,
                     }
-                    None => fb,
                 };
                 (spec.site.id.clone(), variant)
             }
