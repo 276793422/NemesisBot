@@ -104,6 +104,14 @@ description = "SDK dogfood fixture loop-policy"
 
 async fn installed_manager()
 -> Result<(tempfile::TempDir, Arc<PluginManager>), Box<dyn std::error::Error>> {
+    installed_manager_with(PluginLimits::default(), None).await
+}
+
+/// 参数化装配（limits + 可选宿主 LLM invoker——epoch 回归测试用）。
+async fn installed_manager_with(
+    limits: PluginLimits,
+    llm: Option<Arc<dyn nemesis_plugins_wasm::host_impl::LlmInvoker>>,
+) -> Result<(tempfile::TempDir, Arc<PluginManager>), Box<dyn std::error::Error>> {
     let Some(wasm) = fixture_wasm() else {
         return Err(skip_reason().into());
     };
@@ -112,9 +120,12 @@ async fn installed_manager()
     let mgr = Arc::new(PluginManager::new_with_dirs(
         ws.path(),
         &ws.path().join("plugins_wasm"),
-        PluginLimits::default(),
+        limits,
         Arc::new(NoSecrets),
     )?);
+    if let Some(llm) = llm {
+        mgr.set_llm(llm);
+    }
     let tmp = common::test_tempdir();
     let src = stage_plugin(tmp.path(), POLICY_SAMPLE_TOML.to_string(), &wasm)?;
     let installer = PluginInstaller::new(mgr.clone(), Arc::new(AutoApprove), None);
@@ -476,4 +487,59 @@ async fn policy_validation_latency_probe() {
     );
     // 病态回归哨兵（单次调用破秒 = 环境/框架级问题，不是性能波动）。
     assert!(max < 1000.0, "per-call {max:.0}ms — pathological");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261212-094 回归锁：policy 点的壳内 epoch deadline 必须随点预算走
+// ---------------------------------------------------------------------------
+
+/// 慢 LLM 桩（1.2s）——超过收紧后的基表 timeout（1s），但远小于
+/// judge-final 的点预算（660s）。
+struct SlowLlm;
+
+impl nemesis_plugins_wasm::host_impl::LlmInvoker for SlowLlm {
+    fn complete(
+        &self,
+        _prompt: &str,
+        _max_tokens: u32,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>>
+    {
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            Ok("slow-llm-ok".to_string())
+        })
+    }
+}
+
+/// 基表 timeout_ms 收紧到 1s 时，judge-final 内嵌 llm-complete（桩 1.2s）
+/// 返回后 guest 恢复执行不得撞壳内 epoch trap。旧形态：点预算 660s 只到
+/// 外层 tokio 超时，store_new 的 epoch deadline 仍按 1s 基表打点——LLM
+/// 返回后第一条 epoch 检查即 Interrupt → Timeout → LLM 结果被丢弃、策略
+/// 点失败静默回退内置。修复后 frame.limits.timeout_ms 随点预算覆写。
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_epoch_deadline_covers_embedded_llm_wait() {
+    let limits = PluginLimits {
+        timeout_ms: 1_000,
+        ..PluginLimits::default()
+    };
+    let Ok((_ws, mgr)) = installed_manager_with(limits, Some(Arc::new(SlowLlm))).await else {
+        eprintln!("{}", skip_reason());
+        return;
+    };
+    let input = serde_json::json!({
+        "session_key": "s1",
+        "content": "回答 __FORCE_RETRY__ 完",
+        "turns_used": 2,
+        "validation_failures": 0,
+    });
+    let out = mgr
+        .call_policy_point(PolicyPoint::FinalJudge, input.to_string())
+        .await
+        .expect("judge-final 必须成功（epoch deadline 随点预算走，不被 1s 基表杀）");
+    let v = verdict_of(&out);
+    assert_eq!(v["verdict"], "retry", "got: {out}");
+    assert_eq!(
+        v["nudge"], "slow-llm-ok",
+        "nudge 必须来自 LLM 桩（证明 llm 结果被使用而非静态回退文案）"
+    );
 }
