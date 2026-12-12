@@ -476,13 +476,19 @@ impl DlpEngine {
         // Sort by start position, then by length descending (prefer longer matches)
         spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
 
-        // Resolve overlaps: keep non-overlapping spans
+        // Resolve overlaps: merge overlapping spans into one covering block
+        //（BUG-20261212-079：旧实现只对 `resolved.last()` 判重叠且被跳过
+        // 的 span 不再参与后续判定——三方重叠构型（(0,10)/(5,50)/(20,60)）
+        // 中间残片原文泄漏。所有 span 都是真命中，重叠 = 并集合并：命中
+        // 区间全覆盖，单一秘密被多规则命中不再留缝。排序保证新 span 只
+        // 可能与最后一块相交（start 单调），last.1 即至今最大右端）。
         let mut resolved: Vec<(usize, usize)> = Vec::new();
         for span in spans {
-            if let Some(last) = resolved.last()
+            if let Some(last) = resolved.last_mut()
                 && span.0 < last.1
             {
-                // Overlapping - skip (already have a longer match at this position)
+                // Overlapping - extend the current block's coverage.
+                last.1 = last.1.max(span.1);
                 continue;
             }
             resolved.push(span);
@@ -779,12 +785,17 @@ fn value_is_quoted(text: &str, start: usize, end: usize) -> bool {
     )
 }
 
-/// 引号内值段提取（quoted_secret_not_tutorial 辅助）：首个引号与其配对
-/// 引号之间的本体。赋值规则值段单行语义（同 Layer 4 secret_assignment
-/// 的 d405ff8b 修后形态）保证配对成立；不成对返回 None。
+/// 引号内值段提取（quoted_secret_not_tutorial 辅助）：**分隔符后**首个
+/// 引号与其配对引号之间的本体。赋值规则值段单行语义（同 Layer 4
+/// secret_assignment 的 d405ff8b 修后形态）保证配对成立；不成对返回
+/// None。BUG-20261212-078：键名引号化（JSON `"password":`）后匹配段内
+/// 首个引号是键名的开引号——提取必须锚定在 `=`/`:` 分隔符之后，否则
+/// 键名被当值提取、占位符豁免失效（JSON 占位符形态误拦）。
 fn extract_quoted_value(seg: &str) -> Option<&str> {
-    let q = seg.chars().find(|c| *c == '"' || *c == '\'')?;
-    let (_, after) = seg.split_once(q)?;
+    let sep = seg.find(['=', ':'])?;
+    let rest = &seg[sep + 1..];
+    let q = rest.chars().find(|c| *c == '"' || *c == '\'')?;
+    let (_, after) = rest.split_once(q)?;
     after.split_once(q).map(|(value, _)| value)
 }
 
@@ -836,8 +847,14 @@ fn aws_secret_not_doc_example(text: &str, start: usize, end: usize) -> bool {
     if exemptions::is_canonical_doc_example(seg) {
         return false; // 文档 canonical → 豁免（validator false = demote）
     }
-    // `key = VALUE` 分隔符后空格 trim 后再判（与 L4 TailAfter 同语义）。
-    let Some(value) = seg.rsplit(['=', ':']).next().map(str::trim) else {
+    // `key = VALUE` 分隔符后空格 trim 后再判（与 L4 TailAfter 同语义）；
+    // 值段外围引号剥离（BUG-20261212-078：键名引号化后值段带引号，
+    // 不剥则 uniform/SCREAMING 占位判定被引号打断 → JSON 占位符误拦）。
+    let Some(value) = seg
+        .rsplit(['=', ':'])
+        .next()
+        .map(|v| v.trim().trim_matches(['"', '\'']))
+    else {
         return true;
     };
     !exemptions::is_uniform_char_value(value) && !exemptions::is_screaming_placeholder(value)
@@ -899,7 +916,9 @@ fn token_value_not_prose(text: &str, start: usize, end: usize) -> bool {
     let Some(pos) = seg.find(['=', ':']) else {
         return true;
     };
-    let value = seg[pos + 1..].trim_start();
+    // 值段外围引号剥离（BUG-20261212-078：JSON 键名引号化后值段带引号，
+    // 散文判定按值本体）。
+    let value = seg[pos + 1..].trim_start().trim_matches(['"', '\'']);
     !exemptions::is_prose_token_value(value)
 }
 
@@ -942,12 +961,18 @@ fn get_dlp_rules() -> &'static DlpRules {
             // 机制化重构批拆两臂扩 uniform/screaming 判据）；keyed 值段散文
             // 豁免同批。
             ("credential", "aws_access_key", r"(?:A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16}", DlpConfidence::High, Some(aws_access_not_doc_example)),
-            ("credential", "aws_secret_key", r"(?i)aws[_\-]?secret[_\-]?access[_\-]?key\s*[=:]\s*[A-Za-z0-9/+=]{40}", DlpConfidence::High, Some(aws_secret_not_doc_example)),
+            ("credential", "aws_secret_key", r#"(?i)["']?aws[_\-]?secret[_\-]?access[_\-]?key["']?\s*[=:]\s*['"]?[A-Za-z0-9/+=]{40}['"]?"#, DlpConfidence::High, Some(aws_secret_not_doc_example)),
             ("credential", "google_api_key", r"AIza[0-9A-Za-z\-_]{35}", DlpConfidence::High, None),
             ("credential", "google_oauth_token", r"ya29\.[0-9A-Za-z\-_]+", DlpConfidence::High, None),
-            ("credential", "azure_api_key", r"(?i)azure[_\-]?(?:api|subscription)[_\-]?key\s*[=:]\s*[A-Za-z0-9\-_]{32,}", DlpConfidence::High, Some(token_value_not_prose)),
-            ("credential", "generic_hex_key", r"(?i)(?:api[_\-]?key|apikey|secret|token|password|auth[_\-]?key)\s*[=:]\s*[0-9a-f]{32,}", DlpConfidence::High, Some(token_value_not_prose)),
-            ("credential", "generic_base64_key", r"(?i)(?:api[_\-]?key|apikey|secret|token|password|auth[_\-]?key)\s*[=:]\s*[A-Za-z0-9+/=]{40,}", DlpConfidence::High, Some(token_value_not_prose)),
+            ("credential", "openai_project_key", r"\bsk-proj-[A-Za-z0-9_\-]{20,}", DlpConfidence::High, None),
+            ("credential", "anthropic_key", r"\bsk-ant-[A-Za-z0-9_\-]{20,}", DlpConfidence::High, None),
+            ("credential", "openai_key", r"\bsk-[A-Za-z0-9]{20,}", DlpConfidence::High, None),
+            ("credential", "azure_api_key", r#"(?i)["']?azure[_\-]?(?:api|subscription)[_\-]?key["']?\s*[=:]\s*['"]?[A-Za-z0-9\-_]{32,}['"]?"#, DlpConfidence::High, Some(token_value_not_prose)),
+            // 键名+值段可选引号（BUG-20261212-078）：JSON `"api_key": "…"`
+            // 形态键名后是 `"` 不是 `[=:]`、开引号阻断值类，此前恒不命中；
+            // 两侧引号包裹键名/值段属高精度形态。
+            ("credential", "generic_hex_key", r#"(?i)["']?(?:api[_\-]?key|apikey|secret|token|password|auth[_\-]?key)["']?\s*[=:]\s*['"]?[0-9a-f]{32,}['"]?"#, DlpConfidence::High, Some(token_value_not_prose)),
+            ("credential", "generic_base64_key", r#"(?i)["']?(?:api[_\-]?key|apikey|secret|token|password|auth[_\-]?key)["']?\s*[=:]\s*['"]?[A-Za-z0-9+/=]{40,}['"]?"#, DlpConfidence::High, Some(token_value_not_prose)),
 
             // Private keys (4) — High (fixed PEM header)
             // PEM 格式示意豁免（2026-11-11 三次横扫批）：marker 后无真实
@@ -992,9 +1017,9 @@ fn get_dlp_rules() -> &'static DlpRules {
             // secret_assignment 同源）：值段无引号（代码表达式/裸标识符）
             // 或引号内教程复合词（"your-password" 类）降级 Low 不 block；
             // 其余引号字面量保持 Medium 照拦。
-            ("credential", "secret_password_assignment", r#"(?i)(?:password|passwd|pwd)\s*[=:]\s*['"]?[^\s'"]{8,}['"]?"#, DlpConfidence::Medium, Some(quoted_secret_not_tutorial)),
-            ("credential", "secret_token_assignment", r#"(?i)(?:token|bearer|access[_\-]?token|auth[_\-]?token|refresh[_\-]?token)\s*[=:]\s*['"]?[^\s'"]{8,}['"]?"#, DlpConfidence::Medium, Some(quoted_secret_not_tutorial)),
-            ("credential", "secret_key_assignment", r#"(?i)(?:secret[_\-]?key|client[_\-]?secret|shared[_\-]?secret|encryption[_\-]?key)\s*[=:]\s*['"]?[^\s'"]{8,}['"]?"#, DlpConfidence::Medium, Some(quoted_secret_not_tutorial)),
+            ("credential", "secret_password_assignment", r#"(?i)["']?(?:password|passwd|pwd)["']?\s*[=:]\s*['"]?[^\s'"]{8,}['"]?"#, DlpConfidence::Medium, Some(quoted_secret_not_tutorial)),
+            ("credential", "secret_token_assignment", r#"(?i)["']?(?:token|bearer|access[_\-]?token|auth[_\-]?token|refresh[_\-]?token)["']?\s*[=:]\s*['"]?[^\s'"]{8,}['"]?"#, DlpConfidence::Medium, Some(quoted_secret_not_tutorial)),
+            ("credential", "secret_key_assignment", r#"(?i)["']?(?:secret[_\-]?key|client[_\-]?secret|shared[_\-]?secret|encryption[_\-]?key)["']?\s*[=:]\s*['"]?[^\s'"]{8,}['"]?"#, DlpConfidence::Medium, Some(quoted_secret_not_tutorial)),
             // authorization 值段长度下限与 Layer 4 bearer_token/basic_auth
             // 同源同语义（2026-11-11 实录同族）：无下限时「Authorization:
             // Basic mode,」散文/文档形态整行命中 Medium→block。真实 Bearer

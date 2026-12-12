@@ -395,13 +395,25 @@ fn get_credential_patterns() -> &'static CredentialPatterns {
             // `passphrase|pass`（BUG-20261211-028）：`DB_PASS="明文"` / `GPG_PASSPHRASE="…"`
             // 赋值形态此前漏拦（与 env_sanitize 词表同族漏词）；长词放前防
             // `pass` 先吞（PASSPHRASE= 的 pass 后非 [=:] 本就不命中，顺序防御）。
-            ("secret_assignment", r#"(?i)(?:password|passphrase|secret|token|api_key|apikey|private_key|access_key|pass)\s*[=:]\s*['"][^'"\n]{8,}['"]"#),
+            // 键名可选引号（BUG-20261212-078）：JSON 形态键名自带引号
+            //（`"api_key": "…"`——本仓库自身 config.json 即此形态），键名
+            // 后紧跟 `"` 不是 `[=:]`，恒不命中；两侧引号包裹键名属高精度
+            // 形态（与 YAML 裸键形态同一 FP 剖面，不引入新误拦类）。
+            ("secret_assignment", r#"(?i)["']?(?:password|passphrase|secret|token|api_key|apikey|private_key|access_key|pass)["']?\s*[=:]\s*['"][^'"\n]{8,}['"]"#),
+            // OpenAI / Anthropic key 族（BUG-20261212-078）：值形态规则——
+            // 全仓此前无任何 `sk-` 族 pattern（stripe 规则是 sk_test_ 下划线
+            // 形态），`sk-proj-…`/`sk-ant-…`/legacy `sk-…` 裸值穿闸；固定
+            // 前缀 + ≥20 连续同类字符，近零 FP（散文 `sk-` 词后接 20+ 连续
+            // 字母数字的形态实际不存在）。
+            ("openai_project_key", r"\bsk-proj-[A-Za-z0-9_\-]{20,}"),
+            ("anthropic_key", r"\bsk-ant-[A-Za-z0-9_\-]{20,}"),
+            ("openai_key", r"\bsk-[A-Za-z0-9]{20,}"),
             // Heroku
-            ("heroku_key", r"(?i)heroku\s*[=:]\s*[a-f0-9-]{36}"),
+            ("heroku_key", r#"(?i)["']?heroku["']?\s*[=:]\s*['"]?[a-f0-9-]{36}['"]?"#),
             // Netlify
-            ("netlify_token", r"(?i)netlify[_-]?token\s*[=:]\s*[A-Za-z0-9_-]{40,}"),
+            ("netlify_token", r#"(?i)["']?netlify[_-]?token["']?\s*[=:]\s*['"]?[A-Za-z0-9_-]{40,}['"]?"#),
             // Discord
-            ("discord_bot_token", r"(?i)discord[_-]?bot[_-]?token\s*[=:]\s*[A-Za-z0-9._-]{50,}"),
+            ("discord_bot_token", r#"(?i)["']?discord[_-]?bot[_-]?token["']?\s*[=:]\s*['"]?[A-Za-z0-9._-]{50,}['"]?"#),
             // NPM
             // authToken 真实 token ≥36 字符（npm_ 前缀 + 36 [A-Za-z0-9]）；
             // 类含下划线（真实前缀 npm_ 必含 `_`——旧类漏下划线时真实

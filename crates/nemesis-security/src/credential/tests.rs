@@ -338,6 +338,52 @@ fn test_stripe_key_detected() {
 }
 
 #[test]
+fn test_json_quoted_key_assignment_detected() {
+    // BUG-20261212-078：JSON 引号键形态（键名后是 `"` 不是 [=:]）此前
+    // 对全部 keyed 规则恒不命中——本仓库自身 config.json 即此形态。
+    let scanner = Scanner::new(true, "block");
+    for content in [
+        r#"{ "api_key": "Wq4tN8xV2bM6" }"#,
+        r#"{ "password": "p4ssw0rd12345" }"#,
+        r#"{'token': 'Kj8nR2pQ9wZ5x'}"#,
+        r#""discord_bot_token": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijABCDEFGHIJKLMNOPQRSTUVWXYZ""#,
+    ] {
+        let result = scanner.scan_content(content);
+        assert!(result.has_matches, "JSON 引号键赋值必须命中: {content}");
+    }
+    // 教程占位符经既有豁免链（extract_quoted_tail 末对引号=值段）照旧豁免。
+    let placeholder = scanner.scan_content(r#"{ "password": "your-password" }"#);
+    assert!(!placeholder.has_matches, "JSON 教程占位符不得误拦");
+}
+
+#[test]
+fn test_openai_anthropic_key_families_detected() {
+    // BUG-20261212-078：`sk-` 族（OpenAI proj/legacy、Anthropic）此前
+    // 全仓零 pattern（stripe 规则是 sk_test_ 下划线形态，值类不含 `-`）。
+    let scanner = Scanner::new(true, "block");
+    for content in [
+        "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890",
+        "sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456",
+        "sk-abcdefghijklmnopqrstuvwxyz1234567890ABCD",
+        r#"{ "api_key": "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890" }"#,
+    ] {
+        let result = scanner.scan_content(content);
+        assert!(result.has_matches, "sk 族真实键必须仍命中: {content}");
+    }
+    // FP 护栏：散文 `sk-` 词后接短字母数字串（<20 连续）不命中。
+    let clean = scanner.scan_content(r#"note = "risk-sk-abcdefghij, not a key""#);
+    assert!(
+        !clean.has_matches,
+        "散文 sk- 短串不得误拦: {:?}",
+        clean
+            .matches
+            .iter()
+            .map(|m| &m.pattern_name)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn test_mask_keep_prefix() {
     let masked = mask_keep_prefix("AKIANCDC6VFQTFGRMBKW");
     assert!(masked.contains("..."));
