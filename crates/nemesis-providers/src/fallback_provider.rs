@@ -36,6 +36,15 @@ fn cooldown_key(entry: &FallbackEntry, effective_model: &str) -> String {
     format!("{}:{}", entry.provider.name(), effective_model)
 }
 
+/// 该失败是否计入级冷却（BUG-20261212-060）：冷却是 provider 健康信号，
+/// 上下文溢出是请求级错误（provider 健康），不计入。
+fn cools_down_level(err: &FailoverError) -> bool {
+    !matches!(
+        nemesis_utils::llm_error_class::classify_llm_error(&err.to_string()),
+        Some(nemesis_utils::llm_error_class::LlmErrorClass::ContextOverflow)
+    )
+}
+
 /// Record of a single fallback attempt.
 #[derive(Debug, Clone)]
 pub struct FallbackAttempt {
@@ -422,10 +431,13 @@ impl FallbackProvider {
                     };
                 }
                 Err(err) => {
-                    let reason = err.reason();
-                    // 服务端 Retry-After 优先于公式退避（hint 为 None 时公式生效）。
-                    self.cooldown
-                        .mark_failure(&cooldown_k, reason, err.retry_after_hint());
+                    // 冷却作用域闸（BUG-20261212-060）：请求级错误不计入。
+                    if cools_down_level(&err) {
+                        let reason = err.reason();
+                        // 服务端 Retry-After 优先于公式退避（hint 为 None 时公式生效）。
+                        self.cooldown
+                            .mark_failure(&cooldown_k, reason, err.retry_after_hint());
+                    }
                     let error_msg = format!("{}", err);
                     tracing::warn!(
                         provider = provider_name,
@@ -546,10 +558,13 @@ impl LLMProvider for FallbackProvider {
                     return Ok(resp);
                 }
                 Err(err) => {
-                    let reason = err.reason();
-                    // 同 detailed 路径——Retry-After hint 优先于公式退避。
-                    self.cooldown
-                        .mark_failure(&cooldown_k, reason, err.retry_after_hint());
+                    // 冷却作用域闸（BUG-20261212-060）：请求级错误不计入。
+                    if cools_down_level(&err) {
+                        let reason = err.reason();
+                        // 同 detailed 路径——Retry-After hint 优先于公式退避。
+                        self.cooldown
+                            .mark_failure(&cooldown_k, reason, err.retry_after_hint());
+                    }
 
                     // Classify the error for additional context
                     let error_msg = format!("{}", err);
@@ -602,6 +617,8 @@ impl LLMProvider for FallbackProvider {
     }
 }
 
+#[cfg(test)]
+mod cooldown_scope_tests;
 #[cfg(test)]
 mod cov_tests;
 #[cfg(test)]

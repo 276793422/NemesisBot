@@ -1886,6 +1886,10 @@ mod recovery_estop_tests;
 // 恢复重试上同样生效）。
 #[cfg(test)]
 mod recovery_supply_gate_tests;
+// BUG-20261212-060 回归锁：fallback 链主级上下文溢出后，context 压缩环
+// 重呼必须留在主级（请求级错误不得把主级打入冷却）。
+#[cfg(test)]
+mod recovery_fallback_chain_tests;
 // effort 400 恢复面回归锁（拍板 2026-11-09 A/B）：retry_effort_stripped
 // 剥键回落单发语义（成功 = Ok(Some)+stale 落盘 / 失败 = Ok(None) 单发
 // / 急停环顶闸零调用）+ effort_probe_accepted_at 读核（None vs 空数组判别）。
