@@ -22,6 +22,8 @@ mod abi;
 #[cfg(test)]
 mod abi_tests;
 mod call;
+#[cfg(test)]
+mod call_tests;
 mod store;
 #[cfg(test)]
 mod store_tests;
@@ -233,6 +235,11 @@ pub unsafe extern "C" fn nvwa_call_export(
     out_json: *mut *mut c_char,
 ) -> c_int {
     let r = guard(|| {
+        // BUG-20261213-028：out_json 空指针先于一切检查与 store 消耗拒绝，避免解引用崩溃。
+        if out_json.is_null() {
+            return Err((status::BAD_ARGS, "null out_json".into()));
+        }
+        unsafe { *out_json = std::ptr::null_mut() };
         if callbacks().is_none() {
             return Err((status::CALLBACK_ERROR, "callbacks not initialized".into()));
         }
@@ -268,7 +275,10 @@ pub unsafe extern "C" fn nvwa_call_export(
     });
     match r {
         Ok(code) => code,
-        Err((code, _)) => code,
+        Err((code, msg)) => {
+            set_err(&msg);
+            code
+        }
     }
 }
 

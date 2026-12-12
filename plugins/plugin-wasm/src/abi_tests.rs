@@ -209,7 +209,8 @@ fn recognize_full_layout_passthrough() {
         secret_set: None,
         config_set: None,
     };
-    let got = crate::abi::recognize_callback_layout(&cb).expect("full layout recognized");
+    let got = unsafe { crate::abi::recognize_callback_layout(&raw const cb) }
+        .expect("full layout recognized");
     assert_base_mapped(&got);
     assert_eq!(
         got.struct_size,
@@ -225,9 +226,9 @@ fn recognize_full_layout_passthrough() {
 
 #[test]
 fn recognize_llm_only_layout_maps_llm_fills_writes_none() {
-    // 宿主传入短布局 = 全尺寸 backing 上的哨兵读出 mid 尺寸：识别必须走
-    // mid 臂（整表换算），llm 槽保留、自持写两槽按 None 归一。
-    let cb = HostCallbacks {
+    // BUG-20261213-028：直接传入真实短布局 HostCallbacksLlmOnly 栈对象，
+    // 经裸指针只读固定偏移哨兵与匹配长度，严禁构造越界 &HostCallbacks。
+    let mid = HostCallbacksLlmOnly {
         free_str: BASE.free_str,
         log: BASE.log,
         now_millis: BASE.now_millis,
@@ -239,10 +240,9 @@ fn recognize_llm_only_layout_maps_llm_fills_writes_none() {
         tool_invoke: BASE.tool_invoke,
         struct_size: std::mem::size_of::<HostCallbacksLlmOnly>(),
         llm_complete: Some(s_llm_complete),
-        secret_set: None,
-        config_set: None,
     };
-    let got = crate::abi::recognize_callback_layout(&cb).expect("llm-only layout recognized");
+    let got = unsafe { crate::abi::recognize_callback_layout((&raw const mid).cast()) }
+        .expect("llm-only layout recognized");
     assert_base_mapped(&got);
     assert_eq!(got.struct_size, std::mem::size_of::<HostCallbacksLlmOnly>());
     assert!(
@@ -256,22 +256,13 @@ fn recognize_llm_only_layout_maps_llm_fills_writes_none() {
 
 #[test]
 fn recognize_legacy_layout_fills_all_appended_slots_none() {
-    let cb = HostCallbacks {
-        free_str: BASE.free_str,
-        log: BASE.log,
-        now_millis: BASE.now_millis,
-        config_get: BASE.config_get,
-        secret_get: BASE.secret_get,
-        workspace_read: BASE.workspace_read,
-        data_dir_path: BASE.data_dir_path,
-        http_send: BASE.http_send,
-        tool_invoke: BASE.tool_invoke,
+    // 直接传入真实 HostCallbacksLegacy 栈对象（长度小于 HostCallbacks）。
+    let legacy = HostCallbacksLegacy {
         struct_size: std::mem::size_of::<HostCallbacksLegacy>(),
-        llm_complete: None,
-        secret_set: None,
-        config_set: None,
+        ..BASE
     };
-    let got = crate::abi::recognize_callback_layout(&cb).expect("legacy layout recognized");
+    let got = unsafe { crate::abi::recognize_callback_layout((&raw const legacy).cast()) }
+        .expect("legacy layout recognized");
     assert_base_mapped(&got);
     assert_eq!(got.struct_size, std::mem::size_of::<HostCallbacksLegacy>());
     assert!(got.llm_complete.is_none(), "legacy arm has no llm slot");
@@ -280,7 +271,12 @@ fn recognize_legacy_layout_fills_all_appended_slots_none() {
 }
 
 #[test]
-fn recognize_unknown_size_honest_failure() {
+fn recognize_unknown_size_and_null_honest_failure() {
+    let Err(err) = (unsafe { crate::abi::recognize_callback_layout(std::ptr::null()) }) else {
+        panic!("null callbacks pointer must fail honestly");
+    };
+    assert!(err.contains("null"), "{err}");
+
     let mut cb = HostCallbacks {
         free_str: BASE.free_str,
         log: BASE.log,
@@ -296,17 +292,45 @@ fn recognize_unknown_size_honest_failure() {
         secret_set: None,
         config_set: None,
     };
-    let Err(err) = crate::abi::recognize_callback_layout(&cb) else {
+    let Err(err) = (unsafe { crate::abi::recognize_callback_layout(&raw const cb) }) else {
         panic!("unknown sentinel must fail honestly");
     };
     assert!(err.contains("struct size mismatch"), "{err}");
     // 哨兵漂移位（host 半更新：比 full 大但不等于任一已知臂）同样拒——
     // 这是哨兵纪律要防的「增补槽插到哨兵之前」形态。
     cb.struct_size = std::mem::size_of::<HostCallbacks>() + 8;
-    let Err(err) = crate::abi::recognize_callback_layout(&cb) else {
+    let Err(err) = (unsafe { crate::abi::recognize_callback_layout(&raw const cb) }) else {
         panic!("half-updated host sentinel must fail honestly");
     };
     assert!(err.contains("struct size mismatch"), "{err}");
+}
+
+/// BUG-20261213-028：nvwa_call_export 收到空 out_json 指针必须诚实返回 BAD_ARGS，不解引用崩溃。
+#[test]
+fn call_export_rejects_null_out_json_honestly() {
+    let rc = unsafe {
+        crate::nvwa_call_export(
+            999,
+            c"execute".as_ptr(),
+            c"{}".as_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, crate::abi::status::BAD_ARGS);
+}
+
+/// BUG-20261213-029：缓存根目录含单引号（如 O'Brien）时 wasmtime-cache.toml 仍可正常加载。
+#[test]
+fn enable_workspace_cache_handles_apostrophe_in_path() {
+    let root = std::env::temp_dir().join(format!("plugin_wasm_o'brien_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let res = crate::abi::enable_workspace_cache(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        res.is_ok(),
+        "apostrophe path must load cache cleanly: {:?}",
+        res.err()
+    );
 }
 
 // ---------------------------------------------------------------------------
