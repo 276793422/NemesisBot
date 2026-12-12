@@ -17,6 +17,7 @@ use memory_test::*;
 #[ignore]
 #[tokio::test]
 async fn st_bot_basic_memory_startup() -> Result<()> {
+    let _serial = ST_TEST_LOCK.lock().await; // BUG-20261212-085：套件级串行（固定端口族）
     let nemesisbot_bin = resolve_nemesisbot_bin()?;
     let ai_bin = resolve_ai_server_bin()?;
 
@@ -46,6 +47,7 @@ async fn st_bot_basic_memory_startup() -> Result<()> {
 #[ignore]
 #[tokio::test]
 async fn st_bot_enhanced_memory_local_tier() -> Result<()> {
+    let _serial = ST_TEST_LOCK.lock().await; // BUG-20261212-085：套件级串行（固定端口族）
     let nemesisbot_bin = resolve_nemesisbot_bin()?;
     let ai_bin = resolve_ai_server_bin()?;
 
@@ -80,6 +82,7 @@ async fn st_bot_enhanced_memory_local_tier() -> Result<()> {
 #[ignore]
 #[tokio::test]
 async fn st_bot_memory_store_via_ws() -> Result<()> {
+    let _serial = ST_TEST_LOCK.lock().await; // BUG-20261212-085：套件级串行（固定端口族）
     let nemesisbot_bin = resolve_nemesisbot_bin()?;
     let ai_bin = resolve_ai_server_bin()?;
 
@@ -126,6 +129,7 @@ async fn st_bot_memory_store_via_ws() -> Result<()> {
 #[ignore]
 #[tokio::test]
 async fn st_bot_memory_search_via_ws() -> Result<()> {
+    let _serial = ST_TEST_LOCK.lock().await; // BUG-20261212-085：套件级串行（固定端口族）
     let nemesisbot_bin = resolve_nemesisbot_bin()?;
     let ai_bin = resolve_ai_server_bin()?;
 
@@ -168,6 +172,7 @@ async fn st_bot_memory_search_via_ws() -> Result<()> {
 #[ignore]
 #[tokio::test]
 async fn st_bot_invalid_config_fallback() -> Result<()> {
+    let _serial = ST_TEST_LOCK.lock().await; // BUG-20261212-085：套件级串行（固定端口族）
     let nemesisbot_bin = resolve_nemesisbot_bin()?;
     let ai_bin = resolve_ai_server_bin()?;
 

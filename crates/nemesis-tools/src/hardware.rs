@@ -714,6 +714,7 @@ impl SPITool {
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
+    use std::io::{Read as _, Write as _};
     use std::os::unix::io::AsRawFd;
 
     // I2C ioctl constants from <linux/i2c-dev.h>, <linux/i2c.h>
@@ -915,7 +916,7 @@ mod linux_impl {
         args: &serde_json::Value,
         length: usize,
     ) -> Result<ToolResult, String> {
-        let fd = open_i2c(dev_path)?;
+        let mut fd = open_i2c(dev_path)?;
 
         // Set slave address
         let ret = unsafe { libc::ioctl(fd.as_raw_fd(), I2C_SLAVE as _, addr as usize) };
@@ -928,13 +929,18 @@ mod linux_impl {
             if reg > 255 {
                 return Err("register must be between 0x00 and 0xFF".to_string());
             }
-            std::os::unix::fs::FileExt::write_all_at(&fd, &[reg as u8], 0)
+            // BUG-20261212-082：i2c-dev 是 no_llseek 字符设备（内核
+            // i2c-dev.c fops），无 FMODE_PREAD/PWRITE——FileExt 的
+            // pread64/pwrite64 位置语义 IO 恒 ESPIPE("Illegal seek")。
+            // i2c-dev 传输由驱动经 ioctl+普通读写管理，文件偏移无意义。
+            fd.write_all(&[reg as u8])
                 .map_err(|e| format!("failed to write register 0x{:02x}: {}", reg, e))?;
         }
 
         // Read data
         let mut buf = vec![0u8; length];
-        let n = std::os::unix::fs::FileExt::read_at(&fd, &mut buf, 0)
+        let n = fd
+            .read(&mut buf)
             .map_err(|e| format!("failed to read from device 0x{:02x}: {}", addr, e))?;
 
         let hex_bytes: Vec<String> = buf[..n].iter().map(|b| format!("0x{:02x}", b)).collect();
@@ -953,7 +959,7 @@ mod linux_impl {
 
     /// I2C write using ioctl.
     pub fn linux_i2c_write(dev_path: &str, addr: u8, data: &[u8]) -> Result<ToolResult, String> {
-        let fd = open_i2c(dev_path)?;
+        let mut fd = open_i2c(dev_path)?;
 
         // Set slave address
         let ret = unsafe { libc::ioctl(fd.as_raw_fd(), I2C_SLAVE as _, addr as usize) };
@@ -961,8 +967,9 @@ mod linux_impl {
             return Err(format!("failed to set I2C address 0x{:02x}", addr));
         }
 
-        // Write data
-        std::os::unix::fs::FileExt::write_all_at(&fd, data, 0)
+        // Write data（BUG-20261212-082：同 read 侧——位置语义 IO 恒
+        // ESPIPE，i2c-dev 只认普通 write）
+        fd.write_all(data)
             .map_err(|e| format!("failed to write to device 0x{:02x}: {}", addr, e))?;
 
         Ok(ToolResult::silent(&format!(

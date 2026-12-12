@@ -620,6 +620,99 @@ fn deny_reject(command: &str, entry: &CompiledDenyEntry, hook: Option<&DenyAudit
     deny_denied_message(entry)
 }
 
+/// exec 家族 deny 门（BUG-20261212-086）：危险闸 UI 名为「工具执行词表」
+///（全家口径），旧形态仅 [`ExecTool`] 单点执法——run_script
+///（interpreter/flag/script 全可控）、run_checks（filter 直接 format!
+/// 进命令行）、background_start（command 直入 shell）三个生产兄弟
+/// 全部零词表评估、零 deny 审计留痕。本门以同一真相源（`tools.exec`
+/// 段 mtime 热读 + 同一 [`build_effective_deny`] 合成 + 同一审计钩子）
+/// 给兄弟工具对齐执法。读失败降级 = 内置默认词表 + 600 帽（与 ExecTool
+/// 构造期兜底同语义，防线不空）。实例自带独立 mtime 缓存（与 ExecTool
+/// 各自查同一文件，语义一致；命中频度低，stat 成本可忽略）。
+pub(crate) struct ExecFamilyDenyGate {
+    path: Option<std::path::PathBuf>,
+    cache: std::sync::Mutex<Option<(std::time::SystemTime, ExecRuntimeCfg)>>,
+    hot_read_warned: std::sync::atomic::AtomicBool,
+    audit_hook: Option<DenyAuditHook>,
+}
+
+impl ExecFamilyDenyGate {
+    pub(crate) fn new(path: Option<std::path::PathBuf>, audit_hook: Option<DenyAuditHook>) -> Self {
+        Self {
+            path,
+            cache: std::sync::Mutex::new(None),
+            hot_read_warned: std::sync::atomic::AtomicBool::new(false),
+            audit_hook,
+        }
+    }
+
+    /// 生效运行时快照（mtime 守卫热读；path 缺席/读失败回落内置默认
+    /// 词表 + 600 帽——防线不空，与 ExecTool 构造期兜底同语义）。
+    fn snapshot(&self) -> ExecRuntimeCfg {
+        let fallback = || ExecRuntimeCfg {
+            max_timeout_secs: 600,
+            deny_entries: builtin_deny_entries(),
+        };
+        let Some(path) = self.path.as_ref() else {
+            return fallback();
+        };
+        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let mut cache = self
+            .cache
+            .lock()
+            .expect("exec family deny cache mutex poisoned");
+        if let (Some(m), Some((last, cfg))) = (mtime, cache.as_ref())
+            && m == *last
+        {
+            return ExecRuntimeCfg {
+                max_timeout_secs: cfg.max_timeout_secs,
+                deny_entries: cfg.deny_entries.clone(),
+            };
+        }
+        match mtime.zip(ExecTool::read_exec_runtime(std::path::Path::new(path))) {
+            Some((m, fresh)) => {
+                *cache = Some((
+                    m,
+                    ExecRuntimeCfg {
+                        max_timeout_secs: fresh.max_timeout_secs,
+                        deny_entries: fresh.deny_entries.clone(),
+                    },
+                ));
+                self.hot_read_warned
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                fresh
+            }
+            None => {
+                ExecTool::warn_read_failure(&self.hot_read_warned, std::path::Path::new(path));
+                if let Some((_, cfg)) = cache.as_ref() {
+                    ExecRuntimeCfg {
+                        max_timeout_secs: cfg.max_timeout_secs,
+                        deny_entries: cfg.deny_entries.clone(),
+                    }
+                } else {
+                    fallback()
+                }
+            }
+        }
+    }
+
+    /// deny 词表命中检查（命中 → Err(拒绝消息)，含 WARN 日志 + 审计钩子
+    /// 留痕——与 ExecTool 同一 [`deny_reject`] 收口）。
+    pub(crate) fn check(&self, command: &str) -> Result<(), String> {
+        let runtime = self.snapshot();
+        match deny_hit_in(&runtime.deny_entries, command) {
+            Some(hit) => Err(deny_reject(command, hit, self.audit_hook.as_ref())),
+            None => Ok(()),
+        }
+    }
+
+    /// timeout 部署帽（BUG-20261212-087：run_script 同族对齐
+    /// `tools.exec.max_timeout_secs`——旁路帽 = estop 残留窗口失控）。
+    pub(crate) fn max_timeout_secs(&self) -> u64 {
+        self.snapshot().max_timeout_secs
+    }
+}
+
 #[async_trait]
 impl Tool for ExecTool {
     fn description(&self) -> String {
@@ -1590,14 +1683,41 @@ pub(super) fn extract_failure_lines(output: &str, cap: usize) -> Vec<String> {
 /// 双闸都拦）；tier Normal/Big（Mini 不给——exec 已够）。
 pub struct RunChecksTool {
     workspace: String,
+    /// exec 家族 deny 门（BUG-20261212-086）：None = 旧行为（基线/既有
+    /// 测试构造——零评估字节不变；registry 生产装配注入共享门）。
+    deny_gate: Option<std::sync::Arc<ExecFamilyDenyGate>>,
 }
 
 impl RunChecksTool {
     pub fn new(workspace: &str) -> Self {
         Self {
             workspace: workspace.to_string(),
+            deny_gate: None,
         }
     }
+
+    /// exec 家族 deny 门链式注入（BUG-20261212-086）。
+    pub(crate) fn with_deny_gate(mut self, gate: std::sync::Arc<ExecFamilyDenyGate>) -> Self {
+        self.deny_gate = Some(gate);
+        self
+    }
+}
+
+/// run_checks filter 活元字符检测（BUG-20261212-086 注入臂）：filter 按
+/// 测试名过滤词设计，四生态命令映射全部 `format!` 直接拼接（`cargo test
+/// {f}` 等）——元字符即活 shell 语法（`"x & calc"` → `&` 后段真实执行）。
+/// 返回首个命中的元字符。集合 = cmd / sh 共同的活语法字符（链/管道/
+/// 重定向/转义/引号/变量与延迟展开/命令分隔/换行）；`|` 在 go -run 正则
+/// 里合法但在 shell 里是管道——安全向拒绝（正则交替可用 `/` 形态或分次
+/// 跑替代，拒绝消息带指引）；`(` `)` 不收（pytest -k 分组是合法过滤词，
+/// 且非活语法）。
+fn reject_cmd_metachar(filter: &str) -> Option<char> {
+    filter.chars().find(|c| {
+        matches!(
+            c,
+            '&' | '|' | '<' | '>' | '^' | '%' | '"' | '\'' | '`' | ';' | '!' | '\n' | '\r'
+        )
+    })
 }
 
 #[async_trait]
@@ -1652,6 +1772,18 @@ impl Tool for RunChecksTool {
         // （值已由 dispatch 注入层改写真值，见 ExecTool 同款注记）。
         let env_pairs = parse_env_slot(&val)?;
 
+        // BUG-20261212-086 注入臂：filter 元字符拒绝（拼进命令行 = 活
+        // shell 语法面，见 reject_cmd_metachar 文档）。先于项目探测——
+        // 输入形态校验不等环境 IO（fail-fast，空目录也不放行注入形态）。
+        if let Some(bad) = filter.as_deref().and_then(reject_cmd_metachar) {
+            return Err(format!(
+                "run_checks filter contains shell metacharacter '{bad}' — filter is a \
+                 test-name filter, not a shell fragment (metacharacters would execute as \
+                 live shell syntax inside the mapped command). Use a plain name filter, \
+                 or the `exec` tool for anything shell-shaped."
+            ));
+        }
+
         // 项目类型探测：无标记 → 诚实报错（列出查过的标记文件）。
         let root = Path::new(&self.workspace);
         let Some(eco) = detect_project_eco(root) else {
@@ -1668,6 +1800,14 @@ impl Tool for RunChecksTool {
                  per ecosystem). Use `exec` with the project's own command instead."
             ));
         };
+
+        // BUG-20261212-086 词表臂：格式化后的每条阶段命令过家族 deny
+        // 词表（与 exec 同一真相源同一收口——本工具此前零评估零留痕）。
+        if let Some(gate) = &self.deny_gate {
+            for (_, command) in &stages {
+                gate.check(command)?;
+            }
+        }
 
         // 逐阶段执行；失败早停（build 失败后跑 test 只会复读同一批错误）。
         let mut full = String::new();
@@ -1930,6 +2070,9 @@ pub struct RunScriptTool {
     restrict: bool,
     /// editor 开关（Full Access）围栏闸（见 [`ExecTool::editor_gate`]）。
     editor_gate: Option<EditorGate>,
+    /// exec 家族 deny 门（BUG-20261212-086）：None = 旧行为（基线/既有
+    /// 测试构造——零评估字节不变；registry 生产装配注入共享门）。
+    deny_gate: Option<std::sync::Arc<ExecFamilyDenyGate>>,
 }
 
 impl RunScriptTool {
@@ -1940,7 +2083,15 @@ impl RunScriptTool {
             workspace: workspace.to_string(),
             restrict,
             editor_gate: None,
+            deny_gate: None,
         }
+    }
+
+    /// exec 家族 deny 门链式注入（BUG-20261212-086；同
+    /// [`ExecTool::with_editor_gate`] 链式形态）。
+    pub(crate) fn with_deny_gate(mut self, gate: std::sync::Arc<ExecFamilyDenyGate>) -> Self {
+        self.deny_gate = Some(gate);
+        self
     }
 
     /// editor 开关（Full Access）围栏闸链式注入（同 [`ExecTool::with_editor_gate`]）。
@@ -2009,12 +2160,39 @@ impl Tool for RunScriptTool {
             .get("script")
             .and_then(|v| v.as_str())
             .ok_or("Missing 'script' argument")?;
+        // BUG-20261212-086：deny 词表家族执法——本工具此前零评估
+        //（interpreter/flag/script 全可控的兄弟执行面）。评估对象 =
+        // 实际命令文本（interpreter + flag + script）；词表词条为命令
+        // 结构形态（rm+旗标、format 需盘符目标），script 正文里的破坏性
+        // 命令命中即拦（与 exec 同一 FP 剖面），`.format()` 类代码形态
+        // 不误伤。
+        if let Some(gate) = &self.deny_gate {
+            let effective = if flag.is_empty() {
+                format!("{interpreter} {script}")
+            } else {
+                format!("{interpreter} {flag} {script}")
+            };
+            gate.check(&effective)?;
+        }
         // BUG-20261121-062：0 视作缺省（同 exec_timeout_secs_capped）。
-        let timeout_secs = val
-            .get("timeout")
-            .and_then(|v| v.as_u64())
-            .filter(|n| *n > 0)
-            .unwrap_or(60);
+        // BUG-20261212-087：帽对齐——旧形态无 min 帽，`tools.exec.
+        // max_timeout_secs` 部署帽（语义 = estop 残留窗口）被本工具
+        // 旁路（兄弟 ExecTool/RunChecksTool 均有帽）；timeout 31536000
+        // 即可占满工具槽整 turn。gate 缺席（基线/既有测试构造）= 旧行为
+        // 字节不变。
+        let timeout_secs = match &self.deny_gate {
+            Some(gate) => val
+                .get("timeout")
+                .and_then(|v| v.as_u64())
+                .filter(|n| *n > 0)
+                .unwrap_or(60)
+                .min(gate.max_timeout_secs()),
+            None => val
+                .get("timeout")
+                .and_then(|v| v.as_u64())
+                .filter(|n| *n > 0)
+                .unwrap_or(60),
+        };
         // 显式 env 槽（vault 计划方案 A；同 ExecTool——值已由 dispatch
         // 注入层改写真值）。两个 spawn 臂（dacl capture / piped）共用此 cmd。
         let env_pairs = parse_env_slot(&val)?;
