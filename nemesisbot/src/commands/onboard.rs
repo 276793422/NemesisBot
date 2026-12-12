@@ -355,9 +355,12 @@ pub fn onboard_default(home: &Path, local: bool, mode: OnboardMode) -> anyhow::R
             .map(|p| p.join("eval_rules.readme.md"))
             .unwrap_or_else(|| rules_path.clone());
         if !readme_path.exists()
-            && let Err(e) = std::fs::write(
-                &readme_path,
-                include_str!("../../config/eval_rules.readme.md"),
+            && let Err(e) = nemesis_utils::write_file_atomic(
+                &readme_path.to_string_lossy(),
+                // BUG-20261212-055：原子写（同上方 eval_rules.json 先例）——
+                // 裸写失败残留空文件 = exists() 短路，重跑 onboard 不再补。
+                include_str!("../../config/eval_rules.readme.md").as_bytes(),
+                0o644,
             )
         {
             // 无成功话术可造假，但同族纪律：失败诚实报（BUG-20261122-035）。

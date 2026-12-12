@@ -66,6 +66,12 @@ fn extension_detection_is_case_insensitive_and_dotfile_safe() {
     assert!(!has_script_extension(".hidden"));
     assert!(has_any_extension("file.txt"));
     assert!(!has_any_extension("nodot"));
+    // BUG-20261212-080：Windows 批处理与 Lua 家族此前两表漂移漏封。
+    assert!(has_script_extension("deploy.bat"));
+    assert!(has_script_extension("C:/x/RUN.CMD"));
+    assert!(has_script_extension("mods/init.lua"));
+    assert!(has_script_extension("profile.ps1"));
+    assert!(has_script_extension("mod.psm1"));
 }
 
 // ---------------------------------------------------------------------------
@@ -227,4 +233,18 @@ fn scan_py_script_family_hits_too() {
     write(dir.path(), "evil.py", PAYLOAD.as_bytes());
     let s = scanner_at(dir.path());
     assert!(s.scan("python ./evil.py").is_some());
+}
+
+#[test]
+fn scan_bat_cmd_batch_family_hits_too() {
+    // BUG-20261212-080：.bat/.cmd 此前不在扩展名表（且批处理无 shebang，
+    // 无扩展名探测臂救不回）——注入样批处理内容执行前零扫描。
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "evil.bat", PAYLOAD.as_bytes());
+    write(dir.path(), "evil.cmd", PAYLOAD.as_bytes());
+    write(dir.path(), "evil.lua", PAYLOAD.as_bytes());
+    let s = scanner_at(dir.path());
+    assert!(s.scan("cmd ./evil.bat").is_some(), ".bat must be scanned");
+    assert!(s.scan("cmd ./evil.cmd").is_some(), ".cmd must be scanned");
+    assert!(s.scan("lua ./evil.lua").is_some(), ".lua must be scanned");
 }

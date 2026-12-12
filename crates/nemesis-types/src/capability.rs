@@ -903,6 +903,9 @@ pub fn tier_allowed_tools(tier: ModelTier) -> &'static [&'static str] {
 /// - `images-openai`（集群专业职能框架）：图像生成（POST /v1/images/generations，
 ///   b64_json）。**不是对话协议**——factory/默认模型槽/probe 对它 loud 拒绝；
 ///   唯一消费点 = `generate_image` 工具（`tools.image_gen` 配置）。
+/// - `webchat`（webchat 进程内通道）：网页聊天站驱动 lane——provider 构造
+///   经 lane hook 短路进进程内浏览器引擎，无 HTTP wire。仅 gateway 进程
+///   可用（hook 缺席 = loud 报错）。
 ///
 /// 空输入 = 清除（按 provider 前缀/模型名自动推断，现状行为）；未知值 loud 拒绝。
 pub fn normalize_model_protocol(input: &str) -> Result<String, String> {
@@ -912,8 +915,9 @@ pub fn normalize_model_protocol(input: &str) -> Result<String, String> {
         "openai" | "chat-completions" => Ok("openai".to_string()),
         "responses" => Ok("responses".to_string()),
         "images-openai" => Ok("images-openai".to_string()),
+        "webchat" => Ok("webchat".to_string()),
         other => Err(format!(
-            "unknown protocol '{other}'. Supported: anthropic | openai | responses | images-openai"
+            "unknown protocol '{other}'. Supported: anthropic | openai | responses | images-openai | webchat"
         )),
     }
 }

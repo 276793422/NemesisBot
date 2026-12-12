@@ -593,6 +593,11 @@ fn test_reindex_under_external_lock_leaves_no_stale_registration() {
 /// 平面）——v3 记录面接线后 assigned 键的 chat_log 落树内，平面路径手拼
 /// 会 NotFound（与 busy 测试的锚定模式同源；本 helper 供读侧失败臂用例
 /// 解析「文件在场但不可读」的目标位）。
+// 唯一调用者在下方 (a) 臂（独占句柄替身）——该臂是 Windows 形态专属
+// （share_mode 0 为 Windows 语义），整段同门 cfg(windows)：Linux 上测试
+// 被剔除时 helper 同步剔除，否则死代码炸 clippy -D warnings（平台分叉
+// 夹具纪律：只门测试漏门 helper = Linux CI 假红）。
+#[cfg(windows)]
 fn session_record_path(stem: &str) -> PathBuf {
     let pm = nemesis_path::default_path_manager();
     let logs_dir = pm.sessions_log_dir();

@@ -637,6 +637,7 @@ fn test_sender_map_shared_between_task_clone_and_read_path() {
         EmailMessageInfo {
             sender_email: "alice@example.com".to_string(),
             subject: "Re: Hello".to_string(),
+            seq: 0,
         },
     );
 
@@ -914,6 +915,86 @@ fn test_seen_uids_capped_no_unbounded_growth() {
         EmailChannel::SEEN_UIDS_MAX_ENTRIES
     );
     assert!(len > 0, "prune must not drain the map to empty");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261211-016 回归锁：去重/线索表超帽按插入序号淘汰（最旧出局、最新
+// 保留）。修复前 HashMap/DashMap 迭代序随进程随机漂移，裸 take(n) 淘汰的
+// 是随机的一半——新近 Message-ID 的去重记录可能被错杀（重复投递）。
+
+#[test]
+fn b016_seen_uids_overflow_evicts_oldest() {
+    let config = EmailConfig {
+        imap_host: "imap.test.local".to_string(),
+        smtp_host: "smtp.test.local".to_string(),
+        imap_username: "user".to_string(),
+        imap_password: "pass".to_string(),
+        ..Default::default()
+    };
+    let channel = EmailChannel::new(config, test_sender()).expect("channel construct");
+    let total = EmailChannel::SEEN_UIDS_MAX_ENTRIES + 1;
+    for i in 0..total {
+        channel.mark_seen(&format!("<old-{i}@test.local>"));
+    }
+    // 10001 条插入触发一次超帽修剪：最旧 5000 条出局、其余保留
+    let evicted_end = EmailChannel::SEEN_UIDS_PRUNE_COUNT - 1;
+    let kept_start = EmailChannel::SEEN_UIDS_PRUNE_COUNT;
+    assert!(
+        !channel.seen_uids.read().contains_key("<old-0@test.local>"),
+        "最旧必须淘汰"
+    );
+    assert!(
+        !channel
+            .seen_uids
+            .read()
+            .contains_key(&format!("<old-{evicted_end}@test.local>")),
+        "淘汰边界：第 {} 条出局",
+        EmailChannel::SEEN_UIDS_PRUNE_COUNT
+    );
+    assert!(
+        channel
+            .seen_uids
+            .read()
+            .contains_key(&format!("<old-{kept_start}@test.local>")),
+        "保留边界：第 {} 条起保留",
+        kept_start + 1
+    );
+    assert!(
+        channel
+            .seen_uids
+            .read()
+            .contains_key(&format!("<old-{}@test.local>", total - 1)),
+        "最新必须保留"
+    );
+    assert_eq!(
+        channel.seen_uids.read().len(),
+        total - EmailChannel::SEEN_UIDS_PRUNE_COUNT
+    );
+}
+
+#[test]
+fn b016_sender_map_overflow_evicts_oldest() {
+    let map: dashmap::DashMap<String, EmailMessageInfo> = dashmap::DashMap::new();
+    // 10001 条过修剪闸；seq 是打乱的双射（modular permutation）——插入顺序
+    // 与淘汰序错开：淘汰必须按 value 序号而非插入结构或其他偶然序。
+    for i in 0..10001u64 {
+        let seq = (i * 7919) % 10001;
+        map.insert(
+            format!("k{i:05}"),
+            EmailMessageInfo {
+                sender_email: format!("u{i}@t.local"),
+                subject: format!("s{i}"),
+                seq,
+            },
+        );
+    }
+    EmailChannel::prune_sender_map(&map);
+    assert_eq!(map.len(), 5001, "淘汰一半后剩余 5001 条");
+    for i in 0..10001u64 {
+        let seq = (i * 7919) % 10001;
+        let present = map.contains_key(&format!("k{i:05}"));
+        assert_eq!(present, seq >= 5000, "k{i:05}（seq={seq}）在场={present}");
+    }
 }
 
 // ---- R737 协议注入面回归锁 ----
@@ -1275,6 +1356,7 @@ fn test_sender_map_capped_no_unbounded_growth() {
             EmailMessageInfo {
                 sender_email: addr,
                 subject: "s".to_string(),
+                seq: i as u64,
             },
         );
         EmailChannel::prune_sender_map(&map);
@@ -1357,6 +1439,7 @@ fn test_reply_target_and_subject_prefers_original_address() {
         EmailMessageInfo {
             sender_email: "User@X.com".to_string(),
             subject: "Re: Hello".to_string(),
+            seq: 0,
         },
     );
     let (to, subject) = ch.reply_target_and_subject("user@x.com");

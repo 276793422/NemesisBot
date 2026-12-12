@@ -209,3 +209,14 @@ async fn spawn_first_poll_lands_within_one_window() {
         req.is_some()
     );
 }
+
+/// BUG-20261212-054 回归锁：client 构造配置有效性——旧代码构造失败
+/// 在分离任务里 .expect panic（跟随静默死亡=急停镜像旁路），该失败面
+/// 此前从未被钉住。配置静态合法时必须 Ok；Err 即构造配置被改坏（旧
+/// 形态下运行期才爆，现编译期测试就红）。失败臂的 loud 留痕 + 重试
+/// 结构与 discover-None/shape-broken 既有 continue 臂同形，spawn 端到
+/// 端经 spawn_first_poll_lands_within_one_window 覆盖。
+#[test]
+fn build_follower_client_config_is_valid() {
+    build_follower_client().expect("静态合法配置（3s 超时 + 不跨源重定向）必须构造成功");
+}

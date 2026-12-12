@@ -605,7 +605,9 @@ pub fn confirm_plan_core(
         // 无消费方，清零（防上游误标把普通单挂进原型闸）。档位判定走
         // `is_experience_quality` 单一真相源（与规格闸/原型闸同口径）。
         let milestone = parent.is_experience_quality() && sub.milestone;
-        let created = store.create_issue(nemesis_board::NewIssue {
+        // BUG-20261211-012：落库中断臂补父单系统评论留痕（与 step3 派发失败
+        // 臂同纪律——不回滚整批、不放回预览防重复建单），Err 照常上抛。
+        let created = match store.create_issue(nemesis_board::NewIssue {
             title: sub.title.clone(),
             description: sub.description.clone(),
             acceptance_criteria: (!ac.is_empty()).then(|| ac.to_string()),
@@ -626,7 +628,32 @@ pub fn confirm_plan_core(
             }),
             creator: actor.clone(),
             ..nemesis_board::NewIssue::default()
-        })?;
+        }) {
+            Ok(created) => created,
+            Err(e) => {
+                tracing::warn!(
+                    "[Board] 拆解落库中断：已建 {}/{} 张子单后失败：{e}",
+                    id_by_idx.len(),
+                    subs.len()
+                );
+                let _ = store.add_comment(nemesis_board::models::NewComment {
+                    issue_id: parent.id,
+                    author: nemesis_board::Actor::system("board"),
+                    content: format!(
+                        "⛔ 拆解落库中断：已建 {}/{} 张子单后失败（{e}）。整批确认未完成，预览已消费不可重试（重试会重复建单）；已建子单留在本单下，请人工检查后决定补建或重拆。",
+                        id_by_idx.len(),
+                        subs.len()
+                    ),
+                    parent_id: None,
+                    ctype: nemesis_board::CommentType::System,
+                });
+                return Err(format!(
+                    "拆解落库中断（已建 {}/{} 张）：{e}",
+                    id_by_idx.len(),
+                    subs.len()
+                ));
+            }
+        };
         if milestone {
             // 里程碑单标记留痕：评审链会先跑机器行为闸（试玩+红队）再
             // 挂原型卡，不走 Done 直通——单上可见，防「为什么它卡评审」。
@@ -693,7 +720,35 @@ pub fn confirm_plan_core(
             .filter(|&&d| d < id_by_idx.len() && d != idx)
             .map(|&d| id_by_idx[d])
             .collect();
-        store.set_issue_dependencies(id_by_idx[idx], &deps)?;
+        // BUG-20261211-012：依赖边挂载中断臂补父单系统评论留痕——缺依赖边
+        // 的子单依赖闸恒过，会被补派/sweep 提前派出执行残缺批次；Err 照常上抛。
+        if let Err(e) = store.set_issue_dependencies(id_by_idx[idx], &deps) {
+            tracing::warn!(
+                "[Board] 依赖边挂载中断 issue={}（第 {}/{} 张）：{e}",
+                id_by_idx[idx],
+                idx + 1,
+                subs.len()
+            );
+            let _ = store.add_comment(nemesis_board::models::NewComment {
+                issue_id: parent.id,
+                author: nemesis_board::Actor::system("board"),
+                content: format!(
+                    "⛔ 依赖边挂载中断：{} 张子单已全部落库，但依赖边挂到第 {}/{} 张（issue={}）时失败（{e}）。前 {} 张已挂依赖边，其后子单缺依赖边会被依赖闸提前放行派出；请人工检查并补挂依赖边。",
+                    subs.len(),
+                    idx + 1,
+                    subs.len(),
+                    id_by_idx[idx],
+                    idx
+                ),
+                parent_id: None,
+                ctype: nemesis_board::CommentType::System,
+            });
+            return Err(format!(
+                "依赖边挂载中断（第 {}/{} 张）：{e}",
+                idx + 1,
+                subs.len()
+            ));
+        }
     }
 
     // C 里程碑 1（看板项目档案 goal）：拆解落库 → docs/plan.md +
@@ -754,11 +809,40 @@ pub fn confirm_plan_core(
         );
     }
 
+    // BUG-20261211-012：拆解/落库/派发已全部落定——尾部视图组装是显示层
+    // 事实，失败降级最小视图不反转调用结果（BUG-20261202-009 同原则）；
+    // `?` 上抛会让调用方误判整批确认失败，而预览已消费不可重试。
+    let minimal_parent_view = || {
+        serde_json::json!({
+            "id": parent.id,
+            "number": parent.number.clone(),
+            "status": parent.status.as_str(),
+            "title": parent.title.clone(),
+            "view_degraded": true,
+        })
+    };
+    let issue_view = match store.get_issue(parent.id) {
+        Ok(fresh) => crate::dispatch::issue_to_view(store, &fresh).unwrap_or_else(|e| {
+            tracing::warn!(
+                "[Board] 父单 #{} 拆解确认成功但视图组装失败（降级最小视图）：{e}",
+                parent.number
+            );
+            minimal_parent_view()
+        }),
+        Err(e) => {
+            tracing::warn!(
+                "[Board] 父单 #{} 拆解确认成功但父单回读失败（降级最小视图）：{e}",
+                parent.number
+            );
+            minimal_parent_view()
+        }
+    };
+
     Ok(serde_json::json!({
         "created": id_by_idx,
         "dispatched": dispatched,
         "deferred": deferred,
-        "issue": crate::dispatch::issue_to_view(store, &store.get_issue(parent.id)?)?,
+        "issue": issue_view,
     }))
 }
 

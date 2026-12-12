@@ -41,6 +41,7 @@ mod security;
 mod session;
 mod tiangong;
 mod vm;
+mod webchat;
 // 同因失败签名熔断账本已移 nemesis-board 公开（D：nemesis-web 手动
 // 重派清账与评审链共用同一 JSON，nemesis_board::fail_streak 消费）。
 mod commands;
@@ -231,6 +232,18 @@ enum Commands {
     },
     /// Run the ACP agent server over stdio (ACP editors/clients;)
     Acp,
+    /// Launch the webchat gateway: a local OpenAI-compatible endpoint that
+    /// drives web chat sites via a real browser (feature = webchat;)
+    #[cfg(feature = "webchat")]
+    Webchat {
+        /// 站点名（必填）：只装配该站点适配器起网关。可用站点报错文案
+        /// 即发现机制——缺省/错名报错并列出可用清单。
+        site: String,
+        /// Bind address override (default: <home>/webchat/config.toml
+        /// server.bind or 127.0.0.1:15750)
+        #[arg(long)]
+        bind: Option<String>,
+    },
     /// Expose NemesisBot capabilities as a stdio MCP server (; Claude
     /// Code / Cursor etc. connect with zero changes; same-source security)
     McpServe,
@@ -1225,6 +1238,15 @@ async fn run_command(cli: Cli) -> Result<()> {
             common::ensure_default_logger();
             let home = common::resolve_home(cli.local);
             if let Err(e) = commands::acp::run(&home).await {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        #[cfg(feature = "webchat")]
+        Commands::Webchat { site, bind } => {
+            common::ensure_default_logger();
+            let home = common::resolve_home(cli.local);
+            if let Err(e) = commands::webchat::run(&home, &site, bind).await {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }

@@ -18,6 +18,8 @@ impl Cluster {
         };
 
         let mut stop_rx = self.stop_tx.subscribe();
+        // 请求身份源（BUG-20261212-076）：恢复轮询帧的 source 显式填本节点。
+        let node_id = self.node_id.clone();
         let task_manager = self.task_manager.clone();
         let call_fn = self.call_with_context_fn.lock().clone();
         let rpc_client = self.rpc_client.lock().clone();
@@ -49,6 +51,7 @@ impl Cluster {
                         // 见 poll_stale_pending_tasks 签名注释）。
                         poll_stale_pending_tasks(
                             &task_manager,
+                            &node_id,
                             &call_fn,
                             rpc_client.clone(),
                             safety_net,
@@ -110,6 +113,7 @@ impl Cluster {
         // set 可发生在 start 之后，同 gateway 装配顺序语义）。
         poll_stale_pending_tasks(
             &self.task_manager,
+            &self.node_id,
             &call_fn,
             rpc_client,
             safety_net,

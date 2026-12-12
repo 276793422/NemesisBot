@@ -730,8 +730,11 @@ impl LspManager {
         };
         // Best-effort graceful shutdown; the hard kill below is the safety
         // net either way. try_lock: if a request is in flight we skip the
-        // handshake — kill_on_drop reaps the child once the request's Arc
-        // drops.
+        // handshake — the deferred tree-kill task still guarantees the whole
+        // process tree dies once the request's guard drops
+        // (BUG-20261211-013: kill_on_drop only reaps the direct child — the
+        // shim — and a shim-wrapped server would leak the real server as an
+        // orphan holding our pipes; same discipline as the recovery paths).
         let _ = session
             .request("shutdown", Value::Null, Duration::from_secs(5))
             .await;
@@ -740,6 +743,16 @@ impl LspManager {
             let _ = inner.stdin.write_all(&proto::encode(&exit)).await;
             let _ = inner.stdin.flush().await;
             kill_tree(&mut inner.child).await;
+        } else {
+            // In-flight request holds the lock: defer the tree-kill to a
+            // detached task instead of falling back to kill_on_drop (which
+            // only reaps the direct child). The request future is bounded by
+            // its own timeout, so the wait for the lock is bounded too.
+            let session = Arc::clone(&session);
+            tokio::spawn(async move {
+                let mut inner = session.inner.lock().await;
+                kill_tree(&mut inner.child).await;
+            });
         }
         true
     }

@@ -148,6 +148,10 @@ impl AgentRegistry {
     /// Remove an agent from the registry.
     pub fn remove(&self, agent_id: &str) -> bool {
         let id = normalize_agent_id(agent_id);
+        // BUG-20261212-041：授权授予随实例摘除——只摘 agents 不摘
+        // subagent_allow，同 id 重注册的新实例会静默继承旧实例的子代理
+        // 白名单（跨实例授权残留；最小权限默认，需要者重注册后重设）。
+        self.subagent_allow.write().unwrap().remove(&id);
         self.agents.write().unwrap().remove(&id).is_some()
     }
 }

@@ -145,6 +145,10 @@ mod install_skill_funnel_tests;
 // 一等公民，死参（command/deliver）不再声明，schedule 字符串仅作回退。
 #[cfg(test)]
 mod cron_tool_tests;
+// 工具 schema↔impl 契约一致性回归（BUG-20261211-021：死参不声明 + 消费面
+// 参数必声明，跨工具钉住）。
+#[cfg(test)]
+mod schema_contract_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

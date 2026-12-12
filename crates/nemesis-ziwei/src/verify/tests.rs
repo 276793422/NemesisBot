@@ -179,7 +179,7 @@ fn fn_evaluable_anchors_all_hit_rejects_empty_bb_hash_only_and_partial() {
     // BUG-20261209-005：空锚、仅 bb_hash 锚、部分命中锚均不得误判为全命中。
     use nemesis_ziwei_rev::recover::AnchorRescan;
 
-    let mk = |index: usize, function: &str, hit: bool, note: &str| AnchorRescan {
+    let mk = |index: usize, function: &str, hit: bool, note: &str, excluded: bool| AnchorRescan {
         index,
         function: function.to_string(),
         kind: "byte_pattern".to_string(),
@@ -187,16 +187,19 @@ fn fn_evaluable_anchors_all_hit_rejects_empty_bb_hash_only_and_partial() {
         found_rva: hit.then_some(0x1000),
         hit_count: usize::from(hit),
         note: note.to_string(),
+        excluded,
     };
 
     assert!(!super::fn_evaluable_anchors_all_hit(&[], "fn_empty"));
 
     let rows = vec![
-        mk(0, "fn_bb_only", false, "bb_hash(v1 未重扫)"),
-        mk(1, "fn_partial", true, "ok"),
-        mk(2, "fn_partial", false, "miss"),
-        mk(3, "fn_ok", true, "ok"),
-        mk(4, "fn_ok", true, "ok"),
+        // BUG-20261212-049：bb_hash 行走结构化 excluded 标记（旧形态按
+        // note 前缀匹配；字段化后语义不变）。
+        mk(0, "fn_bb_only", false, "bb_hash(v1 未重扫)", true),
+        mk(1, "fn_partial", true, "ok", false),
+        mk(2, "fn_partial", false, "miss", false),
+        mk(3, "fn_ok", true, "ok", false),
+        mk(4, "fn_ok", true, "ok", false),
     ];
     assert!(!super::fn_evaluable_anchors_all_hit(&rows, "fn_bb_only"));
     assert!(!super::fn_evaluable_anchors_all_hit(&rows, "fn_partial"));

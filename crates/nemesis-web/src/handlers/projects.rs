@@ -207,6 +207,43 @@ pub fn project_root_for_session(session_key: &str) -> Option<String> {
         .map(|p| p.to_string_lossy().to_string())
 }
 
+/// SessionEnd 桥归属解析（BUG-20261212-042）：项目/agents 会话的
+/// SessionEnd 钩子必须由归属 loop 自己的 CcHookBridge 触发——每个 loop
+/// 的桥带各自的 project_dir（hook 脚本 cwd + CLAUDE_PROJECT_DIR env 契约，
+/// `cc_hooks.rs` spawn 点 `current_dir(project_dir)`），统一用主桥会把
+/// 项目会话的钩子跑在主工作区。解析失败（归属 loop 不可用/已移除/无桥）
+/// 回退主 loop 桥：hooks.json 全实例共享同一份，scope 圈定清除仍正确，
+/// 只有 cwd 降级为主工作区（即修复前行为）。None = 全实例无桥。
+pub fn resolve_session_cc_bridge(
+    ctx: &RequestContext,
+    session_key: &str,
+) -> Option<std::sync::Arc<nemesis_agent::cc_hooks::CcHookBridge>> {
+    let resolved = resolve_session_loop(ctx, session_key).ok();
+    resolved.and_then(|al| al.cc_hooks_bridge()).or_else(|| {
+        ctx.state
+            .agent_loop
+            .read()
+            .as_ref()
+            .and_then(|al| al.cc_hooks_bridge())
+    })
+}
+
+/// [`resolve_session_cc_bridge`] 的 ctx-free 变体（后台 TTL 清扫用，
+/// 无 RequestContext 可拿）：归属命中 → 归属 loop 桥；未命中 / bridge
+/// 未装配 / loop 缺席 → None（调用方回落主桥）。
+pub fn owned_session_cc_bridge(
+    session_key: &str,
+) -> Option<std::sync::Arc<nemesis_agent::cc_hooks::CcHookBridge>> {
+    if let Some(agent_id) = crate::handlers::agents::agent_owner_of(session_key) {
+        return crate::handlers::agents::agents_bridge()
+            .and_then(|b| b.loop_for_agent(&agent_id).ok())
+            .and_then(|al| al.cc_hooks_bridge());
+    }
+    let bridge = projects_bridge()?;
+    let pid = bridge.owner_of(session_key)?;
+    bridge.loop_for_session(&pid)?.cc_hooks_bridge()
+}
+
 // WSAPI handler（projects.list / create / remove / rename / open_dir）
 
 /// `open_dir` 目标解析：**只允许打开注册表已登记的项目目录**（防任意路径

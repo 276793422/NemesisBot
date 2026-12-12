@@ -909,14 +909,6 @@ impl ContextBuilder {
             ));
         }
 
-        // Add summary of previous conversation if present
-        if !summary.is_empty() {
-            system_prompt.push_str(&format!(
-                "\n\n## Summary of Previous Conversation\n\n{}",
-                summary
-            ));
-        }
-
         // Debug info
         debug!(
             "[ContextBuilder] System prompt built: {} chars, {} lines",
@@ -924,7 +916,8 @@ impl ContextBuilder {
             system_prompt.lines().count()
         );
 
-        // System message
+        // System message (stays byte-identical — the summary does NOT merge
+        // into it; see the standalone user turn below).
         messages.push(crate::r#loop::LlmMessage {
             role: "system".to_string(),
             content: system_prompt,
@@ -933,6 +926,23 @@ impl ContextBuilder {
             reasoning_content: None,
             images: Vec::new(),
         });
+
+        // Summary of previous conversation travels as a standalone user turn
+        // right after the system prompt — the wire's first non-system message
+        // is therefore structurally user no matter where the history starts
+        // (the summary must never ride inside the system prompt; that
+        // coupling is what forced fold-boundary clamps in the compaction
+        // layer). Mirrors `project_history_for_request`.
+        if !summary.is_empty() {
+            messages.push(crate::r#loop::LlmMessage {
+                role: "user".to_string(),
+                content: format!("## Summary of Previous Conversation\n\n{}", summary),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                images: Vec::new(),
+            });
+        }
 
         // History messages: filter orphaned tool messages anywhere in history.
         let mut active_tool_call_ids: HashSet<String> = HashSet::new();

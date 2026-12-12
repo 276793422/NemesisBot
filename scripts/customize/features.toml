@@ -298,6 +298,18 @@ desc = "程序主导生成项目知识库（三阶段流水线 + 增量更新 + 
 category = "subsystems"
 default = true
 
+# NOTE: `webchat` 网页聊天驱动网关（2026-12-11）：`nemesisbot webchat` 子命令，
+# 本机 loopback OpenAI 兼容网关经 nemesis-browser 驱动网页聊天站（首个目标
+# DeepSeek），bot 侧 `model add --protocol openai --base http://127.0.0.1:15750`
+# 零改动接入。穿透 nemesisbot（clap 子命令 + nemesis-webchat crate）。关 =
+# 子命令消失、crate 不参与编译。无 dashboard 面（v1 无 WSAPI/前端）。
+[[feature]]
+id = "webchat"
+label = "网页聊天驱动网关"
+desc = "`nemesisbot webchat` 本机网关：驱动网页聊天站（DeepSeek 等）以 OpenAI 兼容接口供给 bot。需宿主有浏览器"
+category = "subsystems"
+default = true
+
 [[feature]]
 id = "voice"
 label = "语音管线"

@@ -495,11 +495,11 @@ func plannerProfSinglePlan(parentTitle, prof, desc, ac string) []plannerSub {
 // plannerProfPlan 职能非法枚举计划（<PLAN_PROF_BAD> / <PLAN_PROF_BAD_STUBBORN>）：
 // 3 子任务链 0→1→2，子任务2 required_profession = prof 参数（合法值 =
 // 自愈轮输出；"dev;cpp" = 非法，slug 语法非法 → 解析期拒绝）。
-// 依赖链必须真实存在（子2 deps [0]、子3 deps [1]）——2026-12-07 planner
-// 变体对赌机械闸（nemesis-board planner.rs variant_gambling_error）对
-// 「≥3 子任务共享 ≥6 字前缀 + 尾段「N：」标号 + 簇内无依赖边」的形态
-// 直接拒绝（三次 U4 假红实录：plan chain backoff 30/60/120s → 90s
-// plan_ready 窗口必超）；有内部依赖边 = 有真实执行顺序，闸放行。
+// DependsOn 必须真串行（子2 deps [0]、子3 deps [1]，0→1→2 边）——2026-12-07
+// planner 变体对赌机械闸（nemesis-board planner.rs variant_gambling_error）
+// 对「≥3 子任务共享 ≥6 字前缀 + 尾段「N：」标号 + 簇内无依赖边」的形态直接
+// 拒绝（BUG-20261211-025；三次 U4 假红实录：plan chain backoff 30/60/120s
+// → 90s plan_ready 窗口必超）；有内部依赖边 = 有真实执行顺序，闸放行。
 // marker 非空时把该标记（完整激活标记，含 STUBBORN 形态）内嵌进子任务2
 // 描述——build_retry_prompt 只回携带上一次输出（不带原始任务文本），
 // 回灌轮分支探测的是 prev 里的内嵌标记，必须与激活标记同形。自愈轮

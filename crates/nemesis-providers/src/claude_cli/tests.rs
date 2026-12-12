@@ -573,3 +573,21 @@ fn test_parse_response_hostile_usage_saturates_no_panic() {
     let u = resp.usage.expect("usage 应存在");
     assert_eq!(u.total_tokens, i64::MAX, "饱和加钳在 i64::MAX");
 }
+
+// BUG-20261212-072 回归锁：CLI stdout JSONL 外部可控，usage 分量负值钳 0
+// （HTTP lane extract_usage 同款敌意防御横扫补齐）——此前只 total 有饱和加，
+// prompt/completion/cached 分量负值直落账本。
+#[test]
+fn test_parse_response_negative_usage_clamped() {
+    let provider = ClaudeCliProvider::new(ClaudeCliConfig::default());
+    let output = r#"{"type":"result","is_error":false,"result":"ok","usage":{"input_tokens":-3,"output_tokens":5,"cache_creation_input_tokens":-7,"cache_read_input_tokens":-11}}"#;
+    let resp = provider.parse_response(output, &[], "").unwrap();
+    let usage = resp.usage.expect("output_tokens>0 应进 usage");
+    assert_eq!(usage.prompt_tokens, 0);
+    assert_eq!(usage.completion_tokens, 5);
+    assert_eq!(usage.cached_tokens, Some(0));
+    assert_eq!(usage.cache_creation_tokens, Some(0));
+    assert_eq!(usage.cache_read_tokens, Some(0));
+    // total = 钳后分量饱和加（0+0+0+5）。
+    assert_eq!(usage.total_tokens, 5);
+}

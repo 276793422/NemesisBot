@@ -180,6 +180,15 @@ export const useChatStore = defineStore('chat', () => {
   // release_session 防御性重复释放也会发 false）。会话删除随
   // dropSessionState 清表项。
   const serverBusyBySid = ref<Record<string, boolean>>({})
+  // （BUG-20261211-015）事件到达序号：每次事件到达自增并按 sid 记最后
+  // 到达序号；快照重播种携带「请求发送时刻」序号，最后到达序号更大的
+  // 条目跳过覆盖——陈旧快照回包不得压过快照求值之后才到达的事件值
+  // （否则「快照求值后 turn 收尾的 busy=false 事件先到、回包后到」会让
+  // 空闲会话徽标永久卡忙，无下次翻转自愈）。残界（诚实声明）：SSE 帧
+  // 比回包晚到但事件本身更早（传输乱序）时保留事件值，下轮翻转自愈
+  // ——窗口远小于无守卫时的「整个回包 RTT」。
+  const serverBusyEventAt = ref<Record<string, number>>({})
+  const serverBusyEventSeq = ref<number>(0)
 
   function isServerBusy(sessionId: string | null): boolean {
     return !!sessionId && serverBusyBySid.value[sessionId] === true
@@ -187,16 +196,24 @@ export const useChatStore = defineStore('chat', () => {
 
   function setServerBusy(sessionId: string | null, v: boolean) {
     if (!sessionId) return
+    // 重复值也记到达（幂等事件仍是更新到达，序号只服务 seed 守卫）。
+    serverBusyEventSeq.value += 1
+    serverBusyEventAt.value = {
+      ...serverBusyEventAt.value,
+      [sessionId]: serverBusyEventSeq.value,
+    }
     if (serverBusyBySid.value[sessionId] === v) return
     serverBusyBySid.value = { ...serverBusyBySid.value, [sessionId]: v }
   }
 
-  /** 批量重播种（sessions.status 快照回包）：表内已有项只接受显式翻转，
-   *  缺席项按快照补齐。known sids 之外的陈旧表项不在此清理（会话删除走
-   *  dropSessionState）。 */
-  function seedServerBusy(statuses: Record<string, boolean>) {
+  /** 批量重播种（sessions.status 快照回包）：基线覆盖（resync 后断线
+   *  窗口漏掉的翻转由快照纠正），但 `sentSeq` 之后才到达过事件的条目
+   *  跳过——陈旧回包不得压过更新的事件值（BUG-20261211-015）。known
+   *  sids 之外的陈旧表项不在此清理（会话删除走 dropSessionState）。 */
+  function seedServerBusy(statuses: Record<string, boolean>, sentSeq?: number) {
     const next = { ...serverBusyBySid.value }
     for (const [sid, busy] of Object.entries(statuses)) {
+      if (sentSeq !== undefined && (serverBusyEventAt.value[sid] ?? 0) > sentSeq) continue
       next[sid] = busy
     }
     serverBusyBySid.value = next
@@ -366,6 +383,11 @@ export const useChatStore = defineStore('chat', () => {
       delete next[sessionId]
       serverBusyBySid.value = next
     }
+    if (serverBusyEventAt.value[sessionId] !== undefined) {
+      const next = { ...serverBusyEventAt.value }
+      delete next[sessionId]
+      serverBusyEventAt.value = next
+    }
     clearInflightTurn(sessionId)
   }
 
@@ -381,6 +403,7 @@ export const useChatStore = defineStore('chat', () => {
   function dropAllSessionState() {
     busyBySid.value = {}
     serverBusyBySid.value = {}
+    serverBusyEventAt.value = {}
     inflightTurns.value = {}
     draftBySid.clear()
   }
@@ -1037,6 +1060,7 @@ export const useChatStore = defineStore('chat', () => {
     isBusy,
     setBusy,
     serverBusyBySid,
+    serverBusyEventSeq,
     isServerBusy,
     setServerBusy,
     seedServerBusy,

@@ -59,14 +59,14 @@ test('侧栏会话进行中徽标：慢 turn 期间出现、跨窗口一致、�
   await expect(row.locator('.busy-dot')).toHaveCount(0, { timeout: 10_000 })
   const snap0 = await wsapi(page, 'sessions', 'status', { session_ids: [sid] })
   expect(snap0.ok, `sessions.status ok: ${snap0.error}`).toBe(true)
-  expect((snap0.data as any).statuses[sid]).toBe(false)
+  expect((snap0.data as any).statuses[sid!]).toBe(false)
   await shot(page, '01-idle.png')
 
   // —— 景 2：慢 turn 进行中（徽标出现 + 快照 true + 跨窗口一致）——
   await sendChat(page, 'E2E_SLOW_TOOL 慢速跑一轮')
   await expect(row.locator('.busy-dot')).toBeVisible({ timeout: 20_000 })
   const snap1 = await wsapi(page, 'sessions', 'status', { session_ids: [sid] })
-  expect((snap1.data as any).statuses[sid]).toBe(true)
+  expect((snap1.data as any).statuses[sid!]).toBe(true)
   await shot(page, '02-busy.png')
 
   // 跨窗口：同 context 第二页（B 窗口语义）侧栏同会话行也应 🟢——
@@ -92,7 +92,7 @@ test('侧栏会话进行中徽标：慢 turn 期间出现、跨窗口一致、�
   await expect(rowAfterReload.locator('.busy-dot')).toHaveCount(0, { timeout: 10_000 })
   await expect(row2.locator('.busy-dot')).toHaveCount(0, { timeout: 10_000 })
   const snap2 = await wsapi(page, 'sessions', 'status', { session_ids: [sid] })
-  expect((snap2.data as any).statuses[sid]).toBe(false)
+  expect((snap2.data as any).statuses[sid!]).toBe(false)
   await shot(page, '03-idle-after.png')
   await shot(page2, '03b-idle-after-second-window.png')
 })

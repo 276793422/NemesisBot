@@ -53,7 +53,7 @@ fn validate_keeps_good_rules_and_collects_warnings() {
         fs_rule("dup", "C:/x", None), // id 重复（首条在前）
         fs_rule("dup", "C:/y", None), // id 重复（本条剔除）
         {
-            // 未知 kind（放行集 fs/webhook/proc/sys 之外）→ 剔除。
+            // 未知 kind（放行集 fs/webhook/proc/sys/probe 之外）→ 剔除。
             let mut r = fs_rule("kind", "C:/x", None);
             r.watch.kind = "quantum".to_string();
             r
@@ -517,5 +517,60 @@ fn roundtrip_preserves_probe_and_content_fields() {
         c.content_pattern.as_deref(),
         Some("(?i)fatal|panic"),
         "content_pattern 必须往返保真（typed save 不抹字段）"
+    );
+}
+
+#[test]
+fn whitespace_padded_lethal_arms_rejected_lenient_arms_pinned() {
+    // BUG-20261212-039：校验面用 trim 值、消费面用原值的致死臂 loud 剔除
+    // （webhook token 原值常量时间比对必 401；tcp target 原值连接恒 down
+    // 永无翻转——glob 空白同族「装载零告警永不命中 = 静默死规则」纪律）。
+    // 宽容面钉住：http（URL 解析器自 trim）/ command（空白切分自忽略）
+    // 两臂空白无害，刻意放行——既有可用配置零回归。
+    let out = validate(vec![
+        webhook_rule(Some(" s3cret ")),
+        webhook_rule(Some("s3cret")),
+        probe_rule(Some("tcp"), Some(" 127.0.0.1:8080 "), Some(5), None),
+        probe_rule(Some("tcp"), Some("127.0.0.1:8080"), Some(5), None),
+        probe_rule(
+            Some("http"),
+            Some(" https://a.example.com/health "),
+            None,
+            None,
+        ),
+        probe_rule(Some("command"), Some(" cmd /c exit 0 "), None, None),
+    ]);
+    assert_eq!(out.rules.len(), 4, "两致死臂剔除、四条保留");
+    assert_eq!(
+        out.warnings
+            .iter()
+            .filter(|w| w.contains("首尾空白"))
+            .count(),
+        2,
+        "token 与 tcp target 各一条空白告警"
+    );
+    assert!(
+        out.rules
+            .iter()
+            .any(|r| r.watch.token.as_deref() == Some("s3cret")),
+        "干净 token 保留"
+    );
+    assert!(
+        out.rules
+            .iter()
+            .any(|r| r.watch.target.as_deref() == Some("127.0.0.1:8080")),
+        "干净 tcp target 保留"
+    );
+    assert!(
+        out.rules
+            .iter()
+            .any(|r| r.watch.target.as_deref() == Some(" https://a.example.com/health ")),
+        "http 空白包裹保留（宽容面）"
+    );
+    assert!(
+        out.rules
+            .iter()
+            .any(|r| r.watch.target.as_deref() == Some(" cmd /c exit 0 ")),
+        "command 空白包裹保留（宽容面）"
     );
 }

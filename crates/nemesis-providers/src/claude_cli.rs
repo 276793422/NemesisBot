@@ -195,22 +195,28 @@ impl ClaudeCliProvider {
         };
 
         let usage = if resp.usage.input_tokens > 0 || resp.usage.output_tokens > 0 {
+            // 负值钳 0（BUG-20261212-072，HTTP lane extract_usage /
+            // anthropic parse_response 同款敌意防御横扫补齐）：CLI stdout
+            // JSONL 外部可控，分量字段与 total 同防——total 饱和加此前
+            // 只护了自身，分量负值直落账本。
+            let input = resp.usage.input_tokens.max(0);
+            let output = resp.usage.output_tokens.max(0);
+            let cache_creation = resp.usage.cache_creation_input_tokens.max(0);
+            let cache_read = resp.usage.cache_read_input_tokens.max(0);
             // Anthropic wire 的 input_tokens 本就是非缓存纯输入（加法语义，
             // 缓存读写单列）——透传不折缓存；total 按账本口径还原全量。
             Some(UsageInfo {
-                prompt_tokens: resp.usage.input_tokens,
-                completion_tokens: resp.usage.output_tokens,
+                prompt_tokens: input,
+                completion_tokens: output,
                 // 饱和加：CLI stdout JSONL 外部可控，i64::MAX 级上报裸加
                 // debug panic / release 回绕负值（BUG-20261119-175）。
-                total_tokens: resp
-                    .usage
-                    .input_tokens
-                    .saturating_add(resp.usage.cache_creation_input_tokens)
-                    .saturating_add(resp.usage.cache_read_input_tokens)
-                    .saturating_add(resp.usage.output_tokens),
-                cached_tokens: Some(resp.usage.cache_read_input_tokens),
-                cache_creation_tokens: Some(resp.usage.cache_creation_input_tokens),
-                cache_read_tokens: Some(resp.usage.cache_read_input_tokens),
+                total_tokens: input
+                    .saturating_add(cache_creation)
+                    .saturating_add(cache_read)
+                    .saturating_add(output),
+                cached_tokens: Some(cache_read),
+                cache_creation_tokens: Some(cache_creation),
+                cache_read_tokens: Some(cache_read),
             })
         } else {
             None

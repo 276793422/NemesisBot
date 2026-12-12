@@ -227,6 +227,7 @@ async fn poll_stale_rpc_error_and_null_result_keep_pending() {
     > = Arc::new(Mutex::new(None));
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &None,
         Some(client),
         chrono::Duration::hours(24),

@@ -214,6 +214,11 @@ function remaining(q: PendingQuestion): number {
           <span v-if="isTerminalQuestion(q)" class="approval-countdown terminal-countdown">
             ⏹ 无超时——agent 循环已暂停，等待你的决定（任何自动化放行对此卡无效）
           </span>
+          <!-- 永不超时的良性卡（如启动缺 key 主动提问）：也不倒计时（服务端
+               永不放行），但不带 doom-loop 停车语义——留空提交即稍后处理。 -->
+          <span v-else-if="q.timeout_secs === 0" class="approval-countdown">
+            ⏹ 无超时——不会自动过期；可留空提交（稍后处理）
+          </span>
           <span v-else class="approval-countdown">⏱ {{ remaining(q) }}s 后超时（模型将自行判断）</span>
           <div class="approval-actions">
             <button

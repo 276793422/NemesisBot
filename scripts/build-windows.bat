@@ -89,6 +89,11 @@ for /f "tokens=*" %%i in ('git describe --tags --abbrev=0 2^>nul') do set VERSIO
 set GIT_COMMIT=unknown
 for /f "tokens=*" %%i in ('git rev-parse --short HEAD 2^>nul') do set GIT_COMMIT=%%i
 
+REM BUG-20261212-043: forward the tag version into the binary (nemesisbot
+REM build.rs forwards NEMESISBOT_VERSION to rustc-env; absent = package
+REM version fallback). Banner-only before - binary never saw the tag.
+set "NEMESISBOT_VERSION=%VERSION%"
+
 REM Compile-time pricing table embed: value set in the pre-download block
 REM below (after clean, before any cargo build) - see nemesis-data\build.rs
 REM (download latest LiteLLM table for embedding; falls back to repo snapshot
@@ -185,10 +190,15 @@ if "%SKIP_ZIWEI%"=="1" (
     goto step25
 )
 if exist "plugins\ziwei-agent-dll\Cargo.toml" (
+    REM BUG-20261212-053: bare `rustup | findstr` pipes kill the whole script
+    REM (rc 255) when rustup is missing on current Windows builds - dump once,
+    REM findstr the file below.
+    set "ZW_TARGETS=%TEMP%\nb-zw-rustup-targets-%RANDOM%.tmp"
+    rustup target list --installed 2>nul > "%ZW_TARGETS%"
     echo   Building ziwei payload ^(x64^)...
     pushd plugins\ziwei-agent-dll
     set CARGO_TARGET_DIR=target
-    rustup target list --installed | findstr /c:"x86_64-pc-windows-msvc" >nul
+    findstr /c:"x86_64-pc-windows-msvc" "%ZW_TARGETS%" >nul 2>&1
     if errorlevel 1 (
         echo   WARN x86_64-pc-windows-msvc target missing ^(rustup target add x86_64-pc-windows-msvc^)
         popd
@@ -216,7 +226,7 @@ if exist "plugins\ziwei-agent-dll\Cargo.toml" (
     echo   Building ziwei payload ^(x86^)...
     pushd plugins\ziwei-agent-dll
     set CARGO_TARGET_DIR=target
-    rustup target list --installed | findstr /c:"i686-pc-windows-msvc" >nul
+    findstr /c:"i686-pc-windows-msvc" "%ZW_TARGETS%" >nul 2>&1
     if errorlevel 1 (
         echo   WARN i686-pc-windows-msvc target missing ^(rustup target add i686-pc-windows-msvc^)
         popd
@@ -236,6 +246,7 @@ if exist "plugins\ziwei-agent-dll\Cargo.toml" (
     set CARGO_TARGET_DIR=target\target_windows
     echo   OK ziwei x86 payload built
 )
+del /q "%ZW_TARGETS%" 2>nul
 echo.
 :step25
 

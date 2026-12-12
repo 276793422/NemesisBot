@@ -3105,6 +3105,7 @@ async fn test_summarize_multipart_part_failure_returns_none() {
         0,
         32_000,
         true,
+        true,
         &provider,
         "m",
         "test-session",
@@ -3139,6 +3140,7 @@ async fn test_summarize_multipart_both_parts_fail_returns_none() {
         0,
         32_000,
         true,
+        true,
         &provider,
         "m",
         "test-session",
@@ -3172,6 +3174,7 @@ async fn test_summarize_multipart_merge_failure_falls_back_to_concat() {
         0,
         32_000,
         true,
+        true,
         &provider,
         "m",
         "test-session",
@@ -3204,6 +3207,7 @@ async fn test_summarize_batch_failure_returns_none() {
         0,
         32_000,
         true,
+        true,
         &provider,
         "m",
         "test-session",
@@ -3231,6 +3235,7 @@ async fn test_summarize_empty_output_retries_then_succeeds() {
         "",
         0,
         32_000,
+        true,
         true,
         &provider,
         "m",
@@ -3266,6 +3271,7 @@ async fn test_summarize_both_empty_outputs_return_none() {
         0,
         32_000,
         true,
+        true,
         &provider,
         "m",
         "test-session",
@@ -3290,6 +3296,7 @@ async fn test_summarize_bare_concat_failure_returns_none() {
         0,
         32_000,
         false,
+        true,
         &provider,
         "m",
         "test-session",
@@ -5204,9 +5211,11 @@ async fn test_force_compression_preserves_last_message() {
         .await;
 
     let cache = instance.get_summary_cache().expect("cache should be set");
-    // user-first 钳制：raw=40（assistant）回退到最近 user（39），尾巴
-    // [u39, a40, u41]——"Final message" 仍在逐字尾部。
-    assert_eq!(cache.covers_up_to, 42 - SMALL_K_FORCE - 1);
+    // F2（钳制删除）：raw=40 直接采纳；tool_safe_boundary 不回退（40 是
+    // assistant 但其后无 tool 对悬空）。尾巴 [a40, u41]——"Final message"
+    // 仍在逐字尾部；u39 折进摘要（wire 首条非 system 消息 = 摘要 user
+    // turn，assistant 开头的尾段合法）。
+    assert_eq!(cache.covers_up_to, 42 - SMALL_K_FORCE);
     // build_messages sends the verbatim tail, which includes "Final message".
     let messages = agent_loop.build_messages(&instance);
     let joined: String = messages
@@ -5564,16 +5573,17 @@ async fn test_maybe_update_summary_advances_cache_when_tail_over_threshold() {
         );
     }
     // history = [sys, 5u, 5a] = 11；尾巴 tokens 150 ≥ 75。预算 10 只装得下
-    // 最后 1 条（首条无条件保留）→ token_budget_boundary = 10；user-first
-    // 钳制再回退到最近 user（9）→ 尾巴保留最后一组问答 [u9, a10]。
+    // 最后 1 条（首条无条件保留）→ token_budget_boundary = 10；F2（钳制
+    // 删除）后 10 就是最终边界——尾段以 assistant 开头合法（wire 首条非
+    // system 消息 = 摘要 user turn），比旧语义多折一条。
     agent_loop
         .maybe_update_summary(&instance, "s", "web", "c", true)
         .await;
 
     let cache = instance.get_summary_cache().expect("cache should be set");
     assert_eq!(
-        cache.covers_up_to, 9,
-        "token 预算尾巴 + user-first 钳制：covers = len-2（尾首为 user）"
+        cache.covers_up_to, 10,
+        "token 预算尾巴 + 钳制删除：covers = len-1（尾首 assistant 合法）"
     );
     assert_eq!(cache.text, "SUMMARY");
     let _ = std::fs::remove_file(&cfg_path);
@@ -5766,15 +5776,16 @@ async fn test_maybe_update_summary_boundary_is_tool_pair_safe() {
         turn("user", &pad("u5"), vec![], None),              // 9
     ]);
     // raw new_c = 4（预算边界卡在 parent 与 res 之间）→ tool_safe backs to 3
-    // → user-first 钳制再回退到最近 user（2）——tool 对（3/4）整体留在
-    // 尾部，比原语义更保守。
+    // → F2（钳制删除）：3 就是最终边界——assistant 父节点开头的尾段合法
+    // （wire 首条非 system 消息 = 摘要 user turn），tool 对（3/4）不再
+    // 被迫整体留尾，比旧语义多折一组。
     agent_loop
         .maybe_update_summary(&instance, "s", "web", "c", true)
         .await;
     let cache = instance.get_summary_cache().expect("cache should be set");
     assert_eq!(
-        cache.covers_up_to, 2,
-        "boundary must back up past the tool result to its parent assistant, then to the nearest user"
+        cache.covers_up_to, 3,
+        "boundary must back up past the tool result to its parent assistant (no user-first clamp)"
     );
     // 尾巴绝不能以孤儿 tool 结果开头（repair 会把它连同交互一起丢掉）。
     let history = instance.get_history();
@@ -5843,13 +5854,21 @@ async fn test_e2e_summarize_persist_reload_inject() {
     assert!(cache_loaded.covers_up_to >= 1);
 
     let messages = agent_loop.build_messages(&inst2);
+    // F1：摘要是独立 user turn（messages[1]），system 逐字节纯净。
+    assert_eq!(messages[1].role, "user");
     assert!(
-        messages[0]
+        messages[1]
             .content
             .contains("## Summary of Previous Conversation"),
-        "summary must be injected into the system message"
+        "summary must be a dedicated user turn right after the system message"
     );
-    assert!(messages[0].content.contains("EARLIER CONTEXT SUMMARY"));
+    assert!(messages[1].content.contains("EARLIER CONTEXT SUMMARY"));
+    assert!(
+        !messages[0]
+            .content
+            .contains("## Summary of Previous Conversation"),
+        "system prompt must stay verbatim (no summary block)"
+    );
     // The verbatim tail (recent turns) is still sent.
     let joined: String = messages
         .iter()
@@ -5876,6 +5895,7 @@ async fn test_summarize_prefix_owned_returns_summary() {
         "existing context",
         0,
         32000,
+        true,
         true,
         &provider,
         "test-model",
@@ -5913,6 +5933,7 @@ async fn test_summarize_prefix_reuse_true_keeps_g1_shape() {
         "",
         0,
         32000,
+        true,
         true,
         &provider,
         "test-model",
@@ -5961,6 +5982,7 @@ async fn test_summarize_prefix_reuse_false_uses_bare_shape() {
         0,
         32000,
         false,
+        true,
         &provider,
         "test-model",
         "test-session",
@@ -6063,7 +6085,8 @@ fn test_get_or_create_instance_restores_summary_cache() {
     assert_eq!(cache.text, "OLD SUMMARY");
 
     let messages = agent_loop.build_messages(&instance);
-    assert!(messages[0].content.contains("OLD SUMMARY"));
+    assert_eq!(messages[1].role, "user");
+    assert!(messages[1].content.contains("OLD SUMMARY"));
     let joined: String = messages
         .iter()
         .map(|m| m.content.clone())
@@ -6107,7 +6130,8 @@ fn test_get_or_create_instance_legacy_summary_mapping() {
     assert_eq!(cache.text, "LEGACY FLOATING SUMMARY");
 
     let messages = agent_loop.build_messages(&instance);
-    assert!(messages[0].content.contains("LEGACY FLOATING SUMMARY"));
+    assert_eq!(messages[1].role, "user");
+    assert!(messages[1].content.contains("LEGACY FLOATING SUMMARY"));
     let joined: String = messages
         .iter()
         .map(|m| m.content.clone())
@@ -8096,15 +8120,23 @@ fn test_build_messages_injects_summary_from_cache() {
 
     let messages = agent_loop.build_messages(&instance);
 
-    // Leading system message carries the original prompt + the summary block.
+    // Leading system message is verbatim (F1：摘要不再合并进 system)；
+    // the summary is a dedicated user turn right after it.
     assert_eq!(messages[0].role, "system");
     assert!(messages[0].content.contains("SYS"));
     assert!(
-        messages[0]
+        !messages[0]
+            .content
+            .contains("## Summary of Previous Conversation"),
+        "system prompt 不得再携带摘要块"
+    );
+    assert_eq!(messages[1].role, "user");
+    assert!(
+        messages[1]
             .content
             .contains("## Summary of Previous Conversation")
     );
-    assert!(messages[0].content.contains("EARLIER CONTEXT"));
+    assert!(messages[1].content.contains("EARLIER CONTEXT"));
 
     let joined: String = messages
         .iter()
@@ -8142,13 +8174,18 @@ fn test_build_messages_cache_preserves_tail_verbatim() {
 
     let messages = agent_loop.build_messages(&instance);
 
-    // Drop the leading system+summary and the injected context snapshot
-    // (user-role <system-reminder> message before the last user) to
-    // recover the verbatim conversation tail.
+    // Drop the leading system message, the summary user turn (F1 独立
+    // user turn), and the injected context snapshot (user-role
+    // <system-reminder> message before the last user) to recover the
+    // verbatim conversation tail.
     let tail: Vec<&str> = messages
         .iter()
-        .filter(|m| m.role != "system") // exclude sys+summary
-        .filter(|m| !(m.role == "user" && m.content.starts_with("<system-reminder>")))
+        .filter(|m| m.role != "system") // exclude system prompt
+        .filter(|m| {
+            !(m.role == "user"
+                && (m.content.starts_with("## Summary of Previous Conversation")
+                    || m.content.starts_with("<system-reminder>")))
+        })
         .map(|m| m.content.as_str())
         .collect();
     assert_eq!(
@@ -8242,8 +8279,8 @@ fn test_build_messages_cache_no_system_prompt() {
     }));
 
     let messages = agent_loop.build_messages(&instance);
-    // First message is the synthesized summary system turn.
-    assert_eq!(messages[0].role, "system");
+    // F1（无 system 变体）：摘要以独立 user turn 打头（无合成 system）。
+    assert_eq!(messages[0].role, "user");
     assert!(messages[0].content.contains("FLOATING SUMMARY"));
     // The covered prefix (old-q) is folded away; new-q is verbatim.
     let joined: String = messages
@@ -8967,6 +9004,7 @@ async fn test_summarize_request_reuses_conversation_prefix() {
         0,
         32_000,
         true,
+        true,
         &provider,
         "m",
         "test-session",
@@ -9025,6 +9063,7 @@ async fn test_summarize_multipart_batch_is_prefix_subset() {
         "",
         0,
         32_000,
+        true,
         true,
         &provider,
         "m",

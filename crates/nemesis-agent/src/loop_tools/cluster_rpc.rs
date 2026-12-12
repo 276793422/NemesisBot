@@ -266,8 +266,7 @@ impl Tool for ClusterRpcTool {
             "type": "object",
             "properties": {
                 "target": {"type": "string", "description": target_desc},
-                "message": {"type": "string", "description": "Message to send"},
-                "timeout": {"type": "integer", "description": "Timeout in seconds"}
+                "message": {"type": "string", "description": "Message to send"}
             },
             "required": ["target", "message"]
         })

@@ -980,8 +980,12 @@ pub struct AgentLoop {
     /// 解锁账（tools_schema_get 取回成功的工具名，按解锁顺序 append、只增
     /// 不减、去重）。schema_unlock_section 渲染累积注记的落点——
     /// append-only 保证字节前缀稳定（prompt cache 只失效尾部）。进程内存
-    /// 态：重启即清，模型重取即回（诚实边界，不持久化）。
-    tool_schema_unlocks: parking_lot::RwLock<std::collections::HashMap<String, Vec<String>>>,
+    /// 态：重启即清，模型重取即回（诚实边界，不持久化）。有界（
+    /// BUG-20261212-041）：超 compact::SESSION_STATE_MAX_ENTRIES（512）
+    /// 时按 anchor LRU 逐出最旧会话——本账是活会话拿到完整 schema 的唯一
+    /// 供给面（工具定义折叠会话无关），不用整体 clear 打掉全部活会话。
+    tool_schema_unlocks:
+        parking_lot::RwLock<std::collections::HashMap<String, tool_defs::SchemaUnlocks>>,
     /// 对话生成：工作流引擎引用（渲染 workflow_edit 命名会话的当前定义块 +
     /// agent_factory 装配；None = 引擎未装配，命名会话诚实注明）。
     #[cfg(feature = "workflow")]
@@ -1882,6 +1886,10 @@ mod recovery_estop_tests;
 // 恢复重试上同样生效）。
 #[cfg(test)]
 mod recovery_supply_gate_tests;
+// BUG-20261212-060 回归锁：fallback 链主级上下文溢出后，context 压缩环
+// 重呼必须留在主级（请求级错误不得把主级打入冷却）。
+#[cfg(test)]
+mod recovery_fallback_chain_tests;
 // effort 400 恢复面回归锁（拍板 2026-11-09 A/B）：retry_effort_stripped
 // 剥键回落单发语义（成功 = Ok(Some)+stale 落盘 / 失败 = Ok(None) 单发
 // / 急停环顶闸零调用）+ effort_probe_accepted_at 读核（None vs 空数组判别）。

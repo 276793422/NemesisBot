@@ -134,6 +134,20 @@ fn aec_filter_length_from_cfg(voice_cfg: &serde_json::Value) -> i32 {
         .unwrap_or(nemesis_voice::DEFAULT_FILTER_LENGTH)
 }
 
+/// BUG-20261211-020：u64 → u32 speaker 域守卫单一真相源——超域值静默截断
+/// 会变成另一个合法 speaker（4294967303 → 7 = 静默换声），域外回落
+/// default（与 aec_filter_length 的 filter 守卫同形态；语义有效性由
+/// TTS 引擎裁决）。
+///
+/// 随调用方门控（BUG-20261211-022）：voice handler 面整段
+/// `cfg(target_os = "windows")`——helper 不门控则 Linux clippy 面下
+/// 零调用 = dead_code 真红（本文件同款纪律：全部门控件同门）。
+#[cfg(target_os = "windows")]
+pub(crate) fn speaker_id_or(v: Option<u64>, default: u32) -> u32 {
+    v.filter(|v| *v <= u32::MAX as u64)
+        .unwrap_or(default as u64) as u32
+}
+
 // Global STT session (only one active dictation at a time)
 #[cfg(target_os = "windows")]
 fn stt_state() -> &'static Arc<Mutex<Option<SttSession>>> {
@@ -735,10 +749,13 @@ impl ModuleHandler for VoiceHandler {
 fn ensure_voice_config(config_dir: &std::path::Path) -> PathBuf {
     let path = config_dir.join(VOICE_CONFIG_FILENAME);
     if !path.exists() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, DEFAULT_VOICE_CONFIG);
+        // BUG-20261212-055：原子写（失败无残留，父目录 helper 内建）——裸写
+        // 失败残留 0 字节文件 = exists() 永久短路，默认模板永不物化。
+        let _ = nemesis_utils::write_file_atomic(
+            &path.to_string_lossy(),
+            DEFAULT_VOICE_CONFIG.as_bytes(),
+            0o644,
+        );
     }
     path
 }
@@ -756,10 +773,12 @@ fn read_voice_config(config_dir: &std::path::Path) -> serde_json::Value {
 fn ensure_chat_config(config_dir: &std::path::Path) -> PathBuf {
     let path = config_dir.join(CHAT_CONFIG_FILENAME);
     if !path.exists() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, DEFAULT_CHAT_CONFIG);
+        // BUG-20261212-055：原子写（同 ensure_voice_config）。
+        let _ = nemesis_utils::write_file_atomic(
+            &path.to_string_lossy(),
+            DEFAULT_CHAT_CONFIG.as_bytes(),
+            0o644,
+        );
     }
     path
 }
@@ -1730,10 +1749,9 @@ impl VoiceHandler {
         }
 
         let voice_cfg = read_voice_config(config_dir);
-        let default_speaker = voice_cfg
-            .get("speaker_id")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(45) as u32;
+        // BUG-20261211-020：speaker 域守卫（超域截断=静默换声），helper 单一真相源
+        let default_speaker =
+            speaker_id_or(voice_cfg.get("speaker_id").and_then(|v| v.as_u64()), 45);
         let default_speed = voice_cfg
             .get("speed")
             .and_then(|v| v.as_f64())
@@ -1743,10 +1761,10 @@ impl VoiceHandler {
             .and_then(|v| v.as_u64())
             .unwrap_or(50);
 
-        let speaker_id = data
-            .get("speaker")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(default_speaker as u64) as u32;
+        let speaker_id = speaker_id_or(
+            data.get("speaker").and_then(|v| v.as_u64()),
+            default_speaker,
+        );
         let speed = data
             .get("speed")
             .and_then(|v| v.as_f64())
@@ -3370,10 +3388,9 @@ impl VoiceHandler {
         }
 
         let voice_cfg = read_voice_config(config_dir);
-        let default_speaker = voice_cfg
-            .get("speaker_id")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(45) as u32;
+        // BUG-20261211-020：speaker 域守卫（超域截断=静默换声），helper 单一真相源
+        let default_speaker =
+            speaker_id_or(voice_cfg.get("speaker_id").and_then(|v| v.as_u64()), 45);
         let default_speed = voice_cfg
             .get("speed")
             .and_then(|v| v.as_f64())
@@ -3383,10 +3400,10 @@ impl VoiceHandler {
             .and_then(|v| v.as_u64())
             .unwrap_or(50);
 
-        let speaker_id = data
-            .get("speaker")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(default_speaker as u64) as u32;
+        let speaker_id = speaker_id_or(
+            data.get("speaker").and_then(|v| v.as_u64()),
+            default_speaker,
+        );
         let speed = data
             .get("speed")
             .and_then(|v| v.as_f64())
@@ -3479,10 +3496,7 @@ pub async fn relay_enqueue(content: &str) {
 
     // 播放参数沿用 config.voice.json 默认（与 cmd_tts_playback 同源）
     let voice_cfg = read_voice_config(&reg.config_dir);
-    let speaker = voice_cfg
-        .get("speaker_id")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(45) as u32;
+    let speaker = speaker_id_or(voice_cfg.get("speaker_id").and_then(|v| v.as_u64()), 45);
     let speed = voice_cfg
         .get("speed")
         .and_then(|v| v.as_f64())

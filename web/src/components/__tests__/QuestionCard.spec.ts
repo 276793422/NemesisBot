@@ -324,11 +324,35 @@ describe('QuestionCard', () => {
     w.unmount()
   })
 
+  it('timeout_secs=0 的良性表单卡（启动缺 key 提问）不是终级卡样式', async () => {
+    const w = await mounted()
+    // gateway 启动缺 key 主动提问（runtime.rs）：永不超时但不带 doom-loop
+    // 前缀——不得误挂「循环无法打破」红色头部（2026-12-11 误报实录）。
+    fireQuestion(makePayload('q-startup-key', {
+      timeout_secs: 0,
+      question: '默认模型 "webchat/deepseek-chat" 未配置 API key，对话将无法调用模型。请在下方填入该模型的 API key；留空提交 = 稍后处理。',
+      options: [],
+      fields: [{ key: 'api_key', label: 'webchat/deepseek-chat API key', type: 'text', required: false }],
+    }))
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(w.text()).toContain('❓ Agent 提问')
+    expect(w.text()).toContain('表单')
+    expect(w.text()).not.toContain('必答·无超时')
+    expect(w.text()).not.toContain('agent 循环已暂停')
+    // 永不超时良性卡的脚注：不倒计时（服务端永不放行，无 Infinitys），也
+    // 不带 doom-loop 停车语义。
+    expect(w.find('.approval-countdown').text()).toContain('不会自动过期')
+    expect(w.find('.approval-countdown').text()).not.toContain('Infinity')
+    expect(w.find('.question-terminal').exists()).toBe(false)
+    w.unmount()
+  })
+
   it('终级卡置顶：与普通卡并发时渲染在前面', async () => {
     const w = await mounted()
     fireQuestion(makePayload('q-normal-1', { timeout_secs: 60 }))
     fireQuestion(makePayload('q-normal-2', { timeout_secs: 60 }))
-    fireQuestion(makePayload('q-term-top', { timeout_secs: 0 }))
+    fireQuestion(makePayload('q-term-top', { timeout_secs: 0, question: '循环无法打破：exec 已 24 次报相同错误，是否继续？' }))
     await vi.advanceTimersByTimeAsync(0)
 
     const headers = w.findAll('.question-card .approval-header h3')

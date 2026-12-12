@@ -483,7 +483,13 @@ pub fn build_agent_loop(
                 let sessions = removed.clone();
                 handle.spawn(async move {
                     for session_key in &sessions {
-                        bridge.on_session_end(session_key, "expired").await;
+                        // BUG-20261212-042：SessionEnd 桥按归属取（项目/agents
+                        // loop 各有自己的 CcHookBridge，project_dir=归属根）；
+                        // 未装配/未命中回落主桥。
+                        let b =
+                            nemesis_web::handlers::projects::owned_session_cc_bridge(session_key)
+                                .unwrap_or_else(|| std::sync::Arc::clone(&bridge));
+                        b.on_session_end(session_key, "expired").await;
                     }
                 });
             }

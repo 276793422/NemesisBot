@@ -152,26 +152,24 @@ pub fn assemble(
     }
 }
 
-/// 原子写一条记录到 `path`（同目录 tmp + rename）。调用方 Err → WARN，
-/// 不影响交付。
-pub fn commit(path: &Path, rec: &EventRecord) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let bytes = serde_json::to_vec_pretty(rec)?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, &bytes)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp); // 残片清理（尽力）
-        return Err(e);
-    }
-    Ok(())
+/// 原子写一条记录到 `path`。委托全仓唯一权威 helper
+/// [`nemesis_utils::write_file_atomic`]（BUG-20261211-029：此前自制
+/// tmp+rename 用固定临时名 `with_extension("tmp")` + 裸 write——
+/// BUG-20261118-152 收敛前同族形态，双 gateway 同 workspace 异常态下同名
+/// tmp 交错可把半截 JSON 提交成正式记录，且缺 sync_all 单进程崩溃窗口
+/// 同样撕裂）。调用方 Err → WARN，不影响交付。
+pub fn commit(path: &Path, rec: &EventRecord) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(rec).map_err(|e| format!("serialize record: {e}"))?;
+    nemesis_utils::write_file_atomic(&path.to_string_lossy(), &bytes, 0o644)
 }
 
 /// 记录目录段净化：规则 id 来自 events.json（校验只管非空唯一，不管字符
 /// 集）——路径段只放行 `[A-Za-z0-9._-]`，其余折叠 `_`（记录 body 的
 /// `rule_id` 字段保留真名；净化折叠理论上可碰撞，碰撞只混目录不混账——
-/// 记录自证身份）。
+/// 记录自证身份）。**纯点形态 `".."`/`"."` 折 `_`**（BUG-20261212-037）：
+/// `/` 已折叠使斜杠越权不可达，但 `..` 恰好整段存活 → `root.join("..")`
+/// 逃出 events 根一级（records 写进 `<ws>/logs/`）——净化器没守住自己的
+/// 包容契约。
 fn sanitize_rule_dir(rule_id: &str) -> String {
     let mut out: String = rule_id
         .chars()
@@ -183,8 +181,8 @@ fn sanitize_rule_dir(rule_id: &str) -> String {
             }
         })
         .collect();
-    if out.is_empty() {
-        out.push('_');
+    if out.is_empty() || out == "." || out == ".." {
+        out = "_".to_string();
     }
     out
 }

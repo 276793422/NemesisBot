@@ -1615,15 +1615,18 @@ fn zip_backup_content_and_prune_keep_five() {
 fn prune_backups_zero_padded_version_ordering() {
     // 回归锁：版本补零前「v9 > v10」字典序翻转会误删最新备份
     let dir = TempDir::new().unwrap();
-    let prefix = "p";
+    let owner = backup_owner_id("p", "info");
     for (v, ts) in [
         ("000009", "20260101-000000.000"),
         ("000010", "20260102-000000.000"),
         ("000002", "20260103-000000.000"),
     ] {
-        std::fs::write(dir.path().join(format!("{prefix}_v{v}_{ts}.zip")), b"z").unwrap();
+        let path = dir.path().join(format!("{owner}_v{v}_{ts}-test.zip"));
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        archive.set_comment(owner.as_str()).unwrap();
+        archive.finish().unwrap();
     }
-    prune_backups(dir.path(), prefix, 1);
+    prune_backups(dir.path(), &owner, 1);
     let names: Vec<String> = std::fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
@@ -1631,7 +1634,7 @@ fn prune_backups_zero_padded_version_ordering() {
         .collect();
     assert_eq!(
         names,
-        vec![format!("{prefix}_v000010_20260102-000000.000.zip")],
+        vec![format!("{owner}_v000010_20260102-000000.000-test.zip")],
         "保留时间最新（数值序 v10）"
     );
 }
@@ -1762,13 +1765,10 @@ async fn backup_list_restore_delete_roundtrip() {
 
 #[test]
 fn backup_prefix_collision_isolation() {
-    // A（2026-12-04 第三轮自查）：sanitize 字符串前缀碰撞（`…_work` 是
-    // `…_workflow` 的真前缀）下，裸 starts_with 会清单误归属/跨库恢复
-    // 放行/prune 跨项目误删——严格 `{prefix}_v` 形态判定三处隔离。
     let ws = TempDir::new().unwrap();
     let base = TempDir::new().unwrap();
-    let work = base.path().join("work");
-    let workflow = base.path().join("workflow");
+    let work = base.path().join("team").join("app");
+    let workflow = base.path().join("team_app");
     let kb1 = base.path().join("kb-a");
     let kb2 = base.path().join("kb-b");
     for d in [&work, &workflow, &kb1, &kb2] {
@@ -1789,70 +1789,127 @@ fn backup_prefix_collision_isolation() {
         "stub-model".to_string(),
         None,
     );
-    let pfx_work = nemesis_utils::sanitize_path_segment(work.to_string_lossy().as_ref());
-    let pfx_flow = nemesis_utils::sanitize_path_segment(workflow.to_string_lossy().as_ref());
-    assert!(
-        pfx_flow.starts_with(pfx_work.as_str()),
-        "碰撞前提成立（{pfx_work} ⊂ {pfx_flow}）"
+    let work_root = work.to_string_lossy();
+    let workflow_root = workflow.to_string_lossy();
+    let legacy_prefix = nemesis_utils::sanitize_path_segment(&work_root);
+    assert_eq!(
+        legacy_prefix,
+        nemesis_utils::sanitize_path_segment(&workflow_root)
     );
+    write_file(&kb1, "note.md", "first project");
+    write_file(&kb2, "note.md", "second project");
+    let file_work = zip_backup_library(ws.path(), &work_root, &kb1, 1).unwrap();
+    let file_flow = zip_backup_library(ws.path(), &workflow_root, &kb2, 1).unwrap();
+    let arch_work = file_work.file_name().unwrap().to_str().unwrap();
+    let arch_flow = file_flow.file_name().unwrap().to_str().unwrap();
+    assert_ne!(arch_work, arch_flow);
     let dir = backup_dir_of(ws.path());
-    std::fs::create_dir_all(&dir).unwrap();
-    let arch_work = format!("{pfx_work}_v000001_20261204-000000.000.zip");
-    let arch_flow = format!("{pfx_flow}_v000001_20261204-000001.000.zip");
-    std::fs::write(dir.join(&arch_work), b"w").unwrap();
-    std::fs::write(dir.join(&arch_flow), b"f").unwrap();
+    let legacy = format!("{legacy_prefix}_v000001_20261204-000000.000.zip");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(dir.join(&legacy)).unwrap());
+    zip.start_file("note.md", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"legacy without an owner record").unwrap();
+    zip.finish().unwrap();
+    let renamed = format!(
+        "{}_v000001_20261204-000000.000-test.zip",
+        backup_owner_id(&work_root, &kb1.to_string_lossy())
+    );
+    std::fs::copy(&file_flow, dir.join(&renamed)).unwrap();
 
-    // ①清单归属各归各（workflow 备份不误归属 work）。
     let list = engine.backups().unwrap();
     let m_work = list.iter().find(|e| e.archive == arch_work).unwrap();
     let m_flow = list.iter().find(|e| e.archive == arch_flow).unwrap();
     assert_eq!(
         m_work.matched_code_root.as_deref(),
-        Some(work.to_string_lossy().as_ref())
+        Some(work_root.as_ref())
     );
     assert_eq!(
         m_flow.matched_code_root.as_deref(),
-        Some(workflow.to_string_lossy().as_ref()),
-        "前缀碰撞下 workflow 备份不得误归属 work: {list:?}"
+        Some(workflow_root.as_ref()),
+    );
+    for (name, reason) in [
+        (arch_flow, "不属于该配对"),
+        (&legacy, "缺少可验证的项目归属"),
+        (&renamed, "项目归属不一致"),
+    ] {
+        let err = engine.backup_restore(&work_root, name).unwrap_err();
+        assert!(err.contains(reason), "实际: {err}");
+    }
+    assert!(
+        list.iter()
+            .any(|e| e.archive == legacy && e.matched_code_root.is_none())
+    );
+    assert!(
+        list.iter()
+            .any(|e| e.archive == renamed && e.matched_code_root.is_none())
+    );
+    assert_eq!(
+        std::fs::read_to_string(kb1.join("note.md")).unwrap(),
+        "first project"
+    );
+    assert_eq!(
+        std::fs::read_to_string(kb2.join("note.md")).unwrap(),
+        "second project"
     );
 
-    // ②跨库恢复拒绝（对 work 配对传 workflow 备份——旧裸前缀闸会放行）。
+    write_file(&kb1, "note.md", "changed");
+    engine.backup_restore(&work_root, arch_work).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(kb1.join("note.md")).unwrap(),
+        "first project"
+    );
+    for version in 2..=6 {
+        zip_backup_library(ws.path(), &work_root, &kb1, version).unwrap();
+    }
+    assert!(!file_work.exists());
+    assert!(file_flow.exists());
+    assert!(dir.join(&legacy).exists());
+    assert!(dir.join(&renamed).exists());
+    assert_eq!(
+        engine
+            .backups()
+            .unwrap()
+            .iter()
+            .filter(|e| e.matched_code_root.as_deref() == Some(work_root.as_ref()))
+            .count(),
+        5
+    );
+
+    // 删除另一个配对不能让旧备份被猜成当前项目所有。
+    write_knowledge_config(ws.path(), &default_pair(&work, &kb1));
+    assert!(
+        engine
+            .backup_restore(&work_root, &legacy)
+            .unwrap_err()
+            .contains("缺少可验证的项目归属")
+    );
+    assert!(
+        engine
+            .backups()
+            .unwrap()
+            .iter()
+            .any(|e| e.archive == legacy && e.matched_code_root.is_none())
+    );
+
+    // 同一代码目录改配另一知识库时，原库备份也不能写入新库。
+    write_knowledge_config(ws.path(), &default_pair(&work, &kb2));
+    let list = engine.backups().unwrap();
+    let old_library_backup = list
+        .iter()
+        .find(|e| {
+            backup_name_owner(&e.archive)
+                == Some(backup_owner_id(&work_root, &kb1.to_string_lossy()).as_str())
+                && e.version == Some(6)
+        })
+        .unwrap();
+    assert!(old_library_backup.matched_code_root.is_none());
     let err = engine
-        .backup_restore(work.to_string_lossy().as_ref(), &arch_flow)
+        .backup_restore(&work_root, &old_library_backup.archive)
         .unwrap_err();
     assert!(err.contains("不属于该配对"), "实际: {err}");
-
-    // ③prune 只删自己的：work 攒满 5 份 → 自己最旧的被删、workflow 原样。
-    for i in 1..=5u64 {
-        let n = format!("{pfx_work}_v{i:06}_202612{i}-000000.000.zip");
-        std::fs::write(dir.join(n), b"w").unwrap();
-    }
-    prune_backups(&dir, &pfx_work, 5);
-    assert!(
-        !dir.join(&arch_work).exists(),
-        "work 自己最旧备份（v1）被 prune"
-    );
-    assert!(
-        dir.join(&arch_flow).exists(),
-        "workflow 备份不得被 work 的 prune 误删"
-    );
-    prune_backups(&dir, &pfx_flow, 5);
-    let remain: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    // workflow prune 后 = work 的 5 份（v1..v5 无损）+ workflow 自己 1 份。
-    assert_eq!(remain.len(), 6, "共 6 份: {remain:?}");
     assert_eq!(
-        remain.iter().filter(|n| n.contains("_work_")).count(),
-        5,
-        "work 的 5 份全在: {remain:?}"
-    );
-    assert_eq!(
-        remain.iter().filter(|n| n.contains("_workflow_")).count(),
-        1,
-        "workflow 的 1 份还在: {remain:?}"
+        std::fs::read_to_string(kb2.join("note.md")).unwrap(),
+        "second project"
     );
 }
 
@@ -1872,10 +1929,13 @@ fn backup_restore_rejects_parked_and_running_meta() {
         "stub-model".to_string(),
         None,
     );
-    let prefix = nemesis_utils::sanitize_path_segment(code.path().to_string_lossy().as_ref());
+    let owner = backup_owner_id(
+        &code.path().to_string_lossy(),
+        &info.path().to_string_lossy(),
+    );
     let dir = backup_dir_of(ws.path());
     std::fs::create_dir_all(&dir).unwrap();
-    let archive = format!("{prefix}_v000001_20261204-000000.000.zip");
+    let archive = format!("{owner}_v000001_20261204-000000.000-test.zip");
     std::fs::write(dir.join(&archive), b"z").unwrap();
     for st in ["paused", "budget_parked", "interrupted", "running"] {
         let mut meta = TiangongMeta::fresh();
@@ -1897,6 +1957,7 @@ fn backup_restore_rejects_parked_and_running_meta() {
     meta.save(info.path()).unwrap();
     let zf = std::fs::File::create(dir.join(&archive)).unwrap();
     let mut zw = zip::ZipWriter::new(zf);
+    zw.set_comment(owner.as_str()).unwrap();
     zw.start_file("note.md", zip::write::SimpleFileOptions::default())
         .unwrap();
     use std::io::Write as _;

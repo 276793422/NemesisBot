@@ -114,6 +114,12 @@ pub fn is_audio_file(filename: &str, content_type: &str) -> bool {
 }
 
 /// Sanitize a filename by removing dangerous characters and path traversal attempts.
+/// Windows 落盘口径对齐（BUG-20261212-068）：尾随空格/点由 Win32 落盘静默
+/// 剥除——返回的 local_path 带幻影尾字符，消费方按返回路径打开 ENOENT
+/// （sibling `sanitize_path_segment` 尾点修剪同理由）；`:` 中和——NTFS 写成
+/// 备用数据流（ADS：主流 0 字节、目录枚举不可见），FAT/exFAT/网络共享直接
+/// 拒绝（`zip_util::is_unsafe_rel_path` 同形态先例）。全破坏字符退化形态
+/// （空串/全点）维持既有空串输出（既有测试钉住的契约，不改）。
 pub fn sanitize_filename(filename: &str) -> String {
     // Normalize backslashes to forward slashes so that Path::file_name()
     // extracts the last segment correctly on all platforms.
@@ -122,7 +128,12 @@ pub fn sanitize_filename(filename: &str) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| filename.to_string());
-    base.replace("..", "").replace('/', "_")
+    let mut out = base.replace("..", "").replace('/', "_");
+    out = out.replace(':', "_");
+    // 尾随空格/点修剪：防幻影尾字符路径失配。修剪后空串 = 既有退化
+    // 契约（原输入全为破坏字符），原样返回。
+    let out = out.trim_end_matches([' ', '.']);
+    out.to_string()
 }
 
 /// Download a file from a URL to a local temp directory.

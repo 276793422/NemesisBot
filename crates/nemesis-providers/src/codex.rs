@@ -967,7 +967,22 @@ impl LLMProvider for CodexProvider {
         } else {
             model
         };
-        let resolved_model = resolve_codex_model(resolved_model).model;
+        let resolved = resolve_codex_model(resolved_model);
+        // 静默替换可观测化（BUG-20261212-071）：protocol="responses" 开放
+        // 自定义 api_base 后，非 gpt/o3/o4 模型名（自建端点自有命名）在此
+        // 被无声换成默认模型发往用户端点——fallback_reason 此前被整体丢弃
+        // 零观测。替换语义本身是钉住的契约（Responses 官方 lane 只认
+        // gpt/o3/o4 族），保留行为、只补 warn。
+        if !resolved.fallback_reason.is_empty() {
+            tracing::warn!(
+                provider = "codex",
+                requested = %resolved_model,
+                wire_model = %resolved.model,
+                reason = %resolved.fallback_reason,
+                "[Provider] codex lane substituted requested model — wire request will use the substituted name"
+            );
+        }
+        let resolved_model = resolved.model;
 
         let (api_key, account_id) = if let Some(ref ts) = self.token_source {
             ts().map_err(|_| FailoverError::Auth {

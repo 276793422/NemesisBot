@@ -520,12 +520,25 @@ pub fn drift_secs(local_ts: i64, peer_ts: i64) -> u64 {
 /// WARN 日志，防止广播风暴或持续漂移刷屏日志。
 ///
 /// 内部 `Mutex` 保证 `admit(&self)` 可在 `Fn` 消息回调里直接调用。
+///
+/// 键空间有界（BUG-20261212-075）：node_id 攻击者可控（明文模式无
+/// token 校验，`config.cluster.json` 出厂 `token: ""`），过期/漂移丢弃
+/// 路径对每包都 `admit(node_id)`——旧实现 HashMap 永不淘汰，随机
+/// node_id 按 UDP 包速率无界增长（长期运行内存耗尽；合法场景慢性积累
+/// 于节点频繁重装换 id）。现 admit 在达上限时先清扫 cooldown 已过期
+/// 条目（它们下次本就会重新放行，清扫零语义损失），仍满则逐出任一
+/// 条目兜底——被逐条目的后果只是同 key 下一条多一条 WARN（本闸本职是
+/// 日志卫生，不是正确性），有界可接受。
 pub struct AnnounceWarnGate {
     last: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
     cooldown: Duration,
 }
 
 impl AnnounceWarnGate {
+    /// 键上限：超过即触发过期清扫 + 兜底逐出。4096 ≈ 数百 KB 内存帽，
+    /// 远超合法集群规模（多节点 × 换 id 频率）。
+    const CAP: usize = 4096;
+
     /// 10 分钟 cooldown（默认）。
     pub fn new() -> Self {
         Self::with_cooldown(Duration::from_secs(600))
@@ -544,6 +557,16 @@ impl AnnounceWarnGate {
     pub fn admit(&self, key: &str) -> bool {
         let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
         let now = std::time::Instant::now();
+        // 键空间帽（BUG-20261212-075）：先扫过期（cooldown 已过 = 本就
+        // 会重新放行的死条目），仍满则逐出任一条兜底。
+        if last.len() >= Self::CAP {
+            last.retain(|_, t| now.duration_since(*t) < self.cooldown);
+            if last.len() >= Self::CAP
+                && let Some(k) = last.keys().next().cloned()
+            {
+                last.remove(&k);
+            }
+        }
         match last.get(key) {
             Some(t) if now.duration_since(*t) < self.cooldown => false,
             _ => {
@@ -551,6 +574,18 @@ impl AnnounceWarnGate {
                 true
             }
         }
+    }
+
+    /// 当前键数（测试缝：断言有界性用）。
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.last.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    /// 键集是否为空（clippy len_without_is_empty 伴生；测试缝同源）。
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 

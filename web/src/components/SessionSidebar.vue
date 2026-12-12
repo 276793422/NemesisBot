@@ -350,9 +350,12 @@ function onResyncSeed(_data: any) {
 async function seedBusySnapshot() {
   const ids = sessionStore.sessions.map((s: SessionEntry) => s.id).filter(Boolean)
   if (!ids.length) return
+  // BUG-20261211-015：记录请求发送时刻序号，回包应用时跳过此后到达过
+  // 事件的条目——陈旧快照不得压过更新的事件值（徽标永久卡忙防线）。
+  const seqAtSend = chatStore.serverBusyEventSeq
   try {
     const res = await request('sessions', 'status', { session_ids: ids })
-    if (res?.statuses) chatStore.seedServerBusy(res.statuses)
+    if (res?.statuses) chatStore.seedServerBusy(res.statuses, seqAtSend)
   } catch {
     // 静默：无 loop 引擎 / 请求超时——不做显示层告警
   }

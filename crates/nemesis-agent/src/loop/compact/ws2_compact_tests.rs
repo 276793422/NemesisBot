@@ -310,16 +310,17 @@ async fn p5_maybe_update_summary_token_budget_tail() {
 
     let cache = instance.get_summary_cache().expect("cache should be set");
     let history = instance.get_history();
-    // 预算 60 < 两条 50tok → raw = 8（只装 a8）；user-first 钳制回退到
-    // 最近 user（7）：尾巴保留最后一组问答 [u7, a8]。
+    // 预算 60 < 两条 50tok → raw = 8（只装 a8）；F2（钳制删除）后 8 就是
+    // 最终边界：尾段以 assistant 开头合法（wire 首条非 system 消息 = 摘要
+    // user turn，见 project_history_for_request），比旧语义多折 u7。
     assert_eq!(
         cache.covers_up_to,
-        history.len() - 2,
-        "预算 60 只装最后一条，user-first 钳制再回退一条：尾巴保留最后一组问答"
+        history.len() - 1,
+        "预算 60 只装最后一条，钳制删除后 raw 边界直接采纳"
     );
-    assert_eq!(
-        history[cache.covers_up_to].role, "user",
-        "user-first：尾首必为 user（assistant 开头 = anthropic 400 形态）"
+    assert_ne!(
+        history[cache.covers_up_to].role, "tool",
+        "尾首不得是孤儿 tool 结果（tool_safe_boundary 保留）"
     );
     assert_eq!(cache.text, "SUMMARY");
     let _ = std::fs::remove_file(&cfg_path);
@@ -404,6 +405,7 @@ async fn p6_iterative_update_carries_existing_summary() {
         2,
         32_000,
         true,
+        true,
         &provider,
         "m",
         "test-session",
@@ -442,6 +444,7 @@ async fn p6_schema_failure_falls_back_to_free_text() {
         "",
         0,
         32_000,
+        true,
         true,
         &provider,
         "m",
@@ -564,6 +567,7 @@ async fn p7_summary_contains_ledger_section() {
         0,
         32_000,
         true,
+        true,
         &provider,
         "m",
         "test-session",
@@ -596,6 +600,7 @@ async fn p7_ledger_accumulates_across_iterations() {
         0,
         32_000,
         true,
+        true,
         &provider,
         "m",
         "test-session",
@@ -620,6 +625,7 @@ async fn p7_ledger_accumulates_across_iterations() {
         "OLD SUMMARY",
         2,
         32_000,
+        true,
         true,
         &provider,
         "m",

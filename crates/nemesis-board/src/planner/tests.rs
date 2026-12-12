@@ -286,6 +286,21 @@ fn parse_plan_allows_test_suite_same_prefix() {
     parse_plan(raw).expect("测试类型同前缀不是变体对赌");
 }
 
+/// 误伤负例（BUG-20261211-026 回归钉）：簇成员分叉早于种子对前缀时，
+/// 尾段必须按**簇最小共享前缀**截取——按种子对前缀截会把分叉成员的正文
+/// 中段误当尾段（假括号标记把 hits 从 1 推到 2 → 误拦三件正事）。
+/// 修复后：真共享前缀=「优化缓存层的」（7 字），余段全是正文接续，零标记。
+#[test]
+fn parse_plan_allows_branching_cluster_misaligned_tails() {
+    let raw = r#"[
+        {"title":"优化缓存层：主键分片","depends_on":[]},
+        {"title":"优化缓存层：范围分片","depends_on":[]},
+        {"title":"优化缓存层的边界（性能口径）","depends_on":[]},
+        {"title":"优化缓存层的验证（压测基线）","depends_on":[]}
+    ]"#;
+    parse_plan(raw).expect("分叉成员的正文中段不得被误当变体标记");
+}
+
 /// 宽和臂同样拒绝：变体对赌不可机械降级（对赌落库=需求决策被执行链
 /// 接管），宁可 plan_failed 落人工。
 #[test]
