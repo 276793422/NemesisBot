@@ -776,7 +776,15 @@ async fn select_files_git(root: &Path) -> Result<Vec<FileSync>, String> {
     // 20 万文件量级不占执行器。
     let root2 = root.to_path_buf();
     let files = tokio::task::spawn_blocking(move || {
-        files.retain(|f| root2.join(&f.rel).is_file());
+        // BUG-20261212-063：盘面过滤不跟 symlink——`is_file()` 跟随链接，
+        // symlink-to-file 曾进打包清单（walk 臂不进、git 臂进 = 纪律断档；
+        // VM 改该路径后 commit 回拉撞宿主叶 symlink 闸，全 commit 停车）。
+        // symlink_metadata 按链接本体判。
+        files.retain(|f| {
+            std::fs::symlink_metadata(root2.join(&f.rel))
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+        });
         files
     })
     .await
@@ -1266,16 +1274,21 @@ pub(crate) fn parse_status_z(raw: &[u8], ex: &SyncExclusion) -> Vec<String> {
 fn stat_classify(root: &Path, paths: Vec<String>) -> Vec<HostChange> {
     paths
         .into_iter()
-        .filter_map(|rel| match std::fs::metadata(root.join(&rel)) {
-            Ok(m) if m.is_file() => Some(HostChange {
-                rel,
-                kind: HostChangeKind::Upsert,
-            }),
-            Ok(_) => None,
-            Err(_) => Some(HostChange {
-                rel,
-                kind: HostChangeKind::Delete,
-            }),
+        .filter_map(|rel| {
+            // BUG-20261212-063：symlink_metadata 不跟链接——git status 列出
+            // 的 symlink 条目按「其余形态不进工作副本」跳过（与 walk 臂同
+            // 纪律），不得跟随链接把目标内容当普通文件推进。
+            match std::fs::symlink_metadata(root.join(&rel)) {
+                Ok(m) if m.is_file() => Some(HostChange {
+                    rel,
+                    kind: HostChangeKind::Upsert,
+                }),
+                Ok(_) => None,
+                Err(_) => Some(HostChange {
+                    rel,
+                    kind: HostChangeKind::Delete,
+                }),
+            }
         })
         .collect()
 }
