@@ -381,3 +381,41 @@ fn test_match_chain_dim_empty_value_never_matches_constrained() {
     assert!(match_chain_dim("cluster:*", "cluster:node-a"));
     assert!(!match_chain_dim("cluster:*", "web"));
 }
+
+// ---- BUG-20261212-116：模板 dir_rules 锚定形态回归 ----
+// 锚定全文匹配语义下 `/workspace/**` 只命中字面 `/workspace/` 前缀
+// （真实 target 是绝对/相对路径，workspace 是中间段——旧模板形态是
+// 永不命中的死规则）；正确形态 `**workspace/**` 跨根命中。
+
+#[test]
+fn test_workspace_cross_root_patterns_match_real_targets() {
+    // 跨根命中：Windows 绝对路径 / 相对路径 / POSIX 绝对路径
+    assert!(match_pattern(
+        "**workspace/**",
+        "C:/Users/u/.nemesisbot/workspace/tmp/x"
+    ));
+    assert!(match_pattern("**workspace/**", "workspace/tmp/x"));
+    assert!(match_pattern(
+        "**workspace/**",
+        "/home/u/.nemesisbot/workspace/data"
+    ));
+    // tmp 子树规则只在 workspace/tmp 下命中
+    assert!(match_pattern(
+        "**workspace/tmp/**",
+        "C:/Users/u/.nemesisbot/workspace/tmp/junk.txt"
+    ));
+    assert!(!match_pattern(
+        "**workspace/tmp/**",
+        "C:/Users/u/.nemesisbot/workspace/data/x"
+    ));
+    // 非目标不误伤（workspace2/ 不含 workspace/ 边界）
+    assert!(!match_pattern(
+        "**workspace/**",
+        "C:/Users/u/workspace2/other"
+    ));
+    // 旧模板形态（死规则钉死）：锚定下不命中真实目标——防止改回去
+    assert!(!match_pattern(
+        "/workspace/**",
+        "C:/Users/u/.nemesisbot/workspace/tmp/x"
+    ));
+}
