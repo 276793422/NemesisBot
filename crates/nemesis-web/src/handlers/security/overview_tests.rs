@@ -357,8 +357,10 @@ fn credential_rules_snapshot_lists_builtin_names() {
     let resp = SecurityHandler::credential_rules();
     let rules = resp["rules"].as_array().unwrap();
     assert!(!rules.is_empty(), "内置规则表非空");
-    // §2.7 核实：OnceLock 静态表 32 条（drift 锁——增删规则同步改此数）。
-    assert_eq!(rules.len(), 32);
+    // §2.7 核实：OnceLock 静态表 35 条（drift 锁——增删规则同步改此数；
+    // 2026-12-12 合并带入 +3：openai_project_key/anthropic_key/openai_key
+    // sk- 三族）。
+    assert_eq!(rules.len(), 35);
     let names: Vec<&str> = rules
         .iter()
         .map(|r| r["name"].as_str().unwrap_or(""))
