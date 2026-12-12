@@ -702,3 +702,54 @@ fn message_to_node_info_cjk_node_id_display_does_not_panic() {
         info.base.name
     );
 }
+
+// -----------------------------------------------------------------------
+// BUG-20261212-074 回归：超长数据报不得杀死接收线程
+// -----------------------------------------------------------------------
+
+#[test]
+fn test_oversized_datagram_does_not_kill_receiver() {
+    use std::net::UdpSocket;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    // 旧缺陷：16KB 缓冲 + Windows WSAEMSGSIZE(10040) 落 Uncategorized
+    // → 致命 break = 发现层单耳失聪直到重启（尺寸检查在解密前，无需
+    // token 的单个超长包即可触发）。现 64KB 满规格缓冲 + WSAEMSGSIZE
+    // 消费臂双保险：超长包之后的合法 announce 必须照常入射 handler。
+    let listener = UdpListener::new(0, None).expect("bind");
+    let port = listener.port();
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen);
+    listener.set_message_handler(Box::new(move |msg, _addr| {
+        seen_c.lock().unwrap().push(msg.node_id.clone());
+    }));
+    listener.start().expect("start");
+
+    let sender = UdpSocket::bind("127.0.0.1:0").expect("sender bind");
+    let target = format!("127.0.0.1:{port}");
+
+    // ① 超长垃圾包（65507 = IPv4 UDP 载荷上限）
+    let oversized = vec![0x41u8; 65507];
+    let _ = sender.send_to(&oversized, &target);
+    // ② 紧随其后的合法 announce——存活断言的探针
+    let probe = make_announce("after-oversize", &["10.0.0.9"], 9000);
+    let bytes = probe.to_bytes().expect("serialize");
+    sender.send_to(&bytes, &target).expect("send probe");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let arrived = loop {
+        std::thread::sleep(Duration::from_millis(100));
+        if seen.lock().unwrap().iter().any(|id| id == "after-oversize") {
+            break true;
+        }
+        if Instant::now() > deadline {
+            break false;
+        }
+    };
+    assert!(
+        arrived,
+        "接收线程在超长数据报后死亡（after-oversize 未入射 handler）"
+    );
+    let _ = listener.stop();
+}
