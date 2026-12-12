@@ -44,6 +44,8 @@ mod registry_backoff_tests;
 #[cfg(test)]
 mod registry_redirect_tests;
 #[cfg(test)]
+mod registry_running_tests;
+#[cfg(test)]
 mod trust_book_tests;
 
 use std::ffi::{CStr, CString};
@@ -87,6 +89,17 @@ struct RoamingState {
 
 static HOST: std::sync::OnceLock<HostRoamingVTable> = std::sync::OnceLock::new();
 static STATE: Mutex<Option<RoamingState>> = Mutex::new(None);
+
+/// BUG-20261212-102：endpoint/registry start/stop 操作串行锁——take 旧 →
+/// spawn 新 → 覆盖插槽非原子，宿主经 spawn_blocking 并发调用可双双过
+/// take 后到覆盖先到，先到句柄永久孤儿；串行化保「停旧起新」热更语义
+/// （relay 的保先到守卫是其文档化语义，不共用）。
+static TRANSPORT_OP_LOCK: Mutex<()> = Mutex::new(());
+
+/// BUG-20261212-104：插件侧信任簿写操作串行锁——trust/revoke/unrevoke 是
+/// read-modify-write，无互斥并发丢更新（只串行插件侧；宿主 admin_* 有
+/// 自己的 TOFU_PIN_LOCK）。
+static TRUST_OP_LOCK: Mutex<()> = Mutex::new(());
 
 // 插件返回值缓冲（thread_local——并发 FFI 调用者互不覆盖；契约：宿主收到
 // 指针后立即拷贝，同线程下次调用前失效）。
@@ -768,6 +781,7 @@ unsafe fn roaming_identity_set_impl(arg: *const c_char) -> *const c_char {
     if let Err(e) = identity::persist(&id, &path) {
         return set_out(err_json("persist_failed", &e));
     }
+    let _op = TRANSPORT_OP_LOCK.lock();
     // 身份轮换 → 名册循环自停（注册载荷还是旧 iroh_id；宿主重发
     // registry_start 携新载荷重启——热更语义）。
     let old = {
@@ -836,6 +850,7 @@ pub unsafe extern "C" fn roaming_trust_trust(arg: *const c_char) -> *const c_cha
 
 /// [`roaming_trust_trust`] 的函数体（屏障壳内调用）。
 unsafe fn roaming_trust_trust_impl(arg: *const c_char) -> *const c_char {
+    let _op = TRUST_OP_LOCK.lock();
     let Some(node_id) = trust_node_id(&arg_str(arg)) else {
         return set_out(err_json("bad_args", "缺 node_id"));
     };
@@ -877,6 +892,7 @@ pub unsafe extern "C" fn roaming_trust_revoke(arg: *const c_char) -> *const c_ch
 
 /// [`roaming_trust_revoke`] 的函数体（屏障壳内调用）。
 unsafe fn roaming_trust_revoke_impl(arg: *const c_char) -> *const c_char {
+    let _op = TRUST_OP_LOCK.lock();
     let Some(node_id) = trust_node_id(&arg_str(arg)) else {
         return set_out(err_json("bad_args", "缺 node_id"));
     };
@@ -917,6 +933,7 @@ pub unsafe extern "C" fn roaming_trust_unrevoke(arg: *const c_char) -> *const c_
 
 /// [`roaming_trust_unrevoke`] 的函数体（屏障壳内调用）。
 unsafe fn roaming_trust_unrevoke_impl(arg: *const c_char) -> *const c_char {
+    let _op = TRUST_OP_LOCK.lock();
     let Some(node_id) = trust_node_id(&arg_str(arg)) else {
         return set_out(err_json("bad_args", "缺 node_id"));
     };
@@ -1016,6 +1033,7 @@ unsafe fn roaming_registry_start_impl(config: *const c_char) -> *const c_char {
             "注册载荷 iroh_id 与插件盘上身份不一致（重新备料后重发 registry_start）",
         ));
     }
+    let _op = TRANSPORT_OP_LOCK.lock();
     // 幂等重入 = 停旧起新（热更路径：身份/宣告字段变化 → 宿主重发 start）。
     let old = {
         let st = STATE.lock();
@@ -1053,6 +1071,7 @@ pub extern "C" fn roaming_registry_stop() -> *const c_char {
 
 /// [`roaming_registry_stop`] 的函数体（屏障壳内调用）。
 fn roaming_registry_stop_impl() -> *const c_char {
+    let _op = TRANSPORT_OP_LOCK.lock();
     let (runtime, old) = {
         let st = STATE.lock();
         match st.as_ref() {
@@ -1115,6 +1134,7 @@ unsafe fn roaming_endpoint_start_impl(config: *const c_char) -> *const c_char {
         Ok(i) => i,
         Err(e) => return set_out(err_json("identity_missing", &e)),
     };
+    let _op = TRANSPORT_OP_LOCK.lock();
     // 幂等热更：停旧端点起新（relay 变更/身份轮换后宿主重发 start）。
     let old = {
         let st = STATE.lock();
@@ -1161,6 +1181,7 @@ pub extern "C" fn roaming_endpoint_stop() -> *const c_char {
 
 /// [`roaming_endpoint_stop`] 的函数体（屏障壳内调用）。
 fn roaming_endpoint_stop_impl() -> *const c_char {
+    let _op = TRANSPORT_OP_LOCK.lock();
     let (runtime, old) = {
         let st = STATE.lock();
         match st.as_ref() {
