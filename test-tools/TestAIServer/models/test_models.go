@@ -614,8 +614,11 @@ func (m *TestAI70) Process(messages []Message) string {
 	toolName := "mcp_test_echo"
 	toolArgs := map[string]interface{}{"text": "hello from MCP test"}
 
-	// 查找用户消息中的 <MCP_CALL> 标签
-	for _, msg := range messages {
+	// 查找用户消息中的 <MCP_CALL> 标签（R6024：逆序匹配——多轮会话的
+	// 历史里旧标签恒在前，顺序遍历会让第一轮的标签永远赢，当前轮的新
+	// 标签永远不生效；最后一条 user 标签 = 当前轮请求，才是正确语义）。
+	for i := len(messages) - 1; i >= 0; i-- {
+		msg := messages[i]
 		if msg.Role != "user" {
 			continue
 		}
