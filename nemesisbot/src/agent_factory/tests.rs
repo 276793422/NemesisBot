@@ -2565,3 +2565,108 @@ fn anchor_root_contract_single_source() {
         "覆盖形态下手拼 canonical 根与真实工作区脱钩（A10 根因）"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261212-106：集群 loop editor 围栏闸 off 档漏门控（helper 裁决面）
+// ---------------------------------------------------------------------------
+
+fn write_config_with_security_level(home: &std::path::Path, level: &str) {
+    let cfg = serde_json::json!({
+        "security": { "level": level },
+        "agents": { "defaults": { "llm": "mini-model", "max_tool_iterations": 5 } },
+        "model_list": [{
+            "model_name": "mini-model",
+            "model": "testai/mini-model",
+            "api_key": "test-key",
+            "api_base": "http://127.0.0.1:9",
+            "model_tier": "mini"
+        }]
+    });
+    std::fs::create_dir_all(home).unwrap();
+    std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
+}
+
+fn gate_test_home(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "nb_cluster_gate_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn cluster_editor_gate_off_level_is_none() {
+    // shared 插件 Arc 供体（basic home 同 security_level_tests 助手形态）。
+    let basic_src = gate_test_home("basic_src");
+    write_config_with_security_level(&basic_src, "basic");
+    let plugin = crate::security_setup::build_security_plugin(&basic_src)
+        .await
+        .expect("basic home assembles security plugin");
+
+    let off_home = gate_test_home("off");
+    write_config_with_security_level(&off_home, "off");
+    let shared_off = Arc::new(SharedResources {
+        home: off_home.clone(),
+        security_plugin: Some(plugin.clone()),
+        ..Default::default()
+    });
+    assert!(
+        super::cluster::cluster_editor_gate(&shared_off).is_none(),
+        "BUG-20261212-106：off 档 editor 闸随管线关（None），shared Arc 在场也不得保持活性"
+    );
+
+    // 基线臂：非 off 档闸在场（裁决只动 off 臂，其余字节不变）。
+    let basic_home = gate_test_home("basic");
+    write_config_with_security_level(&basic_home, "basic");
+    let shared_basic = Arc::new(SharedResources {
+        home: basic_home,
+        security_plugin: Some(plugin),
+        ..Default::default()
+    });
+    assert!(
+        super::cluster::cluster_editor_gate(&shared_basic).is_some(),
+        "非 off 档闸在场（行为不变）"
+    );
+
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&basic_src);
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&off_home);
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261212-108：主 loop spill 根锚声明工作区（run --workspace 同一
+// 工作区概念——此前锚 home workspace，spill 落主 home）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn main_loop_spill_root_follows_workspace_override() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    write_mini_model_config(&home);
+    let override_ws = tmp.path().join("declared-ws");
+    std::fs::create_dir_all(&override_ws).unwrap();
+
+    let (outbound_tx, _rx) = tokio::sync::mpsc::channel(16);
+    let shared = Arc::new(SharedResources {
+        home: home.clone(),
+        workspace: override_ws.clone(),
+        agent_outbound_tx: outbound_tx,
+        cron_service: Arc::new(std::sync::Mutex::new(
+            nemesis_cron::service::CronService::new(""),
+        )),
+        mcp_config_path: home.join("nonexistent-mcp.json"),
+        ..Default::default()
+    });
+    let built = build_agent_loop(&shared).expect("main loop builds with workspace override");
+    assert_eq!(
+        built.spill_root_path(),
+        Some(override_ws.join("logs").join("spill")),
+        "BUG-20261212-108：spill 根锚声明工作区（workspace 覆盖优先）"
+    );
+}

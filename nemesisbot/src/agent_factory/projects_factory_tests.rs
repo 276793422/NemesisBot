@@ -1410,3 +1410,115 @@ async fn off_level_discipline_restrict_follows_tier_resolver() {
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home2);
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261212-105：记录 loop provider 跟随统一默认槽（模型热切漏臂修复）
+// ---------------------------------------------------------------------------
+
+/// 记录收到的 model 名并回显 sentinel:{model} 的哑 provider（槽哨兵）。
+struct SlotSentinelProvider;
+
+#[async_trait::async_trait]
+impl nemesis_providers::router::LLMProvider for SlotSentinelProvider {
+    async fn chat(
+        &self,
+        _messages: &[nemesis_providers::types::Message],
+        _tools: &[nemesis_providers::types::ToolDefinition],
+        model: &str,
+        _options: &nemesis_providers::types::ChatOptions,
+    ) -> Result<nemesis_providers::types::LLMResponse, nemesis_providers::failover::FailoverError>
+    {
+        Ok(nemesis_providers::types::LLMResponse {
+            content: format!("sentinel:{model}"),
+            tool_calls: vec![],
+            finish_reason: "stop".to_string(),
+            usage: None,
+            reasoning_content: None,
+            extra: std::collections::HashMap::new(),
+            raw_request_body: None,
+            raw_response_body: None,
+        })
+    }
+
+    fn default_model(&self) -> &str {
+        "sentinel-m"
+    }
+
+    fn name(&self) -> &str {
+        "slot-sentinel"
+    }
+}
+
+#[tokio::test]
+async fn record_loop_provider_follows_default_slot_swap() {
+    let home = unique_home("slotfollow");
+    write_mini_model_config(&home);
+    let shared = shared_for(&home);
+    let main_loop = build_agent_loop(&shared).expect("main loop builds");
+    let session_store = main_loop.session_store().cloned().unwrap();
+
+    let exec_root = home.join("agents").join("recslot").join("home");
+    std::fs::create_dir_all(&exec_root).unwrap();
+    let mut record = nemesis_taskstore::AgentRecord::new_provisioning(
+        "aaaaf111aaaaaaaaaaaaaaaaaaaaaaa1",
+        "slot-agent",
+        "selfbuilt",
+    );
+    record.exec_root = exec_root.to_string_lossy().to_string();
+    let spec = super::AgentLoopSpec::from_record(&record);
+    let record_loop = super::build_agent_loop_from_spec(&shared, &spec, session_store)
+        .expect("record loop builds");
+
+    // 对照臂：项目 loop 钉扎具体 provider（reload_providers 热换通路承载
+    // ——不得被 default_following 包装劫持）。
+    let proj_dir = home.join("projslot");
+    std::fs::create_dir_all(proj_dir.join(".git")).unwrap();
+    let entry = entry_for("p_slotctrl001", &proj_dir);
+    let proj_spec = super::AgentLoopSpec::from_project(&entry);
+    let proj_loop = super::build_agent_loop_from_spec(
+        &shared,
+        &proj_spec,
+        main_loop.session_store().cloned().unwrap(),
+    )
+    .expect("project loop builds");
+
+    let record_model = record_loop.active_model();
+
+    // 槽未动：捕获 provider 指向 127.0.0.1:9 → record 臂 chat 必 Err。
+    assert!(
+        record_loop
+            .provider_arc()
+            .chat(&record_model, Vec::new(), None, Vec::new())
+            .await
+            .is_err(),
+        "前置：捕获 provider 离线，record 臂 chat 必失败"
+    );
+
+    // set_default 热切（统一默认槽 swap）→ record 臂经 wrapper 立即委派
+    // 哨兵；项目臂不受槽影响（仍打捕获 provider，恒 Err）。
+    nemesis_providers::default_slot::swap(
+        Arc::new(SlotSentinelProvider),
+        "sentinel-m",
+        "test/sentinel-m",
+    );
+    let reply = record_loop
+        .provider_arc()
+        .chat(&record_model, Vec::new(), None, Vec::new())
+        .await
+        .expect("BUG-20261212-105：record loop 应跟随默认槽（wrapper 委派哨兵）");
+    assert!(
+        reply.content.starts_with("sentinel:"),
+        "record 臂应回哨兵响应, got: {}",
+        reply.content
+    );
+    assert!(
+        proj_loop
+            .provider_arc()
+            .chat(&proj_loop.active_model(), Vec::new(), None, Vec::new())
+            .await
+            .is_err(),
+        "对照：项目臂钉扎具体 provider，不被槽劫持"
+    );
+
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
+}

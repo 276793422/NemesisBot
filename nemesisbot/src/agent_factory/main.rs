@@ -271,8 +271,10 @@ pub fn build_agent_loop(
     // 迁回 workspace（设计指定位置）：定位器必须在
     // restrict_to_workspace 限制范围内，agent 的 file 工具才读得到全文；
     // 旧 <home>/logs/spill 违反该约束，见 resolve_spill_dir_in_workspace。
-    let spill_root =
-        nemesis_path::resolve_spill_dir_in_workspace(&nemesis_path::workspace_dir(&shared.home));
+    // BUG-20261212-108：根锚 shared.workspace_dir()（显式 workspace 覆盖
+    // 优先）——run --workspace 下与围栏/根锚同一工作区概念，spill 不再落
+    // 主 home 工作区；gateway 形态逐字节不变（覆盖空 = <home>/workspace）。
+    let spill_root = nemesis_path::resolve_spill_dir_in_workspace(&shared.workspace_dir());
     agent_loop.set_spill_root(spill_root.clone());
     // retention: startup sweep + daily midnight task. retention=0 disables.
     let spill_retention = cfg.agents.defaults.spill_retention_days.max(0) as u64;
