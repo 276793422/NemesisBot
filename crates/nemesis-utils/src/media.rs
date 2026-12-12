@@ -120,6 +120,13 @@ pub fn is_audio_file(filename: &str, content_type: &str) -> bool {
 /// 备用数据流（ADS：主流 0 字节、目录枚举不可见），FAT/exFAT/网络共享直接
 /// 拒绝（`zip_util::is_unsafe_rel_path` 同形态先例）。全破坏字符退化形态
 /// （空串/全点）维持既有空串输出（既有测试钉住的契约，不改）。
+///
+/// SAN-05 豁免（BUG-20261212-089，行内锚 `SAN-05-EXEMPT`，登记于
+/// `scripts/check-sanitize-discipline.sh` 头部）：本函数是黑名单制净化器
+/// 本体——下载落盘的用户可见文件名须保留非 ASCII/空格（白名单真相源
+/// `sanitize_path_segment` 会把中文名整体映射成 `_`）且不可 80 截断（会
+/// 切掉扩展名），语义与真相源**有意分歧**，与 `zip_util::
+/// sanitize_windows_entry_name` 先例同类；取舍在此，不适用真相源。
 pub fn sanitize_filename(filename: &str) -> String {
     // Normalize backslashes to forward slashes so that Path::file_name()
     // extracts the last segment correctly on all platforms.
@@ -129,7 +136,7 @@ pub fn sanitize_filename(filename: &str) -> String {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| filename.to_string());
     let mut out = base.replace("..", "").replace('/', "_");
-    out = out.replace(':', "_");
+    out = out.replace(':', "_"); // SAN-05-EXEMPT
     // 尾随空格/点修剪：防幻影尾字符路径失配。修剪后空串 = 既有退化
     // 契约（原输入全为破坏字符），原样返回。
     let out = out.trim_end_matches([' ', '.']);
