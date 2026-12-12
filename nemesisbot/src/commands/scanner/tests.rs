@@ -3686,3 +3686,55 @@ fn ps_sq_escapes_single_quotes() {
         "'it''s a''test'"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261213-009：引擎归档下载 stall 客户端回归（CLI download_engine）。
+// 旧 300s reqwest 总超时在慢速网络撞死 MB 级合法慢速流；改 stall 式
+// （connect + read_timeout，测试缝 400ms）后半死上游必须秒级失败。
+// ---------------------------------------------------------------------------
+
+/// 半死上游：回完整响应头 + 半截 body 后断流（Content-Length 说谎）。
+async fn serve_engine_body_stall() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
+            let _ = s.write_all(head).await;
+            let _ = s.write_all(&[0xABu8; 10]).await;
+            std::future::pending::<()>().await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn engine_download_body_stall_fails_fast_with_timeout() {
+    let url = serve_engine_body_stall().await;
+    let client = download_engine_client();
+    let started = std::time::Instant::now();
+    let mut response = client.get(&url).send().await.unwrap();
+    let err = loop {
+        match response.chunk().await {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("半死源不应给完整 body"),
+            Err(e) => break e,
+        }
+    };
+    // 400ms 测试缝：读体 stall 必须秒级暴露为 timeout。
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "stall 必须秒级失败（read_timeout 缝 400ms），took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        err.is_timeout(),
+        "必须以 timeout 形态失败（read_timeout 生效）: {err}"
+    );
+}

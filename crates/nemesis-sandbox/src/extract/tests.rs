@@ -395,3 +395,51 @@ async fn extract_release_propagates_error_on_multithread_runtime() {
     let msg = format!("{err:#}");
     assert!(msg.contains("7z extraction failed"), "actual err: {msg}");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261213-009：7z.zip 下载链 stall 客户端回归。
+// 旧形态 reqwest 总超时 60s 在慢速网络（GitHub 直链 ~10KB/s，download.rs
+// 278 修复注释实测值）下 1.5MB 归档永远下不完；改 stall 式（connect 30s +
+// read_timeout，与 download.rs 共用常量与 400ms 测试缝）后，半死上游的
+// 失败必须秒级返回且仍是 timeout 错误。
+// ---------------------------------------------------------------------------
+
+/// 半死上游：回完整响应头 + 半截 body 后断流（Content-Length 说谎）。
+async fn serve_body_stall_7z() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\n";
+            let _ = s.write_all(head).await;
+            let _ = s.write_all(&[0xABu8; 10]).await;
+            std::future::pending::<()>().await;
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn fetch_7z_zip_body_stall_fails_fast_with_timeout() {
+    let url = serve_body_stall_7z().await;
+    let started = std::time::Instant::now();
+    let err = fetch_zip_bytes_with_retry_capped(&url, 1024)
+        .await
+        .expect_err("stall source must fail");
+    // 三次重试 × 400ms read stall + 退避（0.5s+1s）≈ 3.7s；给宽裕上限。
+    // 旧总超时形态同一场景要 ~180s——本断言是形态回归锁。
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "stall 失败必须秒级返回（stall 客户端形态），took {:?}",
+        started.elapsed()
+    );
+    // 每次尝试的读体失败都带 attempt 锚（重试链走读体错误臂）。
+    let msg = format!("{err:#}");
+    assert!(msg.contains("attempt"), "必须走重试链: {msg}");
+}

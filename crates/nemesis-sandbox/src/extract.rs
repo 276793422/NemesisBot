@@ -75,10 +75,15 @@ async fn fetch_zip_bytes_with_retry(url: &str) -> Result<bytes::Bytes> {
 
 /// [`fetch_zip_bytes_with_retry`] 的参数化形态（测试缝：小帽值真实行为测试）。
 async fn fetch_zip_bytes_with_retry_capped(url: &str, cap: u64) -> Result<bytes::Bytes> {
-    // Download with a timeout + retry — raw.githubusercontent.com (Fastly CDN)
-    // occasionally resets mid-transfer; a fresh connection usually completes.
+    // 下载客户端 = connect 30s + read stall 60s（BUG-20261213-009，同 crate
+    // download.rs 单一真相源 + 测试缝自动共享）：旧形态总超时 60s 在
+    // GitHub 直链 ~10KB/s 慢速网络上 7z.zip（~1.5MB）永远下不完——三次重试
+    // 全撞同一堵墙（同 download.rs 278 修复明文理由；278 四安装链清单漏了
+    // 本链）。stall 式只惩罚分片间隔超窗，慢速合法流放行；体积失控由
+    // http_cap 字节帽兜底。
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
+        .connect_timeout(crate::download::DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(crate::download::DOWNLOAD_READ_TIMEOUT)
         .build()
         .context("build http client")?;
     let mut last: Option<anyhow::Error> = None;
