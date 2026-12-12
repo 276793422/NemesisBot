@@ -3258,15 +3258,29 @@ async fn plugin_bootstrap_one_round(ws: &TestWorkspace) -> Result<(u64, String)>
                 serde_json::to_string(&list)?.contains("textstat"),
                 "plugins.wasm.list 缺 textstat（漏斗落位失败）: {list}"
             );
-            let chain = wsapi_call_on(
-                &mut api,
-                "logs",
-                "chain_list",
-                json!({ "limit": 200 }),
-                Duration::from_secs(15),
-            )
-            .await?;
-            let chain_s = serde_json::to_string(&chain)?;
+            // 全链分页收集（chain_list 是 oldest-first 分页：固定单窗在共享
+            // 工作区审计链涨破窗口后拿不到最新条目——全量 62 场景假红实录
+            // 2026-12-12，基线目录 26 场景时窗口恰好够用掩盖了这一缺陷）。
+            let mut chain_s = String::new();
+            let mut offset = 0u64;
+            const CHAIN_PAGE: u64 = 200;
+            loop {
+                let chain = wsapi_call_on(
+                    &mut api,
+                    "logs",
+                    "chain_list",
+                    json!({ "limit": CHAIN_PAGE, "offset": offset }),
+                    Duration::from_secs(15),
+                )
+                .await?;
+                let total = chain["total"].as_u64().unwrap_or(0);
+                let got = chain["segments"].as_array().map(Vec::len).unwrap_or(0);
+                chain_s.push_str(&serde_json::to_string(&chain)?);
+                offset += CHAIN_PAGE;
+                if got == 0 || offset >= total {
+                    break;
+                }
+            }
             anyhow::ensure!(
                 chain_s.contains("plugin_bootstrap"),
                 "审计链缺 plugin_bootstrap 记录（proposed/installed 未入链）: {}",

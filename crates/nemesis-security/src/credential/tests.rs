@@ -1743,3 +1743,114 @@ fn test_bug_20261208_070_template_pair_and_db_authority_boundaries() {
         "全为示意 PEM 的 SA 模板仍应豁免"
     );
 }
+
+// ── 看板 AssetTokenBundle 协议字段豁免（2026-12-12 U5 图像全链回归）──
+//
+// 事故机理：secret_assignment 键名引号化（BUG-20261212-078）后，
+// board_asset publish 工具输出的协议字段 `"asset_token":"<HMAC>"` 被
+// 误脱敏（匹配段 `token":"<值>"` → `"asset_[REDACTED_CREDENTIAL],`）
+// → JSON 损坏 → LLM 原样内嵌交付评论 → A 端 bundle serde 解析失败 →
+// 评审静默回落文本线 → 资产文件永不取回（U5 失败签名）。asset_token
+// 是设计内取货凭据（HMAC+过期），唯一传输路径就是工具输出文本，脱敏
+// 即物理打断资产交付链——豁免双闸：匹配段紧邻前缀 `asset_` + whole
+// 含 `"asset_ref"`（bundle 语境）。
+
+/// 真实 UAT 事故同形 bundle（AssetTokenBundle serde 序列化形态）。
+fn uat_asset_bundle_json() -> String {
+    r#"{"asset_ref":"ui.png","asset_token":"a3f9c2e81b7d4f6a9c0e5b8d2f4a6c8e1d5b","expires_at":1797092503,"node_url":"http://127.0.0.1:37305","node_id":"node-laptop-mbrq578q","sha256":"3220fc9e1a8b4c2d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5","size":69}"#.to_string()
+}
+
+#[test]
+fn test_board_asset_bundle_token_not_flagged() {
+    let scanner = Scanner::new(true, "block");
+    let bundle = uat_asset_bundle_json();
+    assert!(
+        !scanner.scan_content(&bundle).has_matches,
+        "bundle 协议字段 asset_token 是设计内取货凭据，脱敏即打断资产交付链: {:?}",
+        scanner
+            .scan_content(&bundle)
+            .matches
+            .iter()
+            .map(|m| &m.pattern_name)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_board_asset_bundle_redact_preserves_token() {
+    let scanner = Scanner::new(true, "block");
+    let bundle = uat_asset_bundle_json();
+    assert_eq!(
+        scanner.redact_content(&bundle),
+        bundle,
+        "redact 面 bundle 必须逐字节保真（token 保真 = A 端 serde 可解析）"
+    );
+}
+
+#[test]
+fn test_bare_asset_token_without_bundle_context_still_flagged() {
+    let scanner = Scanner::new(true, "block");
+    let bare = r#"asset_token = "a3f9c2e81b7d4f6a9c0e5b8d2f4a6c8e1d5b""#;
+    assert!(
+        scanner.scan_content(bare).has_matches,
+        "裸 asset_token 赋值（无 bundle 语境）必须照常拦截"
+    );
+    assert!(
+        scanner
+            .redact_content(bare)
+            .contains("[REDACTED_CREDENTIAL]"),
+        "裸 asset_token 赋值 redact 面必须打码"
+    );
+}
+
+#[test]
+fn test_bundle_context_does_not_shield_other_real_secrets() {
+    // 语境闸只豁免 asset_ 前缀匹配段；同场真实口令仍拦。
+    let scanner = Scanner::new(true, "block");
+    let mixed = concat!(
+        r#"{"asset_ref":"ui.png","asset_token":"a3f9c2e81b7d4f6a9c0e5b8d2f4a6c8e1d5b","expires_at":1797092503}"#,
+        "\npassword = \"Kj8nR2pQ9wZ5x\"",
+    );
+    let r = scanner.scan_content(mixed);
+    assert!(
+        r.matches
+            .iter()
+            .any(|m| m.pattern_name == "secret_assignment"),
+        "bundle 语境不得掩护同场真实口令: {:?}",
+        r.matches
+            .iter()
+            .map(|m| &m.pattern_name)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_quoted_asset_token_key_bundle_form_not_flagged() {
+    // 078 引号键形态 `"asset_token": "…"`（带空格）同享豁免——前缀闸
+    // 看的是匹配段起点前的键名残余，与键名引号/空格形态无关。
+    let scanner = Scanner::new(true, "block");
+    let quoted =
+        r#"{ "asset_ref": "ui.png", "asset_token": "a3f9c2e81b7d4f6a9c0e5b8d2f4a6c8e1d5b" }"#;
+    assert!(
+        !scanner.scan_content(quoted).has_matches,
+        "引号键 bundle 形态必须豁免: {:?}",
+        scanner
+            .scan_content(quoted)
+            .matches
+            .iter()
+            .map(|m| &m.pattern_name)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_scan_tool_output_bundle_publish_clean() {
+    // 工具输出面（B 端 board_asset publish 路径 = U5 事故现场）：
+    // scan_tool_output 必须判 clean（WARN 计数 0 = LLM 收到完整 bundle）。
+    let scanner = Scanner::new(true, "block");
+    let result = scanner.scan_tool_output("board_asset", &uat_asset_bundle_json());
+    assert!(
+        !result.has_matches,
+        "publish 输出面必须 clean（clean 才不附脱敏注记）"
+    );
+}
