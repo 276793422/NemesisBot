@@ -1782,3 +1782,74 @@ fn server_start_override_merges_per_section() {
     // 非对象形态 = 诚实 Err。
     assert!(crate::resolved_face_cfgs(&base, "[1,2]").is_err());
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261213-016 / BUG-20261213-017 回归锁
+// ---------------------------------------------------------------------------
+
+/// BUG-20261213-017：read_line_bounded 只剥一行终止符（LF + 紧邻 CR）——
+/// 旧形态剥光全部尾部 CR，SMTP DATA 载荷内容自身的尾 CR 被静默吞掉。
+#[tokio::test]
+async fn read_line_bounded_strips_single_terminator_only() {
+    use crate::smtp_server::{LineRead, read_line_bounded};
+    fn line_of(lr: LineRead, what: &str) -> String {
+        match lr {
+            LineRead::Line(s) => s,
+            LineRead::OverLong => panic!("{what}: 意外超限"),
+            LineRead::BadEncoding => panic!("{what}: 意外非UTF-8"),
+            LineRead::Dead => panic!("{what}: 意外连接死"),
+        }
+    }
+    let data: &[u8] = b"abc\r\r\nsecond\r\n3\nlast-no-terminator";
+    let mut r = BufReader::new(data);
+    let s1 = line_of(read_line_bounded(&mut r, 2048, None).await, "首行");
+    assert_eq!(s1, "abc\r", "载荷内容尾 CR 必须保留: {s1:?}");
+    let s2 = line_of(read_line_bounded(&mut r, 2048, None).await, "次行");
+    assert_eq!(s2, "second", "普通 CRLF 行剥单对: {s2:?}");
+    let s3 = line_of(read_line_bounded(&mut r, 2048, None).await, "三行");
+    assert_eq!(s3, "3", "裸 LF 行归一: {s3:?}");
+    // EOF 无终止符残行 = Dead（不投递，原语义保持）。
+    match read_line_bounded(&mut r, 2048, None).await {
+        LineRead::Dead => {}
+        LineRead::Line(s) => panic!("EOF 残行应 Dead: {s:?}"),
+        LineRead::OverLong => panic!("EOF 残行应 Dead: 意外超限"),
+        LineRead::BadEncoding => panic!("EOF 残行应 Dead: 意外非UTF-8"),
+    }
+}
+
+/// BUG-20261213-016：POP3 全部 -ERR 应答必须 CRLF 结尾（RFC 1939 §2）——
+/// 9 位点裸 LF 字面量按 CRLF 分帧的严格客户端会失步（错误行不被终结）。
+#[tokio::test]
+async fn pop3_err_responses_end_with_crlf() {
+    let (_dir, store) = temp_store();
+    seed_two_mailboxes(&store);
+    let (port, _tx) = spawn_pop3(store, "").await;
+    let (mut r, mut w) = pop3_session(port).await;
+    let _ = recv_line(&mut r).await; // +OK greeting
+
+    // 逐路径打一遍原裸 LF 位点（RETR/DELE/LIST/UIDL 的 no-such + TOP 两种
+    // 参数错 + RETR/TOP 的 unreadable 不可达（库内信在）——错误行字节面断言）。
+    for cmd in [
+        "RETR 999",
+        "DELE 999",
+        "LIST 999",
+        "UIDL 999",
+        "TOP 1",
+        "TOP abc 1",
+        "TOP 1 abc",
+    ] {
+        send_line(&mut w, cmd).await;
+        let mut raw = String::new();
+        r.read_line(&mut raw).await.expect("read err line");
+        assert_eq!(
+            raw.matches('\n').count(),
+            1,
+            "单行应答不得内嵌裸 LF（{cmd}）: {raw:?}"
+        );
+        assert!(
+            raw.ends_with("\r\n"),
+            "POP3 -ERR 应答必须 CRLF 结尾（{cmd}）: {raw:?}"
+        );
+        assert!(raw.starts_with("-ERR"), "应答应为 -ERR（{cmd}）: {raw:?}");
+    }
+}

@@ -258,7 +258,10 @@ pub(crate) async fn read_line_bounded<R: tokio::io::AsyncRead + Unpin>(
     let Ok(mut s) = String::from_utf8(buf) else {
         return LineRead::BadEncoding;
     };
-    while s.ends_with('\n') || s.ends_with('\r') {
+    // BUG-20261213-017：剥 CRLF 对的 CR 部分（行终止符 \n 在读取循环已消费
+    // 不进 buf）——旧形态剥光全部尾 CR，SMTP DATA 载荷内容自身的尾 CR 被静默
+    // 吞掉（载荷保真：wire "x\r\r\n" 内容 = "x\r"）。
+    if s.ends_with('\r') {
         s.pop();
     }
     LineRead::Line(s)
