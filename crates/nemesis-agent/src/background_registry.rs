@@ -1652,6 +1652,9 @@ pub struct BackgroundStartTool {
     registry: Arc<BackgroundProcessRegistry>,
     /// editor 开关（Full Access）围栏闸（见 [`crate::loop_tools::EditorGate`]）。
     editor_gate: Option<crate::loop_tools::EditorGate>,
+    /// exec 家族 deny 门（BUG-20261212-086）：None = 旧行为（基线/既有
+    /// 测试构造——零评估字节不变；registry 生产装配注入共享门）。
+    deny_gate: Option<std::sync::Arc<crate::loop_tools::ExecFamilyDenyGate>>,
 }
 
 impl BackgroundStartTool {
@@ -1661,7 +1664,17 @@ impl BackgroundStartTool {
             restrict,
             registry,
             editor_gate: None,
+            deny_gate: None,
         }
+    }
+
+    /// exec 家族 deny 门链式注入（BUG-20261212-086）。None = 旧行为。
+    pub(crate) fn with_deny_gate(
+        mut self,
+        gate: std::sync::Arc<crate::loop_tools::ExecFamilyDenyGate>,
+    ) -> Self {
+        self.deny_gate = Some(gate);
+        self
     }
 
     /// editor 开关（Full Access）围栏闸链式注入（registry 从
@@ -1717,6 +1730,12 @@ impl Tool for BackgroundStartTool {
             .get("command")
             .and_then(|v| v.as_str())
             .ok_or("Missing 'command' argument")?;
+        // BUG-20261212-086：deny 词表家族执法——command 直入 shell 的
+        // 兄弟面此前零评估零留痕（与 exec/run_script/run_checks 同一
+        // 真相源同一收口）。
+        if let Some(gate) = &self.deny_gate {
+            gate.check(command)?;
+        }
         let cwd = resolve_cwd(
             &self.workspace,
             self.restrict,

@@ -813,6 +813,14 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         .and_then(|b| b.editor_gate.clone());
 
     // Exec tool + Async exec tool (mirrors Go's ExecTool + AsyncExecTool).
+    // exec 家族 deny 门（BUG-20261212-086）：与 ExecTool 同一 config path
+    // + 同一审计钩子的共享门——run_script/run_checks/background_start 三
+    // 生产兄弟对齐词表执法 + timeout 部署帽（087）。函数级构造：两个注册
+    // 块（exec 族块 + background 块）共享同一实例。
+    let family_deny_gate = std::sync::Arc::new(ExecFamilyDenyGate::new(
+        config.exec_config_path.clone(),
+        config.deny_audit_hook.clone(),
+    ));
     if let Some(ref workspace) = config.workspace {
         // exec 族围栏**恒上膛**：restrict 硬编码 true，不受 config
         // agents.defaults.restrict_to_workspace 控制——部署改 config 关
@@ -926,7 +934,12 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         // node's output contract.
         tools.insert(
             "run_script".to_string(),
-            Box::new(RunScriptTool::new(workspace, restrict).with_editor_gate(editor_gate.clone())),
+            Box::new(
+                RunScriptTool::new(workspace, restrict)
+                    .with_editor_gate(editor_gate.clone())
+                    // BUG-20261212-086/087：家族 deny 门（词表执法 + timeout 帽）。
+                    .with_deny_gate(std::sync::Arc::clone(&family_deny_gate)),
+            ),
         );
 
         // Bootstrap completion tool — deletes BOOTSTRAP.md after initialization.
@@ -940,7 +953,11 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         // should contain it; plan mode blocks it via the same derivation).
         tools.insert(
             "run_checks".to_string(),
-            Box::new(RunChecksTool::new(workspace)),
+            Box::new(
+                // BUG-20261212-086：家族 deny 门（阶段命令词表执法）。
+                RunChecksTool::new(workspace)
+                    .with_deny_gate(std::sync::Arc::clone(&family_deny_gate)),
+            ),
         );
     }
 
@@ -961,7 +978,9 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
             "background_start".to_string(),
             Box::new(
                 BackgroundStartTool::new(workspace, restrict, Arc::clone(registry))
-                    .with_editor_gate(editor_gate.clone()),
+                    .with_editor_gate(editor_gate.clone())
+                    // BUG-20261212-086：家族 deny 门（command 词表执法）。
+                    .with_deny_gate(std::sync::Arc::clone(&family_deny_gate)),
             ),
         );
         tools.insert(

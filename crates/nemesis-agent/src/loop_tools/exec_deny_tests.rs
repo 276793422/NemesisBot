@@ -542,3 +542,141 @@ fn b122_deny_flag_sequence_and_long_option_bypass_forms() {
     );
     assert!(t.deny_hit("ls -la /tmp").is_none());
 }
+
+// ===== BUG-20261212-086：exec 家族 deny 门（run_script / run_checks /
+// background_start 三生产兄弟对齐词表执法——危险闸 UI 是「工具执行
+// 词表」全家口径，旧形态仅 exec 单点执法）=====
+
+fn family_gate() -> std::sync::Arc<ExecFamilyDenyGate> {
+    std::sync::Arc::new(ExecFamilyDenyGate::new(None, None))
+}
+
+#[tokio::test]
+async fn run_script_family_deny_blocks_destructive_script() {
+    let t = RunScriptTool::new("/tmp/ws", true).with_deny_gate(family_gate());
+    let args = serde_json::json!({
+        "interpreter": "python",
+        "script": "import os\nos.system('rm -rf build/')"
+    })
+    .to_string();
+    let err = t.execute(&args, &ctx()).await.unwrap_err();
+    assert!(
+        err.contains("deny rule"),
+        "run_script 必须被家族 deny 门拦截: {err}"
+    );
+
+    // 对照：无门构造 = 旧行为（不走 deny 拒绝——落 resolve_cwd/spawn
+    // 类失败，错误形态不同）。
+    let plain = RunScriptTool::new("/tmp/ws", true);
+    let err2 = plain.execute(&args, &ctx()).await.unwrap_err();
+    assert!(
+        !err2.contains("deny rule"),
+        "无门构造不得走 deny 拒绝: {err2}"
+    );
+}
+
+#[tokio::test]
+async fn background_start_family_deny_blocks_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = std::sync::Arc::new(BackgroundProcessRegistry::new());
+    let t = BackgroundStartTool::new(dir.path().to_string_lossy().as_ref(), true, registry)
+        .with_deny_gate(family_gate());
+    let args = serde_json::json!({ "command": "rm -rf build/" }).to_string();
+    let err = t.execute(&args, &ctx()).await.unwrap_err();
+    assert!(
+        err.contains("deny rule"),
+        "background_start 必须被家族 deny 门拦截: {err}"
+    );
+}
+
+#[tokio::test]
+async fn run_checks_filter_metachar_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = RunChecksTool::new(dir.path().to_string_lossy().as_ref());
+    for bad in ["foo & calc", "TestA|TestB", "x; y", "a>b", "x'y"] {
+        let args = serde_json::json!({ "scope": "test", "filter": bad }).to_string();
+        let err = t.execute(&args, &ctx()).await.unwrap_err();
+        assert!(
+            err.contains("shell metacharacter"),
+            "filter `{bad}` 必须被元字符闸拒绝: {err}"
+        );
+    }
+    // 纯过滤词通过元字符闸（落 eco 探测诚实报错——不同错误形态）。
+    let args = serde_json::json!({ "scope": "test", "filter": "TestFoo" }).to_string();
+    let err = t.execute(&args, &ctx()).await.unwrap_err();
+    assert!(
+        err.contains("No recognizable project"),
+        "纯过滤词必须过元字符闸: {err}"
+    );
+}
+
+#[tokio::test]
+async fn run_checks_family_deny_blocks_stage_command() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    // 临时 config：自定义词表整表替换为拦一切 cargo 命令（热读同源）。
+    let cfg = serde_json::json!({
+        "tools": {
+            "exec": {
+                "enable_deny_patterns": true,
+                "custom_deny_patterns": ["\\bcargo\\b"]
+            }
+        }
+    });
+    let cfg_path = dir.path().join("family_gate_cfg.json");
+    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+    let gate = std::sync::Arc::new(ExecFamilyDenyGate::new(Some(cfg_path), None));
+    let t = RunChecksTool::new(dir.path().to_string_lossy().as_ref()).with_deny_gate(gate);
+    let args = serde_json::json!({ "scope": "build" }).to_string();
+    let err = t.execute(&args, &ctx()).await.unwrap_err();
+    assert!(
+        err.contains("deny rule"),
+        "阶段命令必须过家族 deny 门: {err}"
+    );
+}
+
+// ===== BUG-20261212-087：run_script timeout 部署帽（旁路 estop 残留
+// 窗口）=====
+
+#[tokio::test]
+async fn run_script_timeout_clamped_by_deployment_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = serde_json::json!({
+        "tools": { "exec": { "max_timeout_secs": 1 } }
+    });
+    let cfg_path = dir.path().join("cap_cfg.json");
+    std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+    let gate = std::sync::Arc::new(ExecFamilyDenyGate::new(Some(cfg_path), None));
+    assert_eq!(
+        gate.max_timeout_secs(),
+        1,
+        "帽热读（tools.exec.max_timeout_secs）"
+    );
+
+    let t = RunScriptTool::new(dir.path().to_string_lossy().as_ref(), true).with_deny_gate(gate);
+    // 平台 sleep：请求 timeout=10、帽=1——无帽时 elapsed≈8s（脚本自然
+    // 结束），有帽必须 ~1s 内收编/终止。
+    let (interpreter, script) = if cfg!(windows) {
+        ("cmd", "ping -n 9 127.0.0.1 >nul")
+    } else {
+        ("sleep", "8")
+    };
+    let args = serde_json::json!({
+        "interpreter": interpreter,
+        "flag": "",
+        "script": script,
+        "timeout": 10
+    })
+    .to_string();
+    let started = std::time::Instant::now();
+    let _ = t.execute(&args, &ctx()).await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "部署帽必须生效（期望 ~1s 收尾，无帽 = ~8s）: elapsed={elapsed:?}"
+    );
+}
