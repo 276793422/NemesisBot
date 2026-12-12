@@ -1624,6 +1624,23 @@ fn wait_box_deleted(box_root: &Path, max: std::time::Duration) {
 fn monitor_dll_path() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("resolve current exe for monitor DLL lookup")?;
     let exe_dir = exe.parent().context("exe has no parent dir")?;
+    // Dev shape fallback: compile-time repo path (CARGO_MANIFEST_DIR is
+    // <repo>/nemesisbot, one level up = repo root).
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("plugins")
+        .join("plugin-eval-monitor")
+        .join("target")
+        .join("release")
+        .join("eval_monitor_dll.dll");
+    monitor_dll_path_in(exe_dir, &dev)
+}
+
+/// 路径裁决纯核（BUG-20261212-059）：双路径注入（exe 目录 + 仓库 DLL），
+/// 测试可在临时目录密封构造部署/开发四形态——不依赖机器真实构建残留
+/// （旧测试断言「仓库 DLL 未构建」前提，被本机构建残留打破 = 假红）。
+#[cfg(target_os = "windows")]
+fn monitor_dll_path_in(exe_dir: &std::path::Path, dev_dll: &std::path::Path) -> Result<PathBuf> {
     let deployed_dir = exe_dir.join("plugins");
 
     if deployed_dir.is_dir() {
@@ -1642,16 +1659,9 @@ fn monitor_dll_path() -> Result<PathBuf> {
     }
 
     // Dev shape: no plugins/ next to the exe — fall back to the compile-time
-    // repo path (CARGO_MANIFEST_DIR is <repo>/nemesisbot, one level up = repo root).
-    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("plugins")
-        .join("plugin-eval-monitor")
-        .join("target")
-        .join("release")
-        .join("eval_monitor_dll.dll");
-    if dev.exists() {
-        return Ok(dev);
+    // repo path.
+    if dev_dll.exists() {
+        return Ok(dev_dll.to_path_buf());
     }
     bail!(
         "monitor DLL not found (looked at: {} and the compile-time repo path). \
