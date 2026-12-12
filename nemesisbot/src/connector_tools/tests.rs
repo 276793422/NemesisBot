@@ -4482,3 +4482,67 @@ http = { method = "GET", path = "/report" }
             );
         });
 }
+
+/// BUG-20261212-065 回归：高危 op 信任警示臂三态。原条件 `trust == Unsigned`
+/// 漏掉 Community（签名者不在信任库——原文案声称覆盖的形态），未知签名者
+/// connector 的高危 op 与 verified 零摩擦差异。根修后：verified 免警示；
+/// unsigned/community 各自文案。无 confirm 的高危 op 使 force_approval 单因子
+/// 来自信任警示臂（断言不被 confirm 文案污染）。
+#[cfg(feature = "security")]
+const HIGH_OP_MANIFEST: &str = r#"
+[connector]
+id = "r17-sign"
+name = "R6017 信任警示回归"
+version = "0.1.0"
+kind = "local"
+
+[[op]]
+id = "high_move"
+intent = ["高危动作"]
+risk = "high"
+class = "write"
+tool = "exec"
+args_schema = { type = "object", required = ["command"], properties = { command = { type = "string" } } }
+"#;
+
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn test_operation_override_trust_warning_covers_community() {
+    use nemesis_connectors::signing::{
+        TrustLevel, generate_key_pair, sign_connector_dir, workspace_trust_store,
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    write_connector(ws, "r17-sign", HIGH_OP_MANIFEST);
+    let tool = invoke_tool(ws, &ws.join("config.json"));
+    let args = r#"{"connector":"r17-sign","op":"high_move"}"#;
+
+    // ① unsigned：警示「未经签名验证」
+    let o = tool.operation_override(args).expect("unsigned override");
+    let f = o.force_approval.expect("unsigned high op 必带信任警示");
+    assert!(f.contains("未经签名验证"), "{f}");
+
+    // ② 未知密钥签名（合法签名、公钥不在信任库）→ community：警示
+    //    「签名者不在信任库」（BUG-20261212-065 根修——修复前此臂 None）
+    let kp = generate_key_pair().expect("keygen");
+    sign_connector_dir(&ws.join("connectors").join("r17-sign"), &kp.private_key).expect("sign");
+    let o = tool.operation_override(args).expect("community override");
+    let f = o
+        .force_approval
+        .expect("community high op 必带信任警示（BUG-20261212-065：修复前零警示）");
+    assert!(f.contains("签名者不在信任库"), "{f}");
+    assert!(
+        !f.contains("未经签名验证"),
+        "community 不得混用 unsigned 文案: {f}"
+    );
+
+    // ③ 公钥入信任库（verified）→ 高危 op 无信任警示
+    let store = workspace_trust_store(ws);
+    store.add_key(&kp.public_key, "r17-signer", TrustLevel::Verified);
+    let o = tool.operation_override(args).expect("verified override");
+    assert!(
+        o.force_approval.is_none(),
+        "verified high op 无信任警示，got: {:?}",
+        o.force_approval
+    );
+}

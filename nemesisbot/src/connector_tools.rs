@@ -840,10 +840,23 @@ impl Tool for ConnectorInvokeTool {
                     )
                 });
                 if matches!(op.risk, RiskLevel::High | RiskLevel::Critical)
-                    && trust == nemesis_connectors::signing::ConnectorTrust::Unsigned
+                    && trust != nemesis_connectors::signing::ConnectorTrust::Verified
                 {
-                    let warn = "⚠ 该 connector 未经签名验证（无 connector.toml.sig 或签名者不在信任库）\
-                         ——请自行确认来源可信";
+                    // BUG-20261212-065：警示臂原条件 `trust == Unsigned` 漏掉
+                    // Community（签名者不在信任库）——未知签名者 connector 的
+                    // 高危 op 与 verified 零摩擦差异，而文案声称覆盖该形态。
+                    // 现 verified 免警示；Unsigned/Community 按信任级分文案
+                    // （Unsigned=无签名，Community=签名完整但身份未收录）。
+                    let warn = match trust {
+                        nemesis_connectors::signing::ConnectorTrust::Unsigned => {
+                            "⚠ 该 connector 未经签名验证（无 connector.toml.sig）\
+                         ——请自行确认来源可信"
+                        }
+                        _ => {
+                            "⚠ 该 connector 签名者不在信任库（community 级：签名完整但身份未 \
+                         verified）——请自行确认来源可信"
+                        }
+                    };
                     force = Some(match force {
                         Some(f) => format!("{f}；{warn}"),
                         None => warn.to_string(),
@@ -1088,9 +1101,12 @@ impl ConnectorInvokeTool {
             self.maybe_push_card(context, &c, op, &r, &cfg).await;
             return (
                 Err(honest_err(format!(
-                    "⛔ TRUST: connector `{}` 未经签名验证（无 connector.toml.sig 或签名者不在信任库）\
-                     ——require_signed=true 拒绝执行。本地自签开发请 `connector trust` 自己的公钥，\
-                     或显式关闭该闸",
+                    // BUG-20261212-065：本闸按 config 声明只拒 unsigned（community
+                    // 放行是「本地自签开发」合法场景）——文案不得声称覆盖
+                    // 「签名者不在信任库」（该形态在此放行，警示在审批卡）。
+                    "⛔ TRUST: connector `{}` 未经签名验证（无 connector.toml.sig）\
+                     ——require_signed=true 拒绝执行 unsigned 清单。请 `connector sign` \
+                     签名并 `connector trust` 公钥，或显式关闭该闸",
                     c.id
                 ))),
                 Some(r),
