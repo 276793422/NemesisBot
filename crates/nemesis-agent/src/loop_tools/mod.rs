@@ -197,6 +197,10 @@ mod exec_cwd_base_tests;
 // / 帽内行为不变 / 分段切片回归。
 #[cfg(test)]
 mod fs_read_cap_tests;
+// list_dir 组装帽（BUG-20261212-088）：超条目帽截断 + 尾注记 +
+// 帽内行为不变。
+#[cfg(test)]
+mod fs_list_cap_tests;
 // todowrite 全量提交语义 + 原子落盘 + TodoUpdated 广播 +
 // 安全管线放行 + tier 供给测试。
 #[cfg(test)]
