@@ -192,23 +192,26 @@ impl CodexCliProvider {
                 }
                 "turn.completed" => {
                     if let Some(u) = event.usage {
+                        // 负值钳 0（BUG-20261212-072，HTTP lane extract_usage
+                        // 同款敌意防御横扫补齐）：分量字段与 total 同防，
+                        // 饱和加此前只护了 total 自身。
+                        let input = u.input_tokens.max(0);
+                        let output = u.output_tokens.max(0);
+                        let cached = u.cached_input_tokens.max(0);
                         // CLI JSONL 的 input_tokens 与 cached_input_tokens 是
                         // 加法语义（input 不含缓存）。按账本不变量归一：prompt
                         // = 纯输入原样透传，缓存读单列（不再折进 prompt——
                         // 旧行为是为迁就「计价 input 含缓存总量」旧公式）。
-                        let prompt = u.input_tokens;
                         usage = Some(UsageInfo {
-                            prompt_tokens: prompt,
-                            completion_tokens: u.output_tokens,
+                            prompt_tokens: input,
+                            completion_tokens: output,
                             // 饱和加：CLI stdout JSONL 外部可控，i64::MAX
                             // 级上报裸加 debug panic / release 负值流入计价
                             // （BUG-20261119-175）。
-                            total_tokens: prompt
-                                .saturating_add(u.cached_input_tokens)
-                                .saturating_add(u.output_tokens),
-                            cached_tokens: Some(u.cached_input_tokens),
+                            total_tokens: input.saturating_add(cached).saturating_add(output),
+                            cached_tokens: Some(cached),
                             cache_creation_tokens: None,
-                            cache_read_tokens: Some(u.cached_input_tokens),
+                            cache_read_tokens: Some(cached),
                         });
                     }
                 }
