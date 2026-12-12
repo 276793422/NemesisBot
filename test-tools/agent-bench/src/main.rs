@@ -1062,9 +1062,14 @@ async fn main() -> Result<()> {
         card.bench_wall_secs
     );
 
-    if exit_code != 0 {
-        std::process::exit(exit_code);
-    }
+    // BUG-20261212-057：无条件 process::exit 收尾（BUG-20261210-034 同款
+    // 家族——当时注释点名 cluster-uat/agent-bench，cluster-uat 已改而本位
+    // 点漏改）。成功路径正常返回会 unwind 析构套件级 TestWorkspace，触发
+    // TrackedTempDir 的 UNEXPECTED-WS-DROP 法证守卫（假阳性）并永久保留
+    // 现场树（每次绿跑泄漏 %TEMP% 工作区）。
+    std::process::exit(exit_code);
+
+    #[allow(unreachable_code)]
     Ok(())
 }
 
