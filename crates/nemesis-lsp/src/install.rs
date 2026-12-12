@@ -167,15 +167,19 @@ async fn run_process(
     let err_task =
         tokio::spawn(async move { nemesis_utils::pipe_cap::drain_capped_async(stderr).await });
 
-    let status = tokio::time::timeout(timeout, child.wait())
-        .await
-        .map_err(|_| {
-            format!(
-                "install timed out after {}s（命令仍在后台会被杀掉；网络慢可重试）",
+    // BUG-20261213-019：超时分支必须**树杀**——kill_on_drop 只收直接子
+    // 进程，Windows 上 npm 两命令经 `cmd /C` shim 包装，孙进程 node 会被
+    // 孤儿化继续跑安装（manager.rs 会话驱逐同款 kill_tree 纪律）。
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => status.map_err(|e| format!("wait failed: {e}"))?,
+        Err(_) => {
+            crate::manager::kill_tree(&mut child).await;
+            return Err(format!(
+                "install timed out after {}s（命令树已被杀掉；网络慢可重试）",
                 timeout.as_secs()
-            )
-        })?
-        .map_err(|e| format!("wait failed: {e}"))?;
+            ));
+        }
+    };
 
     let mut combined = out_task.await.unwrap_or_default();
     combined.extend_from_slice(&err_task.await.unwrap_or_default());

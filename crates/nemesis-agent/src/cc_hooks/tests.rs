@@ -3151,3 +3151,59 @@ fn add_session_hook_overflow_id_errs() {
     assert!(err.contains("耗尽"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// BUG-20261213-020：hook 超时必须**树杀**——`cmd /C` shim 只被
+/// kill_on_drop 收走，孙进程（hook 脚本本体）会孤儿化继续跑。夹具：命令
+/// 拉 powershell（命令行带唯一标记）长睡，超时后按标记查 CIM——孙进程
+/// 必须已不在。
+#[cfg(windows)]
+#[tokio::test]
+async fn hook_timeout_kills_process_tree() {
+    let marker = format!(
+        "nb-hook-tree-{:x}-{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let command = format!("powershell -NoProfile -Command \"'{marker}'; Start-Sleep -Seconds 90\"");
+    let outcome =
+        crate::cc_hooks::run_hook_script(&command, 3, "{}", std::path::Path::new(".")).await;
+    assert!(outcome.timed_out, "outcome: {:?}", outcome);
+    // 先清场再断言（红跑也不留孤儿）。
+    let leftovers = pids_with_marker(&marker).await;
+    for pid in &leftovers {
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000)
+            .status()
+            .await;
+    }
+    assert!(
+        leftovers.is_empty(),
+        "hook 超时后孙进程必须已被树杀，残留 PID: {leftovers:?}"
+    );
+}
+
+/// 命令行含 `marker` 的存活进程 PID（检测器自身排除——它的命令行也含标记）。
+#[cfg(windows)]
+async fn pids_with_marker(marker: &str) -> Vec<u32> {
+    let script = format!(
+        "Get-CimInstance Win32_Process -Filter \"CommandLine LIKE '%{marker}%'\" | ForEach-Object {{ $_.ProcessId }}"
+    );
+    let child = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .creation_flags(0x0800_0000)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn detector");
+    let self_pid = child.id();
+    let out = child.wait_with_output().await.expect("detector output");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .filter(|p| Some(*p) != self_pid)
+        .collect()
+}

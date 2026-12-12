@@ -1176,16 +1176,44 @@ pub async fn run_hook_script(
         });
     }
 
-    let fut = child.wait_with_output();
-    match tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), fut).await {
-        Ok(Ok(out)) => ScriptOutcome {
-            code: out.status.code(),
-            // 解码走单一真相源（BUG-20261115-034）：hook 经 cmd /C 无控制台
-            // 管道执行，cmd 内建/控制台工具输出按 OEM 码页产出。
-            stdout: nemesis_utils::child_decode::decode_child_output(&out.stdout),
-            stderr: nemesis_utils::child_decode::decode_child_output(&out.stderr),
-            timed_out: false,
-        },
+    // BUG-20261213-020：超时臂**树杀**。child 句柄必须留在本地（wait
+    // future 只可变借用）：kill_on_drop 在 future drop 时才触发且只收直接
+    // 子进程（Windows 上是 cmd shim），孙进程（hook 脚本本体）会孤儿化
+    // 继续跑；树杀必须发生在 child 仍存活时（taskkill /T 从父进程下行）。
+    // stdout/stderr 排水独立任务（替代 wait_with_output——它按值吃掉
+    // child，超时臂拿不到句柄）。
+    let hook_pid = child.id();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut v = Vec::new();
+        if let Some(mut p) = stdout {
+            let _ = p.read_to_end(&mut v).await;
+        }
+        v
+    });
+    let err_task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut v = Vec::new();
+        if let Some(mut p) = stderr {
+            let _ = p.read_to_end(&mut v).await;
+        }
+        v
+    });
+    match tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), child.wait()).await {
+        Ok(Ok(status)) => {
+            let out = out_task.await.unwrap_or_default();
+            let err = err_task.await.unwrap_or_default();
+            ScriptOutcome {
+                code: status.code(),
+                // 解码走单一真相源（BUG-20261115-034）：hook 经 cmd /C 无控制台
+                // 管道执行，cmd 内建/控制台工具输出按 OEM 码页产出。
+                stdout: nemesis_utils::child_decode::decode_child_output(&out),
+                stderr: nemesis_utils::child_decode::decode_child_output(&err),
+                timed_out: false,
+            }
+        }
         Ok(Err(e)) => ScriptOutcome {
             code: None,
             stdout: String::new(),
@@ -1193,8 +1221,11 @@ pub async fn run_hook_script(
             timed_out: false,
         },
         Err(_) => {
-            // 超时：wait_with_output future 被 drop，kill_on_drop(true) 随之
-            // 杀掉子进程（future 拥有 child，drop 即 kill）。
+            // 超时：先树杀（child 仍在本地、尚未被 kill_on_drop 收走），
+            // 再收尾。tree_kill 对已死根的「not found」无害。
+            if let Some(pid) = hook_pid {
+                crate::background_registry::tree_kill(pid).await;
+            }
             ScriptOutcome {
                 code: None,
                 stdout: String::new(),

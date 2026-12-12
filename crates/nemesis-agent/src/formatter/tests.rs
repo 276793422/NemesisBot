@@ -381,3 +381,73 @@ async fn non_object_format_on_save_section_falls_back_silent() {
         );
     }
 }
+
+/// BUG-20261213-020：格式化器超时必须**树杀**——Windows 上 .cmd/.bat 工具
+/// 经 cmd /c shim 包装（std BatBadBut 形态），kill_on_drop 只收 shim，孙
+/// 进程孤儿化继续跑。夹具：tool = .cmd（同步拉 powershell 带唯一标记长睡
+/// ），超时后按标记查 CIM——孙进程必须已不在。
+#[cfg(windows)]
+#[tokio::test]
+async fn formatter_timeout_kills_process_tree() {
+    let marker = format!(
+        "nb-fmt-tree-{:x}-{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let tool = dir.path().join("tree_fmt.cmd");
+    std::fs::write(
+        &tool,
+        format!("@powershell -NoProfile -Command \"'{marker}'; Start-Sleep -Seconds 90\"\r\n"),
+    )
+    .unwrap();
+    let file = dir.path().join("x.rs");
+    std::fs::write(&file, "fn a(){}\n").unwrap();
+
+    let overrides = BTreeMap::from([("rs".to_string(), vec![tool.to_string_lossy().into_owned()])]);
+    let config_path = write_config(
+        dir.path(),
+        config_json(serde_json::json!(cfg_enabled(overrides)), None),
+    );
+    let out = format_on_save(Some(config_path), &file.to_string_lossy(), "wrote file").await;
+    assert_eq!(out, "wrote file", "超时必须静默");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn a(){}\n");
+    // 先清场再断言（红跑也不留孤儿）。
+    let leftovers = pids_with_marker(&marker).await;
+    for pid in &leftovers {
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000)
+            .status()
+            .await;
+    }
+    assert!(
+        leftovers.is_empty(),
+        "格式化器超时后孙进程必须已被树杀，残留 PID: {leftovers:?}"
+    );
+}
+
+/// 命令行含 `marker` 的存活进程 PID（检测器自身排除——它的命令行也含标记）。
+#[cfg(windows)]
+async fn pids_with_marker(marker: &str) -> Vec<u32> {
+    let script = format!(
+        "Get-CimInstance Win32_Process -Filter \"CommandLine LIKE '%{marker}%'\" | ForEach-Object {{ $_.ProcessId }}"
+    );
+    let child = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .creation_flags(0x0800_0000)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn detector");
+    let self_pid = child.id();
+    let out = child.wait_with_output().await.expect("detector output");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .filter(|p| Some(*p) != self_pid)
+        .collect()
+}

@@ -133,7 +133,8 @@ async fn run_install_missing_program_is_honest_error() {
     assert!(err.contains("nb-c6-no-such-binary"), "err: {err}");
 }
 
-/// 超时 = 诚实 Err（kill_on_drop 杀掉子进程）。平台孪生：
+/// 超时 = 诚实 Err（命令树被杀——树杀实证见
+/// `install_timeout_kills_process_tree`）。平台孪生：
 /// Windows `ping -n`、Unix `sleep`。
 #[cfg(windows)]
 #[tokio::test]
@@ -218,4 +219,74 @@ async fn run_process_captures_success() {
     .unwrap();
     assert!(out.success);
     assert!(out.output_tail.contains("nb-c6-ok"));
+}
+
+/// BUG-20261213-019：超时必须**树杀**——`kill_on_drop` 只收直接子进程，
+/// Windows 上 npm 类安装命令经 `cmd /C` shim 包装，孙进程（node）会被
+/// 孤儿化继续跑安装。夹具：`cmd /C powershell -Command "<标记>; Start-Sleep"`
+/// （孙进程命令行带唯一标记），超时后按标记查 CIM——孙进程必须已不在。
+#[cfg(windows)]
+#[tokio::test]
+async fn install_timeout_kills_process_tree() {
+    let marker = format!(
+        "nb-tree-{:x}-{:x}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let ps_script = format!("'{marker}'; Start-Sleep -Seconds 120");
+    let cmd = InstallCommand {
+        display: "cmd /C powershell Start-Sleep".into(),
+        program: "cmd".into(),
+        args: [
+            "/C",
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            ps_script.as_str(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+        needs_interactive: false,
+    };
+    let err = run_install(&cmd, Duration::from_secs(5)).await.unwrap_err();
+    assert!(err.contains("timed out"), "err: {err}");
+    // 先清场再断言（红跑也不留孤儿）。
+    let leftovers = pids_with_marker(&marker).await;
+    for pid in &leftovers {
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000)
+            .status()
+            .await;
+    }
+    assert!(
+        leftovers.is_empty(),
+        "超时后孙进程必须已被树杀，残留 PID: {leftovers:?}"
+    );
+}
+
+/// 命令行含 `marker` 的存活进程 PID（检测器自身排除——它的命令行也含标记）。
+#[cfg(windows)]
+async fn pids_with_marker(marker: &str) -> Vec<u32> {
+    let script = format!(
+        "Get-CimInstance Win32_Process -Filter \"CommandLine LIKE '%{marker}%'\" | ForEach-Object {{ $_.ProcessId }}"
+    );
+    let child = tokio::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .creation_flags(0x0800_0000)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn detector");
+    let self_pid = child.id();
+    let out = child.wait_with_output().await.expect("detector output");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .filter(|p| Some(*p) != self_pid)
+        .collect()
 }

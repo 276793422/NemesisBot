@@ -796,6 +796,16 @@ def handle(msg):
                 sys.stdout.buffer.flush()
             time.sleep(60)
             return
+        if MODE == "drain-partial":
+            # BUG-20261213-018：didOpen 后写**半帧**——头块声明 400 字节
+            # body，只发前 60 字节后沉默（活着但不再写）。drain 的 quiet 窗
+            # 超时落在读 body 中途：已消费的 60 字节随被取消的读 future
+            # 丢弃=流失步，必须按 StreamUnusable 驱逐（不得 Converged 留表）。
+            with send_lock:
+                sys.stdout.buffer.write(b"Content-Length: 400\r\n\r\n" + b"x" * 60)
+                sys.stdout.buffer.flush()
+            time.sleep(60)
+            return
         if MODE == "uri-normalize":
             # C3 回归（2026-09-05 实机根修）：服务器按 WHATWG 规范化回显
             # URI——rust-analyzer 真机实锤：Windows 盘符 `C:` → `c:`。
@@ -1418,6 +1428,40 @@ async fn c4_drain_broken_stream_evicts_session() {
         0,
         "drain 撞破坏流必须驱逐会话（request 路径 poisoning 同纪律）"
     );
+    let _ = mgr.shutdown_all().await;
+}
+
+/// red→green（BUG-20261213-018，drain 驱逐纪律的漏网臂）：drain 的 quiet
+/// 窗超时落在读消息**中途**（头块已读完、半 body 已离开 BufReader 随被
+/// 取消的读 future 丢弃）——流边界同样不可信，必须按 StreamUnusable
+/// 驱逐。旧实现只认读错误臂（Ok(Err)），超时臂一律按「继续等/已收敛」
+/// 处理，把毒化会话以 Converged 留在表里——下一次查询撞流失步按
+/// poisoning 响亮失败一次后才自愈。
+#[tokio::test]
+async fn drain_timeout_mid_read_evicts_session() {
+    let (dir, _path) = plant_fake_gopls("drain-partial");
+    let mgr = LspManager::new(Some(Duration::from_secs(3)), None);
+    let go = dir.path().join("main.go");
+
+    mgr.touch_file(&go).await.unwrap();
+    assert_eq!(mgr.session_count().await, 1);
+    // 首个 quiet 窗（100ms）即超时在半 body 上 → 立即驱逐返回（不等满
+    // max 5s 兜底）。
+    let t0 = std::time::Instant::now();
+    let _ = mgr.wait_for_diagnostics(&go, 100, 5_000).await;
+    assert!(
+        t0.elapsed() < Duration::from_millis(2_000),
+        "半帧中断必须立即驱逐返回，而非等满 max，实际 {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(
+        mgr.session_count().await,
+        0,
+        "窗口超时打断读中途的会话必须驱逐（流失步=毒化）"
+    );
+    // 驱逐后下一次查询透明重生（不得撞毒化流响亮失败一次）。
+    let out = mgr.query(LspOp::Hover, &go, 0, 0).await.unwrap();
+    assert!(out.contains("fake_hover_value"), "hover: {out}");
     let _ = mgr.shutdown_all().await;
 }
 

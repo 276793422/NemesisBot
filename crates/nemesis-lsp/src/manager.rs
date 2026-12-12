@@ -106,6 +106,10 @@ struct Inner {
     /// reap 时随 Inner 一起消失——新会话对空集合，下一个 touch 自然重发
     /// didOpen（服务器状态与新会话一致）。
     open_docs: HashMap<String, i64>,
+    /// 本会话累计从 stdout **消费**（离开 BufReader 缓冲、进入读 future
+    /// 局部缓冲）的字节数——BUG-20261213-018：取消中断读的半消费检测锚
+    /// （读 future 被超时取消时，其局部缓冲里的半行/半 body 随之丢弃）。
+    consumed: u64,
 }
 
 /// [`Session::drain_pushes`] 的结束原因。
@@ -247,9 +251,16 @@ impl Session {
             }
             let remaining = max.saturating_sub(start.elapsed());
             let window = quiet.min(remaining);
-            let got = {
+            // BUG-20261213-018：窗口超时可能落在读消息**中途**——头行半截/
+            // 半 body 已离开 BufReader、随被取消的读 future 一起丢弃，流
+            // 边界同样不可信。以 consumed 前后差检测：读被打断时只要有
+            // 字节被消费 = 失步（完整消息读完后的解析是同步段，不会挂起
+            // 在 Pending 上）。
+            let (got, partial) = {
                 let mut inner = self.inner.lock().await;
-                tokio::time::timeout(window, read_message(&mut inner)).await
+                let before = inner.consumed;
+                let got = tokio::time::timeout(window, read_message(&mut inner)).await;
+                (got, inner.consumed != before)
             };
             match got {
                 Ok(Ok(msg)) => match proto::classify(&msg, -1) {
@@ -282,6 +293,9 @@ impl Session {
                 // 不可信，按 [`DrainEnd::StreamUnusable`] 上抛由调用方
                 // 驱逐（与 request 路径 poisoning 臂同纪律）。
                 Ok(Err(_)) => return DrainEnd::StreamUnusable,
+                // BUG-20261213-018：超时打断在读中途（有字节已被消费后
+                // 丢弃）= 失步，同 StreamUnusable 纪律驱逐。
+                Err(_) if partial => return DrainEnd::StreamUnusable,
                 // 非空推送未到 → 继续等（冷启动/清屏后待真诊断，max 兜底；
                 // timeout 已耗掉整窗，continue 无自旋）。
                 Err(_) if !saw_nonempty_push => {}
@@ -311,8 +325,12 @@ async fn write_message(inner: &mut Inner, msg: &Value) -> Result<(), String> {
 /// Return shape matches `read_line`: the full line including `\n`
 /// (callers trim `\r\n` themselves). EOF with nothing buffered is a clean
 /// end-of-stream; EOF mid-line is the same transport family (the stream
-/// ended before the header block did).
-async fn read_header_line(reader: &mut BufReader<ChildStdout>) -> Result<String, String> {
+/// ended before the header block did). `consumed` 累加本次离开 BufReader
+/// 的字节数（取消中断检测锚，见 [`Inner::consumed`]）。
+async fn read_header_line(
+    reader: &mut BufReader<ChildStdout>,
+    consumed: &mut u64,
+) -> Result<String, String> {
     let mut buf: Vec<u8> = Vec::new();
     loop {
         let available = reader
@@ -330,6 +348,7 @@ async fn read_header_line(reader: &mut BufReader<ChildStdout>) -> Result<String,
             buf.extend_from_slice(&available[..=pos]);
             let len = buf.len();
             reader.consume(pos + 1);
+            *consumed += (pos + 1) as u64;
             if len > MAX_LSP_HEADER_LINE_BYTES {
                 return Err(format!(
                     "header line {len} bytes exceeds cap {MAX_LSP_HEADER_LINE_BYTES}"
@@ -340,6 +359,7 @@ async fn read_header_line(reader: &mut BufReader<ChildStdout>) -> Result<String,
         let n = available.len();
         buf.extend_from_slice(available);
         reader.consume(n);
+        *consumed += n as u64;
         if buf.len() > MAX_LSP_HEADER_LINE_BYTES {
             return Err(format!(
                 "header line {} bytes exceeds cap {MAX_LSP_HEADER_LINE_BYTES} (no newline)",
@@ -355,7 +375,7 @@ async fn read_message(inner: &mut Inner) -> Result<Value, String> {
     // Headers.
     let mut content_length: Option<usize> = None;
     loop {
-        let line = read_header_line(&mut inner.stdout).await?;
+        let line = read_header_line(&mut inner.stdout, &mut inner.consumed).await?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break; // end of headers
@@ -377,12 +397,25 @@ async fn read_message(inner: &mut Inner) -> Result<Value, String> {
             "Content-Length {len} exceeds cap {MAX_LSP_MESSAGE_BYTES}"
         ));
     }
+    // 分块读 + 逐块记入 consumed（不用 read_exact：它被取消时局部 body
+    // 缓冲里的已读字节随 future 丢弃而外部无从得知——BUG-20261213-018
+    // 的半消费检测需要精确进度）。
     let mut body = vec![0u8; len];
-    inner
-        .stdout
-        .read_exact(&mut body)
-        .await
-        .map_err(|e| format!("read body failed: {e}"))?;
+    let mut filled = 0usize;
+    while filled < len {
+        let n = inner
+            .stdout
+            .read(&mut body[filled..])
+            .await
+            .map_err(|e| format!("read body failed: {e}"))?;
+        if n == 0 {
+            return Err(format!(
+                "read body failed: server closed the stream mid-body ({filled}/{len} bytes)"
+            ));
+        }
+        filled += n;
+        inner.consumed += n as u64;
+    }
     serde_json::from_slice(&body).map_err(|e| format!("bad JSON body: {e}"))
 }
 
@@ -765,7 +798,8 @@ impl LspManager {
 /// on its own (observed with the fake-server tests: a hung shim-wrapped
 /// python kept the whole test process alive past its own sleep). Same
 /// lesson as the CLI-delegation layer's tree-kill.
-async fn kill_tree(child: &mut Child) {
+/// `pub(crate)`：install.rs 的超时分支同款消费（BUG-20261213-019）。
+pub(crate) async fn kill_tree(child: &mut Child) {
     #[cfg(windows)]
     if let Some(pid) = child.id() {
         let mut c = tokio::process::Command::new("taskkill");
@@ -828,6 +862,7 @@ async fn spawn_session(
             stdout: BufReader::new(stdout),
             next_id: 1,
             open_docs: HashMap::new(),
+            consumed: 0,
         }),
         diagnostics: std::sync::Mutex::new(HashMap::new()),
     };
