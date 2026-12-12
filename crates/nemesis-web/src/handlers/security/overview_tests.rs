@@ -357,9 +357,9 @@ fn credential_rules_snapshot_lists_builtin_names() {
     let resp = SecurityHandler::credential_rules();
     let rules = resp["rules"].as_array().unwrap();
     assert!(!rules.is_empty(), "内置规则表非空");
-    // §2.7 核实：OnceLock 静态表 35 条（drift 锁——增删规则同步改此数；
-    // 2026-12-12 合并带入 +3：openai_project_key/anthropic_key/openai_key
-    // sk- 三族）。
+    // §2.7 核实：OnceLock 静态表（drift 锁——增删规则同步改此数）。
+    // BUG-20261212-090：32 → 35（BUG-20261212-078 新增 OpenAI / Anthropic
+    // key 族三条值形态规则，锁数与三处「32 条」注释未随契约同步）。
     assert_eq!(rules.len(), 35);
     let names: Vec<&str> = rules
         .iter()
@@ -367,6 +367,10 @@ fn credential_rules_snapshot_lists_builtin_names() {
         .collect();
     assert!(names.contains(&"aws_access_key"));
     assert!(names.contains(&"secret_assignment"));
+    // BUG-20261212-078 新增三族在表（快照须列出，防回潮）。
+    assert!(names.contains(&"openai_project_key"));
+    assert!(names.contains(&"anthropic_key"));
+    assert!(names.contains(&"openai_key"));
     assert!(resp["note"].as_str().is_some_and(|s| !s.is_empty()));
 }
 

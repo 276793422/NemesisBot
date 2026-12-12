@@ -590,6 +590,17 @@ impl BoardWorkerConfig {
             }
         }
     }
+
+    /// 显式档解析（BUG-20261212-107，项目 loop 装配臂专用）：只认显式键，
+    /// 缺省（含派生）= None 不装配。config 契约「闸只进纯 worker 形态」：
+    /// 项目 loop 混载交互会话（L6++），派生默认终身累计会把交互 sleep
+    /// 截断——派生默认只在纯 worker 形态（集群 worker 臂）生效。
+    pub fn resolved_sleep_budget_secs_explicit(&self) -> Option<u64> {
+        match self.max_sleep_total_secs {
+            Some(0) | None => None,
+            Some(n) => Some(n),
+        }
+    }
 }
 
 /// 职能工具供给裁剪（`board.worker.tool_trim` 段）。

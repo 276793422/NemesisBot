@@ -934,7 +934,12 @@ async fn run_command(cli: Cli) -> Result<()> {
             if use_default {
                 println!("Initializing NemesisBot with default settings...");
             } else {
-                println!("Interactive configuration setup...");
+                // BUG-20261212-112：裸 `onboard` 与 `onboard default` 走完全
+                // 相同的 12 步默认初始化（无交互向导），旧文案谎称交互式
+                // 配置——诚实告知实际行为与默认配置的落点。
+                println!(
+                    "Initializing NemesisBot with default settings (interactive wizard not implemented; both `onboard` and `onboard default` apply the same defaults)..."
+                );
             }
 
             // 双击直启 goal：12 步初始化序列提取到

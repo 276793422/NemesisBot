@@ -23,7 +23,7 @@ const routes: RouteRecordRaw[] = [
   ...(import.meta.env.VITE_FEATURE_VOICE !== 'false' ? [{ path: '/local-models', name: 'local-models', component: () => import('../views/LocalModelsView.vue') }] : []),
   // Feature-gated views: dropped from the bundle when the matching cargo
   // feature is off (Vite tree-shakes the dead `import()` when
-  // `import.meta.env.VITE_FEATURE_X === 'false'`). `!== 'false'` = default
+  // `import.meta.env.VITE_FEATURE_MEMORY === 'false'`). `!== 'false'` = default
   // include, so a full build (no .env) keeps every view. See
   // nemesis-build-config `export --frontend-env` + scripts/customize.
   ...(import.meta.env.VITE_FEATURE_MEMORY !== 'false' ? [{ path: '/memory', name: 'memory', component: () => import('../views/MemoryView.vue') }] : []),

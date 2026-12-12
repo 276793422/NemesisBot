@@ -4,7 +4,9 @@
 //! - **帧预算**：每次 execute / observe 是一帧，宿主调用计数超限返回
 //!   `budget-exceeded`（防 guest 循环刷宿主）。
 //! - **observe 帧收窄**：tool-invoke / secret-get 恒 `unavailable`（防递归
-//!   放大、防事件路径取密）；egress / workspace-read 照 manifest 授予。
+//!   放大、防事件路径取密）；egress 照 manifest 授予；workspace-read 拒绝
+//!   `config/` 子树（宿主托管配置/凭据面不进 guest 读面，
+//!   BUG-20261212-095）。
 //! - **日志背压**：环形缓冲满丢最旧并计数，永不反压 guest。
 //! - **secret 永不出宿主进程**：经 [`SecretResolver`] 按别名取值，组件只在
 //!   返回值里见到原文。
@@ -320,42 +322,87 @@ fn credential_scanner() -> &'static nemesis_security::credential::Scanner {
 // 共享帮助
 // ---------------------------------------------------------------------------
 
-/// 工作区相对路径只读（越界/绝对/8.3 短名拒绝；超限拒绝）。
+/// 工作区相对路径只读错误分型（BUG-20261212-096，细节见 docs/BUG_FIX）。
+#[derive(Debug)]
+pub(crate) enum WorkspaceReadError {
+    /// 文件不存在（WIT not-found 语义）。
+    NotFound(String),
+    /// 越界/绝对/8.3 短名/宿主配置面/超限/其余 IO 错。
+    Denied(String),
+}
+
+impl WorkspaceReadError {
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            Self::NotFound(s) | Self::Denied(s) => s,
+        }
+    }
+}
+
+/// 工作区相对路径只读（越界/绝对/8.3 短名拒绝；超限拒绝；`config/` 子树
+/// 拒绝——宿主托管配置/凭据面不进 guest 读面，BUG-20261212-095）。
 pub(crate) fn read_workspace_rel(
     root: &std::path::Path,
     rel: &str,
     max_bytes: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, WorkspaceReadError> {
     if rel.is_empty() {
-        return Err("empty path".into());
+        return Err(WorkspaceReadError::Denied("empty path".into()));
     }
     let cand = std::path::Path::new(rel);
     if cand.is_absolute() {
-        return Err(format!("absolute path rejected: {rel}"));
+        return Err(WorkspaceReadError::Denied(format!(
+            "absolute path rejected: {rel}"
+        )));
     }
     if rel
         .split(['/', '\\'])
         .any(|seg| seg == ".." || seg.contains('~') || crate::install::is_eight_short_name(seg))
     {
-        return Err(format!("path escapes workspace or malformed: {rel}"));
+        return Err(WorkspaceReadError::Denied(format!(
+            "path escapes workspace or malformed: {rel}"
+        )));
+    }
+    // 宿主配置面拒绝（首段精确 `config`；`configs/`、`myconfig/` 不受累）。
+    if cand
+        .components()
+        .next()
+        .is_some_and(|c| c.as_os_str() == "config")
+    {
+        return Err(WorkspaceReadError::Denied(format!(
+            "host config face is not readable via workspace-read: {rel}"
+        )));
     }
     let full = root.join(cand);
-    let canonical = full
-        .canonicalize()
-        .map_err(|e| format!("cannot resolve {rel}: {e}"))?;
+    let canonical = full.canonicalize().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            WorkspaceReadError::NotFound(format!("cannot resolve {rel}: {e}"))
+        }
+        _ => WorkspaceReadError::Denied(format!("cannot resolve {rel}: {e}")),
+    })?;
     if !canonical.starts_with(root) {
-        return Err(format!("path escapes workspace: {rel}"));
+        return Err(WorkspaceReadError::Denied(format!(
+            "path escapes workspace: {rel}"
+        )));
     }
-    let meta = std::fs::metadata(&canonical).map_err(|e| format!("stat {rel}: {e}"))?;
+    let meta = std::fs::metadata(&canonical).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => WorkspaceReadError::NotFound(format!("stat {rel}: {e}")),
+        _ => WorkspaceReadError::Denied(format!("stat {rel}: {e}")),
+    })?;
     if meta.is_dir() {
-        return Err(format!("path is a directory: {rel}"));
+        return Err(WorkspaceReadError::Denied(format!(
+            "path is a directory: {rel}"
+        )));
     }
     if meta.len() > max_bytes as u64 {
-        return Err(format!(
+        return Err(WorkspaceReadError::Denied(format!(
             "file exceeds workspace-read limit ({max_bytes} bytes): {rel}"
-        ));
+        )));
     }
-    std::fs::read(&canonical).map_err(|e| format!("read {rel}: {e}"))
+    std::fs::read(&canonical).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => WorkspaceReadError::NotFound(format!("read {rel}: {e}")),
+        _ => WorkspaceReadError::Denied(format!("read {rel}: {e}")),
+    })
 }
 
 /// 错误文本截断（回 guest 的错误串恒定上限，防大错误撑爆 guest 内存）。

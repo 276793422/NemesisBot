@@ -81,17 +81,25 @@ impl WebhookSubmitter {
 
     /// 提交外部推送。返回命中的规则 id（空 = 未匹配）。2s 超时防泵卡死拖住
     /// HTTP 请求（响应性优先：超时 = 事件已入队与否不确定，调用方 503）。
+    ///
+    /// BUG-20261212-092：2s 是总预算（同一 deadline 罩入队等待 + 应答等待）。
     pub async fn submit(&self, token: &str, payload: &str) -> Result<Vec<String>, String> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.tx
-            .send(WebhookMsg {
-                token: token.to_string(),
-                payload: payload.to_string(),
-                resp: tx,
-            })
-            .await
-            .map_err(|_| "events pump not running".to_string())?;
-        match tokio::time::timeout(std::time::Duration::from_secs(2), rx).await {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let enqueue = async {
+            self.tx
+                .send(WebhookMsg {
+                    token: token.to_string(),
+                    payload: payload.to_string(),
+                    resp: tx,
+                })
+                .await
+                .map_err(|_| "events pump not running".to_string())
+        };
+        if tokio::time::timeout_at(deadline, enqueue).await.is_err() {
+            return Err("events pump busy (webhook queue full)".to_string());
+        }
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(matched)) => Ok(matched),
             Ok(Err(_)) => Err("events pump dropped the request".to_string()),
             Err(_) => Err("events pump timeout".to_string()),
@@ -1450,7 +1458,94 @@ impl EventWatchManager {
                     break;
                 }
                 tokio::select! {
-                    _ = tick.tick() => {}
+                    _ = tick.tick() => {
+                    // 周期采样/对账挂 tick 臂（墙钟节奏，BUG-20261212-093）。
+                    // 监听存活对账（BUG-20261205-014）：挂上后被外部删除+重建的根
+                    // 在 armed 差分基准里无痕死亡、rearm 永不重挂——周期对账摘除
+                    // 消失根 + 重挂存活缺席根（自愈上界 WATCH_RECONCILE_EVERY）。
+                    watch_tick += 1;
+                    if watch_tick >= WATCH_RECONCILE_EVERY {
+                        watch_tick = 0;
+                        watcher.reconcile(&st.watch_roots());
+                    }
+                    proc_tick += 1;
+                    if proc_tick >= PROC_SAMPLE_EVERY {
+                        proc_tick = 0;
+                        st.sample_procs(self.proc_reader.as_ref(), now_ms()).await;
+                    }
+                    sys_tick += 1;
+                    if sys_tick >= SYS_SAMPLE_EVERY {
+                        sys_tick = 0;
+                        // 懒闸：无 sys 规则不采样（不空转刷计数器）。首条 sys 规则
+                        // 热载入后的首个采样值是距上次刷新的间隔均值——滞回语义下
+                        // 至多一次过冲触发，随后回落回 normal，诚实自校正。
+                        if st.rules.iter().any(|r| r.watch.kind == "sys") {
+                            sys.refresh_cpu_usage();
+                            let cpu = sys.global_cpu_usage();
+                            sys.refresh_memory();
+                            let total = sys.total_memory().max(1);
+                            let mem_percent = sys.used_memory() as f64 * 100.0 / total as f64;
+                            disk_tick += 1;
+                            if disk_tick >= DISK_REFRESH_EVERY {
+                                disk_tick = 0;
+                                // sysinfo 0.33：refresh(true) = 重列挂载点 + 刷新数值，
+                                // 已消失挂载点移除。
+                                disks.refresh(true);
+                            }
+                            let disk_list: Vec<(PathBuf, u64, u64)> = disks
+                                .list()
+                                .iter()
+                                .map(|d| {
+                                    (
+                                        d.mount_point().to_path_buf(),
+                                        d.available_space(),
+                                        d.total_space(),
+                                    )
+                                })
+                                .collect();
+                            let sample = SysSample {
+                                cpu,
+                                mem_percent,
+                                disks: disk_list,
+                            };
+                            // 展示面投影（events.status sys_current；used% 口径与
+                            // 阈值判定同源）。
+                            st.last_sys = Some(SysCurrentView {
+                                cpu: sample.cpu,
+                                mem_percent: sample.mem_percent,
+                                disks: sample
+                                    .disks
+                                    .iter()
+                                    .map(|(m, a, t)| SysDiskView {
+                                        mount: m.display().to_string(),
+                                        used_percent: if *t == 0 {
+                                            0.0
+                                        } else {
+                                            t.saturating_sub(*a) as f64 * 100.0 / *t as f64
+                                        },
+                                    })
+                                    .collect(),
+                            });
+                            st.sample_sys(&sample, now_ms());
+                        }
+                    }
+                    // probe 到期检查（PROBE_CHECK_EVERY=4 tick ≈ 1s 粒度）：调度侧
+                    // 只算 due 并 spawn 探测任务——网络 IO 全部在独立任务里，泵线程
+                    // 永不阻塞；结果经 channel 回到 probe_rx 臂（apply_probe）。
+                    // frozen 只暂停调度（在途结果照常入账，投递面 run_cycle 冻结），
+                    // 与 webhook estop 语义同源。
+                    probe_tick += 1;
+                    if probe_tick >= PROBE_CHECK_EVERY {
+                        probe_tick = 0;
+                        let frozen_now = (self.is_frozen)();
+                        for req in st.probe_checks(now_ms(), frozen_now) {
+                            let tx = probe_tx.clone();
+                            let client = probe_client.clone();
+                            let cwd = self.working_dir.clone();
+                            tokio::spawn(run_probe(req, client, tx, cwd));
+                        }
+                    }
+                    }
                     maybe = rx.recv() => match maybe {
                         Some(ev) => st.ingest(ev),
                         // watcher 被 drop（停机路径）：channel 关闭即退。
@@ -1481,91 +1576,6 @@ impl EventWatchManager {
                 }
                 if st.check_reload(&self.rules_path) {
                     watcher.rearm(&st.watch_roots());
-                }
-                // 监听存活对账（BUG-20261205-014）：挂上后被外部删除+重建的根
-                // 在 armed 差分基准里无痕死亡、rearm 永不重挂——周期对账摘除
-                // 消失根 + 重挂存活缺席根（自愈上界 WATCH_RECONCILE_EVERY）。
-                watch_tick += 1;
-                if watch_tick >= WATCH_RECONCILE_EVERY {
-                    watch_tick = 0;
-                    watcher.reconcile(&st.watch_roots());
-                }
-                proc_tick += 1;
-                if proc_tick >= PROC_SAMPLE_EVERY {
-                    proc_tick = 0;
-                    st.sample_procs(self.proc_reader.as_ref(), now_ms()).await;
-                }
-                sys_tick += 1;
-                if sys_tick >= SYS_SAMPLE_EVERY {
-                    sys_tick = 0;
-                    // 懒闸：无 sys 规则不采样（不空转刷计数器）。首条 sys 规则
-                    // 热载入后的首个采样值是距上次刷新的间隔均值——滞回语义下
-                    // 至多一次过冲触发，随后回落回 normal，诚实自校正。
-                    if st.rules.iter().any(|r| r.watch.kind == "sys") {
-                        sys.refresh_cpu_usage();
-                        let cpu = sys.global_cpu_usage();
-                        sys.refresh_memory();
-                        let total = sys.total_memory().max(1);
-                        let mem_percent = sys.used_memory() as f64 * 100.0 / total as f64;
-                        disk_tick += 1;
-                        if disk_tick >= DISK_REFRESH_EVERY {
-                            disk_tick = 0;
-                            // sysinfo 0.33：refresh(true) = 重列挂载点 + 刷新数值，
-                            // 已消失挂载点移除。
-                            disks.refresh(true);
-                        }
-                        let disk_list: Vec<(PathBuf, u64, u64)> = disks
-                            .list()
-                            .iter()
-                            .map(|d| {
-                                (
-                                    d.mount_point().to_path_buf(),
-                                    d.available_space(),
-                                    d.total_space(),
-                                )
-                            })
-                            .collect();
-                        let sample = SysSample {
-                            cpu,
-                            mem_percent,
-                            disks: disk_list,
-                        };
-                        // 展示面投影（events.status sys_current；used% 口径与
-                        // 阈值判定同源）。
-                        st.last_sys = Some(SysCurrentView {
-                            cpu: sample.cpu,
-                            mem_percent: sample.mem_percent,
-                            disks: sample
-                                .disks
-                                .iter()
-                                .map(|(m, a, t)| SysDiskView {
-                                    mount: m.display().to_string(),
-                                    used_percent: if *t == 0 {
-                                        0.0
-                                    } else {
-                                        t.saturating_sub(*a) as f64 * 100.0 / *t as f64
-                                    },
-                                })
-                                .collect(),
-                        });
-                        st.sample_sys(&sample, now_ms());
-                    }
-                }
-                // probe 到期检查（PROBE_CHECK_EVERY=4 tick ≈ 1s 粒度）：调度侧
-                // 只算 due 并 spawn 探测任务——网络 IO 全部在独立任务里，泵线程
-                // 永不阻塞；结果经 channel 回到 probe_rx 臂（apply_probe）。
-                // frozen 只暂停调度（在途结果照常入账，投递面 run_cycle 冻结），
-                // 与 webhook estop 语义同源。
-                probe_tick += 1;
-                if probe_tick >= PROBE_CHECK_EVERY {
-                    probe_tick = 0;
-                    let frozen_now = (self.is_frozen)();
-                    for req in st.probe_checks(now_ms(), frozen_now) {
-                        let tx = probe_tx.clone();
-                        let client = probe_client.clone();
-                        let cwd = self.working_dir.clone();
-                        tokio::spawn(run_probe(req, client, tx, cwd));
-                    }
                 }
                 let frozen = (self.is_frozen)();
                 st.run_cycle(now_ms(), frozen, self.injector.as_ref());

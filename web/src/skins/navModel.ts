@@ -273,7 +273,7 @@ export const NAV_GROUPS: NavGroupModel[] = [
   },
 ]
 
-/** feature 门控判定（`VITE_FEATURE_X === 'false'` = 裁掉；缺省 = 开）。 */
+/** feature 门控判定（`VITE_FEATURE_<KEY> === 'false'` = 裁掉；缺省 = 开）。 */
 export function navFeatureOn(id: string): boolean {
   const f = ITEM_FEATURE[id]
   if (!f) return true

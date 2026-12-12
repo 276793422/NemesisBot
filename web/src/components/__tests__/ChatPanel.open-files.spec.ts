@@ -111,4 +111,24 @@ describe('ChatPanel I5 上下文文件上报（2026-10-17）', () => {
     expect(sends[1][2].moduleData.open_files).toBeUndefined()
     w.unmount()
   })
+
+  it('D: 会话切换清 📌（BUG-20261213-003）——旧会话钉的路径不注入新会话上下文', async () => {
+    const tree = useFileTreePanel()
+    const sessionStore = useSessionStore()
+    tree.setCurrentFile('src/config.json')
+    sessionStore.currentId = 's1'
+    const w = await mountPanel()
+    // 切到完全无关的会话 s2——📌 是即时意图（useFileTreePanel 注释自述
+    // 「刷新即清比带陈旧路径诚实」），不随会话切换失效 = A 会话的
+    // open_files 静默注入 B 会话每轮上下文。
+    sessionStore.currentId = 's2'
+    await flushPromises()
+    expect(tree.currentFile.value, '会话切换必须清 📌').toBeNull()
+
+    await typeAndSend(w, 'B 会话的无关任务')
+    const chatSend = sendMock.mock.calls.find((c: any[]) => c[2]?.moduleData?.session_id !== undefined)
+    expect(chatSend).toBeTruthy()
+    expect(chatSend![2].moduleData.open_files, '新会话发送不得携带旧会话钉的路径').toBeUndefined()
+    w.unmount()
+  })
 })

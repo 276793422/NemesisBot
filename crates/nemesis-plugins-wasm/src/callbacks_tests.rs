@@ -1163,8 +1163,9 @@ fn tool_invoke_carries_invocation_depth() {
 
 #[test]
 fn guard_converts_panic_to_unavailable() {
-    // invoker panic → catch_unwind 护栏 → UNAVAILABLE + panic 摘要（不 unwind
-    // 外泄，壳侧不崩）。
+    // invoker panic → catch_unwind 护栏 → UNAVAILABLE + 定性 detail（不 unwind
+    // 外泄，壳侧不崩）。BUG-20261212-100：panic 载荷（含内部源码路径）不再
+    // 回 guest——detail 定性、真实载荷进宿主日志（tracing，此处不可断言）。
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let (tag, detail) = run_shim(
         CapsBuilder::new()
@@ -1180,8 +1181,14 @@ fn guard_converts_panic_to_unavailable() {
     );
     assert_eq!(tag, host_err::UNAVAILABLE);
     let d = detail.unwrap_or_default();
-    assert!(d.contains("host callback panic"), "panic 摘要: {d}");
-    assert!(d.contains("invoker exploded"));
+    assert!(
+        d.contains("host callback panic (internal detail logged)"),
+        "定性 detail: {d}"
+    );
+    assert!(
+        !d.contains("invoker exploded"),
+        "panic 载荷不得外泄给 guest: {d}"
+    );
 }
 
 // -- C 串帮助：出参串 NUL 替换 + 入参空指针 -------------------------------------

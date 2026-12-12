@@ -24,7 +24,7 @@ static EMBEDDED_STATIC: Dir = include_dir!("$CARGO_MANIFEST_DIR/../crates/nemesi
 ///
 /// Mirrors Go's `//go:embed workspace` — includes personality files,
 /// built-in skills, scripts, memory template, etc.
-static EMBEDDED_WORKSPACE: Dir = include_dir!("$CARGO_MANIFEST_DIR/workspace");
+pub(crate) static EMBEDDED_WORKSPACE: Dir = include_dir!("$CARGO_MANIFEST_DIR/workspace");
 
 /// 构建形态清单（system.features WSAPI 数据源）：build.rs 从
 /// scripts/customize/features.toml（feature 清单统一定义）解析生成，
@@ -162,6 +162,30 @@ fn is_extract_excluded(rel_path: &std::path::Path) -> bool {
     }
 }
 
+/// 用户数据保护清单（BUG-20261212-109）——**仅 overwrite 提取路径**跳过
+/// 的顶层条目（首组件判定，同 [`is_extract_excluded`] 机制）。这些条目
+/// 是用户的运行期数据而非模板：Cli 模式 re-onboard 的「恢复损坏模板」
+/// 语义不该连用户数据一起清零：
+/// - `memory`：MEMORY.md 是长期记忆（AGENT.md 明文「可自由编辑」）——
+///   re-onboard 抹掉记忆 = 数据丢失。
+/// - `TOOLS.md`：AGENT.md 定位为「本地笔记」，agent 运行期写入。
+/// - `connectors`：connector.toml 是用户实例配置（真实地址/凭据手工填入），
+///   模板里只有占位注释——覆盖 = 用户实例配置全灭。
+///
+/// 身份三件（IDENTITY/SOUL/USER.md）不在此列：它们由 Step 9 从 default/
+/// 权威源安装（有意的 re-onboard 修复语义）。
+const OVERWRITE_PROTECTED_ENTRIES: &[&str] = &["memory", "TOOLS.md", "connectors"];
+
+/// 嵌入相对路径的首组件是否在 [`OVERWRITE_PROTECTED_ENTRIES`] 内。
+fn is_overwrite_protected(rel_path: &std::path::Path) -> bool {
+    match rel_path.components().next() {
+        Some(std::path::Component::Normal(name)) => OVERWRITE_PROTECTED_ENTRIES
+            .iter()
+            .any(|e| name == std::ffi::OsStr::new(e)),
+        _ => false,
+    }
+}
+
 /// Recursively extract an embedded directory to disk.
 ///
 /// Note: `include_dir`'s `File::path()` returns paths relative to the
@@ -175,6 +199,11 @@ fn extract_dir(dir: &Dir, base: &std::path::Path) -> std::io::Result<()> {
             continue;
         }
         let file_path = base.join(file.path());
+        // BUG-20261212-109：用户数据保护 = **已存在才跳过**（保护的是
+        // 既有用户内容，不是拒绝供给模板——全新安装必须照常落模板）。
+        if is_overwrite_protected(file.path()) && file_path.exists() {
+            continue;
+        }
         if let Some(parent) = file_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -211,6 +240,8 @@ pub fn extract_workspace_templates(target_dir: &std::path::Path) -> std::io::Res
 ///
 /// Used by `onboard` to ensure template files are restored to their original
 /// state. Mirrors Go's `copyEmbeddedToTarget()` which always overwrites.
+/// BUG-20261212-109：用户数据条目（[`OVERWRITE_PROTECTED_ENTRIES`]）例外
+/// ——已存在时跳过，re-onboard 只恢复模板、不清用户数据。
 pub fn extract_workspace_templates_overwrite(target_dir: &std::path::Path) -> std::io::Result<()> {
     extract_dir(&EMBEDDED_WORKSPACE, target_dir)
 }

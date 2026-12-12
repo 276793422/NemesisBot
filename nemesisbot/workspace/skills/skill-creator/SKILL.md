@@ -51,7 +51,7 @@ my-skill/
 ## Managing skills at runtime
 
 - Tools: `skills_list`, `skills_info`, `find_skills`, `install_skill`,
-  `skill_manage` (enable/disable/remove).
+  `skill_manage` (create/patch/edit/write_file/remove_file/delete).
 - Remote registries: configured in `<workspace>/config/config.skills.json`;
   search and install via the skills tools.
 - Distilling experience: after completing a non-trivial task, capture the

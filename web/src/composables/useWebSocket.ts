@@ -258,6 +258,12 @@ export function sendRaw(msg: object): boolean {
     ws.send(json)
     return true
   }
+  // BUG-20261213-004：显式断开（manualClose）语义不被 sendRaw 撤销——
+  // logout 后残留的模块级重试链调 sendRaw 曾把 manualClose 翻回 false
+  // 并用旧 token 重连（W2/BUG-20261121-006「连接复活」同族漏网面）。
+  // 排队也跳过：显式断开语义下积压无 flush 时机（disconnect 已全量清账），
+  // 调用方 pending 走自身超时。
+  if (manualClose) return false
   messageQueue.push(json)
   connect()
   return false

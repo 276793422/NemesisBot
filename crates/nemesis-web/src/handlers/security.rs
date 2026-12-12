@@ -512,7 +512,7 @@ impl ModuleHandler for SecurityHandler {
             // 扩展 API 生产零接线——`extra_wired:false` 供层页诚实注记）。
             #[cfg(feature = "security")]
             "command_blocklist" => Ok(Some(Self::command_blocklist())),
-            // 第④层页：内置凭据规则名只读快照（§2.7 核实：32 条 OnceLock
+            // 第④层页：内置凭据规则名只读快照（§2.7 核实：35 条 OnceLock
             // 纯硬编码，无 config 扩展面）。
             #[cfg(feature = "security")]
             "credential_rules" => Ok(Some(Self::credential_rules())),
@@ -2724,8 +2724,8 @@ impl SecurityHandler {
         })
     }
 
-    /// 第④层页数据：内置凭据规则名只读快照。§2.7 核实结论：32 条 OnceLock
-    /// 纯硬编码，无任何 config 扩展面；类别分组由前端按规则名映射
+    /// 第④层页数据：内置凭据规则名只读快照。§2.7 核实结论：35 条 OnceLock
+    /// 纯硬编码（BUG-20261212-078 起含 OpenAI / Anthropic key 族三条），无任何 config 扩展面；类别分组由前端按规则名映射
     /// （Rust 侧无类别元数据）。
     #[cfg(feature = "security")]
     fn credential_rules() -> serde_json::Value {

@@ -1055,12 +1055,10 @@ impl WebServer {
         // webhook 事件源（2026-11-16 事件源扩展 P1）：外部系统 POST 推送。
         // **token 即凭据**（/api/share/ 同款公开端点先例）——token 与
         // events.json webhook 规则精确匹配，404=无规则认领、503=泵未装配；
-        // events 关：路由整体退出编译。
+        // events 关：路由整体退出编译。路由构造（handler + 路由层 body 帽 +
+        // per-IP 限流）单一构造点在 handlers/events_webhook（BUG-20261212-091）。
         #[cfg(feature = "events")]
-        let router = router.route(
-            "/api/events/webhook/{token}",
-            axum::routing::post(crate::handlers::events_webhook::handle_events_webhook),
-        );
+        let router = router.merge(crate::handlers::events_webhook::production_route());
 
         // Swarm M3（§5.4/D6）：看板资产下载——公开端点（asset_token 即
         // 凭据，不认 dashboard token；token 随引用走，见 handlers/board_asset）。

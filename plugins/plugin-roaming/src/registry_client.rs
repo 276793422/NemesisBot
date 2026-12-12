@@ -197,7 +197,9 @@ pub(crate) struct RegistryLoopHandle {
 
 impl RegistryLoopHandle {
     pub fn running(&self) -> bool {
-        !*self.stop_tx.borrow()
+        // BUG-20261212-103：build 失败诚实早退/循环 panic 后 stop 旗标仍
+        // false，只看旗标恒报 running——join 存活双查。
+        !*self.stop_tx.borrow() && !self.join.is_finished()
     }
 
     /// 运行状态快照（`roaming_status` 的 registry_sync 段数据源；cloned——
@@ -209,6 +211,21 @@ impl RegistryLoopHandle {
     pub async fn shutdown(&mut self) {
         let _ = self.stop_tx.send(true);
         let _ = (&mut self.join).await;
+    }
+
+    /// 测试装配：真实构造只走 spawn_registry_loop，死循环形态（build 失败
+    /// 早退）在真实 loop 内不可注入——from_parts 供 running() 语义回归。
+    #[cfg(test)]
+    pub(crate) fn from_parts(
+        stop_tx: tokio::sync::watch::Sender<bool>,
+        join: tokio::task::JoinHandle<()>,
+        status: Arc<Mutex<RegistryRunStatus>>,
+    ) -> Self {
+        Self {
+            stop_tx,
+            join,
+            status,
+        }
     }
 }
 

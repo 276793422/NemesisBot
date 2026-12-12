@@ -569,3 +569,212 @@ fn web_interface_line_uses_bootstrap_constant_and_gates_on_seed() {
         "沿用既有 config 时不得冒充引导凭据：{kept}"
     );
 }
+
+/// BUG-20261212-111：WS 行与 Web 行同闸（073 的漏网半边）——沿用既有
+/// config 时不展示可能撒谎的引导端点字面量。
+#[test]
+fn ws_interface_line_gates_on_seed() {
+    assert_eq!(
+        super::ws_interface_line(true),
+        "    WebSocket: ws://127.0.0.1:49001/ws"
+    );
+    assert_eq!(
+        super::ws_interface_line(false),
+        "    WebSocket: 沿用既有 config.json（channels.web 段）"
+    );
+}
+
+/// BUG-20261212-109：Cli re-onboard 保留用户数据条目（memory/TOOLS.md/
+/// connectors 是运行期用户数据而非模板——记忆/笔记/实例配置清零不可
+/// 逆），同时照常恢复其余损坏模板（Cli=恢复语义只对模板成立）。
+#[test]
+fn cli_re_onboard_preserves_user_data_entries() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join("userdata-re-onboard-home");
+    onboard_default(&home, false, OnboardMode::Seed).unwrap();
+
+    let ws = home.join("workspace");
+    let memory = ws.join("memory").join("MEMORY.md");
+    fs::write(&memory, "# 长期记忆\n用户纪念日：05-01").unwrap();
+    let tools = ws.join("TOOLS.md");
+    fs::write(&tools, "我的本地笔记：deploy 流程见内网 wiki").unwrap();
+    let connector = ws
+        .join("connectors")
+        .join("local-fs")
+        .join("connector.toml");
+    fs::write(
+        &connector,
+        "[connector]\nid = \"local-fs\"\nbase = \"file:///D:/real/path\"",
+    )
+    .unwrap();
+    // 非用户数据的可恢复模板：损坏后 Cli re-onboard 应照常修复
+    let weather = ws.join("skills").join("weather").join("SKILL.md");
+    fs::write(&weather, "CORRUPTED-MARKER").unwrap();
+    // 保护清单 = 已存在才跳过（防既有内容清零），缺席照常补模板——
+    // 删除一个受保护文件，re-onboard 应把模板补回来
+    let monitor = ws.join("connectors").join("monitor").join("connector.toml");
+    fs::remove_file(&monitor).unwrap();
+
+    onboard_default(&home, false, OnboardMode::Cli).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&memory).unwrap(),
+        "# 长期记忆\n用户纪念日：05-01",
+        "MEMORY.md 用户记忆不得被 re-onboard 清零"
+    );
+    assert!(
+        fs::read_to_string(&tools).unwrap().contains("deploy 流程"),
+        "TOOLS.md 用户笔记不得被清零"
+    );
+    assert!(
+        fs::read_to_string(&connector)
+            .unwrap()
+            .contains("file:///D:/real/path"),
+        "connector.toml 用户实例配置不得被清零"
+    );
+    assert!(
+        !fs::read_to_string(&weather)
+            .unwrap()
+            .contains("CORRUPTED-MARKER"),
+        "非用户数据模板照常恢复（Cli=恢复语义不变）"
+    );
+    assert!(
+        monitor.exists(),
+        "受保护条目缺席时照常补模板（保护=已存在才跳过，非拒绝供给）"
+    );
+}
+
+/// BUG-20261212-110：charter 是补缺席种子（注释声称「已存在不覆盖」）
+/// ——用户已填写的用途登记在 Cli re-onboard 下必须保留。
+#[test]
+fn cli_re_onboard_preserves_user_charter() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join("charter-re-onboard-home");
+    onboard_default(&home, false, OnboardMode::Seed).unwrap();
+
+    let charter = home
+        .join("workspace")
+        .join("config")
+        .join("agent_charter.json");
+    fs::write(&charter, r#"{"purpose":"内部运维助手","read_only":true}"#).unwrap();
+
+    onboard_default(&home, false, OnboardMode::Cli).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&charter).unwrap(),
+        r#"{"purpose":"内部运维助手","read_only":true}"#,
+        "用户已填写的用途登记不得被 Cli re-onboard 覆盖（登记是用户意志）"
+    );
+}
+
+/// BUG-20261212-113：config.json 病理形态（顶层非对象 / security 段非
+/// 对象）时 onboard_template 诚实报错而不是 serde_json IndexMut panic
+/// （读侧 Null 宽容不覆盖写侧——IndexMut 非对象即 panic）。
+#[test]
+fn onboard_template_rejects_non_object_config_shapes() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().join("tpl-shape-home");
+    onboard_default(&home, false, OnboardMode::Seed).unwrap();
+
+    let cfg = common_config(&home);
+    let scenario = match super::SecurityScenario::parse("dev") {
+        Some(s) => s,
+        None => panic!("dev scenario must parse"),
+    };
+
+    // 顶层是数组：写侧 IndexMut 会 panic，现在必须诚实报错
+    fs::write(&cfg, "[1,2,3]").unwrap();
+    let err1 = super::onboard_template(&home, false, scenario).unwrap_err();
+    assert!(
+        err1.to_string().contains("顶层不是 JSON 对象"),
+        "got: {err1}"
+    );
+
+    // security 段是数组：拒绝覆盖用户畸形段而不是摧毁它
+    fs::write(&cfg, r#"{"security": ["x"]}"#).unwrap();
+    let err2 = super::onboard_template(&home, false, scenario).unwrap_err();
+    assert!(
+        err2.to_string().contains("security 段不是 JSON 对象"),
+        "got: {err2}"
+    );
+}
+
+/// BUG-20261212-114/115/116：模板文本回归锁——虚构接口/失效路径/死规则
+/// 形态不得回潮（幻影提示词族同源风险面；模板没有编译器兜底，内容
+/// 漂移只能靠内容断言钉住）。
+#[test]
+fn embedded_templates_pin_real_interfaces() {
+    fn embedded_file(rel: &str) -> String {
+        crate::embedded::EMBEDDED_WORKSPACE
+            .get_file(rel)
+            .unwrap_or_else(|| panic!("embedded file missing: {rel}"))
+            .contents_utf8()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    // BUG-114：cluster SKILL.md 教真实 cluster_rpc 面（target+message+
+    // 异步受理），虚构 action 接口与 Go 仓路径不得回归
+    let cluster_skill = embedded_file("skills/cluster/SKILL.md");
+    for phantom in [
+        "get_info",
+        "list_actions",
+        "get_capabilities",
+        "peer_chat",
+        "docs/cluster/",
+        "module/cluster/",
+    ] {
+        assert!(
+            !cluster_skill.contains(phantom),
+            "cluster SKILL.md 不得含虚构接口/失效路径：{phantom}"
+        );
+    }
+    assert!(
+        cluster_skill.contains("`target`") && cluster_skill.contains("`message`"),
+        "cluster SKILL.md 必须教真实 cluster_rpc 参数面"
+    );
+
+    // BUG-115a：IDENTITY.md 头像字段无任何消费点（幻影指引）
+    let identity = embedded_file("IDENTITY.md");
+    assert!(
+        !identity.contains("头像"),
+        "IDENTITY.md 头像幻影指引不得回归"
+    );
+
+    // BUG-115b：skill-creator 的 skill_manage 动作清单对齐真实 enum
+    let skill_creator = embedded_file("skills/skill-creator/SKILL.md");
+    assert!(
+        skill_creator.contains("create/patch/edit/write_file/remove_file/delete"),
+        "skill-creator 必须列真实 skill_manage 动作"
+    );
+    assert!(
+        !skill_creator.contains("enable/disable/remove"),
+        "skill_manage 无 enable/disable 动作（虚构清单不得回归）"
+    );
+
+    // BUG-115c：paper-broker 撤单注释与 manifest 对齐（cancel_order op
+    // 在册且恒 Err = 诚实失败出口，不是「声明反向 op 自相矛盾」）
+    let paper = embedded_file("connectors/paper-broker/connector.toml");
+    assert!(
+        paper.contains("诚实失败出口"),
+        "paper-broker 撤单注释必须如实描述恒 Err 语义"
+    );
+
+    // BUG-116：四平台安全模板 dir_rules 用跨根锚定形态，
+    // `/workspace/**` 死规则形态不得回潮
+    for name in [
+        crate::CONFIG_SECURITY_WINDOWS,
+        crate::CONFIG_SECURITY_LINUX,
+        crate::CONFIG_SECURITY_DARWIN,
+        crate::CONFIG_SECURITY_OTHER,
+    ] {
+        assert!(
+            name.contains("\"**workspace/**\"") && name.contains("\"**workspace/tmp/**\""),
+            "dir_rules 必须用 **workspace/** 跨根形态（/workspace/** 锚定死规则）"
+        );
+        assert!(
+            !name.contains("\"/workspace/"),
+            "dir_rules 死规则形态 /workspace/** 不得回归"
+        );
+    }
+}
