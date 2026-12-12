@@ -2309,7 +2309,8 @@ const U_B_PROFESSIONS_POST_U7: [&str; 7] = [
 // ---------------------------------------------------------------------------
 
 /// 统计当前系统 qemu-system 进程数（Windows tasklist / Unix pgrep）。
-/// off-state 零激活断言与 VM-ON 清扫断言共用。
+/// 原始全机计数——断言消费 [`suite_qemu_delta`]（套件归属差值），不直接
+/// 用本函数（BUG-20261212-084：共享机器上他线常驻 qemu 会假红）。
 #[cfg(windows)]
 fn count_qemu_processes() -> usize {
     use std::os::windows::process::CommandExt;
@@ -2332,6 +2333,7 @@ fn count_qemu_processes() -> usize {
         .unwrap_or(0)
 }
 
+/// 原始全机计数（非 Windows 臂）。
 #[cfg(not(windows))]
 fn count_qemu_processes() -> usize {
     std::process::Command::new("pgrep")
@@ -2345,6 +2347,17 @@ fn count_qemu_processes() -> usize {
                 .ok()
         })
         .unwrap_or(0)
+}
+
+/// 套件启动时快照的全机 qemu 基线（main() 首行捕获）。
+static QEMU_BASELINE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// 本套件归属的 qemu 进程数 = 全机计数 − 套件启动基线（饱和钳 0）。
+/// BUG-20261212-084：VM 档全部零激活/清扫/孤儿断言改消费本值——多人
+/// 共库是长期现状（2026-12-09 拍板），他线实例的常驻 qemu（如 avd 调试
+/// 模拟器）不得计入本套件的激活/泄漏面。
+fn suite_qemu_delta() -> usize {
+    count_qemu_processes().saturating_sub(*QEMU_BASELINE.get().unwrap_or(&0))
 }
 
 /// 把本机预下载的 QEMU 运行时与镜像 junction 进目标 workspace 的 VM 资产
@@ -3413,6 +3426,10 @@ async fn u_prepare_chain_env(
 async fn main() {
     let args = parse_args();
     let _ = TEST_SELECT.set((args.filter, args.excludes));
+    // BUG-20261212-084：套件启动即快照全机 qemu 基线——VM 档断言全部消费
+    // 「套件归属差值」（suite_qemu_delta），共享机器上他线常驻 qemu
+    // （如另一实例的 avd 调试模拟器）不再假红零激活/清扫断言。
+    let _ = QEMU_BASELINE.set(count_qemu_processes());
 
     println!("========================================");
     println!("  NemesisBot Cluster UAT Test Suite");
@@ -15937,7 +15954,7 @@ async fn main() {
                     return fail("VM-OFF-1", format!("宿主 exec 断言失败: {e}"));
                 }
                 // ③ 零 QEMU：off-state 全程无任何 qemu-system 进程。
-                let n = count_qemu_processes();
+                let n = suite_qemu_delta();
                 if n != 0 {
                     let _ = off_gw.kill().await;
                     return fail(
@@ -16225,14 +16242,14 @@ async fn main() {
         }
         let mut reaped = false;
         for _ in 0..15 {
-            if count_qemu_processes() == 0 {
+            if suite_qemu_delta() == 0 {
                 reaped = true;
                 break;
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         if !reaped {
-            let n = count_qemu_processes();
+            let n = suite_qemu_delta();
             let _ = on_gw.kill().await;
             return fail("VM-ON-1", format!("vm.instance.kill 后仍有 {n} 个 qemu 未收敛"));
         }
@@ -16241,7 +16258,7 @@ async fn main() {
         //    kill 本身是 TerminateProcess 无停机协议，孤儿语义归 VM-ON-2 的
         //    启动 sweep 验收——不在本测试口径内）。
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let n = count_qemu_processes();
+        let n = suite_qemu_delta();
         if n != 0 {
             return fail("VM-ON-1", format!("gateway 退出后残留 {n} 个 qemu-system 进程"));
         }
@@ -16380,7 +16397,7 @@ async fn main() {
         // ② 强杀 gateway-1（无停机协议）→ QEMU 孤儿化；断言孤儿在场。
         p_gw.kill().await;
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let orphans = count_qemu_processes();
+        let orphans = suite_qemu_delta();
         if orphans == 0 {
             return fail(
                 "VM-ON-2",
@@ -16436,14 +16453,14 @@ async fn main() {
         }
         let mut swept_zero = false;
         for _ in 0..30 {
-            if count_qemu_processes() == 0 {
+            if suite_qemu_delta() == 0 {
                 swept_zero = true;
                 break;
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         if !swept_zero {
-            let n = count_qemu_processes();
+            let n = suite_qemu_delta();
             let _ = p_gw2.kill().await;
             return fail("VM-ON-2", format!("启动 sweep 未清孤儿（残留 {n} 个 qemu-system）"));
         }
@@ -16492,21 +16509,21 @@ async fn main() {
         }
         let mut reaped2 = false;
         for _ in 0..15 {
-            if count_qemu_processes() == 0 {
+            if suite_qemu_delta() == 0 {
                 reaped2 = true;
                 break;
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         if !reaped2 {
-            let n = count_qemu_processes();
+            let n = suite_qemu_delta();
             let _ = p_gw2.kill().await;
             return fail("VM-ON-2", format!("vm.instance.kill 后仍有 {n} 个 qemu 未收敛"));
         }
         p_gw2.kill().await;
         // ⑥ 清扫铁面：显式释放后 gateway-2 退出零 qemu 残留。
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let n = count_qemu_processes();
+        let n = suite_qemu_delta();
         if n != 0 {
             return fail("VM-ON-2", format!("gateway-2 退出后残留 {n} 个 qemu-system 进程"));
         }
@@ -16569,14 +16586,14 @@ async fn main() {
         // ③ 轮询 qemu→0：逐出=真停机（常驻实例被强制收敛）。
         let mut reaped = false;
         for _ in 0..30 {
-            if count_qemu_processes() == 0 {
+            if suite_qemu_delta() == 0 {
                 reaped = true;
                 break;
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
         if !reaped {
-            let n = count_qemu_processes();
+            let n = suite_qemu_delta();
             let _ = gw.kill().await;
             return fail("VM-EVICT-1", format!("vm.instance.kill 后仍有 {n} 个 qemu 未收敛"));
         }
@@ -16623,7 +16640,7 @@ async fn main() {
         gw.kill().await;
         // ⑥ 清扫铁面：零 qemu 残留。
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let n = count_qemu_processes();
+        let n = suite_qemu_delta();
         if n != 0 {
             return fail("VM-EVICT-1", format!("gateway 退出后残留 {n} 个 qemu-system 进程"));
         }
@@ -16836,7 +16853,7 @@ async fn main() {
             }
             let mut reaped = false;
             for _ in 0..15 {
-                if count_qemu_processes() == 0 {
+                if suite_qemu_delta() == 0 {
                     reaped = true;
                     break;
                 }
@@ -16926,7 +16943,7 @@ async fn main() {
             }
             let mut reaped2 = false;
             for _ in 0..15 {
-                if count_qemu_processes() == 0 {
+                if suite_qemu_delta() == 0 {
                     reaped2 = true;
                     break;
                 }
@@ -16938,7 +16955,7 @@ async fn main() {
             }
             gw2.kill().await;
             tokio::time::sleep(Duration::from_secs(3)).await;
-            let n = count_qemu_processes();
+            let n = suite_qemu_delta();
             if n != 0 {
                 return Err(fail("VM-BROWSER-1", format!("gateway-2 退出后残留 {n} 个 qemu-system 进程")));
             }
@@ -17230,7 +17247,7 @@ async fn main() {
         }
         let mut reaped = false;
         for _ in 0..15 {
-            if count_qemu_processes() == 0 {
+            if suite_qemu_delta() == 0 {
                 reaped = true;
                 break;
             }
@@ -17242,7 +17259,7 @@ async fn main() {
         }
         gw2.kill().await;
         tokio::time::sleep(Duration::from_secs(3)).await;
-        let n = count_qemu_processes();
+        let n = suite_qemu_delta();
         if n != 0 {
             return fail("VM-SYNC-1", format!("gateway-2 退出后残留 {n} 个 qemu-system 进程"));
         }
