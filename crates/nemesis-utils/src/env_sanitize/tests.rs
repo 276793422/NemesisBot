@@ -25,6 +25,16 @@ fn sensitive_names_match_blacklist_patterns() {
     assert!(is_sensitive_env_name("GPG_PASSPHRASE"));
     assert!(is_sensitive_env_name("db_pass"));
     assert!(is_sensitive_env_name("GOOGLE_CREDENTIALS"));
+    // BUG-20261212-067：PWD 官方口令族缩写（MySQL/Oracle/DB 官方变量名）。
+    assert!(is_sensitive_env_name("MYSQL_PWD"));
+    assert!(is_sensitive_env_name("db_pwd"));
+    assert!(is_sensitive_env_name("ORACLE_PWD"));
+    // 同批：WEBHOOK 官方变量名内嵌长效密钥令牌。
+    assert!(is_sensitive_env_name("SLACK_WEBHOOK_URL"));
+    assert!(is_sensitive_env_name("DISCORD_WEBHOOK_URL"));
+    // 裸 PWD（工作目录）白名单精确匹配先行豁免——子串不得误杀底座。
+    assert!(!is_sensitive_env_name("PWD"));
+    assert!(!is_sensitive_env_name("pwd"));
     assert!(is_sensitive_env_name("NEMESISBOT_ROLE"));
     assert!(is_sensitive_env_name("NEMESISBOT_EXECUTOR_PIPE"));
     assert!(!is_sensitive_env_name("PATH"));

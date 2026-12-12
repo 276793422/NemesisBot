@@ -61,6 +61,12 @@ const WHITELIST: &[&str] = &[
 /// 跟 PHR 非 WD）此前全部漏剥，spawn 前剥除与 shell_bleed 泄漏检测两道
 /// 防线同源词表同漏。误杀面（PASSTHROUGH/BYPASS/FTP_PASSIVE 等罕见良性
 /// 名）由 `security.sanitize_child_env` 逃生开关兜底。
+/// `PWD`（BUG-20261212-067）：官方口令族缩写——`MYSQL_PWD` / `DB_PWD` /
+/// `ORACLE_PWD`（MySQL/Oracle 官方文档变量名）不含七子串任一而漏剥；
+/// 裸 `PWD`（工作目录）由白名单精确匹配先行豁免，不受子串影响。
+/// `WEBHOOK`（BUG-20261212-067 同批）：`SLACK_WEBHOOK_URL` /
+/// `DISCORD_WEBHOOK_URL` / `TEAMS_WEBHOOK_URL` 等官方变量名内嵌长效
+/// 密钥令牌，同族漏剥。
 const BLACKLIST_SUBSTRINGS: &[&str] = &[
     "KEY",
     "TOKEN",
@@ -69,6 +75,8 @@ const BLACKLIST_SUBSTRINGS: &[&str] = &[
     "PASSWD",
     "PASS",
     "CREDENTIAL",
+    "PWD",
+    "WEBHOOK",
 ];
 
 /// 变量名是否属 bot 内部命名空间（`NEMESISBOT_` 前缀，大小写不敏感）。
