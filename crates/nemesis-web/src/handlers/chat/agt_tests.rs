@@ -98,3 +98,33 @@ async fn agt_todo_get_without_workspace_bails() {
         .unwrap_err();
     assert_eq!(err, "workspace not configured");
 }
+
+/// BUG-20261212-064：chat.send/history_request 是三级协议 message 帧命令
+/// （无 reqId，websocket_handler 专支直派 bus），WSAPI（reqId 形）不承载
+/// ——守卫文案必须指明形态错（纠形指引），不得误报「unknown」（send 是
+/// 既有命令，误导第三方集成者去改命令名）。真实引信：ws-api-send（reqId
+/// 匹配器）打 chat.send 得到空泛 unknown，诊断绕路。
+#[tokio::test]
+async fn agt_send_history_request_shape_error_mentions_frame_form() {
+    let ctx = agt_ctx(Some("/tmp/agt-ws".to_string()));
+    for cmd in ["send", "history_request"] {
+        let err = ChatHandler
+            .handle_cmd(cmd, Some(serde_json::json!({ "content": "hi" })), &ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("message 帧命令") && err.contains("不走 WSAPI"),
+            "{cmd} 的守卫文案必须指明 message 帧/WSAPI 形态错: {err}"
+        );
+        assert!(
+            !err.contains("unknown"),
+            "{cmd} 不得误报 unknown（命令存在，是形态错）: {err}"
+        );
+    }
+    // 对照：真未知命令仍走 unknown 文案。
+    let err = ChatHandler
+        .handle_cmd("no_such_cmd", Some(serde_json::json!({})), &ctx)
+        .await
+        .unwrap_err();
+    assert_eq!(err, "unknown chat cmd: no_such_cmd");
+}
