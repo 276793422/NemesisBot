@@ -80,8 +80,14 @@ if errorlevel 1 (
     cargo build --profile release -p nemesisbot
     if errorlevel 1 ( echo [customize] BUILD FAILED & exit /b 1 )
 ) else (
-    for /f "delims=" %%F in ('%CFG% export --features') do set "FEATS=%%F"
-    for /f "delims=" %%P in ('%CFG% export --profile') do set "PROFILE=%%P"
+    REM BUG-20261213-021: capture exports through a temp file with an explicit
+    REM exit-code check -- for /f swallows the inner command's exit code (a
+    REM failed export = empty FEATS = cargo --features "" silently builds a
+    REM wrong-shape binary). The bash twin is covered by set -e.
+    call :capture_export FEATS --features
+    if errorlevel 1 ( echo [customize] ERROR: features export failed - aborting to avoid a wrong-shape binary. & exit /b 1 )
+    call :capture_export PROFILE --profile
+    if errorlevel 1 ( echo [customize] ERROR: profile export failed. & exit /b 1 )
     echo [customize] customized build - profile=!PROFILE! features=[!FEATS!]
     set "NEMESIS_PRICES_REFRESH=customize_%RANDOM%%RANDOM%"
     cargo build --profile !PROFILE! -p nemesisbot --no-default-features --features "!FEATS!"
@@ -140,4 +146,19 @@ if errorlevel 1 (
 )
 popd
 echo [customize] OK Vue frontend built
+exit /b 0
+
+REM ============ subroutine: capture an export value (fatal on nonzero) ====
+REM %1 = target variable name, %2 = export mode (--features / --profile).
+REM Exit code = the export's own exit code (BUG-20261213-021: for /f drops
+REM it). A legitimately empty value (all features off) stays empty.
+:capture_export
+set "CAP_TMP=%TEMP%\nb_customize_%RANDOM%%RANDOM%.tmp"
+"%CFG%" --root "%ROOT%" export %2 > "!CAP_TMP!"
+if errorlevel 1 ( del /q "!CAP_TMP!" >nul 2>&1 & exit /b 1 )
+set "CAP_VAL="
+set /p CAP_VAL=<"!CAP_TMP!"
+del /q "!CAP_TMP!" >nul 2>&1
+set "%1=!CAP_VAL!"
+set "CAP_VAL="
 exit /b 0
