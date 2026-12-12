@@ -105,7 +105,9 @@ fn guard(out_detail: *mut *mut c_char, f: impl FnOnce() -> (c_int, Option<String
             } else {
                 "opaque panic".into()
             };
-            put_detail(out_detail, &format!("host callback panic: {msg}"));
+            // 载荷全量进宿主日志，回 guest 只留定性（BUG-20261212-100）。
+            tracing::error!(target: "plugins", detail = %msg, "[WasmPlugin] 宿主回调 panic");
+            put_detail(out_detail, "host callback panic (internal detail logged)");
             host_err::UNAVAILABLE
         }
     }
@@ -306,14 +308,19 @@ unsafe extern "C" fn cb_workspace_read(
                 (host_err::OK, None)
             }
             Err(e) => {
+                // 分型回 guest：不存在 = not-found（BUG-20261212-096）。
+                let tag = match e {
+                    crate::host_impl::WorkspaceReadError::NotFound(_) => host_err::NOT_FOUND,
+                    crate::host_impl::WorkspaceReadError::Denied(_) => host_err::POLICY_DENIED,
+                };
                 caps.audit_event(
                     "plugin_workspace_read",
                     "denied",
                     &rel,
                     "LOW",
-                    &crate::host_impl::truncate_err(&e, 100),
+                    &crate::host_impl::truncate_err(e.text(), 100),
                 );
-                (host_err::POLICY_DENIED, Some(e))
+                (tag, Some(e.text().to_string()))
             }
         }
     })
