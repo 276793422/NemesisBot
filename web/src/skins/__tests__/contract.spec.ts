@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 // P2b 契约层守护（对齐 WSAPI commands() L1 注册表先例）：window.NemesisSkin
@@ -308,5 +308,45 @@ describe('config schema 漂移防线（v2 修订）', () => {
         expect(f.default).toBeLessThanOrEqual(f.range!.max)
       }
     }
+  })
+})
+
+describe('VITE_FEATURE 键 ↔ features.toml 单一真相源契约（BUG-20261213-001 回归锁）', () => {
+  function walkSources(dir: string, acc: string[] = []): string[] {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = resolve(dir, e.name)
+      if (e.isDirectory()) walkSources(p, acc)
+      else if (/\.(ts|vue)$/.test(e.name)) acc.push(p)
+    }
+    return acc
+  }
+
+  it('web/src 引用的每个 VITE_FEATURE_<KEY> 都能由 features.toml 的 id 生成', () => {
+    // 键漂移实录：ModelsView 曾读 WEBSOCKET 键（VITE_FEATURE_ 前缀），而 customize
+    // export --frontend-env 只按 features.toml id 生成键（id=webchat →
+    // VITE_FEATURE_WEBCHAT）——引用键无产出源，undefined !== 'false' 恒真，
+    // 闸静默恒失效。本测试钉死：前端任何 VITE_FEATURE_<KEY> 引用（含注释
+    // 引例）必须有 features.toml id 背书。
+    const sources = walkSources(resolve(import.meta.dirname, '../..'))
+    expect(sources.length).toBeGreaterThan(100) // 遍历失败（近空）= 红，防假绿
+    const keys = new Set<string>()
+    for (const p of sources) {
+      for (const m of readFileSync(p, 'utf8').matchAll(/VITE_FEATURE_([A-Z0-9_]+)/g)) {
+        keys.add(m[1])
+      }
+    }
+    expect(keys.size).toBeGreaterThan(20) // 键集解析失败（空集）= 红，防假绿
+    const toml = readFileSync(
+      resolve(import.meta.dirname, '../../../../scripts/customize/features.toml'),
+      'utf8',
+    )
+    const ids = new Set(
+      [...toml.matchAll(/^id\s*=\s*\"([^\"]+)\"$/gm)].map((m) =>
+        m[1].replace(/-/g, '_').toUpperCase(),
+      ),
+    )
+    expect(ids.size).toBeGreaterThan(40) // 清单解析失败 = 红，防假绿
+    const bogus = [...keys].filter((k) => !ids.has(k))
+    expect(bogus).toEqual([])
   })
 })

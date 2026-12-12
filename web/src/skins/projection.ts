@@ -147,7 +147,7 @@ const NAV_MORE: { id: string; label: string; path: string }[] = [
   { id: 'license', label: 'License', path: '/license' },
 ]
 
-/** feature 裁剪门控（Sidebar.vue itemFeature 同款：VITE_FEATURE_X=false 隐藏）。 */
+/** feature 裁剪门控（Sidebar.vue itemFeature 同款：VITE_FEATURE_<KEY>=false 隐藏）。 */
 const ITEM_FEATURE: Record<string, string> = {
   usage: 'USAGE',
   memory: 'MEMORY',
@@ -171,7 +171,7 @@ const ITEM_FEATURE: Record<string, string> = {
   'security-overview': 'SECURITY',
   'local-models': 'VOICE',
   // 事件/循环/目标管理面（项1/项5/目标系统）：events / loop / goals
-  // feature 闸（与 navModel 同源映射；VITE_FEATURE_X=false 裁掉）。
+  // feature 闸（与 navModel 同源映射；VITE_FEATURE_<KEY>=false 裁掉）。
   events: 'EVENTS',
   loops: 'LOOP',
   goals: 'GOALS',

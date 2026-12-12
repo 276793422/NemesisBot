@@ -9,9 +9,11 @@ import WebChatCard from '../components/WebChatCard.vue'
 const { request } = useWSAPI()
 const toast = useToast()
 
-// webchat 前端闸（VITE_FEATURE_WEBSOCKET 由 customize 从 features.toml 生成；
+// webchat 前端闸（BUG-20261213-001：键修正为 VITE_FEATURE_WEBCHAT——
+// 由 customize export --frontend-env 从 features.toml id=webchat 生成；
+// 旧键 WEBSOCKET 无任何 id 产出，undefined !== 'false' 恒真 = 闸恒失效；
 // 全量构建无 .env = undefined = 含卡片）。
-const webchatEnabled = import.meta.env.VITE_FEATURE_WEBSOCKET !== 'false'
+const webchatEnabled = import.meta.env.VITE_FEATURE_WEBCHAT !== 'false'
 
 // Backend returns: model_name, model, api_base, api_key (masked), proxy, is_default
 // + P3-2 raw extras (null = 未设置) + catalog_match (exact-key hit, nullable)
