@@ -688,3 +688,187 @@ fn w_run_execution_subcommand_set_clear_and_gate() {
     .unwrap_err();
     assert!(err.to_string().contains("backlog/todo"), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// 落定语义对偶（BUG-20261212-061）：挑战挂起闸 + 停车档案归档——WSAPI
+// issue.status / issue.move / issue.reopen 与 board_issue 工具都有，CLI
+// issue status / issue reopen 此前缺席。
+// ---------------------------------------------------------------------------
+
+/// 源单置 Blocked + 挂一条活跃修订单（挑战挂起态）。
+#[cfg(windows)] // Windows-form helper (Linux nightly: excluded, sweep)
+fn seed_challenge_suspended(home: &std::path::Path) -> i64 {
+    use nemesis_board::TaskOrigin;
+    let store = reopen_store(home);
+    let a = nemesis_board::assignment::Actor::admin("test");
+    let src = store.get_issue(1).map_err(anyhow::Error::msg).unwrap();
+    store
+        .transition_issue(src.id, IssueStatus::Blocked, &a)
+        .map_err(anyhow::Error::msg)
+        .unwrap();
+    let order = store
+        .create_issue(NewIssue {
+            title: "修订：NB-1（R1）".into(),
+            parent_issue_id: Some(src.id),
+            origin: Some(TaskOrigin {
+                origin_type: nemesis_board::AMENDMENT_ORIGIN_TYPE.into(),
+                origin_id: src.number.clone(),
+                origin_meta: Default::default(),
+            }),
+            ..Default::default()
+        })
+        .map_err(anyhow::Error::msg)
+        .unwrap();
+    order.id
+}
+
+/// 挑战挂起期（Blocked + 活跃修订单）人工翻状态必须 loud 拒绝、状态不变；
+/// 修订单落终态后同一命令放行（挂起已无对象）。
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[test]
+fn w_run_status_rejects_challenge_suspended_issue() {
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = TempHomeEnv::new();
+    run(
+        IssueAction::Create {
+            title: "src".into(),
+            description: String::new(),
+            priority: 1,
+            assignee: None,
+            project_id: None,
+            accept: None,
+            execution: None,
+        },
+        false,
+    )
+    .unwrap();
+    let order_id = seed_challenge_suspended(&th.home);
+
+    for target in ["todo", "in_progress", "cancelled"] {
+        let err = run(
+            IssueAction::Status {
+                issue: "NB-1".into(),
+                status: target.into(),
+            },
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("挑战处理中"), "{target}: {err}");
+    }
+    {
+        let store = reopen_store(&th.home);
+        assert_eq!(
+            store
+                .get_issue(1)
+                .map_err(anyhow::Error::msg)
+                .unwrap()
+                .status,
+            IssueStatus::Blocked,
+            "挂起期翻状态被拒后源单必须保持 Blocked"
+        );
+    }
+
+    // 修订单落终态 → 挂起解除，同一翻状态命令放行。
+    {
+        let store = reopen_store(&th.home);
+        store
+            .transition_issue(
+                order_id,
+                IssueStatus::Done,
+                &nemesis_board::assignment::Actor::admin("test"),
+            )
+            .map_err(anyhow::Error::msg)
+            .unwrap();
+    }
+    run(
+        IssueAction::Status {
+            issue: "NB-1".into(),
+            status: "todo".into(),
+        },
+        false,
+    )
+    .unwrap();
+    let store = reopen_store(&th.home);
+    assert_eq!(
+        store
+            .get_issue(1)
+            .map_err(anyhow::Error::msg)
+            .unwrap()
+            .status,
+        IssueStatus::Todo
+    );
+}
+
+/// 落定（cancelled）与重开都必须归档停车档案（移入 handoffs/archive/，
+/// 与 WSAPI issue.status / issue.reopen 同款恢复动作）。
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[test]
+fn w_run_status_terminal_and_reopen_archive_parking_handoff() {
+    let _g = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = TempHomeEnv::new();
+    run(
+        IssueAction::Create {
+            title: "parked".into(),
+            description: String::new(),
+            priority: 1,
+            assignee: None,
+            project_id: None,
+            accept: None,
+            execution: None,
+        },
+        false,
+    )
+    .unwrap();
+    let handoffs = crate::common::workspace_path(&th.home)
+        .join("board")
+        .join("handoffs");
+    std::fs::create_dir_all(&handoffs).unwrap();
+    let live = handoffs.join("NB-1.json");
+    let archive_names = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(handoffs.join("archive"))
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+
+    // 落定（cancelled）→ 档案归档。
+    std::fs::write(&live, r#"{"stop_kind":"unsure_streak"}"#).unwrap();
+    run(
+        IssueAction::Status {
+            issue: "NB-1".into(),
+            status: "cancelled".into(),
+        },
+        false,
+    )
+    .unwrap();
+    assert!(!live.exists(), "落定后活跃档案必须被归档");
+    let archived = archive_names();
+    assert!(
+        archived.iter().any(|n| n.starts_with("NB-1.")),
+        "archive/ 必须出现 NB-1 档案: {archived:?}"
+    );
+
+    // 重开：残留活跃档案（如旧版 CLI 取消时遗留）同样归档。
+    std::fs::write(&live, r#"{"stop_kind":"no_match"}"#).unwrap();
+    run(
+        IssueAction::Reopen {
+            issue: "NB-1".into(),
+        },
+        false,
+    )
+    .unwrap();
+    assert!(!live.exists(), "重开后活跃档案必须被归档");
+    assert!(
+        archive_names().iter().any(|n| n.starts_with("NB-1.")),
+        "archive/ 必须保留 NB-1 档案"
+    );
+}

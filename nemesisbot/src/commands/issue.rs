@@ -99,6 +99,13 @@ fn err(e: String) -> anyhow::Error {
     anyhow::Error::msg(e)
 }
 
+/// 归档停车档案（恢复类动作成功后，BUG-20261212-061）。CLI 进程未装配
+/// 进程级工作区槽 → 直传本命令的工作区根调可测内核（无档案 = no-op）。
+fn archive_parking_handoff(local: bool, issue_number: &str) {
+    let ws = common::workspace_path(&common::resolve_home(local));
+    nemesis_workflow_core::funnel::archive_handoff_best_effort_in(&ws, issue_number);
+}
+
 fn open_store(local: bool) -> Result<BoardStore> {
     let home = common::resolve_home(local);
     let db = common::workspace_path(&home).join("board").join("board.db");
@@ -263,8 +270,25 @@ pub fn run(action: IssueAction, local: bool) -> Result<()> {
             let id = resolve_issue_id(&store, &issue)?;
             let to = IssueStatus::from_str(&status)
                 .ok_or_else(|| anyhow::anyhow!("未知 status: {status}"))?;
+            // 挑战挂起闸（BUG-20261212-061）：源单挑战处理中禁止人工翻状态，
+            // 与 WSAPI issue.status / board_issue 工具同一单点谓词。
+            let cur = store.get_issue(id).map_err(err)?;
+            if nemesis_web::handlers::board::is_challenge_suspended(&store, &cur) {
+                let num = nemesis_web::handlers::board::active_amendment_child(&store, id)
+                    .map(|a| a.number)
+                    .unwrap_or_default();
+                return Err(anyhow::anyhow!(
+                    "{}",
+                    nemesis_web::handlers::board::challenge_suspended_status_error(&num)
+                ));
+            }
             let issue = store.transition_issue(id, to, &actor).map_err(err)?;
             println!("状态已转移");
+            // 落定 = 恢复动作之一：归档停车档案（BUG-20261212-061，WSAPI
+            // issue.status 同款；best-effort，失败只 WARN）。
+            if matches!(to, IssueStatus::Done | IssueStatus::Cancelled) {
+                archive_parking_handoff(local, &issue.number);
+            }
             // 落定联动（终态死锁横扫补齐）：done/cancelled 走全仓单一出口
             // on_issue_settled（环节封存/父单同步/项目收口触发/级联阻塞-
             // 补派波），与 WSAPI issue.status / issue.move / board_issue
@@ -309,6 +333,8 @@ pub fn run(action: IssueAction, local: bool) -> Result<()> {
         IssueAction::Reopen { issue } => {
             let id = resolve_issue_id(&store, &issue)?;
             let issue = store.reopen_issue(id, &actor).map_err(err)?;
+            // 重开 = 用户接手（恢复动作之一）：归档停车档案（BUG-20261212-061）。
+            archive_parking_handoff(local, &issue.number);
             println!("已 reopen 回 backlog");
             print_issue(&issue);
         }
