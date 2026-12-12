@@ -48,7 +48,7 @@ pub fn build_cluster_agent_loop(
 ) -> Result<(
     Arc<nemesis_agent::r#loop::AgentLoop>,
     nemesis_agent::types::AgentConfig,
-    Option<Arc<crate::cluster_request_logger_observer::ClusterRequestLoggerObserver>>,
+    Option<Arc<crate::cluster::cluster_request_logger_observer::ClusterRequestLoggerObserver>>,
 )> {
     use nemesis_agent::r#loop::AgentLoop;
 
@@ -321,7 +321,7 @@ pub fn build_cluster_agent_loop(
     // 未 install = None 零回归）。provider_reloader 注入已随凭据卡撤除
     // （BUG-20261123-012）。
     #[cfg(feature = "security")]
-    if let Some(broker) = crate::credential_broker::current() {
+    if let Some(broker) = crate::security::credential_broker::current() {
         agent_loop.set_credential_broker(broker);
     }
     // 集群 agent 同样注入共享 LspManager（B 端跑长任务写码时也享受
@@ -456,7 +456,7 @@ pub fn build_cluster_agent_loop(
     // 服务会话臂不可解析键的 `_no_session` 安全网）；transfer 传输暂存
     // （.staging 分块）与存量报文原地语义不变。
     let cluster_observer: Option<
-        Arc<crate::cluster_request_logger_observer::ClusterRequestLoggerObserver>,
+        Arc<crate::cluster::cluster_request_logger_observer::ClusterRequestLoggerObserver>,
     > = {
         let logging_config = nemesis_agent::request_logger::LoggingConfig {
             enabled: true,
@@ -466,7 +466,7 @@ pub fn build_cluster_agent_loop(
         };
         let workspace_path = shared.workspace_dir();
         let observer = Arc::new(
-            crate::cluster_request_logger_observer::ClusterRequestLoggerObserver::new(
+            crate::cluster::cluster_request_logger_observer::ClusterRequestLoggerObserver::new(
                 logging_config,
                 &workspace_path,
             ),
@@ -523,7 +523,7 @@ pub fn build_cluster_agent_loop(
         editor_gate,
         // 目标系统文件保护（D-Q3；worker 同主 agent 装守卫——人配目标在
         // 集群执行语境同样只读）。
-        goals_guard: crate::goals_engine::workspace_goals_guard(&shared.workspace_dir()),
+        goals_guard: crate::goals::goals_engine::workspace_goals_guard(&shared.workspace_dir()),
         // 审计面日志树保护：worker root=bot workspace，logs/ 同为审计面。
         protect_log_tree: true,
     }));
@@ -559,8 +559,8 @@ pub fn build_cluster_agent_loop(
     #[cfg(all(feature = "board", feature = "cluster"))]
     {
         agent_loop.register_tool(
-            crate::board_discuss_tool::TOOL_NAME.to_string(),
-            Box::new(crate::board_discuss_tool::BoardDiscussTool::new(
+            crate::board::discuss_tool::TOOL_NAME.to_string(),
+            Box::new(crate::board::discuss_tool::BoardDiscussTool::new(
                 cluster.clone(),
             )),
         );
@@ -570,8 +570,8 @@ pub fn build_cluster_agent_loop(
         // 收录 = Big/Unresolved 全量可见，mini/normal 不给：跨节点认领
         // 与跨节点发言同信任级）。
         agent_loop.register_tool(
-            crate::board_claim_tool::TOOL_NAME.to_string(),
-            Box::new(crate::board_claim_tool::BoardClaimTool::new(
+            crate::board::claim_tool::TOOL_NAME.to_string(),
+            Box::new(crate::board::claim_tool::BoardClaimTool::new(
                 cluster.clone(),
             )),
         );
@@ -580,9 +580,9 @@ pub fn build_cluster_agent_loop(
         // with_cluster 注入集群句柄：HTTP 直连连接级失败（跨网段）时走
         // asset.meta/asset.chunk RPC 分块兜底。
         agent_loop.register_tool(
-            crate::board_asset_tool::TOOL_NAME.to_string(),
+            crate::board::asset_tool::TOOL_NAME.to_string(),
             Box::new(
-                crate::board_asset_tool::BoardAssetTool::new(shared.workspace_dir())
+                crate::board::asset_tool::BoardAssetTool::new(shared.workspace_dir())
                     .with_cluster(cluster.clone())
                     // 会话资产区树根（主 workspace）：publish 相对路径优先
                     // 锚调用方会话 home——generate_image 产物自 2026-11-12

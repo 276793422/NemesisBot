@@ -353,6 +353,21 @@ func TestPlannerProfMarkers(t *testing.T) {
 	if got, _ := healSubs[1]["description"].(string); strings.Contains(got, "<PLAN_PROF_BAD>") {
 		t.Fatalf("healed plan must not re-embed marker, desc = %s", got)
 	}
+	// 依赖链钉死（0→1→2）：profPlan 三子任务必须带真实依赖边——2026-12-07
+	// 变体对赌机械闸对「全并行 + 「N：」标号尾段」形态直接拒绝（U4 三次
+	// 假红实录），链边 = 有真实执行顺序 = 闸放行条件。此断言防实现与注释
+	// 再漂移回全并行形态。
+	for i, wantDeps := range [][]int{{}, {0}, {1}} {
+		depsRaw, _ := healSubs[i]["depends_on"].([]interface{})
+		if len(depsRaw) != len(wantDeps) {
+			t.Fatalf("healed sub %d depends_on len = %d, want %d", i, len(depsRaw), len(wantDeps))
+		}
+		for j, wd := range wantDeps {
+			if got, _ := depsRaw[j].(float64); int(got) != wd {
+				t.Fatalf("healed sub %d depends_on[%d] = %v, want %d", i, j, depsRaw[j], wd)
+			}
+		}
+	}
 
 	// <PLAN_PROF_BAD_STUBBORN>：回灌输入同样只有 prev（内嵌完整激活标记
 	// <PLAN_PROF_BAD_STUBBORN>）→ 3 轮恒命中坚持分支（不会误落 BAD 自愈）。

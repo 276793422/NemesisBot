@@ -333,7 +333,7 @@ pub fn onboard_default(home: &Path, local: bool, mode: OnboardMode) -> anyhow::R
     // 评估器/管理命令都找不到规则）。两种模式都 only-if-absent。
     #[cfg(feature = "eval")]
     {
-        let rules_path = crate::eval_assessor::rules_file_path(home);
+        let rules_path = crate::eval::eval_assessor::rules_file_path(home);
         if let Some(parent) = rules_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -343,7 +343,7 @@ pub fn onboard_default(home: &Path, local: bool, mode: OnboardMode) -> anyhow::R
             // Warning，不打印假成功（BUG-20261122-035 同族收编）。
             match nemesis_utils::write_file_atomic(
                 &rules_path.to_string_lossy(),
-                crate::eval_assessor::DEFAULT_RULES_JSON.as_bytes(),
+                crate::eval::eval_assessor::DEFAULT_RULES_JSON.as_bytes(),
                 0o600,
             ) {
                 Ok(()) => println!("  Eval rules config created"),

@@ -86,7 +86,9 @@ fn resolved(home: &Path) -> (QuicConfig, std::path::PathBuf) {
 /// （CLI 是显式意志，没有降级可言）。
 #[cfg(feature = "cluster")]
 async fn run_keygen(home: &Path, force: bool) -> Result<(), String> {
-    use crate::roaming_plugin_loader::{RoamingLoadOutcome, load_roaming_plugin, relay_init_json};
+    use crate::plugins::roaming_plugin_loader::{
+        RoamingLoadOutcome, load_roaming_plugin, relay_init_json,
+    };
     use nemesis_cluster::roaming::plugin_bridge::{self, BridgeOutcome};
     use nemesis_cluster::roaming::roaming_key_path;
 
@@ -166,7 +168,7 @@ async fn run_keygen(home: &Path, force: bool) -> Result<(), String> {
 /// 裸奔不可放行）。插件缺席/拒载 = 诚实报错退出（显式意志不降级）。
 #[cfg(feature = "cluster")]
 pub(crate) async fn run_relay_server(home: &Path) -> Result<(), String> {
-    use crate::roaming_plugin_loader::{
+    use crate::plugins::roaming_plugin_loader::{
         RoamingLoadOutcome, load_roaming_plugin, roaming_start, roaming_stop,
     };
 
@@ -197,7 +199,7 @@ pub(crate) async fn run_relay_server(home: &Path) -> Result<(), String> {
 
     // 插件装载（幂等——gateway 已装载时直接 Loaded）。init 配置 = relay 段
     // raw 直传（loader 纪律：不走 typed 往返）。
-    let init_json = crate::roaming_plugin_loader::relay_init_json(&config_path);
+    let init_json = crate::plugins::roaming_plugin_loader::relay_init_json(&config_path);
     match load_roaming_plugin(
         &workspace,
         &init_json,
@@ -307,12 +309,12 @@ async fn show_status(home: &Path) -> Result<(), String> {
     // [node].iroh_id 声明可对账）。QUIC 插件化：身份派生（seed→node_id
     // 是 ed25519 运算）在插件内——装载走桥读；缺席/失败 = 诚实注记
     // （状态面不因身份读不到而失败，配置段照常展示）。
-    match crate::roaming_plugin_loader::load_roaming_plugin(
+    match crate::plugins::roaming_plugin_loader::load_roaming_plugin(
         &workspace,
-        &crate::roaming_plugin_loader::relay_init_json(&config_path),
+        &crate::plugins::roaming_plugin_loader::relay_init_json(&config_path),
         &nemesis_path::workspace_config_dir(&workspace),
     ) {
-        crate::roaming_plugin_loader::RoamingLoadOutcome::Loaded => {
+        crate::plugins::roaming_plugin_loader::RoamingLoadOutcome::Loaded => {
             match nemesis_cluster::roaming::plugin_bridge::get_iroh_id().await {
                 nemesis_cluster::roaming::plugin_bridge::BridgeOutcome::Ok(hex) => {
                     println!("本机 iroh 身份: iroh:{hex}");
@@ -326,15 +328,15 @@ async fn show_status(home: &Path) -> Result<(), String> {
                 }
             }
         }
-        crate::roaming_plugin_loader::RoamingLoadOutcome::DisabledBySwitch => {
+        crate::plugins::roaming_plugin_loader::RoamingLoadOutcome::DisabledBySwitch => {
             println!("本机 iroh 身份: plugin_roaming 已停用（本地插件库开关）——身份面不装配");
         }
-        crate::roaming_plugin_loader::RoamingLoadOutcome::Absent => {
+        crate::plugins::roaming_plugin_loader::RoamingLoadOutcome::Absent => {
             println!(
                 "本机 iroh 身份: plugin_roaming 未安装（exe 旁 plugins/plugin_roaming 缺席——身份派生面在插件内）"
             );
         }
-        crate::roaming_plugin_loader::RoamingLoadOutcome::Rejected(reason) => {
+        crate::plugins::roaming_plugin_loader::RoamingLoadOutcome::Rejected(reason) => {
             println!("本机 iroh 身份: plugin_roaming 拒载（{reason}）");
         }
     }

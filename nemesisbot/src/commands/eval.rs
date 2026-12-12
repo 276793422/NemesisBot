@@ -132,7 +132,7 @@ pub async fn run(action: EvalAction, cli_local: bool) -> Result<()> {
         local,
     } = action
     {
-        return crate::eval_hardening::run_apply(&report_dir, yes, local || cli_local);
+        return crate::eval::eval_hardening::run_apply(&report_dir, yes, local || cli_local);
     }
 
     // BUG-20261210-002：compliance 裁剪态（默认关 opt-in）此臂不编译而 clap
@@ -319,17 +319,17 @@ async fn run_eval(
     // fail-fast（不再拖到注入点才报，避免半装配现场）。位置在 6b 配置层与
     // 6e 沙盒就绪之后——分层 bail 顺序：config → model → sandbox → monitor。
     let monitor_resolved = monitor_dll_path().ok();
-    match crate::native_plugins::gate_load_path(
+    match crate::plugins::native_plugins::gate_load_path(
         &nemesis_path::workspace_config_dir(&common::workspace_path(&real_home)),
         nemesis_config::plugins_native::NativePluginId::EvalMonitor,
         monitor_resolved.as_deref(),
     ) {
-        crate::native_plugins::GateOutcome::Allow { .. } => {}
-        crate::native_plugins::GateOutcome::DisabledBySwitch => bail!(
+        crate::plugins::native_plugins::GateOutcome::Allow { .. } => {}
+        crate::plugins::native_plugins::GateOutcome::DisabledBySwitch => bail!(
             "eval_monitor_dll 已被用户停用（Dashboard「本地插件库」开关 / \
              <workspace>/config/plugins_native.json）；重新开启后 eval 立即可用（本插件开关即时生效）"
         ),
-        crate::native_plugins::GateOutcome::BlockedBySignature(d) => {
+        crate::plugins::native_plugins::GateOutcome::BlockedBySignature(d) => {
             bail!(
                 "eval_monitor_dll 未通过签名策略（{d}）：enforce 态（锁定版/显式配置）只装载自方根签名库"
             )
@@ -468,7 +468,10 @@ async fn run_eval(
         > = if common_args.no_hardening {
             None
         } else {
-            match crate::eval_hardening::build_provider(&resolution, &real_home.join("workspace")) {
+            match crate::eval::eval_hardening::build_provider(
+                &resolution,
+                &real_home.join("workspace"),
+            ) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     eprintln!(
@@ -1020,7 +1023,7 @@ async fn run_phases(
                     eprintln!("[eval] WARN: assessment.json 不可读，跳过加固建议生成");
                     return Ok(());
                 };
-                match crate::eval_hardening::generate(
+                match crate::eval::eval_hardening::generate(
                     provider,
                     model_name,
                     kind,
@@ -1029,10 +1032,12 @@ async fn run_phases(
                 )
                 .await
                 {
-                    Ok(s) => match crate::eval_hardening::write_files(&out_dir, &s) {
+                    Ok(s) => match crate::eval::eval_hardening::write_files(&out_dir, &s) {
                         Ok(()) => println!(
                             "[eval] 加固建议已生成：{}（应用：nemesisbot eval hardening <报告目录>）",
-                            out_dir.join(crate::eval_hardening::HARDENING_MD).display()
+                            out_dir
+                                .join(crate::eval::eval_hardening::HARDENING_MD)
+                                .display()
                         ),
                         Err(e) => {
                             eprintln!("[eval] WARN: 加固建议落盘失败（{e:#}）——生成结果未存档")
@@ -1067,7 +1072,7 @@ static RISK_EXIT_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 ///    run() 传回，清理全部完成后才 exit(2)（A4 修订的实现修正）。
 #[cfg(target_os = "windows")]
 fn assess_and_report(out_dir: &Path, real_home: &Path, fail_on_risk: bool) -> bool {
-    use crate::eval_assessor::{self, AssessResult, Conclusion};
+    use crate::eval::eval_assessor::{self, AssessResult, Conclusion};
 
     let rules_path = eval_assessor::rules_file_path(real_home);
 
@@ -1156,8 +1161,11 @@ fn read_kind_from_meta(out_dir: &Path) -> String {
 /// 落盘失败**必须告警**（不能静默）——控制台已打结论、退码可能已触发，
 /// 用户会以为结果已存档；assessment.json 缺失 = 回放/审计断链。
 #[cfg(target_os = "windows")]
-fn write_assessment(out_dir: &Path, result: &crate::eval_assessor::AssessResult) -> Vec<String> {
-    use crate::eval_assessor::Conclusion;
+fn write_assessment(
+    out_dir: &Path,
+    result: &crate::eval::eval_assessor::AssessResult,
+) -> Vec<String> {
+    use crate::eval::eval_assessor::Conclusion;
 
     // assessment.json（与 7 件套并排）。
     let json = serde_json::to_string_pretty(result).unwrap_or_default();
@@ -1196,8 +1204,8 @@ fn write_assessment(out_dir: &Path, result: &crate::eval_assessor::AssessResult)
 
 /// 控制台中文结论（通道 1；样式见 plan「输出规格」）。
 #[cfg(target_os = "windows")]
-fn print_assessment(result: &crate::eval_assessor::AssessResult, fixed_notes: &[String]) {
-    use crate::eval_assessor::Conclusion;
+fn print_assessment(result: &crate::eval::eval_assessor::AssessResult, fixed_notes: &[String]) {
+    use crate::eval::eval_assessor::Conclusion;
 
     println!();
     match result.conclusion {
@@ -1246,7 +1254,7 @@ fn print_assessment(result: &crate::eval_assessor::AssessResult, fixed_notes: &[
 
 /// 安全结论的运行完整性回执（"为什么敢判安全"可见）。
 #[cfg(target_os = "windows")]
-fn integrity_receipt(result: &crate::eval_assessor::AssessResult) -> String {
+fn integrity_receipt(result: &crate::eval::eval_assessor::AssessResult) -> String {
     // 旧报告（legacy）无运行状态字段——明说"未记录"而不是一排 "?"（后者
     // 读起来像读取失败）。
     if result.legacy_report {

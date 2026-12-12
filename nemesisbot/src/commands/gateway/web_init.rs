@@ -292,7 +292,7 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
             if let Some(hub_cluster) = bridge_cluster_slot.get() {
                 // 身份 sink 与桥 RPC 枢纽共用同一映射表（桥链路 id ↔ 集群 id）。
                 let bridge_sink = std::sync::Arc::new(
-                    crate::bridge_cluster::BridgeClusterSink::new(hub_cluster.clone()),
+                    crate::cluster::bridge_cluster::BridgeClusterSink::new(hub_cluster.clone()),
                 );
                 relay_server.set_identity_sink(bridge_sink.clone());
                 relay_server.set_hub_node_id(hub_cluster.node_id().to_string());
@@ -303,12 +303,13 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
                 if let (Some(hub_rpc_server), Some(hub_rpc_client)) =
                     (hub_cluster.rpc_server(), hub_cluster.rpc_client_arc())
                 {
-                    let hub_bridge = std::sync::Arc::new(crate::bridge_rpc::HubBridgeRpc::new(
-                        hub_rpc_server.clone(),
-                        hub_cluster.node_id().to_string(),
-                        bridge_sink.clone(),
-                        relay_server.clone(),
-                    ));
+                    let hub_bridge =
+                        std::sync::Arc::new(crate::cluster::bridge_rpc::HubBridgeRpc::new(
+                            hub_rpc_server.clone(),
+                            hub_cluster.node_id().to_string(),
+                            bridge_sink.clone(),
+                            relay_server.clone(),
+                        ));
                     relay_server.set_cluster_frame_sink(hub_bridge.clone());
                     hub_rpc_client.set_bridge_transport(hub_bridge);
                     info!("[Relay] 桥帧 RPC 枢纽已装配（上行喂本地 RPC 链 + 出口桥仲裁）");
@@ -400,7 +401,7 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
         Some(bridge.client.clone())
     });
     if let Some(client) = &bridge_client_launch {
-        let node_id = crate::bridge_client::hostname_node_id();
+        let node_id = crate::cluster::bridge_client::hostname_node_id();
         info!(
             "[Bridge] 桥客户端已配置（中继 {}，身份 {}）",
             client.relay_url, node_id
@@ -1331,7 +1332,7 @@ mod cov_tests;
 /// None = 本进程没跑过自验（理论上不可能——main 阶段必调；测试装配兜底）。
 fn signature_status_from_start_check()
 -> Option<std::sync::Arc<nemesis_web::handlers::signature_status::SignatureVerifyStatus>> {
-    let sc = crate::verify_policy::start_check()?;
+    let sc = crate::security::verify_policy::start_check()?;
     let (last_result, key_fp, detail) = match &sc.outcome {
         Some(o) => (Some(o.state.clone()), o.key_fp.clone(), o.detail.clone()),
         None if sc.degraded => (

@@ -6,7 +6,7 @@
 //! 后服务端面照常）。总闸/名册关 = 诚实报错不静默。
 
 use crate::common;
-use crate::mail_plugin_loader::{self, MailLoadOutcome};
+use crate::plugins::mail_plugin_loader::{self, MailLoadOutcome};
 use anyhow::{Result, anyhow};
 use serde_json::json;
 

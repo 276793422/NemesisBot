@@ -246,6 +246,11 @@ func plannerDefaultPlan(parentTitle string, expNote string) []plannerSub {
 // 3 个全就绪子任务（无依赖），全部 worker 角色、空标签。0/1 是互斥对
 // （[TOUCH] shared/a.txt 同路径），2 独立（solo/c.txt）。预期调度行为：
 // 互斥对不并发（R-9 闸串行或错开）、独立单可派到另一台 worker。
+// ⚠ 当前 cluster-uat 零消费者（历史测试已移除，死形态保留）：此形态
+// （全并行 + 「N：」标号尾段 + 共享父标题前缀）会撞 2026-12-07 变体
+// 对赌机械闸（无内部依赖边 = 对赌特征形态，planner 三轮全拒）——复活
+// 消费者前必须先解决（标题差异化尾段 / 或测试改走显式并行路径），
+// plannerProfPlan 加依赖链的教训见其头注释。
 func plannerParallelPlan(parentTitle string) []plannerSub {
 	return []plannerSub{
 		{
@@ -369,6 +374,8 @@ func plannerAnchorPlan(parentTitle string, mode string) []plannerSub {
 // 标签；子3 在子2 之后重估 → granted_tags 投影合并 → 正常匹配（不再走
 // 兜底）。验证 E 台账 + 同类第二单正常匹配闭环。（无依赖：链式计划会被
 // 依赖闸卡在 in_review 前序单上——auto_accept=false 时前序永不为 done。）
+// ⚠ 当前 cluster-uat 零消费者（死形态保留）：同 plannerParallelPlan 头
+// 注释警示——全并行 + 「N：」标号尾段会撞变体对赌机械闸，复活前先解决。
 func plannerTagsPlan(parentTitle string) []plannerSub {
 	return []plannerSub{
 		{
@@ -488,6 +495,11 @@ func plannerProfSinglePlan(parentTitle, prof, desc, ac string) []plannerSub {
 // plannerProfPlan 职能非法枚举计划（<PLAN_PROF_BAD> / <PLAN_PROF_BAD_STUBBORN>）：
 // 3 子任务链 0→1→2，子任务2 required_profession = prof 参数（合法值 =
 // 自愈轮输出；"dev;cpp" = 非法，slug 语法非法 → 解析期拒绝）。
+// 依赖链必须真实存在（子2 deps [0]、子3 deps [1]）——2026-12-07 planner
+// 变体对赌机械闸（nemesis-board planner.rs variant_gambling_error）对
+// 「≥3 子任务共享 ≥6 字前缀 + 尾段「N：」标号 + 簇内无依赖边」的形态
+// 直接拒绝（三次 U4 假红实录：plan chain backoff 30/60/120s → 90s
+// plan_ready 窗口必超）；有内部依赖边 = 有真实执行顺序，闸放行。
 // marker 非空时把该标记（完整激活标记，含 STUBBORN 形态）内嵌进子任务2
 // 描述——build_retry_prompt 只回携带上一次输出（不带原始任务文本），
 // 回灌轮分支探测的是 prev 里的内嵌标记，必须与激活标记同形。自愈轮
@@ -514,7 +526,7 @@ func plannerProfPlan(parentTitle string, prof string, marker string) []plannerSu
 			RequiredTags:       []string{},
 			RequiredProfession: prof,
 			AcceptanceCriteria: "回复包含：P2完成",
-			DependsOn:          []int{},
+			DependsOn:          []int{0},
 		},
 		{
 			Title:              parentTitle + " · 子任务3：普通单",
@@ -522,7 +534,7 @@ func plannerProfPlan(parentTitle string, prof string, marker string) []plannerSu
 			RequiredRole:       "worker",
 			RequiredTags:       []string{},
 			AcceptanceCriteria: "回复包含：P3完成",
-			DependsOn:          []int{},
+			DependsOn:          []int{1},
 		},
 	}
 }

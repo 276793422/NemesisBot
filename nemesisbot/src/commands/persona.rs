@@ -244,9 +244,9 @@ fn cmd_restore(workspace: &std::path::Path) -> Result<()> {
 /// 用户意志，注记一行；被拒 = stderr 留痕——headless CLI 无 tracing 面板，
 /// 用户需要知道为什么没有快照兜底）。
 fn ensure_snapshot_plugin(workspace: &std::path::Path) {
-    use crate::resources_plugin_loader::ResourcesLoadOutcome;
+    use crate::plugins::resources_plugin_loader::ResourcesLoadOutcome;
     let config_dir = nemesis_path::workspace_config_dir(workspace);
-    match crate::resources_plugin_loader::load_resources_plugin(&config_dir) {
+    match crate::plugins::resources_plugin_loader::load_resources_plugin(&config_dir) {
         ResourcesLoadOutcome::Rejected(reason) => {
             eprintln!("[plugin-resources] 快照插件装载被拒（{reason}）——超市将走纯在线");
         }

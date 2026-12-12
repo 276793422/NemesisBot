@@ -971,5 +971,5 @@ pub fn resolve_agent_credential(
     name: &str,
 ) -> Result<String, String> {
     let vp = nemesis_path::resolve_vault_path_in_workspace(workspace);
-    crate::vault_runtime::resolve_alias_at(&vp, &format!("agent/{agent_id}/{name}"))
+    crate::security::vault_runtime::resolve_alias_at(&vp, &format!("agent/{agent_id}/{name}"))
 }

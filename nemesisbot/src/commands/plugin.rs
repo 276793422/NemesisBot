@@ -168,12 +168,14 @@ fn persisted_trust_store(home: &std::path::Path) -> nemesis_security::signature:
 fn cli_manager(
     home: &std::path::Path,
 ) -> Result<std::sync::Arc<nemesis_plugins_wasm::PluginManager>> {
-    let rc = crate::plugin_bridge::read_runtime_config(home);
+    let rc = crate::plugins::plugin_bridge::read_runtime_config(home);
     let manager = std::sync::Arc::new(
         nemesis_plugins_wasm::PluginManager::new(
             &common::workspace_path(home),
             rc.limits,
-            std::sync::Arc::new(crate::plugin_bridge::VaultPluginSecrets::for_home(home)),
+            std::sync::Arc::new(crate::plugins::plugin_bridge::VaultPluginSecrets::for_home(
+                home,
+            )),
         )
         .map_err(err_msg)?,
     );

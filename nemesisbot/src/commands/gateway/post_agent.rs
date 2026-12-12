@@ -167,7 +167,7 @@ pub(crate) struct PostAgentWiring {
     pub projects_manager: Arc<crate::projects::manager::ProjectLoopManager>,
     /// PB-7 real_port 局域 IP / heal spawn / tray 菜单 / 停机 take（@cluster）。
     #[cfg(feature = "cluster")]
-    pub cluster_adapter: Option<Arc<crate::cluster_service::ClusterServiceAdapter>>,
+    pub cluster_adapter: Option<Arc<crate::cluster::cluster_service::ClusterServiceAdapter>>,
     /// PB-7 board_role 解析 / 资产签发 node_id（@cluster）。
     #[cfg(feature = "cluster")]
     pub cluster_arc_ref: Option<std::sync::Arc<nemesis_cluster::cluster::Cluster>>,
@@ -252,7 +252,9 @@ pub(crate) async fn init_post_agent(
     // 注记：None 前向声明随迁入本函数——赋值在下方 ClusterService
     // Adapter 构建（四元组消费点）。
     #[cfg(feature = "cluster")]
-    let mut cluster_adapter: Option<Arc<crate::cluster_service::ClusterServiceAdapter>> = None;
+    let mut cluster_adapter: Option<
+        Arc<crate::cluster::cluster_service::ClusterServiceAdapter>,
+    > = None;
 
     // --- Swarm: 主持人裁决桥（nb_bus 注册早于 agent_loop 构建）---
     // 槽填装由 AgentLoopServiceAdapter 唯一承担（start 写 Some / stop 写
@@ -274,7 +276,7 @@ pub(crate) async fn init_post_agent(
     // 精确同权威（standalone 放行 / enabled+角色闸 / worker 不装）。
     #[cfg(all(feature = "board", feature = "cluster"))]
     let mut doom_director_assembly: Option<
-        std::sync::Arc<crate::board_review::BoardReviewDeps>,
+        std::sync::Arc<crate::board::review::BoardReviewDeps>,
     > = None;
     #[cfg(all(feature = "board", feature = "cluster"))]
     {
@@ -315,7 +317,7 @@ pub(crate) async fn init_post_agent(
         // 关 = worker/评审会话遇 High/Critical 操作逐张弹审批卡、300s 超时
         // 自动拒绝 × N——无人值守窗内任务全军覆没的实锤配置态。启动一次性
         // warn 指路（读失败 = 诚实缺省态不炸）。
-        if let Ok(cfg) = crate::board_review::load_board_flags(&home)
+        if let Ok(cfg) = crate::board::review::load_board_flags(&home)
             && !cfg.attendance.unattended_auto_approve
             && cfg.attendance.normalized_mode() == Ok(nemesis_config::AttendanceMode::Unattended)
         {
@@ -327,7 +329,7 @@ pub(crate) async fn init_post_agent(
             && let (Some(store), Some((cluster, _, _, _))) =
                 (board_store.clone(), cluster_adapter_refs.as_ref())
         {
-            let deps = crate::board_review::BoardReviewDeps {
+            let deps = crate::board::review::BoardReviewDeps {
                 store,
                 // （机制加固）：锚点根单一权威定义——经
                 // workspace_dir() 解析（显式覆盖跟随，canonical 回退），
@@ -336,7 +338,7 @@ pub(crate) async fn init_post_agent(
                 home: home.clone(),
                 moderator_loop: board_moderator_loop.clone(),
                 cluster: cluster.clone(),
-                identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(
+                identity: std::sync::Arc::new(crate::board::review::ClusterNodeIdentity(
                     cluster.clone(),
                 )),
                 estop: shared_resources.estop.clone(),
@@ -356,7 +358,7 @@ pub(crate) async fn init_post_agent(
             // 父单收口钩子闭包。
             let replay_sweep_deps = hook_deps.clone();
             // /：estop 释放 watcher——把冻结停车的评审逐条复评恢复。
-            crate::board_review::spawn_estop_resume_watcher((*hook_deps).clone());
+            crate::board::review::spawn_estop_resume_watcher((*hook_deps).clone());
             // B1.5 钩子槽收编：合并依赖注入（原 install_merge_deps/MERGE_DEPS
             // OnceLock）换形为四钩子挂载——合并触发/评审触发/审计漏斗/落定
             // 下行，全部经 writeback.rs 静态槽回调装配（依赖倒置不变：
@@ -365,7 +367,7 @@ pub(crate) async fn init_post_agent(
             let archive_deps = hook_deps.clone();
             nemesis_web::handlers::board::set_archive_merge_hook(std::sync::Arc::new(
                 move |task_id: &str| {
-                    crate::board_archive_ingest::merge_and_maybe_review_with(
+                    crate::board::archive_ingest::merge_and_maybe_review_with(
                         archive_deps.as_ref(),
                         task_id,
                     )
@@ -375,14 +377,14 @@ pub(crate) async fn init_post_agent(
             let review_deps = hook_deps.clone();
             nemesis_web::handlers::board::set_board_review_trigger_hook(std::sync::Arc::new(
                 move |issue_id: i64| {
-                    crate::board_review::spawn_board_review((*review_deps).clone(), issue_id);
+                    crate::board::review::spawn_board_review((*review_deps).clone(), issue_id);
                 },
             ));
             // ③ 评审结论审计漏斗（apply_review_decision 三态 → 单一审计）：
             let audit_deps = hook_deps.clone();
             nemesis_web::handlers::board::set_review_decision_audit_hook(std::sync::Arc::new(
                 move |issue_id: i64, decision: &str, verdict: &str, details: serde_json::Value| {
-                    crate::board_review::record_auto_decide(
+                    crate::board::review::record_auto_decide(
                         audit_deps.as_ref(),
                         issue_id,
                         decision,
@@ -413,7 +415,7 @@ pub(crate) async fn init_post_agent(
             let replay_deps = hook_deps.clone();
             nemesis_web::handlers::board::set_resume_replay_hook(std::sync::Arc::new(
                 move |project_id: i64| {
-                    crate::board_archive_ingest::replay_pending_merges(
+                    crate::board::archive_ingest::replay_pending_merges(
                         replay_deps.as_ref(),
                         project_id,
                     )
@@ -424,7 +426,7 @@ pub(crate) async fn init_post_agent(
             let retry_deps = hook_deps.clone();
             nemesis_web::handlers::board::set_retry_merge_hook(std::sync::Arc::new(
                 move |issue: &nemesis_board::models::Issue| {
-                    crate::board_archive_ingest::retry_merge_for_issue(retry_deps.as_ref(), issue)
+                    crate::board::archive_ingest::retry_merge_for_issue(retry_deps.as_ref(), issue)
                 },
             ));
             let hook_home = home.clone();
@@ -444,7 +446,7 @@ pub(crate) async fn init_post_agent(
                         .map(|c| c.board.unwrap_or_default());
                     match flags {
                         Ok(f) if f.auto_close_parent => {
-                            crate::board_review::spawn_parent_review(
+                            crate::board::review::spawn_parent_review(
                                 (*hook_deps).clone(),
                                 parent_id,
                             );
@@ -466,7 +468,7 @@ pub(crate) async fn init_post_agent(
             // --- 全自动流转：项目收口验收钩子注册 ---
             // 全部顶层父单 done → notify 聚合预检过了才 fire；旗标
             // `board.review.auto_close_project` 每次现读（同父单钩子语义）。
-            let proj_deps = std::sync::Arc::new(crate::board_review::BoardReviewDeps {
+            let proj_deps = std::sync::Arc::new(crate::board::review::BoardReviewDeps {
                 store: board_store
                     .clone()
                     .expect("cluster_ok arm guarantees board store present"),
@@ -475,7 +477,7 @@ pub(crate) async fn init_post_agent(
                 home: home.clone(),
                 moderator_loop: board_moderator_loop.clone(),
                 cluster: cluster.clone(),
-                identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(
+                identity: std::sync::Arc::new(crate::board::review::ClusterNodeIdentity(
                     cluster.clone(),
                 )),
                 estop: shared_resources.estop.clone(),
@@ -486,7 +488,6 @@ pub(crate) async fn init_post_agent(
                 #[cfg(feature = "security")]
                 security_slot: Some(ctx.outbound_dlp_slot.clone()),
             });
-            let proj_home = home.clone();
             let proj_cluster = cluster.clone();
             // 快照先行——下方 review hook 闭包会 move 同一对 Arc，
             // 总结钩子（更下方）需要自己的副本。
@@ -495,81 +496,27 @@ pub(crate) async fn init_post_agent(
             if let Err(e) = nemesis_web::handlers::board::set_project_review_hook(
                 std::sync::Arc::new(move |project_id: i64| {
                     // 权威判定：board_hook_is_authority 单一入口
-                    //（同父单钩子，BUG-20261207-027 活值闸）。
-                    let is_authority = board_hook_is_authority(&proj_cluster);
-                    if !is_authority {
+                    //（同父单钩子，BUG-20261207-027 活值闸）。权威闸留在
+                    // 接线层——流程不知道集群的存在。
+                    if !board_hook_is_authority(&proj_cluster) {
                         return;
                     }
-                    let flags = nemesis_config::load_config(&proj_home.join("config.json"))
-                        .map(|c| c.board.unwrap_or_default());
-                    match flags {
-                        Ok(f) if f.auto_review && f.review.auto_close_project => {
-                            crate::board_review::spawn_project_review(
-                                (*proj_deps).clone(),
+                    // 编排框架批1（2026-12-11）③：收口反应已迁入
+                    // board/orchestration/project_dev/（旗标三态 + 提示评论
+                    // 逐字搬迁，零行为变更——注册表单流程恒回落到它）。此处
+                    // 只剩「权威闸 + 查项目类型 + 一行分派」；panic 隔离在
+                    // dispatch_hook（工具 dispatch 同款 catch_unwind）。
+                    let _ = crate::board::orchestration::dispatch_hook(
+                        "on_subtasks_complete",
+                        project_id,
+                        || {
+                            crate::board::orchestration::flow_for_project(
+                                &proj_deps.store,
                                 project_id,
-                            );
-                        }
-                        // 修复3（四场景真机发现#6）：资格满足但旗标关（缺省
-                        // opt-in）= 静默 no-op 的显著化——落限频系统评论
-                        //（marker 幂等，同项目一次）指路补救入口；旗标现读
-                        // 语义不变（用户开启后下次触发即发车）。
-                        Ok(_) => {
-                            let deps = &(*proj_deps);
-                            let store = &deps.store;
-                            // 评论载体：伞单（origin_type=project 容器单）
-                            // 优先，无伞单落首个顶层父单（资格满足保证非空）。
-                            let tops = store.list_issues(&nemesis_board::models::IssueFilter {
-                                project_id: Some(project_id),
-                                ..Default::default()
-                            });
-                            let Ok(tops) = tops else {
-                                return;
-                            };
-                            let tops: Vec<_> = tops
-                                .into_iter()
-                                .filter(|i| i.parent_issue_id.is_none())
-                                .collect();
-                            let Some(target) = tops
-                                .iter()
-                                .find(|i| {
-                                    i.origin
-                                        .as_ref()
-                                        .is_some_and(|o| o.origin_type == "project")
-                                })
-                                .or_else(|| tops.first())
-                            else {
-                                return;
-                            };
-                            const FLAG_HINT_MARKER: &str = "auto_close_project 未开启";
-                            let already = store
-                                .list_comments(target.id)
-                                .map(|cs| cs.iter().any(|c| c.content.contains(FLAG_HINT_MARKER)))
-                                .unwrap_or(true); // 读失败 = 视为已提示（限频优先）
-                            if already {
-                                return;
-                            }
-                            if let Err(ce) = store.add_comment(nemesis_board::models::NewComment {
-                                issue_id: target.id,
-                                author: nemesis_board::Actor::system("board"),
-                                content: format!(
-                                    "ℹ [{FLAG_HINT_MARKER}] 全部实单已完成，项目自动收口未发车——\
-                                     开启 config.json `board.review.auto_close_project` 后下次触发即发车，\
-                                     或 `review.retrigger {{\"project_id\":{project_id}}}` 手动触发。"
-                                ),
-                                parent_id: None,
-                                ctype: nemesis_board::models::CommentType::System,
-                            }) {
-                                tracing::warn!(
-                                    "[Gateway] 项目 {project_id} 收口旗标提示评论落库失败（不影响流程）：{ce}"
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "[Gateway] 项目 {project_id} 收口旗标读取失败（fail-closed 转人工）：{e}"
-                            );
-                        }
-                    }
+                            )
+                            .on_subtasks_complete(&proj_deps, project_id)
+                        },
+                    );
                 }),
             ) {
                 warn!("[Gateway] Board project review hook register failed: {e}");
@@ -586,13 +533,13 @@ pub(crate) async fn init_post_agent(
                     if !board_hook_is_authority(&sum_cluster) {
                         return;
                     }
-                    crate::board_review::spawn_project_summary((*sum_deps).clone(), project_id);
+                    crate::board::review::spawn_project_summary((*sum_deps).clone(), project_id);
                     // 任务档案自动导出（goal）：人工收口路径同源
                     // 触发（自动 PASS 路径在 apply_project_review_outcome）。
-                    crate::board_review::spawn_project_dossier((*sum_deps).clone(), project_id);
+                    crate::board::review::spawn_project_dossier((*sum_deps).clone(), project_id);
                     // 项目汇报包（计划 §8）：人工收口路径同源触发
                     //（自动 PASS 路径在 apply_project_review_outcome）。
-                    crate::board_review::spawn_project_report((*sum_deps).clone(), project_id);
+                    crate::board::review::spawn_project_report((*sum_deps).clone(), project_id);
                 }),
             ) {
                 warn!("[Gateway] Board project summary hook register failed: {e}");
@@ -613,9 +560,9 @@ pub(crate) async fn init_post_agent(
                     }
                     // 恢复统一入口（批 3）：estop 停车（检查点①语义含
                     // 清账）/状态让位在入口收敛，漏斗内守卫保留作纵深防御。
-                    crate::board_review::request_resume(
+                    crate::board::review::request_resume(
                         &retrig_deps,
-                        crate::board_review::ResumeRequest::Issue { issue_id },
+                        crate::board::review::ResumeRequest::Issue { issue_id },
                     );
                 }),
             ) {
@@ -636,9 +583,9 @@ pub(crate) async fn init_post_agent(
                         return;
                     }
                     // 恢复统一入口（批 3）：同上，单一守卫链。
-                    crate::board_review::request_resume(
+                    crate::board::review::request_resume(
                         &proj_retrig_deps,
-                        crate::board_review::ResumeRequest::Project { project_id },
+                        crate::board::review::ResumeRequest::Project { project_id },
                     );
                 }),
             ) {
@@ -671,7 +618,7 @@ pub(crate) async fn init_post_agent(
                 std::sync::Arc::new(move |req| {
                     let cfg =
                         nemesis_workflow_core::plan_chain::plan_chain_cfg(req.home.as_deref());
-                    let env = std::sync::Arc::new(crate::board_plan_effect::PlanChainEnv {
+                    let env = std::sync::Arc::new(crate::board::plan_effect::PlanChainEnv {
                         store: req.store,
                         cluster: req.cluster,
                         agent_loop: req.agent_loop,
@@ -681,7 +628,7 @@ pub(crate) async fn init_post_agent(
                         hub: req.hub,
                         estop: Some(plan_chain_estop.clone()),
                     });
-                    crate::board_plan_effect::spawn_plan_chain(env, req.plan_id, 1, cfg);
+                    crate::board::plan_effect::spawn_plan_chain(env, req.plan_id, 1, cfg);
                     Ok(())
                 }),
             );
@@ -690,7 +637,7 @@ pub(crate) async fn init_post_agent(
                     Box::pin(async move {
                         // 交互入口（WSAPI 预览臂）无看板项目归属上下文——
                         // 归因键 None → `_no_session` 安全网（计划钦定例外）。
-                        crate::board_plan_effect::run_ac_draft(
+                        crate::board::plan_effect::run_ac_draft(
                             &agent_loop,
                             &user_prompt,
                             None,
@@ -706,7 +653,7 @@ pub(crate) async fn init_post_agent(
             let ap_estop = shared_resources.estop.clone();
             nemesis_web::handlers::board::effect_seams::install_autoplan_fire(std::sync::Arc::new(
                 move |req| {
-                    Ok(crate::board_plan_effect::fire_autopilot_plan_chain(
+                    Ok(crate::board::plan_effect::fire_autopilot_plan_chain(
                         &req.store,
                         req.issue_id,
                         &req.actor,
@@ -727,7 +674,7 @@ pub(crate) async fn init_post_agent(
             let criteria_deps = replay_sweep_deps.clone();
             nemesis_web::handlers::board::effect_seams::install_criteria_resume(
                 std::sync::Arc::new(move |req| {
-                    crate::board_review::run_criteria_resume(
+                    crate::board::review::run_criteria_resume(
                         &criteria_deps,
                         req.agent_loop,
                         req.cluster,
@@ -738,6 +685,28 @@ pub(crate) async fn init_post_agent(
                         &req.action,
                         &req.human_input,
                     )
+                }),
+            );
+
+            // S5（编排框架批1 ①）：项目创建编排挂点（web→bot，S1-S4 同款
+            // 接缝形态）。语义差异在接缝侧：槽空 = no-op（项目创建不能依赖
+            // bot 装配）；bot 侧闭包捕获 BoardReviewDeps，做流程分派
+            //（project-dev on_created = 无动作表态，见 project_dev/mod.rs）。
+            let created_deps = replay_sweep_deps.clone();
+            nemesis_web::handlers::board::effect_seams::install_project_created(
+                std::sync::Arc::new(move |req| {
+                    let _ = crate::board::orchestration::dispatch_hook(
+                        "on_created",
+                        req.project_id,
+                        || {
+                            crate::board::orchestration::flow_for_project(
+                                &created_deps.store,
+                                req.project_id,
+                            )
+                            .on_created(&created_deps, req.project_id)
+                        },
+                    );
+                    Ok(())
                 }),
             );
 
@@ -767,7 +736,7 @@ pub(crate) async fn init_post_agent(
                     }
                     slot_wait_ms += 100;
                 };
-                crate::board_review::replay_stuck_reviews(&sweep_task_deps, &[]);
+                crate::board::review::replay_stuck_reviews(&sweep_task_deps, &[]);
                 info!("[Gateway] Board stuck-review replay sweep done");
 
                 // （无人值守闭环）：拆解中断恢复扫描——RUNNING_PLANS 内存
@@ -776,7 +745,11 @@ pub(crate) async fn init_post_agent(
                 // estop 挂起跳过；worker 镜像不跑）。与评审重放同阶段，槽
                 // 就绪后执行（原「槽已装配（119 set）」注释随装配期 set 移除
                 // 一并失效，此处读到的槽必然已由 adapter start 填充）。
-                let recovered = crate::board_plan_effect::recover_interrupted_plans(
+                // 编排框架批1（2026-12-11）④：流程重启续走钩子放在三段引擎
+                // sweep（评审重放/拆解恢复/父单对账）之后。sweep_cluster 在
+                // 下方 recover_interrupted_plans 按值消费——装配处多克隆一份。
+                let flow_cluster = sweep_cluster.clone();
+                let recovered = crate::board::plan_effect::recover_interrupted_plans(
                     &sweep_task_deps.store,
                     Some(sweep_cluster),
                     agent_loop,
@@ -805,6 +778,18 @@ pub(crate) async fn init_post_agent(
                         healed.len(),
                         healed
                     );
+                }
+
+                // 编排框架批1（2026-12-11）④：启动 sweep 尾部流程钩子——各
+                // 流程私有在途态在这里兑现「重启后有人接」（挂点契约规则 2；
+                // project-dev 无动作=引擎 sweep 已全覆盖）。权威闸同接线层
+                // 惯例；dispatch panic 隔离单流程失败不炸 sweep 任务。
+                if board_hook_is_authority(&flow_cluster) {
+                    for (_, flow) in crate::board::orchestration::FLOWS {
+                        let _ = crate::board::orchestration::dispatch_hook("recover", 0, || {
+                            flow.recover(&sweep_task_deps)
+                        });
+                    }
                 }
 
                 // NB-55 修复①（周期对账）：sleep-first 每 5 分钟扫一遍同款
@@ -842,8 +827,8 @@ pub(crate) async fn init_post_agent(
             // 注释失真修正：worker 进程内封存态无触发路径——封存三闸与
             // record_llm_failure 调用方全在 master 路径，装配只会空转）；
             // 模块内 is_master 闸仍是续做分派的独立守卫（resume_dispatchable）。
-            crate::board_unavailable::spawn_unavailable_probe(
-                crate::board_unavailable::UnavailableProbeDeps {
+            crate::board::unavailable::spawn_unavailable_probe(
+                crate::board::unavailable::UnavailableProbeDeps {
                     review: (*replay_sweep_deps).clone(),
                     home: home.clone(),
                     hub: Some(web_server.event_hub().clone()),
@@ -885,14 +870,14 @@ pub(crate) async fn init_post_agent(
     // 节点 board_store，失败臂经 board_bus::note_discussion_reply_failure
     // 落系统注记。board 裁剪形态 = None（cluster-only 编译不引 nemesis_board）。
     #[cfg(all(feature = "board", feature = "cluster"))]
-    let reply_failure_note: Option<crate::cluster_agent::ReplyFailureNote> = {
+    let reply_failure_note: Option<crate::cluster::cluster_agent::ReplyFailureNote> = {
         let store = board_store.clone();
         Some(Arc::new(
             move |event: &nemesis_types::cluster::DiscussionEvent, detail: &str, reply: &str| {
                 match store.as_ref() {
-                    Some(store) => {
-                        crate::board_bus::note_discussion_reply_failure(store, event, detail, reply)
-                    }
+                    Some(store) => crate::board::bus::note_discussion_reply_failure(
+                        store, event, detail, reply,
+                    ),
                     None => tracing::warn!(
                         target: "board_bus",
                         "[nb_bus] reply failure note skipped: no local board store"
@@ -901,7 +886,7 @@ pub(crate) async fn init_post_agent(
             },
         ))
     };
-    // None 臂不得带类型注解：`crate::cluster_agent` 整模块门在 cluster
+    // None 臂不得带类型注解：`crate::cluster::cluster_agent` 整模块门在 cluster
     // feature 后（main.rs），no-cluster 裁剪组合下注解 = E0433（trim
     // 矩阵实证）；裸 None 在 no-cluster 下又无消费点推型 = E0282。
     // 唯一消费点（下方 adapter 装配）本身 cfg(cluster)——绑定的存在域
@@ -915,7 +900,7 @@ pub(crate) async fn init_post_agent(
         if let Some((cluster, task_list, work_queue, result_persister)) =
             cluster_adapter_refs.take()
         {
-            let adapter = Arc::new(crate::cluster_service::ClusterServiceAdapter::new(
+            let adapter = Arc::new(crate::cluster::cluster_service::ClusterServiceAdapter::new(
                 cluster,
                 shared_resources.clone(),
                 tokio::runtime::Handle::current(),
@@ -955,7 +940,7 @@ pub(crate) async fn init_post_agent(
             // 恢复轮询自然接管，查回结果经恢复交付回调写回看板。
             #[cfg(all(feature = "board", feature = "cluster"))]
             if cluster_should_start {
-                crate::cluster_service::rebuild_pending_from_board_dispatches(
+                crate::cluster::cluster_service::rebuild_pending_from_board_dispatches(
                     cluster_adapter
                         .as_ref()
                         .expect("just assigned above")
@@ -1001,7 +986,7 @@ pub(crate) async fn init_post_agent(
     #[cfg(all(feature = "board", feature = "cluster"))]
     if let Some(deps) = doom_director_assembly {
         agent_adapter.wire_doom_director_hook(std::sync::Arc::new(
-            crate::board_review::DoomDirectorBridge::new(deps),
+            crate::board::review::DoomDirectorBridge::new(deps),
         ));
     }
 
@@ -1045,16 +1030,16 @@ pub(crate) async fn init_post_agent(
         // 评审同根（2026-12-01 NB-21 三连假 FAIL 根修）：项目归属单的评审
         // 跑项目 loop（评审员工具根 = 项目目录）——装配器在此注入静态槽
         //（一次性；plugins_wasm/mail_tool set_tool_sync_hook 同款先例）。
-        // 门随 crate::board_review 模块门（BUG-20261202-019 矩阵
+        // 门随 crate::board::review 模块门（BUG-20261202-019 矩阵
         // minimal-iot 实录：裸引 E0433）。
         #[cfg(all(feature = "board", feature = "cluster"))]
-        crate::board_review::set_project_loop_source(projects_manager.clone());
+        crate::board::review::set_project_loop_source(projects_manager.clone());
         // 意图锚过粗问询 broker 槽（挑战回路批 6 AC-5）：修订评审申报锚
         // 过粗时经 Dashboard question 通道征询在场用户（超时/无人 = 保守
         // 拒 + 停车诊断包）。装 SharedResources.question_slot 同一 Arc——
         // broker 迟填充自然生效（B39 启动缺 key 卡同款通路）。
         #[cfg(all(feature = "board", feature = "cluster"))]
-        crate::board_review::set_anchor_question_slot(shared_resources.question_slot.clone());
+        crate::board::review::set_anchor_question_slot(shared_resources.question_slot.clone());
         // ProjectsBridge 接线——projects.* WSAPI 与
         // resolve_session_loop（chat/tools/approval/question/agent/fs 各
         // handler 的归属解析）经此 trait 触达 manager（trait 在
@@ -1116,14 +1101,14 @@ pub(crate) async fn init_post_agent(
                     None
                 }
             };
-            let executor = crate::local_dispatch::GatewayLocalExecutor::new(
+            let executor = crate::board::local_dispatch::GatewayLocalExecutor::new(
                 projects_manager.clone(),
                 board_store.clone(),
                 shared_resources.workspace_dir(),
                 home.clone(),
                 board_moderator_loop.clone(),
                 cluster_arc.clone(),
-                std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster_arc)),
+                std::sync::Arc::new(crate::board::review::ClusterNodeIdentity(cluster_arc)),
                 shared_resources.estop.clone(),
                 board_estop_parked.clone(),
                 board_selfcheck_registry.clone(),
@@ -1142,7 +1127,9 @@ pub(crate) async fn init_post_agent(
                 #[cfg(feature = "security")]
                 Some(ctx.outbound_dlp_slot.clone()),
             );
-            crate::local_dispatch::register_gateway_local_executor(std::sync::Arc::new(executor));
+            crate::board::local_dispatch::register_gateway_local_executor(std::sync::Arc::new(
+                executor,
+            ));
             info!("[Gateway] 本地派发执行器已装配（board target=\"self\" 单机执行面可用）");
         }
         None => tracing::debug!(
@@ -1310,32 +1297,36 @@ pub(crate) async fn init_post_agent(
                         let vm_switch_dir = nemesis_path::workspace_config_dir(
                             &crate::common::workspace_path(&shared_resources.home),
                         );
-                        match crate::native_plugins::gate_load(
+                        match crate::plugins::native_plugins::gate_load(
                             &vm_switch_dir,
                             nemesis_config::plugins_native::NativePluginId::PluginVm,
                         ) {
-                            crate::native_plugins::GateOutcome::DisabledBySwitch => {
+                            crate::plugins::native_plugins::GateOutcome::DisabledBySwitch => {
                                 info!(
                                     "[Gateway] plugin-vm 显示插件开关关闭（config.plugin.native.json），跳过装载"
                                 );
                             }
-                            crate::native_plugins::GateOutcome::BlockedBySignature(reason) => {
+                            crate::plugins::native_plugins::GateOutcome::BlockedBySignature(
+                                reason,
+                            ) => {
                                 warn!("[Gateway] plugin-vm 显示插件签名策略拦截：{reason}");
                             }
-                            crate::native_plugins::GateOutcome::Allow { .. } => {
-                                match crate::vm_display_loader::load_plugin_vm(
+                            crate::plugins::native_plugins::GateOutcome::Allow { .. } => {
+                                match crate::plugins::vm_display_loader::load_plugin_vm(
                                     std::sync::Arc::clone(&vm_sup),
                                     &shared_resources.workspace_dir(),
                                 ) {
-                                    crate::vm_display_loader::LoadOutcome::Absent => {}
-                                    crate::vm_display_loader::LoadOutcome::Loaded {
+                                    crate::plugins::vm_display_loader::LoadOutcome::Absent => {}
+                                    crate::plugins::vm_display_loader::LoadOutcome::Loaded {
                                         listen_port,
                                     } => {
                                         info!(
                                             "[Gateway] plugin-vm 显示插件装载成功：127.0.0.1:{listen_port}"
                                         );
                                     }
-                                    crate::vm_display_loader::LoadOutcome::Rejected(reason) => {
+                                    crate::plugins::vm_display_loader::LoadOutcome::Rejected(
+                                        reason,
+                                    ) => {
                                         warn!("[Gateway] plugin-vm 装载被拒：{reason}");
                                     }
                                 }
@@ -1356,7 +1347,7 @@ pub(crate) async fn init_post_agent(
                                 }
                             }
                             // estop watch sender 全 drop = gateway 停机路径。
-                            crate::vm_display_loader::shutdown_plugin_vm();
+                            crate::plugins::vm_display_loader::shutdown_plugin_vm();
                         });
                     }
                 }
@@ -1381,7 +1372,7 @@ pub(crate) async fn init_post_agent(
                 // 全部 Running/Waiting 执行取消（落 Cancelled 终态）；释放不
                 // 动作——被取消的执行不自动复活，显式 resume 才续（诚实终态）。
                 #[cfg(feature = "workflow")]
-                crate::commands::gateway::workflow_secure_executor::spawn_estop_watcher(
+                crate::flow::workflow_secure_executor::spawn_estop_watcher(
                     &workflow_engine,
                     &shared_resources.estop,
                 );
@@ -1407,14 +1398,14 @@ pub(crate) async fn init_post_agent(
                 // 查询/裁决面；审计插件槽惰性取法同 cluster_init 回闭——
                 // 此刻槽还空着，回调执行时 get() 解析）。
                 #[cfg(feature = "security")]
-                crate::delivery_ledger::DeliveryLedgerBridge::install(
+                crate::delivery::delivery_ledger::DeliveryLedgerBridge::install(
                     std::sync::Arc::clone(&deliveries_db),
                     Some(ctx.outbound_dlp_slot.clone()),
                 );
                 #[cfg(not(feature = "security"))]
-                crate::delivery_ledger::DeliveryLedgerBridge::install(std::sync::Arc::clone(
-                    &deliveries_db,
-                ));
+                crate::delivery::delivery_ledger::DeliveryLedgerBridge::install(
+                    std::sync::Arc::clone(&deliveries_db),
+                );
                 // 项 C：通知账本 db 同点注入（sweeper 每 tick
                 // 惰性读槽；钩子记账复用同一 Arc<TaskDb>）。
                 crate::notify::install_notify_db(std::sync::Arc::clone(&deliveries_db));
@@ -1428,7 +1419,7 @@ pub(crate) async fn init_post_agent(
                 // 打成 panic 拒启。缺席 = 跳过装配 + warn，同「桥未装配」语义。
                 #[cfg(all(feature = "board", feature = "security", feature = "connectors"))]
                 if let Some(publish_board_store) = board_store.clone() {
-                    crate::publish::install(
+                    crate::board::publish::install(
                         std::sync::Arc::clone(&deliveries_db),
                         publish_board_store,
                         std::sync::Arc::clone(&agent_loop),
@@ -1840,7 +1831,7 @@ pub(crate) async fn init_post_agent(
                 std::mem::forget(tx); // 保活防 Closed → watcher 提前退出
                 rx
             });
-        crate::goals_engine::spawn_goals_engine(
+        crate::goals::goals_engine::spawn_goals_engine(
             bus_for_goals,
             loop_ref_for_goals,
             estop_for_goals,
@@ -1857,7 +1848,7 @@ pub(crate) async fn init_post_agent(
     // 引擎 drop（gateway 停机）→ 泵自然退出，无常驻孤儿。
     #[cfg(feature = "tiangong")]
     {
-        crate::tiangong_gateway::spawn_tiangong_surface(
+        crate::tiangong::tiangong_gateway::spawn_tiangong_surface(
             ctx.board_moderator_loop.clone(),
             std::sync::Arc::clone(&shared_resources.estop),
             shared_resources.workspace_dir(),
@@ -1909,7 +1900,7 @@ pub(crate) async fn init_post_agent(
             // 降级），expect 会把降级态打成 panic 拒启——缺席 = 引擎不装 + warn，
             // 与下方 tasks.db Err 臂同款「面板 flow:// 绑定诚实报未装配」语义。
             if let Some(flow_board_store) = board_store.clone() {
-                let flow_engine = std::sync::Arc::new(crate::flow_engine::FlowEngine::new(
+                let flow_engine = std::sync::Arc::new(crate::flow::flow_engine::FlowEngine::new(
                     // BUG-20261108-012 横向收尾：传动态槽（agent 重启后 flow
                     // 节点 dispatch 跟随最新 loop）。
                     ctx.board_moderator_loop.clone(),
@@ -1926,7 +1917,7 @@ pub(crate) async fn init_post_agent(
                 ));
                 flow_engine.spawn_tick_loop();
                 nemesis_web::handlers::plugins_wasm::install_flow_engine_bridge(
-                    std::sync::Arc::new(crate::flow_engine::FlowBridge::new(flow_engine)),
+                    std::sync::Arc::new(crate::flow::flow_engine::FlowBridge::new(flow_engine)),
                 );
                 info!("[Gateway] Flow engine spawned + flow:// bridge installed");
             } else {
@@ -2084,9 +2075,9 @@ pub(crate) async fn init_post_agent(
         if let (Some(store), Some(discussion_cluster)) =
             (board_store.as_ref(), board_discussion_cluster.clone())
         {
-            board_service =
-                board_service.with_discussion(Arc::new(crate::board_bus::LocalDiscussionIngress {
-                    deps: crate::board_bus::MasterBusDeps {
+            board_service = board_service.with_discussion(Arc::new(
+                crate::board::bus::LocalDiscussionIngress {
+                    deps: crate::board::bus::MasterBusDeps {
                         store: store.clone(),
                         quota: board_quota.clone(),
                         cluster: discussion_cluster,
@@ -2094,7 +2085,8 @@ pub(crate) async fn init_post_agent(
                         workspace: home.join("workspace"),
                         now_ms: Arc::new(|| chrono::Utc::now().timestamp_millis()),
                     },
-                }));
+                },
+            ));
             info!(
                 "[Gateway] Board discussion ingress armed (dashboard channel.post → nb_bus pipeline)"
             );
@@ -2297,7 +2289,7 @@ pub(crate) async fn init_post_agent(
     // 注入互不依赖，集群未装配中继面照常可用）。句柄是 fn 指针 Copy——
     // 直接解引用值拷贝。插件未装载（文件缺席/拒载）= web 面保持 None
     // （handler 诚实降级 not loaded，不注入假句柄）。
-    if let Some(handle) = crate::roaming_plugin_loader::plugin_handle() {
+    if let Some(handle) = crate::plugins::roaming_plugin_loader::plugin_handle() {
         web_server.set_roaming_plugin(*handle);
         info!("[Gateway] plugin_roaming handle injected into web server");
     }
@@ -2309,13 +2301,13 @@ pub(crate) async fn init_post_agent(
     // 保持落盘-only 行为）；OnceLock 首写为准，网关进程内只注入一次。
     let relay_refresh_cfg = crate::common::quic_config_path(&home);
     nemesis_web::handlers::quic::set_relay_config_refresh(std::sync::Arc::new(move || {
-        crate::roaming_plugin_loader::refresh_roaming_config(&relay_refresh_cfg)
+        crate::plugins::roaming_plugin_loader::refresh_roaming_config(&relay_refresh_cfg)
     }));
 
     // ---- 邮件基础设施：WSAPI 句柄 + notify/audit 消费面 + 通知钩子 ----
     // 句柄注入（roaming 同款——句柄 fn 指针 Copy，直接解引用值拷贝；未装载
     // = web 面保持 None，mail.* 命令诚实报「插件未装载」）。
-    if let Some(handle) = crate::mail_plugin_loader::plugin_handle() {
+    if let Some(handle) = crate::plugins::mail_plugin_loader::plugin_handle() {
         web_server.set_mail_plugin(*handle);
         info!("[Gateway] plugin_mail handle injected into web server");
     }
@@ -2334,9 +2326,9 @@ pub(crate) async fn init_post_agent(
         let mail_cfg_dir =
             nemesis_path::workspace_config_dir(&crate::common::workspace_path(&home));
         nemesis_web::handlers::mail::set_mail_hot_loader(std::sync::Arc::new(move || {
-            match crate::mail_plugin_loader::load_mail_plugin(&mail_home, &mail_cfg_dir) {
-                crate::mail_plugin_loader::MailLoadOutcome::Loaded => {
-                    let Some(h) = crate::mail_plugin_loader::plugin_handle() else {
+            match crate::plugins::mail_plugin_loader::load_mail_plugin(&mail_home, &mail_cfg_dir) {
+                crate::plugins::mail_plugin_loader::MailLoadOutcome::Loaded => {
+                    let Some(h) = crate::plugins::mail_plugin_loader::plugin_handle() else {
                         return Err("装载后句柄缺席（内部竞态）".to_string());
                     };
                     let raw = h
@@ -2358,20 +2350,20 @@ pub(crate) async fn init_post_agent(
                     // handle 缺席未注册 mail 工具时补注册（hook 未注入 =
                     // 非 gateway 形态，静默略过）。句柄已落 loader 槽是本臂
                     // 前置事实（上面 Some 检查过），注册判定无需重查。
-                    crate::mail_tool::notify_tool_sync();
+                    crate::mail::mail_tool::notify_tool_sync();
                     info!(
                         "[Gateway] plugin_mail 热装载完成（server_start + 热槽写入 + 工具面同步）"
                     );
                     Ok(())
                 }
-                crate::mail_plugin_loader::MailLoadOutcome::Absent => {
+                crate::plugins::mail_plugin_loader::MailLoadOutcome::Absent => {
                     Err("plugin_mail DLL 缺席（exe 旁 plugins/ 目录无 plugin_mail 库）".to_string())
                 }
-                crate::mail_plugin_loader::MailLoadOutcome::DisabledBySwitch => Err(
+                crate::plugins::mail_plugin_loader::MailLoadOutcome::DisabledBySwitch => Err(
                     "本地插件库开关停用（config.plugin.native.json 的 plugin_mail 键已关闭）"
                         .to_string(),
                 ),
-                crate::mail_plugin_loader::MailLoadOutcome::Rejected(reason) => {
+                crate::plugins::mail_plugin_loader::MailLoadOutcome::Rejected(reason) => {
                     Err(format!("装载被拒：{reason}"))
                 }
             }
@@ -2383,10 +2375,10 @@ pub(crate) async fn init_post_agent(
         let probe_cfg_dir =
             nemesis_path::workspace_config_dir(&crate::common::workspace_path(&home));
         nemesis_web::handlers::mail::set_mail_unloaded_probe(std::sync::Arc::new(move || {
-            if crate::mail_plugin_loader::plugin_handle().is_some() {
+            if crate::plugins::mail_plugin_loader::plugin_handle().is_some() {
                 return None;
             }
-            if !crate::mail_plugin_loader::mail_enabled(&probe_home) {
+            if !crate::plugins::mail_plugin_loader::mail_enabled(&probe_home) {
                 return Some(
                     "mail 插件未装载：总闸未开（邮箱页 ⚙ 配置勾选启用，或 config.mail.json 设 enabled=true；若已设仍提示，查文件 JSON 语法——解析失败按未配置处理，日志有 WARN 留痕）"
                         .to_string(),
@@ -2401,7 +2393,7 @@ pub(crate) async fn init_post_agent(
                         .to_string(),
                 );
             }
-            if !crate::mail_plugin_loader::mail_plugin_present() {
+            if !crate::plugins::mail_plugin_loader::mail_plugin_present() {
                 return Some(
                     "mail 插件未装载：plugin_mail DLL 缺席（exe 旁 plugins/ 目录）".to_string(),
                 );
@@ -2415,34 +2407,38 @@ pub(crate) async fn init_post_agent(
         // 每次解析最新 loop——agent 重启自动跟进；None = 停机窗口，重启
         // 路径 agent_factory 注册段按装载态拉起，通知丢弃是诚实降级。
         let adapter_for_mail = agent_adapter.clone();
-        crate::mail_tool::set_tool_sync_hook(std::sync::Arc::new(move || {
+        crate::mail::mail_tool::set_tool_sync_hook(std::sync::Arc::new(move || {
             let Some(loop_arc) = adapter_for_mail.current() else {
                 tracing::warn!("[Mail] tool sync skipped (loop stopped)");
                 return;
             };
-            crate::mail_tool::sync_mail_tool_into_loop(&loop_arc);
+            crate::mail::mail_tool::sync_mail_tool_into_loop(&loop_arc);
         }));
         info!("[Gateway] mail hot-loader + unloaded-probe closures injected");
     }
     // notify 槽：SMTP 落信 → SSE `mailbox.updated`（邮件页实时刷新）；发信
     // 回执 → `mail.sent`。publish_global_event 跨 crate 全局口——EventHub
     // 未装配（relay 纯中继形态）时静默跳过，闸内消费面零感知。
-    crate::mail_plugin_loader::set_notify_in_sink(std::sync::Arc::new(|meta_json: &str| {
-        let data: serde_json::Value = serde_json::from_str(meta_json)
-            .unwrap_or_else(|_| serde_json::json!({ "raw": meta_json }));
-        nemesis_web::chat_event_log::publish_global_event("mailbox.updated", data);
-    }));
-    crate::mail_plugin_loader::set_notify_sent_sink(std::sync::Arc::new(|result_json: &str| {
-        let data: serde_json::Value = serde_json::from_str(result_json)
-            .unwrap_or_else(|_| serde_json::json!({ "raw": result_json }));
-        nemesis_web::chat_event_log::publish_global_event("mail.sent", data);
-    }));
+    crate::plugins::mail_plugin_loader::set_notify_in_sink(std::sync::Arc::new(
+        |meta_json: &str| {
+            let data: serde_json::Value = serde_json::from_str(meta_json)
+                .unwrap_or_else(|_| serde_json::json!({ "raw": meta_json }));
+            nemesis_web::chat_event_log::publish_global_event("mailbox.updated", data);
+        },
+    ));
+    crate::plugins::mail_plugin_loader::set_notify_sent_sink(std::sync::Arc::new(
+        |result_json: &str| {
+            let data: serde_json::Value = serde_json::from_str(result_json)
+                .unwrap_or_else(|_| serde_json::json!({ "raw": result_json }));
+            nemesis_web::chat_event_log::publish_global_event("mail.sent", data);
+        },
+    ));
     // audit 槽：插件审计事件 → 安全审计链（estop audit hook 同款 append 直记
     // ——非工具管线记账先例；链未启用 = append 返回 None，debug 留痕）。
     // 槽未注入 = loader 侧 tracing 兜底（事件不丢形态）。
     #[cfg(feature = "security")]
     if let Some(plugin) = agent.security_plugin.clone() {
-        crate::mail_plugin_loader::set_audit_sink(std::sync::Arc::new(
+        crate::plugins::mail_plugin_loader::set_audit_sink(std::sync::Arc::new(
             move |event: &str, detail: &str| {
                 if plugin
                     .append_direct_audit_event(
@@ -2469,13 +2465,13 @@ pub(crate) async fn init_post_agent(
     // Dashboard/WSAPI 四入口全走同一 EstopState——watch 即全覆盖；estop 中
     // 照发——邮件基础设施不是 agent 活动面，契约注释同文；release 只改
     // watch 值不重发，闸在 *borrow() 判 true）。
-    crate::mail_notify::install(&home);
+    crate::mail::mail_notify::install(&home);
     let mut estop_mail_rx = shared_resources.estop.subscribe();
     tokio::spawn(async move {
         while estop_mail_rx.changed().await.is_ok() {
             if *estop_mail_rx.borrow() {
                 let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-                crate::mail_notify::try_notify(
+                crate::mail::mail_notify::try_notify(
                     "estop",
                     "⛔ NemesisBot 急停触发",
                     &format!("急停已于 {ts} 触发，全部 agent 活动已冻结。释放后本通知不重发。"),

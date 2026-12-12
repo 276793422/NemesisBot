@@ -42,15 +42,15 @@ func TestDirectorRouting(t *testing.T) {
 	m := NewTestAIDirector()
 
 	def := m.Process([]Message{{Role: "user", Content: "你是技术总监。输出契约 {\"attribution\":...,\"feasible\":...}。审视工作链。"}})
-	for _, want := range []string{`"attribution":"architecture"`, `"feasible":true`, "remedy", "evidence"} {
+	for _, want := range []string{`"attribution":"architecture"`, `"feasible":true`, "remedy", "evidence", `"acceptance":`} {
 		if !strings.Contains(def, want) {
-			t.Errorf("默认裁决缺 %q，实际 %.160s", want, def)
+			t.Errorf("默认裁决缺 %q，实际 %.200s", want, def)
 		}
 	}
 
 	prod := m.Process([]Message{{Role: "user", Content: "你是技术总监 <DIR_PRODUCT> attribution 契约"}})
-	if !strings.Contains(prod, `"attribution":"product"`) {
-		t.Errorf("DIR_PRODUCT 未生效：%.160s", prod)
+	if !strings.Contains(prod, `"attribution":"product"`) || !strings.Contains(prod, `"acceptance":`) {
+		t.Errorf("DIR_PRODUCT 未生效或缺 acceptance：%.200s", prod)
 	}
 
 	inf := m.Process([]Message{{Role: "user", Content: "你是技术总监 <DIR_INFEASIBLE> attribution 契约"}})

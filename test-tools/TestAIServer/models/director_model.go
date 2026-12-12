@@ -31,6 +31,7 @@ type directorVerdict struct {
 	Remedy      string   `json:"remedy"`
 	Directives  []string `json:"directives"`
 	Evidence    string   `json:"evidence"`
+	Acceptance  string   `json:"acceptance,omitempty"`
 }
 
 func (m *TestAIDirector) Process(messages []Message) string {
@@ -41,26 +42,32 @@ func (m *TestAIDirector) Process(messages []Message) string {
 		Remedy:      "架构文档的 UIA 方案错误：改用自定义 UIA provider 并重规划验收标准。",
 		Directives:  []string{"修订架构文档 UIA 章节", "重规划 AC 为自定义 provider 口径"},
 		Evidence:    "档案显示历次交付均在同一锚点失败（DIRJ_MARKER：Win32 标准控件路线 13 轮不可达），问题在架构环节。",
+		Acceptance:  "架构文档与 AC 已按自定义 provider 口径修订，且后续复评锚点与交付清单逐条核对通过。",
 	}
 	if strings.Contains(joined, "<DIR_PRODUCT>") {
 		v.Attribution = "product"
 		v.Remedy = "PRD 的 AC 与非目标自相矛盾：收窄验收标准至可达成口径。"
 		v.Directives = []string{"修订 PRD 收窄 AC-01", "明确 UIA 场景为非目标"}
 		v.Evidence = "档案显示 PRD 内部矛盾（需求级），归因产品环节。"
+		v.Acceptance = "PRD 修订版已消除 AC-01 与非目标冲突，后续交付按新 AC 逐条通过。"
 	} else if strings.Contains(joined, "<DIR_IMPL>") {
 		v.Attribution = "implementation"
 		v.Remedy = "实现方法不对：按既定路径重做可达成。"
 		v.Directives = []string{"按文档路径重做", "补自检证据"}
 		v.Evidence = "交付显示方法偏离文档（实现环节）。"
+		v.Acceptance = "实现按文档路径重写并通过全部自检与评审锚点。"
 	} else if strings.Contains(joined, "<DIR_REVIEW>") {
 		v.Attribution = "review"
 		v.Remedy = "评审判据错误：AC 不可客观判定，修订判据后复评。"
 		v.Directives = []string{"修订 AC 判定口径", "复评"}
 		v.Evidence = "差距与锚点客观结果矛盾（评审环节）。"
+		v.Acceptance = "AC 修订为客观可核口径且复评结论与锚点一致。"
 	} else if strings.Contains(joined, "<DIR_INFEASIBLE>") {
 		v.Feasible = false
 		v.Remedy = "物理边界确认不可达成，项目需改方向或终止。"
 		v.Evidence = "全部环节档案显示无技术路径（DIRJ_INFEASIBLE）。"
+		v.Directives = nil
+		v.Acceptance = ""
 	}
 	b, _ := json.Marshal(v)
 	return string(b)

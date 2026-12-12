@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 
 use crate::common;
-use crate::eval_assessor;
+use crate::eval::eval_assessor;
 
 #[derive(Subcommand)]
 pub enum RulesAction {
@@ -168,7 +168,7 @@ fn condition_summary(r: &eval_assessor::Rule) -> String {
             let val_display = if val.len() > 60 {
                 format!(
                     "{}…",
-                    &val[..crate::eval_assessor::truncation_point(&val, 60)]
+                    &val[..crate::eval::eval_assessor::truncation_point(&val, 60)]
                 )
             } else {
                 val

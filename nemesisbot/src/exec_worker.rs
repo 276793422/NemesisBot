@@ -308,9 +308,9 @@ async fn run_loop(workspace: &str) -> Result<()> {
                 // 执行的文件写仍不得触碰人配目标。root=executor 工作区
                 // （主会话=主 ws，注册表可读；项目会话=项目目录，注册表
                 // 缺席 → 空表 fail-open，该目录本无 goals 面，行为无害）。
-                goals_guard: crate::goals_engine::workspace_goals_guard(std::path::Path::new(
-                    &workspace,
-                )),
+                goals_guard: crate::goals::goals_engine::workspace_goals_guard(
+                    std::path::Path::new(&workspace),
+                ),
                 // 审计面日志树保护：env 镜像（主 ws 形态=true 审计面不可
                 // 触碰；项目会话形态=false 项目 logs/ 是项目内容）。
                 protect_log_tree,

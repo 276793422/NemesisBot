@@ -100,7 +100,9 @@ fn test_config_scanner_default_is_valid_json() {
 #[cfg(feature = "eval")]
 #[test]
 fn test_eval_rules_default_is_valid_and_unique_ids() {
-    let file = crate::eval_assessor::parse_rules(crate::eval_assessor::DEFAULT_RULES_JSON).unwrap();
+    let file =
+        crate::eval::eval_assessor::parse_rules(crate::eval::eval_assessor::DEFAULT_RULES_JSON)
+            .unwrap();
     assert!(
         file.rules.len() >= 10,
         "default rule set too small: {}",

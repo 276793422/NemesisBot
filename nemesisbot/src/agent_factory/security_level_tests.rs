@@ -145,7 +145,7 @@ fn write_config_with_security(home: &Path, sec: serde_json::Value) {
 async fn plugin_from_basic_home(tag: &str) -> Arc<nemesis_security::pipeline::SecurityPlugin> {
     let home = unique_home(tag);
     write_config(&home, None);
-    crate::security_setup::build_security_plugin(&home)
+    crate::security::security_setup::build_security_plugin(&home)
         .await
         .expect("basic home must assemble security plugin")
 }
@@ -163,7 +163,7 @@ mod off_level_loop_gate {
         let home = unique_home("off_gate");
         write_config(&home, Some("off"));
         assert!(
-            crate::security_setup::build_security_plugin(&home)
+            crate::security::security_setup::build_security_plugin(&home)
                 .await
                 .is_none(),
             "level=off → 插件不装配（主闸恒关）"
@@ -175,7 +175,7 @@ mod off_level_loop_gate {
             serde_json::json!({ "level": "off", "enabled": true }),
         );
         assert!(
-            crate::security_setup::build_security_plugin(&home2)
+            crate::security::security_setup::build_security_plugin(&home2)
                 .await
                 .is_none(),
             "off + 显式 enabled=true 仍关（enabled 不参与裁决——例外规则效果面）"
@@ -184,7 +184,7 @@ mod off_level_loop_gate {
         let home3 = unique_home("off_gate_explicit_false");
         write_config_with_security(&home3, serde_json::json!({ "enabled": false }));
         assert!(
-            crate::security_setup::build_security_plugin(&home3)
+            crate::security::security_setup::build_security_plugin(&home3)
                 .await
                 .is_none(),
             "显式 enabled=false → None（现状回归）"
@@ -193,7 +193,7 @@ mod off_level_loop_gate {
         let home4 = unique_home("off_gate_basic_absent");
         write_config(&home4, None);
         assert!(
-            crate::security_setup::build_security_plugin(&home4)
+            crate::security::security_setup::build_security_plugin(&home4)
                 .await
                 .is_some(),
             "缺席（basic 出厂形态）→ 插件照常装配（零漂移硬验收线）"

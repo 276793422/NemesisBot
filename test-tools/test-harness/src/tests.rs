@@ -515,3 +515,64 @@ fn netstat_parse_filters_ports_and_garbage() {
     assert_eq!(occ.len(), 1, "只留目标端口行: {occ:?}");
     assert_eq!(occ[0].pid, "222");
 }
+
+// ---- BUG 2026-12-12 回归锁：新鲜度闸分级（stale 硬失败 / not-found 可回落） ----
+// 陈旧桩=29 假红+3h 墙钟实录；unwrap_or_else 一刀切兜底把闸缴械。
+
+/// 在隔离根下伪造 test-tools/TestAIServer 目录与两个文件并设 mtime。
+fn seed_oracle_dir(root: &Path, exe_age_secs: u64, go_age_secs: u64) -> (PathBuf, PathBuf) {
+    let dir = root.join("test-tools/TestAIServer");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("testaiserver.exe");
+    let go = dir.join("main.go");
+    for (p, age) in [(&exe, exe_age_secs), (&go, go_age_secs)] {
+        let f = std::fs::File::create(p).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(age))
+            .unwrap();
+    }
+    (exe, go)
+}
+
+/// 陈旧桩必须带 STALE 标记 loud 拒绝——标记是消费点分道的唯一依据，
+/// 标记丢了分级就瞎（unwrap_or_else 缴械的根因是 Err 通道不可区分）。
+#[test]
+fn freshness_gate_rejects_stale_oracle_with_marker() {
+    let ws = TestWorkspace::new_internal().unwrap();
+    let (exe, go) = seed_oracle_dir(ws.path(), 600, 0);
+    let err = check_ai_server_bin_freshness(&exe, ws.path()).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains(STALE_ORACLE_MARKER),
+        "闸文案必须带可识别标记: {msg}"
+    );
+    assert!(
+        is_stale_oracle_error(&anyhow::anyhow!("{msg}")),
+        "is_stale_oracle_error 必须认得自家闸的报错"
+    );
+    assert!(msg.contains("go build"), "闸文案必须带重建指引: {msg}");
+    let _ = go;
+}
+
+/// 新鲜桩（exe 比 .go 新）与容差内微陈旧（<60s，全新 checkout 形态）都放行。
+#[test]
+fn freshness_gate_passes_fresh_and_within_tolerance() {
+    let ws = TestWorkspace::new_internal().unwrap();
+    let (exe, go) = seed_oracle_dir(ws.path(), 0, 600);
+    check_ai_server_bin_freshness(&exe, ws.path()).unwrap();
+    // 30s 微陈旧：60s 容差内，不误伤。
+    let (exe2, go2) = seed_oracle_dir(&ws.path().join("tolerance"), 30, 0);
+    std::fs::create_dir_all(exe2.parent().unwrap()).unwrap();
+    check_ai_server_bin_freshness(&exe2, &ws.path().join("tolerance")).unwrap();
+    let _ = (go, go2);
+}
+
+/// 非 stale 类 Err（not-found 等）不得被误判为硬失败类——否则 fallback 永远走不到。
+#[test]
+fn is_stale_oracle_error_rejects_unrelated_errors() {
+    assert!(!is_stale_oracle_error(&anyhow::anyhow!(
+        "AI server binary not found (checked test-tools/TestAIServer/testaiserver.exe and target/)"
+    )));
+    assert!(!is_stale_oracle_error(&anyhow::anyhow!(
+        "stat failed: 权限不足"
+    )));
+}

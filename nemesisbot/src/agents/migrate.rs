@@ -571,7 +571,7 @@ async fn migrate_inner(
         #[cfg(feature = "security")]
         {
             let vp = nemesis_path::resolve_vault_path_in_workspace(&workspace);
-            let store = crate::vault_runtime::open_unlocked_at(&vp)?;
+            let store = crate::security::vault_runtime::open_unlocked_at(&vp)?;
             let passphrase = one_time_passphrase();
             let blob = store.export_entries(&aliases, &passphrase).map_err(|e| {
                 format!("凭据导出失败（迁移中止）: {e}——检查 vault 别名在场且已解锁")
@@ -965,7 +965,7 @@ fn import_into_vault(workspace: &Path, blob: &[u8], passphrase: &str) -> Result<
             );
         }
     }
-    let mut store = crate::vault_runtime::open_unlocked_at(&vp)?;
+    let mut store = crate::security::vault_runtime::open_unlocked_at(&vp)?;
     let imported = store
         .import_entries(blob, passphrase)
         .map_err(|e| format!("迁移凭据导入失败: {e}"))?;

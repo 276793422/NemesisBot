@@ -1170,7 +1170,7 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
     // compliance 闸（批 0 编译裁剪）：storage_enc_setup 模块 security ×
     // compliance 双闸——security-only 下 utils 侧为 no-op stub，无需装配。
     #[cfg(all(feature = "security", feature = "compliance"))]
-    crate::storage_enc_setup::setup(&home);
+    crate::security::storage_enc_setup::setup(&home);
 
     match action {
         // #12 环境基线核查（W3 批二 2026-12-05）：CLI 手动触发，与 WSAPI
@@ -1836,7 +1836,7 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
                 Some(m) => println!("  guardian 二审: {m}"),
                 None => println!("  guardian 二审: 未启用（--judge-model 可开）"),
             }
-            let (report, dir) = crate::security_calibrate::run_calibrate(
+            let (report, dir) = crate::security::security_calibrate::run_calibrate(
                 &home,
                 &samples_path,
                 judge_model.as_deref(),

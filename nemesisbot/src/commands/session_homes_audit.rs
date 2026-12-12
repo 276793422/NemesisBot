@@ -282,7 +282,7 @@ fn dir_contents(dir: &Path) -> Option<Vec<String>> {
 /// 目录递归字节量（与 logs_sweeper::dir_size 同源复用——链接条目不跟随
 /// 守卫单一真相源）。
 fn dir_size(dir: &Path) -> u64 {
-    crate::logs_sweeper::dir_size(dir)
+    crate::session::logs_sweeper::dir_size(dir)
 }
 
 fn fmt_bytes(n: u64) -> String {

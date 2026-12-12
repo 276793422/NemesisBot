@@ -190,9 +190,9 @@ pub use touchpoint::{
     default_action_for, default_action_for_payload,
 };
 pub use transient_retry::{
-    DirectorRounds, design_flaw_reject_bump, design_flaw_reject_count, design_flaw_reject_key_for,
-    design_flaw_reject_reset, director_key_for, director_rounds_get, director_rounds_set,
-    doom_key_for, fnv1a64_of,
+    DirectorRounds, clear_failure_ledgers, design_flaw_reject_bump, design_flaw_reject_count,
+    design_flaw_reject_key_for, design_flaw_reject_reset, director_key_for, director_rounds_get,
+    director_rounds_set, doom_key_for, fnv1a64_of,
 };
 pub use wait::{ReplyWaitRegistry, WaitRegistration, WaitReply, accept_comment};
 pub use wrapup::render_project_report;

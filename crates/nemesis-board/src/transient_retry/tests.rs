@@ -100,3 +100,57 @@ fn clear_issue_ledgers_only_touches_target_issue() {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// BUG 2026-12-12 回归锁：失败记忆族清账（`clear_failure_ledgers`）必须
+/// **保留**总监轮次双键（评审链 + doom 命名空间）——总监前置裁决臂进臂
+/// 清账若清掉轮次，介入预算每轮归零 → 总监永远「第 1/2 轮」无限介入
+/// （UAT T28/T30/T34/T35/T36/T-MRG-5 六项确定性失败的根因）。全量漏斗
+/// `clear_issue_ledgers` 仍必须双键齐清（人工接手终态点语义不变）。
+#[test]
+fn clear_failure_ledgers_preserves_director_namespaces() {
+    let home = temp_home("funnel-director");
+    let issue_id = 21_i64;
+    let dkey = director_key_for(&home, issue_id);
+    let doom_key = doom_key_for(&home, issue_id);
+
+    // 种账：总监双键 + 失败记忆族（瞬态计数 + 告警去重）。
+    director_rounds_set(&dkey, 2, 0xdead_beef);
+    director_rounds_set(&doom_key, 1, 0xcafe_babe);
+    let key = transient_key_for(&home, issue_id);
+    transient_retry_bump(&key);
+    let mut ledger = FailStreakLedger::load(&home);
+    ledger.record_and_check(issue_id, "sig-d");
+
+    // 窄清账（前置裁决臂用）：总监双键必须原样存活，失败记忆族齐清。
+    clear_failure_ledgers(&mut ledger, &home, issue_id);
+    assert_eq!(
+        director_rounds_get(&dkey),
+        (2, 0xdead_beef),
+        "窄清账必须保留评审链总监轮次（介入预算不许被进臂清账归零）"
+    );
+    assert_eq!(
+        director_rounds_get(&doom_key),
+        (1, 0xcafe_babe),
+        "窄清账必须保留 doom 命名空间键（伴随账早清=丢审计记录）"
+    );
+    assert_eq!(
+        transient_retry_count_for_tests(&key),
+        None,
+        "窄清账必须清瞬态计数"
+    );
+
+    // 全量漏斗（人工接手终态点用）：总监双键齐清。
+    clear_issue_ledgers(&mut ledger, &home, issue_id);
+    assert_eq!(
+        director_rounds_get(&dkey),
+        (0, 0),
+        "全量漏斗必须清评审链总监轮次"
+    );
+    assert_eq!(
+        director_rounds_get(&doom_key),
+        (0, 0),
+        "全量漏斗必须清 doom 命名空间键"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+}

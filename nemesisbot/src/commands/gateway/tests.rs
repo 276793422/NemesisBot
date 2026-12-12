@@ -327,7 +327,7 @@ fn test_print_gateway_banner_long_token() {
 #[cfg(feature = "security")]
 #[test]
 fn test_parse_security_rules_from_json() {
-    let rules = crate::security_setup::parse_rules(
+    let rules = crate::security::security_setup::parse_rules(
         "file_rules.read",
         &serde_json::json!([
             {"pattern": "*.exe", "action": "deny", "comment": "block executables"},
@@ -347,14 +347,15 @@ fn test_parse_security_rules_from_json() {
 fn test_parse_security_rules_empty_array() {
     // 空数组 = 空规则集；非数组值（含调用点的 Null 占位）同样落空集。
     assert!(
-        crate::security_setup::parse_rules("file_rules.read", &serde_json::json!([])).is_empty()
-    );
-    assert!(
-        crate::security_setup::parse_rules("file_rules.delete", &serde_json::Value::Null)
+        crate::security::security_setup::parse_rules("file_rules.read", &serde_json::json!([]))
             .is_empty()
     );
     assert!(
-        crate::security_setup::parse_rules(
+        crate::security::security_setup::parse_rules("file_rules.delete", &serde_json::Value::Null)
+            .is_empty()
+    );
+    assert!(
+        crate::security::security_setup::parse_rules(
             "file_rules.delete",
             &serde_json::json!({"pattern": "not-an-array"})
         )
@@ -367,7 +368,7 @@ fn test_parse_security_rules_empty_array() {
 fn test_parse_security_rules_missing_fields() {
     // 畸形条目（缺 pattern/action）全部丢弃——修复后丢弃伴随 WARN（段名+
     // 下标），断言面不变（Both fields required）。
-    let rules = crate::security_setup::parse_rules(
+    let rules = crate::security::security_setup::parse_rules(
         "file_rules.read",
         &serde_json::json!([
             {"pattern": "*.log"},
@@ -384,7 +385,7 @@ fn test_parse_security_rules_malformed_entries_warn_and_skip_valid_siblings() {
     // BUG-20261124-039 回归锁：畸形条目（非字符串 pattern/action）逐条
     // WARN 后跳过，合法兄弟条目照常存活——deny 规则不因一个坏条目整段
     // 失明，也不再零信号。
-    let rules = crate::security_setup::parse_rules(
+    let rules = crate::security::security_setup::parse_rules(
         "file_rules.write",
         &serde_json::json!([
             {"pattern": "*.exe", "action": "deny"},
@@ -406,7 +407,7 @@ fn test_parse_security_rules_malformed_entries_warn_and_skip_valid_siblings() {
 #[test]
 #[cfg(feature = "scanner")]
 fn test_load_scanner_full_config_missing_file() {
-    let result = crate::security_setup::load_scanner_full_config(std::path::Path::new(
+    let result = crate::security::security_setup::load_scanner_full_config(std::path::Path::new(
         "/nonexistent/config.json",
     ));
     assert!(result.is_none());
@@ -425,7 +426,7 @@ fn test_load_scanner_full_config_valid() {
         }
     });
     std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
-    let result = crate::security_setup::load_scanner_full_config(&path);
+    let result = crate::security::security_setup::load_scanner_full_config(&path);
     assert!(result.is_some());
     let cfg = result.unwrap();
     assert_eq!(cfg.enabled.len(), 2);
@@ -439,7 +440,7 @@ fn test_load_scanner_full_config_empty_engines() {
     let path = tmp.path().join("config.scanner.json");
     let data = serde_json::json!({"enabled": [], "engines": {}});
     std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
-    let result = crate::security_setup::load_scanner_full_config(&path);
+    let result = crate::security::security_setup::load_scanner_full_config(&path);
     assert!(result.is_some());
     let cfg = result.unwrap();
     assert!(cfg.enabled.is_empty());
@@ -452,7 +453,7 @@ fn test_load_scanner_full_config_invalid_json() {
     let tmp = tempfile::TempDir::new().unwrap();
     let path = tmp.path().join("config.scanner.json");
     std::fs::write(&path, "not valid json {{{{").unwrap();
-    let result = crate::security_setup::load_scanner_full_config(&path);
+    let result = crate::security::security_setup::load_scanner_full_config(&path);
     assert!(result.is_none());
 }
 
@@ -467,7 +468,7 @@ fn test_load_security_rules_missing_file() {
         nemesis_security::pipeline::SecurityPluginConfig::default(),
     ));
     // Should not panic, just return
-    crate::security_setup::load_security_rules(
+    crate::security::security_setup::load_security_rules(
         &plugin,
         std::path::Path::new("/nonexistent/security.json"),
     );
@@ -490,14 +491,14 @@ fn test_ensure_security_config_self_heals_and_never_overwrites() {
     std::fs::create_dir_all(&home).unwrap();
 
     // ① 缺失 → 落盘且是合法 JSON（平台模板健康）。
-    let path = crate::security_setup::ensure_security_config(&home);
+    let path = crate::security::security_setup::ensure_security_config(&home);
     assert!(path.exists(), "缺失自愈必须落盘：{}", path.display());
     let first = std::fs::read_to_string(&path).unwrap();
     serde_json::from_str::<serde_json::Value>(&first).expect("自愈落盘的模板必须是合法 JSON");
 
     // ② 已存在（用户改过的）→ 不覆盖。
     std::fs::write(&path, r#"{"default_action":"deny"}"#).unwrap();
-    let path2 = crate::security_setup::ensure_security_config(&home);
+    let path2 = crate::security::security_setup::ensure_security_config(&home);
     assert_eq!(path2, path);
     let second = std::fs::read_to_string(&path).unwrap();
     assert_eq!(second, r#"{"default_action":"deny"}"#, "已有文件绝不被覆盖");
@@ -530,7 +531,7 @@ fn test_load_security_rules_valid_config() {
         }
     });
     std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
-    crate::security_setup::load_security_rules(&plugin, &path);
+    crate::security::security_setup::load_security_rules(&plugin, &path);
 }
 
 #[cfg(feature = "security")]
@@ -549,7 +550,7 @@ fn test_load_security_rules_with_append() {
         }
     });
     std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
-    crate::security_setup::load_security_rules(&plugin, &path);
+    crate::security::security_setup::load_security_rules(&plugin, &path);
 }
 
 #[cfg(feature = "security")]
@@ -561,7 +562,7 @@ fn test_load_security_rules_invalid_json() {
     let tmp = tempfile::TempDir::new().unwrap();
     let path = tmp.path().join("config.security.json");
     std::fs::write(&path, "invalid json {{{{").unwrap();
-    crate::security_setup::load_security_rules(&plugin, &path);
+    crate::security::security_setup::load_security_rules(&plugin, &path);
     // Should not panic
 }
 
@@ -579,7 +580,7 @@ fn test_load_security_rules_injects_guardian_mode() {
     let path = tmp.path().join("config.security.json");
     let data = serde_json::json!({ "guardian_mode": "  HIGH " });
     std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
-    crate::security_setup::load_security_rules(&plugin, &path);
+    crate::security::security_setup::load_security_rules(&plugin, &path);
     assert_eq!(plugin.guardian_mode(), "high");
 
     // 缺键 → 保持空串（= off），不悄悄变语义。
@@ -589,7 +590,7 @@ fn test_load_security_rules_injects_guardian_mode() {
     let tmp2 = tempfile::TempDir::new().unwrap();
     let path2 = tmp2.path().join("config.security.json");
     std::fs::write(&path2, r#"{"default_action":"allow"}"#).unwrap();
-    crate::security_setup::load_security_rules(&plugin2, &path2);
+    crate::security::security_setup::load_security_rules(&plugin2, &path2);
     assert_eq!(plugin2.guardian_mode(), "");
     assert!(!plugin2.guardian_should_review("exec", r#"{"command":"rm -rf /"}"#));
 }
@@ -877,10 +878,12 @@ fn test_factory_deny_migration_flips_marks_and_backs_up() {
       }
     }"#;
     std::fs::write(&path, old).unwrap();
-    assert!(crate::security_setup::migrate_factory_deny_rules_to_ask(
-        &path,
-        MIG_TEST_TEMPLATE
-    ));
+    assert!(
+        crate::security::security_setup::migrate_factory_deny_rules_to_ask(
+            &path,
+            MIG_TEST_TEMPLATE
+        )
+    );
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let exec = v["process_rules"]["exec"].as_array().unwrap();
@@ -923,10 +926,12 @@ fn test_factory_deny_migration_marker_skips_user_deny() {
         }
     });
     std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
-    assert!(!crate::security_setup::migrate_factory_deny_rules_to_ask(
-        &path,
-        MIG_TEST_TEMPLATE
-    ));
+    assert!(
+        !crate::security::security_setup::migrate_factory_deny_rules_to_ask(
+            &path,
+            MIG_TEST_TEMPLATE
+        )
+    );
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(v["process_rules"]["exec"][1]["action"], "deny");
@@ -940,10 +945,12 @@ fn test_factory_deny_migration_noop_when_no_deny() {
     let tmp = tempfile::TempDir::new().unwrap();
     let path = tmp.path().join("config.security.json");
     std::fs::write(&path, MIG_TEST_TEMPLATE).unwrap();
-    assert!(!crate::security_setup::migrate_factory_deny_rules_to_ask(
-        &path,
-        MIG_TEST_TEMPLATE
-    ));
+    assert!(
+        !crate::security::security_setup::migrate_factory_deny_rules_to_ask(
+            &path,
+            MIG_TEST_TEMPLATE
+        )
+    );
     let v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert!(v.get("factory_deny_demoted_to_ask").is_none());
@@ -956,10 +963,12 @@ fn test_factory_deny_migration_broken_file_untouched() {
     let tmp = tempfile::TempDir::new().unwrap();
     let path = tmp.path().join("config.security.json");
     std::fs::write(&path, "{ not json").unwrap();
-    assert!(!crate::security_setup::migrate_factory_deny_rules_to_ask(
-        &path,
-        MIG_TEST_TEMPLATE
-    ));
+    assert!(
+        !crate::security::security_setup::migrate_factory_deny_rules_to_ask(
+            &path,
+            MIG_TEST_TEMPLATE
+        )
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
     assert!(!tmp.path().join("config.security.json.bak").exists());
 }
@@ -984,7 +993,7 @@ fn test_load_security_rules_directory_rules_legacy_alias() {
         }
     });
     std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
-    crate::security_setup::load_security_rules(&plugin, &path);
+    crate::security::security_setup::load_security_rules(&plugin, &path);
 
     let mk = |target: &str| nemesis_security::auditor::OperationRequest {
         id: uuid::Uuid::new_v4().to_string(),
@@ -1027,7 +1036,7 @@ fn test_apply_security_layer_switches_all_off() {
         }
     });
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_security_layer_switches(&json, &mut cfg);
+    crate::security::security_setup::apply_security_layer_switches(&json, &mut cfg);
     assert!(!cfg.injection_enabled);
     assert!(!cfg.command_guard_enabled);
     assert!(!cfg.credential_enabled);
@@ -1042,7 +1051,7 @@ fn test_apply_security_layer_switches_absent_keys_keep_defaults() {
     // 只有 dlp 段（合法形状）：其余 layer 开关保持默认全开
     let json = serde_json::json!({"layers": {"dlp": {"enabled": true}}});
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_security_layer_switches(&json, &mut cfg);
+    crate::security::security_setup::apply_security_layer_switches(&json, &mut cfg);
     assert!(cfg.injection_enabled);
     assert!(cfg.command_guard_enabled);
     assert!(cfg.credential_enabled);
@@ -1060,7 +1069,7 @@ fn test_apply_security_layer_switches_ssrf_allowed_hosts() {
         }
     });
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_security_layer_switches(&json, &mut cfg);
+    crate::security::security_setup::apply_security_layer_switches(&json, &mut cfg);
     assert!(cfg.ssrf_enabled, "层保活");
     assert_eq!(
         cfg.ssrf_allowed_hosts,
@@ -1069,7 +1078,7 @@ fn test_apply_security_layer_switches_ssrf_allowed_hosts() {
 
     // 非法形状（非数组/非字符串元素）不炸、不污染默认空表
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_security_layer_switches(
+    crate::security::security_setup::apply_security_layer_switches(
         &serde_json::json!({"layers": {"ssrf": {"allowed_hosts": "127.0.0.1"}}}),
         &mut cfg,
     );
@@ -1082,7 +1091,7 @@ fn test_apply_security_layer_switches_no_layers_section() {
     // 完全没有 layers 段（最小配置文件）：不 panic、不改任何值
     let json = serde_json::json!({"default_action": "allow"});
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_security_layer_switches(&json, &mut cfg);
+    crate::security::security_setup::apply_security_layer_switches(&json, &mut cfg);
     assert!(cfg.ssrf_enabled && cfg.injection_enabled);
 }
 
@@ -1092,7 +1101,7 @@ fn test_apply_security_layer_switches_partial_override() {
     // 只关 ssrf，其余默认开（e2e 的实际形状）
     let json = serde_json::json!({"layers": {"ssrf": {"enabled": false}}});
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_security_layer_switches(&json, &mut cfg);
+    crate::security::security_setup::apply_security_layer_switches(&json, &mut cfg);
     assert!(!cfg.ssrf_enabled);
     assert!(cfg.injection_enabled);
     assert!(cfg.command_guard_enabled);
@@ -1108,7 +1117,7 @@ fn test_apply_security_layer_switches_injection_threshold_wired() {
         "layers": {"injection": {"enabled": true, "extra": {"threshold": 0.9}}}
     });
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_security_layer_switches(&json, &mut cfg);
+    crate::security::security_setup::apply_security_layer_switches(&json, &mut cfg);
     assert_eq!(cfg.injection_threshold, 0.9);
 }
 
@@ -1119,7 +1128,7 @@ fn test_apply_security_layer_switches_injection_threshold_out_of_range_rejected(
         "layers": {"injection": {"extra": {"threshold": 1.5}}}
     });
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_security_layer_switches(&json, &mut cfg);
+    crate::security::security_setup::apply_security_layer_switches(&json, &mut cfg);
     // 范围外值拒绝（warn），保持 Default 0.7
     assert_eq!(cfg.injection_threshold, 0.7);
 }
@@ -1135,7 +1144,7 @@ fn test_apply_security_layer_switches_injection_threshold_out_of_range_rejected(
 fn test_apply_preexec_scan_enabled_false_passthrough() {
     let json = serde_json::json!({"preexec_scan_enabled": false});
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_preexec_scan_enabled(&json, &mut cfg);
+    crate::security::security_setup::apply_preexec_scan_enabled(&json, &mut cfg);
     assert!(
         !cfg.preexec_scan_enabled,
         "显式 false 必须透传（关 = 扫描器不装配）"
@@ -1149,7 +1158,7 @@ fn test_apply_preexec_scan_enabled_true_overrides_current() {
     let json = serde_json::json!({"preexec_scan_enabled": true});
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
     cfg.preexec_scan_enabled = false;
-    crate::security_setup::apply_preexec_scan_enabled(&json, &mut cfg);
+    crate::security::security_setup::apply_preexec_scan_enabled(&json, &mut cfg);
     assert!(cfg.preexec_scan_enabled);
 }
 
@@ -1158,13 +1167,13 @@ fn test_apply_preexec_scan_enabled_true_overrides_current() {
 fn test_apply_preexec_scan_enabled_absent_or_non_bool_keeps_default() {
     // 缺键：保持 Default true（不能被误关）
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_preexec_scan_enabled(&serde_json::json!({}), &mut cfg);
+    crate::security::security_setup::apply_preexec_scan_enabled(&serde_json::json!({}), &mut cfg);
     assert!(cfg.preexec_scan_enabled);
 
     // 非布尔（字符串 "false"）：诚实忽略，不纠偏
     let json = serde_json::json!({"preexec_scan_enabled": "false"});
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_preexec_scan_enabled(&json, &mut cfg);
+    crate::security::security_setup::apply_preexec_scan_enabled(&json, &mut cfg);
     assert!(cfg.preexec_scan_enabled);
 }
 
@@ -1173,7 +1182,7 @@ fn test_apply_preexec_scan_enabled_absent_or_non_bool_keeps_default() {
 fn test_apply_sensitive_read_names_array_parsed() {
     let json = serde_json::json!({"sensitive_read_names": ["deploy_key.md", "secrets.env"]});
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_sensitive_read_names(&json, &mut cfg);
+    crate::security::security_setup::apply_sensitive_read_names(&json, &mut cfg);
     assert_eq!(
         cfg.sensitive_read_names,
         vec!["deploy_key.md".to_string(), "secrets.env".to_string()]
@@ -1185,13 +1194,13 @@ fn test_apply_sensitive_read_names_array_parsed() {
 fn test_apply_sensitive_read_names_absent_or_non_array_keeps_current() {
     // 缺键：保持 Default 空（Matcher 内置名单恒在，扩展名单为空）
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_sensitive_read_names(&serde_json::json!({}), &mut cfg);
+    crate::security::security_setup::apply_sensitive_read_names(&serde_json::json!({}), &mut cfg);
     assert!(cfg.sensitive_read_names.is_empty());
 
     // 非数组（字符串）：诚实忽略
     let json = serde_json::json!({"sensitive_read_names": "deploy_key.md"});
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_sensitive_read_names(&json, &mut cfg);
+    crate::security::security_setup::apply_sensitive_read_names(&json, &mut cfg);
     assert!(cfg.sensitive_read_names.is_empty());
 }
 
@@ -1201,7 +1210,7 @@ fn test_apply_sensitive_read_names_non_string_entries_filtered() {
     // 非字符串条目忽略（不炸、不污染）
     let json = serde_json::json!({"sensitive_read_names": ["wallet_seed.md", 1, true, null]});
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
-    crate::security_setup::apply_sensitive_read_names(&json, &mut cfg);
+    crate::security::security_setup::apply_sensitive_read_names(&json, &mut cfg);
     assert_eq!(cfg.sensitive_read_names, vec!["wallet_seed.md".to_string()]);
 }
 
@@ -1212,7 +1221,7 @@ fn test_apply_sensitive_read_names_empty_array_does_not_override() {
     let json = serde_json::json!({"sensitive_read_names": []});
     let mut cfg = nemesis_security::pipeline::SecurityPluginConfig::default();
     cfg.sensitive_read_names = vec!["deploy_key.md".to_string()];
-    crate::security_setup::apply_sensitive_read_names(&json, &mut cfg);
+    crate::security::security_setup::apply_sensitive_read_names(&json, &mut cfg);
     assert_eq!(cfg.sensitive_read_names, vec!["deploy_key.md".to_string()]);
 }
 
@@ -1415,7 +1424,7 @@ fn test_load_scanner_full_config_with_engines_and_enabled() {
         }
     });
     std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
-    let result = crate::security_setup::load_scanner_full_config(&path);
+    let result = crate::security::security_setup::load_scanner_full_config(&path);
     assert!(result.is_some());
     let cfg = result.unwrap();
     assert_eq!(cfg.enabled.len(), 1);
@@ -1430,7 +1439,7 @@ fn test_load_scanner_full_config_partial_data() {
     // Only enabled, no engines
     let data = serde_json::json!({"enabled": ["clamav"]});
     std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
-    let result = crate::security_setup::load_scanner_full_config(&path);
+    let result = crate::security::security_setup::load_scanner_full_config(&path);
     assert!(result.is_some());
     let cfg = result.unwrap();
     assert_eq!(cfg.enabled.len(), 1);
@@ -1443,7 +1452,7 @@ fn test_load_scanner_full_config_empty_file() {
     let tmp = tempfile::TempDir::new().unwrap();
     let path = tmp.path().join("scanner.json");
     std::fs::write(&path, "{}").unwrap();
-    let result = crate::security_setup::load_scanner_full_config(&path);
+    let result = crate::security::security_setup::load_scanner_full_config(&path);
     assert!(result.is_some());
     let cfg = result.unwrap();
     assert!(cfg.enabled.is_empty());
@@ -1453,7 +1462,7 @@ fn test_load_scanner_full_config_empty_file() {
 #[cfg(feature = "scanner")]
 #[test]
 fn test_load_scanner_full_config_nonexistent() {
-    let result = crate::security_setup::load_scanner_full_config(std::path::Path::new(
+    let result = crate::security::security_setup::load_scanner_full_config(std::path::Path::new(
         "/nonexistent/scanner.json",
     ));
     assert!(result.is_none());
@@ -1755,7 +1764,7 @@ fn test_load_scanner_full_config_with_non_object() {
     let tmp = tempfile::TempDir::new().unwrap();
     let path = tmp.path().join("scanner.json");
     std::fs::write(&path, "42").unwrap(); // Not an object
-    let result = crate::security_setup::load_scanner_full_config(&path);
+    let result = crate::security::security_setup::load_scanner_full_config(&path);
     // Should parse as valid JSON but ScannerFullConfig default should work
     assert!(result.is_some() || result.is_none()); // Don't panic
 }
@@ -2620,7 +2629,7 @@ fn test_load_security_rules_with_process_rules() {
         }
     });
     std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
-    crate::security_setup::load_security_rules(&plugin, &path);
+    crate::security::security_setup::load_security_rules(&plugin, &path);
     // Verify no panic
 }
 
@@ -2640,7 +2649,7 @@ fn test_load_security_rules_with_network_rules() {
         }
     });
     std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
-    crate::security_setup::load_security_rules(&plugin, &path);
+    crate::security::security_setup::load_security_rules(&plugin, &path);
 }
 
 #[cfg(feature = "security")]
@@ -2659,7 +2668,7 @@ fn test_load_security_rules_with_hardware_rules() {
         }
     });
     std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
-    crate::security_setup::load_security_rules(&plugin, &path);
+    crate::security::security_setup::load_security_rules(&plugin, &path);
 }
 
 #[cfg(feature = "security")]
@@ -2678,7 +2687,7 @@ fn test_load_security_rules_with_registry_rules() {
         }
     });
     std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
-    crate::security_setup::load_security_rules(&plugin, &path);
+    crate::security::security_setup::load_security_rules(&plugin, &path);
 }
 
 // -------------------------------------------------------------------------
@@ -2752,7 +2761,7 @@ fn test_scanner_config_nested_engines() {
         }
     });
     std::fs::write(&path, serde_json::to_string(&data).unwrap()).unwrap();
-    let result = crate::security_setup::load_scanner_full_config(&path);
+    let result = crate::security::security_setup::load_scanner_full_config(&path);
     assert!(result.is_some());
     let cfg = result.unwrap();
     assert_eq!(cfg.enabled.len(), 2);
@@ -3609,14 +3618,14 @@ mod wave_b {
         let as_dir = tmp.path().join("config.security.json");
         std::fs::create_dir_all(&as_dir).unwrap();
         let plugin_a = make_plugin();
-        crate::security_setup::load_security_rules(&plugin_a, &as_dir); // 必须不 panic
+        crate::security::security_setup::load_security_rules(&plugin_a, &as_dir); // 必须不 panic
         drop(plugin_a);
 
         // ② 文件存在但内容是非法 JSON → 解析失败告警臂后安全返回。
         let bad = tmp.path().join("config.security.bad.json");
         std::fs::write(&bad, "{{{ not json at all").unwrap();
         let plugin_b = make_plugin();
-        crate::security_setup::load_security_rules(&plugin_b, &bad); // 必须不 panic
+        crate::security::security_setup::load_security_rules(&plugin_b, &bad); // 必须不 panic
     }
 
     // -------------------------------------------------------------------------
@@ -6559,14 +6568,14 @@ fn prime_verify_start_snapshot() {
         .unwrap_or_else(|e| e.into_inner());
     let tmp = tempfile::TempDir::new().expect("verify home tmpdir");
     let _env = crate::tests::EnvHomeGuard::point_at(&tmp.path().join(".nemesisbot"));
-    if crate::verify_policy::start_check().is_none() {
+    if crate::security::verify_policy::start_check().is_none() {
         // 锁定形态（verify-enforce-lock）跳过预置：resolve_mode 恒
         // locked+enforce，无锚未签名测试 exe 下进程内自验 = exit(86) 炸掉
         // 单进程套件——快照缺席（start_check()=None），锁定形态拒启行为
         // 由 w5 子进程测试覆盖；run_runtime 审计链断言随 None 形态降级。
         // 非锁定形态：无 security 配置 → warn/off 两分支都不 exit（enforce 才拒启）。
         #[cfg(not(feature = "verify-enforce-lock"))]
-        crate::verify_policy::self_check_and_enforce(false);
+        crate::security::verify_policy::self_check_and_enforce(false);
     }
 }
 
@@ -6710,7 +6719,7 @@ async fn run_runtime_pipeline(
     // 审计链断言随快照形态降级：start_check()=None（锁定形态跳过快照预置）
     // 时 startup_self_verify 事件本就不会写（runtime 侧门 start_check()=Some），
     // 链非空断言只在快照在场形态生效。
-    if crate::verify_policy::start_check().is_some() {
+    if crate::security::verify_policy::start_check().is_some() {
         assert!(
             chain_path.exists()
                 && std::fs::metadata(&chain_path)
@@ -6784,7 +6793,7 @@ async fn run_runtime_guardian_critical_falls_back_to_main_model() {
     // 审计链文件仍持久（装配期 append 之后的停机路径不删链）。
     // 锁定形态（start_check()=None，快照预置跳过）无 startup_self_verify
     // 事件可写、链文件惰性不落盘——持久断言只在快照在场形态生效。
-    if crate::verify_policy::start_check().is_some() {
+    if crate::security::verify_policy::start_check().is_some() {
         let chain_path = _f.ctx.home.join("audit_chain.jsonl");
         assert!(chain_path.exists(), "audit chain file persisted");
     }
@@ -8330,7 +8339,7 @@ mod w5r2secsetup {
         // logs 换成普通文件 → 审计链目录 create_dir_all 必败。
         std::fs::write(ws.join("logs"), b"not a dir").unwrap();
 
-        let plugin = crate::security_setup::build_security_plugin_with(&home, true)
+        let plugin = crate::security::security_setup::build_security_plugin_with(&home, true)
             .await
             .expect("fault arms 不得阻断装配");
         let _ = plugin;
@@ -8378,7 +8387,7 @@ mod w5r2secsetup {
         )
         .unwrap();
 
-        let plugin = crate::security_setup::build_security_plugin_with(&home, true)
+        let plugin = crate::security::security_setup::build_security_plugin_with(&home, true)
             .await
             .expect("enabled=true → Some(plugin)");
         let _ = plugin;
@@ -8387,7 +8396,7 @@ mod w5r2secsetup {
 
         // scanner 配置缺席 → info 臂（同 home 删配置后再装配一次）。
         std::fs::remove_file(crate::common::scanner_config_path(&home)).unwrap();
-        let plugin2 = crate::security_setup::build_security_plugin_with(&home, true)
+        let plugin2 = crate::security::security_setup::build_security_plugin_with(&home, true)
             .await
             .expect("second pass ok");
         let _ = plugin2;
@@ -8402,7 +8411,7 @@ mod w5r2secsetup {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("absent.security.json");
         let plugin = std::sync::Arc::new(SecurityPlugin::new(SecurityPluginConfig::default()));
-        crate::security_setup::load_security_rules(&plugin, &missing);
+        crate::security::security_setup::load_security_rules(&plugin, &missing);
 
         let cfg_path = tmp.path().join("sec.json");
         std::fs::write(
@@ -8415,7 +8424,7 @@ mod w5r2secsetup {
             }"#,
         )
         .unwrap();
-        crate::security_setup::load_security_rules(&plugin, &cfg_path);
+        crate::security::security_setup::load_security_rules(&plugin, &cfg_path);
     }
 }
 

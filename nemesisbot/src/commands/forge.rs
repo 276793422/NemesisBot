@@ -554,10 +554,12 @@ fn cmd_reflect(
     // 现场解析杂务链（judge_model → small_model → 主模型），CLI 无网关也能
     // 跑反思——此前 CLI 路径只出统计报表，LLM 洞察只在网关 6h 循环里发生。
     if use_llm {
-        reflector.set_provider(Arc::new(crate::forge_test_runner::ChainJudgeCaller::new(
-            home.to_path_buf(),
-            workspace.clone(),
-        )));
+        reflector.set_provider(Arc::new(
+            crate::forge::forge_test_runner::ChainJudgeCaller::new(
+                home.to_path_buf(),
+                workspace.clone(),
+            ),
+        ));
     }
     forge.init_reflector(reflector);
 
@@ -1007,10 +1009,12 @@ async fn cmd_learn_run(home: &std::path::Path, forge_dir: &std::path::Path) -> R
         &workspace.join("config").join("config.forge.json"),
     );
     let forge = nemesis_forge::forge::Forge::new(forge_cfg, workspace.clone());
-    forge.set_learn_caller(Arc::new(crate::forge_test_runner::ChainLearnCaller::new(
-        home.to_path_buf(),
-        workspace.clone(),
-    )));
+    forge.set_learn_caller(Arc::new(
+        crate::forge::forge_test_runner::ChainLearnCaller::new(
+            home.to_path_buf(),
+            workspace.clone(),
+        ),
+    ));
     forge.set_learn_estop_check(Arc::new(|| false));
 
     println!("▶ 触发学习对话（扫描 → 证据包 → 四阶段对话）...");
@@ -1222,7 +1226,7 @@ pub fn run(action: ForgeAction, local: bool) -> Result<()> {
         ForgeAction::ReplayRun => {
             let home_path = home.clone();
             let workspace = common::workspace_path(&home);
-            let results = block_on_async(crate::forge_test_runner::run_replay_all(
+            let results = block_on_async(crate::forge::forge_test_runner::run_replay_all(
                 &home_path, &workspace,
             ))
             .map_err(anyhow::Error::msg)?;
@@ -1259,7 +1263,7 @@ pub fn run(action: ForgeAction, local: bool) -> Result<()> {
             block_on_async(async {
                 // 进程内装配 pipeline 过闸：复用 agent loop 链的执行器。
                 use nemesis_forge::skill_tests::SkillTestRunner as _;
-                let runner = crate::forge_test_runner::BotSkillTestRunner::new(home.clone());
+                let runner = crate::forge::forge_test_runner::BotSkillTestRunner::new(home.clone());
                 let spec = nemesis_forge::skill_tests::parse_skill_tests(&candidate.content)
                     .map_err(anyhow::Error::msg)?;
                 if let Some(spec) = spec {
@@ -1482,7 +1486,7 @@ async fn cmd_test(home: &std::path::Path, name: &str, test_filter: Option<&str>)
             .judge_threshold;
 
     let runner: std::sync::Arc<dyn st::SkillTestRunner> = std::sync::Arc::new(
-        crate::forge_test_runner::BotSkillTestRunner::new(home.to_path_buf()),
+        crate::forge::forge_test_runner::BotSkillTestRunner::new(home.to_path_buf()),
     );
 
     println!("▶ forge test: {name} ({} case(s))", cases.len());
