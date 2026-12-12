@@ -526,6 +526,10 @@ extern "C" fn host_file_size(path: *const c_char) -> i64 {
 /// `MAX_MODEL_DOWNLOAD_BYTES`——同 workload 同类路径，家族口径一致）。
 const PLUGIN_DOWNLOAD_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// 并行分片段大小（8MiB——71MB 级档案拆 ~9 段帽 8 路并发；节流路径上
+/// 每路独立拿吞吐，长连接失速脆弱性按分片粒度消解）。
+const PLUGIN_DOWNLOAD_SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
+
 extern "C" fn host_download_file(url: *const c_char, dest_path: *const c_char) -> i32 {
     if url.is_null() || dest_path.is_null() {
         return -1;
@@ -536,8 +540,11 @@ extern "C" fn host_download_file(url: *const c_char, dest_path: *const c_char) -
 }
 
 /// 实现体（测试缝：max_bytes 显式传入，测试用小帽实跑帽闸）。
-/// 走 [`nemesis_http_pool::pool::ConnectionPool::download_file_capped`]：
-/// Content-Length 预检 + 分块累积硬上限双闸。
+/// 走 [`nemesis_http_pool::pool::ConnectionPool::download_file_capped_parallel`]：
+/// 并行分片 + 长预算 client（默认 1h 封顶）+ Content-Range 总长预检 +
+/// 段帽双闸。服务器不支持 Range 时方法内部回落单连接 lenient（语义零
+/// 损失）。分片对策背景：单连接拉 71MB 级档案在本网络反复失速（30s/
+/// 600s/693s 三次三形态），多路并发各自拿满每路吞吐。
 fn host_download_file_impl(url: &str, dest_path: &str, max_bytes: u64) -> i32 {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -548,7 +555,12 @@ fn host_download_file_impl(url: &str, dest_path: &str, max_bytes: u64) -> i32 {
     };
 
     let pool = nemesis_http_pool::pool::shared_pool();
-    match rt.block_on(pool.download_file_capped(url, dest_path, max_bytes)) {
+    match rt.block_on(pool.download_file_capped_parallel(
+        url,
+        dest_path,
+        max_bytes,
+        PLUGIN_DOWNLOAD_SEGMENT_BYTES,
+    )) {
         Ok(()) => 0,
         Err(_) => -3,
     }
