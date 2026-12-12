@@ -250,51 +250,54 @@ extern "C" fn host_llm_complete(
     plugin_name: *const c_char,
     out_response_json: *mut *mut c_char,
 ) -> i32 {
-    if request_json.is_null() || plugin_name.is_null() || out_response_json.is_null() {
-        return -1;
-    }
-    let invoker = llm_invoker_slot().read().clone();
-    let Some(invoker) = invoker else {
-        // 信封留空——未接线无细节可给。
-        return -4;
-    };
-    // estop 闸（接线面之后——未接线是能力缺席与急停无关，冻结的是已装配
-    // 能力）。
-    let gate = llm_estop_gate_slot().read().clone();
-    if let Some(g) = gate
-        && g()
-    {
-        if fill_error_envelope(
-            out_response_json,
-            "estop engaged（急停冻结中，LLM 花销不授）",
-        ) {
-            return -5;
+    barrier("host_llm_complete", || {
+        if request_json.is_null() || plugin_name.is_null() || out_response_json.is_null() {
+            return -1;
         }
-        return -2;
-    }
-    let req = unsafe { CStr::from_ptr(request_json) }
-        .to_string_lossy()
-        .into_owned();
-    let name = unsafe { CStr::from_ptr(plugin_name) }
-        .to_string_lossy()
-        .into_owned();
-    let payload = match invoker(&req, &name) {
-        Ok(resp) => resp,
-        Err(e) => {
-            // 失败信封（{"error":...}）也经宿主分配器，插件 free_string 归还。
-            if fill_error_envelope(out_response_json, &e) {
-                return -6;
+        let invoker = llm_invoker_slot().read().clone();
+        let Some(invoker) = invoker else {
+            // 信封留空——未接线无细节可给。
+            return -4;
+        };
+        // estop 闸（接线面之后——未接线是能力缺席与急停无关，冻结的是已装配
+        // 能力）。
+        let gate = llm_estop_gate_slot().read().clone();
+        if let Some(g) = gate
+            && g()
+        {
+            if fill_error_envelope(
+                out_response_json,
+                "estop engaged（急停冻结中，LLM 花销不授）",
+            ) {
+                return -5;
             }
             return -2;
         }
-    };
-    match std::ffi::CString::new(payload) {
-        Ok(c) => {
-            unsafe { *out_response_json = c.into_raw() };
-            0
+        let req = unsafe { CStr::from_ptr(request_json) }
+            .to_string_lossy()
+            .into_owned();
+        let name = unsafe { CStr::from_ptr(plugin_name) }
+            .to_string_lossy()
+            .into_owned();
+        let payload = match invoker(&req, &name) {
+            Ok(resp) => resp,
+            Err(e) => {
+                // 失败信封（{"error":...}）也经宿主分配器，插件 free_string 归还。
+                if fill_error_envelope(out_response_json, &e) {
+                    return -6;
+                }
+                return -2;
+            }
+        };
+        match std::ffi::CString::new(payload) {
+            Ok(c) => {
+                unsafe { *out_response_json = c.into_raw() };
+                0
+            }
+            Err(_) => -2,
         }
-        Err(_) => -2,
-    }
+    })
+    .unwrap_or(HOST_E_PANIC)
 }
 
 /// 失败信封填充（`{"error":...}` 经宿主分配器，插件 free_string 归还）。
@@ -338,30 +341,33 @@ extern "C" fn host_get_plugin_owned_config_dir(
     buf: *mut c_char,
     buf_len: usize,
 ) -> i32 {
-    if plugin_name.is_null() || buf.is_null() {
-        return -1;
-    }
-    let name = unsafe { CStr::from_ptr(plugin_name) }.to_string_lossy();
-    if !validate_plugin_dir_name(&name) {
-        return -2;
-    }
-    let cfg_ptr = CONFIG_DIR_PTR
-        .get()
-        .map(|s| s.0)
-        .unwrap_or(std::ptr::null_mut());
-    if cfg_ptr.is_null() {
-        return -4;
-    }
-    let cfg_root = unsafe { CStr::from_ptr(cfg_ptr) }.to_string_lossy();
-    let dir = Path::new(&*cfg_root).join(&*name);
-    if std::fs::create_dir_all(&dir).is_err() {
-        return -3;
-    }
-    let cstr = match std::ffi::CString::new(dir.to_str().unwrap_or("")) {
-        Ok(c) => c,
-        Err(_) => return -3,
-    };
-    write_cstr_to_buf(cstr.as_ptr(), buf, buf_len)
+    barrier("host_get_plugin_owned_config_dir", || {
+        if plugin_name.is_null() || buf.is_null() {
+            return -1;
+        }
+        let name = unsafe { CStr::from_ptr(plugin_name) }.to_string_lossy();
+        if !validate_plugin_dir_name(&name) {
+            return -2;
+        }
+        let cfg_ptr = CONFIG_DIR_PTR
+            .get()
+            .map(|s| s.0)
+            .unwrap_or(std::ptr::null_mut());
+        if cfg_ptr.is_null() {
+            return -4;
+        }
+        let cfg_root = unsafe { CStr::from_ptr(cfg_ptr) }.to_string_lossy();
+        let dir = Path::new(&*cfg_root).join(&*name);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return -3;
+        }
+        let cstr = match std::ffi::CString::new(dir.to_str().unwrap_or("")) {
+            Ok(c) => c,
+            Err(_) => return -3,
+        };
+        write_cstr_to_buf(cstr.as_ptr(), buf, buf_len)
+    })
+    .unwrap_or(HOST_E_PANIC)
 }
 
 // ---------------------------------------------------------------------------
@@ -402,41 +408,44 @@ extern "C" fn host_secret_get(
     alias: *const c_char,
     out_value: *mut *mut c_char,
 ) -> i32 {
-    if plugin_name.is_null() || alias.is_null() || out_value.is_null() {
-        return -1;
-    }
-    let name = unsafe { CStr::from_ptr(plugin_name) }.to_string_lossy();
-    // 命名空间单点强制（宿主权威）：名段消毒与 get_plugin_owned_config_dir
-    // 同源；alias 必须带本插件自己的 `plugin/<名>/` 前缀且前缀后非空——
-    // 跨插件/越界别名一律 -1，不给跨插件取凭据的探测面。
-    if !validate_plugin_dir_name(&name) {
-        return -1;
-    }
-    let alias_s = unsafe { CStr::from_ptr(alias) }.to_string_lossy();
-    let ns = format!("plugin/{name}/");
-    if !alias_s.starts_with(&ns) || alias_s.len() <= ns.len() {
-        return -1;
-    }
-    let invoker = secret_invoker_slot().read().clone();
-    let Some(invoker) = invoker else {
-        // 信封留空——未接线无细节可给。
-        return -4;
-    };
-    let code_and_detail = match invoker(&name, &alias_s) {
-        Ok(v) => match std::ffi::CString::new(v) {
-            Ok(c) => {
-                unsafe { *out_value = c.into_raw() };
-                return 0;
-            }
-            Err(_) => (-4, "秘密原文含 NUL 字节，无法经 C ABI 传递".to_string()),
-        },
-        Err(SecretLookupFail::AliasMissing) => (-3, format!("别名不存在: {alias_s}")),
-        Err(SecretLookupFail::Unavailable(d)) => (-4, d),
-    };
-    // 失败信封（{"error":...}）也经宿主分配器，插件 free_string 归还；填充
-    // 失败不改变失败码（信封是细节增益不是语义面）。
-    let _ = fill_error_envelope(out_value, &code_and_detail.1);
-    code_and_detail.0
+    barrier("host_secret_get", || {
+        if plugin_name.is_null() || alias.is_null() || out_value.is_null() {
+            return -1;
+        }
+        let name = unsafe { CStr::from_ptr(plugin_name) }.to_string_lossy();
+        // 命名空间单点强制（宿主权威）：名段消毒与 get_plugin_owned_config_dir
+        // 同源；alias 必须带本插件自己的 `plugin/<名>/` 前缀且前缀后非空——
+        // 跨插件/越界别名一律 -1，不给跨插件取凭据的探测面。
+        if !validate_plugin_dir_name(&name) {
+            return -1;
+        }
+        let alias_s = unsafe { CStr::from_ptr(alias) }.to_string_lossy();
+        let ns = format!("plugin/{name}/");
+        if !alias_s.starts_with(&ns) || alias_s.len() <= ns.len() {
+            return -1;
+        }
+        let invoker = secret_invoker_slot().read().clone();
+        let Some(invoker) = invoker else {
+            // 信封留空——未接线无细节可给。
+            return -4;
+        };
+        let code_and_detail = match invoker(&name, &alias_s) {
+            Ok(v) => match std::ffi::CString::new(v) {
+                Ok(c) => {
+                    unsafe { *out_value = c.into_raw() };
+                    return 0;
+                }
+                Err(_) => (-4, "秘密原文含 NUL 字节，无法经 C ABI 传递".to_string()),
+            },
+            Err(SecretLookupFail::AliasMissing) => (-3, format!("别名不存在: {alias_s}")),
+            Err(SecretLookupFail::Unavailable(d)) => (-4, d),
+        };
+        // 失败信封（{"error":...}）也经宿主分配器，插件 free_string 归还；填充
+        // 失败不改变失败码（信封是细节增益不是语义面）。
+        let _ = fill_error_envelope(out_value, &code_and_detail.1);
+        code_and_detail.0
+    })
+    .unwrap_or(HOST_E_PANIC)
 }
 
 // ---- Log implementation ----

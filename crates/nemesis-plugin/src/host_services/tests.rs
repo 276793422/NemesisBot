@@ -793,3 +793,62 @@ fn log_callback_survives_panicking_subscriber() {
     // 屏障拦下 panic 后回调仍可用（没有毒化任何进程级状态）。
     log(2, tag.as_ptr(), msg.as_ptr());
 }
+
+// ==================== v3/v4 回调屏障补齐（合并跟进） ====================
+// host_llm_complete / host_secret_get 的调用器是装配期注入的闭包——闭包体
+// panic 与 subscriber panic 同性质：unwind 穿 extern "C" = 宿主进程 abort。
+// 经 vtable 函数指针打真实回调 + 注入 panicking invoker，锁「屏障在场」：
+// 回 HOST_E_PANIC（-9）而非测试进程直接死掉（屏障缺失时本测试 abort 测试
+// 进程，是进程级红不是断言红）。
+
+#[test]
+fn llm_complete_panicking_invoker_returns_panic_code_not_abort() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i = INVOKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    let f = hs.llm_complete.unwrap();
+    let req =
+        CString::new(r#"{"lane":"judge","messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+    let name = CString::new("fixture").unwrap();
+    let mut out: *mut c_char = std::ptr::null_mut();
+
+    set_llm_complete_invoker(Some(std::sync::Arc::new(
+        |_req: &str, _p: &str| -> Result<String, String> {
+            panic!("invoker exploded");
+        },
+    )));
+    assert_eq!(f(req.as_ptr(), name.as_ptr(), &mut out), HOST_E_PANIC);
+    assert!(out.is_null(), "panic 路径不得写 out");
+
+    // 屏障拦下后回调仍可用：换回正常调用器即刻恢复（无进程级毒化）。
+    set_llm_complete_invoker(Some(std::sync::Arc::new(|_req: &str, _p: &str| {
+        Ok(r#"{"content":"ok","model":"m"}"#.to_string())
+    })));
+    let mut out2: *mut c_char = std::ptr::null_mut();
+    assert_eq!(f(req.as_ptr(), name.as_ptr(), &mut out2), 0);
+    assert!(!out2.is_null());
+    (hs.free_string.unwrap())(out2);
+
+    set_llm_complete_invoker(None); // 恢复未接线态，不污染其他测试
+}
+
+#[test]
+fn secret_get_panicking_invoker_returns_panic_code_not_abort() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i = INVOKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    let f = hs.secret_get.unwrap();
+    let name = CString::new("fixture").unwrap();
+    let alias = CString::new("plugin/fixture/token").unwrap();
+    let mut out: *mut c_char = std::ptr::null_mut();
+
+    set_secret_get_invoker(Some(std::sync::Arc::new(
+        |_p: &str, _a: &str| -> Result<String, SecretLookupFail> {
+            panic!("vault invoker exploded");
+        },
+    )));
+    assert_eq!(f(name.as_ptr(), alias.as_ptr(), &mut out), HOST_E_PANIC);
+    assert!(out.is_null(), "panic 路径不得写 out");
+
+    set_secret_get_invoker(None); // 恢复未接线态，不污染其他测试
+}
