@@ -141,17 +141,27 @@ async function connectChat(pwd: string): Promise<void> {
       connectError.value = needsPassword.value
         ? '连接被拒绝 — 密码错误'
         : '连接被拒绝 — 服务端拒绝'
-      // Stay in connecting phase so user sees the error; provide a back button
-      // by reverting to password form if a password is needed.
-      phase.value = needsPassword.value ? 'password' : 'resolving'
-      verifyError.value = connectError.value
+      // BUG-20261213-026：无密码回落 resolving 必须同步写 resolveError，否则界面永久停在「正在解析工作流...」。
+      if (needsPassword.value) {
+        verifyError.value = connectError.value
+        phase.value = 'password'
+      } else {
+        resolveError.value = connectError.value
+        phase.value = 'resolving'
+      }
       return
     }
     await new Promise((r) => setTimeout(r, 100))
   }
+  disconnect()
   connectError.value = '连接超时'
-  phase.value = needsPassword.value ? 'password' : 'resolving'
-  verifyError.value = connectError.value
+  if (needsPassword.value) {
+    verifyError.value = connectError.value
+    phase.value = 'password'
+  } else {
+    resolveError.value = connectError.value
+    phase.value = 'resolving'
+  }
 }
 
 async function doVerify() {

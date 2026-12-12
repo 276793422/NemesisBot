@@ -181,6 +181,38 @@ describe('全局自定义右键菜单（区域分发/开关/降级）', () => {
     w.unmount()
   })
 
+  it('粘贴权限在首帧渲染后异步 denied → 必须触发 DOM 重渲染置灰（BUG-20261213-025）', async () => {
+    // 模拟真实浏览器 permissions.query IPC：菜单渲染完成之后才 resolve。
+    let resolvePerm!: (v: { state: string }) => void
+    queryPermsMock.mockImplementation(
+      () => new Promise<{ state: string }>((r) => { resolvePerm = r }),
+    )
+    const { w, items } = setup()
+    const ta = document.createElement('textarea')
+    document.body.appendChild(ta)
+    try {
+      ctxMenuOn(ta)
+      await flushPromises()
+      // 首帧渲染完成时乐观可用（disabled=false）。
+      expect(items().find((i) => i.text === '粘贴')?.disabled).toBe(false)
+
+      // 渲染完成后权限探测才返回 denied：若改裸数组而非响应式代理，DOM 永不更新。
+      resolvePerm({ state: 'denied' })
+      await flushPromises()
+      await flushPromises()
+
+      const paste = items().find((i) => i.text === '粘贴')
+      expect(paste?.disabled).toBe(true)
+      const pasteEl = Array.from(document.querySelectorAll('.ctx-item')).find((b) =>
+        b.textContent?.includes('粘贴'),
+      ) as HTMLElement
+      expect(pasteEl.title).toContain('剪贴板权限受限')
+    } finally {
+      ta.remove()
+      w.unmount()
+    }
+  })
+
   it('互斥 closers：右键事件到达即回调已登记的关闭函数（无论区域命中）', async () => {
     const { w } = setup()
     const closer = vi.fn()

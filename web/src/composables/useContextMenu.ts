@@ -64,9 +64,11 @@ export function useContextMenu() {
   /** 弹菜单（区域分发命中后调用）。x/y 贴边收口由 ContextMenu.vue 渲染侧做。
    *  items 包一层 reactive——粘贴权限探测是异步回填（openAt 后改 disabled），
    *  非 reactive 数组的裸变更不触发重渲染。 */
-  function openAt(x: number, y: number, items: ContextMenuItem[]) {
-    if (!items.length) return
-    state.value = reactive({ x, y, items })
+  function openAt(x: number, y: number, items: ContextMenuItem[]): ContextMenuState | null {
+    if (!items.length) return null
+    const menu = reactive({ x, y, items })
+    state.value = menu
+    return menu
   }
 
   /** 「⋯」等其它菜单体系的互斥登记：右键事件到达（无论区域是否命中）先
@@ -234,17 +236,19 @@ export function installContextMenu(): void {
             },
           },
         ]
-        // 粘贴权限拒绝 → 前置灰该项 + title 提示（诚实降级，不假装可用）。
-        void canPaste().then((ok) => {
-          if (!ok) {
-            const paste = items.find((i) => i.label === '粘贴')
-            if (paste) {
-              paste.disabled = true
-              paste.title = '剪贴板权限受限，请用 Ctrl+V'
+        const menu = openAt(e.clientX, e.clientY, items)
+        // BUG-20261213-025：经响应式代理 menu.items 回填且仅作用于当前菜单，避免改裸数组不触发重渲染。
+        if (menu) {
+          void canPaste().then((ok) => {
+            if (!ok && state.value === menu) {
+              const paste = menu.items.find((i) => i.label === '粘贴')
+              if (paste) {
+                paste.disabled = true
+                paste.title = '剪贴板权限受限，请用 Ctrl+V'
+              }
             }
-          }
-        })
-        openAt(e.clientX, e.clientY, items)
+          })
+        }
         return
       }
 
