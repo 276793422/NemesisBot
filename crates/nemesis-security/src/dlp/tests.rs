@@ -585,6 +585,56 @@ fn test_low_confidence_ip_version_does_not_block() {
     assert!(!r.should_block);
 }
 
+/// 回环/私网不得报公网（BUG-20261213-014 回归钉）：`1\d\d` 首八位臂曾把
+/// 127.x 误分类为公网（bench 实机实录：每个 localhost URL 的审计事件都
+/// 带 DLP 非阻断噪音）。公网正则枚举排除保留网段后：127.x 不检出（回环永不敏感），
+/// RFC1918 照旧由 ip_address_private 检出，真公网照旧检出，版本串先例
+/// 保持。
+#[test]
+fn test_loopback_and_private_ip_not_flagged_public() {
+    let engine = DlpEngine::new(true, "block");
+    // ① 回环：修复前 ip_address_public 命中（误分类）；修复后整体不检出
+    // （回环永不敏感——private 规则无 127 臂，public 正则枚举排除）。
+    let loopback = engine.scan_text("proxy http://127.0.0.1:8080 ready");
+    assert!(
+        !loopback
+            .matches
+            .iter()
+            .any(|m| m.rule_name.starts_with("ip_address")),
+        "回环不得被任何 ip 规则检出: {:?}",
+        loopback.matches
+    );
+    // ② RFC1918 私网照旧由 private 规则检出，且不再 public 双行。
+    let private = engine.scan_text("gateway http://10.0.0.5 alive");
+    assert!(
+        private
+            .matches
+            .iter()
+            .any(|m| m.rule_name == "ip_address_private"),
+        "RFC1918 私网照旧由 private 规则检出: {:?}",
+        private.matches
+    );
+    assert!(
+        !private
+            .matches
+            .iter()
+            .any(|m| m.rule_name == "ip_address_public"),
+        "私网不得再报公网（双行噪音）: {:?}",
+        private.matches
+    );
+    // ③ 真公网照旧由 public 规则检出。
+    let public = engine.scan_text("uplink 8.8.8.8 ok");
+    assert!(
+        public
+            .matches
+            .iter()
+            .any(|m| m.rule_name == "ip_address_public"),
+        "真公网照旧由 public 规则检出: {:?}",
+        public.matches
+    );
+    assert!(!loopback.should_block && !private.should_block && !public.should_block);
+}
+
 #[test]
 fn test_high_confidence_private_key_blocks() {
     let engine = DlpEngine::new(true, "block");
@@ -1262,10 +1312,12 @@ fn test_bare_secret_redacted_but_not_blocking() {
 /// 载荷逐字**（只读 Jira 客户端脚本，取自 `commit 22c94836/` 日志
 /// 04.Local.md 的 args.content，JSON 转义还原；fixture 为合法 Python，
 /// py_compile 验过）。合成片段锁规则行为，本锁锁真实现场：四条
-/// `password = <代码表达式>` / `"os_password": <变量>` 降级 Low 不 block、
-/// 唯一 `127.0.0.1`（ip_address_public）照旧 Low——修复后整包不拦。
+/// `password = <代码表达式>` / `"os_password": <变量>` 降级 Low 不 block。
 /// 同时钉伴生修复：summary 按去重规则数计数（旧实现把 match 数当 rule
 /// 数，报「across 4 rule(s)」实为 2 条规则——本次定位期误导源之一）。
+/// BUG-20261213-014：原第 5 命中 `127.0.0.1`（ip_address_public 误分类
+/// 回环为公网）已随正则枚举修复消失——命中位 5→4，非 block/Low 语义
+/// 不变。
 #[test]
 fn test_bug046_real_payload_replay_not_blocking() {
     let engine = DlpEngine::new(true, "block");
@@ -1284,11 +1336,11 @@ fn test_bug046_real_payload_replay_not_blocking() {
             .all(|m| m.confidence == DlpConfidence::Low),
         "全部命中必须降级/保持 Low: {brief:?}"
     );
-    // 5 命中位 = 4× secret_password_assignment（三处赋值表达式 + BUG-20261212-078
+    // 4 命中位 = 4× secret_password_assignment（三处赋值表达式 + BUG-20261212-078
     // 后新可见的 L68 JSON 引号键裸值形态 `"os_password": password,`——裸值
-    // 照旧降级 Low 不拦，只是命中可见面扩大）+ 1× ip_address_public
-    //（127.0.0.1 代理默认值），修复语义不拦不变。
-    assert_eq!(result.matches.len(), 5, "命中位漂移: {brief:?}");
+    // 照旧降级 Low 不拦，只是命中可见面扩大）。BUG-20261213-014：
+    // 第 5 位 127.0.0.1 已随回环误分类修复消失，修复语义不拦不变。
+    assert_eq!(result.matches.len(), 4, "命中位漂移: {brief:?}");
     assert_eq!(
         result
             .matches
@@ -1298,9 +1350,9 @@ fn test_bug046_real_payload_replay_not_blocking() {
         4,
         "四条赋值命中缺位: {brief:?}"
     );
-    // 去重后 2 条规则——summary 须报「across 2 rule(s)」。
+    // 去重后 1 条规则——summary 须报「across 1 rule(s)」。
     assert!(
-        result.summary.contains("across 2 rule(s)"),
+        result.summary.contains("across 1 rule(s)"),
         "summary 须按去重规则计数: {}",
         result.summary
     );
