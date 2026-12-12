@@ -86,6 +86,20 @@ fn literal_summary_groups_by_script_with_pattern_counts() {
 }
 
 #[test]
+fn bat_cmd_batch_scripts_scanned_for_literals() {
+    // BUG-20261212-080：扩展名表单一真相源化（与 preexec 并集共用）——
+    // .bat/.cmd 批处理此前不在 shell_bleed 表，字面凭据零扫描。
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let name = write_script(dir.path(), "deploy.bat", &format!("echo {AWS_KEY}\n"));
+    let out = scan_scripts_for_exec(&format!("cmd {name}"), dir.path(), Some(&scanner()));
+    assert!(out.has_literals(), ".bat 字面键必须命中：{out:?}");
+
+    let name2 = write_script(dir.path(), "deploy.cmd", &format!("echo {AWS_KEY}\n"));
+    let out2 = scan_scripts_for_exec(&format!("cmd {name2}"), dir.path(), Some(&scanner()));
+    assert!(out2.has_literals(), ".cmd 字面键必须命中：{out2:?}");
+}
+
+#[test]
 fn env_ref_assignment_is_not_literal_and_reported() {
     // 推荐形态：引用环境变量而非硬编码——不得因泛化赋值模式误判字面凭据。
     let dir = tempfile::tempdir().expect("tmpdir");

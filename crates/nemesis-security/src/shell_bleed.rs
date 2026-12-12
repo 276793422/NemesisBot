@@ -38,10 +38,10 @@ const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
 /// 单命令最多扫描的脚本数：防超长命令拖垮派发路径。
 const MAX_SCRIPTS_PER_COMMAND: usize = 8;
 
-/// 视作「脚本内容盲区」的扩展名白名单（大小写不敏感）。
-const SCRIPT_EXTS: &[&str] = &[
-    "py", "sh", "js", "mjs", "cjs", "ts", "ps1", "bat", "cmd", "rb", "pl", "lua",
-];
+/// 视作「脚本内容盲区」的扩展名白名单（大小写不敏感）——单一真相源
+/// 在 [`crate::preexec::SCRIPT_EXTENSIONS`]（BUG-20261212-080：两表此前
+/// 各自漂移，本扫描面缺 bash/zsh/ksh/ash/pyw/pm/psm1/psd1；并集共用）。
+use crate::preexec::SCRIPT_EXTENSIONS;
 
 fn env_ref_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -291,7 +291,7 @@ fn is_script_candidate(token: &str) -> bool {
     Path::new(t)
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| SCRIPT_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .is_some_and(|e| SCRIPT_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 /// 相对候选按 base（args.cwd / 进程 cwd）解析；绝对路径原样。
