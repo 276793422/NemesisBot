@@ -258,9 +258,18 @@ pub(crate) async fn run_relay_server(home: &Path) -> Result<(), String> {
     // 优雅收尾（HTTP/QUIC 监听关闭 + shutdown_plugin_roaming 终态收尾）
     // 被跳过。复用 gateway 停机信号集（BUG-20261211-003，注册/等待契约
     // 见 ShutdownSignalSet 文档；CTRL_BREAK 刻意不注册保持硬停语义）。
+    // android 臂：ShutdownSignalSet impl 整体门 not(android)（与 gateway
+    // runtime 装配的 android 姿态同构——BUG-20261213-013：003 同批在此
+    // 新增的调用点漏了同款门，android 构建上 impl 不存在 → E0599，Daily
+    // android 腿首捕），退回 003 前的纯 Ctrl-C 臂。
+    #[cfg(not(target_os = "android"))]
     crate::commands::gateway::shutdown::ShutdownSignalSet::register()
         .wait()
         .await;
+    #[cfg(target_os = "android")]
+    tokio::signal::ctrl_c()
+        .await
+        .map_err(|e| format!("监听 Ctrl-C 失败: {e}"))?;
     println!("停机中…");
     match roaming_stop().await {
         Ok(_) => println!("已停机。"),

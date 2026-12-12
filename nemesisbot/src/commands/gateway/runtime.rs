@@ -842,6 +842,11 @@ pub(crate) async fn run_runtime(
                 // 生产无轮询消费者——真正驱动停机序列的是 svc_mgr.shutdown()。
                 // 2026-10-22 彩排实证：只置旗标 = A 版永不退场 → B 版
                 // WAIT_PID 超时放弃 boot 收口，journal 永远停在 restarting。
+                // android face：闭包体 cfg(not(android)) 整块编译不出 →
+                // clone 同门（否则 unused variable 警告，Daily android 腿
+                // 警告清理）；android 上闭包退化为空操作（apply 本身运行期
+                // 诚实拒绝）。
+                #[cfg(not(target_os = "android"))]
                 let svc_mgr_for_selfupdate = Arc::clone(&svc_mgr);
                 let mgr = Arc::new(nemesis_web::selfupdate::SelfUpdateManager {
                     workspace: shared_resources.workspace_dir(),
