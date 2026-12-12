@@ -207,6 +207,19 @@ fn is_private_ipv6(_ip: &Ipv6Addr) -> bool {
         return true;
     }
 
+    // Teredo 2001:0::/32（RFC 4380 隧道，现代 OS 已弃用客户端栈）：段内
+    // XOR 内嵌 IPv4——与 6to4 同族翻译形态，封锁从严（BUG-20261212-081：
+    // 6to4 封了、Teredo 漏封的同族不一致）。
+    if segments[0] == 0x2001 && segments[1] == 0x0000 {
+        return true;
+    }
+
+    // RFC 6666 discard-only 100::/64（不可路由 sinkhole 前缀，仅用于
+    // 流量丢弃）——保留段封锁零成本（BUG-20261212-081 同批）。
+    if segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 {
+        return true;
+    }
+
     // RFC 3849 documentation: 2001:db8:/32——v4 TEST-NET 的 v6 对位
     // （不可路由保留段，封锁零成本）。
     if segments[0] == 0x2001 && segments[1] == 0x0db8 {
