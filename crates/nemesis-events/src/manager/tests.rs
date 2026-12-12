@@ -2210,3 +2210,95 @@ async fn verbatim_glob_throttle_rule_delivers() {
     );
     assert!(records.join("rg").exists(), "全形态规则交付应落记录账本");
 }
+
+// BUG-20261212-092：submit 的 2s 是**总预算**——同一 deadline 同时罩入队
+// 等待与应答等待。旧形态只罩应答 oneshot：队列满（泵卡死/消化不动）时
+// `send().await` 无界停泊，公开端点每个请求挂到对端超时断连为止。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submit_enforces_total_deadline_when_queue_is_full() {
+    let (tx, _rx_guard) = tokio::sync::mpsc::channel::<WebhookMsg>(1);
+    let submitter = WebhookSubmitter::from_sender(tx);
+    // 第 1 条占满唯一槽位；接收端持有不消费（泵卡死形态）→ 应答等待
+    // 2s 超时（旧行为，不变）。
+    let first = tokio::time::timeout(Duration::from_secs(5), submitter.submit("t", "a")).await;
+    assert!(
+        matches!(&first, Ok(Err(e)) if e.contains("timeout")),
+        "首条应答超时形态: {first:?}"
+    );
+    // 第 2 条：槽位仍被占（接收端未取）→ 入队等待必须在同一 2s 预算内
+    // 收口（修复前此调用永不返回，外层 6s 保险会把它判成 Elapsed）。
+    let started = std::time::Instant::now();
+    let second = tokio::time::timeout(Duration::from_secs(6), submitter.submit("t", "b")).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(&second, Ok(Err(e)) if e.contains("busy")),
+        "队列满必须诚实报错而非无界停泊: {second:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_secs(4),
+        "入队等待走满 2s 预算收口: {elapsed:?}"
+    );
+}
+
+// BUG-20261212-093：周期采样挂 tick 臂（墙钟节奏）。旧形态 proc/sys/probe
+// 计数器在 select 之后按**循环轮次**递增——webhook 消息每条触发一轮迭代，
+// 未认证洪水把 proc 采样放大到「每 4 条消息一次」（常量文档口径是
+// `4 × 250ms = 1s`）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pump_periodic_sampling_follows_wall_clock_not_iteration_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules_path = dir.path().join("events.json");
+    let mut w = rule("w1", dir.path().to_string_lossy().as_ref());
+    w.watch.kind = "webhook".to_string();
+    w.watch.token = Some("flood".to_string());
+    crate::rules::save_rules(&rules_path, &[proc_rule("pr1", 7, "(?i)error", false), w]).unwrap();
+    let samples = Arc::new(AtomicUsize::new(0));
+    let s2 = samples.clone();
+    let reader: ProcReaderFn = Arc::new(move |_job, offset| {
+        s2.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            Ok(serde_json::json!({
+                "chunk": "",
+                "next_offset": offset,
+                "running": true
+            }))
+        })
+    });
+    let (_hits, _contents, inj_fn) = ok_injector();
+    let mgr = EventWatchManager::new(rules_path, Arc::new(inj_fn), Arc::new(|| false))
+        .with_proc_reader(reader);
+    let snap = mgr.snapshot_handle();
+    let submitter = mgr.webhook_handle();
+    let handle = mgr.start();
+    // 等泵装载规则 + 首个 tick 采样落定。
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let baseline = samples.load(Ordering::SeqCst);
+    // 洪水：200 条 webhook 推送（真 token；合并窗内折叠，不投递）。
+    let started = std::time::Instant::now();
+    for _ in 0..200 {
+        let _ = submitter.submit("flood", "x").await;
+    }
+    let flood_elapsed = started.elapsed();
+    // 应答 oneshot 在 select 臂内发出，先于该轮迭代尾的快照发布——有界
+    // 轮询等观测快照追平（泵仍按墙钟采样，计时口径不受影响）。
+    let mut received = 0;
+    for _ in 0..100 {
+        received = snap.read().stats.webhook_received;
+        if received >= 200 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let after = samples.load(Ordering::SeqCst);
+    handle.abort();
+    assert!(
+        flood_elapsed < Duration::from_millis(1000),
+        "测试前提：洪水耗时远短于采样周期，实际 {flood_elapsed:?}"
+    );
+    assert!(received >= 200, "泵必须已消费整批洪水: {received}");
+    assert!(
+        after - baseline <= 2,
+        "采样次数必须跟随墙钟（~1s/次）而非循环轮次（修复前 200/4≈50 次）: +{}",
+        after - baseline
+    );
+}
