@@ -87,6 +87,15 @@
 #                                               先例；装配期一次构造随 loop 重建
 #                                               跟随配置，同 main.rs small_model
 #                                               杂务通道 set_small_model 先例）
+#   nemesisbot/src/native_llm_bridge.rs         插件 LLM 杂务 lane 一次性通道
+#                                               （2026-12-12：llm_complete 宿主
+#                                               面 judge/small 双 lane 多臂，每次
+#                                               调用即时 load_config→resolve→
+#                                               build_arm_provider→chore_chat
+#                                               即弃（无静态持有），配置变更自然
+#                                               跟随；lane 臂解析非默认槽模型，
+#                                               wrapper 不适用——同 forge.rs
+#                                               judge/反思杂务回落链先例）
 #
 # 测试文件（/tests 目录、*_tests.rs / tests.rs）不在纪律范围。
 set -uo pipefail
@@ -95,7 +104,7 @@ cd "$(dirname "$0")/.."
 hits=$(grep -rnE "create_provider(_or_null)?\s*\(" crates nemesisbot/src --include='*.rs' 2>/dev/null \
   | grep -v '/tests' \
   | grep -v '_tests\.rs' \
-  | grep -vE '^(crates/nemesis-providers/src/factory\.rs|crates/nemesis-providers/src/fallback_provider\.rs|nemesisbot/src/agent_factory/main\.rs|nemesisbot/src/agent_factory/spec\.rs|nemesisbot/src/agent_factory/shared\.rs|nemesisbot/src/agent_factory/cluster\.rs|nemesisbot/src/commands/gateway/ctx\.rs|nemesisbot/src/commands/gateway/post_agent\.rs|nemesisbot/src/security_setup\.rs|nemesisbot/src/eval_hardening\.rs|nemesisbot/src/commands/gateway/dreaming_job\.rs|nemesisbot/src/commands/run\.rs|nemesisbot/src/commands/model\.rs|nemesisbot/src/commands/session\.rs|nemesisbot/src/projects/manager\.rs|crates/nemesis-web/src/handlers/models\.rs|crates/nemesis-web/src/handlers/forge\.rs|nemesisbot/src/board_plan_effect\.rs|nemesisbot/src/security_calibrate\.rs|nemesisbot/src/recall_gate\.rs):' \
+  | grep -vE '^(crates/nemesis-providers/src/factory\.rs|crates/nemesis-providers/src/fallback_provider\.rs|nemesisbot/src/agent_factory/main\.rs|nemesisbot/src/agent_factory/spec\.rs|nemesisbot/src/agent_factory/shared\.rs|nemesisbot/src/agent_factory/cluster\.rs|nemesisbot/src/commands/gateway/ctx\.rs|nemesisbot/src/commands/gateway/post_agent\.rs|nemesisbot/src/security_setup\.rs|nemesisbot/src/eval_hardening\.rs|nemesisbot/src/commands/gateway/dreaming_job\.rs|nemesisbot/src/commands/run\.rs|nemesisbot/src/commands/model\.rs|nemesisbot/src/commands/session\.rs|nemesisbot/src/projects/manager\.rs|crates/nemesis-web/src/handlers/models\.rs|crates/nemesis-web/src/handlers/forge\.rs|nemesisbot/src/board_plan_effect\.rs|nemesisbot/src/security_calibrate\.rs|nemesisbot/src/recall_gate\.rs|nemesisbot/src/native_llm_bridge\.rs):' \
   || true)
 
 if [ -n "$hits" ]; then
