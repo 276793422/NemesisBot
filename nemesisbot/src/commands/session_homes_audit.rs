@@ -67,7 +67,17 @@ fn audit_scan(ws: &Path) -> AuditReport {
         let Ok(rid) = std::fs::read_dir(&root) else {
             continue; // 根不存在 = 该类型段无树（诚实静默）
         };
-        let mut ids: Vec<PathBuf> = rid.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        // BUG-20261212-066：根下条目按「不解引用的 dir 事实」入候选——
+        // `DirEntry::file_type()` 不跟随符号链接。旧 `is_dir()` 跟随语义把
+        // 目录 symlink 当真目录穿读目标内容做分类（外来数据当分类依据，
+        // 可判成可删除孤儿；删除面 std 不穿链接只摘链接本体——分类与被删
+        // 对象错位）。symlink 条目与平铺文件同待遇：不进射程。R6010 同族
+        // 纪律：fs 枚举做资产裁决不得跟随链接。
+        let mut ids: Vec<PathBuf> = rid
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .map(|e| e.path())
+            .collect();
         ids.sort();
         for dir in ids {
             if !dir.is_dir() {

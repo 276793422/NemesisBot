@@ -220,3 +220,62 @@ fn delete_without_yes_is_loud_refusal() {
     run_audit(tmp.path(), false, false).expect("列单模式必须成功");
     assert!(ws.join("agents").join("chat").join(hex_id('a')).is_dir());
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261212-066：目录 symlink 不进候选（跟随链接纪律，R6010 同族）
+// ---------------------------------------------------------------------------
+
+/// 双平台建目录 symlink（Windows 无特权/开发者模式时失败）；false = 调用
+/// 方诚实 SKIP。
+#[cfg(windows)]
+fn create_dir_symlink(target: &Path, link: &Path) -> bool {
+    std::os::windows::fs::symlink_dir(target, link).is_ok()
+}
+
+#[cfg(unix)]
+fn create_dir_symlink(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+/// 目录 symlink 曾被跟随语义的 `is_dir()` 放进候选：内容穿链接读到的是
+/// 目标数据（外来数据当分类依据），恰 home/ 形态的目标会被判成可删除
+/// 孤儿——删除面 std 不穿链接只摘链接本体，分类与被删对象错位。根修后
+/// `DirEntry::file_type()`（不解引用）过滤：symlink 条目与平铺文件同待遇
+/// 不进射程（clean/flagged 均不出现）。
+#[test]
+fn audit_scan_skips_dir_symlinks_under_typed_roots() {
+    let (_tmp, ws) = audit_home();
+    // 真孤儿（对照臂）：受控 id + 恰 home/ 树 + 零引用 → clean
+    put_tree(&ws, "chat", &hex_id('a'));
+    // symlink 目标：恰 home/ 形态（放八根外，不参与分类；内容只有 home/）
+    let target = ws.join("cache").join("symtarget");
+    fs::create_dir_all(target.join("home").join("llm")).expect("mkdir target");
+    fs::write(target.join("home").join("llm").join("req.md"), "x").expect("write target");
+    // 链接条目：受控 id 形态的目录链接
+    let link = ws.join("agents").join("chat").join(hex_id('c'));
+    if !create_dir_symlink(&target, &link) {
+        eprintln!("SKIP: 本机无 symlink 目录特权（Windows 需开发者模式/管理员）");
+        return;
+    }
+
+    let report = audit_scan(&ws);
+    let all_ids: Vec<&str> = report
+        .clean
+        .iter()
+        .chain(report.flagged.iter())
+        .map(|e| e.id.as_str())
+        .collect();
+    assert!(
+        !all_ids.contains(&hex_id('c').as_str()),
+        "symlink 条目必须不进候选（clean∪flagged 均不含）: {all_ids:?}"
+    );
+    assert!(
+        report.clean.iter().any(|e| e.id == hex_id('a')),
+        "真孤儿对照臂必须在 clean: {:?}",
+        report
+            .clean
+            .iter()
+            .map(|e| (&e.type_segment, &e.id))
+            .collect::<Vec<_>>()
+    );
+}
