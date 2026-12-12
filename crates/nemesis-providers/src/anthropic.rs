@@ -631,11 +631,17 @@ impl AnthropicProvider {
                     }
                 };
                 match serde_json::from_str::<serde_json::Value>(&raw) {
-                    Ok(v)
-                        if v.get("content")
-                            .and_then(|c| c.as_array())
-                            .is_some_and(|a| !a.is_empty()) =>
-                    {
+                    Ok(v) => {
+                        // 200-包装错误守卫（与非流式 chat() 同一谓词，
+                        // codex_200_guard 同族）：error 体 / 缺 content 块的
+                        // 网关包装体亮 Format——旧内联判据（content 非空）
+                        // 语义同、报错文案统一走单一真相源。
+                        if let Err(e) =
+                            anthropic_200_guard(&v, &raw.chars().take(200).collect::<String>())
+                        {
+                            let _ = tx.send(Err(e)).await;
+                            return;
+                        }
                         let parsed = parse_response(&v);
                         if !parsed.content.is_empty() {
                             let _ = tx
@@ -663,18 +669,6 @@ impl AnthropicProvider {
                             }))
                             .await;
                     }
-                    Ok(_) => {
-                        let _ = tx
-                            .send(Err(FailoverError::Format {
-                                provider: "anthropic".to_string(),
-                                message: format!(
-                                    "expected text/event-stream for model {}, got JSON body: {}",
-                                    model,
-                                    raw.chars().take(200).collect::<String>()
-                                ),
-                            }))
-                            .await;
-                    }
                     Err(e) => {
                         let _ = tx
                             .send(Err(FailoverError::Format {
@@ -684,6 +678,24 @@ impl AnthropicProvider {
                             .await;
                     }
                 }
+                return;
+            }
+
+            // HTML 错误体守卫（BUG-20261212-070）：HTTP 200 + text/html
+            // （认证门户/代理错误页）不是 SSE 流——SSE 解析零 data: 事件 →
+            // EOF 合成终态 → 静默空成功，上游故障被吞。content-type 明确
+            // 标注 HTML/xhtml 时诚实报 Format（可重试换下一家）；未标注
+            // content-type 的端点（部分 mock）保留既有宽容走 SSE 解析。
+            if content_type.contains("text/html") || content_type.contains("application/xhtml") {
+                let _ = tx
+                    .send(Err(FailoverError::Format {
+                        provider: "anthropic".to_string(),
+                        message: format!(
+                            "expected text/event-stream for model {}, got content-type '{}'",
+                            model, content_type
+                        ),
+                    }))
+                    .await;
                 return;
             }
 
@@ -1226,6 +1238,37 @@ fn anthropic_content_value(content: &crate::types::MessageContent) -> serde_json
     }
 }
 
+/// 200-包装错误诚实化（对齐 http lane 2026-09-17 CC Switch 根修与
+/// codex lane `codex_200_guard` 同族）：部分网关对未知路径/上游故障回
+/// HTTP 200 + 合法 JSON——anthropic 错误体形态 `{"type":"error",
+/// "error":{...}}` 或任意缺 content 块的包装体（`{"code":500,...}`）。
+/// 旧非流式出口 `parse_response` 对 content 缺失落空串、stop_reason
+/// 缺失落 "stop"，上游真相被吞成静默空成功（content=""/finish=stop，
+/// 不触发重试与 fallback 轮转）。现要求 error 字段缺席且 content 块
+/// 数组非空（合法 message 响应至少一个 content 块；流式 JSON 臂既有
+/// 同判据，此处统一为单一谓词）。消费点：非流式 `chat()` 与流式
+/// JSON 臂——同一谓词两处共用。
+fn anthropic_200_guard(data: &serde_json::Value, raw_excerpt: &str) -> Result<(), FailoverError> {
+    if data.get("error").is_some_and(|e| !e.is_null()) {
+        return Err(FailoverError::Format {
+            provider: "anthropic".to_string(),
+            message: format!("error body with HTTP 200: {raw_excerpt}"),
+        });
+    }
+    let content_absent = data
+        .get("content")
+        .and_then(|c| c.as_array())
+        .map(|a| a.is_empty())
+        .unwrap_or(true);
+    if content_absent {
+        return Err(FailoverError::Format {
+            provider: "anthropic".to_string(),
+            message: format!("HTTP 200 response body missing content blocks: {raw_excerpt}"),
+        });
+    }
+    Ok(())
+}
+
 /// Translate tool definitions to Anthropic format.
 fn translate_tools(tools: &[ToolDefinition]) -> Vec<serde_json::Value> {
     tools
@@ -1535,6 +1578,11 @@ impl LLMProvider for AnthropicProvider {
                     raw.chars().take(200).collect::<String>()
                 ),
             })?;
+
+        // 200-包装错误守卫（与流式 JSON 臂同一谓词，codex_200_guard 同族）：
+        // error 体 / 缺 content 块的网关包装体在此亮 Format，不再落
+        // parse_response 的空串静默成功。
+        anthropic_200_guard(&data, &raw.chars().take(200).collect::<String>())?;
 
         // 文本形态工具调用修复（与 http lane 同一出口语义）：wire 未带
         // tool_use 块时从 content 恢复（DSML/JSON/XML 文本发射，白名单过滤

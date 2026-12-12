@@ -1888,6 +1888,131 @@ async fn test_b_stream_json_200_no_content_maps_format() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// BUG-20261212-069：anthropic 非流式出口 200-包装错误守卫
+// （anthropic_200_guard 与流式 JSON 臂同一谓词）。此前 error 体 /
+// 缺 content 包装体落 parse_response 的 content=""/finish="stop"
+// 静默空成功，上游故障不触发重试与 fallback 轮转。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_b_nonstream_200_anthropic_error_body_maps_format() {
+    // anthropic 错误体形态 {"type":"error","error":{...}} 于 HTTP 200 之下。
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "error",
+            "error": {"type": "overloaded_error", "message": "Overloaded gateway"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = AnthropicProvider::new(anth_config(&server.uri()));
+    let err = provider
+        .chat(&anth_messages(), &[], "m", &ChatOptions::default())
+        .await
+        .unwrap_err();
+    match err {
+        FailoverError::Format { message, .. } => {
+            assert!(message.contains("error body with HTTP 200"), "{}", message);
+            assert!(message.contains("Overloaded gateway"), "{}", message);
+        }
+        other => panic!("expected Format, got {:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn test_b_nonstream_200_gateway_wrapper_maps_format() {
+    // 网关自包装错误形态（http lane CC Switch 同款）：无 content 块数组。
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 500, "msg": "404 NOT_FOUND", "success": false
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = AnthropicProvider::new(anth_config(&server.uri()));
+    let err = provider
+        .chat(&anth_messages(), &[], "m", &ChatOptions::default())
+        .await
+        .unwrap_err();
+    match err {
+        FailoverError::Format { message, .. } => {
+            assert!(message.contains("missing content blocks"), "{}", message);
+            assert!(message.contains("404 NOT_FOUND"), "{}", message);
+        }
+        other => panic!("expected Format, got {:?}", other),
+    }
+}
+
+#[test]
+fn test_anthropic_200_guard_predicates() {
+    // 合法 message 形态放行。
+    let legit = json!({
+        "id": "msg_1", "type": "message", "role": "assistant",
+        "content": [{"type": "text", "text": "hi"}],
+        "stop_reason": "end_turn"
+    });
+    assert!(anthropic_200_guard(&legit, "excerpt").is_ok());
+    // anthropic 错误体 → error 臂。
+    let err_body = json!({"type": "error", "error": {"type": "api_error"}});
+    match anthropic_200_guard(&err_body, "excerpt").unwrap_err() {
+        FailoverError::Format { message, .. } => {
+            assert!(message.contains("error body with HTTP 200"), "{}", message);
+        }
+        other => panic!("expected Format, got {:?}", other),
+    }
+    // 空 content 数组 → 缺块臂。
+    let empty = json!({"content": []});
+    match anthropic_200_guard(&empty, "excerpt").unwrap_err() {
+        FailoverError::Format { message, .. } => {
+            assert!(message.contains("missing content blocks"), "{}", message);
+        }
+        other => panic!("expected Format, got {:?}", other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261212-070：流式 200 + HTML 错误体守卫——content-type 明确标注
+// text/html（认证门户/代理错误页）时诚实报 Format，不再落 SSE 零事件
+// → EOF 合成 stop 的静默空成功。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_b_stream_html_body_maps_format() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            // set_body_raw 而非 insert_header+set_body_string：后者 wiremock
+            // 侧 mime=text/plain 并存，content-type 首值非 html。
+            ResponseTemplate::new(200).set_body_raw(
+                "<html><body>please login</body></html>".as_bytes().to_vec(),
+                "text/html; charset=utf-8",
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = AnthropicProvider::new(anth_config(&server.uri()));
+    let rx = provider.chat_stream(&anth_messages(), &[], "m", &ChatOptions::default());
+    let chunks = collect_stream(rx).await;
+
+    assert_eq!(chunks.len(), 1);
+    match chunks[0].as_ref().unwrap_err() {
+        FailoverError::Format { message, .. } => {
+            assert!(message.contains("text/html"), "{}", message);
+        }
+        other => panic!("expected Format, got {:?}", other),
+    }
+}
+
 #[tokio::test]
 async fn test_b_stream_error_event_overloaded_maps_overloaded() {
     let server = MockServer::start().await;

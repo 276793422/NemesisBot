@@ -2839,3 +2839,38 @@ async fn test_b51_stream_400_not_naming_stream_options_no_retry() {
     }
     server.verify().await;
 }
+
+// BUG-20261212-070 回归锁：流式 200 + text/html（认证门户/代理错误页）
+// 诚实报 Format——旧路径 SSE 解析零事件 → EOF 合成 stop 静默空成功。
+#[tokio::test]
+async fn test_b_stream_html_body_maps_format() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            // set_body_raw 而非 insert_header+set_body_string：后者 wiremock
+            // 侧 mime=text/plain 并存，content-type 首值非 html。
+            ResponseTemplate::new(200).set_body_raw(
+                "<html><body>proxy auth required</body></html>"
+                    .as_bytes()
+                    .to_vec(),
+                "text/html",
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = b_wire_provider(server.uri());
+    let rx = provider.chat_stream(&b_one_message(), &[], "gpt-4", &ChatOptions::default());
+    let chunks = b_collect_stream(rx).await;
+
+    assert_eq!(chunks.len(), 1);
+    match chunks[0].as_ref().unwrap_err() {
+        FailoverError::Format { message, .. } => {
+            assert!(message.contains("text/html"), "{}", message);
+        }
+        other => panic!("expected Format, got {:?}", other),
+    }
+    server.verify().await;
+}
