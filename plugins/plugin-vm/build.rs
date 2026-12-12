@@ -23,19 +23,22 @@ fn main() {
         .join("..")
         .join("..");
 
+    // BUG-20261213-024：必须声明 env 监视，否则 dev 构建后设 NMB_VM_REQUIRE_RESOURCES=1
+    // 会沿用旧指纹跳过 build.rs，fail-closed 出包闸静默失效。
+    println!("cargo:rerun-if-env-changed=NMB_VM_REQUIRE_RESOURCES");
+
     // ---- guest 双架构探测 ----
     let require = env::var("NMB_VM_REQUIRE_RESOURCES").as_deref() == Ok("1");
+    let guest_root = repo_root.join("bin").join("bin_guest");
+    let mut watched_dirs: Vec<PathBuf> = Vec::new();
     for (arch, cfg_name) in [
         ("x86_64", "embed_guest_x86_64"),
         ("aarch64", "embed_guest_aarch64"),
     ] {
         // 先声明 cfg（unstable 语法闸必须每次无条件发，cfg 未用不告警）。
         println!("cargo:rustc-check-cfg=cfg({cfg_name})");
-        let elf = repo_root
-            .join("bin")
-            .join("bin_guest")
-            .join(arch)
-            .join("nemesis-guest");
+        let arch_dir = guest_root.join(arch);
+        let elf = arch_dir.join("nemesis-guest");
         if elf.is_file() {
             println!("cargo:rustc-cfg={cfg_name}");
             println!("cargo:rerun-if-changed={}", elf.display());
@@ -46,6 +49,20 @@ fn main() {
                 elf.display()
             );
         } else {
+            // 仅对在场的最近 guest 祖先目录挂 rerun（遵循 BUG-20261126-105 零缺席路径纪律）。
+            let watch = if arch_dir.is_dir() {
+                Some(arch_dir)
+            } else if guest_root.is_dir() {
+                Some(guest_root.clone())
+            } else {
+                None
+            };
+            if let Some(dir) = watch {
+                if !watched_dirs.contains(&dir) {
+                    println!("cargo:rerun-if-changed={}", dir.display());
+                    watched_dirs.push(dir);
+                }
+            }
             println!(
                 "cargo:warning=plugin-vm: guest ELF 缺席（{}）——该架构资源不内嵌，运行期诚实报「资源未内嵌」（release 打包请设 NMB_VM_REQUIRE_RESOURCES=1）",
                 elf.display()
