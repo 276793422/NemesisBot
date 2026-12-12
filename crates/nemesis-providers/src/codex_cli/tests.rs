@@ -450,3 +450,20 @@ fn test_parse_jsonl_hostile_usage_saturates_no_panic() {
     assert_eq!(u.total_tokens, i64::MAX, "饱和加钳在 i64::MAX");
     assert!(u.prompt_tokens > 0);
 }
+
+// BUG-20261212-072 回归锁：CLI stdout JSONL 外部可控，usage 分量负值钳 0
+// （HTTP lane extract_usage 同款敌意防御横扫补齐）——此前只 total 有饱和加，
+// prompt/completion/cached 分量负值直落账本。
+#[test]
+fn test_parse_jsonl_negative_usage_clamped() {
+    let provider = CodexCliProvider::new(CodexCliConfig::default());
+    let output = r#"{"type":"turn.completed","usage":{"input_tokens":-3,"cached_input_tokens":-9,"output_tokens":-5}}"#;
+    let resp = provider.parse_jsonl_events(output, "", &[]).unwrap();
+    let usage = resp.usage.expect("usage 段在场应进 usage");
+    assert_eq!(usage.prompt_tokens, 0);
+    assert_eq!(usage.completion_tokens, 0);
+    assert_eq!(usage.cached_tokens, Some(0));
+    assert_eq!(usage.cache_creation_tokens, None);
+    assert_eq!(usage.cache_read_tokens, Some(0));
+    assert_eq!(usage.total_tokens, 0);
+}
