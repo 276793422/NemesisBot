@@ -994,3 +994,26 @@ async fn test_download_same_host_redirect_still_follows() {
     let content = std::fs::read_to_string(&path).expect("落盘文件可读");
     assert_eq!(content, "final");
 }
+
+/// BUG-20261212-068：文件名 Windows 落盘口径对齐——尾随空格/点被 Win32
+/// 落盘静默剥除（返回路径带幻影尾字符 → 消费方 ENOENT）；`:` 中和（NTFS
+/// 写成 ADS 主流不可见 / FAT 与网络共享直接拒绝）。正常名逐字节不变。
+#[test]
+fn sanitize_filename_windows_disk_alignment() {
+    // 尾随空格/点修剪
+    assert_eq!(sanitize_filename("report.pdf "), "report.pdf");
+    assert_eq!(sanitize_filename("report.pdf.."), "report.pdf");
+    // 冒号中和（ADS 面）
+    assert_eq!(sanitize_filename("x.txt:stream"), "x.txt_stream");
+    // 路径穿越与斜杠既有语义不回退
+    assert_eq!(sanitize_filename("a/b.txt"), "b.txt"); // file_name 末段提取
+    assert_eq!(sanitize_filename("../../evil.txt"), "evil.txt");
+    // 正常名逐字节不变
+    assert_eq!(
+        sanitize_filename("voice-sample-01.mp3"),
+        "voice-sample-01.mp3"
+    );
+    // 冒号+点混合形态修剪后非空（下游可安全落盘；纯破坏字符退化形态
+    // 如 ".." / "" 维持既有空串契约，见 test_sanitize_filename_*）
+    assert!(!sanitize_filename("..:..").is_empty());
+}
