@@ -911,8 +911,9 @@ fn test_message_validation() -> Result<String, String> {
     let addr = format!("127.0.0.1:{}", port);
 
     // Sub-test 1: Message with empty "action" field
-    // (WireMessage requires all fields for deserialization, so empty action
-    // triggers "no handler" error from the server)
+    // BUG-20261212-076 接线后 dispatch 咽喉先过 validate()——空 action
+    // 属结构缺失，直接以 "missing action" 校验错误拒绝（旧形态放行进
+    // dispatch 落 "no handler" 语义错误，已随入站结构校验退役）。
     {
         let invalid = WireMessage::new_request("test-node", "node-A", "", json!({}));
         let resp = tcp_send_recv(&addr, &invalid)?;
@@ -923,7 +924,7 @@ fn test_message_validation() -> Result<String, String> {
                 resp.msg_type
             ));
         }
-        if !resp.error.contains("no handler") {
+        if !resp.error.contains("missing action") {
             return Err(format!("unexpected error: {}", resp.error));
         }
     }
