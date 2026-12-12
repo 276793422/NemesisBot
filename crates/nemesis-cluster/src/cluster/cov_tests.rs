@@ -615,6 +615,7 @@ async fn poll_stale_times_out_past_safety_net_publishes_bus() {
     > = Arc::new(Mutex::new(None));
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &None,
         None,
         chrono::Duration::hours(24),

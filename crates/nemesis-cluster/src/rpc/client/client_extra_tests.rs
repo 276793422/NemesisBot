@@ -1149,9 +1149,11 @@ fn test_wire_message_validate_missing_fields() {
     m.from = String::new();
     assert!(m.validate().is_err());
 
+    // BUG-20261212-076 同批契约修正：`to` 移出必填集（路由提示可合法
+    // 缺省——wire_from_request 对 target: None 产空 to）。
     m = WireMessage::new_request("a", "b", "ping", serde_json::Value::Null);
     m.to = String::new();
-    assert!(m.validate().is_err());
+    assert!(m.validate().is_ok());
 
     m = WireMessage::new_request("a", "b", "ping", serde_json::Value::Null);
     m.action = String::new();

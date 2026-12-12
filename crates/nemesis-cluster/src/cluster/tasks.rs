@@ -1340,6 +1340,11 @@ enum QueryOutcome {
 /// confirm 删除其本地副本；false 跳过 confirm（宁留勿丢）。
 pub(super) async fn poll_stale_pending_tasks(
     task_manager: &Arc<TaskManager>,
+    // 请求身份源（BUG-20261212-076 横扫补齐）：query/confirm 帧的
+    // RPCRequest.source 此前恒空串（R6021「source 必须显式填」横扫
+    // 漏网位点）——服务端 mandate 闸对空 source 策略跳过，_rpc.from
+    // 空段；dispatch 入站校验接线后空 source 直接被拒（查询全废）。
+    source_node_id: &str,
     call_fn: &Option<
         Arc<dyn Fn(&str, &str, serde_json::Value) -> Result<Vec<u8>, String> + Send + Sync>,
     >,
@@ -1441,6 +1446,9 @@ pub(super) async fn poll_stale_pending_tasks(
         let rpc_client = rpc_client.clone();
         let call_fn = call_fn.clone();
         let permit = query_gate.clone();
+        // 'static 闭包捕获：&str 参数在此物化 owned（E0521——
+        // spawn 的 future 要求参数活过函数体）。
+        let source_node_id = source_node_id.to_string();
         queries.spawn(async move {
             // 并发闸任务内 acquire：JoinSet 槽全量 spawn（内存占用可忽略），
             // 真正在途的查询数被闸在 QUERY_CONCURRENCY。
@@ -1452,7 +1460,7 @@ pub(super) async fn poll_stale_pending_tasks(
                     id: uuid::Uuid::new_v4().to_string(),
                     action: crate::rpc_types::ActionType::Custom("query_task_result".to_string()),
                     payload: payload.clone(),
-                    source: String::new(),
+                    source: source_node_id.clone(),
                     target: Some(task.peer_id.clone()),
                 };
                 match client
@@ -1580,8 +1588,14 @@ pub(super) async fn poll_stale_pending_tasks(
                 };
                 if delivery_ok {
                     // Best-effort delivery confirmation
-                    confirm_delivery_with(call_fn, rpc_client.as_deref(), &task.peer_id, &task.id)
-                        .await;
+                    confirm_delivery_with(
+                        source_node_id,
+                        call_fn,
+                        rpc_client.as_deref(),
+                        &task.peer_id,
+                        &task.id,
+                    )
+                    .await;
                 }
             }
             "not_found" => {
@@ -1686,6 +1700,7 @@ pub(super) async fn publish_continuation_to_bus(
 /// Notify the B-node that the task result was received.
 /// Uses the RPC client if available, otherwise the synchronous test override.
 pub(super) async fn confirm_delivery_with(
+    source_node_id: &str,
     call_fn: &Option<
         Arc<dyn Fn(&str, &str, serde_json::Value) -> Result<Vec<u8>, String> + Send + Sync>,
     >,
@@ -1700,7 +1715,7 @@ pub(super) async fn confirm_delivery_with(
             id: uuid::Uuid::new_v4().to_string(),
             action: crate::rpc_types::ActionType::Custom("confirm_task_delivery".to_string()),
             payload,
-            source: String::new(),
+            source: source_node_id.to_string(),
             target: Some(peer_id.to_string()),
         };
         let _ = client

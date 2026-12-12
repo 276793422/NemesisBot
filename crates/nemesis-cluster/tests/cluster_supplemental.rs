@@ -754,9 +754,11 @@ fn test_wire_message_validate_empty_from() {
 
 #[test]
 fn test_wire_message_validate_empty_to() {
+    // BUG-20261212-076 同批契约修正：`to` 移出必填集（路由提示可合法
+    // 缺省——wire_from_request 对 target: None 产空 to）。
     let mut msg = WireMessage::new_request("a", "b", "c", serde_json::json!({}));
     msg.to = String::new();
-    assert!(msg.validate().is_err());
+    assert!(msg.validate().is_ok());
 }
 
 #[test]

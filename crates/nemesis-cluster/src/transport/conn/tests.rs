@@ -384,7 +384,10 @@ fn test_wire_message_validate_missing_from() {
 }
 
 #[test]
-fn test_wire_message_validate_missing_to() {
+fn test_wire_message_validate_empty_to_ok() {
+    // BUG-20261212-076 同批契约修正：`to` 移出必填集——生产
+    // `wire_from_request` 对 `target: None` 合法产空 `to`（路由提示，
+    // 服务端按连接地址路由），旧钉把该形态判 Err 与生产现实相反。
     let msg = WireMessage {
         version: "1.0".into(),
         id: "id".into(),
@@ -396,7 +399,7 @@ fn test_wire_message_validate_missing_to() {
         timestamp: 0,
         error: String::new(),
     };
-    assert_eq!(msg.validate(), Err("missing to".into()));
+    assert_eq!(msg.validate(), Ok(()));
 }
 
 #[test]

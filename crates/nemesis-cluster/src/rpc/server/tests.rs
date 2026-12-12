@@ -1207,3 +1207,45 @@ async fn test_handler_panic_releases_conn_slot() {
     );
     server.stop().unwrap();
 }
+
+// -----------------------------------------------------------------------
+// BUG-20261212-076 回归：入站请求结构校验（dispatch 单收口）
+// -----------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_dispatch_rejects_empty_from() {
+    // 空 from 曾直通 dispatch：mandate 闸对空 source 策略跳过 → 真实
+    // 执行（LLM 成本）→ 回调/落盘因 source_node_id 空双跳过 → 任务执行
+    // 了、结果无人收。现 validate 在咽喉口响亮拒绝。
+    let mut msg = WireMessage::new_request(
+        "node-a",
+        "node-b",
+        "peer_chat",
+        serde_json::json!({"content": "hi"}),
+    );
+    msg.from = String::new();
+    let handlers: RwLock<HashMap<String, Arc<RpcHandlerFn>>> = RwLock::new(HashMap::new());
+    let resp = RpcServer::dispatch_wire_request(&msg, &handlers, None).await;
+    assert_eq!(resp.msg_type, "error", "空 from 必须被结构校验拒绝");
+    assert!(resp.error.contains("missing from"), "error={}", resp.error);
+}
+
+#[tokio::test]
+async fn test_dispatch_accepts_full_fields() {
+    // 字段齐全的请求放行进 dispatch（未知 action 走 handler 未注册错误，
+    // 不是结构校验拒绝）。
+    let msg = WireMessage::new_request(
+        "node-a",
+        "node-b",
+        "no_such_action_xyz",
+        serde_json::json!({}),
+    );
+    let handlers: RwLock<HashMap<String, Arc<RpcHandlerFn>>> = RwLock::new(HashMap::new());
+    let resp = RpcServer::dispatch_wire_request(&msg, &handlers, None).await;
+    assert!(
+        !resp.error.contains("missing"),
+        "字段齐全的请求不应被结构校验拦截：error={}",
+        resp.error
+    );
+    assert!(resp.msg_type == "error" || resp.msg_type == "response");
+}

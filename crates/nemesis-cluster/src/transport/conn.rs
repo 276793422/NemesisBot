@@ -256,6 +256,13 @@ impl WireMessage {
     }
 
     /// Validate required fields.
+    ///
+    /// `to` 不在必填集（BUG-20261212-076 同批契约修正）：路由提示可合法
+    /// 缺省——生产 `wire_from_request` 对 `target: None` 产空 `to`
+    /// （`unwrap_or_default`），服务端按连接地址路由，`to` 仅作
+    /// `_rpc` 元数据回显。必填 = version/id/from/action（协议身份与
+    /// 关联四要素；空 `from` 直通会走完 mandate 闸后真实执行却因
+    /// source 空双跳过回调/落盘——server dispatch 入口校验的根因）。
     pub fn validate(&self) -> Result<(), String> {
         if self.version.is_empty() {
             return Err("missing version".into());
@@ -265,9 +272,6 @@ impl WireMessage {
         }
         if self.from.is_empty() {
             return Err("missing from".into());
-        }
-        if self.to.is_empty() {
-            return Err("missing to".into());
         }
         if self.action.is_empty() {
             return Err("missing action".into());

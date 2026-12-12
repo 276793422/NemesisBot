@@ -577,6 +577,24 @@ impl RpcServer {
         handlers: &RwLock<HashMap<String, Arc<RpcHandlerFn>>>,
         node_sig: Option<&crate::roaming::node_sig::NodeSigPolicy>,
     ) -> WireMessage {
+        // 入站请求结构校验（BUG-20261212-076）：`WireMessage::validate`
+        // （version/id/from/to/action 非空）此前在 RPC 入站路径全仓零生产
+        // 调用方——空 `from` 的请求会走完 mandate 闸（空 source 策略跳过）
+        // → set_running → 真实执行（LLM 成本面）→ 回调与落盘因
+        // source_node_id 空双双跳过 → 任务执行了、结果无人收（仅一条
+        // ERROR 日志）。合法客户端全部经 `new_request` 构造（字段恒全，
+        // 含 roaming 心跳 ping 裸帧路径），校验只拦 rogue/失配形态。
+        // TCP 与桥两条入站路径同过本咽喉（单一收口）。
+        if let Err(v) = wire_msg.validate() {
+            tracing::warn!(
+                action = %wire_msg.action,
+                from = %wire_msg.from,
+                id = %wire_msg.id,
+                violation = %v,
+                "[RpcServer] 入站请求结构校验拒绝"
+            );
+            return WireMessage::new_error(wire_msg, &v);
+        }
         let action = &wire_msg.action;
         // ping 降噪（2026-11-14 审查发现 B）：健康探针（Online 节点每 tick
         // 一发）与 iroh 心跳保活（每会话每 interval 一发）都以 "ping" action
