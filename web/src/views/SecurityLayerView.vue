@@ -52,7 +52,7 @@ const LAYER_DEFS: Record<string, LayerDef> = {
   credential: {
     num: '④',
     title: '凭据扫描',
-    duty: '工具入参中的明文凭据检测（内置 32 条规则：AWS/GitHub/Slack/私钥/JWT/数据库连接串等），命中按动作脱敏或拦截。',
+    duty: '工具入参中的明文凭据检测（内置 35 条规则：AWS/GitHub/Slack/OpenAI/Anthropic/私钥/JWT/数据库连接串等），命中按动作脱敏或拦截。',
     policies: ['credential_scanner'],
     overviewKey: 'credential',
   },
@@ -288,6 +288,7 @@ function credCategory(name: string): string {
   if (/^(aws|gcp|azure|heroku|netlify)_/.test(name) || name === 'azure_connection_string') return '云厂商'
   if (/^(github|discord|npm)_/.test(name)) return '代码/平台'
   if (/^(slack|stripe|sendgrid|twilio|mailgun)_/.test(name)) return 'IM/服务'
+  if (/^(openai|anthropic)_/.test(name) || name === 'openai_key') return 'AI 服务'
   if (/_private_key$|^private_key$|^pgp_private_key$/.test(name)) return '私钥'
   if (/^(jwt_token|bearer_token|basic_auth|api_key_in_url)$/.test(name)) return '令牌'
   if (/^db_connection_/.test(name)) return '数据库'

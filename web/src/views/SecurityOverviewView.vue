@@ -68,7 +68,7 @@ const ROWS: LayerRow[] = [
     title: '凭据扫描',
     to: '/security/layer/credential',
     status: () => pick(layers.value.credential?.enabled, '已启用', '已关闭'),
-    summary: () => `内置 32 条规则 · vault 引用豁免 · 事件 ${policyCount('credential_scanner')} 条`,
+    summary: () => `内置 35 条规则 · vault 引用豁免 · 事件 ${policyCount('credential_scanner')} 条`,
   },
   {
     num: '⑤',
