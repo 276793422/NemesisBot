@@ -172,6 +172,52 @@ export const useChatStore = defineStore('chat', () => {
       setBusy(useSessionStore().currentId, v)
     },
   })
+  // （2026-12-10 会话列表实时状态显示）服务端忙/闲表——**显示层专用**，
+  // 与发送闸 `busyBySid` 语义分离：busyBySid 是本端本地知识（本窗口发出的
+  // turn 的发送闸），serverBusyBySid 是全局面（`session_busy` SSE 增量 +
+  // `sessions.status` 快照重播种），覆盖其他窗口/刷新后存续 turn/后台入口
+  // 触发的 web 会话 turn。按值合并幂等（重复 busy=false 无害——后端
+  // release_session 防御性重复释放也会发 false）。会话删除随
+  // dropSessionState 清表项。
+  const serverBusyBySid = ref<Record<string, boolean>>({})
+  // （BUG-20261211-015）事件到达序号：每次事件到达自增并按 sid 记最后
+  // 到达序号；快照重播种携带「请求发送时刻」序号，最后到达序号更大的
+  // 条目跳过覆盖——陈旧快照回包不得压过快照求值之后才到达的事件值
+  // （否则「快照求值后 turn 收尾的 busy=false 事件先到、回包后到」会让
+  // 空闲会话徽标永久卡忙，无下次翻转自愈）。残界（诚实声明）：SSE 帧
+  // 比回包晚到但事件本身更早（传输乱序）时保留事件值，下轮翻转自愈
+  // ——窗口远小于无守卫时的「整个回包 RTT」。
+  const serverBusyEventAt = ref<Record<string, number>>({})
+  const serverBusyEventSeq = ref<number>(0)
+
+  function isServerBusy(sessionId: string | null): boolean {
+    return !!sessionId && serverBusyBySid.value[sessionId] === true
+  }
+
+  function setServerBusy(sessionId: string | null, v: boolean) {
+    if (!sessionId) return
+    // 重复值也记到达（幂等事件仍是更新到达，序号只服务 seed 守卫）。
+    serverBusyEventSeq.value += 1
+    serverBusyEventAt.value = {
+      ...serverBusyEventAt.value,
+      [sessionId]: serverBusyEventSeq.value,
+    }
+    if (serverBusyBySid.value[sessionId] === v) return
+    serverBusyBySid.value = { ...serverBusyBySid.value, [sessionId]: v }
+  }
+
+  /** 批量重播种（sessions.status 快照回包）：基线覆盖（resync 后断线
+   *  窗口漏掉的翻转由快照纠正），但 `sentSeq` 之后才到达过事件的条目
+   *  跳过——陈旧回包不得压过更新的事件值（BUG-20261211-015）。known
+   *  sids 之外的陈旧表项不在此清理（会话删除走 dropSessionState）。 */
+  function seedServerBusy(statuses: Record<string, boolean>, sentSeq?: number) {
+    const next = { ...serverBusyBySid.value }
+    for (const [sid, busy] of Object.entries(statuses)) {
+      if (sentSeq !== undefined && (serverBusyEventAt.value[sid] ?? 0) > sentSeq) continue
+      next[sid] = busy
+    }
+    serverBusyBySid.value = next
+  }
   // H2：当前会话的 todo 清单（TodoPanel 渲染；会话切换时 reset 清空）。
   const todos = ref<TodoItem[]>([])
   // 2026-10-30 Work 时间线（ChatPanel 长任务时间线改造）：进行中 turn 的
@@ -332,6 +378,16 @@ export const useChatStore = defineStore('chat', () => {
       delete next[sessionId]
       busyBySid.value = next
     }
+    if (serverBusyBySid.value[sessionId] !== undefined) {
+      const next = { ...serverBusyBySid.value }
+      delete next[sessionId]
+      serverBusyBySid.value = next
+    }
+    if (serverBusyEventAt.value[sessionId] !== undefined) {
+      const next = { ...serverBusyEventAt.value }
+      delete next[sessionId]
+      serverBusyEventAt.value = next
+    }
     clearInflightTurn(sessionId)
   }
 
@@ -346,6 +402,8 @@ export const useChatStore = defineStore('chat', () => {
   /** W3：登出等「一次清掉所有会话」场景的全量版。 */
   function dropAllSessionState() {
     busyBySid.value = {}
+    serverBusyBySid.value = {}
+    serverBusyEventAt.value = {}
     inflightTurns.value = {}
     draftBySid.clear()
   }
@@ -536,8 +594,30 @@ export const useChatStore = defineStore('chat', () => {
       typeof oldestIdx === 'number' ? { ...m, rowIndex: oldestIdx + row } : m
     const sameText = (a: ChatMessage, b: ChatMessage) =>
       a.role === b.role && String(a.content ?? '') === String(b.content ?? '')
+    // BUG-20261210-037 批次后行种子：视图尾可比批次尾更新（历史拉取在飞窗
+    // 内落地的 live 帧 / 未落盘乐观行）——首对比失配且批次内无校验行（该行
+    // 不在快照里），零认领前置会把「批次=视图严格前缀」形态整批重复渲染 +
+    // 行号锚错位。先从视图尾向深处扫**批次尾行**（深度 64，跳过瞬态回执/
+    // 纯前端 error 行）：命中 = 视图尾部存在批次后行，行走改从命中点起，
+    // 命中点之后的行（批次后行）原样保留在重建结果尾部；未命中 = 不相交
+    // 形态（批次行都不在视图里），维持零认领保守前置旧行为。
+    let postBatch: ChatMessage[] = []
     let i = history.length - 1
     let j = view.length - 1
+    if (history.length > 0 && view.length > 0) {
+      const tail = history[history.length - 1]
+      const seedLimit = Math.max(-1, view.length - 1 - 64)
+      let s = view.length - 1
+      while (s > seedLimit) {
+        const v = view[s]
+        if (v.occupies !== false && v.role !== 'error' && sameText(tail, v)) break
+        s--
+      }
+      if (s > seedLimit) {
+        postBatch = view.slice(s + 1)
+        j = s
+      }
+    }
     // 认领段重建缓冲：行走时从尾向前收集（unshift 头插恢复原序）——
     // 匹配行换批次副本，批次侧跳过行照常渲染（断线窗口真行），视图侧
     // 跳过的瞬态行原样保留。
@@ -589,9 +669,10 @@ export const useChatStore = defineStore('chat', () => {
       return 0
     }
     // 批次里视图没有的更旧前缀按 prependHistory 语义插入认领段之前
-    //（即视图自身那些行的原位——视图尾与批次尾对齐后，两前缀同源）。
+    //（即视图自身那些行的原位——视图尾与批次尾对齐后，两前缀同源）；
+    // 种子锚定命中时批次后行（视图比批次多出的更新尾部）保留在最尾。
     const prefix = history.slice(0, i + 1).map((m, k) => num(m, k))
-    messages.value = [...view.slice(0, j + 1), ...prefix, ...rebuilt]
+    messages.value = [...view.slice(0, j + 1), ...prefix, ...rebuilt, ...postBatch]
     recomputeNextRowIndex()
     return claimedCount
   }
@@ -978,6 +1059,11 @@ export const useChatStore = defineStore('chat', () => {
     dropAllSessionState,
     isBusy,
     setBusy,
+    serverBusyBySid,
+    serverBusyEventSeq,
+    isServerBusy,
+    setServerBusy,
+    seedServerBusy,
     ingestWorkRoundText,
     ingestSteerNote,
     ingestSteerResponse,

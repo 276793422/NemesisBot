@@ -360,19 +360,68 @@ async fn run_phases_writes_config_and_fails_at_injection_with_fake_paths() {
 }
 
 // ---------------------------------------------------------------------------
-// monitor_dll_path — 开发形态（exe 旁无 plugins\ 且仓库路径缺 DLL）→ bail。
+// monitor_dll_path — BUG-20261212-059 密封化重写：旧测试
+// monitor_dll_path_dev_shape_missing_dll_bails 断言「仓库 DLL 未构建」前
+// 提，被本机历史构建残留（eval_monitor_dll.dll 在场）打破 = 机器态耦合
+// 假红（CI nextest 免疫）。现改为纯核 + 合成路径：部署/开发四形态全在
+// 临时目录构造，零机器态依赖。
 // ---------------------------------------------------------------------------
 
 #[test]
-fn monitor_dll_path_dev_shape_missing_dll_bails() {
-    // 测试 exe 在 target/<...>/deps/ 下，旁无 plugins\；仓库
-    // plugins/plugin-eval-monitor/target/release/eval_monitor_dll.dll 未构建
-    // （CI 外的开发机前提）。两者皆缺 → 明确报错而非静默回落。
-    let err = monitor_dll_path().expect_err("DLL 缺失必须报错");
+fn monitor_dll_path_deployed_shape_resolves_plugins_dll() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exe_dir = tmp.path().join("exe");
+    let dll = exe_dir.join("plugins").join("eval_monitor_dll.dll");
+    std::fs::create_dir_all(dll.parent().unwrap()).unwrap();
+    std::fs::write(&dll, b"MZ").unwrap();
+    let got = monitor_dll_path_in(
+        &exe_dir,
+        &tmp.path().join("dev").join("eval_monitor_dll.dll"),
+    )
+    .expect("部署形态有 DLL 必须解析成功");
+    assert_eq!(got, dll);
+}
+
+#[test]
+fn monitor_dll_path_deployed_shape_missing_dll_bails() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("exe").join("plugins")).unwrap();
+    let err = monitor_dll_path_in(
+        &tmp.path().join("exe"),
+        &tmp.path().join("dev").join("eval_monitor_dll.dll"),
+    )
+    .expect_err("部署形态缺 DLL 必须报错");
     assert!(
         err.to_string().contains("monitor DLL not found"),
         "err: {err:#}"
     );
+}
+
+#[test]
+fn monitor_dll_path_dev_shape_missing_dll_bails_hermetic() {
+    let tmp = tempfile::tempdir().unwrap();
+    // exe 旁无 plugins\（开发形态）+ 注入的仓库路径也无 DLL → 明确报错
+    // 而非静默回落。
+    let err = monitor_dll_path_in(
+        &tmp.path().join("exe"),
+        &tmp.path().join("dev").join("eval_monitor_dll.dll"),
+    )
+    .expect_err("开发形态双缺必须报错");
+    assert!(
+        err.to_string().contains("monitor DLL not found"),
+        "err: {err:#}"
+    );
+}
+
+#[test]
+fn monitor_dll_path_dev_shape_falls_back_to_repo_dll() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dev_dll = tmp.path().join("repo").join("eval_monitor_dll.dll");
+    std::fs::create_dir_all(dev_dll.parent().unwrap()).unwrap();
+    std::fs::write(&dev_dll, b"MZ").unwrap();
+    let got = monitor_dll_path_in(&tmp.path().join("exe"), &dev_dll)
+        .expect("开发形态仓库 DLL 在场必须回落成功");
+    assert_eq!(got, dev_dll);
 }
 
 // ===========================================================================

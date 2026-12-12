@@ -800,6 +800,7 @@ impl AgentLoop {
                 &policy,
                 self.config_generation().as_deref(),
                 &active_model,
+                &context.session_key,
                 user_message,
             ) {
                 return vec![AgentEvent::Done(blocked)];

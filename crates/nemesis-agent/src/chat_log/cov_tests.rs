@@ -216,25 +216,50 @@ fn truncate_chat_log_rows_keeps_subset_then_clears() {
     delete_chat_log(&key);
 }
 
-/// truncate_chat_log_rows：目标为目录 → rename 失败 → 0 且不留 tmp。
+/// truncate_chat_log_rows：前置读取 fail-closed（BUG-20261211-001）——
+/// log_path 为目录时两平台必走拒绝臂（Windows open 目录 Err；Linux open
+/// 成功但读行 EISDIR Err）→ usize::MAX 未生效哨兵（BUG-20261211-007：
+/// 0 是「写 0 行成功」合法值，哨兵才与成功不可区分）且原位不动、不留
+/// tmp。（旧注释「rename 失败臂」在 pre-read 拒绝防线后不再可达，
+/// rename 失败语义由 write_file_atomic 自身测试覆盖。）
 #[test]
-fn truncate_rename_failure_returns_zero() {
+fn truncate_pre_read_failure_rejects_rewrite() {
     let key = cov_key("trunc_dir");
     delete_chat_log(&key);
     append_chat_log(&key, "user", "keep me");
-    // 目标 log_path 是目录 → rename(tmp → path) 必败。
+    // 目标 log_path 换成目录（带守卫文件，防 Windows 偶发替换空目录）。
     let path = log_path(&key);
-    // 先拿真实文件挪走，把同一路径换成目录。
     std::fs::remove_file(&path).expect("remove log");
     std::fs::create_dir_all(&path).expect("mkdir at log path");
-    // 占位目录塞一个守卫文件：Windows MoveFileEx(REPLACE_EXISTING) 偶发
-    // 能替换**空**目录（measure 高并载下实测复现一次）——非空目录确定
-    // 性拒绝，钉死 rename 必败前提。
     std::fs::write(path.join("cov_guard"), b"x").expect("guard file");
 
     let kept = vec![serde_json::json!({"role": "user", "content": "x"})];
-    assert_eq!(truncate_chat_log_rows(&key, &kept), 0);
+    assert_eq!(truncate_chat_log_rows(&key, &kept), usize::MAX);
+    // 拒绝臂断言现场：目录原样在位（清空/重写未执行），无 tmp 残留。
+    assert!(path.join("cov_guard").exists(), "目录被破坏（重写误执行）");
+    let tmp_left = std::fs::read_dir(path.parent().expect("parent"))
+        .expect("list parent")
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().contains(".tmp"));
+    assert!(!tmp_left, "tmp 残留");
     let _ = std::fs::remove_file(path.join("cov_guard"));
+    let _ = std::fs::remove_dir(&path);
+}
+
+/// clear_chat_log：前置读取 fail-closed（BUG-20261211-001）——log_path 为
+/// 目录 → Err（内容「保留」= 目录原样在位），不静默清空成功。
+#[test]
+fn clear_pre_read_failure_rejects_clear() {
+    let key = cov_key("clear_dir");
+    delete_chat_log(&key);
+    append_chat_log(&key, "user", "must survive");
+    let path = log_path(&key);
+    std::fs::remove_file(&path).expect("remove log");
+    std::fs::create_dir_all(&path).expect("mkdir at log path");
+
+    let result = clear_chat_log(&key);
+    assert!(result.is_err(), "目录形态 clear 必须 Err 而非静默成功");
+    assert!(path.is_dir(), "目录被破坏（清空误执行）");
     let _ = std::fs::remove_dir(&path);
 }
 

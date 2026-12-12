@@ -415,12 +415,57 @@ fn continue_round_not_bumped_when_estop_engaged() {
 }
 
 /// 正向对照：estop 未触发时 Active goal 的轮数 bump 照常落地（estop
-/// 闸不误伤正常路径）。
+/// 闸不误伤正常路径）。BUG-20261212-046 后占用闸先于 bump——测试须
+/// 物化会话（append_chat_log 真落盘，测毕 delete_chat_log 清理；
+/// loop_continuation 测试同款先例）。
 #[test]
 fn continue_round_bump_applies_when_estop_released() {
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path();
-    let sk = "agent:main:session:s8";
+    let sk = "agent:main:session:goals-bump-pos";
+    nemesis_agent::chat_log::delete_chat_log(sk); // 幂等预清（防陈旧形态干扰）
+    nemesis_agent::chat_log::append_chat_log(sk, "user", "turn");
+    let entry = nemesis_goals::GoalEntry::new(
+        "G1".to_string(),
+        sk.to_string(),
+        nemesis_goals::GoalCreatedBy::Human,
+        None,
+        None,
+        now_ms(),
+    );
+    nemesis_goals::update_registry(ws, |entries| {
+        entries.push(entry.clone());
+        Ok(())
+    })
+    .unwrap();
+    let engine = test_engine(ws);
+    engine.apply_verdict(
+        &entry,
+        nemesis_goals::EvalVerdict::Continue,
+        Some("缺口".to_string()),
+        "main",
+        std::time::Instant::now(),
+        "{\"verdict\":\"CONTINUE\"}",
+    );
+    nemesis_agent::chat_log::delete_chat_log(sk);
+    let entries = nemesis_goals::load_registry(ws).unwrap();
+    assert_eq!(entries[0].status, nemesis_goals::GoalStatus::Active);
+    assert_eq!(
+        entries[0].rounds_used, 1,
+        "estop 未触发时 CONTINUE 的轮数 bump 必须照常落地"
+    );
+}
+
+/// BUG-20261212-046 回归锁：目标会话不在盘上（已删/软删恢复窗口）时
+/// CONTINUE **不得扣轮数预算**——占用闸先于预算落账。先扣后弃（bump
+/// 后注入无处可去）= estop 臂明文反对的预算虚耗同族；goal 与会话
+/// 一对一绑定，会话没了 goal 已是孤儿，烧轮数只留噪音。
+#[test]
+fn continue_no_budget_burn_when_session_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let sk = "agent:main:session:goals-missing-sess";
+    nemesis_agent::chat_log::delete_chat_log(sk); // 确保不存在
     let entry = nemesis_goals::GoalEntry::new(
         "G1".to_string(),
         sk.to_string(),
@@ -444,11 +489,11 @@ fn continue_round_bump_applies_when_estop_released() {
         "{\"verdict\":\"CONTINUE\"}",
     );
     let entries = nemesis_goals::load_registry(ws).unwrap();
-    assert_eq!(entries[0].status, nemesis_goals::GoalStatus::Active);
     assert_eq!(
-        entries[0].rounds_used, 1,
-        "estop 未触发时 CONTINUE 的轮数 bump 必须照常落地"
+        entries[0].rounds_used, 0,
+        "会话缺失的 CONTINUE 不得扣轮数预算（占用闸先于落账）"
     );
+    assert_eq!(entries[0].status, nemesis_goals::GoalStatus::Active);
 }
 
 // ============================================================

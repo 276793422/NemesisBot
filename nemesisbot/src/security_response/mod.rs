@@ -1,5 +1,5 @@
 //! #56 处置联动执行器（W3 批一；计划真相源
-//! `docs/PLAN/2026-11-20_安全图谱W3运行时运营批计划.md` §三）。
+//! `docs/REPORT/2026-11-20_安全图谱W3运行时运营批计划.md` §三）。
 //!
 //! 消费 #53 安全事件流：以 [`nemesis_security::alert::register_response_tap`]
 //! pre-rule tap 形态挂在 emit 漏斗上（内置规则只放 critical 全量，HIGH 级
@@ -635,7 +635,12 @@ pub(crate) fn persist_skill_disabled(config_path: &Path, name: &str) -> Result<(
     }
     arr.push(serde_json::json!(name));
     let body = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
-    std::fs::write(config_path, body).map_err(|e| format!("config.json 写入失败: {e}"))?;
+    // BUG-20261211-002：主配置覆写统一原子写家族（BUG-20261210-043
+    // 横向同族，nemesis-web 射程外漏网）——裸 std::fs::write 截断窗口
+    // × load 三级回落 default = 用户配置全量丢失链。0600 对齐
+    // nemesis-config::save_config（config.json 含 token/api key）。
+    nemesis_utils::write_file_atomic(&config_path.to_string_lossy(), body.as_bytes(), 0o600)
+        .map_err(|e| format!("config.json 写入失败: {e}"))?;
     Ok(())
 }
 

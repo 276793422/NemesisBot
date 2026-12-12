@@ -119,13 +119,13 @@ fn load_ledger(path: &std::path::Path) -> Ledger {
 }
 
 fn save_ledger(path: &std::path::Path, ledger: &Ledger) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        return Err(format!("创建 feedback 目录失败: {e}"));
-    }
     let bytes = serde_json::to_vec_pretty(ledger).map_err(|e| format!("台账序列化失败: {e}"))?;
-    std::fs::write(path, &bytes).map_err(|e| format!("写台账失败: {e}"))
+    // BUG-20261210-043：原子写家族（BUG-20261115-037 同款失败链）——旧形态
+    // 裸 std::fs::write 截断覆写，写一半（进程被杀/磁盘满）残留半截 JSON →
+    // load fail-open 空台账 → 下一次写把空台账固化 = 历史全丢。统一走
+    // write_file_atomic 单一真相源（内建 create_dir_all + 同目录原子 rename）。
+    nemesis_utils::write_file_atomic(&path.to_string_lossy(), &bytes, 0o644)
+        .map_err(|e| format!("写台账失败: {e}"))
 }
 
 fn now_ms() -> i64 {

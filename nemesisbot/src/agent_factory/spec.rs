@@ -260,7 +260,24 @@ pub fn build_agent_loop_from_spec(
             w
         );
     }
-    let provider_arc: Arc<dyn nemesis_providers::router::LLMProvider> = provider;
+    let provider_arc: Arc<dyn nemesis_providers::router::LLMProvider> =
+        if spec.loop_origin.starts_with("project:") {
+            // 项目 loop：models.set_default 经 ProjectsBridge::reload_provider_all
+            // 热换（重建保项目语境）——钉扎具体 provider。（判别式用
+            // loop_origin 宿主形态标识，不用 agent_home——项目镜像记录
+            // 缺位时 agent_home 也是 None，歧义。）
+            provider
+        } else {
+            // BUG-20261212-105：记录 loop（selfbuilt）模型热切漏臂——provider
+            // 装配期钉死，统一默认槽跟随不到（AGENTS bridge 无 reload 通路）。
+            // 同 cluster.rs 方案A 用 default_following 包装，set_default 的
+            // default_slot::swap 自动到达（09-22 集群事故同根修形）。
+            nemesis_providers::default_slot::default_following(
+                provider,
+                &model_name,
+                &factory_cfg.llm_ref,
+            )
+        };
 
     // 2. 轻量基线 system prompt：项目目录自身的 IDENTITY/SOUL（若用户放置），
     //    不 load_skills（skills 是主 workspace 资产，边界不进项目 loop）。
@@ -700,20 +717,21 @@ pub fn build_agent_loop_from_spec(
     // bot 域产物根（截图 temp / web_fetch spill）：同上数据归属视角——
     // None = 回落 workspace（主 loop 零变化），项目臂显式主 workspace。
     tool_config.bot_artifacts_root = Some(shared.workspace_dir());
-    // F2 睡眠累计预算（等待事件化计划 2026-12-02）：项目 loop 是本地派发
-    // worker 形态（评审等待的正路 = board_wait action=wait 事件化阻塞；
-    // 预算只兜模型绕开正路硬睡的情形）——装配 sleep 累计预算闸。三态
-    // 解析单点 = BoardWorkerConfig::resolved_sleep_budget_secs（显式 0=
-    // 关 / 显式 n=钉死 / 缺省 = review_wait_secs×2 派生）。与集群 worker
-    // 臂（cluster.rs）同一 config 键同一解析——严禁两套。
-    if let Some(total) = cfg.board.as_ref().and_then(|b| {
-        b.worker
-            .resolved_sleep_budget_secs(b.discussion.review_wait_secs)
-    }) {
+    // F2 睡眠累计预算（等待事件化计划 2026-12-02；BUG-20261212-107 改
+    // 显式档）：项目 loop 混载交互会话（L6++），config 契约「闸只进纯
+    // worker 形态」——缺省派生不再武装（此前派生 3600s loop 终身累计把
+    // 交互 sleep 截断），显式 n 才武装、显式 0 = 关。评审等待正路 =
+    // board_wait 事件化阻塞；纯 worker 形态（集群 worker 臂）保持三态
+    // 全量解析不变。
+    if let Some(total) = cfg
+        .board
+        .as_ref()
+        .and_then(|b| b.worker.resolved_sleep_budget_secs_explicit())
+    {
         tool_config.sleep_budget = Some(nemesis_agent::loop_tools::SleepBudget::new(total));
         info!(
             project = %spec.display_name,
-            "[AgentFactory] project loop sleep budget armed: {total}s total (board.worker.max_sleep_total_secs)"
+            "[AgentFactory] project loop sleep budget armed: {total}s total (board.worker.max_sleep_total_secs, explicit)"
         );
     }
     // 剥离：skills/forge 不挂项目 loop（None 覆盖对 cfg 双臂类型
@@ -1033,6 +1051,23 @@ pub fn build_agent_loop_from_spec(
     // scope 圈定组；项目会话同样只能给自己设）。落盘即热更（桥恒在，
     // 即刻生效语义）。
     register_hooks_tool(&agent_loop, shared);
+    // 目标系统 agent 工具（2026-12-10 放开项目会话）：goal 单工具三
+    // action 与主 loop 同源。治理资产恒锚主 workspace（goals/{id}.goal.md
+    // + config/goals.json + evals 单一真相源，与 connector 治理面同款锚定
+    // ——项目会话的 goal 绑定走自己的 session_key，评估闸引擎全局订阅
+    // bus outbound + AgentEvent 广播按 session_key 匹配，天然覆盖项目
+    // 会话，无 per-loop 装配）。文件守卫不设防：主 ws goals/ 对项目
+    // loop 文件工具本就界外（restrict 拒绝，见上方 goals_guard=None）。
+    // tier 策略与主 loop 一致：不进 tier_allowed_tools（仅 big 全量档可见）。
+    // cluster worker loop 仍不装（远端任务会话无 goals 语义）。
+    #[cfg(feature = "goals")]
+    agent_loop.register_plugin_tool(
+        crate::goal_tool::GOAL_TOOL_NAME.to_string(),
+        std::sync::Arc::new(crate::goal_tool::GoalTool::new(
+            shared.workspace_dir(),
+            Some(shared.home.join("config.json")),
+        )),
+    );
     // fs watcher 锚项目目录（外部编辑注记只看项目内变更）。
     let _ = AgentLoop::start_fs_watcher(&agent_loop, &cfg.agents.fs_watcher);
     // ASM-08：装配自检（与主/集群 loop 同一闸，=甲）。

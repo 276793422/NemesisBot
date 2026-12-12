@@ -110,9 +110,11 @@ impl ModuleHandler for ApprovalHandler {
                     .unwrap_or(false);
                 // 拒绝备注——缺键/非串按 None（approved=true 时被 manager 忽略）。
                 let note = data.get("note").and_then(|v| v.as_str()).map(String::from);
+                // 返回值是 approved 裁决回执非投递态——旧标签 delivered={} 在
+                // deny 成功时打 delivered=false 误导排障（BUG-20261201-159 nit，R4410 收口）。
                 let result = responder.respond(request_id, approved, always, task_scope, note)?;
                 tracing::info!(
-                    "[Web/WSAPI] approval.respond id={} approved={} always={} task_scope={} -> delivered={}",
+                    "[Web/WSAPI] approval.respond id={} approved={} always={} task_scope={} -> approved={}",
                     request_id,
                     approved,
                     always,

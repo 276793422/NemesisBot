@@ -27,13 +27,19 @@ import { useToast } from './useToast'
 export const QUESTION_DROPDOWN_THRESHOLD = 6
 
 /**
- * 终级卡判定（2026-10-24 循环干预阶梯）：`timeout_secs === 0` = 永不
- * 超时（doom-loop 终极停车卡——烟雾报警器必须响）。前端语义：不倒计时、
- * 不本地摘卡（expiresAt=∞，pruneExpired 永不到期）、pending 列表置顶、
- * 红色高危渲染。任何自动化开关（免打扰直批等）在服务端已 bypass。
+ * 终级卡判定（2026-10-24 循环干预阶梯）：doom-loop 终极停车卡——烟雾报警器
+ * 必须响。判定双闸：`timeout_secs === 0`（永不超时）**且**问题文本以
+ * 「循环无法打破」开头（后端 tool_dispatch.rs 终极停车卡的固定前缀）。
+ * 单看 timeout_secs=0 不构成判定：启动缺 key 主动提问卡同样永不超时，
+ * 属良性表单卡——曾被误挂 doom-loop 红色头部（2026-12-11 实测）。
+ * 前端语义：不倒计时、不本地摘卡（expiresAt=∞，pruneExpired 永不到期）、
+ * pending 列表置顶、红色高危渲染。任何自动化开关（免打扰直批等）在服务端
+ * 已 bypass。
  */
-export function isTerminalQuestion(q: Pick<PendingQuestion, 'timeout_secs'>): boolean {
-  return q.timeout_secs === 0
+export function isTerminalQuestion(
+  q: Pick<PendingQuestion, 'timeout_secs' | 'question'>,
+): boolean {
+  return q.timeout_secs === 0 && q.question.startsWith('循环无法打破')
 }
 
 export interface QuestionField {

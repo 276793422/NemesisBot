@@ -278,3 +278,23 @@ fn register_uses_routing_normalize_for_id_keys() {
     // 同 id 两种写法命中同一键（两侧同走 normalize，幂等）
     assert!(registry.contains_agent("My Agent"));
 }
+
+/// BUG-20261212-041：remove 必须同摘 subagent_allow 授权——只摘 agents
+/// 时同 id 重注册的新实例静默继承旧实例白名单（跨实例授权残留）。
+#[test]
+fn remove_clears_subagent_allow_grant() {
+    let registry = AgentRegistry::new();
+    registry.register("parent".to_string(), AgentInstance::new(test_config("p")));
+    registry.set_subagent_allow("parent", vec!["*".to_string()]);
+    assert!(registry.can_spawn_subagent("parent", "child"));
+    assert!(registry.remove("parent"));
+    // 新实例同 id 重注册——旧授权不得复活。
+    registry.register("parent".to_string(), AgentInstance::new(test_config("p2")));
+    assert!(
+        !registry.can_spawn_subagent("parent", "child"),
+        "重注册实例不得继承旧白名单"
+    );
+    // 显式重设后恢复（最小权限默认，需要者重设）。
+    registry.set_subagent_allow("parent", vec!["child".to_string()]);
+    assert!(registry.can_spawn_subagent("parent", "child"));
+}

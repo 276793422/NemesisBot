@@ -1,5 +1,5 @@
 //! Work 时间线（ChatPanel 长任务时间线改造，2026-10-30，PLAN：
-//! docs/PLAN/2026-10-30_ChatPanel长任务时间线改造.md）。
+//! docs/REPORT/2026-10-30_ChatPanel长任务时间线改造.md）。
 //!
 //! turn 级累加器：按真实时序收拢一个 turn 的「中间轮叙述 + 工具调用」，
 //! 最终回复落盘时随行写进 chat_log assistant 行（`"work"` 键）；执行中

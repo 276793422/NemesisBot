@@ -712,6 +712,25 @@ impl HttpProvider {
                 return;
             }
 
+            // HTML 错误体守卫（BUG-20261212-070）：HTTP 200 + text/html
+            // （认证门户/代理错误页）不是 SSE 流——SSE 解析零 data: 事件 →
+            // EOF 合成终态 → 静默空成功，上游故障被吞（与 anthropic lane
+            // 同批同修复）。content-type 明确标注 HTML/xhtml 时诚实报
+            // Format（可重试换下一家）；未标注 content-type 的端点（部分
+            // mock）保留既有宽容走 SSE 解析。
+            if content_type.contains("text/html") || content_type.contains("application/xhtml") {
+                let _ = tx
+                    .send(Err(FailoverError::Format {
+                        provider: provider_name.clone(),
+                        message: format!(
+                            "expected text/event-stream for model {}, got content-type '{}'",
+                            model, content_type
+                        ),
+                    }))
+                    .await;
+                return;
+            }
+
             // Parse the SSE stream from the response body.
             let mut stream = resp.bytes_stream();
             // 墙钟约束（2026-10-16 NB-123 实证根修）：reqwest client 级

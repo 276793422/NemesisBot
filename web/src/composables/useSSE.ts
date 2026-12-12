@@ -72,9 +72,13 @@ const eventHandlers: Record<string, EventHandler[]> = {}
 // tiangong_gateway 泵 → EventHub），TiangongView【生成任务】TAB 实时刷新
 //（四度同款白名单坑：后端 publish + 前端订阅都在，白名单缺席 = 任务页
 // 永不更新且无任何报错）。
+// 2026-12-10：'session_busy' = 会话忙/闲翻转（会话列表实时状态显示，
+// admission 转移函数发布 → web pump EventHub），SessionSidebar 🟢 徽标
+// 消费（五度同款白名单坑；SSE 是该事件唯一传输——chat_id 恒空串无定向
+// 房间，无 WS push 兜底）。
 // S26 注：白名单语义不变——不在名单的 type 不分发（旧 EventSource 只为
 // 名单内 type 挂 listener，等价面）。
-const EVENT_TYPES = ['log', 'status', 'security-alert', 'scanner-progress', 'cluster-event', 'heartbeat', 'memory-setup', 'board-changed', 'usage-changed', 'approval-requested', 'approval-resolved', 'approval-remote-requested', 'approval-remote-resolved', 'question-asked', 'question-resolved', 'credential-requested', 'credential-resolved', 'board.plan_started', 'board.plan_ready', 'board.plan_failed', 'resync', 'session.created', 'session.updated', 'editor-mode', 'chat.activity', 'canvas.open', 'provider_stream_event', 'selfupdate-progress', 'voice-setup', 'system-alert', 'expert-degraded', 'browser_event', 'security_alert', 'security_alert_digest', 'mailbox.updated', 'mail.sent', 'tiangong_event']
+const EVENT_TYPES = ['log', 'status', 'security-alert', 'scanner-progress', 'cluster-event', 'heartbeat', 'memory-setup', 'board-changed', 'usage-changed', 'approval-requested', 'approval-resolved', 'approval-remote-requested', 'approval-remote-resolved', 'question-asked', 'question-resolved', 'credential-requested', 'credential-resolved', 'board.plan_started', 'board.plan_ready', 'board.plan_failed', 'resync', 'session.created', 'session.updated', 'editor-mode', 'chat.activity', 'canvas.open', 'provider_stream_event', 'selfupdate-progress', 'voice-setup', 'system-alert', 'expert-degraded', 'browser_event', 'security_alert', 'security_alert_digest', 'mailbox.updated', 'mail.sent', 'tiangong_event', 'session_busy']
 
 function dispatch(eventType: string, data: any) {
   const handlers = eventHandlers[eventType] || []

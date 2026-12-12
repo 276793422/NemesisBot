@@ -76,8 +76,14 @@ impl Dispatcher {
             {
                 let handlers = self.handlers.read().unwrap();
                 if let Some(handler) = handlers.get(method) {
-                    let resp = handler(msg)?;
-                    return Ok(Some(resp));
+                    // BUG-20261210-039：handler Err 转 JSON-RPC error
+                    // response，不再向调用方传播——旧形态 server.rs 读循环
+                    // 丢弃 Err（`Ok(Some)` 才回发）→ 子端 call() 零响应
+                    // 烧满 30s 超时。
+                    return Ok(Some(match handler(msg) {
+                        Ok(resp) => resp,
+                        Err(e) => handler_error_response(msg, &e),
+                    }));
                 }
             }
 
@@ -85,8 +91,10 @@ impl Dispatcher {
             {
                 let fallback = self.fallback.read().unwrap();
                 if let Some(ref handler) = *fallback {
-                    let resp = handler(msg)?;
-                    return Ok(Some(resp));
+                    return Ok(Some(match handler(msg) {
+                        Ok(resp) => resp,
+                        Err(e) => handler_error_response(msg, &e),
+                    }));
                 }
             }
 
@@ -116,6 +124,13 @@ impl Default for Dispatcher {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// handler 执行失败的统一回执：JSON-RPC error response（ERR_INTERNAL），
+/// 错误文本原样透传（本协议只跑本机父子进程，无越界泄露面）。
+fn handler_error_response(msg: &Message, err: &str) -> Message {
+    let id = msg.id.as_deref().unwrap_or("");
+    Message::new_error_response(id, crate::websocket::protocol::ERR_INTERNAL, err, None)
 }
 
 // ---------------------------------------------------------------------------

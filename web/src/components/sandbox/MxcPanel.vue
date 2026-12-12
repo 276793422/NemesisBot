@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * MxcPanel — MXC 护栏后端面板（2026-11-14，docs/PLAN/2026-11-14_mxc-sandbox-integration.md
+ * MxcPanel — MXC 护栏后端面板（2026-11-14，docs/REPORT/2026-11-14_mxc-sandbox-integration.md
  * D11-D13）。Windows 在 MXC 顶层 TAB 内、Linux/macOS 平铺复用同一组件。
  *
  * - 状态卡：默认极简（✓/✗ + 一句话原因），「详情」展开能力面（D11）

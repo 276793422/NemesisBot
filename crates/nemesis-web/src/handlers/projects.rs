@@ -43,8 +43,9 @@ pub struct ProjectInfo {
 pub trait ProjectsBridge: Send + Sync {
     /// 列出全部项目（lenient：注册表损坏给空 + warn）。
     fn list(&self) -> Vec<ProjectInfo>;
-    /// 创建项目（校验链：路径存在→canonicalize→重叠→上限→写 registry→
-    /// spawn loop；错误为诚实中文文案，直接回显前端）。
+    /// 创建项目（校验链：路径存在→canonicalize→主 workspace 重叠拒绝→
+    /// 上限→写 registry→spawn loop；项目与项目之间目录交叉放行（2026-12-10
+    /// 用户裁决，唯一禁令=主工作区）；错误为诚实中文文案，直接回显前端）。
     fn create(&self, name: &str, path: &str) -> Result<ProjectInfo, String>;
     /// 移除项目（只解除分组——不删会话与项目目录内的任何文件）。
     /// 内部：写 registry + stop loop。返回被移除条目（前端提示用）。
@@ -57,8 +58,9 @@ pub trait ProjectsBridge: Send + Sync {
     /// 解析起点。
     fn set_trust(&self, project_id: &str, trusted: bool) -> Result<ProjectInfo, String>;
     /// 添加附加放行目录（围栏多根，2026-11-19 D 批；`projects.add_dir`）。
-    /// 校验链：绝对路径→存在且为目录→canonical→对主 workspace/任何项目
-    /// 主根/任何已有 extra_dir 双向不重叠→去重→上限→写 registry。
+    /// 校验链：绝对路径→存在且为目录→canonical→对主 workspace 任何重叠
+    /// 拒绝→与自己已有 extra_dir 去重→上限→写 registry（与任何项目主根/
+    /// 附加目录交叉放行，2026-12-10 用户裁决）。
     /// **不热更在跑 loop**（围栏 Arc 注册期烧入——重启网关或重建项目后
     /// 生效，未在跑 loop spawn 时自然读新注册表）。
     fn add_dir(&self, project_id: &str, dir: &str) -> Result<ProjectInfo, String>;
@@ -203,6 +205,43 @@ pub fn project_root_for_session(session_key: &str) -> Option<String> {
     bridge
         .project_path(&pid)
         .map(|p| p.to_string_lossy().to_string())
+}
+
+/// SessionEnd 桥归属解析（BUG-20261212-042）：项目/agents 会话的
+/// SessionEnd 钩子必须由归属 loop 自己的 CcHookBridge 触发——每个 loop
+/// 的桥带各自的 project_dir（hook 脚本 cwd + CLAUDE_PROJECT_DIR env 契约，
+/// `cc_hooks.rs` spawn 点 `current_dir(project_dir)`），统一用主桥会把
+/// 项目会话的钩子跑在主工作区。解析失败（归属 loop 不可用/已移除/无桥）
+/// 回退主 loop 桥：hooks.json 全实例共享同一份，scope 圈定清除仍正确，
+/// 只有 cwd 降级为主工作区（即修复前行为）。None = 全实例无桥。
+pub fn resolve_session_cc_bridge(
+    ctx: &RequestContext,
+    session_key: &str,
+) -> Option<std::sync::Arc<nemesis_agent::cc_hooks::CcHookBridge>> {
+    let resolved = resolve_session_loop(ctx, session_key).ok();
+    resolved.and_then(|al| al.cc_hooks_bridge()).or_else(|| {
+        ctx.state
+            .agent_loop
+            .read()
+            .as_ref()
+            .and_then(|al| al.cc_hooks_bridge())
+    })
+}
+
+/// [`resolve_session_cc_bridge`] 的 ctx-free 变体（后台 TTL 清扫用，
+/// 无 RequestContext 可拿）：归属命中 → 归属 loop 桥；未命中 / bridge
+/// 未装配 / loop 缺席 → None（调用方回落主桥）。
+pub fn owned_session_cc_bridge(
+    session_key: &str,
+) -> Option<std::sync::Arc<nemesis_agent::cc_hooks::CcHookBridge>> {
+    if let Some(agent_id) = crate::handlers::agents::agent_owner_of(session_key) {
+        return crate::handlers::agents::agents_bridge()
+            .and_then(|b| b.loop_for_agent(&agent_id).ok())
+            .and_then(|al| al.cc_hooks_bridge());
+    }
+    let bridge = projects_bridge()?;
+    let pid = bridge.owner_of(session_key)?;
+    bridge.loop_for_session(&pid)?.cc_hooks_bridge()
 }
 
 // WSAPI handler（projects.list / create / remove / rename / open_dir）

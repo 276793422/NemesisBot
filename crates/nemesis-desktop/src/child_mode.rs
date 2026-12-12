@@ -663,28 +663,32 @@ extern "C" fn host_decode_png(
     if png_data.is_null() || out_width.is_null() || out_height.is_null() {
         return -1;
     }
-    let data = unsafe { std::slice::from_raw_parts(png_data, png_len) };
-    let img = match image::load_from_memory_with_format(data, image::ImageFormat::Png) {
-        Ok(img) => img.into_rgba8(),
-        Err(_) => return -2,
-    };
-    let (w, h) = img.dimensions();
-    let needed = (w * h * 4) as usize;
-    unsafe {
-        *out_width = w;
-        *out_height = h;
-    }
-    // Query mode: caller passes null buffer to get dimensions only
-    if out_rgba.is_null() {
-        return -3;
-    }
-    if out_rgba_len < needed {
-        return -3;
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(img.as_raw().as_ptr(), out_rgba, needed);
-    }
-    0
+    // BUG-20261211-005：C ABI panic 屏障，兜底 -2（契约既有「解码失败」码）。
+    nemesis_plugin::ffi_barrier::barrier("plugin_ui host_decode_png", || {
+        let data = unsafe { std::slice::from_raw_parts(png_data, png_len) };
+        let img = match image::load_from_memory_with_format(data, image::ImageFormat::Png) {
+            Ok(img) => img.into_rgba8(),
+            Err(_) => return -2,
+        };
+        let (w, h) = img.dimensions();
+        let needed = (w * h * 4) as usize;
+        unsafe {
+            *out_width = w;
+            *out_height = h;
+        }
+        // Query mode: caller passes null buffer to get dimensions only
+        if out_rgba.is_null() {
+            return -3;
+        }
+        if out_rgba_len < needed {
+            return -3;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(img.as_raw().as_ptr(), out_rgba, needed);
+        }
+        0
+    })
+    .unwrap_or(-2)
 }
 
 /// WebSocket client handle with shutdown signal.

@@ -67,7 +67,17 @@ fn audit_scan(ws: &Path) -> AuditReport {
         let Ok(rid) = std::fs::read_dir(&root) else {
             continue; // 根不存在 = 该类型段无树（诚实静默）
         };
-        let mut ids: Vec<PathBuf> = rid.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        // BUG-20261212-066：根下条目按「不解引用的 dir 事实」入候选——
+        // `DirEntry::file_type()` 不跟随符号链接。旧 `is_dir()` 跟随语义把
+        // 目录 symlink 当真目录穿读目标内容做分类（外来数据当分类依据，
+        // 可判成可删除孤儿；删除面 std 不穿链接只摘链接本体——分类与被删
+        // 对象错位）。symlink 条目与平铺文件同待遇：不进射程。R6010 同族
+        // 纪律：fs 枚举做资产裁决不得跟随链接。
+        let mut ids: Vec<PathBuf> = rid
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .map(|e| e.path())
+            .collect();
         ids.sort();
         for dir in ids {
             if !dir.is_dir() {
@@ -188,8 +198,9 @@ pub fn run_audit(home: &Path, delete: bool, yes: bool) -> Result<()> {
             println!("  🗑 已删除 {}/{}", e.type_segment, e.id);
             // 空壳摘除：{类型} 根清空后 rmdir（非空即败 = 竞态护栏）；
             // agents/ 共享根不碰（扁平存量 home 同住）。
+            // BUG-20261210-028：audit CLI 一次性位点，瞬时句柄走韧性退避。
             let root = nemesis_path::resolve_agents_root_in_workspace(&ws).join(e.type_segment);
-            let _ = std::fs::remove_dir(&root);
+            nemesis_utils::fsutil::remove_dir_resilient(&root);
         } else {
             failed += 1;
             println!(

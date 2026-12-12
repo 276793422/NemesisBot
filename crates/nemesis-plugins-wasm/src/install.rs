@@ -449,20 +449,14 @@ impl PluginInstaller {
             (component, tool_meta, policy_meta, step_meta)
         };
 
-        // ⑥.5 connector 装配自动注册（域侧批）：包内
-        // connector.toml → `<workspace>/connectors/<id>/`（落文件即注册，
-        // scan_connectors 目录扫描制）。冲突语义：目标在场且内容不同 =
-        // **不覆盖** + WARN（connector 含 base/clone_url 等用户必改字段，
-        // 覆盖即毁配置）；内容相同 = no-op。复制 IO 失败 = WARN 非致命
-        // （环境问题回落手动拷贝边界，安装不炸）。只记实际注册成功的 id
-        // （lockfile 记账与卸载提示同源）。
-        let registered_connectors = match &bundled_connector {
-            Some((id, body)) => self
-                .register_connector(id, body)
-                .into_iter()
-                .collect::<Vec<_>>(),
-            None => Vec::new(),
-        };
+        // ⑥.5 connector 记账面：冲突探测后才会被注册的 id 进 lockfile（⑦），
+        // 实际落盘在 ⑧ 成功之后（BUG-20261212-101，细节见 docs/BUG_FIX）。
+        let registered_connectors = bundled_connector
+            .as_ref()
+            .filter(|(id, body)| self.connector_will_register(id, body))
+            .map(|(id, _)| id.clone())
+            .into_iter()
+            .collect::<Vec<_>>();
 
         // ⑦ lockfile（lockfile-first：落位之前写——失败 = 零突变干净中止，
         // 优于「报失败但新载荷已生效」的谎报；与 uninstall 的 remove-lockfile
@@ -511,6 +505,16 @@ impl PluginInstaller {
             .map_err(|e| PluginError::Io(format!("write wasm: {e}")))?;
         }
 
+        // ⑥.5 实际落盘：⑦⑧ 成功后才落 connector 文件，失败路径零孤儿
+        //（BUG-20261212-101）。
+        let registered_connectors = match &bundled_connector {
+            Some((id, body)) => self
+                .register_connector(id, body)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            None => Vec::new(),
+        };
+
         if let Some(note) = scan_note {
             tracing::info!(slug = %manifest.slug, "[WasmPlugin] {note}");
         }
@@ -545,6 +549,21 @@ impl PluginInstaller {
         let validated = nemesis_connectors::manifest::parse_connector_manifest(&raw)
             .map_err(|e| PluginError::Manifest(format!("connector.toml 解析失败: {e}")))?;
         Ok(Some((validated.id, raw)))
+    }
+
+    /// ⑥.5a connector 冲突探测（记账面用；与 [`Self::register_connector`]
+    /// 裁决同源）。
+    fn connector_will_register(&self, id: &str, body: &str) -> bool {
+        let target = self
+            .manager
+            .workspace_root()
+            .join(nemesis_connectors::registry::CONNECTORS_DIR)
+            .join(id)
+            .join(nemesis_connectors::registry::MANIFEST_FILE);
+        match std::fs::read_to_string(&target) {
+            Ok(existing) => existing == body,
+            Err(_) => true,
+        }
     }
 
     /// ⑥.5 connector 注册（单条）：见 install_core 内注释。返回注册成功
@@ -803,6 +822,9 @@ impl PluginInstaller {
     /// 发现 ≠ 加载——扫全部含 `plugin.toml` 的子目录得发现清单，仅
     /// `config.plugin.wasm.json` 记录 `enabled=true` 者装载。返回加载数。
     pub async fn load_all(&self) -> usize {
+        // 漏斗锁：与 install/set_enabled/uninstall 同锁串行（register 的
+        // clash 检查与写入非原子，BUG-20261212-099）。
+        let _funnel = FUNNEL_LOCK.lock().await;
         let dir = self.manager.plugins_dir();
         let mut slugs: Vec<String> = match std::fs::read_dir(dir) {
             Ok(entries) => entries

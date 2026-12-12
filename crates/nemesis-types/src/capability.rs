@@ -774,7 +774,9 @@ fn detect_tier_from_keywords(name: &str) -> Option<ModelTier> {
 /// Tool names exposed to the model at each tier (small-model-tool-robustness
 /// plan,). An empty slice means "no filtering" — Tier A (Big) and
 /// unresolved Auto see the full toolset. Tier C (Mini) sees a core 13; Tier B
-/// (Normal) a mid ~23 set. Tools not present at runtime are simply skipped.
+/// (Normal) a mid 37-tool set (BUG-20261210-029 对账修正：此前注释 ~23 已陈旧；
+/// 下方工具臂是唯一真相源，勿在行文里维护计数). Tools not present at runtime
+/// are simply skipped.
 ///
 /// Sixth-batch sweep: the CLI-delegation tools (`claude_code`, `codex_delegate`)
 /// are Normal-tier and above. Delegation means composing a self-contained task
@@ -901,6 +903,9 @@ pub fn tier_allowed_tools(tier: ModelTier) -> &'static [&'static str] {
 /// - `images-openai`（集群专业职能框架）：图像生成（POST /v1/images/generations，
 ///   b64_json）。**不是对话协议**——factory/默认模型槽/probe 对它 loud 拒绝；
 ///   唯一消费点 = `generate_image` 工具（`tools.image_gen` 配置）。
+/// - `webchat`（webchat 进程内通道）：网页聊天站驱动 lane——provider 构造
+///   经 lane hook 短路进进程内浏览器引擎，无 HTTP wire。仅 gateway 进程
+///   可用（hook 缺席 = loud 报错）。
 ///
 /// 空输入 = 清除（按 provider 前缀/模型名自动推断，现状行为）；未知值 loud 拒绝。
 pub fn normalize_model_protocol(input: &str) -> Result<String, String> {
@@ -910,8 +915,9 @@ pub fn normalize_model_protocol(input: &str) -> Result<String, String> {
         "openai" | "chat-completions" => Ok("openai".to_string()),
         "responses" => Ok("responses".to_string()),
         "images-openai" => Ok("images-openai".to_string()),
+        "webchat" => Ok("webchat".to_string()),
         other => Err(format!(
-            "unknown protocol '{other}'. Supported: anthropic | openai | responses | images-openai"
+            "unknown protocol '{other}'. Supported: anthropic | openai | responses | images-openai | webchat"
         )),
     }
 }
@@ -1079,6 +1085,54 @@ pub fn resolve_model_region(cfg: &serde_json::Value, active_alias: &str) -> Opti
         None
     } else {
         Some(s.to_string())
+    }
+}
+
+/// `data_class` 写入侧归一（BUG-20261210-015 入口补齐）：public|internal|
+/// sensitive 大小写不敏感归一 canonical 小写；空串/"auto"/null = 清除
+/// （Ok(None) → 写侧移键）；未知值 loud 拒绝——显式提交是当次意志，不做
+/// 静默纠偏。与读取侧 parse_data_class_field 同源值集；读取侧宽容
+/// （非法落 None = 放行缺省）是既有路由闸设计，写入侧严格是刻意分工：
+/// 手改存量照旧宽容，新写入不许把 typo 钉成「以为设了闸其实是放行」。
+pub fn normalize_data_class_write(v: &serde_json::Value) -> Result<Option<String>, String> {
+    match v {
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() || s.eq_ignore_ascii_case("auto") {
+                return Ok(None);
+            }
+            match s.to_ascii_lowercase().as_str() {
+                "public" => Ok(Some("public".to_string())),
+                "internal" => Ok(Some("internal".to_string())),
+                "sensitive" => Ok(Some("sensitive".to_string())),
+                other => Err(format!(
+                    "unknown data_class '{other}'. Supported: public | internal | sensitive (or empty/auto to clear)"
+                )),
+            }
+        }
+        serde_json::Value::Null => Ok(None),
+        _ => Err(
+            "invalid data_class value type. Supported: public | internal | sensitive | auto(清除)"
+                .to_string(),
+        ),
+    }
+}
+
+/// `region` 写入侧归一：自由文本 trim（申报值是运营者对端点驻留地的
+/// 事实描述，无值集约束——允许集比对在 residency 闸内大小写不敏感）；
+/// 空串/null = 清除（Ok(None) → 写侧移键）。
+pub fn normalize_region_write(v: &serde_json::Value) -> Result<Option<String>, String> {
+    match v {
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(s.to_string()))
+            }
+        }
+        serde_json::Value::Null => Ok(None),
+        _ => Err("invalid region value type. Supported: free-form text or empty(清除)".to_string()),
     }
 }
 

@@ -2565,6 +2565,7 @@ async fn test_poll_stale_pending_tasks_young_task_skipped() {
     let _task = tm.create_task("action", serde_json::json!({}), "rpc", "ch");
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &None,
         None,
         poll_defaults(),
@@ -2615,6 +2616,7 @@ async fn test_poll_stale_pending_tasks_include_young_queries_young_task() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),
@@ -2652,6 +2654,7 @@ async fn test_poll_stale_pending_tasks_old_task_timed_out() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &None,
         None,
         poll_defaults(),
@@ -2693,6 +2696,7 @@ async fn test_poll_stale_pending_tasks_stale_with_call_fn() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),
@@ -2744,6 +2748,7 @@ async fn test_poll_stale_pending_tasks_stale_with_done_response() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),
@@ -2826,6 +2831,7 @@ async fn test_poll_recovered_delivery_cb_true_confirms() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),
@@ -2864,6 +2870,7 @@ async fn test_poll_recovered_delivery_cb_false_skips_confirm() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),
@@ -2892,6 +2899,7 @@ async fn test_poll_recovered_delivery_cb_none_keeps_legacy_confirm() {
     // 未注册回调 = 旧行为：无条件 confirm。
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),
@@ -2961,6 +2969,7 @@ async fn test_poll_not_found_invokes_delivery_cb_without_confirm() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),
@@ -3017,6 +3026,7 @@ async fn test_poll_stale_pending_tasks_stale_with_running_response() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),
@@ -3050,6 +3060,7 @@ async fn test_poll_stale_pending_tasks_no_peer_id() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &None,
         None,
         poll_defaults(),
@@ -3089,6 +3100,7 @@ async fn test_poll_stale_pending_tasks_call_fn_error() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),
@@ -3114,14 +3126,14 @@ async fn test_confirm_delivery_with_call_fn() {
         Ok(Vec::new())
     }));
 
-    confirm_delivery_with(&call_fn, None, "peer-1", "task-1").await;
+    confirm_delivery_with("test-node", &call_fn, None, "peer-1", "task-1").await;
     assert!(*confirmed.lock());
 }
 
 #[tokio::test]
 async fn test_confirm_delivery_no_client_no_fn() {
     // No client and no call_fn -> should just return without panic
-    confirm_delivery_with(&None, None, "peer-1", "task-1").await;
+    confirm_delivery_with("test-node", &None, None, "peer-1", "task-1").await;
 }
 
 #[test]
@@ -4703,6 +4715,7 @@ async fn test_poll_stale_pending_tasks_malformed_created_at() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &None,
         None,
         poll_defaults(),
@@ -4746,6 +4759,7 @@ async fn test_poll_stale_pending_tasks_unknown_status_response() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),
@@ -4788,6 +4802,7 @@ async fn test_poll_stale_pending_tasks_invalid_json_response() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),
@@ -4842,6 +4857,7 @@ async fn test_poll_stale_pending_tasks_done_with_error_status() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),
@@ -4890,7 +4906,7 @@ fn test_confirm_delivery_with_call_fn_fallback() {
 #[tokio::test]
 async fn test_confirm_delivery_neither_client_nor_fn() {
     // No client and no call_fn -> should just return without panic
-    confirm_delivery_with(&None, None, "peer-1", "task-1").await;
+    confirm_delivery_with("test-node", &None, None, "peer-1", "task-1").await;
 }
 
 // -- 10. submit_peer_chat without task_id in payload -------------------------
@@ -7969,6 +7985,7 @@ async fn test_poll_stale_pending_tasks_real_client_running_done_notfound_and_dea
     submit_stale(&tm, "stale-running", "peer-b");
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &None,
         Some(client.clone()),
         poll_defaults(),
@@ -7997,6 +8014,7 @@ async fn test_poll_stale_pending_tasks_real_client_running_done_notfound_and_dea
     submit_stale(&tm, "stale-done", "peer-b");
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &None,
         Some(client.clone()),
         poll_defaults(),
@@ -8018,6 +8036,7 @@ async fn test_poll_stale_pending_tasks_real_client_running_done_notfound_and_dea
     submit_stale(&tm, "stale-nf", "peer-b");
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &None,
         Some(client.clone()),
         poll_defaults(),
@@ -8032,6 +8051,7 @@ async fn test_poll_stale_pending_tasks_real_client_running_done_notfound_and_dea
     submit_stale(&tm, "stale-dead", "peer-dead");
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &None,
         Some(client.clone()),
         poll_defaults(),
@@ -8584,6 +8604,7 @@ async fn test_poll_stale_24h_timeout_logs_age_under_subscriber() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &None,
         None,
         poll_defaults(),
@@ -8621,6 +8642,7 @@ async fn test_poll_stale_no_client_no_call_fn_continues() {
 
     poll_stale_pending_tasks(
         &tm,
+        "test-node",
         &None,
         None,
         poll_defaults(),
@@ -12336,6 +12358,7 @@ async fn test_route_stats_recorded_by_recovery_sweep_done() {
 
     poll_stale_pending_tasks(
         &cluster.task_manager,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),
@@ -12358,6 +12381,7 @@ async fn test_route_stats_recorded_by_recovery_sweep_done() {
     // 终态任务不再出现在 pending 列表——重跑 sweep 不得双计。
     poll_stale_pending_tasks(
         &cluster.task_manager,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),
@@ -12401,6 +12425,7 @@ async fn test_route_stats_recorded_by_recovery_sweep_timeout() {
 
     poll_stale_pending_tasks(
         &cluster.task_manager,
+        "test-node",
         &None,
         None,
         poll_defaults(),
@@ -12452,6 +12477,7 @@ async fn test_route_stats_recorded_by_recovery_sweep_not_found() {
 
     poll_stale_pending_tasks(
         &cluster.task_manager,
+        "test-node",
         &call_fn,
         None,
         poll_defaults(),

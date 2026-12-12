@@ -677,3 +677,26 @@ fn truncate_utf8_never_splits_multibyte_char() {
     assert_eq!(elen, 62);
     assert!(std::str::from_utf8(ecut.as_bytes()).is_ok());
 }
+
+// BUG-20261211-005：C ABI panic 屏障回归锁。
+//
+// 屏障语义 = catch_unwind(AssertUnwindSafe(f)) → Ok 放行 / Err 吞掉返回 None，
+// 导出层 .unwrap_or(NV_E_PANIC) 映射 -6。当前管线无可达 panic 点（各候选点
+// 均有守卫——审计见 BUG_FIX），端到端构造「真实解析 panic」不可行也无必要；
+// 此处锁屏障原语本身的 Ok/Err 两路契约，防未来改动把屏障拆成裸调。
+
+#[test]
+fn test_barrier_passes_through_ok_value() {
+    let v = barrier(|| 42i32);
+    assert_eq!(v, Some(42));
+}
+
+#[test]
+fn test_barrier_swallows_panic_to_none() {
+    let v: Option<i32> = barrier(|| -> i32 {
+        panic!("barrier probe panic");
+    });
+    assert!(v.is_none(), "panic 必须被屏障吞掉（不外泄穿 extern \"C\"）");
+    // 导出层映射：None → NV_E_PANIC。
+    assert_eq!(v.unwrap_or(NV_E_PANIC), NV_E_PANIC);
+}

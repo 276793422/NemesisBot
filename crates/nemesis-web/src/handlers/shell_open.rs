@@ -337,7 +337,9 @@ mod win {
 
     /// EnumWindows 回调：类名 CabinetWClass 的窗口收入列表（TRUE 继续）。
     unsafe extern "system" fn enum_cabinet_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        unsafe {
+        // BUG-20261211-005：C ABI panic 屏障，兜底 0（FALSE=终止枚举，调用方
+        // 照常拿到已收部分）。
+        nemesis_plugin::ffi_barrier::barrier("shell_open enum_cabinet_proc", || unsafe {
             // lparam 即调用方传入的 Vec 指针（isize 形态），重建引用写入。
             let out = &mut *(lparam as *mut Vec<(isize, String)>);
             let mut cls = [0u16; 32];
@@ -347,7 +349,8 @@ mod win {
                 out.push((hwnd as isize, window_title(hwnd)));
             }
             1
-        }
+        })
+        .unwrap_or(0)
     }
 
     /// 窗口标题（UTF-16 读取；失败 = 空串）。

@@ -108,7 +108,14 @@ impl HttpContentSafety {
 #[async_trait::async_trait]
 impl ContentSafetyFetcher for HttpContentSafety {
     async fn fetch(&self, text: &str) -> Result<SafetyVerdict, String> {
-        let client = reqwest::Client::new();
+        // BUG-20261211-006：挂跨源终停——307/308 跨源重定向会把 POST body
+        // （聊天内容）原样重发到第三主机；providers 六 lane 同信任级均已挂
+        // no_cross_host_redirect_policy，本面此前脱防（裸 Client::new()）。
+        // 构建失败 fail-closed 诚实报错，绝不回退跟随重定向的裸 client。
+        let client = reqwest::Client::builder()
+            .redirect(nemesis_utils::http_redirect::no_cross_host_redirect_policy())
+            .build()
+            .map_err(|e| format!("content safety client build failed: {e}"))?;
         let resp = client
             .post(&self.endpoint)
             .timeout(self.timeout)
@@ -179,6 +186,12 @@ pub struct ContentSafetyConfig {
     #[serde(default)]
     pub strike: StrikeConfig,
 }
+
+/// 挂起时长上界（秒，30 天）：config 直通 u64 巨值（如 u64::MAX）在
+/// `Instant::now() + Duration` 算术溢出 panic——BUG-20261114-057 /
+/// BUG-20261116-001 同面（config 派生时长一律 30 天上界）。30 天远低于
+/// Instant 算术界，荒谬配置诚实退化。
+pub(crate) const MAX_SUSPEND_SECS: u64 = 30 * 24 * 3600;
 
 /// 6.5a 惩戒阈值（`content_safety.strike` 段；全缺省 = 3/5/1800 活跃）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -713,8 +726,12 @@ impl StrikeLedger {
         let state = map.entry(session.to_string()).or_default();
         state.hits = state.hits.saturating_add(1);
         if cfg.suspend_hits > 0 && state.hits >= cfg.suspend_hits {
-            state.suspended_until =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(cfg.suspend_secs));
+            // BUG-20261210-036：suspend_secs 上界钳制（MAX_SUSPEND_SECS）——
+            // config u64 巨值在 Instant 算术溢出 panic（057/16001 同面）。
+            state.suspended_until = Some(
+                std::time::Instant::now()
+                    + std::time::Duration::from_secs(cfg.suspend_secs.min(MAX_SUSPEND_SECS)),
+            );
             return StrikeDecision::Suspend;
         }
         if cfg.warn_hits > 0 && state.hits >= cfg.warn_hits {

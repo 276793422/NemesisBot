@@ -456,7 +456,7 @@ impl Tool for InstallSkillTool {
     }
 
     fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"type":"object","properties":{"name":{"type":"string","description":"Skill to install (registry/slug format)"}},"required":["name"]})
+        serde_json::json!({"type":"object","properties":{"name":{"type":"string","description":"Skill to install (registry/slug format; explicit `registry` key overrides the prefix)"},"registry":{"type":"string","description":"Source registry override (default: github)"},"version":{"type":"string","description":"Skill version to install (default: latest)"},"force":{"type":"boolean","description":"Force reinstall: uninstall existing skill first (lockfile-aware), then install (default: false)"}},"required":["name"]})
     }
 
     async fn execute(&self, args: &str, _context: &RequestContext) -> Result<String, String> {

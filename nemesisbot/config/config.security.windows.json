@@ -321,19 +321,19 @@
   "dir_rules": {
     "read": [
       {
-        "pattern": "/workspace/**",
+        "pattern": "**workspace/**",
         "action": "allow"
       }
     ],
     "create": [
       {
-        "pattern": "/workspace/**",
+        "pattern": "**workspace/**",
         "action": "allow"
       }
     ],
     "delete": [
       {
-        "pattern": "/workspace/tmp/**",
+        "pattern": "**workspace/tmp/**",
         "action": "allow"
       },
       {

@@ -1866,6 +1866,11 @@ pub(crate) async fn init_post_agent(
         info!("[Gateway] tiangong engine armed");
     }
 
+    // webchat 进程内通道：arm 点已上移 gateway.rs 主流程（GatewayCtx::
+    // assemble 之前，2026-12-11 顺序根修）——本函数运行时 agent provider
+    // 早已创建，arm 落在这里必然晚到（默认 webchat 模型启动即绑
+    // NullProvider）。此处不再重复 arm；hook 与 WSAPI 槽在更早点已就位。
+
     // 后台进程实时输出：同一 B4 注册表 Arc 注入 web 侧
     // ——background.* WSAPI 与 agent 工具通道（background_start 等）同源，
     // 操作员在 Dashboard 看到的就是 agent 起的那些进程。

@@ -2976,6 +2976,9 @@ let loadingHistorySid: string | null = null
 const historyLoadFailed = ref(false)
 let historyRetryCount = 0
 let historyRetryTimer: number | null = null
+// 安全超时句柄（BUG-20261213-002）：匿名 setTimeout 曾不在卸载清理面——
+// 死实例回调经 inFlightHistory.has 复活重试链，全局钉 historyLoading。
+let historySafetyTimer: number | null = null
 const HISTORY_RETRY_MAX = 2
 
 function clearHistoryRetryTimer() {
@@ -3039,7 +3042,10 @@ function loadHistory() {
   // 仍在登记表（未被响应、未被会话切换作废）才允许动全局状态——否则
   // 更早请求的迟到 timer 会误杀当前在飞请求（清掉别人的 loading、用别人
   // 的 10s 到期给本请求判死），真机挂起场景实测复现。
-  setTimeout(() => {
+  // BUG-20261213-002：句柄入 historySafetyTimer（卸载对称清理）。
+  if (historySafetyTimer !== null) clearTimeout(historySafetyTimer)
+  historySafetyTimer = window.setTimeout(() => {
+    historySafetyTimer = null
     if (!inFlightHistory.has(requestId)) return
     inFlightHistory.delete(requestId)
     chatStore.historyLoading = false
@@ -4004,6 +4010,11 @@ const unwatchSession = watch(
     thinkStreamActive = false // 旧会话思考流旗标不带到新会话（reset 已清缓冲）
     resetChatFollow() // 换会话 → 跟随态回初值、未读清零（2026-11-09 滚动批）
     resetActivityLag() // 旧会话的 activity 残留状态（lag 游标/重试链/在途 timer）不带到新会话
+    // BUG-20261213-003：📌 文件上下文是即时意图（useFileTreePanel 注释自述
+    // 「刷新即清比带陈旧路径诚实」）——旧会话钉的路径不带到新会话，否则
+    // A 会话的 open_files 静默注入 B 会话每轮上下文。
+    fileTree.currentFile.value = null
+
     if (newId && wsStatus.value === 'connected') {
       // 2026-11-07 侧栏新建→秒发竞速修复之二（FF chat e2e 全量实录）：已知
       // 零消息会话（乐观行恒 0；服务端 list 计数=jsonl 行数，0 即服务端必空）
@@ -4150,6 +4161,22 @@ onUnmounted(() => {
   }
   // BUG 2026-09-21 ③：卸载清自动重试定时器（残留会在下个实例外开火）。
   clearHistoryRetryTimer()
+  // BUG-20261213-002：卸载对称清安全超时 + 在飞历史表——死实例残留回调
+  // 曾复活重试链全局钉 historyLoading，静默吞掉新实例的历史加载。
+  if (historySafetyTimer !== null) {
+    clearTimeout(historySafetyTimer)
+    historySafetyTimer = null
+  }
+  // page 类在飞的孤儿旗标一并清：响应只会到死实例（handler 已摘）/被新
+  // 实例围栏丢弃，没有任何活路径能再清它——不清则挂载首拉的
+  // `!historyLoading` 守卫与重连 watch 的 loadHistory 入口守卫双双被钉死
+  // （reset 只在会话切换补偿里清，两条挂载路径不经过它）。
+  const hadPageInFlight = [...inFlightHistory.values()].some((e) => e.kind === 'page')
+  if (hadPageInFlight) {
+    chatStore.historyLoading = false
+  }
+  inFlightHistory.clear()
+
   clearPartialExpiry()
   // chat_dirty 补拉节流 timer 同理清（残留 timer 在卸载后开火会跑旧实例
   // 的 syncMissedChat 闭包——W4 审计同款纪律）。

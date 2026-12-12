@@ -1617,3 +1617,94 @@ fn eligible_models_for_sensitivity_lists_qualifying_entries() {
             .is_empty()
     );
 }
+
+// （BUG-20261210-015）：写入侧归一 normalize_data_class_write——与读取侧
+// parse_data_class_field 同源值集；auto/空串/null = 清除；垃圾值 loud 拒绝
+// （写入面显式意图；读取侧宽容落 None 是存量数据容忍，两侧行为不同向是
+// 刻意的）。
+#[test]
+fn normalize_data_class_write_value_set() {
+    use super::normalize_data_class_write;
+    // 三值归一 canonical 小写（trim + 大小写折叠）。
+    assert_eq!(
+        normalize_data_class_write(&serde_json::json!("public")),
+        Ok(Some("public".to_string()))
+    );
+    assert_eq!(
+        normalize_data_class_write(&serde_json::json!("INTERNAL")),
+        Ok(Some("internal".to_string()))
+    );
+    assert_eq!(
+        normalize_data_class_write(&serde_json::json!(" Sensitive ")),
+        Ok(Some("sensitive".to_string()))
+    );
+    // 清除语义。
+    assert_eq!(
+        normalize_data_class_write(&serde_json::json!("auto")),
+        Ok(None)
+    );
+    assert_eq!(normalize_data_class_write(&serde_json::json!("")), Ok(None));
+    assert_eq!(
+        normalize_data_class_write(&serde_json::json!(null)),
+        Ok(None)
+    );
+    // 垃圾值 loud 拒绝（写入面显式意图，不静默纠偏——否则 typo 把「设闸」
+    // 钉成「放行」）。
+    assert!(normalize_data_class_write(&serde_json::json!("top-secret")).is_err());
+    assert!(normalize_data_class_write(&serde_json::json!(42)).is_err());
+    assert!(normalize_data_class_write(&serde_json::json!(["sensitive"])).is_err());
+}
+
+// （BUG-20261210-015）：写入-读取闭环——归一落盘值必被路由闸读链采信
+// （resolve_model_data_class + data_class_admits 同一 truth 源两向一致）。
+#[test]
+fn normalize_data_class_write_roundtrip_through_gate() {
+    use super::{
+        RequestSensitivity, data_class_admits, normalize_data_class_write, resolve_model_data_class,
+    };
+    for (raw, canonical, admits_high) in [
+        (serde_json::json!("public"), "public", false),
+        (serde_json::json!("INTERNAL"), "internal", false),
+        (serde_json::json!(" Sensitive "), "sensitive", true),
+    ] {
+        let normalized = normalize_data_class_write(&serde_json::json!(raw))
+            .unwrap_or_else(|e| panic!("raw {raw} should normalize: {e}"));
+        assert_eq!(normalized, Some(canonical.to_string()));
+        let cfg = serde_json::json!({
+            "model_list": [{"model_name": "m", "model": "x/m", "data_class": canonical}]
+        });
+        let class = resolve_model_data_class(&cfg, "m");
+        assert_eq!(
+            data_class_admits(class, RequestSensitivity::High),
+            admits_high,
+            "落盘值 {canonical} 的路由闸判定应与声明一致"
+        );
+    }
+}
+
+// （BUG-20261210-015）：region 写入侧归一——自由文本 trim、空串/null 清除、
+// 非字符串 loud 拒绝；落盘值与 resolve_model_region 读链两向一致。
+#[test]
+fn normalize_region_write_value_set() {
+    use super::{normalize_region_write, resolve_model_region};
+    assert_eq!(
+        normalize_region_write(&serde_json::json!("cn")),
+        Ok(Some("cn".to_string()))
+    );
+    assert_eq!(
+        normalize_region_write(&serde_json::json!("  Local  ")),
+        Ok(Some("Local".to_string()))
+    );
+    // 空串/null = 清除（移键）。
+    assert_eq!(normalize_region_write(&serde_json::json!("")), Ok(None));
+    assert_eq!(normalize_region_write(&serde_json::json!(null)), Ok(None));
+    assert_eq!(normalize_region_write(&serde_json::json!("   ")), Ok(None));
+    // 非字符串 loud 拒绝。
+    assert!(normalize_region_write(&serde_json::json!(42)).is_err());
+    assert!(normalize_region_write(&serde_json::json!(["cn"])).is_err());
+    // 写入-读取闭环：归一落盘值原样被读链采信。
+    let cfg = serde_json::json!({
+        "model_list": [{"model_name": "m", "model": "x/m", "region": "Local"}]
+    });
+    assert_eq!(resolve_model_region(&cfg, "m"), Some("Local".to_string()));
+}

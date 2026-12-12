@@ -282,3 +282,19 @@ fn vm_validate_loud_rejects_bad_display_resolution() {
     vm.validate()
         .unwrap_or_else(|e| panic!("1920x1080 合法: {e}"));
 }
+
+// BUG-20261210-036：ready_budget_secs 上界 loud 拒绝——u64 巨值在
+// vm_runtime 的 Instant 算术溢出 panic（BUG-20261114-057/20261116-001
+// 同面），且本质同「启动无限挂起」不合法形态。validate 是两面同源
+// 单一闸（配置装载 / vm.config.set），上界值本身必须合法。
+#[test]
+fn vm_validate_rejects_ready_budget_over_cap() {
+    let mut vm = ExecutorVmConfig::default();
+    vm.ready_budget_secs = u64::MAX;
+    let err = vm.validate().unwrap_err().to_string();
+    assert!(err.contains("30 天"), "{err}");
+    // 边界值 = 上界本身合法。
+    vm.ready_budget_secs = MAX_READY_BUDGET_SECS;
+    vm.validate()
+        .unwrap_or_else(|e| panic!("上界值必须合法: {e}"));
+}

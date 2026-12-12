@@ -115,7 +115,7 @@ exe-sign-tool verify myapp.copy.exe
 6. **明文 footer**（64B 锚点）+ 密文 body + padding，对齐 4KB 追加到 EOF
 7. **verify**：定位 envelope → AEAD 解密 → 重算 content_hash → Ed25519 验签
 
-详见 `docs/PLAN/2026-07-18_exe-self-signature.md`。
+详见 `docs/INFO/2026-07-18_exe-self-signature.md`。
 
 ---
 
@@ -148,7 +148,7 @@ exe-sign-tool verify myapp.copy.exe
 
 ## 相关文档
 
-- 预研：`docs/PLAN/2026-07-18_exe-self-signature.md`
-- 开发计划：`docs/PLAN/2026-07-18_exe-self-signature_开发计划.md`
+- 预研：`docs/INFO/2026-07-18_exe-self-signature.md`
+- 开发计划：`docs/REPORT/2026-07-18_exe-self-signature_开发计划.md`
 - 最终报告：`docs/REPORT/2026-07-18_exe-self-signature_最终报告.md`
 - 项目总览：根目录 `CLAUDE.md` 的 `exe-sign-tool` 小节

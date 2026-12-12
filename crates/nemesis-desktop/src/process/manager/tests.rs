@@ -1681,6 +1681,35 @@ async fn test_monitor_loop_sweeps_self_exited_child() {
 }
 
 // ---------------------------------------------------------------------------
+// BUG-20261210-038：monitor tick 回收陈旧 WS 鉴权 key
+// （generate 后零回收 → gateway 长驻进程无界累积）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_monitor_loop_sweep_keeps_fresh_ws_keys() {
+    let mgr = ProcessManager::new();
+    let key = mgr.ws_server.key_generator().generate("child-fresh", 4321);
+
+    // start() 的 monitor loop 首 tick 即跑 key sweep（cleanup 600s）——
+    // 新鲜 key 必须存活：回收窗只摘陈旧条目，不误伤在途握手。
+    // （条目按龄摘除的语义由 server/tests.rs::test_key_generator_cleanup
+    //   钉住；本测钉「sweep 接进 loop 且常量方向不误伤」。）
+    mgr.start().await.unwrap();
+
+    let mut survived = false;
+    for _ in 0..50 {
+        if mgr.ws_server.key_generator().validate(&key).is_ok() {
+            survived = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(survived, "monitor tick key sweep must not evict fresh keys");
+
+    mgr.stop().unwrap();
+}
+
+// ---------------------------------------------------------------------------
 // R1390：回执通道回收窗必须随窗口决策窗伸缩（BUG：硬编码 300s）
 // ---------------------------------------------------------------------------
 

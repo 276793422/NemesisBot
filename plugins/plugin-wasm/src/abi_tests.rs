@@ -308,3 +308,30 @@ fn recognize_unknown_size_honest_failure() {
     };
     assert!(err.contains("struct size mismatch"), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261211-005：错误槽/字符串归还两导出补屏障后的契约不变
+// ---------------------------------------------------------------------------
+
+#[test]
+fn last_error_and_free_string_contract_holds_behind_barrier() {
+    use std::ffi::CStr;
+
+    // 空错误槽也必须是非空 C 串（NULL 是 panic 兜底专属形态）。
+    let p = crate::nvwa_last_error();
+    assert!(!p.is_null());
+    // 内容是线程局部的：本线程未写过错误 → 空串。
+    let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+    assert_eq!(s, "");
+    // 归还真实指针 + 空指针容忍，均不 panic。
+    unsafe { crate::nvwa_free_string(p) };
+    unsafe { crate::nvwa_free_string(std::ptr::null_mut()) };
+
+    // 写槽后读回原文（屏障不吞数据）。
+    crate::set_err("probe detail 7");
+    let p = crate::nvwa_last_error();
+    let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+    assert_eq!(s, "probe detail 7");
+    unsafe { crate::nvwa_free_string(p) };
+    crate::set_err("");
+}

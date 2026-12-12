@@ -240,6 +240,12 @@ fn persist_skill_disabled_appends_and_is_idempotent() {
     );
     // 兄弟键不动（raw 单键补丁纪律）。
     assert_eq!(v["other_root_key"], 42);
+    // 原子写形态锁（BUG-20261211-002）：落盘后 config 同目录无 .tmp 残留。
+    let tmp_left = std::fs::read_dir(fx.config_path.parent().expect("parent"))
+        .expect("list config dir")
+        .filter_map(|e| e.ok())
+        .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+    assert!(!tmp_left, "config.json 落盘残留 .tmp（非原子写形态）");
 }
 
 #[test]

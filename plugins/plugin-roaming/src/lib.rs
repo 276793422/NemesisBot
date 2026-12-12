@@ -14,10 +14,15 @@
 //! 进程停机链专用）；**estop 不触达传输面**（中继/端点是传输设施不是 agent
 //! 活动面）。Library 进程生命周期不卸载（插件持 runtime/线程，unload 活着的
 //! 东西是 UB——vm_display 同款）。
+//!
+//! 导出体内 panic 不穿 C 边界（BUG-20261211-005）：init 兜底 -6、JSON 导出
+//! 兜底 `{"ok":false,"err_code":"internal_panic",...}`，void 导出吞掉并留痕
+//! ——宿主进程不 abort。
 
 mod atomic;
 mod cert_pin;
 mod endpoint;
+mod ffi_barrier;
 mod identity;
 mod registry_client;
 mod relay_server;
@@ -39,6 +44,8 @@ mod registry_backoff_tests;
 #[cfg(test)]
 mod registry_redirect_tests;
 #[cfg(test)]
+mod registry_running_tests;
+#[cfg(test)]
 mod trust_book_tests;
 
 use std::ffi::{CStr, CString};
@@ -46,6 +53,7 @@ use std::os::raw::{c_char, c_int};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ffi_barrier::barrier;
 use parking_lot::Mutex;
 
 use identity::Identity;
@@ -54,6 +62,18 @@ use roaming::{
     HOST_ROAMING_ABI_VERSION, HostRoamingVTable, ROAMING_LOG_ERROR, ROAMING_LOG_INFO,
     ROAMING_LOG_WARN,
 };
+
+/// 导出体 panic 被 C ABI 边界拦下（`roaming_init` 的兜底码，BUG-20261211-005）。
+const ROAMING_INIT_ERR_PANIC: c_int = -6;
+
+/// JSON 导出的屏障兜底出口（`err_code = internal_panic`——宿主 loader 走
+/// err_code 解析路径，语义诚实于 NULL 或假成功）。
+fn panic_out() -> *const c_char {
+    set_out(err_json(
+        "internal_panic",
+        "导出体内 panic（屏障拦下，宿主进程不受影响）",
+    ))
+}
 
 /// 插件状态（init 建，shutdown 收）。
 struct RoamingState {
@@ -69,6 +89,17 @@ struct RoamingState {
 
 static HOST: std::sync::OnceLock<HostRoamingVTable> = std::sync::OnceLock::new();
 static STATE: Mutex<Option<RoamingState>> = Mutex::new(None);
+
+/// BUG-20261212-102：endpoint/registry start/stop 操作串行锁——take 旧 →
+/// spawn 新 → 覆盖插槽非原子，宿主经 spawn_blocking 并发调用可双双过
+/// take 后到覆盖先到，先到句柄永久孤儿；串行化保「停旧起新」热更语义
+/// （relay 的保先到守卫是其文档化语义，不共用）。
+static TRANSPORT_OP_LOCK: Mutex<()> = Mutex::new(());
+
+/// BUG-20261212-104：插件侧信任簿写操作串行锁——trust/revoke/unrevoke 是
+/// read-modify-write，无互斥并发丢更新（只串行插件侧；宿主 admin_* 有
+/// 自己的 TOFU_PIN_LOCK）。
+static TRUST_OP_LOCK: Mutex<()> = Mutex::new(());
 
 // 插件返回值缓冲（thread_local——并发 FFI 调用者互不覆盖；契约：宿主收到
 // 指针后立即拷贝，同线程下次调用前失效）。
@@ -106,6 +137,7 @@ pub fn plugin_log(level: i32, tag: &str, msg: &str) {
 // 生命周期（6）
 // ---------------------------------------------------------------------------
 
+/// BUG-20261211-005：纯常量导出（无可 panic 语句），屏障清单豁免项。
 #[unsafe(no_mangle)]
 pub extern "C" fn roaming_abi_version() -> u32 {
     HOST_ROAMING_ABI_VERSION
@@ -113,7 +145,7 @@ pub extern "C" fn roaming_abi_version() -> u32 {
 
 /// 初始化：装宿主回调表 + 解析配置（`{"relay":{...}}`）+ 建 runtime。
 /// 返回 0 = 成功；-1 空指针 / -2 ABI 失配 / -3 配置解析失败 / -4 workspace
-/// 路径不可得 / -5 runtime 创建失败。
+/// 路径不可得 / -5 runtime 创建失败 / -6 panic 屏障兜底。
 ///
 /// # Safety
 /// `vtable` 与 `config_json` 必须为合法 NUL 结尾 C 字符串；vtable 所指内存
@@ -123,6 +155,15 @@ pub unsafe extern "C" fn roaming_init(
     vtable: *const HostRoamingVTable,
     config_json: *const c_char,
 ) -> c_int {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_init", || unsafe {
+        roaming_init_impl(vtable, config_json)
+    })
+    .unwrap_or(ROAMING_INIT_ERR_PANIC)
+}
+
+/// [`roaming_init`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_init_impl(vtable: *const HostRoamingVTable, config_json: *const c_char) -> c_int {
     if vtable.is_null() || config_json.is_null() {
         return -1;
     }
@@ -207,6 +248,12 @@ pub unsafe extern "C" fn roaming_init(
 /// 无指针入参；须在 [`roaming_init`] 成功后调用。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roaming_start() -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_start", || unsafe { roaming_start_impl() }).unwrap_or_else(panic_out)
+}
+
+/// [`roaming_start`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_start_impl() -> *const c_char {
     let (settings, workspace, runtime) = {
         let st = STATE.lock();
         match st.as_ref() {
@@ -289,6 +336,12 @@ pub unsafe extern "C" fn roaming_start() -> *const c_char {
 /// 无指针入参；init 前调用返回 not_initialized JSON（不炸）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roaming_stop() -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_stop", || unsafe { roaming_stop_impl() }).unwrap_or_else(panic_out)
+}
+
+/// [`roaming_stop`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_stop_impl() -> *const c_char {
     let (runtime, taken) = {
         let st = STATE.lock();
         match st.as_ref() {
@@ -319,6 +372,12 @@ pub unsafe extern "C" fn roaming_stop() -> *const c_char {
 /// 无指针入参；init 前调用返回 not_initialized JSON（不炸）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roaming_status() -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_status", || unsafe { roaming_status_impl() }).unwrap_or_else(panic_out)
+}
+
+/// [`roaming_status`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_status_impl() -> *const c_char {
     let st = STATE.lock();
     let Some(s) = st.as_ref() else {
         return set_out(err_json(
@@ -427,6 +486,12 @@ fn opt_addr(a: Option<std::net::SocketAddr>) -> serde_json::Value {
 /// 停机收尾（gateway 进程终态调用；断通道不卸库——Library 进程生命周期）。
 #[unsafe(no_mangle)]
 pub extern "C" fn roaming_shutdown() {
+    // BUG-20261211-005：导出 panic 屏障（void 导出——吞 + 留痕）。
+    barrier("roaming_shutdown", roaming_shutdown_impl);
+}
+
+/// [`roaming_shutdown`] 的函数体（屏障壳内调用）。
+fn roaming_shutdown_impl() {
     let taken = { STATE.lock().take() };
     if let Some(s) = taken {
         let mut relay = s.relay.lock().take();
@@ -481,6 +546,12 @@ fn state_endpoint() -> Result<Arc<endpoint::EndpointHandle>, *const c_char> {
 /// `addr` 须为合法 NUL 结尾 C 字符串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roaming_dial(addr: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_dial", || unsafe { roaming_dial_impl(addr) }).unwrap_or_else(panic_out)
+}
+
+/// [`roaming_dial`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_dial_impl(addr: *const c_char) -> *const c_char {
     let addr = arg_str(addr);
     if addr.trim().is_empty() {
         return set_out(err_json("bad_args", "addr 为空"));
@@ -516,6 +587,12 @@ pub unsafe extern "C" fn roaming_dial(addr: *const c_char) -> *const c_char {
 /// 无。
 #[unsafe(no_mangle)]
 pub extern "C" fn roaming_close_conn(conn_id: u64) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_close_conn", || roaming_close_conn_impl(conn_id)).unwrap_or_else(panic_out)
+}
+
+/// [`roaming_close_conn`] 的函数体（屏障壳内调用）。
+fn roaming_close_conn_impl(conn_id: u64) -> *const c_char {
     let handle = match state_endpoint() {
         Ok(h) => h,
         Err(out) => return out,
@@ -564,6 +641,15 @@ fn identity_payload(id: &Identity, created: bool) -> serde_json::Value {
 /// `arg` 须为合法 NUL 结尾 C 字符串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roaming_identity_keygen(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_identity_keygen", || unsafe {
+        roaming_identity_keygen_impl(arg)
+    })
+    .unwrap_or_else(panic_out)
+}
+
+/// [`roaming_identity_keygen`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_identity_keygen_impl(arg: *const c_char) -> *const c_char {
     let force = serde_json::from_str::<serde_json::Value>(&arg_str(arg))
         .ok()
         .and_then(|v| v.get("force").and_then(|b| b.as_bool()))
@@ -601,6 +687,15 @@ pub unsafe extern "C" fn roaming_identity_keygen(arg: *const c_char) -> *const c
 /// `arg` 须为合法 NUL 结尾 C 字符串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roaming_identity_load(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_identity_load", || unsafe {
+        roaming_identity_load_impl(arg)
+    })
+    .unwrap_or_else(panic_out)
+}
+
+/// [`roaming_identity_load`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_identity_load_impl(arg: *const c_char) -> *const c_char {
     let _ = arg_str(arg);
     let workspace = match state_ws_runtime() {
         Ok((ws, _)) => ws,
@@ -618,6 +713,15 @@ pub unsafe extern "C" fn roaming_identity_load(arg: *const c_char) -> *const c_c
 /// `arg` 须为合法 NUL 结尾 C 字符串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roaming_get_iroh_id(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_get_iroh_id", || unsafe {
+        roaming_get_iroh_id_impl(arg)
+    })
+    .unwrap_or_else(panic_out)
+}
+
+/// [`roaming_get_iroh_id`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_get_iroh_id_impl(arg: *const c_char) -> *const c_char {
     let _ = arg_str(arg);
     let workspace = match state_ws_runtime() {
         Ok((ws, _)) => ws,
@@ -636,6 +740,15 @@ pub unsafe extern "C" fn roaming_get_iroh_id(arg: *const c_char) -> *const c_cha
 /// `arg` 须为合法 NUL 结尾 C 字符串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roaming_identity_set(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_identity_set", || unsafe {
+        roaming_identity_set_impl(arg)
+    })
+    .unwrap_or_else(panic_out)
+}
+
+/// [`roaming_identity_set`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_identity_set_impl(arg: *const c_char) -> *const c_char {
     let hex_str = serde_json::from_str::<serde_json::Value>(&arg_str(arg))
         .ok()
         .and_then(|v| {
@@ -668,6 +781,7 @@ pub unsafe extern "C" fn roaming_identity_set(arg: *const c_char) -> *const c_ch
     if let Err(e) = identity::persist(&id, &path) {
         return set_out(err_json("persist_failed", &e));
     }
+    let _op = TRANSPORT_OP_LOCK.lock();
     // 身份轮换 → 名册循环自停（注册载荷还是旧 iroh_id；宿主重发
     // registry_start 携新载荷重启——热更语义）。
     let old = {
@@ -727,6 +841,16 @@ fn trust_node_id(arg: &str) -> Option<String> {
 /// `arg` 须为合法 NUL 结尾 C 字符串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roaming_trust_trust(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_trust_trust", || unsafe {
+        roaming_trust_trust_impl(arg)
+    })
+    .unwrap_or_else(panic_out)
+}
+
+/// [`roaming_trust_trust`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_trust_trust_impl(arg: *const c_char) -> *const c_char {
+    let _op = TRUST_OP_LOCK.lock();
     let Some(node_id) = trust_node_id(&arg_str(arg)) else {
         return set_out(err_json("bad_args", "缺 node_id"));
     };
@@ -759,6 +883,16 @@ pub unsafe extern "C" fn roaming_trust_trust(arg: *const c_char) -> *const c_cha
 /// `arg` 须为合法 NUL 结尾 C 字符串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roaming_trust_revoke(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_trust_revoke", || unsafe {
+        roaming_trust_revoke_impl(arg)
+    })
+    .unwrap_or_else(panic_out)
+}
+
+/// [`roaming_trust_revoke`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_trust_revoke_impl(arg: *const c_char) -> *const c_char {
+    let _op = TRUST_OP_LOCK.lock();
     let Some(node_id) = trust_node_id(&arg_str(arg)) else {
         return set_out(err_json("bad_args", "缺 node_id"));
     };
@@ -790,6 +924,16 @@ pub unsafe extern "C" fn roaming_trust_revoke(arg: *const c_char) -> *const c_ch
 /// `arg` 须为合法 NUL 结尾 C 字符串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roaming_trust_unrevoke(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_trust_unrevoke", || unsafe {
+        roaming_trust_unrevoke_impl(arg)
+    })
+    .unwrap_or_else(panic_out)
+}
+
+/// [`roaming_trust_unrevoke`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_trust_unrevoke_impl(arg: *const c_char) -> *const c_char {
+    let _op = TRUST_OP_LOCK.lock();
     let Some(node_id) = trust_node_id(&arg_str(arg)) else {
         return set_out(err_json("bad_args", "缺 node_id"));
     };
@@ -815,6 +959,15 @@ pub unsafe extern "C" fn roaming_trust_unrevoke(arg: *const c_char) -> *const c_
 /// `arg` 须为合法 NUL 结尾 C 字符串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roaming_trust_list(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_trust_list", || unsafe {
+        roaming_trust_list_impl(arg)
+    })
+    .unwrap_or_else(panic_out)
+}
+
+/// [`roaming_trust_list`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_trust_list_impl(arg: *const c_char) -> *const c_char {
     let _ = arg_str(arg);
     let workspace = match state_ws_runtime() {
         Ok((ws, _)) => ws,
@@ -839,6 +992,15 @@ pub unsafe extern "C" fn roaming_trust_list(arg: *const c_char) -> *const c_char
 /// `config` 须为合法 NUL 结尾 C 字符串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roaming_registry_start(config: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_registry_start", || unsafe {
+        roaming_registry_start_impl(config)
+    })
+    .unwrap_or_else(panic_out)
+}
+
+/// [`roaming_registry_start`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_registry_start_impl(config: *const c_char) -> *const c_char {
     let cfg_raw = arg_str(config);
     let cfg: RegistryLoopConfig = match serde_json::from_str(&cfg_raw) {
         Ok(c) => c,
@@ -871,6 +1033,7 @@ pub unsafe extern "C" fn roaming_registry_start(config: *const c_char) -> *const
             "注册载荷 iroh_id 与插件盘上身份不一致（重新备料后重发 registry_start）",
         ));
     }
+    let _op = TRANSPORT_OP_LOCK.lock();
     // 幂等重入 = 停旧起新（热更路径：身份/宣告字段变化 → 宿主重发 start）。
     let old = {
         let st = STATE.lock();
@@ -902,6 +1065,13 @@ pub unsafe extern "C" fn roaming_registry_start(config: *const c_char) -> *const
 /// stop：停名册循环（幂等）。
 #[unsafe(no_mangle)]
 pub extern "C" fn roaming_registry_stop() -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_registry_stop", roaming_registry_stop_impl).unwrap_or_else(panic_out)
+}
+
+/// [`roaming_registry_stop`] 的函数体（屏障壳内调用）。
+fn roaming_registry_stop_impl() -> *const c_char {
+    let _op = TRANSPORT_OP_LOCK.lock();
     let (runtime, old) = {
         let st = STATE.lock();
         match st.as_ref() {
@@ -931,6 +1101,15 @@ pub extern "C" fn roaming_registry_stop() -> *const c_char {
 /// `config` 须为合法 NUL 结尾 C 字符串。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn roaming_endpoint_start(config: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_endpoint_start", || unsafe {
+        roaming_endpoint_start_impl(config)
+    })
+    .unwrap_or_else(panic_out)
+}
+
+/// [`roaming_endpoint_start`] 的函数体（屏障壳内调用）。
+unsafe fn roaming_endpoint_start_impl(config: *const c_char) -> *const c_char {
     let cfg_raw = arg_str(config);
     let cfg: endpoint::EndpointConfig = match serde_json::from_str(&cfg_raw) {
         Ok(c) => c,
@@ -955,6 +1134,7 @@ pub unsafe extern "C" fn roaming_endpoint_start(config: *const c_char) -> *const
         Ok(i) => i,
         Err(e) => return set_out(err_json("identity_missing", &e)),
     };
+    let _op = TRANSPORT_OP_LOCK.lock();
     // 幂等热更：停旧端点起新（relay 变更/身份轮换后宿主重发 start）。
     let old = {
         let st = STATE.lock();
@@ -995,6 +1175,13 @@ pub unsafe extern "C" fn roaming_endpoint_start(config: *const c_char) -> *const
 /// stop：停端点（router 收流 + 注册连接强关 + endpoint.close；幂等）。
 #[unsafe(no_mangle)]
 pub extern "C" fn roaming_endpoint_stop() -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("roaming_endpoint_stop", roaming_endpoint_stop_impl).unwrap_or_else(panic_out)
+}
+
+/// [`roaming_endpoint_stop`] 的函数体（屏障壳内调用）。
+fn roaming_endpoint_stop_impl() -> *const c_char {
+    let _op = TRANSPORT_OP_LOCK.lock();
     let (runtime, old) = {
         let st = STATE.lock();
         match st.as_ref() {

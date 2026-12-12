@@ -90,6 +90,46 @@ fn newer_user_version_refuses_to_open() {
     assert!(err.contains("newer version"), "unexpected error: {err}");
 }
 
+/// BUG-20261212-048 回归锁：迁移竞态输者不得把更高版本盖回 LATEST——
+/// 锁外过闸（读到旧版本 ≤LATEST）与锁内重读之间，更高版本构建完成迁移
+/// 推进 user_version 的窗口内，旧实现空循环后无条件 stamp LATEST =
+/// 版本盖回，下次高版本构建 open 重放迁移 ALTER 撞重复列 = 库报废。
+/// 确定性复刻：持写锁的未提交事务先盖章 999（WAL 读不可见未提交写，
+/// open 的锁外检查读到 ≤LATEST 照常过闸），迁移事务在写锁上阻塞；
+/// 提交后锁内重读必须撞新守卫 Err 且**不写版本号**。
+#[test]
+fn migration_race_loser_must_not_stamp_down_newer_version() {
+    let (_dir, path) = temp_db("lockrace");
+    drop(TaskDb::open(&path).expect("seed"));
+    // 种子版本降到 3（<LATEST）：让 open 的锁外检查走迁移路径而非
+    // 「==LATEST 快速通道」（快速通道只读不写，版本盖回只能发生在迁移
+    // 事务内）——schema 实际在 v4，但守卫在循环之前开火，ALTER 不会重放。
+    rusqlite_conn(&path)
+        .pragma_update(None, "user_version", 3)
+        .expect("seed stamp 3");
+    let hold = rusqlite_conn(&path);
+    hold.execute_batch("BEGIN IMMEDIATE;").expect("hold tx");
+    hold.pragma_update(None, "user_version", 999)
+        .expect("stamp newer (uncommitted)");
+    let p = path.clone();
+    let h = thread::spawn(move || TaskDb::open(&p).map(|_| ()));
+    // 让子线程完成锁外检查、进入迁移事务并在写锁上等待。
+    thread::sleep(std::time::Duration::from_millis(300));
+    hold.execute_batch("COMMIT;").expect("release hold");
+    let res = h.join().expect("join");
+    assert!(
+        res.is_err(),
+        "锁内重读到更高版本必须拒绝（守卫不得被锁外检查时序绕过）"
+    );
+    let v: i64 = rusqlite_conn(&path)
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .expect("read back version");
+    assert_eq!(
+        v, 999,
+        "竞态输者不得把 user_version 盖回 LATEST（盖回 = 高版本构建下次 open 永久失败）"
+    );
+}
+
 fn rusqlite_conn(path: &std::path::Path) -> rusqlite::Connection {
     rusqlite::Connection::open(path).expect("raw conn")
 }

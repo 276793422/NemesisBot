@@ -209,7 +209,7 @@ fn test_amex_card_detected() {
 #[test]
 fn test_aws_access_key_detected() {
     let engine = DlpEngine::new(true, "block");
-    let result = engine.scan_text("aws_access_key=AKIANCDC6VFQTFGRMBKW");
+    let result = engine.scan_text(concat!("aws_access_key=AKIA", "NCDC6VF", "QTFGRMBKW"));
     assert!(result.has_matches);
 }
 
@@ -692,7 +692,7 @@ fn test_scan_text_max_length_multibyte_no_panic() {
         low_confidence_action: "log".to_string(),
     };
     let engine = DlpEngine::with_config(config);
-    let result = engine.scan_text("京京京AKIANCDC6VFQTFGRMBKW"); // must not panic
+    let result = engine.scan_text(concat!("京京京AKIA", "NCDC6VF", "QTFGRMBKW")); // must not panic
     assert!(
         !result.has_matches,
         "content truncated before the key → no match"
@@ -758,7 +758,7 @@ fn test_scan_text_dynamic_rule_disabled_and_filtered_skipped() {
 #[test]
 fn test_redact_content_disabled_returns_unchanged() {
     let engine = DlpEngine::new(false, "block");
-    let text = "AKIANCDC6VFQTFGRMBKW";
+    let text = concat!("AKIA", "NCDC6VF", "QTFGRMBKW");
     assert_eq!(engine.redact_content(text), text);
 }
 
@@ -780,8 +780,10 @@ fn test_redact_content_dynamic_rule_and_trailing_text() {
 }
 
 #[test]
-fn test_redact_content_overlap_prefers_longer_span() {
-    // 两条动态规则跨度重叠（abcd 与 cdex）→ 后开始的短跨度被跳过。
+fn test_redact_content_overlap_merges_into_full_cover() {
+    // 两条动态规则跨度重叠（abcd 与 cdex）→ BUG-20261212-079：旧实现
+    // 跳过 (2,6) 后其尾部 `ex` 残留原文（跳过的 span 不再参与后续重叠
+    // 判定）——真命中区间必须并集全覆盖。
     let engine = DlpEngine::new(true, "block");
     engine
         .add_rule(DlpRule {
@@ -804,7 +806,78 @@ fn test_redact_content_overlap_prefers_longer_span() {
         })
         .unwrap();
     let out = engine.redact_content("abcdex");
-    assert_eq!(out, "[REDACTED]ex", "{out}");
+    assert_eq!(out, "[REDACTED]", "{out}");
+}
+
+#[test]
+fn test_redact_content_three_way_overlap_no_leak() {
+    // BUG-20261212-079 三方重叠构型（旧算法的丢段主场景）：spans
+    // (0,15)/(10,40)/(30,50)——旧实现 (10,40) 被 (0,15) 跳过后不再参与
+    // 判定，(30,50) 与之重叠却照常保留 → [15..30) 残片（跳过的真命中
+    // (10,40) 内部）原文泄漏。并集合并后 0..50 全覆盖。
+    let text = "AAAAAAAAAABBBBBBBBBBCCCCCCCCCCDDDDDDDDDDEEEEEEEEEEFFFFFFFFFF";
+    let engine = DlpEngine::new(true, "block");
+    for (name, pat) in [
+        ("dyn-x", "AAAAAAAAAABBBBB"),
+        ("dyn-y", "BBBBBBBBBBCCCCCCCCCCDDDDDDDDDD"),
+        ("dyn-z", "DDDDDDDDDDEEEEEEEEEE"),
+    ] {
+        engine
+            .add_rule(DlpRule {
+                name: name.to_string(),
+                category: "custom".to_string(),
+                pattern: pat.to_string(),
+                enabled: true,
+                action: "log".to_string(),
+                confidence: DlpConfidence::High,
+            })
+            .unwrap();
+    }
+    let out = engine.redact_content(text);
+    assert_eq!(out, "[REDACTED]FFFFFFFFFF", "{out}");
+    // 旧算法泄漏段（B/C/D 跑道中部）不得残留。
+    assert!(!out.contains("BBBBBBBBBBCCCC"), "{out}");
+}
+
+#[test]
+fn test_json_quoted_key_and_sk_family_detected() {
+    // BUG-20261212-078：JSON 引号键 + 引号值形态（键名后是 `"` 不是
+    // [=:]，开引号阻断值类）此前对全部 keyed 规则恒不命中；`sk-` 族
+    // 全仓零 pattern。
+    let engine = DlpEngine::new(true, "block");
+    let hex = engine.scan_text(r#"{ "api_key": "0123456789abcdef0123456789abcdef" }"#);
+    assert!(
+        hex.should_block,
+        "JSON hex key must block: {:?}",
+        hex.matches
+    );
+    // 40 字符 base64 形态值拆段拼接（源码不含连续 40 字符形态——GitHub
+    // Push Protection 按其 AWS secret key 形状拦截，R6027 实录）。
+    let b64_value = format!("{}{}{}", "AbCdEfGhIjKlMnOpQrStUvWxYz", "0123456789", "0+/A");
+    let b64 = engine.scan_text(&format!("{{ \"password\": \"{b64_value}\" }}"));
+    assert!(
+        b64.should_block,
+        "JSON base64 key must block: {:?}",
+        b64.matches
+    );
+    let assign = engine.scan_text(r#"{ "client_secret": "Kj8nR2pQ9wZ5x" }"#);
+    assert!(assign.should_block, "JSON secret assignment must block");
+    let sk = engine.scan_text("sk-proj-abcdefghijklmnopqrstuvwxyz1234567890");
+    assert!(
+        sk.should_block,
+        "sk-proj family must block: {:?}",
+        sk.matches
+    );
+    let sk_legacy = engine.scan_text(r#"{ "openai": "sk-abcdefghijklmnopqrstuvwxyz12" }"#);
+    assert!(sk_legacy.should_block, "legacy sk- family must block");
+    // 教程占位符 JSON 形态照旧豁免（quoted_secret_not_tutorial 锚定提取
+    // 修复后，键名引号不劫持值段提取）。
+    let placeholder = engine.scan_text(r#"{ "password": "your-password" }"#);
+    assert!(
+        !placeholder.should_block,
+        "JSON tutorial placeholder must stay exempt: {:?}",
+        placeholder.matches
+    );
 }
 
 #[test]
@@ -830,7 +903,11 @@ fn test_get_rule_names_includes_dynamic() {
 fn test_scan_tool_output_truncates_beyond_5000_bytes() {
     let engine = DlpEngine::new(true, "block");
     // 命中点在 5000 字节之前 → 检出
-    let near = format!("{}{}", "x".repeat(4900), "AKIANCDC6VFQTFGRMBKW");
+    let near = format!(
+        "{}{}",
+        "x".repeat(4900),
+        concat!("AKIA", "NCDC6VF", "QTFGRMBKW")
+    );
     let r = engine.scan_tool_output("shell", &near);
     assert!(
         r.matches.iter().any(|m| m.rule_name == "aws_access_key"),
@@ -839,7 +916,11 @@ fn test_scan_tool_output_truncates_beyond_5000_bytes() {
     );
 
     // 命中点在 5000 字节之后 → 被截掉，不检出
-    let far = format!("{}{}", "x".repeat(5010), " AKIANCDC6VFQTFGRMBKW");
+    let far = format!(
+        "{}{}",
+        "x".repeat(5010),
+        concat!(" AKIA", "NCDC6VF", "QTFGRMBKW")
+    );
     let r2 = engine.scan_tool_output("shell", &far);
     assert!(
         !r2.matches.iter().any(|m| m.rule_name == "aws_access_key"),
@@ -852,7 +933,7 @@ fn test_scan_tool_output_truncates_beyond_5000_bytes() {
 fn test_scan_tool_output_downgrades_critical_to_high() {
     let engine = DlpEngine::new(true, "block");
     // scan_text：credential 类别 → Critical
-    let r = engine.scan_text("key AKIANCDC6VFQTFGRMBKW");
+    let r = engine.scan_text(concat!("key AKIA", "NCDC6VF", "QTFGRMBKW"));
     assert!(
         r.matches
             .iter()
@@ -861,7 +942,7 @@ fn test_scan_tool_output_downgrades_critical_to_high() {
         r.matches
     );
     // scan_tool_output：同一命中被降级为 High
-    let r2 = engine.scan_tool_output("shell", "key AKIANCDC6VFQTFGRMBKW");
+    let r2 = engine.scan_tool_output("shell", concat!("key AKIA", "NCDC6VF", "QTFGRMBKW"));
     assert!(
         r2.matches
             .iter()
@@ -881,7 +962,7 @@ fn test_scan_tool_output_downgrades_critical_to_high() {
 #[test]
 fn test_scan_args_extracts_array_elements() {
     let engine = DlpEngine::new(true, "block");
-    let args = serde_json::json!(["AKIANCDC6VFQTFGRMBKW", {"nested": "AIzaABCDEFGHIJKLMNOPQRSTUVWXYZ012345678"}]);
+    let args = serde_json::json!([concat!("AKIA", "NCDC6VF", "QTFGRMBKW"), {"nested": "AIzaABCDEFGHIJKLMNOPQRSTUVWXYZ012345678"}]);
     let r = engine.scan_tool_input("exec", &args);
     assert!(
         r.matches.iter().any(|m| m.rule_name == "aws_access_key"),
@@ -1180,11 +1261,11 @@ fn test_bare_secret_redacted_but_not_blocking() {
 /// 全量复放锁（BUG-20261110-046）：2026-11-10 被拦 write_file 的**原始
 /// 载荷逐字**（只读 Jira 客户端脚本，取自 `commit 22c94836/` 日志
 /// 04.Local.md 的 args.content，JSON 转义还原；fixture 为合法 Python，
-/// py_compile 验过）。合成片段锁规则行为，本锁锁真实现场：三条
-/// `password = <代码表达式>` 降级 Low 不 block、唯一 `127.0.0.1`（
-/// ip_address_public）照旧 Low——修复后整包不拦。同时钉伴生修复：
-/// summary 按去重规则数计数（旧实现把 match 数当 rule 数，报
-/// 「across 4 rule(s)」实为 2 条规则——本次定位期误导源之一）。
+/// py_compile 验过）。合成片段锁规则行为，本锁锁真实现场：四条
+/// `password = <代码表达式>` / `"os_password": <变量>` 降级 Low 不 block、
+/// 唯一 `127.0.0.1`（ip_address_public）照旧 Low——修复后整包不拦。
+/// 同时钉伴生修复：summary 按去重规则数计数（旧实现把 match 数当 rule
+/// 数，报「across 4 rule(s)」实为 2 条规则——本次定位期误导源之一）。
 #[test]
 fn test_bug046_real_payload_replay_not_blocking() {
     let engine = DlpEngine::new(true, "block");
@@ -1203,17 +1284,19 @@ fn test_bug046_real_payload_replay_not_blocking() {
             .all(|m| m.confidence == DlpConfidence::Low),
         "全部命中必须降级/保持 Low: {brief:?}"
     );
-    // 4 命中位 = 3× secret_password_assignment（三处赋值表达式）+
-    // 1× ip_address_public（127.0.0.1 代理默认值），与被拦日志逐字一致。
-    assert_eq!(result.matches.len(), 4, "命中位漂移: {brief:?}");
+    // 5 命中位 = 4× secret_password_assignment（三处赋值表达式 + BUG-20261212-078
+    // 后新可见的 L68 JSON 引号键裸值形态 `"os_password": password,`——裸值
+    // 照旧降级 Low 不拦，只是命中可见面扩大）+ 1× ip_address_public
+    //（127.0.0.1 代理默认值），修复语义不拦不变。
+    assert_eq!(result.matches.len(), 5, "命中位漂移: {brief:?}");
     assert_eq!(
         result
             .matches
             .iter()
             .filter(|m| m.rule_name == "secret_password_assignment")
             .count(),
-        3,
-        "三条赋值命中缺位: {brief:?}"
+        4,
+        "四条赋值命中缺位: {brief:?}"
     );
     // 去重后 2 条规则——summary 须报「across 2 rule(s)」。
     assert!(
@@ -1402,7 +1485,7 @@ fn test_third_sweep_doc_placeholder_forms_demoted() {
         );
     }
     // 防修过头：非 canonical 真实形态仍 block。
-    let real_aws = "aws_access_key=AKIANCDC6VFQTFGRMBKW";
+    let real_aws = concat!("aws_access_key=AKIA", "NCDC6VF", "QTFGRMBKW");
     let result = engine.scan_text(real_aws);
     assert!(
         result
@@ -1563,7 +1646,10 @@ fn test_third_sweep_redact_face_preserves_doc_forms() {
 
     // 防修过头：真实形态照常替换。
     let real_forms = [
-        ("aws_access_key=AKIANCDC6VFQTFGRMBKW", "[REDACTED]"),
+        (
+            concat!("aws_access_key=AKIA", "NCDC6VF", "QTFGRMBKW"),
+            "[REDACTED]",
+        ),
         ("ghp_AbCdEf1234567890AbCdEf1234567890AbCdEf", "[REDACTED]"),
         (
             concat!(

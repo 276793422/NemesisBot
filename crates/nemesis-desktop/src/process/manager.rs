@@ -38,6 +38,14 @@ const RESULT_WAIT_GRACE_SECS: u64 = 60;
 /// window_data 不带 `timeout_seconds` 键时的回收基线（旧实现的 300s 行为）。
 const DEFAULT_RESULT_WAIT_BASE_SECS: u64 = 300;
 
+/// WS 鉴权 key 的陈旧回收年龄（秒）。
+///
+/// 子进程 spawn 后秒级内用 key 完成 WS 鉴权（服务端等待有界 AUTH_TIMEOUT）；
+/// `validate` 仅在连接鉴权时消费一次，条目此后即死数据。旧实现 generate 后
+/// 零回收（remove/revoke/cleanup 生产零调用）——gateway 长驻进程里每个
+/// 审批/仪表盘子进程都累积一条，无界增长。600s 为慢机握手裕量。
+const WS_KEY_MAX_AGE_SECS: u64 = 600;
+
 /// 从窗口数据推导回执通道的兜底回收时长（秒）。
 ///
 /// 通道寿命必须覆盖窗口自身的决策窗（`timeout_seconds`）：弹窗还开着而
@@ -619,6 +627,17 @@ impl ProcessManager {
                             drop(s);
 
                             ws_server.remove_connection(&id);
+                        }
+
+                        // BUG-20261210-038：回收陈旧 WS 鉴权 key
+                        // （generate 后零回收 → 无界累积泄漏）。必须
+                        // 在 tick 直下无条件跑——放死子进程循环内则
+                        // 无子死亡时永不回收。
+                        let swept_keys = ws_server
+                            .key_generator()
+                            .cleanup(Duration::from_secs(WS_KEY_MAX_AGE_SECS));
+                        if swept_keys > 0 {
+                            debug!("[ProcessManager] Swept {} stale WS auth keys", swept_keys);
                         }
                     }
                     _ = shutdown_rx.recv() => {

@@ -868,8 +868,19 @@ fn test_context_builder_build_messages_with_summary() {
     let tmp = tempfile::tempdir().unwrap();
     let builder = ContextBuilder::new(tmp.path());
     let messages = builder.build_messages(&[], "Previous summary", "Continue", "web", "c1", false);
-    assert_eq!(messages.len(), 2);
-    assert!(messages[0].content.contains("Previous summary"));
+    // BUG-20261212-046：摘要独立 user 轮（dd1e4039c 契约）——system 保持
+    // 字节不变不夹带 summary，摘要以「## Summary of Previous Conversation」
+    // 固定标题独立 user 轮紧随其后（wire 首个非 system 消息结构性为 user）。
+    // system + summary 轮 + current = 3。
+    assert_eq!(messages.len(), 3);
+    assert!(!messages[0].content.contains("Previous summary"));
+    assert_eq!(messages[1].role, "user");
+    assert!(
+        messages[1]
+            .content
+            .starts_with("## Summary of Previous Conversation\n\nPrevious summary")
+    );
+    assert_eq!(messages[2].content, "Continue");
 }
 
 #[test]

@@ -698,7 +698,8 @@ pub fn respawn_plan_chain(
 /// `board_issue plan`、autopilot `auto_plan`、项目 `auto_start` 四入口的
 /// 统一定义）。编排 = 团队经验检索（发起点定格）→ [`run_planner`] →
 /// 预览入 [`PLAN_CACHE`] + `board.plan_ready` 事件 → 旗标现读（true 则
-/// [`confirm_plan`] 发车 + 系统评论；失败保留预览转人工 + `board.plan_failed`）。
+/// [`confirm_plan`] 发车 + 系统评论；失败预览不保留转人工补建/重拆 +
+/// `board.plan_failed`）。
 ///
 /// 失败重试退避秒数（纯函数便于单测）：base × 2^(attempt-1)，封顶
 /// [`RETRY_BACKOFF_CAP_SECS`]。base=0 → 恒 0（立即重试）。
@@ -1765,16 +1766,18 @@ pub async fn execute_plan_chain(
         }
         Err(e) => {
             tracing::warn!(
-                "[Board] auto_confirm 发车失败 issue={}：{e}（保留预览，转人工确认）",
+                "[Board] auto_confirm 发车失败 issue={}：{e}（预览未保留，转人工补建/重拆）",
                 issue.id
             );
-            // 观测面：发车失败评论留痕（预览保留转人工，评论给入口指引）。
+            // 观测面：发车失败评论留痕（BUG-20261212-062：auto_confirm 臂
+            // 预览不落 PLAN_CACHE，失败后缓存无预览可确认——兜底=人工核对
+            // 已建子单后补建/重拆，不得指引不存在的确认入口）。
             let err_short: String = e.chars().take(200).collect();
             if let Err(ce) = store.add_comment(NewComment {
                 issue_id: issue.id,
                 author: Actor::system("board"),
                 content: format!(
-                    "⚠️ 拆解完成但自动发车失败：{err_short}（预览已保留，可人工确认派发）"
+                    "⚠️ 拆解完成但自动发车失败：{err_short}（预览未保留：请人工核对已建子单后补建或重拆）"
                 ),
                 parent_id: None,
                 ctype: CommentType::System,
@@ -1795,7 +1798,7 @@ pub async fn execute_plan_chain(
                 );
             }
             Err(format!(
-                "拆解完成但自动发车失败：{e}（预览已保留，可人工确认）"
+                "拆解完成但自动发车失败：{e}（预览未保留，请人工核对已建子单后补建或重拆）"
             ))
         }
     }

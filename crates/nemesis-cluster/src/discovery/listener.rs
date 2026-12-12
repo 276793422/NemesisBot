@@ -242,9 +242,12 @@ impl UdpListener {
                 // 静默截断（Windows WSAEMSGSIZE 按截断 / Linux 静默）→
                 // 解密或解析失败仅 DEBUG 线，形成「对端在发、本端永收」。
                 // 缓冲是接收线程单个复用的栈缓冲（非每包分配），扩容零
-                // 运行时成本；UDP 报文理论上限 64KB，近场大载荷 16K 留
-                // 4 倍余量。
-                const RECV_BUFFER_SIZE: usize = 16 * 1024;
+                // 运行时成本。
+                // BUG-20261212-074：16K → 64K——UDP 报文理论上限 65507B
+                // < 64KB，满规格缓冲后合法 announce（大 roster 载荷）不再
+                // 触发任何平台的截断/报错面；64KB 栈缓冲在单线程复用下
+                // 成本可忽略。
+                const RECV_BUFFER_SIZE: usize = 64 * 1024;
                 let mut buf = [0u8; RECV_BUFFER_SIZE];
                 while running.load(Ordering::SeqCst) {
                     match socket.recv_from(&mut buf) {
@@ -328,6 +331,25 @@ impl UdpListener {
                         Err(ref e) if e.kind() == io::ErrorKind::ConnectionReset => {
                             tracing::debug!(
                                 "discovery listener: transient WSAECONNRESET consumed, continuing"
+                            );
+                            continue;
+                        }
+                        // BUG-20261212-074：Windows 超长数据报（> 缓冲尺寸）
+                        // 让 recv_from 返回 WSAEMSGSIZE(10040)——std 的
+                        // decode_error_kind 未映射该码，落
+                        // ErrorKind::Uncategorized，旧逻辑把它当致命错误
+                        // break = 接收线程死亡（发现层单耳失聪直到重启）。
+                        // 尺寸错误发生在解密之前，无需 token 的单个垃圾
+                        // 超长包即可永久 DoS 发现面。消费掉（该包丢弃）
+                        // 继续接收——发送侧无尺寸守卫，合法大 roster 载荷
+                        // 同样能触发。64KB 缓冲下常规报文不再命中此臂
+                        // （65507 < 65536），保留作 IPv6 jumbogram 等超规格
+                        // 形态的兜底。Unix 无此错误形态（内核静默截断），
+                        // 分支恒不命中。
+                        Err(ref e) if e.raw_os_error() == Some(10040) => {
+                            tracing::debug!(
+                                os_code = e.raw_os_error(),
+                                "discovery listener: oversized datagram (WSAEMSGSIZE) consumed, continuing"
                             );
                             continue;
                         }

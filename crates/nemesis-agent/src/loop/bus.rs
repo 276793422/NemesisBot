@@ -1,6 +1,6 @@
 //! 总线消费环：is_internal_channel、BUSY_MESSAGE、parse_concurrent_mode、SessionBusyTracker、new_bus/run_bus 系、stop/is_running、spawn_turn_task、finish_message、dispatch_continuation、emit_observer_sync。
 //!
-//! P1 自 `loop.rs` 物理搬迁（docs/PLAN/2026-09-23_agentloop-god-object-decomposition.md §3.2）；语义零变化。
+//! P1 自 `loop.rs` 物理搬迁（docs/REPORT/2026-09-23_agentloop-god-object-decomposition.md §3.2）；语义零变化。
 #[cfg(not(target_os = "linux"))]
 use super::prelude::*;
 use super::*;
@@ -471,6 +471,7 @@ impl AgentLoop {
         let task_response = output_rescan::rescan_tool_output(
             self.security.security_plugin.as_deref(),
             "cluster_continuation",
+            &msg.session_key,
             msg.content.clone(),
         );
         #[cfg(not(feature = "security"))]
@@ -1253,6 +1254,7 @@ impl AgentLoop {
             chat_guard_scan::guard_chat_outbound(
                 self.security.security_plugin.as_deref(),
                 self.current_chat_scan().1,
+                &msg.session_key,
                 response,
             )
         } else {
@@ -1280,6 +1282,7 @@ impl AgentLoop {
             if after == before {
                 chat_guard_scan::semantic_review_outbound(
                     self.security.security_plugin.as_deref(),
+                    &msg.session_key,
                     after,
                 )
                 .await

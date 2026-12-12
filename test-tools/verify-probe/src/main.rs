@@ -1,7 +1,7 @@
 //! verify-probe（诚实边界收口 ③a，2026-10-19）：delegate 实机验收的
 //! 预检探针 + 验收驱动 + nic 自检。
 //!
-//! 3a 产出物（计划：`docs/PLAN/2026-10-19_诚实边界收口三步计划.md` §3a）：
+//! 3a 产出物（计划：`docs/REPORT/2026-10-19_诚实边界收口三步计划.md` §3a）：
 //! - 预检探针：`delegate-probe`（CLI 在场/版本/auth 信息面）+ `nic`
 //!   （网卡/网段自检）。
 //! - 验收驱动：`delegate-roundtrip`（真实 CLI 往返 + stop 树杀无孤儿）+

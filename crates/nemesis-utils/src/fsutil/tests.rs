@@ -4,8 +4,8 @@ use std::fs;
 
 use super::{
     read_config_string, remove_dir_all_resilient, remove_dir_all_retry, remove_dir_all_retry_async,
-    remove_dir_retry, remove_file_resilient, remove_file_resilient_async, remove_file_retry,
-    remove_file_retry_async,
+    remove_dir_resilient, remove_dir_resilient_async, remove_dir_retry, remove_file_resilient,
+    remove_file_resilient_async, remove_file_retry, remove_file_retry_async,
 };
 
 #[test]
@@ -118,6 +118,32 @@ fn dir_retry_removes_empty_dir_only() {
     assert!(non_empty.join("live.txt").exists(), "内容不得被带走");
     // 目录缺席：NotFound 视为成功（幂等）。
     remove_dir_retry(&empty).unwrap();
+}
+
+// remove_dir_resilient 清理类变体（BUG-20261210-028）：与目录树版对称——
+// 存在的空壳删掉报 true，缺席幂等（NotFound 不算失败）；非空即败护栏
+// 由 remove_dir_retry 用例钉住，此处不重复。
+#[test]
+fn dir_resilient_removes_empty_dir_and_reports_true() {
+    let tmp = tempfile::tempdir().unwrap();
+    let empty = tmp.path().join("stale-shell");
+    fs::create_dir(&empty).unwrap();
+    assert!(remove_dir_resilient(&empty));
+    assert!(!empty.exists());
+    // 缺席幂等：清理类调用点 NotFound 不算失败。
+    assert!(remove_dir_resilient(&empty));
+}
+
+// async 单层目录包装面（BUG-20261210-028）：spawn_blocking 转发同步实现，
+// 形态对称 async 目录树版。
+#[tokio::test]
+async fn async_dir_resilient_removes_empty_dir_and_reports_true() {
+    let tmp = tempfile::tempdir().unwrap();
+    let empty = tmp.path().join("stale-shell");
+    fs::create_dir(&empty).unwrap();
+    assert!(remove_dir_resilient_async(&empty).await);
+    assert!(!empty.exists());
+    assert!(remove_dir_resilient_async(&empty).await);
 }
 
 // 重试恢复面（BUG-20261123-018）：AV/索引器瞬时句柄的零依赖模拟——std

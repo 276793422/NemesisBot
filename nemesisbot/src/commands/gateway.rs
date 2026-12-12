@@ -383,6 +383,25 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
         );
     }
 
+    // webchat 进程内通道装配（M1.5 D3；2026-12-11 顺序根修）：arm 必须
+    // 先于一切 provider 装配点——GatewayCtx::assemble 的 workflow/security
+    // lane、init_agent 的主 provider、init_post_agent 的 SSE/persona lane
+    // 都在本点之后创建 webchat 条目的 provider。此前 arm 落在
+    // init_post_agent 尾部（agent 装配之后）→ 默认 webchat 模型启动即绑
+    // NullProvider，每轮诚实报「未配置模型…启动时装配失败原因: webchat
+    // 通道仅在 gateway 进程可用」。arm 本身零副作用（只读 config.toml 与
+    // 适配器清单；浏览器懒 spawn）；纯中继模式无 chat 面，跳过。
+    #[cfg(feature = "webchat")]
+    if !relay && !quic_relay {
+        // 本点早于 logger 初始化（tracing 事件会蒸发）——与上方陈旧锁
+        // WARN 同款 eprintln 形态；ctx:488 的「Provider config validated」
+        // 是装配面吃到的下游旁证。
+        match crate::webchat_gateway::arm(&crate::common::resolve_home(local)) {
+            Ok(()) => eprintln!("[gateway] webchat lane armed (pre-assembly)"),
+            Err(e) => eprintln!("[gateway] WARN: webchat lane 未装配: {e}"),
+        }
+    }
+
     // Phase （计划）：Steps 1–9b（PB-0 bootstrap + PB-1 单例预装配）
     // 收敛为 GatewayCtx::assemble（gateway/ctx.rs）。`--relay` / `--quic-relay`
     // 纯中继早退在 assemble 内部处理（None → 直接 Ok 返回；run_relay /

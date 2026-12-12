@@ -9,7 +9,7 @@ const emit = defineEmits<{
 }>()
 
 // feature 门控（customize 前端同步裁剪惯例，与 router/index.ts / Sidebar 同源：
-// VITE_FEATURE_X === 'false' = 后端裁掉，tab 一并隐藏；缺省 = 开）。
+// VITE_FEATURE_<KEY> === 'false' = 后端裁掉，tab 一并隐藏；缺省 = 开）。
 // BUG-20261202-007：此前 search/audit/chain/ledger 四 tab 无门控——minimal-iot
 // 等裁剪构建（history-search/security/connectors=false）下 WSAPI 命令未编译，
 // 点进即报「命令不存在」。

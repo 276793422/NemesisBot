@@ -20,8 +20,8 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_PROTECTION_FLAGS,
-    VirtualAllocEx, VirtualFreeEx, VirtualProtectEx,
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_PROTECTION_FLAGS, VirtualAllocEx, VirtualFreeEx, VirtualProtectEx,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessA, IsWow64Process, PROCESS_INFORMATION, ResumeThread, STARTUPINFOA,
@@ -406,6 +406,24 @@ fn restore_ep_protection(hp: HANDLE, oep: u64, old_prot: PAGE_PROTECTION_FLAGS) 
     unsafe { VirtualProtectEx(hp, oep as *const _, 16, old_prot, &mut tmp) != 0 }
 }
 
+/// 收紧远程注入页保护 RWX → PAGE_EXECUTE_READ（EP 劫持 shellcode 页与
+/// ziwei attach 参数/stub 页两路共用的单一真相源）。
+///
+/// 页内容经 WriteProcessMemory 写入完成后，W 位不再有任何功能价值：
+/// shellcode/stub 无自修改（数据区 0x100/0x200、参数块只读），执行只需
+/// E 位；后续若需跨进程再写，WriteProcessMemory 自带临时保护调整，与页
+/// 常驻保护无关。RWX 私有提交是最典型的 EDR/AV 扫描特征面——与
+/// BUG-20261201-115 EP 页恢复同一纪律（该修复的横向排查曾把注入页以
+/// 「需要执行」为由排除，理由混淆 E 与 W：RX 同样可执行，BUG-20261211-030
+/// 推翻补齐）。
+///
+/// 尽力语义：失败返回 false 由调用方记 warn，不掩盖主结果（RWX 页功能
+/// 上仍正确，收紧失败只影响特征面）。
+fn tighten_remote_page_rx(hp: HANDLE, base: u64, size: usize) -> bool {
+    let mut old_prot: PAGE_PROTECTION_FLAGS = 0;
+    unsafe { VirtualProtectEx(hp, base as *const _, size, PAGE_EXECUTE_READ, &mut old_prot) != 0 }
+}
+
 fn inject_ep_hijack(hp: HANDLE, dll_path: &str) -> Result<(), InjectError> {
     unsafe {
         let oep = get_remote_oep(hp)?;
@@ -447,6 +465,14 @@ fn inject_ep_hijack(hp: HANDLE, dll_path: &str) -> Result<(), InjectError> {
                 return Err(InjectError::WriteShell(
                     std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32,
                 ));
+            }
+            // BUG-20261211-030：页内容写完即收紧 RWX→RX（W 位再无功能价值
+            // ——shellcode 无自修改、数据区只读；执行只需 E，RX 同样可执行）。
+            // BUG-20261201-115 的横向排查曾以「shellcode 需要执行」为由排除
+            // 本页——理由混淆 E 与 W，RWX 残留与 EP 页同性质（EDR/AV 特征面）。
+            // 尽力语义：收紧失败仅 warn，不影响注入功能（RWX 功能上仍正确）。
+            if !tighten_remote_page_rx(hp, base_addr, 0x1000) {
+                tracing::warn!("注入页 RWX→RX 收紧失败，页残留可写（特征面）");
             }
 
             // EP 首 12 字节改成 mov rax,base; jmp rax

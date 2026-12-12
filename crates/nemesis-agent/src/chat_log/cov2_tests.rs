@@ -160,11 +160,12 @@ fn truncate_succeeds_with_legacy_residue() {
     delete_chat_log(&key);
 }
 
-/// 目标日志是目录 → rename 失败 → warn + 清 tmp + 返回 0（原文件保留）。
+/// 目标日志是目录 → pre-read 拒绝臂（Windows open 目录 Err）→
+/// usize::MAX 未生效哨兵（BUG-20261211-007）+ 原文件保留。
 /// 目录内塞守卫文件：Windows MoveFileEx(REPLACE_EXISTING) 偶发可替换
 /// **空**目录——非空目录确定性拒绝（同 cov_tests 硬化）。
 #[test]
-fn truncate_returns_zero_when_rename_target_is_dir() {
+fn truncate_rejects_when_log_path_is_dir() {
     let key = cov_key("trunc_rename");
     let path = log_path(&key);
     // 预清理对文件/目录都生效：上次运行中断可能在同路径留下**文件**
@@ -175,7 +176,7 @@ fn truncate_returns_zero_when_rename_target_is_dir() {
     fs::write(path.join("cov_guard"), b"x").unwrap();
 
     let rows = vec![serde_json::json!({"role":"user","content":"keep"})];
-    assert_eq!(truncate_chat_log_rows(&key, &rows), 0);
+    assert_eq!(truncate_chat_log_rows(&key, &rows), usize::MAX);
     // 失败后原目标（目录 + 守卫文件）原封不动——helper 原子性契约的
     // 失败臂：要么原样、要么截断后完好，绝不半截。
     assert!(path.join("cov_guard").exists(), "失败后原目标不得被动过");

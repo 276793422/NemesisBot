@@ -186,6 +186,7 @@ pub(crate) fn data_residency_gate(
     policy: &nemesis_config::DataResidencyPolicy,
     cfg: Option<&serde_json::Value>,
     active_model: &str,
+    session_key: &str,
     text: &str,
 ) -> Option<String> {
     use nemesis_types::capability::{RequestSensitivity, resolve_model_region};
@@ -241,7 +242,7 @@ pub(crate) fn data_residency_gate(
     nemesis_security::alert::emit(
         nemesis_security::AlertKind::CrossBorderAttempt,
         nemesis_security::AlertLevel::High,
-        "",
+        session_key,
         "chat_inbound",
         summary,
     );
@@ -265,6 +266,7 @@ pub(crate) fn data_residency_gate(
 pub(crate) fn guard_chat_outbound(
     plugin: Option<&SecurityPlugin>,
     mode: ChatScanMode,
+    session_key: &str,
     content: String,
 ) -> String {
     let Some(plugin) = plugin else {
@@ -274,7 +276,12 @@ pub(crate) fn guard_chat_outbound(
         // Redact 臂整段走工具出侧同款入口层（rescan_pair + 命中审计链
         // 台账单一真相源——rescan_pair 摘要上浮后入口层职责，BUG 对齐
         // 合并语义）；Off/Log 观测臂仍走 _with 纯组装核。
-        return super::output_rescan::rescan_tool_output(Some(plugin), "chat_outbound", content);
+        return super::output_rescan::rescan_tool_output(
+            Some(plugin),
+            "chat_outbound",
+            session_key,
+            content,
+        );
     }
     guard_chat_outbound_with(
         plugin.credential_scanner(),
@@ -394,6 +401,7 @@ pub(crate) fn injection_note_with(
 /// output_rescan 的 rules=[...] 更保守）。
 pub(crate) async fn semantic_review_outbound(
     plugin: Option<&SecurityPlugin>,
+    session_key: &str,
     content: String,
 ) -> String {
     let Some(plugin) = plugin else {
@@ -459,7 +467,7 @@ pub(crate) async fn semantic_review_outbound(
     nemesis_security::alert::emit(
         nemesis_security::AlertKind::OutputSemanticRisk,
         nemesis_security::AlertLevel::High,
-        "",
+        session_key,
         "chat_outbound",
         summary.clone(),
     );
@@ -585,7 +593,7 @@ pub(crate) async fn content_safety_outbound(
     nemesis_security::alert::emit(
         nemesis_security::AlertKind::ContentSafetyHit,
         nemesis_security::AlertLevel::High,
-        "",
+        session_key,
         "chat_outbound",
         summary.clone(),
     );

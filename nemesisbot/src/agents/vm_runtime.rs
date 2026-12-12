@@ -1344,7 +1344,14 @@ impl VmSupervisor {
         //（流即弃——execute_persistent 每次调用独立握手）；超时 = 启动失败
         //（停机 + 回冷），不带着没就绪的 VM 出这个函数。预算 = config
         // `executor.vm.ready_budget_secs` 现读（缺省 240，- 配置化）。
-        let ready_budget = Duration::from_secs(settings.ready_budget_secs);
+        // BUG-20261210-036：消费点上界钳制兜底（validate loud 拒绝超界，
+        // 此处 min 防未过 validate 的构造路径）——u64 巨值在 Instant 算术
+        // 溢出 panic（BUG-20261114-057/20261116-001 同面）。
+        let ready_budget = Duration::from_secs(
+            settings
+                .ready_budget_secs
+                .min(crate::common::MAX_TICK_INTERVAL_SECS),
+        );
         let deadline = tokio::time::Instant::now() + ready_budget;
         loop {
             match auth_handshake(vm.agent_addr, &record.token, Duration::from_secs(5)).await {

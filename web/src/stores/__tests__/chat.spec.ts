@@ -843,6 +843,94 @@ describe('chat store A1/A2/②③ history-vs-live merge', () => {
     expect(store.messages[0].work).toEqual(serverWork)
   })
 
+  // --- BUG-20261210-037 批次后行种子：批次=视图严格前缀形态不再整批重复 ---
+
+  it('BUG-20261210-037①: batch strict prefix of view (post-snapshot live tail) claims instead of duplicating', () => {
+    const store = useChatStore()
+    // 在飞窗形态：q1/a1 已落盘且经 live 帧渲染，q-live 是拉取在飞窗内
+    // 落盘的乐观行（快照里没有）。旧逻辑首对比失配 + 批次内无校验行 →
+    // 零认领前置 → q1/a1 整批重复。
+    store.addMessage({ role: 'user', content: 'q1', timestamp: 't', optimistic: true })
+    store.addMessage({ role: 'assistant', content: 'a1', timestamp: 't', seq: 3 })
+    store.addMessage({ role: 'user', content: 'q-live', timestamp: 't', optimistic: true })
+    const claimed = store.mergeHistoryTail(
+      [
+        { role: 'user', content: 'q1', timestamp: 'srv' },
+        { role: 'assistant', content: 'a1', timestamp: 'srv' },
+      ],
+      null,
+    )
+    expect(claimed).toBe(2)
+    expect(store.messages.map(m => m.content)).toEqual(['q1', 'a1', 'q-live'])
+    expect(store.messages.filter(m => m.content === 'q1')).toHaveLength(1)
+  })
+
+  it('BUG-20261210-037②: rows beyond the batch window stay in place, prefix inserts between', () => {
+    const store = useChatStore()
+    // 视图更旧行（x0）超出批次窗口（全量拉取也是尾窗）、批次 q1 是视图
+    // 丢帧行——种子锚定 a1 后行走认领 a1，q1 走更旧前缀插入，x0 与
+    // 批次后行 q-live 原位保留。
+    store.addMessage({ role: 'user', content: 'x0', timestamp: 't' })
+    store.addMessage({ role: 'assistant', content: 'a1', timestamp: 't', seq: 3 })
+    store.addMessage({ role: 'user', content: 'q-live', timestamp: 't', optimistic: true })
+    const claimed = store.mergeHistoryTail(
+      [
+        { role: 'user', content: 'q1', timestamp: 'srv' },
+        { role: 'assistant', content: 'a1', timestamp: 'srv' },
+      ],
+      5,
+    )
+    expect(claimed).toBe(1)
+    expect(store.messages.map(m => m.content)).toEqual(['x0', 'q1', 'a1', 'q-live'])
+    expect(store.messages.map(m => m.rowIndex)).toEqual([undefined, 5, 6, undefined])
+  })
+
+  it('BUG-20261210-037③: transient receipts in the post-batch tail preserved, seed scan skips them', () => {
+    const store = useChatStore()
+    // 批次后行区里夹瞬态回执：种子扫描跳过瞬态锚定到 a1，瞬态与乐观行
+    // 一起保留在重建结果尾部。
+    store.addMessage({ role: 'user', content: 'q1', timestamp: 't', optimistic: true })
+    store.addMessage({ role: 'assistant', content: 'a1', timestamp: 't', seq: 3 })
+    store.addMessage(frame('assistant', '⏳ 正在处理…', false))
+    store.addMessage({ role: 'user', content: 'q-live', timestamp: 't', optimistic: true })
+    store.mergeHistoryTail(
+      [
+        { role: 'user', content: 'q1', timestamp: 'srv' },
+        { role: 'assistant', content: 'a1', timestamp: 'srv' },
+      ],
+      null,
+    )
+    expect(store.messages.map(m => m.content)).toEqual([
+      'q1',
+      'a1',
+      '⏳ 正在处理…',
+      'q-live',
+    ])
+  })
+
+  it('BUG-20261210-037④: batch tail absent from view (mixed divergence) keeps conservative prepend', () => {
+    const store = useChatStore()
+    // 批次尾 a1 不在视图（断线窗口丢帧）且视图尾 x-live 是批次后行——
+    // 种子锚定失败 → 维持零认领保守前置（现状语义，宁可不删不错删）。
+    store.addMessage({ role: 'user', content: 'q1', timestamp: 't' })
+    store.addMessage({ role: 'assistant', content: 'x-live', timestamp: 't', seq: 9 })
+    store.mergeHistoryTail(
+      [
+        { role: 'user', content: 'q0', timestamp: 'srv' },
+        { role: 'user', content: 'q1', timestamp: 'srv' },
+        { role: 'assistant', content: 'a1', timestamp: 'srv' },
+      ],
+      null,
+    )
+    expect(store.messages.map(m => m.content)).toEqual([
+      'q0',
+      'q1',
+      'a1',
+      'q1',
+      'x-live',
+    ])
+  })
+
   // --- ③ consumeReplayRow：sync 补拉的环事件认领本地未确认形态 ---
 
   it('③ user replay event claims optimistic unconfirmed row and stamps seq', () => {
@@ -1159,5 +1247,112 @@ describe('chat store replaceMessages keepLiveState (缺陷 D)', () => {
     // 行照常替换（subagent 回复行进视图）。
     expect(store.messages).toHaveLength(3)
     expect(store.messages[2].content).toBe('子代理回复')
+  })
+})
+
+// （2026-12-10 会话列表实时状态显示）服务端忙/闲表——显示层专用，与
+// 发送闸 busyBySid 语义分离。事件管增量（session_busy SSE → setServerBusy），
+// 快照管基线（sessions.status → seedServerBusy）。
+
+describe('chat store serverBusy (会话列表实时状态)', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  it('starts idle and flips via setServerBusy', () => {
+    const store = useChatStore()
+    expect(store.isServerBusy('s1')).toBe(false)
+    store.setServerBusy('s1', true)
+    expect(store.isServerBusy('s1')).toBe(true)
+    store.setServerBusy('s1', false)
+    expect(store.isServerBusy('s1')).toBe(false)
+  })
+
+  it('ignores null/empty sid', () => {
+    const store = useChatStore()
+    // null sid 类型即合法（签名 string|null），此处验证运行时防御面不炸
+    store.setServerBusy(null, true)
+    expect(Object.keys(store.serverBusyBySid)).toHaveLength(0)
+  })
+
+  it('is idempotent on repeated flips (release 防御性重复发 false 无害)', () => {
+    const store = useChatStore()
+    store.setServerBusy('s1', false)
+    expect(store.isServerBusy('s1')).toBe(false)
+    store.setServerBusy('s1', true)
+    store.setServerBusy('s1', true)
+    expect(store.isServerBusy('s1')).toBe(true)
+  })
+
+  it('setServerBusy does not touch the send-gate busyBySid (语义分离)', () => {
+    const store = useChatStore()
+    store.setServerBusy('s1', true)
+    expect(store.isBusy('s1')).toBe(false)
+    store.setBusy('s1', true)
+    store.setServerBusy('s1', false)
+    expect(store.isBusy('s1')).toBe(true)
+  })
+
+  it('seedServerBusy bulk-merges the snapshot', () => {
+    const store = useChatStore()
+    store.setServerBusy('s1', true)
+    store.seedServerBusy({ s1: false, s2: true, s3: true })
+    expect(store.isServerBusy('s1')).toBe(false)
+    expect(store.isServerBusy('s2')).toBe(true)
+    expect(store.isServerBusy('s3')).toBe(true)
+  })
+
+  it('dropSessionState clears the server-busy entry for that session only', () => {
+    const store = useChatStore()
+    store.setServerBusy('s1', true)
+    store.setServerBusy('s2', true)
+    store.dropSessionState('s1')
+    expect(store.isServerBusy('s1')).toBe(false)
+    expect(store.isServerBusy('s2')).toBe(true)
+  })
+
+  it('dropAllSessionState clears the whole table (logout path)', () => {
+    const store = useChatStore()
+    store.setServerBusy('s1', true)
+    store.setServerBusy('s2', true)
+    store.dropAllSessionState()
+    expect(store.isServerBusy('s1')).toBe(false)
+    expect(store.isServerBusy('s2')).toBe(false)
+  })
+
+  // BUG-20261211-015：seed 携带请求发送时刻序号——发送之后才到达的事件
+  // 不得被陈旧快照回包压过（快照求值后 turn 收尾的 busy=false 事件先到、
+  // 回包后到 → 空闲会话徽标永久卡忙）。
+  it('seed skips entries with a fresher event than the seed send point', () => {
+    const store = useChatStore()
+    const seqAtSend = store.serverBusyEventSeq // 请求发送时刻（尚无事件）
+    store.setServerBusy('s1', true) // 发送后才到达的事件
+    store.seedServerBusy({ s1: false }, seqAtSend)
+    expect(store.isServerBusy('s1')).toBe(true) // 新事件胜出
+  })
+
+  it('seed still overwrites events older than the seed send point (resync 纠偏)', () => {
+    const store = useChatStore()
+    store.setServerBusy('s1', true) // 断线前的旧事件
+    const seqAtSend = store.serverBusyEventSeq // 重连后快照请求发送
+    store.seedServerBusy({ s1: false }, seqAtSend)
+    expect(store.isServerBusy('s1')).toBe(false) // 快照纠正陈旧事件值
+  })
+
+  it('seed without sentSeq keeps legacy overwrite behavior', () => {
+    const store = useChatStore()
+    store.setServerBusy('s1', true)
+    store.seedServerBusy({ s1: false })
+    expect(store.isServerBusy('s1')).toBe(false)
+  })
+
+  it('dropSessionState clears the event-arrival record too', () => {
+    const store = useChatStore()
+    const seqAtSend = store.serverBusyEventSeq // 请求发送时刻（尚无事件）
+    store.setServerBusy('s1', true) // 到达序号 > 发送时刻：seed 本会跳过
+    store.dropSessionState('s1') // 清表项 + 到达记录
+    store.seedServerBusy({ s1: true }, seqAtSend)
+    // 到达记录已清：守卫不再拦，快照值正常落表（若未清则跳过 → false 红）。
+    expect(store.isServerBusy('s1')).toBe(true)
   })
 })

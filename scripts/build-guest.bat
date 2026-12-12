@@ -57,19 +57,25 @@ echo ===== musl target install check =====
 REM Plain substring findstr (no /x): rustup emits LF-only lines and findstr
 REM exact-line options (/x, /b+/e) are unreliable on LF-only streams; target
 REM triples never contain each other, so substring is exact enough here.
+REM BUG-20261212-053: bare `rustup | findstr` pipes kill the whole script
+REM (rc 255) when rustup is missing - dump once, findstr the file per target.
+set "BG_TARGETS=%TEMP%\nb-bg-rustup-targets-%RANDOM%.tmp"
+rustup target list --installed 2>nul > "%BG_TARGETS%"
 for %%t in (%TARGETS%) do (
-    rustup target list --installed 2>nul | findstr /c:"%%t" >nul
+    findstr /c:"%%t" "%BG_TARGETS%" >nul 2>&1
     if errorlevel 1 (
         echo   installing %%t ...
         rustup target add %%t
         if errorlevel 1 (
             echo !! rustup target add %%t failed
+            del /q "%BG_TARGETS%" 2>nul
             exit /b 1
         )
     ) else (
         echo   ok: %%t installed
     )
 )
+del /q "%BG_TARGETS%" 2>nul
 
 REM ============================================
 REM Step 1.5: musl dependency-graph purity tripwire (BUG 2026-10-30)

@@ -39,22 +39,14 @@ fn dirs_home_dir() -> Option<PathBuf> {
         .ok()
         .map(PathBuf::from)
         .filter(|p| p.exists())
-        .or_else(|| {
-            // Fallback to dirs crate behavior
-            home::home_dir()
-        })
-}
-
-// Use the `home` crate if available, otherwise fall back to env vars.
-mod home {
-    use std::path::PathBuf;
-
-    pub fn home_dir() -> Option<PathBuf> {
-        std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .ok()
-            .map(PathBuf::from)
-    }
+        // BUG-20261211-004：fallback 必须落真源 dirs::home_dir()（workspace
+        // 单一真相源纪律，workspace Cargo.toml home-dir 段注释）。此前此处
+        // 是自写 `mod home` stub 重跑与首段完全相同的 env 链（唯一差异无
+        // exists filter）——HOME/USERPROFILE 缺失或设错时 fallback 永远
+        // 返回与首段相同的假路径（死分支，注释声称的「dirs crate behavior」
+        // 从未发生）。dirs crate Windows 走 SHGetKnownFolderPath、Unix 走
+        // getpwuid，env 全缺时仍能定位真实 home。
+        .or_else(dirs::home_dir)
 }
 
 // ---------------------------------------------------------------------------

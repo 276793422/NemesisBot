@@ -52,12 +52,16 @@ fn test_is_duplicate() {
 #[test]
 fn b032_should_dispatch_first_seen_then_duplicate() {
     let map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
-    assert!(QQChannel::should_dispatch(&map, "msg-a"), "首见放行");
-    assert!(!QQChannel::should_dispatch(&map, "msg-a"), "重复丢弃");
-    assert!(QQChannel::should_dispatch(&map, "msg-b"), "另一条放行");
+    let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    assert!(QQChannel::should_dispatch(&map, &seq, "msg-a"), "首见放行");
+    assert!(!QQChannel::should_dispatch(&map, &seq, "msg-a"), "重复丢弃");
+    assert!(
+        QQChannel::should_dispatch(&map, &seq, "msg-b"),
+        "另一条放行"
+    );
     // c2c / group 共表：同 ID 跨事件形态同样去重（同一消息不会合法地
     // 以两种事件类型重复投递）
-    assert!(!QQChannel::should_dispatch(&map, "msg-a"));
+    assert!(!QQChannel::should_dispatch(&map, &seq, "msg-a"));
     // 表内容：两条登记
     assert_eq!(map.read().len(), 2);
 }
@@ -65,10 +69,11 @@ fn b032_should_dispatch_first_seen_then_duplicate() {
 #[test]
 fn b032_should_dispatch_empty_id_always_passes() {
     let map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
+    let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     // 空 ID 恒放行：无键可查；若登记空键，全部无 ID 消息折叠成一条
-    assert!(QQChannel::should_dispatch(&map, ""));
-    assert!(QQChannel::should_dispatch(&map, ""));
-    assert!(QQChannel::should_dispatch(&map, ""));
+    assert!(QQChannel::should_dispatch(&map, &seq, ""));
+    assert!(QQChannel::should_dispatch(&map, &seq, ""));
+    assert!(QQChannel::should_dispatch(&map, &seq, ""));
     // 空键不得污染表
     assert_eq!(map.read().len(), 0, "空 ID 不登记");
 }
@@ -83,10 +88,48 @@ fn b032_is_duplicate_delegates_to_shared_table() {
     };
     let (tx, _rx) = broadcast::channel(256);
     let ch = QQChannel::new(config, tx).unwrap();
-    assert!(QQChannel::should_dispatch(&ch.processed_ids, "msg-x"));
+    assert!(QQChannel::should_dispatch(
+        &ch.processed_ids,
+        &ch.processed_seq,
+        "msg-x"
+    ));
     assert!(
         ch.is_duplicate("msg-x"),
         "静态 helper 登记后实例方法必须可见"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261211-016 回归锁：去重表超限按插入序号淘汰（最旧出局、最新保留）。
+// 修复前 HashMap 迭代序随进程随机种子漂移，裸 keys().take(5000) 淘汰的是
+// 随机的一半——RESUMED 重放窗口内事件时新近记录可能被错杀（重复投递）。
+
+#[test]
+fn b016_overflow_evicts_oldest() {
+    let map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
+    let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    for i in 0..10001 {
+        let id = format!("m{i}");
+        assert!(
+            QQChannel::should_dispatch(&map, &seq, &id),
+            "首见 {id} 放行"
+        );
+    }
+    assert!(!map.read().contains_key("m0"), "最旧必须淘汰");
+    assert!(
+        !map.read().contains_key("m4999"),
+        "淘汰边界：第 5000 条出局"
+    );
+    assert!(
+        map.read().contains_key("m5000"),
+        "保留边界：第 5001 条起保留"
+    );
+    assert!(map.read().contains_key("m10000"), "最新必须保留");
+    assert_eq!(map.read().len(), 5001);
+    // 被淘汰的旧 msg_id（RESUMED 重放场景）重新登记放行
+    assert!(
+        QQChannel::should_dispatch(&map, &seq, "m0"),
+        "淘汰后首见再放行"
     );
 }
 

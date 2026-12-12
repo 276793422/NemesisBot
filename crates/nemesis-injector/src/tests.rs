@@ -247,3 +247,56 @@ fn restore_ep_protection_restores_previous_protection() {
         VirtualFree(page, 0, MEM_RELEASE);
     }
 }
+
+/// BUG-20261211-030 回归锁：tighten_remote_page_rx 必须真收紧——own-process
+/// 形态：VirtualAlloc RW 页 → 提成 RWX（模拟注入页写入完成态）→ 收紧 →
+/// VirtualQuery 断言页保护 = PAGE_EXECUTE_READ（E 保留执行、W 摘除）。
+/// 注入页写完即收紧与 BUG-20261201-115 EP 页恢复同一特征面纪律；旧判词
+/// 「shellcode 需要执行」混淆 E 与 W——RX 同样可执行。
+#[test]
+fn tighten_remote_page_rx_drops_write_access() {
+    use windows_sys::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree, VirtualQuery,
+    };
+    unsafe {
+        let page = VirtualAlloc(
+            std::ptr::null(),
+            0x1000,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        );
+        assert!(!page.is_null(), "VirtualAlloc 失败");
+        let cur = windows_sys::Win32::System::Threading::GetCurrentProcess();
+
+        // 模拟注入页写入完成态：提成 RWX
+        let mut old_prot: u32 = 0;
+        assert_ne!(
+            VirtualProtectEx(cur, page, 0x1000, PAGE_EXECUTE_READWRITE, &mut old_prot),
+            0,
+            "提成 RWX 失败"
+        );
+
+        assert!(
+            tighten_remote_page_rx(cur, page as u64, 0x1000),
+            "收紧必须成功"
+        );
+
+        let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        assert_ne!(
+            VirtualQuery(
+                page,
+                &mut mbi,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>()
+            ),
+            0,
+            "VirtualQuery 失败"
+        );
+        assert_eq!(
+            mbi.Protect, PAGE_EXECUTE_READ,
+            "页保护必须收紧为 PAGE_EXECUTE_READ（W 残留 = EDR/AV 特征面，执行只需 E）"
+        );
+
+        VirtualFree(page, 0, MEM_RELEASE);
+    }
+}

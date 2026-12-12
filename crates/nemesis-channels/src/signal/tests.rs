@@ -537,3 +537,37 @@ async fn b083_send_wire_v2_send_root_path_and_swagger_payload() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261211-016 回归锁：去重表超限按时间戳升序淘汰（最旧出局、最新保留）。
+// 修复前 HashMap 迭代序随进程随机种子漂移，裸 keys().take(5000) 淘汰的是
+// 随机的一半——长轮询重复投递窗口内新近记录可能被错杀（重复喂 agent）。
+
+#[test]
+fn b016_overflow_evicts_oldest_timestamps() {
+    let map = Arc::new(parking_lot::RwLock::new(HashMap::new()));
+    let base: i64 = 1_700_000_000_000;
+    for i in 0..10001i64 {
+        assert!(
+            SignalChannel::should_publish(&map, base + i),
+            "首见 ts {} 放行",
+            base + i
+        );
+    }
+    assert!(!map.read().contains_key(&base), "最旧必须淘汰");
+    assert!(
+        !map.read().contains_key(&(base + 4999)),
+        "淘汰边界：第 5000 条出局"
+    );
+    assert!(
+        map.read().contains_key(&(base + 5000)),
+        "保留边界：第 5001 条起保留"
+    );
+    assert!(map.read().contains_key(&(base + 10000)), "最新必须保留");
+    assert_eq!(map.read().len(), 5001);
+    // 被淘汰的旧时间戳（重复投递场景）重新登记放行
+    assert!(
+        SignalChannel::should_publish(&map, base),
+        "淘汰后首见再放行"
+    );
+}

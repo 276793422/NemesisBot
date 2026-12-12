@@ -552,13 +552,28 @@ async fn slash_plan_build_flip_and_publish_event() {
     assert_eq!(ev.chat_id(), "f1chat");
 
     // 大小写敏感：/Plan 不匹配切换臂（精确匹配），也不匹配任何内置命令
-    // （fallback None）→ 落正常消息准入，模式不翻转、事件不发布。
+    // （fallback None）→ 落正常消息准入，模式不翻转、ModeChanged 不发布。
+    // （2026-12-10 会话列表实时状态显示：准入走 try_acquire_session 会发
+    // SessionBusyChanged——忙/闲翻转事件面，不属于模式切换事件面。）
     assert!(matches!(
         al.gate_inbound(&inbound_msg("/Plan")),
         GateOutcome::Admitted(_)
     ));
     assert_eq!(al.mode(), crate::types::AgentMode::Build);
-    assert!(rx.try_recv().is_err(), "/Plan 不得发布事件");
+    match rx
+        .try_recv()
+        .expect("准入发布 SessionBusyChanged（忙/闲事件面）")
+    {
+        nemesis_types::agent::AgentEvent::SessionBusyChanged {
+            session_key, busy, ..
+        } => {
+            assert!(busy);
+            assert!(!session_key.is_empty());
+        }
+        other => panic!("除忙/闲翻转外不得有其他事件，实际 {}", other.kind()),
+    }
+    // 模式未翻转 → 无 ModeChanged。
+    assert!(rx.try_recv().is_err(), "/Plan 不得发布 ModeChanged");
 }
 
 // ---------------------------------------------------------------------------

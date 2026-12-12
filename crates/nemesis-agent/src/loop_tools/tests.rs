@@ -4456,7 +4456,9 @@ fn test_cluster_rpc_params_required_fields() {
     // Check property types
     assert_eq!(params["properties"]["target"]["type"], "string");
     assert_eq!(params["properties"]["message"]["type"], "string");
-    assert_eq!(params["properties"]["timeout"]["type"], "integer");
+    // timeout 属性已随 BUG-20261211-021 schema 对账移除（execute 不消费），
+    // 断言副本同步：不再期待 properties.timeout。
+    assert!(params["properties"].get("timeout").is_none());
 }
 
 // ===========================================================================

@@ -54,10 +54,14 @@ pub fn onboard_default(home: &Path, local: bool, mode: OnboardMode) -> anyhow::R
     // agent_charter.json（用途/场景/边界声明）种子落盘（已存在不覆盖
     // ——登记是用户意志，onboard 只补缺席）。purpose 留空引导填写；
     // 编辑面 = 直接改文件 / WSAPI charter.set / Dashboard。
+    // BUG-20261212-110：恒传 Seed——注释声称「已存在不覆盖」但 Cli 模式
+    // 下 write_if_absent 会覆写用户已填写的用途登记，自申报用途被模板
+    // 静默清零与登记语义矛盾；charter 是补缺席种子，与 Cli 的「恢复模板」
+    // 语义无关。
     {
         let charter_path = workspace_dir.join("config").join("agent_charter.json");
         let seed = crate::commands::charter_seed_json();
-        write_if_absent(&charter_path, seed, mode, "用途登记 charter");
+        write_if_absent(&charter_path, seed, OnboardMode::Seed, "用途登记 charter");
         if charter_path.exists() {
             println!(
                 "  Charter: {} —— 填写用途/场景/边界（read_only=true 建议 plan 模式）",
@@ -222,6 +226,13 @@ pub fn onboard_default(home: &Path, local: bool, mode: OnboardMode) -> anyhow::R
     // （见 Step 1 注）。
     let cluster_cfg_path = common::cluster_config_path(home);
     if !matches!(mode, OnboardMode::Seed) || !cluster_cfg_path.exists() {
+        // BUG-20261212-109（F6 折叠）：Cli re-onboard 会换掉 UDP 发现
+        // token——已配对节点的发现层密钥随之失效，诚实告知而不是静默换钥。
+        if matches!(mode, OnboardMode::Cli) && cluster_cfg_path.exists() {
+            println!(
+                "  Warning: re-onboard regenerates the cluster discovery token in config.cluster.json — existing peers paired with the old token need the new one"
+            );
+        }
         let mut cluster_cfg = serde_json::from_str::<serde_json::Value>(CONFIG_CLUSTER_DEFAULT)
             .expect("embedded CONFIG_CLUSTER_DEFAULT must be valid JSON (compile-time constant)");
         if let Some(obj) = cluster_cfg.as_object_mut() {
@@ -264,6 +275,13 @@ pub fn onboard_default(home: &Path, local: bool, mode: OnboardMode) -> anyhow::R
         let _ = std::fs::create_dir_all(&cluster_dir);
         let peers_path = cluster_dir.join("peers.toml");
         if !matches!(mode, OnboardMode::Seed) || !peers_path.exists() {
+            // BUG-20261212-109（F6 折叠）：Cli re-onboard 重新生成节点
+            // 身份（新 id）——既有集群会把本节点当成新成员，诚实告知。
+            if matches!(mode, OnboardMode::Cli) && peers_path.exists() {
+                println!(
+                    "  Warning: re-onboard regenerates the node identity (new id) in peers.toml — existing cluster members will see this node as a new member"
+                );
+            }
             let hostname = std::env::var("COMPUTERNAME")
                 .or_else(|_| std::env::var("HOSTNAME"))
                 .unwrap_or_else(|_| "node".to_string());
@@ -355,9 +373,12 @@ pub fn onboard_default(home: &Path, local: bool, mode: OnboardMode) -> anyhow::R
             .map(|p| p.join("eval_rules.readme.md"))
             .unwrap_or_else(|| rules_path.clone());
         if !readme_path.exists()
-            && let Err(e) = std::fs::write(
-                &readme_path,
-                include_str!("../../config/eval_rules.readme.md"),
+            && let Err(e) = nemesis_utils::write_file_atomic(
+                &readme_path.to_string_lossy(),
+                // BUG-20261212-055：原子写（同上方 eval_rules.json 先例）——
+                // 裸写失败残留空文件 = exists() 短路，重跑 onboard 不再补。
+                include_str!("../../config/eval_rules.readme.md").as_bytes(),
+                0o644,
             )
         {
             // 无成功话术可造假，但同族纪律：失败诚实报（BUG-20261122-035）。
@@ -497,7 +518,7 @@ pub fn onboard_default(home: &Path, local: bool, mode: OnboardMode) -> anyhow::R
             // 实际 token/host/port 未知，不冒充引导值：只有本轮确实执行
             // 了 seed 块（write_main_config=true）才展示引导凭据。
             println!("{}", web_interface_line(write_main_config));
-            println!("    WebSocket: ws://127.0.0.1:49001/ws");
+            println!("{}", ws_interface_line(write_main_config));
             println!();
             println!("  Next steps:");
             println!(
@@ -547,6 +568,17 @@ fn web_interface_line(credentials_seeded: bool) -> String {
         )
     } else {
         "    Web: 沿用既有 config.json（channels.web 段）".to_string()
+    }
+}
+
+/// WS 入口提示行（BUG-20261212-111：与 web_interface_line 同闸——073 的
+/// 漏网半边）。既有 config 被保留时端口未知，只有本轮确实 seed 了主配置
+/// 才展示引导端点字面量，不冒充引导值。
+fn ws_interface_line(credentials_seeded: bool) -> String {
+    if credentials_seeded {
+        "    WebSocket: ws://127.0.0.1:49001/ws".to_string()
+    } else {
+        "    WebSocket: 沿用既有 config.json（channels.web 段）".to_string()
     }
 }
 
@@ -835,6 +867,21 @@ pub fn onboard_template(
     } else {
         serde_json::json!({})
     };
+    // BUG-20261212-113：形状守卫——IndexMut 链在非对象值上 panic
+    // （顶层非对象 / security 段是数组或标量），诚实报错代替崩溃；
+    // security 段非对象时拒绝覆盖（用户的畸形配置不该被静默摧毁）。
+    if !raw.is_object() {
+        anyhow::bail!(
+            "config.json 顶层不是 JSON 对象，无法写入 security.level（{}）",
+            cfg_path.display()
+        );
+    }
+    if raw.get("security").is_some_and(|v| !v.is_object()) {
+        anyhow::bail!(
+            "config.json 的 security 段不是 JSON 对象，拒绝写入 security.level（请手工修正后重试：{}）",
+            cfg_path.display()
+        );
+    }
     raw["security"]["level"] = serde_json::json!(scenario.level_str());
     nemesis_utils::write_file_atomic(
         &cfg_path.to_string_lossy(),

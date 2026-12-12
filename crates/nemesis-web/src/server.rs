@@ -1073,12 +1073,10 @@ impl WebServer {
         // webhook 事件源（2026-11-16 事件源扩展 P1）：外部系统 POST 推送。
         // **token 即凭据**（/api/share/ 同款公开端点先例）——token 与
         // events.json webhook 规则精确匹配，404=无规则认领、503=泵未装配；
-        // events 关：路由整体退出编译。
+        // events 关：路由整体退出编译。路由构造（handler + 路由层 body 帽 +
+        // per-IP 限流）单一构造点在 handlers/events_webhook（BUG-20261212-091）。
         #[cfg(feature = "events")]
-        let router = router.route(
-            "/api/events/webhook/{token}",
-            axum::routing::post(crate::handlers::events_webhook::handle_events_webhook),
-        );
+        let router = router.merge(crate::handlers::events_webhook::production_route());
 
         // Swarm M3（§5.4/D6）：看板资产下载——公开端点（asset_token 即
         // 凭据，不认 dashboard token；token 随引用走，见 handlers/board_asset）。
@@ -3102,6 +3100,26 @@ pub async fn pump_agent_events(
                     }
                     continue;
                 }
+                // （2026-12-10 会话列表实时状态显示）会话忙/闲翻转 → SSE
+                // `session_busy` 全局广播（多窗口天然一致）。不入
+                // chat_event_log 环（瞬态态不入回放，防旧环帧重放漂过期
+                // 状态——重连基线走 `sessions.status` 快照重播种）；不走
+                // 默认 tool_event 路径；不发 WS push 定向房间——chat_id 在
+                // 状态转移函数处恒空串（cron/IM/其他窗口入口无法定位发起
+                // 连接），侧栏消费走 SSE 已覆盖多窗口一致性。
+                if let nemesis_types::agent::AgentEvent::SessionBusyChanged {
+                    session_key,
+                    busy,
+                    ..
+                } = &event
+                {
+                    let mut payload = serde_json::json!({ "busy": *busy });
+                    if let Some(sid) = dashboard_session_id(session_key) {
+                        payload["session_id"] = serde_json::Value::String(sid.to_string());
+                    }
+                    event_hub.publish("session_busy", payload);
+                    continue;
+                }
                 // （2026-12-04） LLM 请求发起元数据仅服务 WASM observer
                 // 事件泵，不推前端 WS / SSE、不入 chat_event_log 环（防污染
                 // 前端对话视图与补拉环）。
@@ -3523,7 +3541,7 @@ pub(crate) async fn auth_middleware(
             .into_response();
     }
     let token = extract_request_token(&req).unwrap_or_default();
-    // LLM 代理调用方 key 回落臂（docs/PLAN/2026-11-03_LLM代理调用方key管理.md）：
+    // LLM 代理调用方 key 回落臂（docs/REPORT/2026-11-03_LLM代理调用方key管理交付报告.md）：
     // 代理 key 匹配在主 token 校验**之前**——master token 为空 = allow-all 的
     // 文档化约定下，先查 key 才能保住代理调用方的身份归属。命中 = 白名单内
     // 代理 lane + enabled key + 恒时比对全过 → 注入 caller 身份放行（白名单

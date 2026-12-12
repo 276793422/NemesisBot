@@ -322,7 +322,9 @@ pub fn remove_shortcuts() -> (Vec<String>, Vec<(String, String)>) {
     if let Some(dir) = sm_dir
         && std::fs::read_dir(&dir).is_ok_and(|mut it| it.next().is_none())
     {
-        let _ = std::fs::remove_dir(&dir);
+        // BUG-20261210-028：unregister 一次性空壳剪除，无「下一拍重试」，
+        // 瞬时句柄走韧性退避。
+        nemesis_utils::fsutil::remove_dir_resilient(&dir);
     }
     out
 }

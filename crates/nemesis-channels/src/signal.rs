@@ -188,8 +188,12 @@ impl SignalChannel {
 
         // Simple cleanup: limit map size
         if m.len() > 10000 {
-            let keys: Vec<i64> = m.keys().take(5000).copied().collect();
-            for key in keys {
+            // BUG-20261211-016：HashMap 迭代序随机，裸 keys().take(n) 淘汰哪
+            // 一半不确定（新近记录可能被错杀）。key 即毫秒时间戳——按升序
+            // 淘汰最旧一半。
+            let mut keys: Vec<i64> = m.keys().copied().collect();
+            keys.sort_unstable();
+            for key in keys.into_iter().take(5000) {
                 m.remove(&key);
             }
         }

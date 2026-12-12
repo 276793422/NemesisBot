@@ -106,6 +106,29 @@ pub fn remove_dir_retry(dir: impl AsRef<Path>) -> std::io::Result<()> {
     }
 }
 
+/// 带退避重试的单层空目录删除，返回是否删除成功。
+///
+/// 清理类变体（语义与 [`remove_dir_all_resilient`] / [`remove_file_resilient`]
+/// 对称）：rmdir「非空即败」护栏原样保留——重试只针对 Windows 瞬时句柄
+/// （AV/索引器短暂持有目录句柄），非空目录重试必败不误伤新条目。窗口内
+/// 中间失败只落 `debug!`，彻底失败 `warn!` 留痕；不向上传播错误。裸
+/// `let _ = std::fs::remove_dir` 的一次性空壳清理位点用本变体替代
+/// （BUG-20261210-028：「下一拍自愈」不在场时单发必胜假设不成立）。
+pub fn remove_dir_resilient(dir: impl AsRef<Path>) -> bool {
+    let dir = dir.as_ref();
+    match remove_dir_retry(dir) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(
+                dir = %dir.display(),
+                last_error = %e,
+                "[FsUtil] 空目录删除重试耗尽（残留交清扫兜底）"
+            );
+            false
+        }
+    }
+}
+
 /// 带退避重试的单文件删除；耗尽后返回最后一次错误，`NotFound` 视为成功。
 ///
 /// 操作面变体（rename 覆盖目标清理、临时文件清扫等「必须删掉才能继续」
@@ -193,6 +216,19 @@ pub async fn remove_file_resilient_async(file: impl AsRef<Path>) -> bool {
             false
         }
     }
+}
+
+/// [`remove_dir_resilient`] 的异步包装（清理类变体，错误不向上传播）。
+///
+/// BUG-20261210-028 补位：与 [`remove_dir_all_resilient_async`] 同款
+/// `spawn_blocking` 模式——同步 `thread::sleep` 退避不阻塞 executor 线程，
+/// 实现单一真相源不变；spawn 本身失败（join error）= false，与同步版
+/// best-effort 语义一致。rmdir「非空即败」护栏在 async 包装下原样保留。
+pub async fn remove_dir_resilient_async(dir: impl AsRef<Path>) -> bool {
+    let dir = dir.as_ref().to_path_buf();
+    tokio::task::spawn_blocking(move || remove_dir_resilient(&dir))
+        .await
+        .unwrap_or(false)
 }
 
 /// 剥离前导 UTF-8 BOM（`\u{FEFF}`）——字符串级原语（[`read_config_string`]

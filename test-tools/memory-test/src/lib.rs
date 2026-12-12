@@ -8,6 +8,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use test_harness::*;
 
+/// ST 套件级串行锁（BUG-20261212-085）：本套件所有测试共用固定端口
+///（TestAIServer 37105 + gateway WEB/HEALTH 固定对），`start_ai_server`/
+/// `start_gateway_and_wait` 的 cleanup_ports 会互杀并行兄弟测试的监听
+/// 进程 + bind 竞态——cargo test 默认并行调用下结构性不可跑（实录：
+/// 5 测试 2 过 3 败，败因全为 bind failure/中途被杀）。全部测试体首行
+/// 取本锁全 body 串行（background_registry TEST_LOCK 同款纪律）。
+pub static ST_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Resolve the plugin DLL path (relative to project root).
 pub fn resolve_plugin_dll() -> Result<PathBuf> {
     let root = resolve_project_root()?;
@@ -93,7 +101,8 @@ pub fn enable_main_memory_switch(workspace: &TestWorkspace) -> Result<()> {
 /// 2. Run `onboard default --local`
 /// 3. Add test AI model
 pub async fn setup_basic_workspace(nemesisbot_bin: &Path) -> Result<TestWorkspace> {
-    let ws = TestWorkspace::new()?;
+    // BUG-20261210-033：测试作用域用 new_internal，套件级 Drop 是异常观测点。
+    let ws = TestWorkspace::new_internal()?;
 
     // Initialize workspace
     let output = ws.run_cli(nemesisbot_bin, &["onboard", "default"]).await;

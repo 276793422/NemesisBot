@@ -4,13 +4,16 @@ use serde::{Deserialize, Serialize};
 
 /// 观察者事件投影。
 ///
-/// v1 投递的事件型：`tool_start` / `tool_end`（对齐 agent 工具事件广播）；
-/// `turn` / `final` / `error` 为 schema 预留（v1 不投递——宿主无对应广播
-/// 承载形态，挂 v2）。未知 `kind` 值原样保留：宿主按合同 minor 演进新增
-/// 事件型时，旧插件解析不炸（结构化字段缺省）。
+/// v1 投递的事件型：`tool_start` / `tool_end` / `llm_request`（对齐
+/// agent 事件广播投影）；`turn` / `final`
+/// / `error` 为 schema 预留（v1 不投递——宿主无对应广播承载形态，挂 v2）。
+/// 未知 `kind` 值原样保留：宿主按合同 minor 演进新增事件型时，旧插件解析
+/// 不炸（结构化字段缺省）。
+///
+/// 投影零内容体：args/result 预览、消息正文、prompt、错误正文不出宿主。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObserverEvent {
-    /// 事件型（`tool_start` / `tool_end` / 预留型原文）。
+    /// 事件型（`tool_start` / `tool_end` / `llm_request` / 预留型原文）。
     #[serde(rename = "type")]
     pub kind: String,
     /// Unix 毫秒（宿主投递时刻）。
@@ -30,9 +33,22 @@ pub struct ObserverEvent {
     /// 成败（tool_end）。
     #[serde(default)]
     pub ok: bool,
-    /// 错误摘要（tool_end 失败时；宿主截断定长，非内容体）。
+    /// 错误摘要。v1 宿主投影**不含错误正文**（内容体不出宿主），本字段
+    /// 恒空串——为 v2 预留的 schema 位。
     #[serde(default)]
     pub error: String,
+    /// 模型别名（llm_request）。
+    #[serde(default)]
+    pub model: String,
+    /// 消息条数（llm_request）。
+    #[serde(default)]
+    pub message_count: u32,
+    /// 工具定义条数（llm_request）。
+    #[serde(default)]
+    pub tool_count: u32,
+    /// 轮次（llm_request）。
+    #[serde(default)]
+    pub round: u32,
 }
 
 /// 解析事件投影（`Err` = 载荷非合法 JSON 或字段类型不匹配；观察者可自行

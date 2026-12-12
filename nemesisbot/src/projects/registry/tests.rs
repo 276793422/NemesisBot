@@ -19,7 +19,7 @@ fn test_missing_registry_is_ok_none_and_empty_list() {
 }
 
 #[test]
-fn test_create_roundtrip_and_duplicate_path_rejected() {
+fn test_create_roundtrip_and_duplicate_path_allowed() {
     let ws = tempfile::tempdir().unwrap();
     let parent = tempfile::tempdir().unwrap();
     let proj = parent.path().join("demo");
@@ -45,14 +45,15 @@ fn test_create_roundtrip_and_duplicate_path_rejected() {
     let file = try_load_projects(&reg).unwrap().unwrap();
     assert_eq!(file.projects, vec![e.clone()]);
 
-    // 同一路径重复注册 = 重叠，拒绝。
-    let err = create_project(&reg, ws.path(), "另一个名", proj.to_str().unwrap(), 4)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("重叠"), "unexpected: {err}");
+    // 同一路径重复注册 = 两个项目共享同一目录，放行（2026-12-10 用户裁决：
+    // 目录交叉是用户自己的注册行为；会话按归属项目路由，围栏 per-loop 判界
+    // 无歧义）。拿新 id，不复活旧条目。
+    let twin = create_project(&reg, ws.path(), "另一个名", proj.to_str().unwrap(), 4).unwrap();
+    assert_ne!(twin.id, e.id);
+    assert_eq!(twin.path, e.path, "同目录双项目 = 合法共享");
+    assert_eq!(list_projects(&reg).len(), 2);
 
     assert_eq!(find_project(&reg, &e.id).unwrap().id, e.id);
-    assert_eq!(list_projects(&reg).len(), 1);
 }
 
 #[test]
@@ -183,12 +184,16 @@ fn test_path_validation_and_overlap_matrix() {
     let ok = create_project(&reg, &ws, "sibling", sibling.to_str().unwrap(), max).unwrap();
     assert_eq!(ok.path, canonicalize_for_compare(&sibling));
 
-    // 项目间重叠：已有项目的子目录拒绝；兄弟合法。
+    // 项目间交叉：已有项目的子目录注册 = 嵌套交叉，放行（2026-12-10 用户
+    // 裁决：目录交叉是用户自己的注册行为，防呆拒绝废除——旧「围栏嵌套
+    // 歧义禁令」取代，围栏按会话归属项目单点裁决无运行期歧义）。
     let child = mk("sibling_proj/child");
-    let err = create_project(&reg, &ws, "y", child.to_str().unwrap(), max)
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("重叠"), "unexpected: {err}");
+    let nested = create_project(&reg, &ws, "y", child.to_str().unwrap(), max).unwrap();
+    assert_eq!(
+        nested.path,
+        canonicalize_for_compare(&child),
+        "项目主根嵌套在别人项目主根之下必须放行"
+    );
     mk("sibling_proj2");
     create_project(
         &reg,
@@ -200,7 +205,8 @@ fn test_path_validation_and_overlap_matrix() {
     .unwrap();
 
     // 与已有 extra_dirs：精确相等 = 共享放行（建项顺序无关——先加目录后建
-    // 项目与先建项目后加目录同一终态，2026-11-25 单一规则）；嵌套拒绝。
+    // 项目与先建项目后加目录同一终态，2026-11-25 单一规则）；嵌套同样放行
+    // （2026-12-10：项目与项目之间一切交叉全放行，唯一禁令=主工作区）。
     let shared = mk("shared-assets");
     add_project_dir(&reg, &ok.id, shared.to_str().unwrap(), &ws).unwrap();
     let twin = create_project(&reg, &ws, "twin", shared.to_str().unwrap(), max).unwrap();
@@ -210,14 +216,14 @@ fn test_path_validation_and_overlap_matrix() {
         "项目主根 = 别人附加目录（精确相等）必须共享放行"
     );
     let shared_child = mk("shared-assets/inner");
-    let err = create_project(&reg, &ws, "y2", shared_child.to_str().unwrap(), max)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("嵌套重叠") && err.contains("sibling"),
-        "项目目录与别人附加目录嵌套必须拒绝（报错带归属项目名）: {err}"
+    let inside_extra =
+        create_project(&reg, &ws, "y2", shared_child.to_str().unwrap(), max).unwrap();
+    assert_eq!(
+        inside_extra.path,
+        canonicalize_for_compare(&shared_child),
+        "项目主根嵌套在别人附加目录之下必须放行"
     );
-    assert_eq!(list_projects(&reg).len(), 3);
+    assert_eq!(list_projects(&reg).len(), 5);
 }
 
 #[test]
@@ -399,8 +405,10 @@ fn test_registry_accepts_utf8_bom_file() {
 
 // ---------------------------------------------------------------------------
 // 附加放行目录（extra_dirs，2026-11-19 D 批）：add/remove 是读-校验-写 RMW，
-// 校验链单一规则（2026-11-25）：主 workspace 任何重叠拒绝；项目主根/
-// 已有 extra_dir 精确相等 = 共享放行、嵌套拒绝（报错带归属项目名）。
+// 校验链单一规则（2026-12-10 终态；此前演进 2026-11-25 精确相等共享放行 →
+// 2026-12-10 全交叉放行）：主 workspace 任何重叠拒绝；项目与项目之间
+// （主根/extra_dir 任意组合）相等/嵌套/交叉全放行；精确重复**自己**已有
+// extra_dir =「已存在」诚实报错。
 // remove 摘列表不动磁盘。canonical 表示与 path 同源（剥 verbatim + 归一
 // 8.3），serde default 零迁移。
 // ---------------------------------------------------------------------------
@@ -550,14 +558,17 @@ fn test_add_dir_validation_and_overlap_matrix() {
         assert!(err.contains("主工作区"), "unexpected: {err}");
     }
 
-    // 与项目主根嵌套重叠：嵌套拒绝（报错带归属项目名）。
+    // 与项目主根嵌套交叉：放行（2026-12-10 用户裁决——目录交叉是用户自己的
+    // 注册行为，防呆拒绝废除；精确相等共享 2026-11-25 单一规则的延伸面）。
     let child_of_b = mk("proj-b/child");
-    let err = add_project_dir(&reg, &e.id, child_of_b.to_str().unwrap(), &ws)
-        .unwrap_err()
-        .to_string();
+    let nested = add_project_dir(&reg, &e.id, child_of_b.to_str().unwrap(), &ws).unwrap();
+    let want_nested = canonicalize_for_compare(&child_of_b)
+        .to_string_lossy()
+        .into_owned();
     assert!(
-        err.contains("嵌套重叠") && err.contains("B"),
-        "extra_dir 与项目主根嵌套必须拒绝: {err}"
+        nested.extra_dirs.contains(&want_nested),
+        "extra_dir 嵌套在别人项目主根之下必须放行: {:?}",
+        nested.extra_dirs
     );
 
     // 精确相等 = 共享放行（2026-11-25 单一规则）：别的项目的主根（B 的
@@ -566,17 +577,19 @@ fn test_add_dir_validation_and_overlap_matrix() {
     add_project_dir(&reg, &e.id, proj_b.to_str().unwrap(), &ws).unwrap();
     add_project_dir(&reg, &e.id, proj_a.to_str().unwrap(), &ws).unwrap();
 
-    // 与已有 extra_dir：嵌套拒绝（带归属，此时只有 B 拥有）；精确相等 =
-    // 跨项目共享放行。
+    // 与已有 extra_dir：嵌套同样放行（2026-12-10）；精确相等 = 跨项目共享
+    // 放行。
     let b_assets = mk("b-assets");
     add_project_dir(&reg, &eb.id, b_assets.to_str().unwrap(), &ws).unwrap();
     let b_assets_child = mk("b-assets/inner");
-    let err = add_project_dir(&reg, &e.id, b_assets_child.to_str().unwrap(), &ws)
-        .unwrap_err()
-        .to_string();
+    let inside_extra = add_project_dir(&reg, &e.id, b_assets_child.to_str().unwrap(), &ws).unwrap();
+    let want_inner = canonicalize_for_compare(&b_assets_child)
+        .to_string_lossy()
+        .into_owned();
     assert!(
-        err.contains("嵌套重叠") && err.contains("「B」"),
-        "与别人附加目录嵌套必须拒绝（报错带归属项目名）: {err}"
+        inside_extra.extra_dirs.contains(&want_inner),
+        "与别人附加目录嵌套必须放行: {:?}",
+        inside_extra.extra_dirs
     );
     let shared = add_project_dir(&reg, &e.id, b_assets.to_str().unwrap(), &ws).unwrap();
     assert!(

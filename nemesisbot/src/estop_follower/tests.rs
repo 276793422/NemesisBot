@@ -2,8 +2,8 @@
 //!
 //! 覆盖：mirror 四转移（变化才应用）；discover 的发现面契约（无文件 /
 //! web_port=0 / 完整形态）；poll_once 对真实 HTTP 往返的解析（最小 TCP
-//! 服务桩，断言请求头与 cmd 载荷 + engaged 回传）。spawn 的无限轮询循环
-//! 不直测（胶水层，部件已被上三者钉死）。
+//! 服务桩，断言请求头与 cmd 载荷 + engaged 回传）；spawn 首轮立即探测
+//! 时序（engage 先于进程启动时不得进首窗等待，BUG-20261210-013）。
 
 use super::*;
 use std::io::{Read, Write};
@@ -169,4 +169,54 @@ async fn poll_once_missing_engaged_key_is_none() {
         .expect("client");
     let engaged = poll_with(&client, &target).await.expect("poll ok");
     assert_eq!(engaged, None, "缺 engaged 键 = None，不得误读为任何状态");
+}
+
+/// BUG-20261210-013 回归锁：spawn 首轮立即探测——engage 先于进程启动时，
+/// 本地镜像必须在一个 POLL_SECS 窗口内落地（旧代码 sleep-first 首探在
+/// ≥POLL_SECS 后，短任务整程躲过镜像 = 旁路窗口）。断言窗 1.5s < 2s
+/// 旧代码首探下界，判别性成立。
+#[tokio::test]
+async fn spawn_first_poll_lands_within_one_window() {
+    let captured = Arc::new(Mutex::new(None::<String>));
+    let port = spawn_one_shot_http(Arc::clone(&captured), r#"{"status":"ok","engaged":true}"#);
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    std::fs::write(
+        home.join("config.json"),
+        r#"{"channels":{"web":{"auth_token":"sekrit"}}}"#,
+    )
+    .unwrap();
+    let state_dir = home.join("workspace").join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(
+        state_dir.join("gateway.json"),
+        format!(r#"{{"pid":1,"web_host":"127.0.0.1","web_port":{port}}}"#),
+    )
+    .unwrap();
+
+    let local = Arc::new(nemesis_agent::estop::EstopState::new());
+    let _handle = spawn(Arc::clone(&local), home.to_path_buf());
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < deadline {
+        if local.is_engaged() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let req = captured.lock().unwrap().clone();
+    panic!(
+        "首个 POLL_SECS 窗口内镜像未落地（engaged 未生效）；mock 请求是否到达: {}",
+        req.is_some()
+    );
+}
+
+/// BUG-20261212-054 回归锁：client 构造配置有效性——旧代码构造失败
+/// 在分离任务里 .expect panic（跟随静默死亡=急停镜像旁路），该失败面
+/// 此前从未被钉住。配置静态合法时必须 Ok；Err 即构造配置被改坏（旧
+/// 形态下运行期才爆，现编译期测试就红）。失败臂的 loud 留痕 + 重试
+/// 结构与 discover-None/shape-broken 既有 continue 臂同形，spawn 端到
+/// 端经 spawn_first_poll_lands_within_one_window 覆盖。
+#[test]
+fn build_follower_client_config_is_valid() {
+    build_follower_client().expect("静态合法配置（3s 超时 + 不跨源重定向）必须构造成功");
 }

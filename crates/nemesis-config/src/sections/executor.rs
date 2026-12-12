@@ -380,6 +380,11 @@ fn default_vm_ready_budget_secs() -> u64 {
     240
 }
 
+/// ready_budget_secs 合法上界（秒，30 天）：validate loud 拒绝超界 +
+/// vm_runtime 消费点钳制兜底——u64 巨值在 `Instant::now() + Duration`
+/// 算术溢出 panic（BUG-20261114-057/20261116-001 钳制族同一上界语义）。
+pub(crate) const MAX_READY_BUDGET_SECS: u64 = 30 * 24 * 3600;
+
 fn default_vm_vcpu() -> u32 {
     2
 }
@@ -529,6 +534,16 @@ impl ExecutorVmConfig {
                  启动可无限挂起不是合法形态；要更多余量请直接调大数值）"
                     .to_string(),
             ));
+        }
+        // BUG-20261210-036：上界拒绝（30 天，与 heartbeat/web_init 钳制族
+        // 同一上界常量语义）——u64 巨值在 vm_runtime 的
+        // `Instant::now() + Duration` 算术溢出 panic（BUG-20261114-057
+        // 同面），且本质同「启动无限挂起」不合法形态。
+        if self.ready_budget_secs > MAX_READY_BUDGET_SECS {
+            return Err(ConfigError::Validation(format!(
+                "executor.vm.ready_budget_secs 必须 ≤ {MAX_READY_BUDGET_SECS}\
+                 （30 天；巨值等价于 guest 就绪无限等待，不是合法形态）"
+            )));
         }
         Ok(())
     }

@@ -30,12 +30,19 @@
 //! exe 同目录仅旧部署回落）。**单文件部署**——镜像构建脚本与 guest 双架构
 //! ELF 全部内嵌在库本体（`resources` 模块 + `plugin_vm_resource_get` 导出），
 //! 宿主用时释放到 workspace；**没有资源目录**（2026-10-22 决策）。
+//!
+//! 导出体内 panic 不穿 C 边界（BUG-20261211-005）：init 兜底
+//! `INIT_ERR_INTERNAL`(-3)、resource_get 兜底 `RESOURCE_GET_UNKNOWN`(1)
+//! （并入「未知」族诚实——专用码需动契约）、free（void）吞掉并留痕；
+//! 留痕走宿主 log vtable，未挂载窗口分路 stderr。
 
 // 同步副本（源：crates/nemesis-plugin/src/vm_display.rs，字节一致纪律）。
 // 插件侧只消费部分常量/类型——未消费面 dead_code 允许（副本不因插件
 // 视角裁剪，diff 可比对）。
 #[allow(dead_code)]
 mod vm_display;
+
+mod ffi_barrier;
 
 mod resources;
 
@@ -49,6 +56,8 @@ use std::ffi::{CStr, CString};
 use std::io;
 use std::os::raw::{c_char, c_int};
 use std::sync::{Mutex, OnceLock};
+
+use ffi_barrier::barrier;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -147,6 +156,18 @@ static STATE: Mutex<Option<PluginState>> = Mutex::new(None);
 /// `out` 必须指向可写的 `PluginVmInfo`。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugin_vm_display_init(
+    host: *const HostVmDisplayVTable,
+    out: *mut PluginVmInfo,
+) -> c_int {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("plugin_vm_display_init", || unsafe {
+        plugin_vm_display_init_impl(host, out)
+    })
+    .unwrap_or(INIT_ERR_INTERNAL)
+}
+
+/// [`plugin_vm_display_init`] 的函数体（屏障壳内调用）。
+unsafe fn plugin_vm_display_init_impl(
     host: *const HostVmDisplayVTable,
     out: *mut PluginVmInfo,
 ) -> c_int {
@@ -269,6 +290,14 @@ pub unsafe extern "C" fn plugin_vm_display_init(
 /// 无（纯入口）。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugin_vm_display_free() {
+    // BUG-20261211-005：导出 panic 屏障（void 导出——吞 + 留痕）。
+    barrier("plugin_vm_display_free", || unsafe {
+        plugin_vm_display_free_impl()
+    });
+}
+
+/// [`plugin_vm_display_free`] 的函数体（屏障壳内调用）。
+unsafe fn plugin_vm_display_free_impl() {
     let taken = STATE.lock().ok().and_then(|mut st| st.take());
     let Some(state) = taken else {
         return; // 未初始化 / 已释放：幂等 no-op
@@ -304,6 +333,20 @@ pub const RESOURCE_GET_UNKNOWN: c_int = 1;
 /// `name` 必须指向合法 C 字符串；`out_ptr`/`out_len` 必须指向可写内存。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugin_vm_resource_get(
+    name: *const c_char,
+    out_ptr: *mut *const u8,
+    out_len: *mut usize,
+) -> c_int {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    // 兜底并入「未知」族诚实（专用 panic 码需动契约；屏障已留痕）。
+    barrier("plugin_vm_resource_get", || unsafe {
+        plugin_vm_resource_get_impl(name, out_ptr, out_len)
+    })
+    .unwrap_or(RESOURCE_GET_UNKNOWN)
+}
+
+/// [`plugin_vm_resource_get`] 的函数体（屏障壳内调用）。
+unsafe fn plugin_vm_resource_get_impl(
     name: *const c_char,
     out_ptr: *mut *const u8,
     out_len: *mut usize,

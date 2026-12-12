@@ -223,8 +223,13 @@ fn init_json_env_resolution_and_fail_closed() {
 // 通知槽分发
 // ---------------------------------------------------------------------------
 
+/// sink 槽共锁：三个 sink 槽是进程级静态，换槽测试并行会互相串台
+/// （审计测试中途被换成 panic sink = 断言假红）。
+static SINK_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[test]
 fn notify_sink_dispatch() {
+    let _serial = SINK_LOCK.lock();
     // 注入 sink → host_notify_mail_in 分发；摘除后回落 tracing 留痕路径
     // （不炸）。extern fn 直调——真实路径经 vtable 传入插件。
     let got = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
@@ -253,6 +258,7 @@ fn notify_sink_dispatch() {
 
 #[test]
 fn audit_sink_dispatch() {
+    let _serial = SINK_LOCK.lock();
     // 注入审计 sink → host_audit_event 分发 (event, detail) 二元组；
     // 摘除后回落 tracing 留痕路径（不炸）。extern fn 直调——真实路径经
     // vtable 传入插件（收信/发信/删信/地址变更全事件同管道）。
@@ -275,4 +281,74 @@ fn audit_sink_dispatch() {
     // 摘除（None 路径 = tracing 留痕，不得炸）。
     *AUDIT_SINK.write() = None;
     host_audit_event(e.as_ptr(), d.as_ptr());
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261211-005：宿主回调 C ABI panic 屏障
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sink_callbacks_survive_panicking_sink() {
+    let _serial = SINK_LOCK.lock();
+    // 经 vtable 函数指针直调真实回调：sink 内 panic = 一次真实的回调体
+    // panic（审计链/WS push 闭包在插件线程上炸）。屏障缺失时 unwind 穿
+    // extern "C" 边界 = 测试进程 abort——本测试的红态是进程级终止而非断言失败。
+    set_audit_sink(Arc::new(|_e: &str, _d: &str| panic!("audit sink exploded")));
+    set_notify_in_sink(Arc::new(|_m: &str| panic!("notify_in sink exploded")));
+    set_notify_sent_sink(Arc::new(|_r: &str| panic!("notify_sent sink exploded")));
+    let e = CString::new("mail.server_start").unwrap();
+    let d = CString::new("{}").unwrap();
+    (HOST_VTABLE.audit_event.unwrap())(e.as_ptr(), d.as_ptr());
+    (HOST_VTABLE.notify_mail_in.unwrap())(d.as_ptr());
+    (HOST_VTABLE.notify_mail_sent.unwrap())(d.as_ptr());
+
+    // 屏障拦下后换回正常 sink，回调照常分发（没有毒化任何进程级状态）。
+    let got = Arc::new(parking_lot::Mutex::new(0usize));
+    let sink_clone = got.clone();
+    set_audit_sink(Arc::new(move |_e: &str, _d: &str| {
+        *sink_clone.lock() += 1;
+    }));
+    (HOST_VTABLE.audit_event.unwrap())(e.as_ptr(), d.as_ptr());
+    assert_eq!(*got.lock(), 1);
+
+    *AUDIT_SINK.write() = None;
+    *NOTIFY_IN_SINK.write() = None;
+    *NOTIFY_SENT_SINK.write() = None;
+}
+
+#[test]
+fn home_dir_callback_null_buffer_returns_minus_1() {
+    // HOME_ROOT 未 set / null 缓冲 = -1（契约既有词汇）；panic 兜底与之同码
+    // （兜底臂本身无可注入的 panic 源，机制级锁在 ffi_barrier tests）。
+    let n = (HOST_VTABLE.get_home_dir.unwrap())(std::ptr::null_mut(), 0);
+    assert_eq!(n, -1);
+}
+
+#[test]
+fn log_callback_swallows_panicking_subscriber() {
+    // host_log 是 void 回调：subscriber 在 event 内 panic 同样不得穿边界。
+    struct PanickingSubscriber;
+    impl tracing::Subscriber for PanickingSubscriber {
+        fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, _event: &tracing::Event<'_>) {
+            panic!("subscriber exploded");
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+    let tag = CString::new("mail").unwrap();
+    let msg = CString::new("hello").unwrap();
+    tracing::subscriber::with_default(PanickingSubscriber, || {
+        for lvl in 0..6 {
+            (HOST_VTABLE.log.unwrap())(lvl, tag.as_ptr(), msg.as_ptr());
+        }
+    });
+    (HOST_VTABLE.log.unwrap())(MAIL_LOG_INFO, tag.as_ptr(), msg.as_ptr());
 }

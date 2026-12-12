@@ -307,7 +307,14 @@ pub(crate) async fn run_runtime(
             // 也不自愈），下次启动重试物化。
             let privacy = crate::taiwei_bridge::privacy_md();
             if !privacy.is_empty() {
-                let _ = std::fs::write(&taiwei_privacy, privacy);
+                // BUG-20261212-055：原子写——裸写失败残留 0 字节文件 =
+                // exists() 短路，上面要防的「空隐私声明永久驻留」恰由
+                // 写失败形态实现；原子写失败无残留，下次启动重试。
+                let _ = nemesis_utils::write_file_atomic(
+                    &taiwei_privacy.to_string_lossy(),
+                    privacy.as_bytes(),
+                    0o644,
+                );
             }
         }
         crate::taiwei_bridge::spawn_startup(&home, &taiwei_ws, common::VERSION_INFO.version);
@@ -1169,7 +1176,8 @@ pub(crate) async fn run_runtime(
         agent_adapter.wire_question_broker(broker.clone(), broker.clone());
         // 启动缺 key 主动提问——检测在装配期（默认模型条目在
         // model_list 里存在且解析出的 api_key 空；yaml:/vault: 引用已解
-        // 引用），发问延后到 broker 就绪（本块已接线）异步发出。表单形态
+        // 引用；webchat 协议豁免——免 key 族，见 startup_missing_key_no_key），
+        // 发问延后到 broker 就绪（本块已接线）异步发出。表单形态
         // 单可选 api_key 字段，timeout_secs=0 永不超时（estop 经上方
         // cancel_pending_all watcher 同样了结本卡）；应答非空 key →
         // runtime_fill_model_key 写盘 + 热切（apply_runtime_swap 唯一
@@ -1186,9 +1194,11 @@ pub(crate) async fn run_runtime(
             // 形态的默认引用（077 实证的手打路径）解析命中条目但 entry_present
             // = false → 缺 key 交互卡静默跳过，只剩启动 warn。
             let entry_present = nemesis_config::find_model_by_name(&cfg, &default_model).is_ok();
-            let resolved_no_key = nemesis_config::resolve_model_config(&cfg, &default_model)
-                .map(|r| r.api_key.is_empty())
-                .unwrap_or(false);
+            let resolved_no_key = startup_missing_key_no_key(
+                nemesis_config::resolve_model_config(&cfg, &default_model)
+                    .ok()
+                    .as_ref(),
+            );
             if entry_present && resolved_no_key && !shared_resources.estop.is_engaged() {
                 let question = format!(
                     "默认模型 \"{name}\" 未配置 API key，对话将无法调用模型。\
@@ -1632,15 +1642,21 @@ pub(crate) async fn run_runtime(
     // Step 24 善后全部跳过。补一条与托盘 Quit 同源的信号臂。
     // 注意：msys/bash `&` 起的后台子进程继承 SIG_IGN(SIGINT)，该启动方式下
     // 本臂不会触发（Start-Process / 前台控制台启动则有效）。
+    // BUG-20261211-003：信号面从仅 ctrl_c 扩为统一停机信号面——SIGTERM
+    // （Unix kill/systemd/docker stop）、SIGHUP（终端关闭）、Windows
+    // CTRL_CLOSE/LOGOFF/SHUTDOWN 此前走默认处置=进程立即终止，Step 24
+    // 全量 teardown（通道/external/LSP/PTY 子进程收尸、clamd kill、
+    // gateway.state 清理）全部跳过。注册/等待契约见 ShutdownSignalSet。
     #[cfg(not(target_os = "android"))]
     {
         let svc_mgr_signal = Arc::clone(&svc_mgr);
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                info!("[Gateway] Ctrl+C received, initiating graceful shutdown");
-                trigger_global_shutdown();
-                svc_mgr_signal.shutdown();
-            }
+            crate::commands::gateway::shutdown::ShutdownSignalSet::register()
+                .wait()
+                .await;
+            info!("[Gateway] shutdown signal received, initiating graceful shutdown");
+            trigger_global_shutdown();
+            svc_mgr_signal.shutdown();
         });
     }
 
@@ -2260,3 +2276,32 @@ pub(crate) async fn run_runtime(
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// 启动缺 key 主动提问的资格判定（纯函数，runtime/tests.rs 钉死）。
+// ---------------------------------------------------------------------------
+
+/// 「解析出的 api_key 为空」且「协议非免 key 族」才发卡。
+///
+/// webchat 协议免 key：引擎驱动真实网页，认证 = 用户浏览器登录态，
+/// api_key 空是**正确形态**（启用卡片按 models.add 同款全字段空值形态
+/// 写入条目）——2026-12-11 实测启用即发卡误报，豁免。协议值域判定走
+/// `normalize_model_protocol` 单一真相源；非法值不豁免（宁可发卡——
+/// 无法确认识别为免 key 族时按需 key 处理，误发卡的代价远低于漏发）。
+/// 解析失败（条目不在场/引用空 → None）= 不发卡：该形态启动路径已有
+/// loud warn + Dashboard banner 覆盖，不属于本卡的射程。
+fn startup_missing_key_no_key(resolved: Option<&nemesis_config::ProviderResolution>) -> bool {
+    let Some(r) = resolved else {
+        return false;
+    };
+    if !r.api_key.is_empty() {
+        return false;
+    }
+    !matches!(
+        nemesis_types::capability::normalize_model_protocol(&r.protocol).as_deref(),
+        Ok("webchat")
+    )
+}
+
+#[cfg(test)]
+mod tests;

@@ -5,6 +5,24 @@
 #[cfg(feature = "cluster")]
 use super::*;
 
+/// 集群 loop editor 开关围栏闸（BUG-20261212-106：off 档漏门控——12-02
+/// off 批给同文件下方 15 行的安全管线挂载与 spec.rs 项目臂都加了
+/// loop 级裁决，本位点漏网）。off = 闸随管线一起关（None，off 全开语义
+/// 与主/项目臂一致）；非 off 且插件在场 = auditor 同源 fence_gate。
+#[cfg(all(feature = "cluster", feature = "security"))]
+pub(crate) fn cluster_editor_gate(
+    shared: &SharedResources,
+) -> Option<std::sync::Arc<dyn Fn(&str, bool) -> bool + Send + Sync>> {
+    if !super::loop_security_enabled(shared) {
+        return None;
+    }
+    shared
+        .security_plugin
+        .as_ref()
+        .and_then(|p| p.auditor().editor_access())
+        .map(|e| e.fence_gate())
+}
+
 /// Build a cluster agent loop (standalone mode, no bus).
 ///
 /// Returns `(AgentLoop, AgentConfig)` — the AgentLoop for running tasks,
@@ -509,11 +527,7 @@ pub fn build_cluster_agent_loop(
     // plugin），审批层认开关时围栏同一裁决，两层不再分叉；security 裁剪
     // 或未装配 = None 旧行为。
     #[cfg(feature = "security")]
-    let editor_gate = shared
-        .security_plugin
-        .as_ref()
-        .and_then(|p| p.auditor().editor_access())
-        .map(|e| e.fence_gate());
+    let editor_gate = cluster_editor_gate(shared);
     #[cfg(not(feature = "security"))]
     let editor_gate = None::<std::sync::Arc<dyn Fn(&str, bool) -> bool + Send + Sync>>;
     tool_config.workspace_boundary = Some(Arc::new(nemesis_agent::loop_tools::WorkspaceBoundary {

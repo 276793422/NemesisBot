@@ -19,7 +19,8 @@
 //! - 远端状态只在**变化**时应用（trigger/release 幂等，但避免无谓唤醒
 //!   agent loop 的 watch 订阅者）；
 //! - 急停生效延迟上界 ≈ 轮询间隔（POLL_SECS）+ 一轮 LLM 内的检查点
-//!   间隔（loop 顶 + 工具 dispatch 双检查点）。
+//!   间隔（loop 顶 + 工具 dispatch 双检查点）；engage 先于本进程启动时
+//!   首轮立即探测，不进首窗等待（BUG-20261210-013）。
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -131,9 +132,21 @@ async fn poll_with(
     Ok(v.get("engaged").and_then(|e| e.as_bool()))
 }
 
-/// 启动后台跟随任务：每 [`POLL_SECS`] 秒发现 + 轮询 + 镜像，直到进程
-/// 退出。日志走 stderr（stdio 协议通道纪律），且只在**状态翻转**时
-/// 打印（不刷屏）。
+/// follower HTTP client 构造（3s 超时 + 不跨源重定向策略）。构造失败是
+/// 运行期真失败面（TLS 后端初始化等）——调用方必须处理 Err 而非 panic
+/// （分离任务 panic = 跟随静默死亡，BUG-20261212-054）。
+fn build_follower_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        // BUG-20261115-045：poll_with 每轮都带 X-Auth-Token（不在
+        // reqwest 默认重定向剥离清单内）——同源跟随 + 跨源终止。
+        .redirect(nemesis_utils::http_redirect::no_cross_host_redirect_policy())
+        .build()
+}
+
+/// 启动后台跟随任务：首轮立即发现 + 轮询 + 镜像（BUG-20261210-013），
+/// 此后每 [`POLL_SECS`] 秒一轮，直到进程退出。日志走 stderr（stdio
+/// 协议通道纪律），且只在**状态翻转**时打印（不刷屏）。
 pub fn spawn(
     estop: Arc<nemesis_agent::estop::EstopState>,
     home: std::path::PathBuf,
@@ -144,17 +157,25 @@ pub fn spawn(
         let mut announced_following = false;
         let mut announced_unreachable = false;
         let mut announced_shape_broken = false;
+        let mut announced_client_broken = false;
+        let mut first = true;
         loop {
-            // BUG-20261115-023：终态令牌等待点——cancel 后 break 不再
-            // re-park timer（家族纪律见 shutdown.rs 模块文档）。
-            if !terminal_loop_tick(
-                terminal_cancel_token(),
-                tokio::time::sleep(Duration::from_secs(POLL_SECS)),
-            )
-            .await
-            {
-                break;
+            if !first {
+                // BUG-20261115-023：终态令牌等待点——cancel 后 break 不再
+                // re-park timer（家族纪律见 shutdown.rs 模块文档）。
+                if !terminal_loop_tick(
+                    terminal_cancel_token(),
+                    tokio::time::sleep(Duration::from_secs(POLL_SECS)),
+                )
+                .await
+                {
+                    break;
+                }
             }
+            // 首轮跳过等待立即探测（BUG-20261210-013）：sleep-first 让
+            // 「先 engage 后启动」的急停在首个 POLL_SECS 窗口不可见，
+            // 短任务（headless 常态 ~2s 跑完）整程躲过镜像 = 旁路窗口。
+            first = false;
             let Some(target) = discover(&home) else {
                 if announced_following {
                     eprintln!("estop-follower: gateway state 消失（停机？），等待重新发现");
@@ -162,15 +183,28 @@ pub fn spawn(
                 }
                 continue;
             };
-            let client = client.get_or_insert_with(|| {
-                reqwest::Client::builder()
-                    .timeout(Duration::from_secs(3))
-                    // BUG-20261115-045：poll_with 每轮都带 X-Auth-Token（不在
-                    // reqwest 默认重定向剥离清单内）——同源跟随 + 跨源终止。
-                    .redirect(nemesis_utils::http_redirect::no_cross_host_redirect_policy())
-                    .build()
-                    .expect("reqwest client build")
-            });
+            // BUG-20261212-054：构造失败翻转沿 loud 留痕 + client 保持
+            // None 下轮重试（纯本地构造，环境恢复即自愈），不得 panic。
+            if client.is_none() {
+                match build_follower_client() {
+                    Ok(c) => {
+                        client = Some(c);
+                        announced_client_broken = false;
+                    }
+                    Err(e) => {
+                        if !announced_client_broken {
+                            eprintln!(
+                                "estop-follower: reqwest client 构造失败（{e}）——跟随失效，持续重试"
+                            );
+                            announced_client_broken = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let Some(client) = client.as_ref() else {
+                continue;
+            };
             match poll_with(client, &target).await {
                 Ok(Some(engaged)) => {
                     if !announced_following {

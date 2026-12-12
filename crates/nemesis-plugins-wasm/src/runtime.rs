@@ -345,6 +345,9 @@ impl PluginRuntime {
         frame.kind = PluginKind::Policy;
         frame.session_key = extract_session_key(&input_json);
         let timeout_ms = frame.limits.policy_call_timeout_ms(point);
+        // 帧内 timeout 同步为点预算——壳内 epoch deadline 吃本字段
+        //（BUG-20261212-094，细节见 docs/BUG_FIX）。
+        frame.limits.timeout_ms = timeout_ms;
         let name = point.export_name();
         self.run_call(comp, frame, timeout_ms, move |session| {
             let out = session.call(name, &input_json, timeout_ms)?;

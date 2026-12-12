@@ -73,20 +73,14 @@ pub fn load_config(workspace: &str) -> TransparencyConfig {
     }
 }
 
-/// 写配置（原子性：先写临时名再 rename——Windows rename 要求目标不存在，
-/// 先摘旧目标；写互斥由 WSAPI handler 层进程内锁保证）。
+/// 写配置（原子写家族，BUG-20261210-043：旧形态手拼 temp+remove+rename，
+/// 缺 symlink 保链与并发安全 tmp 名——统一走 `write_file_atomic` 单一真相
+/// 源；写互斥由 WSAPI handler 层进程内锁保证）。
 pub fn save_config(workspace: &str, config: &TransparencyConfig) -> Result<(), String> {
-    let path = transparency_path(workspace);
-    if let Some(parent) = path.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        return Err(format!("创建 config 目录失败: {e}"));
-    }
     let bytes = serde_json::to_vec_pretty(config).map_err(|e| format!("配置序列化失败: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("写配置失败: {e}"))?;
-    let _ = std::fs::remove_file(&path);
-    std::fs::rename(&tmp, &path).map_err(|e| format!("替换配置失败: {e}"))
+    let path = transparency_path(workspace);
+    nemesis_utils::write_file_atomic(&path.to_string_lossy(), &bytes, 0o644)
+        .map_err(|e| format!("替换配置失败: {e}"))
 }
 
 /// 公开无鉴权端点（share 同款：不过 verify_token；config 闸是唯一暴露闸）。

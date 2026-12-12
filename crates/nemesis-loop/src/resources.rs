@@ -1,6 +1,6 @@
 //! 会话资源盘点 provider——durable_loops（资源看板类目 #15「目标」）。
 //!
-//! 设计真相源：`docs/PLAN/2026-11-17_会话资源盘点看板计划.md` §3.4。
+//! 设计真相源：`docs/REPORT/2026-11-17_会话资源盘点看板计划.md` §3.4。
 //! 数据源 = `<workspace>/loops/{id}.json`（store 真相源），collect 现场读盘
 //! 按 `session_key` 过滤——loops 是文件存储，provider 无需任何注入状态
 //! （构造零参，装配点更干净）。⚠ loops 自带 `cron` 字段（自配速唤醒）与

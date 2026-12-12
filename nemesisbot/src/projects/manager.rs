@@ -1167,7 +1167,8 @@ impl nemesis_web::handlers::projects::ProjectsBridge for ProjectLoopManager {
         name: &str,
         path: &str,
     ) -> Result<nemesis_web::handlers::projects::ProjectInfo, String> {
-        // 校验链（路径存在→canonicalize→重叠→上限）+ 写 registry 在
+        // 校验链（路径存在→canonicalize→主 workspace 重叠拒绝→上限）+
+        // 写 registry 在
         // registry::create_project；成功后立即 spawn loop（失败时注册表
         // 条目保留——重启 start_all 会重试，错误文案照实回显）。
         let entry = registry::create_project(
@@ -1317,8 +1318,10 @@ impl nemesis_web::handlers::projects::ProjectsBridge for ProjectLoopManager {
         dir: &str,
     ) -> Result<nemesis_web::handlers::projects::ProjectInfo, String> {
         // 只写注册表（校验链在 registry::add_project_dir：绝对路径/存在/
-        // canonical/嵌套拒绝+精确相等共享放行/去重/上限，2026-11-25 单一
-        // 规则）。**不热更在跑 loop**——围栏
+        // canonical/主 workspace 重叠拒绝/与自己已有 extra_dir 去重/上限；
+        // 与其他项目任意交叉放行，2026-12-10 单一规则终态——此前演进
+        // 2026-11-25 精确相等共享放行 → 2026-12-10 嵌套交叉全放行）。
+        // **不热更在跑 loop**——围栏
         // Arc 在工具注册期烧入，重启网关或重建项目后生效（WSAPI note 已
         // 向用户声明该时机）；未在跑 loop spawn 时自然读新注册表。
         let entry =

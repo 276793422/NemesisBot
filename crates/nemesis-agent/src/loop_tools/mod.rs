@@ -145,6 +145,10 @@ mod install_skill_funnel_tests;
 // 一等公民，死参（command/deliver）不再声明，schedule 字符串仅作回退。
 #[cfg(test)]
 mod cron_tool_tests;
+// 工具 schema↔impl 契约一致性回归（BUG-20261211-021：死参不声明 + 消费面
+// 参数必声明，跨工具钉住）。
+#[cfg(test)]
+mod schema_contract_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -193,6 +197,10 @@ mod exec_cwd_base_tests;
 // / 帽内行为不变 / 分段切片回归。
 #[cfg(test)]
 mod fs_read_cap_tests;
+// list_dir 组装帽（BUG-20261212-088）：超条目帽截断 + 尾注记 +
+// 帽内行为不变。
+#[cfg(test)]
+mod fs_list_cap_tests;
 // todowrite 全量提交语义 + 原子落盘 + TodoUpdated 广播 +
 // 安全管线放行 + tier 供给测试。
 #[cfg(test)]

@@ -58,7 +58,7 @@ const SEM_NOOPENFILEERRORBOX: u32 = 0x8000;
 // constant is not referenced explicitly.
 const MONITOR_TYPE_MASK: u32 = 0xFF;
 
-/// Event-file caps (plan docs/PLAN/2026-08-18_eval-monitor-event-cap.md).
+/// Event-file caps (plan docs/REPORT/2026-08-18_eval-monitor-event-cap.md).
 /// A runaway in-box command (observed: `where /r AppData\Local` scanning tens
 /// of GB) floods the JSONL at ~100 MB/min — without a cap a malicious prompt
 /// can weaponize eval itself into a disk bomb. Two limits, first one reached

@@ -195,3 +195,23 @@ async fn sync_reports_honest_gap_for_stale_or_unknown_sessions() {
         .unwrap();
     assert_eq!(out["gap"], false);
 }
+
+// BUG-20261210-035：未知命令前置闸——无 session_id 的未知命令必须报
+// unknown chat cmd（旧顺序 session_id 提取先于命令匹配 → 错诊 missing
+// session_id，全仓 64 模块实测仅 chat 形态漂移）。
+#[tokio::test]
+async fn unknown_cmd_errors_before_session_id_check() {
+    let ctx = make_ctx("gate-s");
+    let err = ChatHandler
+        .handle_cmd("definitely_not_a_cmd", Some(serde_json::json!({})), &ctx)
+        .await
+        .expect_err("unknown cmd must error");
+    assert!(
+        err.contains("unknown chat cmd"),
+        "must report unknown cmd, got: {err}"
+    );
+    assert!(
+        !err.contains("session_id"),
+        "must not misdiagnose as missing session_id, got: {err}"
+    );
+}

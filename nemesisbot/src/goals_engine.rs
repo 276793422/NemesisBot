@@ -1,6 +1,6 @@
 //! 目标系统评估闸驱动器（gateway 侧；feature=`goals`）。
 //!
-//! 计划真相源：`docs/PLAN/2026-11-16_目标系统计划.md`（D-Q0~Q12）。
+//! 计划真相源：`docs/REPORT/2026-11-16_目标系统计划.md`（D-Q0~Q12）。
 //!
 //! 职责单一：**watcher**——订阅 bus outbound（带会话键的终局回复 = turn
 //! 结束）触发评估闸；订阅 AgentEvent（ToolStarted/ToolFinished）按
@@ -558,6 +558,19 @@ impl GoalsEngine {
                 // 状态机闸（同 Done 臂，BUG-20261118-154）：评估窗口内人
                 // pause 的 goal 不占轮数预算也不注入——paused goal 本不
                 // 该触发评估，无声 rounds+1 等于偷扣预算。
+                // 占用闸（BUG-20261212-046，预算落账**之前**）：会话不在
+                // 盘上（已删/软删恢复窗口）= 注入无处可去，先 bump 后
+                // skip 等于轮数预算虚耗——estop 臂同款「先扣后弃」原则
+                // （enable 不重置 rounds_used）。goal 与会话一对一绑定，
+                // 会话没了 goal 已是孤儿，烧轮数只留噪音。
+                if !nemesis_agent::chat_log::session_occupied(&entry.session_key) {
+                    tracing::warn!(
+                        "[Goals] goal {} target session {} missing, skip round (budget not burned)",
+                        entry.id,
+                        entry.session_key
+                    );
+                    return;
+                }
                 let mut bumped = false;
                 if let Err(e) = nemesis_goals::update_registry(&self.workspace, |entries| {
                     match entries.iter_mut().find(|e| e.id == entry.id) {
@@ -587,14 +600,6 @@ impl GoalsEngine {
                     entry.max_rounds,
                     gap.as_deref(),
                 );
-                if !nemesis_agent::chat_log::session_occupied(&entry.session_key) {
-                    tracing::warn!(
-                        "[Goals] goal {} target session {} missing, skip injection",
-                        entry.id,
-                        entry.session_key
-                    );
-                    return;
-                }
                 // 注入 chat_id 经 conv_router 解析活跃 web 连接（cron 同
                 // 源）：有绑定 = 回复实时推回打开的 Dashboard tab；无绑定
                 // 回落裸 session_key（回复仍落历史，只少实时推送——

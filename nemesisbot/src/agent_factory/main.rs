@@ -271,8 +271,10 @@ pub fn build_agent_loop(
     // 迁回 workspace（设计指定位置）：定位器必须在
     // restrict_to_workspace 限制范围内，agent 的 file 工具才读得到全文；
     // 旧 <home>/logs/spill 违反该约束，见 resolve_spill_dir_in_workspace。
-    let spill_root =
-        nemesis_path::resolve_spill_dir_in_workspace(&nemesis_path::workspace_dir(&shared.home));
+    // BUG-20261212-108：根锚 shared.workspace_dir()（显式 workspace 覆盖
+    // 优先）——run --workspace 下与围栏/根锚同一工作区概念，spill 不再落
+    // 主 home 工作区；gateway 形态逐字节不变（覆盖空 = <home>/workspace）。
+    let spill_root = nemesis_path::resolve_spill_dir_in_workspace(&shared.workspace_dir());
     agent_loop.set_spill_root(spill_root.clone());
     // retention: startup sweep + daily midnight task. retention=0 disables.
     let spill_retention = cfg.agents.defaults.spill_retention_days.max(0) as u64;
@@ -483,7 +485,13 @@ pub fn build_agent_loop(
                 let sessions = removed.clone();
                 handle.spawn(async move {
                     for session_key in &sessions {
-                        bridge.on_session_end(session_key, "expired").await;
+                        // BUG-20261212-042：SessionEnd 桥按归属取（项目/agents
+                        // loop 各有自己的 CcHookBridge，project_dir=归属根）；
+                        // 未装配/未命中回落主桥。
+                        let b =
+                            nemesis_web::handlers::projects::owned_session_cc_bridge(session_key)
+                                .unwrap_or_else(|| std::sync::Arc::clone(&bridge));
+                        b.on_session_end(session_key, "expired").await;
                     }
                 });
             }
@@ -828,10 +836,11 @@ pub fn build_agent_loop(
     }
 
     // 8g. 目标系统 agent 工具（2026-11-17）：`goal` 单工具三 action
-    //（主 agent 专属——项目 loop 工具子集不带、cluster worker agent 不装：
-    // 目标绑定主会话，worker 会话无 goals 语义；同 8c/8f 边界）。
-    // config_path 注入 disable 的 allow_agent_disable 热读（config.json
-    // 单一真相源）。tier 策略：不进 tier_allowed_tools（仅 big 全量档可见）。
+    //（主 agent + 项目 loop 同装（2026-12-10 放开项目会话，spec.rs 项目
+    // 装配同源注册）；cluster worker agent 不装：目标绑定会话，worker
+    // 远端任务会话无 goals 语义）。config_path 注入 disable 的
+    // allow_agent_disable 热读（config.json 单一真相源）。tier 策略：
+    // 不进 tier_allowed_tools（仅 big 全量档可见）。
     #[cfg(feature = "goals")]
     {
         agent_loop.register_tool(

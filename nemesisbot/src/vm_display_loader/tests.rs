@@ -81,3 +81,56 @@ fn shutdown_before_load_never_dlopens_present_file() {
         "shutdown 未装载时不得 dlopen 在场 DLL（文件可删除 = 未加载）"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261211-005：宿主回调 C ABI panic 屏障
+// ---------------------------------------------------------------------------
+
+/// event 落盘即 panic 的 subscriber（模拟内部状态坏死的日志层）。
+struct PanickingSubscriber;
+
+impl tracing::Subscriber for PanickingSubscriber {
+    fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, _event: &tracing::Event<'_>) {
+        panic!("subscriber exploded");
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[test]
+fn callbacks_survive_panicking_subscriber() {
+    // 经 vtable 函数指针直调真实回调：回调体以 tracing 收尾，subscriber 在
+    // event 内 panic = 一次真实的回调体 panic。屏障缺失时 unwind 穿
+    // extern "C" 边界 = 测试进程 abort（进程级红不是断言红）。
+    let vt = build_vtable();
+    let tag = c"plugin-vm";
+    let msg = c"hello";
+    tracing::subscriber::with_default(PanickingSubscriber, || {
+        for lvl in 0..6 {
+            (vt.log.unwrap())(lvl, tag.as_ptr(), msg.as_ptr());
+        }
+        (vt.audit_event.unwrap())(tag.as_ptr(), msg.as_ptr());
+    });
+    // 屏障拦下后回调仍可用（没有毒化任何进程级状态）。
+    (vt.audit_event.unwrap())(tag.as_ptr(), msg.as_ptr());
+    (vt.log.unwrap())(2, tag.as_ptr(), msg.as_ptr());
+}
+
+#[test]
+fn workspace_dir_callback_null_buffer_returns_minus_1() {
+    // WORKSPACE_ROOT 未 set / null 缓冲 = -1（契约既有词汇）；panic 兜底与
+    // 之同码（兜底臂本身无可注入的 panic 源，机制级锁在 ffi_barrier tests）。
+    // port_query 同理兜底 PORT_QUERY_ERR_INTERNAL（契约既有「supervisor
+    // 不可得」码，见上方 port_query_without_supervisor_is_internal_error）。
+    let vt = build_vtable();
+    let n = (vt.get_workspace_dir.unwrap())(std::ptr::null_mut(), 0);
+    assert_eq!(n, -1);
+}

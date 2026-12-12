@@ -220,14 +220,42 @@ impl AgentLoop {
     /// remain permanently locked ("busy") and all subsequent messages for them
     /// are rejected.
     pub fn clear_session_busy(&self) {
-        let mut map = self.session_busy.lock();
-        let count = map.len();
-        map.clear();
-        if count > 0 {
-            tracing::warn!(
-                "[AgentLoop] Cleared {} session busy states (agent was stopped mid-processing)",
-                count
-            );
+        let cleared_busy: Vec<String> = {
+            let mut map = self.session_busy.lock();
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, s)| s.busy)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let count = map.len();
+            map.clear();
+            if count > 0 {
+                tracing::warn!(
+                    "[AgentLoop] Cleared {} session busy states (agent was stopped mid-processing)",
+                    count
+                );
+            }
+            keys
+        };
+        // 强停（任务中止）清掉的 busy 会话逐个发 busy=false：侧栏徽标随
+        // 事件退场，不等重播种快照兜底。
+        for key in &cleared_busy {
+            self.emit_session_busy_changed(key, false);
+        }
+    }
+
+    /// 会话忙/闲翻转事件发布（2026-12-10 会话列表实时状态显示）。
+    /// 只在状态转移函数内部调用；`agent_event_tx` 未装配（CLI / B 端
+    /// worker）= no-op（SystemNotice 同款纪律）。chat_id 在转移函数处
+    /// 不可得恒空串——路由靠 web pump 按 `session_key` 注入
+    /// `dashboard_session_id`。
+    fn emit_session_busy_changed(&self, session_key: &str, busy: bool) {
+        if let Some(tx) = self.agent_event_tx.read().as_ref() {
+            let _ = tx.send(nemesis_types::agent::AgentEvent::SessionBusyChanged {
+                session_key: session_key.to_string(),
+                chat_id: String::new(),
+                busy,
+            });
         }
     }
 
@@ -2052,26 +2080,34 @@ impl AgentLoop {
     /// Returns true if acquired, false if busy (and queue is full in queue mode).
     /// Mirrors Go's `tryAcquireSession()`.
     pub fn try_acquire_session(&self, session_key: &str) -> bool {
-        let mut map = self.session_busy.lock();
-        let state = map.entry(session_key.to_string()).or_default();
+        // 锁内只做状态转移，事件发布在锁外（send 回调不持锁）。
+        let acquired = {
+            let mut map = self.session_busy.lock();
+            let state = map.entry(session_key.to_string()).or_default();
 
-        if !state.busy {
-            state.busy = true;
-            return true;
+            if !state.busy {
+                state.busy = true;
+                true
+            } else {
+                // Session is busy — reject HERE. Queueing is NOT done at this layer:
+                // the old Queue path incremented queue_length WITHOUT storing the
+                // message, and release_session kept busy while queue_length>0 → the
+                // session could deadlock (no turn ever acquires to drain the
+                // counter). Busy-queueing lives in `crate::inbox` (FIFO per session),
+                // driven by `gate_inbound`'s busy branch — reachable since 's
+                // gate-in-pump restructure (the gate runs before the turn task is
+                // spawned, so a busy session is detected while its turn is still
+                // running). (queue_length stays 0, so release_session naturally sets
+                // busy=false.)
+                let _ = self.concurrent_mode;
+                false
+            }
+        };
+        // busy=true 只在真实翻转时发（已被占用拒入不重复发）。
+        if acquired {
+            self.emit_session_busy_changed(session_key, true);
         }
-
-        // Session is busy — reject HERE. Queueing is NOT done at this layer:
-        // the old Queue path incremented queue_length WITHOUT storing the
-        // message, and release_session kept busy while queue_length>0 → the
-        // session could deadlock (no turn ever acquires to drain the
-        // counter). Busy-queueing lives in `crate::inbox` (FIFO per session),
-        // driven by `gate_inbound`'s busy branch — reachable since 's
-        // gate-in-pump restructure (the gate runs before the turn task is
-        // spawned, so a busy session is detected while its turn is still
-        // running). (queue_length stays 0, so release_session naturally sets
-        // busy=false.)
-        let _ = self.concurrent_mode;
-        false
+        acquired
     }
 
     /// Release a session after processing.
@@ -2085,17 +2121,27 @@ impl AgentLoop {
     /// 对缺席键都回落默认值 (false, 0) / 0，摘除后观测等价；排队路径
     /// （queue_length > 0）条目保留不动。
     pub fn release_session(&self, session_key: &str) -> bool {
-        let mut map = self.session_busy.lock();
-        let has_queued = match map.get_mut(session_key) {
-            Some(state) if state.queue_length > 0 => {
-                state.queue_length -= 1;
-                // Keep busy since there are queued requests.
-                true
+        // 锁内只做状态转移，事件发布在锁外。
+        let has_queued = {
+            let mut map = self.session_busy.lock();
+            let has_queued = match map.get_mut(session_key) {
+                Some(state) if state.queue_length > 0 => {
+                    state.queue_length -= 1;
+                    // Keep busy since there are queued requests.
+                    true
+                }
+                Some(_) | None => false,
+            };
+            if !has_queued {
+                map.remove(session_key);
             }
-            Some(_) | None => false,
+            has_queued
         };
         if !has_queued {
-            map.remove(session_key);
+            // 无排队 = 条目已摘除 = 会话回空闲，发 busy=false。条目本就
+            // 不在（estop 已 clear / 防御性重复释放）时也发——幂等，前端
+            // 按值合并无害，还兜住强停竞态下的徽标退场。
+            self.emit_session_busy_changed(session_key, false);
         }
         has_queued
     }

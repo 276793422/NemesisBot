@@ -689,6 +689,18 @@ impl Tool for ListDirectoryTool {
             .await
             .map_err(|e| format!("Failed to read directory: {}", e))?;
 
+        // BUG-20261212-088：组装帽（条目/字节双闸）——旧形态 read_dir
+        // 循环无上限逐条 push，数十万条目目录（node_modules 根 / CI 临时
+        // 目录 / WinSxS）一次性组装几十~几百 MB String；loop 层 prune
+        // （8192）/spill 是**字符数事后闸**，作用在已完整进内存的结果上
+        // ——截断救不了已进内存的（read_file 20MB 帽同理由在本位点
+        // 成立；grep/read_file/exec 排水同族均有帽，本位点是残余）。
+        // 超限诚实截断 + 尾注记。
+        const MAX_LIST_ENTRIES: usize = 10_000;
+        const MAX_LIST_BYTES: usize = 8 * 1024 * 1024;
+        let mut truncated = false;
+        let mut total_bytes: usize = 0;
+
         let mut listing = Vec::new();
         let mut physical_names = std::collections::HashSet::new();
         while let Some(entry) = entries
@@ -722,7 +734,13 @@ impl Tool for ListDirectoryTool {
             // 知识库合并视图（2026-12-04 A）：物理在场的名字（含 link 形态
             // ——名字已被本地面占住）不让镜像同名条目重复出现。
             physical_names.insert(name.clone());
-            listing.push(format!("{} [{}]{}", name, type_tag, size_part));
+            let line = format!("{} [{}]{}", name, type_tag, size_part);
+            total_bytes += line.len() + 1;
+            listing.push(line);
+            if listing.len() >= MAX_LIST_ENTRIES || total_bytes >= MAX_LIST_BYTES {
+                truncated = true;
+                break;
+            }
         }
         // 知识库合并视图（2026-12-04 A）：镜像同 rel 目录条目中本地缺席
         // 的名字补进（物理目录存在时的合并臂；纯镜像目录见上方早退分支）。
@@ -736,7 +754,15 @@ impl Tool for ListDirectoryTool {
                 } else {
                     format!(" ({} bytes)", size)
                 };
-                listing.push(format!("{} [{}]{}", name, kind, size_part));
+                let line = format!("{} [{}]{}", name, kind, size_part);
+                total_bytes += line.len() + 1;
+                listing.push(line);
+                // BUG-20261212-088：镜像臂同受组装帽（truncate 时剩余镜像
+                // 条目诚实放弃）。
+                if listing.len() >= MAX_LIST_ENTRIES || total_bytes >= MAX_LIST_BYTES {
+                    truncated = true;
+                    break;
+                }
             }
         }
 
@@ -749,7 +775,14 @@ impl Tool for ListDirectoryTool {
             // guest/tools.rs / security middleware 的同语义实现保持一致，
             // 按名字排序。
             listing.sort();
-            Ok(listing.join("\n"))
+            let mut out = listing.join("\n");
+            if truncated {
+                out.push_str(&format!(
+                    "\n[list truncated: 目录条目超过组装上限（{MAX_LIST_ENTRIES} 条 / \
+                     {MAX_LIST_BYTES} 字节）——只含前缀，请用更精确的子目录路径或 grep]"
+                ));
+            }
+            Ok(out)
         }
     }
 

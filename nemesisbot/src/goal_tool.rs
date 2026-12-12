@@ -16,8 +16,9 @@
 //! 目录，是注册目标内容的合法通道（等价于 Dashboard create——人的
 //!意志经 LLM 转达，文件保护只防文件工具的越权写，不防本工具）。
 //!
-//! 注册面：仅主 agent（`agent_factory` 8g；项目 loop / cluster worker
-//! 不装——目标绑定主会话，worker 会话无 goals 语义）。
+//! 注册面：主 agent + 项目 loop 同装（`agent_factory` 8g / spec.rs 项目
+//! 装配，2026-12-10 放开项目会话；cluster worker 仍不装——远端任务会话
+//! 无 goals 语义）。storage 恒锚主 workspace（goals/ + config/goals.json）。
 //!
 //! tier 策略：不进 `tier_allowed_tools`（mini/normal 白名单天然不含，仅
 //! big/Unresolved 全量档可见）——目标自建是重决策面，小模型不供给。

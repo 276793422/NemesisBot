@@ -52,6 +52,7 @@ impl ModuleHandler for SessionsHandler {
             "trash_purge_all",
             "stats",
             "llm_logs",
+            "status",
         ]
     }
 
@@ -182,6 +183,35 @@ impl ModuleHandler for SessionsHandler {
                 Ok(Some(
                     serde_json::json!({ "sessions": web, "bindings": bindings }),
                 ))
+            }
+            "status" => {
+                // （2026-12-10 会话列表实时状态显示）批量忙/闲快照：前端
+                // 重播种基线（列表装载 / session.created / resync 后调用，
+                // 与 `session_busy` SSE 增量互补——事件管增量、快照管基线）。
+                // 入参只收客户端已知 sid 列表——不扫 jsonl（BUG-20261102-302
+                // 热路径纪律），纯内存查询。loop 解析失败（loop 缺席 / 项目
+                // 不可用）= false 诚实缺省：无 loop 引擎即无在飞回合。
+                let d = data.as_ref().ok_or_else(|| "missing data".to_string())?;
+                let ids = d
+                    .get("session_ids")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| "missing session_ids".to_string())?;
+                let mut statuses = serde_json::Map::new();
+                for id in ids {
+                    let Some(sid) = id.as_str() else {
+                        continue;
+                    };
+                    let session_key = format!(
+                        "{}{}",
+                        WEB_SESSION_KEY_PREFIX,
+                        nemesis_agent::session::SessionStore::sanitize_session_id(sid)
+                    );
+                    let busy = crate::handlers::projects::resolve_session_loop(ctx, &session_key)
+                        .map(|al| al.is_session_busy(&session_key))
+                        .unwrap_or(false);
+                    statuses.insert(sid.to_string(), serde_json::Value::Bool(busy));
+                }
+                Ok(Some(serde_json::json!({ "statuses": statuses })))
             }
             "mark_delivered" => {
                 // （2026-09-11 真机日志） 前端拉取会话历史后清零未送达
@@ -1168,12 +1198,16 @@ impl SessionsHandler {
                         .into_iter()
                         .filter_map(|p| {
                             let name = p.file_name()?.to_str()?.to_string();
-                            let files: Vec<String> = std::fs::read_dir(&p)
+                            // BUG-20261210-032：概览臂 files 必须显式排序（详情臂
+                            // 同款）——read_dir 顺序是平台实现细节，直回前端顺序
+                            // 跨平台不稳定。
+                            let mut files: Vec<String> = std::fs::read_dir(&p)
                                 .ok()?
                                 .filter_map(|e| e.ok())
                                 .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
                                 .map(|e| e.file_name().to_string_lossy().to_string())
                                 .collect();
+                            files.sort();
                             Some(serde_json::json!({
                                 "name": name,
                                 "is_aux": name.ends_with("_aux"),
@@ -1400,11 +1434,10 @@ pub(crate) async fn delete_session_body(
     }
     // 方言 SessionEnd（观察型，2026-08-29 T3）：显式删除也触发
     // （桥经 AgentLoop 的 cc_hooks_bridge 访问；未装配 = 跳过）。
-    // 先把桥 Arc 克隆出 guard 作用域，再 await（guard 不跨 await）。
-    let session_end_bridge = {
-        let guard = ctx.state.agent_loop.read();
-        guard.as_ref().and_then(|al| al.cc_hooks_bridge())
-    };
+    // BUG-20261212-042：桥按会话归属取（项目/agents loop 各有自己的
+    // CcHookBridge，project_dir=归属根；主桥会把项目会话钩子跑在主工作区）
+    // ——解析失败回退主桥，详见 resolve_session_cc_bridge。
+    let session_end_bridge = crate::handlers::projects::resolve_session_cc_bridge(ctx, session_key);
     if let Some(bridge) = session_end_bridge {
         bridge.on_session_end(session_key, "deleted").await;
     }

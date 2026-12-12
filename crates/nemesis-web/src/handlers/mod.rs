@@ -76,6 +76,11 @@ pub mod knowledge;
 // nemesisbot bin crate，本面走窄 trait 槽（gateway 装配注入，槽空诚实报）。
 #[cfg(feature = "tiangong")]
 pub mod tiangong;
+// webchat 通道管理面（webchat feature 门控，M1.5 进程内通道批）：
+// webchat.status/enable/disable 三命令——引擎住 nemesisbot bin crate，
+// 本面走窄 trait 槽（gateway 装配注入，槽空诚实报）。
+#[cfg(feature = "webchat")]
+pub mod webchat;
 // 事件驱动唤醒管理面（events.status/rules.get/rules.save；`events` feature
 // 门控——读泵观测快照 + events.json 规则 CRUD；项1 P2）。
 #[cfg(feature = "events")]
@@ -271,6 +276,11 @@ mod sessions_l22_tests;
 #[cfg(test)]
 mod sessions_list_order_tests;
 
+// （2026-12-10 会话列表实时状态显示）：sessions.status 批量忙/闲
+// 快照——缺参 bail / loop 缺席 false 诚实缺省 / loop 在场 busy 投影。
+#[cfg(test)]
+mod sessions_busy_tests;
+
 // v3 批次 3：sessions.llm_logs 报文直读——轮清单/轮详情/封顶
 // 截断/穿越拒绝/未绑定键空清单。
 #[cfg(test)]
@@ -360,6 +370,12 @@ pub fn register_all(router: &mut crate::ws_router::WsRouter) {
     #[cfg(feature = "tiangong")]
     {
         router.register(Arc::new(tiangong::TiangongHandler));
+    }
+    // webchat 通道管理面（`webchat` feature 门控；引擎槽 gateway 装配注入，
+    // 槽空诚实报「未装配」——headless / 裁剪构建零波及）。
+    #[cfg(feature = "webchat")]
+    {
+        router.register(Arc::new(webchat::WebchatHandler));
     }
     // 事件驱动唤醒管理面（`events` feature 门控；泵快照槽未装配诚实报）。
     #[cfg(feature = "events")]

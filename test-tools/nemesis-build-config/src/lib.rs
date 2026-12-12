@@ -9,7 +9,7 @@
 //!   `.config`       (selection) — the developer's current on/off choices
 //!   `nemesis-build-config export` — turns a `.config` into cargo `--features` args
 //!
-//! See docs/PLAN/2026-07-01_feature-trimming-and-build-configurator.md
+//! See docs/REPORT/2026-07-01_feature-trimming-and-build-configurator.md
 
 pub mod cargo_scan;
 pub mod config;

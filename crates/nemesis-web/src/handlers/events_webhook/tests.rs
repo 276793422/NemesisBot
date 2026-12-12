@@ -136,3 +136,230 @@ async fn payload_whitespace_trimmed_and_merge_window_folds_burst() {
     assert!(logged[0].contains("event one"), "两载荷合并列明");
     handle.abort();
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261212-091：公开面加固（路由层 body 帽 + per-IP 限流）回归锁。
+// ---------------------------------------------------------------------------
+
+use crate::api_handlers::AppState;
+use crate::events::EventHub;
+use crate::session::SessionManager;
+use axum::extract::connect_info::ConnectInfo;
+use axum::http::StatusCode;
+use http_body_util::BodyExt;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use tower::ServiceExt;
+
+/// 最小 AppState 字面量（board_asset/tests.rs 同款全字段形态；本模块只用
+/// `webhook_rate_limiter`，其余字段占位）。
+fn test_state() -> Arc<AppState> {
+    Arc::new(AppState {
+        cors_manager: None,
+        events_snapshot: None,
+        auth_token: String::new(),
+        session_count: Arc::new(AtomicUsize::new(0)),
+        workspace: None,
+        home: None,
+        version: "test".to_string(),
+        start_time: std::time::Instant::now(),
+        model_name: Arc::new(parking_lot::Mutex::new(String::new())),
+        model_base: Arc::new(parking_lot::Mutex::new(String::new())),
+        model_has_key: Arc::new(AtomicBool::new(false)),
+        event_hub: Arc::new(EventHub::new()),
+        running: Arc::new(AtomicBool::new(true)),
+        session_manager: Arc::new(SessionManager::with_default_timeout()),
+        inbound_tx: None,
+        streaming_provider: None,
+        ws_router: None,
+        agent_service: None,
+        data_store: None,
+        memory_manager: None,
+        forge: None,
+        agent_loop: Arc::new(parking_lot::RwLock::new(None)),
+        cluster: None,
+        quic_relay: None,
+        mail_plugin: None,
+        cluster_service: None,
+        cluster_log_dir: None,
+        workflow_engine: None,
+        #[cfg(feature = "workflow")]
+        chat_secret_store: Arc::new(nemesis_workflow::chat_secrets::ChatSecretStore::in_memory()),
+        #[cfg(not(feature = "workflow"))]
+        chat_secret_store: Arc::new(()),
+        #[cfg(feature = "workflow")]
+        webhook_rate_limiter: Arc::new(crate::handlers::workflow::WebhookRateLimiter::new()),
+        #[cfg(not(feature = "workflow"))]
+        webhook_rate_limiter: Arc::new(()),
+        internal_cmd_tx: None,
+        estop: None,
+        estop_audit: None,
+        background_registry: None,
+        signature_verify: None,
+        skills_install_gate: None,
+        session_stats: None,
+        cron: None,
+        board: None,
+    })
+}
+
+fn loopback(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+/// 生产路由（`production_route`）带路由层 body 帽：64KB 载荷流式产出，每
+/// 4KB 块产出计数 = 被上游真实读取的字节。旧形态（无路由层帽）axum 缺省
+/// 2MB 全量缓冲——64KB 全读后才在 handler 体内 413。
+#[tokio::test]
+async fn route_level_body_cap_stops_reading_at_limit() {
+    let router = production_route().with_state(test_state());
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let p2 = pulled.clone();
+    let stream = futures::stream::unfold(0usize, move |emitted| {
+        let p = p2.clone();
+        async move {
+            if emitted >= 64 * 1024 {
+                None
+            } else {
+                let chunk = vec![b'x'; 4096];
+                p.fetch_add(chunk.len(), Ordering::SeqCst);
+                Some((
+                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from(chunk)),
+                    emitted + 4096,
+                ))
+            }
+        }
+    });
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/events/webhook/any")
+        .header("content-type", "application/octet-stream")
+        .extension(ConnectInfo(loopback(40001)))
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap();
+    let resp = router.oneshot(req).await.expect("oneshot response");
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let pulled = pulled.load(Ordering::SeqCst);
+    assert!(
+        pulled < 32 * 1024,
+        "路由层帽（{WEBHOOK_BODY_LIMIT_BYTES}B）必须在读入少量后即停，实际读取 {pulled}B"
+    );
+}
+
+/// 路由层帽与协议上限之间的余量：8KB+1B（> 协议上限、< 路由层帽）必须
+/// 穿过路由层抵达 handler（不被 axum 层裸拒）。泵未注入 → handler 的
+/// 「泵未装配」503 JSON（`respond` 的装配检查先于 body 检查，文档化语义）；
+/// 协议上限的结构化 413 本体由 `oversize_body_is_413_without_queueing`
+/// 在 `respond` 层钉死——两测合起来 = 「≤9KB 到 handler / >9KB 路由层截」。
+#[tokio::test]
+async fn body_within_route_cap_reaches_handler() {
+    let router = production_route().with_state(test_state());
+    let body = vec![b'x'; 8 * 1024 + 1];
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/events/webhook/any")
+        .header("content-type", "application/octet-stream")
+        .extension(ConnectInfo(loopback(40002)))
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let resp = router.oneshot(req).await.expect("oneshot response");
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("handler JSON 应答体");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "got {json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("pump not wired"),
+        "必须抵达 handler（泵未装配语义）: {json}"
+    );
+}
+
+/// per-IP 限流：预算内请求照常进入 `respond`（泵未注入 → 诚实 503，旧语义
+/// 不变），超预算 → 429；另一 IP 不受牵连（per-IP 隔离）。
+#[cfg(feature = "workflow")]
+#[tokio::test]
+async fn per_ip_rate_limit_guards_public_webhook() {
+    let state = test_state();
+    // 限流器按 `ip()` 键控——两个**不同地址**（127/8 内皆回环）。
+    let ip_a = SocketAddr::from(([127, 0, 0, 2], 40003));
+    let ip_b = SocketAddr::from(([127, 0, 0, 3], 40004));
+    let call = |ip: SocketAddr| {
+        let state = state.clone();
+        async move {
+            handle_events_webhook(
+                State(state),
+                ConnectInfo(ip),
+                Path("any".to_string()),
+                axum::extract::Request::new(axum::body::Body::from("x")),
+            )
+            .await
+        }
+    };
+    for i in 0..60 {
+        let r = call(ip_a).await;
+        assert_eq!(
+            r.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "预算内第 {i} 次必须进入 respond（泵未注入 = 503）"
+        );
+    }
+    let r = call(ip_a).await;
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS, "超预算 429");
+    let r = call(ip_b).await;
+    assert_eq!(
+        r.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "per-IP 隔离：另一 IP 不受牵连"
+    );
+}
+
+/// 限流拒绝发生在读 body 之前（「rate limit first」）：超额请求零 body
+/// 读入——未认证调用方连载荷上传都不该被消费。
+#[cfg(feature = "workflow")]
+#[tokio::test]
+async fn rate_limit_rejects_before_reading_body() {
+    let state = test_state();
+    let ip = SocketAddr::from(([127, 0, 0, 4], 40005));
+    for _ in 0..60 {
+        let r = handle_events_webhook(
+            State(state.clone()),
+            ConnectInfo(ip),
+            Path("any".to_string()),
+            axum::extract::Request::new(axum::body::Body::empty()),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let router = production_route().with_state(state);
+    let pulled = Arc::new(AtomicUsize::new(0));
+    let p2 = pulled.clone();
+    let stream = futures::stream::unfold(0usize, move |emitted| {
+        let p = p2.clone();
+        async move {
+            if emitted >= 8 * 1024 {
+                None
+            } else {
+                p.fetch_add(4096, Ordering::SeqCst);
+                Some((
+                    Ok::<_, std::convert::Infallible>(bytes::Bytes::from(vec![b'x'; 4096])),
+                    emitted + 4096,
+                ))
+            }
+        }
+    });
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/events/webhook/any")
+        .header("content-type", "application/octet-stream")
+        .extension(ConnectInfo(ip))
+        .body(axum::body::Body::from_stream(stream))
+        .unwrap();
+    let resp = router.oneshot(req).await.expect("oneshot response");
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        pulled.load(Ordering::SeqCst),
+        0,
+        "限流拒绝后不得读取任何 body 字节"
+    );
+}

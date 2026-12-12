@@ -27,11 +27,17 @@ const SNIFF_BYTES: usize = 8 * 1024;
 /// 单脚本内容扫描上限（超过截断扫描——检测器对超长文本本就截断）。
 const MAX_SCAN_BYTES: usize = 512 * 1024;
 
-/// 脚本扩展名（点后小写比较）。覆盖 shell / PowerShell / Python / Ruby /
-/// Perl / Node 家族；无扩展名候选走 shebang 探测（`#!/` 前缀）。
-const SCRIPT_EXTENSIONS: &[&str] = &[
+/// 脚本扩展名（点后小写比较）——**crate 内单一真相源**（shell_bleed
+/// 同源引用；BUG-20261212-080：两表此前各自漂移——preexec 缺
+/// bat/cmd/lua（.bat 批处理是 Windows 主流脚本形态，注入样内容零扫描
+/// 且无 shebang 探测臂可救），shell_bleed 缺 bash/zsh/ksh/ash/pyw/pm/
+/// psm1/psd1，两扫描器对同一脚本各盖一半。并集 = 两个内容扫描面全覆盖，
+/// 方向 fail-closed（多扫 = 多审批卡，误报出路即审批卡）。覆盖 shell /
+/// PowerShell / Python / Ruby / Perl / Node / Windows 批处理 / Lua 家族；
+/// 无扩展名候选走 shebang 探测（`#!/` 前缀）。
+pub(crate) const SCRIPT_EXTENSIONS: &[&str] = &[
     "sh", "bash", "zsh", "ksh", "ash", "ps1", "psm1", "psd1", "py", "pyw", "rb", "pl", "pm", "js",
-    "mjs", "cjs", "ts",
+    "mjs", "cjs", "ts", "bat", "cmd", "lua",
 ];
 
 /// 扫描命中详情（pipeline 转成 force_approval 理由 + 审计事件）。

@@ -199,6 +199,90 @@ async fn select_files_git_filters_ghost_cached_entries() {
     assert_eq!(rels, vec!["alive.rs"], "幽灵条目应被盘面过滤剔除: {rels:?}");
 }
 
+/// 双平台建文件 symlink（Windows 无特权/开发者模式时失败）；false = 调用
+/// 方诚实 SKIP。BUG-20261212-063 回归夹具。
+#[allow(dead_code)]
+fn create_file_symlink(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
+    }
+}
+
+/// BUG-20261212-063：symlink 不进同步面（walk 臂「symlink 不进清单」纪律
+/// 对齐 git 臂）。select_files_git 的盘面过滤曾用跟随链接的 `is_file()`
+/// ——symlink-to-file 进打包清单 → pack_tar 跟随推进目标内容 → VM 改该
+/// 路径后 commit 回拉撞宿主叶 symlink 闸，全 commit 停车。
+#[tokio::test]
+async fn select_files_git_excludes_symlinks_from_selection() {
+    let probe = std::process::Command::new("git").arg("--version").output();
+    let Ok(out) = probe else {
+        eprintln!("SKIP: git 无法启动（环境不满足）");
+        return;
+    };
+    if !out.status.success() {
+        eprintln!("SKIP: git --version 失败（环境不满足）");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let git = |args: &[&str]| {
+        let mut c = std::process::Command::new("git");
+        c.arg("-c")
+            .arg("user.email=t@t")
+            .arg("-c")
+            .arg("user.name=t");
+        c.args(args).current_dir(root).output().unwrap()
+    };
+    assert!(git(&["init", "-q"]).status.success());
+    std::fs::write(root.join("real.txt"), b"content").unwrap();
+    if !create_file_symlink(&root.join("real.txt"), &root.join("link.txt")) {
+        eprintln!("SKIP: symlink 创建不可用（无特权/未开开发者模式）");
+        return;
+    }
+    assert!(git(&["add", "."]).status.success());
+    assert!(git(&["commit", "-q", "-m", "init"]).status.success());
+
+    let files = super::select_files_git(root).await.unwrap();
+    let rels: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+    assert!(
+        !rels.contains(&"link.txt"),
+        "symlink 条目不得进选源清单（盘面过滤不跟链接）: {rels:?}"
+    );
+    assert!(rels.contains(&"real.txt"), "普通文件照常进清单: {rels:?}");
+}
+
+/// BUG-20261212-063：git status 检测臂同纪律——stat_classify 曾用跟随
+/// 链接的 `std::fs::metadata`，symlink-to-file 被归为 Upsert 推进目标
+/// 内容。symlink 按链接本体分类（非普通文件）→ 跳过（与其余形态不进
+/// 工作副本同语义）。
+#[test]
+fn stat_classify_skips_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("a.txt"), b"content").unwrap();
+    if !create_file_symlink(&root.join("a.txt"), &root.join("b.txt")) {
+        eprintln!("SKIP: symlink 创建不可用（无特权/未开开发者模式）");
+        return;
+    }
+    let changes = super::stat_classify(root, vec!["a.txt".to_string(), "b.txt".to_string()]);
+    let upserts: Vec<&str> = changes
+        .iter()
+        .filter(|c| c.kind == HostChangeKind::Upsert)
+        .map(|c| c.rel.as_str())
+        .collect();
+    assert_eq!(
+        upserts,
+        vec!["a.txt"],
+        "symlink 条目按链接本体跳过: {upserts:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 打包：mode 覆写 + 单趟哈希 + 内容一致
 // ---------------------------------------------------------------------------

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# msg_class 构造门禁（docs/PLAN/2026-11-21_消息语义类型化msg_class架构计划.md
+# msg_class 构造门禁（docs/REPORT/2026-11-22_消息语义类型化msg_class交付报告.md
 # §10 第 3 条【B4】）：全仓禁止绕过构造器家族手写 InboundMessage 字面量——
 # 字面量 = msg_class 漏填/误标风险面（serde default=User 陷阱，检测网兜底
 # 之外的静态第一道）。

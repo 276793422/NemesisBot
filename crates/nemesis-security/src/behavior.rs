@@ -146,10 +146,9 @@ pub fn read_chain_events(chain_main: &Path) -> (Vec<ChainEvent>, u64) {
 
 /// RFC3339 本地时间戳 → `YYYY-MM-DD`（前 10 字符须为合法日历日）。
 fn local_date_from_timestamp(ts: &str) -> Option<String> {
-    if ts.len() < 10 {
-        return None;
-    }
-    let d = &ts[..10];
+    // BUG-20261210-031：get 替代裸 [..10]（len>=10 不保证字节 10 是字符边界，
+    // 多字节 timestamp 会 panic）——非边界/越界统一落 None，按跳行契约。
+    let d = ts.get(..10)?;
     chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()?;
     Some(d.to_string())
 }

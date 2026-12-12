@@ -112,6 +112,34 @@ pub fn validate_proxy_value(value: &str, is_no_proxy: bool) -> Result<(), String
     }
 }
 
+/// per-model 条目 proxy 写入闸（BUG-20261210-017）：非空必须白名单 scheme
+///（BUG-20261114-064 同源），空 = 清除/直连。与 update_field proxy 臂 /
+/// CLI `model add --proxy` / WSAPI models.add 同源同文案。
+pub fn validate_model_proxy_write(value: &str) -> Result<(), String> {
+    let v = value.trim();
+    if !v.is_empty() && !scheme_supported(v) {
+        return Err(format!(
+            "proxy must start with {} (or be empty to clear)",
+            PROXY_PREFIXES.join(" | ")
+        ));
+    }
+    Ok(())
+}
+
+/// per-model 条目 api_base 写入闸（BUG-20261210-017）：非空必须 http(s)://
+/// 前缀（api_base 是 HTTP 端点，代理形态属 proxy 字段职责），空 = 未设
+///（provider 前缀自动推断）。与 update_field api_base 臂同源同文案。
+pub fn validate_model_api_base_write(value: &str) -> Result<(), String> {
+    let v = value.trim();
+    if !v.is_empty() && !v.starts_with("http://") && !v.starts_with("https://") {
+        return Err(
+            "api_base must start with http:// | https:// (or be empty to reset to provider-prefix auto-detection)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// scheme 支持面判定（与 reqwest/hyper-util 实际支持的代理 scheme 对齐）：
 /// 非空且以白名单前缀开头 = true。空值 = false（调用方按「未配置」先判空）。
 /// 供注入点/读侧 WARN 用（BUG-20261114-064）。

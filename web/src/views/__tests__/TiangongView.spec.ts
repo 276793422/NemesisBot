@@ -570,14 +570,14 @@ describe('TiangongView · TAB2 历史备份（P4/P5 第二轮自查）', () => {
     // 实配对行：版本 + 归属（取尾段名）。
     expect(rows[0].text()).toContain('v1')
     expect(rows[0].text()).toContain('proj-a')
-    expect(rows[0].text()).not.toContain('旧库目录')
+    expect(rows[0].text()).not.toContain('归属待确认')
     expect(rows[0].find('button').attributes('disabled')).toBeUndefined()
     // 孤儿行：徽标 + 恢复禁用 + title 说明；删除钮仍可用。
     expect(rows[1].find('[data-testid="backup-orphan"]').exists()).toBe(true)
-    expect(rows[1].text()).toContain('旧库目录')
+    expect(rows[1].text()).toContain('归属待确认')
     const orphanBtns = rows[1].findAll('button')
     expect(orphanBtns[0].attributes('disabled')).toBeDefined()
-    expect(orphanBtns[0].attributes('title')).toContain('配对已不存在')
+    expect(orphanBtns[0].attributes('title')).toContain('无法确认备份归属')
     expect(orphanBtns[1].attributes('disabled')).toBeUndefined()
     w.unmount()
     confirmSpy.mockRestore()

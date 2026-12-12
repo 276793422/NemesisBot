@@ -66,6 +66,10 @@ pub mod persona;
 // Profile 子命令已带同款门，这里补齐模块本体。
 #[cfg(feature = "forge")]
 pub mod profile;
+/// 网页聊天驱动网关子命令（`webchat` feature 门控；CLI 命令随 feature
+/// 条件编译惯例）。
+#[cfg(feature = "webchat")]
+pub mod webchat;
 // QUIC CLI（与集群解耦：QUIC 自身配置/身份/中继是 QUIC 层
 // 资产，不寄居集群命令族；relay 运行面在 plugin_roaming 插件）。
 pub mod quic;

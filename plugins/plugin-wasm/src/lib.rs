@@ -287,10 +287,15 @@ pub unsafe extern "C" fn nvwa_store_drop(store: u64) {
 }
 
 /// 线程局部错误槽快照（调用方用 `nvwa_free_string` 释放）。
+/// panic 兜底 NULL（错误槽读不出 = 宿主按空串处置）。
 #[no_mangle]
 pub extern "C" fn nvwa_last_error() -> *mut c_char {
-    let msg = LAST_ERROR.with(|e| e.borrow().clone());
-    abi::string_to_cstr(&msg)
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    guard(|| {
+        let msg = LAST_ERROR.with(|e| e.borrow().clone());
+        Ok(abi::string_to_cstr(&msg))
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// 释放壳分配的字符串（`nvwa_call_export`/`nvwa_last_error` 返回值）。
@@ -299,7 +304,11 @@ pub extern "C" fn nvwa_last_error() -> *mut c_char {
 /// 指针必须来自本壳导出；空指针容忍。
 #[no_mangle]
 pub unsafe extern "C" fn nvwa_free_string(s: *mut c_char) {
-    if !s.is_null() {
-        drop(unsafe { std::ffi::CString::from_raw(s) });
-    }
+    // BUG-20261211-005：导出 panic 屏障（void 导出——吞 + 错误槽留痕）。
+    let _ = guard(|| {
+        if !s.is_null() {
+            drop(unsafe { std::ffi::CString::from_raw(s) });
+        }
+        Ok(())
+    });
 }

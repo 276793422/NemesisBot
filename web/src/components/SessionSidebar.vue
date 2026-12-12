@@ -22,6 +22,7 @@
 import { onMounted, onUnmounted, computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useSessionStore } from '../stores/session'
+import { useChatStore } from '../stores/chat'
 import { useToast } from '../composables/useToast'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useChatApi } from '../composables/useChatApi'
@@ -43,7 +44,7 @@ import ProjectCreateModal from './ProjectCreateModal.vue'
 // L22（2026-11-03 session PR 最小形态）：变更对比弹窗复用 M3 会话变更面板
 // （file_changes 聚合 + 逐文件 sessions.file_diff unified diff 渲染）。
 import SessionChangesPanel from './logs/SessionChangesPanel.vue'
-import type { SessionEntry, ProjectInfo } from '../composables/useChatApi'
+import type { SessionEntry } from '../composables/useChatApi'
 // WS9/P17（2026-09-26）：谱系树重排（组内子会话紧跟父会话 + 缩进深度）
 // 与弹窗「谱系」节祖先链行——纯视图工具，真相源在后端 meta。
 import { lineageChainLines } from '../utils/sessionLineage'
@@ -67,6 +68,7 @@ import {
 } from '../utils/sessionGrouping'
 
 const sessionStore = useSessionStore()
+const chatStore = useChatStore()
 const toast = useToast()
 const router = useRouter()
 const { openProjectDir, snooze, unsnooze, detach, importSession } = useChatApi()
@@ -270,32 +272,10 @@ async function openDir(key: string) {
   }
 }
 
-// 新建项目 modal（F1）。
+// 新建项目 modal（F1）。＋按钮恒 = 新建项目（2026-12-10 用户裁决：分叉语义
+// 归资源窗「＋项目」——项目会话里加放行目录走资源窗，侧栏不再劫持创建入口，
+// 否则项目会话里无法新建另一个项目）。
 const showProjectModal = ref(false)
-
-// D 批（2026-11-19）围栏多根：＋按钮语义分叉——当前会话属某项目 → 打开
-// 该项目的「添加目录」弹窗（给围栏加放行根）；非项目会话/无选中 → 原语义
-// 新建项目。addDirTarget 非空 = add-dir 模式在开（互斥挂载，v-if/v-else-if）。
-const addDirTarget = ref<ProjectInfo | null>(null)
-
-function onProjectPlusClick() {
-  const cur = sessionStore.sessions.find(s => s.id === sessionStore.currentId)
-  const pid = cur?.projectId
-  const proj = pid ? sessionStore.projects.find(p => p.id === pid) : undefined
-  if (proj) {
-    addDirTarget.value = proj
-  } else {
-    showProjectModal.value = true
-  }
-}
-
-/** ＋按钮 tooltip 随分叉语义走（当前会话属项目时提示「添加目录」）。 */
-const projectPlusTitle = computed(() => {
-  const cur = sessionStore.sessions.find(s => s.id === sessionStore.currentId)
-  const pid = cur?.projectId
-  const proj = pid ? sessionStore.projects.find(p => p.id === pid) : undefined
-  return proj ? `添加放行目录 — ${proj.name}` : '新建项目'
-})
 
 // ── projects.max 就近编辑（批次 3 配置页补全）：项目区标题条上的数字
 // 输入，撞上限报错处即可调；config.set_field 写 config.json projects.max，
@@ -344,15 +324,48 @@ onMounted(async () => {
   // B11（2026-10-18 snooze）：暂停标记变更（snooze/unsnooze/到期 sweeper
   // 唤醒）→ force 刷新——灰显与 ⏰ 徽标跟随列表数据。
   onSSE('session.updated', onSessionCreated)
+  // （2026-12-10 会话列表实时状态显示）：忙/闲增量事件 + 列表装载后
+  // 快照重播种（基线；SSE 断线窗口漏掉的翻转由下次重播种自愈）。
+  onSSE('session_busy', onSessionBusy)
+  onSSE('resync', onResyncSeed)
+  void seedBusySnapshot()
 })
 
 function onSessionCreated(_data: any) {
-  void sessionStore.fetchList(true)
+  void sessionStore.fetchList(true).then(() => seedBusySnapshot())
+}
+
+function onSessionBusy(data: any) {
+  if (data?.session_id) chatStore.setServerBusy(data.session_id, !!data.busy)
+}
+
+/** L2 resync（断线重连补齐提示）：忙/闲状态重播种（消息面重拉归
+ *  ChatPanel 的 onSSEResync）。 */
+function onResyncSeed(_data: any) {
+  void seedBusySnapshot()
+}
+
+/** sessions.status 批量快照重播种：只传当前列表已知 sid（后端不扫
+ *  jsonl——热路径纪律）。loop 缺席/断线静默——事件面 + 下次重播种兜底。 */
+async function seedBusySnapshot() {
+  const ids = sessionStore.sessions.map((s: SessionEntry) => s.id).filter(Boolean)
+  if (!ids.length) return
+  // BUG-20261211-015：记录请求发送时刻序号，回包应用时跳过此后到达过
+  // 事件的条目——陈旧快照不得压过更新的事件值（徽标永久卡忙防线）。
+  const seqAtSend = chatStore.serverBusyEventSeq
+  try {
+    const res = await request('sessions', 'status', { session_ids: ids })
+    if (res?.statuses) chatStore.seedServerBusy(res.statuses, seqAtSend)
+  } catch {
+    // 静默：无 loop 引擎 / 请求超时——不做显示层告警
+  }
 }
 
 onUnmounted(() => {
   offSSE('session.created', onSessionCreated)
   offSSE('session.updated', onSessionCreated)
+  offSSE('session_busy', onSessionBusy)
+  offSSE('resync', onResyncSeed)
 })
 
 function select(id: string) {
@@ -834,8 +847,8 @@ function relTime(ts: string): string {
             @click.stop
           />
         </label>
-        <!-- D 批：＋语义分叉——项目会话 = 给该项目加放行目录；否则新建项目 -->
-        <button class="project-create-btn" :title="projectPlusTitle" @click="onProjectPlusClick">＋</button>
+        <!-- ＋恒 = 新建项目（2026-12-10：分叉语义归资源窗「＋项目」，侧栏不劫持创建入口） -->
+        <button class="project-create-btn" title="新建项目" @click="showProjectModal = true">＋</button>
       </div>
       <div v-if="sessionStore.projects.length === 0" class="section-empty">暂无项目——点「＋」注册一个目录</div>
 
@@ -937,6 +950,14 @@ function relTime(ts: string): string {
               <!-- 2026-10-20：分支会话标记（⑂ 弱化色前缀，取代旧 fork-line 的 ↳ 行首） -->
               <span v-if="s.parent" class="fork-marker" title="分支会话">⑂</span>
               {{ title(s) }}
+              <!-- （2026-12-10 会话列表实时状态显示）服务端忙/闲徽标：该
+                   会话在任意入口（本窗口/其他窗口/后台 cron 等）有在飞
+                   回合——呼吸绿点。与 ⏰/💤/🔓 徽标共存不互斥。 -->
+              <span
+                v-if="chatStore.isServerBusy(s.id)"
+                class="busy-dot"
+                title="会话进行中"
+              ></span>
               <!-- B11（2026-10-18 snooze）: 暂停中徽标（行灰显 + 到期自动恢复）。 -->
               <span
                 v-if="isSnoozed(s)"
@@ -1101,17 +1122,8 @@ function relTime(ts: string): string {
       @close="forkTarget = null"
       @forked="onForked"
     />
-    <!-- L6++ F1: 新建项目弹窗 -->
+    <!-- L6++ F1: 新建项目弹窗（＋按钮恒走此弹窗；add-dir 分叉已归资源窗，2026-12-10） -->
     <ProjectCreateModal v-if="showProjectModal" @close="showProjectModal = false" />
-    <!-- D 批围栏多根：给当前会话所属项目添加放行目录（＋按钮分叉的项目臂）。
-         @updated 原位刷新 addDirTarget，弹窗内 extra_dirs 列表即时反映摘除/新增。 -->
-    <ProjectCreateModal
-      v-else-if="addDirTarget"
-      mode="add-dir"
-      :project="addDirTarget"
-      @close="addDirTarget = null"
-      @updated="p => (addDirTarget = p)"
-    />
   </div>
 </template>
 
@@ -1432,6 +1444,34 @@ function relTime(ts: string): string {
   font-size: 11px;
   display: inline-block;
   vertical-align: 1px;
+}
+/* （2026-12-10 会话列表实时状态显示）服务端忙/闲徽标——呼吸绿点：
+ * 该会话在任意入口有在飞回合。prefers-reduced-motion 下退化为静态点。 */
+.busy-dot {
+  margin-left: 6px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--success, #2ea043);
+  display: inline-block;
+  vertical-align: 2px;
+  animation: busy-dot-breathe 1.6s ease-in-out infinite;
+}
+@keyframes busy-dot-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .busy-dot {
+    animation: none;
+  }
 }
 /* L22（2026-11-03）：变更对比弹窗（session PR 最小形态）——面板与空态
  * 提示；modal-box/modal-backdrop/info-actions 样式复用会话信息弹窗。 */

@@ -410,7 +410,9 @@ pub async fn test_cli_onboard_default(ws: &TestWorkspace, bin: &Path) -> Vec<Tes
     // --- Test `onboard --default` format on a fresh workspace ---
     // This verifies the flag-style calling convention works independently.
     {
-        let fresh_ws = match TestWorkspace::new() {
+        // BUG-20261210-033：测试作用域工作区必须用 new_internal——套件级
+        // new() 的 Drop 是异常观测点，正常析构会打假阳性诊断并泄漏树。
+        let fresh_ws = match TestWorkspace::new_internal() {
             Ok(w) => w,
             Err(e) => {
                 results.push(fail(

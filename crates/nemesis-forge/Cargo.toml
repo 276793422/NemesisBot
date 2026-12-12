@@ -19,6 +19,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 tracing = { workspace = true }
+dirs = { workspace = true }  # BUG-20261211-004：sanitizer home 链真源 fallback
 chrono = { workspace = true }
 uuid = { workspace = true }
 parking_lot = { workspace = true }

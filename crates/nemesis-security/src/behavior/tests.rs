@@ -280,6 +280,47 @@ fn read_chain_events_parses_and_counts_skipped() {
     assert_eq!(events[2].operation, "unknown", "空 operation → unknown");
 }
 
+/// BUG-20261210-031 回归锁：审计行 timestamp 为多字节串（字节 10 落续字节）
+/// 时旧裸 `&ts[..10]` 直接 panic——修复后按跳行契约计入 skipped，合法行照常解析。
+#[test]
+fn read_chain_events_skips_multibyte_timestamp_without_panic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let chain = tmp.path().join("audit_chain.jsonl");
+    let mut body = String::new();
+    // 10 个汉字 = 30 字节，字节 10 落第 4 字（志，字节 9-11）内部——旧代码必 panic。
+    body.push_str(&chain_line(
+        "审计日志行时间戳测试",
+        "file_read",
+        "allow",
+        "u1",
+    ));
+    body.push('\n');
+    body.push_str(&chain_line(
+        "2026-12-04T10:00:00+08:00",
+        "file_read",
+        "allow",
+        "u2",
+    ));
+    body.push('\n');
+    std::fs::write(&chain, body).unwrap();
+
+    let (events, skipped) = read_chain_events(&chain);
+    assert_eq!(events.len(), 1, "合法 ASCII 行应照常解析");
+    assert_eq!(events[0].user, "u2");
+    assert_eq!(skipped, 1, "多字节 timestamp 行应诚实跳行");
+}
+
+/// 直锁 local_date_from_timestamp：多字节/短串统一 None 不 panic，合法日期照常。
+#[test]
+fn local_date_from_timestamp_multibyte_and_short_return_none() {
+    assert!(super::local_date_from_timestamp("审计日志行时间戳测试").is_none());
+    assert!(super::local_date_from_timestamp("短").is_none());
+    assert_eq!(
+        super::local_date_from_timestamp("2026-12-04T10:00:00+08:00").as_deref(),
+        Some("2026-12-04")
+    );
+}
+
 #[test]
 fn read_chain_events_reads_segments_sorted() {
     let tmp = tempfile::tempdir().unwrap();

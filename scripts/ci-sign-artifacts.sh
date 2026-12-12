@@ -2,7 +2,7 @@
 # ============================================================================
 # ci-sign-artifacts.sh — CI 侧 v4 签名（daily-release.yml 的 Sign artifacts step 调用）
 #
-# 计划: docs/PLAN/2026-09-23_ci-v4-signing-integration.md §5（P1.1）
+# 计划: docs/REPORT/2026-09-23_ci-v4-signing-integration.md §5（P1.1）
 #
 # 用法:   ci-sign-artifacts.sh <staging_dir>
 # 环境变量:
@@ -38,7 +38,7 @@ trap 'rm -rf "$WORK"' EXIT
 # --- 降级 1: Secrets 未配置 -------------------------------------------------
 if [ -z "${NMB_ISSUING_SK:-}" ] || [ -z "${NMB_ISSUING_CERT:-}" ]; then
     echo "⚠️ 未配置 NMB_ISSUING_SK_HEX / NMB_ISSUING_CERT_HEX Secrets——产物跳过签名"
-    echo "   （配置方法见 docs/PLAN/2026-09-23_ci-v4-signing-integration.md §6）"
+    echo "   （配置方法见 docs/REPORT/2026-09-23_ci-v4-signing-integration.md §6）"
     exit 0
 fi
 

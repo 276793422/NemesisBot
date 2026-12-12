@@ -172,22 +172,38 @@ fn read_workspace_rel_rejects_malformed_paths() {
     let root = dir.path().canonicalize().expect("canonical root");
     let reject = |rel: &str, needle: &str| {
         let err = read_workspace_rel(&root, rel, 1024).expect_err(rel);
-        assert!(err.contains(needle), "{rel}: {err}");
+        assert!(
+            matches!(err, WorkspaceReadError::Denied(_)),
+            "{rel}: 应为 Denied 臂，实际 {err:?}"
+        );
+        assert!(err.text().contains(needle), "{rel}: {:?}", err.text());
+    };
+    // 平台分叉形态带臂预期（BUG-20261212-096 分型后：解析不到且不存在 =
+    // NotFound 臂——文件确实不存在，NotFound 语义诚实）。
+    let reject_arm = |rel: &str, denied: bool, needle: &str| {
+        let err = read_workspace_rel(&root, rel, 1024).expect_err(rel);
+        assert_eq!(
+            matches!(err, WorkspaceReadError::Denied(_)),
+            denied,
+            "{rel}: 臂预期不符，实际 {err:?}"
+        );
+        assert!(err.text().contains(needle), "{rel}: {:?}", err.text());
     };
     reject("", "empty path");
-    // 盘符形态的平台语义分叉：Windows 下 `C:\x` 是绝对路径（落 absolute
-    // 臂）、`/x` 是盘符相对（落 cannot resolve 臂）；POSIX 下 `C:\x` 只是
-    // 含反斜杠的相对文件名（走 resolve → cannot resolve），`/x` 才是绝对。
-    reject(
+    // 盘符形态的平台语义分叉：Windows 下 `C:\x` 是绝对路径（Denied/absolute
+    // 臂）、`/x` 是盘符相对且不存在（NotFound/cannot resolve）；POSIX 相反。
+    reject_arm(
         "C:\\abs\\path.txt",
+        cfg!(windows),
         if cfg!(windows) {
             "absolute"
         } else {
             "cannot resolve"
         },
     );
-    reject(
+    reject_arm(
         "/abs/path.txt",
+        !cfg!(windows),
         if cfg!(windows) {
             "cannot resolve"
         } else {
@@ -198,16 +214,64 @@ fn read_workspace_rel_rejects_malformed_paths() {
     reject("a/../b.txt", "escapes workspace");
     reject("a~b.txt", "malformed");
     reject("ABCDEF~1", "malformed");
-    reject("ghost.txt", "cannot resolve");
     // 目录拒绝。
     std::fs::create_dir_all(root.join("sub")).expect("mkdir");
     reject("sub", "directory");
     // 超限拒绝。
     std::fs::write(root.join("big.txt"), vec![0u8; 2048]).expect("write");
-    let err = read_workspace_rel(&root, "big.txt", 1024)
-        .err()
-        .unwrap_or_else(|| panic!("over limit"));
-    assert!(err.contains("exceeds workspace-read limit"));
+    match read_workspace_rel(&root, "big.txt", 1024) {
+        Err(WorkspaceReadError::Denied(e)) => {
+            assert!(e.contains("exceeds workspace-read limit"), "{e}");
+        }
+        other => panic!("over limit 应为 Denied 臂，实际 {other:?}"),
+    }
+}
+
+/// BUG-20261212-095：宿主配置面（`config/` 子树）拒绝——vault.enc /
+/// credentials.yaml / 集群 token 所在面不进 guest 读面；`configs/`、
+/// `myconfig/` 等前缀近邻不受累。
+#[test]
+fn read_workspace_rel_denies_host_config_subtree() {
+    let dir = crate::test_support::test_tempdir();
+    let root = dir.path().canonicalize().expect("canonical root");
+    std::fs::create_dir_all(root.join("config").join("nested")).expect("mkdir");
+    std::fs::write(root.join("config").join("vault.enc"), b"ciphertext").expect("write");
+    std::fs::write(root.join("config").join("nested").join("x.json"), b"{}").expect("write");
+    for rel in ["config/vault.enc", "config/nested/x.json", "config"] {
+        match read_workspace_rel(&root, rel, 1024) {
+            Err(WorkspaceReadError::Denied(e)) => {
+                assert!(e.contains("host config face is not readable"), "{rel}: {e}");
+            }
+            other => panic!("{rel} 应为 Denied 臂（宿主配置面），实际 {other:?}"),
+        }
+    }
+    // 前缀近邻不受累：configs/ 与 myconfig/ 下的普通文件照常可读。
+    std::fs::create_dir_all(root.join("configs")).expect("mkdir");
+    std::fs::create_dir_all(root.join("myconfig")).expect("mkdir");
+    std::fs::write(root.join("configs").join("a.txt"), b"a").expect("write");
+    std::fs::write(root.join("myconfig").join("b.txt"), b"b").expect("write");
+    assert_eq!(
+        read_workspace_rel(&root, "configs/a.txt", 1024).expect("configs ok"),
+        b"a"
+    );
+    assert_eq!(
+        read_workspace_rel(&root, "myconfig/b.txt", 1024).expect("myconfig ok"),
+        b"b"
+    );
+}
+
+/// BUG-20261212-096：文件不存在 = NotFound 分型（WIT not-found 语义），
+/// 不再与策略拒绝混同。
+#[test]
+fn read_workspace_rel_classifies_missing_file_as_not_found() {
+    let dir = crate::test_support::test_tempdir();
+    let root = dir.path().canonicalize().expect("canonical root");
+    match read_workspace_rel(&root, "ghost.txt", 1024) {
+        Err(WorkspaceReadError::NotFound(e)) => {
+            assert!(e.contains("cannot resolve"), "{e}");
+        }
+        other => panic!("缺席文件应为 NotFound 臂，实际 {other:?}"),
+    }
 }
 
 #[test]

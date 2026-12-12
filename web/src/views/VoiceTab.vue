@@ -605,10 +605,17 @@ async function stopSpeakerTest() {
 }
 
 async function updateSpeakerThreshold(value: number) {
+  // BUG-20261212-056：乐观回滚——此前空 catch 吞错且无回滚，保存失败时
+  // UI 显示新阈值、后端保持旧值（重载从后端恢复 = 漂移可见），违背同页
+  // 「不假装可用」诚实降级纪律。
+  const prev = speakerThreshold.value
   speakerThreshold.value = value
   try {
     await request('voice', 'speaker_set_threshold', { threshold: value })
-  } catch {}
+  } catch (e) {
+    speakerThreshold.value = prev
+    toast.error('声纹阈值保存失败，已回滚: ' + e)
+  }
 }
 
 onMounted(async () => {

@@ -125,7 +125,7 @@ fn none_plugin_is_passthrough() {
         "双 None 直通"
     );
     assert_eq!(
-        rescan_tool_output(None, "exec", input.clone()),
+        rescan_tool_output(None, "exec", "", input.clone()),
         input,
         "入口 None（安全模块未装配）直通"
     );
@@ -145,7 +145,7 @@ fn security_plugin_end_to_end_rescans_output() {
         ..Default::default()
     });
     let input = format!("leaked {AWS_KEY} and card {VISA}");
-    let out = rescan_tool_output(Some(&plugin), "read_file", input);
+    let out = rescan_tool_output(Some(&plugin), "read_file", "", input);
 
     assert!(!out.contains(AWS_KEY), "入口级：明文键必须被遮蔽：{out}");
     assert!(!out.contains(VISA), "入口级：卡号必须被遮蔽：{out}");
@@ -175,7 +175,7 @@ fn plugin_with_audit_chain(credential: bool, dlp: bool) -> (SecurityPlugin, std:
 fn credential_hit_writes_audit_chain_record() {
     let (plugin, chain_path) = plugin_with_audit_chain(true, false);
     let input = format!("read result value={AWS_KEY} trailing");
-    let out = rescan_tool_output(Some(&plugin), "read_file", input);
+    let out = rescan_tool_output(Some(&plugin), "read_file", "", input);
 
     assert!(!out.contains(AWS_KEY), "遮蔽语义零回归");
     let chain = std::fs::read_to_string(&chain_path).expect("审计链文件应存在");
@@ -233,7 +233,7 @@ db_pass = {{vault:main/db}}
 fn clean_output_writes_no_audit_record() {
     let (plugin, chain_path) = plugin_with_audit_chain(true, true);
     let input = "ordinary tool output with no secrets at all, just prose".to_string();
-    let out = rescan_tool_output(Some(&plugin), "web_fetch", input);
+    let out = rescan_tool_output(Some(&plugin), "web_fetch", "", input);
     assert!(!out.contains("输出已脱敏"));
     let chain = std::fs::read_to_string(&chain_path).unwrap_or_default();
     assert!(!chain.contains("tool.output."), "干净输出零台账：{chain}");

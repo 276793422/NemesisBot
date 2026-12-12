@@ -62,6 +62,11 @@ pub(crate) struct CompactState {
     /// 「无实效摘要反复烧 token」，不是判会话死刑；真实长会话涨破窗口 =
     /// 死亡，比冷却限速的偶尔一次摘要尝试代价高。None = 尚无救援。
     last_rescue: Option<std::time::Instant>,
+    /// 增量摘要链自上次全前缀 grounding（校准）以来的采纳计数（纯内存，
+    /// 重启归零）。每采纳 +1；达 [`COMPACT_GROUNDING_EVERY_ADOPTIONS`]
+    /// 时下一次摘要强制走全前缀 grounding 路径，采纳后归零——增量
+    /// UPDATE 链的漂移随次数累积，定期校准兜底摘要质量。
+    pub(crate) since_grounding: u32,
 }
 
 /// 压缩进行中登记条目（2026-11-09 刷新恢复方案 A）：compaction_start
@@ -454,6 +459,17 @@ pub(crate) const COMPACT_NOOP_PREFIX_NOTE: &str = "[自动摘要无事可做] �
 /// pause auto-summarization and warn.
 const COMPACT_STUCK_LIMIT: u32 = 2;
 
+/// 增量摘要链的 grounding（全前缀校准）节奏：每这么多次采纳后，下一次
+/// 摘要强制走全前缀 grounding 路径（现行 batch/multipart/merge 形态，
+/// 字节不变），采纳后归零。增量 UPDATE 链（F3，层解耦重构）只在两次
+/// grounding 之间累积漂移，摘要质量有界。
+const COMPACT_GROUNDING_EVERY_ADOPTIONS: u32 = 8;
+
+/// 折叠增量短路阈值（F5，防御性封底）：折叠切片
+/// 折叠增量短路一次性注记（与 [`COMPACT_NOOP_PREFIX_NOTE`] 同款单发闸
+/// `noop_noticed`，不同文案——触发条件不同：有事可折但增量太小）。
+const COMPACT_NO_INCREMENT_NOTE: &str = "[自动摘要跳过] 上下文已过压缩触发点，但本次可折叠的增量太小（省不回无进展守卫的 5% 门槛），单独跑一次摘要链不成比例。本次跳过且不计失败；增量累积到下一次触发时会正常压缩。";
+
 /// ④ 死人开关高危水位线（窗口百分比）：stuck 闩置位但信号 ≥ 窗口的此比例
 /// 时，放行一次救援摘要尝试——上下文涨破窗口 = 会话死亡，比一次有冷却限速
 /// 的摘要尝试代价高。取 95%：触发点默认 75%、溢出在 100%，95% 是
@@ -573,9 +589,14 @@ pub(crate) const VOICE_PLAYBACK_SUFFIX: &str = "（语音播报模式已开启�
 ///
 /// `summary` is `(text, covers_up_to)`; `None` sends the history verbatim.
 /// `covers_up_to` indexes the full history vector including the system prompt
-/// at index 0. The system prompt is never summarized — it is rebuilt as the
-/// leading system message with the summary appended (so the cached prefix
-/// stays stable between summary updates).
+/// at index 0. The system prompt is never summarized and never rewritten —
+/// it is re-emitted byte-identical as the leading system message, and the
+/// summary travels as a standalone user turn right after it (first turn when
+/// there is no system prompt). That makes "first non-system message is user"
+/// a structural property of the projection layer: the verbatim tail may
+/// legitimately start at an assistant/tool turn, and the fold boundary no
+/// longer has to chase a user anchor (the user-first clamp this replaced was
+/// the dead-zone geometry behind BUG-20261211-023).
 pub(crate) fn project_history_for_request(
     history: &[crate::types::ConversationTurn],
     summary: Option<(&str, usize)>,
@@ -584,32 +605,33 @@ pub(crate) fn project_history_for_request(
     {
         let c_idx = covers_up_to.min(history.len());
         // Verbatim tail starts at c_idx but never re-includes the system
-        // prompt at index 0 (it is rebuilt as the leading message below).
+        // prompt at index 0 (it is re-emitted verbatim below).
         let tail_start = c_idx.max(1).min(history.len());
-        let summary_block = format!("\n\n## Summary of Previous Conversation\n\n{}", text);
+        let summary_block = format!("## Summary of Previous Conversation\n\n{}", text);
 
         let mut out: Vec<crate::types::ConversationTurn> =
-            Vec::with_capacity(history.len() - tail_start + 1);
+            Vec::with_capacity(history.len() - tail_start + 2);
         if history.first().is_some_and(|t| t.role == "system") {
-            // Merge the summary into the configured system prompt (history[0]).
-            let mut sys = history[0].clone();
-            sys.content.push_str(&summary_block);
-            out.push(sys);
-        } else {
-            // No system prompt at history[0]: emit the summary as a
-            // dedicated leading system turn so the provider still sees it.
-            out.push(crate::types::ConversationTurn {
-                role: "system".to_string(),
-                content: summary_block,
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-                timestamp: chrono::Local::now().to_rfc3339(),
-                reasoning_content: None,
-                tool_name: None,
-                tool_result_projection: None,
-                image_refs: Vec::new(),
-            });
+            // System prompt stays byte-identical across summary updates —
+            // merging the summary into it used to rewrite (and thereby fully
+            // invalidate) the cached prefix on every re-summarization.
+            out.push(history[0].clone());
         }
+        // Summary as a standalone user turn right after the system prompt
+        // (or as the very first turn when there is no system prompt): the
+        // provider's "first non-system message must be user" requirement is
+        // satisfied by this turn alone.
+        out.push(crate::types::ConversationTurn {
+            role: "user".to_string(),
+            content: summary_block,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            timestamp: chrono::Local::now().to_rfc3339(),
+            reasoning_content: None,
+            tool_name: None,
+            tool_result_projection: None,
+            image_refs: Vec::new(),
+        });
         out.extend(history[tail_start..].iter().cloned());
         out
     } else {
@@ -755,23 +777,13 @@ impl AgentLoop {
             history.len().saturating_sub(K_TARGET)
         };
         let new_c = tool_safe_boundary(&history, raw_new_c);
-        // user-first 铁律（2026-11-27 live 实证）：投影后请求的第一条非
-        // system 消息必须是 user（anthropic 协议端点 400 [1214] glm
-        // 「messages 参数非法」live 抓捕；provider 层逐字序列化无兜底，
-        // 见 anthropic.rs build_request_body）。折叠边界无条件回退到
-        // ≤ new_c 的最近 user 轮——**与轴无关**：turn 末轴同样成立，
-        // 下一条 user 追加在尾部、救不了首条（几何依赖，keep_recent <
-        // 被折 tool 载荷时必现）。例外：new_c 覆盖全部历史（尾部为空）
-        // → 请求 = system+摘要（+后续新 user），wire 合法，不钳（应急链
-        // tail→0 最后一搏依赖此豁免）。
-        let new_c = if new_c >= history.len() {
-            new_c
-        } else {
-            history[..=new_c]
-                .iter()
-                .rposition(|t| t.role == "user")
-                .map_or(0, |u| tool_safe_boundary(&history, u))
-        };
+        // user-first 约束已上移到投影层（2026-12-11 层解耦重构）：摘要以
+        // 独立 user turn 紧跟 system（[`project_history_for_request`]），
+        // wire 的第一条非 system 消息**结构性恒为 user**——折叠边界不再
+        // 需要回退到最近 user 轮，可以落在任意几何（含单 turn 无 user 的
+        // 长工具尾）。此处曾有的 user-first 钳制正是与之组合成确定性自旋
+        // 死区的根因（BUG-20261211-023），已删除。`tool_safe_boundary`
+        // 保留：折叠边界永不切在 tool_call/result 对中间仍是硬约束。
         // 触发比较用混合信号（锚点实报 + 增量，双向收敛）。`new_c > c`
         // 闸保留——可折叠前缀没变化时（尾巴太短/工具与 system 占大头）摘要帮
         // 不上，交给 force_compression，不空转。
@@ -836,6 +848,60 @@ impl AgentLoop {
                     COMPACT_NOOP_PREFIX_NOTE,
                 )
                 .await;
+            }
+        }
+
+        // F5 折叠增量短路（BUG-20261211-023 防复发封底）：折叠切片
+        // `history[c.max(1)..new_c]` 的投影估算（与 tail_tokens 同轴——
+        // 含 tool 投影质量，被折掉的 tool 往返是真节省）连无进展守卫的
+        // 5% 门槛（`min_save = est_before×RATIO/100`，与下方守卫同源）
+        // 都够不到时直接跳过——守卫的弃用判决前移到闸门口，LLM 链一次
+        // 都不烧（增量不够时摘了也必然被守卫丢弃：saved ≈ fold_increment
+        // − 摘要增长）。曾有的 user-first 钳制 ×无 user 工具尾把折叠
+        // 增量钉在 1 条消息却照烧 3 调用摘要链——层解耦（摘要独立 user
+        // turn + 钳制删除）后死区消失，本闸封住残余退化几何。刻意用
+        // **相对门槛**而非绝对 token 地板：绝对地板会误杀小窗口/小会话
+        // 的正当地折叠（比例上划算但绝对值小），也让玩具尺度的机制单测
+        // 无法触达摘要路径。
+        if will_summarize {
+            let slice_start = c.max(1).min(history.len());
+            let slice_end = new_c.min(history.len());
+            let fold_increment = if slice_end > slice_start {
+                estimate_tokens_for_turns_projected(&history[slice_start..slice_end])
+            } else {
+                0
+            };
+            let est_before_floor =
+                crate::session::estimate_tokens(existing_summary).saturating_add(tail_tokens);
+            let min_save_floor = est_before_floor * COMPACT_NO_PROGRESS_RATIO / 100;
+            if fold_increment < min_save_floor {
+                will_summarize = false;
+                info!(
+                    "[AgentLoop] summarize skipped for {}: fold increment {slice_start}..{slice_end} ≈ {fold_increment} tokens < guard floor {min_save_floor} (adoption would be discarded anyway); no attempt made, no failure counted",
+                    session_key
+                );
+                let fire = {
+                    let mut states = self.compact_state.lock();
+                    if states.len() > SESSION_STATE_MAX_ENTRIES {
+                        states.clear();
+                    }
+                    let st = states.entry(session_key.to_string()).or_default();
+                    if st.noop_noticed {
+                        false
+                    } else {
+                        st.noop_noticed = true;
+                        true
+                    }
+                };
+                if fire {
+                    self.persist_and_send_compaction_note(
+                        session_key,
+                        channel,
+                        chat_id,
+                        COMPACT_NO_INCREMENT_NOTE,
+                    )
+                    .await;
+                }
             }
         }
 
@@ -1033,7 +1099,15 @@ impl AgentLoop {
         // 台账注入，见 `summarize_prefix_owned`）；Summary = 采用组件文本
         // （宿主照跑无进展守卫 / covers 推进 / 通知 / hooks 全套）；
         // Skip = 同内置「无可摘要内容」路径（loud warn + covers 不推进）。
-        let summary = {
+        // F3 grounding 节奏：增量链每 [`COMPACT_GROUNDING_EVERY_ADOPTIONS`]
+        // 次采纳后强制一次全前缀校准（现有摘要非空时才有增量/grounding
+        // 之分；首次折叠 existing 为空天然是全前缀）。
+        let grounding_now = self
+            .compact_state
+            .lock()
+            .get(session_key)
+            .is_some_and(|st| st.since_grounding >= COMPACT_GROUNDING_EVERY_ADOPTIONS);
+        let (summary, builtin_incremental) = {
             use crate::r#loop::policy::{CompactExecInput, CompactExecVerdict};
             let exec_input = CompactExecInput {
                 session_key,
@@ -1044,8 +1118,9 @@ impl AgentLoop {
             };
             let slot = self.compact_policy.read().clone();
             match slot.generate_summary(&exec_input).await {
-                CompactExecVerdict::Summary(text) => Some(text),
-                CompactExecVerdict::Skip => None,
+                // 组件摘要按全前缀重推导对待（= grounding 语义，采纳后归零）。
+                CompactExecVerdict::Summary(text) => (Some(text), false),
+                CompactExecVerdict::Skip => (None, false),
                 CompactExecVerdict::Builtin => {
                     // Fold the prefix history[..new_c] into the summary, merged with the
                     // existing summary (which already covers history[..c]). summarize the
@@ -1056,21 +1131,51 @@ impl AgentLoop {
                     // 内部从同一前缀聚合注入。
                     let prefix_refs: Vec<&crate::types::ConversationTurn> =
                         history[..new_c].iter().collect();
-                    summarize_prefix_owned(
+                    // F4 链级 deadline fail-open（BUG-20261211-023 直接死因
+                    // 封堵）：整条摘要链（1-3 个调用）的总墙钟上界，超时诚实
+                    // 放弃本轮（covers 不推进，走下方 None 失败路径）——压缩
+                    // 不该有把轮子 inline 绑死十几分钟的权力。0 = 关（显式
+                    // opt-out）；per-call 内层界 AUX_SUMMARY_TIMEOUT 保留。
+                    let chain_secs = self.current_compact_chain_timeout_secs();
+                    let summarize_fut = summarize_prefix_owned(
                         &prefix_refs,
                         existing_summary,
                         new_c.saturating_sub(c),
                         context_window,
                         self.current_summarizer_prefix_reuse(),
+                        grounding_now,
                         provider.as_ref(),
                         &model,
                         session_key,
                         observer_mgr,
-                    )
-                    .await
+                    );
+                    let s = if chain_secs == 0 {
+                        summarize_fut.await
+                    } else {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(chain_secs),
+                            summarize_fut,
+                        )
+                        .await
+                        {
+                            Ok(s) => s,
+                            Err(_) => {
+                                warn!(
+                                    "[AgentLoop] compaction chain deadline ({chain_secs}s) exceeded for {}: abandoning this compaction round (fail-open; covers untouched; failure arm below counts one attempt)",
+                                    session_key
+                                );
+                                None
+                            }
+                        }
+                    };
+                    let incremental = !grounding_now && !existing_summary.is_empty();
+                    (s, incremental)
                 }
             }
         };
+        // 采纳计数语义：grounding 臂（含组件摘要/首次折叠）= 归零；增量臂 = +1。
+        // 仅成功采纳臂消费（下方 success 分支），失败/弃用不碰计数器。
+        let was_grounding = !builtin_incremental;
 
         // 摘要执行结束（最慢段完成）——登记先摘再进采用/回执快段（race-free
         // 语义，见上方登记处注释）。
@@ -1169,6 +1274,14 @@ impl AgentLoop {
                     // 置闩，stuck 闩设计语义完整保留。
                     st.consecutive_failures = 0;
                     st.last_summary_tokens = 0;
+                    // F3 grounding 节奏：grounding 臂采纳后归零；增量臂 +1
+                    //（漂移有界，每 COMPACT_GROUNDING_EVERY_ADOPTIONS 次
+                    // 采纳强制一次全前缀校准）。
+                    st.since_grounding = if was_grounding {
+                        0
+                    } else {
+                        st.since_grounding.saturating_add(1)
+                    };
                 }
                 self.invalidate_provider_anchor(session_key);
                 // auto 压缩成功采用计入会话统计。
@@ -1410,6 +1523,22 @@ impl AgentLoop {
         nemesis_config::resolve_compact_boundary(cfg.as_ref())
     }
 
+    /// `agents.defaults.compact_chain_timeout_secs`（压缩链级 deadline，
+    /// 缺省 180；0=关；负值→按缺省）。fresh-read（同
+    /// [`Self::current_compact_keep_recent_tokens`] 模式——config.json
+    /// 唯一依据，运行中改键下一轮生效）；键路径与缺省值的统一定义在
+    /// `nemesis_config::resolve_compact_chain_timeout_secs`（typed
+    /// `AgentDefaults` 字段同源）。
+    pub(crate) fn current_compact_chain_timeout_secs(&self) -> u64 {
+        let cfg = self
+            .config_path
+            .read()
+            .clone()
+            .and_then(|p| nemesis_utils::fsutil::read_config_string(&p).ok())
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        nemesis_config::resolve_compact_chain_timeout_secs(cfg.as_ref())
+    }
+
     /// Force-compress by aggressively advancing the summary cache.
     ///
     /// Last-resort path used when the LLM reports a context error and the
@@ -1460,20 +1589,11 @@ impl AgentLoop {
         // Keep tool_call/result pairs intact in the tail (don't let the boundary
         // drop an orphan result that the summary can't capture).
         let new_c = tool_safe_boundary(&history, raw_c);
-        // user-first 铁律（与 maybe_update_summary 同一无条件钳制，轴无关）：
-        // 折叠不越过 ≤ new_c 的最近 user 轮——应急链重试请求也必须 user 开头
-        // （anthropic 端点 400）。空尾豁免：raw_c=history.len()（tail→0 最后
-        // 一搏）时覆盖全部历史 → 请求 = system+摘要，wire 合法，不钳——
-        // 真相：当前 user 轮自身撑爆窗口且无其他可折内容时，钳制后折叠区
-        // 为空、重试照常失败——诚实失败优于畸形请求。
-        let new_c = if new_c >= history.len() {
-            new_c
-        } else {
-            history[..=new_c]
-                .iter()
-                .rposition(|t| t.role == "user")
-                .map_or(0, |u| tool_safe_boundary(&history, u))
-        };
+        // user-first 约束已上移到投影层（2026-12-11 层解耦重构，与
+        // maybe_update_summary 同批）：摘要独立 user turn 保证应急链重试
+        // 请求同样 user 开头，折叠边界无需回退到最近 user 轮——此处曾有
+        // 的钳制（含空尾豁免）是死区几何的另一臂（BUG-20261211-023），
+        // 已删除。tool_safe_boundary 保留。
         // Must advance and have a non-empty prefix to summarize.
         // 返回值区分两臂（真模型验证发现）：false = 无可推进内容
         // （tail 已到 SMALL_K_FORCE 或 tool_safe_boundary 无法再前移），
@@ -1486,11 +1606,22 @@ impl AgentLoop {
         let (provider, model) = self.resolve_summary_provider(prefer_small);
         let observer_mgr = self.observer_manager.clone();
 
+        // F3 grounding 节奏（与 maybe_update_summary 同源语义）：达阈值
+        // 强制全前缀校准；existing 为空 = 首次折叠，天然全前缀。
+        let grounding_now = self
+            .compact_state
+            .lock()
+            .get(session_key)
+            .is_some_and(|st| st.since_grounding >= COMPACT_GROUNDING_EVERY_ADOPTIONS);
+
         // Fold the prefix history[..new_c] into the summary, merged with the
         // existing summary (which covers history[..current_c]).
         // /：同自动路径——UPDATE 迭代指令 + 文件操作台账注入。
+        // F4 链级 deadline（同 maybe_update_summary 的 Builtin 臂——force
+        // 路径多在 overflow 应急链里跑，被摘要卡死代价更高）。
         let prefix_refs: Vec<&crate::types::ConversationTurn> = history[..new_c].iter().collect();
-        let summary = summarize_prefix_owned(
+        let chain_secs = self.current_compact_chain_timeout_secs();
+        let summarize_fut = summarize_prefix_owned(
             &prefix_refs,
             existing_summary,
             new_c.saturating_sub(current_c),
@@ -1500,18 +1631,46 @@ impl AgentLoop {
                 .unwrap_or_else(|| instance.context_window()),
             // per-model prefix-reuse switch (false → old bare shape).
             self.current_summarizer_prefix_reuse(),
+            grounding_now,
             provider.as_ref(),
             &model,
             session_key,
             observer_mgr,
-        )
-        .await;
+        );
+        let summary = if chain_secs == 0 {
+            summarize_fut.await
+        } else {
+            match tokio::time::timeout(std::time::Duration::from_secs(chain_secs), summarize_fut)
+                .await
+            {
+                Ok(s) => s,
+                Err(_) => {
+                    warn!(
+                        "[AgentLoop] force compaction chain deadline ({chain_secs}s) exceeded for {}: abandoning this round (covers untouched)",
+                        session_key
+                    );
+                    None
+                }
+            }
+        };
 
         if let Some(summary) = summary {
             instance.set_summary_cache(Some(crate::instance::SummaryCache {
                 covers_up_to: new_c,
                 text: summary,
             }));
+            // F3 采纳计数：grounding 臂归零，增量臂 +1（与 auto 路径同源
+            // 语义；组件摘要不在 force 路径射程内）。
+            {
+                let mut states = self.compact_state.lock();
+                if let Some(st) = states.get_mut(session_key) {
+                    st.since_grounding = if grounding_now || existing_summary.is_empty() {
+                        0
+                    } else {
+                        st.since_grounding.saturating_add(1)
+                    };
+                }
+            }
             // 压缩成功采用计入会话统计（force 路径 = 手动 /compact +
             // 上下文错误环内压缩；auto 路径的成功采用在 maybe_update_summary）。
             self.bump_session_stats(session_key, crate::session_stats::StatCounter::Compactions);
@@ -2428,7 +2587,12 @@ pub(crate) fn finalize_summary_text(reply: &str, ledger: &[FileOp], omitted: boo
 /// Returns `Some(summary)` on a non-empty LLM reply; `None` on LLM failure or
 /// empty reply (failure must propagate — never fold history behind a failed
 /// summary; see the fix note on `summarize_prefix_owned`).
+///
+/// `label` rides into the observer/request-log pipeline (`emit_observer_events_around_llm`)
+/// so the incremental chain (`summarize-increment`) stays distinguishable from
+/// the legacy bare shape (`summarize-bare-concat`) in `llm/` request dirs.
 pub(crate) async fn summarize_bare_concat_owned(
+    label: &str,
     messages: &[&crate::types::ConversationTurn],
     update: &SummaryUpdate<'_>,
     provider: &dyn LlmProvider,
@@ -2455,7 +2619,7 @@ pub(crate) async fn summarize_bare_concat_owned(
 
     let response = emit_observer_events_around_llm(
         observer_manager.as_ref(),
-        "summarize-bare-concat",
+        label,
         session_key,
         model,
         &llm_messages,
@@ -2974,12 +3138,24 @@ pub(crate) fn tool_safe_boundary(
 /// pre shape (`summarize_bare_concat_owned`) — per-model config
 /// `summarizer_prefix_reuse: false`, for cheap summarizer models that break
 /// the assumed warm KV prefix. Default (true) keeps the prefix-reuse shape.
+///
+/// `grounding = true`（F3，层解耦重构）强制走全前缀路径（现行
+/// batch/multipart/merge 形态，字节不变）——增量链每
+/// [`COMPACT_GROUNDING_EVERY_ADOPTIONS`] 次采纳后的定期校准轮。
+/// `grounding = false` 且 existing 摘要非空且确有新增切片
+/// （`new_segment_turns > 0`）时走**增量 UPDATE 链**：只摘新增切片
+/// （= `messages` 末 `new_segment_turns` 条 = `history[c.max(1)..new_c]`），
+/// ≤10 条 valid 单次 UPDATE、更多则对半两段顺序 UPDATE（无 merge 调用）。
+/// wire 用单条 user 消息对话体数据化形态（复用 bare-concat 串接）——切片
+/// 可能以 assistant 开头，结构化多消息 wire 会 assistant-first 400。
+/// 调用代价：正常采纳 1-2 次（原全前缀路径恒 3 次），grounding 轮 3 次。
 pub(crate) async fn summarize_prefix_owned(
     messages: &[&crate::types::ConversationTurn],
     existing_summary: &str,
     new_segment_turns: usize,
     context_window: usize,
     prefix_reuse: bool,
+    grounding: bool,
     provider: &dyn LlmProvider,
     model: &str,
     session_key: &str,
@@ -2987,15 +3163,86 @@ pub(crate) async fn summarize_prefix_owned(
 ) -> Option<String> {
     // 文件操作台账——对传入的完整前缀聚合（调用方传的是
     // history[..new_c]，旧摘要已覆盖段天然在内 → 台账随迭代累积）。
+    // 增量路径同样用全前缀台账（指令里带全量，模型把增量并入 Files 节；
+    // [`finalize_summary_text`] 按标题去重不重复追加）。
     let ledger = collect_file_ops_ledger(messages);
-    let update = SummaryUpdate {
-        existing: existing_summary,
-        new_segment_turns,
-        ledger: &ledger,
-    };
+    let max_msg_tokens = summarizer_max_msg_tokens(context_window);
+
+    // 增量路径（F3）：existing 非空 + 非 grounding 轮 + 确有新增切片。
+    let use_incremental = !grounding && !existing_summary.is_empty() && new_segment_turns > 0;
+    if use_incremental {
+        let slice_start = messages.len().saturating_sub(new_segment_turns);
+        let slice = &messages[slice_start..];
+        let mut valid: Vec<&crate::types::ConversationTurn> = Vec::new();
+        let mut omitted = false;
+        for m in slice {
+            if m.role != "user" && m.role != "assistant" {
+                continue;
+            }
+            if crate::session::estimate_tokens(&m.content) > max_msg_tokens {
+                omitted = true;
+                continue;
+            }
+            valid.push(m);
+        }
+        if valid.is_empty() {
+            // auto 路径的空转前缀闸（[`summarize_advance_worthwhile`]，
+            // 同谓词）保证增量切片必有 valid 消息——到这里只可能是 force
+            // 路径撞上全 tool 切片。tool 往返本就不进摘要窗口（batch 路径
+            // 同款过滤），携带旧摘要原样前进 covers = 零调用诚实折叠。
+            return Some(existing_summary.to_string());
+        }
+        let running = if valid.len() <= 10 {
+            summarize_bare_concat_owned(
+                "summarize-increment",
+                &valid,
+                &SummaryUpdate {
+                    existing: existing_summary,
+                    new_segment_turns: valid.len(),
+                    ledger: &ledger,
+                },
+                provider,
+                model,
+                session_key,
+                observer_manager.clone(),
+            )
+            .await?
+        } else {
+            let mid = valid.len() / 2;
+            let (head, tail) = valid.split_at(mid);
+            let head_summary = summarize_bare_concat_owned(
+                "summarize-increment",
+                head,
+                &SummaryUpdate {
+                    existing: existing_summary,
+                    new_segment_turns: head.len(),
+                    ledger: &ledger,
+                },
+                provider,
+                model,
+                session_key,
+                observer_manager.clone(),
+            )
+            .await?;
+            summarize_bare_concat_owned(
+                "summarize-increment",
+                tail,
+                &SummaryUpdate {
+                    existing: &head_summary,
+                    new_segment_turns: tail.len(),
+                    ledger: &ledger,
+                },
+                provider,
+                model,
+                session_key,
+                observer_manager,
+            )
+            .await?
+        };
+        return Some(finalize_summary_text(&running, &ledger, omitted)).filter(|s| !s.is_empty());
+    }
 
     // Oversized message guard.
-    let max_msg_tokens = summarizer_max_msg_tokens(context_window);
     let mut valid_messages: Vec<&crate::types::ConversationTurn> = Vec::new();
     let mut omitted = false;
 
@@ -3015,9 +3262,16 @@ pub(crate) async fn summarize_prefix_owned(
         return None;
     }
 
+    let update = SummaryUpdate {
+        existing: existing_summary,
+        new_segment_turns,
+        ledger: &ledger,
+    };
+
     let final_summary = if !prefix_reuse {
         // old shape — single bare user message, no structure.
         summarize_bare_concat_owned(
+            "summarize-bare-concat",
             &valid_messages,
             &update,
             provider,

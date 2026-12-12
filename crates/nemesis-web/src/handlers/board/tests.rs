@@ -14766,8 +14766,14 @@ async fn challenge_suspend_blocks_status_move_and_dispatch() {
 
     // issue.dispatch：直接重派同拒（dispatch_gates 挑战挂起专属文案，
     // 不是通用 blocked 文案——挂起语义要自解释）。
+    // BUG-20261210-012：self 目标路由分臂先于挂起闸（core 入口单点），
+    // 执行器缺席会在闸前报「本地执行器未装配」——nextest 一测一进程下
+    // 注册表必空（共享进程 cargo test 里兄弟测试先注册过 = 本地假绿），
+    // 须持注册表互斥锁 + 重注册执行器过路由达闸（闸拒 = 零发车）。
+    let _registry_serial = BACKEND_REGISTRY_TEST_LOCK.lock().await;
     let _serial = PLAN_TEST_LOCK.lock().await;
     clear_plan_globals();
+    let _submits = shared_local_executor();
     let err = dispatch(
         &ctx,
         "issue.dispatch",

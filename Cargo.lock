@@ -4233,6 +4233,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "dirs",
  "filetime",
  "mockall",
  "nemesis-config",
@@ -4623,6 +4624,7 @@ dependencies = [
 name = "nemesis-services"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "futures",
  "nemesis-config",
  "nemesis-types",
@@ -4893,6 +4895,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "nemesis-webchat"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures",
+ "nemesis-browser",
+ "nemesis-utils",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 0.8.2",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "nemesis-workflow"
 version = "0.1.0"
 dependencies = [
@@ -5058,6 +5077,7 @@ dependencies = [
  "nemesis-verify",
  "nemesis-voice",
  "nemesis-web",
+ "nemesis-webchat",
  "nemesis-workflow",
  "nemesis-workflow-core",
  "nemesis-ziwei",

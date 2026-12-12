@@ -71,15 +71,19 @@ fn test_get_config_path_is_valid_path() {
 
 #[test]
 fn test_home_dir_returns_some() {
-    // On a properly configured system, home_dir should return Some
-    let home = home::home_dir();
+    // BUG-20261211-004：锁生产 home 定位链（此前这三测锁的是已删的自写
+    // mod home stub 替身——副本式测试把替身钉成契约，dirs_home_dir 本体
+    // 零覆盖，stub 死分支无人红）。标准环境应返回 Some。
+    let home = dirs_home_dir();
     assert!(home.is_some());
 }
 
 #[test]
 fn test_home_dir_path_is_valid() {
-    if let Some(home) = home::home_dir() {
+    if let Some(home) = dirs_home_dir() {
         assert!(!home.to_string_lossy().is_empty());
+        // 存在性自洽：首段 filter(exists) 保证命中的目录真实存在。
+        assert!(home.exists());
     }
 }
 
@@ -145,8 +149,10 @@ fn test_should_skip_heartbeat_path_with_spaces() {
 }
 
 #[test]
-fn test_home_module_home_dir() {
-    let home = home::home_dir();
+fn test_dirs_home_dir_chain() {
+    // BUG-20261211-004：原 test_home_module_home_dir 锁的是 mod home stub
+    // 替身本体（副本式测试）；改锁生产 dirs_home_dir 链契约。
+    let home = dirs_home_dir();
     // Should return Some on a properly configured system
     assert!(home.is_some());
     let home = home.unwrap();
@@ -238,8 +244,13 @@ fn test_get_config_path_no_home_fallback_child() {
 
         let text = std::fs::read_to_string(&outcome_path)
             .expect("outcome 文件缺失（libtest 过滤名写错？）");
-        assert!(text.contains("dirs_home=none"), "{}", text);
-        assert!(text.contains("config=LOCAL"), "{}", text);
+        // BUG-20261211-004 后新语义：HOME/USERPROFILE env 全缺 → fallback
+        // dirs::home_dir() 真源兜底（Windows SHGetKnownFolderPath / Unix
+        // getpwuid）→ Some(真实 home)，get_config_path 落 home 路径而非
+        // LOCAL last-resort。修复前此场景 dirs_home=none + config=LOCAL
+        //（stub 死分支返回与首段相同的 None 链结果）。
+        assert!(text.contains("dirs_home=some"), "{}", text);
+        assert!(text.contains("config.json"), "{}", text);
     } else {
         // ---- 子角色：无 HOME/USERPROFILE + CWD 无.nemesisbot ----
         let dh = dirs_home_dir();

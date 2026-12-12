@@ -75,6 +75,16 @@ fn main() {
     println!("cargo:rustc-env=NEMESISBOT_BUILD_TIME={}", build_time);
     println!("cargo:rustc-env=NEMESISBOT_RUSTC_VERSION={}", rust_version);
 
+    // Release 版本注入通道（BUG-20261212-043）：NEMESISBOT_VERSION = 构建脚本
+    // 从 git tag 提取的版本（build-android.bat 已在设，此前无消费方=死信——
+    // 二进制恒显 CARGO_PKG_VERSION）。转发给 rustc-env；缺席/空 = 消费侧
+    // option_env! 回落 CARGO_PKG_VERSION（本地 dev 构建常态，不 warning
+    // ——tag 版本只在打包路径有意义，常态缺席报警告=噪声）。
+    let version = std::env::var("NEMESISBOT_VERSION")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    println!("cargo:rustc-env=NEMESISBOT_VERSION={}", version);
+
     // ------------------------------------------------------------------
     // 签名验证接入（verify_policy 锚注入，三级优先级）：
     //   1. env NEMESIS_BUILD_ROOT_ANCHOR（CI 的 Inject root anchor step 注入）
@@ -150,6 +160,7 @@ fn main() {
         }
     }
     println!("cargo:rerun-if-env-changed=NEMESISBOT_GIT_COMMIT");
+    println!("cargo:rerun-if-env-changed=NEMESISBOT_VERSION");
 
     // ------------------------------------------------------------------
     // 太微子系统 rlib 直连探测（2026-11-13 最终形态，取代归档手术直链）：

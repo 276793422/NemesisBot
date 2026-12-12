@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 
@@ -79,7 +80,10 @@ pub struct MastodonChannel {
     config: MastodonConfig,
     http: reqwest::Client,
     running: Arc<parking_lot::RwLock<bool>>,
-    seen_notifications: std::sync::Arc<parking_lot::RwLock<HashMap<String, bool>>>,
+    seen_notifications: std::sync::Arc<parking_lot::RwLock<HashMap<String, u64>>>,
+    /// 插入序号源（BUG-20261211-016）：value 存登记序号，超限按序号升序
+    /// 淘汰最旧（HashMap 迭代序随机，裸 keys().take(n) 淘汰不确定）。
+    seen_seq: Arc<AtomicU64>,
     bus_sender: broadcast::Sender<InboundMessage>,
 }
 
@@ -103,6 +107,7 @@ impl MastodonChannel {
             http: crate::base::outbound_http_client()?,
             running: Arc::new(parking_lot::RwLock::new(false)),
             seen_notifications: std::sync::Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            seen_seq: Arc::new(AtomicU64::new(0)),
             bus_sender,
         })
     }
@@ -202,14 +207,11 @@ impl MastodonChannel {
 
     /// Marks a notification as read.
     pub fn mark_seen(&self, notification_id: &str) {
+        let seq = self.seen_seq.fetch_add(1, Ordering::Relaxed);
         let mut map = self.seen_notifications.write();
-        map.insert(notification_id.to_string(), true);
-        if map.len() > 10000 {
-            let keys: Vec<String> = map.keys().take(5000).cloned().collect();
-            for key in keys {
-                map.remove(&key);
-            }
-        }
+        map.insert(notification_id.to_string(), seq);
+        // BUG-20261211-016：HashMap 迭代序随机，超限按插入序号淘汰最旧一半。
+        crate::dedup_cache::evict_oldest_by_seq(&mut map, 10000, 5000);
     }
 
     /// Checks if a notification has been seen.
@@ -221,14 +223,16 @@ impl MastodonChannel {
     /// 供 start() 轮询循环在首次成功拉取后调用。
     fn mark_mentions_seen(
         notifications: &[serde_json::Value],
-        seen: &std::sync::Arc<parking_lot::RwLock<HashMap<String, bool>>>,
+        seen: &std::sync::Arc<parking_lot::RwLock<HashMap<String, u64>>>,
+        seq: &AtomicU64,
     ) {
         for notif in notifications {
             if notif["type"].as_str().unwrap_or("") != "mention" {
                 continue;
             }
             if let Some(id) = notif["id"].as_str() {
-                seen.write().insert(id.to_string(), true);
+                let seq = seq.fetch_add(1, Ordering::Relaxed);
+                seen.write().insert(id.to_string(), seq);
             }
         }
     }
@@ -242,7 +246,8 @@ impl MastodonChannel {
     ///   任何 mention 都照常入总线（BUG-20261113-149）。
     fn ingest_notification(
         notif: &serde_json::Value,
-        seen: &std::sync::Arc<parking_lot::RwLock<HashMap<String, bool>>>,
+        seen: &std::sync::Arc<parking_lot::RwLock<HashMap<String, u64>>>,
+        seq: &AtomicU64,
         allow_from: &[String],
         bus: &broadcast::Sender<InboundMessage>,
     ) -> bool {
@@ -268,17 +273,14 @@ impl MastodonChannel {
 
         // Dedup check
         {
+            let seq = seq.fetch_add(1, Ordering::Relaxed);
             let mut map = seen.write();
             if map.contains_key(&notif_id) {
                 return false;
             }
-            map.insert(notif_id.clone(), true);
-            if map.len() > 10000 {
-                let keys: Vec<String> = map.keys().take(5000).cloned().collect();
-                for key in keys {
-                    map.remove(&key);
-                }
-            }
+            map.insert(notif_id.clone(), seq);
+            // BUG-20261211-016：HashMap 迭代序随机，超限按插入序号淘汰最旧一半。
+            crate::dedup_cache::evict_oldest_by_seq(&mut map, 10000, 5000);
         }
 
         let content = strip_html_tags(status["content"].as_str().unwrap_or(""));
@@ -363,6 +365,7 @@ impl Channel for MastodonChannel {
         let access_token = self.config.access_token.clone();
         let running = self.running.clone();
         let seen = self.seen_notifications.clone();
+        let seen_seq = self.seen_seq.clone();
         let allow_from = self.config.allow_from.clone();
 
         tokio::spawn(async move {
@@ -449,13 +452,13 @@ impl Channel for MastodonChannel {
                 // ≤30 条历史 mention 当新消息回灌，bot 对早已回复过的旧帖
                 // 逐条重发回复（垃圾刷屏）。离线期间的 mention 不补答。
                 if first_poll {
-                    Self::mark_mentions_seen(&notifications, &seen);
+                    Self::mark_mentions_seen(&notifications, &seen, &seen_seq);
                     first_poll = false;
                     continue;
                 }
 
                 for notif in &notifications {
-                    Self::ingest_notification(notif, &seen, &allow_from, &bus);
+                    Self::ingest_notification(notif, &seen, &seen_seq, &allow_from, &bus);
                 }
             }
 

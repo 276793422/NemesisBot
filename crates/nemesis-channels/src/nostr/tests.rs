@@ -507,6 +507,7 @@ fn test_processor_allowlist_and_dedup() {
         x_only_pub: bot.x_only_public_key().to_string(),
         base: BaseChannel::with_allow_list("nostr", vec![peer.x_only_public_key().to_string()]),
         seen_events: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+        seen_seq: Arc::new(AtomicU64::new(0)),
         bus_sender: bus,
     };
 
@@ -556,6 +557,7 @@ fn test_processor_rejects_unsigned_event() {
         x_only_pub: bot.x_only_public_key().to_string(),
         base: BaseChannel::with_allow_list("nostr", Vec::new()),
         seen_events: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+        seen_seq: Arc::new(AtomicU64::new(0)),
         bus_sender: bus,
     };
 
@@ -845,6 +847,7 @@ fn test_processor_drops_event_with_extreme_created_at() {
         x_only_pub: bot.x_only_public_key().to_string(),
         base: BaseChannel::with_allow_list("nostr", vec![peer.x_only_public_key().to_string()]),
         seen_events: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+        seen_seq: Arc::new(AtomicU64::new(0)),
         bus_sender: bus,
     };
 
@@ -869,4 +872,64 @@ fn test_processor_drops_event_with_extreme_created_at() {
         delivered.is_ok(),
         "未来极值 created_at 不超窗：按既有语义正常投递（时钟偏差容忍：只查过期）"
     );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261211-016 回归锁：去重表超限按插入序号淘汰（最旧出局、最新保留）。
+// 修复前 HashMap 迭代序随进程随机种子漂移，裸 keys().take(5000) 淘汰的是
+// 随机的一半——relay 重连重放窗口内事件时新近记录可能被错杀（重复投递）。
+
+#[test]
+fn b016_register_seen_overflow_evicts_oldest() {
+    let keys = NostrKeys::from_hex_secret(TEST_SK_A).unwrap();
+    let processor = NostrEventProcessor {
+        x_only_pub: keys.x_only_pub.clone(),
+        keys,
+        base: BaseChannel::with_allow_list("nostr", Vec::new()),
+        seen_events: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+        seen_seq: Arc::new(AtomicU64::new(0)),
+        bus_sender: test_bus(),
+    };
+    for i in 0..10001 {
+        assert!(
+            !processor.register_seen(&format!("evt{i}")),
+            "首见放行 evt{i}"
+        );
+    }
+    assert!(
+        !processor.seen_events.read().contains_key("evt0"),
+        "最旧必须淘汰"
+    );
+    assert!(
+        !processor.seen_events.read().contains_key("evt4999"),
+        "淘汰边界：第 5000 条出局"
+    );
+    assert!(
+        processor.seen_events.read().contains_key("evt5000"),
+        "保留边界：第 5001 条起保留"
+    );
+    assert!(
+        processor.seen_events.read().contains_key("evt10000"),
+        "最新必须保留"
+    );
+    // 被淘汰的旧事件（relay 重放场景）重新登记为新条目（放行——陈旧 DM 由
+    // 新鲜度闸兜底，去重表只保「窗口内不重复」语义）。
+    assert!(!processor.register_seen("evt0"), "淘汰后首见再放行");
+}
+
+#[test]
+fn b016_register_seen_duplicate_returns_true_and_keeps_oldest_seq() {
+    let keys = NostrKeys::from_hex_secret(TEST_SK_A).unwrap();
+    let processor = NostrEventProcessor {
+        x_only_pub: keys.x_only_pub.clone(),
+        keys,
+        base: BaseChannel::with_allow_list("nostr", Vec::new()),
+        seen_events: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+        seen_seq: Arc::new(AtomicU64::new(0)),
+        bus_sender: test_bus(),
+    };
+    assert!(!processor.register_seen("e1"), "首见放行");
+    assert!(processor.register_seen("e1"), "重复丢弃");
+    // 重复命中不得重写序号（首见序号 0 必须保留——序号反映首次登记先后）
+    assert_eq!(processor.seen_events.read()["e1"], 0);
 }

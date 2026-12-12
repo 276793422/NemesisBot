@@ -385,7 +385,6 @@ impl Tool for SpawnTool {
                     "type": "string",
                     "description": "Ad-hoc system prompt you write yourself for the sub-agent (mutually exclusive with `expert`). Primary use: auto-degrade fallback — when a requested expert is missing or disabled and the degrade policy is active, re-call with the SAME task plus this prompt carrying the specialist instructions that expert would have had; do not stop to ask the user. The sub-agent runs with this prompt replacing the default persona."
                 },
-                "context": {"type": "string", "description": "Additional context"},
                 "agent_id": {"type": "string", "description": "Optional sub-agent preset name (v1 informational only; defaults to \"default\")"},
                 "tools": {
                     "type": "string",

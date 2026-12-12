@@ -43,7 +43,9 @@ interface types {
 ///
 /// 全部调用受每帧宿主调用预算（默认 1000 次/帧）与资源限制管控；
 /// observe 帧内 tool-invoke / secret-get 恒返回 unavailable（防递归放大、
-/// 防事件路径取密），egress / workspace-read 照 manifest 授予照常可用。
+/// 防事件路径取密），egress 按 manifest allowlist 授予，workspace-read
+/// 面向全部已装载插件开放但拒绝 `config/` 子树（宿主托管配置/凭据面，
+/// 秘密走 secret-get 通道；BUG-20261212-095）。
 interface host {
     use types.{json-string};
 
@@ -101,7 +103,8 @@ interface host {
     secret-get: func(name: string) -> result<string, host-error>;
 
     /// 工作区只读（相对路径锚定工作区根，越界/绝对路径/8.3 短名拒绝；
-    /// 字节上限由宿主限制决定）。
+    /// `config/` 子树拒绝——宿主托管配置与凭据面；文件不存在返回
+    /// not-found；字节上限由宿主限制决定）。
     workspace-read: func(rel-path: string) -> result<list<u8>, host-error>;
 
     /// 插件私有数据目录的 WASI 挂载点（宿主 per-plugin preopen，仅本插件

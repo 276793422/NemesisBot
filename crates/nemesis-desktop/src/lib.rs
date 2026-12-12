@@ -7,7 +7,6 @@ pub mod child_mode;
 pub mod icons;
 pub mod process;
 pub mod websocket;
-pub mod windows;
 
 #[cfg(not(target_os = "android"))]
 pub mod systray;

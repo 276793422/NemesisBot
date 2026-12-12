@@ -179,30 +179,54 @@ pub fn set_wal_lenient(conn: &rusqlite::Connection, store_label: &str) {
 ///    （只能靠手法③的备份人工恢复）；
 /// ② 任意中段崩溃 → 版本戳未落 → 下轮从原版本重跑全链 → v1
 ///    "table already exists" 同样永久毒化。
-/// 现在每步 `BEGIN IMMEDIATE; {sql}; PRAGMA user_version={v}; COMMIT;`：
+/// 现在每步 `BEGIN IMMEDIATE;` → 事务内重读版本（并发先到者已推进则
+/// 跳过）→ `{sql}; PRAGMA user_version={v};` → `COMMIT;`：
 /// 失败 = 整体回滚且版本不动（下轮干净重试本步）；成功 = 库对象与版本戳
 /// 同步前进（中段崩溃后下轮从断点续跑；SQLite DDL 可回滚）。
 ///
 /// `label` 进错误信息（调用方带存储身份，如 "Board schema v5" /
 /// "Schema v2"）。`schema_sql` 不得含显式事务语句（BEGIN/COMMIT）——
-/// 由本函数统一包事务。返回 Err 时调用方无需清理：事务已回滚、版本戳
-/// 未动，直接终止启动即可（下轮从断点重试）。
+/// 由本函数统一包事务。
+///
+/// 返回 `Ok(true)` = 本步已执行；`Ok(false)` = 并发先到者已推进版本，
+/// 本步跳过（BUG-20261211-008：拿锁后事务内重读 `user_version`，并发
+/// 双开同一旧版库时后到者不得重复执行已提交步——否则 ALTER 步撞
+/// "duplicate column name" 瞬态失败；busy_timeout 只保锁等待，不保
+/// 语义幂等，与 taskstore migrate 的事务内重读同纪律）。返回 Err 时
+/// 调用方无需清理：事务已回滚、版本戳未动，直接终止启动即可（下轮
+/// 从断点重试）。
 pub fn migrate_step(
     conn: &rusqlite::Connection,
     version: i32,
     label: &str,
     schema_sql: &str,
-) -> Result<(), String> {
-    let batch =
-        format!("BEGIN IMMEDIATE;\n{schema_sql}\nPRAGMA user_version = {version};\nCOMMIT;");
-    if let Err(e) = conn.execute_batch(&batch) {
+) -> Result<bool, String> {
+    // BEGIN IMMEDIATE：拿写锁（并发首开下与先到者串行）。自身失败
+    // （如 BUSY 超时）时事务未开，无需 ROLLBACK。
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .map_err(|e| format!("{label} migration begin failed: {e}"))?;
+    // 拿锁后事务内重读版本：并发先到者可能已提交本步（BUG-20261211-008）。
+    let cur: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| {
+            let _ = conn.execute_batch("ROLLBACK;");
+            format!("{label} migration re-read user_version failed: {e}")
+        })?;
+    if cur >= version {
+        let _ = conn.execute_batch("COMMIT;");
+        return Ok(false);
+    }
+    if let Err(e) = conn.execute_batch(&format!("{schema_sql}\nPRAGMA user_version = {version};")) {
         // execute_batch 首错即停，连接可能停在半开事务里——显式回滚把库
-        // 还原到步前状态。BEGIN 自身失败（如 BUSY 超时）时事务未开，
-        // ROLLBACK 报 "no transaction is active"，忽略即可。
+        // 还原到步前状态。
         let _ = conn.execute_batch("ROLLBACK;");
         return Err(format!("{label} migration failed: {e}"));
     }
-    Ok(())
+    conn.execute_batch("COMMIT;").map_err(|e| {
+        let _ = conn.execute_batch("ROLLBACK;");
+        format!("{label} migration commit failed: {e}")
+    })?;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -253,6 +277,30 @@ pub fn open_sqlite_store(
     spec: &StoreSpec,
     extra_pragmas: &[&str],
 ) -> Result<rusqlite::Connection, String> {
+    // 防线（BUG-20261211-008）：迁移链数组与 schema_version 完整性断言。
+    // 数组缺尾步时下方链末无条件版本戳会把 user_version 谎报到
+    // schema_version——缺失步的 schema 变更永不执行且漂移对账永远放行，
+    // 运行期 "no such column"（手法②注释点名的形态）。新增迁移版本漏
+    // push 数组 = 这里 loud 拒绝，不静默跳步。
+    if spec.schema_version > 0 {
+        match spec.migrations.split_last() {
+            None => {
+                return Err(format!(
+                    "{} spec invalid: schema_version={} 但迁移链为空（缺 v1 基线步）",
+                    spec.label, spec.schema_version
+                ));
+            }
+            Some((last, _)) if last.version != spec.schema_version => {
+                return Err(format!(
+                    "{} spec invalid: 迁移链尾步版本 {} ≠ schema_version {} \
+                     （缺尾步迁移，链末版本戳会谎报已迁移）",
+                    spec.label, last.version, spec.schema_version
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+
     // 手法① 能力准入：头 16 字节判定（垃圾文件 loud 拒绝，不等到首语句炸）。
     match header_kind(db_path)
         .map_err(|e| format!("Failed to inspect {} file: {e}", spec.db_noun))?
@@ -288,13 +336,23 @@ pub fn open_sqlite_store(
         backup_before_migrate(&conn, db_path, spec.label);
     }
 
-    // 迁移链：逐级前进；每步原子（migrate_step 手法⑤）；成功日志统一
-    // `[{}] {}` 板式带 version 字段（消息文本与既有两存储逐字一致）。
+    // 迁移链：逐级前进；每步原子 + 拿锁后重读幂等（migrate_step 手法⑤ +
+    // BUG-20261211-008）；成功日志统一 `[{}] {}` 板式带 version 字段
+    //（消息文本与既有两存储逐字一致；并发先到者已推进的步走 debug 留痕，
+    // 不打「migrated」假事实）。
     for step in spec.migrations {
         if current_version < step.version {
             let label = format!("{} v{}", spec.migrate_label, step.version);
-            migrate_step(&conn, step.version, &label, step.sql)?;
-            tracing::info!(version = step.version, "[{}] {}", spec.label, step.log_note);
+            let applied = migrate_step(&conn, step.version, &label, step.sql)?;
+            if applied {
+                tracing::info!(version = step.version, "[{}] {}", spec.label, step.log_note);
+            } else {
+                tracing::debug!(
+                    version = step.version,
+                    "[{}] 并发先到者已迁移本步，跳过（幂等重读命中）",
+                    spec.label
+                );
+            }
         }
     }
     conn.pragma_update(None, "user_version", spec.schema_version)

@@ -167,6 +167,17 @@ describe('BUG-20261121-005：heartbeat pong 半开连接检测', () => {
 
 describe('BUG-20261121-006：disconnect 清积压队列', () => {
   it('断线入队 → disconnect → 重新 connect + onopen：旧消息不得复活', () => {
+    // BUG-20261213-004 收编：起步态改为真实连接后异常断开（manualClose=
+    // false 的普通断线路径）——旧写法从 beforeEach disconnect() 的
+    // manualClose 残留起步，sendRaw 直接复活连接正是 004 修掉的语义，
+    // 断线入队场景必须走自动重连同款前置。
+    connect('ws://test/ws', 'tok')
+    const established = lastSocket()
+    established.readyState = FakeWebSocket.OPEN
+    established.onopen?.()
+    established.deliverAuthOk()
+    established.simulateAbnormalClose()
+
     // 断线状态发消息（sendRaw 入队 + 触发 connect）。
     sendRaw({ type: 'message', module: 'chat', cmd: 'send', data: { content: 'stale' } })
     const orphaned = lastSocket()

@@ -775,8 +775,15 @@ impl AgentLoop {
             // jsonl 与 checkpoint 索引都未动——如实报结构化 partial，不再谎
             // 称「回退未生效（原会话完好）」。重试安全：restore_code 见文件
             // 已在目标 → written=[]；检查点退役只发生在提交成功后（2b）。
+            // BUG-20261211-007：usize::MAX = 未生效哨兵（前置读取拒绝/
+            // 原子写失败），不按「写了多少行」口径打印。
+            let n_desc = if n == usize::MAX {
+                "未生效（截断被拒绝）".to_string()
+            } else {
+                format!("写 {n} 行")
+            };
             warn!(
-                "[AgentLoop] rewind 截断写回不完整（期望 {cut} 行写 {n} 行）——jsonl 与 checkpoint 索引保留原样，文件已恢复到目标点，可重试"
+                "[AgentLoop] rewind 截断写回不完整（期望 {cut} 行，{n_desc}）——jsonl 与 checkpoint 索引保留原样，文件已恢复到目标点，可重试"
             );
             return Ok(serde_json::json!({
                 "blocked": true,
@@ -1251,8 +1258,14 @@ impl AgentLoop {
                 }),
             );
             popped.restore();
+            // BUG-20261211-007：usize::MAX = 未生效哨兵，不按行数口径打印。
+            let n_desc = if n == usize::MAX {
+                "未生效（回填被拒绝）".to_string()
+            } else {
+                format!("写 {n} 行")
+            };
             warn!(
-                "[AgentLoop] redo 回填写回不完整（期望 {expected} 行写 {n} 行）——jsonl 保留原样，undo 条目已还栈可重试"
+                "[AgentLoop] redo 回填写回不完整（期望 {expected} 行，{n_desc}）——jsonl 保留原样，undo 条目已还栈可重试"
             );
             return Err("会话日志写回失败，重做未生效（会话保持回退态）".to_string());
         }

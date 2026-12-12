@@ -380,59 +380,63 @@ mod linux_tray {
         if user_data.is_null() || menu_id.is_null() {
             return;
         }
-        let cbs = unsafe { &*(user_data as *const Callbacks) };
-        let id = unsafe { CStr::from_ptr(menu_id) }
-            .to_string_lossy()
-            .into_owned();
+        // BUG-20261211-005：C ABI panic 屏障——菜单回调闭包 panic 不得穿
+        // 边界 abort gateway（吞 + 留痕）。
+        nemesis_plugin::ffi_barrier::barrier("plugin_ui on_menu_click", || {
+            let cbs = unsafe { &*(user_data as *const Callbacks) };
+            let id = unsafe { CStr::from_ptr(menu_id) }
+                .to_string_lossy()
+                .into_owned();
 
-        match id.as_str() {
-            "start" => {
-                if let Some(ref cb) = cbs.on_start {
-                    cb();
+            match id.as_str() {
+                "start" => {
+                    if let Some(ref cb) = cbs.on_start {
+                        cb();
+                    }
                 }
-            }
-            "stop" => {
-                if let Some(ref cb) = cbs.on_stop {
-                    cb();
+                "stop" => {
+                    if let Some(ref cb) = cbs.on_stop {
+                        cb();
+                    }
                 }
-            }
-            "cluster_start" => {
-                if let Some(ref cb) = cbs.on_cluster_start {
-                    cb();
+                "cluster_start" => {
+                    if let Some(ref cb) = cbs.on_cluster_start {
+                        cb();
+                    }
                 }
-            }
-            "cluster_stop" => {
-                if let Some(ref cb) = cbs.on_cluster_stop {
-                    cb();
+                "cluster_stop" => {
+                    if let Some(ref cb) = cbs.on_cluster_stop {
+                        cb();
+                    }
                 }
-            }
-            "dashboard" => {
-                if let Some(ref cb) = cbs.on_open_dashboard {
-                    cb();
+                "dashboard" => {
+                    if let Some(ref cb) = cbs.on_open_dashboard {
+                        cb();
+                    }
                 }
-            }
-            "chat" => {
-                if let Some(ref cb) = cbs.on_open_chat {
-                    cb();
+                "chat" => {
+                    if let Some(ref cb) = cbs.on_open_chat {
+                        cb();
+                    }
                 }
-            }
-            "estop" => {
-                if let Some(ref cb) = cbs.on_estop {
-                    cb();
+                "estop" => {
+                    if let Some(ref cb) = cbs.on_estop {
+                        cb();
+                    }
                 }
-            }
-            "release" => {
-                if let Some(ref cb) = cbs.on_release {
-                    cb();
+                "release" => {
+                    if let Some(ref cb) = cbs.on_release {
+                        cb();
+                    }
                 }
-            }
-            "quit" => {
-                if let Some(ref cb) = cbs.on_quit {
-                    cb();
+                "quit" => {
+                    if let Some(ref cb) = cbs.on_quit {
+                        cb();
+                    }
                 }
+                _ => {}
             }
-            _ => {}
-        }
+        });
     }
 
     pub fn run_via_plugin_ui(
@@ -575,7 +579,7 @@ mod linux_tray {
 /// 打开 Dashboard
 /// 打开聊天
 /// ───────────
-/// NemesisBot (windows)   [disabled]
+/// NemesisBot (<os>)   [disabled]
 /// ───────────
 /// 退出
 /// ```
@@ -841,8 +845,11 @@ impl PlatformTray {
         let release_item =
             tray_icon::menu::MenuItem::with_id("release", "✓ 释放急停 (Release)", true, None);
         let sep2 = tray_icon::menu::PredefinedMenuItem::separator();
+        // BUG-20261210-041：not(linux) 路径覆盖 Windows+macOS，标签按编译
+        // 目标 OS 取——旧硬编码 "(windows)" 在 macOS 托盘显示错误平台名。
+        let version_label = format!("NemesisBot ({})", std::env::consts::OS);
         let version_item =
-            tray_icon::menu::MenuItem::with_id("version", "NemesisBot (windows)", false, None);
+            tray_icon::menu::MenuItem::with_id("version", &version_label, false, None);
         let sep3 = tray_icon::menu::PredefinedMenuItem::separator();
         let quit_item = tray_icon::menu::MenuItem::with_id("quit", "退出", true, None);
 

@@ -217,6 +217,28 @@ fn test_private_ipv6_rfc3849_documentation() {
 }
 
 #[test]
+fn test_private_ipv6_rfc4380_teredo_embedded_v4() {
+    // BUG-20261212-081：Teredo 2001:0::/32 段内 XOR 内嵌 IPv4——与 6to4
+    // 同族翻译形态，此前 6to4 封了、Teredo 漏封（同族不一致）。
+    assert!(is_private_ip(&"2001:0::1".parse().unwrap()));
+    assert!(is_private_ip(&"2001:0:1234:5678::".parse().unwrap()));
+    // 2001:0::/32 外邻接不误伤（Teredo 之外的 2001:xxxxx 全局单播分配
+    // segments[1] != 0：2001:200:: 是 APNIC 段起点）。
+    assert!(!is_private_ip(&"2001:200::1".parse().unwrap()));
+    assert!(!is_private_ip(&"2001:420::1".parse().unwrap()));
+}
+
+#[test]
+fn test_private_ipv6_rfc6666_discard_only() {
+    // BUG-20261212-081 同批：discard-only 100::/64（不可路由 sinkhole）。
+    assert!(is_private_ip(&"100::1".parse().unwrap()));
+    assert!(is_private_ip(&"100::abcd:1".parse().unwrap()));
+    // /64 外不误伤。
+    assert!(!is_private_ip(&"101::1".parse().unwrap()));
+    assert!(!is_private_ip(&"100:0:0:1::1".parse().unwrap()));
+}
+
+#[test]
 fn test_metadata_ipv6() {
     assert!(is_metadata_ip(&"fd00:ec2::254".parse().unwrap()));
     assert!(!is_metadata_ip(&"fd00:ec2::253".parse().unwrap()));
