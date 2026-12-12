@@ -2384,6 +2384,61 @@ fn self_destruct_full_path_and_exe_suffix_bins_denied() {
     }
 }
 
+#[test]
+fn self_destruct_root_glob_denied() {
+    // BUG-20261212-077：`/*` 是 POSIX 根 glob（shell 展开后删全盘），
+    // 此前恰落 Windows 短旗标臂（2 字符 / 开头）返回 false → 硬拦失明。
+    let auditor = auditor_with_protected(&["/home/zoo", "c:/users/zoo"]);
+    for (i, cmd) in ["rm -rf /*", "bash -c \"rm -rf /*\"", "rd /s /*"]
+        .iter()
+        .enumerate()
+    {
+        let (allowed, err, _) = auditor.request_permission(&exec_request(&format!("sd4{i}"), cmd));
+        assert!(!allowed, "`{cmd}` must hit self-destruct hard block");
+        assert!(err.unwrap().contains("self-destruct"));
+    }
+}
+
+#[test]
+fn self_destruct_subst_wrapped_destructive_bin_denied() {
+    // BUG-20261212-077 同缺陷第二形态：命令替换包装的破坏动词——
+    // `$(echo rm)` 的 `rm)`、`$(rm -rf …)` 的 `$(rm` 此前 bin 精确匹配
+    // 失败 → 整体失明（fail-open）。bin_key 剥外围包裹标点后可见。
+    let auditor = auditor_with_protected(&["/home/zoo", "/home/zoo/proj"]);
+    for (i, cmd) in [
+        "$(echo rm) -rf /home/zoo",
+        "$(rm) -rf /home/zoo/proj",
+        "echo $(rm -rf /home/zoo)",
+        "$(rm -rf /home/zoo)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, err, _) = auditor.request_permission(&exec_request(&format!("sd5{i}"), cmd));
+        assert!(!allowed, "`{cmd}` must hit self-destruct hard block");
+        assert!(err.unwrap().contains("self-destruct"));
+    }
+}
+
+#[test]
+fn self_destruct_flag_arm_and_relative_globs_unaffected() {
+    // FP 护栏：Windows 短旗标臂语义不变（/s /q 照旧按旗标处理）；
+    // 相对路径 glob（build/* ./*）仍是文档声明的治理面边界，不入硬拦。
+    let auditor = auditor_with_protected(&["/home/zoo/proj"]);
+    for (i, cmd) in [
+        "del /s /q build",
+        "rm -rf build/*",
+        "rm -rf ./*",
+        "rm -rf ./node_modules",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, _, _) = auditor.request_permission(&exec_request(&format!("sd6{i}"), cmd));
+        assert!(allowed, "`{cmd}` must not hit self-destruct hard block");
+    }
+}
+
 fn auditor_with_protected_and_exempt(paths: &[&str], exempt: &str) -> SecurityAuditor {
     let auditor = auditor_with_protected(paths);
     auditor.set_self_destruct_exempt_path(exempt);

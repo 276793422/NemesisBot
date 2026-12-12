@@ -2209,6 +2209,10 @@ impl SecurityAuditor {
 /// 的治理面；相对路径多级目标（`rm -rf src/.git`）不在保护判定内；
 /// `cd <ws> && rm -rf node_modules` 两段式相对路径形态本就在窗口外（非
 /// 本豁免引入，字符串级检测的既有边界）。
+/// BUG-20261212-077 收窄的边界：`/*` 根 glob 与命令替换包装的破坏动词
+/// （`$(echo rm)`）此前双双失明——现已覆盖；更深层的间接构造
+/// （`x=rm; $x -rf /`、`$(printf rm)` 类变量/输出改名）仍是字符串级
+/// 检测的既有边界（此时替换文本中已无破坏动词字面量可锚定）。
 fn detect_self_destruct(normalized: &str, protected: &[String], exempt: &str) -> Option<String> {
     const DESTRUCTIVE_BINS: &[&str] = &[
         "rm",
@@ -2226,7 +2230,15 @@ fn detect_self_destruct(normalized: &str, protected: &[String], exempt: &str) ->
         // DESTRUCTIVE_BINS（key 带目录/后缀）——自毁硬拦对这种形态整体失明
         //（fail-open）。提取只增加拦截面，方向 fail-closed。
         let base = t.rsplit(['/', '\\']).next().unwrap_or(t);
-        base.strip_suffix(".exe").unwrap_or(base)
+        let base = base.strip_suffix(".exe").unwrap_or(base);
+        // BUG-20261212-077：剥外围包裹标点——命令替换包装形态
+        // （`$(echo rm) -rf /` 的 `rm)`、`$(rm -rf /)` 的 `$(rm`）此前
+        // bin 精确匹配失败 → 整体失明（fail-open）。剥后必须仍精确等于
+        // 破坏动词名才命中，FP 面仅剩字面 `(rm)` 类怪形态。
+        let trimmed = base
+            .trim_start_matches(['$', '(', '[', '{', '\'', '"'])
+            .trim_end_matches([')', ']', '}', '\'', '"', ',', ';']);
+        if trimmed.is_empty() { base } else { trimmed }
     }
     let tokens: Vec<&str> = normalized.split(' ').filter(|t| !t.is_empty()).collect();
 
@@ -2239,10 +2251,18 @@ fn detect_self_destruct(normalized: &str, protected: &[String], exempt: &str) ->
         }
         // Windows 短旗标（/s /q /f /y，≤2 字符）按旗标处理；
         // 更长的 / 开头 token 是 POSIX 绝对路径，照常判定。
+        // BUG-20261212-077：`/*` 是 POSIX 根 glob（shell 展开后删全盘）
+        // 而非旗标——旗标从不含 `*`。命中后按根处理。
         if t.starts_with('/') && t.chars().count() <= 2 {
-            return false;
+            return t == "/*";
         }
         let tt = t.replace('\\', "/");
+        // BUG-20261212-077：目标 token 外围包裹标点剥离——命令替换收尾
+        // 括号（`$(rm -rf /home/zoo)` 的 `/home/zoo)`）此前使保护路径
+        // 精确比较失败（tt 带 `)` 尾巴恒不等）。
+        let tt = tt
+            .trim_start_matches(['(', '[', '{'])
+            .trim_end_matches([')', ']', '}', ',', ';']);
         let tt = tt.trim_end_matches('/');
         if tt.is_empty() {
             return true; // `//` 之类退化即根
