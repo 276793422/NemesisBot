@@ -48,6 +48,7 @@ impl Drop for DllRestore {
 #[ignore]
 #[tokio::test]
 async fn st_bot_enhanced_memory_plugin() -> Result<()> {
+    let _serial = ST_TEST_LOCK.lock().await; // BUG-20261212-085：套件级串行（固定端口族）
     let nemesisbot_bin = resolve_nemesisbot_bin()?;
     let ai_bin = resolve_ai_server_bin()?;
 
@@ -81,6 +82,7 @@ async fn st_bot_enhanced_memory_plugin() -> Result<()> {
 #[ignore]
 #[tokio::test]
 async fn st_bot_memory_disabled_starts() -> Result<()> {
+    let _serial = ST_TEST_LOCK.lock().await; // BUG-20261212-085：套件级串行（固定端口族）
     let nemesisbot_bin = resolve_nemesisbot_bin()?;
     let ai_bin = resolve_ai_server_bin()?;
 
@@ -108,6 +110,7 @@ async fn st_bot_memory_disabled_starts() -> Result<()> {
 #[ignore]
 #[tokio::test]
 async fn st_bot_plugin_auto_detection() -> Result<()> {
+    let _serial = ST_TEST_LOCK.lock().await; // BUG-20261212-085：套件级串行（固定端口族）
     let nemesisbot_bin = resolve_nemesisbot_bin()?;
     let ai_bin = resolve_ai_server_bin()?;
 
@@ -147,6 +150,7 @@ async fn st_bot_plugin_auto_detection() -> Result<()> {
 #[ignore]
 #[tokio::test]
 async fn st_bot_persistence_across_restart() -> Result<()> {
+    let _serial = ST_TEST_LOCK.lock().await; // BUG-20261212-085：套件级串行（固定端口族）
     let nemesisbot_bin = resolve_nemesisbot_bin()?;
     let ai_bin = resolve_ai_server_bin()?;
 
@@ -212,6 +216,7 @@ async fn st_bot_persistence_across_restart() -> Result<()> {
 #[ignore]
 #[tokio::test]
 async fn st_bot_degradation_missing_plugin() -> Result<()> {
+    let _serial = ST_TEST_LOCK.lock().await; // BUG-20261212-085：套件级串行（固定端口族）
     let nemesisbot_bin = resolve_nemesisbot_bin()?;
     let ai_bin = resolve_ai_server_bin()?;
 

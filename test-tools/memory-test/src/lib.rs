@@ -8,6 +8,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use test_harness::*;
 
+/// ST 套件级串行锁（BUG-20261212-085）：本套件所有测试共用固定端口
+///（TestAIServer 37105 + gateway WEB/HEALTH 固定对），`start_ai_server`/
+/// `start_gateway_and_wait` 的 cleanup_ports 会互杀并行兄弟测试的监听
+/// 进程 + bind 竞态——cargo test 默认并行调用下结构性不可跑（实录：
+/// 5 测试 2 过 3 败，败因全为 bind failure/中途被杀）。全部测试体首行
+/// 取本锁全 body 串行（background_registry TEST_LOCK 同款纪律）。
+pub static ST_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Resolve the plugin DLL path (relative to project root).
 pub fn resolve_plugin_dll() -> Result<PathBuf> {
     let root = resolve_project_root()?;
