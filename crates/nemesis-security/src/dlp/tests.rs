@@ -1716,3 +1716,17 @@ fn test_bug_20261208_070_dlp_scan_and_redact_symmetry() {
         "仅 email PII 打码，DB 教程串本体必须保留: {redacted_email:?}"
     );
 }
+
+/// 内置静态表数量 drift 锁（BUG-20261213-008）：前端三处文案写死条数
+/// （SecurityLayerView duty「38 条规则」+ 规则过滤 hint「全部 38 条」 +
+/// SecurityOverviewView summary「全部 38 条」）——增删规则同步改此数与
+/// 前端三处。另兜 silent-drop 面：表内 pattern 编译失败会被
+/// `filter_map(Regex::new.ok())` 静默丢弃，数量锁同时钉住该回归。
+#[test]
+fn builtin_rule_table_count_lock() {
+    assert_eq!(
+        get_dlp_rules().len(),
+        38,
+        "内置静态规则数变动须同步前端三处 38 条文案（SecurityLayerView duty/hint + SecurityOverviewView summary）"
+    );
+}

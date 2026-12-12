@@ -657,7 +657,16 @@ async fn background_start_family_deny_blocks_command() {
 async fn run_checks_filter_metachar_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let t = RunChecksTool::new(dir.path().to_string_lossy().as_ref());
-    for bad in ["foo & calc", "TestA|TestB", "x; y", "a>b", "x'y"] {
+    let bad_filters = [
+        "foo & calc",
+        "TestA|TestB",
+        "x; y",
+        "a>b",
+        "x'y",
+        "x$(evil)y",
+        "a$HOME b",
+    ];
+    for bad in bad_filters {
         let args = serde_json::json!({ "scope": "test", "filter": bad }).to_string();
         let err = t.execute(&args, &ctx()).await.unwrap_err();
         assert!(

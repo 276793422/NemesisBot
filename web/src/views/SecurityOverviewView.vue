@@ -78,7 +78,7 @@ const ROWS: LayerRow[] = [
     summary: () => {
       const d = layers.value.dlp ?? {}
       const n = (d.rules ?? []).length
-      return `处置 ${d.action || 'block'}（高置信） · 规则${n ? ` ${n} 条（过滤）` : ' 全部 32 条'}`
+      return `处置 ${d.action || 'block'}（高置信） · 规则${n ? ` ${n} 条（过滤）` : ' 全部 38 条'}`
     },
   },
   {
