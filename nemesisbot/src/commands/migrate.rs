@@ -156,6 +156,9 @@ fn write_migrated_config(cfg_path: &Path, incoming: &serde_json::Value) -> Resul
                     existing["model_list"] = merged["model_list"].clone();
                 }
                 nemesis_migrate::merge_config(&mut existing, &merged);
+                // BUG-20261213-046：合并后 existing llm 查无条目而 incoming
+                // llm 可解析时采信 incoming——细节见 docs/BUG_FIX。
+                repair_merged_llm(&mut existing, &merged);
                 merged = existing;
                 merged_with_existing = true;
             }
@@ -174,6 +177,57 @@ fn write_migrated_config(cfg_path: &Path, incoming: &serde_json::Value) -> Resul
     nemesis_utils::file::write_file_atomic(&cfg_path.to_string_lossy(), json.as_bytes(), 0o644)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(merged_with_existing)
+}
+
+/// BUG-20261213-046：合并臂 llm 解析修复——existing llm 合并后查无条目
+/// 而 incoming llm 可解析时采信 incoming（细节见 docs/BUG_FIX）。
+fn repair_merged_llm(existing: &mut serde_json::Value, incoming: &serde_json::Value) {
+    let existing_llm = existing
+        .get("agents")
+        .and_then(|a| a.get("defaults"))
+        .and_then(|d| d.get("llm"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if existing_llm.is_empty() {
+        return;
+    }
+    let incoming_llm = incoming
+        .get("agents")
+        .and_then(|a| a.get("defaults"))
+        .and_then(|d| d.get("llm"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if incoming_llm.is_empty() || incoming_llm == existing_llm {
+        return;
+    }
+    // 判定口径 = 装配解析器 find_model_by_name 四层查表（单一真相源，
+    // 不在迁移层复刻查表逻辑）；typed 构造失败（畸形既有 config）保守跳过。
+    let Ok(typed) = serde_json::from_value::<nemesis_config::Config>(existing.clone()) else {
+        return;
+    };
+    let existing_unresolved =
+        nemesis_config::provider_resolver::find_model_by_name(&typed, &existing_llm).is_err();
+    let incoming_resolved =
+        nemesis_config::provider_resolver::find_model_by_name(&typed, &incoming_llm).is_ok();
+    if !(existing_unresolved && incoming_resolved) {
+        return;
+    }
+    if let Some(defaults) = existing
+        .get_mut("agents")
+        .and_then(|a| a.get_mut("defaults"))
+        .and_then(|d| d.as_object_mut())
+    {
+        defaults.insert(
+            "llm".to_string(),
+            serde_json::Value::String(incoming_llm.clone()),
+        );
+        println!(
+            "  Adopting migrated default model {} (existing default \"{}\" does not resolve to any model entry)",
+            incoming_llm, existing_llm
+        );
+    }
 }
 
 /// Copy a directory tree from src to dst.

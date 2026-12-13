@@ -1935,3 +1935,111 @@ fn clone_opts(o: &MigrateOptions) -> MigrateOptions {
         nemesisbot_home: o.nemesisbot_home.clone(),
     }
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261213-046：合并臂 llm 解析修复（red→green 三臂钉）
+// ---------------------------------------------------------------------------
+
+/// 既有 llm 为模板残值（合并后 model_list 查无条目）而 incoming llm 可
+/// 解析到带 key 条目 → 采信 incoming（否则迁移后主 lane NullProvider 退化）。
+#[test]
+fn test_repair_046_adopts_incoming_llm_when_existing_unresolvable() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    // 未定制 onboard 装：llm=模板残值 flash、model_list 空。
+    std::fs::write(
+        &cfg,
+        r#"{
+            "agents": {"defaults": {"llm": "zhipu/glm-4.7-flash"}},
+            "model_list": [],
+            "channels": {}
+        }"#,
+    )
+    .unwrap();
+
+    let incoming = serde_json::json!({
+        "agents": {"defaults": {"llm": "zhipu/glm-4.7"}},
+        "model_list": [
+            {"model_name": "glm-4.7", "model": "zhipu/glm-4.7", "api_key": "k2"}
+        ],
+        "channels": {}
+    });
+
+    write_migrated_config(&cfg, &incoming).unwrap();
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(
+        written["agents"]["defaults"]["llm"],
+        serde_json::json!("zhipu/glm-4.7"),
+        "existing 残值 llm 查无条目时必须采信迁移 llm（修复前=flash 退化 NullProvider）"
+    );
+    // 迁移条目仍在 model_list（合并契约不受影响）。
+    let models = written["model_list"].as_array().unwrap();
+    assert_eq!(models.len(), 1);
+}
+
+/// 既有 llm 可解析到条目（用户显式配置过）→ 永不被 incoming 覆盖。
+#[test]
+fn test_repair_046_never_overrides_resolvable_existing_llm() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    std::fs::write(
+        &cfg,
+        r#"{
+            "agents": {"defaults": {"llm": "x/mine"}},
+            "model_list": [
+                {"model_name": "mine", "model": "x/mine", "api_key": "k1"}
+            ],
+            "channels": {}
+        }"#,
+    )
+    .unwrap();
+
+    let incoming = serde_json::json!({
+        "agents": {"defaults": {"llm": "y/other"}},
+        "model_list": [
+            {"model_name": "other", "model": "y/other", "api_key": "k2"}
+        ],
+        "channels": {}
+    });
+
+    write_migrated_config(&cfg, &incoming).unwrap();
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(
+        written["agents"]["defaults"]["llm"],
+        serde_json::json!("x/mine"),
+        "可解析的既有 llm 是用户显式意志，修复不得覆盖"
+    );
+}
+
+/// incoming llm 自身也查无条目（空骨架互斥臂）→ 不修，保持既有值诚实。
+#[test]
+fn test_repair_046_skips_when_incoming_llm_also_unresolvable() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = tmp.path().join("config.json");
+    std::fs::write(
+        &cfg,
+        r#"{
+            "agents": {"defaults": {"llm": "zhipu/glm-4.7-flash"}},
+            "model_list": [],
+            "channels": {}
+        }"#,
+    )
+    .unwrap();
+
+    let incoming = serde_json::json!({
+        "agents": {"defaults": {"llm": "q/new"}},
+        "model_list": [],
+        "channels": {}
+    });
+
+    write_migrated_config(&cfg, &incoming).unwrap();
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(
+        written["agents"]["defaults"]["llm"],
+        serde_json::json!("zhipu/glm-4.7-flash"),
+        "incoming llm 同样不可解析时不得盲改（双方同为推断回落残值）"
+    );
+}
