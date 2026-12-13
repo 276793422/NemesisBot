@@ -343,3 +343,96 @@ fn expand_at_files_directory_ref_reports_honest_failure() {
     assert!(out.contains("文件引用失败"), "{out}");
     assert!(out.contains("sub"), "{out}");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261213-050：诚实注记三处失真（截断注记报头长 / 空行误报越界 /
+// UTF-8 失败读的审计行谎称 inlined）
+// ---------------------------------------------------------------------------
+
+// 截断注记「原内容共 N 字节」必须报文件真实大小（metadata），不是截头
+// 1MB 后的 head 长度——1.1MB 文件旧实现报 1048576（按数量级谎报）。
+#[test]
+fn truncation_note_reports_true_file_size_above_head_cap() {
+    let tmp = TempDir::new().unwrap();
+    let big = tmp.path().join("big.txt");
+    let total: usize = 1_100_000;
+    std::fs::write(&big, vec![b'a'; total]).unwrap();
+    let out = expand("see @big.txt", tmp.path());
+    assert!(
+        out.contains(&format!("(已截断，原内容共 {} 字节)", total)),
+        "note must carry true file size: {}",
+        &out[out.len().saturating_sub(120)..]
+    );
+}
+
+// 空行被切到（slice_lines 产出空串）≠ 行号越界——旧行按 is_empty 判越
+// 界会谎报「超出文件范围」；新按总行数判定，空行给出空 body 块。
+#[test]
+fn blank_line_slice_is_honest_block_not_range_error() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("f.txt"), "a\n\nb\n").unwrap();
+    let out = expand("see @f.txt#L2", tmp.path());
+    assert!(
+        !out.contains("超出文件范围"),
+        "blank line must not be reported as range error: {}",
+        out
+    );
+    assert!(
+        out.contains("<file_ref path=\"f.txt\" lines=\"2\">"),
+        "{out}"
+    );
+}
+
+// 审计链 reason 按解码结果分臂：UTF-8 失败的读是「读了但解码失败」，
+// 不是「已内联」；合法读保持 inlined 措辞。
+#[test]
+#[cfg(feature = "security")]
+fn audit_reason_honest_for_non_utf8_read() {
+    use nemesis_security::pipeline::{SecurityPlugin, SecurityPluginConfig};
+    let tmp = TempDir::new().unwrap();
+    let chain_path = tmp.path().join("chain.jsonl");
+    let plugin = SecurityPlugin::new(SecurityPluginConfig {
+        enabled: true,
+        default_action: "allow".to_string(),
+        audit_chain_enabled: true,
+        audit_chain_path: Some(chain_path.to_string_lossy().to_string()),
+        ..Default::default()
+    });
+    std::fs::write(tmp.path().join("bad.bin"), [0xffu8, 0xfe, 0x00, 0x01]).unwrap();
+    std::fs::write(tmp.path().join("ok.txt"), "OKAY").unwrap();
+    let rt = multithread_runtime();
+    rt.block_on(async {
+        expand_at_files("a @bad.bin b", tmp.path(), "test", Some(&plugin));
+        expand_at_files("a @ok.txt b", tmp.path(), "test", Some(&plugin));
+    });
+    let rows = std::fs::read_to_string(&chain_path).unwrap();
+    let mut saw_bad = false;
+    let mut saw_ok = false;
+    for line in rows.lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if v.get("tool_name").and_then(|t| t.as_str()) != Some("read_file") {
+            continue;
+        }
+        let op = v.get("operation").and_then(|o| o.as_str()).unwrap_or("");
+        let reason = v.get("reason").and_then(|r| r.as_str()).unwrap_or("");
+        if op != "message_preprocess" {
+            continue;
+        }
+        if reason.contains("decode failed") {
+            assert!(
+                !reason.contains("inlined"),
+                "failed decode must not claim inlined: {}",
+                reason
+            );
+            saw_bad = true;
+        } else if reason.contains("file ref inlined") {
+            saw_ok = true;
+        }
+    }
+    assert!(
+        saw_bad,
+        "non-UTF-8 read must carry decode-failed row:\n{}",
+        rows
+    );
+    assert!(saw_ok, "valid read must keep inlined row:\n{}", rows);
+}

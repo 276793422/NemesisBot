@@ -1,8 +1,8 @@
 //! Message preprocessing — `@文件引用` expansion（devtool-upgrade）。
 //!
-//! 扫描用户消息里的 `@path` / `@path#` / `@path#` 引用，把目标文件
-//! （或行切片）以 `<file_ref>` 块**前置**进消息文本——agent 无需额外的
-//! read_file 工具轮次即可看到被引用内容（@引用 + 行号语法）。
+//! 扫描用户消息里的 `@path` / `@path#L10` / `@path#L10-20` 引用，把目标
+//! 文件（或行切片）以 `<file_ref>` 块**前置**进消息文本——agent 无需额外
+//! 的 read_file 工具轮次即可看到被引用内容（@引用 + 行号语法）。
 //!
 //! 语义要点（与多模态附加链同一套纪律）：
 //! - **安全 8 层闸**：每个引用 = 一次程序化 `read_file` invocation 走
@@ -41,7 +41,9 @@ pub struct FileRef {
 fn at_file_re() -> &'static regex::Regex {
     use std::sync::OnceLock;
     static RE: OnceLock<regex::Regex> = OnceLock::new();
-    // 排除空白 / @ / 反引号（反引号内是代码 span，不是文件引用）。
+    // 排除空白 / @ / 反引号——反引号只是 token 终止符；反引号包裹的
+    // @引用仍会展开（BUG-20261213-050：原注释声称代码 span 跳过，实机
+    // 实证不成立，按行为对齐）。
     RE.get_or_init(|| regex::Regex::new(r"@([^\s@`]+)").unwrap())
 }
 
@@ -174,13 +176,26 @@ fn read_head_text(
     channel: &str,
 ) -> Result<String, String> {
     let bytes = read_head_bytes(path)?;
-    if let Some(sec) = security
-        && let Some(chain) = sec.audit_chain()
-    {
+    // BUG-20261213-050：审计 reason 按解码结果分臂——UTF-8 失败的读没有
+    // 「内联」，谎称 inlined 的审计行会误导取证。
+    let hash = {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         hasher.update(&bytes);
-        let hash = format!("{:x}", hasher.finalize());
+        format!("{:x}", hasher.finalize())
+    };
+    let decoded = String::from_utf8(bytes);
+    if let Some(sec) = security
+        && let Some(chain) = sec.audit_chain()
+    {
+        let reason = if decoded.is_ok() {
+            format!("file ref inlined; sha256={}", hash)
+        } else {
+            format!(
+                "file ref read; inline decode failed (non-UTF-8); sha256={}",
+                hash
+            )
+        };
         chain.append_observed(
             "message_preprocess",
             "read_file",
@@ -188,10 +203,10 @@ fn read_head_text(
             channel,
             &path.to_string_lossy(),
             "allowed",
-            &format!("file ref inlined; sha256={}", hash),
+            &reason,
         );
     }
-    String::from_utf8(bytes).map_err(|_| "文件不是有效的 UTF-8 文本".to_string())
+    decoded.map_err(|_| "文件不是有效的 UTF-8 文本".to_string())
 }
 
 #[cfg(feature = "security")]
@@ -279,24 +294,31 @@ pub fn expand_at_files(
         };
         let sliced = match (r.line_start, r.line_end) {
             (Some(start), end) => {
-                let slice = slice_lines(&body, start, end);
-                if slice.is_empty() {
+                // BUG-20261213-050：范围有效性按总行数判（start 越界才报
+                // 「超出范围」）；空行被切到产出空串不再误报越界。
+                let total_lines = body.lines().count();
+                if start > total_lines {
                     notes.push(format!(
                         "[文件引用失败: {}: 行号 {} 超出文件范围（共 {} 行）]",
-                        r.path,
-                        start,
-                        body.lines().count()
+                        r.path, start, total_lines
                     ));
                     continue;
                 }
-                slice
+                slice_lines(&body, start, end)
             }
             (None, _) => body,
         };
         let display = candidate.strip_prefix(base).unwrap_or(&candidate).display();
         let (truncated, was_cut) = truncate_at_char_boundary(&sliced, MAX_REF_BYTES);
         let body_out = if was_cut {
-            format!("{truncated}\n(已截断，原内容共 {} 字节)", sliced.len())
+            // BUG-20261213-050：读入截头 1MB 后 sliced.len() 只是头长，
+            // 「原内容」注记必须报文件真实大小（metadata），否则大文件
+            // 注记按数量级谎报。
+            let total_bytes = std::fs::metadata(&candidate)
+                .map(|m| m.len())
+                .unwrap_or(sliced.len() as u64)
+                .max(sliced.len() as u64);
+            format!("{truncated}\n(已截断，原内容共 {} 字节)", total_bytes)
         } else {
             truncated.to_string()
         };
