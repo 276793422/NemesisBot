@@ -369,6 +369,27 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
                 recovery.detail
             );
         }
+        // BUG-20261214-008：自更新收口回写 ARP DisplayVersion（原地 rename
+        // dance 不动注册表——控制面板版本号停在装机时）。三重闸（卸载副本
+        // 缺席 / ARP 键缺席 / 命中）在 sysint 侧；失败 warn 不阻塞启动。
+        if recovery.action == "update_success" {
+            let arp_res = std::env::current_exe().ok().and_then(|exe| {
+                exe.parent().map(|dir| {
+                    nemesis_sysint::sync_arp_version(dir, crate::common::VERSION_INFO.version)
+                })
+            });
+            match arp_res {
+                Some(Ok(true)) => tracing::info!(
+                    "[Gateway] selfupdate: ARP DisplayVersion 已回写至 {}",
+                    crate::common::VERSION_INFO.version
+                ),
+                Some(Ok(false)) => {}
+                Some(Err(e)) => {
+                    tracing::warn!("[Gateway] selfupdate: ARP 版本回写失败（不阻塞）: {e:#}")
+                }
+                None => {}
+            }
+        }
         nemesis_web::handlers::selfupdate::set_boot_identity(
             crate::common::VERSION_INFO.version,
             crate::common::VERSION_INFO.git_commit,

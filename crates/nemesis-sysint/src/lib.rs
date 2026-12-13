@@ -202,3 +202,20 @@ pub fn cert_query(der: &[u8]) -> anyhow::Result<bool> {
         anyhow::bail!("本平台暂无证书库实现（当前仅 Windows/Linux）");
     }
 }
+
+/// 自更新收口回写 ARP 卸载面板版本（BUG-20261214-008）：selfupdate 原地
+/// rename dance 不动注册表，装机时写的 DisplayVersion 会永久陈旧。三重闸
+/// （卸载副本缺席 / ARP 键缺席 / 命中回写）在平台层——sync 造不出装机时
+/// 不存在的注册态。返回是否实际回写。仅 Windows 有 ARP 概念，其余平台恒
+/// `Ok(false)`（Linux systemd unit / XDG 不记版本）。
+pub fn sync_arp_version(install_dir: &Path, version: &str) -> anyhow::Result<bool> {
+    #[cfg(windows)]
+    {
+        windows::sync_arp_version_at(windows::ARP_PATH, install_dir, version)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (install_dir, version);
+        Ok(false)
+    }
+}

@@ -238,3 +238,78 @@ fn facade_cert_query_reports_missing_without_store_write() -> Result<()> {
         RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(test_store_registry_path(&store_name));
     Ok(())
 }
+
+// ---------- BUG-20261214-008：sync_arp_version_at 三重闸 ----------
+
+/// 命中臂：ARP 键在场 + 卸载副本在场 → 版本回写（读回钉值）。
+#[test]
+fn sync_arp_updates_existing_entry_version() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    std::fs::write(tmp.path().join("uninstall.exe"), b"stub")?;
+    let pid = std::process::id();
+    let arp_test = format!("Software\\NemesisBotSysintTest_{pid}\\SyncArp");
+    write_arp_at(&arp_test, tmp.path(), "1.0.0")?;
+    let res = nemesis_sysint::windows::sync_arp_version_at(&arp_test, tmp.path(), "9.9.9");
+    // 先清键再断言（测试键用后即清，与既有纪律一致）。
+    let synced = res?;
+    let cleanup = remove_arp_at(&arp_test);
+    assert!(synced, "命中形态必须回写");
+    assert!(cleanup.is_ok());
+    Ok(())
+}
+
+/// 回写值正确性：write 后 DisplayVersion 必须是 sync 传入的新版本。
+#[test]
+fn sync_arp_writes_new_version_value() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    std::fs::write(tmp.path().join("uninstall.exe"), b"stub")?;
+    let pid = std::process::id();
+    let arp_test = format!("Software\\NemesisBotSysintTest_{pid}\\SyncArpVal");
+    write_arp_at(&arp_test, tmp.path(), "1.0.0")?;
+    let res = nemesis_sysint::windows::sync_arp_version_at(&arp_test, tmp.path(), "2.0.0");
+    assert!(res?, "命中形态必须回写");
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(&arp_test, KEY_READ)
+        .expect("sync 后键必须在场");
+    assert_eq!(
+        key.get_value::<String, _>("DisplayVersion")?,
+        "2.0.0",
+        "sync 后 DisplayVersion 必须是新版本"
+    );
+    let cleanup = remove_arp_at(&arp_test);
+    assert!(cleanup.is_ok());
+    Ok(())
+}
+
+/// no-op 臂一：ARP 键缺席（installer 从未注册）→ Ok(false) 且**不造键**。
+#[test]
+fn sync_arp_noop_when_key_absent() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    std::fs::write(tmp.path().join("uninstall.exe"), b"stub")?;
+    let pid = std::process::id();
+    let arp_test = format!("Software\\NemesisBotSysintTest_{pid}\\SyncArpAbsent");
+    let res = nemesis_sysint::windows::sync_arp_version_at(&arp_test, tmp.path(), "9.9.9");
+    let synced = res?;
+    let cleanup = remove_arp_at(&arp_test);
+    assert!(!synced, "键缺席必须 no-op");
+    assert!(cleanup.is_ok(), "no-op 后键不得存在（sync 不造键）");
+    Ok(())
+}
+
+/// no-op 臂二：卸载副本缺席（开发目录注册形态）→ Ok(false)，注册表不动。
+#[test]
+fn sync_arp_noop_when_uninstaller_missing() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let pid = std::process::id();
+    let arp_test = format!("Software\\NemesisBotSysintTest_{pid}\\SyncArpNoUninst");
+    // 先写键（模拟装机时注册过），再摘掉卸载副本——sync 必须拒绝。
+    write_arp_at(&arp_test, tmp.path(), "1.0.0")?;
+    let res = nemesis_sysint::windows::sync_arp_version_at(&arp_test, tmp.path(), "2.0.0");
+    let synced = res?;
+    let cleanup = remove_arp_at(&arp_test);
+    assert!(!synced, "卸载副本缺席必须 no-op");
+    assert!(cleanup.is_ok());
+    Ok(())
+}

@@ -189,6 +189,26 @@ pub fn remove_arp_at(path: &str) -> Result<()> {
     }
 }
 
+/// 自更新后回写 ARP 版本（BUG-20261214-008）：selfupdate 原地 rename dance
+/// 不动注册表——控制面板 DisplayVersion 停在装机时。三重闸保证 sync 造不出
+/// 「装机时不存在的注册态」：uninstall.exe 缺席（开发目录注册形态，register
+/// 同判据）不写；ARP 键缺席（installer 从未注册）不写——只读探测 NotFound
+/// 诚实 no-op，绝不 create 凭空造键（卸载面板死按钮纪律反例）；命中才整组
+/// 回写（arp_values 单一真相源）。返回是否实际回写。
+pub fn sync_arp_version_at(path: &str, target: &Path, version: &str) -> Result<bool> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    if !target.join("uninstall.exe").exists() {
+        return Ok(false);
+    }
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if hkcu.open_subkey_with_flags(path, KEY_READ).is_err() {
+        return Ok(false);
+    }
+    write_arp_at(path, target, version)?;
+    Ok(true)
+}
+
 /// 写 HKCU Run 自启值（键路径注入同 [`write_arp_at`]）。
 pub fn set_autostart_at(path: &str, target: &Path) -> Result<()> {
     use winreg::RegKey;
