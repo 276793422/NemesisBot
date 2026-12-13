@@ -85,6 +85,16 @@ impl AgentLoop {
         *self.knowledge_section_source.write() = Some(source);
     }
 
+    /// 注入本机开发环境工具链渲染闭包（见 `dev_env_section_source` 字段文档）。
+    /// 全入口装配（主 loop / 项目 loop / 集群 Worker / headless / ACP）统一锚定
+    /// `<主workspace>/config/config.dev_env.json`，经 `DevEnvHandle` mtime 缓存实现热生效。
+    pub fn set_dev_env_section_source(
+        &self,
+        source: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    ) {
+        *self.dev_env_section_source.write() = Some(source);
+    }
+
     /// 知识库句柄（2026-12-07 发现②最小修）：注入指令链水合与触碰失效的
     /// redirect 依据。装配点与 [`Self::set_knowledge_section_source`] 同面
     /// （main/selfbuilt/项目 loop 注入；集群 worker 不注入）。未注入 =

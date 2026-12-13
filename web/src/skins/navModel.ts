@@ -43,8 +43,9 @@ const ITEM_FEATURE: Record<string, string> = {
   cluster: 'CLUSTER',
   // 行动连接器（connectors feature）：IoT/单机预设关 → connectors.* 模块退出。
   connectors: 'CONNECTORS',
-  // 代码开发页（lsp feature）：CodingView 消费的 coding.lsp_* 全属 coding 模块。
-  coding: 'LSP',
+  // 代码开发页：2026-12-13 起恒注册（开发环境盘点 TAB 不随 lsp 裁剪，
+  // coding WSAPI 模块本身无 feature 门控）——无 ITEM_FEATURE 条目；
+  // TAB 2 内 LSP 卡片单独按 VITE_FEATURE_LSP 隐藏（CodingView 内部闸）。
   // 本地模型页（voice feature）：消费 voice.status/install_runtime（同 VoiceTab）。
   'local-models': 'VOICE',
   // L7c：凭据 Vault 页与安全域同一 feature 闸（后端 handler 挂 security）。

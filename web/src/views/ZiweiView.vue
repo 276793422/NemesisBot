@@ -614,21 +614,23 @@ onMounted(() => {
           <button class="btn btn-sm" @click="recover.open = false">关闭</button>
         </div>
         <div class="dim">总判定：{{ recover.verdict }}（勾选要找回的函数；锚未命中的函数不可恢复）</div>
-        <table v-if="recover.anchors.length" class="data-table">
-          <thead>
-            <tr><th></th><th>函数</th><th>锚种类</th><th>命中</th><th>位置</th><th>注记</th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="(a, i) in recover.anchors" :key="i">
-              <td><input v-if="a.hit" v-model="recover.accepted[a.function]" type="checkbox" /></td>
-              <td>{{ a.function }}</td>
-              <td>{{ a.kind }}</td>
-              <td><span class="badge" :class="a.hit ? 'badge-ok' : 'badge-warn'">{{ a.hit ? '✓' : '✗' }}</span></td>
-              <td class="mono">{{ a.found_rva != null ? '0x' + a.found_rva.toString(16) : '' }}</td>
-              <td class="dim">{{ a.note }}</td>
-            </tr>
-          </tbody>
-        </table>
+        <div v-if="recover.anchors.length" class="table-wrap">
+          <table class="table data-table">
+            <thead>
+              <tr><th></th><th>函数</th><th>锚种类</th><th>命中</th><th>位置</th><th>注记</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="(a, i) in recover.anchors" :key="i">
+                <td><input v-if="a.hit" v-model="recover.accepted[a.function]" type="checkbox" /></td>
+                <td>{{ a.function }}</td>
+                <td>{{ a.kind }}</td>
+                <td><span class="badge" :class="a.hit ? 'badge-ok' : 'badge-warn'">{{ a.hit ? '✓' : '✗' }}</span></td>
+                <td class="mono">{{ a.found_rva != null ? '0x' + a.found_rva.toString(16) : '' }}</td>
+                <td class="dim">{{ a.note }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <div v-if="recover.md" class="dim footnote">报告：{{ recover.md }}</div>
         <div v-if="recover.msg" class="dim">{{ recover.msg }}</div>
         <div class="row-actions">
@@ -679,17 +681,19 @@ onMounted(() => {
               <label class="dim">diff 等待 <input v-model="wiz.waitSecs" class="mono tiny" /> 秒</label>
               <button class="btn btn-sm" :disabled="busy" @click="wizDiff">差分窗口</button>
             </div>
-            <table v-if="wiz.candidates?.candidates?.length" class="data-table">
-              <thead><tr><th>KIND</th><th>函数 RVA</th><th>载荷</th><th></th></tr></thead>
-              <tbody>
-                <tr v-for="(c, i) in wiz.candidates.candidates" :key="i">
-                  <td>{{ c.kind }}</td>
-                  <td class="mono">{{ c.function_rva != null ? '0x' + Number(c.function_rva).toString(16).toUpperCase() : '—' }}</td>
-                  <td class="mono payload">{{ c.payload }}</td>
-                  <td><button class="btn btn-sm" @click="prefillAnnotate(c)">标注</button></td>
-                </tr>
-              </tbody>
-            </table>
+            <div v-if="wiz.candidates?.candidates?.length" class="table-wrap">
+              <table class="table data-table">
+                <thead><tr><th>KIND</th><th>函数 RVA</th><th>载荷</th><th></th></tr></thead>
+                <tbody>
+                  <tr v-for="(c, i) in wiz.candidates.candidates" :key="i">
+                    <td>{{ c.kind }}</td>
+                    <td class="mono">{{ c.function_rva != null ? '0x' + Number(c.function_rva).toString(16).toUpperCase() : '—' }}</td>
+                    <td class="mono payload">{{ c.payload }}</td>
+                    <td><button class="btn btn-sm" @click="prefillAnnotate(c)">标注</button></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
             <div v-if="wiz.diff?.data_pages?.length" class="small dim">
               数据页变化（DataArea 线索）：
               <span v-for="(p, i) in wiz.diff.data_pages" :key="i" class="mono sugg-chip">{{ p.section }} @0x{{ Number(p.rva).toString(16).toUpperCase() }}（{{ p.bytes_changed }}B）</span>
@@ -760,56 +764,60 @@ onMounted(() => {
         <button class="btn btn-sm" :disabled="busy" @click="refreshTools">重注册动态工具</button>
         <span v-if="sessionMsg" class="dim">{{ sessionMsg }}</span>
       </div>
-      <table class="data-table">
-        <thead>
-          <tr><th>ID</th><th>状态</th><th>名称</th><th>目标</th><th>架构</th><th>子工具</th><th></th></tr>
-        </thead>
-        <tbody>
-          <tr v-if="!profiles.length">
-            <td colspan="7" class="empty">暂无 profile。用上方配置向导从目标进程生成一个。</td>
-          </tr>
-          <tr v-for="p in profiles" :key="p.profile_id">
-            <td class="mono">{{ p.profile_id }}</td>
-            <td><span class="badge" :class="statusBadge(p.status)">{{ statusLabel(p.status) }}</span></td>
-            <td>{{ p.name }}</td>
-            <td class="mono">{{ p.exe_name }}</td>
-            <td>{{ p.machine }}</td>
-            <td>{{ p.tool_count }}</td>
-            <td class="row-actions">
-              <button class="btn btn-sm" @click="showProfile(p)">详情</button>
-              <button class="btn btn-sm" :disabled="busy" @click="verifyProfile(p)">验证</button>
-              <button v-if="!sessionOf(p.profile_id)" class="btn btn-sm" :disabled="busy" @click="attachProfile(p)">附加</button>
-              <button v-else class="btn btn-sm warn" :disabled="busy" @click="detachSession(sessionOf(p.profile_id))">卸载</button>
-              <button class="btn btn-sm danger" :disabled="busy" @click="removeProfile(p)">删除</button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="table-wrap">
+        <table class="table data-table">
+          <thead>
+            <tr><th>ID</th><th>状态</th><th>名称</th><th>目标</th><th>架构</th><th>子工具</th><th></th></tr>
+          </thead>
+          <tbody>
+            <tr v-if="!profiles.length">
+              <td colspan="7" class="empty">暂无 profile。用上方配置向导从目标进程生成一个。</td>
+            </tr>
+            <tr v-for="p in profiles" :key="p.profile_id">
+              <td class="mono">{{ p.profile_id }}</td>
+              <td><span class="badge" :class="statusBadge(p.status)">{{ statusLabel(p.status) }}</span></td>
+              <td>{{ p.name }}</td>
+              <td class="mono">{{ p.exe_name }}</td>
+              <td>{{ p.machine }}</td>
+              <td>{{ p.tool_count }}</td>
+              <td class="row-actions">
+                <button class="btn btn-sm" @click="showProfile(p)">详情</button>
+                <button class="btn btn-sm" :disabled="busy" @click="verifyProfile(p)">验证</button>
+                <button v-if="!sessionOf(p.profile_id)" class="btn btn-sm" :disabled="busy" @click="attachProfile(p)">附加</button>
+                <button v-else class="btn btn-sm warn" :disabled="busy" @click="detachSession(sessionOf(p.profile_id))">卸载</button>
+                <button class="btn btn-sm danger" :disabled="busy" @click="removeProfile(p)">删除</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
 
       <div v-if="sessions.length" class="section-title">活动会话</div>
-      <table v-if="sessions.length" class="data-table">
-        <thead>
-          <tr><th>PROFILE</th><th>状态</th><th>架构</th><th>PID</th><th>目标</th><th>子工具调用</th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="s in sessions" :key="s.profile_id">
-            <td class="mono">{{ s.profile_id }}</td>
-            <td><span class="badge" :class="s.state === 'ready' ? 'badge-ok' : 'badge-warn'">{{ s.state }}</span></td>
-            <td>{{ s.arch }}</td>
-            <td class="mono">{{ s.pid }}</td>
-            <td class="mono">{{ s.target_exe }}</td>
-            <td class="row-actions">
-              <button
-                v-for="toolName in toolNamesOf(s.profile_id)"
-                :key="toolName"
-                class="btn btn-sm"
-                :disabled="busy"
-                @click="invokeTool({ profile_id: s.profile_id }, toolName)"
-              >{{ toolName }}</button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div v-if="sessions.length" class="table-wrap">
+        <table class="table data-table">
+          <thead>
+            <tr><th>PROFILE</th><th>状态</th><th>架构</th><th>PID</th><th>目标</th><th>子工具调用</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="s in sessions" :key="s.profile_id">
+              <td class="mono">{{ s.profile_id }}</td>
+              <td><span class="badge" :class="s.state === 'ready' ? 'badge-ok' : 'badge-warn'">{{ s.state }}</span></td>
+              <td>{{ s.arch }}</td>
+              <td class="mono">{{ s.pid }}</td>
+              <td class="mono">{{ s.target_exe }}</td>
+              <td class="row-actions">
+                <button
+                  v-for="toolName in toolNamesOf(s.profile_id)"
+                  :key="toolName"
+                  class="btn btn-sm"
+                  :disabled="busy"
+                  @click="invokeTool({ profile_id: s.profile_id }, toolName)"
+                >{{ toolName }}</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
 
       <div v-if="invokeSnapshot" class="detail-card">
         <div class="section-title">最近调用快照 <span class="mono dim">{{ invokeSnapshot.tool }}</span></div>
@@ -852,8 +860,7 @@ onMounted(() => {
 .stat-num.warn { color: var(--warning, #e6a23c); }
 .stat-label { color: var(--text-secondary); font-size: 12px; margin-top: 2px; }
 .section-title { font-weight: 600; margin: 8px 0; }
-.data-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.data-table th, .data-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border-color); }
+/* .data-table 基础视觉由全局 .table-wrap table 提供（2026-12-13 表格统一批） */
 .data-table .empty { color: var(--text-secondary); text-align: center; padding: 24px; }
 .row-actions { white-space: nowrap; }
 .badge { padding: 2px 8px; border-radius: 10px; font-size: 12px; }

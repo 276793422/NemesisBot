@@ -849,6 +849,12 @@ pub struct AgentLoop {
     /// `set_knowledge_section_source`.
     knowledge_section_source:
         parking_lot::RwLock<Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>>,
+    /// 本机开发环境工具链资源库注入闭包（`config.dev_env.json`，mtime 热缓存）。
+    /// 闭包缺席或开关关或无就绪项 = 段缺席零字节；VM Guest 档（`exec_env_resolver`
+    /// 非空）自动跳过防误导模型；属本机用户可信配置，不受 `InstructionTrust::Isolated` 过滤。
+    /// Set via `set_dev_env_section_source`.
+    dev_env_section_source:
+        parking_lot::RwLock<Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>>,
     /// 知识库句柄（2026-12-07 发现②最小修）：指令链水合与触碰失效的
     /// redirect 依据（镜像优先读三件套）。与 knowledge_section_source 同
     /// 面注入——v1 覆盖 main + selfbuilt + 项目 loop（集群 worker 无知识
@@ -1237,6 +1243,7 @@ impl AgentLoop {
             skills_digest_state: std::sync::Arc::new(crate::skills_digest::DigestState::new()),
             insights_section_source: parking_lot::RwLock::new(None),
             knowledge_section_source: parking_lot::RwLock::new(None),
+            dev_env_section_source: parking_lot::RwLock::new(None),
             knowledge_handle: parking_lot::RwLock::new(None),
             inbox: std::sync::Arc::new(crate::inbox::Inbox::new(crate::inbox::DEFAULT_QUEUE_SIZE)),
             turn_task_handles: parking_lot::Mutex::new(Vec::new()),
@@ -1797,6 +1804,9 @@ mod n7_instruction_trust_tests;
 // isolated 跳过 / annotate 横幅 / trusted verbatim + 热更新）测试。
 #[cfg(test)]
 mod knowledge_decl_trust_tests;
+// 本机开发环境工具链上下文注入（热更新 / Isolated 不误滤 / VM 档跳过）测试。
+#[cfg(test)]
+mod dev_env_inject_tests;
 // 合并 system-reminder 帧级闭合标签逃逸（大小写折叠，
 // BUG-20261123-006）测试。
 #[cfg(test)]

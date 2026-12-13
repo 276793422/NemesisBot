@@ -192,77 +192,79 @@ onMounted(() => {
       暂无工作流。点击「新建工作流」开始创建。
     </div>
 
-    <table v-else class="wf-table">
-      <thead>
-        <tr>
-          <th>名称</th>
-          <th>描述</th>
-          <th>版本</th>
-          <th>节点</th>
-          <th>触发器</th>
-          <th>下次触发</th>
-          <th class="col-actions">操作</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-for="wf in workflows" :key="wf.name">
-          <td class="col-name">{{ wf.name }}</td>
-          <td class="col-desc">{{ wf.description || '—' }}</td>
-          <td>{{ wf.version }}</td>
-          <td>{{ wf.node_count }}</td>
-          <td>
-            <div class="trigger-badges">
-              <span
-                v-for="(t, idx) in wf.triggers"
-                :key="idx"
-                class="badge"
-                :class="t.driven ? 'badge-ok' : 'badge-warn'"
-                :title="t.driven ? '已驱动' : (t.reason || '未驱动')"
-              >
-                {{ t.trigger_type }}
+    <div v-else class="table-wrap">
+      <table class="table wf-table">
+          <thead>
+          <tr>
+            <th>名称</th>
+            <th>描述</th>
+            <th>版本</th>
+            <th>节点</th>
+            <th>触发器</th>
+            <th>下次触发</th>
+            <th class="col-actions">操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="wf in workflows" :key="wf.name">
+            <td class="col-name">{{ wf.name }}</td>
+            <td class="col-desc">{{ wf.description || '—' }}</td>
+            <td>{{ wf.version }}</td>
+            <td>{{ wf.node_count }}</td>
+            <td>
+              <div class="trigger-badges">
+                <span
+                  v-for="(t, idx) in wf.triggers"
+                  :key="idx"
+                  class="badge"
+                  :class="t.driven ? 'badge-ok' : 'badge-warn'"
+                  :title="t.driven ? '已驱动' : (t.reason || '未驱动')"
+                >
+                  {{ t.trigger_type }}
+                </span>
+              </div>
+            </td>
+            <td class="col-next">
+              <span v-for="(t, idx) in wf.triggers" :key="idx">
+                <span v-if="t.next_fire_at">{{ t.next_fire_at }}<br /></span>
               </span>
-            </div>
-          </td>
-          <td class="col-next">
-            <span v-for="(t, idx) in wf.triggers" :key="idx">
-              <span v-if="t.next_fire_at">{{ t.next_fire_at }}<br /></span>
-            </span>
-            <span v-if="!wf.triggers.some(t => t.next_fire_at)">—</span>
-          </td>
-          <td class="col-actions">
-            <button class="btn btn-small" @click="editWorkflow(wf.name)">
-              编辑
-            </button>
-            <button class="btn btn-small" @click="viewHistory(wf.name)">
-              历史
-            </button>
-            <button
-              v-if="wf.chat_index"
-              class="btn btn-small"
-              :title="wf.has_chat_password ? '修改/清除聊天密码' : '设置聊天密码'"
-              @click="openPasswordModal(wf)"
-            >
-              <span :class="wf.has_chat_password ? 'lock-on' : 'lock-off'">🔒</span>
-            </button>
-            <button
-              v-if="wf.chat_index"
-              class="btn btn-small"
-              title="在新标签页中测试聊天此工作流"
-              @click="openWorkflowChat(wf.chat_index)"
-            >
-              💬
-            </button>
-            <button
-              class="btn btn-small btn-danger"
-              title="删除此工作流"
-              @click="openDeleteModal(wf.name)"
-            >
-              ×
-            </button>
-          </td>
-        </tr>
-      </tbody>
-    </table>
+              <span v-if="!wf.triggers.some(t => t.next_fire_at)">—</span>
+            </td>
+            <td class="col-actions">
+              <button class="btn btn-small" @click="editWorkflow(wf.name)">
+                编辑
+              </button>
+              <button class="btn btn-small" @click="viewHistory(wf.name)">
+                历史
+              </button>
+              <button
+                v-if="wf.chat_index"
+                class="btn btn-small"
+                :title="wf.has_chat_password ? '修改/清除聊天密码' : '设置聊天密码'"
+                @click="openPasswordModal(wf)"
+              >
+                <span :class="wf.has_chat_password ? 'lock-on' : 'lock-off'">🔒</span>
+              </button>
+              <button
+                v-if="wf.chat_index"
+                class="btn btn-small"
+                title="在新标签页中测试聊天此工作流"
+                @click="openWorkflowChat(wf.chat_index)"
+              >
+                💬
+              </button>
+              <button
+                class="btn btn-small btn-danger"
+                title="删除此工作流"
+                @click="openDeleteModal(wf.name)"
+              >
+                ×
+              </button>
+            </td>
+          </tr>
+          </tbody>
+      </table>
+    </div>
 
     <div v-if="Object.keys(driverStatus).length > 0" class="driver-status">
       <div class="driver-status-title">触发器驱动状态（来自后端）：</div>
@@ -406,24 +408,7 @@ onMounted(() => {
   color: var(--danger, #e74c3c);
 }
 
-.wf-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--text-sm);
-}
-
-.wf-table th,
-.wf-table td {
-  padding: var(--space-2) var(--space-3);
-  text-align: left;
-  border-bottom: 1px solid var(--border);
-}
-
-.wf-table th {
-  font-weight: 600;
-  color: var(--text-secondary);
-  background: var(--bg-secondary);
-}
+/* .wf-table 基础视觉由全局 .table-wrap table 提供（2026-12-13 表格统一批） */
 
 .col-name {
   font-weight: 500;

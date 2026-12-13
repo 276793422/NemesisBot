@@ -213,6 +213,14 @@ pub fn build_cluster_agent_loop(
     // vault 域绑定 sidecar 权威路径（修复 2026-11-11）：集群 loop 与
     // 主 loop 同源主 workspace config（worker 执行远端任务同样走域绑定闸）。
     agent_loop.set_vault_domain_config_path(shared.vault_domain_config_path());
+    // 本机开发环境工具链资源库注入（集群 Worker 同享本机工具链盘点）：
+    // worker 接收远端编译/调试任务时直接获知本机真实工具链路径与激活脚本。
+    {
+        let dev_env_handle = std::sync::Arc::new(
+            nemesis_agent::dev_env::DevEnvHandle::from_workspace(&shared.workspace_dir()),
+        );
+        agent_loop.set_dev_env_section_source(dev_env_handle.into_section_source());
+    }
 
     // ASM-01（横扫存量加固）：集群 loop 同接安全 8 层——此前漏接
     // 使 B 端执行远端任务时整条管线（注入/命令守卫/ABAC/凭据/DLP/SSRF/

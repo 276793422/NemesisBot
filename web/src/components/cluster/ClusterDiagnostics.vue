@@ -413,18 +413,20 @@ onUnmounted(() => {
               <div v-if="expandedSections['diagnostics.network']" class="result-body">
                 <div v-if="hasError('diagnostics.network')" class="result-error">{{ diagResults['diagnostics.network'].error }}</div>
                 <div v-else>
-                  <table class="diag-table" v-if="diagResults['diagnostics.network'].interfaces?.length">
-                    <thead>
-                      <tr><th>IP</th><th>掩码</th><th>网段</th></tr>
-                    </thead>
-                    <tbody>
-                      <tr v-for="iface in diagResults['diagnostics.network'].interfaces" :key="iface.ip">
-                        <td class="mono">{{ iface.ip }}</td>
-                        <td class="mono">{{ iface.mask }}</td>
-                        <td class="mono">{{ iface.network_ip }}</td>
-                      </tr>
-                    </tbody>
-                  </table>
+                  <div v-if="diagResults['diagnostics.network'].interfaces?.length" class="table-wrap">
+                    <table class="table diag-table">
+                      <thead>
+                        <tr><th>IP</th><th>掩码</th><th>网段</th></tr>
+                      </thead>
+                      <tbody>
+                        <tr v-for="iface in diagResults['diagnostics.network'].interfaces" :key="iface.ip">
+                          <td class="mono">{{ iface.ip }}</td>
+                          <td class="mono">{{ iface.mask }}</td>
+                          <td class="mono">{{ iface.network_ip }}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
                   <div class="kv-row" style="margin-top:var(--space-2)">
                     <span class="kv-key">所有 IP</span>
                     <span class="kv-value">{{ (diagResults['diagnostics.network'].all_ips || []).join(', ') }}</span>
@@ -446,19 +448,21 @@ onUnmounted(() => {
               <div v-if="expandedSections['diagnostics.cluster_state']" class="result-body">
                 <div v-if="hasError('diagnostics.cluster_state')" class="result-error">{{ diagResults['diagnostics.cluster_state'].error }}</div>
                 <div v-else>
-                  <table class="diag-table" v-if="diagResults['diagnostics.cluster_state'].nodes?.length">
-                    <thead>
-                      <tr><th>名称</th><th>地址</th><th>角色</th><th>最后可见</th></tr>
-                    </thead>
-                    <tbody>
-                      <tr v-for="n in diagResults['diagnostics.cluster_state'].nodes" :key="n.id">
-                        <td>{{ n.name }}</td>
-                        <td class="mono">{{ n.address }}</td>
-                        <td>{{ n.role }}</td>
-                        <td>{{ n.last_seen }}</td>
-                      </tr>
-                    </tbody>
-                  </table>
+                  <div v-if="diagResults['diagnostics.cluster_state'].nodes?.length" class="table-wrap">
+                    <table class="table diag-table">
+                      <thead>
+                        <tr><th>名称</th><th>地址</th><th>角色</th><th>最后可见</th></tr>
+                      </thead>
+                      <tbody>
+                        <tr v-for="n in diagResults['diagnostics.cluster_state'].nodes" :key="n.id">
+                          <td>{{ n.name }}</td>
+                          <td class="mono">{{ n.address }}</td>
+                          <td>{{ n.role }}</td>
+                          <td>{{ n.last_seen }}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
                   <div v-else class="text-muted text-sm">无在线节点</div>
                 </div>
               </div>
@@ -807,23 +811,7 @@ onUnmounted(() => {
   font-family: var(--font-mono);
 }
 
-.diag-table {
-  width: 100%;
-  font-size: var(--text-sm);
-  border-collapse: collapse;
-}
-
-.diag-table th {
-  text-align: left;
-  padding: var(--space-1) var(--space-2);
-  border-bottom: 1px solid var(--border);
-  color: var(--text-muted);
-  font-weight: 500;
-}
-
-.diag-table td {
-  padding: var(--space-1) var(--space-2);
-}
+/* .diag-table 基础视觉由全局 .table-wrap table 提供（2026-12-13 表格统一批） */
 
 .badge {
   font-size: var(--text-xs);

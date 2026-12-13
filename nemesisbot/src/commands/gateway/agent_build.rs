@@ -222,6 +222,45 @@ pub(crate) async fn init_agent(
             std::time::Duration::from_secs(600),
         ));
     }
+    // 本机开发环境工具链启动锚点自检（后台异步，不阻塞 gateway 启动，无 feature 门控）：
+    // - 首次启动（无配置/无快照）→ 自动全量扫描建立基线；
+    // - 已有配置 → 仅检查锚点存在性，有效项零子进程不动；失效项定向重探修正并留痕。
+    {
+        let dev_env_cfg_path =
+            nemesis_path::resolve_dev_env_config_path_in_workspace(&common::workspace_path(&home));
+        tokio::spawn(async move {
+            match nemesis_agent::dev_env::verify_and_repair_on_startup(&dev_env_cfg_path).await {
+                Ok(report) => {
+                    if report.initial_full_scan {
+                        tracing::info!(
+                            path = %dev_env_cfg_path.display(),
+                            "[DevEnv] initial host toolchain scan completed"
+                        );
+                    } else if report.saved {
+                        tracing::info!(
+                            reprobed = ?report.reprobed_builtins,
+                            fixed_overrides = ?report.auto_fixed_overrides,
+                            fixed_custom = ?report.auto_fixed_custom,
+                            still_invalid_overrides = ?report.still_invalid_overrides,
+                            still_invalid_custom = ?report.still_invalid_custom,
+                            "[DevEnv] startup anchor verification updated stale toolchain entries"
+                        );
+                    } else if !report.still_invalid_overrides.is_empty()
+                        || !report.still_invalid_custom.is_empty()
+                    {
+                        tracing::warn!(
+                            still_invalid_overrides = ?report.still_invalid_overrides,
+                            still_invalid_custom = ?report.still_invalid_custom,
+                            "[DevEnv] some user-configured tool paths no longer exist on disk"
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "[DevEnv] startup verification failed");
+                }
+            }
+        });
+    }
     // ONE tool-event broadcast channel for the gateway —
     // sender side goes into SharedResources (each AgentLoop gets a
     // ToolEventHook), receiving side goes to the web server (pump routes

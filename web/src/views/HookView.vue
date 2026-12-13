@@ -377,23 +377,25 @@ onMounted(() => {
               env <code>CLAUDE_PROJECT_DIR</code>、cwd 为 workspace）；<strong>prompt 型</strong> =
               提示词注入（仅 Stop 事件）。十二个事件映射到 Agent 内核钩点：
             </p>
-            <table class="hooks-table">
-              <thead><tr><th>事件</th><th>触发时机</th><th>阻断语义（exit 2）</th></tr></thead>
-              <tbody>
-                <tr><td>SessionStart</td><td>每会话首条 prompt 到达时</td><td>观察型（不阻断）</td></tr>
-                <tr><td>UserPromptSubmit</td><td>用户消息进入历史之前</td><td>拦下 prompt，模型永远看不到</td></tr>
-                <tr><td>PreToolUse</td><td>工具执行前（安全 8 层闸之后）</td><td>拦截工具调用，stderr 作理由回灌模型</td></tr>
-                <tr><td>PostToolUse</td><td>工具执行后（Forge 记录前）</td><td>stderr 追加到结果反馈模型（不撤销已执行操作）</td></tr>
-                <tr><td>PostToolUseFailure</td><td>工具执行失败后</td><td>观察型（stderr 只记日志）</td></tr>
-                <tr><td>Stop</td><td>最终答案被接受后、轮次结束前</td><td>阻止收尾，stderr 作反馈再答一轮（每轮封顶 2 次）；提示词型钩子注入提示词开新轮（无封顶）</td></tr>
-                <tr><td>SessionEnd</td><td>会话被清理/删除时</td><td>观察型（无阻断语义）</td></tr>
-                <tr><td>PreCompact</td><td>上下文压缩前</td><td>观察型（不阻止压缩）</td></tr>
-                <tr><td>PostCompact</td><td>上下文压缩后</td><td>观察型</td></tr>
-                <tr><td>SubagentStart</td><td>子代理启动前（本地 spawn）</td><td>拒绝 spawn，stderr 作理由</td></tr>
-                <tr><td>SubagentStop</td><td>子代理任务完成后</td><td>观察型（任务已跑完，无阻断语义）</td></tr>
-                <tr><td>Notification</td><td>审批/提问边界通知</td><td>观察型</td></tr>
-              </tbody>
-            </table>
+            <div class="table-wrap">
+              <table class="table hooks-table">
+                  <thead><tr><th>事件</th><th>触发时机</th><th>阻断语义（exit 2）</th></tr></thead>
+                <tbody>
+                  <tr><td>SessionStart</td><td>每会话首条 prompt 到达时</td><td>观察型（不阻断）</td></tr>
+                  <tr><td>UserPromptSubmit</td><td>用户消息进入历史之前</td><td>拦下 prompt，模型永远看不到</td></tr>
+                  <tr><td>PreToolUse</td><td>工具执行前（安全 8 层闸之后）</td><td>拦截工具调用，stderr 作理由回灌模型</td></tr>
+                  <tr><td>PostToolUse</td><td>工具执行后（Forge 记录前）</td><td>stderr 追加到结果反馈模型（不撤销已执行操作）</td></tr>
+                  <tr><td>PostToolUseFailure</td><td>工具执行失败后</td><td>观察型（stderr 只记日志）</td></tr>
+                  <tr><td>Stop</td><td>最终答案被接受后、轮次结束前</td><td>阻止收尾，stderr 作反馈再答一轮（每轮封顶 2 次）；提示词型钩子注入提示词开新轮（无封顶）</td></tr>
+                  <tr><td>SessionEnd</td><td>会话被清理/删除时</td><td>观察型（无阻断语义）</td></tr>
+                  <tr><td>PreCompact</td><td>上下文压缩前</td><td>观察型（不阻止压缩）</td></tr>
+                  <tr><td>PostCompact</td><td>上下文压缩后</td><td>观察型</td></tr>
+                  <tr><td>SubagentStart</td><td>子代理启动前（本地 spawn）</td><td>拒绝 spawn，stderr 作理由</td></tr>
+                  <tr><td>SubagentStop</td><td>子代理任务完成后</td><td>观察型（任务已跑完，无阻断语义）</td></tr>
+                  <tr><td>Notification</td><td>审批/提问边界通知</td><td>观察型</td></tr>
+                  </tbody>
+              </table>
+            </div>
             <p style="font-size: var(--text-sm); margin: var(--space-3) 0 0; color: var(--text-muted);">
               脚本协议：退出码 0 = 放行（PreToolUse/Stop 还认 stdout JSON <code>{"decision":"block","reason":…}</code>）；
               2 = 阻断；其他/超时/启动失败 = 非阻断错误（fail-open）。触发工具（matcher）用工具名
@@ -523,22 +525,7 @@ onMounted(() => {
 
 <style scoped>
 /* Hooks event mapping table */
-.hooks-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--text-sm);
-}
-.hooks-table th,
-.hooks-table td {
-  padding: 6px 10px;
-  border: 1px solid var(--border-light);
-  text-align: left;
-  vertical-align: top;
-}
-.hooks-table th {
-  background: var(--bg-secondary);
-  font-weight: 600;
-}
+/* .hooks-table 基础视觉由全局 .table-wrap table 提供（2026-12-13 表格统一批） */
 .hooks-table td:first-child {
   white-space: nowrap;
   font-family: var(--font-mono);

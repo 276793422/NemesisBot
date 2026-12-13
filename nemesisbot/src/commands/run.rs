@@ -386,6 +386,31 @@ pub async fn run(
         ..Default::default()
     });
     shared.background_registry.attach_estop(estop_for_registry);
+    // 本机开发环境工具链启动锚点自检（与 gateway 同源策略，同步 await——run
+    // 跑完即退，gateway 那种 spawn 后台在这里没机会完成）：
+    // - 配置缺失 → 首扫落盘（一次性成本，后续 run 走轻量锚点校验）；
+    // - 已有配置 → 锚点存在性校验，有效项零子进程不动，失效项定向重探修正。
+    // 失败诚实 warn 不阻塞任务（注入面缺席 = 零字节段，与 gateway 同语义）。
+    {
+        let dev_env_cfg_path = nemesis_path::resolve_dev_env_config_path_in_workspace(
+            &std::path::PathBuf::from(&workspace_dir),
+        );
+        match nemesis_agent::dev_env::verify_and_repair_on_startup(&dev_env_cfg_path).await {
+            Ok(report) => {
+                if report.initial_full_scan {
+                    tracing::info!("[DevEnv] headless run: initial host toolchain scan completed");
+                } else {
+                    tracing::debug!(
+                        reprobed = ?report.reprobed_builtins,
+                        fixed_overrides = ?report.auto_fixed_overrides,
+                        fixed_custom = ?report.auto_fixed_custom,
+                        "[DevEnv] headless run: anchor verify settled"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!("[DevEnv] headless run: startup verify failed: {e}"),
+        }
+    }
     let agent_loop = crate::agent_factory::build_agent_loop(&shared)
         .map_err(|e| anyhow::anyhow!("failed to build agent loop: {}", e))?;
 

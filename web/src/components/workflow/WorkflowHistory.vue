@@ -79,46 +79,48 @@ function formatDate(s: string | null): string {
     <div v-else-if="runs.length === 0" class="empty">无匹配的执行记录</div>
 
     <div v-else class="history-body">
-      <table class="runs-table">
-        <thead>
-          <tr>
-            <th>执行 ID</th>
-            <th>工作流</th>
-            <th>状态</th>
-            <th>开始时间</th>
-            <th>结束时间</th>
-            <th>错误</th>
-            <th class="col-actions">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="run in runs" :key="run.execution_id">
-            <td class="col-id">{{ run.execution_id.substring(0, 8) }}</td>
-            <td>{{ run.workflow_name }}</td>
-            <td>
-              <span class="state-pill" :class="stateClass(run.state)">{{ run.state }}</span>
-            </td>
-            <td class="col-date">{{ formatDate(run.started_at) }}</td>
-            <td class="col-date">{{ formatDate(run.ended_at) }}</td>
-            <td class="col-err">
-              <span v-if="run.has_error" class="err-mark">⚠</span>
-              <span v-else>—</span>
-            </td>
-            <td class="col-actions">
-              <button class="btn btn-small" @click="openDetail(run)">
-                详情
-              </button>
-              <button
-                v-if="run.state === 'Running' || run.state === 'Waiting'"
-                class="btn btn-small"
-                @click="onCancelRun(run)"
-              >
-                取消
-              </button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="table-wrap">
+        <table class="table runs-table">
+          <thead>
+            <tr>
+              <th>执行 ID</th>
+              <th>工作流</th>
+              <th>状态</th>
+              <th>开始时间</th>
+              <th>结束时间</th>
+              <th>错误</th>
+              <th class="col-actions">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="run in runs" :key="run.execution_id">
+              <td class="col-id">{{ run.execution_id.substring(0, 8) }}</td>
+              <td>{{ run.workflow_name }}</td>
+              <td>
+                <span class="state-pill" :class="stateClass(run.state)">{{ run.state }}</span>
+              </td>
+              <td class="col-date">{{ formatDate(run.started_at) }}</td>
+              <td class="col-date">{{ formatDate(run.ended_at) }}</td>
+              <td class="col-err">
+                <span v-if="run.has_error" class="err-mark">⚠</span>
+                <span v-else>—</span>
+              </td>
+              <td class="col-actions">
+                <button class="btn btn-small" @click="openDetail(run)">
+                  详情
+                </button>
+                <button
+                  v-if="run.state === 'Running' || run.state === 'Waiting'"
+                  class="btn btn-small"
+                  @click="onCancelRun(run)"
+                >
+                  取消
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
 
       <div v-if="selectedRun" class="run-detail-panel">
         <div class="detail-header">
@@ -134,22 +136,24 @@ function formatDate(s: string | null): string {
         </div>
         <div class="detail-nodes">
           <div class="detail-section-title">节点结果 ({{ selectedRun.node_results.length }})</div>
-          <table class="nodes-table">
-            <thead>
-              <tr><th>节点</th><th>状态</th><th>开始</th><th>结束</th><th>错误</th></tr>
-            </thead>
-            <tbody>
-              <tr v-for="(nr, i) in selectedRun.node_results" :key="i">
-                <td>{{ nr.node_id }}</td>
-                <td>
-                  <span class="state-pill" :class="stateClass(nr.state)">{{ nr.state }}</span>
-                </td>
-                <td class="col-date">{{ formatDate(nr.started_at ?? null) }}</td>
-                <td class="col-date">{{ formatDate(nr.ended_at ?? null) }}</td>
-                <td class="col-err">{{ nr.error || '—' }}</td>
-              </tr>
-            </tbody>
-          </table>
+          <div class="table-wrap">
+            <table class="table nodes-table">
+              <thead>
+                <tr><th>节点</th><th>状态</th><th>开始</th><th>结束</th><th>错误</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="(nr, i) in selectedRun.node_results" :key="i">
+                  <td>{{ nr.node_id }}</td>
+                  <td>
+                    <span class="state-pill" :class="stateClass(nr.state)">{{ nr.state }}</span>
+                  </td>
+                  <td class="col-date">{{ formatDate(nr.started_at ?? null) }}</td>
+                  <td class="col-date">{{ formatDate(nr.ended_at ?? null) }}</td>
+                  <td class="col-err">{{ nr.error || '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
     </div>
@@ -209,28 +213,7 @@ function formatDate(s: string | null): string {
   gap: var(--space-3);
 }
 
-.runs-table,
-.nodes-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--text-sm);
-}
-
-.runs-table th,
-.runs-table td,
-.nodes-table th,
-.nodes-table td {
-  padding: var(--space-2) var(--space-3);
-  text-align: left;
-  border-bottom: 1px solid var(--border);
-}
-
-.runs-table th,
-.nodes-table th {
-  font-weight: 600;
-  color: var(--text-secondary);
-  background: var(--bg-secondary);
-}
+/* .runs-table / .nodes-table 基础视觉由全局 .table-wrap table 提供（2026-12-13 表格统一批） */
 
 .col-id {
   font-family: monospace;

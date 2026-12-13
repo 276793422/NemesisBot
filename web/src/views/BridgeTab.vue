@@ -271,32 +271,34 @@ onUnmounted(() => {
           <div v-if="overview.server.devices.length === 0" class="empty-state" style="padding: var(--space-4);">
             <p style="margin: 0; font-size: var(--text-sm);">{{ overview.server.enabled ? '暂无桥入设备' : '中继已关闭——开启后设备可接入' }}</p>
           </div>
-          <table v-else style="width: 100%; border-collapse: collapse; font-size: var(--text-sm);">
-            <thead>
-              <tr style="text-align: left; color: var(--text-secondary); border-bottom: 1px solid var(--border);">
-                <th style="padding: var(--space-2);">设备</th>
-                <th style="padding: var(--space-2);">节点 ID</th>
-                <th style="padding: var(--space-2);">状态</th>
-                <th style="padding: var(--space-2);">接入时间</th>
-                <th style="padding: var(--space-2);">上/下行</th>
-                <th style="padding: var(--space-2);">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="d in overview.server.devices" :key="d.node_id" style="border-bottom: 1px solid var(--border);">
-                <td style="padding: var(--space-2);">{{ d.name }} <span style="color: var(--text-secondary); font-size: var(--text-xs);">{{ d.version }}</span></td>
-                <td style="padding: var(--space-2); font-family: var(--font-mono); font-size: var(--text-xs);">{{ d.node_id }}</td>
-                <td style="padding: var(--space-2);"><span class="badge" :class="d.online ? 'badge-success' : 'badge-neutral'">{{ d.online ? '在线' : '离线' }}</span></td>
-                <td style="padding: var(--space-2);">{{ formatTime(d.connected_at) }}</td>
-                <td style="padding: var(--space-2);">{{ formatBytes(d.bytes_up) }} / {{ formatBytes(d.bytes_down) }}</td>
-                <td style="padding: var(--space-2);">
-                  <button class="btn btn-sm" :disabled="!d.online"
-                    :title="d.online ? '在新窗口打开设备面板（可能需输入设备访问密码）' : '设备离线'"
-                    @click="openPanel(d.node_id)">打开面板</button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+          <div v-else class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>设备</th>
+                  <th>节点 ID</th>
+                  <th>状态</th>
+                  <th>接入时间</th>
+                  <th>上/下行</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="d in overview.server.devices" :key="d.node_id">
+                  <td>{{ d.name }} <span style="color: var(--text-secondary); font-size: var(--text-xs);">{{ d.version }}</span></td>
+                  <td style="font-family: var(--font-mono); font-size: var(--text-xs);">{{ d.node_id }}</td>
+                  <td><span class="badge" :class="d.online ? 'badge-success' : 'badge-neutral'">{{ d.online ? '在线' : '离线' }}</span></td>
+                  <td>{{ formatTime(d.connected_at) }}</td>
+                  <td>{{ formatBytes(d.bytes_up) }} / {{ formatBytes(d.bytes_down) }}</td>
+                  <td>
+                    <button class="btn btn-sm" :disabled="!d.online"
+                      :title="d.online ? '在新窗口打开设备面板（可能需输入设备访问密码）' : '设备离线'"
+                      @click="openPanel(d.node_id)">打开面板</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </template>
       </div>
     </div>

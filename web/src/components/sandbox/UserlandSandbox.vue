@@ -155,18 +155,20 @@ function checkVerdict(c: any): { text: string; cls: string } {
           </span>
         </div>
         <div v-if="selfTest.error" class="selftest-err">探针进程报错：{{ selfTest.error }}</div>
-        <table v-if="selfTest.checks?.length" class="selftest-table" data-test="selftest-checks">
-          <thead>
-            <tr><th>探针</th><th>结果</th><th>证据</th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="(c, i) in selfTest.checks" :key="i">
-              <td>{{ c.name }}</td>
-              <td><span :class="checkVerdict(c).cls">{{ checkVerdict(c).text }}</span></td>
-              <td class="selftest-evidence">{{ c.evidence }}</td>
-            </tr>
-          </tbody>
-        </table>
+        <div v-if="selfTest.checks?.length" class="table-wrap">
+          <table class="table selftest-table" data-test="selftest-checks">
+            <thead>
+              <tr><th>探针</th><th>结果</th><th>证据</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="(c, i) in selfTest.checks" :key="i">
+                <td>{{ c.name }}</td>
+                <td><span :class="checkVerdict(c).cls">{{ checkVerdict(c).text }}</span></td>
+                <td class="selftest-evidence">{{ c.evidence }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <div style="font-size: var(--text-xs); color: var(--text-secondary); margin-top: var(--space-2);">
           判定基准：隔离探针以「已拦截」为目标（网络出站对 landlock 后端「允许」是已知能力缺口，如实展示）；对照组以「正常」为目标。
         </div>
@@ -272,18 +274,7 @@ function checkVerdict(c: any): { text: string; cls: string } {
   flex-direction: column;
   gap: var(--space-1);
 }
-.selftest-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--text-xs);
-}
-.selftest-table th,
-.selftest-table td {
-  text-align: left;
-  padding: var(--space-1) var(--space-2);
-  border-bottom: 1px solid var(--border);
-  vertical-align: top;
-}
+/* .selftest-table 基础视觉由全局 .table-wrap table 提供（2026-12-13 表格统一批） */
 .selftest-evidence {
   color: var(--text-secondary);
   font-family: var(--font-mono);
