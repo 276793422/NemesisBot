@@ -147,7 +147,10 @@ pub fn kill_all_sessions() -> usize {
 
 // 配置解析 + shell 选择
 
-/// 运行闸 + 参数（每次升级连接时 fresh-read config.json，改盘即生效）。
+/// 运行闸 + 参数（每次升级连接时读进程级 config store；store 写路径
+/// （dashboard / config.set_field）热生效，裸改盘不可见、需重启或经
+/// dashboard 保存。BUG-20261214-007：原注「fresh-read config.json，
+/// 改盘即生效」与机制不符——实读 `load_live()` 内存快照，非磁盘）。
 /// enabled=false（或 config 整个缺席）→ None = 端点 404。
 fn read_terminal_config() -> Option<nemesis_config::TerminalConfig> {
     #[cfg(test)]

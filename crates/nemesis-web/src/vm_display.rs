@@ -201,7 +201,9 @@ pub fn disconnect_all_for_estop() {
     manager().kill_all();
 }
 
-// 配置闸（fresh-read，改盘即生效）
+// 配置闸（每升级连接读进程级 config store；store 写路径热生效，裸改盘
+// 不可见需重启。BUG-20261214-007：原注「fresh-read，改盘即生效」机制失实，
+// 实读 `load_live()` 内存快照——pty.rs 同族注释一并修正）
 
 /// 运行闸：`executor.vm.display == "vnc"` 才开端点；否则 None = 404。
 fn read_display_config() -> Option<nemesis_config::ExecutorVmConfig> {
