@@ -151,9 +151,14 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
         }
         ChannelAction::Enable { name } => {
             if !KNOWN_CHANNELS.contains(&name.as_str()) {
-                println!("Unknown channel: {}", name);
-                println!("Available: {}", KNOWN_CHANNELS.join(", "));
-                return Ok(());
+                // BUG-20261214-004：未知频道此前打印「Unknown channel」却
+                // return Ok(())——退码 0 假成功（BUG-20261205-059 同族），
+                // 脚本按退码判成败会把 typo 当已生效。
+                anyhow::bail!(
+                    "Unknown channel: {} (available: {})",
+                    name,
+                    KNOWN_CHANNELS.join(", ")
+                );
             }
             // BUG-20261205-062：守卫已删——config 不存在时
             // set_channel_config_value 内 bail loud 报错；此前 if exists
@@ -164,9 +169,12 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
         }
         ChannelAction::Disable { name } => {
             if !KNOWN_CHANNELS.contains(&name.as_str()) {
-                println!("Unknown channel: {}", name);
-                println!("Available: {}", KNOWN_CHANNELS.join(", "));
-                return Ok(());
+                // BUG-20261214-004：同 Enable 臂——退码 0 假成功修正。
+                anyhow::bail!(
+                    "Unknown channel: {} (available: {})",
+                    name,
+                    KNOWN_CHANNELS.join(", ")
+                );
             }
             // BUG-20261205-062 复核：维持既有语义拍板——Disable 对「无
             // config」「条目缺席」都是 no-op（频道本就未启用，禁用意图已
@@ -355,6 +363,11 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                     println!("Web host set to: {}", host);
                 }
                 WebAction::Port { port } => {
+                    // BUG-20261214-004：web 臂补零值闸（web-socket set port
+                    // 同款校验此前只覆盖 websocket 臂，port 0 会静默落盘）。
+                    if port == 0 {
+                        anyhow::bail!("Port cannot be 0");
+                    }
                     // 数字落盘（旧实现 to_string() 存字符串，typed 读侧
                     // i64 解析失败会拖垮整个 config 加载）
                     set_channel_config_value(&cfg_path, "web", "port", serde_json::json!(port))?;

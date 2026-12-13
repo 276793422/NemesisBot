@@ -1344,18 +1344,22 @@ fn test_run_enable_known_channel_new_entry() {
 
 #[test]
 fn test_run_enable_unknown_channel() {
+    // BUG-20261214-004 契约演化：未知频道 enable 必须 loud bail（退码非 0）
+    // ——此前打印「Unknown channel」却 Ok(())（退码 0 假成功，059 同族）；
+    // 旧形态 pin 已按缺陷钉改齐。
     let _guard = crate::GLOBAL_STATE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let th = temp_home_env();
     write_main_cfg(&th.home, &serde_json::json!({ "channels": {} }));
-    run(
+    let err = run(
         ChannelAction::Enable {
             name: "nope".into(),
         },
         false,
     )
-    .unwrap();
+    .expect_err("未知频道 enable 必须 bail");
+    assert!(err.to_string().contains("nope"), "错误须含频道名: {err}");
     assert!(read_main_cfg(&th.home)["channels"].get("nope").is_none());
 }
 
@@ -1396,14 +1400,17 @@ fn test_run_disable_unknown_and_no_config() {
         .unwrap_or_else(|e| e.into_inner());
     let th = temp_home_env();
     write_main_cfg(&th.home, &serde_json::json!({ "channels": {} }));
-    run(
+    // BUG-20261214-004 契约演化：未知频道 disable 必须 loud bail（同
+    // enable 臂；旧 Ok 假成功 pin 已按缺陷钉改齐）。
+    let err = run(
         ChannelAction::Disable {
             name: "nope".into(),
         },
         false,
     )
-    .unwrap();
-    // 无 config → Ok 且不创建
+    .expect_err("未知频道 disable 必须 bail");
+    assert!(err.to_string().contains("nope"), "错误须含频道名: {err}");
+    // 已知频道 + 无 config → Ok 且不创建（062 noop 语义保持）
     let _th2 = temp_home_env();
     run(ChannelAction::Disable { name: "web".into() }, false).unwrap();
     assert!(!crate::common::config_path(&_th2.home).exists());
@@ -3397,4 +3404,117 @@ fn web_effective_helpers_env_pin_and_fallback() {
     unsafe {
         std::env::remove_var("NEMESISBOT_CHANNELS_WEB_PORT");
     }
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261214-004 run 臂回归：未知频道 enable/disable 假成功（退码 0）与
+// web port 0 零值闸缺口。
+// ---------------------------------------------------------------------------
+
+/// env 夹具：NEMESISBOT_HOME 指临时目录 + GLOBAL_STATE_LOCK 互斥，drop 清 env
+/// （vault run_arm_env 同款）。
+struct RunArmEnv {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    _tmp: tempfile::TempDir,
+}
+
+impl Drop for RunArmEnv {
+    fn drop(&mut self) {
+        unsafe { std::env::remove_var("NEMESISBOT_HOME") };
+    }
+}
+
+fn run_arm_env() -> RunArmEnv {
+    let guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    unsafe { std::env::set_var("NEMESISBOT_HOME", tmp.path()) };
+    RunArmEnv {
+        _guard: guard,
+        _tmp: tmp,
+    }
+}
+
+/// BUG-20261214-004：未知频道 Enable 此前打印「Unknown channel」却
+/// Ok(())（退码 0 假成功，BUG-20261205-059 同族）——必须响亮 bail。
+#[test]
+fn unknown_channel_enable_bails_loud() {
+    let _th = run_arm_env();
+    let err = super::run(
+        super::ChannelAction::Enable {
+            name: "matrix".to_string(),
+        },
+        false,
+    )
+    .expect_err("未知频道 enable 必须 bail（退码非 0）");
+    assert!(err.to_string().contains("matrix"), "错误须含频道名: {err}");
+}
+
+/// BUG-20261214-004：未知频道 Disable 同臂修正。
+#[test]
+fn unknown_channel_disable_bails_loud() {
+    let _th = run_arm_env();
+    let err = super::run(
+        super::ChannelAction::Disable {
+            name: "webb".to_string(),
+        },
+        false,
+    )
+    .expect_err("未知频道 disable 必须 bail（退码非 0）");
+    assert!(err.to_string().contains("webb"), "错误须含频道名: {err}");
+}
+
+/// BUG-20261214-004：web port 0 零值闸（web-socket set port 同款校验此前
+/// 只覆盖 websocket 臂）——必须 bail 且不落盘。
+#[test]
+fn web_port_zero_rejected_and_not_written() {
+    let _th = run_arm_env();
+    let home = std::env::var("NEMESISBOT_HOME").unwrap();
+    let cfg_dir = std::path::PathBuf::from(&home)
+        .join(".nemesisbot")
+        .join("config.json");
+    // run() 的 cfg_path = <home>/config.json（resolve_home 形态）；预置合法
+    // config 以区分「零值闸 bail」与「缺文件 bail」。
+    std::fs::create_dir_all(std::path::PathBuf::from(&home).join(".nemesisbot")).unwrap();
+    std::fs::write(
+        &cfg_dir,
+        r#"{"channels":{"web":{"enabled":true,"port":8080}}}"#,
+    )
+    .unwrap();
+    let err = super::run(
+        super::ChannelAction::Web {
+            action: super::WebAction::Port { port: 0 },
+        },
+        false,
+    )
+    .expect_err("port 0 必须 bail");
+    assert!(err.to_string().contains("0"), "错误须为端口语义: {err}");
+    let body = std::fs::read_to_string(&cfg_dir).unwrap();
+    assert!(!body.contains("\"port\": 0"), "port 0 不得落盘: {body}");
+}
+
+/// 对照臂：合法端口照常落盘（数字形态）。
+#[test]
+fn web_port_valid_still_written_as_number() {
+    let _th = run_arm_env();
+    let home = std::env::var("NEMESISBOT_HOME").unwrap();
+    let cfg_dir = std::path::PathBuf::from(&home)
+        .join(".nemesisbot")
+        .join("config.json");
+    std::fs::create_dir_all(std::path::PathBuf::from(&home).join(".nemesisbot")).unwrap();
+    std::fs::write(
+        &cfg_dir,
+        r#"{"channels":{"web":{"enabled":true,"port":8080}}}"#,
+    )
+    .unwrap();
+    super::run(
+        super::ChannelAction::Web {
+            action: super::WebAction::Port { port: 44610 },
+        },
+        false,
+    )
+    .expect("合法端口必须成功");
+    let body = std::fs::read_to_string(&cfg_dir).unwrap();
+    assert!(body.contains("\"port\": 44610"), "数字形态落盘: {body}");
 }
