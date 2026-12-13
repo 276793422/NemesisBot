@@ -816,7 +816,7 @@ pub fn save_dev_env_config(path: &Path, cfg: &DevEnvConfig) -> Result<(), String
     validate_dev_env_config(cfg)?;
     let _guard = dev_env_file_lock()
         .lock()
-        .map_err(|_| "dev_env file lock poisoned".to_string())?;
+        .unwrap_or_else(|p| p.into_inner());
     save_dev_env_config_unlocked(path, cfg)
 }
 

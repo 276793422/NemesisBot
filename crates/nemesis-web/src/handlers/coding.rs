@@ -312,7 +312,7 @@ impl CodingHandler {
         let cfg_path = dev_env_config_path(ctx)?;
         let _guard = nemesis_config::dev_env::dev_env_file_lock()
             .lock()
-            .map_err(|_| "dev_env file lock poisoned".to_string())?;
+            .unwrap_or_else(|p| p.into_inner());
         let mut cfg = nemesis_config::dev_env::load_dev_env_config(&cfg_path);
 
         if clear_override {
@@ -399,7 +399,7 @@ impl CodingHandler {
         let cfg_path = dev_env_config_path(ctx)?;
         let _guard = nemesis_config::dev_env::dev_env_file_lock()
             .lock()
-            .map_err(|_| "dev_env file lock poisoned".to_string())?;
+            .unwrap_or_else(|p| p.into_inner());
         let mut cfg = nemesis_config::dev_env::load_dev_env_config(&cfg_path);
         if let Some(existing) = cfg.custom.iter_mut().find(|c| c.id == id) {
             *existing = entry;
@@ -429,7 +429,7 @@ impl CodingHandler {
         let cfg_path = dev_env_config_path(ctx)?;
         let _guard = nemesis_config::dev_env::dev_env_file_lock()
             .lock()
-            .map_err(|_| "dev_env file lock poisoned".to_string())?;
+            .unwrap_or_else(|p| p.into_inner());
         let mut cfg = nemesis_config::dev_env::load_dev_env_config(&cfg_path);
         let before = cfg.custom.len();
         cfg.custom.retain(|c| c.id != id);
@@ -457,7 +457,7 @@ impl CodingHandler {
         let cfg_path = dev_env_config_path(ctx)?;
         let _guard = nemesis_config::dev_env::dev_env_file_lock()
             .lock()
-            .map_err(|_| "dev_env file lock poisoned".to_string())?;
+            .unwrap_or_else(|p| p.into_inner());
         let mut cfg = nemesis_config::dev_env::load_dev_env_config(&cfg_path);
         cfg.inject_enabled = enabled;
         nemesis_config::dev_env::save_dev_env_config_unlocked(&cfg_path, &cfg)?;

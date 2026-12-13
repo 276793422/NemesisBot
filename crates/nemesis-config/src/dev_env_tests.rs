@@ -244,3 +244,23 @@ fn render_respects_max_chars_cap_and_prioritizes_custom() {
     );
     assert!(rendered.contains("已省略"));
 }
+
+/// BUG-20261213-043：文件锁毒化必须自愈——持锁 panic（1 个真实失败）不得
+/// 放大成 dev_env 全功能「poisoned」拒服务（main.rs GLOBAL_STATE_LOCK
+/// poison-aware 同约定）。锁只做串行化不承载不变量；save 本身原子
+/// （临时文件 rename），毒化标记对后续获取方无语义。
+#[test]
+fn file_lock_recovers_after_holder_panics() {
+    // 同线程 catch_unwind 内持锁 panic → 锁毒化。
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = dev_env_file_lock().lock();
+        panic!("simulate holder panic while holding dev_env file lock");
+    }));
+    // 毒化后：保存必须照常成功（拒锁 = 全功能拒服务）。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.dev_env.json");
+    save_dev_env_config(&path, &DevEnvConfig::default()).expect("poisoned lock must recover");
+    // 写穿毒化窗口后可正常读回（文件真实落盘且非空）。
+    let raw = std::fs::read_to_string(&path).expect("config written");
+    assert!(raw.contains("\"version\""), "round-trip json: {raw}");
+}

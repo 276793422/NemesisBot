@@ -149,7 +149,7 @@ where
 {
     let _file_guard = dev_env_file_lock()
         .lock()
-        .map_err(|_| "dev_env file lock poisoned".to_string())?;
+        .unwrap_or_else(|p| p.into_inner());
     let mut cfg = load_dev_env_config(config_path);
     cfg.last_scan = Some(ScanSnapshot {
         scanned_at: Utc::now().to_rfc3339(),
@@ -237,7 +237,7 @@ where
         }
     }
 
-    // 并发定向重探失效项（若全部锚点有效，to_reprobe 为空 → 零子进程）
+    // 逐项定向重探失效项（若全部锚点有效，to_reprobe 为空 → 零子进程）
     let mut reprobed_results: Vec<(String, DetectedTool)> = Vec::with_capacity(to_reprobe.len());
     for id in &to_reprobe {
         let det = probe_one(id.clone()).await;
@@ -248,7 +248,7 @@ where
     // 持文件锁做「重读-合并-条件落盘」，避免覆盖期间前端刚保存的用户修改
     let _file_guard = dev_env_file_lock()
         .lock()
-        .map_err(|_| "dev_env file lock poisoned".to_string())?;
+        .unwrap_or_else(|p| p.into_inner());
     let mut cfg = load_dev_env_config(config_path);
     let mut dirty = false;
 
