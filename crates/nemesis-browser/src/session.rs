@@ -152,12 +152,19 @@ impl BrowserSession {
         // 可见窗口（不加 --headless；不加 --enable-automation——无黄色警告条，
         // 自研客户端语义）。Edge 特有：--edge-skip-compat-relaunch 防 compat
         // relaunch 丢旗标个案。
+        // BUG-20261213-045：遮挡豁免双旗标——用户桌面把 spawned 窗口盖住时
+        // Chromium 原生遮挡计算判 visibilityState=hidden（活体实证：renderer
+        // 节流 → trusted 输入派发停摆 30s 超时 + target=_blank 新窗静默失败；
+        // 窗口浮顶时同链路全绿）。bot 是自驱客户端，被遮挡不等于不被驱动——
+        // 自动化工具族标准姿态（Playwright 同款）。
         let mut args: Vec<String> = vec![
             "--remote-debugging-port=0".to_string(),
             format!("--user-data-dir={}", profile_dir.display()),
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
             "--window-size=1400,900".to_string(),
+            "--disable-backgrounding-occluded-windows".to_string(),
+            "--disable-features=CalculateNativeWinOcclusion".to_string(),
             "about:blank".to_string(),
         ];
         if kind == DriverKind::Edge {
@@ -479,6 +486,14 @@ impl BrowserSession {
             out.push(tab_project(t, working.as_deref(), self).await);
         }
         Ok(out)
+    }
+
+    /// 工作页面 document.visibilityState（BUG-20261213-045：headed 活体
+    /// 「桌面是否在显示窗口」探针——hidden = 锁屏/断开态，新窗静默失败
+    /// +输入派发停摆）。走工作 tab；驱动不支持 = Err（调用方不据此 SKIP）。
+    pub async fn visibility_state(&self) -> Result<String, String> {
+        let tab = self.require_working_tab()?;
+        self.driver.visibility_state(&tab).await
     }
 
     /// 关闭指定页面（2026-11-28 会话级四动作批；tab 关闭策略的 session 内

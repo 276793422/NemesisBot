@@ -3,7 +3,8 @@
 //! 本地 axum 站点（表单/点击/滚动/文本/坐标/延迟/键盘页）+ 真实 Edge
 //! spawn（专用 profile + 动态调试端口），九动作全矩阵 + 点名 attach +
 //! 多 tab + 截图落字节。**环境不满足诚实 SKIP**（本机无 Edge / spawn 失败
-//! ——SAC 拦截等）+ 注明原因，不假红。
+//! /桌面会话不在显示窗口（visibilityState=hidden，BUG-20261213-045：锁屏/
+//! 断开态 headed 活体确定性假红）——SAC 拦截等）+ 注明原因，不假红。
 //!
 //! 运行：`cargo test -p nemesis-browser --test edge_live -- --nocapture`
 //! （会打开一个真实 Edge 窗口——人机共享驾驶的活体验收；跑完优雅关闭）。
@@ -476,7 +477,32 @@ async fn spawn_edge_session(
     };
     let _ = edge;
     match manager.spawn(Some("edge"), None, None).await {
-        Ok(s) => Some(s),
+        Ok(s) => {
+            // BUG-20261213-045：锁屏/断开 RDP 态 visibilityState=hidden——
+            // headed 活体在此态确定性假红（_blank 新窗静默失败 + 输入派发
+            // 停摆 30s 超时）。探测带重试，**仅正证 hidden 才 SKIP**；探测
+            // Err 不跳（假跳过 = 假绿通道，违反诚实 SKIP 纪律），让测试
+            // 自然跑暴露真实信号。
+            let mut vis = String::new();
+            for _ in 0..5 {
+                match s.visibility_state().await {
+                    Ok(v) => {
+                        vis = v;
+                        break;
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(300)).await,
+                }
+            }
+            if vis == "hidden" {
+                eprintln!(
+                    "SKIP：桌面会话未在显示窗口（visibilityState=hidden——锁屏/断开态），\
+                     headed 活体验收新窗静默失败+输入派发停摆，到有可见桌面的会话再跑"
+                );
+                None
+            } else {
+                Some(s)
+            }
+        }
         Err(e) => {
             eprintln!("SKIP：Edge spawn 失败（{e}）——SAC 拦截/端口受限等环境原因");
             None

@@ -237,6 +237,14 @@ pub trait BrowserDriver: Send + Sync {
     /// tab 加载态（readyState；工作 tab 徽标数据源——未附着 tab 返回
     /// Err，调用方诚实降级为「未附着」）。
     async fn tab_ready_state(&self, target_id: &str) -> Result<String, String>;
+
+    /// 工作页面 document.visibilityState（BUG-20261213-045：headed 活体
+    /// 验收的「桌面会话是否在显示窗口」探针——锁屏/断开态恒 hidden，此态
+    /// 新窗静默失败+输入派发停摆）。缺省 Err = 驱动不支持（调用方按
+    /// 「能力缺席」处理，不据此 SKIP）。
+    async fn visibility_state(&self, _target_id: &str) -> Result<String, String> {
+        Err("driver does not support visibility probe".into())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1255,6 +1263,12 @@ impl BrowserDriver for ChromiumCdpDriver {
             return Err(format!("tab {target_id} 未附着"));
         }
         self.eval_string(target_id, "document.readyState").await
+    }
+
+    async fn visibility_state(&self, target_id: &str) -> Result<String, String> {
+        // BUG-20261213-045：桌面态探针（锁屏/断开态 headed 活体假红防线）。
+        self.eval_string(target_id, "document.visibilityState")
+            .await
     }
 }
 
