@@ -1,6 +1,8 @@
 use super::*;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -3201,4 +3203,31 @@ async fn test_download_file_capped_parallel_empty_file_416_fallback() {
     .await
     .expect("0 字节 416 回落成功");
     assert_eq!(std::fs::read(&dest).unwrap(), Vec::<u8>::new());
+}
+
+/// BUG-20261213-034 回归锁：share_mode(0) 独占句柄模拟 AV 实时扫描窗口
+/// （对刚写完的预分配半成品瞬时持句柄——Windows 常态），600ms 后释放；
+/// 韧性清理（~4.4s 退避窗）必须恢复删除。裸单发形态在句柄持有期必败、
+/// 残留全零文件（变异红锚 = dest 仍存在断言）。
+#[cfg(windows)]
+#[tokio::test]
+async fn parallel_cleanup_resilient_to_transient_handle() {
+    let dir = capped_test_dir("cleanup_resilient");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("partial.bin");
+    std::fs::write(&dest, b"preallocated-half").unwrap();
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&dest)
+        .expect("exclusive hold");
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(holder);
+    });
+    let ok = ConnectionPool::cleanup_partial_download(&dest.to_string_lossy()).await;
+    releaser.await.unwrap();
+    assert!(ok, "韧性清理必须扛过瞬时句柄窗口");
+    assert!(!dest.exists(), "半成品必须已删");
+    let _ = std::fs::remove_dir_all(&dir);
 }

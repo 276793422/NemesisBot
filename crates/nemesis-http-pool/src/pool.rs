@@ -454,9 +454,18 @@ impl ConnectionPool {
             .await;
         if res.is_err() {
             // 失败不留预分配的半成品/全零文件，与单连接失败语义对齐。
-            let _ = std::fs::remove_file(dest_path);
+            let _ = Self::cleanup_partial_download(dest_path).await;
         }
         res
+    }
+
+    /// 并行下载失败路径的半成品清理（BUG-20261213-034：裸单发 `remove_file`
+    /// 在 Windows 瞬时句柄（AV 实时扫描刚写完的预分配大文件）下假失败 →
+    /// 残留最大 2GiB 全零文件无限期滞留；fsutil 韧性包装给 ~4.4s 退避窗，
+    /// NotFound 视为成功，耗尽 warn 留痕——与 board_asset_tool 失败清理
+    /// 同族同强度）。
+    async fn cleanup_partial_download(dest_path: &str) -> bool {
+        nemesis_utils::fsutil::remove_file_resilient_async(dest_path).await
     }
 
     async fn run_parallel_segments(
