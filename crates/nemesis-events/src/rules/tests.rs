@@ -44,6 +44,27 @@ fn rule_matches_glob_on_file_name_only() {
     assert!(!rule_matches(&r, &PathBuf::from("C:/logs/app.log/x.txt")));
 }
 
+/// BUG-20261213-037 回归锁：Windows FS 大小写不敏感语义（NTFS 默认）——
+/// notify 事件叶名恒为盘上真实大小写，配置根/glob 是手输形态，逐字节
+/// 比较对大小写差异恒假 = 规则装载零告警永不命中（静默死规则家族）。
+/// cfg(windows) 生效；cfg(not(windows)) 反向钉住（Linux ext4 大小写敏感
+/// 保持逐字节）。大小写归一不得弱化组件边界（build2 ≠ build）。
+#[test]
+fn rule_matches_windows_fs_case_insensitive() {
+    let r = fs_rule("a", "C:/Logs/Build", Some("*.log"));
+    #[cfg(windows)]
+    {
+        assert!(rule_matches(&r, &PathBuf::from("C:\\LOGS\\BUILD\\X.LOG")));
+        assert!(rule_matches(&r, &PathBuf::from("c:\\logs\\build\\app.LOG")));
+        assert!(!rule_matches(&r, &PathBuf::from("C:\\LOGS\\BUILD2\\x.log")));
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(!rule_matches(&r, &PathBuf::from("C:/LOGS/BUILD/X.LOG")));
+        assert!(rule_matches(&r, &PathBuf::from("C:/Logs/Build/x.log")));
+    }
+}
+
 #[test]
 fn validate_keeps_good_rules_and_collects_warnings() {
     let good = fs_rule("ok", "C:/logs", None);
