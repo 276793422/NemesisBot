@@ -1757,6 +1757,7 @@ fn resolve_delivery_path(
         editor_gate: None,
         goals_guard: None,
         protect_log_tree: false,
+        protect_config_tree: false,
     };
     nemesis_agent::loop_tools::validate_workspace_path(
         &resolved.to_string_lossy(),

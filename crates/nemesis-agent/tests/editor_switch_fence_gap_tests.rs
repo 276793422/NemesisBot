@@ -82,6 +82,7 @@ fn project_boundary(
         editor_gate: Some(editor.fence_gate()),
         goals_guard: None,
         protect_log_tree: false,
+        protect_config_tree: false,
     }
 }
 
@@ -95,6 +96,7 @@ fn cluster_boundary(main_ws: &Path, editor: &Arc<EditorAccessState>) -> Workspac
         editor_gate: Some(editor.fence_gate()),
         goals_guard: None,
         protect_log_tree: true,
+        protect_config_tree: true,
     }
 }
 

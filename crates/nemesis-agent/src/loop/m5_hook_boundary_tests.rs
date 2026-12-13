@@ -56,6 +56,7 @@ fn ws_boundary(root: std::path::PathBuf) -> WorkspaceBoundary {
         editor_gate: None,
         goals_guard: None,
         protect_log_tree: false,
+        protect_config_tree: false,
     }
 }
 

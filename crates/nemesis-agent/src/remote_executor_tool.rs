@@ -263,6 +263,11 @@ pub struct ExecutorChannel {
     /// root=项目目录，项目自身 logs/ 是项目内容不设防）；true / 缺省 =
     /// 不设 env，子进程按 true 处理（老网关/主 ws 形态字节不变）。
     pub protect_log_tree_child: bool,
+    /// 实例治理配置树保护镜像（BUG-20261213-049）：子进程 boundary 的
+    /// config/ 治理树保护闸——经 env `NEMESISBOT_PROTECT_CONFIG_TREE` 透传
+    /// 给 `exec_worker`（缺省 true=保护，只在 false 时注入 0 值省 env）。
+    /// 装配侧与 [`Self::protect_log_tree_child`] 同源取值。
+    pub protect_config_tree_child: bool,
     /// exec deny 自定义词表透传（2026-11-08 接线激活）：`Some(patterns)`
     /// 时 `env_pairs()` 写 `NEMESISBOT_EXECUTOR_DENY_PATTERNS`（\x1f 分隔，
     /// executor 分离形态下子进程 deny 词表与主进程同源——不透传则
@@ -320,6 +325,7 @@ impl ExecutorChannel {
             extra_roots: Vec::new(),
             restrict_child: true,
             protect_log_tree_child: true,
+            protect_config_tree_child: true,
             deny_patterns_child: None,
             knowledge_config_path: None,
             credential_issuer: None,
@@ -345,6 +351,15 @@ impl ExecutorChannel {
     /// env，字节不变。
     pub fn with_protect_log_tree_child(mut self, protect: bool) -> Self {
         self.protect_log_tree_child = protect;
+        self
+    }
+
+    /// 实例治理配置树保护镜像（BUG-20261213-049）：项目 loop 装配侧传
+    /// false（root=项目目录，项目 config/ 不设防）；主 ws 装配 = true 缺省
+    /// 不设 env，字节不变。装配侧与日志树闸同源取值（「root 是否 bot
+    /// workspace」单一语义）。
+    pub fn with_protect_config_tree_child(mut self, protect: bool) -> Self {
+        self.protect_config_tree_child = protect;
         self
     }
 
@@ -486,6 +501,15 @@ impl ExecutorChannel {
         // 缺省 true = 主 ws 形态旧行为）。
         if !self.protect_log_tree_child {
             env.push(("NEMESISBOT_PROTECT_LOG_TREE".to_string(), "0".to_string()));
+        }
+        // 实例治理配置树保护镜像（BUG-20261213-049）：只在 false 时设
+        // `NEMESISBOT_PROTECT_CONFIG_TREE=0`（省 env 不含语义，子进程缺省
+        // true = 主 ws 形态旧行为）。
+        if !self.protect_config_tree_child {
+            env.push((
+                "NEMESISBOT_PROTECT_CONFIG_TREE".to_string(),
+                "0".to_string(),
+            ));
         }
         // 围栏第二根透传（平台原生路径分隔符 join；空 = 不设 env——
         // 子进程缺省空 vec，单根行为与旧版逐字节一致）。join 失败（路径

@@ -93,6 +93,7 @@ fn kb_env_multi() -> KbEnv {
         editor_gate: None,
         goals_guard: None,
         protect_log_tree: false,
+        protect_config_tree: false,
     });
     KbEnv {
         _tmp: tmp,
@@ -118,6 +119,7 @@ fn ws_boundary_plain(dir: &Path) -> WorkspaceBoundary {
         editor_gate: None,
         goals_guard: None,
         protect_log_tree: false,
+        protect_config_tree: false,
     }
 }
 
@@ -1068,6 +1070,7 @@ fn redirected_post_fence_output_rechecked_against_fence() {
         editor_gate: None,
         goals_guard: None,
         protect_log_tree: false,
+        protect_config_tree: false,
     });
 
     // 镜像子目录 → 界外目录链接条目。
@@ -1153,6 +1156,7 @@ async fn write_file_via_mirror_link_entry_rejected_outside_untouched() {
         editor_gate: None,
         goals_guard: None,
         protect_log_tree: false,
+        protect_config_tree: false,
     });
     make_dir_link_local(&outside, &mirror.join("docs"));
 

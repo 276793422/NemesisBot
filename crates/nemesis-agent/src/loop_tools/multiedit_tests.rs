@@ -278,6 +278,7 @@ async fn boundary_rejects_outside_path_and_aborts_batch() {
         editor_gate: None,
         goals_guard: None,
         protect_log_tree: false,
+        protect_config_tree: false,
     }));
     let err = tool
         .execute(

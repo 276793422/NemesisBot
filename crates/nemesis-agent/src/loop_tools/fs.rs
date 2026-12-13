@@ -333,6 +333,29 @@ pub struct WorkspaceBoundary {
     /// agent 开发期写它完全合法。装配声明制：保护范围由构造点显式定，
     /// 不按根名猜测。
     pub protect_log_tree: bool,
+    /// 实例治理配置树保护闸（BUG-20261213-049）：true 时**写删族**路径落在
+    /// 边界根的 `config/` 子树内 = 拒绝（restrict 短路之前检查，restrict=false
+    /// 也不豁免，不受 editor_gate 旁路——与 [`Self::protect_log_tree`] 同族
+    /// 语义）。
+    ///
+    /// 威胁模型（R6095 实机实证）：`<workspace>/config/` 整树是治理 agent
+    /// 自身权限的配置面——`hooks.json`（生命周期钩子=下次事件任意命令执行，
+    /// `hooks` 工具专设 force_approval 强审批）、`approval_rules.json`
+    /// （「总是允许」规则=自批后续 CRITICAL 操作，HotReloader 即时生效）、
+    /// `config.security.json`（安全策略自改，重启生效）等。模型的文件工具
+    /// 免审批改写其中任一文件即可绕过这些专属闸（write_file 装 UserPromptSubmit
+    /// 钩子→下条 prompt 无审批执行任意命令，实测复现）。合法的配置修改面
+    /// 全部不经文件工具：`hooks` 工具（自带强审批）、Dashboard 设置页、
+    /// WSAPI/CLI（security.approvals / mcp add / board.config 等）。故本闸
+    /// 不随 restrict 开关松动、不受 editor_gate 旁路；读族不设防（agent 读
+    /// 配置自查合法）。
+    ///
+    /// 主 workspace / 集群 worker / executor 子进程 = true（root 是 bot
+    /// workspace，config/ 是治理面）；项目 loop（spec.rs）= false——root 是
+    /// 用户项目目录，项目自身的 config/（如应用配置目录）是项目内容，agent
+    /// 开发期写它完全合法。装配声明制：保护范围由构造点显式定，不按根名
+    /// 猜测。
+    pub protect_config_tree: bool,
 }
 
 impl std::fmt::Debug for WorkspaceBoundary {
@@ -344,6 +367,7 @@ impl std::fmt::Debug for WorkspaceBoundary {
             .field("editor_gate", &self.editor_gate.is_some())
             .field("goals_guard", &self.goals_guard.is_some())
             .field("protect_log_tree", &self.protect_log_tree)
+            .field("protect_config_tree", &self.protect_config_tree)
             .finish()
     }
 }
@@ -421,6 +445,42 @@ pub fn validate_workspace_path(
             && let Some(reason) = guard(&rel.to_string_lossy().replace('\\', "/"))
         {
             return Err(reason);
+        }
+    }
+    // 实例治理配置树保护（BUG-20261213-049）：写删族落 `config/` 子树 =
+    // 拒（restrict 短路之前，protect_config_tree=true 的装配不随边界开关
+    // 松动、不受 editor_gate 旁路）。归一后按**首组件**精确比对（Windows
+    // 大小写折叠，与 logs 树闸同款）——`configfoo/` 不误伤；`config/../x`
+    // 经 canonicalize_for_compare 出栈成 `x` 天然放行（实际落点不在治理
+    // 面）。`config` 本身（delete_dir config / create_dir config\x）同拒。
+    // 威胁模型与合法修改面见 [`WorkspaceBoundary::protect_config_tree`]。
+    if family.is_write_delete() && boundary.protect_config_tree {
+        let resolved_guard = canonicalize_for_compare(&canonical);
+        let ws_guard = canonicalize_for_compare(&boundary.root);
+        if let Ok(rel) = resolved_guard.strip_prefix(&ws_guard) {
+            let hits_config_tree = match rel.components().next() {
+                Some(std::path::Component::Normal(name)) => {
+                    #[cfg(windows)]
+                    {
+                        name.to_string_lossy().eq_ignore_ascii_case("config")
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        name == std::ffi::OsStr::new("config")
+                    }
+                }
+                _ => false,
+            };
+            if hits_config_tree {
+                return Err(format!(
+                    "access denied: '{}' is inside the protected config tree (workspace/config). \
+                     Instance configuration (security policy, approval rules, lifecycle hooks, \
+                     MCP servers, ...) governs this agent's own permissions and must not be \
+                     created, modified or deleted via file tools; use the dedicated surfaces \
+                     (hooks tool with approval, Dashboard settings, WSAPI/CLI) instead.",
+                    path
+                ));
+            }
         }
     }
     if !boundary.restrict {

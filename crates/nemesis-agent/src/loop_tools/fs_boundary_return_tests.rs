@@ -40,6 +40,7 @@ fn boundary(root: PathBuf, restrict: bool) -> WorkspaceBoundary {
         editor_gate: None,
         goals_guard: None,
         protect_log_tree: false,
+        protect_config_tree: false,
     }
 }
 

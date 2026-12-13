@@ -816,6 +816,7 @@ pub fn build_executor_channel_with_extra_roots(
                 .with_lease_child((lease_child_now)())
                 .with_restrict_child(restrict_child)
                 .with_protect_log_tree_child(protect_log_tree_child)
+                .with_protect_config_tree_child(protect_log_tree_child)
                 .with_deny_patterns(deny_patterns_child.clone())
                 .with_knowledge_config_path(knowledge_config_path.clone());
             // #32 可验证凭据（feature=security 注入；None = 显式关 → 不设
@@ -884,6 +885,7 @@ pub fn build_executor_channel_with_extra_roots(
         .with_lease_child((lease_child_now)())
         .with_restrict_child(restrict_child)
         .with_protect_log_tree_child(protect_log_tree_child)
+        .with_protect_config_tree_child(protect_log_tree_child)
         .with_deny_patterns(deny_patterns_child)
         .with_knowledge_config_path(knowledge_config_path)
         // Windows 盒缺位时的 ACL 降级选型钩子（其余平台不注入，

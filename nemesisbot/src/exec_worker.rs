@@ -234,6 +234,13 @@ fn protect_log_tree_from_env(v: Option<&std::ffi::OsStr>) -> bool {
     v != Some(std::ffi::OsStr::new("0"))
 }
 
+/// 实例治理配置树保护解析（BUG-20261213-049）：语义与
+/// [`protect_log_tree_from_env`] 同族——env `NEMESISBOT_PROTECT_CONFIG_TREE`
+/// 显式 "0" = false（项目会话形态），缺省/其余 = true。纯函数便于测试。
+fn protect_config_tree_from_env(v: Option<&std::ffi::OsStr>) -> bool {
+    v != Some(std::ffi::OsStr::new("0"))
+}
+
 /// exec deny 自定义词表解析（2026-11-08 接线激活）：gateway 侧只在
 /// 自定义激活形态注入（`ExecutorChannel::env_pairs`），缺席 = None =
 /// 内置默认词表（现状）。分隔符 `\x1f`（unit separator，regex 词表不含
@@ -273,6 +280,12 @@ async fn run_loop(workspace: &str) -> Result<()> {
     // 传 false，两侧同相（不误伤开发期日志写入）。
     let protect_log_tree =
         protect_log_tree_from_env(std::env::var_os("NEMESISBOT_PROTECT_LOG_TREE").as_deref());
+    // 实例治理配置树保护镜像（BUG-20261213-049）：env
+    // `NEMESISBOT_PROTECT_CONFIG_TREE` 显式 "0" = false（项目会话形态，项目
+    // 自身 config/ 是项目内容）；缺省 true（主 ws 形态，config/ 治理面不可
+    // 被剥离执行的写工具触碰）。
+    let protect_config_tree =
+        protect_config_tree_from_env(std::env::var_os("NEMESISBOT_PROTECT_CONFIG_TREE").as_deref());
     // exec deny 自定义词表（gateway 透传；缺席 = 默认词表，与主进程一致）。
     let deny_patterns =
         deny_patterns_from_env(std::env::var_os("NEMESISBOT_EXECUTOR_DENY_PATTERNS"));
@@ -314,6 +327,10 @@ async fn run_loop(workspace: &str) -> Result<()> {
                 // 审计面日志树保护：env 镜像（主 ws 形态=true 审计面不可
                 // 触碰；项目会话形态=false 项目 logs/ 是项目内容）。
                 protect_log_tree,
+                // 实例治理配置树保护（BUG-20261213-049）：env 镜像（主 ws
+                // 形态=true 治理面不可触碰；项目会话形态=false 项目 config/
+                // 是项目内容）。
+                protect_config_tree,
             },
         )),
         // 知识库重定向句柄（env 透传路径见上）：Some 时四文件工具注册进

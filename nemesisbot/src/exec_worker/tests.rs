@@ -1313,6 +1313,30 @@ fn protect_log_tree_env_zero_disables() {
     );
 }
 
+// BUG-20261213-049 同族：配置树保护闸 env 镜像解析——契约与日志树闸
+// 逐字节一致（缺省 true；显式 "0" = 项目会话形态豁免；其余值视同 true）。
+#[test]
+fn protect_config_tree_env_defaults_true_when_unset_or_other_values() {
+    assert!(
+        protect_config_tree_from_env(None),
+        "env 未设 = true（主/集群 worker 形态缺省保护）"
+    );
+    assert!(protect_config_tree_from_env(Some(std::ffi::OsStr::new(""))));
+    assert!(protect_config_tree_from_env(Some(std::ffi::OsStr::new(
+        "1"
+    ))));
+    assert!(protect_config_tree_from_env(Some(std::ffi::OsStr::new(
+        "false"
+    ))));
+}
+
+#[test]
+fn protect_config_tree_env_zero_disables() {
+    assert!(!protect_config_tree_from_env(Some(std::ffi::OsStr::new(
+        "0"
+    ))));
+}
+
 // ---------------------------------------------------------------------------
 // exec deny 自定义词表 env 解析（2026-11-08 接线激活）：gateway 侧只在
 // 自定义激活形态注入（\x1f 分隔），缺席 = None = 内置默认词表。

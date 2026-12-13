@@ -553,6 +553,9 @@ pub fn build_cluster_agent_loop(
         goals_guard: crate::goals::goals_engine::workspace_goals_guard(&shared.workspace_dir()),
         // 审计面日志树保护：worker root=bot workspace，logs/ 同为审计面。
         protect_log_tree: true,
+        // 实例治理配置树保护（BUG-20261213-049）：worker root=bot workspace，
+        // config/ 同为治理面。
+        protect_config_tree: true,
     }));
     // 集群 loop 同挂钩子边界（同一 Arc 实例）。
     if let Some(ref boundary) = tool_config.workspace_boundary {

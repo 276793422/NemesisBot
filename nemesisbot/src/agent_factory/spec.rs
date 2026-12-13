@@ -701,6 +701,10 @@ pub fn build_agent_loop_from_spec(
         // 的 logs/（如 node 项目运行日志）是项目内容，agent 开发期写入合法；
         // 主 ws logs/ 在项目根之外（restrict 拒绝），无需此闸兜底。
         protect_log_tree: false,
+        // 实例治理配置树保护闸（BUG-20261213-049）不设防：root=项目目录，
+        // 项目自身的 config/（应用配置目录）是项目内容，开发期写入合法；
+        // 主 ws config/ 在项目根之外（restrict 拒绝），无需此闸兜底。
+        protect_config_tree: false,
     }));
     // 项目 loop 同挂钩子边界（同一 Arc 实例）。
     if let Some(ref boundary) = tool_config.workspace_boundary {

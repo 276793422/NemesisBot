@@ -93,6 +93,7 @@ fn resolve_tool_path_with_and_without_boundary() {
             editor_gate: None,
             goals_guard: None,
             protect_log_tree: false,
+            protect_config_tree: false,
         }),
         FenceOpFamily::WriteDelete,
     )
@@ -118,6 +119,7 @@ fn resolve_tool_path_with_and_without_boundary() {
             editor_gate: None,
             goals_guard: None,
             protect_log_tree: false,
+            protect_config_tree: false,
         }),
         FenceOpFamily::WriteDelete,
     )
@@ -137,6 +139,7 @@ fn resolve_tool_path_with_and_without_boundary() {
             editor_gate: None,
             goals_guard: None,
             protect_log_tree: false,
+            protect_config_tree: false,
         }),
         FenceOpFamily::WriteDelete,
     )

@@ -429,6 +429,9 @@ pub(super) fn build_shared_tool_config(
             // 审计面日志树保护：主 workspace 装配开启（logs/ 是系统观测面，
             // agent 工具写删族不得触碰）。
             protect_log_tree: true,
+            // 实例治理配置树保护（BUG-20261213-049）：主 workspace 装配开启
+            // （config/ 治理 agent 自身权限，文件工具写删族不得触碰）。
+            protect_config_tree: true,
         })),
         // F2 睡眠累计预算（等待事件化计划 2026-12-02）：本装配器覆盖的
         // 形态（主 loop / 对话组 / 集群 worker / run/acp headless）默认

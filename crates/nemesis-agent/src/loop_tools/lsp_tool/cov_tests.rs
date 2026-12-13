@@ -263,6 +263,7 @@ fn gate_and_write_boundary_rejects_out_of_workspace_files() {
         editor_gate: None,
         goals_guard: None,
         protect_log_tree: false,
+        protect_config_tree: false,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -314,6 +315,7 @@ fn gate_and_write_boundary_resolves_relative_paths_against_root() {
         editor_gate: None,
         goals_guard: None,
         protect_log_tree: false,
+        protect_config_tree: false,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

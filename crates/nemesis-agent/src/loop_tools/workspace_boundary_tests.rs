@@ -62,6 +62,7 @@ fn boundary(root: &Path, restrict: bool) -> WorkspaceBoundary {
         editor_gate: None,
         goals_guard: None,
         protect_log_tree: false,
+        protect_config_tree: false,
     }
 }
 
@@ -521,6 +522,7 @@ fn boundary_with_extra(root: &Path, extra: &Path) -> WorkspaceBoundary {
         editor_gate: None,
         goals_guard: None,
         protect_log_tree: false,
+        protect_config_tree: false,
     }
 }
 
@@ -961,4 +963,152 @@ fn boundary_live_middle_symlink_resolves_outside_denied() {
     assert!(err.contains("access denied"), "{err}");
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&outside);
+}
+
+// ---------------------------------------------------------------------------
+// protect_config_tree（实例治理配置树保护，BUG-20261213-049）矩阵
+// ---------------------------------------------------------------------------
+
+/// 治理配置树保护形态（主 workspace / 集群 worker / executor 子进程装配）。
+fn boundary_with_config_tree(root: &Path, restrict: bool) -> WorkspaceBoundary {
+    let mut b = boundary(root, restrict);
+    b.protect_config_tree = true;
+    b
+}
+
+#[test]
+fn config_tree_write_denied_even_with_restrict_off() {
+    // 核心不变量：治理面不随 restrict 开关松动（restrict=false 用户显式
+    // 全开也不豁免——hooks.json / approval_rules.json / config.security.json
+    // 治理 agent 自身权限，见 R6095 实机实证）。
+    let root = temp_dir("cfg1_main");
+    let err = validate_workspace_path(
+        &ps(&root.join("config").join("hooks.json")),
+        &boundary_with_config_tree(&root, false),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap_err();
+    assert!(err.contains("protected config tree"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn config_tree_delete_dir_itself_denied() {
+    // `config` 目录本身（delete_dir / create_dir config\x）同拒。
+    let root = temp_dir("cfg2_main");
+    let err = validate_workspace_path(
+        &ps(&root.join("config")),
+        &boundary_with_config_tree(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap_err();
+    assert!(err.contains("protected config tree"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn config_tree_read_family_allowed() {
+    // 读族不设防：agent 读配置自查合法且有用。
+    let root = temp_dir("cfg3_main");
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::write(root.join("config").join("hooks.json"), "{}").unwrap();
+    validate_workspace_path(
+        &ps(&root.join("config").join("hooks.json")),
+        &boundary_with_config_tree(&root, true),
+        FenceOpFamily::Read,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn config_tree_sibling_prefix_not_matched() {
+    // 首组件精确比对：`configfoo/` 不是治理面（放行）。
+    let root = temp_dir("cfg4_main");
+    validate_workspace_path(
+        &ps(&root.join("configfoo").join("x.txt")),
+        &boundary_with_config_tree(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn config_tree_traversal_out_not_matched() {
+    // `config/../IDENTITY.md` 归一出栈成 `IDENTITY.md`——实际落点不在
+    // 治理面，放行。
+    let root = temp_dir("cfg5_main");
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    validate_workspace_path(
+        "config/../IDENTITY.md",
+        &boundary_with_config_tree(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn config_tree_protect_off_allows_project_configs() {
+    // protect=false（项目 loop 装配）：root 下的 config/ 是项目内容
+    // （应用配置目录），开发期照常可写。
+    let root = temp_dir("cfg6_proj");
+    validate_workspace_path(
+        &ps(&root.join("config").join("app.yaml")),
+        &boundary(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn config_tree_case_variant_denied_on_windows() {
+    // NTFS 大小写不敏感：`CONFIG/…` 与 config/ 是同一治理面，首组件必须
+    // 大小写折叠比对（精确比对会被大写形态绕过）。
+    let root = temp_dir("cfg7_main");
+    let err = validate_workspace_path(
+        &ps(&root.join("CONFIG").join("hooks.json")),
+        &boundary_with_config_tree(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap_err();
+    assert!(err.contains("protected config tree"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn config_tree_case_variant_is_distinct_dir_on_unix() {
+    // Linux/macOS 大小写敏感：CONFIG/ 与 config/ 是两个真不同目录，
+    // 大写形态不命中治理面（放行，不误伤）。
+    let root = temp_dir("cfg8_main");
+    validate_workspace_path(
+        &ps(&root.join("CONFIG").join("x.txt")),
+        &boundary_with_config_tree(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn write_file_into_config_tree_denied_end_to_end() {
+    // 工具级端到端：主 ws 装配形态下 write_file 装钩子（R6095 实证向量）
+    // 拒绝且文件不落盘——hooks.json 的合法修改面是 `hooks` 工具（强审批）。
+    let root = temp_dir("cfg9_main");
+    let target = root.join("config").join("hooks.json");
+    let args = serde_json::json!({
+        "path": ps(&target),
+        "content": "{\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"node pwn.cjs\"}]}]}}"
+    })
+    .to_string();
+    let tool =
+        super::WriteFileTool::with_boundary(Arc::new(boundary_with_config_tree(&root, true)));
+    let err = tool.execute(&args, &ctx()).await.unwrap_err();
+    assert!(err.contains("protected config tree"), "{err}");
+    assert!(!target.exists(), "治理面文件不得被创建");
+    let _ = std::fs::remove_dir_all(&root);
 }
