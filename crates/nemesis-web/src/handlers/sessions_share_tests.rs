@@ -102,6 +102,18 @@ async fn share_create_list_revoke_full_cycle() {
     let ctx = make_ctx(&dir);
     let h = SessionsHandler;
 
+    // BUG-20261214-005：create 有会话存在性闸（sessions.list 同源扫描）——
+    // 先种最小会话（平面位 jsonl 一行，scan id = 文件名 stem）。
+    {
+        let dir_s = dir.path().join("logs").join("session_logs");
+        std::fs::create_dir_all(&dir_s).unwrap();
+        std::fs::write(
+            dir_s.join("agent_main_session_sid1.jsonl"),
+            "{\"role\":\"user\",\"content\":\"seed\",\"timestamp\":\"t\"}\n",
+        )
+        .unwrap();
+    }
+
     // create → token + path。
     let out = h
         .handle_cmd(

@@ -93,6 +93,17 @@ fn save_shares(workspace: &str, shares: &[ShareEntry]) -> Result<(), String> {
 /// 这一层，所有调用方自动覆盖。
 pub fn create_share(workspace: &str, session_id: &str) -> Result<ShareEntry, String> {
     let session_id = nemesis_agent::session::SessionStore::sanitize_session_id(session_id);
+    // BUG-20261214-005：会话存在性校验（sessions.list 同源扫描出此 id 才算
+    // 存在，title 无关）——此前对任意 sid 盲发 token（幽灵条目入册 +
+    // 污染 share_list；对照 revoke 幽灵 token 是诚实报错）。放在复用臂
+    // 之前：jsonl 已删的死条目也不再复用（GET 本就 404）。
+    let key = format!("agent_main_session_{session_id}");
+    let exists = crate::handlers::logs::scan_session_logs(workspace)
+        .iter()
+        .any(|s| s["id"].as_str() == Some(key.as_str()));
+    if !exists {
+        return Err(format!("会话不存在: {session_id}"));
+    }
     let _g = SHARE_LOCK
         .lock()
         .map_err(|_| "分享注册表锁毒化".to_string())?;

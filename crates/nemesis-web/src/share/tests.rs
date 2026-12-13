@@ -30,6 +30,19 @@ fn nanos_sid() -> String {
     )
 }
 
+/// 种一个 sessions.list 可见的最小会话（平面位 chat_log 一行；scan 的
+/// id = 文件名 stem）。BUG-20261214-005 起 create_share 有存在性闸，
+/// 所有 create 臂的 fixture 会话必须先种。
+fn seed_session(ws: &std::path::Path, sid: &str) {
+    let dir = ws.join("logs").join("session_logs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("agent_main_session_{sid}.jsonl")),
+        "{\"role\":\"user\",\"content\":\"seed\",\"timestamp\":\"t\"}\n",
+    )
+    .unwrap();
+}
+
 fn make_state(ws: &str) -> Arc<AppState> {
     Arc::new(AppState {
         cors_manager: None,
@@ -86,6 +99,7 @@ fn make_state(ws: &str) -> Arc<AppState> {
 fn test_create_and_resolve_roundtrip() {
     let _g = crate::test_home::lock_home();
     let ws = temp_workspace();
+    seed_session(ws.path(), "abc123");
     let entry = create_share(ws.path().to_str().unwrap(), "abc123").unwrap();
     assert_eq!(entry.session_id, "abc123");
     assert!(!entry.revoked);
@@ -104,6 +118,7 @@ fn test_wrong_token_share_not_resolvable_nor_revocable() {
     let _g = crate::test_home::lock_home();
     let ws = temp_workspace();
     let p = ws.path().to_str().unwrap();
+    seed_session(ws.path(), "s1");
     let e = create_share(p, "s1").unwrap();
     assert!(
         resolve_share(p, &"0".repeat(32)).is_none(),
@@ -146,6 +161,7 @@ fn test_empty_token_registry_entry_never_grants_anything() {
         "空 token 条目不得被任意 token 撤销"
     );
     // 正常条目行为不变：create 后照常解析、照常撤销。
+    seed_session(ws.path(), "s_ok");
     let e = create_share(p, "s_ok").unwrap();
     let resolved = resolve_share(p, &e.token).unwrap();
     assert_eq!(resolved.session_id, "s_ok");
@@ -158,6 +174,7 @@ fn test_create_is_idempotent_per_session() {
     let _g = crate::test_home::lock_home();
     let ws = temp_workspace();
     let p = ws.path().to_str().unwrap();
+    seed_session(ws.path(), "s1");
     let a = create_share(p, "s1").unwrap();
     let b = create_share(p, "s1").unwrap();
     assert_eq!(a, b, "同会话重复创建应复用现有 token");
@@ -169,6 +186,7 @@ fn test_revoked_share_not_resolvable_and_not_reused() {
     let _g = crate::test_home::lock_home();
     let ws = temp_workspace();
     let p = ws.path().to_str().unwrap();
+    seed_session(ws.path(), "s1");
     let e = create_share(p, "s1").unwrap();
     assert!(revoke_share(p, &e.token).unwrap());
     assert!(resolve_share(p, &e.token).is_none(), "撤销后必须解析不到");
@@ -191,9 +209,11 @@ fn test_create_sanitizes_session_id_no_path_traversal() {
 
     // 显式期望（sanitize 白名单 = [alnum - _]，其余一律 `_`）：
     // `../../evil` = 6 个非白名单字符 + evil → `______evil`。
+    seed_session(ws.path(), "______evil");
     let e = create_share(p, "../../evil").unwrap();
     assert_eq!(e.session_id, "______evil");
     // `a/b/c` → `a_b_c`；同形输入幂等复用同一条记录。
+    seed_session(ws.path(), "a_b_c");
     let a = create_share(p, "a/b/c").unwrap();
     assert_eq!(a.session_id, "a_b_c");
     let b = create_share(p, "a_b_c").unwrap();
@@ -289,8 +309,17 @@ async fn test_http_share_session_deleted_404() {
     let ws = temp_workspace();
     let p = ws.path().to_str().unwrap();
     let state = make_state(p);
+    // BUG-20261214-005 起 create 需会话在场：先种再建，再删 jsonl 模拟
+    // 「分享后会话被删」——GET 走 read_chat_log 空 → 404（语义不变）。
+    seed_session(ws.path(), "ghost");
     let e = create_share(p, "ghost").unwrap();
-    // 无 jsonl → read_chat_log 空 → 404
+    std::fs::remove_file(
+        ws.path()
+            .join("logs")
+            .join("session_logs")
+            .join("agent_main_session_ghost.jsonl"),
+    )
+    .unwrap();
     let (status, body) = call_share(state, &e.token).await.unwrap_err();
     assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
     let msg = body["error"].as_str().unwrap();
@@ -312,6 +341,8 @@ async fn test_http_share_live_view_whitelisted_then_revoke_404() {
         Some("test/testai-1.1"),
     );
 
+    // scan 判据读 ws 参数侧：平面位 jsonl 种到 ws（chat_log 行在单例家，读面照旧）。
+    seed_session(ws.path(), &sid);
     let state = make_state(p);
     let e = create_share(p, &sid).unwrap();
     let body = call_share(state.clone(), &e.token).await.unwrap();
@@ -339,11 +370,15 @@ fn test_concurrent_creates_all_survive() {
     let ws = temp_workspace();
     let p = ws.path().to_str().unwrap();
 
+    let concur_sids: Vec<String> = (0..8).map(|i| format!("{}c{i}", nanos_sid())).collect();
+    for sid in &concur_sids {
+        seed_session(ws.path(), sid);
+    }
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..8)
             .map(|i| {
                 let p = p.to_string();
-                let sid = format!("{}c{i}", nanos_sid());
+                let sid = concur_sids[i].clone();
                 s.spawn(move || create_share(&p, &sid).map(|e| e.token))
             })
             .collect();
@@ -376,6 +411,9 @@ fn test_concurrent_create_and_revoke_no_loss() {
     // 旧快照会抹掉撤销标记。
     let revoke_sids: Vec<String> = (0..2).map(|_| nanos_sid()).collect();
     let create_sids: Vec<String> = (0..2).map(|_| nanos_sid()).collect();
+    for sid in revoke_sids.iter().chain(create_sids.iter()) {
+        seed_session(ws.path(), sid);
+    }
     let revoke_tokens: Vec<String> = revoke_sids
         .iter()
         .map(|sid| create_share(p, sid).unwrap().token)
@@ -452,6 +490,7 @@ fn test_corrupted_registry_load_warns_and_recovers() {
     // 损坏装载：返回空 + loud。
     assert!(super::list_shares(&ws).is_empty());
     // 恢复语义：create/resolve 照常工作（写路径会用新表覆盖盘上残留）。
+    seed_session(dir.path(), "sess_a");
     let entry = super::create_share(&ws, "sess_a").unwrap();
     assert_eq!(
         super::resolve_share(&ws, &entry.token).map(|s| s.session_id),
@@ -467,4 +506,17 @@ fn test_corrupted_registry_load_warns_and_recovers() {
         "警告必须说明按空注册表继续（覆盖风险），实际日志：{log}"
     );
     drop(guard);
+}
+
+/// BUG-20261214-005：create_share 对不存在的会话必须响亮拒绝（此前盲发
+/// token——幽灵条目入册 + 污染 share_list；对照 revoke 幽灵 token 本就
+/// 诚实报错）。已删 jsonl 的死条目不再复用（复用臂在存在性闸之后）。
+#[test]
+fn test_create_share_nonexistent_session_bails() {
+    let _g = crate::test_home::lock_home();
+    let ws = temp_workspace();
+    let p = ws.path().to_str().unwrap();
+    let err = create_share(p, "nope-not-real").expect_err("不存在会话必须 bail");
+    assert!(err.contains("nope-not-real"), "错误须含 sid: {err}");
+    assert!(list_shares(p).is_empty(), "幽灵条目不得入册");
 }
