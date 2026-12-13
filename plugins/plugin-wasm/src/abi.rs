@@ -440,6 +440,10 @@ pub(crate) fn enable_workspace_cache(root: &std::path::Path) -> Result<wasmtime:
     // BUG-20261213-029：用 TOML basic string（JSON 转义子集）替代单引号字面串，防路径含 `'` 时 TOML 解析失败。
     let dir_str = strip_verbatim_prefix(&dir.to_string_lossy()).replace('\\', "/");
     let dir_toml = serde_json::to_string(&dir_str).map_err(|e| e.to_string())?;
+    // BUG-20261213-033：JSON 转义集与 TOML basic string 的唯一分歧 = U+007F（DEL）——
+    // TOML 规范要求转义而 serde_json 原样透出（ESCAPE 表 0x7F 不转义）。输出侧字节级
+    // 替换：TOML 结构字符全 ASCII，裸 0x7F 只可能出现在字符串字面值内部。
+    let dir_toml = dir_toml.replace('\u{7f}', "\\u007F");
     let body = format!("[cache]\ndirectory = {dir_toml}\n");
     std::fs::write(&cfg_path, body).map_err(|e| e.to_string())?;
     wasmtime::Cache::from_file(Some(&cfg_path)).map_err(|e| format!("load cache config: {e}"))

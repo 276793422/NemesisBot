@@ -333,6 +333,25 @@ fn enable_workspace_cache_handles_apostrophe_in_path() {
     );
 }
 
+#[test]
+fn enable_workspace_cache_handles_del_char_in_path() {
+    // BUG-20261213-033 回归锁：U+007F（DEL）在 TOML basic string 中必须转义，
+    // serde_json 不转义它（JSON 与 TOML 转义集唯一分歧）。NTFS/ext4 均允许
+    // 0x7F 出现在目录名——未转义时 wasmtime 的 TOML 解析必败退回无缓存。
+    let root = std::env::temp_dir().join(format!(
+        "plugin_wasm_del\u{7f}char_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let res = crate::abi::enable_workspace_cache(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        res.is_ok(),
+        "path containing U+007F must load cache cleanly: {:?}",
+        res.err()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // BUG-20261211-005：错误槽/字符串归还两导出补屏障后的契约不变
 // ---------------------------------------------------------------------------
