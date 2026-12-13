@@ -1957,6 +1957,7 @@ pub(super) fn read_spill_retention(config_path: &std::path::Path) -> Option<u64>
 /// (one home per process).
 pub(super) fn spawn_daily_spill_cleanup(
     spill_root: std::path::PathBuf,
+    workspace: std::path::PathBuf,
     config_path: std::path::PathBuf,
 ) {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1990,9 +1991,11 @@ pub(super) fn spawn_daily_spill_cleanup(
             // BUG-20261207-001：清扫段 spawn_blocking offload——
             // cleanup_expired 内含韧性删除 thread::sleep 退避，tokio::spawn
             // 任务直跑会阻塞 worker。
-            let spill_root = spill_root.clone();
+            // BUG-20261213-041：cleanup_expired_all——清扫面跟写入位
+            // （会话 home 树 `home/spill/` 同扫，写入侧 2026-12-01 批次 2）。
+            let (spill_root, workspace) = (spill_root.clone(), workspace.clone());
             let deleted = match tokio::task::spawn_blocking(move || {
-                nemesis_agent::spill::cleanup_expired(&spill_root, retention)
+                nemesis_agent::spill::cleanup_expired_all(&workspace, &spill_root, retention)
             })
             .await
             {

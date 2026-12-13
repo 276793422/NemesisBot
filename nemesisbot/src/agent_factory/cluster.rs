@@ -365,7 +365,12 @@ pub fn build_cluster_agent_loop(
     agent_loop.set_spill_root(spill_root.clone());
     let spill_retention = cfg.agents.defaults.spill_retention_days.max(0) as u64;
     if spill_retention > 0 {
-        let deleted = nemesis_agent::spill::cleanup_expired(&spill_root, spill_retention);
+        // BUG-20261213-041：同主 agent——清扫面跟写入位（会话 home 树同扫）。
+        let deleted = nemesis_agent::spill::cleanup_expired_all(
+            &nemesis_path::workspace_dir(&shared.home),
+            &spill_root,
+            spill_retention,
+        );
         if deleted > 0 {
             info!(
                 deleted,

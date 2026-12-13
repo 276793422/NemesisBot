@@ -333,24 +333,51 @@ fn extract_between<'a>(s: &'a str, start: &str, end: &str) -> &'a str {
     }
 }
 
-/// 枚举 `<home>/workspace/logs/spill/<session>/` 下的 spill 文件。
-/// 2026-08-31 spill 迁回 workspace（U4 设计位，`resolve_spill_dir_in_workspace`）
-/// ——定位器必须落 workspace 内 agent 的 file 工具才读得到全文。
+/// 枚举 spill 文件（两个写入位全收，BUG-20261213-041）：
+/// - `<home>/workspace/logs/spill/<session>/`（loop 级平面位——2026-08-31
+///   U4 设计位，`resolve_spill_dir_in_workspace`，定位器落 workspace 内
+///   agent 的 file 工具才读得到全文）；
+/// - `<home>/workspace/agents/<…>/home/spill/<session>/`（会话 home 位——
+///   2026-12-01 批次 2 起写入侧归属解析优先 `home/spill/`，V1 实录落点）。
 fn collect_spill_files(home: &Path) -> Vec<PathBuf> {
     let mut out = vec![];
-    let Ok(sessions) = std::fs::read_dir(home.join("workspace").join("logs").join("spill")) else {
-        return out;
+    let mut scan_dir = |dir: &Path| {
+        let Ok(sessions) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for sess in sessions.flatten() {
+            if let Ok(files) = std::fs::read_dir(sess.path()) {
+                for f in files.flatten() {
+                    if f.path().extension().and_then(|e| e.to_str()) == Some("txt") {
+                        out.push(f.path());
+                    }
+                }
+            }
+        }
     };
-    for sess in sessions.flatten() {
-        if let Ok(files) = std::fs::read_dir(sess.path()) {
-            for f in files.flatten() {
-                if f.path().extension().and_then(|e| e.to_str()) == Some("txt") {
-                    out.push(f.path());
+    scan_dir(&home.join("workspace").join("logs").join("spill"));
+    // 会话 home 树（固定两层：agents/<kind>/<id>/home/spill 与扁平
+    // agents/<id>/home/spill——与 spill::session_home_spill_dirs 同形态）。
+    let agents = home.join("workspace").join("agents");
+    if let Ok(top) = std::fs::read_dir(&agents) {
+        for a in top.flatten() {
+            let a_path = a.path();
+            if !a_path.is_dir() {
+                continue;
+            }
+            scan_dir(&a_path.join("home").join("spill"));
+            if let Ok(kids) = std::fs::read_dir(&a_path) {
+                for k in kids.flatten() {
+                    let k_path = k.path();
+                    if k_path.is_dir() {
+                        scan_dir(&k_path.join("home").join("spill"));
+                    }
                 }
             }
         }
     }
     out.sort();
+    out.dedup();
     out
 }
 

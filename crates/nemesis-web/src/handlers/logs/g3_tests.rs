@@ -30,7 +30,7 @@ fn spill_status_reports_tree_and_defaults() {
     make_spill_file(&root, "s1", "newer.txt", 24 * 3600, "0123456789"); // 10 B
     make_spill_file(&root, "s2", "older.txt", 24 * 3600, "ab"); // 2 B
 
-    let out = LogsHandler.spill_status(&root).unwrap().unwrap();
+    let out = LogsHandler.spill_status(&root, &[]).unwrap().unwrap();
     assert_eq!(out["files"], 2, "out = {}", out);
     assert_eq!(out["bytes"], 12);
     assert!(out["oldest"].is_string());
@@ -47,7 +47,7 @@ fn spill_cleanup_deletes_expired_and_returns_fresh_status() {
     make_spill_file(&root, "s1", "old.txt", 10 * 24 * 3600, "old!"); // 4 B, 过期
     make_spill_file(&root, "s1", "fresh.txt", 24 * 3600, "ok"); // 2 B, 保留
 
-    let out = LogsHandler.spill_cleanup(&root).unwrap().unwrap();
+    let out = LogsHandler.spill_cleanup(&root, &[]).unwrap().unwrap();
     assert_eq!(out["deleted"], 1, "out = {}", out);
     assert_eq!(out["retention_days"], 7);
     assert_eq!(out["files"], 1, "fresh file remains");
@@ -61,8 +61,35 @@ fn spill_status_missing_tree_reports_zero() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("workspace").join("logs").join("spill");
 
-    let out = LogsHandler.spill_status(&root).unwrap().unwrap();
+    let out = LogsHandler.spill_status(&root, &[]).unwrap().unwrap();
     assert_eq!(out["files"], 0);
     assert_eq!(out["bytes"], 0);
     assert!(out["oldest"].is_null());
+}
+
+/// BUG-20261213-041 语义钉：spill_status 跨根聚合——会话 home 树
+/// `home/spill`（写入位 2026-12-01 批次 2 起）与 loop 平面位合并计数，
+/// oldest 取全局最早；单根视野（旧形态）在写入位迁移后恒空卡。
+#[test]
+fn spill_status_aggregates_session_home_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("workspace").join("logs").join("spill");
+    make_spill_file(&root, "s1", "loop.txt", 48 * 3600, "loopdata"); // 8 B
+    // 会话 home 树（typed 形态）：agents/chat/<32hex>/home/spill/<s>/
+    let home_spill = dir
+        .path()
+        .join("workspace")
+        .join("agents")
+        .join("chat")
+        .join("0123456789abcdef0123456789abcdef")
+        .join("home")
+        .join("spill");
+    make_spill_file(&home_spill, "s2", "home.txt", 24 * 3600, "homedata"); // 8 B
+
+    let homes = vec![home_spill];
+    let out = LogsHandler.spill_status(&root, &homes).unwrap().unwrap();
+    assert_eq!(out["files"], 2, "两根合并计数: {}", out);
+    assert_eq!(out["bytes"], 16);
+    assert_eq!(out["home_roots"], 1);
+    assert!(out["oldest"].is_string(), "48h 前的 loop.txt 为全局最早");
 }

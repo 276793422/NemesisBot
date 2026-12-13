@@ -227,16 +227,16 @@ impl ModuleHandler for LogsHandler {
             // 字节/最老 mtime + 保留天数配置）；`spill_cleanup` 按配置保留
             // 期立即清理一次并返回删除数。依赖仅 nemesis-agent（非可选）。
             "spill_status" => {
-                let root = Self::spill_root_for(ctx)
+                let (root, homes) = Self::spill_roots_for(ctx)
                     .ok_or_else(|| "cannot resolve spill root (no home)".to_string())?;
-                tokio::task::spawn_blocking(move || LogsHandler.spill_status(&root))
+                tokio::task::spawn_blocking(move || LogsHandler.spill_status(&root, &homes))
                     .await
                     .map_err(|e| format!("logs.spill_status task join failed: {e}"))?
             }
             "spill_cleanup" => {
-                let root = Self::spill_root_for(ctx)
+                let (root, homes) = Self::spill_roots_for(ctx)
                     .ok_or_else(|| "cannot resolve spill root (no home)".to_string())?;
-                tokio::task::spawn_blocking(move || LogsHandler.spill_cleanup(&root))
+                tokio::task::spawn_blocking(move || LogsHandler.spill_cleanup(&root, &homes))
                     .await
                     .map_err(|e| format!("logs.spill_cleanup task join failed: {e}"))?
             }
@@ -2506,15 +2506,41 @@ impl LogsHandler {
         ))
     }
 
+    /// 全部 spill 根（BUG-20261213-041）：写入位 2026-12-01 批次 2 起优先
+    /// 会话 home（`agents/<…>/home/spill/<session>/`），本解析在 loop 根之外
+    /// 枚举会话 home 树全部 `home/spill`——状态卡/清理面跟写入位同视野。
+    fn spill_roots_for(ctx: &RequestContext) -> Option<(PathBuf, Vec<PathBuf>)> {
+        let root = Self::spill_root_for(ctx)?;
+        let home = crate::handlers::require_home(ctx).ok()?;
+        let workspace = nemesis_path::workspace_dir(Path::new(home));
+        let homes = nemesis_agent::spill::session_home_spill_dirs(&workspace);
+        Some((root, homes))
+    }
+
     /// (spill 状态卡): read-only spill-tree aggregate + the retention
     /// config so the card can explain what cleanup WOULD do. root 由调用方
     /// 先经 [`Self::spill_root_for`] 解析（BUG-20261106-024：树 walk 移
     /// 阻塞线程）。
-    fn spill_status(&self, root: &Path) -> Result<Option<serde_json::Value>, String> {
-        let st = nemesis_agent::spill::status(root);
+    fn spill_status(
+        &self,
+        root: &Path,
+        home_roots: &[PathBuf],
+    ) -> Result<Option<serde_json::Value>, String> {
+        // BUG-20261213-041：跨根聚合（loop 平面位 + 会话 home 树全部
+        // `home/spill`）——写入位优先会话 home 后单根视野恒空卡。
+        let mut st = nemesis_agent::spill::status(root);
+        for r in home_roots {
+            let s = nemesis_agent::spill::status(r);
+            st.files += s.files;
+            st.bytes += s.bytes;
+            if st.oldest.is_none() {
+                st.oldest = s.oldest;
+            }
+        }
         let retention_days = spill_retention_days();
         Ok(Some(serde_json::json!({
             "root": root.display().to_string(),
+            "home_roots": home_roots.len(),
             "files": st.files,
             "bytes": st.bytes,
             "oldest": st.oldest,
@@ -2525,18 +2551,33 @@ impl LogsHandler {
 
     /// (spill 状态卡): run one retention sweep NOW (config retention; 0 =
     /// disabled → no-op) and return the deleted count plus the fresh status.
-    fn spill_cleanup(&self, root: &Path) -> Result<Option<serde_json::Value>, String> {
+    fn spill_cleanup(
+        &self,
+        root: &Path,
+        home_roots: &[PathBuf],
+    ) -> Result<Option<serde_json::Value>, String> {
         let retention_days = spill_retention_days();
-        let deleted = if retention_days == 0 {
-            0
-        } else {
-            nemesis_agent::spill::cleanup_expired(root, retention_days)
-        };
-        let st = nemesis_agent::spill::status(root);
+        let mut deleted = 0usize;
+        if retention_days > 0 {
+            deleted += nemesis_agent::spill::cleanup_expired(root, retention_days);
+            for r in home_roots {
+                deleted += nemesis_agent::spill::cleanup_expired(r, retention_days);
+            }
+        }
+        let mut st = nemesis_agent::spill::status(root);
+        for r in home_roots {
+            let s = nemesis_agent::spill::status(r);
+            st.files += s.files;
+            st.bytes += s.bytes;
+            if st.oldest.is_none() {
+                st.oldest = s.oldest;
+            }
+        }
         Ok(Some(serde_json::json!({
             "deleted": deleted,
             "retention_days": retention_days,
             "root": root.display().to_string(),
+            "home_roots": home_roots.len(),
             "files": st.files,
             "bytes": st.bytes,
             "oldest": st.oldest,

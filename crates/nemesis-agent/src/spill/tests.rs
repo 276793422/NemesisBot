@@ -680,3 +680,54 @@ fn cleanup_expired_skips_link_entries() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&outside);
 }
+
+/// BUG-20261213-041 回归锁：全面清扫必须覆盖会话 home 树（typed
+/// `agents/chat/<id>/home/spill` + 存量扁平 `agents/<id>/home/spill`）——
+/// 写入位 2026-12-01 批次 2 迁会话 home 后，旧 `cleanup_expired` 只扫
+/// loop 级平面位 `logs/spill`，会话 home spill 零清理路径（无界增长家族
+/// 154/005/001 同族新位点）。V1 e2e 实录：spill 落 `agents/chat/<hash>/
+/// home/spill/`，retention/daily/Dashboard 三消费面全盲。
+#[test]
+fn test_cleanup_expired_all_covers_session_home_spills() {
+    let ws = temp_root("homes_ws");
+    // typed 形态：agents/chat/<32hex>/home/spill/<session>/
+    let typed_id = "0123456789abcdef0123456789abcdef";
+    let typed_spill = ws
+        .join("agents")
+        .join("chat")
+        .join(typed_id)
+        .join("home")
+        .join("spill");
+    make_spill_file(&typed_spill, "s1", "old_typed.txt", 10 * 24 * 3600, "old");
+    make_spill_file(&typed_spill, "s1", "fresh_typed.txt", 24 * 3600, "fresh");
+    // 存量扁平形态：agents/<id>/home/spill/<session>/
+    let flat_home_spill = ws
+        .join("agents")
+        .join("legacy-agent-1")
+        .join("home")
+        .join("spill");
+    make_spill_file(
+        &flat_home_spill,
+        "s2",
+        "old_flat.txt",
+        30 * 24 * 3600,
+        "old",
+    );
+    // loop 级平面位：logs/spill/<session>/
+    let flat_root = ws.join("logs").join("spill");
+    make_spill_file(&flat_root, "s3", "old_loop.txt", 10 * 24 * 3600, "old");
+
+    let deleted = cleanup_expired_all(&ws, &flat_root, 7);
+    assert_eq!(deleted, 3, "三个根各删一枚过期文件");
+    assert!(!typed_spill.join("s1").join("old_typed.txt").exists());
+    assert!(
+        typed_spill.join("s1").join("fresh_typed.txt").exists(),
+        "新鲜文件保留"
+    );
+    assert!(!flat_home_spill.join("s2").exists(), "空目录收走");
+    assert!(!flat_root.join("s3").join("old_loop.txt").exists());
+    // 枚举面：两形态 home spill 目录都被发现（logs/spill 不在其中）
+    let dirs = session_home_spill_dirs(&ws);
+    assert_eq!(dirs.len(), 2, "typed + 扁平两处 home/spill");
+    let _ = std::fs::remove_dir_all(&ws);
+}

@@ -208,9 +208,16 @@ pub fn cleanup_expired(spill_root: &Path, retention_days: u64) -> usize {
     )) else {
         return 0;
     };
+    cleanup_expired_at(spill_root, cutoff)
+}
+
+/// 单根清扫（cutoff 已换算）：`<root>/<session>/*.txt` 一层会话目录 +
+/// 游散文件，链接 fail-closed（035），韧性删除（128）。[`cleanup_expired`]
+/// 与会话 home 清扫共用内核。
+fn cleanup_expired_at(spill_dir: &Path, cutoff: std::time::SystemTime) -> usize {
     let mut deleted = 0usize;
 
-    let sessions = match std::fs::read_dir(spill_root) {
+    let sessions = match std::fs::read_dir(spill_dir) {
         Ok(rd) => rd,
         Err(_) => return 0, // no root / unreadable — nothing to clean
     };
@@ -280,6 +287,78 @@ pub fn cleanup_expired(spill_root: &Path, retention_days: u64) -> usize {
                 deleted += 1;
             }
         }
+    }
+    deleted
+}
+
+/// 会话 home 树下的全部 `home/spill` 目录（BUG-20261213-041 清理面单点）。
+/// 树形态（session_home v3 类型感知）：`agents/<kind>/<id>/home/spill` +
+/// 存量绑定扁平 `agents/<id>/home/spill` 两种——固定两层游走，链接
+/// fail-closed（035 同款：条目读不到类型按链接跳过）。写入侧解析单点 =
+/// `session_home::resolve_session_home(...).join("spill")`（tool_batch）；
+/// 本函数是**聚合侧**（清扫/状态卡跨会话枚举），不逐键解析、按形态
+/// 直扫——两形态枚举与 resolve 的类型感知输出一致（chat/heartbeat 等
+/// typed 目录 + 扁平存量）。
+pub fn session_home_spill_dirs(workspace: &Path) -> Vec<PathBuf> {
+    let agents = workspace.join("agents");
+    let mut out = Vec::new();
+    let Ok(top) = std::fs::read_dir(&agents) else {
+        return out;
+    };
+    for a in top.flatten() {
+        // 链接 fail-closed：不穿越（035 同款）
+        if a.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+            continue;
+        }
+        let a_path = a.path();
+        if !a_path.is_dir() {
+            continue;
+        }
+        // 扁平存量形态：agents/<id>/home/spill
+        let flat = a_path.join("home").join("spill");
+        if flat.is_dir() {
+            out.push(flat);
+        }
+        // typed 形态：agents/<kind>/<id>/home/spill（再降一层）
+        let Ok(kids) = std::fs::read_dir(&a_path) else {
+            continue;
+        };
+        for k in kids.flatten() {
+            if k.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
+            let k_path = k.path();
+            if !k_path.is_dir() {
+                continue;
+            }
+            let typed = k_path.join("home").join("spill");
+            if typed.is_dir() {
+                out.push(typed);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 全面清扫（BUG-20261213-041）：loop 级平面位 `logs/spill` + 会话 home
+/// 树下全部 `home/spill`。spill 写入位 2026-12-01 批次 2 迁会话 home
+/// （tool_batch 归属解析优先 `home/spill/`），清理面（retention 启动清扫
+/// /每夜清扫/Dashboard spill_cleanup）此前仍只扫平面位——会话 home spill
+/// 零清理路径 = 无界增长家族新位点（154/005/001 同族）。
+pub fn cleanup_expired_all(workspace: &Path, spill_root: &Path, retention_days: u64) -> usize {
+    if retention_days == 0 {
+        return 0;
+    }
+    let Some(cutoff) = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(
+        retention_days.saturating_mul(24 * 3600),
+    )) else {
+        return 0;
+    };
+    let mut deleted = cleanup_expired_at(spill_root, cutoff);
+    for dir in session_home_spill_dirs(workspace) {
+        deleted += cleanup_expired_at(&dir, cutoff);
     }
     deleted
 }

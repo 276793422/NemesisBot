@@ -277,9 +277,15 @@ pub fn build_agent_loop(
     let spill_root = nemesis_path::resolve_spill_dir_in_workspace(&shared.workspace_dir());
     agent_loop.set_spill_root(spill_root.clone());
     // retention: startup sweep + daily midnight task. retention=0 disables.
+    // BUG-20261213-041：清扫面跟写入位——spill 落点 2026-12-01 起优先会话
+    // home（tool_batch 归属解析），startup/nightly 必须同扫会话 home 树。
     let spill_retention = cfg.agents.defaults.spill_retention_days.max(0) as u64;
     if spill_retention > 0 {
-        let deleted = nemesis_agent::spill::cleanup_expired(&spill_root, spill_retention);
+        let deleted = nemesis_agent::spill::cleanup_expired_all(
+            &shared.workspace_dir(),
+            &spill_root,
+            spill_retention,
+        );
         if deleted > 0 {
             info!(
                 deleted,
@@ -289,7 +295,11 @@ pub fn build_agent_loop(
             );
         }
     }
-    spawn_daily_spill_cleanup(spill_root, shared.home.join("config.json"));
+    spawn_daily_spill_cleanup(
+        spill_root,
+        shared.workspace_dir(),
+        shared.home.join("config.json"),
+    );
     // (.2): skills-catalog digest injection — same loader the
     // skills_list tools use, so the advertised catalog matches reality.
     if let Some(ref loader) = shared.skills_loader {
