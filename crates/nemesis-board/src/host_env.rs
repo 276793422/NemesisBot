@@ -471,6 +471,15 @@ fn extract_paths_with_ext(line_lower: &str, exts: &[&str]) -> Vec<String> {
         let mut start = 0;
         while start + ext_chars.len() <= chars.len() {
             if chars[start..start + ext_chars.len()] == ext_chars[..] {
+                // BUG-20261213-044：扩展名后随 ASCII 字母 = 是更长扩展名的
+                // 内部前缀（`.htm` ⊂ `.html`）——短扩展名臂跳过，交由长
+                // 扩展名臂提取真 token；否则幽灵 `.htm` token 把已声明的
+                // `.html` 产物误报成未声明越界。
+                let after = start + ext_chars.len();
+                if after < chars.len() && chars[after].is_ascii_alphanumeric() {
+                    start += 1;
+                    continue;
+                }
                 // 左侧吞路径字符。
                 let mut lo = start;
                 while lo > 0

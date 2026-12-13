@@ -298,3 +298,27 @@ fn directory_declaration_covers_child_paths() {
     let hits = detect_undeclared_output_paths("生成 docs/other/leak.md。", &touch);
     assert_eq!(hits, vec!["docs/other/leak.md".to_string()]);
 }
+
+#[test]
+fn htm_ext_does_not_match_inside_html_path() {
+    // BUG-20261213-044：`.htm` 扩展名不得命中 `.html` 路径的内部前缀——
+    // 短扩展名在长扩展名路径上提取幽灵 token（`X.htm`），对已声明的
+    // `.html` 产物同时误报一条未声明的 `.htm`。边界规则与 contains_word
+    // 的 ASCII 词边界同教义：扩展名后随字母 = 是更长扩展名的一部分。
+    let touch = ["web/report.html"];
+    let hits = detect_undeclared_output_paths("输出 web/report.html 验收页面。", &touch);
+    assert!(
+        hits.is_empty(),
+        "已声明的 .html 不得被幽灵 .htm token 误报：hits={hits:?}"
+    );
+
+    // 真 .htm 文件照常覆盖（边界规则不吞合法短扩展名）。
+    let touch = ["web/report.htm"];
+    let hits = detect_undeclared_output_paths("输出 web/report.htm 验收页面。", &touch);
+    assert!(hits.is_empty(), "合法 .htm 照常覆盖：hits={hits:?}");
+
+    // 边界规则不吞真实越界检测：未声明的 .htm 照报。
+    let touch = ["web/report.html"];
+    let hits = detect_undeclared_output_paths("输出 web/leak.htm 越界文件。", &touch);
+    assert_eq!(hits, vec!["web/leak.htm".to_string()]);
+}
