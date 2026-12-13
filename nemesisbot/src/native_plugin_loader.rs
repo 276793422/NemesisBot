@@ -8,7 +8,7 @@
 //! 前缀参数拼装，契约与装载器不硬编码任何具体插件名）。装载纪律与 bespoke
 //! 臂同源，policy 与 mechanics 分层：
 //!
-//! - **policy（闸）归 [`crate::native_plugins`] 统一闸**：名册开关
+//! - **policy（闸）归 [`crate::plugins::native_plugins`] 统一闸**：名册开关
 //!   （`config.plugin.native.json`）+ 三态签名矩阵——本装载器不重建开关
 //!   与签名裁决，消费 [`gate_load`]（生产臂形态）/[`gate_load_path`]
 //!   （自带查找规则的装载点/测试夹具形态——enforce 验的就是给定文件）。
@@ -68,7 +68,7 @@ use nemesis_plugin::{
     validate_bare_name, validate_ui_resource_name,
 };
 
-use crate::native_plugins::{GateOutcome, GateSignature, gate_load_path};
+use crate::plugins::native_plugins::{GateOutcome, GateSignature, gate_load_path};
 
 /// 装载结果（roaming 同款四态 + 纯轨缺省态）。`Loaded`/`Rejected` 携带
 /// 注册名/拒因供调用方留痕与测试断言（测试态 + 纯轨循环消费）。
@@ -567,7 +567,7 @@ pub fn gated_load_at_path(
 // ---------------------------------------------------------------------------
 
 /// 纯轨装载循环：扫描 exe 旁 `plugins/` 的 `plugin_<name>` 候选（非混合
-/// 名册库文件，[`crate::native_plugins::scan_pure_candidates`]——文件名按
+/// 名册库文件，[`crate::plugins::native_plugins::scan_pure_candidates`]——文件名按
 /// 平台归一，Windows `plugin_<name>.dll` / Unix `libplugin_<name>.so`），
 /// 逐个过纯轨闸（三态开关 + 签名锚定缺省）装载。注册名 = 开关键 = 文件
 /// 身份词干 `plugin_<name>`；工具前缀 = 插件自报 `np_plugin_name`
@@ -581,7 +581,7 @@ pub fn load_pure_track(
     exe_dir: &Path,
 ) -> Vec<(String, NativeLoadOutcome)> {
     let mut results = Vec::new();
-    for (path, bare) in crate::native_plugins::scan_pure_candidates(exe_dir) {
+    for (path, bare) in crate::plugins::native_plugins::scan_pure_candidates(exe_dir) {
         let name = format!("plugin_{bare}");
         if loaded(&name).is_some() {
             results.push((name.clone(), NativeLoadOutcome::Loaded(name)));
@@ -589,7 +589,7 @@ pub fn load_pure_track(
         }
         let outcome = load_with_gate(
             &name,
-            crate::native_plugins::gate_load_pure(config_dir, &name, Some(&path)),
+            crate::plugins::native_plugins::gate_load_pure(config_dir, &name, Some(&path)),
             workspace,
             config_json,
             None,

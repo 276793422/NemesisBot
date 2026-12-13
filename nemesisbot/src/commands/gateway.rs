@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 // （devtool-upgrade）：apply_security_layer_switches /
 // load_security_rules / load_scanner_full_config 与 Step 9b 装配块整体迁往
-// `crate::security_setup`（统一定义，headless `run` 共用）。
+// `crate::security::security_setup`（统一定义，headless `run` 共用）。
 
 // ---------------------------------------------------------------------------
 // Phase A 顶层装配件拆解（gateway god-object 计划）：按职责迁入
@@ -44,7 +44,6 @@ use std::sync::Arc;
 
 mod agent_build;
 mod autopilot;
-mod board_dispatch;
 mod bridges;
 mod cluster_init;
 mod cluster_support;
@@ -62,13 +61,7 @@ mod services;
 // 终态令牌/等待点 helper 被五常驻循环（logs_sweeper / session_group_
 // sweeper / notify / board_bus / profile_service）跨模块消费——pub(crate)。
 pub(crate) mod shutdown;
-#[cfg(feature = "workflow")]
-mod workflow_secure_executor;
-// workflow 安全执行通道 gateway 实现回归锁（A 批；identity→RequestContext
-// e2e / 失败映射 / upgrade 停机窗口诚实报错）。
 mod web_init;
-#[cfg(all(test, feature = "workflow"))]
-mod workflow_secure_executor_tests;
 // 终态令牌等待点 helper 回归锁（BUG-20261115-023）。
 #[cfg(test)]
 mod shutdown_tests;
@@ -396,7 +389,7 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
         // 本点早于 logger 初始化（tracing 事件会蒸发）——与上方陈旧锁
         // WARN 同款 eprintln 形态；ctx:488 的「Provider config validated」
         // 是装配面吃到的下游旁证。
-        match crate::webchat_gateway::arm(&crate::common::resolve_home(local)) {
+        match crate::webchat::gateway::arm(&crate::common::resolve_home(local)) {
             Ok(()) => eprintln!("[gateway] webchat lane armed (pre-assembly)"),
             Err(e) => eprintln!("[gateway] WARN: webchat lane 未装配: {e}"),
         }
@@ -415,9 +408,9 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     // （用户意志，纯在线）；在场拒载/ABI 不匹配 = 装载器内部已留痕
     // （WARN/ERROR），消费方按缺席诚实降级。幂等；此处晚于 logger 初始化
     // （装载留痕可见）。结果四变体均为可继续态，不 goto fail。
-    crate::resources_plugin_loader::load_resources_plugin(&nemesis_path::workspace_config_dir(
-        &crate::common::workspace_path(&ctx.home),
-    ));
+    crate::plugins::resources_plugin_loader::load_resources_plugin(
+        &nemesis_path::workspace_config_dir(&crate::common::workspace_path(&ctx.home)),
+    );
     // ctx 影子说明：– 各相位 fn 均自行从 ctx 克隆/借取所需字段（建
     // ctx 时的 16 无门影子已随相位迁移逐 PR 删除，收尾后根部不再持有
     // 任何 ctx 影子）；root 仅保留 wiring 产物局部名供下游调用传参。
@@ -502,7 +495,7 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     // run_runtime 审批块 bind。
     #[cfg(feature = "security")]
     let skills_install_gate = if ctx.cfg.skills.as_ref().is_none_or(|s| s.install_approval) {
-        let gate = std::sync::Arc::new(crate::web_approval::LateWebSkillsGate::new(300));
+        let gate = std::sync::Arc::new(crate::approval::web_approval::LateWebSkillsGate::new(300));
         web_server.set_skills_install_gate(gate.clone());
         // 同一门填进 SharedResources 共享槽——agent 的
         // `install_skill` 工具经此走审批（旧形态工具面绕过全漏斗，

@@ -1433,6 +1433,20 @@ impl ModuleHandler for BoardHandler {
                         "项目验收标准含 [CHECK] re: 锚点：项目层没有交付文本可核验（项目收口时该锚点必然失败）——请把锚点要求写到具体任务单的验收标准里，而不是项目上。"
                     );
                 }
+                // 编排框架批1（2026-12-11）①：项目创建编排挂点——必须在
+                // auto_start 之前（流程先把项目置入自己的初始环节，自动开工
+                // 发起的拆解链才会在流程闸看到正确的环节态）。槽空 = no-op
+                //（项目创建不能依赖 bot 装配）；装配态失败不吞（响应体
+                // flow_note 注记，项目照常建成）。
+                if let Err(e) = effect_seams::project_created(effect_seams::ProjectCreatedRequest {
+                    project_id: project.id,
+                }) {
+                    tracing::warn!(
+                        "[Board] project.create 编排挂点失败 project={}: {e}",
+                        project.id
+                    );
+                    out["flow_note"] = serde_json::json!({ "hook": "on_created", "error": e });
+                }
                 if auto_start {
                     // F-：自动开工链终点是拆解发车（plan 链波），
                     // 急停中拒绝整段。项目照建已是事实——响应体照常返回，

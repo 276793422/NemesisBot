@@ -25,6 +25,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
+// 消费方对称门控（裁剪验证补）：消费点全在 cluster 门内（漫游终态令牌
+// 注入 / 各装配停机等待循环）——cluster-off 裁剪态此导入失活告警。
+#[cfg(feature = "cluster")]
 use super::shutdown::{terminal_cancel_token, terminal_loop_tick};
 #[cfg(feature = "cluster")]
 use tracing::{error, info, warn};
@@ -84,19 +87,19 @@ pub(crate) struct ClusterWiring {
     /// ——worker 收唤醒、coordinator 同样可被 wake.post 点名参与；board
     /// feature 裁剪下恒 None——adapter 不接讨论通道）。
     #[cfg(feature = "cluster")]
-    pub board_worker_inbox: Option<std::sync::Arc<crate::cluster_agent::DiscussionInbox>>,
+    pub board_worker_inbox: Option<std::sync::Arc<crate::cluster::cluster_agent::DiscussionInbox>>,
     /// 停车场 estop 挂起队列（PB-5 评审依赖集消费）。
     #[cfg(all(feature = "board", feature = "cluster"))]
     pub board_estop_parked:
-        std::sync::Arc<std::sync::Mutex<Vec<(crate::board_review::ParkedKind, i64)>>>,
+        std::sync::Arc<std::sync::Mutex<Vec<(crate::board::review::ParkedKind, i64)>>>,
     /// 自检取证路由表（selfcheck 派发不写 issue_dispatch，callback
     /// 凭本表识别取证任务并路由到二段验收；评审任务与回调闭包共享）。
     #[cfg(all(feature = "board", feature = "cluster"))]
-    pub board_selfcheck_registry: crate::board_review::SelfcheckRegistry,
+    pub board_selfcheck_registry: crate::board::review::SelfcheckRegistry,
     /// 试玩取证路由表（原型机器行为闸，触点体系 P3b；与 selfcheck
     /// 同源同形态：内存表 + playtest_pending 持久兜底，回调/sweep 共享）。
     #[cfg(all(feature = "board", feature = "cluster"))]
-    pub board_playtest_registry: crate::board_review::PlaytestRegistry,
+    pub board_playtest_registry: crate::board::review::PlaytestRegistry,
     /// 发件箱（BUG-20261114-019）：terminal 停机链经它收口推送循环——
     /// push loop 的 JoinHandle 在 spawn 点丢弃，此前全进程无终止通路。
     /// ClusterServiceAdapter 持同份 Arc；runtime.rs 终相块消费。
@@ -138,8 +141,9 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
     // 消费在 PB-5；board feature 裁剪下恒 None——adapter 不接讨论通道。）
     #[cfg(feature = "cluster")]
     #[allow(unused_mut, unused_assignments)]
-    let mut board_worker_inbox: Option<std::sync::Arc<crate::cluster_agent::DiscussionInbox>> =
-        None;
+    let mut board_worker_inbox: Option<
+        std::sync::Arc<crate::cluster::cluster_agent::DiscussionInbox>,
+    > = None;
 
     // Step 9a: Set up cluster.
     // Mirrors Go's bot_service.go initComponents → startCluster.
@@ -196,11 +200,11 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
     // （estop 句柄创建已上移到 cron 装配前——F-：cron 闭包与评审依赖集
     // / SharedResources 共享同一 Arc。）
     // `#[cfg]` 整段摘除（非 cfg_attr+dead_code）：类型位引用
-    // `crate::board_review::`，feature 关闭时必须整体出编译（
+    // `crate::board::review::`，feature 关闭时必须整体出编译（
     // CI feature-matrix 根修；消费点均挂同闸）。
     #[cfg(all(feature = "board", feature = "cluster"))]
     let board_estop_parked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
-        crate::board_review::ParkedKind,
+        crate::board::review::ParkedKind,
         i64,
     )>::new()));
     // / 自检取证路由表：selfcheck 派发不写 issue_dispatch，callback
@@ -210,12 +214,12 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
     // sweep 恢复臂/轮询臂收口（此前证据被静默销毁、单据永久卡 in_review）。
     #[cfg(all(feature = "board", feature = "cluster"))]
     let board_selfcheck_registry =
-        crate::board_review::SelfcheckRegistry::with_store(board_store.clone());
+        crate::board::review::SelfcheckRegistry::with_store(board_store.clone());
     // /：试玩取证路由表（原型机器行为闸，触点体系 P3b）——内存表
     // + board store playtest_pending 持久兜底，与 selfcheck 同形态。
     #[cfg(all(feature = "board", feature = "cluster"))]
     let board_playtest_registry =
-        crate::board_review::PlaytestRegistry::with_store(board_store.clone());
+        crate::board::review::PlaytestRegistry::with_store(board_store.clone());
     // BUG-20261114-019：发件箱 Arc 越块导出槽。transfer_outbox 绑定活在下方
     // #[cfg(feature = "cluster")] 裸块内（块在函数尾前收口），而 ClusterWiring
     // 字面量在块外——Rust 块作用域无导出，经此外层槽把 Arc 带到返回点。
@@ -298,7 +302,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                         let mut last = sweep_last
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        crate::board_review::park_sweep_gate(
+                        crate::board::review::park_sweep_gate(
                             estop_for_sweep.is_engaged(),
                             &mut last,
                             std::time::Instant::now(),
@@ -592,7 +596,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     "[Gateway] Self-hosted relay not enabled (config.quic.json relay.enabled is not true)"
                 );
             } else {
-                match crate::roaming_plugin_loader::roaming_start().await {
+                match crate::plugins::roaming_plugin_loader::roaming_start().await {
                     Ok(status) => info!(
                         "[Gateway] Self-hosted relay server active (plugin_roaming): http={:?} quic={:?}",
                         status.get("http_addr"),
@@ -832,11 +836,11 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                 if let Some(store) = board_store.clone() {
                     let store_landed = store.clone();
                     sink.set_on_landed(std::sync::Arc::new(move |task_id, dir| {
-                        crate::board_archive_ingest::ingest_landed(&store_landed, task_id, dir);
+                        crate::board::archive_ingest::ingest_landed(&store_landed, task_id, dir);
                     }));
                     let store_ol = store;
                     sink.set_on_overlimit(std::sync::Arc::new(move |req| {
-                        crate::board_archive_ingest::note_overlimit(&store_ol, req);
+                        crate::board::archive_ingest::note_overlimit(&store_ol, req);
                     }));
                 }
                 let transport = std::sync::Arc::new(
@@ -1080,7 +1084,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                         if !terminal_loop_tick(terminal_cancel_token(), ticker.tick()).await {
                             break;
                         }
-                        crate::board_archive_ingest::sweep_missing_archives(
+                        crate::board::archive_ingest::sweep_missing_archives(
                             &store,
                             &ws_dir,
                             transport.as_ref(),
@@ -1128,14 +1132,14 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                 cluster.role().as_str(),
                 "coordinator" | "master" | "manager"
             );
-            let inbox = Arc::new(crate::cluster_agent::DiscussionInbox::new());
-            let worker_deps = crate::board_bus::WorkerBusDeps {
+            let inbox = Arc::new(crate::cluster::cluster_agent::DiscussionInbox::new());
+            let worker_deps = crate::board::bus::WorkerBusDeps {
                 self_node_id: cluster.node_id().to_string(),
                 node_name: cluster.node_name(),
                 node_role: cluster.role(),
                 node_category: cluster.category(),
                 inbox: inbox.clone(),
-                wake_state: Arc::new(crate::board_bus::WorkerWakeState::load_or_create(
+                wake_state: Arc::new(crate::board::bus::WorkerWakeState::load_or_create(
                     nemesis_path::board_wake_state_path(&home),
                 )),
             };
@@ -1151,8 +1155,8 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     } else {
                         Arc::new(parking_lot::RwLock::new(None))
                     };
-                    let deps = crate::board_bus::UnifiedBusDeps {
-                        master: crate::board_bus::MasterBusDeps {
+                    let deps = crate::board::bus::UnifiedBusDeps {
+                        master: crate::board::bus::MasterBusDeps {
                             store: store.clone(),
                             quota: board_quota.clone(),
                             cluster: cluster.clone(),
@@ -1164,7 +1168,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     };
                     match cluster.register_rpc_handler(
                         nemesis_cluster::envelope::NB_BUS_ACTION,
-                        crate::board_bus::build_nb_bus_handler(deps),
+                        crate::board::bus::build_nb_bus_handler(deps),
                     ) {
                         Ok(()) => {
                             info!(
@@ -1176,7 +1180,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     // 周期 board.sync 补拉全员装配：worker 补离线错过的讨论；
                     // coordinator 上无其他 coordinator 时单拍诚实跳过
                     // （worker_sync_once 防御性排除自己），无害。
-                    crate::board_bus::spawn_worker_sync_loop(worker_deps, cluster.clone());
+                    crate::board::bus::spawn_worker_sync_loop(worker_deps, cluster.clone());
                 }
                 None => {
                     // board 库缺席：worker 能力兜底（唤醒通道仍可用），
@@ -1186,7 +1190,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     );
                     match cluster.register_rpc_handler(
                         nemesis_cluster::envelope::NB_BUS_ACTION,
-                        crate::board_bus::build_worker_nb_bus_handler(worker_deps.clone()),
+                        crate::board::bus::build_worker_nb_bus_handler(worker_deps.clone()),
                     ) {
                         Ok(()) => {
                             info!("[Gateway] Registered worker nb_bus handler (board wake channel)")
@@ -1195,7 +1199,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                             warn!("[Gateway] worker nb_bus registration skipped: {}", e)
                         }
                     }
-                    crate::board_bus::spawn_worker_sync_loop(worker_deps, cluster.clone());
+                    crate::board::bus::spawn_worker_sync_loop(worker_deps, cluster.clone());
                 }
             }
             board_worker_inbox = Some(inbox);
@@ -1214,9 +1218,9 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                         if !terminal_loop_tick(terminal_cancel_token(), ticker.tick()).await {
                             break;
                         }
-                        super::board_dispatch::sweep_archive_stalls(
+                        crate::board::dispatch::sweep_archive_stalls(
                             &stall_store,
-                            super::board_dispatch::ARCHIVE_STALL_WARN_SECS,
+                            crate::board::dispatch::ARCHIVE_STALL_WARN_SECS,
                             chrono::Utc::now().timestamp(),
                         );
                     }
@@ -1233,20 +1237,20 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
         // 是 HTTP 下载的兜底，缺它只降级不致残）。
         #[cfg(all(feature = "board", feature = "cluster"))]
         {
-            let deps = crate::board_asset_rpc::AssetRpcDeps {
+            let deps = crate::board::asset_rpc::AssetRpcDeps {
                 workspace: home.join("workspace"),
                 board_store: board_store.clone(),
             };
             match cluster.register_rpc_handler(
-                crate::board_asset_rpc::ACTION_ASSET_META,
-                crate::board_asset_rpc::build_meta_handler(deps.clone()),
+                crate::board::asset_rpc::ACTION_ASSET_META,
+                crate::board::asset_rpc::build_meta_handler(deps.clone()),
             ) {
                 Ok(()) => info!("[Gateway] Registered asset.meta handler (RPC asset fallback)"),
                 Err(e) => warn!("[Gateway] asset.meta handler registration skipped: {}", e),
             }
             match cluster.register_rpc_handler(
-                crate::board_asset_rpc::ACTION_ASSET_CHUNK,
-                crate::board_asset_rpc::build_chunk_handler(deps),
+                crate::board::asset_rpc::ACTION_ASSET_CHUNK,
+                crate::board::asset_rpc::build_chunk_handler(deps),
             ) {
                 Ok(()) => info!("[Gateway] Registered asset.chunk handler (RPC asset fallback)"),
                 Err(e) => warn!("[Gateway] asset.chunk handler registration skipped: {}", e),
@@ -1312,13 +1316,14 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
         // 由本文件装配上下文继承，此处补 security × compliance。
         #[cfg(all(feature = "security", feature = "compliance"))]
         {
-            let pause_handler = crate::security_response::build_pause_handler(
+            let pause_handler = crate::security::security_response::build_pause_handler(
                 cluster.clone(),
                 #[cfg(feature = "board")]
                 board_store.clone(),
                 common::config_path(&home),
             );
-            let resume_handler = crate::security_response::build_resume_handler(cluster.clone());
+            let resume_handler =
+                crate::security::security_response::build_resume_handler(cluster.clone());
             match cluster.register_rpc_handler(
                 nemesis_cluster::cluster::ACTION_SECURITY_WORKER_PAUSE,
                 pause_handler,
@@ -1467,8 +1472,8 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
             // 派发面，不新建通道）。推送是增值通知：bus 无订阅者 /
             // publish 失败自带日志，不炸停车收口。
             let bus_for_notify = bus.clone();
-            crate::board_review::set_park_notify_hook(Some(std::sync::Arc::new(
-                move |notice: &crate::board_review::ParkNotice, channel: &str, chat_id: &str| {
+            crate::board::review::set_park_notify_hook(Some(std::sync::Arc::new(
+                move |notice: &crate::board::review::ParkNotice, channel: &str, chat_id: &str| {
                     let text = format!(
                         "🅿️ 看板任务 {} 已停车转人工（{}，建议：{}）\n原因：{}\n恢复：{}\n\n详情：Dashboard 看板该单评论与停车档案（board/handoffs/{}.json）",
                         notice.issue_number,
@@ -1600,13 +1605,13 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     // 二段残留重放 + 臂 B 恢复轮询/超龄收口）——**在
                     // 超时闸之前**：恢复是正确性机制，不随 dispatch
                     // timeout=0（用户关超时 sweep）一起短路。
-                    let sweep_deps = crate::board_review::BoardReviewDeps {
+                    let sweep_deps = crate::board::review::BoardReviewDeps {
                         store: store.clone(),
                         workspace: sweep_workspace.clone(),
                         home: home_for_sweep.clone(),
                         moderator_loop: sweep_moderator.clone(),
                         cluster: cluster_for_sweep.clone(),
-                        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(
+                        identity: std::sync::Arc::new(crate::board::review::ClusterNodeIdentity(
                             cluster_for_sweep.clone(),
                         )),
                         estop: sweep_estop.clone(),
@@ -1618,10 +1623,10 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     };
                     // 自检取证路由持久层兜底（臂 A
                     // 二段残留重放 + 臂 B 恢复轮询/超龄收口）。
-                    crate::board_review::sweep_selfcheck_pending(&sweep_deps).await;
+                    crate::board::review::sweep_selfcheck_pending(&sweep_deps).await;
                     // /：试玩取证路由兜底（臂 A 定案残留重放 + 臂 B
                     // 恢复轮询/超龄收口；estop 冻结在函数内自闸）。
-                    crate::board_review::sweep_playtest_pending(&sweep_deps).await;
+                    crate::board::review::sweep_playtest_pending(&sweep_deps).await;
                     // 派发超时 sweep：0=用户显式关（selfcheck 兜底臂
                     // 不受此闸——见上注）。
                     if timeout_secs == 0 {
@@ -1636,9 +1641,9 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                         // 恢复统一入口（批 3）：回落评审链经单一守卫链
                         // （estop 停车/状态让位在入口收敛，漏斗内守卫保留
                         // 作纵深防御）。
-                        crate::board_review::request_resume(
+                        crate::board::review::request_resume(
                             &sweep_deps,
-                            crate::board_review::ResumeRequest::Issue {
+                            crate::board::review::ResumeRequest::Issue {
                                 issue_id: review_issue_id,
                             },
                         );
@@ -1647,11 +1652,11 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     // 裁决 unknown 阻塞超时 → 起草重规划建议（周期体检
                     // 兜底——终态后无事件可挂；0=关）。
                     if replan_enabled && replan_unknown_timeout > 0 {
-                        for replan_issue_id in crate::board_replan::sweep_unknown_block_candidates(
+                        for replan_issue_id in crate::board::replan::sweep_unknown_block_candidates(
                             &sweep_deps,
                             replan_unknown_timeout,
                         ) {
-                            crate::board_replan::spawn_replan_draft(
+                            crate::board::replan::spawn_replan_draft(
                                 sweep_deps.clone(),
                                 replan_issue_id,
                                 "unknown_block_timeout",
@@ -1973,8 +1978,8 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     {
                         warn!("[Gateway] selfcheck 路由落地失败（task {task_id}）：{e}");
                     }
-                    crate::board_review::spawn_selfcheck_second_stage(
-                        crate::board_review::BoardReviewDeps {
+                    crate::board::review::spawn_selfcheck_second_stage(
+                        crate::board::review::BoardReviewDeps {
                             store: board_store_for_cb.clone().expect(
                                 "selfcheck armed implies store present",
                             ),
@@ -1983,7 +1988,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                             moderator_loop: moderator_loop_for_cb.clone(),
                             cluster: cluster_for_cb.clone(),
                             identity: std::sync::Arc::new(
-                                crate::board_review::ClusterNodeIdentity(cluster_for_cb.clone()),
+                                crate::board::review::ClusterNodeIdentity(cluster_for_cb.clone()),
                             ),
                             estop: estop_for_cb.clone(),
                             estop_parked: estop_parked_for_cb.clone(),
@@ -2038,8 +2043,8 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     {
                         warn!("[Gateway] 试玩路由落地失败（task {task_id}）：{e}");
                     }
-                    crate::board_review::spawn_prototype_verdict(
-                        crate::board_review::BoardReviewDeps {
+                    crate::board::review::spawn_prototype_verdict(
+                        crate::board::review::BoardReviewDeps {
                             store: board_store_for_cb.clone().expect(
                                 "playtest armed implies store present",
                             ),
@@ -2048,7 +2053,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                             moderator_loop: moderator_loop_for_cb.clone(),
                             cluster: cluster_for_cb.clone(),
                             identity: std::sync::Arc::new(
-                                crate::board_review::ClusterNodeIdentity(cluster_for_cb.clone()),
+                                crate::board::review::ClusterNodeIdentity(cluster_for_cb.clone()),
                             ),
                             estop: estop_for_cb.clone(),
                             estop_parked: estop_parked_for_cb.clone(),
@@ -2106,8 +2111,8 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                 // cluster 均为 Arc，评审任务运行时再解引用。
                 #[cfg(all(feature = "board", feature = "cluster"))]
                 if let Some(review_issue_id) = board_writeback.issue_for_review {
-                    crate::board_review::spawn_board_review(
-                        crate::board_review::BoardReviewDeps {
+                    crate::board::review::spawn_board_review(
+                        crate::board::review::BoardReviewDeps {
                             store: board_store_for_cb.clone().expect(
                                 "board writeback armed implies store present",
                             ),
@@ -2116,7 +2121,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                             moderator_loop: moderator_loop_for_cb.clone(),
                             cluster: cluster_for_cb.clone(),
                             identity: std::sync::Arc::new(
-                                crate::board_review::ClusterNodeIdentity(cluster_for_cb.clone()),
+                                crate::board::review::ClusterNodeIdentity(cluster_for_cb.clone()),
                             ),
                             estop: estop_for_cb.clone(),
                             estop_parked: estop_parked_for_cb.clone(),
@@ -2283,8 +2288,8 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                         // agent（spawn_board_review 自带 tokio::spawn；恢复
                         // 腿运行在 tokio 上下文——恢复循环 spawn，可直接调）。
                         if let Some(review_issue_id) = outcome.issue_for_review {
-                            crate::board_review::spawn_board_review(
-                                crate::board_review::BoardReviewDeps {
+                            crate::board::review::spawn_board_review(
+                                crate::board::review::BoardReviewDeps {
                                     store: delivery_store
                                         .clone()
                                         .expect("board writeback armed implies store present"),
@@ -2293,7 +2298,7 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                                     moderator_loop: delivery_moderator.clone(),
                                     cluster: delivery_cluster.clone(),
                                     identity: std::sync::Arc::new(
-                                        crate::board_review::ClusterNodeIdentity(
+                                        crate::board::review::ClusterNodeIdentity(
                                             delivery_cluster.clone(),
                                         ),
                                     ),

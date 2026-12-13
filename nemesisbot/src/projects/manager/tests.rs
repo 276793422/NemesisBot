@@ -1481,7 +1481,7 @@ mod vm_conflict {
     use super::super::{
         ConflictChoice, classify_conflict_answer, conflict_options, conflict_question_text,
     };
-    use crate::vm_sync::ConflictFile;
+    use crate::vm::vm_sync::ConflictFile;
 
     fn cf(rel: &str) -> ConflictFile {
         ConflictFile {

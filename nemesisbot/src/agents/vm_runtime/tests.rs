@@ -303,10 +303,14 @@ fn gc_decision_table() {
 /// 路径可能持有 [`IMAGE_SWAP_GATE`] 的测试用模块级锁串行：sweep_disk_garbage
 /// 对该闸是 `try_lock` 撞闸即跳过（闸忙返回 0），cargo 并行调度下持闸测试与
 /// 验「闸空闲」测试同跑会互踩假红（同 background_registry TEST_LOCK 先例，
-/// 全量）。在册五则：决策表 + bug196 两臂 + bug2997 + start_gate_blocks_
+/// 全量）。在册：决策表 + bug196 两臂 + bug2997 + start_gate_blocks_
 /// same_agent_only（agent-2 臂走完整启动路径）+ unavailable_vm_does_not_
 /// fallback_to_host（call_guest→ensure_running）——BUG-20261210-005：后两
 /// 者此前漏列，亚毫秒持闸窗与验「闸空闲」sweep 相撞 = bug2997 假红。
+/// 同根第二漏网者 evict_two_phase_state_machine_without_slot：abort 后
+/// ensure_running 走完整启动路径拿 spawn 闸、持到镜像/环境诚实报错才释放，
+/// 全量跑 IO 饱和把持闸窗拉长后连 bug196 也假红（探针实证 agent-a 持闸）。
+/// 新增任何经 ensure_running/start_or_wake 的测试必须先入此名册。
 static GC_GATE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// sweep_disk_garbage 决策表：引用三族（run 目录名 / 记录 sanitize id /
@@ -670,6 +674,7 @@ async fn wake_err_string(sup: &VmSupervisor, id: &str) -> String {
 /// 幂等不得复活身份。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn evict_two_phase_state_machine_without_slot() {
+    let _serial = GC_GATE_TEST_LOCK.lock().await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let cfg = tmp.path().join("config.json");
     write_config(&cfg, &full_vm_json(true));

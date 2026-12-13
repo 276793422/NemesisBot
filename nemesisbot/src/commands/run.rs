@@ -306,7 +306,7 @@ pub async fn run(
     );
     // vault：`vault:<alias>` 解析器同点注入。
     #[cfg(feature = "security")]
-    crate::vault_runtime::install(home);
+    crate::security::vault_runtime::install(home);
 
     // D-3（复核）：会话日志平化迁移（SAN-01）——headless 入口
     // 与 gateway 同源执行。写 session_logs 的路径不止 gateway（loop 持久化/
@@ -335,7 +335,7 @@ pub async fn run(
 
     // 3. SecurityPlugin——与 gateway 完全同一构造（提取的统一定义）。
     // 主闸裁决已内聚（off 档批）：内部读 raw config.json。
-    let security_plugin = crate::security_setup::build_security_plugin(home).await;
+    let security_plugin = crate::security::security_setup::build_security_plugin(home).await;
 
     // 3.5 事件通道（broadcast——Some 时工厂给 AgentLoop 装 ToolEventHook）：
     //     json 模式消费 tool_start/tool_end 实时流；`--thinking` 消费
@@ -379,7 +379,7 @@ pub async fn run(
         // 不是专家旁路（批次④闭环测试补齐）。workspace/experts/ 目录即
         // 注册表，目录缺席 = 空名册常态。
         experts: Some(Arc::new(
-            crate::experts_store::ExpertsStore::new(&workspace_dir)
+            crate::board::experts_store::ExpertsStore::new(&workspace_dir)
                 // 专家模式策略现读源（agents.experts fresh-read）。
                 .with_config_path(crate::common::config_path(home)),
         )),
@@ -574,7 +574,7 @@ async fn run_detached_streaming(
     // 排干执行完成前已入缓冲的残余事件（send 先于任务完成，必已入缓冲）。
     // drain_residual 穿透 Lagged：环形缓冲被覆盖时游标已推进到最旧
     // 存活事件，尾部（配对的 tool_end 等）仍可读，不得提前终止。
-    for ev in crate::event_drain::drain_residual(&mut rx) {
+    for ev in crate::session::event_drain::drain_residual(&mut rx) {
         emit(&ev);
     }
     Ok(events)

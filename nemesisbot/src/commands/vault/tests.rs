@@ -518,7 +518,7 @@ mod run_arms {
         store.save().unwrap();
         // 用户把空口令写进 env 也无用：运行时把空值视作未设置 → 永远报锁定。
         unsafe { std::env::set_var("NEMESISBOT_VAULT_PASSPHRASE", "") };
-        let err = crate::vault_runtime::open_unlocked_at(&vp).unwrap_err();
+        let err = crate::security::vault_runtime::open_unlocked_at(&vp).unwrap_err();
         assert!(err.contains("已锁定"), "空口令 vault 运行时永久锁死：{err}");
     }
 

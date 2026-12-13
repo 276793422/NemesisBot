@@ -22,6 +22,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use tracing::{info, warn};
 
+// 消费方对称门控（裁剪验证补）：三消费点分别在 workflow（工作流扫描
+// 循环）/ board（看板备份扫描循环）/ ziwei（紫微循环）三门内——三门全
+// 关的裁剪态此导入失活告警。
+#[cfg(any(feature = "workflow", feature = "board", feature = "ziwei"))]
 use crate::commands::gateway::shutdown::{terminal_cancel_token, terminal_loop_tick};
 use crate::common;
 
@@ -126,7 +130,7 @@ pub(crate) struct GatewayCtx {
     pub terminal_cancel_override: Option<tokio_util::sync::CancellationToken>,
     // QUIC 中继（quic-relay）自 QUIC 插件化起无 ctx 字段：
     // 运行面在 plugin_roaming C-ABI 插件，句柄住 loader 静态槽
-    //（[`crate::roaming_plugin_loader::plugin_handle`]，进程级单例）——
+    //（[`crate::plugins::roaming_plugin_loader::plugin_handle`]，进程级单例）——
     // init_cluster 闸拉起、post_agent 注入 web 面、runtime teardown 停机。
     pub data_store: Option<Arc<nemesis_data::DataStore>>,
     /// Step 8 出站桥的 agent 端 mpsc 发送半（PB-4 装入 SharedResources）。
@@ -1512,22 +1516,24 @@ impl GatewayCtx {
             // MemoryManager::detect_plugin_path 与闸共用 find_plugin_library
             // 单一查找，闸验对象与装载对象恒同文件（native_plugins 模块
             // 文档两档契约的第二档）。
-            let onnx_gate = crate::native_plugins::gate_load(
+            let onnx_gate = crate::plugins::native_plugins::gate_load(
                 &nemesis_path::workspace_config_dir(&common::workspace_path(&home)),
                 nemesis_config::plugins_native::NativePluginId::PluginOnnx,
             );
-            let onnx_allowed =
-                matches!(onnx_gate, crate::native_plugins::GateOutcome::Allow { .. });
+            let onnx_allowed = matches!(
+                onnx_gate,
+                crate::plugins::native_plugins::GateOutcome::Allow { .. }
+            );
             match onnx_gate {
-                crate::native_plugins::GateOutcome::Allow { .. } => {}
-                crate::native_plugins::GateOutcome::DisabledBySwitch => info!(
+                crate::plugins::native_plugins::GateOutcome::Allow { .. } => {}
+                crate::plugins::native_plugins::GateOutcome::DisabledBySwitch => info!(
                     "[Gateway] plugin_onnx 已停用（本地插件库开关）——强化记忆不装配（重启后生效）"
                 ),
-                crate::native_plugins::GateOutcome::BlockedBySignature(d) => {
+                crate::plugins::native_plugins::GateOutcome::BlockedBySignature(d) => {
                     warn!("[Gateway] plugin_onnx 未通过签名策略（{d}）——强化记忆不装配")
                 }
                 // 纯轨缺省态——混合轨闸结构性不产出；穷尽性守卫臂。
-                crate::native_plugins::GateOutcome::DefaultOff => {}
+                crate::plugins::native_plugins::GateOutcome::DefaultOff => {}
             }
             let memory_enabled = cfg.memory.as_ref().map(|m| m.enabled).unwrap_or(false);
             if onnx_allowed && memory_enabled {
@@ -1556,7 +1562,7 @@ impl GatewayCtx {
                 // #47 记忆投毒隔离：写入前双信号扫描（注入检测 + eval 规则），
                 // 可疑记忆入库隔离留取证（W2 批三）。
                 #[cfg(all(feature = "memory", feature = "security"))]
-                crate::memory_content_gate::install_content_gate(
+                crate::memory::memory_content_gate::install_content_gate(
                     &mgr,
                     &common::workspace_path(&home),
                 );
@@ -1643,24 +1649,24 @@ impl GatewayCtx {
         // （config.plugin.native.json，与 vm/onnx/ui 同款义务）。
         {
             let quic_path = common::quic_config_path(&home);
-            let init_json = crate::roaming_plugin_loader::relay_init_json(&quic_path);
+            let init_json = crate::plugins::roaming_plugin_loader::relay_init_json(&quic_path);
             let native_config_dir =
                 nemesis_path::workspace_config_dir(&common::workspace_path(&home));
-            match crate::roaming_plugin_loader::load_roaming_plugin(
+            match crate::plugins::roaming_plugin_loader::load_roaming_plugin(
                 &home.join("workspace"),
                 &init_json,
                 &native_config_dir,
             ) {
-                crate::roaming_plugin_loader::RoamingLoadOutcome::Absent => {}
-                crate::roaming_plugin_loader::RoamingLoadOutcome::Loaded => {
+                crate::plugins::roaming_plugin_loader::RoamingLoadOutcome::Absent => {}
+                crate::plugins::roaming_plugin_loader::RoamingLoadOutcome::Loaded => {
                     info!("[Gateway] plugin_roaming loaded（中继/名册运行面走插件）");
                 }
-                crate::roaming_plugin_loader::RoamingLoadOutcome::DisabledBySwitch => {
+                crate::plugins::roaming_plugin_loader::RoamingLoadOutcome::DisabledBySwitch => {
                     info!(
                         "[Gateway] plugin_roaming 已停用（本地插件库开关）——中继/名册不装配（重启后生效）"
                     );
                 }
-                crate::roaming_plugin_loader::RoamingLoadOutcome::Rejected(reason) => {
+                crate::plugins::roaming_plugin_loader::RoamingLoadOutcome::Rejected(reason) => {
                     warn!("[Gateway] plugin_roaming 拒载（服务端面诚实降级）: {reason}");
                 }
             }
@@ -1672,25 +1678,25 @@ impl GatewayCtx {
         // 静默）。总闸开 → 名册开关闸（loader 内）→ 签名 → init（password_ref
         // 宿主解析注入）→ server_start（按 smtp/pop3 各自 enabled 起面）。
         // 缺席/拒载 = 服务端面诚实降级（warn 留痕，不炸装配）。
-        if crate::mail_plugin_loader::mail_enabled(&home) {
+        if crate::plugins::mail_plugin_loader::mail_enabled(&home) {
             let native_config_dir =
                 nemesis_path::workspace_config_dir(&common::workspace_path(&home));
-            match crate::mail_plugin_loader::load_mail_plugin(&home, &native_config_dir) {
-                crate::mail_plugin_loader::MailLoadOutcome::Absent => {
+            match crate::plugins::mail_plugin_loader::load_mail_plugin(&home, &native_config_dir) {
+                crate::plugins::mail_plugin_loader::MailLoadOutcome::Absent => {
                     warn!("[Gateway] mail 总闸开启但 plugin_mail 缺席（服务端面诚实降级）");
                 }
-                crate::mail_plugin_loader::MailLoadOutcome::Loaded => {
-                    match crate::mail_plugin_loader::mail_server_start().await {
+                crate::plugins::mail_plugin_loader::MailLoadOutcome::Loaded => {
+                    match crate::plugins::mail_plugin_loader::mail_server_start().await {
                         Ok(v) => info!("[Gateway] plugin_mail server_start: {v}"),
                         Err(e) => warn!("[Gateway] plugin_mail server_start 失败（诚实降级）: {e}"),
                     }
                 }
-                crate::mail_plugin_loader::MailLoadOutcome::DisabledBySwitch => {
+                crate::plugins::mail_plugin_loader::MailLoadOutcome::DisabledBySwitch => {
                     info!(
                         "[Gateway] plugin_mail 已停用（本地插件库开关）——邮件面不装配（重启后生效）"
                     );
                 }
-                crate::mail_plugin_loader::MailLoadOutcome::Rejected(reason) => {
+                crate::plugins::mail_plugin_loader::MailLoadOutcome::Rejected(reason) => {
                     warn!("[Gateway] plugin_mail 拒载（服务端面诚实降级）: {reason}");
                 }
             }

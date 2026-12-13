@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】事件（events）域检出为游离域：events_tool/event_drain 现住主模块
+//! nemesisbot/src，无归属 crate。未来要修复、独立、继续整合。
+//!
 //! 事件驱动唤醒——`events` 单工具四 action：`add` / `delete` / `list` /
 //! `history`（2026-12-09 会话自管工具族批 B，与 loops/goal 同族）。
 //!

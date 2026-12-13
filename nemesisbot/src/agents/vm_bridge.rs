@@ -379,7 +379,7 @@ pub(crate) fn classify_image_route(
 }
 
 // VM 资源查找链（三拍：**没有资源目录**——镜像构建脚本与
-// guest 全部内嵌在 plugin_vm.dll，用时经 `crate::vm_resources` 释放到
+// guest 全部内嵌在 plugin_vm.dll，用时经 `crate::vm::vm_resources` 释放到
 // `<workspace>/tools/vm/released/`）。候选链：① **释放态** = released
 // 根（构建面先 `vm_resources::ensure_released` 触发释放；状态面只
 // exists 探测、不触发写盘）；② 开发形态 = 仓库 plugins/plugin-vm/
@@ -405,7 +405,7 @@ pub(crate) fn vm_image_script_path_with(released: Option<&Path>, dev: &Path) -> 
 /// [`image_build_inputs`]）。
 fn vm_image_script_path(workspace: &Path) -> Option<PathBuf> {
     vm_image_script_path_with(
-        Some(crate::vm_resources::released_root(workspace).as_path()),
+        Some(crate::vm::vm_resources::released_root(workspace).as_path()),
         &PathBuf::from("plugins")
             .join("plugin-vm")
             .join("build-vm-image.sh"),
@@ -450,7 +450,7 @@ pub(crate) fn guest_bin_candidates_with(
 /// （released 根 exists 探测；构建面的释放触发在 [`image_build_inputs`]）。
 fn guest_bin_path(workspace: &Path, arch: &str) -> Result<PathBuf, String> {
     let candidates = guest_bin_candidates_with(
-        Some(crate::vm_resources::released_root(workspace).as_path()),
+        Some(crate::vm::vm_resources::released_root(workspace).as_path()),
         arch,
     )?;
     if let Some(p) = candidates.iter().find(|p| p.exists()) {
@@ -503,7 +503,7 @@ pub(crate) fn image_build_inputs(
     // ---- 资源释放触发（三拍：内嵌资源用时释放——**只有
     // 这里**写盘；状态面全是 exists 探测）。插件缺席/不可用 = 记下现场，
     // 回落开发链；开发链也缺席时把释放现场一并报出（不许静默吞）。----
-    let released = crate::vm_resources::ensure_released(workspace);
+    let released = crate::vm::vm_resources::ensure_released(workspace);
     let released_root = released.as_ref().ok().and_then(|o| o.as_deref());
     let released_err = match &released {
         Err(e) => Some(e.as_str()),
@@ -1386,13 +1386,14 @@ impl VmBridge for VmSupervisor {
     async fn sync_status(&self, project: &str) -> Result<serde_json::Value, String> {
         let entry = resolve_project_entry(self.workspace(), project)?;
         let report =
-            crate::vm_sync::sync_status_report(self.workspace(), &entry.id, &entry.path).await?;
+            crate::vm::vm_sync::sync_status_report(self.workspace(), &entry.id, &entry.path)
+                .await?;
         serde_json::to_value(report).map_err(|e| format!("状态序列化失败: {e}"))
     }
 
     async fn sync_commit(&self, project: &str) -> Result<serde_json::Value, String> {
         let (entry, agent_id) = resolve_sync_target(self.workspace(), project)?;
-        match crate::vm_sync::commit_project(
+        match crate::vm::vm_sync::commit_project(
             self.workspace(),
             &entry.id,
             &entry.path,
@@ -1416,7 +1417,7 @@ impl VmBridge for VmSupervisor {
         // force_full=true：跳过基线对账直接全量重建（VM 工作副本清空后
         // 以宿主当前内容整体覆盖——调用方须已向用户披露丢失语义）。
         // 正常路径恒 Fresh；其余臂是防御性穷举（内部锁串行下不会出现）。
-        match crate::vm_sync::open_work_gate(
+        match crate::vm::vm_sync::open_work_gate(
             self.workspace(),
             &entry.id,
             &entry.path,
@@ -1426,18 +1427,18 @@ impl VmBridge for VmSupervisor {
         )
         .await?
         {
-            crate::vm_sync::GateSync::Fresh(report) => {
+            crate::vm::vm_sync::GateSync::Fresh(report) => {
                 serde_json::to_value(report).map_err(|e| format!("报告序列化失败: {e}"))
             }
-            crate::vm_sync::GateSync::Ready { synced_at_ms } => Ok(serde_json::json!({
+            crate::vm::vm_sync::GateSync::Ready { synced_at_ms } => Ok(serde_json::json!({
                 "kind": "ready",
                 "synced_at_ms": synced_at_ms,
                 "note": "内部形态（重同步请求落了增量就绪臂）",
             })),
-            crate::vm_sync::GateSync::Aligned { pushed, deleted } => {
+            crate::vm::vm_sync::GateSync::Aligned { pushed, deleted } => {
                 Ok(serde_json::json!({ "kind": "aligned", "pushed": pushed, "deleted": deleted }))
             }
-            crate::vm_sync::GateSync::Conflicts(files) => Ok(serde_json::json!({
+            crate::vm::vm_sync::GateSync::Conflicts(files) => Ok(serde_json::json!({
                 "kind": "conflicts",
                 "files": files,
             })),

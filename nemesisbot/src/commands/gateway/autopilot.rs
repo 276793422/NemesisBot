@@ -91,12 +91,12 @@ pub(crate) fn fire_board_autopilot(
 /// 返回值 = 需 spawn 评审的 issue_id 列表（assisted 路径 + 自治回落路径）。
 #[cfg(all(feature = "board", feature = "cluster"))]
 pub(crate) fn sweep_dispatch_timeouts(
-    deps: &crate::board_review::BoardReviewDeps,
+    deps: &crate::board::review::BoardReviewDeps,
     timeout_secs: u64,
     autonomous: bool,
     max_redispatch: u32,
 ) -> Vec<i64> {
-    use crate::board_review::{
+    use crate::board::review::{
         FailClassPolicy, pick_sweep_switch_target, redispatch_policy, resolve_latest_fail_class,
     };
 
@@ -108,7 +108,7 @@ pub(crate) fn sweep_dispatch_timeouts(
     /// in_review 冻结（**不回流评审链**——autonomous 前置 unlimited=true，
     /// 评审重派环会绕过监察环硬防线）+ record_auto_decide 审计漏斗留痕。
     fn sweep_freeze_park(
-        deps: &crate::board_review::BoardReviewDeps,
+        deps: &crate::board::review::BoardReviewDeps,
         rec: &nemesis_board::models::DispatchRecord,
         reason: &str,
         note: &str,
@@ -137,7 +137,7 @@ pub(crate) fn sweep_dispatch_timeouts(
             warn!("[Board][Sweep] notify freeze (task {}): {e}", rec.task_id);
         }
         let _ = nemesis_web::handlers::board::reflow_to_review(store, rec.issue_id);
-        crate::board_review::record_auto_decide(
+        crate::board::review::record_auto_decide(
             deps,
             rec.issue_id,
             "escalate_human",
@@ -156,7 +156,7 @@ pub(crate) fn sweep_dispatch_timeouts(
         // 触发点③：自治冻结停车 → 重规划起草（建议≠授权；
         // 本函数是同步 fn，spawn_replan_draft 内部有 runtime 在场闸——
         // 无 runtime 的直调方诚实跳过）。
-        crate::board_replan::spawn_replan_draft(deps.clone(), rec.issue_id, "sweep_freeze");
+        crate::board::replan::spawn_replan_draft(deps.clone(), rec.issue_id, "sweep_freeze");
     }
 
     const OFFLINE_GRACE_SECS: u64 = 600;
@@ -453,7 +453,7 @@ pub(crate) fn sweep_dispatch_timeouts(
                         rec.issue_id
                     );
                 }
-                crate::board_review::record_auto_decide(
+                crate::board::review::record_auto_decide(
                     deps,
                     rec.issue_id,
                     "redispatch",
@@ -473,15 +473,15 @@ pub(crate) fn sweep_dispatch_timeouts(
                 // （评审链自会按 estop 停车、并发触发源数秒内自己发车——
                 // 对瞬时态写「回落评审链」评论是撒谎）；真失败诚实留痕 +
                 // 回落评审链。
-                match crate::board_review::triage_dispatch_err(
+                match crate::board::review::triage_dispatch_err(
                     deps,
                     rec.issue_id,
                     "sweep 自治重派",
                     &e,
                 ) {
-                    crate::board_review::DispatchErrTriage::EstopFrozen => {}
-                    crate::board_review::DispatchErrTriage::RaceYield => {}
-                    crate::board_review::DispatchErrTriage::RealFailure => {
+                    crate::board::review::DispatchErrTriage::EstopFrozen => {}
+                    crate::board::review::DispatchErrTriage::RaceYield => {}
+                    crate::board::review::DispatchErrTriage::RealFailure => {
                         if let Err(ce) = store.add_comment(nemesis_board::NewComment {
                             issue_id: rec.issue_id,
                             author: nemesis_board::Actor::system("board-sweep"),

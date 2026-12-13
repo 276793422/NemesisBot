@@ -3463,8 +3463,9 @@ async fn main() {
 
     let gateway_bin =
         resolve_nemesisbot_bin().unwrap_or_else(|_| root.join("target/release/nemesisbot.exe"));
-    let ai_server_bin = resolve_ai_server_bin()
-        .unwrap_or_else(|_| root.join("test-tools/TestAIServer/testaiserver.exe"));
+    // 桩陈旧 = exit(2) 硬失败，绝不 fallback（fallback=同一陈旧路径，闸缴械；
+    // BUG 2026-12-12：29 假红 + 3h 墙钟实录）。
+    let ai_server_bin = require_fresh_ai_server_bin();
 
     if !gateway_bin.exists() {
         eprintln!(
@@ -6525,26 +6526,33 @@ async fn main() {
 
     // T28: 自动验收三态处置 + FAIL 重派保险丝（Swarm M4 G6）。
     //
-    // 前置：A 切 testai-review-1.0（评审 LLM；verdict 由验收标准里的锚点
-    // 决定，见 TestAIServer models/review_model.go）+ 重启 —— 验收经 A 主
-    // agent_loop run_detached 裸提示词调用（与 planner 同款），用 A 的默认
-    // 模型。board 旗标 = T18 复位的显式值（auto_review=true / auto_accept=
+    // 前置：A 切 testai-board-1.0（评审 LLM + 总监桩组合；verdict 由验收标准
+    // 里的锚点决定，见 TestAIServer models/review_model.go）+ 重启 —— 验收经
+    // A 主 agent_loop run_detached 裸提示词调用（与 planner 同款），用 A 的
+    // 默认模型。board 旗标 = T18 复位的显式值（auto_review=true / auto_accept=
     // false / max_redispatch=2）——configure_board_sweep 合并写修复后显式
     // 键保留到底，本场景 PASS 期望「待人工确认」正依赖这份显式 false。
-    // worker=B（testai-10.0 固定四段汇报，T25 已切）。
+    // worker=B/C/D 显式切回声桩 testai-3.1（0b 步自足，不吃前序遗留）：
+    // 五段结构化汇报模型（testai-10.0）的交付会落 ctype='delivery' → 修单
+    // 评审 delivery_text 非空 → 走「复现失败申报」审查分支 → 桩兜底 PASS →
+    // 挑战否证 → 源单复活重派（4 次派发，断言假红）。实录：全量 core 段
+    // T28 吃 T25 遗留的 B=testai-10.0，T28/T30/T34 三连红；--filter 单跑
+    // B/C/D 停在 setup 基座（3.1 回声）同场景全绿——场景必须自持 worker
+    // 形态（同 T-MRG-1 的 0a 自足纪律）。
     // 三子场景（流程恢复 2026-12-08：验收走不通一律停车等人；自动补救
-    // 升级链已退役，终局收口漏斗已拆除。挑战链/协商/总监保留，但本场景
-    // worker 是固定脚本模型不发起挑战、预算也未开墙钟/token 维——都不
-    // 触发）：
+    // 升级链已退役，终局收口漏斗已拆除。总监 2026-12-12 起是前置裁决的
+    // 合法环节——预算耗尽等裁决类出口先进总监审视，穷尽才停车）：
     //   ① FAIL 预算耗尽停车：验收标准埋 <REVIEW_FAIL> → ❌重派×2（预算
-    //      max_redispatch=2）→ 预算耗尽 → 🤷 转人工停车（停车档案
-    //      redispatch_budget）→ 状态保持 in_review。断言 dispatch=3
-    //      （1 首派 + ❌重派×2）、两条 ❌ 重派评论、🤷 停车评论带预算耗尽
-    //      与档案注记、无 ⛔ 终局收口/无 ⏫ 升级阶梯/无 🎩（退役漏斗回归锁）。
+    //      max_redispatch=2）→ 预算耗尽 → 🤷 → 总监前置裁决（架构/产品修
+    //      订单各烧 2 轮后内部穷尽）→ 🎩 穷尽停车（停车档案
+    //      director_exhausted）→ 状态 blocked。断言 dispatch=3（1 首派 +
+    //      ❌重派×2）、两条 ❌ 重派评论、🎩 穷尽评论带档案注记、总监介入
+    //      ≤2 次、无 ⛔ 终局收口/无 ⏫ 升级阶梯（退役漏斗回归锁）。
     //   ② PASS 待人工：正常标准 → PASS →「待人工确认」评论；dispatch=1、
     //      状态保持 in_review（auto_accept=false 显式压闸不自动 done）。
-    //   ③ UNSURE 停车：<REVIEW_UNSURE> → 非无限模式 UNSURE 直转人工 →
-    //      🤷 停车（停车档案 unsure）；1 次派发、状态保持 in_review。
+    //   ③ UNSURE 停车：<REVIEW_UNSURE> → 非无限模式 UNSURE 直入总监 →
+    //      修订单链穷尽 → 🎩 穷尽停车（停车档案 director_exhausted）；
+    //      1 次派发、状态 blocked。
     all_results.push(
         run_test("T28: 自动验收三态处置 + FAIL 重派保险丝（G6）", || async {
             // 0. A 切验收模型 + 重启。
@@ -6580,6 +6588,25 @@ async fn main() {
                 Ok(g) => g,
                 Err(e) => return fail("T28", format!("A restart failed: {e}")),
             };
+
+            // 0b. B/C/D 切回声桩 + 重启（worker 形态自足，不吃前序遗留——
+            //     实录与定性见场景头注释）。
+            for (ws_w, gw, label, node_idx) in [
+                (&ws_b, &mut gw_b, "Gateway-B", 1usize),
+                (&ws_c, &mut gw_c, "Gateway-C", 2usize),
+                (&ws_d, &mut gw_d, "Gateway-D", 3usize),
+            ] {
+                if let Err(e) = b_switch_model(ws_w, &gateway_bin, "test/testai-3.1").await {
+                    return fail("T28", format!("{label} echo model switch failed: {e}"));
+                }
+                gw.kill().await;
+                *gw = match start_gateway_and_wait(label, &gateway_bin, ws_w.path(), &NODES[node_idx])
+                    .await
+                {
+                    Ok(g) => g,
+                    Err(e) => return fail("T28", format!("{label} restart failed: {e}")),
+                };
+            }
 
             let mut ws = match ws_connect_gateway(NODES[0].web_port).await {
                 Ok(s) => s,
@@ -6626,17 +6653,19 @@ async fn main() {
                 }
             }
 
-            // ---- ① FAIL 保险丝：2 次预算内重派 → 预算耗尽停车转人工 ----
-            // （流程恢复 2026-12-08：FAIL 预算耗尽 = 🤷 转人工停车——停车
-            // 档案 redispatch_budget + 状态保持 in_review；总派发 3 次 =
-            // 1 首派 + ❌重派×2。）
+            // ---- ① FAIL 保险丝：2 次预算内重派 → 预算耗尽 → 总监前置裁决
+            // ---- → 修订链穷尽停车转人工（2026-12-12 修复后语义）。
+            // （进臂即 🤷 事实评论 + 总监第 1 轮归因 architecture → 架构修订单
+            // (2/2拒) → 上溯产品修订单 (2/2拒) → 内部穷尽 → 总监第 2 轮同方子
+            // 去重 → 穷尽。源单派发终值恒 3 次 = 1 首派 + ❌重派×2（修订单派发
+            // 记修订单名下）；📋 档案注记与停车档案由穷尽出口落。）
             let created = match ws_api_request(
                 &mut ws,
                 "board",
                 "issue.create",
                 json!({ "execution": "cluster",
                     "title": "T28FAILFUSE 验收保险丝 e2e",
-                    "description": "cluster-uat T28①：FAIL→重派→预算耗尽→停车转人工。<DIR_INFEASIBLE>",
+                    "description": "cluster-uat T28①：FAIL→重派→预算耗尽→停车转人工。",
                     "acceptance_criteria": "交付物必须包含 <REVIEW_FAIL> 验收锚点材料。",
                 }),
                 15,
@@ -6691,43 +6720,36 @@ async fn main() {
                     break;
                 }
             }
-            // 断言（dispatch 数读 BUSY 瞬态 → 小重试）。
+            // 断言（dispatch 数读 BUSY 瞬态 → 小重试，落定即续）。
             let mut n = dispatch_count(fail_issue);
             for _ in 0..5 {
-                if n == 3 { break; }
+                if n >= 3 { break; }
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 n = dispatch_count(fail_issue);
             }
-            // 总监终局牌落评轮询（批1-2 契约：人工牌前必有总监裁决痕迹——
-            // 🤷 事实评论先落、总监裁决+停车牌异步后落；stub 0 延迟但走
-            // 整条异步评审链，轮询 30s 防竞态）。
-            let dl_dir = tokio::time::Instant::now() + Duration::from_secs(30);
-            let text = loop {
-                let t = comments_text(&mut ws, fail_issue).await;
-                if t.contains("📋 停车现场已存档")
-                    || tokio::time::Instant::now() >= dl_dir
-                {
-                    break t;
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            };
-            let status = match issue_status_of(&mut ws, fail_issue).await {
-                Ok(s) => s,
-                Err(e) => return fail("T28", format!("issue.get(FAIL) failed: {e}")),
-            };
-            if n != 3 {
+            // 进臂瞬间断言（🤷 事实评论前置）：重派×2 在进臂前必然已落账
+            // （第 2 次 ❌ 重派耗尽预算才触发本臂）→ n >= 3 恒成立；总监
+            // 修订单派发记在修单上不动源单计数，桩速下后续也可能有恢复
+            // 派发并发，不设上界（终态精确 3 由穷尽后的终态断言钉死）。
+            // 📋 档案注记由穷尽出口的终局评论承载（总监前置后移），此处
+            // 不等牌——全链修订单闭环需经二段等待（下方穷尽轮询）。
+            let text = comments_text(&mut ws, fail_issue).await;
+            if let Err(e) = issue_status_of(&mut ws, fail_issue).await {
+                return fail("T28", format!("issue.get(FAIL) failed: {e}"));
+            }
+            if n < 3 {
                 return fail(
                     "T28",
                     format!(
-                        "FAIL 场景应重派至 3 次派发（1 首派 + ❌重派×2，预算耗尽即停车），实际 {n}"
+                        "FAIL 场景进臂时应至少 3 次派发（1 首派 + ❌重派×2），实际 {n}"
                     ),
                 );
             }
             if !text.contains("第 1/2 次重派") || !text.contains("第 2/2 次重派") {
                 return fail("T28", format!("FAIL 场景缺两条 ❌ 重派评论: {}", trunc(&text, 400)));
             }
-            // 停车评论义务：预算耗尽 + 最新差距原文（人工知道卡在哪）+ 档案
-            // 注记（人工知道怎么继续）。
+            // 停车评论义务：预算耗尽 + 最新差距原文（人工知道卡在哪）。
+            // 📋 档案注记由穷尽出口的终局评论承载（总监前置后移）。
             if !text.contains("🤷 验收 agent 无法定案")
                 || !text.contains("重派预算已耗尽（2 次）")
                 || !text.contains("T28 差距锚点")
@@ -6737,20 +6759,71 @@ async fn main() {
                     format!("预算耗尽后应有 🤷 停车评论（带预算耗尽依据 + 最新差距）: {}", trunc(&text, 400)),
                 );
             }
+
+            // ---- 二段等待：总监前置裁决收口（修订单闭环 → 恢复重派 →
+            // ---- 二轮同方子去重 → 穷尽停车）。介入预算有界 2 轮——300s
+            // ---- 内穷尽不落 = 轮次清零死循环回归，直接红。
+            let director_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+            loop {
+                if tokio::time::Instant::now() >= director_deadline {
+                    let t = comments_text(&mut ws, fail_issue).await;
+                    return fail(
+                        "T28",
+                        format!(
+                            "总监穷尽停车未在 300s 内落（介入预算 2 轮有界，超时=轮次清零死循环回归）: {}",
+                            trunc(&t, 600)
+                        ),
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let t = comments_text(&mut ws, fail_issue).await;
+                if t.contains("🎩 技术总监穷尽") {
+                    // 正向锁：介入次数有界 ≤2（修复前轮次清零 → 30+ 次介入）。
+                    let rounds = t.matches("🎩 技术总监介入（第").count();
+                    if rounds == 0 {
+                        return fail("T28", format!("穷尽评论在场但无介入记录: {}", trunc(&t, 400)));
+                    }
+                    if rounds > 2 {
+                        return fail(
+                            "T28",
+                            format!("总监介入 {rounds} 次 > 2 轮预算（轮次清零死循环回归）: {}", trunc(&t, 400)),
+                        );
+                    }
+                    break;
+                }
+            }
+
+            // ---- 终态断言（穷尽停车后）----
+            // 真实四级链：FAIL → 重派×2 → 预算耗尽 → 总监第 1 轮归因 architecture →
+            // 架构修订单(2/2拒) → 上溯产品修订单(2/2拒) → 内部穷尽 → 总监第 2 轮
+            // 同方子去重 → director_takeover_or_close（arm=None）→ 穷尽停车。
+            // 源单派发恒 3（修订单派发记在修订单上），状态保持 blocked 等人裁决，
+            // 停车档案 stop_kind=director_exhausted。
+            let text = comments_text(&mut ws, fail_issue).await;
+            let n = dispatch_count(fail_issue);
+            if n != 3 {
+                return fail(
+                    "T28",
+                    format!(
+                        "FAIL 场景源单终态应 3 次派发（1 首派 + ❌重派×2；修订单派发另计），实际 {n}"
+                    ),
+                );
+            }
+            // 停车档案注记由总监穷尽评论承载（仲裁面可见：人工知道怎么继续）。
             if !text.contains("📋 停车现场已存档") {
                 return fail(
                     "T28",
-                    format!("停车评论应带停车档案注记: {}", trunc(&text, 400)),
+                    format!("穷尽停车评论应带停车档案注记: {}", trunc(&text, 400)),
                 );
             }
             // 退役漏斗回归锁：自动补救升级链已拆——⛔/⏫ 一律不得再现。
-            // 「🎩 技术总监」已按批1-2 反转为**必须出现**（递进梯子
-            // 程序化裁决→总监→人工；总监穷尽停车牌带原臂档案）。
+            // 「🎩 技术总监」2026-12-12 起是前置裁决的合法环节（摘出退役表、
+            // 反转为必须出现：递进梯子程序化裁决→总监→人工，正锁见下）。
             for stale in ["⛔ 终局收口", "⏫ 升级阶梯"] {
                 if text.contains(stale) {
                     return fail(
                         "T28",
-                        format!("退役漏斗评论「{stale}」不得再现（流程恢复=停车等人）: {}",
+                        format!("退役漏斗评论「{stale}」不得再现（流程恢复=穷尽后停车等人）: {}",
                             trunc(&text, 400)),
                     );
                 }
@@ -6763,7 +6836,7 @@ async fn main() {
                 );
             }
             // 停车档案效果面：<workspace>/board/handoffs/<NB-x>.json 在场
-            // 且 stop_kind=redispatch_budget。
+            // 且 stop_kind=director_exhausted（修订链烧尽经 director_takeover_or_close 穷尽）。
             if fail_number.is_empty() {
                 return fail("T28", format!("issue.create(FAIL) 响应缺 number: {created}"));
             }
@@ -6775,10 +6848,10 @@ async fn main() {
                 .join(format!("{fail_number}.json"));
             match std::fs::read_to_string(&handoff_path) {
                 Ok(body) => {
-                    if !body.contains("redispatch_budget") {
+                    if !body.contains("\"director_exhausted\"") {
                         return fail(
                             "T28",
-                            format!("停车档案 stop_kind 应为 redispatch_budget: {}", trunc(&body, 300)),
+                            format!("停车档案 stop_kind 应为 director_exhausted: {}", trunc(&body, 300)),
                         );
                     }
                 }
@@ -6786,12 +6859,16 @@ async fn main() {
                     return fail("T28", format!("停车档案缺失 {}: {e}", handoff_path.display()));
                 }
             }
-            // 状态 = in_review（停车等人，不终局取消）。
-            if status != "in_review" {
+            // 状态 = blocked（修订单挂起源单，修订链烧尽穷尽后保持挂起等人裁决，绝非 cancelled/done）。
+            let status = match issue_status_of(&mut ws, fail_issue).await {
+                Ok(s) => s,
+                Err(e) => return fail("T28", format!("issue.get(FAIL final) failed: {e}")),
+            };
+            if status != "blocked" {
                 return fail(
                     "T28",
                     format!(
-                        "预算耗尽停车后应保持 in_review（等人裁决，非 cancelled 终态），实际 '{status}'"
+                        "修订链穷尽停车后源单应保持 blocked（等人裁决，非 cancelled 终态），实际 '{status}'"
                     ),
                 );
             }
@@ -6867,7 +6944,7 @@ async fn main() {
                 "issue.create",
                 json!({ "execution": "cluster",
                     "title": "T28UNSUREHUMAN 验收无法定案 e2e",
-                    "description": "cluster-uat T28③：UNSURE→转人工停车。<DIR_INFEASIBLE>",
+                    "description": "cluster-uat T28③：UNSURE→转人工停车。",
                     "acceptance_criteria": "按 <REVIEW_UNSURE> 锚点处理。",
                 }),
                 15,
@@ -6920,53 +6997,76 @@ async fn main() {
                     break;
                 }
             }
-            // 总监终局牌落评轮询（同 T28①：UNSURE 终局也走批1-2 总监前置，
-            // 🤷 事实评论先落、总监穷尽停车牌异步后落）。
-            let dl_un = tokio::time::Instant::now() + Duration::from_secs(30);
-            let text_unsure = loop {
-                let t = comments_text(&mut ws, unsure_issue).await;
-                if t.contains("📋 停车现场已存档")
-                    || tokio::time::Instant::now() >= dl_un
-                {
-                    break t;
+
+            // ---- 二段等待：总监前置裁决收口（修订单闭环 → 恢复重派 →
+            // ---- 二轮同方子去重 → 穷尽停车）。UNSURE 单轮转人工臂同走
+            // ---- 总监前置；穷尽评论落场后才断言档案注记/派发终值。
+            let director_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+            loop {
+                if tokio::time::Instant::now() >= director_deadline {
+                    let t = comments_text(&mut ws, unsure_issue).await;
+                    return fail(
+                        "T28",
+                        format!(
+                            "UNSURE 场景总监穷尽停车未在 300s 内落（介入预算 2 轮有界，超时=轮次清零死循环回归）: {}",
+                            trunc(&t, 600)
+                        ),
+                    );
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            };
-            let status = match issue_status_of(&mut ws, unsure_issue).await {
-                Ok(s) => s,
-                Err(e) => return fail("T28", format!("issue.get(UNSURE) failed: {e}")),
-            };
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let t = comments_text(&mut ws, unsure_issue).await;
+                if t.contains("🎩 技术总监穷尽") {
+                    let rounds = t.matches("🎩 技术总监介入（第").count();
+                    if rounds == 0 {
+                        return fail("T28", format!("UNSURE 穷尽评论在场但无介入记录: {}", trunc(&t, 400)));
+                    }
+                    if rounds > 2 {
+                        return fail(
+                            "T28",
+                            format!("UNSURE 总监介入 {rounds} 次 > 2 轮预算（轮次清零死循环回归）: {}", trunc(&t, 400)),
+                        );
+                    }
+                    break;
+                }
+            }
+
+            let text_unsure = comments_text(&mut ws, unsure_issue).await;
             if !text_unsure.contains("📋 停车现场已存档") {
                 return fail(
                     "T28",
-                    format!("UNSURE 停车评论应带停车档案注记: {}", trunc(&text_unsure, 400)),
+                    format!("UNSURE 穷尽停车评论应带停车档案注记: {}", trunc(&text_unsure, 400)),
                 );
             }
             for stale in ["⛔ 终局收口", "⏫ 升级阶梯"] {
                 if text_unsure.contains(stale) {
                     return fail(
                         "T28",
-                        format!("退役漏斗评论「{stale}」不得再现（UNSURE=停车等人）: {}",
+                        format!("退役漏斗评论「{stale}」不得再现（UNSURE=穷尽后停车等人）: {}",
                             trunc(&text_unsure, 400)),
                     );
                 }
             }
-            if dispatch_count(unsure_issue) != 1 {
-                let n = dispatch_count(unsure_issue);
+            // 源单终态派发 1 次（首派 UNSURE 直入总监 → 架构/产品修订单派发另计 → 穷尽停车）。
+            let n = dispatch_count(unsure_issue);
+            if n != 1 {
                 return fail(
                     "T28",
                     format!(
-                        "UNSURE 应为 1 次派发（非无限模式不重派，评审即停车转人工），实际 {n}"
+                        "UNSURE 源单终态应 1 次派发（首派直入总监，修订单派发另计），实际 {n}"
                     ),
                 );
             }
-            if status != "in_review" {
+            let status = match issue_status_of(&mut ws, unsure_issue).await {
+                Ok(s) => s,
+                Err(e) => return fail("T28", format!("issue.get(UNSURE final) failed: {e}")),
+            };
+            if status != "blocked" {
                 return fail(
                     "T28",
-                    format!("UNSURE 停车后应保持 in_review（等人裁决），实际 '{status}'"),
+                    format!("UNSURE 修订链穷尽停车后源单应保持 blocked（等人裁决），实际 '{status}'"),
                 );
             }
-            // 停车档案效果面：stop_kind=unsure。
+            // 停车档案效果面：stop_kind=director_exhausted。
             if unsure_number.is_empty() {
                 return fail("T28", format!("issue.create(UNSURE) 响应缺 number: {created}"));
             }
@@ -6978,10 +7078,10 @@ async fn main() {
                 .join(format!("{unsure_number}.json"));
             match std::fs::read_to_string(&handoff_path) {
                 Ok(body) => {
-                    if !body.contains("\"unsure\"") {
+                    if !body.contains("\"director_exhausted\"") {
                         return fail(
                             "T28",
-                            format!("停车档案 stop_kind 应为 unsure: {}", trunc(&body, 300)),
+                            format!("停车档案 stop_kind 应为 director_exhausted: {}", trunc(&body, 300)),
                         );
                     }
                 }
@@ -6992,9 +7092,9 @@ async fn main() {
             pass(
                 "T28",
                 format!(
-                    "自动验收 OK：FAIL→重派×2→预算耗尽🤷停车（issue {fail_issue}，3 派发，in_review）；\
+                    "自动验收 OK：FAIL→重派×2→预算耗尽→总监前置裁决→修订链穷尽停车（issue {fail_issue}，3 派发，blocked）；\
                      PASS→待人工确认不自动 done（issue {pass_issue}）；\
-                     UNSURE→🤷停车转人工（issue {unsure_issue}，1 次派发，in_review）"
+                     UNSURE→总监前置裁决→修订链穷尽停车转人工（issue {unsure_issue}，1 次派发，blocked）"
                 ),
             )
         })
@@ -7666,7 +7766,7 @@ async fn main() {
                 "issue.create",
                 json!({ "execution": "cluster",
                     "title": "T30ANCHORFAIL 锚点短路 e2e",
-                    "description": "cluster-uat T30③：交付文本锚点必不命中，验收先锚点短路 FAIL，重派预算耗尽后停车等人。<DIR_INFEASIBLE>",
+                    "description": "cluster-uat T30③：交付文本锚点必不命中，验收先锚点短路 FAIL，重派预算耗尽后停车等人。",
                     "acceptance_criteria": "交付说明文本。\n[CHECK] re:UAT30FAILNEEDLE",
                 }),
                 15,
@@ -7739,45 +7839,66 @@ async fn main() {
                     break;
                 }
             }
-            let mut n = dispatch_count(fail_issue);
-            for _ in 0..5 {
-                if n == 3 { break; }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                n = dispatch_count(fail_issue);
+            // 重派×2 在进臂前必然已落账（下界断言；总监恢复重派与读数并发
+            // 不设上界，终态精确 4 由二段等待后钉死）。
+            let n = dispatch_count(fail_issue);
+            if n < 3 {
+                return fail(
+                    "T30",
+                    format!(
+                        "③进臂时应至少 3 次派发（1 首派 + ❌重派×2），实际 {n}"
+                    ),
+                );
             }
-            let status = match issue_status_of(&mut ws, fail_issue).await {
-                Ok(s) => s,
-                Err(e) => return fail("T30", format!("③issue.get failed: {e}")),
-            };
+
+            // ---- 二段等待：总监前置裁决收口（同 T28①：架构/产品修订单各烧
+            // ---- 2 轮后内部穷尽 → 第 2 轮同方子去重 → 穷尽停车）。源单派发恒 3。
+            let director_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+            loop {
+                if tokio::time::Instant::now() >= director_deadline {
+                    let t = comments_text(&mut ws, fail_issue).await;
+                    return fail(
+                        "T30",
+                        format!(
+                            "③总监穷尽停车未在 300s 内落（介入预算 2 轮有界，超时=轮次清零死循环回归）: {}",
+                            trunc(&t, 600)
+                        ),
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let t = comments_text(&mut ws, fail_issue).await;
+                if t.contains("🎩 技术总监穷尽") {
+                    let rounds = t.matches("🎩 技术总监介入（第").count();
+                    if rounds == 0 {
+                        return fail("T30", format!("③穷尽评论在场但无介入记录: {}", trunc(&t, 400)));
+                    }
+                    if rounds > 2 {
+                        return fail(
+                            "T30",
+                            format!("③总监介入 {rounds} 次 > 2 轮预算（轮次清零死循环回归）: {}", trunc(&t, 400)),
+                        );
+                    }
+                    break;
+                }
+            }
+
+            let n = dispatch_count(fail_issue);
             if n != 3 {
                 return fail(
                     "T30",
                     format!(
-                        "③应重派至 3 次派发（1 首派 + ❌重派×2，预算耗尽即停车），实际 {n}"
+                        "③源单终态应 3 次派发（1 首派 + ❌重派×2；修订单派发另计），实际 {n}"
                     ),
                 );
             }
-            // 总监终局牌落评轮询（批1-2 契约同 T28①：预算耗尽终局先经
-            // 技术总监裁决，停车牌异步后落；<DIR_INFEASIBLE> 钉 feasible=false
-            // 确定性落「判不可达成」终局）。
-            let dl_t30 = tokio::time::Instant::now() + Duration::from_secs(30);
-            let t_final = loop {
-                let t = comments_text(&mut ws, fail_issue).await;
-                if t.contains("📋 停车现场已存档")
-                    || tokio::time::Instant::now() >= dl_t30
-                {
-                    break t;
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            };
-            // 退役漏斗回归锁：终局收口/升级阶梯不应再出现（流程恢复后停车等人）。
-            // 「🎩 技术总监」已按批1-2 反转为必须出现（递进梯子：程序化裁决→
-            // 总监→人工）。
+            // 退役漏斗回归锁：终局收口/升级阶梯不应再出现（穷尽后停车等人；
+            // 🎩 技术总监 2026-12-12 起是前置裁决的合法环节，摘出退役表）。
+            let t_final = comments_text(&mut ws, fail_issue).await;
             for stale in ["⛔ 终局收口", "⏫ 升级阶梯"] {
                 if t_final.contains(stale) {
                     return fail(
                         "T30",
-                        format!("③退役漏斗文案「{stale}」不应出现（停车等人语义）"),
+                        format!("③退役漏斗文案「{stale}」不应出现（穷尽后停车等人语义）"),
                     );
                 }
             }
@@ -7796,10 +7917,10 @@ async fn main() {
                 .join(format!("{fail_number}.json"));
             match std::fs::read_to_string(&archive) {
                 Ok(body) => {
-                    if !body.contains("redispatch_budget") {
+                    if !body.contains("\"director_exhausted\"") {
                         return fail(
                             "T30",
-                            format!("③停车档案 stop_kind 应为 redispatch_budget: {}", trunc(&body, 300)),
+                            format!("③停车档案 stop_kind 应为 director_exhausted: {}", trunc(&body, 300)),
                         );
                     }
                 }
@@ -7807,10 +7928,14 @@ async fn main() {
                     return fail("T30", format!("③停车档案缺失 {}: {e}", archive.display()));
                 }
             }
-            if status != "in_review" {
+            let status = match issue_status_of(&mut ws, fail_issue).await {
+                Ok(s) => s,
+                Err(e) => return fail("T30", format!("③issue.get(final) failed: {e}")),
+            };
+            if status != "blocked" {
                 return fail(
                     "T30",
-                    format!("③预算耗尽停车后应保持 in_review（等人裁决，非 cancelled 终态），实际 '{status}'"),
+                    format!("③修订链穷尽停车后源单应保持 blocked（等人裁决，非 cancelled 终态），实际 '{status}'"),
                 );
             }
 
@@ -7836,7 +7961,7 @@ async fn main() {
                     "锚点双检 OK：①<PLAN_REANCHOR> 三子单链纯 re: 锚点全过（交付文本锚点命中 B 端 delivery）\
                      → 语义 → 全家桶 done（parent {parent_id}）；\
                      ②file: 锚点远端派发被拓扑硬闸拒绝（issue {gate_issue} 保持 backlog）；\
-                     ③re: FAIL 短路 → 重派×2 → 预算耗尽 🤷 停车等人（issue {fail_issue}，3 次派发，in_review）"
+                     ③re: FAIL 短路 → 重派×2 → 总监前置裁决 → 修订链穷尽停车等人（issue {fail_issue}，3 次派发，blocked）"
                 ),
             )
         })
@@ -8692,7 +8817,7 @@ async fn main() {
                 "issue.create",
                 json!({ "execution": "cluster",
                     "title": "T34SWITCH 换节点重派 e2e",
-                    "description": "cluster-uat T34：连续同节点 FAIL → 换节点重派。<DIR_INFEASIBLE>",
+                    "description": "cluster-uat T34：连续同节点 FAIL → 换节点重派。",
                     "acceptance_criteria": "交付说明文本。\n<REVIEW_FAIL>",
                 }),
                 15,
@@ -8726,8 +8851,9 @@ async fn main() {
                 return fail("T34", format!("issue.dispatch failed: {e}"));
             }
 
-            // 轮询 ≤600s：直到 🤷 转人工停车（流程恢复：FAIL 预算耗尽 =
-            // 停车等人，3 轮 FAIL 评审 + 2 次重派，预算 600s）。
+            // 轮询 ≤600s：直到 🤷 进臂事实评论（FAIL 预算耗尽 → 总监前置
+            // 裁决；穷尽停车由二段等待收口。3 轮 FAIL 评审 + 2 次重派，
+            // 预算 600s）。
             let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
             let text = loop {
                 if tokio::time::Instant::now() >= deadline {
@@ -8759,33 +8885,60 @@ async fn main() {
                     format!("缺两轮 FAIL 重派评论（第 1/2 + 第 2/2）: {}", trunc(&text, 400)),
                 );
             }
-            // 总监终局牌落评轮询（批1-2 契约同 T28①：换节点 FAIL 预算耗尽
-            // 终局先经技术总监裁决，停车牌异步后落）。
-            let mut text = text;
-            let dl_t34 = tokio::time::Instant::now() + Duration::from_secs(30);
-            loop {
-                if text.contains("📋 停车现场已存档")
-                    || tokio::time::Instant::now() >= dl_t34
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                text = comments_text(&mut ws, d3_issue).await;
-            }
-            // 停车评论义务：预算耗尽 + 档案注记（人工知道卡在哪、怎么继续）。
-            if !text.contains("重派预算已耗尽（2 次）") || !text.contains("📋 停车现场已存档") {
+            // 进臂事实评论：预算耗尽依据（📋 档案注记由穷尽出口承载，前置后移）。
+            if !text.contains("重派预算已耗尽（2 次）") {
                 return fail(
                     "T34",
-                    format!("预算耗尽后应有 🤷 停车评论（带预算耗尽依据 + 停车档案注记）: {}", trunc(&text, 400)),
+                    format!("预算耗尽后应有 🤷 停车评论（带预算耗尽依据）: {}", trunc(&text, 400)),
                 );
             }
-            // 退役漏斗回归锁：终局收口/升级阶梯不应再出现（停车等人语义）。
-            // 「🎩 技术总监」已按批1-2 反转为必须出现。
+
+            // ---- 二段等待：总监前置裁决收口（同 T28①：修订单闭环 → 恢复
+            // ---- 重派 → 二轮同方子去重 → 穷尽停车）。
+            let director_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+            loop {
+                if tokio::time::Instant::now() >= director_deadline {
+                    let t = comments_text(&mut ws, d3_issue).await;
+                    return fail(
+                        "T34",
+                        format!(
+                            "总监穷尽停车未在 300s 内落（介入预算 2 轮有界，超时=轮次清零死循环回归）: {}",
+                            trunc(&t, 600)
+                        ),
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let t = comments_text(&mut ws, d3_issue).await;
+                if t.contains("🎩 技术总监穷尽") {
+                    let rounds = t.matches("🎩 技术总监介入（第").count();
+                    if rounds == 0 {
+                        return fail("T34", format!("穷尽评论在场但无介入记录: {}", trunc(&t, 400)));
+                    }
+                    if rounds > 2 {
+                        return fail(
+                            "T34",
+                            format!("总监介入 {rounds} 次 > 2 轮预算（轮次清零死循环回归）: {}", trunc(&t, 400)),
+                        );
+                    }
+                    break;
+                }
+            }
+
+            let text = comments_text(&mut ws, d3_issue).await;
+            // 穷尽停车评论义务：档案注记（人工知道怎么继续）。
+            if !text.contains("📋 停车现场已存档") {
+                return fail(
+                    "T34",
+                    format!("穷尽停车评论应带停车档案注记: {}", trunc(&text, 400)),
+                );
+            }
+            // 退役漏斗回归锁：终局收口/升级阶梯不应再出现（穷尽后停车等人；
+            // 🎩 技术总监 2026-12-12 起是前置裁决的合法环节，摘出退役表）。
             for stale in ["⛔ 终局收口", "⏫ 升级阶梯"] {
                 if text.contains(stale) {
                     return fail(
                         "T34",
-                        format!("退役漏斗文案「{stale}」不应出现（停车等人语义）: {}", trunc(&text, 400)),
+                        format!("退役漏斗文案「{stale}」不应出现（穷尽后停车等人语义）: {}", trunc(&text, 400)),
                     );
                 }
             }
@@ -8807,10 +8960,10 @@ async fn main() {
                 .join(format!("{d3_number}.json"));
             match std::fs::read_to_string(&handoff_path) {
                 Ok(body) => {
-                    if !body.contains("redispatch_budget") {
+                    if !body.contains("\"director_exhausted\"") {
                         return fail(
                             "T34",
-                            format!("停车档案 stop_kind 应为 redispatch_budget: {}", trunc(&body, 300)),
+                            format!("停车档案 stop_kind 应为 director_exhausted: {}", trunc(&body, 300)),
                         );
                     }
                 }
@@ -8823,7 +8976,7 @@ async fn main() {
                 return fail(
                     "T34",
                     format!(
-                        "应恰好 3 次派发（1 首派 + ❌重派×2，预算耗尽即停车），实际 {}",
+                        "源单终态应恰好 3 次派发（1 首派 + ❌重派×2；修订单派发另计），实际 {}",
                         dispatches.len()
                     ),
                 );
@@ -8839,10 +8992,10 @@ async fn main() {
                 );
             }
             let status = issue_status_of(&mut ws, d3_issue).await.unwrap_or_default();
-            if status != "in_review" {
+            if status != "blocked" {
                 return fail(
                     "T34",
-                    format!("预算耗尽停车后应保持 in_review（等人裁决，非 cancelled 终态），实际 '{status}'"),
+                    format!("修订链穷尽停车后源单应保持 blocked（等人裁决，非 cancelled 终态），实际 '{status}'"),
                 );
             }
             // 尾部卫生：D 杀回（T18 前拓扑；T-MRG-5 自行复活）。
@@ -8851,7 +9004,7 @@ async fn main() {
                 "T34",
                 format!(
                     "换节点重派 OK：issue {d3_issue} FAIL×2 落 Node-B（第 1/2+第 2/2 次重派）→ \
-                     🔁 换节点 → {last_worker} → 再 FAIL 预算耗尽 → 🤷 停车等人（派发数 3，in_review）"
+                     🔁 换节点 → {last_worker} → 再 FAIL 预算耗尽 → 总监前置裁决 → 修订链穷尽停车等人（派发数 3，blocked）"
                 ),
             )
         })
@@ -9183,6 +9336,16 @@ async fn main() {
                         ));
                     }
                 }
+                // 介入预算锁（2026-12-12 轮次清零死循环回归）：只锁介入次数
+                // 有界，不要求穷尽——auto_review=false 停链在裁决中途，穷尽
+                // 不会出现。
+                let rounds = text.matches("🎩 技术总监介入（第").count();
+                if rounds > 2 {
+                    return Err(format!(
+                        "②总监介入 {rounds} 次 > 2 轮预算（轮次清零死循环回归）: {}",
+                        trunc(&text, 400)
+                    ));
+                }
                 Ok(format!(
                     "②无限模式超限 WARN 继续（issue {fuse2} 派发 {final_n} 次无 🛑，auto_review 停链）"
                 ))
@@ -9226,12 +9389,14 @@ async fn main() {
     //   ①PASS 收口：建项目（AC 无 FAIL 锚点，auto_start=false 手工建单）→
     //     2 张顶层父单逐一 issue.status=done（backlog→done 合法转移）→
     //     末张落定时聚合触发 → 汇总验收 PASS → 项目 completed。
-    //   ②FAIL 停车等人（流程恢复 2026-12-08）：建项目（AC 带 <REVIEW_FAIL>）
+    //   ②FAIL 停车等人（2026-12-12 修复后语义）：建项目（AC 带 <REVIEW_FAIL>）
     //     → 1 张父单 done → 汇总验收 FAIL → 「收口验收未定案」评论落父单
-    //     （差距段 + 停车档案注记）+ 停车档案 stop_kind=project_unresolved；
-    //     不自动重开父单、不建补救单——父单保持 done，项目不收口（保持
-    //     active，人工处置后再设 completed）。断言：停车评论 + 档案 +
-    //     父单 done + 项目非终态；无 ⛔ 终局收口/无 ⏫ 升级阶梯。
+    //     （差距段）→ 总监前置裁决：载体单是已 done 父单——修订单通道终态
+    //     守卫 r1 即穷尽 → 🎩 穷尽评论（📋 档案注记）+ 停车档案
+    //     stop_kind=project_unresolved；不自动重开父单、不建补救单——父单
+    //     保持 done，项目不收口（保持 active，人工处置后再设 completed）。
+    //     断言：差距评论 + 穷尽停车 + 档案 + 父单 done + 项目非终态；
+    //     无 ⛔ 终局收口/无 ⏫ 升级阶梯；介入 ≤2 轮（死循环回归锁）。
     all_results.push(
         run_test("T36: 项目级收口验收 e2e（P4 F3）", || async {
             // 前置自足：A 切 testai-review-1.0 + 重启（汇总验收 LLM）。
@@ -9417,7 +9582,7 @@ async fn main() {
                 "issue.create",
                 json!({
                     "title": "T36FAIL 父单1",
-                    "description": "cluster-uat T36② 手工父单。<DIR_INFEASIBLE>",
+                    "description": "cluster-uat T36② 手工父单。",
                     "project_id": pid_fail,
                 }),
                 15,
@@ -9495,7 +9660,7 @@ async fn main() {
                 }
             }
             // 总监终局牌落评轮询（批1-3 契约：收口终局先经总监前置，
-            // 🎩 停车牌带档案注记异步后落；<DIR_INFEASIBLE> 钉判不可达成）。
+            // 🎩 停车牌带档案注记异步后落）。
             let dl_t36 = tokio::time::Instant::now() + Duration::from_secs(30);
             loop {
                 let got2 = ws_api_request(
@@ -9524,8 +9689,75 @@ async fn main() {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
             // 停车等人：父单保持 done（停车只落评论 + 档案 + 转人工审计，
-            // 不动状态）；项目不收口（保持 active，人工处置后再设
+            // 不动状态；总监前置裁决的载体单是已 done 父单——终态守卫直接
+            // 穷尽，不建修订单）；项目不收口（保持 active，人工处置后再设
             // completed）；逐父单落停车档案 stop_kind=project_unresolved。
+
+            // ---- 二段等待：总监前置裁决收口。载体单是终态（done）父单，
+            // ---- 修订单通道结构性不可用 → 终态守卫 r1 即穷尽 → 停车档案。
+            let director_deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+            loop {
+                if tokio::time::Instant::now() >= director_deadline {
+                    let t = ws_api_request(
+                        &mut ws,
+                        "board",
+                        "comment.list",
+                        json!({ "issue_id": parent_fail }),
+                        10,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.get("comments").and_then(|c| c.as_array()).map(|arr| {
+                            arr.iter()
+                                .filter_map(|c| c.get("content").and_then(|v| v.as_str()))
+                                .collect::<Vec<_>>()
+                                .join("\n---\n")
+                        })
+                    })
+                    .unwrap_or_default();
+                    return fail(
+                        "T36",
+                        format!(
+                            "②总监穷尽停车未在 300s 内落（介入预算 2 轮有界，超时=轮次清零死循环回归或 S 类误报）: {}",
+                            trunc(&t, 600)
+                        ),
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let got = ws_api_request(
+                    &mut ws,
+                    "board",
+                    "comment.list",
+                    json!({ "issue_id": parent_fail }),
+                    10,
+                )
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("comments").and_then(|c| c.as_array()).map(|arr| {
+                        arr.iter()
+                            .filter_map(|c| c.get("content").and_then(|v| v.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n---\n")
+                    })
+                })
+                .unwrap_or_default();
+                if got.contains("🎩 技术总监穷尽") {
+                    let rounds = got.matches("🎩 技术总监介入（第").count();
+                    if rounds == 0 {
+                        return fail("T36", format!("②穷尽评论在场但无介入记录: {}", trunc(&got, 400)));
+                    }
+                    if rounds > 2 {
+                        return fail(
+                            "T36",
+                            format!("②总监介入 {rounds} 次 > 2 轮预算（轮次清零死循环回归）: {}", trunc(&got, 400)),
+                        );
+                    }
+                    break;
+                }
+            }
+
             let pst = issue_status_of(&mut ws, parent_fail)
                 .await
                 .unwrap_or_default();
@@ -9557,14 +9789,14 @@ async fn main() {
                 })
             })
             .unwrap_or_default();
-            // 退役漏斗回归锁：终局收口/升级阶梯不应再出现（停车等人语义）。
-            // 「🎩 技术总监」已按批1-3 反转为必须出现（收口链终局同样先经
-            // 总监前置裁决，<DIR_INFEASIBLE> 钉判不可达成 → 停车牌）。
+            // 退役漏斗回归锁：终局收口/升级阶梯不应再出现（穷尽后停车等人；
+            // 🎩 技术总监 2026-12-12 起是前置裁决的合法环节——收口链终局同样
+            // 先经总监前置裁决，反转为必须出现）。
             for stale in ["⛔ 终局收口", "⏫ 升级阶梯"] {
                 if text.contains(stale) {
                     return fail(
                         "T36",
-                        format!("②退役漏斗文案「{stale}」不应出现（停车等人语义）: {}", trunc(&text, 400)),
+                        format!("②退役漏斗文案「{stale}」不应出现（穷尽后停车等人语义）: {}", trunc(&text, 400)),
                     );
                 }
             }

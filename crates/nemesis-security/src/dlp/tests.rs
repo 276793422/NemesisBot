@@ -1769,6 +1769,95 @@ fn test_bug_20261208_070_dlp_scan_and_redact_symmetry() {
     );
 }
 
+// ── 看板 AssetTokenBundle 协议字段豁免（2026-12-12 U5 图像全链回归）──
+//
+// agent loop 出侧复扫 / gateway 出站桥的 DLP 面对完整 bundle 的
+// `token":"<hex>"` 段同机理命中（secret_token_assignment Medium→block +
+// generic_hex_key High→block），redact_content 从中间截断 JSON——与
+// credential Layer 4 同源的协议字段豁免（span 双闸：紧邻前缀 `asset_`
+// + 整体含 `"asset_ref"`）。
+
+/// 真实 UAT 事故同形 bundle（AssetTokenBundle serde 序列化形态）。
+fn uat_asset_bundle_json() -> String {
+    r#"{"asset_ref":"ui.png","asset_token":"a3f9c2e81b7d4f6a9c0e5b8d2f4a6c8e1d5b","expires_at":1797092503,"node_url":"http://127.0.0.1:37305","node_id":"node-laptop-mbrq578q","sha256":"3220fc9e1a8b4c2d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5","size":69}"#.to_string()
+}
+
+#[test]
+fn board_asset_bundle_no_enforcing_dlp_match() {
+    let engine = DlpEngine::with_config(DlpConfig::default()); // action=block
+    let bundle = uat_asset_bundle_json();
+    let r = engine.scan_text(&bundle);
+    assert!(
+        !r.matches
+            .iter()
+            .any(|m| m.effective_action == "block" || m.effective_action == "redact"),
+        "bundle 协议字段不得产生 enforcing 档命中: {:?}",
+        r.matches
+    );
+    assert!(
+        !r.matches
+            .iter()
+            .any(|m| m.rule_name == "secret_token_assignment" || m.rule_name == "generic_hex_key"),
+        "keyed 规则不得从 token 词中段命中 bundle: {:?}",
+        r.matches
+    );
+    assert!(!r.should_block, "bundle 整体不得触发 block");
+}
+
+#[test]
+fn board_asset_bundle_redact_byte_identical() {
+    let engine = DlpEngine::with_config(DlpConfig::default());
+    let bundle = uat_asset_bundle_json();
+    assert_eq!(
+        engine.redact_content(&bundle),
+        bundle,
+        "redact 面 bundle 必须逐字节保真（A 端 serde 可解析前提）"
+    );
+}
+
+#[test]
+fn board_asset_bundle_preserved_when_mixed_with_real_secret() {
+    // 混排场景：真实口令触发改写时，bundle span 不进替换集——口令打码、
+    // bundle 逐字节保真（vault 引用 span 同款先例）。
+    let engine = DlpEngine::with_config(DlpConfig::default());
+    let bundle = uat_asset_bundle_json();
+    let mixed = format!("{bundle}\npassword = \"Kj8nR2pQ9wZ5x\"");
+    let redacted = engine.redact_content(&mixed);
+    assert!(
+        redacted.contains(&bundle),
+        "混排触发改写时 bundle 必须逐字节保留: {redacted:?}"
+    );
+    assert!(
+        redacted.contains("[REDACTED"),
+        "同场真实口令必须照常打码: {redacted:?}"
+    );
+    assert!(
+        !redacted.contains("Kj8nR2pQ9wZ5x"),
+        "真实口令本体不得存活: {redacted:?}"
+    );
+}
+
+#[test]
+fn board_asset_bundle_quoted_key_form_no_enforcing_match() {
+    // 078 引号键形态（键名带引号 + 冒号后空格）同享豁免。
+    let engine = DlpEngine::with_config(DlpConfig::default());
+    let quoted =
+        r#"{ "asset_ref": "ui.png", "asset_token": "a3f9c2e81b7d4f6a9c0e5b8d2f4a6c8e1d5b" }"#;
+    let r = engine.scan_text(quoted);
+    assert!(
+        !r.matches
+            .iter()
+            .any(|m| m.effective_action == "block" || m.effective_action == "redact"),
+        "引号键 bundle 形态不得产生 enforcing 档命中: {:?}",
+        r.matches
+    );
+    assert_eq!(
+        engine.redact_content(quoted),
+        quoted,
+        "引号键 bundle 形态 redact 面必须逐字节保真"
+    );
+}
+
 /// 内置静态表数量 drift 锁（BUG-20261213-008）：前端三处文案写死条数
 /// （SecurityLayerView duty「38 条规则」+ 规则过滤 hint「全部 38 条」 +
 /// SecurityOverviewView summary「全部 38 条」）——增删规则同步改此数与

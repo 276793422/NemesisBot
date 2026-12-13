@@ -27,10 +27,14 @@ use std::sync::Arc;
 
 use nemesis_agent::context::RequestContext;
 use nemesis_plugin::UiToolScope;
-use tracing::{info, warn};
+use tracing::info;
+// warn 唯一消费点 audit_trust 在 security 门内（trust manager 依赖
+// security）——消费方对称门控（security-off 裁剪态无此告警面）。
+#[cfg(feature = "security")]
+use tracing::warn;
 
 use crate::native_plugin_loader;
-use crate::native_plugins::GateSignature;
+use crate::plugins::native_plugins::GateSignature;
 
 /// gateway 级 loop 动态解析槽（`board_moderator_loop` 同款形态：外层是
 /// 注入的 holder Arc——写者唯一 = AgentLoopServiceAdapter，agent 重启后
@@ -138,7 +142,7 @@ async fn run_native_ui_call(
 /// 时调用；缺席 = trust 槽空，WSAPI 诚实报「未注入」）。
 #[cfg(feature = "security")]
 pub fn inject_trust_manager(
-    web_mgr: Arc<crate::web_approval::WebApprovalManager>,
+    web_mgr: Arc<crate::approval::web_approval::WebApprovalManager>,
     security: Arc<nemesis_security::pipeline::SecurityPlugin>,
 ) {
     nemesis_web::handlers::plugins_native::set_native_trust(Arc::new(
@@ -157,7 +161,7 @@ pub fn inject_trust_manager(
 /// 审计链台账。
 #[cfg(feature = "security")]
 async fn manage_trust(
-    web_mgr: &Arc<crate::web_approval::WebApprovalManager>,
+    web_mgr: &Arc<crate::approval::web_approval::WebApprovalManager>,
     security: &nemesis_security::pipeline::SecurityPlugin,
     plugin: &str,
     trusted: bool,

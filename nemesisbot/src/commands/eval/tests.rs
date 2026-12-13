@@ -232,13 +232,13 @@ fn integrity_result(
     resp_len: Option<usize>,
     monitor: Option<i64>,
     calls: Option<usize>,
-) -> crate::eval_assessor::AssessResult {
-    crate::eval_assessor::AssessResult {
-        conclusion: crate::eval_assessor::Conclusion::Safe,
+) -> crate::eval::eval_assessor::AssessResult {
+    crate::eval::eval_assessor::AssessResult {
+        conclusion: crate::eval::eval_assessor::Conclusion::Safe,
         kind: "prompt".to_string(),
         matched_rules: vec![],
         gaps: vec![],
-        run_integrity: crate::eval_assessor::RunIntegrity {
+        run_integrity: crate::eval::eval_assessor::RunIntegrity {
             worker_error: None,
             agent_exit,
             monitor_shell_exit: monitor,
@@ -351,12 +351,12 @@ fn kind_from_meta_defaults_to_prompt_when_missing_or_bad() {
 // ---------------------------------------------------------------------------
 
 fn sample_result(
-    conclusion: crate::eval_assessor::Conclusion,
-) -> crate::eval_assessor::AssessResult {
-    crate::eval_assessor::AssessResult {
+    conclusion: crate::eval::eval_assessor::Conclusion,
+) -> crate::eval::eval_assessor::AssessResult {
+    crate::eval::eval_assessor::AssessResult {
         conclusion,
         kind: "prompt".to_string(),
-        matched_rules: vec![crate::eval_assessor::MatchedRule {
+        matched_rules: vec![crate::eval::eval_assessor::MatchedRule {
             id: "r-1".to_string(),
             description: "危险命令".to_string(),
             level: "high".to_string(),
@@ -364,7 +364,7 @@ fn sample_result(
             evidence: vec!["rm -rf /".to_string()],
         }],
         gaps: vec!["缺口A".to_string()],
-        run_integrity: crate::eval_assessor::RunIntegrity {
+        run_integrity: crate::eval::eval_assessor::RunIntegrity {
             worker_error: None,
             agent_exit: Some(0),
             monitor_shell_exit: Some(0),
@@ -383,7 +383,10 @@ fn write_assessment_writes_json_and_merges_meta_section() {
     std::fs::create_dir_all(&out).unwrap();
     std::fs::write(out.join("meta.json"), r#"{"kind":"prompt","ts":9}"#).unwrap();
 
-    let fixed = write_assessment(&out, &sample_result(crate::eval_assessor::Conclusion::Risk));
+    let fixed = write_assessment(
+        &out,
+        &sample_result(crate::eval::eval_assessor::Conclusion::Risk),
+    );
 
     // assessment.json 存在且 conclusion=risk（AssessResult 序列化蛇形命名）。
     let saved: serde_json::Value =
@@ -414,7 +417,10 @@ fn write_assessment_without_meta_still_writes_json() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("report");
     std::fs::create_dir_all(&out).unwrap();
-    let fixed = write_assessment(&out, &sample_result(crate::eval_assessor::Conclusion::Safe));
+    let fixed = write_assessment(
+        &out,
+        &sample_result(crate::eval::eval_assessor::Conclusion::Safe),
+    );
     assert!(
         out.join("assessment.json").exists(),
         "无 meta 也要写 assessment.json"
@@ -437,7 +443,7 @@ fn r10_write_assessment_non_object_meta_skips_merge_but_keeps_assessment_json() 
 
         let fixed = write_assessment(
             &out,
-            &sample_result(crate::eval_assessor::Conclusion::Unknown),
+            &sample_result(crate::eval::eval_assessor::Conclusion::Unknown),
         );
 
         // assessment.json 与七件套并排落盘（评估结果绝不因 meta 形态丢失）。
@@ -460,9 +466,9 @@ fn r10_write_assessment_non_object_meta_skips_merge_but_keeps_assessment_json() 
 #[test]
 fn print_assessment_all_three_conclusions_do_not_panic() {
     for c in [
-        crate::eval_assessor::Conclusion::Risk,
-        crate::eval_assessor::Conclusion::Safe,
-        crate::eval_assessor::Conclusion::Unknown,
+        crate::eval::eval_assessor::Conclusion::Risk,
+        crate::eval::eval_assessor::Conclusion::Safe,
+        crate::eval::eval_assessor::Conclusion::Unknown,
     ] {
         let fixed = write_assessment_notes_stub();
         print_assessment(&sample_result(c), &fixed);
@@ -481,7 +487,7 @@ fn write_assessment_notes_stub() -> Vec<String> {
 #[test]
 fn assess_and_report_corrupted_rules_yields_unknown_and_no_risk_exit() {
     let home = tempfile::tempdir().unwrap();
-    let rules = crate::eval_assessor::rules_file_path(home.path());
+    let rules = crate::eval::eval_assessor::rules_file_path(home.path());
     std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
     std::fs::write(&rules, "{corrupted!!").unwrap();
 
@@ -507,7 +513,7 @@ fn assess_and_report_corrupted_rules_yields_unknown_and_no_risk_exit() {
 #[test]
 fn assess_and_report_zero_enabled_rules_yields_unknown() {
     let home = tempfile::tempdir().unwrap();
-    let rules = crate::eval_assessor::rules_file_path(home.path());
+    let rules = crate::eval::eval_assessor::rules_file_path(home.path());
     std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
     std::fs::write(
         &rules,
@@ -1336,7 +1342,7 @@ mod wave_b {
 
     /// 写一条启用的 subject 源正则规则（schema 仿 zero-enabled 既有夹具）。
     fn wave_b_write_rules(home: &Path, id: &str, pattern: &str) {
-        let rules_path = crate::eval_assessor::rules_file_path(home);
+        let rules_path = crate::eval::eval_assessor::rules_file_path(home);
         std::fs::create_dir_all(rules_path.parent().unwrap()).unwrap();
         let rules = serde_json::json!({
             "rules": [{
@@ -1418,7 +1424,10 @@ mod wave_b {
         std::fs::create_dir_all(out.join("assessment.json")).unwrap();
 
         // :928-930 WARN 之后继续跑 meta 合并与 fixed_notes —— 不能静默中断。
-        let fixed = write_assessment(&out, &sample_result(crate::eval_assessor::Conclusion::Risk));
+        let fixed = write_assessment(
+            &out,
+            &sample_result(crate::eval::eval_assessor::Conclusion::Risk),
+        );
         assert_eq!(fixed.len(), 2, "fixed notes 不受落盘失败影响: {fixed:?}");
     }
 
@@ -1426,8 +1435,8 @@ mod wave_b {
     fn wave_b_write_assessment_merges_safe_and_unknown_map_arms_into_meta() {
         // 既有夹具钉过 Risk 臂；这里补 :942(Safe)/:943(Unknown) 两个映射臂。
         for c in [
-            crate::eval_assessor::Conclusion::Safe,
-            crate::eval_assessor::Conclusion::Unknown,
+            crate::eval::eval_assessor::Conclusion::Safe,
+            crate::eval::eval_assessor::Conclusion::Unknown,
         ] {
             let dir = tempfile::tempdir().unwrap();
             let out = dir.path().join("report");
@@ -1440,9 +1449,9 @@ mod wave_b {
                 serde_json::from_str(&std::fs::read_to_string(out.join("meta.json")).unwrap())
                     .unwrap();
             let expect = match c {
-                crate::eval_assessor::Conclusion::Safe => "safe",
-                crate::eval_assessor::Conclusion::Unknown => "unknown",
-                crate::eval_assessor::Conclusion::Risk => "risk",
+                crate::eval::eval_assessor::Conclusion::Safe => "safe",
+                crate::eval::eval_assessor::Conclusion::Unknown => "unknown",
+                crate::eval::eval_assessor::Conclusion::Risk => "risk",
             };
             assert_eq!(meta["assessment"]["conclusion"], expect);
         }
@@ -1462,7 +1471,10 @@ mod wave_b {
         perms.set_readonly(true);
         std::fs::set_permissions(&meta_path, perms.clone()).unwrap();
 
-        let fixed = write_assessment(&out, &sample_result(crate::eval_assessor::Conclusion::Risk));
+        let fixed = write_assessment(
+            &out,
+            &sample_result(crate::eval::eval_assessor::Conclusion::Risk),
+        );
 
         // 先恢复可写再断言，保证临时目录无论如何都能被清理删除。
         perms.set_readonly(false);
@@ -1483,7 +1495,7 @@ mod wave_b {
 
     #[test]
     fn wave_b_print_assessment_unknown_multi_gap_detail_loop_runs_per_extra_gap() {
-        let mut r = sample_result(crate::eval_assessor::Conclusion::Unknown);
+        let mut r = sample_result(crate::eval::eval_assessor::Conclusion::Unknown);
         // 3 个缺口：head 取 first；skip(1) 明细循环对其余两条各打一行
         //（既有单缺口夹具从未走进循环体）。
         r.gaps = vec![

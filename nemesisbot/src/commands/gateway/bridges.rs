@@ -298,7 +298,12 @@ pub(crate) fn attach_output_reviewer(
         return;
     }
     let (review_provider, review_model, review_source) =
-        crate::security_setup::resolve_guardian_judge_lane(cfg, home, main_provider, main_model);
+        crate::security::security_setup::resolve_guardian_judge_lane(
+            cfg,
+            home,
+            main_provider,
+            main_model,
+        );
     let active = plugin.output_review_categories();
     let (system_prompt, categories_note) = if active.is_empty() {
         (
@@ -331,7 +336,7 @@ pub(crate) fn attach_output_reviewer(
 /// via ProcessManager and blocks until the user responds.
 ///
 /// **（devtool-upgrade）已停用**：审批交互同构替换为
-/// `crate::web_approval::WebApprovalManager`（Dashboard 审批卡，SSE +
+/// `crate::approval::web_approval::WebApprovalManager`（Dashboard 审批卡，SSE +
 /// WSAPI approval.respond），全平台可用。恢复方法：gateway 装配块（"Wire up
 /// ApprovalManager" 注释处）把 web_mgr 换回
 /// `Arc::new(ApprovalPopupAdapter::new(process_manager.clone()))`；本结构体

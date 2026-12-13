@@ -853,7 +853,7 @@ async fn approval_bridge_wires_auditor_slot_and_routes_ask_end_to_end() {
         r#"{"default_action":"allow","file_rules":{"delete":[{"pattern":"*","action":"ask"}]}}"#,
     )
     .unwrap();
-    crate::security_setup::load_security_rules(&plugin, &cfg_path);
+    crate::security::security_setup::load_security_rules(&plugin, &cfg_path);
 
     // ② 桥接线（修复单点）。
     let mut shared = crate::agent_factory::SharedResources::default();

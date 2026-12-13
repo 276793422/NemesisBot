@@ -196,7 +196,7 @@ pub fn build_agent_loop(
     // provider_reloader 注入已随凭据卡撤除（BUG-20261123-012）——
     // reload_provider 的消费方只剩专家/项目 spawn 预热闭包（shared.rs）。
     #[cfg(feature = "security")]
-    if let Some(broker) = crate::credential_broker::current() {
+    if let Some(broker) = crate::security::credential_broker::current() {
         agent_loop.set_credential_broker(broker);
     }
     // prompt-pack pro：描述档位与 system prompt 同一开关（启动装配型）。
@@ -673,7 +673,7 @@ pub fn build_agent_loop(
         // 三入口同源生效。
         if let Some(ref mgr) = shared.memory_manager {
             let cfg_snapshot = shared.config_store.handle().read().clone();
-            if let Some(gate) = crate::recall_gate::build_recall_gate(&cfg_snapshot) {
+            if let Some(gate) = crate::memory::recall_gate::build_recall_gate(&cfg_snapshot) {
                 mgr.set_recall_gate(gate);
             }
         }
@@ -718,8 +718,8 @@ pub fn build_agent_loop(
     #[cfg(all(feature = "board", feature = "cluster"))]
     if let Some(ref board_store) = shared.board_store {
         agent_loop.register_tool(
-            crate::board_issue_tool::TOOL_NAME.to_string(),
-            Box::new(crate::board_issue_tool::BoardIssueTool::new(
+            crate::board::issue_tool::TOOL_NAME.to_string(),
+            Box::new(crate::board::issue_tool::BoardIssueTool::new(
                 board_store.clone(),
                 shared.board_cluster.clone(),
                 shared.board_moderator_slot.clone(),
@@ -731,8 +731,8 @@ pub fn build_agent_loop(
         // EvidenceOnly/ReadOnly 白名单按名收窄供给；注册在这里意味着主对话
         // （big 档全量供给）也能按单号读项目档案——只读且围栏内，无害。
         agent_loop.register_tool(
-            crate::board_evidence_tool::TOOL_NAME.to_string(),
-            Box::new(crate::board_evidence_tool::BoardEvidenceTool::new(
+            crate::board::evidence_tool::TOOL_NAME.to_string(),
+            Box::new(crate::board::evidence_tool::BoardEvidenceTool::new(
                 board_store.clone(),
             )),
         );
@@ -754,8 +754,8 @@ pub fn build_agent_loop(
             .map(|b| b.discussion.wait_trace_comment)
             .unwrap_or(true);
         agent_loop.register_tool(
-            crate::board_wait_tool::TOOL_NAME.to_string(),
-            Box::new(crate::board_wait_tool::BoardWaitTool::new_with_trace(
+            crate::board::wait_tool::TOOL_NAME.to_string(),
+            Box::new(crate::board::wait_tool::BoardWaitTool::new_with_trace(
                 board_store.clone(),
                 "master",
                 board_wait_trace,
@@ -771,7 +771,7 @@ pub fn build_agent_loop(
     // 全名）+ declare 操作类型（声明式 ABAC——声明后安全 8 层照跑）。
     #[cfg(feature = "plugins-wasm")]
     if let Some(ref pm) = shared.plugin_manager {
-        let n = crate::plugin_bridge::register_plugin_tools(&mut agent_loop, pm);
+        let n = crate::plugins::plugin_bridge::register_plugin_tools(&mut agent_loop, pm);
         if n > 0 {
             info!("[AgentFactory] {} wasm plugin tool(s) registered", n);
         }
@@ -784,8 +784,8 @@ pub fn build_agent_loop(
     // 抖动）。主 agent 专属——项目 loop 不经此段（同 8c 边界）。
     #[cfg(feature = "plugins-wasm")]
     if let Some(ref pm) = shared.plugin_manager {
-        let gate = crate::plugin_bridge::read_runtime_config(&shared.home).takeover;
-        let n = crate::plugin_bridge::apply_takeovers(&agent_loop, pm, gate);
+        let gate = crate::plugins::plugin_bridge::read_runtime_config(&shared.home).takeover;
+        let n = crate::plugins::plugin_bridge::apply_takeovers(&agent_loop, pm, gate);
         if n > 0 {
             info!(
                 "[AgentFactory] {} builtin tool(s) taken over by wasm plugins",
@@ -827,14 +827,14 @@ pub fn build_agent_loop(
     #[cfg(feature = "plugins-wasm")]
     if let (Some(installer), Some(gate)) = (&shared.plugin_installer, &shared.plugin_install_gate) {
         agent_loop.register_tool(
-            crate::plugin_bootstrap::SEARCH_TOOL_NAME.to_string(),
-            Box::new(crate::plugin_bootstrap::PluginSearchTool::new(
+            crate::plugins::plugin_bootstrap::SEARCH_TOOL_NAME.to_string(),
+            Box::new(crate::plugins::plugin_bootstrap::PluginSearchTool::new(
                 workspace_dir.clone(),
             )),
         );
         agent_loop.register_tool(
-            crate::plugin_bootstrap::PROPOSE_TOOL_NAME.to_string(),
-            Box::new(crate::plugin_bootstrap::PluginProposeTool::new(
+            crate::plugins::plugin_bootstrap::PROPOSE_TOOL_NAME.to_string(),
+            Box::new(crate::plugins::plugin_bootstrap::PluginProposeTool::new(
                 workspace_dir.clone(),
                 installer.clone(),
                 gate.clone(),
@@ -854,8 +854,8 @@ pub fn build_agent_loop(
     #[cfg(feature = "goals")]
     {
         agent_loop.register_tool(
-            crate::goal_tool::GOAL_TOOL_NAME.to_string(),
-            Box::new(crate::goal_tool::GoalTool::new(
+            crate::goals::goal_tool::GOAL_TOOL_NAME.to_string(),
+            Box::new(crate::goals::goal_tool::GoalTool::new(
                 workspace_dir.clone(),
                 Some(shared.home.join("config.json")),
             )),
@@ -871,10 +871,10 @@ pub fn build_agent_loop(
     // 装载链（GatewayCtx 构造期 load_mail_plugin）先于本函数——注册判定
     // 无时序缺口；run/acp headless 不 load 插件 = 自然不注册。
     #[cfg(feature = "mail")]
-    if crate::mail_plugin_loader::plugin_handle().is_some() {
+    if crate::plugins::mail_plugin_loader::plugin_handle().is_some() {
         agent_loop.register_tool(
-            crate::mail_tool::TOOL_NAME.to_string(),
-            Box::new(crate::mail_tool::MailTool::new()),
+            crate::mail::mail_tool::TOOL_NAME.to_string(),
+            Box::new(crate::mail::mail_tool::MailTool::new()),
         );
         info!("[AgentFactory] mail tool registered (mail send/list/read)");
     }
@@ -1038,14 +1038,14 @@ pub fn build_agent_loop(
             forge.set_provider(Arc::new(bridge));
             // A 线行为回归执行器注入（同点级联到 pipeline 的回归闸）。
             let test_runner: Arc<dyn nemesis_forge::skill_tests::SkillTestRunner> = Arc::new(
-                crate::forge_test_runner::BotSkillTestRunner::new(shared.home.clone()),
+                crate::forge::forge_test_runner::BotSkillTestRunner::new(shared.home.clone()),
             );
             forge.set_skill_test_runner(test_runner.clone());
             // Stage 2 judge 层杂务模型回落链（与 CLI/WSAPI 的 judge 口径
             // 同源：judge_model → small_model → 主模型；chat 现场解析，
             // 模型热切即时生效）。
             forge.set_judge_caller(Arc::new(
-                crate::forge_test_runner::ChainJudgeCaller::new(
+                crate::forge::forge_test_runner::ChainJudgeCaller::new(
                     shared.home.clone(),
                     crate::common::workspace_path(&shared.home),
                 )
@@ -1058,7 +1058,7 @@ pub fn build_agent_loop(
             // 显式回落链覆盖——gateway 双入口（WSAPI cycle/手动）与 CLI
             // `forge learn run` 同一解析口径。
             forge.set_learn_caller(Arc::new(
-                crate::forge_test_runner::ChainLearnCaller::new(
+                crate::forge::forge_test_runner::ChainLearnCaller::new(
                     shared.home.clone(),
                     crate::common::workspace_path(&shared.home),
                 )
@@ -1074,7 +1074,7 @@ pub fn build_agent_loop(
             // B 线画像 sweep（OnceLock 一次守卫；enabled=false 时 sweep 内部 no-op）。
             // S8：反思通道的 LLM 调用同落 aux 账本（data_store 随任务带出）。
             // estop 闸同源注入（急停冻结 sweep——学习对话闸同语义覆盖面）。
-            crate::profile_service::ensure_sweep_spawned(
+            crate::forge::profile_service::ensure_sweep_spawned(
                 shared.home.clone(),
                 shared.data_store.clone(),
                 shared.estop.clone(),
@@ -1178,10 +1178,11 @@ pub fn build_agent_loop(
     // 零装桥，槽维持内置哨兵）。
     #[cfg(feature = "plugins-wasm")]
     if let Some(ref pm) = shared.plugin_manager {
-        pm.set_invoker(Arc::new(crate::plugin_bridge::GatewayHostInvoker::new(
-            &agent_loop,
-        )));
-        let np = crate::plugin_bridge::register_policy_bridges(&agent_loop, pm, &shared.estop);
+        pm.set_invoker(Arc::new(
+            crate::plugins::plugin_bridge::GatewayHostInvoker::new(&agent_loop),
+        ));
+        let np =
+            crate::plugins::plugin_bridge::register_policy_bridges(&agent_loop, pm, &shared.estop);
         if np > 0 {
             info!("[AgentFactory] {} wasm loop policy point(s) bridged", np);
         }

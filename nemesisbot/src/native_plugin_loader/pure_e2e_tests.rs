@@ -170,7 +170,7 @@ fn pure_track_stranger_dll_is_listed_not_loaded() {
     // 不装」面）——纯轨循环零候选零装载。
     let outcomes = load_pure_track(&fx.config_dir, &fx.workspace, "{}", &fx.exe_dir);
     assert!(outcomes.is_empty(), "非纯轨命名不进候选: {outcomes:?}");
-    let unrecognized = crate::native_plugins::scan_unrecognized(&fx.exe_dir);
+    let unrecognized = crate::plugins::native_plugins::scan_unrecognized(&fx.exe_dir);
     assert!(
         unrecognized
             .iter()
@@ -246,7 +246,7 @@ fn pure_track_scan_candidates_require_valid_bare_name() {
     ] {
         std::fs::write(exe_dir.join("plugins").join(name), b"").unwrap();
     }
-    let cands = crate::native_plugins::scan_pure_candidates(&exe_dir);
+    let cands = crate::plugins::native_plugins::scan_pure_candidates(&exe_dir);
     let names: Vec<_> = cands.iter().map(|(_, b)| b.as_str()).collect();
     assert_eq!(names, vec!["ok-name_1"], "形态闸过滤: {cands:?}");
     let _ = std::fs::remove_dir_all(&base);
@@ -270,7 +270,7 @@ fn pure_payload_json_derives_loaded_and_unloaded_faces() {
         "前置装载: {:?}",
         outcomes[0]
     );
-    let payload = crate::native_plugins::native_payload_json(&fx.config_dir, &fx.exe_dir);
+    let payload = crate::plugins::native_plugins::native_payload_json(&fx.config_dir, &fx.exe_dir);
     let loaded = payload["pure"]["loaded"].as_array().unwrap();
     assert_eq!(loaded.len(), 1, "纯轨装载条目唯一: {loaded:?}");
     assert_eq!(loaded[0]["id"], "plugin_purefixture");
@@ -295,7 +295,7 @@ fn pure_payload_json_derives_loaded_and_unloaded_faces() {
     // 停用态：卸注册表 + 键 false → unloaded 面（文件名条目，无前缀无工具）。
     registry().write().remove("plugin_purefixture");
     set_enabled_key(&fx.config_dir, "plugin_purefixture", false).unwrap();
-    let payload = crate::native_plugins::native_payload_json(&fx.config_dir, &fx.exe_dir);
+    let payload = crate::plugins::native_plugins::native_payload_json(&fx.config_dir, &fx.exe_dir);
     assert!(
         payload["pure"]["loaded"].as_array().unwrap().is_empty(),
         "已卸不进 loaded 面"
@@ -315,7 +315,8 @@ fn pure_payload_json_derives_loaded_and_unloaded_faces() {
         eprintln!("SKIP: 纯轨夹具 DLL 未构建（plugins/fixture-pure-plugin）");
         return;
     };
-    let payload = crate::native_plugins::native_payload_json(&fx2.config_dir, &fx2.exe_dir);
+    let payload =
+        crate::plugins::native_plugins::native_payload_json(&fx2.config_dir, &fx2.exe_dir);
     let unloaded = payload["pure"]["unloaded"].as_array().unwrap();
     assert_eq!(unloaded.len(), 1, "{unloaded:?}");
     assert_eq!(unloaded[0]["switch_state"], "absent");
@@ -325,7 +326,8 @@ fn pure_payload_json_derives_loaded_and_unloaded_faces() {
         "plugin_fixture".to_string(),
         super::tests::registry_entry("plugin_fixture"),
     );
-    let payload = crate::native_plugins::native_payload_json(&fx2.config_dir, &fx2.exe_dir);
+    let payload =
+        crate::plugins::native_plugins::native_payload_json(&fx2.config_dir, &fx2.exe_dir);
     let loaded = payload["pure"]["loaded"].as_array().unwrap();
     assert!(
         loaded.iter().all(|e| e["id"] != "plugin_fixture"),

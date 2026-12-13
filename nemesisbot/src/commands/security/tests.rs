@@ -5,7 +5,7 @@
 #![allow(clippy::await_holding_lock)]
 
 use super::*;
-use crate::security_setup::parse_chains;
+use crate::security::security_setup::parse_chains;
 
 // -------------------------------------------------------------------------
 // 预览路径臂语义组（BUG-20261109-013 回归锁）：preview_path_match 薄委托

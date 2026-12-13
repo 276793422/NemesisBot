@@ -233,6 +233,17 @@ impl DlpEngine {
                 {
                     continue;
                 }
+                // 看板资产 bundle 协议字段豁免（2026-12-12 U5 图像全链
+                // 回归；credential 豁免表同源 helper）：匹配段落在 bundle
+                // JSON 对象内（含 `asset_token` 取货凭据与对象内 ip/phone
+                // 类命中）或紧邻前缀 `asset_` + 整体含 `"asset_ref"` =
+                // AssetTokenBundle 协议载荷（设计内传输字段）——脱敏即
+                // 物理打断资产交付链（bundle JSON 截断 → A 端 serde 解析
+                // 失败 → 评审静默回落文本线 → 资产永不取回）。仅静态
+                // 规则臂：动态规则是用户显式意图，不一揽子豁免。
+                if exemptions::is_asset_bundle_exempt_span(&scan_text, mat.start(), mat.end()) {
+                    continue;
+                }
                 // Post-match validator (Luhn / ID checksum): demote to Low if it fails,
                 // killing "right format, not a real number" false positives.
                 let confidence = match rule.validator {
@@ -359,6 +370,13 @@ impl DlpEngine {
                         .re
                         .is_match(&nemesis_config::vault_ref::strip_reference_forms(matched))
                 {
+                    continue;
+                }
+                // 看板资产 bundle 协议字段 span 不进替换集（2026-12-12
+                // U5 图像全链回归；scan_text 同源豁免、vault 引用 span
+                // 同款先例）：真实秘密与 bundle 混排触发改写时 bundle
+                // 仍逐字节保真。动态规则臂不豁免（用户显式意图）。
+                if exemptions::is_asset_bundle_exempt_span(text, m.start(), m.end()) {
                     continue;
                 }
                 // db_connection 占位符豁免与 scan_text 同源同语义（2026-11-11

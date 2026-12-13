@@ -238,3 +238,24 @@ fn clean_output_writes_no_audit_record() {
     let chain = std::fs::read_to_string(&chain_path).unwrap_or_default();
     assert!(!chain.contains("tool.output."), "干净输出零台账：{chain}");
 }
+
+#[test]
+fn board_asset_bundle_passes_rescan_intact() {
+    // 2026-12-12 U5 图像全链回归：完整 bundle 在凭据+DLP 双复扫下必须
+    // 逐字节直通（修前实证 DLP rescan redacted count=5 截断 JSON → A 端
+    // serde 解析失败 → 评审静默回落文本线）。ip/phone 类 observe 档命中
+    // 允许在（redacted=false 不改写），enforcing 档必须为零。
+    let scanner = CredentialScanner::new(true, "block");
+    let engine = DlpEngine::with_config(DlpConfig::default());
+    let bundle = r#"{"asset_ref":"ui.png","asset_token":"a3f9c2e81b7d4f6a9c0e5b8d2f4a6c8e1d5b","expires_at":1797092503,"node_url":"http://127.0.0.1:37305","node_id":"node-laptop-mbrq578q","sha256":"3220fc9e1a8b4c2d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5","size":69}"#.to_string();
+    let (out, hits) = rescan_pair(Some(&scanner), Some(&engine), "board_asset", bundle.clone());
+    assert_eq!(out, bundle, "bundle 必须双复扫逐字节直通: {out}");
+    assert!(
+        !out.contains("输出已脱敏"),
+        "bundle 直通不得附脱敏尾注: {out}"
+    );
+    assert!(
+        hits.iter().all(|h| !h.redacted),
+        "不得出现 enforcing 摘要（redacted=true 即破坏链路）: {hits:?}"
+    );
+}

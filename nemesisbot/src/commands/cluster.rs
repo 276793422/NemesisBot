@@ -1320,7 +1320,9 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
 /// 信任簿段照常展示）、enable 诚实报错（显式意志不降级，与 `quic keygen`
 /// 同口径）。
 async fn run_roaming(action: RoamingAction, home: &Path) -> Result<()> {
-    use crate::roaming_plugin_loader::{RoamingLoadOutcome, load_roaming_plugin, relay_init_json};
+    use crate::plugins::roaming_plugin_loader::{
+        RoamingLoadOutcome, load_roaming_plugin, relay_init_json,
+    };
     use nemesis_cluster::roaming::plugin_bridge::{self, BridgeOutcome};
     use nemesis_cluster::roaming::roaming_key_path;
     use nemesis_cluster::roaming::trust::{TrustBook, trust_book_path};

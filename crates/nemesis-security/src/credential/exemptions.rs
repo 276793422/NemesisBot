@@ -501,6 +501,9 @@ enum Pred {
     Rfc7617Basic,
     /// secret 引号值复合豁免（PEM 臂 + 模板对 + SCREAMING + 全同 + 词表）。
     TutorialSecretValue,
+    /// 看板资产引用束协议字段（AssetTokenBundle.asset_token——设计内取货
+    /// 凭据，脱敏即打断资产交付链；见 [`is_asset_bundle_protocol_token`]）。
+    AssetBundleProtocol,
     /// PEM 格式示意（窗口无真实 base64 体）。
     PemIllustration,
     /// SA JSON 模板骨架（整体内容上下文闸）。
@@ -709,6 +712,13 @@ static EXEMPTIONS: &[Exemption] = &[
         pred: Pred::TutorialSecretValue,
         why: "引号值占位五臂：PEM 示意 / 模板对 / SCREAMING / 全同 / 词表（三次横扫批基线 + 五批扩臂）",
     },
+    Exemption {
+        rules: &["secret_assignment"],
+        extract: Extract::WholeMatch,
+        pred: Pred::AssetBundleProtocol,
+        why: "看板 AssetTokenBundle.asset_token = 设计内取货凭据（HMAC+过期），\
+              脱敏即物理打断资产交付链（2026-12-12 U5 图像全链回归）",
+    },
     // ── gcp / PEM 上下文闸 ──
     Exemption {
         rules: &["gcp_service_account"],
@@ -824,5 +834,121 @@ fn evaluate(e: &Exemption, ctx: &ExemptionCtx) -> bool {
         Pred::TutorialSecretValue => value.is_some_and(|v| is_placeholder_secret_value(&v)),
         Pred::PemIllustration => is_pem_illustration(ctx.window, ctx.match_end),
         Pred::TemplateServiceAccount => is_template_service_account_json(ctx.whole),
+        Pred::AssetBundleProtocol => is_asset_bundle_protocol_token(ctx),
     }
+}
+
+/// bundle 协议字段判据常数：键名残余前缀 + bundle 语境锚。
+const ASSET_KEY_PREFIX: &str = "asset_";
+const ASSET_BUNDLE_CONTEXT: &str = "\"asset_ref\"";
+
+/// 看板资产引用束 JSON 对象跨度定位（DLP 双面 span 过滤的判定基座）：
+/// 以 `"asset_ref"` 协议锚定位，向前回溯最近 `{`、向后引号感知花括号
+/// 配对展开对象边界。多 bundle（一次交付多图）逐一锚定。锚前跨界
+/// （`{` 与锚之间已有 `}`）= 锚属更外层结构，跳过该锚。
+fn asset_bundle_object_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    if !text.contains(ASSET_BUNDLE_CONTEXT) {
+        return spans;
+    }
+    let bytes = text.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find(ASSET_BUNDLE_CONTEXT) {
+        let anchor = search_from + rel;
+        search_from = anchor + ASSET_BUNDLE_CONTEXT.len();
+        let Some(obj_start) = text[..anchor].rfind('{') else {
+            continue;
+        };
+        if text[obj_start..anchor].contains('}') {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut i = obj_start;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                if b == b'"' && !escaped_quote(bytes, i) {
+                    in_str = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_str = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        if i < bytes.len() {
+            spans.push((obj_start, i + 1));
+        }
+    }
+    spans
+}
+
+/// 引号是否被转义（前置反斜杠连续段奇偶 parity；serde 序列化值不含
+/// 裸引号，防御转义形态误配对）。
+fn escaped_quote(bytes: &[u8], i: usize) -> bool {
+    let mut n = 0usize;
+    let mut j = i;
+    while j > 0 && bytes[j - 1] == b'\\' {
+        n += 1;
+        j -= 1;
+    }
+    n % 2 == 1
+}
+
+/// DLP 双面 bundle 豁免单一入口：匹配段整体落在 bundle JSON 对象内
+/// （协议载荷整体不进 DLP 判定/替换集——`asset_token` 之外的 ip/phone
+/// 类 Low 规则对 `node_url`/`expires_at` 的命中同样会截断 JSON，
+/// U5 复跑实证），或匹配段紧邻前缀恰为 `asset_` 且整体含 bundle 语境
+/// （对象定位失效形态的 belt-and-suspenders 臂）。`start`/`end` =
+/// 匹配段字节偏移。
+pub(crate) fn is_asset_bundle_exempt_span(text: &str, start: usize, end: usize) -> bool {
+    if text
+        .get(..start)
+        .is_some_and(|p| p.ends_with(ASSET_KEY_PREFIX))
+        && text.contains(ASSET_BUNDLE_CONTEXT)
+    {
+        return true;
+    }
+    asset_bundle_object_spans(text)
+        .into_iter()
+        .any(|(s, e)| start >= s && end <= e)
+}
+
+/// 看板资产引用束协议字段豁免（2026-12-12 U5 图像全链回归）：
+/// AssetTokenBundle 的 `asset_token` 是设计内取货凭据（HMAC + 过期秒，
+/// board_asset 网关面授权），唯一传输路径 = worker publish 工具输出文本
+/// → LLM 原样内嵌交付评论 → A 端 `extract_image_bundles_from` serde
+/// 解析。脱敏它会从中间截断 JSON（`"asset_[REDACTED…],`）→ bundle 解析
+/// 失败 → 评审静默回落文本线 → A 端资产文件永不取回（U5 失败签名）。
+/// DLP 引擎同机理同修（`dlp.rs` 双面消费 [`is_asset_bundle_exempt_span`]）
+/// ——L4 修干净后完整 bundle 会流到 agent loop 出侧复扫 / gateway 出站桥
+/// 的 DLP 面，`secret_token_assignment`/`generic_hex_key` 同样从 `token`
+/// 词中段命中（U5 复跑实证：DLP rescan redacted count=5）。
+///
+/// 双闸判据（精度边界）：
+/// 1. 前缀闸——匹配段紧邻前缀恰为 `asset_`。keyed 规则键名无引号臂从
+///    `token` 词中段吃起（`"asset_token":"…"` 的匹配段 = `token":"…"`），
+///    match_start 前即键名残余。match_start = match_end - full.len()：
+///    scan 面 window==content 恒准；redact 面 match_end 与累积串
+///    （window）对齐，同式恒准。极端错位最坏 = 豁免失效回落拦截现状，
+///    不构成安全洞。
+/// 2. 语境闸——whole 含 `"asset_ref"`（bundle JSON 首字段；contains
+///    判定对前序规则打码的偏移漂移免疫）。裸 `asset_token = "真值"`
+///    无 bundle 语境仍照常拦截。
+pub(crate) fn is_asset_bundle_protocol_token(ctx: &ExemptionCtx) -> bool {
+    let match_start = ctx.match_end.saturating_sub(ctx.full.len());
+    ctx.window
+        .get(..match_start)
+        .is_some_and(|prefix| prefix.ends_with(ASSET_KEY_PREFIX))
+        && ctx.whole.contains(ASSET_BUNDLE_CONTEXT)
 }

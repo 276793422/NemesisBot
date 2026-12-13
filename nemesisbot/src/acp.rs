@@ -1268,9 +1268,10 @@ impl SessionFactory for RealSessionFactory {
             );
             // vault：`vault:<alias>` 解析器同点注入。
             #[cfg(feature = "security")]
-            crate::vault_runtime::install(&self.home);
+            crate::security::vault_runtime::install(&self.home);
             // 主闸裁决已内聚（off 档批）：内部读 raw config.json。
-            let security_plugin = crate::security_setup::build_security_plugin(&self.home).await;
+            let security_plugin =
+                crate::security::security_setup::build_security_plugin(&self.home).await;
 
             // 专家模式策略现读源（agents.experts fresh-read；ConfigStore
             // 会 move config_path，先 clone）。
@@ -1284,7 +1285,8 @@ impl SessionFactory for RealSessionFactory {
             // 出口不是专家旁路。专家定义跟随会话 workspace（cwd，与下方
             // workspace 字段同根）；先借后移，字段求值序借用合法。
             let experts_store = Arc::new(
-                crate::experts_store::ExpertsStore::new(&cwd).with_config_path(experts_config_path),
+                crate::board::experts_store::ExpertsStore::new(&cwd)
+                    .with_config_path(experts_config_path),
             );
             // 会话错误记录（v1 纯追加旁路，与 gateway/run 同源装配）。
             let se_enabled = cfg
@@ -1435,7 +1437,7 @@ impl PromptDriver for LoopDriver {
             // Ready → 热空转烧 CPU 直到 run 结束，BUG-20261117-060），
             // 也不能在 handler 体里 pending 挂起——select 进入 handler
             // 后只 poll handler，其他分支（handle）会被饿死成永久死锁。
-            // （local_dispatch::wait_estop 的 pending 挂起之所以成立，
+            // （crate::board::local_dispatch::wait_estop 的 pending 挂起之所以成立，
             // 是它作为**分支表达式**只挂自己那条臂。）
             let mut rx_closed = false;
             let events = loop {
@@ -1468,7 +1470,7 @@ impl PromptDriver for LoopDriver {
             // future 结束、sink drop、泵排尽退出，顺序即「update 先于响应」）。
             // drain_residual 穿透 Lagged：环形缓冲被覆盖时尾部事件仍可读，
             // 不在首个 Lagged 处提前终止把配对 tool_end 整体丢弃。
-            for ev in crate::event_drain::drain_residual(&mut rx) {
+            for ev in crate::session::event_drain::drain_residual(&mut rx) {
                 if let Some(u) = map_hook_event(&ev) {
                     let _ = sink.send(u).await;
                 }

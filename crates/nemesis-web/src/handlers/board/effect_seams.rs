@@ -169,3 +169,36 @@ pub fn criteria_resume(req: CriteriaResumeRequest) -> Result<(), String> {
         .ok_or_else(|| "标准确认续跑效果面未装配（gateway 未安装 board 效果层）".to_string())?;
     f(req)
 }
+
+// ---------------------------------------------------------------------------
+// S5（编排框架批1 ①，2026-12-11）：项目创建编排挂点（web→bot）。
+// 触发点 = project.create 响应体 out 组装完、auto_start 分支之前——流程
+// 先把项目置入自己的初始环节，自动开工发起的拆解链才会在流程闸（挂点②）
+// 看到正确的环节态。槽空 = **no-op Ok(())**（与 S1-S4 的诚实 Err 刻意不同）：
+// 项目创建不能依赖 bot 装配——无流程层的形态（board-only / 测试）今天就能
+// 建项目，必须继续能。
+// ---------------------------------------------------------------------------
+
+/// S5 请求体：落库 + 脚手架完成后的项目 id。
+pub struct ProjectCreatedRequest {
+    pub project_id: i64,
+}
+
+pub type ProjectCreatedFn = dyn Fn(ProjectCreatedRequest) -> Result<(), String> + Send + Sync;
+
+static PROJECT_CREATED: std::sync::LazyLock<
+    parking_lot::RwLock<Option<std::sync::Arc<ProjectCreatedFn>>>,
+> = std::sync::LazyLock::new(|| parking_lot::RwLock::new(None));
+
+/// 安装 S5 实现（gateway 装配期调用；无条件覆盖——测试可替换）。
+pub fn install_project_created(f: std::sync::Arc<ProjectCreatedFn>) {
+    *PROJECT_CREATED.write() = Some(f);
+}
+
+/// S5：项目创建编排挂点。槽空 = no-op `Ok(())`（见分节文档头）。
+pub fn project_created(req: ProjectCreatedRequest) -> Result<(), String> {
+    let Some(f) = PROJECT_CREATED.read().clone() else {
+        return Ok(());
+    };
+    f(req)
+}

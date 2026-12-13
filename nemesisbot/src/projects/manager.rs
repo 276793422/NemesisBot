@@ -375,7 +375,7 @@ impl ProjectLoopManager {
         // 注册（触发期自检——VM 档是 agents 表运行期属性，非 VM 项目零开销
         // 穿越；supervisor 未装配时同样零开销穿越）。
         #[cfg(feature = "vm")]
-        agent_loop.add_lifecycle_hook(std::sync::Arc::new(crate::vm_sync::VmCommitHook {
+        agent_loop.add_lifecycle_hook(std::sync::Arc::new(crate::vm::vm_sync::VmCommitHook {
             project_id: entry.id.clone(),
             project_path: entry.path.clone(),
             main_workspace: self.main_workspace.clone(),
@@ -702,7 +702,7 @@ impl ProjectLoopManager {
     }
 
     /// 开工闸：项目档位为 vm 时，消息投递前做「宿主变更清单 + 嫌疑
-    /// 文件三方对比 + 批量推进」（[`crate::vm_sync::open_work_gate`]——
+    /// 文件三方对比 + 批量推进」（[`crate::vm::vm_sync::open_work_gate`]——
     /// 基线在册且宿主无变更 = 零传输直通；首次 = 开工全量同步，分钟级
     /// 一次性成本； ④ 的开工闸语义——**轮边界批量对齐**，不做透明
     /// 按需 fill）。双改冲突（宿主≠基线且 VM≠基线）原样上抛，由
@@ -735,7 +735,7 @@ impl ProjectLoopManager {
         else {
             return GateVerdict::Pass; // 见函数文档：交「项目不可用」原语义
         };
-        match crate::vm_sync::open_work_gate(
+        match crate::vm::vm_sync::open_work_gate(
             &self.main_workspace,
             pid,
             &entry.path,
@@ -746,7 +746,7 @@ impl ProjectLoopManager {
         .await
         {
             Ok(gate) => match gate {
-                crate::vm_sync::GateSync::Fresh(report) => {
+                crate::vm::vm_sync::GateSync::Fresh(report) => {
                     info!(
                         project = %pid,
                         files = report.files,
@@ -756,7 +756,7 @@ impl ProjectLoopManager {
                     );
                     GateVerdict::Pass
                 }
-                crate::vm_sync::GateSync::Ready { synced_at_ms } => {
+                crate::vm::vm_sync::GateSync::Ready { synced_at_ms } => {
                     tracing::debug!(
                         project = %pid,
                         synced_at_ms,
@@ -764,7 +764,7 @@ impl ProjectLoopManager {
                     );
                     GateVerdict::Pass
                 }
-                crate::vm_sync::GateSync::Aligned { pushed, deleted } => {
+                crate::vm::vm_sync::GateSync::Aligned { pushed, deleted } => {
                     info!(
                         project = %pid,
                         pushed = pushed.len(),
@@ -775,7 +775,7 @@ impl ProjectLoopManager {
                     );
                     GateVerdict::Pass
                 }
-                crate::vm_sync::GateSync::Conflicts(files) => GateVerdict::Conflicts(files),
+                crate::vm::vm_sync::GateSync::Conflicts(files) => GateVerdict::Conflicts(files),
             },
             Err(e) => GateVerdict::Blocked(e),
         }
@@ -810,7 +810,7 @@ impl ProjectLoopManager {
         &self,
         msg: &InboundMessage,
         pid: &str,
-        files: Vec<crate::vm_sync::ConflictFile>,
+        files: Vec<crate::vm::vm_sync::ConflictFile>,
     ) {
         let name = self.display_label(pid, &msg.session_key);
         let payload = ConflictResolutionTask {
@@ -1409,7 +1409,7 @@ impl nemesis_web::handlers::projects::ProjectsBridge for ProjectLoopManager {
 enum GateVerdict {
     Pass,
     Blocked(String),
-    Conflicts(Vec<crate::vm_sync::ConflictFile>),
+    Conflicts(Vec<crate::vm::vm_sync::ConflictFile>),
 }
 
 /// 冲突审批卡超时（秒）。逐文件一卡，用户不答 = 整轮取消（不悄悄
@@ -1459,7 +1459,7 @@ pub(crate) fn conflict_options() -> Vec<String> {
 
 /// 冲突卡问题正文（自含：项目名 + 文件 + 双改事实）。
 #[cfg(feature = "vm")]
-pub(crate) fn conflict_question_text(name: &str, f: &crate::vm_sync::ConflictFile) -> String {
+pub(crate) fn conflict_question_text(name: &str, f: &crate::vm::vm_sync::ConflictFile) -> String {
     format!(
         "项目「{name}」双改冲突：文件 {} 在宿主与 VM 内都被修改（相对上次同步基线）。\
          选择如何处理这一个文件？",
@@ -1500,7 +1500,7 @@ struct ConflictResolutionTask {
     msg: InboundMessage,
     pid: String,
     name: String,
-    files: Vec<crate::vm_sync::ConflictFile>,
+    files: Vec<crate::vm::vm_sync::ConflictFile>,
     main_workspace: PathBuf,
     registry_path: PathBuf,
     question_slot: nemesis_agent::loop_tools::QuestionBrokerSlot,
@@ -1539,13 +1539,15 @@ async fn run_conflict_resolution(t: ConflictResolutionTask) {
 
     // 前置挂起（停车凭据先于裁决存在）+ 前置前快照（取消臂恢复用；
     // 过闸快照——不漏并发轮次条目）。
-    let pre_existing = crate::vm_sync::snapshot_diverged(&t.main_workspace, &t.pid).await;
+    let pre_existing = crate::vm::vm_sync::snapshot_diverged(&t.main_workspace, &t.pid).await;
     let entries: Vec<(String, String, String)> = t
         .files
         .iter()
         .map(|f| (f.rel.clone(), f.host_sha.clone(), f.vm_sha.clone()))
         .collect();
-    if let Err(e) = crate::vm_sync::park_diverged_files(&t.main_workspace, &t.pid, entries).await {
+    if let Err(e) =
+        crate::vm::vm_sync::park_diverged_files(&t.main_workspace, &t.pid, entries).await
+    {
         conflict_cancel_outbound(
             &t.bus,
             &t.msg,
@@ -1617,7 +1619,7 @@ async fn run_conflict_resolution(t: ConflictResolutionTask) {
                 // 常路径前置条目仍在，重申只是竞态补丁。
                 let entry = vec![(f.rel.clone(), f.host_sha.clone(), f.vm_sha.clone())];
                 if let Err(e) =
-                    crate::vm_sync::park_diverged_files(&t.main_workspace, &t.pid, entry).await
+                    crate::vm::vm_sync::park_diverged_files(&t.main_workspace, &t.pid, entry).await
                 {
                     tracing::warn!(
                         project = %t.pid,
@@ -1636,7 +1638,7 @@ async fn run_conflict_resolution(t: ConflictResolutionTask) {
                 // 撤销前置挂起（恢复前置前快照——状态无痕：下轮开工闸
                 // 重新检出重新问；更早轮次的遗留条目不受本轮影响）。
                 // 过在飞闸恢复（防与 commit 过滤读 / 并发 park 丢更新）。
-                if let Err(e) = crate::vm_sync::restore_diverged_snapshot(
+                if let Err(e) = crate::vm::vm_sync::restore_diverged_snapshot(
                     &t.main_workspace,
                     &t.pid,
                     &pre_existing,
@@ -1675,7 +1677,7 @@ async fn run_conflict_resolution(t: ConflictResolutionTask) {
         // 裁决期间环境变化：恢复前置前快照（同取消臂——不留本轮半裁决
         // 状态），诚实取消。过在飞闸恢复（同取消臂理由）。
         if let Err(e) =
-            crate::vm_sync::restore_diverged_snapshot(&t.main_workspace, &t.pid, &pre_existing)
+            crate::vm::vm_sync::restore_diverged_snapshot(&t.main_workspace, &t.pid, &pre_existing)
                 .await
         {
             tracing::warn!(
@@ -1696,7 +1698,7 @@ async fn run_conflict_resolution(t: ConflictResolutionTask) {
     let mut applied: Vec<String> = Vec::new();
     let mut failed: Vec<(String, String)> = Vec::new();
     for rel in &host_wins {
-        match crate::vm_sync::apply_conflict_host_wins(
+        match crate::vm::vm_sync::apply_conflict_host_wins(
             &t.main_workspace,
             &t.pid,
             &project_path,

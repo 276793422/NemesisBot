@@ -323,7 +323,7 @@ pub(super) fn build_shared_tool_config(
     // 复用，插件不重建）。SharedResources 里的 Arc 不销毁——进程级消费面
     // （出站 DLP 桥等）不受影响（诚实边界见档位计划 §2.2.1）。主 loop /
     // 集群 worker loop / 项目 loop 三路装配共用本函数 = 单点裁决。
-    let home_cfg_raw = crate::security_setup::read_home_config_raw(&shared.home);
+    let home_cfg_raw = crate::security::security_setup::read_home_config_raw(&shared.home);
     #[cfg(feature = "security")]
     let loop_security_plugin = if nemesis_config::resolve_security_enabled_raw(
         home_cfg_raw.as_ref(),
@@ -425,7 +425,7 @@ pub(super) fn build_shared_tool_config(
             // （热生效，与审批层同一开关同一判定）。
             editor_gate,
             // 目标系统文件保护（D-Q3 创建者二分；goals feature 裁剪 = None）。
-            goals_guard: crate::goals_engine::workspace_goals_guard(&workspace_dir),
+            goals_guard: crate::goals::goals_engine::workspace_goals_guard(&workspace_dir),
             // 审计面日志树保护：主 workspace 装配开启（logs/ 是系统观测面，
             // agent 工具写删族不得触碰）。
             protect_log_tree: true,
@@ -1355,24 +1355,24 @@ pub(crate) fn register_connector_governance(
     shared: &Arc<SharedResources>,
 ) {
     nemesis_security::types::declare_tool_operation(
-        crate::connector_tools::FIND_TOOL_NAME,
+        crate::flow::connector_tools::FIND_TOOL_NAME,
         nemesis_security::types::OperationType::Internal,
     );
     let connector_ws = shared.workspace_dir();
-    let find_tool = Arc::new(crate::connector_tools::ConnectorFindTool::new(
+    let find_tool = Arc::new(crate::flow::connector_tools::ConnectorFindTool::new(
         connector_ws.clone(),
     ));
     agent_loop.register_plugin_tool(
-        crate::connector_tools::FIND_TOOL_NAME.to_string(),
+        crate::flow::connector_tools::FIND_TOOL_NAME.to_string(),
         find_tool.clone(),
     );
-    let invoke_tool = Arc::new(crate::connector_tools::ConnectorInvokeTool::new(
+    let invoke_tool = Arc::new(crate::flow::connector_tools::ConnectorInvokeTool::new(
         connector_ws.clone(),
         shared.home.join("config.json"),
         shared.security_plugin.clone(),
     ));
     agent_loop.register_plugin_tool(
-        crate::connector_tools::INVOKE_TOOL_NAME.to_string(),
+        crate::flow::connector_tools::INVOKE_TOOL_NAME.to_string(),
         invoke_tool.clone(),
     );
     // 两个 connector 工具都要 loop 快照——invoke 解析镜像 op
@@ -1527,8 +1527,8 @@ pub(super) fn register_tools_and_mcp(
     // 不回落宿主——与 ToolFailed「绝不回落」语义同源）。
     if let Some(route) = persistent {
         all_tools.insert(
-            crate::browser_tool::TOOL_NAME.to_string(),
-            Box::new(crate::browser_tool::VmBrowserTool::new(
+            crate::vm::browser_tool::TOOL_NAME.to_string(),
+            Box::new(crate::vm::browser_tool::VmBrowserTool::new(
                 route.resolve.clone(),
             )),
         );
@@ -1719,10 +1719,10 @@ pub(super) fn memory_manager_for_data_dir(
     // 记忆投毒隔离：命名空间/项目域与主 workspace 同源双信号内容闸
     //（项目域不旁路）。
     #[cfg(feature = "security")]
-    crate::memory_content_gate::install_content_gate(&mgr, &shared.workspace_dir());
+    crate::memory::memory_content_gate::install_content_gate(&mgr, &shared.workspace_dir());
     // ② recall gate 随域挂（config 快照即取即放，guard 不跨 await）。
     let cfg_snapshot = shared.config_store.handle().read().clone();
-    if let Some(gate) = crate::recall_gate::build_recall_gate(&cfg_snapshot) {
+    if let Some(gate) = crate::memory::recall_gate::build_recall_gate(&cfg_snapshot) {
         mgr.set_recall_gate(gate);
     }
     Some(mgr)

@@ -31,6 +31,10 @@ use anyhow::Result;
 use nemesis_services::LifecycleService;
 use tracing::{error, info, warn};
 
+// 消费方对称门控（裁剪验证补）：全部消费点（磁盘水位 / 合规联动循环 /
+// 基线循环 / 降级泵 / 看板资产扫描）都在 Step 15 的 health 门内（含标
+// 注「恒开」的降级泵亦在 health 块内）——health-off 裁剪态此导入失活。
+#[cfg(feature = "health")]
 use super::shutdown::{terminal_cancel_token, terminal_loop_tick};
 
 use super::GatewayCtx;
@@ -54,7 +58,7 @@ pub(crate) struct ClusterHandoff {
     pub bridge_cluster_slot: Arc<std::sync::OnceLock<Arc<nemesis_cluster::cluster::Cluster>>>,
     #[cfg(feature = "cluster")]
     #[cfg_attr(not(all(feature = "board", feature = "cluster")), allow(dead_code))]
-    pub cluster_adapter: Option<Arc<crate::cluster_service::ClusterServiceAdapter>>,
+    pub cluster_adapter: Option<Arc<crate::cluster::cluster_service::ClusterServiceAdapter>>,
     #[cfg(feature = "cluster")]
     #[cfg_attr(not(all(feature = "board", feature = "cluster")), allow(dead_code))]
     pub cluster_arc_ref: Option<Arc<nemesis_cluster::cluster::Cluster>>,
@@ -682,7 +686,7 @@ pub(crate) async fn init_services(
             nemesis_security::alert::register_outlet(
                 "mail",
                 Arc::new(|event: &nemesis_security::SecurityAlertEvent| {
-                    crate::gateway_alert_mail::deliver(event);
+                    crate::mail::gateway_alert_mail::deliver(event);
                 }),
             );
             let hub_for_digest = web_server.event_hub().clone();
@@ -712,7 +716,7 @@ pub(crate) async fn init_services(
             // 时刻现解析，cluster 动态 start/stop）+ 出站 DLP 槽同源（审计
             // 链追加面 = security plugin 单例，Step 9b 已回填）。
             // （模块闸 = 本块闸：security × compliance 双闸，批 0 编译裁剪）
-            crate::security_response::install(
+            crate::security::security_response::install(
                 config_path.clone(),
                 common::workspace_path(&home),
                 #[cfg(feature = "board")]
@@ -1032,12 +1036,13 @@ pub(crate) async fn init_services(
                 // 无看板常态，诚实 (0,0)。
                 let verify_home = home.clone();
                 tokio::task::spawn_blocking(move || {
-                    let tool =
-                        crate::board_asset_tool::BoardAssetTool::new(verify_home.join("workspace"));
+                    let tool = crate::board::asset_tool::BoardAssetTool::new(
+                        verify_home.join("workspace"),
+                    );
                     // 崩溃孤儿 .part 先清（横扫四轮）：进行中的下载 mtime
                     // 新鲜不受影响，残留按 24h 闸摘除后再做实体核验。
                     let stale_parts =
-                        tool.sweep_stale_parts(crate::board_asset_tool::PART_STALE_TTL);
+                        tool.sweep_stale_parts(crate::board::asset_tool::PART_STALE_TTL);
                     match tool.verify_cached_assets() {
                         Ok((checked, quarantined)) if quarantined > 0 => {
                             warn!(
@@ -1263,7 +1268,7 @@ pub(crate) async fn init_services(
             }
             let rpc_server = c.rpc_server()?.clone();
             let rpc_client = c.rpc_client_arc()?;
-            let dev = std::sync::Arc::new(crate::bridge_rpc::DeviceBridgeRpc::new(
+            let dev = std::sync::Arc::new(crate::cluster::bridge_rpc::DeviceBridgeRpc::new(
                 rpc_server,
                 c.node_id().to_string(),
                 // 三期：member_sync 成员合并进本地 registry（桥成员
@@ -1274,12 +1279,12 @@ pub(crate) async fn init_services(
             Some(dev)
         });
         #[cfg(not(feature = "cluster"))]
-        let device_bridge_rpc: Option<crate::bridge_client::BridgeRpcHandle> = None;
-        crate::bridge_client::spawn(crate::bridge_client::BridgeClientParams {
+        let device_bridge_rpc: Option<crate::cluster::bridge_client::BridgeRpcHandle> = None;
+        crate::cluster::bridge_client::spawn(crate::cluster::bridge_client::BridgeClientParams {
             relay_url: client.relay_url,
             token: client.token,
-            node_id: crate::bridge_client::hostname_node_id(),
-            name: crate::bridge_client::hostname(),
+            node_id: crate::cluster::bridge_client::hostname_node_id(),
+            name: crate::cluster::bridge_client::hostname(),
             version: crate::common::VERSION_INFO.version.to_string(),
             web_port: real_port as u16,
             access_token: client.access_token,

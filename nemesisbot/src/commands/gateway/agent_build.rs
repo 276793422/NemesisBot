@@ -46,7 +46,7 @@ pub(crate) struct AgentWiring {
     pub security_plugin: Option<()>,
     /// 插件安装审批晚绑槽（run_runtime 审批块 bind 真身）。
     #[cfg(feature = "plugins-wasm")]
-    pub plugin_gate: Option<Arc<crate::plugin_bridge::LateInstallApprover>>,
+    pub plugin_gate: Option<Arc<crate::plugins::plugin_bridge::LateInstallApprover>>,
     #[cfg(not(feature = "plugins-wasm"))]
     #[allow(dead_code)]
     pub plugin_gate: Option<()>,
@@ -102,12 +102,12 @@ pub(crate) async fn init_agent(
     // Step 9b: Create and inject SecurityPlugin if enabled.
     // Mirrors Go's SecurityPlugin registered via PluginManager in instance.go.
     // Keep a reference to the auditor so we can wire up the approval manager later.
-    // （devtool-upgrade）：装配逻辑原样迁往 `crate::security_setup`
+    // （devtool-upgrade）：装配逻辑原样迁往 `crate::security::security_setup`
     // （layer 开关 + DLP + 规则 + 审计日志 + scanner 链）——headless `run`
     // 与 gateway 共用同一构造，安全 9 层在无端口形态不降级。
     // 主闸裁决已内聚（off 档批 2026-12-02）：build_security_plugin 内部
     // 读 raw config.json 走 resolve_security_enabled_raw——level=off 恒关。
-    let security_plugin = crate::security_setup::build_security_plugin(&home).await;
+    let security_plugin = crate::security::security_setup::build_security_plugin(&home).await;
 
     // （扩展计划）：回填出站 DLP 闸槽——Step 9 出站桥创建早于本块，
     // 桥内逐消息查槽；装配前槽空 = 直通（此窗口不可能有出站流量）。
@@ -150,8 +150,8 @@ pub(crate) async fn init_agent(
     // 启动装载走 installer.load_all（无审批/无扫描——安装期已裁决）。
     #[cfg(feature = "plugins-wasm")]
     let (plugin_manager, plugin_gate, plugin_installer) = {
-        let gate = Arc::new(crate::plugin_bridge::LateInstallApprover::new(300));
-        match crate::plugin_bridge::build_plugin_stack(
+        let gate = Arc::new(crate::plugins::plugin_bridge::LateInstallApprover::new(300));
+        match crate::plugins::plugin_bridge::build_plugin_stack(
             &home,
             security_plugin.as_ref(),
             gate.clone(),
@@ -188,7 +188,7 @@ pub(crate) async fn init_agent(
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_default();
         nemesis_web::handlers::plugins::set_native_status_probe(Arc::new(move || {
-            crate::native_plugins::native_payload_json(&probe_config_dir, &probe_exe_dir)
+            crate::plugins::native_plugins::native_payload_json(&probe_config_dir, &probe_exe_dir)
         }));
     }
 
@@ -340,14 +340,16 @@ pub(crate) async fn init_agent(
         // 会话执行统计：聚合器订阅同一 broadcast（observe 侧消费
         // ToolStarted/ToolFinished/ApprovalRequested/ApprovalResolved 四事件），
         // Arc 同时挂在 SharedResources 供 web_server 读侧（sessions.stats）取用。
-        session_stats: Some(crate::session_stats::spawn_session_stats(&agent_event_tx)),
+        session_stats: Some(crate::session::session_stats::spawn_session_stats(
+            &agent_event_tx,
+        )),
         background_registry,
         // 专家子代理资源层（2026-11-13）：workspace/experts/ 目录即注册表
         //（scan-on-read 单一真相源）。spawn 工具名册面 + spawn 闭包执行面
         // 同一 store 注入；目录缺席 = 空名册常态（雇用后生效，无重启门槛）。
         experts: {
             let experts_store = Arc::new(
-                crate::experts_store::ExpertsStore::new(&home.join("workspace"))
+                crate::board::experts_store::ExpertsStore::new(&home.join("workspace"))
                     // 专家模式策略现读源（agents.experts fresh-read）。
                     .with_config_path(home.join("config.json")),
             );
@@ -408,7 +410,7 @@ pub(crate) async fn init_agent(
     // 一次性任务，不随 agent 重启泄；观察者事件泵仍在 loop 建成后挂。
     #[cfg(feature = "plugins-wasm")]
     if let Some(ref pm) = shared_resources.plugin_manager {
-        crate::plugin_bridge::spawn_estop_watcher(pm, &shared_resources.estop);
+        crate::plugins::plugin_bridge::spawn_estop_watcher(pm, &shared_resources.estop);
     }
 
     // 通用原生插件（C-ABI，Native Plugin ABI `np_` 契约）装配——P0 通用
@@ -439,7 +441,10 @@ pub(crate) async fn init_agent(
         );
         // v4 secret_get 宿主面（vault 背书）同点接线——同为进程级全局槽，
         // 同吃 LLM_SLOT_TEST_LOCK（后装覆盖先装的互踩面同形）。
-        crate::vault_runtime::install_native_plugin_secret_get(&home);
+        // security 门随 vault_runtime 模块（security-off 构建 = 解析器
+        // 不装，`vault:` 引用按模块文档诚实报「解析器未安装」）。
+        #[cfg(feature = "security")]
+        crate::security::vault_runtime::install_native_plugin_secret_get(&home);
     }
     #[cfg(not(test))]
     {
@@ -449,7 +454,8 @@ pub(crate) async fn init_agent(
             shared_resources.estop.clone(),
             shared_resources.data_store.clone(),
         );
-        crate::vault_runtime::install_native_plugin_secret_get(&home);
+        #[cfg(feature = "security")]
+        crate::security::vault_runtime::install_native_plugin_secret_get(&home);
     }
     for plugin in crate::native_plugin_loader::list_loaded() {
         #[cfg(feature = "security")]
@@ -485,11 +491,13 @@ pub(crate) async fn init_agent(
     // 模块随 security feature。
     #[cfg(feature = "security")]
     {
-        let broker = Arc::new(crate::credential_broker::WebCredentialBroker::new(
-            common::workspace_path(&home),
-            shared_resources.agent_event_tx.clone(),
-        ));
-        crate::credential_broker::install(broker.clone());
+        let broker = Arc::new(
+            crate::security::credential_broker::WebCredentialBroker::new(
+                common::workspace_path(&home),
+                shared_resources.agent_event_tx.clone(),
+            ),
+        );
+        crate::security::credential_broker::install(broker.clone());
         nemesis_web::handlers::credential::set_broker(broker);
         info!("[Gateway] Credential broker wired (auth credential card, B4)");
     }
@@ -564,7 +572,7 @@ pub(crate) async fn init_agent(
             nemesis_workflow::nodes::RealToolNodeExecutor::new_with_secure_executor(
                 workflow_tool_registry.clone(),
                 Arc::new(
-                    super::workflow_secure_executor::WorkflowSecureExecutor::new(
+                    crate::flow::workflow_secure_executor::WorkflowSecureExecutor::new(
                         board_moderator_loop.clone(),
                     ),
                 ),

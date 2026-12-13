@@ -22,7 +22,7 @@ pub async fn run(home: &Path) -> anyhow::Result<()> {
     );
     // vault：`vault:<alias>` 解析器同点注入。
     #[cfg(feature = "security")]
-    crate::vault_runtime::install(home);
+    crate::security::vault_runtime::install(home);
 
     crate::mcp_serve::run_server(home.to_path_buf())
         .await

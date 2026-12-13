@@ -76,12 +76,8 @@ impl TestConfig {
             i += 1;
         }
 
-        let ai_server_bin = ai_server_bin.unwrap_or_else(|| {
-            resolve_ai_server_bin().unwrap_or_else(|_| {
-                let root = resolve_project_root().unwrap_or_else(|_| PathBuf::from("."));
-                root.join("test-tools/TestAIServer/testaiserver.exe")
-            })
-        });
+        // 桩陈旧 = exit(2) 硬失败，绝不 fallback（BUG 2026-12-12 缴械教训）。
+        let ai_server_bin = ai_server_bin.unwrap_or_else(require_fresh_ai_server_bin);
         let gateway_bin = gateway_bin.unwrap_or_else(|| {
             resolve_nemesisbot_bin().unwrap_or_else(|_| {
                 let root = resolve_project_root().unwrap_or_else(|_| PathBuf::from("."));

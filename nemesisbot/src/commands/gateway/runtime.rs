@@ -54,11 +54,11 @@ use super::{open_browser, open_plugin_window};
 use crate::common;
 
 /// （2026-10-13） guardian judge 模型通道三级阶梯——批 2 2026-12-06
-/// 迁 `crate::security_setup`（pub(crate) 单一真相源；出侧审查器装配随批
+/// 迁 `crate::security::security_setup`（pub(crate) 单一真相源；出侧审查器装配随批
 /// 下沉 `bridges::attach_output_reviewer` 五入口工厂同源后，lane 不再是
 /// gateway runtime 私有件）。
 #[cfg(feature = "security")]
-use crate::security_setup::resolve_guardian_judge_lane;
+use crate::security::security_setup::resolve_guardian_judge_lane;
 
 /// PB-8/PB-9 门控三件入参打包（§4.2 B7）：字段双臂声明——真身随 feature
 /// 门，@not 臂空桩（Option<()> / ()）保持结构体全组合可构造；体内消费点
@@ -75,7 +75,7 @@ pub(crate) struct RuntimeHandoff {
     #[allow(dead_code)]
     pub health_server: (),
     #[cfg(feature = "cluster")]
-    pub cluster_adapter: Option<Arc<crate::cluster_service::ClusterServiceAdapter>>,
+    pub cluster_adapter: Option<Arc<crate::cluster::cluster_service::ClusterServiceAdapter>>,
     #[cfg(not(feature = "cluster"))]
     #[allow(dead_code)]
     pub cluster_adapter: (),
@@ -83,14 +83,14 @@ pub(crate) struct RuntimeHandoff {
     /// bind 真身 WebApprovalManager）。@not(security) 臂空桩——无 security
     /// 构建无审批面，AppState 槽保持 None（= AlwaysAllow 语义）。
     #[cfg(feature = "security")]
-    pub skills_install_gate: Option<Arc<crate::web_approval::LateWebSkillsGate>>,
+    pub skills_install_gate: Option<Arc<crate::approval::web_approval::LateWebSkillsGate>>,
     #[cfg(not(feature = "security"))]
     #[allow(dead_code)]
     pub skills_install_gate: (),
     /// W5-3：插件安装审批门（LateInstallApprover 槽；init_agent 建、installer
     /// 持有；run_runtime 审批块 bind 真身）。@not 臂空桩同上。
     #[cfg(feature = "plugins-wasm")]
-    pub plugin_install_gate: Option<Arc<crate::plugin_bridge::LateInstallApprover>>,
+    pub plugin_install_gate: Option<Arc<crate::plugins::plugin_bridge::LateInstallApprover>>,
     #[cfg(not(feature = "plugins-wasm"))]
     #[allow(dead_code)]
     pub plugin_install_gate: (),
@@ -176,7 +176,7 @@ pub(crate) async fn run_runtime(
     #[cfg(feature = "security")]
     if let Some(plugin) = security_plugin.as_ref()
         && let Some(chain) = plugin.audit_chain()
-        && let Some(sc) = crate::verify_policy::start_check()
+        && let Some(sc) = crate::security::verify_policy::start_check()
     {
         let (state, detail, key_fp) = match &sc.outcome {
             Some(o) => (
@@ -359,7 +359,7 @@ pub(crate) async fn run_runtime(
                 nemesis_security::approval_rules::load_rules,
             ));
             auditor.set_approval_rules(approval_rules_hot);
-            let web_mgr = Arc::new(crate::web_approval::WebApprovalManager::new(
+            let web_mgr = Arc::new(crate::approval::web_approval::WebApprovalManager::new(
                 shared_resources.agent_event_tx.clone(),
                 Some(approval_rules_path),
                 Some(shared_resources.home.clone()),
@@ -400,9 +400,9 @@ pub(crate) async fn run_runtime(
             // → ChannelApprovalManager（审批卡回发起对话 + /approve|/deny
             // 回执）。skill_manage / memory gate / responder 桥仍指 web_mgr
             // （那三处是 dashboard 语义），只有 auditor 的 manager 换组合。
-            let channel_mgr = Arc::new(crate::channel_approval::ChannelApprovalManager::new(
-                bus.clone(),
-            ));
+            let channel_mgr = Arc::new(
+                crate::approval::channel_approval::ChannelApprovalManager::new(bus.clone()),
+            );
             // watcher 装配走 spawn_watcher（订阅先于 spawn）：任务内订阅
             // 存在回执丢失窗口——窗口内的 /approve 被 broadcast 静默丢弃，
             // 用户批复等满超时被误拒（2026-09-08 全量实证根因）。
@@ -432,7 +432,7 @@ pub(crate) async fn run_runtime(
             // Batch 2 ③（BUG-C 2026-11-04）：IM 审批卡 estop 挂点句柄——
             // channel_mgr 即将 move 进组合管理器，先留克隆给下方 L07 watcher。
             let channel_mgr_estop = channel_mgr.clone();
-            let composite = crate::channel_approval::CompositeApprovalManager::new(
+            let composite = crate::approval::channel_approval::CompositeApprovalManager::new(
                 web_mgr.clone(),
                 channel_mgr,
             );
@@ -448,8 +448,8 @@ pub(crate) async fn run_runtime(
             if let Some(ref ca) = cluster_adapter {
                 let ask_cluster = ca.cluster().clone();
                 composite.set_board_notifier(std::sync::Arc::new(
-                    move |notice: &crate::channel_approval::BoardAskNotice| {
-                        crate::cluster_agent::spawn_board_ask_notice(
+                    move |notice: &crate::approval::channel_approval::BoardAskNotice| {
+                        crate::cluster::cluster_agent::spawn_board_ask_notice(
                             ask_cluster.clone(),
                             &notice.chat_id,
                             &notice.request_id,
@@ -461,7 +461,7 @@ pub(crate) async fn run_runtime(
                         );
                         // （2026-10-10 集群无人值守硬化） 跨节点批复桥——
                         // ask 上行登记 master（远程批复入口的数据源）。
-                        crate::remote_approval::spawn_remote_ask_register(
+                        crate::cluster::remote_approval::spawn_remote_ask_register(
                             ask_cluster.clone(),
                             notice,
                         );
@@ -550,7 +550,7 @@ pub(crate) async fn run_runtime(
                     let invoke_home = home.clone();
                     let invoke_handle = tokio::runtime::Handle::current();
                     match ask_cluster.register_rpc_handler(
-                        crate::connector_tools::INVOKE_TOOL_NAME,
+                        crate::flow::connector_tools::INVOKE_TOOL_NAME,
                         Box::new(move |payload| {
                             // ① 运行闸：config 现读（缺省 true；false = 诚实拒，
                             // 不做静默放行）。
@@ -613,7 +613,7 @@ pub(crate) async fn run_runtime(
                                 invoke_handle.block_on(async {
                                     let call = nemesis_agent::types::ToolCallInfo {
                                         id: format!("remote-{}", uuid::Uuid::new_v4()),
-                                        name: crate::connector_tools::INVOKE_TOOL_NAME.to_string(),
+                                        name: crate::flow::connector_tools::INVOKE_TOOL_NAME.to_string(),
                                         arguments: serde_json::json!({
                                             "connector": connector,
                                             "op": op,
@@ -661,7 +661,7 @@ pub(crate) async fn run_runtime(
                         Err(e) => warn!("[Gateway] connector_invoke handler note: {e}"),
                     }
                 }
-                Arc::new(crate::remote_approval::RemoteNotifyResponder::new(
+                Arc::new(crate::cluster::remote_approval::RemoteNotifyResponder::new(
                     web_mgr.clone(),
                     ask_cluster,
                 ))
@@ -800,7 +800,7 @@ pub(crate) async fn run_runtime(
             // 重新发卡要模型重新走到凭据点）。
             #[cfg(feature = "security")]
             {
-                let broker_for_estop = crate::credential_broker::current();
+                let broker_for_estop = crate::security::credential_broker::current();
                 let estop_for_cred = Arc::clone(&shared_resources.estop);
                 if let Some(broker) = broker_for_estop.as_ref()
                     && estop_for_cred.is_engaged()
@@ -1046,7 +1046,7 @@ pub(crate) async fn run_runtime(
                     }
                     // 接管面对账（2026-10-23 工具接管层）：disable/uninstall
                     // 后声明面接管就地解除回内置（幂等；无声明 = 空转）。
-                    crate::plugin_bridge::reconcile_takeover_event(
+                    crate::plugins::plugin_bridge::reconcile_takeover_event(
                         &loop_arc,
                         &pm_for_hook,
                         &home_for_takeover,
@@ -1066,7 +1066,7 @@ pub(crate) async fn run_runtime(
                         "[WasmPlugin] tool sync: meta gone for slug={} (uninstalled mid-flight?)",
                         ev.slug
                     );
-                    crate::plugin_bridge::reconcile_takeover_event(
+                    crate::plugins::plugin_bridge::reconcile_takeover_event(
                         &loop_arc,
                         &pm_for_hook,
                         &home_for_takeover,
@@ -1074,16 +1074,16 @@ pub(crate) async fn run_runtime(
                     );
                     return;
                 };
-                let bridge = Arc::new(crate::plugin_bridge::PluginToolBridge::new(
+                let bridge = Arc::new(crate::plugins::plugin_bridge::PluginToolBridge::new(
                     meta,
                     pm_for_hook.clone(),
                 ));
                 let actual = loop_arc.register_plugin_tool(ev.tool_name.clone(), bridge);
                 // 空/未知 operation-type → None = 不声明（dispatch 时未注册
                 // 名 fail-closed CRITICAL，与启动装载同一映射同一语义）。
-                if let Some(op) =
-                    crate::plugin_bridge::PluginToolBridge::map_operation(&ev.operation_type)
-                {
+                if let Some(op) = crate::plugins::plugin_bridge::PluginToolBridge::map_operation(
+                    &ev.operation_type,
+                ) {
                     nemesis_security::types::declare_tool_operation(&actual, op);
                 }
                 // （实例级权限）配套声明资源实例身份 `plugin:<slug>`——
@@ -1096,7 +1096,7 @@ pub(crate) async fn run_runtime(
                 info!("[WasmPlugin] tool hot-registered: {actual}");
                 // 接管面对账：enable/升级装载后按 manifest 声明 wrap 对应
                 // 内置工具（幂等——已在管则只翻开关位）。
-                crate::plugin_bridge::reconcile_takeover_event(
+                crate::plugins::plugin_bridge::reconcile_takeover_event(
                     &loop_arc,
                     &pm_for_hook,
                     &home_for_takeover,
@@ -1131,16 +1131,16 @@ pub(crate) async fn run_runtime(
                 let take = |p: PolicyPoint| pm_for_policy.policy_owner(p).is_some();
                 // compact 点
                 if take(PolicyPoint::Compact) {
-                    loop_arc.set_compact_policy(Arc::new(crate::plugin_bridge::PolicyBridge::new(
-                        pm_for_policy.clone(),
-                    )));
+                    loop_arc.set_compact_policy(Arc::new(
+                        crate::plugins::plugin_bridge::PolicyBridge::new(pm_for_policy.clone()),
+                    ));
                 } else {
                     loop_arc.set_compact_policy(Arc::new(BuiltinCompactPolicy));
                 }
                 // judge-final 点
                 if take(PolicyPoint::FinalJudge) {
                     loop_arc.set_final_judge_policy(Arc::new(
-                        crate::plugin_bridge::PolicyBridge::new(pm_for_policy.clone()),
+                        crate::plugins::plugin_bridge::PolicyBridge::new(pm_for_policy.clone()),
                     ));
                 } else {
                     loop_arc.set_final_judge_policy(Arc::new(BuiltinFinalJudgePolicy));
@@ -1148,7 +1148,7 @@ pub(crate) async fn run_runtime(
                 // validation 点
                 if take(PolicyPoint::Validation) {
                     loop_arc.set_validation_policy(Arc::new(
-                        crate::plugin_bridge::PolicyBridge::new(pm_for_policy.clone()),
+                        crate::plugins::plugin_bridge::PolicyBridge::new(pm_for_policy.clone()),
                     ));
                 } else {
                     loop_arc.set_validation_policy(Arc::new(BuiltinValidationPolicy));
@@ -1171,7 +1171,7 @@ pub(crate) async fn run_runtime(
     // doom-loop escalation 审批卡（agents.doom_loop_approval，默认关）与
     // question 工具共用同一提问通路与作答 UI，不新造审批协议。
     {
-        let broker = Arc::new(crate::question_broker::WebQuestionBroker::new(
+        let broker = Arc::new(crate::approval::question_broker::WebQuestionBroker::new(
             shared_resources.agent_event_tx.clone(),
         ));
         *shared_resources.question_slot.write() = Some(broker.clone());
@@ -1364,24 +1364,28 @@ pub(crate) async fn run_runtime(
                             // find_plugin_library_in 查找加载（gateway 侧无从
                             // 定点），闸验对象与装载对象恒同文件（native_plugins
                             // 模块文档两档契约第二档）。
-                            match crate::native_plugins::gate_load(
+                            match crate::plugins::native_plugins::gate_load(
                                 &open_dash_cfg_dir,
                                 nemesis_config::plugins_native::NativePluginId::PluginUi,
                             ) {
-                                crate::native_plugins::GateOutcome::Allow { .. } => {
+                                crate::plugins::native_plugins::GateOutcome::Allow { .. } => {
                                     info!("[Gateway] Internal command: open_dashboard");
                                     let _ = open_plugin_window(&pm, "dashboard", &url, &token);
                                 }
-                                crate::native_plugins::GateOutcome::DisabledBySwitch => info!(
-                                    "[Gateway] open_dashboard 忽略：plugin_ui 已停用（本地插件库开关）"
-                                ),
-                                crate::native_plugins::GateOutcome::BlockedBySignature(d) => {
+                                crate::plugins::native_plugins::GateOutcome::DisabledBySwitch => {
+                                    info!(
+                                        "[Gateway] open_dashboard 忽略：plugin_ui 已停用（本地插件库开关）"
+                                    )
+                                }
+                                crate::plugins::native_plugins::GateOutcome::BlockedBySignature(
+                                    d,
+                                ) => {
                                     tracing::warn!(
                                         "[Gateway] open_dashboard 忽略：plugin_ui 未通过签名策略（{d}）"
                                     )
                                 }
                                 // 纯轨缺省态——混合轨闸结构性不产出；穷尽性守卫臂。
-                                crate::native_plugins::GateOutcome::DefaultOff => {}
+                                crate::plugins::native_plugins::GateOutcome::DefaultOff => {}
                             }
                         }
                         #[cfg(not(all(feature = "desktop", not(target_os = "android"))))]
@@ -1488,14 +1492,14 @@ pub(crate) async fn run_runtime(
     // （cluster_logs 根级 legacy cluster_{date}.log 按族 TTL 删）。
     // 2026-11-20 热生效语义：每拍现读 config logs 段——改 TTL 下拍生效，
     // 无需重启（此前装配期快照，改键永不生效且 UI 无提示）。
-    crate::logs_sweeper::spawn_logs_sweeper(crate::common::config_path(&home));
+    crate::session::logs_sweeper::spawn_logs_sweeper(crate::common::config_path(&home));
 
     // （2026-11-08 七轮调研落地批次②） 残留会话组归档提示 sweep——
     // 灰组（项目已移除）/ inactive 组（注册表在、项目目录消失）纯扫描 +
     // 报告（logs/maintenance/session-groups.json 滚动覆盖）+ 有残留 WARN，
     // 零删除（会话是用户数据，处置由用户显式进行）。启动扫一次 + 每 6h
     // 一拍，与 logs/uploads sweeper 同拍。
-    crate::session_group_sweeper::spawn_session_group_sweeper();
+    crate::session::session_group_sweeper::spawn_session_group_sweeper();
 
     // （2026-10-27 整改批次五） checkpoint gc 周期拍（第二触发点；第一
     // 触发点在 truncate_from_scoped 后）。默认关（checkpoint.gc.enabled），
@@ -1675,22 +1679,22 @@ pub(crate) async fn run_runtime(
         // 重启 gateway 生效）。Allow.path 允许丢弃：tray 的 run_via_plugin_ui
         // 与闸共用 find_plugin_library 单一查找（nemesis-desktop systray），
         // 闸验对象与装载对象恒同文件（native_plugins 模块文档两档契约第二档）。
-        match crate::native_plugins::gate_load(
+        match crate::plugins::native_plugins::gate_load(
             &nemesis_path::workspace_config_dir(&common::workspace_path(&home)),
             nemesis_config::plugins_native::NativePluginId::PluginUi,
         ) {
-            crate::native_plugins::GateOutcome::Allow { .. } => {}
-            crate::native_plugins::GateOutcome::DisabledBySwitch => {
+            crate::plugins::native_plugins::GateOutcome::Allow { .. } => {}
+            crate::plugins::native_plugins::GateOutcome::DisabledBySwitch => {
                 info!("[Gateway] plugin_ui 已停用（本地插件库开关）——系统托盘不装配（重启后生效）");
                 break 'tray;
             }
-            crate::native_plugins::GateOutcome::BlockedBySignature(d) => {
+            crate::plugins::native_plugins::GateOutcome::BlockedBySignature(d) => {
                 tracing::warn!("[Gateway] plugin_ui 未通过签名策略（{d}）——系统托盘不装配");
                 break 'tray;
             }
             // 纯轨缺省态——混合轨闸结构性不产出；穷尽性守卫臂（防御性
             // 同非放行臂处置：不装配）。
-            crate::native_plugins::GateOutcome::DefaultOff => break 'tray,
+            crate::plugins::native_plugins::GateOutcome::DefaultOff => break 'tray,
         }
 
         let mut tray = PlatformTray::new();
@@ -2234,11 +2238,11 @@ pub(crate) async fn run_runtime(
     // 活线程 UB——同库 OS 引用计数新句柄）。与集群停臂互不依赖：集群关了
     // 中继也要停；插件缺席（装载失败）= Err 诚实吞进 debug，不炸停机链。
     {
-        match crate::roaming_plugin_loader::roaming_stop().await {
+        match crate::plugins::roaming_plugin_loader::roaming_stop().await {
             Ok(_) => info!("[Gateway] QUIC relay stopped (plugin_roaming)"),
             Err(e) => tracing::debug!("[Gateway] QUIC relay stop skipped: {e}"),
         }
-        crate::roaming_plugin_loader::shutdown_plugin_roaming();
+        crate::plugins::roaming_plugin_loader::shutdown_plugin_roaming();
     }
 
     // 邮件基础设施停机（estop 不触达传输面——挂 gateway 进程停机链）：
@@ -2246,11 +2250,11 @@ pub(crate) async fn run_runtime(
     // （幂等；不 unload 库，活线程 UB——同库 OS 引用计数新句柄）。插件
     // 缺席（未装载）= Err/无操作诚实吞掉，不炸停机链。
     {
-        match crate::mail_plugin_loader::mail_server_stop().await {
+        match crate::plugins::mail_plugin_loader::mail_server_stop().await {
             Ok(_) => info!("[Gateway] mail servers stopped (plugin_mail)"),
             Err(e) => tracing::debug!("[Gateway] mail server stop skipped: {e}"),
         }
-        crate::mail_plugin_loader::shutdown_plugin_mail();
+        crate::plugins::mail_plugin_loader::shutdown_plugin_mail();
     }
 
     // Clean up gateway state file

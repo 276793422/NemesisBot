@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】MCP 域检出为游离域：域逻辑现住主模块 nemesisbot/src，未回归归属
+//! crate（nemesis-mcp）。未来要修复、独立、继续整合。
+//!
 //! `nemesisbot mcp-serve` —— stdio MCP server。
 //!
 //! 把 NemesisBot 的能力作为 MCP（Model Context Protocol）server 通过 stdio
@@ -97,7 +100,7 @@ pub async fn assemble(home: &Path) -> Result<McpServeAssembly, String> {
 
     // SecurityPlugin——与 gateway 完全同一构造（提取的统一定义）。
     // 主闸裁决已内聚（off 档批）：内部读 raw config.json。
-    let security_plugin = crate::security_setup::build_security_plugin(home).await;
+    let security_plugin = crate::security::security_setup::build_security_plugin(home).await;
     let security_active = security_plugin.is_some();
 
     let config_store = Arc::new(nemesis_config::ConfigStore::from_config(
@@ -153,7 +156,7 @@ pub async fn assemble(home: &Path) -> Result<McpServeAssembly, String> {
             // #47 记忆投毒隔离：与 gateway ctx 同源双信号内容闸（MCP 出口
             // 不是安全旁路——memory_write 同样要过隔离扫描）。
             #[cfg(feature = "security")]
-            crate::memory_content_gate::install_content_gate(
+            crate::memory::memory_content_gate::install_content_gate(
                 &mgr,
                 &crate::common::workspace_path(home),
             );

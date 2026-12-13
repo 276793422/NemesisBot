@@ -1,3 +1,6 @@
+//! 【游离域标记 2026-12-11】浏览器域检出为游离域：host_browser_tool/browser_tool 现住主模块
+//! nemesisbot/src，无归属 crate。未来要修复、独立、继续整合。
+//!
 //! host_browser 工具（浏览器接管框架 v1，2026-11-15）——bot 在用户机器
 //! 浏览器里看页面 + 操作页面的 agent 消费点（与 VM 档 `browser` 工具并存，
 //! 命名空间无冲突）。

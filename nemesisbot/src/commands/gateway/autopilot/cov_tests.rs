@@ -175,18 +175,18 @@ fn mk_deps(
     tmp: &tempfile::TempDir,
     store: &std::sync::Arc<nemesis_board::BoardStore>,
     cluster: &std::sync::Arc<nemesis_cluster::cluster::Cluster>,
-) -> crate::board_review::BoardReviewDeps {
-    crate::board_review::BoardReviewDeps {
+) -> crate::board::review::BoardReviewDeps {
+    crate::board::review::BoardReviewDeps {
         store: store.clone(),
         workspace: tmp.path().to_path_buf(),
         home: tmp.path().to_path_buf(),
         moderator_loop: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         cluster: cluster.clone(),
-        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
+        identity: std::sync::Arc::new(crate::board::review::ClusterNodeIdentity(cluster.clone())),
         estop: std::sync::Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-        selfcheck: crate::board_review::SelfcheckRegistry::new(),
-        playtest: crate::board_review::PlaytestRegistry::new(),
+        selfcheck: crate::board::review::SelfcheckRegistry::new(),
+        playtest: crate::board::review::PlaytestRegistry::new(),
         #[cfg(feature = "security")]
         security_slot: None,
     }

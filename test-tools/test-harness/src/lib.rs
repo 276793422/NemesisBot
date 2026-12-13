@@ -1308,6 +1308,37 @@ pub fn resolve_nemesisbot_bin() -> Result<PathBuf> {
     bail!("nemesisbot binary not found in target/release or target/debug");
 }
 
+/// 陈旧桩错误标记（BUG 2026-12-12：消费点 `unwrap_or_else` 一刀切兜底把本闸
+/// 缴械——stale 拒绝与 not-found 共用 `Err` 通道，调用方无法区分，fallback 回落
+/// 到同一个陈旧路径。消费点必须经 [`require_fresh_ai_server_bin`] 或用
+/// [`is_stale_oracle_error`] 分道：stale 硬失败，仅 not-found 可回落）。
+pub const STALE_ORACLE_MARKER: &str = "TestAIServer binary is STALE";
+
+/// 判定解析 Err 是否为「桩陈旧」硬失败类。stale 禁任何回落（fallback=同一陈旧
+/// 路径，闸缴械＝静默判错）；仅 not-found 类 Err 允许走标准路径 fallback。
+pub fn is_stale_oracle_error(err: &anyhow::Error) -> bool {
+    err.to_string().contains(STALE_ORACLE_MARKER)
+}
+
+/// 测试工具消费点统一入口：解析 TestAIServer 桩路径并强制新鲜度。
+/// - 解析成功 → 路径；
+/// - 陈旧（含 [`STALE_ORACLE_MARKER`]）→ eprintln 闸完整文案 + `exit(2)` 硬失败，
+///   绝不回落（回落=同一陈旧路径，正是 BUG 2026-12-12 缴械形态）；
+/// - 仅 not-found → 回落标准路径（旧行为，legacy 布局兜底）。
+pub fn require_fresh_ai_server_bin() -> PathBuf {
+    match resolve_ai_server_bin() {
+        Ok(p) => p,
+        Err(e) if is_stale_oracle_error(&e) => {
+            eprintln!("ERROR: {e:#}");
+            std::process::exit(2);
+        }
+        Err(_) => {
+            let root = resolve_project_root().unwrap_or_else(|_| PathBuf::from("."));
+            root.join("test-tools/TestAIServer/testaiserver.exe")
+        }
+    }
+}
+
 /// Resolve the AI server binary path (Go TestAIServer).
 pub fn resolve_ai_server_bin() -> Result<PathBuf> {
     let root = resolve_project_root()?;
@@ -1346,7 +1377,7 @@ fn check_ai_server_bin_freshness(bin: &Path, root: &Path) -> Result<()> {
         && mtime > bin_mtime + Duration::from_secs(60)
     {
         bail!(
-            "TestAIServer binary is STALE: {} is older than {} — the prebuilt oracle binary no longer matches its Go sources (silent-wrong oracle behavior, BUG-20261203-019). Rebuild first:\n  cd test-tools/TestAIServer && go build -o testaiserver.exe .",
+            "{STALE_ORACLE_MARKER}: {} is older than {} — the prebuilt oracle binary no longer matches its Go sources (silent-wrong oracle behavior, BUG-20261203-019). Rebuild first:\n  cd test-tools/TestAIServer && go build -o testaiserver.exe .",
             bin.display(),
             src.display()
         );

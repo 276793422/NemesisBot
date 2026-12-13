@@ -689,7 +689,7 @@ http = { method = "GET", path = "/ping" }
 /// 四幕演示核：在给定（临时）workspace 里走完凭据铁律 → 审批引用凭条 →
 /// 反向撤销 → 行动账本。独立于打印，tests 直接断言证据。
 async fn demo_acts(ws: &std::path::Path) -> Result<DemoEvidence> {
-    use crate::connector_tools::ConnectorInvokeTool;
+    use crate::flow::connector_tools::ConnectorInvokeTool;
     use nemesis_agent::r#loop::Tool;
 
     let tool = ConnectorInvokeTool::new(

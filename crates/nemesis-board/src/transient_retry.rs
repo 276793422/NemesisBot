@@ -181,14 +181,18 @@ pub fn fnv1a64_of(s: &str) -> u64 {
     h
 }
 
-/// 单据清账单一漏斗：任何「该单据的失败记忆作废」时刻必须五件套齐清——
-/// 同因熔断账本（`fail_streaks`，盘上 JSON）+ 瞬态重试计数 + unlimited
-/// 告警去重集 + 总监轮次账本 + design_flawed 驳回账本（进程内表 ×4）。
-/// 多账本三种存储形态，各臂只记得清自己知道的那件是历史真实不一致的
-/// 来源（estop 停车臂只清熔断账不清瞬态计数——release 复评后残留计数
-/// 顶格下一轮瞬态重试预算；web 手动重派同病）。新清账时刻一律走本漏斗，
-/// 禁止散布手清（消费方纪律测试钉住）。
-pub fn clear_issue_ledgers(
+/// 失败记忆族清账（2026-12-12 总监轮次账本保护拆分）：同因熔断账本
+/// （`fail_streaks`，盘上 JSON）+ 瞬态重试计数 + unlimited 告警去重集 +
+/// design_flawed 驳回账本（进程内表）——**不含**总监轮次双键
+/// （[`director_key_for`] 评审链 + [`doom_key_for`] doom 卡）。
+///
+/// 适用时刻：总监前置裁决臂的进臂清账 / 修订单受理等中途清账——意图是
+/// 「旧失败计数不毒化总监处置后的复评」，清掉总监轮次会把介入预算每轮
+/// 归零（2026-12-10 da5aba1cd 总监前置改造后进臂清账抢跑，总监永远
+/// 「第 1/2 轮」无限介入，UAT T28/T30/T34/T35/T36/T-MRG-5 六项确定性
+/// 失败的根因）。总监轮次的清零只归 [`clear_issue_ledgers`]（人工真正
+/// 接手的终态点）与 [`director_rounds_set`](&key, 0, 0)（穷尽收口单点）。
+pub fn clear_failure_ledgers(
     fail_streaks: &mut FailStreakLedger,
     home: &std::path::Path,
     issue_id: i64,
@@ -196,6 +200,31 @@ pub fn clear_issue_ledgers(
     fail_streaks.clear(issue_id);
     transient_retry_clear(&transient_key_for(home, issue_id));
     unlimited_budget_warn_reset(home, issue_id);
+    // design_flawed 驳回账本按 worker 键——漏斗只有 issue 维度，扫缀清
+    //（键前缀 home:issue: 全摘）。表小（活跃返工单级别），线性扫无压力。
+    let prefix = format!("{}:{issue_id}:", home.display());
+    if let Ok(mut m) = DESIGN_FLAW_REJECTS.lock() {
+        m.retain(|k, _| !k.starts_with(&prefix));
+    }
+}
+
+/// 单据清账单一漏斗：任何「该单据的失败记忆作废」时刻必须五件套齐清——
+/// 同因熔断账本（`fail_streaks`，盘上 JSON）+ 瞬态重试计数 + unlimited
+/// 告警去重集 + 总监轮次账本 + design_flawed 驳回账本（进程内表 ×4）。
+/// 多账本三种存储形态，各臂只记得清自己知道的那件是历史真实不一致的
+/// 来源（estop 停车臂只清熔断账不清瞬态计数——release 复评后残留计数
+/// 顶格下一轮瞬态重试预算；web 手动重派同病）。新清账时刻一律走本漏斗，
+/// 禁止散布手清（消费方纪律测试钉住）。
+///
+/// 总监前置裁决臂的进臂清账**不适用本漏斗**（清掉总监轮次 = 介入预算
+/// 每轮归零无限介入）——那些时刻走 [`clear_failure_ledgers`]；本漏斗
+/// 只归人工真正接手的终态点（真停车 / ⛔ 转人工 / 收货 / 手动重派）。
+pub fn clear_issue_ledgers(
+    fail_streaks: &mut FailStreakLedger,
+    home: &std::path::Path,
+    issue_id: i64,
+) {
+    clear_failure_ledgers(fail_streaks, home, issue_id);
     let dkey = director_key_for(home, issue_id);
     let _ = DIRECTOR_ROUNDS.lock().map(|mut m| {
         m.remove(&dkey);
@@ -206,12 +235,6 @@ pub fn clear_issue_ledgers(
     let _ = DIRECTOR_ROUNDS.lock().map(|mut m| {
         m.remove(&doom_key);
     });
-    // design_flawed 驳回账本按 worker 键——漏斗只有 issue 维度，扫缀清
-    //（键前缀 home:issue: 全摘）。表小（活跃返工单级别），线性扫无压力。
-    let prefix = format!("{}:{issue_id}:", home.display());
-    if let Ok(mut m) = DESIGN_FLAW_REJECTS.lock() {
-        m.retain(|k, _| !k.starts_with(&prefix));
-    }
 }
 
 #[cfg(test)]

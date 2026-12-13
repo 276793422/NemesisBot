@@ -204,7 +204,7 @@ pub struct SharedResources {
     /// 会话执行统计聚合器单例（gateway 建一次，跨 loop
     /// 重建存活——主/集群/项目 loop 共享同一账本）。Some 时 build 出的每个
     /// loop 挂 SessionStatsSink（loop 内部计数上抛）；None = 不统计零开销。
-    pub session_stats: Option<Arc<crate::session_stats::SessionStatsAggregator>>,
+    pub session_stats: Option<Arc<crate::session::session_stats::SessionStatsAggregator>>,
 
     /// （devtool-upgrade）：后台进程注册表单例。gateway::run 建一次，
     /// 跨 agent 重启存活；gateway 进程退出（Drop）时给残余任务发 kill 旗标。
@@ -223,7 +223,7 @@ pub struct SharedResources {
     /// gateway 建一次跨 loop 重启存活；经 SharedToolConfig（SpawnTool
     /// list/预检）与 inject_spawn_fn（执行面解析+模型覆盖）两条路注入。
     /// None（headless/测试缺省）= 无专家面，spawn 行为字节不变。
-    pub experts: Option<Arc<crate::experts_store::ExpertsStore>>,
+    pub experts: Option<Arc<crate::board::experts_store::ExpertsStore>>,
 
     /// （WASM 插件框架）：插件注册表单例。gateway init_agent 建一次
     /// （config `plugins.wasm.enabled=false` = None 整面子系统缺席）；跨
@@ -246,7 +246,7 @@ pub struct SharedResources {
     #[allow(dead_code)]
     pub plugin_installer: Option<()>,
     #[cfg(feature = "plugins-wasm")]
-    pub plugin_install_gate: Option<Arc<crate::plugin_bridge::LateInstallApprover>>,
+    pub plugin_install_gate: Option<Arc<crate::plugins::plugin_bridge::LateInstallApprover>>,
     #[cfg(not(feature = "plugins-wasm"))]
     #[allow(dead_code)]
     pub plugin_install_gate: Option<()>,
@@ -431,7 +431,7 @@ impl SharedResources {
 #[cfg(feature = "security")]
 pub(crate) fn loop_security_enabled(shared: &SharedResources) -> bool {
     nemesis_config::resolve_security_enabled_raw(
-        crate::security_setup::read_home_config_raw(&shared.home).as_ref(),
+        crate::security::security_setup::read_home_config_raw(&shared.home).as_ref(),
     )
 }
 

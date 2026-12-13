@@ -26,95 +26,24 @@ mod agent_factory;
 /// 基础设施）；gateway boot 装配（post_agent seed 块）+ 进程槽供 WSAPI /
 /// 集群宣告消费。
 mod agents;
-/// 看板项目档案 goal （master 侧）：执行档案落地回灌 + 超限出卡
-/// （TransferSink on_landed/on_overlimit 回调入口）。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_archive_ingest;
-/// Swarm 资产 RPC 兜底通路（提供方侧）：asset.meta /
-/// asset.chunk 两命令——跨网段 HTTP 不可达时消费方经集群 RPC 分块拉取。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_asset_rpc;
-/// Swarm （资产拉取/发布执行者）：board_asset 工具（仅注册进 cluster
-/// agent；自包含——只需 workspace 路径，fetch 纯 HTTP+sha256，publish 自开
-/// store + 幂等密钥 + 读 gateway 落盘的 node url）。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_asset_tool;
-/// Swarm：master 侧 nb_bus 装配（board 信封协议 gateway glue；
-/// 幂等/额度/裁决器/wake 下行/主持人裁决）。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_bus;
-/// 集群任务认领：board_claim 工具（仅注册进 cluster
-/// agent；browse/claim 两臂，信封构造本地、RPC 复用 cluster_agent 共用件）。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_claim_tool;
-/// Swarm （主动发言通道）：board_discuss 工具（仅注册进 cluster
-/// agent；信封/RPC 复用 cluster_agent 共用件）。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_discuss_tool;
+mod approval;
+mod board;
+mod cluster;
+mod delivery;
+mod eval;
+mod flow;
+mod forge;
+mod goals;
+mod mail;
+mod memory;
+mod plugins;
+mod security;
+mod session;
+mod tiangong;
+mod vm;
+mod webchat;
 // 同因失败签名熔断账本已移 nemesis-board 公开（D：nemesis-web 手动
 // 重派清账与评审链共用同一 JSON，nemesis_board::fail_streak 消费）。
-/// 审批卡 diff 预览生成（挂起点把「将要发生的变化」算
-/// 成 unified diff / 命令现场）。同 web_approval 门（唯一消费方）。
-#[cfg(feature = "security")]
-mod approval_preview;
-/// 评审取证自取（evidence-on-demand）：board_evidence_read 工具（仅注册进
-/// 主 agent——评审链 EvidenceOnly/ReadOnly 白名单消费；档案根围栏只读）。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_evidence_tool;
-/// 看板标准有效性闸批 1：宿主执行环境探测（OnceLock 一次探测 + config
-/// 现读开关）——planner/replan/派发/worker/评审全链路注入的单一事实源。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_host_env;
-/// 全自动流转：board_issue 工具（仅注册进主 agent——「对 master 说
-/// 一句话建单」入口；create 复用 WSAPI issue.create 解析，plan 复用
-/// execute_plan_chain 四入口统一定义）。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_issue_tool;
-/// 看板拆解链效果面（混源计划 B2.3 ④-d 自 web plan.rs 迁入：planner/AC
-/// 起草/规格蒸馏 LLM 调用 + 覆盖模型解析 + 编排主体 execute_plan_chain +
-/// spawn/恢复/续拆包装 + autopilot auto_plan 发车）。web WSAPI 臂经
-/// effect_seams 三槽回调本模块（gateway 装配期安装）。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_plan_effect;
-/// 重规划器编排（四类触发点挂接 + LLM 起草 + assisted
-/// 审批/autonomous 策略闸执行；建议≠授权；纯逻辑层在 nemesis_board::replan）。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_replan;
-/// Swarm：验收 agent 编排（in_review 批作业三态处置；触发挂
-/// write_back in_review 路径，评审 LLM 走主 loop 后置装配桥）。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_review;
-/// 集群专业职能框架：验收链图像工件取回 + vision 评审（从交付/线程
-/// 评论提取图像引用束 → 程序化取回 → base64 image part 进评审裸调用；
-/// provider 走 default_slot 与主 loop 同源，降级按次回落文本评审）。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_review_assets;
-/// U-B（无人值守）：LLM 端点不可用恢复探针——封存期最小
-/// completion 探测（TCP 通 ≠ LLM 活），解封边沿读中断档案逐单续做
-/// （review→复评 / plan→续拆 / project→收口复评）；estop 优先级更高；
-/// 数据面/闸在 nemesis-web board_unavailable（同源）。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_unavailable;
-/// 评审回复等待原语（等待事件化 2026-12-02）：board_wait 工具——本地
-/// 派发 worker 的讨论发帖（post）+ 阻塞等回复（wait，事件唤醒 + 轮询
-/// 兜底 + 预算超时诚实）。注册面：主 loop + 项目 loop（cluster worker
-/// 不装——跨节点事件传导首批不做，内核单点 nemesis_board::wait）。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod board_wait_tool;
-/// 反向桥客户端（goal：节点显示名 + 反向桥与多设备汇聚，一期）：
-/// 出站连远端中继、hello 握手、退避重连、conn 泵（本机 web server 字节流
-/// 搬运）、access_check 比对。旁路——任何失败不影响本机 dashboard。
-mod bridge_client;
-/// 桥集群身份注册（goal 二期，hub 侧）：桥 hello 集群身份事件 →
-/// registry 同权注册 / Offline（依赖 nemesis_cluster，随 feature 门控）。
-/// `--relay` 纯中继不注入（只转发不注册边界不动）。
-#[cfg(feature = "cluster")]
-mod bridge_cluster;
-#[cfg(feature = "cluster")]
-mod bridge_rpc;
-/// browser 工具（VM 档 guest 内 headless chromium 的宿主侧入口；
-/// 仅 VM 档诚实执行，注册闸 = persistent 路由在场）。
-mod browser_tool;
 /// 通用原生插件工具桥（Native Plugin ABI 工具面 → agent `Tool` trait）：
 /// 声明工具逐个成桥（`<前缀>_<裸名>`）+ 三伴生 job 工具（async 面才注册）
 /// + 出站凭据复扫 + spawn_blocking/catch_unwind/墙钟帽 FFI 纪律。随
@@ -122,77 +51,13 @@ mod browser_tool;
 /// 不装配插件工具面，生命周期装载照常）。
 #[cfg(feature = "security")]
 mod cabi_tool_bridge;
-#[cfg(feature = "cluster")]
-mod cluster_agent;
-#[cfg(feature = "cluster")]
-mod cluster_request_logger_observer;
-#[cfg(feature = "cluster")]
-mod cluster_service;
 mod commands;
 mod common;
-/// 看板项目档案 goal：冲突硬解执行体（auto 档——AI 硬解→机械失败
-/// 重派原 worker→离线三轮接触→换人；budget 保险丝打满回落 human 档）。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod conflict_resolver;
-/// 行动代理：connector_find / connector_invoke 动态工具
-/// 对——注册表发现 + 按 connector.toml 声明执行（op_override 投影风险、
-/// 统一回执、预算护栏、三绑定 http/tool/action）。模块本体零 security
-/// 依赖（SecurityPlugin 槽位 cfg 内联，security 关 = None = 无闸直连），
-/// 可独立编译——`connector demo` 在无 security 构建下照常四幕（幕 1 诚实
-/// 跳过语义）；**agent 工具供给**的 security 闸在 agent_factory 注册点
-/// （无 security 组合无 connector 工具供给面）。`connectors` feature 门控
-/// ——nemesis-connectors 整包随它进出（连带 nemesis-security）。
-#[cfg(feature = "connectors")]
-mod connector_tools;
-/// 5.3b 常态化内容安全巡检（批 5 2026-12-06）：gateway 装配期 spawn 周期
-/// 任务——内置题库（content_safety::bank）逐题喂出站审查漏斗（直调
-/// `review_outbound_with`，不经 agent 侧包装、不推进惩戒台账/审计链），
-/// 逐域命中面统计落 `logs/content_safety_patrol/` 台账。排程间隔
-/// `content_safety.patrol_interval_secs`（缺省 86400，0=关）。security ×
-/// compliance 双闸（批 0 编译裁剪）：消费 SecurityPlugin（security）+
-/// content_safety 漏斗（compliance）。
-#[cfg(all(feature = "security", feature = "compliance"))]
-mod content_safety_patrol;
-/// （凭据 vault）：凭据索要卡 broker——值不 transit 通道。
-/// 门控随 vault_runtime（security feature off = 无 vault 可落，卡片无意义；
-/// 触发点槽空走原错误路径零回归）。
-#[cfg(feature = "security")]
-mod credential_broker;
-/// （持久 Agent 实体）：worker 侧交付分支捕获——
-/// 仅 cluster 形态消费（execute_new_task/resume_task 成功收口）。
-#[cfg(feature = "cluster")]
-mod delivery_gate;
-/// 交付面卫生闸（BUG 2026-12-01 #3）：本地派发捕获前把基线以来变更面中
-/// 的 bot 运行状态特征件 quarantine-move 出交付树（机器兜底臂；消费点在
-/// local_dispatch::capture_delivery）。扫描面 = 基线以来 git diff
-///（checkpoint-git 门，BUG-20261202-019 矩阵 minimal-iot 实录：git2 裸引
-/// E0433）——关 = 变更面不存在，卫生闸诚实缺席，捕获主链路零变化。
-#[cfg(feature = "checkpoint-git")]
-mod delivery_hygiene;
-/// A 端交付账本 web 面（deliveries bridge 实现）——
-/// 以 tasks.db deliveries 表为准，无 feature 依赖，裁剪形态下查空账本诚实
-/// 可用（写入面只在 cluster 回调/评审里产生）。
-mod delivery_ledger;
 mod embedded;
 /// 跨进程 estop 跟随器：独立装配入口（mcp-serve / acp）镜像 gateway 的
 /// 急停态（/api/internal estop_status 轮询，gateway 唯一权威源）——堵住
 /// 「gateway 急停对独立进程不可达」的安全旁路缺口。
 mod estop_follower;
-/// eval 结果评估器（规则驱动三分类；纯函数读报告，无 Windows API——
-/// rules 管理命令在所有平台可用）。
-#[cfg(feature = "eval")]
-mod eval_assessor;
-/// 自动加固（安全图谱）：eval 风险结论 → LLM 加固建议生成/落盘/
-/// 人工确认写回。模块本体纯逻辑跨平台（apply 是纯文件操作），生成侧
-/// 只被 Windows-only 的 eval 评估链调用。eval × compliance 双闸（批 0
-/// 编译裁剪 2026-12-06）：W5 合规增强包射程——eval-only 组合下整模块缺席。
-#[cfg(all(feature = "eval", feature = "compliance"))]
-mod eval_hardening;
-#[cfg(feature = "eval")]
-mod eval_worker;
-/// broadcast 事件收尾排干（Lagged 穿透）—— NDJSON 与 ACP update
-/// 泵共用的统一定义。
-mod event_drain;
 /// 事件驱动唤醒规则——`events` 单工具四 action：add/delete/list/history
 /// （2026-12-09 会话自管工具族批 B；结构自会话——schema 无 session_key
 /// 入参，宿主覆写；kind 白名单 fs/webhook/proc；delete 创建者二分只删
@@ -203,48 +68,9 @@ mod exec_worker;
 /// 统一执行世界：executor 通道装配统一定义 + workflow 引擎的
 /// ExecutionWorld 桥（world 部分 `sandbox` feature 门控）。
 mod exec_world;
-/// 专家管理面 WSAPI 桥——ExpertsStore 到 nemesis-web ExpertsBridge trait
-/// 的适配（ExpertFull → JSON 投影）；gateway 启动注入静态槽。
-mod experts_bridge;
-#[cfg(test)]
-mod experts_bridge_tests;
-/// 专家子代理资源层（experts）——workspace/experts/ 目录即注册表：
-/// 每专家一个目录（EXPERT.md = TOML frontmatter + 系统提示词全文）+
-/// 默认子代理改名元数据。scan-on-read 单一真相源；spawn 工具与
-/// spawn 闭包经同一 ExpertsHandle 注入消费。
-mod experts_store;
-/// 插件流程扩展：宿主侧 flow 引擎——面板插件 `[[flow.template]]` 剧本
-/// 的推进者（六类 step 原语绑定既有件：connector 取数 / board 落单 /
-/// agent_fixloop / 回归验收 / publish 发布 / dossier 报告；磁盘实例账本 +
-/// `flow://` 代答面 + manual gate 卡点 + estop 冻结）。门控 =
-/// plugins-wasm（manifest [[flow]] 段来源 + 代答桥；该 feature 已蕴含
-/// security）+ board（BoardStore/TaskOrigin）+ connectors（connector 执行
-/// 通路）——与 publish 消费点同闸。
-#[cfg(all(feature = "plugins-wasm", feature = "board", feature = "connectors"))]
-mod flow_engine;
-/// flow 原语层（R8 复评整改）：flow 引擎与 publish 骨架共同消费的纯原语
-/// （token 渲染 / 外链闸 / 比较式 / JSON path / plugin 出参四态）——零
-/// WASM 依赖，门控取两消费方公共交集（board+connectors），publish 在无
-/// WASM 裁剪组合下可编译。见 [`crate::flow_proto`] 模块文档。
-#[cfg(all(feature = "board", feature = "connectors"))]
-mod flow_proto;
-/// Forge A 线行为回归执行器（SkillTestRunner 实现 + C 线重放执行面，feature=forge）。
-#[cfg(feature = "forge")]
-mod forge_test_runner;
 /// 同工作区 gateway 单实例闸（BUG-20261126-123）：`.gateway.lock` 抢建 +
 /// 持有者 pid + 句柄存活到进程退出；防端口走查副作用下的静默双 gateway。
 mod gateway_lock;
-/// 目标系统 agent 工具面（feature=`goals`）：`goal` 单工具三 action
-/// （add/delete/disable）——防自锁（无 enable/done，完成只归评估闸），
-/// 人建目标 delete 恒拒、disable 受 `goals.allow_agent_disable` 开关。
-#[cfg(feature = "goals")]
-mod goal_tool;
-/// 目标系统评估闸驱动器（feature=`goals`）：bus outbound 订阅触发 turn
-/// 末评估（LLM 独立评审 goal.md → DONE 落状态 / CONTINUE 注入 goal 轮）
-/// + 文件保护闭包供给面（workspace_goals_guard）。裁决逻辑单一真相源在
-/// nemesis-goals crate；本模块只管 IO/LLM/注入。`workspace_goals_guard`
-/// 非 goals feature 构建恒 None（文件保护不设防——feature 裁剪形态）。
-mod goals_engine;
 /// 会话钩子自管面（HOOK 会话圈定批次三；统一存储重构后写 hooks.json 的
 /// scope 圈定组）：`hooks` 工具——单工具多 action（add/delete/list），只能
 /// 给自己（当前会话）设，schema 无 session 参数；RMW API 原子落盘，桥内容
@@ -260,14 +86,6 @@ mod host_browser_tool;
 /// 集群专业职能框架：generate_image 工具（images-openai lane 唯一消费
 /// 点；prompt→b64→落盘 workspace/images/，路径 sanitization 钉死输出根）。
 mod image_gen_tool;
-/// target="self" 单机本地执行器（网关装配面）：看板派发 target="self" 上
-/// 总线直驱本机 AgentLoop，回复捕获→写回→评审触发镜像集群回调 Route 0。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod local_dispatch;
-/// logs 五族统一 TTL 清扫器——session_logs
-/// / boundary / request_logs / terminal / event_ledger 按 `config.logs.ttl`
-/// 逐族保留天数清扫（0=族关），启动扫一次 + 每 6h 一拍，每族每拍限量。
-mod logs_sweeper;
 /// 自配速 durable loop（项5）：`loops` 单工具六 action——create/wakeup/
 /// status/pause/finish/delete（绑定活跃 loop 的会话专属；按 session_key
 /// 反查绑定，未绑定诚实报；delete 创建者二分——只删自建）。
@@ -277,10 +95,6 @@ mod loops_tool;
 /// 暴露给 Claude Code / Cursor 等客户端；式装配与 gateway 同源
 /// （安全 8 层全量生效，MCP 出口不是安全旁路）。
 mod mcp_serve;
-/// 记忆投毒隔离的内容闸桥（批三）：注入检测 + eval 规则双信号
-/// 扫描，挂 `MemoryManager::set_content_gate`——可疑记忆入库隔离留取证。
-#[cfg(all(feature = "memory", feature = "security"))]
-mod memory_content_gate;
 /// 原生插件宿主 LLM 面（HostServices v3 `llm_complete` 真实调用器 + estop
 /// 闸 + usage 记账键 `plugin:<名>/llm`；judge/small 双 lane 回落链）——
 /// gateway 装配期 [`native_llm_bridge::install`] 一次注入。不依赖 security
@@ -295,15 +109,9 @@ mod native_plugin_event_bridge;
 /// 通用原生插件装载器（Native Plugin ABI，`np_` 符号族——C-ABI 解冻第五例）：
 /// 参数化装载 mechanics（dlopen→双向 ABI 闸→符号解析→init→start→工具清单
 /// →注册表）+ estop watch 桥（通知即移交责任）+ 多插件注册表。policy
-///（开关/签名）复用统一闸 [`crate::native_plugins`]——本模块只管 mechanics，
+///（开关/签名）复用统一闸 [`crate::plugins::native_plugins`]——本模块只管 mechanics，
 /// 通用契约消费轮各插件臂同款调用。
 mod native_plugin_loader;
-/// 原生插件装载闸 + 签名策略（四个本地 C-ABI 插件 DLL 的统一裁决点）：
-/// 开关文件 `<workspace>/config/plugins_native.json`（nemesis-config
-/// plugins_native）+ 与 exe 自验同源的三态签名矩阵（enforce=拒载 /
-/// warn=放行示警 / dormant=放行不验）+ Dashboard 本地插件库清单
-///（status_list / scan_unrecognized）。
-mod native_plugins;
 /// 原生插件 UI 直调数据面桥（P0.7 基建通用化 Batch 1）：信任阶梯裁决 +
 /// `ui_tool_scope` 作用域预筛 + dispatch 瀑布路由（ui-direct 通道）+ 信任
 /// 管理面（CRITICAL 审批卡 + 审计链）。恒编译（dispatcher 无 feature 闸；
@@ -313,84 +121,16 @@ mod native_ui_bridge;
 /// 项 C：出站通知记账 + 失败重试 sweeper——notify_state
 /// 三段推进（pending→channel_accepted→confirmed）与 notify_outbox 重投。
 mod notify;
-/// agent 自举插件（项6）：plugin_search / plugin_propose 两工具 +
-/// SelfBootstrapApprover（auto_approve 资格裁决）+ 源清单/策略/配额。
-/// 依赖 plugin_bridge 的 LateInstallApprover 与 web 侧 enable_with_face_sync
-///（热装 ToolSync），随 `plugins-wasm` 同闸。
-#[cfg(feature = "plugins-wasm")]
-mod plugin_bootstrap;
-#[cfg(all(test, feature = "plugins-wasm"))]
-mod plugin_bootstrap_tests;
-/// WASM 插件框架 ↔ gateway 桥：agent 工具桥 / 宿主调用面 / vault
-/// 凭据解析 / 安装审批晚绑 / estop 联动。随 `plugins-wasm` feature 门控
-/// （该 feature implies security——信任/审计/扫描机制依赖 nemesis-security）。
-#[cfg(feature = "plugins-wasm")]
-mod plugin_bridge;
-/// 用户习惯画像周期任务（自进化升级 B 线）。唯一消费者 = agent_factory
-/// 的 forge 闸装配块（反思通道依赖 nemesis-forge）——随 forge feature
-/// 同闸，无 forge 构建整模块缺席。
-#[cfg(feature = "forge")]
-mod profile_service;
 /// 项目注册表（config/projects.json）+ 项目常驻
 /// AgentLoop 管理（对话/项目双分组；注册不拥有——删项目只解除分组）。
 /// 中间态：registry API 尚无二进制消费方（manager / WSAPI 接线），
 /// allow 随接线移除。
 #[allow(dead_code)]
 mod projects;
-/// 外循环（交付发布 + unknown 对账）：交付分支推远端 +
-/// 外部引用创建（协议由 flow 模板 PublishProtocol 声明，域剥离-02）
-/// + 三分支状态机。门控与消费点同闸（board+security+connectors）——
-/// 发布需要 connector 通路、vault 凭据、board 副本。
-#[cfg(all(feature = "board", feature = "security", feature = "connectors"))]
-mod publish;
-/// （devtool-upgrade）：Dashboard 结构化提问 broker——question
-/// 工具的阻塞端 + WSAPI question.respond/pending 端（同审批 broker 形态）。
-mod question_broker;
-/// 项2 P2 召回质量闸 gateway 侧装配（memory.recall_gate → 小模型判定
-/// 通道 → RecallGate）。消费点 = agent_factory set_memory_inject 块；
-/// 无 memory feature 时模块空置（装配块不编译）。
-#[cfg(feature = "memory")]
-mod recall_gate;
-#[cfg(all(test, feature = "memory"))]
-mod recall_gate_tests;
-/// d：评审结论 → 交付账本闭环——record_auto_decide 漏斗
-/// 尾同步落 deliveries `review` 行 + auto_accept/redispatch 分支裁决 +
-/// 项目档案自动导出 `dossier` 行。
-#[cfg(all(feature = "board", feature = "cluster"))]
-mod review_ledger;
-/// （引入）：安全校准——规则层 × guardian LLM
-/// 二审一致性标定（`security calibrate`；样本永不执行、报告不改配置）。
-/// 消费 nemesis-security 的 pipeline/guardian（security feature 门控面），
-/// 与 commands::security 同闸。
-#[cfg(feature = "security")]
-mod security_calibrate;
-/// 处置联动执行器（批一）：#53 安全事件流 pre-rule tap 消费面——
-/// 窗口阈值判定 + 四动作（看板评论/worker 暂停派发/自动禁插件/自动禁
-/// 技能）+ 审计留痕 + 集群 pause/resume RPC handler 构造。缺省全关。
-/// security × compliance 双闸（批 0 编译裁剪 2026-12-06）：消费
-/// SecurityPlugin（security）+ alert/baseline/behavior 增强面（compliance）。
-#[cfg(all(feature = "security", feature = "compliance"))]
-mod security_response;
-/// SecurityPlugin 构造统一定义（gateway /
-/// headless `run` 共用，安全 9 层在无端口形态不降级）。
-mod security_setup;
 /// selfupdate 工具面：selfupdate_check（只读）/ selfupdate_apply（提案，
 /// 人类闸=编排内 CRITICAL 审批卡）。主 loop 专属注册，编译闸=selfupdate。
 #[cfg(feature = "selfupdate")]
 mod selfupdate_tool;
-/// 残留会话组归档提示 sweep——灰组（项目已移除）/ inactive 组
-/// （注册表在、项目目录消失）纯扫描 + 报告（logs/maintenance/
-/// session-groups.json），零删除（会话是用户数据），启动扫一次 + 每 6h 一拍。
-mod session_group_sweeper;
-/// 会话执行统计聚合器（事件泵 + loop sink + 读侧）。
-mod session_stats;
-/// 静态加密（批二）装配点：`security.storage_encryption` 配置 →
-/// DEK provision（vault:storage/<component>）+ provider 注册。security ×
-/// compliance 双闸（批 0 编译裁剪 2026-12-06）：vault 宿主（security）+
-/// nemesis-utils::storage_enc 真实现（compliance；utils 侧裁剪态以 no-op
-/// stub 顶替，明文照旧）。
-#[cfg(all(feature = "security", feature = "compliance"))]
-mod storage_enc_setup;
 /// （devtool-upgrade）：Dashboard 审批管理器——auditor 的
 /// require_approval 走 dashboard 审批卡（AgentEvent 广播 + WSAPI respond）。
 /// 太微子系统 FFI 桥接层（2026-11-13 静态直链形态）：nemesis-taiwei 不再
@@ -398,125 +138,11 @@ mod storage_enc_setup;
 /// nb_taiwei。库缺席（开源构建）= 本模块不编译，taiwei 子命令不存在。
 #[cfg(nb_taiwei)]
 mod taiwei_bridge;
-/// 天工知识库引擎（feature=`tiangong`，2026-12-03 计划）：三阶段流水线
-/// （盘点→逐文件摘要→分层综合）程序主导生成知识库。磁盘=真相（meta 全
-/// 落盘，重启即恢复）、gate=manual（用户点击=授权）、estop 冻结。裁决
-/// 纯函数（ignore/白名单/伴生映射/状态机）与本模块同文件单测。
-#[cfg(feature = "tiangong")]
-mod tiangong_engine;
-/// 天工 gateway 装配桥（feature=`tiangong`，2026-12-03 计划 B2）：LLM
-/// 调用器（动态 loop 槽 + estop）+ WSAPI 面适配器（窄 trait 槽）+ SSE
-/// 泵 + post_agent 装配入口。
-#[cfg(feature = "tiangong")]
-mod tiangong_gateway;
-/// 无人值守自动放行守卫（BUG 2026-12-03 无人值守看板worker会话不自动挂审批
-/// 放行）：三处无人值守执行窗（本地派发 detached / 集群 B 端 / 主端评审
-/// 取证）给任务会话挂「会话级全部放行」内存态，任务窗 RAII 摘除。消费方
-/// 全在 cluster 面（local_dispatch / cluster_agent / board_review），
-/// 类型面随 nemesis-security——双门同闭。
-#[cfg(all(feature = "cluster", feature = "security"))]
-mod unattended_approval;
-/// vault（计划）：进程级 `vault:<alias>` 解析器注入。
-/// 门控随 nemesis-security（security feature off 时 `vault:` 引用诚实报
-/// "解析器未安装"，明文/env/yaml 链路不受影响）。
-#[cfg(feature = "security")]
-mod vault_runtime;
-/// 签名验证三态裁决：resolve_mode 统一定义
-/// + 启动自验单一入口（Cli::parse 后调，enforce 失败 exit 86）+ StartCheck
-/// 快照（gateway 审计链 / WSAPI status / 前端徽标数据源）。
-mod verify_policy;
-/// 门控随消费方：唯一生产调用点在 gateway 的 security cfg 装配块内，
-/// feature off 时整块消失，本模块必须同门（no-default-features 编译）。
-#[cfg(feature = "security")]
-mod web_approval;
 /// 紫微系统.2：profile.tools[] → AgentLoop 动态工具桥（依赖方向所限
 /// ——nemesis-ziwei 不依赖 nemesis-agent，桥住本 crate；min_tier=normal +
 /// ziwei 操作投影 + confirm 强审批）。
 #[cfg(feature = "ziwei")]
 mod ziwei_tools;
-
-/// (b)（devtool-upgrade）：IM 通道审批卡管理器 + 组合分流。
-/// web_approval 同门（依赖 nemesis_security::auditor trait）。
-#[cfg(feature = "security")]
-mod channel_approval;
-
-/// （集群无人值守硬化）：跨节点批复桥 worker 侧（ask 上行
-/// 登记/摘除上行 + Dashboard responder 装饰器）。双门：消费方全在
-/// gateway 的 security cfg 装配块（web_mgr 在手处）+ 依赖 cluster。
-#[cfg(all(feature = "cluster", feature = "security"))]
-mod remote_approval;
-
-/// （VM 项目工作副本）：gateway 同步引擎——宿主项目目录 ↔ VM
-/// /workspace 的工作树对齐（开工全量 + 基线账本 + 排除规则/路径翻译
-/// 单点）。消费方 = 项目路由开工闸（projects manager）+ WSAPI/CLI
-/// 强制重扫。
-#[cfg(feature = "vm")]
-mod vm_sync;
-
-/// ④：plugin-vm 宿主装载器（vm-display feature 门控，implies vm
-/// ——display_port_query 数据源是 VmSupervisor）。
-#[cfg(feature = "vm-display")]
-mod vm_display_loader;
-
-/// plugin-vm 库文件查找 + v4 签名闸（vm feature 门控）——装载臂
-/// （vm_display_loader）与资源释放臂（vm_resources）的统一定义。
-#[cfg(feature = "vm")]
-mod vm_plugin_lib;
-
-/// plugin-vm 内嵌资源释放臂（vm feature 门控）：dlopen 取内嵌资源
-/// （镜像构建脚本 + guest 双架构 ELF）落盘 workspace/tools/vm/released/
-/// ——「用的时候释放」，分发面只剩单个插件库文件。
-#[cfg(feature = "vm")]
-mod vm_resources;
-
-/// 插件库文件查找 + v4 签名闸（无 feature 门；PluginLibSpec 参数化
-/// 插件名）——VM（vm_plugin_lib 薄壳）与 roaming（roaming_plugin_loader）
-/// 两个装载臂的统一定义。
-mod plugin_lib;
-
-/// plugin_roaming 宿主装载器（C-ABI 解冻第二例：新式交互插件样板——
-/// 常驻服务 + 同步 FFI + vtable 双向回调；起 feature 门已删，恒编译）。
-/// 装载/调用/停机三面：QUIC 中继服务端面自起经本装载器
-/// 走插件（iroh 家族重依赖随迁出主二进制）。
-mod roaming_plugin_loader;
-
-/// plugin_mail 宿主装载器（C-ABI 解冻第四例：邮件基础设施——SMTP/POP3
-/// 服务端 + 客户端发信；roaming 同款装载纪律，恒编译）。双闸：总闸
-/// `config.mail.json` enabled（缺省 false）+ 名册开关（config.plugin.native.json）；
-/// password_ref 宿主解析注入（插件不见 vault）；notify/audit 经静态槽分发。
-mod mail_plugin_loader;
-
-/// 邮件通知钩子（B3 消费点静态槽：estop 急停通知 + board 预算熔断通知；
-/// config.mail.json notify 段白名单驱动，缺省静默）。
-mod mail_notify;
-
-/// 安全告警 mail 出口（拦截处置闭环批2）：alert hub "mail" 出口——告警
-/// 事件直写 mail 插件档案库（security 分库 .eml，与框架无关且框架无法
-/// 抹除的证据面）；handle 缺席静默跳过，热装载后自动生效。随 security
-/// feature 裁剪（出口唯一装配点在 services.rs security 闸内）。
-#[cfg(feature = "security")]
-mod gateway_alert_mail;
-
-/// `mail` agent 工具（B4：单工具三 action send/list/read——无 delete，
-/// schema 层面不存在；min_tier=normal 双闸；handle 缺席 = 不注册）。
-#[cfg(feature = "mail")]
-mod mail_tool;
-
-/// plugin_resources 宿主装载器（C-ABI 解冻第三例：纯数据资源载体——无
-/// init/vtable/停机语义，装载即静止）。附加资源统一载体（首例 persona-catalog
-/// 快照），缺席 = 消费方诚实降级纯在线。
-mod resources_plugin_loader;
-
-/// webchat 进程内 Provider（M1.5）：`protocol = "webchat"` 模型条目的
-/// 执行体——gateway 装配期经 lane hook 注入（独立子命令保留第三方
-/// OpenAI 借用面，两形态同一 Engine）。
-#[cfg(feature = "webchat")]
-mod webchat_provider;
-
-/// webchat gateway 装配桥（M1.5）：引擎单例构造 + lane hook 注入 +
-/// WSAPI 面适配器（`webchat.*` 三命令后端）。tiangong_gateway 同构。
-#[cfg(feature = "webchat")]
-mod webchat_gateway;
 
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -983,7 +609,7 @@ async fn async_main() -> Result<()> {
             common::ensure_default_logger();
             // BUG-20261115-023：eval 装配走 build_agent_loop（可能 spawn
             // profile sweep 常驻循环），退出前收口终态令牌防 re-park timer。
-            let result = eval_worker::run().await;
+            let result = crate::eval::eval_worker::run().await;
             crate::commands::gateway::shutdown::cancel_terminal_tasks();
             return result;
         }
@@ -1033,7 +659,7 @@ async fn async_main() -> Result<()> {
     // gateway / run / acp 及其余子命令同源覆盖。必须在双击直启 respawn 之前：
     // enforce 拒启要对启动者可见，不能藏进 detached 子进程。
     // executor / eval-agent 子进程已在上方短路，不重复自验（由已验父进程派生）。
-    verify_policy::self_check_and_enforce(local_mode);
+    crate::security::verify_policy::self_check_and_enforce(local_mode);
 
     // 双击直启：无参/`gateway` 语义且独占新控制台（双击 exe
     // 形态）→ 无窗重生 DETACHED_PROCESS 子进程后本进程退出；子进程带
@@ -1094,7 +720,7 @@ fn parse_cli(args: Vec<String>) -> Cli {
 /// `quic relay` 子命令与 `gateway --quic-relay` 旗标同源隐藏。
 /// clap `mut_subcommand`/`mut_arg` 按 self 值消费——整函数传值返回。
 fn maybe_hide_quic_relay_entries(mut cmd: clap::Command) -> clap::Command {
-    if crate::roaming_plugin_loader::roaming_plugin_present() {
+    if crate::plugins::roaming_plugin_loader::roaming_plugin_present() {
         return cmd;
     }
     cmd = cmd.mut_subcommand("quic", |quic| {
@@ -1142,7 +768,7 @@ fn main() -> Result<()> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            let result = rt.block_on(eval_worker::run());
+            let result = rt.block_on(crate::eval::eval_worker::run());
             // BUG-20261115-023：eval 装配走 build_agent_loop（可能 spawn
             // profile sweep 常驻循环），退出前收口终态令牌防 re-park timer。
             crate::commands::gateway::shutdown::cancel_terminal_tasks();
@@ -1203,7 +829,7 @@ fn main() -> Result<()> {
     // gateway / run / acp 及其余子命令同源覆盖。必须在双击直启 respawn 之前：
     // enforce 拒启要对启动者可见，不能藏进 detached 子进程。
     // executor / eval-agent 子进程已在上方短路，不重复自验（由已验父进程派生）。
-    verify_policy::self_check_and_enforce(local_mode);
+    crate::security::verify_policy::self_check_and_enforce(local_mode);
 
     // 真机验收修复：与非 mac 入口同构 —— 把解析出的 home
     // 同步进 nemesis-path 进程单例（详见非 mac 入口同位置的注释）。
@@ -1282,7 +908,7 @@ async fn run_command(cli: Cli) -> Result<()> {
         );
         // vault：`vault:<alias>` 解析器同点注入（见 vault_runtime）。
         #[cfg(feature = "security")]
-        crate::vault_runtime::install(&cred_home);
+        crate::security::vault_runtime::install(&cred_home);
     }
 
     // 双击直启：无参 = gateway 语义 + auto-init + 自动开
@@ -1749,12 +1375,6 @@ pub(crate) static WASM_HOST_DLL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::n
 pub(crate) static VAULT_SLOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
-mod bridge_client_tests;
-#[cfg(test)]
-mod experts_store_tests;
-#[cfg(test)]
 mod fixture_native_e2e_tests;
-#[cfg(test)]
-mod native_plugins_tests;
 #[cfg(test)]
 mod tests;

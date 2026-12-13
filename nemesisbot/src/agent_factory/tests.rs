@@ -1101,7 +1101,7 @@ async fn asm08_cluster_loop_critical_wiring_matrix() {
     // security_plugin = Some（gateway 生产形态，ASM-01）：security feature
     // 裁剪时字段退化为 Option<>，Some() 同样走 None 分支语义。
     #[cfg(feature = "security")]
-    let plugin = crate::security_setup::build_security_plugin_with(&home, true)
+    let plugin = crate::security::security_setup::build_security_plugin_with(&home, true)
         .await
         .expect("security plugin must build offline");
     #[cfg(not(feature = "security"))]
@@ -1157,7 +1157,7 @@ async fn asm02_cluster_loop_memory_approval_gate_survives_empty_slot_boot_order(
     let home = tmp.path().to_path_buf();
     write_mini_model_config(&home);
 
-    let plugin = crate::security_setup::build_security_plugin_with(&home, true)
+    let plugin = crate::security::security_setup::build_security_plugin_with(&home, true)
         .await
         .expect("security plugin must build offline");
     let mem_cfg = nemesis_memory::manager::Config::new(home.join("workspace").join("memory"));
@@ -1227,7 +1227,7 @@ async fn asm02b_cluster_loop_memory_off_no_assembly_order_warn() {
     let home = tmp.path().to_path_buf();
     write_mini_model_config(&home);
 
-    let plugin = crate::security_setup::build_security_plugin_with(&home, true)
+    let plugin = crate::security::security_setup::build_security_plugin_with(&home, true)
         .await
         .expect("security plugin must build offline");
 
@@ -1296,7 +1296,7 @@ async fn asm08_assert_helper_flags_shared_plugin_missing_on_loop() {
     // 一致性规则第三态：shared 有而 loop 没接 = 装配漏项（fail）。
     // （None/None 与 Some/Some 两个合法态分别由主/集群矩阵测试覆盖。）
     let tmp = tempfile::TempDir::new().unwrap();
-    let plugin = crate::security_setup::build_security_plugin_with(tmp.path(), true)
+    let plugin = crate::security::security_setup::build_security_plugin_with(tmp.path(), true)
         .await
         .expect("security plugin must build offline");
     let loop_ = fresh_unwired_loop();
@@ -2455,7 +2455,7 @@ async fn cluster_factory_provider_create_warn_and_approval_gate_wired() {
     std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
 
     let mut shared_res = base_shared(&home);
-    let plugin = crate::security_setup::build_security_plugin_with(&home, true)
+    let plugin = crate::security::security_setup::build_security_plugin_with(&home, true)
         .await
         .expect("security plugin must build offline");
     let mem_cfg = nemesis_memory::manager::Config::new(home.join("workspace").join("memory"));
@@ -2508,7 +2508,7 @@ fn anchor_root_contract_single_source() {
         peers: Vec::new(),
         node_name: String::new(),
     }));
-    let deps = crate::board_review::BoardReviewDeps {
+    let deps = crate::board::review::BoardReviewDeps {
         store: Arc::new(
             nemesis_board::BoardStore::open(&tmp.path().join("board.db"), "NB").unwrap(),
         ),
@@ -2516,19 +2516,19 @@ fn anchor_root_contract_single_source() {
         workspace: shared.workspace_dir(),
         home: home.clone(),
         moderator_loop: Arc::new(parking_lot::RwLock::new(None)),
-        identity: std::sync::Arc::new(crate::board_review::ClusterNodeIdentity(cluster.clone())),
+        identity: std::sync::Arc::new(crate::board::review::ClusterNodeIdentity(cluster.clone())),
         cluster,
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         estop_parked: Arc::new(std::sync::Mutex::new(Vec::new())),
-        selfcheck: crate::board_review::SelfcheckRegistry::new(),
-        playtest: crate::board_review::PlaytestRegistry::new(),
+        selfcheck: crate::board::review::SelfcheckRegistry::new(),
+        playtest: crate::board::review::PlaytestRegistry::new(),
         #[cfg(feature = "security")]
         security_slot: None,
     };
 
     // ① 锚点主根 == SharedResources 解析根。
     assert_eq!(
-        crate::board_review::resolve_anchor_root(&deps),
+        crate::board::review::resolve_anchor_root(&deps),
         shared.workspace_dir(),
         "锚点主根必须与装配点解析根字节一致"
     );
@@ -2605,7 +2605,7 @@ async fn cluster_editor_gate_off_level_is_none() {
     // shared 插件 Arc 供体（basic home 同 security_level_tests 助手形态）。
     let basic_src = gate_test_home("basic_src");
     write_config_with_security_level(&basic_src, "basic");
-    let plugin = crate::security_setup::build_security_plugin(&basic_src)
+    let plugin = crate::security::security_setup::build_security_plugin(&basic_src)
         .await
         .expect("basic home assembles security plugin");
 

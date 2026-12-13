@@ -368,7 +368,7 @@ pub fn build_agent_loop_from_spec(
     // install = None 零回归；config 与主 loop 同一份）。provider_reloader
     // 注入已随凭据卡撤除（BUG-20261123-012）。
     #[cfg(feature = "security")]
-    if let Some(broker) = crate::credential_broker::current() {
+    if let Some(broker) = crate::security::credential_broker::current() {
         agent_loop.set_credential_broker(broker);
     }
     // per-agent 浏览器 profile（spec 携带；须在
@@ -922,8 +922,8 @@ pub fn build_agent_loop_from_spec(
             .map(|b| b.discussion.wait_trace_comment)
             .unwrap_or(true);
         agent_loop.register_tool(
-            crate::board_wait_tool::TOOL_NAME.to_string(),
-            Box::new(crate::board_wait_tool::BoardWaitTool::new_with_trace(
+            crate::board::wait_tool::TOOL_NAME.to_string(),
+            Box::new(crate::board::wait_tool::BoardWaitTool::new_with_trace(
                 board_store.clone(),
                 format!("worker:{}", spec.display_name),
                 board_wait_trace,
@@ -1062,8 +1062,8 @@ pub fn build_agent_loop_from_spec(
     // cluster worker loop 仍不装（远端任务会话无 goals 语义）。
     #[cfg(feature = "goals")]
     agent_loop.register_plugin_tool(
-        crate::goal_tool::GOAL_TOOL_NAME.to_string(),
-        std::sync::Arc::new(crate::goal_tool::GoalTool::new(
+        crate::goals::goal_tool::GOAL_TOOL_NAME.to_string(),
+        std::sync::Arc::new(crate::goals::goal_tool::GoalTool::new(
             shared.workspace_dir(),
             Some(shared.home.join("config.json")),
         )),

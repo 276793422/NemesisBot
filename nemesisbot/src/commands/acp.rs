@@ -34,7 +34,7 @@ where
     );
     // vault：`vault:<alias>` 解析器同点注入。
     #[cfg(feature = "security")]
-    crate::vault_runtime::install(home);
+    crate::security::vault_runtime::install(home);
 
     crate::acp::run_server_with_io(home.to_path_buf(), reader, writer)
         .await

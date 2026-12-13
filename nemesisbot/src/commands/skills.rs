@@ -1580,9 +1580,9 @@ async fn cmd_learn(home: &std::path::Path, source: &str, name: Option<&str>) -> 
     );
     // vault：`vault:<alias>` 解析器同点注入。
     #[cfg(feature = "security")]
-    crate::vault_runtime::install(home);
+    crate::security::vault_runtime::install(home);
     // 主闸裁决已内聚（off 档批）：内部读 raw config.json。
-    let security_plugin = crate::security_setup::build_security_plugin(home).await;
+    let security_plugin = crate::security::security_setup::build_security_plugin(home).await;
     let shared = std::sync::Arc::new(crate::agent_factory::SharedResources {
         home: home.to_path_buf(),
         workspace: common::workspace_path(home),

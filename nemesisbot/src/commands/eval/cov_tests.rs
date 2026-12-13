@@ -56,7 +56,7 @@ fn seed_report(out_dir: &std::path::Path, subject: &str, response: &str) {
 }
 
 fn write_rules(home: &std::path::Path, rule_value: &str) {
-    let rules = crate::eval_assessor::rules_file_path(home);
+    let rules = crate::eval::eval_assessor::rules_file_path(home);
     std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
     std::fs::write(
         &rules,
