@@ -232,65 +232,67 @@ async function openDetail(d: DeliveryRow) {
             <div v-else-if="filtered.length === 0" style="color: var(--text-secondary); font-size: var(--text-sm);" data-test="empty-list">
               暂无交付记录。任务走交付管线（分支/评审/档案）后在这里出现。
             </div>
-            <table v-else class="dl-table" data-test="dl-table">
-              <thead>
-                <tr>
-                  <th>种类</th>
-                  <th>状态</th>
-                  <th>交付物</th>
-                  <th>节点</th>
-                  <th>变更</th>
-                  <th>时间</th>
-                  <th style="width: 260px;">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="d in filtered" :key="d.idempotency_key" data-test="dl-row">
-                  <td><span class="badge badge-neutral">{{ kindLabel(d.kind) }}</span></td>
-                  <td>
-                    <span class="badge" :class="statusBadge(d.status).cls" data-test="dl-status">{{ statusBadge(d.status).text }}</span>
-                    <a
-                      v-if="d.external_url"
-                      :href="safeExternalUrl(d.external_url) || undefined"
-                      target="_blank"
-                      rel="noopener"
-                      class="pr-link"
-                      data-test="dl-pr-link"
-                    >#{{ d.external_ref }}</a>
-                  </td>
-                  <td>
-                    <code class="dl-key" :title="d.idempotency_key">{{ d.branch || d.idempotency_key }}</code>
-                  </td>
-                  <td>{{ d.node || '—' }}</td>
-                  <td class="dl-diffstat">
-                    <template v-if="d.files_changed != null">
-                      <span class="diffstat-files">{{ d.files_changed }} 文件</span>
-                      <span class="diffstat-add">+{{ d.insertions ?? 0 }}</span>
-                      <span class="diffstat-del">-{{ d.deletions ?? 0 }}</span>
-                    </template>
-                    <template v-else>—</template>
-                  </td>
-                  <td class="dl-ts">{{ formatTs(d.created_at) }}</td>
-                  <td class="dl-actions">
-                    <button class="btn btn-sm" data-test="dl-detail" @click="openDetail(d)">详情</button>
-                    <button
-                      v-if="decidable(d) && d.status !== 'confirmed'"
-                      class="btn btn-sm primary"
-                      data-test="dl-confirm"
-                      :disabled="busyKey === d.idempotency_key"
-                      @click="submitConfirm(d)"
-                    >确认</button>
-                    <button
-                      v-if="decidable(d)"
-                      class="btn btn-sm danger"
-                      data-test="dl-reject"
-                      :disabled="busyKey === d.idempotency_key"
-                      @click="openReject(d)"
-                    >拒绝</button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+            <div v-else class="table-wrap">
+              <table class="table dl-table" data-test="dl-table">
+                <thead>
+                  <tr>
+                    <th>种类</th>
+                    <th>状态</th>
+                    <th>交付物</th>
+                    <th>节点</th>
+                    <th>变更</th>
+                    <th>时间</th>
+                    <th style="width: 260px;">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="d in filtered" :key="d.idempotency_key" data-test="dl-row">
+                    <td><span class="badge badge-neutral">{{ kindLabel(d.kind) }}</span></td>
+                    <td>
+                      <span class="badge" :class="statusBadge(d.status).cls" data-test="dl-status">{{ statusBadge(d.status).text }}</span>
+                      <a
+                        v-if="d.external_url"
+                        :href="safeExternalUrl(d.external_url) || undefined"
+                        target="_blank"
+                        rel="noopener"
+                        class="pr-link"
+                        data-test="dl-pr-link"
+                      >#{{ d.external_ref }}</a>
+                    </td>
+                    <td>
+                      <code class="dl-key" :title="d.idempotency_key">{{ d.branch || d.idempotency_key }}</code>
+                    </td>
+                    <td>{{ d.node || '—' }}</td>
+                    <td class="dl-diffstat">
+                      <template v-if="d.files_changed != null">
+                        <span class="diffstat-files">{{ d.files_changed }} 文件</span>
+                        <span class="diffstat-add">+{{ d.insertions ?? 0 }}</span>
+                        <span class="diffstat-del">-{{ d.deletions ?? 0 }}</span>
+                      </template>
+                      <template v-else>—</template>
+                    </td>
+                    <td class="dl-ts">{{ formatTs(d.created_at) }}</td>
+                    <td class="dl-actions">
+                      <button class="btn btn-sm" data-test="dl-detail" @click="openDetail(d)">详情</button>
+                      <button
+                        v-if="decidable(d) && d.status !== 'confirmed'"
+                        class="btn btn-sm primary"
+                        data-test="dl-confirm"
+                        :disabled="busyKey === d.idempotency_key"
+                        @click="submitConfirm(d)"
+                      >确认</button>
+                      <button
+                        v-if="decidable(d)"
+                        class="btn btn-sm danger"
+                        data-test="dl-reject"
+                        :disabled="busyKey === d.idempotency_key"
+                        @click="openReject(d)"
+                      >拒绝</button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       </template>
@@ -394,19 +396,7 @@ async function openDetail(d: DeliveryRow) {
   font-size: var(--text-xs);
 }
 
-.dl-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--text-sm);
-}
-
-.dl-table th,
-.dl-table td {
-  text-align: left;
-  padding: var(--space-2) var(--space-2);
-  border-bottom: 1px solid var(--border);
-  vertical-align: middle;
-}
+/* .dl-table 基础视觉由全局 .table-wrap table 提供（2026-12-13 表格统一批） */
 
 .dl-key {
   font-family: var(--font-mono, monospace);

@@ -271,26 +271,28 @@ onMounted(async () => {
               <div class="hint" style="margin: 0 0 var(--space-2);">
                 {{ family.label }} · {{ bucket.label }}。pattern 支持通配（如 <code>*</code>、<code>C:\Projects\**</code>）；action：allow 放行 / ask 弹审批卡 / deny 硬拦。resource 为实例级约束（可留空）：技能 <code>skill:名称</code>、MCP <code>mcp:服务器名</code>、插件 <code>plugin:slug</code>，支持 <code>*</code> 通配（如 <code>mcp:*</code>）；留空 = 任意实例。保存前改动只在本地，整档写回。
               </div>
-              <table v-if="rules.length" class="abac-table" data-test="abac-rules-table">
-                <thead><tr><th style="width: 30%;">pattern</th><th style="width: 21%;">resource · 实例</th><th style="width: 150px;">action</th><th>comment</th><th style="width: 130px;"></th></tr></thead>
-                <tbody>
-                  <tr v-for="(r, i) in rules" :key="i" :data-test="'abac-rule-row-' + i">
-                    <td><input v-model="r.pattern" class="form-input mono" placeholder="路径 / 命令 / 域名 pattern" /></td>
-                    <td><input v-model="r.resource" class="form-input mono" data-test="abac-rule-resource" placeholder="如 mcp:github（可留空）" /></td>
-                    <td>
-                      <select v-model="r.action" class="form-select" style="width: 100%;">
-                        <option v-for="a in ACTIONS" :key="a.value" :value="a.value">{{ a.label }}</option>
-                      </select>
-                    </td>
-                    <td><input v-model="r.comment" class="form-input" placeholder="备注（可选）" /></td>
-                    <td style="white-space: nowrap;">
-                      <button class="btn btn-sm" title="上移" :disabled="i === 0" @click="moveRule(i, -1)">↑</button>
-                      <button class="btn btn-sm" title="下移" :disabled="i === rules.length - 1" @click="moveRule(i, 1)">↓</button>
-                      <button class="btn btn-sm danger" data-test="abac-rule-remove" @click="removeRule(i)">删</button>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+              <div v-if="rules.length" class="table-wrap">
+                <table class="table abac-table" data-test="abac-rules-table">
+                  <thead><tr><th style="width: 30%;">pattern</th><th style="width: 21%;">resource · 实例</th><th style="width: 150px;">action</th><th>comment</th><th style="width: 130px;"></th></tr></thead>
+                  <tbody>
+                    <tr v-for="(r, i) in rules" :key="i" :data-test="'abac-rule-row-' + i">
+                      <td><input v-model="r.pattern" class="form-input mono" placeholder="路径 / 命令 / 域名 pattern" /></td>
+                      <td><input v-model="r.resource" class="form-input mono" data-test="abac-rule-resource" placeholder="如 mcp:github（可留空）" /></td>
+                      <td>
+                        <select v-model="r.action" class="form-select" style="width: 100%;">
+                          <option v-for="a in ACTIONS" :key="a.value" :value="a.value">{{ a.label }}</option>
+                        </select>
+                      </td>
+                      <td><input v-model="r.comment" class="form-input" placeholder="备注（可选）" /></td>
+                      <td style="white-space: nowrap;">
+                        <button class="btn btn-sm" title="上移" :disabled="i === 0" @click="moveRule(i, -1)">↑</button>
+                        <button class="btn btn-sm" title="下移" :disabled="i === rules.length - 1" @click="moveRule(i, 1)">↓</button>
+                        <button class="btn btn-sm danger" data-test="abac-rule-remove" @click="removeRule(i)">删</button>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
               <div v-else class="empty-state" style="padding: var(--space-4);">
                 <p style="margin: 0;">此子类目暂无规则（未命中规则走默认姿态 {{ config.default_action || 'deny' }}）。</p>
               </div>
@@ -308,21 +310,23 @@ onMounted(async () => {
             <div class="hint" style="margin: 0 0 var(--space-2);">
               完整路径约束 <code>{user → agent(source) → 工具/实例}</code>：四个维度都是通配（留空 = 该维度不约束），<code>tool</code> 是适用域锚点必填。语义是<strong>约束</strong>不是白名单：只约束声明命中的工具——全链匹配放行、适用但不全配弹审批卡、未声明工具完全不受影响。resource 形态同规则表（<code>skill:名称</code> / <code>mcp:服务器名</code> / <code>plugin:slug</code>）；user 如 <code>human</code> / <code>cluster:*</code>；source 是通道名（<code>web</code> / <code>telegram</code> / <code>cluster</code> 等）。与规则表共用顶部保存按钮，重启网关生效。
             </div>
-            <table v-if="chains.length" class="abac-table" data-test="abac-chains-table">
-              <thead><tr><th style="width: 20%;">tool · 工具（必填）</th><th style="width: 20%;">resource · 实例</th><th style="width: 17%;">user · 发起人</th><th style="width: 17%;">source · 通道</th><th>comment</th><th style="width: 60px;"></th></tr></thead>
-              <tbody>
-                <tr v-for="(c, i) in chains" :key="i" :data-test="'abac-chain-row-' + i">
-                  <td><input v-model="c.tool" class="form-input mono" data-test="abac-chain-tool" placeholder="如 web_fetch / mcp_*" /></td>
-                  <td><input v-model="c.resource" class="form-input mono" data-test="abac-chain-resource" placeholder="可留空" /></td>
-                  <td><input v-model="c.user" class="form-input mono" data-test="abac-chain-user" placeholder="可留空" /></td>
-                  <td><input v-model="c.source" class="form-input mono" data-test="abac-chain-source" placeholder="可留空" /></td>
-                  <td><input v-model="c.comment" class="form-input" placeholder="备注" /></td>
-                  <td style="white-space: nowrap;">
-                    <button class="btn btn-sm danger" data-test="abac-chain-remove" @click="removeChain(i)">删</button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+            <div v-if="chains.length" class="table-wrap">
+              <table class="table abac-table" data-test="abac-chains-table">
+                <thead><tr><th style="width: 20%;">tool · 工具（必填）</th><th style="width: 20%;">resource · 实例</th><th style="width: 17%;">user · 发起人</th><th style="width: 17%;">source · 通道</th><th>comment</th><th style="width: 60px;"></th></tr></thead>
+                <tbody>
+                  <tr v-for="(c, i) in chains" :key="i" :data-test="'abac-chain-row-' + i">
+                    <td><input v-model="c.tool" class="form-input mono" data-test="abac-chain-tool" placeholder="如 web_fetch / mcp_*" /></td>
+                    <td><input v-model="c.resource" class="form-input mono" data-test="abac-chain-resource" placeholder="可留空" /></td>
+                    <td><input v-model="c.user" class="form-input mono" data-test="abac-chain-user" placeholder="可留空" /></td>
+                    <td><input v-model="c.source" class="form-input mono" data-test="abac-chain-source" placeholder="可留空" /></td>
+                    <td><input v-model="c.comment" class="form-input" placeholder="备注" /></td>
+                    <td style="white-space: nowrap;">
+                      <button class="btn btn-sm danger" data-test="abac-chain-remove" @click="removeChain(i)">删</button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
             <div v-else class="empty-state" style="padding: var(--space-4);">
               <p style="margin: 0;">未声明链条——链条闸关闭，所有工具维持原样。</p>
             </div>
@@ -424,9 +428,7 @@ onMounted(async () => {
   margin-left: 4px;
   opacity: 0.7;
 }
-.abac-table {
-  width: 100%;
-}
+/* .abac-table 基础视觉由全局 .table-wrap table 提供（2026-12-13 表格统一批） */
 .state-row {
   display: flex;
   align-items: center;

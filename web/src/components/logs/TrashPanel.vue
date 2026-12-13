@@ -181,46 +181,48 @@ onMounted(load)
       <div v-else-if="!loading && entries.length === 0" class="empty-state" data-test="trash-empty">
         <p>回收站是空的。删除的会话会先移到这里（保留 90 天），可随时恢复。</p>
       </div>
-      <table v-else data-test="trash-table">
-        <thead>
-          <tr>
-            <th>标题</th>
-            <th style="width: 180px;">原会话 ID</th>
-            <th style="width: 160px;">删除时间</th>
-            <th style="width: 90px;">条数</th>
-            <th style="width: 90px;">大小</th>
-            <th style="width: 100px;">来源</th>
-            <th style="width: 150px;">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in entries" :key="r.entry" data-test="trash-row">
-            <td class="cell-title" :title="r.original_session_key">
-              {{ rowTitle(r) }}
-              <span v-if="r.orphan" class="badge badge-warn orphan-badge" title="清单缺失（可能曾手动清理）——按目录名还原">孤儿</span>
-            </td>
-            <td class="cell-mono">{{ r.display_id }}</td>
-            <td>{{ fmtTime(r.deleted_at_ms) }}</td>
-            <td>{{ r.message_count }}</td>
-            <td>{{ fmtSize(r.bytes) }}</td>
-            <td><span class="badge badge-info">{{ SOURCE_LABELS[r.source] ?? r.source }}</span></td>
-            <td>
-              <button
-                class="btn btn-sm"
-                data-test="trash-restore-btn"
-                :disabled="restoreBusy"
-                @click="doRestore(r)"
-              >恢复</button>
-              <button
-                class="btn btn-sm btn-danger"
-                data-test="trash-purge-btn"
-                :disabled="purgeBusy"
-                @click="confirmPurge = r"
-              >彻底删除</button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div v-else class="table-wrap">
+        <table class="table" data-test="trash-table">
+          <thead>
+            <tr>
+              <th>标题</th>
+              <th style="width: 180px;">原会话 ID</th>
+              <th style="width: 160px;">删除时间</th>
+              <th style="width: 90px;">条数</th>
+              <th style="width: 90px;">大小</th>
+              <th style="width: 100px;">来源</th>
+              <th style="width: 150px;">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in entries" :key="r.entry" data-test="trash-row">
+              <td class="cell-title" :title="r.original_session_key">
+                {{ rowTitle(r) }}
+                <span v-if="r.orphan" class="badge badge-warn orphan-badge" title="清单缺失（可能曾手动清理）——按目录名还原">孤儿</span>
+              </td>
+              <td class="cell-mono">{{ r.display_id }}</td>
+              <td>{{ fmtTime(r.deleted_at_ms) }}</td>
+              <td>{{ r.message_count }}</td>
+              <td>{{ fmtSize(r.bytes) }}</td>
+              <td><span class="badge badge-info">{{ SOURCE_LABELS[r.source] ?? r.source }}</span></td>
+              <td>
+                <button
+                  class="btn btn-sm"
+                  data-test="trash-restore-btn"
+                  :disabled="restoreBusy"
+                  @click="doRestore(r)"
+                >恢复</button>
+                <button
+                  class="btn btn-sm btn-danger"
+                  data-test="trash-purge-btn"
+                  :disabled="purgeBusy"
+                  @click="confirmPurge = r"
+                >彻底删除</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- 恢复冲突改名模态（决策②：提示界面允许改名恢复） -->

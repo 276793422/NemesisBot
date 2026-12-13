@@ -103,6 +103,17 @@ function fmtTime(tsMs: number): string {
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 }
 
+// RFC3339（含纳秒+时区，如 2026-12-13T10:46:43.742990400+08:00）→ 本地
+// 「YYYY-MM-DD HH:MM」短格式——原始形态列宽翻倍且参差不齐。解析失败原样
+// 返回（诚实降级，不吞值）。
+function fmtDateTime(iso: string | null): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
 // ── 域绑定管理（ABCD 批 C）─────────────────────────────────────────
 interface DomainBinding {
   tool: string
@@ -369,32 +380,34 @@ async function runUnlockTest() {
                 <span><strong>{{ credStats.counters?.denied ?? 0 }}</strong> <span class="muted">拒绝/出域</span></span>
               </div>
               <div v-if="(credStats.records?.length ?? 0) === 0" class="muted">本次运行暂无凭据引用记录。</div>
-              <table v-else class="table">
-                <thead>
-                  <tr>
-                    <th>时间</th>
-                    <th>工具</th>
-                    <th>槽位</th>
-                    <th>别名</th>
-                    <th>方向（目标摘要）</th>
-                    <th>结果</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="(r, i) in credStats.records" :key="i">
-                    <td class="mono muted">{{ fmtTime(r.ts_ms) }}</td>
-                    <td class="mono">{{ r.tool }}</td>
-                    <td class="mono muted">{{ r.fields || '—' }}</td>
-                    <td class="mono">{{ r.aliases || '—' }}</td>
-                    <td class="muted" :title="r.target_summary">{{ r.target_summary || '—' }}</td>
-                    <td>
-                      <span class="badge" :class="r.outcome === 'denied' || r.outcome === 'out_of_domain' ? 'badge-error' : (r.outcome === 'approved' ? 'badge-info' : 'badge-success')">
-                        {{ OUTCOME_LABELS[r.outcome] ?? r.outcome }}
-                      </span>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+              <div v-else class="table-wrap">
+                <table class="table">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>工具</th>
+                      <th>槽位</th>
+                      <th>别名</th>
+                      <th>方向（目标摘要）</th>
+                      <th>结果</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="(r, i) in credStats.records" :key="i">
+                      <td class="mono muted">{{ fmtTime(r.ts_ms) }}</td>
+                      <td class="mono">{{ r.tool }}</td>
+                      <td class="mono muted">{{ r.fields || '—' }}</td>
+                      <td class="mono">{{ r.aliases || '—' }}</td>
+                      <td class="muted" :title="r.target_summary">{{ r.target_summary || '—' }}</td>
+                      <td>
+                        <span class="badge" :class="r.outcome === 'denied' || r.outcome === 'out_of_domain' ? 'badge-error' : (r.outcome === 'approved' ? 'badge-info' : 'badge-success')">
+                          {{ OUTCOME_LABELS[r.outcome] ?? r.outcome }}
+                        </span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
               <p class="muted hint">
                 仅记别名/槽位/目标摘要等元数据，凭据真值永不落统计或日志；记录环形缓存上限 200 条（旧的先淘汰）；
                 统计为本次运行口径，重启清零——持久审计链（logs/security/ 审计事件）另记。
@@ -492,30 +505,32 @@ async function runUnlockTest() {
             <div v-if="entries.length === 0 && !loading" class="muted">
               {{ status?.exists ? 'vault 为空。' : '尚未创建 vault 文件。' }}
             </div>
-            <table v-else class="table">
-              <thead>
-                <tr>
-                  <th>别名</th>
-                  <th>域</th>
-                  <th>备注</th>
-                  <th>创建时间</th>
-                  <th>轮换时间</th>
-                  <th style="width: 100px;">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="entry in entries" :key="entry.alias">
-                  <td class="mono">{{ entry.alias }}</td>
-                  <td>{{ entry.domain || '—' }}</td>
-                  <td>{{ entry.description || '—' }}</td>
-                  <td class="muted">{{ entry.created_at || '—' }}</td>
-                  <td class="muted">{{ entry.rotated_at || '—' }}</td>
-                  <td>
-                    <button class="btn btn-sm btn-danger" @click="removeEntry(entry)">删除</button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+            <div v-else class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>别名</th>
+                    <th>域</th>
+                    <th>备注</th>
+                    <th style="width: 150px;">创建时间</th>
+                    <th style="width: 150px;">轮换时间</th>
+                    <th style="width: 90px;">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="entry in entries" :key="entry.alias">
+                    <td class="mono">{{ entry.alias }}</td>
+                    <td>{{ entry.domain || '—' }}</td>
+                    <td>{{ entry.description || '—' }}</td>
+                    <td class="muted" :title="entry.created_at ?? ''">{{ fmtDateTime(entry.created_at) }}</td>
+                    <td class="muted" :title="entry.rotated_at ?? ''">{{ fmtDateTime(entry.rotated_at) }}</td>
+                    <td>
+                      <button class="btn btn-sm btn-danger" @click="removeEntry(entry)">删除</button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
             <p class="muted" style="margin-top: var(--space-3); font-size: var(--text-xs);">
               出于安全设计，secret 值永不显示（写入后单向不可读）。
             </p>

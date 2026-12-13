@@ -849,21 +849,23 @@ watch(taskRoot, () => {
 
                   <div v-if="meta.history.length" class="gap-block">
                     <div class="section-title">生成历史</div>
-                    <table class="history-table" data-testid="task-history">
-                      <thead>
-                        <tr><th>时间</th><th>代</th><th>模式</th><th>结果</th><th>文件</th><th>缺口</th></tr>
-                      </thead>
-                      <tbody>
-                        <tr v-for="(h, hi) in meta.history" :key="hi">
-                          <td>{{ fmtTime(h.at) }}</td>
-                          <td>v{{ h.version }}</td>
-                          <td>{{ OUTCOME_LABEL[h.mode] ?? h.mode }}</td>
-                          <td>{{ OUTCOME_LABEL[h.outcome] ?? h.outcome }}</td>
-                          <td>{{ h.files_done }}</td>
-                          <td>{{ h.gap }}</td>
-                        </tr>
-                      </tbody>
-                    </table>
+                    <div class="table-wrap">
+                      <table class="table history-table" data-testid="task-history">
+                        <thead>
+                          <tr><th>时间</th><th>代</th><th>模式</th><th>结果</th><th>文件</th><th>缺口</th></tr>
+                        </thead>
+                        <tbody>
+                          <tr v-for="(h, hi) in meta.history" :key="hi">
+                            <td>{{ fmtTime(h.at) }}</td>
+                            <td>v{{ h.version }}</td>
+                            <td>{{ OUTCOME_LABEL[h.mode] ?? h.mode }}</td>
+                            <td>{{ OUTCOME_LABEL[h.outcome] ?? h.outcome }}</td>
+                            <td>{{ h.files_done }}</td>
+                            <td>{{ h.gap }}</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
 
                   <div class="pair-actions">
@@ -898,37 +900,39 @@ watch(taskRoot, () => {
                 <p v-else-if="!backups.length" class="empty-state" data-testid="task-backups-empty" style="margin: 0;">
                   暂无备份——首次全量重建时自动创建（位于工作区 logs/tiangong/backups/）。
                 </p>
-                <table v-else class="history-table" data-testid="task-backups-table">
-                  <thead>
-                    <tr><th>备份文件</th><th>版本</th><th>时间</th><th>大小</th><th>归属</th><th></th></tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="(b, bi) in backups" :key="b.archive" :data-testid="`backup-row-${bi}`">
-                      <td class="bk-name" :title="b.archive"><code>{{ b.archive }}</code></td>
-                      <td>{{ b.version != null ? `v${b.version}` : '—' }}</td>
-                      <td>{{ fmtBackupTime(b.created_at) }}</td>
-                      <td>{{ fmtSize(b.size_bytes) }}</td>
-                      <td>
-                        <span v-if="b.matched_code_root" :title="b.matched_code_root">{{ b.matched_code_root.split(/[\\/]/).pop() }}</span>
-                        <span
-                          v-else
-                          class="chip st-warn"
-                          data-testid="backup-orphan"
-                          title="该备份缺少归属记录，或原配对已失效"
-                        >归属待确认</span>
-                      </td>
-                      <td class="bk-actions">
-                        <button
-                          class="btn"
-                          :disabled="backupBusy || isOrphan(b)"
-                          :title="isOrphan(b) ? '无法确认备份归属，无法恢复' : '恢复此备份（覆盖当前知识库目录，当前库先自动备份）'"
-                          @click="doBackupRestore(b)"
-                        >恢复</button>
-                        <button class="btn danger" :disabled="backupBusy" @click="doBackupDelete(b)">删除</button>
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
+                <div v-else class="table-wrap">
+                  <table class="table history-table" data-testid="task-backups-table">
+                    <thead>
+                      <tr><th>备份文件</th><th>版本</th><th>时间</th><th>大小</th><th>归属</th><th></th></tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="(b, bi) in backups" :key="b.archive" :data-testid="`backup-row-${bi}`">
+                        <td class="bk-name" :title="b.archive"><code>{{ b.archive }}</code></td>
+                        <td>{{ b.version != null ? `v${b.version}` : '—' }}</td>
+                        <td>{{ fmtBackupTime(b.created_at) }}</td>
+                        <td>{{ fmtSize(b.size_bytes) }}</td>
+                        <td>
+                          <span v-if="b.matched_code_root" :title="b.matched_code_root">{{ b.matched_code_root.split(/[\\/]/).pop() }}</span>
+                          <span
+                            v-else
+                            class="chip st-warn"
+                            data-testid="backup-orphan"
+                            title="该备份缺少归属记录，或原配对已失效"
+                          >归属待确认</span>
+                        </td>
+                        <td class="bk-actions">
+                          <button
+                            class="btn"
+                            :disabled="backupBusy || isOrphan(b)"
+                            :title="isOrphan(b) ? '无法确认备份归属，无法恢复' : '恢复此备份（覆盖当前知识库目录，当前库先自动备份）'"
+                            @click="doBackupRestore(b)"
+                          >恢复</button>
+                          <button class="btn danger" :disabled="backupBusy" @click="doBackupDelete(b)">删除</button>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
 
@@ -1238,21 +1242,7 @@ watch(taskRoot, () => {
   color: var(--text-muted);
   margin-left: 8px;
 }
-.history-table {
-  width: 100%;
-  font-size: var(--text-xs);
-  border-collapse: collapse;
-}
-.history-table th,
-.history-table td {
-  text-align: left;
-  padding: 3px 8px;
-  border-bottom: 1px solid var(--border);
-}
-.history-table th {
-  color: var(--text-muted);
-  font-weight: normal;
-}
+/* .history-table 基础视觉由全局 .table-wrap table 提供（2026-12-13 表格统一批） */
 /* 备份表：文件名长（sanitize 前缀 + ts），窄列截断悬浮看全名；动作列不换行 */
 .bk-name {
   max-width: 260px;

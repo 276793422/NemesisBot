@@ -259,18 +259,20 @@ function clearPreview() {
           <ul v-if="coverage.segment_gaps.length" class="pg-coverage-gaps">
             <li v-for="gap in coverage.segment_gaps" :key="gap">⚠ 整段未产出：{{ gap }}</li>
           </ul>
-          <table v-if="coverageProblems.length" class="pg-coverage-table">
-            <thead>
-              <tr><th>单元</th><th>状态</th><th>说明</th></tr>
-            </thead>
-            <tbody>
-              <tr v-for="e in coverageProblems" :key="e.unit_id + e.status">
-                <td class="pg-mono">{{ e.unit_id }}</td>
-                <td>{{ coverageStatusText[e.status] || e.status }}</td>
-                <td>{{ e.reason || e.location || '—' }}</td>
-              </tr>
-            </tbody>
-          </table>
+          <div v-if="coverageProblems.length" class="table-wrap">
+            <table class="table pg-coverage-table">
+              <thead>
+                <tr><th>单元</th><th>状态</th><th>说明</th></tr>
+              </thead>
+              <tbody>
+                <tr v-for="e in coverageProblems" :key="e.unit_id + e.status">
+                  <td class="pg-mono">{{ e.unit_id }}</td>
+                  <td>{{ coverageStatusText[e.status] || e.status }}</td>
+                  <td>{{ e.reason || e.location || '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
 
         <!-- 应用 -->
@@ -471,23 +473,7 @@ function clearPreview() {
   color: var(--warning, #c07f00);
 }
 
-.pg-coverage-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--text-xs);
-}
-
-.pg-coverage-table th,
-.pg-coverage-table td {
-  text-align: left;
-  padding: var(--space-1) var(--space-2);
-  border-top: 1px solid var(--border-light);
-}
-
-.pg-coverage-table th {
-  color: var(--text-muted);
-  font-weight: 500;
-}
+/* .pg-coverage-table 基础视觉由全局 .table-wrap table 提供（2026-12-13 表格统一批） */
 
 .pg-mono {
   font-family: var(--font-mono);

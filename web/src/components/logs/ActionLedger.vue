@@ -128,46 +128,48 @@ onMounted(load)
       <div v-else-if="!loading && receipts.length === 0" class="empty-state" data-test="ledger-empty">
         <p>暂无回执。connector 操作执行（或被拒绝/限额拦截）后，每笔都会在这里留底。</p>
       </div>
-      <table v-else data-test="ledger-table">
-        <thead>
-          <tr>
-            <th style="width: 150px;">时间</th>
-            <th style="width: 130px;">connector</th>
-            <th style="width: 130px;">op</th>
-            <th style="width: 90px;">风险</th>
-            <th style="width: 100px;">结果</th>
-            <th>摘要</th>
-            <th style="width: 180px;">回执值</th>
-            <th style="width: 90px;">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in filtered" :key="r.receipt_id" data-test="ledger-row">
-            <td class="cell-time">{{ formatTs(r.ts) }}</td>
-            <td class="cell-mono">{{ r.connector }}</td>
-            <td class="cell-mono">{{ r.op }}</td>
-            <td><span class="risk-badge" :class="connectorRiskClass(r.risk)">{{ r.risk }}</span></td>
-            <td><span class="badge" :class="connectorOutcomeClass(r.outcome)">{{ connectorOutcomeLabel(r.outcome) }}</span></td>
-            <td class="cell-summary" :title="r.summary">{{ r.summary }}</td>
-            <td class="cell-mono">
-              <template v-if="r.receipt_value">{{ r.receipt_key ? r.receipt_key + ': ' : '' }}{{ r.receipt_value }}</template>
-              <span v-if="r.undoable" class="badge badge-info undo-badge">可撤销</span>
-            </td>
-            <td>
-              <button
-                v-if="canUndo(r)"
-                class="btn btn-sm btn-danger"
-                data-test="ledger-undo-btn"
-                :disabled="undoBusy"
-                @click="askUndo(r)"
-              >撤销</button>
-            </td>
-          </tr>
-          <tr v-if="filtered.length === 0">
-            <td colspan="8" class="empty-state"><p>该 connector 暂无回执</p></td>
-          </tr>
-        </tbody>
-      </table>
+      <div v-else class="table-wrap">
+        <table class="table" data-test="ledger-table">
+          <thead>
+            <tr>
+              <th style="width: 150px;">时间</th>
+              <th style="width: 130px;">connector</th>
+              <th style="width: 130px;">op</th>
+              <th style="width: 90px;">风险</th>
+              <th style="width: 100px;">结果</th>
+              <th>摘要</th>
+              <th style="width: 180px;">回执值</th>
+              <th style="width: 90px;">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in filtered" :key="r.receipt_id" data-test="ledger-row">
+              <td class="cell-time">{{ formatTs(r.ts) }}</td>
+              <td class="cell-mono">{{ r.connector }}</td>
+              <td class="cell-mono">{{ r.op }}</td>
+              <td><span class="risk-badge" :class="connectorRiskClass(r.risk)">{{ r.risk }}</span></td>
+              <td><span class="badge" :class="connectorOutcomeClass(r.outcome)">{{ connectorOutcomeLabel(r.outcome) }}</span></td>
+              <td class="cell-summary" :title="r.summary">{{ r.summary }}</td>
+              <td class="cell-mono">
+                <template v-if="r.receipt_value">{{ r.receipt_key ? r.receipt_key + ': ' : '' }}{{ r.receipt_value }}</template>
+                <span v-if="r.undoable" class="badge badge-info undo-badge">可撤销</span>
+              </td>
+              <td>
+                <button
+                  v-if="canUndo(r)"
+                  class="btn btn-sm btn-danger"
+                  data-test="ledger-undo-btn"
+                  :disabled="undoBusy"
+                  @click="askUndo(r)"
+                >撤销</button>
+              </td>
+            </tr>
+            <tr v-if="filtered.length === 0">
+              <td colspan="8" class="empty-state"><p>该 connector 暂无回执</p></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- E3 撤销二次确认模态 -->

@@ -464,19 +464,21 @@ onUnmounted(() => {
           </div>
           <template v-else-if="integrity">
             <div data-test="integrity-note" class="note" :class="integrity.verdict === 'ok' ? '' : 'warn-note'">{{ integrity.note }}</div>
-            <table v-if="integrity.files.length" data-test="integrity-table" class="integrity-table">
-              <thead>
-                <tr><th>文件</th><th>判定</th><th>基线摘要</th><th>实际摘要</th></tr>
-              </thead>
-              <tbody>
-                <tr v-for="f in integrity.files" :key="f.name" :data-test="`integrity-file-${f.name}`">
-                  <td class="mono">{{ f.name }}</td>
-                  <td :class="f.verdict === 'ok' ? 'vd-ok' : 'vd-bad'">{{ fileVerdictLabel(f.verdict) }}</td>
-                  <td class="mono" :title="f.expected_sha256">{{ shortSha(f.expected_sha256) }}</td>
-                  <td class="mono" :class="{ 'vd-bad': f.verdict === 'mismatch' }" :title="f.actual_sha256">{{ shortSha(f.actual_sha256) }}</td>
-                </tr>
-              </tbody>
-            </table>
+            <div v-if="integrity.files.length" class="table-wrap" style="margin-top: var(--space-3);">
+              <table data-test="integrity-table" class="table integrity-table">
+                <thead>
+                  <tr><th>文件</th><th>判定</th><th>基线摘要</th><th>实际摘要</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="f in integrity.files" :key="f.name" :data-test="`integrity-file-${f.name}`">
+                    <td class="mono">{{ f.name }}</td>
+                    <td :class="f.verdict === 'ok' ? 'vd-ok' : 'vd-bad'">{{ fileVerdictLabel(f.verdict) }}</td>
+                    <td class="mono" :title="f.expected_sha256">{{ shortSha(f.expected_sha256) }}</td>
+                    <td class="mono" :class="{ 'vd-bad': f.verdict === 'mismatch' }" :title="f.actual_sha256">{{ shortSha(f.actual_sha256) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
             <div v-if="integrity.extra_files.length" data-test="integrity-extras" class="cmp-sub" style="margin-top: var(--space-2);">
               盘上另有 {{ integrity.extra_files.length }} 个非包内文件（用户自装插件，更新不会删除）：{{ integrity.extra_files.join('、') }}
             </div>
@@ -699,23 +701,7 @@ onUnmounted(() => {
   gap: var(--space-2);
   margin-top: var(--space-3);
 }
-.integrity-table {
-  width: 100%;
-  border-collapse: collapse;
-  margin-top: var(--space-3);
-  font-size: var(--text-xs);
-}
-.integrity-table th {
-  text-align: left;
-  color: var(--text-muted);
-  font-weight: 500;
-  padding: var(--space-1) var(--space-2);
-  border-bottom: 1px solid var(--border);
-}
-.integrity-table td {
-  padding: var(--space-1) var(--space-2);
-  border-bottom: 1px solid var(--border);
-}
+/* .integrity-table 基础视觉由全局 .table-wrap table 提供（2026-12-13 表格统一批） */
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
