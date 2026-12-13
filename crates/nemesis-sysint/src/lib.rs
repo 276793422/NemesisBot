@@ -145,12 +145,12 @@ pub fn cert_install(der: &[u8]) -> anyhow::Result<String> {
     #[cfg(windows)]
     {
         windows::cert_install(der)?;
-        return Ok(fp);
+        Ok(fp)
     }
     #[cfg(target_os = "linux")]
     {
         linux::cert_install(der)?;
-        return Ok(fp);
+        Ok(fp)
     }
     // android face：尾块即函数尾（status() 同构形——恒 bail 后不留尾巴，
     // 否则 Ok(fp) unreachable + fp 视同未用，Daily android 腿警告清理）。
@@ -167,12 +167,12 @@ pub fn cert_uninstall(der: &[u8]) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         windows::cert_uninstall(der)?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
         linux::cert_uninstall(der)?;
-        return Ok(());
+        Ok(())
     }
     // android face：尾块即函数尾（cert_install 同构形，无 unreachable 尾巴）。
     #[cfg(not(any(windows, target_os = "linux")))]
