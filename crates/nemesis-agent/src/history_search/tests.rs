@@ -23,6 +23,15 @@ fn test_cjk_bigrams() {
     assert_eq!(cjk_bigrams("deploy 部署 now"), "deploy 部署 now");
     // Mixed CJK/Latin boundaries split runs.
     assert_eq!(cjk_bigrams("中文abc"), "中文 abc");
+    // BUG-20261214-003：单字 CJK 邻 latin 也必须分词（此前粘成单 token
+    // 「在linux」「v3版」，查「在」「版」恒零命中）。
+    assert_eq!(cjk_bigrams("在Linux"), "在 Linux");
+    assert_eq!(cjk_bigrams("v3版 发布"), "v3 版 发布");
+    // 索引列形态：unigram + bigram（run 中间字符需独立 token 才能被单字
+    // 查询等值命中；查询侧仍只用紧 bigram 形态，cjk_bigrams 上面的 pin）。
+    assert_eq!(cjk_index_text("部署文档"), "部 署 文 档 部署 署文 文档");
+    assert_eq!(cjk_index_text("在Linux"), "在 Linux");
+    assert_eq!(cjk_index_text("好"), "好");
     // Punctuation separates words (dropped, not indexed).
     assert_eq!(cjk_bigrams("hello, 世界!"), "hello 世界");
     // Empty stays empty.
@@ -88,9 +97,9 @@ fn cjk_bigrams_covers_extension_b_plane() {
     // U+20000..=U+2A6DF（CJK ext B）也算 CJK：单字 1-gram、双字 bigram。
     assert_eq!(cjk_bigrams("𠀀"), "𠀀");
     assert_eq!(cjk_bigrams("𠀀𠀁"), "𠀀𠀁");
-    // 与拉丁词相邻时分属两段。注意：单字 CJK flush 不补尾随空格（那个
-    // 补空格的 if 在 len>1 的 else 分支里），所以后跟的拉丁词直接粘连。
-    assert_eq!(cjk_bigrams("x𠀀y"), "x 𠀀y");
+    // 与拉丁词相邻时分属两段（BUG-20261214-003：单字 flush 此前不带尾随
+    // 空格，「x𠀀y」粘成「x 𠀀y」单 token，查「𠀀」恒失配）。
+    assert_eq!(cjk_bigrams("x𠀀y"), "x 𠀀 y");
 }
 
 #[test]

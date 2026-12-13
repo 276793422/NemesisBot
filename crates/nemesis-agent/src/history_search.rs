@@ -315,11 +315,26 @@ fn record_open_failure(st: &mut IndexState, e: &str) {
     }
 }
 
-/// Expand CJK runs into overlapping bigrams for the `content_bigram` column.
-/// Latin/digit/punct words pass through whole; CJK runs become bigram
-/// sequences. Single-char CJK runs emit the char itself (a 1-gram can't
-/// form a bigram and must stay findable).
+/// 查询侧 CJK 展开：CJK run → 覆盖 bigram 序列；单字 run 输出该字。
+/// 单字 run 必须带尾随空格（BUG-20261214-003）：缺空格会与相邻 latin
+/// 词粘成一个 unicode61 token（「在Linux」→「在linux」），查询臂等值
+/// 恒失配。Latin/digit 词原样整词通过。
 pub fn cjk_bigrams(text: &str) -> String {
+    cjk_expand(text, false)
+}
+
+/// 索引列形态（`content_bigram` 列）：查询侧 bigram 之外，CJK run 的每个
+/// 字额外发独立 unigram token（BUG-20261214-003 查询半边）——run 中间
+/// 位置的字符不出现在任何以它开头的 bigram 里（「帮我在」的「在」只在
+/// 「我在」尾部），单字查询要等值命中必须有独立 token。代价约 2 倍列宽
+/// （可重建缓存，可接受）。
+pub fn cjk_index_text(text: &str) -> String {
+    cjk_expand(text, true)
+}
+
+/// 共享展开内核：`with_unigrams=false` = 仅 bigram（查询侧，紧匹配）；
+/// `true` = unigram + bigram（索引列侧）。
+fn cjk_expand(text: &str, with_unigrams: bool) -> String {
     let mut out = String::with_capacity(text.len() * 2);
     let mut latin: Vec<char> = Vec::new(); // current non-CJK word run
     let mut cjk: Vec<char> = Vec::new(); // current CJK run
@@ -327,19 +342,21 @@ pub fn cjk_bigrams(text: &str) -> String {
         if run.is_empty() {
             return;
         }
-        if run.len() == 1 {
+        // 单字 unigram：既是单字 run 的唯一 token，也是多字 run 的可查
+        // 单字锚点；尾随空格保证与相邻 latin 词不粘连。
+        if with_unigrams {
+            for ch in run.iter() {
+                out.push(*ch);
+                out.push(' ');
+            }
+        } else if run.len() == 1 {
             out.push(run[0]);
-        } else {
-            for w in run.windows(2) {
-                out.push(w[0]);
-                out.push(w[1]);
-                out.push(' ');
-            }
-            // windows loop leaves a trailing space per pair; trim handled by
-            // the final String builder — push trailing space for single too.
-            if !out.ends_with(' ') && !out.is_empty() {
-                out.push(' ');
-            }
+            out.push(' ');
+        }
+        for w in run.windows(2) {
+            out.push(w[0]);
+            out.push(w[1]);
+            out.push(' ');
         }
         run.clear();
     };
@@ -599,7 +616,7 @@ fn insert_row(
             role,
             timestamp,
             content,
-            cjk_bigrams(content)
+            cjk_index_text(content)
         ],
     )
 }

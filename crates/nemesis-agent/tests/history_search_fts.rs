@@ -707,3 +707,34 @@ fn test_reindex_mid_read_failure_does_not_count_or_register() {
 
     std::fs::remove_dir(&decoy).expect("decoy removed");
 }
+
+/// BUG-20261214-003：单字 CJK 邻 latin 词必须可检索。此前 cjk_bigrams
+/// 单字 run flush 不带尾随空格，「帮我在Linux上部署服务」「v3版」粘成
+/// 单 unicode61 token，查「在」「版」时 phrase/bigram 双臂全失配 → 恒零
+/// 命中（2026-12-14 R6103 CLI 实机取证）。
+#[test]
+fn test_fts_single_cjk_char_adjacent_latin_findable() {
+    let _g = family_guard();
+    let k = fresh_session("singlecjk");
+    append_chat_log(&k, "user", "帮我在Linux上部署服务");
+    append_chat_log(&k, "assistant", "v3版 已发布");
+    reindex_session_logs();
+
+    let hits = search("在", 10);
+    assert!(
+        hits.iter()
+            .any(|h| h.session_key == k.replace(':', "_") && h.seq == 0),
+        "single CJK char adjacent to latin must be findable: {:?}",
+        hits
+    );
+    let hits2 = search("版", 10);
+    assert!(
+        hits2
+            .iter()
+            .any(|h| h.session_key == k.replace(':', "_") && h.seq == 1),
+        "trailing single CJK char after latin must be findable: {:?}",
+        hits2
+    );
+
+    delete_chat_log(&k);
+}
