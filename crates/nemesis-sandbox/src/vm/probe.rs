@@ -326,6 +326,12 @@ pub fn classify_accel_bootstrap(f: &HostAccelFacts) -> AccelBootstrap {
 /// 事实采集（当前宿主；零进程化——文件存在性 / 权限位 / /proc 文本 /
 /// LoadLibrary，最重一次 `sudo -n` 级别都没有）。
 pub fn collect_accel_facts() -> HostAccelFacts {
+    // android face：无 cfg(linux/windows) 变异臂 → mut 无消费者（unused_mut
+    // 警告清理）；desktop face 各自平台臂实写 f，mut 必需。
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "windows")),
+        allow(unused_mut)
+    )]
     let mut f = HostAccelFacts {
         os: std::env::consts::OS,
         ..Default::default()

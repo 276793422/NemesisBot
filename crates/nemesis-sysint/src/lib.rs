@@ -145,17 +145,21 @@ pub fn cert_install(der: &[u8]) -> anyhow::Result<String> {
     #[cfg(windows)]
     {
         windows::cert_install(der)?;
+        return Ok(fp);
     }
     #[cfg(target_os = "linux")]
     {
         linux::cert_install(der)?;
+        return Ok(fp);
     }
+    // android face：尾块即函数尾（status() 同构形——恒 bail 后不留尾巴，
+    // 否则 Ok(fp) unreachable + fp 视同未用，Daily android 腿警告清理）。
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = der;
+        let _ = fp;
         anyhow::bail!("本平台暂无证书库实现（当前仅 Windows/Linux）");
     }
-    Ok(fp)
 }
 
 /// 从系统信任库摘除证书（按指纹匹配；证书不在库 = Err 显式报）。
@@ -163,17 +167,19 @@ pub fn cert_uninstall(der: &[u8]) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         windows::cert_uninstall(der)?;
+        return Ok(());
     }
     #[cfg(target_os = "linux")]
     {
         linux::cert_uninstall(der)?;
+        return Ok(());
     }
+    // android face：尾块即函数尾（cert_install 同构形，无 unreachable 尾巴）。
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = der;
         anyhow::bail!("本平台暂无证书库实现（当前仅 Windows/Linux）");
     }
-    Ok(())
 }
 
 /// 查询证书是否在系统信任库（按指纹匹配）。

@@ -248,6 +248,11 @@ pub enum OpsFail {
     /// 磁盘空间不足。
     DiskSpace { needed: u64, free: u64 },
     /// 用户在向导/确认处取消。
+    /// linux 向导的取消在 main.rs 里直退 3（`return 3`），不构造本变体
+    /// ——变体为 windows 安装器同构契约（同枚举形状 / 同退出码域）与
+    /// exit_code_of 完备映射保留，tests 消费（setup-linux release 面
+    /// never constructed 警告清理，BUG-20261213-015）。
+    #[allow(dead_code)]
     Cancelled,
 }
 

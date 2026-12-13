@@ -117,6 +117,9 @@ pub(crate) async fn terminal_loop_tick<W: Future>(token: &CancellationToken, wai
 /// - 注册失败（同类型 handler 已注册等）= `expect` fail-fast：静默丢单臂
 ///   让停机面残缺不可观测，panic 至少留痕（gateway 本函数只装配一次，
 ///   无冲突条件）。
+// android face：impl 门 not(android)（BUG-20261213-013 调用点同款门）之后，
+// android 上构造点为零 → struct 整体同门（never constructed 警告清理）。
+#[cfg(not(target_os = "android"))]
 pub(crate) struct ShutdownSignalSet {
     #[cfg(windows)]
     close: tokio::signal::windows::CtrlClose,
