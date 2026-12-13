@@ -95,6 +95,14 @@ pub enum ZiweiAttachError {
     #[error("payload DLL 路径过长（UTF-16 {0} 单位，上限 259——超出会被截断致目标内加载失败）")]
     DllPathTooLong(usize),
     #[error(
+        "握手令牌超长（{0} 字节，上限 63——静默截断会使目标内握手令牌失配（连回被拒），必须在注入前诚实拒绝"
+    )]
+    TokenTooLong(usize),
+    #[error(
+        "管道名过长（UTF-16 {0} 单位，上限 127——静默截断会使目标内连回错误管道名（握手挂死），必须在注入前诚实拒绝"
+    )]
+    PipeNameTooLong(usize),
+    #[error(
         "payload 在目标内 LoadLibraryW 失败（stub 退码 4：路径不存在/依赖缺失/被安全软件拦截）"
     )]
     PayloadLoadFailed,
@@ -239,9 +247,19 @@ fn payload_machine(dll: &[u8]) -> Result<u16, ZiweiAttachError> {
 pub fn attach_inject(params: &ZiweiAttachParams) -> Result<ZiweiAttachOutcome, ZiweiAttachError> {
     // UTF-16 长度预检（fs::read 之前）：超限旧实现 take(259) 静默截断 →
     // 目标内 LoadLibraryW 找不到文件 →（守卫在位前）call NULL 崩目标进程。
+    // BUG-20261213-035：token/pipe_name 同走 spawn 前诚实拒绝——旧实现
+    // `min(63)`/`take(127)` 静默截断（与 dll_path 已修形态同族断档），
+    // 截断后目标内握手令牌失配/连回错误管道，失败现场误导诊断。
     let u16_len = params.dll_path.to_string_lossy().encode_utf16().count();
     if u16_len > 259 {
         return Err(ZiweiAttachError::DllPathTooLong(u16_len));
+    }
+    if params.token.len() > 63 {
+        return Err(ZiweiAttachError::TokenTooLong(params.token.len()));
+    }
+    let pipe_u16_len = params.pipe_name.encode_utf16().count();
+    if pipe_u16_len > 127 {
+        return Err(ZiweiAttachError::PipeNameTooLong(pipe_u16_len));
     }
     let dll_bytes = std::fs::read(&params.dll_path)
         .map_err(|e| ZiweiAttachError::PayloadPe(format!("{}: {e}", params.dll_path.display())))?;
