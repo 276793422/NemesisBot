@@ -204,6 +204,53 @@ fn rejects_rest_without_http_base() {
 }
 
 #[test]
+fn rejects_base_without_scheme_loud() {
+    // BUG-20261214-009：拼接契约 base 半边的 scheme 闸——无 scheme 装得进
+    // 清单，security 在场时每次调用报「SSRF 校验拒绝」（笔误伪装成安全拦
+    // 截），缺席时 reqwest relative-URL 错：逐次失败报错离根因远。
+    for bad_base in [
+        "example.com/v1",
+        "//example.com",
+        "localhost:8080",
+        "ftp://x",
+    ] {
+        let bad = VALID_REST.replace(
+            "base = \"https://quotes.example.com\"",
+            &format!("base = \"{bad_base}\""),
+        );
+        let err = parse_connector_manifest(&bad).expect_err(bad_base);
+        assert!(
+            err.contains("必须以 http:// 或 https:// 开头"),
+            "base {bad_base}: {err}"
+        );
+    }
+    // scheme-only / `scheme:///path`（host 空）同拒。
+    for bad_base in ["http://", "https:///path"] {
+        let bad = VALID_REST.replace(
+            "base = \"https://quotes.example.com\"",
+            &format!("base = \"{bad_base}\""),
+        );
+        let err = parse_connector_manifest(&bad).expect_err(bad_base);
+        assert!(err.contains("host"), "base {bad_base}: {err}");
+    }
+}
+
+#[test]
+fn base_scheme_case_insensitive_accepted() {
+    // RFC 3986：scheme 大小写不敏感——大写形态合法（防过度收紧回归钉）。
+    let ok = VALID_REST.replace(
+        "base = \"https://quotes.example.com\"",
+        "base = \"HTTPS://Quotes.Example.Com\"",
+    );
+    let c = parse_connector_manifest(&ok).expect("uppercase scheme");
+    assert_eq!(
+        c.base_url.as_deref(),
+        Some("HTTPS://Quotes.Example.Com"),
+        "scheme 归一不做大小写改写（原样保留）"
+    );
+}
+
+#[test]
 fn rejects_invalid_path_placeholders() {
     for bad_path in [
         "/x/{Bad Name}",

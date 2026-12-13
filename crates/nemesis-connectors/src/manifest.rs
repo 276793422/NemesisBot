@@ -416,6 +416,35 @@ fn validate(raw: ConnectorManifestRaw) -> Result<ValidatedConnector, String> {
             meta.id
         ));
     }
+    // scheme 闸（BUG-20261214-009）：拼接契约 `format!("{base}{path}")` 的
+    // base 半边——无 scheme 装得进清单，security 在场时每次调用报「SSRF 校
+    // 验拒绝」（清单笔误伪装成安全拦截）、缺席时 reqwest relative-URL 错，
+    // 报错离根因远（「装得进去 ≠ 校验得住」同族；017 封 path 接缝，本闸补
+    // base 半边）。只认 http/https（RFC 3986 scheme 大小写不敏感）；
+    // scheme-only / `scheme:///path`（host 空）同拒。
+    if let Some(b) = base_url.as_deref() {
+        let bytes = b.as_bytes();
+        let scheme_len = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+            Some(8)
+        } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+            Some(7)
+        } else {
+            None
+        };
+        let Some(n) = scheme_len else {
+            return Err(format!(
+                "connector `{}`: [connector.http].base 必须以 http:// 或 https:// 开头（实际 `{b}`）——无 scheme 的 base 每次调用都在运行期失败，报错离根因远",
+                meta.id
+            ));
+        };
+        let rest = &b[n..];
+        if rest.is_empty() || rest.starts_with('/') {
+            return Err(format!(
+                "connector `{}`: [connector.http].base 缺 host（`{b}` scheme 后必须跟主机名，如 http://127.0.0.1:3000/api/v1）",
+                meta.id
+            ));
+        }
+    }
     // clone_url（域剥离批 C）：trim 后空串 = 声明了空的——loud 拒（与 base
     // 同语义：装得进去 ≠ 校验得住）。
     let clone_url = meta.clone_url.as_ref().map(|u| u.trim().to_string());
