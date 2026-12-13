@@ -1295,6 +1295,30 @@ impl SessionFactory for RealSessionFactory {
                 .map(|s| s.recording)
                 .unwrap_or(true);
             nemesis_agent::r#loop::session_error_recorder::init(cwd.clone(), se_enabled);
+            // 本机开发环境工具链启动锚点自检（与 gateway/run 同源策略，同步
+            // await——ACP 会话装配本来就有进程级一次性成本；首扫只发生一次，
+            // 后续会话走轻量锚点校验）。失败诚实 warn 不阻塞会话装配。
+            {
+                let dev_env_cfg_path = nemesis_path::resolve_dev_env_config_path_in_workspace(
+                    &std::path::PathBuf::from(&cwd),
+                );
+                match nemesis_agent::dev_env::verify_and_repair_on_startup(&dev_env_cfg_path).await
+                {
+                    Ok(report) => {
+                        if report.initial_full_scan {
+                            tracing::info!(
+                                "[DevEnv] acp session: initial host toolchain scan completed"
+                            );
+                        } else {
+                            tracing::debug!(
+                                reprobed = ?report.reprobed_builtins,
+                                "[DevEnv] acp session: anchor verify settled"
+                            );
+                        }
+                    }
+                    Err(e) => tracing::warn!("[DevEnv] acp session: startup verify failed: {e}"),
+                }
+            }
             let shared = Arc::new(crate::agent_factory::SharedResources {
                 home: self.home.clone(),
                 workspace: cwd,

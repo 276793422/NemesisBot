@@ -1,10 +1,14 @@
 <script setup lang="ts">
 /**
- * P2-1 (2026-08-24 UI entry gap): 「代码开发」页。
+ * 「代码开发」页（2026-12-13 起双 TAB；原 P2-1 单页六卡 → TAB 2）。
  *
- * 四张卡：
+ * TAB 1【开发环境】（默认）：本机工具链盘点（components/coding/DevEnvTab.vue）
+ *  ——与 LSP 无关，恒可用（/coding 路由已摘 VITE_FEATURE_LSP 门控）。
+ * TAB 2【工具与委派】六张卡：
  *  1. 语义代码工具（LSP）—— agents.lsp_tool 开关 + 五语言服务器实时
  *     PATH 探测（coding.lsp_status，禁止前端硬编码——§九.6）。
+ *     仅 VITE_FEATURE_LSP !== 'false' 渲染（IoT 预设 lsp=false 时
+ *     coding.lsp_status/lsp_install 命令面退出，卡同步隐藏）。
  *  2. Claude Code 委派 —— agents.claude_code_tool 开关 + 固定危险档
  *     （--permission-mode：default/accept_edits/plan/bypass_permissions）。
  *  3. Codex 委派 —— agents.codex_tool 开关 + 沙盒档
@@ -18,18 +22,36 @@
  *     reject（会话忙时直接拒绝）/ queue（忙时排队，本轮结束自动继续，
  *     E1 默认）/ steer（queue + `!` 前缀紧急插话注入下一步思考前）。
  *
- * 写入走通用 config.set_field（ConfigStore 落盘）；前三个开关都是
- * AgentLoop 启动时 PATH 探测注册——保存后需重启 Agent（一键
- * agent.stop → agent.start，无需重启进程）。并发模式同样是启动时读取
- * （check_config_reload 只重解析 tier，不重解析并发模式）。
+ * 写入走通用 config.set_field（ConfigStore 落盘）；开关都是 AgentLoop
+ * 启动时读取——保存后需重启 Agent（一键 agent.stop → agent.start）。
+ * TAB 状态纯 route query 派生（?tab=env|tools，ExecutorsView 同构）。
  */
 
-import { ref, watch, onMounted } from 'vue'
+import { ref, watch, onMounted, computed } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import DevEnvTab from '../components/coding/DevEnvTab.vue'
 
 const { request } = useWSAPI()
 const toast = useToast()
+
+const route = useRoute()
+const router = useRouter()
+
+// --- 双 TAB（route query 单一真相源） ----------------------------------------
+type Tab = 'env' | 'tools'
+// LSP 卡独立门控：IoT 预设 lsp=false 时 coding.lsp_status/lsp_install 不注册，
+// 卡片与对应请求同步隐藏；页面本体与开发环境 TAB 不受影响。
+const lspFeatureEnabled = import.meta.env.VITE_FEATURE_LSP !== 'false'
+
+const tab = computed<Tab>(() => (route.query.tab === 'tools' ? 'tools' : 'env'))
+
+function switchTab(t: Tab) {
+  if (t === tab.value) return
+  // replace 而非 push：TAB 切换不产生历史栈噪音；保留其余 query。
+  router.replace({ query: { ...route.query, tab: t } })
+}
 
 // --- LSP probe state (from backend, never hard-coded) ----------------------
 interface LspLang {
@@ -79,9 +101,11 @@ let saveTimer: ReturnType<typeof setTimeout> | undefined
 
 async function loadAll() {
   try {
+    // lsp_status 随 LSP feature 门控（IoT 预设 lsp=false 时该命令不注册，
+    // 请求会报 unknown command——卡片隐藏时不发）。
     const [cfg, lsp] = await Promise.all([
       request('coding', 'config'),
-      request('coding', 'lsp_status'),
+      lspFeatureEnabled ? request('coding', 'lsp_status') : Promise.resolve(null),
     ])
     lspEnabled.value = cfg?.lsp?.enabled ?? false
     lspAutoInstall.value = cfg?.lsp?.auto_install ?? false
@@ -213,19 +237,36 @@ onMounted(async () => {
   <div class="page-coding">
     <div class="page-header">
       <h2>代码开发</h2>
-      <button class="btn btn-sm" :disabled="restartingAgent" @click="restartAgent">
-        {{ restartingAgent ? '重启中…' : '重启 Agent 生效' }}
-      </button>
     </div>
     <div class="page-body">
-      <div v-if="loading" style="text-align: center; padding: var(--space-8);">
-        <div class="spinner spinner-lg" style="margin: 0 auto;"></div>
+      <div class="tabs">
+        <button class="tab" :class="{ active: tab === 'env' }" data-test="coding-tab-env" @click="switchTab('env')">
+          开发环境
+        </button>
+        <button class="tab" :class="{ active: tab === 'tools' }" data-test="coding-tab-tools" @click="switchTab('tools')">
+          工具与委派
+        </button>
       </div>
 
-      <div v-if="!loading" style="display: flex; flex-direction: column; gap: var(--space-4);">
+      <!-- TAB 1：开发环境盘点（恒可用，不随 LSP feature 裁剪） -->
+      <DevEnvTab v-if="tab === 'env'" />
 
-        <!-- 卡 1：LSP 语义代码工具 -->
-        <div class="card">
+      <!-- TAB 2：工具与委派（原六卡） -->
+      <template v-else>
+        <div v-if="loading" style="text-align: center; padding: var(--space-8);">
+          <div class="spinner spinner-lg" style="margin: 0 auto;"></div>
+        </div>
+
+        <div v-if="!loading" style="display: flex; flex-direction: column; gap: var(--space-4);">
+
+          <div class="tools-toolbar">
+            <button class="btn btn-sm" :disabled="restartingAgent" @click="restartAgent">
+              {{ restartingAgent ? '重启中…' : '重启 Agent 生效' }}
+            </button>
+          </div>
+
+        <!-- 卡 1：LSP 语义代码工具（随 LSP feature 门控；IoT 预设隐藏） -->
+        <div v-if="lspFeatureEnabled" class="card" data-test="lsp-card">
           <div class="card-header"><h3>语义代码工具（LSP）</h3></div>
           <div style="padding: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3);">
             <p class="muted">
@@ -440,12 +481,17 @@ onMounted(async () => {
           </div>
         </div>
 
-      </div>
+        </div>
+      </template>
     </div>
   </div>
 </template>
 
 <style scoped>
+.tools-toolbar {
+  display: flex;
+  justify-content: flex-end;
+}
 .settings-grid {
   display: grid;
   grid-template-columns: 220px 1fr;

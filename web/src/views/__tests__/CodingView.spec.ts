@@ -5,10 +5,20 @@ import { useToast } from '../../composables/useToast'
 // M6 补测（quality-hardening goal 2026-08-25）：P2-1 代码开发页 ——
 // 双请求加载（config + lsp_status，语言表来自后端不硬编码）、
 // 初始加载不发写、防抖保存 5 字段、一键重启顺序。
+// 2026-12-13 双 TAB 化：本文件全部用例挂 ?tab=tools（六卡所在 TAB）；
+// TAB 1 开发环境盘点（DevEnvTab）另有专属 spec。
 
 const requestMock = vi.fn()
 vi.mock('../../composables/useWSAPI', () => ({
   useWSAPI: () => ({ request: (...args: any[]) => requestMock(...args) }),
+}))
+const routerMocks = vi.hoisted(() => ({
+  replace: vi.fn(),
+}))
+let queryMock: Record<string, unknown> = {}
+vi.mock('vue-router', () => ({
+  useRoute: () => ({ query: queryMock }),
+  useRouter: () => ({ replace: routerMocks.replace, push: vi.fn() }),
 }))
 
 import CodingView from '../CodingView.vue'
@@ -32,7 +42,9 @@ function lsp(langs: [string, string, string, boolean][], wouldRegister = true) {
 }
 
 beforeEach(() => {
+  queryMock = { tab: 'tools' }
   requestMock.mockReset()
+  routerMocks.replace.mockReset()
   useToast().toasts.splice(0)
   vi.useFakeTimers()
 })

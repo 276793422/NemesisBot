@@ -52,6 +52,9 @@ pub mod context;
 /// stream-json / codex app-server）。运行闸 `agents.delegate.enabled`（默认
 /// 关）+ CLI 在场探测；复用后台注册表复用件；estop 联动。
 pub mod delegate_registry;
+/// 本机开发环境工具链盘点与 Agent 注入运行时（探测器 + 启动锚点自检 +
+/// mtime 热缓存 Handle）。schema 与渲染单一真相源在 `nemesis_config::dev_env`。
+pub mod dev_env;
 pub mod discipline;
 pub mod estop;
 pub mod event_ledger;

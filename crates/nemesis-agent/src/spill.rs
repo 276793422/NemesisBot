@@ -300,7 +300,7 @@ fn cleanup_expired_at(spill_dir: &Path, cutoff: std::time::SystemTime) -> usize 
 /// 直扫——两形态枚举与 resolve 的类型感知输出一致（chat/heartbeat 等
 /// typed 目录 + 扁平存量）。
 pub fn session_home_spill_dirs(workspace: &Path) -> Vec<PathBuf> {
-    let agents = workspace.join("agents");
+    let agents = nemesis_path::resolve_agents_root_in_workspace(workspace);
     let mut out = Vec::new();
     let Ok(top) = std::fs::read_dir(&agents) else {
         return out;
@@ -315,7 +315,7 @@ pub fn session_home_spill_dirs(workspace: &Path) -> Vec<PathBuf> {
             continue;
         }
         // 扁平存量形态：agents/<id>/home/spill
-        let flat = a_path.join("home").join("spill");
+        let flat = a_path.join(nemesis_path::HOME_SEGMENT).join("spill");
         if flat.is_dir() {
             out.push(flat);
         }
@@ -331,7 +331,7 @@ pub fn session_home_spill_dirs(workspace: &Path) -> Vec<PathBuf> {
             if !k_path.is_dir() {
                 continue;
             }
-            let typed = k_path.join("home").join("spill");
+            let typed = k_path.join(nemesis_path::HOME_SEGMENT).join("spill");
             if typed.is_dir() {
                 out.push(typed);
             }

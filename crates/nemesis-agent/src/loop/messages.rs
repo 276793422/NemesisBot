@@ -725,9 +725,11 @@ impl AgentLoop {
         //（与 BackendRoutingExecutor 同源语义——切档下一轮即真），vm 档
         // 追加 guest 路径语义行，process 档空串不追加（字节不变，golden
         // 快照不受扰）。常量文本跨轮稳定，cache 前缀不受损。
+        let mut is_vm_exec_env = false;
         if let Some(resolver) = self.exec_env_resolver.read().as_ref() {
             let note = resolver();
             if !note.is_empty() {
+                is_vm_exec_env = true;
                 snapshot_section.push_str(&format!("\n{note}"));
             }
         }
@@ -819,6 +821,19 @@ impl AgentLoop {
                 .read()
                 .as_ref()
                 .and_then(|source| source())
+            {
+                sections.push(section);
+            }
+            // 本机开发环境工具链资源库（`config.dev_env.json`，mtime 热缓存）：
+            // 属本机用户可信资源配置，不受外部仓库 `InstructionTrust::Isolated` 过滤；
+            // 仅当处于 VM Guest 档（`is_vm_exec_env`）时跳过宿主机工具链段，避免误导
+            // 模型在 Linux VM 中调用宿主机路径。开关关或未装配返回 None，零字节变化。
+            if !is_vm_exec_env
+                && let Some(section) = self
+                    .dev_env_section_source
+                    .read()
+                    .as_ref()
+                    .and_then(|source| source())
             {
                 sections.push(section);
             }

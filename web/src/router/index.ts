@@ -51,10 +51,12 @@ const routes: RouteRecordRaw[] = [
   // 整包退出（features.toml「IoT/单机建议关」），页面必须同步裁剪
   //（R497：此前两预设关掉后页面仍注册，打开=对着已消失后端报 unknown command）。
   ...(import.meta.env.VITE_FEATURE_CONNECTORS !== 'false' ? [{ path: '/connectors', name: 'connectors', component: () => import('../views/ConnectorsView.vue') }] : []),
-  // P2-1 (2026-08-24 UI entry gap): 「代码开发」页（LSP/CLI 委派配置）。
-  // lsp feature 门控：CodingView 的 WSAPI 消费面（coding.config/lsp_status/
-  // lsp_install）全部挂在 coding 模块，IoT 预设 lsp=false 时整模块退出。
-  ...(import.meta.env.VITE_FEATURE_LSP !== 'false' ? [{ path: '/coding', name: 'coding', component: () => import('../views/CodingView.vue') }] : []),
+  // P2-1 (2026-08-24 UI entry gap): 「代码开发」页（开发环境盘点 + LSP/CLI
+  // 委派配置，2026-12-13 起双 TAB）。恒注册：coding WSAPI 模块本身无 feature
+  // 门控（dev_env.* / coding.config 恒在），开发环境盘点 TAB 不随 lsp 裁剪；
+  // TAB 2 内的 LSP 卡片单独按 VITE_FEATURE_LSP 门控（IoT 预设 lsp=false 时
+  // 仅 LSP 卡消失，页面与其余卡照常）。
+  { path: '/coding', name: 'coding', component: () => import('../views/CodingView.vue') },
   ...(import.meta.env.VITE_FEATURE_WORKFLOW !== 'false' ? [{ path: '/workflows', name: 'workflows', component: () => import('../views/WorkflowView.vue') }] : []),
   // 事件管理面（项1 事件驱动唤醒 P2，events feature / VITE_FEATURE_EVENTS
   // 门控）：fs 事件规则（events.json）+ 泵统计 + cron/后台进程源只读收编。

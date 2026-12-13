@@ -3909,7 +3909,9 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "which",
  "windows-sys 0.59.0",
+ "winreg 0.55.0",
 ]
 
 [[package]]

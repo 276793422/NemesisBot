@@ -757,6 +757,15 @@ pub fn build_agent_loop_from_spec(
         // 旧形态。
         agent_loop.set_knowledge_handle(Some(khandle));
     }
+    // 本机开发环境工具链资源库注入（锚主 workspace 的 config.dev_env.json）：
+    // 项目 AgentLoop（L6++）与自建 Agent 共享本机工具链盘点，mtime 热生效；
+    // VM Guest 档由 messages.rs 的 is_vm_exec_env 守卫自动跳过。
+    {
+        let dev_env_handle = std::sync::Arc::new(
+            nemesis_agent::dev_env::DevEnvHandle::from_workspace(&shared.workspace_dir()),
+        );
+        agent_loop.set_dev_env_section_source(dev_env_handle.into_section_source());
+    }
     // 记忆分域：namespace 空（main/项目镜像）维持剥离——增强
     // 内存是主 workspace 资产，行为零变化；非空（自建 agent `agents/<id>`）
     // 挂本域 manager（jsonl 与向量库都落自己域），主 corpus 不可见。增强

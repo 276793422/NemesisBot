@@ -589,6 +589,15 @@ pub fn build_agent_loop(
     // 在场读镜像，条目路径 = 实际生效源），写后触碰失效双查（Write
     // flavor）。未注入 = 本地直读旧形态（headless/测试）。
     agent_loop.set_knowledge_handle(Some(knowledge_handle.clone()));
+    // 本机开发环境工具链资源库注入（mtime 热缓存，无 feature 门控）：
+    // Dashboard 修改或重新扫描落盘后下一轮 LLM 调用立即生效，无需重启 Agent。
+    // 覆盖主对话 / nemesisbot run / nemesisbot acp / run_detached 子代理。
+    {
+        let dev_env_handle = std::sync::Arc::new(
+            nemesis_agent::dev_env::DevEnvHandle::from_workspace(&workspace_dir),
+        );
+        agent_loop.set_dev_env_section_source(dev_env_handle.into_section_source());
+    }
     // 写后钩子路径解析边界与工具表同一 Arc（单一
     // 权威定义——format-on-save / 诊断回灌与执行器同一落点）。
     if let Some(ref boundary) = tool_config.workspace_boundary {

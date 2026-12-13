@@ -397,6 +397,13 @@ pub fn resolve_workspace_knowledge_config_path_in_workspace(workspace: &Path) ->
     workspace_config_dir(workspace).join("config.knowledge.json")
 }
 
+/// `<workspace>/config/config.dev_env.json` —— 本机开发环境工具链资源库配置
+/// （探测快照 + 用户覆盖 + 自定义工具条目；落在 workspace/config/*.json
+/// 天然纳入 config.export/import 白名单）。
+pub fn resolve_dev_env_config_path_in_workspace(workspace: &Path) -> PathBuf {
+    workspace_config_dir(workspace).join("config.dev_env.json")
+}
+
 /// Resolve security config path within a specific workspace.
 pub fn resolve_security_config_path_in_workspace(workspace: &Path) -> PathBuf {
     workspace_config_dir(workspace).join("config.security.json")

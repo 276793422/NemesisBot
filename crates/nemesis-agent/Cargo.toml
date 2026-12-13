@@ -112,6 +112,7 @@ rand = { workspace = true }
 image = { version = "0.25", optional = true }
 reqwest = { workspace = true }
 regex = { workspace = true }
+which = { workspace = true }
 # J2b（devtool-upgrade 阶段 4）：web_fetch HTML → 可读文本提取（html5ever 解析，
 # 链接/列表/标题结构保留；默认 features 即核心渲染，css/xml 关闭）。
 html2text = "0.17"
@@ -136,6 +137,7 @@ rquickjs = { workspace = true, optional = true }
 # 版本与 nemesis-health/nemesis-injector 等既有消费者一致。
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_Security"] }
+winreg = "0.55"
 
 # Unix 臂：进程组 SIGKILL（pgid == pid，由 process_group(0) 保证）。
 [target.'cfg(unix)'.dependencies]

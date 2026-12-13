@@ -404,11 +404,11 @@ export function setupSkinProjection(router: Router): void {
       skinProjection.mobileOpen = appStore.showMobileSidebar
     })
 
-    // 主导航 active 随路由 + 未注册路由剔除（BUG-20261129-057：/coding 挂
-    // LSP feature 门控，lsp=false + skins=true 裁剪组合下路由不注册，主导航
-    // 曾恒渲染死按钮。navMore 有同款双过滤，主导航漏挂——条目无 id 键走不
-    // 了 ITEM_FEATURE 表，router.resolve 一层即完备：feature 裁剪的路由必
-    // 然 matched 空，与路由门控天然同源）。
+    // 主导航 active 随路由 + 未注册路由剔除（通用安全网：feature 裁剪的路由
+    // 必然 matched 空——2026-12-13 起 /coding 恒注册（开发环境盘点不随 lsp
+    // 裁剪），但该过滤机制保留，未来任何主导航条目挂门控时兜死按钮。
+    // navMore 有同款双过滤：条目无 id 键走不了 ITEM_FEATURE 表，
+    // router.resolve 一层即完备：与路由门控天然同源）。
     watchEffect(() => {
       const p = router.currentRoute.value.path
       skinProjection.navPrimary = NAV_PRIMARY.filter(

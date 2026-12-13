@@ -26,11 +26,29 @@ impl ModuleHandler for CodingHandler {
     fn commands(&self) -> &'static [&'static str] {
         #[cfg(feature = "lsp")]
         {
-            &["lsp_status", "lsp_install", "config"]
+            &[
+                "lsp_status",
+                "lsp_install",
+                "config",
+                "dev_env.get",
+                "dev_env.scan",
+                "dev_env.save_override",
+                "dev_env.upsert_custom",
+                "dev_env.delete_custom",
+                "dev_env.set_inject",
+            ]
         }
         #[cfg(not(feature = "lsp"))]
         {
-            &["config"]
+            &[
+                "config",
+                "dev_env.get",
+                "dev_env.scan",
+                "dev_env.save_override",
+                "dev_env.upsert_custom",
+                "dev_env.delete_custom",
+                "dev_env.set_inject",
+            ]
         }
     }
 
@@ -41,9 +59,7 @@ impl ModuleHandler for CodingHandler {
         ctx: &RequestContext,
     ) -> Result<Option<serde_json::Value>, String> {
         // lsp 关：lsp_status/lsp_install 落 _ 臂 = unknown command（诚实报错，
-        // 前端不再有这两条可调命令）；config 照常。
-        #[cfg(not(feature = "lsp"))]
-        let _ = data;
+        // 前端不再有这两条可调命令）；config 与 dev_env.* 恒注册。
         match cmd {
             #[cfg(feature = "lsp")]
             "lsp_status" => self.lsp_status(),
@@ -52,6 +68,12 @@ impl ModuleHandler for CodingHandler {
             #[cfg(feature = "lsp")]
             "lsp_install" => self.lsp_install(data, ctx).await,
             "config" => self.config(ctx),
+            "dev_env.get" => self.dev_env_get(ctx),
+            "dev_env.scan" => self.dev_env_scan(ctx).await,
+            "dev_env.save_override" => self.dev_env_save_override(data, ctx),
+            "dev_env.upsert_custom" => self.dev_env_upsert_custom(data, ctx),
+            "dev_env.delete_custom" => self.dev_env_delete_custom(data, ctx),
+            "dev_env.set_inject" => self.dev_env_set_inject(data, ctx),
             _ => Err(format!("unknown command: coding.{}", cmd)),
         }
     }
@@ -243,7 +265,227 @@ impl CodingHandler {
             },
         })))
     }
+
+    /// 读取当前本机开发环境工具链合并视图（含 Agent 注入渲染预览）。
+    fn dev_env_get(&self, ctx: &RequestContext) -> Result<Option<serde_json::Value>, String> {
+        let cfg_path = dev_env_config_path(ctx)?;
+        let cfg = nemesis_config::dev_env::load_dev_env_config(&cfg_path);
+        let view = nemesis_config::dev_env::resolve_effective_view(&cfg);
+        serde_json::to_value(view)
+            .map(Some)
+            .map_err(|e| format!("failed to serialize dev_env view: {e}"))
+    }
+
+    /// 触发全量并发探测，刷新 `last_scan` 并检查修正失效覆盖/自定义项，落盘返回最新视图。
+    async fn dev_env_scan(
+        &self,
+        ctx: &RequestContext,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let cfg_path = dev_env_config_path(ctx)?;
+        let view = nemesis_agent::dev_env::full_scan_and_save(&cfg_path).await?;
+        serde_json::to_value(view)
+            .map(Some)
+            .map_err(|e| format!("failed to serialize dev_env view: {e}"))
+    }
+
+    /// 保存对内置工具的用户覆盖配置（路径 / 激活脚本 / 多实例首选 / 备注 / 开关 / 清空覆盖）。
+    fn dev_env_save_override(
+        &self,
+        data: Option<serde_json::Value>,
+        ctx: &RequestContext,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let data = data.ok_or("missing data")?;
+        let id = data
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("missing id")?;
+        if nemesis_config::dev_env::find_builtin_spec(id).is_none() {
+            return Err(format!("未知内置工具 ID：{id}"));
+        }
+        let clear_override = data
+            .get("clear_override")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let cfg_path = dev_env_config_path(ctx)?;
+        let _guard = nemesis_config::dev_env::dev_env_file_lock()
+            .lock()
+            .map_err(|_| "dev_env file lock poisoned".to_string())?;
+        let mut cfg = nemesis_config::dev_env::load_dev_env_config(&cfg_path);
+
+        if clear_override {
+            cfg.overrides.remove(id);
+        } else {
+            let entry = cfg.overrides.entry(id.to_string()).or_default();
+            if data.get("path").is_some() {
+                entry.path = opt_trimmed_str(&data, "path");
+            }
+            if data.get("init_script").is_some() {
+                entry.init_script = opt_trimmed_str(&data, "init_script");
+            }
+            if data.get("preferred_instance").is_some() {
+                entry.preferred_instance = opt_trimmed_str(&data, "preferred_instance");
+            }
+            if data.get("note").is_some() {
+                entry.note = opt_trimmed_str(&data, "note");
+            }
+            if let Some(enabled) = data.get("enabled").and_then(|v| v.as_bool()) {
+                entry.enabled = enabled;
+            }
+            // 用户显式编辑保存后清空历史自动修正提示。
+            entry.auto_fixed_note = None;
+            if entry.is_effectively_empty() {
+                cfg.overrides.remove(id);
+            }
+        }
+
+        nemesis_config::dev_env::save_dev_env_config_unlocked(&cfg_path, &cfg)?;
+        let view = nemesis_config::dev_env::resolve_effective_view(&cfg);
+        serde_json::to_value(view)
+            .map(Some)
+            .map_err(|e| format!("failed to serialize dev_env view: {e}"))
+    }
+
+    /// 新增或更新自定义工具条目。
+    fn dev_env_upsert_custom(
+        &self,
+        data: Option<serde_json::Value>,
+        ctx: &RequestContext,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let data = data.ok_or("missing data")?;
+        let id = data
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        nemesis_config::dev_env::validate_custom_id(&id)?;
+        let name = data
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("工具名称不能为空")?
+            .to_string();
+        let path = data
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("工具路径不能为空")?
+            .to_string();
+        let category = match data.get("category").and_then(|v| v.as_str()) {
+            Some(c) if !c.trim().is_empty() => nemesis_config::dev_env::DevEnvCategory::parse(c)
+                .ok_or_else(|| format!("不支持的分类：{c}"))?,
+            _ => nemesis_config::dev_env::DevEnvCategory::Other,
+        };
+        let entry = nemesis_config::dev_env::CustomToolEntry {
+            id: id.clone(),
+            name,
+            category,
+            path,
+            init_script: opt_trimmed_str(&data, "init_script"),
+            version: opt_trimmed_str(&data, "version"),
+            note: opt_trimmed_str(&data, "note"),
+            enabled: data
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            auto_fixed_note: None,
+        };
+
+        let cfg_path = dev_env_config_path(ctx)?;
+        let _guard = nemesis_config::dev_env::dev_env_file_lock()
+            .lock()
+            .map_err(|_| "dev_env file lock poisoned".to_string())?;
+        let mut cfg = nemesis_config::dev_env::load_dev_env_config(&cfg_path);
+        if let Some(existing) = cfg.custom.iter_mut().find(|c| c.id == id) {
+            *existing = entry;
+        } else {
+            cfg.custom.push(entry);
+        }
+        nemesis_config::dev_env::save_dev_env_config_unlocked(&cfg_path, &cfg)?;
+        let view = nemesis_config::dev_env::resolve_effective_view(&cfg);
+        serde_json::to_value(view)
+            .map(Some)
+            .map_err(|e| format!("failed to serialize dev_env view: {e}"))
+    }
+
+    /// 删除指定自定义工具条目。
+    fn dev_env_delete_custom(
+        &self,
+        data: Option<serde_json::Value>,
+        ctx: &RequestContext,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let data = data.ok_or("missing data")?;
+        let id = data
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("missing id")?;
+        let cfg_path = dev_env_config_path(ctx)?;
+        let _guard = nemesis_config::dev_env::dev_env_file_lock()
+            .lock()
+            .map_err(|_| "dev_env file lock poisoned".to_string())?;
+        let mut cfg = nemesis_config::dev_env::load_dev_env_config(&cfg_path);
+        let before = cfg.custom.len();
+        cfg.custom.retain(|c| c.id != id);
+        if cfg.custom.len() == before {
+            return Err(format!("自定义工具 `{id}` 不存在"));
+        }
+        nemesis_config::dev_env::save_dev_env_config_unlocked(&cfg_path, &cfg)?;
+        let view = nemesis_config::dev_env::resolve_effective_view(&cfg);
+        serde_json::to_value(view)
+            .map(Some)
+            .map_err(|e| format!("failed to serialize dev_env view: {e}"))
+    }
+
+    /// 切换 Agent 上下文注入总开关（立即落盘，下一轮 LLM 对话热生效）。
+    fn dev_env_set_inject(
+        &self,
+        data: Option<serde_json::Value>,
+        ctx: &RequestContext,
+    ) -> Result<Option<serde_json::Value>, String> {
+        let data = data.ok_or("missing data")?;
+        let enabled = data
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .ok_or("missing enabled boolean")?;
+        let cfg_path = dev_env_config_path(ctx)?;
+        let _guard = nemesis_config::dev_env::dev_env_file_lock()
+            .lock()
+            .map_err(|_| "dev_env file lock poisoned".to_string())?;
+        let mut cfg = nemesis_config::dev_env::load_dev_env_config(&cfg_path);
+        cfg.inject_enabled = enabled;
+        nemesis_config::dev_env::save_dev_env_config_unlocked(&cfg_path, &cfg)?;
+        let view = nemesis_config::dev_env::resolve_effective_view(&cfg);
+        serde_json::to_value(view)
+            .map(Some)
+            .map_err(|e| format!("failed to serialize dev_env view: {e}"))
+    }
 }
+
+fn opt_trimmed_str(data: &serde_json::Value, key: &str) -> Option<String> {
+    data.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn dev_env_config_path(ctx: &RequestContext) -> Result<std::path::PathBuf, String> {
+    let ws = crate::handlers::require_workspace(ctx)?;
+    Ok(nemesis_path::resolve_dev_env_config_path_in_workspace(
+        std::path::Path::new(ws),
+    ))
+}
+
+#[cfg(test)]
+#[path = "coding_dev_env_tests.rs"]
+mod dev_env_tests;
 
 fn config_path(home: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(home).join("config.json")

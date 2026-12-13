@@ -10,6 +10,7 @@ use tracing::{error, info, warn};
 
 pub mod commands;
 pub mod credentials;
+pub mod dev_env;
 pub mod eval_rules;
 pub mod hot_reload;
 pub mod knowledge;

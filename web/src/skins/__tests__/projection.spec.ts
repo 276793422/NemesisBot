@@ -350,17 +350,27 @@ describe('setupSkinProjection 装配', () => {
     expect(paths).toContain('/goals') // 目标管理面（goals feature 默认开）
   })
 
-  it('navPrimary：未注册路由剔除（BUG-20261129-057：/coding 挂 LSP 门控，lsp 裁剪构建下主导航不再渲染死按钮）', async () => {
+  it('navPrimary：未注册路由剔除（通用安全网；2026-12-13 起 /coding 恒注册——开发环境盘点不随 lsp 裁剪）', async () => {
     const { mod, router } = await setupProjection()
-    // 模拟裁剪形态：lsp=false 时 router/index.ts 条件 spread 不注册 /coding。
+    // 通用安全网机制验证：路由表未注册的 navPrimary 条目在重算时被剔除
+    //（BUG-20261129-057 时代 /coding 曾挂 LSP 门控可被裁掉；现恒注册，
+    // 但过滤机制保留——未来任何 navPrimary 条目挂门控时兜死按钮）。
+    // 用未注册的假路径模拟「路由表缺席」形态。
     ;(router.resolve as any).mockImplementation((p: string) => ({
-      matched: p === '/coding' ? [] : [{}],
+      matched: p === '/tasks' ? [] : [{}],
     }))
     // watchEffect 依赖 currentRoute——翻动触发 navPrimary 重算（过滤在重算时生效）。
     router.currentRoute.value = { path: '/persona' } as any
     await nextTick()
-    expect(mod.skinProjection.navPrimary.map(n => n.path)).toEqual(['/persona', '/skills', '/tasks'])
+    expect(mod.skinProjection.navPrimary.map(n => n.path)).toEqual(['/persona', '/coding', '/skills'])
     expect(mod.skinProjection.navPrimary.filter(n => n.active).map(n => n.path)).toEqual(['/persona'])
+  })
+
+  it('navPrimary：/coding 恒注册（不随 VITE_FEATURE_LSP 裁剪——开发环境盘点 TAB）', async () => {
+    vi.stubEnv('VITE_FEATURE_LSP', 'false')
+    const { mod } = await setupProjection()
+    // lsp=false 裁剪形态下 /coding 仍在主导航（页面恒注册，仅 TAB 2 内 LSP 卡隐藏）。
+    expect(mod.skinProjection.navPrimary.map(n => n.path)).toEqual(['/persona', '/coding', '/skills', '/tasks'])
   })
 
   it('会话分组：今天/昨天/7天内/更早 + relTime 四档 + 标题三级回退 + active 随路由', async () => {
