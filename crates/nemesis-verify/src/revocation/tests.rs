@@ -809,3 +809,84 @@ fn strict_offline_accepts_convention_bool_set() {
     }
     assert!(!strict_offline_from(None), "absent = soft-fail");
 }
+
+#[test]
+fn check_revocation_and_snapshot_match_uppercase_crl_hex_entries() {
+    // BUG-20261213-030 回归锁：含大写 hex 的 CRL（网络缓存与离线快照双路）必须命中吊销。
+    let _g = TEST_LOCK.lock().unwrap();
+    clear_revocation_env();
+    let (_, vk) = keypair(41);
+    let target_fp = [0xABu8; 32];
+    let target_sh = [0xCDu8; 32];
+    let target_ch = [0xEFu8; 32];
+    let crl = crl_with(
+        1,
+        vec![
+            CrlEntry {
+                dim: RevDim::KeyFp,
+                value: hex_encode(&target_fp).to_ascii_uppercase(),
+                revoked_at: 1,
+                reason: "upper-key".into(),
+            },
+            CrlEntry {
+                dim: RevDim::SigHash,
+                value: hex_encode(&target_sh).to_ascii_uppercase(),
+                revoked_at: 2,
+                reason: "upper-sig".into(),
+            },
+            CrlEntry {
+                dim: RevDim::FileHash,
+                value: hex_encode(&target_ch).to_ascii_uppercase(),
+                revoked_at: 3,
+                reason: "upper-file".into(),
+            },
+        ],
+    );
+    seed_cache(crl.clone());
+    match check_revocation(&target_fp, &[0u8; 32], &[0u8; 32], None, &vk) {
+        RevocationResult::Revoked(e) => assert_eq!(e.reason, "upper-key"),
+        o => panic!("expected Revoked(KeyFp), got {o:?}"),
+    }
+    match check_revocation(&[0u8; 32], &target_sh, &[0u8; 32], None, &vk) {
+        RevocationResult::Revoked(e) => assert_eq!(e.reason, "upper-sig"),
+        o => panic!("expected Revoked(SigHash), got {o:?}"),
+    }
+    match check_revocation(&[0u8; 32], &[0u8; 32], &target_ch, None, &vk) {
+        RevocationResult::Revoked(e) => assert_eq!(e.reason, "upper-file"),
+        o => panic!("expected Revoked(FileHash), got {o:?}"),
+    }
+    // 离线快照匹配链同源生效
+    let meta = RevocationMeta {
+        key_fp: Some(hex_encode(&target_fp)),
+        sig_hash: None,
+        content_hash: None,
+        publisher: None,
+    };
+    assert_eq!(
+        crl_match_meta(&crl, &meta).map(|e| e.reason.as_str()),
+        Some("upper-key")
+    );
+    clear_revocation_env();
+}
+
+#[test]
+fn ocsp_check_single_rejects_oversized_response_body() {
+    // BUG-20261213-031 回归锁：超过 OCSP_BODY_CAP 的合法根签 OCSP 响应必须被帽截断返 None，防无界缓冲 OOM。
+    let _g = TEST_LOCK.lock().unwrap();
+    clear_revocation_env();
+    let (root_sk, root_vk) = keypair(42);
+    let mut big_payload = ocsp_resp("revoked");
+    big_payload.reason = Some("x".repeat(OCSP_BODY_CAP as usize + 1024));
+    let oversized = sign_response(&big_payload, &root_sk).unwrap();
+    let oversized_json = serde_json::to_string(&oversized).unwrap();
+    assert!(oversized_json.len() > OCSP_BODY_CAP as usize);
+    let base = serve_map(vec![("/v1/crl/query", oversized_json)]);
+    set_env_url(&base);
+
+    let got = ocsp_check_single(&[0u8; 32], &[0u8; 32], &[0u8; 32], None, &root_vk);
+    assert!(
+        got.is_none(),
+        "oversized OCSP response must be rejected at OCSP_BODY_CAP, got {got:?}"
+    );
+    clear_revocation_env();
+}

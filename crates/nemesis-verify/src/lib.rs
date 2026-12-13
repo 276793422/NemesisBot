@@ -146,9 +146,16 @@ pub struct SignedResponse<T> {
 ///
 /// verify 时按 key_fp / sig_hash / content_hash / publisher 四维度逐项查；任一命中即 Revoked。
 pub fn crl_match<'a>(crl: &'a Crl, dim: RevDim, value: &str) -> Option<&'a CrlEntry> {
-    crl.entries
-        .iter()
-        .find(|e| e.dim == dim && e.value == value)
+    // BUG-20261213-030：hex 指纹三维（key_fp/sig_hash/file_hash）大小写不敏感匹配，兼容旧库/快照大写行；publisher 保持精确匹配。
+    let hex_dim = !matches!(dim, RevDim::Publisher);
+    crl.entries.iter().find(|e| {
+        e.dim == dim
+            && if hex_dim {
+                e.value.trim().eq_ignore_ascii_case(value.trim())
+            } else {
+                e.value == value
+            }
+    })
 }
 
 // =====：根密钥签名 / 验签（云端签数据，客户端验）=====

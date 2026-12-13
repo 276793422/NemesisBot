@@ -211,3 +211,60 @@ fn root_anchor_resolution_three_arms() {
         Vec::<[u8; 32]>::new()
     );
 }
+
+#[test]
+fn crl_match_hex_dims_case_insensitive_publisher_exact() {
+    // BUG-20261213-030 回归锁：旧 CRL 大写 hex 条目必须匹配小写/混合大小写查询，publisher 保持精确。
+    let crl = Crl {
+        version: 1,
+        valid_until: u64::MAX,
+        entries: vec![
+            CrlEntry {
+                dim: RevDim::KeyFp,
+                value: "DEADBEEF".into(),
+                revoked_at: 10,
+                reason: "key-upper".into(),
+            },
+            CrlEntry {
+                dim: RevDim::SigHash,
+                value: "  CAFEBABE  ".into(),
+                revoked_at: 20,
+                reason: "sig-upper".into(),
+            },
+            CrlEntry {
+                dim: RevDim::FileHash,
+                value: "AbCdEf01".into(),
+                revoked_at: 30,
+                reason: "file-mixed".into(),
+            },
+            CrlEntry {
+                dim: RevDim::Publisher,
+                value: "EvilCorp".into(),
+                revoked_at: 40,
+                reason: "pub-exact".into(),
+            },
+        ],
+    };
+    assert_eq!(
+        crl_match(&crl, RevDim::KeyFp, "deadbeef").map(|e| e.reason.as_str()),
+        Some("key-upper")
+    );
+    assert_eq!(
+        crl_match(&crl, RevDim::SigHash, "cafebabe").map(|e| e.reason.as_str()),
+        Some("sig-upper")
+    );
+    assert_eq!(
+        crl_match(&crl, RevDim::FileHash, "abcdef01").map(|e| e.reason.as_str()),
+        Some("file-mixed")
+    );
+    assert_eq!(
+        crl_match(&crl, RevDim::FileHash, "ABCDEF01").map(|e| e.reason.as_str()),
+        Some("file-mixed")
+    );
+    // publisher 保持大小写精确匹配
+    assert!(crl_match(&crl, RevDim::Publisher, "evilcorp").is_none());
+    assert_eq!(
+        crl_match(&crl, RevDim::Publisher, "EvilCorp").map(|e| e.reason.as_str()),
+        Some("pub-exact")
+    );
+}
