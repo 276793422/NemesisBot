@@ -6526,13 +6526,19 @@ async fn main() {
 
     // T28: 自动验收三态处置 + FAIL 重派保险丝（Swarm M4 G6）。
     //
-    // 前置：A 切 testai-review-1.0（评审 LLM；verdict 由验收标准里的锚点
-    // 决定，见 TestAIServer models/review_model.go）+ 重启 —— 验收经 A 主
-    // agent_loop run_detached 裸提示词调用（与 planner 同款），用 A 的默认
-    // 模型。board 旗标 = T18 复位的显式值（auto_review=true / auto_accept=
+    // 前置：A 切 testai-board-1.0（评审 LLM + 总监桩组合；verdict 由验收标准
+    // 里的锚点决定，见 TestAIServer models/review_model.go）+ 重启 —— 验收经
+    // A 主 agent_loop run_detached 裸提示词调用（与 planner 同款），用 A 的
+    // 默认模型。board 旗标 = T18 复位的显式值（auto_review=true / auto_accept=
     // false / max_redispatch=2）——configure_board_sweep 合并写修复后显式
     // 键保留到底，本场景 PASS 期望「待人工确认」正依赖这份显式 false。
-    // worker=B（testai-10.0 固定四段汇报，T25 已切）。
+    // worker=B/C/D 显式切回声桩 testai-3.1（0b 步自足，不吃前序遗留）：
+    // 五段结构化汇报模型（testai-10.0）的交付会落 ctype='delivery' → 修单
+    // 评审 delivery_text 非空 → 走「复现失败申报」审查分支 → 桩兜底 PASS →
+    // 挑战否证 → 源单复活重派（4 次派发，断言假红）。实录：全量 core 段
+    // T28 吃 T25 遗留的 B=testai-10.0，T28/T30/T34 三连红；--filter 单跑
+    // B/C/D 停在 setup 基座（3.1 回声）同场景全绿——场景必须自持 worker
+    // 形态（同 T-MRG-1 的 0a 自足纪律）。
     // 三子场景（流程恢复 2026-12-08：验收走不通一律停车等人；自动补救
     // 升级链已退役，终局收口漏斗已拆除。总监 2026-12-12 起是前置裁决的
     // 合法环节——预算耗尽等裁决类出口先进总监审视，穷尽才停车）：
@@ -6582,6 +6588,25 @@ async fn main() {
                 Ok(g) => g,
                 Err(e) => return fail("T28", format!("A restart failed: {e}")),
             };
+
+            // 0b. B/C/D 切回声桩 + 重启（worker 形态自足，不吃前序遗留——
+            //     实录与定性见场景头注释）。
+            for (ws_w, gw, label, node_idx) in [
+                (&ws_b, &mut gw_b, "Gateway-B", 1usize),
+                (&ws_c, &mut gw_c, "Gateway-C", 2usize),
+                (&ws_d, &mut gw_d, "Gateway-D", 3usize),
+            ] {
+                if let Err(e) = b_switch_model(ws_w, &gateway_bin, "test/testai-3.1").await {
+                    return fail("T28", format!("{label} echo model switch failed: {e}"));
+                }
+                gw.kill().await;
+                *gw = match start_gateway_and_wait(label, &gateway_bin, ws_w.path(), &NODES[node_idx])
+                    .await
+                {
+                    Ok(g) => g,
+                    Err(e) => return fail("T28", format!("{label} restart failed: {e}")),
+                };
+            }
 
             let mut ws = match ws_connect_gateway(NODES[0].web_port).await {
                 Ok(s) => s,
