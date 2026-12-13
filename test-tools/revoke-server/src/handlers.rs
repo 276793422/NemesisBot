@@ -463,8 +463,27 @@ pub async fn admin_create_issuer(
     Json(req): Json<CreateIssuerReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     check_admin(&state, &headers)?;
-    if req.name == "default" {
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "issuer name cannot be empty".into(),
+        ));
+    }
+    if name == "default" {
         return Err((StatusCode::BAD_REQUEST, "name 'default' is reserved".into()));
+    }
+    // BUG-20261213-032：拒绝同名发行方重复创建，防静默覆写既有签名私钥与证书。
+    if state
+        .store
+        .get_issuer_by_name(name)
+        .map_err(internal)?
+        .is_some()
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("issuer '{}' already exists", name),
+        ));
     }
     let kp = nemesis_verify::crypto::generate_key_pair();
     let issuer_vk =
@@ -475,7 +494,7 @@ pub async fn admin_create_issuer(
         &state.hierarchy.issuing_sk,
         &nemesis_verify::cert::ski_value(&state.hierarchy.issuing_vk()).map_err(internal)?,
         nemesis_verify::cert::TbsInput {
-            subject_cn: &req.name,
+            subject_cn: name,
             subject_org: Some(nemesis_verify::keygen::ORG),
             issuer_cn: nemesis_verify::keygen::CN_ISSUING,
             issuer_org: Some(nemesis_verify::keygen::ORG),
@@ -497,7 +516,7 @@ pub async fn admin_create_issuer(
         state.hierarchy.root_cert.clone(),
     ]);
     let rec = IssuerRecord {
-        name: req.name.clone(),
+        name: name.to_string(),
         issuer_sk: kp.private_key,
         issuer_pub: kp.public_key,
         issuer_cert: hex_str(leaf_cert.to_der()),
@@ -513,13 +532,13 @@ pub async fn admin_create_issuer(
             action: "issuer_create".into(),
             operator: "admin".into(),
             dim: None,
-            value: Some(req.name.clone()),
+            value: Some(name.to_string()),
             reason: None,
             detail: Some(rec.issuer_pub.clone()),
         })
         .map_err(internal)?;
     Ok(Json(
-        serde_json::json!({ "name": req.name, "issuer_pub": rec.issuer_pub }),
+        serde_json::json!({ "name": name, "issuer_pub": rec.issuer_pub }),
     ))
 }
 

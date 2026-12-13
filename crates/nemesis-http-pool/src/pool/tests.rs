@@ -1,6 +1,8 @@
 use super::*;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -3201,4 +3203,53 @@ async fn test_download_file_capped_parallel_empty_file_416_fallback() {
     .await
     .expect("0 字节 416 回落成功");
     assert_eq!(std::fs::read(&dest).unwrap(), Vec::<u8>::new());
+}
+
+/// BUG-20261213-034 回归锁：share_mode(0) 独占句柄模拟 AV 实时扫描窗口
+/// （对刚写完的预分配半成品瞬时持句柄——Windows 常态），600ms 后释放；
+/// 韧性清理（~4.4s 退避窗）必须恢复删除。裸单发形态在句柄持有期必败、
+/// 残留全零文件（变异红锚 = dest 仍存在断言）。
+#[cfg(windows)]
+#[tokio::test]
+async fn parallel_cleanup_resilient_to_transient_handle() {
+    let dir = capped_test_dir("cleanup_resilient");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dest = dir.join("partial.bin");
+    std::fs::write(&dest, b"preallocated-half").unwrap();
+    let holder = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&dest)
+        .expect("exclusive hold");
+    let releaser = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(holder);
+    });
+    let ok = ConnectionPool::cleanup_partial_download(&dest.to_string_lossy()).await;
+    releaser.await.unwrap();
+    assert!(ok, "韧性清理必须扛过瞬时句柄窗口");
+    assert!(!dest.exists(), "半成品必须已删");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// BUG-20261213-038 回归锁：帽 8 重算段长后尾部空段（start 越界的反转
+/// 区间）不得进 pending——total=20/seg=2 → n_raw=10 帽 8 → seg_eff=3 →
+/// 第 8 段 (21,19)。旧构造不过滤：debug 构建 `want = end - start + 1`
+/// 减法溢出 panic；release 包装成 u64::MAX + 非法 Range（end<start 服务器
+/// 置之不理回 200）→ 折半 mid 算术跟着包装 → 8 轮全败，**真实字节已全部
+/// 取到仍整单失败**。空段覆盖零字节，过滤后 written==total 守卫语义不变。
+#[tokio::test]
+async fn test_download_file_capped_parallel_skips_empty_tail_segments_when_capped() {
+    let body: Vec<u8> = (0..20u32).map(|i| (i % 251) as u8).collect();
+    let (base_url, _handle) = start_range_server(body.clone()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("empty-tail.bin");
+    let dest_str = dest.to_str().unwrap().to_string();
+
+    let pool = ConnectionPool::with_defaults();
+    pool.download_file_capped_parallel(&format!("{}/file.bin", base_url), &dest_str, 1 << 20, 2)
+        .await
+        .expect("帽 8 空尾段场景下载成功（反转区间不进队）");
+    assert_eq!(std::fs::read(&dest).unwrap(), body, "过滤空段后全覆盖");
 }

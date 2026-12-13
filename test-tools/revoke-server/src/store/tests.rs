@@ -567,3 +567,109 @@ fn signature_registry_hex_columns_normalized() {
     assert_eq!(r.publisher.as_deref(), Some("Pub-Name"));
     assert_eq!(r.user_name.as_deref(), Some("User-1"));
 }
+
+#[test]
+fn legacy_uppercase_crl_and_trusted_rows_matched_and_normalized() {
+    // BUG-20261213-030 回归锁：旧库直接存大写 hex 行时，list_crl/list_trusted_keys 读侧归一、query_revoke 命中。
+    let s = store();
+    {
+        let conn = s.conn.lock();
+        conn.execute(
+            "INSERT INTO crl_entries(dim, value, revoked_at, reason) VALUES('key_fp', 'DEADBEEF', 100, 'legacy-upper')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO trusted_keys(key_fp, status, not_after) VALUES('AABBCC', 'active', NULL)",
+            [],
+        )
+        .unwrap();
+    }
+    let crl = s.list_crl().unwrap();
+    assert_eq!(crl.entries.len(), 1);
+    assert_eq!(crl.entries[0].value, "deadbeef");
+    let hit_lower = s.query_revoke(RevDim::KeyFp, "deadbeef").unwrap();
+    assert_eq!(
+        hit_lower.as_ref().map(|e| e.reason.as_str()),
+        Some("legacy-upper")
+    );
+    let hit_upper = s.query_revoke(RevDim::KeyFp, "DEADBEEF").unwrap();
+    assert_eq!(
+        hit_upper.as_ref().map(|e| e.reason.as_str()),
+        Some("legacy-upper")
+    );
+    let tkl = s.list_trusted_keys().unwrap();
+    assert_eq!(tkl.keys.len(), 1);
+    assert_eq!(tkl.keys[0].key_fp, "aabbcc");
+}
+
+#[test]
+fn list_crl_and_trusted_keys_fail_closed_on_corrupt_rows() {
+    // BUG-20261213-032 回归锁：损坏行不得被 filter_map(ok) 静默丢弃（CRL 静默丢行 = 吊销失效）。
+    let s = store();
+    {
+        let conn = s.conn.lock();
+        conn.execute(
+            "INSERT INTO crl_entries(dim, value, revoked_at, reason) VALUES('key_fp', 'deadbeef', 'not-an-int', 'r')",
+            [],
+        )
+        .unwrap();
+    }
+    assert!(
+        s.list_crl().is_err(),
+        "corrupt crl_entries row must fail closed instead of silently disappearing"
+    );
+
+    let s2 = store();
+    {
+        let conn = s2.conn.lock();
+        conn.execute(
+            "INSERT INTO trusted_keys(key_fp, status, not_after) VALUES('aabbcc', 'active', 'not-an-int')",
+            [],
+        )
+        .unwrap();
+    }
+    assert!(
+        s2.list_trusted_keys().is_err(),
+        "corrupt trusted_keys row must fail closed instead of silently disappearing"
+    );
+}
+
+#[test]
+fn add_revoke_and_upsert_trusted_key_are_atomic_on_meta_failure() {
+    // BUG-20261213-032 回归锁：meta 版本号更新失败时，条目写入必须随事务回滚，不可半提交失步。
+    let s = store();
+    {
+        let conn = s.conn.lock();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_meta_update BEFORE UPDATE ON meta
+             BEGIN SELECT RAISE(ABORT, 'meta update failed'); END;",
+        )
+        .unwrap();
+    }
+    assert!(
+        s.add_revoke(CrlEntry {
+            dim: RevDim::KeyFp,
+            value: "deadbeef".into(),
+            revoked_at: 100,
+            reason: "leak".into(),
+        })
+        .is_err()
+    );
+    assert!(
+        s.list_crl().unwrap().entries.is_empty(),
+        "crl_entries write must roll back when meta version update fails"
+    );
+    assert!(
+        s.upsert_trusted_key(TrustedKey {
+            key_fp: "aabbcc".into(),
+            status: KeyStatus::Active,
+            not_after: None,
+        })
+        .is_err()
+    );
+    assert!(
+        s.list_trusted_keys().unwrap().keys.is_empty(),
+        "trusted_keys write must roll back when meta version update fails"
+    );
+}

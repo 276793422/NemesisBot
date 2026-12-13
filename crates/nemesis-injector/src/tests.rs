@@ -76,6 +76,18 @@ fn shellcode_image_rejects_non_ascii_path() {
     );
 }
 
+/// BUG-20261213-036 回归锁：空路径与超长/非 ASCII 同一死亡模式
+/// （LoadLibraryA("") 目标内必败 → shellcode jmp self 死循环，宿主 100%
+/// CPU 永久空转）——必须 spawn 前诚实拒绝，不得带病启动宿主。
+#[test]
+fn validate_dll_path_rejects_empty() {
+    let err = validate_dll_path("").expect_err("空路径必须诚实拒绝");
+    assert!(
+        matches!(err, InjectError::DllPathEmpty),
+        "诚实报空路径: {err}"
+    );
+}
+
 /// BUG-20261125-014 回归锁：env 收集必须 vars_os + lossy——构造一个会让
 /// `std::env::vars()` 当场 panic 的非 Unicode 环境变量**值**（非配对高代
 /// 理项码元，Windows 环境块合法形态），收集后不得 panic 且该值按块的

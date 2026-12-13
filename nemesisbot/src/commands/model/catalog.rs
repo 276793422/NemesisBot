@@ -235,6 +235,9 @@ pub fn lookup<'a>(catalog: &'a Catalog, model_key: &str) -> Option<&'a CatalogEn
 /// observed live). Tries the primary URL, falls back to the
 /// jsDelivr mirror. 30s budget each.
 pub fn fetch_http_blocking() -> Result<Vec<CatalogEntry>, String> {
+    // BUG-20261213-031 横扫补：resp.text() 是无界缓冲（http_cap 家族同款缺陷），
+    // api.json 量级 MB 级，64MB 帽 = 10 倍余量硬上界；超限读入中途断开。
+    const BODY_CAP: u64 = 64 * 1024 * 1024;
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .user_agent("nemesisbot-catalog/1.0")
@@ -243,13 +246,17 @@ pub fn fetch_http_blocking() -> Result<Vec<CatalogEntry>, String> {
     let mut last_err = String::new();
     for url in catalog_endpoints() {
         match client.get(url).send() {
-            Ok(resp) if resp.status().is_success() => match resp.text() {
-                Ok(body) => match parse_any(&body) {
-                    Ok(entries) => return Ok(entries),
-                    Err(e) => last_err = format!("{url}: {e}"),
-                },
-                Err(e) => last_err = format!("{url}: body read: {e}"),
-            },
+            Ok(resp) if resp.status().is_success() => {
+                match nemesis_utils::http_cap::read_body_capped_blocking(resp, BODY_CAP).and_then(
+                    |bytes| String::from_utf8(bytes).map_err(|e| e.utf8_error().to_string()),
+                ) {
+                    Ok(body) => match parse_any(&body) {
+                        Ok(entries) => return Ok(entries),
+                        Err(e) => last_err = format!("{url}: {e}"),
+                    },
+                    Err(e) => last_err = format!("{url}: body read: {e}"),
+                }
+            }
             Ok(resp) => last_err = format!("{url}: HTTP {}", resp.status()),
             Err(e) => last_err = format!("{url}: {e}"),
         }

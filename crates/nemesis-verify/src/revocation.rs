@@ -237,6 +237,9 @@ pub struct OcspResp {
     pub crl_ver: u64,
 }
 
+/// OCSP 单条查询响应体帽（BUG-20261213-031）：补齐 BUG-20261207-042 同文件漏网点，防无界 json() 灌流内存。
+const OCSP_BODY_CAP: u64 = 64 * 1024;
+
 /// OCSP 单条查询：CRL 不可达时的实时 fallback。返回吊销条目（若吊销）。
 ///
 /// strict 模式下 CRL 不可达 → 试 OCSP 单条；OCSP 也不可达 → 调用方拒。
@@ -265,12 +268,9 @@ pub fn ocsp_check_single(
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .ok()?;
-        client
-            .post(&url)
-            .json(&req)
-            .send()
-            .ok()
-            .and_then(|r| r.json::<SignedResponse<OcspResp>>().ok())
+        let r = client.post(&url).json(&req).send().ok()?;
+        let bytes = nemesis_utils::http_cap::read_body_capped_blocking(r, OCSP_BODY_CAP).ok()?;
+        serde_json::from_slice::<SignedResponse<OcspResp>>(&bytes).ok()
     })
     .join()
     .unwrap_or(None);

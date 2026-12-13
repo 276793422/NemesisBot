@@ -324,12 +324,22 @@ pub(crate) fn callbacks() -> Option<&'static HostCallbacks> {
 /// 只接受三种已知尺寸：本结构（含 llm-complete + 自持写两增补槽）/
 /// [`HostCallbacksLlmOnly`] / [`HostCallbacksLegacy`]；其余值诚实失败
 /// 而非按错误布局整读越界（内存腐坏防线）。
-pub(crate) fn recognize_callback_layout(cb: &HostCallbacks) -> Result<HostCallbacks, String> {
+/// # Safety
+/// `cb` 为空时诚实返回 Err；非空时必须至少对齐并覆盖 [`HostCallbacksLegacy`] 前缀
+/// （含固定 offset 的 `struct_size` 哨兵），且实际可读字节数须与 `struct_size` 一致。
+pub(crate) unsafe fn recognize_callback_layout(
+    cb: *const HostCallbacks,
+) -> Result<HostCallbacks, String> {
+    if cb.is_null() {
+        return Err("callbacks pointer is null".into());
+    }
+    // BUG-20261213-028：仅经裸指针 addr_of! 读固定偏移哨兵，禁止在判清布局前构造 &HostCallbacks（短布局下 UB）。
+    let host_size = std::ptr::addr_of!((*cb).struct_size).read();
     let shell_size = std::mem::size_of::<HostCallbacks>();
-    if cb.struct_size == shell_size {
-        Ok(unsafe { std::ptr::read(cb) })
-    } else if cb.struct_size == std::mem::size_of::<HostCallbacksLlmOnly>() {
-        let mid: HostCallbacksLlmOnly = unsafe { std::ptr::read(std::ptr::from_ref(cb).cast()) };
+    if host_size == shell_size {
+        Ok(std::ptr::read(cb))
+    } else if host_size == std::mem::size_of::<HostCallbacksLlmOnly>() {
+        let mid: HostCallbacksLlmOnly = std::ptr::read(cb.cast());
         Ok(HostCallbacks {
             free_str: mid.free_str,
             log: mid.log,
@@ -345,8 +355,8 @@ pub(crate) fn recognize_callback_layout(cb: &HostCallbacks) -> Result<HostCallba
             secret_set: None,
             config_set: None,
         })
-    } else if cb.struct_size == std::mem::size_of::<HostCallbacksLegacy>() {
-        let old: HostCallbacksLegacy = unsafe { std::ptr::read(std::ptr::from_ref(cb).cast()) };
+    } else if host_size == std::mem::size_of::<HostCallbacksLegacy>() {
+        let old: HostCallbacksLegacy = std::ptr::read(cb.cast());
         Ok(HostCallbacks {
             free_str: old.free_str,
             log: old.log,
@@ -365,7 +375,7 @@ pub(crate) fn recognize_callback_layout(cb: &HostCallbacks) -> Result<HostCallba
     } else {
         Err(format!(
             "callbacks struct size mismatch: host {} != shell {} or llm-only {} or legacy {}",
-            cb.struct_size,
+            host_size,
             shell_size,
             std::mem::size_of::<HostCallbacksLlmOnly>(),
             std::mem::size_of::<HostCallbacksLegacy>()
@@ -389,10 +399,6 @@ pub(crate) unsafe fn engine_init_impl(
     cache_root: *const c_char,
     cb: *const HostCallbacks,
 ) -> Result<(), String> {
-    if cb.is_null() {
-        return Err("callbacks pointer is null".into());
-    }
-    let cb = &*cb;
     let stored = recognize_callback_layout(cb)?;
     let _ = CALLBACKS.set(stored);
 
@@ -423,17 +429,22 @@ pub(crate) unsafe fn engine_init_impl(
 }
 
 /// 把缓存目录接进 wasmtime Engine 配置（对齐宿主旧 enable_workspace_cache）。
-fn enable_workspace_cache(root: &std::path::Path) -> Result<wasmtime::Cache, String> {
+pub(crate) fn enable_workspace_cache(root: &std::path::Path) -> Result<wasmtime::Cache, String> {
     std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let dir = root.join("entries");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let cfg_path = root.join("wasmtime-cache.toml");
     // wasmtime 48 CacheConfig `deny_unknown_fields`：目录键名 `directory`、
     // 无 `enabled` 开关；路径经 strip_verbatim_prefix 归一（两臂）并换正
-    // 斜杠（BUG-20261130-078：只剥 `\\?\` 时 UNC workspace 的 canonicalize
-    // 产出会变 `UNC\server/...` 破碎相对路径）。
+    // 斜杠（BUG-20261130-078）。
+    // BUG-20261213-029：用 TOML basic string（JSON 转义子集）替代单引号字面串，防路径含 `'` 时 TOML 解析失败。
     let dir_str = strip_verbatim_prefix(&dir.to_string_lossy()).replace('\\', "/");
-    let body = format!("[cache]\ndirectory = '{dir_str}'\n");
+    let dir_toml = serde_json::to_string(&dir_str).map_err(|e| e.to_string())?;
+    // BUG-20261213-033：JSON 转义集与 TOML basic string 的唯一分歧 = U+007F（DEL）——
+    // TOML 规范要求转义而 serde_json 原样透出（ESCAPE 表 0x7F 不转义）。输出侧字节级
+    // 替换：TOML 结构字符全 ASCII，裸 0x7F 只可能出现在字符串字面值内部。
+    let dir_toml = dir_toml.replace('\u{7f}', "\\u007F");
+    let body = format!("[cache]\ndirectory = {dir_toml}\n");
     std::fs::write(&cfg_path, body).map_err(|e| e.to_string())?;
     wasmtime::Cache::from_file(Some(&cfg_path)).map_err(|e| format!("load cache config: {e}"))
 }

@@ -1268,3 +1268,68 @@ async fn crl_query_accepts_uppercase_request_values() {
     .unwrap();
     assert_eq!(s2.payload.code, "revoked");
 }
+
+#[test]
+fn compute_status_matches_legacy_uppercase_crl_entries() {
+    // BUG-20261213-030 回归锁：旧 CRL 大写 hex 行在 compute_status 中须命中 revoked（无论请求大小写）。
+    let crl = crl_with(vec![
+        crl_entry(RevDim::KeyFp, "ABC123", 111, "legacy-key"),
+        crl_entry(RevDim::SigHash, "DEF456", 222, "legacy-sig"),
+        crl_entry(RevDim::FileHash, "GHI789", 333, "legacy-file"),
+    ]);
+    let empty_tkl = tkl_with(vec![]);
+    for (req, expected_reason) in [
+        (verify_req(Some("abc123"), None, None, None), "legacy-key"),
+        (verify_req(Some("ABC123"), None, None, None), "legacy-key"),
+        (verify_req(None, Some("def456"), None, None), "legacy-sig"),
+        (verify_req(None, None, Some("ghi789"), None), "legacy-file"),
+    ] {
+        let (code, _, reason) = compute_status(&crl, &empty_tkl, &req, 1000);
+        assert_eq!(code, "revoked", "legacy uppercase CRL entry must match");
+        assert_eq!(reason.as_deref(), Some(expected_reason));
+    }
+}
+
+#[tokio::test]
+async fn admin_create_issuer_rejects_empty_and_duplicate_without_overwriting() {
+    // BUG-20261213-032 回归锁：空名返 400、同名重复返 409 且保留既有公钥不被覆写。
+    let state = setup();
+    let (code, _) = admin_create_issuer(
+        State(state.clone()),
+        admin_headers(),
+        Json(CreateIssuerReq { name: "   ".into() }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+
+    let Json(first) = admin_create_issuer(
+        State(state.clone()),
+        admin_headers(),
+        Json(CreateIssuerReq {
+            name: "dup-org".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    let first_pub = first["issuer_pub"].as_str().unwrap().to_string();
+
+    let (code, msg) = admin_create_issuer(
+        State(state.clone()),
+        admin_headers(),
+        Json(CreateIssuerReq {
+            name: "dup-org".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(msg.contains("already exists"), "msg: {msg}");
+
+    let kept = state
+        .store
+        .get_issuer_by_name("dup-org")
+        .unwrap()
+        .expect("original issuer must remain intact");
+    assert_eq!(kept.issuer_pub, first_pub);
+}

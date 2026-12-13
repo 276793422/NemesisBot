@@ -398,7 +398,7 @@ jobs:
         run: powershell -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\.github\scripts\build-with-watchdog.ps1" -Tag binjob -MaxMinutes 30 -BuildCommand "cargo build -p nemesisbot"
 
       - name: Upload nemesisbot.exe artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: nemesisbot-windows-exe
           path: target/debug/nemesisbot.exe
@@ -738,7 +738,7 @@ jobs:
         run: if (Test-Path "target/debug/nemesisbot.exe") { Remove-Item -Force "target/debug/nemesisbot.exe" }
 
       - name: Download prebuilt nemesisbot.exe
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: nemesisbot-windows-exe
           path: target/debug
@@ -907,7 +907,7 @@ jobs:
         run: npx playwright test
 
       - name: Upload e2e failure artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         if: always()
         with:
           name: web-e2e-artifacts

@@ -218,3 +218,38 @@ fn attach_with_handle_fails_closed_on_wow64_query_failure() {
         "诚实报查询失败: {err}"
     );
 }
+
+/// BUG-20261213-035 回归锁：token >63 字节必须诚实拒绝（旧实现 `min(63)`
+/// 静默截断 → 目标内握手令牌失配、连回被拒，失败现场误导诊断）。预检在
+/// fs::read/OpenProcess 之前——假 pid/假路径下确定性触发，不触系统调用。
+#[test]
+fn attach_inject_rejects_oversize_token_honestly() {
+    let params = ZiweiAttachParams {
+        pid: 0,
+        dll_path: std::path::PathBuf::from(r"C:\nonexistent_ziwei_payload.dll"),
+        token: "a".repeat(64),
+        pipe_name: r"\\.\pipe\ZiWei_0_abcdef".to_string(),
+    };
+    let err = attach_inject(&params).expect_err("超长令牌必须诚实拒绝");
+    assert!(
+        matches!(err, ZiweiAttachError::TokenTooLong(64)),
+        "诚实报令牌超长: {err}"
+    );
+}
+
+/// BUG-20261213-035 回归锁：pipe_name >127 UTF-16 单位必须诚实拒绝（旧
+/// 实现 `take(127)` 静默截断 → 目标内连回错误管道名、握手挂死）。
+#[test]
+fn attach_inject_rejects_oversize_pipe_name_honestly() {
+    let params = ZiweiAttachParams {
+        pid: 0,
+        dll_path: std::path::PathBuf::from(r"C:\nonexistent_ziwei_payload.dll"),
+        token: "ab".repeat(16),
+        pipe_name: format!(r"\\.\pipe\{}", "Z".repeat(200)),
+    };
+    let err = attach_inject(&params).expect_err("超长管道名必须诚实拒绝");
+    assert!(
+        matches!(err, ZiweiAttachError::PipeNameTooLong(n) if n > 127),
+        "诚实报管道名超长: {err}"
+    );
+}

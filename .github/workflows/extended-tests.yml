@@ -448,7 +448,7 @@ jobs:
         run: Set-MpPreference -ExclusionPath "${{ github.workspace }}\target"
 
       - name: Setup Go (TestAIServer)
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version: 'stable'
           # 显式声明模块缓存（v5 默认会开，这里写死防上游行为变化）。R12 实录：
@@ -539,7 +539,7 @@ jobs:
       # cluster-uat 双墙钟预算保证提前落 stdout（预算触线 = 诚实终局）。
       - name: Upload cluster-uat evidence (failure)
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: cluster-uat-evidence-${{ matrix.segment.name }}
           path: |

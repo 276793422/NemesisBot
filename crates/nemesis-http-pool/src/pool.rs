@@ -454,9 +454,18 @@ impl ConnectionPool {
             .await;
         if res.is_err() {
             // 失败不留预分配的半成品/全零文件，与单连接失败语义对齐。
-            let _ = std::fs::remove_file(dest_path);
+            let _ = Self::cleanup_partial_download(dest_path).await;
         }
         res
+    }
+
+    /// 并行下载失败路径的半成品清理（BUG-20261213-034：裸单发 `remove_file`
+    /// 在 Windows 瞬时句柄（AV 实时扫描刚写完的预分配大文件）下假失败 →
+    /// 残留最大 2GiB 全零文件无限期滞留；fsutil 韧性包装给 ~4.4s 退避窗，
+    /// NotFound 视为成功，耗尽 warn 留痕——与 board_asset_tool 失败清理
+    /// 同族同强度）。
+    async fn cleanup_partial_download(dest_path: &str) -> bool {
+        nemesis_utils::fsutil::remove_file_resilient_async(dest_path).await
     }
 
     async fn run_parallel_segments(
@@ -473,6 +482,10 @@ impl ConnectionPool {
         let n_raw = total.div_ceil(seg).max(1);
         let n = n_raw.min(8) as usize;
         let seg_eff = total.div_ceil(n as u64).max(1);
+        // BUG-20261213-038：帽 8 重算段长后尾部可能出现空段（start 越界的
+        // 反转区间，如 total=20/seg=2 → 第 8 段 (21,19)）——过滤掉，空段
+        // 覆盖零字节；不过滤则 want=end-start+1 在 debug 减法溢出 panic、
+        // release 包装成非法 Range 全下载失败。
         let mut pending: Vec<(u64, u64)> = (0..n as u64)
             .map(|i| {
                 (
@@ -480,6 +493,7 @@ impl ConnectionPool {
                     ((i + 1) * seg_eff).saturating_sub(1).min(total - 1),
                 )
             })
+            .filter(|(s, e)| s <= e)
             .collect();
 
         // 自适应分片轮（恶劣窗口实录驱动：52min 窗口里 8.3MB 长段活不过

@@ -202,19 +202,46 @@ impl DeliverSpec {
 ///
 /// glob 只对 file_name 匹配（`*` 不跨路径分隔符的语义由此天然成立）；
 /// 无 glob = 全收。
+///
+/// BUG-20261213-037：Windows FS 大小写不敏感（NTFS 默认）——事件路径的
+/// 叶名恒为盘上真实大小写（ReadDirectoryChangesW），配置根/glob 是手输
+/// 形态，逐字节比较对大小写差异恒假 = 规则装载零告警永不命中（静默死
+/// 规则家族，同 039/040 纪律：致死形态按文件系统语义收口）。cfg(windows)
+/// 下前缀做组件级小写归一比较、glob 双侧小写后匹配；Linux（ext4 大小写
+/// 敏感）保持逐字节原语义。
 pub fn rule_matches(rule: &EventRule, path: &Path) -> bool {
     if rule.watch.kind != "fs" {
         return false;
     }
     let root = Path::new(&rule.watch.path);
-    if !path.starts_with(root) {
+    let prefix_ok = if cfg!(windows) {
+        let pc: Vec<String> = path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
+        let rc: Vec<String> = root
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
+        pc.len() >= rc.len() && pc.iter().zip(&rc).all(|(a, b)| a == b)
+    } else {
+        path.starts_with(root)
+    };
+    if !prefix_ok {
         return false;
     }
     match rule.watch.glob.as_deref() {
         None => true,
         Some(pattern) => path
             .file_name()
-            .map(|n| super::glob::wildcard_match(pattern, &n.to_string_lossy()))
+            .map(|n| {
+                let name = n.to_string_lossy();
+                if cfg!(windows) {
+                    super::glob::wildcard_match(&pattern.to_lowercase(), &name.to_lowercase())
+                } else {
+                    super::glob::wildcard_match(pattern, &name)
+                }
+            })
             .unwrap_or(false),
     }
 }

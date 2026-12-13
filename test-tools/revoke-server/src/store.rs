@@ -192,19 +192,21 @@ impl RevocationStore for SqliteStore {
         let version: u64 = meta_get(&conn, "crl_version")?.parse().unwrap_or(1);
         let valid_until: u64 = u64::MAX; // CRL 永久有效（服务端在线；valid_until 供客户端缓存参考）
         let mut stmt = conn.prepare("SELECT dim, value, revoked_at, reason FROM crl_entries")?;
+        // BUG-20261213-030：读侧对 hex 维归一小写兼容旧库大写行；BUG-20261213-032：行解码失败 fail-closed 不静默丢吊销条。
         let entries = stmt
             .query_map([], |row| {
+                let dim = parse_dim(&row.get::<_, String>(0)?);
+                let value = normalize_hex_value(dim, row.get::<_, String>(1)?);
                 Ok(CrlEntry {
-                    dim: parse_dim(&row.get::<_, String>(0)?),
-                    value: row.get(1)?,
+                    dim,
+                    value,
                     // rusqlite 0.41 起移除 u64 的 FromSql（SQLite 整数本征 i64），
                     // DB 边界显式 cast（时间戳值域不越 i64::MAX）。
                     revoked_at: row.get::<_, i64>(2)? as u64,
                     reason: row.get(3)?,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(Crl {
             version,
             valid_until,
@@ -214,14 +216,21 @@ impl RevocationStore for SqliteStore {
 
     fn query_revoke(&self, dim: RevDim, value: &str) -> Result<Option<CrlEntry>> {
         let conn = self.conn.lock();
+        // BUG-20261213-030：hex 维用 LOWER(TRIM(value)) 匹配兼容旧库大写行；publisher 保持精确匹配。
+        let sql = if matches!(dim, RevDim::Publisher) {
+            "SELECT dim, value, revoked_at, reason FROM crl_entries WHERE dim=? AND value=?"
+        } else {
+            "SELECT dim, value, revoked_at, reason FROM crl_entries WHERE dim=? AND LOWER(TRIM(value))=?"
+        };
         let row = conn
             .query_row(
-                "SELECT dim, value, revoked_at, reason FROM crl_entries WHERE dim=? AND value=?",
+                sql,
                 params![dim_str(dim), normalize_hex_value(dim, value.to_string())],
                 |r| {
+                    let row_dim = parse_dim(&r.get::<_, String>(0)?);
                     Ok(CrlEntry {
-                        dim: parse_dim(&r.get::<_, String>(0)?),
-                        value: r.get(1)?,
+                        dim: row_dim,
+                        value: normalize_hex_value(row_dim, r.get::<_, String>(1)?),
                         revoked_at: r.get::<_, i64>(2)? as u64,
                         reason: r.get(3)?,
                     })
@@ -232,8 +241,10 @@ impl RevocationStore for SqliteStore {
     }
 
     fn add_revoke(&self, entry: CrlEntry) -> Result<u64> {
-        let conn = self.conn.lock();
-        conn.execute(
+        // BUG-20261213-032：条目写入与版本号递增原子提交，防半提交失步。
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT OR REPLACE INTO crl_entries(dim, value, revoked_at, reason) VALUES(?,?,?,?)",
             params![
                 dim_str(entry.dim),
@@ -242,16 +253,17 @@ impl RevocationStore for SqliteStore {
                 entry.reason
             ],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key='crl_version'",
             [],
         )?;
-        let ver: u64 = conn
+        let ver: u64 = tx
             .query_row("SELECT value FROM meta WHERE key='crl_version'", [], |r| {
                 r.get::<_, String>(0)
             })?
             .parse()
             .unwrap_or(1);
+        tx.commit()?;
         Ok(ver)
     }
 
@@ -261,16 +273,16 @@ impl RevocationStore for SqliteStore {
             .parse()
             .unwrap_or(1);
         let mut stmt = conn.prepare("SELECT key_fp, status, not_after FROM trusted_keys")?;
+        // BUG-20261213-030：读侧归一 key_fp 小写；BUG-20261213-032：行解码失败 fail-closed 不静默丢条目。
         let keys = stmt
             .query_map([], |row| {
                 Ok(TrustedKey {
-                    key_fp: row.get(0)?,
+                    key_fp: normalize_hex_value(RevDim::KeyFp, row.get::<_, String>(0)?),
                     status: parse_status(&row.get::<_, String>(1)?),
                     not_after: row.get::<_, Option<i64>>(2)?.map(|v| v as u64),
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(TrustedKeyList {
             version,
             valid_until: u64::MAX,
@@ -279,8 +291,10 @@ impl RevocationStore for SqliteStore {
     }
 
     fn upsert_trusted_key(&self, key: TrustedKey) -> Result<u64> {
-        let conn = self.conn.lock();
-        conn.execute(
+        // BUG-20261213-032：公钥写入与版本号递增原子提交，防半提交失步。
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT OR REPLACE INTO trusted_keys(key_fp, status, not_after) VALUES(?,?,?)",
             params![
                 normalize_hex_value(RevDim::KeyFp, key.key_fp),
@@ -288,11 +302,11 @@ impl RevocationStore for SqliteStore {
                 key.not_after.map(|v| v as i64)
             ],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key='trusted_keys_version'",
             [],
         )?;
-        let ver: u64 = conn
+        let ver: u64 = tx
             .query_row(
                 "SELECT value FROM meta WHERE key='trusted_keys_version'",
                 [],
@@ -300,6 +314,7 @@ impl RevocationStore for SqliteStore {
             )?
             .parse()
             .unwrap_or(1);
+        tx.commit()?;
         Ok(ver)
     }
 
@@ -340,8 +355,7 @@ impl RevocationStore for SqliteStore {
                     detail: row.get(7)?,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
@@ -395,8 +409,7 @@ impl RevocationStore for SqliteStore {
                     issuer_name: r.get(5)?,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
@@ -443,8 +456,7 @@ impl RevocationStore for SqliteStore {
                     created_at: r.get::<_, i64>(5)? as u64,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
@@ -485,8 +497,7 @@ impl RevocationStore for SqliteStore {
                     registered_at: r.get::<_, i64>(7)? as u64,
                 })
             })?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 }

@@ -447,7 +447,7 @@ fn val_results(
 ///
 /// ok 臂 → `{"ok": <payload>}`；err 臂（host-error 变体）→
 /// `{"err": {"tag": …, "detail": …}}`。
-fn unwrap_result_val(v: &Val) -> Result<String, CallFailure> {
+pub(crate) fn unwrap_result_val(v: &Val) -> Result<String, CallFailure> {
     let Val::Result(arm) = v else {
         return Err((
             status::INTERNAL,
@@ -465,7 +465,12 @@ fn unwrap_result_val(v: &Val) -> Result<String, CallFailure> {
         Err(Some(inner)) => {
             let (tag, detail) = match inner.as_ref() {
                 Val::Variant(name, Some(p)) => {
-                    (name.clone(), crate::store::val_to_json_value(p).to_string())
+                    // BUG-20261213-027：Val::String 直取原串，避免 Value::String::to_string 二次 JSON 转义包双引号。
+                    let d = match p.as_ref() {
+                        Val::String(s) => s.clone(),
+                        other => crate::store::val_to_json_value(other).to_string(),
+                    };
+                    (name.clone(), d)
                 }
                 Val::Variant(name, None) => (name.clone(), String::new()),
                 other => ("unavailable".into(), format!("{other:?}")),

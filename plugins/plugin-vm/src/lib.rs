@@ -52,6 +52,9 @@ mod resource_tests;
 #[cfg(test)]
 mod drift_tests;
 
+#[cfg(test)]
+mod relay_tests;
+
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::raw::{c_char, c_int};
@@ -138,6 +141,7 @@ fn query_vnc_port(agent_id: &str) -> Option<u16> {
 // ---------------------------------------------------------------------------
 
 struct PluginState {
+    listen_port: u16,
     shutdown_tx: watch::Sender<bool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -186,15 +190,27 @@ unsafe fn plugin_vm_display_init_impl(
         );
         return INIT_ERR_ABI_MISMATCH;
     }
+    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    // BUG-20261213-023：已初始化时直接回既有端口（真幂等，避免重复起 listener/runtime 泄漏）。
+    if let Some(existing) = st.as_ref() {
+        log(3, "重复 init（已初始化）——复用既有监听端口");
+        unsafe {
+            (*out) = PluginVmInfo {
+                plugin_abi_version: HOST_VM_DISPLAY_ABI_VERSION,
+                listen_port: existing.listen_port,
+            };
+        }
+        return 0;
+    }
+
     let fns = HostFns {
         log: host_ref.log,
         display_port_query: host_ref.display_port_query,
         audit_event: host_ref.audit_event,
     };
     if HOST.set(fns).is_err() {
-        // 重复 init：幂等成功的前提是已初始化态还在（free 后再 init 走
-        // 这里会撞旧 vtable 槽——函数指针同源无害，放行）。
-        log(3, "重复 init（HOST 槽已占）——按幂等处理");
+        // free 后再 init 会撞旧 vtable 槽——函数指针同源无害，放行。
+        log(3, "重入 init（HOST 槽已占）——沿用既有宿主回调");
     }
 
     // ---- 回环 listener（std bind 后转 tokio，避免在 runtime 外建异步句柄） ----
@@ -247,9 +263,13 @@ unsafe fn plugin_vm_display_init_impl(
                                 Ok((stream, _addr)) => {
                                     tokio::spawn(handle_session(stream));
                                 }
+                                // BUG-20261213-023：瞬时 accept 错误退避续接，不退出监听循环。
                                 Err(e) => {
-                                    log(3, &format!("accept 失败: {e}"));
-                                    break;
+                                    log(3, &format!("accept 失败（退避重试）: {e}"));
+                                    tokio::select! {
+                                        _ = shutdown_rx.changed() => break,
+                                        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                                    }
                                 }
                             }
                         }
@@ -267,12 +287,12 @@ unsafe fn plugin_vm_display_init_impl(
         }
     };
 
-    if let Ok(mut st) = STATE.lock() {
-        *st = Some(PluginState {
-            shutdown_tx,
-            thread,
-        });
-    }
+    *st = Some(PluginState {
+        listen_port,
+        shutdown_tx,
+        thread,
+    });
+    drop(st);
     unsafe {
         (*out) = PluginVmInfo {
             plugin_abi_version: HOST_VM_DISPLAY_ABI_VERSION,
@@ -298,7 +318,7 @@ pub unsafe extern "C" fn plugin_vm_display_free() {
 
 /// [`plugin_vm_display_free`] 的函数体（屏障壳内调用）。
 unsafe fn plugin_vm_display_free_impl() {
-    let taken = STATE.lock().ok().and_then(|mut st| st.take());
+    let taken = STATE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(state) = taken else {
         return; // 未初始化 / 已释放：幂等 no-op
     };
@@ -390,9 +410,24 @@ struct SessionMeta {
     mode: String,
 }
 
+/// 构造 `session_open` 审计 JSON（BUG-20261213-023：走 serde_json 避免 Rust `{:?}` 产出非法 JSON 转义）。
+fn session_open_detail(session_id: &str, agent_id: &str, mode: &str) -> String {
+    serde_json::json!({
+        "session_id": session_id,
+        "agent_id": agent_id,
+        "mode": mode,
+    })
+    .to_string()
+}
+
+/// 构造 `session_close` 审计 JSON（同上）。
+fn session_close_detail(session_id: &str) -> String {
+    serde_json::json!({ "session_id": session_id }).to_string()
+}
+
 /// 单显示会话：meta 握手 → 查 VNC 端口 → 连 QEMU → 双向泵。
 async fn handle_session(stream: TcpStream) {
-    let (mut sock_read, mut sock_write) = stream.into_split();
+    let (mut sock_read, sock_write) = stream.into_split();
 
     // ---- meta 握手（一行 JSON + \n） ----
     let meta_line = match read_meta_line(&mut sock_read).await {
@@ -412,10 +447,7 @@ async fn handle_session(stream: TcpStream) {
     let readonly = meta.mode != "rw";
     audit(
         "session_open",
-        &format!(
-            "{{\"session_id\":{:?},\"agent_id\":{:?},\"mode\":{:?}}}",
-            meta.session_id, meta.agent_id, meta.mode
-        ),
+        &session_open_detail(&meta.session_id, &meta.agent_id, &meta.mode),
     );
 
     // ---- VNC 端口解析（宿主 vtable 现查——插件不持 VM 状态） ----
@@ -441,18 +473,28 @@ async fn handle_session(stream: TcpStream) {
             return;
         }
     };
-    let (mut vnc_read, mut vnc_write) = vnc.into_split();
+    let (vnc_read, vnc_write) = vnc.into_split();
 
-    // ---- 双向泵 ----
+    pump_session(sock_read, sock_write, vnc_read, vnc_write, readonly).await;
+    audit("session_close", &session_close_detail(&meta.session_id));
+}
+
+/// 双向泵（BUG-20261213-023：select! 任一侧断开即取消对侧并释放双端套接字，防止半关闭死锁泄漏）。
+async fn pump_session(
+    mut sock_read: OwnedReadHalf,
+    mut sock_write: OwnedWriteHalf,
+    mut vnc_read: OwnedReadHalf,
+    mut vnc_write: OwnedWriteHalf,
+    readonly: bool,
+) {
     // 下行：VNC 原始字节 → 64 KiB 分块重帧 → 插件 socket → 网关 → 浏览器。
-    let down_sock = &mut sock_write;
     let down = async move {
         let mut buf = vec![0u8; DOWN_CHUNK];
         loop {
             match vnc_read.read(&mut buf).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if write_frame(down_sock, &buf[..n]).await.is_err() {
+                    if write_frame(&mut sock_write, &buf[..n]).await.is_err() {
                         break;
                     }
                 }
@@ -461,9 +503,8 @@ async fn handle_session(stream: TcpStream) {
     };
 
     // 上行：帧解析 → ro 模式丢弃写类消息（4/5/6）→ 原始字节写 VNC。
-    let up_sock = &mut sock_read;
     let up = async move {
-        while let Ok(frame) = read_frame(up_sock).await {
+        while let Ok(frame) = read_frame(&mut sock_read).await {
             if readonly && frame.first().is_some_and(|t| is_write_message(*t)) {
                 continue; // readonly：丢弃，连接保持
             }
@@ -473,11 +514,10 @@ async fn handle_session(stream: TcpStream) {
         }
     };
 
-    tokio::join!(down, up);
-    audit(
-        "session_close",
-        &format!("{{\"session_id\":{:?}}}", meta.session_id),
-    );
+    tokio::select! {
+        _ = down => {}
+        _ = up => {}
+    }
 }
 
 /// 读 meta 行（\n 结尾；超限 = Err）。

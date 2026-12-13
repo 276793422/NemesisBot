@@ -554,14 +554,14 @@ jobs:
           fi
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.archive }}
           path: ${{ matrix.archive }}
           retention-days: 7
 
       - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.installer_archive }}
           path: ${{ matrix.installer_archive }}
@@ -569,7 +569,7 @@ jobs:
 
       - name: Upload plugins artifact
         if: hashFiles(matrix.plugins_archive) != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.plugins_archive }}
           path: ${{ matrix.plugins_archive }}
@@ -579,21 +579,21 @@ jobs:
       # nightly-locked-full.zip 的原料（windows/ 与 linux/ 子目录）。
       - name: Upload locked staging artifact
         if: env.LOCKED_BUILT == '1'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: locked-staging-${{ matrix.platform }}
           path: staging-locked/
           retention-days: 7
 
       - name: Upload signserver package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.signserver_archive }}
           path: ${{ matrix.signserver_archive }}
           retention-days: 7
 
       - name: Upload sign-tools package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.signtools_archive }}
           path: ${{ matrix.signtools_archive }}
@@ -601,7 +601,7 @@ jobs:
 
       - name: Upload skins package
         if: matrix.platform == 'linux' && hashFiles('nightly-skins.zip') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: nightly-skins.zip
           path: nightly-skins.zip
@@ -609,7 +609,7 @@ jobs:
 
       - name: Upload wasm devkit artifact
         if: matrix.platform == 'linux' && hashFiles('nightly-wasm-devkit.zip') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: nightly-wasm-devkit.zip
           path: nightly-wasm-devkit.zip
@@ -683,7 +683,7 @@ jobs:
       # Java 前置：sdkmanager 装 NDK 兜底路径需要 java（r30 runner 不预装，
       # 见下方 Locate 步骤；原位在 Build 之后，兜底安装会因无 java 先炸）。
       - name: Setup Java 17 (AGP 8.6 要求)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -826,14 +826,14 @@ jobs:
           fi
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: nightly-android.apk
           path: nightly-android.apk
           retention-days: 7
 
       - name: Upload android plugins artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: nightly-android-plugins.zip
           path: nightly-android-plugins.zip
@@ -854,7 +854,7 @@ jobs:
           fetch-depth: 0
 
       - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: artifacts
           merge-multiple: true
@@ -863,7 +863,7 @@ jobs:
           pattern: '!locked-staging-*'
 
       - name: Download locked staging artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: locked-artifacts
           pattern: 'locked-staging-*'
@@ -963,7 +963,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create new nightly release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: nightly-build
           name: "🌙 Nightly Build (${{ github.ref_name }} #${{ github.run_number }})"

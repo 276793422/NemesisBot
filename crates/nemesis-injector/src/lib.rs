@@ -63,6 +63,10 @@ pub enum InjectError {
     )]
     DllPathTooLong(usize),
     #[error(
+        "注入 DLL 路径为空——LoadLibraryA(\"\") 在目标内必失败，shellcode jmp self 死循环（宿主 100% CPU 永久空转），必须在 spawn 前诚实拒绝"
+    )]
+    DllPathEmpty,
+    #[error(
         "注入 DLL 路径含非 ASCII 字符（LoadLibraryA 按 ANSI 代码页解读 UTF-8 字节必失败——请用纯 ASCII 路径）"
     )]
     DllPathNotAscii,
@@ -140,6 +144,11 @@ fn put64(p: &mut [u8], off: usize, v: u64) {
 fn validate_dll_path(dll_path: &str) -> Result<(), InjectError> {
     const DLLPATH_MAX: usize = OFF_DATA_NAME - OFF_DATA_DLLPATH - 1; // 255
     let bytes = dll_path.as_bytes();
+    // BUG-20261213-036：空路径与超长/非 ASCII 同一死亡模式（LoadLibraryA("")
+    // 目标内必败 → jmp self 死循环），同走 spawn 前诚实拒绝，不得带病启动宿主。
+    if bytes.is_empty() {
+        return Err(InjectError::DllPathEmpty);
+    }
     if bytes.len() > DLLPATH_MAX {
         return Err(InjectError::DllPathTooLong(bytes.len()));
     }
