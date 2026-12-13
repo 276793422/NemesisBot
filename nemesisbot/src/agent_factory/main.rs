@@ -100,6 +100,9 @@ pub fn build_agent_loop(
         if skills_dir.exists() {
             context_builder.load_skills(&skills_dir);
         }
+        // BUG-20261214-011：系统提示词技能段与 skills_list/load_skill 同闸
+        // （agents.skills_disabled——禁用技能不进 prompt）。
+        context_builder.filter_disabled_skills(&cfg.agents.skills_disabled);
         context_builder.build_system_prompt_with_sections(false)
     };
     info!(

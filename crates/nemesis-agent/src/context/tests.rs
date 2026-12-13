@@ -363,6 +363,63 @@ fn context_builder_load_skills() {
     assert!(prompt.contains("my-skill"));
 }
 
+#[test]
+fn context_builder_disabled_skill_filtered_from_prompt_section() {
+    // BUG-20261214-011：禁用技能不得进系统提示词技能段——load_skills 直扫
+    // 目录无闸，禁用技能（agents.skills_disabled）仍被注入 prompt，而
+    // skills_list/load_skill 双面已滤（列表/加载供给面矛盾家族第三面）。
+    let tmp = TempDir::new().unwrap();
+    let skills_dir = tmp.path().join("Skills");
+    for (name, desc) in [
+        ("kept-skill", "Stays visible"),
+        ("dead-skill", "Must vanish from prompt"),
+    ] {
+        let d = skills_dir.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\nBody"),
+        )
+        .unwrap();
+    }
+    let mut builder = ContextBuilder::new(tmp.path());
+    builder.load_skills(&skills_dir);
+    assert_eq!(builder.get_skills_info().len(), 2, "过滤前两个都在");
+
+    builder.filter_disabled_skills(&["dead-skill".to_string()]);
+    let info = builder.get_skills_info();
+    assert_eq!(info.len(), 1, "禁用技能必须被滤出技能段");
+    assert_eq!(info[0].name, "kept-skill");
+
+    let prompt = builder.build_system_prompt(false);
+    assert!(prompt.contains("kept-skill"), "未禁用技能保留在 prompt");
+    assert!(
+        !prompt.contains("dead-skill"),
+        "禁用技能不得出现在系统提示词技能段"
+    );
+}
+
+#[test]
+fn context_builder_filter_disabled_skills_empty_list_noop() {
+    // 空禁用清单 = 无操作（gateway 未启用 #56 的实例字节不变——prompt
+    // cache 前缀纪律）。
+    let tmp = TempDir::new().unwrap();
+    let skills_dir = tmp.path().join("Skills");
+    let d = skills_dir.join("solo");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("SKILL.md"),
+        "---\nname: solo\ndescription: Only one\n---\nBody",
+    )
+    .unwrap();
+    let mut builder = ContextBuilder::new(tmp.path());
+    builder.load_skills(&skills_dir);
+    builder.filter_disabled_skills(&[]);
+    assert_eq!(builder.get_skills_info().len(), 1);
+    let prompt = builder.build_system_prompt(false);
+    assert!(prompt.contains("solo"));
+}
+
 // （frontmatter 无 description 键 = 留空不回落——上游 BUG-20261122-013
 // 回归锁 bug20261122_013_skills_description_frontmatter_aware 已钉同一
 // 口径，本侧旧「回落正文首行」测试在合并收敛时删除。）

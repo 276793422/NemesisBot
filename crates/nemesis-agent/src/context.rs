@@ -544,6 +544,18 @@ impl ContextBuilder {
         &self.skills_info
     }
 
+    /// 禁用技能过滤（BUG-20261214-011）：系统提示词技能段供给面与
+    /// skills_list/load_skill 同闸——load_skills 直扫目录无禁用闸，禁用
+    /// 技能仍被注入 prompt（模型看见却调不到，供给面矛盾家族第三面）。
+    /// 空清单 = 无操作（未启用 #56 的实例 prompt 字节不变）。
+    pub fn filter_disabled_skills(&mut self, disabled: &[String]) {
+        if disabled.is_empty() {
+            return;
+        }
+        self.skills_info
+            .retain(|s| !disabled.iter().any(|d| d == &s.name));
+    }
+
     /// Set memory context (long-term + daily notes) for inclusion in the system prompt.
     pub fn set_memory_context(&mut self, context: String) {
         self.memory_context = Some(context);
