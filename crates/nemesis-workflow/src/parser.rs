@@ -102,15 +102,15 @@ pub fn validate(wf: &Workflow) -> Result<(), String> {
         if n.node_type != "transform" {
             continue;
         }
-        if let Some(expr) = n.config.get("expression").and_then(|v| v.as_str()) {
-            if !crate::nodes::SUPPORTED_TRANSFORM_EXPRESSIONS.contains(&expr) {
-                return Err(format!(
-                    "node {:?} unknown transform expression {:?} (supported: {})",
-                    n.id,
-                    expr,
-                    crate::nodes::SUPPORTED_TRANSFORM_EXPRESSIONS.join(", ")
-                ));
-            }
+        if let Some(expr) = n.config.get("expression").and_then(|v| v.as_str())
+            && !crate::nodes::SUPPORTED_TRANSFORM_EXPRESSIONS.contains(&expr)
+        {
+            return Err(format!(
+                "node {:?} unknown transform expression {:?} (supported: {})",
+                n.id,
+                expr,
+                crate::nodes::SUPPORTED_TRANSFORM_EXPRESSIONS.join(", ")
+            ));
         }
     }
 
