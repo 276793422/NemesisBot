@@ -578,3 +578,54 @@ fn legacy_instance_corrupt_file_is_kept_not_migrated() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn legacy_migration_is_non_recursive_subdirs_are_plugin_config_areas() {
+    // 裁决 c 守卫（2026-12-03）：迁移吞噬区只吃顶层 `plugins/*.json`——
+    // `plugins/<子目录>/` 是各插件的专属配置区（`workspace/config/plugins/
+    // <name>/` 形态，契约保证插件自持自读），迁移不得递归触碰。
+    let dir = temp_config_dir("legacy_nonrecursive");
+    let _g = SERIAL.lock().unwrap();
+    let legacy_dir = dir.join("plugins");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    // 顶层旧实例文件：照常迁移。
+    legacy_instance(&dir, "toplevel", r#"{"k":"v"}"#);
+    // 子目录 = 插件专属配置区：内含同名 .json 也不得被动。
+    let sub = legacy_dir.join("translate");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(
+        sub.join("translate.json"),
+        r#"{"enabled":true,"entries":{"inside":"1"}}"#,
+    )
+    .unwrap();
+    // 更狠的形态：目录名本身带 .json（不得被当文件吞）。
+    let tricky = legacy_dir.join("nested.json");
+    std::fs::create_dir_all(&tricky).unwrap();
+    std::fs::write(
+        tricky.join("inner.json"),
+        r#"{"enabled":true,"entries":{"deep":"1"}}"#,
+    )
+    .unwrap();
+
+    // 迁移触发（读路径惰性迁移）：顶层照常并入。
+    let sw = switch(&dir, "toplevel");
+    assert_eq!(sw.config.get("k"), Some(&serde_json::json!("v")));
+    assert!(
+        !legacy_dir.join("toplevel.json").exists(),
+        "顶层旧文件照常迁移删除"
+    );
+
+    // 子目录整体原样：插件配置区勿动。
+    assert!(sub.is_dir(), "插件配置子目录必须原样保留");
+    assert!(
+        sub.join("translate.json").exists(),
+        "子目录内 .json 不得被迁移触碰"
+    );
+    assert!(tricky.is_dir(), "带 .json 后缀的目录不得被当文件吞");
+    assert!(tricky.join("inner.json").exists());
+    // 子目录形态不得以 slug 入册主文件（没迁移就没有条目）。
+    let raw = std::fs::read_to_string(plugin_wasm_config_path(&dir)).unwrap();
+    assert!(!raw.contains("\"translate\""), "子目录 slug 不得入册");
+    assert!(!raw.contains("\"nested\""), "带 .json 后缀的目录不得入册");
+    let _ = std::fs::remove_dir_all(&dir);
+}

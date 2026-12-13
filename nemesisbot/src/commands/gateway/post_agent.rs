@@ -1306,6 +1306,12 @@ pub(crate) async fn init_post_agent(
                                     "[Gateway] plugin-vm 显示插件开关关闭（config.plugin.native.json），跳过装载"
                                 );
                             }
+                            // 穷尽性臂：DefaultOff 仅纯轨 gate_load_pure 可产
+                            // （键缺席=无用户意志→签名锚定缺省不装）；typed 轨
+                            // gate_load→signature_matrix 只产 Allow/Blocked。
+                            // CI 默认面不编 vm-display 块 → 本臂此前漏写直到
+                            // release 构建才炸（BUG-20261213-012，E0004）。
+                            crate::plugins::native_plugins::GateOutcome::DefaultOff => {}
                             crate::plugins::native_plugins::GateOutcome::BlockedBySignature(
                                 reason,
                             ) => {

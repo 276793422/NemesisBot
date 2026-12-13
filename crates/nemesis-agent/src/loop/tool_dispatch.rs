@@ -1019,12 +1019,18 @@ impl AgentLoop {
         // 同模型——陈旧 prompt cache / 子代理 defs 快照可能带出已过档的
         // 插件工具。位置在 hidden 闸之后、security 之前：档位拒绝不付
         // judge/scanner 成本。同刻度见 `plugin_min_tier_rank`/`active_tier_rank`。
+        //
+        // ui-direct 豁免（P0.7 拍板⑤）：UI 直调是人类点按钮，不是模型
+        // 选型——按会话活跃档位拒之毫无意义（声明 min_tier 默认 big，
+        // 不豁免则非 big 档下所有 UI 直调全灭）。安全归 security 管线 +
+        // 信任阶梯管，档位闸只管模型。
         {
             let tools_guard = self.tools.read();
             let gate = tools_guard
                 .get(&tool_call.name)
                 .and_then(|t| t.min_tier().map(|min| (min, plugin_min_tier_rank(min))));
             if let Some((min, min_rank)) = gate
+                && context.channel != "ui-direct"
                 && active_tier_rank(*self.tier.read()) < min_rank
             {
                 warn!(
@@ -1052,18 +1058,23 @@ impl AgentLoop {
         // 作者显式点名工具），不是模型选型——按会话活跃档位拒之会打断
         // 小模型档下的合法工作流。插件 min-tier 臂照常（执行面能力下限，
         // 上方秩闸已裁决，此处幂等重判）。
+        //
+        // ui-direct 整体豁免（P0.7 拍板⑤，同上秩闸）：UI 直调是人类
+        // 点按钮，白名单是模型供给面概念——人类不选型，不套档位闸。
         {
             let tools_guard = self.tools.read();
             let declared_min = tools_guard.get(&tool_call.name).map(|t| t.min_tier());
             let tier = *self.tier.read();
             let mcp_lazy = self.current_mcp_lazy_supply();
             let workflow_node = context.channel == "workflow";
-            let supplied = declared_min
-                .map(|min| {
-                    (min.is_none() && workflow_node)
-                        || tier_supplies_tool(min, &tool_call.name, tier, mcp_lazy)
-                })
-                .unwrap_or(true);
+            let ui_direct = context.channel == "ui-direct";
+            let supplied = ui_direct
+                || declared_min
+                    .map(|min| {
+                        (min.is_none() && workflow_node)
+                            || tier_supplies_tool(min, &tool_call.name, tier, mcp_lazy)
+                    })
+                    .unwrap_or(true);
             if !supplied {
                 warn!(
                     "[AgentLoop] Tool {} refused (tier whitelist).",

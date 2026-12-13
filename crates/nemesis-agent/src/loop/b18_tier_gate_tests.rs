@@ -10,6 +10,8 @@
 //    豁免放行；min_tier 声明插件工具不重复拦（秩闸裁决后直通）；
 //    workflow 工具节点（channel="workflow"）豁免白名单臂、min_tier
 //    秩闸照常（模板点名工具非模型选型，与上游 workflow 入口语义对齐）；
+//    ui-direct（P0.7 人类直调）两闸整体豁免（拍板⑤），普通通道两闸
+//    照常（对照臂钉死豁免只开 ui-direct 来源）；
 // ③ Unknown tool 轻归因——`mcp_` 前缀指路 mcp_list、`plugin.` 前缀指路
 //    插件安装面、其他名字裸文案（真未注册）。
 //
@@ -239,6 +241,59 @@ async fn b18_dispatch_workflow_node_bypasses_whitelist_not_min_tier() {
     assert!(
         out.contains("not in the tool whitelist"),
         "普通通道白名单语义必须不变，实际: {out}"
+    );
+}
+
+#[tokio::test]
+async fn b18_dispatch_ui_direct_bypasses_both_tier_gates() {
+    let mut agent_loop = b18_loop();
+    agent_loop.register_tool("spawn".to_string(), Box::new(B18PlainTool));
+    agent_loop.register_tool(
+        "plugin.big.tool".to_string(),
+        Box::new(B18TieredTool {
+            min_tier: Some("big".to_string()),
+        }),
+    );
+    // ui-direct 入口形态（P0.7 原生插件 UI 直调数据面同款）：人类点
+    // 按钮不是模型选型——两道档位闸（白名单臂 + min_tier 秩闸）整体
+    // 豁免（拍板⑤；安全归 security 管线 + 信任阶梯管）。
+    let ui_ctx = RequestContext::new("ui-direct", "plugin-ui:p", "plugin-ui", "ui-native:p");
+
+    *agent_loop.tier.write() = nemesis_types::capability::ModelTier::Mini;
+    // 白名单臂豁免：mini 档 ui-direct 调白名单外内置工具照常执行。
+    let out = agent_loop
+        .handle_tool_call(&plain_call("spawn"), &ui_ctx)
+        .await;
+    assert_eq!(
+        out, "b18_plain_ok",
+        "ui-direct 必须豁免白名单臂，实际: {out}"
+    );
+
+    // min_tier 秩闸豁免：ui-direct 调 min_tier=big 插件工具照常执行
+    // （与 workflow 节点的对照语义——那边秩闸不豁免，这边人类直调全豁）。
+    let out = agent_loop
+        .handle_tool_call(&plain_call("plugin.big.tool"), &ui_ctx)
+        .await;
+    assert_eq!(
+        out, "b18_tiered_ok",
+        "ui-direct 必须豁免 min_tier 秩闸，实际: {out}"
+    );
+
+    // 对照：同一 mini 档、普通通道两闸照常（豁免只开 ui-direct 来源）。
+    let web_ctx = RequestContext::new("web", "chat1", "session1", "sess1");
+    let out = agent_loop
+        .handle_tool_call(&plain_call("spawn"), &web_ctx)
+        .await;
+    assert!(
+        out.contains("not in the tool whitelist"),
+        "普通通道白名单语义必须不变，实际: {out}"
+    );
+    let out = agent_loop
+        .handle_tool_call(&plain_call("plugin.big.tool"), &web_ctx)
+        .await;
+    assert!(
+        out.contains("requires model tier"),
+        "普通通道 min_tier 秩闸语义必须不变，实际: {out}"
     );
 }
 

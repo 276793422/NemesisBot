@@ -1,0 +1,27 @@
+[package]
+name = "fixture-native-plugin"
+version = "0.1.0"
+license = "AGPL-3.0-only"
+edition = "2024"
+description = "NemesisBot 通用原生插件契约夹具（中性测试基建）— 生命周期 7 + 工具面 5 全导出的正向前向全链样板"
+
+# Standalone project — NOT part of the main workspace（三方插件开发形态：
+# 契约文件逐字节副本 + drift 测试钉死，不依赖宿主 workspace）。本 crate
+# 是 C-ABI 轨的正向全链测试基建（装载→注册→执行→job→estop→LLM 面），
+# 同时是开发指南（docs ⑦）的活样板。
+# Build: cargo build --release --manifest-path plugins/fixture-native-plugin/Cargo.toml
+# Output: plugins/fixture-native-plugin/target/release/fixture_native_plugin.dll
+#         (libfixture_native_plugin.so / .dylib)
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# 契约副本（native_plugin.rs）serde derive + JSON 解析。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 契约副本 ui_resource 信封的 base64 编码（v2 UI 面：内嵌资源编码上行）。
+base64 = "0.22"
+# 状态槽锁（jobs 注册表 / config；与宿主 parking_lot 同源选型）。
+parking_lot = "0.12"

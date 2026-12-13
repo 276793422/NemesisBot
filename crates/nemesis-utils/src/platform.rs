@@ -24,6 +24,45 @@ pub fn plugin_library_filename(base_name: &str) -> String {
     }
 }
 
+/// Inverse of [`plugin_library_filename`]: library file name → identity stem.
+///
+/// Strips the platform extension and — on Unix only — the `lib` prefix that
+/// cdylib artifacts carry (same convention the forward mapping emits).
+/// Case is preserved verbatim: callers decide how tolerant their identity
+/// comparison is.
+///
+/// # Examples
+///
+/// | `file_name` | Windows | Linux / macOS |
+/// |-----------------------------|--------------------|---------------------|
+/// | `"plugin_ui.dll"` | `plugin_ui` | `plugin_ui` |
+/// | `"libplugin_ui.so"` | `libplugin_ui` | `plugin_ui` |
+/// | `"libplugin_ui.dylib"` | `libplugin_ui` | `plugin_ui` |
+/// | `"libui.dylib"` | `libui` | `ui` |
+///
+/// Surfaces that derive identity from the file on disk (pure-track candidate
+/// scan, file-name ↔ `np_plugin_name` consistency gate, roster known-name
+/// comparison) must go through this: a raw `file_stem()` never matches the
+/// Unix artifact of the very library the host is looking for.
+pub fn plugin_library_stem(file_name: &str) -> String {
+    plugin_library_stem_on(file_name, cfg!(unix))
+}
+
+/// [`plugin_library_stem`] with the platform passed explicitly, so both
+/// branches can be pinned by tests on any host (`unix` = the target platform
+/// emits `lib`-prefixed artifacts).
+pub fn plugin_library_stem_on(file_name: &str, unix: bool) -> String {
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    match unix {
+        true => stem.strip_prefix("lib").unwrap_or(stem),
+        false => stem,
+    }
+    .to_string()
+}
+
 /// Return a human-readable label for the library type on the current platform.
 ///
 /// Used in log/error messages instead of hardcoding "DLL".

@@ -122,8 +122,10 @@ pub struct ExecTool {
     /// 编译好的 deny 词表（2026-11-08 接线激活 `tools.exec.*`；2026-11-20
     /// 元数据化）。`new` = 内置默认词表（`nemesis_tools::shell::
     /// DEFAULT_EXEC_DENY_ENTRIES` 单一真相源）；`new_with_config` 接自定义
-    /// 词表（空表回落默认）。**刻意不提供「清空全部词表」的构造形态**——
-    /// shell 级词表是防御纵深的一道，全放行开关风险远大于收益。
+    /// 词表（空表回落默认）。**构造期刻意不提供「清空全部词表」形态**——
+    /// 构造期字段只是热读失败时的兜底快照；config 层的总开关见
+    /// `tools.exec.deny_enabled`（2026-12-09，经热读路径生效，关闭时
+    /// WARN 留痕；本字段不感知，兜底恒有防线）。
     deny_entries: Vec<CompiledDenyEntry>,
     /// 执行中输出流 hook（2026-11-08）：None = 旧行为（默认构造——基线
     /// 注册、executor 分离路径、全部既有测试逐字节不变）。
@@ -147,8 +149,9 @@ pub struct ExecTool {
     /// （execute/parameters）前 mtime 检测现读 `tools.exec` 段——deny 词表
     /// 重编 + max_timeout 更新，改键**下次执行即生效**（无需重启）。
     /// None = 构造期字段旧行为字节不变（基线注册 / executor 分离 /
-    /// 测试构造）。语义与 registry 装配臂同源：开+非空=自定义词表、
-    /// 其余=内置默认（无全放行形态）；max 0/缺省=600。
+    /// 测试构造）。语义与 registry 装配臂同源：`deny_enabled=false`=
+    /// 整表关闭（2026-12-09 总开关，deny_extra 仍生效）、开+非空=
+    /// 自定义词表、其余=内置默认；max 0/缺省=600。
     exec_config_path: Option<std::path::PathBuf>,
     /// mtime 缓存：上次热读 (mtime, 生效值)。None = 尚未热读过（首次
     /// 消费即触发现读——装配期注入值与磁盘现值的窗口期差异一并覆盖）。
@@ -239,16 +242,27 @@ fn builtin_deny_entries() -> Vec<CompiledDenyEntry> {
 }
 
 /// 生效词表合成（2026-11-20 危险闸语义，单一纯函数，热读路径消费）：
+/// 0. `deny_enabled=false`（2026-12-09 总开关）= 内置 42 条与 custom
+///    替换表**整表不参与**（WARN 留痕——防线被 config 显式关闭必须是
+///    有声动作）；`deny_extra` 不受总开关管辖，仍照常追加（关闭总闸
+///    ≠ 作废用户显式意志）；
 /// 1. base = 内置默认；`enable_deny_patterns` 开 + custom 非空 = 整表
 ///    替换（高级出口，UI 不暴露；全失败回落内置——现语义不变）；
 /// 2. `deny_disabled` 按 name 过滤（只关点名的条目，其余防线保留）；
 /// 3. `deny_extra` 追加（编译失败逐条丢弃 + warn，不清空不回落——
-///    内置未关条目防线仍在，不存在全放行形态）。
+///    内置未关条目防线仍在；总开关开着的常态下不存在全放行形态，
+///    全放行 = 用户显式关 `deny_enabled`）。
 ///
 /// pub：WSAPI 保存面（nemesis-web exec_deny_tests）以同一函数验证
 /// 「盘上 config 形态可被同源消费」——合成语义单点，不复制。
 pub fn build_effective_deny(exec: &nemesis_config::ExecConfig) -> Vec<CompiledDenyEntry> {
-    let base = if exec.enable_deny_patterns && !exec.custom_deny_patterns.is_empty() {
+    let base = if !exec.deny_enabled {
+        tracing::warn!(
+            "[Tools] exec deny gate DISABLED by config (tools.exec.deny_enabled=false) — \
+             builtin deny wordlist and custom replacement are both off; deny_extra still applies"
+        );
+        Vec::new()
+    } else if exec.enable_deny_patterns && !exec.custom_deny_patterns.is_empty() {
         let compiled: Vec<CompiledDenyEntry> = exec
             .custom_deny_patterns
             .iter()
@@ -383,8 +397,10 @@ impl ExecTool {
     /// Create an exec tool with a custom deny word-list (2026-11-08 接线
     /// 激活 `tools.exec.*` 死键)。与 Go 版 `NewExecToolWithConfig` 的
     /// **差异是刻意的**：Go 版 `enable=false` 清空全部词表全放行；这里
-    /// `custom` 空/None 一律回落内置默认词表，不存在全放行形态（装配侧
-    /// 语义「关 = 默认词表、开 + 非空 = 自定义」，见 SharedToolConfig 注）。
+    /// `custom` 空/None 一律回落内置默认词表（装配侧语义「关 = 默认词表、
+    /// 开 + 非空 = 自定义」，见 SharedToolConfig 注）。全放行唯一出口 =
+    /// config `tools.exec.deny_enabled=false`（2026-12-09 总开关，热读
+    /// 路径生效 + WARN 留痕；本构造词表只是热读失败时的兜底快照）。
     pub fn new_with_config(
         workspace: &str,
         restrict: bool,
@@ -535,9 +551,9 @@ impl ExecTool {
     }
 
     /// 现读 config.json `tools.exec` 段 → 生效值。语义与 registry 装配
-    /// 臂同源：`enable_deny_patterns` 开 + 词表非空 = 自定义词表，其余
-    /// = 内置默认词表（无全放行形态）；2026-11-20 危险闸语义 =
-    /// [`build_effective_deny`]（disabled 按 name 过滤 + extra 追加）；
+    /// 臂同源，单一入口 [`build_effective_deny`]（2026-12-09 总开关
+    /// `deny_enabled=false` = 整表关闭〔deny_extra 仍生效〕；开 + 非空 =
+    /// 自定义词表替换；disabled 按 name 过滤 + extra 追加）；
     /// `max_timeout_secs` 0/缺省 = 600。读失败 = None（调用方降级，
     /// 不炸工具）。
     pub(super) fn read_exec_runtime(path: &std::path::Path) -> Option<ExecRuntimeCfg> {
@@ -1706,16 +1722,18 @@ impl RunChecksTool {
 /// run_checks filter 活元字符检测（BUG-20261212-086 注入臂）：filter 按
 /// 测试名过滤词设计，四生态命令映射全部 `format!` 直接拼接（`cargo test
 /// {f}` 等）——元字符即活 shell 语法（`"x & calc"` → `&` 后段真实执行）。
-/// 返回首个命中的元字符。集合 = cmd / sh 共同的活语法字符（链/管道/
-/// 重定向/转义/引号/变量与延迟展开/命令分隔/换行）；`|` 在 go -run 正则
+/// 返回首个命中的元字符。集合 = 两平台 shell 的活语法字符并集（链/管道/
+/// 重定向/转义/引号/变量与延迟展开/命令替换/命令分隔/换行）；`|` 在 go -run 正则
 /// 里合法但在 shell 里是管道——安全向拒绝（正则交替可用 `/` 形态或分次
 /// 跑替代，拒绝消息带指引）；`(` `)` 不收（pytest -k 分组是合法过滤词，
-/// 且非活语法）。
+/// 且非活语法）；`$` 收（BUG-20261213-006：Linux 侧执行走 `sh -c`，
+/// `$()` 命令替换/`$var` 展开是活语法——cmd 里惰性不代表 sh 里惰性，
+/// 交集论证只对「同一字符串过两种 shell」成立，对当前平台单 shell 不成立）。
 fn reject_cmd_metachar(filter: &str) -> Option<char> {
     filter.chars().find(|c| {
         matches!(
             c,
-            '&' | '|' | '<' | '>' | '^' | '%' | '"' | '\'' | '`' | ';' | '!' | '\n' | '\r'
+            '&' | '|' | '<' | '>' | '^' | '%' | '"' | '\'' | '`' | ';' | '!' | '$' | '\n' | '\r'
         )
     })
 }
@@ -2391,7 +2409,8 @@ impl AsyncExecTool {
     }
 
     /// 自定义 deny 词表构造（2026-11-08 接线激活；语义见
-    /// [`ExecTool::new_with_config`]——无全放行形态）。
+    /// [`ExecTool::new_with_config`]——构造期恒有词表；config 层全放行
+    /// 出口 = `tools.exec.deny_enabled` 总开关，走热读路径）。
     pub fn new_with_config(
         workspace: &str,
         restrict: bool,

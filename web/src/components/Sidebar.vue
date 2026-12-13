@@ -9,6 +9,7 @@ import { useToast } from '../composables/useToast'
 import { on as onSSE, off as offSSE } from '../composables/useSSE'
 import { visibleNavGroups as visibleNavGroupsFiltered } from '../skins/navModel'
 import { usePanels, panelNavItems } from '../composables/usePanels'
+import { usePluginUiNav, pluginUiNavItems } from '../composables/usePluginUiNav'
 
 const router = useRouter()
 const route = useRoute()
@@ -48,6 +49,8 @@ async function openHomeDir() {
 const { request } = useWSAPI()
 // 面板注册表（【定制】组）——拉取单例 + 变化去重都在 usePanels 内。
 const { fetchPanels } = usePanels()
+// 原生插件 UI 清单（「插件」组，P0.7）——同款单例 + 去重纪律。
+const { fetchPluginUiList } = usePluginUiNav()
 const estopEngaged = ref(false)
 const estopBusy = ref(false)
 let estopTimer: ReturnType<typeof setInterval> | undefined
@@ -320,12 +323,14 @@ onMounted(() => {
   refreshSigVerify()
   refreshSelfupdate()
   fetchPanels() // 面板注册表（【定制】组）；失败静默等下轮
+  fetchPluginUiList() // 插件 UI 清单（「插件」组）；失败静默等下轮
   onSSE('selfupdate-progress', onSuProgress)
   estopTimer = setInterval(() => {
     refreshEstop()
     refreshSigVerify() // 已加载即 no-op；状态进程内不变，无需独立计时器
     refreshSelfupdate()
     fetchPanels() // 变化去重在 composable 内——清单不变=零响应式扰动
+    fetchPluginUiList()
   }, 10000)
 })
 onUnmounted(() => {
@@ -342,13 +347,26 @@ onUnmounted(() => {
 // 位置（2026-11-01 用户决策）：插在【团队】之后——面板是团队协作域的
 // 扩展面，不沉到全部分组末尾；团队组被 feature 裁掉时（IoT 构建）回落
 // 追加到末尾。
+// 「插件」动态分组（P0.7 基建通用化）：带 UI 面的原生插件
+// （plugins.ui.list）由 pluginUiNavItems 供数、/plugins-ui/:plugin 静态
+// 参数路由承载，插在【定制】之后（同类动态装配面相邻）。
 const visibleNavGroups = computed(() => {
   const groups = visibleNavGroupsFiltered()
-  const items = panelNavItems()
-  if (!items.length) return groups
-  const out = [...groups]
-  const at = out.findIndex((g) => g.title === '团队')
-  out.splice(at >= 0 ? at + 1 : out.length, 0, { title: '定制', items })
+  let out = groups
+  const panelItems = panelNavItems()
+  if (panelItems.length) {
+    const copy = [...out]
+    const at = copy.findIndex((g) => g.title === '团队')
+    copy.splice(at >= 0 ? at + 1 : copy.length, 0, { title: '定制', items: panelItems })
+    out = copy
+  }
+  const pluginItems = pluginUiNavItems()
+  if (pluginItems.length) {
+    const copy = [...out]
+    const at = copy.findIndex((g) => g.title === '定制')
+    copy.splice(at >= 0 ? at + 1 : copy.length, 0, { title: '插件', items: pluginItems })
+    out = copy
+  }
   return out
 })
 

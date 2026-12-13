@@ -869,7 +869,37 @@ pub fn build_agent_loop(
         info!("[AgentFactory] mail tool registered (mail send/list/read)");
     }
 
-    // 8i. 事件驱动唤醒 agent 工具（2026-12-09 会话自管工具族批 B）：
+    // 8i. 通用原生插件工具桥（C-ABI，Native Plugin ABI `np_` 契约）：
+    // 逐已装载插件注册工具面（`{prefix}_{name}` 同步工具 + async 三件套
+    // job_output/job_wait/job_cancel）+ declare_tool_operation 声明式
+    // ABAC（安全 8 层照跑——CRITICAL 审批/审计链与内置工具同源）。主
+    // agent 专属——项目 loop 工具子集不带、cluster worker agent 不装
+    //（同 8c 边界：远端节点/项目执行根不跑本地原生插件）。审计 logger
+    // 共享一份（逐插件复用同一 AuditLogger）；注册表空 = 零注册零日志
+    //（P0 通用基建轮形态）。随 security feature（审计链是 agent 工具
+    // 执行的前置闸组成件）。
+    #[cfg(feature = "security")]
+    {
+        let native_audit = crate::cabi_tool_bridge::build_native_audit_logger(&shared.home);
+        for plugin in crate::native_plugin_loader::list_loaded() {
+            let n = crate::cabi_tool_bridge::register_native_plugin_tools(
+                &mut agent_loop,
+                &plugin,
+                &workspace_dir.to_string_lossy(),
+                native_audit.clone(),
+            );
+            if n > 0 {
+                info!(
+                    "[AgentFactory] {} native plugin tool(s) registered from '{}' (library: {})",
+                    n,
+                    plugin.name,
+                    plugin.path.display()
+                );
+            }
+        }
+    }
+
+    // 8j. 事件驱动唤醒 agent 工具（2026-12-09 会话自管工具族批 B）：
     // `events` 单工具四 action（add/delete/list/history——结构自会话：
     // schema 无 session_key 入参，宿主覆写；kind 白名单 fs/webhook/proc；
     // fs 路径 workspace 子树裁决；webhook token 宿主生成；proc 只监控本

@@ -1,0 +1,11 @@
+{
+  "rule_version": 1,
+  "notes": "通用规则——跨方向降噪（版本控制/工程杂物目录白名单）。命中即豁免不立议题。",
+  "rules": [
+    { "id": "wl-dotgit", "layer": "whitelist", "match": { "kind": "path_prefix", "value": ".git" } },
+    { "id": "wl-dotsvn", "layer": "whitelist", "match": { "kind": "path_prefix", "value": ".svn" } },
+    { "id": "wl-idea", "layer": "whitelist", "match": { "kind": "path_prefix", "value": ".idea" } },
+    { "id": "wl-vscode", "layer": "whitelist", "match": { "kind": "path_prefix", "value": ".vscode" } },
+    { "id": "wl-node-modules", "layer": "whitelist", "match": { "kind": "path_prefix", "value": "node_modules" } }
+  ]
+}

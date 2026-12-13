@@ -1,0 +1,31 @@
+[package]
+name = "fixture-pure-plugin"
+version = "0.1.0"
+license = "AGPL-3.0-only"
+edition = "2024"
+description = "NemesisBot 纯轨夹具（P0.7 基建通用化）— np_plugin_name 身份自报 + 最小读工具，纯轨装载循环全链验证件"
+
+# Standalone project — NOT part of the main workspace（三方插件开发形态：
+# 契约文件逐字节副本 + drift 测试钉死，不依赖宿主 workspace）。本 crate
+# 是 P0.7 **纯轨**（目录扫描自动发现 + 签名锚定缺省 + np_plugin_name
+# 身份派生前缀）的正向全链测试基建：目录名/库名 `plugin_purefixture`
+# 与 `np_plugin_name` 返回值构成文件名一致性闸的两端。
+# Build: cargo build --release --manifest-path plugins/fixture-pure-plugin/Cargo.toml
+# Output: plugins/fixture-pure-plugin/target/release/plugin_purefixture.dll
+#         (libplugin_purefixture.so / .dylib)
+[workspace]
+
+[lib]
+# 库名 = 纯轨注册名 = 开关键（plugin_purefixture）；文件词干一致性闸
+# 要求 `plugin_<np_plugin_name>` 命名——这里是纯轨命名的活样板。
+name = "plugin_purefixture"
+crate-type = ["cdylib"]
+
+[dependencies]
+# 契约副本（native_plugin.rs）serde derive + JSON 解析。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 契约副本 ui_resource 信封的 base64 编码（v2 UI 面：内嵌资源编码上行）。
+base64 = "0.22"
+# 状态槽锁（estop 旗标 / config；与宿主 parking_lot 同源选型）。
+parking_lot = "0.12"

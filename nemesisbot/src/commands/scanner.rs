@@ -706,14 +706,34 @@ fn ps_sq(s: &std::ffi::OsStr) -> String {
 /// （已在同拓扑探针测试中实证：multi_thread rt + block_on + blocking client
 /// drop → 必 panic）。旧实现 `scanner clamav install --url...` 会在下载
 /// 完成后崩溃。改成异步 client 后无嵌套 runtime，drop 安全。
+/// 引擎归档下载客户端：connect 30s + read stall 60s（BUG-20261213-009，
+/// 对齐 sandbox download.rs 278 修复的同族形态）。旧 300s 总超时在慢速
+/// 网络上被合法慢速流（ClamAV 引擎归档 MB 级）撞死——read_timeout 只
+/// 惩罚分片间隔超窗的半死源，不误杀慢速流；体积不设帽的取舍与本 CLI
+/// 落盘式下载一致（流式写文件不进内存）。
+#[cfg(not(test))]
+fn download_engine_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .expect("download engine http client")
+}
+
+/// 测试态 400ms：stall 回归测试秒级内完成（download.rs 同款缝）。
+#[cfg(test)]
+fn download_engine_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(200))
+        .read_timeout(Duration::from_millis(400))
+        .build()
+        .expect("download engine http client")
+}
+
 async fn download_engine(url: &str, target_dir: &std::path::Path) -> Result<String> {
     let file_name = url.split('/').next_back().unwrap_or("engine.zip");
     let archive_path = target_dir.join(file_name);
-
-    // Download the file（异步 client，同 300s 总超时语义）
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()?;
+    let client = download_engine_client();
 
     let mut response = client
         .get(url)

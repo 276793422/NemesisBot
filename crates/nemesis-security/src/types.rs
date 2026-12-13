@@ -748,11 +748,21 @@ pub fn extract_target(tool_name: &str, args: &serde_json::Value) -> String {
         // `!target.is_empty()` 前置整体跳过）。spawn/claude_code 等
         // task/prompt 载荷是自然语言（子调用各自过闸），语义上不适用命令
         // 守卫，不在此列。
-        "run_script" => args
-            .get("script")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        // 白帽演练实录补边界（2026-12-12，主仓库安全层）：target 此前只有
+        // script 本体——解释器段（interpreter/flag）被参数化拆走未拼回，
+        // `cmd /C <script>` 形态的字面 `cmd /c` 不在 target 里，Layer 2 的
+        // cmd_c 模式（exec 同形态恒命中）对 run_script 恒不命中 → 同一命令
+        // exec 弹审批、run_script 直接放行（判定分叉实录 2026-12-12 白帽
+        // 演练）。补：target = `interpreter [flag] script` 拼全，与 exec
+        // 完整命令行同口径——词表零改动，守卫/preexec 对解释器形态自然
+        // 生效（flag 空 = 无旗标形态，`python3 script.py`）。
+        "run_script" => ["interpreter", "flag", "script"]
+            .into_iter()
+            .filter_map(|k| args.get(k).and_then(|v| v.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
         // run_checks 是 ProcessExec 档（types.rs 同组映射），LLM 可控的
         // 命令行片段是 `filter`——loop_tools/exec.rs `checks_commands` 把它
         // `format!("cargo test {f}")` / `format!("go test -run {f} ./...")` 直接

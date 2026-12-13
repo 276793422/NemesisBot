@@ -261,11 +261,12 @@ pub struct SharedToolConfig {
     /// Go 版 `enable=false` 会清空全部 deny patterns 全放行；这里
     /// `false`（含缺席默认）= **内置默认危险命令词表生效**（与接线前
     /// 行为逐字节一致），`true` = 启用下方自定义词表（空表仍回落默认）。
-    /// **「全放行」不暴露为 config 面**——shell 级词表是防御纵深的一道，
-    /// 关闭它的开关风险远大于收益；生产热读路径（`exec_config_path`）
+    /// **「全放行」不在本字段暴露**——生产热读路径（`exec_config_path`）
     /// 消费完整危险闸语义（`deny_disabled` 按 name 关单条 + `deny_extra`
-    /// 追加，2026-11-20 危险闸页面——Owner 的合法出口是页面关单条，
-    /// 其余 37+ 条防线保留），本字段语义退化为热读失败时的兜底快照。
+    /// 追加，2026-11-20 危险闸页面——Owner 的合法出口是页面关单条；
+    /// 整表关闭出口 = `tools.exec.deny_enabled` 总开关，2026-12-09，
+    /// 同经热读路径生效 + WARN 留痕），本字段语义退化为热读失败时的
+    /// 兜底快照。
     pub exec_deny_custom_enabled: bool,
     /// exec deny 自定义词表（config `tools.exec.custom_deny_patterns`，
     /// regex；仅 `exec_deny_custom_enabled = true` 时消费，非空 = 替换
@@ -832,7 +833,10 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         // `exec_deny_custom_enabled` 字段注：仅「开关开 + 词表非空」走
         // `new_with_config` 自定义臂；其余形态一律 `new`（内置默认词表，
         // 与接线前行为逐字节一致）。Go 版 `enable=false` 的全放行臂
-        // **刻意不暴露**（默认缺席=false→默认词表，防护永不被 config 关闭）。
+        // 不暴露在本装配字段（默认缺席=false→默认词表）；config 层的
+        // 唯一全放行出口 = `tools.exec.deny_enabled` 总开关（2026-12-09
+        // 用户拍板，**生产热读路径生效**——本构造字段不感知、热读失败
+        // 兜底快照恒有防线），Dashboard 危险闸页面顶部开关。
         let deny_custom_active =
             config.exec_deny_custom_enabled && !config.exec_deny_custom_patterns.is_empty();
         let exec_base = if deny_custom_active {

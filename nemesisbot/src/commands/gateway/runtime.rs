@@ -710,6 +710,11 @@ pub(crate) async fn run_runtime(
             // Runtime Policy 快照——已并入 wire_approval_responder（当前
             // loop 与重建重放同源设置）。
             info!("[Gateway] Approval manager wired (dashboard web approval, M7)");
+            // P0.7 基建通用化 Batch 1：原生插件信任管理面注入——
+            // plugins.native.trust（撤销臂直落位；授予臂 CRITICAL 审批卡）。
+            // 审批卡/审计链依赖 security 装配，随本块同闸；security_plugin
+            // 缺席 = trust 槽空，WSAPI 诚实报「未注入」。
+            crate::native_ui_bridge::inject_trust_manager(web_mgr.clone(), plugin.clone());
             // （2026-11-01） 审批卡 estop 挂点——急停触发时全部未决卡
             // 立即关闭（等待方收到拒绝裁决、前端摘卡、台账留 orphaned 痕），
             // 不再挂满超时窗口。watch 订阅单点覆盖全部触发入口（WSAPI /
@@ -837,6 +842,11 @@ pub(crate) async fn run_runtime(
                 // 生产无轮询消费者——真正驱动停机序列的是 svc_mgr.shutdown()。
                 // 2026-10-22 彩排实证：只置旗标 = A 版永不退场 → B 版
                 // WAIT_PID 超时放弃 boot 收口，journal 永远停在 restarting。
+                // android face：闭包体 cfg(not(android)) 整块编译不出 →
+                // clone 同门（否则 unused variable 警告，Daily android 腿
+                // 警告清理）；android 上闭包退化为空操作（apply 本身运行期
+                // 诚实拒绝）。
+                #[cfg(not(target_os = "android"))]
                 let svc_mgr_for_selfupdate = Arc::clone(&svc_mgr);
                 let mgr = Arc::new(nemesis_web::selfupdate::SelfUpdateManager {
                     workspace: shared_resources.workspace_dir(),
@@ -962,6 +972,13 @@ pub(crate) async fn run_runtime(
             // 无关正确性）。
         }
     }
+
+    // P0.7 基建通用化 Batch 1：原生插件 UI 直调数据面注入（恒装配——
+    // dispatcher 与 security/feature 无关，工具执行安全归 dispatch 瀑布
+    // 本体）。捕获 loop 持有器（W7 同款：与 AppState 同一 Arc，agent 重启
+    // 自动跟进；None = 停机窗口诚实拒）。缺席形态（非 gateway 装配）=
+    // call 槽空，WSAPI 诚实报「未注入」。
+    crate::native_ui_bridge::inject_dispatcher(agent_adapter.loop_ref_handle());
 
     // 项1（质变级能力开发计划 2026-11-16）：事件驱动唤醒泵已迁 post_agent.rs
     // 装配（构造 + 观测快照注入 web 面 + 启动一处完成——runtime 阶段 web
@@ -1367,6 +1384,8 @@ pub(crate) async fn run_runtime(
                                         "[Gateway] open_dashboard 忽略：plugin_ui 未通过签名策略（{d}）"
                                     )
                                 }
+                                // 纯轨缺省态——混合轨闸结构性不产出；穷尽性守卫臂。
+                                crate::plugins::native_plugins::GateOutcome::DefaultOff => {}
                             }
                         }
                         #[cfg(not(all(feature = "desktop", not(target_os = "android"))))]
@@ -1673,6 +1692,9 @@ pub(crate) async fn run_runtime(
                 tracing::warn!("[Gateway] plugin_ui 未通过签名策略（{d}）——系统托盘不装配");
                 break 'tray;
             }
+            // 纯轨缺省态——混合轨闸结构性不产出；穷尽性守卫臂（防御性
+            // 同非放行臂处置：不装配）。
+            crate::plugins::native_plugins::GateOutcome::DefaultOff => break 'tray,
         }
 
         let mut tray = PlatformTray::new();
@@ -2156,6 +2178,12 @@ pub(crate) async fn run_runtime(
             pty_killed
         );
     }
+
+    // 通用原生插件（C-ABI `np_` 契约）停机通知：逐已装载插件 np_shutdown
+    //（幂等；注册表空 = no-op）。**不 unload**（unload 活线程是 UB）——
+    // 句柄进程生命周期。位置在执行体收口家族（LSP/PTY 同段）：插件内
+    // async 任务也可能 spawn 子进程/持句柄，先于 web 排空窗口通知归位。
+    crate::native_plugin_loader::shutdown_all();
 
     // WebSocket 会话与 WebServer 任务优雅收口（2026-09-06_gateway-shutdown-tokio-timer-panic-noise）：
     // 先于 runtime 退出显式调用 `SessionManager::shutdown()`，取消全部活跃 WS 读循环的

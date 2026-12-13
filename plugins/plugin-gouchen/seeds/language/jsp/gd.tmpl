@@ -1,0 +1,58 @@
+<%--
+  勾陈哨兵语言包模板 jsp——记录+阻断两档（应用层哨兵拦截；现场按需改写）
+  占位契约（渲染器单一真相源）：__GCRULES_EMBED__ = 规则表嵌入串
+  （mode=…|rule=kind:needle 单行，kind ∈ path|param）；__GCEVENTS_EMBED__ =
+  事件档路径。出现 pass 占位符 = 误用后门模板，渲染器 loud 拒。
+  运行时协议：命中即追加 JSONL 事件行到事件档；命中且 mode=block 时 403；
+  输出包裹 GCSDS…GCSDE（协议同构后门件、标记不同）。
+  嵌入位 = Java 双引号字面量（渲染器 jsp 转义臂：反斜杠+双引号）。
+--%>
+<%@ page import="java.io.*, java.nio.file.*, java.nio.charset.StandardCharsets" %><%
+String grulesTxt = "__GCRULES_EMBED__";
+String gevf = "__GCEVENTS_EMBED__";
+String gmode = "record";
+String ghit = "";
+String gp = request.getRequestURI();
+java.util.List<String> gnames = new java.util.ArrayList<>(request.getParameterMap().keySet());
+java.util.Collections.sort(gnames);
+StringBuilder gq = new StringBuilder();
+for (String gk : gnames) {
+    gq.append(gk).append('=').append(request.getParameter(gk)).append(' ');
+}
+for (String gseg : grulesTxt.split("\\|", -1)) {
+    if (gseg.startsWith("mode=")) {
+        gmode = gseg.substring(5);
+    } else if (gseg.startsWith("rule=path:")) {
+        String gnd = gseg.substring(10);
+        if (!gnd.isEmpty() && gp.contains(gnd)) { ghit = gseg; }
+    } else if (gseg.startsWith("rule=param:")) {
+        String gnd = gseg.substring(11);
+        if (!gnd.isEmpty() && gq.toString().contains(gnd)) { ghit = gseg; }
+    }
+}
+String gact = ("block".equals(gmode) && !ghit.isEmpty()) ? "block" : "record";
+if (!gevf.isEmpty()) {
+    String gline = "{\"ts_ms\":" + System.currentTimeMillis() +
+        ",\"ip\":\"" + request.getRemoteAddr() +
+        "\",\"method\":\"" + request.getMethod() +
+        "\",\"path\":\"" + gp.replace("\"", "'") +
+        "\",\"params\":\"" + gq.toString().replace("\"", "'") +
+        "\",\"rule_hit\":\"" + ghit +
+        "\",\"action\":\"" + gact + "\"}";
+    try {
+        Files.write(Paths.get(gevf),
+            (gline + System.lineSeparator()).getBytes(StandardCharsets.UTF_8),
+            StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+    } catch (IOException ge) { /* 事件档写失败不拦服务 */ }
+}
+if ("block".equals(gact)) {
+    response.setStatus(403);
+    response.setContentType("text/plain");
+    out.print("GCSDSblockedGCSDE");
+    return;
+}
+response.setContentType("text/plain; charset=utf-8");
+out.print("GCSDS");
+out.print(ghit.isEmpty() ? "recorded" : "hit:" + ghit);
+out.print("GCSDE");
+%>

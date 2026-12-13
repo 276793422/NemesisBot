@@ -59,7 +59,7 @@ const LAYER_DEFS: Record<string, LayerDef> = {
   dlp: {
     num: '⑤',
     title: 'DLP 防泄漏',
-    duty: '敏感数据出站检测（32 条规则：信用卡/PII/金融/网络/凭据五类），高置信按动作处置，低置信与入站可单独配置。',
+    duty: '敏感数据出站检测（38 条规则：信用卡/PII/金融/网络/凭据五类），高置信按动作处置，低置信与入站可单独配置。',
     policies: ['dlp_engine'],
     overviewKey: 'dlp',
   },
@@ -417,7 +417,7 @@ onMounted(async () => {
                   </span>
                   <input v-model="newDlpRule" placeholder="规则名（如 email、credit_card）回车添加" style="flex: 1; min-width: 200px;" @keyup.enter="addDlpRule" />
                 </div>
-                <div class="hint">空 = 全部 32 条规则启用；填入规则名可只启用子集（按规则名过滤）。</div>
+                <div class="hint">空 = 全部 38 条规则启用；填入规则名可只启用子集（按规则名过滤）。</div>
               </div>
             </template>
 

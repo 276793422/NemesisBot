@@ -249,6 +249,13 @@ fn write_switch_file(config_dir: &Path, file: &SwitchFile) -> Result<(), String>
 /// 字符串值保留）；主文件已有的 slug（用户已用新纪律表态）→ 旧文件按
 /// 废弃副本对待。返回（是否有任何变更, 待删旧文件路径列表）。
 ///
+/// **只吃顶层 `*.json`（非递归）**：`plugins/` 下的**子目录是各插件的专属
+/// 配置区**（`<workspace>/config/plugins/<name>/` 形态——契约保证插件自持
+/// 自读，见 C-ABI 原生插件开发指南「自读配置」节），迁移不得触碰；子目录
+/// 与其内含文件一律原样保留（裁决 c + 回归测试
+/// `legacy_migration_is_non_recursive_subdirs_are_plugin_config_areas` 钉死）。
+/// 目录空了才顺手清掉（`remove_dir` 非递归语义天然不伤非空目录）。
+///
 /// **本函数不删任何文件**（BUG-20261115-007）：旧序列「内存合并 → 删旧
 /// → 调用方吞写结果」在写失败时旧文件已删、数据不可恢复。删除移交
 /// [`remove_migrated_legacy_files`]，仅在调用方写盘成功后执行；写失败时

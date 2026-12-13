@@ -168,6 +168,7 @@ pub use media::{
 pub use message::{format_message, sanitize_for_log, split_message};
 pub use platform::{
     find_plugin_library, find_plugin_library_in, plugin_library_filename, plugin_library_label,
+    plugin_library_stem, plugin_library_stem_on,
 };
 pub use sanitize::{redact_url_secrets, sanitize_csv, sanitize_path_segment, sanitize_tsv};
 pub use skills::{extract_slug, normalize_skill_name};

@@ -413,6 +413,78 @@ pub(crate) async fn init_agent(
         crate::plugins::plugin_bridge::spawn_estop_watcher(pm, &shared_resources.estop);
     }
 
+    // 通用原生插件（C-ABI，Native Plugin ABI `np_` 契约）装配——P0 通用
+    // 基建轮，注册表空 = 纯 no-op（零影响）；插件装载一律经纯轨装载循环
+    // （P0.7 基建通用化），此处接管运行期三件事：
+    // ① 宿主 LLM 面接线（vtable v3 llm_complete 真实调用器 + 并发守卫 +
+    //    estop 闸 + usage 记账键 plugin:<名>/llm）——进程级一次；
+    // ② per-plugin 通道独立两槽（裁决 b）：独立审计 sink（安全审计链在场时
+    //    直连）+ 独立 EventHub（/api/plugins/{name}/events/stream，互不共用）；
+    // ③ estop 联动桥：每已装载插件一条 np_emergency_stop 通知线（先订阅
+    //    后读初值，与上方 WASM watcher 同时序纪律；estop=通知即移交责任，
+    //    宿主不做 kill 兜底）。
+    // 测试串行闸（2026-12-04 全量套件实录）：install 覆盖 llm vtable 全局
+    // 槽（invoker/estop 闸）——cargo test 单进程多线程下，任何驱动 gateway
+    // 装配的测试（cov_tests assemble 等）不持锁并行跑会把夹具 e2e 已接线
+    // 的槽覆盖成自己的 config（gpt-fake@127.0.0.1:9 实录），e2e 真调用打错
+    // 门。闸放变异点本尊（而非逐测试补锁）：同 crate 内一切装配驱动测试
+    // 自动与 LLM 槽测试互斥；紧块无 await，无跨 await 持锁面。生产构建
+    // cfg(test) 不编译，零影响。
+    #[cfg(test)]
+    {
+        let _llm_slot_serial = crate::native_llm_bridge::LLM_SLOT_TEST_LOCK.lock();
+        crate::native_llm_bridge::install(
+            &home,
+            &common::workspace_path(&home),
+            shared_resources.estop.clone(),
+            shared_resources.data_store.clone(),
+        );
+        // v4 secret_get 宿主面（vault 背书）同点接线——同为进程级全局槽，
+        // 同吃 LLM_SLOT_TEST_LOCK（后装覆盖先装的互踩面同形）。
+        // security 门随 vault_runtime 模块（security-off 构建 = 解析器
+        // 不装，`vault:` 引用按模块文档诚实报「解析器未安装」）。
+        #[cfg(feature = "security")]
+        crate::security::vault_runtime::install_native_plugin_secret_get(&home);
+    }
+    #[cfg(not(test))]
+    {
+        crate::native_llm_bridge::install(
+            &home,
+            &common::workspace_path(&home),
+            shared_resources.estop.clone(),
+            shared_resources.data_store.clone(),
+        );
+        #[cfg(feature = "security")]
+        crate::security::vault_runtime::install_native_plugin_secret_get(&home);
+    }
+    for plugin in crate::native_plugin_loader::list_loaded() {
+        #[cfg(feature = "security")]
+        if let Some(sec) = security_plugin.as_ref() {
+            crate::native_plugin_loader::register_audit_sink(
+                &plugin.name,
+                crate::native_plugin_loader::make_security_chain_audit_sink(
+                    &plugin.name,
+                    sec.clone(),
+                ),
+            );
+        }
+        if let Err(e) = crate::native_plugin_loader::connect_plugin_event_hub(&plugin.name) {
+            tracing::warn!(
+                "[Gateway] 原生插件 {} 独立事件通道注册失败（非致命）: {e}",
+                plugin.name
+            );
+        }
+        crate::native_plugin_loader::spawn_estop_bridge(
+            &plugin.handle,
+            &plugin.name,
+            &shared_resources.estop,
+        );
+    }
+
+    // 原生插件事件文件桥（通用面）：任何已装载插件数据目录写 events.jsonl
+    // 即被桥接（2s 轮询 tail → 独立 EventHub + tracing WARN/INFO）。
+    crate::native_plugin_event_bridge::spawn(common::workspace_path(&home));
+
     // （凭据 vault）：凭据索要卡 broker——**先于
     // build_agent_loop** 装全局槽（工厂构造 loop 时读 current() 挂入；
     // init_agent 重跑幂等覆盖）。WSAPI credential.respond 走同一 Arc；

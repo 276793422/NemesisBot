@@ -22,6 +22,17 @@ fn w5d_validate_flags_unknown_feature() {
 }
 
 #[test]
+fn w5d_validate_tolerates_stale_retired_feature_off() {
+    // P0.7 退役 feature 残留：.config 里关着的未知键 = 无意志，容忍不报错
+    // （旧勾选状态文件不必手工清理）。
+    let m = man("[[feature]]\nid = \"known\"\ndefault = true\n");
+    let mut cfg = BuildConfig::default();
+    cfg.set_bool("retired_feature", false);
+    let problems = validate(&cfg, &m);
+    assert!(problems.is_empty(), "problems: {problems:?}");
+}
+
+#[test]
 fn w5d_validate_clean_config_yields_no_problems() {
     let m = man(r#"
 [[feature]]

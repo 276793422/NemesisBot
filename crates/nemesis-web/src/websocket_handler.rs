@@ -572,6 +572,19 @@ pub(crate) async fn verify_first_frame_auth(
             Err(())
         }
     } else {
+        // 插件 UI 作用域凭据（P0.6）：registry **先查**——引导态（auth_token
+        // 空 = allow-all）下任何 token 都会落 dashboard 臂，scoped 凭据若
+        // 晚于 dashboard 校验查就会被吞成 Dashboard 全权会话（提权缺口）。
+        // 精确匹配 uuid v4 注册表，空/坏值恒 miss，不影响 dashboard 臂。
+        if let Some(token) = frame.token.as_deref()
+            && let Some(plugin) = crate::plugins_ui::credential_plugin(token)
+        {
+            tracing::info!(
+                plugin = %plugin,
+                "[WebSocket] plugin-ui scoped credential accepted (scoped session)"
+            );
+            return Ok(crate::session::AuthMethod::PluginUi { plugin });
+        }
         // Dashboard path: verify the dashboard token (if configured).
         if !state.auth_token.is_empty() {
             let token = frame.token.as_deref().unwrap_or_default();
@@ -817,6 +830,32 @@ pub async fn handle_websocket(
                                 }
                                 continue;
                             }
+                        }
+                        // Plugin-ui scoped sessions are capability-bound to
+                        // their own plugin module + plugins.ui (router request
+                        // frames filtered in ws_router's PluginUi arm). Legacy
+                        // message frames (chat.send / chat.history_request)
+                        // would drive the main agent bus — same out-of-scope
+                        // hole workflow-chat had; deny before the legacy path
+                        // (fail-closed, mirrors the WorkflowChat gate above).
+                        if let crate::session::AuthMethod::PluginUi { plugin } = &auth_method {
+                            let err = ProtocolMessage::response_err(
+                                "chat",
+                                "send",
+                                "",
+                                "permission_denied: plugin-ui scoped sessions cannot send chat messages",
+                            );
+                            if let Ok(bytes) = err.to_json() {
+                                let _ = send_queue
+                                    .send_bounded(bytes, WS_BROADCAST_TIMEOUT)
+                                    .await;
+                            }
+                            tracing::warn!(
+                                session_id = %session_id,
+                                plugin = %plugin,
+                                "[WebSocket] plugin-ui scoped session denied legacy message frame"
+                            );
+                            continue;
                         }
                         match handle_text_message(&session_id, &sender_id, &chat_id, raw) {
                             Ok(Some(incoming)) => {

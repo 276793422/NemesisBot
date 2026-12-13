@@ -1,0 +1,56 @@
+# 勾陈哨兵语言包模板 python——记录+阻断两档（应用层哨兵拦截；现场按需改写）
+# 占位契约（渲染器单一真相源）：__GCRULES_EMBED__ = 规则表嵌入串
+# （mode=…|rule=kind:needle 单行，kind ∈ path|param）；__GCEVENTS_EMBED__ =
+# 事件档路径。出现 pass 占位符 = 误用后门模板，渲染器 loud 拒。
+# 运行时协议：命中即追加 JSONL 事件行到事件档；命中且 mode=block 时 403；
+# 输出包裹 GCSDS…GCSDE（协议同构后门件、标记不同）。
+# 形态：WSGI application 可调用体（uWSGI/gunicorn 常挂载面）；
+# 嵌入位 = Python 单引号字面量（渲染器 python 转义臂：反斜杠+单引号）。
+import json
+import time
+
+
+def application(environ, start_response):
+    grules_txt = "__GCRULES_EMBED__"
+    gevf = "__GCEVENTS_EMBED__"
+    gmode = "record"
+    ghit = ""
+    gqs = environ.get("QUERY_STRING", "")
+    gp = environ.get("PATH_INFO", "") + ("?" + gqs if gqs else "")
+    gq = " ".join(kv for kv in gqs.split("&") if kv)
+    for gseg in grules_txt.split("|"):
+        if gseg.startswith("mode="):
+            gmode = gseg[5:]
+        elif gseg.startswith("rule=path:"):
+            gnd = gseg[10:]
+            if gnd and gnd in gp:
+                ghit = gseg
+        elif gseg.startswith("rule=param:"):
+            gnd = gseg[11:]
+            if gnd and gnd in gq:
+                ghit = gseg
+    gact = "block" if (gmode == "block" and ghit) else "record"
+    if gevf:
+        try:
+            gline = json.dumps(
+                {
+                    "ts_ms": int(time.time() * 1000),
+                    "ip": environ.get("REMOTE_ADDR", ""),
+                    "method": environ.get("REQUEST_METHOD", ""),
+                    "path": gp,
+                    "params": gq,
+                    "rule_hit": ghit,
+                    "action": gact,
+                },
+                ensure_ascii=False,
+            )
+            with open(gevf, "a", encoding="utf-8") as gf:
+                gf.write(gline + "\n")
+        except OSError:
+            pass  # 事件档写失败不拦服务
+    if gact == "block":
+        start_response("403 Forbidden", [("Content-Type", "text/plain")])
+        return [b"GCSDSblockedGCSDE"]
+    start_response("200 OK", [("Content-Type", "text/plain; charset=utf-8")])
+    gbody = "hit:" + ghit if ghit else "recorded"
+    return [b"GCSDS", gbody.encode("utf-8"), b"GCSDE"]

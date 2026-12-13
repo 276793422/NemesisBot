@@ -431,6 +431,8 @@ fn main() -> Result<()> {
 }
 
 #[cfg(test)]
+mod bridge_script_tests;
+#[cfg(test)]
 mod default_sync_tests;
 #[cfg(test)]
 mod mirror_sync_tests;

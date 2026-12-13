@@ -345,11 +345,7 @@ async fn transaction(snap: &mut [SnapMsg], cmd: &str, arg: &str, store: &MailSto
                         let num = snap.iter().position(|x| x.id == m.id).unwrap_or(0) + 1;
                         format!("+OK {num} {}\r\n", m.size)
                     })
-                    .unwrap_or_else(|| {
-                        "-ERR no such message
-"
-                        .to_string()
-                    });
+                    .unwrap_or_else(|| "-ERR no such message\r\n".to_string());
             }
             // RFC 1939 §4：deleted 不入列举，但**保留真号**（重编号禁令）。
             let total: u64 = snap.iter().filter(|m| !m.deleted).map(|m| m.size).sum();
@@ -373,11 +369,7 @@ async fn transaction(snap: &mut [SnapMsg], cmd: &str, arg: &str, store: &MailSto
                         let num = snap.iter().position(|x| x.id == m.id).unwrap_or(0) + 1;
                         format!("+OK {num} {}\r\n", m.uidl)
                     })
-                    .unwrap_or_else(|| {
-                        "-ERR no such message
-"
-                        .to_string()
-                    });
+                    .unwrap_or_else(|| "-ERR no such message\r\n".to_string());
             }
             let mut out = "+OK\r\n".to_string();
             for (i, m) in snap.iter().enumerate() {
@@ -393,9 +385,7 @@ async fn transaction(snap: &mut [SnapMsg], cmd: &str, arg: &str, store: &MailSto
             // BUG-20261212-044：真号定位 + deleted 诚实 -ERR（旧压缩序号
             // 把 DELE 后的信错位投递）。
             let Some(m) = msg_by_num(snap, arg).filter(|m| !m.deleted) else {
-                return "-ERR no such message
-"
-                .to_string();
+                return "-ERR no such message\r\n".to_string();
             };
             // BUG-20261205-036：快照路径可能因会话中途 dashboard mark_read
             //（new→cur 平移）失效——读失败回源按 id 重定位再读一次。
@@ -404,9 +394,7 @@ async fn transaction(snap: &mut [SnapMsg], cmd: &str, arg: &str, store: &MailSto
                 Err(_) => match store.read_raw(&m.id) {
                     Ok(e) => e,
                     Err(_) => {
-                        return "-ERR message unreadable
-"
-                        .to_string();
+                        return "-ERR message unreadable\r\n".to_string();
                     }
                 },
             };
@@ -418,29 +406,21 @@ async fn transaction(snap: &mut [SnapMsg], cmd: &str, arg: &str, store: &MailSto
         "TOP" => {
             let mut parts = arg.split_whitespace();
             let (Some(num), Some(lines)) = (parts.next(), parts.next()) else {
-                return "-ERR TOP requires two arguments
-"
-                .to_string();
+                return "-ERR TOP requires two arguments\r\n".to_string();
             };
             let Ok(k) = lines.parse::<usize>() else {
-                return "-ERR bad line count
-"
-                .to_string();
+                return "-ERR bad line count\r\n".to_string();
             };
             // BUG-20261212-044：真号定位（同 RETR）。
             let Some(m) = msg_by_num(snap, num).filter(|m| !m.deleted) else {
-                return "-ERR no such message
-"
-                .to_string();
+                return "-ERR no such message\r\n".to_string();
             };
             let eml = match std::fs::read_to_string(&m.path) {
                 Ok(e) => e,
                 Err(_) => match store.read_raw(&m.id) {
                     Ok(e) => e,
                     Err(_) => {
-                        return "-ERR message unreadable
-"
-                        .to_string();
+                        return "-ERR message unreadable\r\n".to_string();
                     }
                 },
             };
@@ -464,9 +444,7 @@ async fn transaction(snap: &mut [SnapMsg], cmd: &str, arg: &str, store: &MailSto
             // BUG-20261212-044：真号定位 + 已删 -ERR（旧压缩序号下对同一号
             // 重复 DELE 会把**无辜后继信**标记删除——filtered[1] 指到下一封）。
             let Some(target) = msg_by_num(snap, arg).filter(|m| !m.deleted) else {
-                return "-ERR no such message
-"
-                .to_string();
+                return "-ERR no such message\r\n".to_string();
             };
             // 会话级标记：按 uidl 找回完整快照条目置位（不可变借用先行结束
             // 再可变借用——target 持有 &snap 期间不能 iter_mut）。

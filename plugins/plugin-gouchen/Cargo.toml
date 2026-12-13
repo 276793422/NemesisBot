@@ -1,0 +1,37 @@
+[package]
+name = "plugin-gouchen"
+version = "0.1.0"
+license = "AGPL-3.0-only"
+edition = "2024"
+description = "勾陈大帝系统 C-ABI 插件本体 — 通用 Native Plugin ABI 契约消费者（P0.7 起经纯轨装载）"
+
+# Standalone project — NOT part of the main workspace（三方插件开发形态：
+# 契约文件逐字节副本 + drift 测试钉死，不依赖宿主 workspace）。
+# 独立构建/分发：宿主零勾陈专属代码（P0.7 基建通用化），DLL 在场与否是
+# 唯一功能开关——纯轨装载（目录扫描 + np_plugin_name 一致性闸），开关键
+# `plugin_gouchen`（config.plugin.native.json，缺席 + 签名 Valid = 缺省装载）。
+# Build: cargo build --release --manifest-path plugins/plugin-gouchen/Cargo.toml
+# Output: plugins/plugin-gouchen/target/release/plugin_gouchen.dll
+#         (libplugin_gouchen.so / .dylib)
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# 契约副本（native_plugin.rs）serde derive + JSON 解析。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 契约副本 ui_resource 信封的 base64 可解码校验（v2 UI 面）。
+base64 = "0.22"
+# 状态槽锁（started_at / init_config；与宿主 parking_lot 同源选型）。
+parking_lot = "0.12"
+# 内容指纹 MD5（议题幂等键 / 结论缓存键成分）。
+md5 = "0.7"
+# 检测规则形态正则（三层规则匹配；纯 Rust 无链路依赖）。
+regex = "1"
+# HTTP 客户端（批次 B 落依赖；批次 C 入口探活/入口管理首消费——rustls
+# 纯 Rust TLS 链路，无 OpenSSL）。
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+# 载荷内容寻址 sha256（批次 D——blob 文件名即完整性真相；纯 Rust）。
+sha2 = "0.10"

@@ -52,7 +52,7 @@ function overviewResult() {
     approvals: { injected: true, enabled: false, auto_approved_count: 0 },
     guardian: { mode: 'critical', failure_policy: 'ask' },
     vault: { exists: true },
-    exec_deny: { available: true, total: 42, disabled: 0, extra: 0, custom_replacement: false },
+    exec_deny: { available: true, total: 42, disabled: 0, extra: 0, custom_replacement: false, deny_enabled: true },
     scanner: { enabled: true, total: 1, enabled_count: 1, ready_count: 1 },
     global: { available: true, enabled: true },
     executor: { available: true, enabled: false, sandbox: false, vm: false },
@@ -141,6 +141,29 @@ describe('SecurityOverviewView 防线状态表', () => {
     const w = await mountView()
     expect(w.find('[data-test="layer-status-⑦"]').text()).toContain('未就绪')
     w.unmount()
+  })
+
+  it('⑬ 危险闸行：总开关关（deny_enabled=false）→ 「已关闭」off 徽标（不得假绿 N/42）；键缺席 = 旧行为', async () => {
+    requestMock.mockImplementation((_m: string, cmd: string, _d: any) => {
+      if (cmd === 'overview') {
+        const o = overviewResult()
+        o.exec_deny = { available: true, total: 42, disabled: 0, extra: 1, custom_replacement: false, deny_enabled: false }
+        return Promise.resolve(o)
+      }
+      return Promise.resolve({})
+    })
+    const w = await mountView()
+    expect(w.find('[data-test="layer-status-⑬"]').text()).toContain('已关闭')
+    expect(w.find('[data-test="layer-status-⑬"]').text()).not.toContain('42/42')
+    // 键缺席形态（旧后端快照）走旧行为
+    requestMock.mockImplementation((_m: string, cmd: string, _d: any) => {
+      if (cmd === 'overview') return Promise.resolve(overviewResult())
+      return Promise.resolve({})
+    })
+    const w2 = await mountView()
+    expect(w2.find('[data-test="layer-status-⑬"]').text()).toContain('42/42 条生效')
+    w.unmount()
+    w2.unmount()
   })
 
   it('行点击跳对应页（⑨ → /sandbox）', async () => {

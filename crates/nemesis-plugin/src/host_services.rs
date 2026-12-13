@@ -79,6 +79,60 @@ pub struct HostServices {
             out_height: *mut u32,
         ) -> i32,
     >,
+
+    // ---- LLM 完成（v3 尾插）----
+    /// 以 host 配置的杂务模型链完成一次 LLM 调用（v3 尾插；真实调用器经
+    /// [`set_llm_complete_invoker`] 装配期注入，未注入 = 诚实报 -4 未接线）。
+    ///
+    /// `request_json`：`{"lane":"judge|small","messages":[{"role":"user","content":"..."}],"max_tokens":N,"timeout_ms":N}`
+    /// （lane 缺省 = judge；messages 至少一条；max_tokens > 0；timeout_ms 0 = 宿主默认）。
+    /// `plugin_name`：记账主体——宿主把 usage 写现有账本（键 `plugin:<plugin_name>/llm`）。
+    /// `out_response_json`：成功时宿主填响应信封指针；
+    /// **调用失败（负返回值）且 error 细节可得时也填**——两种情况都归插件所有，
+    /// 必须经 host vtable `free_string` 释放（信封：
+    /// `{"content":"...","model":"...","usage":{"input_tokens":N,"output_tokens":N}}`
+    /// 或 `{"error":"..."}`）。
+    ///
+    /// 返回：0=成功；-1=参数无效；-2=响应编码失败；-4=宿主未接线；-5=急停冻结
+    /// （estop 闸经 [`set_llm_estop_gate`] 装配期注入）；-6=模型调用失败（error
+    /// 细节在 out_response_json）。
+    /// **同步阻塞调用**——插件侧不得在异步 executor 线程直呼（spawn_blocking 纪律）。
+    pub llm_complete: Option<
+        extern "C" fn(
+            request_json: *const c_char,
+            plugin_name: *const c_char,
+            out_response_json: *mut *mut c_char,
+        ) -> i32,
+    >,
+
+    // ---- 插件自有配置目录（v3 尾插）----
+    /// 获取 plugin 专属配置**子目录**（`workspace/config/plugins/<plugin_name>/`），
+    /// host 保证目录存在（自动创建）。v3 尾插——配置标准由 host 强制：
+    /// `plugin_name` 必须是纯名段（拒绝路径分隔符 / `..` / `.` / Windows
+    /// 保留名 / 空白，防插件可控输入越界写宿主文件系统）。
+    /// 返回写入字节数（不含 \0），负数为错误码（-1=参数无效，-2=名段非法，
+    /// -3=目录创建失败，-4=workspace 基准未就绪）。
+    pub get_plugin_owned_config_dir:
+        Option<extern "C" fn(plugin_name: *const c_char, buf: *mut c_char, buf_len: usize) -> i32>,
+
+    // ---- 凭据取回（v4 尾插）----
+    /// 从宿主凭据 vault 取回秘密原文（v4 尾插）。宿主把 vault 按
+    /// `plugin/<注册名>/` 命名空间强制——alias 必须带本插件前缀
+    /// （如 `plugin/plugin_gouchen/platform_token`），越界别名宿主侧诚实拒
+    /// （跨插件取凭据不给探测面）。
+    /// `plugin_name`：记账主体（名段消毒与 [`validate_plugin_dir_name`] 同源）。
+    /// out_value：成功时宿主填秘密字符串指针（调用方所有——经 `free_string`
+    /// 释放）；失败且细节可得时也填（`{"error":...}` 信封，同样归调用方）。
+    /// 返回：0=成功；-1=参数无效（空指针/名段非法/别名越界）；-3=别名不存在；
+    /// -4=vault 不可用（未接线/锁定/IO）。
+    /// **同步阻塞调用**——插件侧不得在异步 executor 线程直呼（spawn_blocking 纪律）。
+    pub secret_get: Option<
+        extern "C" fn(
+            plugin_name: *const c_char,
+            alias: *const c_char,
+            out_value: *mut *mut c_char,
+        ) -> i32,
+    >,
 }
 
 // ---------------------------------------------------------------------------
@@ -86,7 +140,20 @@ pub struct HostServices {
 // ---------------------------------------------------------------------------
 
 /// 当前 vtable 版本。每新增一批函数 +1。
-pub const HOST_SERVICES_VERSION: u32 = 2;
+///
+/// 版本史：
+/// - v1→v2：decode_png 图像解码槽（plugin-ui webview）；
+/// - v2→v3（2026-12-03，Native Plugin ABI 基建轮）：尾插 `llm_complete`
+///   （杂务模型链调用 + usage 记账，真实调用器经 [`set_llm_complete_invoker`]
+///   装配期注入——nemesis-plugin 不依赖 web 层）+ `get_plugin_owned_config_dir`
+///   （每插件配置子目录，host 强制名段消毒）。尾插纪律：旧插件副本读
+///   prefix 布局不受影响（`#[repr(C)]` 只追加），version 字段仅作功能
+///   支持度判断、无相等闸（三个相等闸全在各插件专属 vtable 的 abi_version）。
+/// - v3→v4（2026-12-06，勾陈得分物提交通道轮）：尾插 `secret_get`
+///   （凭据 vault 按插件命名空间取回，真实调用器经 [`set_secret_get_invoker`]
+///   装配期注入——nemesis-plugin 不依赖 vault 实现）。命名空间由 host
+///   单点强制：alias 必须带 `plugin/<plugin_name>/` 前缀，越界 = -1。
+pub const HOST_SERVICES_VERSION: u32 = 4;
 
 /// barrier 兜底返回码（-9）：回调体内部 panic。负数=错误，与各回调既有
 /// 错误码词汇（-1/-2/-3）不冲突。
@@ -130,8 +197,255 @@ pub fn build_host_services(workspace_dir: &Path) -> HostServices {
         file_size: Some(host_file_size),
         download_file: Some(host_download_file),
         free_string: Some(host_free_string),
-        decode_png: None, // caller must set if available
+        decode_png: None,                      // caller must set if available
+        llm_complete: Some(host_llm_complete), // 调用器未注入 = 调用时诚实报 -4
+        get_plugin_owned_config_dir: Some(host_get_plugin_owned_config_dir),
+        secret_get: Some(host_secret_get), // 调用器未注入 = 调用时诚实报 -4
     }
+}
+
+// ---------------------------------------------------------------------------
+// v3: LLM 完成调用器注入点（decode_png 同款「caller wires the real impl」）
+// ---------------------------------------------------------------------------
+
+/// LLM 完成调用器（gateway 装配期注入）。入参 `(request_json, plugin_name)`，
+/// 返回响应信封 JSON 或错误消息。nemesis-plugin 不依赖 web 层——
+/// judge 链解析、estop 闸、usage 记账全部住在注入侧（nemesisbot 装载器）。
+pub type LlmCompleteInvoker =
+    std::sync::Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+
+static LLM_COMPLETE_INVOKER: OnceLock<parking_lot::RwLock<Option<LlmCompleteInvoker>>> =
+    OnceLock::new();
+
+fn llm_invoker_slot() -> &'static parking_lot::RwLock<Option<LlmCompleteInvoker>> {
+    LLM_COMPLETE_INVOKER.get_or_init(|| parking_lot::RwLock::new(None))
+}
+
+/// 注入/更换 LLM 完成调用器（gateway 装配期调用；None = 摘除，之后
+/// `llm_complete` 调用诚实报 -4 未接线）。
+pub fn set_llm_complete_invoker(invoker: Option<LlmCompleteInvoker>) {
+    *llm_invoker_slot().write() = invoker;
+}
+
+/// estop 闸（gateway 装配期注入）：返回 true = 急停冻结中。与调用器分开
+/// 注入——闸是「花销闸」（急停不授 LLM 花销，冻结语义），调用器是「能力
+/// 面」；闸命中 = 机器可读 -5 码（插件据此区分「冻结勿重试」与「业务失败
+/// 可重试」，字符串匹配错误文案是脆弱契约，不给）。
+pub type LlmEstopGate = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+static LLM_ESTOP_GATE: OnceLock<parking_lot::RwLock<Option<LlmEstopGate>>> = OnceLock::new();
+
+fn llm_estop_gate_slot() -> &'static parking_lot::RwLock<Option<LlmEstopGate>> {
+    LLM_ESTOP_GATE.get_or_init(|| parking_lot::RwLock::new(None))
+}
+
+/// 注入/更换 estop 闸（gateway 装配期调用；None = 摘除，之后急停不再经
+/// vtable 拦截）。
+pub fn set_llm_estop_gate(gate: Option<LlmEstopGate>) {
+    *llm_estop_gate_slot().write() = gate;
+}
+
+extern "C" fn host_llm_complete(
+    request_json: *const c_char,
+    plugin_name: *const c_char,
+    out_response_json: *mut *mut c_char,
+) -> i32 {
+    barrier("host_llm_complete", || {
+        if request_json.is_null() || plugin_name.is_null() || out_response_json.is_null() {
+            return -1;
+        }
+        let invoker = llm_invoker_slot().read().clone();
+        let Some(invoker) = invoker else {
+            // 信封留空——未接线无细节可给。
+            return -4;
+        };
+        // estop 闸（接线面之后——未接线是能力缺席与急停无关，冻结的是已装配
+        // 能力）。
+        let gate = llm_estop_gate_slot().read().clone();
+        if let Some(g) = gate
+            && g()
+        {
+            if fill_error_envelope(
+                out_response_json,
+                "estop engaged（急停冻结中，LLM 花销不授）",
+            ) {
+                return -5;
+            }
+            return -2;
+        }
+        let req = unsafe { CStr::from_ptr(request_json) }
+            .to_string_lossy()
+            .into_owned();
+        let name = unsafe { CStr::from_ptr(plugin_name) }
+            .to_string_lossy()
+            .into_owned();
+        let payload = match invoker(&req, &name) {
+            Ok(resp) => resp,
+            Err(e) => {
+                // 失败信封（{"error":...}）也经宿主分配器，插件 free_string 归还。
+                if fill_error_envelope(out_response_json, &e) {
+                    return -6;
+                }
+                return -2;
+            }
+        };
+        match std::ffi::CString::new(payload) {
+            Ok(c) => {
+                unsafe { *out_response_json = c.into_raw() };
+                0
+            }
+            Err(_) => -2,
+        }
+    })
+    .unwrap_or(HOST_E_PANIC)
+}
+
+/// 失败信封填充（`{"error":...}` 经宿主分配器，插件 free_string 归还）。
+fn fill_error_envelope(out_response_json: *mut *mut c_char, msg: &str) -> bool {
+    let envelope = serde_json::json!({ "error": msg }).to_string();
+    match std::ffi::CString::new(envelope) {
+        Ok(c) => {
+            unsafe { *out_response_json = c.into_raw() };
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+// ---- v3: 插件自有配置子目录 ----
+
+/// 配置子目录名段校验（单一裁决：插件可控输入决定 host 路径，必须消毒）。
+/// 纪律与 image_gen_tool 路径消毒同族：名段字符白名单 + Windows 保留名清单。
+pub fn validate_plugin_dir_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false;
+    }
+    if name == "." || name == ".." {
+        return false;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        return false;
+    }
+    const WINDOWS_RESERVED: [&str; 22] = [
+        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    !WINDOWS_RESERVED.contains(&name)
+}
+
+extern "C" fn host_get_plugin_owned_config_dir(
+    plugin_name: *const c_char,
+    buf: *mut c_char,
+    buf_len: usize,
+) -> i32 {
+    barrier("host_get_plugin_owned_config_dir", || {
+        if plugin_name.is_null() || buf.is_null() {
+            return -1;
+        }
+        let name = unsafe { CStr::from_ptr(plugin_name) }.to_string_lossy();
+        if !validate_plugin_dir_name(&name) {
+            return -2;
+        }
+        let cfg_ptr = CONFIG_DIR_PTR
+            .get()
+            .map(|s| s.0)
+            .unwrap_or(std::ptr::null_mut());
+        if cfg_ptr.is_null() {
+            return -4;
+        }
+        let cfg_root = unsafe { CStr::from_ptr(cfg_ptr) }.to_string_lossy();
+        let dir = Path::new(&*cfg_root).join(&*name);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return -3;
+        }
+        let cstr = match std::ffi::CString::new(dir.to_str().unwrap_or("")) {
+            Ok(c) => c,
+            Err(_) => return -3,
+        };
+        write_cstr_to_buf(cstr.as_ptr(), buf, buf_len)
+    })
+    .unwrap_or(HOST_E_PANIC)
+}
+
+// ---------------------------------------------------------------------------
+// v4: 凭据取回调用器注入点（llm_complete 同款「caller wires the real impl」）
+// ---------------------------------------------------------------------------
+
+/// vault 查找失败语义（机器可读码跨插件边界稳定锚定：AliasMissing→-3 /
+/// Unavailable→-4——错误文案字符串是脆弱契约，不给；细节走 `{"error":...}`
+/// 信封与宿主日志）。
+pub enum SecretLookupFail {
+    /// 别名在 vault 无存储条目。
+    AliasMissing,
+    /// vault 不可用（后端未开/锁定/解密失败/IO 失败）。
+    Unavailable(String),
+}
+
+/// 秘密取回调用器（gateway 装配期注入）。入参 `(plugin_name, alias)`，
+/// 返回秘密原文或查找失败语义。命名空间强制、vault 读取、审计记账全部
+/// 住在注入侧（nemesisbot 装载器）——nemesis-plugin 不依赖 vault 实现。
+pub type SecretGetInvoker =
+    std::sync::Arc<dyn Fn(&str, &str) -> Result<String, SecretLookupFail> + Send + Sync>;
+
+static SECRET_GET_INVOKER: OnceLock<parking_lot::RwLock<Option<SecretGetInvoker>>> =
+    OnceLock::new();
+
+fn secret_invoker_slot() -> &'static parking_lot::RwLock<Option<SecretGetInvoker>> {
+    SECRET_GET_INVOKER.get_or_init(|| parking_lot::RwLock::new(None))
+}
+
+/// 注入/更换秘密取回调用器（gateway 装配期调用；None = 摘除，之后
+/// `secret_get` 调用诚实报 -4 未接线）。
+pub fn set_secret_get_invoker(invoker: Option<SecretGetInvoker>) {
+    *secret_invoker_slot().write() = invoker;
+}
+
+extern "C" fn host_secret_get(
+    plugin_name: *const c_char,
+    alias: *const c_char,
+    out_value: *mut *mut c_char,
+) -> i32 {
+    barrier("host_secret_get", || {
+        if plugin_name.is_null() || alias.is_null() || out_value.is_null() {
+            return -1;
+        }
+        let name = unsafe { CStr::from_ptr(plugin_name) }.to_string_lossy();
+        // 命名空间单点强制（宿主权威）：名段消毒与 get_plugin_owned_config_dir
+        // 同源；alias 必须带本插件自己的 `plugin/<名>/` 前缀且前缀后非空——
+        // 跨插件/越界别名一律 -1，不给跨插件取凭据的探测面。
+        if !validate_plugin_dir_name(&name) {
+            return -1;
+        }
+        let alias_s = unsafe { CStr::from_ptr(alias) }.to_string_lossy();
+        let ns = format!("plugin/{name}/");
+        if !alias_s.starts_with(&ns) || alias_s.len() <= ns.len() {
+            return -1;
+        }
+        let invoker = secret_invoker_slot().read().clone();
+        let Some(invoker) = invoker else {
+            // 信封留空——未接线无细节可给。
+            return -4;
+        };
+        let code_and_detail = match invoker(&name, &alias_s) {
+            Ok(v) => match std::ffi::CString::new(v) {
+                Ok(c) => {
+                    unsafe { *out_value = c.into_raw() };
+                    return 0;
+                }
+                Err(_) => (-4, "秘密原文含 NUL 字节，无法经 C ABI 传递".to_string()),
+            },
+            Err(SecretLookupFail::AliasMissing) => (-3, format!("别名不存在: {alias_s}")),
+            Err(SecretLookupFail::Unavailable(d)) => (-4, d),
+        };
+        // 失败信封（{"error":...}）也经宿主分配器，插件 free_string 归还；填充
+        // 失败不改变失败码（信封是细节增益不是语义面）。
+        let _ = fill_error_envelope(out_value, &code_and_detail.1);
+        code_and_detail.0
+    })
+    .unwrap_or(HOST_E_PANIC)
 }
 
 // ---- Log implementation ----
@@ -244,6 +558,10 @@ extern "C" fn host_file_size(path: *const c_char) -> i64 {
 /// `MAX_MODEL_DOWNLOAD_BYTES`——同 workload 同类路径，家族口径一致）。
 const PLUGIN_DOWNLOAD_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// 并行分片段大小（8MiB——71MB 级档案拆 ~9 段帽 8 路并发；节流路径上
+/// 每路独立拿吞吐，长连接失速脆弱性按分片粒度消解）。
+const PLUGIN_DOWNLOAD_SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
+
 extern "C" fn host_download_file(url: *const c_char, dest_path: *const c_char) -> i32 {
     if url.is_null() || dest_path.is_null() {
         return -1;
@@ -257,8 +575,11 @@ extern "C" fn host_download_file(url: *const c_char, dest_path: *const c_char) -
 }
 
 /// 实现体（测试缝：max_bytes 显式传入，测试用小帽实跑帽闸）。
-/// 走 [`nemesis_http_pool::pool::ConnectionPool::download_file_capped`]：
-/// Content-Length 预检 + 分块累积硬上限双闸。
+/// 走 [`nemesis_http_pool::pool::ConnectionPool::download_file_capped_parallel`]：
+/// 并行分片 + 长预算 client（默认 1h 封顶）+ Content-Range 总长预检 +
+/// 段帽双闸。服务器不支持 Range 时方法内部回落单连接 lenient（语义零
+/// 损失）。分片对策背景：单连接拉 71MB 级档案在本网络反复失速（30s/
+/// 600s/693s 三次三形态），多路并发各自拿满每路吞吐。
 fn host_download_file_impl(url: &str, dest_path: &str, max_bytes: u64) -> i32 {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -269,7 +590,12 @@ fn host_download_file_impl(url: &str, dest_path: &str, max_bytes: u64) -> i32 {
     };
 
     let pool = nemesis_http_pool::pool::shared_pool();
-    match rt.block_on(pool.download_file_capped(url, dest_path, max_bytes)) {
+    match rt.block_on(pool.download_file_capped_parallel(
+        url,
+        dest_path,
+        max_bytes,
+        PLUGIN_DOWNLOAD_SEGMENT_BYTES,
+    )) {
         Ok(()) => 0,
         Err(_) => -3,
     }

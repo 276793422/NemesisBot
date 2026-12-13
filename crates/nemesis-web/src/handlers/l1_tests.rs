@@ -159,6 +159,10 @@ const UNCONDITIONAL_MODULES: &[&str] = &[
     "charter",
     // 知识库重定向（天工系统 v1）：knowledge.get/set（2026-11-26）。
     "knowledge",
+    // 插件 UI 通用服务面（P0.6 漏列，随本清单补齐）。
+    "plugins.ui",
+    // 原生插件 UI 直调数据面（P0.7）：plugins.native.call/status/trust。
+    "plugins.native",
 ];
 
 // 结构不变量
@@ -356,6 +360,15 @@ fn registry_anchor_commands_present() {
             );
         }
     }
+    // 原生插件 UI 直调数据面（P0.7）：call/status/trust 三命令锚点。
+    for anchor in ["call", "status", "trust"] {
+        assert!(
+            cmds_of(&reg, "plugins.native").contains(&anchor),
+            "plugins.native module missing anchor command {anchor}"
+        );
+    }
+    // 插件 UI 通用服务面（P0.6）：whoami 锚点（漏列补齐后的在位证据）。
+    assert!(cmds_of(&reg, "plugins.ui").contains(&"whoami"));
 }
 
 // system.commands dispatch 链路

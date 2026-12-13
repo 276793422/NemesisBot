@@ -25,6 +25,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
+// 消费方对称门控（裁剪验证补）：消费点全在 cluster 门内（漫游终态令牌
+// 注入 / 各装配停机等待循环）——cluster-off 裁剪态此导入失活告警。
+#[cfg(feature = "cluster")]
 use super::shutdown::{terminal_cancel_token, terminal_loop_tick};
 #[cfg(feature = "cluster")]
 use tracing::{error, info, warn};

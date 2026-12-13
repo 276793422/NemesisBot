@@ -4,7 +4,8 @@
 //! 休眠）。
 
 use crate::plugins::native_plugins::{
-    GateOutcome, gate_load, gate_load_path, resolve_load_path, scan_unrecognized, status_list,
+    GateOutcome, GateSignature, gate_load, gate_load_path, resolve_load_path,
+    scan_pure_candidates_in, scan_unrecognized, scan_unrecognized_in, status_list,
 };
 use nemesis_config::plugins_native::{NativePluginId, set_enabled};
 use std::path::PathBuf;
@@ -59,7 +60,11 @@ fn gate_allows_when_library_absent() {
     let config = temp_dir("absent");
     assert_eq!(
         gate_load(&config, NativePluginId::PluginUi),
-        GateOutcome::Allow { path: None }
+        // path=None（缺席）在一切形态下 signature=Dormant（无文件可验）。
+        GateOutcome::Allow {
+            path: None,
+            signature: GateSignature::Dormant
+        }
     );
     let _ = std::fs::remove_dir_all(&config);
 }
@@ -108,11 +113,17 @@ fn enforce_blocks_unsigned_env_override_host() {
             }
         } else {
             match gate_load(&config, NativePluginId::PluginWasm) {
-                GateOutcome::Allow { path } => {
+                GateOutcome::Allow { path, signature } => {
                     assert_eq!(
                         path.as_deref(),
                         Some(junk.as_path()),
                         "Allow 必须携带 env 文件"
+                    );
+                    // P0.7：warn 态也验签，裁定进快照——未签名文件必须记
+                    // Abnormal（UI 直调信任阶梯按它拒绝静默信自声明）。
+                    assert!(
+                        matches!(signature, GateSignature::Abnormal(_)),
+                        "warn 态验签异常必须记 Abnormal，实得：{signature:?}"
                     );
                 }
                 other => panic!("warn 态必须放行，实得：{other:?}"),
@@ -158,10 +169,13 @@ fn gate_load_path_verifies_explicit_file() {
                 GateOutcome::BlockedBySignature(_) => {}
                 other => panic!("enforce 态显式未签名文件必须拒载，实得：{other:?}"),
             }
-            // 路径缺席（None）= 闸不管（缺席归装载点）。
+            // 路径缺席（None）= 闸不管（缺席归装载点）；signature 恒 Dormant。
             assert_eq!(
                 gate_load_path(&config, NativePluginId::EvalMonitor, None),
-                GateOutcome::Allow { path: None }
+                GateOutcome::Allow {
+                    path: None,
+                    signature: GateSignature::Dormant
+                }
             );
             let _ = std::fs::remove_dir_all(&config);
             let _ = std::fs::remove_dir_all(junk.parent().unwrap());
@@ -188,8 +202,8 @@ fn resolve_load_path_matches_gate_allow_path() {
     let config = temp_dir("resolve_sync");
     let id = NativePluginId::PluginOnnx;
     match (resolve_load_path(id), gate_load(&config, id)) {
-        (None, GateOutcome::Allow { path: None }) => {}
-        (Some(p), GateOutcome::Allow { path: Some(q) }) => assert_eq!(p, q),
+        (None, GateOutcome::Allow { path: None, .. }) => {}
+        (Some(p), GateOutcome::Allow { path: Some(q), .. }) => assert_eq!(p, q),
         (r, g) => panic!("解析与闸裁决不同源：resolve={r:?} gate={g:?}"),
     }
     let _ = std::fs::remove_dir_all(&config);
@@ -230,6 +244,80 @@ fn scan_unrecognized_filters_and_sorts() {
 fn scan_unrecognized_tolerates_missing_dir() {
     let exe_dir = temp_dir("no_plugins_dir");
     assert!(scan_unrecognized(&exe_dir).is_empty());
+    let _ = std::fs::remove_dir_all(&exe_dir);
+}
+
+/// 平台命名归一（回归锁）：Unix 产物带 `lib` 前缀（cdylib 默认命名，
+/// `libplugin_onnx.so`），名册已知名比对按归一词干走——按原始词干比对
+/// 则 Unix 上整个混合名册被列为「未知库」（已注册身份 = 已知，清单页
+/// 误导）。Windows 约定（无 `lib` 前缀，`plugin_library_filename` 对称）
+/// 下同一批文件名按原始词干全部未知。名册成员从 `ALL` 派生（增删名册
+/// 不需要改本测试）。
+#[test]
+fn scan_unrecognized_recognizes_roster_under_unix_lib_naming() {
+    let exe_dir = temp_dir("scan_unix");
+    let plugins = exe_dir.join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    let mut expected_windows_naming: Vec<String> = Vec::new();
+    for id in NativePluginId::ALL {
+        for stem in [id.id().to_string(), id.id().replace('_', "-")] {
+            let name = format!("lib{stem}.so");
+            std::fs::write(plugins.join(&name), b"x").unwrap();
+            expected_windows_naming.push(name);
+        }
+    }
+    std::fs::write(plugins.join("librogue_tool.so"), b"x").unwrap();
+
+    let unix: Vec<String> = scan_unrecognized_in(&exe_dir, true)
+        .into_iter()
+        .map(|u| u.name)
+        .collect();
+    assert_eq!(
+        unix,
+        vec!["librogue_tool.so"],
+        "Unix 约定：名册库不是未知库"
+    );
+
+    expected_windows_naming.push("librogue_tool.so".to_string());
+    expected_windows_naming.sort();
+    let windows: Vec<String> = scan_unrecognized_in(&exe_dir, false)
+        .into_iter()
+        .map(|u| u.name)
+        .collect();
+    assert_eq!(
+        windows, expected_windows_naming,
+        "Windows 约定：lib 前缀不归一"
+    );
+    let _ = std::fs::remove_dir_all(&exe_dir);
+}
+
+/// 纯轨候选的平台命名归一（回归锁）：Unix 产物 `libplugin_<name>.so` /
+/// `.dylib` 的候选身份是 `<name>`——原始词干 `libplugin_<name>` 剥不出
+/// `plugin_` 前缀，不归一则 Unix 上自家产物零候选 = 纯轨整轨不装载。
+/// Windows 约定下同一文件不认（身份就是 `libplugin_<name>`，不跨约定
+/// 漂移）；无前缀形态两个约定都认。返回序 = 「未识别」清单的文件名序。
+#[test]
+fn scan_pure_candidates_follow_platform_lib_naming() {
+    let exe_dir = temp_dir("scan_pure_naming");
+    let plugins = exe_dir.join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    for name in [
+        "libplugin_unixname.so", // Unix cdylib 产物形态
+        "libplugin_cap.dylib",   // macOS 产物形态
+        "plugin_both.dll",       // 无前缀形态：两个约定下词干相同
+        "libplugin_Bad.so",      // 裸名大写 = 非法 → 不进候选（归一不改大小写）
+        "librogue.so",           // 无 plugin_ 前缀：两个约定下都只列不装
+    ] {
+        std::fs::write(plugins.join(name), b"").unwrap();
+    }
+    let bares = |unix: bool| -> Vec<String> {
+        scan_pure_candidates_in(&exe_dir, unix)
+            .into_iter()
+            .map(|(_, b)| b)
+            .collect()
+    };
+    assert_eq!(bares(true), vec!["cap", "unixname", "both"], "Unix 约定");
+    assert_eq!(bares(false), vec!["both"], "Windows 约定");
     let _ = std::fs::remove_dir_all(&exe_dir);
 }
 

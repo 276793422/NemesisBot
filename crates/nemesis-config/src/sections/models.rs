@@ -313,8 +313,15 @@ impl_redacted_debug!(PerplexityConfig {
     secret { api_key }
 });
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecConfig {
+    /// 危险闸总开关（2026-12-09 用户拍板）：false = 整表关闭（内置 42 条
+    /// 与 custom 替换表一律不参与生效表），供无人值守作战等场景撤掉
+    /// 词表闸；`deny_extra` **不受此开关管辖**——用户显式追加的条目仍然
+    /// 生效（关闭总闸 ≠ 作废用户意志）。缺省 true = 既有行为字节不变
+    /// （2026-11-20「不设整表总开关」裁决被本键取代）。
+    #[serde(default = "default_true")]
+    pub deny_enabled: bool,
     #[serde(default)]
     pub enable_deny_patterns: bool,
     #[serde(default)]
@@ -351,6 +358,25 @@ pub struct ExecConfig {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub extra: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// 手写 Default（不用 derive）：`deny_enabled` 的程序化默认必须与 serde
+/// 缺席键默认一致（**true**）——derive bool 会落 false，任何
+/// `ExecConfig::default()` 形态（测试 helper、ToolsConfig 默认装配）都会
+/// 静默变成「闸关着」，与反序列化语义分裂（plugin_bootstrap
+/// self_bootstrap 同类陷阱）。
+impl Default for ExecConfig {
+    fn default() -> Self {
+        Self {
+            deny_enabled: true,
+            enable_deny_patterns: false,
+            custom_deny_patterns: Vec::new(),
+            deny_disabled: Vec::new(),
+            deny_extra: Vec::new(),
+            max_timeout_secs: 0,
+            extra: std::collections::BTreeMap::new(),
+        }
+    }
 }
 
 impl ExecConfig {

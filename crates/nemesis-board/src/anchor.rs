@@ -544,10 +544,18 @@ const EXEC_ANCHOR_BLOCKED_TOKENS: &[&str] = &[
 
 /// exec: 锚点命令分词：按空白与 shell 结构符切开、去引号、小写化——token
 /// 级精确匹配黑名单（子串不误伤：`npm`/`del.js`/`format.js` 均放行）。
+/// `$`/引号同为切分界（BUG-20261213-007）：Linux 侧执行走 `sh -c`，
+/// `rm$IFS-rf`/`r""m` 经展开/拼接还原成 `rm -rf`，而切分前是单个不命中
+/// 黑名单的 token——切分后危险裸词暴露给黑名单；合法 grep 正则锚
+/// （`grep foo$`）与带引号参数（`grep "a b"`）切分后不产生黑名单命中。
 fn exec_command_tokens(command: &str) -> Vec<String> {
     command
         .split(|c: char| {
-            c.is_whitespace() || matches!(c, '|' | ';' | '&' | '(' | ')' | '<' | '>' | '`')
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '|' | ';' | '&' | '(' | ')' | '<' | '>' | '`' | '$' | '"' | '\''
+                )
         })
         .map(|t| {
             t.trim_matches(|c| c == '"' || c == '\'')
@@ -565,6 +573,20 @@ fn exec_command_tokens(command: &str) -> Vec<String> {
 /// 外联/删除/任意代码全部失效），而锚点命令不经安全 8 层，此闸是唯一
 /// 形态防线。
 pub fn validate_exec_anchor_command(command: &str) -> Result<(), String> {
+    blocked_token_reason(command)?;
+    // 拼接还原臂（BUG-20261213-007）：`$`/引号**删除**后的形态再过一遍闸
+    // ——`r$m`（未设变量展开为空）/`r"m"`（引号剥离）在 sh 里拼成裸词
+    // `rm`，切分臂只见 `r`/`m` 碎片看不见；删除臂对拼接还原形态兜底。
+    // 合法命令删 `$`/引号后不产生黑名单词（`grep "foo bar"`→`grep foo bar`）。
+    let stripped: String = command
+        .chars()
+        .filter(|c| !matches!(c, '$' | '"' | '\''))
+        .collect();
+    blocked_token_reason(&stripped)
+}
+
+/// 单形态黑名单校验（切分 + 路径臂），命中返回 Err 拒绝消息。
+fn blocked_token_reason(command: &str) -> Result<(), String> {
     for tok in exec_command_tokens(command) {
         if tok.contains('=') {
             continue; // 环境变量赋值（`FOO=bar cmd`）

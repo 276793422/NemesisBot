@@ -313,6 +313,58 @@ fn write_alias_at_creates_missing_dir() {
     });
 }
 
+/// 原生插件 `secret_get` 宿主面（HostServices v4）：install 注入 → 经真实
+/// 宿主 vtable 打穿到 vault。四臂：成功原文 / 别名不存在 -3 / 命名空间
+/// 越界 -1（闸在调用器之前，不到达 vault）/ 摘除后 -4 未接线。
+/// 额外持 LLM_SLOT_TEST_LOCK：secret 槽与 llm 槽同为 gateway 装期全局槽
+/// （agent_build 的装配驱动测试会重装）。
+#[test]
+fn native_plugin_secret_get_roundtrip_through_host_vtable() {
+    use std::ffi::CString;
+    use std::os::raw::c_char;
+    let _root = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _g = GLOBAL_LOCK.lock();
+    let _llm = crate::native_llm_bridge::LLM_SLOT_TEST_LOCK.lock();
+    let tmp = tempfile::tempdir().unwrap();
+    seed_vault(tmp.path(), "plugin/fixture/token", "plug-secret-value");
+    install_native_plugin_secret_get(tmp.path());
+
+    let hs = nemesis_plugin::build_host_services(&tmp.path().join("ws"));
+    let f = hs.secret_get.expect("v4 secret_get 槽必须恒填");
+    let free = hs.free_string.unwrap();
+    let name = CString::new("fixture").unwrap();
+    let mut out: *mut c_char = std::ptr::null_mut();
+
+    // 成功臂：0 + 原文（现开现查到真实 vault 文件）。
+    let alias = CString::new("plugin/fixture/token").unwrap();
+    assert_eq!(f(name.as_ptr(), alias.as_ptr(), &mut out), 0);
+    let got = unsafe { std::ffi::CStr::from_ptr(out) }
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(got, "plug-secret-value");
+    free(out);
+    out = std::ptr::null_mut();
+
+    // -3 臂：别名不存在 + 信封。
+    let missing = CString::new("plugin/fixture/nope").unwrap();
+    assert_eq!(f(name.as_ptr(), missing.as_ptr(), &mut out), -3);
+    assert!(!out.is_null(), "-3 信封必须可得");
+    free(out);
+    out = std::ptr::null_mut();
+
+    // -1 臂：跨插件别名——闸在调用器之前。
+    let cross = CString::new("plugin/other/token").unwrap();
+    assert_eq!(f(name.as_ptr(), cross.as_ptr(), &mut out), -1);
+    assert!(out.is_null(), "拒绝路径不写 out");
+
+    // -4 臂：摘除后未接线。
+    nemesis_plugin::set_secret_get_invoker(None);
+    assert_eq!(f(name.as_ptr(), alias.as_ptr(), &mut out), -4);
+    assert!(out.is_null());
+}
+
 // ===========================================================================
 // RMW 串行锁（BUG-20261209-022）——write_alias_at 必须共用
 // nemesis_security::vault::VAULT_IO_LOCK 单一真相源

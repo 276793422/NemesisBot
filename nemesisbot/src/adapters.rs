@@ -350,11 +350,12 @@ impl AgentLoopServiceAdapter {
         self.state.lock().unwrap().agent_loop.clone()
     }
 
-    /// （WASM 插件框架）：当前 loop 持有器句柄（与 AppState 共享同一 Arc，
-    /// start/stop 每次刷新）。热装 hook 捕获它而非裸 Weak——agent 重启后
-    /// 仍解析到最新 loop；None = 停机窗口（重启路径 register_plugin_tools
-    /// 会从注册表重新拉起，热装事件此时丢弃是诚实降级）。
-    #[cfg(feature = "plugins-wasm")]
+    /// 当前 loop 持有器句柄（与 AppState 共享同一 Arc，start/stop 每次
+    /// 刷新）。两个消费面：① WASM 插件热装 hook——捕获它而非裸 Weak，
+    /// agent 重启后仍解析到最新 loop；None = 停机窗口（重启路径
+    /// register_plugin_tools 会从注册表重新拉起，热装事件此时丢弃是
+    /// 诚实降级）；② 原生插件 UI 直调 dispatcher 注入（P0.7 基建通用化，
+    /// 恒装配——与 feature 无关）。字段与方法均无 feature 闸。
     pub fn loop_ref_handle(
         &self,
     ) -> Arc<parking_lot::RwLock<Option<Arc<nemesis_agent::r#loop::AgentLoop>>>> {

@@ -334,6 +334,9 @@ async fn run_eval(
                 "eval_monitor_dll 未通过签名策略（{d}）：enforce 态（锁定版/显式配置）只装载自方根签名库"
             )
         }
+        // 纯轨缺省态——混合轨闸结构性不产出（只有 gate_load_pure 产
+        // DefaultOff）；穷尽性守卫臂。
+        crate::plugins::native_plugins::GateOutcome::DefaultOff => {}
     }
     // 开关开但库缺席：富报错（部署/开发双形态文案）。
     let monitor_dll = match monitor_resolved {

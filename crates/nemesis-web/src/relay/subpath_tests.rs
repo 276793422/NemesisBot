@@ -451,3 +451,111 @@ async fn shell_with_own_base_not_normalized() {
         "自带 base 的壳引用不做归一改写: {body}"
     );
 }
+
+// 插件 UI 资源文档跳过 base 注入（相对引用按文档目录解析）
+
+use crate::relay::subpath::plugin_ui_document_path;
+
+/// 单元：路由形态判定正反例。
+#[test]
+fn plugin_ui_path_detection_forms() {
+    assert!(
+        plugin_ui_document_path("/plugins/plugin_gouchen/ui/index.html"),
+        "资源路由命中"
+    );
+    assert!(plugin_ui_document_path("/plugins/x/ui/"));
+    assert!(
+        !plugin_ui_document_path("/plugins-ui/plugin_gouchen"),
+        "dashboard 插件页（单段首）不是资源路由"
+    );
+    assert!(
+        !plugin_ui_document_path("/plugins/gouchen/manifest"),
+        "第三段非 ui 不命中"
+    );
+    assert!(!plugin_ui_document_path("/plugins/ui"), "段数不足不命中");
+    assert!(!plugin_ui_document_path("/"));
+    assert!(!plugin_ui_document_path("/api/plugins/x/ui/exchange"));
+}
+
+/// 插件 UI 页测试用内层路由（返回带 <head> 的 HTML；独立组装外壳 +
+/// 内层路由验证外壳语义本身——插件 UI provider 是进程级全局，测试不碰
+/// 它，避免与 plugins_ui_tests 的全局状态互相踩）。
+fn plugin_ui_shell() -> BridgeSubpathService {
+    let inner = axum::Router::new().route(
+        "/plugins/{plugin}/ui/{*path}",
+        axum::routing::get(|| async {
+            axum::response::Html(
+                "<html><head><title>gc</title></head><body>\
+                 <link rel=\"stylesheet\" href=\"framework.css\">\
+                 <script src=\"framework.js\"></script></body></html>",
+            )
+        }),
+    );
+    BridgeSubpathService::new(Some("node-a".to_string()), inner)
+}
+
+async fn send_through_shell(shell: BridgeSubpathService, uri: &str) -> (StatusCode, String) {
+    let req = Request::builder()
+        .uri(uri)
+        .body(Body::empty())
+        .expect("request");
+    let res = tower::ServiceExt::oneshot(shell, req)
+        .await
+        .expect("service");
+    let status = res.status();
+    let body = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    (status, String::from_utf8_lossy(&body).to_string())
+}
+
+/// 直连：插件 UI 文档不注入 base——相对引用 `framework.css` 按文档目录
+/// 解析到 `/plugins/{p}/ui/framework.css`（注入会把它们拽到站点根 404，
+/// 页面 CSS/JS 全灭——实机首载抓到的回归）。
+#[tokio::test]
+async fn plugin_ui_html_direct_skips_base_injection() {
+    let (status, body) =
+        send_through_shell(plugin_ui_shell(), "/plugins/plugin_gouchen/ui/index.html").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !body.contains("<base"),
+        "插件 UI 文档不得注入 base，实际: {body}"
+    );
+    assert!(
+        body.contains("href=\"framework.css\""),
+        "相对引用原样保留: {body}"
+    );
+}
+
+/// 桥形态同样不注入：document URL 是 `/d/<node>/plugins/{p}/ui/...`，
+/// 无 base 时相对引用按文档目录解析自动带上桥前缀（注入 `/d/<node>/`
+/// 反而落到 `/d/<node>/framework.css` 断链）。
+#[tokio::test]
+async fn plugin_ui_html_self_prefix_skips_base_injection() {
+    let (status, body) = send_through_shell(
+        plugin_ui_shell(),
+        "/d/node-a/plugins/plugin_gouchen/ui/index.html",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !body.contains("<base"),
+        "桥形态插件 UI 文档同样不得注入 base，实际: {body}"
+    );
+}
+
+/// 阳性对照：同外壳下非插件路由的 HTML 照常注入（跳过面不外溢）。
+#[tokio::test]
+async fn non_plugin_html_still_injected_by_shell() {
+    let inner = axum::Router::new().route(
+        "/",
+        axum::routing::get(|| async { axum::response::Html("<html><head></head></html>") }),
+    );
+    let shell = BridgeSubpathService::new(Some("node-a".to_string()), inner);
+    let (status, body) = send_through_shell(shell, "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains(r#"<base href="/">"#),
+        "非插件路由 HTML 照常注入根 base，实际: {body}"
+    );
+}

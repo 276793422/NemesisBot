@@ -153,6 +153,7 @@ fn test_pool_config_default_all_fields() {
     assert_eq!(config.max_idle_connections_per_host, 10);
     assert_eq!(config.connect_timeout, Duration::from_secs(10));
     assert_eq!(config.request_timeout, Duration::from_secs(30));
+    assert_eq!(config.segment_stall_timeout, Duration::from_secs(60));
     assert_eq!(config.idle_timeout, Duration::from_secs(90));
     assert_eq!(config.max_retries, 3);
     assert_eq!(config.retry_delay, Duration::from_millis(500));
@@ -165,6 +166,8 @@ fn test_pool_config_custom_all_fields() {
         max_idle_connections_per_host: 20,
         connect_timeout: Duration::from_secs(5),
         request_timeout: Duration::from_secs(60),
+        download_timeout: Duration::from_secs(1200),
+        segment_stall_timeout: Duration::from_secs(30),
         idle_timeout: Duration::from_secs(120),
         max_retries: 5,
         retry_delay: Duration::from_millis(1000),
@@ -173,6 +176,7 @@ fn test_pool_config_custom_all_fields() {
     assert_eq!(config.max_idle_connections_per_host, 20);
     assert_eq!(config.connect_timeout, Duration::from_secs(5));
     assert_eq!(config.request_timeout, Duration::from_secs(60));
+    assert_eq!(config.segment_stall_timeout, Duration::from_secs(30));
     assert_eq!(config.idle_timeout, Duration::from_secs(120));
     assert_eq!(config.max_retries, 5);
     assert_eq!(config.retry_delay, Duration::from_millis(1000));
@@ -2783,4 +2787,418 @@ async fn test_build_failure_keeps_plain_download_semantics() {
         !err.contains("no-redirect client unavailable"),
         "普通下载面不得被 strict fail-closed 误伤：{err}"
     );
+}
+
+// ================================================================
+// 大文件下载面（lenient client——download_timeout 独立预算）
+// ================================================================
+
+#[tokio::test]
+async fn test_download_file_capped_lenient_success() {
+    let content = b"lenient download payload".to_vec();
+    let (base_url, _handle) = start_http_server(200, content.clone()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("lenient.bin");
+    let file_path_str = file_path.to_str().unwrap().to_string();
+
+    let pool = ConnectionPool::with_defaults();
+    let result = pool
+        .download_file_capped_lenient(&format!("{}/file.bin", base_url), &file_path_str, 1024)
+        .await;
+    assert!(result.is_ok());
+    assert_eq!(std::fs::read(&file_path).unwrap(), content);
+}
+
+#[tokio::test]
+async fn test_download_file_capped_lenient_cap_enforced() {
+    let content = b"x".repeat(4096);
+    let (base_url, _handle) = start_http_server(200, content).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("capped.bin");
+    let file_path_str = file_path.to_str().unwrap().to_string();
+
+    let pool = ConnectionPool::with_defaults();
+    let err = pool
+        .download_file_capped_lenient(&format!("{}/file.bin", base_url), &file_path_str, 1024)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("too large") || err.contains("cap"),
+        "长预算面同享硬上限双闸: {err}"
+    );
+}
+
+#[test]
+fn pool_config_download_timeout_default_is_lenient() {
+    let cfg = PoolConfig::default();
+    assert_eq!(
+        cfg.download_timeout,
+        Duration::from_secs(3600),
+        "下载面默认预算 1h 封顶（30s 交互预算对 71MB 级档案必掐断；600s 档在慢窗口仍不足——2026-12-11 实录）"
+    );
+    assert_eq!(
+        cfg.request_timeout,
+        Duration::from_secs(30),
+        "交互面预算不变"
+    );
+}
+
+// ================================================================
+// 并行分片下载面（download_file_capped_parallel）
+// ================================================================
+
+/// Range 感知的一次性 HTTP 服务器（206 + Content-Range——分片路径专用，
+/// 通用 start_http_server 的 handler 元组带不了自定义响应头）。
+async fn start_range_server(body: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = std::sync::Arc::new(body);
+    let handle = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let body = std::sync::Arc::clone(&body);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let range = req
+                    .lines()
+                    .find(|l| l.to_lowercase().starts_with("range:"))
+                    .and_then(|l| l.split(':').nth(1))
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                // 形态 bytes=a-b 或 bytes=a-（尾开）。
+                let spec = range.strip_prefix("bytes=").unwrap_or("");
+                let (code, payload, content_range) = if let Some((a, b)) = spec.split_once('-') {
+                    if body.is_empty() {
+                        (416u16, Vec::new(), "bytes */0".to_string())
+                    } else {
+                        let start: u64 = a.trim().parse().unwrap_or(0);
+                        let end = if b.trim().is_empty() {
+                            body.len() as u64 - 1
+                        } else {
+                            b.trim()
+                                .parse::<u64>()
+                                .unwrap_or(0)
+                                .min(body.len() as u64 - 1)
+                        };
+                        (
+                            206u16,
+                            body[start as usize..=(end as usize)].to_vec(),
+                            format!("bytes {start}-{end}/{}", body.len()),
+                        )
+                    }
+                } else {
+                    (200u16, (*body).clone(), String::new())
+                };
+                let head = match code {
+                    206 => format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: {}\r\nConnection: close\r\n\r\n",
+                        payload.len(),
+                        content_range
+                    ),
+                    416 => format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nContent-Range: {}\r\nConnection: close\r\n\r\n",
+                        content_range
+                    ),
+                    _ => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    ),
+                };
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&payload).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), handle)
+}
+
+#[tokio::test]
+async fn test_download_file_capped_parallel_segments_integrity() {
+    // 20KB 载荷 × 8KB 分片 = 3 段并发——拼回后逐字节一致。
+    let body: Vec<u8> = (0..20 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let (base_url, _handle) = start_range_server(body.clone()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("segments.bin");
+    let dest_str = dest.to_str().unwrap().to_string();
+
+    let pool = ConnectionPool::with_defaults();
+    pool.download_file_capped_parallel(
+        &format!("{}/file.bin", base_url),
+        &dest_str,
+        1 << 20,
+        8 * 1024,
+    )
+    .await
+    .expect("分片下载成功");
+    assert_eq!(std::fs::read(&dest).unwrap(), body, "分片拼回逐字节一致");
+}
+
+#[tokio::test]
+async fn test_download_file_capped_parallel_falls_back_without_range() {
+    // 通用 200 服务器（无 Range 语义）→ 探测 200 → 回落单连接 lenient。
+    let content = b"no-range-here".to_vec();
+    let (base_url, _handle) = start_http_server(200, content.clone()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("fallback.bin");
+    let dest_str = dest.to_str().unwrap().to_string();
+
+    let pool = ConnectionPool::with_defaults();
+    pool.download_file_capped_parallel(
+        &format!("{}/file.bin", base_url),
+        &dest_str,
+        1 << 20,
+        8 * 1024,
+    )
+    .await
+    .expect("无 Range 服务器回落单连接成功");
+    assert_eq!(std::fs::read(&dest).unwrap(), content);
+}
+
+#[tokio::test]
+async fn test_download_file_capped_parallel_cap_enforced() {
+    // Content-Range 总长 > max_bytes → 探测期诚实拒。
+    let body = vec![7u8; 4096];
+    let (base_url, _handle) = start_range_server(body).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("capped.bin");
+    let dest_str = dest.to_str().unwrap().to_string();
+
+    let pool = ConnectionPool::with_defaults();
+    let err = pool
+        .download_file_capped_parallel(&format!("{}/file.bin", base_url), &dest_str, 1024, 8 * 1024)
+        .await
+        .unwrap_err();
+    assert!(err.contains("too large"), "总帽预检: {err}");
+}
+
+#[tokio::test]
+async fn test_download_file_capped_parallel_stall_gate() {
+    // 读停滞闸（2026-12-12 实录：GitHub CDN 单连接静默挂死 40min——
+    // bytes_stream 无超时则 stream.next() 永等拖满 1h deadline）：段服务器
+    // 发响应头 + 半截字节后永久沉默。小停滞闸（300ms）下并行下载必须
+    // 快速失败（段停滞 → 重试换新连接 → 再停滞 → Err），且不留预分配
+    // 半成品。
+    let body: Vec<u8> = (0..100u32).map(|i| i as u8).collect();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = std::sync::Arc::new(body);
+    let _handle = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let body = std::sync::Arc::clone(&body);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let range = req
+                    .lines()
+                    .find(|l| l.to_lowercase().starts_with("range:"))
+                    .and_then(|l| l.split(':').nth(1))
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let spec = range.strip_prefix("bytes=").unwrap_or("");
+                let Some((a, b)) = spec.split_once('-') else {
+                    return;
+                };
+                let start: u64 = a.trim().parse().unwrap_or(0);
+                let end = if b.trim().is_empty() {
+                    body.len() as u64 - 1
+                } else {
+                    b.trim()
+                        .parse::<u64>()
+                        .unwrap_or(0)
+                        .min(body.len() as u64 - 1)
+                };
+                let want = (end - start + 1) as usize;
+                let payload = &body[start as usize..=(end as usize)];
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                    want,
+                );
+                if stream.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                if want == 1 {
+                    // 探针（bytes=0-0）：诚实回 1 字节，让下载进入分段路径。
+                    if stream.write_all(payload).await.is_err() {
+                        return;
+                    }
+                    return;
+                }
+                // 段请求：发半截字节后永久沉默（停滞现场）。
+                let half = (want / 2).max(1);
+                if stream.write_all(&payload[..half]).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(600)).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("stall.bin");
+    let dest_str = dest.to_str().unwrap().to_string();
+
+    let pool = ConnectionPool::new(PoolConfig {
+        segment_stall_timeout: Duration::from_millis(300),
+        ..Default::default()
+    });
+    let started = std::time::Instant::now();
+    let err = pool
+        .download_file_capped_parallel(
+            &format!("http://127.0.0.1:{port}/file.bin"),
+            &dest_str,
+            1 << 20,
+            8 * 1024,
+        )
+        .await
+        .unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        err.contains("stalled") || err.contains("short read"),
+        "停滞闸触发信息: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "停滞必须快速收敛（300ms 闸 × 2 次 + 退避），实际 {elapsed:?}"
+    );
+    assert!(!dest.exists(), "失败不留预分配半成品");
+}
+
+/// 诊断缝（#[ignore]——默认不进 CI/本地套件）：真网 GitHub 大文件分片
+/// 下载，失败时打出逐段真实错误（宿主 vtable -3 掩蔽了细节，2026-12-11
+/// jadx 三次三形态失败无从定位）。手动跑：cargo test -p nemesis-http-pool
+/// diag_parallel_real_github -- --ignored --nocapture
+#[tokio::test]
+#[ignore = "真网诊断——GitHub 大文件分片路径，仅手动跑"]
+async fn diag_parallel_download_real_github() {
+    let dest = std::env::temp_dir().join("diag_parallel_github.bin");
+    let _ = std::fs::remove_file(&dest);
+    let dest_str = dest.to_str().unwrap().to_string();
+    let pool = ConnectionPool::with_defaults();
+    let t0 = std::time::Instant::now();
+    let r = pool
+        .download_file_capped_parallel(
+            "https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar",
+            &dest_str,
+            2 * 1024 * 1024 * 1024,
+            8 * 1024 * 1024,
+        )
+        .await;
+    match r {
+        Ok(()) => {
+            let meta = std::fs::metadata(&dest);
+            println!(
+                "OK in {:.1}s, size={:?} (meta_err={:?})",
+                t0.elapsed().as_secs_f32(),
+                meta.as_ref().map(|m| m.len()),
+                meta.as_ref().err().map(|e| e.to_string())
+            );
+        }
+        Err(e) => println!("FAILED after {:.1}s: {e}", t0.elapsed().as_secs_f32()),
+    }
+}
+
+#[tokio::test]
+async fn test_download_file_capped_parallel_segment_cap_resizes_coverage() {
+    // 100KB / 8KB → n_raw=13 帽 8 → 段长重算 ceil(100000/8)=12500——
+    // 全覆盖回归锁（实录：帽段数不重算段长 = 尾部 7.3MB 从未被请求）。
+    let body: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    let (base_url, _handle) = start_range_server(body.clone()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("capped-segs.bin");
+    let dest_str = dest.to_str().unwrap().to_string();
+
+    let pool = ConnectionPool::with_defaults();
+    pool.download_file_capped_parallel(
+        &format!("{}/file.bin", base_url),
+        &dest_str,
+        1 << 20,
+        8 * 1024,
+    )
+    .await
+    .expect("帽段数场景下载成功");
+    assert_eq!(std::fs::read(&dest).unwrap(), body, "帽后段长重算=全覆盖");
+}
+
+#[tokio::test]
+async fn test_download_file_capped_parallel_200_consumes_probe_without_second_get() {
+    // 一次性 HTTP 200 服务器（只 accept 一次即退）：Range 探测收到 200 后
+    // 必须直接消费 probe 正文而非丢弃再二次 GET（回归锁：否则一次性端点 /
+    // 预签名 URL 与 nemesis-plugin host_services 单发服务器全炸 -3）。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload = b"ONE_SHOT_PAYLOAD_42".to_vec();
+    let server_payload = payload.clone();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            server_payload.len()
+        );
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, resp.as_bytes()).await;
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &server_payload).await;
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("oneshot.bin");
+    let dest_str = dest.to_str().unwrap().to_string();
+    let pool = ConnectionPool::with_defaults();
+    pool.download_file_capped_parallel(
+        &format!("http://{}/one.bin", addr),
+        &dest_str,
+        1024,
+        8 * 1024,
+    )
+    .await
+    .expect("200 响应直通落盘，无需二次 GET");
+    server.await.unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+}
+
+#[tokio::test]
+async fn test_download_file_capped_parallel_empty_file_416_fallback() {
+    // 0 字节资源收到 Range: bytes=0-0 返回 416 → 回落无 Range 单连接落空文件。
+    let (base_url, _handle) = start_range_server(Vec::new()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("empty.bin");
+    let dest_str = dest.to_str().unwrap().to_string();
+
+    let pool = ConnectionPool::with_defaults();
+    pool.download_file_capped_parallel(
+        &format!("{}/empty.bin", base_url),
+        &dest_str,
+        1024,
+        8 * 1024,
+    )
+    .await
+    .expect("0 字节 416 回落成功");
+    assert_eq!(std::fs::read(&dest).unwrap(), Vec::<u8>::new());
 }

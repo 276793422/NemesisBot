@@ -15,11 +15,11 @@ use sha2::{Digest, Sha256};
 /// 不设总超时是刻意的：GitHub 直链实测低至 ~10KB/s，安装器 ~4.5MB 的合法
 /// 慢速流不能被总超时误杀；read_timeout 只惩罚响应分片间隔超窗的 stall。
 #[cfg(not(test))]
-const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(test)]
 // 测试态 400ms：stall 回归测试经真实公开函数跑，等待必须秒级以内。
-const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_millis(400);
-const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_millis(400);
+pub(crate) const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 安装器成功体读取上限（BUG-20261123-043）：`http_cap::read_body_capped`
 /// 流式帽。2GiB 与 embedding/插件下载族口径一致（BUG-20261116-027 /

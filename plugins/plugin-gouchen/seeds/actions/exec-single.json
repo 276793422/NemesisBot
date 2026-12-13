@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "action_id": "exec-single",
+  "title": "单点执行：通用单命令模板",
+  "category": "custom",
+  "risk": "high",
+  "note": "模板动作：cmd 参数经 {cmd} 占位符进执行通道。不限定命令内容——动作是通道不是弹药房；风险随命令本体走（声明面 high；agent 路径的 CRITICAL 分档由宿主管线按操作类型裁决，与本声明独立）。",
+  "steps": [
+    {
+      "step_id": "run",
+      "title": "执行调用方命令",
+      "kind": "exec",
+      "args": {"cmd": "{cmd}"},
+      "on_fail": "abort"
+    }
+  ]
+}

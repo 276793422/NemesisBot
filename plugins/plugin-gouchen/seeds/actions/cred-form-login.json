@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "action_id": "cred-form-login",
+  "title": "凭据尝试：HTTP 表单弱口令 / 默认凭据",
+  "category": "credential",
+  "risk": "high",
+  "note": "HTTP 形态认证尝试（v1 覆盖面声明：引擎内置只做 HTTP basic/表单；SSH/数据库协议级走脚本接入缝）。{user}/{pass} 由调用方 vars 传入——种子不内置任何具体口令；成功判据看响应内容（成功跳转/会话 cookie），由操作员读输出裁定。url 按现场改（示例为常见 login.php 形态）。",
+  "steps": [
+    {
+      "step_id": "login",
+      "title": "表单登录尝试（{user}/{pass}）",
+      "kind": "request",
+      "args": {
+        "url": "http://{target_host}/login.php",
+        "method": "POST",
+        "headers": "Content-Type: application/x-www-form-urlencoded",
+        "body": "username={user}&password={pass}"
+      },
+      "on_fail": "continue"
+    }
+  ]
+}

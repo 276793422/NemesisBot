@@ -171,6 +171,9 @@ pub async fn format_on_save(config_path: Option<PathBuf>, path: &str, result: &s
 /// spawn 格式化工具 + 超时 kill。spawn 失败（工具不在 PATH）/ 超时 / 非零
 /// 退出一律 false（调用方静默）。工具不存在不预探测——直接 spawn，NotFound
 /// 与其它失败同走静默路径（可观测行为与 which 预探测一致，省一次子进程）。
+/// spawn 格式化工具 + 超时 kill。spawn 失败（工具不在 PATH）/ 超时 / 非零
+/// 退出一律 false（调用方静默）。工具不存在不预探测——直接 spawn，NotFound
+/// 与其它失败同走静默路径（可观测行为与 which 预探测一致，省一次子进程）。
 async fn format_file(spec: &FormatterSpec, path: &str, timeout: Duration) -> bool {
     let mut cmd = tokio::process::Command::new(&spec.tool);
     cmd.args(render_args(&spec.args, path))
@@ -188,9 +191,24 @@ async fn format_file(spec: &FormatterSpec, path: &str, timeout: Duration) -> boo
     // 运行（release windows 子系统）时压掉弹窗（输出本就走 null）。
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(Ok(out)) => out.status.success(),
-        _ => false,
+    // BUG-20261213-020：child 句柄留本地（超时臂先树杀再 drop）——
+    // Command::output() 按值吃掉 child 且 kill_on_drop 只收直接子进程，
+    // Windows 上 .cmd/.bat 工具经 cmd /c shim 包装（std BatBadBut 形态），
+    // 孙进程会孤儿化继续跑。stdout/stderr 已 null，wait 无管道排水面。
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let tool_pid = child.id();
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status.success(),
+        Ok(Err(_)) => false,
+        Err(_) => {
+            if let Some(pid) = tool_pid {
+                crate::background_registry::tree_kill(pid).await;
+            }
+            false
+        }
     }
 }
 

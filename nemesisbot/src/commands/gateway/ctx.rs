@@ -22,6 +22,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use tracing::{info, warn};
 
+// 消费方对称门控（裁剪验证补）：三消费点分别在 workflow（工作流扫描
+// 循环）/ board（看板备份扫描循环）/ ziwei（紫微循环）三门内——三门全
+// 关的裁剪态此导入失活告警。
+#[cfg(any(feature = "workflow", feature = "board", feature = "ziwei"))]
 use crate::commands::gateway::shutdown::{terminal_cancel_token, terminal_loop_tick};
 use crate::common;
 
@@ -1528,6 +1532,8 @@ impl GatewayCtx {
                 crate::plugins::native_plugins::GateOutcome::BlockedBySignature(d) => {
                     warn!("[Gateway] plugin_onnx 未通过签名策略（{d}）——强化记忆不装配")
                 }
+                // 纯轨缺省态——混合轨闸结构性不产出；穷尽性守卫臂。
+                crate::plugins::native_plugins::GateOutcome::DefaultOff => {}
             }
             let memory_enabled = cfg.memory.as_ref().map(|m| m.enabled).unwrap_or(false);
             if onnx_allowed && memory_enabled {
@@ -1694,6 +1700,146 @@ impl GatewayCtx {
                     warn!("[Gateway] plugin_mail 拒载（服务端面诚实降级）: {reason}");
                 }
             }
+        }
+
+        // 纯轨装载循环（P0.7 基建通用化）：任意 `plugin_<name>` 库文件
+        // （Windows `.dll` / Unix `libplugin_<name>.so`）+ 一行
+        // 开关 = 插件——非混合名册 DLL 逐一过纯轨闸（三态开关 + 签名锚定
+        // 缺省：键缺席只认编译期根 Valid，其余诚实缺省不装）。注册名 =
+        // 开关键 = 文件身份词干（平台归一）；工具前缀 = 插件自报
+        // `np_plugin_name`（装载核一致性闸）。运行期三件事（审计 sink / 独立事件通道 / estop 桥）、
+        // 工具面注册、UI 服务面、plugins.native WSAPI 全部由通用
+        // list_loaded()/list_ui_plugins() 消费点接管——纯轨无需专属臂。
+        // **开关改动无热生效**（重启后生效）。
+        {
+            let native_config_dir =
+                nemesis_path::workspace_config_dir(&common::workspace_path(&home));
+            let pure_exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_default();
+            let outcomes = crate::native_plugin_loader::load_pure_track(
+                &native_config_dir,
+                &common::workspace_path(&home),
+                "{}",
+                &pure_exe_dir,
+            );
+            for (name, outcome) in &outcomes {
+                match outcome {
+                    crate::native_plugin_loader::NativeLoadOutcome::Loaded(reg) => {
+                        info!("[Gateway] 纯轨插件 {name} loaded（通用契约插件，注册名 {reg}）");
+                    }
+                    crate::native_plugin_loader::NativeLoadOutcome::Rejected(reason) => {
+                        warn!("[Gateway] 纯轨插件 {name} 拒载（诚实降级）: {reason}");
+                    }
+                    crate::native_plugin_loader::NativeLoadOutcome::DisabledBySwitch => {
+                        info!("[Gateway] 纯轨插件 {name} 已停用（本地插件库开关）——重启后生效");
+                    }
+                    crate::native_plugin_loader::NativeLoadOutcome::DefaultOff => {
+                        // 闸内已 info 留痕（纪律性缺省，非故障）——装配点不重复。
+                    }
+                    // 纯轨扫描恒带具体路径，Absent 不可达；匹配穷尽需要。
+                    crate::native_plugin_loader::NativeLoadOutcome::Absent => {}
+                }
+            }
+        }
+
+        // 通用原生插件状态面（P0.7 Batch 3）：`plugins.native.status` 单命
+        // 令数据源——装载器注册表快照 + `np_status`（FFI 自守 spawn_blocking
+        // 纪律在 loader 内）。**恒注入，无 feature 闸**（通用面）；取代
+        // P0.5 时代的插件专属状态探针（同款注入反转，参数化插件名——纯轨
+        // 与混合轨插件同待遇，按名查询，调用期读注册表不预判装载态）。
+        {
+            let status_probe: nemesis_web::handlers::plugins_native::NativeStatusFn =
+                std::sync::Arc::new(|plugin: String| {
+                    std::boxed::Box::pin(async move {
+                        let Some(entry) = crate::native_plugin_loader::loaded(&plugin) else {
+                            return Err(format!(
+                                "{plugin} 未装载（DLL 缺席 / 开关停用 / 装载失败——见 gateway 启动日志）"
+                            ));
+                        };
+                        let mut v = serde_json::json!({
+                            "name": entry.name,
+                            "prefix": entry.prefix,
+                            "abi_version": entry.abi_version,
+                            "path": entry.path.display().to_string(),
+                            "tools": entry
+                                .tools
+                                .iter()
+                                .map(|t| format!("{}_{}", entry.prefix, t.name))
+                                .collect::<Vec<_>>(),
+                        });
+                        match crate::native_plugin_loader::call_status(&plugin).await {
+                            Some(Ok(raw)) => {
+                                v["plugin_status"] =
+                                    serde_json::from_str(&raw).unwrap_or(serde_json::json!(raw));
+                            }
+                            Some(Err(e)) => {
+                                v["status_error"] = serde_json::json!(e);
+                            }
+                            None => {}
+                        }
+                        Ok(v)
+                    })
+                });
+            nemesis_web::handlers::plugins_native::set_native_status(status_probe);
+            info!("[Gateway] 原生插件状态面已注入（plugins.native.status）");
+        }
+
+        // 插件 UI 通用服务面（P0.6）：清单/资源双 provider 注入（**无条件
+        // 通用面**，不 gate 任何 feature——装载器注册表是唯一数据源，带 UI
+        // 面的插件在册即服务，零在册 = plugins.ui.list 诚实报空 + 资源端点
+        // 404）。闭包侧投影 UiPluginSummary/UiResourceBody（nemesis-web 不
+        // 依赖 nemesisbot——plugins.native.status 同款注入反转）。
+        {
+            let manifest_provider: nemesis_web::plugins_ui::ManifestProvider =
+                std::sync::Arc::new(|| {
+                    crate::native_plugin_loader::list_ui_plugins()
+                        .iter()
+                        .filter_map(|e| {
+                            let ui = e.ui.as_ref()?;
+                            Some(nemesis_web::plugins_ui::UiPluginSummary {
+                                plugin: e.name.clone(),
+                                title: ui.manifest.title.clone(),
+                                nav_label: ui.manifest.nav_label.clone(),
+                                version: ui.manifest.version.clone(),
+                                sections: ui
+                                    .manifest
+                                    .sections
+                                    .iter()
+                                    .map(|s| nemesis_web::plugins_ui::UiSectionSummary {
+                                        id: s.id.clone(),
+                                        label: s.label.clone(),
+                                        icon: s.icon.clone(),
+                                        group: s.group.clone(),
+                                        badge: s.badge.clone(),
+                                        entry: s.entry,
+                                    })
+                                    .collect(),
+                            })
+                        })
+                        .collect()
+                });
+            let resource_provider: nemesis_web::plugins_ui::ResourceProvider =
+                std::sync::Arc::new(|plugin: &str, name: &str| {
+                    // 先转 owned 再进 async 块——HRTB 闭包返回借用 future 的
+                    // 生命周期推断在此形态下必挂（loud），owned 化一了百了。
+                    let plugin = plugin.to_string();
+                    let name = name.to_string();
+                    std::boxed::Box::pin(async move {
+                        match crate::native_plugin_loader::call_ui_resource(&plugin, &name).await {
+                            Some(Ok(r)) => Some(Ok(nemesis_web::plugins_ui::UiResourceBody {
+                                mime: r.mime,
+                                bytes: r.bytes,
+                            })),
+                            Some(Err(e)) => Some(Err(e)),
+                            None => None,
+                        }
+                    })
+                });
+            nemesis_web::plugins_ui::set_ui_providers(manifest_provider, resource_provider);
+            let ui_count = crate::native_plugin_loader::list_ui_plugins().len();
+            info!("[Gateway] 插件 UI 服务面装配（通用面）：{ui_count} 个带 UI 面插件在册");
         }
 
         Ok(Some(GatewayCtx {

@@ -22,7 +22,7 @@ use crate::events::EventHub;
 use crate::session::SessionManager;
 use crate::websocket_handler::handle_websocket_upgrade;
 use axum::extract::State as AxumState;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::routing::{any, get, post};
@@ -982,6 +982,24 @@ impl WebServer {
             )
             // SSE event stream
             .route("/api/events/stream", get(handle_events_stream))
+            // 每插件独立 SSE 事件流（一插件一通道一命名空间硬标准；走主鉴权
+            // 中间件 + 流并发闸，未注册插件诚实 404，绝不回落主 EventHub）。
+            .route(
+                "/api/plugins/{plugin}/events/stream",
+                get(handle_plugin_events_stream),
+            )
+            // 插件 UI 通用服务面（P0.6）：票据兑换 + 资源服务。**豁免统一
+            // 鉴权**（auth_exempt_path）：票据持有即兑换凭据；资源端点自带
+            // 闸（dashboard token 头或本插件作用域 cookie 精确匹配——统一
+            // 中间件表达不了 per-plugin cookie）。见 crate::plugins_ui 模块头。
+            .route(
+                "/api/plugins/{plugin}/ui/exchange",
+                post(crate::plugins_ui::handle_ui_ticket_exchange),
+            )
+            .route(
+                "/plugins/{plugin}/ui/{*path}",
+                get(crate::plugins_ui::handle_ui_resource),
+            )
             // （多模态） Dashboard 图片上传（raw body + ?name=；25MB 上限
             // 需放宽 axum 默认 2MB body 限制，+1MB 余量留给超限错误路径）。
             .route(
@@ -1575,6 +1593,7 @@ impl WebServer {
         // serve 退出（正常/出错）：唤醒长寿命连接面任务（SSE/WS/relay 泵），
         // running 与状态循环/事件泵由 _bg_guard Drop 对称收口。
         self.event_hub.signal_shutdown();
+        crate::plugin_channels::signal_shutdown_all();
         if let Some(ref relay) = self.relay {
             relay.shutdown();
         }
@@ -1665,6 +1684,7 @@ impl WebServer {
                 tracing::info!("[WebServer] Shutdown signal received");
                 running_on_shutdown.store(false, std::sync::atomic::Ordering::SeqCst);
                 event_hub_on_shutdown.signal_shutdown();
+                crate::plugin_channels::signal_shutdown_all();
                 if let Some(ref relay) = relay_on_shutdown {
                     relay.shutdown();
                 }
@@ -1693,6 +1713,7 @@ impl WebServer {
         // 停机信号唤醒残留连接面任务；running 与状态循环/事件泵由 _bg_guard
         // Drop 对称收口。
         self.event_hub.signal_shutdown();
+        crate::plugin_channels::signal_shutdown_all();
         if let Some(ref relay) = self.relay {
             relay.shutdown();
         }
@@ -1709,6 +1730,7 @@ impl WebServer {
         self.running
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.event_hub.signal_shutdown();
+        crate::plugin_channels::signal_shutdown_all();
         if let Some(ref relay) = self.relay {
             relay.shutdown();
         }
@@ -2107,18 +2129,22 @@ pub async fn handle_health(AxumState(state): AxumState<Arc<AppState>>) -> Json<s
 /// EventHub 环形缓冲重放 seq>last 的事件（先重放后进 live，seq 游标去重）；
 /// 缺口已滑出缓冲 → 先发 `resync` 提示事件（前端全量刷新兜底）。
 /// broadcast `Lagged`（慢消费者丢帧）同路补偿——从缓冲回捞而非裸 continue。
-pub async fn handle_events_stream(
-    AxumState(state): AxumState<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+/// 从任意 [`EventHub`] 构造完整 SSE 响应流（主 hub 与每插件独立 hub 共享
+/// 同一实现：断线补拉 / resync / ephemeral / Lagged 回捞 / RAII 订阅计数
+/// 守卫 / shutdown 取消令牌，零重复代码）。`headers` 只在构造期读取
+/// `last-event-id`（Copy `Option<u64>`）——流体内不持有引用。
+pub fn sse_stream_from_hub(
+    event_hub: Arc<EventHub>,
+    headers: &HeaderMap,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>> + use<>> {
     // 浏览器 EventSource 重连自动回传的断点游标（HeaderMap 键大小写不敏感）。
-    let mut receiver = state.event_hub.subscribe();
+    let mut receiver = event_hub.subscribe();
     // BUG-20261025-14：订阅计数 RAII 守卫。客户端断连时 axum 直接 drop 流体
     // （不是跑完循环），尾部手工 unsubscribe 永不执行 → subscriber_count 单调
     // 泄漏，board/usage 空闲跳过 watcher 的 `== 0` 闸永久失效。守卫 move 进
     // 生成器：无论自然结束还是中途 drop 都析构归还。
-    let subscription_guard = state.event_hub.subscription_guard();
-    let last_id = headers
+    let subscription_guard = event_hub.subscription_guard();
+    let last_id: Option<u64> = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
@@ -2126,16 +2152,15 @@ pub async fn handle_events_stream(
     // L2（R32）：重连游标决议收口到 EventHub::resolve_reconnect——重启签名
     // （Last-Event-ID 超前于服务端 latest = 网关重启 seq 域重置）归零游标并
     // 按 0 重放，不再盲目 last_sent = after 让 live 去重闸吞掉整个新域。
-    let (mut last_sent, replay, gap) = state.event_hub.resolve_reconnect(last_id);
+    let (mut last_sent, replay, gap) = event_hub.resolve_reconnect(last_id);
     let gap_hint = gap.then(|| {
         serde_json::json!({
             "reason": "events_outside_replay_window",
-            "latest_seq": state.event_hub.latest_seq(),
+            "latest_seq": event_hub.latest_seq(),
         })
         .to_string()
     });
-    let _running = state.running.clone();
-    let shutdown_token = state.event_hub.shutdown_token();
+    let shutdown_token = event_hub.shutdown_token();
 
     let stream = async_stream::stream! {
         // 守卫移入生成器状态机：drop 即归还订阅计数（BUG-20261025-14）。
@@ -2204,13 +2229,13 @@ pub async fn handle_events_stream(
                     // 慢消费者丢帧从环形缓冲回捞（原实现裸 continue=丢事件
                     // 无补偿）；滑出缓冲才 resync。
                     tracing::warn!("[WebServer] SSE client lagged by {} events, backfilling from replay buffer", n);
-                    let (backfill, gap) = state.event_hub.replay_after(last_sent);
+                    let (backfill, gap) = event_hub.replay_after(last_sent);
                     if gap {
                         yield Ok(SseEvent::default()
                             .event("resync")
                             .data(serde_json::json!({
                                 "reason": "lag_beyond_replay_window",
-                                "latest_seq": state.event_hub.latest_seq(),
+                                "latest_seq": event_hub.latest_seq(),
                             }).to_string()));
                     }
                     for event in backfill {
@@ -2235,6 +2260,32 @@ pub async fn handle_events_stream(
     };
 
     Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+pub async fn handle_events_stream(
+    AxumState(state): AxumState<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    sse_stream_from_hub(state.event_hub.clone(), &headers)
+}
+
+/// 每插件独立 SSE 端点（`GET /api/plugins/{plugin}/events/stream`）。
+/// 已注册 → 返回该插件专属 [`EventHub`] 的 SSE 流（独立 seq/重放/订阅面）；
+/// 未注册 → `404 Not Found`（诚实降级，绝不回落主 `EventHub`）。
+pub async fn handle_plugin_events_stream(
+    axum::extract::Path(plugin): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    match crate::plugin_channels::get_plugin_event_hub(&plugin) {
+        Some(hub) => sse_stream_from_hub(hub, &headers).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("plugin event channel not registered: {plugin}")
+            })),
+        )
+            .into_response(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3358,7 +3409,11 @@ pub async fn dispatch_outbound(bus: Arc<MessageBus>, session_manager: Arc<Sessio
 ///   时漏列，CI integration-test `ui/p2_sdk_http` 钉住的公开契约当场红）；
 /// - `/api/events/webhook/`：事件源 webhook——token 即凭据（events.json webhook
 ///   规则 `watch.token` 精确匹配；2026-11-16 事件源扩展，`handlers/events_webhook.rs`
-///   模块头注释；与 /api/workflow/webhook/ 同类外部回调语义）。
+///   模块头注释；与 /api/workflow/webhook/ 同类外部回调语义）；
+/// - `/api/plugins/{p}/ui/exchange` + `/plugins/{p}/ui/*`：插件 UI 服务面
+///   （P0.6）——票据持有即兑换凭据（one-time + 60s TTL）；资源端点自带
+///   闸（dashboard token 头或本插件作用域 cookie 精确匹配，`plugins_ui::
+///   ui_resource_authorized`——统一中间件表达不了 per-plugin cookie）。
 fn auth_exempt_path(path: &str) -> bool {
     path == "/health"
         || path == "/api/health"
@@ -3399,6 +3454,14 @@ fn auth_exempt_path(path: &str) -> bool {
         || path == "/relay/login"
         || path == "/relay/login-nonce"
         || path == "/api/relay/status"
+        // 插件 UI 服务面（P0.6）：票据兑换（票据持有即凭据——票据经
+        // Dashboard WS 会话 postMessage 抵达 iframe，能出示有效票据 =
+        // shell 意志；one-time 销毁 + 60s TTL 防重放）+ 资源服务（端点
+        // 自带闸 = dashboard token 头或本插件作用域 cookie 精确匹配，
+        // 见 plugins_ui::ui_resource_authorized）。与 /api/share/ 同族
+        // 「token 即凭据」形态；统一中间件无法表达 per-plugin cookie。
+        || (path.starts_with("/api/plugins/") && path.ends_with("/ui/exchange"))
+        || (path.starts_with("/plugins/") && path.contains("/ui/"))
 }
 
 /// 从请求提取 token：`X-Auth-Token` 头 → `Authorization: Bearer`。
@@ -3492,6 +3555,15 @@ pub(crate) async fn auth_middleware(
     if crate::api_handlers::verify_token(&token, &state.auth_token) {
         next.run(req).await
     } else {
+        // 插件 UI 作用域凭据特判臂（P0.6）：仅接受**绑定插件的 SSE 端点**
+        // （fetch 自定义头携带——fetch-based SSE 可设头）。其余路径不提前
+        // 放行：落 401（fail-closed 最小授权——scoped 凭据不是 dashboard
+        // token，别想借道 REST 面）。
+        if let Some(plugin) = crate::plugins_ui::credential_plugin(&token)
+            && req.uri().path() == format!("/api/plugins/{plugin}/events/stream")
+        {
+            return next.run(req).await;
+        }
         tracing::warn!(
             path = %req.uri().path(),
             "[WebServer] REST request rejected: missing or invalid auth token"

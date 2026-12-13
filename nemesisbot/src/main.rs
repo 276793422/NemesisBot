@@ -44,6 +44,13 @@ mod vm;
 mod webchat;
 // 同因失败签名熔断账本已移 nemesis-board 公开（D：nemesis-web 手动
 // 重派清账与评审链共用同一 JSON，nemesis_board::fail_streak 消费）。
+/// 通用原生插件工具桥（Native Plugin ABI 工具面 → agent `Tool` trait）：
+/// 声明工具逐个成桥（`<前缀>_<裸名>`）+ 三伴生 job 工具（async 面才注册）
+/// + 出站凭据复扫 + spawn_blocking/catch_unwind/墙钟帽 FFI 纪律。随
+/// `security` feature（安全 8 层是 agent 工具执行的前置闸——无安全层构建
+/// 不装配插件工具面，生命周期装载照常）。
+#[cfg(feature = "security")]
+mod cabi_tool_bridge;
 mod commands;
 mod common;
 mod embedded;
@@ -88,6 +95,29 @@ mod loops_tool;
 /// 暴露给 Claude Code / Cursor 等客户端；式装配与 gateway 同源
 /// （安全 8 层全量生效，MCP 出口不是安全旁路）。
 mod mcp_serve;
+/// 原生插件宿主 LLM 面（HostServices v3 `llm_complete` 真实调用器 + estop
+/// 闸 + usage 记账键 `plugin:<名>/llm`；judge/small 双 lane 回落链）——
+/// gateway 装配期 [`native_llm_bridge::install`] 一次注入。不依赖 security
+/// feature（工具桥才依赖——LLM 面与安全 8 层无交集）。
+mod native_llm_bridge;
+/// 原生插件事件文件桥（通用面，宿主零插件专属代码）：任何已装载原生插件
+/// 在其数据目录（根或一级子目录）写 `events.jsonl` 即被桥接——std 线程 2s
+/// 轮询 tail（字节偏移游标：文件收缩/消失重置，轮转语义安全；启动只 tail
+/// 新行不回放），逐行转发插件独立 EventHub + tracing（失败类 WARN，经 SSE
+/// 日志桥进宿主 Logs 面）。
+mod native_plugin_event_bridge;
+/// 通用原生插件装载器（Native Plugin ABI，`np_` 符号族——C-ABI 解冻第五例）：
+/// 参数化装载 mechanics（dlopen→双向 ABI 闸→符号解析→init→start→工具清单
+/// →注册表）+ estop watch 桥（通知即移交责任）+ 多插件注册表。policy
+///（开关/签名）复用统一闸 [`crate::plugins::native_plugins`]——本模块只管 mechanics，
+/// 通用契约消费轮各插件臂同款调用。
+mod native_plugin_loader;
+/// 原生插件 UI 直调数据面桥（P0.7 基建通用化 Batch 1）：信任阶梯裁决 +
+/// `ui_tool_scope` 作用域预筛 + dispatch 瀑布路由（ui-direct 通道）+ 信任
+/// 管理面（CRITICAL 审批卡 + 审计链）。恒编译（dispatcher 无 feature 闸；
+/// trust manager 依赖 security），gateway 装配期注入 nemesis-web
+/// plugins.native 槽。
+mod native_ui_bridge;
 /// 项 C：出站通知记账 + 失败重试 sweeper——notify_state
 /// 三段推进（pending→channel_accepted→confirmed）与 notify_outbox 重投。
 mod notify;
@@ -1344,5 +1374,7 @@ pub(crate) static WASM_HOST_DLL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::n
 #[cfg(test)]
 pub(crate) static VAULT_SLOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(test)]
+mod fixture_native_e2e_tests;
 #[cfg(test)]
 mod tests;

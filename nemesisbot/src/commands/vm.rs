@@ -192,14 +192,20 @@ async fn enable_accel() -> Result<()> {
             other => bail!("当前态（{other:?}）无自动引导动作——详见 nemesisbot vm status 全量诊断"),
         }
     }
+    // android face：无加速器臂 bail 块即函数尾（类型 ! 收敛 Result），
+    // desktop 臂 Ok(()) 即函数尾——两臂各自 cfg 出一个尾块，不再有
+    // unreachable Ok(())（Daily android 腿警告清理，BUG-20261213-013 同窗）。
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         bail!(
             "当前平台（{}）无受支持加速器（仅 Linux KVM / Windows WHPX）",
             std::env::consts::OS
-        );
+        )
     }
-    Ok(())
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        Ok(())
+    }
 }
 
 async fn build_image(

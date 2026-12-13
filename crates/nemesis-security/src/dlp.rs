@@ -1008,7 +1008,16 @@ fn get_dlp_rules() -> &'static DlpRules {
 
             // Network identifiers (3) — Low (false positives on version numbers, ICP numbers, etc.)
             ("network", "ip_address_private", r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b", DlpConfidence::Low, None),
-            ("network", "ip_address_public", r"\b(?:[1-9]\d?|1\d\d|2[01]\d|22[0-3])(?:\.\d{1,3}){3}\b", DlpConfidence::Low, None),
+            // BUG-20261213-014：公网规则枚举式排除保留网段——旧 `1\d\d`
+            // 首八位臂把 127.x 误分类为公网（bench 实机实录：每个 localhost
+            // URL 的审计事件都带 DLP 非阻断噪音 `ip_address_public[12****.1]`），
+            // 且私网地址双行命中（private + public 同 span 两条）。正则
+            // crate 无 lookahead，排除在首/次八位组内枚举：首八位 100-199
+            // 去 127、两位去 10、172/192 带次八位组全枚举（去 16-31 / 168）。
+            // 回环 127 按语义不检出（永不敏感）；RFC1918 照旧由
+            // ip_address_private 检出且不再双行。169.254 链路本地与版本串
+            // （2.4.1.8）保持命中=既知局限（函数头注释同文档）。
+            ("network", "ip_address_public", r"\b(?:(?:[1-9]|1(?:[01]\d|2[0-6]|2[8-9]|[3-9]\d)|[2-9]\d|2[01]\d|22[0-3])(?:\.\d{1,3}){3}|172\.(?:1[0-5]|[0-9]|3[2-9]|[4-9]\d|[12]\d\d)(?:\.\d{1,3}){2}|192\.(?:[0-9]|[1-9]\d|1[0-5]\d|16[0-7]|169|1[7-9]\d|2\d\d)(?:\.\d{1,3}){2})\b", DlpConfidence::Low, None),
             ("network", "ip_address_ipv6", r"(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}", DlpConfidence::Low, None),
 
             // Financial: Bank accounts (2) — Medium (keyed)

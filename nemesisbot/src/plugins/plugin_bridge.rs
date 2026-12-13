@@ -1165,7 +1165,7 @@ pub fn build_plugin_stack(
         &nemesis_path::workspace_config_dir(&common::workspace_path(home)),
         nemesis_config::plugins_native::NativePluginId::PluginWasm,
     ) {
-        crate::plugins::native_plugins::GateOutcome::Allow { path } => {
+        crate::plugins::native_plugins::GateOutcome::Allow { path, .. } => {
             if let Some(p) = &path {
                 info!("[WasmPlugin] 宿主壳装载对象：{}", p.display());
             }
@@ -1181,6 +1181,8 @@ pub fn build_plugin_stack(
             tracing::warn!("[WasmPlugin] 宿主壳未通过签名策略（{d}）——WASM 插件子系统不装配");
             return None;
         }
+        // 纯轨缺省态——混合轨闸结构性不产出；穷尽性守卫臂。
+        crate::plugins::native_plugins::GateOutcome::DefaultOff => return None,
     };
     let manager = Arc::new(
         match &allowed_host_path {
