@@ -37,6 +37,12 @@ static VAULT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[test]
 fn provision_is_idempotent_and_provider_resolves() {
     let _serial = VAULT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    // BUG-20261213-042：口令 env 是 crate 级单例，只持模块私锁 = 假互斥
+    // （BUG-20261110-049 同族）——test_restore_passphrase_env 的 Windows
+    // remove 臂会摘掉并行 connector 测试窗口内的解锁口令。
+    let _root = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     crate::security::vault_runtime::test_restore_passphrase_env();
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("home");
@@ -76,6 +82,10 @@ fn provision_is_idempotent_and_provider_resolves() {
 #[test]
 fn provider_resolution_failure_degrades_to_none() {
     let _serial = VAULT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    // BUG-20261213-042：同上——口令 env 突变必须持 crate 级锁（假互斥族）。
+    let _root = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     crate::security::vault_runtime::test_restore_passphrase_env();
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("home");

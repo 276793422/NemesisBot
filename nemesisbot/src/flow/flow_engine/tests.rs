@@ -3954,13 +3954,21 @@ async fn repo_sync_clones_local_repository() {
     // 凭据别名在场且 vault 可解析 → 带凭据继续（本地克隆凭据只是挂件）。
     // vault 写入纪律：Linux 默认 argon2id，「缺文件自动建库」需口令 env
     //（无口令 = 诚实 Err 是生产正确语义）；先备 env 再写，值与
-    // vault_runtime 测试统一（rt-test-pw），并发交错 set 同值竞态良性。
-    crate::security::vault_runtime::test_restore_passphrase_env();
-    let vault_path = nemesis_path::resolve_vault_path_in_workspace(&fx.ws);
-    crate::security::vault_runtime::write_alias_at(&vault_path, "plugin/fe/pat", "pat-value")
-        .unwrap();
-    // 空值别名 → 凭据解析空 → 匿名降级（诚实不猜）。
-    crate::security::vault_runtime::write_alias_at(&vault_path, "plugin/fe/empty", "").unwrap();
+    // vault_runtime 测试统一（rt-test-pw）。
+    // BUG-20261213-042：口令 env 突变必须持 crate::GLOBAL_STATE_LOCK（进程
+    // 单例；无锁并行下 Windows remove 臂会摘掉 connector 测试窗口内的解锁
+    // 口令）。作用域块持锁：guard 不得活过 await（await_holding_lock）。
+    {
+        let _root = crate::GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::security::vault_runtime::test_restore_passphrase_env();
+        let vault_path = nemesis_path::resolve_vault_path_in_workspace(&fx.ws);
+        crate::security::vault_runtime::write_alias_at(&vault_path, "plugin/fe/pat", "pat-value")
+            .unwrap();
+        // 空值别名 → 凭据解析空 → 匿名降级（诚实不猜）。
+        crate::security::vault_runtime::write_alias_at(&vault_path, "plugin/fe/empty", "").unwrap();
+    }
     let dest3 = fx.base.join("repo-dest3");
     fx.store
         .create_project(
