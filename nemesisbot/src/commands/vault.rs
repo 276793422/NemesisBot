@@ -154,6 +154,13 @@ pub async fn run(action: VaultAction, local: bool) -> Result<()> {
             if secret.is_empty() {
                 anyhow::bail!("secret 为空，已取消");
             }
+            // BUG-20261214-002：轮换省略 --domain/--description 时保留原元数据
+            // （此前 unwrap_or_default() 把省略当空串覆盖，静默抹掉
+            // domain/description）；显式传值（含空串清除）仍按传入写。
+            let existing = store.list().into_iter().find(|l| l.alias == alias);
+            let domain = domain.or_else(|| existing.as_ref().map(|l| l.meta.domain.clone()));
+            let description =
+                description.or_else(|| existing.as_ref().map(|l| l.meta.description.clone()));
             store
                 .set(
                     &alias,

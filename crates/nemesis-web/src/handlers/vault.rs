@@ -165,16 +165,8 @@ impl ModuleHandler for VaultHandler {
                 if value.is_empty() {
                     return Err("secret 为空，已取消".to_string());
                 }
-                let domain = data
-                    .get("domain")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let description = data
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
+                let domain_field = data.get("domain").and_then(|v| v.as_str());
+                let description_field = data.get("description").and_then(|v| v.as_str());
                 let force = data.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
 
                 let path = vault_path(ctx)?;
@@ -194,6 +186,17 @@ impl ModuleHandler for VaultHandler {
                         "别名「{alias}」已存在。覆盖（轮换）不可撤销，请确认后带 force:true 重发"
                     ));
                 }
+                // BUG-20261214-002：轮换缺省 domain/description 时保留原元数据
+                //（缺键曾落空串覆盖，静默抹掉）；显式传值（含空串清除）仍按传入写。
+                let existing = store.list().into_iter().find(|l| l.alias == alias);
+                let domain = domain_field
+                    .map(str::to_string)
+                    .or_else(|| existing.as_ref().map(|l| l.meta.domain.clone()))
+                    .unwrap_or_default();
+                let description = description_field
+                    .map(str::to_string)
+                    .or_else(|| existing.as_ref().map(|l| l.meta.description.clone()))
+                    .unwrap_or_default();
                 store
                     .set(&alias, &value, &domain, &description)
                     .map_err(|e| format!("vault 写入失败: {e}"))?;

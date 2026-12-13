@@ -973,3 +973,69 @@ async fn bind_on_corrupt_config_is_loud_rejection() {
         .expect_err("bind on corrupt config must error");
     assert!(!err.is_empty(), "损坏配置必须报错而非重置: {err}");
 }
+
+/// BUG-20261214-002：轮换缺省 domain/description 必须保留原元数据
+///（缺键曾落空串覆盖静默抹掉）；显式空串仍可清除（传值语义不变）。
+#[tokio::test]
+async fn rotate_without_meta_keys_preserves_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(&dir);
+    with_passphrase(PW, async {
+        VaultHandler
+            .handle_cmd(
+                "set",
+                Some(serde_json::json!({
+                    "alias": ALIAS, "value": SECRET,
+                    "domain": "openai", "description": "初始描述"
+                })),
+                &ctx,
+            )
+            .await
+            .expect("首写")
+            .expect("payload");
+
+        // 轮换：不带 domain/description 键。
+        let resp = VaultHandler
+            .handle_cmd(
+                "set",
+                Some(serde_json::json!({ "alias": ALIAS, "value": "v2-secret", "force": true })),
+                &ctx,
+            )
+            .await
+            .expect("轮换")
+            .expect("payload");
+        assert_eq!(resp["rotated"], true);
+
+        let ls = VaultHandler
+            .handle_cmd("list", None, &ctx)
+            .await
+            .expect("list")
+            .expect("payload");
+        let e = &ls["entries"].as_array().unwrap()[0];
+        assert_eq!(e["domain"], "openai", "轮换缺省不得抹掉 domain");
+        assert_eq!(e["description"], "初始描述", "轮换缺省不得抹掉 description");
+        assert!(e["rotated_at"].as_str().is_some(), "轮换应更新 rotated_at");
+
+        // 对照臂：显式空串仍可清除 domain；未给键的 description 仍保留。
+        VaultHandler
+            .handle_cmd(
+                "set",
+                Some(
+                    serde_json::json!({ "alias": ALIAS, "value": "v3", "force": true, "domain": "" }),
+                ),
+                &ctx,
+            )
+            .await
+            .expect("清除域轮换")
+            .expect("payload");
+        let ls = VaultHandler
+            .handle_cmd("list", None, &ctx)
+            .await
+            .expect("list2")
+            .expect("payload");
+        let e = &ls["entries"].as_array().unwrap()[0];
+        assert_eq!(e["domain"], "", "显式空串应清除 domain");
+        assert_eq!(e["description"], "初始描述", "未给键的 description 仍保留");
+    })
+    .await;
+}
