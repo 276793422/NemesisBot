@@ -673,6 +673,48 @@ async fn test_spawn_tool_allowlist_denied() {
     assert!(result.unwrap_err().contains("Not allowed"));
 }
 
+// BUG-20261214-006：list 免 task 可达 + run 空 task 前置拒绝。
+
+#[tokio::test]
+async fn test_spawn_list_action_without_task_is_reachable() {
+    let config = SpawnConfig {
+        default_model: "test-model".to_string(),
+        max_concurrent: 5,
+        max_depth: 1,
+    };
+    let tool = SpawnTool::new(config);
+    let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
+    // description 广告的探询流：{"action":"list"} 不带 task。修复前被
+    // schema required:["task"] 挡死（校验层拒绝，list 臂永不可达）。
+    let result = tool.execute(r#"{"action": "list"}"#, &ctx).await.unwrap();
+    assert!(
+        result.contains("No expert roster"),
+        "list 免 task 必须到输名册臂: {result}"
+    );
+}
+
+#[tokio::test]
+async fn test_spawn_run_without_task_rejected_upfront() {
+    // {"action":"run"} 缺/空 task：execute 内前置 loud 拒绝（修复前：
+    // 过校验 → 烧一张 ProcessSpawn 审批卡 → 空任务起子代理）。错误必须
+    // 在 spawn 装配检查之前返回——无 spawn_fn 时报的「not available」
+    // 不是本闸，别撞错断言。
+    let config = SpawnConfig {
+        default_model: "test-model".to_string(),
+        max_concurrent: 5,
+        max_depth: 1,
+    };
+    let tool = SpawnTool::new(config);
+    let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
+    for args in [r#"{"action": "run"}"#, r#"{}"#, r#"{"task": "   "}"#] {
+        let err = tool.execute(args, &ctx).await.unwrap_err();
+        assert!(
+            err.contains("`task` is required"),
+            "args={args} 必须 task 前置拒绝: {err}"
+        );
+    }
+}
+
 #[cfg(feature = "memory")]
 #[tokio::test]
 async fn test_memory_tools_no_executor() {

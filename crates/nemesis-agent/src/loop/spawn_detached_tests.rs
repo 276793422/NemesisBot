@@ -166,7 +166,9 @@ async fn spawn_passes_args_and_defaults_to_closure() {
         },
     ));
 
-    // schema：agent_id 必须可选（不在 required），task 必须必填。
+    // schema：agent_id 必须可选（不在 required）；task 也不 required
+    // （BUG-20261214-006 摘除——list 免 task 可达；run 缺 task 由 execute
+    // 前置拒绝），required 整键缺席。
     let schema = tool.parameters();
     let required = schema["required"].as_array().cloned().unwrap_or_default();
     assert!(
@@ -174,8 +176,8 @@ async fn spawn_passes_args_and_defaults_to_closure() {
         "agent_id 必须可选（schema/实现一致化），required={required:?}"
     );
     assert!(
-        required.iter().any(|v| v == "task"),
-        "task 必须必填，required={required:?}"
+        !required.iter().any(|v| v == "task"),
+        "task 不得 required（挡死 list 免 task 流），required={required:?}"
     );
 
     let ctx = RequestContext::new("web", "chat-9", "user1", "session1");

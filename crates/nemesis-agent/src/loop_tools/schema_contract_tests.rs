@@ -38,6 +38,33 @@ fn spawn_schema_has_no_dead_context_param() {
     assert!(keys.contains(&"task".to_string()));
 }
 
+/// BUG-20261214-006 契约钉：spawn schema 不得 required task（挡死
+/// advertised 的 {"action":"list"} 免 task 探询流）+ operation_override
+/// 按 action 分档的投影面（list/run 空 task → internal 免审批；
+/// run 带真 task → None 落静态表 ProcessSpawn，spawn 副作用审批面不变）。
+#[test]
+fn spawn_list_flow_reachable_and_override_pins() {
+    let tool = SpawnTool::new(SpawnConfig {
+        default_model: "test-model".to_string(),
+        max_concurrent: 1,
+        max_depth: 1,
+    });
+    let schema = tool.parameters();
+    let required = schema["required"].as_array();
+    assert!(
+        required.map(|r| r.is_empty()).unwrap_or(true),
+        "spawn schema 不得再 required task（挡死 list 免 task 流）：{required:?}"
+    );
+    let ov = |args: &str| tool.operation_override(args).map(|o| o.op_type);
+    assert_eq!(ov(r#"{"action":"list"}"#).as_deref(), Some("internal"));
+    assert_eq!(ov(r#"{"action":"run"}"#).as_deref(), Some("internal"));
+    assert_eq!(ov(r#"{"task":"   "}"#).as_deref(), Some("internal"));
+    assert_eq!(ov(r#"{"action":"run","task":"修 bug"}"#), None);
+    assert_eq!(ov(r#"{"task":"analyze data"}"#), None);
+    assert_eq!(ov("not json"), None);
+    assert_eq!(ov(r#"{"action":"bogus","task":"x"}"#), None);
+}
+
 #[test]
 fn cluster_rpc_schema_has_no_dead_timeout_param() {
     let tool = ClusterRpcTool::new(ClusterRpcConfig::default());

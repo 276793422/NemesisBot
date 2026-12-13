@@ -169,14 +169,17 @@ fn schema_background_is_optional() {
         "background 必须在 properties: {}",
         schema
     );
-    let required = schema["required"].as_array().expect("required 数组");
+    let required = schema["required"].as_array().cloned().unwrap_or_default();
     assert!(
         !required.iter().any(|v| v == "background"),
         "background 必须可选（不在 required），required={required:?}"
     );
+    // BUG-20261214-006：task 摘出 required（旧契约把 advertised 的
+    // {"action":"list"} 免 task 探询流挡死在校验层）；run 臂缺/空 task
+    // 由 execute 同谓词前置拒绝（spawn_list_flow_reachable_and_override_pins）。
     assert!(
-        required.iter().any(|v| v == "task"),
-        "task 保持必填，required={required:?}"
+        !required.iter().any(|v| v == "task"),
+        "task 不得 required（挡死 list 免 task 流），required={required:?}"
     );
 }
 

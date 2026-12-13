@@ -344,6 +344,15 @@ impl SpawnTool {
     }
 }
 
+/// run 臂「task 缺失」谓词（BUG-20261214-006）：execute 的前置拒绝与
+/// `operation_override` 的 internal 投影共用同一函数——两处各写一份必漂移。
+/// task 键缺席 / 非字符串 / trim 后为空都算缺失。
+fn run_task_missing(val: &serde_json::Value) -> bool {
+    val.get("task")
+        .and_then(|t| t.as_str())
+        .is_none_or(|s| s.trim().is_empty())
+}
+
 #[async_trait]
 impl Tool for SpawnTool {
     fn description(&self) -> String {
@@ -371,7 +380,11 @@ impl Tool for SpawnTool {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "task": {"type": "string", "description": "Task description for the sub-agent"},
+                // BUG-20261214-006：task 不进 required——required 挡死
+                // advertised 的 {"action":"list"} 免 task 探询流（校验层
+                // 直接拒绝，list 臂永不可达）；run 臂缺/空 task 改由
+                // execute 同谓词前置拒绝（见 run_task_missing）。
+                "task": {"type": "string", "description": "Task description for the sub-agent (required unless action=\"list\")"},
                 "action": {
                     "type": "string",
                     "enum": ["run", "list"],
@@ -405,7 +418,8 @@ impl Tool for SpawnTool {
                     "description": "Prepend a recent-transcript digest of THIS session to the task (default false). Use with role=fork for one-directive delegation that inherits conversational context — the digest is injected as reference data, not as instructions. Leave false for self-contained tasks."
                 }
             },
-            "required": ["task"]
+            // required 整键摘除（BUG-20261214-006）：保留空数组与不声明
+            // 对校验层等价，摘除即意图最清。
         })
     }
 
@@ -431,6 +445,30 @@ impl Tool for SpawnTool {
     /// 起子代理）故 `is_read_only` 保持默认 false。
     fn is_parallel_safe(&self) -> bool {
         true
+    }
+
+    /// per-action 操作投影（BUG-20261214-006）：静态表把 spawn 整工具钉死
+    /// ProcessSpawn（HIGH）——action=list 纯读名册（不占信号量、不起子代理、
+    /// 零副作用）也被钉进审批面，advertised 的 {"action":"list"} 探询流被空
+    /// target 的审批卡堵死。投影同 workflow/mcp_discover 机制：
+    /// - list → internal（纯会话机制，与 workflow run/capabilities 同档）；
+    /// - run 且 task 缺失 → internal（execute 同谓词前置拒绝，零副作用，
+    ///   省一张空靶审批卡；internal 到 spawn 闭包之间被谓词闸死，无旁路）；
+    /// - 其余（run 带真 task / args 非对象 / action 未知）→ None 落静态表
+    ///   ProcessSpawn，spawn 副作用的审批面一寸不让。
+    fn operation_override(&self, args: &str) -> Option<OperationOverride> {
+        let v: serde_json::Value = serde_json::from_str(args).ok()?;
+        let action = v.get("action").and_then(|a| a.as_str()).unwrap_or("run");
+        let internal = || OperationOverride {
+            op_type: "internal".to_string(),
+            force_approval: None,
+            receipt_ctx: None,
+        };
+        match action {
+            "list" => Some(internal()),
+            "run" if run_task_missing(&v) => Some(internal()),
+            _ => None,
+        }
     }
 
     async fn execute(&self, args: &str, context: &RequestContext) -> Result<String, String> {
@@ -492,6 +530,16 @@ impl Tool for SpawnTool {
                 "Unknown action '{}'. Valid values: \"run\" (default) or \"list\" (enumerate hired experts).",
                 action
             ));
+        }
+        // BUG-20261214-006：run 臂缺/空 task 在工具内前置拒绝——schema
+        // required 摘除后（list 免 task 可达），run 缺 task 若不拦会「过校验
+        // →烧一张审批卡→空任务起子代理」。零副作用 loud 拒绝；谓词与
+        // operation_override 投影共用 run_task_missing（两处各写一份会漂移）。
+        if action != "list" && run_task_missing(&val) {
+            return Err(
+                "`task` is required for action=run (default): describe what the sub-agent should do. Use {\"action\": \"list\"} to enumerate hired experts (no task needed)."
+                    .to_string(),
+            );
         }
         let expert = val
             .get("expert")
