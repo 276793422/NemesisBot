@@ -25,8 +25,11 @@
 //! # FFI 纪律（roaming 三纪律同源，宿主侧装载器执行）
 //!
 //! - 插件持有 runtime 时 vtable/句柄静态存活（Box::leak，永不 unload）；
-//! - 宿主侧跨 FFI 调用一律 `spawn_blocking`，不卡 async executor 线程；
-//! - 宿主侧 FFI 边界 `catch_unwind`（插件 panic 转结构化错误，gateway 不倒）；
+//! - 宿主侧跨 FFI 调用一律 `spawn_blocking`（装载链同步段除外——gateway
+//!   启动装配上下文，毫秒级可容忍）；
+//! - 宿主侧 FFI 边界 `catch_unwind` 只罩宿主侧胶水——插件在 `extern "C"`
+//!   导出内 panic = 进程 abort（Rust ≥1.81 语义），宿主物理拦不住，插件
+//!   导出内部必须自带 catch_unwind（夹具/勾陈示范该纪律，BUG-20261214-013）；
 //! - 工具/UI/生命周期导出必须**线程安全**（P0.7 明示为契约义务）：宿主
 //!   多入口并发进同一 DLL——agent 面多会话并行 + UI 直调数据面/资源
 //!   服务面可与 agent 面同时调用；宿主不做运行期 FFI 全局串行化（仅
