@@ -94,6 +94,26 @@ pub fn validate(wf: &Workflow) -> Result<(), String> {
         }
     }
 
+    // BUG-20261213-047：transform 表达式装载期校验——支持集单一真相源
+    // SUPPORTED_TRANSFORM_EXPRESSIONS（nodes::control），未知表达式在装载
+    // 期点名校验失败，不再漂移到运行期才爆（出厂模板 normalize 实证：
+    // 首跑节点失败、整条 workflow 报废）。
+    for n in &wf.nodes {
+        if n.node_type != "transform" {
+            continue;
+        }
+        if let Some(expr) = n.config.get("expression").and_then(|v| v.as_str()) {
+            if !crate::nodes::SUPPORTED_TRANSFORM_EXPRESSIONS.contains(&expr) {
+                return Err(format!(
+                    "node {:?} unknown transform expression {:?} (supported: {})",
+                    n.id,
+                    expr,
+                    crate::nodes::SUPPORTED_TRANSFORM_EXPRESSIONS.join(", ")
+                ));
+            }
+        }
+    }
+
     // BUG-20261123-031：retry_count 必须有上限。无界 retry_count（手写/
     // 三方生成的 YAML `retry_count: 1000000000000`）让裸 CLI workflow run
     //（无 gateway 墙钟预算护栏）每节点退避自旋：退避 (attempt+1)*500ms

@@ -539,3 +539,57 @@ edges: []
     let wf = parse(yaml.as_bytes()).unwrap();
     assert_eq!(wf.name, "normal_wf");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261213-047：transform 表达式装载期校验（红→绿）
+// ---------------------------------------------------------------------------
+
+/// 未知 transform 表达式必须在装载期点名校验失败——漂移到运行期才会
+/// 让出厂模板首跑即败（normalize 实证）。
+#[test]
+fn test_validate_rejects_unknown_transform_expression() {
+    let mut node = make_node("t", "transform");
+    node.config.insert(
+        "expression".to_string(),
+        serde_json::Value::String("normalize".to_string()),
+    );
+    let wf = make_workflow("wf_bad_expr", vec![node]);
+    let err = validate(&wf).unwrap_err();
+    assert!(
+        err.contains("unknown transform expression") && err.contains("normalize"),
+        "装载期必须点名拒绝未知 transform 表达式: {err}"
+    );
+}
+
+/// 支持集内的表达式照常通过。
+#[test]
+fn test_validate_accepts_known_transform_expression() {
+    let mut node = make_node("t", "transform");
+    node.config.insert(
+        "expression".to_string(),
+        serde_json::Value::String("identity".to_string()),
+    );
+    let wf = make_workflow("wf_ok_expr", vec![node]);
+    assert!(validate(&wf).is_ok());
+}
+
+/// expression 缺席 = 缺省 identity 语义，不拒。
+#[test]
+fn test_validate_allows_missing_transform_expression() {
+    let node = make_node("t", "transform");
+    let wf = make_workflow("wf_no_expr", vec![node]);
+    assert!(validate(&wf).is_ok());
+}
+
+/// 非 transform 节点带 expression 键不受本闸约束（其它节点类型的
+/// config 契约独立）。
+#[test]
+fn test_validate_ignores_expression_on_non_transform_nodes() {
+    let mut node = make_node("s", "script");
+    node.config.insert(
+        "expression".to_string(),
+        serde_json::Value::String("whatever".to_string()),
+    );
+    let wf = make_workflow("wf_script_expr", vec![node]);
+    assert!(validate(&wf).is_ok());
+}

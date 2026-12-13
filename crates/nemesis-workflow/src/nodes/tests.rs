@@ -7247,3 +7247,32 @@ async fn test_http_node_body_read_healthy_path() {
     assert_eq!(result.output["body"].as_str(), Some("hello workflow"));
     assert_eq!(result.output["truncated"].as_bool(), Some(false));
 }
+
+/// BUG-20261213-047：SUPPORTED_TRANSFORM_EXPRESSIONS 常量与执行器 match
+/// 臂一致性钉——常量里每个表达式都必须真正可执行（不得含 unknown 拒收）。
+/// 装载期校验消费该常量：const 与执行器漂移 = 校验放行运行期炸。
+#[tokio::test]
+async fn test_supported_transform_expressions_const_matches_executor() {
+    let exec = TransformNodeExecutor;
+    for expr in crate::nodes::SUPPORTED_TRANSFORM_EXPRESSIONS {
+        let mut config = HashMap::new();
+        config.insert("expression".to_string(), serde_json::json!(expr));
+        if *expr == "regex_match" {
+            config.insert("arg".to_string(), serde_json::json!("a"));
+        }
+        let node = make_node("n1", "transform", config);
+        let result = exec
+            .execute(&node, &HashMap::new(), &empty_wf_ctx())
+            .await
+            .unwrap();
+        let not_unknown = result
+            .error
+            .as_ref()
+            .map(|e| !e.contains("unknown expression"))
+            .unwrap_or(true);
+        assert!(
+            not_unknown,
+            "SUPPORTED 常量成员 {expr:?} 被执行器拒为 unknown——const 与 match 臂漂移"
+        );
+    }
+}

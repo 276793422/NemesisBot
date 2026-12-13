@@ -3,7 +3,8 @@ description: |
   [进阶模板] 线性数据管道：extract → transform → load。
   演示要点：
   - 多节点通过 edges 串联（线性 DAG）
-  - transform 节点的 expression 字段控制行为（identity/passthrough 或任意标识）
+  - transform 节点的 expression 字段控制行为（identity/passthrough/trim/
+    json_extract 等内置集；未知标识 = 装载期校验失败）
   - is_terminal 标记最终输出节点
   - 上游节点的 output 会被合并到下游节点的 context
   测试方法：在画布页点 ▶ 运行，或在列表页点 💬 在 chat 页测试。
@@ -19,7 +20,7 @@ nodes:
   - id: transform
     node_type: transform
     config:
-      expression: normalize
+      expression: identity
   - id: load
     node_type: script
     config:

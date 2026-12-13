@@ -282,6 +282,18 @@ impl NodeExecutor for DelayNodeExecutor {
 ///   (`arg` = path, e.g. `data.user.name`); supports array index `data[0].id`
 /// - `regex_match` — apply a regex (`arg` = pattern); if the pattern has a
 ///   capture group, returns the first capture, otherwise the full match
+///
+/// BUG-20261213-047：支持集单一真相源（执行器 match 臂与装载期校验共用）。
+pub const SUPPORTED_TRANSFORM_EXPRESSIONS: &[&str] = &[
+    "identity",
+    "passthrough",
+    "trim",
+    "first_line",
+    "last_line",
+    "split_lines",
+    "json_extract",
+    "regex_match",
+];
 pub struct TransformNodeExecutor;
 
 #[async_trait]
