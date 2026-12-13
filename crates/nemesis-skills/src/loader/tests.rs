@@ -98,6 +98,90 @@ fn test_list_skills_priority_override() {
 }
 
 #[test]
+fn test_disabled_global_and_builtin_skills_hidden_from_list() {
+    // BUG-20261214-010：禁用过滤必须收口在三级扫描之后——旧形态只滤
+    // workspace 臂，global/builtin 臂的禁用技能仍入列表（而 load_skill
+    // 按名返回 None：列表可见、加载 not-found 供给面自相矛盾）。
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
+
+    let g_dir = global.path().join("g-skill");
+    fs::create_dir_all(&g_dir).unwrap();
+    fs::write(
+        g_dir.join("SKILL.md"),
+        "---\nname: g-skill\ndescription: Global\n---\nBody",
+    )
+    .unwrap();
+    let b_dir = builtin.path().join("b-skill");
+    fs::create_dir_all(&b_dir).unwrap();
+    fs::write(
+        b_dir.join("SKILL.md"),
+        "---\nname: b-skill\ndescription: Builtin\n---\nBody",
+    )
+    .unwrap();
+
+    let loader = SkillsLoader::new(
+        &workspace.path().to_string_lossy(),
+        &global.path().to_string_lossy(),
+        &builtin.path().to_string_lossy(),
+    );
+    // 基线：未禁用时两个都在列。
+    assert_eq!(loader.list_skills().len(), 2, "基线：未禁用全在列");
+
+    loader.seed_disabled(&["g-skill".to_string(), "b-skill".to_string()]);
+    let listed: Vec<String> = loader
+        .list_skills()
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+    assert!(
+        !listed.contains(&"g-skill".to_string()) && !listed.contains(&"b-skill".to_string()),
+        "禁用的 global/builtin 技能不得出现在列表面: {listed:?}"
+    );
+    assert!(loader.load_skill("g-skill").is_none());
+    assert!(loader.load_skill("b-skill").is_none());
+}
+
+#[test]
+fn test_disabled_workspace_skill_shadows_global_same_name() {
+    // BUG-20261214-010 联动臂：禁用名字下同名条目三源同隐（名字键控禁用
+    // 语义）——旧形态先滤 workspace 臂会让 global 同名条目漏进列表。
+    let workspace = test_tempdir();
+    let global = test_tempdir();
+    let builtin = test_tempdir();
+
+    for (root, desc) in [
+        (workspace.path().join("skills").join("dup-skill"), "Ws"),
+        (global.path().join("dup-skill"), "Global"),
+    ] {
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("SKILL.md"),
+            format!("---\nname: dup-skill\ndescription: {desc}\n---\nBody"),
+        )
+        .unwrap();
+    }
+
+    let loader = SkillsLoader::new(
+        &workspace.path().to_string_lossy(),
+        &global.path().to_string_lossy(),
+        &builtin.path().to_string_lossy(),
+    );
+    loader.seed_disabled(&["dup-skill".to_string()]);
+    let listed = loader.list_skills();
+    assert!(
+        listed.is_empty(),
+        "禁用名字下同名条目（workspace+global）都必须隐没: {:?}",
+        listed
+            .iter()
+            .map(|s| (s.name.clone(), s.source.clone()))
+            .collect::<Vec<_>>()
+    );
+    assert!(loader.load_skill("dup-skill").is_none());
+}
+
+#[test]
 fn test_load_skill_returns_content() {
     let workspace = test_tempdir();
     let global = test_tempdir();

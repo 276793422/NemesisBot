@@ -264,7 +264,6 @@ impl SkillsLoader {
             &mut skills,
             &HashSet::new(),
         );
-        skills.retain(|s| !disabled.contains(&s.name));
 
         // 2. Global skills - skipped if already present in workspace
         let workspace_names: HashSet<String> = skills
@@ -286,6 +285,13 @@ impl SkillsLoader {
             &mut skills,
             &existing_names,
         );
+
+        // BUG-20261214-010：禁用过滤必须收口在三级扫描全部完成之后——只滤
+        // workspace 臂会让 global/builtin 禁用技能漏进列表（load_skill 按名
+        // 返回 None = 列表可见、加载 not-found 供给面自相矛盾）；收口在末尾
+        // 还保证禁用的 workspace 条目继续占名遮蔽 global/builtin 同名条目
+        // （名字键控禁用语义：同名三源同隐）。
+        skills.retain(|s| !disabled.contains(&s.name));
 
         skills
     }
