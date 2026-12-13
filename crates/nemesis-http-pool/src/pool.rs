@@ -482,6 +482,10 @@ impl ConnectionPool {
         let n_raw = total.div_ceil(seg).max(1);
         let n = n_raw.min(8) as usize;
         let seg_eff = total.div_ceil(n as u64).max(1);
+        // BUG-20261213-038：帽 8 重算段长后尾部可能出现空段（start 越界的
+        // 反转区间，如 total=20/seg=2 → 第 8 段 (21,19)）——过滤掉，空段
+        // 覆盖零字节；不过滤则 want=end-start+1 在 debug 减法溢出 panic、
+        // release 包装成非法 Range 全下载失败。
         let mut pending: Vec<(u64, u64)> = (0..n as u64)
             .map(|i| {
                 (
@@ -489,6 +493,7 @@ impl ConnectionPool {
                     ((i + 1) * seg_eff).saturating_sub(1).min(total - 1),
                 )
             })
+            .filter(|(s, e)| s <= e)
             .collect();
 
         // 自适应分片轮（恶劣窗口实录驱动：52min 窗口里 8.3MB 长段活不过
