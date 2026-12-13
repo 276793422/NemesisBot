@@ -142,15 +142,19 @@ pub fn status(install_dir: &Path) -> anyhow::Result<StatusReport> {
 /// install` 走这里）。返回指纹（sha256 hex，卸载/查询按同一指纹对账）。
 pub fn cert_install(der: &[u8]) -> anyhow::Result<String> {
     let fp = certdata::fingerprint(der);
+    // 三面同构 = 块尾表达式形态（status() 同款）：windows/linux 臂块即
+    // 函数尾，android 臂 bail 发散——`return Ok(..)` 形态在本机面是函数
+    // 体末句（后续 cfg 块编译期缺席）触发 needless_return（BUG-20261213-039
+    // 批次顺带收口，BUG-20261213-015 用 cargo check 验证未过 clippy）。
     #[cfg(windows)]
     {
         windows::cert_install(der)?;
-        return Ok(fp);
+        Ok(fp)
     }
     #[cfg(target_os = "linux")]
     {
         linux::cert_install(der)?;
-        return Ok(fp);
+        Ok(fp)
     }
     // android face：尾块即函数尾（status() 同构形——恒 bail 后不留尾巴，
     // 否则 Ok(fp) unreachable + fp 视同未用，Daily android 腿警告清理）。
@@ -167,12 +171,12 @@ pub fn cert_uninstall(der: &[u8]) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         windows::cert_uninstall(der)?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
         linux::cert_uninstall(der)?;
-        return Ok(());
+        Ok(())
     }
     // android face：尾块即函数尾（cert_install 同构形，无 unreachable 尾巴）。
     #[cfg(not(any(windows, target_os = "linux")))]

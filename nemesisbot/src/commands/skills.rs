@@ -1041,6 +1041,17 @@ fn cmd_source_list(skills_cfg: &std::path::Path) -> Result<()> {
 /// [`detect_skill_structure`] 注释——原同步实现内部 reqwest::blocking 在
 /// run_command 的 runtime 上下文 drop 必 panic；现由 run() 的 block_in_place
 /// 臂驱动，内部全异步 client（显式 30s 超时 = blocking 默认语义）。
+/// GitHub 仓库验证 URL 构造单点（BUG-20261213-039）：full_repo 为
+/// owner/repo 两段形态——percent_encode_path 保 `/` 结构逐段编码，
+/// percent-encoding 过 nemesis_skills::url_enc 单一真相源
+/// （BUG-20261113-162 同族 CLI 旁路）。
+fn github_repo_api_url(full_repo: &str) -> String {
+    format!(
+        "https://api.github.com/repos/{}",
+        nemesis_skills::url_enc::percent_encode_path(full_repo)
+    )
+}
+
 async fn cmd_source_add(skills_cfg: &std::path::Path, url: &str) -> Result<()> {
     let (owner, repo) = parse_github_url(url)?;
     let full_repo = format!("{}/{}", owner, repo);
@@ -1048,7 +1059,7 @@ async fn cmd_source_add(skills_cfg: &std::path::Path, url: &str) -> Result<()> {
     println!("➕ Adding skill registry: {} ({})", repo, full_repo);
 
     // Verify repo exists via GitHub API (retry up to 3 times with 2s delay)
-    let api_url = format!("https://api.github.com/repos/{}", full_repo);
+    let api_url = github_repo_api_url(&full_repo);
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
