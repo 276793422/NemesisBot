@@ -540,6 +540,23 @@ pub(crate) fn summarize_advance_worthwhile(
     })
 }
 
+/// 全前缀 `history[..new_c]` 是否含可摘要轮（user/assistant 且不超单消息
+/// 上限）——与 [`summarize_prefix_owned`] 全量路径的超限守卫同谓词。
+/// BUG-20261213-048：无可摘要轮时摘要请求根本不会发起（瞬时 None），
+/// 调用方须按「未尝试」处理。
+pub(crate) fn prefix_has_summarizable_turn(
+    history: &[crate::types::ConversationTurn],
+    new_c: usize,
+    context_window: usize,
+) -> bool {
+    let max_msg_tokens = summarizer_max_msg_tokens(context_window);
+    let end = new_c.min(history.len());
+    history[..end].iter().any(|t| {
+        (t.role == "user" || t.role == "assistant")
+            && crate::session::estimate_tokens(&t.content) <= max_msg_tokens
+    })
+}
+
 /// 前的旧尾巴语义，现降级为回退路径：`compact_keep_recent_tokens = 0`
 /// （显式配置）时 `maybe_update_summary` 的逐字尾巴仍按「保留近
 /// [`K_TARGET`] 条」计算。默认路径（非 0）按 token 预算
@@ -1600,6 +1617,24 @@ impl AgentLoop {
         // true = 已进入摘要生成尝试。调用方（compact_session）据此把
         // 「无需压缩」与「摘要失败」分开上报，不再统一误报 LLM 失败。
         if new_c <= current_c || new_c == 0 {
+            return false;
+        }
+        // BUG-20261213-048：全量路径前缀无可摘要轮（边界只推到 system
+        // turn）= 未触达 LLM，按「未尝试」上报，不再误报摘要生成失败。
+        let takes_full_path = existing_summary.is_empty() || {
+            self.compact_state
+                .lock()
+                .get(session_key)
+                .is_some_and(|st| st.since_grounding >= COMPACT_GROUNDING_EVERY_ADOPTIONS)
+        };
+        if takes_full_path
+            && !prefix_has_summarizable_turn(
+                &history,
+                new_c,
+                self.current_context_window()
+                    .unwrap_or_else(|| instance.context_window()),
+            )
+        {
             return false;
         }
 

@@ -269,6 +269,82 @@ async fn compact_already_minimal_reports_noop_not_llm_failure() {
     assert!(!r3.contains("失败"), "got: {r3}");
 }
 
+// BUG-20261213-048：生产形态 history[0] 是 system turn（上方用例全部
+// `system_prompt: None`，从未覆盖）。一轮问答 = [system, user, assistant]
+// 是最常见的短会话：raw_c = len - SMALL_K_FORCE = 1，前缀只剩 system——
+// 无可摘要轮，根本没发起调用，此前却被当「已尝试」报 LLM 失败。
+// FailingLlmProvider：只要发生调用就必然走到「摘要生成失败」臂，
+// 「无需压缩」回执即零调用证明。
+fn one_round_loop(store: std::sync::Arc<crate::session::SessionStore>) -> AgentLoop {
+    let mut cfg = test_config();
+    cfg.system_prompt = Some("you are a test agent".to_string());
+    let mut al = AgentLoop::new(Box::new(FailingLlmProvider), cfg);
+    al.set_session_store(store.clone());
+    al
+}
+
+#[tokio::test]
+async fn compact_one_round_session_reports_noop_not_llm_failure() {
+    let store = std::sync::Arc::new(crate::session::SessionStore::new_in_memory());
+    let al = one_round_loop(store.clone());
+    let key = unique_key("oneround");
+    store.get_or_create(&key);
+    store.add_message(&key, "user", "hello");
+    store.add_message(&key, "assistant", "hi");
+    assert_eq!(
+        al.get_or_create_instance(&key).get_history().len(),
+        3,
+        "前提：[system, user, assistant]"
+    );
+
+    let r = al.compact_session(&key).await.unwrap();
+    assert!(r.contains("无需压缩"), "got: {r}");
+    assert!(!r.contains("失败"), "got: {r}");
+}
+
+// 同族第二形态：history 只剩 system turn（清空后的会话再 /compact）。
+#[tokio::test]
+async fn compact_system_only_history_reports_noop_not_llm_failure() {
+    let store = std::sync::Arc::new(crate::session::SessionStore::new_in_memory());
+    let al = one_round_loop(store.clone());
+    let key = unique_key("sysonly");
+    store.get_or_create(&key);
+    assert_eq!(
+        al.get_or_create_instance(&key).get_history().len(),
+        1,
+        "前提：[system]"
+    );
+
+    let r = al.compact_session(&key).await.unwrap();
+    assert!(r.contains("无需压缩"), "got: {r}");
+    assert!(!r.contains("失败"), "got: {r}");
+}
+
+// 返回值契约（上下文错误环消费）：前缀只剩 system = 无可推进内容 →
+// false（未触达 LLM），recovery 据此跳过注定同败的重呼；此前返回 true
+// 让错误环按「已尝试」重呼同上下文并虚记一次 retry。
+#[tokio::test]
+async fn force_compression_system_only_prefix_reports_not_attempted() {
+    let store = std::sync::Arc::new(crate::session::SessionStore::new_in_memory());
+    let al = one_round_loop(store.clone());
+    let key = unique_key("force048");
+    store.get_or_create(&key);
+    store.add_message(&key, "user", "hello");
+    store.add_message(&key, "assistant", "hi");
+
+    let instance = al.get_or_create_instance(&key);
+    let attempted = al.force_compression_opts(&instance, false, &key).await;
+    assert!(!attempted, "system-only 前缀必须报未尝试（无可摘要轮）");
+    // 对照臂：可折叠前缀非空时照常报已尝试（守卫不得过狠）。
+    store.add_message(&key, "user", "second question");
+    let instance = al.get_or_create_instance(&key);
+    let attempted = al.force_compression_opts(&instance, false, &key).await;
+    assert!(
+        attempted,
+        "len=4：前缀 [system, user] 含可摘要轮，必须真尝试"
+    );
+}
+
 // ---------- clear_session ----------
 
 #[tokio::test]
