@@ -115,8 +115,13 @@ fn downloaded_layer_loads_and_lookups() {
 /// 权威 helper，固定 `.tmp` 路径预置注入失效）：目标文件
 /// `pricing_custom.json` 本体预置为目录，helper 的 rename 落盘必失败
 ///（目录不可被文件 rename 替换）。
+///
+/// BUG-20261214-001 契约演化：读路径热载后「写盘失败冻结内存层」的旧
+/// 不变量升级为「内存 = 盘上真相」——目标路径被目录占位时，盘上该层
+/// 不可读（与重启后 open() 所见一致），读路径降级为空层 + warn；两次
+/// 被阻断的写操作本身仍响亮返回 Err（用户可见性不变）。
 #[test]
-fn custom_write_failure_keeps_memory_layer() {
+fn custom_write_failure_reports_err_and_reads_follow_disk() {
     let dir = temp_dir("custom_wr_fail");
     std::fs::create_dir_all(&dir).expect("mkdir");
     let store = crate::PricingStore::open(&dir).expect("open");
@@ -133,20 +138,23 @@ fn custom_write_failure_keeps_memory_layer() {
         .upsert_custom(entry("new-one", &[]))
         .expect_err("写盘被阻断应报错");
     assert!(!err.is_empty(), "错误信息不应为空");
+    // 热载契约：盘上该层不可读（目录占位）→ 读路径降级为空层，
+    // 与重启后 open() 所见一致；被阻断的 upsert 仍未落盘。
     assert_eq!(
         store.list_custom().len(),
-        1,
-        "upsert 写盘失败后内存自定义层必须保持原状（got err={err}）"
+        0,
+        "盘上层不可读时读路径降级为空（got err={err}）"
     );
-    assert_eq!(store.list_custom()[0].model_id, "keep-me");
 
-    let err = store
+    // 热载已把内存层降级为空 → remove 找不到目标走「没删东西」诚实臂
+    // （Ok(false)，不触盘）；目录占位仍保证该路径不可写。
+    let removed = store
         .remove_custom("keep-me")
-        .expect_err("写盘被阻断应报错");
-    assert!(!err.is_empty(), "错误信息不应为空");
+        .expect("空层 remove 诚实返回");
+    assert!(!removed, "空层 remove 应返回 false（无目标可删）");
     assert_eq!(
         store.list_custom().len(),
-        1,
-        "remove 写盘失败后内存自定义层必须保持原状（got err={err}）"
+        0,
+        "盘上层不可读时读路径保持降级空层"
     );
 }

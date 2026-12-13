@@ -304,3 +304,100 @@ fn downloaded_entry_count_gate_rejects_small_tables() {
         MIN_FILTERED_ENTRIES + 5
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261214-001：外部写者（CLI 独立进程 / 手编文件）改盘后，运行中
+// 实例的内存快照看不见——lookup/list 读路径必须按文件指纹热载。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn external_custom_write_is_visible_without_reopen() {
+    let (dir, store) = fresh_store("hotreload-custom");
+    // 下载层先有 testai-2.0（模拟此前 import/update）。
+    store
+        .replace_downloaded(vec![entry("testai-2.0", 2.0, 8.0)], Default::default())
+        .unwrap();
+    assert_eq!(
+        store.lookup("testai-2.0").unwrap().input_cost_per_million,
+        2.0
+    );
+    // 模拟 CLI 独立进程直写 pricing_custom.json（store 不经任何内存变更 API）。
+    let custom = vec![entry("testai-2.0", 1.0, 4.0)];
+    std::fs::write(
+        dir.join(super::CUSTOM_FILE),
+        serde_json::to_string(&custom).unwrap(),
+    )
+    .unwrap();
+    // 同一 store 实例必须看到外部写入（热载），自定义层赢优先级。
+    let p = store
+        .lookup("testai-2.0")
+        .expect("custom after external write");
+    assert_eq!(p.input_cost_per_million, 1.0);
+    assert_eq!(p.output_cost_per_million, 4.0);
+}
+
+#[test]
+fn external_custom_removal_falls_back_to_downloaded() {
+    let (dir, store) = fresh_store("hotreload-remove");
+    store.upsert_custom(entry("m1", 1.0, 1.0)).unwrap();
+    store
+        .replace_downloaded(vec![entry("m1", 2.0, 2.0)], Default::default())
+        .unwrap();
+    assert_eq!(store.lookup("m1").unwrap().input_cost_per_million, 1.0);
+    // 外部删掉 custom 文件 → 查表回落下载层。
+    std::fs::remove_file(dir.join(super::CUSTOM_FILE)).unwrap();
+    let p = store.lookup("m1").expect("download fallback");
+    assert_eq!(p.input_cost_per_million, 2.0);
+}
+
+#[test]
+fn external_corrupt_custom_degrades_to_downloaded() {
+    let (dir, store) = fresh_store("hotreload-corrupt");
+    store
+        .replace_downloaded(vec![entry("m1", 2.0, 2.0)], Default::default())
+        .unwrap();
+    // 外部写坏 custom 文件 → 该层按损坏降级忽略，查表回落下载层，不 panic。
+    std::fs::write(dir.join(super::CUSTOM_FILE), "not-json{{").unwrap();
+    let p = store
+        .lookup("m1")
+        .expect("download fallback on corrupt custom");
+    assert_eq!(p.input_cost_per_million, 2.0);
+    assert!(store.list_custom().is_empty());
+}
+
+// BUG-20261214-001 第二张脸：条目侧裸尾段匹配——CLI/WSAPI 用户按配置名
+// （provider/model）加的自定义条目，要能被裸名运行时模型命中；反向
+// （条目裸名、查询带前缀）同样命中（对齐内嵌表查询侧语义）。
+#[test]
+fn custom_qualified_entry_matches_bare_runtime_name() {
+    let (_dir, store) = fresh_store("bare-custom");
+    // 下载层有裸名条目（低价）——自定义带前缀条目（高价）必须压过它。
+    store
+        .replace_downloaded(vec![entry("testai-2.0", 2.0, 8.0)], Default::default())
+        .unwrap();
+    store
+        .upsert_custom(entry("test/testai-2.0", 1.0, 4.0))
+        .unwrap();
+    let p = store
+        .lookup("testai-2.0")
+        .expect("bare query hits qualified custom");
+    assert_eq!(p.input_cost_per_million, 1.0);
+    // 带前缀查询同样命中。
+    let p = store
+        .lookup("test/testai-2.0")
+        .expect("qualified query hits");
+    assert_eq!(p.input_cost_per_million, 1.0);
+}
+
+#[test]
+fn downloaded_bare_entry_matches_qualified_query() {
+    let (_dir, store) = fresh_store("bare-download");
+    // 下载层条目裸名（LiteLLM 原名），查询带配置前缀。
+    store
+        .replace_downloaded(vec![entry("deepseek-chat", 3.0, 3.0)], Default::default())
+        .unwrap();
+    let p = store
+        .lookup("deepseek/deepseek-chat")
+        .expect("qualified query hits bare download entry");
+    assert_eq!(p.input_cost_per_million, 3.0);
+}

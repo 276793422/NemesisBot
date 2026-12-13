@@ -51,26 +51,42 @@ struct Layers {
     custom_idx: HashMap<String, usize>,
     /// 自定义 alias → index into custom。
     custom_alias_idx: HashMap<String, usize>,
+    /// 自定义 model_id 的裸尾段（最后一段 `/` 后）→ index（条目侧
+    /// bare-suffix：CLI/WSAPI 用户按配置名 `provider/model` 加价，运行时
+    /// 模型名可能是裸 `model`——BUG-20261214-001 第二张脸）。
+    custom_bare_idx: HashMap<String, usize>,
     /// 下载表 model_id/alias → index。
     downloaded_idx: HashMap<String, usize>,
+    /// 下载表裸尾段 → index（同上）。
+    downloaded_bare_idx: HashMap<String, usize>,
 }
 
 impl Layers {
     fn rebuild(custom: Vec<ModelPricing>, downloaded: Option<Vec<ModelPricing>>) -> Self {
         let mut custom_idx = HashMap::new();
         let mut custom_alias_idx = HashMap::new();
+        let mut custom_bare_idx = HashMap::new();
         for (i, p) in custom.iter().enumerate() {
-            custom_idx.insert(p.model_id.clone(), i);
+            custom_idx.entry(p.model_id.clone()).or_insert(i);
             for a in &p.aliases {
-                custom_alias_idx.insert(a.clone(), i);
+                custom_alias_idx.entry(a.clone()).or_insert(i);
+            }
+            let bare = p.model_id.rsplit('/').next().unwrap_or(p.model_id.as_str());
+            if bare != p.model_id.as_str() {
+                custom_bare_idx.entry(bare.to_string()).or_insert(i);
             }
         }
         let mut downloaded_idx = HashMap::new();
+        let mut downloaded_bare_idx = HashMap::new();
         if let Some(entries) = &downloaded {
             for (i, p) in entries.iter().enumerate() {
                 downloaded_idx.entry(p.model_id.clone()).or_insert(i);
                 for a in &p.aliases {
                     downloaded_idx.entry(a.clone()).or_insert(i);
+                }
+                let bare = p.model_id.rsplit('/').next().unwrap_or(p.model_id.as_str());
+                if bare != p.model_id.as_str() {
+                    downloaded_bare_idx.entry(bare.to_string()).or_insert(i);
                 }
             }
         }
@@ -79,7 +95,9 @@ impl Layers {
             downloaded,
             custom_idx,
             custom_alias_idx,
+            custom_bare_idx,
             downloaded_idx,
+            downloaded_bare_idx,
         }
     }
 }
@@ -89,6 +107,12 @@ pub struct PricingStore {
     data_dir: PathBuf,
     layers: RwLock<Layers>,
     meta: RwLock<PricingMeta>,
+    /// 上次装载的层文件指纹（custom/downloaded mtime）。外部写者（CLI
+    /// `model prices add/remove/import` 是独立进程，只写文件）改盘后，
+    /// 读路径按指纹变化整体热载（BUG-20261214-001；同族先例 config mtime
+    /// 重读 / hooks 内容比对）。
+    loaded_fingerprint:
+        RwLock<Option<(Option<std::time::SystemTime>, Option<std::time::SystemTime>)>>,
 }
 
 impl PricingStore {
@@ -133,12 +157,83 @@ impl PricingStore {
             data_dir: data_dir.to_path_buf(),
             layers: RwLock::new(Layers::rebuild(custom, downloaded)),
             meta: RwLock::new(meta),
+            loaded_fingerprint: RwLock::new(Some(Self::current_fingerprint(data_dir))),
         })
     }
 
-    /// 分层查表（查表优先级：自定义 > 下载 > 内置）。匹配语义与
-    /// [`PricingTable::lookup`] 一致：model_id / alias / bare-suffix 四级。
+    /// 当前层文件指纹（custom/downloaded 的 mtime；缺文件 = None）。
+    fn current_fingerprint(
+        data_dir: &Path,
+    ) -> (Option<std::time::SystemTime>, Option<std::time::SystemTime>) {
+        let mtime = |name: &str| {
+            std::fs::metadata(data_dir.join(name))
+                .ok()
+                .and_then(|m| m.modified().ok())
+        };
+        (mtime(CUSTOM_FILE), mtime(DOWNLOADED_FILE))
+    }
+
+    /// 指纹变化则从盘整体重载（层文件是外部写者可改的真相源；解析失败
+    /// 按层降级，与 [`Self::open`] 同语义）。重载是整体重建——条目量级
+    /// 千级，重建廉价。
+    fn reload_if_changed(&self) {
+        let fp = Self::current_fingerprint(&self.data_dir);
+        let changed = {
+            let guard = match self.loaded_fingerprint.read() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            *guard != Some(fp)
+        };
+        if !changed {
+            return;
+        }
+        let custom = std::fs::read_to_string(self.data_dir.join(CUSTOM_FILE))
+            .ok()
+            .and_then(
+                |raw| match serde_json::from_str::<Vec<ModelPricing>>(&raw) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        tracing::warn!("[PricingStore] {CUSTOM_FILE} 损坏，忽略自定义层: {e}");
+                        None
+                    }
+                },
+            )
+            .unwrap_or_default();
+        let downloaded = std::fs::read_to_string(self.data_dir.join(DOWNLOADED_FILE))
+            .ok()
+            .and_then(
+                |raw| match serde_json::from_str::<Vec<ModelPricing>>(&raw) {
+                    Ok(v) if !v.is_empty() => Some(v),
+                    Ok(_) => None,
+                    Err(e) => {
+                        tracing::warn!("[PricingStore] {DOWNLOADED_FILE} 损坏，忽略下载层: {e}");
+                        None
+                    }
+                },
+            );
+        if let Ok(mut layers) = self.layers.write() {
+            *layers = Layers::rebuild(custom, downloaded);
+        }
+        // meta 文件同源热载（import/update 会改 fetched_at/source_url）。
+        if let Ok(mut meta) = self.meta.write() {
+            *meta = std::fs::read_to_string(self.data_dir.join(META_FILE))
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+        }
+        if let Ok(mut guard) = self.loaded_fingerprint.write() {
+            *guard = Some(fp);
+        }
+    }
+
+    /// 分层查表（查表优先级：自定义 > 下载 > 内置；层内 exact → alias →
+    /// 条目裸尾段）。条目侧 bare-suffix 对齐内嵌表的查询侧语义——
+    /// 用户按配置名加的自定义条目要能被裸名运行时模型命中
+    /// （BUG-20261214-001）。
     pub fn lookup(&self, model: &str) -> Option<ModelPricing> {
+        // BUG-20261214-001：读前热载——CLI 独立进程改盘对本实例立即可见。
+        self.reload_if_changed();
         let m = model.trim();
         if m.is_empty() {
             return None;
@@ -154,6 +249,14 @@ impl PricingStore {
                 return Some(layers.custom[i].clone());
             }
         }
+        if let Some(&i) = layers.custom_bare_idx.get(m) {
+            return Some(layers.custom[i].clone());
+        }
+        if m != bare
+            && let Some(&i) = layers.custom_bare_idx.get(bare)
+        {
+            return Some(layers.custom[i].clone());
+        }
         // 下载层。
         for key in [m, bare] {
             if let Some(&i) = layers.downloaded_idx.get(key)
@@ -161,6 +264,17 @@ impl PricingStore {
             {
                 return Some(entries[i].clone());
             }
+        }
+        if let Some(&i) = layers.downloaded_bare_idx.get(m)
+            && let Some(entries) = &layers.downloaded
+        {
+            return Some(entries[i].clone());
+        }
+        if m != bare
+            && let Some(&i) = layers.downloaded_bare_idx.get(bare)
+            && let Some(entries) = &layers.downloaded
+        {
+            return Some(entries[i].clone());
         }
         // 内置层（兜底，永在）。
         PricingTable::embedded().lookup(m).cloned()
@@ -211,6 +325,7 @@ impl PricingStore {
 
     /// 用户自定义条目（全量，UI 编辑列表用）。
     pub fn list_custom(&self) -> Vec<ModelPricing> {
+        self.reload_if_changed();
         self.layers
             .read()
             .map(|l| l.custom.clone())
@@ -219,11 +334,13 @@ impl PricingStore {
 
     /// 下载表条目（全量，`None` = 尚未下载过）。
     pub fn list_downloaded(&self) -> Option<Vec<ModelPricing>> {
+        self.reload_if_changed();
         self.layers.read().ok().and_then(|l| l.downloaded.clone())
     }
 
     /// 下载元数据快照。
     pub fn meta(&self) -> PricingMeta {
+        self.reload_if_changed();
         self.meta.read().map(|m| m.clone()).unwrap_or_default()
     }
 
@@ -240,6 +357,7 @@ impl PricingStore {
         let mut layers = self.layers.write().map_err(|e| e.to_string())?;
         *layers = Layers::rebuild(std::mem::take(&mut layers.custom), Some(entries));
         *self.meta.write().map_err(|e| e.to_string())? = meta;
+        self.refresh_fingerprint();
         Ok(())
     }
 
@@ -251,6 +369,7 @@ impl PricingStore {
         meta.fetched_at = Some(chrono::Local::now().timestamp());
         write_json_atomic(&self.data_dir.join(META_FILE), &meta)?;
         *self.meta.write().map_err(|e| e.to_string())? = meta;
+        self.refresh_fingerprint();
         Ok(())
     }
 
@@ -269,6 +388,7 @@ impl PricingStore {
         }
         write_json_atomic(&self.data_dir.join(CUSTOM_FILE), &custom)?;
         *layers = Layers::rebuild(custom, layers.downloaded.take());
+        self.refresh_fingerprint();
         Ok(())
     }
 
@@ -289,7 +409,16 @@ impl PricingStore {
         }
         write_json_atomic(&self.data_dir.join(CUSTOM_FILE), &custom)?;
         *layers = Layers::rebuild(custom, layers.downloaded.take());
+        self.refresh_fingerprint();
         Ok(true)
+    }
+
+    /// 进程内变更后的指纹刷新（自写自知道——免得下一次读路径把自己的
+    /// 落盘误判为外部变更再做一次冗余重载）。
+    fn refresh_fingerprint(&self) {
+        if let Ok(mut guard) = self.loaded_fingerprint.write() {
+            *guard = Some(Self::current_fingerprint(&self.data_dir));
+        }
     }
 }
 
