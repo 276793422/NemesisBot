@@ -1098,3 +1098,32 @@ fn installed_skips_link_entries_without_reading_target() {
         "界外 SKILL.md frontmatter 不得回灌 WSAPI 响应: {raw}"
     );
 }
+
+/// BUG-20261213-039 回归锁：GitHub 探测 URL 构造必须 percent-encoding
+/// （owner/repo 来自用户源 URL 解析，`#`/`?` 裸插值沦为 fragment/query
+/// 分隔符指向错误资源——BUG-20261113-162 同族 web handler 旁路）。
+#[test]
+fn github_detect_urls_percent_encode_user_segments() {
+    // `#` 沦为 fragment 分隔符的形态
+    assert_eq!(
+        super::github_contents_base_url("owner", "repo#x"),
+        "https://api.github.com/repos/owner/repo%23x/contents"
+    );
+    // `?` 沦为 query 分隔符的形态
+    assert_eq!(
+        super::github_raw_index_url("o", "r?y", "main"),
+        "https://raw.githubusercontent.com/o/r%3Fy/main/skills.json"
+    );
+    // 空格 / 非 ASCII（UTF-8 字节序）
+    assert_eq!(
+        super::github_contents_base_url("a b", "用户/r"),
+        // repo 尾段含 / 必须 component 编码（%2F→服务端 404 诚实拒绝）：
+        // 裸 / 会把请求改道到另一真实仓库的目录列表（162 危险形态）
+        "https://api.github.com/repos/a%20b/%E7%94%A8%E6%88%B7%2Fr/contents"
+    );
+    // 正常 slug 直通
+    assert_eq!(
+        super::github_contents_base_url("anthropics", "skills"),
+        "https://api.github.com/repos/anthropics/skills/contents"
+    );
+}

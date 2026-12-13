@@ -1352,6 +1352,32 @@ fn parse_github_url(url: &str) -> Result<(String, String), String> {
 /// 域：用户可配第三方源）。帽值 = nemesis-skills registry 单一真相源
 /// 16MB；blocking 响应经 [`nemesis_utils::http_cap::read_body_capped_blocking`]
 /// 读入过程中断。
+/// GitHub 探测 URL 构造单点（BUG-20261213-039）：owner/repo 来自用户源
+/// URL 解析（parse_github_url），裸插值时 `#`/`?` 沦为 fragment/query
+/// 分隔符指向错误资源——BUG-20261113-162 同族 web handler 旁路。
+/// percent-encoding 过 nemesis_skills::url_enc 单一真相源；owner/repo
+/// 逐段 component 语义（repo 尾段杂散 `/` 编码为 %2F → 服务端 404 诚实
+/// 拒绝，而非裸 `/` 改道到另一真实仓库的目录列表）。
+fn github_contents_base_url(owner: &str, repo: &str) -> String {
+    use nemesis_skills::url_enc::percent_encode_component;
+    format!(
+        "https://api.github.com/repos/{}/{}/contents",
+        percent_encode_component(owner),
+        percent_encode_component(repo)
+    )
+}
+
+/// raw 内容 URL 构造（BUG-20261213-039 同族）。
+fn github_raw_index_url(owner: &str, repo: &str, branch: &str) -> String {
+    use nemesis_skills::url_enc::percent_encode_component;
+    format!(
+        "https://raw.githubusercontent.com/{}/{}/{}/skills.json",
+        percent_encode_component(owner),
+        percent_encode_component(repo),
+        percent_encode_component(branch)
+    )
+}
+
 fn detect_skill_structure(owner: &str, repo: &str) -> Result<(String, String, String), String> {
     let branches = ["main", "master"];
     let client = reqwest::blocking::Client::builder()
@@ -1361,7 +1387,7 @@ fn detect_skill_structure(owner: &str, repo: &str) -> Result<(String, String, St
     const CAP: u64 = nemesis_skills::registry::MAX_API_JSON_BODY_BYTES;
 
     for branch in &branches {
-        let base_url = format!("https://api.github.com/repos/{}/{}/contents", owner, repo);
+        let base_url = github_contents_base_url(owner, repo);
 
         // Mode A: skills/{slug}/SKILL.md
         let skills_url = format!("{}/skills?ref={}", base_url, branch);
@@ -1387,7 +1413,13 @@ fn detect_skill_structure(owner: &str, repo: &str) -> Result<(String, String, St
 
             let mut has_skill_md = false;
             for dir in &skill_dirs {
-                let check_url = format!("{}/skills/{}/SKILL.md?ref={}", base_url, dir, branch);
+                // dir 来自远端响应——防御性同编码（BUG-20261213-039 单点纪律）。
+                let check_url = format!(
+                    "{}/skills/{}/SKILL.md?ref={}",
+                    base_url,
+                    nemesis_skills::url_enc::percent_encode_component(dir),
+                    branch
+                );
                 if let Ok(r) = client
                     .get(&check_url)
                     .header("User-Agent", "nemesisbot")
@@ -1409,10 +1441,7 @@ fn detect_skill_structure(owner: &str, repo: &str) -> Result<(String, String, St
         }
 
         // Mode C: skills.json
-        let index_url = format!(
-            "https://raw.githubusercontent.com/{}/{}/{}/skills.json",
-            owner, repo, branch
-        );
+        let index_url = github_raw_index_url(owner, repo, branch);
         if let Ok(resp) = client
             .get(&index_url)
             .header("User-Agent", "nemesisbot")

@@ -3330,3 +3330,28 @@ mod cov_b3 {
             .unwrap();
     }
 }
+
+/// BUG-20261213-039 回归锁：GitHub 仓库验证 URL 构造必须 percent-encoding
+/// （full_repo 来自用户源 URL 解析——BUG-20261113-162 同族 CLI 旁路；
+/// 两段形态走 path 语义保 `/` 结构逐段编码）。
+#[test]
+fn github_repo_api_url_percent_encodes_repo_segments() {
+    assert_eq!(
+        super::github_repo_api_url("anthropics/skills"),
+        "https://api.github.com/repos/anthropics/skills"
+    );
+    // `#`/`?` 沦为 fragment/query 分隔符的形态
+    assert_eq!(
+        super::github_repo_api_url("owner/repo#x"),
+        "https://api.github.com/repos/owner/repo%23x"
+    );
+    assert_eq!(
+        super::github_repo_api_url("owner/r?y"),
+        "https://api.github.com/repos/owner/r%3Fy"
+    );
+    // 非 ASCII slug（UTF-8 字节序）
+    assert_eq!(
+        super::github_repo_api_url("用户/repo"),
+        "https://api.github.com/repos/%E7%94%A8%E6%88%B7/repo"
+    );
+}
