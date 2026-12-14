@@ -98,24 +98,28 @@ fn main() {
     // rerun-if-changed 路径相对**包根**（nemesisbot/）而非仓库根——证书在
     // 仓库根 certs/ 下，必须带 ../ 前缀；否则密钥仪式落盘证书后不会触发
     // 重烧锚（无锚旧产物 stale 存活）。
-    println!("cargo:rerun-if-changed=../certs/root_cert.der");
+    // BUG-20261214-028：与下方 git 三路同纪律——逐路在场检查后才声明
+    //（certs/ 被裁的发行版形态声明缺席路径 = StaleItem(MissingFile) 恒
+    // dirty，BUG-20261207-041 语义；锚链路本身已用 Err→None 预期该形态，
+    // rerun 声明必须同口径）。
     let repo_root = Path::new(&manifest_dir).join("..");
+    let cert_path = repo_root.join("certs").join("root_cert.der");
+    if cert_path.exists() {
+        println!("cargo:rerun-if-changed={}", cert_path.display());
+    }
     let anchor = match std::env::var("NEMESIS_BUILD_ROOT_ANCHOR") {
         Ok(v) if !v.trim().is_empty() => Some(v.trim().to_string()),
-        _ => {
-            let cert = repo_root.join("certs").join("root_cert.der");
-            match std::fs::read(&cert) {
-                Ok(bytes) => {
-                    use sha2::{Digest, Sha256};
-                    let fp: String = Sha256::digest(&bytes)
-                        .iter()
-                        .map(|b| format!("{:02x}", b))
-                        .collect();
-                    Some(fp)
-                }
-                Err(_) => None,
+        _ => match std::fs::read(&cert_path) {
+            Ok(bytes) => {
+                use sha2::{Digest, Sha256};
+                let fp: String = Sha256::digest(&bytes)
+                    .iter()
+                    .map(|b| format!("{:02x}", b))
+                    .collect();
+                Some(fp)
             }
-        }
+            Err(_) => None,
+        },
     };
     match anchor {
         Some(a) => println!("cargo:rustc-env=NEMESIS_ROOT_ANCHOR={}", a),
@@ -230,8 +234,14 @@ fn main() {
 fn emit_features_manifest(manifest_dir: &str) {
     use std::fmt::Write as _;
 
-    println!("cargo:rerun-if-changed=../scripts/customize/features.toml");
     let toml_path = Path::new(manifest_dir).join("../scripts/customize/features.toml");
+    // BUG-20261214-028：逐路在场检查后才声明——下方已显式预期「customize
+    // 目录被裁」形态（缺 toml 写空清单不阻塞构建），该形态下无条件声明
+    // 缺席路径 = 恒 dirty（BUG-20261207-041 语义），与「不阻塞构建」意图
+    // 直接矛盾。正常仓 features.toml 入库恒在场，声明照常生效。
+    if toml_path.exists() {
+        println!("cargo:rerun-if-changed={}", toml_path.display());
+    }
     let Ok(raw) = std::fs::read_to_string(&toml_path) else {
         // 清单缺失：嵌入空清单（system.features 返回空数组），不阻塞构建。
         let out_dir = std::env::var("OUT_DIR").unwrap_or_default();
