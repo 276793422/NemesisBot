@@ -2410,6 +2410,258 @@ fn b13_cache_breakpoints_on_without_tools_marks_system_only() {
     assert_eq!(system.last().unwrap()["cache_control"]["type"], "ephemeral");
 }
 
+// ---------------------------------------------------------------------------
+// B2 第 3 断点（2026-12-13 滚动断点，官方 multi-turn 模式）：agent 侧每轮在
+// 最新 user 前重注 ephemeral 动态快照（digest，`<system-reminder>` 开头的
+// 字符串 content 消息）。快照之前的整个前缀 append-only 稳定——断点打在
+// digest **前一条**最近的 blocks 数组消息上，历史区从全价重算变增量计价。
+// ---------------------------------------------------------------------------
+
+/// digest 消息（agent 侧动态快照的 provider 入口形态：user 位字符串 content，
+/// 以 `<system-reminder>` 开头——识别锚）。
+fn b2_digest() -> Message {
+    Message::text(
+        "user",
+        "<system-reminder>\n# Current Time\n2026-12-13T00:00:00\n</system-reminder>",
+    )
+}
+
+/// 数组形态消息（Parts 纯文本 → blocks 数组——转换层确定性产物，字节恒定）。
+fn b2_array_message(text: &str) -> Message {
+    Message {
+        role: "user".to_string(),
+        content: crate::types::MessageContent::Parts(vec![crate::types::ContentPart::Text {
+            text: text.to_string(),
+        }]),
+        tool_calls: vec![],
+        tool_call_id: None,
+        timestamp: None,
+        reasoning_content: None,
+        extra: HashMap::new(),
+    }
+}
+
+fn b2_msg(role: &str, text: &str) -> Message {
+    Message::text(role, text)
+}
+
+/// 开启：断点打在 digest 前最近的数组消息尾块；digest 自身与之后的消息不
+/// 打（动态内容缓存不住）；system 尾断点照常。
+#[test]
+fn b2_third_breakpoint_lands_on_nearest_array_message_before_digest() {
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        cache_breakpoints: true,
+        ..Default::default()
+    });
+    // 历史：数组消息（历史轮 user 带图/Parts）→ 字符串 user → digest →
+    // 最新 user。
+    let messages = vec![
+        b2_msg("user", "Hi"),
+        b2_array_message("历史轮内容（数组形态）"),
+        b2_msg("user", "字符串形态历史轮"),
+        b2_digest(),
+        b2_msg("user", "最新问题"),
+    ];
+    let body =
+        provider.build_request_body(&messages, &b13_tools(), "claude-3", &ChatOptions::default());
+    let msgs = body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 5, "消息数不变（并块不发生：各消息独立）");
+    // 断点锚 = digest（index 3）之前最近的数组消息 = index 1。
+    let anchor = &msgs[1];
+    assert!(anchor["content"].is_array(), "锚必须是数组形态消息");
+    assert_eq!(
+        anchor["content"].as_array().unwrap().last().unwrap()["cache_control"]["type"],
+        "ephemeral",
+        "digest 前最近数组消息的尾块带断点"
+    );
+    // digest 与最新 user 不打断点（字符串形态也不包装）。
+    assert_eq!(
+        msgs[3]["content"].as_str().unwrap(),
+        "<system-reminder>\n# Current Time\n2026-12-13T00:00:00\n</system-reminder>",
+        "digest 字符串 content 逐字节不变"
+    );
+    assert!(msgs[3]["content"].as_str().is_some(), "digest 不包装成数组");
+    assert!(
+        body.to_string().matches("cache_control").count() == 2,
+        "恰好 2 个断点：tools 尾 + 消息区锚（fixture 无 system 消息）"
+    );
+}
+
+/// 无 digest（无快照注入的请求）不打消息断点——维持 tools+system 两断点。
+#[test]
+fn b2_no_digest_no_message_breakpoint() {
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        cache_breakpoints: true,
+        ..Default::default()
+    });
+    let messages = vec![
+        b2_msg("user", "Hi"),
+        b2_array_message("数组形态历史轮"),
+        b2_msg("user", "最新问题"),
+    ];
+    let body =
+        provider.build_request_body(&messages, &b13_tools(), "claude-3", &ChatOptions::default());
+    let msgs = body["messages"].as_array().unwrap();
+    for (i, m) in msgs.iter().enumerate() {
+        let blocks = m["content"].as_array();
+        if let Some(blocks) = blocks {
+            for (j, b) in blocks.iter().enumerate() {
+                assert!(
+                    b.get("cache_control").is_none(),
+                    "无 digest 时消息区不得有断点（msgs[{i}] block {j}）"
+                );
+            }
+        }
+    }
+    // tools 断点照常（fixture 无 system 消息，system 断点由 b13 系列钉）。
+    assert_eq!(
+        body["tools"].as_array().unwrap().last().unwrap()["cache_control"]["type"],
+        "ephemeral"
+    );
+}
+
+/// digest 前全是字符串消息（纯文本首轮形态）→ 扫描不到数组锚 → 不打消息
+/// 断点；字符串消息不被包装（包装改字节 = 下一轮前缀断裂，红线）。
+#[test]
+fn b2_no_array_anchor_before_digest_skips_message_breakpoint() {
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        cache_breakpoints: true,
+        ..Default::default()
+    });
+    let messages = vec![
+        b2_msg("user", "Hi"),
+        b2_digest(),
+        b2_msg("user", "最新问题"),
+    ];
+    let body = provider.build_request_body(&messages, &[], "claude-3", &ChatOptions::default());
+    let msgs = body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 3, "消息数不变");
+    for (i, m) in msgs.iter().enumerate() {
+        assert!(
+            m["content"].as_str().is_some(),
+            "字符串 content 不得被包装成数组（msgs[{i}]）"
+        );
+    }
+    assert!(
+        !msgs.iter().any(|m| m.to_string().contains("cache_control")),
+        "无数组锚时不打消息断点"
+    );
+}
+
+/// 扫描方向：digest 紧邻前是字符串消息时向前越过字符串找到最近数组消息
+/// （跳过 ≠ 停止）；断点落在数组消息而非字符串消息上。
+#[test]
+fn b2_scan_skips_string_messages_to_nearest_array_anchor() {
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        cache_breakpoints: true,
+        ..Default::default()
+    });
+    // 两条数组消息夹字符串：锚必须是**最近**的那条（index 2），不是最早的
+    // （index 0）——最早锚会缓存 digest 之后才注入的内容之间的大段动态。
+    let messages = vec![
+        b2_array_message("更早的数组轮"),
+        b2_msg("user", "字符串轮"),
+        b2_array_message("最近的数组轮"),
+        b2_msg("user", "紧邻字符串轮"),
+        b2_digest(),
+        b2_msg("user", "最新问题"),
+    ];
+    let body = provider.build_request_body(&messages, &[], "claude-3", &ChatOptions::default());
+    let msgs = body["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs[2]["content"].as_array().unwrap().last().unwrap()["cache_control"]["type"],
+        "ephemeral",
+        "锚 = digest 前最近的数组消息（index 2）"
+    );
+    assert!(
+        msgs[0]["content"][0].get("cache_control").is_none(),
+        "更早的数组消息不打（断点越靠后命中范围越大）"
+    );
+    assert!(
+        msgs[3]["content"].as_str().is_some(),
+        "紧邻 digest 的字符串消息不被包装也不打断点"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// F2 端点分派（2026-12-14）：滚动断点仅官方端点启用。GLM 实测（2026-12-14
+// 缓存命中率分析抓包 #34）证明官方「cache_control 键不参与前缀哈希」语义
+// 在 GLM 兼容端点不成立——滚动断点键被计入前缀，断点随 digest 前移时其后
+// 消息全价重算（39K 全价实证）。非官方端点只留 tools+system 两常驻断点。
+// ---------------------------------------------------------------------------
+
+/// 非官方端点（GLM 兼容网关）：digest 前有数组锚也不打消息区滚动断点；
+/// tools 尾常驻断点保留（GLM 无断点全 miss 画像只对官方手动断点语义成立，
+/// GLM 自动前缀缓存靠常驻锚点+自身行为接管消息区）。
+#[test]
+fn f2_non_official_base_skips_rolling_breakpoint() {
+    let provider = AnthropicProvider::new(AnthropicConfig {
+        base_url: "http://127.0.0.1:15721".to_string(),
+        cache_breakpoints: true,
+        ..Default::default()
+    });
+    let messages = vec![
+        b2_msg("user", "Hi"),
+        b2_array_message("历史轮内容（数组形态）"),
+        b2_digest(),
+        b2_msg("user", "最新问题"),
+    ];
+    let body =
+        provider.build_request_body(&messages, &b13_tools(), "claude-3", &ChatOptions::default());
+    let msgs = body["messages"].as_array().unwrap();
+    assert!(
+        !msgs.iter().any(|m| m.to_string().contains("cache_control")),
+        "非官方端点消息区不得有任何断点（滚动断点键计入 GLM 前缀=移动伤害）"
+    );
+    // tools 尾常驻断点照常（位置恒定，无移动伤害）。
+    assert_eq!(
+        body["tools"].as_array().unwrap().last().unwrap()["cache_control"]["type"],
+        "ephemeral",
+        "非官方端点 tools 尾断点保留"
+    );
+}
+
+/// `is_official_anthropic_base` 判定矩阵：空串=官方 lane 默认；官方 host
+/// 精确命中（含标准端口剥除、大小写不敏感）；非官方 host / 非标准端口 /
+/// 相似域名 / 路径形态一律 false。
+#[test]
+fn f2_official_base_detection_matrix() {
+    assert!(super::is_official_anthropic_base(""), "空串=官方默认 base");
+    assert!(super::is_official_anthropic_base(
+        "https://api.anthropic.com"
+    ));
+    assert!(super::is_official_anthropic_base(
+        "https://api.anthropic.com/v1"
+    ));
+    assert!(
+        super::is_official_anthropic_base("https://API.Anthropic.COM"),
+        "host 大小写不敏感"
+    );
+    assert!(
+        super::is_official_anthropic_base("https://api.anthropic.com:443"),
+        "官方标准端口剥除"
+    );
+    assert!(super::is_official_anthropic_base(
+        "http://api.anthropic.com:80"
+    ));
+    assert!(
+        !super::is_official_anthropic_base("http://127.0.0.1:15721"),
+        "中转/兼容网关非官方"
+    );
+    assert!(
+        !super::is_official_anthropic_base("https://api.anthropic.com:8443"),
+        "非标准端口=不同服务，不构成官方端点"
+    );
+    assert!(
+        !super::is_official_anthropic_base("https://api.anthropic.com.evil.example"),
+        "相似域名不命中"
+    );
+    assert!(
+        !super::is_official_anthropic_base("https://not-anthropic.com"),
+        "其他 host 非官方"
+    );
+}
+
 // ===========================================================================
 // base_url 构造期归一回归（2026-10-23）：preset 推断默认（anthropic/claude
 // 前缀，provider_resolver PROVIDER_PRESETS）带 `/v1` 尾缀，factory 原样传

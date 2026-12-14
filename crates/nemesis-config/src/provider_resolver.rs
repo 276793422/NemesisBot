@@ -372,16 +372,48 @@ pub fn normalize_stream_value(v: &serde_json::Value) -> Option<String> {
 }
 
 /// per-model 缓存断点提取：读模型条目 extra 的 `cache_breakpoints`。
-/// 缺省/非真值 = false（请求体零字节变化）。真值语义对齐 stream 键：布尔
-/// `true` / 字符串 "yes"/"true"（大小写不敏感）→ true；其余诚实忽略按关。
+/// 三态（B1，2026-12-13）：显式布尔 `true` / 字符串 "yes"/"true" →
+/// Some(true)；显式布尔 `false` / "no"/"false" → Some(false)；**缺省/其他
+/// 值 → None = 未设置**，由调用方按端点推断（官方 Anthropic 端点默认开，
+/// 中转站等默认关——B1 拍板）。真值语义对齐 stream 键（大小写不敏感）。
 fn extract_cache_breakpoints(
     extra: &std::collections::BTreeMap<String, serde_json::Value>,
-) -> bool {
-    extra
+) -> Option<bool> {
+    match extra
         .get("cache_breakpoints")
         .and_then(normalize_stream_value)
-        .as_deref()
-        == Some("yes")
+    {
+        Some(s) if s == "yes" => Some(true),
+        Some(s) if s == "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// B1 端点推断：该 api_base 是否指向 Anthropic 官方端点。空串（= lane
+/// 默认 base，官方）或 host 恰为 `api.anthropic.com` → true；其他（中转
+/// 站 / 自建代理 / 各家兼容网关）→ false（默认不开断点，请求体零字节
+/// 变化）。host 比较：剥 scheme、剥路径/查询、剥端口（端口不同 = 不同
+/// 服务，不构成官方端点）、大小写不敏感。
+pub(crate) fn is_official_anthropic_base(api_base: &str) -> bool {
+    let trimmed = api_base.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let host_part = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let host_no_path = host_part.split(['/', '?', '#']).next().unwrap_or("");
+    // 带端口：只有官方标准端口（443/80）按剥端口命中；其他端口 = 不同
+    // 服务，不构成官方端点（无端口时回落**本段**剥路径结果，不回落
+    // host_part——否则带路径形态整体判非官方）。
+    match host_no_path.rsplit_once(':') {
+        Some((h, port)) if port == "443" || port == "80" => {
+            h.eq_ignore_ascii_case("api.anthropic.com")
+        }
+        Some(_) => false,
+        None => host_no_path.eq_ignore_ascii_case("api.anthropic.com"),
+    }
 }
 
 /// per-model 请求体逃生舱提取（2026-11-09 extra_body 键，U1 强度翻译配套）：
@@ -418,7 +450,7 @@ fn resolve_from_model_config(mc: &ModelConfig) -> Result<ProviderResolution> {
         provider_name,
         model_name,
         api_key: resolve_api_key_value(&mc.api_key, &mc.model)?,
-        api_base,
+        api_base: api_base.clone(),
         proxy: mc.proxy.clone(),
         auth_method: mc.auth_method.clone(),
         connect_mode: mc.connect_mode.clone(),
@@ -429,7 +461,11 @@ fn resolve_from_model_config(mc: &ModelConfig) -> Result<ProviderResolution> {
         reasoning_effort: mc.reasoning_effort.clone(),
         timeout_secs: extract_timeout_secs(&mc.extra),
         stream_mode: extract_stream_mode(&mc.extra),
-        cache_breakpoints: extract_cache_breakpoints(&mc.extra),
+        // B1（2026-12-13）：显式键三态优先；缺省按端点推断——官方
+        // Anthropic 端点默认开（该 lane 消费手动断点，前置稳定块 + 历史
+        // 前缀可滚动命中），中转站等默认关（请求体与现网零字节差异）。
+        cache_breakpoints: extract_cache_breakpoints(&mc.extra)
+            .unwrap_or_else(|| is_official_anthropic_base(&api_base)),
         extra_body: extract_extra_body(&mc.extra),
     })
 }

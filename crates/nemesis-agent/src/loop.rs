@@ -832,6 +832,12 @@ pub struct AgentLoop {
     /// the old per-session hash map gated nothing and was removed — see
     /// skills_digest.rs module doc).
     skills_digest_state: std::sync::Arc<crate::skills_digest::DigestState>,
+    /// （2026-12-13 稳定上下文前置与缓存命中优化）skills 目录启动快照：
+    /// 首次 build 时懒记录的目录 digest。前置稳定块中的 skills 目录节与
+    /// 此快照逐字节相等 → 该节零字节（system#1 已有等价信息，去重）；
+    /// 不同 → 渲染「运行期更新」节（装卸技能可见）。OnceLock 语义 =
+    /// 会话内基线不随运行期变化漂移——变更检测始终对比启动时刻。
+    skills_startup_digest: std::sync::OnceLock<String>,
     /// 自学习铺路批次一（2026-11-24）：active 洞察注入段渲染闭包。
     /// 闭包形态而非类型依赖——forge 是本 crate 的**可选** feature，
     /// 直接依赖 nemesis-forge 类型会破坏裁剪；装配点（bot agent_factory，
@@ -1241,6 +1247,7 @@ impl AgentLoop {
             plan_present: parking_lot::RwLock::new(None),
             skills_loader: parking_lot::RwLock::new(None),
             skills_digest_state: std::sync::Arc::new(crate::skills_digest::DigestState::new()),
+            skills_startup_digest: std::sync::OnceLock::new(),
             insights_section_source: parking_lot::RwLock::new(None),
             knowledge_section_source: parking_lot::RwLock::new(None),
             dev_env_section_source: parking_lot::RwLock::new(None),

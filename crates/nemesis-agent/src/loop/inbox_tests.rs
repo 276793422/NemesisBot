@@ -451,8 +451,9 @@ fn hist_with_user(content: &str) -> Vec<crate::types::ConversationTurn> {
     ]
 }
 
-/// the snapshot is a USER-role message (no longer system), carrying the
-/// time/env section inside the <system-reminder> wrapper.
+/// the time/env snapshot is a USER-role message (no longer system), carrying
+/// the time/env section inside the <system-reminder> wrapper.（2026-12-14
+/// F1：时间节拆出为独立恒尾消息——快照 = 恒尾时间/环境快照消息。）
 #[test]
 fn test_snapshot_user_role_not_system() {
     let lp = snapshot_loop();
@@ -465,15 +466,20 @@ fn test_snapshot_user_role_not_system() {
     let m = lp.build_messages(&instance);
     let snap = m
         .iter()
-        .find(|x| x.content.starts_with("<system-reminder>"))
-        .expect("snapshot present");
+        .find(|x| x.content.contains("Current Time"))
+        .expect("time snapshot present");
     assert_eq!(snap.role, "user", "snapshot must be user-role (I2)");
-    assert!(snap.content.contains("Current Time"));
+    assert!(
+        m.last().map(|x| x.content.contains("Current Time")) == Some(true),
+        "time snapshot is the tail message (F1)"
+    );
 }
 
 /// within the same minute the snapshot does NOT re-inject (no second
 /// <system-reminder> message on the second build); the system prompt and
 /// all previously built messages stay byte-identical (append-only).
+/// （2026-12-14 F1）时间节拆出后 system-reminder 形态消息恒为两条：digest
+///（动态节，Runtime Mode 打头恒在）+ 恒尾时间/环境快照——计数断言 2。
 #[test]
 fn test_snapshot_time_changes_reinject_minimal() {
     let lp = snapshot_loop();
@@ -489,7 +495,10 @@ fn test_snapshot_time_changes_reinject_minimal() {
         .iter()
         .filter(|x| x.content.starts_with("<system-reminder>"))
         .count();
-    assert_eq!(count1, 1, "first build injects one snapshot");
+    assert_eq!(
+        count1, 2,
+        "first build injects digest + trailing time snapshot (F1)"
+    );
 
     // Same minute (same rendered timestamp): no NEW snapshot message.
     let m2 = lp.build_messages(&instance);

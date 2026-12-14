@@ -676,6 +676,9 @@ impl AgentLoop {
 
         let mut annotation = crate::replay::BuildAnnotation {
             digest_index: None,
+            stable_index: None,
+            branch_index: None,
+            time_index: None,
             history_len: turns.len(),
             summary_as_of: active_cache.map(|c| crate::replay::SummaryAsOf {
                 covers_up_to: c.covers_up_to,
@@ -689,11 +692,13 @@ impl AgentLoop {
             },
         };
 
-        // time/env becomes the FIRST section of the merged context
-        // snapshot (was a standalone system-role dyn_msg). Minute granularity:
-        // the timestamp truncates to the minute so a burst of calls within
-        // the same minute does not churn the digest (runtime-context
-        // snapshot discipline: identical content ⇒ no re-injection).
+        // （2026-12-14 缓存命中修复 F1）时间节从合并快照拆出为独立恒尾消息
+        //（组装处 extend 之后 push）——根因：GLM 实测（2026-12-14 缓存命中率
+        // 分析，31 调用抓包）digest 内嵌分钟时间节是前缀断裂主因之一：分钟
+        // 翻动 → digest 起点之后历史全价重算。拆出后请求间分叉点=恒尾时间
+        // 消息（上次请求末尾）→ 历史前缀恒命中，digest 只重计自身。
+        // 分钟粒度保留：恒尾位置使其翻动零缓存损失（其后无内容），粒度只
+        // 影响模型读到的稳定性。
         let now = chrono::Local::now()
             .format("%Y-%m-%d %H:%M (%A)")
             .to_string();
@@ -701,43 +706,45 @@ impl AgentLoop {
         let env_hint = "platform: windows\ndefault_shell: cmd\ntime_cmd: use `date /t` or `echo %date% %time%` or PowerShell `Get-Date`";
         #[cfg(not(target_os = "windows"))]
         let env_hint = "platform: unix\ndefault_shell: sh\ntime_cmd: use `date`";
-        // FT：Environment 快照注入工作区绝对路径——治「模型
-        // 不知道工作区在哪」的提示词半边（工具层相对路径锚定是另一半）。
-        // 路径整个会话不变 → 字节稳定纪律成立（不触发重注入）。
-        let mut snapshot_section = format!(
-            "# Current Time / Environment snapshot\n{}\n# Environment\n{}",
-            now, env_hint
-        );
-        if let Some(ref root) = *self.workspace_root.read()
-            && !root.as_os_str().is_empty()
-        {
-            snapshot_section.push_str(&format!("\nworkspace: {}", root.display()));
-        }
+        // 前置稳定块（2026-12-13 稳定上下文前置与缓存命中优化）：每轮重发的
+        // 合并快照里「用户不改且系统也不自己改」的稳定节搬到独立第 2 条
+        // system 消息（紧跟 system#1、压缩摘要/历史之前）——它们此前排在
+        // 合并快照第一节（含每轮变化的时间戳）之后，快照其后一切内容每轮
+        // 全价重算；前置到 system 区后 provider 前缀缓存可命中整个稳定块。
+        // 归属裁决（计划文档 2026-12-13）：前置 = Environment/extra_dirs/VM
+        // 注记/File References/untrusted 声明/dev_env/指令链/TIANGONG/
+        // workflow_edit/skills 目录（带启动快照去重）/tier 档位/Runtime
+        // Policy 三项/Pro paste_data；尾部 = 时间戳+取代注记/skills 变更
+        // 提醒/forge 洞察/惰性发现/Memory/外部变更/Open Files/WIP/mode/
+        // voice/用户画像/Pro external_channel/lazy schema。15/16（洞察/
+        // 画像）刻意留尾部——用户拍板不能会话内冻结；9/10（TIANGONG/
+        // 指令链）不冻结、放前面。
+        let mut stable_env_section = format!("# Environment\n{env_hint}");
         // 项目附加放行目录（2026-12-08）：直接把用户为本项目添加的 extra_dirs
-        // 写入每轮 # Environment 快照，让模型无需盲搜即可一次性定位目录；
-        // 放在消息区快照而非 system prompt，不破坏 prompt cache 断点；
-        // 非项目或无附加目录时为空串，逐字节零变化。
+        // 写入 Environment 节，让模型无需盲搜即可一次性定位目录。路径整个
+        // 会话不变 → 字节稳定。workspace 路径行删除（2026-12-13 去重）：
+        // system#1 的 ## Workspace 已含同一信息（ContextBuilder 渲染），
+        // 快照里重复一行每轮全价重算无收益。
         let extra_dirs = self.workspace_extra_dirs.read().clone();
         if !extra_dirs.is_empty() {
-            snapshot_section.push_str(&format_extra_dirs_snapshot(&extra_dirs));
+            stable_env_section.push_str(&format_extra_dirs_snapshot(&extra_dirs));
         }
         // VM 档执行环境注记（审计收口）：resolver 每 build 现查档位
         //（与 BackendRoutingExecutor 同源语义——切档下一轮即真），vm 档
         // 追加 guest 路径语义行，process 档空串不追加（字节不变，golden
-        // 快照不受扰）。常量文本跨轮稳定，cache 前缀不受损。
+        // 快照不受扰）。常量文本跨轮稳定。
         let mut is_vm_exec_env = false;
         if let Some(resolver) = self.exec_env_resolver.read().as_ref() {
             let note = resolver();
             if !note.is_empty() {
                 is_vm_exec_env = true;
-                snapshot_section.push_str(&format!("\n{note}"));
+                stable_env_section.push_str(&format!("\n{note}"));
             }
         }
         // 文件引用规范（2026-11-14 BUG 提示词半边）：LLM 列界外目录时
         // 习惯转述裸文件名，前端链接按工作区相对解析必败 → 祖先回退误导。
-        // 规则钉进每轮快照（常量文本跨轮稳定，字节纪律成立不触发重注入；
-        // 注入点在对话历史后 = prompt cache 前缀不受损）。
-        snapshot_section.push_str(
+        // 规则钉进前置块（常量文本跨轮稳定）。
+        stable_env_section.push_str(
             "\n# File References\n\
              - 工作区内文件：用相对路径引用。\n\
              - 工作区外文件：必须用完整绝对路径（如 C:/path/file.md），相对路径或裸文件名无法被前端链接解析。\n\
@@ -745,12 +752,13 @@ impl AgentLoop {
         );
         // （2026-11-19 安全图谱批） 内容隔离边界声明——告知模型
         // <untrusted_content> 标记语义（chat_guard::UNTRUSTED_DECLARATION，
-        // 常量文本跨轮字节稳定，cache 纪律成立）。开关关时不注入——
-        // 声明与实际包裹行为一致，不撒谎。
+        // 常量文本跨轮字节稳定）。开关关时不注入——声明与实际包裹行为
+        // 一致，不撒谎。
         if self.current_untrusted_wrap() {
-            snapshot_section.push_str(chat_guard::UNTRUSTED_DECLARATION);
+            stable_env_section.push_str(chat_guard::UNTRUSTED_DECLARATION);
         }
-        snapshot_section.push_str("\n(本快照取代之前的时间/环境快照)");
+        // （2026-12-14 F1）原尾部时间戳节已拆出为独立恒尾消息（time_
+        // snapshot_msg，组装处构造）——动态快照不再内嵌每轮必变的时间戳。
 
         // /（多模态）：turn → 请求消息统一走 `turn_to_request_message`
         // （与 replay 重建共用；image_refs 每轮水合重读，失效 → 占位文本）。
@@ -780,49 +788,101 @@ impl AgentLoop {
         // changed, which is what preserves the provider prefix. Sections
         // re-read from disk each build, so file touches are picked up
         // naturally ('s invalidate call is a structural no-op).
-        let context_digest_msg: Option<LlmMessage> = {
+        // （2026-12-13 稳定上下文前置与缓存命中优化）三层注入拆分：
+        //
+        //   stable_msg   —— 前置稳定块：独立第 2 条 system 消息（messages[1]，
+        //                  system#1 之后、压缩摘要/历史之前）。装「用户不改且
+        //                  系统也不自己改」的稳定节——指令链/TIANGONG/dev_env/
+        //                  tier/Runtime Policy 三行/Pro paste_data/skills 目录
+        //                  （启动快照去重）。此前它们排在合并快照（含每轮变化
+        //                  的时间戳）之后、且位于历史之后 → 每轮全价重算；
+        //                  前置后落进 provider 前缀缓存覆盖区（anthropic lane
+        //                  收进 system[]），大块指令链从每轮全价变缓存命中。
+        //   branch_msg   —— Branch Context 独立消息（messages[2]，role=
+        //                  snapshot_role，不包帧——拍板形态）。内容落盘在
+        //                  会话 sidecar meta（branch_summary），写定后不变
+        //                  ⇒ 字节稳定。
+        //   context_digest_msg —— 动态快照（原合并消息瘦身版；包装/role/
+        //                  注入位置不变）：时间戳+取代注记打头、动态节跟随。
+        //                  时间戳之后的尾部内容本来就缓存不住，动态节留尾部
+        //                  零额外成本。
+        //
+        // 三层均每 build 重渲（磁盘=真相），字节稳定纪律不变；历史节选区
+        //（指令链/TIANGONG）与动态节逐节迁移，节内渲染代码不动（trust
+        // 三分闸/逃逸/注释原样）。
+        let (stable_msg, branch_msg, context_digest_msg): (
+            Option<LlmMessage>,
+            Option<LlmMessage>,
+            Option<LlmMessage>,
+        ) = {
             let loader = self.skills_loader.read().clone();
             let ws_root = self.workspace_root.read().clone();
-            // Build the merged content: time/env snapshot + skills
-            // section (if any) + workspace instructions section (if any).
-            // The snapshot is ALWAYS present (time always renders), so the
-            // merged message exists for every session.
-            let mut sections: Vec<String> = vec![snapshot_section.clone()];
-            if let Some(ref l) = loader {
-                let infos = l.list_skills();
-                if !infos.is_empty() {
-                    let catalog = crate::skills_digest::catalog_from_skills_infos(&infos);
-                    let rendered = crate::skills_digest::render_skills_digest(&catalog);
-                    sections.push(crate::skills_digest::digest_message(&rendered));
-                }
-                // P2-1（2026-11-19）：技能集变更提醒——会话
-                // 首启=落基线零提醒；装/卸后下一轮一行「+x/-y」；无变化
-                // None 零字节（cache 纪律：提醒只在变化轮出现，而那轮目
-                // 录字节本来就变，零额外失效）。空目录也过闸：0→N 装 /
-                // N→0 卸两臂都值得提醒（卸空时目录节本身消失，提醒行是
-                // 唯一信号）。session_key None（旧签名/兼容路径）落 ""
-                // 键自成一基线，与会话互不串扰。
-                let names: Vec<String> = infos.iter().map(|s| s.name.clone()).collect();
-                if let Some(reminder) = self
-                    .skills_digest_state
-                    .change_reminder(session_key.unwrap_or(""), &names)
-                {
-                    sections.push(reminder);
-                }
-            }
-            // 自学习铺路批次一（2026-11-24）：active 洞察常驻段（forge
-            // 台账 <workspace>/forge/insights.json）。闭包缺席（headless/
-            // 测试/forge 裁剪装配）或台账空/损坏 fail-closed = 段缺席零
-            // 字节（cache 纪律）；每 build 从盘重渲，文件不变 ⇒ 输出字节
-            // 不变（与 skills digest 同款字节稳定语义）。渲染异常不炸
-            // loop（闭包内部已吞错降级 None）。
-            if let Some(section) = self
-                .insights_section_source
+            // 一次取技能清单：稳定块（目录去重）与动态块（变更提醒）共用。
+            let skills_infos = loader.as_ref().map(|l| l.list_skills()).unwrap_or_default();
+            // 共享运行时状态（稳定块 Runtime Policy 三行 + 动态块 mode/voice
+            // 都要读；一次计算两处消费，逐 build 现读——热切下一轮生效不变）。
+            #[cfg(feature = "security")]
+            let guardian_on = self
+                .security
+                .security_plugin
+                .as_ref()
+                .is_some_and(|p| p.judge().is_some());
+            #[cfg(not(feature = "security"))]
+            let guardian_on = false;
+            let approval_on = *self.interactive_approval.read();
+            let tier_now = *self.tier.read();
+            // （devtool-upgrade）：模式进快照——Plan 时模型当轮就
+            // 能读到「不许改文件」，与供给/分发双闸互补（提醒是软约束）。
+            let mode_now = self.mode();
+            // plan 放行目录动态写入（统一定义 plan_products_dir_for——
+            // 绑定会话 = <session_home>/plans，项目会话 = <agent_home>/plans，
+            // 主会话 = <workspace>/plans）。静态旧文案「plans/」会把项目
+            // 会话的模型引向已禁写的项目目录 plans/，必吃一次拒绝回灌才能
+            // 自纠。session_key 缺席（系统消息）= loop 级回落。
+            let plan_dir_line = (match session_key {
+                Some(sk) => self.plan_products_dir_for(sk),
+                None => self.plan_products_dir(),
+            })
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "plans/".to_string());
+            let mode_line = match mode_now {
+                crate::types::AgentMode::Plan => format!(
+                    "plan（PLAN mode: do not modify files. Present your plan as text; write_file under {plan_dir_line} is the only write allowed. User can switch back with /build.）"
+                ),
+                crate::types::AgentMode::Build => "build（正常全量工具）".to_string(),
+            };
+            // 语音 realtime：语音对话模式提示词。热态经
+            // voice_prompt Arc<AtomicBool>（gateway `set_voice_prompt` 注入，
+            // `chat_config_set` 改内存热态即被下轮读到）。
+            let voice_prompt_on = self
+                .voice_prompt
                 .read()
                 .as_ref()
-                .and_then(|source| source())
-            {
-                sections.push(section);
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
+
+            // ============ 前置稳定块（缓存命中优化主收益面）============
+            // 节序：Environment（env_hint+extra_dirs+VM 注记+File References+
+            // untrusted 声明）→ skills 目录（启动快照去重）→ dev_env → 指令链
+            // → TIANGONG → workflow_edit → tier 档位 → Runtime Policy 三行 →
+            // Pro paste_data。forge 洞察/用户画像刻意不在——用户拍板不能会话
+            // 内冻结（否则会话内 LLM 永远无法更了解用户）。
+            let mut stable_sections: Vec<String> = vec![stable_env_section];
+            // skills 目录（启动快照去重）：system#1 已有 ## Loaded Skills
+            // （ContextBuilder bullet 形态）——当前目录与启动快照逐字节相等 →
+            // 本节零字节（去重）；中途装卸过技能 → 渲染完整当前目录 + 更新
+            // 注记（变更可见，同时取代 system#1 的陈旧 bullet）。基线 = 本
+            // loop 首次 build 懒记录（OnceLock，含空目录基线——0→N 装也能
+            // 出更新节），会话内不漂移；loader 缺席不取基线（此后接入时首
+            // build 即基线，无假更新——已知极小窗口诚实边界见计划文档）。
+            let skills_catalog = crate::skills_digest::catalog_from_skills_infos(&skills_infos);
+            let skills_rows = crate::skills_digest::render_skills_digest(&skills_catalog);
+            let skills_startup = self
+                .skills_startup_digest
+                .get_or_init(|| skills_rows.clone());
+            if !skills_rows.is_empty() && skills_rows != *skills_startup {
+                stable_sections.push(format!(
+                "# Available Skills（运行期更新）\n{skills_rows}\n(以上是当前技能目录——与本会话启动时的快照不同（中途装卸过技能），以此为准。)"
+            ));
             }
             // 本机开发环境工具链资源库（`config.dev_env.json`，mtime 热缓存）：
             // 属本机用户可信资源配置，不受外部仓库 `InstructionTrust::Isolated` 过滤；
@@ -834,6 +894,40 @@ impl AgentLoop {
                     .read()
                     .as_ref()
                     .and_then(|source| source())
+            {
+                stable_sections.push(section);
+            }
+
+            // ============ 动态快照（每轮变化，留在尾部）============
+            // （2026-12-14 F1）时间节已拆出为独立恒尾消息——此处各节只在
+            // 有内容时出现（字节稳定纪律：无变化轮 = 与上一轮逐字节一致）。
+            let mut sections: Vec<String> = Vec::new();
+            // P2-1（2026-11-19）：技能集变更提醒——会话
+            // 首启=落基线零提醒；装/卸后下一轮一行「+x/-y」；无变化
+            // None 零字节（cache 纪律：提醒只在变化轮出现，而那轮目
+            // 录字节本来就变，零额外失效）。空目录也过闸：0→N 装 /
+            // N→0 卸两臂都值得提醒（卸空时目录节本身消失，提醒行是
+            // 唯一信号）。session_key None（旧签名/兼容路径）落 ""
+            // 键自成一基线，与会话互不串扰。
+            let skill_names: Vec<String> = skills_infos.iter().map(|s| s.name.clone()).collect();
+            if let Some(reminder) = self
+                .skills_digest_state
+                .change_reminder(session_key.unwrap_or(""), &skill_names)
+            {
+                sections.push(reminder);
+            }
+            // 自学习铺路批次一（2026-11-24）：active 洞察常驻段（forge
+            // 台账 <workspace>/forge/insights.json）。闭包缺席（headless/
+            // 测试/forge 裁剪装配）或台账空/损坏 fail-closed = 段缺席零
+            // 字节（cache 纪律）；每 build 从盘重渲，文件不变 ⇒ 输出字节
+            // 不变（与 skills digest 同款字节稳定语义）。渲染异常不炸
+            // loop（闭包内部已吞错降级 None）。留尾部（2026-12-13 拍板：
+            // 洞察不能会话内冻结）。
+            if let Some(section) = self
+                .insights_section_source
+                .read()
+                .as_ref()
+                .and_then(|source| source())
             {
                 sections.push(section);
             }
@@ -866,7 +960,8 @@ impl AgentLoop {
                                 rendered
                             );
                         }
-                        sections.push(rendered);
+                        // （2026-12-13 前置迁移）指令链节 → 前置稳定块。
+                        stable_sections.push(rendered);
                     }
                 }
             }
@@ -903,7 +998,8 @@ impl AgentLoop {
                         } else {
                             section
                         };
-                    sections.push(section);
+                    // （2026-12-13 前置迁移）TIANGONG 声明节 → 前置稳定块。
+                    stable_sections.push(section);
                 }
             }
             // (devtool-upgrade): lazily discovered sub-directory
@@ -998,26 +1094,19 @@ impl AgentLoop {
                 .get(session_key.unwrap_or(""))
                 .cloned();
             if let Some(target) = wf_edit_target {
-                sections.push(self.render_workflow_edit_section(&target));
+                // （2026-12-13 前置迁移）workflow_edit 节 → 前置稳定块
+                //（编辑会话内定义 YAML 相对稳定；变更一次性打断缓存尾部
+                // 之后自动重建，换取轮内多次 build 的命中）。
+                stable_sections.push(self.render_workflow_edit_section(&target));
             }
-            // /：分支前情提要（Branch Context）。fork 遗弃
-            // 后缀 ≥3 轮时由 small_model 生成的六节结构化摘要，落盘在新
-            // 会话 sidecar meta 的 branch_summary 字段；这里每次构建重读注入
-            // （内容写定后不变 ⇒ 字节稳定；meta 无摘要/摘要为空 = 无
-            // section，与既有节的字节稳定纪律同形）。session_key=None
-            // （旧签名兼容路径）不注入。内容随既有 InjectionRecord 台账
-            // 落账 → replay 一致（同 /workflow_edit 机制）。rewind 已于
+            // /：分支前情提要（Branch Context）已上移为独立消息
+            // （2026-12-13 缓存命中优化）：fork 遗弃后缀 ≥3 轮时由
+            // small_model 生成的六节结构化摘要，落盘在新会话 sidecar meta
+            // 的 branch_summary 字段；内容/闸（session_key None 不注入、
+            // meta 无摘要/摘要为空不注入）逐字节保持，见块尾 branch_msg
+            // 构造——role=snapshot_role、不包帧、messages[2]。rewind 已于
             // 2026-11-24 撤除生成并 purge 已有（删除语义：已删内容衍生物
             // 不回流模型上下文）。
-            if let Some(sk) = session_key
-                && let Some(meta) = crate::chat_log::read_session_meta_full(sk)
-                && let Some(summary) = meta.branch_summary
-                && !summary.trim().is_empty()
-            {
-                sections.push(format!(
-                    "# Branch Context（分支前情提要）\n{summary}\n\n(以上是本会话建立时被遗弃部分的结构化前情提要——那些内容不在本会话上下文里，供理解背景用；其中未完成事项与结论供参考，勿当作已确认事实。)"
-                ));
-            }
             // wip 侧车「中断现场恢复」节（批二 A，2026-11-22）：上一 turn
             // 被硬杀（gateway 重启/崩溃）时，turn 起点消费暂存的执行现场
             // （逐事件事实记录）整 turn 注入。peek 语义——同一 turn 多轮
@@ -1029,59 +1118,9 @@ impl AgentLoop {
             {
                 sections.push(crate::wip_journal::render_injection_section(&scene));
             }
-            // (refinement): runtime policy facts as the LAST section.
-            // All three inputs are plain state rendered without clocks —
-            // deterministic (same state ⇒ identical bytes, so the merged
-            // message stays byte-stable between turns and the historical
-            // prefix before it is untouched either way):
-            //   approval — live wiring flag (gateway sets after attaching
-            //     the desktop popup adapter);
-            //   guardian — live judge presence on the security plugin
-            //     (feature-off builds render "off");
-            //   model_tier — the live capability tier (auto re-resolves on
-            //     config reload; the snapshot picks the new value up at the
-            //     next build).
-            #[cfg(feature = "security")]
-            let guardian_on = self
-                .security
-                .security_plugin
-                .as_ref()
-                .is_some_and(|p| p.judge().is_some());
-            #[cfg(not(feature = "security"))]
-            let guardian_on = false;
-            let approval_on = *self.interactive_approval.read();
-            let tier_now = *self.tier.read();
-            // （devtool-upgrade）：模式进快照——Plan 时模型当轮就
-            // 能读到「不许改文件」，与供给/分发双闸互补（提醒是软约束）。
-            let mode_now = self.mode();
-            // plan 放行目录动态写入（统一定义 plan_products_dir_for——
-            // 绑定会话 = <session_home>/plans，项目会话 = <agent_home>/plans，
-            // 主会话 = <workspace>/plans）。静态旧文案「plans/」会把项目
-            // 会话的模型引向已禁写的项目目录 plans/，必吃一次拒绝回灌才能
-            // 自纠。session_key 缺席（系统消息）= loop 级回落。
-            let plan_dir_line = (match session_key {
-                Some(sk) => self.plan_products_dir_for(sk),
-                None => self.plan_products_dir(),
-            })
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "plans/".to_string());
-            let mode_line = match mode_now {
-                crate::types::AgentMode::Plan => format!(
-                    "plan（PLAN mode: do not modify files. Present your plan as text; write_file under {plan_dir_line} is the only write allowed. User can switch back with /build.）"
-                ),
-                crate::types::AgentMode::Build => "build（正常全量工具）".to_string(),
-            };
-            // 语音 realtime：语音对话模式提示词。热态经
-            // voice_prompt Arc<AtomicBool>（gateway `set_voice_prompt` 注入，
-            // `chat_config_set` 改内存热态即被下轮读到）；true 且 tier≠mini
-            // （计划 §七-5：mini 档跳过只走兜底）才渲染 section。
-            // 关 = 无 section = prompt 字节不变 cache 不动；内容纯状态派生
-            // → 字节稳定；随 InjectionRecord 台账回放一致（同机制）。
-            let voice_prompt_on = self
-                .voice_prompt
-                .read()
-                .as_ref()
-                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
+            // （2026-12-13 前置迁移）guardian/approval/tier/mode/plan_dir/
+            // mode_line/voice_prompt 七项共享状态已上移到块头一次计算
+            // （稳定块 Runtime Policy 三行与动态块 mode/voice 两处消费）。
             if voice_prompt_on && tier_now != nemesis_types::capability::ModelTier::Mini {
                 sections.push(
                     "# Voice Dialogue Mode（语音对话）\n当前处于语音对话模式：你的回复将被朗读给用户听。\n- 用口语化的短句回复，避免书面腔和长段落\n- 不要使用 markdown（标题、列表、粗体、表格等符号念不出来）\n- 代码、链接、长列表用一句话概括（例如「完整代码我放在了回复里，请在屏幕上查看」）\n(以上是宿主按语音对话开关注入的模式提示，非用户发言。)".to_string(),
@@ -1099,14 +1138,19 @@ impl AgentLoop {
             // E 线动态注入：tier 档位段——每轮从 live tier 渲染
             // （`check_config_reload` 热切后下轮即生效，原 build 时冻结会滞后
             // 到重启）。纯状态派生字节稳定；Standard 档 = 零字节无 section。
+            // （2026-12-13 前置迁移）→ 前置稳定块。
             let tier_section = crate::context::prompt_profile_section(
                 crate::context::PromptProfile::from_tier(tier_now),
             );
             if !tier_section.is_empty() {
-                sections.push(tier_section);
+                stable_sections.push(tier_section);
             }
-            sections.push(format!(
-                "# Runtime Policy\napproval: {}\nguardian: {}\nmodel_tier: {}\nmode: {}\n(当前审批/守护/模型档位/工作模式运行时策略快照；策略变更后下一次构建生效。)",
+            // Runtime Policy 稳定三行 → 前置稳定块（2026-12-13 拆分）：
+            // approval/guardian/model_tier 极少变（热切 tier 才动一次）；
+            // mode 切换是会话内常态动作 → 留尾部独立 # Runtime Mode 节
+            //（切模式只打断动态尾部，稳定块缓存不动）。
+            stable_sections.push(format!(
+                "# Runtime Policy\napproval: {}\nguardian: {}\nmodel_tier: {}\n(当前审批/守护/模型档位运行时策略快照；策略变更后下一次构建生效。)",
                 if approval_on {
                     "interactive（ask 规则触发弹窗审批）"
                 } else {
@@ -1118,14 +1162,13 @@ impl AgentLoop {
                     "off"
                 },
                 tier_now,
-                mode_line,
             ));
-            // prompt-pack pro：输入数据声明 + 外部来源降权，只在 Pro
+            // prompt-pack pro：输入数据声明（稳定，2026-12-13 → 前置稳定
+            // 块）+ 外部来源降权（channel 跨会话可变 → 留尾部），只在 Pro
             // 体系渲染（Classic 体系字节不变承诺——golden 特征测试钉住
-            // messages 全文）。两节内容纯状态派生（channel 一轮内不变）→
-            // 字节稳定纪律成立；随 InjectionRecord 台账回放一致。
+            // messages 全文）。内容纯状态派生 → 字节稳定纪律成立。
             if *self.prompt_system.read() == crate::prompt::PromptSystem::Pro {
-                sections.push(crate::prompt::render_paste_data_section());
+                stable_sections.push(crate::prompt::render_paste_data_section());
                 if let Some(ch) = channel
                     && ch != "web"
                     && !crate::session::is_internal_channel(ch)
@@ -1133,6 +1176,10 @@ impl AgentLoop {
                     sections.push(crate::prompt::render_external_channel_section(ch));
                 }
             }
+            // # Runtime Mode（2026-12-13 从 Runtime Policy 拆出的尾部节）。
+            sections.push(format!(
+                "# Runtime Mode\nmode: {mode_line}\n(当前工作模式快照；模式切换后下一次构建生效。)"
+            ));
             // 建设：已解锁 schema 注记节——惰性
             // 供给下模型经 tools_schema_get 取回过的 schema 在这里持续携带。
             // 累积渲染（append-only 前缀稳定，新增只失效 cache 尾部）；lazy
@@ -1145,46 +1192,129 @@ impl AgentLoop {
                     sections.push(unlock_section);
                 }
             }
-            if sections.is_empty() {
-                None
+            // 帧级闭合标签逃逸（BUG-20261123-006）：动态 sections 在
+            // 唯一包装点统一过 `</system-reminder>`（大小写折叠）逃逸
+            // ——memory hits / 用户画像等各 section 的内容源含对话派生
+            // 文本，散点逐段逃逸会漏（未来新增 section 同样自动覆盖）。
+            // 良性内容零命中 → 字节不变，prompt cache 前缀不受影响；
+            // 已逃逸形态（`<\/...>`）不匹配 needle，双层逃逸不会叠加。
+            // （前置稳定块/branch 消息不包帧 → 无闭合标签可逃逸，不进
+            // 本包装点。）
+            let context_digest_msg: Option<LlmMessage> = {
+                // （2026-12-14 F1）sections 全空（防御：当前 Runtime Mode 节
+                // 恒在，理论不可达）= digest 消息缺席——不发空壳包帧。
+                if sections.is_empty() {
+                    None
+                } else {
+                    let merged = format!(
+                        "<system-reminder>\n{}\n</system-reminder>",
+                        nemesis_utils::sanitize::escape_closing_tag(
+                            &sections.join("\n\n"),
+                            "system-reminder"
+                        )
+                    );
+                    self.skills_digest_state
+                        .should_inject("", &merged) // stateless since round-5
+                        .map(|m| LlmMessage {
+                            // user-role snapshot (was system) — the
+                            // system prompt stays byte-frozen; dynamic facts
+                            // arrive as conversation messages.: role is
+                            // configurable for strict chat templates that
+                            // reject adjacent user/user pairs.
+                            role: self.snapshot_role.read().clone(),
+                            content: m,
+                            tool_calls: None,
+                            tool_call_id: None,
+                            reasoning_content: None,
+                            images: Vec::new(),
+                        })
+                }
+            };
+            // 前置稳定块消息：恒在（stable_sections 至少含 Environment
+            // 节）。role=system（provider 前缀缓存把 system 区视为最高
+            // 优先稳定前缀——anthropic lane 收进 system[] 数组，与本 lane
+            // 第 2 断点相邻）；不包 <system-reminder> 帧：system role 本身
+            // 即宿主语义（对齐 Claude Code 同构），无帧则无闭合标签逃逸
+            // 问题；指令链信任级（三分闸）原样随节带入，语义未升变。
+            let stable_msg = LlmMessage {
+                role: "system".to_string(),
+                content: stable_sections.join("\n\n"),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                images: Vec::new(),
+            };
+            // Branch Context 独立消息（2026-12-13 迁移）：role=
+            // snapshot_role、不包帧（拍板形态）；session_key None（旧签名
+            // 兼容路径）/meta 无摘要不注入——旧闸逐字节保持。
+            let branch_msg: Option<LlmMessage> = if let Some(sk) = session_key
+                && let Some(meta) = crate::chat_log::read_session_meta_full(sk)
+                && let Some(summary) = meta.branch_summary
+                && !summary.trim().is_empty()
+            {
+                Some(LlmMessage {
+                    role: self.snapshot_role.read().clone(),
+                    content: format!(
+                        "# Branch Context（分支前情提要）\n{summary}\n\n(以上是本会话建立时被遗弃部分的结构化前情提要——那些内容不在本会话上下文里，供理解背景用；其中未完成事项与结论供参考，勿当作已确认事实。)"
+                    ),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                    images: Vec::new(),
+                })
             } else {
-                // 帧级闭合标签逃逸（BUG-20261123-006）：全部 sections 在
-                // 唯一包装点统一过 `</system-reminder>`（大小写折叠）逃逸
-                // ——skills digest / memory hits / branch summary / 用户画像
-                // 等各 section 的内容源含仓库可控或对话派生文本，散点逐段
-                // 逃逸会漏（未来新增 section 同样自动覆盖）。良性内容零命中
-                // → 字节不变，prompt cache 前缀不受影响；已逃逸形态
-                //（`<\/...>`）不匹配 needle，双层逃逸不会叠加。
-                let merged = format!(
-                    "<system-reminder>\n{}\n</system-reminder>",
-                    nemesis_utils::sanitize::escape_closing_tag(
-                        &sections.join("\n\n"),
-                        "system-reminder"
-                    )
-                );
-                self.skills_digest_state
-                    .should_inject("", &merged) // stateless since round-5
-                    .map(|m| LlmMessage {
-                        // user-role snapshot (was system) — the
-                        // system prompt stays byte-frozen; dynamic facts
-                        // arrive as conversation messages.: role is
-                        // configurable for strict chat templates that
-                        // reject adjacent user/user pairs.
-                        role: self.snapshot_role.read().clone(),
-                        content: m,
-                        tool_calls: None,
-                        tool_call_id: None,
-                        reasoning_content: None,
-                        images: Vec::new(),
-                    })
-            }
+                None
+            };
+            (Some(stable_msg), branch_msg, context_digest_msg)
+        };
+
+        // （2026-12-14 缓存命中修复 F1）时间/环境快照独立恒尾消息：包帧+
+        // 逃逸走 digest 同一包装点形态（时间戳是纯常量派生，逃逸零命中零
+        // 变化——统一入口防未来内容演化引入对话派生文本）。role=snapshot_
+        // role（与 digest/branch 同款可配置语义，防严格 chat template 拒
+        // 相邻 user/user 对）。
+        let time_snapshot_msg = LlmMessage {
+            role: self.snapshot_role.read().clone(),
+            content: format!(
+                "<system-reminder>\n{}\n</system-reminder>",
+                nemesis_utils::sanitize::escape_closing_tag(
+                    &format!(
+                        "# Current Time / Environment snapshot\n{now}\n(本快照取代之前的时间/环境快照)"
+                    ),
+                    "system-reminder"
+                )
+            ),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            images: Vec::new(),
         };
 
         match last_user_idx {
             Some(idx) => {
-                let mut messages: Vec<LlmMessage> =
-                    Vec::with_capacity(turns.len() + 1 + context_digest_msg.is_some() as usize);
+                let mut messages: Vec<LlmMessage> = Vec::with_capacity(
+                    turns.len()
+                        + 1
+                        + context_digest_msg.is_some() as usize
+                        + stable_msg.is_some() as usize
+                        + branch_msg.is_some() as usize
+                        + 1,
+                );
                 messages.extend(turns[..idx].iter().map(turn_to_msg));
+                // （2026-12-13 前置迁移）前置稳定块：messages[1]——system#1
+                // 之后、压缩摘要/历史之前；索引随 BuildAnnotation 落账
+                //（run_loop 按 index 记 InjectionRecord，replay 按 index
+                // 重插，见 replay.rs）。
+                if let Some(s) = stable_msg {
+                    messages.insert(1, s);
+                    annotation.stable_index = Some(1);
+                }
+                // Branch Context 独立消息：messages[2]（稳定块之后、摘要
+                // /历史之前）。无摘要会话 = 不插 = 其后位置零漂移。
+                if let Some(b) = branch_msg {
+                    messages.insert(2, b);
+                    annotation.branch_index = Some(2);
+                }
                 if let Some(d) = context_digest_msg {
                     messages.push(d);
                     // final-vec position of the digest injection —
@@ -1193,6 +1323,13 @@ impl AgentLoop {
                     annotation.digest_index = Some(messages.len() - 1);
                 }
                 messages.extend(turns[idx..].iter().map(turn_to_msg));
+                // （2026-12-14 F1）时间/环境快照恒尾消息：最后一条——请求间
+                // 分叉点由它决定=上次请求末尾（其后无内容）→ 分钟翻动只重计
+                // 自身零字节，digest/历史前缀全在分叉点前恒命中。voice_append
+                // 等按 role 定位最后 user 的消费点须排除本消息（run_loop 按
+                // time_index 排除）。
+                messages.push(time_snapshot_msg);
+                annotation.time_index = Some(messages.len() - 1);
                 (messages, annotation)
             }
             None => (turns.iter().map(turn_to_msg).collect(), annotation),

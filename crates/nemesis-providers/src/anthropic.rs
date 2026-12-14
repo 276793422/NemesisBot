@@ -382,15 +382,22 @@ impl AnthropicProvider {
 
         // （cache_breakpoints）：Anthropic prompt
         // caching 是手动断点语义，无断点 = 零缓存命中（长 system prompt +
-        // 大工具清单每轮全价重算）。开启时在两个稳定前缀的尾部各放一个
-        // ephemeral 断点：tools 清单尾 + system 尾（官方推荐顺序 tools →
-        // system → messages）。messages 区刻意不打断点——不只是「变动频繁」：
-        // agent 侧每轮在最新 user 消息前重注 ephemeral 动态快照
-        // （build_messages merged digest），快照位随历史增长逐轮前移，消息
-        // 区任何断点标记的前缀在下一轮请求里都不再是前缀（cache 写 1.25x
-        // 买零命中，净亏损）。消息区增量缓存的前提是把动态注入持久化进
-        // 历史（结构级改动，未做）。缺省关 = 本分支整体不进，请求体字节
-        // 与现网一致（回归锁测试钉死）。
+        // 大工具清单每轮全价重算）。开启时在三个稳定前缀的尾部各放一个
+        // ephemeral 断点（≤4 上限用 3 个）：tools 清单尾 + system 尾（官方
+        // 推荐顺序 tools → system → messages）+ messages 区历史末尾。
+        // B2（2026-12-13）消息区断点：agent 侧每轮在最新 user 消息前重注
+        // ephemeral 动态快照（merged digest，`<system-reminder>` 开头），
+        // 快照自身及其后的动态内容确实缓存不住——但**快照之前的整个前缀**
+        // （tools + system + 历史轮次）是 append-only 稳定的，把断点打在
+        // 快照**前一条**消息上，上一轮命中过的前缀在下一轮请求里仍是前缀
+        // （历史只增长不移位），滚动命中把历史区从全价重算变成增量计价。
+        // 旧结论「消息区断点必 miss」只对打在动态块之后成立；打在动态块
+        // 之前因历史 append-only 可命中。识别 = 第一条 content 以
+        // `<system-reminder>` 开头的消息（digest 固定形态）；识别不到（无
+        // 快照注入）不打消息断点，维持 tools+system 两断点。若用户消息
+        // 恰好同前缀且先于 digest 出现，断点位置前移只缩小命中范围、
+        // 语义仍正确（前缀稳定即命中）。缺省关 = 本分支整体不进，请求体
+        // 字节与现网一致（回归锁测试钉死）。
         if self.config.cache_breakpoints {
             // S15（2026-11-06）：cache 断点闲置预警——上一请求距今超过
             // ephemeral TTL（300s）时本轮断点命中预期失效（重建按
@@ -426,6 +433,55 @@ impl AnthropicProvider {
                 .and_then(|a| a.last_mut())
             {
                 last_sys["cache_control"] = serde_json::json!({"type": "ephemeral"});
+            }
+            // B2 第 3 断点（滚动断点，官方 multi-turn 模式）：断点打在
+            // digest（动态快照）**之前**、形态稳定的数组 content 消息上。
+            // 两个约束缺一不可：
+            // ① 位置——必须严格在 digest 之前（历史 append-only 前缀稳定，
+            //    官方文档：滚动断点下 earlier breakpoints remain valid read
+            //    points，逐轮增量命中）；
+            // ② 形态——只打在 content 恒为 blocks 数组的消息（tool_use 段 /
+            //    tool_result 并块 / 含图 Parts），数组形态是转换层确定性规则
+            //    的产物，与断点无关，轮次间字节恒定；cache_control 键本身不
+            //    参与前缀哈希（官方：the moving marker is not an invalidator，
+            //    previously-marked blocks are still cache hits），本轮打了下
+            //    轮不打不破坏匹配。字符串 content 的消息**不能包装成数组**——
+            //    包装改变内容字节，下一轮该消息不再被选中时恢复字符串形态，
+            //    前缀在其位置断裂 → 遇到字符串形态向前扫描找最近的数组消息。
+            // 识别 digest = 第一条 content 以 `<system-reminder>` 开头的消息
+            // （digest 固定形态）；识别不到（无快照注入）或扫描不到数组消息
+            // （如纯文本首轮）不打消息断点，维持 tools+system 两断点。
+            // （2026-12-14 F2 端点分派）**仅官方端点启用滚动断点**。GLM 实测
+            // （2026-12-14 缓存命中率分析抓包 #34）证明官方「cache_control 键
+            // 不参与前缀哈希」语义在 GLM 兼容端点不成立：滚动断点键被计入
+            // 前缀 → 断点随 digest 在消息区前移时其后消息全价重算（39K 全价
+            // 实证）。非官方端点只留 tools+system 两常驻断点（这两者位置
+            // 恒定无移动伤害；GLM 的自动前缀缓存行为接管消息区）。
+            // ⚠ 上面 json!({...}) 经 to_value(&api_messages) 深拷贝入 body——
+            // 改 `api_messages` 源 Vec 不会进请求体（zz 调试实证：tools/system
+            // 断点走 body.get_mut 命中、消息断点走源 Vec 丢失）。所以消息区
+            // 断点必须从 body["messages"] 取数组改。
+            if is_official_anthropic_base(&self.config.base_url)
+                && let Some(body_msgs) = body.get_mut("messages").and_then(|v| v.as_array_mut())
+            {
+                let digest_idx = body_msgs.iter().position(|m| {
+                    m.get("content")
+                        .and_then(|c| c.as_str())
+                        .is_some_and(|s| s.starts_with("<system-reminder>"))
+                });
+                if let Some(digest_idx) = digest_idx {
+                    // digest 前面（不含 digest）向前找最近的 blocks 数组消息。
+                    let last_block = body_msgs[..digest_idx]
+                        .iter_mut()
+                        .rev()
+                        .find(|m| m.get("content").is_some_and(|c| c.is_array()))
+                        .and_then(|a| a.get_mut("content"))
+                        .and_then(|c| c.as_array_mut())
+                        .and_then(|b| b.last_mut());
+                    if let Some(last_block) = last_block {
+                        last_block["cache_control"] = serde_json::json!({"type": "ephemeral"});
+                    }
+                }
             }
         }
 
@@ -1454,6 +1510,35 @@ pub fn normalize_base_url(url: &str) -> String {
         DEFAULT_BASE_URL.to_string()
     } else {
         base.to_string()
+    }
+}
+
+/// B2 端点分派判定（2026-12-14 F2）：该 api_base 是否指向 Anthropic 官方
+/// 端点。与 `nemesis-config::provider_resolver::is_official_anthropic_base`
+/// 同源逻辑（providers 不依赖 config，本地实现；两处语义须同步维护）。
+/// 空串（= lane 默认 base，官方）或 host 恰为 `api.anthropic.com` → true；
+/// 其他（中转站 / 自建代理 / 各家兼容网关）→ false。host 比较：剥 scheme、
+/// 剥路径/查询、剥端口（端口不同 = 不同服务，不构成官方端点）、大小写
+/// 不敏感。
+fn is_official_anthropic_base(api_base: &str) -> bool {
+    let trimmed = api_base.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let host_part = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let host_no_path = host_part.split(['/', '?', '#']).next().unwrap_or("");
+    // 带端口：只有官方标准端口（443/80）按剥端口命中；其他端口 = 不同
+    // 服务，不构成官方端点（无端口时回落**本段**剥路径结果，不回落
+    // host_part——否则带路径形态整体判非官方）。
+    match host_no_path.rsplit_once(':') {
+        Some((h, port)) if port == "443" || port == "80" => {
+            h.eq_ignore_ascii_case("api.anthropic.com")
+        }
+        Some(_) => false,
+        None => host_no_path.eq_ignore_ascii_case("api.anthropic.com"),
     }
 }
 

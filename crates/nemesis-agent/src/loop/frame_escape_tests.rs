@@ -1,10 +1,11 @@
-//! 合并 system-reminder 帧级闭合标签逃逸测试（BUG-20261123-006）。
+//! 闭合标签逃逸测试（BUG-20261123-006 / BUG-20261125-007）——2026-12-13
+//! 三层拆分后形态更新：
 //!
-//! 各 section 内容源含仓库可控/对话派生文本（skills digest / memory hits /
-//! workspace instructions / branch summary 等），帧级唯一包装点统一过
-//! ASCII 大小写折叠逃逸——大小写变体（内层 escape_close_tag 旧实现漏掉
-//! 的形态）也不得未转义存活。形状同 n7_instruction_trust_tests：恒定回复
-//! 迷你 provider + 临时目录工作区，直接调 build_messages 检视合并帧。
+//! - 指令链（AGENTS.md 等仓库可控文本）迁入前置稳定 system 块（不包帧），
+//!   逃逸由链渲染器内层 `escape_close_tag`（统一实现，大小写折叠 + 空白
+//!   变体）承担——变体闭合标签不得未转义存活到稳定块。
+//! - 动态 digest（对话派生节）仍包 <system-reminder> 帧，帧级逃逸照旧；
+//!   良性内容零命中字节不变。
 
 use super::*;
 
@@ -58,55 +59,72 @@ fn fe_workspace() -> tempfile::TempDir {
     dir
 }
 
-fn merged_frame(msgs: &[LlmMessage]) -> String {
+/// 前置稳定块（承载指令链，role=system、不包帧）。
+fn stable_block(msgs: &[LlmMessage]) -> String {
     msgs.iter()
-        .find(|m| m.content.contains("system-reminder"))
+        .skip(1)
+        .find(|m| m.role == "system" && m.content.contains("# Workspace Instructions"))
         .map(|m| m.content.clone())
-        .expect("merged context message must exist")
+        .expect("stable front block carrying the instruction chain must exist")
+}
+
+/// 动态 digest 帧（<system-reminder> 包裹，以帧开头为锚——稳定块内含被
+/// 转义的变体闭合标签文本，按 contains 找会误命中稳定块）。
+fn digest_frame(msgs: &[LlmMessage]) -> String {
+    msgs.iter()
+        .find(|m| m.content.starts_with("<system-reminder>"))
+        .map(|m| m.content.clone())
+        .expect("digest snapshot frame must exist")
 }
 
 #[test]
-fn case_variant_closing_tags_never_survive_into_merged_frame() {
+fn case_variant_closing_tags_never_survive_into_stable_block() {
     let ws = fe_workspace();
     let al = AgentLoop::new(Box::new(FrameEscapeMockProvider), fe_config());
     al.set_workspace_root(ws.path().to_path_buf());
     let inst = AgentInstance::new(fe_config());
     inst.add_user_message("hi");
     let msgs = al.build_messages(&inst);
-    let frame = merged_frame(&msgs);
+    let block = stable_block(&msgs);
 
-    // 变体形态全部被帧级逃逸中和（内层 case-sensitive 逃逸漏掉的正是它们）。
+    // 变体形态全部被内层逃逸中和（统一实现大小写折叠）。
     assert!(
-        frame.contains("<\\/SYSTEM-REMINDER>"),
-        "uppercase variant escaped"
+        block.contains("<\\/SYSTEM-REMINDER>"),
+        "uppercase variant escaped: {block}"
     );
     assert!(
-        frame.contains("<\\/System-Reminder>"),
-        "mixed-case variant escaped"
+        block.contains("<\\/System-Reminder>"),
+        "mixed-case variant escaped: {block}"
     );
     assert!(
-        !frame.contains("</SYSTEM-REMINDER>"),
-        "raw uppercase must not survive"
+        !block.contains("</SYSTEM-REMINDER>"),
+        "raw uppercase must not survive: {block}"
     );
     assert!(
-        !frame.contains("</System-Reminder>"),
-        "raw mixed-case must not survive"
+        !block.contains("</System-Reminder>"),
+        "raw mixed-case must not survive: {block}"
     );
-
-    // 帧壳自身完好：真实闭合标签仍在帧尾（内容侧中和不动壳）。
-    assert!(frame.trim_end().ends_with("</system-reminder>"));
 
     // 中和只插转义符：夹在标签间的正文原样存活（不改写内容本身）。
-    assert!(frame.contains("RULES ok."), "leading text preserved");
-    assert!(frame.contains("INJECTED"), "inner text preserved");
-    assert!(frame.contains("tail"), "trailing text preserved");
+    assert!(block.contains("RULES ok."), "leading text preserved");
+    assert!(block.contains("INJECTED"), "inner text preserved");
+    assert!(block.contains("tail"), "trailing text preserved");
+
+    // digest 帧壳自身完好：真实闭合标签仍在帧尾（帧级逃逸不动壳）。
+    let digest = digest_frame(&msgs);
+    assert!(digest.trim_end().ends_with("</system-reminder>"));
+    // 指令链内容不再进 digest 帧（已前置稳定块）。
+    assert!(
+        !digest.contains("RULES ok."),
+        "instruction chain moved out of the digest frame"
+    );
 }
 
 #[test]
-fn whitespace_variant_closing_tags_never_survive_into_merged_frame() {
+fn whitespace_variant_closing_tags_never_survive_into_stable_block() {
     // BUG-20261125-007：`>` 前 ASCII 空白变体（HTML 规范合法 end tag 形态，
     // 宽松解析器与真实闭合无差别）与精确形态同样不得未转义存活——工作区
-    // 仓库可控文件 → 内层逃逸 → 合并帧全链路效果面。
+    // 仓库可控文件 → 内层逃逸（统一实现含空白变体）→ 稳定块全链路效果面。
     let ws = tempfile::tempdir().unwrap();
     std::fs::write(
         ws.path().join("AGENTS.md"),
@@ -118,34 +136,36 @@ fn whitespace_variant_closing_tags_never_survive_into_merged_frame() {
     let inst = AgentInstance::new(fe_config());
     inst.add_user_message("hi");
     let msgs = al.build_messages(&inst);
-    let frame = merged_frame(&msgs);
+    let block = stable_block(&msgs);
 
     assert!(
-        frame.contains("<\\/system-reminder >"),
-        "space variant escaped: {frame}"
+        block.contains("<\\/system-reminder >"),
+        "space variant escaped: {block}"
     );
     assert!(
-        frame.contains("<\\/system-reminder\n>"),
-        "newline variant escaped: {frame}"
+        block.contains("<\\/system-reminder\n>"),
+        "newline variant escaped: {block}"
     );
     assert!(
-        !frame.contains("</system-reminder >"),
+        !block.contains("</system-reminder >"),
         "raw space variant must not survive"
     );
     assert!(
-        !frame.contains("</system-reminder\n>"),
+        !block.contains("</system-reminder\n>"),
         "raw newline variant must not survive"
     );
-    // 帧壳完好 + 正文存活。
-    assert!(frame.trim_end().ends_with("</system-reminder>"));
-    assert!(frame.contains("INJECTED"), "inner text preserved");
-    assert!(frame.contains("tail"), "trailing text preserved");
+    // 正文存活。
+    assert!(block.contains("INJECTED"), "inner text preserved");
+    assert!(block.contains("tail"), "trailing text preserved");
+    // digest 帧壳完好。
+    let digest = digest_frame(&msgs);
+    assert!(digest.trim_end().ends_with("</system-reminder>"));
 }
 
 #[test]
 fn benign_content_keeps_frame_bytes_stable() {
-    // 良性内容零命中 → 逃逸为恒等变换 → 合并帧字节与无逃逸形态一致
-    //（prompt cache 前缀不受影响的回归锁）。
+    // 良性内容零命中 → 逃逸为恒等变换 → 稳定块/digest 字节与无逃逸形态
+    // 一致（prompt cache 前缀不受影响的回归锁）。
     let ws = tempfile::tempdir().unwrap();
     std::fs::write(ws.path().join("AGENTS.md"), "plain rules only").unwrap();
     let al = AgentLoop::new(Box::new(FrameEscapeMockProvider), fe_config());
@@ -153,12 +173,34 @@ fn benign_content_keeps_frame_bytes_stable() {
     let inst = AgentInstance::new(fe_config());
     inst.add_user_message("hi");
     let msgs = al.build_messages(&inst);
-    let frame = merged_frame(&msgs);
-    assert!(frame.contains("plain rules only"));
-    assert!(frame.contains("# Current Time"));
+    let block = stable_block(&msgs);
+    let digest = digest_frame(&msgs);
+    assert!(block.contains("plain rules only"));
     assert!(
-        !frame.contains("<\\/"),
+        !block.contains("<\\/"),
         "no escape artifact for benign content"
     );
-    assert!(frame.trim_end().ends_with("</system-reminder>"));
+    // （2026-12-14 F1）时间节拆出为独立恒尾消息——digest 断言改挂恒在动态
+    // 节（Runtime Mode）；时间消息单独断言帧壳完好。
+    assert!(digest.contains("# Runtime Mode"));
+    assert!(
+        !digest.contains("<\\/"),
+        "no escape artifact in the digest frame for benign content"
+    );
+    assert!(digest.trim_end().ends_with("</system-reminder>"));
+    let time_snapshot = msgs.last().expect("messages non-empty");
+    assert!(
+        time_snapshot.content.contains("Current Time"),
+        "trailing time snapshot is the last message (F1)"
+    );
+    assert!(
+        !time_snapshot.content.contains("<\\/"),
+        "no escape artifact in the time snapshot frame for benign content"
+    );
+    assert!(
+        time_snapshot
+            .content
+            .trim_end()
+            .ends_with("</system-reminder>")
+    );
 }

@@ -1,5 +1,5 @@
 //! 本机开发环境工具链注入（`dev_env_section_source`）循环级单测：
-//! - 正常注入到合并 `<system-reminder>`（不污染静态 system prompt 前缀）
+//! - 注入到前置稳定 system 块（2026-12-13 三层拆分；不污染静态 system prompt 前缀）
 //! - `InstructionTrust::Isolated` 下仍保留（本机用户可信配置，非外部仓库指令）
 //! - VM 档（`exec_env_resolver` 非空）自动跳过宿主机工具链段
 //! - 热更新（动态闭包下次 `build_messages` 立即生效）
@@ -53,24 +53,31 @@ fn sample_instance() -> AgentInstance {
     inst
 }
 
-fn merged_of(msgs: &[LlmMessage]) -> &str {
+fn stable_of(msgs: &[LlmMessage]) -> &str {
     msgs.iter()
-        .find(|m| m.content.contains("system-reminder"))
+        .skip(1)
+        .find(|m| m.role == "system" && m.content.contains("# Environment"))
         .map(|m| m.content.as_str())
-        .expect("merged context message must exist")
+        .expect("stable front block must exist")
 }
 
 #[test]
-fn dev_env_injects_into_merged_reminder_not_static_system_prompt() {
+fn dev_env_injects_into_stable_front_block_not_static_system_prompt() {
     let al = AgentLoop::new(Box::new(DevEnvMockProvider), sample_cfg());
     al.set_dev_env_section_source(std::sync::Arc::new(|| Some(DEV_ENV_SAMPLE.to_string())));
 
     let msgs = al.build_messages(&sample_instance());
     // 静态 system prompt 保持不变（不破坏 prompt cache 前缀）
     assert_eq!(msgs[0].content, "Static system prompt.");
-    let merged = merged_of(&msgs);
-    assert!(merged.contains("# Local Dev Environment"));
-    assert!(merged.contains("vcvars64.bat"));
+    let stable = stable_of(&msgs);
+    assert!(stable.contains("# Local Dev Environment"));
+    assert!(stable.contains("vcvars64.bat"));
+    // 动态快照（user-role digest）不再携带 dev_env（前置后归稳定块）。
+    let digest = msgs
+        .iter()
+        .find(|m| m.role == "user" && m.content.contains("system-reminder"))
+        .expect("digest snapshot must exist");
+    assert!(!digest.content.contains("# Local Dev Environment"));
 }
 
 #[test]
@@ -80,9 +87,9 @@ fn dev_env_survives_isolated_instruction_trust() {
     al.set_dev_env_section_source(std::sync::Arc::new(|| Some(DEV_ENV_SAMPLE.to_string())));
 
     let msgs = al.build_messages(&sample_instance());
-    let merged = merged_of(&msgs);
+    let stable = stable_of(&msgs);
     assert!(
-        merged.contains("# Local Dev Environment"),
+        stable.contains("# Local Dev Environment"),
         "本机工具链是用户可信配置，Isolated 仓库信任档不得将其误滤"
     );
 }
@@ -96,9 +103,9 @@ fn dev_env_skipped_in_vm_guest_mode() {
     }));
 
     let msgs = al.build_messages(&sample_instance());
-    let merged = merged_of(&msgs);
+    let stable = stable_of(&msgs);
     assert!(
-        !merged.contains("# Local Dev Environment"),
+        !stable.contains("# Local Dev Environment"),
         "VM Guest 档必须跳过宿主机工具链段，避免误导模型调用宿主机路径"
     );
 }
@@ -114,9 +121,9 @@ fn dev_env_hot_toggles_between_turns() {
     }));
 
     let msgs1 = al.build_messages(&sample_instance());
-    assert!(merged_of(&msgs1).contains("# Local Dev Environment"));
+    assert!(stable_of(&msgs1).contains("# Local Dev Environment"));
 
     enabled.store(false, Ordering::SeqCst);
     let msgs2 = al.build_messages(&sample_instance());
-    assert!(!merged_of(&msgs2).contains("# Local Dev Environment"));
+    assert!(!stable_of(&msgs2).contains("# Local Dev Environment"));
 }

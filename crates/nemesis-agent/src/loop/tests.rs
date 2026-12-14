@@ -2880,13 +2880,56 @@ fn test_build_messages_from_instance() {
 
     let messages = agent_loop.build_messages(&instance);
 
-    // system + (user-role merged context snapshot) + user + assistant = 4
-    assert_eq!(messages.len(), 4);
+    // system#1 + stable front block (system) + (user-role digest) + user +
+    // assistant + trailing time snapshot (F1) = 6
+    assert_eq!(messages.len(), 6);
     assert_eq!(messages[0].role, "system");
-    assert_eq!(messages[1].role, "user"); // merged context snapshot
-    assert!(messages[1].content.contains("Current Time"));
-    assert_eq!(messages[2].role, "user");
-    assert_eq!(messages[3].role, "assistant");
+    assert_eq!(messages[1].role, "system"); // stable front block
+    assert_eq!(messages[2].role, "user"); // merged context snapshot
+    assert!(messages[2].content.contains("Runtime Mode"));
+    assert_eq!(messages[3].role, "user");
+    assert_eq!(messages[4].role, "assistant");
+    assert_eq!(messages[5].role, "user"); // trailing time snapshot (F1)
+    assert!(messages[5].content.contains("Current Time"));
+    assert!(
+        messages[5]
+            .content
+            .contains("Current Time / Environment snapshot"),
+        "恒尾时间/环境快照消息形态（F1）"
+    );
+}
+
+// 前置稳定块字节稳定（2026-12-13 缓存优化核心不变量）：跨轮 build 中动态
+// 内容（时间戳快照、历史增长）变化不得触碰 messages[1] 的字节——稳定块整块
+// byte-identical 是 Anthropic 官方端点 cache 前缀命中（滚动断点增量计价）的
+// 前提；digest 必须同步变化（证明测试真在跑动态路径而非恒等巧合）。
+#[test]
+fn test_stable_front_block_byte_stable_across_turns() {
+    let agent_loop = AgentLoop::new(Box::new(MockLlmProvider::new(vec![])), test_config());
+    let instance = AgentInstance::new(test_config());
+    instance.add_user_message("第一轮问题");
+
+    let first = agent_loop.build_messages(&instance);
+    let stable1 = first[1].content.clone();
+    let digest1 = first[2].content.clone();
+    assert!(first[1].role == "system", "稳定块在 messages[1]");
+
+    // 时间戳秒级粒度：睡过 1 秒边界保证 digest 的 # Current Time 必变。
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    instance.add_assistant_message("第一轮回答", Vec::new(), None);
+    instance.add_user_message("第二轮问题");
+
+    let second = agent_loop.build_messages(&instance);
+    let stable2 = second[1].content.clone();
+    let digest2 = second[2].content.clone();
+    assert_eq!(
+        stable1, stable2,
+        "稳定块跨轮逐字节相等（历史增长+时间推进不得触碰）"
+    );
+    assert_ne!(
+        digest1, digest2,
+        "digest 跨轮必须变化（时间快照推进）——否则本测试没有验证到动态路径"
+    );
 }
 
 // .1 (sixth batch): memory auto-inject snapshot section.
@@ -2941,8 +2984,9 @@ fn test_build_messages_with_memory_renders_section() {
     ];
     let messages = agent_loop.build_messages_with_memory(&instance, Some(&hits));
     // The merged snapshot is the second message (after system, before the
-    // real last user). Find the snapshot user-role message carrying both the
-    // Memory Context section AND the always-present Current Time section.
+    // real last user). Find the snapshot user-role message carrying the
+    // Memory Context section. The time section now lives in the trailing
+    // snapshot message (F1), not in the digest.
     let snapshot = messages
         .iter()
         .find(|m| m.role == "user" && m.content.contains("# Memory Context"))
@@ -2953,9 +2997,10 @@ fn test_build_messages_with_memory_renders_section() {
             .content
             .contains("deploy target is the staging box")
     );
+    let time_msg = messages.last().expect("trailing time snapshot present");
     assert!(
-        snapshot.content.contains("# Current Time"),
-        "snapshot still carries time"
+        time_msg.content.contains("# Current Time"),
+        "trailing time snapshot carries time (F1)"
     );
 }
 
@@ -4578,10 +4623,18 @@ fn test_build_messages_with_tool_history() {
     instance.add_assistant_message("The answer is 42", vec![], None);
 
     let messages = agent_loop.build_messages(&instance);
-    // system + (injected time) + user + assistant(tool_calls) + tool + assistant = 6
-    assert_eq!(messages.len(), 6);
-    assert!(messages[3].tool_calls.is_some());
-    assert_eq!(messages[4].tool_call_id, Some("tc_1".to_string()));
+    // system#1 + stable block + (user-role digest) + user + assistant(tool_calls)
+    // + tool + assistant + trailing time snapshot (F1) = 8
+    assert_eq!(messages.len(), 8);
+    assert!(messages[4].tool_calls.is_some());
+    assert_eq!(messages[5].tool_call_id, Some("tc_1".to_string()));
+    // F1: trailing time snapshot appended after all history
+    assert_eq!(messages[7].role, "user");
+    assert!(
+        messages[7]
+            .content
+            .contains("Current Time / Environment snapshot")
+    );
 }
 
 #[test]
@@ -5854,15 +5907,17 @@ async fn test_e2e_summarize_persist_reload_inject() {
     assert!(cache_loaded.covers_up_to >= 1);
 
     let messages = agent_loop.build_messages(&inst2);
-    // F1：摘要是独立 user turn（messages[1]），system 逐字节纯净。
-    assert_eq!(messages[1].role, "user");
+    // F1：摘要是独立 user turn（messages[2]——2026-12-13 起稳定块插在
+    // messages[1]），system 逐字节纯净。
+    assert_eq!(messages[1].role, "system");
+    assert_eq!(messages[2].role, "user");
     assert!(
-        messages[1]
+        messages[2]
             .content
             .contains("## Summary of Previous Conversation"),
-        "summary must be a dedicated user turn right after the system message"
+        "summary must be a dedicated user turn right after the stable front block"
     );
-    assert!(messages[1].content.contains("EARLIER CONTEXT SUMMARY"));
+    assert!(messages[2].content.contains("EARLIER CONTEXT SUMMARY"));
     assert!(
         !messages[0]
             .content
@@ -6085,8 +6140,8 @@ fn test_get_or_create_instance_restores_summary_cache() {
     assert_eq!(cache.text, "OLD SUMMARY");
 
     let messages = agent_loop.build_messages(&instance);
-    assert_eq!(messages[1].role, "user");
-    assert!(messages[1].content.contains("OLD SUMMARY"));
+    assert_eq!(messages[2].role, "user"); // summary turn（稳定块占 messages[1]）
+    assert!(messages[2].content.contains("OLD SUMMARY"));
     let joined: String = messages
         .iter()
         .map(|m| m.content.clone())
@@ -6130,8 +6185,8 @@ fn test_get_or_create_instance_legacy_summary_mapping() {
     assert_eq!(cache.text, "LEGACY FLOATING SUMMARY");
 
     let messages = agent_loop.build_messages(&instance);
-    assert_eq!(messages[1].role, "user");
-    assert!(messages[1].content.contains("LEGACY FLOATING SUMMARY"));
+    assert_eq!(messages[2].role, "user"); // summary turn（稳定块占 messages[1]）
+    assert!(messages[2].content.contains("LEGACY FLOATING SUMMARY"));
     let joined: String = messages
         .iter()
         .map(|m| m.content.clone())
@@ -6992,18 +7047,22 @@ fn test_build_messages_preserves_history_order() {
     instance.add_user_message("Third");
 
     let messages = agent_loop.build_messages(&instance);
-    // system + user + assistant + (injected time before last user) + user = 5
-    assert_eq!(messages.len(), 5);
+    // system#1 + stable block + user + assistant + (user-role digest before
+    // last user) + user + trailing time snapshot (F1) = 7
+    assert_eq!(messages.len(), 7);
     assert_eq!(messages[0].role, "system");
-    assert_eq!(messages[1].role, "user");
-    assert_eq!(messages[1].content, "First");
-    assert_eq!(messages[2].role, "assistant");
-    // time/env is now the FIRST section of the merged context
-    // snapshot injected as a USER-role message (was system-role dyn_msg).
-    assert_eq!(messages[3].role, "user"); // merged context snapshot
-    assert!(messages[3].content.contains("Current Time"));
-    assert_eq!(messages[4].role, "user");
-    assert_eq!(messages[4].content, "Third");
+    assert_eq!(messages[1].role, "system"); // stable front block
+    assert_eq!(messages[2].role, "user");
+    assert_eq!(messages[2].content, "First");
+    assert_eq!(messages[3].role, "assistant");
+    // F1: time moved out of the digest; the digest now carries Runtime Mode
+    assert_eq!(messages[4].role, "user"); // merged context snapshot
+    assert!(messages[4].content.contains("Runtime Mode"));
+    assert_eq!(messages[5].role, "user");
+    assert_eq!(messages[5].content, "Third");
+    // F1: trailing time snapshot is the very last message
+    assert_eq!(messages[6].role, "user");
+    assert!(messages[6].content.contains("Current Time"));
 }
 
 #[test]
@@ -8130,13 +8189,13 @@ fn test_build_messages_injects_summary_from_cache() {
             .contains("## Summary of Previous Conversation"),
         "system prompt 不得再携带摘要块"
     );
-    assert_eq!(messages[1].role, "user");
+    assert_eq!(messages[2].role, "user");
     assert!(
-        messages[1]
+        messages[2]
             .content
             .contains("## Summary of Previous Conversation")
     );
-    assert!(messages[1].content.contains("EARLIER CONTEXT"));
+    assert!(messages[2].content.contains("EARLIER CONTEXT"));
 
     let joined: String = messages
         .iter()
@@ -10487,19 +10546,19 @@ async fn test_b30_mcp_named_tool_result_backfill_is_bounded() {
 }
 
 // ---------------------------------------------------------------------------
-// (refinement): merged-snapshot `# Runtime Policy` section —
-// approval wiring / guardian judge presence / live capability tier, all
-// rendered from plain state (no clocks) so the merged message stays
-// byte-stable between turns.
+// (refinement): `# Runtime Policy` section — approval wiring / guardian judge
+// presence / live capability tier, all rendered from plain state (no clocks).
+// 2026-12-13 三层拆分后该节前置进稳定 system 块（messages[1]，prompt cache
+// 覆盖目标），不再随 merged 快照每轮重算。
 // ---------------------------------------------------------------------------
 
-/// Extract the `# Runtime Policy` section text from a merged snapshot
-/// message (from the header line to the end of the message content).
+/// Extract the `# Runtime Policy` section text from the stable front block
+/// (from the header line to the end of the message content).
 fn x2_policy_section(messages: &[crate::r#loop::LlmMessage]) -> String {
     let snap = messages
         .iter()
-        .find(|m| m.role == "user" && m.content.contains("# Runtime Policy"))
-        .expect("merged snapshot with Runtime Policy section");
+        .find(|m| m.role == "system" && m.content.contains("# Runtime Policy"))
+        .expect("stable front block with Runtime Policy section");
     let start = snap.content.find("# Runtime Policy").unwrap();
     snap.content[start..].to_string()
 }
@@ -10528,15 +10587,23 @@ fn test_x2_runtime_policy_default_off() {
         "tier display value: {v}"
     );
 
-    // Ordering: the policy section renders AFTER the always-first Current
-    // Time section, and the merged message still closes its wrapper.
-    let snap = messages
+    // Ordering (2026-12-13 三层拆分)：Runtime Policy 前置进稳定 system 块，
+    // 位于带 Current Time 的 merged 快照（user-role digest）**之前**——
+    // 整个稳定块落进 prompt cache 覆盖区。快照仍闭合其包裹。
+    let policy_pos = messages
         .iter()
-        .find(|m| m.role == "user" && m.content.contains("# Runtime Policy"))
+        .position(|m| m.role == "system" && m.content.contains("# Runtime Policy"))
         .unwrap();
-    let t = snap.content.find("# Current Time").unwrap();
-    let p = snap.content.find("# Runtime Policy").unwrap();
-    assert!(p > t, "Runtime Policy renders after Current Time");
+    let snap_pos = messages
+        .iter()
+        .position(|m| m.role == "user" && m.content.contains("# Current Time"))
+        .unwrap();
+    assert!(
+        policy_pos < snap_pos,
+        "stable policy block precedes the digest snapshot"
+    );
+    assert!(policy_pos == 1, "stable block is the second message");
+    let snap = &messages[snap_pos];
     assert!(snap.content.ends_with("</system-reminder>"));
 }
 
@@ -11078,10 +11145,16 @@ fn t10_build_vision_no_projects_all_images() {
         messages.iter().all(|m| m.images.is_empty()),
         "vision=no 时任何请求消息都不得携带图片字节"
     );
-    let last = messages.last().unwrap();
+    // F1: last message is the trailing time snapshot; the "current turn" is
+    // the last user message carrying turn content.
+    let last = messages
+        .iter()
+        .rev()
+        .find(|m| m.content.contains("第二张"))
+        .unwrap();
     assert_eq!(last.role, "user");
     assert!(
-        last.content.contains("第二张") && last.content.contains("[图片未发送: 当前模型 vision=no"),
+        last.content.contains("[图片未发送: 当前模型 vision=no"),
         "当前轮带拒绝注明，got: {}",
         last.content
     );

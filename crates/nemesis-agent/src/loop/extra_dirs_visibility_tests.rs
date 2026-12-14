@@ -89,6 +89,15 @@ fn find_env_snapshot(msgs: &[LlmMessage]) -> &str {
         .expect("build_messages must emit # Current Time / Environment snapshot")
 }
 
+/// 前置稳定块（messages[1]，role=system，含 # Environment 节）。
+fn stable_front_block(msgs: &[LlmMessage]) -> &str {
+    msgs.iter()
+        .skip(1)
+        .find(|m| m.role == "system" && m.content.contains("# Environment"))
+        .map(|m| m.content.as_str())
+        .expect("stable front block must exist")
+}
+
 // ---------------------------------------------------------------------------
 // ① # Environment 快照注入
 // ---------------------------------------------------------------------------
@@ -118,7 +127,7 @@ fn format_extra_dirs_snapshot_empty_and_non_empty() {
 }
 
 #[test]
-fn build_messages_injects_extra_dirs_in_snapshot_without_touching_system_prompt() {
+fn build_messages_injects_extra_dirs_in_stable_env_without_touching_system_prompt() {
     let ws = tempfile::tempdir().unwrap();
     let extra_a = tempfile::tempdir().unwrap();
     let extra_b = tempfile::tempdir().unwrap();
@@ -144,24 +153,34 @@ fn build_messages_injects_extra_dirs_in_snapshot_without_touching_system_prompt(
         msgs[0].content
     );
 
-    let snap = find_env_snapshot(&msgs);
-    let ws_line = format!("\nworkspace: {}", ws.path().display());
-    let ws_pos = snap.find(&ws_line).expect("workspace line missing");
-    let extra_pos = snap
+    // extra_dirs 前置进稳定块 # Environment 节（2026-12-13 三层拆分）。
+    let stable = stable_front_block(&msgs);
+    let env_pos = stable
+        .find("# Environment")
+        .expect("Environment section missing");
+    let extra_pos = stable
         .find("\nextra_dirs (")
         .expect("extra_dirs section missing");
     assert!(
-        extra_pos > ws_pos,
-        "extra_dirs must follow workspace line: {snap}"
+        extra_pos > env_pos,
+        "extra_dirs must follow Environment header: {stable}"
     );
     assert!(
-        snap.contains(&format!("\n  - {}", extra_a.path().display())),
-        "missing extra_a: {snap}"
+        stable.contains(&format!("\n  - {}", extra_a.path().display())),
+        "missing extra_a: {stable}"
     );
     assert!(
-        snap.contains(&format!("\n  - {}", extra_b.path().display())),
-        "missing extra_b: {snap}"
+        stable.contains(&format!("\n  - {}", extra_b.path().display())),
+        "missing extra_b: {stable}"
     );
+    // workspace 路径行已去重（2026-12-13：system#1 ## Workspace 承载）。
+    assert!(
+        !stable.contains(&format!("\nworkspace: {}", ws.path().display())),
+        "workspace line deduped out of the stable block: {stable}"
+    );
+    // 动态快照（digest）不再携带 extra_dirs。
+    let digest = find_env_snapshot(&msgs);
+    assert!(!digest.contains("extra_dirs"), "digest: {digest}");
 }
 
 #[test]

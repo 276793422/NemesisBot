@@ -1543,10 +1543,46 @@ impl AgentLoop {
                 content: messages[idx].content.clone(),
             });
         }
+        // （2026-12-13 稳定上下文前置批）前置稳定块 + Branch Context 两条
+        // 同账：与 digest 同为 rebuilt-on-every-request 且从不持久化的
+        // 注入，replay 按 index 重插（rebuild 的 sort-by-index 插入机制
+        // 零改动覆盖）。
+        if let Some(idx) = build_annotation.stable_index {
+            replay_injections.push(crate::replay::InjectionRecord {
+                index: idx,
+                role: messages[idx].role.clone(),
+                source: crate::replay::INJECTION_STABLE_CONTEXT.to_string(),
+                content: messages[idx].content.clone(),
+            });
+        }
+        if let Some(idx) = build_annotation.branch_index {
+            replay_injections.push(crate::replay::InjectionRecord {
+                index: idx,
+                role: messages[idx].role.clone(),
+                source: crate::replay::INJECTION_BRANCH_CONTEXT.to_string(),
+                content: messages[idx].content.clone(),
+            });
+        }
+        // （2026-12-14 缓存命中修复 F1）时间/环境快照恒尾消息同账：同
+        // rebuilt-on-every-request 且从不持久化，replay 按 index 重插。
+        if let Some(idx) = build_annotation.time_index {
+            replay_injections.push(crate::replay::InjectionRecord {
+                index: idx,
+                role: messages[idx].role.clone(),
+                source: crate::replay::INJECTION_TIME_SNAPSHOT.to_string(),
+                content: messages[idx].content.clone(),
+            });
+        }
         let mut replay_voice: Option<crate::replay::VoiceAppend> = None;
 
         // Voice playback prompt injection: append to last user message (not stored in history).
-        if voice_playback && let Some(pos) = messages.iter().rposition(|m| m.role == "user") {
+        // （2026-12-14 F1）排除恒尾时间/环境快照消息——它 role=snapshot_role
+        //（默认 user）恒在最后，rposition 不排除会错把语音后缀加到时间消息上。
+        let voice_pos = messages
+            .iter()
+            .rposition(|m| m.role == "user")
+            .filter(|&pos| Some(pos) != build_annotation.time_index);
+        if voice_playback && let Some(pos) = voice_pos {
             messages[pos].content.push_str(VOICE_PLAYBACK_SUFFIX);
             replay_voice = Some(crate::replay::VoiceAppend {
                 index: pos,

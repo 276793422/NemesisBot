@@ -72,8 +72,17 @@ fn merged_of(msgs: &[LlmMessage]) -> &str {
         .expect("merged context message must exist")
 }
 
-/// 缺省 = Trusted：声明段 verbatim 注入，无横幅（主对话/selfbuilt
-/// 行为零变化）。
+/// 前置稳定块（2026-12-13 三层拆分：TIANGONG 声明节迁入 messages[1]）。
+fn stable_block_of(msgs: &[LlmMessage]) -> &str {
+    msgs.iter()
+        .skip(1)
+        .find(|m| m.role == "system" && m.content.contains("# Environment"))
+        .map(|m| m.content.as_str())
+        .expect("stable front block must exist")
+}
+
+/// 缺省 = Trusted：声明段 verbatim 注入（前置稳定块），无横幅
+/// （主对话/selfbuilt 行为零变化）。
 #[test]
 fn default_trust_injects_decl_verbatim() {
     let al = kd_loop();
@@ -83,21 +92,23 @@ fn default_trust_injects_decl_verbatim() {
         "缺省档 = trusted"
     );
     let msgs = al.build_messages(&kd_instance());
-    let merged = merged_of(&msgs);
-    assert!(merged.contains("# 天工"));
-    assert!(!merged.contains("Untrusted Workspace Instructions"));
+    let stable = stable_block_of(&msgs);
+    assert!(stable.contains("# 天工"));
+    assert!(!stable.contains("Untrusted Workspace Instructions"));
+    // 声明段不再进 digest 帧（已前置）。
+    assert!(!merged_of(&msgs).contains("# 天工"));
 }
 
-/// annotate：同款横幅前置 + 段照常注入（横幅在段标题之前）。
+/// annotate：同款横幅前置 + 段照常注入（横幅在段标题之前，稳定块内）。
 #[test]
 fn annotate_prepends_banner_and_keeps_decl() {
     let al = kd_loop();
     al.set_instruction_trust(crate::workspace_instructions::InstructionTrust::Annotate);
     let msgs = al.build_messages(&kd_instance());
-    let merged = merged_of(&msgs);
-    assert!(merged.contains("# 天工"));
-    let banner = merged.find("Untrusted Workspace Instructions").unwrap();
-    let decl = merged.find("# 天工").unwrap();
+    let stable = stable_block_of(&msgs);
+    assert!(stable.contains("# 天工"));
+    let banner = stable.find("Untrusted Workspace Instructions").unwrap();
+    let decl = stable.find("# 天工").unwrap();
     assert!(banner < decl, "横幅必须前置于声明段");
 }
 
@@ -107,26 +118,28 @@ fn isolated_skips_decl_section() {
     let al = kd_loop();
     al.set_instruction_trust(crate::workspace_instructions::InstructionTrust::Isolated);
     let msgs = al.build_messages(&kd_instance());
-    let merged = merged_of(&msgs);
-    assert!(!merged.contains("# 天工"), "isolated 下声明段整段缺席");
-    assert!(!merged.contains("天工引导文件"));
-    // 合并消息本身仍在（快照段恒在）——isolated 只裁声明面。
-    assert!(merged.contains("# Current Time"));
+    let stable = stable_block_of(&msgs);
+    assert!(!stable.contains("# 天工"), "isolated 下声明段整段缺席");
+    assert!(!stable.contains("天工引导文件"));
+    // digest 快照段恒在——isolated 只裁声明面。（2026-12-14 F1：时间节
+    // 拆出恒尾消息，digest 恒在节特征改挂 Runtime Mode。）
+    assert!(merged_of(&msgs).contains("# Runtime Mode"));
 }
 
-/// 热更新：trusted 构建后切 isolated，下一轮即生效、无残留；切回恢复。
+/// 热更新：trusted 构建后切 isolated，下一轮即生效、无残留；切回恢复
+///（稳定块随 trust 档逐 build 重渲染）。
 #[test]
 fn hot_apply_takes_effect_next_build() {
     let al = kd_loop();
     let inst = kd_instance();
-    assert!(merged_of(&al.build_messages(&inst)).contains("# 天工"));
+    assert!(stable_block_of(&al.build_messages(&inst)).contains("# 天工"));
 
     al.set_instruction_trust(crate::workspace_instructions::InstructionTrust::Isolated);
     assert!(
-        !merged_of(&al.build_messages(&inst)).contains("# 天工"),
+        !stable_block_of(&al.build_messages(&inst)).contains("# 天工"),
         "切档下一轮即生效"
     );
 
     al.set_instruction_trust(crate::workspace_instructions::InstructionTrust::Trusted);
-    assert!(merged_of(&al.build_messages(&inst)).contains("# 天工"));
+    assert!(stable_block_of(&al.build_messages(&inst)).contains("# 天工"));
 }

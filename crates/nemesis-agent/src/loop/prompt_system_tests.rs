@@ -236,19 +236,48 @@ fn build_digest(al: &AgentLoop) -> String {
 #[test]
 fn snapshot_sections_pro_vs_classic_gate() {
     let al = ps_loop();
-    // Pro：数据声明节在场。
+    // Pro：数据声明节前置稳定块（2026-12-13 拆分；外部来源降权留 digest）。
     al.set_prompt_system(crate::prompt::PromptSystem::Pro);
-    let digest = build_digest(&al);
+    let instance = al.get_or_create_instance("sess:snap");
+    instance.add_user_message("你好");
+    let (msgs, _) = al.build_messages_with_memory_annotated(&instance, None, None);
+    let stable = msgs
+        .iter()
+        .skip(1)
+        .find(|m| m.role == "system" && m.content.contains("# Environment"))
+        .map(|m| m.content.clone())
+        .expect("前置稳定块缺失");
+    let digest = msgs
+        .iter()
+        .find(|m| m.content.contains("<system-reminder>"))
+        .map(|m| m.content.clone())
+        .expect("合并快照消息缺失");
     assert!(
-        digest.contains("# 输入数据声明"),
-        "Pro 体系应渲染输入数据声明节"
+        stable.contains("# 输入数据声明"),
+        "Pro 体系应渲染输入数据声明节（稳定块）"
     );
+    assert!(!digest.contains("# 输入数据声明"), "数据声明不再进动态快照");
 
     // Classic：两节都不渲染（字节不变承诺的快照侧证明）。
     al.set_prompt_system(crate::prompt::PromptSystem::Classic);
-    let digest = build_digest(&al);
+    let instance = al.get_or_create_instance("sess:snap");
+    instance.add_user_message("再测一轮");
+    let (msgs, _) = al.build_messages_with_memory_annotated(&instance, None, None);
+    let stable = msgs
+        .iter()
+        .skip(1)
+        .find(|m| m.role == "system" && m.content.contains("# Environment"))
+        .map(|m| m.content.clone())
+        .expect("前置稳定块缺失");
+    let digest = msgs
+        .iter()
+        .find(|m| m.content.contains("<system-reminder>"))
+        .map(|m| m.content.clone())
+        .expect("合并快照消息缺失");
     assert!(
-        !digest.contains("# 输入数据声明") && !digest.contains("# 来源声明"),
+        !stable.contains("# 输入数据声明")
+            && !digest.contains("# 输入数据声明")
+            && !digest.contains("# 来源声明"),
         "Classic 体系不得渲染新节"
     );
 }

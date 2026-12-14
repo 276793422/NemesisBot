@@ -47,6 +47,23 @@ use crate::types::ConversationTurn;
 /// Ledger source tag: the merged time/env + skills + instructions + memory
 /// `<system-reminder>` injected by `build_messages_with_memory`.
 pub const INJECTION_CONTEXT_DIGEST: &str = "context_digest";
+/// Ledger source tag (2026-12-13 稳定上下文前置批): the stable front block —
+/// independent 2nd system message (env/extra_dirs/VM note/file refs/untrusted
+/// declaration + skills catalog dedup + dev_env + instruction chain +
+/// TIANGONG + workflow_edit + tier + Runtime Policy 三行 + Pro paste_data),
+/// rebuilt every request and never persisted.
+pub const INJECTION_STABLE_CONTEXT: &str = "stable_context";
+/// Ledger source tag (2026-12-13 稳定上下文前置批): the Branch Context
+/// independent message (session sidecar meta `branch_summary`; role =
+/// snapshot_role, no frame wrapper), rebuilt every request and never persisted.
+pub const INJECTION_BRANCH_CONTEXT: &str = "branch_context";
+/// Ledger source tag (2026-12-14 缓存命中修复 F1): the trailing time/env
+/// snapshot message — `# Current Time / Environment snapshot` rendered fresh
+/// every request and appended at the END of the message vec (after the latest
+/// user turn), never persisted. Kept out of the context digest so the digest
+/// prefix stays stable within a minute (F1 拆分：时间节翻动不再拖断 digest
+/// 之前的历史前缀缓存)。
+pub const INJECTION_TIME_SNAPSHOT: &str = "time_snapshot";
 /// Ledger source tag: the grace-round closing nudge (transient, appended).
 pub const INJECTION_GRACE_NUDGE: &str = "grace_nudge";
 /// Ledger source tag: the degenerate-answer nudge (transient, appended).
@@ -115,6 +132,18 @@ pub struct BuildAnnotation {
     /// Position of the merged context-digest injection in the returned vec,
     /// `None` when no injection happened (no system prompt to protect).
     pub digest_index: Option<usize>,
+    /// （2026-12-13 稳定上下文前置批）Position of the stable front block
+    /// (independent 2nd system message), `None` when not injected (same
+    /// gating as `digest_index`). Recorded because the block is
+    /// rebuilt-on-every-request and never persisted.
+    pub stable_index: Option<usize>,
+    /// （2026-12-13 稳定上下文前置批）Position of the Branch Context
+    /// independent message, `None` when the session has no branch summary.
+    pub branch_index: Option<usize>,
+    /// （2026-12-14 缓存命中修复 F1）Position of the trailing time/env
+    /// snapshot message (last vec entry after the latest user turn), `None`
+    /// when not appended (gate: same system-prompt gating as `digest_index`).
+    pub time_index: Option<usize>,
     /// Length of the folded+repaired history view (the persisted-derived
     /// prefix; final vec = this + injections).
     pub history_len: usize,

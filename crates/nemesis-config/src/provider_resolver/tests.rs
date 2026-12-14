@@ -1074,8 +1074,8 @@ fn test_resolve_model_config_stream_mode_passthrough() {
     assert_eq!(resolve_model_config(&cfg, "plain").unwrap().stream_mode, "");
 }
 
-// cache_breakpoints 提取：真值语义与 stream
-// 键同源（normalize_stream_value），缺省/未知值 = 关。
+// cache_breakpoints 提取（B1 三态，2026-12-13）：显式真值/假值分别落
+// Some(true)/Some(false)；缺省/未知值 = None（未设置，由端点推断）。
 
 #[test]
 fn test_extract_cache_breakpoints_value_matrix() {
@@ -1085,57 +1085,118 @@ fn test_extract_cache_breakpoints_value_matrix() {
         extract_cache_breakpoints(&extra)
     };
     // 开启侧
-    assert!(mk(json!(true)));
-    assert!(mk(json!("yes")));
-    assert!(mk(json!("YES")));
-    assert!(mk(json!("true")));
+    assert_eq!(mk(json!(true)), Some(true));
+    assert_eq!(mk(json!("yes")), Some(true));
+    assert_eq!(mk(json!("YES")), Some(true));
+    assert_eq!(mk(json!("true")), Some(true));
     // 关闭侧
-    assert!(!mk(json!(false)));
-    assert!(!mk(json!("no")));
-    // 缺省 / 未知值 / 非 bool 非字符串 → 关（请求体零字节变化）
+    assert_eq!(mk(json!(false)), Some(false));
+    assert_eq!(mk(json!("no")), Some(false));
+    // 缺省 / 未知值 / 非 bool 非字符串 → None（未设置 → 端点推断）
     let empty = std::collections::BTreeMap::new();
-    assert!(!extract_cache_breakpoints(&empty));
-    assert!(!mk(json!("maybe")));
-    assert!(!mk(json!(1)));
-    assert!(!mk(json!(null)));
+    assert_eq!(extract_cache_breakpoints(&empty), None);
+    assert_eq!(mk(json!("maybe")), None);
+    assert_eq!(mk(json!(1)), None);
+    assert_eq!(mk(json!(null)), None);
 }
+
+// B1 端点推断：官方 Anthropic 端点（空 base / api.anthropic.com）→ true；
+// 中转站 / 端口变体 / 其他域名 → false。
+
+#[test]
+fn test_is_official_anthropic_base() {
+    assert!(is_official_anthropic_base(""), "空 = lane 默认官方端点");
+    assert!(
+        is_official_anthropic_base("   "),
+        "空白 = lane 默认官方端点"
+    );
+    assert!(is_official_anthropic_base("https://api.anthropic.com"));
+    assert!(
+        is_official_anthropic_base("https://api.anthropic.com/v1/messages"),
+        "带路径仍按 host 判断"
+    );
+    assert!(
+        is_official_anthropic_base("API.ANTHROPIC.COM"),
+        "无 scheme + 大小写不敏感"
+    );
+    assert!(
+        is_official_anthropic_base("https://api.anthropic.com:443"),
+        "标准端口剥除后仍命中"
+    );
+    // 中转站 / 其他域 → false
+    assert!(!is_official_anthropic_base("https://relay.example.com/api"));
+    assert!(!is_official_anthropic_base("http://127.0.0.1:15721"));
+    assert!(
+        !is_official_anthropic_base("https://api.anthropic.com.evil.io"),
+        "后缀伪装不命中（host 整体比较）"
+    );
+    assert!(
+        !is_official_anthropic_base("https://api.anthropic.com:8443"),
+        "非标准端口 = 不同服务，不构成官方端点"
+    );
+    assert!(!is_official_anthropic_base("https://anthropic.com"));
+}
+
+// B1 端点推断接线（resolve_from_model_config）：显式键三态优先；缺省按
+// api_base 推断——官方端点默认开、中转站默认关。
 
 #[test]
 fn test_resolve_model_config_cache_breakpoints_passthrough() {
-    let cfg = Config {
-        model_list: vec![
-            ModelConfig {
-                extra: std::collections::BTreeMap::from([(
-                    "cache_breakpoints".to_string(),
-                    serde_json::json!(true),
-                )]),
-                model_name: "cached".to_string(),
-                model: "anthropic/claude-x".to_string(),
-                api_key: "k".to_string(),
-                ..Default::default()
-            },
-            ModelConfig {
-                extra: Default::default(),
-                model_name: "plain".to_string(),
-                model: "anthropic/claude-x".to_string(),
-                api_key: "k".to_string(),
-                ..Default::default()
-            },
-        ],
+    let mk = |model: &str, api_base: &str, cb: Option<serde_json::Value>| {
+        let mut extra = std::collections::BTreeMap::new();
+        if let Some(v) = cb {
+            extra.insert("cache_breakpoints".to_string(), v);
+        }
+        ModelConfig {
+            extra,
+            model_name: "m".to_string(),
+            model: model.to_string(),
+            api_key: "k".to_string(),
+            api_base: api_base.to_string(),
+            ..Default::default()
+        }
+    };
+    let cfg = |entries: Vec<ModelConfig>| Config {
+        model_list: entries,
         ..Default::default()
     };
-    assert!(
-        resolve_model_config(&cfg, "cached")
-            .unwrap()
-            .cache_breakpoints,
-        "开启条目透传 true"
-    );
-    assert!(
-        !resolve_model_config(&cfg, "plain")
-            .unwrap()
-            .cache_breakpoints,
-        "缺省条目透传 false"
-    );
+    let ref_of = |cfg: &Config| resolve_model_config(cfg, "m").unwrap().cache_breakpoints;
+
+    // 显式 true / false 三态透传（中转站 base 下显式 false = 关）
+    let mut c = cfg(vec![mk(
+        "anthropic/claude-x",
+        "https://relay.example.com",
+        Some(serde_json::json!(true)),
+    )]);
+    assert!(ref_of(&c), "显式 true 恒开（中转站也开）");
+    c = cfg(vec![mk(
+        "anthropic/claude-x",
+        "https://relay.example.com",
+        Some(serde_json::json!(false)),
+    )]);
+    assert!(!ref_of(&c), "显式 false 恒关（官方端点也关）");
+    c = cfg(vec![mk(
+        "anthropic/claude-x",
+        "https://api.anthropic.com",
+        Some(serde_json::json!(false)),
+    )]);
+    assert!(!ref_of(&c), "显式 false 覆盖端点推断");
+
+    // 缺省推断：官方 base → 开；中转站 → 关
+    c = cfg(vec![mk(
+        "anthropic/claude-x",
+        "https://api.anthropic.com",
+        None,
+    )]);
+    assert!(ref_of(&c), "缺省 + 官方端点 → 默认开");
+    c = cfg(vec![mk("anthropic/claude-x", "", None)]);
+    assert!(ref_of(&c), "缺省 + 空 base（= lane 默认官方端点）→ 默认开");
+    c = cfg(vec![mk(
+        "anthropic/claude-x",
+        "https://relay.example.com",
+        None,
+    )]);
+    assert!(!ref_of(&c), "缺省 + 中转站 → 默认关");
 }
 
 // BUG-b 根修回归：model 字段比对不再有 '/' 门控

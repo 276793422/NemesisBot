@@ -99,6 +99,31 @@ fn temp_store(key: &str) -> (SessionStore, std::path::PathBuf) {
     (store, dir)
 }
 
+/// 从 build 产物 + annotation 生成完整注入台账（stable/branch/digest/time 全部落账）。
+/// 2026-12-13 三层拆分后 stable 块同样是每次 build 重注入的记入面，台账只记
+/// digest 一条会让 rebuild 少插 stable 块（count diff）。2026-12-14 F1 拆出后
+/// 时间/环境快照恒尾消息同账。
+fn full_injections(messages: &[LlmMessage], annotation: &BuildAnnotation) -> Vec<InjectionRecord> {
+    let mut out = Vec::new();
+    for (index, source) in [
+        (annotation.stable_index, INJECTION_STABLE_CONTEXT),
+        (annotation.branch_index, INJECTION_BRANCH_CONTEXT),
+        (annotation.digest_index, INJECTION_CONTEXT_DIGEST),
+        (annotation.time_index, INJECTION_TIME_SNAPSHOT),
+    ] {
+        if let Some(i) = index {
+            let m = &messages[i];
+            out.push(InjectionRecord {
+                index: i,
+                role: m.role.clone(),
+                source: source.to_string(),
+                content: m.content.clone(),
+            });
+        }
+    }
+    out
+}
+
 /// Never-called provider (unit builds only; the full-loop test uses
 /// [`CapturingProvider`]).
 struct NoopProvider;
@@ -210,10 +235,22 @@ fn test_rebuild_byte_exact_with_ledger_and_later_history() {
         .expect("digest must be injected with system[0] + trailing user");
     assert_eq!(annotation.history_len, 4, "no summary cache: full history");
     assert!(annotation.summary_as_of.is_none());
+    // （2026-12-14 F1）digest 不再内嵌时间节（时间节拆出恒尾消息）——
+    // digest 位置断言改挂恒在的动态节（Runtime Mode）；时间断言挂恒尾
+    // 时间/环境快照消息。
     assert!(
-        messages[digest_index].content.contains("# Current Time"),
+        messages[digest_index].content.contains("# Runtime Mode"),
         "digest content expected at {}",
         digest_index
+    );
+    let time_index = annotation
+        .time_index
+        .expect("trailing time snapshot appended with trailing user");
+    assert_eq!(time_index, messages.len() - 1, "time snapshot is the tail");
+    assert!(
+        messages[time_index].content.contains("# Current Time"),
+        "time snapshot expected at {}",
+        time_index
     );
 
     let recorded: Vec<serde_json::Value> = messages
@@ -229,12 +266,7 @@ fn test_rebuild_byte_exact_with_ledger_and_later_history() {
         messages_count: messages.len(),
         roles: messages.iter().map(|m| m.role.clone()).collect(),
         history_len_at_build: annotation.history_len,
-        injections: vec![InjectionRecord {
-            index: digest_index,
-            role: messages[digest_index].role.clone(),
-            source: INJECTION_CONTEXT_DIGEST.to_string(),
-            content: messages[digest_index].content.clone(),
-        }],
+        injections: full_injections(&messages, &annotation),
         voice_append: None,
         summary_as_of: annotation.summary_as_of.clone(),
         vision_projected: false,
@@ -1221,16 +1253,16 @@ fn test_rebuild_reapplies_vision_projection() {
         messages.iter().all(|m| m.images.is_empty()),
         "构建期图片字节不得进请求"
     );
-    assert!(
-        messages.last().unwrap().content.contains("[图片未发送"),
-        "当前轮拒绝注明"
-    );
+    // （2026-12-14 F1）恒尾时间/环境快照消息在最后——当前轮（最后 user
+    // 轮）在其前一条。
+    let time_tail = annotation.time_index.is_some() as usize;
+    let last_turn = &messages[messages.len() - 1 - time_tail];
+    assert!(last_turn.content.contains("[图片未发送"), "当前轮拒绝注明");
 
     let recorded: Vec<serde_json::Value> = messages
         .iter()
         .filter_map(|m| serde_json::to_value(m).ok())
         .collect();
-    let digest_index = annotation.digest_index;
     append_projection_record(&RequestProjectionRecord {
         trace_id: "t10-vision".to_string(),
         session_key: key.clone(),
@@ -1239,16 +1271,7 @@ fn test_rebuild_reapplies_vision_projection() {
         messages_count: messages.len(),
         roles: messages.iter().map(|m| m.role.clone()).collect(),
         history_len_at_build: annotation.history_len,
-        injections: digest_index
-            .map(|i| {
-                vec![InjectionRecord {
-                    index: i,
-                    role: messages[i].role.clone(),
-                    source: INJECTION_CONTEXT_DIGEST.to_string(),
-                    content: messages[i].content.clone(),
-                }]
-            })
-            .unwrap_or_default(),
+        injections: full_injections(&messages, &annotation),
         voice_append: None,
         summary_as_of: annotation.summary_as_of.clone(),
         vision_projected: true,
@@ -1269,8 +1292,10 @@ fn test_rebuild_reapplies_vision_projection() {
                 rebuilt.iter().all(|m| m.images.is_empty()),
                 "重建视图同样不含图片字节"
             );
+            // （2026-12-14 F1）重建视图同样带恒尾时间消息——当前轮在倒数第二。
+            let rebuilt_last_turn = &rebuilt[rebuilt.len() - 1 - time_tail];
             assert!(
-                rebuilt.last().unwrap().content.contains("[图片未发送"),
+                rebuilt_last_turn.content.contains("[图片未发送"),
                 "重建视图带当前轮拒绝注明"
             );
         }
@@ -1323,7 +1348,6 @@ fn test_rebuild_vision_projection_truncates_before_projecting() {
         .iter()
         .filter_map(|m| serde_json::to_value(m).ok())
         .collect();
-    let digest_index = annotation.digest_index;
     append_projection_record(&RequestProjectionRecord {
         trace_id: "t10-vision-fd".to_string(),
         session_key: key.clone(),
@@ -1332,16 +1356,7 @@ fn test_rebuild_vision_projection_truncates_before_projecting() {
         messages_count: messages.len(),
         roles: messages.iter().map(|m| m.role.clone()).collect(),
         history_len_at_build: annotation.history_len,
-        injections: digest_index
-            .map(|i| {
-                vec![InjectionRecord {
-                    index: i,
-                    role: messages[i].role.clone(),
-                    source: INJECTION_CONTEXT_DIGEST.to_string(),
-                    content: messages[i].content.clone(),
-                }]
-            })
-            .unwrap_or_default(),
+        injections: full_injections(&messages, &annotation),
         voice_append: None,
         summary_as_of: annotation.summary_as_of.clone(),
         vision_projected: true,
@@ -1777,12 +1792,12 @@ fn test_rebuild_reapplies_vision_projection_lane_form() {
         Some(nemesis_types::capability::VisionSource::Lane),
         "折入来源必须是 Lane"
     );
+    // （2026-12-14 F1）恒尾时间/环境快照消息在最后——当前轮（最后 user
+    // 轮）在其前一条。
+    let time_tail_lane = annotation.time_index.is_some() as usize;
+    let last_turn_lane = &messages[messages.len() - 1 - time_tail_lane];
     assert!(
-        messages
-            .last()
-            .unwrap()
-            .content
-            .contains("[图片未发送: 当前通道"),
+        last_turn_lane.content.contains("[图片未发送: 当前通道"),
         "当前轮注记必须 lane 形态（点名通道）"
     );
 
@@ -1790,7 +1805,6 @@ fn test_rebuild_reapplies_vision_projection_lane_form() {
         .iter()
         .filter_map(|m| serde_json::to_value(m).ok())
         .collect();
-    let digest_index = annotation.digest_index;
     let append = |src: Option<String>| {
         append_projection_record(&RequestProjectionRecord {
             trace_id: "t10-vision-lane".to_string(),
@@ -1800,16 +1814,7 @@ fn test_rebuild_reapplies_vision_projection_lane_form() {
             messages_count: messages.len(),
             roles: messages.iter().map(|m| m.role.clone()).collect(),
             history_len_at_build: annotation.history_len,
-            injections: digest_index
-                .map(|i| {
-                    vec![InjectionRecord {
-                        index: i,
-                        role: messages[i].role.clone(),
-                        source: INJECTION_CONTEXT_DIGEST.to_string(),
-                        content: messages[i].content.clone(),
-                    }]
-                })
-                .unwrap_or_default(),
+            injections: full_injections(&messages, &annotation),
             voice_append: None,
             summary_as_of: annotation.summary_as_of.clone(),
             vision_projected: true,
@@ -1831,12 +1836,10 @@ fn test_rebuild_reapplies_vision_projection_lane_form() {
         RebuildOutcome::Rebuilt(rebuilt) => {
             verify_request_replay(&rebuilt, &recorded)
                 .expect("lane 投影重放必须与生产 build 字节一致");
+            // （2026-12-14 F1）重建视图同样带恒尾时间消息——当前轮在倒数第二。
+            let rebuilt_last_turn = &rebuilt[rebuilt.len() - 1 - time_tail_lane];
             assert!(
-                rebuilt
-                    .last()
-                    .unwrap()
-                    .content
-                    .contains("[图片未发送: 当前通道"),
+                rebuilt_last_turn.content.contains("[图片未发送: 当前通道"),
                 "重建视图带 lane 形态当前轮注记"
             );
         }

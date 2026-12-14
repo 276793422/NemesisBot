@@ -100,7 +100,7 @@ impl crate::r#loop::LlmProvider for NoopProvider {
 }
 
 #[test]
-fn test_skills_digest_injected_when_changed() {
+fn test_skills_catalog_dedup_and_runtime_update_section() {
     use crate::r#loop::AgentLoop;
     use crate::types::AgentConfig;
 
@@ -153,46 +153,52 @@ fn test_skills_digest_injected_when_changed() {
         },
     ]);
 
-    // First build: digest injected (catalog never seen for this session).
-    // merge: the message is wrapped in <system-reminder>.
+    // ① 首建：启动基线落定，当前目录与基线一致 → 目录节零字节
+    // （2026-12-13 去重：system#1 的 ## Loaded Skills 已覆盖同信息，
+    // 重复渲染每轮全价重算无收益）。
     let m1 = agent_loop.build_messages(&instance);
     assert!(
-        m1.iter().any(|m| {
-            m.content.contains("<system-reminder>")
-                && m.content.contains("# Available Skills")
-                && m.content.contains("demo")
-        }),
-        "first build injects the catalog (system-reminder wrapped)"
+        !m1.iter().any(|m| m.content.contains("# Available Skills")),
+        "首建目录与启动基线一致 → 目录节去重零字节"
     );
-    // Second build, same catalog: the digest message RE-APPEARS
-    // byte-identically (stable re-emission — injection is not persisted,
-    // so each build re-sends it; identical bytes keep the prefix).
-    let m2 = agent_loop.build_messages(&instance);
-    assert_eq!(
-        m2.len(),
-        m1.len(),
-        "unchanged catalog re-emits the same message (same count)"
-    );
-    let strip_time = |c: &str| -> String {
-        c.lines()
-            .filter(|l| !l.contains("Current Time") && !l.trim_start().starts_with("20"))
-            .collect::<Vec<_>>()
-            .join(
-                "
-",
-            )
+
+    // ② 装技能（纯文件操作，下一 build 重扫可见）→ 前置稳定块出现
+    // 「运行期更新」目录节（system role 消息，不包 <system-reminder> 帧）。
+    let mk_skill = |name: &str| {
+        let d = ws.join("skills").join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Demo {name}\n---\nbody"),
+        )
+        .unwrap();
     };
-    let snap1: Vec<String> = m1
+    mk_skill("extra");
+    let m2 = agent_loop.build_messages(&instance);
+    let stable2 = m2
         .iter()
-        .filter(|m| m.content.contains("# Available Skills"))
-        .map(|m| strip_time(&m.content))
-        .collect();
-    let snap2: Vec<String> = m2
+        .find(|m| m.role == "system" && m.content.contains("# Environment"))
+        .expect("前置稳定块消息在场");
+    assert!(
+        stable2.content.contains("# Available Skills（运行期更新）"),
+        "装技能后稳定块出运行期更新目录节"
+    );
+    assert!(stable2.content.contains("extra"), "{stable2:?}");
+    assert!(
+        !stable2.content.contains("<system-reminder>"),
+        "稳定块不包帧"
+    );
+
+    // ③ 再建：稳定块逐字节重发（rebuilt-every-build 字节稳定语义）。
+    let m3 = agent_loop.build_messages(&instance);
+    let stable3 = m3
         .iter()
-        .filter(|m| m.content.contains("# Available Skills"))
-        .map(|m| strip_time(&m.content))
-        .collect();
-    assert_eq!(snap1, snap2, "identical re-emission (time-insensitive)");
+        .find(|m| m.role == "system" && m.content.contains("# Environment"))
+        .expect("前置稳定块消息在场");
+    assert_eq!(
+        stable2.content, stable3.content,
+        "unchanged re-emission is byte-identical"
+    );
 }
 
 #[test]
@@ -366,10 +372,11 @@ fn test_render_change_reminder_pure_function() {
     assert!(both.contains("skills_list"), "{both}");
 }
 
-// 集成：build_messages 链路上装/卸技能 → 下一轮 merged snapshot 带
-// 「# Skills Changed」节；再下一轮回到无提醒稳定形态（loader 每 build
-// 重扫盘，纯文件系统操作即可驱动）。会话无 session_key（兼容路径）走
-// "" 基线键。
+// 集成：build_messages 链路上装/卸技能 → digest（merged snapshot 内
+// 「# Skills Changed」节）只在变化轮出现；前置稳定块的目录节按
+// 「启动基线去重 + 运行期更新节」语义渲染（2026-12-13 三层拆分后）。
+// loader 每 build 重扫盘，纯文件系统操作即可驱动。会话无 session_key
+// （兼容路径）走 "" 基线键。
 #[test]
 fn test_skills_change_reminder_in_build_messages() {
     use crate::r#loop::AgentLoop;
@@ -425,15 +432,20 @@ fn test_skills_change_reminder_in_build_messages() {
         },
     ]);
 
-    // ① 首建：基线——有目录节，无提醒。
+    // ① 首建：基线——目录与启动基线一致 → 目录节去重零字节
+    //（2026-12-13），无提醒。
     let m1 = agent_loop.build_messages(&instance);
-    assert!(m1.iter().any(|m| m.content.contains("# Available Skills")));
+    assert!(
+        !m1.iter().any(|m| m.content.contains("# Available Skills")),
+        "首建目录与启动基线一致 → 目录节去重零字节"
+    );
     assert!(
         !m1.iter().any(|m| m.content.contains("# Skills Changed")),
         "首建落基线不提醒"
     );
 
-    // ② 装技能（纯文件操作，下一 build 重扫可见）→ 提醒节。
+    // ② 装技能（纯文件操作，下一 build 重扫可见）→ digest 提醒节；
+    // 前置稳定块出现「运行期更新」目录节（system role 消息）。
     mk_skill("extra");
     let m2 = agent_loop.build_messages(&instance);
     assert!(
@@ -441,20 +453,37 @@ fn test_skills_change_reminder_in_build_messages() {
             .any(|m| m.content.contains("# Skills Changed") && m.content.contains("+extra")),
         "装技能后下一轮有提醒"
     );
+    assert!(
+        m2.iter().any(|m| {
+            m.role == "system" && m.content.contains("# Available Skills（运行期更新）")
+        }),
+        "装技能后稳定块出运行期更新目录节"
+    );
 
-    // ③ 再下一轮：快照已更新 → 提醒消失（merged 字节回到稳定形态）。
+    // ③ 再下一轮：快照已更新 → 提醒消失；更新目录节仍在（当前目录
+    // ≠ 启动基线，随稳定块逐字节重发）。
     let m3 = agent_loop.build_messages(&instance);
     assert!(
         !m3.iter().any(|m| m.content.contains("# Skills Changed")),
         "提醒只在变化轮出现"
     );
+    assert!(
+        m3.iter().any(|m| {
+            m.role == "system" && m.content.contains("# Available Skills（运行期更新）")
+        }),
+        "目录与基线不一致 → 更新节保持"
+    );
 
-    // ④ 卸技能 → -extra 提醒。
+    // ④ 卸技能 → -extra 提醒；目录回到启动基线 → 更新节重新去重消失。
     std::fs::remove_dir_all(ws.join("skills").join("extra")).unwrap();
     let m4 = agent_loop.build_messages(&instance);
     assert!(
         m4.iter()
             .any(|m| m.content.contains("# Skills Changed") && m.content.contains("-extra")),
         "卸技能后下一轮有提醒"
+    );
+    assert!(
+        !m4.iter().any(|m| m.content.contains("# Available Skills")),
+        "目录回到启动基线 → 更新节重新去重零字节"
     );
 }

@@ -75,7 +75,16 @@ fn merged_of(msgs: &[LlmMessage]) -> &str {
         .expect("merged context message must exist")
 }
 
-/// 缺省 = Trusted：根链 verbatim 注入，无横幅。
+/// 前置稳定块（2026-12-13 三层拆分：指令链节迁入 messages[1]，role=system）。
+fn stable_block_of(msgs: &[LlmMessage]) -> &str {
+    msgs.iter()
+        .skip(1)
+        .find(|m| m.role == "system" && m.content.contains("# Environment"))
+        .map(|m| m.content.as_str())
+        .expect("stable front block must exist")
+}
+
+/// 缺省 = Trusted：根链 verbatim 注入（前置稳定块），无横幅。
 #[test]
 fn default_trust_injects_chain_verbatim() {
     let ws = n7_workspace();
@@ -88,13 +97,15 @@ fn default_trust_injects_chain_verbatim() {
     let inst = AgentInstance::new(n7_config());
     inst.add_user_message("hi");
     let msgs = al.build_messages(&inst);
-    let merged = merged_of(&msgs);
-    assert!(merged.contains("# Workspace Instructions"));
-    assert!(merged.contains("ROOT RULES: n7 chain marker."));
-    assert!(!merged.contains("Untrusted Workspace Instructions"));
+    let stable = stable_block_of(&msgs);
+    assert!(stable.contains("# Workspace Instructions"));
+    assert!(stable.contains("ROOT RULES: n7 chain marker."));
+    assert!(!stable.contains("Untrusted Workspace Instructions"));
+    // 指令链不再进 digest 帧（已前置）。
+    assert!(!merged_of(&msgs).contains("ROOT RULES"));
 }
 
-/// annotate：横幅前置 + 区块照常注入。
+/// annotate：横幅前置 + 区块照常注入（稳定块内）。
 #[test]
 fn annotate_prepends_banner_and_keeps_section() {
     let ws = n7_workspace();
@@ -103,16 +114,17 @@ fn annotate_prepends_banner_and_keeps_section() {
     let inst = AgentInstance::new(n7_config());
     inst.add_user_message("hi");
     let msgs = al.build_messages(&inst);
-    let merged = merged_of(&msgs);
-    assert!(merged.contains("Untrusted Workspace Instructions"));
+    let stable = stable_block_of(&msgs);
+    assert!(stable.contains("Untrusted Workspace Instructions"));
     // 横幅在区块标题之前（第一眼看到来源属性）。
-    let banner = merged.find("Untrusted Workspace Instructions").unwrap();
-    let section = merged.find("# Workspace Instructions").unwrap();
+    let banner = stable.find("Untrusted Workspace Instructions").unwrap();
+    let section = stable.find("# Workspace Instructions").unwrap();
     assert!(banner < section);
-    assert!(merged.contains("ROOT RULES: n7 chain marker."));
+    assert!(stable.contains("ROOT RULES: n7 chain marker."));
 }
 
-/// isolated：根链区块整段缺席（时间/环境快照段照常——合并消息仍在）。
+/// isolated：根链区块整段缺席（digest 时间/环境快照段照常——合并消息仍在；
+/// 稳定块 Environment 节恒在）。
 #[test]
 fn isolated_skips_chain_section() {
     let ws = n7_workspace();
@@ -121,11 +133,12 @@ fn isolated_skips_chain_section() {
     let inst = AgentInstance::new(n7_config());
     inst.add_user_message("hi");
     let msgs = al.build_messages(&inst);
-    let merged = merged_of(&msgs);
-    assert!(!merged.contains("# Workspace Instructions"));
-    assert!(!merged.contains("ROOT RULES"));
-    // 合并消息本身仍在（快照段恒在）——isolated 只裁指令面。
-    assert!(merged.contains("# Current Time"));
+    let stable = stable_block_of(&msgs);
+    assert!(!stable.contains("# Workspace Instructions"));
+    assert!(!stable.contains("ROOT RULES"));
+    // digest 快照段恒在——isolated 只裁指令面。（2026-12-14 F1：时间节
+    // 拆出恒尾消息，digest 恒在节特征改挂 Runtime Mode。）
+    assert!(merged_of(&msgs).contains("# Runtime Mode"));
 }
 
 /// isolated：惰性发现段同样缺席，但缓冲照常排空（不无限积压）。
@@ -168,7 +181,8 @@ fn annotate_banners_lazy_discovery_section() {
     assert!(banner < lazy, "横幅前置于惰性段");
 }
 
-/// 热更新：trusted 构建后切 isolated，下一轮即生效、无残留。
+/// 热更新：trusted 构建后切 isolated，下一轮即生效、无残留（稳定块随
+/// trust 档逐 build 重渲染）。
 #[test]
 fn hot_apply_takes_effect_next_build() {
     let ws = n7_workspace();
@@ -177,17 +191,17 @@ fn hot_apply_takes_effect_next_build() {
     inst.add_user_message("hi");
 
     let msgs = al.build_messages(&inst);
-    let merged1 = merged_of(&msgs);
-    assert!(merged1.contains("ROOT RULES"));
+    assert!(stable_block_of(&msgs).contains("ROOT RULES"));
 
     al.set_instruction_trust(crate::workspace_instructions::InstructionTrust::Isolated);
     let msgs = al.build_messages(&inst);
-    let merged2 = merged_of(&msgs);
-    assert!(!merged2.contains("ROOT RULES"), "切档下一轮即生效");
+    assert!(
+        !stable_block_of(&msgs).contains("ROOT RULES"),
+        "切档下一轮即生效"
+    );
 
     // 切回 trusted 同样即时恢复（无状态残留——区块逐 build 重渲染）。
     al.set_instruction_trust(crate::workspace_instructions::InstructionTrust::Trusted);
     let msgs = al.build_messages(&inst);
-    let merged3 = merged_of(&msgs);
-    assert!(merged3.contains("ROOT RULES"));
+    assert!(stable_block_of(&msgs).contains("ROOT RULES"));
 }

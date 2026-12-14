@@ -250,6 +250,8 @@ fn per_session_buckets_isolate_concurrent_turns() {
     );
 
     // workflow_edit 同款分桶：A set、B 不带（remove 本键）→ A 条目不受影响。
+    // （2026-12-13 前置迁移：workflow_edit 节渲染进前置稳定块，不再进
+    // digest——断言目标随之换到稳定块。）
     agent_loop.pending_workflow_edit.lock().insert(
         "sess-a".to_string(),
         nemesis_types::channel::WorkflowEditTarget {
@@ -260,8 +262,14 @@ fn per_session_buckets_isolate_concurrent_turns() {
     agent_loop.pending_workflow_edit.lock().remove("sess-b");
     let (msgs_a2, _) =
         agent_loop.build_messages_with_memory_annotated_for(&inst, None, Some("sess-a"), None);
+    let stable_a2 = msgs_a2
+        .iter()
+        .skip(1)
+        .find(|m| m.role == "system" && m.content.contains("# Environment"))
+        .map(|m| m.content.as_str())
+        .expect("stable front block must exist");
     assert!(
-        find_merged(&msgs_a2).content.contains("wf-a"),
-        "B's absent-workflow_edit turn must not clear A's target"
+        stable_a2.contains("wf-a"),
+        "B's absent-workflow_edit turn must not clear A's target: {stable_a2}"
     );
 }

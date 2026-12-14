@@ -332,9 +332,11 @@ async fn build_messages_with_memory_annotation_merges_sections() {
         None,
     );
     assert!(!messages.is_empty());
-    // F1：摘要 = system 之后的独立 user turn（不再折进首条 system 消息）。
-    assert_eq!(messages[1].role, "user");
-    assert!(messages[1].content.contains("covered prefix summary"));
+    // F1：摘要 = 独立 user turn（2026-12-13 起稳定块占 messages[1]，摘要
+    // turn 在其后）——不再折进首条 system 消息。
+    assert_eq!(messages[1].role, "system");
+    assert_eq!(messages[2].role, "user");
+    assert!(messages[2].content.contains("covered prefix summary"));
     assert!(!messages[0].content.contains("covered prefix summary"));
     // memory 命中注入成 system-reminder（6035-6041 合并臂）。
     let joined = messages
