@@ -43,6 +43,11 @@ fn parse_version_key_orders_semver_numerically() {
     assert!(parse_version_key("17.14.2") > parse_version_key("17.9.8"));
 }
 
+// BUG-20261214-022：夹具用 Windows 反斜杠相对路径（r"VC\Auxiliary\Build"）
+// 构造探测目录——linux 上 join 出字面反斜杠名、永不嵌套，parse 探针恒落空
+// → linux CI 恒红（coverage + compliance 两腿首捕）。vswhere/vcvars 本就是
+// Windows 域（生产解析器只在 windows 语境消费），本测试随域门控。
+#[cfg(windows)]
 #[test]
 fn parse_vswhere_json_extracts_instances_and_sorts() {
     let dir = tempfile::tempdir().unwrap();
