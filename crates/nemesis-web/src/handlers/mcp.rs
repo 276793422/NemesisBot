@@ -191,12 +191,20 @@ fn scan_gate_verdict(
     let raw = home.and_then(|h| crate::handlers::config::read_raw_config(h).ok());
     let mode = nemesis_config::resolve_preinstall_scan(raw.as_ref());
     if mode == PreinstallScanMode::Off {
+        // 放行理由留痕（R6160）：直通 Add 此前完全静默，CI-only 假红无现场
+        // 可查（memory-scan-visual 实录）——mode/读失败两条静默放行路径打点。
+        if raw.is_none() {
+            tracing::info!(name = %name, "装前扫描门放行：config 读失败 → mode=Off（home 缺席或不可读）");
+        } else {
+            tracing::info!(name = %name, "装前扫描门放行：mode=Off（security.preinstall_scan.enabled 未开）");
+        }
         return ScanGateVerdict::Allow;
     }
 
     let allowlist = pre::Allowlist::new(pre::Allowlist::path_in_workspace(Path::new(workspace)));
     let fingerprint = pre::definition_fingerprint(definition);
     if allowlist.contains(&fingerprint) {
+        tracing::info!(name = %name, "装前扫描门放行：定义指纹已在 allowlist（已确认过同定义）");
         return ScanGateVerdict::Allow;
     }
 
@@ -214,6 +222,7 @@ fn scan_gate_verdict(
     let text = pre::definition_text(definition);
     let scan = pre::scan_text(&text, rules.as_ref());
     if scan.is_clean() {
+        tracing::info!(name = %name, "装前扫描门放行：双信号扫描干净（无注入命中、无规则命中）");
         return ScanGateVerdict::Allow;
     }
 

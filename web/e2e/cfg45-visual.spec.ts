@@ -83,6 +83,10 @@ test('配置页补全批次4+5：settings四区/models属性/coding委托/sandbo
 
   // —— 6. CodingView delegate 三键卡 ——
   await gotoRoute(page, '/#/coding')
+  // 2026-11-2x 双页签化（开发环境/工具与委派，默认落 env）：delegate 三键卡
+  // 在 TAB2——先点页签再取元素（R6160 e2e 修复批）。
+  await page.locator('[data-test="coding-tab-tools"]').waitFor({ state: 'visible' })
+  await page.locator('[data-test="coding-tab-tools"]').click()
   // toggle-switch 形态的 checkbox 视觉隐藏（slider 化）——断 attached 非 visible
   await page.locator('[data-test="delegate-enabled"]').waitFor({ state: 'attached' })
   await page.screenshot({ path: shotPath('6-coding-delegate.png'), fullPage: true })

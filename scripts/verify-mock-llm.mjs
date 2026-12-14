@@ -73,8 +73,10 @@ const APPROVAL_COMMAND = 'echo E2E_APPROVAL_MARKER_OK'
 const TEXT_REPLY = 'E2E_MOCK_TEXT_REPLY：这是 mock 模型的确定性直答回复。'
 
 // 慢速臂延迟（E2E_SLOW 标记）：bg 子代理任务文本含标记 → 延迟应答，
-// 子代理保持 running ~20s，给子代理胶囊视觉自测留截图窗口。
-const SLOW_MS = 20_000
+// 子代理保持 running（缺省 20s，给子代理胶囊视觉自测留截图窗口）。
+// R6160 起 e2e global-setup 缺省钉 15s：background spawn 走 continuation
+// park（turn 存活 = 子代理时长），窗口过长会把后续 spawn 全部串行推迟。
+const SLOW_MS = Number(process.env.E2E_SLOW_MS ?? 20_000)
 
 // 慢速工具臂（E2E_SLOW_TOOL 标记，2026-11-20 插话打断感修复 GUI 自测）：
 // 延迟应答 + sleep 工具调用 → 多轮 turn。⚠️ 机制注记（2026-11-21 插话
@@ -160,7 +162,18 @@ function lastToolCallName(body) {
 }
 
 function lastUserText(body) {
-  const msgs = (body?.messages ?? []).filter((m) => m?.role === 'user')
+  // R6160 实录修复：提示词稳定前缀拆分（f67169301）后，时间/环境/模式
+  // 快照以 user 角色 `<system-reminder>` 帧追加在任务文本**之后**——裸取
+  // 最后一条 user 会让所有 marker 路由（exec/spawn/slow_tool/bg/…）全部
+  // 落 text 直答（16 spec 连锁假红实录）。从尾向头跳过纯 reminder 帧，
+  // 取最近一条真实用户指令。
+  const msgs = (body?.messages ?? []).filter(
+    (m) =>
+      m?.role === 'user' &&
+      !String(m.content ?? '')
+        .trimStart()
+        .startsWith('<system-reminder>'),
+  )
   const last = msgs[msgs.length - 1]
   if (!last) return ''
   return typeof last.content === 'string' ? last.content : JSON.stringify(last.content ?? '')
@@ -177,7 +190,23 @@ const STEER_REPLY_TEXT =
   'E2E_STEER_ACK：插话已收到，边界说明已纳入后续处理（中间回应，主线继续）。' + STEER_REPLY_EXTRA
 const STEER_RESUME_TEXT = 'E2E_STEER_MAIN_DONE：主线任务已完成（插话已消化后继续收尾）。'
 
-function routeRequest(body) {
+function routeRequest(body0) {
+  // R6160 实录修复三：提示词稳定前缀拆分（f67169301）后，时间/环境/模式
+  // 快照以 user 角色 `<system-reminder>` 帧追加在消息序列**尾部**——裸
+  // lastRole / lastUserText / 「最后一条 user 之后的 tool 计数」全部被
+  // reminder 帧劫持（16 spec 连锁假红根：exec 续轮循环、审批卡永不来、
+  // multi 计数清零同源）。入路由先剥尾部 reminder 帧，恢复拆分前的消息
+  // 视图；下游既有路由逻辑零改动。
+  const msgs0 = body0?.messages ?? []
+  let end = msgs0.length
+  while (
+    end > 0 &&
+    msgs0[end - 1]?.role === 'user' &&
+    String(msgs0[end - 1]?.content ?? '').trimStart().startsWith('<system-reminder>')
+  ) {
+    end -= 1
+  }
+  const body = end === msgs0.length ? body0 : { ...body0, messages: msgs0.slice(0, end) }
   if (lastRole(body) === 'tool') {
     // 多工具轮（2026-11-26 scroll-follow E2E）：本 turn（最后一条 user 之后）
     // 的工具结果攒满 MULTI_TOOL_ROUNDS 个才收尾直答，否则继续回 sleep 调用。
@@ -236,6 +265,14 @@ function routeRequest(body) {
   // SPAWN2 必须先于 SPAWN 判——'E2E_TOOL_SPAWN2' 包含 'E2E_TOOL_SPAWN' 子串。
   if (text.includes('E2E_TOOL_SPAWN2')) return 'spawn_tool_2'
   if (text.includes('E2E_TOOL_SPAWN')) return 'spawn_tool'
+  // spawn 后主代理续轮（R6160 实录修复）：spawn 工具结果以 user 角色回灌
+  // （lastUserText =「Spawned subagent (id: …) for task: <任务文本>」）——
+  // 含 E2E_SLOW 子串但不是子代理请求本身；不在此分流会让主代理续轮也吃
+  // slow_text 延迟：turn 收尾拖到 SLOW_MS（=子代理完成时刻），罐头回复
+  // 迟到 → busy 中发第二条消息被前端转 steer（CI 快照实证「[steer]
+  // E2E_TOOL_SPAWN2」）/ 等 idle 则多任务并列永不重叠。罐头直答 =
+  // detached 流设计时序（spec 注解：spawn 后主代理落罐头回复）。
+  if (text.includes('Spawned subagent')) return 'text'
   // 后台进程实时输出视觉自测（2026-11-06）：background_start 起慢输出进程
   // （BGSTREAM 流式输出器每秒两行、持续 ~10min），tail/列表/详情三态有
   // 实时数据可看。

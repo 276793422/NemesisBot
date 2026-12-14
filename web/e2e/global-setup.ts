@@ -33,6 +33,22 @@ import {
 let mockProc: ChildProcess | null = null
 let supervisorProc: ChildProcess | null = null
 
+// R6160 修复批（steer-vanish / wip-resume 场景前提）：slow_tool 臂的 sleep
+// 时长缺省值在这里统一钉 30s（mock 与 spec worker 同进程继承——mock 由本
+// 进程 spawn、worker 由 runner 在 globalSetup 之后 spawn）。steer-vanish 的
+// 「用时连续 ≥20s」断言需要 sleep ≥20s 才能与旧 BUG「缓冲重置 0-4s」形态
+// 区分（CI 裸跑 npx playwright test 无 env，缺省 3s 让场景静默变形假红）；
+// wip-resume 的硬杀窗口同步受益。显式 env 优先（??= 不覆盖调用方意志）。
+// SLOW_TOOL_MS 刻意不动（缺省 8000）：steer-receipt 的插话落点依赖 8s
+// LLM 等待窗，2000 会与回包边界竞态——两族 spec 需求相反，不能同值。
+process.env.SLOW_TOOL_SLEEP_SECS ??= '30'
+// 慢速臂（子代理胶囊/深链 spec 的 E2E_SLOW → slow_text 路由）应答延迟
+// 缺省 15s（mock 缺省 20s）：窗口要同时满足「胶囊运行态截图可见」与
+// 「park 交付后 turn 收尾」（background spawn 走 continuation park——turn
+// 存活 = 子代理时长，见 subagent-capsule-visual 状态 2 注解）；过长会把
+// 后续 spawn 全部串行推迟。executors-redirect 的 running/done 等待均富余。
+process.env.E2E_SLOW_MS ??= '15000'
+
 function logFileTail(file: string, lines = 30): string {
   try {
     const content = fs.readFileSync(file, 'utf-8')

@@ -10,9 +10,10 @@
  *      `extra_dirs=false`（印证不热生效真实存在）；
  *   3. 重启后真注入验证：`restartGateway()` 后向同一项目会话发消息 →
  *      mock 请求 `extra_dirs=true` 且 `last-request.json` 中：
- *        - `messages[0]`（system prompt）不含 `extra_dirs`（保护 prompt cache）；
- *        - `# Current Time / Environment snapshot` 节在 `workspace:` 之后
- *          准确列出 `extra_dirs` 与真实绝对路径。
+ *        - `messages[0]`（人格 system prompt）不含 `extra_dirs`（保护
+ *          prompt cache）；稳定前缀拆分（f67169301）后 env 是独立
+ *          system 消息（`# Environment` 帧），extra_dirs 挂在那里；
+ *        - `# Environment` 帧准确列出 `extra_dirs` 与真实绝对路径。
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -147,7 +148,13 @@ test('项目附加目录：醒目重启横幅视觉自测 + 重启后 LLM 请求
       `重启后项目会话请求应携带 extra_dirs=true，实际证据行: ${JSON.stringify(postLines)}`,
     ).toBe(true)
 
-    // 读取 mock LLM 落盘的真实请求体：验证 prompt cache 保护 + 快照顺序
+    // 读取 mock LLM 落盘的真实请求体：验证 prompt cache 保护 + 注入位置。
+    // R6160 verify11 二次重锚：稳定前缀拆分（f67169301）后 wire 形态再变——
+    // env（含 extra_dirs）是**独立 system 消息**（[1]，`# Environment` 帧，
+    // 会话期稳定、重启才重建）；user 角色 reminder 帧只剩时间快照
+    // （`# Current Time / Environment snapshot` + 取代注记，无 env 明细）。
+    // 旧断言在 reminder 帧里找 env 明细，帧里没有 `# Environment` 小节 →
+    // indexOf -1 假红。
     const reqJson = JSON.parse(fs.readFileSync(EVIDENCE_LAST_REQUEST, 'utf-8')) as {
       messages: Array<{ role: string; content: unknown }>
     }
@@ -161,24 +168,33 @@ test('项目附加目录：醒目重启横幅视觉自测 + 重启后 LLM 请求
       'extra_dirs',
     )
 
+    // R6160 verify12 二次修正：人格 system prompt 本身在 5828 处也含
+    // `# Environment` 字样（L1 命令注册等段落），裸 includes 会先命中
+    // messages[0] → extra_dirs 恒 -1 假红。env 帧以 `# Environment` 开头，
+    // 用 startsWith 唯一锚定。
     const envMsg = reqJson.messages.find((m) => {
       const s = typeof m.content === 'string' ? m.content : JSON.stringify(m.content)
-      return s.includes('# Current Time / Environment snapshot')
+      return m.role === 'system' && s.trimStart().startsWith('# Environment')
     })
-    expect(envMsg, '请求体必须包含 # Current Time / Environment snapshot').toBeTruthy()
+    expect(envMsg, '请求体必须包含 # Environment 系统帧（env 独立消息形态）').toBeTruthy()
     const envText =
       typeof envMsg!.content === 'string' ? envMsg!.content : JSON.stringify(envMsg!.content)
-    const wsIdx = envText.indexOf('workspace:')
+    const headIdx = envText.indexOf('# Environment')
     const extraIdx = envText.indexOf('extra_dirs (')
-    expect(wsIdx).toBeGreaterThan(-1)
-    expect(extraIdx).toBeGreaterThan(wsIdx)
+    expect(headIdx).toBeGreaterThan(-1)
+    expect(extraIdx).toBeGreaterThan(headIdx)
     // Windows 路径分隔符兼容校验（canonical/原样均含目录末段名与路径主体）
     const normEnv = envText.replace(/\\/g, '/').toLowerCase()
     const normExtra = EXTRA_DIR.replace(/\\/g, '/').toLowerCase()
     expect(normEnv).toContain(normExtra)
   } finally {
     if (projectId) {
-      await wsapi(page, 'projects', 'remove', { id: projectId, delete_sessions: true }).catch(() => {})
+      // R6160 verify11 实录：handler 读 `project_id`（handlers/projects.rs
+      // remove 臂），旧参数 `id` 整条报错被 .catch 吞掉 → 项目会话从未删除
+      // → 后续 spec 的 fresh page 自动选中这个 exec_root 已被下方 rmSync
+      // 删除的项目会话（ChatView 自动选中序：legacy 优先，否则 sessions[0]）
+      // → background_start 等 cwd 类工具 os error 267 全灭。
+      await wsapi(page, 'projects', 'remove', { project_id: projectId, delete_sessions: true }).catch(() => {})
     }
     fs.rmSync(PROJ_DIR, { recursive: true, force: true })
     fs.rmSync(EXTRA_DIR, { recursive: true, force: true })

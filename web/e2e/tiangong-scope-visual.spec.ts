@@ -90,9 +90,12 @@ test('tiangong 作用域视觉自测：TAB1 徽标 / TAB3 下拉与文案 / 总�
   // —— 景 2：TAB3 作用域下拉 + 新文案 ——
   await page.locator('[data-testid="tiangong-tab-kb"]').click()
   await page.locator('[data-testid="kbtab-card"]').waitFor({ state: 'visible' })
-  // 下拉在场、默认 main、选项含主工作区。
+  // 下拉在场、默认 main、选项含主工作区。R6160 CI 实录：跑在全量套件里
+  // 时 tiangong-project-scope 会先留下项目作用域（下拉 option = 主工作区 +
+  // 项目项 ≥2 个），裸 option locator 触发 strict violation——按 value 锚定
+  // main 项。
   await expect(page.locator('[data-testid="kb-scope-select"]')).toBeVisible()
-  await expect(page.locator('[data-testid="kb-scope-select"] option')).toContainText('主工作区')
+  await expect(page.locator('[data-testid="kb-scope-select"] option[value="main"]')).toContainText('主工作区')
   // 开关标签带作用域限定。
   await expect(page.locator('[data-testid="tiangong-tab-kb"]')).toBeVisible()
   const switchLabel = page.locator('label', { has: page.locator('[data-testid="kbtab-enabled"]') })

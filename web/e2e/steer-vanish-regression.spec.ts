@@ -15,15 +15,16 @@
  *   4. 终局回复到场后，落地时间线含全部轮次（sleep 卡 + 注记）——**免切页**
  *      （旧 BUG 必须切页才回来）。
  *
- * ⚠️ mock 旋钮（跑本 spec 必须带，env 经 global-setup → mock 继承；缺省
- * 8000/3 会让 sleep 窗口缩短、场景静默变形）：
- *   SLOW_TOOL_MS=2000 SLOW_TOOL_SLEEP_SECS=30
+ * mock 旋钮：SLOW_TOOL_SLEEP_SECS 缺省 30s（R6160 修复批起由 global-setup
+ * 统一钉默认——CI 裸跑无 env 时旧缺省 3s 会让 sleep 窗口缩短、场景静默
+ * 变形：用时 ~11s 撞不进 ≥20s 断言）。显式 env 仍优先。SLOW_TOOL_MS 刻意
+ * 保持缺省 8000（steer-receipt 的插话落点依赖 8s LLM 等待窗）。
  *
- * 时序（旋钮生效时）：t=0 发任务 → LLM 轮 1（2s）→ sleep 下发（卡进场
- * ~2.5s）→ t≈4s 插队（回执）→ sleep 跑 30s → ~t+33s 轮边界 claim（注记帧）
- * → 专轮 steer_reply 5s → E2E_STEER_ACK → resume 4s → E2E_STEER_MAIN_DONE
- * 终局（~t+43s，45s watchdog 首 tick 之前收尾；即便越线，修复 B 保证
- * pendingWork 存活 → 续期臂正常延期，不会误重灌）。
+ * 时序（MS=8000/SLEEP=30 生效时）：t=0 发任务 → LLM 轮 1（8s）→ sleep 下发
+ * （卡进场 ~8.5s）→ ~t+9s 插队（回执）→ sleep 跑 30s → ~t+39s 轮边界 claim
+ * （注记帧）→ 专轮 steer_reply 5s → E2E_STEER_ACK → resume 4s →
+ * E2E_STEER_MAIN_DONE 终局（~t+49s；即便越过 45s watchdog 首 tick，修复 B
+ * 保证 pendingWork 存活 → 续期臂正常延期，不会误重灌）。
  */
 import path from 'node:path'
 import { test, expect } from './fixtures'
@@ -65,12 +66,18 @@ test.describe('插队时间线存活回归', () => {
 
     // 轮边界 claim（~t+33s）：⚡ 注记落进 ★ 同一缓冲——sleep 卡同场可见
     //（旧 BUG 注记进全新空缓冲）+ 用时连续（≥20s；旧 BUG 新缓冲 0-4s）。
+    // R6160 修复批：注记可能同时落在主缓冲与插话专轮缓冲（专轮有自己的
+    // elapsed），用时连续性断言锚定**含 sleep 卡的主缓冲**块——旧的裸
+    // `.wt-block.live` 首块定位会读到专轮块的秒数（专轮 ~11s）假红。
     const liveNote = page.locator('.wt-block.live .wt-steer-note')
     await expect(liveNote).toBeVisible({ timeout: 45_000 })
     await expect(liveNote).toContainText('紧急插话：注意边界情况的处理')
     await expect(page.locator('.wt-block.live .wt-header .wt-steer')).toContainText('⚡')
     await expect(sleepCard).toBeVisible()
-    const title = (await page.locator('.wt-block.live .wt-header .wt-title').textContent()) ?? ''
+    const mainBlock = page
+      .locator('.wt-block.live')
+      .filter({ has: page.locator('.wt-tool', { hasText: 'sleep' }) })
+    const title = (await mainBlock.locator('.wt-header .wt-title').textContent()) ?? ''
     const secs = Number(title.match(/用时 (\d+)秒/)?.[1] ?? '0')
     expect(secs).toBeGreaterThanOrEqual(20)
     await page.screenshot({ path: path.join(SHOT_DIR, '3-note-same-buffer.png'), fullPage: true })

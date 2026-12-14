@@ -119,6 +119,9 @@ test('profile 视觉自测：未开启空态/结构化条目/遥测开关/开启
 
   // —— 1. 未开启空态（无盘上画像 + config 默认关；统计卡零值诚实形态）——
   await gotoRoute(page, '/#/profile')
+  // 2026-11-25 双 TAB 化（注入内容=默认/习惯条目）：empty-state/stats-card
+  // 都在「习惯条目」TAB——先切页签再断言（R6160 e2e 修复批）。
+  await page.locator('[data-testid="tab-entries"]').click()
   await page.locator('[data-testid="empty-state"]').waitFor({ state: 'visible' })
   await expect(page.locator('[data-testid="stats-card"]')).toContainText('待消费 0')
   await page.screenshot({ path: path.join(SHOT_DIR, '1-profile-disabled.png'), fullPage: true })
@@ -159,22 +162,26 @@ test('profile 视觉自测：未开启空态/结构化条目/遥测开关/开启
     }), // row 3: 批 C 强信号挖掘条目（trust 维度）
   ])
   await gotoRoute(page, '/#/profile')
+  await page.locator('[data-testid="tab-entries"]').click() // 2026-11-25 双 TAB 化（条目治理面在 TAB2）
   await page.locator('[data-testid="habit-row-0"]').waitFor({ state: 'visible' })
   expect(await page.locator('[data-testid^="habit-row-"]').count()).toBe(4)
   await expect(page.locator('[data-testid="habit-step-0-0"]')).toContainText('制定计划')
-  await expect(page.locator('[data-testid="auto-badge"]').first()).toBeVisible()
+  // R6160 修复批：2026-11-25 重构把单元格内徽标链（auto-badge/source-badge）
+  // 换成「来源色点 src-dot + tooltip 明细」，溯源 evidence 进 hits 列 title。
+  await expect(page.locator('[data-testid="src-dot-0"]')).toHaveClass(/dot-external/)
+  await expect(page.locator('[data-testid="src-dot-0"]')).toHaveAttribute('title', /来自 forge-pattern/)
+  // 外部色点只在 source 非空的行（其余三行 auto/模板态非紫）。
+  for (const i of [1, 2, 3]) {
+    await expect(page.locator(`[data-testid="src-dot-${i}"]`)).not.toHaveClass(/dot-external/)
+  }
+  await expect(page.locator('[data-testid="habit-hits-0"]')).toHaveAttribute('title', /溯源（内置规则命中凭据）：session-a、session-b/)
   await expect(page.getByText('质量线')).toBeVisible()
-  await expect(page.getByText('溯源：session-a、session-b')).toBeVisible()
   // 批 D：五维分组组头（流程仪式/节奏分工/表达粒度/信任画像各有条目）。
   await expect(page.getByText('流程仪式')).toBeVisible()
   await expect(page.getByText('节奏分工')).toBeVisible()
   await expect(page.getByText('表达粒度')).toBeVisible()
   await expect(page.getByText('信任画像', { exact: false }).first()).toBeVisible()
-  // 批 A 接口二：外部来源徽标只在 source 非空的行渲染。
-  await expect(page.locator('[data-testid="source-badge-0"]')).toContainText('来自 forge-pattern')
-  expect(await page.locator('[data-testid="source-badge-1"]').count()).toBe(0)
-  expect(await page.locator('[data-testid="source-badge-2"]').count()).toBe(0)
-  expect(await page.locator('[data-testid="source-badge-3"]').count()).toBe(0)
+  // 批 A 接口二断言已并入上方 src-dot/tooltip 色点链（外部态仅 row 0）。
   // 批 D：统计卡有数（todo 2/3≈67% + 教训 1/2 + 审批卡 3 · 急停 1）。
   await expect(page.locator('[data-testid="stats-todos"]')).toContainText('67%')
   await expect(page.locator('[data-testid="stats-todos"]')).toContainText('2/3 项')
@@ -194,6 +201,7 @@ test('profile 视觉自测：未开启空态/结构化条目/遥测开关/开启
     ].map((r) => JSON.stringify(r)).join('\n'),
   )
   await gotoRoute(page, '/#/profile')
+  await page.locator('[data-testid="tab-entries"]').click() // 2026-11-25 双 TAB 化（观察卡在 TAB2）
   await page.locator('[data-testid="observations-card"]').waitFor({ state: 'visible' })
   await expect(page.locator('[data-testid="obs-row-0"]')).toContainText('边缘结论甲')
   await expect(page.locator('[data-testid="obs-row-1"]')).toContainText('边缘结论乙')
@@ -205,8 +213,13 @@ test('profile 视觉自测：未开启空态/结构化条目/遥测开关/开启
   await expect(page.locator('[data-testid="obs-row-0"]')).toContainText('边缘结论乙')
   expect(await page.locator('[data-testid^="obs-row-"]').count()).toBe(1)
   await expect(page.locator('[data-testid="stats-observations"]')).toContainText('已确认 1')
-  const confirmedBadge = page.locator('[data-testid^="source-badge-"]').filter({ hasText: '反思观察' })
-  await expect(confirmedBadge).toHaveCount(1)
+  // R6160 修复批：徽标链改色点——确认入画像的观察条目以「反思观察」
+  // tooltip 色点（dot-observation）呈现（原 source-badge 测试 id 已删）。
+  // title 锚定行点位专属形态（「来自 反思观察…」）——表头 src-dot-col-head
+  // 的 legend title 也含「反思观察」字样（裸 *="反思观察" 会 2 命中假红）。
+  const confirmedDot = page.locator('[data-testid^="src-dot-"][title^="来自 反思观察"]')
+  await expect(confirmedDot).toHaveCount(1)
+  await expect(confirmedDot).toHaveClass(/dot-observation/)
   await page.screenshot({ path: path.join(SHOT_DIR, '2c-profile-observation-confirmed.png'), fullPage: true })
 
   // —— 3. 遥测开关关闭态 ——

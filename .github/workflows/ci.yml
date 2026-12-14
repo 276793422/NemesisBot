@@ -899,9 +899,14 @@ jobs:
           rm -rf ../crates/nemesis-web/static/assets
           npm run build
 
-      # e2e 夹具 spawn target/debug/nemesisbot.exe（E2E.bin 解析序 release→debug）
-      - name: Build nemesisbot (debug, embeds fresh static)
-        run: cargo build -p nemesisbot
+      # e2e 夹具 spawn target/debug/nemesisbot.exe（E2E.bin 解析序 release→debug）。
+      # security-compliance 显式带上：feedback/transparency/alert-hub 等合规
+      # 增强面自批0（2026-12-06）默认关 opt-in，feedback-transparency /
+      # secov-endpoint / secov-situation / security-alert 四 spec 的数据面
+      # 依赖这些模块在场（R6160 实录：默认构建下告警 hub = stub，estop 真链
+      # 路不落 SSE，还曾因中断漏 release 连锁冻结后续 agent 型 spec）。
+      - name: Build nemesisbot (debug + compliance, embeds fresh static)
+        run: cargo build -p nemesisbot --features security-compliance
 
       - name: Install Playwright chromium
         run: npx playwright install chromium

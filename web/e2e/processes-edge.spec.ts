@@ -127,6 +127,12 @@ test('后台进程边角：多任务排序/丢弃徽标/上滚暂停/暗色主�
     .toBeGreaterThanOrEqual(1)
   const idA = (await bgJobs(page)).find((j) => j.running)!.id
 
+  // turn A 收尾再发 B（R6160 CI 实录）：busy 中发消息会被前端转 steer（!
+  // 前缀插队通道——CI 快照实证 B 到达形态是 "! E2E_TOOL_BG…"），B 永远不
+  // 成为新 turn → 第二个进程永不 spawn，≥2 poll 假红且**本 spec 后续清理
+  // 步（暗色停止臂）全跳过**，A 带病存活连锁打掉 processes-visual 的空态
+  // 前提。后台任务比 turn 长寿——等 turn 灯灭即可，任务还在跑。
+  await expect(page.locator('button.btn-stop')).toBeHidden({ timeout: 30_000 })
   await sendChat(page, 'E2E_TOOL_BG 帮我起后台进程 B')
   await expect
     .poll(async () => (await bgJobs(page)).filter((j) => j.running).length, {
@@ -138,6 +144,12 @@ test('后台进程边角：多任务排序/丢弃徽标/上滚暂停/暗色主�
   expect(idB, 'B 后起 id 更大').toBeGreaterThan(idA)
 
   // —— 大输出任务（秒级自终；steerable=false）——
+  // turn B 收尾再发 BIG（R6160 verify10 实录）：与 A→B 同族的第二个 steer
+  // 位点——B 的 LLM 等待窗（SLOW_TOOL_MS 8s）内 BIG 到场被前端转插队，
+  // E2E_STEER_MAIN_DONE 路由不含工具调用 → 大任务永不 spawn → !running
+  // poll 假红，且本 spec 后续清理臂（含收尾重启清场）全跳过 → 连锁打掉
+  // processes-visual 的空态前提。
+  await expect(page.locator('button.btn-stop')).toBeHidden({ timeout: 30_000 })
   await sendChat(page, 'E2E_TOOL_BG_BIG 帮我起一个大量输出的后台进程')
   const bigCmdNeedle = '0123456789ABCDEF'
   await expect

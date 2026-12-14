@@ -11,8 +11,8 @@
  *  1. UI 建会话，sendChat(E2E_SLOW_TOOL ...) → mock 延迟 SLOW_TOOL_MS 后
  *     应答 sleep 工具调用（秒数 = SLOW_TOOL_SLEEP_SECS，跑本 spec 时设 12
  *     拉宽「tool_start 已落盘 → sleep 进行中」的硬杀窗口）
- *  2. 轮询 <workspace>/logs/wip/*.jsonl 出现 sleep 的 tool_start（append 是
- *     per-event open+write_all 直写、无用户态缓冲——落盘内容硬杀安全）
+ *  2. 轮询 wip 侧车文件出现 sleep 的 tool_start（append 是 per-event
+ *     open+write_all 直写、无用户态缓冲——落盘内容硬杀安全）
  *  3. restartGateway()（supervisor taskkill /F /T 硬杀 + 重拉）= 真崩溃形态
  *  4. reload 页面 → 重选会话 → sendChat('继续')
  *  5. 断言：
@@ -21,7 +21,7 @@
  *     - mock-evidence.last-request.json 含 'Interrupted Turn Scene' 节 +
  *       被杀 turn 的 sleep 参数（"seconds":12——被杀 turn 未收尾、assistant
  *       行未落盘，该参数只可能来自 wip 注入节，唯一性成立）
- *     - 「继续」回复落地后 <workspace>/logs/wip/ 清空（fold 折叠收口）
+ *     - 「继续」回复落地后 wip 侧车清空（fold 折叠收口）
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -37,25 +37,49 @@ import {
   waitAssistantReply,
 } from './helpers'
 
-// 与 mock 侧同名 env **缺省值必须同步**（mock = SLOW_TOOL_SLEEP_SECS ?? 3）：
-// 断言的 seconds 值 = mock 实际下发的 sleep 参数，裸跑（无 env）时两端都是
-// 3；要拉宽硬杀窗口就两端一起拉（env 经 supervisor 继承进 mock 进程），
-// 如 SLOW_TOOL_SLEEP_SECS=12。
+// 与 mock 侧同名 env **缺省值必须同步**（mock = SLOW_TOOL_SLEEP_SECS ?? 3；
+// R6160 修复批起 global-setup 统一钉 30——mock 与 worker 同进程继承，两端
+// 同值；要改就 global-setup 一处改，显式 env 仍优先）。
+// 断言的 seconds 值 = mock 实际下发的 sleep 参数；宽窗口保证 taskkill 落在
+// 「tool_start 已落盘 → sleep 进行中」区间内。
 const SLEEP_SECS = Number(process.env.SLOW_TOOL_SLEEP_SECS ?? '3')
-const WIP_DIR = path.join(WORKSPACE_DIR, 'logs', 'wip')
+const WIP_FLAT_DIR = path.join(WORKSPACE_DIR, 'logs', 'wip')
+const AGENTS_ROOT = path.join(WORKSPACE_DIR, 'agents')
+
+// R6160 修复批（BUG-20261214-034 e2e 批次）：wip 落点 v3 分派
+// （chat_log::resolve_session_record_root，2026-11-28 批次 1）——typed 会话
+// （meta 带 home_agent_id/home_type，UI 建会话定形是常态）落
+// agents/<type>/<id>/home/wip.jsonl，fresh 未定形臂落平面位 logs/wip/。
+// spec 轮询必须双臂覆盖（与后端 wip_read_candidates 同语义）；只查平面位
+// 会在 typed 落点上假超时（v3 迁移后 UI 会话恒落树内，平面位恒空）。
+function collectWipFiles(dir: string, depth: number, match: (n: string) => boolean, out: string[]): void {
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return
+  }
+  for (const e of entries) {
+    const p = path.join(dir, e.name)
+    if (e.isDirectory() && depth > 0) collectWipFiles(p, depth - 1, match, out)
+    else if (e.isFile() && match(e.name)) out.push(p)
+  }
+}
 
 function wipFiles(): string[] {
-  try {
-    return fs.readdirSync(WIP_DIR).filter((f) => f.endsWith('.jsonl'))
-  } catch {
-    return []
-  }
+  const out: string[] = []
+  // 树内臂：agents/**/home/wip.jsonl（深度 4 覆盖 <type>/<id>/home 与
+  // None 型 <id>/home 两层形态）。
+  collectWipFiles(AGENTS_ROOT, 4, (n) => n === 'wip.jsonl', out)
+  // 平面臂：logs/wip/<sanitized>.jsonl（fresh 未定形/存量）。
+  collectWipFiles(WIP_FLAT_DIR, 1, (n) => n.endsWith('.jsonl'), out)
+  return out
 }
 
 function wipContentContains(needle: string): boolean {
   return wipFiles().some((f) => {
     try {
-      return fs.readFileSync(path.join(WIP_DIR, f), 'utf-8').includes(needle)
+      return fs.readFileSync(f, 'utf-8').includes(needle)
     } catch {
       return false
     }

@@ -216,7 +216,7 @@ test('真实实体全链：spawn 子代理 → 旧路由深链 redirect → 台�
   }).toPass({ timeout: 15_000 })
 
   // spawn（mock spawn_tool 臂 → 任务文本固定含「任务一」，E2E_SLOW 慢速臂
-  // ~20s running 窗口）→ 审批卡批准 → 注册表 running 行。
+  // ~15s running 窗口，global-setup R6160 缺省）→ 审批卡批准 → 注册表 running 行。
   await sendChat(page, 'E2E_TOOL_SPAWN 帮我后台分析 redirect 兼容验证')
   const approveBtn = page.locator('.approval-card button.btn-success').first()
   await expect(approveBtn).toBeVisible({ timeout: 30_000 })
@@ -235,7 +235,7 @@ test('真实实体全链：spawn 子代理 → 旧路由深链 redirect → 台�
     .toBe('running')
   expect(spawnId, 'running 行必须带出 id 供深链构造').toBeTruthy()
 
-  // 等 done（slow 臂 ~20s）——台账终态行是深链目标。
+  // 等 done（slow 臂 ~15s，global-setup R6160 缺省）——台账终态行是深链目标。
   await expect
     .poll(
       async () => (await registryTasks(page)).find((x) => x.id === spawnId)?.status ?? '',

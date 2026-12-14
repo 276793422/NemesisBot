@@ -23,49 +23,60 @@ test.describe('安全告警事件卡视觉', () => {
     const page = await newAuthedPage(browser)
     await gotoRoute(page, '/')
 
-    // 初始：无安全告警条。
-    await expect(page.locator('.security-alert-bar')).toHaveCount(0)
+    // estop 进程级（SharedResources 内存态）：任何中断路径漏 release 都会
+    // 冻结本 run 后续全部 agent 型 spec（R6160 实录：告警条断言失败中断
+    // → 尾部 release 不执行 → 后续 6 个 spec 吃 ⛔ E-STOP 连锁假红）——
+    // try/finally 兜底必释放，失败也不外溢。
+    try {
+      // 初始：无安全告警条。
+      await expect(page.locator('.security-alert-bar')).toHaveCount(0)
 
-    // 真链路触发：estop.trigger → EstopTriggered Critical → 内置规则路由
-    // → SSE → 前端告警条出现。
-    await wsapi(page, 'estop', 'trigger')
-    const item = page.locator('.security-alert-bar .system-alert-item.is-critical')
-    await expect(item).toBeVisible()
-    await expect(page.locator('.security-alert-bar .system-alert-text')).toContainText(
-      'estop',
-    )
-    await page.screenshot({
-      path: path.join(SHOT_DIR, '1-critical-alert.png'),
-      fullPage: true,
-    })
-
-    // high 变体：合成换 class 验证 is-high 的 CSS 组合（边框/底色琥珀红）。
-    await page.evaluate(() => {
-      const el = document.querySelector(
-        '.security-alert-bar .system-alert-item.is-critical',
+      // 真链路触发：estop.trigger → EstopTriggered Critical → 内置规则路由
+      // → SSE → 前端告警条出现。R6160 修复批：页面刚挂载时 fetch-SSE 连接
+      // 尚在建立（事件不回放给无 Last-Event-ID 的新客户端），trigger 与
+      // 连接建立竞态会静默丢事件 → toPass 重发（estop 已 engaged 时 trigger
+      // 幂等且仍出告警，jsonl 多一行无害）。
+      await expect(async () => {
+        await wsapi(page, 'estop', 'trigger')
+        const item = page.locator('.security-alert-bar .system-alert-item.is-critical')
+        await expect(item).toBeVisible({ timeout: 3_000 })
+      }).toPass({ timeout: 30_000 })
+      await expect(page.locator('.security-alert-bar .system-alert-text')).toContainText(
+        'estop',
       )
-      if (el) {
-        el.classList.remove('is-critical')
-        el.classList.add('is-high')
-      }
-    })
-    await expect(
-      page.locator('.security-alert-bar .system-alert-item.is-high'),
-    ).toBeVisible()
-    await page.screenshot({
-      path: path.join(SHOT_DIR, '2-high-variant.png'),
-      fullPage: true,
-    })
+      await page.screenshot({
+        path: path.join(SHOT_DIR, '1-critical-alert.png'),
+        fullPage: true,
+      })
 
-    // 关闭：条整条消失（唯一卡片被摘）。
-    await page.locator('.security-alert-bar .system-alert-close').first().click()
-    await expect(page.locator('.security-alert-bar')).toHaveCount(0)
-    await page.screenshot({
-      path: path.join(SHOT_DIR, '3-after-dismiss.png'),
-      fullPage: true,
-    })
+      // high 变体：合成换 class 验证 is-high 的 CSS 组合（边框/底色琥珀红）。
+      await page.evaluate(() => {
+        const el = document.querySelector(
+          '.security-alert-bar .system-alert-item.is-critical',
+        )
+        if (el) {
+          el.classList.remove('is-critical')
+          el.classList.add('is-high')
+        }
+      })
+      await expect(
+        page.locator('.security-alert-bar .system-alert-item.is-high'),
+      ).toBeVisible()
+      await page.screenshot({
+        path: path.join(SHOT_DIR, '2-high-variant.png'),
+        fullPage: true,
+      })
 
-    // 清理：释放急停。
-    await wsapi(page, 'estop', 'release')
+      // 关闭：条整条消失（唯一卡片被摘）。
+      await page.locator('.security-alert-bar .system-alert-close').first().click()
+      await expect(page.locator('.security-alert-bar')).toHaveCount(0)
+      await page.screenshot({
+        path: path.join(SHOT_DIR, '3-after-dismiss.png'),
+        fullPage: true,
+      })
+    } finally {
+      // 清理：释放急停（失败中断也必达）。
+      await wsapi(page, 'estop', 'release')
+    }
   })
 })

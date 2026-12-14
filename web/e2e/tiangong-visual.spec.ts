@@ -27,6 +27,7 @@
 import { test, expect } from './fixtures'
 import path from 'node:path'
 import fs from 'node:fs'
+import crypto from 'node:crypto'
 import { newAuthedPage, gotoRoute } from './helpers'
 import { E2E, WORKSPACE_DIR } from './env'
 
@@ -87,39 +88,74 @@ function cleanupSeed(): void {
   }
 }
 
-// ── 备份景种子辅助（P4/P5 2026-12-04 第二轮自查）────────────────────────
-// 引擎备份文件名 = `{sanitize_path_segment(code_root)}_v{version:06}_{ts}.zip`，
-// 归属匹配 = backups() 按当前 config pairs 的 sanitize(code_root) 前缀正算。
-// spec 内复刻 ≤80/超限两分支（白名单替换 + FNV-1a64 hex16 后缀）——复刻
-// 有误只会让合法行误判孤儿 → 景 3c 断言响亮失败，不会静默假绿。
+// ── 备份景种子辅助 ────────────────────────────────────────────────
+// 引擎备份归属模型（P4/P5 第二轮自查后的 owner-comment 形态）：
+// 文件名 = `tg2-{sha256(code_root⊕info_root 身份组件)}_v{version:06}_{ts}.zip`，
+// zip **comment** 必须逐字节等于文件名里的 owner id（read_backup_owner 验证）；
+// backups() 把 config pairs 的 backup_owner_id(code,info) 建成 owner→code_root
+// 映射，comment 验证通过且 owner 在映射中 → matched_code_root 命中（非孤儿）。
+// spec 内复刻 owner id（node:crypto sha256 + Rust Path::components 形态）——
+// 复刻有误只会让合法行误判孤儿 → 景 3c 断言响亮失败，不会静默假绿。
+// 孤儿种子保持裸文件名（无 tg2- owner 前缀 → 归属待确认徽标 + 删除可用）。
 
-function fnv1a64(buf: Buffer): bigint {
-  let h = 0xcbf29ce484222325n
-  for (const b of buf) {
-    h ^= BigInt(b)
-    h = (h * 0x100000001b3n) & 0xffffffffffffffffn
+/** 复刻 Rust Path::components（Windows 绝对路径）：Prefix("c:") + RootDir("\\")
+ *  + 逐段小写。e2e 种子路径恒为 `C:\...` 盘符形态。 */
+function identityComponents(p: string): string[] {
+  const norm = p.replace(/\//g, '\\')
+  const m = /^([a-zA-Z]:)(\\.*)?$/.exec(norm)
+  if (!m) return norm.split(/[\\/]/).filter((s) => s.length > 0)
+  const out = [m[1].toLowerCase()]
+  if (m[2]) {
+    out.push('\\')
+    for (const seg of m[2].slice(1).split('\\')) {
+      if (seg.length > 0) out.push(seg.toLowerCase())
+    }
   }
-  return h
+  return out
 }
 
-function sanitizeSeg(raw: string): string {
-  let out = ''
-  for (const c of raw) {
-    const ok = /[a-zA-Z0-9_-]/.test(c) || (c === '.' && /[a-zA-Z0-9]$/.test(out))
-    out += ok ? c : '_'
+/** 复刻 backup_owner_id（tiangong_engine.rs）：sha256 over
+ *  [每组件: u64LE(len)+bytes] ⊕ u64LE(0) 边界（code 与 info 各一段）。 */
+function backupOwnerId(codeRoot: string, infoRoot: string): string {
+  const h = crypto.createHash('sha256')
+  for (const p of [codeRoot, infoRoot]) {
+    for (const c of identityComponents(p)) {
+      const buf = Buffer.from(c, 'utf8')
+      const len = Buffer.alloc(8)
+      len.writeBigUInt64LE(BigInt(buf.length))
+      h.update(len)
+      h.update(buf)
+    }
+    const zero = Buffer.alloc(8)
+    h.update(zero)
   }
-  const trimmed = out.replace(/\.+$/, '')
-  const hashForm = /^[ -~]{60}__[0-9a-f]{16}$/.test(trimmed) && trimmed.length === 78
-  if (out.length <= 80 && !hashForm) return trimmed
-  const head = out.slice(0, 60)
-  return `${head}__${fnv1a64(Buffer.from(out, 'utf8')).toString(16).padStart(16, '0')}`
+  return 'tg2-' + h.digest('hex')
 }
 
-/** 种备份目录：一合法（prefix=sanitizeSeg(CODE_A)，归属行）+ 一孤儿。 */
+/** 最小合法 zip（零条目 EOCD + comment）——引擎只读 comment 验归属，
+ *  零条目结构 ZipArchive::new 照常解析。 */
+function zipWithComment(comment: string): Buffer {
+  const c = Buffer.from(comment, 'ascii')
+  const eocd = Buffer.alloc(22)
+  eocd.write('PK\x05\x06', 0, 'ascii')
+  eocd.writeUInt16LE(0, 4)
+  eocd.writeUInt16LE(0, 6)
+  eocd.writeUInt16LE(0, 8)
+  eocd.writeUInt16LE(0, 10)
+  eocd.writeUInt32LE(0, 12)
+  eocd.writeUInt32LE(0, 16)
+  eocd.writeUInt16LE(c.length, 20)
+  return Buffer.concat([eocd, c])
+}
+
+/** 种备份目录：一合法（owner id 命中 pair A + zip comment 验证）+ 一孤儿。 */
 function seedBackups(): void {
   fs.mkdirSync(BACKUP_DIR, { recursive: true })
-  const prefix = sanitizeSeg(CODE_A)
-  fs.writeFileSync(path.join(BACKUP_DIR, `${prefix}_v000003_20261204-100000.000.zip`), 'demo-zip-a')
+  const owner = backupOwnerId(CODE_A, INFO_A)
+  fs.writeFileSync(
+    path.join(BACKUP_DIR, `${owner}_v000003_20261204-100000.000.zip`),
+    zipWithComment(owner),
+  )
   fs.writeFileSync(path.join(BACKUP_DIR, 'legacy-old-root_v000001_20261201-080000.000.zip'), 'demo-zip-orphan')
 }
 
@@ -316,7 +352,7 @@ test('tiangong 视觉自测：空态/三态列表/停车任务态/未生成态/�
   await expect(legitRow.locator('button').first()).toBeEnabled()
   // 孤儿行：徽标 + 恢复禁用 + 删除可用。
   await expect(orphanRow.locator('[data-testid="backup-orphan"]')).toBeVisible()
-  await expect(orphanRow.locator('[data-testid="backup-orphan"]')).toContainText('旧库目录')
+  await expect(orphanRow.locator('[data-testid="backup-orphan"]')).toContainText('归属待确认')
   await expect(orphanRow.locator('button').first()).toBeDisabled()
   await expect(orphanRow.locator('button').nth(1)).toBeEnabled()
   // 恢复 confirm 打关：dismiss → 无恢复请求（toast 缺席=真机证据）。

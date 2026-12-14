@@ -10,7 +10,7 @@
  * 侧栏（AppLayout 层，约 240px），不属于本布局的断言范围。
  * 截图人工看图（test-results/resources-panel-visual/shots/）。
  */
-import { test } from './fixtures'
+import { expect, test } from './fixtures'
 import path from 'node:path'
 import { newAuthedPage, gotoRoute } from './helpers'
 
@@ -58,12 +58,17 @@ test('开合不变量：资源窗展开后对话列原地不动、固定 944，�
   await page.addInitScript(() => localStorage.setItem('nb_resources_panel', '0'))
   await gotoRoute(page, '/#/')
 
-  await page.locator('.chat-resources-rail').waitFor({ state: 'visible' })
+  // R6160 修复批（2026-11-19 rail 竖条入口已删）：收起态无 .chat-resources-rail，
+  // 重开入口 = ChatPanel 输入行工具栏的【打开资源窗】钮（RESOURCES_PANEL_CTL
+  // 注入；与侧栏开关同 class，按 title 区分——收起态 title=打开资源窗）。
+  await expect(page.locator('.chat-resources-rail')).toHaveCount(0)
+  const openBtn = page.locator('.page-chat button[title="打开资源窗"]')
+  await openBtn.waitFor({ state: 'visible' })
   const closed = await readChatRect(page)
   if (typeof closed === 'string') throw new Error(`收起态取几何失败: ${closed}`)
   console.log('[geo-closed-1920]', JSON.stringify(closed))
 
-  await page.locator('.chat-resources-rail').click()
+  await openBtn.click()
   const geo = await readGeo(page)
   console.log('[geo-open-1920]', JSON.stringify(geo))
   if (typeof geo === 'string') throw new Error(geo)
@@ -102,26 +107,37 @@ test('资源窗展开（1600 宽）：三件占满无死空间', async ({ browse
   await page.screenshot({ path: path.join(SHOT_DIR, '2-open-1600.png') })
 })
 
-test('资源窗收起：对话列撑满到右缘细条，细条贴窗口右缘', async ({ browser }) => {
+test('资源窗收起：对话列撑满到窗口右缘、无残留窗体，工具栏钮可重开', async ({ browser }) => {
   const page = await newAuthedPage(browser)
   await page.setViewportSize({ width: 1920, height: 1080 })
   await page.addInitScript(() => localStorage.setItem('nb_resources_panel', '0'))
   await gotoRoute(page, '/#/')
 
-  const rail = page.locator('.chat-resources-rail')
-  await rail.waitFor({ state: 'visible' })
+  // R6160 修复批（2026-11-19 rail 竖条入口已删）：收起态新不变量 = 对话列
+  // 撑满到窗口右缘（无细条）、窗体整体不在 DOM；经输入行工具栏钮重开可达。
   const state = await page.evaluate(() => {
     const chat = document.querySelector('.page-chat')?.getBoundingClientRect()
-    const rail = document.querySelector('.chat-resources-rail')?.getBoundingClientRect()
-    if (!chat || !rail) return 'missing .page-chat/.chat-resources-rail'
-    return { chatRight: chat.right, railLeft: rail.left, railRight: rail.right, winWidth: window.innerWidth }
+    const rail = document.querySelector('.chat-resources-rail')
+    const panel = document.querySelector('.chat-resources-panel')
+    if (!chat) return 'missing .page-chat'
+    return {
+      chatRight: chat.right,
+      railExists: !!rail,
+      panelExists: !!panel,
+      winWidth: window.innerWidth,
+    }
   })
   console.log('[geo-closed-1920]', JSON.stringify(state))
   if (typeof state === 'string') throw new Error(state)
   const errors: string[] = []
-  if (Math.abs(state.railLeft - state.chatRight) > 2) errors.push('细条未紧贴对话列右缘')
-  if (Math.abs(state.railRight - state.winWidth) > 2) errors.push('细条未贴窗口右缘')
+  if (Math.abs(state.chatRight - state.winWidth) > 2) errors.push('收起态对话列未撑满到窗口右缘')
+  if (state.railExists) errors.push('rail 竖条已删（2026-11-19）但仍渲染')
+  if (state.panelExists) errors.push('收起态仍残留 .chat-resources-panel')
   if (errors.length) throw new Error(errors.join('; '))
+
+  // 重开可达：工具栏钮 → 窗体出现（原 rail 点击路径的接替入口）。
+  await page.locator('.page-chat button[title="打开资源窗"]').click()
+  await page.locator('.chat-resources-panel').waitFor({ state: 'visible' })
 
   await page.screenshot({ path: path.join(SHOT_DIR, '3-closed-1920.png') })
 })
