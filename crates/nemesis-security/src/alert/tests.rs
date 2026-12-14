@@ -151,11 +151,13 @@ fn cooldown_suppresses_same_rule_and_session() {
     configure(&cfg, std::env::temp_dir().join("alert-test-cooldown"));
     let counter = Arc::new(AtomicUsize::new(0));
     register_outlet("test", capture_outlet(counter.clone()));
-    // 内置规则全量路由（rules 空，批2 扩级）——用 critical 级事件测 cooldown。
-    // cooldown 键 = (rule_id, session_key)：kind 不同、rule 同、session 同照样压。
+    // 内置规则全量路由（rules 空，批2 扩级）。cooldown 键 = (rule_id,
+    // session_key)：kind 不同、rule 同、session 同照样压。R6160 起首事件
+    // 改用非 estop kind——estop 类走 cooldown 旁路（不占槽），拿它占槽
+    // 测常规压制会假绿（BUG-20261214-034）。
     emit(
-        AlertKind::EstopTriggered,
-        AlertLevel::Critical,
+        AlertKind::ApprovalDenied,
+        AlertLevel::High,
         "sess-a",
         "",
         "first",
@@ -175,6 +177,54 @@ fn cooldown_suppresses_same_rule_and_session() {
         "other session passes",
     );
     assert_eq!(counter.load(Ordering::SeqCst), 2);
+    reset_for_tests();
+}
+
+// estop 类 cooldown 旁路（BUG-20261214-034）：急停 trigger/release 不读也不
+// 写 cooldown 槽——操作面显式动作每次必须送达；常规事件的 cooldown 语义
+// （同会话跨 kind 压制）保持不变，estop 事件也不得反过来占槽压制别人。
+
+#[test]
+fn estop_class_bypasses_cooldown_lane() {
+    let _serial = TEST_LOCK.lock();
+    reset_for_tests();
+    let mut cfg = minimal_cfg(Vec::new());
+    cfg.cooldown_secs = 3600; // 测试窗口内不会滚出
+    configure(&cfg, std::env::temp_dir().join("alert-test-estop-lane"));
+    let counter = Arc::new(AtomicUsize::new(0));
+    register_outlet("test", capture_outlet(counter.clone()));
+    // 同会话 trigger → release → 60s 窗内再 trigger：三连全部送达。
+    emit(
+        AlertKind::EstopTriggered,
+        AlertLevel::Critical,
+        "sess-e",
+        "",
+        "trigger",
+    );
+    emit(
+        AlertKind::EstopReleased,
+        AlertLevel::Low,
+        "sess-e",
+        "",
+        "release",
+    );
+    emit(
+        AlertKind::EstopTriggered,
+        AlertLevel::Critical,
+        "sess-e",
+        "",
+        "re-trigger within window",
+    );
+    assert_eq!(counter.load(Ordering::SeqCst), 3);
+    // estop 事件不得占槽压制后续常规事件：同会话首个常规事件照常送达。
+    emit(
+        AlertKind::ApprovalDenied,
+        AlertLevel::High,
+        "sess-e",
+        "",
+        "first non-estop passes",
+    );
+    assert_eq!(counter.load(Ordering::SeqCst), 4);
     reset_for_tests();
 }
 

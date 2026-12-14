@@ -410,7 +410,14 @@ pub fn emit_event(event: SecurityAlertEvent) {
         };
         // cooldown 闸：常规事件按 (rule, session) 60s 窗；出站复扫**观测档**
         // 按 (observe_rescan, session) 15min 窗（遥测降频，2026-12-04）。
+        // estop 类（trigger/release，BUG-20261214-034）走独立旁路：不读也不写
+        // cooldown 槽——急停是操作面显式动作（天然限频），每次触发都必须
+        // 送达（SSE 横幅/jsonl 证据/处置联动）；实录：同会话（session=""）
+        // 无关事件（启动期 baseline_drift）占住 cooldown 槽后 60s 内 7 连
+        // estop 全部静默吞掉 = 急停静音。风暴兜底仍在 outlet budget 闸。
         let observe = is_observe_rescan(&event);
+        let estop_lane = event.kind == AlertKind::EstopTriggered.as_str()
+            || event.kind == AlertKind::EstopReleased.as_str();
         let (key, window) = if observe {
             (
                 (
@@ -422,14 +429,20 @@ pub fn emit_event(event: SecurityAlertEvent) {
         } else {
             ((rule_id.clone(), event.session_key.clone()), st.cooldown)
         };
-        let due = match st.cooldowns.get(&key) {
-            Some(t) => t.elapsed() >= window,
-            None => true,
+        let due = if estop_lane {
+            true
+        } else {
+            match st.cooldowns.get(&key) {
+                Some(t) => t.elapsed() >= window,
+                None => true,
+            }
         };
         if !due {
             return;
         }
-        st.cooldowns.insert(key, Instant::now());
+        if !estop_lane {
+            st.cooldowns.insert(key, Instant::now());
+        }
         // 观测档治理：规则清单去重（14 连同名 → 名×N）+ 级别压 Low（遥测
         // 不是警情，横幅不按 High 渲染）。
         let mut event = event;
