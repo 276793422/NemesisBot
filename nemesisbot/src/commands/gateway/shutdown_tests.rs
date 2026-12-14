@@ -266,4 +266,88 @@ mod loop_driver_family {
             .expect("cancel 后驱动器必须及时退出（令牌臂优先于下一拍）")
             .expect("驱动器任务正常收尾");
     }
+
+    /// BUG-20261215-006 回归锁：SessionMissing 停车保留 cron——resume 后
+    /// sweep 自愈块按表达式重排（不再僵尸 active），到期投递仍失败则诚实
+    /// re-park 且 cron 再保留。突变验证：驱动器 SessionMissing 臂改回清
+    /// cron，本测自愈步必红（next_wake 恒 None）。
+    #[tokio::test]
+    async fn loop_driver_session_missing_park_retains_cron_self_heals_on_resume() {
+        let dir = TempDir::new().expect("tempdir");
+        let base = 1_000_000_000_000i64; // 2001-09-09T01:46:40Z（对齐分钟边界内）
+        let mut st = LoopState::new(
+            "L8".into(),
+            "会话缺席 cron 保留验证".into(),
+            "agent:main:session:deleted".into(),
+            base,
+        );
+        st.cron = Some("* * * * *".into()); // 每分钟
+        st.next_wake_ms = Some(base - 1_000); // 已到期
+        save_loop(dir.path(), &st).expect("seed loop state");
+
+        // 第一拍：到期唤醒 → 注入目标会话缺席 → park。
+        let missing =
+            |_: &str, _: &str| super::super::post_agent::LoopInjectOutcome::SessionMissing;
+        loop_driver_sweep_once(dir.path(), &missing, false, None, base).await;
+        {
+            let states = list_loops(dir.path());
+            assert_eq!(states[0].status, LoopStatus::Parked, "会话缺席必须停车");
+            assert_eq!(
+                states[0].cron.as_deref(),
+                Some("* * * * *"),
+                "BUG-20261215-006：SessionMissing 停车必须保留 cron（排程保留 ≠ 排程作废）"
+            );
+            assert_eq!(
+                states[0].next_wake_ms, None,
+                "停车后 next_wake 清空（resume 自愈重排）"
+            );
+        }
+
+        // 第二拍：人 resume（CLI/WSAPI 同源 update_loop 语义）→ sweep 自愈
+        // 块按 cron 重算 next_wake **并持久化**（BUG-20261215-006 第二层：
+        // 旧形态 None 出口不落盘，重算值每拍丢弃、恒跳步 due 永假——生产
+        // 路径永不唤醒；单测复用内存 st 故绿）。
+        let resumed = nemesis_loop::update_loop(dir.path(), "L8", |s| {
+            if s.status != LoopStatus::Paused && s.status != LoopStatus::Parked {
+                return Err("仅 paused/parked 可恢复".into());
+            }
+            s.status = LoopStatus::Active;
+            s.push_progress(base + 61_000, "[resumed] 人经测试恢复".to_string());
+            Ok(true)
+        })
+        .expect("resume 必须成功");
+        assert_eq!(resumed.status, LoopStatus::Active);
+        loop_driver_sweep_once(dir.path(), &missing, false, None, base + 61_000).await;
+        {
+            let states = list_loops(dir.path());
+            assert_eq!(
+                states[0].status,
+                LoopStatus::Active,
+                "重排后的下次唤醒未到期，保持 active"
+            );
+            assert_eq!(
+                states[0].cron.as_deref(),
+                Some("* * * * *"),
+                "自愈重排不得消费 cron"
+            );
+            let nw = states[0]
+                .next_wake_ms
+                .expect("自愈重算必须持久化到盘（僵尸修复核心断言——旧形态 None 出口丢弃重算值）");
+            assert!(nw > base + 61_000, "重排值必须是将来时刻（分钟边界）");
+        }
+
+        // 第三拍：重排值到期 → 注入仍缺席 → 诚实 re-park，cron 再保留。
+        let nw = list_loops(dir.path())[0].next_wake_ms.unwrap();
+        loop_driver_sweep_once(dir.path(), &missing, false, None, nw + 1_000).await;
+        {
+            let states = list_loops(dir.path());
+            assert_eq!(states[0].status, LoopStatus::Parked, "投递仍失败必须再停车");
+            assert_eq!(
+                states[0].cron.as_deref(),
+                Some("* * * * *"),
+                "re-park 不得消费 cron（周期性诚实重试语义）"
+            );
+            assert_eq!(states[0].next_wake_ms, None);
+        }
+    }
 }

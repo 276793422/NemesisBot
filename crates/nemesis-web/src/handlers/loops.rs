@@ -355,8 +355,23 @@ impl ModuleHandler for LoopsHandler {
                     st.updated_at_ms = ts;
                     Ok(true)
                 })?;
+                // BUG-20261215-006：恢复进「无排程」态时回执带 warning
+                // （CLI resume 同款注记的 WSAPI 对齐——Dashboard resume
+                // 后用户对僵尸 active 零感知；cron 在场时 sweep 自愈块
+                // 会重排，不提示）。
+                let no_schedule_warning = if cmd == "resume"
+                    && st.status == LoopStatus::Active
+                    && st.next_wake_ms.is_none()
+                    && st.cron.is_none()
+                {
+                    Some(
+                        "恢复后无排程（一次性排程已消费且无 cron）——agent loops(action=wakeup) 重排前不会被唤醒；绑定会话已删除的建议 loop remove 后在新会话重建",
+                    )
+                } else {
+                    None
+                };
                 Ok(Some(
-                    serde_json::json!({ cmd: true, "id": st.id, "status": st.status.as_str() }),
+                    serde_json::json!({ cmd: true, "id": st.id, "status": st.status.as_str(), "warning": no_schedule_warning }),
                 ))
             }
             "remove" => {

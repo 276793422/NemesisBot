@@ -2918,6 +2918,13 @@ pub(crate) async fn loop_driver_sweep_once(
                 let total = (agg.input_tokens.max(0) + agg.output_tokens.max(0)) as u64;
                 st.spent.tokens = total.saturating_sub(st.tokens_base);
             }
+            // BUG-20261215-006（自愈持久化缺口）：sweep_loop 的 resume 自愈
+            // 块在「未到期」时走 None 出口——旧形态 None = 不落盘，重算出的
+            // next_wake 每拍被丢弃，下一拍再按「严格晚于 now」重算恒跳步，
+            // due 永假 = cron loop resume 后生产路径永不唤醒（单测复用内存
+            // st 故绿——盘上往返后重算值即失）。None 出口改为 next_wake 有
+            // 变即落盘（无变维持省写）。
+            let pre_next_wake = st.next_wake_ms;
             match nemesis_loop::sweep_loop(st, now, estop) {
                 Some(nemesis_loop::SweepOutcome::Wake { message }) => {
                     match loop_inject(&st.session_key, &message) {
@@ -2931,13 +2938,24 @@ pub(crate) async fn loop_driver_sweep_once(
                         }
                         LoopInjectOutcome::SessionMissing => {
                             // 目标会话缺席（已删除）→ 诚实停车，不静默。
+                            // BUG-20261215-006：cron 保留（镜像预算停车
+                            // BUG-20261206-084 D1.a「排程保留 ≠ 排程作废」）
+                            // ——resume 后 sweep 自愈块按表达式重算重试，
+                            // 注入仍失败再诚实 re-park；旧形态清 cron =
+                            // resume 后永久僵尸 active（自愈块无表达式可
+                            // 重算，无任何面可重排）。next_wake 无需在此
+                            // 处置——sweep Wake 臂已消费（一次性已清、
+                            // cron 已重算的将来值由下方显式清掉，交自愈
+                            // 块按表达式重排）。
                             st.status = nemesis_loop::LoopStatus::Parked;
                             st.next_wake_ms = None;
-                            st.cron = None;
                             st.push_progress(
                                 now,
-                                "[parked] 目标会话不存在（可能已删除）——人工处理后可 resume"
-                                    .to_string(),
+                                if st.cron.is_some() {
+                                    "[parked] 目标会话不存在（可能已删除）——cron 排程已保留，resume 后按周期自动重试投递".to_string()
+                                } else {
+                                    "[parked] 目标会话不存在（可能已删除）——一次性排程已随本次投递消费；绑定会话不可复原，建议 loop remove 后在新会话重建".to_string()
+                                },
                             );
                             warn!("[LoopDriver] loop {} target session missing, parked", st.id);
                             Ok(true)
@@ -2965,7 +2983,7 @@ pub(crate) async fn loop_driver_sweep_once(
                     warn!("[LoopDriver] loop {} parked (budget: {dim})", st.id);
                     Ok(true)
                 }
-                None => Ok(false),
+                None => Ok(st.next_wake_ms != pre_next_wake),
             }
         });
         if let Err(e) = res {
