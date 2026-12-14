@@ -1326,8 +1326,16 @@ impl nemesis_skills::install_gate::InstallGate for LateWebSkillsGate {
         use nemesis_skills::install_gate::InstallDecision;
 
         let Some(manager) = self.inner.get() else {
+            // BUG-20261214-018 同族文案整改（对齐 LateInstallApprover 3.1）：
+            // 未 bind 是本进程内的恒定状态（security.enabled=false 或非
+            // gateway 运行态），不是瞬时故障——「请稍后重试」误导（线上
+            // security.level=off 用户自更新排查同窗发现）；诚实指出替代
+            // 路径（CLI 安装，磁盘形态重启后生效）。
             return InstallDecision::Deny {
-                reason: "审批门未就绪（gateway 审批装配未完成），请稍后重试".to_string(),
+                reason: "技能安装审批门未装配（security.enabled=false 或非 gateway 运行态）：\
+                         运行期安装不可用；可改用 CLI `nemesisbot skills install --yes`\
+                        （磁盘形态，重启后生效）"
+                    .to_string(),
             };
         };
 
