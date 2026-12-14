@@ -129,6 +129,106 @@ pub(crate) fn register_teardown_channel_manager(
     not(any(feature = "security", feature = "health", feature = "cluster")),
     allow(unused_variables)
 )]
+/// BUG-20261214-018：selfupdate 两段式 apply/download 编排器装配（恒调用，
+/// 不随 security 插件缺席跳过）。审计链 Option 化：security.enabled=true
+/// → 行审计照常；false → None 诚实降级。estop 闸/单飞锁/停机约定原样。
+/// 停机约定成对（Ctrl+C / 托盘 / internal shutdown 同款）：
+/// trigger_global_shutdown() 只置 SHUTDOWN_REQUESTED 旗标，生产无轮询
+/// 消费者——真正驱动停机序列的是 svc_mgr.shutdown()。2026-10-22 彩排
+/// 实证：只置旗标 = A 版永不退场 → B 版 WAIT_PID 超时放弃 boot 收口，
+/// journal 永远停在 restarting。android face：闭包体 cfg(not(android))
+/// 整块编译不出 → clone 同门（否则 unused variable 警告）；android 上
+/// 闭包退化为空操作（apply 本身运行期诚实拒绝）。
+#[cfg(feature = "selfupdate")]
+fn wire_selfupdate_l9(
+    shared_resources: &Arc<crate::agent_factory::SharedResources>,
+    svc_mgr: &Arc<nemesis_services::ServiceManager>,
+    security_plugin: Option<std::sync::Arc<nemesis_security::pipeline::SecurityPlugin>>,
+) {
+    #[cfg(not(target_os = "android"))]
+    let svc_mgr_for_selfupdate = Arc::clone(svc_mgr);
+    let mgr = Arc::new(nemesis_web::selfupdate::SelfUpdateManager {
+        workspace: shared_resources.workspace_dir(),
+        estop: shared_resources.estop.clone(),
+        audit: security_plugin,
+        shutdown: Arc::new(move || {
+            // android 无此导入（cfg not(android)）；该平台 apply
+            // 本身运行期诚实拒绝，闭包退化为空操作即可。
+            #[cfg(not(target_os = "android"))]
+            {
+                trigger_global_shutdown();
+                svc_mgr_for_selfupdate.shutdown();
+            }
+        }),
+        // R2 进程内单飞闸（与安装目录跨进程锁两层互补）。
+        flight: tokio::sync::Mutex::new(()),
+        download_flight: tokio::sync::Mutex::new(()),
+        download_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        download_progress: Arc::new(parking_lot::Mutex::new(
+            nemesis_web::selfupdate::DownloadProgress::default(),
+        )),
+        last_check: Arc::new(parking_lot::Mutex::new(None)),
+        // apply 失败反馈面（2026-10-23 挂死修复）：Err 记录 + SSE error
+        // 帧，Dashboard 粘滞态据此解挂。
+        last_apply_error: Arc::new(parking_lot::Mutex::new(None)),
+        downgrade_denied: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        download_fail_streak: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        download_last_fail_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        download_backoff_warned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    });
+    nemesis_web::handlers::selfupdate::set_manager(mgr.clone());
+    info!("[Gateway] selfupdate manager wired (L9)");
+    // BUG-5（2026-11-25 远程 home 取证）：无信任锚构建一次 WARN——该形态
+    // 的 apply 验签永远拒绝（11-25 现场 ×4），自更新整体不可用；下载/安装
+    // 入口会诚实拒绝，不做无谓下载。
+    if nemesis_verify::builtin_root_anchors().is_empty() {
+        warn!(
+            "[Gateway] 此构建无签名信任锚（编译期未注入 NEMESIS_BUILD_ROOT_ANCHOR \
+             且运行时未设 NEMESIS_ROOT_ANCHOR）：自更新已禁用（下载/安装将被诚实拒绝）"
+        );
+    }
+    // 启动自动 check（~30s 错开启动高峰）：有更新 → info 提示（Dashboard
+    // 连上后 status/cached_check 即见，按钮由此点亮）；无更新 → debug；
+    // 失败静默（不重试风暴——用户拍板）。pending 已就绪的提醒由 Dashboard
+    // status 轮询承担（每次启动都提醒）。
+    let auto_mgr = mgr.clone();
+    tokio::spawn(async move {
+        if !crate::commands::gateway::shutdown::terminal_loop_tick(
+            crate::commands::gateway::shutdown::terminal_cancel_token(),
+            tokio::time::sleep(std::time::Duration::from_secs(30)),
+        )
+        .await
+        {
+            return;
+        }
+        // 下载代理调用时读盘（config.proxy.json selfupdate 段——保存即对
+        // 下次检查生效）。
+        let proxy =
+            nemesis_config::proxy_file::load_selfupdate_proxy(&auto_mgr.workspace.join("config"));
+        match nemesis_web::selfupdate::check(
+            crate::common::VERSION_INFO.version,
+            crate::common::VERSION_INFO.git_commit,
+            proxy.as_deref(),
+        )
+        .await
+        {
+            Ok(c) => {
+                if c.update_available {
+                    info!(
+                        "[SelfUpdate] 启动检查发现新版本（{}，commit {}）：\
+                         Dashboard 侧栏可下载更新",
+                        c.latest_tag, c.latest_commit
+                    );
+                } else {
+                    tracing::debug!("[SelfUpdate] 启动检查：已是最新");
+                }
+                auto_mgr.store_check(c);
+            }
+            Err(e) => tracing::debug!("[SelfUpdate] 启动自动 check 失败（静默）：{e}"),
+        }
+    });
+}
+
 pub(crate) async fn run_runtime(
     ctx: &GatewayCtx,
     agent_loop: Arc<nemesis_agent::r#loop::AgentLoop>,
@@ -830,108 +930,14 @@ pub(crate) async fn run_runtime(
                     });
                 }
             }
-            // selfupdate：两段式 apply/download 编排器装配（selfupdate
-            // implies security）。审计链走 security_plugin；estop 同源；
-            // 确认在 Dashboard 侧完成（审批卡已退役——v4 签名验签是安全闸）。
-            // WSAPI selfupdate.* 与 /api/internal selfupdate_apply 都从
-            // handlers::selfupdate 的槽取真身；未装配 = 诚实报。
-            #[cfg(feature = "selfupdate")]
-            {
-                // 停机约定成对（Ctrl+C / 托盘 / internal shutdown 同款）：
-                // trigger_global_shutdown() 只置 SHUTDOWN_REQUESTED 旗标，
-                // 生产无轮询消费者——真正驱动停机序列的是 svc_mgr.shutdown()。
-                // 2026-10-22 彩排实证：只置旗标 = A 版永不退场 → B 版
-                // WAIT_PID 超时放弃 boot 收口，journal 永远停在 restarting。
-                // android face：闭包体 cfg(not(android)) 整块编译不出 →
-                // clone 同门（否则 unused variable 警告，Daily android 腿
-                // 警告清理）；android 上闭包退化为空操作（apply 本身运行期
-                // 诚实拒绝）。
-                #[cfg(not(target_os = "android"))]
-                let svc_mgr_for_selfupdate = Arc::clone(&svc_mgr);
-                let mgr = Arc::new(nemesis_web::selfupdate::SelfUpdateManager {
-                    workspace: shared_resources.workspace_dir(),
-                    estop: shared_resources.estop.clone(),
-                    audit: Some(plugin.clone()),
-                    shutdown: Arc::new(move || {
-                        // android 无此导入（cfg not(android)）；该平台 apply
-                        // 本身运行期诚实拒绝，闭包退化为空操作即可。
-                        #[cfg(not(target_os = "android"))]
-                        {
-                            trigger_global_shutdown();
-                            svc_mgr_for_selfupdate.shutdown();
-                        }
-                    }),
-                    // R2 进程内单飞闸（与安装目录跨进程锁两层互补）。
-                    flight: tokio::sync::Mutex::new(()),
-                    download_flight: tokio::sync::Mutex::new(()),
-                    download_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    download_progress: Arc::new(parking_lot::Mutex::new(
-                        nemesis_web::selfupdate::DownloadProgress::default(),
-                    )),
-                    last_check: Arc::new(parking_lot::Mutex::new(None)),
-                    // apply 失败反馈面（2026-10-23 挂死修复）：Err 记录 +
-                    // SSE error 帧，Dashboard 粘滞态据此解挂。
-                    last_apply_error: Arc::new(parking_lot::Mutex::new(None)),
-                    downgrade_denied: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                    download_fail_streak: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-                    download_last_fail_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                    download_backoff_warned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                });
-                nemesis_web::handlers::selfupdate::set_manager(mgr.clone());
-                info!("[Gateway] selfupdate manager wired (L9)");
-                // BUG-5（2026-11-25 远程 home 取证）：无信任锚构建一次 WARN——
-                // 该形态的 apply 验签永远拒绝（11-25 现场 ×4），自更新整体
-                // 不可用；下载/安装入口会诚实拒绝，不做无谓下载。
-                if nemesis_verify::builtin_root_anchors().is_empty() {
-                    warn!(
-                        "[Gateway] 此构建无签名信任锚（编译期未注入 NEMESIS_BUILD_ROOT_ANCHOR \
-                         且运行时未设 NEMESIS_ROOT_ANCHOR）：自更新已禁用（下载/安装将被诚实拒绝）"
-                    );
-                }
-                // 启动自动 check（~30s 错开启动高峰）：有更新 → info 提示
-                // （Dashboard 连上后 status/cached_check 即见，按钮由此点亮）；
-                // 无更新 → debug；失败静默（不重试风暴——用户拍板）。pending
-                // 已就绪的提醒由 Dashboard status 轮询承担（每次启动都提醒）。
-                let auto_mgr = mgr.clone();
-                tokio::spawn(async move {
-                    if !crate::commands::gateway::shutdown::terminal_loop_tick(
-                        crate::commands::gateway::shutdown::terminal_cancel_token(),
-                        tokio::time::sleep(std::time::Duration::from_secs(30)),
-                    )
-                    .await
-                    {
-                        return;
-                    }
-                    // 下载代理调用时读盘（config.proxy.json selfupdate 段——
-                    // 保存即对下次检查生效）。
-                    let proxy = nemesis_config::proxy_file::load_selfupdate_proxy(
-                        &auto_mgr.workspace.join("config"),
-                    );
-                    match nemesis_web::selfupdate::check(
-                        crate::common::VERSION_INFO.version,
-                        crate::common::VERSION_INFO.git_commit,
-                        proxy.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(c) => {
-                            if c.update_available {
-                                info!(
-                                    "[SelfUpdate] 启动检查发现新版本（{}，commit {}）：\
-                                     Dashboard 侧栏可下载更新",
-                                    c.latest_tag, c.latest_commit
-                                );
-                            } else {
-                                tracing::debug!("[SelfUpdate] 启动检查：已是最新");
-                            }
-                            auto_mgr.store_check(c);
-                        }
-                        Err(e) => {
-                            tracing::debug!("[SelfUpdate] 启动自动 check 失败（静默）：{e}")
-                        }
-                    }
-                });
-            }
+            // BUG-20261214-018：selfupdate 装配已迁出本 if-let（下沉
+            // wire_selfupdate_l9 恒装配调用）——此前整块嵌在 security
+            // 插件 if-let 内，security.enabled=false 用户（security_plugin
+            // = None）连 selfupdate 管理器一起被跳过 → 槽空 → Dashboard
+            // 误报「selfupdate feature 未编译」（线上单用户实录 2026-12-14：
+            // security.level=off + 全量解压包 + 日志缺 wired 行实锤）。
+            // v4 签名验签/estop/单飞锁是自更新的安全闸，不依赖 runtime
+            // security 管线；audit 链 Option 化诚实降级（off = 无审计行）。
             // guardian judge attach — `guardian_mode` 闸（2026-09-16
             // 无上下文 LLM 命令审计，用户拍板默认 off：LLM 审计耗时且贵，
             // 是双刃剑）。off/空/未知值 = 不装配 judge（零 LLM 成本，连旧
@@ -972,6 +978,13 @@ pub(crate) async fn run_runtime(
             // 无关正确性）。
         }
     }
+
+    // BUG-20261214-018：恒装配（原嵌 security if-let 内——见装配点注释）。
+    // audit 传 Option：security.enabled=true → 审计链照常；false → None
+    // 诚实降级（无审计行，下载/apply 照常——安全闸在 v4 编译期验签锚 +
+    // estop + 双单飞锁，均不依赖 runtime security 管线）。
+    #[cfg(feature = "selfupdate")]
+    wire_selfupdate_l9(&shared_resources, &svc_mgr, security_plugin.clone());
 
     // P0.7 基建通用化 Batch 1：原生插件 UI 直调数据面注入（恒装配——
     // dispatcher 与 security/feature 无关，工具执行安全归 dispatch 瀑布
