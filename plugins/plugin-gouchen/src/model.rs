@@ -208,6 +208,31 @@ pub fn new_id(prefix: &str) -> String {
     format!("{prefix}-{}-{seq:03}", crate::timeutil::now_ms())
 }
 
+/// 句柄 id 校验（BUG-20261214-015：caller id 拼 fs 路径前的单点闸——议题/
+/// 扫描/研判/目标/入口/快照/运行/档案 id 全家族。禁路径分隔符与盘符冒号
+/// （穿越与绝对路径 join 在此死掉，两平台一并）、禁控制字符、≤128 字符；
+/// 自铸 id（new_id 族）与本机常量（如 "local"）、含点档案文件名天然通过。
+pub fn check_id(id: &str, what: &str) -> Result<(), String> {
+    if id.is_empty() {
+        return Err(format!("{what} id 为空"));
+    }
+    if id.chars().count() > 128 {
+        return Err(format!(
+            "{what} id 超长（>128）: {}…",
+            &id[..8.min(id.len())]
+        ));
+    }
+    if id
+        .chars()
+        .any(|c| c == '/' || c == '\\' || c == ':' || c < ' ')
+    {
+        return Err(format!(
+            "{what} id 含非法字符（禁路径分隔符/盘符冒号/控制字符）: {id}"
+        ));
+    }
+    Ok(())
+}
+
 /// 内容指纹（MD5 hex；幂等键与缓存键成分——变更检测用途，非密码学承诺）。
 pub fn md5_hex(bytes: &[u8]) -> String {
     format!("{:x}", md5::compute(bytes))

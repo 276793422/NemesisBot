@@ -359,15 +359,18 @@ impl ProfileRegistry {
     }
 
     /// 解析 scan_start 的目标档案：显式 profile_id > 默认指针 > 唯一档案。
-    /// 多档案且无指针且无显式 id = 诚实拒（不猜）。
+    /// 多档案且无指针且无显式 id = 诚实拒（不猜）。id 先过 check_id 单点闸
+    /// （BUG-20261214-015——caller id 禁穿越/绝对路径 join）。
     pub fn resolve(&self, profile_id: Option<&str>) -> Result<Profile, String> {
         if let Some(id) = profile_id {
-            let raw = std::fs::read_to_string(self.dir.join(format!("{id}.json")))
-                .map_err(|e| format!("档案 {id} 读取失败: {e}"))?;
+            let path = crate::store::id_path(&self.dir, id, ".json", "赛制档案")?;
+            let raw =
+                std::fs::read_to_string(path).map_err(|e| format!("档案 {id} 读取失败: {e}"))?;
             return parse_profile(&raw, &format!("{id}.json"));
         }
         if let Some(id) = self.default_pointer() {
-            let raw = std::fs::read_to_string(self.dir.join(format!("{id}.json")))
+            let path = crate::store::id_path(&self.dir, &id, ".json", "默认档案")?;
+            let raw = std::fs::read_to_string(path)
                 .map_err(|e| format!("默认档案 {id} 读取失败: {e}"))?;
             return parse_profile(&raw, &format!("{id}.json"));
         }

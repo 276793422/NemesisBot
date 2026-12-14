@@ -1246,3 +1246,96 @@ fn channel_store_absent_default_roundtrip_and_corrupt_loud() {
     let e = ChannelStore::load(&path).unwrap_err();
     assert!(e.contains("提交通道解析失败"), "{e}");
 }
+
+// -------------------------------------------------------------------------
+// BUG-20261214-015 回归锁：caller id 拼 fs 路径前的单点闸（check_id +
+// id_path）——穿越/绝对路径 join 在 store 层死掉，目录外文件不被触达。
+// -------------------------------------------------------------------------
+
+/// check_id 拒绝/放行矩阵：路径分隔符与盘符冒号（两平台穿越/绝对路径）、
+/// 控制字符、空、超长；自铸 id / 本机常量 / 含点档案名天然通过。
+#[test]
+fn check_id_rejects_traversal_and_absolute() {
+    let ck = crate::model::check_id;
+    assert!(ck("", "议题").is_err(), "空 id 拒");
+    assert!(ck("../../evil", "议题").is_err(), "POSIX 穿越拒");
+    assert!(ck("a/b", "议题").is_err(), "正斜杠拒");
+    assert!(ck("a\\b", "议题").is_err(), "反斜杠拒（Windows 穿越/绝对）");
+    assert!(ck("C:x", "议题").is_err(), "盘符冒号拒（join 换基）");
+    assert!(ck("a:b", "议题").is_err(), "内嵌冒号拒");
+    assert!(ck("a\u{0}b", "议题").is_err(), "控制字符拒");
+    assert!(ck(&"x".repeat(129), "议题").is_err(), "超长拒");
+    // 合法形态：全部放行。
+    assert!(
+        ck("iss-1730000000000-001", "议题").is_ok(),
+        "自铸议题 id 过"
+    );
+    assert!(ck("local", "目标").is_ok(), "本机常量过");
+    assert!(ck("icc2024.v2", "赛制档案").is_ok(), "含点档案名过");
+    assert!(
+        ck("run-1730000000000-042", "动作运行").is_ok(),
+        "自铸运行 id 过"
+    );
+}
+
+/// entry_delete（工具可达的 fs 删除面）对穿越 id 必须 store 层拒绝——
+/// 目录外的同形文件安然无恙（删除原语封死）。
+#[test]
+fn entry_delete_traversal_id_rejected_victim_intact() {
+    let root = temp_root("t015entry");
+    let dir = root.join("entries");
+    fs::create_dir_all(&dir).unwrap();
+    let victim = root.join("victim.json");
+    fs::write(&victim, "{}").unwrap();
+
+    let e = EntryStore::delete(&dir, "../../victim").unwrap_err();
+    assert!(e.contains("非法字符"), "{e}");
+    assert!(victim.exists(), "目录外文件不得被触达");
+
+    // Windows 盘符绝对路径形态同拒。
+    let e2 = EntryStore::delete(&dir, "C:victim").unwrap_err();
+    assert!(e2.contains("非法字符"), "{e2}");
+    assert!(victim.exists(), "盘符形态不得被触达");
+}
+
+/// 探测/研判/快照读面对穿越 id 一致拒绝（存在性 oracle 与越界读封死）。
+#[test]
+fn read_faces_traversal_id_rejected() {
+    let root = temp_root("t015read");
+    let probes = root.join("probes");
+    let analysis = root.join("analysis");
+    let recons = root.join("recons");
+    for d in [&probes, &analysis, &recons] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let victim = root.join("secret.json");
+    fs::write(&victim, "{}").unwrap();
+
+    assert!(ProbeStore::latest(&probes, "../../../secret").is_err());
+    let (items, _) = ProbeStore::history(&probes, "../../../secret");
+    assert!(items.is_empty(), "史册面对非法 id 空返");
+    assert!(
+        AnalysisStore::new(&analysis)
+            .load("../../../secret")
+            .is_err()
+    );
+    assert!(ReconStore::load(&recons, "../../../secret").is_err());
+    assert!(victim.exists(), "目录外文件不被读取触达");
+}
+
+/// 自铸合法 id 的正常存取路径不受闸影响（写入/读回/删除照旧）。
+#[test]
+fn legitimate_ids_roundtrip_unaffected() {
+    let root = temp_root("t015ok");
+    let dir = root.join("entries");
+    fs::create_dir_all(&dir).unwrap();
+    let path = super::id_path(&dir, "ent-1730000000000-001", ".json", "入口").unwrap();
+    fs::write(&path, "{\"marker\":1}").unwrap();
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("marker"), "合法 id 写读照旧");
+    assert!(
+        EntryStore::delete(&dir, "ent-1730000000000-001").unwrap(),
+        "合法 id 删除照旧"
+    );
+    assert!(!path.exists(), "删除生效");
+}

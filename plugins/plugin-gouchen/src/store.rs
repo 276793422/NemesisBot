@@ -39,6 +39,14 @@ use crate::timeutil::utc_date_key;
 // 路径布局
 // ---------------------------------------------------------------------------
 
+/// id → 目录内文件路径单点闸（BUG-20261214-015：caller id（工具入参回传
+/// 的句柄）与自铸 id 一律先过 `model::check_id` 再 join——路径穿越/绝对
+/// 路径 join 在这里统一死掉，store 层各存取函数不再各自裸拼）。
+pub(crate) fn id_path(dir: &Path, id: &str, suffix: &str, what: &str) -> Result<PathBuf, String> {
+    crate::model::check_id(id, what)?;
+    Ok(dir.join(format!("{id}{suffix}")))
+}
+
 /// 数据树路径集（engine 与 store 共用的单一布局真相源）。
 #[derive(Debug, Clone)]
 pub struct StorePaths {
@@ -462,7 +470,7 @@ impl IssueStore {
             next.hit_count += 1;
             next.last_scan_id = scan_id.to_string();
             next.updated_ms = crate::timeutil::now_ms();
-            write_json_pretty(&self.dir.join(format!("{issue_id}.json")), &next)?;
+            write_json_pretty(&id_path(&self.dir, &issue_id, ".json", "议题")?, &next)?;
             let hit_count = next.hit_count;
             *issue = next;
             return Ok(UpsertOutcome::Updated {
@@ -471,7 +479,10 @@ impl IssueStore {
             });
         }
         let issue = Issue::new(target_id, path, rule_id, layer, content_md5, scan_id);
-        write_json_pretty(&self.dir.join(format!("{}.json", issue.issue_id)), &issue)?;
+        write_json_pretty(
+            &id_path(&self.dir, &issue.issue_id, ".json", "议题")?,
+            &issue,
+        )?;
         self.index.insert(key, issue.issue_id.clone());
         self.issues.insert(issue.issue_id.clone(), issue.clone());
         Ok(UpsertOutcome::Created(issue.issue_id))
@@ -505,7 +516,7 @@ impl IssueStore {
             next.hit_count += 1;
             next.last_scan_id = ref_id.to_string();
             next.updated_ms = crate::timeutil::now_ms();
-            write_json_pretty(&self.dir.join(format!("{issue_id}.json")), &next)?;
+            write_json_pretty(&id_path(&self.dir, &issue_id, ".json", "议题")?, &next)?;
             let hit_count = next.hit_count;
             *issue = next;
             return Ok(UpsertOutcome::Updated {
@@ -514,7 +525,10 @@ impl IssueStore {
             });
         }
         let issue = Issue::defense(source, rule_id, layer, path, content_md5, ref_id);
-        write_json_pretty(&self.dir.join(format!("{}.json", issue.issue_id)), &issue)?;
+        write_json_pretty(
+            &id_path(&self.dir, &issue.issue_id, ".json", "议题")?,
+            &issue,
+        )?;
         self.index.insert(key, issue.issue_id.clone());
         self.issues.insert(issue.issue_id.clone(), issue.clone());
         Ok(UpsertOutcome::Created(issue.issue_id))
@@ -532,7 +546,10 @@ impl IssueStore {
 
     /// 覆写议题（feedback / rejudge 状态转移的持久化路径）。
     pub fn persist(&self, issue: &Issue) -> Result<(), String> {
-        write_json_pretty(&self.dir.join(format!("{}.json", issue.issue_id)), issue)
+        write_json_pretty(
+            &id_path(&self.dir, &issue.issue_id, ".json", "议题")?,
+            issue,
+        )
     }
 
     /// 内存副本更新 + 持久化（替换语义：调用方改完 clone 传回）。
@@ -558,7 +575,13 @@ impl IssueStore {
         let mut removed = Vec::new();
         let mut errs = Vec::new();
         for id in stale {
-            let path = self.dir.join(format!("{id}.json"));
+            let path = match id_path(&self.dir, &id, ".json", "议题") {
+                Ok(p) => p,
+                Err(e) => {
+                    errs.push(e);
+                    continue;
+                }
+            };
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -599,7 +622,7 @@ impl ScanStore {
     }
 
     pub fn save(&self, run: &ScanRun) -> Result<(), String> {
-        write_json_pretty(&self.dir.join(format!("{}.json", run.scan_id)), run)
+        write_json_pretty(&id_path(&self.dir, &run.scan_id, ".json", "扫描")?, run)
     }
 
     /// 装载全部扫描记录（按 started_ms 升序——列表动作倒序投影）。
@@ -654,7 +677,13 @@ impl ScanStore {
             if anchor >= cutoff_ms {
                 continue;
             }
-            let path = self.dir.join(format!("{}.json", run.scan_id));
+            let path = match id_path(&self.dir, &run.scan_id, ".json", "扫描") {
+                Ok(p) => p,
+                Err(e) => {
+                    errs.push(e);
+                    continue;
+                }
+            };
             match std::fs::remove_file(&path) {
                 Ok(()) => removed += 1,
                 // 文件已不在 = 目标态达成（幂等成功，计数——它确实回收了）。
@@ -685,7 +714,7 @@ impl AnalysisStore {
     /// 追加一条结论（读改写；文件缺席 = 建档首录）。
     /// 破损既有文件 fail-loud（研判史是工作产物，不静默重建）。
     pub fn append(&self, issue: &Issue, rec: AnalysisRecord) -> Result<(), String> {
-        let path = self.dir.join(format!("{}.json", issue.issue_id));
+        let path = id_path(&self.dir, &issue.issue_id, ".json", "研判")?;
         let mut file = if path.exists() {
             let raw = std::fs::read_to_string(&path)
                 .map_err(|e| format!("研判文件读取失败 {}: {e}", path.display()))?;
@@ -710,7 +739,7 @@ impl AnalysisStore {
 
     /// 读单议题研判文件（None = 尚无结论）。
     pub fn load(&self, issue_id: &str) -> Result<Option<AnalysisFile>, String> {
-        let path = self.dir.join(format!("{issue_id}.json"));
+        let path = id_path(&self.dir, issue_id, ".json", "研判")?;
         if !path.exists() {
             return Ok(None);
         }
@@ -729,7 +758,7 @@ impl AnalysisStore {
     /// 删除单议题研判文件（TTL 连带回收——议题出册后研判史随行）。
     /// 文件缺席 = 幂等成功。
     pub fn remove_issue(&self, issue_id: &str) -> Result<(), String> {
-        let path = self.dir.join(format!("{issue_id}.json"));
+        let path = id_path(&self.dir, issue_id, ".json", "研判")?;
         if !path.exists() {
             return Ok(());
         }
@@ -1321,19 +1350,19 @@ pub const PROBE_HISTORY_CAP: usize = 200;
 pub struct ReconStore;
 
 impl ReconStore {
-    fn snap_path(dir: &Path, recon_id: &str) -> PathBuf {
-        dir.join(format!("{recon_id}.json"))
+    fn snap_path(dir: &Path, recon_id: &str) -> Result<PathBuf, String> {
+        id_path(dir, recon_id, ".json", "快照")
     }
 
     /// 保存快照（写透）。
     pub fn save(dir: &Path, snap: &crate::model::ReconSnapshot) -> Result<(), String> {
-        write_json_pretty(&Self::snap_path(dir, &snap.recon_id), snap)
+        write_json_pretty(&Self::snap_path(dir, &snap.recon_id)?, snap)
     }
 
     /// 读单份快照（缺席 = None；破损 = honest Err——快照消费是 diff 决策
     /// 面，坏数据比没数据更危险）。
     pub fn load(dir: &Path, recon_id: &str) -> Result<Option<crate::model::ReconSnapshot>, String> {
-        let path = Self::snap_path(dir, recon_id);
+        let path = Self::snap_path(dir, recon_id)?;
         if !path.is_file() {
             return Ok(None);
         }
@@ -1378,12 +1407,12 @@ impl ReconStore {
 pub struct ProbeStore;
 
 impl ProbeStore {
-    fn latest_path(dir: &Path, target_id: &str) -> PathBuf {
-        dir.join(format!("{target_id}.json"))
+    fn latest_path(dir: &Path, target_id: &str) -> Result<PathBuf, String> {
+        id_path(dir, target_id, ".json", "探测")
     }
 
-    fn history_path(dir: &Path, target_id: &str) -> PathBuf {
-        dir.join(format!("{target_id}.history.jsonl"))
+    fn history_path(dir: &Path, target_id: &str) -> Result<PathBuf, String> {
+        id_path(dir, target_id, ".history.jsonl", "探测史册")
     }
 
     /// 读最新报告（缺席 = None——首测无基线）。
@@ -1391,7 +1420,7 @@ impl ProbeStore {
         dir: &Path,
         target_id: &str,
     ) -> Result<Option<crate::model::ProbeReport>, String> {
-        let path = Self::latest_path(dir, target_id);
+        let path = Self::latest_path(dir, target_id)?;
         if !path.is_file() {
             return Ok(None);
         }
@@ -1406,7 +1435,14 @@ impl ProbeStore {
     /// 报告保存——最新是权威面，史册是回溯面）。
     pub fn record(dir: &Path, report: &crate::model::ProbeReport) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
-        if let Err(e) = write_json_pretty(&Self::latest_path(dir, &report.target_id), report) {
+        let latest_p = match Self::latest_path(dir, &report.target_id) {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(e);
+                return Err(errors);
+            }
+        };
+        if let Err(e) = write_json_pretty(&latest_p, report) {
             errors.push(e);
         }
         let line = serde_json::to_string(report).unwrap_or_default();
@@ -1414,7 +1450,13 @@ impl ProbeStore {
             errors.push("探测报告序列化失败（史册未追加）".to_string());
             return Err(errors);
         }
-        let hpath = Self::history_path(dir, &report.target_id);
+        let hpath = match Self::history_path(dir, &report.target_id) {
+            Ok(p) => p,
+            Err(e) => {
+                errors.push(e);
+                return Err(errors);
+            }
+        };
         let append = || -> Result<(), String> {
             use std::io::Write as _;
             let mut f = std::fs::OpenOptions::new()
@@ -1450,7 +1492,11 @@ impl ProbeStore {
     pub fn history(dir: &Path, target_id: &str) -> (Vec<crate::model::ProbeReport>, usize) {
         let mut items = Vec::new();
         let mut skipped = 0usize;
-        let Ok(raw) = std::fs::read_to_string(Self::history_path(dir, target_id)) else {
+        // 非法 id（理论不可达——目标 id 全自铸/常量）诚实空返不猜。
+        let Ok(hpath) = Self::history_path(dir, target_id) else {
+            return (items, skipped);
+        };
+        let Ok(raw) = std::fs::read_to_string(hpath) else {
             return (items, skipped);
         };
         for line in raw.lines() {
@@ -1476,19 +1522,19 @@ impl ProbeStore {
 pub struct EntryStore;
 
 impl EntryStore {
-    fn entry_path(dir: &Path, entry_id: &str) -> PathBuf {
-        dir.join(format!("{entry_id}.json"))
+    fn entry_path(dir: &Path, entry_id: &str) -> Result<PathBuf, String> {
+        id_path(dir, entry_id, ".json", "入口")
     }
 
     /// 保存入口（写透）。
     pub fn save(dir: &Path, entry: &crate::model::Entry) -> Result<(), String> {
-        write_json_pretty(&Self::entry_path(dir, &entry.entry_id), entry)
+        write_json_pretty(&Self::entry_path(dir, &entry.entry_id)?, entry)
     }
 
     /// 读单入口（缺席 = None；破损 = honest Err——入口是操作员工作产物，
     /// 坏数据比没数据更危险；origin/探活态词表越界 = 表损坏 loud）。
     pub fn load(dir: &Path, entry_id: &str) -> Result<Option<crate::model::Entry>, String> {
-        let path = Self::entry_path(dir, entry_id);
+        let path = Self::entry_path(dir, entry_id)?;
         if !path.is_file() {
             return Ok(None);
         }
@@ -1515,7 +1561,7 @@ impl EntryStore {
 
     /// 删除入口文件（缺席 = Ok(false)——幂等）。
     pub fn delete(dir: &Path, entry_id: &str) -> Result<bool, String> {
-        let path = Self::entry_path(dir, entry_id);
+        let path = Self::entry_path(dir, entry_id)?;
         if !path.exists() {
             return Ok(false);
         }
@@ -1557,18 +1603,18 @@ impl EntryStore {
 pub struct ActionRunStore;
 
 impl ActionRunStore {
-    fn run_path(dir: &Path, run_id: &str) -> PathBuf {
-        dir.join(format!("{run_id}.json"))
+    fn run_path(dir: &Path, run_id: &str) -> Result<PathBuf, String> {
+        id_path(dir, run_id, ".json", "动作运行")
     }
 
     /// 保存运行记录（写透）。
     pub fn save(dir: &Path, run: &crate::model::ActionRun) -> Result<(), String> {
-        write_json_pretty(&Self::run_path(dir, &run.run_id), run)
+        write_json_pretty(&Self::run_path(dir, &run.run_id)?, run)
     }
 
     /// 读单条运行记录（缺席 = None；破损 = honest Err——审计面坏数据必须可见）。
     pub fn load(dir: &Path, run_id: &str) -> Result<Option<crate::model::ActionRun>, String> {
-        let path = Self::run_path(dir, run_id);
+        let path = Self::run_path(dir, run_id)?;
         if !path.is_file() {
             return Ok(None);
         }
@@ -1612,18 +1658,18 @@ impl ActionRunStore {
 pub struct PipeRunStore;
 
 impl PipeRunStore {
-    fn run_path(dir: &Path, run_id: &str) -> PathBuf {
-        dir.join(format!("{run_id}.json"))
+    fn run_path(dir: &Path, run_id: &str) -> Result<PathBuf, String> {
+        id_path(dir, run_id, ".json", "流水线运行")
     }
 
     /// 保存运行实例（写透）。
     pub fn save(dir: &Path, run: &crate::model::PipeRun) -> Result<(), String> {
-        write_json_pretty(&Self::run_path(dir, &run.run_id), run)
+        write_json_pretty(&Self::run_path(dir, &run.run_id)?, run)
     }
 
     /// 读单条运行实例（缺席 = None；破损 = honest Err）。
     pub fn load(dir: &Path, run_id: &str) -> Result<Option<crate::model::PipeRun>, String> {
-        let path = Self::run_path(dir, run_id);
+        let path = Self::run_path(dir, run_id)?;
         if !path.is_file() {
             return Ok(None);
         }

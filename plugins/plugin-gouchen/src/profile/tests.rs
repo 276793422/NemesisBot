@@ -320,3 +320,23 @@ fn maintenance_rejects_half_config_and_zero() {
     let e = parse_profile(badunit, "b.json").unwrap_err();
     assert!(e.contains("轮内偏移"), "{e}");
 }
+
+/// BUG-20261214-015 回归锁：scan_start 的 profile_id（caller id）过 check_id
+/// 单点闸——穿越/盘符形态在 store 层 id_path 死掉，目录外文件不被触达。
+#[test]
+fn resolve_traversal_profile_id_rejected() {
+    let dir = temp_dir("t015resolve");
+    let pdir = dir.join("profiles");
+    fs::create_dir_all(&pdir).unwrap();
+    let victim = dir.join("victim.json");
+    fs::write(&victim, "{}").unwrap();
+
+    let reg = ProfileRegistry::new(&dir);
+    let e = reg.resolve(Some("../../victim")).unwrap_err();
+    assert!(e.contains("非法字符"), "{e}");
+    assert!(victim.exists(), "目录外文件不被触达");
+
+    let e2 = reg.resolve(Some("C:victim")).unwrap_err();
+    assert!(e2.contains("非法字符"), "{e2}");
+    assert!(victim.exists(), "盘符形态不被触达");
+}
