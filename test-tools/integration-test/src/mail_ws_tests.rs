@@ -103,7 +103,59 @@ pub async fn test_mail_wsapi_surface(ws: &TestWorkspace, _bin: &Path) -> Vec<Tes
         )),
     }
 
-    // ── 3. config_set 非 object：loud 拒 ──
+    // ── 3. 业务命令槽空统一诚实报错（不给探测面信号差）──
+    // BUG-20261214-029：探针块必须在任何 config_set(enabled=true) 之前——
+    // 热装载契约（20261120）下 config_set 会 spawn_blocking 即时装载插件，
+    // 本机 target/debug/plugins/plugin_mail.dll 在场时槽被前步点亮，探针
+    // 全部成功返回（err=None）→「槽空」前提塌（DLL 缺席机器恒过、在场
+    // 机器恒挂的环境敏感假红）。本位置 config.mail.json 尚未写入、槽必
+    // 然未装载，探针结果与 DLL 在场性解耦。
+    let probes: Vec<(&str, Option<Value>)> = vec![
+        (
+            "send",
+            Some(json!({"to": "x@y.local", "subject": "s", "body": "b"})),
+        ),
+        ("list", Some(json!({}))),
+        ("read", Some(json!({"id": "whatever"}))),
+        ("mark_read", Some(json!({"id": "whatever"}))),
+        ("delete", Some(json!({"id": "whatever"}))),
+        ("stats", None),
+        ("record", Some(json!({"message_id": "m"}))),
+        ("addr_add", Some(json!({"address": "a@bench.local"}))),
+        ("addr_remove", Some(json!({"address": "a@bench.local"}))),
+        ("addr_list", None),
+        // 未知命令同样吃装载报错（handle 闸先于命令分派——探测面无信号差）。
+        ("totally_unknown_cmd", None),
+    ];
+    let mut uniform_ok = 0usize;
+    let mut uniform_details = Vec::new();
+    for (cmd, data) in &probes {
+        let (_dat, err) = api.call("mail", cmd, data.clone()).await;
+        match &err {
+            Some(e) if e.contains(UNLOADED_ERR) => uniform_ok += 1,
+            other => uniform_details.push(format!("{cmd} → {other:?}")),
+        }
+    }
+    if uniform_ok == probes.len() {
+        results.push(pass(
+            &format!("{suite}/unified_unloaded_error"),
+            format!(
+                "{} 个业务+未知命令槽空统一报「未装载」（无探测面信号差）",
+                probes.len()
+            ),
+        ));
+    } else {
+        results.push(fail(
+            &format!("{suite}/unified_unloaded_error"),
+            format!(
+                "槽空统一报错 {uniform_ok}/{}，偏差: {}",
+                probes.len(),
+                uniform_details.join("; ")
+            ),
+        ));
+    }
+
+    // ── 4. config_set 非 object：loud 拒 ──
     let (dat, err) = api
         .call(
             "mail",
@@ -122,10 +174,11 @@ pub async fn test_mail_wsapi_surface(ws: &TestWorkspace, _bin: &Path) -> Vec<Tes
         )),
     }
 
-    // ── 4. config_set 写入 + note（热装载二态诚实）+ 盘面 + config_get 往返 ──
+    // ── 5. config_set 写入 + note（热装载二态诚实）+ 盘面 + config_get 往返 ──
     // 热装载契约（20261120）：写盘恒 ok+「已保存」，note 二态——装载成功
-    // 「已保存并即时装载」（loaded:true）；失败（本环境无 plugin_mail DLL，
-    // 恒走此臂）loaded:false + load_error 回传 + note 引导重试。装载失败
+    // 「已保存并即时装载」（loaded:true）；失败 loaded:false + load_error
+    // 回传 + note 引导重试。二态都接受（机器有 plugin_mail.dll 走前臂、
+    // 无则走后臂——BUG-20261214-029 前该注释误称「恒走后臂」）。装载失败
     // 非命令失败——盘面/往返断言在后，写盘真相独立成立。
     let probe = json!({"enabled": true, "smtp": {"enabled": false}});
     let (dat, err) = api
@@ -184,52 +237,6 @@ pub async fn test_mail_wsapi_surface(ws: &TestWorkspace, _bin: &Path) -> Vec<Tes
         results.push(fail(
             &format!("{suite}/config_roundtrip"),
             format!("config_get 往返不符，得 dat={dat:?} err={err:?}"),
-        ));
-    }
-
-    // ── 5. 业务命令槽空统一诚实报错（不给探测面信号差）──
-    let probes: Vec<(&str, Option<Value>)> = vec![
-        (
-            "send",
-            Some(json!({"to": "x@y.local", "subject": "s", "body": "b"})),
-        ),
-        ("list", Some(json!({}))),
-        ("read", Some(json!({"id": "whatever"}))),
-        ("mark_read", Some(json!({"id": "whatever"}))),
-        ("delete", Some(json!({"id": "whatever"}))),
-        ("stats", None),
-        ("record", Some(json!({"message_id": "m"}))),
-        ("addr_add", Some(json!({"address": "a@bench.local"}))),
-        ("addr_remove", Some(json!({"address": "a@bench.local"}))),
-        ("addr_list", None),
-        // 未知命令同样吃装载报错（handle 闸先于命令分派——探测面无信号差）。
-        ("totally_unknown_cmd", None),
-    ];
-    let mut uniform_ok = 0usize;
-    let mut uniform_details = Vec::new();
-    for (cmd, data) in &probes {
-        let (_dat, err) = api.call("mail", cmd, data.clone()).await;
-        match &err {
-            Some(e) if e.contains(UNLOADED_ERR) => uniform_ok += 1,
-            other => uniform_details.push(format!("{cmd} → {other:?}")),
-        }
-    }
-    if uniform_ok == probes.len() {
-        results.push(pass(
-            &format!("{suite}/unified_unloaded_error"),
-            format!(
-                "{} 个业务+未知命令槽空统一报「未装载」（无探测面信号差）",
-                probes.len()
-            ),
-        ));
-    } else {
-        results.push(fail(
-            &format!("{suite}/unified_unloaded_error"),
-            format!(
-                "槽空统一报错 {uniform_ok}/{}，偏差: {}",
-                probes.len(),
-                uniform_details.join("; ")
-            ),
         ));
     }
 
