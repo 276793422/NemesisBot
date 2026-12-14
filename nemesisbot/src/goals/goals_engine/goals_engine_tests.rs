@@ -104,9 +104,12 @@ use super::GoalsEngine;
 
 /// 最小测试引擎（无 LLM 依赖：evaluate 的无 goal / md 缺失路径在
 /// loop_for_session 之前返回；apply_verdict / block_goal 不调 LLM）。
-fn test_engine(ws: &std::path::Path) -> Arc<GoalsEngine> {
-    Arc::new(GoalsEngine {
-        bus: Arc::new(nemesis_bus::MessageBus::with_capacity(16)),
+/// 返回 (engine, bus)——BUG-20261214-021 起注入接受度决定 bump，测试
+/// 需要持 bus 引用订阅入站接收者（拒绝形态 = 不订阅）。
+fn test_engine(ws: &std::path::Path) -> (Arc<GoalsEngine>, Arc<nemesis_bus::MessageBus>) {
+    let bus = Arc::new(nemesis_bus::MessageBus::with_capacity(16));
+    let engine = Arc::new(GoalsEngine {
+        bus: Arc::clone(&bus),
         main_loop_ref: Arc::new(parking_lot::RwLock::new(None)),
         estop: Arc::new(nemesis_agent::estop::EstopState::new()),
         workspace: ws.to_path_buf(),
@@ -114,7 +117,8 @@ fn test_engine(ws: &std::path::Path) -> Arc<GoalsEngine> {
         eval_lock: tokio::sync::Mutex::new(()),
         cursors: tokio::sync::Mutex::new(HashMap::new()),
         tool_calls: std::sync::Mutex::new(HashMap::new()),
-    })
+    });
+    (engine, bus)
 }
 
 fn now_ms() -> i64 {
@@ -131,7 +135,7 @@ fn now_ms() -> i64 {
 #[tokio::test]
 async fn tool_records_consumed_even_without_goal() {
     let dir = tempfile::tempdir().unwrap();
-    let engine = test_engine(dir.path());
+    let (engine, _bus) = test_engine(dir.path());
     engine.record_tool_started("agent:main:session:s1", "c1", "exec", "ls");
     engine.record_tool_finished("agent:main:session:s1", "c1", "exec", true, "ok");
     assert_eq!(engine.tool_calls.lock().unwrap().len(), 1);
@@ -162,7 +166,7 @@ async fn tool_records_consumed_when_goal_md_missing() {
         Ok(())
     })
     .unwrap();
-    let engine = test_engine(ws);
+    let (engine, _bus) = test_engine(ws);
     engine.record_tool_started(sk, "c1", "write_file", "x");
     // goal.md 文件不存在 → md 缺失早退；消费必须已发生（入口 take）。
     engine.evaluate(sk).await;
@@ -195,7 +199,7 @@ fn done_write_skipped_when_goal_no_longer_active() {
         Ok(())
     })
     .unwrap();
-    let engine = test_engine(ws);
+    let (engine, _bus) = test_engine(ws);
     engine.apply_verdict(
         &entry,
         nemesis_goals::EvalVerdict::Done,
@@ -233,7 +237,7 @@ fn continue_round_bump_skipped_when_goal_no_longer_active() {
         Ok(())
     })
     .unwrap();
-    let engine = test_engine(ws);
+    let (engine, _bus) = test_engine(ws);
     engine.apply_verdict(
         &entry,
         nemesis_goals::EvalVerdict::Continue,
@@ -270,7 +274,7 @@ fn block_goal_skipped_when_goal_no_longer_active() {
         Ok(())
     })
     .unwrap();
-    let engine = test_engine(ws);
+    let (engine, _bus) = test_engine(ws);
     engine.block_goal("G1", "round-limit", "预算耗尽");
     let entries = nemesis_goals::load_registry(ws).unwrap();
     assert_eq!(
@@ -300,7 +304,7 @@ fn done_write_applies_when_still_active() {
         Ok(())
     })
     .unwrap();
-    let engine = test_engine(ws);
+    let (engine, _bus) = test_engine(ws);
     engine.apply_verdict(
         &entry,
         nemesis_goals::EvalVerdict::Done,
@@ -344,7 +348,7 @@ fn done_transition_skipped_when_estop_engaged() {
         Ok(())
     })
     .unwrap();
-    let engine = test_engine(ws);
+    let (engine, _bus) = test_engine(ws);
     engine.estop.trigger();
     engine.apply_verdict(
         &entry,
@@ -392,7 +396,7 @@ fn continue_round_not_bumped_when_estop_engaged() {
         Ok(())
     })
     .unwrap();
-    let engine = test_engine(ws);
+    let (engine, _bus) = test_engine(ws);
     engine.estop.trigger();
     engine.apply_verdict(
         &entry,
@@ -438,7 +442,10 @@ fn continue_round_bump_applies_when_estop_released() {
         Ok(())
     })
     .unwrap();
-    let engine = test_engine(ws);
+    let (engine, bus) = test_engine(ws);
+    // BUG-20261214-021 新契约：注入接受是 bump 前提——正向形态须有入站
+    // 订阅者（生产 = AgentLoop 订阅在先）。
+    let mut rx = bus.subscribe_inbound();
     engine.apply_verdict(
         &entry,
         nemesis_goals::EvalVerdict::Continue,
@@ -446,6 +453,10 @@ fn continue_round_bump_applies_when_estop_released() {
         "main",
         std::time::Instant::now(),
         "{\"verdict\":\"CONTINUE\"}",
+    );
+    assert!(
+        rx.try_recv().is_ok(),
+        "bump 成功 = 注入已投递，订阅者必须真实收到 goal 轮消息"
     );
     nemesis_agent::chat_log::delete_chat_log(sk);
     let entries = nemesis_goals::load_registry(ws).unwrap();
@@ -479,7 +490,7 @@ fn continue_no_budget_burn_when_session_missing() {
         Ok(())
     })
     .unwrap();
-    let engine = test_engine(ws);
+    let (engine, _bus) = test_engine(ws);
     engine.apply_verdict(
         &entry,
         nemesis_goals::EvalVerdict::Continue,
@@ -497,6 +508,62 @@ fn continue_no_budget_burn_when_session_missing() {
 }
 
 // ============================================================
+/// BUG-20261214-021 回归锁：注入被总线拒绝（零订阅者）→ 不扣轮数预算 +
+/// blocked(inject-failure) 诚实停车。旧形态 bump 先落账、注入 fire-and-
+/// forget：agent 重启窗口内 publish 被静默丢弃 = 轮数已扣、回合永不开始
+/// （无人值守自主链静默断链——BUG-20261207-013 同主题换形态）。现注入
+/// 并入预算落账临界区：拒绝 = 整表放弃不落盘 + blocked 诚实停车（与
+/// eval-failure 同族——零订阅者在无人值守下是持续性异常态，静默 skip =
+/// 断链换形态）。突变验证：注入臂改回「先 bump 后 fire-and-forget」本测
+/// 必红（rounds_used 1≠0、status Active≠Blocked）。
+#[test]
+fn continue_inject_rejected_blocks_without_budget_burn() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let sk = "agent:main:session:goals-inject-reject";
+    nemesis_agent::chat_log::delete_chat_log(sk); // 幂等预清
+    nemesis_agent::chat_log::append_chat_log(sk, "user", "turn"); // 占用闸需在场
+    let entry = nemesis_goals::GoalEntry::new(
+        "G1".to_string(),
+        sk.to_string(),
+        nemesis_goals::GoalCreatedBy::Human,
+        None,
+        None,
+        now_ms(),
+    );
+    nemesis_goals::update_registry(ws, |entries| {
+        entries.push(entry.clone());
+        Ok(())
+    })
+    .unwrap();
+    // test_engine 的 bus 无入站订阅者 = 拒绝形态。
+    let (engine, _bus) = test_engine(ws);
+    engine.apply_verdict(
+        &entry,
+        nemesis_goals::EvalVerdict::Continue,
+        Some("缺口".to_string()),
+        "main",
+        std::time::Instant::now(),
+        "{\"verdict\":\"CONTINUE\"}",
+    );
+    nemesis_agent::chat_log::delete_chat_log(sk);
+    let entries = nemesis_goals::load_registry(ws).unwrap();
+    assert_eq!(
+        entries[0].rounds_used, 0,
+        "注入被拒不得扣轮数预算（整表放弃不落盘）"
+    );
+    assert_eq!(
+        entries[0].status,
+        nemesis_goals::GoalStatus::Blocked,
+        "注入被拒必须诚实停车（无人值守下静默 skip = 断链换形态）"
+    );
+    assert_eq!(
+        entries[0].blocked_code.as_deref(),
+        Some("inject-failure"),
+        "blocked code 必须标记 inject-failure（人可读归因）"
+    );
+}
+
 // BUG-20261207-013 回归锁：评估不得阻塞 watcher 帧消费
 // ============================================================
 

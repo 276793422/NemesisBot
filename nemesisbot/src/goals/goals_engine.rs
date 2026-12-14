@@ -575,12 +575,53 @@ impl GoalsEngine {
                     return;
                 }
                 let mut bumped = false;
+                let mut inject_rejected = false;
+                // BUG-20261214-021：注入接受度并入预算落账临界区——旧形态
+                // bump 先落账、注入 fire-and-forget：agent 重启窗口（旧
+                // loop receiver 已 drop、新 loop 未订阅）内 publish 被总线
+                // 静默丢弃 = 轮数已扣、回合永不开始，无人值守场景自主链
+                // 静默断链（BUG-20261207-013 同主题换形态）。现 publish
+                // （同步广播 send，无 await，REGISTRY_LOCK 锁内安全）在
+                // bump 之前：拒绝 = 闭包 Err 路径外整表放弃不落盘
+                // （rounds_used 保留）+ blocked(inject-failure) 诚实停车
+                // （与 eval-failure 同族——无人值守下零订阅者是持续性异常
+                // 态，静默 skip = 断链换形态，人 enable 解锁）。状态机闸
+                // 保持：publish 只在锁内 fresh Active 臂执行，评估窗口内
+                // 人 pause 的 goal 不注入不扣预算。
+                let inject_chat_id = inject_chat_id(&self.conv_router, &entry.session_key);
                 if let Err(e) = nemesis_goals::update_registry(&self.workspace, |entries| {
                     match entries.iter_mut().find(|e| e.id == entry.id) {
                         Some(e) if e.status == nemesis_goals::GoalStatus::Active => {
-                            e.rounds_used = next_round;
-                            e.updated_at_ms = now_ms();
-                            bumped = true;
+                            let fresh_round = e.rounds_used + 1;
+                            let content = nemesis_goals::build_round_message(
+                                &entry.id,
+                                fresh_round,
+                                e.max_rounds,
+                                gap.as_deref(),
+                            );
+                            // 指令注入（Instruction(GoalRound)，msg_class
+                            // 单轨 2026-11-21）：开真轮语义（busy 静默排队
+                            // 零回执；构造器烤死 class + instruction_kind
+                            // 章）。注入 chat_id 经 conv_router 解析活跃
+                            // web 连接（cron 同源）：有绑定 = 回复实时推回
+                            // 打开的 Dashboard tab；无绑定回落裸 session_key
+                            // （回复仍落历史，只少实时推送——WebChannel 对
+                            // 裸 session_key 的拒投是既有软失败语义）。
+                            if self.bus.publish_inbound(
+                                nemesis_types::channel::InboundMessage::instruction(
+                                    nemesis_types::channel::InstructionKind::GoalRound,
+                                    "web",
+                                    &inject_chat_id,
+                                    &entry.session_key,
+                                    content,
+                                ),
+                            ) {
+                                e.rounds_used = fresh_round;
+                                e.updated_at_ms = now_ms();
+                                bumped = true;
+                            } else {
+                                inject_rejected = true;
+                            }
                         }
                         Some(e) => tracing::warn!(
                             "[Goals] goal {} state moved to {} during eval window, round bump skipped (transition table)",
@@ -594,31 +635,14 @@ impl GoalsEngine {
                     tracing::warn!("[Goals] goal {} round bump failed: {e}", entry.id);
                     return;
                 }
+                if inject_rejected {
+                    let message = "目标轮注入被总线拒绝（无活跃入站订阅者——agent 停机/重启窗口），评估闸停车；恢复 agent 后 enable 解锁".to_string();
+                    self.block_goal(&entry.id, "inject-failure", &message);
+                    return;
+                }
                 if !bumped {
                     return;
                 }
-                let content = nemesis_goals::build_round_message(
-                    &entry.id,
-                    next_round,
-                    entry.max_rounds,
-                    gap.as_deref(),
-                );
-                // 注入 chat_id 经 conv_router 解析活跃 web 连接（cron 同
-                // 源）：有绑定 = 回复实时推回打开的 Dashboard tab；无绑定
-                // 回落裸 session_key（回复仍落历史，只少实时推送——
-                // WebChannel 对裸 session_key 的拒投是既有软失败语义）。
-                let inject_chat_id = inject_chat_id(&self.conv_router, &entry.session_key);
-                // 指令注入（Instruction(GoalRound)，msg_class 单轨 2026-11-21）：
-                // 开真轮语义（busy 静默排队零回执；构造器烤死 class +
-                // instruction_kind 章）。
-                self.bus
-                    .publish_inbound(nemesis_types::channel::InboundMessage::instruction(
-                        nemesis_types::channel::InstructionKind::GoalRound,
-                        "web",
-                        &inject_chat_id,
-                        &entry.session_key,
-                        content,
-                    ));
                 tracing::info!(
                     "[Goals] goal {} CONTINUE → round {} injected (gap: {})",
                     entry.id,

@@ -150,11 +150,17 @@ impl MessageBus {
     /// Tokio broadcast 的 `send` 只在无接收者时失败（缓冲满不丢发布、覆盖
     /// 最旧；慢消费者的丢帧在接收端以 `Lagged` 上报）。无接收者时本方法
     /// 记 warn 并累计发布侧丢失计数。
-    pub fn publish_inbound(&self, msg: InboundMessage) {
+    ///
+    /// 返回 `true` = 消息已交由 ≥1 个入站订阅者；`false` = 总线关闭/零订阅
+    /// 者/send 失败，消息未投递（BUG-20261214-021：先落账后注入的消费方
+    /// ——loops 驱动器/goals 引擎/cron fire——必须消费本返回值，把「注入
+    /// 未达」从静默成功纠正为诚实失败；既有 fire-and-forget 调用点忽略
+    /// 返回值即可，无迁移）。
+    pub fn publish_inbound(&self, msg: InboundMessage) -> bool {
         self.assert_inbound_semantics(&msg);
         if self.closed.load(Ordering::Relaxed) {
             warn!("[Bus] Publish inbound rejected: bus is closed");
-            return;
+            return false;
         }
         let receiver_count = self.inbound_tx.receiver_count();
         if receiver_count == 0 {
@@ -164,7 +170,7 @@ impl MessageBus {
             );
             self.inbound_no_receiver_dropped
                 .fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         }
         let channel_name = msg.channel.clone();
         if let Err(err) = self.inbound_tx.send(msg) {
@@ -174,8 +180,10 @@ impl MessageBus {
                 "[Bus] publish_inbound: failed to send inbound message: {}",
                 err
             );
+            false
         } else {
             debug!("[Bus] Published inbound message, channel={}", channel_name);
+            true
         }
     }
 

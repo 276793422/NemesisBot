@@ -136,7 +136,7 @@ mod loop_driver_family {
     use nemesis_loop::{LoopState, LoopStatus, list_loops, save_loop};
     use nemesis_web::ConvRouter;
 
-    use super::super::post_agent::run_loop_driver;
+    use super::super::post_agent::{loop_driver_sweep_once, run_loop_driver};
 
     fn spawn_args(
         dir: &TempDir,
@@ -198,6 +198,56 @@ mod loop_driver_family {
             "到期锚不得被消费"
         );
         assert_eq!(states[0].spent.turns, 0, "不得注入唤醒");
+    }
+
+    /// BUG-20261214-021 回归锁：注入被总线拒绝 → 不落账不烧预算（Err
+    /// 整体放弃 = 盘上状态原样保留），下一拍注入被接受 → 补投成功。
+    /// 突变验证：驱动器注入臂改回 fire-and-forget（拒绝也算成功落账）
+    /// 本测必红（第一拍后 turns=1、next_wake 被消费）。
+    #[tokio::test]
+    async fn loop_driver_inject_rejected_no_burn_then_retry_heals() {
+        let dir = TempDir::new().expect("tempdir");
+        let now = 1_000_000_000i64;
+        let mut st = LoopState::new(
+            "L7".into(),
+            "注入拒绝重试验证".into(),
+            "agent:main:session:fake".into(),
+            now,
+        );
+        st.next_wake_ms = Some(now - 1_000); // 已到期
+        save_loop(dir.path(), &st).expect("seed loop state");
+
+        // 第一拍：注入被总线拒绝（零订阅者形态）——盘上状态必须原样。
+        let rejected = |_: &str, _: &str| super::super::post_agent::LoopInjectOutcome::Rejected;
+        loop_driver_sweep_once(dir.path(), &rejected, false, None, now).await;
+        let states = list_loops(dir.path());
+        assert_eq!(states.len(), 1);
+        assert_eq!(
+            states[0].spent.turns, 0,
+            "拒绝注入不得烧 turn（Err = 整体放弃写盘）"
+        );
+        assert_eq!(
+            states[0].next_wake_ms,
+            Some(now - 1_000),
+            "到期锚必须保留（下一拍重试补投）"
+        );
+        assert_eq!(states[0].status, LoopStatus::Active);
+        assert!(
+            states[0].progress_log.is_empty(),
+            "未投递不得留 wake progress 痕"
+        );
+
+        // 第二拍：注入被接受（agent 订阅恢复）→ 补投成功。
+        let accepted = |_: &str, _: &str| super::super::post_agent::LoopInjectOutcome::Accepted;
+        loop_driver_sweep_once(dir.path(), &accepted, false, None, now).await;
+        let states = list_loops(dir.path());
+        assert_eq!(states[0].spent.turns, 1, "重试拍必须补投成功（turn 消费）");
+        assert_eq!(states[0].next_wake_ms, None, "一次性排程唤醒后清空");
+        assert_eq!(
+            states[0].progress_log.len(),
+            1,
+            "补投成功留一条 wake progress"
+        );
     }
 
     /// park 中取消：驱动器 park 在 10s tick 上，100ms 后 cancel——令牌臂

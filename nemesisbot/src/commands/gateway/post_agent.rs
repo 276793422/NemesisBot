@@ -2853,6 +2853,106 @@ pub(crate) async fn run_board_change_watcher(
     }
 }
 
+/// 驱动器注入裁决三态（BUG-20261214-021）：注入是否真正到达消费面。
+/// 旧形态注入闭包返回 bool 且 publish fire-and-forget——总线拒绝（零订阅
+/// 者）被当成投递成功，wake 落账后丢失。
+#[cfg(feature = "loop")]
+pub(crate) enum LoopInjectOutcome {
+    /// 消息已交由 ≥1 个入站订阅者——wake 落账。
+    Accepted,
+    /// 目标会话不在盘上（已删除）——诚实停车路径。
+    SessionMissing,
+    /// 总线拒绝（零订阅者/总线关闭——agent 重启窗口/停机）——不落账，
+    /// 下一拍 sweep 重试补投（盘上 next_wake/turns 原样保留）。
+    Rejected,
+}
+
+/// 驱动器单拍 sweep（`run_loop_driver` 循环本体抽取，测试注入口）：
+/// 逐 loop 锁内 RMW「token 喂入 → sweep → 注入 → 落盘」。`loop_inject`
+/// 参数化——生产闭包（bus + conv_router）见 [`run_loop_driver`]；回归锁
+/// 以自定义闭包钉三态裁决，不依赖进程全局态。
+#[cfg(feature = "loop")]
+pub(crate) async fn loop_driver_sweep_once(
+    loops_dir: &std::path::Path,
+    loop_inject: &(dyn Fn(&str, &str) -> LoopInjectOutcome + Send + Sync),
+    estop: bool,
+    data_store: Option<&Arc<nemesis_data::DataStore>>,
+    now: i64,
+) {
+    // 逐 loop 锁内 RMW（BUG-20261125-003）：list 只当 id 清单（读侧
+    // 无竞态），每条的「token 喂入 → sweep → 落盘」收进 update_loop
+    // 临界区——否则人 pause/agent finish 与驱动器旧快照交错 = 状态
+    // 静默回退（paused/done 被复活）。sweep 未命中（None）不落盘，
+    // 省写语义与旧形态一致。
+    let states = nemesis_loop::list_loops(loops_dir);
+    for snap in states {
+        let lid = snap.id.clone();
+        let res = nemesis_loop::update_loop(loops_dir, &lid, |st| {
+            // token 维喂入：仅显式配了 max_tokens 的 loop 查台账
+            // （其他 loop 零查询成本）。
+            if st.budget.max_tokens > 0
+                && let Some(ds) = data_store
+                && let Ok(agg) = ds.aggregate_session_usage(&st.session_key)
+            {
+                let total = (agg.input_tokens.max(0) + agg.output_tokens.max(0)) as u64;
+                st.spent.tokens = total.saturating_sub(st.tokens_base);
+            }
+            match nemesis_loop::sweep_loop(st, now, estop) {
+                Some(nemesis_loop::SweepOutcome::Wake { message }) => {
+                    match loop_inject(&st.session_key, &message) {
+                        LoopInjectOutcome::Accepted => {
+                            st.push_progress(now, format!("[wake] 第 {} 次唤醒", st.spent.turns));
+                            info!(
+                                "[LoopDriver] loop {} woke session {} (turn {})",
+                                st.id, st.session_key, st.spent.turns
+                            );
+                            Ok(true)
+                        }
+                        LoopInjectOutcome::SessionMissing => {
+                            // 目标会话缺席（已删除）→ 诚实停车，不静默。
+                            st.status = nemesis_loop::LoopStatus::Parked;
+                            st.next_wake_ms = None;
+                            st.cron = None;
+                            st.push_progress(
+                                now,
+                                "[parked] 目标会话不存在（可能已删除）——人工处理后可 resume"
+                                    .to_string(),
+                            );
+                            warn!("[LoopDriver] loop {} target session missing, parked", st.id);
+                            Ok(true)
+                        }
+                        LoopInjectOutcome::Rejected => {
+                            // BUG-20261214-021：注入被总线拒绝（零订阅者——
+                            // agent 重启窗口/停机）→ Err 不落盘（update_loop
+                            // 契约：Err = 整体放弃写盘），spent/next_wake 留
+                            // 盘上原值 → 下一拍 sweep 重试补投（estop 冻结臂
+                            // 同款「wake 留到期，恢复后补投」语义；旧形态
+                            // fire-and-forget 把丢注入记成成功 = turn 烧掉 +
+                            // 一次性 loop 永久停摆）。
+                            warn!(
+                                "[LoopDriver] loop {} wake injection rejected by bus (no inbound receivers), retry next tick",
+                                st.id
+                            );
+                            Err(
+                                "wake injection rejected by bus (no inbound receivers), will retry next tick"
+                                    .to_string(),
+                            )
+                        }
+                    }
+                }
+                Some(nemesis_loop::SweepOutcome::Park { dim }) => {
+                    warn!("[LoopDriver] loop {} parked (budget: {dim})", st.id);
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        });
+        if let Err(e) = res {
+            warn!("[LoopDriver] loop {lid} tick failed: {e}");
+        }
+    }
+}
+
 /// durable loop 驱动器循环本体（init_post_agent 的「项5」装配点；令牌参数化）。
 ///
 /// 每 10s sweep 一轮 `<workspace>/loops/*.json`：sweep_loop 纯函数裁决 →
@@ -2868,26 +2968,31 @@ pub(crate) async fn run_loop_driver(
     data_store: Option<Arc<nemesis_data::DataStore>>,
     cancel: tokio_util::sync::CancellationToken,
 ) {
-    let loop_inject: std::sync::Arc<dyn Fn(&str, &str) -> bool + Send + Sync> =
-        std::sync::Arc::new(move |session_key: &str, content: &str| -> bool {
-            if !nemesis_agent::chat_log::session_occupied(session_key) {
-                return false;
-            }
-            // 出站回显键（单一解析 resolve_inject_chat_id）：ConvRouter
-            // 活页绑定优先（回复实时推到正开着该会话的标签页），
-            // 无绑定回落 web:<会话id>（死会话软失败 + 历史照落）——
-            // 通道原生形态硬前提不变（docs/BUG 同名文档）。
-            // 信息类注入走 notice 构造器（NoticeKind::Loop 烤死 class——
-            // busy stash 合并注入，不排队回执；旧章值 `durable_loop` 退役）。
-            bus.publish_inbound(system_notice_inbound(
-                nemesis_types::channel::NoticeKind::Loop,
-                "web",
-                &resolve_inject_chat_id(session_key, &conv_router),
-                session_key,
-                content.to_string(),
-            ));
-            true
-        });
+    let loop_inject: std::sync::Arc<dyn Fn(&str, &str) -> LoopInjectOutcome + Send + Sync> =
+        std::sync::Arc::new(
+            move |session_key: &str, content: &str| -> LoopInjectOutcome {
+                if !nemesis_agent::chat_log::session_occupied(session_key) {
+                    return LoopInjectOutcome::SessionMissing;
+                }
+                // 出站回显键（单一解析 resolve_inject_chat_id）：ConvRouter
+                // 活页绑定优先（回复实时推到正开着该会话的标签页），
+                // 无绑定回落 web:<会话id>（死会话软失败 + 历史照落）——
+                // 通道原生形态硬前提不变（docs/BUG 同名文档）。
+                // 信息类注入走 notice 构造器（NoticeKind::Loop 烤死 class——
+                // busy stash 合并注入，不排队回执；旧章值 `durable_loop` 退役）。
+                if bus.publish_inbound(system_notice_inbound(
+                    nemesis_types::channel::NoticeKind::Loop,
+                    "web",
+                    &resolve_inject_chat_id(session_key, &conv_router),
+                    session_key,
+                    content.to_string(),
+                )) {
+                    LoopInjectOutcome::Accepted
+                } else {
+                    LoopInjectOutcome::Rejected
+                }
+            },
+        );
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -2901,56 +3006,13 @@ pub(crate) async fn run_loop_driver(
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let estop = estop.is_engaged();
-        // 逐 loop 锁内 RMW（BUG-20261125-003）：list 只当 id 清单（读侧
-        // 无竞态），每条的「token 喂入 → sweep → 落盘」收进 update_loop
-        // 临界区——否则人 pause/agent finish 与驱动器旧快照交错 = 状态
-        // 静默回退（paused/done 被复活）。sweep 未命中（None）不落盘，
-        // 省写语义与旧形态一致。
-        let states = nemesis_loop::list_loops(&loops_dir);
-        for snap in states {
-            let lid = snap.id.clone();
-            let res = nemesis_loop::update_loop(&loops_dir, &lid, |st| {
-                // token 维喂入：仅显式配了 max_tokens 的 loop 查台账
-                // （其他 loop 零查询成本）。
-                if st.budget.max_tokens > 0
-                    && let Some(ref ds) = data_store
-                    && let Ok(agg) = ds.aggregate_session_usage(&st.session_key)
-                {
-                    let total = (agg.input_tokens.max(0) + agg.output_tokens.max(0)) as u64;
-                    st.spent.tokens = total.saturating_sub(st.tokens_base);
-                }
-                match nemesis_loop::sweep_loop(st, now, estop) {
-                    Some(nemesis_loop::SweepOutcome::Wake { message }) => {
-                        if loop_inject(&st.session_key, &message) {
-                            st.push_progress(now, format!("[wake] 第 {} 次唤醒", st.spent.turns));
-                            info!(
-                                "[LoopDriver] loop {} woke session {} (turn {})",
-                                st.id, st.session_key, st.spent.turns
-                            );
-                        } else {
-                            // 目标会话缺席（已删除）→ 诚实停车，不静默。
-                            st.status = nemesis_loop::LoopStatus::Parked;
-                            st.next_wake_ms = None;
-                            st.cron = None;
-                            st.push_progress(
-                                now,
-                                "[parked] 目标会话不存在（可能已删除）——人工处理后可 resume"
-                                    .to_string(),
-                            );
-                            warn!("[LoopDriver] loop {} target session missing, parked", st.id);
-                        }
-                        Ok(true)
-                    }
-                    Some(nemesis_loop::SweepOutcome::Park { dim }) => {
-                        warn!("[LoopDriver] loop {} parked (budget: {dim})", st.id);
-                        Ok(true)
-                    }
-                    None => Ok(false),
-                }
-            });
-            if let Err(e) = res {
-                warn!("[LoopDriver] loop {lid} tick failed: {e}");
-            }
-        }
+        loop_driver_sweep_once(
+            &loops_dir,
+            loop_inject.as_ref(),
+            estop,
+            data_store.as_ref(),
+            now,
+        )
+        .await;
     }
 }

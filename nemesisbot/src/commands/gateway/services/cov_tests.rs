@@ -478,6 +478,10 @@ mod wave6 {
             )
             .expect("登记 message job")
         };
+        // BUG-20261214-021 契约：触发成功 = 注入被总线接受——廉价装配
+        // 路径订阅一个入站接收者模拟生产 AgentLoop 在先（零订阅者 =
+        // 诚实 error 未投递）。
+        let mut w6_rx = ctx.bus.subscribe_inbound();
         cron.lock()
             .unwrap()
             .execute_job(&msg_job.id)
@@ -534,6 +538,10 @@ mod wave6 {
                 );
             }
         }
+        assert!(
+            w6_rx.try_recv().is_ok(),
+            "两条 message tick 至少一条已真实投递（订阅者收到）"
+        );
         // 无 web server 启动（未走 init_services）→ 无需 shutdown 等待；
         // estop 保持释放态（ctx 随测试结束销毁）。
     }
@@ -666,6 +674,10 @@ async fn w3_cron_pauses_job_when_parent_session_deleted() {
             true,
         )
         .expect("登记 live job");
+    // BUG-20261214-021 契约：触发成功 = 注入被总线接受——廉价装配路径
+    // 无 AgentLoop 订阅（零订阅者 = 诚实 error 未投递），本臂钉「会话在场
+    // + 有订阅者 → executed」，订阅一个入站接收者模拟生产 AgentLoop 在先。
+    let mut live_rx = ctx.bus.subscribe_inbound();
     cron.lock()
         .unwrap()
         .execute_job(&job_live.id)
@@ -675,6 +687,10 @@ async fn w3_cron_pauses_job_when_parent_session_deleted() {
         let j = svc.get_job(&job_live.id).expect("job 在");
         assert!(j.enabled, "会话在场 → 不判停");
         assert_eq!(j.state.last_status.as_deref(), Some("executed"));
+        assert!(
+            live_rx.try_recv().is_ok(),
+            "executed = 注入已投递，订阅者必须真实收到 tick 消息"
+        );
     }
 
     // ③ 不带 session_key 的 job 不受闸影响。
@@ -683,6 +699,8 @@ async fn w3_cron_pauses_job_when_parent_session_deleted() {
         .unwrap()
         .add_job("w3-plain", schedule(), "w3 无会话消息", true, None, None)
         .expect("登记 plain job");
+    // BUG-20261214-021 契约同②：无 session_key 的 job 触发同样需要订阅
+    // 者在场（live_rx 仍在作用域，复用即可——两条 tick 都能收到）。
     cron.lock()
         .unwrap()
         .execute_job(&job_plain.id)

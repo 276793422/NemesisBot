@@ -243,3 +243,22 @@ fn semantic_assert_clean_user_class_passes() {
     bus.publish_inbound(inbound());
     assert!(rx.try_recv().is_ok(), "纯净 User 恒放行");
 }
+
+/// BUG-20261214-021 回归锁：publish_inbound 接受度返回值——零订阅者
+/// 必须 false（消息未投递），有订阅者必须 true。先落账后注入的消费方
+/// （loops 驱动器/goals 引擎/cron fire）依赖本值区分「投递成功」与
+/// 「静默丢弃」。
+#[tokio::test]
+async fn publish_inbound_acceptance_reported_bug20261214_021() {
+    let bus = MessageBus::new();
+    assert!(
+        !bus.publish_inbound(inbound()),
+        "零订阅者 = 未投递，必须报 false（旧形态 void 返回把丢弃当成功）"
+    );
+    let mut rx = bus.subscribe_inbound();
+    assert!(
+        bus.publish_inbound(inbound()),
+        "有订阅者 = 已投递，必须报 true"
+    );
+    assert!(rx.try_recv().is_ok(), "报 true 时订阅者必须真实收到消息");
+}

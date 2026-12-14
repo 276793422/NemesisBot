@@ -1261,7 +1261,10 @@ impl GatewayCtx {
                                 "cron_max_rounds",
                                 job.payload.max_rounds.map(|mr| mr.to_string()),
                             );
-                        bus_for_cron.publish_inbound(inbound);
+                        // BUG-20261214-021：注入消费接受度——总线拒绝 =
+                        // 本次未投递，Err 进 run history（cron_inject_tick
+                        // 单点，假成功掩盖丢拍根修）。
+                        cron_inject_tick(&bus_for_cron, inbound)?;
                         Ok(format!("Cron job '{}' triggered", job.name))
                     } else {
                         Ok("No message to deliver".to_string())
@@ -2007,6 +2010,22 @@ pub(crate) fn cron_fire_chat_id(
     }
 }
 
+/// cron tick 指令注入（BUG-20261214-021）：消费 `publish_inbound` 接受度。
+/// 总线拒绝（零订阅者——agent 重启窗口/停机）= 本次未投递，返回 Err 进
+/// run history（handler 既有契约：Err → last_status=error + 原因落账——
+/// 「本次未投递」属实；旧形态 fire-and-forget 把丢注入记成 Ok 成功，
+/// 假成功掩盖丢拍）。
+pub(crate) fn cron_inject_tick(
+    bus: &nemesis_bus::MessageBus,
+    inbound: nemesis_types::channel::InboundMessage,
+) -> Result<(), String> {
+    if bus.publish_inbound(inbound) {
+        Ok(())
+    } else {
+        Err("注入被总线拒绝（无活跃入站订阅者——agent 停机/重启窗口），本次未投递".to_string())
+    }
+}
+
 /// （扩展计划）：出站 DLP 脱敏闸单测（apply_outbound_dlp 判定逻辑 +
 /// 装配前后槽语义）。security feature 门内——与被测函数同门。
 #[cfg(all(test, feature = "security"))]
@@ -2020,3 +2039,7 @@ mod w3_session_gate_tests;
 /// （BUG-20261119-197）：cron chat_id 决策单测（Opt2 通道闸）。
 #[cfg(test)]
 mod w4_cron_chat_id_tests;
+
+/// （BUG-20261214-021）：cron tick 注入接受度单测（总线拒绝 = Err 未投递）。
+#[cfg(test)]
+mod w5_cron_inject_tick_tests;
