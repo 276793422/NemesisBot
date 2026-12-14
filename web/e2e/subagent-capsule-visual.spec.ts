@@ -32,12 +32,23 @@ interface RegistryTask {
   id: string
   task: string
   status: string
+  parent_session_key?: string
 }
 
 async function registryTasks(page: Page): Promise<RegistryTask[]> {
   const r = await wsapi(page, 'subagents', 'list', {})
   if (!r.ok) throw new Error(`subagents.list 失败：${r.error}`)
   return ((r.data as { tasks?: RegistryTask[] })?.tasks ?? [])
+}
+
+/** 本会话的注册表行（BUG-20261215-005）：注册表是 gateway 全 run 共享台账
+ * （容量 500 保留终态行），字母序先跑的 executors-redirect 也会留同文 done
+ * 行——mock 的 SPAWN_TASKS 文本全仓固定一份（redirect 的任务文本与本品
+ * 「任务一」逐字相同），文本过滤无法去重，必须按 parent_session_key 收窄
+ * 到本会话。 */
+async function sessionTasks(page: Page, sid: string): Promise<RegistryTask[]> {
+  const all = await registryTasks(page)
+  return all.filter((t) => !!t.parent_session_key && t.parent_session_key.endsWith(sid))
 }
 
 test('子代理胶囊四态截图：运行中/多任务/完成消失/历史钻取', async ({ browser }) => {
@@ -76,6 +87,9 @@ test('子代理胶囊四态截图：运行中/多任务/完成消失/历史钻�
     const id = await row.first().getAttribute('data-session-id', { timeout: 1_000 })
     expect(id, `active id 未变：${prevActive}`).not.toBe(prevActive)
   }).toPass({ timeout: 15_000 })
+  // BUG-20261215-005：本会话 id——注册表闸的会话域锚（sessionTasks）。
+  const sessionId = await page.locator('.session-item.active').getAttribute('data-session-id')
+  expect(sessionId, '新会话应有 data-session-id（注册表会话域闸前提）').toBeTruthy()
 
   // —— 状态 1：单胶囊运行中 ——
   // detached 流时序（首轮实证）：spawn 后主代理落罐头回复「已派后台子代理
@@ -141,7 +155,7 @@ test('子代理胶囊四态截图：运行中/多任务/完成消失/历史钻�
   await expect
     .poll(
       async () => {
-        const tasks = await registryTasks(page)
+        const tasks = await sessionTasks(page, sessionId!)
         return (
           tasks.some((t) => t.status === 'running' && t.task.includes('任务二')) &&
           tasks.some((t) => t.status === 'done' && t.task.includes('任务一'))
@@ -158,11 +172,24 @@ test('子代理胶囊四态截图：运行中/多任务/完成消失/历史钻�
   await shot(page, 'state2-running-capsule-terminal-isolated.png')
 
   // —— 状态 3：完成后消失（慢速臂 15s，任务二窗口收尾）——
+  // BUG-20261215-005（R6175 CI 红定性）：终态计数闸必须收窄到本会话——
+  // 注册表是 gateway 全 run 共享台账（容量 500 保留终态行），字母序先跑的
+  // executors-redirect 会留同文 done 行（mock SPAWN_TASKS 文本全仓固定，
+  // redirect 的「任务一」与本 spec 逐字相同，文本过滤无法去重）；无域闸的
+  // done≥2 被「任务一 done + 他 spec 残留 done」提前放行（任务二 15s 慢速
+  // 臂仍在跑），strip 断言 15s 预算对上「剩余慢速臂 + 5s 前端轮询栅格」的
+  // 边缘竞速，CI 慢机必输（run 49357980868 实录：33 轮恒 1，失败截图时
+  // 运行中已归 0 = 差 ≤5s）。
   await expect
-    .poll(async () => (await registryTasks(page)).filter((t) => t.status === 'done').length, {
-      timeout: 90_000,
-      intervals: [2_000],
-    })
+    .poll(
+      async () => {
+        const tasks = await sessionTasks(page, sessionId!)
+        return tasks.filter(
+          (t) => t.status === 'done' && (t.task.includes('任务一') || t.task.includes('任务二')),
+        ).length
+      },
+      { timeout: 90_000, intervals: [2_000] },
+    )
     .toBeGreaterThanOrEqual(2)
   // 台账已终态 → 胶囊随轮询/推帧收走（无宽限窗）。
   await expect(page.locator('.subagent-capsules')).toHaveCount(0, { timeout: 15_000 })
