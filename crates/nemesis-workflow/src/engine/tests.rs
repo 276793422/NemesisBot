@@ -2410,7 +2410,10 @@ async fn test_list_cron_workflows_skips_non_cron_and_missing_schedule() {
 
     let engine = WorkflowEngine::new();
     engine.register_workflow(wf_a).unwrap();
-    engine.register_workflow(wf_b).unwrap();
+    // BUG-20261214-018：missing-schedule 的 cron 触发器装载期已被
+    // parser::validate 拒绝——本测试覆盖的是引擎侧容忍臂（防御纵深：
+    // 直插 map 绕过 validate，模拟任何绕过装载闸的状态），skip 语义不变。
+    engine.workflows.insert("bad_cron".to_string(), wf_b);
     engine.register_workflow(wf_c).unwrap();
 
     let crons = engine.list_cron_workflows();
@@ -2436,6 +2439,10 @@ async fn test_list_cron_workflows_empty_when_no_triggers() {
 async fn test_spawn_cron_triggers_handles_invalid_expression() {
     // Invalid cron should be logged and skipped, not panic. The returned
     // JoinHandle list excludes the failed entry.
+    //
+    // BUG-20261214-018：不可解析表达式装载期已被 parser::validate 拒绝——
+    // 本测试覆盖引擎侧容忍臂（防御纵深：直插 map 绕过 validate），skip
+    // 语义不变。
     use crate::types::TriggerConfig;
     use serde_json::json;
 
@@ -2446,7 +2453,7 @@ async fn test_spawn_cron_triggers_handles_invalid_expression() {
     }];
 
     let engine = WorkflowEngine::new_arc();
-    engine.register_workflow(wf_bad).unwrap();
+    engine.workflows.insert("bad_expr".to_string(), wf_bad);
 
     let handles = engine.spawn_cron_triggers();
     assert!(handles.is_empty(), "invalid cron should be skipped");
@@ -5053,7 +5060,9 @@ async fn w4a_spawn_cron_triggers_invalid_and_missing_workflow() {
         trigger_type: "cron".to_string(),
         config: HashMap::from([("schedule".to_string(), serde_json::json!("not-a-cron"))]),
     }];
-    engine.register_workflow(bad).unwrap();
+    // BUG-20261214-018：坏表达式装载期已被 validate 拒绝——直插 map 绕闸，
+    // 保留引擎侧 skip 臂的覆盖。
+    engine.workflows.insert("w4a_bad_cron_wf".to_string(), bad);
 
     let mut ghost = make_workflow("w4a_utc_ghost_wf", vec![make_node("n1", "delay", vec![])]);
     ghost.triggers = vec![TriggerConfig {

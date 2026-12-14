@@ -42,6 +42,10 @@ pub fn parse_file(path: &Path) -> Result<Workflow, String> {
 /// - All edge references point to valid nodes
 /// - The graph is a valid DAG (no cycles)
 /// - Trigger types are recognized
+/// - Cron triggers have a parseable schedule (`schedule`/legacy `expression`;
+///   BUG-20261214-018 — unparseable/missing silently never fires otherwise)
+/// - transform expressions are in the supported set (BUG-20261213-047) and
+///   regex_match patterns compile (BUG-20261214-018)
 pub fn validate(wf: &Workflow) -> Result<(), String> {
     if wf.name.is_empty() {
         return Err("workflow must have a name".to_string());
@@ -98,6 +102,10 @@ pub fn validate(wf: &Workflow) -> Result<(), String> {
     // SUPPORTED_TRANSFORM_EXPRESSIONS（nodes::control），未知表达式在装载
     // 期点名校验失败，不再漂移到运行期才爆（出厂模板 normalize 实证：
     // 首跑节点失败、整条 workflow 报废）。
+    //
+    // BUG-20261214-018（047 同族补齐）：regex_match 的 pattern 编译同样
+    // 上下文无关——坏 pattern 装载期点名拒绝（否则每跑必炸）；空 arg
+    // 刻意不拦（运行期 "arg (pattern) is required" 诚实报错，语义归运行期）。
     for n in &wf.nodes {
         if n.node_type != "transform" {
             continue;
@@ -110,6 +118,17 @@ pub fn validate(wf: &Workflow) -> Result<(), String> {
                 n.id,
                 expr,
                 crate::nodes::SUPPORTED_TRANSFORM_EXPRESSIONS.join(", ")
+            ));
+        }
+        if n.config.get("expression").and_then(|v| v.as_str()) == Some("regex_match")
+            && let Some(pattern) = n.config.get("arg").and_then(|v| v.as_str())
+            && !pattern.is_empty()
+            && let Err(e) = regex::Regex::new(pattern)
+        {
+            return Err(format!(
+                "node {:?} regex_match pattern {:?} does not compile: {} \
+                     (the node would fail on every run)",
+                n.id, pattern, e
             ));
         }
     }
@@ -161,6 +180,34 @@ pub fn validate(wf: &Workflow) -> Result<(), String> {
             "cron" | "webhook" | "event" | "message" => {}
             other => {
                 return Err(format!("trigger {} has unknown type {:?}", i, other));
+            }
+        }
+        // BUG-20261214-018（047 同族补齐）：cron 触发器装载期校验。
+        // 排程链的失败形态是 warn + skip（cron_specs_from_workflow 缺键臂 /
+        // spawn_cron_task 解析臂）——workflow 注册成功、列表在显、**永不触
+        // 火**且无任何用户可见错误（比 047 的「首跑即败」更糟）。两类
+        // authoring 错误均上下文无关，装载期点名拒绝：
+        // - schedule/expression 键全缺（键解析走 cron_schedule_from_config
+        //   单一真相源，BUG-20261114-042 别名契约保持——legacy 文件照常
+        //   排程，无键才拒）；
+        // - 表达式不可解析（croner 与真实排程同源解析，严格度精确一致，
+        //   零误拒）。
+        if t.trigger_type == "cron" {
+            let Some(schedule) = crate::triggers::cron_schedule_from_config(&t.config) else {
+                return Err(format!(
+                    "workflow {:?}: trigger {} (cron) missing 'schedule' field (legacy \
+                     alias 'expression' also accepted) — a cron trigger without a \
+                     schedule silently never fires",
+                    wf.name, i
+                ));
+            };
+            if let Err(e) = <croner::Cron as std::str::FromStr>::from_str(schedule) {
+                return Err(format!(
+                    "workflow {:?}: trigger {} (cron) has invalid schedule {:?}: {} — \
+                     an unparseable expression is skipped at scheduling time and \
+                     never fires",
+                    wf.name, i, schedule, e
+                ));
             }
         }
     }

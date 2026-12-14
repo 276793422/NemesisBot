@@ -10,7 +10,12 @@ fn sample_workflow(name: &str) -> Workflow {
         version: "1.0.0".into(),
         triggers: vec![TriggerConfig {
             trigger_type: "cron".into(),
-            config: Default::default(),
+            // BUG-20261214-018 起装载期要求 cron 触发器带可解析 schedule
+            // （缺键 = validate 拒绝）——夹具给合法表达式过闸。
+            config: std::collections::HashMap::from([(
+                "schedule".to_string(),
+                serde_json::json!("0 9 * * *"),
+            )]),
         }],
         nodes: vec![NodeDef {
             id: "start".into(),

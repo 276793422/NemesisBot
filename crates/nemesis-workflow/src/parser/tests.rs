@@ -197,9 +197,18 @@ fn test_validate_edge_from_unknown_node() {
 fn test_validate_valid_trigger_types() {
     for trigger_type in &["cron", "webhook", "event", "message"] {
         let mut wf = make_workflow("test", vec![make_node("n1", "llm")]);
+        let mut cfg = HashMap::new();
+        // BUG-20261214-018：cron 触发器要求可解析 schedule——夹具给合法值，
+        // 本测试只验类型识别面。
+        if *trigger_type == "cron" {
+            cfg.insert(
+                "schedule".to_string(),
+                serde_json::Value::String("0 9 * * *".into()),
+            );
+        }
         wf.triggers.push(TriggerConfig {
             trigger_type: trigger_type.to_string(),
-            config: HashMap::new(),
+            config: cfg,
         });
         assert!(
             validate(&wf).is_ok(),
@@ -369,6 +378,7 @@ fn test_shipped_workflow_templates_parse_and_validate() {
         "../../nemesisbot/workspace/workflow/definitions/template-hello-loop.yaml",
         "../../nemesisbot/workspace/workflow/definitions/template-linear-pipeline.yaml",
         "../../nemesisbot/workspace/workflow/definitions/template-parallel-fanout.yaml",
+        "../../nemesisbot/workspace/workflow/definitions/template-url-collector-report.yaml",
     ];
     for path_str in template_paths {
         let path = std::path::Path::new(path_str);
@@ -385,6 +395,106 @@ fn test_shipped_workflow_templates_parse_and_validate() {
             path_str
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261214-018 回归锁：装载期上下文无关 authoring 错误（047 同族补齐）
+// cron 触发器缺 schedule 键 / cron 表达式不可解析 = 排程层 warn+skip 永不
+// 触火（静默）；transform regex_match 坏 pattern = 每跑必炸。三者均可装载
+// 期判定，统一在 parser::validate 单点闸拒绝。
+// ---------------------------------------------------------------------------
+
+fn cron_trigger(config: &[(&str, serde_json::Value)]) -> TriggerConfig {
+    TriggerConfig {
+        trigger_type: "cron".to_string(),
+        config: config
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+    }
+}
+
+#[test]
+fn test_validate_rejects_cron_trigger_missing_schedule() {
+    let mut wf = make_workflow("t", vec![make_node("a", "script")]);
+    wf.triggers.push(cron_trigger(&[]));
+    let err = validate(&wf).unwrap_err();
+    assert!(
+        err.contains("missing 'schedule'"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn test_validate_rejects_cron_trigger_bad_expression() {
+    let mut wf = make_workflow("t", vec![make_node("a", "script")]);
+    wf.triggers.push(cron_trigger(&[(
+        "schedule",
+        serde_json::Value::String("not a cron at all!!!".into()),
+    )]));
+    let err = validate(&wf).unwrap_err();
+    assert!(err.contains("invalid schedule"), "unexpected error: {err}");
+}
+
+#[test]
+fn test_validate_accepts_cron_trigger_legacy_expression_alias() {
+    // BUG-20261114-042 契约保持：legacy `expression` 别名仍合法。
+    let mut wf = make_workflow("t", vec![make_node("a", "script")]);
+    wf.triggers.push(cron_trigger(&[(
+        "expression",
+        serde_json::Value::String("0 9 * * *".into()),
+    )]));
+    assert!(validate(&wf).is_ok());
+}
+
+#[test]
+fn test_validate_accepts_cron_trigger_valid_schedule() {
+    let mut wf = make_workflow("t", vec![make_node("a", "script")]);
+    wf.triggers.push(cron_trigger(&[(
+        "schedule",
+        serde_json::Value::String("0 9 * * *".into()),
+    )]));
+    assert!(validate(&wf).is_ok());
+}
+
+#[test]
+fn test_validate_rejects_regex_match_bad_pattern() {
+    let mut wf = make_workflow("t", vec![make_node("a", "script")]);
+    let mut cfg = HashMap::new();
+    cfg.insert(
+        "expression".to_string(),
+        serde_json::Value::String("regex_match".into()),
+    );
+    cfg.insert(
+        "arg".to_string(),
+        serde_json::Value::String("[unclosed".into()),
+    );
+    wf.nodes[0].node_type = "transform".to_string();
+    wf.nodes[0].config = cfg;
+    let err = validate(&wf).unwrap_err();
+    assert!(err.contains("does not compile"), "unexpected error: {err}");
+}
+
+#[test]
+fn test_validate_accepts_regex_match_good_and_missing_arg() {
+    // 合法 pattern 通过；无 arg（空 = 运行期诚实报错形态）不拦——
+    // 边界：装载期只拦「上下文无关恒错」，空 arg 语义归运行期。
+    let mut wf = make_workflow("t", vec![make_node("a", "script")]);
+    let mut cfg = HashMap::new();
+    cfg.insert(
+        "expression".to_string(),
+        serde_json::Value::String("regex_match".into()),
+    );
+    cfg.insert(
+        "arg".to_string(),
+        serde_json::Value::String("(\\d+)-(\\w+)".into()),
+    );
+    wf.nodes[0].node_type = "transform".to_string();
+    wf.nodes[0].config = cfg;
+    assert!(validate(&wf).is_ok());
+
+    wf.nodes[0].config.remove("arg");
+    assert!(validate(&wf).is_ok());
 }
 
 // ---------------------------------------------------------------------------
