@@ -1,8 +1,10 @@
 //! `dev_env` 探测解析器、启动锚点自检 4 分支策略与 `DevEnvHandle` 热缓存单测。
 
-use super::probe::{
-    decode_console_bytes, is_windows_apps_python_stub, parse_version_key, parse_vswhere_json,
-};
+use super::probe::{decode_console_bytes, is_windows_apps_python_stub, parse_version_key};
+// BUG-20261214-022：parse_vswhere_json 唯一消费方（vswhere 夹具测试）随域
+// 门控 cfg(windows)——linux 面不 import（否则 unused import clippy 红）。
+#[cfg(windows)]
+use super::probe::parse_vswhere_json;
 use super::{DevEnvHandle, verify_and_repair_with_hooks};
 use nemesis_config::dev_env::{
     BuiltinToolOverride, CustomToolEntry, DetectedTool, DevEnvCategory, DevEnvConfig, ScanSnapshot,
