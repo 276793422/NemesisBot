@@ -932,6 +932,22 @@ async fn run_command(cli: Cli) -> Result<()> {
 
     match command {
         Commands::Onboard { default, args } => {
+            // BUG-20261214-027：trailing_var_arg 把首个位置参数之后的
+            // `--help`/`-h` 生吞进 args（clap 的 help 拦截对尾随区失效），
+            // `onboard default --help` 会真实执行 onboard（在 cwd 落盘
+            // 初始化）而不是显示用法。args 是结构化子命令词（default /
+            // template <场景>），--help 只能是查询意图——显式还原 help。
+            // 横扫定性：security deny reason / workflow run input 是自由
+            // 文本载荷，--help 属载荷语义不拦截（前置位 `security deny
+            // --help` / `workflow run --help` 由 clap 正常接管）。
+            if args.iter().any(|a| a == "--help" || a == "-h") {
+                let mut cmd = Cli::command();
+                if let Some(ob) = cmd.find_subcommand_mut("onboard") {
+                    let _ = ob.print_help();
+                    println!();
+                }
+                std::process::exit(0);
+            }
             // BUG-20261129-045（BUG-20261125-046 同族）：唯一漏装 default
             // logger 的命令臂——onboard.rs prompt-eval 扫描段（Step 10c）的
             // skipped info 与 Seed 模式外的失败原因全在无 subscriber 时不可逆

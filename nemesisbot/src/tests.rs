@@ -302,6 +302,48 @@ fn test_onboard_default_detection_neither() {
     assert!(!use_default);
 }
 
+/// BUG-20261214-027 回归：`Onboard.args` 的 trailing_var_arg 曾把首个
+/// 位置参数之后的 `--help`/`-h` 生吞进 args（clap help 拦截对尾随区失效），
+/// 查询用法的用户反而触发真实 onboard（在 cwd 落盘初始化）。钉死三件事：
+/// help 显示、退出 0、cwd 零副作用（`.nemesisbot` 目录不得被创建）。
+/// nextest 不构建常规 bin 目标——二进制缺席诚实跳过。
+#[test]
+fn onboard_trailing_help_shows_usage_without_side_effects() {
+    let bin = match std::env::var("NEMESISBOT_TEST_BIN") {
+        Ok(b) => std::path::PathBuf::from(b),
+        Err(_) => std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("target")
+            .join("debug")
+            .join(format!("nemesisbot{}", std::env::consts::EXE_SUFFIX)),
+    };
+    if !bin.exists() {
+        return; // 诚实跳过（先 cargo build -p nemesisbot）
+    }
+    let dir = TempDir::new().unwrap();
+    let out = std::process::Command::new(&bin)
+        .args(["onboard", "default", "--help"])
+        .current_dir(dir.path())
+        .output()
+        .expect("spawn onboard --help");
+    assert!(out.status.success(), "exit 非 0：{:?}", out.status.code());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        combined.contains("Usage"),
+        "help 未显示（trailing 生吞回归）：{}",
+        &combined[..combined.len().min(200)]
+    );
+    assert!(
+        !dir.path().join(".nemesisbot").exists(),
+        "onboard 被真实执行（.nemesisbot 落盘）——--help 拦截失效"
+    );
+}
+
 // -------------------------------------------------------------------------
 // Platform detection logic
 // -------------------------------------------------------------------------
