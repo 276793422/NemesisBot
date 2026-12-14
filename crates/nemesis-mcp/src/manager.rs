@@ -258,20 +258,33 @@ impl McpManager {
     /// 唯一命名副本实测实证：三搜索项前提全 false 下 bare-name spawn
     /// 成功）。带扩展名按原文、无扩展名按 CreateProcess 语义补 `.exe`。
     pub fn is_self_referential_command(command: &str) -> bool {
-        if command.is_empty() {
-            return false;
-        }
-        let cur = std::env::current_exe()
+        Self::is_self_referential_command_with_args(command, &[])
+    }
+
+    /// BUG-20261214-020：args 臂——包装器形态的自启动嵌在 args 里
+    /// （`cmd /c nemesisbot mcp-serve` / `bash -c "nemesisbot ..."` /
+    /// powershell -Command），command 只指向 shell 本身 → command 臂
+    /// （045/049/050 三轮防护）对该形态恒 miss，fork bomb 复活通路。
+    /// 每个 arg 按空白切 token 逐个走 [`Self::resolve_spawn_semantics`]：
+    /// Windows 子进程（cmd/bash/powershell）拿到命令行后**重新按空白切**，
+    /// 引号整串形态同样按 token 命中——token 切分与两侧实际执行形态一致。
+    /// 数据参数撞解析（arg 恰好指向本程序 exe 的数据形态）= 诚实拒绝
+    /// （fail-closed；错误信息指引 `mcp test` 显式驱动，与 045 同取舍）。
+    pub fn is_self_referential_command_with_args(command: &str, args: &[String]) -> bool {
+        let Some(cur) = std::env::current_exe()
             .ok()
-            .and_then(|p| std::fs::canonicalize(p).ok());
-        let Some(cur) = cur else {
+            .and_then(|p| std::fs::canonicalize(p).ok())
+        else {
             return false;
         };
-        let resolved = Self::resolve_spawn_semantics(command);
-        let Some(cmd) = resolved else {
-            return false;
+        let resolves_to_self = |token: &str| -> bool {
+            Self::resolve_spawn_semantics(token).is_some_and(|p| p == cur)
         };
-        cmd == cur
+        if !command.is_empty() && resolves_to_self(command) {
+            return true;
+        }
+        args.iter()
+            .any(|arg| arg.split_whitespace().any(resolves_to_self))
     }
 
     /// 镜像 spawn 侧的程序路径解析。unix：execvp 只搜 PATH（空段=cwd），
@@ -341,9 +354,11 @@ impl McpManager {
         // 再次急切挂载同一条目 → 默认 home 解析形态下无限递归 spawn 全量
         // 装配子进程（fork bomb；隔离环境实测 4s 繁殖 17 进程）。CLI
         // `mcp test/tools/inspect` 显式连接不经此路径，不受影响。
-        if Self::is_self_referential_command(&server.command) {
+        // BUG-20261214-020：args 臂——包装器形态（`cmd /c nemesisbot` 等）
+        // 自启动嵌在 args 里，command 臂对它无牙；args 扫描同闸收口。
+        if Self::is_self_referential_command_with_args(&server.command, &server.args) {
             return Err(format!(
-                "自引用 MCP server '{}'（command 指向本程序自身）拒绝自动挂载：会形成无限递归进程链（子进程装配期再次挂载同一条目）。如需验证请用 `mcp test {}` 显式驱动",
+                "自引用 MCP server '{}'（command/args 指向本程序自身，含包装器形态）拒绝自动挂载：会形成无限递归进程链（子进程装配期再次挂载同一条目）。如需验证请用 `mcp test {}` 显式驱动",
                 server.name, server.name
             ));
         }

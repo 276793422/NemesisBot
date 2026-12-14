@@ -426,6 +426,92 @@ fn test_self_ref_bare_name_app_dir_detected_bug20261208_050() {
 // ③System32④Windows⑤PATH），正式回归锁见
 // test_self_ref_bare_name_app_dir_detected_bug20261208_050。
 
+// ---------------------------------------------------------------------------
+// BUG-20261214-020：包装器形态 args 臂——command 臂只解析 command 字段，
+// `cmd /c nemesisbot` / `bash -c "nemesisbot mcp-serve"` / powershell 包装
+// 形态 command 指向 shell 本身、自启动嵌在 args 里 → 三轮防护（045/049/
+// 050）对该形态无牙，fork bomb 复活通路。args 臂 = 每个 arg 按空白切
+// token 逐个走 resolve_spawn_semantics（与两侧子进程实际再切命令行的
+// 执行形态一致）。PATH 进程级全局态——复用 PATH_MUTATION_LOCK 串行。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_self_ref_wrapper_args_bare_name_detected_bug20261214_020() {
+    let _serial = PATH_MUTATION_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let exe = std::env::current_exe().unwrap();
+    let exe_dir = exe.parent().expect("exe 有父目录").to_path_buf();
+    let stem = exe
+        .file_stem()
+        .expect("exe 有 stem")
+        .to_string_lossy()
+        .into_owned();
+
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    unsafe {
+        std::env::set_var("PATH", format!("{}{}{}", exe_dir.display(), sep, orig_path));
+    }
+    // cmd /c 包装形态：command 只指向 shell（非自引用），自启动嵌 args。
+    let detected_split = McpManager::is_self_referential_command_with_args(
+        "cmd.exe",
+        &["/c".to_string(), stem.clone(), "mcp-serve".to_string()],
+    );
+    // 引号整串形态（`cmd /c "nemesisbot mcp-serve"`）：单 arg 含空白，
+    // token 切分覆盖。
+    let detected_quoted = McpManager::is_self_referential_command_with_args(
+        "cmd.exe",
+        &["/c".to_string(), format!("{stem} mcp-serve")],
+    );
+    // bash -c 包装形态（unix 原生写法；Windows 下 token 解析同样走
+    // 五项镜像，应用目录臂命中）。
+    let detected_bash = McpManager::is_self_referential_command_with_args(
+        if cfg!(windows) { "cmd.exe" } else { "bash" },
+        &["-c".to_string(), format!("{stem} mcp-serve")],
+    );
+    unsafe {
+        std::env::set_var("PATH", &orig_path);
+    }
+
+    assert!(
+        detected_split,
+        "args 内嵌裸名自启动（cmd /c <stem> mcp-serve）必须判自引用（BUG-20261214-020）"
+    );
+    assert!(
+        detected_quoted,
+        "args 整串引号形态（cmd /c \"<stem> mcp-serve\"）token 切分必须命中（BUG-20261214-020）"
+    );
+    assert!(
+        detected_bash,
+        "bash -c 包装形态 args 臂必须命中（BUG-20261214-020）"
+    );
+}
+
+#[test]
+fn test_self_ref_args_data_tokens_not_flagged_bug20261214_020() {
+    // 非自启动 token（flag/普通词/不存在名）不误报。
+    assert!(!McpManager::is_self_referential_command_with_args(
+        "cmd.exe",
+        &[
+            "/c".to_string(),
+            "mcp-serve".to_string(),
+            "--flag".to_string(),
+            "nonexistent_token_xyz".to_string(),
+        ],
+    ));
+    // command 臂委托语义保持：exe 全路径 + 空 args 仍命中；
+    // 非自引用 command + 空 args 不命中。
+    let exe = std::env::current_exe().unwrap();
+    assert!(McpManager::is_self_referential_command_with_args(
+        &exe.to_string_lossy(),
+        &[],
+    ));
+    assert!(!McpManager::is_self_referential_command_with_args(
+        "cmd.exe",
+        &[],
+    ));
+}
+
 // PATH 进程级全局态的串行闸：049/050 两个改 PATH 的测试共用同一把
 // （函数内 static 各自成锁不互斥，必须模块级共享；unix 侧 049 也改 PATH）。
 static PATH_MUTATION_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
