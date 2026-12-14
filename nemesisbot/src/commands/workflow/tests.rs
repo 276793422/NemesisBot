@@ -1622,7 +1622,9 @@ mod wave_b {
 // - run() 的 Run 分发臂走完整成功路径（此前 dispatch_run_arm 只到 ghost
 //   not-found 早退；cmd_run 直接调用覆盖了函数体，但 919-922 分发行只在
 //   失败路径上被 span 过）。
-// - 节点级 Failed + error 文案：transform 挂未知 expression →
+// - 节点级 Failed + error 文案：transform 运行期失败（regex_match 缺 arg
+//   ——BUG-20261214-016：未知 expression 自 BUG-20261213-047 起被装载期
+//   校验拒绝，改用 supported 白名单内配置残缺的确定性失败形态）→
 //   failed_node_result 带 per-node error → cmd_run 展示循环的错误臂
 //   （571-578 的 else 边）+ result.error 顶层打印（563-565）。裸引擎内置
 //   transform 执行器（nodes.rs 注册），无外部依赖。
@@ -1647,16 +1649,19 @@ mod r10 {
         let wf_dir = home.join("workspace").join("workflow").join("definitions");
         std::fs::create_dir_all(&wf_dir).unwrap();
 
-        // 单 transform 节点、expression 未知 → per-node Failed + error 文案；
+        // 单 transform 节点、运行期失败形态 → per-node Failed + error 文案；
         // 引擎对节点级失败返回 Ok（Failed 状态），cmd_run 整体 Ok。
+        // BUG-20261214-016：BUG-20261213-047 装载期校验上线后未知 expression
+        // 不再可达运行期——改用 supported 白名单内但配置残缺（regex_match
+        // 缺 arg → "arg (pattern) is required"）的确定性节点失败形态。
         std::fs::write(
             wf_dir.join("r10-badx.json"),
             serde_json::json!({
                 "name": "r10-badx",
-                "description": "transform unknown expression → node error",
+                "description": "transform regex_match missing arg → node error",
                 "version": "1.0.0",
                 "nodes": [
-                    {"id": "tx", "node_type": "transform", "config": {"expression": "definitely-not-a-real-expression"}, "depends_on": []}
+                    {"id": "tx", "node_type": "transform", "config": {"expression": "regex_match"}, "depends_on": []}
                 ],
                 "edges": []
             })
@@ -1684,7 +1689,10 @@ mod r10 {
         assert_eq!(entries.len(), 1, "分发成功路径必须恰好落一条执行记录");
         let rec: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&entries[0]).unwrap()).unwrap();
-        assert_eq!(rec["state"], "failed", "未知 expression 必须是节点级失败");
+        assert_eq!(
+            rec["state"], "failed",
+            "regex_match 缺 arg 必须是节点级失败（BUG-20261213-047 后未知 expression 走装载期拒绝，BUG-20261214-016）"
+        );
 
         unsafe {
             std::env::remove_var("NEMESISBOT_HOME");
