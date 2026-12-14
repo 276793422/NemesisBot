@@ -332,7 +332,7 @@ fn select_sweep_targets(procs: &[(u32, String)], root: &Path) -> (Vec<u32>, usiz
 /// 进程；其他 checkout / 用户的同名进程绝不被触碰（纪律先例 R270/R3020：
 /// 禁止 //IM 映像名杀；本机现实形态：C:\AI\NemesisBot_Rust_2 另一 checkout
 /// 常驻活网关）。空 ExecutablePath（无法验证归属）不杀。
-/// 枚举失败 → fail-open 跳过清扫：宁留幽灵靠后续 precheck_ports 的 UDP
+/// 枚举失败 → fail-open 跳过清扫：宁留幽灵靠后续 precheck_ports_planned 的 UDP
 /// netstat 清点拦停（响亮报错），不误杀共享机器上的活进程。
 #[cfg(windows)]
 fn sweep_leftover_gateways(root: &Path) -> Vec<u32> {
@@ -3504,7 +3504,7 @@ async fn main() {
     // 幽灵必然同路径）。旧形态 `taskkill /IM nemesisbot.exe /F` 全映像名
     // 杀依赖「测试机=独占测试环境」假设，共享开发机上会误杀其他
     // checkout / 用户的活网关（违反 R270/R3020 纪律先例：禁止映像名杀）。
-    // 枚举失败 fail-open 跳过——下方 precheck_ports 的 UDP netstat 清点
+    // 枚举失败 fail-open 跳过——下方 precheck_ports_planned 的 UDP netstat 清点
     // 是第二道防线，真有幽灵干扰会响亮拦停而非静默假红。
     #[cfg(windows)]
     {
@@ -3517,11 +3517,23 @@ async fn main() {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
     }
 
-    let all_ports: Vec<u16> = NODES
+    // BUG-20261214-030：规划协议随端口一起声明——web/health/rpc=TCP、
+    // udp=UDP（发现口）。协议感知预检只拦同协议撞车：模拟器/他人进程
+    // 占着与规划不同协议的同号端口（如 dnplayer 占 UDP :37300，而
+    // 37300 规划是 TCP web 口）不再假阻塞。
+    let planned_ports: Vec<(u16, &str)> = NODES
         .iter()
-        .flat_map(|n| vec![n.web_port, n.health_port, n.udp_port, n.rpc_port])
-        .chain(std::iter::once(ai_server_port()))
+        .flat_map(|n| {
+            vec![
+                (n.web_port, "TCP"),
+                (n.health_port, "TCP"),
+                (n.udp_port, "UDP"),
+                (n.rpc_port, "TCP"),
+            ]
+        })
+        .chain(std::iter::once((ai_server_port(), "TCP")))
         .collect();
+    let all_ports: Vec<u16> = planned_ports.iter().map(|(p, _)| *p).collect();
     cleanup_ports(&all_ports);
     println!("  Cleaned {} ports", all_ports.len());
 
@@ -3552,7 +3564,7 @@ async fn main() {
     // Windows 上 UDP 双绑是劫持不是共享，他人/残留实例占着 discovery 端口会
     // 表现为「只广播 announce、不接 RPC」的半死形态。netstat 全量清点 +
     // PID/进程名当场点名。
-    if let Err(report) = test_harness::precheck_ports(&all_ports) {
+    if let Err(report) = test_harness::precheck_ports_planned(&planned_ports) {
         eprintln!("\nERROR: {report}");
         std::process::exit(1);
     }

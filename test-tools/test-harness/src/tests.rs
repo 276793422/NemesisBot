@@ -516,6 +516,82 @@ fn netstat_parse_filters_ports_and_garbage() {
     assert_eq!(occ[0].pid, "222");
 }
 
+// ---- BUG-20261214-030 回归锁：协议感知预检（plan_collisions 四臂） ----
+// 协议盲 fatal 会把无害外进程当阻塞（dnplayer 占 UDP :37300 拦停全量
+// UAT，而 37300 规划是 TCP web 口——TCP/UDP 端口空间独立互不阻 bind）。
+
+/// 同协议撞车才致命：UDP 占 TCP 规划口 = 放行（不误杀共享机器外进程）。
+#[test]
+fn plan_collisions_udp_on_tcp_plan_passes() {
+    let text = "  UDP    127.0.0.1:37300        *:*                                    777\n";
+    let occ = parse_netstat_occupants(text, &[37300]);
+    let collisions = super::plan_collisions(&[(37300, "TCP")], &occ);
+    assert!(
+        collisions.is_empty(),
+        "UDP 占 TCP 规划口应放行: {collisions:?}"
+    );
+}
+
+/// T41 教训本体保持致命：UDP 规划口（发现口）上的 UDP 占用必须拦。
+#[test]
+fn plan_collisions_udp_on_udp_plan_blocks() {
+    let text = "  UDP    127.0.0.1:38449        *:*                                    777\n";
+    let occ = parse_netstat_occupants(text, &[38449]);
+    let collisions = super::plan_collisions(&[(38449, "UDP")], &occ);
+    assert_eq!(
+        collisions.len(),
+        1,
+        "UDP 占 UDP 规划口必须拦: {collisions:?}"
+    );
+    assert_eq!(collisions[0].pid, "777");
+}
+
+/// TCP 规划口上的 TCP 占用（含 LISTEN/ESTABLISHED/CLOSE_WAIT）保持致命。
+#[test]
+fn plan_collisions_tcp_on_tcp_plan_blocks() {
+    let text = "\
+  TCP    0.0.0.0:37300          0.0.0.0:0              LISTENING       999
+  TCP    127.0.0.1:37300        127.0.0.1:60000        ESTABLISHED     888
+";
+    let occ = parse_netstat_occupants(text, &[37300]);
+    let collisions = super::plan_collisions(&[(37300, "TCP")], &occ);
+    assert_eq!(
+        collisions.len(),
+        2,
+        "TCP 占 TCP 规划口两行全拦: {collisions:?}"
+    );
+}
+
+/// 反向亦放行：TCP 占 UDP 规划口不阻 UDP bind（对称纪律）。
+#[test]
+fn plan_collisions_tcp_on_udp_plan_passes() {
+    let text = "  TCP    0.0.0.0:38449          0.0.0.0:0              LISTENING       999\n";
+    let occ = parse_netstat_occupants(text, &[38449]);
+    let collisions = super::plan_collisions(&[(38449, "UDP")], &occ);
+    assert!(
+        collisions.is_empty(),
+        "TCP 占 UDP 规划口应放行: {collisions:?}"
+    );
+}
+
+/// 多端口混合规划只拦同协议撞车者（UAT 全量 17 口形态缩影）。
+#[test]
+fn plan_collisions_mixed_plan_only_proto_match_blocks() {
+    let text = "\
+  UDP    127.0.0.1:37300        *:*                                    777
+  UDP    127.0.0.1:38449        *:*                                    777
+";
+    let occ = parse_netstat_occupants(text, &[37300, 38449]);
+    let planned = [(37300, "TCP"), (38449, "UDP")];
+    let collisions = super::plan_collisions(&planned, &occ);
+    assert_eq!(
+        collisions.len(),
+        1,
+        "只拦 UDP 规划口的 UDP 占用: {collisions:?}"
+    );
+    assert_eq!(collisions[0].port, 38449);
+}
+
 // ---- BUG 2026-12-12 回归锁：新鲜度闸分级（stale 硬失败 / not-found 可回落） ----
 // 陈旧桩=29 假红+3h 墙钟实录；unwrap_or_else 一刀切兜底把闸缴械。
 

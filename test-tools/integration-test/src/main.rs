@@ -363,7 +363,11 @@ async fn main() -> Result<()> {
     cleanup_ports(&[ai_server_port(), WEB_PORT, HEALTH_PORT]);
     // Fail-fast 端口预检（T41 劫持教训闭环）：清理后仍被占 = 他人实例或 ghost，
     // 当场报端口+PID+进程名，不再变成 bind 劫持式神秘失败。
-    if let Err(report) = precheck_ports(&[ai_server_port(), WEB_PORT, HEALTH_PORT]) {
+    if let Err(report) = precheck_ports_planned(&[
+        (ai_server_port(), "TCP"),
+        (WEB_PORT, "TCP"),
+        (HEALTH_PORT, "TCP"),
+    ]) {
         eprintln!("\nERROR: {report}");
         std::process::exit(1);
     }

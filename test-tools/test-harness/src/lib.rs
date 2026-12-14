@@ -168,23 +168,38 @@ pub fn port_occupant_report(occ: &[PortOccupant]) -> String {
     lines.join("\n")
 }
 
-/// fail-fast 端口预检：清理后仍有占用 → Err(明细)（调用方退出非 0）。
-///
-/// 放在 `cleanup_ports` 之后调用：自家残留已被清掉，剩余占用者即是
-/// 他人实例或 ghost——当场报「端口 ← PID ← 进程名」供协调，不再让它
-/// 变成 bind 劫持 / 握手悬挂式的神秘失败。
-pub fn precheck_ports(ports: &[u16]) -> Result<(), String> {
-    let occ = scan_port_occupants(ports);
-    if occ.is_empty() {
+/// fail-fast 端口预检（协议感知）：仅当占用行的 proto 匹配该端口的
+/// **规划协议**才致命——TCP/UDP 端口空间独立，UDP 占用者不阻 TCP bind
+///（反之亦然）。T41 教训的正确范围 = UDP 规划口上的 UDP 占用（announce
+/// 半死形态）；协议盲 fatal 会把共享机器上无害的外进程当成阻塞
+///（BUG-20261214-030：模拟器 NAT 占 UDP :37300 拦停全量 UAT，而 37300
+/// 规划是 TCP web 口）。TIME_WAIT 行已在解析期剔除（060）。
+pub fn precheck_ports_planned(planned: &[(u16, &str)]) -> Result<(), String> {
+    let ports: Vec<u16> = planned.iter().map(|(p, _)| *p).collect();
+    let occ = scan_port_occupants(&ports);
+    let collisions = plan_collisions(planned, &occ);
+    if collisions.is_empty() {
         return Ok(());
     }
-    let mut ports_sorted: Vec<u16> = occ.iter().map(|o| o.port).collect();
+    let mut ports_sorted: Vec<u16> = collisions.iter().map(|o| o.port).collect();
     ports_sorted.sort_unstable();
     ports_sorted.dedup();
     Err(format!(
-        "端口预检失败——以下端口清理后仍被占用（协调占用者或换端口；GHOST 需重启）:\n{}",
-        port_occupant_report(&occ)
+        "端口预检失败——以下端口清理后仍被**同协议**占用（协调占用者或换端口；GHOST 需重启）:\n{}",
+        port_occupant_report(&collisions)
     ))
+}
+
+/// 纯匹配（单测直测）：占用条目中与规划 (端口, 协议) 同协议撞车的子集。
+pub(crate) fn plan_collisions(planned: &[(u16, &str)], occ: &[PortOccupant]) -> Vec<PortOccupant> {
+    occ.iter()
+        .filter(|o| {
+            planned
+                .iter()
+                .any(|(p, proto)| *p == o.port && proto.eq_ignore_ascii_case(&o.proto))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Post-bind 身份核验：网关报告就绪后，核对 web 端口的 LISTEN 持有者确实是

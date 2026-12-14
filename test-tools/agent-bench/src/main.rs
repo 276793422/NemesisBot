@@ -676,7 +676,11 @@ async fn main() -> Result<()> {
     // ---- 环境清理 + 装配 ----
     cleanup_ports(&[ai_server_port(), WS_PORT, HEALTH_PORT]);
     // Fail-fast 端口预检（T41 劫持教训闭环）
-    if let Err(report) = precheck_ports(&[ai_server_port(), WS_PORT, HEALTH_PORT]) {
+    if let Err(report) = precheck_ports_planned(&[
+        (ai_server_port(), "TCP"),
+        (WS_PORT, "TCP"),
+        (HEALTH_PORT, "TCP"),
+    ]) {
         bail!("端口预检失败: {report}");
     }
 
