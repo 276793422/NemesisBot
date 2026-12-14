@@ -74,9 +74,63 @@ pub fn apply_realtime_config(realtime: &serde_json::Value) {
     }
 }
 
+/// voice 族 JSON 配置加载结果（BUG-20261214-032 单一真相源，单测直测）。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VoiceJsonLoadOutcome {
+    /// 成功解析为顶层 JSON 对象。
+    Loaded(serde_json::Value),
+    /// 文件不存在（可选配置如 voiceprint 的正常冷态）。
+    Missing,
+    /// 读取失败 / 非合法 JSON / 顶层非对象（需 WARN 后回落内置默认）。
+    Failed(String),
+}
+
+/// 纯加载：读盘（剥 BOM）+ JSON 解析 + 顶层对象形状闸。
+pub(crate) fn load_voice_json_object(path: &std::path::Path) -> VoiceJsonLoadOutcome {
+    let raw = match nemesis_utils::fsutil::read_config_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return VoiceJsonLoadOutcome::Missing,
+        Err(e) => return VoiceJsonLoadOutcome::Failed(format!("读取失败：{e}")),
+    };
+    let val = match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(v) => v,
+        Err(e) => return VoiceJsonLoadOutcome::Failed(format!("非合法 JSON：{e}")),
+    };
+    if !val.is_object() {
+        return VoiceJsonLoadOutcome::Failed("顶层非 JSON 对象".to_string());
+    }
+    VoiceJsonLoadOutcome::Loaded(val)
+}
+
+/// voice 族配置读取单一入口：宽容回落内置默认 + 损坏/违形 WARN 留痕
+/// （BUG-20261214-032；`warn_if_missing = false` 供惰性创建的 voiceprint 使用）。
+pub(crate) fn read_voice_json_or_default(
+    path: &std::path::Path,
+    tag: &str,
+    warn_if_missing: bool,
+    default: impl FnOnce() -> serde_json::Value,
+) -> serde_json::Value {
+    match load_voice_json_object(path) {
+        VoiceJsonLoadOutcome::Loaded(v) => v,
+        VoiceJsonLoadOutcome::Missing => {
+            if warn_if_missing {
+                tracing::warn!("[Voice] {tag} 缺失，按内置默认处理：{}", path.display());
+            }
+            default()
+        }
+        VoiceJsonLoadOutcome::Failed(why) => {
+            tracing::warn!(
+                "[Voice] {tag} {why}，按内置默认处理（该文件里的设置未生效）：{}",
+                path.display()
+            );
+            default()
+        }
+    }
+}
+
 /// gateway 启动装配点：从 `{workspace}/config/config.chat.json` 装载热态。
 /// 文件缺失 = 先落默认模板（与 handlers/voice.rs ensure_chat_config 同语义），
-/// 解析失败 = 回退默认模板。幂等，重复调用只重复刷同一份值。
+/// 读失败/坏 JSON/顶层非对象 = WARN 后回退默认模板。幂等，重复调用只重复刷同一份值。
 pub fn init_realtime_hot(config_dir: &std::path::Path) {
     let path = config_dir.join(CHAT_CONFIG_FILENAME);
     if !path.exists() {
@@ -88,10 +142,9 @@ pub fn init_realtime_hot(config_dir: &std::path::Path) {
             0o644,
         );
     }
-    let cfg = nemesis_utils::fsutil::read_config_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .unwrap_or_else(|| serde_json::from_str(DEFAULT_CHAT_CONFIG).unwrap_or_default());
+    let cfg = read_voice_json_or_default(&path, CHAT_CONFIG_FILENAME, true, || {
+        serde_json::from_str(DEFAULT_CHAT_CONFIG).unwrap_or_default()
+    });
     if let Some(rt) = cfg.get("realtime") {
         apply_realtime_config(rt);
     }

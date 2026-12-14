@@ -488,3 +488,41 @@ async fn tts_rejects_text_over_1000_chars() {
         )
     }
 }
+
+#[test]
+fn read_voice_and_chat_config_non_object_falls_back_and_set_self_heals() {
+    // BUG-20261214-032：顶层非对象（null/[]）此前绕过 fallback——
+    // cmd_voice_config_set 的 as_object_mut() 静默 no-op 却返回 success:true。
+    let default_voice: serde_json::Value = serde_json::from_str(DEFAULT_VOICE_CONFIG).unwrap();
+    let default_chat: serde_json::Value = serde_json::from_str(DEFAULT_CHAT_CONFIG).unwrap();
+    let h = VoiceHandler::new();
+
+    for bad in ["null", "[]", "123"] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_dir = dir.path().join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        std::fs::write(cfg_dir.join(VOICE_CONFIG_FILENAME), bad).unwrap();
+        assert_eq!(
+            read_voice_config(&cfg_dir),
+            default_voice,
+            "voice config {bad} must fall back to default object"
+        );
+
+        h.cmd_voice_config_set(&cfg_dir, &serde_json::json!({ "volume": 77 }))
+            .expect("voice_config_set must self-heal non-object file");
+        let after = read_voice_config(&cfg_dir);
+        assert_eq!(
+            after.get("volume").and_then(|v| v.as_u64()),
+            Some(77),
+            "volume must persist after self-healing {bad}"
+        );
+
+        std::fs::write(cfg_dir.join(CHAT_CONFIG_FILENAME), bad).unwrap();
+        assert_eq!(
+            read_chat_config(&cfg_dir),
+            default_chat,
+            "chat config {bad} must fall back to default object"
+        );
+    }
+}
