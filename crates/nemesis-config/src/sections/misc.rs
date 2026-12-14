@@ -872,6 +872,23 @@ pub struct SecurityFlagConfig {
     /// 声明 × 允许区域集 → 跨境闸。缺省关（零行为变化）。
     #[serde(default)]
     pub data_residency: DataResidencyConfig,
+    /// MCP 装前扫描门（W2 批三 #14）。None = 缺省 Off（现形态零突变）。
+    /// BUG-20261214-036：W2 批三只加了 raw JSON 读面
+    /// （`resolve_preinstall_scan` 走 JSON path），typed 模型没加字段
+    /// → 任何 typed 全量落盘（config.set/handler save 族）把本键静默
+    /// 抹掉 = 安全门静默降级 Off。typed 收编后 round-trip 保键。
+    #[serde(default)]
+    pub preinstall_scan: Option<PreinstallScanFlagConfig>,
+}
+
+/// 装前扫描门开关（`security.preinstall_scan` 段）。裁决模式单一真相源
+/// 仍是 `resolve_preinstall_scan` 的 raw 读（strict 档强制 Enforced 压过
+/// 显式键）——typed 字段只为 round-trip 保键，不参与裁决。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct PreinstallScanFlagConfig {
+    /// 显式 true → [`crate::resolve_preinstall_scan`] 给 On（非 strict 档）。
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// 敏感级路由配置（`security.data_routing` 段，W5）。
@@ -1184,6 +1201,7 @@ impl Default for SecurityFlagConfig {
             behavior_baseline: None,
             data_routing: DataRoutingConfig::default(),
             data_residency: DataResidencyConfig::default(),
+            preinstall_scan: None,
         }
     }
 }

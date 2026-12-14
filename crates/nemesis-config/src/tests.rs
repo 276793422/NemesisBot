@@ -4455,6 +4455,44 @@ fn test_typed_save_roundtrip_preserves_untyped_exec_keys() {
 }
 
 #[test]
+fn test_typed_save_roundtrip_preserves_security_preinstall_scan() {
+    // BUG-20261214-036：security.preinstall_scan（W2 批三 #14 raw-only 键，
+    // 装前扫描门开关）在 typed SecurityFlagConfig 无字段时被任何 typed
+    // 全量落盘（config.set / handler save 族）静默抹掉 = 安全门静默降级
+    // Off（e2e 全量实录：前置 spec 的 typed 落盘抹键 → memory-scan-visual
+    // add 直通无确认卡）。typed 收编后 load→save 必须保键保值。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let raw = serde_json::json!({
+        "security": {
+            "enabled": true,
+            "preinstall_scan": { "enabled": true }
+        }
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+    let mut cfg = crate::load_config(&path).unwrap();
+    crate::save_config(&path, &mut cfg).unwrap();
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(after["security"]["preinstall_scan"]["enabled"], true);
+
+    // 键缺席的存量文件 round-trip 后裁决仍为 Off（null/缺席同语义），
+    // 且 resolve_preinstall_scan 读面行为不变。
+    let dir3 = tempfile::tempdir().unwrap();
+    let path3 = dir3.path().join("config.json");
+    let raw3 = serde_json::json!({ "security": { "enabled": true } });
+    std::fs::write(&path3, serde_json::to_string_pretty(&raw3).unwrap()).unwrap();
+    let mut cfg3 = crate::load_config(&path3).unwrap();
+    crate::save_config(&path3, &mut cfg3).unwrap();
+    let after3: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path3).unwrap()).unwrap();
+    assert_eq!(
+        crate::resolve_preinstall_scan(Some(&after3)),
+        crate::PreinstallScanMode::Off
+    );
+}
+
+#[test]
 fn test_typed_entry_without_unknown_keys_serializes_without_extra_noise() {
     // 无 unknown 键的条目：typed → JSON 不应出现新增键（既有快照/形态兼容）。
     let mc = ModelConfig {
