@@ -1295,8 +1295,7 @@ async fn project_loop_knowledge_handle_wired_via_agent_home() {
 
     // 声明注入消费面：build_messages 出现「# 天工」段（句柄接线直接
     // 证据——该段只经 knowledge_section_source 闭包可达）。instance 带
-    // system prompt（merged 注入的前置保护条件——turns[0] 无 system
-    // prompt 时 merged 消息整体不注入，knowledge_decl_trust_tests 同款）。
+    // system prompt（提示词纪律前置条件，knowledge_decl_trust_tests 同款）。
     let inst = nemesis_agent::AgentInstance::new(nemesis_agent::types::AgentConfig {
         model: "m".to_string(),
         system_prompt: Some("You are a test assistant.".to_string()),
@@ -1307,15 +1306,16 @@ async fn project_loop_knowledge_handle_wired_via_agent_home() {
     });
     inst.add_user_message("hi");
     let msgs = loop_arc.build_messages(&inst);
-    let merged = msgs
-        .iter()
-        .find(|m| m.content.contains("system-reminder"))
-        .expect("merged context message")
-        .content
-        .clone();
+    // BUG-20261214-033（f67169301 前缀拆分随迁）：TIANGONG 声明节已迁入
+    // 前置稳定块——独立 system 消息（messages[1]，恒在，不包
+    // system-reminder 帧）；动态 digest 消息只剩可变节。断言随迁为
+    // 「任意消息含 # 天工」（原「reminder 帧内含」契约占位已失效）。
     assert!(
-        merged.contains("# 天工"),
-        "项目 loop 声明段必须注入: {merged}"
+        msgs.iter().any(|m| m.content.contains("# 天工")),
+        "项目 loop 声明段必须注入: {:?}",
+        msgs.iter()
+            .map(|m| (m.role.as_str(), &m.content[..m.content.len().min(160)]))
+            .collect::<Vec<_>>()
     );
 
     // 降级形态：agent_home 缺席（镜像记录缺位）= 声明段缺席零字节。
