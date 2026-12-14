@@ -265,14 +265,16 @@ async fn agt_tts_validation_and_setup_gate() {
     assert_eq!(err, "Voice not set up. Run setup first.");
 }
 
-// voice_config_set：现值非对象（数组）→ 跳过合并但仍写回
+// voice_config_set：现值非对象（数组）→ 回落默认对象 + 合并写回自愈
+// （BUG-20261214-032 前是「跳过合并、原样写回、仍报 success」静默 no-op——
+// 保存假成功，读侧默认兜底也被写回路径掩盖）
 
 #[tokio::test]
-async fn agt_voice_config_set_tolerates_non_object_current() {
+async fn agt_voice_config_set_self_heals_non_object_current() {
     let dir = tempfile::tempdir().unwrap();
     let cfg_dir = dir.path().join("config");
     std::fs::create_dir_all(&cfg_dir).unwrap();
-    // 合法 JSON 但不是对象 → as_object_mut None → 整段合并跳过
+    // 合法 JSON 但不是对象 → 读侧回落默认对象，合并在默认底座上进行
     std::fs::write(cfg_dir.join(VOICE_CONFIG_FILENAME), "[]").unwrap();
     let ctx = agt_make_ctx(&dir);
     let r = VoiceHandler::new()
@@ -286,10 +288,16 @@ async fn agt_voice_config_set_tolerates_non_object_current() {
         .unwrap();
     assert_eq!(r["success"], true);
     let on_disk = std::fs::read_to_string(cfg_dir.join(VOICE_CONFIG_FILENAME)).unwrap();
+    let healed: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
     assert_eq!(
-        on_disk.trim(),
-        "[]",
-        "non-object current must be kept as-is"
+        healed.get("volume").and_then(|v| v.as_u64()),
+        Some(7),
+        "incoming field must persist"
+    );
+    assert_eq!(
+        healed.get("speaker_id").and_then(|v| v.as_u64()),
+        Some(45),
+        "default template fields must be present (self-healed base, not kept-as-is)"
     );
 }
 

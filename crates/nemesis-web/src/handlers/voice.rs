@@ -762,11 +762,13 @@ fn ensure_voice_config(config_dir: &std::path::Path) -> PathBuf {
 
 #[cfg(target_os = "windows")]
 fn read_voice_config(config_dir: &std::path::Path) -> serde_json::Value {
-    let path = ensure_voice_config(config_dir);
-    nemesis_utils::fsutil::read_config_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| serde_json::from_str(DEFAULT_VOICE_CONFIG).unwrap_or_default())
+    // BUG-20261214-032：经单一入口读取（损坏/顶层非对象 WARN 并回落默认）。
+    crate::voice_relay::read_voice_json_or_default(
+        &ensure_voice_config(config_dir),
+        VOICE_CONFIG_FILENAME,
+        true,
+        || serde_json::from_str(DEFAULT_VOICE_CONFIG).unwrap_or_default(),
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -785,11 +787,13 @@ fn ensure_chat_config(config_dir: &std::path::Path) -> PathBuf {
 
 #[cfg(target_os = "windows")]
 fn read_chat_config(config_dir: &std::path::Path) -> serde_json::Value {
-    let path = ensure_chat_config(config_dir);
-    nemesis_utils::fsutil::read_config_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| serde_json::from_str(DEFAULT_CHAT_CONFIG).unwrap_or_default())
+    // BUG-20261214-032：经单一入口读取（损坏/顶层非对象 WARN 并回落默认）。
+    crate::voice_relay::read_voice_json_or_default(
+        &ensure_chat_config(config_dir),
+        CHAT_CONFIG_FILENAME,
+        true,
+        || serde_json::from_str(DEFAULT_CHAT_CONFIG).unwrap_or_default(),
+    )
 }
 
 // Voiceprint config helpers (config.voice.print.json)
@@ -801,21 +805,18 @@ fn voiceprint_path(config_dir: &std::path::Path) -> PathBuf {
 
 #[cfg(target_os = "windows")]
 fn read_voiceprint_config(config_dir: &std::path::Path) -> serde_json::Value {
-    let path = voiceprint_path(config_dir);
-    nemesis_utils::fsutil::read_config_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        // BUG-20261123-038 同族：顶层非对象（手改坏 `[...]`/标量）回落种子
-        // 默认——原样回传会让 speaker 写臂 `vp_cfg["speakers"] = ...` /
-        // `vp_cfg["threshold"] = ...` IndexMut panic。与解析失败臂同命运
-        // （宽容读 + 种子默认，写回时自愈覆盖坏文件）。
-        .filter(|v| v.is_object())
-        .unwrap_or_else(|| {
+    // BUG-20261123-038 / BUG-20261214-032：缺失静默落种子，损坏/顶层非对象 WARN 并落种子。
+    crate::voice_relay::read_voice_json_or_default(
+        &voiceprint_path(config_dir),
+        VOICEPRINT_CONFIG_FILENAME,
+        false,
+        || {
             serde_json::json!({
                 "threshold": DEFAULT_SPEAKER_THRESHOLD,
                 "speakers": {}
             })
-        })
+        },
+    )
 }
 
 #[cfg(target_os = "windows")]
