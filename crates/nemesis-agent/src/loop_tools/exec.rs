@@ -256,33 +256,48 @@ fn builtin_deny_entries() -> Vec<CompiledDenyEntry> {
 /// pub：WSAPI 保存面（nemesis-web exec_deny_tests）以同一函数验证
 /// 「盘上 config 形态可被同源消费」——合成语义单点，不复制。
 pub fn build_effective_deny(exec: &nemesis_config::ExecConfig) -> Vec<CompiledDenyEntry> {
+    // BUG-20261214-014：deny 关闭态 WARN 节流——本函数在 exec 热读路径
+    // 消费（每 execute 前 mtime 检测，config.json 每次 mtime 变化后的
+    // 首次执行都重建词表重发本 WARN；dashboard 配置保存 / 运行期 RMW
+    // 写盘都会 bump mtime），不节流 = 逐次刷屏。同模块 warn_read_failure
+    // 同款纪律：首次 warn 后续 debug，开关回开（deny_enabled=true 臂）
+    // 复位重上膛。
+    static DENY_DISABLED_WARNED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     let base = if !exec.deny_enabled {
-        tracing::warn!(
-            "[Tools] exec deny gate DISABLED by config (tools.exec.deny_enabled=false) — \
-             builtin deny wordlist and custom replacement are both off; deny_extra still applies"
-        );
-        Vec::new()
-    } else if exec.enable_deny_patterns && !exec.custom_deny_patterns.is_empty() {
-        let compiled: Vec<CompiledDenyEntry> = exec
-            .custom_deny_patterns
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| CompiledDenyEntry::dynamic(p, "custom", i))
-            .collect();
-        if compiled.is_empty() {
+        if !DENY_DISABLED_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::warn!(
-                "[Tools] all custom deny patterns failed to compile — falling back to builtin defaults"
+                "[Tools] exec deny gate DISABLED by config (tools.exec.deny_enabled=false) — \
+                 builtin deny wordlist and custom replacement are both off; deny_extra still applies"
             );
-            builtin_deny_entries()
         } else {
-            info!(
-                "[Tools] exec custom deny patterns active ({} entries)",
-                compiled.len()
-            );
-            compiled
+            tracing::debug!("[Tools] exec deny gate DISABLED (续，热读重建)——保持关闭态");
         }
+        Vec::new()
     } else {
-        builtin_deny_entries()
+        DENY_DISABLED_WARNED.store(false, std::sync::atomic::Ordering::Relaxed);
+        if exec.enable_deny_patterns && !exec.custom_deny_patterns.is_empty() {
+            let compiled: Vec<CompiledDenyEntry> = exec
+                .custom_deny_patterns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| CompiledDenyEntry::dynamic(p, "custom", i))
+                .collect();
+            if compiled.is_empty() {
+                tracing::warn!(
+                    "[Tools] all custom deny patterns failed to compile — falling back to builtin defaults"
+                );
+                builtin_deny_entries()
+            } else {
+                info!(
+                    "[Tools] exec custom deny patterns active ({} entries)",
+                    compiled.len()
+                );
+                compiled
+            }
+        } else {
+            builtin_deny_entries()
+        }
     };
     let mut effective: Vec<CompiledDenyEntry> = base
         .into_iter()
