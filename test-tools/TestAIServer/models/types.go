@@ -35,6 +35,29 @@ type Message struct {
 	Parts []ContentPart `json:"-"`
 }
 
+// EffectiveMessages 返回剥掉尾部 <system-reminder> user 帧后的有效对话。
+//
+// BUG-20261215-002：提示词稳定前缀拆分（网关 2026-12-14 起）把时间/环境/
+// 模式快照以 user 角色 <system-reminder> 帧追加在任务文本**之后**——按
+// 「最后一条消息」路由的 marker 桩（6.0 STORE/3.0 PEER_CHAT/5.0 FILE_OP/
+// 2.0 回显等 24 个模型族）拿到的是 reminder 帧 → 全族静默降级罐头文本；
+// 第二轮 tool-result 回灌的 Role=="tool" 判定同样被帧劫持。分发单点
+// （handlers）先剥再派发，桩模型只见「有效对话」。与 R6160 侧
+// verify-mock-llm.mjs 的同名剥尾修复同族（node 侧先修，Go 侧补齐）。
+// 复用 isSystemReminderWrapper 单一判定（newestStreamMarker 同款）。
+func EffectiveMessages(messages []Message) []Message {
+	end := len(messages)
+	for end > 0 {
+		m := messages[end-1]
+		if m.Role == "user" && isSystemReminderWrapper(m.Content) {
+			end--
+			continue
+		}
+		break
+	}
+	return messages[:end]
+}
+
 // ContentPart 定义 OpenAI 兼容的多模态内容部分
 type ContentPart struct {
 	Type     string    `json:"type"` // "text" | "image_url"

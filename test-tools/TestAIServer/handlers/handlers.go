@@ -105,13 +105,17 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 		time.Sleep(delay)
 	}
 
+	// BUG-20261215-002：分发单点剥尾随 reminder 帧（网关拆分后快照帧
+	// 追加在任务文本后——桩模型按「最后一条消息」路由会拿到帧而非任务）。
+	// 模型派发与流断消息判别同用有效对话；token 计数仍按原始载荷（记账面）。
+	effMsgs := models.EffectiveMessages(req.Messages)
 	// L21 stream_break：流中断模型（StreamBreaker）在流式请求且命中中断
 	// 条件时短路——发 partial 后中途掐断传输（见 handleStreamBreakResponse
 	// 注释：干净 EOF 会被 http_provider J1 宽容层掩成成功）。
 	if req.Stream {
 		// 条件流中断（super-llm 扩展接口，2026-12-07）：ShouldBreak 无参形态
 		// 拿不到消息，按请求标记判别的模型走本接口；旧模型零实现零影响。
-		if aware, ok := model.(models.StreamBreakerByMessages); ok && aware.ShouldBreakFor(req.Messages) {
+		if aware, ok := model.(models.StreamBreakerByMessages); ok && aware.ShouldBreakFor(effMsgs) {
 			h.handleStreamBreakResponse(c, model.Name(), aware.PartialContent())
 			return
 		}
@@ -129,7 +133,7 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	}
 
 	// 处理消息
-	responseContent := model.Process(req.Messages)
+	responseContent := model.Process(effMsgs)
 
 	// 尝试解析为 ProcessedResponse（可能包含工具调用）
 	var processedResp models.ProcessedResponse
