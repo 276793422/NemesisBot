@@ -1326,7 +1326,7 @@ impl nemesis_skills::install_gate::InstallGate for LateWebSkillsGate {
         use nemesis_skills::install_gate::InstallDecision;
 
         let Some(manager) = self.inner.get() else {
-            // BUG-20261214-018 同族文案整改（对齐 LateInstallApprover 3.1）：
+            // BUG-20261214-019 同族文案整改（对齐 LateInstallApprover 3.1）：
             // 未 bind 是本进程内的恒定状态（security.enabled=false 或非
             // gateway 运行态），不是瞬时故障——「请稍后重试」误导（线上
             // security.level=off 用户自更新排查同窗发现）；诚实指出替代
