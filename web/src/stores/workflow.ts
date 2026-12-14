@@ -73,7 +73,26 @@ export const useWorkflowStore = defineStore('workflow', () => {
   const draftPreviewDiff = ref<DraftDiff | null>(null)
 
   // === Lifecycle ===
-  const activeTab = ref<'list' | 'canvas' | 'history' | 'yaml' | 'agentGen' | 'settings'>('list')
+  // BUG-20261215-007：activeTab 唯一写入口收敛为 writable computed——tabs
+  // rail 是 v-model 直写（WorkflowView:39 storeToRefs 解构），旧形态
+  // setActiveTab 的草稿预览清理守卫对主导航路径是死代码：预览中经 rail
+  // 切走再回 canvas = 幽灵预览残留（画布只读锁 draftMode 卡死，palette/
+  // 交互全没——守卫注释描述的原始回归类，只在程序化路径生效）。setter
+  // 统一跑守卫；'settings' 补进联合（rail 六键之一，旧 setActiveTab 参数
+  // 类型漏）。
+  const activeTabRaw = ref<'list' | 'canvas' | 'history' | 'yaml' | 'agentGen' | 'settings'>('list')
+  const activeTab = computed({
+    get: () => activeTabRaw.value,
+    set: (tab: 'list' | 'canvas' | 'history' | 'yaml' | 'agentGen' | 'settings') => {
+      // 草稿预览态绑定 agentGen 视图：从画布切走即退出预览（防「幽灵预览」
+      // 残留到用户手动编辑流程）。画布内部切到 history/yaml 也一样。
+      if (tab !== 'canvas' && draftPreview.value) {
+        draftPreview.value = null
+        draftPreviewDiff.value = null
+      }
+      activeTabRaw.value = tab
+    },
+  })
 
   // === Computed ===
   const workflowByName = computed(() => {
@@ -418,13 +437,9 @@ export const useWorkflowStore = defineStore('workflow', () => {
   }
 
   // === Navigation ===
-  function setActiveTab(tab: 'list' | 'canvas' | 'history' | 'yaml' | 'agentGen') {
-    // 草稿预览态绑定 agentGen 视图：从画布切走即退出预览（防「幽灵预览」
-    // 残留到用户手动编辑流程）。画布内部切到 history/yaml 也一样。
-    if (tab !== 'canvas' && draftPreview.value) {
-      draftPreview.value = null
-      draftPreviewDiff.value = null
-    }
+  // 薄壳（写入口在 activeTab computed 的 setter——含守卫）；既有调用方
+  // （WorkflowList / enterDraftPreview / 测试）零改动。
+  function setActiveTab(tab: 'list' | 'canvas' | 'history' | 'yaml' | 'agentGen' | 'settings') {
     activeTab.value = tab
   }
 
