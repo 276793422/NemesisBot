@@ -26,6 +26,14 @@ name: CI
 on:
   push:
     branches: [main]
+    # BUG-20261214-031：只动 `docs` 子模块指针的推送（台账提交）不触发本工作流。
+    # 此前无路径过滤 + 下方 cancel-in-progress——任何推送都会取消在跑 run；台账
+    # 提交高频时单 run 存活期短于 Windows 单点构建时长（50min+），主干连续
+    # 10+ 个 tip 无一跑完。CI 全部 job 都不检出 docs 子模块（只显式拉 skins），
+    # 指针变更对 CI 行为零影响，跳过不损失验证。含代码变更的推送照常触发。
+    paths-ignore:
+      - 'docs'
+      - 'docs/**'
   pull_request:
     branches: [main]
   # 手动触发入口（Actions 页 "Run workflow" 按钮，2026-10-11 补装）。此前只有
