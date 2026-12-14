@@ -8,7 +8,7 @@
 [![Rust Version](https://img.shields.io/badge/Rust-1.95.0-000000?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Android-lightgrey)](https://github.com/276793422/NemesisBot)
 
-**NemesisBot** 是天庭架构的参考实现：安全第一的 AI 智能管家、多入口编码代理与数字人力协同平台。54 个核心 crate、26 种通讯通道、30,000+ 测试用例，支持 Windows / Linux / macOS / Android 四平台。
+**NemesisBot** 是天庭架构的参考实现：安全第一的 AI 智能管家、多入口编码代理与数字人力协同平台。57 个核心 crate、26 种通讯通道、30,000+ 测试用例，支持 Windows / Linux / macOS / Android 四平台。
 
 </div>
 
@@ -124,7 +124,7 @@ nemesisbot acp                                   # ACP 编辑器接入
 
 ```
 NemesisBot_Rust/
-├── crates/                          # 54 个核心 crate
+├── crates/                          # 57 个核心 crate
 │   ├── nemesis-agent/               # Agent 核心（LLM 循环 + 工具执行）
 │   ├── nemesis-security/            # 安全审计（8 层管线 + ABAC + 病毒扫描）
 │   ├── nemesis-sandbox/             # Sandboxie 沙盒 / 用户态沙盒后端
@@ -134,15 +134,15 @@ NemesisBot_Rust/
 │   ├── nemesis-ziwei*/              # 紫微系统（门面 / profile / 分析引擎）
 │   ├── nemesis-board/               # 看板（issue 数据模型 + SQLite）
 │   ├── nemesis-connectors/          # 行动代理连接器
-│   ├── nemesis-web/                 # Web API + WebSocket + SSE（65 个 Handler 模块）
+│   ├── nemesis-web/                 # Web API + WebSocket + SSE（75 个 Handler 模块）
 │   ├── nemesis-channels/            # 26 种通讯通道
 │   ├── nemesis-loop/                # 自配速 durable loop（agent 跨重启自驱）
 │   ├── nemesis-events/              # 事件驱动唤醒（文件系统变化按规则唤醒会话）
 │   └── ...                          # 完整清单见 Cargo.toml
-├── plugins/                         # 运行时插件（plugin-ui / plugin-wasm / plugin-roaming / plugin-vm / plugin-onnx / plugin-eval-monitor 等 9 个目录）
-├── nemesisbot/                      # 主程序入口（47 个 CLI 子命令）
+├── plugins/                         # 运行时插件（plugin-ui / plugin-wasm / plugin-roaming / plugin-vm / plugin-onnx / plugin-eval-monitor / plugin-mail / plugin-gouchen 等 10 个插件目录）
+├── nemesisbot/                      # 主程序入口（51 个 CLI 子命令）
 ├── web/                             # Vue 3 Dashboard 前端
-├── test-tools/                      # 40 个测试工具（TestAIServer / integration-test / cluster-uat / agent-bench 等）
+├── test-tools/                      # 42 个测试工具（TestAIServer / integration-test / cluster-uat / agent-bench 等）
 ├── docs/                            # 文档（BUG / INFO / PLAN / REPORT）
 └── scripts/                         # 构建 / 环境搭建 / 功能裁剪脚本
 ```
@@ -151,9 +151,9 @@ NemesisBot_Rust/
 
 ```bash
 cargo test --workspace               # 全部单元测试
-cargo run -p integration-test        # CLI 集成测试（702 断言）
+cargo run -p integration-test        # CLI 集成测试（709 断言）
 cargo run -p cluster-uat             # 集群 UAT（T1-T49 + U 系列，双节点端到端）
-cargo build --release -p agent-bench && ./target/release/agent-bench.exe   # 自建基准 25 场景
+cargo build --release -p agent-bench && ./target/release/agent-bench.exe   # 自建基准 30 场景 + 红队/行为双安全套件
 ```
 
 质量基准（每项附复现命令）见 [docs/INFO/2026-11-16_公开基准.md](docs/INFO/2026-11-16_公开基准.md)。
