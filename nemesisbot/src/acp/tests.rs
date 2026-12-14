@@ -1339,11 +1339,14 @@ async fn real_factory_assembles_session_and_unreachable_llm_maps_to_refusal() {
     });
     let mut c = start_with_factory(factory).await;
     c.send(&init_request(0)).await;
-    let _ = c.recv().await;
+    // BUG-20261214-037：早期帧（init/session/new 响应）背后是真实工厂装配
+    //（CPU 密集）——CI 10 shard 并行下可超默认 5s 预算（本测试三连红签名
+    // Elapsed 全落 recv() 默认预算），改宽预算；快时无代价（上限语义）。
+    let _ = c.recv_within(Duration::from_secs(60)).await;
     c.send(&json!({"jsonrpc": "2.0", "id": 1, "method": "session/new",
                    "params": {"cwd": tmp.path().to_string_lossy()}}))
         .await;
-    let frame = c.recv().await;
+    let frame = c.recv_within(Duration::from_secs(60)).await;
     let sid = frame["result"]["sessionId"]
         .as_str()
         .expect("K1 装配必须离线成功（provider 构造不发请求）")

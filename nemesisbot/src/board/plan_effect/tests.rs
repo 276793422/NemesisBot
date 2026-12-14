@@ -161,7 +161,12 @@ impl LlmProvider for AgtPromptCaptureProvider {
         _: Option<nemesis_agent::types::ChatOptions>,
         _: Vec<nemesis_agent::types::ToolDefinition>,
     ) -> Result<LlmResponse, String> {
-        if let Some(last) = messages.iter().rfind(|m| m.role == "user") {
+        // BUG-20261214-037（f67169301 缓存命中修复 F1 随迁）：时间/环境快照
+        // 已成独立恒尾 user 消息（append 在任务文本后）——「最后一条 user
+        // 消息」路由/捕获必须跳过该帧，否则 marker 落在快照上全灭。
+        if let Some(last) = messages.iter().rfind(|m| {
+            m.role == "user" && !m.content.contains("# Current Time / Environment snapshot")
+        }) {
             self.0
                 .lock()
                 .expect("capture lock")
@@ -199,7 +204,11 @@ impl LlmProvider for AgtAcDraftProvider {
     ) -> Result<LlmResponse, String> {
         let drafting = messages
             .iter()
-            .rfind(|m| m.role == "user")
+            // BUG-20261214-037 随迁：跳过恒尾时间/环境快照帧再找任务文本
+            // （同 AgtPromptCaptureProvider，marker 不落在快照上）。
+            .rfind(|m| {
+                m.role == "user" && !m.content.contains("# Current Time / Environment snapshot")
+            })
             .map(|m| m.content.contains("起草"))
             .unwrap_or(false);
         let content = if drafting {
