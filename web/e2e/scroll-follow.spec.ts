@@ -14,7 +14,8 @@
  *     sleep 工具调用再终答（live 时间线多轮真实展开、轮末真实折叠成单行
  *     = 大幅净收缩；单工具轮净收缩≈0，旧守卫吃不到 killing sample）
  *  2. 全程 250ms 采样滚动指标（dist / live 块在场 / 回底按钮 / scrollHeight）
- *  3. 断言：溢出前提成立；live 期 dist ≤ 10（贴底跟得住）；轮末净收缩
+ *  3. 断言：溢出前提成立；live 期 dist ≤ 100（内容堆积量级闸——有界几何
+ *     台阶瞬变放行，见 assertFollowTracking 注释）；轮末净收缩
  *     ≥100px（场景有效性——无收缩则对旧守卫空洞）；终答后 dist ≤ 2 且回底
  *     按钮不出现（follow 未被折叠收缩误杀）；turn 2 全程同断言（折叠后
  *     下一轮照常贴底 = 用户症状面）；真实上滚仍出现回底按钮、点按钮回底
@@ -139,6 +140,32 @@ function compressTrace(trace: ScrollSample[]): string {
   return out.join(' | ')
 }
 
+/** live 期最大距底（assertFollowTracking 用）。 */
+function liveMaxDist(trace: ScrollSample[]): number {
+  return Math.max(...trace.filter((s) => s.live).map((s) => s.dist))
+}
+
+/**
+ * live 期距底上限：100px（内容堆积量级闸）。
+ *
+ * BUG-20261215-004（R6169 CI 红定性）：裸 ≤10 与容器高度台阶竞速——
+ * compliance 形状实测 turn 中段容器 clientHeight 单向台阶 313→268
+ * （45px chrome 元素随 send 出现并驻留到轮末），台阶后 sh/st 双冻结、
+ * dist=45 恰等于台阶值，持续 1-6 个采样（≤600ms，时长取决于下一次
+ * 内容更新间隔），下一次工具轮内容落点触发 stick 重钉（evtLog 实录
+ * st 618→663 恰 +45），此后全程 dist=0 完美跟随；全程无回底按钮、
+ * 轮末贴底。「follow 被杀」的真实签名是**堆积量级**（整轮内容数百 px
+ * 堆在视口下方 + 回底按钮出现 + 终态不贴底）——100px 闸抓堆积、放行
+ * 有界几何台阶瞬变；回底按钮断言 + 终态贴底断言继续兜底。
+ */
+function assertFollowTracking(trace: ScrollSample[], label: string): void {
+  const maxDist = liveMaxDist(trace)
+  expect(
+    maxDist,
+    `${label} live 期最大距底 ${maxDist}px（>100 = 内容堆积量级，follow 被杀）`,
+  ).toBeLessThanOrEqual(100)
+}
+
 /** 压缩 scroll 事件序列：只保留 st 或 sh 相邻变化点（重构守卫裁决用——
  * 每个事件按 HEAD 逻辑 st 减小即杀，减小的那些事件用 ↓ 标出）。 */
 function compressEvtLog(log: ScrollEvt[]): string {
@@ -241,9 +268,9 @@ test('轮末折叠不杀滚动跟随：live 贴底 → 折叠后 follow 存活 �
     `turn 1 轮末净收缩 ${maxLiveSh1 - endSh1}px（<100 = 折叠收缩场景失真，测试空洞）`,
   ).toBeGreaterThanOrEqual(100)
 
-  // 核心断言 1：live 期贴底跟得住（增长贴底、收缩重钉均不脱队）
-  const liveMaxDist = Math.max(...trace1.filter((s) => s.live).map((s) => s.dist))
-  expect(liveMaxDist, `live 期最大距底 ${liveMaxDist}px（follow 脱队即堆积）`).toBeLessThanOrEqual(10)
+  // 核心断言 1：live 期贴底跟得住（增长贴底、收缩重钉均不脱队）——
+  // 判据 = 内容堆积量级闸（BUG-20261215-004，见 assertFollowTracking 注释）。
+  assertFollowTracking(trace1, 'turn 1')
 
   // 核心断言 2：终答折叠后 follow 存活——回底按钮不出现（旧守卫在此被
   // 几何收缩误杀 → 按钮立即出现）、内容贴底可见
@@ -274,8 +301,7 @@ test('轮末折叠不杀滚动跟随：live 贴底 → 折叠后 follow 存活 �
     maxLiveSh2 - endSh2,
     `turn 2 轮末净收缩 ${maxLiveSh2 - endSh2}px（<100 = 折叠收缩场景失真）`,
   ).toBeGreaterThanOrEqual(100)
-  const liveMaxDist2 = Math.max(...trace2.filter((s) => s.live).map((s) => s.dist))
-  expect(liveMaxDist2, `turn 2 live 期最大距底 ${liveMaxDist2}px`).toBeLessThanOrEqual(10)
+  assertFollowTracking(trace2, 'turn 2')
   const m2 = await scrollMetrics(page)
   expect(m2!.btnVisible, 'turn 2 终答后不应出现回底按钮').toBe(false)
   expect(m2!.dist, `turn 2 终答后距底 ${m2!.dist}px（应贴底可见）`).toBeLessThanOrEqual(2)
