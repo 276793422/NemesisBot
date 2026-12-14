@@ -363,6 +363,11 @@ pub async fn run(
     // kill_all 收尾，本行补齐「急停中途」面；watcher 首任务 start 时
     // lazy spawn，release 不动作。
     let estop_for_registry = std::sync::Arc::clone(&estop);
+    // BUG-20261215-001：headless 记忆面与 gateway 同源接线（config
+    // memory.enabled + plugin_onnx 闸双闸）——此前字面量漏该字段 = 恒 None，
+    // headless 成为配置意图旁路（同函数 estop/experts 注释明言「headless
+    // 不是旁路」纪律；闸未放行的环境诚实缺席并留决策日志）。
+    let memory_manager = crate::agent_factory::maybe_memory_manager(home, &cfg).await?;
     let shared = Arc::new(crate::agent_factory::SharedResources {
         home: home.to_path_buf(),
         workspace: workspace_dir.clone(),
@@ -383,6 +388,7 @@ pub async fn run(
                 // 专家模式策略现读源（agents.experts fresh-read）。
                 .with_config_path(crate::common::config_path(home)),
         )),
+        memory_manager,
         ..Default::default()
     });
     shared.background_registry.attach_estop(estop_for_registry);

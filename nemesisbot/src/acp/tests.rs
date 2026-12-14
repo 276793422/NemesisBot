@@ -1287,6 +1287,7 @@ async fn real_factory_without_config_fails_loud() {
     let tmp = tempfile::TempDir::new().unwrap();
     let factory = RealSessionFactory {
         home: tmp.path().join("nohome"),
+        memory_manager: None, // BUG-20261215-001：纯路径检查不触记忆装配
     };
     let (tx, _rx) = mpsc::channel::<Value>(4);
     let gate = Arc::new(PermissionGate::new(
@@ -1332,7 +1333,10 @@ async fn real_factory_assembles_session_and_unreachable_llm_maps_to_refusal() {
     std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
     let _env = crate::tests::EnvHomeGuard::point_at(&home);
 
-    let factory = Arc::new(RealSessionFactory { home: home.clone() });
+    let factory = Arc::new(RealSessionFactory {
+        home: home.clone(),
+        memory_manager: None,
+    });
     let mut c = start_with_factory(factory).await;
     c.send(&init_request(0)).await;
     let _ = c.recv().await;

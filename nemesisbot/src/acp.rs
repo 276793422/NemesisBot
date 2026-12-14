@@ -1242,6 +1242,14 @@ async fn serve_with_frame_cap(
 /// （run.rs 逐行同构），审批槽填 [`AcpApprovalManager`]（ACP 桥）。
 pub struct RealSessionFactory {
     pub home: PathBuf,
+    /// BUG-20261215-001：记忆面与 gateway 同源接线——server 级单次构建
+    /// （run_server_with_io），每会话装配 clone Arc（MemoryManager 含
+    /// embedding 模型实例，per-session 重建不可接受）。闸未放行 = None
+    /// （诚实缺席，与 gateway 逐字节同判定）。
+    #[cfg(feature = "memory")]
+    memory_manager: Option<std::sync::Arc<nemesis_memory::manager::MemoryManager>>,
+    #[cfg(not(feature = "memory"))]
+    memory_manager: Option<()>,
 }
 
 impl SessionFactory for RealSessionFactory {
@@ -1335,6 +1343,9 @@ impl SessionFactory for RealSessionFactory {
                 // mcp-serve 同样不是急停旁路）。
                 estop: crate::estop_follower::shared_estop(),
                 experts: Some(experts_store),
+                // BUG-20261215-001：记忆面接线（server 级单次构建的
+                // Arc 克隆进每会话装配；None = 闸未放行诚实缺席）。
+                memory_manager: self.memory_manager.clone(),
                 ..Default::default()
             });
             let agent_loop = crate::agent_factory::build_agent_loop(&shared)
@@ -1546,7 +1557,19 @@ pub async fn run_server_with_io(
     // （幂等 best-effort）——ACP 每会话式装配会读写 session_logs，
     // 旧嵌套目录历史先平化再服务。
     nemesis_agent::chat_log::migrate_nested_session_logs();
-    let factory = Arc::new(RealSessionFactory { home });
+    // BUG-20261215-001：记忆面 server 级单次构建（闸未放行/未启用 =
+    // None 诚实缺席）。config 读失败 best-effort None——配置缺席的
+    // fail-loud 语义归 session create（原路径不变）。
+    let memory_manager = match nemesis_config::load_config(&crate::common::config_path(&home)) {
+        Ok(cfg) => crate::agent_factory::maybe_memory_manager(&home, &cfg)
+            .await
+            .unwrap_or(None),
+        Err(_) => None,
+    };
+    let factory = Arc::new(RealSessionFactory {
+        home,
+        memory_manager,
+    });
     let version = crate::common::format_version();
     serve(reader, writer, factory, version).await
 }

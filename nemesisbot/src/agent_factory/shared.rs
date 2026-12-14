@@ -2038,3 +2038,81 @@ pub fn attach_semantic_embedder(
     let mgr = memory.clone();
     router.set_semantic_embedder(std::sync::Arc::new(move |text: &str| mgr.embed_text(text)));
 }
+
+/// BUG-20261215-001 决策纯函数：headless/ACP 记忆面装配判定（单一真相源，
+/// run.rs / acp.rs 与测试三方同源）。enabled 且 plugin_onnx 闸 `Allow`
+/// 才装配；其余四态（未启用 / 开关关 / 签名拦 / 缺省态）= None（诚实
+/// 缺席 = registry 条件注册的模板预期形态，绝不静默降级）。
+#[cfg(feature = "memory")]
+pub(super) fn memory_assembly_decision(
+    memory_enabled: bool,
+    gate: &crate::plugins::native_plugins::GateOutcome,
+) -> bool {
+    memory_enabled
+        && matches!(
+            gate,
+            crate::plugins::native_plugins::GateOutcome::Allow { .. }
+        )
+}
+
+/// BUG-20261215-001：headless（run）/ACP 记忆面与 gateway 同源接线。
+/// 此前两入口的 `SharedResources` 字面量漏 `memory_manager`（恒 None）——
+/// config 开了强化记忆也只有 gateway 有记忆工具，headless/ACP 成为配置
+/// 意图旁路（同文件的 estop/experts 注释明确「headless 不是旁路」纪律，
+/// memory 是唯一漏网）。本函数 1:1 复刻 gateway ctx.rs 装配块：
+/// memory.enabled && plugin_onnx 闸 Allow → `with_config_dir` 构造
+/// （spawn_blocking 承载首次启用的同步模型下载）+ 双信号内容闸；
+/// 其余 = Ok(None) 诚实缺席。
+///
+/// 已知边界（诚实声明）：首次启用且模型文件缺失时下载在任务内同步发生
+/// （与 gateway 启动期同行为，单文件帽 600s/2GB）；gate 未放行的环境
+/// （无 DLL / 未签名锚）恒 None，与 gateway 现状逐字节一致。
+#[cfg(feature = "memory")]
+pub(crate) async fn maybe_memory_manager(
+    home: &std::path::Path,
+    cfg: &nemesis_config::Config,
+) -> anyhow::Result<Option<std::sync::Arc<nemesis_memory::manager::MemoryManager>>> {
+    let memory_enabled = cfg.memory.as_ref().map(|m| m.enabled).unwrap_or(false);
+    let workspace_dir = crate::common::workspace_path(home);
+    let gate = crate::plugins::native_plugins::gate_load(
+        &nemesis_path::workspace_config_dir(&workspace_dir),
+        nemesis_config::plugins_native::NativePluginId::PluginOnnx,
+    );
+    if !memory_assembly_decision(memory_enabled, &gate) {
+        tracing::info!(
+            "[AgentFactory] headless/ACP 强化记忆不装配（memory.enabled={memory_enabled}, \
+             plugin_onnx 闸={gate:?}）"
+        );
+        return Ok(None);
+    }
+    let memory_data_dir = workspace_dir.join("memory_vector");
+    let config_dir = workspace_dir.join("config");
+    let mgr = tokio::task::spawn_blocking({
+        let memory_data_dir = memory_data_dir.clone();
+        let config_dir = config_dir.clone();
+        move || {
+            nemesis_memory::manager::MemoryManager::with_config_dir(&memory_data_dir, &config_dir)
+        }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("memory manager init panicked: {e}"))?;
+    let mgr = std::sync::Arc::new(mgr);
+    // #47 记忆投毒隔离：写入前双信号扫描（与 gateway 同款，W2 批三）。
+    #[cfg(feature = "security")]
+    crate::memory::memory_content_gate::install_content_gate(&mgr, &workspace_dir);
+    tracing::info!(
+        "[AgentFactory] headless/ACP Memory manager created (data_dir={})",
+        memory_data_dir.display()
+    );
+    Ok(Some(mgr))
+}
+
+/// 非 memory 编译态：诚实缺席（工具注册侧同款 cfg 门；字段类型与
+/// SharedResources.memory_manager 的 `Option<()>` 非 memory 形态对齐）。
+#[cfg(not(feature = "memory"))]
+pub(crate) async fn maybe_memory_manager(
+    _home: &std::path::Path,
+    _cfg: &nemesis_config::Config,
+) -> anyhow::Result<Option<()>> {
+    Ok(None)
+}

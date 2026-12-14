@@ -47,6 +47,11 @@ mod projects_factory_tests;
 #[cfg(test)]
 mod midnight_tests;
 
+// BUG-20261215-001 记忆面接线决策测试（纯函数零 IO；决策 fn 在 memory
+// cfg 门下——非 memory 编译态装配恒 None 无决策面，声明同门防编译失败）。
+#[cfg(all(test, feature = "memory"))]
+mod memory_wiring_tests;
+
 // 路由 config 接线测试（无 feature 门——纯映射逻辑默认
 // 构建必跑；模块名含 route_resolver 对齐过滤词）。
 #[cfg(test)]
