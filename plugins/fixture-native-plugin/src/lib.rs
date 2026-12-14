@@ -388,6 +388,19 @@ fn dispatch_tool(
 // 生命周期导出（7 符号必备）
 // ---------------------------------------------------------------------------
 
+/// 纯轨身份自报（BUG-20261214-017：纯轨装载闸必读符号——此前缺失导致
+/// 夹具纯轨装载恒拒、真装载 e2e 恒 SKIP）。返回裸名 `fixture`（= 文件
+/// 词干 plugin_fixture.dll 的 `plugin_` 后段，一致性闸要求）；经
+/// np_free_string 归还宿主；不依赖 init 态（身份核验先于一切副作用）。
+///
+/// # Safety
+///
+/// 返回指针归宿主所有。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn np_plugin_name() -> *mut c_char {
+    guard_ptr(|| alloc_json("fixture"))
+}
+
 /// 读 ABI 版本（双向闸：必须等于宿主侧 NATIVE_PLUGIN_ABI_VERSION）。
 #[unsafe(no_mangle)]
 pub extern "C" fn np_abi_version() -> u32 {
