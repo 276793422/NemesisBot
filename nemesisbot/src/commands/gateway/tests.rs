@@ -9016,3 +9016,61 @@ fn test_board_hook_authority_follows_live_cluster_state() {
         "停集群后（standalone 回归）worker 应放行"
     );
 }
+
+// -------------------------------------------------------------------------
+// BUG-20261214-024：events 注入器消费总线接受度——批 C 账本（record.rs
+// gate_result）落成后，fire-and-forget 恒 true = 被拒注入记成 Delivered
+// 谎报 + 配额烧 + 冷却假启动（agent 重启窗口即触发）。修复后拒绝 → false
+// → run_cycle 诚实 dropped_delivery（不消耗配额不启动冷却，行为面由
+// nemesis-events manager/tests.rs delivery_failure_counts_and_does_not_
+// consume_quota 锁定）。突变验证：events_injector 尾臂改回
+// `publish(...); true` 本测 ② 必红。
+// -------------------------------------------------------------------------
+#[cfg(feature = "events")]
+#[test]
+fn events_injector_consumes_bus_acceptance_bug20261214_024() {
+    let guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().expect("tempdir");
+    unsafe { std::env::set_var("NEMESISBOT_HOME", tmp.path()) };
+
+    let bus = std::sync::Arc::new(nemesis_bus::MessageBus::new());
+    let router = std::sync::Arc::new(nemesis_web::ConvRouter::new());
+    let inject =
+        crate::commands::gateway::post_agent::events_injector(std::sync::Arc::clone(&bus), router);
+    let sk = "agent:main:session:r6142-injector";
+
+    // ① 盘上无任何会话痕迹 → false（占用闸先于发布，无双发布面）。
+    assert!(
+        !inject(sk, "m"),
+        "会话缺席必须 false（dropped_delivery 语义）"
+    );
+
+    // ② meta-only 会话（sessions.create 产 sidecar、未发言形态）+ 零订阅者
+    //    → false = 占用闸**放行**、发布被拒（BUG-20261214-024 接受度消费
+    //    ——旧 fire-and-forget 恒 true = Delivered 谎报 + 配额烧 + 冷却假
+    //    启动）。BUG-20261214-023 前提：旧 chat_log_exists 单形态在 meta
+    //    侧车缺席时根本走不到发布（R6142 实机驱动三笔账全 dropped_delivery
+    //    实证）；本臂在 023 修复后可达（旧谓词下 ②③ 同为 false）。
+    nemesis_agent::chat_log::write_session_meta(sk, "r6142");
+    assert!(
+        !inject(sk, "m"),
+        "总线拒绝必须 false（诚实 dropped_delivery，Delivered 谎报根修）"
+    );
+
+    // ③ meta-only 会话 + 订阅者在 → true + 订阅者真实收到——
+    //    BUG-20261214-023 回归锁：新建未发言会话的事件唤醒必须可达
+    //    （session_occupied jsonl ∥ meta 双形态，与 loops/goals 钦定语义
+    //    对齐；旧 chat_log_exists 单形态下本臂恒 false = 静默失效，必红）。
+    let mut rx = bus.subscribe_inbound();
+    assert!(
+        inject(sk, "m"),
+        "meta-only 会话必须可投递（023 占用谓词双形态）"
+    );
+    assert!(rx.try_recv().is_ok(), "报 true 时订阅者必须真实收到消息");
+
+    nemesis_agent::chat_log::delete_chat_log(sk);
+    unsafe { std::env::remove_var("NEMESISBOT_HOME") };
+    drop(guard);
+}

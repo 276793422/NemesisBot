@@ -1707,26 +1707,7 @@ pub(crate) async fn init_post_agent(
             .workspace_dir()
             .join("config")
             .join("events.json");
-        let injector: nemesis_events::InjectorFn =
-            std::sync::Arc::new(move |session_key: &str, content: &str| -> bool {
-                if !nemesis_agent::chat_log::chat_log_exists(session_key) {
-                    return false;
-                }
-                // 出站回显键（单一解析 resolve_inject_chat_id）：ConvRouter
-                // 活页绑定优先（回复实时推到正开着该会话的标签页），
-                // 无绑定回落 web:<会话id>（死会话软失败 + 历史照落）——
-                // 通道原生形态硬前提不变（docs/BUG 同名文档）。
-                // 信息类注入走 notice 构造器（NoticeKind::Events 烤死
-                // class——busy stash 合并注入，不排队回执）。
-                bus_for_events.publish_inbound(system_notice_inbound(
-                    nemesis_types::channel::NoticeKind::Events,
-                    "web",
-                    &resolve_inject_chat_id(session_key, &conv_router_for_events),
-                    session_key,
-                    content.to_string(),
-                ));
-                true
-            });
+        let injector = events_injector(bus_for_events, conv_router_for_events);
         let events_mgr = nemesis_events::EventWatchManager::new(
             events_rules_path.clone(),
             injector,
@@ -2851,6 +2832,46 @@ pub(crate) async fn run_board_change_watcher(
             tracing::debug!("[Board] change detected (data_version={v}) → board-changed");
         }
     }
+}
+
+/// events 注入器构造（BUG-20261214-024：接受度消费 + 测试注入口；装配点
+/// init_post_agent 事件源块）。返回值语义：
+/// - false = 会话不在盘（占用闸，先于发布）**或**总线拒绝（零订阅者/
+///   关闭）——消费方 run_cycle 归一 `dropped_delivery`：批 C 账本
+///   gate_result 诚实落账、不消耗配额、不启动冷却（旧形态 fire-and-forget
+///   恒 true = Delivered 谎报 + 配额烧 + 冷却假启动，agent 重启窗口即触发）；
+/// - true = 消息已交 ≥1 个入站订阅者（Delivered 账实相符）。
+#[cfg(feature = "events")]
+pub(crate) fn events_injector(
+    bus: Arc<nemesis_bus::MessageBus>,
+    conv_router: nemesis_web::SharedConvRouter,
+) -> nemesis_events::InjectorFn {
+    std::sync::Arc::new(move |session_key: &str, content: &str| -> bool {
+        // 占用闸（BUG-20261214-023）：session_occupied jsonl ∥ meta 双形态
+        // ——与 loops 驱动器/goals 引擎同钦定语义（「新建未发言的会话也算
+        // 在场」，项5 注释锚定；BUG-20261212-046 同款占用闸家族）。旧
+        // chat_log_exists 单形态是 v3 meta sidecar（sessions.create 即产
+        // meta，jsonl 到首条发言才落）之前的旧谓词——046 横扫漏网点：
+        // WSAPI rules.save 绑定新建会话的事件规则每笔 flush 恒
+        // dropped_delivery，事件驱动唤醒对「建会话→绑规则→等人回来」的
+        // 主场景静默失效（R6142 实机驱动实证：三笔账全 dropped_delivery）。
+        if !nemesis_agent::chat_log::session_occupied(session_key) {
+            return false;
+        }
+        // 出站回显键（单一解析 resolve_inject_chat_id）：ConvRouter
+        // 活页绑定优先（回复实时推到正开着该会话的标签页），
+        // 无绑定回落 web:<会话id>（死会话软失败 + 历史照落）——
+        // 通道原生形态硬前提不变（docs/BUG 同名文档）。
+        // 信息类注入走 notice 构造器（NoticeKind::Events 烤死
+        // class——busy stash 合并注入，不排队回执）。
+        bus.publish_inbound(system_notice_inbound(
+            nemesis_types::channel::NoticeKind::Events,
+            "web",
+            &resolve_inject_chat_id(session_key, &conv_router),
+            session_key,
+            content.to_string(),
+        ))
+    })
 }
 
 /// 驱动器注入裁决三态（BUG-20261214-021）：注入是否真正到达消费面。
