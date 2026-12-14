@@ -575,8 +575,25 @@ impl FeishuChannel {
             metadata.insert("message_type".to_string(), message_type);
         }
         if !chat_type.is_empty() {
-            metadata.insert("chat_type".to_string(), chat_type);
+            metadata.insert("chat_type".to_string(), chat_type.clone());
         }
+        // D4-A 批次一（R6110 立案，2026-12-14 用户裁决 A）：路由元数据契约履约：peer_kind/peer_id 路由元数据（telegram 参照契约）——
+        // 群聊恒 per-peer 会话（agent:feishu:group:<chat_id>），不再塌缩
+        // agent:main:main 互串；私聊 peer_id=发送者（dm_scope Main 设计不动）。
+        // chat_type 缺席（无信号异常形态）按 direct 保守处理 = 旧塌缩语义。
+        let peer_is_group = chat_type == "group";
+        metadata.insert(
+            "peer_kind".to_string(),
+            if peer_is_group { "group" } else { "direct" }.to_string(),
+        );
+        metadata.insert(
+            "peer_id".to_string(),
+            if peer_is_group {
+                chat_id.clone()
+            } else {
+                sender_id.clone()
+            },
+        );
 
         let inbound = InboundMessage::user_ingress(
             "feishu".to_string(),

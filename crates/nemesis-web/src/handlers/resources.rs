@@ -28,18 +28,16 @@ pub struct ResourcesHandler;
 
 /// 会话资源盘点注册表槽（gateway 生命周期单次注入，install_session_allow_all
 /// 同款形态：统一定义 Arc，gateway 装配处一次性安装）。
-static SESSION_RESOURCES: std::sync::RwLock<
+static SESSION_RESOURCES: parking_lot::RwLock<
     Option<std::sync::Arc<nemesis_types::resources::SessionResourceRegistry>>,
-> = std::sync::RwLock::new(None);
+> = parking_lot::RwLock::new(None);
 
 /// gateway 装配处（nemesisbot post_agent）调用；未注入 = headless/relay/
 /// 测试装配形态，`session.resources` 诚实报「未装配」。
 pub fn install_session_resources(
     registry: std::sync::Arc<nemesis_types::resources::SessionResourceRegistry>,
 ) {
-    *SESSION_RESOURCES
-        .write()
-        .expect("session resources registry lock poisoned") = Some(registry);
+    *SESSION_RESOURCES.write() = Some(registry);
 }
 
 /// 槽置换口（仅测试，set_session_allow_all_for_test 同款）。
@@ -47,9 +45,7 @@ pub fn install_session_resources(
 pub(crate) fn set_session_resources_for_test(
     registry: Option<std::sync::Arc<nemesis_types::resources::SessionResourceRegistry>>,
 ) {
-    *SESSION_RESOURCES
-        .write()
-        .expect("session resources registry lock poisoned") = registry;
+    *SESSION_RESOURCES.write() = registry;
 }
 
 /// 槽触碰类测试的共享串行锁（SESSION_ALLOW_ALL_TEST_LOCK 同款纪律；
@@ -60,10 +56,7 @@ pub(crate) static SESSION_RESOURCES_TEST_LOCK: tokio::sync::Mutex<()> =
 
 fn session_resources() -> Option<std::sync::Arc<nemesis_types::resources::SessionResourceRegistry>>
 {
-    SESSION_RESOURCES
-        .read()
-        .expect("session resources registry lock poisoned")
-        .clone()
+    SESSION_RESOURCES.read().clone()
 }
 
 /// data.session_id → (原始 sid, sanitize 后的安全 sid)：空 sid = legacy 键

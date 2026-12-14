@@ -585,3 +585,68 @@ fn b027_wire_camelcase_token_response_deserializes() {
     let missing: AccessTokenResponse = serde_json::from_str(r#"{"expireIn": 7200}"#).unwrap();
     assert!(missing.access_token.is_none(), "缺 token 必须诚实 None");
 }
+// ---------------------------------------------------------------------------
+// D4-A 批次一（R6110 立案，2026-12-14 用户裁决 A）：peer_kind/peer_id 路由
+// 元数据契约履约回归——群聊恒 per-peer（session_key 含 peerID），私聊
+// direct（dm_scope Main 设计不动）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_peer_metadata_group_and_direct() {
+    let mk_event = |event_id: &str, data: serde_json::Value| -> StreamEvent {
+        serde_json::from_value(serde_json::json!({
+            "headers": {
+                "eventType": "dingtalk.oapi.capi.conversation.message.receive",
+                "eventId": event_id
+            },
+            "data": serde_json::to_string(&data).unwrap(),
+            "type": "CALLBACK"
+        }))
+        .unwrap()
+    };
+    let webhooks = dashmap::DashMap::new();
+
+    // 群聊（conversationType "2"）：peer=group+conversation_id。
+    let (tx, mut rx) = broadcast::channel(256);
+    DingTalkChannel::parse_and_dispatch_event(
+        &mk_event(
+            "evt_g",
+            serde_json::json!({
+                "senderStaffId": "staff-1",
+                "conversationId": "cid-group-1",
+                "conversationType": "2",
+                "sessionWebhook": "https://example.test/hook",
+                "text": {"content": "hello"}
+            }),
+        ),
+        &tx,
+        &webhooks,
+        &[],
+        &EventDedup::new(),
+    );
+    let inbound = rx.try_recv().unwrap();
+    assert_eq!(inbound.metadata.get("peer_kind").unwrap(), "group");
+    assert_eq!(inbound.metadata.get("peer_id").unwrap(), "cid-group-1");
+
+    // 私聊（conversationType "1"）：peer=direct+sender。
+    let (tx2, mut rx2) = broadcast::channel(256);
+    DingTalkChannel::parse_and_dispatch_event(
+        &mk_event(
+            "evt_d",
+            serde_json::json!({
+                "senderStaffId": "staff-9",
+                "conversationId": "cid-dm-1",
+                "conversationType": "1",
+                "sessionWebhook": "https://example.test/hook2",
+                "text": {"content": "hi"}
+            }),
+        ),
+        &tx2,
+        &webhooks,
+        &[],
+        &EventDedup::new(),
+    );
+    let inbound2 = rx2.try_recv().unwrap();
+    assert_eq!(inbound2.metadata.get("peer_kind").unwrap(), "direct");
+    assert_eq!(inbound2.metadata.get("peer_id").unwrap(), "staff-9");
+}

@@ -224,7 +224,13 @@ onBeforeUnmount(() => window.removeEventListener('message', onMessage))
              本路径 = 回落装载（页面未实现 GCUI.navigate 页内契约 / 首载）：
              key 变化 = 元素整体替换，强制真实导航 + 完整握手重放。已实现
              页内导航的页面（勾陈 GCUI）切换不经过这里——select() 直接改
-             contentWindow.location.hash，本 iframe 元素原地不动。 -->
+             contentWindow.location.hash，本 iframe 元素原地不动。
+             sandbox 带 allow-same-origin（2026-12-14 用户裁决 D5-A 接受
+             现状）：同源是作用域 cookie 子资源装载的前置（opaque origin 下
+             SameSite=Lax cookie 不随行），代价 = 插件页 JS 与 dashboard
+             同源、可达全权主体——信任边界 = 插件签名 + 安装门，作用域凭据
+             是纵深防御非边界（诚实声明，见 nemesis_web::plugins_ui 模块头
+             信任模型注记）。 -->
         <iframe
           v-if="iframeSrc"
           :key="iframeSrc"

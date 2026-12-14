@@ -805,10 +805,27 @@ impl DiscordChannel {
         metadata.insert("username".to_string(), username.to_string());
 
         // Check if group message (guild_id present)
+        // D4-A 批次一（R6110 立案，2026-12-14 用户裁决 A）：路由元数据契约履约：peer_kind/peer_id 路由元数据（telegram 参照契约）——有
+        // guild = 群聊恒 per-peer（agent:discord:group:<guild_id>）不再
+        // 塌缩 agent:main:main 互串（guild 内会话粒度 = guild 级，与既有
+        // guild_id 绑定维度同源）；无 guild = DM direct（dm_scope Main 不动）。
+        let is_guild_message = d["guild_id"].as_str().is_some();
         if let Some(guild_id) = d["guild_id"].as_str() {
             metadata.insert("guild_id".to_string(), guild_id.to_string());
             metadata.insert("is_group".to_string(), "true".to_string());
         }
+        metadata.insert(
+            "peer_kind".to_string(),
+            if is_guild_message { "group" } else { "direct" }.to_string(),
+        );
+        metadata.insert(
+            "peer_id".to_string(),
+            if is_guild_message {
+                d["guild_id"].as_str().unwrap_or_default().to_string()
+            } else {
+                author_id.to_string()
+            },
+        );
 
         // Check if bot was mentioned
         if let Some(ref bid) = *bot_user_id.read().await {

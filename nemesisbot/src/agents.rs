@@ -205,22 +205,17 @@ pub trait VmBackend: nemesis_agent::remote_executor_tool::PersistentExecutor {
 // 设计偏差理由）：crate 内测试需要「未装配诚实报错」与「装配后各臂」两类
 // 形态并存，并行测试进程内共享静态槽，OnceLock 只能 set 一次会互踩。
 
-static MANAGER_SLOT: std::sync::RwLock<Option<std::sync::Arc<AgentManager>>> =
-    std::sync::RwLock::new(None);
+static MANAGER_SLOT: parking_lot::RwLock<Option<std::sync::Arc<AgentManager>>> =
+    parking_lot::RwLock::new(None);
 
 /// gateway boot 装配（幂等覆盖——agent 重启重建走同一函数重装）。
 pub fn install_manager(m: std::sync::Arc<AgentManager>) {
-    *MANAGER_SLOT
-        .write()
-        .expect("agents manager slot lock poisoned") = Some(m);
+    *MANAGER_SLOT.write() = Some(m);
 }
 
 /// 槽读取（未装配 = None，消费方诚实降级——headless/独立测试无 gateway）。
 pub fn manager() -> Option<std::sync::Arc<AgentManager>> {
-    MANAGER_SLOT
-        .read()
-        .expect("agents manager slot lock poisoned")
-        .clone()
+    MANAGER_SLOT.read().clone()
 }
 
 impl AgentManager {

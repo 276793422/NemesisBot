@@ -1769,6 +1769,25 @@ impl SecurityPlugin {
         // =warn），缺省按操作 danger 解析。#56（W3 批二）：emit → emit_
         // attributed，tool_name/target 进事件供处置执行器归因。
         if decision == "denied" {
+            // D2-a（R6027 立案，2026-12-14 用户裁决 a）：拦截事件纳入
+            // Merkle 防篡改链——denied 是取证链上最重的事件（谁在何时
+            // 试图做什么被拦了），此前只进 JSONL 审计日志（默认关）+
+            // 告警流，有盘上写权限的攻击者抹掉拦截记录不留密码学痕迹。
+            // 本函数是全部拦截位点的单一汇聚漏斗，一点接线覆盖 ①–⑦ 层
+            // 与审批拒绝。链未启用 = 诚实 no-op（与放行路径同三态语义）；
+            // 条目增长加速是裁决明示接受的代价。policy 编进 reason
+            // （append_observed 无独立 policy 槽，放行路径同字段形态）。
+            if let Some(ref chain) = self.audit_chain {
+                chain.append_observed(
+                    operation,
+                    tool_name,
+                    user,
+                    source,
+                    target,
+                    "denied",
+                    &format!("{policy}: {reason}"),
+                );
+            }
             crate::alert::emit_attributed(
                 crate::alert::AlertKind::PipelineIntercept,
                 crate::alert::AlertLevel::parse(alert_level.unwrap_or(danger))

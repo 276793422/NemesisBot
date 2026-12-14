@@ -3,8 +3,8 @@
 //! `AgentRegistry` provides a concurrent-safe store of named agents and supports
 //! basic routing, default agent lookup, and sub-agent spawn permission checks.
 
+use parking_lot::RwLock;
 use std::collections::HashMap;
-use std::sync::RwLock;
 
 use nemesis_routing::normalize_agent_id;
 
@@ -41,7 +41,7 @@ impl AgentRegistry {
     /// Register an agent instance with the given ID.
     pub fn register(&self, id: String, instance: AgentInstance) {
         let normalized = normalize_agent_id(&id);
-        self.agents.write().unwrap().insert(normalized, instance);
+        self.agents.write().insert(normalized, instance);
     }
 
     /// Get a clone of the agent instance for a given ID.
@@ -53,7 +53,7 @@ impl AgentRegistry {
     ///
     /// For thread-safe access, callers should use `with_agent` instead.
     pub fn contains_agent(&self, agent_id: &str) -> bool {
-        let agents = self.agents.read().unwrap();
+        let agents = self.agents.read();
         let id = normalize_agent_id(agent_id);
         agents.contains_key(&id)
     }
@@ -65,7 +65,7 @@ impl AgentRegistry {
     where
         F: FnOnce(&AgentInstance) -> R,
     {
-        let agents = self.agents.read().unwrap();
+        let agents = self.agents.read();
         let id = normalize_agent_id(agent_id);
         agents.get(&id).map(f)
     }
@@ -75,7 +75,7 @@ impl AgentRegistry {
     where
         F: FnOnce(&AgentInstance) -> R,
     {
-        let agents = self.agents.read().unwrap();
+        let agents = self.agents.read();
         let id = normalize_agent_id(agent_id);
         agents.get(&id).map(f)
     }
@@ -83,7 +83,7 @@ impl AgentRegistry {
     /// Get the ID of the default agent ("main" if it exists, otherwise the
     /// lexicographically smallest registered ID).
     pub fn default_agent_id(&self) -> Option<String> {
-        let agents = self.agents.read().unwrap();
+        let agents = self.agents.read();
         if agents.contains_key("main") {
             return Some("main".to_string());
         }
@@ -99,7 +99,7 @@ impl AgentRegistry {
     /// 迭代序是实现细节，消费方含 slash 命令 join 输出，见
     /// BUG-20261117-052；与 default_agent_id 字典序兜底同纪律)。
     pub fn list_agent_ids(&self) -> Vec<String> {
-        let agents = self.agents.read().unwrap();
+        let agents = self.agents.read();
         let mut ids: Vec<String> = agents.keys().cloned().collect();
         ids.sort();
         ids
@@ -107,12 +107,12 @@ impl AgentRegistry {
 
     /// Returns the number of registered agents.
     pub fn len(&self) -> usize {
-        self.agents.read().unwrap().len()
+        self.agents.read().len()
     }
 
     /// Returns true if no agents are registered.
     pub fn is_empty(&self) -> bool {
-        self.agents.read().unwrap().is_empty()
+        self.agents.read().is_empty()
     }
 
     /// Set the sub-agent allow list for a parent agent.
@@ -120,12 +120,12 @@ impl AgentRegistry {
     /// The allow list can contain specific agent IDs or "*" to allow all.
     pub fn set_subagent_allow(&self, parent_id: &str, allowed: Vec<String>) {
         let id = normalize_agent_id(parent_id);
-        self.subagent_allow.write().unwrap().insert(id, allowed);
+        self.subagent_allow.write().insert(id, allowed);
     }
 
     /// Check if a parent agent is allowed to spawn a target agent.
     pub fn can_spawn_subagent(&self, parent_id: &str, target_id: &str) -> bool {
-        let allow_map = self.subagent_allow.read().unwrap();
+        let allow_map = self.subagent_allow.read();
         let parent_key = normalize_agent_id(parent_id);
 
         match allow_map.get(&parent_key) {
@@ -151,8 +151,8 @@ impl AgentRegistry {
         // BUG-20261212-041：授权授予随实例摘除——只摘 agents 不摘
         // subagent_allow，同 id 重注册的新实例会静默继承旧实例的子代理
         // 白名单（跨实例授权残留；最小权限默认，需要者重注册后重设）。
-        self.subagent_allow.write().unwrap().remove(&id);
-        self.agents.write().unwrap().remove(&id).is_some()
+        self.subagent_allow.write().remove(&id);
+        self.agents.write().remove(&id).is_some()
     }
 }
 

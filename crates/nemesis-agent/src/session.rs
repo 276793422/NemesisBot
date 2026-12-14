@@ -341,7 +341,7 @@ impl From<StoredMessage> for ConversationTurn {
 /// - Disk persistence (JSON files)
 /// - Atomic file writes
 pub struct SessionStore {
-    sessions: std::sync::RwLock<HashMap<String, StoredSession>>,
+    sessions: parking_lot::RwLock<HashMap<String, StoredSession>>,
     storage_dir: Option<PathBuf>,
 }
 
@@ -349,7 +349,7 @@ impl SessionStore {
     /// Create a new session store without disk persistence.
     pub fn new_in_memory() -> Self {
         Self {
-            sessions: std::sync::RwLock::new(HashMap::new()),
+            sessions: parking_lot::RwLock::new(HashMap::new()),
             storage_dir: None,
         }
     }
@@ -359,7 +359,7 @@ impl SessionStore {
         let dir = storage_dir.as_ref().to_path_buf();
         let _ = std::fs::create_dir_all(&dir);
         let store = Self {
-            sessions: std::sync::RwLock::new(HashMap::new()),
+            sessions: parking_lot::RwLock::new(HashMap::new()),
             storage_dir: Some(dir),
         };
         store.load_from_disk();
@@ -368,7 +368,7 @@ impl SessionStore {
 
     /// Get or create a stored session.
     pub fn get_or_create(&self, key: &str) -> StoredSession {
-        let sessions = self.sessions.read().unwrap();
+        let sessions = self.sessions.read();
         if let Some(session) = sessions.get(key) {
             return session.clone();
         }
@@ -409,7 +409,6 @@ impl SessionStore {
                         Ok(session) => {
                             self.sessions
                                 .write()
-                                .unwrap()
                                 .insert(key.to_string(), session.clone());
                             return session;
                         }
@@ -442,7 +441,6 @@ impl SessionStore {
         {
             self.sessions
                 .write()
-                .unwrap()
                 .insert(key.to_string(), session.clone());
             // BUG-20261028-95：自愈重建的立即持久化失败不得静默——落盘失败
             // 时下次 get_or_create 会再重建一遍，故障（磁盘满/权限）完全
@@ -468,7 +466,6 @@ impl SessionStore {
         };
         self.sessions
             .write()
-            .unwrap()
             .insert(key.to_string(), session.clone());
         session
     }
@@ -539,7 +536,6 @@ impl SessionStore {
     pub fn get_history(&self, key: &str) -> Vec<StoredMessage> {
         self.sessions
             .read()
-            .unwrap()
             .get(key)
             .map(|s| s.messages.clone())
             .unwrap_or_default()
@@ -548,7 +544,7 @@ impl SessionStore {
     /// Set the conversation history for a session.
     pub fn set_history(&self, key: &str, messages: Vec<StoredMessage>) {
         let capture_on = crate::capture_sink::CaptureSink::enabled();
-        if let Some(session) = self.sessions.write().unwrap().get_mut(key) {
+        if let Some(session) = self.sessions.write().get_mut(key) {
             // [capture] set_history is a wholesale replace (no merge). The old
             // maybe_summarize stale-snapshot overwrite race is now structurally
             // impossible (post inline-summarization refactor: the summarize path
@@ -593,7 +589,7 @@ impl SessionStore {
     /// Mirrors Go's `agent.Sessions.AddMessage(sessionKey, role, content)`.
     pub fn add_message(&self, key: &str, role: &str, content: &str) {
         let capture_on = crate::capture_sink::CaptureSink::enabled();
-        if let Some(session) = self.sessions.write().unwrap().get_mut(key) {
+        if let Some(session) = self.sessions.write().get_mut(key) {
             session.messages.push(StoredMessage {
                 role: role.to_string(),
                 content: content.to_string(),
@@ -708,7 +704,6 @@ impl SessionStore {
     pub fn get_summary(&self, key: &str) -> String {
         self.sessions
             .read()
-            .unwrap()
             .get(key)
             .map(|s| s.summary.clone())
             .unwrap_or_default()
@@ -716,7 +711,7 @@ impl SessionStore {
 
     /// Set the summary for a session.
     pub fn set_summary(&self, key: &str, summary: &str) {
-        if let Some(session) = self.sessions.write().unwrap().get_mut(key) {
+        if let Some(session) = self.sessions.write().get_mut(key) {
             session.summary = summary.to_string();
             session.updated = Local::now();
         }
@@ -729,14 +724,13 @@ impl SessionStore {
     pub fn get_summary_covers_up_to(&self, key: &str) -> Option<usize> {
         self.sessions
             .read()
-            .unwrap()
             .get(key)
             .and_then(|s| s.summary_covers_up_to)
     }
 
     /// Set the `summary_covers_up_to` index for a session. Pass `None` to clear.
     pub fn set_summary_covers_up_to(&self, key: &str, covers: Option<usize>) {
-        if let Some(session) = self.sessions.write().unwrap().get_mut(key) {
+        if let Some(session) = self.sessions.write().get_mut(key) {
             session.summary_covers_up_to = covers;
             session.updated = Local::now();
         }
@@ -747,7 +741,7 @@ impl SessionStore {
     /// set_summary_covers_up_to 的「内存变更 + 调用方落盘」契约）。Pass
     /// `None` to clear.
     pub fn set_project(&self, key: &str, project_id: Option<String>, project_path: Option<String>) {
-        if let Some(session) = self.sessions.write().unwrap().get_mut(key) {
+        if let Some(session) = self.sessions.write().get_mut(key) {
             session.project_id = project_id;
             session.project_path = project_path;
             session.updated = Local::now();
@@ -758,7 +752,6 @@ impl SessionStore {
     pub fn get_project(&self, key: &str) -> (Option<String>, Option<String>) {
         self.sessions
             .read()
-            .unwrap()
             .get(key)
             .map(|s| (s.project_id.clone(), s.project_path.clone()))
             .unwrap_or((None, None))
@@ -767,7 +760,7 @@ impl SessionStore {
     /// 会话资产区绑定缓存镜像（2026-11-12；真相源在 chat_log sidecar meta）。
     /// 内存变更不落盘——调用方 save（同 set_project 契约）。
     pub fn set_home_agent(&self, key: &str, home_agent_id: Option<String>) {
-        if let Some(session) = self.sessions.write().unwrap().get_mut(key) {
+        if let Some(session) = self.sessions.write().get_mut(key) {
             session.home_agent_id = home_agent_id;
             session.updated = Local::now();
         }
@@ -777,14 +770,13 @@ impl SessionStore {
     pub fn get_home_agent(&self, key: &str) -> Option<String> {
         self.sessions
             .read()
-            .unwrap()
             .get(key)
             .and_then(|s| s.home_agent_id.clone())
     }
 
     /// Truncate the history, keeping only the last N messages.
     pub fn truncate_history(&self, key: &str, keep_last: usize) {
-        if let Some(session) = self.sessions.write().unwrap().get_mut(key)
+        if let Some(session) = self.sessions.write().get_mut(key)
             && session.messages.len() > keep_last
         {
             let dropped = session.messages.len() - keep_last;
@@ -818,7 +810,7 @@ impl SessionStore {
         };
 
         let snapshot = {
-            let sessions = self.sessions.read().unwrap();
+            let sessions = self.sessions.read();
             match sessions.get(key) {
                 Some(s) => s.clone(),
                 None => return Ok(()),
@@ -876,10 +868,7 @@ impl SessionStore {
 
             match serde_json::from_str::<StoredSession>(&data) {
                 Ok(session) => {
-                    self.sessions
-                        .write()
-                        .unwrap()
-                        .insert(session.key.clone(), session);
+                    self.sessions.write().insert(session.key.clone(), session);
                     loaded += 1;
                 }
                 // BUG-20261115-021：损坏 sidecar 静默跳过 = 故障不可见（后续
@@ -904,10 +893,7 @@ impl SessionStore {
             };
             match serde_json::from_str::<StoredSession>(&data) {
                 Ok(session) => {
-                    self.sessions
-                        .write()
-                        .unwrap()
-                        .insert(session.key.clone(), session);
+                    self.sessions.write().insert(session.key.clone(), session);
                     loaded += 1;
                 }
                 // BUG-20261115-021 同款容忍语义（见平面臂）。
@@ -926,17 +912,17 @@ impl SessionStore {
     }
     /// Get the number of stored sessions.
     pub fn len(&self) -> usize {
-        self.sessions.read().unwrap().len()
+        self.sessions.read().len()
     }
 
     /// Check if the store is empty.
     pub fn is_empty(&self) -> bool {
-        self.sessions.read().unwrap().is_empty()
+        self.sessions.read().is_empty()
     }
 
     /// Check if a session exists.
     pub fn contains(&self, key: &str) -> bool {
-        self.sessions.read().unwrap().contains_key(key)
+        self.sessions.read().contains_key(key)
     }
 
     /// Whether a session FILE for `key` exists on disk, regardless of the
@@ -953,7 +939,7 @@ impl SessionStore {
 
     /// Remove a session from memory (does not delete from disk).
     pub fn remove(&self, key: &str) -> Option<StoredSession> {
-        self.sessions.write().unwrap().remove(key)
+        self.sessions.write().remove(key)
     }
 
     /// Delete a session completely: in-memory cache + on-disk
@@ -976,7 +962,7 @@ impl SessionStore {
     /// restoring doesn't need it). Returns whether the session was present
     /// in memory (same contract as [`Self::delete_session`]).
     pub fn detach_session(&self, key: &str) -> bool {
-        let existed = self.sessions.write().unwrap().remove(key).is_some();
+        let existed = self.sessions.write().remove(key).is_some();
 
         // sessions/{sanitize}.json (LLM context store)；v3 批次 1：双根候选
         // 全删（typed 树内 + 平面残留），零定形。
@@ -1014,7 +1000,7 @@ impl SessionStore {
     /// concurrent turns is a pre-existing race, unchanged here.
     pub fn clear_session(&self, key: &str) {
         // Drop the in-memory entry (next get_or_create rebuilds an empty one).
-        self.sessions.write().unwrap().remove(key);
+        self.sessions.write().remove(key);
         if let Some(dir) = &self.storage_dir {
             // v3 批次 1：双根候选全删（零定形）。
             for path in store_json_candidates(dir, key) {
@@ -1199,7 +1185,7 @@ impl SessionStore {
 
         // Drop in-memory cache entries.
         if !keys_to_drop.is_empty() {
-            let mut sessions = self.sessions.write().unwrap();
+            let mut sessions = self.sessions.write();
             for key in &keys_to_drop {
                 sessions.remove(key);
             }

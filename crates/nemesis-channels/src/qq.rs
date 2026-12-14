@@ -1005,6 +1005,10 @@ impl QQChannel {
             metadata.insert("message_id".to_string(), msg_id);
         }
         metadata.insert("chat_type".to_string(), "c2c".to_string());
+        // D4-A 批次一（R6110 立案，2026-12-14 用户裁决 A）：路由元数据契约履约：peer_kind/peer_id 路由元数据（telegram 参照契约）——C2C
+        // 私聊 direct（dm_scope Main 不动）。
+        metadata.insert("peer_kind".to_string(), "direct".to_string());
+        metadata.insert("peer_id".to_string(), sender_id.clone());
 
         let inbound = InboundMessage::user_ingress(
             "qq".to_string(),
@@ -1074,9 +1078,20 @@ impl QQChannel {
             metadata.insert("message_id".to_string(), msg_id);
         }
         if !group_id.is_empty() {
-            metadata.insert("group_openid".to_string(), group_id);
+            metadata.insert("group_openid".to_string(), group_id.clone());
         }
         metadata.insert("chat_type".to_string(), "group".to_string());
+        // D4-A 批次一（R6110 立案，2026-12-14 用户裁决 A）：路由元数据契约履约：peer_kind/peer_id 路由元数据（telegram 参照契约）——群聊
+        // 恒 per-peer（agent:qq:group:<group_openid>）不再塌缩互串。
+        metadata.insert("peer_kind".to_string(), "group".to_string());
+        metadata.insert(
+            "peer_id".to_string(),
+            if group_id.is_empty() {
+                chat_id.clone()
+            } else {
+                group_id.clone()
+            },
+        );
 
         let inbound = InboundMessage::user_ingress(
             "qq".to_string(),

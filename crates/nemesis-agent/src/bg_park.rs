@@ -20,8 +20,9 @@
 //! 时摘除；进程重启自然清零——park 是进程内概念，跨重启由 legacy
 //! 快照恢复路径接管（adapters 启动期诚实丢失注入 + estop 释放恢复）。
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use tokio::sync::oneshot;
 
@@ -79,7 +80,7 @@ impl ParkRegistry {
     /// spawn 闭包注册（**必须**在 `tokio::spawn` 之前，见模块头竞态
     /// 论证）。同 id 重复注册覆盖（理论不可达：task_id 含毫秒+计数器）。
     pub fn register(&self, task_id: &str, session_key: &str, chat_id: &str) {
-        let mut reg = self.0.lock().unwrap();
+        let mut reg = self.0.lock();
         reg.insert(
             task_id.to_string(),
             ParkSlot {
@@ -95,7 +96,7 @@ impl ParkRegistry {
     /// （异常装配）——调用方落回 marker 即返的旧世界形态，完成走
     /// legacy 快照续行。
     pub fn wait(&self, task_id: &str) -> Option<oneshot::Receiver<ParkParcel>> {
-        let mut reg = self.0.lock().unwrap();
+        let mut reg = self.0.lock();
         let slot = reg.get_mut(task_id)?;
         if slot.state != ParkState::Waiting {
             return None;
@@ -109,7 +110,7 @@ impl ParkRegistry {
     /// 恒 [`DeliverOutcome::CancelledNoResume`]——完成回灌不复活已
     /// 取消的任务。
     pub fn mark_cancelled(&self, task_id: &str) {
-        let mut reg = self.0.lock().unwrap();
+        let mut reg = self.0.lock();
         if let Some(slot) = reg.get_mut(task_id) {
             slot.state = ParkState::Cancelled;
             slot.tx = None;
@@ -121,7 +122,7 @@ impl ParkRegistry {
     /// WaiterGone 同样摘除（不再有人会等；任务结果改走 legacy 快照
     /// 续行）。
     pub fn deliver(&self, task_id: &str, parcel: ParkParcel) -> DeliverOutcome {
-        let mut reg = self.0.lock().unwrap();
+        let mut reg = self.0.lock();
         let Some(slot) = reg.get_mut(task_id) else {
             return DeliverOutcome::NotParked;
         };
@@ -160,7 +161,7 @@ impl ParkRegistry {
 
     /// 测试/诊断面：条目是否在场。
     pub fn contains(&self, task_id: &str) -> bool {
-        self.0.lock().unwrap().contains_key(task_id)
+        self.0.lock().contains_key(task_id)
     }
 }
 

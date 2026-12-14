@@ -426,3 +426,41 @@ fn split_message_leading_separator_no_empty_chunk() {
     let chunks2 = DiscordChannel::split_message(&long2, 2000);
     assert!(chunks2.iter().all(|c| !c.is_empty()));
 }
+// ---------------------------------------------------------------------------
+// D4-A 批次一（R6110 立案，2026-12-14 用户裁决 A）：peer_kind/peer_id 路由
+// 元数据契约履约回归——群聊恒 per-peer（session_key 含 peerID），私聊
+// direct（dm_scope Main 设计不动）。
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_peer_metadata_group_and_direct() {
+    let bot: std::sync::Arc<tokio::sync::RwLock<Option<String>>> =
+        std::sync::Arc::new(tokio::sync::RwLock::new(Some("bot-1".to_string())));
+
+    // 群消息（guild_id 在场）：peer=group+guild_id。
+    let group_msg = serde_json::json!({
+        "channel_id": "ch-1",
+        "id": "m-1",
+        "content": "hello",
+        "guild_id": "guild-77",
+        "author": {"id": "u-1", "username": "alice"}
+    });
+    let inbound = DiscordChannel::parse_gateway_message(&group_msg, &bot, &[])
+        .await
+        .expect("群消息应解析");
+    assert_eq!(inbound.metadata.get("peer_kind").unwrap(), "group");
+    assert_eq!(inbound.metadata.get("peer_id").unwrap(), "guild-77");
+
+    // DM（无 guild_id）：peer=direct+author。
+    let dm = serde_json::json!({
+        "channel_id": "dm-1",
+        "id": "m-2",
+        "content": "hi",
+        "author": {"id": "u-9", "username": "bob"}
+    });
+    let inbound2 = DiscordChannel::parse_gateway_message(&dm, &bot, &[])
+        .await
+        .expect("DM 应解析");
+    assert_eq!(inbound2.metadata.get("peer_kind").unwrap(), "direct");
+    assert_eq!(inbound2.metadata.get("peer_id").unwrap(), "u-9");
+}

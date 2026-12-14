@@ -450,3 +450,42 @@ fn b157_opcode_table_anchors_botgo_values() {
     assert_eq!(OP_HELLO, 10);
     assert_eq!(OP_HEARTBEAT_ACK, 11);
 }
+// ---------------------------------------------------------------------------
+// D4-A 批次一（R6110 立案，2026-12-14 用户裁决 A）：peer_kind/peer_id 路由
+// 元数据契约履约回归——群聊恒 per-peer（session_key 含 peerID），私聊
+// direct（dm_scope Main 设计不动）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_peer_metadata_c2c_and_group() {
+    // C2C 私聊：peer=direct+sender。
+    let (tx, mut rx) = broadcast::channel(256);
+    QQChannel::handle_c2c_message(
+        &serde_json::json!({
+            "content": "hello",
+            "id": "m-1",
+            "author": {"user_openid": "u-c2c"}
+        }),
+        &tx,
+        &[],
+    );
+    let inbound = rx.try_recv().unwrap();
+    assert_eq!(inbound.metadata.get("peer_kind").unwrap(), "direct");
+    assert_eq!(inbound.metadata.get("peer_id").unwrap(), "u-c2c");
+
+    // 群聊：peer=group+group_openid。
+    let (tx2, mut rx2) = broadcast::channel(256);
+    QQChannel::handle_group_message(
+        &serde_json::json!({
+            "content": "hi",
+            "id": "m-2",
+            "author": {"member_openid": "u-member"},
+            "group_openid": "g-openid-1"
+        }),
+        &tx2,
+        &[],
+    );
+    let inbound2 = rx2.try_recv().unwrap();
+    assert_eq!(inbound2.metadata.get("peer_kind").unwrap(), "group");
+    assert_eq!(inbound2.metadata.get("peer_id").unwrap(), "g-openid-1");
+}

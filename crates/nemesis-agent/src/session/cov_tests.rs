@@ -150,11 +150,11 @@ fn delete_and_clear_warn_when_json_path_is_directory() {
 
     store.get_or_create(key);
     assert!(store.delete_session(key), "in-memory entry existed");
-    assert!(!store.sessions.read().unwrap().contains_key(key));
+    assert!(!store.sessions.read().contains_key(key));
 
     store.get_or_create(key);
     store.clear_session(key);
-    assert!(!store.sessions.read().unwrap().contains_key(key));
+    assert!(!store.sessions.read().contains_key(key));
 }
 
 /// force_compress：短史（≤4）原样返回；长史压缩后 system+note+后半+末条。

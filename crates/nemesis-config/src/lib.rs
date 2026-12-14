@@ -450,6 +450,35 @@ impl Config {
     /// 该死旋钮一并删除：bool 全仓零读者，Go 蓝本兼容残留；sync 路由
     /// 单一真相源是 `sync_to`（web_init setup_sync_targets 消费）。
     pub fn post_process_for_compatibility(&mut self) {
+        // D3-b（R6048 升级兼容对账，2026-12-14 用户裁决）：陈旧模板默认值
+        // WARN 提示不搬家——历史模板把「当时的默认值」以显式键写进
+        // config.json，产品默认翻转后无迁移逻辑，存量安装停在旧行为
+        // （max_tool_iterations 旧默认正是「会话撞顶硬崩」根因形态；
+        // reject/queue 空态正是 concurrent_request_mode 默认翻 steer 的
+        // 原因）。检测到历史模板值只打 WARN（指出当前默认与建议值），
+        // 绝不改用户文件——用户显式改出的同值无法区分，一并提示是本方案
+        // 已知取舍。进程级一次闸：config mtime 周期重载反复走 post_process，
+        // 不闸 = WARN 刷屏（2026-12-03 配置周期盘读风暴先例）。
+        static STALE_ITERATIONS_WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        static STALE_MODE_WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        if matches!(self.agents.defaults.max_tool_iterations, 20 | 60 | 100)
+            && STALE_ITERATIONS_WARNED.set(()).is_ok()
+        {
+            warn!(
+                "[Config] agents.defaults.max_tool_iterations={} 是旧版模板的显式默认值（现产品默认 0=不限；显式非 0 时迭代闸到顶 grace+暂停）。若非刻意配置，建议改 0 或删除该键让默认生效（本提示每次启动至多一次，配置未被改动）",
+                self.agents.defaults.max_tool_iterations
+            );
+        }
+        if matches!(
+            self.agents.defaults.concurrent_request_mode.as_str(),
+            "reject" | "queue"
+        ) && STALE_MODE_WARNED.set(()).is_ok()
+        {
+            warn!(
+                "[Config] agents.defaults.concurrent_request_mode=\"{}\" 是旧版模板的显式默认值（现产品默认 steer=忙会话内联接纳新输入；reject/queue 空态曾致 UI 锁死在 stale 模式快照无自愈）。若非刻意配置，建议改 steer 或删除该键（本提示每次启动至多一次，配置未被改动）",
+                self.agents.defaults.concurrent_request_mode
+            );
+        }
         // autonomy=autonomous 前置要求 unlimited_mode=true——
         // 防「监察环自动重派开着、评审 FAIL 却转人工」的矛盾态。加载期矛盾
         // 诚实降级为 assisted + WARN（安全方向回退，网关不被一个旗标卡死——
@@ -1609,3 +1638,8 @@ mod defaults_consistency_tests;
 // raw 读面访问器与 overlay 镜像一致）回归网。
 #[cfg(test)]
 mod env_overlay_tests;
+
+// D3-b（R6048 升级兼容对账，2026-12-14 用户裁决 b）：陈旧模板默认值
+// WARN 不搬家——「不迁移用户文件」语义回归网。
+#[cfg(test)]
+mod stale_template_warn_tests;

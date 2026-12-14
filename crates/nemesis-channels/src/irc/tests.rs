@@ -957,3 +957,21 @@ async fn b019_start_stop_maintain_base_running_flag_and_guard_duplicate_start() 
     );
     assert!(!*ch.running.read());
 }
+// ---------------------------------------------------------------------------
+// D4-A 批次一（R6110 立案，2026-12-14 用户裁决 A）：peer_kind/peer_id 路由
+// 元数据契约履约回归——群聊恒 per-peer（session_key 含 peerID），私聊
+// direct（dm_scope Main 设计不动）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_peer_routing_metadata() {
+    // 频道消息：peer=group+频道名。
+    let m = IRCChannel::peer_routing_metadata(true, "#chan1");
+    assert_eq!(m.get("peer_kind").unwrap(), "group");
+    assert_eq!(m.get("peer_id").unwrap(), "#chan1");
+
+    // 私聊：peer=direct+发送者昵称。
+    let m2 = IRCChannel::peer_routing_metadata(false, "alice");
+    assert_eq!(m2.get("peer_kind").unwrap(), "direct");
+    assert_eq!(m2.get("peer_id").unwrap(), "alice");
+}

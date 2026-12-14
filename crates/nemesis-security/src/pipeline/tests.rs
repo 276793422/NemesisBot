@@ -3275,3 +3275,102 @@ async fn test_pipeline_chain_gate_resource_dimension_and_unconstrained_tool() {
     let (allowed, err) = plugin.execute(&inv_no_identity);
     assert!(allowed, "身份缺席时 resource 约束链条不适用，err={err:?}");
 }
+
+// ---------------------------------------------------------------------------
+// D2-a（R6027 立案，2026-12-14 用户裁决 a）：拦截事件纳入 Merkle 防篡改链
+// ——denied 漏斗（log_audit_event）一点接线覆盖全部拦截位点；放行路径
+// 既有语义零回归。
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_denied_event_recorded_into_audit_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = SecurityPlugin::new(SecurityPluginConfig {
+        enabled: true,
+        audit_chain_enabled: true,
+        audit_chain_path: Some(
+            dir.path()
+                .join("audit_chain.jsonl")
+                .to_string_lossy()
+                .to_string(),
+        ),
+        default_action: "allow".to_string(),
+        ..Default::default()
+    });
+    plugin.set_rules(
+        OperationType::FileRead,
+        vec![SecurityRule {
+            pattern: "/tmp/**".to_string(),
+            action: "deny".to_string(),
+            comment: "deny tmp".to_string(),
+            ..Default::default()
+        }],
+    );
+
+    // 臂 1：deny 规则拦截 → 拦截事件进防篡改链（decision=denied，
+    // policy 编进 reason，链校验过）。
+    let inv = ToolInvocation {
+        tool_name: "read_file".to_string(),
+        args: serde_json::json!({"path": "/tmp/test.txt"}),
+        user: "test".to_string(),
+        source: "cli".to_string(),
+        metadata: Default::default(),
+    };
+    let (allowed, _) = plugin.execute(&inv);
+    assert!(!allowed, "deny 规则必须拦截");
+
+    let chain = plugin.audit_chain().expect("审计链已启用");
+    let stored = chain.get_event(0).expect("拦截事件应落链可回读");
+    assert_eq!(stored.decision, "denied");
+    assert_eq!(stored.tool_name, "read_file");
+    assert!(
+        stored.reason.starts_with("abac: "),
+        "policy 应编进 reason 首段：{}",
+        stored.reason
+    );
+    assert!(chain.verify_range(0, 0).unwrap(), "拦截事件链校验");
+
+    // 臂 2：放行事件照常进链（既有语义零回归），双事件链校验通过。
+    let inv2 = ToolInvocation {
+        tool_name: "read_file".to_string(),
+        args: serde_json::json!({"path": "/home/test.txt"}),
+        user: "test".to_string(),
+        source: "cli".to_string(),
+        metadata: Default::default(),
+    };
+    let (allowed2, _) = plugin.execute(&inv2);
+    assert!(allowed2);
+    let stored2 = chain.get_event(1).expect("放行事件应落链");
+    assert_eq!(stored2.decision, "allowed");
+    assert!(chain.verify_range(0, 1).unwrap(), "双事件链校验");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_denied_event_chain_disabled_is_noop() {
+    // 链未启用：拦截照旧（返回 denied），无链面可写（诚实 no-op，
+    // 与放行路径同三态语义）。
+    let plugin = SecurityPlugin::new(SecurityPluginConfig {
+        enabled: true,
+        default_action: "allow".to_string(),
+        ..Default::default()
+    });
+    plugin.set_rules(
+        OperationType::FileRead,
+        vec![SecurityRule {
+            pattern: "/tmp/**".to_string(),
+            action: "deny".to_string(),
+            comment: "deny tmp".to_string(),
+            ..Default::default()
+        }],
+    );
+    let inv = ToolInvocation {
+        tool_name: "read_file".to_string(),
+        args: serde_json::json!({"path": "/tmp/test.txt"}),
+        user: "test".to_string(),
+        source: "cli".to_string(),
+        metadata: Default::default(),
+    };
+    let (allowed, _) = plugin.execute(&inv);
+    assert!(!allowed);
+    assert!(plugin.audit_chain().is_none(), "链未启用 = None");
+}

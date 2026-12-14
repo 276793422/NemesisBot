@@ -293,6 +293,23 @@ impl IRCChannel {
 
     /// Parses a PRIVMSG to extract (target, content).
     /// Format: "target:content" or "target content"
+    /// D4-A 批次一（R6110 立案，2026-12-14 用户裁决 A）：peer_kind/
+    /// peer_id 路由元数据构建（telegram 参照契约）——频道消息恒 per-peer
+    /// （agent:irc:group:<频道名>）不再塌缩 agent:main:main 互串；私聊
+    /// direct（dm_scope Main 不动）。纯函数单测直测。
+    fn peer_routing_metadata(
+        is_channel: bool,
+        chat_id: &str,
+    ) -> std::collections::HashMap<String, String> {
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(
+            "peer_kind".to_string(),
+            if is_channel { "group" } else { "direct" }.to_string(),
+        );
+        metadata.insert("peer_id".to_string(), chat_id.to_string());
+        metadata
+    }
+
     pub fn parse_privmsg(params: &str) -> Option<(&str, &str)> {
         let parts: Vec<&str> = params.splitn(2, " :").collect();
         if parts.len() < 2 {
@@ -572,8 +589,20 @@ impl IRCChannel {
                                                                 IRCChannel::irc_identity(target)
                                                             };
                                                         if base.handle_message(&sender) {
+                                                            // D4-A 批次一（R6110 立案，2026-12-14 用户裁决 A）：路由元数据契约履约：peer_kind/peer_id 路由元数据
+                                                            // （telegram 参照契约）——频道消息恒
+                                                            // per-peer（agent:irc:group:<频道名>）
+                                                            // 不再塌缩互串；私聊 direct（dm_scope
+                                                            // Main 不动）。IRC 频道 = '#'/'&' 头 target。
+                                                            // peer 元数据构建抽纯函数
+                                                            // （peer_routing_metadata，单测直测）。
+                                                            let metadata = IRCChannel::peer_routing_metadata(
+                                                                !target.eq_ignore_ascii_case(&current_nick),
+                                                                &chat_id,
+                                                            );
                                                             let inbound = InboundMessage::user_ingress(base.name().to_string(), sender.clone(), chat_id.clone(), content.to_string())
-                                                            .with_session_key(format!("irc:{chat_id}"));
+                                                            .with_session_key(format!("irc:{chat_id}"))
+                                                            .with_metadata_map(metadata);
                                                             if let Err(e) = bus_sender.send(inbound) {
                                                                 warn!(error = %e,
                                                                     "[IRCChannel] failed to publish inbound message");

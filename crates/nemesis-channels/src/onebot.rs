@@ -367,6 +367,36 @@ impl OneBotChannel {
     }
 
     /// Stores last message ID for a chat.
+    /// D4-A 批次一（R6110 立案，2026-12-14 用户裁决 A）：peer_kind/
+    /// peer_id 路由元数据构建（telegram 参照契约）——群聊恒 per-peer
+    /// （agent:onebot:group:<gid>）不再塌缩 agent:main:main 互串；私聊
+    /// peer_id=QQ 号（dm_scope Main 不动）。纯函数单测直测；group_id
+    /// 缺席（异常形态）回落 chat_id 保守。
+    fn peer_routing_metadata(
+        is_group: bool,
+        group_id: Option<&str>,
+        user_id: &str,
+        chat_id: &str,
+    ) -> std::collections::HashMap<String, String> {
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(
+            "peer_kind".to_string(),
+            if is_group { "group" } else { "direct" }.to_string(),
+        );
+        metadata.insert(
+            "peer_id".to_string(),
+            if is_group {
+                group_id
+                    .filter(|g| !g.is_empty())
+                    .unwrap_or(chat_id)
+                    .to_string()
+            } else {
+                user_id.to_string()
+            },
+        );
+        metadata
+    }
+
     pub fn store_last_message_id(&self, chat_id: &str, message_id: &str) {
         self.last_message_ids
             .insert(chat_id.to_string(), message_id.to_string());
@@ -635,13 +665,26 @@ impl Channel for OneBotChannel {
                         last_message_ids.insert(chat_id.clone(), message_id);
                     }
 
+                    // D4-A 批次一（R6110 立案，2026-12-14 用户裁决 A）：路由元数据契约履约：peer_kind/peer_id 路由元数据（telegram 参照
+                    // 契约）——群聊恒 per-peer（agent:onebot:group:<gid>）
+                    // 不再塌缩 agent:main:main 互串；私聊 peer_id=QQ 号
+                    // （dm_scope Main 不动）。
+                    // peer 元数据构建抽纯函数（peer_routing_metadata，
+                    // 单测直测；telegram 参照契约，D4-A 批次一）。
+                    let metadata = Self::peer_routing_metadata(
+                        is_group,
+                        group_id.as_deref(),
+                        &user_id,
+                        &chat_id,
+                    );
                     let inbound = InboundMessage::user_ingress(
                         "onebot".to_string(),
                         user_id,
                         chat_id.clone(),
                         content,
                     )
-                    .with_session_key(chat_id);
+                    .with_session_key(chat_id)
+                    .with_metadata_map(metadata);
 
                     if let Err(e) = bus.send(inbound) {
                         warn!("[OneBotChannel] failed to publish inbound message to bus: {e}");

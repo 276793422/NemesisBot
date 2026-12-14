@@ -576,3 +576,41 @@ fn b121_binary_garbage_frame_skipped_not_silent_success() {
         "垃圾帧不得发布（但必须走 warn 臂留痕，不可静默假成功）"
     );
 }
+// ---------------------------------------------------------------------------
+// D4-A 批次一（R6110 立案，2026-12-14 用户裁决 A）：peer_kind/peer_id 路由
+// 元数据契约履约回归——群聊恒 per-peer（session_key 含 peerID），私聊
+// direct（dm_scope Main 设计不动）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_peer_metadata_group_and_direct() {
+    let mk = |chat_type: &str, event_id: &str| {
+        serde_json::json!({
+            "header": {"event_id": event_id, "event_type": "im.message.receive_v1"},
+            "event": {
+                "message": {
+                    "chat_id": "oc_group_1",
+                    "message_id": "om_1",
+                    "message_type": "text",
+                    "content": "{\"text\":\"hello\"}",
+                    "chat_type": chat_type
+                },
+                "sender": {"sender_id": {"user_id": "u123", "open_id": "ou456"}}
+            }
+        })
+    };
+
+    // 群聊：peer=group+chat_id（恒 per-peer，不再塌缩 main）。
+    let (tx, mut rx) = broadcast::channel(256);
+    FeishuChannel::parse_and_publish_event(&mk("group", "evt_g"), &tx, &[], &EventDedup::new());
+    let inbound = rx.try_recv().unwrap();
+    assert_eq!(inbound.metadata.get("peer_kind").unwrap(), "group");
+    assert_eq!(inbound.metadata.get("peer_id").unwrap(), "oc_group_1");
+
+    // 私聊：peer=direct+sender_id（dm_scope Main 设计不动）。
+    let (tx2, mut rx2) = broadcast::channel(256);
+    FeishuChannel::parse_and_publish_event(&mk("p2p", "evt_d"), &tx2, &[], &EventDedup::new());
+    let inbound2 = rx2.try_recv().unwrap();
+    assert_eq!(inbound2.metadata.get("peer_kind").unwrap(), "direct");
+    assert_eq!(inbound2.metadata.get("peer_id").unwrap(), "u123");
+}

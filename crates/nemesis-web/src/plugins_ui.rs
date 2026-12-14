@@ -27,6 +27,14 @@
 //! - 凭据查询 [`credential_plugin`] 是精确匹配（uuid v4 空间），空/坏值
 //!   恒 None——引导态 dashboard verify 与它无交互（registry 先查仅加速
 //!   命中，不改变 dashboard 臂语义）。
+//!
+//! 信任模型边界（2026-12-14 用户裁决 D5-A，对齐开发计划「同源信任面·如实
+//! 声明」既有裁决）：插件页 iframe 为 `allow-scripts allow-same-origin`
+//! 同源形态——同源页 JS 可直读 dashboard localStorage 令牌/cookie，即
+//! **插件页实际可达 dashboard 全权主体**。本模块的作用域凭据/命令面过滤/
+//! 票据一次性是**纵深防御**（收敛 WS 命令面与子资源闸的常规路径），不是
+//! 信任边界；真正的信任边界 = 插件签名 + 安装门（原生 DLL 装载即进程
+//! 任意代码）。本注记为诚实声明，不做遮掩。
 
 use std::collections::HashMap;
 use std::future::Future;
