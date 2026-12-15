@@ -172,9 +172,12 @@ pub extern "C" fn Run() {
 
     let box_name = env_var("NEMESISBOT_EVAL_BOX").unwrap_or_else(|| "NemesisEvalBox".to_string());
     let events_path = env_var("NEMESISBOT_EVAL_EVENTS_FILE");
-    let sbiedll = env_var("NEMESISBOT_EVAL_SBIEDLL").unwrap_or_else(|| {
-        String::from(r"C:\AI\NemesisBot\NemesisBot_Rust\bin\bin_windows\.nemesisbot\workspace\tools\sandboxie\runtime\SbieDll.dll")
-    });
+    // BUG-20261216-004：缺省路径原为目录迁移+改名双历劫的陈迹
+    // （C:\AI\NemesisBot\NemesisBot_Rust\ 双嵌套在任何现役检出布局都不存在）
+    // ——缺席 env 硬造一个必然失败的路径再报「加载失败」是误诊引导。生产链
+    // （eval 命令进程）恒设此 env；链外手工调试 = 配置缺席，按模块自身
+    // 退码语义诚实走 10（env/config error），与 EVENTS_FILE 臂对称。
+    let sbiedll = env_var("NEMESISBOT_EVAL_SBIEDLL");
     let timeout_secs: u64 = env_var("NEMESISBOT_EVAL_TIMEOUT_SECS")
         .and_then(|s| s.parse().ok())
         .unwrap_or(1800); // 30 min fuse by default
@@ -191,7 +194,15 @@ pub extern "C" fn Run() {
         let diag = std::env::temp_dir().join("eval_monitor_dll_diag.txt");
         let _ = std::fs::write(
             &diag,
-            format!("missing NEMESISBOT_EVAL_EVENTS_FILE env\nbox={box_name}\nsbiedll={sbiedll}\n"),
+            format!("missing NEMESISBOT_EVAL_EVENTS_FILE env\nbox={box_name}\nsbiedll={}\n", sbiedll.as_deref().unwrap_or("<unset>")),
+        );
+        unsafe { ExitProcess(10) }
+    };
+    let Some(sbiedll) = sbiedll else {
+        let diag = std::env::temp_dir().join("eval_monitor_dll_diag.txt");
+        let _ = std::fs::write(
+            &diag,
+            format!("missing NEMESISBOT_EVAL_SBIEDLL env\nbox={box_name}\n"),
         );
         unsafe { ExitProcess(10) }
     };
