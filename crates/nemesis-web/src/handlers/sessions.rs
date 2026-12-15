@@ -232,8 +232,10 @@ impl ModuleHandler for SessionsHandler {
             "snooze" => {
                 // （2026-10-18 snooze） 暂停会话到指定时刻（相对秒或
                 // RFC3339）。幂等 upsert（重复 snooze = 改期）；到期由
-                // gateway snooze sweeper 摘标记 + 注入恢复 system 行。期间
-                // 消息照常处理——snooze 只是 UI 标记 + 到期唤醒语义。
+                // gateway snooze sweeper 摘标记 + 注入恢复 system 行。
+                // 期间用户消息不处理而是排队（admission snooze 闸 →
+                // pending sidecar + 💤 诚实回执），唤醒重放投递（旧
+                // 「照常处理」说法已废，BUG-20261215-009）。
                 let d = data.as_ref().ok_or_else(|| "missing data".to_string())?;
                 let session_id = d
                     .get("session_id")
