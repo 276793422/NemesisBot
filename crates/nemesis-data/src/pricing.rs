@@ -66,6 +66,14 @@ pub struct PricingTable {
     by_id: HashMap<String, usize>,
     /// alias → index into `entries`.
     by_alias: HashMap<String, usize>,
+    /// 复合 `model_id` 的裸尾段（最后一段 `/` 后）→ index（`or_insert`
+    /// 首占定序，与 `PricingStore::Layers::rebuild` 的 custom/downloaded
+    /// 条目侧 bare 索引同语义同定序——BUG-20261215-016）。缺它时裸名查
+    /// 询（账本 provider 归一形态，BUG-20261214-001 根因注记确立）对
+    /// 复合 LiteLLM id（内嵌快照 84% 复合、1876 条复合-only）恒 miss
+    /// → 兜底层静默 0.0——001 只修了 custom/downloaded 两层，本层兜底
+    /// 臂漏网。
+    by_bare_tail: HashMap<String, usize>,
 }
 
 impl PricingTable {
@@ -75,21 +83,33 @@ impl PricingTable {
         // 只可能是 build.rs 产出了坏文件——编译期即panic暴露，不留到运行时。
         let parsed = crate::parse_litellm_json(PRICES_JSON)
             .expect("embedded model_prices_embedded.json is valid");
-        let mut entries = Vec::with_capacity(parsed.len());
+        Self::from_entries(parsed)
+    }
+
+    /// 索引构建单一真相源（内嵌装载与测试构造共用）。
+    fn from_entries(entries: Vec<ModelPricing>) -> Self {
         let mut by_id = HashMap::new();
         let mut by_alias = HashMap::new();
-        for entry in parsed {
-            let idx = entries.len();
+        let mut by_bare_tail = HashMap::new();
+        for (idx, entry) in entries.iter().enumerate() {
             by_id.insert(entry.model_id.clone(), idx);
             for alias in &entry.aliases {
                 by_alias.insert(alias.clone(), idx);
             }
-            entries.push(entry);
+            let bare = entry
+                .model_id
+                .rsplit('/')
+                .next()
+                .unwrap_or(entry.model_id.as_str());
+            if bare != entry.model_id.as_str() {
+                by_bare_tail.entry(bare.to_string()).or_insert(idx);
+            }
         }
         Self {
             entries,
             by_id,
             by_alias,
+            by_bare_tail,
         }
     }
 
@@ -100,6 +120,7 @@ impl PricingTable {
             entries: Vec::new(),
             by_id: HashMap::new(),
             by_alias: HashMap::new(),
+            by_bare_tail: HashMap::new(),
         }
     }
 
@@ -120,7 +141,12 @@ impl PricingTable {
     /// 3. bare suffix after the last `/` against `model_id` (handles our
     ///    `provider/model` config names — `deepseek/deepseek-chat` →
     ///    `deepseek-chat`, `zhipu/glm-4.7` → `glm-4.7`);
-    /// 4. bare suffix against aliases.
+    /// 4. bare suffix against aliases;
+    /// 5. bare query against composite-id entries' bare tail
+    ///    (`azure/gpt-35-turbo` hit by `gpt-35-turbo` — entries-side
+    ///    bare-suffix, 对齐 PricingStore 下载层的同款索引
+    ///    （BUG-20261214-001），本层兜底臂漏网由 BUG-20261215-016 补齐）;
+    /// 6. bare-tail suffix of the query against entry bare tails.
     pub fn lookup(&self, model: &str) -> Option<&ModelPricing> {
         let m = model.trim();
         if m.is_empty() {
@@ -137,6 +163,14 @@ impl PricingTable {
             return Some(&self.entries[i]);
         }
         if let Some(&i) = self.by_alias.get(bare) {
+            return Some(&self.entries[i]);
+        }
+        if let Some(&i) = self.by_bare_tail.get(m) {
+            return Some(&self.entries[i]);
+        }
+        if m != bare
+            && let Some(&i) = self.by_bare_tail.get(bare)
+        {
             return Some(&self.entries[i]);
         }
         None

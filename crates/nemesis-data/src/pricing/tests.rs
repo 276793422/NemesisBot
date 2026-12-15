@@ -178,6 +178,7 @@ fn cost_from_pricing_synthetic_entry() {
         entries: Vec::new(),
         by_id: HashMap::new(),
         by_alias: HashMap::new(),
+        by_bare_tail: HashMap::new(),
     };
     table.entries.push(p.clone());
     table.by_id.insert(p.model_id.clone(), 0);
