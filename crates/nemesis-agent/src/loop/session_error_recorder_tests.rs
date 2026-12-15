@@ -360,3 +360,160 @@ fn reopen_repairs_torn_tail_next_record_stays_parseable() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// 删除级联（BUG-20261215-013）：forget_session_in 按 sid 过滤重写
+// ---------------------------------------------------------------------------
+
+/// 手工落一行 episode 形态 JSON（绕开记录器，自由控制 sid/撕裂行）。
+fn plant_line(dir: &std::path::Path, day: &str, sid: Option<&str>, trace: &str) {
+    let line = serde_json::json!({
+        "kind": "occurrence",
+        "trace_id": trace,
+        "sid": sid,
+    });
+    use std::io::Write;
+    std::fs::create_dir_all(dir).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("{day}.jsonl")))
+        .unwrap();
+    writeln!(f, "{line}").unwrap();
+}
+
+#[test]
+fn forget_session_removes_target_keeps_others() {
+    let dir = temp_dir("forget-mixed");
+    plant_line(
+        &dir,
+        "2026-12-15",
+        Some("agent:main:session:s-del"),
+        "t-del",
+    );
+    plant_line(
+        &dir,
+        "2026-12-15",
+        Some("agent:main:session:s-keep"),
+        "t-keep",
+    );
+    // outcome 行无 sid（trace_id 关联）——不得被误删
+    plant_line(&dir, "2026-12-15", None, "t-keep");
+
+    let removed = SessionErrorRecorder::forget_session_in(&dir, "agent:main:session:s-del");
+    assert_eq!(removed, 1, "只删目标 sid 的行");
+
+    let remain = read_lines(&dir);
+    assert_eq!(remain.len(), 2, "其他 sid occurrence + 别家无 sid 行幸存");
+    assert_eq!(remain[0]["sid"], "agent:main:session:s-keep");
+    assert_eq!(remain[1]["trace_id"], "t-keep");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forget_session_all_lines_removed_drops_day_file() {
+    let dir = temp_dir("forget-all");
+    plant_line(&dir, "2026-12-15", Some("agent:main:session:s1"), "t1");
+    let file = dir.join("2026-12-15.jsonl");
+    assert!(file.exists());
+
+    let removed = SessionErrorRecorder::forget_session_in(&dir, "agent:main:session:s1");
+    assert_eq!(removed, 1);
+    assert!(!file.exists(), "全部行属于被删会话：空日文件直接摘除");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forget_session_keeps_unparsable_lines_and_clean_files() {
+    let dir = temp_dir("forget-torn");
+    std::fs::create_dir_all(&dir).unwrap();
+    // 撕裂/非 JSON 行（fail-safe 留存）+ 目标行
+    std::fs::write(
+        dir.join("2026-12-15.jsonl"),
+        "not-a-json-line\n{\"kind\":\"occurrence\",\"sid\":\"agent:main:session:s1\"}\n",
+    )
+    .unwrap();
+    // clean 文件（无目标 sid）——零改写
+    plant_line(&dir, "2026-12-14", Some("agent:main:session:other"), "t2");
+
+    let removed = SessionErrorRecorder::forget_session_in(&dir, "agent:main:session:s1");
+    assert_eq!(removed, 1);
+
+    let today = std::fs::read_to_string(dir.join("2026-12-15.jsonl")).unwrap();
+    assert!(
+        today.contains("not-a-json-line"),
+        "解析失败行 fail-safe 保留"
+    );
+    assert!(!today.contains("\"s1\""), "目标行已摘除");
+    assert!(dir.join("2026-12-14.jsonl").exists(), "clean 文件在场");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forget_session_absent_dir_is_zero() {
+    let dir = temp_dir("forget-absent");
+    assert_eq!(
+        SessionErrorRecorder::forget_session_in(&dir, "agent:main:session:s1"),
+        0
+    );
+}
+
+/// outcome 行无 sid、仅 trace_id = `{session_key}-{nanos}`——级联按
+/// trace_id 内嵌键同清（终局文案也是被删会话内容，漏清 = 幸存者）。
+#[test]
+fn forget_session_drops_outcome_lines_via_trace_id() {
+    let dir = temp_dir("forget-outcome");
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = "agent:main:session:s-del";
+    // occurrence（带 sid）+ outcome（无 sid，trace_id 内嵌键）
+    plant_line(
+        &dir,
+        "2026-12-15",
+        Some(key),
+        &format!("{key}-1797330159328565600"),
+    );
+    plant_line(
+        &dir,
+        "2026-12-15",
+        None,
+        &format!("{key}-1797330159328565600"),
+    );
+    // 补 outcome 专属字段（plant_line 落的是 occurrence 形态，这里重写为 outcome 形态）
+    let lines: Vec<String> = std::fs::read_to_string(dir.join("2026-12-15.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| l.to_string())
+        .collect();
+    let outcome_line = serde_json::json!({
+        "kind": "outcome",
+        "trace_id": format!("{key}-1797330159328565600"),
+        "outcome": {"terminal": "transient_exhausted", "retries": 3}
+    });
+    let mut body = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        if v["kind"] == "occurrence" && v["sid"] == key {
+            body.push_str(l);
+        } else if i == lines.len() - 1 {
+            body.push_str(&outcome_line.to_string());
+        } else {
+            body.push_str(l);
+        }
+        body.push('\n');
+    }
+    std::fs::write(dir.join("2026-12-15.jsonl"), body).unwrap();
+    // 别家 outcome（trace_id 不含目标键）幸存
+    plant_line(&dir, "2026-12-15", None, "agent:main:session:s-other-999");
+
+    let removed = SessionErrorRecorder::forget_session_in(&dir, key);
+    assert_eq!(removed, 2, "occurrence + outcome 两行同清");
+
+    let remain = read_lines(&dir);
+    assert_eq!(remain.len(), 1, "只剩别家 outcome");
+    assert_eq!(remain[0]["trace_id"], "agent:main:session:s-other-999");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

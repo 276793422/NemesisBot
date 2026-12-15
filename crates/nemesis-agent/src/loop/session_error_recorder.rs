@@ -24,10 +24,16 @@ use super::llm_types::{LlmMessage, LlmResponse};
 /// 全局单例（先到先得；gateway/run/acp 三入口 init 同一 workspace 语义）。
 static GLOBAL: OnceLock<SessionErrorRecorder> = OnceLock::new();
 
+/// 记录目录单一真相源（init 与删除级联同源——chat_trash 软删/purge 级联
+/// 清本会话 episode 行时不得自行拼路径）。
+pub fn dir_for(workspace: &std::path::Path) -> PathBuf {
+    workspace.join("logs").join("session_errors")
+}
+
 /// 装配点入口（gateway ctx / run / acp 三处同源调用）。
 /// `workspace` = 工作区根（记录落 `<workspace>/logs/session_errors/`）。
 pub fn init(workspace: PathBuf, enabled: bool) {
-    let dir = workspace.join("logs").join("session_errors");
+    let dir = dir_for(&workspace);
     let _ = GLOBAL.set(SessionErrorRecorder::new(dir, enabled));
 }
 
@@ -269,6 +275,29 @@ impl SessionErrorRecorder {
         self.enabled
     }
 
+    /// 删除级联（BUG-20261215-013）：按 sid 过滤本目录全部按日 jsonl 中的
+    /// episode 行并原子重写，返回删除的行数。语义对齐 capture 跟随删
+    /// （chat_trash：「会话内容的副本，隐私清理语义下软删必须同步清」）——
+    /// episode 行含全量对话快照（messages+tool_defs），比 capture 的工具
+    /// 证据更敏感。不是 TTL 自动清理（交付报告 line 82 的 v1 递延面不动），
+    /// 是删除事件驱动的隐私清理。clean 文件零改写；解析失败的行保留
+    /// （fail-safe 留存，下次 open 撕裂尾修复接管）；记录器写句柄无需协调
+    /// （append 语义下外部截断后后续追加落新 EOF，重开时撕裂尾修复兜底）。
+    pub fn forget_session_in(dir: &std::path::Path, sid: &str) -> usize {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        let mut files: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        files.sort();
+        for f in files {
+            if f.extension().is_some_and(|x| x == "jsonl") {
+                removed += forget_session_file(&f, sid);
+            }
+        }
+        removed
+    }
+
     pub fn record_occurrence(
         &self,
         sid: &str,
@@ -400,6 +429,57 @@ impl SessionErrorRecorder {
             );
             st.file = None;
         }
+    }
+}
+
+/// 单文件 sid 行过滤重写（[`SessionErrorRecorder::forget_session_in`] 的
+/// 载体；纯函数便于测试）。返回删除行数；零命中零改写（clean 文件不动
+/// mtime——TTL 清扫按 mtime 判过期，无谓触碰会推迟真实过期点）；解析失败
+/// 行原样保留。
+fn forget_session_file(path: &std::path::Path, sid: &str) -> usize {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    let mut kept = Vec::with_capacity(16);
+    let mut removed = 0usize;
+    for line in raw.split('\n') {
+        let t = line.strip_suffix('\r').unwrap_or(line);
+        if t.is_empty() {
+            continue;
+        }
+        // 目标会话行两形态：occurrence 带 sid（精确等值）；outcome 无 sid、
+        // 仅 trace_id = `{session_key}-{nanos}`（内嵌完整键，contains 命中）。
+        // 两者都是被删会话的内容（outcome 的 outbound 是该会话的终局文案），
+        // 级联必须同清——只按 sid 过滤会把 outcome 行漏成幸存者。
+        let drop = serde_json::from_str::<serde_json::Value>(t)
+            .ok()
+            .map(|v| {
+                v.get("sid").and_then(|s| s.as_str()) == Some(sid)
+                    || v.get("trace_id")
+                        .and_then(|s| s.as_str())
+                        .is_some_and(|tid| tid.contains(sid))
+            })
+            .unwrap_or(false);
+        if drop {
+            removed += 1;
+        } else {
+            kept.push(t.to_string());
+        }
+    }
+    if removed == 0 {
+        return 0;
+    }
+    if kept.is_empty() {
+        // 全部行都属于被删会话：空日文件直接摘除（零 episode 残留）
+        let gone = matches!(nemesis_utils::fsutil::remove_file_retry(path), Ok(()));
+        return if gone { removed } else { 0 };
+    }
+    let mut out = kept.join("\n");
+    out.push('\n');
+    if nemesis_utils::write_file_atomic(&path.to_string_lossy(), out.as_bytes(), 0o600).is_ok() {
+        removed
+    } else {
+        0
     }
 }
 

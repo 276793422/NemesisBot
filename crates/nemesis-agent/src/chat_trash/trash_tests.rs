@@ -1825,3 +1825,110 @@ fn restore_renamed_lands_pending_on_new_key() {
     assert!(dst.is_file(), "改名恢复 pending 落新键 dest");
     assert!(std::fs::read_to_string(dst).unwrap().contains("排队"));
 }
+
+// ---------------------------------------------------------------------------
+// 会话错误记录级联（BUG-20261215-013）：软删/purge 隐私清理
+// ---------------------------------------------------------------------------
+
+/// 工作区级 session_errors 账本落一行 episode（目录 = dir_for(workspace)，
+/// 与记录器 init/级联同源）。
+fn put_se_line(t: &TempTrash, key: &str, trace: &str) {
+    use crate::r#loop::session_error_recorder;
+    let dir = session_error_recorder::dir_for(&t.root);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("2026-12-15.jsonl"))
+        .unwrap();
+    use std::io::Write;
+    writeln!(
+        f,
+        "{}",
+        serde_json::json!({"kind": "occurrence", "trace_id": trace, "sid": key})
+    )
+    .unwrap();
+}
+
+fn se_line_count(t: &TempTrash) -> usize {
+    use crate::r#loop::session_error_recorder;
+    let dir = session_error_recorder::dir_for(&t.root);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut n = 0usize;
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "jsonl") {
+            let raw = std::fs::read_to_string(&p).unwrap_or_default();
+            n += raw.lines().filter(|l| !l.trim().is_empty()).count();
+        }
+    }
+    n
+}
+
+/// 平面软删：目标会话 episode 行级联摘除，其他会话行幸存。
+#[test]
+fn soft_delete_cascades_session_error_lines() {
+    let t = TempTrash::new("se-flat");
+    let key = make_session(&t, "seflat", "会话错误级联", &["问"]);
+    let other = make_session(&t, "seother", "别家", &["问"]);
+    put_se_line(&t, &key, "trace-del");
+    put_se_line(&t, &key, "trace-del-2");
+    put_se_line(&t, &other, "trace-keep");
+    assert_eq!(se_line_count(&t), 3);
+
+    trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+
+    assert_eq!(se_line_count(&t), 1, "目标会话两行摘除、别家会话一行幸存");
+    let raw = std::fs::read_to_string(
+        crate::r#loop::session_error_recorder::dir_for(&t.root).join("2026-12-15.jsonl"),
+    )
+    .unwrap();
+    assert!(raw.contains("trace-keep"), "幸存行在案");
+    assert!(!raw.contains("trace-del"), "被删会话行不在案");
+}
+
+/// 整树软删：session_errors 不随树（工作区级按日文件）——同样级联摘除。
+#[test]
+fn tree_soft_delete_cascades_session_error_lines() {
+    let t = TempTrash::new("se-tree");
+    let (key, _hid) = make_tree_session(&t, "setree", "整树级联", Some("project"));
+    put_se_line(&t, &key, "trace-tree");
+    assert_eq!(se_line_count(&t), 1);
+
+    trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+
+    assert_eq!(se_line_count(&t), 0, "树形态软删同样级联（账本不在树内）");
+}
+
+/// purge 兜存量：级联上线前软删的残留行（软删后手工补摆模拟），
+/// purge = 硬删归零（非转世守卫下）。
+#[test]
+fn purge_removes_legacy_session_error_lines() {
+    let t = TempTrash::new("se-purge");
+    let key = make_session(&t, "sepg", "存量兜底", &["问"]);
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    // 软删级联已清零；补摆 = 级联上线前的存量残留形态
+    put_se_line(&t, &key, "trace-legacy");
+    assert_eq!(se_line_count(&t), 1);
+
+    trash_purge_in(&t.loc, &entry).unwrap();
+
+    assert_eq!(se_line_count(&t), 0, "purge 兜清存量残留");
+}
+
+/// 转世守卫：键被新会话复用时，purge 旧条目不得清新会话的 episode 行。
+#[test]
+fn purge_reincarnated_keeps_session_error_lines() {
+    let t = TempTrash::new("se-rein");
+    let key = make_session(&t, "serein", "旧纪元", &["问"]);
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    // 键复用：同键新会话在世 + 其 episode 行在账
+    let _again = make_session(&t, "serein", "新纪元", &["新问"]);
+    put_se_line(&t, &key, "trace-new");
+
+    trash_purge_in(&t.loc, &entry).unwrap();
+
+    assert_eq!(se_line_count(&t), 1, "转世守卫：新会话行幸存");
+}

@@ -723,6 +723,17 @@ pub fn trash_chat_log_in(
     // 同进同出，语义翻转）。
     crate::capture_sink::remove_capture_at(&loc.capture_root, session_key);
 
+    // 会话错误记录跟随删（BUG-20261215-013）：episode 行含全量对话快照
+    // （messages+tool_defs），比 capture 的工具证据更敏感——同隐私清理
+    // 语义（「会话内容的副本，软删必须同步清」）级联过滤。目录按 workspace
+    // 真相源寻址（dir_for），与会话形态无关（平面/整树都落工作区级按日
+    // 文件，故整树臂同样级联——树内随树进站的翻转语义不适用）。失败
+    // fail-open（行留存交后续删除/purge 重试），不影响软删主流程。
+    crate::r#loop::session_error_recorder::SessionErrorRecorder::forget_session_in(
+        &crate::r#loop::session_error_recorder::dir_for(&loc.workspace),
+        session_key,
+    );
+
     // 返回实际占位条目名：同毫秒双删时第二删落在 `name-2` 槽位，返回循环前
     // 的 `name` 会让调用方拿到第一删的名字——按名 purge/restore 会误指前删
     //（CI Linux 快机同毫秒实证，Windows 慢盘天然跨毫秒测不出来）。
@@ -871,6 +882,12 @@ fn trash_chat_log_tree_in(
     // 整树形态显式翻转面（不做什么也是语义）：ledger / capture 都在树内
     // 随树进站、恢复随树回带（平面形态 = ledger 摘除不回带 / capture 直接
     // 删）。报文 llm/ 同树生死（新②：树内资产不单独设 TTL）。
+    // 例外：会话错误记录不在树内（工作区级按日文件，BUG-20261215-013）——
+    // 隐私清理语义与形态无关，整树软删同样级联过滤。
+    crate::r#loop::session_error_recorder::SessionErrorRecorder::forget_session_in(
+        &crate::r#loop::session_error_recorder::dir_for(&loc.workspace),
+        session_key,
+    );
 
     Ok(Some(
         entry
@@ -1556,6 +1573,14 @@ pub fn trash_purge_in(loc: &TrashLocations, entry: &str) -> Result<(), String> {
                 nemesis_utils::fsutil::remove_file_retry(&live_todo)
                     .map_err(|e| format!("清理 live todo 失败（条目保留可重试）: {e}"))?;
             }
+            // 会话错误记录跟随 purge（BUG-20261215-013）：软删级联（同
+            // BUG）已清新删会话；本臂兜住「级联上线前软删的存量条目」——
+            // purge = 用户硬删，全部会话内容面在此归零，episode 行不例外。
+            // 转世守卫同 live todo（键被复用时行归属新会话，不得清）。
+            crate::r#loop::session_error_recorder::SessionErrorRecorder::forget_session_in(
+                &crate::r#loop::session_error_recorder::dir_for(&loc.workspace),
+                original_key,
+            );
         }
     }
     nemesis_utils::fsutil::remove_dir_all_retry(&entry_dir)
