@@ -6653,6 +6653,15 @@ impl Engine {
         }
     }
 
+    /// 探活期望前缀（5 个完整 b64 组 = 15 字节组边界对齐——第 16 字节跨组
+    /// 不齐，直接比 22 字符确定性假阴性）。BUG-20261216-006：渲染不足 15
+    /// 字节时 b64 短于 20 字符——固定切片越界 panic（写入命令已发出后才
+    /// 炸）；钳位取全量 b64，探活语义不变（目标侧读回 = 全文件 b64）。
+    fn probe_expect_prefix(b64: &str) -> &str {
+        let want = BD_PROBE_BYTES / 3 * 4;
+        &b64[..b64.len().min(want)]
+    }
+
     /// 落点评估（bd_site_eval 臂）：机械规则扫侦察快照 file_lines（目录由
     /// 文件相对路径前缀推导），webroot/可写面/临时面三类候选排序输出——
     /// 纯机械零 LLM。候选是「部署参考位」不是「已验证可写」——真实可写性
@@ -6814,7 +6823,7 @@ impl Engine {
         // 16 字节跨组不齐（全量 b64 的第 21-22 字符混入第 17 字节高位，
         // 与单独编码 16 字节的补零位不同），直接比 22 字符会确定性假阴性；
         // sh 侧 GNU base64 单行输出。
-        let expect = &b64[..(BD_PROBE_BYTES / 3 * 4)];
+        let expect = Self::probe_expect_prefix(&b64); // BUG-20261216-006：钳位防微小模板切片越界
         let pr = match self.entry_exec(entry_id, &probe_cmd, timeout_secs, None) {
             Ok(v) => v,
             Err(e) => {

@@ -8316,6 +8316,35 @@ fn bd_deploy_e2e_write_probe_and_rejects() {
     assert!(e.contains("急停"), "{e}");
 }
 
+/// BUG-20261216-006：微小模板（渲染 <15 字节）→ 探活期望前缀固定 20 字符
+/// 切片越界 panic（&b64[..20] 直切，写入命令已发出后才炸）。修后钳位 =
+/// 渲染不足取全量 b64，探活语义不变（目标侧读回 = 全文件 b64）。
+#[test]
+fn bd_deploy_tiny_template_probe_expect_clamped_no_panic() {
+    use base64::Engine as _;
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let tmpl = "{pass}";
+    let lang_root = env.config_dir.join("language").join("tiny");
+    std::fs::create_dir_all(&lang_root).unwrap();
+    std::fs::write(lang_root.join("bd.tmpl"), tmpl).unwrap();
+    let t = engine.target_add("TeamA", "10.0.0.7").unwrap();
+    let pass = "gcab"; // 渲染 = "gcab"（4 字节）→ b64 8 字符 < 20
+    let rendered = tmpl.replace("{pass}", pass);
+    assert!(rendered.len() < 15, "前置：渲染不足 15 字节");
+    // 目标侧读回 = 全文件 b64（head -c 16 读到全部 4 字节）。
+    let probe_echo = base64::engine::general_purpose::STANDARD.encode(rendered.as_bytes());
+    let body = format!("OUT {probe_echo} END");
+    let (url, srv) = spawn_exec_endpoint(2, body);
+    let eid = add_exec_entry(&engine, &t.target_id, &url);
+    let v = engine
+        .bd_deploy(&eid, "tiny", "/tmp/gc.php", pass, None, None)
+        .unwrap();
+    assert_eq!(v["write_code"], 200);
+    assert_eq!(v["probe_ok"], true, "{v}");
+    srv.join().unwrap();
+}
+
 /// 缴获利用候选：LLM 臂（lane=small 提示词 + 候选解析 + 模型署名注记）/
 /// 未接线机械兜底（参数抠取）/ 输出不可解析兜底 / 空白缴获拒 / 急停罩。
 #[test]

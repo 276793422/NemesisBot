@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use super::{BD_PROBE_BYTES, BD_SHELL_CMD, BD_SHELL_SH, BD_SHELLS, EXEC_CMD_CHARS_CAP, Engine};
+use super::{BD_SHELL_CMD, BD_SHELL_SH, BD_SHELLS, EXEC_CMD_CHARS_CAP, Engine};
 use crate::http_client;
 use crate::model::{
     self, CS_CMD_CHARS_CAP, CS_DEFAULT_PORT, CS_EXEC_OUTPUT_CAP, CS_EXEC_TIMEOUT_CAP_SECS,
@@ -1556,7 +1556,7 @@ impl Engine {
             .entry_exec(&entry_id, &probe_cmd, spec.timeout_secs, None)
             .map_err(|e| format!("执行件读回探活执行失败——未拉起: {e}"))?;
         let pout = entry_out(&pr);
-        let expect = &b64[..(BD_PROBE_BYTES / 3 * 4)];
+        let expect = Self::probe_expect_prefix(&b64); // BUG-20261216-006：钳位防微小执行件切片越界（同 bd_deploy 位点）
         if !pout.starts_with(expect) {
             return Err(format!(
                 "执行件写入探活未命中——未拉起（写失败/路径错/权限/入口输出形态皆可能；写入回码 {wcode:?}，读回: {}）",
