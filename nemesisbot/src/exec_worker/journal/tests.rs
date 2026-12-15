@@ -484,3 +484,50 @@ fn record_intent_returns_durability() {
     let mut dis = Journal::disabled();
     assert!(dis.record_intent("c-dur-2", "exec"), "禁用 = 无闸");
 }
+
+/// BUG-20261215-022 回归锁（BUG-20261126-130 同族断档）：撕裂尾若为
+/// **完整 JSON 缺终止换行**（kill -9 / 断电落在 payload 与 '\n' 两次
+/// write_all 之间——BUG-20261129-051 的坏行重写只兜住不可解析截断，
+/// 可解析缺尾 bad_total=0 不触发重写），open 必须归一重写补尾。旧实现
+/// 原样放行 → 同实例后续 append 直接拼进未终止行 → 两逻辑行合并成单个
+/// 不可解析行 → 重开双双静默丢弃（at-most-once / 结果未知保护无声失效，
+/// bad 行丢弃无任何日志）。
+#[test]
+fn open_normalizes_parseable_unterminated_tail_before_appends() {
+    let ws = tempfile::tempdir().unwrap();
+    let path = journal_path(ws.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // 完成账 + 未决意图，末行（意图）为合法 JSON 但缺终止换行。
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n{}",
+            v2_line("c-tn-done", "r"),
+            intent_line("c-tn-i", "exec")
+        ),
+    )
+    .unwrap();
+    // open #1：回载 + 归一（补尾换行）。
+    let mut j = Journal::with_agent_id(ws.path(), "agent-a");
+    assert!(j.lookup("c-tn-done").is_some());
+    assert_eq!(j.pending_intent("c-tn-i"), Some("exec"));
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.ends_with('\n'), "open 必须归一补尾换行: {raw:?}");
+    // 同实例继续 append（旧实现拼进未终止行 → 合并损坏）。
+    let done2 = v2_line("c-tn-done2", "r2");
+    j.record(&done2);
+    drop(j);
+    // 重开：两条完成账 + 未决意图全部在账（旧实现 done2 与意图行合并 →
+    // 意图与完成双双丢失）。
+    let j2 = Journal::with_agent_id(ws.path(), "agent-a");
+    assert!(
+        j2.lookup("c-tn-done2").is_some(),
+        "后续 append 不得拼进撕裂尾丢失"
+    );
+    assert_eq!(
+        j2.pending_intent("c-tn-i"),
+        Some("exec"),
+        "未决意图不得因拼行丢失"
+    );
+    assert!(j2.lookup("c-tn-done").is_some());
+}

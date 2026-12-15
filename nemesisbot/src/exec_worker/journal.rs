@@ -190,7 +190,10 @@ impl Journal {
                 bad_total += 1;
             }
         }
-        if self.order.len() < done_total || bad_total > 0 {
+        // BUG-20261215-022：末行缺终止换行（撕裂尾恰为完整 JSON 时坏行臂兜不住）
+        // → 归一重写补尾，防同实例后续 append 拼行双丢（BUG-20261126-130 同族）。
+        let torn_tail = !content.is_empty() && !content.ends_with('\n');
+        if self.order.len() < done_total || bad_total > 0 || torn_tail {
             // 完成账发生逐出/坏行剔除 → 重写保留集（未决意图行保活在前——
             // 它们不占环形容量、不由裁剪管理，丢掉 = 未决面误报「无账」）。
             let mut body = String::new();
