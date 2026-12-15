@@ -63,6 +63,9 @@ pub struct WatchSpec {
     #[serde(default)]
     pub path: PathBuf,
     /// 文件名通配（`*` / `?`；对变更条目的 file_name 匹配）。缺省 = 全收。
+    /// 含路径分隔符的模式加载期剔除（BUG-20261215-019：file_name 按平台
+    /// 路径语义永不包含分隔符，此类模式永不命中 = 静默死规则；子目录过滤
+    /// 请用 watch.path 收窄）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glob: Option<String>,
     /// 同路径事件去重窗口（毫秒，缺省 500）——编辑器一次保存常发多个事件，
@@ -318,6 +321,29 @@ pub fn validate(rules: Vec<EventRule>) -> LoadedRules {
                 if r.watch.glob.as_deref().map(str::trim) == Some("") {
                     out.warnings.push(format!(
                         "{tag}: watch.glob 为空白（空 pattern 对任何文件名都不匹配，规则会静默死亡），剔除"
+                    ));
+                    continue;
+                }
+                // BUG-20261215-019：含路径分隔符的 glob 是保证死规则——glob
+                // 只对变更条目的 file_name 匹配（WatchSpec.glob 文档 +
+                // rule_matches），而 file_name 按平台路径语义永不包含分隔符
+                // （`/` 全平台都不可能出现在文件名里；`\` 在 Windows 是分隔
+                // 符，Linux 上是合法文件名字符不拦——BUG-20261213-037 同款
+                // 平台语义分界）。模式里的字面分隔符对任何 file_name 都无法
+                // 对齐（`*` 只能覆盖文本里实际存在的子串），wildcard_match
+                // 恒 false——规则装载成功、零告警、永不命中 = 静默死规则
+                // （BUG-20261130-076 空白 glob 同族：致死形态按文件系统语义
+                // loud 剔除）。子目录过滤的正道 = watch.path 收窄。
+                if r.watch.glob.as_deref().is_some_and(|g| g.contains('/')) {
+                    out.warnings.push(format!(
+                        "{tag}: watch.glob 含路径分隔符 `/`（glob 只对 file_name 匹配，文件名永不包含分隔符——模式永不命中；子目录过滤请改用 watch.path 收窄），剔除"
+                    ));
+                    continue;
+                }
+                #[cfg(windows)]
+                if r.watch.glob.as_deref().is_some_and(|g| g.contains('\\')) {
+                    out.warnings.push(format!(
+                        "{tag}: watch.glob 含路径分隔符 `\\`（glob 只对 file_name 匹配，Windows 文件名永不包含分隔符——模式永不命中；子目录过滤请改用 watch.path 收窄），剔除"
                     ));
                     continue;
                 }

@@ -1328,6 +1328,41 @@ fn content_binary_nul_advances_offset_without_trigger() {
 }
 
 #[test]
+fn content_offsets_table_bounded_by_cap() {
+    // BUG-20261215-020 回归锁：offsets 逐路径坐标表此前无界增长（每见过
+    // 路径一条、从不修剪——长期驻留进程慢泄漏）。容量闸 4096：满容遇新
+    // 路径 = 整表清空再插（MergeBuffer last_seen whole-clear 同款语义）。
+    // 断言用字面量 4096——红证时旧实现无容量闸，表涨到迭代总数直接红。
+    // 注意：路径必须真实存在（fs_content_passes 对不可读路径 metadata
+    // 早退不落坐标——红证第一版用合成路径翻车实录：表恒空，红因错位）。
+    let dir = tempfile::tempdir().unwrap();
+    let total = 4200usize; // > 容量闸 4096
+    for i in 0..total {
+        std::fs::write(dir.path().join(format!("synthetic-{i}.log")), "").unwrap();
+    }
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    st.rules = vec![content_rule("c1", dir.path(), "ERROR")];
+    let first = dir.path().join("synthetic-0.log");
+    for i in 0..total {
+        let p = dir.path().join(format!("synthetic-{i}.log"));
+        // 空文件基线臂：返回 false（无命中），但坐标照常落账
+        let _ = st.fs_content_passes("c1", "ERROR", &p);
+    }
+    let offsets = &st.content_state["c1"].offsets;
+    assert!(
+        offsets.len() <= 4096,
+        "坐标表必须有界（got {}，cap 4096）",
+        offsets.len()
+    );
+    assert!(
+        !offsets.contains_key(&first),
+        "清空语义：最早路径坐标随整表清空丢弃（下次事件重新基线）"
+    );
+    let last = dir.path().join(format!("synthetic-{}.log", total - 1));
+    assert!(offsets.contains_key(&last), "最新路径坐标在场");
+}
+
+#[test]
 fn content_read_failure_is_one_time_warn_without_trigger() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing.log");

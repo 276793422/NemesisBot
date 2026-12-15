@@ -133,6 +133,12 @@ const CONTENT_TAIL_MAX: u64 = 64 * 1024;
 /// fs content_pattern 单事件增量读上限（字节）——超长追加分段消费，残段
 /// 坐标留在 offset，下次事件续读。
 const CONTENT_READ_CAP: u64 = 1024 * 1024;
+/// fs content_pattern 逐路径坐标表容量闸（条目数）。offsets 每规则每见过
+/// 路径一条、从不修剪——长期驻留进程上是慢泄漏（BUG-20261215-020）。超
+/// 容量整体清空（同族先例 throttle::MergeBuffer last_seen_cap=256
+/// whole-clear：长尾路径坐标损失可接受——被清路径下次事件重新基线，尾窗
+/// 重读的代价是已消费行可能重复触发一次，诚实多报不漏报）。
+const CONTENT_OFFSETS_CAP: usize = 4096;
 /// 全局每小时投递上限（跨规则合计；0=不限）。规则级上限在 deliver.max_per_hour。
 pub const DEFAULT_GLOBAL_HOURLY_CAP: u32 = 60;
 
@@ -768,37 +774,53 @@ impl ManagerState {
                 return false;
             }
         };
-        // 相三：行边界对齐 + 匹配 + 推进坐标（可变借 state）。
-        let st = self
-            .content_state
-            .get_mut(rule_id)
-            .expect("state just inserted");
+        // 相三：行边界对齐 + 匹配 + 推进坐标（坐标经 record_content_offset
+        // 单点登记——容量闸在那里）。
         if bytes.contains(&0) {
             // 二进制：跳过但坐标推进到本段末尾（不反复读同一段）。
-            st.offsets.insert(path.to_path_buf(), end);
+            self.record_content_offset(rule_id, path, end);
             return false;
         }
         let Some(pos) = bytes.iter().rposition(|&b| b == b'\n') else {
             // 全段无行边界（半行）：基线 = 坐标停在窗起点等行到齐；增量 =
             // 坐标原地不动（下次续读拼接）。
             if baseline {
-                st.offsets.insert(path.to_path_buf(), start);
+                self.record_content_offset(rule_id, path, start);
             }
             return false;
         };
         let consume_end = pos + 1; // 消费到 \n（含）
-        let matched = bytes[..consume_end]
-            .split(|&b| b == b'\n')
-            .filter(|l| !l.is_empty())
-            .map(|l| {
-                String::from_utf8_lossy(l)
-                    .trim_end_matches('\r')
-                    .to_string()
-            })
-            .any(|s| st.regex.is_match(&s));
-        st.offsets
-            .insert(path.to_path_buf(), start + consume_end as u64);
+        let matched = {
+            let st = self
+                .content_state
+                .get_mut(rule_id)
+                .expect("state just inserted");
+            bytes[..consume_end]
+                .split(|&b| b == b'\n')
+                .filter(|l| !l.is_empty())
+                .map(|l| {
+                    String::from_utf8_lossy(l)
+                        .trim_end_matches('\r')
+                        .to_string()
+                })
+                .any(|s| st.regex.is_match(&s))
+        };
+        self.record_content_offset(rule_id, path, start + consume_end as u64);
         matched
+    }
+
+    /// 坐标登记单点（fs_content_passes 三处推进共用）。容量闸（
+    /// [`CONTENT_OFFSETS_CAP`]）：满容遇到新路径 = 整表清空再插——
+    /// MergeBuffer last_seen whole-clear 同款语义与理由（BUG-20261215-020：
+    /// offsets 从不修剪是长期驻留进程的慢泄漏；清空后被逐路径下次事件重新
+    /// 基线，重复基线只多报不漏报）。已存在路径的坐标更新不走清空。
+    fn record_content_offset(&mut self, rule_id: &str, path: &Path, offset: u64) {
+        if let Some(st) = self.content_state.get_mut(rule_id) {
+            if st.offsets.len() >= CONTENT_OFFSETS_CAP && !st.offsets.contains_key(path) {
+                st.offsets.clear();
+            }
+            st.offsets.insert(path.to_path_buf(), offset);
+        }
     }
 
     /// probe 到期排程（每 [`PROBE_CHECK_EVERY`] tick 调用）。返回本 tick 到期

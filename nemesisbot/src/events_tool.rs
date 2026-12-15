@@ -225,7 +225,7 @@ impl nemesis_agent::r#loop::Tool for EventsTool {
                 },
                 "kind": { "type": "string", "enum": ["fs", "webhook", "proc"], "description": "add: event source kind (sys/probe are admin-only)." },
                 "path": { "type": "string", "description": "add kind=fs: watch root (must already exist inside the workspace)." },
-                "glob": { "type": "string", "description": "add kind=fs: optional file-name wildcard (`*`/`?`); default = all files." },
+                "glob": { "type": "string", "description": "add kind=fs: optional file-name wildcard (`*`/`?`); default = all files. No path separators — matches file names only (patterns containing `/` or `\\` never match and are rejected at load; narrow the watch root via `path` instead)." },
                 "content_pattern": { "type": "string", "description": "add kind=fs: optional regex matched against NEW lines appended to changed files (log-file filtering)." },
                 "debounce_ms": { "type": "integer", "minimum": 0, "description": "add kind=fs: same-path dedupe window in ms (default 500)." },
                 "job_id": { "type": "integer", "minimum": 0, "description": "add kind=proc: background job id YOU started in this session (from background_start)." },

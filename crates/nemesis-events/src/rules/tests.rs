@@ -467,6 +467,49 @@ fn fs_blank_glob_is_rejected_as_silent_death_rule() {
     assert_eq!(spaced.rules.len(), 1);
 }
 
+/// BUG-20261215-019 回归锁：含路径分隔符的 glob = 保证死规则——glob 只对
+/// file_name 匹配，文件名按平台路径语义永不包含 `/`（全平台；`\` 仅
+/// Windows，见下方 cfg 分界测试）。模式里的字面分隔符对任何 file_name
+/// 都无法对齐（`*` 只能覆盖文本里实际存在的子串）→ wildcard_match 恒
+/// false——此前装载成功零告警永不命中 = 静默死规则（BUG-20261130-076
+/// 空白 glob 同族，加载期 loud 剔除）。
+#[test]
+fn fs_separator_glob_is_rejected_as_silent_death_rule() {
+    for sep_glob in ["logs/*.log", "a/b", "*.log/x"] {
+        let out = validate(vec![fs_rule("sep", "C:/logs", Some(sep_glob))]);
+        assert!(out.rules.is_empty(), "分隔符 glob {:?} 必须剔除", sep_glob);
+        assert!(
+            out.warnings.iter().any(|w| w.contains("路径分隔符")),
+            "warning 须点名分隔符死因，got: {:?}",
+            out.warnings
+        );
+    }
+    // 通配符不救：`*` 覆盖不了文本里不存在的分隔符。
+    let out = validate(vec![fs_rule("star", "C:/logs", Some("*/build/*.log"))]);
+    assert!(out.rules.is_empty(), "含分隔符的通配形态同样必死，须剔除");
+    // 无分隔符 glob 照常放行（含 `?`）。
+    let ok = validate(vec![fs_rule("ok", "C:/logs", Some("a?b*.log"))]);
+    assert_eq!(ok.rules.len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn fs_backslash_glob_rejected_on_windows() {
+    // `\` 在 Windows 是路径分隔符——file_name 永不包含，模式必死。
+    let out = validate(vec![fs_rule("bs", "C:/logs", Some("sub\\x.log"))]);
+    assert!(out.rules.is_empty());
+    assert!(out.warnings.iter().any(|w| w.contains("路径分隔符")));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn fs_backslash_glob_is_literal_on_linux() {
+    // Linux 反斜杠是合法文件名字符——`\` glob 可能真实命中（字面匹配
+    // 文件 `sub\x.log`），放行不拦（平台语义分界，037 同款）。
+    let out = validate(vec![fs_rule("bs", "/logs", Some("sub\\x.log"))]);
+    assert_eq!(out.rules.len(), 1);
+}
+
 #[test]
 fn fs_content_pattern_compiled_at_load_and_non_fs_rejected() {
     // 合法正则放行
