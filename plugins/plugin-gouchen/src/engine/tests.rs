@@ -9932,6 +9932,50 @@ fn seed_gd_templates_render_clean() {
     }
 }
 
+/// BUG-20261216-010 回归锁（校验门）：占位符 token 是嵌入协议保留字——
+/// 规则 needle 含 `__GCEVENTS_EMBED__` 时，render_gd_template 的第二遍
+/// replace 会把它静默吞换成事件档路径（校验过的 needle ≠ 部署的 needle，
+/// 拦截黑名单静默变形）。校验门与渲染兜底双侧同源闸（GD_MARK_*）。
+#[test]
+fn hook_rule_marker_token_rejected() {
+    let err = super::defense::validate_hook_rule("path:admin__GCEVENTS_EMBED__x")
+        .expect_err("占位符 token 必须被校验门拒绝");
+    assert!(err.contains("占位符"), "got: {err}");
+    let err = super::defense::validate_hook_rule("param:a__GCRULES_EMBED__b")
+        .expect_err("rules 占位符同为保留字");
+    assert!(err.contains("占位符"), "got: {err}");
+    // 合法 needle 不受影响（闸只打保留字 token）。
+    super::defense::validate_hook_rule("path:/admin/upload").unwrap();
+}
+
+/// BUG-20261216-010 回归锁（渲染兜底）：嵌入串自身含占位符 token 时渲染
+/// 必须 loud 拒——否则第二遍 replace 静默吞换，部署产物与校验输入背离。
+/// 兜底覆盖校验门旁路（存量台账重渲染 asset_sweep / 种子直渲等）。
+#[test]
+fn gd_render_embed_marker_hazard_loud_reject() {
+    let tmpl = "<?php // GCSDS sentinel\n$__rules_txt = '__GCRULES_EMBED__';\n$__evf = '__GCEVENTS_EMBED__';\n// GCSDE\n";
+    let err = super::defense::render_gd_template(
+        tmpl,
+        "php",
+        "record",
+        &["path:admin__GCEVENTS_EMBED__x".to_string()],
+        "C:/mon/sentinel.events.jsonl",
+    )
+    .expect_err("嵌入串含占位符 token 必须渲染兜底拒绝（而非静默吞换）");
+    assert!(err.contains("占位符"), "got: {err}");
+    // 干净规则照常渲染（兜底不误伤）。
+    let out = super::defense::render_gd_template(
+        tmpl,
+        "php",
+        "record",
+        &["path:/admin".to_string()],
+        "C:/mon/sentinel.events.jsonl",
+    )
+    .unwrap();
+    assert!(out.contains("path:/admin"));
+    assert!(!out.contains("__GCEVENTS_EMBED__"));
+}
+
 // ---------------------------------------------------------------------------
 // CS 回连引擎臂（种子门禁 + 纯函数契约——引擎态/会话 e2e 归 tool_tests）
 // ---------------------------------------------------------------------------

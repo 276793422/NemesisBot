@@ -3163,10 +3163,17 @@ fn gd_rules_embed(mode: &str, rules: &[String]) -> String {
     parts.join("|")
 }
 
+/// 哨兵模板占位符 token（嵌入协议保留字）：嵌入串内容含任一即会被后续
+/// replace 静默吞换——校验门与渲染兜底双侧同源引用（BUG-20261216-010）。
+const GD_MARK_RULES: &str = "__GCRULES_EMBED__";
+const GD_MARK_EVENTS: &str = "__GCEVENTS_EMBED__";
+
 /// 规则串校验（hook_set 与台账重渲染共用单一真相源）：`kind:needle` 复合
-/// 形态，kind ∈ {path, param}；needle 非空 ≤帽、无竖线/换行/控制字符
-/// （嵌入协议安全——非法字符会破嵌入串结构，loud 拒不静默纠偏）。
-fn validate_hook_rule(rule: &str) -> Result<(), String> {
+/// 形态，kind ∈ {path, param}；needle 非空 ≤帽、无竖线/换行/控制字符、
+/// 无占位符保留字 token（嵌入协议安全闸——非法内容会破嵌入串结构或被
+/// 渲染替换静默吞换，loud 拒不静默纠偏）。
+/// pub(crate) 供回归锁测试直呼（BUG-20261216-010）。
+pub(crate) fn validate_hook_rule(rule: &str) -> Result<(), String> {
     let (kind, needle) = rule
         .split_once(':')
         .ok_or_else(|| format!("规则形态非法（须 kind:needle，kind ∈ path|param）: {rule}"))?;
@@ -3190,12 +3197,21 @@ fn validate_hook_rule(rule: &str) -> Result<(), String> {
             "规则 needle 含竖线/换行/控制字符（嵌入协议安全闸）: {rule}"
         ));
     }
+    // BUG-20261216-010：占位符 token 是嵌入协议保留字——needle 含它时渲染
+    // 的下一遍 replace 会静默吞换成本地路径（黑名单静默变形），同闸拒绝。
+    if needle.contains(GD_MARK_RULES) || needle.contains(GD_MARK_EVENTS) {
+        return Err(format!(
+            "规则 needle 含模板占位符保留字 token（嵌入协议安全闸）: {rule}"
+        ));
+    }
     Ok(())
 }
 
 /// 哨兵渲染（gd.tmpl 占位契约单一真相源）：`__GCRULES_EMBED__` +
 /// `__GCEVENTS_EMBED__` 两枚单行字面量位，转义按语言表；含 `{pass}` =
-/// 误用后门模板 loud 拒；缺任一占位 loud 拒；渲染后字节帽。
+/// 误用后门模板 loud 拒；缺任一占位 loud 拒；嵌入串含占位符保留字 loud
+/// 拒（BUG-20261216-010 渲染兜底——覆盖校验门旁路的存量台账重渲染）；
+/// 渲染后字节帽。
 /// pub(crate) 供种子渲染门禁测试直呼（seeds/language/*/gd.tmpl 全量过闸）。
 pub(crate) fn render_gd_template(
     tmpl: &str,
@@ -3207,7 +3223,7 @@ pub(crate) fn render_gd_template(
     if tmpl.contains("{pass}") {
         return Err("哨兵模板含后门占位符 {pass}——误用后门模板（哨兵件用 gd.tmpl）".to_string());
     }
-    if !tmpl.contains("__GCRULES_EMBED__") || !tmpl.contains("__GCEVENTS_EMBED__") {
+    if !tmpl.contains(GD_MARK_RULES) || !tmpl.contains(GD_MARK_EVENTS) {
         return Err(
             "哨兵模板缺占位符（需 __GCRULES_EMBED__ 与 __GCEVENTS_EMBED__ 两枚单行字面量位）"
                 .to_string(),
@@ -3215,9 +3231,21 @@ pub(crate) fn render_gd_template(
     }
     let rules_esc = gd_escape(lang, &gd_rules_embed(mode, rules));
     let ev_esc = gd_escape(lang, events_path);
+    // BUG-20261216-010 渲染兜底：嵌入串自身含占位符 token 会被下一遍
+    // replace 静默吞换（校验过的 needle ≠ 部署的 needle）——校验门拦
+    // 新增入口，此处拦一切旁路（存量台账重渲染/直渲调用方）， loud 拒。
+    if rules_esc.contains(GD_MARK_RULES)
+        || rules_esc.contains(GD_MARK_EVENTS)
+        || ev_esc.contains(GD_MARK_RULES)
+        || ev_esc.contains(GD_MARK_EVENTS)
+    {
+        return Err(
+            "哨兵嵌入串含模板占位符保留字 token（会被后续替换静默吞换——拒绝渲染）".to_string(),
+        );
+    }
     let out = tmpl
-        .replace("__GCRULES_EMBED__", &rules_esc)
-        .replace("__GCEVENTS_EMBED__", &ev_esc);
+        .replace(GD_MARK_RULES, &rules_esc)
+        .replace(GD_MARK_EVENTS, &ev_esc);
     let bytes = out.len();
     if bytes > GD_RENDER_BYTES_CAP {
         return Err(format!(
