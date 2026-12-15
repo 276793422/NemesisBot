@@ -1713,20 +1713,22 @@ impl PipeRunStore {
 pub struct DiagStore;
 
 impl DiagStore {
-    fn diag_path(dir: &Path, diag_id: &str) -> PathBuf {
-        dir.join(format!("{diag_id}.json"))
+    /// BUG-20261216-002：id → 路径统一过 id_path 闸（caller id 与自铸 id
+    /// 同纪律——check_id 在单点闸死掉路径分隔符/盘符冒号）。
+    fn diag_path(dir: &Path, diag_id: &str) -> Result<PathBuf, String> {
+        id_path(dir, diag_id, ".json", "诊断档")
     }
 
     /// 保存诊断档（写透）。
     pub fn save(dir: &Path, rec: &crate::model::DiagRecord) -> Result<(), String> {
-        write_json_pretty(&Self::diag_path(dir, &rec.diag_id), rec)
+        write_json_pretty(&Self::diag_path(dir, &rec.diag_id)?, rec)
     }
 
     /// 读单份诊断档（缺席 = None；破损 = honest Err）——批次五 C 战报导
     /// 出消费（records/ 整编）。
     #[allow(dead_code)]
     pub fn load(dir: &Path, diag_id: &str) -> Result<Option<crate::model::DiagRecord>, String> {
-        let path = Self::diag_path(dir, diag_id);
+        let path = Self::diag_path(dir, diag_id)?;
         if !path.is_file() {
             return Ok(None);
         }
@@ -1772,8 +1774,11 @@ impl DiagStore {
 pub struct CaptureStore;
 
 impl CaptureStore {
-    fn meta_path(dir: &Path, capture_id: &str) -> PathBuf {
-        dir.join(format!("{capture_id}.json"))
+    /// BUG-20261216-002：capture_id（capture_confirm/capture_leverage 的
+    /// 工具入参）直达本函数——必须过 id_path 闸，裸 join = 跨目录读 oracle
+    /// + 条件性跨目录覆写（confirm 臂 update）。
+    fn meta_path(dir: &Path, capture_id: &str) -> Result<PathBuf, String> {
+        id_path(dir, capture_id, ".json", "缴获")
     }
 
     /// 内容旁车文件名（`<capture_id>_<name>`——id 前缀防重名覆盖）。
@@ -1790,7 +1795,7 @@ impl CaptureStore {
         let cpath = dir.join(&capture.rel_path);
         std::fs::write(&cpath, content)
             .map_err(|e| format!("缴获内容写盘失败 {}: {e}", cpath.display()))?;
-        if let Err(e) = write_json_pretty(&Self::meta_path(dir, &capture.capture_id), capture) {
+        if let Err(e) = write_json_pretty(&Self::meta_path(dir, &capture.capture_id)?, capture) {
             let _ = std::fs::remove_file(&cpath); // 元数据写盘失败回滚内容（不留孤儿旁车）
             return Err(e);
         }
@@ -1799,7 +1804,7 @@ impl CaptureStore {
 
     /// 读元数据（缺席 = None；破损/状态词表越界 = honest Err——表损坏 loud）。
     pub fn load(dir: &Path, capture_id: &str) -> Result<Option<crate::model::Capture>, String> {
-        let path = Self::meta_path(dir, capture_id);
+        let path = Self::meta_path(dir, capture_id)?;
         if !path.is_file() {
             return Ok(None);
         }
@@ -1834,7 +1839,7 @@ impl CaptureStore {
 
     /// 更新元数据（确认转入口——status/confirmed_entry_id）。
     pub fn update(dir: &Path, capture: &crate::model::Capture) -> Result<(), String> {
-        write_json_pretty(&Self::meta_path(dir, &capture.capture_id), capture)
+        write_json_pretty(&Self::meta_path(dir, &capture.capture_id)?, capture)
     }
 
     /// 列装（created_ms 升序；破损元数据跳过并进注记）。
@@ -1874,13 +1879,15 @@ impl CaptureStore {
 pub struct FlagStore;
 
 impl FlagStore {
-    fn flag_path(dir: &Path, flag_id: &str) -> PathBuf {
-        dir.join(format!("{flag_id}.json"))
+    /// BUG-20261216-002：flag_id 现态由 list 内存锚解析（用户 id 不直达），
+    /// 但单点闸纪律要求路径拼接统一过 id_path——防后续接线绕过锚点直读。
+    fn flag_path(dir: &Path, flag_id: &str) -> Result<PathBuf, String> {
+        id_path(dir, flag_id, ".json", "得分物")
     }
 
     /// 保存得分物（写透；新增与状态转移共用）。
     pub fn save(dir: &Path, flag: &crate::model::Flag) -> Result<(), String> {
-        write_json_pretty(&Self::flag_path(dir, &flag.flag_id), flag)
+        write_json_pretty(&Self::flag_path(dir, &flag.flag_id)?, flag)
     }
 
     /// 读单条（缺席 = None；破损/状态词表越界 = honest Err——台账是操作员
@@ -1889,7 +1896,7 @@ impl FlagStore {
     /// 预置面注记）。
     #[allow(dead_code)]
     pub fn load(dir: &Path, flag_id: &str) -> Result<Option<crate::model::Flag>, String> {
-        let path = Self::flag_path(dir, flag_id);
+        let path = Self::flag_path(dir, flag_id)?;
         if !path.is_file() {
             return Ok(None);
         }

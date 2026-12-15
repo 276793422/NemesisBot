@@ -2567,8 +2567,13 @@ fn recon_diff_three_sets_and_corrupt_snapshot() {
     let env = make_env(None);
     write_recon_seed_files(&env);
     // 变更面预置（早写结算——同 swap_file_in 注记）。
+    // BUG-20261216-003：swap 夹具原为真实 webshell 签名（eval($_GET[...])）
+    // ——Windows Defender 实时防护拦 rename（Os 225，标准开发机确定性红）。
+    // 本测试断言面是结构 diff（加/删/改文件名集），夹具只需内容有变——
+    // 良性 PHP 变体同等有效且全环境可跑；敏感命中对质面归
+    // recon_run_full_chain（其夹具不触 Defender 签名）。
     stage_swap_file(&env, "new.php", "<?php echo 1; ?>");
-    stage_swap_file(&env, "shell1-next.php", "<?php eval($_GET['z']); ?>");
+    stage_swap_file(&env, "shell1-next.php", "<?php // mutated v2 echo 2; ?>");
     let engine = engine_at(&env, None, no_estop());
 
     let base = engine.recon_run().unwrap();
@@ -10391,4 +10396,31 @@ fn cs_wait_timeout_snapshot_and_inflight_key() {
     assert_eq!(w2["registry"]["count"], 0, "空在册: {w2}");
     let note2 = w2["note"].as_str().unwrap();
     assert!(note2.contains("未触发"), "未触发叙事维持: {note2}");
+}
+
+/// BUG-20261216-002 回归锁：capture_confirm / capture_leverage 的 capture_id
+/// 是工具入参、直达存储路径拼接——必须过 id_path 闸（check_id 死掉路径
+/// 分隔符/盘符冒号），跨目录读 oracle 与条件性跨目录覆写在闸上诚实 Err。
+/// 对照面：合法 id 逐臂正常走通（既库确认臂在 capture_lifecycle 测试覆盖）。
+#[test]
+fn capture_id_traversal_rejected_at_store_gate() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    for evil in ["../targets", "..\\targets", "a/b", "C:x"] {
+        let e = engine
+            .capture_confirm(
+                evil,
+                "http://10.0.0.7/a",
+                None,
+                None,
+                None,
+                Default::default(),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(e.contains("非法字符"), "{evil}: {e}");
+        let e2 = engine.capture_leverage(evil, None).unwrap_err();
+        assert!(e2.contains("非法字符"), "{evil}: {e2}");
+    }
 }
