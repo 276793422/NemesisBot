@@ -510,13 +510,22 @@ pub(crate) enum ReviewAction {
 /// `unlimited` = board.unlimited_mode（全自动流转 /，用户裁定
 /// ）：FAIL 重派预算视为 ∞、UNSURE 不转人工继续重派——无条件
 /// 强制流程运转。estop 不受影响（保险丝非护栏）。
+/// `gap_kind` = 评审 LLM 显式声明的差距类（NB-43 差距分类根修③）：
+/// `plan_defect`（输入缺失/拆解缺陷——重派无法修复，同因重派只烧预算）
+/// 直接转人工/总监，**unlimited 不豁免**（Freeze 同哲学：unlimited 放大
+/// 的是重派次数不设限，不是「无视重派无解」）；其余值/None = 预算逻辑
+/// 照旧（未知值不消费——防伪造/误标放大射程）。
 pub(crate) fn decide_review_action(
     verdict: nemesis_board::ReviewVerdict,
     round: u64,
     max_redispatch: u32,
     auto_accept: bool,
     unlimited: bool,
+    gap_kind: Option<&str>,
 ) -> ReviewAction {
+    if verdict == nemesis_board::ReviewVerdict::Fail && gap_kind == Some("plan_defect") {
+        return ReviewAction::EscalateHuman;
+    }
     match verdict {
         nemesis_board::ReviewVerdict::Pass if auto_accept => ReviewAction::AutoAccept,
         nemesis_board::ReviewVerdict::Pass => ReviewAction::SuggestManual,

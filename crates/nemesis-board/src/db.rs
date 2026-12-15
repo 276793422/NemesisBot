@@ -4,7 +4,7 @@
 use rusqlite::Connection;
 use std::path::Path;
 
-const SCHEMA_VERSION: i32 = 33;
+const SCHEMA_VERSION: i32 = 34;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS board_meta (
@@ -611,6 +611,15 @@ CREATE TABLE IF NOT EXISTS challenge_nudge (
 );
 "#;
 
+/// v34（看板 requirement-dev 批2）：项目编排阶段列 `project.phase`。
+/// 与通用 `project.status` 解耦（不污染五态外部合同）：流程内部子阶段
+/// （drafting / pending_confirm / planning / implementing / packaging /
+/// integrating / delivering / completed）全部落此列，重启 `recover` 凭此
+/// 续走；`project-dev` 及存量行缺省空串 `""`（不适用），零语义漂移。
+const SCHEMA_V34: &str = r#"
+ALTER TABLE project ADD COLUMN phase TEXT NOT NULL DEFAULT '';
+"#;
+
 /// migrate_step + 成功日志 `[BoardStore] {note}`，门面按序跳过已应用步）。
 const fn mig(
     version: i32,
@@ -773,6 +782,11 @@ static BOARD_MIGRATIONS: &[nemesis_utils::sqlite_preflight::Migration] = &[
         33,
         SCHEMA_V33,
         "Database migrated to v33 (relay round + challenge nudge tables: relay_round, challenge_nudge)",
+    ),
+    mig(
+        34,
+        SCHEMA_V34,
+        "Database migrated to v34 (requirement-dev: project.phase)",
     ),
 ];
 

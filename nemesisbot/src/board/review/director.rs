@@ -6,10 +6,12 @@
 //! 交付 → 评审 → 协商全档案），归因到环节、判定可达性、给出修正方案。
 //!
 //! **只诊断不执笔**（用户拍板 ③）：方案落地全走主流程既有通道——
-//! product → 产品修订单 / architecture → 修订单 / plan → 诚实注记（自动
-//! 重排环节已停用，人工重拆解）/ implementation → 返工重派（附总监澄清）/
-//! test·review → 澄清 + 复评；判「真做不到」或预算烧尽 → 停车转人工
-//! （单子停「验收中」，等人工裁决：改方向 / 终止 / 复评）。
+//! product → 产品修订单 / architecture → 修订单 / plan → 停车落牌（自动
+//! 重排环节已停用，重拆解是人工动作——NB-31 隐形根修：此前返回注记被
+//! 包成 RemedyDispatched「不落档案不落牌」，单据零人工信号隐形）/
+//! implementation → 返工重派（附总监澄清）/ test·review → 澄清 + 复评；
+//! 判「真做不到」或预算烧尽 → 停车转人工（单子停「验收中」，等人工
+//! 裁决：改方向 / 终止 / 复评）。
 //!
 //! 裁决者前置（停车出口接总监修复计划批 1，2026-12-09）：绝境停车臂的
 //! 共用前置入口 adjudicate_or_park——先总监后人工（递进梯子：程序化
@@ -44,6 +46,11 @@ pub(crate) enum DirectorOutcome {
     Infeasible { rationale: String },
     /// 预算烧尽（2 轮用尽 / 方案重复）→ 停车转人工。
     Exhausted { rationale: String },
+    /// 剩余修正动作是人工动作、自动化无通道（plan 归因：重拆解）——
+    /// 与穷尽/不可达同级，裁决者落停车档案亮人工牌。**不是**
+    /// RemedyDispatched：「流程已续转」对人工动作是谎言（NB-31 实录：
+    /// 总监裁决归因 plan 后单据零人工信号隐形停 in_review 7+ 小时）。
+    ManualRemedy { note: String },
 }
 
 /// 总监结论 schema（LLM 产出的结构化数据）。
@@ -187,6 +194,17 @@ pub(crate) async fn escalate_to_director(
     }
 
     // ---- 落地映射（全走主流程既有通道）----
+    // plan 归因提前分岔：重拆解是人工动作，自动化无通道（自动重排环节
+    // 已停用）——不走 RemedyDispatched（「流程已续转不落牌」对人工动作
+    // 是谎言），上抛 ManualRemedy 由裁决者落停车档案亮人工牌。
+    if verdict.attribution == "plan" {
+        return Ok(DirectorOutcome::ManualRemedy {
+            note: format!(
+                "总监归因 plan：自动重排环节已停用，重拆解是人工动作——按总监指令重拆解后复评/重派。指令：{}",
+                truncate(&verdict.remedy, 300)
+            ),
+        });
+    }
     let route = dispatch_director_remedy(deps, issue, &verdict, reviewer)?;
     Ok(DirectorOutcome::RemedyDispatched {
         attribution: verdict.attribution.clone(),
@@ -195,6 +213,8 @@ pub(crate) async fn escalate_to_director(
 }
 
 /// 总监方案 → 主流程路由。返回落点描述（审计/评论用）。
+/// plan 归因不会到达本函数——`escalate_to_director` 已提前分岔为
+/// `DirectorOutcome::ManualRemedy`（重拆解是人工动作，落牌不续转）。
 fn dispatch_director_remedy(
     deps: &BoardReviewDeps,
     issue: &Issue,
@@ -238,9 +258,8 @@ fn dispatch_director_remedy(
             .map_err(|e| anyhow::anyhow!(e))?;
             Ok(format!("架构修订单 {order} 已建并派发"))
         }
-        // plan → 诚实注记（自动重排环节已停用）：总监判据/方案已随裁决
-        // 评论落板（verdict_note），重拆解是人工动作——按总监指令重拆解
-        // 后复评/重派。
+        // plan → 不会到达（escalate_to_director 提前分岔 ManualRemedy）；
+        // 防御性兜底：真到达 = 按人工动作语义走停车（不静默续转）。
         "plan" => Ok(
             "总监归因 plan：自动重排环节已停用——总监指令已落评论，请人工按指令重拆解后复评/重派"
                 .to_string(),
@@ -415,6 +434,79 @@ pub(crate) fn director_terminal_close(
     );
     warn!(
         "[BoardReview] 单 {} 总监穷尽（{trigger}）→ 停车转人工（保持 in_review）",
+        issue.number
+    );
+    handoff_note
+}
+
+/// 总监归因 plan 停车落牌（NB-31 隐形根修）：plan 修正 = 人工重拆解，
+/// 自动化无通道（自动重排环节已停用）——剩余动作只有人工能做，与穷尽
+/// /判不可达同级，必须落停车档案亮人工牌。此前 plan 臂返回 Ok(note) 被
+/// 包成 RemedyDispatched（「流程已续转，不落档案不落牌」契约）→ 单据
+/// 零人工信号（无触点 / 无 needs_user / 无停车档案），列表只见「评审中」
+/// 三个字（NB-31 实录：总监裁决后隐形停 in_review 7+ 小时）。单据保持
+/// in_review（流程恢复语义），落 director_plan 档案 + 🎩 评论 + 邮件 +
+/// escalate_human 台账（评审重放台账守卫随之生效，防重发钩子再触）。
+/// 注意与 [`director_terminal_close`] 分立：穷尽文案（「预算用尽/判定
+/// 不可达成」）对 plan 归因是事实性谎言，attempted/hint/⛔ 措辞各按本相。
+/// 返回人可读停车档案注记（调用方日志用）。
+pub(crate) fn director_plan_park(
+    deps: &BoardReviewDeps,
+    issue: &Issue,
+    note: &str,
+    trigger: &str,
+    human_mention: &str,
+) -> String {
+    // 总监轮次记忆清（人工接手重拆解，介入计数作废——同穷尽收口）。
+    nemesis_board::director_rounds_set(
+        &nemesis_board::director_key_for(&deps.home, issue.id),
+        0,
+        0,
+    );
+    let dispatches = deps.store.list_dispatches(issue.id).unwrap_or_default();
+    let spec = nemesis_board::handoff::HandoffSpec {
+        stop_kind: "director_plan",
+        suggested_action: "manual_check",
+        hint: format!(
+            "技术总监裁决归因 plan：修正动作是人工重拆解，自动化已无可续转通道（自动重排环节已停用）。{note}\n\n此时需要人裁决：按总监指令重拆解后复评/重派，或终止本单。"
+        ),
+        resume_entry:
+            "按总监指令重拆解后 review.retrigger（number=NB-x）复评 / issue.dispatch 修订后重派"
+                .into(),
+        environment: super::last_dispatch_env(&dispatches),
+        attempted: Vec::new(),
+    };
+    let handoff_note = super::park_with_handoff(deps, &issue.number, issue.id, spec);
+    let msg = format!(
+        "{human_mention}🎩 技术总监裁决归因 plan：重拆解是人工动作，自动化已无可续转通道，已停止自动处理，请人工按总监指令重拆解后复评/重派（或终止本单）。{handoff_note}"
+    );
+    let _ = deps.store.add_comment(NewComment {
+        issue_id: issue.id,
+        author: Actor::system("board-review"),
+        content: msg,
+        parent_id: None,
+        ctype: CommentType::Comment,
+    });
+    crate::mail::mail_notify::try_notify(
+        "board_upgrade",
+        "🎩 看板总监裁决归因 plan——停车待人工重拆解",
+        &format!(
+            "看板单 {} 总监裁决归因 plan（重拆解是人工动作），已停车转人工。\n\n触发：{trigger}\n{note}",
+            issue.number
+        ),
+    );
+    super::record_auto_decide(
+        deps,
+        issue.id,
+        "escalate_human",
+        "director_plan",
+        serde_json::json!({
+            "trigger": trigger,
+            "note": note,
+        }),
+    );
+    warn!(
+        "[BoardReview] 单 {} 总监归因 plan（{trigger}）→ 停车待人工重拆解（保持 in_review）",
         issue.number
     );
     handoff_note
@@ -733,8 +825,9 @@ pub(crate) enum AdjudicatedExit {
 /// 人工，人工只保留总监穷尽与用户主动两类入口）。`arm` = 调用方本臂停车
 /// 语境（总监穷尽时按它落档案，保原臂 stop_kind / 续做入口 / 现场；None
 /// = 内置 director_exhausted 档案）。RemedyDispatched = 流程续转**不落
-/// 停车档案**；Infeasible / Exhausted = 落档案亮人工牌；总监环节故障 /
-/// loop 缺席 = S 类自愈挂起（不编造结论不落牌，自动重入）。
+/// 停车档案**；Infeasible / Exhausted / ManualRemedy（plan 归因——重拆解
+/// 是人工动作，[`director_plan_park`] 落牌）= 落档案亮人工牌；总监环节
+/// 故障 / loop 缺席 = S 类自愈挂起（不编造结论不落牌，自动重入）。
 pub(crate) async fn adjudicate_or_park(
     deps: &BoardReviewDeps,
     issue: &Issue,
@@ -787,6 +880,12 @@ pub(crate) async fn adjudicate_or_park(
         }
         Ok(DirectorOutcome::Exhausted { rationale }) => {
             director_terminal_close(deps, issue, &rationale, trigger, human_mention, arm);
+            AdjudicatedExit::Parked
+        }
+        Ok(DirectorOutcome::ManualRemedy { note }) => {
+            // plan 归因 = 剩余动作是人工重拆解：落牌不续转（NB-31 隐形
+            // 根修——此前被包成 RemedyDispatched 单据零人工信号）。
+            director_plan_park(deps, issue, &note, trigger, human_mention);
             AdjudicatedExit::Parked
         }
         Err(e) => {

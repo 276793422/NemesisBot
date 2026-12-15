@@ -392,6 +392,42 @@ fn test_migration_v11_to_v12_adds_project_directory() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// v33 库 → init_db 迁移 v34（project.phase 列补建；存量行缺省空串 `""`，
+/// `project-dev` 零漂移）。
+#[test]
+fn test_migration_v33_to_v34_adds_project_phase() {
+    let dir = unique_dir("migrate-v33-v34");
+    let path = dir.join("board.db");
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let conn = Connection::open(&path).unwrap();
+        for m in BOARD_MIGRATIONS.iter().filter(|m| m.version <= 33) {
+            conn.execute_batch(m.sql).unwrap();
+            conn.pragma_update(None, "user_version", m.version).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO project (name, description, status, priority, icon, acceptance_criteria, created_at)
+             VALUES('存量项目', '', 'active', 1, '', '', 1700000000)",
+            [],
+        )
+        .unwrap();
+    }
+    let conn = init_db(&path).unwrap();
+    let v: i32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, SCHEMA_VERSION);
+    let phase: String = conn
+        .query_row(
+            "SELECT phase FROM project WHERE name='存量项目'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(phase, "", "存量项目 phase 必须缺省空串");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn unique_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "nemesis-board-dbtest-{}-{name}",
@@ -551,10 +587,16 @@ fn test_migration_v31_to_v32_adds_challenge_gate_table() {
     let path = dir.join("board.db");
     std::fs::create_dir_all(&dir).unwrap();
     {
-        // 最新库手工退回 v31 形态（拆掉 v32 新表 + 回写版本），模拟
-        // 真实存量库（v31 升级前没有 challenge_gate）。
+        // 最新库手工退回 v31 形态（拆掉 v32 新表 + 拆掉 v34 phase 列 +
+        // 回写版本），模拟真实存量库（v31 升级前没有 challenge_gate，
+        // 也没有项目阶段列）。ALTER ADD COLUMN 无幂等形态，降版重跑前
+        // 必须把列拆掉，否则 v34 重放撞 duplicate column。
         let conn = init_db(&path).unwrap();
-        conn.execute_batch("DROP TABLE challenge_gate").unwrap();
+        conn.execute_batch(
+            "DROP TABLE challenge_gate;
+             ALTER TABLE project DROP COLUMN phase;",
+        )
+        .unwrap();
         conn.pragma_update(None, "user_version", 31).unwrap();
     }
     let conn = init_db(&path).unwrap();
@@ -613,13 +655,16 @@ fn test_migration_v32_to_v33_adds_relay_round_and_challenge_nudge_tables() {
     let path = dir.join("board.db");
     std::fs::create_dir_all(&dir).unwrap();
     {
-        // 最新库手工退回 v32 形态（拆掉 v33 新表 + 回写版本），模拟真实
-        // 存量库（v33 之前接力轮次/诱导段只活在评论文本里）。
+        // 最新库手工退回 v32 形态（拆掉 v33 新表 + 拆掉 v34 phase 列 +
+        // 回写版本），模拟真实存量库（v33 之前接力轮次/诱导段只活在
+        // 评论文本里，v34 之前没有项目阶段列）。ALTER ADD COLUMN 无幂等
+        // 形态，降版重跑前必须把列拆掉，否则 v34 重放撞 duplicate column。
         let conn = init_db(&path).unwrap();
         conn.execute_batch(
             "DROP TABLE challenge_nudge;
              DROP TABLE relay_round;
-             DROP INDEX IF EXISTS idx_relay_round_issue;",
+             DROP INDEX IF EXISTS idx_relay_round_issue;
+             ALTER TABLE project DROP COLUMN phase;",
         )
         .unwrap();
         conn.pragma_update(None, "user_version", 32).unwrap();

@@ -1,7 +1,8 @@
 //! 项目汇报包渲染（计划 §8）：项目收口后机器自动产出单一 markdown
 //! 报告——①做了什么 ②未确认规格假设清单（「我替你决定了这些」）
 //! ③红队迷路报告（按单号排序）④行为闸结果 ⑤预算消耗 vs 估算（诚实
-//! 注记）⑥人工复核清单（「值得你看一眼」，永不阻塞）。
+//! 注记）⑥人工复核清单（「值得你看一眼」，永不阻塞）⑦（仅需求开发
+//! 项目）八步执行记录（从伞单系统评论聚合，拍板八步逐条呈现）。
 //!
 //! 落点三处同源：顶层父单系统评论（8KB 截断）、inbox `report_ready`
 //! 通知、dossier 归档 `report.md`（导出核心按项目身份嵌入）。纯 store
@@ -47,7 +48,22 @@ pub fn render_project_report(
     render_gate_section(store, &issues, &mut out);
     render_budget_section(usage_rows, &mut out);
     render_review_section(store, &issues, &mut out);
+    if project.project_type == crate::models::PROJECT_TYPE_REQUIREMENT_DEV {
+        render_reqdev_steps_section(store, &project, &mut out);
+    }
     Ok(out)
+}
+
+fn render_reqdev_steps_section(
+    store: &BoardStore,
+    project: &crate::models::Project,
+    out: &mut String,
+) {
+    let _ = writeln!(out, "\n## 七、八步执行记录\n");
+    let rows = crate::project_steps::collect_step_records(store, project.id);
+    let table =
+        crate::project_steps::render_step_records_markdown(&rows, &project.phase, &project.status);
+    out.push_str(&table);
 }
 
 /// 单据的触点行（id 升序——store 契约；读失败 = 空，渲染层诚实缺席，
@@ -361,6 +377,8 @@ fn kind_label(kind: TouchpointKind) -> &'static str {
         TouchpointKind::Spec => "规格",
         TouchpointKind::Prototype => "原型",
         TouchpointKind::Criteria => "标准确认",
+        TouchpointKind::PlanConfirm => "方案确认",
+        TouchpointKind::DeliveryAccept => "人工验收",
     }
 }
 

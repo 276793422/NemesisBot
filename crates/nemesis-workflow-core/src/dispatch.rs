@@ -70,6 +70,62 @@ fn resolve_board_unattended_with(
         .unwrap_or(false)
 }
 
+/// [READ] 输入在场性闸（NB-43 输入基线缺失事故根修②，fail-closed）：
+/// 验收标准声明了 `[READ] <路径>` 输入的单据，派发前逐条在项目目录实核
+/// ——任一缺席 = 拒绝派发。事故形态：拆解引用派发时不可能存在的输入
+/// （AC 写 `code/docs/plan.md`，权威方案在项目根 `docs/plan.md`），worker
+/// 三轮全部因同一不可修复差距 FAIL，烧满重派预算才升级——重做无法证明
+/// 历史读取，输入缺失类差距重派永远修不了。本地臂与集群臂同过本闸
+/// （NB-52 先例：单漏斗单点生效）；手动派发 / FAIL 重派 / autopilot /
+/// planner 补派 / sweep / flow 全调用方覆盖。
+///
+/// 语义边界：
+/// - 非项目单跳过（无项目目录语义可查；本地臂 worker 在主 workspace
+///   执行、输入天然可达；远端臂非项目单本就无基线机制，输入缺席由
+///   worker 执行诚实暴露——不在此闸放大射程）。
+/// - 项目记录查询失败 / 目录未绑定 = 拒绝（无法证明输入可达 = 不可
+///   发车，fail-closed 同哲学）。
+/// - 路径基准根 = 项目目录（与 file: 锚点同款口径；项目目录根相对）。
+fn read_input_gate(
+    store: &Arc<nemesis_board::store::BoardStore>,
+    issue: &nemesis_board::Issue,
+) -> Result<(), String> {
+    let Some(ac) = issue.acceptance_criteria.as_deref() else {
+        return Ok(());
+    };
+    if nemesis_board::parse_read_paths(ac).is_empty() {
+        return Ok(());
+    }
+    let Some(pid) = issue.project_id else {
+        return Ok(());
+    };
+    let project = store.get_project(pid).map_err(|e| {
+        format!(
+            "[READ] 输入在场性闸：项目记录查询失败（project_id={pid}）：{e}——验收标准声明了任务输入但无法证明可达，拒绝派发（fail-closed）"
+        )
+    })?;
+    let dir = project.directory.as_deref().unwrap_or("").trim();
+    if dir.is_empty() {
+        return Err(format!(
+            "[READ] 输入在场性闸：项目（id={pid}）未绑定档案目录——验收标准声明了 [READ] 任务输入但无根可核，拒绝派发（fail-closed）。处置：补配项目目录，或修正拆解去掉无法兑现的 [READ] 声明后重派",
+        ));
+    }
+    let root = std::path::Path::new(dir);
+    let missing = nemesis_board::missing_read_inputs(ac, &[root]);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let detail = missing
+        .iter()
+        .map(|(p, r)| format!("- {p}（{r}）"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(format!(
+        "[READ] 输入在场性闸：验收标准声明的任务输入在项目目录（{root_display}）缺席——重做无法修复缺失输入，拒绝派发（fail-closed）。\n缺失清单：\n{detail}\n处置：上游先把输入文件冻结到项目目录，或修正拆解的 [READ] 路径（项目目录根相对）后再派发",
+        root_display = root.display()
+    ))
+}
+
 /// 本地档接收者词表（看板执行团队双档 B2）：`self` = 通用子代理（LLM
 /// 自选角色 spawn 面执行）；`expert:<slug>` = 专家子代理（persona 商店
 /// 在册专家，slug 定向）。`None` = 非本地接收者形态（集群节点名/id）——
@@ -674,6 +730,10 @@ pub fn dispatch_issue_core(
         ));
     }
 
+    // [READ] 输入在场性闸（NB-43 fail-closed，集群臂）：项目单声明的输入
+    // 路径在项目目录缺席 = 拒派（重做无法修复缺失输入，烧预算无意义）。
+    read_input_gate(store, &issue)?;
+
     // .5：经验注入段在 prompt 组装前检索（命中计数待发车成功后落）。
     let (experience_section, experience_ids) = render_issue_experience_section(store, &issue);
 
@@ -912,7 +972,8 @@ pub fn dispatch_issue_core(
 /// 评论，sweep 按 MARK 前缀识别重试候选）。本地面无 push_dispatch_baseline
 /// （对端收件箱协议）/无 canonical_peer_id（目标 = 接收者词）/无 remote
 /// file 锚点闸（执行根在本机，file: 锚可达）——三处省略是本地形态的
-/// 结构性差异，不是闸门缺口。
+/// 结构性差异，不是闸门缺口。[READ] 输入在场性闸**不在**省略之列
+/// （NB-43：本地臂同过闸，输入缺席的拒派语义与执行根位置无关）。
 pub fn dispatch_issue_local(
     store: &Arc<nemesis_board::store::BoardStore>,
     issue_id: i64,
@@ -931,6 +992,11 @@ pub fn dispatch_issue_local(
     // [`dispatch_gates`]，与集群臂同源（镜像两份自此合一；flow 显式本地
     // 接收者派发直入本函数，同过这份闸）。
     let issue = dispatch_gates(store, issue_id)?;
+
+    // [READ] 输入在场性闸（NB-43 fail-closed，本地臂镜像集群臂）：项目单
+    // 声明的输入路径在项目目录缺席 = 拒派。非项目单跳过（本地 worker 在
+    // 主 workspace 执行，输入天然可达）。
+    read_input_gate(store, &issue)?;
 
     let target = receiver;
     // .5：经验注入段在 prompt 组装前检索（镜像 core）。
@@ -2087,6 +2153,9 @@ mod tier_tests;
 
 #[cfg(test)]
 mod claim_abort_tests;
+
+#[cfg(test)]
+mod read_input_gate_tests;
 
 #[cfg(test)]
 mod expert_auto_tests;

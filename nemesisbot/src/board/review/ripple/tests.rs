@@ -88,6 +88,7 @@ fn pre_output(verdict: ReviewVerdict, gap: &str) -> ReviewOutput {
         verdict,
         reasons: vec![],
         gap: gap.to_string(),
+        gap_kind: None,
         experience: None,
         need_evidence: None,
         evidence_request: None,

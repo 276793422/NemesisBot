@@ -24,6 +24,12 @@ pub fn default_action_for(kind: TouchpointKind) -> &'static str {
         // 标准确认静态兜底 = 接受缺口继续（同关门不锁门；payload 在场时
         // 一律走 [`criteria_default_action_from_payload`] 载荷派生）。
         TouchpointKind::Criteria => "proceed_with_gaps",
+        // 方案确认是强人工闸（deadline_ms = 0，永不超时默认收口）；此字面量
+        // 仅为穷尽枚举与工作台元数据投影占位，timeout_sweep 永不消费。
+        TouchpointKind::PlanConfirm => "await_human",
+        // 人工完整验收同强人工闸（双层验收批 3：自动验收 PASS 后等人做最终
+        // 验收——打回重新开发/重新处理不限次），同上永不消费。
+        TouchpointKind::DeliveryAccept => "await_human",
     }
 }
 

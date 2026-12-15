@@ -663,6 +663,18 @@ fn planner_prompt_declares_profession_field_and_full_slug_catalog() {
     );
 }
 
+/// 两级拆解约束提示词钉（看板 requirement-dev 计划 §四.4）：全局拆解系统
+/// 提示词必须明写单层拆解规则（与 requirement_dev::before_plan 机器闸构成
+/// 双重防线——提示词层 + 机器层同守，防止规则被后续精简提示词误删）。
+#[test]
+fn planner_system_prompt_pins_single_layer_decomposition() {
+    assert!(
+        PLANNER_SYSTEM_PROMPT.contains("单层拆解")
+            && PLANNER_SYSTEM_PROMPT.contains("子任务不再嵌套拆解"),
+        "PLANNER_SYSTEM_PROMPT 必须保留规则 1「单层拆解：子任务不再嵌套拆解」"
+    );
+}
+
 /// planner 提示词软预算钉（对齐 nemesis-prompts 对主 prompt
 /// `SOFT_BUDGET_BYTES` 的测试先例）：完整形态必须低于预算——lens/变体规则
 /// 等新增段落叠加把体量推过线时，本测试红出来强制治理（超限运行期只 WARN
@@ -728,6 +740,63 @@ fn test_parse_touch_paths() {
     let paths = super::super::parse_touch_paths(ac);
     assert_eq!(paths, vec!["client/game.js", "server/server.py"]);
     assert!(super::super::parse_touch_paths("no touch here").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// [READ] 输入声明解析 + 在场性核验（NB-43：输入基线缺失事故）
+// ---------------------------------------------------------------------------
+
+/// parse_read_paths 与 parse_touch_paths 同构：行首声明、去重、无声明返回空。
+#[test]
+fn test_parse_read_paths() {
+    let ac = "[READ] docs/plan.md\n[READ] code/src/lib.rs\n普通文字行\n[READ] docs/plan.md";
+    let paths = super::super::parse_read_paths(ac);
+    assert_eq!(paths, vec!["docs/plan.md", "code/src/lib.rs"]);
+    assert!(super::super::parse_read_paths("no read here").is_empty());
+    assert!(
+        super::super::parse_read_paths("[READ]   ").is_empty(),
+        "裸声明行不算路径"
+    );
+}
+
+/// 在场性核验：命中任一候选根=在场；全缺席/绝对路径/`..`/无根=缺席并带原因。
+#[test]
+fn test_missing_read_inputs() {
+    let dir = std::env::temp_dir().join(format!(
+        "nmb-planner-read-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    std::fs::write(dir.join("docs/plan.md"), "# plan").unwrap();
+
+    let ac = "[READ] docs/plan.md\n[READ] docs/absent.md\n[READ] ../escape.md\n[READ] C:/abs.md";
+    let missing = super::super::missing_read_inputs(ac, &[dir.as_path()]);
+    let names: Vec<&str> = missing.iter().map(|(p, _)| p.as_str()).collect();
+    // plan.md 在场；absent.md 全根缺席；../ 与绝对路径形态非法计缺席
+    assert_eq!(names, vec!["docs/absent.md", "../escape.md", "C:/abs.md"]);
+    assert!(
+        missing[0].1.contains("所有候选根均无此文件"),
+        "缺席原因须可读: {:?}",
+        missing[0]
+    );
+    assert!(
+        missing[1].1.contains(".."),
+        "`..` 形态原因须点明越界: {:?}",
+        missing[1]
+    );
+    // C:/abs.md：Windows 判绝对路径形态非法；Linux 判相对路径全根缺席——两平台都缺席
+    // （is_absolute 平台相关，原因文本不跨平台断言），names 集合一致才是契约。
+
+    // 无候选根（调用方未提供项目目录）= 全缺席（fail-closed）
+    let all = super::super::missing_read_inputs("[READ] docs/plan.md", &[]);
+    assert_eq!(all.len(), 1);
+    assert!(all[0].1.contains("无候选根可核"));
+
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 // ---------------------------------------------------------------------------

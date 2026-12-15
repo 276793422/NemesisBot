@@ -222,6 +222,7 @@ fn classify_review_gap_priority_order() {
         verdict,
         reasons: vec![],
         gap: String::new(),
+        gap_kind: None,
         experience: None,
         need_evidence: None,
         evidence_request: None,

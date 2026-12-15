@@ -46,6 +46,16 @@ const touchpoints = ref<TouchpointRow[]>([])
 // ⏸ 等我处理：一键只亮触点卡、其余置灰（非过滤隐藏——列结构不动）。
 const tpOnly = ref(false)
 
+// 有 pending 触点卡代言的单：看板列内置顶触点卡已独家承载「等人裁决」
+// 信号（amber 描边 + ✋徽标不再重复挂——否则同一列出现两个黄框，
+// 承载单卡与触点卡标题同形态，用户无法分辨是两张单还是一张单亮两次）。
+// 手动停车档案（handoff）不在触点集合内，其 is-decision 不受影响。
+const tpIssueIds = computed(() => {
+  const s = new Set<number>()
+  for (const r of touchpoints.value) s.add(r.touchpoint.issue_id)
+  return s
+})
+
 const columns = computed(() =>
   STATUSES.map((s) => ({
     ...s,
@@ -232,7 +242,7 @@ useBoardChanged(() => load(true))
             v-for="issue in col.issues"
             :key="issue.id"
             class="kanban-card"
-            :class="{ 'dragging': dragIssueId === issue.id, 'drop-before': dragOverCardId === issue.id, 'is-decision': !!issue.needs_user, 'tp-dim': tpOnly }"
+            :class="{ 'dragging': dragIssueId === issue.id, 'drop-before': dragOverCardId === issue.id, 'is-decision': !!issue.needs_user && !tpIssueIds.has(issue.id), 'tp-dim': tpOnly }"
             draggable="true"
             @dragstart="onDragStart(issue, $event)"
             @dragend="onDragEnd"
@@ -268,9 +278,11 @@ useBoardChanged(() => load(true))
             </div>
             <div class="kanban-card-title">
               {{ issue.title }}
-              <!-- 决策可见性（2026-10-15 批）：列内扫视也要看到「在等人」。 -->
+              <!-- 决策可见性（2026-10-15 批）：列内扫视也要看到「在等人」。
+                   有置顶触点卡代言的单不再重复挂（触点卡已亮，同列双黄框
+                   是视觉重复）；列表页/详情/流程图无触点置顶卡，照常亮。 -->
               <span
-                v-if="issue.needs_user"
+                v-if="issue.needs_user && !tpIssueIds.has(issue.id)"
                 class="badge badge-decision"
                 :title="`停车待裁决：${issue.needs_user.stop_kind_label || ''}${issue.needs_user.hint ? ' — ' + issue.needs_user.hint : ''}`"
                 data-test="needs-user-badge"

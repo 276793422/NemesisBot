@@ -18,10 +18,11 @@ use crate::models::{
     Channel, ChannelMember, ChannelMessage, Comment, CommentType, DispatchRecord, ExecutionTier,
     Issue, IssueFilter, IssuePatch, IssueStatus, LedgerEntry, NewAsset, NewAutopilot, NewChannel,
     NewChannelMessage, NewComment, NewIssue, NewNotification, NewRelayRound, NewTeamMemory,
-    NewTouchpoint, Notification, PROJECT_TYPE_PROJECT_DEV, PlaytestPendingRow, PostedMessage,
-    Project, ProjectPatch, RelayForm, RelayRound, RelayRoundState, SelfcheckPendingRow, Subscriber,
-    TeamMemoryEntry, Touchpoint, TouchpointStatus, channel_message_type, dispatch_state,
-    notification_kind, thread_kind, valid_project_type,
+    NewTouchpoint, Notification, PROJECT_TYPE_PROJECT_DEV, PROJECT_TYPES, PlaytestPendingRow,
+    PostedMessage, Project, ProjectPatch, RelayForm, RelayRound, RelayRoundState,
+    SelfcheckPendingRow, Subscriber, TeamMemoryEntry, Touchpoint, TouchpointStatus,
+    channel_message_type, dispatch_state, initial_project_status, notification_kind, thread_kind,
+    valid_project_type,
 };
 
 /// Thread-safe SQLite board store.
@@ -201,7 +202,28 @@ impl BoardStore {
             .map(str::trim)
             .unwrap_or("")
             .is_empty();
-        if ac_blank {
+        // 辅助单豁免（NB-31 假 FAIL 源头根修，2026-12-15）：流程辅助单
+        // （步骤单/起草单/返工单等，`is_auxiliary_new_issue`）建单时**不做**
+        // ac_gen 自动推导——辅助单是工序挂件不是执行任务，其「验收」是流程
+        // 语义（人工触点/步骤闸），套执行任务尺子（「目标已达成并验证」）会
+        // 把实现轮标准烧进数据库（NB-23 步骤单建单即带实现轮 AC，误发车评审
+        // 按它连判假 FAIL 的源头）。返工单的差距闭合清单是显式 AC（非空白），
+        // 不受此豁免影响。评审侧对存量缺 AC 辅助单的兜底豁免见
+        // [`crate::review`] 渲染层（is_auxiliary 参数）。
+        //
+        // 伞单同豁免（origin_type=project 容器单，判定真相源
+        // nemesis-web plan.rs `is_umbrella_issue`，nemesis-board 内字面量
+        // 先例 project_steps.rs）：伞单无工作语义（工作在子单/孙单），它
+        // 自己的「验收」= 项目收口聚合评审；带 autoAC 会被
+        // `join_project_review_ac` 拼进收口标准污染评审（顶层单全集含
+        // 伞单）。刻意**不混入** `is_auxiliary_new_issue`——伞单是父单/项目
+        // 收口判定与 auto_decide 的合法载体（is_auxiliary_issue 消费面
+        // 会排除它），两套豁免语义分治。
+        let origin_type = new.origin.as_ref().map(|o| o.origin_type.as_str());
+        if ac_blank
+            && !crate::is_auxiliary_new_issue(new.title.trim(), new.origin.as_ref())
+            && origin_type != Some("project")
+        {
             new.acceptance_criteria = crate::ac_gen::generate_acceptance_criteria(
                 new.title.trim(),
                 new.description.trim(),
@@ -1902,7 +1924,60 @@ impl BoardStore {
         Ok(true)
     }
 
-    /// 订阅（幂等；reason 覆盖更新）。
+    /// 步骤单终态重开（requirement-dev 八步流程回流）：把处于 done 的
+    /// 步骤单退回 in_progress。done 是状态机终态（[Self::rollback_decision]
+    /// 同款裁决：重开是流程纠错特权，不进 can_transition 词表），故走
+    /// bypass 直改 + System 评论 + status_change 审计留痕。marker 用独立的
+    /// `step_reopen:` 前缀——不落 `done_rollback:` 词表，避免被
+    /// [`Self::list_rollback_precedents`] 判例沉淀误捞（步骤单不是自动
+    /// 收货决策，语义不同）。仅当前 done 生效——非 done 返回 `Ok(false)`
+    /// （调用方按「无需重开」处理，幂等）。
+    pub fn reopen_done_step_issue(&self, issue_id: i64, reason: &str) -> Result<bool, String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let status: String = tx
+            .query_row(
+                "SELECT status FROM issue WHERE id = ?1",
+                params![issue_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("issue {issue_id} 不存在"))?;
+        if status != crate::models::IssueStatus::Done.as_str() {
+            return Ok(false);
+        }
+        let now = Self::now();
+        tx.execute(
+            "UPDATE issue SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![
+                crate::models::IssueStatus::InProgress.as_str(),
+                now,
+                issue_id
+            ],
+        )
+        .map_err(|e| format!("reopen_done_step_issue: {e}"))?;
+        let actor = Actor::system("board");
+        insert_comment(
+            &tx,
+            issue_id,
+            &actor,
+            &format!("↩ 步骤回流：{reason}——步骤单重开（done 为终态，走流程旁路重开）。"),
+            None,
+            CommentType::System,
+            now,
+        )?;
+        insert_activity(
+            &tx,
+            issue_id,
+            &actor,
+            "status_changed",
+            Some(&format!("step_reopen:done→in_progress:{reason}")),
+            now,
+        )?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
     pub fn subscribe(&self, issue_id: i64, who: &Actor, reason: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         insert_subscriber(&conn, issue_id, who, reason)
@@ -1968,18 +2043,32 @@ impl BoardStore {
             return Err("project name must not be empty".to_string());
         }
         if !valid_project_type(project_type) {
+            let valid = PROJECT_TYPES
+                .iter()
+                .map(|t| format!("{t} {}", crate::models::project_type_display(t)))
+                .collect::<Vec<_>>()
+                .join("、");
             return Err(format!(
-                "unknown project type: {project_type} (valid: project-dev)"
+                "unknown project type: {project_type} (valid: {valid})"
             ));
         }
+        // 初始状态按项目类型分派（2026-12-13 requirement-dev 批1）：需求开发
+        // 流程创建即「方案确认」环节（pending_confirm——方案确认人工闸，不
+        // 确认不拆解，拆解闸在编排流程② before_plan 读此态拒行）；其余类型
+        // 沿用 active（创建即就绪）。创建不走转移表（进入态不是转移）。
+        // 分派表单一真相源 = models::initial_project_status（建项目脚手架
+        // 的种子 manifest 同源）。
+        let initial_status = initial_project_status(project_type).as_str();
+        let initial_phase = crate::models::initial_project_phase(project_type).as_str();
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Self::now();
         conn.execute(
-            "INSERT INTO project (name, description, status, priority, lead_type, lead_id, icon, acceptance_criteria, directory, unattended, project_type, created_at)
-             VALUES (?1, ?2, 'active', 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO project (name, description, status, priority, lead_type, lead_id, icon, acceptance_criteria, directory, unattended, project_type, phase, created_at)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 name,
                 description,
+                initial_status,
                 lead.as_ref().map(|l| l.kind.as_str()),
                 lead.as_ref().map(|l| l.id.as_str()),
                 icon,
@@ -1987,6 +2076,7 @@ impl BoardStore {
                 directory,
                 unattended.map(|b| b as i64),
                 project_type,
+                initial_phase,
                 now,
             ],
         )
@@ -2034,11 +2124,38 @@ impl BoardStore {
         let status = match &patch.status {
             Some(raw) => {
                 let new = crate::models::ProjectStatus::from_str(raw).ok_or_else(|| {
-                    format!("未知项目状态 {raw:?}（合法值：active/in_progress/completed/archived）")
+                    format!(
+                        "未知项目状态 {raw:?}（合法值：{}）",
+                        crate::models::ProjectStatus::ALL_STATUS_VALUES.join("/")
+                    )
                 })?;
                 let old_status = crate::models::ProjectStatus::from_str(&old.status)
                     .unwrap_or(crate::models::ProjectStatus::Active);
                 crate::project_state::validate_transition(old_status, new)?;
+                // Archived → pending_confirm 对称恢复的语义守卫：仅
+                // requirement-dev 项目在方案确认环节（phase 处于步骤 1~2
+                // 相位）归档后放行——归档保留 phase，恢复按 phase 回原位。
+                // 其余类型/相位 loud 拒绝，防造出「status=active 但
+                // phase=pending_confirm」同族夹生态（恢复后确认/驳回臂
+                // 只认 pending_confirm，夹生态=流程永久卡死）。
+                if new == crate::models::ProjectStatus::PendingConfirm
+                    && old_status == crate::models::ProjectStatus::Archived
+                {
+                    let phase_ok = matches!(
+                        crate::models::ProjectPhase::parse(&old.phase)
+                            .unwrap_or(crate::models::ProjectPhase::None),
+                        crate::models::ProjectPhase::Identifying
+                            | crate::models::ProjectPhase::Drafting
+                            | crate::models::ProjectPhase::PendingConfirm
+                    );
+                    if old.project_type != crate::models::PROJECT_TYPE_REQUIREMENT_DEV || !phase_ok
+                    {
+                        return Err(format!(
+                            "archived → pending_confirm 仅限需求开发项目在方案确认环节（phase=drafting/pending_confirm）归档后的对称恢复（当前 project_type={}，phase={}）；普通恢复请用 active",
+                            old.project_type, old.phase
+                        ));
+                    }
+                }
                 new.as_str().to_string()
             }
             None => old.status,
@@ -2067,6 +2184,157 @@ impl BoardStore {
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
+    }
+
+    /// 硬删一个**已归档**项目及其全部从属数据（单事务，不留半删态）。
+    /// 守卫：项目必须存在且 `status = archived`，活项目 loud 拒绝（先归档
+    /// 再删——归档是可恢复的软删除缓冲，硬删只对缓冲内的项目放行）。
+    ///
+    /// 级联清单（真相源 `db.rs` 建表外键）：
+    /// - 按 project_id 直删：issue / autopilot / board_touchpoints
+    /// - 按项目 issue_id 集合级联：comment / attachment / issue_dependency
+    ///   （双向边）/ issue_subscriber / issue_dispatch / notification /
+    ///   asset（origin_issue 列）/ selfcheck_pending / playtest_pending /
+    ///   challenge_gate / relay_round / challenge_nudge / activity_log
+    /// - 全局表（dispatch_baseline / fingerprint_counted / msg_dedup /
+    ///   team_memory / seq_ledger / channel* / board_meta）不碰
+    ///
+    /// **绑定目录只释放占用，绝不碰盘上文件**：project 行删掉后
+    /// `resolve_project_directory` 的重叠预检不再看到该目录，同名同目录
+    /// 可再建（建表时目录已存在 = 合法直接复用）。
+    ///
+    /// 留痕：返回 [`DeletedProjectStats`]（WSAPI 响应体可见）+ 调用方
+    /// tracing——activity_log 是 issue 作用域，项目级审计行无处安放。
+    pub fn delete_project(&self, id: i64) -> Result<crate::models::DeletedProjectStats, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let proj: Project = conn
+            .query_row(
+                "SELECT * FROM project WHERE id = ?1",
+                params![id],
+                row_to_project,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("project {id} not found"))?;
+        if proj.status != crate::models::ProjectStatus::Archived.as_str() {
+            return Err(format!(
+                "仅已归档（archived）项目可删除：项目 {} 当前状态为 {}，请先归档再删除",
+                proj.name, proj.status
+            ));
+        }
+        let mut conn = conn;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut st = crate::models::DeletedProjectStats {
+            project_id: proj.id,
+            project_name: proj.name.clone(),
+            directory: proj.directory.clone(),
+            ..Default::default()
+        };
+        // 依赖边双向清：别的项目 issue 可能 depends_on 本项目 issue
+        //（跨项目依赖），只清 issue_id 侧会留下指向已删 issue 的悬空边。
+        st.dependencies =
+            tx.execute(
+                "DELETE FROM issue_dependency
+                 WHERE issue_id IN (SELECT id FROM issue WHERE project_id = ?1)
+                    OR depends_on IN (SELECT id FROM issue WHERE project_id = ?1)",
+                params![id],
+            )
+            .map_err(|e| format!("delete_project issue_dependency: {e}"))? as u64;
+        for (table, key, count) in [
+            (
+                "comment",
+                "issue_id IN (SELECT id FROM issue WHERE project_id = ?1)",
+                &mut st.comments,
+            ),
+            (
+                "attachment",
+                "issue_id IN (SELECT id FROM issue WHERE project_id = ?1)",
+                &mut st.attachments,
+            ),
+            (
+                "issue_subscriber",
+                "issue_id IN (SELECT id FROM issue WHERE project_id = ?1)",
+                &mut st.subscribers,
+            ),
+            (
+                "issue_dispatch",
+                "issue_id IN (SELECT id FROM issue WHERE project_id = ?1)",
+                &mut st.dispatches,
+            ),
+            (
+                "notification",
+                "issue_id IN (SELECT id FROM issue WHERE project_id = ?1)",
+                &mut st.notifications,
+            ),
+            (
+                "asset",
+                "origin_issue IN (SELECT id FROM issue WHERE project_id = ?1)",
+                &mut st.assets,
+            ),
+            (
+                "selfcheck_pending",
+                "issue_id IN (SELECT id FROM issue WHERE project_id = ?1)",
+                &mut st.selfcheck_pending,
+            ),
+            (
+                "playtest_pending",
+                "issue_id IN (SELECT id FROM issue WHERE project_id = ?1)",
+                &mut st.playtest_pending,
+            ),
+            (
+                "challenge_gate",
+                "issue_id IN (SELECT id FROM issue WHERE project_id = ?1)",
+                &mut st.challenge_gates,
+            ),
+            (
+                "relay_round",
+                "issue_id IN (SELECT id FROM issue WHERE project_id = ?1)",
+                &mut st.relay_rounds,
+            ),
+            (
+                "challenge_nudge",
+                "issue_id IN (SELECT id FROM issue WHERE project_id = ?1)",
+                &mut st.challenge_nudges,
+            ),
+            (
+                "activity_log",
+                "issue_id IN (SELECT id FROM issue WHERE project_id = ?1)",
+                &mut st.activities,
+            ),
+            (
+                // 触点双键：正常挂 project_id；兜底再按 issue 集合清一次
+                //（project_id NULL 但挂本项目 issue 的存量形态）。
+                "board_touchpoints",
+                "project_id = ?1 OR issue_id IN (SELECT id FROM issue WHERE project_id = ?1)",
+                &mut st.touchpoints,
+            ),
+        ] {
+            *count = tx
+                .execute(&format!("DELETE FROM {table} WHERE {key}"), params![id])
+                .map_err(|e| format!("delete_project {table}: {e}"))? as u64;
+        }
+        st.autopilots = tx
+            .execute("DELETE FROM autopilot WHERE project_id = ?1", params![id])
+            .map_err(|e| format!("delete_project autopilot: {e}"))? as u64;
+        st.issues = tx
+            .execute("DELETE FROM issue WHERE project_id = ?1", params![id])
+            .map_err(|e| format!("delete_project issue: {e}"))? as u64;
+        tx.execute("DELETE FROM project WHERE id = ?1", params![id])
+            .map_err(|e| format!("delete_project project: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("delete_project commit: {e}"))?;
+        tracing::warn!(
+            project_id = st.project_id,
+            project_name = %st.project_name,
+            total_rows = st.total_rows(),
+            "看板项目已删除（归档硬删）：工单 {} 评论 {} 触点 {} autopilot {}（绑定目录 {:?} 占用已释放，盘上文件未动）",
+            st.issues,
+            st.comments,
+            st.touchpoints,
+            st.autopilots,
+            st.directory,
+        );
+        Ok(st)
     }
 
     // -----------------------------------------------------------------------
@@ -2401,6 +2669,24 @@ impl BoardStore {
             params![tier.as_str(), id],
         )
         .map_err(|e| format!("set_project_execution: {e}"))?;
+        drop(conn);
+        self.get_project(id)
+    }
+
+    /// 改项目编排阶段（v34 列 `project.phase`，写入收口单点——ProjectPatch
+    /// 刻意不含，防人工随手改坏流程状态机）。由编排流程状态机驱动，重启
+    /// `recover` 凭库里本列续走。
+    pub fn set_project_phase(
+        &self,
+        id: i64,
+        phase: crate::models::ProjectPhase,
+    ) -> Result<Project, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE project SET phase = ?1 WHERE id = ?2",
+            params![phase.as_str(), id],
+        )
+        .map_err(|e| format!("set_project_phase: {e}"))?;
         drop(conn);
         self.get_project(id)
     }
@@ -5864,7 +6150,8 @@ fn coerce_project_status(raw: String) -> String {
     static WARNED: std::sync::Once = std::sync::Once::new();
     WARNED.call_once(|| {
         tracing::warn!(
-            "[BoardStore] project.status 存在未知值 {raw:?}（词表 active/in_progress/completed/archived），读取时按 active 处理"
+            "[BoardStore] project.status 存在未知值 {raw:?}（词表 {}），读取时按 active 处理",
+            crate::models::ProjectStatus::ALL_STATUS_VALUES.join("/")
         );
     });
     "active".to_string()
@@ -5912,6 +6199,7 @@ fn row_to_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
                 _ => PROJECT_TYPE_PROJECT_DEV.to_string(),
             }
         },
+        phase: row.get::<_, Option<String>>("phase")?.unwrap_or_default(),
         created_at: row.get("created_at")?,
     })
 }

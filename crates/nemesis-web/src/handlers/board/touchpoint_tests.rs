@@ -19,9 +19,10 @@ use nemesis_config::BoardAttendanceConfig;
 use super::tests::{make_ctx_with_board, unique_dir};
 use super::touchpoints::{
     TouchpointResume, blocking_cap_ms, create_and_default_touchpoint, create_criteria_card,
-    create_touchpoint_card, deadline_from_cfg, install_touchpoint_resume_hook,
-    latest_rework_recheck, list_touchpoints, now_ms, resolve_unattended, respond_touchpoint,
-    sweep_touchpoint_timeouts_with_config, touchpoint_workbench_payload,
+    create_plan_confirm_card, create_touchpoint_card, deadline_from_cfg,
+    install_touchpoint_resume_hook, latest_rework_recheck, list_touchpoints, now_ms,
+    resolve_unattended, respond_touchpoint, sweep_touchpoint_timeouts_with_config,
+    touchpoint_workbench_payload,
 };
 use crate::handlers::workbench::WorkbenchHandler;
 use crate::ws_router::{ModuleHandler, RequestContext};
@@ -992,6 +993,166 @@ fn test_sweep_park_cap_notice_once() {
 }
 
 // ---------------------------------------------------------------------------
+// 归档项目冻结（2026-12-14 BUG 方案 A）：list 过滤 / sweep 跳过 / respond
+// 拦截 / workbench 只读投影——同一谓词四面同验
+// ---------------------------------------------------------------------------
+
+/// 归档冻结夹具：项目 + 项目内过期 pending 触点 + 项目归档落位。
+/// （过期 deadline：sweep 断言「到点也不动」更有说服力。）
+fn archived_project_touchpoint_fixture(
+    store: &BoardStore,
+    project_name: &str,
+) -> (
+    nemesis_board::models::Project,
+    nemesis_board::models::Touchpoint,
+) {
+    let project = store
+        .create_project(
+            project_name,
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .expect("create project");
+    let issue = in_review_issue(store, "归档项目触点单", Some(project.id));
+    let tp = hang(
+        store,
+        issue.id,
+        Some(project.id),
+        TouchpointKind::Spec,
+        now_ms() - 1_000,
+    );
+    store
+        .update_project(
+            project.id,
+            &nemesis_board::models::ProjectPatch {
+                status: Some("archived".into()),
+                ..Default::default()
+            },
+        )
+        .expect("archive project");
+    (project, tp)
+}
+
+#[test]
+fn archived_project_touchpoints_frozen_everywhere() {
+    let (_dir, store) = open_store("tp-archived-freeze");
+    let (_project, arch_tp) = archived_project_touchpoint_fixture(&store, "归档冻结项目");
+    // 散单过期 pending 对照组（不受归档影响）。
+    let loose_issue = in_review_issue(&store, "散单对照", None);
+    let loose_tp = hang(
+        &store,
+        loose_issue.id,
+        None,
+        TouchpointKind::Spec,
+        now_ms() - 1_000,
+    );
+
+    let ids = |out: &serde_json::Value| -> Vec<i64> {
+        out["touchpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["touchpoint"]["id"].as_i64().unwrap())
+            .collect()
+    };
+
+    // ① list 缺省 = 冻结隐藏：归档触点不出现、不进 pending_count；散单在。
+    let out = list_touchpoints(&store, &serde_json::json!({})).unwrap();
+    let got = ids(&out);
+    assert!(
+        !got.contains(&arch_tp.id),
+        "归档项目触点缺省必须隐藏：{out}"
+    );
+    assert!(got.contains(&loose_tp.id), "散单对照不受影响：{out}");
+    assert_eq!(out["pending_count"], 1, "pending_count 不数归档触点：{out}");
+
+    // ② all=true / all+status 同口径隐藏；显式 include_archived_projects
+    //    放行（项目页已归档折叠区只读历史靠它）。
+    let out = list_touchpoints(&store, &serde_json::json!({ "all": true })).unwrap();
+    assert!(!ids(&out).contains(&arch_tp.id));
+    let out = list_touchpoints(
+        &store,
+        &serde_json::json!({ "all": true, "status": "pending" }),
+    )
+    .unwrap();
+    assert!(!ids(&out).contains(&arch_tp.id));
+    let out = list_touchpoints(
+        &store,
+        &serde_json::json!({ "all": true, "include_archived_projects": true }),
+    )
+    .unwrap();
+    assert!(
+        ids(&out).contains(&arch_tp.id),
+        "显式放行应回历史触点（只读）：{out}"
+    );
+
+    // ③ workbench 载荷只读投影：归档触点 project_archived=true；散单 false。
+    let out = touchpoint_workbench_payload(&store, &att_cfg(), arch_tp.id).unwrap();
+    assert_eq!(out["project_archived"], true, "归档触点应投影只读位：{out}");
+    let out = touchpoint_workbench_payload(&store, &att_cfg(), loose_tp.id).unwrap();
+    assert_eq!(out["project_archived"], false);
+
+    // ④ respond 硬拦：归档触点动作 loud 拒绝（提示先恢复项目）。
+    let err = respond_touchpoint(
+        &store,
+        &att_cfg(),
+        &Actor::admin("h"),
+        arch_tp.id,
+        "confirm",
+        &serde_json::json!({}),
+    )
+    .expect_err("归档项目触点动作必须被拦");
+    assert!(err.contains("已归档"), "报错应点名归档：{err}");
+    assert_eq!(
+        store.get_touchpoint(arch_tp.id).unwrap().unwrap().status,
+        TouchpointStatus::Pending,
+        "拦截不动触点状态"
+    );
+
+    // ⑤ sweep 跳过：到点也不默认收口、不计 checked；散单对照照常收口。
+    let stats = sweep_touchpoint_timeouts_with_config(&att_cfg(), &store, now_ms());
+    assert_eq!(stats.checked, 1, "归档触点不计入 checked");
+    assert_eq!(stats.defaulted, 1, "散单对照照常默认收口");
+    assert_eq!(
+        store.get_touchpoint(arch_tp.id).unwrap().unwrap().status,
+        TouchpointStatus::Pending,
+        "归档触点 sweep 不动"
+    );
+    assert_eq!(
+        store.get_touchpoint(loose_tp.id).unwrap().unwrap().status,
+        TouchpointStatus::TimeoutDefaulted,
+        "散单对照已超时默认收口"
+    );
+}
+
+#[test]
+fn archived_project_parked_touchpoint_sweep_skipped() {
+    let (_dir, store) = open_store("tp-archived-parked");
+    let (_project, arch_tp) = archived_project_touchpoint_fixture(&store, "归档停车项目");
+    // 直落 parked_sync（pending → parked_sync 合法边，先例 test_sweep_park_cap_notice_once）。
+    store
+        .transition_touchpoint(arch_tp.id, TouchpointStatus::ParkedSync, "{}")
+        .unwrap();
+    let cfg = att_cfg_checkpoint(60);
+
+    let t0 = now_ms();
+    let stats = sweep_touchpoint_timeouts_with_config(&cfg, &store, t0 + 60_000);
+    assert_eq!(stats.cap_noticed, 0, "归档项目停车触点不通报");
+    let fresh = store.get_touchpoint(arch_tp.id).unwrap().unwrap();
+    assert!(
+        !fresh.audit.contains("\"park_cap_notice\""),
+        "audit 不应有 park_cap_notice: {}",
+        fresh.audit
+    );
+    assert_eq!(fresh.status, TouchpointStatus::ParkedSync);
+}
+
+// ---------------------------------------------------------------------------
 // resolve_unattended 三态优先级
 // ---------------------------------------------------------------------------
 
@@ -1184,6 +1345,7 @@ fn test_workbench_payload_semantics() {
         "overdue",
         "default_action",
         "unattended",
+        "project_archived",
         "timeout_secs",
     ] {
         assert!(out.get(key).is_some(), "载荷缺键 {key}: {out}");
@@ -1993,4 +2155,396 @@ fn test_criteria_workbench_payload_projects_default_action() {
     // plan_confirm：默认动作 = 砍扩展（扩展非空沉默即砍）。
     let out = touchpoint_workbench_payload(&store, &att_cfg(), plan_tp.id).unwrap();
     assert_eq!(out["default_action"], "cut_expansions");
+}
+
+#[test]
+fn test_plan_confirm_strong_human_gate_never_times_out_or_mutes() {
+    let (_dir, store) = open_store("tp-plan-confirm-gate");
+    let proj = store
+        .create_project("方案强闸项目", "", None, "", "", None, None, "project-dev")
+        .unwrap();
+    let umbrella = store
+        .create_issue(nemesis_board::models::NewIssue {
+            title: "项目伞单".to_string(),
+            project_id: Some(proj.id),
+            origin: Some(nemesis_board::models::TaskOrigin {
+                origin_type: "project".to_string(),
+                origin_id: proj.id.to_string(),
+                origin_meta: Default::default(),
+            }),
+            creator: Actor::admin("test"),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // deadline_from_cfg 对 PlanConfirm 恒返 0。
+    let cfg = att_cfg();
+    assert_eq!(
+        deadline_from_cfg(1_700_000_000_000, &cfg, TouchpointKind::PlanConfirm),
+        0
+    );
+
+    let tp = create_plan_confirm_card(
+        &store,
+        &Actor::system("requirement-dev"),
+        umbrella.id,
+        Some(proj.id),
+        r#"{"summary":"方案概述","acceptance_criteria":"- 全部测试通过"}"#,
+    )
+    .unwrap();
+    assert_eq!(tp.deadline_ms, 0);
+
+    // 工作台载荷投影：timeout_secs = 0 / default_action = await_human / overdue = false。
+    let wb = touchpoint_workbench_payload(&store, &cfg, tp.id).unwrap();
+    assert_eq!(wb["touchpoint"]["kind"], "plan_confirm");
+    assert_eq!(wb["timeout_secs"], 0);
+    assert_eq!(wb["default_action"], "await_human");
+    assert_eq!(wb["overdue"], false);
+
+    // 即使手工挂一个已过期的 PlanConfirm 触点，timeout_sweep 也绝不自动默认收口。
+    let forged = store
+        .create_touchpoint(&nemesis_board::models::NewTouchpoint {
+            issue_id: umbrella.id,
+            project_id: Some(proj.id),
+            kind: TouchpointKind::PlanConfirm,
+            deadline_ms: 1_000, // 故意伪造已过期
+            payload: "{}".to_string(),
+        })
+        .unwrap();
+    let stats = sweep_touchpoint_timeouts_with_config(&cfg, &store, 9_999_999_999_999);
+    assert_eq!(stats.defaulted, 0);
+    assert_eq!(
+        store.get_touchpoint(forged.id).unwrap().unwrap().status,
+        TouchpointStatus::Pending,
+        "强人工闸即使 deadline 非零也永不超时自动跳过"
+    );
+
+    // 拒绝「别再问我」静音跳过。
+    let err = respond_touchpoint(
+        &store,
+        &cfg,
+        &Actor::admin("human"),
+        tp.id,
+        "mute",
+        &serde_json::json!({}),
+    )
+    .expect_err("PlanConfirm 强闸必须拒绝 mute");
+    assert!(err.contains("强人工闸"), "{err}");
+
+    // 拒绝 revise_spec / rework_local。
+    assert!(
+        respond_touchpoint(
+            &store,
+            &cfg,
+            &Actor::admin("human"),
+            tp.id,
+            "revise_spec",
+            &serde_json::json!({"spec": "x"}),
+        )
+        .is_err()
+    );
+    assert!(
+        respond_touchpoint(
+            &store,
+            &cfg,
+            &Actor::admin("human"),
+            tp.id,
+            "rework_local",
+            &serde_json::json!({"reason": "x"}),
+        )
+        .is_err()
+    );
+
+    // reject 缺 reason 拒绝，带 reason 转 VetoedLocal。
+    assert!(
+        respond_touchpoint(
+            &store,
+            &cfg,
+            &Actor::admin("human"),
+            tp.id,
+            "reject",
+            &serde_json::json!({}),
+        )
+        .is_err()
+    );
+    let rejected = respond_touchpoint(
+        &store,
+        &cfg,
+        &Actor::admin("human"),
+        tp.id,
+        "reject",
+        &serde_json::json!({"reason": "拆分粒度太粗，需细化接口层"}),
+    )
+    .unwrap();
+    assert_eq!(rejected["touchpoint"]["status"], "vetoed_local");
+    let hi: serde_json::Value =
+        serde_json::from_str(rejected["touchpoint"]["human_input"].as_str().unwrap()).unwrap();
+    assert_eq!(hi["action"], "reject");
+    assert_eq!(hi["reason"], "拆分粒度太粗，需细化接口层");
+
+    // reject_scratch：reason 可选（空也接受），转 VetoedLocal。
+    let forged2 = store
+        .create_touchpoint(&nemesis_board::models::NewTouchpoint {
+            issue_id: umbrella.id,
+            project_id: Some(proj.id),
+            kind: TouchpointKind::PlanConfirm,
+            deadline_ms: 0,
+            payload: "{}".to_string(),
+        })
+        .unwrap();
+    let scratched = respond_touchpoint(
+        &store,
+        &cfg,
+        &Actor::admin("human"),
+        forged2.id,
+        "reject_scratch",
+        &serde_json::json!({}),
+    )
+    .unwrap();
+    assert_eq!(scratched["touchpoint"]["status"], "vetoed_local");
+    let hi2: serde_json::Value =
+        serde_json::from_str(scratched["touchpoint"]["human_input"].as_str().unwrap()).unwrap();
+    assert_eq!(hi2["action"], "reject_scratch");
+    assert_eq!(hi2["reason"], "");
+
+    // confirm 透传人工编辑后的 acceptance_criteria，且不强制转移 backlog 伞单。
+    let confirmed = respond_touchpoint(
+        &store,
+        &cfg,
+        &Actor::admin("human"),
+        forged.id,
+        "confirm",
+        &serde_json::json!({
+            "acceptance_criteria": "- 人工补充的验收标准",
+            "plan_markdown": "# 修订后方案"
+        }),
+    )
+    .unwrap();
+    assert_eq!(confirmed["touchpoint"]["status"], "confirmed");
+    assert_eq!(
+        store.get_issue(umbrella.id).unwrap().status,
+        IssueStatus::Backlog,
+        "PlanConfirm confirm 跳过通用承载单转移，由流程 on_touchpoint_resolved 接管"
+    );
+    let hi2: serde_json::Value =
+        serde_json::from_str(confirmed["touchpoint"]["human_input"].as_str().unwrap()).unwrap();
+    assert_eq!(hi2["acceptance_criteria"], "- 人工补充的验收标准");
+    assert_eq!(hi2["plan_markdown"], "# 修订后方案");
+}
+
+/// 人工验收（delivery_accept，requirement-dev 批 3 双层验收）强人工闸全表面：
+/// deadline=0 永不超时 / 工作台投影 await_human / sweep 纵深防御 /
+/// mute 与旧词表动作 loud 拒绝 / rework_dev·rework_process 必填 reason 落
+/// VetoedLocal / confirm·cancel 落账且承载单不走通用转移（归流程臂裁决）。
+#[test]
+fn test_delivery_accept_strong_human_gate_full_surface() {
+    let (_dir, store) = open_store("tp-delivery-accept-gate");
+    let proj = store
+        .create_project("验收强闸项目", "", None, "", "", None, None, "project-dev")
+        .unwrap();
+    let umbrella = store
+        .create_issue(nemesis_board::models::NewIssue {
+            title: "项目伞单".to_string(),
+            project_id: Some(proj.id),
+            origin: Some(nemesis_board::models::TaskOrigin {
+                origin_type: "project".to_string(),
+                origin_id: proj.id.to_string(),
+                origin_meta: Default::default(),
+            }),
+            creator: Actor::admin("test"),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // deadline_from_cfg 对 DeliveryAccept 恒返 0（与 PlanConfirm 同款强闸）。
+    let cfg = att_cfg();
+    assert_eq!(
+        deadline_from_cfg(1_700_000_000_000, &cfg, TouchpointKind::DeliveryAccept),
+        0
+    );
+
+    let tp = create_touchpoint_card(
+        &store,
+        &Actor::system("requirement-dev"),
+        umbrella.id,
+        Some(proj.id),
+        TouchpointKind::DeliveryAccept,
+        r#"{"project_id":1,"project_name":"验收强闸项目","auto_review_note":"自动验收 PASS","acceptance_criteria":"- 全部通过","plan_doc_path":"docs/plan.md"}"#,
+        0,
+    )
+    .unwrap();
+    assert_eq!(tp.deadline_ms, 0);
+
+    // 工作台载荷投影：timeout_secs = 0 / default_action = await_human。
+    let wb = touchpoint_workbench_payload(&store, &cfg, tp.id).unwrap();
+    assert_eq!(wb["touchpoint"]["kind"], "delivery_accept");
+    assert_eq!(wb["timeout_secs"], 0);
+    assert_eq!(wb["default_action"], "await_human");
+    assert_eq!(wb["overdue"], false);
+
+    // 即使手工挂一个已过期的 DeliveryAccept 触点，timeout_sweep 也绝不自动默认收口
+    //（强人工闸纵深防御：kind 跳过 + deadline<=0 跳过双保险）。
+    let forged = store
+        .create_touchpoint(&nemesis_board::models::NewTouchpoint {
+            issue_id: umbrella.id,
+            project_id: Some(proj.id),
+            kind: TouchpointKind::DeliveryAccept,
+            deadline_ms: 1_000, // 故意伪造已过期
+            payload: "{}".to_string(),
+        })
+        .unwrap();
+    let stats = sweep_touchpoint_timeouts_with_config(&cfg, &store, 9_999_999_999_999);
+    assert_eq!(stats.defaulted, 0);
+    assert_eq!(
+        store.get_touchpoint(forged.id).unwrap().unwrap().status,
+        TouchpointStatus::Pending,
+        "人工验收强闸即使 deadline 非零也永不超时自动跳过"
+    );
+
+    // 拒绝「别再问我」静音跳过。
+    let err = respond_touchpoint(
+        &store,
+        &cfg,
+        &Actor::admin("human"),
+        tp.id,
+        "mute",
+        &serde_json::json!({}),
+    )
+    .expect_err("人工验收强闸必须拒绝 mute");
+    assert!(err.contains("强人工闸"), "{err}");
+
+    // 旧词表动作 loud 拒绝（指路 rework_dev / rework_process）。
+    assert!(
+        respond_touchpoint(
+            &store,
+            &cfg,
+            &Actor::admin("human"),
+            tp.id,
+            "revise_spec",
+            &serde_json::json!({"spec": "x"}),
+        )
+        .is_err()
+    );
+    assert!(
+        respond_touchpoint(
+            &store,
+            &cfg,
+            &Actor::admin("human"),
+            tp.id,
+            "rework_local",
+            &serde_json::json!({"reason": "x"}),
+        )
+        .is_err()
+    );
+    let err = respond_touchpoint(
+        &store,
+        &cfg,
+        &Actor::admin("human"),
+        tp.id,
+        "reject",
+        &serde_json::json!({"reason": "x"}),
+    )
+    .expect_err("人工验收不支持 reject（打回语义分双模式）");
+    assert!(err.contains("rework_dev"), "{err}");
+    assert!(
+        respond_touchpoint(
+            &store,
+            &cfg,
+            &Actor::admin("human"),
+            tp.id,
+            "reject_scratch",
+            &serde_json::json!({}),
+        )
+        .is_err()
+    );
+
+    // rework_dev：缺 reason 拒绝；带 reason 转 VetoedLocal + 人工输入落账。
+    assert!(
+        respond_touchpoint(
+            &store,
+            &cfg,
+            &Actor::admin("human"),
+            tp.id,
+            "rework_dev",
+            &serde_json::json!({}),
+        )
+        .is_err()
+    );
+    let reworked = respond_touchpoint(
+        &store,
+        &cfg,
+        &Actor::admin("human"),
+        tp.id,
+        "rework_dev",
+        &serde_json::json!({"reason": "除零场景仍崩溃"}),
+    )
+    .unwrap();
+    assert_eq!(reworked["touchpoint"]["status"], "vetoed_local");
+    let hi: serde_json::Value =
+        serde_json::from_str(reworked["touchpoint"]["human_input"].as_str().unwrap()).unwrap();
+    assert_eq!(hi["action"], "rework_dev");
+    assert_eq!(hi["reason"], "除零场景仍崩溃");
+
+    // rework_process：带 reason 转 VetoedLocal（动作区分留痕）。
+    let reprocessed = respond_touchpoint(
+        &store,
+        &cfg,
+        &Actor::admin("human"),
+        forged.id,
+        "rework_process",
+        &serde_json::json!({"reason": "交付物缺运行说明"}),
+    )
+    .unwrap();
+    assert_eq!(reprocessed["touchpoint"]["status"], "vetoed_local");
+    let hi2: serde_json::Value =
+        serde_json::from_str(reprocessed["touchpoint"]["human_input"].as_str().unwrap()).unwrap();
+    assert_eq!(hi2["action"], "rework_process");
+
+    // confirm：落账 confirmed，承载单不走通用转移（步骤 8 载体单停
+    // in_review，收口关闭归流程臂裁决）——用第三张卡验证。
+    let forged2 = store
+        .create_touchpoint(&nemesis_board::models::NewTouchpoint {
+            issue_id: umbrella.id,
+            project_id: Some(proj.id),
+            kind: TouchpointKind::DeliveryAccept,
+            deadline_ms: 0,
+            payload: "{}".to_string(),
+        })
+        .unwrap();
+    let confirmed = respond_touchpoint(
+        &store,
+        &cfg,
+        &Actor::admin("human"),
+        forged2.id,
+        "confirm",
+        &serde_json::json!({}),
+    )
+    .unwrap();
+    assert_eq!(confirmed["touchpoint"]["status"], "confirmed");
+    assert_eq!(
+        store.get_issue(umbrella.id).unwrap().status,
+        IssueStatus::Backlog,
+        "DeliveryAccept confirm 跳过通用承载单转移，由流程 on_touchpoint_resolved 接管"
+    );
+
+    // cancel：落账 cancelled（放弃项目；流程臂经 resume 归档）。
+    let forged3 = store
+        .create_touchpoint(&nemesis_board::models::NewTouchpoint {
+            issue_id: umbrella.id,
+            project_id: Some(proj.id),
+            kind: TouchpointKind::DeliveryAccept,
+            deadline_ms: 0,
+            payload: "{}".to_string(),
+        })
+        .unwrap();
+    let cancelled = respond_touchpoint(
+        &store,
+        &cfg,
+        &Actor::admin("human"),
+        forged3.id,
+        "cancel",
+        &serde_json::json!({"reason": "需求方向变了"}),
+    )
+    .unwrap();
+    assert_eq!(cancelled["touchpoint"]["status"], "cancelled");
 }

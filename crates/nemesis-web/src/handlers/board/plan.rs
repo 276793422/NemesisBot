@@ -2,28 +2,68 @@
 
 use super::*;
 
-/// needs_user 投影形态（issue.list 与 issue.decision 同构输出）：活档案 +
-/// 状态闸（in_review/in_progress 才算「在等人」——done/cancelled/backlog
-/// 单即使有漏归档旧档案也不亮牌）。无档案 / 状态闸不 through = None。
+/// needs_user 投影形态（issue.list 与 issue.decision 同构输出）：
+/// - **档案臂**：活停车档案 + 状态闸（in_review/in_progress 才算「在等人」
+///   ——done/cancelled/backlog 单即使有漏归档旧档案也不亮牌）。
+/// - **触点臂**（requirement-dev「交付即完成」语义下的等人裁决主形态）：
+///   档案缺席时 pending 人工触点卡在场即亮牌——方案确认/交付验收/规格/
+///   原型/标准五类活卡全在等人。列表「✋ 待决策」chip、「需要人的事」
+///   待裁决泳道、行内 ✋ 徽标三个呈现面同源走本函数，一处接入三面全亮。
+///   触点活卡自带状态机（确认/否决/超时收口后离开 pending 集），无需
+///   状态闸；done/cancelled 承载单上的活卡是孤儿残留，防御性不亮牌。
 pub(super) fn needs_user_projection(
     handoffs: &std::collections::HashMap<String, serde_json::Value>,
     issue: &nemesis_board::Issue,
+    pending_tp: Option<&nemesis_board::models::Touchpoint>,
 ) -> Option<serde_json::Value> {
-    if !matches!(
+    if matches!(
         issue.status,
         nemesis_board::IssueStatus::InReview | nemesis_board::IssueStatus::InProgress
+    ) && let Some(h) = handoffs.get(&issue.number)
+    {
+        let stop_kind = h.get("stop_kind").and_then(|v| v.as_str()).unwrap_or("");
+        return Some(serde_json::json!({
+            "stop_kind": stop_kind,
+            "stop_kind_label": nemesis_board::handoff::stop_kind_label(stop_kind),
+            "suggested_action": h.get("suggested_action").and_then(|v| v.as_str()).unwrap_or(""),
+            "hint": h.get("hint").and_then(|v| v.as_str()).unwrap_or(""),
+            "stopped_at": h.get("stopped_at").cloned().unwrap_or(serde_json::Value::Null),
+        }));
+    }
+    // 触点臂：档案优先（停车档案是更早的强信号），活卡兜底。孤儿闸先行
+    // （done/cancelled 单的活卡 = 裁决流外的异常残留，不进「待决策」计数）。
+    if matches!(
+        issue.status,
+        nemesis_board::IssueStatus::Done | nemesis_board::IssueStatus::Cancelled
     ) {
         return None;
     }
-    let h = handoffs.get(&issue.number)?;
-    let stop_kind = h.get("stop_kind").and_then(|v| v.as_str()).unwrap_or("");
+    let tp = pending_tp?;
     Some(serde_json::json!({
-        "stop_kind": stop_kind,
-        "stop_kind_label": nemesis_board::handoff::stop_kind_label(stop_kind),
-        "suggested_action": h.get("suggested_action").and_then(|v| v.as_str()).unwrap_or(""),
-        "hint": h.get("hint").and_then(|v| v.as_str()).unwrap_or(""),
-        "stopped_at": h.get("stopped_at").cloned().unwrap_or(serde_json::Value::Null),
+        "stop_kind": "touchpoint",
+        "stop_kind_label": touchpoint_needs_label(tp.kind),
+        // 决策面板按 stop_kind=touchpoint 分型给「去工作台裁决」指路按钮
+        // （确认卡操作面在工作台），不落单据级预设按钮——「通过验收→done」
+        // 会绕开确认卡留孤儿卡。
+        "suggested_action": "open_workbench",
+        "hint": "人工裁决卡待处理：在工作台确认 / 编辑 / 驳回 / 放弃",
+        "stopped_at": serde_json::json!(tp.created_at),
+        // 触点定位扩展字段：前端详情面板/列表徽标直达工作台的数据源。
+        "touchpoint_id": tp.id,
+        "touchpoint_kind": tp.kind.as_str(),
     }))
+}
+
+/// 触点 kind → 人话标签（与前端 boardMeta.ts `TOUCHPOINT_LABEL` 同表镜像；
+/// 需求在投影层终译成中文，未知 kind 走枚举穷尽不会落到兜底）。
+fn touchpoint_needs_label(kind: nemesis_board::models::TouchpointKind) -> &'static str {
+    match kind {
+        nemesis_board::models::TouchpointKind::PlanConfirm => "方案待你确认",
+        nemesis_board::models::TouchpointKind::DeliveryAccept => "交付待你验收",
+        nemesis_board::models::TouchpointKind::Spec => "规格待你裁决",
+        nemesis_board::models::TouchpointKind::Prototype => "原型待你裁决",
+        nemesis_board::models::TouchpointKind::Criteria => "标准待你裁决",
+    }
 }
 
 /// 停滞弱信号：in_progress 且最后一条 system 评论命中停摆哨兵标记
@@ -1606,19 +1646,31 @@ pub(super) fn spawn_project_auto_start(
     acceptance_criteria: Option<String>,
     project_id: i64,
 ) -> Result<nemesis_board::Issue, String> {
-    let issue = store.create_issue(NewIssue {
-        title: project_name.to_string(),
-        description: project_description.to_string(),
-        acceptance_criteria: acceptance_criteria.filter(|s| !s.trim().is_empty()),
-        project_id: Some(project_id),
-        origin: Some(nemesis_board::models::TaskOrigin {
-            origin_type: "project".to_string(),
-            origin_id: project_id.to_string(),
-            origin_meta: Default::default(),
-        }),
-        creator: actor.clone(),
-        ..NewIssue::default()
-    })?;
+    // 幂等复用已存在的项目伞单（防 on_created 已建伞单后再建第二张）。
+    let existing = store
+        .list_issues(&nemesis_board::IssueFilter {
+            project_id: Some(project_id),
+            ..Default::default()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .find(|i| i.origin.as_ref().map(|o| o.origin_type.as_str()) == Some("project"));
+    let issue = match existing {
+        Some(u) => u,
+        None => store.create_issue(NewIssue {
+            title: project_name.to_string(),
+            description: project_description.to_string(),
+            acceptance_criteria: acceptance_criteria.filter(|s| !s.trim().is_empty()),
+            project_id: Some(project_id),
+            origin: Some(nemesis_board::models::TaskOrigin {
+                origin_type: "project".to_string(),
+                origin_id: project_id.to_string(),
+                origin_meta: Default::default(),
+            }),
+            creator: actor.clone(),
+            ..NewIssue::default()
+        })?,
+    };
     let agent_loop = match ctx.state.agent_loop.read().clone() {
         Some(l) => l,
         None => {

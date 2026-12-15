@@ -47,83 +47,52 @@ impl ProjectOrchestration for ProjectDevFlow {
         Ok(PlanGate::Proceed)
     }
 
-    /// ③ 现行为迁入（post_agent.rs 项目收口钩子闭包体逐字搬迁，2026-12-11
-    /// 编排框架批1；只把捕获变量 proj_home/proj_deps 换成参数 deps.home/deps
-    /// ——二者本就同源）：旗标 `board.review.auto_close_project` 每次现读。
-    /// 开 → 发起项目收口评审；关（缺省 opt-in）→ 限频提示评论（marker 幂等，
-    /// 同项目一次）指路补救入口；读失败 → fail-closed 转人工（warn 不炸）。
+    /// ③ 委托共享项目收口旗标触发器（`orchestration::trigger_project_completion_with_flag`，
+    /// 与 `requirement-dev` 共用同一份三态旗标读取 + 限频提示评论实现，行为零变化）。
     fn on_subtasks_complete(&self, deps: &BoardReviewDeps, project_id: i64) {
-        let flags = nemesis_config::load_config(&deps.home.join("config.json"))
-            .map(|c| c.board.unwrap_or_default());
-        match flags {
-            Ok(f) if f.auto_review && f.review.auto_close_project => {
-                crate::board::review::spawn_project_review(deps.clone(), project_id);
-            }
-            // 修复3（四场景真机发现#6）：资格满足但旗标关（缺省
-            // opt-in）= 静默 no-op 的显著化——落限频系统评论
-            //（marker 幂等，同项目一次）指路补救入口；旗标现读
-            // 语义不变（用户开启后下次触发即发车）。
-            Ok(_) => {
-                let store = &deps.store;
-                // 评论载体：伞单（origin_type=project 容器单）
-                // 优先，无伞单落首个顶层父单（资格满足保证非空）。
-                let tops = store.list_issues(&nemesis_board::models::IssueFilter {
-                    project_id: Some(project_id),
-                    ..Default::default()
-                });
-                let Ok(tops) = tops else {
-                    return;
-                };
-                let tops: Vec<_> = tops
-                    .into_iter()
-                    .filter(|i| i.parent_issue_id.is_none())
-                    .collect();
-                let Some(target) = tops
-                    .iter()
-                    .find(|i| {
-                        i.origin
-                            .as_ref()
-                            .is_some_and(|o| o.origin_type == "project")
-                    })
-                    .or_else(|| tops.first())
-                else {
-                    return;
-                };
-                const FLAG_HINT_MARKER: &str = "auto_close_project 未开启";
-                let already = store
-                    .list_comments(target.id)
-                    .map(|cs| cs.iter().any(|c| c.content.contains(FLAG_HINT_MARKER)))
-                    .unwrap_or(true); // 读失败 = 视为已提示（限频优先）
-                if already {
-                    return;
-                }
-                if let Err(ce) = store.add_comment(nemesis_board::models::NewComment {
-                    issue_id: target.id,
-                    author: nemesis_board::Actor::system("board"),
-                    content: format!(
-                        "ℹ [{FLAG_HINT_MARKER}] 全部实单已完成，项目自动收口未发车——\
-                         开启 config.json `board.review.auto_close_project` 后下次触发即发车，\
-                         或 `review.retrigger {{\"project_id\":{project_id}}}` 手动触发。"
-                    ),
-                    parent_id: None,
-                    ctype: nemesis_board::models::CommentType::System,
-                }) {
-                    tracing::warn!(
-                        "[Gateway] 项目 {project_id} 收口旗标提示评论落库失败（不影响流程）：{ce}"
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "[Gateway] 项目 {project_id} 收口旗标读取失败（fail-closed 转人工）：{e}"
-                );
-            }
-        }
+        super::trigger_project_completion_with_flag(deps, project_id);
     }
 
     /// ④ 无动作：评审重放 / 拆解恢复 / 父单对账三段引擎 sweep 已覆盖本流程
     /// 全部在途态（流程无私有在途态——规则 2 的「无动作」表态）。
     fn recover(&self, _deps: &BoardReviewDeps) {}
+
+    /// ⑤ 无动作：项目开发流程的 spec / prototype / criteria 触点由引擎既有的
+    /// S1 / S4 / prototype_resume 链路承接，无流程私有触点。
+    fn on_touchpoint_resolved(
+        &self,
+        _deps: &BoardReviewDeps,
+        _project_id: i64,
+        _issue_id: i64,
+        _touchpoint_id: i64,
+        _kind: nemesis_board::models::TouchpointKind,
+        _action: &str,
+        _human_input: &str,
+    ) {
+    }
+
+    /// ⑥ 无动作：项目开发流程无 `phase` 字段，拆解发车后维持空串。
+    fn on_plan_dispatched(
+        &self,
+        _store: &Arc<nemesis_board::BoardStore>,
+        _project_id: i64,
+        _sub_count: usize,
+    ) {
+    }
+
+    /// ⑦ 无动作：项目开发流程无 `phase` 字段，PASS 收口由引擎改状态即可。
+    fn on_project_pass(&self, _store: &Arc<nemesis_board::BoardStore>, _project_id: i64) {}
+
+    /// ⑧ 不接管（恒 `false`）：项目开发流程无双层验收环节——自动验收 PASS
+    /// 直接走引擎默认收口（人工验收属 requirement-dev 步骤 8 的拍板环节）。
+    fn on_project_auto_pass(
+        &self,
+        _deps: &BoardReviewDeps,
+        _project_id: i64,
+        _pass_note: &str,
+    ) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

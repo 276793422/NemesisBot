@@ -34,6 +34,12 @@ checkpoint-git = []
 # 默认关（http clone/push 开箱即用）；https URL 撞传输不支持时错误消息
 # 附开启提示。Windows 走系统 WinHTTP 零新依赖；Linux 走系统 OpenSSL。
 git-https = ["git2/https"]
+# requirement-dev（2026-12-13 看板 requirement-dev 计划批1）：需求开发流程的
+# 项目类型值域开关（纯 cfg 旗标，无依赖变化）。关 = PROJECT_TYPES 不含
+# "requirement-dev"（新建 loud 拒绝，库里存量行读路径宽容落默认「项目开发」）；
+# 开 = 类型值入清单，编排流程实现在 nemesisbot orchestration/requirement_dev/
+# （nemesisbot 同名 feature 双层转发进本 crate——scanner 同款形态）。
+requirement-dev = []
 
 [lints]
 workspace = true

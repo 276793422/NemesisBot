@@ -149,6 +149,24 @@ pub fn write_plan_milestone(store: &BoardStore, parent: &Issue, subs: &[PlannedS
     }
 
     let path = root.join("docs").join("plan.md");
+    // requirement-dev 技术方案保护：方案起草链先把「# 技术方案设计」（含
+    // `## 打包脚本` 章节）写入 plan.md，随后本里程碑若整体覆盖会冲掉打包
+    // 脚本章节——步骤 6/8（验证构建）读 plan.md 第二层解析落空，诚实跳过（真机
+    // live E2E 实证：拆解完成后 plan.md 变纯拆解计划、dist 产物未出）。
+    // 识别信号 = 现有文件含 `## 打包脚本` 标题（仅带脚本的技术方案会
+    // 生成该标题；project-dev 重拆场景的旧拆解计划不含 → 维持覆盖语义
+    // 不变）。冲突时技术方案在前、拆解计划追加在后，两份内容都保全；
+    // 重复执行幂等——先剥离已合并的旧拆解段再追加新段。
+    let body = match std::fs::read_to_string(&path) {
+        Ok(prev) if prev.contains("## 打包脚本") => {
+            let technical = prev
+                .split_once("\n\n---\n\n# 拆解计划")
+                .map(|(head, _)| head.to_string())
+                .unwrap_or(prev);
+            format!("{technical}\n\n---\n\n{body}")
+        }
+        _ => body,
+    };
     let write = std::fs::write(&path, &body).map_err(|e| format!("写 {}: {e}", path.display()));
     match write {
         Ok(()) => timeline(

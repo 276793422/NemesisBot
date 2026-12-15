@@ -116,6 +116,20 @@ describe('WorkbenchView 横条与决定史', () => {
     expect(w.find('[data-test="wb-unattended-banner"]').exists()).toBe(true)
   })
 
+  it('归档项目只读横幅：project_archived=true 显示且操作条隐藏；false/缺席不显示', async () => {
+    requestMock.mockImplementation((_m, cmd) => cmd === 'get'
+      ? Promise.resolve({ touchpoint: TP, issue: ISSUE, overdue: false, default_action: 'proceed_with_draft', unattended: false, timeout_secs: 1800, project_archived: true })
+      : Promise.resolve({}))
+    const w = await mountView()
+    expect(w.find('[data-test="wb-archived-banner"]').exists()).toBe(true)
+    expect(w.text()).toContain('所属项目已归档')
+
+    // 非归档：横幅不出现。
+    requestMock.mockImplementation(defaultImpl)
+    const w2 = await mountView()
+    expect(w2.find('[data-test="wb-archived-banner"]').exists()).toBe(false)
+  })
+
   it('决定史只取系统评论；无评论显示空态', async () => {
     const w = await mountView()
     expect(w.text()).toContain('已确认')

@@ -101,12 +101,16 @@ describe('boardMeta 决策助手', () => {
     expect(stopKindLabel('unknown_kind')).toBe('停车待处理')
     expect(stopKindLabel('')).toBe('停车待处理')
     expect(stopKindLabel(null)).toBe('停车待处理')
+    // 触点臂兜底镜像（正常路径后端已投影 kind 中文标签）
+    expect(stopKindLabel('touchpoint')).toBe('人工裁决卡待处理')
   })
 
   it('suggestedActionLabel：三档已知 + 未知回退人工核查', () => {
     expect(suggestedActionLabel('manual_check')).toBe('人工核查后裁决')
     expect(suggestedActionLabel('retry')).toBe('重试/复评')
     expect(suggestedActionLabel('redispatch')).toBe('重新派发')
+    // 触点臂：裁决入口在工作台确认卡
+    expect(suggestedActionLabel('open_workbench')).toBe('去工作台裁决')
     expect(suggestedActionLabel('other')).toBe('人工核查后裁决')
     expect(suggestedActionLabel(null)).toBe('人工核查后裁决')
   })
@@ -167,6 +171,31 @@ describe('IssueListView 决策可见性（F1）', () => {
     const chip = w.find('[data-test="filter-decision"]')
     expect((chip.element as HTMLButtonElement).disabled).toBe(true)
   })
+
+  it('pending 触点代言：needs_user 触点臂 ✋ 让位，🔔 是唯一信号（列表双黄徽标根修）', async () => {
+    const w = await mountList([
+      issue({
+        id: 1,
+        status: 'in_review',
+        needs_user: { ...NU, stop_kind: 'touchpoint', stop_kind_label: '方案待你确认' },
+        touchpoint: { id: 7, kind: 'plan_confirm', deadline_ms: 0, veto_rounds: 0 },
+      }),
+      issue({ id: 2, number: 'NB-2', title: '普通停车单', status: 'in_review', needs_user: NU }),
+    ])
+    const rows = w.findAll('tbody tr')
+    expect(rows.length).toBe(2)
+    // 触点臂行：🔔 徽标在场，✋ 徽标让位；行是 awaiting-user 不是 is-decision。
+    const tpRow = rows[0]
+    expect(tpRow.classes()).toContain('awaiting-user')
+    expect(tpRow.classes()).not.toContain('is-decision')
+    expect(tpRow.find('[data-test="touchpoint-badge"]').exists()).toBe(true)
+    expect(tpRow.text()).toContain('🔔 方案待你确认')
+    expect(tpRow.find('[data-test="needs-user-badge"]').exists()).toBe(false)
+    // 对照行（普通停车档案）：✋ 照常亮、is-decision 照常挂。
+    const plainRow = rows[1]
+    expect(plainRow.classes()).toContain('is-decision')
+    expect(plainRow.find('[data-test="needs-user-badge"]').exists()).toBe(true)
+  })
 })
 
 describe('BoardKanban 决策可见性（F1）', () => {
@@ -185,6 +214,55 @@ describe('BoardKanban 决策可见性（F1）', () => {
     expect(card.exists()).toBe(true)
     expect(card.find('[data-test="needs-user-badge"]').exists()).toBe(true)
     expect(card.text()).toContain('✋ 待你决策')
+  })
+
+  it('pending 触点卡代言：承载单卡不再重复挂 is-decision/徽标（同列双黄框根修）', async () => {
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'issue.list')
+        return Promise.resolve({
+          issues: [
+            issue({
+              id: 1,
+              status: 'in_review',
+              needs_user: { ...NU, stop_kind: 'touchpoint', stop_kind_label: '方案待你确认' },
+            }),
+            issue({ id: 2, number: 'NB-2', title: '任务二', status: 'in_progress', needs_user: NU }),
+          ],
+          total: 2,
+        })
+      if (cmd === 'touchpoint.list')
+        return Promise.resolve({
+          touchpoints: [
+            {
+              touchpoint: {
+                id: 3,
+                issue_id: 1,
+                project_id: null,
+                kind: 'plan_confirm',
+                status: 'pending',
+                deadline_ms: 0,
+                created_at: 1700000000,
+              },
+              issue_number: 'NB-1',
+              issue_title: '任务一',
+            },
+          ],
+        })
+      return Promise.resolve({})
+    })
+    const w = mount(BoardKanban)
+    await flushPromises()
+    // 触点卡在列（该单在看板内的唯一黄框信号）
+    expect(w.find('[data-test="tp-card"]').exists()).toBe(true)
+    const cards = w.findAll('.kanban-card')
+    const issue1Card = cards.find((c) => c.text().includes('NB-1') && !c.classes().includes('tp-card'))
+    expect(issue1Card).toBeTruthy()
+    expect(issue1Card!.classes()).not.toContain('is-decision')
+    expect(issue1Card!.find('[data-test="needs-user-badge"]').exists()).toBe(false)
+    // 无触点代言的 needs_user 单照常亮（手动停车档案不受影响）
+    const issue2Card = cards.find((c) => c.text().includes('NB-2'))
+    expect(issue2Card).toBeTruthy()
+    expect(issue2Card!.classes()).toContain('is-decision')
   })
 })
 
@@ -259,6 +337,59 @@ describe('IssueDetailModal 决策面板（F2）', () => {
     expect(panel.find('[data-test="decision-act-retrigger"]').exists()).toBe(true)
     expect(panel.find('[data-test="decision-act-redispatch"]').exists()).toBe(true)
     expect(panel.find('[data-test="decision-act-cancel"]').exists()).toBe(true)
+  })
+
+  it('触点臂分型（requirement-dev 等人裁决）：只给「去工作台」指路，不给单据级预设按钮', async () => {
+    const w = mountWithDecision({
+      issue: 'NB-2',
+      issue_id: 1,
+      status: 'in_review',
+      needs_user: {
+        stop_kind: 'touchpoint',
+        stop_kind_label: '方案待你确认',
+        suggested_action: 'open_workbench',
+        hint: '人工裁决卡待处理：在工作台确认 / 编辑 / 驳回 / 放弃',
+        stopped_at: 1700000000000,
+        touchpoint_id: 7,
+        touchpoint_kind: 'plan_confirm',
+      },
+      plan_ready: null,
+      attention: false,
+      handoff: null,
+      online_nodes: [],
+    })
+    await flushPromises()
+    const panel = w.find('[data-test="decision-panel"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain('方案待你确认')
+    // 指路按钮在；单据级预设按钮全不在——「通过验收→done」会绕开确认卡
+    // 留孤儿卡，touchpoint 分型必须先于 else 兜底分支。
+    expect(panel.find('[data-test="decision-act-open-workbench"]').exists()).toBe(true)
+    expect(panel.find('[data-test="decision-act-accept"]').exists()).toBe(false)
+    expect(panel.find('[data-test="decision-act-retrigger"]').exists()).toBe(false)
+    expect(panel.find('[data-test="decision-act-cancel"]').exists()).toBe(false)
+  })
+
+  it('触点臂旧后端缺扩展字段：面板在、原因卡在，但不渲染指路按钮（不炸）', async () => {
+    const w = mountWithDecision({
+      issue: 'NB-2',
+      issue_id: 1,
+      status: 'in_review',
+      needs_user: {
+        stop_kind: 'touchpoint',
+        stop_kind_label: '方案待你确认',
+        suggested_action: 'open_workbench',
+        hint: '',
+        stopped_at: null,
+      },
+      plan_ready: null,
+      attention: false,
+      handoff: null,
+      online_nodes: [],
+    })
+    await flushPromises()
+    expect(w.find('[data-test="decision-panel"]').exists()).toBe(true)
+    expect(w.find('[data-test="decision-act-open-workbench"]').exists()).toBe(false)
   })
 
   it('附言先行：非空附言 → comment.add 先于 issue.status（done 裁决）', async () => {

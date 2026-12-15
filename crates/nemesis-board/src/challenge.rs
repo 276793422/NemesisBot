@@ -441,10 +441,43 @@ pub const REMEDIATION_IMPL_ORIGIN_TYPE: &str = "remediation_impl";
 /// 源单因可补软件依赖/工具/配置缺失受阻时派生，落定后自动唤醒源单重派。
 pub const REMEDIATION_ENV_ORIGIN_TYPE: &str = "remediation_env";
 
-/// 辅助子单判定（单一真相源）：修订单、涟漪对账单、零停车补救子单均属于
-/// 挂载在执行单下方的辅助工序，不是业务父子拆解子单——
+/// 需求开发流程方案起草单 `issue.origin_type`（requirement-dev 批 2）：
+/// 步骤 2 固定步骤单创建的**干活子单**（拍板：步骤单不干活、创建子 issue
+/// 干活；parent = 步骤 2 步骤单，驳回返工 = 关旧单建新单，每轮一张），
+/// 经同一派发底座让架构师/子代理产出 `docs/plan.md`，结果以系统评论返回
+/// 步骤 2 单（确认卡挂步骤单，不挂本单）。属于辅助子单（不进主看板、
+/// 不污染 `project_real_issues` / 拆解预算 / `FINISH` 闸）。
+pub const REQ_DRAFT_ORIGIN_TYPE: &str = "req_draft";
+
+/// 需求开发流程集成验证单 `issue.origin_type`（requirement-dev 批 3）：
+/// 步骤 7/8（集成验证）的干活子单（parent = 步骤 7 步骤单），可见实单
+/// （**不**进 `is_auxiliary_child_origin`——它是业务实单，其 `TEST_VERDICT`
+/// 进 `scan_project_test_verdicts` 且落定后触发 `on_subtasks_complete`
+/// 推进到步骤 8/8 `Delivering`）。
+pub const REQ_VERIFY_ORIGIN_TYPE: &str = "req_verify";
+
+/// 需求开发流程打包/集成失败修复单 `issue.origin_type`（requirement-dev 批 3）：
+/// 步骤 6/8（验证构建）失败或步骤 7/8（集成验证）失败时派生的可见修复实单
+/// （parent = 步骤 5 步骤单——回流迭代实现的干活子单；**不**进
+/// `is_auxiliary_child_origin`——落定后重新触发 `on_subtasks_complete`
+/// 走步骤 5 → 6 → 7 闭环）。
+pub const REQ_FIX_ORIGIN_TYPE: &str = "req_fix";
+
+/// 需求开发八步流程的**步骤单** `issue.origin_type`（每一步一张进度单，
+/// parent = 伞单，`origin_meta.step_no` 标步骤号；点开单子看该步结果）。
+/// 8 张固定单立项建齐、永不重建（拍板：步骤 2 也有自己的固定单）；步骤单
+/// 自己不干活——需要干活时由步骤单创建子 issue（起草单/开发子单/验证单/
+/// 修复单等），子单结果以系统评论返回步骤单，人工打回 = 步骤单再建新子单。
+/// 步骤单是流程进度载体不是执行任务——计入辅助单（不计拆解预算、
+/// 不进 `project_real_issues` / FINISH 闸、不触发收口评审）。
+pub const REQ_STEP_ORIGIN_TYPE: &str = "req_step";
+
+/// 辅助子单判定（单一真相源）：修订单、涟漪对账单、零停车补救子单、
+/// 需求开发隐藏方案起草单、需求开发步骤单均属于辅助工序，不是业务
+/// 父子拆解子单——
 /// - 不把叶子执行单误判为业务父单（`review_issue` / sweep 叶子扫描）
-/// - 不计入 `board.budget.max_subissues_per_parent` 拆解预算。
+/// - 不计入 `board.budget.max_subissues_per_parent` 拆解预算
+/// - 不进入 `project_real_issues` / `FINISH` cancelled 闸。
 pub fn is_auxiliary_child_origin(origin_type: &str) -> bool {
     matches!(
         origin_type,
@@ -452,7 +485,20 @@ pub fn is_auxiliary_child_origin(origin_type: &str) -> bool {
             | RIPPLE_ORIGIN_TYPE
             | REMEDIATION_IMPL_ORIGIN_TYPE
             | REMEDIATION_ENV_ORIGIN_TYPE
+            | REQ_DRAFT_ORIGIN_TYPE
+            | REQ_STEP_ORIGIN_TYPE
     )
+}
+
+/// 辅助单判定（建单前形态）：六类辅助 origin ∪ 「返工：」标题前缀——
+/// 接受尚未落库的单据形态（[`crate::models::NewIssue`] 的 title + origin），
+/// 供创建路径在自动推导验收标准前排除流程载体（[`crate::store`] ac_gen
+/// 豁免：辅助单是工序挂件不是执行任务，套「可运行结果」尺子 = NB-31 假
+/// FAIL 事故源头，2026-12-15 根修）。
+pub fn is_auxiliary_new_issue(title: &str, origin: Option<&crate::models::TaskOrigin>) -> bool {
+    origin.is_some_and(|o| is_auxiliary_child_origin(&o.origin_type))
+        || title.starts_with("返工：")
+        || title.starts_with("返工: ")
 }
 
 /// 辅助单判定（origin 四类 ∪ 返工单）：修订单/涟漪对账单/补救子单（origin
@@ -462,12 +508,7 @@ pub fn is_auxiliary_child_origin(origin_type: &str) -> bool {
 /// [`crate::finish`] ⑤ cancelled 缺口闸、web 侧 `is_auxiliary_issue` /
 /// `project_real_issues` / cascade 父单联动）。
 pub fn is_auxiliary_issue(issue: &crate::models::Issue) -> bool {
-    issue
-        .origin
-        .as_ref()
-        .is_some_and(|o| is_auxiliary_child_origin(&o.origin_type))
-        || issue.title.starts_with("返工：")
-        || issue.title.starts_with("返工: ")
+    is_auxiliary_new_issue(&issue.title, issue.origin.as_ref())
 }
 
 /// 修订单交付的 `<AMENDMENT>` 块内文件修订条目：`target` = 被修订工件

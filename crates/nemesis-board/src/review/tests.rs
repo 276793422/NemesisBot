@@ -213,8 +213,17 @@ fn prompt_with_limits_respects_custom_cap_and_default_matches() {
     assert!(!p_default.contains("TAILMARKER123"));
     assert!(p_default.contains("已截断"));
     // 自定 256KB：完整通过，尾部标记在场。
-    let p_big =
-        build_review_user_prompt_with_limits("NB-1", "t", "d", None, &big, &[], 256 * 1024, &[]);
+    let p_big = build_review_user_prompt_with_limits(
+        "NB-1",
+        "t",
+        "d",
+        None,
+        &big,
+        &[],
+        256 * 1024,
+        &[],
+        false,
+    );
     assert!(p_big.contains("TAILMARKER123"));
     assert!(!p_big.contains("已截断"));
     // 小报告：两个入口输出一致（默认=委托旧上限）。
@@ -229,7 +238,8 @@ fn prompt_with_limits_respects_custom_cap_and_default_matches() {
             &small,
             &[],
             64 * 1024,
-            &[]
+            &[],
+            false
         )
     );
     // 缺口清账注入（改进 1）：清单非空 → 待清账段在场且在待审数据段之前；
@@ -247,6 +257,7 @@ fn prompt_with_limits_respects_custom_cap_and_default_matches() {
         &[],
         64 * 1024,
         &ledger,
+        false,
     );
     assert!(p_ledger.contains("待清账缺口"), "{p_ledger}");
     assert!(p_ledger.contains("- G1: 登录页未验证"), "{p_ledger}");
@@ -254,9 +265,59 @@ fn prompt_with_limits_respects_custom_cap_and_default_matches() {
     let ledger_pos = p_ledger.find("待清账缺口").unwrap();
     let data_pos = p_ledger.find("# 待审数据").unwrap();
     assert!(ledger_pos < data_pos, "清账段必须在待审数据段之前");
-    let p_no_ledger =
-        build_review_user_prompt_with_limits("NB-3", "t", "d", None, &small, &[], 64 * 1024, &[]);
+    let p_no_ledger = build_review_user_prompt_with_limits(
+        "NB-3",
+        "t",
+        "d",
+        None,
+        &small,
+        &[],
+        64 * 1024,
+        &[],
+        false,
+    );
     assert!(!p_no_ledger.contains("待清账缺口"), "空清单零注入");
+}
+
+#[test]
+fn auxiliary_issue_skips_auto_criteria_and_warns_flow_anomaly() {
+    // NB-31 假 FAIL 纵深根修（回归钉）：辅助单 AC 缺失时不做 ac_gen 兜底
+    // 推导——「可运行结果」尺子不适用于流程辅助载体；诚实降级 + 流程异常
+    // 警示（「（未提供」开头触发不得默认通过段）。
+    let p = build_review_user_prompt_with_limits(
+        "NB-23",
+        "步骤 2/8 方案设计+方案确认",
+        "# 步骤 2/8 方案设计+方案确认\n\n本单是需求开发流程的进度单（非执行任务）",
+        None,
+        "方案摘要系统评论",
+        &[],
+        64 * 1024,
+        &[],
+        true,
+    );
+    assert!(p.contains("不设自动验收基准"), "{p}");
+    assert!(p.contains("流程异常路径"), "{p}");
+    assert!(
+        !p.contains("自动推导的判定基准"),
+        "辅助单不得套 ac_gen 推导：{p}"
+    );
+    assert!(!p.contains("目标已达成并验证"), "{p}");
+    // 「不得默认通过」警示段被「（未提供」开头触发。
+    assert!(p.contains("不得默认通过"), "{p}");
+    // 显式 AC 在场时 is_auxiliary 不生效（人工写的标准优先）。
+    let p2 = build_review_user_prompt_with_limits(
+        "NB-30",
+        "方案起草（第 1 轮）",
+        "起草技术方案",
+        Some("输出合法 JSON 技术方案"),
+        "方案 JSON",
+        &[],
+        64 * 1024,
+        &[],
+        true,
+    );
+    assert!(p2.contains("输出合法 JSON 技术方案"), "{p2}");
+    assert!(!p2.contains("不设自动验收基准"), "{p2}");
 }
 
 #[test]
@@ -304,6 +365,23 @@ fn system_prompt_carries_missing_ac_judgment_basis_discipline() {
     let fast = nemesis_prompts::board::REVIEW_SYSTEM_PROMPT_FAST;
     assert!(fast.contains("不得仅因 AC 非人工填写判 UNSURE"));
     assert!(fast.contains("仅分析确认不算解决"));
+}
+
+#[test]
+fn system_prompt_carries_deliverable_shape_tiering_discipline() {
+    // NB-31 假 FAIL 根修回归钉：方案设计轮交付物是方案文档（合法交付），
+    // 评审却套实现轮尺子（「必须有可验证的落地结果」）连判三轮 FAIL——
+    // 标准错位，不是任务不可能。判定纪律「交付物形态按任务性质分档」
+    // 口径必须两档都在场（快速档第 8 条漏修是部署后自查抓出的）。
+    assert!(REVIEW_SYSTEM_PROMPT.contains("交付物形态按任务性质分档"));
+    assert!(REVIEW_SYSTEM_PROMPT.contains("不以可运行结果为达成前提"));
+    assert!(REVIEW_SYSTEM_PROMPT.contains("以验收标准明示的交付物形态为最高口径"));
+    let fast = nemesis_prompts::board::REVIEW_SYSTEM_PROMPT_FAST;
+    assert!(
+        fast.contains("交付物形态按任务性质分档"),
+        "快速档必须同修：{fast}"
+    );
+    assert!(fast.contains("不以可运行结果为前提"));
 }
 
 #[test]
@@ -517,6 +595,7 @@ fn out_with_criteria(gap: &str, criteria: Vec<CriterionVerdict>) -> ReviewOutput
         verdict: ReviewVerdict::Fail,
         reasons: vec![],
         gap: gap.to_string(),
+        gap_kind: None,
         experience: None,
         need_evidence: None,
         evidence_request: None,
@@ -610,6 +689,7 @@ fn out_with_closure(
         verdict,
         reasons: vec![],
         gap: String::new(),
+        gap_kind: None,
         experience: None,
         need_evidence: None,
         evidence_request: None,

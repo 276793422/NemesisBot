@@ -765,6 +765,15 @@ pub struct BoardReviewConfig {
     /// 旧 config 零迁移。
     #[serde(default)]
     pub require_check_plan: bool,
+    /// 需求开发起草单初评不合格自动重做轮数上限（需求开发八步流程；
+    /// 默认 **3**，**0 = 关** = 初评 FAIL 不自动重做、直接挂方案确认卡附
+    /// 初评意见转人工）。起草单交付后先由初评（NoTools LLM 单发）把质量
+    /// 关，PASS 才挂人工方案确认卡；FAIL 复用人工驳回同款路径关旧建新
+    /// （轮次 +1 反馈=初评意见）。计数 = 步骤单评论流中最新人工驳回评论
+    /// 之后的自动重做标记数（人工打回自然清零——新一轮预算）；超限挂卡
+    /// 附「初评未通过」意见转人工。评审故障（LLM 不可用等）不造卡假象：
+    /// 照常挂卡 + 降级说明。
+    pub draft_auto_redraft_max: u32,
 }
 
 impl BoardReviewConfig {
@@ -912,6 +921,7 @@ impl Default for BoardReviewConfig {
             evidence_typed_required: false,
             required_checks: std::collections::BTreeMap::new(),
             require_check_plan: false,
+            draft_auto_redraft_max: 3,
         }
     }
 }

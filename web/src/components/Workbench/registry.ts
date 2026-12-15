@@ -10,6 +10,8 @@ import { markRaw, type Component } from 'vue'
 import SpecWorkbench from './SpecWorkbench.vue'
 import PrototypeWorkbench from './PrototypeWorkbench.vue'
 import CriteriaWorkbench from './CriteriaWorkbench.vue'
+import PlanConfirmWorkbench from './PlanConfirmWorkbench.vue'
+import DeliveryAcceptWorkbench from './DeliveryAcceptWorkbench.vue'
 
 export interface WorkbenchKindDef {
   /** 后端 kind serde 值（workbench.get/respond 的 kind 参数）。 */
@@ -53,6 +55,24 @@ export const WORKBENCH_KINDS: WorkbenchKindDef[] = [
     // 否则 proceed_with_gaps）——组件内 defaultActionLabel 按载荷展示。
     defaultAction: 'proceed_with_gaps',
     defaultActionLabel: '接受缺口继续',
+  },
+  {
+    kind: 'plan_confirm',
+    fullKind: 'touchpoint-plan_confirm',
+    label: '方案确认',
+    icon: '📋',
+    component: markRaw(PlanConfirmWorkbench),
+    defaultAction: 'await_human',
+    defaultActionLabel: '强人工闸（永不超时自动跳过）',
+  },
+  {
+    kind: 'delivery_accept',
+    fullKind: 'touchpoint-delivery_accept',
+    label: '人工验收',
+    icon: '🛡️',
+    component: markRaw(DeliveryAcceptWorkbench),
+    defaultAction: 'await_human',
+    defaultActionLabel: '强人工闸（永不超时自动跳过）',
   },
 ]
 

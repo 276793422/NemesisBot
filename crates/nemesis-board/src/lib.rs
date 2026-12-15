@@ -38,6 +38,7 @@ pub mod models;
 pub mod node_perf;
 pub mod planner;
 pub mod project_state;
+pub mod project_steps;
 pub mod quota;
 pub mod relay_round;
 pub mod replan;
@@ -85,9 +86,10 @@ pub use challenge::{
     AMENDMENT_ORIGIN_TYPE, AmendmentBlock, AmendmentFile, AmendmentIntake, AmendmentIssueEdit,
     CHALLENGE_LASTCALL_MARKER, CHALLENGE_NUDGE_MARKER, ChallengeBlock, ChallengeConstraint,
     ChallengeIntake, ChallengeType, IntakeVerdict, REMEDIATION_ENV_ORIGIN_TYPE,
-    REMEDIATION_IMPL_ORIGIN_TYPE, RIPPLE_ORIGIN_TYPE, amendment_pack_review, intake_review,
-    is_auxiliary_child_origin, is_auxiliary_issue, parse_amendment_block, parse_challenge_block,
-    profession_for_constraints, render_amendment_order_acceptance,
+    REMEDIATION_IMPL_ORIGIN_TYPE, REQ_DRAFT_ORIGIN_TYPE, REQ_FIX_ORIGIN_TYPE, REQ_STEP_ORIGIN_TYPE,
+    REQ_VERIFY_ORIGIN_TYPE, RIPPLE_ORIGIN_TYPE, amendment_pack_review, intake_review,
+    is_auxiliary_child_origin, is_auxiliary_issue, is_auxiliary_new_issue, parse_amendment_block,
+    parse_challenge_block, profession_for_constraints, render_amendment_order_acceptance,
     render_amendment_order_description, render_amendment_schema, render_challenge_malformed_notice,
     render_challenge_reject_notice, render_challenge_schema, render_lastcall_comment,
     render_nudge_comment, text_hash_of,
@@ -140,11 +142,12 @@ pub use models::{
     Channel, ChannelMember, ChannelMessage, Comment, CommentType, ExecutionTier, Issue,
     IssueFilter, IssuePatch, IssueStatus, NewAsset, NewAutopilot, NewChannel, NewChannelMessage,
     NewComment, NewIssue, NewNotification, NewRelayRound, NewTouchpoint, Notification,
-    PROJECT_TYPE_PROJECT_DEV, PROJECT_TYPES, PlaytestPendingRow, Project, ProjectPatch,
-    RECOVERY_ACTION_MARKERS, RECOVERY_RESUME_DONE, RECOVERY_RETRIGGER_ESCALATED,
-    RECOVERY_RETRIGGER_REVIEW, RelayForm, RelayRound, RelayRoundState, SelfcheckPendingRow,
-    TaskOrigin, Touchpoint, TouchpointKind, TouchpointStatus, channel_message_type,
-    latest_recovery_action_at, notification_kind, valid_project_type,
+    PROJECT_TYPE_PROJECT_DEV, PROJECT_TYPE_REQUIREMENT_DEV, PROJECT_TYPES, PlaytestPendingRow,
+    Project, ProjectPatch, ProjectPhase, RECOVERY_ACTION_MARKERS, RECOVERY_RESUME_DONE,
+    RECOVERY_RETRIGGER_ESCALATED, RECOVERY_RETRIGGER_REVIEW, RelayForm, RelayRound,
+    RelayRoundState, SelfcheckPendingRow, TaskOrigin, Touchpoint, TouchpointKind, TouchpointStatus,
+    channel_message_type, initial_project_phase, initial_project_status, latest_recovery_action_at,
+    notification_kind, project_type_display, valid_project_type,
 };
 pub use node_perf::{
     MIN_WORKER_SAMPLES, WORKER_SAMPLE_CAP, WorkerDurationSample, normalize_category,
@@ -153,8 +156,13 @@ pub use node_perf::{
 pub use planner::{
     MAX_SUBISSUES, PLANNER_SYSTEM_PROMPT, PlanParseError, PlannedPlan, PlannedSubIssue,
     ScopeExpansion, build_planner_user_prompt, build_retry_prompt, feasibility_cross_scan,
-    feasibility_hint_comment, parse_plan, parse_plan_lenient, parse_plan_with_scope,
-    parse_touch_paths, planner_system_prompt,
+    feasibility_hint_comment, missing_read_inputs, parse_plan, parse_plan_lenient,
+    parse_plan_with_scope, parse_read_paths, parse_touch_paths, planner_system_prompt,
+};
+pub use project_steps::{
+    ParsedStepLine, REQDEV_STEP_COUNT, REQDEV_STEPS, StepAction, StepRecordRow, StepSpec,
+    collect_step_records, format_step_line, format_step_timeline_summary, parse_step_line,
+    render_step_records_markdown, step_name, step_spec,
 };
 pub use relay_round::{
     CHALLENGE_NUDGE_LEGACY_MIGRATED, RELAY_ROUND_LEGACY_MIGRATED, migrate_legacy_nudges,

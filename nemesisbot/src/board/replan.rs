@@ -1087,7 +1087,22 @@ fn autonomous_execute(
             &actor,
             &[],
         ) {
-            Ok(_) => added_ok = true,
+            Ok(_) => {
+                added_ok = true;
+                // 编排钩子⑥：重估加单同发车语义（requirement-dev：phase 已过
+                // Planning 时 `complete_step4_enter_step5` 幂等跳过，不留痕）。
+                // panic 隔离，不影响重估结果。
+                if let Some(pid) = root.project_id {
+                    let _ = crate::board::orchestration::dispatch_hook(
+                        "on_plan_dispatched",
+                        root.id,
+                        || {
+                            crate::board::orchestration::flow_for_project(store, pid)
+                                .on_plan_dispatched(store, pid, add_count);
+                        },
+                    );
+                }
+            }
             Err(e) => {
                 skipped.push(format!("新增 {add_count} 条子单失败：{e}"));
                 warn!("[BoardReplan] {} 新增子单失败：{e}", root.number);

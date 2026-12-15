@@ -218,16 +218,17 @@ describe('ProjectPanel（项目）', () => {
     expect(call[2].name).toBe('新项目')
   })
 
-  it('项目类型下拉：创建弹窗存在唯一选项「项目开发」，payload 带 project_type', async () => {
+  it('项目类型下拉：创建弹窗两档（项目开发/需求开发），payload 带 project_type', async () => {
     const w = mount(ProjectPanel)
     await flushPromises()
     await w.findAll('button').find((b) => b.text().includes('新建项目'))!.trigger('click')
-    // 下拉在图标右侧同一行；现仅「项目开发」一档。
+    // 下拉在图标右侧同一行；两档（requirement-dev 定制编排流程接入）。
     const sel = w.find('[data-test="project-type-select"]')
     expect(sel.exists()).toBe(true)
     const opts = sel.findAll('option')
-    expect(opts.length).toBe(1)
+    expect(opts.length).toBe(2)
     expect(opts[0].text()).toContain('项目开发')
+    expect(opts[1].text()).toContain('需求开发')
     // 默认值 + 提交 payload 显式带所选类型（创建后不可修改）。
     expect((sel.element as HTMLSelectElement).value).toBe('project-dev')
     await w.findAll('input.form-input').find((i) => i.attributes('placeholder')?.includes('项目名'))!.setValue('类型项目')
@@ -235,6 +236,18 @@ describe('ProjectPanel（项目）', () => {
     await flushPromises()
     const call = requestMock.mock.calls.find((c) => c[1] === 'project.create')!
     expect(call[2].project_type).toBe('project-dev')
+
+    // 选需求开发 → payload 带该类型（requirement-dev 流程入口）。
+    const w3 = mount(ProjectPanel)
+    await flushPromises()
+    await w3.findAll('button').find((b) => b.text().includes('新建项目'))!.trigger('click')
+    const sel3 = w3.find('[data-test="project-type-select"]')
+    await sel3.setValue('requirement-dev')
+    await w3.findAll('input.form-input').find((i) => i.attributes('placeholder')?.includes('项目名'))!.setValue('需求项目')
+    await w3.findAll('button').find((b) => b.text() === '创建')!.trigger('click')
+    await flushPromises()
+    const call3 = requestMock.mock.calls.find((c) => c[1] === 'project.create' && c[2].name === '需求项目')!
+    expect(call3[2].project_type).toBe('requirement-dev')
 
     // 防误改：编辑弹窗不得提供项目类型修改入口（带项目列表的独立挂载）。
     requestMock.mockImplementation((_m: string, cmd: string) => {
@@ -246,6 +259,251 @@ describe('ProjectPanel（项目）', () => {
     await flushPromises()
     await w2.findAll('button').find((b) => b.text() === '编辑')!.trigger('click')
     expect(w2.find('[data-test="project-type-select"]').exists()).toBe(false)
+  })
+
+  it('requirement-dev 批2：创建时支持可选需求文档、行内展示 phase 徽章与独立方案里程碑点', async () => {
+    const w = mount(ProjectPanel)
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text().includes('新建项目'))!.trigger('click')
+    // project-dev 时不显示需求文档输入框。
+    expect(w.find('[data-test="requirement-doc-input"]').exists()).toBe(false)
+    await w.find('[data-test="project-type-select"]').setValue('requirement-dev')
+    expect(w.find('[data-test="requirement-doc-input"]').exists()).toBe(true)
+    await w.findAll('input.form-input').find((i) => i.attributes('placeholder')?.includes('项目名'))!.setValue('需求新项目')
+    await w.find('[data-test="requirement-doc-input"]').setValue('# 需求正文\n支持登录')
+    await w.findAll('button').find((b) => b.text() === '创建')!.trigger('click')
+    await flushPromises()
+    const createCall = requestMock.mock.calls.find((c) => c[1] === 'project.create' && c[2].name === '需求新项目')!
+    expect(createCall[2].project_type).toBe('requirement-dev')
+    expect(createCall[2].requirement_doc).toBe('# 需求正文\n支持登录')
+
+    // 列表展示 phase 徽章 + plan_confirm 独立里程碑点（不折叠进 spec）。
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'project.list')
+        return Promise.resolve({
+          projects: [
+            proj({
+              id: 7,
+              name: '需求开发项目',
+              status: 'pending_confirm',
+              project_type: 'requirement-dev',
+              phase: 'pending_confirm',
+            } as any),
+          ],
+        })
+      if (cmd === 'touchpoint.list')
+        return Promise.resolve({
+          touchpoints: [
+            {
+              touchpoint: { id: 11, issue_id: 21, project_id: 7, kind: 'plan_confirm', status: 'pending', deadline_ms: 0, payload: '{}', human_input: null, veto_rounds: 0 },
+              issue_number: 'NB-1',
+              issue_title: '需求开发项目',
+              issue_status: 'backlog',
+              overdue: false,
+            },
+            {
+              touchpoint: { id: 12, issue_id: 21, project_id: 7, kind: 'spec', status: 'confirmed', deadline_ms: 0, payload: '{}', human_input: null, veto_rounds: 0 },
+              issue_number: 'NB-1',
+              issue_title: '需求开发项目',
+              issue_status: 'backlog',
+              overdue: false,
+            },
+          ],
+        })
+      return Promise.resolve({})
+    })
+    const w2 = mount(ProjectPanel)
+    await flushPromises()
+    // phase 徽章 = 拍板八步表逐字镜像（ProjectPhase::display_zh）。
+    expect(w2.find('[data-test="project-phase-badge"]').text()).toBe('步骤 2/8 方案设计+方案确认（待确认）')
+    const dots = w2.findAll('[data-test="milestone-strip"] .ms-dot').map((b) => b.text())
+    expect(dots.some((t) => t.includes('方案'))).toBe(true)
+    expect(dots.some((t) => t.includes('规格'))).toBe(true)
+    // 拍板八步步骤条：8 个环节逐个可见（瞬时环节也占位）；当前环节高亮、
+    // 已过环节 ✓、未到环节灰。phase=pending_confirm（步骤 2 中）→ 1 过 2 现 3-8 未到。
+    const chips = w2.findAll('[data-test="reqdev-steps"] .rs-chip').map((c) => ({
+      text: c.text(),
+      cls: c.classes(),
+    }))
+    expect(chips).toHaveLength(8)
+    expect(chips[0].cls).toContain('rs-passed')
+    expect(chips[1].cls).toContain('rs-current')
+    expect(chips[1].text).toContain('2. 方案设计+方案确认')
+    for (let i = 2; i < 8; i++) expect(chips[i].cls).toContain('rs-pending')
+    // 瞬时环节名称逐字对齐拍板表（步骤 1 需求识别 / 步骤 3 验收设计）。
+    expect(chips[0].text).toContain('1. 需求识别')
+    expect(chips[2].text).toContain('3. 验收设计')
+    expect(chips[7].text).toContain('8. 验收交付+报告回写')
+  })
+
+  it('requirement-dev 八步步骤条：人工中途收口如实标跳过；全部走完全绿', async () => {
+    // 场景 A：status=completed 但 phase=implementing（人工收口于步骤 5）——
+    // 步骤 1-4 ✓、5 高亮、6-8 虚线「人工收口跳过」（不假装走完）。
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'project.list')
+        return Promise.resolve({
+          projects: [
+            proj({
+              id: 8,
+              name: '人工收口项目',
+              status: 'completed',
+              project_type: 'requirement-dev',
+              phase: 'implementing',
+            } as any),
+          ],
+        })
+      return Promise.resolve({})
+    })
+    const w = mount(ProjectPanel)
+    await flushPromises()
+    const chips = w.findAll('[data-test="reqdev-steps"] .rs-chip').map((c) => c.classes())
+    for (let i = 0; i < 4; i++) expect(chips[i]).toContain('rs-passed')
+    expect(chips[4]).toContain('rs-current')
+    for (let i = 5; i < 8; i++) expect(chips[i]).toContain('rs-skipped')
+    // skipped chip 悬浮说明带「人工收口跳过」（如实呈现，不是错误态）。
+    const skippedTitle = w
+      .findAll('[data-test="reqdev-steps"] .rs-chip')
+      .find((c) => c.classes().includes('rs-skipped'))!
+      .attributes('title')
+    expect(skippedTitle).toContain('人工收口跳过')
+
+    // 场景 B：status=completed + phase=completed（流程全走完）→ 8 环节全 ✓。
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'project.list')
+        return Promise.resolve({
+          projects: [
+            proj({
+              id: 9,
+              name: '全走完项目',
+              status: 'completed',
+              project_type: 'requirement-dev',
+              phase: 'completed',
+            } as any),
+          ],
+        })
+      return Promise.resolve({})
+    })
+    const w2 = mount(ProjectPanel)
+    await flushPromises()
+    const chips2 = w2.findAll('[data-test="reqdev-steps"] .rs-chip').map((c) => c.classes())
+    expect(chips2).toHaveLength(8)
+    for (let i = 0; i < 8; i++) expect(chips2[i]).toContain('rs-passed')
+  })
+
+  it('requirement-dev 步骤条四段式（2026-12-14 批 3）：段标/竖分隔/人工闸标/循环轮次投影', async () => {
+    // 场景 A：步骤 5 进行中 + 2 张修复单（origin_type=req_fix）→ 步骤 5 chip ⟳×2。
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'project.list')
+        return Promise.resolve({
+          projects: [
+            proj({
+              id: 10,
+              name: '分段项目',
+              status: 'in_progress',
+              project_type: 'requirement-dev',
+              phase: 'implementing',
+            } as any),
+          ],
+        })
+      if (cmd === 'issue.list')
+        return Promise.resolve({
+          issues: [
+            issue({ id: 101, number: 'NB-11', title: '修复单A', project_id: 10, origin: { origin_type: 'req_fix', origin_id: '9', origin_meta: {} } }),
+            issue({ id: 102, number: 'NB-12', title: '修复单B', project_id: 10, origin: { origin_type: 'req_fix', origin_id: '9', origin_meta: {} } }),
+          ],
+          total: 2,
+        })
+      return Promise.resolve({})
+    })
+    const w = mount(ProjectPanel)
+    await flushPromises()
+    const strip = w.find('[data-test="reqdev-steps"]')
+    // 四段段标逐字（拍板表：立项/实现/验证/交付）。
+    const segLabels = strip.findAll('.rs-seg-label').map((s) => s.text())
+    expect(segLabels).toEqual(['立项', '实现', '验证', '交付'])
+    // 段间竖分隔 3 道。
+    expect(strip.findAll('.rs-seg-divider')).toHaveLength(3)
+    // chip DOM 顺序保持 1→8（分段不改变扁平顺序——既有索引断言的兼容前提）。
+    const chips = strip.findAll('.rs-chip')
+    expect(chips).toHaveLength(8)
+    // 人工闸 🔒 只在步骤 2/8 chip 尾。
+    expect(chips[1].text()).toContain('🔒')
+    expect(chips[7].text()).toContain('🔒')
+    expect(chips[0].text()).not.toContain('🔒')
+    expect(chips[4].text()).not.toContain('🔒')
+    // 步骤 5 循环轮次 ⟳×2（与后端 count_project_fix_rounds 同口径：不排状态）。
+    expect(chips[4].text()).toContain('⟳×2')
+
+    // 场景 B：无修复单 → 步骤 5 chip 无轮次计数（⟳ 标只在 s.loop 数据层，
+    // chip 文本不显示）。
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'project.list')
+        return Promise.resolve({
+          projects: [
+            proj({
+              id: 11,
+              name: '零轮项目',
+              status: 'in_progress',
+              project_type: 'requirement-dev',
+              phase: 'implementing',
+            } as any),
+          ],
+        })
+      return Promise.resolve({})
+    })
+    const w2 = mount(ProjectPanel)
+    await flushPromises()
+    const chip5 = w2.findAll('[data-test="reqdev-steps"] .rs-chip')[4]
+    expect(chip5.text()).not.toContain('⟳×')
+  })
+
+  it('requirement-dev 完整依赖图弹窗（拍板②）：8 节点串联 + 循环注记带实测轮次', async () => {
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'project.list')
+        return Promise.resolve({
+          projects: [
+            proj({
+              id: 12,
+              name: '依赖图项目',
+              status: 'in_progress',
+              project_type: 'requirement-dev',
+              phase: 'implementing',
+            } as any),
+          ],
+        })
+      if (cmd === 'issue.list')
+        return Promise.resolve({
+          issues: [
+            issue({ id: 103, number: 'NB-13', title: '修复单C', project_id: 12, origin: { origin_type: 'req_fix', origin_id: '9', origin_meta: {} } }),
+          ],
+          total: 1,
+        })
+      return Promise.resolve({})
+    })
+    const w = mount(ProjectPanel)
+    await flushPromises()
+    // 初始模态不存在。
+    expect(w.find('[data-test="reqdev-flow-graph"]').exists()).toBe(false)
+    await w.find('[data-test="reqdev-flow-btn"]').trigger('click')
+    const graph = w.find('[data-test="reqdev-flow-graph"]')
+    expect(graph.exists()).toBe(true)
+    // 8 节点串联（步骤号逐个可见；四段段标在场）。
+    for (let no = 1; no <= 8; no++) {
+      expect(graph.find(`[data-test="reqdev-flow-step-${no}"]`).exists()).toBe(true)
+    }
+    const segLabels = graph.findAll('.fg-seg-label').map((s) => s.text())
+    expect(segLabels).toEqual(['立项', '实现', '验证', '交付'])
+    // 步骤 2 机器初评循环注记；步骤 5 修复循环注记带实测轮次（1 轮）。
+    const loopNotes = graph.findAll('[data-test="reqdev-flow-loopnote"]').map((n) => n.text())
+    expect(loopNotes.some((t) => t.includes('机器初评循环'))).toBe(true)
+    expect(loopNotes.some((t) => t.includes('已循环 1 轮'))).toBe(true)
+    // 步骤 8 节点带人工闸徽。
+    expect(graph.find('[data-test="reqdev-flow-step-8"]').text()).toContain('人工闸')
+    // 依赖文案逐节点在场（步骤 7 回流 步骤5 的关键注记）。
+    expect(graph.find('[data-test="reqdev-flow-step-7"]').text()).toContain('回流 步骤5')
+    // 关闭模态。
+    await w.findAll('.modal-footer button').find((b) => b.text() === '关闭')!.trigger('click')
+    expect(w.find('[data-test="reqdev-flow-graph"]').exists()).toBe(false)
   })
 
   it('P2/B1：档案目录填写 → payload 带 directory；留空 → 不带该键（自动分配）', async () => {
@@ -393,9 +651,103 @@ describe('ProjectPanel（项目）', () => {
     expect(w2.findAll('button').some((b) => b.text() === '恢复')).toBe(true)
   })
 
-  it('C0：状态徽章映射 ProjectStatus 四态（completed 不再显示「进行中」）', async () => {
+  it('删除归档项目：确认弹窗 → project.remove payload；取消不发请求', async () => {
+    // 归档项目在场（带绑定目录），展开已归档分组。
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'project.list')
+        return Promise.resolve({ projects: [proj({ name: '废弃项目', status: 'archived', directory: 'C:/data/board-projects/废弃项目' })] })
+      return Promise.resolve({})
+    })
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const w = mount(ProjectPanel)
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text().includes('已归档（'))!.trigger('click')
+    await flushPromises()
+    // 取消 → 不发 project.remove。
+    await w.findAll('[data-test="project-remove-btn"]')![0]!.trigger('click')
+    await flushPromises()
+    expect(requestMock.mock.calls.some((c) => c[1] === 'project.remove')).toBe(false)
+    // 弹窗文案带项目名与「文件不会被删除」承诺。
+    expect(confirmSpy.mock.calls[0]?.[0]).toContain('废弃项目')
+    expect(confirmSpy.mock.calls[0]?.[0]).toContain('文件不会被删除')
+
+    // 确认 → project.remove { project_id } + 成功后刷新列表。
+    confirmSpy.mockReturnValue(true)
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'project.list')
+        return Promise.resolve({ projects: [proj({ name: '废弃项目', status: 'archived', directory: 'C:/data/board-projects/废弃项目' })] })
+      if (cmd === 'project.remove')
+        return Promise.resolve({
+          removed: true,
+          stats: { project_id: 1, project_name: '废弃项目', issues: 3, comments: 5, touchpoints: 1, autopilots: 2 },
+        })
+      return Promise.resolve({})
+    })
+    const w2 = mount(ProjectPanel)
+    await flushPromises()
+    await w2.findAll('button').find((b) => b.text().includes('已归档（'))!.trigger('click')
+    await flushPromises()
+    await w2.findAll('[data-test="project-remove-btn"]')[0]!.trigger('click')
+    await flushPromises()
+    const call = requestMock.mock.calls.find((c) => c[1] === 'project.remove')!
+    expect(call[2]).toEqual({ project_id: 1 })
+  })
+
+  it('对称恢复：方案确认环节归档的 requirement-dev 恢复回 pending_confirm，其余回 active', async () => {
+    // requirement-dev + phase=pending_confirm 归档 → 恢复目标 pending_confirm。
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'project.list')
+        return Promise.resolve({
+          projects: [proj({ name: '确认期归档', status: 'archived', project_type: 'requirement-dev', phase: 'pending_confirm' })],
+        })
+      return Promise.resolve({})
+    })
+    const w = mount(ProjectPanel)
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text().includes('已归档（'))!.trigger('click')
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text() === '恢复')!.trigger('click')
+    await flushPromises()
+    expect(requestMock.mock.calls.find((c) => c[1] === 'project.update')![2]).toEqual({ id: 1, status: 'pending_confirm' })
+
+    // 普通项目（project-dev，无流程相位）→ 恢复目标 active。
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'project.list')
+        return Promise.resolve({
+          projects: [proj({ name: '普通归档', status: 'archived', project_type: 'project-dev' })],
+        })
+      return Promise.resolve({})
+    })
+    const w2 = mount(ProjectPanel)
+    await flushPromises()
+    await w2.findAll('button').find((b) => b.text().includes('已归档（'))!.trigger('click')
+    await flushPromises()
+    await w2.findAll('button').find((b) => b.text() === '恢复')!.trigger('click')
+    await flushPromises()
+    // 同测试多次 mount，mock.calls 累计——取最后一次 project.update 调用。
+    expect(requestMock.mock.calls.filter((c) => c[1] === 'project.update').at(-1)![2]).toEqual({ id: 1, status: 'active' })
+
+    // requirement-dev 但已到实施相位 → 恢复目标也是 active（只有确认环节相位回 pending_confirm）。
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'project.list')
+        return Promise.resolve({
+          projects: [proj({ name: '实施期归档', status: 'archived', project_type: 'requirement-dev', phase: 'implementing' })],
+        })
+      return Promise.resolve({})
+    })
+    const w3 = mount(ProjectPanel)
+    await flushPromises()
+    await w3.findAll('button').find((b) => b.text().includes('已归档（'))!.trigger('click')
+    await flushPromises()
+    await w3.findAll('button').find((b) => b.text() === '恢复')!.trigger('click')
+    await flushPromises()
+    expect(requestMock.mock.calls.filter((c) => c[1] === 'project.update').at(-1)![2]).toEqual({ id: 1, status: 'active' })
+  })
+
+  it('C0：状态徽章映射 ProjectStatus 五态（completed 不再显示「进行中」；pending_confirm 待确认）', async () => {
     const cases = [
       { status: 'active', label: '未启动', cls: 'badge-info' },
+      { status: 'pending_confirm', label: '待确认', cls: 'badge-warning' },
       { status: 'in_progress', label: '进行中', cls: 'badge-warning' },
       { status: 'completed', label: '已完成', cls: 'badge-success' },
       { status: 'archived', label: '已归档', cls: 'badge-neutral' },

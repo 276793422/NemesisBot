@@ -39,6 +39,13 @@ export interface DagIssue {
   parent_issue_id?: number | null
   /** 后端 issue.list/get 投影：每上游 {id, number, status}。 */
   depends_on?: Array<{ id: number; number: string; status: string }>
+  /** 编排器留痕（issue.list 全量序列化自带）：requirement-dev 步骤单 =
+   *  origin_type=req_step + origin_meta.step_no——DAG 按 step_no 相邻链补画
+   *  顺序边 + 步骤层下界（竖排层级化，2026-12-15 用户需求：八步横排不可
+   *  读，「本质上每一步是依赖上一步的」）。步骤依赖边刻意不落库（落库会
+   *  触发补派器 dependents_of 把步骤单当拆解子单误自动派发），链只在
+   *  前端合成。 */
+  origin?: { origin_type: string; origin_id: string; origin_meta?: Record<string, unknown> } | null
   /** 决策可见性投影（2026-10-15 批）穿透：needs_user=停车待裁决（amber
    *  加粗描边+✋）；plan_ready=拆解完成待发车（📋）。 */
   needs_user?: { stop_kind: string; stop_kind_label: string; hint: string } | null
@@ -149,6 +156,17 @@ export function svgSize(layout: DagLayout): { w: number; h: number } {
 }
 
 /**
+ * requirement-dev 步骤号提取：origin_type=req_step 且 origin_meta.step_no
+ * 可解析为正整数才返回，其余（含步骤单元数据缺失/畸形）= null。
+ */
+export function stepNoOf(it: DagIssue): number | null {
+  const o = it.origin
+  if (!o || o.origin_type !== 'req_step') return null
+  const n = Number(o.origin_meta?.step_no)
+  return Number.isInteger(n) && n > 0 ? n : null
+}
+
+/**
  * Kahn 拓扑分层 + 零交叉层级走线坐标分配。
  * 只消费视图内节点与视图内边；视图外上游记为 external 边（不参与分层）。
  */
@@ -193,6 +211,44 @@ export function computeLayout(issues: DagIssue[]): DagLayout {
         fromNumber: byId.get(pid)!.number,
         path: '',
       })
+    }
+  }
+
+  // --- 步骤顺序虚拟边（requirement-dev 八步链，2026-12-15）---
+  // 步骤单依赖边不落库（落库会触发补派器 dependents_of 把步骤单当拆解
+  // 子单误自动派发），编排器以 phase 状态机推进——前端按 origin_meta
+  // .step_no 相邻链补画顺序边，语义同执行依赖（上游未 done = blocking
+  // 琥珀）。分组键 = parent_issue_id：同伞单的步骤才成链，跨项目/跨伞
+  // 单永不串；每对只补一条（真实 depends_on 已在场的对不重复画线）。
+  {
+    const chains = new Map<number, DagIssue[]>()
+    for (const it of issues) {
+      const no = stepNoOf(it)
+      const pid = it.parent_issue_id
+      if (no == null || pid == null || !byId.has(pid)) continue
+      const arr = chains.get(pid)
+      if (arr) arr.push(it)
+      else chains.set(pid, [it])
+    }
+    const existingPairs = new Set(edges.map((e) => `${e.from}->${e.to}`))
+    for (const members of chains.values()) {
+      members.sort((a, b) => stepNoOf(a)! - stepNoOf(b)!)
+      for (let i = 0; i + 1 < members.length; i++) {
+        const from = members[i]
+        const to = members[i + 1]
+        if (existingPairs.has(`${from.id}->${to.id}`)) continue
+        existingPairs.add(`${from.id}->${to.id}`)
+        edges.push({
+          from: from.id,
+          to: to.id,
+          external: false,
+          blocking: from.status !== 'done',
+          decomposition: false,
+          fromNumber: from.number,
+          path: '',
+        })
+        inViewDeps.set(to.id, [...(inViewDeps.get(to.id) ?? []), from.id])
+      }
     }
   }
 
@@ -268,6 +324,18 @@ export function computeLayout(issues: DagIssue[]): DagLayout {
       }
     }
     frontier = next
+  }
+
+  // 步骤层绝对下界（step_no）：步骤 N 至少落在第 N 层——伞单（层 0）独占
+  // 首行，步骤 1..N 逐层纵排（用户读图预期「每一步依赖上一步」，八步横排
+  // 不可读的根修）。链边已在 inViewDeps，下游步骤的 Kahn 层本就随链递增，
+  // 此处再抬一层（腾出伞单→步骤 1 的拆解边位置）；下方拆解层下界不动点
+  // pass 会把抬升沿链边/父子边继续传播（如委托子单 ≥ 委托方步骤层+1）。
+  for (const it of issues) {
+    const no = stepNoOf(it)
+    if (no != null && kahnLayered.has(it.id) && no > (layer.get(it.id) ?? 0)) {
+      layer.set(it.id, no)
+    }
   }
 
   // 拆解层下界（parent_issue_id，需求①根行修正）：子单至少落在父单下一层

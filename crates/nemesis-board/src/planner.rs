@@ -866,6 +866,75 @@ pub fn parse_touch_paths(acceptance_criteria: &str) -> Vec<String> {
     out
 }
 
+/// NB-43（输入基线缺失事故，2026-12-15）：解析 acceptance_criteria 里的
+/// `[READ] <路径>` 行——资源声明输入清单（提示词「资源声明」节的机器
+/// 消费面；此前只有提示词约定零机器解析，拆解引用派发时缺席的输入照常
+/// 发车，重做无法修复缺失输入、烧满重派预算才升级）。与
+/// [`parse_touch_paths`] 同族同纪律：trim 后严格行首前缀、路径 trim 后
+/// 去空、去重；非 [READ] 行忽略。
+pub fn parse_read_paths(acceptance_criteria: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in acceptance_criteria.lines() {
+        let t = line.trim();
+        if let Some(p) = t.strip_prefix("[READ]") {
+            let p = p.trim();
+            if !p.is_empty() && !out.iter().any(|x| x == p) {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// NB-43 输入在场性闸的纯判定核（IO 探测在内核内、无外部依赖）：逐条
+/// 检查 [READ] 声明路径在 roots 任一根下是否在场，返回缺席路径与原因。
+/// 路径形状非法（绝对路径 / 含 `..` 组件）= 缺席并注明形态非法；IO 探测
+/// 失败（权限等）同样计缺席（fail-closed：不可证明在场 = 不在场）；
+/// roots 为空 = 全部声明计缺席（无候选根 = 无法证明输入可达）。
+pub fn missing_read_inputs(
+    acceptance_criteria: &str,
+    roots: &[&std::path::Path],
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for path in parse_read_paths(acceptance_criteria) {
+        if let Some(reason) = read_input_missing_reason(&path, roots) {
+            out.push((path, reason));
+        }
+    }
+    out
+}
+
+/// 单路径在场性判定：Some(原因) = 缺席。形状校验语义与锚点纪律对齐
+/// （拒越界）但不走 `anchor::validate_anchor_path_shape`——[READ] 是资源
+/// 声明行不是 [CHECK] 锚点，无 exists/contains:/re: 后缀形态。
+fn read_input_missing_reason(path: &str, roots: &[&std::path::Path]) -> Option<String> {
+    let p = std::path::Path::new(path);
+    if p.is_absolute() {
+        return Some("路径为绝对路径（[READ] 须写项目目录根相对路径）".to_string());
+    }
+    if p.components().any(|c| c == std::path::Component::ParentDir) {
+        return Some("路径含 `..` 组件（越界形态，禁止）".to_string());
+    }
+    if roots.is_empty() {
+        return Some("无候选根可核（调用方未提供项目目录）".to_string());
+    }
+    let hits: Vec<&std::path::Path> = roots
+        .iter()
+        .filter(|r| r.join(p).exists())
+        .copied()
+        .collect();
+    if hits.is_empty() {
+        let listed = roots
+            .iter()
+            .map(|r| r.display().to_string())
+            .collect::<Vec<_>>()
+            .join("、");
+        Some(format!("所有候选根均无此文件（候选根：{listed}）"))
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 可实现性机械粗筛（A 线：冻结 × 能力反模式确定性网）
 // ---------------------------------------------------------------------------

@@ -3116,6 +3116,31 @@ impl ProjectOrchestration for GateProbeFlow {
     }
 
     fn recover(&self, _deps: &crate::board::review::BoardReviewDeps) {}
+
+    fn on_touchpoint_resolved(
+        &self,
+        _deps: &crate::board::review::BoardReviewDeps,
+        _project_id: i64,
+        _issue_id: i64,
+        _touchpoint_id: i64,
+        _kind: nemesis_board::models::TouchpointKind,
+        _action: &str,
+        _human_input: &str,
+    ) {
+    }
+
+    fn on_plan_dispatched(&self, _store: &Arc<BoardStore>, _project_id: i64, _sub_count: usize) {}
+
+    fn on_project_pass(&self, _store: &Arc<BoardStore>, _project_id: i64) {}
+
+    fn on_project_auto_pass(
+        &self,
+        _deps: &crate::board::review::BoardReviewDeps,
+        _project_id: i64,
+        _pass_note: &str,
+    ) -> bool {
+        false
+    }
 }
 
 /// 等人臂：闸裁决 AwaitHuman → execute_plan_chain 提前返回 waiting_human
@@ -3321,6 +3346,222 @@ async fn flow_gate_scattered_issue_skips_orchestration() {
     assert!(
         !GATE_PROBE_FLOW.consulted.load(Ordering::SeqCst),
         "散单不得咨询任何流程闸"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// requirement-dev 真实流程端到端回归锁（不走 TestFlowOverrideGuard，
+// 直走真实 FLOWS 注册表路由 → RequirementDevFlow::before_plan）
+// ---------------------------------------------------------------------------
+
+/// 真实流程强闸端到端：requirement-dev 项目创建即 pending_confirm →
+/// execute_plan_chain 提前返回 waiting_human，零副作用（评论不发、预览不记）。
+#[cfg(feature = "requirement-dev")]
+#[tokio::test]
+async fn requirement_dev_pending_confirm_blocks_execute_plan_chain_with_zero_side_effects() {
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("reqdev-pending-confirm");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = test_store(&dir);
+    let proj = store
+        .create_project(
+            "reqdev-e2e-pending",
+            "需求描述",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_REQUIREMENT_DEV,
+        )
+        .unwrap();
+    assert_eq!(proj.status, "pending_confirm");
+    let issue = store
+        .create_issue(NewIssue {
+            title: "需求开发伞单".into(),
+            project_id: Some(proj.id),
+            ..Default::default()
+        })
+        .unwrap();
+    let al = Arc::new(AgentLoop::new(
+        Box::new(AgtGoodPlannerProvider),
+        AgentConfig::default(),
+    ));
+    let out = execute_plan_chain(
+        &store,
+        None,
+        al,
+        issue.clone(),
+        Actor::admin("agt"),
+        "reqdev-pending-plan",
+        None,
+        None,
+        1,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["status"], serde_json::json!("waiting_human"), "{out}");
+    assert_eq!(out["phase"], serde_json::json!("flow-gate"));
+    assert!(
+        out["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("pending_confirm"),
+        "等人原因须明示 pending_confirm: {out}"
+    );
+    assert!(
+        store.list_comments(issue.id).unwrap().is_empty(),
+        "方案未确认拦停不得发拆解评论"
+    );
+    assert!(
+        nemesis_workflow_core::plan_chain::consume_plan_preview("reqdev-pending-plan", issue.id)
+            .is_err(),
+        "方案未确认拦停不得登记预览态"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 真实流程确认放行端到端：pending_confirm → active 转移完成后，
+/// execute_plan_chain 放行进入 planner 并产出预期子单。
+#[cfg(feature = "requirement-dev")]
+#[tokio::test]
+async fn requirement_dev_confirmed_active_lets_execute_plan_chain_succeed() {
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("reqdev-active-plan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = test_store(&dir);
+    let proj = store
+        .create_project(
+            "reqdev-e2e-active",
+            "需求描述",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_REQUIREMENT_DEV,
+        )
+        .unwrap();
+    store
+        .update_project(
+            proj.id,
+            &nemesis_board::ProjectPatch {
+                status: Some("active".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let issue = store
+        .create_issue(NewIssue {
+            title: "已确认需求开发伞单".into(),
+            project_id: Some(proj.id),
+            ..Default::default()
+        })
+        .unwrap();
+    let al = Arc::new(AgentLoop::new(
+        Box::new(AgtGoodPlannerProvider),
+        AgentConfig::default(),
+    ));
+    let out = execute_plan_chain(
+        &store,
+        None,
+        al,
+        issue.clone(),
+        Actor::admin("agt"),
+        "reqdev-active-plan",
+        None,
+        None,
+        1,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    // requirement-dev 确认卡=唯一人工点：链内按项目类型强制自动发车
+    // （2026-12-13 live E2E 实证缺口修复；此前此处为 planned 等第二次
+    // 人工确认）。无集群候选（cluster=None）→ 空池诚实停车，子单已建。
+    assert_eq!(out["status"], serde_json::json!("dispatched"), "{out}");
+    assert_eq!(out["subs"], serde_json::json!(2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 真实流程两级任务树机器闸端到端：即使项目已 active，对子任务（已有
+/// parent_issue_id）再发起 execute_plan_chain 必须 loud Err 且零副作用。
+#[cfg(feature = "requirement-dev")]
+#[tokio::test]
+async fn requirement_dev_nested_subissue_rejected_with_zero_side_effects() {
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("reqdev-nested-reject");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = test_store(&dir);
+    let proj = store
+        .create_project(
+            "reqdev-e2e-nested",
+            "需求描述",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_REQUIREMENT_DEV,
+        )
+        .unwrap();
+    store
+        .update_project(
+            proj.id,
+            &nemesis_board::ProjectPatch {
+                status: Some("active".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let parent = store
+        .create_issue(NewIssue {
+            title: "需求伞单".into(),
+            project_id: Some(proj.id),
+            ..Default::default()
+        })
+        .unwrap();
+    let child = store
+        .create_issue(NewIssue {
+            title: "子任务甲".into(),
+            project_id: Some(proj.id),
+            parent_issue_id: Some(parent.id),
+            ..Default::default()
+        })
+        .unwrap();
+    let al = Arc::new(AgentLoop::new(
+        Box::new(AgtGoodPlannerProvider),
+        AgentConfig::default(),
+    ));
+    let err = execute_plan_chain(
+        &store,
+        None,
+        al,
+        child.clone(),
+        Actor::admin("agt"),
+        "reqdev-nested-plan",
+        None,
+        None,
+        1,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("子任务不可再拆解"),
+        "嵌套拆解应返回明确中文拒绝理由: {err}"
+    );
+    assert!(
+        store.list_comments(child.id).unwrap().is_empty(),
+        "嵌套拆解被拒不得留下拆解评论"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

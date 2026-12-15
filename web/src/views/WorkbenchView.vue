@@ -34,6 +34,9 @@ const touchpoint = computed(() => data.value?.touchpoint || null)
 const issue = computed(() => data.value?.issue || null)
 const isPending = computed(() => touchpoint.value?.status === 'pending')
 const isDefaulted = computed(() => touchpoint.value?.status === 'timeout_defaulted')
+// 归档项目只读（后端 workbench.get 投影；respond 侧同闸硬拦）：项目归档 =
+// 触点冻结，操作条隐藏 + 归档横幅明示——恢复项目后卡片原样回看板待办。
+const projectArchived = computed(() => data.value?.project_archived === true)
 // mute（别再问我）要求项目归属——散单后端诚实报错，前端禁用+提示先一步。
 const canMute = computed(() => touchpoint.value?.project_id != null)
 // 决定史 = 承载单 System 评论（确认/超时/否决/取消均落系统评论）。
@@ -87,7 +90,12 @@ watch(() => [route.params.kind, route.params.id], load)
 </script>
 
 <template>
-  <div class="workbench">
+  <!-- 根类名对齐 layout.css 页面约定（page-* 前缀）：.main-content 是
+       overflow:hidden，只有 page-* 直子获得 flex column + height:100%，
+       内层 .page-body 才有 overflow-y:auto——旧根类 workbench 不匹配，
+       长内容被裁剪无滚动条（2026-12-14 批 2 修复）。 -->
+  <div class="page-workbench">
+    <div class="page-body">
     <div v-if="loading" style="text-align: center; padding: var(--space-8);">
       <div class="spinner spinner-lg" style="margin: 0 auto;"></div>
     </div>
@@ -111,13 +119,17 @@ watch(() => [route.params.kind, route.params.id], load)
         <span v-if="data.overdue" class="badge badge-error">已过期</span>
       </div>
 
+      <!-- 归档只读横幅：所属项目已归档 = 触点冻结（操作条隐藏，仅只读查看） -->
+      <div v-if="projectArchived" class="wb-banner wb-banner-archived" data-test="wb-archived-banner">
+        📦 所属项目已归档：当前仅只读查看。到项目页恢复项目后，该触点原样回到看板待办。
+      </div>
       <!-- 超时态横条：已按默认继续，人工只剩补意见（走单据评论进变更管理） -->
       <div v-if="isDefaulted" class="wb-banner wb-banner-timeout" data-test="wb-timeout-banner">
         ⏱ 已按默认继续：<b>{{ touchpointDefaultActionLabel(data.default_action || kindDef.defaultAction) }}</b>。
         本触点已结案，不再接受确认/否决；迟到意见请到承载单评论区补充（进变更管理）。
       </div>
-      <!-- 无人值守横幅：项目/单子挂 unattended 时该触点只是展示面 -->
-      <div v-if="data.unattended" class="wb-banner wb-banner-unattended" data-test="wb-unattended-banner">
+      <!-- 无人值守横幅：项目/单子挂 unattended 时该触点只是展示面（PlanConfirm 为强人工闸，不受无人值守影响） -->
+      <div v-if="data.unattended && touchpoint.kind !== 'plan_confirm'" class="wb-banner wb-banner-unattended" data-test="wb-unattended-banner">
         🤖 无人值守模式：此单子不等待人工裁决，倒计时到点按默认动作继续。下面的操作仍可提前介入。
       </div>
 
@@ -127,7 +139,7 @@ watch(() => [route.params.kind, route.params.id], load)
           <component
             :is="kindDef.component"
             :data="data"
-            :pending="isPending"
+            :pending="isPending && !projectArchived"
             :can-mute="canMute"
             @respond="onRespond"
           />
@@ -158,13 +170,15 @@ watch(() => [route.params.kind, route.params.id], load)
         </aside>
       </div>
     </template>
+    </div>
   </div>
 </template>
 
 <style scoped>
-.workbench {
+.page-workbench {
   max-width: 1200px;
   margin: 0 auto;
+  width: 100%;
 }
 .muted {
   color: var(--text-muted);
@@ -208,6 +222,10 @@ watch(() => [route.params.kind, route.params.id], load)
 .wb-banner-unattended {
   background: color-mix(in srgb, var(--info) 10%, transparent);
   border: 1px solid var(--info);
+}
+.wb-banner-archived {
+  background: color-mix(in srgb, var(--text-muted) 10%, transparent);
+  border: 1px solid var(--text-muted);
 }
 .wb-layout {
   display: grid;

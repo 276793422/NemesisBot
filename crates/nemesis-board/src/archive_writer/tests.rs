@@ -261,3 +261,70 @@ fn sync_manifest_projects_status_into_project_json() {
     // 存量项目 / 不存在的项目：静默跳过。
     sync_project_manifest(&store, 999_999);
 }
+
+/// requirement-dev 技术方案保护：方案起草链写入的 plan.md（含 `## 打包脚本`
+/// 章节）在拆解里程碑写入时必须保全——技术方案在前、拆解计划追加在后；
+/// 重复执行幂等（旧拆解段剥离后重追加，技术方案恒一份）。
+#[test]
+fn plan_milestone_preserves_technical_plan_with_package_script() {
+    let store = temp_store("planreq");
+    let (_pid, issue, root) = fixture(&store, "reqproj");
+    let technical =
+        "# 技术方案设计\n\n## 方案摘要\n\n单模块方案。\n\n## 打包脚本\n\n```sh\necho hi\n```\n";
+    let plan_path = root.join("docs").join("plan.md");
+    std::fs::write(&plan_path, technical).unwrap();
+    let subs = vec![PlannedSubIssue {
+        required_profession: String::new(),
+        required_backend: String::new(),
+        required_capabilities: vec![],
+        title: "子任务零".into(),
+        description: String::new(),
+        required_role: String::new(),
+        required_tags: vec![],
+        acceptance_criteria: String::new(),
+        depends_on: vec![],
+        milestone: false,
+    }];
+    write_plan_milestone(&store, &issue, &subs);
+    write_plan_milestone(&store, &issue, &subs); // 幂等：跑两次。
+    let md = std::fs::read_to_string(&plan_path).unwrap();
+    assert!(md.contains("## 打包脚本"), "打包脚本章节必须保全：{md}");
+    assert!(
+        md.contains("echo hi") && md.starts_with("# 技术方案设计"),
+        "技术方案在前：{md}"
+    );
+    assert_eq!(
+        md.matches("# 拆解计划").count(),
+        1,
+        "拆解计划恒一份（幂等）：{md}"
+    );
+    assert_eq!(md.matches("# 技术方案设计").count(), 1);
+    assert!(md.contains("### 子0：子任务零"), "拆解段内容在：{md}");
+}
+
+/// project-dev 重拆语义不变：既有 plan.md 是旧拆解计划（无打包脚本章节）
+/// 时维持覆盖——新拆解计划整体替换，旧内容不残留。
+#[test]
+fn plan_milestone_overwrites_plain_breakdown() {
+    let store = temp_store("planovr");
+    let (_pid, issue, root) = fixture(&store, "ovrproj");
+    let plan_path = root.join("docs").join("plan.md");
+    std::fs::write(&plan_path, "# 拆解计划\n\n- 父单：NB-X 旧内容\n").unwrap();
+    let subs = vec![PlannedSubIssue {
+        required_profession: String::new(),
+        required_backend: String::new(),
+        required_capabilities: vec![],
+        title: "新子任务".into(),
+        description: String::new(),
+        required_role: String::new(),
+        required_tags: vec![],
+        acceptance_criteria: String::new(),
+        depends_on: vec![],
+        milestone: false,
+    }];
+    write_plan_milestone(&store, &issue, &subs);
+    let md = std::fs::read_to_string(&plan_path).unwrap();
+    assert!(!md.contains("旧内容"), "旧拆解计划须被覆盖：{md}");
+    assert!(md.contains("### 子0：新子任务"));
+    assert_eq!(md.matches("# 拆解计划").count(), 1);
+}

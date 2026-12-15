@@ -5,13 +5,16 @@ import { useWSAPI } from '../../composables/useWSAPI'
 import { useToast } from '../../composables/useToast'
 import { useBoardChanged } from '../../composables/useBoardChanged'
 import { usePlanning, fmtElapsed, ABNORMAL_SECS } from '../../composables/usePlanning'
-import { fmtTime, milestoneDot, touchpointKindLabel, workbenchPath, type TouchpointRow } from './boardMeta'
+import { fmtTime, milestoneDot, projectPhaseLabel, touchpointKindLabel, workbenchPath, reqDevStepRows, reqDevSegments, type ReqDevStepMeta, type TouchpointRow } from './boardMeta'
+import ReqDevFlowGraph from './ReqDevFlowGraph.vue'
 
-// 项目面板（W2 P3）：项目列表 + 创建 + 编辑（字段级 patch）+ 归档/恢复。
+// 项目面板（W2 P3）：项目列表 + 创建 + 编辑（字段级 patch）+ 归档/恢复/删除。
 // 归档 = project.update status="archived"（软删除；后端 project.update）。
 // C0（goal 2026-09-13）：状态徽章映射 ProjectStatus 完整四态（此前二元硬
 // 编码把 completed 也显示成「进行中」）；C4：列表分「进行中 / 已归档（折叠）」
-// 两组——已完结项目不碍眼、可恢复；不做硬删除（审计链完整性）。
+// 两组——已完结项目不碍眼、可恢复；删除 = project.remove（硬删，仅归档
+// 项目放行——归档是可恢复缓冲，删除是终局；绑定目录只释放占用，盘上文件
+// 零触碰，同名同目录可再建）。
 // 里程碑条（人工触点体系 P1）：进度格里按项目投影规格/原型触点最新状态点
 // （纯展示——数据全部来自 touchpoint.list {all:true} 按项目分组取每 kind
 // 最新一条；点击进统一工作台）。
@@ -37,11 +40,15 @@ interface Project {
   // 项目类型（v30 列）：决定后台编排流程的身份属性，**创建后不可修改**
   // （前端/后端均无修改入口）；存量项目由后端宽容读落默认。
   project_type?: string
+  // 项目编排子阶段（v34 列）：requirement-dev 专用阶段展示（空串=不展示）。
+  phase?: string
 }
 
-// ProjectStatus 四态 → 徽章（与后端 models.rs ProjectStatus 枚举同词表）。
+// ProjectStatus 五态 → 徽章（与后端 models.rs ProjectStatus 枚举同词表；
+// pending_confirm = requirement-dev 项目初始环节「待确认」）。
 const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   active: { label: '未启动', cls: 'badge-info' },
+  pending_confirm: { label: '待确认', cls: 'badge-warning' },
   in_progress: { label: '进行中', cls: 'badge-warning' },
   completed: { label: '已完成', cls: 'badge-success' },
   archived: { label: '已归档', cls: 'badge-neutral' },
@@ -61,29 +68,82 @@ const tpAll = ref<TouchpointRow[]>([])
 
 /** 每项目每 kind 取最新一条（后端 deadline 升序 → 后写覆盖 = 最新机器周期）。 */
 const milestonesByProject = computed(() => {
-  const map: Record<number, { spec?: TouchpointRow; prototype?: TouchpointRow }> = {}
+  const map: Record<
+    number,
+    { plan_confirm?: TouchpointRow; spec?: TouchpointRow; prototype?: TouchpointRow; criteria?: TouchpointRow }
+  > = {}
   for (const row of tpAll.value) {
     const pid = row.touchpoint.project_id
     if (pid == null) continue
     const slot = (map[pid] ||= {})
-    slot[row.touchpoint.kind === 'prototype' ? 'prototype' : 'spec'] = row
+    const k = row.touchpoint.kind
+    if (k === 'plan_confirm') slot.plan_confirm = row
+    else if (k === 'prototype') slot.prototype = row
+    else if (k === 'criteria') slot.criteria = row
+    else slot.spec = row
   }
   return map
 })
 
-/** 里程碑点投影（规格/原型两 slot；无触点项目返回空 = 不渲染条）。 */
+/** 里程碑点投影（方案/规格/原型/标准四 slot；无触点项目返回空 = 不渲染条）。 */
 function milestonesOf(pid: number): { kind: string; label: string; row: TouchpointRow }[] {
   const slot = milestonesByProject.value[pid]
   if (!slot) return []
   const out: { kind: string; label: string; row: TouchpointRow }[] = []
+  if (slot.plan_confirm) out.push({ kind: 'plan_confirm', label: '方案', row: slot.plan_confirm })
   if (slot.spec) out.push({ kind: 'spec', label: '规格', row: slot.spec })
   if (slot.prototype) out.push({ kind: 'prototype', label: '原型', row: slot.prototype })
+  if (slot.criteria) out.push({ kind: 'criteria', label: '标准', row: slot.criteria })
   return out
 }
 
 function openMilestone(row: TouchpointRow) {
   router.push(workbenchPath(row))
 }
+
+// ---- 拍板八步步骤条（requirement-dev 专属）----
+// 8 个环节逐个可见的静态进度徽章（拍板：每一步都是一个 issue——结果看
+// 对应步骤单，不在项目面板堆展开详情）；瞬时环节（步骤 1/3）同样占位；
+// 当前环节高亮、已过环节 ✓、人工中途收口的未走环节如实标「人工收口跳过」
+// ——不假装走完。数据投影单一真相源 = boardMeta.reqDevStepRows（镜像后端
+// crates/nemesis-board/src/project_steps.rs REQDEV_STEPS 拍板表）。
+
+type ReqDevStepRow = ReqDevStepMeta & { state: 'passed' | 'current' | 'pending' | 'skipped' }
+
+function stepGlyph(s: ReqDevStepRow): string {
+  if (s.state === 'passed') return '✓'
+  if (s.state === 'current') return '▶'
+  if (s.state === 'skipped') return '⤼'
+  return '○'
+}
+
+function stepTitle(s: ReqDevStepRow): string {
+  const base = `步骤 ${s.no}/8 ${s.name}${s.instant ? '（瞬时环节：进入即完成）' : ''}${s.manualGate ? '（人工闸：永不超时的强人工确认）' : ''}${s.loop ? '（循环环节：失败/打回派修复单回到此步）' : ''}`
+  if (s.state === 'passed') return base + ' — 已完成'
+  if (s.state === 'current') return base + ' — 进行中'
+  if (s.state === 'skipped') return base + ' — 人工收口跳过（项目被人工收口时流程未走完，如实呈现）'
+  return base
+}
+
+// ---- 批 3（2026-12-14 拍板）：分段呈现 + 循环轮次 + 完整依赖图 ----
+// 全量 issue 行镜像（load() 第三路），供修复单轮次计数。
+const allIssueRows = ref<any[]>([])
+
+// 修复单循环轮次（步骤 5「迭代实现」⟳×N）：按 project_id 数
+// origin_type === 'req_fix' 的单——与后端 count_project_fix_rounds 同口径
+// （只数来源种类，不排状态：取消/完成的修复单也计入历史轮次）。
+const fixRoundsByProject = computed<Record<number, number>>(() => {
+  const map: Record<number, number> = {}
+  for (const row of allIssueRows.value) {
+    if (row?.origin?.origin_type === 'req_fix' && typeof row.project_id === 'number') {
+      map[row.project_id] = (map[row.project_id] || 0) + 1
+    }
+  }
+  return map
+})
+
+// 完整依赖图模态目标项目（拍板②：要一张完整依赖图）。
+const flowGraphTarget = ref<Project | null>(null)
 
 // C1（goal P1）：项目进度聚合（board.project.progress 全项目摘要）。
 interface ProjectProgress {
@@ -237,6 +297,7 @@ const createForm = ref({
   description: '',
   icon: '',
   acceptance_criteria: '',
+  requirement_doc: '',
   auto_start: false,
   directory: '',
   execution: 'local' as 'local' | 'cluster',
@@ -258,13 +319,16 @@ async function load(silent = false) {
       request('board', 'project.list', {}),
       request('board', 'project.progress', {}).catch(() => null),
       request('board', 'issue.list', {}).catch(() => null),
-      request('board', 'touchpoint.list', { all: true }).catch(() => null),
+      // include_archived_projects: 已归档折叠区的里程碑条历史只读展示靠它
+      // （后端 touchpoint.list 缺省排除归档项目——归档冻结隐藏，看板侧生效）。
+      request('board', 'touchpoint.list', { all: true, include_archived_projects: true }).catch(() => null),
     ])
     projects.value = r?.projects || []
     const map: Record<number, ProjectProgress> = {}
     for (const row of pr?.projects || []) map[row.project_id] = row
     progressMap.value = map
     const issueRows = il?.issues || []
+    allIssueRows.value = issueRows
     reconcile(issueRows)
     planningByProject.value = planningRows(issueRows)
     tpAll.value = tps?.touchpoints || []
@@ -289,6 +353,7 @@ async function submitCreate() {
     // 看板项目档案 P2/B1：目录留空 = 后端自动分配 <workspace>/board-projects/；
     // 前端不预校验（绝对路径/重叠/8.3 权威校验都在后端，错误诚实回报）。
     const dir = createForm.value.directory.trim()
+    const reqDoc = createForm.value.requirement_doc.trim()
     const r = await request('board', 'project.create', {
       name: createForm.value.name.trim(),
       description: createForm.value.description,
@@ -297,9 +362,10 @@ async function submitCreate() {
       auto_start: createForm.value.auto_start,
       // 执行团队档：显式声明（缺省后端也落 local，前端显式传保持所见即所得）。
       execution: createForm.value.execution,
-      // 项目类型：创建后不可修改，显式传所选值（现仅 project-dev）。
+      // 项目类型：创建后不可修改，显式传所选值。
       project_type: createForm.value.project_type,
       ...(dir ? { directory: dir } : {}),
+      ...(reqDoc ? { requirement_doc: reqDoc } : {}),
     })
     const started = r?.auto_start?.issue_number
     const dirNote = r?.directory ? `\n档案目录：${r.directory}` : ''
@@ -307,7 +373,7 @@ async function submitCreate() {
     // F5 件①：后端锚点警示（warning 字段）透传 toast。
     if (r?.warning) toast.warn(r.warning)
     showCreate.value = false
-    createForm.value = { name: '', description: '', icon: '', acceptance_criteria: '', auto_start: false, directory: '', execution: 'local', project_type: 'project-dev' }
+    createForm.value = { name: '', description: '', icon: '', acceptance_criteria: '', requirement_doc: '', auto_start: false, directory: '', execution: 'local', project_type: 'project-dev' }
     await load()
   } catch (e: any) {
     toast.error('创建失败: ' + e)
@@ -345,13 +411,53 @@ async function submitEdit() {
   }
 }
 
-async function setStatus(p: Project, status: 'active' | 'archived') {
+async function setStatus(p: Project, status: 'active' | 'archived' | 'pending_confirm') {
   try {
     await request('board', 'project.update', { id: p.id, status })
-    toast.success(status === 'archived' ? '已归档' : '已恢复')
+    toast.success(status === 'archived' ? '已归档' : status === 'pending_confirm' ? '已恢复（回到方案确认）' : '已恢复')
     await load()
   } catch (e: any) {
     toast.error('操作失败: ' + e)
+  }
+}
+
+/** 恢复目标状态（对称恢复）：方案确认环节（步骤 1~2 相位）归档的
+ *  requirement-dev 项目恢复回 pending_confirm——归档保留 phase，恢复按
+ *  phase 回原位，卡片自动回看板【评审中】且确认/驳回闭环走通；其余恢复
+ *  回 active。后端 store 守卫同闸（非法组合 loud 拒绝），前端推导只是
+ *  明示意图。 */
+function restoreTarget(p: Project): 'active' | 'pending_confirm' {
+  if (
+    p.project_type === 'requirement-dev' &&
+    ['identifying', 'drafting', 'pending_confirm'].includes(p.phase || '')
+  ) {
+    return 'pending_confirm'
+  }
+  return 'active'
+}
+
+/** 删除已归档项目（硬删）：后端仅 archived 放行（活项目 loud 拒绝）；
+ *  级联清全部从属数据（工单/评论/触点/autopilot 等）；**绑定目录只释放
+ *  占用，目录里的文件零触碰**——同名同目录此后可再建。逐表统计回显。 */
+async function removeProject(p: Project) {
+  const dirNote = p.directory
+    ? `\n绑定目录将释放占用（目录里的文件不会被删除）：${p.directory}`
+    : ''
+  if (
+    !window.confirm(
+      `确认删除已归档项目「${p.name}」？\n该项目的全部工单、评论、触点、定时规则等数据将一并删除，不可恢复。${dirNote}`
+    )
+  )
+    return
+  try {
+    const out: any = await request('board', 'project.remove', { project_id: p.id })
+    const s = out?.stats
+    toast.success(
+      `已删除「${p.name}」（工单 ${s?.issues ?? 0}、评论 ${s?.comments ?? 0}、触点 ${s?.touchpoints ?? 0}、定时 ${s?.autopilots ?? 0}）`
+    )
+    await load()
+  } catch (e: any) {
+    toast.error('删除失败: ' + e)
   }
 }
 
@@ -418,10 +524,36 @@ useBoardChanged(() => load(true))
                     @click="openMilestone(m.row)"
                   >{{ milestoneDot(m.row.touchpoint.status).glyph }} {{ m.label }}</button>
                 </div>
+                <!-- 拍板八步步骤条（requirement-dev 专属；2026-12-14 批 3 四段式
+                     改版）：8 环节按「立项/实现/验证/交付」四段分组呈现（段内
+                     串行、段间串行，无一并行）；chip DOM 顺序保持 1→8 不变。
+                     🔒=人工闸（2/8）、⟳×N=步骤 5 修复循环实测轮次；右端入口
+                     按钮打开完整依赖图。 -->
+                <div v-if="p.project_type === 'requirement-dev'" class="reqdev-steps" data-test="reqdev-steps">
+                  <template v-for="(seg, si) in reqDevSegments(reqDevStepRows(p.phase, p.status))" :key="seg.label">
+                    <span v-if="si > 0" class="rs-seg-divider" aria-hidden="true"></span>
+                    <span class="rs-seg-label">{{ seg.label }}</span>
+                    <span
+                      v-for="s in seg.steps"
+                      :key="s.no"
+                      class="rs-chip"
+                      :class="'rs-' + s.state"
+                      :title="stepTitle(s)"
+                      :data-test="'reqdev-step-' + s.no"
+                    >{{ stepGlyph(s) }} {{ s.no }}. {{ s.name }}<template v-if="s.loop && (fixRoundsByProject[p.id] || 0) > 0"> ⟳×{{ fixRoundsByProject[p.id] }}</template><template v-if="s.manualGate"> 🔒</template></span>
+                  </template>
+                  <button
+                    class="btn btn-sm rs-flow-btn"
+                    data-test="reqdev-flow-btn"
+                    title="查看完整依赖图（层级串联关系与循环回流）"
+                    @click="flowGraphTarget = p"
+                  >⎘ 依赖图</button>
+                </div>
               </td>
               <td style="font-size: var(--text-sm); color: var(--text-muted);">{{ p.description || '—' }}</td>
               <td>
                 <span class="badge" :class="statusBadge(p.status).cls">{{ statusBadge(p.status).label }}</span>
+                <span v-if="p.phase" class="badge badge-neutral" style="margin-left: var(--space-1);" data-test="project-phase-badge">{{ projectPhaseLabel(p.phase) }}</span>
                 <span v-if="p.conflict_frozen" class="badge badge-error" style="margin-left: var(--space-1);" title="项目冲突冻结中：派发被闸、交付只登记不合入；恢复发车 = 唯一解冻出口">⛔ 冲突冻结</span>
               </td>
               <td style="font-size: var(--text-sm); color: var(--text-muted);">{{ fmtTime(p.created_at) }}</td>
@@ -476,6 +608,26 @@ useBoardChanged(() => load(true))
                       @click="openMilestone(m.row)"
                     >{{ milestoneDot(m.row.touchpoint.status).glyph }} {{ m.label }}</button>
                   </div>
+                  <div v-if="p.project_type === 'requirement-dev'" class="reqdev-steps" data-test="reqdev-steps-archived">
+                    <template v-for="(seg, si) in reqDevSegments(reqDevStepRows(p.phase, p.status))" :key="seg.label">
+                      <span v-if="si > 0" class="rs-seg-divider" aria-hidden="true"></span>
+                      <span class="rs-seg-label">{{ seg.label }}</span>
+                      <span
+                        v-for="s in seg.steps"
+                        :key="s.no"
+                        class="rs-chip"
+                        :class="'rs-' + s.state"
+                        :title="stepTitle(s)"
+                        :data-test="'reqdev-step-' + s.no"
+                      >{{ stepGlyph(s) }} {{ s.no }}. {{ s.name }}<template v-if="s.loop && (fixRoundsByProject[p.id] || 0) > 0"> ⟳×{{ fixRoundsByProject[p.id] }}</template><template v-if="s.manualGate"> 🔒</template></span>
+                    </template>
+                    <button
+                      class="btn btn-sm rs-flow-btn"
+                      data-test="reqdev-flow-btn-archived"
+                      title="查看完整依赖图（层级串联关系与循环回流）"
+                      @click="flowGraphTarget = p"
+                    >⎘ 依赖图</button>
+                  </div>
                 </td>
                 <td style="font-size: var(--text-sm); color: var(--text-muted);">{{ p.description || '—' }}</td>
                 <td>
@@ -485,7 +637,14 @@ useBoardChanged(() => load(true))
                 <td>
                   <button class="btn btn-sm" @click="openEdit(p)">编辑</button>
                   <button v-if="p.directory" class="btn btn-sm" style="margin-left: var(--space-2);" title="在系统文件管理器中打开项目档案目录" @click="openArchiveDir(p)">📂 档案</button>
-                  <button class="btn btn-sm" style="margin-left: var(--space-2);" @click="setStatus(p, 'active')">恢复</button>
+                  <button class="btn btn-sm" style="margin-left: var(--space-2);" :title="restoreTarget(p) === 'pending_confirm' ? '恢复到方案确认环节（卡片回到看板待确认）' : '恢复项目'" @click="setStatus(p, restoreTarget(p))">恢复</button>
+                  <button
+                    class="btn btn-sm btn-danger"
+                    style="margin-left: var(--space-2);"
+                    data-test="project-remove-btn"
+                    title="硬删项目及其全部从属数据（绑定目录只释放占用，目录里的文件不动；同名同目录此后可再建）"
+                    @click="removeProject(p)"
+                  >🗑 删除</button>
                 </td>
               </tr>
             </tbody>
@@ -515,11 +674,22 @@ useBoardChanged(() => load(true))
               <input class="form-input" v-model="createForm.icon" placeholder="🚀" style="max-width: 120px; flex: none;" />
               <select class="form-select" v-model="createForm.project_type" style="flex: 1;" data-test="project-type-select">
                 <option value="project-dev">项目开发</option>
+                <option value="requirement-dev">需求开发</option>
               </select>
             </div>
             <div class="muted" style="margin-top: var(--space-1); font-size: var(--text-xs);">
               项目类型决定后台编排流程；<strong>创建后不可修改</strong>。
             </div>
+          </div>
+          <div v-if="createForm.project_type === 'requirement-dev'" class="form-group">
+            <label class="form-label">需求文档（可选，Markdown）</label>
+            <textarea
+              class="form-textarea"
+              v-model="createForm.requirement_doc"
+              style="min-height: 80px;"
+              placeholder="粘贴详细需求文档，创建后将自动写入项目目录 docs/requirement.md 供架构师起草方案"
+              data-test="requirement-doc-input"
+            ></textarea>
           </div>
           <div class="form-group">
             <label class="form-label">验收标准（可选）</label>
@@ -551,7 +721,7 @@ useBoardChanged(() => load(true))
           </div>
           <label class="muted" style="display: flex; align-items: center; gap: var(--space-1); cursor: pointer; margin-bottom: var(--space-2);">
             <input type="checkbox" v-model="createForm.auto_start" />
-            创建后自动启动（建父单 + AI 拆解）
+            {{ createForm.project_type === 'requirement-dev' ? '创建后自动推进（先起草方案并等待人工确认，确认后自动拆解）' : '创建后自动启动（建父单 + AI 拆解）' }}
           </label>
         </div>
         <div class="modal-footer">
@@ -627,6 +797,24 @@ useBoardChanged(() => load(true))
         </div>
       </div>
     </div>
+
+    <!-- 八步完整依赖图弹窗（2026-12-14 批 3 拍板②）：竖排层级串联 +
+         循环回流注记，替代扁平步骤条的误读（八步无一并行）。 -->
+    <div v-if="flowGraphTarget" class="modal-backdrop" @click.self="flowGraphTarget = null">
+      <div class="modal" style="max-width: 560px;">
+        <div class="modal-header"><h3>八步依赖图 — {{ flowGraphTarget.name }}</h3></div>
+        <div class="modal-body">
+          <ReqDevFlowGraph
+            :phase="flowGraphTarget.phase || ''"
+            :status="flowGraphTarget.status"
+            :fix-rounds="fixRoundsByProject[flowGraphTarget.id] || 0"
+          />
+        </div>
+        <div class="modal-footer">
+          <button class="btn" @click="flowGraphTarget = null">关闭</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -699,6 +887,74 @@ useBoardChanged(() => load(true))
 .ms-dot.ms-cancelled,
 .ms-dot.ms-unknown {
   color: var(--text-muted);
+}
+/* 拍板八步步骤条（requirement-dev）：chip 语义色——passed 绿 / current 蓝
+   （高亮 + 浅底）/ pending 灰 / skipped 灰虚线（人工收口跳过=如实呈现，
+   非错误态不加红）。 */
+.reqdev-steps {
+  display: flex;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+  flex-wrap: wrap;
+}
+.rs-chip {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 0 var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.rs-chip.rs-passed {
+  color: var(--success);
+  border-color: var(--success);
+}
+.rs-chip.rs-current {
+  color: var(--info);
+  border-color: var(--info);
+  background: var(--info-bg, rgba(59, 130, 246, 0.12));
+}
+.rs-chip.rs-skipped {
+  color: var(--text-muted);
+  border-style: dashed;
+  opacity: 0.75;
+}
+/* 批 3（2026-12-14 拍板③画线）：段内相邻 chip 之间的横连线——依赖串联
+   可视化（线画在 flex gap 区域，right:100% 恰好填满）。 */
+.rs-chip {
+  position: relative;
+}
+.rs-chip + .rs-chip::before {
+  content: '';
+  position: absolute;
+  right: 100%;
+  top: 50%;
+  width: var(--space-1);
+  height: 1px;
+  background: var(--border);
+}
+/* 段间竖分隔（四段式：立项|实现|验证|交付）。 */
+.rs-seg-divider {
+  flex: none;
+  width: 1px;
+  align-self: stretch;
+  background: var(--border);
+  margin: 0 var(--space-1);
+}
+.rs-seg-label {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 0 var(--space-1);
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+}
+.rs-flow-btn {
+  margin-left: var(--space-1);
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 .archived-toggle {
   color: var(--text-muted);

@@ -1612,12 +1612,24 @@ pub async fn execute_plan_chain(
     let count = subs.len();
     // 旗标前置：plan_ready 载荷要带 auto_confirm（前端据此直接进
     // 「发车中」态而不是渲染确认按钮），故先读后发。
-    let auto_confirm = home
-        .and_then(|h| {
-            nemesis_config::load_config(&std::path::Path::new(h).join("config.json")).ok()
-        })
-        .map(|c| c.board.unwrap_or_default().plan.auto_confirm)
-        .unwrap_or(false);
+    // requirement-dev 模板强制自动发车：该模板的确认卡（PlanConfirm）是
+    // 唯一人工点——PlanConfirm 已冻结验收标准并放行，拆解产出不得再卡
+    // 第二个人工确认闸（config `board.plan.auto_confirm` 缺省 false = 拆完
+    // 等人确认；真机 live E2E 实证：requirement-dev 伞单拆解完成后预览
+    // 悬挂 600s 等第二次确认、链路停摆）。判定锚 = 伞单所属项目类型
+    // （requirement-dev → true），与 env/签名零耦合；项目读取失败 = 不
+    // 强制（保守回落配置旗标，不误伤 project-dev 语义）。
+    let reqdev_forced = issue
+        .project_id
+        .and_then(|pid| store.get_project(pid).ok())
+        .is_some_and(|p| p.project_type == nemesis_board::PROJECT_TYPE_REQUIREMENT_DEV);
+    let auto_confirm = reqdev_forced
+        || home
+            .and_then(|h| {
+                nemesis_config::load_config(&std::path::Path::new(h).join("config.json")).ok()
+            })
+            .map(|c| c.board.unwrap_or_default().plan.auto_confirm)
+            .unwrap_or(false);
     // 人工确认模式才落缓存（auto_confirm 链随后直接消费，落了立刻摘 =
     // 白写；且不落才能保证派发窗口内 plan.list 永远无 ready 预览）。
     if !auto_confirm {
@@ -1764,6 +1776,18 @@ pub async fn execute_plan_chain(
                 tracing::warn!("[Board] auto_decide 活动落库失败 issue={}：{ae}", issue.id);
             }
             tracing::info!("[Board] auto_confirm 发车 issue={} subs={count}", issue.id);
+            // 编排钩子⑥：拆解发车落库 → 流程推进（requirement-dev：完成步骤 4
+            // 规格冻结、进入步骤 5 迭代实现）。panic 隔离，不影响发车结果。
+            if let Some(pid) = issue.project_id {
+                let _ = crate::board::orchestration::dispatch_hook(
+                    "on_plan_dispatched",
+                    issue.id,
+                    || {
+                        crate::board::orchestration::flow_for_project(store, pid)
+                            .on_plan_dispatched(store, pid, count);
+                    },
+                );
+            }
             // 拆解成功发车 = 此前失败停车残留的待决交接档案已过时——
             // 归档移除（与 planned 臂同款；防「待你决策」幽灵伞单）。
             nemesis_workflow_core::funnel::archive_handoff_best_effort(&issue.number);
@@ -1924,6 +1948,18 @@ pub(crate) fn criteria_plan_resume(
                     out["plan_id"] = serde_json::json!(held.plan_id);
                     out["subs"] = serde_json::json!(count);
                     tracing::info!("[Board] 标准确认发车 issue={issue_id} subs={count}");
+                    // 编排钩子⑥：同 auto_confirm 臂（requirement-dev：完成
+                    // 步骤 4 → 进入步骤 5）。panic 隔离，不影响发车结果。
+                    if let Some(pid) = issue.project_id {
+                        let _ = crate::board::orchestration::dispatch_hook(
+                            "on_plan_dispatched",
+                            issue_id,
+                            || {
+                                crate::board::orchestration::flow_for_project(store, pid)
+                                    .on_plan_dispatched(store, pid, count);
+                            },
+                        );
+                    }
                     Ok(())
                 }
                 Err(e) => {

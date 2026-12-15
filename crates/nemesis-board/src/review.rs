@@ -125,6 +125,14 @@ pub struct ReviewOutput {
     pub reasons: Vec<String>,
     #[serde(default)]
     pub gap: String,
+    /// 差距类声明（NB-43 差距分类根修③，评审 LLM 显式自报）：FAIL 时
+    /// 差距根因在拆解/单据本身（任务要求的输入在交付环境缺席、验收要求
+    /// 证明不可事后证明的历史行为等重派无法修复形态）→ `"plan_defect"`
+    /// ——决策表据此跳过重派直接转人工/总监（重派修不了拆解的锅）。
+    /// 值域白名单消费在 [`crate::disposition`]；缺字段/未知值 = 旧输出
+    /// 格式宽容降级（照常走预算决策表，防伪造/误标放大射程）。
+    #[serde(default)]
+    pub gap_kind: Option<String>,
     /// .5 经验槽位。显式 `null` 与缺字段都落 `None`（serde 标准语义），
     /// 只有显式对象才 `Some`。
     #[serde(default)]
@@ -625,6 +633,7 @@ pub fn build_review_user_prompt(
         thread,
         crate::report::MAX_INLINE_BYTES,
         &[],
+        false,
     )
 }
 
@@ -639,6 +648,13 @@ pub fn build_review_user_prompt(
 /// `prior_gaps` 是跨轮缺口清账注入（`parse_gap_ledger` 的产物）：非空时
 /// 在「待审数据」标记前注入「待清账缺口」段（产出要求 + 编号清单）；
 /// 空 = 零注入字节（首评/无 FAIL 史行为不变）。
+///
+/// `is_auxiliary`（NB-31 假 FAIL 纵深根修）：被评审单是流程辅助单
+/// （[`crate::is_auxiliary_issue`]：进度/步骤/起草/修复载体）时传 true——
+/// AC 缺失时**不做** ac_gen 兜底推导（套「可运行结果」尺子评流程载体 =
+/// 假差距机理），诚实降级为「不设自动验收基准 + 流程异常警示」。判据由
+/// 调用方按 [`crate::is_auxiliary_issue`] 计算；显式 AC 在场时本参数
+/// 不生效（人工写的标准优先）。
 pub fn build_review_user_prompt_with_limits(
     number: &str,
     title: &str,
@@ -648,6 +664,7 @@ pub fn build_review_user_prompt_with_limits(
     thread: &[(String, String)],
     worker_report_max_bytes: usize,
     prior_gaps: &[LedgerItem],
+    is_auxiliary: bool,
 ) -> String {
     let mut prompt = String::new();
     prompt.push_str(&format!("{} {number}\n", crate::report::TASK_CARD_HEADER));
@@ -674,6 +691,16 @@ pub fn build_review_user_prompt_with_limits(
         });
     let criteria_display = match semantic_criteria {
         Some(body) => body,
+        None if is_auxiliary => {
+            // 辅助单（进度/步骤/起草/修复载体）不设自动验收基准（NB-31 假
+            // FAIL 纵深根修）：步骤单本无交付物语义，AC 缺失时若走 ac_gen
+            // 兜底会套上「可运行结果」尺子——评审官拿实现轮尺子量流程载体
+            // 评出假差距。诚实降级 + 点名流程异常（以「（未提供」开头，
+            // 触发下方「不得默认通过」警示段）。
+            "（未提供——本单是流程辅助单（进度/步骤/起草/修复载体），不设自动验收基准；\
+             对本单发起评审属于流程异常路径，如非人工有意发起请转人工核查流程）"
+                .to_string()
+        }
         None => {
             // 根修兜底（用户裁决「验收标准就应该自动
             // 生成」）：创建时 store 已自动推导（ac_gen），但存量单/绕过

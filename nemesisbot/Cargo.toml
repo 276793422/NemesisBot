@@ -20,6 +20,7 @@ default = [
     "channels-websocket", "channels-external", "channels-maixcam", "channels-line",
     "migrate", "devices", "desktop", "health", "heartbeat", "auth", "voice", "voice-capture", "cluster",
     "forge", "memory", "workflow", "security", "scanner", "sandbox", "vm", "eval", "usage", "panel", "board",
+    "requirement-dev",
     "connectors", "ziwei",
     "terminal", "skins", "plugins-wasm", "codemode", "selfupdate",
     "pricing-embed", "verify", "web-static", "lsp", "browser",
@@ -169,6 +170,12 @@ vm-display = ["vm", "nemesis-web/vm-display"]
 # B2.4 起编排本体住 nemesis-workflow-core（board 形态也要装配本地执行面/
 # 身份源/闸存储）——board 与 cluster 双路拉同一 optional dep。
 board = ["dep:nemesis-board", "dep:nemesis-workflow-core", "nemesis-web/board"]
+# requirement-dev（2026-12-13 看板 requirement-dev 计划批1）：需求开发流程
+# （requirement-dev 项目类型 + 编排流程 orchestration/requirement_dev/——方案
+# 确认人工闸 → 拆解 → 实现迭代 → 出包 → 集成验证）。编排模块位域
+# all(board, cluster)（框架闸），复合拉取同向声明；nemesis-board/requirement-dev
+# 双层转发 = PROJECT_TYPES 值域同步收放（关 = 新建拒绝 + 存量读宽容落默认）。
+requirement-dev = ["board", "cluster", "nemesis-board/requirement-dev"]
 # 行动代理连接器数据面（2026-10-14 P0：connector_find/invoke 工具 +
 # `nemesisbot connector` CLI + connectors.*/paperbroker.* WSAPI）。
 # nemesis-security 被本 crate 无条件依赖（Ed25519 签名/信任库复用）——

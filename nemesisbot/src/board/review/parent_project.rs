@@ -31,6 +31,27 @@ pub(super) async fn review_parent_issue(
     if parent.status != IssueStatus::InReview {
         return Ok(false);
     }
+    // 人工触点闸（NB-31 误发车纵深防御第二层；第一层 = 重放扫描父单臂
+    // 实单过滤）：本单有 pending 触点 = 人工闸正在流程中（如
+    // requirement-dev 的 plan_confirm 强人工卡，等用户在工作台裁决），
+    // 自动收口让位——通用收口验收评不出「等人工确认」这种流程态，只会
+    // 用通用标准产出元级假差距（NB-31 实录：对 NB-23 误开返工单）。任何
+    // 触发路径（重放扫描/子单落定钩子/retrigger）进本函数都被此闸覆盖；
+    // 出口 = 人工在工作台裁决触点（confirm/veto 后触点不再 pending）。
+    match store.list_touchpoints_by_issue(parent_id) {
+        Ok(tps)
+            if tps
+                .iter()
+                .any(|t| t.status == nemesis_board::TouchpointStatus::Pending) =>
+        {
+            info!(
+                "[BoardReview] 父单 {parent_id} 有 pending 人工触点（人工闸在流程中），自动收口让位跳过"
+            );
+            return Ok(false);
+        }
+        Err(e) => warn!("[BoardReview] 父单 {parent_id} 触点查询失败（不挡评审）：{e}"),
+        Ok(_) => {}
+    }
     // 循环升级防抖（用户裁决：除崩溃性问题外不让用户反复验收）：
     // 最近一条 auto_decide = parent_escalate_human 且其后无任何 admin 活动
     // = 已停车等人工、人工尚未表态——子单噪音（评论/善后事件）触发的钩子
@@ -238,6 +259,11 @@ pub(super) async fn review_parent_issue(
         // 父单收口不走跨轮缺口清账（子单评审的清单语义不适用于父单汇总
         // 面；返工承接有自己的轮数预算）。
         &[],
+        // 辅助父单（步骤单等）/伞单 AC 缺失时不做 ac_gen 兜底推导（NB-31
+        // 假 FAIL 纵深根修：误发车对步骤单评审曾套「可运行结果」尺子；伞
+        // 单是收口聚合载体，单独评审同为异常路径）。
+        nemesis_board::is_auxiliary_issue(&parent)
+            || nemesis_web::handlers::board::is_umbrella_issue(&parent),
     );
     // 交付形态注记（2026-12-01）：父单汇总覆盖的子单交付同为落盘
     // 形态，档位解析与子单同源（单据显式 > 项目档 > 默认本地）。
@@ -446,6 +472,8 @@ pub(super) async fn review_parent_issue(
             anchor_question: None,
             split_vote: false,
             scope_expansions: Vec::new(),
+            // NB-43 差距分类：确定性短路构造无评审自报差距类。
+            gap_kind: None,
         }
     } else {
         if !anchor_results.is_empty() {
@@ -1424,6 +1452,9 @@ pub(super) async fn review_project_completion(
         CLOSURE_WORKER_REPORT_MAX_BYTES,
         // 项目收口不走跨轮缺口清账（同父单口径）。
         &[],
+        // 项目收口评的是项目整体（伞单/父单聚合非辅助语义），ac_gen 兜底
+        // 照常可用。
+        false,
     );
     // 交付形态注记（2026-12-01）：项目执行团队档直读（v29 列）。
     if let Some(note) = super::render_execution_form_note(project.execution) {
@@ -1590,6 +1621,8 @@ pub(super) async fn review_project_completion(
             anchor_question: None,
             split_vote: false,
             scope_expansions: Vec::new(),
+            // NB-43 差距分类：确定性短路构造无评审自报差距类。
+            gap_kind: None,
         }
     } else {
         if !anchor_results.is_empty() {
@@ -1749,42 +1782,89 @@ pub(super) async fn apply_project_review_outcome(
                     );
                 }
                 _ => {
-                    // active 不可直达 completed（状态机只认 in_progress→completed）：
-                    // 先补 in_progress 中转（两跳都合法）；中转失败不阻塞下一跳
-                    //（人工同刻挪过状态时由下一跳按真实状态裁决）。
-                    if fresh_status == "active"
-                        && let Err(e) = store.update_project(
-                            project.id,
-                            &nemesis_board::models::ProjectPatch {
-                                status: Some("in_progress".to_string()),
-                                ..Default::default()
-                            },
-                        )
-                    {
-                        warn!(
-                            "[BoardReview] 项目 {} PASS 收口 in_progress 中转失败（不阻塞）：{e}",
-                            project.id
-                        );
-                    }
-                    match store.update_project(
+                    // 挂点⑧（requirement-dev 批 3 双层验收接管点）：流程声明
+                    // 接管 PASS（返回 true）→ 不转 completed、不置 closed，
+                    // 收口后件（伞单自动完成 / summary / dossier / report）
+                    // 全归流程在人工最终验收通过后兑现；审计照常落（下方
+                    // record_auto_decide 在 match 外）。panic = 不接管 = 引擎
+                    // 默认直收（dispatch_hook_taking_over 同口径）。
+                    let took_over = crate::board::orchestration::dispatch_hook_taking_over(
+                        "on_project_auto_pass",
                         project.id,
-                        &nemesis_board::models::ProjectPatch {
-                            status: Some("completed".to_string()),
-                            ..Default::default()
+                        || {
+                            crate::board::orchestration::flow_for_project(store, project.id)
+                                .on_project_auto_pass(
+                                    deps,
+                                    project.id,
+                                    &render_reasons(&output.reasons),
+                                )
                         },
-                    ) {
-                        Ok(_) => {
-                            info!(
-                                "[BoardReview] 项目 {}「{}」收口验收 PASS → completed（review.auto_close_project）",
-                                project.id, project.name
-                            );
-                            closed = true;
-                        }
-                        Err(e) => {
+                    );
+                    if took_over {
+                        info!(
+                            "[BoardReview] 项目 {}「{}」自动验收 PASS → 流程接管，挂人工完整验收卡（双层验收）",
+                            project.id, project.name
+                        );
+                    } else {
+                        // active 不可直达 completed（状态机只认
+                        // in_progress→completed）：先补 in_progress 中转（两跳
+                        // 都合法）；中转失败不阻塞下一跳（人工同刻挪过状态时
+                        // 由下一跳按真实状态裁决）。
+                        if fresh_status == "active"
+                            && let Err(e) = store.update_project(
+                                project.id,
+                                &nemesis_board::models::ProjectPatch {
+                                    status: Some("in_progress".to_string()),
+                                    ..Default::default()
+                                },
+                            )
+                        {
                             warn!(
-                                "[BoardReview] 项目 {} PASS 收口 completed 落定失败（项目保持 {fresh_status}，请人工核查）：{e}",
+                                "[BoardReview] 项目 {} PASS 收口 in_progress 中转失败（不阻塞）：{e}",
                                 project.id
                             );
+                        }
+                        // completed 落定 + 挂点⑦完结留痕 + closed（→伞单自动
+                        // 完成 / summary / dossier / report 三件套）全部只属
+                        // 引擎直收臂；接管态绝不入此块——人工完整验收卡在挂，
+                        // 收口后件由流程在人工验收通过后自兑（acceptance.rs
+                        // accept_and_close 单一出口）。真机实录：本块漏搬进
+                        // else 时引擎提前收口，人工 confirm 撞 phase=completed
+                        // 幂等守卫成空操作，强人工闸名存实亡。
+                        match store.update_project(
+                            project.id,
+                            &nemesis_board::models::ProjectPatch {
+                                status: Some("completed".to_string()),
+                                ..Default::default()
+                            },
+                        ) {
+                            Ok(_) => {
+                                info!(
+                                    "[BoardReview] 项目 {}「{}」收口验收 PASS → completed（review.auto_close_project）",
+                                    project.id, project.name
+                                );
+                                // 编排钩子⑦：PASS 收口落地 → 流程完结留痕
+                                //（requirement-dev：完成步骤 8、置 phase=completed、
+                                // 八步留痕收口；project-dev 无 phase 字段 = 无动作）。
+                                // panic 隔离，不影响已落定的收口状态。
+                                let _ = crate::board::orchestration::dispatch_hook(
+                                    "on_project_pass",
+                                    project.id,
+                                    || {
+                                        crate::board::orchestration::flow_for_project(
+                                            store, project.id,
+                                        )
+                                        .on_project_pass(store, project.id);
+                                    },
+                                );
+                                closed = true;
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "[BoardReview] 项目 {} PASS 收口 completed 落定失败（项目保持 {fresh_status}，请人工核查）：{e}",
+                                    project.id
+                                );
+                            }
                         }
                     }
                 }
@@ -2369,7 +2449,25 @@ pub(crate) fn replay_stuck_reviews(deps: &BoardReviewDeps, skip: &[(ParkedKind, 
                     {
                         replayed += 1;
                     }
-                } else if children.iter().all(|c| c.status == IssueStatus::Done) {
+                } else {
+                    // 父单臂：只对**实单子树**判全 done（NB-31 误发车根修）。
+                    // 辅助单（拆解草稿/步骤单/返工单等，is_auxiliary_issue
+                    // 单一真相源）不计入——requirement-dev 进度单（如 NB-23）
+                    // 的子树全是辅助单时，裸 list_children 判「全子单 done」
+                    // 会触发通用收口验收：对流程机制单用「必须有可验证的
+                    // 落地结果」通用标准评出元级假差距 → 误开返工单。镜像
+                    // 自然流 sync_one_parent 的实单过滤语义：过滤后空 =
+                    // 流程单非收口载体，零动作跳过（它等的是人工触点，不是
+                    // 机器验收）。
+                    let real_children: Vec<_> = children
+                        .iter()
+                        .filter(|c| !nemesis_web::handlers::board::is_auxiliary_issue(c))
+                        .collect();
+                    if real_children.is_empty()
+                        || !real_children.iter().all(|c| c.status == IssueStatus::Done)
+                    {
+                        continue;
+                    }
                     if parked_awake(ParkedKind::Parent, issue.id) {
                         continue;
                     }
@@ -2994,6 +3092,16 @@ pub(super) fn build_summary_facts(
     }
     if n == 0 {
         out.push_str("（无自动化决策记录）\n");
+    }
+    // requirement-dev：八步执行记录（拍板环节逐个枚举——评审/收口/报告
+    // 都按拍板表的 8 步对账，瞬时环节也有留痕；人工中途收口如实呈现）。
+    if project.project_type == nemesis_board::PROJECT_TYPE_REQUIREMENT_DEV {
+        out.push_str("\n## 八步执行记录\n");
+        out.push_str(&nemesis_board::project_steps::render_step_records_markdown(
+            &nemesis_board::project_steps::collect_step_records(store, project.id),
+            &project.phase,
+            &project.status,
+        ));
     }
     out
 }

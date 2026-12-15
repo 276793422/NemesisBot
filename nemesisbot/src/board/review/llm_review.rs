@@ -195,6 +195,92 @@ pub(super) async fn run_review_llm(
 /// 真相源落 nemesis-board）。此处 re-export 保全既有消费路径。
 pub(crate) use nemesis_board::report::is_system_terminal_text;
 
+/// 需求开发方案初评结果（requirement-dev 初评臂；调用方按臂处置）。
+#[cfg(feature = "requirement-dev")]
+pub(crate) enum DraftReviewOutcome {
+    /// 初评出了三态结论（PASS / FAIL / UNSURE）。
+    Verdict(nemesis_board::ReviewOutput),
+    /// estop 挂起：已停车登记（`ParkedKind::Issue`），调用方直接返回
+    /// 不挂卡不重做——release 后 watcher 重入 `review_issue` 重跑初评。
+    EstopParked,
+    /// 评审故障（loop 缺席 / LLM 调用失败 / 三轮解析全败）：诚实降级
+    /// 照常挂人工卡附说明，评审故障不造卡假象。
+    Failed(String),
+}
+
+/// 需求开发方案初评（requirement-dev 步骤 2）：NoTools 单发 detached
+/// LLM 调用（形态镜像 [`run_review_llm`] NoTools 臂——`no_tools` +
+/// `max_turns: 1`，系统提示词换
+/// [`nemesis_prompts::board::DRAFT_REVIEW_SYSTEM_PROMPT`]）
+/// 叠加 `parse_review` 失败回灌重试 ≤2 次（共 3 轮；无缺口清账语境，
+/// prior 为空与 build_retry_prompt 字节一致）。初评没有跨轮清单，
+/// `log_session_key`/`session_key_override` 不设（随机 subagent 键，
+/// 报文落 `_no_session` 安全网——与主评审的报文归因键语义分离：初评
+/// 审的是方案文档不是执行会话）。
+///
+/// estop 两道闸：入口 [`estop_fuse_engaged`]（挂起即停车登记，不烧
+/// LLM 配额）；LLM 调用中途被 estop 打断时 raw 落系统终态文本——此时
+/// 补一次停车登记（幂等去重）并按 [`DraftReviewOutcome::EstopParked`]
+/// 返回（release watcher 重入 review_issue → pre-branch 重跑初评），
+/// 不走评审故障降级臂（急停期间挂人工确认卡违反冻结语义）。
+#[cfg(feature = "requirement-dev")]
+pub(crate) async fn run_draft_preliminary_review(
+    deps: &super::BoardReviewDeps,
+    draft_issue: &nemesis_board::Issue,
+    prompt: &str,
+) -> DraftReviewOutcome {
+    // estop 检查点：挂起即停车（on_draft_delivered 在 review_issue 顶部
+    // 闸之后进入，此处兜的是「进入后 estop 才 engage」的窗口）。
+    if super::parent_project::estop_fuse_engaged(deps, draft_issue.id, super::ParkedKind::Issue) {
+        return DraftReviewOutcome::EstopParked;
+    }
+    let Some(agent_loop) = super::resolve_issue_review_loop(deps, draft_issue) else {
+        return DraftReviewOutcome::Failed("评审通道未就绪（agent loop 缺席）".to_string());
+    };
+    let system_prompt = nemesis_prompts::board::DRAFT_REVIEW_SYSTEM_PROMPT;
+    let mut prompt = prompt.to_string();
+    let mut last_err = String::new();
+    for _ in 0..=2 {
+        let opts = nemesis_agent::r#loop::DetachedOpts {
+            system_prompt: Some(system_prompt),
+            no_tools: true,
+            max_turns: 1,
+            label: Some("board-draft-review"),
+            ..Default::default()
+        };
+        let raw = match agent_loop.run_detached(&prompt, opts).await {
+            Ok(raw) => raw,
+            Err(e) => return DraftReviewOutcome::Failed(format!("初评 LLM 调用失败：{e}")),
+        };
+        if is_system_terminal_text(&raw) {
+            // 中途被 estop 打断（系统终态文本的成因之一）：补停车登记，
+            // release 后重跑初评。estop 未 engage 的系统终态仍按故障降级
+            // （NoTools 单发不存在轮次预算暂停，这里是 defensive 臂）。
+            if deps.estop.is_engaged() {
+                super::parent_project::estop_fuse_engaged(
+                    deps,
+                    draft_issue.id,
+                    super::ParkedKind::Issue,
+                );
+                return DraftReviewOutcome::EstopParked;
+            }
+            return DraftReviewOutcome::Failed(format!(
+                "初评输出为系统终态文本（非评审结论，不重试防污染）：{raw}"
+            ));
+        }
+        match nemesis_board::parse_review(&raw) {
+            Ok(out) => return DraftReviewOutcome::Verdict(out),
+            Err(e) => {
+                // 解析失败回灌自纠（与 run_review_llm 同通道；无清单语境
+                // = prior 空，输出与 build_retry_prompt 字节一致）。
+                prompt = nemesis_board::review::build_gap_closure_retry_prompt(&raw, &e, &[]);
+                last_err = e.message;
+            }
+        }
+    }
+    DraftReviewOutcome::Failed(format!("初评输出连续 3 轮无法解析：{last_err}"))
+}
+
 /// 多检查员面板并发上限（N 路评审同时最多 4 路在飞，多余排队）。
 pub(super) const PANEL_CONCURRENCY: usize = 4;
 /// 检查员路数收敛上限（配置面同步 clamp；防手滑写 5000 路烧穿 LLM 配额）。
@@ -502,11 +588,25 @@ pub(super) fn aggregate_verdicts(
     // 缺口（split_vote=false → 取证/二段评审），处置路径不同；单
     // 检查员无从谈分裂，恒 false。
     let split_vote = verdict == nemesis_board::ReviewVerdict::Unsure && pass > 0 && fail > 0;
+    // 差距类聚合（NB-43 差距分类根修③）：任一检查员声明 plan_defect
+    // 即采纳——输入缺失/拆解缺陷类宁可升级不烧预算（决策表消费面
+    // 跳重派直接转人工/总监），分歧票不稀释该保守语义。
+    let gap_kind = outputs
+        .iter()
+        .any(|o| {
+            o.gap_kind.as_deref() == Some(nemesis_board::disposition::GapKind::PlanDefect.as_str())
+        })
+        .then(|| {
+            nemesis_board::disposition::GapKind::PlanDefect
+                .as_str()
+                .to_string()
+        });
 
     nemesis_board::ReviewOutput {
         verdict,
         reasons,
         gap,
+        gap_kind,
         experience,
         need_evidence,
         evidence_request,

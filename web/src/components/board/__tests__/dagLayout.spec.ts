@@ -474,3 +474,103 @@ describe('svgSize', () => {
     expect(s2.w).toBeGreaterThan(s1.w)
   })
 })
+
+// --- 步骤顺序链（requirement-dev 八步竖排，2026-12-15）---
+// 用户钦定「本质上每一步是依赖上一步的，不可能横着放」：步骤依赖边刻意
+// 不落库（落库会触发补派器 dependents_of 把步骤单当拆解子单误自动派发），
+// 布局层按 origin_meta.step_no 合成相邻顺序边 + 步骤层绝对下界。此处钉：
+// 竖排层级、边语义（blocking）、委托子单落层、跨伞单隔离、真边不重复。
+function step(id: number, no: number, umbrellaId: number, over: Partial<DagIssue> = {}): DagIssue {
+  return iss(id, {
+    parent_issue_id: umbrellaId,
+    origin: {
+      origin_type: 'req_step',
+      origin_id: `project:1:step:${no}`,
+      origin_meta: { step_no: String(no) },
+    },
+    ...over,
+  })
+}
+
+describe('步骤顺序链（req_step 竖排）', () => {
+  it('八步按 step_no 逐层纵排：伞单层 0、步骤 N 在层 N；相邻顺序边 blocking 语义正确', () => {
+    const issues = [
+      iss(1), // 伞单
+      ...Array.from({ length: 8 }, (_, i) =>
+        step(i + 2, i + 1, 1, { status: i === 0 ? 'done' : i === 1 ? 'in_progress' : 'todo' }),
+      ),
+    ]
+    const l = computeLayout(issues)
+    expect(l.layerCount).toBe(9)
+    const byId = new Map(l.nodes.map((n) => [n.id, n]))
+    expect(byId.get(1)!.layer).toBe(0)
+    for (let i = 0; i < 8; i++) {
+      expect(byId.get(i + 2)!.layer).toBe(i + 1)
+      if (i > 0) expect(byId.get(i + 2)!.y).toBeGreaterThan(byId.get(i + 1)!.y)
+    }
+    // 顺序边 7 条（拆解边另计）；步骤 1 done → 1→2 满足；步骤 2 在途 → 2→3 阻塞。
+    const seq = l.edges.filter((e) => !e.decomposition)
+    expect(seq).toHaveLength(7)
+    expect(seq.find((e) => e.from === 2 && e.to === 3)!.blocking).toBe(false)
+    expect(seq.find((e) => e.from === 3 && e.to === 4)!.blocking).toBe(true)
+  })
+
+  it('委托子单（parent=步骤单）落委托方下一层（NB-20 形态：步骤 2 层 2 → 委托层 3）', () => {
+    const l = computeLayout([
+      iss(1), // 伞单
+      step(2, 1, 1, { status: 'done' }),
+      step(3, 2, 1), // 步骤 2
+      iss(20, { parent_issue_id: 3, origin: { origin_type: 'req_draft', origin_id: 'x' } }),
+    ])
+    const byId = new Map(l.nodes.map((n) => [n.id, n]))
+    expect(byId.get(3)!.layer).toBe(2)
+    expect(byId.get(20)!.layer).toBe(3)
+    // 委托边是拆解叙事（虚线恒画），不与顺序链混。
+    expect(l.edges.some((e) => e.decomposition && e.from === 3 && e.to === 20)).toBe(true)
+  })
+
+  it('跨伞单不成链：两把伞各自的步骤只串自己的（分组键 = parent_issue_id）', () => {
+    const l = computeLayout([
+      iss(1),
+      step(2, 1, 1),
+      step(3, 2, 1),
+      iss(10),
+      step(11, 1, 10),
+      step(12, 2, 10),
+    ])
+    const seq = l.edges.filter((e) => !e.decomposition)
+    expect(seq.map((e) => `${e.from}->${e.to}`)).toEqual(['2->3', '11->12'])
+  })
+
+  it('真实 depends_on 已在场的相邻对不重复画线（真边保留，链其余段照常合成）', () => {
+    const l = computeLayout([
+      iss(1),
+      step(2, 1, 1, { status: 'done' }),
+      step(3, 2, 1, { depends_on: [dep(2, 'done')] }),
+      step(4, 3, 1),
+    ])
+    const pairEdges = l.edges.filter((e) => e.from === 2 && e.to === 3)
+    expect(pairEdges).toHaveLength(1)
+    expect(pairEdges[0].blocking).toBe(false) // 真边语义：上游 done = 满足
+    expect(l.edges.some((e) => e.from === 3 && e.to === 4)).toBe(true)
+  })
+
+  it('畸形防御：origin 缺失 / step_no 非法 = 普通子单（不进链、不抬层）', () => {
+    const noOrigin = computeLayout([iss(1), iss(2, { parent_issue_id: 1 })])
+    expect(noOrigin.layerCount).toBe(2)
+    expect(noOrigin.edges.filter((e) => !e.decomposition)).toHaveLength(0)
+    const badMeta = computeLayout([
+      iss(1),
+      iss(2, {
+        parent_issue_id: 1,
+        origin: { origin_type: 'req_step', origin_id: 'x', origin_meta: { step_no: 'abc' } },
+      }),
+      iss(3, {
+        parent_issue_id: 1,
+        origin: { origin_type: 'req_step', origin_id: 'x', origin_meta: { step_no: '0' } },
+      }),
+    ])
+    expect(badMeta.layerCount).toBe(2)
+    expect(badMeta.edges.filter((e) => !e.decomposition)).toHaveLength(0)
+  })
+})

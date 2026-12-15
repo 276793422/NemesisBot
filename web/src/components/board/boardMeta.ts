@@ -138,6 +138,10 @@ const INTERNAL_ORIGINS = new Set([
   // 🔗 徽标（challenge_amendment 另驱动派发闸挂起识别，此处仅管徽标）。
   'challenge_amendment',
   'ripple_reconcile',
+  // requirement-dev 流程系统建单（隐藏起草单 / 集成验证单 / 失败修复单）。
+  'req_draft',
+  'req_verify',
+  'req_fix',
 ])
 
 export function isInternalOrigin(t: string): boolean {
@@ -174,7 +178,13 @@ export interface IssueRow {
   due_date: number | null
   position: number
   acceptance_criteria: string | null
-  origin: { origin_type: string; origin_id: string } | null
+  /** origin_type/origin_id + origin_meta（编排器留痕元数据，如 requirement-dev
+   *  步骤单 origin_meta.step_no='2'；issue.list 走 Issue 全量序列化自带）。 */
+  origin: {
+    origin_type: string
+    origin_id: string
+    origin_meta?: Record<string, unknown>
+  } | null
   created_at: number
   updated_at: number
   /** 执行团队档（看板执行团队双档）：'local' | 'cluster' | null。
@@ -216,6 +226,10 @@ export interface IssueRow {
     suggested_action: string
     hint: string
     stopped_at: string | null
+    /** 触点臂扩展（requirement-dev 等人裁决）：stop_kind=touchpoint 时
+     *  附带——详情面板「去工作台裁决」按钮与列表徽标直达工作台的数据源。 */
+    touchpoint_id?: number
+    touchpoint_kind?: string
   } | null
   plan_ready?: { plan_id: string; subs_count: number; created_age_secs: number } | null
   attention?: boolean
@@ -224,6 +238,27 @@ export interface IssueRow {
    *  ——与普通「评审中」区分（缺口挂起形态；纯在途子树 sync 不推
    *  in_review，黄字必然伴随 cancelled）。 */
   waiting_gap?: boolean
+  /** 活跃裁决触点（issue.list 附带，批量投影不 N+1）：pending 人工卡
+   *  {id, kind, deadline_ms, veto_rounds}——「待你裁决」醒目高亮的
+   *  数据源（kind=plan_confirm/delivery_accept/spec/prototype/criteria
+   *  全是人工裁决卡）；旧后端无此键（可选，缺席不渲染）。 */
+  touchpoint?: { id: number; kind: string; deadline_ms: number; veto_rounds: number } | null
+}
+
+// ---- 活跃裁决触点（pending 人工卡）标签映射：requirement-dev 列表页
+// 「🔔 待你裁决」徽标文案。五种 TouchpointKind 全是人工裁决卡。 ----
+export const TOUCHPOINT_LABEL: Record<string, string> = {
+  plan_confirm: '方案待你确认',
+  delivery_accept: '交付待你验收',
+  spec: '规格待你裁决',
+  prototype: '原型待你裁决',
+  criteria: '标准待你裁决',
+}
+
+/** 单行触点标签（未知 kind 兜底「待你裁决」）。 */
+export function touchpointLabel(kind: string | undefined | null): string {
+  if (!kind) return '待你裁决'
+  return TOUCHPOINT_LABEL[kind] ?? '待你裁决'
 }
 
 // ---- 决策可见性 helper（镜像 crates/nemesis-board/src/handoff.rs
@@ -266,6 +301,9 @@ export const STOP_KIND_LABEL: Record<string, string> = {
   prototype_gate_streak: '原型闸连续失败',
   // 技术总监链终态（流程恢复：内外全穷尽仍无法收口 → 停车转人工）。
   director_exhausted: '技术总监穷尽',
+  // 人工触点活卡（needs_user_projection 触点臂，后端 plan.rs——标签正常
+  // 路径后端已按 kind 投影，此处只补旧后端缺字段时的兜底镜像）。
+  touchpoint: '人工裁决卡待处理',
 }
 
 export function stopKindLabel(stopKind: string | undefined | null): string {
@@ -280,6 +318,8 @@ export const SUGGESTED_ACTION_LABEL: Record<string, string> = {
   // 挑战回路终局 replan 臂停车（amendment.rs）：重规划已异步触发，
   // 无人值守等新计划落地；人工接管走 issue.dispatch。
   await_replan: '等待重规划落地',
+  // 触点臂（needs_user stop_kind=touchpoint）：裁决入口在工作台确认卡。
+  open_workbench: '去工作台裁决',
 }
 
 export function suggestedActionLabel(a: string | undefined | null): string {
@@ -334,6 +374,125 @@ export const TOUCHPOINT_KIND_LABEL: Record<string, string> = {
   spec: '🎯 规格确认',
   prototype: '🧪 原型评审',
   criteria: '📏 标准确认',
+  plan_confirm: '📋 方案确认',
+}
+
+/** requirement-dev 项目编排步骤（拍板八步表）→ 人话标签（镜像
+ *  ProjectPhase::display_zh）。identifying/acceptance_designing 是被此前
+ *  实现折掉的拍板环节（步骤 1/3），同样必须可见。 */
+export const PROJECT_PHASE_LABEL: Record<string, string> = {
+  identifying: '步骤 1/8 需求识别',
+  drafting: '步骤 2/8 方案设计+方案确认（起草中）',
+  pending_confirm: '步骤 2/8 方案设计+方案确认（待确认）',
+  acceptance_designing: '步骤 3/8 验收设计',
+  planning: '步骤 4/8 规格冻结',
+  implementing: '步骤 5/8 迭代实现',
+  packaging: '步骤 6/8 验证构建',
+  integrating: '步骤 7/8 集成验证',
+  delivering: '步骤 8/8 验收交付+报告回写',
+  completed: '八步已完成',
+}
+
+export function projectPhaseLabel(phase: string | undefined | null): string {
+  if (!phase) return ''
+  return PROJECT_PHASE_LABEL[phase] || phase
+}
+
+// ---- 拍板八步步骤条元数据（requirement-dev 专属；名称逐字对齐拍板表，
+//  后端单一真相源 = crates/nemesis-board/src/project_steps.rs REQDEV_STEPS）----
+export interface ReqDevStepMeta {
+  no: number
+  name: string
+  /** 瞬时环节（进入即完成，无在途停留形态）。 */
+  instant?: boolean
+  /** 人工确认闸（步骤 2 方案确认 / 步骤 8 验收交付——永不超时的强人工闸）。 */
+  manualGate?: boolean
+  /** 循环环节（步骤 5 迭代实现：失败/打回派生修复单循环）。 */
+  loop?: boolean
+}
+
+export const REQDEV_STEPS: ReqDevStepMeta[] = [
+  { no: 1, name: '需求识别', instant: true },
+  { no: 2, name: '方案设计+方案确认', manualGate: true },
+  { no: 3, name: '验收设计', instant: true },
+  { no: 4, name: '规格冻结' },
+  { no: 5, name: '迭代实现', loop: true },
+  { no: 6, name: '验证构建' },
+  { no: 7, name: '集成验证' },
+  { no: 8, name: '验收交付+报告回写', manualGate: true },
+]
+
+// ---- 四段式分组（2026-12-14 批 3 用户拍板：立项/实现/验证/交付）----
+// 段内串行、段间串行，整条链无一并行——紧凑步骤条按段分组呈现依赖。
+export const REQDEV_SEGMENTS: Array<{ label: string; nos: number[] }> = [
+  { label: '立项', nos: [1, 2, 3, 4] },
+  { label: '实现', nos: [5] },
+  { label: '验证', nos: [6, 7] },
+  { label: '交付', nos: [8] },
+]
+
+export type ReqDevStepState = 'passed' | 'current' | 'pending' | 'skipped'
+
+/** 四段分组投影：把 reqDevStepRows 的扁平行按段重新分组（顺序保持 1→8）。 */
+export function reqDevSegments(
+  rows: Array<ReqDevStepMeta & { state: ReqDevStepState }>,
+): Array<{ label: string; steps: Array<ReqDevStepMeta & { state: ReqDevStepState }> }> {
+  return REQDEV_SEGMENTS.map((seg) => ({
+    label: seg.label,
+    steps: seg.nos
+      .map((no) => rows.find((r) => r.no === no))
+      .filter((s): s is ReqDevStepMeta & { state: ReqDevStepState } => s != null),
+  }))
+}
+
+/** phase → 当前步骤号（瞬时环节同样有编号；'' / completed / 未知 = null）。 */
+export function reqDevStepOfPhase(phase: string | undefined | null): number | null {
+  switch (phase) {
+    case 'identifying':
+      return 1
+    case 'drafting':
+    case 'pending_confirm':
+      return 2
+    case 'acceptance_designing':
+      return 3
+    case 'planning':
+      return 4
+    case 'implementing':
+      return 5
+    case 'packaging':
+      return 6
+    case 'integrating':
+      return 7
+    case 'delivering':
+      return 8
+    default:
+      return null
+  }
+}
+
+/**
+ * 八步步骤条行投影（ProjectPanel 步骤条数据源）：
+ * - passed：进入留痕已发生（简化模型：步骤号 < 当前步骤号，或项目已
+ *   completed = 全部走完）；current：当前 phase 对应步骤；pending：未到。
+ * - manualCut：人工中途收口（status=completed 但 phase 未到 completed）
+ *   ——当前步骤之后的步骤如实标「人工收口跳过」，不假装走完。
+ */
+export function reqDevStepRows(
+  phase: string | undefined | null,
+  status: string | undefined | null,
+): Array<ReqDevStepMeta & { state: 'passed' | 'current' | 'pending' | 'skipped' }> {
+  const done = status === 'completed'
+  const manualCut = done && phase !== 'completed'
+  const cur = reqDevStepOfPhase(phase)
+  return REQDEV_STEPS.map((s) => {
+    let state: 'passed' | 'current' | 'pending' | 'skipped'
+    if (done && !manualCut) state = 'passed'
+    else if (cur != null && s.no < cur) state = 'passed'
+    else if (cur != null && s.no === cur) state = 'current'
+    else if (manualCut && cur != null && s.no > cur) state = 'skipped'
+    else state = 'pending'
+    return { ...s, state }
+  })
 }
 
 export function touchpointKindLabel(kind: string): string {
@@ -362,6 +521,7 @@ export const TOUCHPOINT_DEFAULT_ACTION_LABEL: Record<string, string> = {
   proceed_current_version: '按当前版继续',
   proceed_with_gaps: '接受缺口继续',
   cut_expansions: '砍掉扩展重拆',
+  await_human: '强人工闸（永不超时自动跳过）',
 }
 
 export function touchpointDefaultActionLabel(a: string): string {
@@ -399,6 +559,12 @@ export function touchpointCardSummary(row: TouchpointRow): string {
     p = JSON.parse(row.touchpoint.payload || '{}')
   } catch {
     return ''
+  }
+  if (row.touchpoint.kind === 'plan_confirm') {
+    if (typeof p?.summary === 'string' && p.summary.trim()) return p.summary.trim()
+    const nac = Array.isArray(p?.acceptance_criteria) ? p.acceptance_criteria.length : 0
+    const round = Number(p?.round || 1)
+    return `第 ${round} 轮方案 · 验收标准 ${nac} 条`
   }
   if (row.touchpoint.kind === 'prototype') {
     return typeof p?.summary === 'string' && p.summary ? p.summary : ''

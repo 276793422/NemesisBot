@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
 import { useBoardChanged } from '../composables/useBoardChanged'
@@ -14,6 +15,7 @@ import {
   needsUserBadge,
   statusLabel,
   statusTitle,
+  touchpointLabel,
   type IssueRow,
 } from '../components/board/boardMeta'
 
@@ -24,6 +26,13 @@ import {
 
 const { request } = useWSAPI()
 const toast = useToast()
+const router = useRouter()
+
+/** 触点徽标直达工作台（与看板卡 workbenchPath 同款入口语义；route param
+ *  形态 /workbench/touchpoint-{kind}/{id}）。行点击仍开详情弹窗。 */
+function gotoWorkbench(tp: { kind: string; id: number }) {
+  router.push(`/workbench/touchpoint-${tp.kind}/${tp.id}`)
+}
 
 // --- 状态 ---
 const loading = ref(true)
@@ -96,6 +105,48 @@ function planningDispatching(issue: IssueRow): boolean {
 // 情况下本单也已 Blocked、列表默认不可见，能看到即异常残留）。
 function pendingDeps(issue: IssueRow): Array<{ id: number; number: string; status: string }> {
   return (issue.depends_on ?? []).filter((d) => d.status !== 'done')
+}
+
+// 委托链可见性（2026-12-15）：编排器把当前环节交给子 agent（如 2/8 委托
+// 方案起草单）只落 parent_issue_id，不落 depends_on——列表页此前零展示，
+// 「2/8 交出去 → 子单返回 → 评审」链条不可读。前端按全集自算两向徽标：
+// 行有父单 → 「↳ 承 NB-x」；行有在途子单 → 「↱ NB-x 状态」（终局子单不
+// 占行）。数据零后端改动（issue.list 全量序列化自带 parent_issue_id）。
+const issueById = computed(() => new Map(issues.value.map((i) => [i.id, i])))
+const childrenOf = computed(() => {
+  const m = new Map<number, IssueRow[]>()
+  for (const i of issues.value) {
+    const pid = i.parent_issue_id
+    if (pid == null) continue
+    const arr = m.get(pid)
+    if (arr) arr.push(i)
+    else m.set(pid, [i])
+  }
+  return m
+})
+
+/** 委托方（父单）。父不在视图内（已归档/跨项目）= null 不显徽标。 */
+function parentOf(issue: IssueRow): IssueRow | null {
+  const pid = issue.parent_issue_id
+  return pid != null ? (issueById.value.get(pid) ?? null) : null
+}
+
+/** 在途委托子单（done/cancelled = 委托已成历史，不占行）。 */
+function delegatedChildren(issue: IssueRow): IssueRow[] {
+  return (childrenOf.value.get(issue.id) ?? []).filter(
+    (c) => c.status !== 'done' && c.status !== 'cancelled',
+  )
+}
+
+/** 子单徽标溢出上限：伞单下挂 8 步全画是噪音，前 2 个 + 溢出计数。 */
+const DELEGATE_CHILD_CAP = 2
+
+/** 一触点一信号不变量（与看板 BoardKanban tpIssueIds 同款）：pending 触点
+ *  是等人单的最强唯一信号——needs_user 投影的触点臂（stop_kind=touchpoint）
+ *  与 🔔 徽标同源，此时 ✋ 徽标与行 is-decision 高亮让位，防同单双黄徽标
+ *  （用户实录：NB-23 列表页 🔔+✋ 同屏两牌）。 */
+function isTouchpointArm(issue: IssueRow): boolean {
+  return !!issue.touchpoint && issue.needs_user?.stop_kind === 'touchpoint'
 }
 
 // 决策可见性（2026-10-15 批）：「✋ 待决策」快速过滤（客户端过滤，数据源
@@ -439,14 +490,25 @@ onMounted(refresh)
             v-for="issue in visibleIssues"
             :key="issue.id"
             class="issue-row"
-            :class="{ 'is-decision': !!issue.needs_user }"
+            :class="{ 'is-decision': !!issue.needs_user && !isTouchpointArm(issue), 'awaiting-user': !!issue.touchpoint }"
             @click="openDetail(issue)"
           >
             <td><code>{{ issue.number }}</code></td>
             <td style="font-weight: 500;">
               {{ issue.title }}
+              <!-- 活跃裁决触点（最强信号）：pending 人工卡在单上 = 等你裁决
+                ——脉冲徽标 + 行高亮，用户不用翻停车面板就能看见。 -->
               <span
-                v-if="issue.needs_user"
+                v-if="issue.touchpoint"
+                class="badge badge-touchpoint tp-pulse"
+                :title="`人工裁决卡待处理：${touchpointLabel(issue.touchpoint.kind)}——点击直达工作台裁决`"
+                data-test="touchpoint-badge"
+                @click.stop="gotoWorkbench(issue.touchpoint)"
+              >🔔 {{ touchpointLabel(issue.touchpoint.kind) }}</span>
+              <!-- ✋ 让位闸：needs_user 触点臂（stop_kind=touchpoint）与上方
+                🔔 徽标同源同单——一触点一信号，此处不重复亮牌。 -->
+              <span
+                v-if="issue.needs_user && !isTouchpointArm(issue)"
                 class="badge badge-decision decision-badge"
                 :title="needsUserBadge(issue.needs_user).title"
                 data-test="needs-user-badge"
@@ -472,6 +534,24 @@ onMounted(refresh)
                   ? `上游 ${d.number} 已取消：本单将永远无法开工（正常应已被级联阻塞，能看到即异常残留）`
                   : `上游 ${d.number} 未完成（${statusLabel(d.status)}），完成后本单才可派发`"
               >{{ d.status === 'cancelled' ? `⚠ ${d.number} 已取消` : `🔒 等 ${d.number}` }}</span>
+              <span
+                v-for="c in delegatedChildren(issue).slice(0, DELEGATE_CHILD_CAP)"
+                :key="c.id"
+                class="badge dep-badge badge-info"
+                :title="`委托子单 ${c.number}「${c.title}」当前 ${statusLabel(c.status)}——子 agent 完成后回到本单检查，通过才进评审`"
+                data-test="delegate-child-badge"
+              >↱ {{ c.number }} {{ statusLabel(c.status) }}</span>
+              <span
+                v-if="delegatedChildren(issue).length > DELEGATE_CHILD_CAP"
+                class="badge dep-badge badge-neutral"
+                :title="`共 ${delegatedChildren(issue).length} 个在途子单：${delegatedChildren(issue).map((c) => c.number).join('、')}`"
+              >↱ +{{ delegatedChildren(issue).length - DELEGATE_CHILD_CAP }}</span>
+              <span
+                v-if="parentOf(issue)"
+                class="badge dep-badge badge-neutral"
+                :title="`本单由 ${parentOf(issue)!.number}「${parentOf(issue)!.title}」委托产生（子 agent 执行中），完成后回到委托方检查`"
+                data-test="delegate-parent-badge"
+              >↳ 承 {{ parentOf(issue)!.number }}</span>
             </td>
             <td>
               <span
@@ -683,6 +763,52 @@ onMounted(refresh)
 }
 .decision-badge {
   margin-left: var(--space-1);
+}
+/* 等你裁决醒目高亮（2026-12-15）：行上挂 pending 人工触点卡（touchpoint
+ * 投影）= 用户此刻必须处理的单——整行琥珀底 + 左缘 + 呼吸脉冲；不翻
+ * 停车面板也能一眼看到。区别于 is-decision（停车强信号、静态底色）：
+ * 触点卡是「流程正等你」，脉冲表达「现在就该你」。 */
+.issue-row.awaiting-user td {
+  background: var(--warning-bg, rgba(245, 158, 11, 0.1));
+  box-shadow: inset 3px 0 0 var(--warning);
+  animation: row-wait-pulse 2.4s ease-in-out infinite;
+}
+.issue-row.awaiting-user:hover td {
+  background: var(--warning-bg, rgba(245, 158, 11, 0.18));
+}
+@keyframes row-wait-pulse {
+  0%, 100% {
+    background: var(--warning-bg, rgba(245, 158, 11, 0.06));
+  }
+  50% {
+    background: var(--warning-bg, rgba(245, 158, 11, 0.16));
+  }
+}
+.badge-touchpoint {
+  margin-left: var(--space-1);
+  font-weight: 600;
+  color: var(--warning, #f59e0b);
+  background: var(--warning-bg, rgba(245, 158, 11, 0.14));
+  box-shadow: inset 0 0 0 1px var(--warning, #f59e0b);
+}
+.tp-pulse {
+  animation: tp-glow 2.4s ease-in-out infinite;
+}
+@keyframes tp-glow {
+  0%, 100% {
+    box-shadow: inset 0 0 0 1px var(--warning, #f59e0b);
+  }
+  50% {
+    box-shadow:
+      inset 0 0 0 1px var(--warning, #f59e0b),
+      0 0 8px 0 rgba(245, 158, 11, 0.55);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .issue-row.awaiting-user td,
+  .tp-pulse {
+    animation: none;
+  }
 }
 /* 拆解在途徽标（§1.2A）：自计时动态徽标。 */
 .planning-badge {

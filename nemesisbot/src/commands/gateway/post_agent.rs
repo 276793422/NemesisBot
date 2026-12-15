@@ -710,6 +710,35 @@ pub(crate) async fn init_post_agent(
                 }),
             );
 
+            // S6（requirement-dev 批 2 ⑤）：流程级触点收口挂点（web→bot，
+            // 与 S5 同款无状态闭包 + dispatch_hook panic 隔离）：PlanConfirm
+            // 等流程私有触点收口后经本槽驱动 `on_touchpoint_resolved`。
+            let tp_flow_deps = replay_sweep_deps.clone();
+            nemesis_web::handlers::board::effect_seams::install_touchpoint_flow_resume(
+                std::sync::Arc::new(move |req| {
+                    let _ = crate::board::orchestration::dispatch_hook(
+                        "on_touchpoint_resolved",
+                        req.project_id,
+                        || {
+                            crate::board::orchestration::flow_for_project(
+                                &tp_flow_deps.store,
+                                req.project_id,
+                            )
+                            .on_touchpoint_resolved(
+                                &tp_flow_deps,
+                                req.project_id,
+                                req.issue_id,
+                                req.touchpoint_id,
+                                req.kind,
+                                &req.action,
+                                &req.human_input,
+                            )
+                        },
+                    );
+                    Ok(())
+                }),
+            );
+
             let sweep_task_deps = replay_sweep_deps.clone();
             let sweep_cluster = cluster.clone();
             let sweep_home = home.clone();

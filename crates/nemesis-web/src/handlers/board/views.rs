@@ -187,7 +187,20 @@ pub(super) fn aggregate_needs_human(
     store: &BoardStore,
     handoffs: &std::collections::HashMap<String, serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
-    let issues = store.list_issues(&nemesis_board::models::IssueFilter::default())?;
+    // 归档项目排除（A2 同口径）：归档是可恢复的暂停——辖下待裁决/熔断/
+    // 拆解失败/挑战挂起单不进「需要人的事」与页签红点；恢复项目后原样
+    // 回来。
+    let issues = store.list_issues(&nemesis_board::models::IssueFilter {
+        exclude_archived_projects: true,
+        ..Default::default()
+    })?;
+    // 触点臂批量投影（needs_user_projection 触点臂的输入）：活卡一次查询，
+    // per-issue 只做 map 命中（同 issue.list 依赖/触点徽标模式，不 N+1）。
+    let mut pending_tp_by_issue: std::collections::HashMap<i64, nemesis_board::models::Touchpoint> =
+        std::collections::HashMap::new();
+    for tp in store.list_pending_touchpoints()? {
+        pending_tp_by_issue.entry(tp.issue_id).or_insert(tp);
+    }
     let mut escalated = Vec::new();
     let mut fused = Vec::new();
     let mut plan_failed = Vec::new();
@@ -223,8 +236,9 @@ pub(super) fn aggregate_needs_human(
             }));
             continue;
         }
-        // ① 待裁决：档案在场（needs_user_projection 自带状态闸）优先。
-        let nu = needs_user_projection(handoffs, issue);
+        // ① 待裁决：档案在场（needs_user_projection 自带状态闸）优先；
+        // 触点活卡兜底（同函数触点臂——requirement-dev 等人裁决主形态）。
+        let nu = needs_user_projection(handoffs, issue, pending_tp_by_issue.get(&issue.id));
         let last_sys = store.last_system_comment(issue.id)?;
         let group = if nu.is_some() {
             Some("escalated")

@@ -26,7 +26,7 @@ fn kind_from_str(s: &str) -> Result<TouchpointKind, String> {
     let stripped = s.strip_prefix("touchpoint-").unwrap_or(s);
     TouchpointKind::parse(stripped).ok_or_else(|| {
         format!(
-            "未知工作台 kind \"{s}\"（可选：touchpoint-spec / touchpoint-prototype / touchpoint-criteria）"
+            "未知工作台 kind \"{s}\"（可选：touchpoint-spec / touchpoint-prototype / touchpoint-criteria / touchpoint-plan_confirm）"
         )
     })
 }
@@ -86,6 +86,11 @@ impl ModuleHandler for WorkbenchHandler {
             .as_ref()
             .map(|svc| svc.store().clone())
             .ok_or_else(|| "board service not available".to_string())?;
+        // 懒装触点恢复钩子（install-once 零开销）：冷启动后若用户直接打开
+        // `/workbench/:kind/:id` 点确认（尚未触发任何 `board.*` 命令），
+        // 同样能把动作路由进 S1/S4/S6 续跑。
+        #[cfg(feature = "cluster")]
+        touchpoints::ensure_touchpoint_resume_hook_installed(ctx.state.clone());
         let data = data.unwrap_or_else(|| serde_json::json!({}));
         match cmd {
             // 页面完整载荷：触点语义 + 承载单全视图 + 默认动作 + 无人值守

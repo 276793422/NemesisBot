@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch, onUnmounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { useWSAPI } from '../../composables/useWSAPI'
 import { useToast } from '../../composables/useToast'
 import { useBoardChanged } from '../../composables/useBoardChanged'
@@ -28,6 +29,7 @@ import {
 // 后端真相源：crates/nemesis-web/src/handlers/board.rs。
 
 const { request } = useWSAPI()
+const router = useRouter()
 const toast = useToast()
 
 const props = defineProps<{
@@ -60,6 +62,8 @@ interface Issue {
   position: number
   /** 所属项目（issue_to_view 序列化 Issue 携带）：返工单 project_id 回落用。 */
   project_id?: number | null
+  /** 父单 id（issue_to_view 序列化 Issue 携带）：伞单判定（== null 且 origin=project）拍板八步闸。 */
+  parent_issue_id?: number | null
   acceptance_criteria: string | null
   required_profession?: string
   origin: { origin_type: string; origin_id: string } | null
@@ -455,6 +459,10 @@ interface DecisionInfo {
     suggested_action: string
     hint: string
     stopped_at: string | null
+    /** 触点臂扩展（requirement-dev 等人裁决）：stop_kind=touchpoint 时
+     *  附带，「去工作台裁决」指路按钮的数据源（旧后端缺席 = 无按钮）。 */
+    touchpoint_id?: number
+    touchpoint_kind?: string
   } | null
   plan_ready: { plan_id: string; subs_count: number; created_age_secs: number } | null
   attention: boolean
@@ -561,6 +569,22 @@ const decisionActions = computed<DecisionAction[]>(() => {
   const n = nu.value
   if (!n) return []
   const out: DecisionAction[] = []
+  // 触点臂（requirement-dev 等人裁决，stop_kind=touchpoint）：裁决入口在
+  // 工作台确认卡（确认/编辑/驳回/放弃），单据级预设按钮不适用——「通过
+  // 验收→done」会绕开确认卡留孤儿卡。只给指路按钮（后端投影附带
+  // touchpoint_id/kind；旧后端缺扩展字段时无按钮，提示语仍在）。
+  if (n.stop_kind === 'touchpoint') {
+    if (n.touchpoint_id && n.touchpoint_kind) {
+      out.push({
+        key: 'open-workbench',
+        label: '⚖️ 去工作台裁决',
+        title: '人工裁决卡在工作台：确认 / 编辑 / 驳回 / 放弃',
+        cls: 'btn-primary',
+        run: () => router.push(`/workbench/touchpoint-${n.touchpoint_kind}/${n.touchpoint_id}`),
+      })
+    }
+    return out
+  }
   const isParentish = n.stop_kind === 'parent_unresolved' || n.stop_kind === 'project_unresolved'
   // retrigger 类动作的后端闸：review.retrigger 只收 in_review。in_progress 停车
   // 单（如派发超时/worker 异常）交付都没到，重跑验收必然被拒——按钮禁用并把

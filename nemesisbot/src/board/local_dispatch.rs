@@ -160,8 +160,9 @@ pub(crate) fn workdir_contract_block(
              - 交付锚点（[CHECK] file:...）按仓库根相对路径写，统一 file:code/... 形态\
              （如 file:code/src/main.rs、file:code/docs/design.md）。\n\
              - 项目根（执行根的上级目录）是系统档案区：README.md、project.json、\
-             timeline.jsonl、records/、artifacts/、docs/（评审投影）——在执行根外，\
-             勿触碰勿写入。\n",
+             timeline.jsonl、records/、artifacts/、docs/（评审投影与方案文档）——\
+             可读不可写：读取档案文件（如方案文档 docs/plan.md）作为输入允许，\
+             在其中写文件、改目录不允许。\n",
         );
     } else {
         block.push_str(
@@ -171,7 +172,8 @@ pub(crate) fn workdir_contract_block(
              - 交付锚点（[CHECK] file:...）按执行根相对路径写，统一 file:code/... 形态\
              （如 file:code/src/main.rs、file:code/docs/design.md）。\n\
              - 执行根顶层的 README.md、project.json、timeline.jsonl、records/、\
-             artifacts/、docs/ 是系统档案区，勿改动勿覆盖。\n",
+             artifacts/、docs/ 是系统档案区：可读不可写——读取档案文件（如方案文档 \
+             docs/plan.md）作为输入允许，改动、覆盖或在其中新建文件不允许。\n",
         );
     }
     block.push_str(

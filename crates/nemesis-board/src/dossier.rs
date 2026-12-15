@@ -1200,7 +1200,7 @@ fn render_readme(
     if report_written {
         let _ = writeln!(
             out,
-            "- `report.md` — 项目汇报包（做了什么/替决假设/迷路报告/行为闸/预算/复核清单）"
+            "- `report.md` — 项目汇报包（做了什么/替决假设/迷路报告/行为闸/预算/复核清单/八步执行记录）"
         );
     }
 

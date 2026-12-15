@@ -34,6 +34,38 @@ impl ProjectOrchestration for RecordingFlow {
     fn recover(&self, _deps: &BoardReviewDeps) {
         self.calls.lock().unwrap().push("recover");
     }
+    fn on_touchpoint_resolved(
+        &self,
+        _deps: &BoardReviewDeps,
+        _project_id: i64,
+        _issue_id: i64,
+        _touchpoint_id: i64,
+        _kind: nemesis_board::models::TouchpointKind,
+        _action: &str,
+        _human_input: &str,
+    ) {
+        self.calls.lock().unwrap().push("on_touchpoint_resolved");
+    }
+    fn on_plan_dispatched(
+        &self,
+        _store: &Arc<nemesis_board::BoardStore>,
+        _project_id: i64,
+        _sub_count: usize,
+    ) {
+        self.calls.lock().unwrap().push("on_plan_dispatched");
+    }
+    fn on_project_pass(&self, _store: &Arc<nemesis_board::BoardStore>, _project_id: i64) {
+        self.calls.lock().unwrap().push("on_project_pass");
+    }
+    fn on_project_auto_pass(
+        &self,
+        _deps: &BoardReviewDeps,
+        _project_id: i64,
+        _pass_note: &str,
+    ) -> bool {
+        self.calls.lock().unwrap().push("on_project_auto_pass");
+        false
+    }
 }
 
 /// BoardReviewDeps 测试桩（archive_ingest/tests.rs 同款构造，最小形态）。
@@ -211,4 +243,23 @@ fn recording_flow_reentry_through_dispatch() {
     );
     assert_eq!(got[0], "on_subtasks_complete");
     assert_eq!(got[1], "on_subtasks_complete");
+}
+
+/// 带布尔返回值的挂点分派语义（挂点⑧ 双层验收接管点）：true 直通（接管 =
+/// 引擎跳过直收）/ false 直通（不接管 = 引擎默认直收）/ **panic → false**
+///（收口不被流程 panic 卡死，失败面回引擎既有直收语义——与 dispatch_hook
+/// 「panic 后该次动作不发生」同口径）。
+#[test]
+fn dispatch_hook_taking_over_semantics() {
+    let r = dispatch_hook_taking_over("on_project_auto_pass", 1, || true);
+    assert!(r, "true 必须直通（流程接管，引擎跳过直收）");
+    let r = dispatch_hook_taking_over("on_project_auto_pass", 1, || false);
+    assert!(!r, "false 必须直通（不接管，引擎默认直收）");
+    let r = dispatch_hook_taking_over("on_project_auto_pass", 1, || panic!("flow panic"));
+    assert!(
+        !r,
+        "panic 必须落 false（不接管 = 引擎默认直收，收口不被卡死）"
+    );
+    let r = dispatch_hook_taking_over("on_project_auto_pass", 1, || std::panic::panic_any(7_i32));
+    assert!(!r, "非字符串载荷 panic 同样落 false");
 }

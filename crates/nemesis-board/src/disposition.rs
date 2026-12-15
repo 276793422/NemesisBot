@@ -121,6 +121,9 @@ pub fn classify_fail_class(fc: &str) -> Option<GapKind> {
 }
 
 /// 评审信号 → GapKind 归一（优先级即歧义消解）：
+/// 0. 评审 LLM 显式声明 `gap_kind`（NB-43 差距分类根修③，白名单只认
+///    `plan_defect`——输入缺失/拆解缺陷类，重派无法修复）→
+///    [`GapKind::PlanDefect`]；未知值不分类（防伪造/误标放大射程）；
 /// 1. `split_vote`（竞争性定案票在场且未全票——检查员分歧）→
 ///    [`GapKind::CriterionUndecidable`]（决议二阶梯入口）；
 /// 2. Unsure（含取证请求与全无人给出可判定依据两形态）= 证据缺口 →
@@ -130,6 +133,9 @@ pub fn classify_fail_class(fc: &str) -> Option<GapKind> {
 /// 4. 其余（PASS / 带 gap 的具体 FAIL）= None——FAIL 的缺口分类由
 ///    fail_class 通道负责，评审文本不重复分类。
 pub fn classify_review_gap(out: &ReviewOutput) -> Option<GapKind> {
+    if out.gap_kind.as_deref() == Some(GapKind::PlanDefect.as_str()) {
+        return Some(GapKind::PlanDefect);
+    }
     if out.split_vote {
         return Some(GapKind::CriterionUndecidable);
     }

@@ -145,6 +145,14 @@ fn default_action_for_payload_routes_by_kind() {
         default_action_for_payload(TouchpointKind::Prototype, "{}"),
         "proceed_current_version"
     );
+    assert_eq!(
+        default_action_for(TouchpointKind::PlanConfirm),
+        "await_human"
+    );
+    assert_eq!(
+        default_action_for_payload(TouchpointKind::PlanConfirm, "{}"),
+        "await_human"
+    );
 }
 
 #[test]

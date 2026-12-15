@@ -83,12 +83,192 @@ impl std::fmt::Display for ExecutionTier {
 /// `nemesisbot/src/board/orchestration/`（一个流程 = 一个目录 + 注册表
 /// 一行；本清单与该注册表由漂移锁测试双向钉住）。
 pub const PROJECT_TYPE_PROJECT_DEV: &str = "project-dev";
+
+/// 需求开发（requirement-dev，2026-12-13 看板 requirement-dev 计划批1）：
+/// 八步开发流程对齐的项目类型——方案设计+方案确认人工闸（强闸不确认不
+/// 拆解）前置，中段出包/集成验证两固定节点。常量本身不随 feature 收放
+/// （初始状态分派 [`initial_project_status`] 按它比较）；值域清单
+/// [`PROJECT_TYPES`]
+/// 里的条目随 `requirement-dev` feature 收放（编译期裁剪形态关 = 新建
+/// 拒绝，存量行读路径宽容落默认）。
+pub const PROJECT_TYPE_REQUIREMENT_DEV: &str = "requirement-dev";
+
+/// 编译裁剪形态（requirement-dev feature 开）：两类型全量。
+#[cfg(feature = "requirement-dev")]
+pub const PROJECT_TYPES: &[&str] = &[PROJECT_TYPE_PROJECT_DEV, PROJECT_TYPE_REQUIREMENT_DEV];
+/// 编译裁剪形态（requirement-dev feature 关）：仅默认类型（未知存量值
+/// 读路径落回 project-dev，与宽读口径一致）。
+#[cfg(not(feature = "requirement-dev"))]
 pub const PROJECT_TYPES: &[&str] = &[PROJECT_TYPE_PROJECT_DEV];
 
 /// 项目类型写路径校验：精确匹配值域清单（不做大小写折叠——slug 是身份
 /// 属性不是用户自由文本）。
 pub fn valid_project_type(s: &str) -> bool {
     PROJECT_TYPES.contains(&s)
+}
+
+/// 项目类型人读显示名（错误提示/前端下拉文案同源）。未知值 →
+/// 「未知类型」（不静默冒充已知类型；合法值清单由调用方从
+/// [`PROJECT_TYPES`] 派生，不经过这里）。
+pub fn project_type_display(s: &str) -> &'static str {
+    match s {
+        PROJECT_TYPE_PROJECT_DEV => "项目开发",
+        PROJECT_TYPE_REQUIREMENT_DEV => "需求开发",
+        _ => "未知类型",
+    }
+}
+
+/// 项目初始环节分派（**单一分派点**：store `create_project` 与建项目
+/// 脚手架的种子 manifest 同源）：类型决定项目诞生时的状态。requirement-dev
+/// 创建即入 [`ProjectStatus::PendingConfirm`]（方案确认环节；进入态不走
+/// 转移表——进入态是类型语义的一部分）；其余类型（含未来新增未显式
+/// 分派者）落 [`ProjectStatus::Active`]。
+pub fn initial_project_status(project_type: &str) -> ProjectStatus {
+    if project_type == PROJECT_TYPE_REQUIREMENT_DEV {
+        ProjectStatus::PendingConfirm
+    } else {
+        ProjectStatus::Active
+    }
+}
+
+/// 项目编排子阶段（v34 列 `project.phase`，单一真相源）：按拍板八步表
+/// 表达流程内部的每一个具体环节（含瞬时环节），供重启 `recover`、中段
+/// 状态机（出包/集成验证）与项目面板八步进度条做统一驱动。
+/// 与通用 `ProjectStatus` 解耦——`project-dev` 及存量行保持 `None`（空串）。
+///
+/// 拍板八步映射（环节名逐字对齐计划 §二，不得按实现重编号）：
+/// - 步骤 1/8 需求识别 → [`ProjectPhase::Identifying`]（瞬时）
+/// - 步骤 2/8 方案设计+方案确认 → [`ProjectPhase::Drafting`] → [`ProjectPhase::PendingConfirm`]（确认子态）
+/// - 步骤 3/8 验收设计 → [`ProjectPhase::AcceptanceDesigning`]（瞬时）
+/// - 步骤 4/8 规格冻结 → [`ProjectPhase::Planning`]
+/// - 步骤 5/8 迭代实现 → [`ProjectPhase::Implementing`]
+/// - 步骤 6/8 验证构建 → [`ProjectPhase::Packaging`]
+/// - 步骤 7/8 集成验证 → [`ProjectPhase::Integrating`]
+/// - 步骤 8/8 验收交付+报告回写 → [`ProjectPhase::Delivering`] → [`ProjectPhase::Completed`]（完结标记，非第九步）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectPhase {
+    /// 不适用 / 流程未设阶段（`project-dev` 及存量默认）。
+    #[default]
+    #[serde(rename = "")]
+    None,
+    /// 步骤 1/8：需求识别（创建项目指定 `project_type=requirement-dev` 即识别，瞬时环节）。
+    Identifying,
+    /// 步骤 2/8：方案设计+方案确认（起草中：隐藏起草单在途）。
+    Drafting,
+    /// 步骤 2/8：方案设计+方案确认（待人工确认：`PlanConfirm` 强闸挂起，属步骤 2 确认子态）。
+    PendingConfirm,
+    /// 步骤 3/8：验收设计（验收标准随方案确认一并冻结，瞬时环节）。
+    AcceptanceDesigning,
+    /// 步骤 4/8：规格冻结（两级任务拆解 + 项目 git 基线）。
+    Planning,
+    /// 步骤 5/8：迭代实现（开发子单执行；验证构建/集成验证失败修复回退至此）。
+    Implementing,
+    /// 步骤 6/8：验证构建（出包节点：打包脚本执行 + 机器证据核验 + 制品固化）。
+    Packaging,
+    /// 步骤 7/8：集成验证（可见 `req_verify` 集成验证单在途）。
+    Integrating,
+    /// 步骤 8/8：验收交付+报告回写（项目收口评审 + 档案/总结/汇报包）。
+    Delivering,
+    /// 流程完结标记（非第九步；步骤 8 收口评审 PASS 后置位）。
+    Completed,
+}
+
+impl ProjectPhase {
+    pub const ALL_PHASE_VALUES: &'static [&'static str] = &[
+        "",
+        "identifying",
+        "drafting",
+        "pending_confirm",
+        "acceptance_designing",
+        "planning",
+        "implementing",
+        "packaging",
+        "integrating",
+        "delivering",
+        "completed",
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProjectPhase::None => "",
+            ProjectPhase::Identifying => "identifying",
+            ProjectPhase::Drafting => "drafting",
+            ProjectPhase::PendingConfirm => "pending_confirm",
+            ProjectPhase::AcceptanceDesigning => "acceptance_designing",
+            ProjectPhase::Planning => "planning",
+            ProjectPhase::Implementing => "implementing",
+            ProjectPhase::Packaging => "packaging",
+            ProjectPhase::Integrating => "integrating",
+            ProjectPhase::Delivering => "delivering",
+            ProjectPhase::Completed => "completed",
+        }
+    }
+
+    /// 数据库字符串 → 枚举（命名避开 `FromStr::from_str` 歧义）。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "" => Some(ProjectPhase::None),
+            "identifying" => Some(ProjectPhase::Identifying),
+            "drafting" => Some(ProjectPhase::Drafting),
+            "pending_confirm" => Some(ProjectPhase::PendingConfirm),
+            "acceptance_designing" => Some(ProjectPhase::AcceptanceDesigning),
+            "planning" => Some(ProjectPhase::Planning),
+            "implementing" => Some(ProjectPhase::Implementing),
+            "packaging" => Some(ProjectPhase::Packaging),
+            "integrating" => Some(ProjectPhase::Integrating),
+            "delivering" => Some(ProjectPhase::Delivering),
+            "completed" => Some(ProjectPhase::Completed),
+            _ => None,
+        }
+    }
+
+    /// 映射到拍板八步的 1-based 步骤编号。`Drafting` 与 `PendingConfirm`
+    /// 同属步骤 2（方案设计+方案确认）；`None`（不适用）与 `Completed`
+    /// （流程完结标记，非步骤）返回 `None`。
+    pub fn step_no(&self) -> Option<u8> {
+        match self {
+            ProjectPhase::None | ProjectPhase::Completed => None,
+            ProjectPhase::Identifying => Some(1),
+            ProjectPhase::Drafting | ProjectPhase::PendingConfirm => Some(2),
+            ProjectPhase::AcceptanceDesigning => Some(3),
+            ProjectPhase::Planning => Some(4),
+            ProjectPhase::Implementing => Some(5),
+            ProjectPhase::Packaging => Some(6),
+            ProjectPhase::Integrating => Some(7),
+            ProjectPhase::Delivering => Some(8),
+        }
+    }
+
+    pub fn display_zh(&self) -> &'static str {
+        match self {
+            ProjectPhase::None => "",
+            ProjectPhase::Identifying => "步骤 1/8 需求识别",
+            ProjectPhase::Drafting => "步骤 2/8 方案设计+方案确认（起草中）",
+            ProjectPhase::PendingConfirm => "步骤 2/8 方案设计+方案确认（待确认）",
+            ProjectPhase::AcceptanceDesigning => "步骤 3/8 验收设计",
+            ProjectPhase::Planning => "步骤 4/8 规格冻结",
+            ProjectPhase::Implementing => "步骤 5/8 迭代实现",
+            ProjectPhase::Packaging => "步骤 6/8 验证构建",
+            ProjectPhase::Integrating => "步骤 7/8 集成验证",
+            ProjectPhase::Delivering => "步骤 8/8 验收交付+报告回写",
+            ProjectPhase::Completed => "八步已完成",
+        }
+    }
+}
+
+/// 项目初始编排阶段分派（与 [`initial_project_status`] 同源）：
+/// `requirement-dev` 初始落 [`ProjectPhase::Identifying`]（拍板步骤 1：
+/// 创建项目时指定 `project_type=requirement-dev` 即完成需求识别；随后
+/// `on_created` 落步骤 1 完成留痕并推进至步骤 2 `Drafting` 发起起草单，
+/// 无 bot 装配时 `recover` 从 `Identifying` 续走）；其余类型落
+/// [`ProjectPhase::None`]（空串，零变化）。
+pub fn initial_project_phase(project_type: &str) -> ProjectPhase {
+    if project_type == PROJECT_TYPE_REQUIREMENT_DEV {
+        ProjectPhase::Identifying
+    } else {
+        ProjectPhase::None
+    }
 }
 
 impl IssueStatus {
@@ -650,12 +830,20 @@ pub struct Subscriber {
 }
 
 /// 项目状态（全自动流转）：主链 `active → in_progress → completed`，
-/// 归档旁路 `archived`。合法转移表见 [`crate::project_state`]；存量库中的
-/// 未知字符串在读取时宽容映射 `active`（[`crate::store`] row 映射统一收口）。
+/// 归档旁路 `archived`。`pending_confirm` 为需求开发流程（requirement-dev）
+/// 的前置环节态——方案确认人工闸（确认 → active / 放弃 → archived；驳回
+/// 重起草是状态内动作不走转移）；进入入口两个 = 创建分派 + 归档重开的
+/// 对称恢复（方案确认环节归档的项目恢复回原位，守卫见 update_project）。
+/// 合法转移表见 [`crate::project_state`]；
+/// 存量库中的未知字符串在读取时宽容映射 `active`（[`crate::store`] row
+/// 映射统一收口）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectStatus {
     Active,
+    /// 方案确认环节（requirement-dev 创建即入；方案确认人工闸——确认前
+    /// 拆解闸拒行）。其余类型不会进入本态。
+    PendingConfirm,
     InProgress,
     Completed,
     Archived,
@@ -665,17 +853,29 @@ impl ProjectStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
             ProjectStatus::Active => "active",
+            ProjectStatus::PendingConfirm => "pending_confirm",
             ProjectStatus::InProgress => "in_progress",
             ProjectStatus::Completed => "completed",
             ProjectStatus::Archived => "archived",
         }
     }
 
+    /// 全部合法状态词表（写路径报错 / 读路径 WARN 的提示文案同源——新增
+    /// 状态只改这里与三个 match，不再散落字符串清单）。
+    pub const ALL_STATUS_VALUES: &[&str] = &[
+        "active",
+        "pending_confirm",
+        "in_progress",
+        "completed",
+        "archived",
+    ];
+
     /// 从库里的字符串解析（未知名回退 `None`，由调用方决定宽容/报错）。
     #[allow(clippy::should_implement_trait)] // lenient parser with fallback; deliberately NOT std::str:FromStr (no Err semantics)
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "active" => Some(ProjectStatus::Active),
+            "pending_confirm" => Some(ProjectStatus::PendingConfirm),
             "in_progress" => Some(ProjectStatus::InProgress),
             "completed" => Some(ProjectStatus::Completed),
             "archived" => Some(ProjectStatus::Archived),
@@ -687,10 +887,15 @@ impl ProjectStatus {
     pub fn allowed_targets(&self) -> &'static str {
         match self {
             ProjectStatus::Active => "in_progress/archived",
+            // 确认 → active（放行拆解）；放弃 → archived。
+            ProjectStatus::PendingConfirm => "active（确认）/archived（放弃）",
             ProjectStatus::InProgress => "completed/archived",
             // completed → in_progress 为项目级验收 FAIL 自动回退预留。
             ProjectStatus::Completed => "archived/in_progress",
-            ProjectStatus::Archived => "active（重开）",
+            // 重开回 active；requirement-dev 方案确认环节（phase 处于步骤
+            // 1~2 相位）归档的项目对称恢复回 pending_confirm（守卫在
+            // update_project）。
+            ProjectStatus::Archived => "active（重开）/pending_confirm（方案确认环节对称恢复）",
         }
     }
 }
@@ -708,7 +913,8 @@ pub struct Project {
     pub name: String,
     #[serde(default)]
     pub description: String,
-    /// 状态词表：`active / in_progress / completed / archived`（状态机，
+    /// 状态词表：`active / pending_confirm / in_progress / completed /
+    /// archived`（状态机，
     /// 合法转移见 [`crate::project_state`]）。落库为自由字符串——前端兼容
     /// 旧值；写入校验收口在 [`crate::store::BoardStore::update_project`]。
     pub status: String,
@@ -759,6 +965,12 @@ pub struct Project {
     /// 「项目开发」。
     #[serde(default)]
     pub project_type: String,
+    /// 项目编排子阶段（v34 列，见 [`ProjectPhase`]）：`project-dev` 与存量行
+    /// 恒空串；`requirement-dev` 用来驱动重启恢复与中段节点流转。系统管理
+    /// 字段，写入收口在 [`crate::store::BoardStore::set_project_phase`]，
+    /// ProjectPatch 刻意不含。
+    #[serde(default)]
+    pub phase: String,
     pub created_at: i64,
 }
 
@@ -777,6 +989,57 @@ pub struct PendingMerge {
     pub parked_at_ms: i64,
 }
 
+/// 项目删除统计（[`crate::store::BoardStore::delete_project`] 返回）：
+/// 逐表删除行数 + 被删项目身份。项目级删除留痕走 WSAPI 响应体与 tracing
+/// 双路——`activity_log` 是 issue 作用域（issue_id NOT NULL），项目删除后
+/// 其全部 issue 一并清空，无法承载项目级审计行。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeletedProjectStats {
+    pub project_id: i64,
+    pub project_name: String,
+    /// 绑定目录（如有）：删除只释放「目录占用」（同名同目录可再建），
+    /// 盘上文件零触碰。
+    pub directory: Option<String>,
+    pub issues: u64,
+    pub comments: u64,
+    pub attachments: u64,
+    pub dependencies: u64,
+    pub subscribers: u64,
+    pub dispatches: u64,
+    pub notifications: u64,
+    pub assets: u64,
+    pub selfcheck_pending: u64,
+    pub playtest_pending: u64,
+    pub challenge_gates: u64,
+    pub relay_rounds: u64,
+    pub challenge_nudges: u64,
+    pub activities: u64,
+    pub touchpoints: u64,
+    pub autopilots: u64,
+}
+
+impl DeletedProjectStats {
+    /// 全表行数合计（留痕汇总行用）。
+    pub fn total_rows(&self) -> u64 {
+        self.issues
+            + self.comments
+            + self.attachments
+            + self.dependencies
+            + self.subscribers
+            + self.dispatches
+            + self.notifications
+            + self.assets
+            + self.selfcheck_pending
+            + self.playtest_pending
+            + self.challenge_gates
+            + self.relay_rounds
+            + self.challenge_nudges
+            + self.activities
+            + self.touchpoints
+            + self.autopilots
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 人工触点（看板人工触点体系，v25；表 `board_touchpoints`）
 // ---------------------------------------------------------------------------
@@ -792,6 +1055,15 @@ pub enum TouchpointKind {
     /// 标准确认（标准有效性闸批 3）：宿主环境不可达的用户原话标准 /
     /// AI 超范围扩展的人工裁决（接受缺口 / 砍掉扩展 / 返工）。
     Criteria,
+    /// 方案确认（requirement-dev 批 2 强人工闸）：方案设计落盘 `docs/plan.md`
+    /// 后挂卡等人确认/编辑冻结 AC/驳回重做/放弃。`deadline_ms = 0`（永不超时
+    /// 自动默认，且拒绝「别再问我」静音跳过）。
+    PlanConfirm,
+    /// 人工完整验收（requirement-dev 批 3 双层验收强人工闸）：本地 LLM 自动
+    /// 验收 PASS 后挂卡等人做最终验收——验收通过收口 / 打回重新开发 / 打回
+    /// 重新处理。`deadline_ms = 0`（永不超时自动默认，且拒绝「别再问我」
+    /// 静音跳过）。
+    DeliveryAccept,
 }
 
 impl TouchpointKind {
@@ -800,6 +1072,8 @@ impl TouchpointKind {
             TouchpointKind::Spec => "spec",
             TouchpointKind::Prototype => "prototype",
             TouchpointKind::Criteria => "criteria",
+            TouchpointKind::PlanConfirm => "plan_confirm",
+            TouchpointKind::DeliveryAccept => "delivery_accept",
         }
     }
     /// 数据库字符串 → 枚举（命名避开 `FromStr::from_str` 歧义，clippy 纪律）。
@@ -808,6 +1082,8 @@ impl TouchpointKind {
             "spec" => Some(TouchpointKind::Spec),
             "prototype" => Some(TouchpointKind::Prototype),
             "criteria" => Some(TouchpointKind::Criteria),
+            "plan_confirm" => Some(TouchpointKind::PlanConfirm),
+            "delivery_accept" => Some(TouchpointKind::DeliveryAccept),
             _ => None,
         }
     }

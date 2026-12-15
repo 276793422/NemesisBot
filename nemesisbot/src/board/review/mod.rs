@@ -1048,11 +1048,6 @@ async fn review_issue(
         clear_issue_ledgers(&mut fail_streaks, &deps.home, issue_id);
         return Ok(false);
     }
-    let cfg = load_board_flags(&deps.home)?;
-    if !cfg.auto_review {
-        debug!("[BoardReview] issue {issue_id} 跳过：board.auto_review=false");
-        return Ok(false);
-    }
 
     let store = &deps.store;
     let issue = store.get_issue(issue_id)?;
@@ -1063,6 +1058,29 @@ async fn review_issue(
             "[BoardReview] issue {issue_id} 状态已是 {}（非 in_review），跳过自动验收",
             issue.status
         );
+        return Ok(false);
+    }
+
+    // requirement-dev 方案起草隐藏单分流（批 2）：位于 estop + in_review 闸
+    // 之后、`auto_review` 开关之前——即使关闭了通用自动验收开关，需求开发
+    // 流程的内部方案起草单仍需解析落盘 `docs/plan.md` 并挂出 `PlanConfirm`
+    // 强人工闸，防止项目停死在 `drafting` 阶段。
+    #[cfg(feature = "requirement-dev")]
+    if issue
+        .origin
+        .as_ref()
+        .is_some_and(|o| o.origin_type == nemesis_board::REQ_DRAFT_ORIGIN_TYPE)
+    {
+        info!("[BoardReview] issue {issue_id} 是 requirement-dev 方案起草单，分流方案解析与挂卡");
+        return crate::board::orchestration::requirement_dev::draft::on_draft_delivered(
+            deps, &issue,
+        )
+        .await;
+    }
+
+    let cfg = load_board_flags(&deps.home)?;
+    if !cfg.auto_review {
+        debug!("[BoardReview] issue {issue_id} 跳过：board.auto_review=false");
         return Ok(false);
     }
 
@@ -1324,6 +1342,11 @@ async fn review_issue(
         &thread,
         nemesis_board::report::MAX_INLINE_BYTES + 8 * 1024,
         &prior_gaps,
+        // 辅助单/伞单 AC 缺失时不做 ac_gen 兜底推导（NB-31 假 FAIL 纵深
+        // 根修：「可运行结果」尺子不适用于流程辅助载体与容器单；伞单被
+        // 单独评审本身也是异常路径，资格面防御复核已挡，此处是纵深）。
+        nemesis_board::is_auxiliary_issue(&issue)
+            || nemesis_web::handlers::board::is_umbrella_issue(&issue),
     );
     // 交付形态注记（2026-12-01）：本地档 = 直接落盘无 changeset，
     // 「变更边界」类约束按弱核对口径裁；集群档不注入（变更集合并段照常
@@ -1951,6 +1974,8 @@ async fn review_issue(
             anchor_question: None,
             split_vote: false,
             scope_expansions: Vec::new(),
+            // NB-43 差距分类：确定性短路构造无评审自报差距类。
+            gap_kind: None,
         }
     } else if prd_gate_failed {
         // PRD 定稿硬对账短路 FAIL（标准有效性闸批 2）：确定性核验命中
@@ -1998,6 +2023,8 @@ async fn review_issue(
             anchor_question: None,
             split_vote: false,
             scope_expansions: Vec::new(),
+            // NB-43 差距分类：确定性短路构造无评审自报差距类。
+            gap_kind: None,
         }
     } else if let Some(out) = vision_output {
         out
@@ -3040,6 +3067,29 @@ async fn review_issue(
             output.reasons.push(reason);
         }
         nemesis_board::TestVerdictDisposition::RouteToDevFix { failed_acs } => {
+            // requirement-dev 集成验证单特判（批 3）：验证单 FAIL 回流不
+            // 走「测试单挂起 Blocked 等修复自动唤醒」——需求开发流程的
+            // 验证单是一次性门禁（每轮重验新建），改为取消过期验证单 +
+            // 退回 implementing + 派生可见 req_fix（与出包失败共享
+            // MAX_FIX_ROUNDS 封顶；修复单收口后 on_subtasks_complete 会
+            // 重新走出包→验证全链）。
+            #[cfg(feature = "requirement-dev")]
+            if issue
+                .origin
+                .as_ref()
+                .is_some_and(|o| o.origin_type == nemesis_board::REQ_VERIFY_ORIGIN_TYPE)
+            {
+                info!(
+                    "[BoardReview] issue {issue_id} 是 requirement-dev 集成验证单，FAIL 回流开发修复"
+                );
+                return crate::board::orchestration::requirement_dev::integration_verify::handle_verify_failure(
+                    deps,
+                    &issue,
+                    &failed_acs,
+                    &worker_report,
+                )
+                .map(|_| true);
+            }
             // 黑盒/禁改码单测出产品 bug：不翻 FAIL 原地重派测试员，也不甩
             // 给用户——自动派生 dev 实现修复子单（解除禁改码约束，携带未
             // 通过 AC 编号与报告证据），测试单挂起 Blocked；修订单落定后
@@ -3285,6 +3335,7 @@ async fn review_issue(
         cfg.max_redispatch,
         cfg.auto_accept,
         unlimited,
+        output.gap_kind.as_deref(),
     );
     // 原型里程碑单机器行为闸（触点体系 P3b）：语义评审给出收货/待人工
     // 结论时，先过机器行为闸（出题 → 交付 worker 试玩+红队取证 → 全过

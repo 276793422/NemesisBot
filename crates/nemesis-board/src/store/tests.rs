@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::assignment::{Actor, AssignmentType};
+use crate::challenge::REQ_STEP_ORIGIN_TYPE;
 use crate::models::{
     ChallengeNudge, CommentType, ExecutionTier, IssueFilter, IssuePatch, IssueStatus, NewComment,
     NewIssue, NewRelayRound, RelayForm, RelayRound, RelayRoundState, priority,
@@ -109,6 +110,106 @@ fn create_issue_treats_blank_ac_as_missing() {
         .as_deref()
         .expect("空白 AC 视同缺失");
     assert!(ac.starts_with("（系统自动生成）"), "{ac}");
+    cleanup(&dir);
+}
+
+#[test]
+fn create_issue_skips_ac_gen_for_auxiliary_step_issue() {
+    // NB-31 假 FAIL 源头根修（回归钉）：步骤单建单时**不做** ac_gen 自动
+    // 推导——「步骤 2/8 方案设计+方案确认」含文档信号词，若自动推导曾套
+    // 旧任务模板（「目标已达成并验证」），实现轮尺子就此烧进数据库（NB-23
+    // 实锤：误发车评审按它连判假 FAIL）。辅助单是工序挂件，AC 恒 None；
+    // 评审侧兜底豁免在渲染层（is_auxiliary 参数）。
+    let (store, dir) = temp_store("acgen-aux-step");
+    let issue = store
+        .create_issue(NewIssue {
+            title: "步骤 2/8 方案设计+方案确认".to_string(),
+            description: "需求开发流程步骤 2 的进度单（非执行任务）".to_string(),
+            origin: Some(crate::models::TaskOrigin {
+                origin_type: REQ_STEP_ORIGIN_TYPE.into(),
+                origin_id: "project:5:step:2".into(),
+                origin_meta: Default::default(),
+            }),
+            ..new_issue("x")
+        })
+        .unwrap();
+    assert_eq!(
+        issue.acceptance_criteria, None,
+        "辅助步骤单不得自动生成 AC：{:?}",
+        issue.acceptance_criteria
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn create_issue_skips_ac_gen_for_rework_title_issue() {
+    // 返工单（无 origin，标题前缀「返工：」识别）同款豁免：返工单的验收
+    // 是父单收口差距闭合清单（创建方显式给 AC），自动推导同样不适用。
+    let (store, dir) = temp_store("acgen-aux-rework");
+    let blank = store
+        .create_issue(NewIssue {
+            title: "返工：步骤 2/8 方案设计+方案确认（第 1/2 轮）".to_string(),
+            ..new_issue("x")
+        })
+        .unwrap();
+    assert_eq!(blank.acceptance_criteria, None, "返工单不得自动生成 AC");
+    // 显式 AC（差距闭合清单）不受豁免影响，照常保留。
+    let explicit = store
+        .create_issue(NewIssue {
+            title: "返工：步骤 3/8 验收设计（第 2/2 轮）".to_string(),
+            acceptance_criteria: Some("逐条闭合差距并附验证证据".to_string()),
+            ..new_issue("x")
+        })
+        .unwrap();
+    assert_eq!(
+        explicit.acceptance_criteria.as_deref(),
+        Some("逐条闭合差距并附验证证据"),
+        "返工单显式 AC 是最大意志"
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn create_issue_skips_ac_gen_for_umbrella_issue() {
+    // 伞单（origin_type=project 容器单）同款豁免：伞单无工作语义，它自己
+    // 的「验收」= 项目收口聚合评审——带 autoAC 会被 join_project_review_ac
+    // 拼进收口标准污染评审（顶层单全集含伞单）。autopilot 等执行单
+    // （origin_type 非 project）不在此臂，行为不变。
+    let (store, dir) = temp_store("acgen-umbrella");
+    let umbrella = store
+        .create_issue(NewIssue {
+            title: "多功能计算器".to_string(),
+            description: "项目容器单".to_string(),
+            origin: Some(crate::models::TaskOrigin {
+                origin_type: "project".into(),
+                origin_id: "project:5".into(),
+                origin_meta: Default::default(),
+            }),
+            ..new_issue("x")
+        })
+        .unwrap();
+    assert_eq!(
+        umbrella.acceptance_criteria, None,
+        "伞单不得自动生成 AC：{:?}",
+        umbrella.acceptance_criteria
+    );
+    // 普通执行单（无辅助 origin）照常自动生成——豁免面不得扩大化。
+    let normal = store
+        .create_issue(NewIssue {
+            title: "上线部署新版网关".to_string(),
+            origin: Some(crate::models::TaskOrigin {
+                origin_type: "autopilot".into(),
+                origin_id: "ap-1".into(),
+                origin_meta: Default::default(),
+            }),
+            ..new_issue("x")
+        })
+        .unwrap();
+    let ac = normal
+        .acceptance_criteria
+        .as_deref()
+        .expect("执行单仍须自动生成 AC");
+    assert!(ac.contains("目标已达成并验证"), "{ac}");
     cleanup(&dir);
 }
 
@@ -1736,6 +1837,7 @@ fn test_dispatch_generation_v22_legacy_db_upgrades_existing_rows_to_zero() {
              ALTER TABLE project DROP COLUMN unattended;
              ALTER TABLE project DROP COLUMN execution;
              ALTER TABLE project DROP COLUMN project_type;
+             ALTER TABLE project DROP COLUMN phase;
              DROP TABLE IF EXISTS board_touchpoints;
              DROP TABLE IF EXISTS playtest_pending;
              DROP TABLE IF EXISTS challenge_gate;
@@ -6549,6 +6651,373 @@ fn project_type_immutable_across_patch() {
 }
 
 // ---------------------------------------------------------------------------
+// 初始状态分派（requirement-dev 批1 流程接入）：project_type 决定项目
+// 初始环节——requirement-dev 创建即入 pending_confirm（方案确认环节，
+// store 层单一分派点，不走转移表）；project-dev 维持 active。两形态各自
+// 自洽（feature 关 = 类型值不在值域，新建 loud 拒绝零副作用）。
+// ---------------------------------------------------------------------------
+
+/// 初始状态分派表契约：值域内每个类型都有确定的初始状态（落库值 = 回读
+/// 值），且**只有** requirement-dev 落 pending_confirm（其余一律 active——
+/// 新增类型不显式分派时的回落语义）。
+#[test]
+fn initial_status_dispatch_by_project_type() {
+    let (store, dir) = temp_store("proj-initial-status");
+    let mut seen_requirement_dev = false;
+    for (idx, t) in crate::PROJECT_TYPES.iter().enumerate() {
+        let p = store
+            .create_project(&format!("初始态项目{idx}"), "", None, "", "", None, None, t)
+            .unwrap();
+        let (expected, seen) = if *t == crate::PROJECT_TYPE_REQUIREMENT_DEV {
+            (crate::models::ProjectStatus::PendingConfirm.as_str(), true)
+        } else {
+            (crate::models::ProjectStatus::Active.as_str(), false)
+        };
+        seen_requirement_dev |= seen;
+        assert_eq!(p.status, expected, "类型 {t} 的初始状态（落库返回值）");
+        assert_eq!(
+            store.get_project(p.id).unwrap().status,
+            expected,
+            "类型 {t} 的初始状态（回读）"
+        );
+    }
+    if crate::PROJECT_TYPES.contains(&crate::PROJECT_TYPE_REQUIREMENT_DEV) {
+        assert!(
+            seen_requirement_dev,
+            "值域含 requirement-dev 时必须走到分派"
+        );
+    }
+    cleanup(&dir);
+}
+
+/// feature 开形态：requirement-dev 建项目即入 pending_confirm；确认
+///（→ active）合法；未确认直跳 in_progress 非法（状态机层：环节不可
+/// 跳过）；放弃（→ archived）合法。
+#[cfg(feature = "requirement-dev")]
+#[test]
+fn requirement_dev_starts_pending_confirm_and_transitions_are_guarded() {
+    let (store, dir) = temp_store("proj-rqd-initial");
+    let p = store
+        .create_project(
+            "需求开发项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_REQUIREMENT_DEV,
+        )
+        .unwrap();
+    assert_eq!(p.project_type, crate::PROJECT_TYPE_REQUIREMENT_DEV);
+    assert_eq!(
+        p.status,
+        crate::models::ProjectStatus::PendingConfirm.as_str(),
+        "requirement-dev 创建即入方案确认环节"
+    );
+    // 环节不可跳过：未确认直跳 in_progress 非法。
+    assert!(
+        crate::project_state::validate_transition(
+            crate::models::ProjectStatus::PendingConfirm,
+            crate::models::ProjectStatus::InProgress
+        )
+        .is_err(),
+        "未确认不得直跳进行中"
+    );
+    // 确认 → active。
+    let confirmed = store
+        .update_project(
+            p.id,
+            &crate::ProjectPatch {
+                status: Some(crate::models::ProjectStatus::Active.as_str().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        confirmed.status,
+        crate::models::ProjectStatus::Active.as_str()
+    );
+
+    // 另一项目：放弃 → archived（合法）。
+    let q = store
+        .create_project(
+            "放弃的需求",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_REQUIREMENT_DEV,
+        )
+        .unwrap();
+    let dropped = store
+        .update_project(
+            q.id,
+            &crate::ProjectPatch {
+                status: Some(crate::models::ProjectStatus::Archived.as_str().into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        dropped.status,
+        crate::models::ProjectStatus::Archived.as_str()
+    );
+    cleanup(&dir);
+}
+
+/// feature 关形态：requirement-dev 不在值域 → 新建 loud 拒绝零副作用
+///（裁剪约定：关 = 类型值退出 PROJECT_TYPES）。
+#[cfg(not(feature = "requirement-dev"))]
+#[test]
+fn requirement_dev_type_loud_rejected_when_compiled_out() {
+    let (store, dir) = temp_store("proj-rqd-compiled-out");
+    assert!(
+        !crate::PROJECT_TYPES.contains(&crate::PROJECT_TYPE_REQUIREMENT_DEV),
+        "feature 关形态值域不含 requirement-dev"
+    );
+    let err = store
+        .create_project(
+            "裁掉的需求",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_REQUIREMENT_DEV,
+        )
+        .unwrap_err();
+    assert!(err.contains("unknown project type"), "loud 拒绝：{err}");
+    assert!(store.list_projects().unwrap().is_empty(), "零副作用");
+    cleanup(&dir);
+}
+
+#[test]
+fn project_phase_roundtrip_and_auxiliary_origin_classification() {
+    use crate::challenge::{
+        REQ_DRAFT_ORIGIN_TYPE, REQ_FIX_ORIGIN_TYPE, REQ_VERIFY_ORIGIN_TYPE,
+        is_auxiliary_child_origin,
+    };
+    use crate::models::{ProjectPhase, TouchpointKind};
+
+    // 所有阶段枚举与字符串互逆。
+    for raw in ProjectPhase::ALL_PHASE_VALUES {
+        let parsed = ProjectPhase::parse(raw).expect("已知阶段必须解析成功");
+        assert_eq!(parsed.as_str(), *raw);
+    }
+    assert!(ProjectPhase::parse("unknown_phase").is_none());
+
+    // TouchpointKind::PlanConfirm 互逆。
+    assert_eq!(
+        TouchpointKind::parse(TouchpointKind::PlanConfirm.as_str()),
+        Some(TouchpointKind::PlanConfirm)
+    );
+
+    // 隐藏起草单属于辅助子单（不污染业务子单/拆解预算/FINISH）；
+    // 集成验证单与打包/集成修复单属于可见实单，不进辅助集合。
+    assert!(is_auxiliary_child_origin(REQ_DRAFT_ORIGIN_TYPE));
+    assert!(!is_auxiliary_child_origin(REQ_VERIFY_ORIGIN_TYPE));
+    assert!(!is_auxiliary_child_origin(REQ_FIX_ORIGIN_TYPE));
+
+    // project-dev 初始 phase 恒空，set_project_phase 可推进并持久化。
+    let (store, dir) = temp_store("proj-phase-setter");
+    let p = store
+        .create_project(
+            "普通项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+    assert_eq!(p.phase, "");
+    let p2 = store
+        .set_project_phase(p.id, ProjectPhase::Packaging)
+        .unwrap();
+    assert_eq!(p2.phase, "packaging");
+    let fetched = store.get_project(p.id).unwrap();
+    assert_eq!(fetched.phase, "packaging");
+    cleanup(&dir);
+}
+
+#[cfg(feature = "requirement-dev")]
+#[test]
+fn requirement_dev_initial_phase_is_identifying_and_advances() {
+    use crate::models::ProjectPhase;
+    let (store, dir) = temp_store("proj-rqd-phase");
+    let p = store
+        .create_project(
+            "需求阶段项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_REQUIREMENT_DEV,
+        )
+        .unwrap();
+    assert_eq!(p.phase, ProjectPhase::Identifying.as_str());
+    for next in [
+        ProjectPhase::Identifying,
+        ProjectPhase::Drafting,
+        ProjectPhase::PendingConfirm,
+        ProjectPhase::AcceptanceDesigning,
+        ProjectPhase::Planning,
+        ProjectPhase::Implementing,
+        ProjectPhase::Packaging,
+        ProjectPhase::Integrating,
+        ProjectPhase::Delivering,
+        ProjectPhase::Completed,
+    ] {
+        let updated = store.set_project_phase(p.id, next).unwrap();
+        assert_eq!(updated.phase, next.as_str());
+    }
+    cleanup(&dir);
+}
+
+#[cfg(feature = "requirement-dev")]
+#[test]
+fn archived_to_pending_confirm_restore_guard() {
+    use crate::models::ProjectPhase;
+    let (store, dir) = temp_store("archived-restore-guard");
+
+    // ① requirement-dev 在方案确认环节（phase=pending_confirm）归档 →
+    //    对称恢复回 pending_confirm 放行（恢复按 phase 回原位）。
+    let p = store
+        .create_project(
+            "确认中归档",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_REQUIREMENT_DEV,
+        )
+        .unwrap();
+    store
+        .set_project_phase(p.id, ProjectPhase::PendingConfirm)
+        .unwrap();
+    store
+        .update_project(
+            p.id,
+            &ProjectPatch {
+                status: Some("archived".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let restored = store
+        .update_project(
+            p.id,
+            &ProjectPatch {
+                status: Some("pending_confirm".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(restored.status, "pending_confirm");
+
+    // ② requirement-dev 在中段相位（phase=implementing）归档 → 拒绝
+    //    （普通恢复用 active；放行会造出夹生态）。
+    store
+        .set_project_phase(p.id, ProjectPhase::Implementing)
+        .unwrap();
+    store
+        .update_project(
+            p.id,
+            &ProjectPatch {
+                status: Some("archived".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let err = store
+        .update_project(
+            p.id,
+            &ProjectPatch {
+                status: Some("pending_confirm".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("仅限需求开发项目"),
+        "报错应说明语义守卫：{err}"
+    );
+
+    // ③ project-dev 项目归档 → 恒拒绝（project_type 不符，报错带现场）。
+    let q = store
+        .create_project(
+            "普通归档",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+    store
+        .set_project_phase(q.id, ProjectPhase::Drafting)
+        .unwrap();
+    store
+        .update_project(
+            q.id,
+            &ProjectPatch {
+                status: Some("archived".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let err = store
+        .update_project(
+            q.id,
+            &ProjectPatch {
+                status: Some("pending_confirm".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("project_type=") && err.contains("phase="),
+        "报错应带现场：{err}"
+    );
+
+    // ④ 非 archived 入口 → pending_confirm 仍非法（active 重开后再改不走
+    //    对称恢复边——该边只服务 archived 起点一次）。
+    store
+        .update_project(
+            p.id,
+            &ProjectPatch {
+                status: Some("active".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        store
+            .update_project(
+                p.id,
+                &ProjectPatch {
+                    status: Some("pending_confirm".into()),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+    );
+    cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
 // 里程碑单标记（v26 列；触点体系 P3）：建单落库 + 回读保真。
 // ---------------------------------------------------------------------------
 
@@ -6828,4 +7297,303 @@ fn execution_change_leaves_activity_trail() {
     assert_eq!(exec_acts[0].details.as_deref(), Some("inherit → cluster"));
     assert_eq!(exec_acts[1].details.as_deref(), Some("cluster → inherit"));
     cleanup(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// 项目删除（归档硬删）：守卫 / 级联完整性 / 同名同目录复用 / 盘上文件不动
+// ---------------------------------------------------------------------------
+
+#[test]
+fn delete_project_rejects_active_and_missing() {
+    let (store, dir) = temp_store("del-guard");
+    let p = store
+        .create_project(
+            "活项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+    // 活项目 loud 拒绝，报错带当前状态。
+    let err = store.delete_project(p.id).unwrap_err();
+    assert!(
+        err.contains("仅已归档") && err.contains("active"),
+        "报错应说明守卫与现场状态：{err}"
+    );
+    // 不存在的项目。
+    let err = store.delete_project(99_999).unwrap_err();
+    assert!(err.contains("not found"), "{err}");
+    // 归档后放行。
+    store
+        .update_project(
+            p.id,
+            &ProjectPatch {
+                status: Some("archived".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store.delete_project(p.id).unwrap();
+    assert!(
+        store.get_project(p.id).is_err(),
+        "删除后 get_project 应 404"
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn delete_project_cascades_all_dependents() {
+    let (store, dir) = temp_store("del-cascade");
+    let proj = store
+        .create_project(
+            "待删项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+    // 同库另一个项目（对照组——其数据必须完好）。
+    let other = store
+        .create_project(
+            "对照项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+
+    let mut a = new_issue("甲单");
+    a.project_id = Some(proj.id);
+    let a = store.create_issue(a).unwrap();
+    let mut b = new_issue("乙单");
+    b.project_id = Some(proj.id);
+    let b = store.create_issue(b).unwrap();
+    let mut survivor = new_issue("对照单");
+    survivor.project_id = Some(other.id);
+    let survivor = store.create_issue(survivor).unwrap();
+
+    // 从属数据挂满：评论 / 附件 / 订阅 / 项目内依赖边 / 跨项目依赖边
+    // （对照单 → 甲单，删待删项目时这条边必须双向清）/ 触点 / autopilot。
+    // 先给甲单挂一个 agent 订阅者——admin 作者自评豁免通知，通知发给
+    // 非作者订阅者，这样 notification 表删除路径有真实载荷可断言。
+    let watcher = Actor::agent("watcher-1");
+    store.subscribe(a.id, &watcher, "关注").unwrap();
+    store
+        .add_comment(NewComment {
+            issue_id: a.id,
+            author: admin(),
+            content: "评论一条".into(),
+            parent_id: None,
+            ctype: CommentType::Comment,
+        })
+        .unwrap();
+    store
+        .add_attachment(a.id, "log.txt", "logs/log.txt", 12)
+        .unwrap();
+    store.set_issue_dependencies(b.id, &[a.id]).unwrap();
+    store.set_issue_dependencies(survivor.id, &[a.id]).unwrap();
+    store
+        .create_touchpoint(&crate::models::NewTouchpoint {
+            issue_id: a.id,
+            project_id: Some(proj.id),
+            kind: crate::models::TouchpointKind::Spec,
+            deadline_ms: store_now_ms_for_test() + 60_000,
+            payload: "{}".into(),
+        })
+        .unwrap();
+    store
+        .create_autopilot(&crate::models::NewAutopilot {
+            name: "日检".into(),
+            cron: "0 9 * * *".into(),
+            title: "每日检查 {date}".into(),
+            description: String::new(),
+            priority: 1,
+            project_id: Some(proj.id),
+            target: String::new(),
+            enabled: true,
+            auto_plan: false,
+            acceptance_criteria: None,
+            session_key: None,
+            mode: String::new(),
+        })
+        .unwrap();
+
+    // 归档 → 删除。
+    store
+        .update_project(
+            proj.id,
+            &ProjectPatch {
+                status: Some("archived".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let st = store.delete_project(proj.id).unwrap();
+    assert_eq!(st.project_name, "待删项目");
+    assert_eq!(st.issues, 2);
+    assert_eq!(st.comments, 1);
+    assert_eq!(st.attachments, 1);
+    // 订阅行：a 单 = creator 自动(1) + watcher 显式(1)（评论自动订阅 admin
+    // 与 creator 去重）= 2；b 单 = creator 自动(1)。合计 3。
+    assert_eq!(st.subscribers, 3);
+    // 依赖边 = 项目内 1 条（乙→甲）+ 跨项目 1 条（对照→甲）= 2。
+    assert_eq!(st.dependencies, 2);
+    assert_eq!(st.touchpoints, 1);
+    assert_eq!(st.autopilots, 1);
+    // 评论多写序列还落活动 + 通知（作者订阅通知），各 ≥1。
+    assert!(st.activities >= 1);
+    assert!(st.notifications >= 1);
+    assert!(st.total_rows() >= 8);
+
+    // 逐表零残留。
+    assert!(store.list_comments(a.id).unwrap().is_empty());
+    assert!(store.list_attachments(a.id).unwrap().is_empty());
+    assert!(store.dependencies_of(b.id).unwrap().is_empty());
+    assert!(store.dependents_of(a.id).unwrap().is_empty());
+    assert!(store.all_dependency_edges().unwrap().is_empty());
+    let touchpoints = store.list_pending_touchpoints().unwrap();
+    assert!(touchpoints.is_empty(), "触点应清空：{touchpoints:?}");
+    let autopilots = store.list_autopilots().unwrap();
+    assert!(
+        autopilots.iter().all(|ap| ap.project_id != Some(proj.id)),
+        "autopilot 应清空：{autopilots:?}"
+    );
+    let projects = store.list_projects().unwrap();
+    assert_eq!(projects.len(), 1, "只剩对照项目");
+    assert_eq!(projects[0].id, other.id);
+
+    // 对照组完好：对照单还在，但其依赖边（指向已删甲单）已清。
+    assert!(store.get_issue(survivor.id).is_ok());
+    assert!(store.dependencies_of(survivor.id).unwrap().is_empty());
+    cleanup(&dir);
+}
+
+#[test]
+fn delete_project_releases_name_and_directory() {
+    let (store, dir) = temp_store("del-release");
+    // 绑定目录 = temp 内独立子目录（与 board.db 分离），放一个用户文件。
+    let proj_dir = dir.join("binding");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let user_file = proj_dir.join("用户文件.txt");
+    std::fs::write(&user_file, "内容").unwrap();
+
+    let proj = store
+        .create_project(
+            "同名项目",
+            "",
+            None,
+            "",
+            "",
+            Some(&proj_dir.to_string_lossy()),
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+
+    // 删除前：同名再建撞 UNIQUE；目录重叠预检拒绝（双向 contains）。
+    assert!(
+        store
+            .create_project(
+                "同名项目",
+                "",
+                None,
+                "",
+                "",
+                None,
+                None,
+                crate::PROJECT_TYPE_PROJECT_DEV,
+            )
+            .is_err()
+    );
+    let existing: Vec<std::path::PathBuf> = store
+        .list_projects()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p.directory.clone())
+        .map(std::path::PathBuf::from)
+        .collect();
+    let err = crate::archive::resolve_project_directory(
+        Some(&proj_dir.to_string_lossy()),
+        &dir.join("ws"),
+        "同名项目",
+        &existing,
+    )
+    .unwrap_err();
+    assert!(err.contains("重叠"), "{err}");
+
+    // 归档 → 删除。
+    store
+        .update_project(
+            proj.id,
+            &ProjectPatch {
+                status: Some("archived".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let st = store.delete_project(proj.id).unwrap();
+    assert_eq!(
+        st.directory.as_deref(),
+        Some(proj_dir.to_string_lossy().as_ref())
+    );
+
+    // 盘上文件零触碰。
+    assert!(user_file.exists(), "删除项目不得碰盘上文件");
+
+    // 同名 + 同目录复用放行（目录占用已释放：重叠预检不再看到旧绑定）。
+    let rebuilt = store
+        .create_project(
+            "同名项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+    assert_eq!(rebuilt.name, "同名项目");
+    let existing: Vec<std::path::PathBuf> = store
+        .list_projects()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p.directory.clone())
+        .map(std::path::PathBuf::from)
+        .collect();
+    let canonical = crate::archive::resolve_project_directory(
+        Some(&proj_dir.to_string_lossy()),
+        &dir.join("ws"),
+        "同名项目",
+        &existing,
+    )
+    .unwrap();
+    assert_eq!(
+        std::path::Path::new(&canonical),
+        nemesis_path::canonicalize_for_compare(&proj_dir),
+        "同目录应可复用"
+    );
+    assert!(user_file.exists(), "复用后用户文件仍原样");
+    cleanup(&dir);
+}
+
+/// 测试辅助：store 的 now_ms（epoch ms），触点 deadline 用。
+fn store_now_ms_for_test() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
 }

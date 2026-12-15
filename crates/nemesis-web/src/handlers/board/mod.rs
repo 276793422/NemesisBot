@@ -115,8 +115,15 @@ fn parse_project_type_opt(data: &serde_json::Value) -> Result<String, String> {
             if nemesis_board::valid_project_type(s) {
                 Ok(s.to_string())
             } else {
+                // 合法值清单与中文名从 PROJECT_TYPES / project_type_display
+                // 派生（值域单一真相源，裁剪形态下清单自动收放）。
+                let legal = nemesis_board::PROJECT_TYPES
+                    .iter()
+                    .map(|t| format!("{t} {}", nemesis_board::project_type_display(t)))
+                    .collect::<Vec<_>>()
+                    .join("；");
                 Err(format!(
-                    "未知项目类型: {s}（合法值：project-dev 项目开发；项目类型创建后不可修改）"
+                    "未知项目类型: {s}（合法值：{legal}；项目类型创建后不可修改）"
                 ))
             }
         }
@@ -268,6 +275,7 @@ impl ModuleHandler for BoardHandler {
             "project.resume",
             "project.create",
             "project.update",
+            "project.remove",
             "project.set_execution",
             "project.open_dir",
             "attachment.add",
@@ -447,8 +455,14 @@ impl ModuleHandler for BoardHandler {
                         nemesis_workflow_core::dispatch::inject_execution_projection(
                             obj, &store, issue,
                         );
-                        // 强信号：停车等裁决（✋ 待你决策徽标数据源）。
-                        if let Some(nu) = needs_user_projection(&handoffs, issue) {
+                        // 强信号：停车等裁决（✋ 待你决策徽标数据源）。触点活卡
+                        // 同源亮牌（needs_user_projection 触点臂——「待决策」
+                        // chip / 需要人的事泳道 / 行内徽标三面共用）。
+                        if let Some(nu) = needs_user_projection(
+                            &handoffs,
+                            issue,
+                            pending_tp_by_issue.get(&issue.id),
+                        ) {
                             obj.insert("needs_user".to_string(), nu);
                         }
                         // 等人缺口（黄字区分）：黄字 in_review + 子树含终局
@@ -526,7 +540,12 @@ impl ModuleHandler for BoardHandler {
                     store.get_issue_by_number(&get_str(&data, "number")?)?
                 };
                 let handoffs = scan_live_handoffs();
-                let needs_user = needs_user_projection(&handoffs, &issue);
+                // 触点臂同源：本单活卡在场（单粒查询，pending 集小）。
+                let pending_tp = store
+                    .list_pending_touchpoints()?
+                    .into_iter()
+                    .find(|tp| tp.issue_id == issue.id);
+                let needs_user = needs_user_projection(&handoffs, &issue, pending_tp.as_ref());
                 // 档案全量（仅 needs_user 成立时随发——状态闸外的档案是漏
                 // 归档残留，不给面板喂过期现场）。
                 let handoff_full = if needs_user.is_some() {
@@ -1296,7 +1315,7 @@ impl ModuleHandler for BoardHandler {
                 // 前拒绝（零副作用——脚手架/库行都不产生）；缺键/显式 null =
                 // 默认本地档（列 DEFAULT 落地，无需 setter 补写）。
                 let execution = parse_execution_opt(&data)?;
-                // 项目类型（下拉框，现仅「项目开发」）：同上零副作用解析；
+                // 项目类型（下拉框：项目开发 / 需求开发）：同上零副作用解析；
                 // **创建后不可变**——解析非法值先拒绝，合法值随 create_project
                 // 一次性写入（此后无修改入口）。
                 let project_type = parse_project_type_opt(&data)?;
@@ -1328,9 +1347,31 @@ impl ModuleHandler for BoardHandler {
                 nemesis_board::ensure_scaffold(
                     &dir_path,
                     // project_id 尚未生成，manifest 在创建后由
-                    // sync_project_manifest 回填真实 id。
-                    0, &name, "active",
+                    // sync_project_manifest 回填真实 id。种子状态与库行
+                    // 初始状态同源（initial_project_status 单一分派点——
+                    // requirement-dev 创建即 pending_confirm，种子不先写
+                    // 一个错的 active 再靠回填纠正）。
+                    0,
+                    &name,
+                    nemesis_board::initial_project_status(&project_type).as_str(),
                 )?;
+                // 需求开发可选需求原稿：调用方传入 `requirement_doc` 时落盘
+                // `<dir>/docs/requirement.md`（在 git 基线初始化之前落盘，使需求
+                // 原文直接进入项目基线，且不命中 `.gitignore` 排除清单，方案
+                // 起草节点可直接读取）。
+                if let Some(req_doc) = get_opt_str(&data, "requirement_doc")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    let docs_dir = dir_path.join("docs");
+                    if let Err(e) = std::fs::create_dir_all(&docs_dir)
+                        .and_then(|_| std::fs::write(docs_dir.join("requirement.md"), req_doc))
+                    {
+                        tracing::warn!(
+                            "[Board] 项目「{name}」写入 docs/requirement.md 失败（方案起草将回退使用 description）：{e}"
+                        );
+                    }
+                }
                 // git 基线（BUG 2026-12-01 #4）：登记即锚——交付捕获/diff
                 // 管线的基线从「WARN 缺席」变真锚点。嵌套守卫在
                 // ensure_git_baseline 内部：board-projects 自有子树豁免
@@ -1448,6 +1489,36 @@ impl ModuleHandler for BoardHandler {
                     out["flow_note"] = serde_json::json!({ "hook": "on_created", "error": e });
                 }
                 if auto_start {
+                    // pending_confirm 初始态（requirement-dev 等带前置人工确认
+                    // 环节的流程）：由 `on_created` 驱动起草与方案确认，不得由
+                    // auto_start 提前发拆解链或重复建第二张伞单。若 `on_created`
+                    // 已建伞单则直接回传，否则仅标注等待方案确认。
+                    if project.status
+                        == nemesis_board::models::ProjectStatus::PendingConfirm.as_str()
+                    {
+                        let existing_umbrella = store
+                            .list_issues(&nemesis_board::IssueFilter {
+                                project_id: Some(project.id),
+                                ..Default::default()
+                            })
+                            .unwrap_or_default()
+                            .into_iter()
+                            .find(|i| {
+                                i.origin.as_ref().map(|o| o.origin_type.as_str()) == Some("project")
+                            });
+                        out["auto_start"] = match existing_umbrella {
+                            Some(u) => serde_json::json!({
+                                "issue_id": u.id,
+                                "issue_number": u.number,
+                                "awaiting_plan_confirm": true,
+                            }),
+                            None => serde_json::json!({
+                                "awaiting_plan_confirm": true,
+                                "skipped": true,
+                            }),
+                        };
+                        return Ok(Some(out));
+                    }
                     // F-：自动开工链终点是拆解发车（plan 链波），
                     // 急停中拒绝整段。项目照建已是事实——响应体照常返回，
                     // auto_start 字段注明拒绝（与非 cluster 降级路径同形），
@@ -1554,6 +1625,19 @@ impl ModuleHandler for BoardHandler {
                 Ok(Some(
                     serde_json::json!({ "opened": true, "directory": dir }),
                 ))
+            }
+            // 归档项目删除（硬删）：仅 archived 放行（活项目 loud 拒绝）。
+            // 级联清全部从属数据（单事务），**绑定目录只释放占用，盘上
+            // 文件零触碰**；逐表统计随响应体返回（留痕 = 响应体 + store
+            // tracing，activity_log 是 issue 作用域装不下项目级行）。
+            "project.remove" => {
+                let data = data.ok_or("missing data")?;
+                let project_id = data
+                    .get("project_id")
+                    .and_then(|v| v.as_i64())
+                    .ok_or("missing field: project_id")?;
+                let stats = store.delete_project(project_id)?;
+                Ok(Some(serde_json::json!({ "removed": true, "stats": stats })))
             }
             // 附件上传：base64 内容 → workspace/board/files/ 存文件
             // + 元数据入表。storage_path 记 workspace 相对路径（可移植）。

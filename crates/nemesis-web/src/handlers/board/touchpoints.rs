@@ -65,6 +65,24 @@ pub fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+// ---------------------------------------------------------------------------
+// 项目归档态谓词（归档项目触点「冻结隐藏」的单一判定点）
+// ---------------------------------------------------------------------------
+
+/// 触点所属项目是否已归档（`touchpoint.list` 过滤 / sweep 跳过 /
+/// `respond_touchpoint` 拦截 / 工作台只读投影共用的单一谓词；真相源 =
+/// project 行 `status == "archived"`）。散单触点（project_id 缺席）=
+/// 未归档；项目行缺失 = 未归档（数据异常不静默吞卡，诚实放行）。
+fn touchpoint_project_archived(store: &BoardStore, tp: &Touchpoint) -> bool {
+    let Some(pid) = tp.project_id else {
+        return false;
+    };
+    store
+        .get_project(pid)
+        .map(|p| p.status == "archived")
+        .unwrap_or(false)
+}
+
 /// live config → `board.attendance` 段（全局 ConfigStore 单例；测试/CLI
 /// 无单例 → 回落全默认——onboard 前零配置形态即用，与「无人值守默认态」
 /// 语义一致）。工作台 handler 与 gateway sweep ticker 共用此读取口径；
@@ -86,6 +104,14 @@ pub fn live_attendance_config() -> BoardAttendanceConfig {
 /// 溢出安全：秒值钳到 `i64::MAX/1000` 后 saturating——裸 `as i64 * 1000`
 /// 在巨值配置下环绕成负数，deadline 反向变「已过期」。
 pub fn deadline_from_cfg(now_ms: i64, cfg: &BoardAttendanceConfig, kind: TouchpointKind) -> i64 {
+    // 强人工闸（方案确认 / 人工完整验收）：永不超时自动跳过，不受
+    // board.attendance 窗影响。
+    if matches!(
+        kind,
+        TouchpointKind::PlanConfirm | TouchpointKind::DeliveryAccept
+    ) {
+        return 0;
+    }
     let secs = cfg.timeout_secs_for(kind.as_str());
     if secs == 0 {
         return 0;
@@ -177,12 +203,23 @@ pub fn create_touchpoint_card(
         TouchpointAuditEvent::new(now_ms(), human_audit_actor(actor), "hang", kind.as_str()),
     )?;
     let label = kind_label(kind);
+    let comment_text = if kind == TouchpointKind::PlanConfirm {
+        format!(
+            "🎯 {label}触点已挂卡，请到工作台审阅方案并确认（强人工闸，永不超时自动跳过；支持确认/编辑冻结验收标准/驳回重做/放弃）"
+        )
+    } else if kind == TouchpointKind::DeliveryAccept {
+        format!(
+            "🎯 {label}触点已挂卡：自动验收已通过，请到工作台做完整人工验收（强人工闸，永不超时自动跳过；支持验收通过/打回重新开发/打回重新处理/放弃）"
+        )
+    } else {
+        format!(
+            "🎯 {label}触点已挂卡，请在截止前到工作台处理（超时按默认动作流转，意见可随时补评论）"
+        )
+    };
     store.add_comment(NewComment {
         issue_id,
         author: actor.clone(),
-        content: format!(
-            "🎯 {label}触点已挂卡，请在截止前到工作台处理（超时按默认动作流转，意见可随时补评论）"
-        ),
+        content: comment_text,
         parent_id: None,
         ctype: CommentType::System,
     })?;
@@ -202,7 +239,29 @@ fn kind_label(kind: TouchpointKind) -> &'static str {
         TouchpointKind::Spec => "规格确认",
         TouchpointKind::Prototype => "原型评审",
         TouchpointKind::Criteria => "标准确认",
+        TouchpointKind::PlanConfirm => "方案确认",
+        TouchpointKind::DeliveryAccept => "人工验收",
     }
+}
+
+/// 方案确认卡挂卡（requirement-dev 批 2 强人工闸统一入口）：强制
+/// `deadline_ms = 0`（永不超时默认收口，绝不受 `board.attendance` 配置污染）。
+pub fn create_plan_confirm_card(
+    store: &BoardStore,
+    actor: &Actor,
+    issue_id: i64,
+    project_id: Option<i64>,
+    payload: &str,
+) -> Result<Touchpoint, String> {
+    create_touchpoint_card(
+        store,
+        actor,
+        issue_id,
+        project_id,
+        TouchpointKind::PlanConfirm,
+        payload,
+        0,
+    )
 }
 
 /// 标准确认卡挂卡（批 3 统一入口）：create_touchpoint_card 薄包装，
@@ -289,6 +348,13 @@ pub fn respond_touchpoint(
     let tp = store
         .get_touchpoint(touchpoint_id)?
         .ok_or_else(|| format!("触点 {touchpoint_id} 不存在"))?;
+    // 归档项目冻结闸：项目归档 = 触点只读（防止从工作台直链/书签对已
+    // 归档项目的触点提交动作——恢复项目后卡片原样回看板待办再处理）。
+    if touchpoint_project_archived(store, &tp) {
+        return Err(format!(
+            "触点 {touchpoint_id} 所属项目已归档：请先在项目页恢复项目，再处理该触点"
+        ));
+    }
     if tp.status != TouchpointStatus::Pending {
         return Err(format!(
             "触点 {touchpoint_id} 当前状态 {} 不接受人工动作（迟到意见请走单据评论进变更管理）",
@@ -297,7 +363,39 @@ pub fn respond_touchpoint(
     }
     let issue = store.get_issue(tp.issue_id)?; // 行缺失 = Err（诚实失败）
     match action {
-        "confirm" => respond_confirm(store, actor, &tp),
+        "confirm" => respond_confirm(store, actor, &tp, payload),
+        "reject" if tp.kind == TouchpointKind::PlanConfirm => {
+            respond_reject_plan(store, actor, &tp, payload)
+        }
+        "reject_scratch" if tp.kind == TouchpointKind::PlanConfirm => {
+            respond_reject_plan_scratch(store, actor, &tp, payload)
+        }
+        "revise_spec" if tp.kind == TouchpointKind::PlanConfirm => {
+            Err("方案确认触点不支持 revise_spec（可选：confirm / reject / reject_scratch / cancel）"
+                .to_string())
+        }
+        "rework_local" if tp.kind == TouchpointKind::PlanConfirm => {
+            Err("方案确认触点不支持 rework_local（请改用 reject 按意见返工或 reject_scratch 推倒重来）"
+                .to_string())
+        }
+        "rework_dev" if tp.kind == TouchpointKind::DeliveryAccept => {
+            respond_rework_delivery(store, actor, &tp, "rework_dev", payload)
+        }
+        "rework_process" if tp.kind == TouchpointKind::DeliveryAccept => {
+            respond_rework_delivery(store, actor, &tp, "rework_process", payload)
+        }
+        "reject" | "reject_scratch" if tp.kind == TouchpointKind::DeliveryAccept => {
+            Err("人工验收触点不支持 reject / reject_scratch（打回请用 rework_dev 重新开发或 rework_process 重新处理）"
+                .to_string())
+        }
+        "revise_spec" if tp.kind == TouchpointKind::DeliveryAccept => {
+            Err("人工验收触点不支持 revise_spec（可选：confirm / rework_dev / rework_process / cancel）"
+                .to_string())
+        }
+        "rework_local" if tp.kind == TouchpointKind::DeliveryAccept => {
+            Err("人工验收触点不支持 rework_local（打回请用 rework_dev 重新开发或 rework_process 重新处理）"
+                .to_string())
+        }
         "revise_spec" => respond_revise_spec(store, cfg, actor, &tp, &issue, payload),
         "rework_local" => respond_rework_local(store, cfg, actor, &tp, &issue, payload),
         "cut_expansions" if tp.kind == TouchpointKind::Criteria => {
@@ -306,18 +404,44 @@ pub fn respond_touchpoint(
         "cancel" => respond_cancel(store, actor, &tp, payload),
         "mute" => respond_mute(store, actor, &tp, &issue),
         other => Err(format!(
-            "未知触点动作 \"{other}\"（可选：confirm / revise_spec / rework_local / cut_expansions / cancel / mute）"
+            "未知触点动作 \"{other}\"（可选：confirm / reject / reject_scratch / revise_spec / rework_local / rework_dev / rework_process / cut_expansions / cancel / mute）"
         )),
     }
 }
 
 /// 确认：触点 Confirmed + 承载单按 kind 落位 + 恢复钩子（未装配 = warn 收口）。
+/// `PlanConfirm` 可携带人工编辑后的 `acceptance_criteria` / `plan_markdown`
+/// 一并落进 `human_input`（透传给流程 `on_touchpoint_resolved` 冻结落盘），
+/// 且跳过通用承载单状态转移（伞单状态归编排流程裁决）。
 fn respond_confirm(
     store: &BoardStore,
     actor: &Actor,
     tp: &Touchpoint,
+    payload: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let human_input = serde_json::json!({ "action": "confirm" }).to_string();
+    let human_input = if tp.kind == TouchpointKind::PlanConfirm {
+        let mut obj = serde_json::Map::new();
+        obj.insert("action".to_string(), serde_json::json!("confirm"));
+        if let Some(ac) = payload
+            .get("acceptance_criteria")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("acceptance_criteria".to_string(), serde_json::json!(ac));
+        }
+        if let Some(md) = payload
+            .get("plan_markdown")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("plan_markdown".to_string(), serde_json::json!(md));
+        }
+        serde_json::Value::Object(obj).to_string()
+    } else {
+        serde_json::json!({ "action": "confirm" }).to_string()
+    };
     store.transition_touchpoint(tp.id, TouchpointStatus::Confirmed, &human_input)?;
     store.append_touchpoint_audit(
         tp.id,
@@ -330,11 +454,14 @@ fn respond_confirm(
         parent_id: None,
         ctype: CommentType::System,
     })?;
-    // criteria 不走通用落位：承载单处置按 origin 分臂在续跑侧裁决
-    // （prd_review → 复评收货 done；plan_confirm → 持有计划发车、父单
-    // 留 in_review 等子单回流）。通用落位会先动状态、续跑侧再动一次
-    // = 状态机冲突，故跳过。
-    if tp.kind != TouchpointKind::Criteria {
+    // criteria 与 plan_confirm / delivery_accept 不走通用落位：承载单处置
+    // 按流程/origin 分臂在续跑侧裁决（plan_confirm 承载单为方案起草单
+    // （步骤 2 载体单），delivery_accept 承载单为步骤 8 载体单——两者停
+    // in_review 待人工，收口后关闭归流程臂裁决，盲转会撞非法状态机边）。
+    if !matches!(
+        tp.kind,
+        TouchpointKind::Criteria | TouchpointKind::PlanConfirm | TouchpointKind::DeliveryAccept
+    ) {
         store.transition_issue(tp.issue_id, settled_issue_status(tp.kind), actor)?;
     }
     fire_resume(&TouchpointResume {
@@ -342,6 +469,145 @@ fn respond_confirm(
         touchpoint_id: tp.id,
         kind: tp.kind,
         action: "confirm",
+        human_input,
+    });
+    respond_result(store, tp.id)
+}
+
+/// 方案按意见返工（`TouchpointKind::PlanConfirm` 专用）：必填驳回原因
+/// `reason`，落账 `VetoedLocal` 后经恢复钩子（S6）交编排流程处理（关闭当前
+/// 起草子单、再建一张新子单按意见返工；人工打回不限次——预算死路已废）。
+fn respond_reject_plan(
+    store: &BoardStore,
+    actor: &Actor,
+    tp: &Touchpoint,
+    payload: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let reason = payload
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("驳回方案需要 reason（修改意见）")?;
+    let human_input = serde_json::json!({
+        "action": "reject",
+        "reason": reason,
+    })
+    .to_string();
+    store.transition_touchpoint(tp.id, TouchpointStatus::VetoedLocal, &human_input)?;
+    store.append_touchpoint_audit(
+        tp.id,
+        TouchpointAuditEvent::new(now_ms(), human_audit_actor(actor), "reject", reason),
+    )?;
+    store.add_comment(NewComment {
+        issue_id: tp.issue_id,
+        author: actor.clone(),
+        content: format!("↩️ 方案已驳回：{reason}"),
+        parent_id: None,
+        ctype: CommentType::System,
+    })?;
+    fire_resume(&TouchpointResume {
+        issue_id: tp.issue_id,
+        touchpoint_id: tp.id,
+        kind: tp.kind,
+        action: "reject",
+        human_input,
+    });
+    respond_result(store, tp.id)
+}
+
+/// 方案推倒重来（`TouchpointKind::PlanConfirm` 专用）：否决原因可选，
+/// 落账 `VetoedLocal` 后经恢复钩子（S6）交编排流程处理（关闭当前起草单
+/// + 发起新一轮全新设计，否决原因以【推倒重来】前缀随新任务书下发；
+///   人工打回不限次）。
+fn respond_reject_plan_scratch(
+    store: &BoardStore,
+    actor: &Actor,
+    tp: &Touchpoint,
+    payload: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let reason = payload
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let human_input = serde_json::json!({
+        "action": "reject_scratch",
+        "reason": reason,
+    })
+    .to_string();
+    store.transition_touchpoint(tp.id, TouchpointStatus::VetoedLocal, &human_input)?;
+    store.append_touchpoint_audit(
+        tp.id,
+        TouchpointAuditEvent::new(now_ms(), human_audit_actor(actor), "reject_scratch", reason),
+    )?;
+    let reason_note = if reason.is_empty() {
+        String::new()
+    } else {
+        format!("：{reason}")
+    };
+    store.add_comment(NewComment {
+        issue_id: tp.issue_id,
+        author: actor.clone(),
+        content: format!("↩️ 方案推倒重来（新一轮全新设计）{reason_note}"),
+        parent_id: None,
+        ctype: CommentType::System,
+    })?;
+    fire_resume(&TouchpointResume {
+        issue_id: tp.issue_id,
+        touchpoint_id: tp.id,
+        kind: tp.kind,
+        action: "reject_scratch",
+        human_input,
+    });
+    respond_result(store, tp.id)
+}
+
+/// 人工验收打回（`TouchpointKind::DeliveryAccept` 专用，批 3 双层验收）：
+/// 必填打回原因 `reason`，落账 `VetoedLocal` 后经恢复钩子（S6）交编排
+/// 流程处理。`action` 两值：`rework_dev`（重新开发，回步骤 5 建修复单，
+/// 人工主导不限次）/ `rework_process`（重新处理，回步骤 6 重跑出包与
+/// 集成验证）。
+fn respond_rework_delivery(
+    store: &BoardStore,
+    actor: &Actor,
+    tp: &Touchpoint,
+    action: &'static str,
+    payload: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let reason = payload
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("打回需要 reason（人工验收打回意见）")?;
+    let human_input = serde_json::json!({
+        "action": action,
+        "reason": reason,
+    })
+    .to_string();
+    store.transition_touchpoint(tp.id, TouchpointStatus::VetoedLocal, &human_input)?;
+    store.append_touchpoint_audit(
+        tp.id,
+        TouchpointAuditEvent::new(now_ms(), human_audit_actor(actor), action, reason),
+    )?;
+    let action_label = if action == "rework_dev" {
+        "重新开发"
+    } else {
+        "重新处理"
+    };
+    store.add_comment(NewComment {
+        issue_id: tp.issue_id,
+        author: actor.clone(),
+        content: format!("↩️ 人工验收打回——{action_label}：{reason}"),
+        parent_id: None,
+        ctype: CommentType::System,
+    })?;
+    fire_resume(&TouchpointResume {
+        issue_id: tp.issue_id,
+        touchpoint_id: tp.id,
+        kind: tp.kind,
+        action,
         human_input,
     });
     respond_result(store, tp.id)
@@ -635,7 +901,26 @@ fn respond_cancel(
         parent_id: None,
         ctype: CommentType::System,
     })?;
-    store.transition_issue(tp.issue_id, IssueStatus::Cancelled, actor)?;
+    if let Ok(cur) = store.get_issue(tp.issue_id)
+        && !cur.status.is_terminal()
+    {
+        store.transition_issue(tp.issue_id, IssueStatus::Cancelled, actor)?;
+    }
+    // PlanConfirm 取消 = 放弃方案起草流程；DeliveryAccept 取消 = 放弃项目
+    // （批 3 双层验收）——两者都通知编排流程经 S6 归档项目。其余 kind
+    // 维持零变化。
+    if matches!(
+        tp.kind,
+        TouchpointKind::PlanConfirm | TouchpointKind::DeliveryAccept
+    ) {
+        fire_resume(&TouchpointResume {
+            issue_id: tp.issue_id,
+            touchpoint_id: tp.id,
+            kind: tp.kind,
+            action: "cancel",
+            human_input,
+        });
+    }
     // 落定联动（mixed 悬挂死锁横向扫同类根修，走全仓单一出口）：用户主权
     // 取消与 issue.cancel 同源语义——直写 Cancelled 不接联动 = 依赖本单的
     // backlog 单死链（依赖闸只认 done）+ 本单父单无人 sync（无下游时
@@ -670,6 +955,18 @@ fn respond_mute(
     tp: &Touchpoint,
     issue: &nemesis_board::models::Issue,
 ) -> Result<serde_json::Value, String> {
+    if tp.kind == TouchpointKind::PlanConfirm {
+        return Err(
+            "方案确认是强人工闸，不支持「别再问我」静音跳过——请确认方案、驳回重做或放弃项目"
+                .to_string(),
+        );
+    }
+    if tp.kind == TouchpointKind::DeliveryAccept {
+        return Err(
+            "人工验收是强人工闸（交付质量最后防线），不支持「别再问我」静音跳过——请验收、打回（重新开发/重新处理）或放弃项目"
+                .to_string(),
+        );
+    }
     let pid = tp
         .project_id
         .or(issue.project_id)
@@ -820,8 +1117,19 @@ pub fn sweep_touchpoint_timeouts_with_config(
         }
     };
     for tp in pendings {
+        // 归档项目冻结：触点整体跳过（不提醒、不写评论、不超时默认收口）
+        // ——归档是可恢复的暂停，恢复后原样回到待办。
+        if touchpoint_project_archived(store, &tp) {
+            continue;
+        }
         stats.checked += 1;
-        if tp.deadline_ms <= 0 {
+        // 强人工闸（PlanConfirm / DeliveryAccept）纵深防御：即使手工改库
+        // 写入了非零 deadline，超时 sweep 也绝不自动默认收口。
+        if matches!(
+            tp.kind,
+            TouchpointKind::PlanConfirm | TouchpointKind::DeliveryAccept
+        ) || tp.deadline_ms <= 0
+        {
             continue; // 0 = 不设限（惯例口径）
         }
         // 提醒拍（T+10min；audit 幂等去重）。
@@ -905,6 +1213,10 @@ pub fn sweep_touchpoint_timeouts_with_config(
     // parked_sync 滞留通报（熔断是诚实认输，机器不代答；人工升级留痕）。
     if let Ok(parked_list) = store.list_touchpoints_by_status(TouchpointStatus::ParkedSync) {
         for tp in parked_list {
+            // 归档项目冻结：滞留通报同样跳过（与 pending 循环同口径）。
+            if touchpoint_project_archived(store, &tp) {
+                continue;
+            }
             if cfg.blocking_cap_secs == 0 {
                 break; // 0 = 关（不通报）
             }
@@ -947,6 +1259,20 @@ pub fn sweep_touchpoint_timeouts_with_config(
 /// proceed_with_gaps），承载单通用落位跳过（分臂处置在续跑侧——prd 复评
 /// 收货 done / plan 发车父单留位）。
 fn timeout_default(store: &BoardStore, tp: &Touchpoint, origin: &str) -> bool {
+    if tp.kind == TouchpointKind::PlanConfirm {
+        tracing::warn!(
+            "[Touchpoint] PlanConfirm 拒绝 timeout_default（强人工闸）tp={} origin={origin}",
+            tp.id
+        );
+        return false;
+    }
+    if tp.kind == TouchpointKind::DeliveryAccept {
+        tracing::warn!(
+            "[Touchpoint] DeliveryAccept 拒绝 timeout_default（强人工闸，双层验收不可机器代答）tp={} origin={origin}",
+            tp.id
+        );
+        return false;
+    }
     let action = default_action_for_payload(tp.kind, &tp.payload);
     let human_input = serde_json::json!({ "default_action": action, "origin": origin }).to_string();
     if let Err(e) =
@@ -1016,11 +1342,16 @@ fn origin_note(origin: &str) -> &'static str {
 /// - **标准确认单**：生产路径不可达（confirm/timeout_default 对 criteria
 ///   跳过通用落位，分臂处置在续跑侧）；防御臂回落 in_progress（复评链
 ///   还要走，绝不提前 done 骗收口）。
+/// - **人工验收单**（delivery_accept，批 3）：生产路径不可达（confirm
+///   跳过通用落位，收口归流程臂裁决——步骤 8 载体单只由人工验收臂关闭）；
+///   防御臂回落 in_progress（双层验收未定，绝不提前 done 骗收口）。
 fn settled_issue_status(kind: TouchpointKind) -> IssueStatus {
     match kind {
         TouchpointKind::Spec => IssueStatus::InProgress,
         TouchpointKind::Prototype => IssueStatus::Done,
         TouchpointKind::Criteria => IssueStatus::InProgress,
+        TouchpointKind::PlanConfirm => IssueStatus::InProgress,
+        TouchpointKind::DeliveryAccept => IssueStatus::InProgress,
     }
 }
 
@@ -1273,7 +1604,7 @@ pub fn spec_payload(spec: &DistilledSpec) -> String {
 /// prototype = P3 机器闸接线（confirm/timeout_default 补级联收口；
 /// veto_local 证据回灌重派）。
 #[cfg(feature = "cluster")]
-pub(super) fn ensure_touchpoint_resume_hook_installed(state: Arc<crate::api_handlers::AppState>) {
+pub(crate) fn ensure_touchpoint_resume_hook_installed(state: Arc<crate::api_handlers::AppState>) {
     if touchpoint_resume_hook_installed() {
         return;
     }
@@ -1282,6 +1613,40 @@ pub(super) fn ensure_touchpoint_resume_hook_installed(state: Arc<crate::api_hand
             Some(s) => s,
             None => return Err("board 服务未装配，无法续跑触点链".to_string()),
         };
+        if matches!(
+            r.kind,
+            TouchpointKind::PlanConfirm | TouchpointKind::DeliveryAccept
+        ) {
+            // 方案确认 / 人工验收触点（requirement-dev 批 2 / 批 3）：经 S6
+            // 路由到编排流程 `on_touchpoint_resolved`（confirm→冻结 AC+关闭
+            // 承载起草子单+拆解 / reject→关闭旧子单+建新子单按意见返工 /
+            // reject_scratch→关闭当前单新一轮全新起草 / cancel→归档；
+            // delivery_accept→accept/rework_dev/rework_process/cancel 四臂）。
+            let project_id = store
+                .get_touchpoint(r.touchpoint_id)
+                .ok()
+                .flatten()
+                .and_then(|tp| tp.project_id)
+                .or_else(|| store.get_issue(r.issue_id).ok().and_then(|i| i.project_id))
+                .ok_or_else(|| {
+                    format!(
+                        "{}触点 {} 缺少归属项目（issue={}），无法路由流程续跑",
+                        kind_label(r.kind),
+                        r.touchpoint_id,
+                        r.issue_id
+                    )
+                })?;
+            return super::effect_seams::touchpoint_flow_resume(
+                super::effect_seams::TouchpointFlowResumeRequest {
+                    project_id,
+                    issue_id: r.issue_id,
+                    touchpoint_id: r.touchpoint_id,
+                    kind: r.kind,
+                    action: r.action.to_string(),
+                    human_input: r.human_input.clone(),
+                },
+            );
+        }
         if r.kind == TouchpointKind::Prototype {
             // 机器闸接线：confirm/timeout_default 补级联收口；
             // veto_local 证据回灌重派（机器闸复验取代人工复验）。
@@ -1491,11 +1856,18 @@ fn bump_payload_version(payload: &str, new_spec: Option<&str>) -> String {
 /// 看板触点列表（看板触点卡徽标/置顶排序/「⏸ 等我处理 (N)」过滤片
 /// 计数的数据源；计划 §6.5：列表归看板，页面归工作台）。
 /// `status` 缺省 = pending（活卡）；`all=true` = 全量。
+/// 默认排除所属项目已归档的触点（归档冻结隐藏——与 `issue.list` 的
+/// `include_archived_projects` 同名同口径，显式 `true` 放行只读历史，
+/// 项目页已归档折叠区里程碑条靠它取数）。
 pub fn list_touchpoints(
     store: &BoardStore,
     data: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let all = data.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+    let include_archived_projects = data
+        .get("include_archived_projects")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let project_id = data.get("project_id").and_then(|v| v.as_i64());
     let items: Vec<Touchpoint> = if all {
         match data.get("status").and_then(|v| v.as_str()) {
@@ -1526,6 +1898,9 @@ pub fn list_touchpoints(
     let mut rows = Vec::with_capacity(items.len());
     let mut pending_count = 0i64;
     for tp in items {
+        if !include_archived_projects && touchpoint_project_archived(store, &tp) {
+            continue;
+        }
         if let Some(pid) = project_id
             && tp.project_id != Some(pid)
         {
@@ -1577,6 +1952,16 @@ pub fn touchpoint_workbench_payload(
             && now >= tp.deadline_ms,
         "default_action": default_action_for_payload(tp.kind, &tp.payload),
         "unattended": unattended,
-        "timeout_secs": cfg.timeout_secs_for(tp.kind.as_str()),
+        // 归档项目只读投影：true = 前端展示归档横幅并禁用操作条
+        // （respond 侧同闸硬拦，前端只是明示）。
+        "project_archived": touchpoint_project_archived(store, &tp),
+        "timeout_secs": if matches!(
+            tp.kind,
+            TouchpointKind::PlanConfirm | TouchpointKind::DeliveryAccept
+        ) {
+            0
+        } else {
+            cfg.timeout_secs_for(tp.kind.as_str())
+        },
     }))
 }

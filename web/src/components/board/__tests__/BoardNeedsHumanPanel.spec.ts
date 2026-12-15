@@ -1,5 +1,6 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { createRouter, createMemoryHistory } from 'vue-router'
 import { useToast } from '../../../composables/useToast'
 
 // B35「需要人的事」面板（2026-11-07）：四泳道聚合渲染 + 空态 + 影子转正
@@ -71,8 +72,11 @@ describe('BoardNeedsHumanPanel（需要人的事）', () => {
                 number: 'NB-11',
                 title: '预算熔断单',
                 needs_user: {
+                  stop_kind: 'budget',
                   stop_kind_label: '预算',
-                  suggested_action: '调整预算后继续',
+                  // 后端真实动作词（handoff 投影；面板经 suggestedActionLabel
+                  // 映射成人话——夹具不得用中文短语冒充动作词）。
+                  suggested_action: 'manual_check',
                   hint: 'token 用量超限',
                   stopped_at: null,
                 },
@@ -96,11 +100,58 @@ describe('BoardNeedsHumanPanel（需要人的事）', () => {
     const esc = w.find('[data-test="lane-escalated"]').text()
     expect(esc).toContain('NB-11')
     expect(esc).toContain('预算')
-    expect(esc).toContain('调整预算后继续')
+    expect(esc).toContain('人工核查后裁决')
     // 影子规则：转正按钮 + 规则名。
     const shadowLane = w.find('[data-test="lane-shadow"]')
     expect(shadowLane.text()).toContain('日报规则')
     expect(shadowLane.find('[data-test="promote-btn"]').exists()).toBe(true)
+  })
+
+  it('触点臂行（requirement-dev 等人裁决）：待裁决泳道出现 + 中文建议 + 点击直达工作台', async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div/>' } }],
+    })
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'board.needs_human.list')
+        return Promise.resolve({
+          groups: {
+            escalated: [
+              row({
+                id: 23,
+                number: 'NB-23',
+                title: '方案待确认单',
+                needs_user: {
+                  stop_kind: 'touchpoint',
+                  stop_kind_label: '方案待你确认',
+                  suggested_action: 'open_workbench',
+                  hint: '人工裁决卡待处理：在工作台确认 / 编辑 / 驳回 / 放弃',
+                  stopped_at: null,
+                  touchpoint_id: 7,
+                  touchpoint_kind: 'plan_confirm',
+                },
+              }),
+            ],
+            fused: [],
+            plan_failed: [],
+            shadow: [],
+          },
+          total: 1,
+        })
+      return Promise.resolve({})
+    })
+    const w = mount(BoardNeedsHumanPanel, { global: { plugins: [router] } })
+    await flushPromises()
+    const esc = w.find('[data-test="lane-escalated"]')
+    expect(esc.exists()).toBe(true)
+    expect(esc.text()).toContain('NB-23')
+    expect(esc.text()).toContain('方案待你确认')
+    // 建议走中文映射（open_workbench → 去工作台裁决）
+    expect(esc.text()).toContain('去工作台裁决')
+    // 点击整行直达工作台确认卡（spy push——导航时序不进断言）
+    const pushSpy = vi.spyOn(router, 'push').mockResolvedValue(undefined as any)
+    await esc.find('.lane-item-clickable').trigger('click')
+    expect(pushSpy).toHaveBeenCalledWith('/workbench/touchpoint-plan_confirm/7')
   })
 
   it('挑战处理中泳道（挑战回路批 3）：blocked 源单行带 reason、needs_user=null 走 reason 臂', async () => {

@@ -489,6 +489,20 @@ desc = "manager 看板（issue/项目/评论/指派，`nemesisbot issue` + Dashb
 category = "subsystems"
 default = true
 
+# NOTE: `requirement-dev`（看板 requirement-dev 定制编排模板，批1 流程接入
+# 2026-12-13）。requirement-dev 项目类型 + 编排流程目录（方案确认人工闸前置
+# + 两级任务树拆解闸；中段固定节点随后续批次落地）。编排实现居 nemesisbot
+# orchestration/（位域 all(board, cluster)）——depends 与 nemesisbot 复合
+# feature 拉取集精确镜像（MIRROR-DRIFT 双向强制）。关 = 该类型值退出
+# PROJECT_TYPES（新建 loud 拒绝，存量读宽容落 project-dev）。
+[[feature]]
+id = "requirement-dev"
+label = "需求开发流程"
+desc = "看板 requirement-dev 项目类型：方案确认人工闸前置 + 两级任务树的定制编排流程（`nemesisbot issue project create` 项目类型下拉 + Dashboard 同款）。关 = 类型值退出（存量宽容落项目开发）。无看板/集群场景无用（随 board/cluster 一并关）"
+category = "subsystems"
+default = true
+depends = ["board", "cluster"]
+
 # NOTE: `connectors`（行动代理 P0 数据面，2026-10-14）。connector_find/invoke
 # 工具 + `nemesisbot connector` CLI + connectors.*/paperbroker.* WSAPI。
 # **nemesis-security 被本 crate 无条件依赖**（Ed25519 签名/信任库复用）——

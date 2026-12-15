@@ -380,3 +380,77 @@ fn wrapup_sanitizes_all_user_controlled_interpolations() {
         "复核 origin 须消毒：{report}"
     );
 }
+
+#[cfg(feature = "requirement-dev")]
+#[test]
+fn wrapup_includes_eight_step_record_section_for_requirement_dev() {
+    use crate::models::{NewIssue, ProjectPhase, TaskOrigin};
+    use crate::project_steps::{StepAction, format_step_line};
+
+    let store = temp_store("reqdev-steps-section");
+    let p_dev = make_project(&store, "普通项目开发");
+    let rep_dev = render_project_report(&store, p_dev.id, &[]).unwrap();
+    assert!(
+        !rep_dev.contains("## 七、八步执行记录"),
+        "project-dev 不应出现需求开发八步节"
+    );
+
+    let p_req = store
+        .create_project(
+            "需求开发交付",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            crate::PROJECT_TYPE_REQUIREMENT_DEV,
+        )
+        .unwrap();
+    let umbrella = store
+        .create_issue(NewIssue {
+            title: "项目伞单".into(),
+            description: String::new(),
+            priority: 1,
+            creator: crate::Actor::system("board"),
+            project_id: Some(p_req.id),
+            origin: Some(TaskOrigin {
+                origin_type: "project".into(),
+                origin_id: p_req.id.to_string(),
+                origin_meta: Default::default(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    for step in 1..=8u8 {
+        system_comment(
+            &store,
+            umbrella.id,
+            &format_step_line(step, StepAction::Complete, &format!("完成第{step}步")),
+        );
+    }
+    store
+        .set_project_phase(p_req.id, ProjectPhase::Completed)
+        .unwrap();
+
+    let rep_req = render_project_report(&store, p_req.id, &[]).unwrap();
+    assert!(
+        rep_req.contains("## 七、八步执行记录"),
+        "requirement-dev 汇报包必须包含八步执行记录节：{rep_req}"
+    );
+    for (no, name) in [
+        (1, "需求识别"),
+        (2, "方案设计+方案确认"),
+        (3, "验收设计"),
+        (4, "规格冻结"),
+        (5, "迭代实现"),
+        (6, "验证构建"),
+        (7, "集成验证"),
+        (8, "验收交付+报告回写"),
+    ] {
+        assert!(
+            rep_req.contains(&format!("| 步骤 {no}/8 | {name} |")),
+            "汇报包缺步骤 {no}/8（{name}）：{rep_req}"
+        );
+    }
+}

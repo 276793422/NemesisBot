@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { useWSAPI } from '../../composables/useWSAPI'
 import { useToast } from '../../composables/useToast'
 import { useBoardChanged } from '../../composables/useBoardChanged'
-import { PRIORITY_LABEL, PRIORITY_BADGE, STATUS_BADGE, statusLabel } from './boardMeta'
+import { PRIORITY_LABEL, PRIORITY_BADGE, STATUS_BADGE, statusLabel, suggestedActionLabel } from './boardMeta'
 
 // 「需要人的事」（B35 注意力经济）：聚合面只显示需要人的信号，五组泳道。
 // 数据源 = board.needs_human.list（一次返回，避免四处信号四连发拉全量）：
@@ -17,6 +18,14 @@ import { PRIORITY_LABEL, PRIORITY_BADGE, STATUS_BADGE, statusLabel } from './boa
 
 const { request } = useWSAPI()
 const toast = useToast()
+const router = useRouter()
+
+/** 触点臂行直达工作台（stop_kind=touchpoint → /workbench/touchpoint-{kind}/{id}）。 */
+function gotoTouchpointWorkbench(row: IssueRow) {
+  if (row.needs_user?.stop_kind === 'touchpoint' && row.needs_user.touchpoint_id && row.needs_user.touchpoint_kind) {
+    router.push(`/workbench/touchpoint-${row.needs_user.touchpoint_kind}/${row.needs_user.touchpoint_id}`)
+  }
+}
 
 interface IssueRow {
   id: number
@@ -26,10 +35,13 @@ interface IssueRow {
   priority: number
   reason: string
   needs_user: {
+    stop_kind: string
     stop_kind_label: string
     suggested_action: string
     hint: string
     stopped_at: string | null
+    touchpoint_id?: number
+    touchpoint_kind?: string
   } | null
 }
 
@@ -152,6 +164,9 @@ useBoardChanged(() => load(true))
             v-for="row in data.groups[key as 'escalated' | 'fused' | 'plan_failed' | 'challenge_pending']"
             :key="key + '-' + row.id"
             class="lane-item"
+            :class="{ 'lane-item-clickable': row.needs_user?.stop_kind === 'touchpoint' }"
+            :title="row.needs_user?.stop_kind === 'touchpoint' ? '点击直达工作台裁决' : ''"
+            @click="gotoTouchpointWorkbench(row)"
           >
             <div class="item-main">
               <div>
@@ -163,7 +178,7 @@ useBoardChanged(() => load(true))
                 </span>
               </div>
               <div v-if="row.needs_user" class="muted item-sub">
-                {{ row.needs_user.stop_kind_label }} · 建议：{{ row.needs_user.suggested_action }}
+                {{ row.needs_user.stop_kind_label }} · 建议：{{ suggestedActionLabel(row.needs_user.suggested_action) }}
                 <template v-if="row.needs_user.hint">（{{ row.needs_user.hint }}）</template>
               </div>
               <div v-else-if="row.reason" class="muted item-sub">{{ row.reason }}</div>
@@ -216,6 +231,13 @@ useBoardChanged(() => load(true))
   border-radius: var(--radius-sm);
   padding: var(--space-2);
   margin-bottom: var(--space-2);
+}
+/* 触点臂行可点击（cursor + hover 反馈：等人裁决的行邀请点击直达工作台）。 */
+.lane-item-clickable {
+  cursor: pointer;
+}
+.lane-item-clickable:hover {
+  border-color: var(--warning, #f0ad4e);
 }
 .item-main {
   flex: 1;

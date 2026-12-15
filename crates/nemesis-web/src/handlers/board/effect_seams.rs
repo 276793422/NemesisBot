@@ -202,3 +202,49 @@ pub fn project_created(req: ProjectCreatedRequest) -> Result<(), String> {
     };
     f(req)
 }
+
+// ---------------------------------------------------------------------------
+// S6（requirement-dev 批 2）：流程级触点收口挂点（web→bot）。
+// 触点 responder 落账（confirm / reject / cancel）后，经本槽通知
+// `ProjectOrchestration::on_touchpoint_resolved` 继续驱动流程状态机
+// （例如 `PlanConfirm` 确认→冻结 AC→pending_confirm→active→触发拆解；
+// 驳回→按预算 2 轮重起草或超限留痕；取消→pending_confirm→archived）。
+// 槽空 = no-op + WARN（与 S5 同哲学：board-only/单测形态触点落账仍成立，
+// 不因未装 bot 效果层报错回滚人工操作）。
+// ---------------------------------------------------------------------------
+
+/// S6 请求体：流程级触点收口事件。
+pub struct TouchpointFlowResumeRequest {
+    pub project_id: i64,
+    pub issue_id: i64,
+    pub touchpoint_id: i64,
+    pub kind: nemesis_board::models::TouchpointKind,
+    pub action: String,
+    pub human_input: String,
+}
+
+pub type TouchpointFlowResumeFn =
+    dyn Fn(TouchpointFlowResumeRequest) -> Result<(), String> + Send + Sync;
+
+static TOUCHPOINT_FLOW_RESUME: std::sync::LazyLock<
+    parking_lot::RwLock<Option<std::sync::Arc<TouchpointFlowResumeFn>>>,
+> = std::sync::LazyLock::new(|| parking_lot::RwLock::new(None));
+
+/// 安装 S6 实现（gateway 装配期调用；无条件覆盖——测试可替换）。
+pub fn install_touchpoint_flow_resume(f: std::sync::Arc<TouchpointFlowResumeFn>) {
+    *TOUCHPOINT_FLOW_RESUME.write() = Some(f);
+}
+
+/// S6：流程级触点收口挂点。槽空 = no-op `Ok(())` + WARN。
+pub fn touchpoint_flow_resume(req: TouchpointFlowResumeRequest) -> Result<(), String> {
+    let Some(f) = TOUCHPOINT_FLOW_RESUME.read().clone() else {
+        tracing::warn!(
+            "[Board] S6 touchpoint_flow_resume 槽未装配，跳过流程续跑 project={} tp={} action={}",
+            req.project_id,
+            req.touchpoint_id,
+            req.action
+        );
+        return Ok(());
+    };
+    f(req)
+}

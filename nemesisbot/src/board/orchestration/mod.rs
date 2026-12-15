@@ -27,7 +27,7 @@
 //!    规则 5 保进程不保推进——panic 后该次动作不发生，推进靠规则 3 的重入
 //!   （周期对账 / 人工 `review.retrigger`）。
 //!
-//! 【四挂点接线表】（触发点 = 引擎里真实存在的那一行）：
+//! 【挂点接线表】（触发点 = 引擎里真实存在的那一行）：
 //!
 //! | # | 挂点 | 触发点 | 传输 |
 //! |---|------|--------|------|
@@ -35,6 +35,10 @@
 //! | ② | `before_plan` | `board::plan_effect::execute_plan_chain` 头部、端点封存闸之前 | bot 内直调（`plan_admission`） |
 //! | ③ | `on_subtasks_complete` | 既有槽 `set_project_review_hook`（全实单落定 + 收口资格判定之后） | 既有槽，web 不动 |
 //! | ④ | `recover` | 启动 sweep 尾部：父单对账之后、周期对账 spawn 之前 | bot 内直调 |
+//! | ⑤ | `on_touchpoint_resolved` | web `touchpoints` 收口漏斗（如 `PlanConfirm` 确认/驳回/放弃） | 接缝 S6（web→bot，`effect_seams`） |
+//! | ⑥ | `on_plan_dispatched` | `plan_effect` / `replan` 拆解发车 `confirm_plan` 成功后 | bot 内直调（`dispatch_hook`） |
+//! | ⑦ | `on_project_pass` | `parent_project::apply_project_review_outcome` PASS 转 `completed` 成功后 | bot 内直调（`dispatch_hook`） |
+//! | ⑧ | `on_project_auto_pass` | 同上 PASS 臂、转 `completed` **之前**（双层验收接管点） | bot 内直调（`dispatch_hook_taking_over`） |
 //!
 //! ② 在封存闸之前的原因：流程闸（项目环节没到）先于一切副作用——封存闸会
 //! 写中断档案、规格闸会挂卡/蒸馏，环节没到就都不该发生。等人时返回
@@ -61,17 +65,19 @@ use std::sync::Arc;
 use super::review::BoardReviewDeps;
 
 /// 拆解闸裁决（镜像规格闸 SpecGateAction 的等人臂形态）：「为什么等人」要能
-/// 透出到响应和日志，不是布尔。
+/// 透出到响应和日志，不是布尔。`Debug` = 流程直测断言失败现场可打印。
+#[derive(Debug)]
 pub(crate) enum PlanGate {
     /// 照常进拆解链。
     Proceed,
     /// 提前返回 waiting_human，零副作用（不发拆解评论、不登记运行态——
     /// 超时监视与拆解恢复都因此不会误接手）。
-    // 当前唯一注册流程（project-dev）恒 Proceed，生产无构造点——变体是
-    // 框架的等人臂预留位（首个带环节闸的流程落地时开始构造）；消费臂
+    // 生产构造点：requirement_dev 拆解闸（方案确认环节，feature
+    // requirement-dev 开启时）——requirement-dev 是首个带环节闸的流程。
+    // feature 关闭的构建形态仍无构造点，dead_code 豁免保留；消费臂
     //（plan_admission → waiting_human 载荷）已接线，端到端覆盖见
     // plan_effect/tests.rs「项目编排拆解闸端到端」三测（cfg(test) 线程
-    // 局部注入通道；lib 构建仍无构造点，dead_code 豁免保留）。
+    // 局部注入通道）。
     #[allow(dead_code)]
     AwaitHuman { reason: String },
 }
@@ -107,9 +113,66 @@ pub(crate) trait ProjectOrchestration: Send + Sync {
     /// ④ 重启续走：启动 sweep 尾部（评审重放 → 拆解恢复 → 父单对账之后）。
     /// 流程私有的在途态在这里兑现「重启后有人接」（规则 2）。
     fn recover(&self, deps: &BoardReviewDeps);
+
+    /// ⑤ 流程级触点收口（接缝 S6，web→bot）：触点落账（confirm / reject /
+    /// cancel）后交流程状态机继续推进（如 `PlanConfirm` 确认→冻结 AC +
+    /// pending_confirm→active + 发拆解链；驳回→按预算重起草或超限留痕；
+    /// 取消→归档）。同步即返，耗时动作内部 spawn。
+    #[allow(clippy::too_many_arguments)]
+    fn on_touchpoint_resolved(
+        &self,
+        deps: &BoardReviewDeps,
+        project_id: i64,
+        issue_id: i64,
+        touchpoint_id: i64,
+        kind: nemesis_board::models::TouchpointKind,
+        action: &str,
+        human_input: &str,
+    );
+
+    /// ⑥ 拆解发车落库后：子单已落库并开始派发（如 `requirement-dev` 推进
+    /// 步骤 4 规格冻结完成 → 步骤 5 迭代实现进入）。同步幂等，只读/写库态。
+    fn on_plan_dispatched(
+        &self,
+        store: &Arc<nemesis_board::BoardStore>,
+        project_id: i64,
+        sub_count: usize,
+    );
+
+    /// ⑦ 项目收口评审 PASS 并已转 `completed` 后（如 `requirement-dev` 落
+    /// 步骤 8 完成留痕并置 `phase = completed`）。人工中途收口不走此挂点。
+    fn on_project_pass(&self, store: &Arc<nemesis_board::BoardStore>, project_id: i64);
+
+    /// ⑧ 自动验收 PASS 接管点（requirement-dev 批 3 双层验收）：收口评审
+    /// PASS、引擎准备直接转 `completed` **之前**询问流程是否接管。返回
+    /// `true` = 流程接管：引擎跳过 completed 转移与全部收口后件（伞单自动
+    /// 完成 / summary / dossier / report），项目停在当前状态等人——收口
+    /// 后件由流程在人工最终验收通过后自行兑现（如 requirement-dev 挂
+    /// `DeliveryAccept` 强人工验收卡）。返回 `false` = 不接管，引擎默认
+    /// 直收。`pass_note` = 自动验收 PASS 原因渲染文本（挂卡透出给人工）。
+    /// panic 由 [`dispatch_hook_taking_over`] 隔离：panic = 不接管 = 引擎
+    /// 默认直收，收口不被流程故障卡死。
+    fn on_project_auto_pass(
+        &self,
+        deps: &BoardReviewDeps,
+        project_id: i64,
+        pass_note: &str,
+    ) -> bool;
 }
 
 /// 流程表：进程级常量（编译期内置，不做运行时注册）。加流程 = 加一行。
+/// 编译裁剪形态（requirement-dev feature）两形态声明——值域与 nemesis-board
+/// `PROJECT_TYPES` 由漂移锁测试双向钉住（tests.rs registry_bidirectional_lock，
+/// 两形态各自自洽）。
+#[cfg(feature = "requirement-dev")]
+pub(crate) static FLOWS: &[(&str, &dyn ProjectOrchestration)] = &[
+    (nemesis_board::PROJECT_TYPE_PROJECT_DEV, &project_dev::FLOW),
+    (
+        nemesis_board::PROJECT_TYPE_REQUIREMENT_DEV,
+        &requirement_dev::FLOW,
+    ),
+];
+#[cfg(not(feature = "requirement-dev"))]
 pub(crate) static FLOWS: &[(&str, &dyn ProjectOrchestration)] =
     &[(nemesis_board::PROJECT_TYPE_PROJECT_DEV, &project_dev::FLOW)];
 
@@ -234,9 +297,113 @@ pub(crate) fn dispatch_hook(
     }
 }
 
+/// 带布尔返回值的挂点分派（挂点⑧ 双层验收接管点专用）：`f` 返回 `true` =
+/// 流程接管自动验收 PASS。panic → `false`（不接管 = 引擎默认直收）——与
+/// [`dispatch_hook`]「panic 后该次动作不发生」同口径，收口不被流程 panic
+/// 卡死（双层验收的失败面回到引擎既有直收语义， WARN 留痕可查）。
+pub(crate) fn dispatch_hook_taking_over(
+    hook: &'static str,
+    subject: i64,
+    f: impl FnOnce() -> bool,
+) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "opaque panic".to_string()
+            };
+            tracing::error!(
+                "[Board] 编排挂点 {hook} panic（subject={subject}）——按不接管处理（引擎默认直收）：{msg}"
+            );
+            false
+        }
+    }
+}
+
+/// 共享项目收口旗标触发器（从 `project_dev/mod.rs` 上提，供 `project-dev`
+/// 与 `requirement-dev` 两个流程共同复用，单一真相源）：
+/// - `auto_review && review.auto_close_project` 开 → `spawn_project_review`；
+/// - 关（缺省 opt-in）→ 在伞单/首顶层父单落限频系统评论（marker 幂等，同项目一次）
+///   指路开启键或 `review.retrigger`；
+/// - 读 config 失败 → fail-closed 转人工（warn 不炸）。
+pub(crate) fn trigger_project_completion_with_flag(deps: &BoardReviewDeps, project_id: i64) {
+    let flags = nemesis_config::load_config(&deps.home.join("config.json"))
+        .map(|c| c.board.unwrap_or_default());
+    match flags {
+        Ok(f) if f.auto_review && f.review.auto_close_project => {
+            crate::board::review::spawn_project_review(deps.clone(), project_id);
+        }
+        Ok(_) => {
+            let store = &deps.store;
+            let tops = store.list_issues(&nemesis_board::models::IssueFilter {
+                project_id: Some(project_id),
+                ..Default::default()
+            });
+            let Ok(tops) = tops else {
+                return;
+            };
+            let tops: Vec<_> = tops
+                .into_iter()
+                .filter(|i| i.parent_issue_id.is_none())
+                .collect();
+            let Some(target) = tops
+                .iter()
+                .find(|i| {
+                    i.origin
+                        .as_ref()
+                        .is_some_and(|o| o.origin_type == "project")
+                })
+                .or_else(|| tops.first())
+            else {
+                return;
+            };
+            const FLAG_HINT_MARKER: &str = "auto_close_project 未开启";
+            let already = store
+                .list_comments(target.id)
+                .map(|cs| cs.iter().any(|c| c.content.contains(FLAG_HINT_MARKER)))
+                .unwrap_or(true);
+            if already {
+                return;
+            }
+            if let Err(ce) = store.add_comment(nemesis_board::models::NewComment {
+                issue_id: target.id,
+                author: nemesis_board::Actor::system("board"),
+                content: format!(
+                    "ℹ [{FLAG_HINT_MARKER}] 全部实单已完成，项目自动收口未发车——\
+                     开启 config.json `board.review.auto_close_project` 后下次触发即发车，\
+                     或 `review.retrigger {{\"project_id\":{project_id}}}` 手动触发。"
+                ),
+                parent_id: None,
+                ctype: nemesis_board::models::CommentType::System,
+            }) {
+                tracing::warn!(
+                    "[Gateway] 项目 {project_id} 收口旗标提示评论落库失败（不影响流程）：{ce}"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                "[Gateway] 项目 {project_id} 收口旗标读取失败（fail-closed 转人工）：{e}"
+            );
+        }
+    }
+}
+
 /// 流程目录（§5.1：加流程 = 新建子目录 + 注册表加一行；目录语义 = 连接器按
 /// 单流程域的 flow/ 不是一回事，见模块文档头命名边界）。
 pub(crate) mod project_dev;
+
+/// 需求开发流程（requirement-dev，2026-12-13 看板 requirement-dev 计划批1
+/// 流程接入）：八步开发流程对齐——方案确认人工闸前置 + 两级任务树拆解闸。
+/// 编译闸 = nemesisbot feature `requirement-dev`（双层转发 nemesis-board
+/// 同名 feature——PROJECT_TYPES 值域同步收放；scanner 同款形态；编排模块
+/// 本身另居 all(board, cluster) 位域，关任一即整目录缺席）。
+#[cfg(feature = "requirement-dev")]
+pub(crate) mod requirement_dev;
 
 #[cfg(test)]
 mod tests;

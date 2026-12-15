@@ -1529,6 +1529,109 @@ async fn test_project_update_handler() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 归档项目删除（project.remove）：活项目 loud 拒绝；archived 放行并
+/// 级联清从属数据（响应带逐表统计）；删除后项目从列表消失、同名可再建。
+#[tokio::test]
+async fn test_project_remove_archived_only_with_cascade() {
+    let dir = unique_dir("project-remove");
+    let ctx = make_ctx_with_board(&dir);
+
+    let out = dispatch(
+        &ctx,
+        "project.create",
+        serde_json::json!({ "name": "待删项目", "description": "" }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let pid = out["project"]["id"].as_i64().unwrap();
+
+    // 挂从属数据：一个项目内 issue + 一条评论。
+    let store = ctx.state.board.as_ref().unwrap().store().clone();
+    let mut ni = nemesis_board::NewIssue {
+        title: "子单".into(),
+        ..Default::default()
+    };
+    ni.project_id = Some(pid);
+    let issue = store.create_issue(ni).unwrap();
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::admin("admin"),
+            content: "评论一条".into(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Comment,
+        })
+        .unwrap();
+
+    // 活项目删除 loud 拒绝（报错带当前状态）。
+    let err = dispatch(
+        &ctx,
+        "project.remove",
+        serde_json::json!({ "project_id": pid }),
+    )
+    .await
+    .expect_err("active project must be rejected");
+    assert!(err.contains("仅已归档") && err.contains("active"), "{err}");
+
+    // 归档 → 删除，响应带逐表统计。
+    dispatch(
+        &ctx,
+        "project.update",
+        serde_json::json!({ "id": pid, "status": "archived" }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let out = dispatch(
+        &ctx,
+        "project.remove",
+        serde_json::json!({ "project_id": pid }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["removed"], true);
+    assert_eq!(out["stats"]["project_id"], pid);
+    assert_eq!(out["stats"]["project_name"], "待删项目");
+    assert_eq!(out["stats"]["issues"], 1);
+    assert_eq!(out["stats"]["comments"], 1);
+
+    // 列表不再出现；issue 也随级联消失。
+    let out = dispatch(&ctx, "project.list", serde_json::json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    let rows = out["projects"].as_array().unwrap();
+    assert!(
+        rows.iter().all(|p| p["id"].as_i64() != Some(pid)),
+        "删除后列表不应再有该项目"
+    );
+    let out = dispatch(&ctx, "issue.list", serde_json::json!({ "project_id": pid }))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["issues"].as_array().unwrap().len(), 0);
+
+    // 同名可再建（项目名占用已释放）。
+    dispatch(
+        &ctx,
+        "project.create",
+        serde_json::json!({ "name": "待删项目" }),
+    )
+    .await
+    .expect("同名项目删除后应可再建");
+
+    // 缺 project_id。
+    assert!(
+        dispatch(&ctx, "project.remove", serde_json::json!({}))
+            .await
+            .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 收件箱：store 事件钩子产生通知（测试经 store 直播种子，handler
 /// 评论作者=创建者会被排除）；admin wildcard 全量可见；单条/全部已读幂等。
 #[tokio::test]
@@ -13289,13 +13392,13 @@ fn needs_user_projection_gates_by_status() {
     };
 
     // 闸内两态：亮牌 + 字段形态（stop_kind_label 映射、hint/stopped_at 透传）。
-    let nu = super::needs_user_projection(&handoffs, &mk(IssueStatus::InReview)).unwrap();
+    let nu = super::needs_user_projection(&handoffs, &mk(IssueStatus::InReview), None).unwrap();
     assert_eq!(nu["stop_kind"], "unsure_streak");
     assert_eq!(nu["stop_kind_label"], "连续不确定");
     assert_eq!(nu["suggested_action"], "manual_check");
     assert_eq!(nu["hint"], "先修 worker 环境再复评");
     assert_eq!(nu["stopped_at"], "2026-10-15T07:38:00Z");
-    assert!(super::needs_user_projection(&handoffs, &mk(IssueStatus::InProgress)).is_some());
+    assert!(super::needs_user_projection(&handoffs, &mk(IssueStatus::InProgress), None).is_some());
 
     // 闸外：有档案也不亮。
     for status in [
@@ -13306,7 +13409,7 @@ fn needs_user_projection_gates_by_status() {
         IssueStatus::Cancelled,
     ] {
         assert!(
-            super::needs_user_projection(&handoffs, &mk(status)).is_none(),
+            super::needs_user_projection(&handoffs, &mk(status), None).is_none(),
             "status={status:?} 不得亮牌"
         );
     }
@@ -13314,13 +13417,85 @@ fn needs_user_projection_gates_by_status() {
     // 无档案：闸内也不亮。
     let empty: std::collections::HashMap<String, serde_json::Value> =
         std::collections::HashMap::new();
-    assert!(super::needs_user_projection(&empty, &mk(IssueStatus::InReview)).is_none());
+    assert!(super::needs_user_projection(&empty, &mk(IssueStatus::InReview), None).is_none());
 
     // 未知 stop_kind：标签兜底「停车待处理」，不炸投影。
     let mut odd = std::collections::HashMap::new();
     odd.insert("NB-5".to_string(), handoff_map_entry("NB-5", "future_kind"));
-    let nu = super::needs_user_projection(&odd, &mk(IssueStatus::InReview)).unwrap();
+    let nu = super::needs_user_projection(&odd, &mk(IssueStatus::InReview), None).unwrap();
     assert_eq!(nu["stop_kind_label"], "停车待处理");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 触点臂（requirement-dev 等人裁决主形态）：pending 人工卡在场即亮牌，
+/// 档案优先；done/cancelled 孤儿卡不亮。
+#[test]
+fn needs_user_projection_touchpoint_arm() {
+    let dir = unique_dir("needs-user-tp");
+    let store = BoardStore::open(&dir.join("board.db"), "NB").unwrap();
+    let issue = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "触点亮牌测试".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(issue.id, IssueStatus::InProgress, &Actor::system("t"))
+        .unwrap();
+    let tp = store
+        .create_touchpoint(&nemesis_board::models::NewTouchpoint {
+            issue_id: issue.id,
+            project_id: None,
+            kind: nemesis_board::models::TouchpointKind::PlanConfirm,
+            deadline_ms: 0,
+            payload: "{}".into(),
+        })
+        .unwrap();
+    let full = store.get_issue(issue.id).unwrap();
+    let empty: std::collections::HashMap<String, serde_json::Value> =
+        std::collections::HashMap::new();
+
+    // 活卡在场：亮牌 + 触点定位字段（stop_kind=touchpoint + kind 中文标签
+    // + open_workbench 指路 + id/kind 直达数据源）。
+    let nu = super::needs_user_projection(&empty, &full, Some(&tp)).unwrap();
+    assert_eq!(nu["stop_kind"], "touchpoint");
+    assert_eq!(nu["stop_kind_label"], "方案待你确认");
+    assert_eq!(nu["suggested_action"], "open_workbench");
+    assert_eq!(nu["touchpoint_id"], tp.id);
+    assert_eq!(nu["touchpoint_kind"], "plan_confirm");
+
+    // 孤儿闸：done 承载单上的活卡不亮（裁决流外的异常残留）。
+    store
+        .transition_issue(issue.id, IssueStatus::InReview, &Actor::system("t"))
+        .unwrap();
+    store
+        .transition_issue(issue.id, IssueStatus::Done, &Actor::system("t"))
+        .unwrap();
+    let done = store.get_issue(issue.id).unwrap();
+    assert!(super::needs_user_projection(&empty, &done, Some(&tp)).is_none());
+
+    // 档案优先：in_review + 档案在场 + 活卡在场 → 档案臂胜出（不落触点形态）。
+    let mut handoffs = std::collections::HashMap::new();
+    let rev = store
+        .create_issue(nemesis_board::NewIssue {
+            title: "档案优先测试".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(rev.id, IssueStatus::InProgress, &Actor::system("t"))
+        .unwrap();
+    store
+        .transition_issue(rev.id, IssueStatus::InReview, &Actor::system("t"))
+        .unwrap();
+    let rev_full = store.get_issue(rev.id).unwrap();
+    handoffs.insert(
+        rev_full.number.clone(),
+        handoff_map_entry(&rev_full.number, "unsure_streak"),
+    );
+    let nu2 = super::needs_user_projection(&handoffs, &rev_full, Some(&tp)).unwrap();
+    assert_eq!(nu2["stop_kind"], "unsure_streak");
+    assert_eq!(nu2["stop_kind_label"], "连续不确定");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -14335,6 +14510,98 @@ fn aggregate_needs_human_four_groups() {
         out2["total"], 6,
         "3 escalated + 1 fused + 1 plan_failed + 1 shadow——实际 {out2}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 归档项目的信号单不入 needs-human 四组（读面投影：归档是可恢复的暂停，
+/// 不是丢弃——恢复项目后原样回来；对照组散单同形态照常入组）。
+#[test]
+fn aggregate_needs_human_excludes_archived_projects() {
+    use nemesis_board::models::{CommentType, NewComment};
+    let dir = unique_dir("needs-human-arch");
+    let store = BoardStore::open(&dir.join("board.db"), "NB").unwrap();
+    let actor = nemesis_board::assignment::Actor::system("board");
+    let mk_issue = |title: &str, project_id: Option<i64>| {
+        store
+            .create_issue(nemesis_board::NewIssue {
+                title: title.into(),
+                project_id,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let sys_comment = |id: i64, content: &str| {
+        store
+            .add_comment(NewComment {
+                issue_id: id,
+                author: actor.clone(),
+                content: content.into(),
+                parent_id: None,
+                ctype: CommentType::System,
+            })
+            .unwrap();
+    };
+
+    // 归档项目：项目内两形态信号单（🤷 escalated + 🛑 fused）。
+    let project = store
+        .create_project(
+            "归档信号项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap();
+    let arch_escalated = mk_issue("归档项目待裁决", Some(project.id));
+    store
+        .transition_issue(arch_escalated.id, IssueStatus::InProgress, &actor)
+        .unwrap();
+    sys_comment(arch_escalated.id, "🤷 验收 agent 无法定案，请人工裁决");
+    let arch_fused = mk_issue("归档项目熔断", Some(project.id));
+    sys_comment(arch_fused.id, "🛑 冻结转人工处置");
+
+    // 散单对照组：同形态信号，必须照常入组。
+    let loose_escalated = mk_issue("散单待裁决", None);
+    store
+        .transition_issue(loose_escalated.id, IssueStatus::InProgress, &actor)
+        .unwrap();
+    sys_comment(loose_escalated.id, "🤷 无法定案");
+    let loose_fused = mk_issue("散单熔断", None);
+    sys_comment(loose_fused.id, "🛑 冻结转人工处置");
+
+    // 归档落位（信号单先建后归档：模拟用户先归档、单子带着信号留下的时序）。
+    store
+        .update_project(
+            project.id,
+            &nemesis_board::models::ProjectPatch {
+                status: Some("archived".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let out = super::aggregate_needs_human(&store, &std::collections::HashMap::new()).unwrap();
+    let g = &out["groups"];
+    let serialized = serde_json::to_string(g).unwrap();
+    assert!(
+        !serialized.contains(arch_escalated.number.as_str()),
+        "归档项目 escalated 信号单不得入组：{serialized}"
+    );
+    assert!(
+        !serialized.contains(arch_fused.number.as_str()),
+        "归档项目 fused 信号单不得入组：{serialized}"
+    );
+    let esc = g["escalated"].as_array().unwrap();
+    assert_eq!(esc.len(), 1, "escalated 只收散单对照：{esc:?}");
+    assert_eq!(esc[0]["number"], loose_escalated.number.as_str());
+    let fu = g["fused"].as_array().unwrap();
+    assert_eq!(fu.len(), 1, "fused 只收散单对照：{fu:?}");
+    assert_eq!(fu[0]["number"], loose_fused.number.as_str());
+    assert_eq!(out["total"], 2, "total 也只计散单对照：{out}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

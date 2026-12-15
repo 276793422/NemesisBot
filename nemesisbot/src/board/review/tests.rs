@@ -13,7 +13,7 @@ use nemesis_board::ReviewVerdict;
 #[test]
 fn pass_with_auto_accept_moves_to_done() {
     assert_eq!(
-        decide_review_action(ReviewVerdict::Pass, 0, 2, true, false),
+        decide_review_action(ReviewVerdict::Pass, 0, 2, true, false, None),
         ReviewAction::AutoAccept
     );
 }
@@ -23,11 +23,11 @@ fn pass_without_auto_accept_stays_in_review() {
     // 默认配置（auto_accept=false）：PASS 只出意见不越权。无限模式不改变
     // PASS 语义（收货仍由 auto_accept 单独授权）。
     assert_eq!(
-        decide_review_action(ReviewVerdict::Pass, 0, 2, false, false),
+        decide_review_action(ReviewVerdict::Pass, 0, 2, false, false, None),
         ReviewAction::SuggestManual
     );
     assert_eq!(
-        decide_review_action(ReviewVerdict::Pass, 9, 2, false, true),
+        decide_review_action(ReviewVerdict::Pass, 9, 2, false, true, None),
         ReviewAction::SuggestManual
     );
 }
@@ -36,11 +36,11 @@ fn pass_without_auto_accept_stays_in_review() {
 fn fail_redispatches_while_budget_remains() {
     // round=0（首派失败）与 round=1（一次重派后仍失败）都还剩预算。
     assert_eq!(
-        decide_review_action(ReviewVerdict::Fail, 0, 2, false, false),
+        decide_review_action(ReviewVerdict::Fail, 0, 2, false, false, None),
         ReviewAction::Redispatch
     );
     assert_eq!(
-        decide_review_action(ReviewVerdict::Fail, 1, 2, false, false),
+        decide_review_action(ReviewVerdict::Fail, 1, 2, false, false, None),
         ReviewAction::Redispatch
     );
 }
@@ -49,11 +49,11 @@ fn fail_redispatches_while_budget_remains() {
 fn fail_at_budget_limit_escalates() {
     // round=2 >= max_redispatch=2 → 保险丝熔断，转人工。
     assert_eq!(
-        decide_review_action(ReviewVerdict::Fail, 2, 2, false, false),
+        decide_review_action(ReviewVerdict::Fail, 2, 2, false, false, None),
         ReviewAction::EscalateHuman
     );
     assert_eq!(
-        decide_review_action(ReviewVerdict::Fail, 3, 2, true, false),
+        decide_review_action(ReviewVerdict::Fail, 3, 2, true, false, None),
         ReviewAction::EscalateHuman
     );
 }
@@ -62,7 +62,7 @@ fn fail_at_budget_limit_escalates() {
 fn fail_with_zero_budget_never_redispatches() {
     // max_redispatch=0 = 关闭自动重派（FAIL 直转人工）。
     assert_eq!(
-        decide_review_action(ReviewVerdict::Fail, 0, 0, false, false),
+        decide_review_action(ReviewVerdict::Fail, 0, 0, false, false, None),
         ReviewAction::EscalateHuman
     );
 }
@@ -70,11 +70,11 @@ fn fail_with_zero_budget_never_redispatches() {
 #[test]
 fn unsure_always_escalates() {
     assert_eq!(
-        decide_review_action(ReviewVerdict::Unsure, 0, 2, false, false),
+        decide_review_action(ReviewVerdict::Unsure, 0, 2, false, false, None),
         ReviewAction::EscalateHuman
     );
     assert_eq!(
-        decide_review_action(ReviewVerdict::Unsure, 5, 2, true, false),
+        decide_review_action(ReviewVerdict::Unsure, 5, 2, true, false, None),
         ReviewAction::EscalateHuman
     );
 }
@@ -85,15 +85,15 @@ fn unsure_always_escalates() {
 fn unlimited_ignores_redispatch_budget() {
     // 预算耗尽（round>=max）甚至 max=0，无限模式下 FAIL 都继续重派。
     assert_eq!(
-        decide_review_action(ReviewVerdict::Fail, 2, 2, false, true),
+        decide_review_action(ReviewVerdict::Fail, 2, 2, false, true, None),
         ReviewAction::Redispatch
     );
     assert_eq!(
-        decide_review_action(ReviewVerdict::Fail, 42, 2, true, true),
+        decide_review_action(ReviewVerdict::Fail, 42, 2, true, true, None),
         ReviewAction::Redispatch
     );
     assert_eq!(
-        decide_review_action(ReviewVerdict::Fail, 0, 0, false, true),
+        decide_review_action(ReviewVerdict::Fail, 0, 0, false, true, None),
         ReviewAction::Redispatch
     );
 }
@@ -102,11 +102,62 @@ fn unlimited_ignores_redispatch_budget() {
 fn unlimited_unsure_redispatches_instead_of_escalating() {
     // 无限模式：UNSURE 带「无法定案」意见继续重派，不转人工。
     assert_eq!(
-        decide_review_action(ReviewVerdict::Unsure, 0, 2, false, true),
+        decide_review_action(ReviewVerdict::Unsure, 0, 2, false, true, None),
         ReviewAction::Redispatch
     );
     assert_eq!(
-        decide_review_action(ReviewVerdict::Unsure, 7, 2, true, true),
+        decide_review_action(ReviewVerdict::Unsure, 7, 2, true, true, None),
+        ReviewAction::Redispatch
+    );
+}
+
+// ---------- 差距分类短路（NB-43：plan_defect 重派无法修复）----------
+
+#[test]
+fn fail_with_plan_defect_escalates_regardless_of_budget() {
+    // 评审自报 gap_kind=plan_defect（输入基线缺席/历史不可证明等重做
+    // 无法修复形态）：有限预算直接升级不烧重派；无限预算**不豁免**
+    // （unlimited 放大重派次数不是无视重派无解，与 FailClassPolicy
+    // Freeze 同哲学）。
+    assert_eq!(
+        decide_review_action(ReviewVerdict::Fail, 0, 2, false, false, Some("plan_defect")),
+        ReviewAction::EscalateHuman
+    );
+    assert_eq!(
+        decide_review_action(ReviewVerdict::Fail, 42, 2, true, true, Some("plan_defect")),
+        ReviewAction::EscalateHuman
+    );
+}
+
+#[test]
+fn plan_defect_only_short_circuits_fail_verdict() {
+    // 短路只咬 FAIL：PASS/UNSURE 带 plan_defect 声明不改变原语义
+    // （UNSURE 照旧转人工/无限重派；防评审误标放大射程）。
+    assert_eq!(
+        decide_review_action(ReviewVerdict::Pass, 0, 2, true, false, Some("plan_defect")),
+        ReviewAction::AutoAccept
+    );
+    assert_eq!(
+        decide_review_action(
+            ReviewVerdict::Unsure,
+            0,
+            2,
+            false,
+            false,
+            Some("plan_defect")
+        ),
+        ReviewAction::EscalateHuman
+    );
+    // 未知/伪造值按 None 处理（白名单只认 plan_defect），照旧走预算决策表。
+    assert_eq!(
+        decide_review_action(
+            ReviewVerdict::Fail,
+            0,
+            2,
+            false,
+            false,
+            Some("worker_screwed_up")
+        ),
         ReviewAction::Redispatch
     );
 }
@@ -2295,6 +2346,7 @@ fn f3_output(verdict: nemesis_board::ReviewVerdict, gap: &str) -> nemesis_board:
         verdict,
         reasons: vec!["测试理由".to_string()],
         gap: gap.to_string(),
+        gap_kind: None,
         experience: None,
         need_evidence: None,
         evidence_request: None,
@@ -2549,6 +2601,7 @@ fn pv(verdict: ReviewVerdict) -> nemesis_board::ReviewOutput {
         verdict,
         reasons: Vec::new(),
         gap: String::new(),
+        gap_kind: None,
         experience: None,
         need_evidence: None,
         evidence_request: None,
@@ -3691,6 +3744,7 @@ fn reasons_skipped_when_gap_carries_details() {
         verdict: nemesis_board::ReviewVerdict::Fail,
         reasons: vec!["锚点失败: [CHECK] re:x — 未命中".into()],
         gap: gap.to_string(),
+        gap_kind: None,
         experience: None,
         need_evidence: None,
         evidence_request: None,
@@ -10768,6 +10822,78 @@ async fn project_llm_pass_completes_and_records_per_parent() {
     );
 }
 
+/// 挂点⑧接管回归锁（真机 run 6 实录）：requirement-dev 自动验收 PASS 时
+/// 流程接管（挂 DeliveryAccept 强人工卡），引擎**不得**直收——completed/
+/// 挂点⑦（phase=completed）/closed（伞单自动完成 + 三件套）全部等人工
+/// 验收通过；结论审计照常落（决策与收口分离）。
+#[tokio::test]
+async fn reqdev_auto_pass_takeover_hangs_card_not_complete() {
+    let (deps, _ws) = review_deps("reqdev-takeover-pass");
+    write_board_config(&deps.home, r#"{"review":{"auto_close_project":true}}"#);
+    let pid = deps
+        .store
+        .create_project(
+            "双层验收接管项目",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_REQUIREMENT_DEV,
+        )
+        .unwrap()
+        .id;
+    let parent = done_top_parent(&deps, pid, "接管项目父单");
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: None,
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("PASS", ""),
+        }),
+    );
+
+    let reviewed = review_project_completion(&deps, pid)
+        .await
+        .expect("项目 PASS 闭环");
+    assert!(reviewed);
+    let project = deps.store.get_project(pid).unwrap();
+    assert_ne!(
+        project.status, "completed",
+        "接管态引擎不得直收 completed（人工完整验收卡在挂）"
+    );
+    assert_ne!(
+        project.phase,
+        nemesis_board::models::ProjectPhase::Completed.as_str(),
+        "接管态流程不得置 phase=completed（等人工验收通过的挂点⑦）"
+    );
+    let pending: Vec<_> = deps
+        .store
+        .list_touchpoints_by_status(nemesis_board::models::TouchpointStatus::Pending)
+        .unwrap()
+        .into_iter()
+        .filter(|tp| tp.kind == nemesis_board::models::TouchpointKind::DeliveryAccept)
+        .collect();
+    assert_eq!(
+        pending.len(),
+        1,
+        "PASS 接管必须恰好挂一张 DeliveryAccept 强人工验收卡"
+    );
+    let carrier = deps.store.get_issue(pending[0].issue_id).unwrap();
+    assert_ne!(
+        carrier.status,
+        nemesis_board::IssueStatus::Done,
+        "验收载体单在人工确认前不得 done"
+    );
+    assert_eq!(
+        decided_word(&deps.store, parent.id).as_deref(),
+        Some("project_complete"),
+        "PASS 决策审计照常落（决策与收口分离）"
+    );
+}
+
 #[tokio::test]
 async fn project_llm_parse_failure_comments_all_parents() {
     let (deps, _ws) = review_deps("project-llm-parsefail");
@@ -11040,6 +11166,131 @@ async fn replay_stuck_reviews_covers_degraded_and_failed_writebacks() {
     assert!(
         parked.contains(&(ParkedKind::Issue, failed.id)),
         "失败写回叶子（dispatch failed + ⛔ Comment）必须重放: {parked:?}"
+    );
+}
+
+/// 重放扫描父单臂实单过滤（NB-31 误发车根修回归锁）：子树全是辅助单
+/// （REQ_DRAFT 起草单等）的 in_review 父单**不得**触发通用收口验收重放
+/// ——NB-23 实录：requirement-dev 进度单等人工 plan_confirm 时被重放
+/// 扫描用「系统自动生成」的通用验收标准评出元级假差距 → 误开返工单
+/// NB-31。镜像 sync_one_parent 的实单过滤语义：辅助子树 = 流程单非收口
+/// 载体，零动作；对照臂（真实 done 子树）照常重放，防过滤过狠。
+#[tokio::test]
+async fn replay_parent_arm_skips_auxiliary_only_subtree() {
+    use nemesis_board::{Actor, IssueStatus, NewIssue, REQ_DRAFT_ORIGIN_TYPE, TaskOrigin};
+    let (deps, _ws) = review_deps("replay-aux-parent");
+
+    let creator = Actor::agent("node-a");
+    // 辅助子树父单（进度单形态）：in_review + 唯一子单 = REQ_DRAFT 起草单
+    // 且已 done。
+    let aux_parent = issue_in_review(
+        &deps.store,
+        "需求方案进度单",
+        "",
+        "（流程载体，等人工确认）",
+    );
+    let aux_child = deps
+        .store
+        .create_issue(NewIssue {
+            title: "方案起草单".to_string(),
+            creator: creator.clone(),
+            parent_issue_id: Some(aux_parent.id),
+            origin: Some(TaskOrigin {
+                origin_type: REQ_DRAFT_ORIGIN_TYPE.to_string(),
+                origin_id: "draft-1".to_string(),
+                origin_meta: Default::default(),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    deps.store
+        .transition_issue(aux_child.id, IssueStatus::InProgress, &creator)
+        .unwrap();
+    deps.store
+        .transition_issue(aux_child.id, IssueStatus::Done, &creator)
+        .unwrap();
+
+    // 对照臂：真实 done 子树父单（业务拆解形态）——照常重放。
+    let real_parent = issue_in_review(&deps.store, "业务父单", "", "（父单验收输入=子单汇总）");
+    let real_child = deps
+        .store
+        .create_issue(NewIssue {
+            title: "业务子单".to_string(),
+            creator: creator.clone(),
+            parent_issue_id: Some(real_parent.id),
+            ..Default::default()
+        })
+        .unwrap();
+    deps.store
+        .transition_issue(real_child.id, IssueStatus::InProgress, &creator)
+        .unwrap();
+    deps.store
+        .transition_issue(real_child.id, IssueStatus::Done, &creator)
+        .unwrap();
+
+    deps.estop.trigger();
+    replay_stuck_reviews(&deps, &[]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if !deps.estop_parked.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let parked = deps.estop_parked.lock().unwrap().clone();
+    assert!(
+        !parked.contains(&(ParkedKind::Parent, aux_parent.id)),
+        "辅助子树父单不得触发收口重放（等的是人工触点不是机器验收）: {parked:?}"
+    );
+    assert!(
+        parked.contains(&(ParkedKind::Parent, real_parent.id)),
+        "真实 done 子树父单照常重放（过滤不得过狠）: {parked:?}"
+    );
+}
+
+/// review_parent_issue 入口 pending 触点闸（NB-31 纵深防御第二层回归锁）：
+/// 父单挂 pending 人工触点（plan_confirm 强人工卡）时自动收口让位——
+/// 任何触发路径（重放/钩子/retrigger）进本函数都被此闸覆盖。触点裁决
+/// （confirm）后闸自然放行。
+#[tokio::test]
+async fn parent_review_yields_to_pending_touchpoint() {
+    use nemesis_board::{NewTouchpoint, TouchpointKind};
+    let (deps, _ws) = review_deps("parent-tp-gate");
+    write_board_config(&deps.home, r#"{"auto_close_parent":true}"#);
+    let parent = issue_in_review(&deps.store, "等人工确认的进度单", "", "（流程载体）");
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: None,
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("PASS", ""),
+        }),
+    );
+    deps.store
+        .create_touchpoint(&NewTouchpoint {
+            issue_id: parent.id,
+            project_id: None,
+            kind: TouchpointKind::PlanConfirm,
+            deadline_ms: 0,
+            payload: r#"{"summary":"方案摘要"}"#.to_string(),
+        })
+        .unwrap();
+
+    let reviewed = review_parent_issue(&deps, parent.id).await.unwrap();
+    assert!(
+        !reviewed,
+        "pending 触点在场时自动收口必须让位（Ok(false) 跳过）"
+    );
+    assert_eq!(
+        deps.store.get_issue(parent.id).unwrap().status,
+        nemesis_board::IssueStatus::InReview,
+        "单据保持 in_review 等人工裁决触点"
+    );
+    assert_eq!(
+        decided_word(&deps.store, parent.id).as_deref(),
+        None,
+        "让位不落任何审计结论"
     );
 }
 
@@ -13426,6 +13677,72 @@ async fn adjudicate_loop_missing_pending_selfheal_no_archive() {
         "S 类挂起不写停车档案（牌永不亮）"
     );
     assert_eq!(decided_word(&deps.store, issue.id), None, "挂起不落审计");
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+/// plan 归因 = 剩余动作是人工重拆解：裁决者落牌不续转（NB-31 隐形根修）。
+/// 此前 plan 臂返回 Ok(note) 被包成 RemedyDispatched（「流程已续转，不落
+/// 档案不落牌」）→ 单据零人工信号（无触点/无 needs_user/无停车档案），
+/// 隐形停 in_review（NB-31 实录：总监裁决后 7+ 小时列表只见「评审中」）。
+/// 现在必须落 director_plan 停车档案 + escalate_human 审计（重放台账守卫
+/// 随之生效）+ 🎩 归因停车评论 + 总监轮次清零。
+#[tokio::test]
+async fn adjudicate_plan_attribution_parks_with_manual_card() {
+    let (deps, ws) = review_deps("adjudicate-plan");
+    let issue = issue_in_review(&deps.store, "总监 plan 归因落牌", "", "## 结论\n交付完成");
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: Some(
+                r#"{"attribution":"plan","feasible":true,"remedy":"任务拆解把端到端事项派给了仅能操作交付工作区的执行轨，请人工重拆解后复评","directives":["人工按正确边界重拆解"],"evidence":"工作链档案显示拆解边界错位（测试）","acceptance":"重拆解后的计划覆盖真实执行边界"}"#.to_string(),
+            ),
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", "差距"),
+        }),
+    );
+    let loop_arc = deps
+        .moderator_loop
+        .read()
+        .clone()
+        .expect("moderator loop 已装配");
+    let exit = director::adjudicate_or_park(
+        &deps,
+        &issue,
+        Some(&loop_arc),
+        "决策表终局（测试）",
+        &Actor::agent("node-a"),
+        "",
+        None,
+    )
+    .await;
+    assert!(
+        matches!(exit, director::AdjudicatedExit::Parked),
+        "plan 归因必须落牌不续转: {exit:?}"
+    );
+    let raw = std::fs::read_to_string(nemesis_board::handoff::handoff_path(&ws, &issue.number))
+        .expect("plan 归因必须落停车档案（人工牌必须亮）");
+    assert!(
+        raw.contains("director_plan"),
+        "停车档案 stop_kind=director_plan: {raw}"
+    );
+    assert_eq!(
+        decided_word(&deps.store, issue.id).as_deref(),
+        Some("escalate_human"),
+        "plan 落牌必须落 escalate_human 审计（重放台账守卫随之生效）"
+    );
+    // 总监轮次记忆清（人工接手重拆解，介入计数作废——同穷尽收口）。
+    let (used, _) =
+        nemesis_board::director_rounds_get(&nemesis_board::director_key_for(&deps.home, issue.id));
+    assert_eq!(used, 0, "plan 停车后总监轮次必须清零");
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains('🎩') && c.content.contains("重拆解")),
+        "停车评论必须点名人工重拆解: {:?}",
+        comments.iter().map(|c| &c.content).collect::<Vec<_>>()
+    );
     let _ = std::fs::remove_dir_all(&deps.home);
 }
 
@@ -16339,6 +16656,7 @@ fn test_review_output(
         verdict,
         reasons,
         gap: gap.to_string(),
+        gap_kind: None,
         experience: None,
         need_evidence: None,
         evidence_request: None,
