@@ -292,13 +292,28 @@ fn default_np_min_tier() -> String {
     "big".to_string()
 }
 
+/// 错误面预览截断（字符边界安全）：取前 `max_bytes` 字节内最近的字符
+/// 边界——直接字节切片在多字节输入上 panic（长度闸先于词表闸的校验门
+/// 错误文案是多字节可达面，BUG-20261216-007）。定义在契约副本模块
+/// （nemesis-plugin 同源字节级复制）——两个 crate 的校验门共用单点。
+pub fn preview_head(s: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// 裸名合法性（`[a-z0-9_-]+`，≤64 字符，非空）。
 pub fn validate_bare_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("裸名为空".to_string());
     }
     if name.chars().count() > 64 {
-        return Err(format!("裸名超长（>64）: {}…", &name[..8.min(name.len())]));
+        return Err(format!(
+            "裸名超长（>64）: {}…",
+            preview_head(name, 8) // BUG-20261216-007：字符边界安全截断
+        ));
     }
     if !name
         .chars()
@@ -575,7 +590,7 @@ pub fn validate_ui_resource_name(name: &str) -> Result<(), String> {
     if name.len() > 256 {
         return Err(format!(
             "UI 资源名超长（>256）: {}…",
-            &name[..8.min(name.len())]
+            preview_head(name, 8) // BUG-20261216-007：字符边界安全截断
         ));
     }
     if name.starts_with('/') || name.ends_with('/') || name.contains('\\') {
