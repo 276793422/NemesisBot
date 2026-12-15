@@ -128,6 +128,20 @@ fn custom_write_failure_reports_err_and_reads_follow_disk() {
     store
         .upsert_custom(entry("keep-me", &[]))
         .expect("基线 upsert 应成功");
+    // BUG-20261215-008：确定性 mtime。热载闸是指纹（custom 文件 mtime）比对；
+    // 原子写 rename 保留写盘时刻 mtime，紧随的 remove+create_dir 在快机上可
+    // 落同一系统时间粒度窗 → 目录 mtime 与旧文件 mtime 相等 = 指纹「未变」
+    // = 热载不触发（CI 复红签名 list=1）。回拨基线文件 mtime 拉开差值，下
+    // 方 list_custom 触发热载把指纹刷成回拨值——随后目录占位的 mtime 必不
+    // 等于它。
+    {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("pricing_custom.json"))
+            .expect("open baseline for mtime backdate");
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .expect("backdate baseline mtime");
+    }
     assert_eq!(store.list_custom().len(), 1);
 
     // 阻断写盘：目标文件本体换成目录 → rename 必失败。
