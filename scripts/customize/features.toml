@@ -302,7 +302,10 @@ default = true
 # 本机 loopback OpenAI 兼容网关经 nemesis-browser 驱动网页聊天站（首个目标
 # DeepSeek），bot 侧 `model add --protocol openai --base http://127.0.0.1:15750`
 # 零改动接入。穿透 nemesisbot（clap 子命令 + nemesis-webchat crate）。关 =
-# 子命令消失、crate 不参与编译。无 dashboard 面（v1 无 WSAPI/前端）。
+# 子命令消失、crate 不参与编译。管理面 = webchat.* WSAPI（M1.5 补）；
+# dashboard「启动web通道」卡片曾随 M1.5 上线，2026-12-15 按插件化拍板摘除
+# （无插件 = 无卡片；回归锁 web/e2e/models-webchat-card-absent.spec.ts），
+# 回装须待插件化恢复批（四态门控）。
 [[feature]]
 id = "webchat"
 label = "网页聊天驱动网关"
