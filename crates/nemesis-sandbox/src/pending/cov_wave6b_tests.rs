@@ -19,15 +19,19 @@ fn walk_entry_cap_early_returns_on_prefilled_out() {
         .collect();
 
     // 目录不存在也无所谓：入口上限检查先于任何 IO。
+    let mut truncated = false;
     walk(
         Path::new(r"Z:\covw6b_missing_root"),
         Path::new(r"Z:\covw6b_missing_root"),
         Path::new(r"C:\Users\x"),
         &mut out,
+        Some(MAX_BOX_FILES),
+        &mut truncated,
     )
     .expect("入口上限早退必须是 Ok");
 
     assert_eq!(out.len(), MAX_BOX_FILES, "早退臂不得增删条目");
+    assert!(truncated, "入口帽早退必须诚实置位截断旗标");
 }
 
 /// real_path 无父目录（盘根）→ 跳过 create_dir_all → copy 因源不存在而

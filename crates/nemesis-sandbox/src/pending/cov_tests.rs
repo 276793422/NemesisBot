@@ -87,11 +87,14 @@ fn walk_surfaces_read_dir_errors_with_context() {
     let bogus = std::env::temp_dir().join(format!("nb_no_such_dir_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&bogus);
     let mut out = Vec::new();
+    let mut truncated = false;
     let err = walk(
         &bogus,
         &bogus,
         std::path::Path::new(r"C:\Users\u"),
         &mut out,
+        None,
+        &mut truncated,
     )
     .expect_err("read_dir on missing root must fail");
     assert!(err.to_string().contains("read_dir"), "{err}");

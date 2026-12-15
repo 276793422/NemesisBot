@@ -198,6 +198,124 @@ fn pending_workspace_scopes_to_workspace_subtree_only() {
     // user/current/ws 在 %USERPROFILE% 下，不在 C:\proj 下 → 排除。
 }
 
+/// BUG-20261215-021 回归锁（Windows 形态：NTFS read_dir 字典序）：枚举帽
+/// （MAX_BOX_FILES=5000）被工作区外镜像子树占满时，工作区写入被无声隐藏
+/// ——旧实现下 `pending_workspace` 返回空 = `sandbox pending` 假报
+/// 「No pending workspace files」、`commit --all` 静默不完整，残留写入随后
+/// 可能被 `sandbox clear` 一并丢弃。同族先例：BUG-8 根修把 read_dir 错误
+/// 臂改 loud（「枚举截断伪装成没有待提交」），帽臂同后果漏网。
+/// containment 面必须完整走盒——工作区外的盒内子树（盒内 exec 的
+/// cargo/npm/浏览器缓存类写入）排在字典序更前（`.aaa` < `.nemesisbot`）
+/// 时不得影响工作区清单完整性。
+#[cfg(windows)]
+#[test]
+fn pending_workspace_full_walk_survives_outside_subtree_dominating_cap() {
+    let tmp = TempDir::new().unwrap();
+    let box_root = tmp.path().join("box");
+    // 工作区外镜像子树：5002 个文件（> 旧帽 5000），字典序排在工作区镜像
+    // 路径之前（`.aaa` < `.nemesisbot`）→ 旧实现帽在到达工作区前收束。
+    let junk = box_root
+        .join("drive")
+        .join("C")
+        .join("Users")
+        .join("u")
+        .join(".aaa");
+    std::fs::create_dir_all(&junk).unwrap();
+    for i in 0..5002usize {
+        std::fs::write(junk.join(format!("junk_{i:05}.bin")), b"j").unwrap();
+    }
+    // 工作区镜像：真实工作区 = C:\Users\u\.nemesisbot\workspace（drive 臂
+    // 映射的字面盘符路径——pending_workspace 只做 starts_with，不需要真实
+    // 存在的 user_profile）。
+    let ws_file = box_root
+        .join("drive")
+        .join("C")
+        .join("Users")
+        .join("u")
+        .join(".nemesisbot")
+        .join("workspace")
+        .join("w.txt");
+    std::fs::create_dir_all(ws_file.parent().unwrap()).unwrap();
+    std::fs::write(&ws_file, b"workspace write").unwrap();
+
+    let up = Path::new(r"C:\Users\u");
+    let ws = PathBuf::from(r"C:\Users\u\.nemesisbot\workspace");
+    let files = pending_workspace(&box_root, &ws, up).unwrap();
+    assert!(
+        files.iter().any(|f| f.real_path.ends_with("w.txt")),
+        "帽被工作区外子树占满时工作区写入必须仍在清单里（got {} 条）",
+        files.len()
+    );
+    assert_eq!(files.len(), 1, "工作区外 junk 不得进清单");
+}
+
+/// BUG-20261215-021 回归锁：帽参数化闸旗标。`Some(n)` 到帽收束时
+/// `truncated` 必须诚实置位（可能还有更多）；`None` 完整走盒恒 false；
+/// `enumerate_box`（粗略面）帽语义不变（5 < 5000 不触帽）。
+#[test]
+fn enumerate_box_capped_truncation_flag_is_honest() {
+    let tmp = TempDir::new().unwrap();
+    let box_root = tmp.path().join("box");
+    for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"] {
+        let p = box_root.join("drive").join("C").join("tmp").join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"x").unwrap();
+    }
+    let up = Path::new(r"C:\Users\x");
+    let (files, truncated) = enumerate_box_capped(&box_root, up, Some(3)).unwrap();
+    assert_eq!(files.len(), 3, "到帽收束");
+    assert!(truncated, "帽截断必须诚实置位");
+    let (files, truncated) = enumerate_box_capped(&box_root, up, None).unwrap();
+    assert_eq!(files.len(), 5, "无帽完整走盒");
+    assert!(!truncated, "无帽恒未截断");
+    let files = enumerate_box(&box_root, up).unwrap();
+    assert_eq!(files.len(), 5, "粗略面帽（5000）未触及时语义不变");
+}
+
+/// BUG-20261215-021 回归锁：双镜像去重（同一 real path 经 user/<marker>
+/// 两个 marker 形态各一份，内容分叉时保留盒内 mtime 最新份——fs::copy
+/// 保留源 mtime，提交结果确定 = 最新版胜出，提交次序不再敏感）。
+#[test]
+fn pending_workspace_dedupes_dual_mirror_keeping_newest() {
+    let tmp = TempDir::new().unwrap();
+    let box_root = tmp.path().join("box");
+    let up = tmp.path().join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    // user/current marker 镜像（旧版，先创建）
+    let old_copy = box_root
+        .join("user")
+        .join("current")
+        .join(".nemesisbot")
+        .join("workspace")
+        .join("dup.txt");
+    std::fs::create_dir_all(old_copy.parent().unwrap()).unwrap();
+    std::fs::write(&old_copy, b"old version").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    // user/<其他 marker> 镜像（新版，后创建 → mtime 更新）
+    let new_copy = box_root
+        .join("user")
+        .join("other-marker")
+        .join(".nemesisbot")
+        .join("workspace")
+        .join("dup.txt");
+    std::fs::create_dir_all(new_copy.parent().unwrap()).unwrap();
+    std::fs::write(&new_copy, b"new version!!").unwrap();
+
+    let ws = up.join(".nemesisbot").join("workspace");
+    let files = pending_workspace(&box_root, &ws, &up).unwrap();
+    assert_eq!(files.len(), 1, "双镜像必须去重为一条（got {:?}）", files);
+    assert!(
+        files[0].box_path.ends_with("other-marker")
+            || files[0]
+                .box_path
+                .to_string_lossy()
+                .contains("other-marker"),
+        "必须保留 mtime 最新的镜像份，got {}",
+        files[0].box_path.display()
+    );
+    assert_eq!(files[0].size, 13, "size 取的是保留份（新版 13 字节）");
+}
+
 #[cfg(windows)]
 #[test]
 fn pending_workspace_results_sorted_by_real_path() {
@@ -272,8 +390,18 @@ fn walk_caps_output_at_max_box_files() {
         std::fs::write(ws.join(format!("f{i:05}.txt")), b"x").unwrap();
     }
     let mut out = Vec::new();
-    walk(&box_root, &box_root, Path::new(r"C:\Users\x"), &mut out).unwrap();
+    let mut truncated = false;
+    walk(
+        &box_root,
+        &box_root,
+        Path::new(r"C:\Users\x"),
+        &mut out,
+        Some(MAX_BOX_FILES),
+        &mut truncated,
+    )
+    .unwrap();
     assert_eq!(out.len(), 5000, "必须恰好在 MAX_BOX_FILES 截断");
+    assert!(truncated, "帽截断必须诚实置位");
 }
 
 #[test]
@@ -283,7 +411,16 @@ fn walk_read_dir_error_propagates_with_context() {
     let not_a_dir = tmp.path().join("file.txt");
     std::fs::write(&not_a_dir, b"x").unwrap();
     let mut out = Vec::new();
-    let err = walk(&not_a_dir, tmp.path(), Path::new(r"C:\Users\x"), &mut out).unwrap_err();
+    let mut truncated = false;
+    let err = walk(
+        &not_a_dir,
+        tmp.path(),
+        Path::new(r"C:\Users\x"),
+        &mut out,
+        None,
+        &mut truncated,
+    )
+    .unwrap_err();
     assert!(format!("{err:#}").contains("read_dir"), "{err:#}");
 }
 
@@ -309,7 +446,15 @@ fn walk_permission_denied_dir_is_skipped_not_fatal() {
     std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
     std::fs::write(&sibling, b"x").unwrap();
     let mut out = Vec::new();
-    let r = walk(tmp.path(), tmp.path(), Path::new(r"C:\Users\x"), &mut out);
+    let mut truncated = false;
+    let r = walk(
+        tmp.path(),
+        tmp.path(),
+        Path::new(r"C:\Users\x"),
+        &mut out,
+        None,
+        &mut truncated,
+    );
     // 清理：owner 恒可改 DACL——移除 deny ACE 再删
     let _ = std::process::Command::new("icacls")
         .arg(&denied)

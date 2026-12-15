@@ -13,6 +13,7 @@
 //! are never offered for commit — the user only ever sees their own workspace
 //! writes, never the contained damage. See sandboxie-integration plan.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -49,18 +50,42 @@ pub fn real_path_for_box(box_path: &Path, box_root: &Path, user_profile: &Path) 
 }
 
 /// Walk the box virtual FS, returning every mirrored real file (no filter).
+/// 粗略面形态（帽 [`MAX_BOX_FILES`]，截断无信号）——containment 面
+/// （[`pending_workspace`]）走 [`enumerate_box_capped`] 完整形态，勿用本函数。
 pub fn enumerate_box(box_root: &Path, user_profile: &Path) -> Result<Vec<PendingFile>> {
+    Ok(enumerate_box_capped(box_root, user_profile, Some(MAX_BOX_FILES))?.0)
+}
+
+/// 走盒枚举（帽参数化）。`Some(n)` = 粗略面封顶（状态展示/防极端子树），
+/// `None` = 完整走盒。`truncated` = 走盒因帽提前收束（**可能还有更多**——
+/// 诚实信号；无帽恒 false）。
+pub fn enumerate_box_capped(
+    box_root: &Path,
+    user_profile: &Path,
+    cap: Option<usize>,
+) -> Result<(Vec<PendingFile>, bool)> {
     let mut out = Vec::new();
+    let mut truncated = false;
     if !box_root.exists() {
-        return Ok(out);
+        return Ok((out, truncated));
     }
-    walk(box_root, box_root, user_profile, &mut out)?;
-    Ok(out)
+    walk(
+        box_root,
+        box_root,
+        user_profile,
+        &mut out,
+        cap,
+        &mut truncated,
+    )?;
+    Ok((out, truncated))
 }
 
 /// Maximum files to enumerate. Prevents slowness when the box has huge subtrees
 /// (e.g. cargo build output, browser caches). The user can browse beyond this
-/// via explorer (the 打开沙箱 button).
+/// via explorer (the 打开沙盒 button). **粗略面封顶 only**——containment 面
+/// （[`pending_workspace`]）必须完整走盒：帽截断会让工作区写入被无声隐藏
+/// （假「No pending」/ `commit --all` 静默不完整——BUG-20261215-021，同
+/// BUG-8「枚举截断伪装成没有待提交」族，read_dir 错误臂已修、帽臂漏网）。
 const MAX_BOX_FILES: usize = 5000;
 
 fn walk(
@@ -68,8 +93,11 @@ fn walk(
     box_root: &Path,
     user_profile: &Path,
     out: &mut Vec<PendingFile>,
+    cap: Option<usize>,
+    truncated: &mut bool,
 ) -> Result<()> {
-    if out.len() >= MAX_BOX_FILES {
+    if cap.is_some_and(|c| out.len() >= c) {
+        *truncated = true;
         return Ok(());
     }
     let rd = match std::fs::read_dir(dir) {
@@ -88,7 +116,8 @@ fn walk(
         Err(e) => return Err(e).with_context(|| format!("read_dir {}", dir.display())),
     };
     for entry in rd {
-        if out.len() >= MAX_BOX_FILES {
+        if cap.is_some_and(|c| out.len() >= c) {
+            *truncated = true;
             return Ok(());
         }
         let entry = entry?;
@@ -101,7 +130,7 @@ fn walk(
             continue;
         }
         if ft.is_dir() {
-            walk(&path, box_root, user_profile, out)?;
+            walk(&path, box_root, user_profile, out, cap, truncated)?;
         } else if let Some(real) = real_path_for_box(&path, box_root, user_profile) {
             let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
             out.push(PendingFile {
@@ -118,6 +147,19 @@ fn walk(
 /// the user is allowed to commit). `user_profile` is %USERPROFILE% (for the
 /// user/ mapping).
 ///
+/// **完整走盒（无帽）**（BUG-20261215-021）：containment 语义 = 用户看到
+/// 全部自己的工作区写入——帽截断会把字典序靠后的工作区写入无声隐藏（假
+/// 「No pending」/ `commit --all` 静默不完整，残留写入随后可能被
+/// `sandbox clear` 一并丢弃）。盒内工作区外子树（盒内 exec 的 cargo/npm/
+/// 浏览器缓存类写入）再大也只影响走盒耗时（read_dir 线性，秒级），不影响
+/// 清单完整性。
+///
+/// **双镜像去重**：同一 real path 可经 `user/<marker>/<rest>` 与
+/// `drive/<L>/<rest>` 两个盒内镜像形态各出现一份（写路径解析形态决定落点；
+/// 同 marker 族多形态同理），两次写经不同形态时内容可能分叉。去重保留盒内
+/// mtime 最新的一份（`fs::copy` 保留源 mtime → 提交结果确定 = 最新版胜出，
+/// 提交次序不再敏感）。
+///
 /// NOTE: comparison is a raw case-sensitive `starts_with` on the constructed
 /// real path — the real paths share the workspace's root + case (both derive
 /// from the same system env), so this is correct for the common case. Symlink /
@@ -127,11 +169,29 @@ pub fn pending_workspace(
     workspace_real: &Path,
     user_profile: &Path,
 ) -> Result<Vec<PendingFile>> {
-    let all = enumerate_box(box_root, user_profile)?;
-    let mut filtered: Vec<PendingFile> = all
-        .into_iter()
-        .filter(|f| f.real_path.starts_with(workspace_real))
-        .collect();
+    let (all, _truncated) = enumerate_box_capped(box_root, user_profile, None)?;
+    let mut newest: HashMap<
+        PathBuf,
+        (PendingFile, Option<std::time::SystemTime>),
+    > = HashMap::new();
+    for f in all {
+        if !f.real_path.starts_with(workspace_real) {
+            continue;
+        }
+        let mtime = std::fs::metadata(&f.box_path).and_then(|m| m.modified()).ok();
+        match newest.get_mut(&f.real_path) {
+            Some((old, old_mtime)) => {
+                if mtime > *old_mtime {
+                    *old = f;
+                    *old_mtime = mtime;
+                }
+            }
+            None => {
+                newest.insert(f.real_path.clone(), (f, mtime));
+            }
+        }
+    }
+    let mut filtered: Vec<PendingFile> = newest.into_values().map(|(f, _)| f).collect();
     filtered.sort_by(|a, b| a.real_path.cmp(&b.real_path));
     Ok(filtered)
 }
