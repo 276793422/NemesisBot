@@ -154,13 +154,25 @@ impl AsyncExecTool {
     }
 
     /// Extract process name from a command string.
+    ///
+    /// BUG-20261216-009：首字符引号 = 可执行体是带空格路径的引号 token
+    /// （引号存在的唯一理由）——整段取到闭引号，不被空白劈开；残缺形态
+    /// （无闭引号）回落首词。此前顶部 trim_matches 剥引号后按空白劈开，
+    /// "C:\Program Files\app.exe" 的首词落在 "C:\Program"（stem "Program"）
+    /// ——活性复检查错误镜像名，成功启动被误报「exited quickly」。
     fn extract_process_name(command: &str) -> String {
-        let trimmed = command.trim().trim_matches('"');
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.is_empty() {
+        let trimmed = command.trim();
+        let exec_name = if let Some(rest) = trimmed.strip_prefix('"') {
+            match rest.find('"') {
+                Some(i) => &rest[..i],
+                None => rest.split_whitespace().next().unwrap_or(""),
+            }
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        };
+        if exec_name.is_empty() {
             return String::new();
         }
-        let exec_name = parts[0];
         let name = std::path::Path::new(exec_name)
             .file_stem()
             .and_then(|s| s.to_str())

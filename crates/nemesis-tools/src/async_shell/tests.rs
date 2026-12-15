@@ -135,19 +135,31 @@ fn test_extract_process_name_various() {
         "python"
     );
     assert_eq!(AsyncExecTool::extract_process_name("code ."), "code");
-    // Quoted path with spaces: first token after quote stripping is "C:\Program" (split by space)
-    // Windows Path 语义：`\` 是分隔符 → file_stem("C:\Program") = "Program"。
-    // Linux 上 `\` 是普通字符 → stem 保持整个 token（文档化平台差异，
-    // 远端首跑暴露）。
+    // BUG-20261216-009：带空格引号路径（引号存在的唯一理由）——此前顶部
+    // trim_matches 剥引号后 split_whitespace 把路径劈开（首词 "C:\Program"
+    // → stem "Program"，查询错误镜像名 = 活性复检恒 miss → 成功启动被
+    // 误报「exited quickly」）。旧断言把该缺陷钉成契约（「文档化平台
+    // 差异」）；修后引号首 token 整段取到闭引号。正斜杠形态让 stem 断言
+    // 跨平台一致（分隔符差异是 Path 层的合法差异，空白劈开才是缺陷）。
+    assert_eq!(
+        AsyncExecTool::extract_process_name("\"C:/Program Files/app.exe\""),
+        "app"
+    );
+    assert_eq!(
+        AsyncExecTool::extract_process_name("\"C:/Program Files/app.exe\" --flag"),
+        "app",
+        "引号首 token + 尾参数形态"
+    );
+    // 残缺引号（无闭引号）——回落首词不猜更多。
+    assert_eq!(
+        AsyncExecTool::extract_process_name("\"C:/app.exe --flag"),
+        "app"
+    );
+    // Windows 反斜杠原生形态同语义。
     if cfg!(windows) {
         assert_eq!(
             AsyncExecTool::extract_process_name("\"C:\\Program Files\\app.exe\""),
-            "Program"
-        );
-    } else {
-        assert_eq!(
-            AsyncExecTool::extract_process_name("\"C:\\Program Files\\app.exe\""),
-            "C:\\Program"
+            "app"
         );
     }
 }
