@@ -110,7 +110,7 @@ fn stored_full_chain_value_lands_in_vault() {
             "connector/test-conn/api_key",
         )
         .unwrap();
-        assert_eq!(resolved, SECRET);
+        assert_eq!(resolved.as_str(), SECRET);
     });
 }
 

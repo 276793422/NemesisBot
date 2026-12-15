@@ -770,7 +770,9 @@ impl SecretResolver for VaultPluginSecrets {
     fn resolve(&self, alias: &str) -> Option<String> {
         let bare = alias.strip_prefix("vault:").unwrap_or(alias);
         match crate::security::vault_runtime::resolve_alias_at(&self.vault_path, bare) {
-            Ok(v) => Some(v),
+            // Zeroizing 在此边界解包（副本进 WASM 宿主帧 secret 面，释放
+            // 时点由 secure-alloc 兜底擦零）。
+            Ok(v) => Some(v.as_str().to_string()),
             Err(e) => {
                 tracing::warn!(alias = %bare, error = %e, "[WasmPlugin] 凭据解析失败");
                 None

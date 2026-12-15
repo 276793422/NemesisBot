@@ -892,7 +892,9 @@ impl Cluster {
         // 拒绝启动（宁可没有 RPC，不可无认证 RPC）。日志带补救指引。
         let token = match nemesis_config::resolve_secret_field(&token, "config.cluster.json token")
         {
-            Ok(t) => t,
+            // Zeroizing 在此边界解包复制（RPC auth token 持有形态 String；
+            // 释放时点由 secure-alloc 兜底擦零）。
+            Ok(t) => t.as_str().to_string(),
             Err(e) => {
                 self.rpc_reference_broken.store(true, Ordering::SeqCst);
                 tracing::error!(

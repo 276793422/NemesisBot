@@ -120,7 +120,7 @@ fn slot_reference_rewritten() {
     let _g = VAULT_SLOT_LOCK.lock();
     nemesis_config::set_global_vault_resolver(std::sync::Arc::new(|alias| {
         if alias == "known" {
-            Ok("REAL-SECRET".to_string())
+            Ok(zeroize::Zeroizing::new("REAL-SECRET".to_string()))
         } else {
             Err(format!("别名不存在: {alias}"))
         }
@@ -181,7 +181,7 @@ fn object_slot_leaves_rewritten() {
     let _g = VAULT_SLOT_LOCK.lock();
     nemesis_config::set_global_vault_resolver(std::sync::Arc::new(|alias| {
         if alias == "known" {
-            Ok("REAL-SECRET".to_string())
+            Ok(zeroize::Zeroizing::new("REAL-SECRET".to_string()))
         } else {
             Err(format!("别名不存在: {alias}"))
         }
@@ -228,7 +228,7 @@ fn web_fetch_declares_headers_slot() {
     let _g = VAULT_SLOT_LOCK.lock();
     nemesis_config::set_global_vault_resolver(std::sync::Arc::new(|alias| {
         if alias == "known" {
-            Ok("REAL-SECRET".to_string())
+            Ok(zeroize::Zeroizing::new("REAL-SECRET".to_string()))
         } else {
             Err(format!("别名不存在: {alias}"))
         }
@@ -254,8 +254,8 @@ fn web_fetch_declares_headers_slot() {
 fn env_slot_rewritten_and_secrets_collected() {
     let _g = VAULT_SLOT_LOCK.lock();
     nemesis_config::set_global_vault_resolver(std::sync::Arc::new(|alias| match alias {
-        "known" => Ok("REAL-SECRET".to_string()),
-        "known2" => Ok("REAL-SECRET-2".to_string()),
+        "known" => Ok(zeroize::Zeroizing::new("REAL-SECRET".to_string())),
+        "known2" => Ok(zeroize::Zeroizing::new("REAL-SECRET-2".to_string())),
         _ => Err(format!("别名不存在: {alias}")),
     }));
     let tool = SlotTool::new(vec!["env"]);
@@ -426,7 +426,7 @@ async fn loop_masks_vault_secret_in_ok_result() {
     let _g = VAULT_SLOT_LOCK.lock();
     nemesis_config::set_global_vault_resolver(std::sync::Arc::new(|alias| {
         if alias == "leak-test-alias" {
-            Ok(SECRET.to_string())
+            Ok(zeroize::Zeroizing::new(SECRET.to_string()))
         } else {
             Err(format!("别名不存在: {alias}"))
         }
@@ -480,7 +480,7 @@ async fn loop_masks_vault_secret_in_err_result() {
     let _g = VAULT_SLOT_LOCK.lock();
     nemesis_config::set_global_vault_resolver(std::sync::Arc::new(|alias| {
         if alias == "leak-test-alias" {
-            Ok(SECRET.to_string())
+            Ok(zeroize::Zeroizing::new(SECRET.to_string()))
         } else {
             Err(format!("别名不存在: {alias}"))
         }
@@ -584,7 +584,7 @@ async fn loop_injects_truth_but_events_carry_alias_only() {
     let _g = VAULT_SLOT_LOCK.lock();
     nemesis_config::set_global_vault_resolver(std::sync::Arc::new(|alias| {
         if alias == "leak-test-alias" {
-            Ok(SECRET.to_string())
+            Ok(zeroize::Zeroizing::new(SECRET.to_string()))
         } else {
             Err(format!("别名不存在: {alias}"))
         }
@@ -868,7 +868,7 @@ async fn card_recovery_stored_reinjects_full_args() {
         let store = store.clone();
         nemesis_config::set_global_vault_resolver(std::sync::Arc::new(move |alias| {
             if store.lock().unwrap().contains(alias) {
-                Ok(SECRET.to_string())
+                Ok(zeroize::Zeroizing::new(SECRET.to_string()))
             } else {
                 Err(format!("别名不存在: {alias}"))
             }

@@ -132,7 +132,8 @@ pub(crate) fn resolved_env(env: &[String]) -> Vec<(String, String)> {
             continue; // 校验已保证有 '='；防御臂
         };
         match nemesis_config::resolve_secret_field(v.trim(), &format!("mcp.env.{}", k.trim())) {
-            Ok(value) => out.push((k.trim().to_string(), value)),
+            // Zeroizing 在此边界解包（副本释放时点由 secure-alloc 兜底擦零）。
+            Ok(value) => out.push((k.trim().to_string(), value.as_str().to_string())),
             Err(e) => {
                 tracing::error!("[mcp] env {k}: 引用解析失败: {e}（变量未注入）");
             }

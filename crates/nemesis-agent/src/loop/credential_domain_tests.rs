@@ -137,7 +137,7 @@ fn resolver_for(alias: &str) {
     let alias = alias.to_string();
     nemesis_config::set_global_vault_resolver(std::sync::Arc::new(move |a| {
         if a == alias {
-            Ok(SECRET.to_string())
+            Ok(zeroize::Zeroizing::new(SECRET.to_string()))
         } else {
             Err(format!("别名不存在: {a}"))
         }

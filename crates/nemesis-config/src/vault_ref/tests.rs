@@ -50,13 +50,13 @@ fn resolver_receives_alias_and_resolves() {
     set_global_vault_resolver(Arc::new(move |alias| {
         counter.fetch_add(1, Ordering::SeqCst);
         if alias == "good" {
-            Ok("secret-value".into())
+            Ok(Zeroizing::new("secret-value".to_string()))
         } else {
             Err(format!("别名不存在: {alias}"))
         }
     }));
     let got = resolve_vault_reference("vault:good").unwrap().unwrap();
-    assert_eq!(got, "secret-value");
+    assert_eq!(got.as_str(), "secret-value");
     let err = resolve_vault_reference("vault:bad").unwrap().unwrap_err();
     assert!(err.contains("不存在"));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -70,7 +70,9 @@ fn secret_field_env_branch() {
     // edition 2024：env 变动是 unsafe（credentials/tests.rs 同款）。
     unsafe { std::env::set_var("NEMESISBOT_TEST_VAULT_VAR", "env-value") };
     assert_eq!(
-        resolve_secret_field("env:NEMESISBOT_TEST_VAULT_VAR", "test.field").unwrap(),
+        resolve_secret_field("env:NEMESISBOT_TEST_VAULT_VAR", "test.field")
+            .unwrap()
+            .as_str(),
         "env-value"
     );
     unsafe { std::env::set_var("NEMESISBOT_TEST_VAULT_EMPTY", "") };
@@ -90,18 +92,25 @@ fn secret_field_vault_and_literal() {
     let _c = Cleanup;
     set_global_vault_resolver(Arc::new(|alias| {
         if alias == "k" {
-            Ok("v".into())
+            Ok(Zeroizing::new("v".to_string()))
         } else {
-            Err("nope".into())
+            Err("nope".to_string())
         }
     }));
-    assert_eq!(resolve_secret_field("vault:k", "test.field").unwrap(), "v");
+    assert_eq!(
+        resolve_secret_field("vault:k", "test.field")
+            .unwrap()
+            .as_str(),
+        "v"
+    );
     let err = resolve_secret_field("vault:missing", "test.field")
         .unwrap_err()
         .to_string();
     assert!(err.contains("test.field"), "错误应带字段上下文: {err}");
     assert_eq!(
-        resolve_secret_field("sk-literal-123", "test.field").unwrap(),
+        resolve_secret_field("sk-literal-123", "test.field")
+            .unwrap()
+            .as_str(),
         "sk-literal-123"
     );
 }

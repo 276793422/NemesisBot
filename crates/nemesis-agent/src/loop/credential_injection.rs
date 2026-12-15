@@ -249,7 +249,9 @@ const CREDENTIAL_REF_INVALID_MSG: &str =
 fn resolve_slot_value(field: &str, slot: &mut String) -> Result<(), CredentialInjectionError> {
     if let Some(resolved) = nemesis_config::resolve_vault_reference(slot) {
         match resolved {
-            Ok(secret) => *slot = secret,
+            // Zeroizing 在此边界解包复制进槽位（工具入参 String；释放时点由
+            // secure-alloc 兜底）；包装副本 drop 即擦。
+            Ok(secret) => *slot = secret.as_str().to_string(),
             Err(e) => {
                 let alias = slot
                     .strip_prefix(nemesis_config::VAULT_PREFIX)

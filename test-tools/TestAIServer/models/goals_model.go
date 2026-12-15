@@ -45,7 +45,7 @@ func (m *TestAIGoals) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	switch last.Role {
 	case "tool":
 		return m.toolTurn(last.Content)

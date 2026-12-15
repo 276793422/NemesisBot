@@ -37,7 +37,7 @@ func (m *TestAI80) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return "no messages"
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	// Tool-result rounds: react to exec / read_file results by their markers.
 	// Marker strings must match the Rust side exactly:
@@ -134,7 +134,7 @@ func (m *TestAI21) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	// After the 3 tool results are appended the loop makes one more call whose
 	// last message is a tool result — terminal reply.
@@ -196,7 +196,7 @@ func (m *TestAI90) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return "no messages"
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	if last.Role == "user" && strings.Contains(last.Content, "<MEM_CHECK>") {
 		for _, msg := range messages {
 			if strings.Contains(msg.Content, "# Memory Context") {
@@ -231,7 +231,7 @@ func (m *TestAI91) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	if last.Role == "tool" {
 		c := strings.ToLower(last.Content)
 		if strings.Contains(c, "done") || strings.Contains(c, "cli_probe.txt") {
@@ -321,13 +321,13 @@ func NewTestAI92() *TestAI92 { return &TestAI92{} }
 func (m *TestAI92) Name() string { return "testai-9.2" }
 
 func (m *TestAI92) Process(messages []Message) string {
-	for len(messages) > 0 && messages[len(messages)-1].Role == "system" {
+	for len(messages) > 0 && LastBusinessMessage(messages).Role == "system" {
 		messages = messages[:len(messages)-1]
 	}
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	if last.Role == "tool" {
 		// Turn 1's slow tool round completed with nothing injected after it.
 		return "B5_TURN1_DONE"
@@ -382,7 +382,7 @@ func (m *TestAI85) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	if last.Role == "tool" {
 		return "TOOL_DRIVE_DONE"
 	}
@@ -559,8 +559,10 @@ func (m *TestAILenBreak) Delay() time.Duration { return 0 }
 func (m *TestAILenBreak) Process(messages []Message) string {
 	// 倒序找最后一条 user 消息：continue 提示是最新 user 轮（系统/assistant
 	// 历史消息不参与判定——主循环每轮注入的时间 system 消息不影响）。
+	// F1 快照恒尾：跳过快照消息（f1_snapshot_compat 同族纪律），否则首条
+	// user 恒是快照、续写轮判定永假。
 	for i := len(messages) - 1; i >= 0; i-- {
-		if messages[i].Role != "user" {
+		if messages[i].Role != "user" || IsSnapshotMessage(messages[i].Content) {
 			continue
 		}
 		if strings.Contains(messages[i].Content, "Output limit reached") {
@@ -693,7 +695,7 @@ func (m *TestAIMail) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	// Tool result round → next step or terminal verdict.
 	if last.Role == "tool" {
@@ -796,7 +798,7 @@ func (m *TestAILearn) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	garbage := strings.Contains(last.Content, "<LEARN_GARBAGE>")
 	if garbage {

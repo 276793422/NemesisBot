@@ -57,6 +57,7 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -3912,6 +3913,7 @@ dependencies = [
  "which",
  "windows-sys 0.59.0",
  "winreg 0.55.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -4095,6 +4097,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -4407,6 +4410,7 @@ dependencies = [
  "uuid",
  "which",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]
@@ -4619,6 +4623,7 @@ dependencies = [
  "uuid",
  "walkdir",
  "windows-sys 0.59.0",
+ "zeroize",
  "zip",
 ]
 
@@ -4893,6 +4898,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.59.0",
  "wiremock",
+ "zeroize",
  "zip",
 ]
 
@@ -5108,6 +5114,7 @@ dependencies = [
  "windows-sys 0.59.0",
  "winresource",
  "wiremock",
+ "zeroize",
  "zip",
 ]
 

@@ -77,7 +77,7 @@ fn reload_patch_writes_vault_ref_and_rebuilds() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     nemesis_config::set_global_vault_resolver(std::sync::Arc::new(|alias| {
-        Ok(format!("RESOLVED:{alias}"))
+        Ok(zeroize::Zeroizing::new(format!("RESOLVED:{alias}")))
     }));
     let home = unique_home("patch");
     write_config(&home, "sk-plain");

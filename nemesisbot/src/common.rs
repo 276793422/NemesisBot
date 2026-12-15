@@ -893,7 +893,8 @@ pub fn try_respawn_detached() -> bool {
 /// 引用字符串本身当值用。
 pub fn resolve_secret_or_empty(raw: &str, field: &str) -> String {
     match nemesis_config::resolve_secret_field(raw, field) {
-        Ok(v) => v,
+        // Zeroizing 在此边界解包（副本释放时点由 secure-alloc 兜底擦零）。
+        Ok(v) => v.as_str().to_string(),
         Err(e) => {
             tracing::error!("[vault] {field}: 引用解析失败: {e}");
             String::new()
@@ -914,7 +915,8 @@ pub fn resolve_secret_or_empty(raw: &str, field: &str) -> String {
 /// [`resolve_secret_or_empty`]——空值只会让出站失败，天然 fail-closed。
 pub fn resolve_auth_token_or_random(raw: &str, field: &str) -> String {
     match nemesis_config::resolve_secret_field(raw, field) {
-        Ok(v) => v,
+        // Zeroizing 在此边界解包（副本释放时点由 secure-alloc 兜底擦零）。
+        Ok(v) => v.as_str().to_string(),
         Err(e) => {
             let throwaway = uuid::Uuid::new_v4().to_string();
             tracing::error!(

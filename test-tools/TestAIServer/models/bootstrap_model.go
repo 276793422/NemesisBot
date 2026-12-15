@@ -39,7 +39,7 @@ func (m *TestAIBootstrap) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	switch last.Role {
 	case "user":
 		// 首轮（goal）：先检索源里有什么（自举第一步 = 发现）。

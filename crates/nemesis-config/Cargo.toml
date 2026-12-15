@@ -16,6 +16,8 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 parking_lot = { workspace = true }
 dirs = { workspace = true }
+# vault 内存擦除（2026-12-14）：resolver trait 边界的 Zeroizing<String>
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

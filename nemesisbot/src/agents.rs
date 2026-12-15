@@ -966,5 +966,8 @@ pub fn resolve_agent_credential(
     name: &str,
 ) -> Result<String, String> {
     let vp = nemesis_path::resolve_vault_path_in_workspace(workspace);
+    // Zeroizing 在此边界解包（副本去向 agent credential_refs 注入，释放
+    // 时点由 secure-alloc 兜底擦零）。
     crate::security::vault_runtime::resolve_alias_at(&vp, &format!("agent/{agent_id}/{name}"))
+        .map(|s| s.as_str().to_string())
 }

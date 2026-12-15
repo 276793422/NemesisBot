@@ -214,9 +214,14 @@ x509-cert = { version = "0.2", default-features = false, features = ["std"] }
 der = { version = "0.7", features = ["alloc", "oid"] }
 # v4 CMS SignedData（Authenticode 对齐，S0-6 选型：builder + 类型化后处理，纯 Rust）
 cms = { version = "0.2", features = ["builder"] }
-aes-gcm = "0.10"
+# 凭据 vault（2026-09-22 P0）：AES-256-GCM 条目加密（zeroize feature = AEAD
+# 展开 key schedule ZeroizeOnDrop，内存擦除批 2026-12-14）
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 # 凭据 vault（2026-09-22 P0）：argon2id 口令派生 KEK（Linux/headless 模式）
 argon2 = "0.5"
+# vault 内存擦除（2026-12-14）：Zeroizing RAII + volatile 覆写原语
+#（已在依赖树由 aes-gcm/argon2 传递引入，本行是显式声明——直接使用需各 crate 自行声明）
+zeroize = "1.9"
 rand = "0.8"
 
 # 二进制分析（紫微 M3 配置期引擎；MIT，取证 2026-10-22）

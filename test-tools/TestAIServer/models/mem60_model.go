@@ -51,7 +51,7 @@ func (m *TestAI60) Process(messages []Message) string {
 		return "好的，我知道了"
 	}
 
-	lastMsgObj := messages[len(messages)-1]
+	lastMsgObj := LastBusinessMessage(messages)
 	content := lastMsgObj.Content
 
 	// Handle tool result (second round)

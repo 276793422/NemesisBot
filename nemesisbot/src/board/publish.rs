@@ -1095,7 +1095,8 @@ fn resolve_issue_title(store: &BoardStore, task_id: &str) -> Option<String> {
 fn publish_credentials(workspace: &Path, alias: &str, owner: &str) -> Option<(String, String)> {
     let vault_path = nemesis_path::resolve_vault_path_in_workspace(workspace);
     match crate::security::vault_runtime::resolve_alias_at(&vault_path, alias) {
-        Ok(pat) if !pat.trim().is_empty() => Some((owner.to_string(), pat)),
+        // Zeroizing 在此边界解包（副本进 git push 凭据，secure-alloc 兜底擦零）。
+        Ok(pat) if !pat.trim().is_empty() => Some((owner.to_string(), pat.as_str().to_string())),
         _ => None,
     }
 }

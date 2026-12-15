@@ -25,6 +25,7 @@ default = [
     "pricing-embed", "verify", "web-static", "lsp", "browser",
     "checkpoint-git", "image-process", "history-search", "usage-store", "taskstore-sqlite",
     "events", "loop", "goals", "mail", "tiangong", "webchat",
+    "secure-alloc",
 ]
 # 安全合规增强包总开关（批 0 编译裁剪，2026-12-06；**默认关 opt-in**——当晚
 # 用户拍板把批 0 的默认态 A（默认全量带安全）翻转：正常编译与 IoT/定制编译
@@ -250,9 +251,15 @@ checkpoint-git = ["nemesis-agent/checkpoint-git", "nemesis-board/checkpoint-git"
 image-process = ["nemesis-agent/image-process"]
 history-search = ["nemesis-agent/history-search", "nemesis-web/history-search"]
 
+# 全局擦零分配器（vault 内存擦除五层，2026-12-14）：dealloc 前 volatile
+# 覆写零——堆上所有释放块（config api_key / reqwest / serde 三方残留）
+# free 时点兜底擦零。安全默认开；IoT 极小构建可关（换极小 free 开销）。
+
 # git-https（2026-11-04 repo_sync 批）：git2/libgit2 https 传输（repo_sync/
 # publish 推送 https URL）。默认关（http 开箱即用）；Android/iotsmall 不开。
 git-https = ["nemesis-board/git-https"]
+
+secure-alloc = []
 
 # SQLite 用量账本（nemesis-data 的 rusqlite bundled ~1MB，iotsmall 里最后
 # 一个 SQLite 来源；history-search 只拆 FTS 检索面）。关 = DataStore 空账本
@@ -392,6 +399,8 @@ nemesis-eval-proxy = { workspace = true, optional = true }
 serde_yaml = { workspace = true }
 # 凭据 vault CLI（P0）：隐藏输入 secret/口令（全库首个隐藏输入依赖，不回显）
 rpassword = "7"
+# vault 内存擦除（2026-12-14）：口令/别名解析面的 Zeroizing RAII
+zeroize = { workspace = true }
 regex = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }

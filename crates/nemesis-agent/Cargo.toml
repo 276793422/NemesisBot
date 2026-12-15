@@ -160,6 +160,8 @@ tracing-subscriber = { workspace = true }
 # behind nemesis-memory's `test-fixture` feature.
 nemesis-memory = { workspace = true, features = ["test-fixture"] }
 tempfile = "3"
+# vault 内存擦除（2026-12-14）：测试桩解析器构造 Zeroizing<String>
+zeroize = { workspace = true }
 
 # U20 history_search 家族测试目标（2026-10-24 N3，外评补口）：裸引用
 # `nemesis_agent::history_search`（#[cfg(feature = "history-search")] 模块）

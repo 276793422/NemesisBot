@@ -28,6 +28,8 @@ tokio = { workspace = true, features = ["test-util", "macros"] }
 tempfile = "3"
 wiremock = "0.6"
 tracing-subscriber = { workspace = true }
+# vault 内存擦除（2026-12-14）：测试解析器闭包构造 Zeroizing<String>
+zeroize = { workspace = true }
 
 [lints]
 workspace = true

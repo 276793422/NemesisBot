@@ -109,9 +109,12 @@ impl ModuleHandler for VaultHandler {
     ) -> Result<Option<serde_json::Value>, String> {
         // 口令来源与 CLI/网关解析器同源（进程 env）；显式传参进各辅助函数，
         // 测试可注入固定口令不碰进程 env。
+        // Zeroizing 包装：本地副本 drop 即 volatile 擦零（env 块原件 OS 持
+        // 有，软件不可擦——诚实边界，见 PLAN「内存形态④」）。
         let passphrase = std::env::var("NEMESISBOT_VAULT_PASSPHRASE")
             .ok()
-            .filter(|p| !p.is_empty());
+            .filter(|p| !p.is_empty())
+            .map(zeroize::Zeroizing::new);
         match cmd {
             "status" => {
                 let path = vault_path(ctx)?;
@@ -119,7 +122,8 @@ impl ModuleHandler for VaultHandler {
                     return Ok(Some(serde_json::json!({ "exists": false })));
                 }
                 let mut store = open_store(&path)?;
-                let unlocked = try_unlock(&mut store, passphrase.as_deref()).is_ok();
+                let unlocked =
+                    try_unlock(&mut store, passphrase.as_ref().map(|p| p.as_str())).is_ok();
                 Ok(Some(serde_json::json!({
                     "exists": true,
                     "mode": store.mode().to_string(),
@@ -138,7 +142,8 @@ impl ModuleHandler for VaultHandler {
                 let mut store = open_store(&path)?;
                 // 元数据是明文，锁定也能列；仍尽量解锁，把真实解锁状态报给
                 // 前端（锁定提示横幅用）。
-                let unlocked = try_unlock(&mut store, passphrase.as_deref()).is_ok();
+                let unlocked =
+                    try_unlock(&mut store, passphrase.as_ref().map(|p| p.as_str())).is_ok();
                 let entries: Vec<serde_json::Value> = store
                     .list()
                     .into_iter()
@@ -175,10 +180,10 @@ impl ModuleHandler for VaultHandler {
                 let mut store = if path.exists() {
                     // 写路径必须真解锁——set 需要 DEK；锁死 = 诚实报错带指引。
                     let mut s = open_store(&path)?;
-                    try_unlock(&mut s, passphrase.as_deref())?;
+                    try_unlock(&mut s, passphrase.as_ref().map(|p| p.as_str()))?;
                     s
                 } else {
-                    create_fresh(&path, passphrase.as_deref())?
+                    create_fresh(&path, passphrase.as_ref().map(|p| p.as_str()))?
                 };
                 let existed = store.aliases().iter().any(|a| a == &alias);
                 if existed && !force {
@@ -244,12 +249,15 @@ impl ModuleHandler for VaultHandler {
                 // 解锁 = 恒真；argon2 模式没口令就无从验证 = 诚实报错
                 //（修复：原实现把口令检查放在开店之前，dpapi 下
                 // 无口令 unlock 永远报「未提供口令」，与模式语义矛盾）。
+                // 请求帧里的 passphrase 副本（serde_json 反序列化产物）也包
+                // Zeroizing：drop 即擦零；反序列化中间产物由 secure-alloc
+                // 兜底（五层）。
                 let pw = data
                     .as_ref()
                     .and_then(|d| d.get("passphrase"))
                     .and_then(|v| v.as_str())
                     .filter(|p| !p.is_empty())
-                    .map(str::to_string)
+                    .map(|p| zeroize::Zeroizing::new(p.to_string()))
                     .or(passphrase);
                 let path = vault_path(ctx)?;
                 let mut store = open_store(&path)?;
@@ -260,7 +268,7 @@ impl ModuleHandler for VaultHandler {
                             .to_string(),
                     );
                 }
-                try_unlock(&mut store, pw.as_deref())?;
+                try_unlock(&mut store, pw.as_ref().map(|p| p.as_str()))?;
                 tracing::info!("[Web/WSAPI] vault.unlock ok（口令不落日志）");
                 Ok(Some(serde_json::json!({ "unlocked": true, "mode": mode })))
             }

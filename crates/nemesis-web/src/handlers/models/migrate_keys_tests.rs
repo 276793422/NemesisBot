@@ -253,8 +253,8 @@ mod vault_arm {
         if store.mode() == nemesis_security::vault::VaultMode::Argon2id {
             store.unlock("migrate-test-pw").unwrap();
         }
-        assert_eq!(store.get("m1").unwrap(), "sk-secret-1");
-        assert_eq!(store.get("legacy").unwrap(), "sk-legacy-real");
+        assert_eq!(store.get("m1").unwrap().as_str(), "sk-secret-1");
+        assert_eq!(store.get("legacy").unwrap().as_str(), "sk-legacy-real");
 
         // credentials.yaml：legacy 条目已移除。
         let creds: nemesis_config::credentials::CredentialsFile =
@@ -374,7 +374,7 @@ mod vault_arm {
             store.unlock("migrate-test-pw").unwrap();
         }
         assert_eq!(
-            store.get("m1").unwrap(),
+            store.get("m1").unwrap().as_str(),
             "sk-secret-1",
             "vault 先落盘不回退"
         );

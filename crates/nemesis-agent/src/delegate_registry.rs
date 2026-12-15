@@ -1106,7 +1106,9 @@ pub fn resolve_env_allowlist(
         }
         match resolver(name) {
             Ok(v) => {
-                out.insert(name.to_string(), v);
+                // Zeroizing 在此边界解包（值进子进程 env map；释放时点由
+                // secure-alloc 兜底擦零）。
+                out.insert(name.to_string(), v.as_str().to_string());
             }
             Err(e) => failed.push((name.to_string(), e)),
         }

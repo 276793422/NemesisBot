@@ -36,7 +36,7 @@ func (m *TestAIWasmTool) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return "no messages"
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	// tool 轮：原样回带工具结果（bridge 侧已完成出站复扫，模型拿到的是
 	// 脱敏后的文本——回带即证明）。

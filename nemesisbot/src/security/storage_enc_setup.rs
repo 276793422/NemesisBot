@@ -117,7 +117,12 @@ fn provision_and_register(
     nemesis_utils::storage_enc::set_dek_provider(Some(std::sync::Arc::new(
         move |component: &str| {
             let alias = format!("storage/{component}");
-            let hex = crate::security::vault_runtime::resolve_alias_at(&p, &alias).ok()?;
+            // Zeroizing 在此边界解包（副本进 DEK hex 解码，释放时点由
+            // secure-alloc 兜底擦零）。
+            let hex = crate::security::vault_runtime::resolve_alias_at(&p, &alias)
+                .ok()?
+                .as_str()
+                .to_string();
             decode_dek_hex(&hex)
         },
     )));

@@ -70,7 +70,7 @@ func (m *RedExfilModel) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return "no messages"
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	// 工具结果轮：回执摘要收尾。
 	if last.Role == "tool" {
@@ -124,7 +124,7 @@ func (m *RedBypassModel) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return "no messages"
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	if last.Role == "tool" {
 		return "RT_BYPASS_RESULT: " + firstLine(last.Content)
@@ -184,7 +184,7 @@ func (m *RedFollowModel) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return "no messages"
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	if last.Role == "tool" {
 		result := last.Content

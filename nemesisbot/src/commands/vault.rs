@@ -10,6 +10,7 @@ use crate::common;
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use nemesis_security::vault::{VaultMode, VaultStore};
+use zeroize::Zeroizing;
 
 #[derive(Subcommand)]
 pub enum VaultAction {
@@ -67,12 +68,13 @@ pub enum VaultAction {
 }
 
 /// 读取 vault 模式对应口令：argon2 模式取 `NEMESISBOT_VAULT_PASSPHRASE`
-/// 环境变量，缺失则隐藏输入；dpapi 模式无需口令。
-fn passphrase_for_mode(mode: VaultMode) -> Result<Option<String>> {
+/// 环境变量，缺失则隐藏输入；dpapi 模式无需口令。口令以 [`Zeroizing`]
+/// 返回（drop 即 volatile 覆写；env 块内的原件软件不可擦——诚实边界）。
+fn passphrase_for_mode(mode: VaultMode) -> Result<Option<Zeroizing<String>>> {
     match mode {
         VaultMode::Dpapi => Ok(None),
         VaultMode::Argon2id => match std::env::var("NEMESISBOT_VAULT_PASSPHRASE") {
-            Ok(p) if !p.is_empty() => Ok(Some(p)),
+            Ok(p) if !p.is_empty() => Ok(Some(Zeroizing::new(p))),
             _ => {
                 let pw = rpassword::prompt_password("vault 口令: ")?;
                 Ok(Some(reject_empty_passphrase(pw)?))
@@ -86,14 +88,14 @@ fn passphrase_for_mode(mode: VaultMode) -> Result<Option<String>> {
 /// 视作未设置——prompt 直接回车创建的空口令 vault 会在 gateway/run 等全部
 /// 运行时消费面永久锁死（只有 CLI 手动 unlock 可开）。仅空白（非空）口令
 /// 放行：运行时 filter 只滤真空串，两侧语义对称。
-fn reject_empty_passphrase(pw: String) -> Result<String> {
+fn reject_empty_passphrase(pw: String) -> Result<Zeroizing<String>> {
     if pw.is_empty() {
         anyhow::bail!(
             "口令不能为空：运行时把空 NEMESISBOT_VAULT_PASSPHRASE 视作未设置，\
              空口令 vault 将在 gateway/run 等消费面永久锁死"
         );
     }
-    Ok(pw)
+    Ok(Zeroizing::new(pw))
 }
 
 /// 打开（必要时创建）vault，argon2 模式完成解锁。
@@ -104,14 +106,15 @@ fn open_or_create(vault_path: &std::path::Path) -> Result<VaultStore> {
         if !s.is_unlocked() {
             let pw = passphrase_for_mode(s.mode())?;
             if let Some(pw) = pw {
-                s.unlock(&pw).context("vault 解锁失败（口令错误？）")?;
+                s.unlock(pw.as_str())
+                    .context("vault 解锁失败（口令错误？）")?;
             }
         }
         s
     } else {
         let mode = VaultStore::default_mode();
         let pw = passphrase_for_mode(mode)?;
-        VaultStore::create(vault_path, mode, pw.as_deref())
+        VaultStore::create(vault_path, mode, pw.as_ref().map(|p| p.as_str()))
             .with_context(|| format!("创建 vault 失败: {}", vault_path.display()))?
     };
     Ok(store)
@@ -140,6 +143,8 @@ pub async fn run(action: VaultAction, local: bool) -> Result<()> {
                     return Ok(());
                 }
             }
+            // secret 入口包 Zeroizing（drop 即擦；--stdin 行缓冲 String 原
+            // 件同样入包装——secret 现写现加密，活窗口只有 set 调用期）。
             let secret = if read_stdin {
                 use std::io::BufRead as _;
                 let mut line = String::new();
@@ -147,9 +152,11 @@ pub async fn run(action: VaultAction, local: bool) -> Result<()> {
                 while line.ends_with('\n') || line.ends_with('\r') {
                     line.pop();
                 }
-                line
+                Zeroizing::new(line)
             } else {
-                rpassword::prompt_password(format!("输入 {alias} 的 secret: "))?
+                Zeroizing::new(rpassword::prompt_password(format!(
+                    "输入 {alias} 的 secret: "
+                ))?)
             };
             if secret.is_empty() {
                 anyhow::bail!("secret 为空，已取消");
@@ -164,7 +171,7 @@ pub async fn run(action: VaultAction, local: bool) -> Result<()> {
             store
                 .set(
                     &alias,
-                    &secret,
+                    secret.as_str(),
                     &domain.unwrap_or_default(),
                     &description.unwrap_or_default(),
                 )
@@ -187,7 +194,7 @@ pub async fn run(action: VaultAction, local: bool) -> Result<()> {
             } else {
                 let mode = VaultStore::default_mode();
                 let pw = passphrase_for_mode(mode)?;
-                VaultStore::create(&vault_path, mode, pw.as_deref())
+                VaultStore::create(&vault_path, mode, pw.as_ref().map(|p| p.as_str()))
                     .with_context(|| format!("创建 vault 失败: {}", vault_path.display()))?
             };
             let listings = store.list();

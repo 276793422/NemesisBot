@@ -129,7 +129,10 @@ fn argon2_roundtrip_lock_and_unlock() {
         ));
         // 正确口令 → 还原。
         store.unlock("correct horse").unwrap();
-        assert_eq!(store.get("openai-main").unwrap(), "sk-SUPERSECRET123");
+        assert_eq!(
+            store.get("openai-main").unwrap().as_str(),
+            "sk-SUPERSECRET123"
+        );
     });
 }
 
@@ -202,7 +205,7 @@ fn set_overwrite_tracks_rotation() {
     let meta = &store.list()[0].meta;
     assert_eq!(meta.created_at, created);
     assert!(meta.rotated_at.is_some());
-    assert_eq!(store.get("a").unwrap(), "v2");
+    assert_eq!(store.get("a").unwrap().as_str(), "v2");
     cleanup(&path);
 }
 
@@ -260,7 +263,7 @@ fn ciphertext_bound_to_alias() {
         let mut store = VaultStore::open(path).unwrap();
         store.unlock("pw").unwrap();
         assert!(matches!(store.get("decoy"), Err(VaultError::Corrupted(_))));
-        assert_eq!(store.get("real").unwrap(), "secret-value");
+        assert_eq!(store.get("real").unwrap().as_str(), "secret-value");
     });
 }
 
@@ -307,7 +310,10 @@ fn dpapi_roundtrip_same_user() {
     }
     let store = VaultStore::open(&path).unwrap();
     assert!(store.is_unlocked(), "dpapi 模式同用户 reopen 即解锁");
-    assert_eq!(store.get("tg-token").unwrap(), "123456:ABC-DPAPI-SECRET");
+    assert_eq!(
+        store.get("tg-token").unwrap().as_str(),
+        "123456:ABC-DPAPI-SECRET"
+    );
     cleanup(&path);
 }
 
@@ -372,8 +378,8 @@ fn export_import_roundtrip_preserves_values_and_meta() {
 
     let imported = dst.import_entries(&blob, "one-time-pass").unwrap();
     assert_eq!(imported, vec!["agent/a1/k1", "agent/a1/k2"]);
-    assert_eq!(dst.get("agent/a1/k1").unwrap(), "secret-one");
-    assert_eq!(dst.get("agent/a1/k2").unwrap(), "secret-two");
+    assert_eq!(dst.get("agent/a1/k1").unwrap().as_str(), "secret-one");
+    assert_eq!(dst.get("agent/a1/k2").unwrap().as_str(), "secret-two");
     assert!(matches!(
         dst.get("unrelated"),
         Err(VaultError::UnknownAlias(_))
@@ -387,7 +393,7 @@ fn export_import_roundtrip_preserves_values_and_meta() {
 
     // 重复导入 = 覆盖（set 轮换语义），值照常还原。
     dst.import_entries(&blob, "one-time-pass").unwrap();
-    assert_eq!(dst.get("agent/a1/k1").unwrap(), "secret-one");
+    assert_eq!(dst.get("agent/a1/k1").unwrap().as_str(), "secret-one");
 
     cleanup(&src_path);
     cleanup(&dst_path);
@@ -484,9 +490,9 @@ fn migrate_inline_yaml_env_vault_and_empty_arms() {
     let report = migrate_model_keys_to_vault(&mut config, &mut store, creds.as_mut()).unwrap();
 
     assert_eq!(report.migrated.len(), 2, "inline + yaml 各迁移一条");
-    assert_eq!(store.get("gpt-main").unwrap(), "sk-plain-123");
+    assert_eq!(store.get("gpt-main").unwrap().as_str(), "sk-plain-123");
     assert_eq!(
-        store.get("sk-claude").unwrap(),
+        store.get("sk-claude").unwrap().as_str(),
         "sk-ant-real",
         "yaml 升格别名不变"
     );
@@ -612,8 +618,12 @@ fn migrate_conflict_suffix_never_overwrites() {
     });
     let report = migrate_model_keys_to_vault(&mut config, &mut store, None).unwrap();
     assert_eq!(report.migrated[0].1, "dup__2");
-    assert_eq!(store.get("dup").unwrap(), "sk-old-value", "原值未被覆盖");
-    assert_eq!(store.get("dup__2").unwrap(), "sk-new-value");
+    assert_eq!(
+        store.get("dup").unwrap().as_str(),
+        "sk-old-value",
+        "原值未被覆盖"
+    );
+    assert_eq!(store.get("dup__2").unwrap().as_str(), "sk-new-value");
     cleanup(&dir);
 }
 

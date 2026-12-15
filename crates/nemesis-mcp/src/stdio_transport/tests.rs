@@ -1,6 +1,7 @@
 use super::*;
 use crate::client::Client as _;
 use crate::types::JSONRPC_VERSION;
+use zeroize::Zeroizing;
 
 #[test]
 fn create_transport() {
@@ -946,7 +947,7 @@ fn resolved_env_literals_references_and_skip() {
     // vault: 引用：装一个测试解析器后现查。
     nemesis_config::set_global_vault_resolver(std::sync::Arc::new(|alias| {
         if alias == "db-pass" {
-            Ok("s3cr3t".into())
+            Ok(Zeroizing::new("s3cr3t".to_string()))
         } else {
             Err(format!("别名不存在: {alias}"))
         }

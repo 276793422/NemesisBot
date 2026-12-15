@@ -294,9 +294,14 @@ pub(crate) fn resolve_api_key_value(raw: &str, model_for_error: &str) -> Result<
     // 前缀，位于 yaml 之后；解析器由 nemesisbot 启动时注入（依赖环约束，
     // 见 vault_ref 模块文档）。非 vault 引用返回 None，直落字面量分支。
     if let Some(resolved) = crate::vault_ref::resolve_vault_reference(raw) {
-        return resolved.map_err(|msg| {
-            ConfigError::Validation(format!("model '{}': {}", model_for_error, msg))
-        });
+        // Zeroizing 在此边界解包复制：副本去向是 ProviderResolution.api_key
+        // （String，形态②活窗口挂账）+ 本临时值 drop 即擦；副本释放时点由
+        // secure-alloc 全局分配器兜底擦零（nemesisbot 侧）。
+        return resolved
+            .map(|secret| secret.as_str().to_string())
+            .map_err(|msg| {
+                ConfigError::Validation(format!("model '{}': {}", model_for_error, msg))
+            });
     }
     // （同计划）：明文明文 key 仍兼容，但每进程 loud warn 一次，提示
     // 迁移到加密 vault（迁移期不强制——明文继续工作，只是不再无声）。

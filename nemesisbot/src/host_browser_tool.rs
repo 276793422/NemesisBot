@@ -222,7 +222,7 @@ impl HostBrowserTool {
         let resolved = nemesis_config::resolve_vault_reference(alias_full)
             .ok_or("凭据解析器未装配：无法验证凭据引用（守卫③）")?
             .map_err(|_| "凭据引用无效（守卫③）".to_string())?;
-        if resolved != text {
+        if resolved.as_str() != text {
             return Err(
                 "凭据绑定验证失败：参数明文与凭据库不一致（守卫③）。请原样使用 vault 别名，不要手工替换"
                     .to_string(),
@@ -508,9 +508,11 @@ impl HostBrowserTool {
                     let resolved = nemesis_config::resolve_vault_reference(&alias_full)
                         .ok_or("凭据解析器未装配：无法解析脚本步骤凭据（守卫③）")?
                         .map_err(|e| format!("脚本步骤凭据引用无效（守卫③）: {e}"))?;
-                    self.credential_guards(session, &alias_full, selector, &resolved)
+                    self.credential_guards(session, &alias_full, selector, resolved.as_str())
                         .await?;
-                    *text = resolved;
+                    // Zeroizing 在此边界解包（槽位 String；释放时点由
+                    // secure-alloc 兜底擦零，包装副本 drop 即擦）。
+                    *text = resolved.as_str().to_string();
                 }
                 Ok::<(), String>(())
             }

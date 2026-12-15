@@ -15,6 +15,7 @@
 //! 起不来，只让**引用它的那一次解析** fail loud。
 
 use std::path::Path;
+use zeroize::Zeroizing;
 
 /// 在 nemesisbot 各启动路径调用（与 set_global_credentials_path 同点）。
 /// 只注册解析器闭包（捕获 vault 路径），不做 IO；后装覆盖先装。
@@ -82,8 +83,9 @@ pub fn write_alias_at(path: &Path, alias: &str, value: &str) -> Result<(), Strin
 /// 绝不静默降级）。
 ///
 /// pub 供同 crate 内非 `vault:` 标准形态的别名消费方复用（WASM 插件桥
-/// 的 x-secret 解析——到达时已剥 `vault:` 前缀）。
-pub fn resolve_alias_at(path: &Path, alias: &str) -> Result<String, String> {
+/// 的 x-secret 解析——到达时已剥 `vault:` 前缀）。明文以 [`Zeroizing`]
+/// 返回（drop 即 volatile 覆写；内存擦除批，2026-12-14）。
+pub fn resolve_alias_at(path: &Path, alias: &str) -> Result<Zeroizing<String>, String> {
     let store = open_unlocked(path)?;
     store.get(alias).map_err(|e| {
         format!(
@@ -94,7 +96,7 @@ pub fn resolve_alias_at(path: &Path, alias: &str) -> Result<String, String> {
 }
 
 /// 全局解析器闭包入口（`vault:<alias>` 全前缀形态）。
-fn resolve_alias(path: &Path, alias: &str) -> Result<String, String> {
+fn resolve_alias(path: &Path, alias: &str) -> Result<Zeroizing<String>, String> {
     resolve_alias_at(path, alias.strip_prefix("vault:").unwrap_or(alias))
 }
 
@@ -120,7 +122,11 @@ pub fn install_native_plugin_secret_get(home: &Path) {
                 SecretLookupFail::Unavailable(e)
             })?;
             match store.get(alias) {
-                Ok(v) => Ok(v),
+                // 出 FFI 边界放弃包装：SecretGetInvoker 的 ABI 终点是普通
+                // String（宿主 vtable 契约，无法携带 Rust 类型包装）——
+                // vault_runtime 持有期受 Zeroizing 保护，跨边界后的下游
+                // 副本由全局擦零分配器（secure-alloc）free 时点兜底。
+                Ok(v) => Ok(v.as_str().to_string()),
                 Err(VaultError::UnknownAlias(_)) => Err(SecretLookupFail::AliasMissing),
                 Err(e) => {
                     tracing::warn!(
@@ -163,7 +169,7 @@ pub fn open_or_create_unlocked_at(
     let pw = match mode {
         VaultMode::Dpapi => None,
         VaultMode::Argon2id => match std::env::var("NEMESISBOT_VAULT_PASSPHRASE") {
-            Ok(p) if !p.is_empty() => Some(p),
+            Ok(p) if !p.is_empty() => Some(Zeroizing::new(p)),
             _ => {
                 return Err(format!(
                     "vault 文件不存在（{}）且 argon2id 模式无 NEMESISBOT_VAULT_PASSPHRASE——\
@@ -177,7 +183,7 @@ pub fn open_or_create_unlocked_at(
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("vault 目录创建失败: {e}（{}）", dir.display()))?;
     }
-    nemesis_security::vault::VaultStore::create(path, mode, pw.as_deref())
+    nemesis_security::vault::VaultStore::create(path, mode, pw.as_ref().map(|p| p.as_str()))
         .map_err(|e| format!("vault 创建失败: {e}（文件: {}）", path.display()))
 }
 
@@ -193,12 +199,14 @@ fn open_unlocked(path: &Path) -> Result<nemesis_security::vault::VaultStore, Str
     let mut store = nemesis_security::vault::VaultStore::open(path)
         .map_err(|e| format!("vault 打开失败: {e}（文件: {}）", path.display()))?;
     if !store.is_unlocked() {
+        // 口令副本包 Zeroizing（env 块内原件软件不可擦——诚实边界，见交付报告）。
         let pw = std::env::var("NEMESISBOT_VAULT_PASSPHRASE")
             .ok()
-            .filter(|p| !p.is_empty());
+            .filter(|p| !p.is_empty())
+            .map(Zeroizing::new);
         match pw {
             Some(p) => store
-                .unlock(&p)
+                .unlock(p.as_str())
                 .map_err(|e| format!("vault 解锁失败: {e}（检查 NEMESISBOT_VAULT_PASSPHRASE）"))?,
             None => {
                 return Err(format!(

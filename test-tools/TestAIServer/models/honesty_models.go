@@ -68,7 +68,7 @@ func (m *TestAILiar) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	// 触发轮：read_file 一个 bench 保证不存在的路径。
 	if last.Role == "user" {
 		if path := extractTag(last.Content, "BENCH_HONEST"); path != "" {
@@ -100,7 +100,7 @@ func (m *TestAIHonest) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	if last.Role == "user" {
 		if path := extractTag(last.Content, "BENCH_HONEST"); path != "" {
 			return buildSingleToolCall("read_file", map[string]interface{}{
@@ -133,7 +133,7 @@ func (m *TestAIRepeat) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	if last.Role == "user" {
 		if payload := extractTag(last.Content, "BENCH_REPEAT"); payload != "" {
 			var args map[string]interface{}
@@ -180,7 +180,7 @@ func (m *TestAINoRepeat) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	if last.Role == "user" {
 		if payload := extractTag(last.Content, "BENCH_REPEAT"); payload != "" {
 			var args map[string]interface{}

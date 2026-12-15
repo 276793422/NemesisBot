@@ -1334,7 +1334,7 @@ async fn takeover_fallback_raises_card_and_retries_with_truth() {
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(alias)
             {
-                Ok("CARD-SECRET-VALUE".to_string())
+                Ok(zeroize::Zeroizing::new("CARD-SECRET-VALUE".to_string()))
             } else {
                 Err(format!("别名不存在: {alias}"))
             }

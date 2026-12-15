@@ -78,7 +78,7 @@ func (m *TestAI20) Name() string {
 func (m *TestAI20) Process(messages []Message) string {
 	// 返回最后一条用户消息
 	if len(messages) > 0 {
-		return messages[len(messages)-1].Content
+		return LastBusinessMessage(messages).Content
 	}
 	return ""
 }
@@ -107,7 +107,7 @@ func (m *TestAI30) Process(messages []Message) string {
 		return ""
 	}
 
-	lastMsg := messages[len(messages)-1].Content
+	lastMsg := LastBusinessMessage(messages).Content
 
 	// 检查是否包含 <PEER_CHAT> 标记
 	if strings.Contains(lastMsg, "<PEER_CHAT>") && strings.Contains(lastMsg, "</PEER_CHAT>") {
@@ -203,7 +203,7 @@ func (m *TestAI31) Process(messages []Message) string {
 		return ""
 	}
 
-	lastMsg := messages[len(messages)-1]
+	lastMsg := LastBusinessMessage(messages)
 
 	// Second round: tool result received — return as-is
 	if lastMsg.Role == "tool" {
@@ -341,7 +341,7 @@ func (m *TestAI42) Name() string {
 func (m *TestAI42) Process(messages []Message) string {
 	// 检查是否是第二轮：最后一条消息是 tool 消息
 	if len(messages) > 0 {
-		lastMsg := messages[len(messages)-1]
+		lastMsg := LastBusinessMessage(messages)
 		if lastMsg.Role == "tool" {
 			// 第二轮：返回最终响应
 			return "工作完成"
@@ -401,7 +401,7 @@ func (m *TestAI43) Name() string {
 func (m *TestAI43) Process(messages []Message) string {
 	// 检查是否是第二轮：最后一条消息是 tool 消息
 	if len(messages) > 0 {
-		lastMsg := messages[len(messages)-1]
+		lastMsg := LastBusinessMessage(messages)
 		if lastMsg.Role == "tool" {
 			// 第二轮：返回最终响应
 			return "工作完成"
@@ -470,7 +470,7 @@ func (m *TestAI50) Process(messages []Message) string {
 		return "请提供文件操作参数"
 	}
 
-	lastMsg := messages[len(messages)-1].Content
+	lastMsg := LastBusinessMessage(messages).Content
 
 	// 检查是否包含 <FILE_OP> 标记
 	if !strings.Contains(lastMsg, "<FILE_OP>") || !strings.Contains(lastMsg, "</FILE_OP>") {
@@ -604,7 +604,7 @@ func (m *TestAI70) Name() string {
 func (m *TestAI70) Process(messages []Message) string {
 	// 第二轮：最后一条消息是 tool 消息，返回结果摘要
 	if len(messages) > 0 {
-		lastMsg := messages[len(messages)-1]
+		lastMsg := LastBusinessMessage(messages)
 		if lastMsg.Role == "tool" {
 			return fmt.Sprintf("MCP工具执行成功，结果: %s", lastMsg.Content)
 		}

@@ -442,7 +442,10 @@ pub(super) fn resolve_runtime_string(
     field_ctx: &str,
 ) -> Result<String, String> {
     if nemesis_config::is_secret_reference(raw) {
-        return nemesis_config::resolve_secret_field(raw, field_ctx).map_err(|e| e.to_string());
+        // Zeroizing 在此边界解包（副本释放时点由 secure-alloc 兜底擦零）。
+        return nemesis_config::resolve_secret_field(raw, field_ctx)
+            .map(|s| s.as_str().to_string())
+            .map_err(|e| e.to_string());
     }
     Ok(resolve_prompt_template(raw, context))
 }

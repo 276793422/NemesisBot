@@ -226,7 +226,7 @@ async fn set_list_roundtrip_value_never_in_responses() {
         if store.mode() == VaultMode::Argon2id {
             store.unlock(PW).expect("unlock fixture");
         }
-        assert_eq!(store.get(ALIAS).expect("get"), SECRET);
+        assert_eq!(store.get(ALIAS).expect("get").as_str(), SECRET);
     })
     .await;
 }
@@ -275,7 +275,7 @@ async fn set_overwrite_requires_force_and_rotates() {
     if store.mode() == VaultMode::Argon2id {
         store.unlock(PW).expect("unlock fixture");
     }
-    assert_eq!(store.get(ALIAS).expect("get"), "sk-NEW-VALUE");
+    assert_eq!(store.get(ALIAS).expect("get").as_str(), "sk-NEW-VALUE");
 }
 
 /// 空 secret 拒绝（镜像 CLI 纪律）。

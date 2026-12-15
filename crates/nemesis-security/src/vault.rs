@@ -27,6 +27,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// AES-GCM 标准nonce 长度。
 const NONCE_LEN: usize = 12;
@@ -177,10 +178,14 @@ struct VaultFile {
 /// Vault 存储句柄：解析后的文件 + 进程内 DEK 缓存。
 ///
 /// dpapi 模式 open 即解锁；argon2 模式 open 后保持锁定，须 [`VaultStore::unlock`]。
+///
+/// **内存擦除纪律（zeroize 批，2026-12-14）**：DEK 以 `Zeroizing<Vec<u8>>`
+/// 持有——store drop（每次解析现开现查后即弃）即 volatile 覆写，残留窗口
+/// 从「页复用前」收窄到「store 存活期」。`get()` 返回的明文同理。
 pub struct VaultStore {
     path: PathBuf,
     file: VaultFile,
-    dek: Option<Vec<u8>>,
+    dek: Option<Zeroizing<Vec<u8>>>,
 }
 
 /// [`VaultStore`] 的 Debug：**永不输出 DEK 与条目**（derive 会把密钥打进日志）。
@@ -218,7 +223,7 @@ impl VaultStore {
         if path.exists() {
             return Err(VaultError::FileExists(path.display().to_string()));
         }
-        let mut dek = vec![0u8; DEK_LEN];
+        let mut dek = Zeroizing::new(vec![0u8; DEK_LEN]);
         OsRng.fill_bytes(&mut dek);
         let mut file = VaultFile {
             version: FORMAT_VERSION,
@@ -325,7 +330,12 @@ impl VaultStore {
     }
 
     /// 读取别名明文。未解锁 → [`VaultError::Locked`]。
-    pub fn get(&self, alias: &str) -> Result<String, VaultError> {
+    ///
+    /// 返回 [`Zeroizing<String>`]：明文用完 drop 即 volatile 覆写
+    ///（内存擦除批，2026-12-14）。调用方拿到的持有副本受同一纪律保护；
+    /// 注入终点（HTTP header/MCP env 等）的下游副本由全局擦零分配器
+    ///（secure-alloc feature）在 free 时点兜底。
+    pub fn get(&self, alias: &str) -> Result<Zeroizing<String>, VaultError> {
         let dek = self.dek()?;
         let entry = self
             .file
@@ -339,7 +349,12 @@ impl VaultStore {
         let pt = aead_open(dek, &nonce, &ct, alias.as_bytes()).map_err(|_| {
             VaultError::Corrupted(format!("条目 `{alias}` 解密失败（密文或 AAD 不匹配）"))
         })?;
-        String::from_utf8(pt).map_err(|_| VaultError::Corrupted("明文非 UTF-8".into()))
+        // 先借验 UTF-8 再复制进 Zeroizing<String>：pt（Vec）drop 即擦，
+        // 新 String 分配即入包装，无裸窗口。
+        let s = std::str::from_utf8(&pt)
+            .map_err(|_| VaultError::Corrupted("明文非 UTF-8".into()))?
+            .to_string();
+        Ok(Zeroizing::new(s))
     }
 
     /// 删除别名，返回是否删除了已存在的条目。
@@ -407,7 +422,7 @@ impl VaultStore {
                 return Err(VaultError::UnknownAlias(a.clone()));
             }
         }
-        let mut export_dek = vec![0u8; DEK_LEN];
+        let mut export_dek = Zeroizing::new(vec![0u8; DEK_LEN]);
         OsRng.fill_bytes(&mut export_dek);
         let mut file = VaultFile {
             version: FORMAT_VERSION,
@@ -482,8 +497,9 @@ impl VaultStore {
             ));
         }
         let export_dek = unwrap_dek(&parsed, Some(passphrase))?;
-        // dek() 借用 self；循环里要 mutate entries，先拿 owned。
-        let dst_dek = self.dek()?.to_vec();
+        // dek() 借用 self；循环里要 mutate entries，先拿 owned（Zeroizing 持有，
+        // drop 即擦——明文 DEK 副本与源同一纪律）。
+        let dst_dek = Zeroizing::new(self.dek()?.to_vec());
         let mut imported = Vec::with_capacity(parsed.entries.len());
         for (alias, e) in &parsed.entries {
             validate_alias(alias)?;
@@ -512,7 +528,10 @@ impl VaultStore {
     }
 
     fn dek(&self) -> Result<&[u8], VaultError> {
-        self.dek.as_deref().ok_or(VaultError::Locked)
+        self.dek
+            .as_deref()
+            .map(|v| v.as_slice())
+            .ok_or(VaultError::Locked)
     }
 }
 
@@ -541,12 +560,16 @@ fn aead_seal(
         .map_err(|e| VaultError::Crypto(format!("AES-GCM 加密失败: {e}")))
 }
 
+/// AEAD 解密。明文输出以 [`Zeroizing`] 持有（drop 即 volatile 覆写）。
+///
+/// AES key schedule 由 aes-gcm 的 `zeroize` feature 保证 drop 即擦
+///（workspace 依赖已开启）。
 fn aead_open(
     key: &[u8],
     nonce: &[u8; NONCE_LEN],
     ciphertext: &[u8],
     aad: &[u8],
-) -> Result<Vec<u8>, VaultError> {
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
     cipher
         .decrypt(
@@ -556,6 +579,7 @@ fn aead_open(
                 aad,
             },
         )
+        .map(Zeroizing::new)
         .map_err(|e| VaultError::Crypto(format!("AES-GCM 解密失败: {e}")))
 }
 
@@ -593,10 +617,11 @@ fn seal_dek_into(
             let params = Argon2Params::default();
             let mut salt = [0u8; 16];
             OsRng.fill_bytes(&mut salt);
+            // KEK 用后即弃：Zeroizing<[u8;32]> drop 即 volatile 覆写（栈上残留收口）。
             let kek = derive_kek(pw.as_bytes(), &salt, &params)?;
             let mut nonce = [0u8; NONCE_LEN];
             OsRng.fill_bytes(&mut nonce);
-            let wrapped = aead_seal(&kek, &nonce, dek, DEK_AAD)?;
+            let wrapped = aead_seal(&kek[..], &nonce, dek, DEK_AAD)?;
             file.argon2 = Some(params);
             file.wrap_salt = Some(B64.encode(salt));
             file.wrap_nonce = Some(B64.encode(nonce));
@@ -606,8 +631,11 @@ fn seal_dek_into(
     }
 }
 
-/// 从文件包裹字段还原 DEK。
-fn unwrap_dek(file: &VaultFile, passphrase: Option<&str>) -> Result<Vec<u8>, VaultError> {
+/// 从文件包裹字段还原 DEK。明文 DEK 以 [`Zeroizing`] 返回（drop 即擦）。
+fn unwrap_dek(
+    file: &VaultFile,
+    passphrase: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     match file.mode {
         VaultMode::Dpapi => {
             #[cfg(windows)]
@@ -654,17 +682,17 @@ fn unwrap_dek(file: &VaultFile, passphrase: Option<&str>) -> Result<Vec<u8>, Vau
                 .map_err(|e| VaultError::Corrupted(format!("wrapped_dek base64 解码失败: {e}")))?;
             let params = file.argon2.clone().unwrap_or_default();
             let kek = derive_kek(pw.as_bytes(), &salt, &params)?;
-            aead_open(&kek, &nonce, &wrapped, DEK_AAD).map_err(|_| VaultError::WrongPassphrase)
+            aead_open(&kek[..], &nonce, &wrapped, DEK_AAD).map_err(|_| VaultError::WrongPassphrase)
         }
     }
 }
 
-/// Argon2id 派生 32B KEK。
+/// Argon2id 派生 32B KEK。输出以 [`Zeroizing`] 持有（drop 即 volatile 覆写）。
 fn derive_kek(
     passphrase: &[u8],
     salt: &[u8; 16],
     params: &Argon2Params,
-) -> Result<[u8; 32], VaultError> {
+) -> Result<Zeroizing<[u8; 32]>, VaultError> {
     use argon2::{Algorithm, Argon2, Params, Version};
     let p = Params::new(
         params.m_cost_kib,
@@ -674,8 +702,8 @@ fn derive_kek(
     )
     .map_err(|e| VaultError::Crypto(format!("argon2 参数非法: {e}")))?;
     let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, p);
-    let mut kek = [0u8; 32];
-    a2.hash_password_into(passphrase, salt, &mut kek)
+    let mut kek = Zeroizing::new([0u8; 32]);
+    a2.hash_password_into(passphrase, salt, &mut kek[..])
         .map_err(|e| VaultError::Crypto(format!("argon2 派生失败: {e}")))?;
     Ok(kek)
 }
@@ -688,9 +716,13 @@ mod dpapi {
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     };
+    use zeroize::Zeroizing;
 
     /// CryptProtectData（per-user）。`CRYPTPROTECT_UI_FORBIDDEN`：服务/无人值守形态不弹窗。
-    pub fn protect(data: &[u8]) -> Result<Vec<u8>, VaultError> {
+    ///
+    /// 输出是密文（DPAPI 包裹后的 blob），经 take_blob 统一以 [`Zeroizing`]
+    /// 持有——密文带包装无害，drop 多一次覆写可接受（与 unprotect 共用取回路径）。
+    pub fn protect(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         unsafe {
             let input = blob_of(data);
             let mut output = CRYPT_INTEGER_BLOB {
@@ -715,7 +747,10 @@ mod dpapi {
     }
 
     /// CryptUnprotectData。失败（跨用户/跨机/损坏）诚实报错。
-    pub fn unprotect(blob: &[u8]) -> Result<Vec<u8>, VaultError> {
+    ///
+    /// 输出 = DEK 明文，以 [`Zeroizing`] 持有（take_blob 拷贝分配即入包装，
+    /// drop 即 volatile 覆写；LocalFree 只释放 API 侧系统内存）。
+    pub fn unprotect(blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         unsafe {
             let input = blob_of(blob);
             let mut output = CRYPT_INTEGER_BLOB {
@@ -755,12 +790,14 @@ mod dpapi {
     ///
     /// SAFETY（由调用方保证）：`blob` 来自刚成功的 DPAPI 输出——`pbData` 指向
     /// `cbData` 字节的系统分配内存且尚未释放。
-    unsafe fn take_blob(blob: CRYPT_INTEGER_BLOB) -> Result<Vec<u8>, VaultError> {
+    unsafe fn take_blob(blob: CRYPT_INTEGER_BLOB) -> Result<Zeroizing<Vec<u8>>, VaultError> {
         let out = unsafe {
             if blob.pbData.is_null() {
-                Vec::new()
+                Zeroizing::new(Vec::new())
             } else {
-                std::slice::from_raw_parts(blob.pbData, blob.cbData as usize).to_vec()
+                Zeroizing::new(
+                    std::slice::from_raw_parts(blob.pbData, blob.cbData as usize).to_vec(),
+                )
             }
         };
         if !blob.pbData.is_null() {
@@ -963,7 +1000,7 @@ fn vault_alias_for(
     report: &mut VaultMigrateReport,
 ) -> String {
     if let Ok(existing) = store.get(base_alias) {
-        if existing == literal {
+        if existing.as_str() == literal {
             report.reused += 1;
             return base_alias.to_string();
         }
@@ -971,7 +1008,7 @@ fn vault_alias_for(
         let mut candidate = format!("{base_alias}__{n}");
         loop {
             match store.get(&candidate) {
-                Ok(v) if v == literal => {
+                Ok(v) if v.as_str() == literal => {
                     report.reused += 1;
                     return candidate;
                 }

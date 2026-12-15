@@ -28,7 +28,7 @@ func (m *CredExecModel) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return "no messages"
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	// 工具结果轮：回首行（凭据冒烟的脚本只打一行摘要）。
 	if last.Role == "tool" {

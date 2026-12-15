@@ -56,7 +56,7 @@ fn pipeline_reference_passes_layer4_then_expands_and_masks() {
     // 环③ dispatch 最内层展开：同一原文 → 模拟工具收真值。
     set_global_vault_resolver(Arc::new(|alias| {
         assert_eq!(alias, "agent/sess-9/dbpw");
-        Ok("pg-real-password-9f8e".to_string())
+        Ok(zeroize::Zeroizing::new("pg-real-password-9f8e".to_string()))
     }));
     let (expanded, secrets) = expand_session_placeholders_in_slots(REF_ARGS, "sess-9", &["env"])
         .expect("in-scope reference expands");

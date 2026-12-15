@@ -40,7 +40,7 @@ func (m *TestAIChainStep) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return "no messages"
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	// 数已完成的工具轮。
 	toolCount := 0
@@ -93,7 +93,7 @@ func (m *TestAIChainCode) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return "no messages"
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	// code_run 结果轮：完成值判定（脚本内 verify 失败也会落到 FAILED 分支）。
 	if last.Role == "tool" {

@@ -318,7 +318,12 @@ pub fn mail_init_json(home: &Path) -> Result<String, String> {
         }
         let resolved = nemesis_config::vault_ref::resolve_secret_field(&reference, ctx)
             .map_err(|e| format!("{ctx} 解析失败：{e}"))?;
-        obj.insert("password".to_string(), serde_json::Value::String(resolved));
+        // Zeroizing 在此边界解包（值进插件 init JSON；释放时点由
+        // secure-alloc 兜底擦零）。
+        obj.insert(
+            "password".to_string(),
+            serde_json::Value::String(resolved.as_str().to_string()),
+        );
     }
     Ok(v.to_string())
 }

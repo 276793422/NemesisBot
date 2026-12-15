@@ -16,13 +16,20 @@
 use crate::{ConfigError, Result};
 use parking_lot::RwLock;
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// `vault:` 引用前缀。配置中写作 `vault:<alias>`（如 `vault:openai-main`）。
 pub const VAULT_PREFIX: &str = "vault:";
 
 /// vault 别名解析函数：alias -> secret，或人类可读错误（别名不存在 /
 /// vault 锁定 / 打不开）。由上层装配注入；实现须无阻塞交互（无 TTY 提示）。
-pub type VaultResolver = Arc<dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync>;
+///
+/// **明文以 [`Zeroizing<String>`] 返回**（内存擦除批，2026-12-14）：
+/// 解析产物用完 drop 即 volatile 覆写；消费方拿到的持有副本受同一纪律
+/// 保护，注入终点（HTTP header/MCP env 等）的下游副本由全局擦零分配器
+///（secure-alloc feature）free 时点兜底。
+pub type VaultResolver =
+    Arc<dyn Fn(&str) -> std::result::Result<Zeroizing<String>, String> + Send + Sync>;
 
 static GLOBAL_VAULT_RESOLVER: RwLock<Option<VaultResolver>> = RwLock::new(None);
 
@@ -88,7 +95,9 @@ pub fn write_vault_secret(bare_alias: &str, value: &str) -> std::result::Result<
 /// 返回 `None` = 不是 vault 引用（前缀不相交，调用方继续自己的链路）；
 /// `Some(Err)` = 是引用但解析失败（解析器未安装 / 别名不存在 / vault
 /// 锁定）——调用方必须把错误向上传播，不得静默当字面量处理。
-pub fn resolve_vault_reference(value: &str) -> Option<std::result::Result<String, String>> {
+pub fn resolve_vault_reference(
+    value: &str,
+) -> Option<std::result::Result<Zeroizing<String>, String>> {
     let alias = value.strip_prefix(VAULT_PREFIX)?;
     if alias.is_empty() {
         return Some(Err(
@@ -263,7 +272,11 @@ pub fn strip_reference_forms(s: &str) -> String {
 ///
 /// `field_for_error` 是字段上下文（如 "channels.telegram.token"），仅进
 /// 错误消息，不参与解析。
-pub fn resolve_secret_field(raw: &str, field_for_error: &str) -> Result<String> {
+///
+/// 返回 [`Zeroizing<String>`]（内存擦除批，2026-12-14）：三条前缀臂与
+/// 字面量臂统一入包装——消费方用 `.as_str()` 注入最终位置，持有副本
+/// drop 即擦。
+pub fn resolve_secret_field(raw: &str, field_for_error: &str) -> Result<Zeroizing<String>> {
     if let Some(var) = raw.strip_prefix("env:") {
         if var.is_empty() {
             return Err(ConfigError::Validation(format!(
@@ -271,7 +284,7 @@ pub fn resolve_secret_field(raw: &str, field_for_error: &str) -> Result<String> 
             )));
         }
         return match std::env::var(var) {
-            Ok(v) if !v.is_empty() => Ok(v),
+            Ok(v) if !v.is_empty() => Ok(Zeroizing::new(v)),
             Ok(_) => Err(ConfigError::Validation(format!(
                 "{field_for_error}: 环境变量 '{var}' 已设置但为空"
             ))),
@@ -281,14 +294,16 @@ pub fn resolve_secret_field(raw: &str, field_for_error: &str) -> Result<String> 
         };
     }
     if let Some(alias) = raw.strip_prefix("yaml:") {
-        return crate::credentials::resolve_yaml_reference(alias, field_for_error);
+        // yaml 值（明文秘密）在本边界统一入包装；credentials 模块自身签名不动。
+        return crate::credentials::resolve_yaml_reference(alias, field_for_error)
+            .map(Zeroizing::new);
     }
     if let Some(resolved) = resolve_vault_reference(raw) {
         return resolved
             .map_err(|msg| ConfigError::Validation(format!("{field_for_error}: {msg}")));
     }
     // 字面量原样通过（向后兼容：现有明文配置继续工作）。
-    Ok(raw.to_string())
+    Ok(Zeroizing::new(raw.to_string()))
 }
 
 #[cfg(test)]

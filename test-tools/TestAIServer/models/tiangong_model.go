@@ -35,7 +35,7 @@ func (m *TestAITiangong) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	if last.Role != "user" {
 		return "TIANGONG-STUB:IDLE"
 	}

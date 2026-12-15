@@ -147,7 +147,7 @@ fn dpapi_store_full_lifecycle_with_idempotent_unlock() {
     // 已解锁 → unlock 幂等早退 Ok。
     reopened.unlock("whatever").unwrap();
     assert_eq!(
-        reopened.get("alias-a").unwrap(),
+        reopened.get("alias-a").unwrap().as_str(),
         "value-a",
         "重开 + 幂等 unlock 后 DEK 仍可用"
     );
@@ -195,7 +195,7 @@ fn argon2_store_lock_wrong_then_right_passphrase() {
     reopened.unlock("wrong-pass").unwrap_err();
     assert!(!reopened.is_unlocked(), "错口令后仍锁定");
     reopened.unlock("right-pass").unwrap();
-    assert_eq!(reopened.get("db-pw").unwrap(), "hunter2");
+    assert_eq!(reopened.get("db-pw").unwrap().as_str(), "hunter2");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

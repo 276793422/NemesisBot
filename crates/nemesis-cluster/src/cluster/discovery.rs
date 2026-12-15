@@ -138,7 +138,9 @@ impl Cluster {
         // 解析失败 = fail-closed：置位 rpc_reference_broken（start_discovery
         // 据此整体不启动），绝不降级为无加密发现。
         match nemesis_config::resolve_secret_field(&raw, "config.cluster.json token (discovery)") {
-            Ok(t) => t,
+            // Zeroizing 在此边界解包复制（发现层密钥持有形态 String；释放
+            // 时点由 nemesisbot 侧 secure-alloc 全局分配器兜底擦零）。
+            Ok(t) => t.as_str().to_string(),
             Err(e) => {
                 self.rpc_reference_broken.store(true, Ordering::SeqCst);
                 tracing::error!(

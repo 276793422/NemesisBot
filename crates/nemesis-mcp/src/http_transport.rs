@@ -110,6 +110,9 @@ pub(crate) fn resolved_header_pairs(lines: &[String]) -> Vec<(String, String)> {
         let field = format!("mcp.headers.{name}");
         match nemesis_config::resolve_secret_field(raw_value.trim(), &field) {
             Ok(value) => {
+                // Zeroizing 在此边界解包（本 crate 无 zeroize 直依赖；副本
+                // 释放时点由 nemesisbot 侧 secure-alloc 全局分配器兜底擦零）。
+                let value = value.as_str().to_string();
                 // BUG-20261123-013：解析后真值补校验——validate_mcp_header_line
                 // 只验行语法（头名/引用名形态），env:/vault:/yaml: 解析出的
                 // 真值（含字面量转义换行）可携带控制字符：原样注入会在每请求

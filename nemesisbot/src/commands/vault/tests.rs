@@ -17,7 +17,10 @@ fn passphrase_from_env_var() {
     unsafe {
         std::env::remove_var("NEMESISBOT_VAULT_PASSPHRASE");
     }
-    assert_eq!(got.as_deref(), Some("env-passphrase-test"));
+    assert_eq!(
+        got.as_ref().map(|p| p.as_str()),
+        Some("env-passphrase-test")
+    );
 }
 
 /// dpapi 模式：永远不需要口令。
@@ -38,12 +41,12 @@ fn empty_prompt_passphrase_is_rejected() {
     let err = reject_empty_passphrase(String::new()).unwrap_err();
     assert!(err.to_string().contains("口令不能为空"), "实际：{err}");
     assert_eq!(
-        reject_empty_passphrase("real-pw".into()).unwrap(),
+        reject_empty_passphrase("real-pw".into()).unwrap().as_str(),
         "real-pw",
         "非空口令照常放行"
     );
     assert_eq!(
-        reject_empty_passphrase("  ".into()).unwrap(),
+        reject_empty_passphrase("  ".into()).unwrap().as_str(),
         "  ",
         "仅空白（非空）口令放行：与运行时 filter 只滤真空串对称"
     );
@@ -101,7 +104,7 @@ fn migrate_inline_plaintext_key() {
     assert!(cfg_text.contains("vault:gpt-main"), "got: {cfg_text}");
     assert!(!cfg_text.contains("sk-plain-123"));
     // 值在 vault 里（内存 store 可读），不在磁盘明文。
-    assert_eq!(store.get("gpt-main").unwrap(), "sk-plain-123");
+    assert_eq!(store.get("gpt-main").unwrap().as_str(), "sk-plain-123");
     let vp = nemesis_path::resolve_vault_path_in_workspace(&crate::common::workspace_path(home));
     assert!(
         !vp.exists()
@@ -131,7 +134,7 @@ fn migrate_yaml_reference_moves_value_out_of_yaml() {
 
     assert_eq!(report.migrated.len(), 1);
     assert_eq!(report.migrated[0].1, "sk-claude");
-    assert_eq!(store.get("sk-claude").unwrap(), "sk-ant-real");
+    assert_eq!(store.get("sk-claude").unwrap().as_str(), "sk-ant-real");
     let cfg_text = std::fs::read_to_string(&config_path).unwrap();
     assert!(cfg_text.contains("vault:sk-claude"));
     let creds: nemesis_config::credentials::CredentialsFile =
@@ -223,8 +226,12 @@ fn migrate_conflict_suffix_never_overwrites() {
     )
     .unwrap();
     assert_eq!(report.migrated[0].1, "dup__2");
-    assert_eq!(store.get("dup").unwrap(), "sk-old-value", "原值未被覆盖");
-    assert_eq!(store.get("dup__2").unwrap(), "sk-new-value");
+    assert_eq!(
+        store.get("dup").unwrap().as_str(),
+        "sk-old-value",
+        "原值未被覆盖"
+    );
+    assert_eq!(store.get("dup__2").unwrap().as_str(), "sk-new-value");
 
     // 同值复用：再跑一次同值条目 → reused。
     store.set("same", "sk-same", "model", "").unwrap();
@@ -295,7 +302,7 @@ fn migrate_persists_vault_before_config_writeback() {
         on_disk.unlock("migrate-test-pw").unwrap();
     }
     assert_eq!(
-        on_disk.get("ord").unwrap(),
+        on_disk.get("ord").unwrap().as_str(),
         "sk-order-1",
         "vault 必须先于 config 回写落盘"
     );
@@ -481,7 +488,11 @@ mod run_arms {
         ))
         .unwrap();
         let store = reopen_store(&th.home);
-        assert_eq!(store.get("dup-alias").unwrap(), "old-value", "取消不轮换");
+        assert_eq!(
+            store.get("dup-alias").unwrap().as_str(),
+            "old-value",
+            "取消不轮换"
+        );
     }
 
     /// （缺陷 B）红证：List 永不见值——核心设计要点是
@@ -635,7 +646,11 @@ mod wave6 {
         if s.mode() == VaultMode::Argon2id {
             s.unlock("migrate-test-pw").unwrap();
         }
-        assert_eq!(s.get("gpt-main").unwrap(), "sk-OTHER-value", "异值绝不覆盖");
+        assert_eq!(
+            s.get("gpt-main").unwrap().as_str(),
+            "sk-OTHER-value",
+            "异值绝不覆盖"
+        );
         let cfg_text = std::fs::read_to_string(th.home.join("config.json")).unwrap();
         assert!(
             cfg_text.contains("vault:gpt-main__"),

@@ -54,7 +54,7 @@ fn install_and_resolve_roundtrip() {
     let got = nemesis_config::resolve_vault_reference("vault:rt-alias")
         .unwrap()
         .unwrap();
-    assert_eq!(got, "rt-secret-value");
+    assert_eq!(got.as_str(), "rt-secret-value");
 }
 
 /// vault 文件缺失：fail loud 带创建指引，绝不降级为空值/字面量。
@@ -87,7 +87,8 @@ fn alias_added_after_install_visible() {
     assert_eq!(
         nemesis_config::resolve_vault_reference("vault:first-alias")
             .unwrap()
-            .unwrap(),
+            .unwrap()
+            .as_str(),
         "v1"
     );
 
@@ -101,7 +102,8 @@ fn alias_added_after_install_visible() {
     assert_eq!(
         nemesis_config::resolve_vault_reference("vault:late-alias")
             .unwrap()
-            .unwrap(),
+            .unwrap()
+            .as_str(),
         "late-value"
     );
 }
@@ -234,7 +236,8 @@ fn open_or_create_creates_missing_vault_and_writes_alias() {
         assert_eq!(
             nemesis_config::resolve_vault_reference("vault:plugin/demo/pat")
                 .unwrap()
-                .unwrap(),
+                .unwrap()
+                .as_str(),
             "pv"
         );
         restore_passphrase_env();
@@ -281,7 +284,8 @@ fn write_alias_at_roundtrip_and_upsert() {
         assert_eq!(
             nemesis_config::resolve_vault_reference("vault:agent/sess-1/api_key")
                 .unwrap()
-                .unwrap(),
+                .unwrap()
+                .as_str(),
             "sk-first"
         );
         // upsert：同别名覆盖。
@@ -289,7 +293,8 @@ fn write_alias_at_roundtrip_and_upsert() {
         assert_eq!(
             nemesis_config::resolve_vault_reference("vault:agent/sess-1/api_key")
                 .unwrap()
-                .unwrap(),
+                .unwrap()
+                .as_str(),
             "sk-second"
         );
         restore_passphrase_env();

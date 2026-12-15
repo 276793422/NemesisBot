@@ -304,7 +304,7 @@ func scenarioToolReply(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	if last.Role == "tool" {
 		return "TOOL_DRIVE_DONE"
 	}
@@ -344,7 +344,7 @@ func scenarioFileOp(messages []Message) string {
 		return "请提供文件操作参数"
 	}
 
-	lastMsg := messages[len(messages)-1].Content
+	lastMsg := LastBusinessMessage(messages).Content
 
 	// 检查是否包含 <FILE_OP> 标记
 	if !strings.Contains(lastMsg, "<FILE_OP>") || !strings.Contains(lastMsg, "</FILE_OP>") {
@@ -455,7 +455,7 @@ func scenarioParallel(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	// After the 3 tool results are appended the loop makes one more call whose
 	// last message is a tool result — terminal reply.
@@ -497,7 +497,7 @@ func scenarioMemCheck(messages []Message) string {
 	if len(messages) == 0 {
 		return "no messages"
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	if last.Role == "user" && strings.Contains(last.Content, "<MEM_CHECK>") {
 		for _, msg := range messages {
 			if strings.Contains(msg.Content, "# Memory Context") {

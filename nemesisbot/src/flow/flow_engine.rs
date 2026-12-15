@@ -2290,13 +2290,15 @@ impl FlowEngine {
             Some(alias) => {
                 let vault_path = nemesis_path::resolve_vault_path_in_workspace(&self.workspace);
                 match crate::security::vault_runtime::resolve_alias_at(&vault_path, &alias) {
+                    // Zeroizing 在此边界解包（副本进 repo_sync 凭据，释放时点
+                    // 由 secure-alloc 兜底擦零）。
                     Ok(pat) if !pat.trim().is_empty() => {
                         let user = cur
                             .args_get("cred_user")
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| "oauth2".to_string());
-                        Some((user, pat))
+                        Some((user, pat.as_str().to_string()))
                     }
                     _ => None,
                 }

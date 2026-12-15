@@ -57,7 +57,7 @@ func (m *TestAISteer) Process(messages []Message) string {
 }
 
 func (m *TestAISteer) masterTurn(messages []Message) string {
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	switch last.Role {
 	case "tool":
 		// spawn 回执轮（Background sub-agent accepted | __BG_SPAWN__…）

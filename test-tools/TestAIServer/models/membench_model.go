@@ -56,7 +56,7 @@ func (m *TestAIMem) Process(messages []Message) string {
 	}
 
 	// 工具回执轮：拼接全部 tool 消息回显（bench 从回执断言 gateway 产出）。
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	if last.Role == "tool" {
 		var b strings.Builder
 		b.WriteString("MEMRECEIPT: ")

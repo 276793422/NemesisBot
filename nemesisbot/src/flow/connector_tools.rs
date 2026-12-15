@@ -1755,14 +1755,18 @@ impl ConnectorInvokeTool {
                     };
                 match &binding.into {
                     nemesis_connectors::manifest::CredentialInto::Header(h) => {
+                        // Zeroizing 在此边界解包（副本进 HTTP 请求头/URL，释放
+                        // 时点由 secure-alloc 兜底擦零）。
+                        let secret_str = secret.as_str().to_string();
                         let value = match &binding.prefix {
-                            Some(p) => format!("{p}{secret}"),
-                            None => secret,
+                            Some(p) => format!("{p}{secret_str}"),
+                            None => secret_str,
                         };
                         cred_headers.push((h.clone(), value));
                     }
                     nemesis_connectors::manifest::CredentialInto::Query(q) => {
-                        query_pairs.push((q.clone(), secret));
+                        // Zeroizing 在此边界解包（同上，secure-alloc 兜底）。
+                        query_pairs.push((q.clone(), secret.as_str().to_string()));
                     }
                 }
             }

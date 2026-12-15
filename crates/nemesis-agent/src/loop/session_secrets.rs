@@ -251,9 +251,9 @@ fn expand_in_string(s: &mut String, scope: &str, secrets: &mut Vec<String>) -> R
             }
         };
         if !secret.is_empty() {
-            secrets.push(secret.clone());
+            secrets.push(secret.as_str().to_string());
         }
-        out.push_str(&secret);
+        out.push_str(secret.as_str());
         rest = &after_head[tail_rel + TEMPLATE_TAIL.len()..];
     }
     *s = out;

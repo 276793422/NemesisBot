@@ -50,7 +50,7 @@ func (m *TestAIBoardEdit) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	switch last.Role {
 	case "user":
 		execDir := extractWorkdirPath(last.Content)
@@ -146,9 +146,10 @@ func concatMessageContent(messages []Message) string {
 
 // lastUserContent 返回最后一条 user 消息的内容（即当前任务文本——B 端
 // 会话跨任务复用下，最后一条 user 恒为本次派发；找不到返回空串）。
+// F1 快照恒尾：跳过快照消息再找 user（f1_snapshot_compat 同族纪律）。
 func lastUserContent(messages []Message) string {
 	for i := len(messages) - 1; i >= 0; i-- {
-		if messages[i].Role == "user" {
+		if messages[i].Role == "user" && !IsSnapshotMessage(messages[i].Content) {
 			return messages[i].Content
 		}
 	}
@@ -157,14 +158,25 @@ func lastUserContent(messages []Message) string {
 
 // contentAfterLastUser 拼接最后一条 user 消息之后的全部消息内容（当前
 // 任务的工具轮次）——「锚点编辑是否已发生」只看这段，历史里早前任务的
-// "File edited" 不算数。
+// "File edited" 不算数。F1 快照在尾：拼接段排除快照消息。
 func contentAfterLastUser(messages []Message) string {
 	for i := len(messages) - 1; i >= 0; i-- {
-		if messages[i].Role == "user" {
-			return concatMessageContent(messages[i+1:])
+		if messages[i].Role == "user" && !IsSnapshotMessage(messages[i].Content) {
+			return concatMessageContent(filterSnapshots(messages[i+1:]))
 		}
 	}
-	return concatMessageContent(messages)
+	return concatMessageContent(filterSnapshots(messages))
+}
+
+// filterSnapshots 摘除 F1 快照消息（保持原序）。
+func filterSnapshots(messages []Message) []Message {
+	out := make([]Message, 0, len(messages))
+	for _, m := range messages {
+		if !IsSnapshotMessage(m.Content) {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func (m *TestAIBoardEdit) Delay() time.Duration { return 0 }

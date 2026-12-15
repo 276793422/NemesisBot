@@ -685,6 +685,16 @@ desc = ".nbskin 皮肤包加载/签名验证/设置页「皮肤」tab（/skins/*
 category = "subsystems"
 default = true
 
+# secure-alloc（2026-12-14 vault 内存擦除五层）：全局分配器 dealloc 前
+# volatile 擦零——堆上所有释放块 free 时点兜底擦零。安全默认开；IoT 极小
+# 构建可关（换掉每次 free 的 volatile 写开销）。
+[[feature]]
+id = "secure-alloc"
+label = "内存擦零分配器"
+desc = "全局堆分配器 dealloc 前 volatile 覆写零（vault 内存擦除五层；进程内所有释放的堆块——含 config api_key、reqwest/serde 残留——free 时点兜底擦零）。IoT 极小构建可关以省 free 开销"
+category = "subsystems"
+default = true
+
 # ── Build profile (cargo profile, not a feature) ───────────────────────────
 
 [[feature]]

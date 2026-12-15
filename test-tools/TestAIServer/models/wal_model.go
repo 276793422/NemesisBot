@@ -31,7 +31,7 @@ func (m *TestAIWal) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return "no messages"
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	if last.Role == "tool" {
 		return "WAL_TOOL_DONE"

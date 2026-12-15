@@ -35,7 +35,7 @@ func (m *TestAICodeMode) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return "no messages"
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	// tool 轮：完成值判定（成功 marker 精确匹配——脚本内数值算错也会
 	// 落到 FAILED 分支，不只测「跑完了」）。

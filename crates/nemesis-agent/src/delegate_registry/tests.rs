@@ -1081,7 +1081,7 @@ fn env_allowlist_via_global_vault_resolver() {
 
     // 安装桩解析器：GOOD_KEY → s3cret；BAD_KEY → Err。
     set_global_vault_resolver(Arc::new(|alias| match alias {
-        "GOOD_KEY" => Ok("s3cret".to_string()),
+        "GOOD_KEY" => Ok(zeroize::Zeroizing::new("s3cret".to_string())),
         other => Err(format!("alias '{other}' not in vault")),
     }));
     let ok = resolve_env_allowlist("unused", &["GOOD_KEY".to_string()]).unwrap();

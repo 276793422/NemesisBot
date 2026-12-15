@@ -1,4 +1,5 @@
 use super::*;
+use zeroize::Zeroizing;
 
 #[tokio::test]
 async fn test_http_transport_name() {
@@ -965,7 +966,7 @@ fn test_b_header_pairs_vault_reference_resolved() {
     // vault: 引用：装测试解析器后现查（镜像 stdio resolved_env 先例）。
     nemesis_config::set_global_vault_resolver(std::sync::Arc::new(|alias| {
         if alias == "mcp-hdr-token" {
-            Ok("vaulted-hdr-value".into())
+            Ok(Zeroizing::new("vaulted-hdr-value".to_string()))
         } else {
             Err(format!("别名不存在: {alias}"))
         }
@@ -984,9 +985,9 @@ fn test_b_header_pairs_resolved_value_control_chars_skipped() {
     // builder poison），server 表现为「整 server 挂但看不出为什么」。非法对
     // WARN 跳过；tab 放行（HeaderValue 允许）。
     nemesis_config::set_global_vault_resolver(std::sync::Arc::new(|alias| match alias {
-        "mcp-hdr-multiline" => Ok("tok\nen".into()),
-        "mcp-hdr-ctl" => Ok("a\u{1}b".into()),
-        "mcp-hdr-good" => Ok("tok\ttab-ok".into()),
+        "mcp-hdr-multiline" => Ok(Zeroizing::new("tok\nen".to_string())),
+        "mcp-hdr-ctl" => Ok(Zeroizing::new("a\u{1}b".to_string())),
+        "mcp-hdr-good" => Ok(Zeroizing::new("tok\ttab-ok".to_string())),
         _ => Err(format!("别名不存在: {alias}")),
     }));
     let out = resolved_header_pairs(&[
@@ -1154,7 +1155,7 @@ async fn test_b_close_clears_resolved_headers_and_reconnect_refreshes() {
     .expect("client build");
     nemesis_config::set_global_vault_resolver(std::sync::Arc::new(|alias| {
         if alias == "b-refresh-alias" {
-            Ok("v1".into())
+            Ok(Zeroizing::new("v1".to_string()))
         } else {
             Err(format!("别名不存在: {alias}"))
         }
@@ -1165,7 +1166,7 @@ async fn test_b_close_clears_resolved_headers_and_reconnect_refreshes() {
     // 轮换 vault 值 → close → 重连 → 新值。
     nemesis_config::set_global_vault_resolver(std::sync::Arc::new(|alias| {
         if alias == "b-refresh-alias" {
-            Ok("v2-rotated".into())
+            Ok(Zeroizing::new("v2-rotated".to_string()))
         } else {
             Err(format!("别名不存在: {alias}"))
         }

@@ -51,7 +51,7 @@ func (m *TestAIConn) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	// 工具结果回灌轮：无需特殊处理，终端文本收口。
 	if last.Role == "tool" {

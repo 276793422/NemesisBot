@@ -60,7 +60,7 @@ func (m *TestAIExpert) Process(messages []Message) string {
 }
 
 func (m *TestAIExpert) masterTurn(messages []Message) string {
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	switch last.Role {
 	case "tool":
 		// 子代理终态回执 → 原样回传（FENCE_VERIFIED / FENCE_MISSING /

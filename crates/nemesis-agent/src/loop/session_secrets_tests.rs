@@ -66,7 +66,7 @@ fn expand_basic_within_scope_top_level_string_slot() {
     let _cleanup = Cleanup;
     set_global_vault_resolver(Arc::new(|alias| {
         assert_eq!(alias, "agent/sess-1/token");
-        Ok("sk-real-secret-value".to_string())
+        Ok(zeroize::Zeroizing::new("sk-real-secret-value".to_string()))
     }));
     let raw = r#"{"url":"https://api.example.com","token":"{{vault:agent/sess-1/token}}"}"#;
     let (out, secrets) =
@@ -84,8 +84,8 @@ fn expand_embedded_and_multiple() {
     let _g = VAULT_SLOT_LOCK.lock();
     let _cleanup = Cleanup;
     set_global_vault_resolver(Arc::new(|alias| match alias {
-        "agent/sess-1/a" => Ok("AAA".to_string()),
-        "agent/sess-1/b" => Ok("BBB".to_string()),
+        "agent/sess-1/a" => Ok(zeroize::Zeroizing::new("AAA".to_string())),
+        "agent/sess-1/b" => Ok(zeroize::Zeroizing::new("BBB".to_string())),
         _ => Err("unexpected".to_string()),
     }));
     // 同串多处 + 跨字段 + 嵌入更长文本（都在 env 对象槽叶内）。
@@ -104,7 +104,9 @@ fn expand_embedded_and_multiple() {
 fn object_keys_not_rewritten() {
     let _g = VAULT_SLOT_LOCK.lock();
     let _cleanup = Cleanup;
-    set_global_vault_resolver(Arc::new(|_alias| Ok("X".to_string())));
+    set_global_vault_resolver(Arc::new(|_alias| {
+        Ok(zeroize::Zeroizing::new("X".to_string()))
+    }));
     // 占位符语义是「值里引用凭据」：键名不改写（宁缺毋滥）——键上的模板
     // 形态不触发检测也不展开，值原样、无收集（resolver 未触达也能证明
     // 改写没发生在键上）。
@@ -152,7 +154,7 @@ fn unclosed_template_kept_literal() {
     // 无闭合 = 非合法模板形态，按字面量保留（同串后续合法模板照常展开）。
     set_global_vault_resolver(Arc::new(|alias| {
         assert_eq!(alias, "agent/sess-1/ok");
-        Ok("V".to_string())
+        Ok(zeroize::Zeroizing::new("V".to_string()))
     }));
     let raw =
         r#"{"env":{"a":"head {{vault:agent/sess-1/ok no tail","b":"{{vault:agent/sess-1/ok}}"}}"#;
@@ -184,7 +186,9 @@ fn unknown_alias_error_propagates() {
 fn empty_secret_expands_but_not_collected() {
     let _g = VAULT_SLOT_LOCK.lock();
     let _cleanup = Cleanup;
-    set_global_vault_resolver(Arc::new(|_alias| Ok(String::new())));
+    set_global_vault_resolver(Arc::new(|_alias| {
+        Ok(zeroize::Zeroizing::new(String::new()))
+    }));
     let raw = r#"{"env":{"k":"{{vault:agent/sess-1/empty}}"}}"#;
     let (out, secrets) =
         expand_session_placeholders_in_slots(raw, "sess-1", &["env"]).expect("expands");
@@ -200,7 +204,7 @@ fn alias_trim_insensitive() {
     // 模板内两侧空白容忍（模型书写噪声）；闸面按 trim 后比对。
     set_global_vault_resolver(Arc::new(|alias| {
         assert_eq!(alias, "agent/sess-1/t");
-        Ok("T".to_string())
+        Ok(zeroize::Zeroizing::new("T".to_string()))
     }));
     let raw = r#"{"env":{"k":"{{vault: agent/sess-1/t }}"}}"#;
     let (out, _) = expand_session_placeholders_in_slots(raw, "sess-1", &["env"]).expect("expands");

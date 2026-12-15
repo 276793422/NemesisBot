@@ -127,6 +127,11 @@ mod notify;
 /// allow 随接线移除。
 #[allow(dead_code)]
 mod projects;
+/// 全局擦零分配器（vault 内存擦除五层）：dealloc 前 volatile 覆写零，
+/// 堆上所有释放块（含 config api_key/reqwest/serde 三方残留）free 时点
+/// 兜底擦零。`secure-alloc` feature 闸（默认开；IoT 经 customize 关）。
+#[cfg(feature = "secure-alloc")]
+mod secure_alloc;
 /// selfupdate 工具面：selfupdate_check（只读）/ selfupdate_apply（提案，
 /// 人类闸=编排内 CRITICAL 审批卡）。主 loop 专属注册，编译闸=selfupdate。
 #[cfg(feature = "selfupdate")]

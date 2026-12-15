@@ -41,7 +41,7 @@ func (m *TestAIKb) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return "no messages"
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 
 	// 声明注入检测：任意消息出现「# 天工」即算看到（不挑注入形态）。
 	declSeen := false

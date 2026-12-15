@@ -61,7 +61,7 @@ func (m *TestAISpawn) Process(messages []Message) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	last := messages[len(messages)-1]
+	last := LastBusinessMessage(messages)
 	// 路径只锚定当前任务（最后一条 user 消息）——会话复用下早前任务的
 	// SPAWN_PATH 留在历史里，全历史扫描会拿错目标（board-edit 同款纪律）。
 	path := spawnPathFrom(lastUserContent(messages))

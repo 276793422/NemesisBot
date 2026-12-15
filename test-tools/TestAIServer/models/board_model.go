@@ -112,7 +112,7 @@ func (m *TestAIBoard) masterProcess(messages []Message) string {
 	input := buf.String()
 
 	if len(messages) > 0 {
-		last := messages[len(messages)-1]
+		last := LastBusinessMessage(messages)
 		switch {
 		case last.Role == "user":
 			if strings.Contains(last.Content, "[取证请求 board_selfcheck:") {
