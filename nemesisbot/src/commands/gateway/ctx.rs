@@ -246,11 +246,6 @@ impl GatewayCtx {
         // 必须先于任何会话读写执行（放 Step 3 后、agent/web 装配前）。
         nemesis_agent::chat_log::migrate_nested_session_logs();
 
-        // Step 3a: Ensure exe directory is in PATH so LLM shell tools can find nemesisbot
-        if common::ensure_exe_in_path() {
-            tracing::info!("[Gateway] Added exe directory to PATH for LLM shell access");
-        }
-
         // Step 4: Load configuration into the runtime cache (single source of
         // truth). `cfg` is a startup snapshot for one-time reads below; live
         // consumers (executor.sandbox, …) read `config_store.handle()` so toggles
@@ -276,13 +271,31 @@ impl GatewayCtx {
             crate::commands::sandbox::ensure_sandbox_ready(&home, sandbox_enabled);
         }
 
+        // Step 5: Initialize logger from config
+        // args_os+lossy：非 UTF-8 参数 panic 面（common::collect_args_lossy 同源）。
+        let mut args: Vec<String> = common::collect_args_lossy().into_iter().skip(2).collect();
+        args.extend(extra_args.iter().cloned());
+        let _log_flags = common::init_logger_from_config(&config_path, &args);
+
+        // Step 3a（自 Step 3 原位后移，BUG-20261215-012 横扫同族）：Ensure exe
+        // directory is in PATH so LLM shell tools can find nemesisbot。PATH 对
+        // LLM shell 工具的生效窗口是 agent loop 运行期（远晚于此），前移到
+        // logger init 之前只会让成功臂 info! 蒸发。
+        if common::ensure_exe_in_path() {
+            info!("[Gateway] Added exe directory to PATH for LLM shell access");
+        }
+
         // [capture] Initialize the diagnostic capture sink — failure-triggered
         // only (zero happy-path overhead). Reads `debug.capture.enabled`
         // (defaults to true when unset). Evidence lands in
-        // `{workspace}/logs/capture/{session_key}/{ts}_{signal}/` only when a
-        // failure signal fires (LLM retry exhausted / context overflow / session
-        // overwrite / agent error funnel). Diagnostic only — does not change any
-        // control flow or business logic.
+        // `{session_home}/capture/{ts}_{signal}/`（typed 会话 v3 收敛；未定形
+        // 会话回落 `{workspace}/logs/capture/{sanitize(session_key)}/`）only
+        // when a failure signal fires (LLM retry exhausted / context overflow /
+        // session overwrite / agent error funnel). Diagnostic only — does not
+        // change any control flow or business logic.
+        // 位置纪律：必须在 `init_logger_from_config` **之后**——gateway 在此
+        // 之前无 subscriber，armed info!（及 session_error 记录器 init 故障
+        // warn）会静默蒸发（BUG-20261215-012，同文件两处先例同纪律）。
         {
             let capture_enabled = cfg.debug.as_ref().is_none_or(|d| d.capture.enabled);
             nemesis_agent::capture_sink::CaptureSink::init(home.join("workspace"), capture_enabled);
@@ -301,11 +314,13 @@ impl GatewayCtx {
             }
         }
 
-        // Step 5: Initialize logger from config
-        // args_os+lossy：非 UTF-8 参数 panic 面（common::collect_args_lossy 同源）。
-        let mut args: Vec<String> = common::collect_args_lossy().into_iter().skip(2).collect();
-        args.extend(extra_args.iter().cloned());
-        let _log_flags = common::init_logger_from_config(&config_path, &args);
+        // #2 安全分级：装配期档位态势（非法值 WARN / 生效形态 INFO /
+        // charter 未登记 WARN——standard+）。一次性，不阻塞启动。
+        // 位置纪律（BUG-20261215-012 横扫同族）：自 gateway.rs pre-assemble
+        // 块迁入——subscriber 在上方 init_logger_from_config 才安装，原位
+        // 三臂 tracing 事件全部蒸发（档位态势 INFO 是无条件行，装配日志
+        // 里整行缺席即实锤）。
+        super::log_security_level_posture(&home);
 
         // Step 5a-前置：人格归档存量回迁（BUG-20261126 配套，幂等）。
         // 位置纪律：必须在 `init_logger_from_config` **之后**（首版放
@@ -2043,3 +2058,7 @@ mod w4_cron_chat_id_tests;
 /// （BUG-20261214-021）：cron tick 注入接受度单测（总线拒绝 = Err 未投递）。
 #[cfg(test)]
 mod w5_cron_inject_tick_tests;
+
+/// （BUG-20261215-012）：[capture] 块位置纪律钉（logger init 后 armed info! 才可见）。
+#[cfg(test)]
+mod w6_capture_logger_order_tests;

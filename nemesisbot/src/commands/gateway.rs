@@ -196,15 +196,20 @@ pub(crate) fn migrate_legacy_max_tool_iterations(config_file: &std::path::Path) 
             nemesis_utils::write_file_atomic(&config_file.to_string_lossy(), s.as_bytes(), 0o600)
         });
     match write {
-        Ok(()) => tracing::warn!(
-            "[Config] 已迁移旧缺省值 agents.defaults.max_tool_iterations: {} → 0（不限）。\
+        // eprintln 形态（BUG-20261215-012 横扫同族）：本迁移必须先于
+        // GatewayCtx::assemble 读配置执行（见调用点注记），而 subscriber
+        // 在 assemble 内部 init_logger_from_config 才安装——tracing::warn!
+        // 在此窗口静默蒸发（同文件 webchat arm「WARN 同款 eprintln 形态」
+        // 同纪律）。
+        Ok(()) => eprintln!(
+            "[gateway] WARN: [Config] 已迁移旧缺省值 agents.defaults.max_tool_iterations: {} → 0（不限）。\
              20=早期 onboard 模板遗留（长任务 20 轮即暂停，2026-10-19 用户报告）；\
              100=旧 OpenClaw 迁移骨架遗留（BUG-20261125-045）。\
              如确需限轮请手动改回。",
             current.unwrap_or_default()
         ),
-        Err(e) => tracing::warn!(
-            "[Config] 旧缺省值迁移写盘失败（忽略，按原值 {} 运行）: {e}",
+        Err(e) => eprintln!(
+            "[gateway] WARN: [Config] 旧缺省值迁移写盘失败（忽略，按原值 {} 运行）: {e}",
             current.unwrap_or_default()
         ),
     }
@@ -343,9 +348,9 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
         // 读配置：AgentLoop 的轮顶预算每轮新鲜读 raw config.json，
         // 迁移落盘后热读与 typed 装配双面一致。
         migrate_legacy_max_tool_iterations(&crate::common::config_path(&home));
-        // #2 安全分级：装配期档位态势（非法值 WARN / 生效形态 INFO /
-        // charter 未登记 WARN——standard+）。一次性，不阻塞启动。
-        log_security_level_posture(&home);
+        // #2 安全分级态势日志已迁 `GatewayCtx::assemble`（logger init 后，
+        // BUG-20261215-012 横扫同族：subscriber 在 assemble 内部才安装，
+        // 非法档位 WARN / posture INFO / charter WARN 三臂全在此窗口蒸发）。
         let ws_dir = crate::common::workspace_path(&home);
         // 子代理可见性：注册表落盘路径早期注入（幂等；
         // 必须先于 global() 首次物化——首个 spawn 闭包运行远晚于此）。
@@ -362,11 +367,14 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
             &ws_dir,
             crate::common::VERSION_INFO.git_commit,
         );
+        // eprintln 形态（BUG-20261215-012 横扫同族）：本块含 subagent_registry
+        // init 等「必须先于 assemble」约束项，不能整体后移进 subscriber 安装
+        // 之后的窗口——tracing 事件在此静默蒸发，改用 webchat arm 同款
+        // eprintln（同文件「WARN 同款 eprintln 形态」纪律）。
         if recovery.action != "none" {
-            tracing::info!(
-                "[Gateway] selfupdate boot recovery: {} ({})",
-                recovery.action,
-                recovery.detail
+            eprintln!(
+                "[gateway] INFO: [Gateway] selfupdate boot recovery: {} ({})",
+                recovery.action, recovery.detail
             );
         }
         // BUG-20261214-008：自更新收口回写 ARP DisplayVersion（原地 rename
@@ -379,14 +387,15 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
                 })
             });
             match arp_res {
-                Some(Ok(true)) => tracing::info!(
-                    "[Gateway] selfupdate: ARP DisplayVersion 已回写至 {}",
+                // eprintln 形态（BUG-20261215-012 横扫同族，见上块注记）。
+                Some(Ok(true)) => eprintln!(
+                    "[gateway] INFO: [Gateway] selfupdate: ARP DisplayVersion 已回写至 {}",
                     crate::common::VERSION_INFO.version
                 ),
                 Some(Ok(false)) => {}
-                Some(Err(e)) => {
-                    tracing::warn!("[Gateway] selfupdate: ARP 版本回写失败（不阻塞）: {e:#}")
-                }
+                Some(Err(e)) => eprintln!(
+                    "[gateway] WARN: [Gateway] selfupdate: ARP 版本回写失败（不阻塞）: {e:#}"
+                ),
                 None => {}
             }
         }
