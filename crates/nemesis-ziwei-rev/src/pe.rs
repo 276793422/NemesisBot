@@ -4,7 +4,7 @@
 //! VirtualAddress 映射）。头部结构两者逐字节同形；映射只在节区段不同。
 //! 全程有界读取——损坏/截断输入返回 Err，绝不 panic。
 //!
-//! nemesis-injector::ziwei_wow64:pe_export_rvas（已验证的
+//! nemesis-injector::ziwei_wow64::pe_export_rvas（已验证的
 //! Toolhelp + 导出表走法）；本模块是更完整的纯解析版本。
 
 use serde::{Deserialize, Serialize};
@@ -141,8 +141,8 @@ impl PeInfo {
         let opt = coff + 20;
         let magic = u16_at(bytes, opt)?;
         let (image_base, dd_off) = match magic {
-            0x10B => (u32_at(bytes, opt + 28)? as u64, opt + 96),
-            0x20B => (u64_at(bytes, opt + 24)?, opt + 112), // +
+            0x10B => (u32_at(bytes, opt + 28)? as u64, opt + 96), // PE32
+            0x20B => (u64_at(bytes, opt + 24)?, opt + 112),       // PE32+
             m => return Err(PeError::BadOptionalMagic(m)),
         };
         let entry_rva = u32_at(bytes, opt + 16)?;
@@ -488,7 +488,7 @@ pub fn parse_cfg_function_table(file: &[u8], pe: &PeInfo) -> Option<Vec<u32>> {
     }
     // 条目格式（GFIDS 表）：每条目 = 4 字节 LE RVA + GuardFlags 高 4 位字节的
     // 补充元数据（stride = 4 + meta）。真 PE 对质（Win11 notepad/cmd/where
-    // 探针）：131/142/8 条全读出升序.text RVA；若按 8 字节 VA 读则全表无法
+    // 探针）：131/142/8 条全读出升序 .text RVA；若按 8 字节 VA 读则全表无法
     // 映射回镜像——RVA 形态是唯一与真实二进制自洽的解读。
     let meta_bytes = ((flags >> 28) & 0xF) as usize;
     let stride = 4 + meta_bytes;
@@ -510,7 +510,7 @@ pub fn parse_cfg_function_table(file: &[u8], pe: &PeInfo) -> Option<Vec<u32>> {
 }
 
 /// TLS 目录回调数组（dd[9]）→ 回调函数 RVA 清单（隐藏入口种子：动态库
-/// 加载/DLL_PROCESS_ATTACH 前最先执行的用户代码，递归下降与.pdata 都
+/// 加载/DLL_PROCESS_ATTACH 前最先执行的用户代码，递归下降与 .pdata 都
 /// 不覆盖 TLS 回调）。AddressOfCallBacks 是 VA 指针数组（NULL 终止）。
 pub fn parse_tls_callbacks(file: &[u8], pe: &PeInfo) -> Option<Vec<u32>> {
     // 目录布局按 machine 分支（BUG-20261124-042）：IMAGE_TLS_DIRECTORY64 的
@@ -680,7 +680,7 @@ pub struct DebugEntry {
 #[derive(Debug, Clone, Serialize)]
 pub struct DebugInfo {
     pub entries: Vec<DebugEntry>,
-    /// RSDS/ CodeView 载荷里的 PDB 路径（缺席 None）。
+    /// RSDS/NB10 CodeView 载荷里的 PDB 路径（缺席 None）。
     pub pdb_path: Option<String>,
 }
 
@@ -723,7 +723,7 @@ pub fn parse_debug_file(file: &[u8], pe: &PeInfo) -> Option<DebugInfo> {
             if let Some(p) = payload
                 && p.len() >= 24
             {
-                // RSDS：magic 4 + GUID 16 + age 4 → 路径；magic 4 + sig 4 + age 4 → 路径
+                // RSDS：magic 4 + GUID 16 + age 4 → 路径；NB10：magic 4 + sig 4 + age 4 → 路径
                 let (skip, ok_magic) = if &p[0..4] == b"RSDS" {
                     (24usize, true)
                 } else if &p[0..4] == b"NB10" {

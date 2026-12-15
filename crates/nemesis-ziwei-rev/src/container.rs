@@ -61,7 +61,7 @@ pub struct SeedContrib {
 
 /// PE 容器种子装配供给器（磁盘文件形态：导出/延迟导入无关的表全部解析自
 /// exe 文件）。六来源全部可选：目录缺席 → 空贡献；nopsled 字节启发式恒在
-/// 兜底（x86 无.pdata / 无 CFG 表的裸二进制也有种子可下）。
+/// 兜底（x86 无 .pdata / 无 CFG 表的裸二进制也有种子可下）。
 pub fn pe_seed_contribs(img: &ImageMap, exe_file: &[u8]) -> Vec<SeedContrib> {
     // .text 界（首可执行节）；界外种子丢弃——递归下降活动窗口只在界内。
     let bounds = pe_text_bounds(img);
@@ -132,7 +132,7 @@ pub fn pe_seed_contribs(img: &ImageMap, exe_file: &[u8]) -> Vec<SeedContrib> {
     out
 }
 
-/// 首可执行节界（analyze 原.text 定位逻辑收编；无可执行节 = None）。
+/// 首可执行节界（analyze 原 .text 定位逻辑收编；无可执行节 = None）。
 pub fn pe_text_bounds(img: &ImageMap) -> Option<(u32, u32)> {
     img.pe
         .sections

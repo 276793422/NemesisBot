@@ -142,8 +142,8 @@ pub fn pe_export_rvas(path: &std::path::Path, names: &[&str]) -> Result<Vec<u64>
     let opt = coff + 20;
     let magic = u16_at(opt)?;
     let (data_dirs_off, _opt_hdr_size) = match magic {
-        0x10B => (opt + 96, u16_at(coff + 16)? as usize),
-        0x20B => (opt + 112, u16_at(coff + 16)? as usize), // +
+        0x10B => (opt + 96, u16_at(coff + 16)? as usize), // PE32
+        0x20B => (opt + 112, u16_at(coff + 16)? as usize), // PE32+
         m => return Err(format!("未知可选头 magic {m:#x}")),
     };
     let export_rva = u32_at(data_dirs_off)?;

@@ -115,7 +115,7 @@ fn real_pe_file_domain_full_chain() {
         "entry 0x{:X} 应在函数集",
         info.entry_rva
     );
-    // 全部函数起点落在.text 界内（递归下降不出界）
+    // 全部函数起点落在 .text 界内（递归下降不出界）
     assert!(
         set.functions
             .iter()
@@ -242,9 +242,9 @@ fn temp_ws() -> PathBuf {
     d
 }
 
-/// 真实系统进程走 select_target → snapshot → analyze → 查询全链。/
+/// 真实系统进程走 select_target → snapshot → analyze → 查询全链。
 /// 证明 attach 机制用的是自编 dummy；本腿证明同一机制在真实二进制上成立：
-/// 缺省用系统 cmd.exe（CFG/ASLR/大.text）；`ZIWEI_REAL_PE_LIVE` 可指自编
+/// 缺省用系统 cmd.exe（CFG/ASLR/大 .text）；`ZIWEI_REAL_PE_LIVE` 可指自编
 /// 新编译样本（`--serve` 保活模式，见 ziwei_sample.rs）。
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]

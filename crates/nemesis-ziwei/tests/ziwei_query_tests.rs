@@ -681,7 +681,7 @@ fn analyze_summary_pdata_reconciliation() {
     let summary = fx.mgr.analyze(&fx.dir).unwrap();
     assert_eq!(summary["pdata_funcs"], 1); // .pdata 只登记 func0
     assert_eq!(summary["functions"], 4); // 递归下降三函数 + TLS/CFG 种子补 tls_func
-    assert_eq!(summary["cfg_funcs"], 4); // CFG 表四条目全在.text 界内 = discovered 对齐
+    assert_eq!(summary["cfg_funcs"], 4); // CFG 表四条目全在 .text 界内 = discovered 对齐
     let by_src = &summary["seeds_by_source"];
     assert_eq!(by_src["entry"], 1);
     assert_eq!(by_src["pdata"], 1);

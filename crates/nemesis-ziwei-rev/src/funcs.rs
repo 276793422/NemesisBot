@@ -46,7 +46,7 @@ impl FunctionSet {
     }
 }
 
-/// 单函数解码上限（防御：数据被误当代码时 bounded 停，不烧穿.text）。
+/// 单函数解码上限（防御：数据被误当代码时 bounded 停，不烧穿 .text）。
 const MAX_INSNS_PER_FUNC: usize = 8192;
 
 /// 递归下降恢复。
@@ -126,12 +126,12 @@ pub fn recover(
                     if !info.calls.contains(&t) {
                         info.calls.push(t);
                     }
-                    // 直接调用目标 = 新种子（在.text 内才追）
+                    // 直接调用目标 = 新种子（在 .text 内才追）
                     if t >= text_range.0 && t < text_range.1 && !set.contains(t) {
                         work.push(t);
                     }
                 } else if !(t >= text_range.0 && t < text_range.1) {
-                    // jmp 出.text：结束（表尾/尾调用到数据边界），保守停
+                    // jmp 出 .text：结束（表尾/尾调用到数据边界），保守停
                     info.insns.push(insn.clone());
                     info.end_rva = next;
                     break;
