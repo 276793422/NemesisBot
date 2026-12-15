@@ -425,6 +425,48 @@ async fn enable_disable_state_machine() {
 }
 
 #[tokio::test]
+async fn stalled_goal_unlock_roundtrip() {
+    // ⑥（2026-12-15 goal 链）：agent stall → blocked/stalled 呈现 +
+    // enable 解锁清码全链（人面恢复零新增的契约钉）。
+    let home = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(home.path());
+    let _g = isolate(home.path(), SESSION_KEY);
+    create_goal(&ctx, "bench-goal-a").await.unwrap();
+
+    let ws = home.path().join("workspace");
+    nemesis_goals::update_registry(&ws, |entries| {
+        let e = entries.iter_mut().find(|e| e.id == "G1").unwrap();
+        e.status = nemesis_goals::GoalStatus::Blocked;
+        e.blocked_code = Some("stalled".to_string());
+        e.blocked_message = Some("缺少用户提供的 API key".to_string());
+        Ok(())
+    })
+    .unwrap();
+
+    // 详情面呈现 stalled 码与原因（GoalsView 数据驱动消费面）。
+    let got = GoalsHandler
+        .handle_cmd("get", Some(serde_json::json!({"id": "G1"})), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got["blocked_code"].as_str(), Some("stalled"));
+    assert_eq!(
+        got["blocked_message"].as_str(),
+        Some("缺少用户提供的 API key")
+    );
+
+    // enable 解锁：回 active + 清注记。
+    let out = GoalsHandler
+        .handle_cmd("enable", Some(serde_json::json!({"id": "G1"})), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["status"].as_str(), Some("active"));
+    assert_eq!(out["blocked_code"], serde_json::Value::Null);
+    assert_eq!(out["blocked_message"], serde_json::Value::Null);
+}
+
+#[tokio::test]
 async fn update_edits_content_rejects_done() {
     let home = tempfile::tempdir().unwrap();
     let ctx = make_ctx(home.path());

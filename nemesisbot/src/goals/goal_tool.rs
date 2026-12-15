@@ -1,6 +1,9 @@
-//! 目标系统 agent 工具面（2026-11-17 计划）：`goal` 单工具三 action——
+//! 目标系统 agent 工具面（2026-11-17 计划）：`goal` 单工具 action——
 //! `add`（自建目标绑定当前会话）/ `delete`（仅删自建）/ `disable`
-//! （停用当前会话目标；人建目标受 `goals.allow_agent_disable` 全局开关）。
+//! （停用当前会话目标；人建目标受 `goals.allow_agent_disable` 全局开关）/
+//! `stall`（等人停车：blocked+stalled，2026-12-15 goal 链⑥——agent 缺
+//! 材料/授权/裁决时诚实停车而非无限重试，人经 Dashboard goals.enable
+//! 解锁；闸与 disable 同款）。
 //!
 //! 防自锁（计划钦定）：agent 工具面**不含** enable / done——enable 归人
 //! （paused/blocked 恢复），done 唯一出口是评估闸判定（agent 自称完成不
@@ -95,7 +98,11 @@ impl nemesis_agent::r#loop::Tool for GoalTool {
          your own goal; human-created goals cannot be deleted by agent), \
          `disable` (pause the session goal until a human re-enables it; \
          human-created goals may be blocked by config \
-         `goals.allow_agent_disable`). You cannot mark a goal done or \
+         `goals.allow_agent_disable`), `stall` (block the goal as \
+         stalled and stop retrying — use when you are missing user \
+         input, authorization or a decision to make progress; provide a \
+         human-readable `reason`; a human re-enables it from the \
+         Dashboard). You cannot mark a goal done or \
          re-enable it — only the evaluation gate decides completion and \
          only a human unlocks. For long tasks (likely dozens of tool \
          rounds), call `add` at the start with verifiable acceptance \
@@ -108,10 +115,11 @@ impl nemesis_agent::r#loop::Tool for GoalTool {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["add", "delete", "disable"], "description": "Which goal operation to perform." },
+                "action": { "type": "string", "enum": ["add", "delete", "disable", "stall"], "description": "Which goal operation to perform." },
                 "content": { "type": "string", "description": "add: goal text with concrete acceptance criteria (the gate checks every turn against this)." },
                 "max_rounds": { "type": "integer", "minimum": 0, "description": "add: CONTINUE-round budget (0 = unlimited, default 256)." },
-                "eval_model": { "type": "string", "description": "add: evaluation model slot; \"small\" uses the chore model, omit for the main model." }
+                "eval_model": { "type": "string", "description": "add: evaluation model slot; \"small\" uses the chore model, omit for the main model." },
+                "reason": { "type": "string", "description": "stall: human-readable reason you are blocked (missing input / authorization / decision) — shown on the Dashboard." }
             },
             "required": ["action"]
         })
@@ -123,7 +131,7 @@ impl nemesis_agent::r#loop::Tool for GoalTool {
         let action = parsed
             .get("action")
             .and_then(|v| v.as_str())
-            .ok_or("缺少 action（add/delete/disable）")?;
+            .ok_or("缺少 action（add/delete/disable/stall）")?;
         if context.session_key.is_empty() {
             return Err("本会话无会话键，无法绑定目标".to_string());
         }
@@ -131,7 +139,8 @@ impl nemesis_agent::r#loop::Tool for GoalTool {
             "add" => self.add(&parsed, context).await,
             "delete" => self.delete(context).await,
             "disable" => self.disable(context).await,
-            other => Err(format!("未知 action: {other}（add/delete/disable）")),
+            "stall" => self.stall(&parsed, context).await,
+            other => Err(format!("未知 action: {other}（add/delete/disable/stall）")),
         }
     }
 }
@@ -243,6 +252,57 @@ impl GoalTool {
         Ok(format!(
             "目标 {} 已停用（{}）。评估闸不再触发；恢复需人工经 Dashboard goals.enable。",
             goal.id, status
+        ))
+    }
+
+    /// ⑥ 等人停车（2026-12-15 goal 链）：Active → blocked(stalled) +
+    /// 人读原因。闸与 disable 同款纪律：自有 goal 直接停，人建 goal 受
+    /// `goals.allow_agent_disable` 全局开关；非 Active（评估闸已判
+    /// done / 已被人 paused / 已 blocked）诚实拒。恢复面零新增——
+    /// WSAPI goals.enable 既有解锁路径（blocked→active + 清 code）。
+    async fn stall(
+        &self,
+        parsed: &serde_json::Value,
+        context: &RequestContext,
+    ) -> Result<String, String> {
+        let reason = parsed
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("缺少 reason（人工可读的停车原因：缺什么材料/授权/裁决）")?;
+        let goal = find_bound_goal(&self.workspace, &context.session_key)?
+            .ok_or_else(|| "本会话未绑定任何未完成目标".to_string())?;
+        if goal.created_by != GoalCreatedBy::Agent
+            && !allow_agent_disable(self.config_path.as_deref())
+        {
+            return Err(format!(
+                "目标 {} 由人工创建，且配置 goals.allow_agent_disable=false 禁止 agent 停车人工目标——请经 question 工具向用户说明后等待用户处理",
+                goal.id
+            ));
+        }
+        update_registry(&self.workspace, |entries| {
+            let e = entries
+                .iter_mut()
+                .find(|e| e.id == goal.id)
+                .ok_or_else(|| format!("goal {} 不存在", goal.id))?;
+            if !nemesis_goals::transition_allowed(e.status, GoalStatus::Blocked) {
+                return Err(format!(
+                    "goal {} 当前状态 {}，不允许转移到 blocked（仅 active 可等人停车）",
+                    e.id,
+                    e.status.as_str()
+                ));
+            }
+            e.status = GoalStatus::Blocked;
+            e.blocked_code = Some("stalled".to_string());
+            e.blocked_message = Some(reason.to_string());
+            e.updated_at_ms = now_ms();
+            Ok(())
+        })?;
+        Ok(format!(
+            "目标 {} 已停车（blocked/stalled）。评估闸不再注入；原因已记录，\
+             由人工经 Dashboard goals.enable 解锁后继续。不要继续重试该目标——解锁前再做也是白烧轮次。",
+            goal.id
         ))
     }
 }

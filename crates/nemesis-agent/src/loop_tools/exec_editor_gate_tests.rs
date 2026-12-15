@@ -281,6 +281,7 @@ async fn register_shared_tools_exec_inherits_editor_gate() {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        read_extra_roots: Vec::new(),
     };
     let cfg = super::SharedToolConfig {
         workspace: Some(ws.to_string_lossy().to_string()),
@@ -307,6 +308,7 @@ async fn register_shared_tools_exec_inherits_editor_gate() {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        read_extra_roots: Vec::new(),
     };
     let cfg_plain = super::SharedToolConfig {
         workspace: Some(ws.to_string_lossy().to_string()),

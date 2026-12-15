@@ -297,6 +297,15 @@ pub struct WorkspaceBoundary {
     /// 项目会话 = `[agent_home]`（Bot 可自改的数据域，围栏第二根）；
     /// 其余形态 = 空（行为与单根版逐字节一致）。
     pub extra_roots: Vec<PathBuf>,
+    /// **读族专属**附加放行根：read 族（read_file / list_dir / grep /
+    /// search_code 等非写删工具）落任一根内即放行；写删族不认（写删仍
+    /// 走 root ∪ extra_roots ∪ editor_gate 既有语义）。与
+    /// [`Self::extra_roots`]（读写通用）相对照——读面放开、写面收紧的
+    /// 不对称放行（goal 系统⑤：项目会话执行根 = 项目目录、restrict
+    /// 强制 true，goal 轮注入要求 agent 重读主 workspace 的
+    /// `goals/{id}.goal.md`——只改注入文案是假修，绝对路径照样被边界
+    /// 拒读；放行面收窄到读族 + 精确到 goals 子目录，写删面零扩大）。
+    pub read_extra_roots: Vec<PathBuf>,
     /// editor 放行开关闸（两层不认账修复）：Some 时界外路径
     /// 拒绝前先问闸（`(归一后路径, 是否写删族) -> 放行`），判定与审批层
     /// `EditorAccessState::evaluate` 同源——审批层认开关，围栏同一裁决；
@@ -364,6 +373,7 @@ impl std::fmt::Debug for WorkspaceBoundary {
             .field("root", &self.root)
             .field("restrict", &self.restrict)
             .field("extra_roots", &self.extra_roots)
+            .field("read_extra_roots", &self.read_extra_roots)
             .field("editor_gate", &self.editor_gate.is_some())
             .field("goals_guard", &self.goals_guard.is_some())
             .field("protect_log_tree", &self.protect_log_tree)
@@ -498,6 +508,16 @@ pub fn validate_workspace_path(
         let extra_canon = canonicalize_for_compare(extra);
         if resolved.starts_with(&extra_canon) {
             return Ok(resolved);
+        }
+    }
+    // 读族专属放行根：写删族不认（写删面零扩大——goal 系统⑤，项目会话
+    // 重读主 workspace goals/ 目录专用）。防护与 extra_roots 同款。
+    if !family.is_write_delete() {
+        for extra in &boundary.read_extra_roots {
+            let extra_canon = canonicalize_for_compare(extra);
+            if resolved.starts_with(&extra_canon) {
+                return Ok(resolved);
+            }
         }
     }
     // editor 放行开关闸：传**归一后**路径（逃逸/8.3 形态

@@ -3151,6 +3151,7 @@ async fn test_summarize_multipart_part_failure_returns_none() {
         32_000,
         true,
         true,
+        false,
         &provider,
         "m",
         "test-session",
@@ -3186,6 +3187,7 @@ async fn test_summarize_multipart_both_parts_fail_returns_none() {
         32_000,
         true,
         true,
+        false,
         &provider,
         "m",
         "test-session",
@@ -3220,6 +3222,7 @@ async fn test_summarize_multipart_merge_failure_falls_back_to_concat() {
         32_000,
         true,
         true,
+        false,
         &provider,
         "m",
         "test-session",
@@ -3227,7 +3230,9 @@ async fn test_summarize_multipart_merge_failure_falls_back_to_concat() {
     )
     .await;
 
-    let summary = out.expect("both parts valid → concat fallback, not None");
+    let summary = out
+        .expect("both parts valid → concat fallback, not None")
+        .summary;
     assert!(
         summary.contains("part one summary") && summary.contains("part two summary"),
         "fallback must carry both validated parts, got {summary:?}"
@@ -3253,6 +3258,7 @@ async fn test_summarize_batch_failure_returns_none() {
         32_000,
         true,
         true,
+        false,
         &provider,
         "m",
         "test-session",
@@ -3282,6 +3288,7 @@ async fn test_summarize_empty_output_retries_then_succeeds() {
         32_000,
         true,
         true,
+        false,
         &provider,
         "m",
         "test-session",
@@ -3290,7 +3297,7 @@ async fn test_summarize_empty_output_retries_then_succeeds() {
     .await;
 
     assert_eq!(
-        out.as_deref(),
+        out.as_ref().map(|o| o.summary.as_str()),
         Some("recovered summary"),
         "retry after empty output must recover the summary"
     );
@@ -3317,6 +3324,7 @@ async fn test_summarize_both_empty_outputs_return_none() {
         32_000,
         true,
         true,
+        false,
         &provider,
         "m",
         "test-session",
@@ -3342,6 +3350,7 @@ async fn test_summarize_bare_concat_failure_returns_none() {
         32_000,
         false,
         true,
+        false,
         &provider,
         "m",
         "test-session",
@@ -5952,6 +5961,7 @@ async fn test_summarize_prefix_owned_returns_summary() {
         32000,
         true,
         true,
+        false,
         &provider,
         "test-model",
         "test-session",
@@ -5959,7 +5969,7 @@ async fn test_summarize_prefix_owned_returns_summary() {
     )
     .await;
     assert!(result.is_some(), "prefix summarize should return a summary");
-    assert!(result.unwrap().contains("prefix summary"));
+    assert!(result.unwrap().summary.contains("prefix summary"));
 }
 
 // -------------------------------------------------------------------------
@@ -5990,6 +6000,7 @@ async fn test_summarize_prefix_reuse_true_keeps_g1_shape() {
         32000,
         true,
         true,
+        false,
         &provider,
         "test-model",
         "test-session",
@@ -6038,6 +6049,7 @@ async fn test_summarize_prefix_reuse_false_uses_bare_shape() {
         32000,
         false,
         true,
+        false,
         &provider,
         "test-model",
         "test-session",
@@ -9064,6 +9076,7 @@ async fn test_summarize_request_reuses_conversation_prefix() {
         32_000,
         true,
         true,
+        false,
         &provider,
         "m",
         "test-session",
@@ -9071,7 +9084,10 @@ async fn test_summarize_request_reuses_conversation_prefix() {
     )
     .await;
 
-    assert_eq!(out.as_deref(), Some("summary text"));
+    assert_eq!(
+        out.as_ref().map(|o| o.summary.as_str()),
+        Some("summary text")
+    );
     let requests = provider.captured.lock().unwrap();
     assert_eq!(requests.len(), 1, "single batch call for <=10 messages");
     let msgs = &requests[0];
@@ -9124,6 +9140,7 @@ async fn test_summarize_multipart_batch_is_prefix_subset() {
         32_000,
         true,
         true,
+        false,
         &provider,
         "m",
         "test-session",

@@ -331,6 +331,10 @@ async fn run_loop(workspace: &str) -> Result<()> {
                 // 形态=true 治理面不可触碰；项目会话形态=false 项目 config/
                 // 是项目内容）。
                 protect_config_tree,
+                // 读族专属放行根（goal 系统⑤）：executor 子进程无此需求
+                // （主会话 goals/ 本在 root 内；项目会话 executor 形态无
+                // goal 轮注入），恒空。
+                read_extra_roots: Vec::new(),
             },
         )),
         // 知识库重定向句柄（env 透传路径见上）：Some 时四文件工具注册进

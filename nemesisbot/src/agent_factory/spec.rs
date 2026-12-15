@@ -705,6 +705,14 @@ pub fn build_agent_loop_from_spec(
         // 项目自身的 config/（应用配置目录）是项目内容，开发期写入合法；
         // 主 ws config/ 在项目根之外（restrict 拒绝），无需此闸兜底。
         protect_config_tree: false,
+        // 读族专属放行根（goal 系统⑤）：goal 轮注入要求 agent 每轮重读
+        // 主 workspace 的 goals/{id}.goal.md（绝对路径注入）——项目 loop
+        // 执行根 = 项目目录且 restrict 强制 true，不放开读族放行根则
+        // 注入文案写绝对路径照样被边界拒读（44+ 轮 File not found 死
+        // 循环的客户端半边根因）。放行面收窄到读族 + 精确 goals 子目录：
+        // 写删族不认本根（写主 ws goals/ 仍拒——项目 loop 不装
+        // goals_guard 的既有语义即「无写权限即无需守卫」）。
+        read_extra_roots: vec![nemesis_goals::goals_dir(&shared.workspace_dir())],
     }));
     // 项目 loop 同挂钩子边界（同一 Arc 实例）。
     if let Some(ref boundary) = tool_config.workspace_boundary {

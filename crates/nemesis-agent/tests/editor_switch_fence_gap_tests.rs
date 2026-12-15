@@ -83,6 +83,7 @@ fn project_boundary(
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        read_extra_roots: Vec::new(),
     }
 }
 
@@ -97,6 +98,7 @@ fn cluster_boundary(main_ws: &Path, editor: &Arc<EditorAccessState>) -> Workspac
         goals_guard: None,
         protect_log_tree: true,
         protect_config_tree: true,
+        read_extra_roots: Vec::new(),
     }
 }
 

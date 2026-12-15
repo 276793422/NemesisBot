@@ -281,6 +281,119 @@ async fn disable_human_goal_blocked_by_config_switch() {
     assert!(err.contains("allow_agent_disable"), "unexpected: {err}");
 }
 
+// ---------------------------------------------------------------------------
+// ⑥ stall（等人停车，2026-12-15 goal 链）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stall_own_goal_blocks_with_stalled_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    seed_goal(ws, "G1", GoalCreatedBy::Agent, GoalStatus::Active);
+    let out = tool(ws)
+        .execute(
+            r#"{"action":"stall","reason":"缺少用户提供的 API key，无法继续验证"}"#,
+            &ctx(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        out.contains("G1") && out.contains("stalled"),
+        "unexpected: {out}"
+    );
+    let entries = nemesis_goals::load_registry(ws).unwrap();
+    assert_eq!(entries[0].status, GoalStatus::Blocked);
+    assert_eq!(entries[0].blocked_code.as_deref(), Some("stalled"));
+    assert_eq!(
+        entries[0].blocked_message.as_deref(),
+        Some("缺少用户提供的 API key，无法继续验证")
+    );
+    // 已 blocked 再 stall = 非法转移。
+    let err = tool(ws)
+        .execute(r#"{"action":"stall","reason":"again"}"#, &ctx())
+        .await
+        .unwrap_err();
+    assert!(err.contains("不允许转移"), "unexpected: {err}");
+}
+
+#[tokio::test]
+async fn stall_human_goal_blocked_by_config_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    seed_goal(ws, "G1", GoalCreatedBy::Human, GoalStatus::Active);
+
+    // 开关缺省（无 config）= true 允许（与 disable 同款纪律）。
+    let out = GoalTool::new(ws.to_path_buf(), None)
+        .execute(r#"{"action":"stall","reason":"等用户裁决"}"#, &ctx())
+        .await
+        .unwrap();
+    assert!(out.contains("stalled"), "unexpected: {out}");
+
+    // 复位 + config 显式 false = 拒。
+    nemesis_goals::update_registry(ws, |entries| {
+        entries[0].status = GoalStatus::Active;
+        Ok(())
+    })
+    .unwrap();
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let cfg_path = cfg_dir.path().join("config.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{"model_list":[],"goals":{"allow_agent_disable":false}}"#,
+    )
+    .unwrap();
+    let err = GoalTool::new(ws.to_path_buf(), Some(cfg_path))
+        .execute(r#"{"action":"stall","reason":"等用户裁决"}"#, &ctx())
+        .await
+        .unwrap_err();
+    assert!(err.contains("allow_agent_disable"), "unexpected: {err}");
+}
+
+#[tokio::test]
+async fn stall_requires_reason_and_rejects_non_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+
+    // reason 必填。
+    seed_goal(ws, "G1", GoalCreatedBy::Agent, GoalStatus::Active);
+    let err = tool(ws)
+        .execute(r#"{"action":"stall"}"#, &ctx())
+        .await
+        .unwrap_err();
+    assert!(err.contains("reason"), "unexpected: {err}");
+
+    // 未绑定会话诚实报错。
+    let err = tool(ws)
+        .execute(r#"{"action":"stall","reason":"x"}"#, &unbound_ctx())
+        .await
+        .unwrap_err();
+    assert!(err.contains("未绑定"), "unexpected: {err}");
+
+    // paused 目标不可 stall（仅 active 可等人停车）。
+    nemesis_goals::update_registry(ws, |entries| {
+        entries[0].status = GoalStatus::Paused;
+        Ok(())
+    })
+    .unwrap();
+    let err = tool(ws)
+        .execute(r#"{"action":"stall","reason":"x"}"#, &ctx())
+        .await
+        .unwrap_err();
+    assert!(err.contains("不允许转移"), "unexpected: {err}");
+
+    // done 目标在 find_bound_goal 即被跳过（诚实报「未绑定」）。
+    nemesis_goals::update_registry(ws, |entries| {
+        entries[0].status = GoalStatus::Done;
+        Ok(())
+    })
+    .unwrap();
+    let err = tool(ws)
+        .execute(r#"{"action":"stall","reason":"x"}"#, &ctx())
+        .await
+        .unwrap_err();
+    assert!(err.contains("未绑定"), "unexpected: {err}");
+}
+
 #[test]
 fn allow_agent_disable_defaults_and_reads() {
     // None = 缺省 true（fail-open）。

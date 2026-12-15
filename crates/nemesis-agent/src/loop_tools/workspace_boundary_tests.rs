@@ -63,6 +63,7 @@ fn boundary(root: &Path, restrict: bool) -> WorkspaceBoundary {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        read_extra_roots: Vec::new(),
     }
 }
 
@@ -514,6 +515,79 @@ async fn register_shared_tools_inserts_bounded_read_tools() {
 // （项目 home 收编）：围栏第二根白名单矩阵
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// ⑤（2026-12-15 goal 链）：read_extra_roots——读族专属附加放行根
+// ---------------------------------------------------------------------------
+
+fn boundary_with_read_extra(root: &Path, extra: &Path) -> WorkspaceBoundary {
+    WorkspaceBoundary {
+        root: root.to_path_buf(),
+        restrict: true,
+        extra_roots: Vec::new(),
+        editor_gate: None,
+        goals_guard: None,
+        protect_log_tree: false,
+        protect_config_tree: false,
+        read_extra_roots: vec![extra.to_path_buf()],
+    }
+}
+
+#[test]
+fn read_extra_root_read_family_ok() {
+    // 读族放行：项目 loop 读主 workspace goals/ 目录（goal 路径错位
+    // 根修——44+ 轮 File not found 的围栏臂）。
+    let root = temp_dir("rx1_main");
+    let goals = temp_dir("rx1_goals");
+    let target = goals.join("G1.goal.md");
+    std::fs::write(&target, "goal text").unwrap();
+    let out = validate_workspace_path(
+        &ps(&target),
+        &boundary_with_read_extra(&root, &goals),
+        FenceOpFamily::Read,
+    )
+    .unwrap();
+    assert_eq!(out, canonicalize_for_compare(&goals).join("G1.goal.md"));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&goals);
+}
+
+#[test]
+fn read_extra_root_write_delete_denied() {
+    // 写删族不认 read_extra_roots——写面零扩大（goal 文件只读纪律）。
+    let root = temp_dir("rx2_main");
+    let goals = temp_dir("rx2_goals");
+    let target = goals.join("G1.goal.md");
+    assert!(
+        validate_workspace_path(
+            &ps(&target),
+            &boundary_with_read_extra(&root, &goals),
+            FenceOpFamily::WriteDelete,
+        )
+        .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&goals);
+}
+
+#[test]
+fn read_extra_root_delete_family_denied() {
+    // 删除同样落在写删族：read_extra_roots 内文件不可删。
+    let root = temp_dir("rx3_main");
+    let goals = temp_dir("rx3_goals");
+    let target = goals.join("G2.goal.md");
+    std::fs::write(&target, "x").unwrap();
+    assert!(
+        validate_workspace_path(
+            &ps(&target),
+            &boundary_with_read_extra(&root, &goals),
+            FenceOpFamily::WriteDelete,
+        )
+        .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&goals);
+}
+
 fn boundary_with_extra(root: &Path, extra: &Path) -> WorkspaceBoundary {
     WorkspaceBoundary {
         root: root.to_path_buf(),
@@ -523,6 +597,7 @@ fn boundary_with_extra(root: &Path, extra: &Path) -> WorkspaceBoundary {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        read_extra_roots: Vec::new(),
     }
 }
 

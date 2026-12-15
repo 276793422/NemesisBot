@@ -406,6 +406,7 @@ async fn p6_iterative_update_carries_existing_summary() {
         32_000,
         true,
         true,
+        false,
         &provider,
         "m",
         "test-session",
@@ -413,7 +414,7 @@ async fn p6_iterative_update_carries_existing_summary() {
     )
     .await
     .expect("schema 回复必须被采信");
-    assert!(out.contains("## Next Steps"));
+    assert!(out.summary.contains("## Next Steps"));
 
     let captured = provider.captured.lock().unwrap();
     assert_eq!(captured.len(), 1);
@@ -446,6 +447,7 @@ async fn p6_schema_failure_falls_back_to_free_text() {
         32_000,
         true,
         true,
+        false,
         &provider,
         "m",
         "test-session",
@@ -453,7 +455,7 @@ async fn p6_schema_failure_falls_back_to_free_text() {
     )
     .await
     .expect("回退不是 None");
-    assert_eq!(out, "plain free-form summary");
+    assert_eq!(out.summary, "plain free-form summary");
 
     // 收尾函数直测：无台账无省略 → 原样。
     assert_eq!(finalize_summary_text("free", &[], false), "free");
@@ -568,6 +570,7 @@ async fn p7_summary_contains_ledger_section() {
         32_000,
         true,
         true,
+        false,
         &provider,
         "m",
         "test-session",
@@ -575,8 +578,12 @@ async fn p7_summary_contains_ledger_section() {
     )
     .await
     .expect("summary produced");
-    assert!(out.contains(FILE_LEDGER_HEADING), "宿主追加台账节：{out}");
-    assert!(out.contains("- [write] /a.rs"));
+    assert!(
+        out.summary.contains(FILE_LEDGER_HEADING),
+        "宿主追加台账节：{}",
+        out.summary
+    );
+    assert!(out.summary.contains("- [write] /a.rs"));
 
     // 指令里同样有台账块（模型侧引导 + 宿主兜底双保险）。
     let captured = provider.captured.lock().unwrap();
@@ -601,6 +608,7 @@ async fn p7_ledger_accumulates_across_iterations() {
         32_000,
         true,
         true,
+        false,
         &provider,
         "m",
         "test-session",
@@ -608,8 +616,8 @@ async fn p7_ledger_accumulates_across_iterations() {
     )
     .await
     .unwrap();
-    assert!(out1.contains("/old.rs"));
-    assert!(!out1.contains("/new.rs"));
+    assert!(out1.summary.contains("/old.rs"));
+    assert!(!out1.summary.contains("/new.rs"));
 
     // 第二次压缩（UPDATE）：前缀 = 旧段 + 新段，台账同时含两段操作。
     let second = [
@@ -627,6 +635,7 @@ async fn p7_ledger_accumulates_across_iterations() {
         32_000,
         true,
         true,
+        false,
         &provider,
         "m",
         "test-session",
@@ -635,8 +644,9 @@ async fn p7_ledger_accumulates_across_iterations() {
     .await
     .unwrap();
     assert!(
-        out2.contains("/old.rs") && out2.contains("/new.rs"),
-        "台账随迭代单调累积（旧段操作不丢）：{out2}"
+        out2.summary.contains("/old.rs") && out2.summary.contains("/new.rs"),
+        "台账随迭代单调累积（旧段操作不丢）：{}",
+        out2.summary
     );
 }
 
@@ -660,4 +670,385 @@ fn p7_ledger_section_cap_and_no_duplicate() {
     let reply_with_ledger = format!("{}\n- [write] /a.rs", FILE_LEDGER_HEADING);
     let done = finalize_summary_text(&reply_with_ledger, &ledger, false);
     assert_eq!(done.matches(FILE_LEDGER_HEADING).count(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// G1 修复批：①增量段预算打包 pack_incremental_segment /
+// ③降级形态 degraded_turn_content / SummarizeOutcome.consumed 消费边界
+// （切片永不单调增长的钉子）。
+// 测试文本全部用 "word " 重复 + 短标记——避开 dense_form_extra_tokens
+// 的三类加成（≥16 b64ish 连段 / ≥4 位数字组 / JSON 结构符），让
+// estimate_tokens 恒等于 len/4，预算断言可精确推导。
+// ---------------------------------------------------------------------------
+
+/// 普通句子形态的填充文本（无密集形态加成）。
+fn filler(words: usize) -> String {
+    "word ".repeat(words)
+}
+
+/// 带头尾标记的大轮次：HEAD{i}START 在头部、TAIL{i}END 在尾部、
+/// MIDDLE{i}MARK 在约 3000 字符处（clip=2000 时必落被截区）。
+fn marked_turn(role: &str, i: usize, words: usize) -> crate::types::ConversationTurn {
+    let mut t = turn(role, &format!("HEAD{i}START "));
+    let body = filler(words);
+    let mid = body.len() / 2;
+    t.content
+        .push_str(&format!("{}MIDDLE{i}MARK{}", &body[..mid], &body[mid..]));
+    t.content.push_str(&format!(" TAIL{i}END"));
+    t
+}
+
+/// 小轮次（约 words*5 字符）。
+fn small_turn(role: &str, i: usize, words: usize) -> crate::types::ConversationTurn {
+    turn(role, &format!("MARK{i} {}", filler(words)))
+}
+
+#[test]
+fn pack_incremental_segment_fits_all_within_budget() {
+    let turns: Vec<crate::types::ConversationTurn> =
+        (0..3).map(|i| small_turn("user", i, 80)).collect(); // 每条 ~405 字符 ≈ 101 tok
+    let valid: Vec<(&crate::types::ConversationTurn, usize)> =
+        turns.iter().enumerate().map(|(i, t)| (t, i)).collect();
+
+    let (seg, consumed) = pack_incremental_segment(&valid, 100, 1000); // avail 900
+    assert_eq!(seg.len(), 3, "全装下");
+    assert_eq!(consumed, Some(3));
+}
+
+#[test]
+fn pack_incremental_segment_partial_stops_before_overflow() {
+    let turns: Vec<crate::types::ConversationTurn> =
+        (0..5).map(|i| small_turn("user", i, 320)).collect(); // 每条 ~1605 字符 ≈ 402 tok
+    let valid: Vec<(&crate::types::ConversationTurn, usize)> =
+        turns.iter().enumerate().map(|(i, t)| (t, i)).collect();
+
+    let (seg, consumed) = pack_incremental_segment(&valid, 500, 2000); // avail 1500 → 3 条（1206）第 4 条超
+    assert_eq!(seg.len(), 3, "从旧侧装 3 条");
+    assert!(seg[0].content.contains("MARK0"), "首条（最旧）在内");
+    assert_eq!(consumed, Some(3));
+}
+
+#[test]
+fn pack_incremental_segment_first_turn_unconditional() {
+    let turns = [marked_turn("user", 0, 2000)]; // ~10000 字符 ≈ 2500 tok
+    let valid: Vec<(&crate::types::ConversationTurn, usize)> =
+        turns.iter().enumerate().map(|(i, t)| (t, i)).collect();
+
+    // avail 1100 << 单条 2500——首条仍无条件收（真超限由上层处理）。
+    let (seg, consumed) = pack_incremental_segment(&valid, 100, 1200);
+    assert_eq!(seg.len(), 1);
+    assert_eq!(consumed, Some(1));
+}
+
+#[test]
+fn pack_incremental_segment_never_empty_on_nonempty_valid() {
+    let turns: Vec<crate::types::ConversationTurn> =
+        (0..2).map(|i| small_turn("user", i, 80)).collect();
+    let valid: Vec<(&crate::types::ConversationTurn, usize)> =
+        turns.iter().enumerate().map(|(i, t)| (t, i)).collect();
+
+    // instruction ≥ budget → avail 0——首条仍无条件收（永不空段 =
+    // 防零折叠卡死防线；旧摘要膨胀的自压兜底在上层按骨架占预算过半
+    // 触发，不由 pack 层的空段信号）。
+    let (seg, consumed) = pack_incremental_segment(&valid, 1500, 1200);
+    assert_eq!(seg.len(), 1);
+    assert_eq!(consumed, Some(1));
+}
+
+#[test]
+fn degraded_turn_content_short_verbatim() {
+    assert_eq!(degraded_turn_content("hello world", 2000), "hello world");
+
+    // 恰好 2×clip → 原样（字节不变边界）。
+    let exact = filler(800); // 4000 字符 = 2×2000
+    assert_eq!(degraded_turn_content(&exact, 2000), exact);
+}
+
+#[test]
+fn degraded_turn_content_clips_head_tail_with_note() {
+    // 中段插唯一标记（filler 是 "word " 循环，任意 10 字符窗口同形，
+    // 子串断言必须用唯一标记）。
+    let body = filler(2000); // 10000 字符
+    let mid = body.len() / 2;
+    let content = format!("A{}MIDDLEUNIQUEMARK{}Z", &body[..mid], &body[mid..]);
+    // total = 10018 chars → 截断量 10018 - 4000 = 6018。
+
+    let out = degraded_turn_content(&content, 2000);
+    // 头 2000 字符（'A' 开头）+ 尾 2000 字符（'Z' 结尾）+ 注记含截断量。
+    assert!(out.starts_with('A'));
+    assert!(out.ends_with('Z'));
+    assert!(out.contains("中间已截断 6018 字符（降级摘要形态）"));
+    // 总长有界：头尾 4000 + 注记。
+    assert!(out.chars().count() < 4200);
+    // 中段唯一标记被截掉。
+    assert!(
+        !out.contains("MIDDLEUNIQUEMARK"),
+        "中段标记必落被截区（head 2000 / tail 2000 之外）"
+    );
+}
+
+#[test]
+fn degraded_turn_content_cjk_counts_by_chars() {
+    // 4096 个汉字：clip=2000 → 头尾各 2000 字符（CJK 按 chars 计不按字节）。
+    let content: String = "语".repeat(4096);
+    let out = degraded_turn_content(&content, 2000);
+    assert!(
+        out.contains("中间已截断 96 字符（降级摘要形态）"),
+        "4096-2×2000=96 字符截断量"
+    );
+    // 头尾各 2000 字符 + 注记壳（\n[… …]\n 共 6 字符 + 注记 19 字符）。
+    assert!(
+        (4000..4050).contains(&out.chars().count()),
+        "头尾 2000+2000 加注记壳：{}",
+        out.chars().count()
+    );
+}
+
+/// 增量路径单段单发：切片全部装得下 → 恰好 1 次 LLM 调用（旧对半链
+/// 是 2 段 2 次）、wire 单条 user bare 形态、consumed = 全切片。
+#[tokio::test]
+async fn incremental_single_segment_request_and_consumed() {
+    let provider = CaptureProvider::new("INC SUMMARY");
+    let mut msgs = vec![turn("system", "SYS")];
+    for i in 0..10 {
+        msgs.push(small_turn("user", i, 160)); // 每条 ~805 字符 ≈ 202 tok
+    }
+    let refs: Vec<&crate::types::ConversationTurn> = msgs.iter().collect();
+
+    let out = summarize_prefix_owned(
+        &refs,
+        "OLD",
+        10,
+        32_000,
+        true,
+        false,
+        false,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await
+    .expect("增量路径成功");
+
+    let captured = provider.captured.lock().unwrap();
+    assert_eq!(captured.len(), 1, "预算分段后单段单发（旧对半链 2 次）");
+    assert_eq!(captured[0].len(), 1, "bare wire：单条 user 消息");
+    assert_eq!(captured[0][0].role, "user");
+    let wire = &captured[0][0].content;
+    assert!(wire.contains("user: MARK0"), "切片首条在请求里");
+    assert!(wire.contains("MARK9"), "切片末条在请求里");
+    assert!(wire.contains("OLD"), "UPDATE 指令携带旧摘要");
+    assert_eq!(out.consumed, 11, "全切片消费（system 1 + 切片 10）");
+    assert!(out.summary.contains("INC SUMMARY"));
+}
+
+/// 预算装不下全部切片：从旧侧装满段、新侧留观（consumed < messages.len()
+/// ——下轮接力的钉子）；请求只含已消费轮次。
+#[tokio::test]
+async fn incremental_partial_pack_leaves_tail_observing() {
+    let provider = CaptureProvider::new("PARTIAL SUMMARY");
+    let mut msgs = vec![turn("system", "SYS")];
+    for i in 0..6 {
+        msgs.push(marked_turn("user", i, 2400)); // 每条 ~12010 字符 ≈ 3003 tok
+    }
+    let refs: Vec<&crate::types::ConversationTurn> = msgs.iter().collect();
+
+    let out = summarize_prefix_owned(
+        &refs,
+        "OLD",
+        6,
+        32_000,
+        true,
+        false,
+        false,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await
+    .expect("部分打包成功");
+
+    let captured = provider.captured.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    let wire = &captured[0][0].content;
+    assert!(wire.contains("HEAD0START"), "最旧轮先折");
+    assert!(wire.contains("HEAD2START"));
+    assert!(!wire.contains("HEAD4START"), "装不下的新侧轮留观不进请求");
+    // 每条 ~12031 字符 ≈ 3008 tok：4 条 12032 > 段预算 12000 恒装不下
+    // → 恒装 3 条，consumed = slice_start(1) + 3 = 4（精确，与骨架无关）。
+    assert_eq!(out.consumed, 4, "3 条消费 + 3 条留观");
+}
+
+/// ③ 降级形态：degrade=true 段内每轮头尾截断（请求体积有界）；
+/// degrade=false 原样（字节不变）。
+#[tokio::test]
+async fn incremental_degrade_clips_and_non_degrade_verbatim() {
+    // degrade=true：MIDDLE 落被截区、注记在、头尾标记在。
+    let mut msgs = vec![turn("system", "SYS")];
+    msgs.push(marked_turn("user", 0, 1200)); // ~6010 字符
+    msgs.push(marked_turn("user", 1, 1200));
+    let refs: Vec<&crate::types::ConversationTurn> = msgs.iter().collect();
+    let p_on = CaptureProvider::new("D");
+    let out_on = summarize_prefix_owned(
+        &refs,
+        "OLD",
+        2,
+        32_000,
+        true,
+        false,
+        true,
+        &p_on,
+        "m",
+        "test-session",
+        None,
+    )
+    .await
+    .expect("降级形态成功");
+    {
+        let wire = &p_on.captured.lock().unwrap()[0][0].content;
+        assert!(wire.contains("中间已截断"), "降级注记进请求：{wire}");
+        assert!(wire.contains("HEAD0START"), "头部保留");
+        assert!(wire.contains("TAIL1END"), "尾部保留");
+        assert!(!wire.contains("MIDDLE0MARK"), "中段被截");
+    }
+    assert_eq!(out_on.consumed, 3);
+
+    // degrade=false：原样字节（MIDDLE 标记在请求里）。
+    let mut msgs2 = vec![turn("system", "SYS")];
+    msgs2.push(marked_turn("user", 0, 1200));
+    msgs2.push(marked_turn("user", 1, 1200));
+    let refs2: Vec<&crate::types::ConversationTurn> = msgs2.iter().collect();
+    let p_off = CaptureProvider::new("V");
+    summarize_prefix_owned(
+        &refs2,
+        "OLD",
+        2,
+        32_000,
+        true,
+        false,
+        false,
+        &p_off,
+        "m",
+        "test-session",
+        None,
+    )
+    .await
+    .expect("非降级成功");
+    let wire = &p_off.captured.lock().unwrap()[0][0].content;
+    assert!(wire.contains("MIDDLE0MARK"), "非降级原样");
+    assert!(!wire.contains("中间已截断"));
+}
+
+/// 超限轮在留观区（未消费范围）→ 不注记省略（只有实际消费的轮次才
+/// 可能被省略）。
+#[tokio::test]
+async fn incremental_oversized_tail_left_observing_no_note() {
+    let provider = CaptureProvider::new("S");
+    let mut msgs = vec![turn("system", "SYS")];
+    msgs.push(small_turn("user", 0, 160));
+    msgs.push(small_turn("user", 1, 160));
+    msgs.push(turn("user", format!("H {}", filler(14000)).as_str())); // ~70005 字符 ≈ 17502 tok > 16000
+    let refs: Vec<&crate::types::ConversationTurn> = msgs.iter().collect();
+
+    let out = summarize_prefix_owned(
+        &refs,
+        "OLD",
+        3,
+        32_000,
+        true,
+        false,
+        false,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await
+    .expect("成功");
+
+    assert_eq!(out.consumed, 3, "两条小轮消费，巨轮留观");
+    assert!(
+        !out.summary.contains("oversized messages were omitted"),
+        "留观巨轮未折叠不该注记省略：{}",
+        out.summary
+    );
+}
+
+/// 超限轮在已消费范围 → 注记省略（诚实化）。
+#[tokio::test]
+async fn incremental_oversized_within_consumed_noted() {
+    let provider = CaptureProvider::new("S");
+    let mut msgs = vec![turn("system", "SYS")];
+    msgs.push(turn("user", format!("H {}", filler(14000)).as_str()));
+    msgs.push(small_turn("user", 1, 160));
+    let refs: Vec<&crate::types::ConversationTurn> = msgs.iter().collect();
+
+    let out = summarize_prefix_owned(
+        &refs,
+        "OLD",
+        2,
+        32_000,
+        true,
+        false,
+        false,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await
+    .expect("成功");
+
+    assert_eq!(out.consumed, 3);
+    assert!(
+        out.summary.contains("oversized messages were omitted"),
+        "消费范围内的超限轮注记省略：{}",
+        out.summary
+    );
+}
+
+/// G1 重放 fixture：88K 字符级切片（30 条 × 3000 字符 ≈ 90K）在预算分段
+/// 下不再整段进请求——单段 ≤12000 tok、装多少折多少、其余留观。
+/// 事故形态（对半两段链：88.6K tail 恒死 → 整链丢弃 → 切片单调增长）
+/// 的回归钉。
+#[tokio::test]
+async fn g1_replay_88k_slice_packed_into_budget() {
+    let provider = CaptureProvider::new("G1 SUMMARY");
+    let mut msgs = vec![turn("system", "SYS")];
+    for i in 0..30 {
+        msgs.push(small_turn("user", i, 600)); // 每条 ~3005 字符 ≈ 752 tok，总 ~90K
+    }
+    let refs: Vec<&crate::types::ConversationTurn> = msgs.iter().collect();
+
+    let out = summarize_prefix_owned(
+        &refs,
+        "OLD",
+        30,
+        32_000,
+        true,
+        false,
+        false,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await
+    .expect("预算分段下必须成功（G1 形态回归）");
+
+    let captured = provider.captured.lock().unwrap();
+    assert_eq!(captured.len(), 1, "单段单发");
+    let wire = &captured[0][0].content;
+    assert!(
+        wire.len() < 90_000,
+        "请求体必须远小于全量切片（预算内）：{}",
+        wire.len()
+    );
+    assert!(wire.contains("MARK0"), "从旧侧打包");
+    // 至少消费 8 条（752×8=6016 tok，骨架再大也装得下）、未全消费。
+    assert!(out.consumed >= 9, "至少折 8 条切片：got {}", out.consumed);
+    assert!(out.consumed < 31, "剩余留观：got {}", out.consumed);
+    assert!(out.summary.contains("G1 SUMMARY"));
 }

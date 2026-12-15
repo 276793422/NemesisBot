@@ -101,13 +101,30 @@ fn verdict_parse_matrix() {
 
 #[test]
 fn round_message_shape() {
-    let msg = build_round_message("G7", 3, 256, Some("缺回归测试"));
+    let msg = build_round_message(
+        "G7",
+        3,
+        256,
+        Some("缺回归测试"),
+        std::path::Path::new("/home/user/.nemesisbot/workspace/goals/G7.goal.md"),
+    );
     assert!(msg.contains("<goal_round id=\"G7\" round=\"3\" max=\"256\">"));
     assert!(msg.contains("缺回归测试"));
-    assert!(msg.contains("goals/G7.goal.md"));
+    // ⑤ 绝对路径注入（路径错位根修：项目会话执行根=项目目录，相对
+    // 路径被 join 错位）。
+    assert!(msg.contains("/home/user/.nemesisbot/workspace/goals/G7.goal.md"));
+    // ⑦ 等人契约行（question 优先、stall 停车、不无限重试）。
+    assert!(msg.contains("question"));
+    assert!(msg.contains("stall"));
     assert!(msg.contains("</goal_round>"));
     // gap 缺省兜底文案
-    let msg = build_round_message("G1", 1, 256, None);
+    let msg = build_round_message(
+        "G1",
+        1,
+        256,
+        None,
+        std::path::Path::new("/ws/goals/G1.goal.md"),
+    );
     assert!(msg.contains("未给出缺口注记"));
 }
 

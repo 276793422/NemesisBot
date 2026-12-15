@@ -57,6 +57,7 @@ fn ws_boundary(root: std::path::PathBuf) -> WorkspaceBoundary {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        read_extra_roots: Vec::new(),
     }
 }
 

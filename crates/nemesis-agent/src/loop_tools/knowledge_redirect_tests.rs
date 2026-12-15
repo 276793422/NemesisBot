@@ -94,6 +94,7 @@ fn kb_env_multi() -> KbEnv {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        read_extra_roots: Vec::new(),
     });
     KbEnv {
         _tmp: tmp,
@@ -120,6 +121,7 @@ fn ws_boundary_plain(dir: &Path) -> WorkspaceBoundary {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        read_extra_roots: Vec::new(),
     }
 }
 
@@ -1071,6 +1073,7 @@ fn redirected_post_fence_output_rechecked_against_fence() {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        read_extra_roots: Vec::new(),
     });
 
     // 镜像子目录 → 界外目录链接条目。
@@ -1157,6 +1160,7 @@ async fn write_file_via_mirror_link_entry_rejected_outside_untouched() {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        read_extra_roots: Vec::new(),
     });
     make_dir_link_local(&outside, &mirror.join("docs"));
 

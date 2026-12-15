@@ -167,7 +167,21 @@ pub fn parse_verdict(raw: &str) -> Result<(EvalVerdict, Option<String>), String>
 }
 
 /// 构建 goal 轮注入消息（`<goal_round>` 块惯例；经 bus 入站注入开启下一轮）。
-pub fn build_round_message(id: &str, round: u64, max_rounds: u64, gap: Option<&str>) -> String {
+///
+/// `goal_path` = 目标文件**绝对路径**（调用方由 workspace 根派生）：
+/// 注入文案不再写相对路径——项目会话执行根 = 项目目录，相对路径
+/// `goals/{id}.goal.md` 会被 agent 按执行根 join 出不存在的位置（44+ 轮
+/// File not found 死循环的根因；评估闸读主 workspace 恒成功，错位只打
+/// agent 侧）。配套：项目 loop 围栏 `read_extra_roots` 放行主 workspace
+/// goals 子目录（读族专属，见 WorkspaceBoundary::read_extra_roots）——
+/// 只改文案不放开读面是假修。
+pub fn build_round_message(
+    id: &str,
+    round: u64,
+    max_rounds: u64,
+    gap: Option<&str>,
+    goal_path: &std::path::Path,
+) -> String {
     let gap_line = match gap {
         Some(g) if !g.trim().is_empty() => g.trim().to_string(),
         _ => "（评估器未给出缺口注记，请对照目标自查进度）".to_string(),
@@ -175,10 +189,15 @@ pub fn build_round_message(id: &str, round: u64, max_rounds: u64, gap: Option<&s
     format!(
         "<goal_round id=\"{id}\" round=\"{round}\" max=\"{max}\">\n\
          目标未达成，评估闸判定继续。缺口：\n{gap_line}\n\n\
-         请继续推进目标（目标全文见 goals/{id}.goal.md，每次动手前重读）；\
+         请继续推进目标（目标全文见 {goal_path}，每次动手前重读）；\
          本轮结束时评估闸会再次核验，完成前请勿自行宣告完成。\n\
+         需要用户提供材料/授权/裁决才能推进时，必须调用 `question` 工具发\
+         结构化提问（不要只在回复正文里喊话）；question 超时或不可用、或\
+         材料短期无法到位时，调用 `goal` 工具的 `stall` action 诚实停车\
+         （状态转 blocked/stalled），由人在 Dashboard 解锁，不要无限重试。\n\
          </goal_round>",
-        max = max_rounds
+        max = max_rounds,
+        goal_path = goal_path.display()
     )
 }
 

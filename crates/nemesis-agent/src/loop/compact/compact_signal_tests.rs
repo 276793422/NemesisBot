@@ -2129,10 +2129,11 @@ async fn f3_incremental_single_call_embeds_old_summary_not_full_prefix() {
     let _ = std::fs::remove_file(&cfg_path);
 }
 
-/// F3 两段链：切片 >10 条有效 → 对半分 2 次顺序 UPDATE（无 merge 调用）；
-/// 第二调用的指令内嵌第一响应（running 摘要）。
+/// F3 增量链预算分段：新增切片 → 单段单发 UPDATE（旧「>10 条对半分
+/// 2 段顺序链」已被 ①预算分段取代——对半链 tail 恒死整链丢弃、切片
+/// 单调增长是 G1 事故根因）；切片 token 量远小于段预算时全切片消费。
 #[tokio::test]
-async fn f3_incremental_two_call_chain() {
+async fn f3_incremental_budget_packed_single_call() {
     let new_turn = |m: &str, role: &str| turn(role, &format!("{}{m}", "x".repeat(36)));
     let mut instance = AgentInstance::new(test_config());
     instance.set_context_window(100);
@@ -2150,8 +2151,7 @@ async fn f3_incremental_two_call_chain() {
 
     let (provider, calls, requests) = CaptureProvider::boxed(vec![
         Ok("OLD-SUM".to_string()),
-        Ok("CHAIN-HEAD".to_string()),
-        Ok("CHAIN-FINAL".to_string()),
+        Ok("PACKED-FINAL".to_string()),
     ]);
     let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
     let agent_loop = AgentLoop::new_bus(
@@ -2184,36 +2184,20 @@ async fn f3_incremental_two_call_chain() {
 
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        3,
-        "两段链 = 2 次调用（无 merge）"
+        2,
+        "轮 1 全前缀 batch 1 次 + 轮 2 增量单段 1 次（旧对半链 3 次）"
     );
-    let cache = instance.get_summary_cache().expect("链摘要被采纳");
+    let cache = instance.get_summary_cache().expect("增量摘要被采纳");
     assert_eq!(cache.covers_up_to, 20);
-    assert_eq!(cache.text, "CHAIN-FINAL", "链终值 = 第二响应");
+    assert_eq!(cache.text, "PACKED-FINAL", "单段终值 = 唯一响应");
 
     let reqs = requests.lock().unwrap();
-    let wire1_content = &reqs[1][0].content;
+    let wire = &reqs[1][0].content;
     assert!(
-        wire1_content.contains("NU1") && wire1_content.contains("NU3"),
-        "第一段 = 前半切片（NA3 落后半，对半分界在 NU3|NA3 之间）"
+        wire.contains("NU1") && wire.contains("NU6"),
+        "切片 token 量（~10 tok × 12）远小于段预算 → 单段含全切片"
     );
-    assert!(
-        wire1_content.contains("OLD-SUM"),
-        "第一段 existing = 旧摘要"
-    );
-    let wire2_content = &reqs[2][0].content;
-    assert!(
-        wire2_content.contains("NA3") && wire2_content.contains("NU6"),
-        "第二段 = 后半切片（NA6 留逐字尾部不进切片）"
-    );
-    assert!(
-        wire2_content.contains("CHAIN-HEAD"),
-        "第二段 existing = 第一响应"
-    );
-    assert!(
-        !wire2_content.contains("NU1") && !wire2_content.contains("NA6"),
-        "第二段不含前半切片、不含逐字尾部"
-    );
+    assert!(wire.contains("OLD-SUM"), "UPDATE 指令携带旧摘要");
     let _ = std::fs::remove_file(&cfg_path);
 }
 

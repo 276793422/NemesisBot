@@ -598,6 +598,12 @@ impl GoalsEngine {
                                 fresh_round,
                                 e.max_rounds,
                                 gap.as_deref(),
+                                // 目标文件绝对路径（⑤ 路径错位根修）：
+                                // 项目会话执行根=项目目录，相对路径被 agent
+                                // 按执行根 join 出不存在的位置；配套围栏
+                                // read_extra_roots 放行主 ws goals/ 读面
+                                // （spec.rs 装配点）。
+                                &nemesis_goals::goal_md_path(&self.workspace, &entry.id),
                             );
                             // 指令注入（Instruction(GoalRound)，msg_class
                             // 单轨 2026-11-21）：开真轮语义（busy 静默排队

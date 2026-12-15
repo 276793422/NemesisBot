@@ -94,6 +94,7 @@ fn resolve_tool_path_with_and_without_boundary() {
             goals_guard: None,
             protect_log_tree: false,
             protect_config_tree: false,
+            read_extra_roots: Vec::new(),
         }),
         FenceOpFamily::WriteDelete,
     )
@@ -120,6 +121,7 @@ fn resolve_tool_path_with_and_without_boundary() {
             goals_guard: None,
             protect_log_tree: false,
             protect_config_tree: false,
+            read_extra_roots: Vec::new(),
         }),
         FenceOpFamily::WriteDelete,
     )
@@ -140,6 +142,7 @@ fn resolve_tool_path_with_and_without_boundary() {
             goals_guard: None,
             protect_log_tree: false,
             protect_config_tree: false,
+            read_extra_roots: Vec::new(),
         }),
         FenceOpFamily::WriteDelete,
     )

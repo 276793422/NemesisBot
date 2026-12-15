@@ -62,6 +62,21 @@ pub(crate) struct CompactState {
     /// 「无实效摘要反复烧 token」，不是判会话死刑；真实长会话涨破窗口 =
     /// 死亡，比冷却限速的偶尔一次摘要尝试代价高。None = 尚无救援。
     last_rescue: Option<std::time::Instant>,
+    /// ④ 救援熔断计数：stuck 期内救援尝试的连续失败数（成功/清闩即清零）。
+    /// 达 [`COMPACT_RESCUE_FAILURE_LIMIT`] 后进入
+    /// [`COMPACT_RESCUE_FUSE_COOLDOWN_SECS`] 静默期（fuse_until）并一次性
+    /// 注记——救援本身有 [`COMPACT_RESCUE_COOLDOWN_SECS`] 限速，熔断再加
+    /// 「连败后歇更久 + 用户显式知晓」：上游持续 hang 时尝试频率从
+    /// 「每 10 分钟一次直到永远」降为「3 次失败歇 20 分钟」的脉冲节奏。
+    rescue_failures: u32,
+    /// 放行的救援尝试尚未结账：失败臂（摘要 None）据此 +1，成功臂清零。
+    /// 放行时置位、结账即复位，防把常规（非救援）失败记到救援头上。
+    rescue_pending: bool,
+    /// 救援熔断静默截止时刻（`Instant::now() + 静默期`）；None = 不在熔断。
+    /// 到期后清 None，恢复正常救援放行判定（计数已清零重新累计）。激活
+    /// 一次性注记在熔断触发臂发（激活前置 = 3 连败 × 10 分钟冷却 ≥ 半
+    /// 小时，天然防刷屏，无需额外闸位）。
+    rescue_fuse_until: Option<std::time::Instant>,
     /// 增量摘要链自上次全前缀 grounding（校准）以来的采纳计数（纯内存，
     /// 重启归零）。每采纳 +1；达 [`COMPACT_GROUNDING_EVERY_ADOPTIONS`]
     /// 时下一次摘要强制走全前缀 grounding 路径，采纳后归零——增量
@@ -480,6 +495,44 @@ const COMPACT_RESCUE_DEADMAN_PERCENT: usize = 95;
 /// （每会话每 10 分钟至多一次摘要尝试），防「无实效摘要每轮重试」把闩的
 /// 省 token 语义架空。救援失败（摘要仍无实效）闩保持，冷却到期再试。
 const COMPACT_RESCUE_COOLDOWN_SECS: u64 = 600;
+
+/// ④ 救援熔断阈值：stuck 期内救援连续失败达此次数 → 进入静默期
+/// （[`COMPACT_RESCUE_FUSE_COOLDOWN_SECS`]）+ 一次性注记，计数清零重新
+/// 累计。3 = 与 [`COMPACT_STUCK_LIMIT`] 同量级的「确认失败模式」门槛——
+/// 救援已带降级形态（stuck 期摘要恒走截断转录），连败 3 次说明失败面
+/// 不在请求形态（上游持续不可用），继续每冷却期硬试只是烧 token。
+const COMPACT_RESCUE_FAILURE_LIMIT: u32 = 3;
+
+/// ④ 救援熔断静默期（秒）：连败 3 次后救援暂停的时长，到期恢复正常
+/// 放行判定。2 × [`COMPACT_RESCUE_COOLDOWN_SECS`] = 脉冲节奏（约
+/// 30 分钟 3 次尝试 → 歇 20 分钟），比无限每 10 分钟一次省约一半
+/// 长尾开销，同时保留「闩不是判死刑」的救援语义。
+const COMPACT_RESCUE_FUSE_COOLDOWN_SECS: u64 = 1200;
+
+/// ④ 救援熔断一次性注记（false→true 转变沿发一次）。用户显式知晓：
+/// 停用态注记（[`COMPACT_STUCK_LIMIT`] 臂）只说「每 10 分钟救援一次」，
+/// 熔断后节奏变了，不说用户面对的还是无限增长的黑箱。
+const COMPACT_RESCUE_FUSE_NOTE: &str = "[自动压缩救援受限] 救援压缩已连续多次失败（常见原因：上游对大请求长时间无响应，或摘要模型异常），救援将暂停 20 分钟后再试。上下文在此期间仍会增长；建议手动执行 /compact，或检查摘要模型与网络配置。";
+
+/// 增量摘要单次请求的内容段预算（tokens，estimate_tokens 口径）。
+///
+/// 取值依据（2026-12-15 事故实测）：中转上游对增量摘要请求存在体积相关
+/// 的 hang 触发面——同形态 bare-concat 请求，69K 字符段（≈17K tokens）
+/// 恒成功（86-96s），88.6K 字符段（≈22K tokens）恒死（180s 内零字节、
+/// provider 600s 超时从未到达）。12000 tokens ≈ 48K 字符，落在实证可靠
+/// 区间内并留约 30% 余量；同时足够大让常规增量段一次装下（事故 head
+/// 69K 字符即一段装的形态）。注意这不是窗口比例而是**绝对预算**——
+/// 窗口 153K 时 window/2 = 76K tokens（≈300K 字符）根本拦不住事故段；
+/// 挂在中转站后面的部署，可靠线由上游行为决定，不随本端窗口缩放。
+///
+/// 装不下的新增轮次留观（留在逐字尾巴里），下一轮压缩从旧侧继续接力——
+/// 切片永不单调增长（G1 事故 20K→44K→66K→74K→88.6K→89K 滚雪球的根断）。
+const COMPACT_INCREMENT_SEG_MAX_TOKENS: usize = 12000;
+
+/// ③ 降级形态单轮内容保留字符数（头尾各留此量，中间注记截断量）。
+/// opencode TRANSCRIPT_CLIP 同量级：降级摘要请求每条 user/assistant 轮
+/// 只保留头尾各 2000 字符，模型据此仍能概括轮次主旨，请求体积有界。
+const COMPACT_DEGRADE_CLIP_CHARS: usize = 2000;
 /// token 预算尾巴边界。从尾部按 MODEL-FACING 投影逐条回退累积，
 /// 返回最小的 `start` 使 `history[start..]` 的估算 token ≤ budget——
 /// 即逐字尾巴最多吃掉 `budget_tokens`。整段最后一条单独超预算时仍保留
@@ -998,6 +1051,11 @@ impl AgentLoop {
                 st.consecutive_failures = 0;
                 st.stuck = false;
                 st.no_progress = 0;
+                // ④ 救援轴同清：信号已回落，救援计数/在途账/熔断全部作废
+                // （熔断中途信号回落 = 提前解除，诚实恢复常规调度）。
+                st.rescue_failures = 0;
+                st.rescue_pending = false;
+                st.rescue_fuse_until = None;
             }
             // ⑩+：stuck 闩统一生效——无论由 failures 轴（本块上方）还是
             // no_progress 轴（守卫，摘要弃用时置位）触发，都暂停本轮。
@@ -1007,22 +1065,35 @@ impl AgentLoop {
             // （边界不可前进时不空烧）；救援摘要成功 → 成功臂清失败轴、信号
             // 真回落 → 呼吸臂清闩（自动恢复）；失败 → 闩保持，冷却到期再试。
             if st.stuck {
-                let window_pct = signal.saturating_mul(100) / trig.window.max(1);
-                let cooldown_elapsed = st
-                    .last_rescue
-                    .map(|t| t.elapsed().as_secs() >= COMPACT_RESCUE_COOLDOWN_SECS)
-                    .unwrap_or(true);
-                if will_summarize
-                    && window_pct >= COMPACT_RESCUE_DEADMAN_PERCENT
-                    && cooldown_elapsed
-                {
-                    st.last_rescue = Some(std::time::Instant::now());
-                    warn!(
-                        "[AgentLoop] deadman rescue: context at {}% of window despite stuck latch; allowing one summarize attempt (cooldown {}s)",
-                        window_pct, COMPACT_RESCUE_COOLDOWN_SECS
-                    );
-                } else {
+                // ④ 救援熔断：连续多次救援失败 → 静默一个熔断冷却期再试
+                // （防「放行 → 几分钟被砍 → 10 分钟后再放行」的无限脉冲
+                // 空转——G1 事故形态）。熔断期内一律暂停；到期自动恢复
+                // 放行判定（计数已清零，重新累计）。
+                let fused = st
+                    .rescue_fuse_until
+                    .is_some_and(|until| std::time::Instant::now() < until);
+                if fused {
                     paused_stuck = true;
+                } else {
+                    st.rescue_fuse_until = None;
+                    let window_pct = signal.saturating_mul(100) / trig.window.max(1);
+                    let cooldown_elapsed = st
+                        .last_rescue
+                        .map(|t| t.elapsed().as_secs() >= COMPACT_RESCUE_COOLDOWN_SECS)
+                        .unwrap_or(true);
+                    if will_summarize
+                        && window_pct >= COMPACT_RESCUE_DEADMAN_PERCENT
+                        && cooldown_elapsed
+                    {
+                        st.last_rescue = Some(std::time::Instant::now());
+                        st.rescue_pending = true;
+                        warn!(
+                            "[AgentLoop] deadman rescue: context at {}% of window despite stuck latch; allowing one summarize attempt (cooldown {}s)",
+                            window_pct, COMPACT_RESCUE_COOLDOWN_SECS
+                        );
+                    } else {
+                        paused_stuck = true;
+                    }
                 }
             }
         }
@@ -1136,7 +1207,14 @@ impl AgentLoop {
             let slot = self.compact_policy.read().clone();
             match slot.generate_summary(&exec_input).await {
                 // 组件摘要按全前缀重推导对待（= grounding 语义，采纳后归零）。
-                CompactExecVerdict::Summary(text) => (Some(text), false),
+                // consumed = new_c 全量语义（tool_safe 复核幂等）。
+                CompactExecVerdict::Summary(text) => (
+                    Some(SummarizeOutcome {
+                        summary: text,
+                        consumed: new_c,
+                    }),
+                    false,
+                ),
                 CompactExecVerdict::Skip => (None, false),
                 CompactExecVerdict::Builtin => {
                     // Fold the prefix history[..new_c] into the summary, merged with the
@@ -1154,6 +1232,14 @@ impl AgentLoop {
                     // 不该有把轮子 inline 绑死十几分钟的权力。0 = 关（显式
                     // opt-out）；per-call 内层界 AUX_SUMMARY_TIMEOUT 保留。
                     let chain_secs = self.current_compact_chain_timeout_secs();
+                    // ③ 降级旗：stuck 闩置位下的尝试（含 ④ 救援放行臂）恒走
+                    // 降级形态——段内每轮头尾截断，请求体积有界（G1 事故：
+                    // 88K 字符段对上游恒 hang，降级是最后的可达路径）。
+                    let degrade = self
+                        .compact_state
+                        .lock()
+                        .get(session_key)
+                        .is_some_and(|st| st.stuck);
                     let summarize_fut = summarize_prefix_owned(
                         &prefix_refs,
                         existing_summary,
@@ -1161,6 +1247,7 @@ impl AgentLoop {
                         context_window,
                         self.current_summarizer_prefix_reuse(),
                         grounding_now,
+                        degrade,
                         provider.as_ref(),
                         &model,
                         session_key,
@@ -1198,7 +1285,12 @@ impl AgentLoop {
         // 语义，见上方登记处注释）。
         drop(_in_flight);
 
-        if let Some(summary) = summary {
+        if let Some(out) = summary {
+            // ① 预算分段：摘要产物自报实际消费边界（增量路径可能只消费
+            // 段内装得下的部分——旧侧先装、新侧剩余留观，下轮接力）。
+            // 统一公式复核 tool 边界（幂等：全量路径 consumed = new_c 原值
+            // → new_c_eff = new_c，行为不变）。
+            let new_c_eff = tool_safe_boundary(&history, out.consumed);
             // 无进展守卫——采用前用同轴估算比较
             // 压缩前后：基线 = 被折叠前的上下文（旧摘要 + 现尾巴），省幅不足
             // 基线 5% 视为无进展 → 弃用（covers 不推进——用有损摘要换零空间
@@ -1213,8 +1305,8 @@ impl AgentLoop {
             // （last_summary_tokens 已在触发分支记账），双轴同指卡死。
             let est_before =
                 crate::session::estimate_tokens(existing_summary).saturating_add(tail_tokens);
-            let projected = crate::session::estimate_tokens(&summary)
-                .saturating_add(estimate_tokens_for_turns_projected(&history[new_c..]));
+            let projected = crate::session::estimate_tokens(&out.summary)
+                .saturating_add(estimate_tokens_for_turns_projected(&history[new_c_eff..]));
             let saved = est_before.saturating_sub(projected);
             let min_save = est_before * COMPACT_NO_PROGRESS_RATIO / 100;
             if saved < min_save {
@@ -1266,8 +1358,8 @@ impl AgentLoop {
                 }
             } else {
                 instance.set_summary_cache(Some(crate::instance::SummaryCache {
-                    covers_up_to: new_c,
-                    text: summary,
+                    covers_up_to: new_c_eff,
+                    text: out.summary,
                 }));
                 // 成功采用即清零（连续性只针对「反复无进展」）；同时作废
                 // provider 实报信号——它描述的是压缩前整请求（含已折叠前缀），
@@ -1291,6 +1383,10 @@ impl AgentLoop {
                     // 置闩，stuck 闩设计语义完整保留。
                     st.consecutive_failures = 0;
                     st.last_summary_tokens = 0;
+                    // ④ 救援轴同清：压缩成功兑现，救援计数/在途账/熔断作废。
+                    st.rescue_failures = 0;
+                    st.rescue_pending = false;
+                    st.rescue_fuse_until = None;
                     // F3 grounding 节奏：grounding 臂采纳后归零；增量臂 +1
                     //（漂移有界，每 COMPACT_GROUNDING_EVERY_ADOPTIONS 次
                     // 采纳强制一次全前缀校准）。
@@ -1309,8 +1405,8 @@ impl AgentLoop {
                 // 完成注记（2026-11-09 压缩提示徽标化）：结果导向短句，落盘
                 // + 实时同闸限频——历史里这条是「本轮自动压缩发生了」的唯一
                 // 持久痕迹（折叠小徽标，前端同时以此替换进行中动画徽标）。
-                let covered = new_c.saturating_sub(c);
-                let kept = history.len().saturating_sub(new_c);
+                let covered = new_c_eff.saturating_sub(c);
+                let kept = history.len().saturating_sub(new_c_eff);
                 self.emit_compaction_note(
                     session_key,
                     channel,
@@ -1327,6 +1423,36 @@ impl AgentLoop {
                 "[AgentLoop] auto-summarization produced no summary for {} (LLM failure or no valid content); keeping full history, covers_up_to unchanged",
                 session_key
             );
+            // ④ 救援结账：本次失败若来自救援放行臂（rescue_pending 在途），
+            // 计入救援连续失败；达限额 → 熔断静默 20 分钟 + 一次性注记
+            // （锁外发）。常规失败不碰救援计数。
+            let fuse_note: Option<&'static str> = {
+                let mut states = self.compact_state.lock();
+                let mut note = None;
+                if let Some(st) = states.get_mut(session_key)
+                    && st.rescue_pending
+                {
+                    st.rescue_pending = false;
+                    st.rescue_failures += 1;
+                    if st.rescue_failures >= COMPACT_RESCUE_FAILURE_LIMIT {
+                        st.rescue_fuse_until = Some(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_secs(COMPACT_RESCUE_FUSE_COOLDOWN_SECS),
+                        );
+                        st.rescue_failures = 0;
+                        warn!(
+                            "[AgentLoop] rescue fuse tripped for {}: {COMPACT_RESCUE_FAILURE_LIMIT} consecutive rescue failures; rescue paused for {COMPACT_RESCUE_FUSE_COOLDOWN_SECS}s",
+                            session_key
+                        );
+                        note = Some(COMPACT_RESCUE_FUSE_NOTE);
+                    }
+                }
+                note
+            };
+            if let Some(note) = fuse_note {
+                self.persist_and_send_compaction_note(session_key, channel, chat_id, note)
+                    .await;
+            }
             // 失败回执（2026-11-09 徽标化）：仅实时不落盘（无事发生 = 历史
             // 零痕迹），限频防重试风暴刷屏（同弃用回执闸）。
             if self.compaction_note_gate(session_key, CompactReason::AutoSummarize.note_tag()) {
@@ -1656,6 +1782,13 @@ impl AgentLoop {
         // 路径多在 overflow 应急链里跑，被摘要卡死代价更高）。
         let prefix_refs: Vec<&crate::types::ConversationTurn> = history[..new_c].iter().collect();
         let chain_secs = self.current_compact_chain_timeout_secs();
+        // ③ 降级旗（与 auto 路径同源）：stuck 闩置位下手动 /compact 也走
+        // 降级形态——用户在自救，降级请求更可能被上游受理（G1 事故形态）。
+        let degrade = self
+            .compact_state
+            .lock()
+            .get(session_key)
+            .is_some_and(|st| st.stuck);
         let summarize_fut = summarize_prefix_owned(
             &prefix_refs,
             existing_summary,
@@ -1667,6 +1800,7 @@ impl AgentLoop {
             // per-model prefix-reuse switch (false → old bare shape).
             self.current_summarizer_prefix_reuse(),
             grounding_now,
+            degrade,
             provider.as_ref(),
             &model,
             session_key,
@@ -1689,10 +1823,13 @@ impl AgentLoop {
             }
         };
 
-        if let Some(summary) = summary {
+        if let Some(out) = summary {
+            // ① 预算分段：消费边界统一复核（同 maybe_update_summary——
+            // 全量路径 consumed = new_c 原值，幂等行为不变）。
+            let new_c_eff = tool_safe_boundary(&history, out.consumed);
             instance.set_summary_cache(Some(crate::instance::SummaryCache {
-                covers_up_to: new_c,
-                text: summary,
+                covers_up_to: new_c_eff,
+                text: out.summary,
             }));
             // F3 采纳计数：grounding 臂归零，增量臂 +1（与 auto 路径同源
             // 语义；组件摘要不在 force 路径射程内）。
@@ -1726,14 +1863,19 @@ impl AgentLoop {
                     st.consecutive_failures = 0;
                     st.no_progress = 0;
                     st.last_summary_tokens = 0;
+                    // ④ 救援轴同清：force 成功兑现「手动可解」，救援计数/
+                    // 在途账/熔断作废。
+                    st.rescue_failures = 0;
+                    st.rescue_pending = false;
+                    st.rescue_fuse_until = None;
                 }
             }
             info!(
                 "[AgentLoop] Force-compressed: covers_up_to {} -> {} (verbatim tail {} -> {} messages)",
                 current_c,
-                new_c,
+                new_c_eff,
                 current_tail_len,
-                history.len() - new_c
+                history.len() - new_c_eff
             );
         } else {
             // 摘要静默失败修复：force 路径同样绝不推进 covers。
@@ -2623,6 +2765,65 @@ pub(crate) fn finalize_summary_text(reply: &str, ledger: &[FileOp], omitted: boo
 /// empty reply (failure must propagate — never fold history behind a failed
 /// summary; see the fix note on `summarize_prefix_owned`).
 ///
+/// ② 旧摘要自压（增量段预算兜底，深度 1）：旧摘要自身膨胀到把
+/// [`COMPACT_INCREMENT_SEG_MAX_TOKENS`] 段预算挤光时（指令骨架本身就装
+/// 不进预算），单独跑一次收缩调用——压缩旧摘要本身（合并重复条目、
+/// 剔除失效状态），产出继续当 existing 用（重测指令预算 → 重打包）。
+/// 产物不做 schema 结构化解析（UPDATE 指令对 existing 无 schema 要求，
+/// 文本原样采信）。失败 → None（本轮增量压缩放弃，covers 不推进）。
+async fn compress_existing_summary_owned(
+    existing: &str,
+    provider: &dyn LlmProvider,
+    model: &str,
+    session_key: &str,
+    observer_manager: Option<Arc<nemesis_observer::Manager>>,
+) -> Option<String> {
+    let content = crate::prompt::render_summary_compress_prompt(existing);
+    let llm_messages = vec![LlmMessage {
+        role: "user".to_string(),
+        content,
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+        images: Vec::new(),
+    }];
+
+    let response = emit_observer_events_around_llm(
+        observer_manager.as_ref(),
+        "summarize-existing-compress",
+        session_key,
+        model,
+        &llm_messages,
+        |max_tokens| {
+            let llm_messages = llm_messages.clone();
+            async move {
+                provider
+                    .chat(
+                        model,
+                        llm_messages,
+                        Some(aux_chat_options(max_tokens)),
+                        vec![],
+                    )
+                    .await
+            }
+        },
+    )
+    .await;
+
+    match response {
+        Some(Ok(resp)) if !resp.content.trim().is_empty() => Some(resp.content),
+        Some(Ok(_)) => None,
+        Some(Err(e)) => {
+            warn!(
+                "[AgentLoop] 旧摘要自压失败（增量压缩本轮放弃，history 不折叠）: {}",
+                e
+            );
+            None
+        }
+        None => None,
+    }
+}
+
 /// `label` rides into the observer/request-log pipeline (`emit_observer_events_around_llm`)
 /// so the incremental chain (`summarize-increment`) stays distinguishable from
 /// the legacy bare shape (`summarize-bare-concat`) in `llm/` request dirs.
@@ -3141,6 +3342,78 @@ pub(crate) fn tool_safe_boundary(
     new_c
 }
 
+/// 摘要结果（携带实际消费边界——④ head 落袋的地基）。
+///
+/// 旧形态返回裸 `Option<String>` 时，调用方只能按「全前缀或全不折」两种
+/// 状态推进 covers：链式多段请求一段失败整链丢弃（G1 事故 18 连败期间
+/// head 反复成功反复白烧的直接根因）。携带 `consumed` 后，调用方按实际
+/// 折叠覆盖面推进边界：增量路径预算段装多少折多少，剩余新增轮次留观
+/// （留在逐字尾巴）下一轮接力；切片因此**永不单调增长**。
+///
+/// `consumed` 是 `messages`（=`history[..new_c]`）坐标上的切片末端
+/// （半开上界）：全量路径恒 `messages.len()`（全部消费，行为与旧形态
+/// 等价）；增量路径 ∈ `(切片起点, messages.len()]`。
+#[derive(Debug)]
+pub(crate) struct SummarizeOutcome {
+    pub summary: String,
+    pub consumed: usize,
+}
+
+/// 增量段预算打包（④ 预算分段纯函数）。
+///
+/// 从**旧侧**（切片头部）向新侧累积打包：每轮把最旧的可装段折掉、边界
+/// 推进，装不下的新侧轮次留观——新轮离逐字尾巴最近，留在活上下文里
+/// 语义最安全，且留观轮下轮仍在新切片里继续被消费（从旧侧打包保证
+/// 先来先折，无饿死）。方向反了（从新侧打包）会饿死旧轮：每轮都先装
+/// 最新的，边界推进不动，切片退化回「只涨不折」的旧病。
+///
+/// 返回 `(段成员, 段末切片索引+1)`。段内首条无条件收——「空段」只可能
+/// 来自空 `valid`（非空 valid 恒产出非空段，永不空段是防零折叠卡死的
+/// 防线）；旧摘要膨胀的自压兜底判据（骨架占段预算过半）在上层。
+fn pack_incremental_segment<'a>(
+    valid: &'a [(&'a crate::types::ConversationTurn, usize)],
+    instruction_tokens: usize,
+    seg_budget: usize,
+) -> (Vec<&'a crate::types::ConversationTurn>, Option<usize>) {
+    let avail = seg_budget.saturating_sub(instruction_tokens);
+    let mut seg: Vec<&crate::types::ConversationTurn> = Vec::new();
+    let mut consumed_end: Option<usize> = None;
+    let mut acc = 0usize;
+    for (turn, slice_idx) in valid {
+        let t = crate::session::estimate_tokens(&turn.content);
+        // 段内首条无条件收（对应尾巴首条无条件保留语义）：哪怕单条就超
+        // avail 也收进段——「空段 + 非空 valid」形状永不出现（零折叠
+        // 卡死防线）；单条巨轮的体积由降级形态 clip 兜底，超窗口巨轮由
+        // 上层 oversized 守卫在进入打包前筛除。
+        if !seg.is_empty() && acc + t > avail {
+            break;
+        }
+        acc += t;
+        consumed_end = Some(slice_idx + 1);
+        seg.push(turn);
+    }
+    (seg, consumed_end)
+}
+
+/// ③ 降级形态单轮内容截断（纯函数）：头尾各留
+/// [`COMPACT_DEGRADE_CLIP_CHARS`] 字符，中间以注记标明截断量。
+/// 短于 2×clip 的内容原样返回（字节不变）。字符按 chars 计（CJK 安全）。
+fn degraded_turn_content(content: &str, clip_chars: usize) -> String {
+    let total = content.chars().count();
+    if total <= clip_chars.saturating_mul(2) {
+        return content.to_string();
+    }
+    let head: String = content.chars().take(clip_chars).collect();
+    let tail: String = content
+        .chars()
+        .skip(total.saturating_sub(clip_chars))
+        .collect();
+    format!(
+        "{head}\n[…中间已截断 {} 字符（降级摘要形态）…]\n{tail}",
+        total - clip_chars * 2
+    )
+}
+
 /// Summarize a contiguous prefix of the conversation, merging any existing
 /// summary.
 ///
@@ -3179,11 +3452,23 @@ pub(crate) fn tool_safe_boundary(
 /// [`COMPACT_GROUNDING_EVERY_ADOPTIONS`] 次采纳后的定期校准轮。
 /// `grounding = false` 且 existing 摘要非空且确有新增切片
 /// （`new_segment_turns > 0`）时走**增量 UPDATE 链**：只摘新增切片
-/// （= `messages` 末 `new_segment_turns` 条 = `history[c.max(1)..new_c]`），
-/// ≤10 条 valid 单次 UPDATE、更多则对半两段顺序 UPDATE（无 merge 调用）。
-/// wire 用单条 user 消息对话体数据化形态（复用 bare-concat 串接）——切片
-/// 可能以 assistant 开头，结构化多消息 wire 会 assistant-first 400。
-/// 调用代价：正常采纳 1-2 次（原全前缀路径恒 3 次），grounding 轮 3 次。
+/// （= `messages` 末 `new_segment_turns` 条），按
+/// [`COMPACT_INCREMENT_SEG_MAX_TOKENS`] 预算从旧侧打包成**单段**请求
+/// （装不下剩余轮次留观，[`SummarizeOutcome`] 的 `consumed` 如实上报
+/// 实际消费边界——G1 事故「切片越滚越大」的根断：预算分段取代旧的
+/// 「≤10 条单发 / 否则对半两段顺序链」，对半链的 tail 恒死整链丢弃
+/// 不再存在）。wire 用单条 user 消息对话体数据化形态（复用 bare-concat
+/// 串接）——切片可能以 assistant 开头，结构化多消息 wire 会
+/// assistant-first 400。
+///
+/// `degrade = true`（③ 降级形态，stuck 闩置位下的尝试/救援恒走）：
+/// 段内每条轮次内容头尾各留 [`COMPACT_DEGRADE_CLIP_CHARS`] 字符、中间
+/// 注记截断——上游对大请求 hang 的兜底形态（G1 事故：88K 字符段恒死，
+/// 降级后请求体积有界）。
+///
+/// 调用代价：正常采纳 1 次（原全前缀路径恒 3 次），grounding 轮 3 次；
+/// 旧摘要膨胀挤压段预算时 +1 次自压（深度 1，见
+/// [`compress_existing_summary_owned`]）。
 pub(crate) async fn summarize_prefix_owned(
     messages: &[&crate::types::ConversationTurn],
     existing_summary: &str,
@@ -3191,11 +3476,12 @@ pub(crate) async fn summarize_prefix_owned(
     context_window: usize,
     prefix_reuse: bool,
     grounding: bool,
+    degrade: bool,
     provider: &dyn LlmProvider,
     model: &str,
     session_key: &str,
     observer_manager: Option<Arc<nemesis_observer::Manager>>,
-) -> Option<String> {
+) -> Option<SummarizeOutcome> {
     // 文件操作台账——对传入的完整前缀聚合（调用方传的是
     // history[..new_c]，旧摘要已覆盖段天然在内 → 台账随迭代累积）。
     // 增量路径同样用全前缀台账（指令里带全量，模型把增量并入 Files 节；
@@ -3208,73 +3494,134 @@ pub(crate) async fn summarize_prefix_owned(
     if use_incremental {
         let slice_start = messages.len().saturating_sub(new_segment_turns);
         let slice = &messages[slice_start..];
-        let mut valid: Vec<&crate::types::ConversationTurn> = Vec::new();
-        let mut omitted = false;
-        for m in slice {
+        // valid 带切片坐标收集（超限轮记坐标不注记——只有实际消费的
+        // 范围才可能注记省略，留观轮未折叠不该被当作「已省略」）。
+        let mut valid: Vec<(&crate::types::ConversationTurn, usize)> = Vec::new();
+        let mut oversized_idx: Vec<usize> = Vec::new();
+        for (i, m) in slice.iter().enumerate() {
             if m.role != "user" && m.role != "assistant" {
                 continue;
             }
             if crate::session::estimate_tokens(&m.content) > max_msg_tokens {
-                omitted = true;
+                oversized_idx.push(i);
                 continue;
             }
-            valid.push(m);
+            valid.push((m, i));
         }
         if valid.is_empty() {
             // auto 路径的空转前缀闸（[`summarize_advance_worthwhile`]，
             // 同谓词）保证增量切片必有 valid 消息——到这里只可能是 force
             // 路径撞上全 tool 切片。tool 往返本就不进摘要窗口（batch 路径
             // 同款过滤），携带旧摘要原样前进 covers = 零调用诚实折叠。
-            return Some(existing_summary.to_string());
+            return Some(SummarizeOutcome {
+                summary: existing_summary.to_string(),
+                consumed: slice.len(),
+            });
         }
-        let running = if valid.len() <= 10 {
-            summarize_bare_concat_owned(
-                "summarize-increment",
-                &valid,
-                &SummaryUpdate {
-                    existing: existing_summary,
-                    new_segment_turns: valid.len(),
-                    ledger: &ledger,
-                },
-                provider,
-                model,
-                session_key,
-                observer_manager.clone(),
-            )
-            .await?
-        } else {
-            let mid = valid.len() / 2;
-            let (head, tail) = valid.split_at(mid);
-            let head_summary = summarize_bare_concat_owned(
-                "summarize-increment",
-                head,
-                &SummaryUpdate {
-                    existing: existing_summary,
-                    new_segment_turns: head.len(),
-                    ledger: &ledger,
-                },
+
+        // 段预算基线：先按全部 valid 构造一次 UPDATE 指令，测得指令骨架
+        // 开销（旧摘要全文 + schema 后缀 + 台账——不随段大小变化的固定
+        // 部分近似）。
+        let mut instruction = build_summary_instruction(&SummaryUpdate {
+            existing: existing_summary,
+            new_segment_turns: valid.len(),
+            ledger: &ledger,
+        });
+        let mut instruction_tokens = crate::session::estimate_tokens(&instruction);
+
+        // ② 旧摘要自压兜底（深度 1）：骨架吃掉段预算过半 = 旧摘要膨胀
+        // 病态（正常骨架几百 tok）——不收缩则段内装不下几轮，折叠效率
+        // 崩塌且膨胀摘要随每轮 UPDATE 继续滚大。触发判据是骨架占预算
+        // 比例而非「段空」：pack 层首条无条件收语义下非空 valid 恒产出
+        // 非空段（永不空段是防零折叠卡死的防线），段空只可能来自
+        // valid 空（上文已返回）。
+        let mut compressed: Option<String> = None;
+        if instruction_tokens * 2 > COMPACT_INCREMENT_SEG_MAX_TOKENS {
+            warn!(
+                target: "compact",
+                "增量压缩指令骨架 {} tok 占段预算 {} 过半，旧摘要自压兜底",
+                instruction_tokens,
+                COMPACT_INCREMENT_SEG_MAX_TOKENS
+            );
+            let shrunk = compress_existing_summary_owned(
+                existing_summary,
                 provider,
                 model,
                 session_key,
                 observer_manager.clone(),
             )
             .await?;
-            summarize_bare_concat_owned(
-                "summarize-increment",
-                tail,
-                &SummaryUpdate {
-                    existing: &head_summary,
-                    new_segment_turns: tail.len(),
-                    ledger: &ledger,
-                },
-                provider,
-                model,
-                session_key,
-                observer_manager,
-            )
-            .await?
+            instruction = build_summary_instruction(&SummaryUpdate {
+                existing: &shrunk,
+                new_segment_turns: valid.len(),
+                ledger: &ledger,
+            });
+            instruction_tokens = crate::session::estimate_tokens(&instruction);
+            if instruction_tokens * 2 > COMPACT_INCREMENT_SEG_MAX_TOKENS {
+                // 自压后骨架仍过半（病态：巨型台账/压缩产长文）——诚实
+                // 放弃本轮，不硬发超预算请求。
+                warn!(target: "compact", "旧摘要自压后骨架仍占段预算过半，增量压缩本轮放弃");
+                return None;
+            }
+            compressed = Some(shrunk);
+        }
+        let existing_for_call: &str = compressed.as_deref().unwrap_or(existing_summary);
+
+        // ① 预算打包单段（从旧侧向新侧累积；装不下的新侧轮留观——离
+        // 尾巴最近、下轮接力语义最安全）。
+        let (seg, consumed_end) =
+            pack_incremental_segment(&valid, instruction_tokens, COMPACT_INCREMENT_SEG_MAX_TOKENS);
+
+        // omitted 只对已消费范围成立。
+        let consumed_end_idx = consumed_end.unwrap_or(0);
+        let omitted = oversized_idx.iter().any(|&i| i < consumed_end_idx);
+
+        // ③ 降级形态：stuck 闩置位下的尝试/救援恒走——段内每轮头尾截断，
+        // 请求体积有界（G1 事故 88K 字符段恒死的兜底形态）。
+        let degraded_turns: Vec<crate::types::ConversationTurn> = if degrade {
+            warn!(
+                target: "compact",
+                "增量压缩降级形态（{} 轮 × 头尾各 {} 字符）",
+                seg.len(),
+                COMPACT_DEGRADE_CLIP_CHARS
+            );
+            seg.iter()
+                .map(|t| crate::types::ConversationTurn {
+                    content: degraded_turn_content(&t.content, COMPACT_DEGRADE_CLIP_CHARS),
+                    ..(**t).clone()
+                })
+                .collect()
+        } else {
+            Vec::new()
         };
-        return Some(finalize_summary_text(&running, &ledger, omitted)).filter(|s| !s.is_empty());
+        let seg_refs: Vec<&crate::types::ConversationTurn> = if degrade {
+            degraded_turns.iter().collect()
+        } else {
+            seg.clone()
+        };
+
+        let running = summarize_bare_concat_owned(
+            "summarize-increment",
+            &seg_refs,
+            &SummaryUpdate {
+                existing: existing_for_call,
+                new_segment_turns: seg_refs.len(),
+                ledger: &ledger,
+            },
+            provider,
+            model,
+            session_key,
+            observer_manager,
+        )
+        .await?;
+        let folded = finalize_summary_text(&running, &ledger, omitted);
+        if folded.is_empty() {
+            return None;
+        }
+        return Some(SummarizeOutcome {
+            summary: folded,
+            consumed: slice_start + consumed_end_idx,
+        });
     }
 
     // Oversized message guard.
@@ -3351,10 +3698,14 @@ pub(crate) async fn summarize_prefix_owned(
     };
 
     // 收尾：schema 解析/回退 + 省略注记 + 台账节（单点，batch 与
-    // multipart 两条路径共用同一收尾，不会漂移）。
+    // multipart 两条路径共用同一收尾，不会漂移）。全量路径的消费边界 =
+    // 整个 messages（covers 推进到 new_c 原值；tool_safe 幂等复核在调用方）。
     final_summary
-        .map(|s| finalize_summary_text(&s, &ledger, omitted))
-        .filter(|s| !s.is_empty())
+        .map(|s| SummarizeOutcome {
+            summary: finalize_summary_text(&s, &ledger, omitted),
+            consumed: messages.len(),
+        })
+        .filter(|out| !out.summary.is_empty())
 }
 
 // ---------------------------------------------------------------------------
