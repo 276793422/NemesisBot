@@ -6,8 +6,13 @@
 // - 编辑目标：update 载荷；
 // - 模块缺席 → goals-unavailable 诚实降级；
 // - 空态 goals-empty。
+// 绑定会话选择器（2026-12-15）：create-session 由手输 input 换成枚举
+// 单选 picker（与 HookView 会话圈定同形态）——点击条目即选中关闭；
+// sessions.list/projects.list 按 mockImplementation 模块名分流（sessionStore
+// 真 pinia store 消费，fetchList 5s 缓存 per-pinia 实例隔离）。
 import { mount, flushPromises } from '@vue/test-utils'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { createPinia } from 'pinia'
 import { useToast } from '../../composables/useToast'
 
 const requestMock = vi.fn()
@@ -15,8 +20,19 @@ vi.mock('../../composables/useWSAPI', () => ({
   useWSAPI: () => ({ request: (...args: any[]) => requestMock(...args) }),
   initWSAPI: vi.fn(),
 }))
+// 资源面板跳转定位（/goals?focus=<id>，2026-12-15）引入 useRoute——测试
+// 环境无 router，mock 空 query（focus 定位用例可在此覆写）。
+const routeQuery: Record<string, unknown> = {}
+vi.mock('vue-router', () => ({
+  useRoute: () => ({ query: routeQuery }),
+}))
 
 import GoalsView from '../GoalsView.vue'
+
+const SESSION_ROWS = [
+  { id: 'main', title: '主会话' },
+  { id: 'fix-login', title: '修登录 bug', projectId: 'p1' },
+]
 
 function goal(over: Record<string, unknown> = {}) {
   return {
@@ -35,10 +51,19 @@ function goal(over: Record<string, unknown> = {}) {
   }
 }
 
+// teleport stub：绑定会话 picker Teleport 到 body 后，stub 让弹层内容
+// 原地渲染仍可被 wrapper 查询（HookView.spec 同款）。
+function mountView() {
+  return mount(GoalsView, { global: { plugins: [createPinia()], stubs: { teleport: true } } })
+}
+
 beforeEach(() => {
   requestMock.mockReset()
+  delete routeQuery.focus
   useToast().toasts.splice(0)
-  requestMock.mockImplementation(async (_m: string, cmd: string) => {
+  requestMock.mockImplementation(async (m: string, cmd: string) => {
+    if (m === 'sessions' && cmd === 'list') return { sessions: SESSION_ROWS, bindings: {} }
+    if (m === 'projects' && cmd === 'list') return { projects: [{ id: 'p1', name: '前端项目', path: 'C:/work' }] }
     if (cmd === 'list') return { goals: [goal()], total: 1 }
     if (cmd === 'get') {
       return {
@@ -54,9 +79,37 @@ beforeEach(() => {
   })
 })
 
+/** 打开新建表单并经 picker 选中会话（替旧 setValue('main') 手输形态）。 */
+async function pickSession(w: any, sid: string) {
+  await w.find('[data-testid="create-session"]').trigger('click')
+  await flushPromises()
+  await w.find(`[data-testid="session-option-${sid}"]`).trigger('click')
+  await flushPromises()
+}
+
+describe('focus 定位（资源面板跳转，2026-12-15）', () => {
+  it('?focus=G1 → 挂载即直开详情（goals.get）', async () => {
+    routeQuery.focus = 'G1'
+    const w = mountView()
+    await flushPromises()
+    const getCall = requestMock.mock.calls.find((c: any[]) => c[1] === 'get')
+    expect(getCall, 'goals.get must be issued on focus').toBeTruthy()
+    expect(getCall![2]).toEqual({ id: 'G1' })
+    expect(w.text()).toContain('修复登录 bug')
+    w.unmount()
+  })
+
+  it('无 focus query → 不发多余 get', async () => {
+    const w = mountView()
+    await flushPromises()
+    expect(requestMock.mock.calls.find((c: any[]) => c[1] === 'get')).toBeUndefined()
+    w.unmount()
+  })
+})
+
 describe('GoalsView（目标管理面）', () => {
   it('列表渲染：状态徽标/进度/创建者/操作按钮', async () => {
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     expect(w.find('[data-testid="goal-row-0"]').exists()).toBe(true)
     expect(w.find('[data-testid="goal-status-0"]').text()).toContain('运行中')
@@ -72,7 +125,7 @@ describe('GoalsView（目标管理面）', () => {
         return { goals: [goal({ status: 'blocked', blocked_code: 'round-limit', blocked_message: '轮数预算耗尽（256/256 轮）' })], total: 1 }
       return {}
     })
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     expect(w.find('[data-testid="goal-status-0"]').text()).toContain('已停车')
     expect(w.text()).toContain('轮数预算耗尽')
@@ -81,11 +134,11 @@ describe('GoalsView（目标管理面）', () => {
   })
 
   it('create：载荷裁剪（eval_model 空串不带、max_rounds 0 不带）', async () => {
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     await w.find('[data-testid="create-btn"]').trigger('click')
     await w.find('[data-testid="create-content"]').setValue('修复登录 bug')
-    await w.find('[data-testid="create-session"]').setValue('main')
+    await pickSession(w, 'main')
     await w.find('[data-testid="create-max-rounds"]').setValue('256')
     await w.find('[data-testid="create-eval-model"]').setValue('')
     await w.find('[data-testid="create-submit"]').trigger('click')
@@ -97,11 +150,11 @@ describe('GoalsView（目标管理面）', () => {
   })
 
   it('create：eval_model=small 透传', async () => {
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     await w.find('[data-testid="create-btn"]').trigger('click')
     await w.find('[data-testid="create-content"]').setValue('目标')
-    await w.find('[data-testid="create-session"]').setValue('main')
+    await pickSession(w, 'main')
     await w.find('[data-testid="create-eval-model"]').setValue('small')
     await w.find('[data-testid="create-submit"]').trigger('click')
     await flushPromises()
@@ -111,11 +164,11 @@ describe('GoalsView（目标管理面）', () => {
   })
 
   it('create：空内容/空会话本地拒（不发起请求）', async () => {
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     await w.find('[data-testid="create-btn"]').trigger('click')
     await w.find('[data-testid="create-content"]').setValue('   ')
-    await w.find('[data-testid="create-session"]').setValue('main')
+    await pickSession(w, 'main')
     await w.find('[data-testid="create-submit"]').trigger('click')
     await flushPromises()
     expect(requestMock.mock.calls.some((c: any[]) => c[1] === 'create')).toBe(false)
@@ -123,7 +176,7 @@ describe('GoalsView（目标管理面）', () => {
   })
 
   it('disable/enable/delete 各带 id', async () => {
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     // active 行先 disable。
     await w.find('[data-testid="disable-0"]').trigger('click')
@@ -146,7 +199,7 @@ describe('GoalsView（目标管理面）', () => {
   })
 
   it('详情：content + evals 台账投影', async () => {
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     await w.find('[data-testid="goal-row-0"]').trigger('click')
     await flushPromises()
@@ -157,7 +210,7 @@ describe('GoalsView（目标管理面）', () => {
   })
 
   it('编辑目标：update 带 content；保存后刷新详情', async () => {
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     await w.find('[data-testid="goal-row-0"]').trigger('click')
     await flushPromises()
@@ -173,7 +226,7 @@ describe('GoalsView（目标管理面）', () => {
 
   it('模块缺席：goals-unavailable 诚实降级', async () => {
     requestMock.mockRejectedValue(new Error('unknown module: goals'))
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     expect(w.find('[data-testid="goals-unavailable"]').exists()).toBe(true)
     w.unmount()
@@ -184,7 +237,7 @@ describe('GoalsView（目标管理面）', () => {
       if (cmd === 'list') return { goals: [], total: 0 }
       return {}
     })
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     expect(w.find('[data-testid="goals-empty"]').exists()).toBe(true)
     w.unmount()
@@ -195,7 +248,7 @@ describe('GoalsView（目标管理面）', () => {
       if (cmd === 'list') return { goals: [goal({ status: 'done' })], total: 1 }
       return {}
     })
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     expect(w.find('[data-testid="goal-status-0"]').text()).toContain('已完成')
     expect(w.find('[data-testid="disable-0"]').exists()).toBe(false)
@@ -209,7 +262,7 @@ describe('GoalsView（目标管理面）', () => {
       if (cmd === 'list') return { goals: [goal({ status: 'paused' })], total: 1 }
       return {}
     })
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     expect(w.find('[data-testid="goal-status-0"]').text()).toContain('已暂停')
     expect(w.find('[data-testid="disable-0"]').exists()).toBe(false)
@@ -223,7 +276,7 @@ describe('GoalsView（目标管理面）', () => {
       if (cmd === 'list') return { goals: [goal({ max_rounds: 0 })], total: 1 }
       return {}
     })
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     expect(w.text()).toContain('3/∞ 轮')
     w.unmount()
@@ -235,7 +288,7 @@ describe('GoalsView（目标管理面）', () => {
       if (cmd === 'list') return { goals: [goal()], total: 1 }
       return {}
     })
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     await w.find('[data-testid="goal-row-0"]').trigger('click')
     await flushPromises()
@@ -255,7 +308,7 @@ describe('GoalsView（目标管理面）', () => {
       if (cmd === 'list') return { goals: [goal()], total: 1 }
       return {}
     })
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     await w.find('[data-testid="goal-row-0"]').trigger('click')
     await flushPromises()
@@ -278,7 +331,7 @@ describe('GoalsView（目标管理面）', () => {
       if (cmd === 'list') return { goals: [goal()], total: 1 }
       return {}
     })
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     await w.find('[data-testid="goal-row-0"]').trigger('click')
     await flushPromises()
@@ -290,16 +343,116 @@ describe('GoalsView（目标管理面）', () => {
   })
 
   it('创建成功：表单关闭 + 字段重置', async () => {
-    const w = mount(GoalsView)
+    const w = mountView()
     await flushPromises()
     await w.find('[data-testid="create-btn"]').trigger('click')
     await w.find('[data-testid="create-content"]').setValue('目标')
-    await w.find('[data-testid="create-session"]').setValue('main')
+    await pickSession(w, 'main')
     await w.find('[data-testid="create-submit"]').trigger('click')
     await flushPromises()
     // 表单收起（creating=false）且重新加载列表。
     expect(w.find('[data-testid="create-submit"]').exists()).toBe(false)
     expect(requestMock.mock.calls.some((c: any[]) => c[1] === 'create')).toBe(true)
+    w.unmount()
+  })
+
+  it('创建成功：会话字段随表单重置（按钮回「选择会话…」）', async () => {
+    const w = mountView()
+    await flushPromises()
+    await w.find('[data-testid="create-btn"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="create-content"]').setValue('目标')
+    await pickSession(w, 'main')
+    await w.find('[data-testid="create-submit"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="create-btn"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="create-session"]').text()).toContain('选择会话…')
+    w.unmount()
+  })
+})
+
+describe('绑定会话选择器（2026-12-15，与 HookView 会话圈定同形态的单选版）', () => {
+  it('打开即枚举全部会话（sessions.list），点击条目即选中关闭', async () => {
+    const w = mountView()
+    await flushPromises()
+    await w.find('[data-testid="create-btn"]').trigger('click')
+    await flushPromises()
+    // 初始按钮为占位文案。
+    expect(w.find('[data-testid="create-session"]').text()).toContain('选择会话…')
+    await w.find('[data-testid="create-session"]').trigger('click')
+    await flushPromises()
+    // sessions.list 被拉取（openSessionPicker 现拉，非侧栏缓存）。
+    expect(requestMock.mock.calls.some((c: any[]) => c[0] === 'sessions' && c[1] === 'list')).toBe(true)
+    expect(w.find('[data-testid="session-picker"]').exists()).toBe(true)
+    expect(w.find('[data-testid="session-option-main"]').exists()).toBe(true)
+    expect(w.find('[data-testid="session-option-fix-login"]').exists()).toBe(true)
+    // 单选：点击即选中关闭。
+    await w.find('[data-testid="session-option-fix-login"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="session-picker"]').exists()).toBe(false)
+    // 按钮显示会话标题 + 裸 sid 徽标。
+    expect(w.find('[data-testid="create-session"]').text()).toContain('修登录 bug')
+    expect(w.text()).toContain('fix-login')
+    w.unmount()
+  })
+
+  it('已选项目会话带项目名徽标', async () => {
+    const w = mountView()
+    await flushPromises()
+    await w.find('[data-testid="create-btn"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="create-session"]').trigger('click')
+    await flushPromises()
+    // fix-login 挂 projectId p1 → 徽标显示注册表项目名。
+    const opt = w.find('[data-testid="session-option-fix-login"]')
+    expect(opt.text()).toContain('前端项目')
+    // main 无项目 → 无徽标。
+    expect(w.find('[data-testid="session-option-main"]').text()).not.toContain('前端项目')
+    w.unmount()
+  })
+
+  it('搜索过滤：按标题/sid 收窄候选', async () => {
+    const w = mountView()
+    await flushPromises()
+    await w.find('[data-testid="create-btn"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="create-session"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="session-picker"] input').setValue('登录')
+    await flushPromises()
+    expect(w.find('[data-testid="session-option-fix-login"]').exists()).toBe(true)
+    expect(w.find('[data-testid="session-option-main"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('会话列表为空 → 空态「无匹配会话——先在对话页建会话」', async () => {
+    requestMock.mockImplementation(async (m: string, cmd: string) => {
+      if (m === 'sessions' && cmd === 'list') return { sessions: [], bindings: {} }
+      if (cmd === 'list') return { goals: [], total: 0 }
+      return {}
+    })
+    const w = mountView()
+    await flushPromises()
+    await w.find('[data-testid="create-btn"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="create-session"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="session-picker"]').text()).toContain('无匹配会话')
+    w.unmount()
+  })
+
+  it('再点选择按钮 = 收起（toggle 开合）', async () => {
+    const w = mountView()
+    await flushPromises()
+    await w.find('[data-testid="create-btn"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="create-session"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="session-picker"]').exists()).toBe(true)
+    await w.find('[data-testid="create-session"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-testid="session-picker"]').exists()).toBe(false)
     w.unmount()
   })
 })

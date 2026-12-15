@@ -2478,10 +2478,10 @@ pub(crate) async fn init_post_agent(
 
     // 会话资源盘点注册表装配（2026-11-17 会话资源盘点看板 B2，计划 §3.5）：
     // 一行一 provider——构造收 `Option<件>` 无条件注册，运行态缺席由
-    // provider collect 内部诚实判三态；feature 裁剪的类目（loop=目标 /
-    // security=全部放行）在此缺席，响应无该键。静态槽注入（handler 侧
-    // install_session_allow_all 同款双注入形态）；relay 纯中继路径不经过
-    // 本函数 → 槽空 = `session.resources` 诚实报「未装配」。
+    // provider collect 内部诚实判三态；feature 裁剪的类目（loop=自配速
+    // 目标 / goals=目标 / security=全部放行）在此缺席，响应无该键。静态
+    // 槽注入（handler 侧 install_session_allow_all 同款双注入形态）；relay
+    // 纯中继路径不经过本函数 → 槽空 = `session.resources` 诚实报「未装配」。
     {
         use nemesis_types::resources::{ResourceProvider, SessionResourceRegistry};
         fn put<R: nemesis_types::resources::GlobalResourceProvider + 'static>(
@@ -2534,6 +2534,8 @@ pub(crate) async fn init_post_agent(
             &mut registry,
             nemesis_loop::DurableLoopsResourceProvider::new(),
         );
+        #[cfg(feature = "goals")]
+        put(&mut registry, nemesis_goals::GoalsResourceProvider::new());
         put(
             &mut registry,
             nemesis_web::resource_providers::UsageProvider::new(data_store.clone()),

@@ -4263,6 +4263,7 @@ dependencies = [
 name = "nemesis-goals"
 version = "0.1.0"
 dependencies = [
+ "nemesis-types",
  "nemesis-utils",
  "serde",
  "serde_json",

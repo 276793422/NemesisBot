@@ -28,7 +28,7 @@ fn st(id: &str, session: &str) -> LoopState {
 fn meta_contract() {
     let p = DurableLoopsResourceProvider::new();
     assert_eq!(p.meta().category_id, "durable_loops");
-    assert_eq!(p.meta().label, "目标");
+    assert_eq!(p.meta().label, "自配速目标");
     assert!(!p.meta().transient);
 }
 

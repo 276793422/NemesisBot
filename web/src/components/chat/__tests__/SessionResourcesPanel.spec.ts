@@ -682,6 +682,108 @@ describe('CTA 矩阵', () => {
   })
 })
 
+describe('goals 目标系统接线（2026-12-15）', () => {
+  /** 全 fixture + goals 类目注入（label=目标 order=79，与 Rust meta 对齐）。 */
+  function payloadWithGoals(status: string): any {
+    const p = resourcesPayload(1)
+    p.categories.goals = {
+      label: '目标',
+      order: 79,
+      transient: false,
+      status: status === 'empty' ? 'empty' : 'ok',
+      total: status === 'empty' ? 0 : 1,
+      summary:
+        status === 'empty'
+          ? null
+          : {
+              goals: [
+                {
+                  id: 'G1',
+                  status,
+                  created_by: 'human',
+                  rounds_used: 3,
+                  max_rounds: 256,
+                  blocked_code: status === 'blocked' ? 'round-limit' : null,
+                  blocked_message: status === 'blocked' ? '轮数预算耗尽' : null,
+                  updated_at_ms: 1_700_000_000_000,
+                },
+              ],
+              omitted: 0,
+              active: status === 'done' ? 0 : 1,
+            },
+    }
+    return p
+  }
+
+  it('ok 卡渲染：id + 状态中文 + 轮数；active 显暂停钮、done 只读', async () => {
+    const w = await mountPanel('s1', payloadWithGoals('active'))
+    const row = w.find('.srp-goal-row')
+    expect(row.exists()).toBe(true)
+    expect(row.text()).toContain('G1')
+    expect(row.text()).toContain('进行中')
+    expect(row.text()).toContain('3/256')
+    expect(row.find('button').text()).toBe('暂停')
+    w.unmount()
+
+    const w2 = await mountPanel('s1', payloadWithGoals('done'))
+    const row2 = w2.find('.srp-goal-row')
+    expect(row2.text()).toContain('已完成')
+    expect(row2.find('button').exists()).toBe(false)
+    w2.unmount()
+  })
+
+  it('paused/blocked 显启用钮；blocked 注记进 title', async () => {
+    const w = await mountPanel('s1', payloadWithGoals('blocked'))
+    const row = w.find('.srp-goal-row')
+    expect(row.text()).toContain('已停车')
+    expect(row.find('button').text()).toBe('启用')
+    expect(row.attributes('title')).toContain('轮数预算耗尽')
+    w.unmount()
+  })
+
+  it('行点击 → router.push /goals?focus=<id>', async () => {
+    const w = await mountPanel('s1', payloadWithGoals('active'))
+    await w.find('.srp-goal-row').trigger('click')
+    expect(pushMock).toHaveBeenCalledWith({ path: '/goals', query: { focus: 'G1' } })
+    w.unmount()
+  })
+
+  it('行内暂停：goals.disable {id} 透传 + 成功重拉', async () => {
+    const w = await mountPanel('s1', payloadWithGoals('active'))
+    requestMock.mockClear()
+    await w.find('.srp-goal-row button').trigger('click')
+    await flushPromises()
+    const call = requestMock.mock.calls.find((c: any[]) => c[0] === 'goals' && c[1] === 'disable')
+    expect(call, 'goals.disable must be issued').toBeTruthy()
+    expect(call![2]).toEqual({ id: 'G1' })
+    // 成功后 debounce 重拉 session.resources（fetchResources 被 goalAct 触发）。
+    const refetch = requestMock.mock.calls.filter((c: any[]) => c[0] === 'session' && c[1] === 'resources')
+    expect(refetch.length, 'panel must refetch after action').toBeGreaterThan(0)
+    w.unmount()
+  })
+
+  it('goals empty → 空态跳转卡「前往目标页设置」，不进无资源徽标流', async () => {
+    const w = await mountPanel('s1', payloadWithGoals('empty'))
+    const ctaCards = w.findAll('.srp-card').filter(c => c.text().includes('前往目标页设置'))
+    expect(ctaCards.length).toBe(1)
+    await ctaCards[0].find('button').trigger('click')
+    expect(pushMock).toHaveBeenCalledWith({ path: '/goals', query: undefined })
+    // 默认 fixture 六项空徽标 + goals 被 CTA 卡收编仍为 6。
+    expect(w.find('.srp-empty-row').text()).toContain('无资源 6 项')
+    w.unmount()
+  })
+
+  it('VITE_FEATURE_GOALS=false（前端裁剪）→ 行点击 toast 诚实说明不跳', async () => {
+    vi.stubEnv('VITE_FEATURE_GOALS', 'false')
+    const w = await mountPanel('s1', payloadWithGoals('active'))
+    await w.find('.srp-goal-row').trigger('click')
+    expect(pushMock).not.toHaveBeenCalled()
+    expect(toastMocks.error).toHaveBeenCalled()
+    w.unmount()
+    vi.unstubAllEnvs()
+  })
+})
+
 describe('B4 活态刷新', () => {
   beforeEach(() => { vi.useFakeTimers() })
 

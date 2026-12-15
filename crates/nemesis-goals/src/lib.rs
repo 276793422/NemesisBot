@@ -28,11 +28,14 @@
 //! 注入触发的 goal 轮（人在场 turn 照常评估但不占预算）。
 
 pub mod gate;
+pub mod resources;
 pub mod state;
 pub mod store;
 
 #[cfg(test)]
 mod gate_tests;
+#[cfg(test)]
+mod resources_tests;
 #[cfg(test)]
 mod store_tests;
 
@@ -40,6 +43,7 @@ pub use gate::{
     budget_block_reason, build_eval_prompt, build_round_message, extract_turn_material,
     fence_denial, parse_verdict, should_eval_on_outbound, transition_allowed, ToolCallMaterial,
 };
+pub use resources::GoalsResourceProvider;
 pub use state::{
     EvalRecord, EvalVerdict, GoalCreatedBy, GoalEntry, GoalStatus, DEFAULT_MAX_ROUNDS,
 };

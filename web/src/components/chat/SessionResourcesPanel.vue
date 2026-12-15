@@ -481,19 +481,31 @@ const cardCategories = computed(() => {
   return arr
 })
 
-/** CTA 空态卡：cron/hooks_global 空态 = 最需要入口的时刻，单独渲染跳转
- *  小卡（否则只有「+ 设置」过后的 ok 态才有入口，空态反而没路可走）。 */
+/** CTA 空态卡：cron/hooks_global/goals 空态 = 最需要入口的时刻，单独渲染
+ *  跳转小卡（否则只有「+ 设置」过后的 ok 态才有入口，空态反而没路可走）。 */
 const ctaEmptyCategories = computed(() =>
-  (['cron', 'hooks_global'] as const)
+  (['cron', 'hooks_global', 'goals'] as const)
     .map(id => ({ id, c: categories.value[id] }))
     .filter(x => x.c && x.c.status === 'empty'),
 )
+
+/** 空态跳转卡的动作/文案映射（goals 跳目标页；cron/hooks 沿旧跳转）。 */
+function ctaEmptyGo(id: string): void {
+  if (id === 'cron') goTasks()
+  else if (id === 'hooks_global') goHooks()
+  else goGoal()
+}
+function ctaEmptyLabel(id: string): string {
+  if (id === 'cron') return '定时任务'
+  if (id === 'hooks_global') return 'Hooks'
+  return '目标页'
+}
 
 /** 空类目徽标：empty 态集合（CTA 空态卡已单独渲染的除外；session_allow
  *  走开关卡，不进「无资源」徽标流）。 */
 const emptyCategories = computed(() =>
   Object.entries(categories.value)
-    .filter(([id, c]) => c.status === 'empty' && id !== 'cron' && id !== 'hooks_global' && id !== 'session_allow' && id !== 'waiting_queue')
+    .filter(([id, c]) => c.status === 'empty' && !['cron', 'hooks_global', 'goals', 'session_allow', 'waiting_queue'].includes(id))
     .sort((a, b) => a[1].order - b[1].order),
 )
 
@@ -599,6 +611,64 @@ async function submitLoop(): Promise<void> {
     loopError.value = String(e)
   } finally {
     loopBusy.value = false
+  }
+}
+
+// ---- CTA：goals（目标系统）行内操作 + 跳转（2026-12-15 接线缺口收口）----
+// goals 与 durable_loops 是两个引擎：本段 = 目标系统（goal.md + 评估闸
+// DONE/CONTINUE）；上行 durable_loops 段 = cron 自唤醒循环。行点击跳
+// /goals（focus query 定位详情），行内暂停/启用走 goals.* WSAPI；编辑/
+// 删除归目标页（面板克制不复制第二套操作面）。
+
+const goalsCard = computed(() => categories.value['goals'])
+const goalsSummary = computed<Record<string, unknown>>(() =>
+  (goalsCard.value?.summary ?? {}) as Record<string, unknown>,
+)
+const goalsList = computed<Record<string, unknown>[]>(() => {
+  const v = goalsSummary.value.goals
+  return Array.isArray(v) ? (v as Record<string, unknown>[]) : []
+})
+const goalsBusy = ref('')
+
+function goalStatusText(s: unknown): string {
+  const map: Record<string, string> = {
+    active: '进行中',
+    paused: '已暂停',
+    blocked: '已停车',
+    done: '已完成',
+  }
+  return typeof s === 'string' ? (map[s] ?? s) : '?'
+}
+
+function goalRowTitle(g: Record<string, unknown>): string {
+  const parts = [`目标 ${typeof g.id === 'string' ? g.id : ''}（${goalStatusText(g.status)}）`]
+  if (typeof g.blocked_message === 'string' && g.blocked_message) parts.push(g.blocked_message)
+  parts.push('点击前往目标页查看')
+  return parts.join(' · ')
+}
+
+/** 跳 /goals。cargo 侧 goals feature 与前端 VITE_FEATURE_GOALS 是独立闸，
+ *  错配形态（后端在/前端裁）下类目有数据而路由不在——闸关 = toast 诚实
+ *  说明不跳，不做静默 no-op。 */
+function goGoal(focus?: string): void {
+  if (import.meta.env.VITE_FEATURE_GOALS === 'false') {
+    toast.error('目标页未启用（当前前端构建未含 goals）')
+    return
+  }
+  void router.push({ path: '/goals', query: focus ? { focus } : undefined })
+}
+
+async function goalAct(g: Record<string, unknown>, action: 'disable' | 'enable'): Promise<void> {
+  const id = typeof g.id === 'string' ? g.id : ''
+  if (!id || goalsBusy.value) return
+  goalsBusy.value = id
+  try {
+    await request('goals', action, { id })
+    void fetchResources()
+  } catch (e: any) {
+    toast.error(`目标 ${id} ${action === 'disable' ? '暂停' : '启用'}失败：${e?.message ?? e}`)
+  } finally {
+    goalsBusy.value = ''
   }
 }
 
@@ -1271,6 +1341,44 @@ function subagentElapsed(row: Record<string, unknown>): string {
             </div>
           </template>
 
+          <!-- goals：目标系统（goal.md + 评估闸）行卡——行点击跳 /goals
+               定位查看（focus query），行内暂停/启用走 goals.* WSAPI（人面
+               操作不受 allow_agent_disable 闸限）；done 终态只读。编辑/
+               删除归目标页。 -->
+          <template v-else-if="id === 'goals'">
+            <ul v-if="goalsList.length" class="srp-rows">
+              <li
+                v-for="(g, i) in goalsList"
+                :key="i"
+                class="srp-row srp-goal-row"
+                :title="goalRowTitle(g)"
+                @click="goGoal(typeof g.id === 'string' ? g.id : undefined)"
+              >
+                <span class="srp-key">{{ typeof g.id === 'string' ? g.id : '?' }}</span>
+                <span>{{ goalStatusText(g.status) }}</span>
+                <span class="srp-goal-meta">轮 {{ typeof g.rounds_used === 'number' ? g.rounds_used : 0 }}/{{ typeof g.max_rounds === 'number' && g.max_rounds > 0 ? g.max_rounds : '∞' }}</span>
+                <span class="srp-goal-actions">
+                  <button
+                    v-if="g.status === 'active'"
+                    class="srp-goal-act"
+                    type="button"
+                    :disabled="goalsBusy === g.id"
+                    @click.stop="goalAct(g, 'disable')"
+                  >暂停</button>
+                  <button
+                    v-if="g.status === 'paused' || g.status === 'blocked'"
+                    class="srp-goal-act"
+                    type="button"
+                    :disabled="goalsBusy === g.id"
+                    @click.stop="goalAct(g, 'enable')"
+                  >启用</button>
+                </span>
+              </li>
+              <li v-if="typeof goalsSummary.omitted === 'number' && goalsSummary.omitted > 0" class="srp-row muted">…还有 {{ goalsSummary.omitted }} 项</li>
+            </ul>
+            <div v-else class="srp-sub muted">本会话未绑定目标</div>
+          </template>
+
           <!-- cron：job 行 + 空态 CTA -->
           <template v-else-if="id === 'cron'">
             <ul v-if="cronJobs(c.summary ?? {}).length" class="srp-rows">
@@ -1390,7 +1498,7 @@ function subagentElapsed(row: Record<string, unknown>): string {
           <span class="srp-badge">0</span>
         </div>
         <div class="srp-card-body">
-          <button class="srp-cta" type="button" @click="x.id === 'cron' ? goTasks() : goHooks()">前往{{ x.id === 'cron' ? '定时任务' : 'Hooks' }}设置</button>
+          <button class="srp-cta" type="button" @click="ctaEmptyGo(x.id)">前往{{ ctaEmptyLabel(x.id) }}设置</button>
         </div>
       </div>
 
@@ -1584,11 +1692,32 @@ function subagentElapsed(row: Record<string, unknown>): string {
 @keyframes srp-pulse { 50% { opacity: 0.4; } }
 .srp-exec-tool { padding: 0 10px 8px; color: var(--text-muted); }
 
+/* goals（目标系统，2026-12-15）：行可点跳 /goals；meta 弱化色；行尾
+   暂停/启用小键 hover 显现（触屏常显），点击 .stop 不触发行跳转。 */
+.srp-goal-row {
+  cursor: pointer;
+}
+.srp-goal-row:hover { background: var(--bg-secondary); }
+.srp-goal-meta { color: var(--text-muted); flex: none; }
+.srp-goal-actions { flex: none; display: flex; gap: 4px; }
+.srp-goal-act {
+  flex: none;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary, var(--text-muted));
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 7px;
+  border-radius: 6px;
+}
+.srp-goal-act:hover:not(:disabled) { color: var(--text-primary); background: var(--bg-elev); }
+.srp-goal-act:disabled { opacity: 0.5; cursor: default; }
+
 /* 等待队列（2026-11-24）：行 hover 全文弹层。行本体单行截断（flex 内
    preview span 自截断），弹层 fixed 定位挂根级（卡片 overflow:hidden 与
    面板 overflow-y:auto 会裁 absolute 子元素）。 */
-.srp-wq-row { cursor: default; }
-.srp-wq-preview {
+.srp-wq-row { cursor: default; }.srp-wq-preview {
   flex: 1;
   min-width: 0;
   overflow: hidden;

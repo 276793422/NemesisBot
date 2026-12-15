@@ -4,12 +4,15 @@
 // **人**的管理面：创建（绑定已有会话）/ 编辑目标 / 暂停 / 解锁 / 删除 /
 // 查看评估台账。done 只能由评估闸判定（agent 自称完成不生效）；paused
 // 只能由人置/解；blocked（预算耗尽/评估失败）走 enable 解锁。
-import { ref, onMounted, onUnmounted } from 'vue'
+import { ref, computed, nextTick, onMounted, onUnmounted } from 'vue'
+import { useRoute } from 'vue-router'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useSessionStore } from '../stores/session'
 
 const { request } = useWSAPI()
 const toast = useToast()
+const route = useRoute()
 
 const loading = ref(true)
 const available = ref(true)
@@ -147,9 +150,92 @@ function fmtTime(ms: any): string {
   return d.toLocaleString()
 }
 
+// ---------------------------------------------------------------------------
+// 绑定会话选择器（2026-12-15）：goals.create 的 session_id 入参 = 裸 sid，
+// 与 sessions.list 返回 id 同形态——后端零改动，前端把手输 input 换成
+// 枚举选择（与 HookView 会话圈定 picker 同交互形态；goals 一对一绑定 =
+// 单选版：点击条目即选中关闭，无 checkbox/清空/完成 footer）。
+// ---------------------------------------------------------------------------
+
+const sessionStore = useSessionStore()
+const sessionPickOpen = ref(false)
+const sessionSearch = ref('')
+// 弹层坐标（Teleport + position:fixed）：同 HookView BUG-20261122-004 形态，
+// 脱离 .card overflow:hidden 裁剪域，锚按钮下方展开 + 视口钳制。
+let pickAnchor: HTMLElement | null = null
+const pickPos = ref({ top: 0, left: 0 })
+const pickRoot = ref<HTMLElement | null>(null)
+
+async function openSessionPicker(e: MouseEvent) {
+  sessionPickOpen.value = !sessionPickOpen.value
+  if (!sessionPickOpen.value) return
+  sessionSearch.value = ''
+  pickAnchor = e.currentTarget as HTMLElement
+  pickPos.value = (() => {
+    const r = pickAnchor.getBoundingClientRect()
+    return { top: r.bottom + 6, left: Math.max(8, Math.min(r.left, window.innerWidth - 428)) }
+  })()
+  // 现拉会话列表（侧栏外的页面无既有缓存；失败诚实空列表不阻塞表单）
+  try {
+    await sessionStore.fetchList()
+    void sessionStore.fetchProjects()
+  } catch { /* 列表缺席 → pickerRows 空态「无匹配会话」 */ }
+  await nextTick()
+  const el = pickRoot.value
+  if (!el || !pickAnchor) return
+  const h = el.offsetHeight
+  const r = pickAnchor.getBoundingClientRect()
+  let top = r.bottom + 6
+  if (top + h > window.innerHeight - 8 && r.top - h - 6 > 8) {
+    top = Math.max(8, r.top - h - 6)
+  }
+  pickPos.value = {
+    top: Math.max(8, Math.min(top, Math.max(8, window.innerHeight - h - 8))),
+    left: Math.max(8, Math.min(pickPos.value.left, window.innerWidth - el.offsetWidth - 8)),
+  }
+}
+
+/** 候选：标题 / 首条消息 / 裸 sid 按搜索串过滤。 */
+const sessionRows = computed(() => {
+  const q = sessionSearch.value.trim().toLowerCase()
+  const all = sessionStore.sessions
+  if (!q) return all
+  return all.filter(
+    (s: any) =>
+      (s.title ?? '').toLowerCase().includes(q) ||
+      (s.firstMessage ?? '').toLowerCase().includes(q) ||
+      s.id.toLowerCase().includes(q),
+  )
+})
+
+/** 单选：点击条目即填入并关闭。 */
+function pickSession(sid: string) {
+  form.value.session_id = sid
+  sessionPickOpen.value = false
+}
+
+/** 已选 sid → 显示标题（列表缺席/无标题回退裸 sid——诚实不编造）。 */
+function pickedLabel(sid: string): string {
+  if (!sid) return ''
+  const hit = sessionStore.sessions.find((s: any) => s.id === sid)
+  return hit?.title || sid
+}
+
+/** sid → 项目徽标文案（项目名；注册表缺席回退 📁，无项目 null）。 */
+function projectBadgeOf(sid: string): string | null {
+  const pid = sessionStore.sessions.find((s: any) => s.id === sid)?.projectId
+  if (!pid) return null
+  return sessionStore.projectNameOf(pid) ?? '📁'
+}
+
 onMounted(() => {
   load()
   pollTimer = setInterval(load, 5000)
+  // 资源面板跳转定位（session.resources goals 行点击 → /goals?focus=<id>，
+  // 2026-12-15）：直开详情面板——openDetail 自带 goals.get 请求，不依赖
+  // 列表首拉完成；id 不存在时 toast 诚实报错。
+  const focus = route.query.focus
+  if (typeof focus === 'string' && focus) void openDetail(focus)
 })
 onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer)
@@ -201,8 +287,17 @@ onUnmounted(() => {
               <label style="grid-column: 1 / -1;">目标内容（验收标准写具体，评估闸逐条核验）
                 <textarea v-model="form.content" data-testid="create-content" rows="5" placeholder="例如：修复登录 bug&#10;验收：1) 复现步骤不再失败 2) 相关测试全绿" style="width: 100%;"></textarea>
               </label>
-              <label>会话 ID（必须已存在）
-                <input v-model="form.session_id" data-testid="create-session" placeholder="例如：main" style="width: 100%;" />
+              <label>绑定会话（必须已存在）
+                <div style="display: flex; gap: var(--space-2); align-items: center; position: relative;">
+                  <button
+                    class="btn goals-scope-btn"
+                    :class="{ 'goals-scope-btn--picked': form.session_id }"
+                    data-testid="create-session"
+                    type="button"
+                    @click="openSessionPicker($event)"
+                  >{{ form.session_id ? pickedLabel(form.session_id) : '选择会话…' }} ▾</button>
+                  <span v-if="form.session_id" style="color: var(--text-muted); font-size: var(--text-xs); font-family: var(--font-mono);">{{ form.session_id }}</span>
+                </div>
               </label>
               <label>轮数预算（CONTINUE 注入轮上限，0 = 不限）
                 <input v-model.number="form.max_rounds" data-testid="create-max-rounds" type="number" min="0" style="width: 100%;" />
@@ -217,6 +312,38 @@ onUnmounted(() => {
             </div>
           </div>
         </div>
+
+        <!-- 绑定会话选择器（单选，Teleport + fixed 脱卡片裁剪域；形态与
+             HookView 会话圈定 picker 一致，goals 一对一绑定 = 点击即选中） -->
+        <Teleport to="body">
+          <div
+            v-if="sessionPickOpen"
+            ref="pickRoot"
+            class="goals-scope-picker"
+            data-testid="session-picker"
+            :style="{ top: pickPos.top + 'px', left: pickPos.left + 'px' }"
+          >
+            <input class="form-input" style="width: 100%;" v-model="sessionSearch" placeholder="按标题 / sid 搜索会话…" />
+            <div class="goals-scope-list">
+              <div
+                v-for="s in sessionRows"
+                :key="s.id"
+                class="goals-scope-item"
+                :class="{ 'goals-scope-item--picked': s.id === form.session_id }"
+                :data-testid="'session-option-' + s.id"
+                @click="pickSession(s.id)"
+              >
+                <span class="goals-scope-item-title">{{ s.title || s.id }}</span>
+                <span v-if="projectBadgeOf(s.id)" class="goals-scope-item-badge">{{ projectBadgeOf(s.id) }}</span>
+                <span class="goals-scope-item-sid">{{ s.id }}</span>
+              </div>
+              <div v-if="!sessionRows.length" style="padding: var(--space-3); color: var(--text-muted); font-size: var(--text-xs);">无匹配会话——先在对话页建会话</div>
+            </div>
+            <div class="goals-scope-picker-footer">
+              <span style="color: var(--text-muted); font-size: var(--text-xs);">点击条目即选中（goals 与会话一对一绑定）</span>
+            </div>
+          </div>
+        </Teleport>
 
         <!-- 目标列表 -->
         <div class="card" style="margin-bottom: var(--space-4);">
@@ -312,3 +439,72 @@ onUnmounted(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+/* 绑定会话选择器（形态与 HookView 会话圈定 picker 一致；单选版） */
+.goals-scope-btn--picked {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.goals-scope-picker {
+  position: fixed;
+  z-index: var(--z-overlay);
+  width: min(420px, 92vw);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  padding: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.goals-scope-list {
+  max-height: min(260px, calc(100vh - 160px));
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+.goals-scope-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-size: var(--text-xs);
+}
+.goals-scope-item:hover { background: var(--surface-hover); }
+.goals-scope-item--picked { background: var(--accent-muted, rgba(59, 130, 246, 0.1)); }
+.goals-scope-item-title {
+  flex-shrink: 0;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.goals-scope-item-badge {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+.goals-scope-item-sid {
+  flex: 1;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+.goals-scope-picker-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-top: 1px solid var(--border-light);
+  padding-top: var(--space-2);
+}
+</style>

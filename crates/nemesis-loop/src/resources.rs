@@ -1,4 +1,5 @@
-//! 会话资源盘点 provider——durable_loops（资源看板类目 #15「目标」）。
+//! 会话资源盘点 provider——durable_loops（资源看板类目「自配速目标」；
+//! 2026-12-15 前显示名「目标」，goals 目标系统接入后更名消歧义）。
 //!
 //! 设计真相源：`docs/REPORT/2026-11-17_会话资源盘点看板计划.md` §3.4。
 //! 数据源 = `<workspace>/loops/{id}.json`（store 真相源），collect 现场读盘
@@ -10,7 +11,7 @@ use crate::store::{list_loops, loops_dir};
 use nemesis_types::resources::{CategoryView, GlobalResourceProvider, ProviderMeta, ResourceCtx};
 use serde_json::json;
 
-/// 目标（durable loops）provider——零状态，读盘即所得。
+/// 自配速目标（durable loops）provider——零状态，读盘即所得。
 pub struct DurableLoopsResourceProvider;
 
 impl DurableLoopsResourceProvider {
@@ -27,7 +28,10 @@ impl Default for DurableLoopsResourceProvider {
 
 impl GlobalResourceProvider for DurableLoopsResourceProvider {
     fn meta(&self) -> ProviderMeta {
-        ProviderMeta::new("durable_loops", "目标", 80, false)
+        // 2026-12-15 更名「目标」→「自配速目标」：goals 目标系统 provider
+        // 接入资源面板后，「目标」显示名归 goals（goal.md + 评估闸）——
+        // 本类目是 cron 自唤醒循环引擎，更名消两引擎同名混淆。
+        ProviderMeta::new("durable_loops", "自配速目标", 80, false)
     }
 
     fn collect(&self, ctx: &ResourceCtx) -> CategoryView {
