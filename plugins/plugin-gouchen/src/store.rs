@@ -2115,6 +2115,15 @@ impl PayloadStore {
                 crate::model::PAYLOAD_SCHEMA_VERSION
             ));
         }
+        // 逐条校验（BUG-20261216-008：PayloadEntry::validate 文档声名
+        // 「装载与写入口共用」但此前装载未消费——手编坏清单静默入册，
+        // payload_list 的 sha16 展示切片在最短路径 panic）。与 intel/
+        // schedule 装载口同纪律：坏条目诚实拒，不静默装载。
+        for e in &f.items {
+            e.validate().map_err(|err| {
+                format!("载荷清单条目非法（{}）: {err}（需人工修复）", e.payload_id)
+            })?;
+        }
         Ok(f.items)
     }
 

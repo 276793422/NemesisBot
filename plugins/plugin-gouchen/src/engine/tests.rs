@@ -10466,3 +10466,25 @@ fn ttl_sweep_rejects_overflowing_ttl_days() {
     let err = engine.sweep_ttl().unwrap_err();
     assert!(err.contains("溢出"), "ttl_days 毫秒换算溢出诚实拒: {err}");
 }
+
+/// BUG-20261216-008：手编载荷清单坏条目（sha256 截短）——装载面此前不
+/// 逐条校验（PayloadEntry::validate 文档声名「装载与写入口共用」但
+/// PayloadStore::load 未消费），坏条目静默入册，payload_list 的 sha16
+/// 展示切片越界 panic。修后装载口逐条诚实拒（Err 点名条目）。
+#[test]
+fn payload_manifest_bad_entry_honest_reject_at_load() {
+    let env = make_env(None);
+    let engine = engine_at(&env, None, no_estop());
+    let manifest_dir = env.data_dir.join("payloads");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+    // 坏条目：sha256 只有 5 字符（合法条目 = 64 位 hex）。
+    let manifest = r#"{"schema_version":1,"items":[{"payload_id":"p-x","sha256":"abcde","size":10,"note":"","obf":"none","added_ms":1}]}"#;
+    std::fs::write(manifest_dir.join("manifest.json"), manifest).unwrap();
+    let e = engine.payload_list().unwrap_err();
+    assert!(e.contains("p-x"), "装载口点名坏条目: {e}");
+    // script/script 分发同消费 load——同样诚实拒不再静默。
+    let e2 = engine
+        .script_run("p-x", "sh", None, None, None)
+        .unwrap_err();
+    assert!(e2.contains("p-x"), "script 消费面同闸: {e2}");
+}

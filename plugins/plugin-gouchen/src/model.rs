@@ -219,7 +219,7 @@ pub fn check_id(id: &str, what: &str) -> Result<(), String> {
     if id.chars().count() > 128 {
         return Err(format!(
             "{what} id 超长（>128）: {}…",
-            &id[..8.min(id.len())]
+            crate::native_plugin::preview_head(id, 8) // BUG-20261216-007：字符边界安全截断
         ));
     }
     if id

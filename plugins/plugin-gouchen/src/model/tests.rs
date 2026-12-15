@@ -278,3 +278,16 @@ fn flag_project_shape() {
     assert_eq!(v["round"], "R2");
     assert_eq!(v["channel_at_ms"], serde_json::Value::Null);
 }
+
+/// BUG-20261216-007：多字节超长 id——长度闸（chars>128）先于词表闸，
+/// 错误面预览曾直接字节切片 `&id[..8]`（byte 8 落在 3 字节 CJK 字符中间
+/// = 越字符边界 panic）。修后走字符边界安全截断，诚实 Err 不 panic。
+#[test]
+fn check_id_multibyte_overlong_honest_err() {
+    let cjk129: String = "名".repeat(129); // chars 129 > 128，byte 8 非字符边界
+    let e = check_id(&cjk129, "议题").unwrap_err();
+    assert!(e.contains("超长"), "{e}");
+    // ASCII 超长形态照常拒（行为不漂移）。
+    let e2 = check_id(&"a".repeat(129), "议题").unwrap_err();
+    assert!(e2.contains("超长"), "{e2}");
+}

@@ -530,6 +530,19 @@ fn bare_name_boundaries() {
     assert!(validate_bare_name("ABC").is_err());
 }
 
+/// BUG-20261216-007：多字节超长输入——长度闸先于词表闸，错误面预览
+/// 曾直接字节切片 `&name[..8]`（byte 8 落在 3 字节 CJK 字符中间 = 越字符
+/// 边界 panic）。修后走字符边界安全截断，诚实 Err 不 panic。
+#[test]
+fn bare_name_and_ui_resource_multibyte_overlong_honest_err() {
+    let cjk65: String = "名".repeat(65); // chars 65 > 64，byte 8 非字符边界
+    let e = validate_bare_name(&cjk65).unwrap_err();
+    assert!(e.contains("超长"), "{e}");
+    let cjk90: String = "名".repeat(90); // 270 字节 > 256，byte 8 非字符边界
+    let e = validate_ui_resource_name(&cjk90).unwrap_err();
+    assert!(e.contains("超长"), "{e}");
+}
+
 #[test]
 fn ctx_json_roundtrip_defaults() {
     let ctx = NpToolContext::default();
