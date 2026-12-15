@@ -377,6 +377,226 @@ fn e3_append(key: &str, role: &str, content: &str, turn: Option<usize>) {
     );
 }
 
+/// assistant 行带 file_changes 声明（生产形态：AgentLoop 落盘 assistant
+/// 最终回复时 preview_all 收集随行）。
+fn e3_append_fc(key: &str, content: &str, turn: Option<usize>, fcs: &[FileChange]) {
+    crate::chat_log::append_chat_log_meta(
+        key,
+        "assistant",
+        content,
+        &crate::chat_log::ChatLogMeta {
+            checkpoint_turn: turn,
+            file_changes: fcs,
+            ..Default::default()
+        },
+    );
+}
+
+/// [`stage_two_turns`] 变体：turn 2 assistant 行带 file_changes 声明
+/// （code.txt Modify 用**绝对路径**形态——生产 file_changes 的 path 就是
+/// 绝对路径，此 fixture 同步钉住 repo_relative_path 归一链），可选 turn 2
+/// 新建第二文件。返回 (loop, key, ws root, turn2 声明)。
+async fn stage_two_turns_declared(
+    tag: &str,
+    extra_file: Option<(&str, &str)>,
+) -> (
+    AgentLoop,
+    String,
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Vec<FileChange>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("code.txt"), "v1").unwrap();
+
+    let al = AgentLoop::new(Box::new(E3NoopProvider), e3_config());
+    al.set_checkpoint_store(Arc::new(crate::checkpoint::CheckpointStore::new(
+        None,
+        root.clone(),
+    )));
+    let key = e3_uniq_key(tag);
+    delete_chat_log(&key);
+
+    let cp = al.attached_checkpoint().unwrap();
+
+    // turn 1：begin → snapshot 捕 v1 → 写 v2 → 行落盘（无声明）。
+    cp.begin(1, "turn 1");
+    cp.snapshot(&e3_modify("code.txt")).await;
+    std::fs::write(root.join("code.txt"), "v2").unwrap();
+    e3_append(&key, "user", "turn 1 q", Some(1));
+    e3_append(&key, "assistant", "turn 1 a", None);
+
+    // turn 2：声明 code.txt Modify（绝对路径）+ 可选新文件 Create；snapshot
+    // 逐条登记（与生产 preview_all 逐工具登记同构）→ 写 v3 → 行落盘带声明。
+    cp.begin(2, "turn 2");
+    let mut decls = vec![FileChange {
+        path: root.join("code.txt").to_string_lossy().to_string(),
+        kind: FileChangeKind::Modify,
+    }];
+    if let Some((rel, content)) = extra_file {
+        decls.push(FileChange {
+            path: root.join(rel).to_string_lossy().to_string(),
+            kind: FileChangeKind::Create,
+        });
+        std::fs::write(root.join(rel), content).unwrap();
+    }
+    for d in &decls {
+        cp.snapshot(d).await;
+    }
+    std::fs::write(root.join("code.txt"), "v3").unwrap();
+    e3_append(&key, "user", "turn 2 q", Some(2));
+    e3_append_fc(&key, "turn 2 a", Some(2), &decls);
+
+    (al, key, dir, root, decls)
+}
+
+/// 回归锁（BUG-20261215-015）：JSON 快照形态 redo 文件**前向恢复**。
+/// 旧行为：JSON 形态 forward_tree=None → restore_to_tree（git-only）恒
+/// Err → blocked 回执谎称「可重试」（失败是结构性的：JSON 无影子树，重
+/// 试永不可能成功）——undo 之后 redo 永久死端，历史行回来了、文件停在
+/// 回退态。修复后：removed 行 file_changes 声明路径在 undo 时刻捕获现盘
+/// 字节（forward_files 载体），redo 逐路径回放到 undo 前实况。
+#[tokio::test]
+async fn e3_redo_json_carrier_restores_files_forward() {
+    let (al, key, _dir, root, _decls) = stage_two_turns_declared("redo-carrier", None).await;
+    let code = root.join("code.txt");
+
+    let undo = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    assert_eq!(undo["file_restore"], "applied", "{undo}");
+    assert_eq!(
+        std::fs::read_to_string(&code).unwrap(),
+        "v2",
+        "undo 回到 turn 2 begin 态"
+    );
+
+    let out = al.redo_rewind(&key).await.unwrap();
+    assert_eq!(
+        out["file_restore"], "applied",
+        "JSON 载体前向恢复（不再撞 restore_to_tree 恒 Err）: {out}"
+    );
+    assert!(out["file_restore_note"].is_null(), "成功路径无 note: {out}");
+    assert_eq!(
+        std::fs::read_to_string(&code).unwrap(),
+        "v3",
+        "redo 前向恢复到 undo 时刻实况（v3）"
+    );
+    assert_eq!(out["restored_files"]["written"][0], "code.txt", "{out}");
+    let (_, total, _, _) = read_chat_log(&key, 100, None);
+    assert_eq!(total, 4, "行回填照常");
+
+    delete_chat_log(&key);
+}
+
+/// 回归锁（BUG-20261215-015 前向删除臂）：undo 前**已缺席**的声明路径
+/// （外部删除形态）→ 载体记 None → undo 的 restore 写臂把基线写回；
+/// redo 前向删除臂把它再次摘除（重做 = 还原 undo 前实况）。
+#[tokio::test]
+async fn e3_redo_json_carrier_forward_delete_arm() {
+    let (al, key, _dir, root, _decls) = stage_two_turns_declared("redo-fdel", None).await;
+    let code = root.join("code.txt");
+
+    // undo 前 code.txt 被外部删除：载体记 None（undo 前实况 = 缺席）。
+    std::fs::remove_file(&code).unwrap();
+
+    let undo = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    assert_eq!(undo["file_restore"], "applied", "{undo}");
+    assert_eq!(
+        std::fs::read_to_string(&code).unwrap(),
+        "v2",
+        "undo 写臂把 turn 2 begin 基线写回"
+    );
+
+    let out = al.redo_rewind(&key).await.unwrap();
+    assert_eq!(out["file_restore"], "applied", "{out}");
+    assert!(!code.exists(), "redo 前向删除臂：undo 前缺席 → 重做后缺席");
+    assert_eq!(out["restored_files"]["deleted"][0], "code.txt", "{out}");
+
+    delete_chat_log(&key);
+}
+
+/// 回归锁（BUG-20261215-015 删除幂等）：声明路径在 undo 前**已缺席**且
+/// 基线缺席（None+Create → undo JSON 删除臂对缺席文件 no-op，checkpoint
+/// 侧既有语义）→ 载体记 None → redo 前向 None 臂见缺席幂等跳过（不报
+/// NotFound 假失败、不进 deleted）；在盘路径照常前向恢复。
+#[tokio::test]
+async fn e3_redo_json_carrier_delete_arm_idempotent() {
+    let (al, key, _dir, root, _decls) =
+        stage_two_turns_declared("redo-deli", Some(("new.txt", "fresh"))).await;
+    let code = root.join("code.txt");
+    let newf = root.join("new.txt");
+    assert!(newf.exists(), "场景设定：turn 2 新建文件在盘");
+
+    // turn 2 声明的 new.txt 在 undo 前被外部删掉（turn 内创建又删除的
+    // 等价形态）：基线 None+Create → undo 删除臂对缺席文件 no-op。
+    std::fs::remove_file(&newf).unwrap();
+
+    let undo = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    assert_eq!(undo["file_restore"], "applied", "{undo}");
+    assert_eq!(std::fs::read_to_string(&code).unwrap(), "v2");
+
+    let out = al.redo_rewind(&key).await.unwrap();
+    assert_eq!(out["file_restore"], "applied", "{out}");
+    assert!(
+        !newf.exists(),
+        "redo 前向 None 臂：undo 前缺席 → 幂等跳过，保持缺席"
+    );
+    assert_eq!(std::fs::read_to_string(&code).unwrap(), "v3");
+    let deleted = out["restored_files"]["deleted"].as_array().unwrap();
+    assert!(
+        !deleted.iter().any(|v| v == "new.txt"),
+        "缺席跳过不进 deleted 清单: {out}"
+    );
+    assert!(
+        out["restore_failures"]
+            .as_array()
+            .is_some_and(|f| f.is_empty()),
+        "无假失败: {out}"
+    );
+
+    delete_chat_log(&key);
+}
+
+/// 回归锁（BUG-20261215-015 漂移预检）：undo→redo 窗口内外部手改声明路
+/// 径——JSON 形态无 undo_disk_tree（tree 扫描盲），rewound_fps 逐路径基
+/// 线补扫并入统一冲突流：未 force = blocked（盘面不动、条目还栈可重试）
+/// ；force = 强过前向覆盖 + 回执留痕。
+#[tokio::test]
+async fn e3_redo_json_carrier_drift_blocked_then_force_applies() {
+    let (al, key, _dir, root, _decls) = stage_two_turns_declared("redo-drift", None).await;
+    let code = root.join("code.txt");
+
+    let undo = al.rewind_to_message(&key, 0, false, None).await.unwrap();
+    assert_eq!(undo["file_restore"], "applied", "{undo}");
+
+    // undo→redo 窗口内外部手改。
+    std::fs::write(&code, "v2-external").unwrap();
+    let blocked = al.redo_rewind(&key).await.unwrap();
+    assert_eq!(blocked["blocked"], true, "漂移必须 blocked: {blocked}");
+    assert_eq!(blocked["reason"], "conflict", "{blocked}");
+    assert_eq!(blocked["drifted_paths"][0], "code.txt", "{blocked}");
+    assert_eq!(
+        std::fs::read_to_string(&code).unwrap(),
+        "v2-external",
+        "blocked 不动盘面"
+    );
+
+    // 条目还栈：force 重试走得到（否则报「没有可重做」）。
+    let out = al.redo_rewind_with_force(&key, true).await.unwrap();
+    assert_eq!(out["forced"], true, "{out}");
+    assert_eq!(out["file_restore"], "applied", "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&code).unwrap(),
+        "v3",
+        "force 前向覆盖到 undo 时刻实况"
+    );
+    let (_, total, _, _) = read_chat_log(&key, 100, None);
+    assert_eq!(total, 4, "行回填照常");
+
+    delete_chat_log(&key);
+}
+
 /// rewind 到第 0 行（turn 1 的 user 行）：turn 1 整 turn 保留，turn 2 截
 /// 掉，文件恢复到 turn 2 begin 前（v2）；undo 入栈。
 #[tokio::test]
@@ -463,8 +683,10 @@ async fn rewind_restore_failure_blocks_without_discarding_history() {
     delete_chat_log(&key);
 }
 
-/// redo：行 VERBATIM 回填（时间戳/标记原样）；JSON 形态 forward_tree=None
-/// → 文件步诚实 skipped 不装成功；栈空后诚实报错。
+/// redo：行 VERBATIM 回填（时间戳/标记原样）；本 fixture 的行**不带
+/// file_changes 声明**（载体空）→ JSON 形态文件步诚实 skipped 不装成功
+/// （带声明的行走 forward_files 载体前向恢复，见
+/// `e3_redo_json_carrier_*` 族——BUG-20261215-015）；栈空后诚实报错。
 #[tokio::test]
 async fn e3_redo_restores_rows_and_honestly_skips_files() {
     let (al, key, _dir) = stage_two_turns("redo").await;

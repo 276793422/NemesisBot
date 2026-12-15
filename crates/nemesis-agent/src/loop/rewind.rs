@@ -44,6 +44,21 @@ pub(crate) struct RewindUndoEntry {
     /// 落在同路径上会被静默碾掉，是 R2 缺陷面）。条目本身是内存态，崩溃
     /// 即同生共死，无额外一致性负担。
     redo_partial_written: Vec<(String, Option<String>)>,
+    /// JSON 快照形态的 redo 前向载体（BUG-20261215-015）：被截窗口声明
+    /// 路径（removed 行 `file_changes` 并集，`repo_relative_path` 归一，
+    /// 界外/含 `..` 路径不进载体）在 undo 时刻的现盘字节（None = 盘上
+    /// 已不在 → redo 删除臂）。仅 JSON 形态且 restore_turn 有锚时捕获
+    /// （git 形态 forward_tree 全树覆盖，两载体互斥）；捕获点在文件恢复
+    /// （步骤 1）突变之前——redo 要把 undo 前实况逐字节还原。缺位时
+    /// JSON 形态 redo 撞 `restore_to_tree`（git-only）恒 Err → 结构性
+    /// 永久 blocked 死端（「可重试」注记失实：重试永不可能成功），
+    /// undo 之后 redo 不可达。
+    forward_files: Vec<(String, Option<Vec<u8>>)>,
+    /// 同路径集在 undo 完成（文件恢复已生效）时刻的盘面指纹（sha256
+    /// hex；None = 缺席哨兵）——redo 漂移预检的逐路径基线。JSON 形态
+    /// 无 undo_disk_tree（tree 扫描全盲），redo 冲突预检按这组指纹
+    /// 对照现盘补扫。
+    rewound_fps: Vec<(String, Option<String>)>,
 }
 
 /// undo/redo 两侧共用的保留行集指纹：逐行 `serde_json::to_string` 后
@@ -681,6 +696,46 @@ impl AgentLoop {
             }
             _ => None,
         };
+        // JSON 快照形态前向载体捕获（BUG-20261215-015）：被截窗口声明路
+        // 径（removed 行 file_changes 并集）在 undo 时刻的现盘字节——redo
+        // 的前向恢复载体。仅 JSON 形态且 restore_turn 有锚时捕获（git 形
+        // 态走 forward_tree 全树覆盖，两载体互斥；无锚 undo 的 redo 对称
+        // 不碰文件）。必须在文件恢复（步骤 1）突变之前读——此处读到的是
+        // 「undo 前的实况」，redo 要把它逐字节还原。
+        let forward_files = {
+            let cp = self.attached_checkpoint();
+            let mut out: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+            if restore_turn.is_some()
+                && cp
+                    .as_ref()
+                    .is_some_and(|c| c.backend() == crate::checkpoint::CheckpointBackend::Json)
+            {
+                let cp = cp.as_ref().unwrap();
+                let mut rels: Vec<String> = Vec::new();
+                for r in &removed {
+                    let Some(fcs) = r.get("file_changes").and_then(|v| v.as_array()) else {
+                        continue;
+                    };
+                    for fc in fcs {
+                        let Some(raw) = fc.get("path").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let Some(rel) = cp.repo_relative_path(raw) else {
+                            continue;
+                        };
+                        if !rels.contains(&rel) {
+                            rels.push(rel);
+                        }
+                    }
+                }
+                rels.sort();
+                for rel in rels {
+                    let content = std::fs::read(cp.root().join(&rel)).ok();
+                    out.push((rel, content));
+                }
+            }
+            out
+        };
         // post 基线初值：restore 无锚 = 索引不动，基线就是现状（会话
         // 收窄口径——与 redo 守卫 2 对照侧同源，其他会话条目不参与）；
         // 有锚在 scoped 截断后于步骤 1 读取。
@@ -767,6 +822,23 @@ impl AgentLoop {
                 "之后没有 checkpoint 标记（旧行或无 store），只截断对话不回滚文件".to_string(),
             );
         }
+
+        // JSON 形态：redo 漂移预检基线补读（BUG-20261215-015）——文件恢
+        // 复已生效后的逐路径盘面指纹（与 forward_files 同路径序）。JSON
+        // 形态无 undo_disk_tree（redo 侧 tree 扫描全盲），冲突预检按这组
+        // 指纹对照 redo 此刻的现盘。
+        let rewound_fps = if !forward_files.is_empty() {
+            let root = self.attached_checkpoint().map(|cp| cp.root().to_path_buf());
+            forward_files
+                .iter()
+                .map(|(rel, _)| {
+                    let fp = root.as_deref().and_then(|r| disk_fingerprint(r, rel));
+                    (rel.clone(), fp)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // 2) jsonl 截断（tmp+rename 原子重写；verbatim 保留保留侧行）。
         let n = crate::chat_log::truncate_chat_log_rows(session_key, &rows[..cut]);
@@ -895,9 +967,11 @@ impl AgentLoop {
                 kept_count: cut,
                 restore_turn,
                 forward_tree,
+                forward_files,
                 post_tree,
                 kept_rows_hash,
                 undo_disk_tree,
+                rewound_fps,
                 redo_partial_written: Vec::new(),
             });
             while stack.len() > REWIND_UNDO_STACK_CAP {
@@ -1095,6 +1169,22 @@ impl AgentLoop {
             _ => None,
         }
         .unwrap_or_default();
+        // JSON 快照形态漂移预检（BUG-20261215-015）：forward_files 载体
+        // 在场时 undo_disk_tree 是 None（JSON 形态无 tree），上方扫描全盲
+        // ——按 rewound_fps 逐路径对照现盘补扫（undo 完成时刻 vs redo 此
+        // 刻），检出并入 drifted 走下方统一冲突/force 流。文件缺席 = 指纹
+        // None ≠ 在盘基线 → 按漂移报（redo 会重建它，覆盖检测语义与在盘
+        // 路径一致；基线同为 None = undo 前已不在且现在仍不在 = 无漂移）。
+        if !popped.entry().forward_files.is_empty() {
+            let cp_root = self.attached_checkpoint().map(|cp| cp.root().to_path_buf());
+            if let Some(root) = cp_root.as_deref() {
+                for (rel, base_fp) in &popped.entry().rewound_fps {
+                    if disk_fingerprint(root, rel) != *base_fp && !drifted.contains(rel) {
+                        drifted.push(rel.clone());
+                    }
+                }
+            }
+        }
         // 续作（复评，R2 指纹化）：redo 自身已写到前向态的路径不算外部
         // 漂移——豁免 = 路径匹配 **且** 现盘指纹 == 还栈时刻指纹。期间被
         // 外部改过的自恢复面不再豁免（指纹不等 → 留 drifted 走冲突/force
@@ -1223,6 +1313,95 @@ impl AgentLoop {
                 }
             },
             (Some(_), None) => file_note = Some("checkpoint store 未挂载，文件未恢复".to_string()),
+            (None, _) if !popped.entry().forward_files.is_empty() => {
+                // JSON 快照形态前向恢复（BUG-20261215-015）：forward_files
+                // 载体在场时逐路径内容回放——`restore_to_tree` 仅 git 形态
+                // 可用，JSON 形态恒 Err（「影子库不可用（JSON 形态）」）→
+                // 旧行为：blocked 回执谎称「可重试」但失败是结构性的（JSON
+                // 无影子树，重试永不可能成功），undo 之后 redo 永久死端。
+                // 载体在 undo 时刻捕获（rewind_from_cut），redo 把被截窗口
+                // 声明的路径逐字节还原到 undo 前实况（None = undo 前已不在
+                // → 删除臂，fsutil 韧性包装）。漂移已在上文按 rewound_fps
+                // 补扫并入统一冲突/force 流，此处直接施用。
+                match self.attached_checkpoint() {
+                    Some(cp) => {
+                        let root = cp.root().to_path_buf();
+                        let forward = popped.entry().forward_files.clone();
+                        let mut apply_failures: Vec<(String, String)> = Vec::new();
+                        for (rel, content) in &forward {
+                            let abs = root.join(rel);
+                            let r: std::io::Result<()> = match content {
+                                Some(bytes) => {
+                                    if let Some(dir) = abs.parent() {
+                                        let _ = std::fs::create_dir_all(dir);
+                                    }
+                                    match std::fs::write(&abs, bytes) {
+                                        Ok(_) => {
+                                            written.push(rel.clone());
+                                            Ok(())
+                                        }
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                None => {
+                                    // undo 删除臂已到位（文件已缺席）= 幂等
+                                    // 跳过，不进 deleted（重试/双重 redo 不报
+                                    // 假失败；与 git restore 的缺席跳过同语义）。
+                                    if !abs.exists() {
+                                        Ok(())
+                                    } else {
+                                        match nemesis_utils::fsutil::remove_file_retry(&abs) {
+                                            Ok(_) => {
+                                                deleted.push(rel.clone());
+                                                Ok(())
+                                            }
+                                            Err(e) => Err(e),
+                                        }
+                                    }
+                                }
+                            };
+                            if let Err(e) = r {
+                                apply_failures.push((rel.clone(), e.to_string()));
+                            }
+                        }
+                        if apply_failures.is_empty() {
+                            file_restore = "applied";
+                        } else {
+                            // 零推进契约（对齐 git 臂）：条目还栈（带自恢
+                            // 复面指纹，重试豁免）+ 回填不做 + 结构化 blocked
+                            // 回执。重试安全：已施用到位的路径重放同内容
+                            // 幂等，剩余路径续补。
+                            let restore_turn = popped.entry().restore_turn;
+                            let partial = !written.is_empty() || !deleted.is_empty();
+                            popped.entry_mut().redo_partial_written.extend(
+                                written
+                                    .iter()
+                                    .chain(deleted.iter())
+                                    .map(|p| (p.clone(), disk_fingerprint(&root, p))),
+                            );
+                            popped.restore();
+                            warn!(
+                                "[AgentLoop] redo 前向恢复不完整（{} 成功 / {} 失败）——行回填未做、undo 条目已还栈可重试：session={session_key} 失败项={:?}",
+                                written.len() + deleted.len(),
+                                apply_failures.len(),
+                                apply_failures,
+                            );
+                            return Ok(serde_json::json!({
+                                "blocked": true,
+                                "reason": "restore_failed",
+                                "session_key": session_key,
+                                "restore_turn": restore_turn,
+                                "file_restore": if partial { "partial" } else { "failed" },
+                                "restore_failures": apply_failures.iter().map(|(p, e)| {
+                                    serde_json::json!({ "path": p, "error": e })
+                                }).collect::<Vec<_>>(),
+                                "note": "文件恢复不完整，会话对话未改动——解决失败原因后可重试本操作",
+                            }));
+                        }
+                    }
+                    None => file_note = Some("checkpoint store 未挂载，文件未恢复".to_string()),
+                }
+            }
             (None, _) => {
                 // 无锚 undo（restore_turn=None：旧行无标记/无 store 时代
                 // 区间）的 redo：对称语义——undo 只截断对话未碰文件，

@@ -61,8 +61,9 @@ async fn git_mode_tree_queries_and_restore_to_tree() {
     );
 }
 
-/// JSON 形态：tree 查询恒 None；restore_to_tree 诚实报错（redo 文件步
-/// 据此跳过并注记，不静默装成功）。
+/// JSON 形态：tree 查询恒 None；restore_to_tree 诚实报错（store 级契约
+/// 不变：不静默装成功。redo 编排在 JSON 形态改走 forward_files 载体
+/// 回放、不再调用本函数——BUG-20261215-015 修复）。
 #[tokio::test]
 async fn json_mode_tree_queries_none_and_restore_errors() {
     let dir = tempfile::tempdir().unwrap();
