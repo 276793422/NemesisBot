@@ -9478,7 +9478,11 @@ fn payload_obf_xor_missing_key_honest_err() {
     let e = engine
         .script_run("obf-sh", "sh", None, Some("sh"), None)
         .unwrap_err();
-    assert!(e.contains("无法解码"), "{e}");
+    // BUG-20261216-008 装载口逐条校验上线后，坏条目（obf=xor 缺 key）在
+    // 装载期即诚实拒——早于解码期，契约面从「无法解码」迁至
+    // 「载荷清单条目非法…必须带 obf_key（需人工修复）」（007/008 漏随迁，
+    // BUG-20261216-014 补）。
+    assert!(e.contains("必须带 obf_key"), "{e}");
 }
 
 // ===========================================================================
