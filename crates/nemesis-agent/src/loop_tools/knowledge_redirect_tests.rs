@@ -927,19 +927,40 @@ async fn list_dir_disabled_config_drops_mirror_entries() {
     assert!(before.contains("TIANGONG.md"), "{before}");
 
     // 改盘上 config：enabled=false（mtime 变化 → handle 重读）。
+    //
+    // mtime 同 tick 防御（同文件上方 pairB 追加测试同款，BUG-20261201-149
+    // 修法复用）：`before` 调用已按 config mtime 播下缓存键；disabled 写
+    // 若与 priming 写同 tick（Windows 内核 timer ~15.6ms 粒度，CI 10
+    // shard 负载实证可撞），缓存按契约返回旧 enabled 配置 → 镜像条目
+    // 不退场（800bbdf CI Windows shard 4 实录）。重写（原子写 = 新文件
+    // 新 mtime）直到 mtime 异于键，再单发断言；Linux 纳秒时钟下循环体
+    // 零执行。
     let config_path = env.ws.join("config").join("config.knowledge.json");
-    save_knowledge_config(
-        &config_path,
-        &KnowledgeConfig {
-            enabled: false,
-            pairs: vec![
-                pair(&env.code_a, &env.info_a),
-                pair(&env.code_b, &env.info_b),
-            ],
-            tiangong: None,
-        },
-    )
-    .unwrap();
+    let mtime = || {
+        std::fs::metadata(&config_path)
+            .and_then(|m| m.modified())
+            .ok()
+    };
+    let primed_mtime = mtime().unwrap();
+    let cfg_disabled = KnowledgeConfig {
+        enabled: false,
+        pairs: vec![
+            pair(&env.code_a, &env.info_a),
+            pair(&env.code_b, &env.info_b),
+        ],
+        tiangong: None,
+    };
+    save_knowledge_config(&config_path, &cfg_disabled).unwrap();
+    let mut rewrote = 0;
+    while mtime() == Some(primed_mtime) {
+        rewrote += 1;
+        assert!(
+            rewrote <= 200,
+            "配置文件 mtime 经 {rewrote} 次重写仍与缓存键相同（时钟不推进？）"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        save_knowledge_config(&config_path, &cfg_disabled).unwrap();
+    }
     let after = tool.execute(&root_args, &ctx()).await.unwrap();
     assert!(
         !after.contains("TIANGONG.md"),
