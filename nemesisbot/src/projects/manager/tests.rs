@@ -1359,6 +1359,53 @@ mod w5r2 {
         assert!(!mgr.is_running(&info.id), "remove 必须连带 stop loop");
     }
 
+    /// BUG-20261215-011 回归：loop_for_session 契约「目录消失 = None」的
+    /// 运行中臂。缺陷形态——目录运行中被外力删除后 loop 仍驻内存，纯查表
+    /// 放行让 resolve_session_loop 单一裁决点（chat.send/审批/提问/rewind）
+    /// 照常把 turn 打到已消失的工作区根；而绑定面 bind_session 同状态已
+    /// 诚实拒绝。修复 = 目录存在性核查（恢复即自愈，无需移除重建）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w5_loop_for_session_dir_missing_returns_none_and_self_heals() {
+        let home = unique_home("w5dirmiss");
+        write_mini_model_config(&home);
+        let main_ws = home.join("workspace");
+        std::fs::create_dir_all(&main_ws).unwrap();
+        let (mgr, _bus) = manager_with_bus(&home);
+        let mgr = Arc::new(mgr);
+        let bridge: &dyn nemesis_web::handlers::projects::ProjectsBridge = &*mgr;
+
+        let dir = home.join("proj_w5_dirmiss");
+        std::fs::create_dir_all(&dir).unwrap();
+        let info = bridge
+            .create("W5 目录消失项目", dir.to_str().unwrap())
+            .expect("create 成功并立即发车");
+        assert!(
+            bridge.loop_for_session(&info.id).is_some(),
+            "目录在场 = Some（基线）"
+        );
+
+        // 外力删目录（模拟用户在资源管理器里删掉项目目录）
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            bridge.loop_for_session(&info.id).is_none(),
+            "目录消失必须 None（诚实报错面，不许对死根继续 turn）"
+        );
+        assert!(
+            mgr.is_running(&info.id),
+            "lenient 不炸 loop：loop 仍驻内存（恢复目录即自愈）"
+        );
+
+        // 目录恢复（用户把目录放回原位）→ 自愈回 Some
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            bridge.loop_for_session(&info.id).is_some(),
+            "目录恢复 = 自愈回 Some（无需移除重建项目）"
+        );
+
+        let removed = bridge.remove(&info.id).expect("remove ok");
+        assert!(!removed.running);
+    }
+
     /// ProjectsBridge trait 全委托②（chat_log 单例 home 形态）：bind_session /
     /// owner_of / forget_session 委托链 + sidecar 烧入/清除联动。
     #[cfg(windows)] // Windows-form（进程级单例重定向依赖 crate::tests 沙箱 home）

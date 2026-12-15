@@ -675,6 +675,20 @@ impl ProjectLoopManager {
             );
             return;
         };
+        // BUG-20261215-011（发送面）：目录运行中被外力删除 → loop 仍驻
+        // 内存，消息照常投给对已消失工作区根的 loop（文件工具对不存在
+        // 路径报错、写入可被 create_dir_all 复活空壳目录）。与
+        // loop_for_session（resolve 解析面）同裁决：**有条目但目录缺失** =
+        // send_unroutable_error（「目录缺失或已移除」文案本就承诺该检测）；
+        // 目录恢复即自愈。注册表无条目 = 放行（vm_sync_gate 同款先例：
+        // 测试注入通道/无注册表形态无目录语义可查，交原投递链）。
+        match self.project_path(&pid) {
+            Some(p) if !p.is_dir() => {
+                self.send_unroutable_error(msg, &pid);
+                return;
+            }
+            _ => {}
+        }
         // 开工闸（VM 档项目）：投递前确保 VM 内工作副本与宿主一致。
         // 拦截/冲突都扣住消息（不出半就绪的工作副本给 agent 撞，不出半
         // 裁决的冲突面给 agent 撞）。非 VM 档项目零开销直通。
@@ -1362,7 +1376,19 @@ impl nemesis_web::handlers::projects::ProjectsBridge for ProjectLoopManager {
     }
 
     fn loop_for_session(&self, project_id: &str) -> Option<Arc<nemesis_agent::r#loop::AgentLoop>> {
-        self.project_loop(project_id)
+        let handle = self.project_loop(project_id)?;
+        // BUG-20261215-011：trait 契约「目录消失 = None」的运行中臂补齐。
+        // 纯查表放行的危害：目录运行中被外力删除后 loop 仍驻内存 →
+        // resolve_session_loop 单一裁决点（chat.send/审批/提问/rewind 全走
+        // 它）照常把 turn 打到已消失的工作区根——文件工具对不存在路径报
+        // 错、写入可被 create_dir_all 复活空壳目录；而同一状态的绑定面
+        // （bind_session）已诚实拒绝。与 bind_session 同裁决（先恢复目录
+        // 或移除项目再试）；目录恢复即自愈，无需移除重建。project_path
+        // 读注册表，注册表移除项目双重覆盖 None。
+        if !self.project_path(project_id).is_some_and(|p| p.is_dir()) {
+            return None;
+        }
+        Some(handle)
     }
 
     fn project_path(&self, project_id: &str) -> Option<std::path::PathBuf> {
