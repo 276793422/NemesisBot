@@ -712,7 +712,18 @@ pub fn build_agent_loop_from_spec(
         // 循环的客户端半边根因）。放行面收窄到读族 + 精确 goals 子目录：
         // 写删族不认本根（写主 ws goals/ 仍拒——项目 loop 不装
         // goals_guard 的既有语义即「无写权限即无需守卫」）。
-        read_extra_roots: vec![nemesis_goals::goals_dir(&shared.workspace_dir())],
+        // goals 裁剪组合（feature 缺位）：goal 轮不在场 = 无需放行根，
+        // 空根 stub（BUG-20261215-014：未门控 crate 限定引用炸裁剪矩阵）。
+        read_extra_roots: {
+            #[cfg(feature = "goals")]
+            {
+                vec![nemesis_goals::goals_dir(&shared.workspace_dir())]
+            }
+            #[cfg(not(feature = "goals"))]
+            {
+                Vec::new()
+            }
+        },
     }));
     // 项目 loop 同挂钩子边界（同一 Arc 实例）。
     if let Some(ref boundary) = tool_config.workspace_boundary {
