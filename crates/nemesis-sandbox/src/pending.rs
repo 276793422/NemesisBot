@@ -170,15 +170,14 @@ pub fn pending_workspace(
     user_profile: &Path,
 ) -> Result<Vec<PendingFile>> {
     let (all, _truncated) = enumerate_box_capped(box_root, user_profile, None)?;
-    let mut newest: HashMap<
-        PathBuf,
-        (PendingFile, Option<std::time::SystemTime>),
-    > = HashMap::new();
+    let mut newest: HashMap<PathBuf, (PendingFile, Option<std::time::SystemTime>)> = HashMap::new();
     for f in all {
         if !f.real_path.starts_with(workspace_real) {
             continue;
         }
-        let mtime = std::fs::metadata(&f.box_path).and_then(|m| m.modified()).ok();
+        let mtime = std::fs::metadata(&f.box_path)
+            .and_then(|m| m.modified())
+            .ok();
         match newest.get_mut(&f.real_path) {
             Some((old, old_mtime)) => {
                 if mtime > *old_mtime {

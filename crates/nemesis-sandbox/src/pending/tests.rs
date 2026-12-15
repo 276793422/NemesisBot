@@ -306,10 +306,7 @@ fn pending_workspace_dedupes_dual_mirror_keeping_newest() {
     assert_eq!(files.len(), 1, "双镜像必须去重为一条（got {:?}）", files);
     assert!(
         files[0].box_path.ends_with("other-marker")
-            || files[0]
-                .box_path
-                .to_string_lossy()
-                .contains("other-marker"),
+            || files[0].box_path.to_string_lossy().contains("other-marker"),
         "必须保留 mtime 最新的镜像份，got {}",
         files[0].box_path.display()
     );
