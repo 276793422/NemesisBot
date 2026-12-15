@@ -1799,7 +1799,12 @@ impl Engine {
             *self.last_sweep.lock() = Some(v.clone());
             return Ok(v);
         }
-        let cutoff = now_ms().saturating_sub(ttl_days * 86_400_000);
+        // BUG-20261216-005：毫秒换算溢出闸——环绕会让 cutoff 前跳（回收面
+        // 扩大的数据误删方向），诚实拒不执行本轮 sweep。
+        let ttl_ms = ttl_days
+            .checked_mul(86_400_000)
+            .ok_or_else(|| format!("engine.ttl_days 过大（毫秒换算溢出）: {ttl_days}"))?;
+        let cutoff = now_ms().saturating_sub(ttl_ms);
         let mut errors: Vec<String> = Vec::new();
         // 议题出册（updated_ms 年龄锚）。部分失败不吞已出册清单：回收成功
         // 的议题研判史必须连带删（否则永久孤儿），失败条目留册下轮重试并

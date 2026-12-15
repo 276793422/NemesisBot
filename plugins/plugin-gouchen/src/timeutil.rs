@@ -166,8 +166,13 @@ pub fn parse_duration_secs(s: &str) -> Result<u64, String> {
     }
     let secs = match unit.trim().to_ascii_lowercase().as_str() {
         "s" | "sec" | "secs" => n,
-        "m" | "min" | "mins" => n * 60,
-        "h" | "hr" | "hour" | "hours" => n * 3600,
+        // BUG-20261216-005：checked_mul——溢出诚实拒（环绕=下游整除零/错算）。
+        "m" | "min" | "mins" => n
+            .checked_mul(60)
+            .ok_or_else(|| format!("轮次时长溢出: {t:?}"))?,
+        "h" | "hr" | "hour" | "hours" => n
+            .checked_mul(3600)
+            .ok_or_else(|| format!("轮次时长溢出: {t:?}"))?,
         other => return Err(format!("轮次时长单位未知: {other:?}（允许 s/min/h）")),
     };
     Ok(secs)

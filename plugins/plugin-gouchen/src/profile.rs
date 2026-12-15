@@ -221,6 +221,13 @@ pub fn parse_profile(raw: &str, source_name: &str) -> Result<Profile, String> {
                 parse_rfc3339_ms(&raw_start).map_err(|e| format!("档案 {source_name}: {e}"))?;
             let duration_secs = parse_duration_secs(&raw_duration)
                 .map_err(|e| format!("档案 {source_name}: {e}"))?;
+            // BUG-20261216-005：ms 换算溢出闸——消费侧 duration_secs*1000 环绕
+            // 成 0 = current_round 整除零 panic；解析面诚实拒。
+            duration_secs.checked_mul(1000).ok_or_else(|| {
+                format!(
+                    "档案 {source_name} scoring.round.轮次时长过大（毫秒换算溢出）: {raw_duration}"
+                )
+            })?;
             Some(RoundAnchor {
                 start_ms,
                 duration_secs,
@@ -255,6 +262,14 @@ pub fn parse_profile(raw: &str, source_name: &str) -> Result<Profile, String> {
                     "档案 {source_name} scoring.round.maintenance 窗口时长必须为正"
                 ));
             }
+            // BUG-20261216-005：偏移/窗长溢出闸——fire_at = 轮首 + offset*1000
+            // 与 w_end = offset + duration 环绕错算；解析面诚实拒。
+            offset_secs.checked_mul(1000).ok_or_else(|| {
+                format!("档案 {source_name} scoring.round.maintenance.轮内偏移过大（毫秒换算溢出）")
+            })?;
+            offset_secs.checked_add(duration_secs).ok_or_else(|| {
+                format!("档案 {source_name} scoring.round.maintenance 偏移+窗长溢出")
+            })?;
             Some(MaintenanceWindow {
                 offset_secs,
                 duration_secs,

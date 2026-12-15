@@ -340,3 +340,36 @@ fn resolve_traversal_profile_id_rejected() {
     assert!(e2.contains("非法字符"), "{e2}");
     assert!(victim.exists(), "盘符形态不被触达");
 }
+
+/// BUG-20261216-005：数值段溢出诚实拒——轮次时长 ms 换算溢出（消费侧
+/// duration_secs*1000 环绕成 0 = current_round 整除零 panic）/ 维护窗口
+/// 偏移 ms 换算溢出（引擎 fire_at = 轮首 + offset*1000 环绕错算）/
+/// 偏移+窗长和算溢出（fire_offset_secs 的 w_end 环绕）。解析面诚实拒，
+/// 不带病上线。
+#[test]
+fn parse_rejects_overflowing_numeric_fields() {
+    // 轮次时长：u64 域内但 *1000 溢出（s 形态不进时长解析的乘算）。
+    let bad_round = PROFILE_A.replace("30min", "18446744073709551615s");
+    let err = parse_profile(&bad_round, "a.json").unwrap_err();
+    assert!(err.contains("溢出"), "轮次时长 ms 换算溢出拒绝: {err}");
+
+    // 维护窗口偏移：*1000 溢出。
+    let mut obj: serde_json::Value = serde_json::from_str(PROFILE_A).unwrap();
+    obj["scoring"]["round"]["maintenance"] = serde_json::json!({
+        "轮内偏移": 18446744073709551615u64,
+        "窗口时长": 300
+    });
+    let raw = serde_json::to_string(&obj).unwrap();
+    let err = parse_profile(&raw, "a.json").unwrap_err();
+    assert!(err.contains("溢出"), "维护窗口偏移 ms 换算溢出拒绝: {err}");
+
+    // 偏移+窗长和算溢出（偏移过得了 ms 闸、窗长巨大）。
+    let mut obj: serde_json::Value = serde_json::from_str(PROFILE_A).unwrap();
+    obj["scoring"]["round"]["maintenance"] = serde_json::json!({
+        "轮内偏移": 1000000,
+        "窗口时长": 18446744073709551615u64
+    });
+    let raw = serde_json::to_string(&obj).unwrap();
+    let err = parse_profile(&raw, "a.json").unwrap_err();
+    assert!(err.contains("溢出"), "偏移+窗长和算溢出拒绝: {err}");
+}

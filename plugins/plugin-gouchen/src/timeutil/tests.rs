@@ -90,6 +90,20 @@ fn duration_parse() {
     assert!(parse_duration_secs("0h").is_err(), "零值拒绝");
     assert!(parse_duration_secs("10weeks").is_err(), "未知单位拒绝");
     assert!(parse_duration_secs("abc").is_err());
+    // BUG-20261216-005：单位换算溢出诚实拒（此前 u64 乘法 debug panic /
+    // release 环绕——环绕产物可为 0，下游整除零 panic）。
+    assert!(
+        parse_duration_secs("18446744073709551615h").is_err(),
+        "小时换算溢出拒绝"
+    );
+    assert!(
+        parse_duration_secs("18446744073709551615m").is_err(),
+        "分钟换算溢出拒绝"
+    );
+    assert!(
+        parse_duration_secs("18446744073709551615s").is_ok(),
+        "秒段不乘算——u64 域内合法（毫秒换算闸在档案解析面）"
+    );
 }
 
 /// civil_from_days 是 days_from_civil 的逆变换（往返 + 闰年日界）。

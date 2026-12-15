@@ -10424,3 +10424,16 @@ fn capture_id_traversal_rejected_at_store_gate() {
         assert!(e2.contains("非法字符"), "{evil}: {e2}");
     }
 }
+
+/// BUG-20261216-005：ttl_days 毫秒换算溢出诚实拒——环绕会让 cutoff 前跳
+/// （remove_older_than 回收面扩大的数据误删方向），消费面诚实拒不执行
+/// 本轮 sweep。
+#[test]
+fn ttl_sweep_rejects_overflowing_ttl_days() {
+    let env = make_env(Some(r#"{"engine":{"ttl_days":18446744073709551615}}"#));
+    let p = paths_of(&env);
+    p.ensure().unwrap();
+    let engine = engine_at(&env, Some(fake_llm_success), no_estop());
+    let err = engine.sweep_ttl().unwrap_err();
+    assert!(err.contains("溢出"), "ttl_days 毫秒换算溢出诚实拒: {err}");
+}
