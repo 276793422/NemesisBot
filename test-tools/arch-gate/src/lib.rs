@@ -184,7 +184,12 @@ pub fn rules() -> Vec<(&'static str, Rule)> {
         ("nemesis-auth", Rule::Only(&["nemesis-utils"])),
         ("nemesis-logger", Rule::Only(&["nemesis-utils"])),
         ("nemesis-events", Rule::Only(&["nemesis-utils"])),
-        ("nemesis-goals", Rule::Only(&["nemesis-utils"])),
+        // goals 引入 types（BUG-20261216-011）：会话资源面板接线（a8910b740）
+        // 让 goals 实现 nemesis_types::resources::GlobalResourceProvider
+        // （CategoryView/ProviderMeta/ResourceCtx 词汇面）——types 是
+        // workspace 共享词汇层（bus 同款形态），goals 属域数据 crate，
+        // 依 vocabulary 层与矩阵分层方向一致，显式修订规则并说明理由。
+        ("nemesis-goals", Rule::Only(&["nemesis-types", "nemesis-utils"])),
         ("nemesis-eval-proxy", Rule::Only(&["nemesis-utils"])),
         ("nemesis-lsp", Rule::Only(&["nemesis-utils"])),
         // http-pool 基础层化（BUG-20261202-048）：本条原在上方零内部依赖
