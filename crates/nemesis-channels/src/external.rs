@@ -743,7 +743,19 @@ impl Channel for ExternalChannel {
             .await
             {
                 Ok(Ok(status)) => {
-                    debug!(status = %status, "[ExternalChannel] output EXE exited");
+                    // 死亡定性对齐 input 面纪律（BUG-20261128-032 ①）：非零
+                    // 退出 = 出站消息大概率未被消费（sink 失败静默丢消息——
+                    // stdin 写可能已落管道缓冲即「成功」，默认日志级零告警，
+                    // R6232 实机实证），warn 级留痕；成功退出保持 debug。
+                    if status.success() {
+                        debug!(status = %status, "[ExternalChannel] output EXE exited");
+                    } else {
+                        warn!(
+                            exe = %output_exe,
+                            status = %status,
+                            "[ExternalChannel] output EXE exited non-zero — outbound message may have been dropped unconsumed"
+                        );
+                    }
                 }
                 Ok(Err(e)) => {
                     warn!(error = %e, "[ExternalChannel] failed to wait for output EXE");
