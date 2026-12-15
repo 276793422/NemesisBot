@@ -67,12 +67,21 @@ pub fn create_overlay_args(
 
 /// 真实执行 overlay 创建（qemu-img 实跑；父目录自动补建；退出码非 0 =
 /// Err 带 stderr 现场）。
+///
+/// BUG-20261215-023：硬顶超时 + kill_on_drop 收割——挂死的 qemu-img 不得
+/// 吊死调用链（首启制备持 IMAGE_SWAP_GATE 闸，挂死 = 全 VM 操作死锁放大；
+/// 同族先例 = extract.rs 7z 链 stall 超时 273/043）。qcow2 create 是元数据
+/// 级操作（秒级），300s 覆盖慢盘/AV 扫描窗口；测试态 2s（回归锁驱动）。
 pub async fn create_overlay(
     qemu_img: &Path,
     overlay: &Path,
     backing: &Path,
     size_gb: u32,
 ) -> Result<(), String> {
+    #[cfg(not(test))]
+    const QEMU_IMG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+    #[cfg(test)]
+    const QEMU_IMG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
     if let Some(parent) = overlay.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("overlay 父目录创建失败 {}: {e}", parent.display()))?;
@@ -80,14 +89,22 @@ pub async fn create_overlay(
     let args = create_overlay_args(qemu_img, overlay, backing, size_gb)?;
     let mut cmd = tokio::process::Command::new(&args[0]);
     cmd.args(&args[1..]);
+    // 超时臂孤儿收割：timeout 掉 output() future 时 Child 随之 drop，
+    // kill_on_drop 保证挂死进程被收割（不留占盘/占锁孤儿）。
+    cmd.kill_on_drop(true);
     // 黑窗纪律：gateway 是 windows 子系统进程（无 console），qemu-img.exe
     // 默认 flags spawn 会被分配新可见 console → 黑窗一闪。同族先例 =
     // lifecycle.rs QEMU spawn（CREATE_NO_WINDOW）。
     #[cfg(target_os = "windows")]
     cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    let out = cmd
-        .output()
+    let out = tokio::time::timeout(QEMU_IMG_TIMEOUT, cmd.output())
         .await
+        .map_err(|_| {
+            format!(
+                "qemu-img create 超时（{QEMU_IMG_TIMEOUT:?} 无退出，挂死进程已收割）——\
+                 外部工具故障（磁盘/锁/AV 拦截），重试前先排查"
+            )
+        })?
         .map_err(|e| format!("qemu-img 不可执行 {}: {e}", args[0]))?;
     if !out.status.success() {
         return Err(format!(

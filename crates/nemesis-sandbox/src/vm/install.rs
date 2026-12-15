@@ -49,6 +49,15 @@ const DOWNLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 // 测试态 400ms：stall 回归测试经真实 ranged_download 跑，等待必须秒级以内。
 const DOWNLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
 
+/// 包管理器安装硬顶（BUG-20261215-023 横向同族）：qemu 包组典型 1-3 分钟，
+/// 600s 覆盖慢网络慢盘——挂死的包管理器进程不得吊死 vm install 调用链
+/// （同族先例 = 本模块下载器两层读超时 + extract.rs 7z stall 超时，包管理
+/// 器链是同族漏网）。测试态 2s（回归锁形态由 overlay/probe 两测钉死）。
+#[cfg(not(test))]
+const PACKAGE_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+#[cfg(test)]
+const PACKAGE_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// 安装目录集合（caller 从 workspace 解析路径；URL/包名/二进制名单已矩阵化，
 /// 不再是安装输入）。
 #[derive(Debug, Clone)]
@@ -1072,13 +1081,23 @@ async fn install_qemu_packages_linux(entry: &QemuPlatformEntry) -> Result<QemuIn
     };
     args.extend(packages);
     tracing::info!("[vm-install] Linux 包安装开始：{cmd}");
-    let out = tokio::process::Command::new(program)
-        .args(&args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| anyhow::anyhow!("包管理器执行失败: {e}"))?;
+    let out = tokio::time::timeout(
+        PACKAGE_INSTALL_TIMEOUT,
+        tokio::process::Command::new(program)
+            .args(&args)
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "包安装超时（{PACKAGE_INSTALL_TIMEOUT:?} 无退出，挂死进程已收割）——\
+             检查包管理器状态（锁/网络源）后重试"
+        )
+    })?
+    .map_err(|e| anyhow::anyhow!("包管理器执行失败: {e}"))?;
     if !out.status.success() {
         bail!(
             "包安装失败（{}）：{}",
@@ -1141,14 +1160,24 @@ async fn install_qemu_packages_termux(entry: &QemuPlatformEntry) -> Result<QemuI
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/data/data/com.termux/files/usr"));
     tracing::info!("[vm-install] Termux 包安装开始：apt-get install -y {pkgs}");
-    let out = tokio::process::Command::new("apt-get")
-        .args(["install", "-y"])
-        .args(pkgs.split_whitespace())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| anyhow::anyhow!("apt-get 执行失败: {e}"))?;
+    let out = tokio::time::timeout(
+        PACKAGE_INSTALL_TIMEOUT,
+        tokio::process::Command::new("apt-get")
+            .args(["install", "-y"])
+            .args(pkgs.split_whitespace())
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "包安装超时（{PACKAGE_INSTALL_TIMEOUT:?} 无退出，挂死进程已收割）——\
+             检查 Termux 源状态后重试"
+        )
+    })?
+    .map_err(|e| anyhow::anyhow!("apt-get 执行失败: {e}"))?;
     if !out.status.success() {
         bail!(
             "包安装失败（{}）：{}",
@@ -1211,15 +1240,25 @@ async fn install_qemu_packages_pacman(entry: &QemuPlatformEntry) -> Result<QemuI
     }
     let script = format!("pacman -Sy --noconfirm {pkgs}");
     tracing::info!("[vm-install] MSYS2 pacman 安装开始：{script}");
-    let out = tokio::process::Command::new("cmd")
-        .arg("/C")
-        .arg(&shell)
-        .args(["-clangarm64", "-defterm", "-no-start", "-c", &script])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| anyhow::anyhow!("msys2_shell.cmd 执行失败: {e}"))?;
+    let out = tokio::time::timeout(
+        PACKAGE_INSTALL_TIMEOUT,
+        tokio::process::Command::new("cmd")
+            .arg("/C")
+            .arg(&shell)
+            .args(["-clangarm64", "-defterm", "-no-start", "-c", &script])
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "pacman 安装超时（{PACKAGE_INSTALL_TIMEOUT:?} 无退出，挂死进程已收割）——\
+             检查 MSYS2 shell/网络源状态后重试"
+        )
+    })?
+    .map_err(|e| anyhow::anyhow!("msys2_shell.cmd 执行失败: {e}"))?;
     if !out.status.success() {
         let stderr = nemesis_utils::child_decode::decode_child_output(&out.stderr)
             .trim()

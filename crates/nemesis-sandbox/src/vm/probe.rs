@@ -62,18 +62,33 @@ pub fn whpx_dll_present() -> bool {
 
 /// QEMU 二进制实跑 trivial 探针：`<qemu> --version` 退出码 0 = 二进制在场
 /// 且可执行（返回版本首行）。错误信息带 stderr 现场（诊断自包含纪律）。
+///
+/// BUG-20261215-023：硬顶超时 + kill_on_drop 收割——探针被 vm install 幂等
+/// 检查/装后裁决/Dashboard 横幅多处调用，挂死的二进制不得吊死调用链
+/// （「二进制在场 ≠ 可用」纪律的另一面：实跑探针自身也要有收敛保证）。
+/// `--version` 是立即返回的 trivial 操作，30s 覆盖慢机冷加载；测试态 2s。
 pub async fn qemu_version_ok(qemu: &Path) -> Result<String, String> {
+    #[cfg(not(test))]
+    const QEMU_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    #[cfg(test)]
+    const QEMU_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
     let mut cmd = tokio::process::Command::new(qemu);
     cmd.arg("--version");
+    cmd.kill_on_drop(true);
     // 黑窗纪律：gateway 是 windows 子系统进程（无 console），QEMU console
     // 二进制默认 flags spawn 会分配新可见 console → 黑窗一闪。同族先例 =
     // lifecycle.rs QEMU spawn（CREATE_NO_WINDOW）。探针被 Dashboard 横幅
     // 与启动前置闸反复调用，每次闪窗 = 高频视觉污染。
     #[cfg(target_os = "windows")]
     cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    let out = cmd
-        .output()
+    let out = tokio::time::timeout(QEMU_VERSION_TIMEOUT, cmd.output())
         .await
+        .map_err(|_| {
+            format!(
+                "QEMU --version 探针超时（{QEMU_VERSION_TIMEOUT:?} 无退出，挂死进程已收割）——\
+                 二进制故障，删除后重装"
+            )
+        })?
         .map_err(|e| format!("QEMU 二进制不可执行 {}: {e}", qemu.display()))?;
     if !out.status.success() {
         return Err(format!(

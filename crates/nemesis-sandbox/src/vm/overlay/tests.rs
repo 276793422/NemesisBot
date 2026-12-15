@@ -138,3 +138,40 @@ async fn real_qemu_img_roundtrip_when_available() {
     assert!(bytes.len() > 16);
     assert_eq!(&bytes[0..4], b"QFI\xfb", "qcow2 magic");
 }
+
+/// BUG-20261215-023 回归锁：挂死的 qemu-img 不得吊死 create_overlay——
+/// 调用点（vm_runtime 首启制备）持 IMAGE_SWAP_GATE 闸，无超时的外部进程
+/// 挂死会放大为全 VM 操作死锁（同族先例 = extract.rs 7z 链 stall 超时
+/// 273/043，本面漏网）。fake 工具挂 8s；测试外层 5s 包装先爆 = 旧实现
+/// （无内层超时）红；新实现 ~2s（测试态硬顶）内诚实 Err 带超时定性。
+#[cfg(any(windows, unix))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_overlay_times_out_on_hung_tool() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fake = tmp.path().join(if cfg!(windows) {
+        "qemu-img.bat"
+    } else {
+        "qemu-img"
+    });
+    #[cfg(windows)]
+    std::fs::write(&fake, "@echo off\r\nping -n 9 127.0.0.1 >nul\r\n").expect("write fake");
+    #[cfg(unix)]
+    {
+        std::fs::write(&fake, "#!/bin/sh\nsleep 8\n").expect("write fake");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake");
+    }
+    let b = backing(&tmp);
+    let overlay = tmp.path().join("o.qcow2");
+    let r = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        create_overlay(&fake, &overlay, &b, 1),
+    )
+    .await;
+    let inner =
+        r.expect("create_overlay 必须在 5s 内自行收敛（内层超时在位；测试包装先爆 = 无保护红）");
+    assert!(inner.is_err(), "挂死工具必须报错");
+    let msg = inner.unwrap_err();
+    assert!(msg.contains("超时"), "错误必须带超时定性: {msg}");
+}

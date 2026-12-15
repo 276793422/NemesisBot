@@ -2,6 +2,36 @@
 
 use super::*;
 
+/// BUG-20261215-023 回归锁：挂死的 QEMU 二进制不得吊死 `--version` 探针
+/// ——探针被 vm install 幂等检查/装后裁决/Dashboard 横幅多处调用，无超时
+/// 的挂死进程 = 调用链永久挂死。fake 二进制挂 8s；新实现 ~2s（测试态硬顶）
+/// 内诚实 Err 带超时定性（旧实现等满 8s，外层 5s 测试包装先爆 = 红）。
+#[cfg(any(windows, unix))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qemu_version_ok_times_out_on_hung_binary() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fake = tmp.path().join(if cfg!(windows) {
+        "qemu-fake.bat"
+    } else {
+        "qemu-fake"
+    });
+    #[cfg(windows)]
+    std::fs::write(&fake, "@echo off\r\nping -n 9 127.0.0.1 >nul\r\n").expect("write fake");
+    #[cfg(unix)]
+    {
+        std::fs::write(&fake, "#!/bin/sh\nsleep 8\n").expect("write fake");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake");
+    }
+    let r = tokio::time::timeout(std::time::Duration::from_secs(5), qemu_version_ok(&fake)).await;
+    let inner =
+        r.expect("qemu_version_ok 必须在 5s 内自行收敛（内层超时在位；测试包装先爆 = 无保护红）");
+    assert!(inner.is_err(), "挂死二进制必须报错");
+    let msg = inner.unwrap_err();
+    assert!(msg.contains("超时"), "错误必须带超时定性: {msg}");
+}
+
 #[test]
 fn kvm_probe_reason_always_present_when_unavailable() {
     let probe = probe_kvm();
