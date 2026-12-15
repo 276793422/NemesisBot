@@ -189,7 +189,10 @@ pub fn rules() -> Vec<(&'static str, Rule)> {
         // （CategoryView/ProviderMeta/ResourceCtx 词汇面）——types 是
         // workspace 共享词汇层（bus 同款形态），goals 属域数据 crate，
         // 依 vocabulary 层与矩阵分层方向一致，显式修订规则并说明理由。
-        ("nemesis-goals", Rule::Only(&["nemesis-types", "nemesis-utils"])),
+        (
+            "nemesis-goals",
+            Rule::Only(&["nemesis-types", "nemesis-utils"]),
+        ),
         ("nemesis-eval-proxy", Rule::Only(&["nemesis-utils"])),
         ("nemesis-lsp", Rule::Only(&["nemesis-utils"])),
         // http-pool 基础层化（BUG-20261202-048）：本条原在上方零内部依赖
