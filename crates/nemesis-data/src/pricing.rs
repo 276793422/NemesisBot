@@ -86,7 +86,12 @@ impl PricingTable {
         Self::from_entries(parsed)
     }
 
-    /// 索引构建单一真相源（内嵌装载与测试构造共用）。
+    /// 索引构建单一真相源（内嵌装载与测试构造共用）。pricing-embed 门控：
+    /// 唯一调用方 `from_embedded_json` 随 feature 进出，不带门时
+    /// pricing-embed 关的依赖图（如 nemesis-agent 直依赖 nemesis-data 的
+    /// default-features=false 形态）clippy 报 never-used 死码
+    /// （BUG-20261215-016 修复残留，BUG-20261215-017 轮收口）。
+    #[cfg(feature = "pricing-embed")]
     fn from_entries(entries: Vec<ModelPricing>) -> Self {
         let mut by_id = HashMap::new();
         let mut by_alias = HashMap::new();

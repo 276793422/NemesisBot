@@ -539,10 +539,14 @@ impl Default for ProjectsConfig {
     }
 }
 
-/// 全局用量配额（`usage.budget`；各维 0 = 关，默认全关）。
+/// 全局用量配额（`usage.budget`；各维 0 = 关，显式 0 恒关）。
 ///
-/// 语义解析单一真相源在 [`crate::resolve_usage_budget`]（raw-JSON 与
-/// typed 字段共用同一缺省表）。达限行为：`mode="reject"`（默认）=
+/// 语义解析单一真相源在 [`crate::resolve_usage_budget`]。**缺省口径按
+/// 安全档位**（BUG-20261215-017 doc 契约修正）：basic/off 四维全关；
+/// standard/strict token 维档位默认 2M/20M（`SecurityLevel` 档位缺省表
+/// 的烧钱护栏），费用维恒显式配置才生效。本 typed 段的 serde default
+/// = 0（零消费的声明面——运行期闸只吃 raw-JSON 解析，不存在「typed
+/// 字段与 raw 共用缺省表」的通路）。达限行为：`mode="reject"`（默认）=
 /// 每轮 LLM 调用前顶检终局停车（诚实报错文案）；`mode="warn"` = 只
 /// WARN 告警不阻断。token 口径 = **完整输入 + output**（prompt +
 /// cache_creation + cache_read + output——与账本聚合
@@ -587,7 +591,8 @@ pub struct UsageConfig {
     /// 明细行条数上限（0 = 无上限；默认 500_000）。超出按 created_at
     /// 最旧优先直接删除。
     pub max_rows: i64,
-    /// 全局用量配额（默认全关）。
+    /// 全局用量配额（缺省口径按安全档位——见 [`UsageBudgetConfig`] doc
+    /// 与 `resolve_usage_budget`；本 typed 段 serde default = 0）。
     pub budget: UsageBudgetConfig,
 }
 

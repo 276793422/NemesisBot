@@ -1,8 +1,12 @@
 //! #30 全局用量配额顶检器官（W1 安全图谱批，2026-11-19）。
 //!
-//! config `usage.budget`（typed [`nemesis_config::UsageBudgetConfig`]）：
-//! 日/月 token + 日/月费用四维上限，各维 0 = 关（**默认全关** = 零查询
-//! 零开销直通，既有部署零行为变化）。达限行为 `mode`：`reject`（默认）
+//! config `usage.budget`（raw-JSON 经
+//! [`nemesis_config::resolve_usage_budget`] 解析；typed
+//! `UsageBudgetConfig` 段当前零消费方——BUG-20261215-017 doc 契约修正）：
+//! 日/月 token + 日/月费用四维上限，各维 0 = 关（显式 0 恒关）。
+//! **缺省口径按安全档位**：basic/off 四维全关（零查询零开销直通）；
+//! standard/strict token 维档位默认 2M/20M（档位缺省表的烧钱护栏），
+//! 费用维恒显式配置才生效。达限行为 `mode`：`reject`（默认）
 //! = 轮顶检终局停车（诚实报错文案，本消息入 instance 历史下一会话可见
 //! 停机原因——mandate 同款形态）；`warn` = 只 tracing WARN 不阻断。
 //!
