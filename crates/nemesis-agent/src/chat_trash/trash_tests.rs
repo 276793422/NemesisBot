@@ -1734,3 +1734,94 @@ fn restore_rejects_manifest_corrupt_home_id() {
     assert!(t.entry_dir(&entry).is_dir(), "条目保留（可 purge）");
     assert!(!t.loc.meta_path(&key).exists(), "meta 未回键");
 }
+
+// ---------------------------------------------------------------------------
+// pending sidecar 随条目进站/回站（BUG-20261215-010）
+// ---------------------------------------------------------------------------
+
+/// 写 pending sidecar（fixture 平面公式位；行形自洽——trash 只搬文件不解析）。
+fn put_pending(t: &TempTrash, key: &str, content: &str) {
+    let p = (t.loc.pending_dest)(key);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+        .unwrap();
+    writeln!(
+        f,
+        "{}",
+        serde_json::json!({"session_key": key, "content": content})
+    )
+    .unwrap();
+}
+
+fn pending_src(t: &TempTrash, key: &str) -> PathBuf {
+    (t.loc.pending_candidates)(key).into_iter().next().unwrap()
+}
+
+#[test]
+fn trash_moves_pending_sidecar_and_taking_into_entry() {
+    let t = TempTrash::new("pend_move");
+    let key = make_session(&t, "pm", "待恢复", &["q1"]);
+    put_pending(&t, &key, "排队一");
+    // `.taking` 崩溃残留（take rename 后进程终止形态）同款跟走
+    let taking = pending_src(&t, &key).with_extension("taking");
+    std::fs::write(
+        &taking,
+        serde_json::json!({"session_key": key, "content": "taking 残留"}).to_string(),
+    )
+    .unwrap();
+
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    let ed = t.entry_dir(&entry);
+    assert!(
+        ed.join("pending.sidecar").is_file(),
+        "pending.sidecar 必须随条目进站"
+    );
+    assert!(
+        ed.join("pending.taking").is_file(),
+        "pending.taking 崩溃残留必须随条目进站"
+    );
+    assert!(
+        !pending_src(&t, &key).exists(),
+        "原点不得滞留 pending（滞留 = drain 作废窗口）"
+    );
+    assert!(!taking.exists());
+}
+
+#[test]
+fn restore_brings_pending_back_to_key() {
+    let t = TempTrash::new("pend_restore");
+    let key = make_session(&t, "pr", "暂停中", &["q1"]);
+    put_pending(&t, &key, "排队一");
+    put_pending(&t, &key, "排队二");
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    // 软删窗口不变量：条目在册、原点无 pending（drain 无从作废）
+    assert!(!pending_src(&t, &key).exists());
+
+    let out = trash_restore_in(&t.loc, &entry, None).unwrap();
+    assert_eq!(out["restored"].as_str().unwrap(), key);
+    let back = pending_src(&t, &key);
+    assert!(back.is_file(), "restore 必须把 pending 带回原位");
+    let raw = std::fs::read_to_string(&back).unwrap();
+    assert!(
+        raw.contains("排队一") && raw.contains("排队二"),
+        "排队内容逐行保全"
+    );
+}
+
+#[test]
+fn restore_renamed_lands_pending_on_new_key() {
+    let t = TempTrash::new("pend_rename");
+    let key = make_session(&t, "pn", "改名恢复", &["q1"]);
+    put_pending(&t, &key, "排队");
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    let new_sid = format!("nbtrash{}-renamed", run_hex());
+    let out = trash_restore_in(&t.loc, &entry, Some(&new_sid)).unwrap();
+    let new_key = out["restored"].as_str().unwrap().to_string();
+    assert_ne!(new_key, key);
+    let dst = (t.loc.pending_dest)(&new_key);
+    assert!(dst.is_file(), "改名恢复 pending 落新键 dest");
+    assert!(std::fs::read_to_string(dst).unwrap().contains("排队"));
+}

@@ -1714,6 +1714,9 @@ pub(crate) fn drain_orphan_pending() {
             // 竞态残留在此收敛）。直接 take 后丢弃——**不能**走 hook：
             // loop 解析对已删会话仍命中主槽，注入会让 process_admitted
             // 早落盘复活已删会话。
+            // BUG-20261215-010：软删（回收站）不再进本臂——pending sidecar
+            // 随 trash 条目进站（滞留形态不出现），restore 带回排队；本臂
+            // 只服务硬删竞态窗口。
             let discarded = nemesis_agent::chat_log::take_session_pending(&key);
             tracing::info!(
                 "[sessions] 会话已删除，作废滞留 pending {} 条: {key}",

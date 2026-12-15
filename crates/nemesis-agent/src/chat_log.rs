@@ -1008,8 +1008,8 @@ fn flat_log_path(session_key: &str) -> PathBuf {
         .join(format!("{}.jsonl", safe_key))
 }
 
-/// 全局平面 pending sidecar。
-fn flat_pending_path(session_key: &str) -> PathBuf {
+/// 全局平面 pending sidecar（chat_trash 注入面生产同源消费）。
+pub(crate) fn flat_pending_path(session_key: &str) -> PathBuf {
     let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
     singleton()
         .sessions_log_dir()
@@ -2668,7 +2668,7 @@ pub(crate) fn pending_path(session_key: &str) -> PathBuf {
 /// pending 双读候选（读侧零副作用）：树内 `chat_log.jsonl.pending` →
 /// 全局平面 `{safe}.pending`。`.taking` 临时名由调用方按候选各派生
 /// （with_extension 语义逐候选一致）。
-fn pending_read_candidates(session_key: &str) -> Vec<PathBuf> {
+pub(crate) fn pending_read_candidates(session_key: &str) -> Vec<PathBuf> {
     record_read_candidates(
         session_key,
         home_files::PENDING,

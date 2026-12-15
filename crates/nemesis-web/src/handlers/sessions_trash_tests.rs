@@ -646,3 +646,75 @@ async fn clear_todo_blocked_still_ok() {
     .await
     .expect("todo 清理失败必须降级 warn 不上浮（clear 已过不可逆线）");
 }
+
+/// BUG-20261215-010 回归：snooze 排队跨软删-恢复保全。缺陷形态——软删后
+/// pending sidecar 滞留原点，drain_orphan_pending 的「会话已删除」臂只认
+/// jsonl 缺席，在 90d 恢复窗口内把排队作废（take 后丢弃），restore 后
+/// 唤醒重放空队（💤 回执「恢复后自动投递」破约）。修复 = pending 随
+/// trash 条目进站/回站：滞留形态不出现，drain 无从作废。
+#[tokio::test]
+async fn delete_with_snooze_pending_trash_restore_preserves_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let ctx = make_ctx(&home);
+    let sid = "pendx-e2e";
+    let key = seed(&home, sid, "要被删的话");
+
+    // 暂停 + 排队×2（L22 同款原语；session_key 留空由 append 烧入）
+    nemesis_agent::chat_log::write_session_snooze(&key, "2099-01-01T00:00:00+08:00", None);
+    let queued = |c: &str| {
+        nemesis_types::channel::InboundMessage::user_ingress(
+            "web".to_string(),
+            "u".to_string(),
+            "c".to_string(),
+            c.to_string(),
+        )
+    };
+    nemesis_agent::chat_log::append_session_pending(&key, &queued("排队一")).unwrap();
+    nemesis_agent::chat_log::append_session_pending(&key, &queued("排队二")).unwrap();
+    assert_eq!(nemesis_agent::chat_log::session_pending_count(&key), 2);
+
+    // 软删：pending 随条目进站
+    let out = run(
+        &ctx,
+        "delete",
+        Some(serde_json::json!({ "session_id": sid })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["trashed"], serde_json::Value::Bool(true));
+    let entry = out["trash_entry"].as_str().unwrap().to_string();
+
+    // 关键不变量：原点零滞留 → pending_sessions 不再列出 → drain 无从作废
+    assert!(
+        !nemesis_agent::chat_log::pending_sessions().contains(&key),
+        "软删后 pending 不得滞留原点（滞留 = drain 在恢复窗口内作废排队）"
+    );
+    assert_eq!(
+        nemesis_agent::chat_log::session_pending_count(&key),
+        0,
+        "原位计数随进站清零"
+    );
+
+    // 恢复 → 排队回原位（唤醒重放面完整，契约兑现）
+    let rs = run(
+        &ctx,
+        "trash_restore",
+        Some(serde_json::json!({ "entry": entry })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rs["restored"], serde_json::json!(key));
+    assert_eq!(
+        nemesis_agent::chat_log::session_pending_count(&key),
+        2,
+        "restore 必须带回排队（💤 回执「恢复后自动投递」契约）"
+    );
+
+    // 清场（排队内容进 tempdir，Drop 兜底；显式清防误判）
+    let _ = nemesis_agent::chat_log::take_session_pending(&key);
+    nemesis_agent::chat_log::delete_chat_log(&key);
+}

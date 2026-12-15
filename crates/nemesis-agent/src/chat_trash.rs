@@ -183,6 +183,17 @@ pub struct TrashLocations {
     /// 跟随删用；目录缺席 = capture 关闭态，删除幂等 no-op）。整树形态
     /// 不消费（capture 随树同进同出，语义翻转见 [`TrashManifest::tree`]）。
     capture_root: PathBuf,
+    /// pending sidecar（L22 snooze 排队，BUG-20261215-010）读侧候选（零
+    /// 副作用）：软删搬移源 + `.taking` 崩溃残留一并跟走。生产 =
+    /// [`chat_log::pending_read_candidates`]（树内优先 → 平面公式）；
+    /// 注入 = 注入目录平面公式。整树形态不消费（pending 在树内随树进站）。
+    #[allow(clippy::type_complexity)]
+    pending_candidates: Arc<dyn Fn(&str) -> Vec<PathBuf> + Send + Sync>,
+    /// pending sidecar 恢复 dest（写位）。恢复侧 meta-first 纪律保证 dest
+    /// 寻址时锚已还位（与 chat/boundary dest 同一 push-time 快路径纪律）。
+    /// 生产 = [`chat_log::pending_path`]；注入 = 注入目录平面公式。
+    #[allow(clippy::type_complexity)]
+    pending_dest: Arc<dyn Fn(&str) -> PathBuf + Send + Sync>,
 }
 
 impl TrashLocations {
@@ -212,6 +223,8 @@ impl TrashLocations {
                 }
             }),
             ledger_remove_targets: Arc::new(crate::event_ledger::ledger_read_candidates),
+            pending_candidates: Arc::new(chat_log::pending_read_candidates),
+            pending_dest: Arc::new(chat_log::pending_path),
             materialize_root: Arc::new(|k: &str| {
                 if let crate::chat_log::RecordRoot::SessionHome(home) =
                     crate::chat_log::ensure_record_shaping(k)
@@ -249,6 +262,8 @@ impl TrashLocations {
         let logs_dir_exists = session_logs_dir.clone();
         let boundary_dir_exists = boundary_dir.clone();
         let meta_dir_anchor = session_logs_dir.clone();
+        let pending_dir = session_logs_dir.clone();
+        let pending_taking_dir = session_logs_dir.clone();
         Self {
             trash_root,
             log_path: Arc::new(move |k: &str| {
@@ -296,6 +311,19 @@ impl TrashLocations {
                     "{}.jsonl",
                     nemesis_utils::sanitize::sanitize_path_segment(k)
                 ))]
+            }),
+            pending_candidates: Arc::new(move |k: &str| {
+                let safe = nemesis_utils::sanitize::sanitize_path_segment(k);
+                vec![
+                    pending_dir.join(format!("{safe}.pending")),
+                    pending_dir.join(format!("{safe}.taking")),
+                ]
+            }),
+            pending_dest: Arc::new(move |k: &str| {
+                pending_taking_dir.join(format!(
+                    "{}.pending",
+                    nemesis_utils::sanitize::sanitize_path_segment(k)
+                ))
             }),
             materialize_root: Arc::new(|_: &str| Ok(())),
             // 锚读取注入面（与 meta_path 同源一份 meta——生产
@@ -595,6 +623,23 @@ pub fn trash_chat_log_in(
     let name = entry_dir_name(session_key, now_ms);
     let entry = create_entry_dir(loc, &name)?;
 
+    // BUG-20261215-010：pending sidecar（L22 snooze 排队）+ `.taking` 崩溃
+    // 残留随条目进站。滞留危害：软删窗口内 drain_orphan_pending 的「会话
+    // 已删除」臂只认 jsonl 缺席，不区分硬删（不可恢复）与回收站（90d 可
+    // 恢复）——pending 滞留原点会在下一个 sweep tick 被作废（take 后丢弃
+    // 防复活语义），restore 后唤醒重放空队，💤 回执「恢复后自动投递」
+    // 破约且恢复行空响。随条目进站 = 滞留形态不出现（pending_sessions()
+    // 不再列出该键，drain 天然跳过），restore 带回排队、唤醒重放完整。
+    // 次要件纪律：先于 jsonl（不可逆线）移动，失败可重试收敛。
+    for (src, dest_name) in (loc.pending_candidates)(session_key)
+        .into_iter()
+        .zip(["pending.sidecar", "pending.taking"])
+    {
+        if src.exists() {
+            move_file_retry(&src, &entry.join(dest_name))?;
+        }
+    }
+
     // BUG-20261127-031：移动顺序 = 次要件（boundary/meta/todo）在前、jsonl
     //（对话主体）最后。不可逆线是「jsonl 离开 session_logs」——此后
     // sessions.list 扫不到该会话，move_file_retry 的 Err 上浮就成了调用方
@@ -651,7 +696,8 @@ pub fn trash_chat_log_in(
     // 与硬删（delete_chat_log）同语义对齐：回收站已收走对话本体，ledger
     // 不跟走会以孤儿滞留到 30 天 TTL 才被清扫，且同键重建的会话不得继承
     // 前任审计事件。恢复（trash_restore）不回带 ledger——回收站承诺恢复的
-    // 是对话本体（chat/boundary/meta/todo 四件套），审计账本以删除时刻为
+    // 是对话本体（chat/boundary/meta/todo 四件套 + pending sidecar
+    // BUG-20261215-010），审计账本以删除时刻为
     // 终点不随恢复复活（删除期间无新事件，账本空档如实反映）。
     // v3 批次 1（2026-11-28）：摘除寻址走读侧候选（零副作用不触发定
     // 形）——执行时点在四件套移走之后，锚 meta 已进回收站，旧实现的写位
@@ -1219,6 +1265,22 @@ pub fn trash_restore_in(
                 .map_err(|e| format!("清理目标键 live todo 失败: {e}"))?;
         }
         restore_pairs.push(("todo.json", todo_src, loc.todo_path(&target_key)));
+    }
+    // pending sidecar 回站（BUG-20261215-010）：与 todo 同款「条目内有才算
+    // 期望」纪律；冲突检测不参与（meta/jsonl 才是会话存在性权威）。dest 与
+    // chat/boundary 同一 push-time 快路径纪律（meta-first 已还锚）。
+    // `.taking` 崩溃残留同款跟回。
+    let pend_src = entry_dir.join("pending.sidecar");
+    if pend_src.exists() {
+        restore_pairs.push(("pending.sidecar", pend_src, (loc.pending_dest)(&target_key)));
+    }
+    let pendt_src = entry_dir.join("pending.taking");
+    if pendt_src.exists() {
+        restore_pairs.push((
+            "pending.taking",
+            pendt_src,
+            (loc.pending_dest)(&target_key).with_extension("taking"),
+        ));
     }
     // 完成性验证基线：移动前「条目内有 或 目标键已有（续作半成品）」的成员
     // = 期望集合；两侧都缺席 = 本来就 lazy 不存在，不参与验证。
