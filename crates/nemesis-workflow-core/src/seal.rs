@@ -90,26 +90,76 @@ fn seal_lock_for(root: &Path) -> Arc<parking_lot::Mutex<()>> {
 
 /// git CLI 单调用（cwd=root；stderr 携带进错误；Windows 钉 CREATE_NO_WINDOW
 /// 防闪窗——与 bot 侧 spawn 纪律同源）。
+/// git 子进程硬顶（BUG-20261215-024）：消费链（WSAPI `issue.status` →
+/// `on_issue_settled` → seal）在 gateway tokio worker 同步执行——`git add -A`
+/// 全树扫描秒-分钟级 + 挂死无界阻塞 = worker 吊死。120s 硬顶（大树 add
+/// 上界）+ kill 收割；测试态 2s（回归锁驱动）。
+#[cfg(not(test))]
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+#[cfg(test)]
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = std::process::Command::new("git");
+    git_program("git", root, args)
+}
+
+/// [`git`] 的程序可注入形态（回归锁用 fake 挂死进程驱动超时臂；生产恒 "git"）。
+fn git_program(program: &str, root: &Path, args: &[&str]) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut cmd = std::process::Command::new(program);
     cmd.current_dir(root).args(args);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("git 进程启动失败（PATH 无 git？）: {e}"))?;
-    if !out.status.success() {
+    // 超时收敛（BUG-20261215-024）：sync 上下文的 wait_timeout 标准形态——
+    // try_wait 轮询 + deadline 到点 kill 收割。挂死进程不得吊死消费链
+    // （WSAPI issue.status → on_issue_settled → seal 在 gateway tokio
+    // worker 同步执行）。
+    let deadline = std::time::Instant::now() + GIT_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "git {} 超时（{GIT_TIMEOUT:?} 无退出，挂死进程已收割）——\
+                         检查执行根文件系统/索引锁状态后重试",
+                        args.join(" ")
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("git wait 失败: {e}")),
+        }
+    };
+    // 子进程已退出 → 管道写端关闭，read_to_end 收敛不阻塞。
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    if let Some(mut s) = child.stdout.take() {
+        let _ = s.read_to_end(&mut stdout_bytes);
+    }
+    if let Some(mut s) = child.stderr.take() {
+        let _ = s.read_to_end(&mut stderr_bytes);
+    }
+    if !status.success() {
         return Err(format!(
             "git {} 失败: {}",
             args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&stderr_bytes).trim()
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    Ok(String::from_utf8_lossy(&stdout_bytes).to_string())
 }
 
 /// 仓库本地排除面内容（`.git/info/exclude`）。

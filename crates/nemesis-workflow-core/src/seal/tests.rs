@@ -330,3 +330,34 @@ fn 并发排队_同执行根双线程串行两commit() {
     );
     let _ = std::fs::remove_dir_all(&*root);
 }
+
+/// BUG-20261215-024 回归锁：挂死的 git 不得吊死调用链——git_program 必须
+/// 超时收敛并收割挂死进程。消费链（WSAPI `issue.status` → `on_issue_settled`
+/// → seal → `git add -A`）在 gateway tokio worker **同步执行**，无超时 =
+/// worker 永久阻塞（git add -A 全树扫描秒-分钟级起步）。fake 进程挂 8s；
+/// 断言 git_program 在 5s 内自行 Err 带「超时」定性（无超时实现等满 8s，
+/// 外层测试包装先爆 = 红）。
+#[cfg(any(windows, unix))]
+#[test]
+fn git_times_out_on_hung_process() {
+    let root = unique_dir("git_timeout_fake");
+    std::fs::create_dir_all(&root).expect("mkdir fake root");
+    let fake = root.join(if cfg!(windows) {
+        "git-fake.bat"
+    } else {
+        "git-fake"
+    });
+    #[cfg(windows)]
+    std::fs::write(&fake, "@echo off\r\nping -n 9 127.0.0.1 >nul\r\n").expect("write fake");
+    #[cfg(unix)]
+    {
+        std::fs::write(&fake, "#!/bin/sh\nsleep 8\n").expect("write fake");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake");
+    }
+    let r = super::git_program(fake.to_str().expect("utf8 tmp"), &root, &["status"]);
+    let msg = r.expect_err("挂死进程必须报错");
+    assert!(msg.contains("超时"), "错误必须带超时定性: {msg}");
+    let _ = std::fs::remove_dir_all(&root);
+}
