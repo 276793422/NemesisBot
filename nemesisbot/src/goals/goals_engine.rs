@@ -558,9 +558,10 @@ impl GoalsEngine {
             .insert(session_key.to_string(), total);
     }
 
-    /// 判定落地：DONE → done（唯一 done 出口）；CONTINUE → rounds_used+1
-    /// + goal 轮注入。`origin` = 触发终局帧投递面（BUG-20261217-004，
-    /// Continue 注入去向；None = 测试直呼，按 web 形态解析）。
+    /// 判定落地：DONE → done（唯一 done 出口）；CONTINUE →
+    /// rounds_used+1 + goal 轮注入。`origin` = 触发终局帧投递面
+    /// （BUG-20261217-004，Continue 注入去向；None = 测试直呼，
+    /// 按 web 形态解析）。
     #[allow(clippy::too_many_arguments)]
     fn apply_verdict(
         &self,
