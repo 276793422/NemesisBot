@@ -9,6 +9,7 @@ use nemesis_mail_protocol::build_smtp_message;
 use nemesis_mail_protocol::dkim::{
     canonicalized_header, dkim_keygen, dkim_sign, relaxed_body, txt_record,
 };
+use nemesis_mail_protocol::prepare_smtp_payload;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::pkcs8::{DecodePublicKey, EncodePrivateKey, LineEnding};
 use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
@@ -197,6 +198,48 @@ fn roundtrip_empty_body() {
     let msg = build_smtp_message("bot@mail.example", "x@qq.com", "空体", "");
     let signed = dkim_sign(&msg, "mail.example", "nb", &pkcs8_pem(&key)).expect("签名");
     assert_eq!(dkim_verify(&signed, &pubkey), Ok(true));
+}
+
+#[test]
+fn roundtrip_body_hash_matches_wire_form_for_bare_lf_body() {
+    // BUG-20261217-007：裸 \n 正文此前在 prepare_smtp_payload 的 \n→CRLF
+    // 归一之前签名——bh= 盖的是归一前形态，真实收方按传输形态复核恒
+    // permfail（本文件自验器与签发同一规范化实现，看不见该差异）。钉传输
+    // 级契约：bh= 必须等于「线上载荷去点填充后正文」的 relaxed 哈希。
+    let key = test_key();
+    let pubkey = RsaPublicKey::from(&key);
+    let msg = build_smtp_message(
+        "bot@mail.example",
+        "x@qq.com",
+        "plain subject",
+        "line one\nline two\nline three",
+    );
+    let signed = dkim_sign(&msg, "mail.example", "nb", &pkcs8_pem(&key)).expect("签名");
+    // 自验往返（签发形态自洽）——旧缺陷下它仍绿，正是盲区所在。
+    assert_eq!(dkim_verify(&signed, &pubkey), Ok(true));
+
+    // 传输级：线上载荷去点填充（prepare 的逆）后的正文哈希必须与 bh= 一致。
+    let payload = prepare_smtp_payload(&signed);
+    let unstuffed = if payload.starts_with("..") {
+        payload[1..].to_string()
+    } else {
+        payload
+    };
+    let unstuffed = unstuffed.replace("\r\n..", "\r\n.");
+    let (_headers, wire_body) = unstuffed.split_once("\r\n\r\n").expect("头体分隔");
+    let bh_wire = base64::engine::general_purpose::STANDARD
+        .encode(Sha256::digest(relaxed_body(wire_body).as_bytes()));
+    let block = signed.split_once("\r\n\r\n").expect("头体分隔").0;
+    let headers = unfold_headers(block);
+    let (_, dkim_value) = headers
+        .iter()
+        .find(|(n, _)| n == "dkim-signature")
+        .expect("DKIM 头在场");
+    let bh_tag = dkim_value
+        .split(';')
+        .find_map(|t| t.trim().strip_prefix("bh=").map(str::to_string))
+        .expect("bh tag 在场");
+    assert_eq!(bh_tag, bh_wire, "bh= 必须盖传输形态正文（裸 \\n 归一后）");
 }
 
 // ── 篡改负例 ────────────────────────────────────────────────────────

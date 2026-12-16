@@ -31,12 +31,18 @@ const SIGNED_HEADERS: [&str; 5] = ["from", "to", "subject", "date", "message-id"
 /// 返回 DKIM-Signature 头前插后的完整消息（点填充由上游
 /// [`prepare_smtp_payload`](crate::prepare_smtp_payload) 负责——签名在
 /// 传输编码之前，收方去点填充后哈希复原）。
+///
+/// 入口先做传输归一（BUG-20261217-007）：bh= 必须盖**线上传输形态**正文
+/// ——裸 `\n` 正文若在归一前签名，收方按 CRLF 形态复核恒 permfail。归一
+/// 对已归一输入幂等（零变化）；头区无裸 LF（header_safe 剥除 + 显式
+/// `\r\n` 折行），归一只作用于正文，b= 头哈希不受影响。
 pub fn dkim_sign(
     message: &str,
     domain: &str,
     selector: &str,
     private_key_pem: &str,
 ) -> Result<String, String> {
+    let message = &crate::normalize_message_for_wire(message);
     let domain = domain.trim();
     let selector = selector.trim();
     if domain.is_empty() || selector.is_empty() {

@@ -553,6 +553,18 @@ fn fold_long_ascii_lines(body: &str) -> String {
     out.join("\n")
 }
 
+/// 传输归一（prepare_smtp_payload 第一段单一真相源拆分，BUG-20261217-007）：
+/// 裸 LF/CR 归一为 CRLF。签名面（[`crate::dkim::dkim_sign`]）与载荷面
+/// （[`prepare_smtp_payload`]）必须消费同一形态——签名早于载荷装配，归一
+/// 拆成独立 pub 函数供签名入口先行消费，否则 bh= 盖归一前形态、真实收方
+/// 按传输形态复核恒 permfail。对已归一输入幂等（零变化）。
+pub fn normalize_message_for_wire(message: &str) -> String {
+    message
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n")
+}
+
 /// DATA 载荷装配（BUG-20261112-111③）：先裸 LF/CR 归一为 CRLF，再点填充。
 /// RFC 5321 会话行终止恒为 CRLF，点填充只覆盖 CRLF-dot——正文中的裸 LF
 /// 行首点不被填充，宽容解析裸 LF 的中继（SMTP smuggling 类）可把它当数据
@@ -561,10 +573,7 @@ fn fold_long_ascii_lines(body: &str) -> String {
 /// 行，载荷首行恰为单独 "." 时会被服务端当作 DATA 终止符、余下载荷字节
 /// 当新会话命令（最强 smuggling 形态），故首字节为点时补一个前导点。
 pub fn prepare_smtp_payload(message: &str) -> String {
-    let normalized = message
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('\n', "\r\n");
+    let normalized = normalize_message_for_wire(message);
     let stuffed = normalized.replace("\r\n.", "\r\n..");
     if stuffed.starts_with('.') {
         format!(".{stuffed}")
