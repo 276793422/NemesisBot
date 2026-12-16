@@ -542,6 +542,65 @@ async fn handle_tool_call_runs_when_estop_disengaged() {
 }
 
 #[tokio::test]
+async fn mcp_list_intercept_emits_tool_events_bug_20261216_020() {
+    // BUG-20261216-020 回归钉：mcp_list dispatch 拦截**成功臂**必须穿过
+    // 同一 scoped hook 链（ToolEventHook → ToolStarted/Finished）+ turn
+    // WAL 补账。修复前拦截臂在 hook 链建立前直返渲染结果——K2 NDJSON
+    // （json 模式 stdout 只剩 final 行）/ Dashboard ToolCallCard / SSE
+    // tool_event / 崩溃恢复账本对该族工具静默失明（对照 exec/skills_list
+    // 全事件流）。拒绝臂维持「拦截无事件」口径（与 Plan 闸/安全拒绝静默
+    // 同语义），不在本测内。
+    use std::sync::Arc;
+    let (tx, mut rx) = tokio::sync::broadcast::channel(16);
+    let provider = MockLlmProvider::new(vec![]);
+    let mut agent_loop = AgentLoop::new(Box::new(provider), test_config());
+    agent_loop.add_tool_hook(Arc::new(crate::tool_event_hook::ToolEventHook::new(
+        tx.clone(),
+        crate::work_timeline::WorkRecorder::default(),
+    )));
+    let estop = Arc::new(crate::estop::EstopState::new());
+    agent_loop.set_estop(estop.clone());
+
+    let tc = ToolCallInfo {
+        id: "tc_meta_1".to_string(),
+        name: "mcp_list".to_string(),
+        arguments: "{}".to_string(),
+    };
+    let ctx = RequestContext::new("web", "chat1", "user1", "session1");
+    let result = agent_loop.handle_tool_call(&tc, &ctx).await;
+    assert!(
+        result.contains("MCP"),
+        "拦截臂应渲染 MCP 工具清单面（空注册表 = No MCP tools 提示），实际: {}",
+        result
+    );
+
+    let started = rx
+        .recv()
+        .await
+        .expect("ToolStarted 缺失（mcp_list 拦截臂未过 hook 链——BUG-20261216-020 复发）");
+    assert_eq!(started.kind(), "ToolStarted");
+    if let nemesis_types::agent::AgentEvent::ToolStarted { tool, .. } = &started {
+        assert_eq!(tool, "mcp_list");
+    } else {
+        panic!("expected ToolStarted, got {}", started.kind());
+    }
+    let finished = rx.recv().await.expect("ToolFinished 缺失（同上）");
+    assert_eq!(finished.kind(), "ToolFinished");
+    // 同一 call_id 串起 Started/Finished 配对（turn_wal::call_id_for 派生点）。
+    let paired = match (&started, &finished) {
+        (
+            nemesis_types::agent::AgentEvent::ToolStarted { call_id: a, .. },
+            nemesis_types::agent::AgentEvent::ToolFinished { call_id: b, .. },
+        ) => !a.is_empty() && a == b,
+        _ => false,
+    };
+    assert!(paired, "Started/Finished call_id 必须一致");
+    if let nemesis_types::agent::AgentEvent::ToolFinished { ok, .. } = &finished {
+        assert!(ok, "成功渲染应 ok=true");
+    }
+}
+
+#[tokio::test]
 async fn estop_interrupts_in_flight_tool_and_emits_tool_finished() {
     // （交叉态回归锁）：工具执行到一半触发急停——
     // dispatch 的 estop select 臂 drop 在飞执行链 future（工具体 + around

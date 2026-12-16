@@ -567,6 +567,110 @@ impl AgentLoop {
     /// 下划线前缀：唯一消费点（metadata 归因穿透）在 security cfg 块内，
     /// feature 关掉的构建组合（workspace 级 default-features = false 的
     /// 单独 -p 构建）下参数变 unused——下划线两种 cfg 都零警告。
+    /// scoped（全局作用域）tool hooks 列表——主执行链构建与 meta 工具
+    /// 拦截观测面补齐（BUG-20261216-020 [`Self::wrap_meta_result_with_hooks`]）
+    /// 共用同一过滤，两端口径不漂移。
+    fn scoped_tool_hook_list(&self) -> Vec<std::sync::Arc<dyn crate::hooks::ToolHook>> {
+        let hooks = self.hooks.tool_hooks.read().snapshot();
+        hooks.into_iter().filter(|h| h.scope().is_none()).collect()
+    }
+
+    /// meta 工具拦截成功臂的观测面补齐（BUG-20261216-020）。
+    ///
+    /// `mcp_list` / `tools_schema_get` 走 dispatch 级拦截（registry 真值 +
+    /// 四闸 fresh-read，语义见各拦截臂注释），在 hook 链 / turn WAL 建立
+    /// **之前**返回——ToolEventHook（K2 NDJSON / Dashboard ToolCallCard /
+    /// SSE tool_event）与 turn WAL（真实执行入账、崩溃恢复账本）对该族
+    /// 工具静默失明：headless json 模式 stdout 只剩 final 行（对照
+    /// exec/skills_list 全事件流），WAL 零记录。本 helper 把拦截**成功**
+    /// 结果穿过同一 scoped hook 链（`around_tool_use` → ToolStarted/
+    /// Finished 同源发射、call_id 与 WAL 同一派生点），并补 WAL
+    /// started/finished 对。
+    /// 诚实边界：拒绝臂维持既定「拦截无事件」口径不包装（与 Plan 闸/
+    /// 安全拒绝静默同语义）；用户自定义 pre/post hook 挂点对 meta 只读面
+    /// 刻意不触发（历史行为零变化）；安全管线跳过维持拦截臂既有语义
+    /// （只读自省面）。
+    async fn wrap_meta_result_with_hooks(
+        &self,
+        tool_call: &ToolCallInfo,
+        context: &RequestContext,
+        dispatch_started: std::time::Instant,
+        result: String,
+    ) -> String {
+        let hook_call_id = crate::turn_wal::call_id_for(&tool_call.id, &tool_call.name);
+        let hook_call = crate::hooks::HookToolCall {
+            name: tool_call.name.clone(),
+            arguments: tool_call.arguments.clone(),
+            channel: context.channel.clone(),
+            chat_id: context.chat_id.clone(),
+            session_key: context.session_key.clone(),
+            dispatch_started: Some(dispatch_started),
+            call_id: Some(hook_call_id.clone()),
+        };
+        // turn WAL：started/finished 对（真实执行入账，补齐该族空白；
+        // admitted 态由拦截臂自身闸承担，不在此重复）。
+        let wal = self.turn_wal();
+        let wal_call = wal.as_ref().map(|_| crate::turn_wal::WalCall {
+            session_key: context.session_key.clone(),
+            channel: context.channel.clone(),
+            chat_id: context.chat_id.clone(),
+            user: context.user.clone(),
+            call_id: hook_call_id.clone(),
+            tool: tool_call.name.clone(),
+        });
+        if let (Some(w), Some(wc)) = (wal.as_deref(), wal_call.as_ref()) {
+            w.log(
+                wc,
+                crate::turn_wal::STATE_STARTED,
+                &tool_call.arguments,
+                None,
+            );
+        }
+        // 同一 scoped hook 链（与主执行链同过滤、同逆序包装纪律）；
+        // terminal 直返拦截渲染结果。
+        let scoped_hooks = self.scoped_tool_hook_list();
+        type MetaNext = std::sync::Arc<
+            dyn Fn(
+                    crate::hooks::HookToolCall,
+                )
+                    -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>
+                + Send
+                + Sync,
+        >;
+        let mut chain: MetaNext = {
+            let rendered = result.clone();
+            std::sync::Arc::new(move |_call| {
+                let rendered = rendered.clone();
+                Box::pin(async move { rendered })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>
+            })
+        };
+        for hook in scoped_hooks.iter().rev() {
+            let hook = std::sync::Arc::clone(hook);
+            let next = std::sync::Arc::clone(&chain);
+            chain = std::sync::Arc::new(move |call: crate::hooks::HookToolCall| {
+                let hook = std::sync::Arc::clone(&hook);
+                let next = std::sync::Arc::clone(&next);
+                Box::pin(async move { hook.around_tool_use(call, next).await })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>
+            });
+        }
+        let emitted = chain(hook_call).await;
+        {
+            let wal_ok = !emitted.starts_with('⛔')
+                && !crate::turn_guard::tool_result_indicates_error(&emitted);
+            if let (Some(w), Some(wc)) = (wal.as_deref(), wal_call.as_ref()) {
+                w.log(
+                    wc,
+                    crate::turn_wal::STATE_FINISHED,
+                    &tool_call.arguments,
+                    Some(wal_ok),
+                );
+            }
+        }
+        emitted
+    }
+
     async fn handle_tool_call_at_depth_impl(
         &self,
         tool_call: &ToolCallInfo,
@@ -758,32 +862,40 @@ impl AgentLoop {
                 // mcp_list 同源——手写镜像在两端口径演进时必漂移）。
                 let tier = *self.tier.read();
                 let mcp_lazy = self.current_mcp_lazy_supply();
-                let tools_guard = self.tools.read();
-                let Some(tool) = tools_guard.get(want.as_str()) else {
-                    return format!(
-                        "Error: tools_schema_get 目标工具 `{want}` 未注册（或已被移除）。检查工具名拼写（区分大小写）后重试。Inform the user."
-                    );
+                // guard 作用域块内完成渲染（!Send guard 词法终结，不跨 await
+                // ——BUG-20261216-020 wrap await 前置条件）。
+                let rendered = {
+                    let tools_guard = self.tools.read();
+                    let Some(tool) = tools_guard.get(want.as_str()) else {
+                        return format!(
+                            "Error: tools_schema_get 目标工具 `{want}` 未注册（或已被移除）。检查工具名拼写（区分大小写）后重试。Inform the user."
+                        );
+                    };
+                    let visible = tier_supplies_tool(tool.min_tier(), &want, tier, mcp_lazy);
+                    if !visible {
+                        return format!(
+                            "Error: Tool '{}' is not visible at the active model's tier and its schema cannot be fetched. Inform the user; they can switch the default model from the model management page in the Dashboard.",
+                            want
+                        );
+                    }
+                    let params = serde_json::to_string(&tool.parameters())
+                        .unwrap_or_else(|_| "{}".to_string());
+                    let desc = self.description_for(want.as_str(), tool.as_ref());
+                    format!(
+                        "# Schema: `{}`\n\n- **description**: {}\n- **parameters**: {}\n\n以上为该工具的完整参数 schema（已解锁，后续轮次持续携带）。按 schema 构造参数后直接调用 `{}` 即可。",
+                        want, desc, params, want
+                    )
                 };
-                let visible = tier_supplies_tool(tool.min_tier(), &want, tier, mcp_lazy);
-                if !visible {
-                    return format!(
-                        "Error: Tool '{}' is not visible at the active model's tier and its schema cannot be fetched. Inform the user; they can switch the default model from the model management page in the Dashboard.",
-                        want
-                    );
-                }
-                let params =
-                    serde_json::to_string(&tool.parameters()).unwrap_or_else(|_| "{}".to_string());
-                let desc = self.description_for(want.as_str(), tool.as_ref());
-                drop(tools_guard);
                 self.record_schema_unlock(&context.session_key, &want);
                 info!(
                     "[AgentLoop] Schema unlocked for tool '{}' (session={}).",
                     want, context.session_key
                 );
-                return format!(
-                    "# Schema: `{}`\n\n- **description**: {}\n- **parameters**: {}\n\n以上为该工具的完整参数 schema（已解锁，后续轮次持续携带）。按 schema 构造参数后直接调用 `{}` 即可。",
-                    want, desc, params, want
-                );
+                // BUG-20261216-020：拦截成功结果穿过同一 hook 链 + WAL 补账
+                // （此前直返 = K2 事件/Dashboard 卡片/崩溃账本对该族静默）。
+                return self
+                    .wrap_meta_result_with_hooks(tool_call, context, dispatch_started, rendered)
+                    .await;
             }
         }
 
@@ -853,59 +965,66 @@ impl AgentLoop {
                     None
                 }
             };
-            let tools_guard = self.tools.read();
-            // 自闸：mcp_list 自身过同一不可见判定（拦截臂先于通用闸）。
-            {
-                let self_min = tools_guard.get("mcp_list").and_then(|t| t.min_tier());
-                if let Some(msg) = invisibility("mcp_list", self_min) {
-                    warn!("[AgentLoop] mcp_list refused by visibility gate.");
-                    return msg;
+            // 渲染全程在 guard 作用域块内完成（!Send guard 词法终结，不跨
+            // await——BUG-20261216-020 wrap await 前置条件）。
+            let rendered: String = {
+                let tools_guard = self.tools.read();
+                // 自闸：mcp_list 自身过同一不可见判定（拦截臂先于通用闸）。
+                {
+                    let self_min = tools_guard.get("mcp_list").and_then(|t| t.min_tier());
+                    if let Some(msg) = invisibility("mcp_list", self_min) {
+                        warn!("[AgentLoop] mcp_list refused by visibility gate.");
+                        return msg;
+                    }
                 }
-            }
-            if let Some(name) = want {
-                let Some(tool) = tools_guard
-                    .get(name.as_str())
-                    .filter(|_| name.starts_with("mcp_"))
-                else {
-                    return format!(
-                        "No MCP tool named `{name}` is registered. Call without arguments to list all registered MCP tools."
-                    );
-                };
-                if let Some(msg) = invisibility(&name, tool.min_tier()) {
-                    return msg;
+                if let Some(name) = want {
+                    let Some(tool) = tools_guard
+                        .get(name.as_str())
+                        .filter(|_| name.starts_with("mcp_"))
+                    else {
+                        return format!(
+                            "No MCP tool named `{name}` is registered. Call without arguments to list all registered MCP tools."
+                        );
+                    };
+                    if let Some(msg) = invisibility(&name, tool.min_tier()) {
+                        return msg;
+                    }
+                    let entry = McpToolSnapshotEntry {
+                        name: name.clone(),
+                        description: tool.description(),
+                        parameters: tool.parameters(),
+                        read_only_hint: tool.read_only_hint(),
+                        destructive_hint: tool.destructive_hint(),
+                    };
+                    crate::loop_tools::render_mcp_tool_detail(&entry)
+                } else {
+                    // 全量清单：mcp_* 注册面 ∩ 可见 face，按名排序。
+                    let mut names: Vec<&String> = tools_guard
+                        .keys()
+                        .filter(|n| n.starts_with("mcp_"))
+                        .collect();
+                    names.sort();
+                    let mut entries: Vec<McpToolSnapshotEntry> = Vec::with_capacity(names.len());
+                    for name in names {
+                        let tool = &tools_guard[name.as_str()];
+                        if invisibility(name, tool.min_tier()).is_some() {
+                            continue;
+                        }
+                        entries.push(McpToolSnapshotEntry {
+                            name: name.clone(),
+                            description: tool.description(),
+                            parameters: tool.parameters(),
+                            read_only_hint: tool.read_only_hint(),
+                            destructive_hint: tool.destructive_hint(),
+                        });
+                    }
+                    crate::loop_tools::render_mcp_list(&entries)
                 }
-                let entry = McpToolSnapshotEntry {
-                    name: name.clone(),
-                    description: tool.description(),
-                    parameters: tool.parameters(),
-                    read_only_hint: tool.read_only_hint(),
-                    destructive_hint: tool.destructive_hint(),
-                };
-                drop(tools_guard);
-                return crate::loop_tools::render_mcp_tool_detail(&entry);
-            }
-            // 全量清单：mcp_* 注册面 ∩ 可见 face，按名排序。
-            let mut names: Vec<&String> = tools_guard
-                .keys()
-                .filter(|n| n.starts_with("mcp_"))
-                .collect();
-            names.sort();
-            let mut entries: Vec<McpToolSnapshotEntry> = Vec::with_capacity(names.len());
-            for name in names {
-                let tool = &tools_guard[name.as_str()];
-                if invisibility(name, tool.min_tier()).is_some() {
-                    continue;
-                }
-                entries.push(McpToolSnapshotEntry {
-                    name: name.clone(),
-                    description: tool.description(),
-                    parameters: tool.parameters(),
-                    read_only_hint: tool.read_only_hint(),
-                    destructive_hint: tool.destructive_hint(),
-                });
-            }
-            drop(tools_guard);
-            return crate::loop_tools::render_mcp_list(&entries);
+            };
+            // BUG-20261216-020：拦截成功结果穿过同一 hook 链 + WAL 补账。
+            return self
+                .wrap_meta_result_with_hooks(tool_call, context, dispatch_started, rendered)
+                .await;
         }
 
         // F-（UAT 实证）：档案管线任务的工作副本路径基准重写。位置在
@@ -1724,10 +1843,7 @@ impl AgentLoop {
         // 三段化：around 链——scoped
         // hooks 逆序包装真实执行，Err 分支走 post_tool_use_failure 变体
         // （PostToolUseFailure 语义挂点）。作用域过滤：主 agent 只接 None。
-        let scoped_hooks: Vec<std::sync::Arc<dyn crate::hooks::ToolHook>> = {
-            let hooks = self.hooks.tool_hooks.read().snapshot();
-            hooks.into_iter().filter(|h| h.scope().is_none()).collect()
-        };
+        let scoped_hooks = self.scoped_tool_hook_list();
         // 行动代理：审批引用随 ctx 下行（PLAN 契约字段）——仅
         // 交互审批真实批准时 Some；connector 工具读它写进凭条。逐调用
         // 克隆携带（RequestContext 惯例），非共享工具槽位——无跨调用串号。
