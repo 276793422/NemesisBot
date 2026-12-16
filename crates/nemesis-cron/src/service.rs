@@ -1439,6 +1439,19 @@ impl CronService {
         let month = parts[off + 3];
         let weekday = parts[off + 4];
 
+        // Every N seconds: seconds-slot step (6-field), rest all wildcard.
+        // BUG-20261216-016：秒位 */N 此前被 all-wildcard 分支吞掉误标
+        // "Every minute"（真实节拍由 croner 按秒调度，两处口径分裂）。
+        if has_seconds
+            && let Some(step) = parts[0].strip_prefix("*/")
+            && minute == "*"
+            && hour == "*"
+            && day == "*"
+            && month == "*"
+            && weekday == "*"
+        {
+            return format!("Every {} seconds", step);
+        }
         // Every minute: all wildcard
         if minute == "*" && hour == "*" && day == "*" && month == "*" && weekday == "*" {
             return "Every minute".to_string();

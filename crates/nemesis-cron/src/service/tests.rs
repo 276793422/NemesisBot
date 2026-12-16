@@ -209,6 +209,22 @@ fn test_describe_schedule() {
         CronService::describe_schedule("0 30 9 * * *"),
         "Daily at 9:30"
     );
+    // BUG-20261216-016：秒字段步进此前落进 all-wildcard 分支被误标
+    // "Every minute"（实机 R6253：*/3 任务 10s 内 2 次触发 vs 描述 Every
+    // minute）。秒位 */N 且其余全通配 = Every N seconds。
+    assert_eq!(
+        CronService::describe_schedule("*/3 * * * * *"),
+        "Every 3 seconds"
+    );
+    assert_eq!(
+        CronService::describe_schedule("*/15 * * * * *"),
+        "Every 15 seconds"
+    );
+    // 秒位固定 0（此前合法面）不回归。
+    assert_eq!(
+        CronService::describe_schedule("0 * * * * *"),
+        "Every minute"
+    );
 }
 
 // ========================================================================
