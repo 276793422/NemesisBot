@@ -4486,7 +4486,14 @@ pub async fn run_mail_roundtrip(
              ①构建库 cargo build --release --manifest-path plugins/plugin-mail/Cargo.toml；\
              ②重启 bench（stage 段自动部署到 gateway 旁 plugins/）；\
              ③release gateway 会拒未签名 DLL（编译期锚签名闸）——用 \
-             --gateway target/debug/nemesisbot.exe 跑 bench（dev 形态放行）"
+             --gateway target/debug/nemesisbot.exe 跑 bench（dev 形态放行）；\
+             ④release 态真签名路径（BUG-20261217-004 实证）：本地生成测试根 \
+             exe-sign-tool keygen → NEMESIS_BUILD_ROOT_ANCHOR=<root anchor> \
+             cargo build --release -p nemesisbot（锚覆盖构建）→ \
+             exe-sign-tool sign --keys <keys.json> 签 plugin_mail.dll 并放到 \
+             stage 优先位 target/target_windows/plugins/plugin-mail/release/。\
+             注意：仓库 certs/root_cert.der 是默认编译期信任根，其私钥不在本机\
+             （ceremony 根离线）——外来根签名会被 Untrusted 拒"
         );
         anyhow::ensure!(
             st["smtp"]["running"].as_bool() == Some(true),
