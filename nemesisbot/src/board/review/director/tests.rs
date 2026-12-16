@@ -158,3 +158,57 @@ fn workchain_dossier_no_exec_root_note_for_non_project_issue() {
     assert!(!dossier.contains("执行根"), "非项目单不得出现执行根段");
     let _ = std::fs::remove_dir_all(ws.parent().unwrap());
 }
+
+// ---- test/review 臂复评触发如实注记（BUG-20261217-009）----
+
+#[test]
+fn director_test_review_arm_reports_failed_retrigger_honestly() {
+    // 载体单非 in_review（父单/项目收口裁决臂可达形态）→ retrigger 前置闸
+    // Err——旧形态 `let _ =` 吞错 + 注记谎称「已触发复评」（复评实际没
+    // 发生）；修复后注记如实含「未生效」，澄清评论仍落板。
+    let (deps, ws) = crate::board::review::tests::review_deps("director-retrigger-honest");
+    let issue = deps
+        .store
+        .create_issue(nemesis_board::NewIssue {
+            title: "载体单（非 in_review）".to_string(),
+            description: "总监 test/review 臂复评触发面回归".to_string(),
+            priority: 2,
+            creator: nemesis_board::Actor::system("board"),
+            ..Default::default()
+        })
+        .unwrap();
+    // create_issue 缺省态非 in_review（backlog 族）——先确认前提成立。
+    assert_ne!(
+        issue.status,
+        nemesis_board::models::IssueStatus::InReview,
+        "夹具前提：载体单非 in_review"
+    );
+    let verdict = DirectorVerdict {
+        attribution: "test".to_string(),
+        feasible: true,
+        remedy: "修正测试口径后复评".to_string(),
+        directives: vec!["按澄清修订 AC".to_string()],
+        evidence: "档案 NB-x：评审判据与锚点结果矛盾".to_string(),
+        acceptance: "按修订判据复评 PASS".to_string(),
+    };
+    let reviewer = nemesis_board::Actor::system("board-review");
+    let route = dispatch_director_remedy(&deps, &issue, &verdict, &reviewer).unwrap();
+    assert!(
+        route.contains("未生效"),
+        "复评触发失败注记必须如实：{route}"
+    );
+    assert!(!route.contains("已触发复评"), "不得谎称已触发复评：{route}");
+    // 澄清评论已落板（落地动作本身不受影响）。
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("总监指令") && c.content.contains("修正测试口径")),
+        "澄清评论在场：{:?}",
+        comments
+            .iter()
+            .map(|c| c.content.as_str())
+            .collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(ws.parent().unwrap());
+}

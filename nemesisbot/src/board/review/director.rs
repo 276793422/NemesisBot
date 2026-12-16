@@ -261,12 +261,30 @@ fn dispatch_director_remedy(
                 verdict.acceptance
             );
             post_review_comment_by(&deps.store, issue.id, reviewer, &note)?;
-            let _ = nemesis_web::handlers::board::retrigger_issue_review(
+            // 复评触发结果如实并入落点注记（BUG-20261217-009）：retrigger
+            // 前置闸只放行 in_review 载体单——父单/项目收口裁决臂的载体单
+            // 非该状态时 Err；旧形态 `let _ =` 吞错 + 注记谎称「已触发复评」
+            //（看板/人工被骗，复评实际没发生）。总监环节自身无故障（LLM 已
+            // 裁决、澄清已落板），不返 Err 走 S 类自愈——那会重入整条总监
+            // 臂烧介入预算 + 重复介入评论；失败事实并入注记，等评审触发器
+            // 周期重入后按澄清复评。
+            let retriggered = nemesis_web::handlers::board::retrigger_issue_review(
                 &deps.store,
                 issue.clone(),
                 reviewer.clone(),
             );
-            Ok("澄清评论已落并触发复评".to_string())
+            match retriggered {
+                Ok(_) => Ok("澄清评论已落并触发复评".to_string()),
+                Err(e) => {
+                    warn!(
+                        "[Director] {} 复评触发未生效（{e}）——澄清已落，等评审触发器周期重入",
+                        issue.number
+                    );
+                    Ok(format!(
+                        "澄清评论已落；复评触发未生效（{e}）——等评审触发器周期重入后按澄清复评"
+                    ))
+                }
+            }
         }
         // implementation → 返工重派（总监澄清随差距评论下发，由调用方
         // 的常规重派波带走——返回注记即可，重派臂消费本评论文本）
