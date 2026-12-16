@@ -140,7 +140,7 @@ async fn tool_records_consumed_even_without_goal() {
     engine.record_tool_finished("agent:main:session:s1", "c1", "exec", true, "ok");
     assert_eq!(engine.tool_calls.lock().unwrap().len(), 1);
     // 空注册表 → 无 Active goal 早退；消费必须已发生。
-    engine.evaluate("agent:main:session:s1").await;
+    engine.evaluate("agent:main:session:s1", None).await;
     assert!(
         engine.tool_calls.lock().unwrap().is_empty(),
         "无 goal 会话的评估周期必须消费（清空）工具记录——只进不出即无界增长"
@@ -169,7 +169,7 @@ async fn tool_records_consumed_when_goal_md_missing() {
     let (engine, _bus) = test_engine(ws);
     engine.record_tool_started(sk, "c1", "write_file", "x");
     // goal.md 文件不存在 → md 缺失早退；消费必须已发生（入口 take）。
-    engine.evaluate(sk).await;
+    engine.evaluate(sk, None).await;
     assert!(
         engine.tool_calls.lock().unwrap().is_empty(),
         "goal.md 缺失早退不得让工具记录跨 turn 滞留"
@@ -207,6 +207,7 @@ fn done_write_skipped_when_goal_no_longer_active() {
         "main",
         std::time::Instant::now(),
         "{\"verdict\":\"DONE\"}",
+        None,
     );
     let entries = nemesis_goals::load_registry(ws).unwrap();
     assert_eq!(
@@ -245,6 +246,7 @@ fn continue_round_bump_skipped_when_goal_no_longer_active() {
         "main",
         std::time::Instant::now(),
         "{\"verdict\":\"CONTINUE\"}",
+        None,
     );
     let entries = nemesis_goals::load_registry(ws).unwrap();
     assert_eq!(entries[0].status, nemesis_goals::GoalStatus::Paused);
@@ -312,6 +314,7 @@ fn done_write_applies_when_still_active() {
         "main",
         std::time::Instant::now(),
         "{\"verdict\":\"DONE\"}",
+        None,
     );
     let entries = nemesis_goals::load_registry(ws).unwrap();
     assert_eq!(
@@ -357,6 +360,7 @@ fn done_transition_skipped_when_estop_engaged() {
         "main",
         std::time::Instant::now(),
         "{\"verdict\":\"DONE\"}",
+        None,
     );
     let entries = nemesis_goals::load_registry(ws).unwrap();
     assert_eq!(
@@ -405,6 +409,7 @@ fn continue_round_not_bumped_when_estop_engaged() {
         "main",
         std::time::Instant::now(),
         "{\"verdict\":\"CONTINUE\"}",
+        None,
     );
     let entries = nemesis_goals::load_registry(ws).unwrap();
     assert_eq!(
@@ -453,6 +458,7 @@ fn continue_round_bump_applies_when_estop_released() {
         "main",
         std::time::Instant::now(),
         "{\"verdict\":\"CONTINUE\"}",
+        None,
     );
     assert!(
         rx.try_recv().is_ok(),
@@ -498,6 +504,7 @@ fn continue_no_budget_burn_when_session_missing() {
         "main",
         std::time::Instant::now(),
         "{\"verdict\":\"CONTINUE\"}",
+        None,
     );
     let entries = nemesis_goals::load_registry(ws).unwrap();
     assert_eq!(
@@ -545,6 +552,7 @@ fn continue_inject_rejected_blocks_without_budget_burn() {
         "main",
         std::time::Instant::now(),
         "{\"verdict\":\"CONTINUE\"}",
+        None,
     );
     nemesis_agent::chat_log::delete_chat_log(sk);
     let entries = nemesis_goals::load_registry(ws).unwrap();
@@ -647,4 +655,188 @@ async fn eval_scheduling_keeps_watcher_consuming_frames() {
     }
     assert!(drained, "放锁后排队的评估任务必须运行并在入口消费工具记录");
     _watcher.abort();
+}
+
+// ============================================================
+// BUG-20261217-002 回归锁：subagent/cluster_rpc 会话键不登记工具记录
+// ============================================================
+
+/// 两族会话键永无 outbound 终局帧（`subagent:` = turn.rs 每次新 uuid
+/// 临时实例、无 outbound_tx；`cluster_rpc:` = peer_chat 回调链路）→
+/// evaluate 永不触发 → 入口消费永不上门。登记面若不过滤，条目只进不出
+/// = 长驻进程无界增长（BUG-20261116-001 同族）。过滤纯函数
+/// `should_record_tool_event` 在 gate；本测钉引擎两个登记函数的过滤
+/// 接线（突变验证：摘掉 record_tool_started/finished 开头的过滤本测必红
+/// ——tool_calls 出现 subagent:/cluster_rpc: 键即 2≠0 红）。
+#[test]
+fn subagent_and_cluster_rpc_events_not_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _bus) = test_engine(dir.path());
+    for sk in ["subagent:abc-123", "cluster_rpc:node-b/task-9"] {
+        engine.record_tool_started(sk, "c1", "exec", "ls");
+        engine.record_tool_finished(sk, "c1", "exec", true, "ok");
+    }
+    assert!(
+        engine.tool_calls.lock().unwrap().is_empty(),
+        "subagent:/cluster_rpc: 两族会话键的工具事件不得登记（永无消费点=无界增长）"
+    );
+}
+
+/// 正向对照：`agent:` 族（主 agent/项目会话/子代理外主形态）照常登记
+/// ——过滤只封两族已实证无消费点的键族，不误伤常态。
+#[test]
+fn agent_family_events_still_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _bus) = test_engine(dir.path());
+    engine.record_tool_started("agent:main:session:s1", "c1", "exec", "ls");
+    engine.record_tool_finished("agent:main:session:s1", "c1", "exec", true, "ok");
+    assert_eq!(
+        engine.tool_calls.lock().unwrap().len(),
+        1,
+        "agent: 族会话键照常登记（过滤不误伤常态）"
+    );
+}
+
+// ============================================================
+// BUG-20261217-003 回归锁：无结论评估不推 cursor
+// ============================================================
+
+/// 停机窗口（loop None）路径：评估诚实跳过 = 本 turn 未评，cursor 不得
+/// 推进、台账不得留痕——旧形态 cursor 在 LLM 调用前写入，停机窗口后
+/// 同 turn 的后续可评估帧被双评防线吞掉（材料静默丢失）。本测覆盖
+/// 「无结论不推 cursor」的可单测半边（传输失败臂同构：return 在
+/// advance_cursor 之前，结构对称由 bench goal_gate 流覆盖）。突变验证：
+/// 把 cursor 写入挪回 LLM 调用前（或 loop None 臂加 advance）本测必红
+/// ——cursors 非空。
+#[tokio::test]
+async fn unresolved_eval_leaves_cursor_and_ledger_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let sk = "agent:main:session:goals-cursor-hold";
+    nemesis_agent::chat_log::delete_chat_log(sk); // 幂等预清
+    nemesis_agent::chat_log::append_chat_log(sk, "user", "turn");
+    let entry = nemesis_goals::GoalEntry::new(
+        "G1".to_string(),
+        sk.to_string(),
+        nemesis_goals::GoalCreatedBy::Human,
+        None,
+        None,
+        now_ms(),
+    );
+    nemesis_goals::update_registry(ws, |entries| {
+        entries.push(entry);
+        Ok(())
+    })
+    .unwrap();
+    nemesis_goals::write_goal_md(ws, "G1", "目标内容\n验收：测试全绿").unwrap();
+    let (engine, _bus) = test_engine(ws);
+    // test_engine 的 main_loop_ref = None → loop None 臂 return（停机窗口）。
+    engine.evaluate(sk, None).await;
+    nemesis_agent::chat_log::delete_chat_log(sk);
+    assert!(
+        engine.cursors.lock().await.is_empty(),
+        "无结论评估（停机窗口）不得推 cursor——推了就吞掉同 turn 后续可评估帧"
+    );
+    assert!(
+        !nemesis_goals::goals_dir(ws).join("G1.evals.jsonl").exists(),
+        "无结论评估不得留评估台账（无评估发生，留 error 行=假审计）"
+    );
+}
+
+// ============================================================
+// BUG-20261217-004 回归锁：非 web 通道注入透传
+// ============================================================
+
+/// goal 绑定会话活在 IM（telegram）时，CONTINUE 注入必须按触发终局帧
+/// 的 channel/chat_id 原样透传——旧形态硬编码 "web" + conv_router 解析
+/// 出 `web:<...>` chat_id，WebChannel 拒投（软失败只落历史），用户在
+/// IM 侧永远看不到下一轮推进。突变验证：origin 臂摘掉（恒走 web 解析）
+/// 本测必红——收到帧 channel web≠telegram。
+#[test]
+fn non_web_origin_injection_passthrough() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let sk = "agent:main:session:goals-im-pass";
+    nemesis_agent::chat_log::delete_chat_log(sk); // 幂等预清
+    nemesis_agent::chat_log::append_chat_log(sk, "user", "turn");
+    let entry = nemesis_goals::GoalEntry::new(
+        "G1".to_string(),
+        sk.to_string(),
+        nemesis_goals::GoalCreatedBy::Human,
+        None,
+        None,
+        now_ms(),
+    );
+    nemesis_goals::update_registry(ws, |entries| {
+        entries.push(entry.clone());
+        Ok(())
+    })
+    .unwrap();
+    let (engine, bus) = test_engine(ws);
+    let mut rx = bus.subscribe_inbound();
+    engine.apply_verdict(
+        &entry,
+        nemesis_goals::EvalVerdict::Continue,
+        Some("缺口".to_string()),
+        "main",
+        std::time::Instant::now(),
+        "{\"verdict\":\"CONTINUE\"}",
+        Some(super::EvalOrigin {
+            channel: "telegram".to_string(),
+            chat_id: "12345".to_string(),
+        }),
+    );
+    nemesis_agent::chat_log::delete_chat_log(sk);
+    let frame = rx.try_recv().expect("透传注入必须投递（有订阅者在场）");
+    assert_eq!(
+        frame.channel, "telegram",
+        "非 web 通道注入必须原样透传触发帧 channel"
+    );
+    assert_eq!(
+        frame.chat_id, "12345",
+        "非 web 通道注入必须原样透传触发帧 chat_id（IM 会话原生去向）"
+    );
+}
+
+/// web 通道（及 None origin=测试直呼）回落 conv_router 解析——
+/// BUG-20261117-goals-echo 回归锚语义不变：web 帧的 chat_id 走活页绑定
+/// 优先，无绑定回落 `web:<会话id>`。
+#[test]
+fn web_origin_falls_back_to_conv_router_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let sk = "agent:main:session:goals-web-fb";
+    nemesis_agent::chat_log::delete_chat_log(sk);
+    nemesis_agent::chat_log::append_chat_log(sk, "user", "turn");
+    let entry = nemesis_goals::GoalEntry::new(
+        "G1".to_string(),
+        sk.to_string(),
+        nemesis_goals::GoalCreatedBy::Human,
+        None,
+        None,
+        now_ms(),
+    );
+    nemesis_goals::update_registry(ws, |entries| {
+        entries.push(entry.clone());
+        Ok(())
+    })
+    .unwrap();
+    let (engine, bus) = test_engine(ws);
+    let mut rx = bus.subscribe_inbound();
+    engine.apply_verdict(
+        &entry,
+        nemesis_goals::EvalVerdict::Continue,
+        Some("缺口".to_string()),
+        "main",
+        std::time::Instant::now(),
+        "{\"verdict\":\"CONTINUE\"}",
+        None,
+    );
+    nemesis_agent::chat_log::delete_chat_log(sk);
+    let frame = rx.try_recv().expect("web 注入必须投递");
+    assert_eq!(frame.channel, "web");
+    assert_eq!(
+        frame.chat_id, "web:goals-web-fb",
+        "web/None origin 回落通道原生形态 web:<会话id>（echo 回归锚）"
+    );
 }

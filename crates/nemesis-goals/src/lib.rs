@@ -41,7 +41,8 @@ mod store_tests;
 
 pub use gate::{
     budget_block_reason, build_eval_prompt, build_round_message, extract_turn_material,
-    fence_denial, parse_verdict, should_eval_on_outbound, transition_allowed, ToolCallMaterial,
+    fence_denial, parse_verdict, should_eval_on_outbound, should_record_tool_event,
+    transition_allowed, ToolCallMaterial,
 };
 pub use resources::GoalsResourceProvider;
 pub use state::{

@@ -3,7 +3,8 @@
 // - goals.create 载荷（content/session_id/max_rounds/eval_model 可选裁剪）；
 // - disable/enable/delete 动作；
 // - 详情：get → content + evals 台账投影；
-// - 编辑目标：update 载荷；
+// - 编辑目标：update 载荷（content + max_rounds 预算，BUG-20261217-001
+//   解锁二步形态的前端半边：预填当前值/调整透传/负数本地拒）；
 // - 模块缺席 → goals-unavailable 诚实降级；
 // - 空态 goals-empty。
 // 绑定会话选择器（2026-12-15）：create-session 由手输 input 换成枚举
@@ -209,7 +210,7 @@ describe('GoalsView（目标管理面）', () => {
     w.unmount()
   })
 
-  it('编辑目标：update 带 content；保存后刷新详情', async () => {
+  it('编辑目标：update 带 content + max_rounds；保存后刷新详情', async () => {
     const w = mountView()
     await flushPromises()
     await w.find('[data-testid="goal-row-0"]').trigger('click')
@@ -220,7 +221,41 @@ describe('GoalsView（目标管理面）', () => {
     await flushPromises()
     const upd = requestMock.mock.calls.find((c: any[]) => c[1] === 'update')
     expect(upd).toBeTruthy()
-    expect(upd![2]).toEqual({ id: 'G1', content: '修正后的目标' })
+    expect(upd![2]).toEqual({ id: 'G1', content: '修正后的目标', max_rounds: 256 })
+    w.unmount()
+  })
+
+  it('编辑表单：预算输入框预填当前值，调整后随载荷发出（BUG-20261217-001 解锁二步形态）', async () => {
+    const w = mountView()
+    await flushPromises()
+    await w.find('[data-testid="goal-row-0"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="edit-btn"]').trigger('click')
+    await flushPromises()
+    // 预填当前预算（详情面 max_rounds=256）。
+    const input = w.find('[data-testid="edit-max-rounds"]')
+    expect((input.element as HTMLInputElement).value).toBe('256')
+    await input.setValue('512')
+    await w.find('[data-testid="edit-content"]').setValue('修正后的目标')
+    await w.find('[data-testid="edit-save"]').trigger('click')
+    await flushPromises()
+    const upd = requestMock.mock.calls.find((c: any[]) => c[1] === 'update')
+    expect(upd![2].max_rounds).toBe(512)
+    w.unmount()
+  })
+
+  it('编辑表单：负数预算本地拒（不发起请求）', async () => {
+    const w = mountView()
+    await flushPromises()
+    await w.find('[data-testid="goal-row-0"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="edit-btn"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-testid="edit-content"]').setValue('修正后的目标')
+    await w.find('[data-testid="edit-max-rounds"]').setValue('-1')
+    await w.find('[data-testid="edit-save"]').trigger('click')
+    await flushPromises()
+    expect(requestMock.mock.calls.some((c: any[]) => c[1] === 'update')).toBe(false)
     w.unmount()
   })
 

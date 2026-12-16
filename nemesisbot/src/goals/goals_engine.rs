@@ -85,6 +85,17 @@ fn note_outbound_lagged(bus: &nemesis_bus::MessageBus, n: u64) {
     tracing::warn!("[Goals] outbound stream lagged, dropped {n} frames");
 }
 
+/// 触发终局帧的投递面（BUG-20261217-004）：CONTINUE 注入回给绑定会话
+/// 所在通道的原生去向——非 web 通道（telegram/IM 等）原样透传帧携带的
+/// channel/chat_id（回复按会话原生通道投回），web 通道保留 conv_router
+/// 活页绑定解析（tab 实时推送优化，回归锚 BUG-20261117-goals-echo）。
+#[cfg(feature = "goals")]
+#[derive(Clone, Debug)]
+struct EvalOrigin {
+    channel: String,
+    chat_id: String,
+}
+
 /// 目标评估闸驱动器（watcher）。gateway 装配点 spawn 一次常驻。
 #[cfg(feature = "goals")]
 pub fn spawn_goals_engine(
@@ -143,6 +154,13 @@ pub(crate) fn spawn_goals_engine_with_engine(
                             outbound.meta.occupies,
                         ) {
                             let key = outbound.meta.session_key.clone().unwrap_or_default();
+                            // 触发帧投递面（BUG-20261217-004）：goal 绑定
+                            // 会话可活在任何通道，CONTINUE 注入去向以本轮
+                            // 终局帧的 channel/chat_id 为准（非 web 透传）。
+                            let origin = EvalOrigin {
+                                channel: outbound.channel.clone(),
+                                chat_id: outbound.chat_id.clone(),
+                            };
                             // 独立任务评估（BUG-20261207-013）：select 臂不得被
                             // 分钟级评估 LLM 阻塞——内联 await 会把 watcher 停在
                             // 评估窗（单次 ≤300s 墙钟 ×3 次尝试）里，期间出站
@@ -157,7 +175,7 @@ pub(crate) fn spawn_goals_engine_with_engine(
                             // Mutex FIFO，触发帧顺序 = 评估顺序），排队任务量
                             // 以广播缓冲容量为上界，burst 安全。
                             let eng = Arc::clone(&engine);
-                            tokio::spawn(async move { eng.evaluate(&key).await });
+                            tokio::spawn(async move { eng.evaluate(&key, Some(origin)).await });
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -248,6 +266,13 @@ const EVAL_ATTEMPTS: usize = 3;
 #[cfg(feature = "goals")]
 impl GoalsEngine {
     /// ToolStarted 登记（时序入列 + 按 call_id 建记录；同 call_id 双发防重）。
+    ///
+    /// BUG-20261217-002：`subagent:` / `cluster_rpc:` 两族会话键不登记——
+    /// 它们永无 outbound 终局帧（子代理临时实例无 outbound_tx；集群 worker
+    /// 走 peer_chat 回调链路），evaluate 永不触发 → 入口消费永不上门 =
+    /// 条目只进不出无界增长（BUG-20261116-001 同族）。过滤纯函数在 gate
+    /// （[`nemesis_goals::should_record_tool_event`]），突变验证：摘掉本
+    /// 过滤 + 常驻进程灌 subagent 事件 = map 无界增长。
     fn record_tool_started(
         &self,
         session_key: &str,
@@ -255,6 +280,9 @@ impl GoalsEngine {
         tool: &str,
         args_preview: &str,
     ) {
+        if !nemesis_goals::should_record_tool_event(session_key) {
+            return;
+        }
         let mut map = self
             .tool_calls
             .lock()
@@ -283,6 +311,7 @@ impl GoalsEngine {
 
     /// ToolFinished 补结果（按 call_id 配对；无配对 Started（引擎 mid-turn
     /// 启动错过）也登记——孤儿记录保时序尾插，参数面留空诚实呈现）。
+    /// BUG-20261217-002：同 record_tool_started，过滤不可登记键族。
     fn record_tool_finished(
         &self,
         session_key: &str,
@@ -291,6 +320,9 @@ impl GoalsEngine {
         ok: bool,
         result_preview: &str,
     ) {
+        if !nemesis_goals::should_record_tool_event(session_key) {
+            return;
+        }
         let mut map = self
             .tool_calls
             .lock()
@@ -355,7 +387,10 @@ impl GoalsEngine {
     }
 
     /// 评估闸主体（turn 结束触发）。
-    async fn evaluate(&self, session_key: &str) {
+    ///
+    /// `origin` = 触发终局帧的投递面（BUG-20261217-004）；None 只出现在
+    /// 测试直呼形态。
+    async fn evaluate(&self, session_key: &str, origin: Option<EvalOrigin>) {
         let _guard = self.eval_lock.lock().await;
         // estop 冻结：评估闸全冻结，goal 状态不动（release 后下一 turn 照常）。
         if self.estop.is_engaged() {
@@ -392,14 +427,22 @@ impl GoalsEngine {
             return;
         }
         // 同 turn 双评防线：chat_log total 行数未变 = 该 turn 已评过。
+        //
+        // BUG-20261217-003：cursor 语义收严为「该 total 已成功评估」——
+        // 此处只检查**不写入**，写入收口到 [`Self::advance_cursor`]，且只在
+        // 评估结论落定后（apply_verdict 完成 / eval-failure 停车）调用。
+        // 旧形态在 LLM 调用前就 insert：传输失败（chore Err）裸 return 后
+        // cursor 已指向本 turn，同 turn 的后续可评估帧被双评防线吞掉——
+        // 本轮材料（goal.md 之后的整轮 user/回复/工具记录）静默丢失，无人
+        // 值守下少评一轮且无台账痕迹。现在传输失败不推 cursor：同 turn
+        // 下一帧可补评；loop None（停机窗口）同样不推。
         let (rows, total, _has_more, _oldest) =
             nemesis_agent::chat_log::read_chat_log(session_key, 60, None);
         {
-            let mut cursors = self.cursors.lock().await;
+            let cursors = self.cursors.lock().await;
             if cursors.get(session_key) == Some(&total) {
                 return;
             }
-            cursors.insert(session_key.to_string(), total);
         }
         // 材料：goal.md 全文（每次评估重读——单一真相源，人改下轮生效）
         // + 本轮 user 消息 + 最终回复 + 本轮工具调用记录（含实际返回）。
@@ -432,6 +475,8 @@ impl GoalsEngine {
                     "[Goals] goal {}: no agent loop for session (shutdown window?), skip eval",
                     entry.id
                 );
+                // BUG-20261217-003：停机窗口是瞬态——不推 cursor，恢复后
+                // 同 turn 的下一帧可补评；也不记台账（无评估发生）。
                 return;
             };
             let prompt = nemesis_goals::build_eval_prompt(
@@ -442,13 +487,30 @@ impl GoalsEngine {
                 round,
                 max_rounds,
             );
+            // T1①（BUG-20261217 理论风险）：1024 → 4096——恒思考模型
+            // （glm-5 族先例：后端无视 thinking:disabled）思考吃光输出预算
+            // 后 verdict JSON 被截断，1024 下该形态是常态而非边角；4096 给
+            // 思考 + 单行 JSON 留足余量（配合 parse_verdict 前剥 `<think>`
+            // 块，截断形态也能落解）。
             match loop_h
-                .chore_completion_ex("goal_eval", prompt, 1024, prefer_small)
+                .chore_completion_ex("goal_eval", prompt, 4096, prefer_small)
                 .await
             {
                 Ok(raw) => match nemesis_goals::parse_verdict(&raw) {
                     Ok((verdict, gap)) => {
-                        self.apply_verdict(&entry, verdict, gap, model_label, started, &raw);
+                        self.apply_verdict(
+                            &entry,
+                            verdict,
+                            gap,
+                            model_label,
+                            started,
+                            &raw,
+                            origin,
+                        );
+                        // BUG-20261217-003：评估结论已落定（含 estop 丢弃/
+                        // 状态机闸让位人操作的臂——评估本身完成且台账留痕，
+                        // 重复帧重评只会重复留痕），推 cursor 关闭本 turn。
+                        self.advance_cursor(session_key, total).await;
                         return;
                     }
                     Err(e) => {
@@ -464,21 +526,42 @@ impl GoalsEngine {
                 Err(e) => {
                     // LLM 调用硬失败（网络/配置）：诚实跳过本轮（下一 turn
                     // 再评），不进 blocked——与解析失败（确定性坏输出）分性。
+                    // BUG-20261217-003：**不推 cursor**（旧形态双评防线会
+                    // 吞掉同 turn 后续可评估帧 = 材料静默丢失）；台账留
+                    // error 行可观测（与解析失败臂对称）。
+                    self.record_eval(&entry, "error", None, model_label, started, "");
                     tracing::warn!("[Goals] goal {} eval llm call failed: {e}", entry.id);
                     return;
                 }
             }
         }
         // 解析 EVAL_ATTEMPTS 次全败 → blocked(eval-failure) 诚实停车，不猜。
+        // T1③：提示评估模型可调整（goal.eval_model="small" 走杂务槽）。
         let message = format!(
-            "评估输出连续 {EVAL_ATTEMPTS} 次无法解析为 JSON 判定，评估闸停车；检查评估模型后 enable 解锁"
+            "评估输出连续 {EVAL_ATTEMPTS} 次无法解析为 JSON 判定，评估闸停车；检查评估模型（可在 Dashboard 编辑目标把评估模型改为 small 走杂务槽）后 enable 解锁"
         );
         self.record_eval(&entry, "error", None, model_label, started, &last_raw);
         self.block_goal(&entry.id, "eval-failure", &message);
+        // BUG-20261217-003：本 turn 已评（结论 = 停车落盘），推 cursor——
+        // enable 解锁后同 turn 残帧不再重评重停。
+        self.advance_cursor(session_key, total).await;
+    }
+
+    /// cursor 推进（BUG-20261217-003）：唯一写入点，语义 =「该 total 行数
+    /// 的 turn 已完成一次有结论的评估」。只在 apply_verdict 完成（含让位
+    /// 人操作/estop 丢弃臂）或 eval-failure 停车后调用；传输失败 / 停机
+    /// 窗口不调用（同 turn 下帧可补评）。
+    async fn advance_cursor(&self, session_key: &str, total: usize) {
+        self.cursors
+            .lock()
+            .await
+            .insert(session_key.to_string(), total);
     }
 
     /// 判定落地：DONE → done（唯一 done 出口）；CONTINUE → rounds_used+1
-    /// + goal 轮注入。
+    /// + goal 轮注入。`origin` = 触发终局帧投递面（BUG-20261217-004，
+    /// Continue 注入去向；None = 测试直呼，按 web 形态解析）。
+    #[allow(clippy::too_many_arguments)]
     fn apply_verdict(
         &self,
         entry: &nemesis_goals::GoalEntry,
@@ -487,6 +570,7 @@ impl GoalsEngine {
         model_label: &str,
         started: std::time::Instant,
         raw: &str,
+        origin: Option<EvalOrigin>,
     ) {
         match verdict {
             nemesis_goals::EvalVerdict::Done => {
@@ -588,7 +672,25 @@ impl GoalsEngine {
                 // 态，静默 skip = 断链换形态，人 enable 解锁）。状态机闸
                 // 保持：publish 只在锁内 fresh Active 臂执行，评估窗口内
                 // 人 pause 的 goal 不注入不扣预算。
-                let inject_chat_id = inject_chat_id(&self.conv_router, &entry.session_key);
+                //
+                // BUG-20261217-004：注入通道不再硬编码 "web"——goal 绑定
+                // 会话可活在任何通道（telegram/IM），触发终局帧自带本轮
+                // 通道 + chat_id（正是本轮回复投给用户的去向），非 web
+                // 通道原样透传（回复按会话原生通道回投）；web 通道保留
+                // conv_router 活页绑定解析（tab 实时推送优化 + 裸
+                // session_key 回落，BUG-20261117-goals-echo 回归锚语义
+                // 不变）。旧形态对 IM 会话注入 `web:<...>` chat_id：回复
+                // 走 WebChannel 拒投（软失败只落历史），goal 轮开了但
+                // 用户在 IM 侧永远看不到下一轮的推进提示。
+                let (inject_channel, inject_chat_id) = match origin {
+                    Some(o) if !o.channel.is_empty() && o.channel != "web" => {
+                        (o.channel.clone(), o.chat_id.clone())
+                    }
+                    _ => (
+                        "web".to_string(),
+                        inject_chat_id(&self.conv_router, &entry.session_key),
+                    ),
+                };
                 if let Err(e) = nemesis_goals::update_registry(&self.workspace, |entries| {
                     match entries.iter_mut().find(|e| e.id == entry.id) {
                         Some(e) if e.status == nemesis_goals::GoalStatus::Active => {
@@ -608,15 +710,11 @@ impl GoalsEngine {
                             // 指令注入（Instruction(GoalRound)，msg_class
                             // 单轨 2026-11-21）：开真轮语义（busy 静默排队
                             // 零回执；构造器烤死 class + instruction_kind
-                            // 章）。注入 chat_id 经 conv_router 解析活跃
-                            // web 连接（cron 同源）：有绑定 = 回复实时推回
-                            // 打开的 Dashboard tab；无绑定回落裸 session_key
-                            // （回复仍落历史，只少实时推送——WebChannel 对
-                            // 裸 session_key 的拒投是既有软失败语义）。
+                            // 章）。通道/chat_id 见上方 BUG-20261217-004。
                             if self.bus.publish_inbound(
                                 nemesis_types::channel::InboundMessage::instruction(
                                     nemesis_types::channel::InstructionKind::GoalRound,
-                                    "web",
+                                    &inject_channel,
                                     &inject_chat_id,
                                     &entry.session_key,
                                     content,

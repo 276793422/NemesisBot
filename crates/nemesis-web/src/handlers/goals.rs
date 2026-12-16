@@ -241,6 +241,14 @@ impl ModuleHandler for GoalsHandler {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or("missing content")?;
+                // BUG-20261217-001①：可选 max_rounds——round-limit 停车
+                // 的唯一预算调整入口（enable 只翻状态不碰 rounds_used，
+                // 预算不调直接 enable = 空操作死胡同）。缺省/Null = 不动
+                // 既有预算（纯内容编辑零漂移）；显式数值含 0（0=不限）。
+                let max_rounds = match data.get("max_rounds") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(v) => Some(v.as_u64().ok_or("max_rounds must be u64")?),
+                };
                 update_registry(&ws, |entries| {
                     let e = entries
                         .iter_mut()
@@ -249,10 +257,19 @@ impl ModuleHandler for GoalsHandler {
                     if e.status == GoalStatus::Done {
                         return Err(format!("goal {id} 已 done（终态）；如需新目标请新建替换"));
                     }
+                    // BUG-20261217-006：内容先于登记提交（BUG-20261124-037
+                    // 同族同源，create 同序）——md 写失败 = 闭包 Err =
+                    // update_registry 整表放弃不落盘。旧序先 updated_at_ms
+                    // 再写文件：写失败时注册表已落「已更新」谎报（时间戳
+                    // 前进、内容仍旧文），且此时 max_rounds 若同步修改也
+                    // 静默丢失。
+                    write_goal_md(&ws, &id, content)?;
+                    if let Some(mr) = max_rounds {
+                        e.max_rounds = mr;
+                    }
                     e.updated_at_ms = now_ms();
                     Ok(())
                 })?;
-                write_goal_md(&ws, &id, content)?;
                 tracing::info!("[Web/WSAPI] goal {id} content updated");
                 Ok(Some(serde_json::json!({ "updated": true, "id": id })))
             }
@@ -274,6 +291,24 @@ impl ModuleHandler for GoalsHandler {
                             "goal {id} 当前状态 {}，不允许转移到 {}（done 终态不可转出；blocked 解锁走 enable）",
                             e.status.as_str(),
                             target.as_str()
+                        ));
+                    }
+                    // BUG-20261217-001②：round-limit 停车解锁前先核预算——
+                    // enable 只翻状态不碰 rounds_used/max_rounds，预算仍
+                    // 耗尽时放行 = 下一 turn 评估闸原地再停回 blocked
+                    // （空操作死胡同：用户按页面「启用」按钮反复点击永
+                    // 无进展）。拒绝并指路预算调整入口（goals.update
+                    // max_rounds / Dashboard 编辑目标），unlock-after-raise
+                    // 二步形态。eval-failure / stalled / inject-failure
+                    // 等其他 blocked code 不受此闸（它们的恢复路径就是
+                    // 直接 enable）。
+                    if target == GoalStatus::Active
+                        && e.blocked_code.as_deref() == Some("round-limit")
+                        && nemesis_goals::budget_block_reason(e).is_some()
+                    {
+                        return Err(format!(
+                            "goal {id} 轮数预算仍耗尽（{}/{} 轮），enable 无效；请先编辑目标调整轮数预算（goals.update max_rounds，0=不限）再 enable",
+                            e.rounds_used, e.max_rounds
                         ));
                     }
                     e.status = target;

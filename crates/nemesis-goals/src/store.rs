@@ -112,7 +112,22 @@ pub fn read_goal_md(workspace: &Path, id: &str) -> Result<Option<String>, String
 }
 
 /// 追加一条评估记录（jsonl 逐行；文件不存在即建）。
+///
+/// BUG-20261217-005：注册表在场检查（**持锁**覆盖检查+追加全程，与
+/// remove_goal 的注册表阶段同锁串行，闭合 TOCTOU）——goal 在评估窗口
+/// 内（含 3 次重试的分钟级 LLM 时长）被人 delete 后，迟到的评估留痕
+/// 不得复活台账文件（remove_goal 三清已删 evals.jsonl，盲 append 重建
+/// 孤儿文件；Dashboard evals 查询有在场检查不会展示它，盘上残留只误导
+/// 审计）。不在场 = Err（调用方 warn 不炸）。
 pub fn append_eval(workspace: &Path, id: &str, rec: &EvalRecord) -> Result<(), String> {
+    let _guard = REGISTRY_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !load_registry(workspace)?.iter().any(|e| e.id == id) {
+        return Err(format!(
+            "goal {id} not in registry (deleted during eval window?), eval record dropped"
+        ));
+    }
     let dir = goals_dir(workspace);
     std::fs::create_dir_all(&dir).map_err(|e| format!("create goals dir failed: {e}"))?;
     let line = serde_json::to_string(rec).map_err(|e| format!("serialize failed: {e}"))?;

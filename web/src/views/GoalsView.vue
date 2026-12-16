@@ -27,6 +27,9 @@ const creatingBusy = ref(false)
 // 编辑表单（详情内）
 const editing = ref(false)
 const editContent = ref('')
+// 轮数预算（BUG-20261217-001④：round-limit 停车的唯一调整入口——
+// enable 只翻状态不碰预算，必须先在此调整再启用）
+const editMaxRounds = ref(256)
 const editBusy = ref(false)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
@@ -100,6 +103,7 @@ async function act(id: string, cmd: 'enable' | 'disable' | 'delete') {
 function startEdit() {
   if (!detail.value) return
   editContent.value = detail.value.content || ''
+  editMaxRounds.value = Number(detail.value.max_rounds) || 0
   editing.value = true
 }
 
@@ -109,9 +113,15 @@ async function saveEdit() {
   if (editBusy.value) return
   if (!detail.value) return
   if (!editContent.value.trim()) { toast.error('目标内容不能为空'); return }
+  const rounds = Number(editMaxRounds.value)
+  if (!Number.isFinite(rounds) || rounds < 0) { toast.error('轮数预算须为非负整数（0 = 不限）'); return }
   editBusy.value = true
   try {
-    await request('goals', 'update', { id: detail.value.id, content: editContent.value.trim() })
+    await request('goals', 'update', {
+      id: detail.value.id,
+      content: editContent.value.trim(),
+      max_rounds: Math.floor(rounds),
+    })
     toast.success(`目标 ${detail.value.id} 已更新`)
     editing.value = false
     await openDetail(detail.value.id)
@@ -258,7 +268,7 @@ onUnmounted(() => {
           <p style="font-size: var(--text-sm); color: var(--text-secondary); margin: 0;">
             目标文件驱动的自监督循环：agent 绑定会话的每个回合结束时，评估闸独立重读目标文件判定——
             <strong>DONE</strong>（唯一完成出口，agent 自称完成不生效）或 <strong>CONTINUE</strong>（注入缺口继续循环）。
-            预算耗尽或评估失败自动停车，人工 enable 解锁；急停期间评估冻结。
+            预算耗尽或评估失败自动停车；预算耗尽需先编辑目标调整轮数预算再「启用」（直接启用会被拒绝），评估失败检查评估模型后「启用」；急停期间评估冻结。
             状态真相源 <code>workspace/config/goals.json</code> + <code>goals/*.goal.md</code>。
           </p>
         </div>
@@ -416,6 +426,10 @@ onUnmounted(() => {
             </template>
             <template v-else>
               <textarea v-model="editContent" data-testid="edit-content" rows="6" style="width: 100%; margin-bottom: var(--space-2);"></textarea>
+              <label style="display: block; margin-bottom: var(--space-2); font-size: var(--text-xs); color: var(--text-secondary);">
+                轮数预算（CONTINUE 注入轮上限，0 = 不限；预算耗尽停车后在此调大再「启用」）
+                <input v-model.number="editMaxRounds" data-testid="edit-max-rounds" type="number" min="0" style="width: 160px;" />
+              </label>
               <div style="display: flex; gap: var(--space-2); margin-bottom: var(--space-3);">
                 <button class="btn btn-primary" data-testid="edit-save" :disabled="editBusy" @click="saveEdit">保存</button>
                 <button class="btn" @click="editing = false">取消</button>

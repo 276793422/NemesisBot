@@ -5,7 +5,9 @@
 //! - get：详情面（content + evals）/ 不存在诚实错；
 //! - enable/disable：状态机（仅 paused/blocked 可 enable、仅 active 可
 //!   disable、done 终态不可转出、blocked 解锁清注记）；
-//! - update：content 编辑（done 拒）/ 文件回读；
+//! - update：content 编辑（done 拒）/ 文件回读 / max_rounds 预算调整 +
+//!   round-limit enable 闸二步解锁流（BUG-20261217-001）/ md 写失败注册
+//!   表不落谎报（BUG-20261217-006，BUG-20261124-037 同族）；
 //! - delete：三清 + 不存在拒绝；
 //! - evals：台账投影 / 不存在拒绝；
 //! - unknown command + commands() 清单钉死。
@@ -506,6 +508,195 @@ async fn update_edits_content_rejects_done() {
         .await
         .unwrap_err();
     assert!(err.contains("done"), "unexpected: {err}");
+}
+
+#[tokio::test]
+async fn round_limit_enable_gate_unlock_after_raise() {
+    // BUG-20261217-001 二步形态：round-limit 停车后 enable 只翻状态不碰
+    // rounds_used——预算仍耗尽时放行 = 下一 turn 评估闸原地再停（空操作
+    // 死胡同）。闸 = 预算仍耗尽的 enable loud 拒绝；唯一解锁路径 =
+    // goals.update max_rounds 调预算后再 enable。突变验证：摘掉 enable
+    // 预算闸本测①红；update 摘掉 max_rounds 臂本测③红。
+    let home = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(home.path());
+    let _g = isolate(home.path(), SESSION_KEY);
+    create_goal(&ctx, "bench-goal-a").await.unwrap();
+    let ws = home.path().join("workspace");
+    // 模拟评估闸预算停车：blocked(round-limit) + 256/256 耗尽。
+    nemesis_goals::update_registry(&ws, |entries| {
+        let e = entries.iter_mut().find(|e| e.id == "G1").unwrap();
+        e.status = nemesis_goals::GoalStatus::Blocked;
+        e.blocked_code = Some("round-limit".to_string());
+        e.blocked_message = Some("轮数预算耗尽（256/256 轮）".to_string());
+        e.max_rounds = 256;
+        e.rounds_used = 256;
+        Ok(())
+    })
+    .unwrap();
+
+    // ① 预算仍耗尽：enable 拒绝并指路预算调整入口。
+    let err = GoalsHandler
+        .handle_cmd("enable", Some(serde_json::json!({"id": "G1"})), &ctx)
+        .await
+        .unwrap_err();
+    assert!(err.contains("轮数预算仍耗尽"), "unexpected: {err}");
+    assert!(
+        err.contains("max_rounds"),
+        "错误必须指路预算调整入口: {err}"
+    );
+    let e = &nemesis_goals::load_registry(&ws).unwrap()[0];
+    assert_eq!(
+        e.status,
+        nemesis_goals::GoalStatus::Blocked,
+        "被拒的 enable 不得动状态"
+    );
+
+    // ② 纯内容编辑（不带 max_rounds）不动预算；enable 仍拒。
+    GoalsHandler
+        .handle_cmd(
+            "update",
+            Some(serde_json::json!({"id": "G1", "content": "修正后的目标"})),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let e = &nemesis_goals::load_registry(&ws).unwrap()[0];
+    assert_eq!(e.max_rounds, 256, "缺省 max_rounds = 不动既有预算");
+    assert!(
+        GoalsHandler
+            .handle_cmd("enable", Some(serde_json::json!({"id": "G1"})), &ctx)
+            .await
+            .is_err(),
+        "预算未调时 enable 必须仍被拒"
+    );
+
+    // ③ 非法形态：max_rounds 非 u64 loud 拒（负数/字符串都不静默纠偏）。
+    for bad in [serde_json::json!(-1), serde_json::json!("512")] {
+        let err = GoalsHandler
+            .handle_cmd(
+                "update",
+                Some(serde_json::json!({"id": "G1", "content": "x", "max_rounds": bad})),
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("max_rounds"), "unexpected: {err}");
+    }
+
+    // ④ 调大预算 → enable 解锁成功（状态 active + 注记清空）。
+    GoalsHandler
+        .handle_cmd(
+            "update",
+            Some(serde_json::json!({"id": "G1", "content": "修正后的目标", "max_rounds": 512})),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let e = &nemesis_goals::load_registry(&ws).unwrap()[0];
+    assert_eq!(e.max_rounds, 512);
+    let out = GoalsHandler
+        .handle_cmd("enable", Some(serde_json::json!({"id": "G1"})), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["status"].as_str(), Some("active"));
+    assert_eq!(out["blocked_code"], serde_json::Value::Null);
+
+    // ⑤ 0=不限 同样构成有效解锁。
+    nemesis_goals::update_registry(&ws, |entries| {
+        let e = entries.iter_mut().find(|e| e.id == "G1").unwrap();
+        e.status = nemesis_goals::GoalStatus::Blocked;
+        e.blocked_code = Some("round-limit".to_string());
+        e.blocked_message = Some("轮数预算耗尽（512/512 轮）".to_string());
+        e.max_rounds = 512;
+        e.rounds_used = 512;
+        Ok(())
+    })
+    .unwrap();
+    GoalsHandler
+        .handle_cmd(
+            "update",
+            Some(serde_json::json!({"id": "G1", "content": "修正后的目标", "max_rounds": 0})),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let out = GoalsHandler
+        .handle_cmd("enable", Some(serde_json::json!({"id": "G1"})), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["status"].as_str(), Some("active"), "0=不限必须放行");
+}
+
+#[tokio::test]
+async fn update_md_write_failure_leaves_registry_untouched() {
+    // BUG-20261217-006（BUG-20261124-037 同族，update 臂）：goal.md 写
+    // 失败时注册表不得落「已更新」谎报——内容先于登记（md 写在
+    // update_registry 闭包内、字段更新之前），闭包 Err = 整表放弃。
+    // 旧行为先 updated_at_ms 再写文件：写失败后时间戳前进、内容仍旧文，
+    // 同批 max_rounds 修改静默丢失。突变验证：把 write_goal_md 挪回
+    // 字段更新之后本测必红。
+    let home = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(home.path());
+    let _g = isolate(home.path(), SESSION_KEY);
+    create_goal(&ctx, "bench-goal-a").await.unwrap();
+    let ws = home.path().join("workspace");
+    // 注入：goal.md 写失败（update 面独有约束——目标文件已存在，无法用
+    // create 面的大小写碰撞目录形态；此处把目标路径替换成同名目录，
+    // write_file_atomic 的 rename 落目录路径 Windows/unix 同型必败）。
+    let md_path = nemesis_goals::goal_md_path(&ws, "G1");
+    std::fs::remove_file(&md_path).unwrap();
+    std::fs::create_dir(&md_path).unwrap();
+    let before = nemesis_goals::load_registry(&ws).unwrap()[0].clone();
+    let err = GoalsHandler
+        .handle_cmd(
+            "update",
+            Some(serde_json::json!({
+                "id": "G1",
+                "content": "修正后的目标",
+                "max_rounds": 512,
+            })),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("goal.md"), "unexpected: {err}");
+    let after = &nemesis_goals::load_registry(&ws).unwrap()[0];
+    assert_eq!(
+        after.updated_at_ms, before.updated_at_ms,
+        "md 写失败后注册表不得落「已更新」谎报（时间戳前进）"
+    );
+    assert_eq!(
+        after.max_rounds, before.max_rounds,
+        "同批 max_rounds 修改不得静默半落"
+    );
+    assert_eq!(after.status, before.status);
+    // 解除注入（同名目录摘除；原内容已被注入替换，恢复段重验写通路）。
+    std::fs::remove_dir(&md_path).unwrap();
+    // 恢复后 update 正常（content + max_rounds 都生效）。
+    GoalsHandler
+        .handle_cmd(
+            "update",
+            Some(serde_json::json!({
+                "id": "G1",
+                "content": "修正后的目标",
+                "max_rounds": 512,
+            })),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let e = &nemesis_goals::load_registry(&ws).unwrap()[0];
+    assert_eq!(e.max_rounds, 512);
+    assert_eq!(
+        nemesis_goals::read_goal_md(&ws, "G1").unwrap().as_deref(),
+        Some("修正后的目标")
+    );
 }
 
 #[tokio::test]

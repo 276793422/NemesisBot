@@ -88,6 +88,8 @@ fn goal_md_write_read_missing() {
 #[test]
 fn evals_append_and_tail() {
     let (_d, ws) = tmp_ws();
+    // BUG-20261217-005 起 append_eval 有注册表在场检查——先注册。
+    save_registry(&ws, &[mk_entry("G1", GoalStatus::Active)]).unwrap();
     assert!(read_evals_tail(&ws, "G1", 10).is_empty());
     for i in 0..5u64 {
         append_eval(
@@ -119,6 +121,8 @@ fn alloc_id_monotonic() {
     assert_eq!(alloc_id(&ws).unwrap(), "G1");
     std::fs::create_dir_all(goals_dir(&ws)).unwrap();
     write_goal_md(&ws, "G1", "a").unwrap();
+    // BUG-20261217-005 起 append_eval 有注册表在场检查——先注册 G3。
+    save_registry(&ws, &[mk_entry("G3", GoalStatus::Active)]).unwrap();
     append_eval(
         &ws,
         "G3",
@@ -250,6 +254,8 @@ fn bom_prefixed_goal_md_content_is_stripped() {
 #[test]
 fn bom_prefixed_evals_first_line_not_dropped() {
     let (_d, ws) = tmp_ws();
+    // BUG-20261217-005 起 append_eval 有注册表在场检查——先注册。
+    save_registry(&ws, &[mk_entry("G1", GoalStatus::Active)]).unwrap();
     for i in 0..2u64 {
         append_eval(
             &ws,
@@ -272,4 +278,44 @@ fn bom_prefixed_evals_first_line_not_dropped() {
     let tail = read_evals_tail(&ws, "G1", 10);
     assert_eq!(tail.len(), 2, "BOM 前缀不得吞掉 jsonl 首条评估记录");
     assert_eq!(tail[0].round, 1);
+}
+
+// BUG-20261217-005 回归锁：评估窗口（分钟级 LLM）内人 delete 后，迟到的
+// 评估留痕不得复活孤儿台账——remove_goal 三清已删 evals.jsonl，盲 append
+// 会在盘上重建孤儿文件（Dashboard evals 查询有在场检查不展示，残留只误导
+// 审计）。突变验证：摘掉 append_eval 开头的在场检查本测必红（Err 臂变
+// unwrap panic / exists 臂变 true）。
+#[test]
+fn orphan_append_eval_rejected() {
+    let (_d, ws) = tmp_ws();
+    let rec = EvalRecord {
+        at_ms: 1,
+        round: 1,
+        verdict: "continue".to_string(),
+        gap: None,
+        model: "m".to_string(),
+        duration_ms: 1,
+        raw_excerpt: String::new(),
+    };
+    // 未注册 id：拒绝 + 不落任何文件
+    let err = append_eval(&ws, "G1", &rec).unwrap_err();
+    assert!(err.contains("not in registry"), "不在场必须诚实拒绝: {err}");
+    assert!(
+        !goals_dir(&ws).join("G1.evals.jsonl").exists(),
+        "被拒的 append 不得创建孤儿台账文件"
+    );
+    // 注册 → append 成功 → 人 delete（三清）→ 迟到 append 拒绝且不复活文件
+    save_registry(&ws, &[mk_entry("G2", GoalStatus::Active)]).unwrap();
+    append_eval(&ws, "G2", &rec).unwrap();
+    remove_goal(&ws, "G2").unwrap();
+    assert!(!goals_dir(&ws).join("G2.evals.jsonl").exists());
+    let err = append_eval(&ws, "G2", &rec).unwrap_err();
+    assert!(
+        err.contains("not in registry"),
+        "删除后的迟到留痕必须拒绝: {err}"
+    );
+    assert!(
+        !goals_dir(&ws).join("G2.evals.jsonl").exists(),
+        "迟到留痕不得复活已三清的台账文件"
+    );
 }

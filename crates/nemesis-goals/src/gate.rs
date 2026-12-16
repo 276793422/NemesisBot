@@ -42,17 +42,62 @@ pub fn transition_allowed(from: GoalStatus, to: GoalStatus) -> bool {
 
 /// 预算判定：耗尽返回 Some((code, message))——本轮**跳过评估**直接停车
 /// （不猜 CONTINUE，D-Q10）。None = 继续评估。
+///
+/// BUG-20261217-001③：旧文案「人工评估后 enable 解锁或调整预算」把两步
+/// 写成并列可选——实际语义是「调整预算**之后** enable 才有效」（enable
+/// 只翻状态不碰 rounds_used，预算不调直接 enable = 下一 turn 评估闸再停
+/// 回 blocked，空操作死胡同），人按旧文案只点 enable 会原地打转。
 pub fn budget_block_reason(entry: &GoalEntry) -> Option<(String, String)> {
     if entry.max_rounds > 0 && entry.rounds_used >= entry.max_rounds {
         return Some((
             "round-limit".to_string(),
             format!(
-                "轮数预算耗尽（{}/{} 轮），评估闸停车；人工评估后 enable 解锁或调整预算",
+                "轮数预算耗尽（{}/{} 轮），评估闸停车；请先编辑目标调整轮数预算（0=不限）再 enable 解锁——预算仍耗尽时 enable 会被拒绝",
                 entry.rounds_used, entry.max_rounds
             ),
         ));
     }
     None
+}
+
+/// ToolStarted/ToolFinished 事件是否值得登记为本轮评估材料
+/// （BUG-20261217-002）。`subagent:`（turn.rs 每次新 uuid 的临时实例键）
+/// 与 `cluster_rpc:`（集群 worker 会话键）两族永无 outbound 终局帧（子代
+/// 理 run_detached 无 outbound_tx；worker 走 peer_chat 回调链路）→
+/// evaluate 对这些键永不触发 → 入口消费永不上门 = 每条目 ≤30 条 KB 级
+/// 预览只进不出，长驻进程无界增长（BUG-20261116-001 同族）。登记面直接
+/// 过滤：这些键也永远绑不了 goal（材料消费只看 Active goal 绑定的会话
+/// 键），过滤零信息损失。
+pub fn should_record_tool_event(session_key: &str) -> bool {
+    !session_key.starts_with("subagent:") && !session_key.starts_with("cluster_rpc:")
+}
+
+/// 剥思考块（BUG-20261217 理论风险 T1 消除②）：恒思考模型（glm-5 族
+/// 先例——cc-switch 后端无视 thinking:disabled）的评估输出可能带
+/// `<think>…</think>` 块；max_tokens 截断后常见形态 = 思考占满预算只剩
+/// 半截思考，真 JSON 在更早位置也可能被思考内 `{`/`}` 污染首尾定位。
+/// 已闭合块整块剥除；**未闭合** `<think>`（截断形态）= 从标签处剥到
+/// 结尾（思考已烧掉全部输出预算，其后不可能有 verdict）。
+pub fn strip_think_blocks(raw: &str) -> String {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        match rest.find(OPEN) {
+            None => {
+                out.push_str(rest);
+                return out;
+            }
+            Some(i) => {
+                out.push_str(&rest[..i]);
+                match rest[i + OPEN.len()..].find(CLOSE) {
+                    Some(rel) => rest = &rest[i + OPEN.len() + rel + CLOSE.len()..],
+                    None => return out,
+                }
+            }
+        }
+    }
 }
 
 /// 单次工具调用的评估材料（引擎从 ToolStarted/ToolFinished 事件按 call_id
@@ -131,10 +176,12 @@ pub fn build_eval_prompt(
     )
 }
 
-/// 解析评估输出（宽松：剥 markdown 围栏后取首个 `{` 到末个 `}`；verdict
-/// 大小写不敏感；gap 缺省 None）。解析失败 = Err（调用方重试后停车）。
+/// 解析评估输出（宽松：先剥思考块（[`strip_think_blocks`]，恒思考模型
+/// 截断形态），再剥 markdown 围栏后取首个 `{` 到末个 `}`；verdict 大小写
+/// 不敏感；gap 缺省 None）。解析失败 = Err（调用方重试后停车）。
 pub fn parse_verdict(raw: &str) -> Result<(EvalVerdict, Option<String>), String> {
-    let body = raw.trim();
+    let stripped = strip_think_blocks(raw);
+    let body = stripped.trim();
     let body = body
         .strip_prefix("```json")
         .or_else(|| body.strip_prefix("```"))

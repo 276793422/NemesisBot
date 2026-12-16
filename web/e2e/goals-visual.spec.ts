@@ -169,6 +169,11 @@ test('goals 视觉自测：空态/四态列表/blocked 红卡详情/编辑形态
   await page.locator('[data-testid="detail-content"]').waitFor({ state: 'visible' })
   await page.locator('[data-testid="edit-btn"]').click()
   await page.locator('[data-testid="edit-content"]').waitFor({ state: 'visible' })
+  // 预算输入框（BUG-20261217-001）：预填当前 max_rounds，可改为 0=不限
+  const maxRoundsInput = page.locator('[data-testid="edit-max-rounds"]')
+  await expect(maxRoundsInput).toBeVisible()
+  await expect(maxRoundsInput).toHaveValue('256')
+  await maxRoundsInput.fill('512')
   await page.screenshot({ path: path.join(SHOT_DIR, '4-goals-edit-form.png'), fullPage: true })
   // 收起编辑（取消按钮无 testid——creating/editing 互斥保证任一时刻仅一个「取消」在 DOM）
   await page.getByRole('button', { name: '取消' }).click()

@@ -2,7 +2,8 @@
 
 use crate::gate::{
     budget_block_reason, build_eval_prompt, build_round_message, fence_denial, parse_verdict,
-    should_eval_on_outbound, transition_allowed, ToolCallMaterial,
+    should_eval_on_outbound, should_record_tool_event, strip_think_blocks, transition_allowed,
+    ToolCallMaterial,
 };
 use crate::state::{EvalVerdict, GoalCreatedBy, GoalEntry, GoalStatus};
 
@@ -70,6 +71,12 @@ fn budget_exhaustion_and_unlimited() {
     let (code, msg) = budget_block_reason(&entry(GoalStatus::Active, 3, 3)).unwrap();
     assert_eq!(code, "round-limit");
     assert!(msg.contains("3/3"));
+    // BUG-20261217-001：文案必须自指解锁路径（旧文案只报耗尽，enable
+    // 无效 = 死胡同——新文案明示「先编辑调预算再 enable」）。
+    assert!(
+        msg.contains("调整轮数预算") && msg.contains("enable"),
+        "停车文案必须给出解锁二步形态（编辑预算 → enable）：{msg}"
+    );
     // 超限（防御性）
     assert!(budget_block_reason(&entry(GoalStatus::Active, 3, 5)).is_some());
     // 0 = 不限
@@ -211,4 +218,78 @@ fn fence_protection_matrix() {
     // config/ 下非注册表路径照旧放行
     assert!(fence_denial("config/notes.txt", &agent).is_none());
     assert!(fence_denial("config/sub/x.md", &agent).is_none());
+}
+
+// ============================================================
+// T1②：parse_verdict 前剥 `<think>` 块（恒思考模型适配）
+// ============================================================
+
+/// 恒思考模型（glm-5 族先例：后端无视 thinking:disabled）的评估输出
+/// 带 `<think>…</think>` 包裹；旧 parse_verdict 在「先 JSON 找 { 再贪
+/// 心配 }」的杂讯容忍下可碰巧落解，但思考内容含 `}` 时贪心配对取到
+/// 思考尾部 = 解析错位假失败。剥离是确定性根修：闭合块整块剥除、
+/// 未闭合（max_tokens 截断形态）从标签处剥到结尾。
+#[test]
+fn strip_think_blocks_matrix() {
+    // 已闭合块：整块剥除，前后 JSON 保留
+    assert_eq!(
+        strip_think_blocks("<think>推理过程 { 带花括号 } </think>{\"verdict\":\"DONE\"}"),
+        "{\"verdict\":\"DONE\"}"
+    );
+    // 前置闭合块
+    assert_eq!(
+        strip_think_blocks("{\"verdict\":\"DONE\"}<think>尾部思考</think>"),
+        "{\"verdict\":\"DONE\"}"
+    );
+    // 未闭合（截断形态）：从标签处剥到结尾
+    assert_eq!(
+        strip_think_blocks("{\"verdict\":\"DONE\"}<think>思考被截断…"),
+        "{\"verdict\":\"DONE\"}"
+    );
+    // 多块：全部剥除
+    assert_eq!(
+        strip_think_blocks("<think>a</think>{\"verdict\":\"DONE\"}<think>b</think>"),
+        "{\"verdict\":\"DONE\"}"
+    );
+    // 无 think 块 = 原样
+    assert_eq!(
+        strip_think_blocks("{\"verdict\":\"DONE\"}"),
+        "{\"verdict\":\"DONE\"}"
+    );
+}
+
+/// parse_verdict 全链路：think 包裹的 verdict 必须落解（含块内伪 JSON
+/// 污染定位——块内 `}` 会把旧贪心配对骗到错误闭合点）。
+#[test]
+fn parse_verdict_strips_think_wrapped_output() {
+    // 闭合块包裹 + 块内花括号污染（旧贪心配对在此形态解出错位）
+    let r = parse_verdict(
+        "<think>先看目标：验收是「测试全绿」；本轮输出 { 有杂讯 } 继续推理…</think>\n{\"verdict\":\"CONTINUE\",\"gap\":\"缺回归测试\"}",
+    )
+    .unwrap();
+    assert_eq!(r.0, EvalVerdict::Continue);
+    assert_eq!(r.1.as_deref(), Some("缺回归测试"));
+    // 截断形态（max_tokens 吃光 = verdict JSON 缺席）仍诚实失败，不猜
+    assert!(parse_verdict("<think>思考吃光预算被截断，verdict 从未输出…").is_err());
+}
+
+// ============================================================
+// BUG-20261217-002：工具事件登记过滤矩阵
+// ============================================================
+
+/// 两族会话键（subagent:/cluster_rpc:）永无 outbound 终局帧 → evaluate
+/// 永不触发 → 登记条目永无消费点 = 无界增长。`agent:` 族照常登记。
+#[test]
+fn tool_event_recording_filter_matrix() {
+    assert!(!should_record_tool_event("subagent:abc-123"));
+    assert!(!should_record_tool_event("cluster_rpc:Node-B/task-9"));
+    // 正常形态照常
+    assert!(should_record_tool_event("agent:main:session:s1"));
+    assert!(should_record_tool_event("agent:proj:session:fix-login"));
+    // 前缀必须在头部（含子串不算）
+    assert!(should_record_tool_event("agent:main:session:subagent:like"));
+    // 边角：裸前缀与空串
+    assert!(!should_record_tool_event("subagent:"));
+    assert!(!should_record_tool_event("cluster_rpc:"));
+    assert!(should_record_tool_event(""));
 }
