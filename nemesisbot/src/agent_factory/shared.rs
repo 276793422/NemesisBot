@@ -54,16 +54,21 @@ pub(super) fn build_route_resolver(cfg: &nemesis_config::Config) -> nemesis_rout
 /// `nemesis_providers::fallback_provider::assemble_fallback_chain`——运行
 /// 期热切路径（nemesis-web models handler）同源消费，两条路径不漂移。
 /// `fallback_to` 缺失/全不可用 → 原样返回主 provider（行为与现状字节一致）。
-pub(super) fn wrap_fallback_chain(
+/// BUG-20261216-023 起 pub(crate)：run.rs `--model` 覆盖与项目 loop 热换
+/// 两处换装路径同源接线（此前只有启动装配一处包链）。
+pub(crate) fn wrap_fallback_chain(
     cfg: &nemesis_config::Config,
     model_name: &str,
     workspace: &std::path::Path,
     primary: Arc<dyn nemesis_providers::router::LLMProvider>,
 ) -> Arc<dyn nemesis_providers::router::LLMProvider> {
+    // BUG-20261216-023：条目查找与查找族口径对齐（get_model_by_model_name
+    // 六层：model_name 精确 → model 字段精确 → CI 两层 → bare-suffix 两层）
+    // ——旧实现只认 model_name 精确相等，resolver 合法的 model-only 条目
+    // （手写 config 形态，无 model_name 键）静默丢链。
     let fallback_aliases: Vec<String> = cfg
-        .model_list
-        .iter()
-        .find(|m| m.model_name == model_name)
+        .get_model_by_model_name(model_name)
+        .ok()
         .and_then(|m| m.extra.get("fallback_to"))
         .and_then(|v| v.as_array())
         .map(|arr| {

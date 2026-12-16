@@ -457,6 +457,16 @@ pub async fn run(
         let provider: Arc<dyn nemesis_providers::router::LLMProvider> =
             nemesis_providers::factory::create_provider(&factory_cfg)
                 .map_err(|e| anyhow::anyhow!("failed to create provider: {}", e))?;
+        // BUG-20261216-023：--model 覆盖与启动装配/热切同源——被选模型的
+        // `fallback_to` 链同点包装。此前裸 provider 直接换装，把启动装配
+        // 刚建好的链整个顶掉（实机实证：链装好 chain_length=2，--model
+        // 换装后主级失败零轮转直落终局错误）。
+        let provider = crate::agent_factory::wrap_fallback_chain(
+            &cfg,
+            &resolution.model_name,
+            &workspace_dir,
+            provider,
+        );
         let adapter = nemesis_web::ProviderAdapter::new(provider, resolution.model_name.clone());
         agent_loop.set_provider_and_model(Arc::new(adapter), resolution.model_name.clone());
     }

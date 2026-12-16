@@ -1175,6 +1175,15 @@ impl ProjectLoopManager {
                     continue;
                 }
             };
+            // BUG-20261216-023：项目 loop 热换与主 loop 热切/启动装配同源
+            // ——`fallback_to` 链同点包装（set_default 尾部 bridge 必经此
+            // 路径；裸 provider 换装 = 项目 loop 链静默消失）。
+            let provider = crate::agent_factory::wrap_fallback_chain(
+                &cfg,
+                &resolution.model_name,
+                &workspace,
+                provider,
+            );
             let adapter = Arc::new(nemesis_web::llm_bridge::ProviderAdapter::new(
                 provider,
                 resolution.model_name.clone(),

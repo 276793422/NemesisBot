@@ -107,3 +107,31 @@ fn mixed_aliases_keep_usable_level() {
         "usable level should still wrap"
     );
 }
+
+/// BUG-20261216-023：model-only 条目（无 model_name 键，手写 config 合法
+/// 形态——resolve_model_config/get_model_by_model_name 查找族都认）的
+/// `fallback_to` 不再静默丢链。旧实现只认 `model_name == ref` 精确相等
+/// → 查不到条目 → 链静默消失（实机红：链装好的启动装配被 --model 裸
+/// 换装顶掉 + model-only 条目零链两层缺陷）。修复 = 查找走
+/// get_model_by_model_name 六层（bare-suffix 层命中 model-only 条目）。
+#[test]
+fn model_only_entry_still_wraps_bug_20261216_023() {
+    let mut m = nemesis_config::ModelConfig {
+        // model_name 留空（手写形态）：字段缺省 ""，查找只可能靠
+        // model 字段层 / bare-suffix 层命中。
+        model_name: String::new(),
+        model: "test/m-x".to_string(),
+        api_base: DEAD_BASE.to_string(),
+        api_key: "test-key".to_string(),
+        ..Default::default()
+    };
+    m.extra = fallback_to_extra(&["m-y"]);
+    let cfg = cfg_with_model_list(vec![m, plain_entry("m-y")]);
+    let primary = dummy_provider();
+    // 查找 ref = 去前缀解析名（与生产调用点一致：resolution.model_name）。
+    let out = wrap_fallback_chain(&cfg, "m-x", std::path::Path::new("."), primary.clone());
+    assert!(
+        !Arc::ptr_eq(&primary, &out),
+        "model-only entry (no model_name key) must still wrap its fallback_to chain"
+    );
+}

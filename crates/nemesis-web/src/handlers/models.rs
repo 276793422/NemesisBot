@@ -1338,10 +1338,13 @@ impl ModelsHandler {
         let Ok(typed) = serde_json::from_value::<nemesis_config::Config>(raw_cfg.clone()) else {
             return primary;
         };
+        // BUG-20261216-023：条目查找与查找族口径对齐
+        //（get_model_by_model_name 六层）——旧实现只认 model_name 精确相等，
+        // resolver 合法的 model-only 条目静默丢链（与 agent_factory
+        // wrap_fallback_chain 同批修正）。
         let aliases: Vec<String> = typed
-            .model_list
-            .iter()
-            .find(|m| m.model_name == name)
+            .get_model_by_model_name(name)
+            .ok()
             .and_then(|m| m.extra.get("fallback_to"))
             .and_then(|v| v.as_array())
             .map(|arr| {

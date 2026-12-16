@@ -266,7 +266,10 @@ pub fn build_agent_loop_from_spec(
             // 热换（重建保项目语境）——钉扎具体 provider。（判别式用
             // loop_origin 宿主形态标识，不用 agent_home——项目镜像记录
             // 缺位时 agent_home 也是 None，歧义。）
-            provider
+            // BUG-20261216-023：初装与热换同源——钉扎前先包 `fallback_to`
+            // 链（热换臂 reload_providers 同批已修；初装裸钉 = 首次
+            // set_default 前项目 loop 无链）。
+            crate::agent_factory::wrap_fallback_chain(&cfg, &model_name, &project_dir, provider)
         } else {
             // BUG-20261212-105：记录 loop（selfbuilt）模型热切漏臂——provider
             // 装配期钉死，统一默认槽跟随不到（AGENTS bridge 无 reload 通路）。
