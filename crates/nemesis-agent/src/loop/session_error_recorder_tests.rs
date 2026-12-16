@@ -16,8 +16,26 @@ use crate::image_attach::LlmImage;
 use crate::types::{ChatOptions, ToolDefinition, ToolFunctionDef};
 
 fn temp_dir(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "nb-se-recorder-{}-{}-{}",
+    // CI 宿主 VM 周期性清扫 %TEMP%，活跃用例目录瞬灭 → read_lines
+    // NotFound（家族档案 botservice-tempdir-instant-death-family；
+    // nemesis-services test_util 同款锚修）。target/ 树运行期无外部
+    // 清扫者，tempdir 一律锚 target/tmp/<crate>-tests；base 不可写
+    // 理论外回落系统 TEMP。
+    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/tmp/nemesis-agent-tests");
+    if std::fs::create_dir_all(&base).is_err() {
+        return std::env::temp_dir().join(format!(
+            "nb-se-recorder-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    }
+    base.join(format!(
+        "{}-{}-{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()
@@ -27,9 +45,12 @@ fn temp_dir(tag: &str) -> PathBuf {
     ))
 }
 
+fn today_day() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
 fn today_file(dir: &std::path::Path) -> PathBuf {
-    let day = chrono::Local::now().format("%Y-%m-%d").to_string();
-    dir.join(format!("{}.jsonl", day))
+    dir.join(format!("{}.jsonl", today_day()))
 }
 
 fn read_lines(dir: &std::path::Path) -> Vec<serde_json::Value> {
@@ -385,20 +406,13 @@ fn plant_line(dir: &std::path::Path, day: &str, sid: Option<&str>, trace: &str) 
 #[test]
 fn forget_session_removes_target_keeps_others() {
     let dir = temp_dir("forget-mixed");
-    plant_line(
-        &dir,
-        "2026-12-15",
-        Some("agent:main:session:s-del"),
-        "t-del",
-    );
-    plant_line(
-        &dir,
-        "2026-12-15",
-        Some("agent:main:session:s-keep"),
-        "t-keep",
-    );
+    // 手编种植必须落「今日」文件（read_lines 走 today_file）——硬编码
+    // 日期是日期炸弹（写作日 2026-12-15，UTC/CST 翻日后恒 NotFound）。
+    let day = today_day();
+    plant_line(&dir, &day, Some("agent:main:session:s-del"), "t-del");
+    plant_line(&dir, &day, Some("agent:main:session:s-keep"), "t-keep");
     // outcome 行无 sid（trace_id 关联）——不得被误删
-    plant_line(&dir, "2026-12-15", None, "t-keep");
+    plant_line(&dir, &day, None, "t-keep");
 
     let removed = SessionErrorRecorder::forget_session_in(&dir, "agent:main:session:s-del");
     assert_eq!(removed, 1, "只删目标 sid 的行");
@@ -468,21 +482,14 @@ fn forget_session_drops_outcome_lines_via_trace_id() {
     let dir = temp_dir("forget-outcome");
     std::fs::create_dir_all(&dir).unwrap();
     let key = "agent:main:session:s-del";
+    // 手编种植落「今日」文件（同 404 测试：硬编码日期=日期炸弹）。
+    let day = today_day();
+    let day_file = dir.join(format!("{}.jsonl", day));
     // occurrence（带 sid）+ outcome（无 sid，trace_id 内嵌键）
-    plant_line(
-        &dir,
-        "2026-12-15",
-        Some(key),
-        &format!("{key}-1797330159328565600"),
-    );
-    plant_line(
-        &dir,
-        "2026-12-15",
-        None,
-        &format!("{key}-1797330159328565600"),
-    );
+    plant_line(&dir, &day, Some(key), &format!("{key}-1797330159328565600"));
+    plant_line(&dir, &day, None, &format!("{key}-1797330159328565600"));
     // 补 outcome 专属字段（plant_line 落的是 occurrence 形态，这里重写为 outcome 形态）
-    let lines: Vec<String> = std::fs::read_to_string(dir.join("2026-12-15.jsonl"))
+    let lines: Vec<String> = std::fs::read_to_string(&day_file)
         .unwrap()
         .lines()
         .map(|l| l.to_string())
@@ -504,9 +511,9 @@ fn forget_session_drops_outcome_lines_via_trace_id() {
         }
         body.push('\n');
     }
-    std::fs::write(dir.join("2026-12-15.jsonl"), body).unwrap();
+    std::fs::write(&day_file, body).unwrap();
     // 别家 outcome（trace_id 不含目标键）幸存
-    plant_line(&dir, "2026-12-15", None, "agent:main:session:s-other-999");
+    plant_line(&dir, &day, None, "agent:main:session:s-other-999");
 
     let removed = SessionErrorRecorder::forget_session_in(&dir, key);
     assert_eq!(removed, 2, "occurrence + outcome 两行同清");
