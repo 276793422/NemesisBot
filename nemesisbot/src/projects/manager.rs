@@ -283,7 +283,7 @@ impl ProjectLoopManager {
         // （P1-2） 孤儿组老化：先 sweep 再 spawn——超 TTL
         // （默认 7 天，projects.orphan_ttl_secs；0=关）的缺失目录条目自动
         // 解除分组，不再为死项目建 loop。与手动移除同语义：会话数据与项目
-        // 目录内文件零删除（会话落「已移除」灰组），重新注册同名项目自动
+        // 目录内文件零删除（会话落「已移除」灰组），重新注册同路径项目自动
         // 重新收编。老化条目此刻必然未 spawn（sweep 在全部 spawn 之前），
         // 无 loop 可停，只清 agents 镜像（与 bridge remove 同款防幽灵）。
         match registry::sweep_missing_projects(&self.registry_path, self.orphan_ttl_secs()) {
@@ -301,7 +301,7 @@ impl ProjectLoopManager {
                         id = %e.id,
                         name = %e.name,
                         path = %e.path.display(),
-                        "[ProjectLoops] 项目目录持续缺失超 TTL，已自动解除分组（会话数据未删除；重新注册同名项目可重新收编）"
+                        "[ProjectLoops] 项目目录持续缺失超 TTL，已自动解除分组（会话数据未删除；重新注册同路径项目可重新收编）"
                     );
                     if let Some(mgr) = crate::agents::manager()
                         && let Err(err) = mgr.remove_project_mirror(&e.id)
@@ -597,6 +597,58 @@ impl ProjectLoopManager {
         );
         self.remember_session(session_key, &entry.id);
         Ok(entry)
+    }
+
+    /// 重新收编（BUG-20261216-018）：「同名再注册自动收编」此前只有文案
+    /// 承诺（老化 warn 文本 / registry 注释 / remove 保留绑定注释），无
+    /// 任何实现消费点——重注册产生**新 pid**，旧绑定 owner_of 恒指死 pid，
+    /// 会话永久 unroutable（诚实报错循环），delete_sessions 级联也回捞
+    /// 不到（sessions_of 按 sidecar project_id 扫描，新 pid 下为空）。
+    /// 修复：create 成功后按 sidecar `project_path` **精确相等**回捞死 pid
+    /// （不在当前注册表）名下会话，走 [`Self::bind_session`] 单一真相重写
+    /// （内存索引 + sidecar）。活项目名下不动（含本 entry 自己）；无匹配
+    /// 零改动；逐会话失败 warn 跳过不阻塞 create 本体。返回收编数。
+    pub fn adopt_orphan_sessions(&self, entry: &ProjectEntry) -> usize {
+        let live: std::collections::HashSet<String> = registry::list_projects(&self.registry_path)
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let dir = nemesis_path::resolve_session_logs_dir_in_workspace(&self.main_workspace);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return 0; // 目录不存在 = 零会话可收编
+        };
+        let want_path = entry.path.to_string_lossy().to_string();
+        let mut adopted = 0usize;
+        for ent in entries.flatten() {
+            let fname = ent.file_name();
+            let Some(stem) = fname.to_str().and_then(|s| s.strip_suffix(".meta.json")) else {
+                continue;
+            };
+            let Ok(data) = std::fs::read_to_string(ent.path()) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) else {
+                continue;
+            };
+            let Some(pid) = v.get("project_id").and_then(|p| p.as_str()) else {
+                continue;
+            };
+            if live.contains(pid) {
+                continue; // 活项目名下不动
+            }
+            let Some(old_path) = v.get("project_path").and_then(|p| p.as_str()) else {
+                continue; // 无 project_path 的旧 sidecar 无法按路径回捞
+            };
+            if old_path != want_path {
+                continue;
+            }
+            let key = session_key_from_stem(stem);
+            match self.bind_session(&key, &entry.id) {
+                Ok(_) => adopted += 1,
+                Err(e) => warn!(key = %key, "[ProjectLoops] 重新收编失败（跳过）: {e}"),
+            }
+        }
+        adopted
     }
 
     /// 取运行中项目 loop 的 Arc（项目调度 / WSAPI 消费）。
@@ -1194,6 +1246,18 @@ impl nemesis_web::handlers::projects::ProjectsBridge for ProjectLoopManager {
         )
         .map_err(|e| format!("{e:#}"))?;
         self.spawn_project(&entry)?;
+        // BUG-20261216-018：重注册同路径项目时重新收编死 pid 名下灰组会话
+        // （此前「同名再注册自动收编」只有文案承诺无实现——旧绑定 owner_of
+        // 恒指死 pid，会话永久 unroutable）。
+        let adopted = self.adopt_orphan_sessions(&entry);
+        if adopted > 0 {
+            info!(
+                id = %entry.id,
+                name = %entry.name,
+                adopted,
+                "[ProjectLoops] 重注册同路径项目：已重新收编 {adopted} 个灰组会话"
+            );
+        }
         Ok(nemesis_web::handlers::projects::ProjectInfo {
             running: true,
             id: entry.id,

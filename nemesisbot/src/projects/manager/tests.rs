@@ -644,7 +644,7 @@ async fn bind_and_forget_session_roundtrip_with_sidecar() {
 /// remove 后归属保留契约（数据契约审计钉死；曾与 CLAUDE.md
 /// 旧表述「owner_of 回 None」相悖——旧表述错误）：remove 只摘 registry
 /// 条目 + stop loop，**索引与 sidecar 的 project 字段刻意保留**——前端
-/// 「已移除」灰组派生（session.projectId 不在 projects 列表）与同名再
+/// 「已移除」灰组派生（session.projectId 不在 projects 列表）与同路径再
 /// 注册自动收编都依赖它；owner_of 仍回 Some(pid)，可用性闸在消费方
 /// （loop_for_session=None → resolve_session_loop 诚实报错）。若误清
 /// 绑定，已移除项目的会话会被静默路由进主 loop（工作区边界错位）。
@@ -766,6 +766,71 @@ async fn remove_project_cleans_agent_mirror_record() {
             .all(|r| r.project_id.as_deref() != Some(entry.id.as_str())),
         "remove 后：项目镜像记录必须同步摘除（孤儿投影=幽灵记录+无主 home）"
     );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261216-018：重注册同路径项目 = 重新收编死 pid 名下会话
+// ---------------------------------------------------------------------------
+
+/// 「同名再注册自动收编」此前只有文案承诺（老化 warn 文本 / registry 注释 /
+/// remove 保留绑定注释），无任何实现消费点：重注册产生**新 pid**，旧绑定
+/// owner_of 恒指死 pid → 会话永久 unroutable（诚实报错循环），且
+/// delete_sessions 级联也回捞不到（sessions_of 按 sidecar project_id 扫描，
+/// 新 pid 下为空）。修复 = bridge create 成功后按 sidecar project_path
+/// 精确相等回捞**死 pid**（不在当前注册表）名下会话，bind_session 重写
+/// 双真相（内存索引 + sidecar）。
+#[cfg(windows)] // Windows-form（进程级单例重定向依赖 crate::tests 沙箱 home）
+#[tokio::test]
+async fn recreate_same_path_project_adopts_orphan_sessions() {
+    use nemesis_web::handlers::projects::ProjectsBridge as _;
+    let _serial = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let home = crate::tests::singleton_test_home();
+    let main_ws = home.join("workspace");
+    std::fs::create_dir_all(&main_ws).unwrap();
+    let project_dir = home.join("proj_adopt18");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let mgr = manager_for(&home);
+    let dir_str = project_dir.to_str().unwrap();
+
+    let v1 = mgr.create("收编A", dir_str).expect("create v1");
+    let key = "agent:main:session:adopt18";
+    mgr.bind_session(key, &v1.id).expect("bind to v1");
+    assert_eq!(mgr.owner_of(key).as_deref(), Some(v1.id.as_str()));
+
+    mgr.remove(&v1.id).expect("remove v1");
+    assert_eq!(
+        mgr.owner_of(key).as_deref(),
+        Some(v1.id.as_str()),
+        "remove 后绑定刻意保留（灰组语义）"
+    );
+
+    // 重注册同路径 → 新 pid，必须把死 pid 名下会话重新收编。
+    let v2 = mgr.create("收编B", dir_str).expect("create v2 (same path)");
+    assert_ne!(v1.id, v2.id, "重注册产生新 pid（缺陷形态的成因前置）");
+    assert_eq!(
+        mgr.owner_of(key).as_deref(),
+        Some(v2.id.as_str()),
+        "重注册后 owner_of 必须指向新 pid（重新收编，而非永久 unroutable）"
+    );
+    let meta_path = nemesis_path::resolve_session_logs_dir_in_workspace(&main_ws)
+        .join(format!("{}.meta.json", key.replace(':', "_")));
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    assert_eq!(
+        meta["project_id"].as_str(),
+        Some(v2.id.as_str()),
+        "sidecar project_id 必须重写到新 pid（delete_sessions 级联可达）"
+    );
+    let adopted = mgr.sessions_of(&v2.id);
+    assert!(
+        adopted.iter().any(|k| k == key),
+        "sessions_of 必须能看到收编后的会话（级联删除面可达）"
+    );
+
+    // 清理（singleton 共享注册表容量卫生）。
+    let _ = mgr.remove(&v2.id);
 }
 
 // ---------------------------------------------------------------------------
