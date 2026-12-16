@@ -1009,8 +1009,7 @@ fn addr_list_impl() -> Result<String, String> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mail_dkim_keygen(arg: *const c_char) -> *const c_char {
     // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
-    barrier("mail_dkim_keygen", || unsafe { mail_dkim_keygen_impl(arg) })
-        .unwrap_or_else(panic_out)
+    barrier("mail_dkim_keygen", || unsafe { mail_dkim_keygen_impl(arg) }).unwrap_or_else(panic_out)
 }
 
 /// [`mail_dkim_keygen`] 的函数体（屏障壳内调用）。
@@ -1090,7 +1089,9 @@ fn dkim_keygen_impl(arg_json: &str) -> Result<String, String> {
 /// 入参字符串字段：非空即用，否则回落（fallback 亦须非空，否则报错点名字段）。
 fn arg_or_fallback(v: &serde_json::Value, key: &str, fallback: &str) -> Result<String, String> {
     let from_arg = v.get(key).and_then(|x| x.as_str()).map(str::trim);
-    let picked = from_arg.filter(|s| !s.is_empty()).unwrap_or(fallback.trim());
+    let picked = from_arg
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback.trim());
     if picked.is_empty() {
         return Err(format!(
             "缺 {key} 字段且配置 client.dkim.{key} 也为空——先在表单填好再生成"

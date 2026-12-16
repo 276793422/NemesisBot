@@ -2518,6 +2518,191 @@ async fn client_dkim_incomplete_config_fails_loud() {
     assert!(err.contains("必填"), "{err}");
 }
 
+// ---------------------------------------------------------------------------
+// send_mode 发信方式（BUG-20261217-008：前端 direct/relay 语义做实——此前
+// 该键后端零消费，AUTH 恒看 password 非空）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn client_send_mode_resolution_table() {
+    let base = ClientSettings::default();
+    let mode_of = |raw: &str| {
+        crate::client::resolve_send_mode(&ClientSettings {
+            send_mode: raw.into(),
+            ..base.clone()
+        })
+    };
+    use crate::client::ResolvedSendMode as M;
+    assert_eq!(mode_of(""), M::Auto, "缺省 = Auto（存量配置零漂移）");
+    assert_eq!(mode_of("auto"), M::Auto);
+    assert_eq!(mode_of("  DIRECT "), M::Direct, "trim + 大小写不敏感");
+    assert_eq!(mode_of("Relay"), M::Relay);
+    assert_eq!(mode_of("nonsense"), M::Auto, "未知值 WARN 落 Auto");
+}
+
+/// 记录型迷你 SMTP 服务器：逐命令行记录进共享缓冲；AUTH LOGIN 链按
+/// auth_login 的 334/334/235 节奏应答。返回（port, 记录句柄, keep-alive tx）。
+async fn spawn_recording_smtp() -> (
+    u16,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::sync::watch::Sender<bool>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (tx, mut rx) = tokio::sync::watch::channel(false);
+    let seen_cl = seen.clone();
+    tokio::spawn(async move {
+        let (sock, _) = tokio::select! {
+            a = listener.accept() => a.unwrap(),
+            _ = rx.changed() => return,
+        };
+        let (r, mut w) = sock.into_split();
+        let mut r = BufReader::new(r);
+        w.write_all(b"220 mini SMTP ready\r\n").await.unwrap();
+        let mut auth_step = 0usize;
+        loop {
+            let mut l = String::new();
+            if r.read_line(&mut l).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let t = l.trim_end().to_string();
+            seen_cl.lock().unwrap().push(t.clone());
+            if t == "QUIT" {
+                w.write_all(b"221 bye\r\n").await.unwrap();
+                break;
+            }
+            if t == "DATA" {
+                w.write_all(b"354 go\r\n").await.unwrap();
+                loop {
+                    let mut pl = String::new();
+                    if r.read_line(&mut pl).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if pl.trim_end() == "." {
+                        break;
+                    }
+                }
+                w.write_all(b"250 queued\r\n").await.unwrap();
+                continue;
+            }
+            if t == "AUTH LOGIN" {
+                auth_step = 1;
+                w.write_all(b"334 VXNlcm5hbWU6\r\n").await.unwrap();
+                continue;
+            }
+            if auth_step == 1 {
+                auth_step = 2;
+                w.write_all(b"334 UGFzc3dvcmQ6\r\n").await.unwrap();
+                continue;
+            }
+            if auth_step == 2 {
+                auth_step = 0;
+                w.write_all(b"235 ok\r\n").await.unwrap();
+                continue;
+            }
+            w.write_all(b"250 OK\r\n").await.unwrap();
+        }
+    });
+    (port, seen, tx)
+}
+
+#[tokio::test]
+async fn client_send_mode_direct_skips_auth_despite_password() {
+    // 直投语义核心：残留 password 不对 MX 发 AUTH（此前会照发 → 多数 MX
+    // 拒绝/超时发信失败，违背 UI「无需账号密码」声明）。
+    let (port, seen, _tx) = spawn_recording_smtp().await;
+    let st = ClientSettings {
+        enabled: true,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: port,
+        username: "legacy@relay.example".into(),
+        password: "stale-auth-code".into(),
+        from: "bot@my.domain".into(),
+        tls_mode: "plain".into(),
+        send_mode: "direct".into(),
+        ..Default::default()
+    };
+    crate::client::send(&st, "peer@corp.example", "s", "b")
+        .await
+        .expect("直投（残留凭据）应成功且不走 AUTH");
+    let lines = seen.lock().unwrap().clone();
+    assert!(
+        !lines.iter().any(|l| l.starts_with("AUTH")),
+        "直投不得发送 AUTH：{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("MAIL FROM:<bot@my.domain>"))
+    );
+}
+
+#[tokio::test]
+async fn client_send_mode_direct_requires_from() {
+    // 直投无登录账号可回落——from 空（username 也空）= 诚实报错，不发起连接。
+    let st = ClientSettings {
+        enabled: true,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: 1, // 不可能有监听；错误应在校验期而非连接期
+        username: String::new(),
+        from: String::new(),
+        tls_mode: "plain".into(),
+        send_mode: "direct".into(),
+        ..Default::default()
+    };
+    let err = crate::client::send(&st, "peer@corp.example", "s", "b")
+        .await
+        .expect_err("直投缺 from 必须 loud 拒发");
+    assert!(err.contains("直投"), "{err}");
+}
+
+#[tokio::test]
+async fn client_send_mode_relay_requires_credentials() {
+    // 三方中继缺授权码 = 诚实报错（此前静默无 AUTH → 535 才暴露）。
+    let st = ClientSettings {
+        enabled: true,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: 1,
+        username: "u@qq.com".into(),
+        password: String::new(),
+        from: "u@qq.com".into(),
+        tls_mode: "plain".into(),
+        send_mode: "relay".into(),
+        ..Default::default()
+    };
+    let err = crate::client::send(&st, "peer@corp.example", "s", "b")
+        .await
+        .expect_err("relay 缺凭据必须 loud 拒发");
+    assert!(err.contains("授权码"), "{err}");
+}
+
+#[tokio::test]
+async fn client_send_mode_auto_legacy_password_still_auths() {
+    // 兼容钉（存量零漂移）：send_mode 键缺席（Auto）+ password 非空
+    // = AUTH LOGIN 照发——BUG-20261217-008 修复不得改变存量 relay 行为。
+    let (port, seen, _tx) = spawn_recording_smtp().await;
+    let st = ClientSettings {
+        enabled: true,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: port,
+        username: "u@qq.com".into(),
+        password: "auth-code".into(),
+        from: "u@qq.com".into(),
+        tls_mode: "plain".into(),
+        send_mode: String::new(), // 存量配置无此键
+        ..Default::default()
+    };
+    crate::client::send(&st, "peer@corp.example", "s", "b")
+        .await
+        .expect("Auto + password 存量行为不变");
+    let lines = seen.lock().unwrap().clone();
+    assert!(
+        lines.iter().any(|l| l == "AUTH LOGIN"),
+        "Auto（键缺席）+ password 应照发 AUTH LOGIN：{lines:?}"
+    );
+}
+
 #[tokio::test]
 async fn smtp_banner_name_configurable_and_default_fallback() {
     // 定制名：greeting 与 EHLO 应答都带。
@@ -2536,12 +2721,16 @@ async fn smtp_banner_name_configurable_and_default_fallback() {
     .await;
     let (mut r, mut w) = smtp_session(port).await;
     assert!(
-        recv_line(&mut r).await.starts_with("220 mail.corp.example SMTP ready"),
+        recv_line(&mut r)
+            .await
+            .starts_with("220 mail.corp.example SMTP ready"),
         "greeting 带定制服务端名"
     );
     send_line(&mut w, "EHLO tester").await;
     assert!(
-        recv_line(&mut r).await.starts_with("250-mail.corp.example Hello"),
+        recv_line(&mut r)
+            .await
+            .starts_with("250-mail.corp.example Hello"),
         "EHLO 应答带定制服务端名"
     );
 
@@ -2550,7 +2739,9 @@ async fn smtp_banner_name_configurable_and_default_fallback() {
     let (port2, _tx2) = spawn_smtp(store2.clone(), 1024 * 1024).await;
     let (mut r2, _w2) = smtp_session(port2).await;
     assert!(
-        recv_line(&mut r2).await.starts_with("220 mailbot SMTP ready"),
+        recv_line(&mut r2)
+            .await
+            .starts_with("220 mailbot SMTP ready"),
         "缺省名回落 mailbot"
     );
 }
@@ -2620,14 +2811,20 @@ fn dkim_keygen_lands_pem_and_txt_from_cfg_fallback() {
     let v = out(&json);
     // 私钥落盘（父目录自动创建）+ PKCS#8 形态 + 可被 dkim_sign 消费。
     let pem = std::fs::read_to_string(&key_path).expect("私钥已落盘");
-    assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"), "PKCS#8 形态");
+    assert!(
+        pem.starts_with("-----BEGIN PRIVATE KEY-----"),
+        "PKCS#8 形态"
+    );
     assert_eq!(v["bits"], 2048);
     assert_eq!(v["txt_host"], "cfgsel._domainkey.cfg.example", "cfg 回落");
     let segs = v["txt_segments"].as_array().expect("segments 数组");
     assert!(segs.len() >= 2, "2048 位公钥 TXT 必分段");
     for seg in segs {
         let s = seg.as_str().expect("段字符串");
-        assert!(s.len() <= 255 && s.starts_with('"') && s.ends_with('"'), "段形态：{s}");
+        assert!(
+            s.len() <= 255 && s.starts_with('"') && s.ends_with('"'),
+            "段形态：{s}"
+        );
     }
     clear_state();
 }
@@ -2681,7 +2878,10 @@ fn dkim_keygen_requires_key_path_and_identity() {
     // cfg 的 dkim 段全空 + arg 不带 selector/domain → 点名补填。
     inject_state(dir.path(), Default::default());
     let err = crate::dkim_keygen_impl(r#"{"key_path":"k.pem"}"#).expect_err("身份缺失应报错");
-    assert!(err.contains("selector") || err.contains("domain"), "点名缺的字段：{err}");
+    assert!(
+        err.contains("selector") || err.contains("domain"),
+        "点名缺的字段：{err}"
+    );
     // key_path 缺/空 → 点名 key_path。
     for arg in [r#"{}"#, r#"{"key_path":"  "}"#] {
         let err = crate::dkim_keygen_impl(arg).expect_err("key_path 缺失应报错");

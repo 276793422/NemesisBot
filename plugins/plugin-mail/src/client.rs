@@ -14,6 +14,10 @@
 //!   对端无广告 = 诚实报错拒发（显式指定不吃 opportunistic fallback）。
 //! - `plain`：全程明文（WARN 注记信件不加密）。
 //!
+//! 发信方式（`send_mode`，BUG-20261217-008 做实）：`direct` = 直投对方 MX
+//! （无凭据语义——恒跳过 AUTH、from 必填）；`relay` = 三方中继（凭据必填）；
+//! 缺席/auto = 旧行为（username 必填 + password 非空才 AUTH，存量零漂移）。
+//!
 //! 继承能力边界：AUTH LOGIN（base64）；单收件人（`to` 一个地址——群发由
 //! 调用方多次调用）。会话 helper 泛型化（`AsyncRead + AsyncWrite`）：
 //! STARTTLS 前半段跑明文 TCP、握手后半段跑 TLS，两种流形态共用同一实现。
@@ -54,6 +58,13 @@ pub struct ClientSettings {
     /// `plain`。非法值 WARN + 落 auto（不静默纠偏不拒载，对齐仓内
     /// `extract_stream_mode` 惯例）。
     pub tls_mode: String,
+    /// 发信方式（2026-12-17 BUG-20261217-008 做实——此前前端写该键、后端
+    /// 无消费，AUTH 判据是 password 非空）：`direct` = 本机直连对方 MX，
+    /// 无凭据语义（跳过 AUTH 即使 password 残留、放开 username 校验、
+    /// from 必填）；`relay` = 三方中继提交，凭据必填（缺 = 诚实报错）；
+    /// 空/`auto`/未知 = 旧行为（username 必填 + password 非空才 AUTH）——
+    /// 存量配置（无此键的 relay 用户）零漂移。
+    pub send_mode: String,
     /// EHLO 名（公网直投必配——对端拿它与 PTR/域名对质；空 = 回落
     /// `mailbot`（存量配置零漂移，私网互通形态不变）。
     pub ehlo_name: String,
@@ -86,6 +97,7 @@ impl Default for ClientSettings {
             ca_cert_path: String::new(),
             from: String::new(),
             tls_mode: String::new(),
+            send_mode: String::new(),
             ehlo_name: String::new(),
             dkim: DkimSettings::default(),
         }
@@ -99,6 +111,41 @@ pub(crate) fn ehlo_name(st: &ClientSettings) -> &str {
         "mailbot"
     } else {
         trimmed
+    }
+}
+
+/// 发信方式解析后的形态（BUG-20261217-008）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolvedSendMode {
+    /// 键缺席/空/auto/未知——旧行为（username 必填 + password 非空才 AUTH）。
+    Auto,
+    /// 直投（对方 MX）：无凭据语义，from 必填。
+    Direct,
+    /// 三方中继：凭据必填。
+    Relay,
+}
+
+/// 发信方式解析单一真相源（纯函数）：空/`auto` → Auto（存量兼容）；未知值
+/// WARN 落 Auto（对齐 tls_mode 惯例，不静默纠偏不拒载）。
+pub(crate) fn resolve_send_mode(st: &ClientSettings) -> ResolvedSendMode {
+    resolve_send_mode_raw(&st.send_mode)
+}
+
+fn resolve_send_mode_raw(raw: &str) -> ResolvedSendMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => ResolvedSendMode::Auto,
+        "direct" => ResolvedSendMode::Direct,
+        "relay" => ResolvedSendMode::Relay,
+        other => {
+            crate::log(
+                crate::MAIL_LOG_WARN,
+                "client",
+                &format!(
+                    "send_mode 非法值（{other:?}），落 auto（合法：direct|relay；缺省 auto=旧行为）"
+                ),
+            );
+            ResolvedSendMode::Auto
+        }
     }
 }
 
@@ -178,13 +225,42 @@ pub async fn send(
             return Err("client.smtp_host 未配置".to_string());
         }
     }
-    if st.username.is_empty() {
-        return Err("client.username 未配置".to_string());
-    }
+    let send_mode = resolve_send_mode(st);
     let from = if st.from.is_empty() {
         st.username.clone()
     } else {
         st.from.clone()
+    };
+    // 凭据/身份校验 + 是否走 AUTH 按发信方式裁决（BUG-20261217-008——此前
+    // username 恒必填、AUTH 恒看 password 非空，前端 direct/relay 语义在
+    // 后端无对应：直投态残留密码会对 MX 发 AUTH、relay 态缺凭据静默明文）。
+    let do_auth = match send_mode {
+        ResolvedSendMode::Direct => {
+            // 直投对方 MX：无登录账号概念。from 不可回落 username（直投态
+            // username 不填）——必须显式配置本域地址。
+            if from.is_empty() {
+                return Err(
+                    "直投发信需配置 client.from（本域地址，如 bot@your.domain）——直投无登录账号可回落"
+                        .to_string(),
+                );
+            }
+            false
+        }
+        ResolvedSendMode::Relay => {
+            if st.username.is_empty() || st.password.is_empty() {
+                return Err(
+                    "三方发信需登录账号与授权码（client.username / client.password 必填）"
+                        .to_string(),
+                );
+            }
+            true
+        }
+        ResolvedSendMode::Auto => {
+            if st.username.is_empty() {
+                return Err("client.username 未配置".to_string());
+            }
+            !st.password.is_empty()
+        }
     };
 
     // 信封地址形态闸（复用 store::validate_address 单一真相源——拒空白/
@@ -227,9 +303,9 @@ pub async fn send(
     match mode {
         ResolvedMode::Implicit => {
             let tls = tls_upgrade(tcp, st).await?;
-            session_on(tls, st, &from, to, &message).await
+            session_on(tls, st, &from, to, &message, do_auth).await
         }
-        ResolvedMode::Plain => session_on(tcp, st, &from, to, &message).await,
+        ResolvedMode::Plain => session_on(tcp, st, &from, to, &message, do_auth).await,
         ResolvedMode::StartTls { fallback_plain } => {
             // 前半段明文：greeting + EHLO（拿能力行，判定广告）。
             let (reader, mut writer) = tokio::io::split(tcp);
@@ -251,7 +327,7 @@ pub async fn send(
                     &format!("对端无 STARTTLS 广告，明文投递（opportunistic，信件不加密）→ {to}"),
                 );
                 // 会话状态保持（greeting/EHLO 已完成），AUTH 起继续明文。
-                return session_tail(pre, writer, st, &from, to, &message).await;
+                return session_tail(pre, writer, st, &from, to, &message, do_auth).await;
             }
             // STARTTLS → 220 → 还原裸 TCP → 握手。
             write_line(&mut writer, "STARTTLS").await?;
@@ -263,7 +339,7 @@ pub async fn send(
             // RFC 3207 §7.3：握手后服务端会话状态全清 → 客户端义务重新
             // EHLO（缓存命中密保不住——连接身份变了）。
             ehlo(&mut reader, &mut writer, ehlo_name(st)).await?;
-            session_tail(reader, writer, st, &from, to, &message).await
+            session_tail(reader, writer, st, &from, to, &message, do_auth).await
         }
     }
 }
@@ -297,6 +373,7 @@ async fn session_on<S>(
     from: &str,
     to: &str,
     message: &str,
+    do_auth: bool,
 ) -> Result<String, String>
 where
     S: AsyncRead + AsyncWrite,
@@ -307,10 +384,11 @@ where
     read_response(&mut reader, 220).await?;
     // 2. EHLO（多行 250-... 直至 250 空格）
     ehlo(&mut reader, &mut writer, ehlo_name(st)).await?;
-    session_tail(reader, writer, st, from, to, message).await
+    session_tail(reader, writer, st, from, to, message, do_auth).await
 }
 
-/// 会话尾：AUTH（可选）→ MAIL FROM / RCPT TO / DATA → 载荷 → QUIT。
+/// 会话尾：AUTH（`do_auth` 裁决——send_mode 三态，见 send()）→ MAIL FROM /
+/// RCPT TO / DATA → 载荷 → QUIT。
 async fn session_tail<R, W>(
     mut reader: BufReader<R>,
     mut writer: W,
@@ -318,13 +396,16 @@ async fn session_tail<R, W>(
     from: &str,
     to: &str,
     message: &str,
+    do_auth: bool,
 ) -> Result<String, String>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    // 3. AUTH LOGIN（password 配置了才走；空 = 无认证 relay 形态）
-    if !st.password.is_empty() {
+    // 3. AUTH LOGIN（do_auth = send_mode 裁决结果：Auto=password 非空旧行为、
+    // Direct=恒跳过（直投无凭据语义，残留密码不对 MX 发 AUTH）、Relay=凭据
+    // 已在 send() 校验非空）。
+    if do_auth {
         auth_login(&mut reader, &mut writer, &st.username, &st.password).await?;
     }
     // 4. MAIL FROM / RCPT TO / DATA

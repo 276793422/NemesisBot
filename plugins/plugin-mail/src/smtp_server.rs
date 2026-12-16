@@ -285,11 +285,7 @@ async fn handle_session(
     // 服务端名（公网收信可配；空 = mailbot 存量零漂移）。
     let server_name: &str = {
         let t = settings.ehlo_name.trim();
-        if t.is_empty() {
-            "mailbot"
-        } else {
-            t
-        }
+        if t.is_empty() { "mailbot" } else { t }
     };
     conn.send(&format!("220 {server_name} SMTP ready")).await;
 
