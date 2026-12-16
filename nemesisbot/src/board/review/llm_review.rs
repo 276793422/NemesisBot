@@ -459,6 +459,23 @@ pub(super) fn aggregate_verdicts(
             }
         }
     }
+    // 越权扩展申报聚合（BUG-20261217-012）：保守收集全部检查员的申报
+    //（有人提出就让人看，不搞多数决——同 intent_anchor_coarse 口径），
+    // 按 feature 去重保序；确认闸（criteria_gate 情况 2）是唯一消费点。
+    let mut scope_expansions = Vec::new();
+    for o in &outputs {
+        for e in &o.scope_expansions {
+            if !e.feature.trim().is_empty()
+                && !scope_expansions
+                    .iter()
+                    .any(|x: &nemesis_board::planner::ScopeExpansion| {
+                        x.feature.trim() == e.feature.trim()
+                    })
+            {
+                scope_expansions.push(e.clone());
+            }
+        }
+    }
     let (need_evidence, evidence_request) = if verdict == nemesis_board::ReviewVerdict::Unsure {
         let need = outputs.iter().any(|o| o.need_evidence == Some(true));
         let req = outputs
@@ -499,7 +516,7 @@ pub(super) fn aggregate_verdicts(
         intent_anchor_coarse,
         anchor_question,
         split_vote,
-        scope_expansions: Vec::new(),
+        scope_expansions,
     }
 }
 

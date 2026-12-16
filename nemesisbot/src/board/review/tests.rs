@@ -17611,3 +17611,285 @@ async fn lastcall_skipped_when_loop_marker_carries_host_env_evidence() {
     );
     let _ = std::fs::remove_dir_all(&deps.home);
 }
+// ===== R6292 / BUG-20261217-011：挑战确认臂停车转移吞错（提取可测）=====
+
+#[test]
+fn challenge_gate_confirm_parks_and_audits_happy_path() {
+    let (deps, _ws) = review_deps("challenge-confirm-happy");
+    let issue = issue_in_review_no_delivery(&deps.store, "关闭期确认单", "[CHECK] re:标志XYZ");
+
+    crate::board::review::confirm_challenge_gate_closed(
+        &deps,
+        issue.id,
+        2,
+        "requirement_conflict",
+        3,
+        "fail",
+        &nemesis_board::Actor::agent("node-a"),
+    )
+    .expect("InReview 载体确认必须闭环");
+
+    // 停车生效 + 评论无失败注记 + 审计无 park_transfer 键。
+    assert_eq!(
+        deps.store.get_issue(issue.id).unwrap().status,
+        IssueStatus::Blocked,
+        "正常路径必须回 Blocked 停车态"
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    let confirm = comments
+        .iter()
+        .find(|c| c.content.contains("⛔ 挑战确认（入口关闭期）第 1 次"))
+        .expect("必须有确认评论");
+    assert!(
+        !confirm.content.contains("停车转移未生效"),
+        "正常路径评论不得携带失败注记：{}",
+        confirm.content
+    );
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    let decide = audit
+        .iter()
+        .find(|a| a.action == "auto_decide")
+        .expect("必须有 auto_decide 审计");
+    let details = decide.details.as_deref().unwrap_or("");
+    assert!(details.contains("\"confirm_seq\":1"), "{details}");
+    assert!(
+        !details.contains("park_transfer"),
+        "正常路径审计不得携带 park_transfer 键：{details}"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+#[test]
+fn challenge_gate_confirm_reports_failed_park_transfer_honestly() {
+    // 竞态模拟：人工已在评审窗口把单据停进 Blocked → 确认臂的
+    // InReview→Blocked 转移 Err（from==to）→ 旧形态 `let _ =` 吞掉且
+    // 评论/审计恒称已冻结停车；现形态评论带「停车转移未生效」注记 +
+    // 审计 park_transfer=failed。
+    let (deps, _ws) = review_deps("challenge-confirm-park-failed");
+    let issue = issue_in_review_no_delivery(&deps.store, "竞态已停单", "[CHECK] re:标志XYZ");
+    deps.store
+        .transition_issue(
+            issue.id,
+            IssueStatus::Blocked,
+            &nemesis_board::Actor::admin("human"),
+        )
+        .unwrap();
+
+    crate::board::review::confirm_challenge_gate_closed(
+        &deps,
+        issue.id,
+        2,
+        "requirement_conflict",
+        3,
+        "fail",
+        &nemesis_board::Actor::agent("node-a"),
+    )
+    .expect("转移失败不冒泡（确认事实成立，等下轮重入再确认）");
+
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    let confirm = comments
+        .iter()
+        .find(|c| c.content.contains("⛔ 挑战确认（入口关闭期）第 1 次"))
+        .expect("确认评论仍必须落（记账链完整）");
+    assert!(
+        confirm.content.contains("停车转移未生效"),
+        "失败注记必须如实在场：{}",
+        confirm.content
+    );
+    let audit = deps.store.list_activity(issue.id).unwrap();
+    let decide = audit
+        .iter()
+        .find(|a| a.action == "auto_decide")
+        .expect("必须有 auto_decide 审计");
+    let details = decide.details.as_deref().unwrap_or("");
+    assert!(
+        details.contains("\"park_transfer\":\"failed\""),
+        "审计必须如实补记转移失败：{details}"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+// ===== R6292 / BUG-20261217-012：越权扩展申报接线（聚合 + PRD 确认闸）=====
+
+#[test]
+fn aggregate_scope_expansions_merged_deduped_by_feature() {
+    // 保守收集全部检查员申报（有人提出就让人看），按 feature 去重保序。
+    let mut a = pv(ReviewVerdict::Pass);
+    a.scope_expansions = vec![nemesis_board::planner::ScopeExpansion {
+        feature: "主题商店".into(),
+        reason: "好看".into(),
+    }];
+    let mut b = pv(ReviewVerdict::Pass);
+    b.scope_expansions = vec![
+        nemesis_board::planner::ScopeExpansion {
+            feature: "主题商店".into(),
+            reason: "另一路同申报".into(),
+        },
+        nemesis_board::planner::ScopeExpansion {
+            feature: "云同步".into(),
+            reason: "跨端".into(),
+        },
+    ];
+    let out = aggregate_verdicts(3, vec![a, b, pv(ReviewVerdict::Pass)]);
+    assert_eq!(out.scope_expansions.len(), 2, "重复 feature 去重");
+    assert_eq!(out.scope_expansions[0].feature, "主题商店");
+    assert_eq!(out.scope_expansions[0].reason, "好看", "首见条目保留");
+    assert_eq!(out.scope_expansions[1].feature, "云同步");
+}
+
+fn prd_issue_in_review(store: &nemesis_board::BoardStore, title: &str) -> nemesis_board::Issue {
+    use nemesis_board::{Actor, IssueStatus, NewIssue};
+    let reviewer = Actor::agent("node-a");
+    let issue = store
+        .create_issue(NewIssue {
+            title: title.to_string(),
+            description: String::new(),
+            priority: 2,
+            required_profession: Some("product".to_string()),
+            creator: reviewer.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(issue.id, IssueStatus::InProgress, &reviewer)
+        .unwrap();
+    store
+        .transition_issue(issue.id, IssueStatus::InReview, &reviewer)
+        .unwrap();
+    issue
+}
+
+#[test]
+fn criteria_gate_parks_card_on_scope_expansions_without_gaps() {
+    // 情况 2 接线（BUG-20261217-012）：干净 PRD + 评审申报越权扩展 →
+    // 挂卡（payload 带 expansions 键——超时默认投影按此键分流
+    // cut_expansions）；申报为空且无缺口 → 让位不挂卡。
+    let (deps, _ws) = review_deps("criteria-gate-expansions");
+    let prd_dir = deps.workspace.join("docs");
+    std::fs::create_dir_all(&prd_dir).unwrap();
+    std::fs::write(
+        prd_dir.join("prd.md"),
+        "计算器 v1：基础四则运算与历史记录。",
+    )
+    .unwrap();
+    let issue = prd_issue_in_review(&deps.store, "PRD 定稿单");
+
+    // 申报非空 → 挂卡。
+    let expansions = vec![nemesis_board::planner::ScopeExpansion {
+        feature: "主题商店".to_string(),
+        reason: "显著加重工作量".to_string(),
+    }];
+    let gated = crate::board::review::criteria_gate::run_criteria_gate(
+        &deps,
+        &issue,
+        None,
+        true,
+        &expansions,
+    )
+    .expect("扩展申报挂卡必须闭环");
+    assert!(gated, "评审申报越权扩展必须消费评审周期挂卡");
+    let tps = deps.store.list_touchpoints_by_issue(issue.id).unwrap();
+    let card = tps
+        .iter()
+        .find(|t| t.kind == nemesis_board::TouchpointKind::Criteria)
+        .expect("必须有标准确认卡");
+    assert!(
+        card.payload.contains("\"expansions\"") && card.payload.contains("主题商店"),
+        "载荷必须携带扩展申报（超时投影数据源）：{}",
+        card.payload
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    assert!(
+        comments
+            .iter()
+            .any(|c| c.content.contains("越权扩展") && c.content.contains("主题商店")),
+        "通知评论必须列明扩展供人裁决"
+    );
+
+    // 申报空 + PRD 干净 → 让位（无卡）。
+    let issue2 = prd_issue_in_review(&deps.store, "PRD 定稿单·无申报");
+    let gated2 =
+        crate::board::review::criteria_gate::run_criteria_gate(&deps, &issue2, None, true, &[])
+            .expect("无缺口无申报必须闭环");
+    assert!(!gated2, "无缺口且无扩展申报必须让位常规臂");
+    assert!(
+        deps.store
+            .list_touchpoints_by_issue(issue2.id)
+            .unwrap()
+            .iter()
+            .all(|t| t.kind != nemesis_board::TouchpointKind::Criteria),
+        "让位路径不得挂卡"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+#[test]
+fn criteria_resume_cut_expansions_redispatches_with_expansion_gap() {
+    // 续跑侧接线：prd_review 卡 cut_expansions 不再固定拒绝——按原话
+    // 范围返工重派（gap 携带扩展明细）；派发不可达时 ⛔ 留痕 + Err
+    //（旧形态固定 Err 文案消失 = 行为翻转锚）。
+    let (deps, _ws) = review_deps("criteria-resume-cut");
+    let prd_dir = deps.workspace.join("docs");
+    std::fs::create_dir_all(&prd_dir).unwrap();
+    std::fs::write(prd_dir.join("prd.md"), "计算器 v1：基础四则运算。").unwrap();
+    let issue = prd_issue_in_review(&deps.store, "PRD 定稿单·砍扩展");
+    let expansions = vec![nemesis_board::planner::ScopeExpansion {
+        feature: "主题商店".to_string(),
+        reason: "越权".to_string(),
+    }];
+    let gated = crate::board::review::criteria_gate::run_criteria_gate(
+        &deps,
+        &issue,
+        None,
+        true,
+        &expansions,
+    )
+    .expect("挂卡必须闭环");
+    assert!(gated);
+    let tp = deps
+        .store
+        .list_touchpoints_by_issue(issue.id)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.kind == nemesis_board::TouchpointKind::Criteria)
+        .expect("标准确认卡在场");
+
+    // 派发目标 = 尾派发 worker；夹具无派发行 → target="self"。无派发
+    // 且本地档在夹具下未必装配 → 走 Err 分支（⛔ 评论留痕）。无论派发
+    // 成败，旧固定拒绝文案必须消失、返工 gap 必须携带扩展明细。
+    let human_input = serde_json::json!({ "reason": "只要计算器" }).to_string();
+    let result = crate::board::review::criteria_gate::run_criteria_resume(
+        &deps,
+        None,
+        None,
+        None,
+        Some(deps.home.clone()),
+        issue.id,
+        tp.id,
+        "cut_expansions",
+        &human_input,
+    );
+    let comments = deps.store.list_comments(issue.id).unwrap();
+    let err_text = match &result {
+        Ok(_) => String::new(),
+        Err(e) => e.clone(),
+    };
+    let combined = format!(
+        "{}{}",
+        err_text,
+        comments
+            .iter()
+            .map(|c| c.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert!(
+        !combined.contains("prd_review 卡不存在扩展申报"),
+        "旧固定拒绝形态必须消失：{combined}"
+    );
+    assert!(
+        combined.contains("砍扩展") && combined.contains("主题商店"),
+        "返工 gap / 留痕必须携带扩展明细：{combined}"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}

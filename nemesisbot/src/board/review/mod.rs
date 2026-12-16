@@ -3313,11 +3313,14 @@ async fn review_issue(
         ReviewAction::AutoAccept | ReviewAction::SuggestManual
     ) && prd_gate::is_prd_issue(issue.required_profession.as_deref())
     {
+        // 评审申报的越权扩展随结论进闸（BUG-20261217-012 接线：此前
+        // 解析后全链零消费——批 3 情况 2 的 PRD 挂点缺失）。
         let gated = criteria_gate::run_criteria_gate(
             deps,
             &issue,
             project_fallback.as_deref(),
             matches!(action, ReviewAction::AutoAccept),
+            &output.scope_expansions,
         )?;
         if gated {
             return Ok(true);
@@ -3486,48 +3489,17 @@ async fn review_issue(
                         };
                         if let Some(gate) = gate {
                             if gate.intent_hash == gate_intent {
-                                // 确认序号 = 决策审计行计数 + 1（批 4 评论去
-                                // IPC 化：此前数「⛔ 挑战确认」评论——通知文案
-                                // 成了机器契约；确认动作本就每次必落审计行，
-                                // 同一事实同一解析）。
-                                let confirm_seq = store
-                                    .count_auto_decide(issue_id, CHALLENGE_CONFIRM_LOGGED)?
-                                    + 1;
-                                let _ = store.transition_issue(
-                                    issue_id,
-                                    IssueStatus::Blocked,
-                                    &Actor::system("board-review"),
-                                );
-                                store.add_comment(NewComment {
-                                    issue_id,
-                                    author: reviewer.clone(),
-                                    content: format!(
-                                        "⛔ 挑战确认（入口关闭期）第 {confirm_seq} 次 | chains={} | intent 未变\n\
-                                         本单挑战入口已关闭（终结挑战链 {} 条达上限，矛盾未解且需求未变）。\
-                                         本次挑战按关闭期确认记账：不重开链、不建修订单。\
-                                         人工修订单据（描述/验收标准/派发目标变化）后入口自动重开。",
-                                        gate.chains, gate.chains
-                                    ),
-                                    parent_id: None,
-                                    ctype: CommentType::Comment,
-                                })?;
-                                record_auto_decide(
+                                // 确认臂（BUG-20261217-011 提取可测）：确认记账 +
+                                // 回停车态 + 审计；转移失败如实注记不吞。
+                                confirm_challenge_gate_closed(
                                     deps,
                                     issue_id,
-                                    CHALLENGE_CONFIRM_LOGGED,
+                                    gate.chains,
+                                    block.challenge_type.as_str(),
+                                    round,
                                     output.verdict.as_str(),
-                                    serde_json::json!({
-                                        "round": round,
-                                        "confirm_seq": confirm_seq,
-                                        "chains": gate.chains,
-                                        "type": block.challenge_type.as_str(),
-                                        "gap_kind": "requirement_conflict",
-                                        "disposition": "freeze:escalation_exhausted",
-                                    }),
-                                );
-                                warn!(
-                                    "[BoardReview] issue {issue_id} 入口关闭期挑战确认记账（第 {confirm_seq} 次）：不重开链"
-                                );
+                                    &reviewer,
+                                )?;
                                 return Ok(true);
                             }
                             // （恢复统一入口批 3）挑战闸重开是评审漏斗内协议
@@ -5414,6 +5386,87 @@ async fn review_issue(
         }
     }
     Ok(true)
+}
+
+/// 挑战入口关闭期确认臂（review_issue 内联提取，BUG-20261217-011）：
+/// 确认序号记账 + 回 `Blocked` 停车态 + 审计行。停车转移失败**如实并入
+/// 评论注记 + 审计 `park_transfer=failed`**（旧形态 `let _ =` 吞错——竞态
+/// 人工已停 / 存储瞬态下单据未停而评论与审计恒称已冻结停车，审计假象）；
+/// 不返 Err：挑战确认事实本身成立（记账链完整），转移失败属瞬态，下轮
+/// 评审周期重入时再确认（confirm_seq 自然递增）。
+pub(crate) fn confirm_challenge_gate_closed(
+    deps: &BoardReviewDeps,
+    issue_id: i64,
+    gate_chains: u32,
+    challenge_type_str: &str,
+    round: u64,
+    verdict_str: &str,
+    reviewer: &nemesis_board::Actor,
+) -> Result<(), String> {
+    let store = deps.store.as_ref();
+    // 确认序号 = 决策审计行计数 + 1（批 4 评论去 IPC 化：此前数「⛔ 挑战
+    // 确认」评论——通知文案成了机器契约；确认动作本就每次必落审计行，
+    // 同一事实同一解析）。
+    let confirm_seq = store.count_auto_decide(issue_id, CHALLENGE_CONFIRM_LOGGED)? + 1;
+    let parked = store.transition_issue(
+        issue_id,
+        IssueStatus::Blocked,
+        &Actor::system("board-review"),
+    );
+    let parked_ok = parked.is_ok();
+    let park_note = match parked {
+        Ok(_) => String::new(),
+        Err(e) => {
+            warn!(
+                "[BoardReview] issue {issue_id} 挑战确认停车转移未生效（{e}）——单据保持当前状态，等下轮评审周期重入时再确认"
+            );
+            format!(
+                "\n⚠ 停车转移未生效（{e}）：单据保持当前状态（未回 Blocked），等下轮评审周期重入时再确认。"
+            )
+        }
+    };
+    store.add_comment(NewComment {
+        issue_id,
+        author: reviewer.clone(),
+        content: format!(
+            "⛔ 挑战确认（入口关闭期）第 {confirm_seq} 次 | chains={gate_chains} | intent 未变\n\
+             本单挑战入口已关闭（终结挑战链 {gate_chains} 条达上限，矛盾未解且需求未变）。\
+             本次挑战按关闭期确认记账：不重开链、不建修订单。\
+             人工修订单据（描述/验收标准/派发目标变化）后入口自动重开。{park_note}"
+        ),
+        parent_id: None,
+        ctype: CommentType::Comment,
+    })?;
+    let mut details = serde_json::json!({
+        "round": round,
+        "confirm_seq": confirm_seq,
+        "chains": gate_chains,
+        "type": challenge_type_str,
+        "gap_kind": "requirement_conflict",
+        "disposition": "freeze:escalation_exhausted",
+    });
+    if !parked_ok && let Some(obj) = details.as_object_mut() {
+        obj.insert(
+            "park_transfer".to_string(),
+            serde_json::Value::String("failed".to_string()),
+        );
+    }
+    record_auto_decide(
+        deps,
+        issue_id,
+        CHALLENGE_CONFIRM_LOGGED,
+        verdict_str,
+        details,
+    );
+    warn!(
+        "[BoardReview] issue {issue_id} 入口关闭期挑战确认记账（第 {confirm_seq} 次）：不重开链{}",
+        if parked_ok {
+            ""
+        } else {
+            "（停车转移未生效，已如实注记）"
+        }
+    );
+    Ok(())
 }
 
 /// 派发 Err 三分诊分类（批3 收敛：瞬态退避 / 接力 / FAIL 重派 / reject
