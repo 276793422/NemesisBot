@@ -20,7 +20,10 @@ fn host_vtable_version_matches_contract() {
     // 双向闸锚点：宿主 vtable 首字段必须与契约版本常量一致——构造错位
     // 会被插件 init 侧 -2 拒绝，此处编译期形态前移到断言钉死。
     assert_eq!(HOST_VTABLE.abi_version, HOST_MAIL_ABI_VERSION);
-    assert_eq!(HOST_MAIL_ABI_VERSION, 1);
+    // v2（BUG-20261217-005 随迁）：邮箱互通批（d198c700）升 ABI——
+    // SMTP/POP3 收信 + DKIM 在 plugin→host 导出面扩容，host→plugin 五回调
+    // 冻结面未变。钉 v2；下次契约演进此处随 bump 同步。
+    assert_eq!(HOST_MAIL_ABI_VERSION, 2);
     // 回调全部就位（冻结面：宿主半边不许 None）。
     assert!(HOST_VTABLE.log.is_some());
     assert!(HOST_VTABLE.get_home_dir.is_some());
