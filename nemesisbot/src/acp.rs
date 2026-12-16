@@ -1327,6 +1327,11 @@ impl SessionFactory for RealSessionFactory {
                     Err(e) => tracing::warn!("[DevEnv] acp session: startup verify failed: {e}"),
                 }
             }
+            // BUG-20261216-022：ACP skills 面与 gateway 同源接线（loader 恒建 +
+            // registry 按 config.skills.json 装配）——此前字面量漏两字段 = 恒
+            // None，skills 族四工具在 ACP 会话全部缺席（编辑器出口不是旁路）。
+            let (skills_loader, skills_registry) =
+                crate::agent_factory::maybe_skills_family(&self.home, &cfg);
             let shared = Arc::new(crate::agent_factory::SharedResources {
                 home: self.home.clone(),
                 workspace: cwd,
@@ -1346,6 +1351,9 @@ impl SessionFactory for RealSessionFactory {
                 // BUG-20261215-001：记忆面接线（server 级单次构建的
                 // Arc 克隆进每会话装配；None = 闸未放行诚实缺席）。
                 memory_manager: self.memory_manager.clone(),
+                // BUG-20261216-022：skills 面（loader + registry）接线，同上纪律。
+                skills_loader,
+                skills_registry,
                 ..Default::default()
             });
             let agent_loop = crate::agent_factory::build_agent_loop(&shared)

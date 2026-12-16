@@ -112,6 +112,10 @@ pub async fn assemble(home: &Path) -> Result<McpServeAssembly, String> {
     // 内建孤立 EstopState——gateway 急停对本进程不可达，「MCP 出口不是
     // 安全旁路」对 estop 一项不成立）。
     let estop = crate::estop_follower::shared_estop();
+    // BUG-20261216-022：mcp-serve skills 面与 gateway 同源接线（loader 恒建 +
+    // registry 按 config.skills.json 装配）——此前字面量漏两字段 = 恒 None，
+    // 内嵌 agent loop 的 skills 族四工具全部缺席（MCP 出口不是旁路）。
+    let (skills_loader, skills_registry) = crate::agent_factory::maybe_skills_family(home, &cfg);
     let shared = Arc::new(crate::agent_factory::SharedResources {
         home: home.to_path_buf(),
         workspace: workspace.clone(),
@@ -122,6 +126,9 @@ pub async fn assemble(home: &Path) -> Result<McpServeAssembly, String> {
         // v1 不透工具事件（无流式契约）；需要时挂 broadcast + 通知即可。
         agent_event_tx: None,
         estop,
+        // BUG-20261216-022：skills 面（loader + registry）接线，同上纪律。
+        skills_loader,
+        skills_registry,
         ..Default::default()
     });
     let agent_loop = crate::agent_factory::build_agent_loop(&shared)

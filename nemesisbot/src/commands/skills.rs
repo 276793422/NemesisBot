@@ -1583,6 +1583,10 @@ async fn cmd_learn(home: &std::path::Path, source: &str, name: Option<&str>) -> 
     crate::security::vault_runtime::install(home);
     // 主闸裁决已内聚（off 档批）：内部读 raw config.json。
     let security_plugin = crate::security::security_setup::build_security_plugin(home).await;
+    // BUG-20261216-022 横向同族修：`skills learn` 的驱动提示词明写
+    // 「via skills_info 读 learn 技能」，但装配漏 skills_loader/registry =
+    // 工具缺席（agent 只能即兴）。与 run/acp/mcp-serve 同源接线。
+    let (skills_loader, skills_registry) = crate::agent_factory::maybe_skills_family(home, &cfg);
     let shared = std::sync::Arc::new(crate::agent_factory::SharedResources {
         home: home.to_path_buf(),
         workspace: common::workspace_path(home),
@@ -1593,6 +1597,8 @@ async fn cmd_learn(home: &std::path::Path, source: &str, name: Option<&str>) -> 
         security_plugin,
         mcp_enabled: cfg.mcp.as_ref().map(|m| m.enabled).unwrap_or(false),
         mcp_config_path: common::mcp_config_path(home),
+        skills_loader,
+        skills_registry,
         ..Default::default()
     });
     let agent_loop = crate::agent_factory::build_agent_loop(&shared).map_err(|e| {

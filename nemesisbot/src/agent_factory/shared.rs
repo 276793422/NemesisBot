@@ -2117,3 +2117,62 @@ pub(crate) async fn maybe_memory_manager(
 ) -> anyhow::Result<Option<()>> {
     Ok(None)
 }
+
+/// BUG-20261216-022：headless（run）/ACP/mcp-serve skills 面与 gateway 同源
+/// 接线。此前三入口的 `SharedResources` 字面量漏 `skills_loader`/`
+/// skills_registry`（恒 None）——`skills_list`/`skills_info`（loader 门控）与
+/// `find_skills`/`install_skill`（registry 门控）四个工具在非 gateway 入口
+/// 全部缺席（headless 实测 skills_list = "Unknown tool"），成为「headless
+/// 不是旁路」纪律的漏网面（同族先例 BUG-20261215-001 记忆面）。本函数 1:1
+/// 复刻 gateway ctx.rs 装配块：loader 恒建（workspace 根 + workspace/skills
+/// 两根，第三参 global_skills 传空串同 gateway）+ `agents.skills_disabled`
+/// 禁用清单播种；registry 按 `workspace/config/config.skills.json` 在场+
+/// 可解析装配，缺席/损坏 = None（search/install 诚实缺席，gateway 同语义）。
+/// 同步纯函数（loader 构造与 config 读取均无阻塞 IO），三入口字面量同源。
+pub(crate) fn maybe_skills_family(
+    home: &std::path::Path,
+    cfg: &nemesis_config::Config,
+) -> (
+    Option<std::sync::Arc<nemesis_skills::loader::SkillsLoader>>,
+    Option<std::sync::Arc<nemesis_skills::registry::RegistryManager>>,
+) {
+    let workspace_dir = crate::common::workspace_path(home);
+    let workspace_str = workspace_dir.to_string_lossy().to_string();
+    let global_skills_str = workspace_dir.join("skills").to_string_lossy().to_string();
+    let loader = nemesis_skills::loader::SkillsLoader::new(&workspace_str, &global_skills_str, "");
+    // #56 处置联动：config 预置禁用清单播种（与 gateway ctx.rs 同源）。
+    loader.seed_disabled(&cfg.agents.skills_disabled);
+    let registry = {
+        // 委托 nemesis-path 唯一拼接点。
+        let skills_config_path =
+            nemesis_path::resolve_skills_config_path_in_workspace(&workspace_dir);
+        if skills_config_path.exists() {
+            match nemesis_utils::fsutil::read_config_string(&skills_config_path) {
+                Ok(content) => {
+                    match serde_json::from_str::<nemesis_skills::types::RegistryConfig>(&content) {
+                        Ok(reg_config) => Some(std::sync::Arc::new(
+                            nemesis_skills::registry::RegistryManager::from_config(reg_config),
+                        )),
+                        Err(e) => {
+                            tracing::warn!(
+                                "[AgentFactory] Failed to parse skills config: {e} — skills \
+                                 search/install disabled"
+                            );
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "[AgentFactory] Failed to read skills config: {e} — skills search/install \
+                         disabled"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+    (Some(std::sync::Arc::new(loader)), registry)
+}

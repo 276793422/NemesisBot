@@ -368,6 +368,11 @@ pub async fn run(
     // headless 成为配置意图旁路（同函数 estop/experts 注释明言「headless
     // 不是旁路」纪律；闸未放行的环境诚实缺席并留决策日志）。
     let memory_manager = crate::agent_factory::maybe_memory_manager(home, &cfg).await?;
+    // BUG-20261216-022：headless skills 面与 gateway 同源接线（loader 恒建 +
+    // registry 按 config.skills.json 装配）——此前字面量漏两字段 = 恒 None，
+    // skills_list/skills_info/find_skills/install_skill 四工具在 headless 全部
+    // 缺席（同函数 memory 注释同款「headless 不是旁路」纪律的漏网面）。
+    let (skills_loader, skills_registry) = crate::agent_factory::maybe_skills_family(home, &cfg);
     let shared = Arc::new(crate::agent_factory::SharedResources {
         home: home.to_path_buf(),
         workspace: workspace_dir.clone(),
@@ -389,6 +394,9 @@ pub async fn run(
                 .with_config_path(crate::common::config_path(home)),
         )),
         memory_manager,
+        // BUG-20261216-022：skills 面（loader + registry）接线，同上纪律。
+        skills_loader,
+        skills_registry,
         ..Default::default()
     });
     shared.background_registry.attach_estop(estop_for_registry);

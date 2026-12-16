@@ -52,6 +52,11 @@ mod midnight_tests;
 #[cfg(all(test, feature = "memory"))]
 mod memory_wiring_tests;
 
+// BUG-20261216-022 skills 面接线测试（无 feature 门——skills loader/registry
+// 字段与 gateway 装配均无 cfg 门，helper 亦无门）。
+#[cfg(test)]
+mod skills_wiring_tests;
+
 // 路由 config 接线测试（无 feature 门——纯映射逻辑默认
 // 构建必跑；模块名含 route_resolver 对齐过滤词）。
 #[cfg(test)]
