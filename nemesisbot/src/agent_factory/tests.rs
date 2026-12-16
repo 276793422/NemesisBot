@@ -157,6 +157,64 @@ async fn cluster_agent_loop_wires_usage_ledger_from_shared() {
     assert!(loop_no_ds.data_store().is_none());
 }
 
+/// BUG-20261216-002 回归锁（set_data_store 同型第三例）：worker loop 必须
+/// 挂 forge 记录面。原病害：工具面随 build_shared_tool_config 恒带
+/// （forge 工具注册在），记录面 loop.forge 恒 None（AgentLoop::new 不消费
+/// tool_config.forge，唯一入口 late-binding set_forge 本文件无人调用）——
+/// B 端任务全部工具调用经验/轨迹零记录，ASM-07 差异清单「接 forge 依赖」
+/// 声明名不副实。2026-12-16 与主 loop 同款补接。
+#[cfg(feature = "forge")]
+#[tokio::test]
+async fn cluster_agent_loop_wires_forge_recording_from_shared() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().to_path_buf();
+    write_mini_model_config(&home);
+
+    let forge = Arc::new(nemesis_forge::forge::Forge::new(
+        nemesis_forge::config::ForgeConfig::default(),
+        home.clone(),
+    ));
+    // 工具注册消费 forge_executor（独立字段），记录面消费 forge——生产
+    // gateway 两件同设，夹具对齐。
+    let forge_executor = Arc::new(nemesis_forge::forge_tools::ForgeToolExecutor::new(
+        forge.clone(),
+    ));
+    let (outbound_tx, _rx) = tokio::sync::mpsc::channel(16);
+    let shared = Arc::new(SharedResources {
+        home: home.clone(),
+        agent_outbound_tx: outbound_tx,
+        cron_service: Arc::new(std::sync::Mutex::new(
+            nemesis_cron::service::CronService::new(""),
+        )),
+        mcp_config_path: home.join("nonexistent-mcp.json"),
+        forge: Some(forge.clone()),
+        forge_executor: Some(forge_executor),
+        ..Default::default()
+    });
+    let cluster = Arc::new(nemesis_cluster::cluster::Cluster::new(ClusterConfig {
+        node_id: "test-node".to_string(),
+        bind_address: "127.0.0.1:0".to_string(),
+        peers: Vec::new(),
+        node_name: String::new(),
+    }));
+    let (agent_loop, _config, _observer) =
+        build_cluster_agent_loop(&shared, cluster).expect("factory must succeed");
+
+    // 记录面：与 shared.forge 同一 Arc（B 端经验/轨迹落同一采集器）。
+    let wired = agent_loop
+        .forge_handle()
+        .expect("cluster loop must carry forge recording (BUG-20261216-002)");
+    assert!(
+        Arc::ptr_eq(&wired, &forge),
+        "cluster loop forge must be the SAME Arc as shared.forge"
+    );
+    // 工具面（修复前已在场，一并钉住防回退）。
+    assert!(
+        agent_loop.tool_names().iter().any(|n| n == "forge"),
+        "cluster loop must register the merged forge tool"
+    );
+}
+
 /// F- 接线回归（UAT round-2 实证，① 同型）：`build_cluster_agent_loop`
 /// 必须接上 `set_workspace_root`——缺了它 `cluster_agent::build_context` 的
 /// tool_path_base 注入条件恒 None，档案管线任务的相对路径重写静默失效

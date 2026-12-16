@@ -2,8 +2,9 @@
 //! 的契约——单一真相源（build_smtp_message 内部生成 + extract_message_id
 //! 回执提取）保证「回执 id == 载荷头 id」，二次调用值不同 = 回执造假。
 
+use base64::Engine;
 use nemesis_mail_protocol::{
-    build_smtp_message, decode_rfc2047, encode_body_mime, encode_rfc2047_subject,
+    build_smtp_message, decode_body_cte, decode_rfc2047, encode_body_mime, encode_rfc2047_subject,
     extract_email_address, extract_message_id, generate_message_id, parse_email_body,
     parse_email_headers, prepare_smtp_payload,
 };
@@ -467,5 +468,66 @@ fn test_parse_email_body_cte_with_cfws_comment_still_decodes() {
     assert_eq!(
         out, "hello bot",
         "cfws-commented cte must still decode, got: {out:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// decode_body_cte（读侧出口 CTE 解码单一真相源——IMAP 路径与 plugin-mail
+// store 读出口共用；base64 臂提炼自 parse_email_body）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_decode_body_cte_base64_chinese_decodes() {
+    let encoded = base64::engine::general_purpose::STANDARD.encode("你好世界");
+    let out = decode_body_cte(&encoded, "base64");
+    assert_eq!(out, "你好世界", "base64 中文正文应解码回原文，got: {out:?}");
+}
+
+#[test]
+fn test_decode_body_cte_base64_folded_whitespace_normalized() {
+    // 76 字符折行 + CRLF（出站 encode_body_mime 形态）——剥空白后解码归一。
+    let long = "测".repeat(50); // 150 字节 → base64 200 字符必折行
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&long);
+    let folded: String = encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|c| format!("{}\r\n", String::from_utf8(c.to_vec()).unwrap()))
+        .collect();
+    let out = decode_body_cte(&folded, "BASE64"); // CTE 大小写不敏感
+    assert_eq!(out, long, "折行 base64 应剥空白解码，got: {out:?}");
+}
+
+#[test]
+fn test_decode_body_cte_other_cte_passthrough() {
+    // 7bit / quoted-printable / 缺头空串 → 原样（qp 不做半吊子解码）。
+    assert_eq!(decode_body_cte("raw text", "7bit"), "raw text");
+    assert_eq!(
+        decode_body_cte("raw=20text", "quoted-printable"),
+        "raw=20text"
+    );
+    assert_eq!(decode_body_cte("raw text", ""), "raw text");
+}
+
+#[test]
+fn test_decode_body_cte_corrupt_base64_honest_note() {
+    let out = decode_body_cte("!!!not-base64!!!", "base64");
+    assert!(
+        out.starts_with("[邮件正文 base64 解码失败"),
+        "损坏 base64 应诚实注记，got: {out:?}"
+    );
+    assert!(
+        out.contains("!!!not-base64!!!"),
+        "注记须附原文，got: {out:?}"
+    );
+}
+
+#[test]
+fn test_decode_body_cte_cfws_comment_token_still_decodes() {
+    // CTE 值携 CFWS 注释（BUG-20261208-054 语义在提炼后的纯函数上保持）。
+    let encoded = base64::engine::general_purpose::STANDARD.encode("hi");
+    let out = decode_body_cte(&encoded, "base64 (by mua)");
+    assert_eq!(
+        out, "hi",
+        "CFWS 注释形态 CTE 应按机制 token 解码，got: {out:?}"
     );
 }

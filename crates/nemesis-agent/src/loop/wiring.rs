@@ -437,6 +437,14 @@ impl AgentLoop {
         self.forge = Some(forge);
     }
 
+    /// Forge 记录面观察窗（BUG-20261216-002 回归锁用）：工厂装配测试
+    /// 断言「项目 loop / 集群 worker loop 已挂 forge」的读取面。与
+    /// approval_responder / credential_broker 等同款 getter 先例。
+    #[cfg(feature = "forge")]
+    pub fn forge_handle(&self) -> Option<Arc<nemesis_forge::forge::Forge>> {
+        self.forge.clone()
+    }
+
     /// Get the observer manager, if set.
     /// Mirrors Go's `GetObserverManager()`.
     pub fn get_observer_manager(&self) -> Option<&Arc<nemesis_observer::Manager>> {

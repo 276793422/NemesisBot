@@ -4389,7 +4389,10 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "rand 0.8.6",
+ "rsa",
  "rustls",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -6759,6 +6762,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.6.4",
+ "sha2 0.10.9",
  "signature",
  "spki",
  "subtle",

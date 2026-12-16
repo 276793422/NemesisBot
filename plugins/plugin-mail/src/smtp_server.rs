@@ -54,6 +54,9 @@ pub struct SmtpSettings {
     pub max_rcpt_failures: u32,
     /// 会话空闲超时秒（0=不限）。默认 300。
     pub idle_timeout_secs: u64,
+    /// 服务端名（greeting `220 <名> SMTP ready` / EHLO 应答 `250-<名> Hello`；
+    /// 公网收信场景与 PTR/域名对齐。空 = 回落 `mailbot`，存量零漂移）。
+    pub ehlo_name: String,
 }
 
 impl Default for SmtpSettings {
@@ -68,6 +71,7 @@ impl Default for SmtpSettings {
             max_messages_per_connection: 20,
             max_rcpt_failures: 10,
             idle_timeout_secs: 300,
+            ehlo_name: String::new(),
         }
     }
 }
@@ -278,7 +282,16 @@ async fn handle_session(
     let idle = crate::idle_or_max(settings.idle_timeout_secs);
     let (reader, writer) = stream.into_split();
     let mut conn = Conn::new(ConnKind::Plain(BufReader::new(reader), writer), idle);
-    conn.send("220 mailbot SMTP ready").await;
+    // 服务端名（公网收信可配；空 = mailbot 存量零漂移）。
+    let server_name: &str = {
+        let t = settings.ehlo_name.trim();
+        if t.is_empty() {
+            "mailbot"
+        } else {
+            t
+        }
+    };
+    conn.send(&format!("220 {server_name} SMTP ready")).await;
 
     let mut mail_from: Option<String> = None;
     let mut rcpts: Vec<String> = Vec::new();
@@ -302,7 +315,11 @@ async fn handle_session(
             // 不带入新会话语境）。
             mail_from = None;
             rcpts.clear();
-            conn.send("250-mailbot Hello").await;
+            conn.send(&format!("250-{server_name} Hello")).await;
+            // SIZE 广告（RFC 1870）：上限前置告知（客户端可发前自检，省得
+            // 载荷推完才吃 552——互通计划 B2）。
+            conn.send(&format!("250-SIZE {}", settings.max_message_bytes))
+                .await;
             // STARTTLS 广告（opportunistic）：配了证书且本会话尚未升级才广告。
             if acceptor.is_some() && !in_tls {
                 conn.send("250-STARTTLS").await;

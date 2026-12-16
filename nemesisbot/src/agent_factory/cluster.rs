@@ -40,7 +40,10 @@ pub(crate) fn cluster_editor_gate(
 ///   continuation manager（ASM-06，3-hop 链路里 B 端对下一跳就是 A 端）/
 ///   memory 审批闸（ASM-02，desktop+memory+security feature 时经
 ///   approval_slot）/ skills_loader / snapshot_role / spill / lsp /
-///   checkpoint / ToolEventHook / forge 依赖（ASM-07）
+///   checkpoint / ToolEventHook（ASM-07）/ forge：工具面随
+///   build_shared_tool_config 恒带（ASM-07 前已有），记录面 set_forge
+///   2026-12-16 补接（BUG-20261216-002——此前只有工具面，经验/轨迹
+///   零记录，「接 forge 依赖」声明名不副实）
 /// - **有意不接**（均有因，勿当漏接「补齐」）：
 ///   - state manager：唯一消费点是 record_last_channel 崩溃恢复（主 loop
 ///     概念），装配只会在工作区急切建 state/
@@ -310,6 +313,18 @@ pub fn build_cluster_agent_loop(
         ));
     }
     agent_loop.set_agent_event_tx(shared.agent_event_tx.clone());
+    // forge 记录面（BUG-20261216-002）：worker loop 此前只有工具面
+    // （build_shared_tool_config 默认带 forge_executor → forge 工具注册），
+    // 记录面 loop.forge 恒 None（AgentLoop::new 不消费 tool_config.forge，
+    // 唯一入口是 late-binding setter；本文件无人调用）——B 端任务的全部
+    // 工具调用经验/轨迹零记录，ASM-07 差异清单「接 forge 依赖」声明
+    // 名不副实。与主 loop 同款补接；is_enabled() 热读主开关，关时零行为。
+    #[cfg(feature = "forge")]
+    {
+        if let Some(ref forge) = shared.forge {
+            agent_loop.set_forge(forge.clone());
+        }
+    }
     // 集群 loop 同挂会话统计 sink（B 端任务会话同账本）。
     agent_loop.set_session_stats_sink(
         shared

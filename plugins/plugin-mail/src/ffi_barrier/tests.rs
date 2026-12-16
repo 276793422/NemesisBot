@@ -109,9 +109,8 @@ fn export_name(line: &str) -> Option<&str> {
     let t = t.strip_prefix("pub ").unwrap_or(t);
     let rest = PREFIXES.iter().find_map(|p| t.strip_prefix(p))?;
     let name = rest.split('(').next()?.trim();
-    (!name.is_empty()
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-    .then_some(name)
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .then_some(name)
 }
 
 /// 签名内首个括号深度归零处的 `{`（函数体开头）。
@@ -340,6 +339,7 @@ fn every_export_is_behind_panic_barrier() {
             ("lib.rs", "mail_addr_list"),
             ("lib.rs", "mail_addr_remove"),
             ("lib.rs", "mail_delete"),
+            ("lib.rs", "mail_dkim_keygen"),
             ("lib.rs", "mail_init"),
             ("lib.rs", "mail_list"),
             ("lib.rs", "mail_mark_read"),

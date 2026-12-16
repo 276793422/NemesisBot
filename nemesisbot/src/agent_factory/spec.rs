@@ -506,6 +506,18 @@ pub fn build_agent_loop_from_spec(
     };
     agent_loop.set_instruction_trust(instruction_trust);
     agent_loop.set_snapshot_role(&cfg.agents.defaults.snapshot_role);
+    // forge 记录面（BUG-20261216-002）：AgentLoop::new 恒 forge:None
+    // （loop.rs 构造不消费 tool_config.forge），唯一入口是 late-binding
+    // setter——与主 loop 装配（agent_factory/main.rs）同款。漏接时
+    // tool_dispatch/run_loop 的记录守卫 `if let Some(ref forge)` 静默
+    // 跳过零日志，项目会话/自建 agent 工具调用一条不记。is_enabled()
+    // 热读 config.forge.json 主开关，开关关时行为与旧剥离形态一致。
+    #[cfg(feature = "forge")]
+    {
+        if let Some(ref forge) = shared.forge {
+            agent_loop.set_forge(forge.clone());
+        }
+    }
     // 急停：绑同一个 Arc——estop 触发连项目 loop 一起冻结（手验项）。
     agent_loop.set_estop(shared.estop.clone());
     // 语音 realtime：项目会话同样可发起语音对话（接力注册经
@@ -760,13 +772,17 @@ pub fn build_agent_loop_from_spec(
             "[AgentFactory] project loop sleep budget armed: {total}s total (board.worker.max_sleep_total_secs, explicit)"
         );
     }
-    // 剥离：skills/forge 不挂项目 loop（None 覆盖对 cfg 双臂类型
-    // 都成立——字段在 feature 关闭时本就是 Option<>）。工具集差异 =
-    // 项目 prompt 更短 + 两 loop 共有工具 schema 交集字节一致（测试钉死）。
+    // 剥离：skills 不挂项目 loop（None 覆盖对 cfg 双臂类型都成立——
+    // 字段在 feature 关闭时本就是 Option<>）。工具集差异 = 项目 prompt
+    // 更短 + 两 loop 共有工具 schema 交集字节一致（测试钉死）。
+    // BUG-20261216-002：原 2026-09-08 剥离清单把 forge 捆绑裁掉（当时
+    // 理由是 R1 禁异步续行，forge 与之无关被捎带），forge 记录链
+    // （tool_dispatch/llm_turn 经 loop.forge 记经验+轨迹）自此在项目
+    // 会话/自建 agent 上恒断——自学习永远收不到这两类会话的料。
+    // 2026-12-16 与主 loop 对齐：工具（forge_executor）+ 记录
+    // （下方 set_forge）双开；skills 剥离保留（主 workspace 资产边界）。
     tool_config.skills_loader = None;
     tool_config.skills_registry = None;
-    tool_config.forge = None;
-    tool_config.forge_executor = None;
     // TIANGONG 存在性声明闭包（天工系统 v1；2026-12-01 项目臂起项目
     // loop 与 selfbuilt 同面接镜像 home 句柄）：
     // 层锚定 = 各 pair code_root 侧项目层级（根 + 排序直接子目录），

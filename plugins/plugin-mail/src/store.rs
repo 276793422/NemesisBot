@@ -25,6 +25,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use nemesis_mail_protocol::{decode_body_cte, decode_rfc2047};
+
 /// 地址合法性（路径段安全 + RFC 形态粗检）：ASCII 字母数字 + `@._+-`，
 /// 拒 `..`、路径分隔符、`:`（Windows 文件名禁）、空白与控制字符；
 /// 形态须 `local@domain` 两段非空；总长 ≤254（RFC 5321 limit）。
@@ -328,7 +330,11 @@ impl MailStore {
                     mailbox: mailbox.clone(),
                     seen,
                     from: extract_header(&eml, "From").unwrap_or_default(),
-                    subject: extract_header(&eml, "Subject").unwrap_or_default(),
+                    // 列表主题出站对称解码（RFC 2047 encoded-word → 原文；
+                    // 发送侧 encode_rfc2047_subject 编码，出口不解 = 中文
+                    // 主题显示 `=?UTF-8?B?...?=` 乱码。存储保持原始字节，
+                    // POP3 RETR 同源不动。
+                    subject: decode_rfc2047(&extract_header(&eml, "Subject").unwrap_or_default()),
                     date: extract_header(&eml, "Date").unwrap_or_default(),
                     message_id: extract_header(&eml, "Message-ID").unwrap_or_default(),
                     size,
@@ -363,8 +369,11 @@ impl MailStore {
         Ok(None)
     }
 
-    /// 读信全文 → (元数据, 正文)。正文 = 头块之后全部（保留原始字节，
-    /// POP3 RETR 同源）。
+    /// 读信全文 → (元数据, 正文)。正文 = 头块之后全部按
+    /// Content-Transfer-Encoding 解码（WSAPI/agent 工具面消费——出站
+    /// base64 编码的中文正文出口不解 = 显示乱码；base64 解码臂与 IMAP
+    /// 路径同源 [`nemesis_mail_protocol::decode_body_cte`]）。存储保持
+    /// 原始字节不动（POP3 RETR 走 [`Self::read_raw`] 原始快照语义）。
     pub fn read(&self, id: &str) -> Result<(MailItem, String), String> {
         let Some((mailbox, path, seen)) = self.find_message(id)? else {
             return Err(format!("邮件不存在：{id}"));
@@ -377,12 +386,13 @@ impl MailStore {
             mailbox,
             seen,
             from: extract_header(&headers, "From").unwrap_or_default(),
-            subject: extract_header(&headers, "Subject").unwrap_or_default(),
+            subject: decode_rfc2047(&extract_header(&headers, "Subject").unwrap_or_default()),
             date: extract_header(&headers, "Date").unwrap_or_default(),
             message_id: extract_header(&headers, "Message-ID").unwrap_or_default(),
             size,
         };
-        Ok((item, body))
+        let cte = extract_header(&headers, "Content-Transfer-Encoding").unwrap_or_default();
+        Ok((item, decode_body_cte(&body, &cte)))
     }
 
     /// 读信原始 .eml 全文（POP3 RETR/TOP 快照路径失效时的回源通道——

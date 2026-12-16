@@ -36,3 +36,6 @@ chrono = "0.4"
 
 [dev-dependencies]
 tempfile = "3"
+# client DKIM 接线测试：测试密钥生成（同协议 crate dkim 测试形态）。
+rsa = { version = "0.9", features = ["sha2"] }
+rand = "0.8"

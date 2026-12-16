@@ -2,12 +2,14 @@
 //! 超限 552 + STARTTLS 负例 + 反垃圾闸 + idle 超时）/ POP3 e2e（USER 映射 +
 //! 拒绝 fail-open 锁定 + 并集 UIDL 前缀 + RETR 字节一致 + DELE+QUIT 真删 +
 //! idle 超时 + TOP 出站点填充与 RETR 同口径 + PASS 恒时比对判定面）/
-//! client 信封地址形态闸 / 启动准入闸四态 / TLS 装配 fail-closed。
+//! client 信封地址形态闸 / client TLS 连接模式（互通计划 B1/B3：判定面 +
+//! STARTTLS 自签回环全流程 + opportunistic 明文回落 + 显式拒发 + 显式明文）/
+//! 启动准入闸四态 / TLS 装配 fail-closed。
 //!
-//! 诚实边界：TLS 握手正例（POP3S / STARTTLS 升级）不做进程内 e2e——需要
-//! 证书链夹具（rcgen 非依赖），真机 UAT 用 openssl 两级链覆盖；协议编码函数
-//! 已由 nemesis-channels 434 套件（email 通道同源路径）覆盖；此处只覆盖
-//! store/服务端/闸面。
+//! 诚实边界：STARTTLS 正例用 openssl 运行时生成回环自签证书（静态 PEM 夹具
+//! 会触 GitHub push protection；环境无 openssl = 诚实 SKIP）；POP3S 握手
+//! 正例不做进程内 e2e，真机 UAT 用 openssl 两级链覆盖；协议编码函数已由
+//! nemesis-channels 434 套件（email 通道同源路径）覆盖。
 
 use std::sync::Arc;
 
@@ -263,6 +265,20 @@ async fn send_line(w: &mut OwnedWriteHalf, line: &str) {
         .expect("write");
 }
 
+/// EHLO 多行应答消费：读到末行（第 4 字节非 `-`）为止，返回全部行。
+/// 广告行数增删（如 SIZE，互通计划 B2）不再需要逐测试改行数魔数。
+async fn recv_ehlo(r: &mut BufReader<OwnedReadHalf>) -> Vec<String> {
+    let mut lines = Vec::new();
+    loop {
+        let line = recv_line(r).await;
+        let is_last = line.get(3..4) != Some("-");
+        lines.push(line);
+        if is_last {
+            return lines;
+        }
+    }
+}
+
 async fn spawn_smtp_full(
     store: Arc<MailStore>,
     settings: SmtpSettings,
@@ -304,6 +320,32 @@ async fn spawn_smtp(
     .await
 }
 
+/// STARTTLS 面：显式传 acceptor（spawn_smtp_full 硬编码 None 明文面——
+/// TLS 正例已不再只归真机 UAT，互通计划 B3 起 openssl 运行时证书覆盖）。
+async fn spawn_smtp_tls(
+    store: Arc<MailStore>,
+    settings: SmtpSettings,
+    acceptor: Arc<tokio_rustls::TlsAcceptor>,
+) -> (u16, tokio::sync::watch::Sender<bool>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let ctx = Arc::new(SmtpCtx {
+        store,
+        host: null_host(),
+    });
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(crate::smtp_server::run(
+        listener,
+        ctx,
+        Arc::new(settings),
+        Some(acceptor),
+        rx,
+    ));
+    (port, tx)
+}
+
 #[tokio::test]
 async fn smtp_registered_delivery_and_two_level_gate() {
     let (_dir, store) = temp_store();
@@ -314,9 +356,15 @@ async fn smtp_registered_delivery_and_two_level_gate() {
     assert!(recv_line(&mut r).await.starts_with("220"));
 
     send_line(&mut w, "EHLO tester").await;
-    // EHLO 多行应答：末行 250（无连字符）——两行都消费。
-    assert!(recv_line(&mut r).await.starts_with("250-"));
-    assert!(recv_line(&mut r).await.starts_with("250 "));
+    // EHLO 多行应答：读到末行（行数随广告增删无关紧要）。
+    let ehlo_lines = recv_ehlo(&mut r).await;
+    assert!(
+        ehlo_lines
+            .last()
+            .map(|l| l.starts_with("250 "))
+            .unwrap_or(false),
+        "EHLO 末行应为终结码：{ehlo_lines:?}"
+    );
 
     send_line(&mut w, "MAIL FROM:<ext@other.com>").await;
     assert!(recv_line(&mut r).await.starts_with("250"));
@@ -388,8 +436,7 @@ async fn smtp_oversize_rejected_552() {
     let (mut r, mut w) = smtp_session(port).await;
     let _ = recv_line(&mut r).await; // 220
     send_line(&mut w, "EHLO t").await;
-    let _ = recv_line(&mut r).await; // 250-
-    let _ = recv_line(&mut r).await; // 250 末行
+    let _ = recv_ehlo(&mut r).await; // 250-.../末行都消费
     send_line(&mut w, "MAIL FROM:<a@b.c>").await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
@@ -419,8 +466,7 @@ async fn smtp_multi_rcpt_delivers_to_each_mailbox() {
     let (mut r, mut w) = smtp_session(port).await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "EHLO t").await;
-    let _ = recv_line(&mut r).await; // 250-
-    let _ = recv_line(&mut r).await; // 250 末行
+    let _ = recv_ehlo(&mut r).await; // 250-.../末行都消费
     send_line(&mut w, "MAIL FROM:<a@b.c>").await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
@@ -455,12 +501,15 @@ async fn smtp_starttls_unavailable_without_cert() {
     let (mut r, mut w) = smtp_session(port).await;
     let _ = recv_line(&mut r).await; // 220
     send_line(&mut w, "EHLO t").await;
-    // 无 acceptor：EHLO 两行、不含 STARTTLS 广告（opportunistic 不虚报）。
-    let l1 = recv_line(&mut r).await;
-    let l2 = recv_line(&mut r).await;
+    // 无 acceptor：EHLO 广告 SIZE/末行、不含 STARTTLS（opportunistic 不虚报）。
+    let lines = recv_ehlo(&mut r).await;
     assert!(
-        !l1.contains("STARTTLS") && !l2.contains("STARTTLS"),
-        "无证书不得广告 STARTTLS：{l1} / {l2}"
+        !lines.iter().any(|l| l.contains("STARTTLS")),
+        "无证书不得广告 STARTTLS：{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("250-SIZE ")),
+        "EHLO 应广告 SIZE（RFC 1870）：{lines:?}"
     );
     // 客户端强发 STARTTLS = 502（能力不存在）。
     send_line(&mut w, "STARTTLS").await;
@@ -483,8 +532,7 @@ async fn smtp_max_messages_gate_closes_connection() {
     let (mut r, mut w) = smtp_session(port).await;
     let _ = recv_line(&mut r).await; // 220
     send_line(&mut w, "EHLO t").await;
-    let _ = recv_line(&mut r).await;
-    let _ = recv_line(&mut r).await;
+    let _ = recv_ehlo(&mut r).await;
     // 第一封：正常收（闸限 = 1）。
     send_line(&mut w, "MAIL FROM:<a@b.c>").await;
     let _ = recv_line(&mut r).await;
@@ -526,8 +574,7 @@ async fn smtp_rcpt_failures_gate_closes_connection() {
     let (mut r, mut w) = smtp_session(port).await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "EHLO t").await;
-    let _ = recv_line(&mut r).await;
-    let _ = recv_line(&mut r).await;
+    let _ = recv_ehlo(&mut r).await;
     send_line(&mut w, "MAIL FROM:<a@b.c>").await;
     let _ = recv_line(&mut r).await;
 
@@ -977,9 +1024,15 @@ async fn smtp_multibyte_command_line_does_not_kill_session() {
     assert!(recv_line(&mut r).await.starts_with("220"));
 
     send_line(&mut w, "EHLO tester").await;
-    // EHLO 多行应答：末行 250（无连字符）——两行都消费。
-    assert!(recv_line(&mut r).await.starts_with("250-"));
-    assert!(recv_line(&mut r).await.starts_with("250 "));
+    // EHLO 多行应答：读到末行（行数随广告增删无关紧要）。
+    let ehlo_lines = recv_ehlo(&mut r).await;
+    assert!(
+        ehlo_lines
+            .last()
+            .map(|l| l.starts_with("250 "))
+            .unwrap_or(false),
+        "EHLO 末行应为终结码：{ehlo_lines:?}"
+    );
 
     // CJK 行：字节 10 落在第 4 个汉字（3 字节/字）中间——修复前此处 panic
     // = 连接无 500 应答直接 EOF（recv_line expect 崩测试即假红信号）。
@@ -1002,8 +1055,14 @@ async fn smtp_inverted_bracket_envelope_does_not_kill_session() {
     assert!(recv_line(&mut r).await.starts_with("220"));
 
     send_line(&mut w, "EHLO tester").await;
-    assert!(recv_line(&mut r).await.starts_with("250-"));
-    assert!(recv_line(&mut r).await.starts_with("250 "));
+    let ehlo_lines = recv_ehlo(&mut r).await;
+    assert!(
+        ehlo_lines
+            .last()
+            .map(|l| l.starts_with("250 "))
+            .unwrap_or(false),
+        "EHLO 末行应为终结码：{ehlo_lines:?}"
+    );
 
     // 括号次序倒置（'<' 在 '>' 之后）——修复前 find/rfind 逆序区间
     // `&trimmed[8..3]` panic。修复后按无括号形态走裸地址回落，250 继续会话。
@@ -1115,6 +1174,332 @@ async fn client_send_rejects_envelope_address_injection() {
 }
 
 // ---------------------------------------------------------------------------
+// client TLS 连接模式（互通计划 B1/B3）：判定面 + STARTTLS 活体矩阵
+// ---------------------------------------------------------------------------
+
+/// openssl 运行时生成回环两级链（root 自签 CA + leaf SAN=IP:127.0.0.1）——
+/// 静态 PEM 夹具会触 GitHub push protection（仓史纪律：测试密钥必须运行时
+/// 生成）；单张自签 CA:TRUE 证书当端实体呈递会被 rustls 拒
+/// （CaUsedAsEndEntity），必须两级。返回 (信任根路径, 服务端链路径, 服务端
+/// 私钥路径)；环境无 openssl 或生成失败 = None（调用方诚实 SKIP 并注明原因）。
+fn try_generate_loopback_cert(dir: &std::path::Path) -> Option<(String, String, String)> {
+    let run = |args: &[&str]| -> Option<std::process::Output> {
+        let mut cmd = std::process::Command::new("openssl");
+        cmd.args(args);
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            eprintln!(
+                "SKIP：openssl 生成失败（{:?}）: {}",
+                args.first(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return None;
+        }
+        Some(out)
+    };
+    let p = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let (root_key, root_cert, leaf_key) =
+        (p("root-key.pem"), p("root-cert.pem"), p("leaf-key.pem"));
+    let leaf_csr = p("leaf.csr");
+    let leaf_cert = p("leaf-cert.pem");
+    let chain = p("server-chain.pem");
+
+    // ① root 自签 CA（basicConstraints 显式 CA:TRUE）。
+    run(&[
+        "req",
+        "-x509",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-nodes",
+        "-days",
+        "2",
+        "-subj",
+        "/CN=loopback-root",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-keyout",
+        &root_key,
+        "-out",
+        &root_cert,
+    ])?;
+    // ② leaf CSR（SAN=IP:127.0.0.1，端实体）。
+    run(&[
+        "req",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-nodes",
+        "-subj",
+        "/CN=127.0.0.1",
+        "-keyout",
+        &leaf_key,
+        "-out",
+        &leaf_csr,
+    ])?;
+    // ③ root 签发 leaf（SAN + CA:FALSE 走 extfile）。
+    let ext = dir.join("leaf-ext.cnf");
+    std::fs::write(
+        &ext,
+        "subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n",
+    )
+    .ok()?;
+    run(&[
+        "x509",
+        "-req",
+        "-in",
+        &leaf_csr,
+        "-CA",
+        &root_cert,
+        "-CAkey",
+        &root_key,
+        "-days",
+        "2",
+        "-extfile",
+        ext.to_str()?,
+        "-out",
+        &leaf_cert,
+    ])?;
+    // ④ 服务端链 = leaf 在前 + root 在后（rustls 单证书链文件形态）。
+    let leaf_pem = std::fs::read(&leaf_cert).ok()?;
+    let root_pem = std::fs::read(&root_cert).ok()?;
+    std::fs::write(&chain, [leaf_pem, root_pem].concat()).ok()?;
+    Some((root_cert, chain, leaf_key))
+}
+
+#[test]
+fn client_tls_mode_resolution_surface() {
+    use crate::client::{ResolvedMode, resolve_tls_mode};
+    let mk = |tls_mode: &str, port: u16| ClientSettings {
+        enabled: true,
+        smtp_host: "smtp.example.com".into(),
+        smtp_port: port,
+        tls_mode: tls_mode.into(),
+        ..Default::default()
+    };
+    // auto / 缺省：按端口推断——465 = implicit，其余 = opportunistic STARTTLS。
+    assert_eq!(resolve_tls_mode(&mk("", 465)), ResolvedMode::Implicit);
+    assert_eq!(
+        resolve_tls_mode(&mk("auto", 25)),
+        ResolvedMode::StartTls {
+            fallback_plain: true
+        }
+    );
+    assert_eq!(
+        resolve_tls_mode(&mk("", 587)),
+        ResolvedMode::StartTls {
+            fallback_plain: true
+        }
+    );
+    // 显式模式无视端口。
+    assert_eq!(
+        resolve_tls_mode(&mk("implicit", 25)),
+        ResolvedMode::Implicit
+    );
+    assert_eq!(
+        resolve_tls_mode(&mk("starttls", 465)),
+        ResolvedMode::StartTls {
+            fallback_plain: false
+        }
+    );
+    assert_eq!(resolve_tls_mode(&mk("plain", 465)), ResolvedMode::Plain);
+    // 大小写与首尾空白不敏感。
+    assert_eq!(
+        resolve_tls_mode(&mk("  STARTTLS  ", 587)),
+        ResolvedMode::StartTls {
+            fallback_plain: false
+        }
+    );
+    // 非法值：WARN 落 auto（端口推断），不拒载不猜。
+    assert_eq!(resolve_tls_mode(&mk("tls?", 465)), ResolvedMode::Implicit);
+    assert_eq!(
+        resolve_tls_mode(&mk("tls?", 587)),
+        ResolvedMode::StartTls {
+            fallback_plain: true
+        }
+    );
+}
+
+#[test]
+fn client_ehlo_capability_detection() {
+    use crate::client::ehlo_advertises;
+    let lines = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+    // 250-STARTTLS / 250 STARTTLS 同判（continuation 与末行形态）。
+    assert!(ehlo_advertises(
+        &lines(&["250-mailbot Hello", "250-SIZE 10485760", "250 STARTTLS"]),
+        "STARTTLS"
+    ));
+    assert!(ehlo_advertises(
+        &lines(&["250-mailbot Hello", "250 STARTTLS"]),
+        "STARTTLS"
+    ));
+    // 未广告不误报。
+    let no_tls = lines(&["250-mailbot Hello", "250-SIZE 10485760", "250 OK"]);
+    assert!(!ehlo_advertises(&no_tls, "STARTTLS"));
+    // 带参数能力（SIZE）取首词比对；参数值本身不算能力。
+    assert!(ehlo_advertises(&no_tls, "SIZE"));
+    assert!(!ehlo_advertises(&no_tls, "10485760"));
+    // 大小写不敏感。
+    assert!(ehlo_advertises(&lines(&["250 starttls"]), "STARTTLS"));
+    // 短行/畸形行安全跳过。
+    assert!(!ehlo_advertises(&lines(&["250x", "ab"]), "STARTTLS"));
+}
+
+#[tokio::test]
+async fn client_starttls_full_flow_self_signed_loopback() {
+    let cert_dir = tempfile::tempdir().expect("tempdir");
+    let Some((ca_path, chain_path, key_path)) = try_generate_loopback_cert(cert_dir.path()) else {
+        eprintln!("SKIP：环境无 openssl（STARTTLS 正例另有真机 UAT 覆盖）");
+        return;
+    };
+    // 服务端面（生产装配路径 build_face_tls）→ acceptor。
+    let cfg = crate::build_face_tls(
+        &crate::TlsServerSettings {
+            enabled: true,
+            cert_path: chain_path,
+            key_path,
+        },
+        "SMTP",
+    )
+    .expect("服务端 TLS 装配")
+    .expect("acceptor 在场");
+    let (_dir, store) = temp_store();
+    store.addr_add("peer@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_smtp_tls(
+        store.clone(),
+        SmtpSettings {
+            enabled: true,
+            local_domains: domains(),
+            max_message_bytes: 10 * 1024 * 1024,
+            ..Default::default()
+        },
+        crate::to_acceptor(cfg),
+    )
+    .await;
+
+    let st = ClientSettings {
+        enabled: true,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: port,
+        username: "bot@corp.example".into(),
+        from: "bot@corp.example".into(),
+        tls_mode: "starttls".into(),
+        // client 以 root 证书作信任根验证服务端两级链（SAN=IP:127.0.0.1）。
+        ca_cert_path: ca_path,
+        ..Default::default()
+    };
+    let msg_id = crate::client::send(
+        &st,
+        "peer@corp.example",
+        "interop-starttls",
+        "starttls payload",
+    )
+    .await
+    .expect("STARTTLS 全流程投递成功");
+    assert!(!msg_id.is_empty(), "回执 Message-ID 在场");
+
+    let q = MailQuery {
+        mailbox: Some("peer@corp.example".into()),
+        ..Default::default()
+    };
+    let items = store.list(&q).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].subject, "interop-starttls");
+    let (_meta, body) = store.read(&items[0].id).unwrap();
+    assert!(body.contains("starttls payload"), "正文落地：{body:?}");
+}
+
+#[tokio::test]
+async fn client_opportunistic_plain_fallback_when_no_starttls() {
+    let (_dir, store) = temp_store();
+    store.addr_add("peer@corp.example", &domains()).unwrap();
+    // 明文服务端（无 acceptor = 不广告 STARTTLS）。
+    let (port, _tx) = spawn_smtp(store.clone(), 10 * 1024 * 1024).await;
+    let st = ClientSettings {
+        enabled: true,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: port,
+        username: "bot@corp.example".into(),
+        from: "bot@corp.example".into(),
+        // auto + 非标端口 = opportunistic：无广告 → WARN 明文继续。
+        tls_mode: "auto".into(),
+        ..Default::default()
+    };
+    crate::client::send(
+        &st,
+        "peer@corp.example",
+        "interop-plain-fallback",
+        "opportunistic payload",
+    )
+    .await
+    .expect("无广告时明文 fallback 投递成功");
+    let q = MailQuery {
+        mailbox: Some("peer@corp.example".into()),
+        ..Default::default()
+    };
+    assert_eq!(store.list(&q).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn client_explicit_starttls_refuses_when_not_advertised() {
+    let (_dir, store) = temp_store();
+    store.addr_add("peer@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_smtp(store.clone(), 10 * 1024 * 1024).await;
+    let st = ClientSettings {
+        enabled: true,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: port,
+        username: "bot@corp.example".into(),
+        from: "bot@corp.example".into(),
+        tls_mode: "starttls".into(), // 显式指定不吃 fallback
+        ..Default::default()
+    };
+    let err = crate::client::send(&st, "peer@corp.example", "s", "b")
+        .await
+        .expect_err("对端未广告 STARTTLS 必须拒发");
+    assert!(err.contains("未广告 STARTTLS"), "{err}");
+    // 拒发不留半封信。
+    let q = MailQuery {
+        mailbox: Some("peer@corp.example".into()),
+        ..Default::default()
+    };
+    assert_eq!(store.list(&q).unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn client_explicit_plain_mode_delivers() {
+    let (_dir, store) = temp_store();
+    store.addr_add("peer@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_smtp(store.clone(), 10 * 1024 * 1024).await;
+    let st = ClientSettings {
+        enabled: true,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: port,
+        username: "bot@corp.example".into(),
+        from: "bot@corp.example".into(),
+        tls_mode: "plain".into(),
+        ..Default::default()
+    };
+    crate::client::send(
+        &st,
+        "peer@corp.example",
+        "interop-explicit-plain",
+        "plain payload",
+    )
+    .await
+    .expect("显式 plain 模式投递成功");
+    let q = MailQuery {
+        mailbox: Some("peer@corp.example".into()),
+        ..Default::default()
+    };
+    let items = store.list(&q).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].subject, "interop-explicit-plain");
+}
+
+// ---------------------------------------------------------------------------
 // BUG-20261205-024 有界行读（先限长后缓冲）
 // ---------------------------------------------------------------------------
 
@@ -1129,8 +1514,7 @@ async fn smtp_data_long_line_accepted() {
     let (mut r, mut w) = smtp_session(port).await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "EHLO t").await;
-    let _ = recv_line(&mut r).await;
-    let _ = recv_line(&mut r).await;
+    let _ = recv_ehlo(&mut r).await;
     send_line(&mut w, "MAIL FROM:<a@b.c>").await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
@@ -1167,8 +1551,7 @@ async fn smtp_data_non_utf8_rejected_with_reply_and_session_survives() {
     let (mut r, mut w) = smtp_session(port).await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "EHLO t").await;
-    let _ = recv_line(&mut r).await;
-    let _ = recv_line(&mut r).await;
+    let _ = recv_ehlo(&mut r).await;
     send_line(&mut w, "MAIL FROM:<a@b.c>").await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
@@ -1261,8 +1644,7 @@ async fn smtp_oversize_552_then_session_stays_synced_and_usable() {
     let (mut r, mut w) = smtp_session(port).await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "EHLO t").await;
-    let _ = recv_line(&mut r).await;
-    let _ = recv_line(&mut r).await;
+    let _ = recv_ehlo(&mut r).await;
     send_line(&mut w, "MAIL FROM:<a@b.c>").await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
@@ -1317,8 +1699,7 @@ async fn smtp_rcpt_duplicate_delivers_once() {
     let (mut r, mut w) = smtp_session(port).await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "EHLO t").await;
-    let _ = recv_line(&mut r).await;
-    let _ = recv_line(&mut r).await;
+    let _ = recv_ehlo(&mut r).await;
     send_line(&mut w, "MAIL FROM:<a@b.c>").await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
@@ -1392,8 +1773,7 @@ async fn smtp_rcpt_case_variant_delivers_to_canonical_mailbox() {
     let (mut r, mut w) = smtp_session(port).await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "EHLO t").await;
-    let _ = recv_line(&mut r).await;
-    let _ = recv_line(&mut r).await;
+    let _ = recv_ehlo(&mut r).await;
     send_line(&mut w, "MAIL FROM:<a@b.c>").await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "RCPT TO:<Zoo@Corp.Example>").await;
@@ -1491,8 +1871,7 @@ async fn smtp_envelope_cleared_after_data_and_ehlo() {
     let (mut r, mut w) = smtp_session(port).await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "EHLO t").await;
-    let _ = recv_line(&mut r).await;
-    let _ = recv_line(&mut r).await;
+    let _ = recv_ehlo(&mut r).await;
     send_line(&mut w, "MAIL FROM:<a@b.c>").await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
@@ -1516,8 +1895,7 @@ async fn smtp_envelope_cleared_after_data_and_ehlo() {
     send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "EHLO t2").await;
-    let _ = recv_line(&mut r).await;
-    let _ = recv_line(&mut r).await;
+    let _ = recv_ehlo(&mut r).await;
     send_line(&mut w, "DATA").await;
     let resp = recv_line(&mut r).await;
     assert!(resp.starts_with("503"), "EHLO 后信封必须已清：{resp}");
@@ -1537,8 +1915,7 @@ async fn smtp_rcpt_without_mail_is_503() {
     let (mut r, mut w) = smtp_session(port).await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "EHLO t").await;
-    let _ = recv_line(&mut r).await;
-    let _ = recv_line(&mut r).await;
+    let _ = recv_ehlo(&mut r).await;
     send_line(&mut w, "RCPT TO:<zoo@corp.example>").await;
     let resp = recv_line(&mut r).await;
     assert!(resp.starts_with("503"), "无 MAIL 的 RCPT 应 503：{resp}");
@@ -1569,8 +1946,7 @@ async fn smtp_local_error_is_transient_451_not_counted() {
     let (mut r, mut w) = smtp_session(port).await;
     let _ = recv_line(&mut r).await;
     send_line(&mut w, "EHLO t").await;
-    let _ = recv_line(&mut r).await;
-    let _ = recv_line(&mut r).await;
+    let _ = recv_ehlo(&mut r).await;
     send_line(&mut w, "MAIL FROM:<a@b.c>").await;
     let _ = recv_line(&mut r).await;
 
@@ -1852,4 +2228,464 @@ async fn pop3_err_responses_end_with_crlf() {
         );
         assert!(raw.starts_with("-ERR"), "应答应为 -ERR（{cmd}）: {raw:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// store 读出口编码对称解码（中文乱码根修）：网络投递落库形态 = RFC 2047
+// 编码主题 + base64 CTE 正文（发送侧 build_smtp_message 出站编码），出口
+// 不解码 = 列表/读取中文显示乱码。解码臂单一真相源在协议 crate
+//（decode_rfc2047 / decode_body_cte），存储保持原始字节（POP3 RETR 不动）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn store_list_read_decode_rfc2047_subject_and_base64_body() {
+    use nemesis_mail_protocol::{encode_body_mime, encode_rfc2047_subject};
+
+    let (_dir, store) = temp_store();
+    store.addr_add("cn@corp.example", &domains()).unwrap();
+
+    let body = "你好世界\r\n中文正文第二行\r\n";
+    let (cte_line, body_out) = encode_body_mime(body);
+    assert!(
+        cte_line.contains("base64"),
+        "非 ASCII 正文出站应为 base64 CTE，got: {cte_line:?}"
+    );
+    let eml = format!(
+        "From: peer@other.example\r\n\
+         To: cn@corp.example\r\n\
+         Subject: {}\r\n\
+         Date: Wed, 16 Dec 2026 12:00:00 +0000\r\n\
+         Message-ID: <cn-test@other.example>\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: text/plain; charset=UTF-8\r\n\
+         {}\r\n\
+         {}",
+        encode_rfc2047_subject("中文标题测试"),
+        cte_line, // encode_body_mime 返回完整 Content-Transfer-Encoding 头行
+        body_out
+    );
+    store.deliver("cn@corp.example", &eml).unwrap();
+
+    // 列表：主题解回原文（编码形态 = 乱码根因面）
+    let q = MailQuery {
+        mailbox: Some("cn@corp.example".into()),
+        unread_only: false,
+        limit: Some(10),
+        offset: None,
+    };
+    let items = store.list(&q).unwrap();
+    assert_eq!(items.len(), 1, "落库一封应列出一封");
+    assert_eq!(
+        items[0].subject, "中文标题测试",
+        "列表主题应解码为中文原文，got: {:?}",
+        items[0].subject
+    );
+
+    // 读取：主题解码 + 正文按 CTE 解码
+    let (meta, body_read) = store.read(&items[0].id).unwrap();
+    assert_eq!(meta.subject, "中文标题测试", "读取主题应解码为中文原文");
+    assert!(
+        body_read.contains("你好世界") && body_read.contains("中文正文第二行"),
+        "读取正文应按 base64 CTE 解码回中文原文，got: {body_read:?}"
+    );
+
+    // 原始快照语义不动：read_raw 保持编码字节（POP3 RETR 同源）
+    let raw = store.read_raw(&items[0].id).unwrap();
+    assert!(
+        raw.contains("Content-Transfer-Encoding: base64"),
+        "原始快照必须保持出站编码字节（POP3 RETR 同源），got: {raw:?}"
+    );
+}
+
+#[test]
+fn store_list_read_ascii_mail_unchanged_by_decode_layer() {
+    // 既有 ASCII 信零漂移：无 encoded-word 主题 + 7bit 正文原样透传。
+    let (_dir, store) = temp_store();
+    store.addr_add("ascii@corp.example", &domains()).unwrap();
+    store
+        .deliver(
+            "ascii@corp.example",
+            "From: p@x.example\r\nSubject: plain-subject\r\n\r\nplain-body\r\n",
+        )
+        .unwrap();
+    let q = MailQuery {
+        mailbox: Some("ascii@corp.example".into()),
+        unread_only: false,
+        limit: Some(10),
+        offset: None,
+    };
+    let items = store.list(&q).unwrap();
+    assert_eq!(items[0].subject, "plain-subject", "ASCII 主题应原样");
+    let (_meta, body) = store.read(&items[0].id).unwrap();
+    assert!(
+        body.contains("plain-body"),
+        "无 CTE 头正文应原样透传（缺省 7bit），got: {body:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 公网直投发信（EHLO 名可配 + DKIM 签名接线，2026-12-16）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn client_ehlo_name_defaults_to_mailbot() {
+    // 空/全空白回落 mailbot（存量配置零漂移）；非空白原样（trim）。
+    let c = ClientSettings::default();
+    assert_eq!(crate::client::ehlo_name(&c), "mailbot");
+    let blank = ClientSettings {
+        ehlo_name: "   ".into(),
+        ..Default::default()
+    };
+    assert_eq!(crate::client::ehlo_name(&blank), "mailbot");
+    let custom = ClientSettings {
+        ehlo_name: "  mail.corp.example  ".into(),
+        ..Default::default()
+    };
+    assert_eq!(crate::client::ehlo_name(&custom), "mail.corp.example");
+}
+
+#[tokio::test]
+async fn client_ehlo_name_custom_reaches_wire() {
+    // 迷你服务器只验一件事：会话首命令 = EHLO <配置名>。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let (r, mut w) = sock.into_split();
+        let mut r = BufReader::new(r);
+        w.write_all(b"220 mini SMTP ready\r\n").await.unwrap();
+        let mut line = String::new();
+        r.read_line(&mut line).await.unwrap();
+        assert_eq!(
+            line.trim(),
+            "EHLO custom.mail.example",
+            "EHLO 名应按配置上 wire"
+        );
+        w.write_all(b"250-mini\r\n250 OK\r\n").await.unwrap();
+        loop {
+            let mut l = String::new();
+            if r.read_line(&mut l).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let t = l.trim_end().to_string();
+            if t == "QUIT" {
+                w.write_all(b"221 bye\r\n").await.unwrap();
+                break;
+            }
+            if t == "DATA" {
+                w.write_all(b"354 go\r\n").await.unwrap();
+                loop {
+                    let mut pl = String::new();
+                    r.read_line(&mut pl).await.unwrap();
+                    if pl.trim_end() == "." {
+                        break;
+                    }
+                }
+                w.write_all(b"250 queued\r\n").await.unwrap();
+                continue;
+            }
+            w.write_all(b"250 OK\r\n").await.unwrap();
+        }
+    });
+    let st = ClientSettings {
+        enabled: true,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: port,
+        username: "u@corp.example".into(),
+        from: "u@corp.example".into(),
+        tls_mode: "plain".into(),
+        ehlo_name: "custom.mail.example".into(),
+        ..Default::default()
+    };
+    crate::client::send(&st, "peer@corp.example", "s", "b")
+        .await
+        .expect("定制 EHLO 名投递成功");
+    server.await.unwrap();
+}
+
+fn write_dkim_key(dir: &std::path::Path) -> std::path::PathBuf {
+    use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+    let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).expect("测试密钥");
+    let pem = key.to_pkcs8_pem(LineEnding::LF).expect("导出").to_string();
+    let path = dir.join("dkim_priv.pem");
+    std::fs::write(&path, pem).expect("写钥");
+    path
+}
+
+#[tokio::test]
+async fn client_dkim_signature_persists_in_raw_delivery() {
+    let (_dir, store) = temp_store();
+    store.addr_add("peer@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_smtp(store.clone(), 10 * 1024 * 1024).await;
+    let key_dir = tempfile::tempdir().unwrap();
+    let key_path = write_dkim_key(key_dir.path());
+    let st = ClientSettings {
+        enabled: true,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: port,
+        username: "bot@corp.example".into(),
+        from: "bot@corp.example".into(),
+        tls_mode: "plain".into(),
+        dkim: crate::client::DkimSettings {
+            enabled: true,
+            domain: "corp.example".into(),
+            selector: "nb".into(),
+            key_path: key_path.to_string_lossy().to_string(),
+        },
+        ..Default::default()
+    };
+    crate::client::send(&st, "peer@corp.example", "dkim-wired", "payload")
+        .await
+        .expect("DKIM 签名投递成功");
+    let q = MailQuery {
+        mailbox: Some("peer@corp.example".into()),
+        ..Default::default()
+    };
+    let items = store.list(&q).unwrap();
+    assert_eq!(items.len(), 1);
+    // 原始快照（read_raw）含 DKIM-Signature 头——签名发生在点填充前的消息
+    // 形态上，收方（QQ 等）看到的头即此形态。
+    let raw = store.read_raw(&items[0].id).unwrap();
+    assert!(
+        raw.contains("DKIM-Signature: v=1;"),
+        "DKIM 头应前插在原始快照：{raw:?}"
+    );
+    assert!(raw.contains("d=corp.example; s=nb;"), "d/s tag 在场");
+    assert!(raw.contains("bh="), "body hash 在场");
+    assert!(raw.contains("b="), "签名值在场");
+    // h= 头集形态。
+    assert!(
+        raw.contains("h=from:to:subject:date:message-id;"),
+        "五头签名集：{raw:?}"
+    );
+}
+
+#[tokio::test]
+async fn client_dkim_missing_key_file_fails_before_connect() {
+    let (_dir, store) = temp_store();
+    store.addr_add("peer@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_smtp(store.clone(), 10 * 1024 * 1024).await;
+    let st = ClientSettings {
+        enabled: true,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: port,
+        username: "bot@corp.example".into(),
+        from: "bot@corp.example".into(),
+        tls_mode: "plain".into(),
+        dkim: crate::client::DkimSettings {
+            enabled: true,
+            domain: "corp.example".into(),
+            selector: "nb".into(),
+            key_path: "Z:/no/such/key.pem".into(),
+        },
+        ..Default::default()
+    };
+    let err = crate::client::send(&st, "peer@corp.example", "s", "b")
+        .await
+        .expect_err("钥文件缺失必须拒发");
+    assert!(err.contains("key_path 读取失败"), "{err}");
+    // 连接前失败：一封信都不落。
+    let q = MailQuery {
+        mailbox: Some("peer@corp.example".into()),
+        ..Default::default()
+    };
+    assert!(store.list(&q).unwrap().is_empty(), "签名失败不产生半截投递");
+}
+
+#[tokio::test]
+async fn client_dkim_incomplete_config_fails_loud() {
+    let (_dir, store) = temp_store();
+    store.addr_add("peer@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_smtp(store.clone(), 10 * 1024 * 1024).await;
+    let st = ClientSettings {
+        enabled: true,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: port,
+        username: "bot@corp.example".into(),
+        from: "bot@corp.example".into(),
+        tls_mode: "plain".into(),
+        dkim: crate::client::DkimSettings {
+            enabled: true,
+            domain: String::new(),
+            selector: "nb".into(),
+            key_path: "x.pem".into(),
+        },
+        ..Default::default()
+    };
+    let err = crate::client::send(&st, "peer@corp.example", "s", "b")
+        .await
+        .expect_err("配置不完整必须 loud 拒发");
+    assert!(err.contains("必填"), "{err}");
+}
+
+#[tokio::test]
+async fn smtp_banner_name_configurable_and_default_fallback() {
+    // 定制名：greeting 与 EHLO 应答都带。
+    let (_dir, store) = temp_store();
+    store.addr_add("z@corp.example", &domains()).unwrap();
+    let (port, _tx) = spawn_smtp_full(
+        store.clone(),
+        SmtpSettings {
+            enabled: true,
+            local_domains: domains(),
+            max_message_bytes: 1024 * 1024,
+            ehlo_name: "mail.corp.example".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (mut r, mut w) = smtp_session(port).await;
+    assert!(
+        recv_line(&mut r).await.starts_with("220 mail.corp.example SMTP ready"),
+        "greeting 带定制服务端名"
+    );
+    send_line(&mut w, "EHLO tester").await;
+    assert!(
+        recv_line(&mut r).await.starts_with("250-mail.corp.example Hello"),
+        "EHLO 应答带定制服务端名"
+    );
+
+    // 缺省/空白回落 mailbot（存量零漂移）。
+    let (_dir2, store2) = temp_store();
+    let (port2, _tx2) = spawn_smtp(store2.clone(), 1024 * 1024).await;
+    let (mut r2, _w2) = smtp_session(port2).await;
+    assert!(
+        recv_line(&mut r2).await.starts_with("220 mailbot SMTP ready"),
+        "缺省名回落 mailbot"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// DKIM 密钥生成（治理面：入参闸 + 覆盖护栏 + cfg 回落 + 落盘/TXT 形态）
+// ---------------------------------------------------------------------------
+
+/// dkim_keygen_impl 经 with_state 取进程级静态 STATE——注入/清态配对 + 串行
+/// 锁（cargo test 默认并行，共享静态互踩 = 假红）。
+static DKIM_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+fn inject_state(dir: &std::path::Path, dkim: crate::client::DkimSettings) {
+    let st = crate::MailState {
+        cfg: parking_lot::RwLock::new(crate::MailConfig {
+            enabled: true,
+            smtp: SmtpSettings::default(),
+            pop3: Pop3Settings::default(),
+            client: ClientSettings {
+                dkim,
+                ..Default::default()
+            },
+        }),
+        store: Arc::new(MailStore::new(dir.join("mail"))),
+        host: null_host(),
+        runtime: tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime"),
+        servers: parking_lot::Mutex::new(crate::ServersState {
+            smtp: None,
+            pop3: None,
+        }),
+    };
+    *crate::STATE.lock() = Some(Arc::new(st));
+}
+
+fn clear_state() {
+    *crate::STATE.lock() = None;
+}
+
+fn out(json: &str) -> serde_json::Value {
+    let v: serde_json::Value = serde_json::from_str(json).expect("返回必须是 JSON");
+    assert_eq!(v["ok"], true, "成功路径 ok:true：{json}");
+    v
+}
+
+#[test]
+fn dkim_keygen_lands_pem_and_txt_from_cfg_fallback() {
+    let _g = DKIM_TEST_LOCK.lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    inject_state(
+        dir.path(),
+        crate::client::DkimSettings {
+            domain: "cfg.example".into(),
+            selector: "cfgsel".into(),
+            ..Default::default()
+        },
+    );
+    // arg 只带 key_path——selector/domain 回落 cfg（缺省 bits 2048）。
+    let key_path = dir.path().join("keys").join("dkim.priv.pem");
+    let json = crate::dkim_keygen_impl(&format!(
+        r#"{{"key_path":{}}}"#,
+        serde_json::json!(key_path.to_string_lossy())
+    ))
+    .expect("keygen 成功");
+    let v = out(&json);
+    // 私钥落盘（父目录自动创建）+ PKCS#8 形态 + 可被 dkim_sign 消费。
+    let pem = std::fs::read_to_string(&key_path).expect("私钥已落盘");
+    assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"), "PKCS#8 形态");
+    assert_eq!(v["bits"], 2048);
+    assert_eq!(v["txt_host"], "cfgsel._domainkey.cfg.example", "cfg 回落");
+    let segs = v["txt_segments"].as_array().expect("segments 数组");
+    assert!(segs.len() >= 2, "2048 位公钥 TXT 必分段");
+    for seg in segs {
+        let s = seg.as_str().expect("段字符串");
+        assert!(s.len() <= 255 && s.starts_with('"') && s.ends_with('"'), "段形态：{s}");
+    }
+    clear_state();
+}
+
+#[test]
+fn dkim_keygen_arg_overrides_cfg() {
+    let _g = DKIM_TEST_LOCK.lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    inject_state(
+        dir.path(),
+        crate::client::DkimSettings {
+            domain: "cfg.example".into(),
+            selector: "cfgsel".into(),
+            ..Default::default()
+        },
+    );
+    let key_path = dir.path().join("k.pem");
+    let json = crate::dkim_keygen_impl(&format!(
+        r#"{{"key_path":{},"selector":"arsel","domain":"arg.example."}}"#,
+        serde_json::json!(key_path.to_string_lossy())
+    ))
+    .expect("keygen 成功");
+    let v = out(&json);
+    // arg 优先 + domain 尾点归一。
+    assert_eq!(v["txt_host"], "arsel._domainkey.arg.example");
+    clear_state();
+}
+
+#[test]
+fn dkim_keygen_rejects_existing_key_file() {
+    let _g = DKIM_TEST_LOCK.lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    inject_state(dir.path(), Default::default());
+    let key_path = dir.path().join("exists.pem");
+    std::fs::write(&key_path, "old").expect("预置旧钥");
+    let err = crate::dkim_keygen_impl(&format!(
+        r#"{{"key_path":{},"selector":"s","domain":"d.example"}}"#,
+        serde_json::json!(key_path.to_string_lossy())
+    ))
+    .expect_err("已存在必须拒绝");
+    assert!(err.contains("已存在"), "点名覆盖护栏：{err}");
+    // 旧文件未被触碰（拒绝路径零副作用）。
+    assert_eq!(std::fs::read_to_string(&key_path).unwrap(), "old");
+    clear_state();
+}
+
+#[test]
+fn dkim_keygen_requires_key_path_and_identity() {
+    let _g = DKIM_TEST_LOCK.lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    // cfg 的 dkim 段全空 + arg 不带 selector/domain → 点名补填。
+    inject_state(dir.path(), Default::default());
+    let err = crate::dkim_keygen_impl(r#"{"key_path":"k.pem"}"#).expect_err("身份缺失应报错");
+    assert!(err.contains("selector") || err.contains("domain"), "点名缺的字段：{err}");
+    // key_path 缺/空 → 点名 key_path。
+    for arg in [r#"{}"#, r#"{"key_path":"  "}"#] {
+        let err = crate::dkim_keygen_impl(arg).expect_err("key_path 缺失应报错");
+        assert!(err.contains("key_path"), "点名 key_path：{err}");
+    }
+    clear_state();
 }

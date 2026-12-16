@@ -2360,6 +2360,14 @@ pub(crate) async fn init_post_agent(
                 }
             }
         }));
+        // 已装载态配置刷新闭包（保存即生效通路；roaming `set_relay_config_refresh`
+        // 同款注入反转——init 幂等重入只刷内存快照）。config_set 已装载分支经
+        // 此把盘上新配置灌进运行中插件，再 server_start 重启面生效；闭包未注入
+        // （非 gateway 形态/feature 裁剪）= 诚实回落重启语义 note。
+        let mail_refresh_home = home.clone();
+        nemesis_web::handlers::mail::set_mail_config_refresh(std::sync::Arc::new(move || {
+            crate::plugins::mail_plugin_loader::refresh_mail_config(&mail_refresh_home)
+        }));
         // 未装载精确原因探针（status hint 数据源；四态与装配点 log 同口径，
         // 恒含「mail 插件未装载」前缀——IT mail_ws 契约断言该子串）。已装载
         // = None（status 走句柄面，不产生 hint）。

@@ -996,6 +996,109 @@ fn addr_list_impl() -> Result<String, String> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// DKIM 密钥生成（宿主治理面——WSAPI 唯一入口）
+// ---------------------------------------------------------------------------
+
+/// 一键生成 DKIM 密钥对并落盘（入参 =
+/// `{"key_path":"...","selector":"...","domain":"...","bits":2048?}`；
+/// selector/domain 可省——省则回落当前配置 client.dkim 段）。
+///
+/// # Safety
+/// `arg` 须为 NUL 结尾合法 C 串指针或 null（内部 `cstr_arg` 收口）。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mail_dkim_keygen(arg: *const c_char) -> *const c_char {
+    // BUG-20261211-005：导出 panic 屏障——unwind 穿 C 边界 = 宿主进程 abort。
+    barrier("mail_dkim_keygen", || unsafe { mail_dkim_keygen_impl(arg) })
+        .unwrap_or_else(panic_out)
+}
+
+/// [`mail_dkim_keygen`] 的函数体（屏障壳内调用）。
+unsafe fn mail_dkim_keygen_impl(arg: *const c_char) -> *const c_char {
+    let arg = cstr_arg(arg);
+    finish(dkim_keygen_impl(&arg))
+}
+
+fn dkim_keygen_impl(arg_json: &str) -> Result<String, String> {
+    use nemesis_mail_protocol::dkim::{dkim_keygen, txt_record};
+    with_state(|st| {
+        let v: serde_json::Value =
+            serde_json::from_str(arg_json).map_err(|e| format!("JSON 解析失败: {e}"))?;
+        let key_path = v
+            .get("key_path")
+            .and_then(|k| k.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("缺 key_path 字段（DKIM 私钥 PEM 落盘路径）")?;
+        // selector/domain 参数优先，缺省回落当前配置 client.dkim 段（表单
+        // 未填时用户先存过配置也能一键生成）。
+        let cfg_dkim = st.cfg.read().client.dkim.clone();
+        let selector = arg_or_fallback(&v, "selector", &cfg_dkim.selector)?;
+        let domain = arg_or_fallback(&v, "domain", &cfg_dkim.domain)?;
+        let bits = v.get("bits").and_then(|b| b.as_u64()).unwrap_or(2048) as u32;
+
+        // 覆盖护栏：已发布的 DKIM 公钥在 DNS 里钉死了私钥——覆盖落盘 =
+        // 全部签名作废且收信方批量退信。换钥 = 生成新 selector 或先删旧文件。
+        let path = std::path::Path::new(key_path);
+        if path.exists() {
+            return Err(format!(
+                "私钥文件已存在：{key_path}——覆盖会让已发布 DNS 的公钥对不上（全部 DKIM 签名作废）。\
+                 确认换钥时先手动删除旧文件，或换一个选择器（selector）。"
+            ));
+        }
+
+        let kp = dkim_keygen(bits)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建私钥目录失败（{}）：{e}", parent.display()))?;
+        }
+        std::fs::write(path, &kp.private_pem)
+            .map_err(|e| format!("私钥落盘失败（{key_path}）：{e}"))?;
+        // 私钥 0600（Unix）：泄露 = 他人可代发本域签名邮件。Windows 走目录
+        // ACL 继承（单用户部署形态通常已限同机用户），无额外收紧。
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("私钥权限收紧失败（{key_path}）：{e}"))?;
+        }
+
+        let rec = txt_record(&domain, &selector, &kp.public_spki_b64)?;
+        // 审计只记路径与参数——私钥内容绝不落审计。
+        st.host.audit(
+            "mail.dkim_keygen",
+            &serde_json::json!({
+                "key_path": key_path,
+                "bits": kp.bits,
+                "selector": selector,
+                "domain": domain,
+            })
+            .to_string(),
+        );
+        Ok(serde_json::json!({
+            "ok": true,
+            "key_path": key_path,
+            "bits": kp.bits,
+            "txt_host": rec.host,
+            "txt_value": rec.value,
+            "txt_segments": rec.segments,
+        })
+        .to_string())
+    })
+}
+
+/// 入参字符串字段：非空即用，否则回落（fallback 亦须非空，否则报错点名字段）。
+fn arg_or_fallback(v: &serde_json::Value, key: &str, fallback: &str) -> Result<String, String> {
+    let from_arg = v.get(key).and_then(|x| x.as_str()).map(str::trim);
+    let picked = from_arg.filter(|s| !s.is_empty()).unwrap_or(fallback.trim());
+    if picked.is_empty() {
+        return Err(format!(
+            "缺 {key} 字段且配置 client.dkim.{key} 也为空——先在表单填好再生成"
+        ));
+    }
+    Ok(picked.to_string())
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

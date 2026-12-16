@@ -15,7 +15,7 @@ fn contract_copy_is_byte_identical() {
 }
 
 #[test]
-fn abi_version_matches_contract_v1() {
-    // v1 = 生命周期 3 + 服务端 3 + 客户端 1 + 存储 6 + 地址 3 = 16 导出。
-    assert_eq!(crate::HOST_MAIL_ABI_VERSION, 1);
+fn abi_version_matches_contract_v2() {
+    // v2 = v1（16）+ DKIM 面板 1 = 17 导出（版本史见契约文件头）。
+    assert_eq!(crate::HOST_MAIL_ABI_VERSION, 2);
 }

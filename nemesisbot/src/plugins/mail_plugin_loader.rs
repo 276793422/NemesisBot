@@ -10,7 +10,7 @@
 //! 0. 名册开关闸 → 1. 在场探测（[`crate::plugins::plugin_lib`]）→ 2. v4 签名四分支
 //! 闸（Valid / Unsigned dev warn release 拒 / HardReject）→ 3. dlopen
 //! `Box::leak`（进程生命周期——插件持 runtime/线程，unload 活着的东西是 UB）
-//! → 4. `mail_abi_version` 双向闸 host 半边 → 5. 16 符号解析（ABI v1 冻结面
+//! → 4. `mail_abi_version` 双向闸 host 半边 → 5. 17 符号解析（ABI v1 冻结面
 //! 完整——缺一即拒）→ 6. `mail_init(vtable, config_json)`（`password_ref`
 //! 经宿主 vault 解析成 `password` 明文注入——插件不见 vault）→ 7. 句柄落
 //! [`HANDLE`] 槽。
@@ -35,9 +35,9 @@ use parking_lot::RwLock;
 use nemesis_plugin::ffi_barrier::barrier;
 use nemesis_plugin::mail::{
     self, HOST_MAIL_ABI_VERSION, HostMailVTable, MAIL_ABI_VERSION_SYMBOL, MAIL_ADDR_ADD_SYMBOL,
-    MAIL_ADDR_LIST_SYMBOL, MAIL_ADDR_REMOVE_SYMBOL, MAIL_DELETE_SYMBOL, MAIL_INIT_SYMBOL,
-    MAIL_LIST_SYMBOL, MAIL_LOG_DEBUG, MAIL_LOG_INFO, MAIL_LOG_TRACE, MAIL_LOG_WARN,
-    MAIL_MARK_READ_SYMBOL, MAIL_READ_SYMBOL, MAIL_RECORD_SYMBOL, MAIL_SEND_SYMBOL,
+    MAIL_ADDR_LIST_SYMBOL, MAIL_ADDR_REMOVE_SYMBOL, MAIL_DELETE_SYMBOL, MAIL_DKIM_KEYGEN_SYMBOL,
+    MAIL_INIT_SYMBOL, MAIL_LIST_SYMBOL, MAIL_LOG_DEBUG, MAIL_LOG_INFO, MAIL_LOG_TRACE,
+    MAIL_LOG_WARN, MAIL_MARK_READ_SYMBOL, MAIL_READ_SYMBOL, MAIL_RECORD_SYMBOL, MAIL_SEND_SYMBOL,
     MAIL_SERVER_START_SYMBOL, MAIL_SERVER_STATUS_SYMBOL, MAIL_SERVER_STOP_SYMBOL,
     MAIL_SHUTDOWN_SYMBOL, MAIL_STATS_SYMBOL, MailPluginHandle,
 };
@@ -427,7 +427,7 @@ pub fn load_mail_plugin(home: &Path, config_dir: &Path) -> MailLoadOutcome {
         return MailLoadOutcome::Rejected(msg);
     }
 
-    // ---- 16 符号解析（冻结面完整——缺一即拒） ----
+    // ---- 17 符号解析（冻结面完整——缺一即拒） ----
     let handle = MailPluginHandle {
         init: need_sym!(MAIL_INIT_SYMBOL, mail::MailInitFn),
         shutdown: need_sym!(MAIL_SHUTDOWN_SYMBOL, mail::MailShutdownFn),
@@ -444,6 +444,7 @@ pub fn load_mail_plugin(home: &Path, config_dir: &Path) -> MailLoadOutcome {
         addr_add: need_sym!(MAIL_ADDR_ADD_SYMBOL, mail::MailJsonFn),
         addr_remove: need_sym!(MAIL_ADDR_REMOVE_SYMBOL, mail::MailJsonFn),
         addr_list: need_sym!(MAIL_ADDR_LIST_SYMBOL, mail::MailStrFn),
+        dkim_keygen: need_sym!(MAIL_DKIM_KEYGEN_SYMBOL, mail::MailJsonFn),
     };
 
     // ---- init（password_ref 已解析的配置装载 + runtime 创建；插件侧校验
@@ -480,6 +481,19 @@ pub fn load_mail_plugin(home: &Path, config_dir: &Path) -> MailLoadOutcome {
 /// 已装载句柄（`None` = 插件未装载——缺席/总闸关/名册关/装载失败）。
 pub fn plugin_handle() -> Option<&'static MailPluginHandle> {
     HANDLE.get()
+}
+
+/// 已装载态配置刷新（WSAPI `mail.config_set` 保存即生效通路）：重构造 init
+/// JSON（[`mail_init_json`]——raw 直传 + `password_ref` vault 解析同源）→
+/// `handle.init` 幂等重入 = 只刷内存配置快照（runtime/store/已运行服务
+/// 不动）。roaming `refresh_roaming_config` 同款注入反转形态。未装载 =
+/// Err（调用方分支裁决——未装载态走热装载通路，不走这里）。
+pub fn refresh_mail_config(home: &Path) -> Result<(), String> {
+    let Some(h) = HANDLE.get() else {
+        return Err("插件未装载".to_string());
+    };
+    let json = mail_init_json(home)?;
+    h.init(&HOST_VTABLE, &json)
 }
 
 // ---------------------------------------------------------------------------

@@ -71,7 +71,12 @@ fn entry_for(id: &str, dir: &Path) -> ProjectEntry {
 /// SharedResources：离线默认件套 + cluster_rpc 配置（逼主 loop 注册
 /// cluster_rpc，验证项目 loop 的剥离面）。
 fn shared_for(home: &Path) -> Arc<SharedResources> {
-    Arc::new(SharedResources {
+    Arc::new(shared_resources_for(home))
+}
+
+/// 非 Arc 形态（供测试按需覆盖单字段后自行包装，如 forge 注入回归锁）。
+fn shared_resources_for(home: &Path) -> SharedResources {
+    SharedResources {
         home: home.to_path_buf(),
         cluster_rpc_config: Some(nemesis_agent::loop_tools::ClusterRpcConfig::default()),
         cluster_rpc_call_fn: Some(Arc::new(
@@ -102,7 +107,7 @@ fn shared_for(home: &Path) -> Arc<SharedResources> {
                     + Sync,
             >),
         ..Default::default()
-    })
+    }
 }
 
 fn dir_names(dir: &Path) -> Vec<String> {
@@ -187,6 +192,76 @@ async fn project_factory_builds_loop_with_byte_identical_shared_schemas() {
     // 急停同源：项目 loop 绑的是 shared.estop 同一 Arc（estop 冻结两 loop）。
     // （绑定行为由 set_estop(shared.estop) 保证；Arc 同源性在 / 的
     // 行为级测试观察。）
+}
+
+/// BUG-20261216-002 回归锁：项目 loop 必须挂 forge 记录面 + forge 工具。
+///
+/// 原病害：2026-09-08 剥离清单把 forge 捆进「skills/forge 不挂项目 loop」，
+/// 且 AgentLoop::new 恒 forge:None（记录面唯一入口是 late-binding
+/// set_forge，spec 路径无人调用）→ 项目会话/自建 agent 的全部工具调用
+/// 经验/轨迹零记录，自学习永远收不到料（设备实锤：开关打开后 129 个
+/// 全是项目会话的任务，experiences.jsonl 从未创建）。2026-12-16 与主
+/// loop 对齐：工具（forge_executor）+ 记录（set_forge）双开。
+#[cfg(feature = "forge")]
+#[tokio::test]
+async fn project_loop_carries_forge_recording_and_tool() {
+    let home = unique_home("forge");
+    // big 档夹具（空白名单=不过滤）：mini 档 tier 白名单会把 forge 工具
+    // 连同主 loop 一起滤掉，工具面断言会失去区分度。
+    std::fs::write(
+        home.join("config.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "agents": { "defaults": { "llm": "mini-model", "max_tool_iterations": 5 } },
+            "model_list": [ {
+                "model_name": "mini-model",
+                "model": "testai/mini-model",
+                "api_key": "test-key",
+                "api_base": "http://127.0.0.1:9",
+                "model_tier": "big"
+            } ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let project_dir = home.join("proj");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let forge = Arc::new(nemesis_forge::forge::Forge::new(
+        nemesis_forge::config::ForgeConfig::default(),
+        home.clone(),
+    ));
+    // 工具注册消费 forge_executor（独立字段），记录面消费 forge——生产
+    // gateway 两件同设，夹具对齐。
+    let forge_executor = Arc::new(nemesis_forge::forge_tools::ForgeToolExecutor::new(
+        forge.clone(),
+    ));
+    let shared = Arc::new(SharedResources {
+        forge: Some(forge.clone()),
+        forge_executor: Some(forge_executor),
+        ..shared_resources_for(&home)
+    });
+
+    let main_loop = build_agent_loop(&shared).expect("main loop builds");
+    let project_loop = build_project_agent_loop(
+        &shared,
+        &entry_for("p_forge00001", &project_dir),
+        main_loop.session_store().cloned().unwrap(),
+    )
+    .expect("project loop builds");
+
+    // 记录面：与 shared.forge 同一 Arc（经验/轨迹落同一采集器）。
+    let wired = project_loop
+        .forge_handle()
+        .expect("project loop must carry forge recording (BUG-20261216-002)");
+    assert!(
+        Arc::ptr_eq(&wired, &forge),
+        "project loop forge must be the SAME Arc as shared.forge"
+    );
+    // 工具面：合并 forge 工具在场（与主 loop 对齐）。
+    assert!(
+        project_loop.tool_names().iter().any(|n| n == "forge"),
+        "project loop must register the merged forge tool (Plan B alignment)"
+    );
 }
 
 // ---------------------------------------------------------------------------

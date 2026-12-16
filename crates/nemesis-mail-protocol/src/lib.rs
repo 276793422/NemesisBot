@@ -1,7 +1,8 @@
 //! 邮件协议层（单一真相源）——SMTP 出站消息编码 / RFC 5322 头解析 / TLS
-//! 客户端配置。
+//! 客户端配置 / DKIM 签名。
 //!
-//! **纯函数零 tokio**（`tls_client_config` 含 rustls 依赖但只装配配置无 IO）。
+//! **纯函数零 tokio**（`tls_client_config` 含 rustls 依赖但只装配配置无 IO；
+//! `dkim` 含 rsa 依赖但只做签名运算无 IO——私钥 PEM 文本由调用方读入）。
 //! 消费方两处，协议逻辑禁止在任一消费方内复制：
 //! - `crates/nemesis-channels/src/email.rs`（email 通道，IMAP 轮询 + SMTP 发送）；
 //! - `plugins/plugin-mail`（邮件基础设施插件 DLL，path 依赖同源、编译进产物，
@@ -19,6 +20,9 @@
 /// 900 统一留余量（"Subject: " 头名 9 字符 + 边界余量）。≤900 原样零漂移，
 /// 超限走编码/折叠。
 const OUTBOUND_LINE_SAFE_MAX: usize = 900;
+
+/// DKIM 签名（RFC 6376）——公网直投发信自证身份；见 [`dkim`] 模块文档。
+pub mod dkim;
 
 /// Extracts an email address from a From header.
 /// Examples: "John Doe <john@example.com>" -> "john@example.com"
@@ -338,18 +342,30 @@ pub fn parse_email_body(responses: &[String], cte: &str) -> String {
     }
 
     let raw = body_parts.join("\n").trim().to_string();
-    // BUG-20261208-054：CTE 值可携 CFWS（RFC 2045 机制 token 后注释合法，
-    // 折行经 unfold 合并后残留 "base64 (comment)" 形态）——按机制 token
-    // （首个空白分隔词）归一后比较，注释残留不再使解码臂识别失效。
+    decode_body_cte(&raw, cte)
+}
+
+/// 按 Content-Transfer-Encoding 头值解码正文载荷（读侧出口对称臂——出站
+/// [`encode_body_mime`] 的逆）。
+///
+/// `base64`（大小写不敏感，机制 token 取首个空白分隔词——CTE 值可携
+/// CFWS，RFC 2045 机制 token 后注释合法）→ 载荷剥空白后解码为 UTF-8；
+/// 解码失败 → 注记前缀 + 原文（诚实降级，损坏邮件不静默吞也不静默出
+/// 乱码）。其他 CTE（7bit/8bit/quoted-printable/缺头空串）→ 原样返回
+/// （quoted-printable 不解 = 诚实保留原始形态，不做半吊子解码）。
+///
+/// 纯函数单一真相源：[`parse_email_body`]（IMAP 路径）与 plugin-mail
+/// store 读出口（maildir 路径）共用。
+pub fn decode_body_cte(body: &str, cte: &str) -> String {
     let cte_token = cte.split_whitespace().next().unwrap_or("");
     if cte_token.eq_ignore_ascii_case("base64") {
-        let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let compact: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         return match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &compact) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-            Err(e) => format!("[邮件正文 base64 解码失败: {e}]\n{raw}"),
+            Err(e) => format!("[邮件正文 base64 解码失败: {e}]\n{body}"),
         };
     }
-    raw
+    body.to_string()
 }
 
 /// RFC 3501 untagged FETCH 响应骨架行识别：`* <纯数字 seq> FETCH`（SP 单

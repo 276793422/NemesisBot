@@ -1,4 +1,4 @@
-//! Mail 插件 C-ABI 契约（v1）。
+//! Mail 插件 C-ABI 契约（v2）。
 //!
 //! 双向复制纪律（roaming.rs 同款）：本文件是宿主侧真相源，`plugins/plugin-mail/`
 //! 持有逐字节副本（src/mail.rs），drift 测试钉死相等。修改本文件 = 同时修改两处
@@ -9,6 +9,9 @@
 //! - v1（邮件基础设施子系统，2026-11-18）：生命周期 3 + 服务端 3 + 客户端 1 +
 //!   存储 6 + 地址 3 = **16 导出**；host vtable = log / get_home_dir / audit_event /
 //!   notify_mail_in / notify_mail_sent 五回调。
+//! - v2（DKIM 一键密钥生成，2026-12-16）：+ DKIM 面板 1（`mail_dkim_keygen`，
+//!   宿主治理面 WSAPI 专用——公网直投一键生成 RSA 密钥对落盘 + DNS TXT 回显）
+//!   = **17 导出**。
 //!
 //! 新式交互插件（roaming 第二例）：双向回调 + 常驻服务（SMTP/POP3 服务端自持
 //! tokio runtime）+ 分组函数表——新功能先在插件内部长成内部模块（不占 ABI），
@@ -43,7 +46,7 @@
 use std::os::raw::{c_char, c_int};
 
 /// 宿主侧 ABI 版本（插件侧同款常量双向闸）。
-pub const HOST_MAIL_ABI_VERSION: u32 = 1;
+pub const HOST_MAIL_ABI_VERSION: u32 = 2;
 
 // ---------------------------------------------------------------------------
 // host → plugin vtable（宿主实现，init 时传入插件）
@@ -188,6 +191,19 @@ pub const MAIL_ADDR_LIST_SYMBOL: &str = "mail_addr_list";
 // 列注册地址：无入参。返回 `{"ok":true,"addresses":[...],"default":...}`。
 // （类型 = `MailStrFn`。）
 
+// --- DKIM 面板（1） ---
+
+pub const MAIL_DKIM_KEYGEN_SYMBOL: &str = "mail_dkim_keygen";
+
+// 一键生成 DKIM 密钥对并落盘：入参
+// `{"key_path":"<私钥 PEM 落盘路径>","selector":"nb","domain":"mail.example",
+//   "bits":2048}`（bits 可选缺省 2048；selector/domain 供 DNS TXT 回显）。
+// 生成 RSA 密钥对，私钥 PKCS#8 PEM 写 key_path（**已存在即拒绝**——覆盖已
+// 发布 DNS 的密钥 = 全部签名作废），返回
+// `{"ok":true,"key_path","bits","txt_host","txt_value","txt_segments":[]}`
+// （TXT 分段 = RFC 1035 ≤255 多字符串形态）。宿主治理面命令（WSAPI）。
+// （类型 = `MailJsonFn`。）
+
 // ---------------------------------------------------------------------------
 // 宿主侧句柄
 // ---------------------------------------------------------------------------
@@ -214,6 +230,7 @@ pub struct MailPluginHandle {
     pub addr_add: MailJsonFn,
     pub addr_remove: MailJsonFn,
     pub addr_list: MailStrFn,
+    pub dkim_keygen: MailJsonFn,
 }
 
 impl MailPluginHandle {
@@ -315,6 +332,11 @@ impl MailPluginHandle {
     /// 列注册地址。
     pub fn addr_list(self) -> Result<String, String> {
         self.call_str(self.addr_list, "mail_addr_list")
+    }
+
+    /// 一键生成 DKIM 密钥对并落盘（入参 JSON：key_path/selector/domain/bits）。
+    pub fn dkim_keygen(self, arg_json: &str) -> Result<String, String> {
+        self.call_json(self.dkim_keygen, arg_json, "mail_dkim_keygen")
     }
 }
 

@@ -14,6 +14,14 @@ base64 = "0.22"
 # 同值）——本 crate 被独立 workspace 的 plugin-mail path 依赖（继承键只在
 # 主 workspace 上下文可解析），双上下文构建兼容性优先。
 chrono = { version = "0.4", features = ["serde"] }
+# dkim 签名（RFC 6376）：RSA-SHA256 + PKCS#8/PKCS#1 PEM 解析（default features
+# 含 pem/pkcs1/pkcs8/getrandom）+ sha2 摘要（Pkcs1v15Sign::new::<Sha256> 需要）。
+rsa = { version = "0.9", features = ["sha2"] }
+sha2 = "0.10"
+# dkim_keygen 随机源（OsRng；rand 0.8 的 rand_core 0.6 trait 与 rsa 0.9 同版）。
+rand = "0.8"
+
+[dev-dependencies]
 
 [lints]
 workspace = true

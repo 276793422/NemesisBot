@@ -41,11 +41,13 @@ use nemesis_plugin::mail::MailPluginHandle;
 
 type HotLoadFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 type ProbeFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+type RefreshFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 static MAIL_PLUGIN_SLOT: parking_lot::RwLock<Option<MailPluginHandle>> =
     parking_lot::RwLock::new(None);
 static HOT_LOADER: parking_lot::RwLock<Option<HotLoadFn>> = parking_lot::RwLock::new(None);
 static UNLOADED_PROBE: parking_lot::RwLock<Option<ProbeFn>> = parking_lot::RwLock::new(None);
+static CONFIG_REFRESH: parking_lot::RwLock<Option<RefreshFn>> = parking_lot::RwLock::new(None);
 
 /// 写热槽（gateway 装配点 + 热装载闭包两个写入点；句柄 fn 指针 Copy）。
 pub fn set_mail_plugin_slot(handle: MailPluginHandle) {
@@ -67,6 +69,14 @@ pub fn set_mail_unloaded_probe(f: ProbeFn) {
     *UNLOADED_PROBE.write() = Some(f);
 }
 
+/// 注入已装载态配置刷新闭包（gateway post_agent 装配期；init 幂等重入——
+/// roaming `set_relay_config_refresh` 同款注入反转，loader 在宿主 crate
+/// nemesis-web 够不到）。缺席（非 gateway 形态/feature 裁剪）= config_set
+/// 已装载分支诚实回落重启语义 note。
+pub fn set_mail_config_refresh(f: RefreshFn) {
+    *CONFIG_REFRESH.write() = Some(f);
+}
+
 /// 热装载执行（spawn_blocking 包闭包全链——FFI 同步）。返回 (装载成功?,
 /// 精确错误)。闭包缺席（未注入形态）= Err（诚实告知不可热装载）。
 async fn run_hot_loader() -> Result<(), String> {
@@ -77,6 +87,18 @@ async fn run_hot_loader() -> Result<(), String> {
     tokio::task::spawn_blocking(move || f())
         .await
         .map_err(|e| format!("mail 热装载: spawn_blocking join 失败: {e}"))?
+}
+
+/// 配置刷新执行（spawn_blocking 包闭包——FFI init 幂等重入）。闭包缺席 =
+/// Err（调用方回落重启语义 note）。
+async fn run_config_refresh() -> Result<(), String> {
+    let f = CONFIG_REFRESH
+        .read()
+        .clone()
+        .ok_or_else(|| "配置刷新闭包未注入（本进程非 gateway 装配形态）".to_string())?;
+    tokio::task::spawn_blocking(move || f())
+        .await
+        .map_err(|e| format!("mail 配置刷新: spawn_blocking join 失败: {e}"))?
 }
 
 /// 未装载 hint（探针注入 = 精确原因；未注入 = 笼统兜底）。恒含「未装载」
@@ -96,6 +118,7 @@ pub(crate) fn reset_slots_for_test() {
     *MAIL_PLUGIN_SLOT.write() = None;
     *HOT_LOADER.write() = None;
     *UNLOADED_PROBE.write() = None;
+    *CONFIG_REFRESH.write() = None;
 }
 
 /// 当前生效句柄：进程级热槽（运行期热写）优先，回落 AppState 装配期槽
@@ -128,9 +151,17 @@ impl ModuleHandler for MailHandler {
             "addr_add",
             "addr_remove",
             "addr_list",
+            // DKIM 密钥生成（宿主治理面——公网发信一键密钥对 + DNS TXT 回显；
+            // 审计在插件侧，私钥内容不落任何面）
+            "dkim_keygen",
             // 服务端运行态（SMTP/POP3 running/bind/port；槽空 = loaded:false 非
             // 报错——状态查询的职责就是暴露装载状态，前端降级横幅数据源）
             "status",
+            // 服务热重启（配置保存后免网关重启即时生效；start = 先停旧再按
+            // 盘上配置重绑——重启语义；stop = 全停。先于句柄闸之外——未装载
+            // 无运行面可启停，走统一槽空报错）
+            "server_start",
+            "server_stop",
             // 配置面（config.mail.json 读写；先于句柄闸——插件缺席也要能配，
             // 空态卡「先配好再装载」引导闭环）
             "config_get",
@@ -236,6 +267,47 @@ impl ModuleHandler for MailHandler {
                 .await
             }
             "addr_list" => proxy(&handle, "mail.addr_list", move |h| h.addr_list()).await,
+            // DKIM 密钥生成：key_path 必填；domain/selector 可选透传（前端表单
+            // 现读直传——空值省键走插件侧配置回落，bits 恒插件缺省 2048）。
+            "dkim_keygen" => {
+                let d = data
+                    .as_ref()
+                    .and_then(|v| v.get("key_path"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("缺 key_path 字段（DKIM 私钥 PEM 落盘路径）")?
+                    .to_string();
+                let opt = |key: &str| {
+                    data.as_ref()
+                        .and_then(|v| v.get(key))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                let domain = opt("domain");
+                let selector = opt("selector");
+                proxy(&handle, "mail.dkim_keygen", move |h| {
+                    let mut payload = serde_json::json!({ "key_path": d });
+                    if let Some(v) = domain {
+                        payload["domain"] = serde_json::json!(v);
+                    }
+                    if let Some(v) = selector {
+                        payload["selector"] = serde_json::json!(v);
+                    }
+                    h.dkim_keygen(&payload.to_string())
+                })
+                .await
+            }
+            // 服务热重启：start 无入参形态（override 空对象 = 全按盘上配置），
+            // 插件侧先停旧再重绑（重启语义——配置热更后 start 即生效）；
+            // bind 失败等准入闸拒绝 = Err 透传（配置已保存、服务停摆状态诚实
+            // 回显，前端引导修正后重新保存生效）。
+            "server_start" => {
+                proxy(&handle, "mail.server_start", move |h| h.server_start("{}")).await
+            }
+            "server_stop" => proxy(&handle, "mail.server_stop", move |h| h.server_stop()).await,
             _ => Err(format!("unknown command: mail.{}", cmd)),
         }
     }
@@ -291,9 +363,13 @@ async fn proxy(
 /// - **热装载通路（2026-11-20，用户拍板「不能让用户重启 gateway」）**：
 ///   保存后 `enabled=true` 且热槽空 → 经 [`run_hot_loader`] 热装载（load +
 ///   server_start + 热槽写入全链，装载互斥在 loader 侧）——结果当场回传
-///   前端（`loaded` + `load_error`），成功 = 邮箱页即时活。已装载 = 维持
-///   重启语义（配置刷新不做热重载——init 重入面未开）。`enabled=false` =
-///   落盘 + 提示停用需重启（dlopen 不可卸载，用户拍板的重启语义）。
+///   前端（`loaded` + `load_error`），成功 = 邮箱页即时活。
+/// - **保存即生效通路（2026-12-16，已装载态）**：`enabled=true` 且已装载 →
+///   配置刷新闭包（init 幂等重入）刷内存快照 + `server_start` 按新配置重启
+///   两面——note「已保存并即时生效」；闭包缺席（非 gateway 形态）= 回落
+///   重启语义 note；重启失败 = `restart_error` 现场透传（服务已停，盘上
+///   配置已成立）。`enabled=false` = 落盘 + 提示停用需重启（dlopen 不可
+///   卸载，用户拍板的重启语义）。
 async fn mail_config_cmd(
     cmd: &str,
     data: Option<serde_json::Value>,
@@ -360,6 +436,50 @@ async fn mail_config_cmd(
                         "load_error": e,
                         "note": format!("已保存；即时装载失败：{e}（修正后重新保存即可重试）"),
                     }),
+                }));
+            }
+            // ---- 保存即生效分支（已装载 + 总闸开）：init 幂等重入刷新内存
+            // 快照（roaming set_relay_config_refresh 同款）→ server_start 按
+            // 新配置重启两面（先停旧再重绑——重启语义）。刷新闭包缺席（非
+            // gateway 形态/feature 裁剪）= 落到下方重启语义 note（配置已落
+            // 盘，语义诚实）。重启失败（bind 冲突等）= 服务已停 + 现场透传
+            // ——盘上配置正确性已成立，修正后重新保存即可恢复。
+            if enabled && was_loaded && run_config_refresh().await.is_ok() {
+                let h = effective_handle(ctx);
+                let restart = tokio::task::spawn_blocking(move || {
+                    h.map(|h| h.server_start("{}"))
+                        .unwrap_or(Err("句柄缺席".to_string()))
+                })
+                .await
+                .map_err(|e| format!("mail.config_set: spawn_blocking join 失败: {e}"))?;
+                let fail_note = |msg: String| {
+                    serde_json::json!({
+                        "ok": true,
+                        "loaded": true,
+                        "restart_error": msg,
+                        "note": format!("已保存并刷新配置；服务重启失败：{msg}（服务已停止，修正配置后重新保存即可恢复）"),
+                    })
+                };
+                return Ok(Some(match restart {
+                    Ok(raw) => {
+                        let v: serde_json::Value = serde_json::from_str(&raw)
+                            .map_err(|e| format!("server_start 返回非 JSON: {e}（raw={raw}）"))?;
+                        if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+                            let msg = v
+                                .get("err_msg")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("未知错误")
+                                .to_string();
+                            fail_note(msg)
+                        } else {
+                            serde_json::json!({
+                                "ok": true,
+                                "loaded": true,
+                                "note": "已保存并即时生效（配置已刷新，SMTP/POP3 面已按新配置重启）",
+                            })
+                        }
+                    }
+                    Err(e) => fail_note(e),
                 }));
             }
             if !enabled && was_loaded {

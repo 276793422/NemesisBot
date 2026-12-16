@@ -2,7 +2,7 @@
 //!
 //! 真链路（句柄在位 → 插件 DLL 往返）归 UAT（U1-U13，test-tools 全链路）；
 //! 本文件钉死的是**无 DLL 也可断言的宿主侧契约**：
-//! - 命令表面（13 命令 + module 名）——L1 `system.commands` 汇总的真相；
+//! - 命令表面（16 命令 + module 名）——L1 `system.commands` 汇总的真相；
 //! - 槽 None（插件未装载）= 业务命令诚实报错，绝不假成功；
 //! - status / config_get / config_set 三豁免（先于句柄闸：缺席也要能查态/
 //!   能配——空态卡引导闭环）；
@@ -78,6 +78,7 @@ fn dummy_handle() -> MailPluginHandle {
         addr_add: d_json,
         addr_remove: d_json,
         addr_list: d_str,
+        dkim_keygen: d_json,
     }
 }
 
@@ -170,12 +171,15 @@ fn mail_module_name_and_command_surface() {
             "addr_add",
             "addr_remove",
             "addr_list",
+            "dkim_keygen",
             "status",
+            "server_start",
+            "server_stop",
             "config_get",
             "config_set",
         ]
     );
-    // 十三命令，无重名（汇总去重依赖）。
+    // 十六命令，无重名（汇总去重依赖）。
     let mut sorted = cmds.to_vec();
     sorted.sort_unstable();
     let before = sorted.len();
@@ -211,6 +215,7 @@ async fn slot_none_every_command_reports_plugin_absent() {
             "list" => Some(serde_json::json!({"mailbox": ""})),
             "record" => Some(serde_json::json!({"message_id": "x"})),
             "addr_add" | "addr_remove" => Some(serde_json::json!({"address": "a@b"})),
+            "dkim_keygen" => Some(serde_json::json!({"key_path": "k.pem"})),
             _ => None,
         };
         let err = h.handle_cmd(cmd, data, &ctx).await.unwrap_err();
@@ -244,6 +249,25 @@ async fn slot_none_unknown_command_same_honest_error() {
         err,
         "mail 插件未装载（DLL 缺席或 config.mail.json enabled 未开启）"
     );
+}
+
+// ── DKIM 密钥生成（治理面）：入参闸 + 槽闸顺序 ───────────────────────
+
+#[tokio::test]
+async fn dkim_keygen_requires_key_path() {
+    let _g = SLOT_TEST_LOCK.lock().await;
+    reset_slots_for_test();
+    let h = MailHandler;
+    // 句柄在位（哑句柄）：key_path 缺/空/纯空白 → 诚实报错（校验在 proxy 前）。
+    let ctx = make_ctx_with_assembly_handle();
+    for data in [
+        None,
+        Some(serde_json::json!({"selector": "nb"})),
+        Some(serde_json::json!({"key_path": "   "})),
+    ] {
+        let err = h.handle_cmd("dkim_keygen", data, &ctx).await.unwrap_err();
+        assert!(err.contains("key_path"), "报错点名 key_path：{err}");
+    }
 }
 
 // ── 纯函数臂：require_id ─────────────────────────────────────────────
@@ -647,4 +671,110 @@ async fn loaded_plugin_never_retriggers_hot_load() {
         "got: {v}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ── 保存即生效（已装载态配置刷新 + 服务面重启，2026-12-16）──────────
+// server_start 失败体（bind 冲突模拟；进程生命周期静态，同 DUMMY_RET 纪律；
+// NUL 结尾 C 字符串——非 ASCII 用普通 &str 承载，byte literal 不吃 UTF-8）。
+static START_FAIL_RET: &str =
+    "{\"ok\":false,\"err_msg\":\"bind: address already in use（测试）\"}\0";
+
+unsafe extern "C" fn d_json_start_fail(
+    _: *const std::os::raw::c_char,
+) -> *const std::os::raw::c_char {
+    START_FAIL_RET.as_ptr() as *const std::os::raw::c_char
+}
+
+#[tokio::test]
+async fn config_set_loaded_refresh_then_restart_success() {
+    // 保存即生效成功臂：已装载 + 总闸开 → 刷新闭包被调（init 幂等重入模拟）
+    // → server_start 重启两面 → note「已保存并即时生效」+ 无 restart_error。
+    let _g = SLOT_TEST_LOCK.lock().await;
+    reset_slots_for_test();
+    let h = MailHandler;
+    let (ctx, dir) = make_ctx_with_workspace_dir("refresh-ok");
+    set_mail_plugin_slot(dummy_handle());
+    let refreshed = Arc::new(AtomicBool::new(false));
+    let flag = refreshed.clone();
+    set_mail_config_refresh(Arc::new(move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }));
+    let v = h
+        .handle_cmd(
+            "config_set",
+            Some(serde_json::json!({"config": {"enabled": true}})),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["loaded"], true);
+    assert!(
+        v["note"].as_str().unwrap().contains("已保存并即时生效"),
+        "got: {v}"
+    );
+    assert!(
+        v.get("restart_error").is_none(),
+        "成功臂不得带 restart_error: {v}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn config_set_loaded_restart_failure_surfaces_restart_error() {
+    // 重启失败臂（bind 冲突模拟）：ok:true（盘上配置已成立）+ restart_error
+    // 透传 + note 含「服务已停止」——不假成功，修正后重新保存即恢复。
+    let _g = SLOT_TEST_LOCK.lock().await;
+    reset_slots_for_test();
+    let h = MailHandler;
+    let (ctx, dir) = make_ctx_with_workspace_dir("refresh-restart-fail");
+    let mut hh = dummy_handle();
+    hh.server_start = d_json_start_fail;
+    set_mail_plugin_slot(hh);
+    set_mail_config_refresh(Arc::new(|| Ok(())));
+    let v = h
+        .handle_cmd(
+            "config_set",
+            Some(serde_json::json!({"config": {"enabled": true}})),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["loaded"], true);
+    assert!(
+        v["restart_error"].as_str().unwrap().contains("bind"),
+        "got: {v}"
+    );
+    assert!(
+        v["note"].as_str().unwrap().contains("服务已停止"),
+        "got: {v}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn server_start_stop_passthrough_with_handle() {
+    // 两命令透传：槽在位 → 哑句柄 server_start("{}") / server_stop() 原样
+    // JSON 回传（proxy 解析后 Some(v)）；槽 None 形态已由
+    // slot_none_every_command_reports_plugin_absent 全命令遍历覆盖。
+    let _g = SLOT_TEST_LOCK.lock().await;
+    reset_slots_for_test();
+    let h = MailHandler;
+    let ctx = make_ctx_with_assembly_handle();
+    let v = h
+        .handle_cmd("server_start", None, &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v["ok"], true);
+    let v = h
+        .handle_cmd("server_stop", None, &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v["ok"], true);
 }
