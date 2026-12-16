@@ -553,7 +553,7 @@ async fn mcp_list_intercept_emits_tool_events_bug_20261216_020() {
     use std::sync::Arc;
     let (tx, mut rx) = tokio::sync::broadcast::channel(16);
     let provider = MockLlmProvider::new(vec![]);
-    let mut agent_loop = AgentLoop::new(Box::new(provider), test_config());
+    let agent_loop = AgentLoop::new(Box::new(provider), test_config());
     agent_loop.add_tool_hook(Arc::new(crate::tool_event_hook::ToolEventHook::new(
         tx.clone(),
         crate::work_timeline::WorkRecorder::default(),
