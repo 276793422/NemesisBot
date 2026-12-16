@@ -671,6 +671,18 @@ desc = "Dashboard 使用统计页（UsageView），引入 echarts(~558KB)。IoT/
 category = "subsystems"
 default = true
 
+# panel（2026-12-16 BUG-20261216-019）：插件「面板」页（PanelView，
+# /panel/:route）——2026-11-01 起 echartsLoader 挂在该页，是无门 echarts
+# 载荷主通道（usage/cluster 关掉不再让 echarts tree-shake）。本闸关掉后
+# 页面+echarts 整块 tree-shake（IoT/纯 agent 无插件面板场景零载荷）。
+# Rust 侧 no-op。
+[[feature]]
+id = "panel"
+label = "插件面板页（含图表）"
+desc = "Dashboard 插件面板页（PanelView /panel/:route），挂 echartsLoader（echarts ~1.1MB chunk）。IoT/无插件面板建议关；裁后页面+echarts 从前端 tree-shake 掉。Rust 侧 no-op"
+category = "subsystems"
+default = true
+
 # git-https（2026-11-04 repo_sync 批）：libgit2 https 传输（repo_sync clone/pull、
 # publish 推送 https URL）。Windows 走系统 WinHTTP 零新依赖，Linux 走系统 OpenSSL
 # （setup-linux.sh 已装）；Android 不开（避免交叉编译 TLS 栈）。默认关（http 开箱即用）。

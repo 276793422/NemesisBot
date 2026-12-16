@@ -353,7 +353,10 @@ onUnmounted(() => {
 const visibleNavGroups = computed(() => {
   const groups = visibleNavGroupsFiltered()
   let out = groups
-  const panelItems = panelNavItems()
+  // VITE_FEATURE_PANEL 门控（BUG-20261216-019）：面板路由被裁掉时侧栏
+  // 不再注入「定制」分组（注册表是运行期数据，构建期门是唯一同步闸）。
+  const panelGated = import.meta.env.VITE_FEATURE_PANEL !== 'false'
+  const panelItems = panelGated ? panelNavItems() : []
   if (panelItems.length) {
     const copy = [...out]
     const at = copy.findIndex((g) => g.title === '团队')

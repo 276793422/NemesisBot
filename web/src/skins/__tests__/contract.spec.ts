@@ -202,7 +202,10 @@ describe('导航模型与路由一致性（契约 vs router）', () => {
     // redirect 保留 LOOP 门控（裁剪构建连 redirect 也不注册）；navModel 已无
     // loops 条目，TAB 闸在 ExecutorsView（同 VITE_FEATURE_LOOP，browser TAB 同款
     // 惯例——browser 从来没有 navModel 条目，不在两侧比对面）。
-    const ROUTER_ONLY = new Set(['LOOP'])
+    // PANEL（BUG-20261216-019）：/panel/:route 门控裁 echarts 载荷；面板侧栏
+    // 条目是运行期 plugins.ui.registry 注入（Sidebar「定制」分组，构建期
+    // env 闸同点裁），navModel 无静态条目——不在两侧比对面（同 browser）。
+    const ROUTER_ONLY = new Set(['LOOP', 'PANEL'])
     expect([...routerFeatures].filter((f) => !ROUTER_ONLY.has(f)).sort()).toEqual([
       ...navFeatures,
     ].sort())

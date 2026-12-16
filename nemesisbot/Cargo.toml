@@ -19,7 +19,7 @@ default = [
     "channels-web", "channels-webhook", "channels-rpc",
     "channels-websocket", "channels-external", "channels-maixcam", "channels-line",
     "migrate", "devices", "desktop", "health", "heartbeat", "auth", "voice", "voice-capture", "cluster",
-    "forge", "memory", "workflow", "security", "scanner", "sandbox", "vm", "eval", "usage", "board",
+    "forge", "memory", "workflow", "security", "scanner", "sandbox", "vm", "eval", "usage", "panel", "board",
     "connectors", "ziwei",
     "terminal", "skins", "plugins-wasm", "codemode", "selfupdate",
     "pricing-embed", "verify", "web-static", "lsp", "browser",
@@ -189,6 +189,14 @@ ziwei = ["dep:nemesis-ziwei", "nemesis-web/ziwei"]
 # (UsageView) which pulls in echarts (~558KB). Off in minimal-iot → the page +
 # echarts are tree-shaken from the embedded frontend. No-op on the Rust side.
 usage = []
+
+# Frontend-only gate (no Rust code): controls the plugin "面板" page
+# (PanelView, /panel/:route) — since 2026-11-01 the echartsLoader lives on
+# this page too, making it the main unconditional echarts payload channel
+# (BUG-20261216-019: usage/cluster off alone no longer tree-shakes echarts).
+# Off in minimal-iot/minimal-agent → page + echarts tree-shaken. No-op on
+# the Rust side.
+panel = []
 
 # L8 PTY 内嵌终端（dashboard 终端 tab；config terminal.enabled 默认关双闸）
 terminal = ["nemesis-web/terminal"]
