@@ -833,11 +833,15 @@ pub struct AgentLoop {
     /// skills_digest.rs module doc).
     skills_digest_state: std::sync::Arc<crate::skills_digest::DigestState>,
     /// （2026-12-13 稳定上下文前置与缓存命中优化）skills 目录启动快照：
-    /// 首次 build 时懒记录的目录 digest。前置稳定块中的 skills 目录节与
-    /// 此快照逐字节相等 → 该节零字节（system#1 已有等价信息，去重）；
-    /// 不同 → 渲染「运行期更新」节（装卸技能可见）。OnceLock 语义 =
-    /// 会话内基线不随运行期变化漂移——变更检测始终对比启动时刻。
-    skills_startup_digest: std::sync::OnceLock<String>,
+    /// 技能目录**会话级**基线快照（每会话首次 build 落基线——BUG-20261217-010：
+    /// 旧形态 loop 级 OnceLock 在主 loop 多会话共享（L6++ 对话组）时，后开会话
+    /// 被先开会话的基线污染——其首轮即见「运行期更新」节且注记谎称「本会话
+    /// 中途装卸过技能」。键 = session_key（缺席落 "" 键，与
+    /// [`crate::skills_digest::DigestState`] 的 seen map 同款键形态与无上界
+    /// 取舍）。前置稳定块中的 skills 目录节与该会话基线逐字节相等 → 该节
+    /// 零字节（system#1 已有等价信息，去重）；不同 → 渲染「运行期更新」节
+    /// （装卸技能可见）。基线对每会话恒定 = 更新检测始终对比该会话启动时刻。
+    skills_startup_digest: parking_lot::RwLock<std::collections::HashMap<String, String>>,
     /// 自学习铺路批次一（2026-11-24）：active 洞察注入段渲染闭包。
     /// 闭包形态而非类型依赖——forge 是本 crate 的**可选** feature，
     /// 直接依赖 nemesis-forge 类型会破坏裁剪；装配点（bot agent_factory，
@@ -1247,7 +1251,7 @@ impl AgentLoop {
             plan_present: parking_lot::RwLock::new(None),
             skills_loader: parking_lot::RwLock::new(None),
             skills_digest_state: std::sync::Arc::new(crate::skills_digest::DigestState::new()),
-            skills_startup_digest: std::sync::OnceLock::new(),
+            skills_startup_digest: parking_lot::RwLock::new(std::collections::HashMap::new()),
             insights_section_source: parking_lot::RwLock::new(None),
             knowledge_section_source: parking_lot::RwLock::new(None),
             dev_env_section_source: parking_lot::RwLock::new(None),
@@ -1814,6 +1818,10 @@ mod knowledge_decl_trust_tests;
 // 本机开发环境工具链上下文注入（热更新 / Isolated 不误滤 / VM 档跳过）测试。
 #[cfg(test)]
 mod dev_env_inject_tests;
+// 技能目录会话级基线回归（BUG-20261217-010：loop 级 OnceLock 跨会话
+// 污染 → 后开会话首轮见假「运行期更新」节）测试。
+#[cfg(test)]
+mod skills_startup_baseline_tests;
 // 合并 system-reminder 帧级闭合标签逃逸（大小写折叠，
 // BUG-20261123-006）测试。
 #[cfg(test)]

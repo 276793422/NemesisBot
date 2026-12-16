@@ -285,7 +285,7 @@ impl AgentLoop {
             plan_present: parking_lot::RwLock::new(None),
             skills_loader: parking_lot::RwLock::new(None),
             skills_digest_state: std::sync::Arc::new(crate::skills_digest::DigestState::new()),
-            skills_startup_digest: std::sync::OnceLock::new(),
+            skills_startup_digest: parking_lot::RwLock::new(std::collections::HashMap::new()),
             insights_section_source: parking_lot::RwLock::new(None),
             knowledge_section_source: parking_lot::RwLock::new(None),
             dev_env_section_source: parking_lot::RwLock::new(None),

@@ -876,10 +876,16 @@ impl AgentLoop {
             // build 即基线，无假更新——已知极小窗口诚实边界见计划文档）。
             let skills_catalog = crate::skills_digest::catalog_from_skills_infos(&skills_infos);
             let skills_rows = crate::skills_digest::render_skills_digest(&skills_catalog);
+            // 会话级基线（BUG-20261217-010）：entry 首见落基线——每会话的
+            // 「启动时刻」各自成立，跨会话互不污染（loop 级 OnceLock 会让
+            // 后开会话拿先开会话的基线，首轮即见失实更新节）。
             let skills_startup = self
                 .skills_startup_digest
-                .get_or_init(|| skills_rows.clone());
-            if !skills_rows.is_empty() && skills_rows != *skills_startup {
+                .write()
+                .entry(session_key.unwrap_or("").to_string())
+                .or_insert_with(|| skills_rows.clone())
+                .clone();
+            if !skills_rows.is_empty() && skills_rows != skills_startup {
                 stable_sections.push(format!(
                 "# Available Skills（运行期更新）\n{skills_rows}\n(以上是当前技能目录——与本会话启动时的快照不同（中途装卸过技能），以此为准。)"
             ));
