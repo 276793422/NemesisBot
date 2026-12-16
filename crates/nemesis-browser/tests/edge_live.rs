@@ -21,6 +21,69 @@ use serde_json::json;
 static EDGE_LIVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // ---------------------------------------------------------------------------
+// 对话框脸前提等待（BUG-20261217-001：固定 3s 睡眠 vs 弹框时刻的竞态）
+// ---------------------------------------------------------------------------
+
+// 弹框时刻 = frame 加载完成 + 2s（页面内 setTimeout），而 frame 加载受
+// 冷启动 Edge / 前测 taskkill 树杀余波 / 系统负载影响可拖过固定 3s 睡眠
+// ——「睡 3s 后框必已开」不是确定性前提（实录：workspace 全量挂 OOPIF
+// 脸、全 binary 复跑挂同进程脸，inspect 返回 fresh rect = 渲染器活着 =
+// 框未弹）。inspect 只读可安全重试：框未开 → Ok → 隔 400ms 再试；框开
+// → evaluate 撞 30s 超时臂 → dismiss + 诚实 Err（即本脸要验的契约）。
+// 60s 内框始终未弹 = 真回归（定时器被吞/对话框被压制）→ panic 报前提
+// 失败，不假绿。
+async fn wait_dialog_block_error(session: &BrowserSession, act: &WebAction, label: &str) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match session.act(act, None).await {
+            Err(e) if e.contains("对话框") && e.contains("已自动关闭") => return e,
+            Err(e) => panic!("{label}: 非对话框错误（真实失败）: {e}"),
+            Ok(_) if std::time::Instant::now() >= deadline => {
+                panic!("{label}: 60s 内对话框始终未弹（2s 定时器未触发），前提不成立");
+            }
+            Ok(_) => tokio::time::sleep(Duration::from_millis(400)).await,
+        }
+    }
+}
+
+// 入口探针脸（截图/navigate/wait_for）前提等待：同一竞态，但契约面是
+// `dialog_dismissed=true` 注记。重试直到注记出现；`re_arm` 非 None 时
+// （navigate 脸——失败尝试已把页面驶离弹框页、2s 定时器随页消亡）先重
+// 导航弹框页再睡 3s 重新武装。返回 (结果, 命中尝试的耗时)——调用方的
+// 「快路径」耗时断言按命中尝试计（重试等待不计入快路径预算）。
+async fn wait_dialog_entry_dismiss(
+    session: &BrowserSession,
+    act: &WebAction,
+    re_arm: Option<&WebAction>,
+    label: &str,
+) -> (serde_json::Value, Duration) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut first = true;
+    loop {
+        if let (Some(ra), false) = (re_arm, first) {
+            session
+                .act(ra, None)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: 重武装导航失败: {e}"));
+            tokio::time::sleep(Duration::from_millis(3000)).await;
+        }
+        first = false;
+        let t0 = std::time::Instant::now();
+        let r = session
+            .act(act, None)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: 动作失败: {e}"));
+        if r["dialog_dismissed"] == json!(true) {
+            return (r, t0.elapsed());
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("{label}: 60s 内对话框始终未弹（2s 定时器未触发），前提不成立");
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 本地站点（axum；每个测试页一个行为面）
 // ---------------------------------------------------------------------------
 
@@ -2047,16 +2110,15 @@ async fn edge_live_dom_read_actions() {
         )
         .await
         .expect("navigate /iframe-dialog-host");
-    // 2s 定时器已触发：弹框开着、页面 JS 暂停。
+    // 2s 定时器大概率已触发（框开 → inspect 撞超时臂自愈关框）；弹框
+    // 时刻 = frame 加载 + 2s 可晚于固定睡眠——前提等待见
+    // wait_dialog_block_error（BUG-20261217-001）。
     tokio::time::sleep(Duration::from_millis(3000)).await;
     let dialog_act = WebAction::Inspect {
         selector: "#d-title".into(),
         frame: Some("/iframe-dialog-inner".into()),
     };
-    let r = session.act(&dialog_act, None).await;
-    let Err(e) = &r else {
-        panic!("对话框阻塞期间 inspect 应报错，却返回: {r:?}");
-    };
+    let e = wait_dialog_block_error(&session, &dialog_act, "同进程对话框脸").await;
     assert!(
         e.contains("对话框") && e.contains("已自动关闭"),
         "route 路径超时臂应自愈关框并在错误面注明: {e}"
@@ -2086,16 +2148,15 @@ async fn edge_live_dom_read_actions() {
         )
         .await
         .expect("navigate /x-dialog-host");
-    // 2s 定时器已触发：弹框开着、OOPIF 渲染器暂停。
+    // 2s 定时器大概率已触发（框开 → eval_conn session 路由超时臂自愈）；
+    // 弹框时刻 = OOPIF frame 加载 + 2s 可晚于固定睡眠——前提等待见
+    // wait_dialog_block_error（BUG-20261217-001）。
     tokio::time::sleep(Duration::from_millis(3000)).await;
     let x_dialog_act = WebAction::Inspect {
         selector: "#xd-title".into(),
         frame: Some(format!(":{port2}/x-dialog-inner")),
     };
-    let r = session.act(&x_dialog_act, None).await;
-    let Err(e) = &r else {
-        panic!("OOPIF 对话框阻塞期间 inspect 应报错，却返回: {r:?}");
-    };
+    let e = wait_dialog_block_error(&session, &x_dialog_act, "OOPIF 对话框脸").await;
     assert!(
         e.contains("对话框") && e.contains("已自动关闭"),
         "eval_conn session 路由臂应自愈关框并在错误面注明: {e}"
@@ -2168,14 +2229,11 @@ async fn edge_live_dialog_probe_first_read_actions() {
         )
         .await
         .expect("navigate 弹框页");
-    // 2s 定时器已触发：弹框开着。
+    // 2s 定时器大概率已触发；弹框时刻 = frame 加载 + 2s 可晚于固定睡眠
+    // ——前提等待见 wait_dialog_entry_dismiss（BUG-20261217-001）。
     tokio::time::sleep(Duration::from_millis(3000)).await;
-    let t0 = std::time::Instant::now();
-    let r = session
-        .act(&WebAction::Screenshot, None)
-        .await
-        .expect("对话框场景截图应探针自愈成功");
-    let elapsed = t0.elapsed();
+    let (r, elapsed) =
+        wait_dialog_entry_dismiss(&session, &WebAction::Screenshot, None, "截图撞框").await;
     assert!(
         elapsed < Duration::from_secs(15),
         "截图撞框应探针快路径而非 30s 阻塞: {elapsed:?}"
@@ -2207,22 +2265,24 @@ async fn edge_live_dialog_probe_first_read_actions() {
         )
         .await
         .expect("re-navigate 弹框页");
+    // 弹框时刻 = frame 加载 + 2s 可晚于固定睡眠；本脸失败尝试会把页面
+    // 驶离弹框页（定时器随页消亡），重试须 re_arm 重导航——见
+    // wait_dialog_entry_dismiss（BUG-20261217-001）。
     tokio::time::sleep(Duration::from_millis(3000)).await;
-    let t0 = std::time::Instant::now();
-    let r = session
-        .act(
-            &WebAction::Navigate {
-                url: format!("{base}/text"),
-                timeout_ms: Some(15000),
-            },
-            None,
-        )
-        .await
-        .expect("对话框场景 navigate 应探针自愈成功");
+    let re_arm = WebAction::Navigate {
+        url: format!("{base}/iframe-dialog-inner"),
+        timeout_ms: Some(15000),
+    };
+    let text_nav = WebAction::Navigate {
+        url: format!("{base}/text"),
+        timeout_ms: Some(15000),
+    };
+    let (r, elapsed) =
+        wait_dialog_entry_dismiss(&session, &text_nav, Some(&re_arm), "navigate 撞框").await;
     assert!(
-        t0.elapsed() < Duration::from_secs(15),
+        elapsed < Duration::from_secs(15),
         "navigate 撞框应探针快路径: {:?}",
-        t0.elapsed()
+        elapsed
     );
     assert_eq!(
         r["dialog_dismissed"],
@@ -2247,22 +2307,19 @@ async fn edge_live_dialog_probe_first_read_actions() {
         )
         .await
         .expect("re-navigate 弹框页");
+    // 弹框时刻 = frame 加载 + 2s 可晚于固定睡眠；wait_for 失败尝试留在
+    // 弹框页上（定时器仍 pending），无需 re_arm——见
+    // wait_dialog_entry_dismiss（BUG-20261217-001）。
     tokio::time::sleep(Duration::from_millis(3000)).await;
-    let t0 = std::time::Instant::now();
-    let r = session
-        .act(
-            &WebAction::WaitFor {
-                selector: "#d-title".into(),
-                timeout_ms: Some(10000),
-            },
-            None,
-        )
-        .await
-        .expect("对话框场景 wait_for 应探针自愈成功");
+    let wait_act = WebAction::WaitFor {
+        selector: "#d-title".into(),
+        timeout_ms: Some(10000),
+    };
+    let (r, elapsed) = wait_dialog_entry_dismiss(&session, &wait_act, None, "wait_for 撞框").await;
     assert!(
-        t0.elapsed() < Duration::from_secs(15),
+        elapsed < Duration::from_secs(15),
         "wait_for 撞框应探针快路径: {:?}",
-        t0.elapsed()
+        elapsed
     );
     assert_eq!(r["found"], json!(true), "{r}");
     assert_eq!(
