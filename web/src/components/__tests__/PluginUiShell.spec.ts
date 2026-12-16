@@ -26,10 +26,10 @@ vi.mock('../../lib/authFetch', () => ({
 import PluginUiShell from '../PluginUiShell.vue'
 import { useTheme } from '../../composables/useTheme'
 
-const PLUGIN = 'plugin_gouchen'
+const PLUGIN = 'plugin_example'
 const MANIFEST = {
   plugin: PLUGIN,
-  title: '勾陈上宫天皇大帝系统',
+  title: '示例插件系统',
   version: '0.4.0',
   sections: [
     { id: 'overview', label: '总览', icon: '◎', group: '', entry: true },

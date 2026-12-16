@@ -139,7 +139,7 @@ NemesisBot_Rust/
 │   ├── nemesis-loop/                # 自配速 durable loop（agent 跨重启自驱）
 │   ├── nemesis-events/              # 事件驱动唤醒（文件系统变化按规则唤醒会话）
 │   └── ...                          # 完整清单见 Cargo.toml
-├── plugins/                         # 运行时插件（plugin-ui / plugin-wasm / plugin-roaming / plugin-vm / plugin-onnx / plugin-eval-monitor / plugin-mail / plugin-gouchen 等 10 个插件目录）
+├── plugins/                         # 运行时插件（plugin-ui / plugin-wasm / plugin-roaming / plugin-vm / plugin-onnx / plugin-eval-monitor / plugin-mail 等 10 个插件目录）
 ├── nemesisbot/                      # 主程序入口（51 个 CLI 子命令）
 ├── web/                             # Vue 3 Dashboard 前端
 ├── test-tools/                      # 42 个测试工具（TestAIServer / integration-test / cluster-uat / agent-bench 等）

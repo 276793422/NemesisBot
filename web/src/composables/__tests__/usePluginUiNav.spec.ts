@@ -18,14 +18,14 @@ describe('usePluginUiNav 侧栏标签回落链', () => {
   it('nav_label 优先：长标题插件在标签列显示短名', async () => {
     requestMock.mockResolvedValue({
       plugins: [
-        { plugin: 'plugin_gouchen', title: '勾陈上宫天皇大帝系统', nav_label: '勾陈系统', version: '0.4.0' },
+        { plugin: 'plugin_example', title: '示例插件系统', nav_label: '示例插件', version: '0.4.0' },
         { plugin: 'plugin_alpha', title: '阿尔法工作台', version: '1.0.0' }, // 无 nav_label
         { plugin: 'plugin_bare' }, // 连 title 都没有
       ],
     })
     await usePluginUiNav().fetchPluginUiList()
     expect(pluginUiNavItems().map((i) => i.label)).toEqual([
-      '勾陈系统',
+      '示例插件',
       '阿尔法工作台',
       'plugin_bare',
     ])

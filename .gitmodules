@@ -9,3 +9,7 @@
 	path = slots/taiwei/impl
 	url = https://github.com/276793422/TaiWei.git
 	branch = main
+[submodule "plugins_priv"]
+	path = plugins_priv
+	url = https://github.com/276793422/NemesisBot_Plugins.git
+	branch = main

@@ -149,3 +149,7 @@ envelope_keys*.json
 # 这里只防根目录散落。
 /test-results/
 *.stackdump
+
+# 私有插件库（plugins_priv submodule；公开构建缺席=诚实跳过）——防误放回公开 plugins/
+/plugins/plugin-gouchen
+/plugins_priv/plugins/*/target

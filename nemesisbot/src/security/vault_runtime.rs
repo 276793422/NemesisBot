@@ -100,7 +100,7 @@ fn resolve_alias(path: &Path, alias: &str) -> Result<Zeroizing<String>, String> 
     resolve_alias_at(path, alias.strip_prefix("vault:").unwrap_or(alias))
 }
 
-/// 原生插件 `secret_get` 宿主面（HostServices v4 尾插，2026-12-06 勾陈
+/// 原生插件 `secret_get` 宿主面（HostServices v4 尾插，2026-12-06
 /// 得分物提交通道轮）。命名空间强制住宿主 vtable 单点
 /// （nemesis-plugin::host_secret_get——alias 必须带调用插件自己的
 /// `plugin/<注册名>/` 前缀，越界 -1 不到达本闭包）；本闭包只管 vault

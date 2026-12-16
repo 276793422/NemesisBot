@@ -72,8 +72,8 @@ onMounted(load)
 <template>
   <div class="page pluginui-page">
     <div class="page-header">
-      <!-- 页名优先 UI 清单 title（插件自报品牌，如「勾陈上宫天皇大帝系统」）
-           ——注册名（plugin_gouchen）是路由身份不是展示名，只在清单缺席时兜底 -->
+      <!-- 页名优先 UI 清单 title（插件自报品牌名）
+           ——注册名（如 plugin_example）是路由身份不是展示名，只在清单缺席时兜底 -->
       <h1>{{ uiEntry?.title || (status?.loaded && status.name ? status.name : plugin) || '插件' }}</h1>
       <div class="header-actions">
         <button class="btn" :disabled="loading" @click="load">↻ 刷新</button>

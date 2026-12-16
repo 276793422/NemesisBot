@@ -602,6 +602,39 @@ if exist "plugins\plugin-resources\Cargo.toml" (
 )
 echo.
 
+:plugin_priv
+REM --- plugins_priv (private plugin submodule; outside users clone without
+REM     it, so absent dir = honest SKIP — private plugin DLLs never appear in
+REM     public builds. Every dir under plugins_priv\plugins\ carrying a
+REM     Cargo.toml builds exactly like a first-party plugin; its DLLs share
+REM     the Step-5 copy lane into bin\bin_windows\plugins\) ---
+set /a PRIV_BUILT=0
+if not exist "plugins_priv\plugins" (
+    echo   SKIP plugins_priv submodule not initialized ^(private plugins absent^)
+    echo.
+    goto step5
+)
+for /D %%P in ("plugins_priv\plugins\*") do (
+    if exist "%%P\Cargo.toml" (
+        echo   Building private plugin %%~nxP...
+        pushd "%%P"
+        set CARGO_TARGET_DIR=..\..\..\target\target_windows\plugins\%%~nxP
+        cargo build --release
+        if errorlevel 1 (
+            popd
+            echo   WARN Private plugin %%~nxP DLL build failed ^(non-fatal, continuing without it^)
+            set CARGO_TARGET_DIR=target\target_windows
+        ) else (
+            popd
+            set CARGO_TARGET_DIR=target\target_windows
+            set /a PRIV_BUILT+=1
+            echo   OK Private plugin %%~nxP DLL built
+        )
+    )
+)
+echo   Private plugins built: %PRIV_BUILT%
+echo.
+
 :step5
 
 REM ============================================
@@ -672,6 +705,12 @@ if not exist "bin\bin_windows\plugins_wasm\README.txt" (
     echo Dashboard Plugins page or run:  nemesisbot plugin enable ^<slug^>>> "bin\bin_windows\plugins_wasm\README.txt"
     echo Switch state is persisted in workspace config/config.plugin.wasm.json.>> "bin\bin_windows\plugins_wasm\README.txt"
     set /a COPIED+=1
+)
+
+REM Copy private plugin DLLs (plugins_priv submodule; built in Step 4 same as
+REM first-party plugins; submodule absent = nothing to copy, no WARN noise)
+for /D %%P in ("plugins_priv\plugins\*") do (
+    copy /y "target\target_windows\plugins\%%~nxP\release\*.dll" "bin\bin_windows\plugins\" >nul 2>&1 && set /a COPIED+=1
 )
 
 REM Copy eval-monitor DLL to bin\bin_windows\plugins\

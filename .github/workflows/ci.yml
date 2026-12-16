@@ -174,13 +174,12 @@ jobs:
       # nextest 都覆盖不到，不设本步则「改契约漏同步某个副本」无闸。
       # 纯轨夹具同时是 pure_track e2e 的真件来源（rust-test /
       # extended-tests 的现场编译步落位）。
-      # plugin-gouchen 同属独立 workspace：P0.7 勾陈 feature 装配臂退役后
-      # 插件改走纯轨装载（无宿主侧编译闸可挂），契约副本 drift 测试在此一并跑。
+      # 私有插件库（plugins_priv submodule）不进公开 CI：公开 runner 无 submodule，
+      # 私有插件测试闸归私有仓库自身 CI。
       - name: Fixture plugin crates (contract drift tests)
         run: |
           cargo test --manifest-path plugins/fixture-native-plugin/Cargo.toml
           cargo test --manifest-path plugins/fixture-pure-plugin/Cargo.toml
-          cargo test --manifest-path plugins/plugin-gouchen/Cargo.toml
 
       # 合规增强包 opt-in 门（2026-12-06 晚默认关翻转：workspace 全量
       # check/clippy/nextest 不再覆盖 W1-W6 合规段的编译面与测试——不设本步

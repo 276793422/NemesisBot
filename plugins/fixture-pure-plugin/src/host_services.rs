@@ -121,7 +121,7 @@ pub struct HostServices {
     // ---- 凭据取回（v4 尾插）----
     /// 从宿主凭据 vault 取回秘密原文（v4 尾插）。宿主把 vault 按
     /// `plugin/<注册名>/` 命名空间强制——alias 必须带本插件前缀
-    /// （如 `plugin/plugin_gouchen/platform_token`），越界别名宿主侧诚实拒。
+    /// （如 `plugin/plugin_example/platform_token`），越界别名宿主侧诚实拒。
     /// out_value：成功时宿主填秘密字符串指针（调用方所有——经 free_string
     /// 释放）；失败且细节可得时也填（同样归调用方）。
     /// 返回：0=成功；-1=参数无效（含命名空间越界）；-3=别名不存在；

@@ -40,7 +40,7 @@ interface UiPluginSummary {
 const props = defineProps<{ plugin: string }>()
 
 const { request } = useWSAPI()
-// 主题一致性（勾陈 UI 框架拍板的官方通道）：插件页拿不到宿主 CSS 变量，
+// 主题一致性（私有插件 UI 框架拍板的官方通道）：插件页拿不到宿主 CSS 变量，
 // 主题经 `?theme=` 查询参数随分区 URL 下发；运行中切主题 = iframe 按当前
 // 分区重载（分区态本就无共享运行时，重载无代价）。插件侧自会 fallback 到
 // 系统偏好——旧插件不认这个参数也不受影响。
@@ -223,7 +223,7 @@ onBeforeUnmount(() => window.removeEventListener('message', onMessage))
         <!-- :key 绑 src：分区间 src 差异全在 fragment（?v=&theme= 相同）。
              本路径 = 回落装载（页面未实现 GCUI.navigate 页内契约 / 首载）：
              key 变化 = 元素整体替换，强制真实导航 + 完整握手重放。已实现
-             页内导航的页面（勾陈 GCUI）切换不经过这里——select() 直接改
+             页内导航的页面（插件自带页内导航）切换不经过这里——select() 直接改
              contentWindow.location.hash，本 iframe 元素原地不动。
              sandbox 带 allow-same-origin（2026-12-14 用户裁决 D5-A 接受
              现状）：同源是作用域 cookie 子资源装载的前置（opaque origin 下

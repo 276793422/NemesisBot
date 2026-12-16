@@ -460,16 +460,16 @@ use crate::relay::subpath::plugin_ui_document_path;
 #[test]
 fn plugin_ui_path_detection_forms() {
     assert!(
-        plugin_ui_document_path("/plugins/plugin_gouchen/ui/index.html"),
+        plugin_ui_document_path("/plugins/plugin_example/ui/index.html"),
         "资源路由命中"
     );
     assert!(plugin_ui_document_path("/plugins/x/ui/"));
     assert!(
-        !plugin_ui_document_path("/plugins-ui/plugin_gouchen"),
+        !plugin_ui_document_path("/plugins-ui/plugin_example"),
         "dashboard 插件页（单段首）不是资源路由"
     );
     assert!(
-        !plugin_ui_document_path("/plugins/gouchen/manifest"),
+        !plugin_ui_document_path("/plugins/example/manifest"),
         "第三段非 ui 不命中"
     );
     assert!(!plugin_ui_document_path("/plugins/ui"), "段数不足不命中");
@@ -515,7 +515,7 @@ async fn send_through_shell(shell: BridgeSubpathService, uri: &str) -> (StatusCo
 #[tokio::test]
 async fn plugin_ui_html_direct_skips_base_injection() {
     let (status, body) =
-        send_through_shell(plugin_ui_shell(), "/plugins/plugin_gouchen/ui/index.html").await;
+        send_through_shell(plugin_ui_shell(), "/plugins/plugin_example/ui/index.html").await;
     assert_eq!(status, StatusCode::OK);
     assert!(
         !body.contains("<base"),
@@ -534,7 +534,7 @@ async fn plugin_ui_html_direct_skips_base_injection() {
 async fn plugin_ui_html_self_prefix_skips_base_injection() {
     let (status, body) = send_through_shell(
         plugin_ui_shell(),
-        "/d/node-a/plugins/plugin_gouchen/ui/index.html",
+        "/d/node-a/plugins/plugin_example/ui/index.html",
     )
     .await;
     assert_eq!(status, StatusCode::OK);

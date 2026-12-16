@@ -118,7 +118,7 @@ pub struct HostServices {
     // ---- 凭据取回（v4 尾插）----
     /// 从宿主凭据 vault 取回秘密原文（v4 尾插）。宿主把 vault 按
     /// `plugin/<注册名>/` 命名空间强制——alias 必须带本插件前缀
-    /// （如 `plugin/plugin_gouchen/platform_token`），越界别名宿主侧诚实拒
+    /// （如 `plugin/plugin_example/platform_token`），越界别名宿主侧诚实拒
     /// （跨插件取凭据不给探测面）。
     /// `plugin_name`：记账主体（名段消毒与 [`validate_plugin_dir_name`] 同源）。
     /// out_value：成功时宿主填秘密字符串指针（调用方所有——经 `free_string`
@@ -149,7 +149,7 @@ pub struct HostServices {
 ///   （每插件配置子目录，host 强制名段消毒）。尾插纪律：旧插件副本读
 ///   prefix 布局不受影响（`#[repr(C)]` 只追加），version 字段仅作功能
 ///   支持度判断、无相等闸（三个相等闸全在各插件专属 vtable 的 abi_version）。
-/// - v3→v4（2026-12-06，勾陈得分物提交通道轮）：尾插 `secret_get`
+/// - v3→v4（2026-12-06，得分物提交通道轮）：尾插 `secret_get`
 ///   （凭据 vault 按插件命名空间取回，真实调用器经 [`set_secret_get_invoker`]
 ///   装配期注入——nemesis-plugin 不依赖 vault 实现）。命名空间由 host
 ///   单点强制：alias 必须带 `plugin/<plugin_name>/` 前缀，越界 = -1。

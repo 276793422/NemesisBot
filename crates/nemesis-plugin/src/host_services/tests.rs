@@ -609,7 +609,7 @@ fn llm_complete_unwired_takes_precedence_over_estop_gate() {
 }
 
 // ==================== v4：secret_get（凭据命名空间取回） ====================
-// （勾陈得分物提交通道轮 2026-12-06 尾插；调用器是全局 RwLock 可置可清，
+// （得分物提交通道轮 2026-12-06 尾插；调用器是全局 RwLock 可置可清，
 // 与 v3 共用 INVOKER_LOCK 串行防并行互踩。）
 
 #[test]
