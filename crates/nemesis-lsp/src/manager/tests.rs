@@ -614,6 +614,7 @@ def send(obj):
         sys.stdout.buffer.flush()
 
 cancels_seen = 0
+nf_seen = [0]
 last_doc_uri = [None]
 diag_counter = [0]
 
@@ -710,6 +711,19 @@ def handle(msg):
         answer_hover(mid)
         return
     if method in ("textDocument/definition", "textDocument/references", "textDocument/implementation"):
+        if MODE == "notfound-once":
+            # BUG-20261217-005：首个 location 请求回 RA 同款 file not
+            # found（VFS 未就绪）——客户端应有界重试，第二次成功。
+            nf_seen[0] += 1
+            if nf_seen[0] == 1:
+                send({"jsonrpc": "2.0", "id": mid,
+                      "error": {"code": -32603, "message": "file not found: fake"}})
+                return
+        if MODE == "notfound-always":
+            # 永久失败形态：耗尽重试预算 + didOpen 兜底仍败 = 诚实报错。
+            send({"jsonrpc": "2.0", "id": mid,
+                  "error": {"code": -32603, "message": "file not found: fake"}})
+            return
         send({"jsonrpc": "2.0", "id": mid, "result": [{
             "uri": "file:///fake/a.go",
             "range": {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 8}},
@@ -968,6 +982,34 @@ async fn fake_server_transient_cancel_then_retry_succeeds() {
         .await
         .unwrap();
     assert!(hover.contains("fake_hover_value"), "{hover}");
+    let _ = mgr.shutdown_all().await;
+}
+
+/// BUG-20261217-005：VFS 未就绪的 file not found（RA 首装 metadata 数秒
+/// 窗口）——原地有界重试后装载完成，查询成功，调用方无感。
+#[tokio::test]
+async fn fake_server_file_not_found_cold_start_recovers_in_place() {
+    let (dir, _path) = plant_fake_gopls("notfound-once");
+    let mgr = LspManager::new(Some(Duration::from_secs(30)), None);
+    let def = mgr
+        .query(LspOp::Definition, &dir.path().join("main.go"), 0, 9)
+        .await
+        .unwrap();
+    assert!(def.contains("/fake/a.go:3:4"), "{def}");
+    let _ = mgr.shutdown_all().await;
+}
+
+/// 永久失败形态：重试预算耗尽 + didOpen 兜底仍败 = 诚实报错（不假绿、
+/// 不挂死——有界墙钟）。
+#[tokio::test]
+async fn fake_server_file_not_found_permanent_fails_honestly() {
+    let (dir, _path) = plant_fake_gopls("notfound-always");
+    let mgr = LspManager::new(Some(Duration::from_secs(30)), None);
+    let err = mgr
+        .query(LspOp::Definition, &dir.path().join("main.go"), 0, 9)
+        .await
+        .unwrap_err();
+    assert!(err.contains("file not found"), "{err}");
     let _ = mgr.shutdown_all().await;
 }
 

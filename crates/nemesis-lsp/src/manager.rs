@@ -581,6 +581,29 @@ impl LspManager {
                 }
                 Err(e)
             }
+            // 冷启动窗口收敛（BUG-20261217-005）：文件存在（上方 is_file
+            // 闸已过）但服务器报 file not found = 其 workspace/VFS 尚未
+            // 装载到该文件（rust-analyzer 首装 metadata 数秒），不是路径
+            // 错误。原地有界重试等装载完成；终局 didOpen 兜底（编辑器
+            // 同款语义——open 过的文件即使工作区加载失败也进 VFS，查询
+            // 以降级语义诚实返回而非假失败）。
+            Err(e) if e.contains("file not found") => {
+                for wait_ms in [1000u64, 1500, 2500] {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    match session
+                        .request(op.method(), params.clone(), self.request_timeout)
+                        .await
+                    {
+                        Ok(v) => return Ok(v),
+                        Err(e2) if e2.contains("file not found") => continue,
+                        Err(e2) => return Err(e2),
+                    }
+                }
+                let _ = self.sync_doc(path, None).await;
+                session
+                    .request(op.method(), params, self.request_timeout)
+                    .await
+            }
             Err(e) => Err(e),
         }
     }
