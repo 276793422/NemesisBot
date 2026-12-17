@@ -2018,10 +2018,22 @@ pub(crate) fn cron_fire_chat_id(
     // 通道闸（BUG-20261119-197）：Opt2 的 router_target 是 web 专属语义
     // （`web:<ws_conn_id>`），非 web 通道必须恒走 `to`——否则 channel=
     // telegram + chat_id=web:xxx 形态错配，投递必败（fail-soft 零回执）。
-    if channel == "web" && !session_key.is_empty() {
+    let resolved = if channel == "web" && !session_key.is_empty() {
         router_target.unwrap_or(fallback)
     } else {
         fallback
+    };
+    // BUG-20261217-020：默认形态任务（无 session_key / 无 to / 无绑定
+    // 标签页）全空 resolution 此前产出空 chat_id——WebChannel 格式闸硬
+    // ERROR（每火刷屏）且回复彻底丢失（不投递、不落会话历史）。兜底
+    // `web:broadcast`：Dashboard 在场即可见，对齐同文件「自动暂停通知」
+    // 的既有先例（chat_id 必须 web:<session-id>/web:broadcast 两形态）。
+    // 显式 to / router 命中不受扰；非 web 通道维持原样（各通道自有
+    // 格式闸，空 to 的处置是通道语义不是 cron 的）。
+    if resolved.is_empty() && channel == "web" {
+        "web:broadcast".to_string()
+    } else {
+        resolved
     }
 }
 
