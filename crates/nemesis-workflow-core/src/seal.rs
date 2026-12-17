@@ -25,8 +25,11 @@
 //!
 //! 失败语义：诚实显形——失败写系统评论「📦 环节封存失败：<原因>」后返回
 //! Err，装配侧 warn 不反噬验收链（封存是证据面增强，不是验收的闸门）。
-//! 幂等防重：单上已有 📦 封存回填评论 = 返回 `Ok(None)` 跳过（reopen→done
-//! 重入不重复打 commit；失败评论不含该字样，失败后修复原因重试合法）。
+//! 幂等防重（BUG-20261217-030 判据收窄）：最后一条 📦 封存评论之后无 ↩️
+//! 回滚评论 = 当前封存有效，settle 面重入返回 `Ok(None)` 跳过（reopen→done
+//! 不重复打；失败评论不含该字样，失败后修复原因重试合法）；回滚晚于最后
+//! 封存 = 环节已回滚，允许重新封存。修订批次面经 [`SealDedup::EveryBatch`]
+//! 每批必封。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -219,24 +222,58 @@ fn ensure_repo(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// 防重模式（装配面按消费语义选型；git 序列仍唯一实现——统一铁律不动）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealDedup {
+    /// 幂等防重（settle 面）：当前封存有效（最后 📦 后无 ↩️）= `Ok(None)`
+    /// 跳过——reopen→done 重入不重复打。
+    SkipIfSealed,
+    /// 每批必封（修订批次面，BUG-20261217-030 面 B）：每批修订生效 =
+    /// 新变更集 = 新环节 commit。同批重入的防御交给变更检测本身（同内容
+    /// 重入 = 空 staged → 里程碑臂 `--allow-empty` 打标，可观测非静默）。
+    EveryBatch,
+}
+
 /// 环节封存内核（唯一实现）。
 ///
-/// 返回 `Ok(None)` = 幂等跳过（单上已有封存回填评论）；`Ok(Some)` = 封存
+/// 返回 `Ok(None)` = 幂等跳过（当前封存仍有效）；`Ok(Some)` = 封存
 /// 完成（评论已回填）；`Err` = 封存失败（失败评论已落，装配侧 warn）。
 pub fn seal_delivery_commit_core(
     store: &BoardStore,
     issue_id: i64,
     req: &SealRequest<'_>,
 ) -> Result<Option<SealOutcome>, String> {
-    // 幂等防重：单上已有 📦 封存回填评论 = 已封存（reopen→done 重入不再打）。
-    let already = store
-        .list_comments(issue_id)
-        .map_err(|e| format!("封存防重检查失败（评论读取）: {e}"))?;
-    if already
-        .iter()
-        .any(|c| c.content.contains("📦 已封存 commit"))
-    {
-        return Ok(None);
+    seal_delivery_commit_core_dedup(store, issue_id, req, SealDedup::SkipIfSealed)
+}
+
+/// [`seal_delivery_commit_core`] 的防重模式显式形态（修订批次面用
+/// [`SealDedup::EveryBatch`]）。
+pub fn seal_delivery_commit_core_dedup(
+    store: &BoardStore,
+    issue_id: i64,
+    req: &SealRequest<'_>,
+    dedup: SealDedup,
+) -> Result<Option<SealOutcome>, String> {
+    // 幂等防重（BUG-20261217-030 收窄判据）：「当前封存仍有效」= 最后一条
+    // 📦 封存评论之后（评论 id 序）无 ↩️ 回滚评论。旧判据「存在任何 📦」
+    // 把合法重封存误判为重入：audit.rollback revert 后重验收，旧 📦 在、
+    // 封存已被反向 commit 抵消，新交付静默不封存（Ok(None) 零提示）。
+    if dedup == SealDedup::SkipIfSealed {
+        let comments = store
+            .list_comments(issue_id)
+            .map_err(|e| format!("封存防重检查失败（评论读取）: {e}"))?;
+        let seal_valid = comments
+            .iter()
+            .rev()
+            .find(|c| c.content.contains("📦 已封存 commit"))
+            .is_some_and(|seal_c| {
+                !comments
+                    .iter()
+                    .any(|c| c.id > seal_c.id && c.content.contains("↩️ 环节封存回滚"))
+            });
+        if seal_valid {
+            return Ok(None);
+        }
     }
 
     match seal_inner(req) {

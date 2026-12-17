@@ -11,7 +11,10 @@ use std::sync::Arc;
 use nemesis_board::models::NewIssue;
 use nemesis_board::store::BoardStore;
 
-use crate::seal::{SealRequest, revert_delivery_commit_core, seal_delivery_commit_core};
+use crate::seal::{
+    SealDedup, SealRequest, revert_delivery_commit_core, seal_delivery_commit_core,
+    seal_delivery_commit_core_dedup,
+};
 
 fn unique_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -359,5 +362,89 @@ fn git_times_out_on_hung_process() {
     let r = super::git_program(fake.to_str().expect("utf8 tmp"), &root, &["status"]);
     let msg = r.expect_err("挂死进程必须报错");
     assert!(msg.contains("超时"), "错误必须带超时定性: {msg}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG-20261217-030 面 A 回归锁：audit.rollback（revert）后重验收——旧判据
+/// 「存在任何 📦 评论」把重封存误判为重入静默 Ok(None)，新交付永不封存。
+/// 新判据 = 最后 📦 之后无 ↩️ = 封存有效；回滚晚于最后封存 = 允许重封存。
+/// 未回滚重入（settle 面 reopen→done）保持幂等跳过。
+#[test]
+fn 封存_回滚后重封存_新环节commit产生_未回滚重入仍幂等() {
+    let store = open_store("seal-reseal");
+    let issue = new_issue(&store, "回滚后重交付单");
+    let root = unique_dir("seal-reseal-root");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(root.join("v1.txt"), "one").expect("write v1");
+
+    let first = seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue))
+        .expect("首次封存成功")
+        .expect("首次封存应有产物");
+
+    // audit.rollback 衔接面同款回滚（revert 非 reset，↩️ 评论留痕）。
+    revert_delivery_commit_core(&store, issue.id, &root, &issue.number, &first.short_sha)
+        .expect("回滚成功");
+
+    // 重验收新交付：必须重新封存（旧判据在此静默 Ok(None) = 缺陷本体）。
+    std::fs::write(root.join("v2.txt"), "two").expect("write v2");
+    let second = seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue))
+        .expect("重封存成功")
+        .expect("回滚后重封存应有产物（BUG-20261217-030）");
+    assert_ne!(first.commit_sha, second.commit_sha, "新环节 = 新 commit");
+    assert_eq!(
+        git_log(&root, &[]).len(),
+        3,
+        "封存 + 反向 + 重封存 = 3 commit"
+    );
+    assert_eq!(
+        store
+            .list_comments(issue.id)
+            .expect("comments")
+            .iter()
+            .filter(|c| c.content.contains("📦 已封存 commit"))
+            .count(),
+        2,
+        "两条封存回填评论"
+    );
+
+    // 未回滚重入仍幂等跳过（reopen→done 语义保持，防重不误伤面收窄不消失）。
+    let again =
+        seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue)).expect("幂等调用成功");
+    assert!(again.is_none(), "当前封存有效 = Ok(None)");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG-20261217-030 面 B 回归锁：修订批次面（EveryBatch）每批修订生效 =
+/// 新变更集 = 新环节 commit——旧判据下 R2+ 批次被 R1 的 📦 评论挡住静默
+/// Ok(None)，修订增量不封存（本地档 = 工作树脏改动捎带污染下一环节）。
+#[test]
+fn 封存_修订批次面_每批必封_新变更集新环节() {
+    let store = open_store("seal-everybatch");
+    let issue = new_issue(&store, "修订批次链单");
+    let root = unique_dir("seal-everybatch-root");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(root.join("r1.txt"), "rev one").expect("write r1");
+
+    let r1 = seal_delivery_commit_core_dedup(
+        &store,
+        issue.id,
+        &req_of(&root, &issue),
+        SealDedup::EveryBatch,
+    )
+    .expect("R1 封存成功")
+    .expect("R1 产物");
+    std::fs::write(root.join("r2.txt"), "rev two").expect("write r2");
+    let r2 = seal_delivery_commit_core_dedup(
+        &store,
+        issue.id,
+        &req_of(&root, &issue),
+        SealDedup::EveryBatch,
+    )
+    .expect("R2 封存成功")
+    .expect("R2 批次必须封存（旧判据被 R1 评论挡住静默跳过）");
+    assert_ne!(r1.commit_sha, r2.commit_sha, "两批次两 commit");
+    assert_eq!(git_log(&root, &[]).len(), 2, "R1 + R2 两环节入账");
+
     let _ = std::fs::remove_dir_all(&root);
 }

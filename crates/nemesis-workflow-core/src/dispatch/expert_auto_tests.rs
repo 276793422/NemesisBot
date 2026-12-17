@@ -354,3 +354,140 @@ fn 显式指派优先_不跑阶梯不落评论() {
 
     clear_execution_backends();
 }
+
+/// BUG-20261217-031 回归锁：停车单 sweep 重试（每 tick 重走 target 解析）
+/// 不重打同形阶梯评论——🎯/📐 与 ⏸/⚠ 同纪律有去重。复现链：local
+/// backend begin 失败（执行器临时不可用形态）→ auto_core Err（装配侧
+/// 停车，评论已打、assignee 未写）→ sweep 重跑 auto_core。形别变化
+/// （名册变化 📐↔🎯）照打新评论（有信息量）。
+#[test]
+fn sweep重试_同形阶梯评论不重打_形别变化照打() {
+    struct FailingBegin;
+    impl ExecutionBackend for FailingBegin {
+        fn id(&self) -> &str {
+            "local"
+        }
+        fn declares(&self) -> Vec<BackendCandidate> {
+            vec![]
+        }
+        fn can_run(&self, _req: &DispatchRequest) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn max_inflight(&self, _node_id: &str) -> Option<u32> {
+            None
+        }
+        fn supports_file_anchor(&self, _node_id: &str) -> bool {
+            true
+        }
+        fn begin(&self, _req: &DispatchRequest) -> Result<String, String> {
+            Err("执行器临时不可用（停车重试形态）".to_string())
+        }
+        fn submit(
+            &self,
+            _task_id: &str,
+            _req: DispatchRequest,
+        ) -> Result<BackendAdmission, String> {
+            unreachable!("begin 已 Err，submit 不达")
+        }
+        fn cancel(&self, _task_id: &str, _reason: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn status(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let _serial = BACKEND_REGISTRY_TEST_LOCK.blocking_lock();
+    clear_execution_backends();
+    register_execution_backend(Arc::new(FailingBegin));
+
+    let store = open_store("expert-dedup");
+    let issue = new_issue(&store, "停车重试去重单", Some("ui-design"), &["ui"]);
+    let cfg = BoardFlagConfig::default();
+
+    // 首派：🎯 打出，begin Err = 停车。
+    assert!(
+        dispatch_subissue_auto_core(
+            Some(&cfg),
+            &store,
+            &[],
+            &backend_of,
+            &roster_designer(),
+            issue.id,
+            &actor(),
+            false,
+        )
+        .is_err(),
+        "begin 失败 = 派发 Err（装配侧停车）"
+    );
+    assert_eq!(ladder_comment_count(&store, issue.id), 1, "首派一条 🎯");
+
+    // sweep 重试 ×2（每 tick 重走 target 解析）：同形 🎯 不重打。
+    for _ in 0..2 {
+        assert!(
+            dispatch_subissue_auto_core(
+                Some(&cfg),
+                &store,
+                &[],
+                &backend_of,
+                &roster_designer(),
+                issue.id,
+                &actor(),
+                false,
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(
+        ladder_comment_count(&store, issue.id),
+        1,
+        "sweep 重试同形 🎯 不重打（缺陷本体 = 旧代码这里变 3）"
+    );
+
+    // 形别变化：名册换无匹配名单 → 📐 照打（形别不同 = 有信息量）。
+    let miss_roster = vec![LocalExpertCandidate {
+        slug: "data-pipeline-eng".to_string(),
+        tags: vec!["spark".to_string()],
+        model: String::new(),
+    }];
+    assert!(
+        dispatch_subissue_auto_core(
+            Some(&cfg),
+            &store,
+            &[],
+            &backend_of,
+            &miss_roster,
+            issue.id,
+            &actor(),
+            false,
+        )
+        .is_err()
+    );
+    assert_eq!(
+        ladder_comment_count(&store, issue.id),
+        2,
+        "形别变化 📐 照打（1 🎯 + 1 📐）"
+    );
+
+    // 修复执行器后成功派发：不追加同形 🎯（同名册同结论）。
+    register_execution_backend(Arc::new(LocalFakeBackend::new()));
+    let out = dispatch_subissue_auto_core(
+        Some(&cfg),
+        &store,
+        &[],
+        &backend_of,
+        &roster_designer(),
+        issue.id,
+        &actor(),
+        false,
+    )
+    .expect("修复后派发应成功");
+    assert_eq!(out.expect("应有派发结果")["dispatched"], true, "应派出");
+    assert_eq!(
+        ladder_comment_count(&store, issue.id),
+        2,
+        "成功派发不追加同形 🎯（仍 1 🎯 + 1 📐）"
+    );
+
+    clear_execution_backends();
+}

@@ -1415,7 +1415,14 @@ fn apply_amendment(
             summary: &summary,
             worker: &worker,
         };
-        match nemesis_workflow_core::seal::seal_delivery_commit_core(store, order.id, &req) {
+        // BUG-20261217-030 面 B：修订批次面每批必封（EveryBatch）——防重
+        // 判据「存在任何 📦」会把 R2+ 批次的新变更集误判为重入静默跳过。
+        match nemesis_workflow_core::seal::seal_delivery_commit_core_dedup(
+            store,
+            order.id,
+            &req,
+            nemesis_workflow_core::seal::SealDedup::EveryBatch,
+        ) {
             Ok(Some(out)) => {
                 applied.seal_note = Some(format!(
                     "📦 修订封存 commit {}（{} 文件）",

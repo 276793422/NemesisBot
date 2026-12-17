@@ -398,11 +398,21 @@ pub fn seal_revert_on_rollback(store: &Arc<BoardStore>, issue: &nemesis_board::m
     let Ok(comments) = store.list_comments(issue.id) else {
         return;
     };
-    let Some(seal_c) = comments
+    // 取「最后一条未被回滚的 📦」（BUG-20261217-030 同根修复）：回滚后
+    // 重验收会叠加第二条封存评论——rollback 应 revert 最近有效环节，而非
+    // 首条（首条可能已被回滚过，revert 它 = 反向的反向 = 恢复已回滚改动）。
+    // 末条 📦 之后已有 ↩️ = 最近封存已被回滚，无可回滚物。
+    let seal_c = comments
         .iter()
+        .rev()
         .find(|c| c.content.contains("📦 已封存 commit"))
-    else {
-        return; // 该环节未封存过 = 无可回滚物
+        .filter(|seal_c| {
+            !comments
+                .iter()
+                .any(|c| c.id > seal_c.id && c.content.contains("↩️ 环节封存回滚"))
+        });
+    let Some(seal_c) = seal_c else {
+        return; // 该环节未封存过 / 最近封存已被回滚 = 无可回滚物
     };
     if seal_c.content.contains("无文件改动") {
         tracing::debug!(
