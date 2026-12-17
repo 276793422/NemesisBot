@@ -443,6 +443,25 @@ pub async fn admin_create_user(
             now_secs(),
         )
         .map_err(internal)?;
+    // 审计留痕（BUG-20261217-025：「admin 操作全留痕」契约下四个变更端点唯一漏网；
+    // token 不入审计——凭据不复制进第二张表，detail 记 issuer/publisher 归属）。
+    let detail = match req.publisher.as_deref() {
+        Some(p) => format!("issuer={issuer_name}, publisher={p}"),
+        None => format!("issuer={issuer_name}"),
+    };
+    state
+        .store
+        .add_audit(AuditRecord {
+            id: 0,
+            timestamp: now_secs(),
+            action: "user_create".into(),
+            operator: "admin".into(),
+            dim: None,
+            value: Some(req.name.clone()),
+            reason: None,
+            detail: Some(detail),
+        })
+        .map_err(internal)?;
     Ok(Json(
         serde_json::json!({ "token": token, "name": req.name, "issuer_name": issuer_name }),
     ))
