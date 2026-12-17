@@ -583,6 +583,28 @@ async fn cmd_search(skills_cfg: &std::path::Path, query: &str, limit: usize) -> 
     Ok(())
 }
 
+/// 主配置 skills 安全策略注入（BUG-20261217-033）：缺文件/缺段 = installer
+/// 默认不变；**文件在场但读失败 = 拒绝安装**——安全策略（allow_unsigned/
+/// 版本龄闸）不可判定时不得折成「缺段」静默落默认放行。
+fn apply_skills_policy(
+    installer: &mut nemesis_skills::installer::SkillInstaller,
+    main_cfg: &std::path::Path,
+) -> Result<()> {
+    match nemesis_config::load_config(main_cfg) {
+        Ok(cfg) => {
+            if let Some(skills) = cfg.skills {
+                installer.set_allow_unsigned(skills.allow_unsigned);
+                installer.set_age_policy(skills.min_age_days, &skills.min_age_policy);
+            }
+            Ok(())
+        }
+        Err(e) => anyhow::bail!(
+            "主配置 {} 读取失败，无法确认 skills 安全策略（allow_unsigned/版本龄闸），已拒绝安装: {e}",
+            main_cfg.display()
+        ),
+    }
+}
+
 async fn cmd_install(
     skills_dir: &std::path::Path,
     skills_cfg: &std::path::Path,
@@ -601,16 +623,12 @@ async fn cmd_install(
         nemesis_skills::installer::SkillInstaller::new(&workspace.to_string_lossy());
 
     // / 主配置消费：主配置 config.json（home 根，common::config_path）
-    // 的 skills 段。读不到按默认（allow_unsigned=true、龄闸关）。
+    // 的 skills 段。缺文件/缺段按默认（allow_unsigned=true、龄闸关）；
+    // 读失败拒绝（BUG-20261217-033）。
     // 复查修复：此前读 workspace.join("config.json")——主配置
     // 现行布局在 home 根，CLI 装技能永远读不到用户 skills 安全策略，静默
     // 回落默认放行。
-    if let Ok(cfg) = nemesis_config::load_config(main_cfg)
-        && let Some(skills) = cfg.skills
-    {
-        installer.set_allow_unsigned(skills.allow_unsigned);
-        installer.set_age_policy(skills.min_age_days, &skills.min_age_policy);
-    }
+    apply_skills_policy(&mut installer, main_cfg)?;
     // CLI 通路：交互审批卡（yes 跳过）。
     installer.set_install_gate(std::sync::Arc::new(CliInstallGate { yes }));
 
@@ -1382,12 +1400,8 @@ async fn cmd_install_clawhub(
         .unwrap_or_else(|| skills_dir.to_path_buf());
     let mut installer =
         nemesis_skills::installer::SkillInstaller::new(&workspace.to_string_lossy());
-    if let Ok(cfg) = nemesis_config::load_config(main_cfg)
-        && let Some(skills) = cfg.skills
-    {
-        installer.set_allow_unsigned(skills.allow_unsigned);
-        installer.set_age_policy(skills.min_age_days, &skills.min_age_policy);
-    }
+    // 主配置 skills 安全策略：读失败拒绝（BUG-20261217-033，同 cmd_install）。
+    apply_skills_policy(&mut installer, main_cfg)?;
     installer.set_install_gate(std::sync::Arc::new(CliInstallGate { yes }));
     let config = load_registry_config(skills_cfg);
     // 作者一致性预检只对 {author} 三层模式源有意义（两层源 download_path

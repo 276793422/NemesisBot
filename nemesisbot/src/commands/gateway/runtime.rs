@@ -653,19 +653,12 @@ pub(crate) async fn run_runtime(
                         crate::flow::connector_tools::INVOKE_TOOL_NAME,
                         Box::new(move |payload| {
                             // ① 运行闸：config 现读（缺省 true；false = 诚实拒，
-                            // 不做静默放行）。
-                            let cfg_path = invoke_home.join("config.json");
-                            let enabled = nemesis_config::load_config(&cfg_path)
-                                .ok()
-                                .and_then(|c| c.connectors)
-                                .map(|c| c.remote_invoke_enabled)
-                                .unwrap_or(true);
-                            if !enabled {
-                                return Err(
-                                    "远程执行面已关闭（connectors.remote_invoke_enabled=false）"
-                                        .to_string(),
-                                );
-                            }
+                            // 不做静默放行）。BUG-20261217-032：config 读失败
+                            // = 闸不可判定 → fail-closed 拒（同 connector_tools
+                            // 单点语义，文案在该函数内）。
+                            crate::flow::connector_tools::remote_invoke_gate(
+                                &invoke_home.join("config.json"),
+                            )?;
                             // ② 载荷解析（缺键诚实拒）。
                             let connector = payload
                                 .get("connector")

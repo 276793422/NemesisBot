@@ -570,6 +570,44 @@ fn load_registry_config_bom_prefix_still_parsed() {
     assert_eq!(cfg.clawhub.convex_url, "http://bomc");
 }
 
+// load_main_skills_config Result 语义（BUG-20261217-033）：缺文件/缺段 =
+// Ok(None)/Ok(段)，磁盘读失败 = Err（调用方据此拒绝安装）。注：web 测试
+// 进程无 global store，live 臂恒 None → 落磁盘臂（生产 gateway 装 live
+// store，读失败保最后已知好值——keep-last 语义见函数头注释）。
+
+#[test]
+fn load_main_skills_config_missing_section_broken_and_valid_arms() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_string_lossy().to_string();
+
+    // 1) 文件缺失 → Ok(None)（按 installer 默认走）
+    assert!(load_main_skills_config(&home).unwrap().is_none());
+
+    // 2) 缺段 → Ok(None)
+    std::fs::write(dir.path().join("config.json"), r#"{"agents": {}}"#).unwrap();
+    assert!(load_main_skills_config(&home).unwrap().is_none());
+
+    // 3) 带段 → Ok(Some)
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"skills": {"allow_unsigned": false, "min_age_days": 3}}"#,
+    )
+    .unwrap();
+    let skills = load_main_skills_config(&home).unwrap().expect("段在场");
+    assert!(!skills.allow_unsigned);
+    assert_eq!(skills.min_age_days, 3);
+
+    // 4) 在场但损坏 → Err（BUG-20261217-033 主语义：含路径）
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"skills": {"allow_unsigned"#,
+    )
+    .unwrap();
+    let err = load_main_skills_config(&home).unwrap_err();
+    assert!(err.contains("读取失败"), "err: {err}");
+    assert!(err.contains("config.json"), "err 带路径: {err}");
+}
+
 // learn 三态
 
 #[tokio::test]

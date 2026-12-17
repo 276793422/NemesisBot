@@ -324,16 +324,18 @@ fn validate_skills_numeric_fields(cfg: &nemesis_config::SkillsFullConfig) -> Res
 }
 
 /// 主配置 `{home}/config.json` 的 skills 段（消费）。
-/// 优先 live 缓存（与 Dashboard config 面同源），回退磁盘读取；
-/// 两路都不可得 = None（调用方按 installer 默认走）。
-fn load_main_skills_config(home: &str) -> Option<nemesis_config::SkillsConfig> {
+/// 优先 live 缓存（与 Dashboard config 面同源，读失败时保最后已知好值）；
+/// 无 live 时回退磁盘读取。BUG-20261217-033：磁盘路读失败 = Err（调用方
+/// 拒绝安装）——安全策略不可判定不得折成「缺段」静默落默认放行；
+/// Ok(None) = 缺文件/缺段（按 installer 默认走）。
+fn load_main_skills_config(home: &str) -> Result<Option<nemesis_config::SkillsConfig>, String> {
     if let Some(cfg) = nemesis_config::load_live() {
-        return cfg.skills;
+        return Ok(cfg.skills);
     }
     let path = PathBuf::from(home).join("config.json");
     nemesis_config::load_config(&path)
-        .ok()
-        .and_then(|c| c.skills)
+        .map(|c| c.skills)
+        .map_err(|e| format!("主配置 {} 读取失败: {e}", path.display()))
 }
 
 /// GitHub 安装目标归一化：接受 `owner/repo`、完整 URL（parse_github_url 同款）、
@@ -681,12 +683,21 @@ impl SkillsHandler {
         let mut installer = nemesis_skills::installer::SkillInstaller::new(workspace);
 
         // / 主配置消费：{home}/config.json 的 skills 段
-        // （allow_unsigned / min_age_days / min_age_policy）。读不到按默认。
-        if let Some(home) = ctx.and_then(|c| c.home.clone())
-            && let Some(skills) = load_main_skills_config(&home)
-        {
-            installer.set_allow_unsigned(skills.allow_unsigned);
-            installer.set_age_policy(skills.min_age_days, &skills.min_age_policy);
+        // （allow_unsigned / min_age_days / min_age_policy）。缺文件/缺段按
+        // 默认；读失败拒绝（BUG-20261217-033）——在备份/改名任何副作用之前。
+        if let Some(home) = ctx.and_then(|c| c.home.clone()) {
+            match load_main_skills_config(&home) {
+                Ok(Some(skills)) => {
+                    installer.set_allow_unsigned(skills.allow_unsigned);
+                    installer.set_age_policy(skills.min_age_days, &skills.min_age_policy);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return Err(format!(
+                        "{e}，无法确认 skills 安全策略（allow_unsigned/版本龄闸），已拒绝安装"
+                    ));
+                }
+            }
         }
         // 审批门：gateway 注入槽（None = 无审批面，直装——headless/测试装配；
         // `skills.install_approval` 的消费点在 gateway 注入侧）。

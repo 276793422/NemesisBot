@@ -1177,6 +1177,32 @@ async fn test_skills_search_no_sources_message() {
     assert!(result["message"].as_str().is_some());
 }
 
+// install — config.json 在场但读失败（BUG-20261217-033）：skills 安全策略
+// 无法确认，安装在任何漏斗动作之前拒绝。repo 同样毒化——修后终局错误必须是
+// 配置读取失败而非 GitHub 解析失败（零出网）。
+#[tokio::test]
+async fn test_skills_install_refuses_when_main_config_unreadable() {
+    let handler = skills::SkillsHandler::new();
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(&dir);
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"skills": {"allow_unsigned": false"#,
+    )
+    .unwrap();
+    let data = serde_json::json!({ "slug": "demo-skill", "repo": "bad slug" });
+    let result = handler
+        .handle_cmd("install", Some(data), &ctx)
+        .await
+        .expect_err("config 读失败必须拒绝安装");
+    assert!(result.contains("config.json"), "err: {result}");
+    assert!(result.contains("已拒绝安装"), "err: {result}");
+    assert!(
+        !dir.path().join("skills/demo-skill").exists(),
+        "拒绝 = 零落盘"
+    );
+}
+
 // install — already installed (no network)
 
 #[tokio::test]

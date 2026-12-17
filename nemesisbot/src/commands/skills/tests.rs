@@ -3274,6 +3274,36 @@ mod cov_b3 {
         );
     }
 
+    /// BUG-20261217-033：主 config.json 在场但读失败 → skills 安全策略无法
+    /// 确认，必须在漏斗之前拒绝（此前 `if let Ok` 折成缺段 → installer 默认
+    /// allow_unsigned=true 静默放行）。ref 同样毒化：修后终局错误必须是
+    /// 配置读取失败而非 GitHub 解析失败（零出网）。
+    #[tokio::test]
+    async fn cov_b3_install_refuses_when_main_config_unreadable() {
+        let tmp = TempDir::new().unwrap();
+        let home = cov_home(tmp.path());
+        let skills_dir = crate::common::workspace_path(&home).join("skills");
+        std::fs::write(
+            crate::common::config_path(&home),
+            r#"{"skills": {"allow_unsigned": false, "min_age_days"#,
+        )
+        .unwrap();
+
+        let err = cmd_install(
+            &skills_dir,
+            &skills_cfg_of(&home),
+            &crate::common::config_path(&home),
+            "clawhub/bad slug",
+            true,
+        )
+        .await
+        .expect_err("config 读失败必须拒绝安装");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("config.json"), "err: {msg}");
+        assert!(msg.contains("已拒绝安装"), "err: {msg}");
+        assert!(!skills_dir.join("bad slug").exists(), "零落盘");
+    }
+
     /// Learn：config 无模型条目 → build_agent_loop 失败 → loud Err 臂。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cov_b3_learn_agent_build_failure_is_loud() {
