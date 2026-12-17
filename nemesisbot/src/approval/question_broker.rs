@@ -317,6 +317,13 @@ impl nemesis_types::agent::QuestionAsker for WebQuestionBroker {
             }
         }
     }
+
+    fn cancel_session_questions(&self, session_key: &str, reason: &str) -> usize {
+        // 项目 loop 停止挂点（BUG-20261218-008）：项目 loop 的 responder
+        // 槽恒空，清理面经共享槽（QuestionAsker 形态）触达。实现体同
+        // QuestionResponder 侧（cancel_session_questions_impl 单一实现）。
+        Self::cancel_session_questions_impl(self, session_key, reason)
+    }
 }
 
 impl nemesis_types::agent::QuestionResponder for WebQuestionBroker {
@@ -419,6 +426,13 @@ impl nemesis_types::agent::QuestionResponder for WebQuestionBroker {
         // 互补）。真实实现在 inherent 方法（trait 方法体内借用与
         // MutexGuard 生命周期纠缠，拆出去拿干净作用域）。
         Self::cancel_session_questions_impl(self, session_key, reason)
+    }
+
+    fn cancel_pending_all(&self, reason: &str) -> usize {
+        // 主 loop 停止挂点（BUG-20261218-008）：estop watcher 直调固有
+        // 同名方法，本 trait 覆写供 adapter stop 经 responder 槽调用。
+        // self 调用按方法解析固有优先于 trait，委派固有实现无递归。
+        self.cancel_pending_all(reason)
     }
 }
 

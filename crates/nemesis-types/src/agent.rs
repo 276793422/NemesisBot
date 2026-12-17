@@ -728,6 +728,15 @@ pub trait QuestionAsker: Send + Sync {
     /// 发起提问并阻塞等答复。`Ok` = 窗口内有结局（作答或超时）；
     /// `Err` = broker 内部故障（pending 锁中毒等）。
     fn ask(&self, request: QuestionRequest) -> Result<QuestionOutcome, String>;
+
+    /// 会话级终局清理（BUG-20261218-008）：关闭指定会话的全部未决提问
+    /// 卡（项目 loop 停止挂点——项目 loop 的 responder 槽恒空，清理面
+    /// 经本 trait（共享槽存储形态）触达）。每张卡效果恒等于取消（清理
+    /// 绝不产生作答）+ resolved 广播留痕。返回了结条数。默认 no-op
+    /// （返回 0）——既有实现（测试 stub）零改动。
+    fn cancel_session_questions(&self, _session_key: &str, _reason: &str) -> usize {
+        0
+    }
 }
 
 /// 结构化提问响应端 trait（WSAPI → broker 方向）。放在 nemesis-types
@@ -761,6 +770,14 @@ pub trait QuestionResponder: Send + Sync {
     /// 返回了结条数。默认 no-op（返回 0）——既有实现零破坏，broker
     /// 缺席/不关心会话粒度的实现等价旧行为。
     fn cancel_session_questions(&self, _session_key: &str, _reason: &str) -> usize {
+        0
+    }
+
+    /// 终局清理（全局，BUG-20261218-008）：关闭**全部**未决提问卡（agent
+    /// loop 停止挂点；estop 全量冻结走实现体固有 drain 同语义）。每张卡
+    /// 效果恒等于取消（清理绝不产生作答）+ resolved 广播留痕。返回关闭
+    /// 数。默认 no-op（返回 0）——既有实现（测试 stub）零改动。
+    fn cancel_pending_all(&self, _reason: &str) -> usize {
         0
     }
 }

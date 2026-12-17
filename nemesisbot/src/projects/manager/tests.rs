@@ -1852,3 +1852,79 @@ fn honest_error_outbound_stamps_session_key_and_skips_empty() {
         "空 session_key 不得造假章 Some(\"\")"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261218-008：stop_project 关闭本项目会话的未决提问卡（共享槽
+// per-session drain）——卡不残留到超时窗口，等待方醒来拿 Cancelled。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn stop_project_cancels_pending_question_cards_of_project_sessions() {
+    // 方法语法要求 trait 在 scope（ask=QuestionAsker / pending=QuestionResponder）。
+    use nemesis_types::agent::{QuestionAsker, QuestionResponder};
+    let home = unique_home("stopq");
+    write_mini_model_config(&home);
+    let project_dir = home.join("proj");
+    let main_ws = home.join("workspace");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::create_dir_all(&main_ws).unwrap();
+    let mgr = manager_for(&home);
+
+    // 共享槽填真 broker（gateway 装配同形态：先建槽后填）。
+    let broker = Arc::new(crate::approval::question_broker::WebQuestionBroker::new(
+        None,
+    ));
+    *mgr.shared.question_slot.write() = Some(broker.clone());
+
+    // bind_session 查磁盘注册表——先走 create_project 真注册链（与既有
+    // bind 测试同款），再 spawn loop。
+    let entry = registry::create_project(
+        mgr.registry_path(),
+        &main_ws,
+        "stopq",
+        project_dir.to_str().unwrap(),
+        4,
+    )
+    .expect("create project");
+    mgr.spawn_project(&entry).expect("spawn succeeds");
+    mgr.bind_session("web:projq1", &entry.id)
+        .expect("bind succeeds");
+
+    // 项目会话 pending 提问卡（无超时终级卡形态 = 最强泄漏形态）。
+    let (tx, rx) = std::sync::mpsc::channel();
+    let b = broker.clone();
+    std::thread::spawn(move || {
+        let req = nemesis_types::agent::QuestionRequest {
+            question_id: "q-stopproj".to_string(),
+            question: "继续?".to_string(),
+            options: vec!["是".to_string(), "否".to_string()],
+            multi: false,
+            fields: Vec::new(),
+            chat_id: "chat-1".to_string(),
+            session_key: "web:projq1".to_string(),
+            timeout_secs: 0,
+            bypass_auto_approve: true,
+        };
+        let _ = tx.send(b.ask(req));
+    });
+    let mut seen = false;
+    for _ in 0..100 {
+        if !broker.pending().is_empty() {
+            seen = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(seen, "setup: pending question card registered");
+
+    assert!(mgr.stop_project(&entry.id));
+    match rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap()
+        .unwrap()
+    {
+        nemesis_types::agent::QuestionOutcome::Cancelled => {}
+        other => panic!("stop_project must cancel pending card, got {other:?}"),
+    }
+    assert!(broker.pending().is_empty(), "stop_project 后不得残留提问卡");
+}

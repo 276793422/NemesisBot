@@ -495,6 +495,34 @@ impl ProjectLoopManager {
         };
         handle.agent_loop.stop();
         handle.agent_loop.clear_session_busy();
+        // 提问卡会话级终局清理（BUG-20261218-008）：项目 loop 的 responder
+        // 槽恒空（卡走 SharedResources 共享槽），cancel_all_sessions 内部
+        // 槽拿不到——按 owner_index 直清本项目会话的未决提问卡。否则卡随
+        // spawn_blocking 等待线程残留到超时窗口，窗口内作答送达已死轮次
+        // 被静默丢弃；无超时终级卡永久滞留。审批卡不清（journal stale
+        // 裁决可恢复 + 有界超时自愈 + estop 全量冻结兜底）。槽空（未装配）
+        // = no-op。
+        {
+            let sessions: Vec<String> = self
+                .owner_index
+                .read()
+                .iter()
+                .filter(|(_, pid)| pid.as_str() == project_id)
+                .map(|(sk, _)| sk.clone())
+                .collect();
+            let broker = self.shared.question_slot.read().clone();
+            if let Some(broker) = broker {
+                for sk in &sessions {
+                    let n = broker.cancel_session_questions(sk, "project loop stopped");
+                    if n > 0 {
+                        info!(
+                            id = %project_id,
+                            "[ProjectLoops] stop: closed {n} pending question card(s) for session {sk}"
+                        );
+                    }
+                }
+            }
+        }
         // 镜像 AgentLoopServiceAdapter::stop：用户显式停止，abort 掉在途
         // 轮次（未完成的回复可接受）；session busy 已清，不产生死锁会话。
         handle.agent_abort.abort();

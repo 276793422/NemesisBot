@@ -661,6 +661,17 @@ impl LifecycleService for AgentLoopServiceAdapter {
                     tracing::warn!("[AgentAdapter] stop: closed {n} pending approval card(s)");
                 }
             }
+            // 提问卡同款终局清理（BUG-20261218-008，与审批 resolve_orphans
+            // 对称）：loop 停止 = 在途提问终局——spawn_blocking 等待线程在
+            // abort 后存活到自身超时/作答，卡会残留到超时窗口且窗口内作答
+            // 送达已死轮次被静默丢弃（结果随 aborted JoinHandle 丢失）；
+            // 无超时终级卡永久滞留。trait 默认空实现 = 无提问面形态零开销。
+            if let Some(responder) = al.question_responder() {
+                let n = responder.cancel_pending_all("agent loop stopped");
+                if n > 0 {
+                    tracing::warn!("[AgentAdapter] stop: closed {n} pending question card(s)");
+                }
+            }
         }
 
         // Abort the inbound bridge. This drops `agent_inbound_tx` (the mpsc

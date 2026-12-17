@@ -813,8 +813,11 @@ fn cancel_session_questions_drains_only_matching_session() {
     });
     wait_pending(&broker, 1);
     assert!(brx.try_recv().is_ok(), "setup: asked q-a");
+    // （BUG-20261218-008 起 QuestionAsker/QuestionResponder 双 trait 同名方法
+    // 并存，concrete 类型未限定调用歧义——显式限定 responder 面，与本测试
+    // Phase 5 A3 原语义一致；两侧实现体同源无行为差。）
     assert_eq!(
-        broker.cancel_session_questions("web:chat-1", "turn cancelled"),
+        QuestionResponder::cancel_session_questions(&*broker, "web:chat-1", "turn cancelled"),
         1,
         "只了结目标会话的一条"
     );
@@ -848,7 +851,7 @@ fn cancel_session_questions_drains_only_matching_session() {
     wait_pending(&broker, 1);
     assert!(brx.try_recv().is_ok(), "setup: asked q-b");
     assert_eq!(
-        broker.cancel_session_questions("web:chat-1", "again"),
+        QuestionResponder::cancel_session_questions(&*broker, "web:chat-1", "again"),
         0,
         "空扫=0（q-b 在其他会话，定向取消不得误伤）"
     );
@@ -858,4 +861,132 @@ fn cancel_session_questions_drains_only_matching_session() {
         QuestionOutcome::Answered(sel) => assert_eq!(sel, vec!["pnpm".to_string()]),
         other => panic!("untouched session must answer normally, got {:?}", other),
     }
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261218-008：loop 停止挂点的 trait 槽触达 + 默认实现契约
+// ---------------------------------------------------------------------------
+
+/// 主 loop 停止挂点：adapter stop 经 responder 槽（dyn QuestionResponder）
+/// 调 cancel_pending_all——与固有方法（estop watcher 入口）同语义。
+#[test]
+fn trait_slot_cancel_pending_all_on_responder_face() {
+    let (btx, mut brx) = tokio::sync::broadcast::channel::<AgentEvent>(16);
+    let broker = std::sync::Arc::new(WebQuestionBroker::new(Some(btx)));
+    let (tx, rx) = mpsc::channel();
+    let b = broker.clone();
+    let mut req = make_req("q-stop", false);
+    req.timeout_secs = 0;
+    // bypass_auto_approve=true → ask 跳过 auto-state 检查，无需
+    // slot_lock 护航（锁挡的是 auto 全局置换窗口；本测试卡恒绕过该臂，
+    // 持锁阻塞等答=既有注释钉死的「第二条永远进不了锁」禁形）。
+    req.bypass_auto_approve = true;
+    std::thread::spawn(move || {
+        let _ = tx.send(b.ask(req));
+    });
+    wait_pending(&broker, 1);
+    assert!(brx.try_recv().is_ok(), "setup: QuestionAsked broadcast");
+
+    let responder: std::sync::Arc<dyn QuestionResponder> = broker.clone();
+    assert_eq!(
+        responder.cancel_pending_all("agent loop stopped"),
+        1,
+        "trait 槽调用必须与固有方法同语义（关 1 张卡）"
+    );
+    match rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap() {
+        QuestionOutcome::Cancelled => {}
+        other => panic!(
+            "stop-path cancel must resolve ask as Cancelled, got {:?}",
+            other
+        ),
+    }
+    match brx.try_recv() {
+        Ok(AgentEvent::QuestionResolved { decision, .. }) => {
+            assert_eq!(decision, "cancelled");
+        }
+        other => panic!("expected QuestionResolved(cancelled), got {:?}", other),
+    }
+    assert!(broker.pending().is_empty());
+    assert_eq!(responder.cancel_pending_all("agent loop stopped"), 0);
+}
+
+/// 项目 loop 停止挂点：stop_project 经共享槽（dyn QuestionAsker 面）调
+/// cancel_session_questions——只了结匹配会话，其余会话不受影响。
+#[test]
+fn trait_slot_cancel_session_questions_on_asker_face() {
+    let broker = std::sync::Arc::new(WebQuestionBroker::new(None));
+    let (tx_a, rx_a) = mpsc::channel();
+    let (tx_b, rx_b) = mpsc::channel();
+    let b = broker.clone();
+    std::thread::spawn(move || {
+        let mut req = make_req("q-a", false);
+        req.session_key = "web:chat-1".to_string();
+        req.timeout_secs = 0;
+        // bypass=true 免 slot_lock（同 q-stop 测试注记——锁护的是 auto 臂，
+        // 持锁阻塞等答 = 双 ask 并发禁形）。
+        req.bypass_auto_approve = true;
+        let _ = tx_a.send(b.ask(req));
+    });
+    wait_pending(&broker, 1);
+    let b2 = broker.clone();
+    std::thread::spawn(move || {
+        let mut req = make_req("q-b", false);
+        req.session_key = "web:chat-2".to_string();
+        req.timeout_secs = 0;
+        req.bypass_auto_approve = true;
+        let _ = tx_b.send(b2.ask(req));
+    });
+    wait_pending(&broker, 2);
+
+    let asker: std::sync::Arc<dyn QuestionAsker> = broker.clone();
+    assert_eq!(
+        asker.cancel_session_questions("web:chat-1", "project loop stopped"),
+        1,
+        "asker 面定向取消只了结匹配会话"
+    );
+    match rx_a.recv_timeout(Duration::from_secs(2)).unwrap().unwrap() {
+        QuestionOutcome::Cancelled => {}
+        other => panic!("stopped session must resolve as Cancelled, got {:?}", other),
+    }
+    assert_eq!(
+        asker.cancel_session_questions("web:chat-1", "project loop stopped"),
+        0,
+        "空扫=0（幂等）"
+    );
+    assert_eq!(broker.pending().len(), 1, "其他会话的提问卡必须保留");
+    assert!(broker.respond("q-b", vec!["pnpm".into()]).unwrap());
+    match rx_b.recv_timeout(Duration::from_secs(2)).unwrap().unwrap() {
+        QuestionOutcome::Answered(sel) => assert_eq!(sel, vec!["pnpm".to_string()]),
+        other => panic!("untouched session must answer normally, got {:?}", other),
+    }
+}
+
+/// trait 默认实现契约：无清理面的实现（测试 stub 形态）零改动全通过。
+#[test]
+fn cleanup_trait_defaults_are_noop() {
+    struct NoCleanupStub;
+    impl QuestionResponder for NoCleanupStub {
+        fn respond(&self, _id: &str, _sel: Vec<String>) -> Result<bool, String> {
+            Err("stub".to_string())
+        }
+        fn respond_form(
+            &self,
+            _id: &str,
+            _values: &BTreeMap<String, String>,
+        ) -> Result<bool, String> {
+            Err("stub".to_string())
+        }
+        fn pending(&self) -> Vec<serde_json::Value> {
+            Vec::new()
+        }
+    }
+    impl QuestionAsker for NoCleanupStub {
+        fn ask(&self, _req: QuestionRequest) -> Result<QuestionOutcome, String> {
+            Err("stub".to_string())
+        }
+    }
+    let responder: std::sync::Arc<dyn QuestionResponder> = std::sync::Arc::new(NoCleanupStub);
+    assert_eq!(responder.cancel_pending_all("any"), 0);
+    let asker: std::sync::Arc<dyn QuestionAsker> = std::sync::Arc::new(NoCleanupStub);
+    assert_eq!(asker.cancel_session_questions("s", "any"), 0);
 }

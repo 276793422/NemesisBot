@@ -1266,3 +1266,102 @@ async fn supervisor_death_without_hook_exits_cleanly() {
     let sup = tokio::spawn(super::agent_loop_supervisor_task(handle, witness, None, 0));
     let _ = sup.await;
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261218-008：stop() 双槽终局清理（审批 resolve_orphans + 提问
+// cancel_pending_all）——「loop 停止 = 在途交互卡终局」的配对清理纪律。
+// ---------------------------------------------------------------------------
+
+/// 带清理计数的接线 stub：只记录清理调用与原因，不承载真实卡。
+#[derive(Default)]
+struct CountingCleanupResponder {
+    approval_orphans: std::sync::atomic::AtomicUsize,
+    question_cancel_all: std::sync::atomic::AtomicUsize,
+    last_reason: std::sync::Mutex<String>,
+}
+
+impl nemesis_types::agent::ApprovalResponder for CountingCleanupResponder {
+    fn respond(
+        &self,
+        _request_id: &str,
+        _approved: bool,
+        _always: bool,
+        _task_scope: bool,
+        _note: Option<String>,
+    ) -> Result<bool, String> {
+        Err("stub".to_string())
+    }
+    fn pending(&self) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+    fn resolve_orphans(&self, reason: &str) -> usize {
+        self.approval_orphans
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.last_reason.lock().unwrap() = format!("approval:{reason}");
+        1
+    }
+}
+
+impl nemesis_types::agent::QuestionResponder for CountingCleanupResponder {
+    fn respond(&self, _id: &str, _sel: Vec<String>) -> Result<bool, String> {
+        Err("stub".to_string())
+    }
+    fn respond_form(
+        &self,
+        _id: &str,
+        _values: &std::collections::BTreeMap<String, String>,
+    ) -> Result<bool, String> {
+        Err("stub".to_string())
+    }
+    fn pending(&self) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+    fn cancel_pending_all(&self, reason: &str) -> usize {
+        self.question_cancel_all
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.last_reason.lock().unwrap() = format!("question:{reason}");
+        1
+    }
+}
+
+impl nemesis_types::agent::QuestionAsker for CountingCleanupResponder {
+    fn ask(
+        &self,
+        _req: nemesis_types::agent::QuestionRequest,
+    ) -> Result<nemesis_types::agent::QuestionOutcome, String> {
+        Err("stub".to_string())
+    }
+}
+
+#[tokio::test]
+async fn stop_closes_pending_cards_on_both_responder_slots() {
+    let bus = Arc::new(nemesis_bus::MessageBus::new());
+    let shared = make_test_shared(&bus);
+    let agent_loop = make_test_agent_loop();
+    let agent_loop_ref = Arc::new(parking_lot::RwLock::new(None));
+    let adapter = AgentLoopServiceAdapter::new(agent_loop, shared, bus, agent_loop_ref);
+    adapter.start().expect("start (prebuilt)");
+
+    let stub: Arc<CountingCleanupResponder> = Arc::new(Default::default());
+    adapter.wire_approval_responder(stub.clone());
+    adapter.wire_question_broker(stub.clone(), stub.clone());
+    adapter.stop().expect("stop");
+
+    assert_eq!(
+        stub.approval_orphans
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "stop 必须清审批卡（既有纪律）"
+    );
+    assert_eq!(
+        stub.question_cancel_all
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "stop 必须清提问卡（BUG-20261218-008：此前只关审批半边，提问卡残留到超时窗口且作答被静默丢弃）"
+    );
+    assert_eq!(
+        *stub.last_reason.lock().unwrap(),
+        "question:agent loop stopped",
+        "提问清理必须带 loop 停止原因"
+    );
+}
