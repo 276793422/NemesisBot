@@ -12717,6 +12717,38 @@ async fn project_create_duplicate_name_friendly_error() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// BUG-A 批 4（2026-12-17 首单四缺陷）后端双保险：requirement_doc >4MB
+/// 直接拒绝（拦「绕过前端的直接调用」；WS 4MB 消息上限是实际传输瓶颈，
+/// 正常前端 3.5MB 预校验拦在更前面）。拒绝零副作用：脚手架/库行都不产生，
+/// 同名项目随后可正常创建。
+#[tokio::test]
+async fn project_create_requirement_doc_over_cap_rejected_without_side_effects() {
+    let dir = unique_dir("project-reqdoc-cap");
+    let ctx = make_ctx_with_board(&dir);
+    // 超限一个字节的边界形态（4MB 恰好不超、4MB+1 拒绝）。
+    let big = "a".repeat(4 * 1024 * 1024 + 1);
+    let err = dispatch(
+        &ctx,
+        "project.create",
+        serde_json::json!({ "name": "超大需求项目", "requirement_doc": big }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("需求文档过大"), "{err}");
+    assert!(err.contains("上限 4 MB"), "{err}");
+    // 零副作用：没有留下库行/脚手架——同名可再建。
+    let ok = dispatch(
+        &ctx,
+        "project.create",
+        serde_json::json!({ "name": "超大需求项目" }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(ok["created"], true, "{ok}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // 拆解超时重拆链 / superseded 双闸 / 重启恢复（计划 Part 1）
 
 /// 本批 Part 1 测试串行闸：RUNNING_PLANS 是进程级全局，而各测试的独立

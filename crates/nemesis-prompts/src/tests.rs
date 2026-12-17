@@ -848,6 +848,33 @@ fn planner_prompt_carries_decomposition_discipline_additions() {
 }
 
 #[test]
+fn draft_review_prompt_carries_granularity_bounds() {
+    // 需求开发 BUG-D（2026-12-17）：初评尺度定界——逐条映射/测试向量是
+    // 验收设计环节职责，初评不得越权完备主义打回（首单实录 4 连 FAIL
+    // 预算耗尽转人工，第 4 轮打回理由已是「逐条需求-模块-测试向量映射」）。
+    // 关键词钉住三处定界 + FAIL 白名单，防后续改动静默失真。
+    for kw in [
+        // 维度 1 粒度定界：逐条映射是验收设计环节职责。
+        "逐条需求-模块-测试向量的完备映射是后续验收设计环节的职责",
+        // 维度 4 粒度定界：不要求方案内建全量测试向量。
+        "不要求方案内建全量测试向量",
+        // 判定纪律 5 可操作化：FAIL 白名单四形态。
+        "FAIL 白名单",
+        "主诉求缺失或被偷换",
+        "技术选型不可落地",
+        "模块职责混乱到无法执行",
+        "验收标准整体主观化",
+        // 「可以更完备」类意见的处置：写 reasons 不打回。
+        "一律写进 reasons 不打回",
+    ] {
+        assert!(
+            board::DRAFT_REVIEW_SYSTEM_PROMPT.contains(kw),
+            "初评提示词缺粒度定界关键词 {kw}"
+        );
+    }
+}
+
+#[test]
 fn planner_prompt_carries_code_layout_convention() {
     // code/ 目录树形改造（2026-12-03 计划 #5）：planner 提示词带目录布局
     // 约定节 + file:code/ 单一形态锁（file:docs/ 旧形态退役——A 端围栏罩

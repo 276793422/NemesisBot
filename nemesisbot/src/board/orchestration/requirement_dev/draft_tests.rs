@@ -916,6 +916,210 @@ async fn reqdev_umbrella_forces_plan_auto_confirm_by_project_type() {
 }
 
 // =========================================================================
+// 需求文档注入段（BUG-B 自读接口）：大纲提取 / 小文档全文 / 大文档导引段
+// =========================================================================
+
+#[test]
+fn markdown_outline_skips_code_fences_and_reports_line_numbers() {
+    let raw = "# Title\n\ntext\n```rust\n# not a heading\nlet s = \"# also not\";\n```\n\n## Section A\n~~~\n# fenced with tildes\n~~~\n### Deep\n```tokens allowed\n# still fenced\n```\n#hashtag not heading\n    # indented code block\n# Final\n";
+    let outline = extract_markdown_outline(raw, 200);
+    let rendered: Vec<String> = outline.iter().map(|(n, t)| format!("L{n} {t}")).collect();
+    assert_eq!(
+        rendered,
+        vec![
+            "L1 # Title",
+            "L9 ## Section A",
+            "L13 ### Deep",
+            "L19 # Final",
+        ],
+        "围栏内 # 不算标题；行号 1-based 指向原文"
+    );
+}
+
+#[test]
+fn markdown_outline_respects_entry_cap() {
+    let raw: String = (0..300).map(|i| format!("# H{i}\nbody\n")).collect();
+    let outline = extract_markdown_outline(&raw, 200);
+    assert_eq!(outline.len(), 200, "大纲条目在上限处截断");
+    assert_eq!(
+        outline[199].0, 399,
+        "截断在恰好第 200 个标题处（每标题占 2 行）"
+    );
+}
+
+#[test]
+fn requirement_section_small_doc_inlines_full_text() {
+    let (dir, deps) = make_test_deps();
+    let project = create_req_project(&deps, dir.path());
+    std::fs::create_dir_all(dir.path().join("proj-a").join("docs")).unwrap();
+    std::fs::write(
+        dir.path()
+            .join("proj-a")
+            .join("docs")
+            .join("requirement.md"),
+        "# 需求\n\n计算器需求正文。\n",
+    )
+    .unwrap();
+    let section = read_requirement_section(&project).expect("section");
+    assert!(section.contains("## 原始需求文档（docs/requirement.md）"));
+    assert!(section.contains("计算器需求正文"), "小文档全文注入");
+    assert!(!section.contains("需求文档导引"), "小文档不走导引段");
+    assert!(!section.contains(REQUIREMENT_DOC_MIRROR_REL));
+    let _ = dir;
+}
+
+/// 建 requirement-dev 项目并写入超限需求文档（>16KB；首尾带标题供大纲
+/// 核对）。项目目录 = `<root>/proj-a`。
+fn create_req_project_with_large_doc(
+    deps: &BoardReviewDeps,
+    root: &Path,
+) -> nemesis_board::Project {
+    let project = create_req_project(deps, root);
+    let mut body = String::from("# 产品概述\n\n概述正文。\n\n## 功能需求\n\n");
+    // 正文撑过 16KB，再补一个标题供大纲核对。
+    while body.len() <= 16 * 1024 {
+        body.push_str("填充段落，用于把文档推过注入上限。\n");
+    }
+    body.push_str("\n### 接口约定\n\n接口正文。\n");
+    let dir = Path::new(project.directory.as_deref().expect("project directory"));
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    std::fs::write(dir.join("docs").join("requirement.md"), &body).unwrap();
+    project
+}
+
+#[test]
+fn requirement_section_large_doc_emits_form_neutral_guide_with_outline() {
+    let (dir, deps) = make_test_deps();
+    let project = create_req_project_with_large_doc(&deps, dir.path());
+    let section = read_requirement_section(&project).expect("section");
+    assert!(
+        !section.contains("概述正文"),
+        "大文档正文不得进 prompt（只带导引段）"
+    );
+    assert!(section.contains("## 需求文档导引"));
+    assert!(section.contains("章节大纲"), "导引段带章节大纲供结构导航");
+    assert!(
+        section.contains("- L1  # 产品概述"),
+        "大纲行格式：短横 + L行号 双空格 标题原文"
+    );
+    assert!(section.contains("## 功能需求"), "大纲带标题原文");
+    assert!(section.contains("### 接口约定"));
+    assert!(
+        section.contains("offset/limit"),
+        "带 read_file 分段读取指引"
+    );
+
+    // 形态中立（导引段随单落库，建单时不知派发到哪）：
+    // ① 第一路径 = 项目目录根相对 docs/requirement.md——执行根 = 项目目录 /
+    //    集群 worker 执行副本（派发基线随包带来）两个环境直接成立。
+    assert!(
+        section.contains("`docs/requirement.md`"),
+        "导引段第一路径指向 docs/requirement.md"
+    );
+    // ② **不得**静态声称镜像副本在场——镜像只在本机 code/ 派发臂发生；
+    //    此前写死 `.board/requirement.md`，集群 worker / 项目目录执行根下
+    //    该文件不存在，照读必失败。
+    assert!(
+        !section.contains(REQUIREMENT_DOC_MIRROR_REL),
+        "导引段不得静态声称镜像副本路径（形态未知）: {section}"
+    );
+    assert!(
+        !section.contains("已放置") && !section.contains("已镜像"),
+        "导引段不得声称镜像已发生"
+    );
+    // ③ 唯一不成立的本机 code/ 臂：指路任务卡顶部的路径注记（派发侧动态
+    //    前置，标题与此处引用同源常量）。
+    assert!(
+        section.contains(REQUIREMENT_DOC_PATH_NOTE_TITLE),
+        "导引段指引以派发侧路径注记为准"
+    );
+    let _ = dir;
+}
+
+#[test]
+fn requirement_review_section_large_doc_is_structure_only_without_tool_instructions() {
+    let (dir, deps) = make_test_deps();
+    let project = create_req_project_with_large_doc(&deps, dir.path());
+    let section = read_requirement_review_section(&project).expect("section");
+
+    assert!(!section.contains("概述正文"), "大文档正文不得进初评 prompt");
+    assert!(
+        section.contains("## 需求文档结构"),
+        "初评版用结构段标题（区别于描述版导引段）"
+    );
+    // 规模 + 大纲 = NoTools 初评员可用的结构信息。
+    assert!(
+        section.contains("行 / ") && section.contains("字节"),
+        "结构段带全文规模（行数/字节）"
+    );
+    assert!(section.contains("- L1  # 产品概述"));
+    assert!(section.contains("### 接口约定"));
+    assert!(
+        section.contains("结构级核对"),
+        "结构段明示初评核对粒度（大纲未展开章节不作逐句要求）"
+    );
+
+    // 能力错配回归锁：初评员 NoTools——无文件工具、无执行根。描述版的
+    // 读取指引 / 镜像路径声称对它全是执行不了的指令（且诱导「已核对
+    // 全文」的幻觉），初评版一个字都不能带。
+    assert!(
+        !section.contains("read_file"),
+        "初评版不得带 read_file 指令（NoTools 执行不了）: {section}"
+    );
+    assert!(
+        !section.contains("offset/limit"),
+        "初评版不得带分段读取参数指引"
+    );
+    assert!(
+        !section.contains(REQUIREMENT_DOC_MIRROR_REL),
+        "初评版不得声称镜像副本可读"
+    );
+    assert!(
+        !section.contains(REQUIREMENT_DOC_PATH_NOTE_TITLE),
+        "初评版不得指路派发侧注记（初评 prompt 无任务卡注记）"
+    );
+    let _ = dir;
+}
+
+#[test]
+fn requirement_review_section_small_doc_matches_description_section_byte_for_byte() {
+    let (dir, deps) = make_test_deps();
+    let project = create_req_project(&deps, dir.path());
+    std::fs::create_dir_all(dir.path().join("proj-a").join("docs")).unwrap();
+    std::fs::write(
+        dir.path()
+            .join("proj-a")
+            .join("docs")
+            .join("requirement.md"),
+        "# 需求\n\n计算器需求正文。\n",
+    )
+    .unwrap();
+    // ≤16KB：两版同为全文注入（初评员可逐句核对），格式单一真相源。
+    let review = read_requirement_review_section(&project).expect("review section");
+    let description = read_requirement_section(&project).expect("description section");
+    assert_eq!(review, description, "小文档两版注入段逐字节一致");
+    assert!(
+        review.contains("计算器需求正文"),
+        "小文档全文注入初评 prompt"
+    );
+
+    // 文档缺席：两版一致 None（不会出现「初评有注入段、描述没有」分叉）。
+    let (dir2, deps2) = make_test_deps();
+    let bare = create_req_project(&deps2, dir2.path());
+    assert!(read_requirement_review_section(&bare).is_none());
+    assert!(read_requirement_section(&bare).is_none());
+}
+
+#[test]
+fn requirement_doc_over_cap_boundary_is_exclusive() {
+    assert!(
+        !requirement_doc_over_cap(16 * 1024),
+        "恰好上限 = 不超限（全文注入）"
+    );
+    assert!(requirement_doc_over_cap(16 * 1024 + 1));
+}
+
+// =========================================================================
 // 初评臂（requirement-dev 批：初评三态 / estop 停车 / 评审故障降级 / 预算保险丝）
 // =========================================================================
 
@@ -1243,9 +1447,66 @@ fn draft_review_note_and_gap_rendering() {
             ..Default::default()
         },
         2,
+        &["缺除法".to_string(), "运行时策略未定".to_string()],
     );
     assert!(prompt.contains("第 2 轮"));
     assert!(prompt.contains("需求开发示例"));
     assert!(prompt.contains("构建一个命令行计算器"));
     assert!(prompt.contains("# 方案"));
+    // BUG-D 重做轮带前轮历史：逐轮 gap + 核对指令随 prompt 下发。
+    assert!(prompt.contains("前轮初评差距历史"));
+    assert!(prompt.contains("- 第 1 轮机器初评 FAIL：缺除法"));
+    assert!(prompt.contains("- 第 2 轮机器初评 FAIL：运行时策略未定"));
+    assert!(prompt.contains("已修复的历史差距不得再次提出"));
+    assert!(prompt.contains("FAIL 白名单"));
+    // 无历史 = 不注入历史段（首轮 prompt 干净）。
+    let first_round_prompt = build_draft_review_prompt(
+        &proj,
+        &DraftPlanDoc {
+            raw_markdown: "# 方案".to_string(),
+            ..Default::default()
+        },
+        1,
+        &[],
+    );
+    assert!(!first_round_prompt.contains("前轮初评差距历史"));
+}
+
+#[test]
+fn draft_review_gap_history_extraction_covers_both_comment_forms() {
+    // 历史提取（BUG-D）：重做评论（引用形态）与转人工聚合评论（差距
+    // 历史块形态）都进历史；非初评系统评论/空 gap 不进。
+    let (dir, deps) = make_test_deps();
+    let proj = create_req_project(&deps, dir.path());
+    start_draft_round(&deps, proj.id, 1, None).expect("start");
+    let step2 = find_step_issue_by_no(&deps, proj.id, 2);
+    let system = Actor::system("board");
+    let add = |content: &str| {
+        deps.store
+            .add_comment(NewComment {
+                issue_id: step2.id,
+                author: system.clone(),
+                content: content.to_string(),
+                parent_id: None,
+                ctype: CommentType::System,
+            })
+            .expect("comment");
+    };
+    add("普通系统评论，与初评无关");
+    add(&format!(
+        "{DRAFT_REVIEW_REDO_MARKER} 机器初评未通过（自动重做第 1/3 轮，暂不挂人工卡）：\n> 缺除法"
+    ));
+    add(&format!(
+        "{DRAFT_REVIEW_REDO_MARKER} 机器初评未通过且自动重做预算不可用\
+         （已做 3/预算 3），转人工裁决。初评差距历史（2 轮聚合，供人工对照）：\n- 第 1 轮：缺除法\n- 第 2 轮（本轮）：运行时策略未定"
+    ));
+    let history = collect_draft_review_gap_history(&deps.store, step2.id);
+    assert_eq!(history.len(), 2, "重做 + 转人工两条机器评论都进历史");
+    assert_eq!(history[0], "缺除法", "重做评论提取引用正文");
+    assert!(
+        history[1].contains("第 1 轮：缺除法")
+            && history[1].contains("第 2 轮（本轮）：运行时策略未定"),
+        "转人工评论提取聚合块全文"
+    );
+    let _ = dir;
 }

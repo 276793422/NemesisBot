@@ -1319,6 +1319,23 @@ impl ModuleHandler for BoardHandler {
                 // **创建后不可变**——解析非法值先拒绝，合法值随 create_project
                 // 一次性写入（此后无修改入口）。
                 let project_type = parse_project_type_opt(&data)?;
+                // 需求原稿提取 + 4MB 硬闸（BUG-A 批 4 双保险）：WS 消息上限
+                // 4MB（nemesis-utils ws_first_auth WS_MAX_MESSAGE_SIZE）是实际
+                // 传输瓶颈，超限请求到不了这里——本闸拦的是「绕过前端的直接
+                // 调用」（前端 3.5MB 预校验之外的兜底）。检查在脚手架/库行之前
+                // = 拒绝零副作用（与 execution/project_type 解析同纪律）。
+                const REQUIREMENT_DOC_MAX_BYTES: usize = 4 * 1024 * 1024;
+                let req_doc_opt: Option<String> = get_opt_str(&data, "requirement_doc")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(req_doc) = &req_doc_opt
+                    && req_doc.len() > REQUIREMENT_DOC_MAX_BYTES
+                {
+                    return Err(format!(
+                        "需求文档过大（{:.1} MB，上限 4 MB）：请精简或拆分需求文档后再创建项目。",
+                        req_doc.len() as f64 / (1024.0 * 1024.0)
+                    ));
+                }
                 // 同名预检（用户实测）：项目名有 UNIQUE 约束，
                 // 重名此前透传裸 `UNIQUE constraint failed: project.name`
                 // 用户看不懂也无处查。中文提示 + 现状指引；UNIQUE 约束
@@ -1358,11 +1375,8 @@ impl ModuleHandler for BoardHandler {
                 // 需求开发可选需求原稿：调用方传入 `requirement_doc` 时落盘
                 // `<dir>/docs/requirement.md`（在 git 基线初始化之前落盘，使需求
                 // 原文直接进入项目基线，且不命中 `.gitignore` 排除清单，方案
-                // 起草节点可直接读取）。
-                if let Some(req_doc) = get_opt_str(&data, "requirement_doc")
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                {
+                // 起草节点可直接读取）。上限已在 arm 开头硬闸（零副作用拒绝）。
+                if let Some(req_doc) = req_doc_opt {
                     let docs_dir = dir_path.join("docs");
                     if let Err(e) = std::fs::create_dir_all(&docs_dir)
                         .and_then(|_| std::fs::write(docs_dir.join("requirement.md"), req_doc))

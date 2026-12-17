@@ -169,6 +169,45 @@ fn commit_worktree_keeps_junk_out_and_delivered_docs_in() {
     }
 }
 
+#[test]
+fn commit_worktree_tracks_requirement_doc_and_excludes_board_mirror() {
+    // 需求开发派发前提锁（2026-12-17 BUG-B 补修）：`docs/requirement.md`
+    // 必须随派发基线走——集群 worker 执行副本由 HEAD 树导出物化，起草单
+    // 描述导引段指的就是执行根相对 `docs/requirement.md`；本机 code/ 臂
+    // 的镜像 `code/.board/requirement.md` 是系统管理件，不入树。谁往
+    // .gitignore 加一行 `/docs/requirement.md`，集群臂的自读路径就静默
+    // 失效（任务卡让 worker 读一个不在场的文件）——这里当场红。
+    let root = seeded_repo("requirement-doc");
+    write(&root, "docs/requirement.md", "# 需求\n\n正文\n");
+    write(&root, "code/.board/requirement.md", "# 需求\n\n正文\n");
+    commit_worktree(&root, "需求文档 + 镜像")
+        .unwrap()
+        .expect("需求文档必须触发 commit");
+    let repo = Repository::open(&root).unwrap();
+    let tree = head_commit(&repo).unwrap().tree().unwrap();
+    assert!(
+        tree.get_path(Path::new("docs/requirement.md")).is_ok(),
+        "docs/requirement.md 必须入树（集群 worker 执行副本靠它拿到需求文档）"
+    );
+    assert!(
+        tree.get_path(Path::new("code/.board/requirement.md"))
+            .is_err(),
+        "code/ 执行根内的镜像副本必须被 .board/ 排除（系统管理件非交付物）"
+    );
+    // 导出面（worker 基线来源）同源核对：需求文档在场、镜像缺席。
+    let dest = temp_dir("requirement-doc-export");
+    export_head_tree(&root, &dest).unwrap();
+    assert!(dest.join("docs").join("requirement.md").exists());
+    assert!(
+        !dest
+            .join("code")
+            .join(".board")
+            .join("requirement.md")
+            .exists(),
+        "派发基线不得携带镜像副本"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // HEAD 树导出
 // ---------------------------------------------------------------------------

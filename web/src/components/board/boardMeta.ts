@@ -398,6 +398,40 @@ export function projectPhaseLabel(phase: string | undefined | null): string {
   return PROJECT_PHASE_LABEL[phase] || phase
 }
 
+// ---- BUG-C（2026-12-17 首单四缺陷）：requirement-dev 主状态徽标跟随 phase ----
+// 项目 status 是粗粒度（步骤 2 全程 pending_confirm），细粒度演出靠 phase。
+// requirement-dev 项目（phase 非空且非归档）主徽标按 phase 推导：
+// 起草中不再整段显示「待确认」，只有真到方案确认人工闸（pending_confirm）
+// 才亮「待确认」。返回 undefined = 非 requirement-dev / 无 phase / 已归档 /
+// 未知 phase，由调用方回落现行 statusBadge（归档保持「已归档」，不按 phase
+// 演出进行中假象）。
+export interface ReqDevStatusBadgeInput {
+  project_type?: string
+  phase?: string | null
+  status: string
+}
+
+export function reqDevStatusBadge(
+  p: ReqDevStatusBadgeInput,
+): { label: string; cls: string } | undefined {
+  if (p.project_type !== 'requirement-dev') return undefined
+  const phase = p.phase || ''
+  if (!phase) return undefined
+  // 归档是旁路态：主徽标保持「已归档」。
+  if (p.status === 'archived') return undefined
+  switch (phase) {
+    case 'identifying': return { label: '需求识别中', cls: 'badge-info' }
+    case 'drafting': return { label: '方案设计中', cls: 'badge-info' }
+    case 'pending_confirm': return { label: '待确认', cls: 'badge-warning' }
+    case 'acceptance_designing': return { label: '验收设计中', cls: 'badge-info' }
+    case 'completed': return { label: '已完成', cls: 'badge-success' }
+    default:
+      // planning~delivering（步骤 4-8 执行推进段）统一「推进中」。
+      if (phase in PROJECT_PHASE_LABEL) return { label: '推进中', cls: 'badge-info' }
+      return undefined
+  }
+}
+
 // ---- 拍板八步步骤条元数据（requirement-dev 专属；名称逐字对齐拍板表，
 //  后端单一真相源 = crates/nemesis-board/src/project_steps.rs REQDEV_STEPS）----
 export interface ReqDevStepMeta {

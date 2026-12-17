@@ -5,7 +5,7 @@ import { useWSAPI } from '../../composables/useWSAPI'
 import { useToast } from '../../composables/useToast'
 import { useBoardChanged } from '../../composables/useBoardChanged'
 import { usePlanning, fmtElapsed, ABNORMAL_SECS } from '../../composables/usePlanning'
-import { fmtTime, milestoneDot, projectPhaseLabel, touchpointKindLabel, workbenchPath, reqDevStepRows, reqDevSegments, type ReqDevStepMeta, type TouchpointRow } from './boardMeta'
+import { fmtTime, milestoneDot, projectPhaseLabel, reqDevStatusBadge, touchpointKindLabel, workbenchPath, reqDevStepRows, reqDevSegments, type ReqDevStepMeta, type TouchpointRow } from './boardMeta'
 import ReqDevFlowGraph from './ReqDevFlowGraph.vue'
 
 // 项目面板（W2 P3）：项目列表 + 创建 + 编辑（字段级 patch）+ 归档/恢复/删除。
@@ -57,6 +57,12 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
 function statusBadge(status: string): { label: string; cls: string } {
   // 未知状态（旧数据/后端新增）→ 原文中性徽章，不炸渲染。
   return STATUS_BADGE[status] ?? { label: status || '未知', cls: 'badge-neutral' }
+}
+
+// BUG-C：requirement-dev 项目主徽标跟随 phase（方案设计中/待确认/推进中…）；
+// 其余形态回落 statusBadge（reqDevStatusBadge 返回 undefined 时）。
+function projectStatusBadge(p: Project): { label: string; cls: string } {
+  return reqDevStatusBadge(p) ?? statusBadge(p.status)
 }
 
 const loading = ref(true)
@@ -288,6 +294,44 @@ const frozenPendingCount = computed(() => resumeTarget.value?.pending_merges?.le
 
 const showCreate = ref(false)
 const busy = ref(false)
+// BUG-A：需求文档本地文件选择（隐藏 input，按钮触发；读取后按文件名分节
+// 追加进文本域）。WS 消息上限 4MB（后端 ws_first_auth 全局共享），提交前
+// 校验拼接总内容 ≤3.5MB（保守留 JSON envelope 余量），超限诚实拒绝。
+const reqDocFileInput = ref<HTMLInputElement | null>(null)
+const REQ_DOC_SUBMIT_MAX_BYTES = 3.5 * 1024 * 1024
+
+/** FileReader.readAsText 的 Promise 包装（不用 Blob.text()——jsdom 测试环境
+ *  不实现，FileReader 各环境通用）。 */
+function readFileAsText(f: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result ?? ''))
+    reader.onerror = () => reject(reader.error ?? new Error('读取失败'))
+    reader.readAsText(f)
+  })
+}
+
+async function onReqDocFilesChosen(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  if (!files.length) return
+  const sections: string[] = []
+  for (const f of files) {
+    try {
+      const text = await readFileAsText(f)
+      sections.push(`## 需求文档：${f.name}\n\n${text.trim()}\n`)
+    } catch (e: any) {
+      toast.warn(`读取文件「${f.name}」失败：${e?.message ?? e}`)
+    }
+  }
+  input.value = '' // 清空允许重复选择同一文件
+  if (!sections.length) return
+  const addition = sections.join('\n')
+  createForm.value.requirement_doc = createForm.value.requirement_doc
+    ? `${createForm.value.requirement_doc.trimEnd()}\n\n${addition}`
+    : addition
+}
+
 // 执行团队档（看板执行团队双档）：项目默认本地执行；两选项无第三档。
 // 项目类型（值域单端对齐后端 nemesis-board PROJECT_TYPES）：决定后台编排
 // 流程的**身份属性**——创建后不可修改（编辑弹窗无此入口，后端也无修改口）。
@@ -346,6 +390,13 @@ async function submitCreate() {
   if (busy.value) return
   if (!createForm.value.name.trim()) {
     toast.warn('请填写项目名')
+    return
+  }
+  // BUG-A：提交前总量校验（WS 消息上限 4MB → 3.5MB 保守预校验，留 JSON
+  // envelope 余量；后端另有 4MB 硬闸双保险）。超限诚实拒绝并提示拆分。
+  const reqDocBytes = new TextEncoder().encode(createForm.value.requirement_doc.trim()).length
+  if (reqDocBytes > REQ_DOC_SUBMIT_MAX_BYTES) {
+    toast.error(`需求文档超过 3.5MB 上限（当前 ${(reqDocBytes / (1024 * 1024)).toFixed(1)} MB）：请精简或拆分后再创建`)
     return
   }
   busy.value = true
@@ -552,7 +603,7 @@ useBoardChanged(() => load(true))
               </td>
               <td style="font-size: var(--text-sm); color: var(--text-muted);">{{ p.description || '—' }}</td>
               <td>
-                <span class="badge" :class="statusBadge(p.status).cls">{{ statusBadge(p.status).label }}</span>
+                <span class="badge" :class="projectStatusBadge(p).cls" data-test="project-status-badge">{{ projectStatusBadge(p).label }}</span>
                 <span v-if="p.phase" class="badge badge-neutral" style="margin-left: var(--space-1);" data-test="project-phase-badge">{{ projectPhaseLabel(p.phase) }}</span>
                 <span v-if="p.conflict_frozen" class="badge badge-error" style="margin-left: var(--space-1);" title="项目冲突冻结中：派发被闸、交付只登记不合入；恢复发车 = 唯一解冻出口">⛔ 冲突冻结</span>
               </td>
@@ -631,7 +682,7 @@ useBoardChanged(() => load(true))
                 </td>
                 <td style="font-size: var(--text-sm); color: var(--text-muted);">{{ p.description || '—' }}</td>
                 <td>
-                  <span class="badge" :class="statusBadge(p.status).cls">{{ statusBadge(p.status).label }}</span>
+                  <span class="badge" :class="projectStatusBadge(p).cls" data-test="project-status-badge-archived">{{ projectStatusBadge(p).label }}</span>
                 </td>
                 <td style="font-size: var(--text-sm); color: var(--text-muted);">{{ fmtTime(p.created_at) }}</td>
                 <td>
@@ -683,11 +734,28 @@ useBoardChanged(() => load(true))
           </div>
           <div v-if="createForm.project_type === 'requirement-dev'" class="form-group">
             <label class="form-label">需求文档（可选，Markdown）</label>
+            <!-- BUG-A（2026-12-17 首单四缺陷）：本地文件选择入口——真实需求
+                 常是多文件（PRD+原型说明+约束清单），逐文件按「## 需求文档：
+                 <文件名>」分节追加进文本域（不覆盖已粘贴内容，可混合编辑）。
+                 提交仍走单一 requirement_doc 字段，落盘单文件 docs/requirement.md。 -->
+            <div style="display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-1);">
+              <button class="btn btn-sm" type="button" data-test="requirement-doc-pick" @click="reqDocFileInput?.click()">📎 选择文件（可多选）</button>
+              <span class="muted" style="font-size: var(--text-xs);">支持 .md / .txt / .markdown，按文件名分节追加到下方文本域</span>
+              <input
+                ref="reqDocFileInput"
+                type="file"
+                multiple
+                accept=".md,.txt,.markdown"
+                style="display: none;"
+                data-test="requirement-doc-file"
+                @change="onReqDocFilesChosen"
+              />
+            </div>
             <textarea
               class="form-textarea"
               v-model="createForm.requirement_doc"
               style="min-height: 80px;"
-              placeholder="粘贴详细需求文档，创建后将自动写入项目目录 docs/requirement.md 供架构师起草方案"
+              placeholder="粘贴或选择需求文档，创建后将自动写入项目目录 docs/requirement.md 供架构师起草方案"
               data-test="requirement-doc-input"
             ></textarea>
           </div>

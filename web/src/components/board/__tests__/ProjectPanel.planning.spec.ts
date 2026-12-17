@@ -141,4 +141,38 @@ describe('ProjectPanel 拆解在途行（§1.2B）', () => {
     expect(rowsEl[0].text()).not.toContain('异常超时')
     w.unmount()
   })
+
+  // BUG-C（2026-12-17 首单四缺陷）：requirement-dev 主徽标跟随 phase，
+  // 起草中不再整段显示「待确认」；phase 徽标并排保留。
+  it('requirement-dev drafting 项目 → 主徽标「方案设计中」+ phase 徽标并排', async () => {
+    requestMock.mockImplementation((_m: string, cmd: string, _d: any) => {
+      if (cmd === 'project.list') {
+        return Promise.resolve({
+          projects: [{
+            id: 2,
+            name: '计算器',
+            description: '',
+            status: 'pending_confirm',
+            icon: '🧮',
+            created_at: 0,
+            project_type: 'requirement-dev',
+            phase: 'drafting',
+          }],
+        })
+      }
+      if (cmd === 'project.progress') return Promise.resolve({ projects: [] })
+      if (cmd === 'issue.list') return Promise.resolve({ issues: [], total: 0 })
+      return Promise.resolve({})
+    })
+    const w = mount(ProjectPanel)
+    await flushPromises()
+    const badge = w.find('[data-test="project-status-badge"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toBe('方案设计中')
+    expect(badge.classes()).toContain('badge-info')
+    const phaseBadge = w.find('[data-test="project-phase-badge"]')
+    expect(phaseBadge.exists()).toBe(true)
+    expect(phaseBadge.text()).toContain('方案设计+方案确认')
+    w.unmount()
+  })
 })

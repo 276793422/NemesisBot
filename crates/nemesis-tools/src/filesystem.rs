@@ -59,6 +59,28 @@ impl ReadFileTool {
     }
 }
 
+/// read_file 单次返回的硬上限（字节）——分段读的二次保险：即便调用方
+/// 给了超大 limit 或读了超大文件，单次工具结果也不会顶爆上下文（spill
+/// 兜底之前先在工具侧诚实收口，注记指路 offset/limit 分段）。
+const READ_FILE_MAX_RETURN_BYTES: usize = 256 * 1024;
+
+/// 返回内容的 UTF-8 安全截断：超上限时按字符边界截并附诚实注记（不超
+/// 限原样返回）。全量读与分段读共用同一收口。
+fn truncate_read_return(content: &str) -> String {
+    if content.len() <= READ_FILE_MAX_RETURN_BYTES {
+        return content.to_string();
+    }
+    let mut end = READ_FILE_MAX_RETURN_BYTES;
+    while end > 0 && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n\n[read_file: 内容超过单次返回上限 {} KB，已在此截断；可用 offset/limit 参数分段读取其余部分]",
+        &content[..end],
+        READ_FILE_MAX_RETURN_BYTES / 1024
+    )
+}
+
 #[async_trait]
 impl Tool for ReadFileTool {
     fn name(&self) -> &str {
@@ -71,7 +93,9 @@ impl Tool for ReadFileTool {
         serde_json::json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "File path to read"}
+                "path": {"type": "string", "description": "File path to read"},
+                "offset": {"type": "integer", "description": "Starting line number (1-based). Default: 1 (read from the beginning)"},
+                "limit": {"type": "integer", "description": "Maximum number of lines to return. Default: all remaining lines (subject to the per-call return cap)"}
             },
             "required": ["path"]
         })
@@ -82,10 +106,60 @@ impl Tool for ReadFileTool {
             Some(p) => p,
             None => return ToolResult::error("missing 'path' argument"),
         };
+        // 分段参数（可选；缺省 = 旧行为全量读）。offset 1-based；limit
+        // 行数。非法值诚实报错（不静默纠偏——flag 是当次意志）。
+        let offset = match args.get("offset") {
+            None | Some(serde_json::Value::Null) => 1usize,
+            Some(v) => match v.as_u64() {
+                Some(n) if n >= 1 => n as usize,
+                _ => {
+                    return ToolResult::error(
+                        "'offset' must be an integer >= 1 (1-based line number)",
+                    );
+                }
+            },
+        };
+        let limit = match args.get("limit") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => match v.as_u64() {
+                Some(n) if n >= 1 => Some(n as usize),
+                _ => return ToolResult::error("'limit' must be an integer >= 1"),
+            },
+        };
 
         match self.validate_path(path) {
             Ok(validated) => match tokio::fs::read_to_string(&validated).await {
-                Ok(content) => ToolResult::success(&content),
+                Ok(content) => {
+                    if offset == 1 && limit.is_none() {
+                        // 旧行为：全量读（新增的仅是超限诚实截断）。
+                        return ToolResult::success(&truncate_read_return(&content));
+                    }
+                    // 分段读：行语义（split_inclusive 保真原始行尾，不被
+                    // lines() 剥 \r）。结果带头部定位注记，agent 据此决定
+                    // 下一次 offset。
+                    let total = content.split_inclusive('\n').count();
+                    if offset > total {
+                        return ToolResult::error(&format!(
+                            "offset {offset} 超出文件末尾（共 {total} 行）"
+                        ));
+                    }
+                    let mut taken = 0usize;
+                    let mut body = String::new();
+                    for line in content
+                        .split_inclusive('\n')
+                        .skip(offset - 1)
+                        .take(limit.unwrap_or(usize::MAX))
+                    {
+                        body.push_str(line);
+                        taken += 1;
+                    }
+                    let end_line = offset - 1 + taken;
+                    let out = format!(
+                        "[read_file: 第 {offset}-{end_line} 行，共 {total} 行]\n{}",
+                        truncate_read_return(&body)
+                    );
+                    ToolResult::success(&out)
+                }
                 Err(e) => ToolResult::error(&format!("failed to read file: {}", e)),
             },
             Err(e) => ToolResult::error(&e),

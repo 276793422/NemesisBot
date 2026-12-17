@@ -188,6 +188,63 @@ pub(crate) fn workdir_contract_block(
     block
 }
 
+/// 大文档需求镜像（需求开发 BUG-B 自读接口·派发侧，2026-12-17）：项目
+/// 目录 `docs/requirement.md` 超出注入上限、且执行根 = `<项目>/code/` 时
+/// 复制进执行根 `.board/requirement.md`——board 项目 loop 围栏 root =
+/// 执行根且 restrict 强制 true（读族界外同拒），原文在执行根外一层，
+/// 镜像让全文围栏内可读。
+///
+/// 臂感知（与 [`workdir_contract_block`] 同键 `exec_root != repo_dir`）：
+/// - **code/ 在场**：镜像 + 返回路径注记（覆盖式指引——任务描述导引段
+///   指的 `docs/requirement.md` 是项目目录根相对，本执行根读不到）；
+/// - **code/ 缺席**（执行根 = 项目目录）：原文就在围栏内，不镜像不注记
+///   （导引段第一路径直接成立，prompt 字节不变）。
+///
+/// **只在本地派发生效**：集群臂（`ClusterExecutionBackend`，RPC wire 直传
+/// 任务 prompt）不经本执行器——全文经派发基线推送（当下工作集 HEAD 树）
+/// 随包到达 worker 执行副本，`docs/requirement.md` 不在 .gitignore 排除
+/// 清单 → 在 worker 执行根内直接可读，导引段第一路径成立无需镜像
+/// （`.board/` 被排除不随基线走，所以导引段也不能静态指向镜像路径）。
+///
+/// 返回 `None` = 文档缺席 / 未超限 / 执行根 = 项目目录（prompt 不需要
+/// 补充段）；`Some(section)` = 调用方把 section 前置进任务卡顶部——
+/// 镜像成功 = 路径注记；镜像失败 = 降级段（截断全文 + 失败原因注记，
+/// 信息可用性保底）。
+fn mirror_requirement_doc(
+    repo_dir: &std::path::Path,
+    exec_root: &std::path::Path,
+) -> Option<String> {
+    use crate::board::orchestration::requirement_dev::draft::{
+        REQUIREMENT_DOC_MIRROR_REL, REQUIREMENT_DOC_REL_PATH, requirement_doc_fallback_section,
+        requirement_doc_mirror_note, requirement_doc_over_cap,
+    };
+    let raw = match std::fs::read_to_string(repo_dir.join(REQUIREMENT_DOC_REL_PATH)) {
+        Ok(v) => v,
+        Err(_) => return None, // 文档缺席/不可读：注入段本就不会出现，无需镜像
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !requirement_doc_over_cap(trimmed.len()) {
+        return None;
+    }
+    // 执行根 = 项目目录（code/ 缺席回落臂）：原文就在围栏内，无需镜像。
+    // repo_dir / exec_root 同源派生（board_execution_root：target.clone()
+    // vs target.join("code")），PathBuf 直接相等即同一裁决键。
+    if exec_root == repo_dir {
+        return None;
+    }
+    let dst = exec_root.join(REQUIREMENT_DOC_MIRROR_REL);
+    let write_result = (|| -> std::io::Result<()> {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dst, raw.as_bytes())
+    })();
+    match write_result {
+        Ok(()) => Some(requirement_doc_mirror_note()),
+        Err(e) => Some(requirement_doc_fallback_section(trimmed, &e.to_string())),
+    }
+}
+
 /// 网关侧本地执行器：项目 loop 管理器 / 看板 store / 评审依赖集 /
 /// 专家资源层 / provider 重建器。全字段 Arc 化可 Clone——submit 同步面
 /// 快照一份带进 spawn。
@@ -626,6 +683,14 @@ impl ExecutionBackend for GatewayLocalExecutor {
                     workdir_contract_block(&repo_dir, &exec_root),
                     prompt
                 );
+                // 大文档需求镜像（需求开发 BUG-B 自读接口派发侧）：code/
+                // 执行根臂把超限文档复制进执行根 .board/ + 前置路径注记
+                // （覆盖式指路：任务描述里的 docs/requirement.md 在围栏外）；
+                // 镜像失败降级 = 截断全文进 prompt（信息可用性保底）；
+                // 执行根 = 项目目录臂不镜像不注记（原文就在围栏内）。
+                if let Some(section) = mirror_requirement_doc(&repo_dir, &exec_root) {
+                    prompt = format!("{section}{prompt}");
+                }
                 tracing::info!(
                     "[LocalDispatch] task {task_id} → 项目 loop（{} / {name}），执行根 = {}",
                     board_loop_id(pid),

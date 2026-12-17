@@ -98,8 +98,220 @@ pub(crate) const REQUIREMENT_DOC_REL_PATH: &str = "docs/requirement.md";
 /// 方案确认后写入伞单描述的引路段标记（幂等防重复追加）。
 const CONFIRMED_PLAN_MARKER: &str = "## 已确认技术方案";
 
-/// 读取 `docs/requirement.md` 注入起草提示词时的字节上限（UTF-8 字符边界截断）。
+/// 读取 `docs/requirement.md` 注入起草提示词时的全文上限（UTF-8 字符
+/// 边界截断）：≤ 此值全文注入（小文档不多跑工具轮）；> 此值走导引段
+/// （大文档自读架构——上限思维不成立，真实需求文档几十 MB 都可能）。
 const MAX_REQUIREMENT_DOC_BYTES: usize = 16 * 1024;
+
+/// 导引段大纲条目上限（防极端文档大纲本身撑爆 prompt）。
+const MAX_REQUIREMENT_OUTLINE_ENTRIES: usize = 200;
+
+/// 需求文档镜像副本在执行根内的相对路径（执行根 = `<项目>/code/` 时由
+/// `crate::board::local_dispatch` 在本机派发时复制 `docs/requirement.md`
+/// 而来——board 项目 loop 围栏 root = 执行根且 restrict 强制 true，原文在
+/// 执行根外一层，读族界外同拒；镜像让全文围栏内可读）。描述导引段**不**
+/// 静态声称本路径（建单时不知派发形态：执行根 = 项目目录 / 集群 worker
+/// 执行副本里 `docs/requirement.md` 直接可读，镜像只在本机 code/ 臂发生）
+/// ——指向本路径的指引由派发侧路径注记动态给出。
+pub(crate) const REQUIREMENT_DOC_MIRROR_REL: &str = ".board/requirement.md";
+
+/// 需求文档路径注记的段标题（导引段指引语与本机派发侧注记段标题同源
+/// 引用——两处各写各的字面量会漂移成「指引指向一个不存在的标题」）。
+pub(crate) const REQUIREMENT_DOC_PATH_NOTE_TITLE: &str = "需求文档路径注记";
+
+/// 判断需求文档是否超出全文注入上限（镜像判定与导引段判定的同源闸）。
+pub(crate) fn requirement_doc_over_cap(raw_len: usize) -> bool {
+    raw_len > MAX_REQUIREMENT_DOC_BYTES
+}
+
+/// 镜像失败时的降级段（`crate::board::local_dispatch` 派发侧消费）：
+/// 截断全文 + 失败原因注记，保证信息可用（旧行为保底）。段标题与成功
+/// 臂注记同源——无论镜像成败，任务卡顶部段都叫「需求文档路径注记」，
+/// 导引段的指引恒能对上标题。
+pub(crate) fn requirement_doc_fallback_section(trimmed: &str, reason: &str) -> String {
+    format!(
+        "\n[{REQUIREMENT_DOC_PATH_NOTE_TITLE}（系统注入）]\n\n\
+         本任务执行根是项目的 code/ 子目录。项目需求文档 `docs/requirement.md` 是项目目录根\
+         相对路径——不在执行根内，按任务卡里的写法读取不到。\
+         需求文档镜像失败（{reason}），以下为截断全文（注入上限 {} KB）；\
+         如需更多内容请在交付评论中说明。\n\n{}\n\n",
+        MAX_REQUIREMENT_DOC_BYTES / 1024,
+        truncate_utf8(trimmed, MAX_REQUIREMENT_DOC_BYTES)
+    )
+}
+
+/// 镜像成功时的路径注记（`crate::board::local_dispatch` 本机 code/ 臂
+/// 前置进任务卡顶部）：**覆盖式**指引——任务描述导引段指的
+/// `docs/requirement.md` 是项目目录根相对路径，执行根 = code/ 时不在执行
+/// 根内（相对路径解析进 code/ 落空、绝对路径默认被围栏拒），必须明说
+/// 「那个路径不适用、读这个」，不能让两个路径信息并排由模型自行取舍
+/// （并排 = 先试读界外路径吃一次拒绝）。
+pub(crate) fn requirement_doc_mirror_note() -> String {
+    format!(
+        "\n[{REQUIREMENT_DOC_PATH_NOTE_TITLE}（系统注入）]\n\n\
+         本任务执行根是项目的 code/ 子目录。项目需求文档 `docs/requirement.md` 是项目目录根\
+         相对路径——不在执行根内，按任务卡里的写法读取不到。需求文档全文已镜像到\
+         执行根内：`{REQUIREMENT_DOC_MIRROR_REL}`（相对执行根，read_file 可读）——\
+         请分段读取该镜像副本（支持 offset/limit 行参数）。\
+         镜像是系统预置的只读输入，不要修改或删除。\n\n"
+    )
+}
+
+/// 从 markdown 文本提取章节大纲（(1-based 起始行, 标题原文) 列表）。
+/// 代码围栏内的 `#`（注释/shebang）不算标题——围栏状态机按 CommonMark
+/// 简化：行首 ≤3 空格缩进 + ≥3 个同种围栏字符（``` 或 ~~~）即切态。
+fn extract_markdown_outline(raw: &str, max_entries: usize) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    let mut fence_char = ' ';
+    for (idx, line) in raw.split_inclusive('\n').enumerate() {
+        let trimmed_end = line.trim_end();
+        let indent = trimmed_end.len() - trimmed_end.trim_start().len();
+        let t = trimmed_end.trim_start();
+        let fence_run = |c: char| {
+            indent <= 3 && t.starts_with(c) && t.chars().take_while(|&ch| ch == c).count() >= 3
+        };
+        if !in_fence && (fence_run('`') || fence_run('~')) {
+            in_fence = true;
+            fence_char = if t.starts_with('~') { '~' } else { '`' };
+            continue;
+        }
+        if in_fence {
+            if fence_run(fence_char) {
+                in_fence = false;
+            }
+            continue;
+        }
+        // ATX 标题：缩进 ≤3 空格 + #{1,6} 后跟空格或行尾（4 空格缩进 =
+        // 代码块，其中的 # 不是标题）。
+        let hashes = t.chars().take_while(|&ch| ch == '#').count();
+        if indent <= 3 && (1..=6).contains(&hashes) {
+            let rest = &t[hashes..];
+            if rest.is_empty() || rest.starts_with(' ') {
+                out.push((idx + 1, t.trim_end().to_string()));
+                if out.len() >= max_entries {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 载入项目 `docs/requirement.md`（两版注入段共用的单一读取点）。文档
+/// 缺席 / 空 / 不可读（含非 UTF-8）= None——与派发侧镜像的缺席判定同源
+/// （同为 `read_to_string` Err → 无注入），不会出现「注入段声称有文档、
+/// 派发侧却读不到」的分叉。
+struct RequirementDoc {
+    /// 原文（行号基准：大纲行号按原文 1-based 计）。
+    raw: String,
+    /// trim 后正文（规模统计与全文注入用）。
+    trimmed: String,
+}
+
+fn load_requirement_doc(project: &Project) -> Option<RequirementDoc> {
+    let dir = project.directory.as_deref()?.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let path = Path::new(dir).join(REQUIREMENT_DOC_REL_PATH);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(RequirementDoc { raw, trimmed })
+}
+
+/// 章节大纲渲染（两版超限注入段共用）：标题行 + `- L{行号}  {标题}` 列
+/// 表；条目达上限时追加 `overflow_note`（两版措辞不同——描述版指路原文，
+/// 初评版无原文可读，如实说明未列出）。
+fn render_requirement_outline(raw: &str, overflow_note: &str) -> String {
+    let outline = extract_markdown_outline(raw, MAX_REQUIREMENT_OUTLINE_ENTRIES);
+    let mut s = String::from("章节大纲（标题 → 起始行）：\n");
+    for (line_no, title) in &outline {
+        s.push_str(&format!("- L{line_no}  {title}\n"));
+    }
+    if outline.len() >= MAX_REQUIREMENT_OUTLINE_ENTRIES {
+        s.push_str(overflow_note);
+    }
+    s
+}
+
+/// 起草单描述消费的注入段（随单落库、随派发任务卡进入执行者 prompt）：
+/// - ≤ `MAX_REQUIREMENT_DOC_BYTES`：全文注入（`## 原始需求文档` 标题）；
+/// - 超限：导引段（`## 需求文档导引` 标题）——规模 + 读取指引 + 章节
+///   大纲，正文不进 prompt。
+///
+/// **导引段必须形态中立**（建单时落库，不知日后派发到哪）。`docs/
+/// requirement.md` 是项目目录根相对路径，在三个执行环境里两个直接
+/// 成立：执行根 = 项目目录（本机回落臂）、集群 worker 执行副本（派发
+/// 基线 = 当下工作集，`docs/requirement.md` 不在 .gitignore 排除清单，
+/// 随包到达 worker 执行根）。唯一不成立的本机 code/ 臂（原文在围栏外）
+/// 由派发侧路径注记动态覆盖——导引段只做指引，不静态声称镜像副本在场
+/// （声称「已放置镜像」而实际不在 = 给集群 worker 一个必失败的读取）。
+///
+/// 返回完整 section 文本（含标题行）；文档缺席/空 = None。
+fn read_requirement_section(project: &Project) -> Option<String> {
+    let doc = load_requirement_doc(project)?;
+    if !requirement_doc_over_cap(doc.trimmed.len()) {
+        return Some(requirement_fulltext_section(&doc.trimmed));
+    }
+    let total_lines = doc.raw.split_inclusive('\n').count();
+    let mut s = format!(
+        "\n## 需求文档导引（docs/requirement.md，全文 {total_lines} 行 / {bytes} 字节，未随本单附带）\n\n\
+         需求文档超出注入上限，正文不随本单附带。全文在项目目录的 `docs/requirement.md`：\
+         请用 read_file 分段读取后按需分析（支持 offset/limit 行参数），\
+         不要凭大纲臆测未读章节的内容。\n\
+         读取路径以执行环境内实际在场者为准——执行根内没有 `docs/requirement.md` 时\
+         （如执行根是项目的 code/ 子目录），以任务卡顶部的「{REQUIREMENT_DOC_PATH_NOTE_TITLE}」为准。\n\n",
+        bytes = doc.trimmed.len(),
+    );
+    s.push_str(&render_requirement_outline(
+        &doc.raw,
+        &format!(
+            "- …（大纲条目已达上限 {MAX_REQUIREMENT_OUTLINE_ENTRIES}，其余章节请按需读取原文）\n"
+        ),
+    ));
+    Some(s)
+}
+
+/// 初评 prompt 消费的注入段。初评员是 **NoTools 单发**——没有文件工具、
+/// 没有执行根，任何「用 read_file 读取」「镜像副本可读」对它都是执行
+/// 不了的指令（能力错配，还会诱导「已核对全文」的幻觉）：
+/// - ≤ `MAX_REQUIREMENT_DOC_BYTES`：全文注入（与描述版同一格式——初评
+///   员可逐句核对）；
+/// - 超限：结构段（`## 需求文档结构` 标题）——规模 + 章节大纲，**零工具
+///   指令、零路径声称**。超限场景初评的核对粒度 = 结构级（按大纲章节
+///   核对方案覆盖面）；逐句精读全文是验收评审环节（有工具、能取证）的
+///   职责，不是初评的尺子。
+///
+/// 返回完整 section 文本（含标题行）；文档缺席/空 = None。
+fn read_requirement_review_section(project: &Project) -> Option<String> {
+    let doc = load_requirement_doc(project)?;
+    if !requirement_doc_over_cap(doc.trimmed.len()) {
+        return Some(requirement_fulltext_section(&doc.trimmed));
+    }
+    let total_lines = doc.raw.split_inclusive('\n').count();
+    let mut s = format!(
+        "\n## 需求文档结构（docs/requirement.md，全文 {total_lines} 行 / {bytes} 字节，未随本评审附带）\n\n\
+         需求文档超出注入上限，全文未随本评审附带，评审侧也无法用工具读取——\
+         章节大纲即本次评审可见的需求结构全貌。\
+         初评为结构级核对：按大纲章节核对方案是否遗漏关键需求章节；\
+         大纲未展开的章节正文不作逐句要求，也不要声称已核对全文。\n\n",
+        bytes = doc.trimmed.len(),
+    );
+    s.push_str(&render_requirement_outline(
+        &doc.raw,
+        &format!("- …（大纲条目已达上限 {MAX_REQUIREMENT_OUTLINE_ENTRIES}，其余章节未列出）\n"),
+    ));
+    Some(s)
+}
+
+/// 全文注入段（两版 ≤ 上限共用，格式单一真相源）。
+fn requirement_fulltext_section(trimmed: &str) -> String {
+    format!("\n## 原始需求文档（docs/requirement.md）\n\n{trimmed}\n")
+}
 
 /// 结构化方案起草产物（供 `docs/plan.md` 渲染、确认卡 payload 投影及
 /// 批 3 出包节点提取打包脚本共用）。
@@ -475,7 +687,7 @@ fn parse_structured_markdown(raw: &str) -> Option<DraftPlanDoc> {
     Some(doc)
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
@@ -523,27 +735,12 @@ pub(crate) fn ensure_umbrella_issue(
     })
 }
 
-/// 读取项目目录内的 `docs/requirement.md`（存在且非空时截断至上限）。
-fn read_requirement_doc(project: &Project) -> Option<String> {
-    let dir = project.directory.as_deref()?.trim();
-    if dir.is_empty() {
-        return None;
-    }
-    let path = Path::new(dir).join(REQUIREMENT_DOC_REL_PATH);
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(truncate_utf8(trimmed, MAX_REQUIREMENT_DOC_BYTES))
-}
-
 /// 组装方案起草单描述（发往架构师/规划专家的确定性任务书）。
 fn build_draft_issue_description(
     project: &Project,
     round: usize,
     feedback: Option<&str>,
-    requirement_doc: Option<&str>,
+    requirement_section: Option<&str>,
 ) -> String {
     let mut s = format!(
         "# 需求开发 · 方案设计起草（第 {round} 轮）\n\n\
@@ -563,10 +760,8 @@ fn build_draft_issue_description(
         s.push('\n');
     }
 
-    if let Some(doc) = requirement_doc {
-        s.push_str("\n## 原始需求文档（docs/requirement.md）\n\n");
-        s.push_str(doc);
-        s.push('\n');
+    if let Some(section) = requirement_section {
+        s.push_str(section);
     }
 
     if let Some(fb) = feedback.map(str::trim).filter(|v| !v.is_empty()) {
@@ -638,8 +833,9 @@ pub(crate) fn start_draft_round(
         .flatten()
         .map(|s2| s2.id)
         .unwrap_or(umbrella.id);
-    let req_doc = read_requirement_doc(&project);
-    let description = build_draft_issue_description(&project, round, feedback, req_doc.as_deref());
+    let req_section = read_requirement_section(&project);
+    let description =
+        build_draft_issue_description(&project, round, feedback, req_section.as_deref());
 
     let draft_issue = store.create_issue(NewIssue {
         title: format!("方案起草（第 {round} 轮）：{}", project.name),
@@ -828,6 +1024,34 @@ fn draft_review_gap_text(out: &nemesis_board::ReviewOutput) -> String {
     }
 }
 
+/// 前轮初评 FAIL 差距历史（BUG-D 重做轮带轮 + 转人工聚合的历史来源）：
+/// 扫描步骤 2 单评论流中全部初评系统评论（[`DRAFT_REVIEW_REDO_MARKER`]），
+/// 按时间序提取每条评论的 gap 正文。两种机器形态同收——重做评论（
+/// `：\n> ` 引用形态）与预算耗尽转人工评论（「初评差距历史」聚合块形态，
+/// 多轮合一条）。持久来源（评论流），重启/多轮起草重入都不丢；本轮自己
+/// 的 FAIL 还没落评论，天然只含前轮。
+fn collect_draft_review_gap_history(store: &BoardStore, card_host: i64) -> Vec<String> {
+    let Ok(comments) = store.list_comments(card_host) else {
+        return Vec::new();
+    };
+    comments
+        .iter()
+        .filter(|c| c.ctype == CommentType::System && c.content.contains(DRAFT_REVIEW_REDO_MARKER))
+        .filter_map(|c| {
+            let body = c
+                .content
+                .split_once("：\n> ")
+                .map(|(_, r)| r.trim().to_string())
+                .or_else(|| {
+                    c.content
+                        .split_once("供人工对照）：")
+                        .map(|(_, r)| r.trim().to_string())
+                })?;
+            (!body.is_empty()).then_some(body)
+        })
+        .collect()
+}
+
 /// 初评结论注记（确认卡 `preliminary_review` 块 + 系统评论共用渲染）。
 /// 三态同形：结论头 + 差距（FAIL）+ 逐条意见。
 fn render_draft_review_note(out: &nemesis_board::ReviewOutput) -> String {
@@ -846,23 +1070,43 @@ fn render_draft_review_note(out: &nemesis_board::ReviewOutput) -> String {
     s
 }
 
-/// 初评 prompt 构造（用户消息）：项目名/描述 + 可选需求文档 + 方案全文。
-/// 系统提示词（初评纪律与输出契约）在 [`crate::board::review::run_draft_preliminary_review`]
-/// 内注入，本函数只带数据。
-fn build_draft_review_prompt(project: &Project, doc: &DraftPlanDoc, round: usize) -> String {
+/// 初评 prompt 构造（用户消息）：项目名/描述 + 可选需求文档 + 方案全文 +
+/// 前轮 FAIL 差距历史（BUG-D 尺度漂移根修之一：初评无状态是尺度只升不降
+/// 的根因——重做轮带历史 + 「已修复不得重提 / 新增仅限白名单」指令锚住
+/// 粒度）。系统提示词（初评纪律与输出契约）在
+/// [`crate::board::review::run_draft_preliminary_review`] 内注入，本函数只
+/// 带数据。
+fn build_draft_review_prompt(
+    project: &Project,
+    doc: &DraftPlanDoc,
+    round: usize,
+    past_gaps: &[String],
+) -> String {
     let mut p = format!(
         "# 待初评方案（第 {round} 轮）\n\n## 项目名称\n{}\n\n## 项目描述\n{}\n",
         project.name,
         project.description.trim()
     );
-    if let Some(req) = read_requirement_doc(project).filter(|s| !s.trim().is_empty()) {
-        p.push_str("\n## 需求文档（docs/requirement.md）\n");
-        p.push_str(req.trim());
-        p.push('\n');
+    // 需求文档注入段自带头部（≤16KB 全文 / 超限结构段——初评员 NoTools，
+    // 超限时只给规模 + 大纲，不给工具指令），直接整段拼入。
+    if let Some(req) = read_requirement_review_section(project).filter(|s| !s.trim().is_empty()) {
+        p.push_str(&req);
     }
     p.push_str("\n## 方案文档（docs/plan.md 全文）\n");
     p.push_str(doc.raw_markdown.trim());
     p.push('\n');
+    if !past_gaps.is_empty() {
+        p.push_str("\n## 前轮初评差距历史（逐轮核对）\n\n");
+        for (i, gap) in past_gaps.iter().enumerate() {
+            p.push_str(&format!("- 第 {} 轮机器初评 FAIL：{}\n", i + 1, gap));
+        }
+        p.push_str(
+            "\n历史核对指令：\n\
+             1. 先逐条核对以上历史差距在本方案中是否已修复——已修复的历史差距不得再次提出，未修复的才可重提。\n\
+             2. 新增意见仅限重大缺陷（系统提示词的 FAIL 白名单四形态）；不得引入与前轮粒度不一致的更高标准\
+             （逐条映射、穷举测试向量等是验收设计环节职责，不是初评要求）。\n",
+        );
+    }
     p
 }
 
@@ -1087,7 +1331,10 @@ pub(crate) async fn on_draft_delivered(
                 );
                 DRAFT_REDO_BUDGET_FALLBACK
             });
-        let review_prompt = build_draft_review_prompt(&project, &doc, round);
+        // 前轮 FAIL 差距历史（BUG-D）：重做轮初评 prompt 带逐轮 gap +
+        // 核对指令；转人工评论同源聚合（人工裁决有完整上下文）。
+        let past_gaps = collect_draft_review_gap_history(store, card_host);
+        let review_prompt = build_draft_review_prompt(&project, &doc, round, &past_gaps);
         let mut review_note: Option<String> = None;
         match crate::board::review::run_draft_preliminary_review(deps, draft_issue, &review_prompt)
             .await
@@ -1182,17 +1429,28 @@ pub(crate) async fn on_draft_delivered(
                         return Ok(true);
                     }
                     // 预算耗尽（或 0=关初评重做）：挂卡附初评意见转人工。
+                    // 差距历史聚合（BUG-D）：转人工评论带全部轮次 gap（旧
+                    // 形态只带最新一条，人工裁决缺上下文）。
                     warn!(
                         "[ReqDev] 起草单 {} 初评 FAIL 且自动重做预算不可用（已做 {redos}/预算 {redo_budget}），挂卡转人工",
                         draft_issue.number
                     );
+                    let mut history_block = String::new();
+                    let total_rounds = past_gaps.len() + 1;
+                    for (i, gap) in past_gaps.iter().enumerate() {
+                        history_block.push_str(&format!("\n- 第 {} 轮：{gap}", i + 1));
+                    }
+                    history_block.push_str(&format!(
+                        "\n- 第 {total_rounds} 轮（本轮）：{}",
+                        draft_review_gap_text(&out)
+                    ));
                     let _ = store.add_comment(NewComment {
                         issue_id: card_host,
                         author: system.clone(),
                         content: format!(
                             "{DRAFT_REVIEW_REDO_MARKER} 机器初评未通过且自动重做预算不可用\
-                             （已做 {redos}/预算 {redo_budget}），转人工裁决：\n> {}",
-                            draft_review_gap_text(&out)
+                             （已做 {redos}/预算 {redo_budget}），转人工裁决。\
+                             初评差距历史（{total_rounds} 轮聚合，供人工对照）：{history_block}"
                         ),
                         parent_id: None,
                         ctype: CommentType::System,

@@ -284,10 +284,16 @@ fn ensure_scaffold_first_run_creates_all_and_idempotent() {
     assert!(GITIGNORE_CONTENT.contains("*.pyc"));
     assert!(GITIGNORE_CONTENT.contains(".pytest_cache/"));
     assert!(GITIGNORE_CONTENT.contains("node_modules/"));
+    // v3（2026-12-17）：派发镜像区排除——镜像副本是系统管理件非交付物。
+    assert!(GITIGNORE_CONTENT.contains(".board/"));
     assert!(GITIGNORE_CONTENT.contains(".gitignore"));
     // V1 基准必须还是旧形态（迁移比对基准不得漂移）。
     assert!(GITIGNORE_CONTENT_V1.contains("\n/docs/\n"));
     assert!(!GITIGNORE_CONTENT_V1.contains("__pycache__"));
+    // V2 基准 = v2 形态（垃圾段在场、无 .board/ 行——迁移比对基准不得漂移）。
+    assert!(GITIGNORE_CONTENT_V2.contains("__pycache__"));
+    assert!(GITIGNORE_CONTENT_V2.contains("/docs/plan.md"));
+    assert!(!GITIGNORE_CONTENT_V2.contains(".board/"));
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -311,6 +317,20 @@ fn ensure_scaffold_upgrades_stale_machine_gitignore_in_place() {
         std::fs::read_to_string(root.join(".gitignore")).unwrap(),
         GITIGNORE_CONTENT
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ensure_scaffold_upgrades_v2_machine_gitignore_to_v3() {
+    // v3（2026-12-17 .board/ 镜像区排除）：v2 机器形态存量原地升级，
+    // 迁移纪律与 V1 臂同款（逐字节相等才动，用户定制不动）。
+    let root = temp_root("gitignore-migrate-v2");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".gitignore"), GITIGNORE_CONTENT_V2).unwrap();
+    assert!(ensure_scaffold(&root, 1, "p", "active").unwrap());
+    let upgraded = std::fs::read_to_string(root.join(".gitignore")).unwrap();
+    assert_eq!(upgraded, GITIGNORE_CONTENT, "v2 机器内容必须原地升级为 v3");
+    assert!(upgraded.contains(".board/"), "升级后必须带 .board/ 排除行");
     let _ = std::fs::remove_dir_all(&root);
 }
 

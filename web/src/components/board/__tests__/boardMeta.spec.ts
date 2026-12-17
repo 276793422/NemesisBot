@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   isInternalOrigin,
+  reqDevStatusBadge,
   STOP_KIND_LABEL,
   stopKindLabel,
   SUGGESTED_ACTION_LABEL,
@@ -81,5 +82,76 @@ describe('挑战回路镜像表', () => {
   it('挑战系统建单 origin（challenge_amendment / ripple_reconcile）不亮外部徽标', () => {
     expect(isInternalOrigin('challenge_amendment')).toBe(true)
     expect(isInternalOrigin('ripple_reconcile')).toBe(true)
+  })
+})
+
+// BUG-C（2026-12-17 首单四缺陷）：requirement-dev 项目主徽标跟随 phase。
+// 项目 status 粗粒度（步骤 2 全程 pending_confirm），起草期间不再整段显示
+// 「待确认」，只有真到方案确认人工闸（phase=pending_confirm）才亮黄。
+describe('reqDevStatusBadge（requirement-dev 主徽标跟随 phase）', () => {
+  const reqdev = (over: Record<string, unknown>) => ({
+    project_type: 'requirement-dev',
+    status: 'pending_confirm',
+    phase: '',
+    ...over,
+  })
+
+  it('步骤 2 起草中显示「方案设计中」（蓝），不再冒充「待确认」', () => {
+    expect(reqDevStatusBadge(reqdev({ phase: 'drafting' }))).toEqual({
+      label: '方案设计中',
+      cls: 'badge-info',
+    })
+  })
+
+  it('phase=pending_confirm（人工确认闸在等）→「待确认」（黄）', () => {
+    expect(reqDevStatusBadge(reqdev({ phase: 'pending_confirm' }))).toEqual({
+      label: '待确认',
+      cls: 'badge-warning',
+    })
+  })
+
+  it('瞬时环节 identifying / acceptance_designing 各有专属徽标', () => {
+    expect(reqDevStatusBadge(reqdev({ phase: 'identifying' }))).toEqual({
+      label: '需求识别中',
+      cls: 'badge-info',
+    })
+    expect(reqDevStatusBadge(reqdev({ phase: 'acceptance_designing' }))).toEqual({
+      label: '验收设计中',
+      cls: 'badge-info',
+    })
+  })
+
+  it('步骤 4-8 执行推进段统一「推进中」（蓝）', () => {
+    for (const phase of ['planning', 'implementing', 'packaging', 'integrating', 'delivering']) {
+      expect(reqDevStatusBadge(reqdev({ phase })), phase).toEqual({
+        label: '推进中',
+        cls: 'badge-info',
+      })
+    }
+  })
+
+  it('phase=completed →「已完成」（绿）', () => {
+    expect(reqDevStatusBadge(reqdev({ phase: 'completed', status: 'completed' }))).toEqual({
+      label: '已完成',
+      cls: 'badge-success',
+    })
+  })
+
+  it('已归档旁路 → undefined（调用方回落「已归档」，不按 phase 演出进行中假象）', () => {
+    expect(
+      reqDevStatusBadge(reqdev({ phase: 'implementing', status: 'archived' })),
+    ).toBeUndefined()
+  })
+
+  it('非 requirement-dev / 无 phase / 未知 phase → undefined（回落现行 statusBadge）', () => {
+    // 默认类型项目不受影响
+    expect(reqDevStatusBadge({ project_type: 'default', status: 'active', phase: '' })).toBeUndefined()
+    // project_type 缺席（旧数据投影）
+    expect(reqDevStatusBadge({ status: 'active' })).toBeUndefined()
+    // v34 之前存量 requirement-dev 项目无 phase
+    expect(reqDevStatusBadge(reqdev({ phase: '' }))).toBeUndefined()
+    expect(reqDevStatusBadge(reqdev({ phase: null }))).toBeUndefined()
+    // 后端新增未知 phase → 原文兜底由调用方处理
+    expect(reqDevStatusBadge(reqdev({ phase: 'future_phase' }))).toBeUndefined()
   })
 })

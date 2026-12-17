@@ -220,6 +220,8 @@ pub const GITIGNORE_CONTENT: &str = concat!(
     "*.pyc\n",
     ".pytest_cache/\n",
     "node_modules/\n",
+    "# 派发镜像区（系统管理非交付物）：大文档需求文档镜像（.board/requirement.md）\n",
+    ".board/\n",
     ".gitignore\n",
 );
 
@@ -233,6 +235,26 @@ pub(crate) const GITIGNORE_CONTENT_V1: &str = concat!(
     "/timeline.jsonl\n",
     "/docs/\n",
     "/records/\n",
+    ".gitignore\n",
+);
+
+/// v2（垃圾段 + docs/ 收窄，2026-11-30 形态）：v2→v3 迁移臂的比对基准
+///（加 `.board/` 镜像区排除行，2026-12-17）。同 V1 纪律：仅精确迁移比对。
+pub(crate) const GITIGNORE_CONTENT_V2: &str = concat!(
+    "# nemesis-board 项目档案：投影文件可从 board.db 重建，不进版本库（goal B6）\n",
+    "# git 跟踪树 = 工作集（代码 + artifacts/ 交付物 + docs/ 交付文档）\n",
+    "/project.json\n",
+    "/timeline.jsonl\n",
+    "# 投影件精确排除（不整目录吞 docs/——其余 docs/ 交付文档属工作集）\n",
+    "/docs/plan.md\n",
+    "/docs/review/\n",
+    "/docs/summary.md\n",
+    "/records/\n",
+    "# 依赖任务运行垃圾：解释器缓存/包管理目录不进交付树\n",
+    "__pycache__/\n",
+    "*.pyc\n",
+    ".pytest_cache/\n",
+    "node_modules/\n",
     ".gitignore\n",
 );
 
@@ -290,14 +312,14 @@ pub fn ensure_scaffold(
         std::fs::write(&gitignore, GITIGNORE_CONTENT)
             .map_err(|e| format!("创建 .gitignore 失败: {e}"))?;
     } else {
-        // 精确迁移臂（修复4/5）：与旧版逐字节相等 = 机器产物（无用户
-        // 意志）→ 原地升级新内容（.gitignore 自身不入库，历史不改写）；
-        // 用户改过 → 原样保留 + 一次性提示（用户自行取舍——若要让垃圾
-        // 段/收窄生效需手工合并，或 `git rm --cached <已入库垃圾>` 一次性
-        // 清理存量）。
-        let stale = std::fs::read(&gitignore)
-            .map(|b| b == GITIGNORE_CONTENT_V1.as_bytes())
-            .unwrap_or(false);
+        // 精确迁移臂（修复4/5；v3 2026-12-17 加 .board/ 镜像区）：与任一
+        // 旧机器版本逐字节相等 = 机器产物（无用户意志）→ 原地升级新内容
+        //（.gitignore 自身不入库，历史不改写）；用户改过 → 原样保留 +
+        // 一次性提示（用户自行取舍——若要让垃圾段/收窄生效需手工合并，或
+        // `git rm --cached <已入库垃圾>` 一次性清理存量）。
+        let bytes = std::fs::read(&gitignore).unwrap_or_default();
+        let stale =
+            bytes == GITIGNORE_CONTENT_V1.as_bytes() || bytes == GITIGNORE_CONTENT_V2.as_bytes();
         if stale {
             std::fs::write(&gitignore, GITIGNORE_CONTENT)
                 .map_err(|e| format!("升级 .gitignore 失败: {e}"))?;

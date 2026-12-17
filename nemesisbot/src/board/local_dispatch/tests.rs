@@ -150,6 +150,111 @@ fn capture_on_non_git_dir_is_false() {
     assert!(db.delivery_by_key("loc-cap-2:branch").unwrap().is_none());
 }
 
+/// 需求文档镜像不进交付变更面（BUG-B 镜像派发侧的捕获前提，2026-12-17
+/// 补修）：镜像由派发侧在**钉基线之后**写进执行根
+///（`code/.board/requirement.md`，v3 .gitignore 排除行 `.board/`），
+/// 交付捕获（影子库写树 vs 基线 tree diff）与卫生闸都不得把它当成
+/// worker 的新增交付物——否则架构师交付清单混入 16KB+ 非交付内容；
+/// 真实改动（code/src/main.rs）必须照常入清单。
+#[test]
+fn requirement_doc_mirror_is_not_captured_as_delivery_change() {
+    let proj = tempfile::tempdir().unwrap();
+    let root = proj.path();
+    std::fs::create_dir_all(root.join("code")).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(
+        root.join(".gitignore"),
+        nemesis_board::archive::GITIGNORE_CONTENT,
+    )
+    .unwrap();
+    std::fs::write(root.join("code/README.md"), "# code/\n").unwrap();
+    std::fs::write(root.join("docs/requirement.md"), "# 需求\n\n正文。\n").unwrap();
+
+    // 基线：显式 add 种子件（对应真实项目首 commit_worktree 落定的跟踪
+    // 树形态——.gitignore 自身被排除不入树）。
+    git2::Repository::init(root).unwrap();
+    let baseline = {
+        let repo = git2::Repository::open(root).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("code/README.md")).unwrap();
+        index.add_path(Path::new("docs/requirement.md")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("t", "t@t").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "seed", &tree, &[])
+            .unwrap()
+            .to_string()
+    };
+
+    // 派发侧镜像（钉基线后写进执行根）+ agent 真实改动。
+    std::fs::create_dir_all(root.join("code/.board")).unwrap();
+    std::fs::write(
+        root.join("code/.board/requirement.md"),
+        "需求文档镜像正文（系统管理非交付物）\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("code/src")).unwrap();
+    std::fs::write(root.join("code/src/main.rs"), "fn main() {}\n").unwrap();
+
+    // 卫生闸先扫（与生产同序：capture 前）：镜像与真实改动都不得被隔离。
+    let q = tempfile::tempdir().unwrap();
+    let report =
+        crate::delivery::delivery_hygiene::sweep_changed_bot_state(root, &baseline, q.path());
+    assert!(
+        report.is_empty(),
+        "卫生闸不得触碰镜像或真实改动：moved={:?} failed={:?}",
+        report.moved,
+        report.failed
+    );
+
+    let ws = tempfile::tempdir().unwrap();
+    let db = nemesis_taskstore::TaskDb::open(&nemesis_path::resolve_tasks_db_path_in_workspace(
+        ws.path(),
+    ))
+    .expect("临时 workspace TaskDb 打开");
+    let ok = capture_and_record_local_delivery(
+        Some(&db),
+        root,
+        ws.path(),
+        "loc-mirror-1",
+        "node-self",
+        &baseline,
+        #[cfg(feature = "security")]
+        None,
+    );
+    assert!(ok, "捕获 + 落账应成功");
+
+    let record = db
+        .delivery_by_key("loc-mirror-1:branch")
+        .expect("账本查询")
+        .expect("deliveries 表应有 {task_id}:branch 键");
+    let payload = &record.payload;
+    let files: Vec<String> = payload
+        .get("files")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|f| f.get("path").and_then(|p| p.as_str()))
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        files.iter().any(|p| p.contains("code/src/main.rs")),
+        "真实改动必须入交付清单：{files:?}"
+    );
+    assert!(
+        files.iter().all(|p| !p.contains(".board/")),
+        "镜像不得计入交付清单：{files:?}"
+    );
+    let patch = payload.get("patch").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(patch.contains("fn main"), "patch 应含真实改动");
+    assert!(
+        !patch.contains("需求文档镜像正文"),
+        "patch 不得混入镜像内容"
+    );
+}
+
 /// 会话键形态回归锁（usage 记账锚）：`board_dispatch/{task_id}` 必须
 /// 是**斜杠形态**——`aggregate_session_usage_by_task` 以 `LIKE '%/{task_id}'
 /// ESCAPE '\'` 后缀匹配聚合 token 回传预算维；冒号形态（旧总线形态
@@ -407,3 +512,150 @@ fn board_store_absent_refuses_dispatch_not_moderator_fallback() {
 // Fix 1 回归锁（占位回复误判）与 Lagged 记账锁已随总线捕获路径退役
 //（B2：本地档改任务级独立 loop 直驱，不再上总线捕获回复）——接收链
 // 语义由 `run_detached` 的 Done 提取替代，无需捕获面。
+
+// =========================================================================
+// 大文档需求镜像（需求开发 BUG-B 自读接口·派发侧）
+// =========================================================================
+
+use crate::board::orchestration::requirement_dev::draft::{
+    REQUIREMENT_DOC_MIRROR_REL, REQUIREMENT_DOC_PATH_NOTE_TITLE,
+};
+
+#[test]
+fn mirror_small_or_absent_requirement_doc_is_noop() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("proj");
+    std::fs::create_dir_all(repo.join("code")).unwrap();
+    let exec_root = repo.join("code");
+
+    // 文档缺席：Ok 无镜像。
+    assert!(mirror_requirement_doc(&repo, &exec_root).is_none());
+    assert!(!exec_root.join(REQUIREMENT_DOC_MIRROR_REL).exists());
+
+    // 小文档（≤16KB）：不镜像（全文注入路线，无需自读）。
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    std::fs::write(repo.join("docs").join("requirement.md"), "# small\nbody\n").unwrap();
+    assert!(mirror_requirement_doc(&repo, &exec_root).is_none());
+    assert!(!exec_root.join(REQUIREMENT_DOC_MIRROR_REL).exists());
+}
+
+#[test]
+fn mirror_over_cap_requirement_doc_copies_into_exec_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("proj");
+    std::fs::create_dir_all(repo.join("code")).unwrap();
+    let exec_root = repo.join("code");
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    let mut body = String::from("# 大文档\n");
+    while body.len() <= 16 * 1024 {
+        body.push_str("填充内容用于推过注入上限。\n");
+    }
+    std::fs::write(repo.join("docs").join("requirement.md"), &body).unwrap();
+
+    // code/ 在场臂：镜像 + 路径注记（覆盖式指引——任务描述导引段第一路径
+    // `docs/requirement.md` 是项目目录根相对，本执行根围栏外读不到，注记
+    // 改指执行根内镜像副本；注记标题与导引段引用同源常量，模型对得上）。
+    let note = mirror_requirement_doc(&repo, &exec_root)
+        .expect("code/ 执行根 + 超限文档：镜像成功必须返回路径注记");
+    assert!(
+        note.contains(REQUIREMENT_DOC_PATH_NOTE_TITLE),
+        "注记标题与导引段引用同源: {note}"
+    );
+    assert!(
+        note.contains(REQUIREMENT_DOC_MIRROR_REL),
+        "注记指向执行根内镜像副本路径: {note}"
+    );
+    assert!(
+        note.contains("code/ 子目录"),
+        "注记明说本执行根是 code/（原路径不适用的原因）: {note}"
+    );
+    assert!(
+        !note.contains("需求文档镜像失败"),
+        "镜像成功臂不得带失败注记: {note}"
+    );
+    assert!(
+        !note.contains("# 大文档"),
+        "镜像成功臂注记不含正文（正文走镜像文件自读）"
+    );
+    let mirrored = std::fs::read_to_string(exec_root.join(REQUIREMENT_DOC_MIRROR_REL)).unwrap();
+    assert_eq!(mirrored, body, "镜像副本与原文逐字节一致");
+
+    // 执行根 = 项目目录臂（code/ 缺席回落）：原文就在围栏内——不镜像
+    // 不注记（导引段第一路径直接成立，prompt 字节不变）。
+    assert!(
+        mirror_requirement_doc(&repo, &repo).is_none(),
+        "执行根 = 项目目录：原文围栏内可达，不产生注记"
+    );
+    assert!(
+        !repo.join(REQUIREMENT_DOC_MIRROR_REL).exists(),
+        "执行根 = 项目目录：不留镜像文件（无注记指向它 = 无人读的死文件）"
+    );
+}
+
+#[test]
+fn mirror_skipped_when_exec_root_is_project_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("proj");
+    // 旧平铺项目：无 code/，执行根 = 项目目录。
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    let mut body = String::from("# 大文档\n");
+    while body.len() <= 16 * 1024 {
+        body.push_str("填充内容用于推过注入上限。\n");
+    }
+    std::fs::write(repo.join("docs").join("requirement.md"), &body).unwrap();
+
+    // 裁决键 = exec_root == repo_dir（与 board_execution_root 同源派生：
+    // 回落臂 exec_root 是 target.clone()）。
+    assert!(
+        mirror_requirement_doc(&repo, &repo).is_none(),
+        "执行根 = 项目目录：不镜像不注记"
+    );
+    assert!(
+        !repo.join(".board").exists(),
+        "不得在项目目录创建 .board/ 镜像"
+    );
+    // 原文不动。
+    assert_eq!(
+        std::fs::read_to_string(repo.join("docs").join("requirement.md")).unwrap(),
+        body
+    );
+}
+
+#[test]
+fn mirror_failure_degrades_to_truncated_fulltext_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("proj");
+    // 目标路径是一个文件（create_dir_all 必败）→ 镜像失败臂。
+    let exec_root = dir.path().join("blocker");
+    std::fs::write(&exec_root, b"not a dir").unwrap();
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    let mut body = String::from("# 大文档\n");
+    while body.len() <= 64 * 1024 {
+        body.push_str("填充内容用于推过注入上限。\n");
+    }
+    std::fs::write(repo.join("docs").join("requirement.md"), &body).unwrap();
+
+    let fallback = mirror_requirement_doc(&repo, &exec_root).expect("镜像失败必须有降级段");
+    assert!(
+        fallback.contains("需求文档镜像失败"),
+        "带失败原因注记: {fallback}"
+    );
+    // 降级段与镜像成功注记挂同一标题：任务描述导引段只说「以任务卡顶部
+    // 的『需求文档路径注记』为准」——两臂标题对不上 = 指引落空。
+    assert!(
+        fallback.contains(REQUIREMENT_DOC_PATH_NOTE_TITLE),
+        "降级段标题与导引段引用同源: {fallback}"
+    );
+    assert!(
+        fallback.contains("code/ 子目录"),
+        "降级段明说原路径 docs/requirement.md 在执行根围栏外: {fallback}"
+    );
+    assert!(
+        fallback.contains("# 大文档"),
+        "降级段带截断全文（信息可用性保底）"
+    );
+    assert!(
+        fallback.len() < body.len() / 2,
+        "降级段是截断形态（16KB 上限），非全量"
+    );
+}
