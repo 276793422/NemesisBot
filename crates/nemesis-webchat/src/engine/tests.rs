@@ -308,3 +308,27 @@ hint = "请先登录"
     assert_eq!(brief.default_variant, "", "单变体站点缺省变体投影恒空串");
     assert_eq!(brief.model_ids, vec!["webchat/single".to_string()]);
 }
+
+#[test]
+fn eval_failure_classifies_upstream_bug20261218_003() {
+    // 求值失败必须归 Upstream(502) 族而非 Internal(500)：error.rs 分类学
+    // 明列「求值异常」属 CDP 瞬时故障族；进程内 provider 的 Upstream→
+    // Unknown 不可重试特例（非幂等 turn 防重复发送根修）依赖此分类罩住
+    // 后发送期求值熔断——旧 inline internal 分类让该路径落 500 Overloaded
+    // 可重试 → agent loop 重试 = 站点重复发送。回退到 internal 此钉即红。
+    let e = super::eval_failure("CDP session closed");
+    assert_eq!(
+        e.kind,
+        crate::error::ErrorKind::Upstream,
+        "求值失败属 Upstream 族"
+    );
+    assert_eq!(e.kind.status(), 502);
+    assert!(
+        e.message.starts_with("evaluate: "),
+        "reason 前缀保持现场（provider 侧 Unknown 投影携带原因直达用户）"
+    );
+    // 对照：真 Internal 面（spawn 后不变式违例族）不受本修复影响。
+    let internal = crate::error::WebChatError::internal("DevToolsActivePort 缺失");
+    assert_eq!(internal.kind, crate::error::ErrorKind::Internal);
+    assert_eq!(internal.kind.status(), 500);
+}

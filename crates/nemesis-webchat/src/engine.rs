@@ -1021,6 +1021,18 @@ async fn eval_js(rt: &mut Runtime, target: &str, expression: &str) -> Result<Str
     }
 }
 
+/// CDP 求值失败的错误分类（单一真相源）。BUG-20261218-003：此前 inline
+/// `WebChatError::internal`（500 api_error）违背 error.rs 分类学——「求值
+/// 异常」明列 502 Upstream 族（CDP/导航/求值、tab 丢失）。后果：进程内
+/// provider 的 Upstream→Unknown 不可重试特例（map_err 非幂等 turn 防重复
+/// 发送根修，2026-12-11）罩不住 Internal 类——后发送期求值熔断（3 连败
+/// 熔断在 send 生效确认之后）落 500 Overloaded 可重试 → agent loop 重试 =
+/// 重跑注入+发送，站点重复发送，正是该根修要消灭的危害。收在命名构造点
+/// 供回归钉。
+fn eval_failure(e: impl std::fmt::Display) -> WebChatError {
+    WebChatError::upstream(format!("evaluate: {e}"))
+}
+
 async fn eval_via(rt: &Runtime, sid: &str, expression: &str) -> Result<String, WebChatError> {
     let res = rt
         .conn
@@ -1031,7 +1043,7 @@ async fn eval_via(rt: &Runtime, sid: &str, expression: &str) -> Result<String, W
             Duration::from_secs(10),
         )
         .await
-        .map_err(|e| WebChatError::internal(format!("evaluate: {e}")))?;
+        .map_err(eval_failure)?;
     if let Some(exc) = res.pointer("/exceptionDetails")
         && !exc.is_null()
     {
