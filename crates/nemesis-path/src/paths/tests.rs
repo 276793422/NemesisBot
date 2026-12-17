@@ -3089,6 +3089,14 @@ fn test_workspace_ignored_dirs_extended_entries() {
     assert!(is_workspace_ignored(
         &PathBuf::from("BOARD-PROJECTS").join("x")
     ));
+    // BUG-20261218-010：派发镜像区（`.board/requirement.md` 需求文档镜像，
+    // 系统管理非交付物）整树忽略——捕获侧排除不得依赖项目 .gitignore 配合。
+    assert!(is_workspace_ignored(
+        &PathBuf::from(".board").join("requirement.md")
+    ));
+    assert!(is_workspace_ignored(
+        &PathBuf::from("code").join(".board").join("requirement.md")
+    ));
     // 普通源文件不受牵连（名字只是组件匹配，不吃前缀）。
     assert!(!is_workspace_ignored(&PathBuf::from("src/main.rs")));
     assert!(!is_workspace_ignored(&PathBuf::from("binlib.rs")));

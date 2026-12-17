@@ -255,6 +255,92 @@ fn requirement_doc_mirror_is_not_captured_as_delivery_change() {
     );
 }
 
+/// BUG-20261218-010：镜像排除不得依赖项目 `.gitignore` 配合——存量项目
+/// （2026-11-30~12-17 机器形态 gitignore 无 `.board/` 行，`ensure_scaffold`
+/// 只在 create 跑不回补）与用户改过 gitignore 的项目，捕获侧必须自己
+/// 排除 `.board/`（写树回调经 `is_workspace_ignored` 表命中）。夹具故意
+/// 不写 `.gitignore`：排除纯来自捕获侧即通过。
+#[test]
+fn mirror_excluded_from_delivery_without_gitignore_cooperation() {
+    let proj = tempfile::tempdir().unwrap();
+    let root = proj.path();
+    std::fs::create_dir_all(root.join("code")).unwrap();
+    std::fs::create_dir_all(root.join("code/.board")).unwrap();
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(
+        root.join("code/.board/requirement.md"),
+        "需求文档镜像正文（系统管理非交付物）\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("code/README.md"), "# code/\n").unwrap();
+    std::fs::write(root.join("docs/requirement.md"), "# 需求\n\n正文。\n").unwrap();
+
+    git2::Repository::init(root).unwrap();
+    let baseline = {
+        let repo = git2::Repository::open(root).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("code/README.md")).unwrap();
+        index.add_path(Path::new("docs/requirement.md")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("t", "t@t").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "seed", &tree, &[])
+            .unwrap()
+            .to_string()
+    };
+
+    // agent 真实改动（镜像旁）。
+    std::fs::create_dir_all(root.join("code/src")).unwrap();
+    std::fs::write(root.join("code/src/main.rs"), "fn main() {}\n").unwrap();
+
+    let ws = tempfile::tempdir().unwrap();
+    let db = nemesis_taskstore::TaskDb::open(&nemesis_path::resolve_tasks_db_path_in_workspace(
+        ws.path(),
+    ))
+    .expect("临时 workspace TaskDb 打开");
+    let ok = capture_and_record_local_delivery(
+        Some(&db),
+        root,
+        ws.path(),
+        "loc-mirror-2",
+        "node-self",
+        &baseline,
+        #[cfg(feature = "security")]
+        None,
+    );
+    assert!(ok, "捕获 + 落账应成功");
+
+    let record = db
+        .delivery_by_key("loc-mirror-2:branch")
+        .expect("账本查询")
+        .expect("deliveries 表应有 {task_id}:branch 键");
+    let payload = &record.payload;
+    let files: Vec<String> = payload
+        .get("files")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|f| f.get("path").and_then(|p| p.as_str()))
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        files.iter().any(|p| p.contains("code/src/main.rs")),
+        "真实改动必须入交付清单：{files:?}"
+    );
+    assert!(
+        files.iter().all(|p| !p.contains(".board/")),
+        "无 gitignore 配合时镜像也不得计入交付清单：{files:?}"
+    );
+    let patch = payload.get("patch").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(patch.contains("fn main"), "patch 应含真实改动");
+    assert!(
+        !patch.contains("需求文档镜像正文"),
+        "无 gitignore 配合时 patch 不得混入镜像内容"
+    );
+}
+
 /// 会话键形态回归锁（usage 记账锚）：`board_dispatch/{task_id}` 必须
 /// 是**斜杠形态**——`aggregate_session_usage_by_task` 以 `LIKE '%/{task_id}'
 /// ESCAPE '\'` 后缀匹配聚合 token 回传预算维；冒号形态（旧总线形态

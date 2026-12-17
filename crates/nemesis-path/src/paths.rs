@@ -1334,6 +1334,10 @@ pub const WORKSPACE_IGNORED_DIRS: &[&str] = &[
     // 同款整树忽略。
     "sessions",
     "state",
+    // BUG-20261218-010：看板派发镜像区（`.board/requirement.md` 需求文档
+    // 镜像，系统管理非交付物）——交付捕获/快照排除不得依赖项目
+    // .gitignore 配合（存量项目无 `.board/` 行）。
+    ".board",
 ];
 
 /// 文件扩展名忽略（如 `*.jsonl` 会话流水、sqlite 主/侧车文件）。
