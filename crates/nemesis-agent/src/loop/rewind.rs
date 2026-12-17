@@ -767,6 +767,12 @@ impl AgentLoop {
         // 成功路径恒空（失败走上方 blocked 提前返回）——字段保留为响应形状
         // 稳定性（前端/工具可统一读取）。
         let restore_failures: Vec<(String, String)> = Vec::new();
+        // 部分退役窗口的未回滚路径（BUG-20261217-017；机读面，note 的人读
+        // 镜像）。file_restore 语义 = 恢复**程度**（applied 全量 / partial
+        // 部分 / skipped 未做），blocked 与否描述**推进**——partial 在 IO
+        // 失败臂伴随 blocked=true（零推进可重试），在退役臂不伴随（结构性
+        // 无基线，与 110 号 skip 同款「截断照常、恢复诚实」处理）。
+        let mut retired_paths: Vec<String> = Vec::new();
         let mut written: Vec<String> = Vec::new();
         let mut deleted: Vec<String> = Vec::new();
         if let (Some(t), Some(cp)) = (restore_turn, self.attached_checkpoint()) {
@@ -792,7 +798,86 @@ impl AgentLoop {
                     // 不在这里做——退役必须以「全部持久化提交成功」为前提，否则
                     // jsonl 写回失败 = 文件已恢复 + 回退锚已没 + 文案谎称「原会
                     // 话完好」的三输态。移到步骤 2 成功之后（2b）。
+                    // BUG-20261217-017：**部分**退役窗口诚实化——窗口条目非空
+                    // 但被回退区间内有 turn 的封印已随更早回退退役（redo 不重建
+                    // 索引）时，该 turn 声明的路径无基线可回滚、不在 written/
+                    // deleted 里。照盖「applied」戳 = 110 号「谎称已恢复」的部分
+                    // 形态（实盘留孤儿修改态却自称全量回滚——全量态回执 seen：
+                    // b 回滚 a 留 v2，终点态不对应任何历史时点）。探针存活条目
+                    // turn 集（仅 JSON 后端——git 后端树恢复整树覆盖，退役条目
+                    // 的路径也在 checkout 差异里恒被 written 收编），未覆盖路径
+                    // 降级 partial + note 点名 + retired_paths 机读；redo 前向
+                    // 恢复走 forward_files（undo 前实况字节，含退役 turn 声明
+                    // 路径），不受退役影响。
                     file_restore = "applied";
+                    if cp.backend() == crate::checkpoint::CheckpointBackend::Json {
+                        let markers: Vec<usize> = removed
+                            .iter()
+                            .filter_map(|r| {
+                                r.get("checkpoint_turn")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|v| v as usize)
+                            })
+                            .collect();
+                        if !markers.is_empty() {
+                            let present = cp.sealed_turns_present(&markers, Some(session_key));
+                            let restored_rels: std::collections::HashSet<String> = written
+                                .iter()
+                                .chain(deleted.iter())
+                                .filter_map(|p| cp.repo_relative_path(p))
+                                .collect();
+                            // 声明归属按 **turn 组** 跟踪：生产形态 marker 只
+                            // 戳 user 行（轮 begin），file_changes 只随 assistant
+                            // 行（marker=None）——实机复驱第一版按「行自身
+                            // marker」分组把声明全归了无标记行而漏探（fixture
+                            // 给 assistant 行带 Some(n) 与生产不符的教训）。
+                            // 无标记行继承最近一次 user 行的组；组标记前出现
+                            // 的声明（理论不可达：cut 恒落轮首）跳过。
+                            let mut group_turn: Option<usize> = None;
+                            for r in &removed {
+                                if let Some(t) = r
+                                    .get("checkpoint_turn")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|v| v as usize)
+                                {
+                                    group_turn = Some(t);
+                                }
+                                let Some(turn_id) = group_turn else {
+                                    continue;
+                                };
+                                if present.contains(&turn_id) {
+                                    continue;
+                                }
+                                let Some(fcs) = r.get("file_changes").and_then(|v| v.as_array())
+                                else {
+                                    continue;
+                                };
+                                for fc in fcs {
+                                    let Some(raw) = fc.get("path").and_then(|v| v.as_str()) else {
+                                        continue;
+                                    };
+                                    let Some(rel) = cp.repo_relative_path(raw) else {
+                                        continue;
+                                    };
+                                    if !restored_rels.contains(&rel)
+                                        && !retired_paths.contains(&rel)
+                                    {
+                                        retired_paths.push(rel);
+                                    }
+                                }
+                            }
+                            if !retired_paths.is_empty() {
+                                file_restore = "partial";
+                                file_note = Some(format!(
+                                    "以下路径的 checkpoint 基线已随更早的回退退役，本次未能回滚（对话截断照常；redo 的前向恢复不受影响）：{}",
+                                    retired_paths.join("、")
+                                ));
+                                warn!(
+                                    "[AgentLoop] rewind 部分退役窗口降级 partial：session={session_key} 未回滚路径={retired_paths:?}"
+                                );
+                            }
+                        }
+                    }
                 }
             } else {
                 let partial = !report.written.is_empty() || !report.deleted.is_empty();
@@ -990,6 +1075,9 @@ impl AgentLoop {
             "restore_turn": restore_turn,
             "file_restore": file_restore,
             "file_restore_note": file_note,
+            // BUG-20261217-017：部分退役窗口未回滚路径（file_restore=partial
+            // 时非空；applied/skipped 恒空——skipped 的根因在 file_restore_note）。
+            "retired_paths": retired_paths,
             "restored_files": { "written": written, "deleted": deleted },
             "restore_failures": restore_failures.iter().map(|(p, e)| {
                 serde_json::json!({ "path": p, "error": e })

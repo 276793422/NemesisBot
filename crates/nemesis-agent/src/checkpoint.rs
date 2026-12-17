@@ -2067,6 +2067,31 @@ impl CheckpointStore {
     ///
     /// 其余语义（git 全树 diff 恢复 / 失败分明 / 零条目诚实信号）与全局版
     /// 一致；`rewind_session = None` 时逐字节等于旧 `restore_code`。
+    /// 回退窗口退役覆盖探针（BUG-20261217-017）：给定 jsonl 被回退行携带
+    /// 的 checkpoint_turn 标记集，返回其中**仍有存活条目**（done ∪ cur
+    /// 桶，会话收窄同 `restore_code_scoped`）的子集。缺席者 = 封印已随更
+    /// 早回退退役（redo 不重建索引）或从未封印——该 turn 声明的路径无基
+    /// 线可回滚，rewind 编排据此把回执诚实降级 partial（照盖「applied」
+    /// 戳 = BUG-20261112-110 的部分形态：谎称全量回滚、实盘留孤儿修改态）。
+    pub fn sealed_turns_present(
+        &self,
+        turns: &[usize],
+        rewind_session: Option<&str>,
+    ) -> std::collections::HashSet<usize> {
+        let guard = self.inner.lock();
+        turns
+            .iter()
+            .filter(|t| {
+                guard
+                    .done
+                    .iter()
+                    .chain(guard.cur.values())
+                    .any(|c| c.turn == **t && !is_other_session(&c.session, rewind_session))
+            })
+            .copied()
+            .collect()
+    }
+
     pub async fn restore_code_scoped(
         &self,
         from_turn: usize,
