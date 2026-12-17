@@ -68,9 +68,9 @@ const CANDIDATE_CAP: usize = 32;
 /// 差分报告页数上限（超出截断注记）。
 #[cfg(windows)]
 const DIFF_PAGE_CAP: usize = 64;
-/// 快照保留（TTL 7 天 / 最多 8 份）。
-#[cfg(windows)]
-const SNAP_TTL: std::time::Duration = std::time::Duration::from_secs(7 * 86400);
+/// 快照保留缺省秒数（30 天 = config `ziwei.snapshots_ttl_days` 出厂缺省，
+/// 决议 3；gateway 装配期以 config 值覆盖。最多 8 份见 SNAP_MAX_KEPT）。
+const DEFAULT_SNAPSHOT_TTL_SECS: u64 = 30 * 86_400;
 #[cfg(windows)]
 const SNAP_MAX_KEPT: usize = 8;
 
@@ -162,13 +162,29 @@ struct SetupState {
 /// 配置期向导管理器（gateway 装配一个全局实例；CLI/bridge 经全局槽访问）。
 pub struct SetupManager {
     state: Mutex<Option<SetupState>>,
+    /// 快照保留 TTL 秒（BUG-20261218-011：config `ziwei.snapshots_ttl_days`
+    /// 装配期注入；缺省 30 天出厂缺省对齐——此前硬编码 7 天与声明值脱钩）。
+    snapshot_ttl_secs: std::sync::atomic::AtomicU64,
 }
 
 impl SetupManager {
     pub fn new() -> SetupManager {
         SetupManager {
             state: Mutex::new(None),
+            snapshot_ttl_secs: std::sync::atomic::AtomicU64::new(DEFAULT_SNAPSHOT_TTL_SECS),
         }
+    }
+
+    /// 注入快照保留 TTL（gateway 装配期从 `ziwei.snapshots_ttl_days` 换算）。
+    pub fn set_snapshot_ttl_secs(&self, secs: u64) {
+        self.snapshot_ttl_secs
+            .store(secs, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 当前快照保留 TTL（状态/调试面）。
+    pub fn snapshot_ttl_secs(&self) -> u64 {
+        self.snapshot_ttl_secs
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 当前活跃 draft 状态（status 面；无 = None）。
@@ -531,7 +547,10 @@ impl SetupManager {
             let dir = store
                 .save(&meta, &headers, &blobs, ts)
                 .map_err(|e| e.to_string())?;
-            let sweep = store.sweep(SNAP_TTL, SNAP_MAX_KEPT);
+            let sweep = store.sweep(
+                std::time::Duration::from_secs(self.snapshot_ttl_secs()),
+                SNAP_MAX_KEPT,
+            );
             tracing::info!(
                 "[ziwei][setup] 快照落盘 {}（{} 节，清扫 expired={} kept={}）",
                 dir.display(),

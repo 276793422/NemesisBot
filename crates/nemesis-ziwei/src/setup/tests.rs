@@ -2315,3 +2315,17 @@ async fn read_addr_on_link_times_out_and_poisons_link() {
     client.abort();
     let _ = client.await;
 }
+
+// ── 快照保留 TTL（BUG-20261218-011）────────────────────────────────────
+
+#[test]
+fn snapshot_ttl_defaults_to_config_default_and_is_settable() {
+    // 缺省 = config `ziwei.snapshots_ttl_days` 出厂缺省 30 天（决议 3）——
+    // 此前 sweep 硬编码 7 天与声明值脱钩（config 全链零消费）。
+    let mgr = SetupManager::new();
+    assert_eq!(mgr.snapshot_ttl_secs(), 30 * 86_400);
+
+    // gateway 装配期注入 config 值（ctx.rs 按 days*86400 换算传入）。
+    mgr.set_snapshot_ttl_secs(90 * 86_400);
+    assert_eq!(mgr.snapshot_ttl_secs(), 90 * 86_400);
+}

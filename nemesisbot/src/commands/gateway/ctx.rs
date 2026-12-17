@@ -979,6 +979,11 @@ impl GatewayCtx {
                     zcfg.payload_dir.clone(),
                     zcfg.max_sessions,
                 ));
+                // BUG-20261218-011：配置期快照保留接 config（0 = 按 runs 侧
+                // 同款下限钳 1 天）——此前 setup 硬编码 7 天，
+                // ziwei.snapshots_ttl_days 全链零消费（声明 30 天不生效）。
+                nemesis_ziwei::setup::global()
+                    .set_snapshot_ttl_secs(u64::from(zcfg.snapshots_ttl_days.max(1)) * 86_400);
                 // .3：报警事件汇 → bus 出站（【紫微系统】前缀；web 通道推
                 // Dashboard，其余在线通道同源可）。出站在 gateway 侧——
                 // nemesis-ziwei 不依赖 bus（窄门面纪律）。

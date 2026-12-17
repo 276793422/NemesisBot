@@ -52,6 +52,8 @@ pub struct ZiweiConfig {
     /// 总闸（false 默认：全部命令诚实拒绝）。
     pub enabled: bool,
     /// exe 路径/sha256 白名单；空 = 仅配置期可附加（使用期附加全弹卡）。
+    /// **已知未接线**（BUG-20261218-011 横扫发现：全仓零消费，白名单语义
+    /// 未实现；保留键位待用户裁决实现或删键——先例 security.rs 死键恢复区）。
     #[serde(default)]
     pub allowed_targets: Vec<String>,
     /// payload DLL 落位目录（None = `<workspace>/tools/ziwei/`，bot 内嵌
