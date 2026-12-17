@@ -8,6 +8,9 @@
 //! - `crl_entries`(dim, value, revoked_at, reason)
 //! - `trusted_keys`(key_fp, status, not_after)
 //! - `audit`(id, timestamp, action, operator, dim, value, reason, detail)
+//! - `users`(token, name, publisher, active, created_at, issuer_name)
+//! - `issuers`(name, issuer_sk, issuer_pub, issuer_cert, chain, created_at)
+//! - `signatures`(sig_hash, key_fp, publisher, signed_at, content_hash, user_name, issuer_name, registered_at)
 
 use anyhow::{Result, anyhow};
 use nemesis_verify::{Crl, CrlEntry, KeyStatus, RevDim, TrustedKey, TrustedKeyList};

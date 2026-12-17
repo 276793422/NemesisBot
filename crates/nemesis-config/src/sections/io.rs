@@ -1108,11 +1108,21 @@ pub fn save_skills_config(path: &Path, cfg: &SkillsFullConfig) -> Result<()> {
 /// 切片安全（`~x` 无斜杠仍按字面量，多字节 panic 面与 paths::expand_home
 /// 同源已封）。
 pub fn expand_tilde(path: &str) -> PathBuf {
+    expand_tilde_with_home(path, dirs::home_dir().as_deref())
+}
+
+/// [`expand_tilde`] 的 home 注入变体（逻辑本体，expand_tilde 薄委托；
+/// BUG-20261218-002）：`~`/`~/`/`~\` 前缀 + home 在场才展开，home 缺席按
+/// 原文返回。注入点服务于 nemesis-mcp 自引用闸 tilde 臂的回归测试——
+/// dirs 6.0 Windows 走 SHGetKnownFolderPath 不读 USERPROFILE，env 操作
+/// 无法重定向真实 home，测试经 Some(临时目录) 布形态、生产传
+/// `dirs::home_dir().as_deref()`（与本函数内部同源）。
+pub fn expand_tilde_with_home(path: &str, home: Option<&std::path::Path>) -> PathBuf {
     if (path.starts_with("~/") || path.starts_with("~\\") || path == "~")
-        && let Some(home) = dirs::home_dir()
+        && let Some(home) = home
     {
         if path == "~" {
-            return home;
+            return home.to_path_buf();
         }
         return home.join(&path[2..]);
     }

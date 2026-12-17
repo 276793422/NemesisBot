@@ -650,6 +650,22 @@ async fn admin_create_user_default_and_missing_issuer() {
     assert_eq!(u.name, "dave");
     assert_eq!(u.publisher.as_deref(), Some("dave-pub"));
     assert_eq!(u.issuer_name, "default");
+    // 审计留痕（BUG-20261217-025 回归钉：user_create 必须入审计链；token 不入审计）。
+    {
+        let Json(audit) = get_audit(State(state.clone()), admin_headers())
+            .await
+            .unwrap();
+        let hit = audit
+            .iter()
+            .find(|a| a.action == "user_create")
+            .expect("audit record for user_create");
+        assert_eq!(hit.value.as_deref(), Some("dave"));
+        assert_eq!(
+            hit.detail.as_deref(),
+            Some("issuer=default, publisher=dave-pub"),
+            "detail 记 issuer/publisher 归属（非 token）"
+        );
+    }
     // 不存在的发行方 → 400
     let (code, msg) = admin_create_user(
         State(state.clone()),
@@ -686,6 +702,13 @@ async fn admin_create_user_default_and_missing_issuer() {
     .await
     .unwrap();
     assert_eq!(v2["issuer_name"], "acme");
+    // 无 publisher → detail 无 publisher 段（BUG-20261217-025 两形态钉）。
+    let Json(audit2) = get_audit(State(state), admin_headers()).await.unwrap();
+    let eve = audit2
+        .iter()
+        .find(|a| a.action == "user_create" && a.value.as_deref() == Some("eve"))
+        .expect("audit record for eve");
+    assert_eq!(eve.detail.as_deref(), Some("issuer=acme"));
 }
 
 #[tokio::test]

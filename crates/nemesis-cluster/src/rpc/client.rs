@@ -489,6 +489,14 @@ impl RpcClient {
         self.roaming_pool.set_terminal_token(token);
     }
 
+    /// 注入本节点身份给漫游会话池（BUG-20261217-022：心跳 ping 帧携带
+    /// 真实 from/to 过服务端 dispatch 顶部 076 结构校验——空 from 帧恒被
+    /// 拒绝）。装配期调用，约定在 `set_roaming_dialer`（心跳循环 spawn
+    /// 触发点）之前到达。
+    pub fn set_roaming_node_id(&self, node_id: &str) {
+        self.roaming_pool.set_node_id(node_id);
+    }
+
     /// b：注入 mandate 签名器（gateway 装配期；重复调用 = 覆盖）。
     pub fn set_mandate_signer(&self, signer: Arc<crate::roaming::mandate::MandateSigner>) {
         *self.mandate_signer.write() = Some(signer);

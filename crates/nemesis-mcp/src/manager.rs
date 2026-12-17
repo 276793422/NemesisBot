@@ -50,6 +50,11 @@ pub struct McpManager {
     /// 单一消费点——stdio server 的相对路径命令随 gateway 部署形态
     /// （终端/托盘自启/任务计划的进程 cwd）漂移的根修。
     working_dir: Option<PathBuf>,
+    /// server 名 → ack 时序列化配置指纹（BUG-20261217-019）。ack 语义：
+    /// 该 server 的工具已成功挂载时刻的定义快照；热重载对账单一真相源
+    /// （ghost = ack 在册但配置缺席；changed = 同名但指纹漂移）。
+    /// 存序列化原值不做哈希——server 数量级小，原值比对即够，省碰撞面。
+    acked_servers: std::collections::HashMap<String, String>,
 }
 
 impl McpManager {
@@ -64,6 +69,7 @@ impl McpManager {
             browser_profile: None,
             image_sink: None,
             working_dir: None,
+            acked_servers: std::collections::HashMap::new(),
         };
         if let Err(e) = mgr.load_config() {
             warn!("[McpManager] Failed to load config on init: {}", e);
@@ -240,6 +246,51 @@ impl McpManager {
             .collect()
     }
 
+    /// BUG-20261217-019：ack 该 server 的工具已挂载（记录当前配置指纹）。
+    /// 调用时序：工具注册成功后调用；配置中无同名条目 = 防御性 no-op
+    /// （发现与 ack 间配置被并发改写的窗口，不记录即视为未挂载）。
+    pub fn ack_server(&mut self, name: &str) {
+        if let Some(server) = self.config.servers.iter().find(|s| s.name == name) {
+            self.acked_servers
+                .insert(name.to_string(), Self::server_fingerprint(server));
+        }
+    }
+
+    /// 清除 ack（工具已从注册表摘除后调用；对账后再挂载前不得残留旧指纹）。
+    /// 返回是否确有 ack 记录。
+    pub fn unack_server(&mut self, name: &str) -> bool {
+        self.acked_servers.remove(name).is_some()
+    }
+
+    /// BUG-20261217-019：热重载对账——返回 (ghost, changed)。
+    /// ghost = ack 在册但当前配置已删该 server（工具滞留注册表 +
+    /// 孤儿 client 子进程照常存活的根因面）；changed = 同名 server 指纹
+    /// 漂移（替换命令/参数后旧定义永不生效的根因面）。两族都需上层摘除
+    /// 工具后清 ack；changed 随后经 find_new_servers 判新重挂载。
+    pub fn stale_servers(&self) -> (Vec<String>, Vec<String>) {
+        let mut ghosts = Vec::new();
+        let mut changed = Vec::new();
+        for (name, acked_fp) in &self.acked_servers {
+            match self.config.servers.iter().find(|s| &s.name == name) {
+                None => ghosts.push(name.clone()),
+                Some(server) => {
+                    if &Self::server_fingerprint(server) != acked_fp {
+                        changed.push(name.clone());
+                    }
+                }
+            }
+        }
+        ghosts.sort();
+        changed.sort();
+        (ghosts, changed)
+    }
+
+    /// 指纹单一真相源：ServerConfig 序列化字符串（失败回落 Debug 形态，
+    /// 序列化对全字段 struct 实际不达——防御性保底不断链）。
+    fn server_fingerprint(server: &ServerConfig) -> String {
+        serde_json::to_string(server).unwrap_or_else(|_| format!("{server:?}"))
+    }
+
     // -----------------------------------------------------------------------
     // Discovery
     // -----------------------------------------------------------------------
@@ -265,12 +316,31 @@ impl McpManager {
     /// （`cmd /c nemesisbot mcp-serve` / `bash -c "nemesisbot ..."` /
     /// powershell -Command），command 只指向 shell 本身 → command 臂
     /// （045/049/050 三轮防护）对该形态恒 miss，fork bomb 复活通路。
-    /// 每个 arg 按空白切 token 逐个走 [`Self::resolve_spawn_semantics`]：
-    /// Windows 子进程（cmd/bash/powershell）拿到命令行后**重新按空白切**，
-    /// 引号整串形态同样按 token 命中——token 切分与两侧实际执行形态一致。
+    /// 每个 arg 按空白切 token 逐个走镜像解析：Windows 子进程
+    /// （cmd/bash/powershell）拿到命令行后**重新按空白切**，引号整串形态
+    /// 同样按 token 命中——token 切分与两侧实际执行形态一致。
     /// 数据参数撞解析（arg 恰好指向本程序 exe 的数据形态）= 诚实拒绝
     /// （fail-closed；错误信息指引 `mcp test` 显式驱动，与 045 同取舍）。
+    /// BUG-20261218-002：tilde 前缀臂——BUG-20261206-072 让 stdio command
+    /// 构造期 expand_tilde 后可成功 spawn，而 which 6.0.3 的 tilde_expansion
+    /// 只作用于 PATH 条目（binary_name 自带 `~` 前缀落 cwd 相对分支按字面
+    /// 解析必 miss），`command: "~/nemesisbot.exe"` 形态过闸后 spawn 命中
+    /// 自身 = fork bomb 复活通路。镜像解析与 spawn 侧同序先展开；home 经
+    /// 参数注入（生产 dirs::home_dir()，测试临时 home）。
     pub fn is_self_referential_command_with_args(command: &str, args: &[String]) -> bool {
+        Self::is_self_referential_command_with_args_in(command, args, dirs::home_dir().as_deref())
+    }
+
+    /// [`Self::is_self_referential_command_with_args`] 的 home 注入变体
+    /// （BUG-20261218-002 测试 seam）：dirs 6.0 Windows 走
+    /// SHGetKnownFolderPath 不读 USERPROFILE，env 操作无法重定向真实
+    /// home，测试经 Some(临时目录) 布 tilde 形态；生产传
+    /// `dirs::home_dir().as_deref()`——与 expand_tilde 内部同源同调用时机。
+    fn is_self_referential_command_with_args_in(
+        command: &str,
+        args: &[String],
+        home: Option<&std::path::Path>,
+    ) -> bool {
         let Some(cur) = std::env::current_exe()
             .ok()
             .and_then(|p| std::fs::canonicalize(p).ok())
@@ -278,7 +348,7 @@ impl McpManager {
             return false;
         };
         let resolves_to_self = |token: &str| -> bool {
-            Self::resolve_spawn_semantics(token).is_some_and(|p| p == cur)
+            Self::resolve_spawn_semantics_in(token, home).is_some_and(|p| p == cur)
         };
         if !command.is_empty() && resolves_to_self(command) {
             return true;
@@ -293,24 +363,33 @@ impl McpManager {
     /// bare-name（无分隔符）走 CreateProcess 经典顺序五项镜像
     /// （①应用目录②cwd③System32④Windows⑤PATH），首个存在的文件即
     /// 命中——与「首个命中生效」一致，判「spawn 实际会跑什么」。
-    fn resolve_spawn_semantics(command: &str) -> Option<std::path::PathBuf> {
+    /// BUG-20261218-002：解析前先过 expand_tilde_with_home——spawn 侧
+    /// （BUG-20261206-072）构造期展开 `~` 后才解析，本镜像必须同序；
+    /// which 对 binary_name 自带的 `~` 不展开（只展开 PATH 条目）。
+    fn resolve_spawn_semantics_in(
+        command: &str,
+        home: Option<&std::path::Path>,
+    ) -> Option<std::path::PathBuf> {
+        let command = nemesis_config::expand_tilde_with_home(command, home)
+            .to_string_lossy()
+            .into_owned();
         #[cfg(not(windows))]
         {
             // BUG-20261209-007：块尾即返回值；显式 return 触发 Linux clippy needless_return 门禁红
-            which::which(command)
+            which::which(&command)
                 .ok()
                 .and_then(|p| std::fs::canonicalize(p).ok())
         }
         #[cfg(windows)]
         {
             if command.contains(['/', '\\']) {
-                return which::which(command)
+                return which::which(&command)
                     .ok()
                     .and_then(|p| std::fs::canonicalize(p).ok());
             }
             // CreateProcess：无扩展名补 .exe，带扩展名按原文。
-            let bare = match std::path::Path::new(command).extension() {
-                Some(_) => command.to_string(),
+            let bare = match std::path::Path::new(&command).extension() {
+                Some(_) => command.clone(),
                 None => format!("{command}.exe"),
             };
             let mut dirs: Vec<std::path::PathBuf> = Vec::with_capacity(8);

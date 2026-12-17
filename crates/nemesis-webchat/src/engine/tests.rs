@@ -215,6 +215,49 @@ fn list_sites_projection_shape() {
     assert_eq!(s.model_ids, vec!["webchat/deepseek-chat".to_string()]);
 }
 
+/// BUG-20261218-004 回归锁：多变体站点 config 手写 default_variant 指向
+/// 不可路由变体（reasoner 在册但未校准）——广告面投影必须回落适配器有效
+/// 缺省（chat），不得照搬不可路由名。此前盲信照搬使 enable_site 经
+/// default_model_id 推荐 `webchat/deepseek-reasoner`（∉ model_ids），WSAPI
+/// enable 在 upsert 后 set_default 报「model not found」确定性死锁，且
+/// config.toml enabled=true 已写盘成半状态。路由面（resolve/assemble）的
+/// loud 拒绝语义不受本修复影响（各自有专属回归锁）。
+#[test]
+fn list_sites_config_default_variant_unroutable_falls_back_bug20261218_004() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapters = load_adapters(dir.path()).expect("内置 deepseek 必装载");
+    let mut cfg = WebChatConfig::default();
+    cfg.sites.insert(
+        "deepseek".to_string(),
+        crate::config::SiteConfig {
+            enabled: true,
+            default_variant: "reasoner".to_string(),
+        },
+    );
+    let engine = super::Engine::new(&PathBuf::from("Z:/wc-test-home"), cfg, adapters);
+    let sites = engine.list_sites();
+    assert_eq!(sites.len(), 1);
+    let s = &sites[0];
+    // 投影收敛到可路由缺省——default_model_id 推荐恒 ∈ model_ids。
+    assert_eq!(
+        s.default_variant, "chat",
+        "不可路由 config 缺省必须回落适配器缺省"
+    );
+    assert_eq!(s.routable_variants, vec!["chat".to_string()]);
+    assert_eq!(
+        s.default_variant, s.routable_variants[0],
+        "投影缺省必须 ∈ routable（广告面收敛不变量）"
+    );
+    // model_ids 只含可路由形态——修复前 default_model_id 推荐会落在
+    // model_ids 之外触发 set_default not found 死锁。
+    assert!(!s.model_ids.is_empty());
+    assert!(
+        s.model_ids
+            .iter()
+            .all(|id| id.starts_with(&format!("webchat/{}-", s.id)))
+    );
+}
+
 #[tokio::test]
 async fn probe_login_unknown_site_is_unknown_not_error() {
     let dir = tempfile::tempdir().unwrap();
@@ -307,4 +350,28 @@ hint = "请先登录"
         .expect("single 在册");
     assert_eq!(brief.default_variant, "", "单变体站点缺省变体投影恒空串");
     assert_eq!(brief.model_ids, vec!["webchat/single".to_string()]);
+}
+
+#[test]
+fn eval_failure_classifies_upstream_bug20261218_003() {
+    // 求值失败必须归 Upstream(502) 族而非 Internal(500)：error.rs 分类学
+    // 明列「求值异常」属 CDP 瞬时故障族；进程内 provider 的 Upstream→
+    // Unknown 不可重试特例（非幂等 turn 防重复发送根修）依赖此分类罩住
+    // 后发送期求值熔断——旧 inline internal 分类让该路径落 500 Overloaded
+    // 可重试 → agent loop 重试 = 站点重复发送。回退到 internal 此钉即红。
+    let e = super::eval_failure("CDP session closed");
+    assert_eq!(
+        e.kind,
+        crate::error::ErrorKind::Upstream,
+        "求值失败属 Upstream 族"
+    );
+    assert_eq!(e.kind.status(), 502);
+    assert!(
+        e.message.starts_with("evaluate: "),
+        "reason 前缀保持现场（provider 侧 Unknown 投影携带原因直达用户）"
+    );
+    // 对照：真 Internal 面（spawn 后不变式违例族）不受本修复影响。
+    let internal = crate::error::WebChatError::internal("DevToolsActivePort 缺失");
+    assert_eq!(internal.kind, crate::error::ErrorKind::Internal);
+    assert_eq!(internal.kind.status(), 500);
 }

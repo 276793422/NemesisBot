@@ -1010,6 +1010,103 @@ fn test_cluster_peer_resolver_ipv6_static_peer_full_form_candidates() {
 }
 
 #[test]
+fn test_discovered_node_ipv6_static_pool_entry_normalized_full_form() {
+    // BUG-20261217-021 回归锁（静态 loader 入池形态）：peers.toml UDP 形态
+    // 地址 "[h]:udp" 经 loader 本地 parse 拆出 host-only bracketed IPv6
+    // （"[::1]"）入池——旧形态直接落池，拨号侧（rpc/client.rs full_addresses）
+    // contains(':') 误判已限定 → 无端口直拨 `invalid socket address` 恒败；
+    // 且 resolve_dial_candidates host 回退臂被该 host-only 条目 dedup 误抑制
+    // （full 形态 base.address 回退永不入候选）。归一化后池条目必须落 full
+    // 形态。端口 22060 ≠ 9000 本测 bind / ≠21949 缺省；2001:db8 文档段
+    // 避开 is_self_endpoint 自端点过滤。
+    let cluster = Cluster::new(make_config());
+    cluster.start();
+    let changed = cluster.handle_discovered_node(
+        "peer-v6-static",
+        "v6-static",
+        vec!["[2001:db8::9]".into()],
+        22060,
+        "worker",
+        "test",
+        vec![],
+        vec![],
+        "unknown",
+    );
+    assert!(changed);
+    let p = cluster.get_peer("peer-v6-static").unwrap();
+    assert_eq!(p.base.address, "[2001:db8::9]:22060");
+    assert_eq!(p.addresses, vec!["[2001:db8::9]:22060".to_string()]);
+}
+
+#[test]
+fn test_discovered_node_ipv6_full_form_payload_no_double_port() {
+    // BUG-20261217-021 回归锁（addr_has_port bracket 盲区）：full 形态
+    // `[h]:p` 含 3 冒号，旧 count==1 判据恒 false → primary 构造二次拼端口
+    // 造 `[h]:p:rpc_port` 垃圾 base.address。占位升级路径
+    // （host_fallback_candidate 产出 full 形态重入 ex/impl）正是此形态。
+    let cluster = Cluster::new(make_config());
+    cluster.start();
+    let changed = cluster.handle_discovered_node(
+        "peer-v6-full",
+        "v6-full",
+        vec!["[2001:db8::10]:22061".into()],
+        22061,
+        "worker",
+        "test",
+        vec![],
+        vec![],
+        "unknown",
+    );
+    assert!(changed);
+    let p = cluster.get_peer("peer-v6-full").unwrap();
+    assert_eq!(p.base.address, "[2001:db8::10]:22061");
+    assert_eq!(p.addresses, vec!["[2001:db8::10]:22061".to_string()]);
+}
+
+#[test]
+fn test_static_ipv6_peer_announce_pin_merge_no_bracket_garbage() {
+    // BUG-20261217-021 回归锁（pin 合并 host 提取）：静态 IPv6 peer 每次
+    // announce 都经旧 `split(':').next()` 把 base.address 拆出 "[" 垃圾
+    // 候选入池——pin 前置语义下该垃圾排池头烧掉一个 fallback 拨号预算位
+    // （rpc/client.rs send_and_receive 最多试 3 个备选）。host_fallback_
+    // candidate 单一真相源后 host = full 形态，与池内归一化条目 dedup
+    // no-op。
+    let cluster = Cluster::new(make_config());
+    cluster.start();
+    cluster.handle_discovered_node(
+        "peer-v6-static",
+        "v6-static",
+        vec!["[2001:db8::11]".into()],
+        22062,
+        "worker",
+        "test",
+        vec![],
+        vec![],
+        "unknown",
+    );
+    assert!(cluster.registry.mark_static("peer-v6-static"));
+    // 后续 announce（IPv4 载荷）：不引入 "[" 垃圾、不逐出 pin、载荷照常入池。
+    cluster.handle_discovered_node(
+        "peer-v6-static",
+        "v6-static",
+        vec!["192.168.1.77".into()],
+        22062,
+        "worker",
+        "test",
+        vec![],
+        vec![],
+        "unknown",
+    );
+    let p = cluster.get_peer("peer-v6-static").unwrap();
+    assert!(p.addresses.contains(&"[2001:db8::11]:22062".to_string()));
+    assert!(p.addresses.contains(&"192.168.1.77".to_string()));
+    assert!(
+        !p.addresses.iter().any(|a| a == "["),
+        "split(':').next() bracket 垃圾候选不得入池"
+    );
+}
+
+#[test]
 fn test_cluster_peer_resolver_unknown_peer() {
     let cluster = Cluster::new(make_config());
     let resolver = ClusterPeerResolver {

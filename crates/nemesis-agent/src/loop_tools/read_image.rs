@@ -30,6 +30,22 @@ impl ReadImageTool {
     }
 }
 
+/// 超限降采样产物目录（BUG-20261217-034）：**会话资产区锚定**——绑定会话
+/// 落自家 home uploads（主 workspace agents 树：TTL 清扫覆盖 / fork 携带 /
+/// hydrate 回落可达），未绑定回落 base 的全局 uploads。与 admission 附加侧
+/// （loop/admission.rs）/ web upload 侧（handlers/upload.rs）同源语义；
+/// `base` = loop 侧 session_homes_root 的等价形态（path 单例 workspace）。
+/// 绝不从 `WorkspaceBoundary.root` 派生——项目 loop 的边界根是用户项目
+/// 目录，产物落进去 = 污染真实工作树，且 uploads 清扫不扫该位（无限累积）。
+pub(crate) fn resolve_tool_uploads_dir(
+    base: &std::path::Path,
+    session_key: &str,
+) -> std::path::PathBuf {
+    crate::session_home::resolve_session_home(base, session_key)
+        .map(|h| nemesis_path::resolve_uploads_dir_in_home(&h))
+        .unwrap_or_else(|| nemesis_path::resolve_uploads_dir_in_workspace(base))
+}
+
 #[async_trait]
 impl Tool for ReadImageTool {
     fn description(&self) -> String {
@@ -81,10 +97,14 @@ Use read_file for text files.",
             crate::image_path_detector::CandidateStatus::TooLarge { size } => {
                 // 超限：降采样闸兜底（image-process 在场且 uploads 目录可得
                 // 才产出；feature 关/无 uploads 根 = 诚实报错，不静默吞）。
-                let uploads_dir = self
-                    .boundary
-                    .as_ref()
-                    .map(|b| nemesis_path::resolve_uploads_dir_in_workspace(&b.root));
+                // （BUG-20261217-034）产物目录走会话资产区（见
+                // resolve_tool_uploads_dir），不从 boundary.root 派生；
+                // boundary 只决定「是否启用降采样链」（None = 基线/测试
+                // 形态诚实报错不变）。
+                let uploads_dir = self.boundary.as_ref().map(|_| {
+                    let base = nemesis_path::default_path_manager().workspace();
+                    resolve_tool_uploads_dir(&base, &context.session_key)
+                });
                 match crate::image_downscale::downscale_gate(&path, uploads_dir.as_deref())? {
                     crate::image_downscale::GateVerdict::Replaced {
                         path: product,

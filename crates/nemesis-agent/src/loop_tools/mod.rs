@@ -168,6 +168,11 @@ mod web_search_status_gate_tests;
 // 修复中间星号 glob（test_*.rs）静默失配 → 裸「No matches」假阴性。
 #[cfg(test)]
 mod search_code_glob_tests;
+// read_image 超限降采样产物目录锚定回归（BUG-20261217-034）：产物走会话
+// 资产区（会话 home uploads → 全局 uploads 回落），不得从边界根派生——
+// 项目 loop 边界根 = 用户项目目录，落进去 = 污染工作树 + TTL 清扫不覆盖。
+#[cfg(test)]
+mod read_image_uploads_tests;
 // grep 显式 path 工作区边界回归（BUG-20261117-067）：读族 fence 同源。
 #[cfg(test)]
 mod search_code_boundary_tests;

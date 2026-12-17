@@ -150,12 +150,25 @@ struct ReceiptCtxJson {
 // ---------------------------------------------------------------------------
 
 /// 读 config 的 connectors 段（每次 execute 现读——config.json 是唯一真相
-/// 源；读失败/缺段 = 全默认：enabled=true、限频关、资金限额 0=fail-closed）。
-fn connectors_config(config_path: &Path) -> nemesis_config::ConnectorsConfig {
+/// 源）。缺文件/缺段 = 全默认（enabled=true、限频关、资金限额 0=fail-closed）；
+/// 文件在场但读失败 = Err（BUG-20261217-032：限制闸不可判定时不得折成
+/// 「缺段」静默落默认放行）。
+fn connectors_config(config_path: &Path) -> Result<nemesis_config::ConnectorsConfig, String> {
     nemesis_config::load_config(config_path)
-        .ok()
-        .and_then(|c| c.connectors)
-        .unwrap_or_default()
+        .map(|c| c.connectors.unwrap_or_default())
+        .map_err(|e| format!("config.json 读取失败（{}）: {e}", config_path.display()))
+}
+
+/// BUG-20261217-032：worker 侧远程执行闸（gateway runtime RPC handler 消费）。
+/// Ok(()) = 放行；Err(文案) = 执行前拒绝——闸关（既有文案）或 config 读失败
+/// （fail-closed，限制面不可判定不得静默放行）。
+pub(crate) fn remote_invoke_gate(cfg_path: &Path) -> Result<(), String> {
+    let cfg = connectors_config(cfg_path)
+        .map_err(|e| format!("{e}——远程执行闸不可判定，fail-closed 拒绝"))?;
+    if !cfg.remote_invoke_enabled {
+        return Err("远程执行面已关闭（connectors.remote_invoke_enabled=false）".to_string());
+    }
+    Ok(())
 }
 
 fn budget_limits(cfg: &nemesis_config::ConnectorsConfig) -> Limits {
@@ -1080,7 +1093,12 @@ impl ConnectorInvokeTool {
         // 本地与远程同覆盖；凭条 outcome=trust_blocked（budget_blocked 家族
         // 语义：拒绝有账，额度未消耗）。require_signed 缺省 false = 只警示
         // （operation_override 的审批卡警示行），拦截是用户显式选择。
-        let cfg = connectors_config(&self.config_path);
+        // BUG-20261217-032：config 读失败 = require_signed/限频/资金/script
+        // 各限制闸全部不可判定——同位置 fail-closed 拒绝（含签名连接器）。
+        let cfg = match connectors_config(&self.config_path) {
+            Ok(cfg) => cfg,
+            Err(e) => return self.reject_config_unreadable(&c, op, &digest, context, &e),
+        };
         if cfg.require_signed && trust == nemesis_connectors::signing::ConnectorTrust::Unsigned {
             let r = write_receipt(
                 &self.workspace,
@@ -1330,8 +1348,12 @@ impl ConnectorInvokeTool {
 
         // master 侧预算闸（fail-closed；审批卡在 master dispatch 已出——
         // 这里是派发前的第二道闸，被拒 = 请求不出线）。：reserve 原子
-        // 占用，收口见下方决策表。
-        let cfg = connectors_config(&self.config_path);
+        // 占用，收口见下方决策表。BUG-20261217-032：重读失败同 fail-closed
+        // （信任闸读成功后才走到这，此臂只兜两次读之间的窗口）。
+        let cfg = match connectors_config(&self.config_path) {
+            Ok(cfg) => cfg,
+            Err(e) => return self.reject_config_unreadable(c, op, digest, context, &e),
+        };
         let limits = budget_limits(&cfg);
         let now_ms = chrono::Utc::now().timestamp_millis();
         let reservation = match self.budget.reserve(&limits, &c.id, now_ms, finance_qty) {
@@ -1535,6 +1557,46 @@ impl ConnectorInvokeTool {
                 Some(r),
             ),
         }
+    }
+
+    /// BUG-20261217-032：config.json 在场但读失败——限制闸（require_signed/
+    /// 限频/资金/script 禁用）不可判定，fail-closed 拒绝执行：error 凭条 +
+    /// ⛔ CONFIG 文本（未执行，未消耗额度；不推卡——额度数字不可知）。
+    fn reject_config_unreadable(
+        &self,
+        c: &ValidatedConnector,
+        op: &ValidatedOp,
+        digest: &str,
+        context: &RequestContext,
+        err: &str,
+    ) -> (Result<String, String>, Option<Receipt>) {
+        tracing::warn!(
+            connector = %c.id,
+            op = %op.id,
+            "[Connector] config.json 读取失败，限制闸不可判定，fail-closed 拒绝执行"
+        );
+        let r = write_receipt(
+            &self.workspace,
+            &c.id,
+            &op.id,
+            op.risk.as_str(),
+            op.class.as_str(),
+            "error",
+            digest,
+            err,
+            None,
+            None,
+            None,
+            Some(&context.session_key),
+            context.approval_ref.clone(),
+            false,
+        );
+        (
+            Err(honest_err(format!(
+                "⛔ CONFIG: {err}——限制闸不可判定，未执行，未消耗额度"
+            ))),
+            Some(r),
+        )
     }
 
     /// 写类/资金类动作的 IM 凭条卡推送（bus 模式才有效；standalone 静默）。
@@ -2026,8 +2088,9 @@ impl ConnectorInvokeTool {
         context: &RequestContext,
     ) -> Result<InvocationOutcome, String> {
         // 全局闸（config connectors.script.default_timeout_secs = 0 = 拒绝）。
-        let cfg = connectors_config(&self.config_path);
-        let default_timeout = cfg.script_timeout_secs();
+        // BUG-20261217-032：重读失败 = 禁用闸不可判定 → Err（execute 的
+        // Err 臂收口：release + error 凭条；同上，此臂只兜读间窗口）。
+        let default_timeout = connectors_config(&self.config_path)?.script_timeout_secs();
         if default_timeout == 0 {
             return Err(
                 "script 执行被配置禁用（connectors.script.default_timeout_secs = 0）".to_string(),

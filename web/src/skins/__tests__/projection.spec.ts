@@ -94,6 +94,7 @@ vi.mock('../../utils/markdown', () => ({ renderMarkdownHtml: h.renderMarkdownHtm
 vi.mock('../chatBridge', () => ({ bridgeSend: h.bridgeSend, bridgeStop: h.bridgeStop }))
 
 import type { SessionEntry } from '../../composables/useChatApi'
+import { flatNavModel } from '../navModel'
 
 type TestRouter = Router & {
   currentRoute: { value: { path: string } }
@@ -333,21 +334,36 @@ describe('setupSkinProjection 装配', () => {
     expect(mod.skinProjection.navPrimary.filter(n => n.active)).toHaveLength(1)
   })
 
-  it('navMore：feature=false 裁剪 + 未注册路由剔除 + feature 非 false 保留', async () => {
+  it('navMore：navModel 派生全收录 + feature=false 裁剪 + 未注册路由剔除（BUG-20261217-028）', async () => {
     vi.stubEnv('VITE_FEATURE_USAGE', 'false')
     vi.stubEnv('VITE_FEATURE_FORGE', 'true')
     const { mod } = await setupProjection()
     const paths = mod.skinProjection.navMore.map(n => n.path)
-    // 全量 29 项 − usage（feature=false）− cluster（未注册路由）
-    expect(paths).toHaveLength(27)
-    expect(paths).not.toContain('/usage')
-    expect(paths).not.toContain('/cluster')
+    // 期望集从 navModel 自身推导（同源断言）：flatNavModel − 主导航占据路由
+    // − 壳 '/'，executors 换循环 TAB 深链；'/cluster' 在 setup 被
+    // router.resolve 过滤（mock 路由表未注册）。navModel 增删条目本断言
+    // 自动跟随——不钉死计数（旧静态表 27 计数钉在 55 项时代 = ~20 页失踪）。
+    const primaryPaths = new Set(['/persona', '/coding', '/skills', '/tasks', '/'])
+    const expected: string[] = []
+    for (const it of flatNavModel()) {
+      if (primaryPaths.has(it.route)) continue
+      if (it.id === 'executors') {
+        expected.push('/executors?tab=loops') // 循环 TAB 深链（LOOP 缺省开）
+        continue
+      }
+      if (it.route === '/cluster') continue // mock 路由表未注册 → setup 过滤
+      expected.push(it.route)
+    }
+    expect(paths.sort()).toEqual(expected.sort())
+    // 关键单点显式钉（派生断言之外的语义锚）：
     expect(paths).toContain('/forge') // feature=true 放行
-    expect(paths).toContain('/overview') // 无 feature 门控
-    expect(paths).toContain('/license')
+    expect(paths).not.toContain('/usage') // feature=false 裁剪
+    expect(paths).not.toContain('/cluster') // 未注册路由剔除
+    expect(paths).toContain('/executors?tab=loops') // 复合页直指循环 TAB
     expect(paths).toContain('/events') // 事件管理面（events feature 默认开）
-    expect(paths).toContain('/executors?tab=loops') // 循环并入执行单元复合页 TAB（loop feature 默认开）
     expect(paths).toContain('/goals') // 目标管理面（goals feature 默认开）
+    expect(paths).toContain('/deliveries') // navModel 条目全收录（旧静态表漏）
+    expect(paths).toContain('/security/layer/injection') // 十层页可达（旧静态表漏）
   })
 
   it('navPrimary：未注册路由剔除（通用安全网；2026-12-13 起 /coding 恒注册——开发环境盘点不随 lsp 裁剪）', async () => {

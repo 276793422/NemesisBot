@@ -214,7 +214,7 @@ impl AgentLoop {
         &self,
         tool: Box<dyn nemesis_mcp::adapter::Tool>,
         server_name: &str,
-    ) {
+    ) -> (String, Arc<dyn Tool>) {
         // server_name 只在 security feature 块消费；无该 feature
         // 编译路径（如作为未启用 security 的依赖被构建）诚实静默。
         #[cfg(not(feature = "security"))]
@@ -257,10 +257,12 @@ impl AgentLoop {
         if !server_name.is_empty() {
             nemesis_security::types::declare_tool_resource(&name, &format!("mcp:{server_name}"));
         }
-        tools.insert(
-            name,
-            Arc::from(Box::new(crate::mcp_bridge::McpToolBridge::new(tool)) as Box<dyn Tool>),
-        );
+        let arc: Arc<dyn Tool> =
+            Arc::from(Box::new(crate::mcp_bridge::McpToolBridge::new(tool)) as Box<dyn Tool>);
+        tools.insert(name.clone(), Arc::clone(&arc));
+        // 返回（最终注册名, Arc）：BUG-20261217-019 热重载同步钩子把新增
+        // 工具投影给下游第二注册表（workflow 桥）时需要同一 Arc 实例。
+        (name, arc)
     }
 
     // [ClusterService-Full] 完整方案预留：动态移除工具
@@ -322,6 +324,48 @@ impl AgentLoop {
         }
     }
 
+    /// 热重载对账移除臂（BUG-20261217-019）：摘除某 server 名下全部 MCP
+    /// 工具（前缀 `mcp_{sanitize(name)}_`，与 find_new_servers/刷新快照
+    /// 同源推导），并同步撤销操作类型 + 资源实例声明（remove_tool_shared
+    /// 的 `&self` 内部写锁镜像——check_mcp_reload 以 `&self` 运行）。
+    /// 返回摘除数。最后一个 Arc 落地即触发 McpToolBridge → Client →
+    /// StdioTransport::Drop start_kill——被删 server 的孤儿子进程随之
+    /// 终结（工具滞留注册表的另一半：进程滞留）。
+    /// 注意：sanitize 撞名的两 server 共享前缀（既有诚实边界，加载面
+    /// warn），按名摘除可能波及同前缀他 server——与既有挂载语义一致。
+    /// 返回实际摘除的注册名（BUG-20261217-019 热重载同步钩子的 removed
+    /// 投影数据源）。
+    pub fn remove_mcp_tools_for_server(&self, server_name: &str) -> Vec<String> {
+        let prefix = format!("mcp_{}_", nemesis_mcp::adapter::sanitize_name(server_name));
+        let victims: Vec<String> = self
+            .tools
+            .read()
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        let mut tools = self.tools.write();
+        let mut removed = Vec::new();
+        for name in victims {
+            if tools.remove(&name).is_some() {
+                #[cfg(feature = "security")]
+                {
+                    nemesis_security::types::undeclare_tool_operation(&name);
+                    nemesis_security::types::undeclare_tool_resource(&name);
+                }
+                removed.push(name);
+            }
+        }
+        if !removed.is_empty() {
+            info!(
+                "[AgentLoop] MCP reload: removed {} tools of server '{}'",
+                removed.len(),
+                server_name
+            );
+        }
+        removed
+    }
+
     /// 工具接管层：按名摘出注册工具（Arc 所有权转移）——
     /// 接管 wrapper 双态持有内置实例的前提（注册后 `Box` 已 `Arc::from`，
     /// 唯一取回路径）。摘除后注册表短暂缺席，调用方须紧随 wrapper 注册
@@ -370,23 +414,38 @@ impl AgentLoop {
     /// all currently configured servers, and registers them. On each LLM round,
     /// the manager checks if the config file changed and loads new servers.
     pub fn enable_mcp_reload(&mut self, config_path: std::path::PathBuf) {
+        self.enable_mcp_reload_with_image_root(config_path, None);
+    }
+
+    /// `enable_mcp_reload` 的产物根显式形态（BUG-20261217-035）：统一注册
+    /// 面传主 workspace（bot 域产物根），MCP 回图不落边界根（项目 loop
+    /// 边界根 = 用户项目目录）。None = 边界根回落旧行为（测试时序零回归）。
+    pub fn enable_mcp_reload_with_image_root(
+        &mut self,
+        config_path: std::path::PathBuf,
+        image_root: Option<std::path::PathBuf>,
+    ) {
         let mut mgr = nemesis_mcp::manager::McpManager::new(config_path);
         // per-agent 浏览器 profile 随 manager 走——
         // 启动全量挂载与后续热重载补挂都经 mgr.discover_tools 单点消费
         // （注入与否的 opt-in 闸在 transport 侧按 server 配置执行）。
         mgr.set_browser_profile(self.browser_profile.clone());
-        // MCP 图像落盘槽（Phase 5 F1）：workspace 边界在场时把 MCP server
-        // 返回的 image content 落 `{root}/temp/mcp/`（内容寻址命名），文本
-        // 注记 `[Image saved: <path>]` 由 McpToolBridge 解析推图槽。边界
-        // 缺席（standalone/测试构造时序）= None = 旧占位行为（零回归）。
-        // 工厂时序：set_workspace_boundary 恒先于 register_tools_and_mcp
-        // （main.rs/spec.rs 同序），生产路径边界恒在场。
-        mgr.set_image_sink(mcp_image_sink_for_root(
+        // MCP 图像落盘槽（Phase 5 F1）：把 MCP server 返回的 image content
+        // 落 `{root}/temp/mcp/`（内容寻址命名），文本注记
+        // `[Image saved: <path>]` 由 McpToolBridge 解析推图槽。
+        // （BUG-20261217-035）root = 显式产物根优先，回落边界根；双缺席
+        // （standalone/测试构造时序）= None = 旧占位行为（零回归）。
+        // 项目 loop 边界根是用户项目目录——bot 域产物落进去 = 污染真实
+        // 工作树（与 bot_artifacts_root 裁决同源：screen_capture/
+        // desktop_automation/web_fetch spill 同批先例）。set_working_dir
+        // 不受此影响：MCP server cwd 锚边界根是用户域语义，正确。
+        mgr.set_image_sink(mcp_image_sink_for_root(resolve_mcp_image_root(
+            image_root.as_deref(),
             self.workspace_boundary
                 .read()
                 .as_ref()
-                .map(|b| b.root.clone()),
-        ));
+                .map(|b| b.root.as_path()),
+        )));
         // BUG-20261123-037：stdio MCP server 子进程 cwd 锚 workspace 根——
         // gateway 部署形态 cwd 不可预测（终端=启动目录 / 托盘自启=system32 /
         // 任务计划=system32），用户配置的相对路径命令（`python ./server.py`）
@@ -409,6 +468,9 @@ impl AgentLoop {
                         for tool in tools {
                             self.register_mcp_tool(tool, &server_name);
                         }
+                        // BUG-20261217-019：启动挂载同样登记指纹（对账
+                        // 单一真相源；失败臂不 ack——后续重载按判新重试）。
+                        mgr.ack_server(&server_name);
                         info!(
                             "[AgentLoop] MCP: registered {} tools from '{}'",
                             count, server_name
@@ -432,6 +494,21 @@ impl AgentLoop {
         self.refresh_mcp_snapshot();
     }
 
+    /// MCP 热重载同步钩子注册（BUG-20261217-019 第二腿）。gateway 在
+    /// workflow 工具桥接后调用：`removed` = 本轮对账摘除的注册名（下游
+    /// 注册表同步 unregister）；`added` = （新增/替换 server）本轮重挂载
+    /// 的（最终注册名, Arc）对（下游注册表同步 register，DashMap 同名
+    /// 覆盖语义即替换）。启动全量挂载发生在钩子注册之前（workflow 桥
+    /// 本身就是启动快照），不经钩子。
+    pub fn set_mcp_sync_hook(
+        &self,
+        hook: std::sync::Arc<
+            dyn Fn(Vec<String>, Vec<(String, std::sync::Arc<dyn Tool>)>) + Send + Sync,
+        >,
+    ) {
+        *self.mcp_sync_hook.lock() = Some(hook);
+    }
+
     /// Check MCP config for changes and register tools from new servers.
     /// Uses interior mutability since the run loop borrows `&self`.
     pub(crate) fn check_mcp_reload(&self) {
@@ -451,6 +528,36 @@ impl AgentLoop {
 
         if !changed {
             return;
+        }
+
+        // 移除/替换对账（BUG-20261217-019）：旧实现重载只收编新增——被删
+        // server 的工具永久滞留注册表（供给+孤儿 client 子进程照常存活），
+        // 同名替换的新定义也永不生效。ghost（ack 在册但配置已删）摘除 +
+        // 清 ack；changed（同名指纹漂移）摘除 + 清 ack 后由下方
+        // find_new_servers 判新重挂载（新定义同轮生效）。锁序保持
+        // mgr → tools（remove 调用期间不持 mgr 锁）。
+        let mut removed_names: Vec<String> = Vec::new();
+        let (ghosts, changed_servers) = {
+            match mgr.lock() {
+                Ok(m) => m.stale_servers(),
+                Err(_) => return,
+            }
+        };
+        for name in ghosts.iter().chain(changed_servers.iter()) {
+            let removed = self.remove_mcp_tools_for_server(name);
+            if removed.is_empty() {
+                warn!(
+                    "[AgentLoop] MCP reload: server '{}' stale (config removed/changed) but no tools found under its prefix",
+                    name
+                );
+            }
+            removed_names.extend(removed);
+            match mgr.lock() {
+                Ok(mut m) => {
+                    m.unack_server(name);
+                }
+                Err(_) => return,
+            }
         }
 
         // Collect existing MCP server prefixes to detect what's new.
@@ -477,6 +584,7 @@ impl AgentLoop {
             }
         };
 
+        let mut added: Vec<(String, Arc<dyn Tool>)> = Vec::new();
         for server in new_servers {
             let server_name = server.name.clone();
             let tools = match mgr.lock() {
@@ -490,7 +598,15 @@ impl AgentLoop {
                 Ok(tools) => {
                     let count = tools.len();
                     for tool in tools {
-                        self.register_mcp_tool(tool, &server_name);
+                        // BUG-20261217-019：（最终注册名, Arc）进同步钩子
+                        // added 投影。
+                        let (name, arc) = self.register_mcp_tool(tool, &server_name);
+                        added.push((name, arc));
+                    }
+                    // BUG-20261217-019：登记挂载指纹（对账单一真相源；
+                    // per-server 一次，成功臂才 ack）。
+                    if let Ok(mut m) = mgr.lock() {
+                        m.ack_server(&server_name);
                     }
                     info!(
                         "[AgentLoop] MCP reload: registered {} tools from '{}'",
@@ -503,6 +619,15 @@ impl AgentLoop {
                         server_name, e
                     );
                 }
+            }
+        }
+        // BUG-20261217-019 第二腿：下游第二注册表同步（workflow 桥）。
+        // removed/added 均空 = 纯无变化重载，不触发。启动挂载不经此处
+        // （钩子在启动挂载之后才由 gateway 注册）。
+        if !removed_names.is_empty() || !added.is_empty() {
+            let hook = self.mcp_sync_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook(removed_names, added);
             }
         }
         self.refresh_mcp_snapshot();
@@ -691,6 +816,21 @@ pub(crate) fn mcp_image_sink_for_root(
         std::fs::write(&path, bytes).ok()?;
         Some(path.to_string_lossy().to_string())
     }))
+}
+
+/// MCP 回图落盘根决策（BUG-20261217-035）：显式产物根优先（统一注册面传
+/// 主 workspace，bot 域产物不随边界根走），回落边界根，双缺席 = None
+/// （standalone/测试构造时序 = 旧占位行为）。绝不只认边界根——项目 loop
+/// 边界根是用户项目目录，回图落进去 = 污染真实工作树（temp/ 亦无清扫
+/// 覆盖）；与 bot_artifacts_root 裁决（screen_capture/desktop_automation/
+/// web_fetch spill）同源。
+pub(crate) fn resolve_mcp_image_root(
+    explicit_root: Option<&std::path::Path>,
+    boundary_root: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    explicit_root
+        .or(boundary_root)
+        .map(std::path::Path::to_path_buf)
 }
 
 /// mime → 图片扩展名映射（`mcp_image_sink_for_root` 的 magic 嗅探回落）。

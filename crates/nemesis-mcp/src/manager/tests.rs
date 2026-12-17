@@ -431,7 +431,7 @@ fn test_self_ref_bare_name_app_dir_detected_bug20261208_050() {
 // `cmd /c nemesisbot` / `bash -c "nemesisbot mcp-serve"` / powershell 包装
 // 形态 command 指向 shell 本身、自启动嵌在 args 里 → 三轮防护（045/049/
 // 050）对该形态无牙，fork bomb 复活通路。args 臂 = 每个 arg 按空白切
-// token 逐个走 resolve_spawn_semantics（与两侧子进程实际再切命令行的
+// token 逐个走镜像解析（与两侧子进程实际再切命令行的
 // 执行形态一致）。PATH 进程级全局态——复用 PATH_MUTATION_LOCK 串行。
 // ---------------------------------------------------------------------------
 
@@ -510,6 +510,128 @@ fn test_self_ref_args_data_tokens_not_flagged_bug20261214_020() {
         "cmd.exe",
         &[],
     ));
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261218-002：tilde 前缀形态——BUG-20261206-072 让 stdio command 构造期
+// expand_tilde 后可成功 spawn，而 045/049/050/020 防护经 which 解析原文：
+// which 6.0.3 的 tilde_expansion 只作用于 PATH 条目，binary_name 自带 `~`
+// 前缀落 cwd 相对分支按字面解析必 miss → 闸放行后 spawn 命中自身（fork
+// bomb 复活通路）。修复 = 镜像解析与 spawn 侧同序先展开
+// （nemesis_config::expand_tilde_with_home 单一真相源）。dirs 6.0 Windows
+// 走 SHGetKnownFolderPath 不读 USERPROFILE，env 操作无法重定向真实
+// home——_in(home) 注入变体让测试布临时 home，生产路径传
+// dirs::home_dir().as_deref()（与 expand_tilde 内部同源，既有 045/020
+// 测试走生产 fn 已覆盖该接线）。
+// ---------------------------------------------------------------------------
+
+/// 机制锁：`~` 前缀必须先展开再解析。临时 home 放可执行文件，`~/<file>`
+/// 必须解析到该文件（修复前 which 按 `<cwd>/~/<file>` 字面 miss → None）。
+#[test]
+fn test_self_ref_tilde_expansion_in_resolve_bug20261218_002() {
+    let home = TempDir::new().unwrap();
+    let probe = home.path().join("nmb6327_probe.exe");
+    std::fs::write(&probe, b"stub").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let expect = std::fs::canonicalize(&probe).unwrap();
+    let resolved = McpManager::resolve_spawn_semantics_in("~/nmb6327_probe.exe", Some(home.path()));
+    assert_eq!(
+        resolved.as_ref(),
+        Some(&expect),
+        "`~` 前缀必须先展开成 home 再解析（BUG-20261218-002；修复前 which 对 binary_name 的 `~` 按字面 cwd 相对解析必 miss）"
+    );
+    #[cfg(windows)]
+    {
+        let resolved_bs =
+            McpManager::resolve_spawn_semantics_in("~\\nmb6327_probe.exe", Some(home.path()));
+        assert_eq!(
+            resolved_bs.as_ref(),
+            Some(&expect),
+            "`~\\` 反斜杠形态同族覆盖（expand_tilde_with_home 双分隔符同判）"
+        );
+    }
+    // 负对照：home 下不存在的目标必须 miss（展开不构成误报面）。
+    let absent = McpManager::resolve_spawn_semantics_in("~/nmb6327_absent.exe", Some(home.path()));
+    assert!(absent.is_none(), "home 下不存在目标必须 miss");
+}
+
+/// 全链闸（command 臂）：注入 home = 当前进程 exe 所在目录，`~/<exe 文件名>`
+/// 展开后即真实 current_exe → canonicalize 相等 → true。不能复制副本（副本
+/// canonicalize 后是不同文件恒 false，与 049 注释同纪律）。
+#[test]
+fn test_self_ref_tilde_command_detected_bug20261218_002() {
+    let exe = std::env::current_exe().unwrap();
+    let exe_dir = exe.parent().expect("exe 有父目录");
+    let name = exe
+        .file_name()
+        .expect("exe 有文件名")
+        .to_string_lossy()
+        .into_owned();
+    let detected = McpManager::is_self_referential_command_with_args_in(
+        &format!("~/{name}"),
+        &[],
+        Some(exe_dir),
+    );
+    assert!(
+        detected,
+        "`~/<exe>` 形态必须判自引用（BUG-20261218-002：spawn 侧已展开，闸不展开即放行 fork bomb）"
+    );
+}
+
+/// args 臂同族：`bash -c "~/<exe> mcp-serve"` / 分立 token 形态；
+/// 负对照 = tilde token 指向 home 下不存在文件不误报。
+#[test]
+fn test_self_ref_tilde_args_wrapper_detected_bug20261218_002() {
+    let exe = std::env::current_exe().unwrap();
+    let exe_dir = exe.parent().expect("exe 有父目录");
+    let name = exe
+        .file_name()
+        .expect("exe 有文件名")
+        .to_string_lossy()
+        .into_owned();
+    let shell = if cfg!(windows) { "cmd.exe" } else { "bash" };
+    // 引号整串形态：单 arg 含空白，token 切分后 `~/<name>` 命中。
+    let detected_quoted = McpManager::is_self_referential_command_with_args_in(
+        shell,
+        &["-c".to_string(), format!("~/{name} mcp-serve")],
+        Some(exe_dir),
+    );
+    // 分立 token 形态。
+    let detected_split = McpManager::is_self_referential_command_with_args_in(
+        shell,
+        &[
+            "-c".to_string(),
+            format!("~/{name}"),
+            "mcp-serve".to_string(),
+        ],
+        Some(exe_dir),
+    );
+    // 负对照：tilde token 指向 home 下不存在文件 → 不误报。
+    let not_detected = McpManager::is_self_referential_command_with_args_in(
+        "bash",
+        &[
+            "-c".to_string(),
+            "~/nmb6327_absent.exe mcp-serve".to_string(),
+        ],
+        Some(exe_dir),
+    );
+    assert!(
+        detected_quoted,
+        "args 整串内嵌 `~/<exe>`（token 切分）必须命中（BUG-20261218-002）"
+    );
+    assert!(
+        detected_split,
+        "args 分立 token `~/<exe>` 必须命中（BUG-20261218-002）"
+    );
+    assert!(
+        !not_detected,
+        "tilde token 指向不存在文件不误报（BUG-20261218-002 负对照）"
+    );
 }
 
 // PATH 进程级全局态的串行闸：049/050 两个改 PATH 的测试共用同一把

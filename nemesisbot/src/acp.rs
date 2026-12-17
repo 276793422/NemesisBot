@@ -115,6 +115,14 @@ pub fn map_tool_kind(tool: &str) -> &'static str {
     }
 }
 
+/// ACP 会话资产区根（BUG-20261218-001）：bot home workspace（home 派生
+/// 公式，与 path 单例 workspace 同源同值）。绝不取会话 cwd——编辑器打开
+/// 的 cwd 是用户真实工作树，`agents/<id>/home` 资产树落进去 = 污染
+/// （2026-11-16 会话资产区裁决；项目 loop 同款注入先例 spec.rs:472）。
+pub fn acp_session_home_root(home: &std::path::Path) -> std::path::PathBuf {
+    nemesis_path::workspace_dir(home)
+}
+
 /// session/prompt 的 content blocks → 任务文本。
 ///
 /// 基线必选 text + resource_link；image/audio/resource 未宣告
@@ -1358,6 +1366,14 @@ impl SessionFactory for RealSessionFactory {
             });
             let agent_loop = crate::agent_factory::build_agent_loop(&shared)
                 .map_err(|e| format!("failed to build agent loop: {e}"))?;
+            // 会话资产区根（BUG-20261218-001）：显式锚 bot home workspace。
+            // ACP 的 workspace = 编辑器 cwd（用户真实工作树），主装配臂
+            // workspace_root 注入 = cwd——未注入时 session_homes_root 走
+            // 二层回落 = cwd，uploads 预取/记忆域/hydrate 回退等五族消费
+            // 会把 `agents/<id>/home` 资产树写进用户项目目录且无 TTL 清扫
+            // 覆盖（2026-11-16 裁决红线；gateway 各形态 workspace 本就是
+            // bot home，不受影响）。
+            agent_loop.set_session_home_root(acp_session_home_root(&self.home));
             // 安全分级：ACP 是编辑面（用户开编辑器就是来改代码的），
             // 且 ACP v1 无模式切换入口——strict 档的 plan 起步默认（工厂
             // apply_default_chat_mode 已应用）在这里显式重置回 build，否则

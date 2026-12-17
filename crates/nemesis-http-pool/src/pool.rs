@@ -272,7 +272,8 @@ impl ConnectionPool {
 
     /// 大文件下载面：语义与 [`Self::download_file_capped`] 全同（跟随
     /// 重定向 + 双闸），唯一差异 = 走 [`Self::download_client`]（独立长
-    /// 预算 `PoolConfig::download_timeout`，默认 600s）——插件工具链档案
+    /// 预算 `PoolConfig::download_timeout`，默认 1h（3600s；旧注释误写
+    /// 600s，BUG-20261217-023）——插件工具链档案
     /// 等 71MB 级发行物在共享池 30s 交互预算下必被掐断（2026-12-11 实录）。
     /// 交互面预算不变。
     pub async fn download_file_capped_lenient(
@@ -453,7 +454,9 @@ impl ConnectionPool {
             .run_parallel_segments(url, dest_path, total, segment_bytes)
             .await;
         if res.is_err() {
-            // 失败不留预分配的半成品/全零文件，与单连接失败语义对齐。
+            // 失败不留预分配半成品；dest 旧内容已被 truncate+预分配覆盖，
+            // 删除的是已损坏文件——与单连接路径「失败不触碰旧文件」语义
+            // 不同（旧注释误称「语义对齐」）。BUG-20261217-023
             let _ = Self::cleanup_partial_download(dest_path).await;
         }
         res

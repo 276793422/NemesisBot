@@ -14,7 +14,9 @@
  *   `srcset` 逐候选检查（整值正则会漏 `a.jpg 1x, javascript:x 2x` 嵌入形态）。
  * - 注释整体删除（防 IE 条件注释复活，产物干净）。
  * - 保留：class/id/style/data- 与 aria- 前缀属性、svg 形状、`<style>`、
- *   `<form>`（form 无提交通道——formaction 已剥、submit 走 click 代理白名单）。
+ *   `<form>`（BUG-20261217-029：form 提交通道由引擎 mount 级 submit 监听
+ *   关死——本层只剥 script scheme 值，非 script 的 formaction/action 放行，
+ *   原生 submit 控件与回车隐式提交均不经 click 代理，清洗层关不干净）。
  * - **CSS 外链零请求**（2026-09-28 加固，与 Rust `crates/nemesis-web/src/
  *   skins.rs::sanitize_css_urls` 同规则同 corpus）：`<style>` 文本内容与
  *   `style` 属性值经 `sanitizeCssUrls`——`url(…)` / `@import "…"` 目标为

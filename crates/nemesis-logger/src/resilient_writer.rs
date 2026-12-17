@@ -177,27 +177,33 @@ impl ResilientRollingWriter {
                     st.open_date = Some(today);
                     st.consecutive_fails = 0;
                     st.dropped = 0;
-                    // 恢复标记行：SseLogEvent 同 schema 的 WARN，Dashboard
-                    // 历史加载可见「日志管线曾中断 X 秒、丢弃 Y 条」。
-                    let marker = serde_json::json!({
-                        "seq": crate::sse_layer::next_seq(),
-                        "level": "WARN",
-                        "timestamp": Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
-                        "target": "nemesis_logger::resilient_writer",
-                        "source": "general",
-                        "component": "nemesis-logger",
-                        "file": "",
-                        "line": 0,
-                        "message": format!(
+                    // 恢复标记行：SseLogEvent 本体序列化（单一真相源构造，
+                    // BUG-20261217-024——旧手搓 json! 时间戳无小数秒、
+                    // component 硬编码连字符形态，与 build_sse_log_event
+                    // 派生口径漂移且字段演进会静默缺列），Dashboard 历史
+                    // 加载可见「日志管线曾中断 X 秒、丢弃 Y 条」。
+                    let marker = crate::sse_layer::SseLogEvent {
+                        seq: crate::sse_layer::next_seq(),
+                        level: "WARN".to_string(),
+                        timestamp: Local::now().to_rfc3339(),
+                        target: "nemesis_logger::resilient_writer".to_string(),
+                        source: "general".to_string(),
+                        component: "nemesis_logger".to_string(),
+                        file: String::new(),
+                        line: 0,
+                        message: format!(
                             "日志管线恢复：曾中断 {} 秒，期间丢弃约 {} 条日志记录（writer={}/{}）",
                             since.elapsed().as_secs(),
                             dropped,
                             self.dir.display(),
                             self.prefix
                         ),
-                        "fields": {},
-                    });
-                    if let Some(f) = st.file.as_mut() {
+                        fields: Default::default(),
+                    };
+                    let marker = serde_json::to_string(&marker).unwrap_or_default();
+                    if let Some(f) = st.file.as_mut()
+                        && !marker.is_empty()
+                    {
                         let _ = f.write_all(format!("{marker}\n").as_bytes());
                     }
                 }

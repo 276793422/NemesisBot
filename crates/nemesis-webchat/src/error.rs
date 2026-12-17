@@ -13,8 +13,14 @@
 //! - 502 upstream_error / 503 service_unavailable / 504 timeout_error：
 //!   瞬时故障（CDP/导航/求值、队列满、等待超预算）——lane：可重试 →
 //!   failover 自然轮转。
-//! - 500 api_error：网关自身 bug 面（worker panic/消失；lane：不可重试，
-//!   诚实暴露）。
+//! - 500 api_error：网关自身 bug 面（worker panic/消失、spawn 后不变式
+//!   违例如 DevToolsActivePort 缺失）。lane 行为注记（2026-12-18 校正）：
+//!   HTTP wire 面经 from_status(500) 现归 Overloaded **可重试**（2026-11-24
+//!   class_by_status 单一真相源补齐把 500 收进过载族）——本分类学的「自身
+//!   bug 面」语义靠状态码已不可达，只余 type slug 区分；进程内 lane 对
+//!   Internal 不走特例、同样可重试。因此**驱动类失败（求值异常等）严禁
+//!   归 Internal**——须归 Upstream 502 以命中进程内 provider 的不可重试
+//!   特例（BUG-20261218-003）。
 //! - 499 cancelled：客户端断开/网关关停引发的 turn 中止——只在内部流
 //!   转，永不投影到 HTTP 面（499 非法定标准码）。
 

@@ -22,6 +22,9 @@ reqwest = { workspace = true }
 # 依赖 PATH 解析——canonicalize 只按 cwd 解析必 Err → 防护对该形态无牙。
 # which 是 PATH+PATHEXT 解析的既定真相源（nemesis-lsp/nemesis-browser 同源）。
 which = { workspace = true }
+# BUG-20261218-002：自引用闸 tilde 臂的生产 home 源（dirs::home_dir() 传
+# expand_tilde_with_home——与 nemesis-config::expand_tilde 内部同源）。
+dirs = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "macros"] }

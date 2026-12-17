@@ -1434,6 +1434,40 @@ fn test_expand_tilde_backslash_prefix() {
     assert!(result.ends_with("custom\\path") || result.ends_with("custom/path"));
 }
 
+// BUG-20261218-002：expand_tilde_with_home 注入 seam 本体锁——home 注入
+// 临时目录时 `~`/`~/`/`~\` 全形态展开到注入值（不依赖真实 home，环境无关）；
+// home=None 时按原文返回（expand_tilde 在 dirs 缺 home 时的回落语义）。
+#[test]
+fn test_expand_tilde_with_home_injection_bug20261218_002() {
+    let home = tempfile::tempdir().unwrap();
+
+    assert_eq!(
+        expand_tilde_with_home("~", Some(home.path())),
+        home.path().to_path_buf(),
+        "裸 `~` = 注入 home 本体"
+    );
+    assert_eq!(
+        expand_tilde_with_home("~/sub/file", Some(home.path())),
+        home.path().join("sub/file"),
+        "`~/` 形态 join 注入 home"
+    );
+    assert_eq!(
+        expand_tilde_with_home("~\\sub\\file", Some(home.path())),
+        home.path().join("sub\\file"),
+        "`~\\` 反斜杠形态 join 注入 home"
+    );
+    assert_eq!(
+        expand_tilde_with_home("~/sub/file", None),
+        PathBuf::from("~/sub/file"),
+        "home=None 按原文返回（不展开）"
+    );
+    assert_eq!(
+        expand_tilde_with_home("plain/path", Some(home.path())),
+        PathBuf::from("plain/path"),
+        "无 tilde 前缀不受注入影响"
+    );
+}
+
 #[test]
 fn test_save_config_creates_parent_dirs() {
     let dir = tempfile::tempdir().unwrap();

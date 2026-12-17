@@ -14,7 +14,7 @@ vi.mock('../../composables/useWSAPI', () => ({
 
 import { installNemesisSkin, NEMESIS_SKIN_VERSION } from '../contract'
 import { NAV_GROUPS, visibleNavGroups, flatNavModel } from '../navModel'
-import { allSchemaFields } from '../configSchema'
+import { allSchemaFields, configSchema, schemaPageIds } from '../configSchema'
 import { router } from '../../router'
 import configDefault from '../../../../nemesisbot/config/config.default.json'
 
@@ -211,46 +211,18 @@ describe('导航模型与路由一致性（契约 vs router）', () => {
     ].sort())
   })
 
-  it('皮肤 flyout 投影表与 navModel 门控同源（2026-12-04：security-overview/local-models 漏收编 = 红）', () => {
-    // projection.ts 自持一份 ITEM_FEATURE（navMore 过滤臂），注释承诺
-    // 「与 navModel 同源」——R497 同族第三份拷贝，契约测试此前只兜
-    // navModel↔router 两面。该表对「路径常注册」类条目（loops→LOOP，
-    // /executors 无门常注册）是承重层：router.resolve 拦不住，漏收编
-    // 即死按钮复发（BUG-20261129-057 同族）。本测试钉死：NAV_MORE 每个
-    // navModel 认识的门控 id，projection 表必须同名收编。
+  it('皮肤 flyout 投影自 navModel 派生（BUG-20261217-028：禁止第二份静态导航/门控表 = 红）', () => {
+    // 旧 projection.ts 自持 NAV_MORE 静态表 + 第二份 ITEM_FEATURE（R497 同族
+    // 第三拷贝）——navModel 长到 55 项后表漂到 ~20 页 flyout 不可达（
+    // 「其余全部管理页」契约破产）+ 标签漂移（HOOK/Tools 未跟 2026-11-17
+    // 更名）。修复 = computeNavMoreItems() 从 flatNavModel 派生；本测试钉
+    // 结构性前提：projection 引 navModel 单一真相源、不再自持静态表
+    // （行为面完备性由 projection.spec 派生断言钉）。
     const projSrc = readFileSync(resolve(import.meta.dirname, '../projection.ts'), 'utf8')
-    const navSrc = readFileSync(resolve(import.meta.dirname, '../navModel.ts'), 'utf8')
-    const moreBlock = projSrc.slice(
-      projSrc.indexOf('const NAV_MORE'),
-      projSrc.indexOf('const ITEM_FEATURE'),
-    )
-    const moreIds = [...moreBlock.matchAll(/id: '([^']+)'/g)].map((m) => m[1])
-    expect(moreIds.length).toBeGreaterThan(20) // NAV_MORE 解析失败 = 红防假绿
-    // 剥行注释（projection 表内有「曾陈旧地写 scanner: 'SECURITY'」历史
-    // 注记，不剥会误匹配）+ 标识符边界锚定（overview 不得命中
-    // security-overview 的尾巴）。
-    const strip = (s: string) => s.replace(/\/\/[^\n]*/g, '')
-    const navTable = strip(
-      navSrc.slice(
-        navSrc.indexOf('const ITEM_FEATURE'),
-        navSrc.indexOf('export const NAV_GROUPS'),
-      ),
-    )
-    const projTable = strip(
-      projSrc.slice(
-        projSrc.indexOf('const ITEM_FEATURE'),
-        projSrc.indexOf('// ---- 会话时间分组'),
-      ),
-    )
-    const gateOf = (table: string, id: string) =>
-      table.match(new RegExp("(?:^|[^A-Za-z0-9_-])'?" + id + "'?: '([A-Z_]+)'"))?.[1]
-    const missing: string[] = []
-    for (const id of moreIds) {
-      const navGate = gateOf(navTable, id)
-      if (!navGate) continue // navModel 不门控的 id（overview/logs/...）不比
-      if (gateOf(projTable, id) !== navGate) missing.push(`${id}（应为 ${navGate}）`)
-    }
-    expect(missing).toEqual([])
+    expect(projSrc).toContain("from './navModel'")
+    expect(projSrc).toContain('computeNavMoreItems')
+    expect(projSrc).not.toMatch(/const NAV_MORE\b/)
+    expect(projSrc).not.toMatch(/const ITEM_FEATURE\b/)
   })
 })
 
@@ -311,6 +283,21 @@ describe('config schema 漂移防线（v2 修订）', () => {
         expect(f.default).toBeLessThanOrEqual(f.range!.max)
       }
     }
+  })
+
+  it('schema 每个字段都经 config.schema(pageId) 可达（fields ↔ pages 两半成对 = BUG-20261217-027 回归锁）', () => {
+    // FIELDS 注册了字段而 PAGE_TITLES 缺页标题 → 该页整页不可达（
+    // config.schema(pageId) 恒 null、pages() 不含）——user_profile（6 字段）
+    // 与 session_error（1 字段）曾整段失踪。本测试从 pages 侧反扫：任何
+    // 已注册字段都必须被某个 pageId 的 schema 收录；新页只加 FIELDS 不加
+    // PAGE_TITLES 在此红。
+    const reach = new Set<string>()
+    for (const pid of schemaPageIds()) {
+      for (const f of configSchema(pid)!.fields) reach.add(f.key)
+    }
+    expect(reach.size).toBeGreaterThan(40) // 反扫失败（空集）= 红防假绿
+    const missing = allSchemaFields().filter((f) => !reach.has(f.key))
+    expect(missing.map((f) => f.key)).toEqual([]) // 失败时列出全部不可达字段
   })
 })
 

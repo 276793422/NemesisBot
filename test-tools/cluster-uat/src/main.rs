@@ -2194,6 +2194,26 @@ fn u_require_no_dispatches(db_path: &Path, issue_id: i64) -> Result<(), String> 
     }
 }
 
+/// 停车档案总监在场双形态校验（BUG-20261217-014）。合法形态二：
+/// ① stop_kind=director_exhausted（修订链烧尽型，director_terminal_close
+/// arm=None 内置档案）；② stop_kind 沿用原臂值（如 redispatch_budget，
+/// arm=Some 沿用原臂现场——12-12 批 1「停车出口接总监」契约）且
+/// attempted 记总监介入。oracle 修 LastBusinessMessage（快照兼容，d806f99d0）
+/// 后总监第 2 轮方案与第 1 轮相同 → 方案去重穷尽走预算臂形态 →
+/// 旧单形态断言假红。不变量：无论形态，档案必须记总监在场。
+fn u_require_director_trail(body: &str) -> Result<(), String> {
+    if body.contains("\"director_exhausted\"") {
+        return Ok(());
+    }
+    if body.contains("\"redispatch_budget\"") && body.contains("\"action\": \"director\"") {
+        return Ok(());
+    }
+    Err(format!(
+        "停车档案 stop_kind 应为 director_exhausted 或 redispatch_budget+总监在场（BUG-20261217-014 双形态契约）: {}",
+        trunc(body, 300)
+    ))
+}
+
 /// 单 issue 全部派发行的状态序列（T43/T46 账本断言：fail/done 等终态可读）。
 fn u_dispatch_states(db_path: &Path, issue_id: i64) -> Vec<String> {
     nemesis_board::BoardStore::open(db_path, "NB")
@@ -6860,11 +6880,8 @@ async fn main() {
                 .join(format!("{fail_number}.json"));
             match std::fs::read_to_string(&handoff_path) {
                 Ok(body) => {
-                    if !body.contains("\"director_exhausted\"") {
-                        return fail(
-                            "T28",
-                            format!("停车档案 stop_kind 应为 director_exhausted: {}", trunc(&body, 300)),
-                        );
+                    if let Err(e) = u_require_director_trail(&body) {
+                        return fail("T28", e);
                     }
                 }
                 Err(e) => {
@@ -7090,11 +7107,8 @@ async fn main() {
                 .join(format!("{unsure_number}.json"));
             match std::fs::read_to_string(&handoff_path) {
                 Ok(body) => {
-                    if !body.contains("\"director_exhausted\"") {
-                        return fail(
-                            "T28",
-                            format!("停车档案 stop_kind 应为 director_exhausted: {}", trunc(&body, 300)),
-                        );
+                    if let Err(e) = u_require_director_trail(&body) {
+                        return fail("T28", e);
                     }
                 }
                 Err(e) => {
@@ -7895,11 +7909,16 @@ async fn main() {
             }
 
             let n = dispatch_count(fail_issue);
-            if n != 3 {
+            // BUG-20261217-015：3..=5 双合法——3=修单否证不复活旧形态；4/5=
+            // 总监前置裁决下修单挑战否证 → 源单恢复重派（amendment 否证恢复
+            // 链路，每总监轮至多一次恢复；预算重派≤2 + 总监修单复活≤2 →
+            // 上界 5）。oracle 修 LastBusinessMessage 后修单评审可走复现失败
+            // 申报分支 → 恢复重派为合法拍。
+            if !(3..=5).contains(&n) {
                 return fail(
                     "T30",
                     format!(
-                        "③源单终态应 3 次派发（1 首派 + ❌重派×2；修订单派发另计），实际 {n}"
+                        "③源单终态应 3-5 次派发（1 首派 + ❌重派×2 + 总监修单否证恢复 0..=2；修订单派发另计），实际 {n}"
                     ),
                 );
             }
@@ -7929,11 +7948,8 @@ async fn main() {
                 .join(format!("{fail_number}.json"));
             match std::fs::read_to_string(&archive) {
                 Ok(body) => {
-                    if !body.contains("\"director_exhausted\"") {
-                        return fail(
-                            "T30",
-                            format!("③停车档案 stop_kind 应为 director_exhausted: {}", trunc(&body, 300)),
-                        );
+                    if let Err(e) = u_require_director_trail(&body) {
+                        return fail("T30", format!("③{e}"));
                     }
                 }
                 Err(e) => {
@@ -8972,11 +8988,8 @@ async fn main() {
                 .join(format!("{d3_number}.json"));
             match std::fs::read_to_string(&handoff_path) {
                 Ok(body) => {
-                    if !body.contains("\"director_exhausted\"") {
-                        return fail(
-                            "T34",
-                            format!("停车档案 stop_kind 应为 director_exhausted: {}", trunc(&body, 300)),
-                        );
+                    if let Err(e) = u_require_director_trail(&body) {
+                        return fail("T34", e);
                     }
                 }
                 Err(e) => {

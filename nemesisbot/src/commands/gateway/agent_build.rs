@@ -598,6 +598,39 @@ pub(crate) async fn init_agent(
         );
     }
 
+    // BUG-20261217-019 第二腿：MCP 热重载同步钩子——上方 startup 桥是
+    // workflow 注册表的快照（对每个工具 Arc::clone 的全量持有），对
+    // AgentLoop 侧热重载对账（移除/替换重挂）永远失聪：purge 后 workflow
+    // 车道幽灵工具照旧可调，孤儿 MCP client 子进程被桥 Arc 钉死不退。
+    // removed → unregister；added → 同款 AgentToolAdapter 包装重挂
+    // （DashMap 同名覆盖 = 替换语义）。启动挂载在钩子注册之前，不经钩子。
+    #[cfg(feature = "workflow")]
+    {
+        let wf_registry = Arc::clone(&workflow_tool_registry);
+        #[cfg(feature = "security")]
+        let wf_security = security_plugin.clone();
+        agent_loop.set_mcp_sync_hook(Arc::new(move |removed, added| {
+            for name in &removed {
+                wf_registry.unregister(name);
+            }
+            for (name, tool) in added {
+                #[cfg(feature = "security")]
+                let adapted = nemesis_agent::tool_adapter::AgentToolAdapter::new(
+                    name.clone(),
+                    tool,
+                    wf_security.clone(),
+                );
+                #[cfg(not(feature = "security"))]
+                let adapted =
+                    nemesis_agent::tool_adapter::AgentToolAdapter::new(name.clone(), tool);
+                wf_registry.register(adapted);
+            }
+        }));
+        info!(
+            "[Gateway] MCP reload sync hook registered (workflow registry follows purge/re-mount)"
+        );
+    }
+
     // workflow `tool` 节点安全执行通道（A 批五闸补齐）：把 AgentLoop 的
     // dispatch 瀑布（estop/hidden/tier/plan 写闸/安全 8 层+审批/guardian/
     // args_validator，闸序单一真相源零重实现）接到 tool 节点——替换引擎

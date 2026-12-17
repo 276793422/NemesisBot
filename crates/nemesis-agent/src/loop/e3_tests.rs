@@ -2185,3 +2185,100 @@ async fn redo_backfill_records_ledger_append() {
     );
     delete_chat_log(&key);
 }
+
+/// 回归锁（BUG-20261217-017）：**部分**退役窗口的 rewind 不得盖「applied」
+/// 戳。三轮摆 a（T1 建、T3 改）+ b（T2 建）：R1 rewind 截 T3 → 退役 T3
+/// 封印；redo 行回填 + 前向恢复（不重建索引）；R2 rewind 截 T2+T3——窗口
+/// 内 T2 条目存活（b 可回滚）而 T3 封印已退役（a 无基线）。修复前：回执
+/// 「applied」、b 删 a 留 v2（撕裂态：对话回到 T1 后，盘面 a=v2 不对应任
+/// 何历史时点）。修复后：file_restore=partial + retired_paths 点名 a +
+/// note；b 正常回滚；二次 redo 仍整窗前向恢复（undo 载体不受退役影响）。
+#[tokio::test]
+async fn e3_rewind_partial_retired_window_honest_partial_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ws");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let al = AgentLoop::new(Box::new(E3NoopProvider), e3_config());
+    al.set_checkpoint_store(Arc::new(crate::checkpoint::CheckpointStore::new(
+        None,
+        root.clone(),
+    )));
+    let key = e3_uniq_key("partial-retired");
+    delete_chat_log(&key);
+    let cp = al.attached_checkpoint().unwrap();
+    let a_abs = root.join("a.txt");
+    let b_abs = root.join("b.txt");
+    let fc = |p: &std::path::Path, k: FileChangeKind| FileChange {
+        path: p.to_string_lossy().to_string(),
+        kind: k,
+    };
+
+    // T1：a Create（基线 None）→ 落 v1。
+    cp.begin(1, "turn 1");
+    cp.snapshot(&fc(&a_abs, FileChangeKind::Create)).await;
+    std::fs::write(&a_abs, "v1").unwrap();
+    e3_append(&key, "user", "t1", Some(1));
+    // 生产形态：marker 只戳 user 行，assistant 行 checkpoint_turn=None。
+    e3_append_fc(&key, "t1 done", None, &[fc(&a_abs, FileChangeKind::Create)]);
+    // T2：b Create（基线 None）→ 落 v1。
+    cp.begin(2, "turn 2");
+    cp.snapshot(&fc(&b_abs, FileChangeKind::Create)).await;
+    std::fs::write(&b_abs, "v1").unwrap();
+    e3_append(&key, "user", "t2", Some(2));
+    e3_append_fc(&key, "t2 done", None, &[fc(&b_abs, FileChangeKind::Create)]);
+    // T3：a Modify（基线 v1）→ 落 v2。
+    cp.begin(3, "turn 3");
+    cp.snapshot(&fc(&a_abs, FileChangeKind::Modify)).await;
+    std::fs::write(&a_abs, "v2").unwrap();
+    e3_append(&key, "user", "t3", Some(3));
+    e3_append_fc(&key, "t3 done", None, &[fc(&a_abs, FileChangeKind::Modify)]);
+    assert_eq!(read_chat_log(&key, 100, None).1, 6);
+
+    // R1：截 T3（index 3 = T2 assistant 行，turn 对齐保留 T2）→ a 回滚 v1，
+    // T3 封印随截断退役。
+    let r1 = al.rewind_to_message(&key, 3, false, None).await.unwrap();
+    assert_eq!(r1["file_restore"], "applied", "首回退全量恢复: {r1}");
+    assert_eq!(std::fs::read_to_string(&a_abs).unwrap(), "v1");
+    assert_eq!(std::fs::read_to_string(&b_abs).unwrap(), "v1");
+    assert_eq!(read_chat_log(&key, 100, None).1, 4);
+    // redo：行回填 + 前向恢复 a=v2（封印仍退役）。
+    let rd1 = al.redo_rewind(&key).await.unwrap();
+    assert_eq!(rd1["file_restore"], "applied", "{rd1}");
+    assert_eq!(std::fs::read_to_string(&a_abs).unwrap(), "v2");
+    assert_eq!(std::fs::read_to_string(&b_abs).unwrap(), "v1");
+    assert_eq!(read_chat_log(&key, 100, None).1, 6);
+
+    // R2：截 T2+T3（index 1）——窗口内 T2 条目存活、T3 封印已退役：b 回滚、
+    // a 无基线。修复前「applied」谎称全量（a 留 v2）；修复后 partial 点名。
+    let r2 = al.rewind_to_message(&key, 1, false, None).await.unwrap();
+    assert_eq!(
+        r2["file_restore"], "partial",
+        "部分退役窗口不得盖 applied 戳: {r2}"
+    );
+    let retired = r2["retired_paths"].as_array().unwrap();
+    assert!(
+        retired
+            .iter()
+            .any(|p| p.as_str().unwrap().ends_with("a.txt")),
+        "retired_paths 必须点名退役路径 a.txt: {r2}"
+    );
+    let note = r2["file_restore_note"].as_str().unwrap_or("");
+    assert!(note.contains("退役"), "note 必须说明退役根因: {note}");
+    assert!(r2["blocked"].is_null(), "退役臂照常推进（110 同款）: {r2}");
+    assert_eq!(
+        std::fs::read_to_string(&a_abs).unwrap(),
+        "v2",
+        "a 无基线不可回滚（保持 redo 后实况，诚实不谎称已恢复）"
+    );
+    assert!(!b_abs.exists(), "b 有存活条目照常回滚");
+    assert_eq!(read_chat_log(&key, 100, None).1, 2, "截断照常生效");
+
+    // 二次 redo：整窗前向恢复（含退役路径 a）——undo 载体不受退役影响。
+    let rd2 = al.redo_rewind(&key).await.unwrap();
+    assert_eq!(rd2["file_restore"], "applied", "{rd2}");
+    assert_eq!(std::fs::read_to_string(&a_abs).unwrap(), "v2");
+    assert_eq!(std::fs::read_to_string(&b_abs).unwrap(), "v1");
+    assert_eq!(read_chat_log(&key, 100, None).1, 6);
+    delete_chat_log(&key);
+}

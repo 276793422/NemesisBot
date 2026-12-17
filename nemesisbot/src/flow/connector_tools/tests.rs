@@ -111,10 +111,64 @@ async fn test_op_slug_for_danger_escalation_matrix() {
 #[test]
 fn test_connectors_config_missing_file_falls_back_to_default() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let cfg = connectors_config(&tmp.path().join("nope.json"));
+    let cfg = connectors_config(&tmp.path().join("nope.json")).expect("缺文件 = 全默认");
     assert!(cfg.enabled); // 工具面默认开
     assert_eq!(cfg.max_ops_per_hour, 0); // 限频关
     assert!(cfg.finance.is_none()); // 资金 fail-closed（全 0）
+}
+
+/// BUG-20261217-032：connectors_config 四态——缺文件/缺段/带段 = Ok，
+/// 文件在场但读失败 = Err（含路径 +「读取失败」）。
+#[test]
+fn test_connectors_config_result_semantics() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("config.json");
+
+    // 缺段 = 全默认
+    std::fs::write(&path, r#"{"agents": {}}"#).expect("write");
+    let cfg = connectors_config(&path).expect("缺段 = 默认");
+    assert!(cfg.enabled);
+    assert_eq!(cfg.max_ops_per_hour, 0);
+
+    // 带段 = 读出值
+    std::fs::write(
+        &path,
+        r#"{"connectors": {"enabled": true, "max_ops_per_hour": 7}}"#,
+    )
+    .expect("write");
+    let cfg = connectors_config(&path).expect("带段 = 读出");
+    assert_eq!(cfg.max_ops_per_hour, 7);
+
+    // 在场但损坏 = Err（BUG-20261217-032 主语义）
+    std::fs::write(&path, r#"{"connectors": {"enabled": true, "require_signed"#).expect("write");
+    let err = connectors_config(&path).expect_err("读失败必须 Err");
+    assert!(err.contains("读取失败"), "err: {err}");
+    assert!(err.contains("config.json"), "err 带路径: {err}");
+}
+
+/// BUG-20261217-032：worker 侧远程执行闸四态。
+#[test]
+fn test_remote_invoke_gate_states() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("config.json");
+
+    // 缺文件 = 缺省放行（既有语义不变）
+    remote_invoke_gate(&path).expect("缺文件 = 放行");
+
+    // 缺段 = 放行
+    std::fs::write(&path, r#"{"agents": {}}"#).expect("write");
+    remote_invoke_gate(&path).expect("缺段 = 放行");
+
+    // 闸关 = 拒（既有文案不变）
+    std::fs::write(&path, r#"{"connectors": {"remote_invoke_enabled": false}}"#).expect("write");
+    let err = remote_invoke_gate(&path).expect_err("闸关必须拒");
+    assert!(err.contains("remote_invoke_enabled=false"), "err: {err}");
+
+    // 读失败 = fail-closed 拒（BUG-20261217-032 主语义）
+    std::fs::write(&path, r#"{"connectors": {"remote_invoke_enabled"#).expect("write");
+    let err = remote_invoke_gate(&path).expect_err("读失败必须拒");
+    assert!(err.contains("读取失败"), "err: {err}");
+    assert!(err.contains("config.json"), "err 带路径: {err}");
 }
 
 /// ConnectorFindTool 随 security 闸（唯一消费者 = agent_factory 注册块）——
@@ -3358,6 +3412,186 @@ async fn test_require_signed_gate_covers_remote_branch_too() {
     assert!(err.contains("⛔ TRUST"), "msg: {err}");
     let receipts = list_receipts(ws, 50, None).expect("receipts");
     assert_eq!(receipts[0].outcome, "trust_blocked");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261217-032：config.json 在场但读失败（半写/截断/占用）= 限制闸
+// 无法判定 → fail-closed 拒绝。此前读失败被折成「全默认」：已激活的限频 /
+// require_signed / script 禁用 / 远程执行闸静默失效，用户看到成功而非错误。
+// ---------------------------------------------------------------------------
+
+/// 半写形态的 config.json（编辑器保存中断 / 磁盘满截断 / 共享冲突读到半档）。
+const BROKEN_CONFIG: &str = r#"{"connectors": {"enabled": true, "require_signed"#;
+
+#[tokio::test]
+async fn test_config_unreadable_does_not_lift_active_rate_limit() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    write_connector(ws, "paper-broker", MIXED_MANIFEST);
+    let config = ws.join("config.json");
+    let valid = r#"{"connectors":{"enabled":true,"max_ops_per_hour":1}}"#;
+    std::fs::write(&config, valid).expect("config");
+
+    let tool = invoke_tool(ws, &config);
+    let positions = r#"{"connector":"paper-broker","op":"positions"}"#;
+    tool.execute(positions, &ctx())
+        .await
+        .expect("第 1 次 = 1/1");
+    let err = tool
+        .execute(positions, &ctx())
+        .await
+        .expect_err("第 2 次超限频");
+    assert!(err.contains("⛔ RATE LIMIT"), "限额已激活: {err}");
+
+    // config 变为「在场但读失败」→ 限额闸不可判定，必须拒绝（不是解除限额）。
+    std::fs::write(&config, BROKEN_CONFIG).expect("config");
+    let (result, returned) = tool.execute_with_receipt(positions, &ctx()).await;
+    let err = result.expect_err("config 读失败 ≠ 解除限额");
+    assert!(err.contains("⛔ CONFIG"), "msg: {err}");
+    assert!(
+        err.contains(&config.display().to_string()),
+        "文案指认读不了的文件: {err}"
+    );
+    assert!(err.contains("未执行"), "msg: {err}");
+    // 拒绝有账：error 凭条、额度未消耗。
+    let r = returned.expect("拒绝落凭条");
+    assert_eq!(r.outcome, "error");
+    assert!(r.budget_consumed.is_none(), "未执行 = 额度未消耗");
+    assert!(r.summary.contains("读取失败"), "summary: {}", r.summary);
+
+    // config 恢复可读 → 限额原样生效（被拒的那次没有偷额度）。
+    std::fs::write(&config, valid).expect("config");
+    let err = tool
+        .execute(positions, &ctx())
+        .await
+        .expect_err("限额仍然生效");
+    assert!(err.contains("⛔ RATE LIMIT"), "msg: {err}");
+    let receipts = list_receipts(ws, 50, None).expect("receipts");
+    assert_eq!(
+        receipts.iter().filter(|r| r.outcome == "executed").count(),
+        1,
+        "全程只有第 1 次 executed: {:?}",
+        receipts
+            .iter()
+            .map(|r| r.outcome.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn test_config_unreadable_rejects_signed_trusted_connector_too() {
+    // 签名 + 信任库收录 ≠ 豁免：限额/禁用闸对全部连接器生效，config 读失败
+    // 即全部不可判定。
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    write_connector(ws, "paper-broker", MIXED_MANIFEST);
+    let dir = ws.join("connectors").join("paper-broker");
+    let pair = nemesis_connectors::signing::generate_key_pair().expect("keygen");
+    let store = nemesis_connectors::signing::workspace_trust_store(ws);
+    store.add_key(
+        &pair.public_key,
+        "test-signer",
+        nemesis_connectors::signing::TrustLevel::Verified,
+    );
+    nemesis_connectors::signing::sign_connector_dir(&dir, &pair.private_key).expect("sign");
+
+    let config = ws.join("config.json");
+    std::fs::write(&config, BROKEN_CONFIG).expect("config");
+    let err = invoke_tool(ws, &config)
+        .execute(r#"{"connector":"paper-broker","op":"positions"}"#, &ctx())
+        .await
+        .expect_err("签名连接器在 config 读失败时同样拒绝");
+    assert!(err.contains("⛔ CONFIG"), "msg: {err}");
+    let receipts = list_receipts(ws, 50, None).expect("receipts");
+    assert!(
+        receipts.iter().all(|r| r.outcome != "executed"),
+        "不得落 executed: {:?}",
+        receipts
+            .iter()
+            .map(|r| r.outcome.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// 臂④ 延伸：config `connectors.script.default_timeout_secs = 0`（用户显式
+/// 禁用全部 script op）不得因 config 变为读失败而被解除。
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn test_config_unreadable_does_not_lift_script_disable() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    write_connector(ws, "script-demo", &script_manifest());
+    let config = ws.join("config.json");
+    std::fs::write(
+        &config,
+        r#"{"connectors":{"enabled":true,"script":{"default_timeout_secs":0}}}"#,
+    )
+    .expect("config");
+    let tool = invoke_tool(ws, &config);
+    let loop_arc = loop_with_exec(ws);
+    tool.set_loop(Arc::downgrade(&loop_arc));
+
+    let greet = r#"{"connector":"script-demo","op":"greet","args":{"name":"x"}}"#;
+    let err = tool.execute(greet, &ctx()).await.expect_err("0 = 全拒");
+    assert!(err.contains("script 执行被配置禁用"), "{err}");
+
+    std::fs::write(&config, BROKEN_CONFIG).expect("config");
+    let err = tool
+        .execute(greet, &ctx())
+        .await
+        .expect_err("config 读失败 ≠ 解除 script 禁用");
+    assert!(err.contains("⛔ CONFIG"), "msg: {err}");
+    let receipts = list_receipts(ws, 50, None).expect("receipts");
+    assert!(
+        receipts.iter().all(|r| r.outcome != "executed"),
+        "script 从未运行: {:?}",
+        receipts
+            .iter()
+            .map(|r| r.outcome.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// 远程分支：config 读失败 = master 侧闸全部不可判定，请求不出线。
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn test_config_unreadable_remote_branch_never_leaves_master() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    write_connector(ws, "paper-broker", MIXED_MANIFEST);
+    let config = ws.join("config.json");
+    std::fs::write(&config, BROKEN_CONFIG).expect("config");
+    let tool = invoke_tool(ws, &config);
+
+    let calls: CapturedCalls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = calls.clone();
+    tool.set_remote_call_fn(mock_remote_fn(calls, |_peer, _action, _payload| {
+        Ok(serde_json::json!({
+            "receipt": worker_receipt_json("executed", "NB-ORD-9"),
+            "result_text": "{\"executed\": true}",
+        }))
+    }));
+
+    let (result, returned) = tool
+        .execute_with_receipt(
+            r#"{"connector":"paper-broker","op":"positions","target_node":"node-b"}"#,
+            &ctx(),
+        )
+        .await;
+    let err = result.expect_err("config 读失败 = 远程分支同样拒绝");
+    assert!(err.contains("⛔ CONFIG"), "msg: {err}");
+    assert!(
+        captured.lock().expect("calls lock").is_empty(),
+        "请求不出线（RPC 通道零调用）"
+    );
+    let r = returned.expect("拒绝落凭条");
+    assert_eq!(r.outcome, "error");
+    assert!(r.budget_consumed.is_none(), "未派发 = 额度未消耗");
+    assert_eq!(
+        tool.budget
+            .rate_used("paper-broker", chrono::Utc::now().timestamp_millis()),
+        0
+    );
 }
 
 #[tokio::test]

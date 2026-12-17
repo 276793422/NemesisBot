@@ -1547,16 +1547,33 @@ pub fn dispatch_subissue_auto_core(
                         &issue.required_tags,
                         experts,
                     );
-                    if let Err(ce) = store.add_comment(nemesis_board::NewComment {
-                        issue_id: issue.id,
-                        author: nemesis_board::Actor::system("board"),
-                        content: outcome.render_comment(
-                            issue.required_profession.as_deref(),
-                            &issue.required_tags,
-                        ),
-                        parent_id: None,
-                        ctype: nemesis_board::CommentType::System,
-                    }) {
+                    // 评论去重（BUG-20261217-031）：🎯/📐 与 ⏸/⚠ 同纪律
+                    // ——target 解析在执行闸之前，执行器缺席/begin 失败的
+                    // 停车单 sweep 每 tick 重走 ladder，无去重 = 每 20s
+                    // 重打一条刷屏。本单已有**同形**结论（🎯 命中形 / 📐
+                    // 全灭形）→ 跳过；形别变化（名册/要求变化）照打新评论。
+                    let hit = outcome.target.is_some();
+                    let already_noted = store
+                        .list_comments(issue.id)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|c| {
+                            c.ctype == nemesis_board::CommentType::System
+                                && (hit && c.content.contains("🎯 专家定向")
+                                    || !hit && c.content.contains("📐 专家阶梯全未命中"))
+                        });
+                    if !already_noted
+                        && let Err(ce) = store.add_comment(nemesis_board::NewComment {
+                            issue_id: issue.id,
+                            author: nemesis_board::Actor::system("board"),
+                            content: outcome.render_comment(
+                                issue.required_profession.as_deref(),
+                                &issue.required_tags,
+                            ),
+                            parent_id: None,
+                            ctype: nemesis_board::CommentType::System,
+                        })
+                    {
                         tracing::warn!(
                             "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
                             issue.id
@@ -1578,7 +1595,10 @@ pub fn dispatch_subissue_auto_core(
                     // 明细与决策面同源，含授予标签合并）。
                     let detail = match_failure_detail(&issue, candidates); // 兜底开关（集群完备性）：无人匹配但任务必须
                     // 做下去——按配置兜底派给候选节点（派发前 ⚠ 评论留痕；
-                    // 与 ⏸ 停车评论是不同语义，不受去重约束）。
+                    // 与 ⏸ 停车评论是不同语义）。⚠ 同样过 sweep 重试循环
+                    // （fallback 派出 begin 失败 → 停车 → 每 tick 重走），
+                    // 同 target 结论去重（BUG-20261217-031 横向扫）；target
+                    // 变化（候选池变化）照打新评论。
                     if let Some((fb_target, reason)) =
                         pick_fallback_target(board_cfg, store, candidates, &issue)
                     {
@@ -1593,17 +1613,28 @@ pub fn dispatch_subissue_auto_core(
                         } else {
                             format!("；已授予标签 [{}]", granted_new.join(","))
                         };
-                        if let Err(ce) = store.add_comment(nemesis_board::NewComment {
-                        issue_id: issue.id,
-                        author: nemesis_board::Actor::system("board"),
-                        content: format!(
-                            "⚠ 无人匹配（角色/标签要求）：{reason}，按兜底策略派给 {fb_target}（board.dispatch.fallback）{grant_note}"
-                        ),
-                        parent_id: None,
-                        ctype: nemesis_board::CommentType::System,
-                    }) {
-                        tracing::warn!("[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）", issue.id);
-                    }
+                        let already_warned = store
+                            .list_comments(issue.id)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|c| {
+                                c.ctype == nemesis_board::CommentType::System
+                                    && c.content.contains("⚠ 无人匹配")
+                                    && c.content.contains(&format!("派给 {fb_target}"))
+                            });
+                        if !already_warned
+                            && let Err(ce) = store.add_comment(nemesis_board::NewComment {
+                                issue_id: issue.id,
+                                author: nemesis_board::Actor::system("board"),
+                                content: format!(
+                                    "⚠ 无人匹配（角色/标签要求）：{reason}，按兜底策略派给 {fb_target}（board.dispatch.fallback）{grant_note}"
+                                ),
+                                parent_id: None,
+                                ctype: nemesis_board::CommentType::System,
+                            })
+                        {
+                            tracing::warn!("[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）", issue.id);
+                        }
                         fb_target
                     } else {
                         // 诚实留痕：不悄悄留 backlog。sweep 静默路径（!notify_park）

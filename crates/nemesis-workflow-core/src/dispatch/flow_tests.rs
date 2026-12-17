@@ -388,3 +388,103 @@ fn flow兜底命中_警告评论_标签授予() {
         "兜底派发成功转 in_progress"
     );
 }
+
+/// BUG-20261217-031 横向扫回归锁：auto_core 兜底 ⚠ 评论在 sweep 重试
+/// 循环同 target 不重打——fallback 派出 begin 失败 → 停车 → sweep 每
+/// tick 重走兜底臂，无去重 = 每 20s 重打一条刷屏。target 变化（候选池
+/// 变化）照打新评论。
+#[test]
+fn auto_core兜底警告_sweep重试同target不重打() {
+    struct FailingBeginCluster;
+    impl ExecutionBackend for FailingBeginCluster {
+        fn id(&self) -> &str {
+            "fake-b37-fail"
+        }
+        fn declares(&self) -> Vec<BackendCandidate> {
+            vec![candidate()]
+        }
+        fn can_run(&self, _req: &DispatchRequest) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn max_inflight(&self, _node_id: &str) -> Option<u32> {
+            None
+        }
+        fn supports_file_anchor(&self, _node_id: &str) -> bool {
+            true
+        }
+        fn begin(&self, _req: &DispatchRequest) -> Result<String, String> {
+            Err("集群执行器受理失败（停车重试形态）".to_string())
+        }
+        fn submit(
+            &self,
+            _task_id: &str,
+            _req: DispatchRequest,
+        ) -> Result<BackendAdmission, String> {
+            unreachable!("begin 已 Err，submit 不达")
+        }
+        fn cancel(&self, _task_id: &str, _reason: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn status(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let b: Arc<dyn ExecutionBackend> = Arc::new(FailingBeginCluster);
+    let bof = move |t: &str| (t == "node-b37").then(|| b.clone());
+
+    let store = open_store("auto-warn-dedup");
+    // required_tags=rust（候选无标签 → 匹配全灭）；兜底 Role 档松弛命中。
+    let issue = issue_of(&store, "兜底警告去重单", None, vec!["rust".into()]);
+    let issue = store
+        .set_issue_execution(issue.id, Some(ExecutionTier::Cluster), &actor())
+        .expect("钉集群档");
+    let cfg = nemesis_config::BoardFlagConfig::default(); // fallback 默认 Role
+
+    let warn_count = |store: &Arc<BoardStore>, id: i64| -> usize {
+        store
+            .list_comments(id)
+            .expect("comments")
+            .iter()
+            .filter(|c| c.content.contains("⚠ 无人匹配"))
+            .count()
+    };
+
+    // 首派：⚠ 打出 → begin Err = 停车（装配侧进 park 池）。
+    assert!(
+        dispatch_subissue_auto_core(
+            Some(&cfg),
+            &store,
+            &[candidate()],
+            &bof,
+            &[],
+            issue.id,
+            &actor(),
+            true,
+        )
+        .is_err(),
+        "begin 失败 = 派发 Err（停车）"
+    );
+    assert_eq!(warn_count(&store, issue.id), 1, "首派一条 ⚠");
+
+    // sweep 重试 ×2（每 tick 重走兜底臂）：同 target ⚠ 不重打。
+    for _ in 0..2 {
+        assert!(
+            dispatch_subissue_auto_core(
+                Some(&cfg),
+                &store,
+                &[candidate()],
+                &bof,
+                &[],
+                issue.id,
+                &actor(),
+                true,
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(
+        warn_count(&store, issue.id),
+        1,
+        "sweep 重试同 target ⚠ 不重打（缺陷本体 = 旧代码这里变 3）"
+    );
+}

@@ -51,9 +51,50 @@ fn empty_session_key_skips_opt2() {
     assert_eq!(chat_id, "x");
 }
 
-/// `to` 缺失 → 空串（出站侧 fail-soft 的既有形态，不 panic）。
+/// `to` 缺失 → broadcast 兜底（BUG-20261217-020 重钉：旧契约「空串
+/// fail-soft」把缺陷钉成了形状——空 chat_id 是 WebChannel 硬 ERROR +
+/// 回复彻底丢失，不是软失败；broadcast 使回复至少 Dashboard 可见）。
 #[test]
 fn missing_to_yields_empty_string() {
     let chat_id = cron_fire_chat_id("web", "agent:main:session:c1", None, None);
+    assert_eq!(chat_id, "web:broadcast");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261217-020：全空 resolution 兜底 web:broadcast——默认形态任务
+// （无 session_key/to/无绑定标签页）此前产出空 chat_id，WebChannel 格式
+// 闸硬 ERROR（每火刷屏）且回复彻底丢失（不投递、不落会话历史）。
+// ---------------------------------------------------------------------------
+
+/// 默认形态（无 session_key / 无 to / 无绑定）→ broadcast 兜底，
+/// 不再产出空 chat_id。
+#[test]
+fn default_form_empty_resolution_falls_back_to_broadcast() {
+    let chat_id = cron_fire_chat_id("web", "", None, None);
+    assert_eq!(
+        chat_id, "web:broadcast",
+        "默认形态任务回复必须可达（Dashboard 在场即可见），不得产空 chat_id"
+    );
+}
+
+/// 会话绑定态但标签页已关（router None）且无 to → 同兜底（旧形态空串）。
+#[test]
+fn session_bound_but_unbound_tab_and_no_to_also_broadcast() {
+    let chat_id = cron_fire_chat_id("web", "agent:main:session:c1", None, None);
+    assert_eq!(chat_id, "web:broadcast");
+}
+
+/// 显式 to 仍优先于兜底（已有覆盖，此处钉空兜底不吞显式目标）。
+#[test]
+fn explicit_to_still_wins_over_broadcast_fallback() {
+    let chat_id = cron_fire_chat_id("web", "", None, Some("web:some-tab"));
+    assert_eq!(chat_id, "web:some-tab");
+}
+
+/// 非 web 通道全空维持空串——各通道自有格式闸，cron 不代行处置
+/// （行为不变钉）。
+#[test]
+fn non_web_empty_resolution_unchanged() {
+    let chat_id = cron_fire_chat_id("telegram", "", None, None);
     assert_eq!(chat_id, "");
 }

@@ -2302,6 +2302,9 @@ async function rewindToTurnStart(msg: ChatMessage): Promise<RegenPlan | null> {
       }
     }
     rewindToastSummary(resp)
+    // BUG-20261217-018：回退成功且后端报 redoable → 本会话亮「撤销回退」
+    // （redo 后端能力完整、此前 UI 零消费；撤掉的对话此前无任何撤销回退面）。
+    if (resp?.redoable) redoAvailable.value = true
     // 等重同步落地再续作：本地回显若抢在 replace 前入列，会被整视图替换
     // 冲掉（流式占位同理）。响应丢失由 resync 的 10s 安全超时放行。
     await resyncFromLog()
@@ -2358,6 +2361,73 @@ async function doRegenerate(msg: ChatMessage) {
  *  轮原子移除。 */
 async function doDeleteTurn(msg: ChatMessage) {
   await rewindToTurnStart(msg)
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261217-018：sessions.redo 前端接线——后端 E3 redo 能力完整（per-session
+// undo 栈 cap8 LIFO + 冲突预检/force 语义，R6303 实机驱动 11/11），UI 零消费点
+// （无按钮/无斜杠/无面板项）：用户回退（撤销此问/删除整轮/重新生成）后无法
+// 撤销回退，且 rewindActions 的首轮守卫移除正当性注释（「before(0)=清空会话
+// 合法且有确认/重做兜底」）引用的兜底实际不存在。接线形态：回退成功
+// （receipt redoable=true）后当前会话亮「撤销回退」条；redo 栈无深度查询
+// 面——条按会话粘滞（切会话即收），空栈点击由后端诚实报错 toast 承接。
+// 冲突臂对齐 rewindToTurnStart 同款确认 + force 重试（drifted_paths 清单）。
+// ---------------------------------------------------------------------------
+const redoAvailable = ref(false)
+watch(effectiveSid, () => {
+  redoAvailable.value = false
+})
+
+function redoToastSummary(resp: any) {
+  const parts: string[] = [`恢复 ${resp?.restored_count ?? 0} 条消息`]
+  if (resp?.file_restore === 'applied') {
+    parts.push(
+      `文件前向：写 ${resp?.restored_files?.written?.length ?? 0} / 删 ${resp?.restored_files?.deleted?.length ?? 0}`,
+    )
+  } else if (resp?.file_restore_note) {
+    parts.push(String(resp.file_restore_note))
+  } else {
+    parts.push('文件未动')
+  }
+  toast.success(`重做成功：${parts.join('；')}`)
+}
+
+async function doRedoRewind() {
+  if (rewinding.value || !isDefaultChat.value) return
+  const sid = effectiveSid.value
+  if (!sid) return
+  rewinding.value = true
+  try {
+    let resp = await request('sessions', 'redo', { session_id: sid })
+    if (resp?.blocked) {
+      if (resp?.reason !== 'conflict') {
+        toast.error(`重做未执行：${resp?.note ?? '被后端拒绝，未做任何改动'}`)
+        return
+      }
+      const drifted: string[] = resp?.drifted_paths ?? []
+      const lines = drifted.map((p) => `${p}（外部修改过，将被重做覆盖）`).join('\n')
+      if (
+        !window.confirm(
+          `本次重做将覆盖以下 ${drifted.length} 个文件：\n${lines}\n\n列表即重做的实际波及面；确认覆盖并重做？`,
+        )
+      )
+        return
+      resp = await request('sessions', 'redo', { session_id: sid, force: true })
+      // force 只强过 conflict 预检——restore/commit 类失败仍可 blocked。
+      if (resp?.blocked) {
+        toast.error(`强制重做仍被拒绝：${resp?.note ?? '未做任何改动'}`)
+        return
+      }
+    }
+    redoToastSummary(resp)
+    redoAvailable.value = false
+    await resyncFromLog()
+  } catch (e: any) {
+    // 空栈 = 后端诚实报错（「没有可重做的回退」）——粘滞条的预期失败路径。
+    toast.error(e?.message || String(e))
+  } finally {
+    rewinding.value = false
+  }
 }
 
 /** 消息气泡的回退动作组（行号不可用=诚实不给入口）。四按钮统一走
@@ -4719,6 +4789,12 @@ onUnmounted(() => {
       <span class="failed-text">⚠ 上一轮异常中止，任务未完成（上文正文已保留，可直接继续）</span>
       <button class="failed-continue-btn" title="发送继续指令，从断点接着做" @click="continueFailedTurn">▶ 从断点继续</button>
     </div>
+    <!-- BUG-20261217-018：撤销回退条——回退成功（redoable）后亮起；redo 栈
+         无深度查询面，条按会话粘滞、空栈点击由后端诚实报错承接 -->
+    <div v-if="isDefaultChat && redoAvailable" class="redo-strip">
+      <span class="redo-text">↩ 最近一次回退可撤销（对话与文件将恢复到回退前）</span>
+      <button class="redo-btn" title="撤销最近一次消息级回退（sessions.redo）" :disabled="rewinding" @click="doRedoRewind">↩ 撤销回退</button>
+    </div>
     <!-- F1: 计划模式常驻条（工具栏可折叠，安全相关状态需要始终可见） -->
     <div v-if="isDefaultChat && chatStore.agentMode === 'plan'" class="plan-strip">
       📋 计划模式：文件修改类工具已停用（plans/ 目录写入放行）— 点击{{ resourcesCtl ? '右侧资源窗「构建/计划」' : '上方徽标' }}或发送 /build 切回
@@ -5260,6 +5336,41 @@ onUnmounted(() => {
 .failed-strip .failed-continue-btn:hover {
   color: #fff;
   background: #f56c6c;
+}
+/* BUG-20261217-018：撤销回退条（failed-strip 同款布局，中性色） */
+.redo-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary, #909399);
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+.redo-strip .redo-text {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.redo-strip .redo-btn {
+  flex-shrink: 0;
+  padding: 2px 10px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary, #909399);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+.redo-strip .redo-btn:hover:not(:disabled) {
+  color: var(--text-primary, #e5eaf3);
+  border-color: var(--text-secondary, #909399);
+}
+.redo-strip .redo-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 /* M5: 会话级 context/cost 常驻条 */
 /* B4（2026-11-09 设计定稿 §7）：一行 = 左固定文案框 + 右全宽进度条。 */
