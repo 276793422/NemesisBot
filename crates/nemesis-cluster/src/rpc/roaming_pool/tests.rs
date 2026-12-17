@@ -16,6 +16,7 @@ use super::*;
 
 const TEST_TOKEN: &str = "pool-test-token";
 const TEST_ADDR: &str = "iroh:testpeer";
+const TEST_NODE_ID: &str = "pool-test-node";
 
 // ---------------------------------------------------------------------------
 // PeerSim：自含对端模拟的假拨号器
@@ -136,6 +137,8 @@ fn make_pool(sim: &Arc<PeerSim>, heartbeat_interval: u64) -> Arc<RoamingSessionP
     let pool = Arc::new(RoamingSessionPool::new());
     pool.set_heartbeat_interval(heartbeat_interval);
     pool.set_token(TEST_TOKEN);
+    // 身份先于 dialer（生产装配同序——BUG-20261217-022 家族纪律）。
+    pool.set_node_id(TEST_NODE_ID);
     pool.set_dialer(Arc::clone(sim) as Arc<dyn RoamingDialer>);
     pool
 }
@@ -143,7 +146,7 @@ fn make_pool(sim: &Arc<PeerSim>, heartbeat_interval: u64) -> Arc<RoamingSessionP
 /// 一次 ping 帧交换。Ok(bool) = pong 合法；Err = Broken/Lost（调用方按
 /// 用例语义断言）。
 async fn ping_once(pool: &Arc<RoamingSessionPool>, sim: &Arc<PeerSim>) -> Result<bool, String> {
-    let wire = heartbeat_ping_frame();
+    let wire = heartbeat_ping_frame(TEST_NODE_ID);
     let bytes = match pool
         .exchange(
             TEST_ADDR,
@@ -162,6 +165,25 @@ async fn ping_once(pool: &Arc<RoamingSessionPool>, sim: &Arc<PeerSim>) -> Result
     Ok(resp.error.is_empty()
         && resp.action == "ping"
         && resp.payload.get("status").and_then(|s| s.as_str()) == Some("pong"))
+}
+
+/// BUG-20261217-022 回归钉：心跳 ping 帧必须携带身份并通过服务端
+/// dispatch 顶部结构校验。旧码 from=""——076 校验（2026-12-12）落地后
+/// 服务端恒拒绝（missing from）：每次心跳一条服务端 WARN + ping handler
+/// 永不执行（pong 契约断裂，链路活性经错误帧侥幸维持，故静默数日）。
+/// PeerSim 桩不跑服务端校验，本钉在帧构造层直接对 validate 断言。
+#[test]
+fn heartbeat_ping_frame_carries_identity_passes_server_validate() {
+    let bytes = heartbeat_ping_frame(TEST_NODE_ID);
+    let msg: WireMessage = serde_json::from_slice(&bytes).expect("心跳帧必须是合法 wire JSON");
+    assert_eq!(msg.from, TEST_NODE_ID, "from 必须携带本节点身份");
+    assert_eq!(
+        msg.to, TEST_NODE_ID,
+        "to 取本节点自身（new_heartbeat 同款先例）"
+    );
+    assert_eq!(msg.action, "ping");
+    msg.validate()
+        .expect("心跳帧必须通过服务端 dispatch 顶部结构校验");
 }
 
 // ---------------------------------------------------------------------------

@@ -173,6 +173,11 @@ pub(crate) struct RoamingSessionPool {
     /// 只在进程终态 cancel，与池级 stop→start 正交。None = 未注入 =
     /// never-cancelled 回落（旧装配/测试行为逐字节不变）。
     terminal: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
+    /// 本节点身份（BUG-20261217-022）：心跳 ping 帧的 from/to——空 from
+    /// 帧会被服务端 dispatch 顶部 076 结构校验拒绝（missing from）。空串
+    /// = 未注入，心跳 sweep 跳过 ping（诚实降级：闲置 TTL 逐出 + 按需
+    /// 重拨兜底）。`set_node_id` 注入。
+    node_id: std::sync::Mutex<String>,
 }
 
 impl Default for RoamingSessionPool {
@@ -194,6 +199,7 @@ impl RoamingSessionPool {
             hb_started: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             terminal: std::sync::Mutex::new(None),
+            node_id: std::sync::Mutex::new(String::new()),
         }
     }
 
@@ -230,6 +236,14 @@ impl RoamingSessionPool {
     /// 注入后台 token 快照（RpcClient::set_auth_token 转发；幂等覆盖）。
     pub(crate) fn set_token(&self, token: &str) {
         *self.backend_token.lock().unwrap() = token.to_string();
+    }
+
+    /// 注入本节点身份（BUG-20261217-022：心跳 ping 帧携带真实 from/to，
+    /// 过服务端 dispatch 顶部 076 结构校验）。RpcClient::set_roaming_node_id
+    /// 转发；装配期调用（约定在 `set_dialer` 前到达，同 set_terminal_token
+    /// 家族纪律——实际 sweep 每轮现读）。幂等覆盖。
+    pub(crate) fn set_node_id(&self, id: &str) {
+        *self.node_id.lock().unwrap() = id.to_string();
     }
 
     /// 注入进程终态令牌（BUG-20261120-009；gateway 经 Cluster → RpcClient
@@ -330,6 +344,12 @@ impl RoamingSessionPool {
     async fn sweep_once(self: &Arc<Self>, do_ping: bool) {
         let interval = self.heartbeat_interval.load(Ordering::Relaxed);
         let ttl = self.idle_ttl.load(Ordering::Relaxed);
+        // 身份未注入（空串）= 心跳帧无法过服务端结构校验——整轮跳过
+        // ping（BUG-20261217-022，诚实降级，见下方 sweep 臂注释）。
+        let ping_frame = {
+            let node_id = self.node_id.lock().unwrap().clone();
+            (!node_id.is_empty()).then(|| heartbeat_ping_frame(&node_id))
+        };
         let entries: Vec<(String, Arc<PooledSession>)> = {
             let map = self.sessions.lock().unwrap();
             map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
@@ -349,9 +369,14 @@ impl RoamingSessionPool {
             if !do_ping || idle < interval {
                 continue;
             }
-            let ping = heartbeat_ping_frame();
+            let Some(ping) = ping_frame.as_deref() else {
+                // 身份未注入（BUG-20261217-022）：空 from 心跳帧会被服务端
+                // 076 结构校验拒绝（每次心跳一条服务端 WARN + ping handler
+                // 永不执行）——宁缺毋滥跳过，闲置 TTL 逐出 + 按需重拨兜底。
+                continue;
+            };
             let r = timeout(PING_TIMEOUT, async {
-                conn.send_frame(&ping).await?;
+                conn.send_frame(ping).await?;
                 conn.recv_frame().await
             })
             .await;
@@ -569,8 +594,12 @@ fn dial_budget(io_timeout: Duration) -> Duration {
 }
 
 /// 心跳 ping 帧（应用层 `ping` action——服务端内置 handler 回 pong）。
-fn heartbeat_ping_frame() -> Vec<u8> {
-    let msg = WireMessage::new_request("", "", "ping", serde_json::json!({}));
+/// from/to 携带本节点身份（BUG-20261217-022）：服务端 dispatch 顶部
+/// 076 结构校验先于 ping 豁免执行，空 from 帧恒被 `missing from` 拒绝
+/// （错误帧 + 每次心跳一条服务端 WARN）；to 无真实目的地，取本节点
+/// 自身满足非空约束（同 `new_heartbeat` 先例）。
+fn heartbeat_ping_frame(node_id: &str) -> Vec<u8> {
+    let msg = WireMessage::new_request(node_id, node_id, "ping", serde_json::json!({}));
     serde_json::to_vec(&msg).unwrap_or_default()
 }
 

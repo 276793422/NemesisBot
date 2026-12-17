@@ -1167,6 +1167,11 @@ impl Cluster {
             if let Some(t) = self.roaming_terminal.lock().clone() {
                 client.set_roaming_terminal_token(t);
             }
+            // 本节点身份转喂（BUG-20261217-022）：心跳 ping 帧携带真实
+            // from/to——空 from 帧被服务端 dispatch 顶部 076 结构校验拒绝
+            // （每次心跳一条 WARN 且 ping handler 永不执行）。装配序在
+            // `set_roaming_dialer` 之前，与终态令牌同族纪律。
+            client.set_roaming_node_id(self.node_id());
             client.set_roaming_dialer(Arc::new(crate::roaming::plugin_bridge::TrustGateDialer {
                 workspace: self.workspace.clone(),
                 inner: crate::roaming::plugin_bridge::BridgeDialer,
