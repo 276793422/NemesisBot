@@ -230,6 +230,9 @@ const PAGE_TITLES: Record<string, string> = {
   tools: '工具', heartbeat: '心跳', devices: '设备', logging: '日志', security: '安全',
   skills: '技能', forge: 'Forge', cluster: '集群', memory: '记忆', mcp: 'MCP',
   channels: '通道', connectors: '行动连接器', workflow: '工作流', board: '看板',
+  // BUG-20261217-027：user_profile / session_error 段在 FIELDS 有注册字段，
+  // 缺页标题 = schema 永远不可达（fields ↔ pages 两半必须成对）。
+  user_profile: '用户习惯', session_error: '会话错误',
 }
 
 /** 编译期默认值按路径查找（drift 测试同时保证此查找不落空）。 */

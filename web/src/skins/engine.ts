@@ -162,6 +162,12 @@ export class SkinStructureEngine {
       const onClick = (e: MouseEvent) => this.handleClick(e, container)
       container.addEventListener('click', onClick)
       cleanups.push(() => container.removeEventListener('click', onClick))
+      // BUG-20261217-029：容器级 submit 一律 preventDefault——皮肤包 <form>
+      // 的原生提交通道必须关死（GET 导航会带 data-nb-value 填充的输入值
+      // 外泄 + 跳离宿主），formaction/submit 类静态属性清洗挡不住。
+      const onSubmit = (e: Event) => e.preventDefault()
+      container.addEventListener('submit', onSubmit)
+      cleanups.push(() => container.removeEventListener('submit', onSubmit))
       // document 级 outside 监听（共享一个；有注册才挂）。
       this.ensureDocListener()
     })

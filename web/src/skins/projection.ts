@@ -13,8 +13,9 @@
  * - statusVersion/model ← GET /api/status（REST X-Auth-Token 头鉴权，
  *   S26 起 query token 载体退役；自 AppLayout fetchStatusbar 迁入；
  *   分隔符「 · 」宿主拼好）
- * - navPrimary/navMore ← 静态导航表（SkinSidebar 迁入 + forge/license
- *   补齐原生覆盖；featureOn + router.resolve matched 双过滤防死链）
+ * - navPrimary ← 静态表（router.resolve matched 过滤防死链）；navMore ←
+ *   navModel 派生（computeNavMoreItems，BUG-20261217-028 单一真相源化——
+ *   旧静态表 29 项在 navModel 55 项时代漂到 ~20 页不可达 + 标签漂移）
  * - sessionGroups/hasSessions ← sessionStore（SkinSidebar 时间分组迁移）
  * - estop 三态 ← WSAPI estop.status 10s 轮询（sidebar 槽在场才启停）
  * - signature ← WSAPI security.signature_verify_status（进程内不变，
@@ -53,6 +54,9 @@ import { makeWfEditHiddenPredicate } from '../composables/wfEditSessions'
 import { skinState, skinHasSlot, getSkinEngine } from '../composables/useSkin'
 import { registerSkinActions, registerSkinFields } from './actions'
 import { bridgeSend, bridgeStop } from './chatBridge'
+// BUG-20261217-028：flyout「更多」自 navModel 派生（单一真相源）——旧静态
+// NAV_MORE 表 + 第二份 ITEM_FEATURE 在 navModel 演进中漂移（~20 页不可达）。
+import { flatNavModel } from './navModel'
 import type { SkinNavItem, SkinProjection } from './types'
 
 /** 投影单例（reactive；引擎只读消费）。 */
@@ -111,70 +115,32 @@ const NAV_PRIMARY: Omit<SkinNavItem, 'active'>[] = [
   },
 ]
 
-/** 「更多」flyout：其余全部管理页（含 forge/license，功能可达性不缩水）。 */
-const NAV_MORE: { id: string; label: string; path: string }[] = [
-  { id: 'overview', label: '概览', path: '/overview' },
-  { id: 'usage', label: '使用统计', path: '/usage' },
-  { id: 'logs', label: '日志', path: '/logs' },
-  { id: 'models', label: '模型', path: '/models' },
-  { id: 'memory', label: '记忆', path: '/memory' },
-  { id: 'persona-shop', label: '人格超市', path: '/persona-shop' },
-  { id: 'mcp', label: 'MCP', path: '/mcp' },
-  { id: 'hooks', label: 'HOOK', path: '/hooks' },
-  { id: 'commands', label: '命令', path: '/commands' },
-  { id: 'plugins', label: '插件', path: '/plugins' },
-  { id: 'channels', label: '通道', path: '/channels' },
-  { id: 'workflows', label: '工作流', path: '/workflows' },
-  // 事件管理面（项1 事件驱动唤醒 P2）/ 循环管理面（项5 durable loop，
-  // 2026-11-17 并入执行单元复合页【执行循环】TAB——旧 /loops 深链 redirect
-  // 落 ?tab=loops，皮肤紧凑导航直接指向 TAB 深链）。
-  { id: 'events', label: '事件', path: '/events' },
-  { id: 'loops', label: '循环', path: '/executors?tab=loops' },
-  { id: 'goals', label: '目标', path: '/goals' },
-  { id: 'forge', label: 'Forge', path: '/forge' },
-  { id: 'board', label: '看板', path: '/board' },
-  { id: 'cluster', label: '集群', path: '/cluster' },
-  { id: 'security-overview', label: '安全', path: '/security-overview' },
-  { id: 'scanner', label: '扫描器', path: '/scanner' },
-  { id: 'sandbox', label: '沙盒', path: '/sandbox' },
-  { id: 'terminal', label: '终端', path: '/terminal' },
-  { id: 'local-models', label: '本地模型', path: '/local-models' },
-  { id: 'tools', label: 'Tools', path: '/tools' },
-  { id: 'sdk', label: '二次开发', path: '/sdk' },
-  { id: 'proxy-settings', label: '代理设置', path: '/proxy-settings' },
-  { id: 'settings', label: '设置', path: '/settings' },
-  { id: 'about', label: '关于', path: '/about' },
-  { id: 'license', label: 'License', path: '/license' },
-]
+/** flyout 派生时排除的路由：主导航四项占据 + '/'（壳本身，非管理页）。 */
+const NAV_PRIMARY_PATHS = new Set<string>([...NAV_PRIMARY.map((n) => n.path), '/'])
 
-/** feature 裁剪门控（Sidebar.vue itemFeature 同款：VITE_FEATURE_<KEY>=false 隐藏）。 */
-const ITEM_FEATURE: Record<string, string> = {
-  usage: 'USAGE',
-  memory: 'MEMORY',
-  workflows: 'WORKFLOW',
-  forge: 'FORGE',
-  // 用户习惯画像页（forge B 线）：与 navModel.ITEM_FEATURE 同源（profile.*
-  // 后端随 forge feature 注册，自进化组整组同门）。
-  profile: 'FORGE',
-  cluster: 'CLUSTER',
-  // scanner 挂独立 scanner feature（2026-09-28 从 security 拆出；与
-  // navModel.ITEM_FEATURE 同源——此表曾陈旧地写 security: 'SECURITY' /
-  // scanner: 'SECURITY'，2026-11-10 十层页面化对齐清理）。
-  scanner: 'SCANNER',
-  sandbox: 'SANDBOX',
-  vm: 'VM',
-  board: 'BOARD',
-  terminal: 'TERMINAL',
-  // 安全域入口 + 本地模型页（BUG-20261204-037：与 navModel.ITEM_FEATURE
-  // 同源收编——两键此前漏挂，靠 router.resolve 第二层兜住无行为差，但
-  // 本表对「路径常注册」类条目（loops→LOOP）是承重层，漏法复发即死按钮）。
-  'security-overview': 'SECURITY',
-  'local-models': 'VOICE',
-  // 事件/循环/目标管理面（项1/项5/目标系统）：events / loop / goals
-  // feature 闸（与 navModel 同源映射；VITE_FEATURE_<KEY>=false 裁掉）。
-  events: 'EVENTS',
-  loops: 'LOOP',
-  goals: 'GOALS',
+/**
+ * 「更多」flyout 条目（BUG-20261217-028 单一真相源化）：navModel 扁平模型
+ * 全量收录（排除主导航占据路由），feature 门控天然同源（flatNavModel 内部
+ * 已按 navFeatureOn 过滤，不再自持第二份门控表）。唯一特例：executors
+ * 复合页直指【执行循环】TAB 深链（旧 loops 条目语义；LOOP 裁掉时回退
+ * 基础路由——页仍在，仅 TAB 隐藏）。纯函数，setup 与测试共用。
+ */
+export function computeNavMoreItems(): { id: string; label: string; path: string }[] {
+  const loopOn = (import.meta.env['VITE_FEATURE_LOOP'] as string | undefined) !== 'false'
+  const out: { id: string; label: string; path: string }[] = []
+  for (const it of flatNavModel()) {
+    if (NAV_PRIMARY_PATHS.has(it.route)) continue
+    if (it.id === 'executors') {
+      out.push(
+        loopOn
+          ? { id: 'loops', label: '循环', path: '/executors?tab=loops' }
+          : { id: it.id, label: it.label, path: it.route },
+      )
+      continue
+    }
+    out.push({ id: it.id, label: it.label, path: it.route })
+  }
+  return out
 }
 
 // ---- 会话时间分组（SkinSidebar L104-138 迁移；展示名 sessionTitle
@@ -406,9 +372,7 @@ export function setupSkinProjection(router: Router): void {
 
     // 主导航 active 随路由 + 未注册路由剔除（通用安全网：feature 裁剪的路由
     // 必然 matched 空——2026-12-13 起 /coding 恒注册（开发环境盘点不随 lsp
-    // 裁剪），但该过滤机制保留，未来任何主导航条目挂门控时兜死按钮。
-    // navMore 有同款双过滤：条目无 id 键走不了 ITEM_FEATURE 表，
-    // router.resolve 一层即完备：与路由门控天然同源）。
+    // 裁剪），但该过滤机制保留，未来任何主导航条目挂门控时兜死按钮）。
     watchEffect(() => {
       const p = router.currentRoute.value.path
       skinProjection.navPrimary = NAV_PRIMARY.filter(
@@ -416,13 +380,12 @@ export function setupSkinProjection(router: Router): void {
       ).map((n) => ({ ...n, active: p === n.path }))
     })
 
-    // flyout：feature 裁剪 + 未注册路由双过滤（点了跳空的的不列）。
-    skinProjection.navMore = NAV_MORE.filter(
-      (it) =>
-        (ITEM_FEATURE[it.id]
-          ? (import.meta.env['VITE_FEATURE_' + ITEM_FEATURE[it.id]] as string | undefined) !== 'false'
-          : true) && router.resolve(it.path).matched.length > 0
-    ).map((it) => ({ label: it.label, path: it.path }))
+    // flyout：navModel 派生（computeNavMoreItems，feature 门控已内置）+
+    // 未注册路由过滤（点了跳空的不列）。feature 编译期定态 + 路由表启动
+    // 定态——一次性计算不进 watchEffect（与旧静态表时代同口径）。
+    skinProjection.navMore = computeNavMoreItems()
+      .filter((it) => router.resolve(it.path).matched.length > 0)
+      .map((it) => ({ label: it.label, path: it.path }))
 
     // 会话历史（时间分组 + relTime + active 全宿主算好）。
     watchEffect(() => {
