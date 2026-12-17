@@ -1639,6 +1639,11 @@ impl AgentLoop {
 // Standalone summarization helpers (usable from spawned tasks)
 // ---------------------------------------------------------------------------
 
+// （BUG-20261218-001 机制锁）会话资产区根三层裁决链测试：
+// 注入 > workspace_root > path 单例兜底。
+#[cfg(test)]
+mod session_home_root_tests;
+
 #[cfg(test)]
 mod inbox_tests;
 // 自定义 slash 命令改写：rewrite_custom_command 决策表测试。

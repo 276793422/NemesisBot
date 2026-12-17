@@ -32,6 +32,32 @@ fn tool_kind_mapping_conservative() {
     assert_eq!(map_tool_kind(""), "other");
 }
 
+// （BUG-20261218-001）会话资产区根接线谓词：必须 = bot home workspace
+// （home 派生公式），绝不随会话 cwd（用户真实工作树）走——ACP 的
+// workspace_root = cwd，未注入时五族消费（uploads 预取/记忆域/hydrate
+// 回退/图片）会把 agents/<id>/home 资产树写进用户项目目录（2026-11-16
+// 裁决红线）。cwd ≠ home 形态下两者必须分叉，且结果与 cwd 无关。
+#[test]
+fn acp_session_home_root_is_home_derived_never_cwd() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let root = acp_session_home_root(home.path());
+    assert_eq!(
+        root,
+        home.path().join("workspace"),
+        "资产区根必须 = <home>/workspace（bot 域）"
+    );
+    assert_ne!(
+        root,
+        cwd.path().join("workspace"),
+        "资产区根不得随会话 cwd（用户真实工作树）走"
+    );
+    assert!(
+        !root.starts_with(cwd.path()),
+        "资产区根与编辑器 cwd 彻底无关: {root:?}"
+    );
+}
+
 #[test]
 fn content_blocks_text_join_and_resource_link_degrade() {
     let blocks = vec![
