@@ -215,3 +215,290 @@ fn sink_rejects_bmp_mime_and_bytes() {
     // 大小写/参数形态 mime 同拒。
     assert_eq!(sink("IMAGE/BMP; charset=binary", &bmp_bytes), None);
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261217-019：热重载对账移除臂（ghost 摘除 / changed 摘除+重挂载 /
+// 幸存 server 不波及）。发现阶段用幽灵 command 确定性失败（同上不依赖真实
+// MCP server），挂载与 ack 由测试手工驱动（与生产成功臂同代码路径：
+// register_mcp_tool + mgr.ack_server）。
+// ---------------------------------------------------------------------------
+
+struct CovFakeMcpTool {
+    def: nemesis_mcp::adapter::ToolDefinition,
+}
+
+impl CovFakeMcpTool {
+    fn new(name: &str) -> Self {
+        Self {
+            def: nemesis_mcp::adapter::ToolDefinition {
+                name: name.to_string(),
+                description: "cov fake mcp tool".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+                annotations: None,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl nemesis_mcp::adapter::Tool for CovFakeMcpTool {
+    fn definition(&self) -> &nemesis_mcp::adapter::ToolDefinition {
+        &self.def
+    }
+
+    async fn execute(&self, _args: serde_json::Value) -> nemesis_mcp::adapter::ToolResult {
+        nemesis_mcp::adapter::ToolResult::ok("cov-fake-ok")
+    }
+}
+
+fn mount_and_ack(al: &AgentLoop, server: &str, tools: &[&str]) {
+    {
+        let mut mgr = al
+            .mcp_manager
+            .as_ref()
+            .expect("mcp_manager stored")
+            .lock()
+            .unwrap();
+        mgr.ack_server(server);
+    }
+    for t in tools {
+        al.register_mcp_tool(Box::new(CovFakeMcpTool::new(t)), server);
+    }
+    // 快照是手动刷新投影（生产由 check_mcp_reload 末尾刷新）——挂载后补刷。
+    al.refresh_mcp_snapshot();
+}
+
+fn write_mcp_cfg(path: &std::path::Path, servers: serde_json::Value) {
+    std::fs::write(
+        path,
+        serde_json::json!({ "enabled": true, "servers": servers }).to_string(),
+    )
+    .unwrap();
+}
+
+/// ghost：配置删除 server → 工具摘除 + ack 清 + 快照同步。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reload_purges_removed_server_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.mcp.json");
+    write_mcp_cfg(
+        &cfg,
+        serde_json::json!([{ "name": "testa", "command": "definitely-not-a-real-cov-cmd", "args": [] }]),
+    );
+
+    let mut al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
+    al.enable_mcp_reload(cfg.clone());
+    mount_and_ack(&al, "testa", &["mcp_testa_echo", "mcp_testa_add"]);
+    assert_eq!(al.mcp_tool_snapshot().read().len(), 2);
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    write_mcp_cfg(&cfg, serde_json::json!([]));
+
+    al.check_mcp_reload();
+    assert!(
+        al.mcp_tool_snapshot().read().is_empty(),
+        "被删 server 工具应全部摘除"
+    );
+    let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+    let (ghosts, changed) = mgr.stale_servers();
+    assert!(ghosts.is_empty() && changed.is_empty(), "ack 应已清干净");
+}
+
+/// changed：同名 server 换定义（指纹漂移）→ 摘除后判新重挂载；重发现
+/// 失败（幽灵 command）诚实 warn，但旧定义必须已不再供给。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reload_purges_and_rediscovers_changed_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.mcp.json");
+    write_mcp_cfg(
+        &cfg,
+        serde_json::json!([{ "name": "testb", "command": "definitely-not-a-real-cov-cmd", "args": ["v1"] }]),
+    );
+
+    let mut al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
+    al.enable_mcp_reload(cfg.clone());
+    mount_and_ack(&al, "testb", &["mcp_testb_echo"]);
+    assert_eq!(al.mcp_tool_snapshot().read().len(), 1);
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    // 同名换 args（指纹漂移）；command 保持幽灵 → 重发现诚实失败。
+    write_mcp_cfg(
+        &cfg,
+        serde_json::json!([{ "name": "testb", "command": "definitely-not-a-real-cov-cmd", "args": ["v2"] }]),
+    );
+
+    al.check_mcp_reload();
+    assert!(
+        al.mcp_tool_snapshot().read().is_empty(),
+        "旧定义工具应摘除（新发现失败后不得残留旧供给）"
+    );
+    let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+    let (ghosts, changed) = mgr.stale_servers();
+    assert!(ghosts.is_empty() && changed.is_empty());
+}
+
+/// 幸存者：两 server 只删其一 → 被删侧摘除、幸存侧工具与 ack 完好。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reload_removal_spares_surviving_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.mcp.json");
+    write_mcp_cfg(
+        &cfg,
+        serde_json::json!([
+            { "name": "keepa", "command": "definitely-not-a-real-cov-cmd", "args": [] },
+            { "name": "killb", "command": "definitely-not-a-real-cov-cmd", "args": [] }
+        ]),
+    );
+
+    let mut al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
+    al.enable_mcp_reload(cfg.clone());
+    mount_and_ack(&al, "keepa", &["mcp_keepa_echo"]);
+    mount_and_ack(&al, "killb", &["mcp_killb_echo"]);
+    assert_eq!(al.mcp_tool_snapshot().read().len(), 2);
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    write_mcp_cfg(
+        &cfg,
+        serde_json::json!([{ "name": "keepa", "command": "definitely-not-a-real-cov-cmd", "args": [] }]),
+    );
+
+    al.check_mcp_reload();
+    let snap = al.mcp_tool_snapshot();
+    let names: Vec<String> = snap.read().iter().map(|e| e.name.clone()).collect();
+    assert_eq!(names, vec!["mcp_keepa_echo".to_string()], "幸存侧不得波及");
+    let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+    let (ghosts, changed) = mgr.stale_servers();
+    assert!(ghosts.is_empty() && changed.is_empty());
+}
+
+/// BUG-20261217-019 第二腿：移除臂钩子投影——ghost purge 触发钩子，
+/// removed 携带被摘注册名；added 空（发现失败）不触发。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reload_sync_hook_removed_arm() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.mcp.json");
+    write_mcp_cfg(
+        &cfg,
+        serde_json::json!([{ "name": "hooka", "command": "definitely-not-a-real-cov-cmd", "args": [] }]),
+    );
+
+    let mut al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
+    al.enable_mcp_reload(cfg.clone());
+    mount_and_ack(&al, "hooka", &["mcp_hooka_echo"]);
+
+    let fired: std::sync::Arc<parking_lot::Mutex<Vec<(Vec<String>, Vec<String>)>>> =
+        std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let fired2 = std::sync::Arc::clone(&fired);
+    al.set_mcp_sync_hook(std::sync::Arc::new(move |removed, added| {
+        fired2
+            .lock()
+            .push((removed, added.into_iter().map(|(n, _)| n).collect()));
+    }));
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    write_mcp_cfg(&cfg, serde_json::json!([]));
+    al.check_mcp_reload();
+
+    {
+        let events = fired.lock();
+        assert_eq!(events.len(), 1, "ghost purge 应触发一次钩子");
+        assert_eq!(
+            events[0].0,
+            vec!["mcp_hooka_echo".to_string()],
+            "removed 应含被摘注册名"
+        );
+        assert!(events[0].1.is_empty(), "发现失败臂无 added");
+    }
+
+    // added 全空（配置加新名但发现失败）→ 不触发第二次。
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    write_mcp_cfg(
+        &cfg,
+        serde_json::json!([{ "name": "hookb", "command": "definitely-not-a-real-cov-cmd", "args": [] }]),
+    );
+    al.check_mcp_reload();
+    assert_eq!(
+        fired.lock().len(),
+        1,
+        "removed/added 均空的重载不得触发钩子"
+    );
+}
+
+/// BUG-20261217-019 第二腿：added 臂钩子投影（真 stdio server；产物缺席
+/// 诚实 SKIP，同 test_server_e2e 机器依赖惯例）——热加 server 重挂后
+/// 钩子携带新注册名，注册表同步可见。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reload_sync_hook_added_arm() {
+    let exe = [
+        std::path::PathBuf::from("../../test-tools/mcp/server/mcp-test-server.exe"),
+        std::path::PathBuf::from("../../test-tools/mcp/server/mcp-test-server"),
+    ]
+    .into_iter()
+    .find(|p| p.exists());
+    let Some(server_exe) = exe else {
+        eprintln!(
+            "SKIP: mcp-test-server not built — run: cd test-tools/mcp/server && go build -o mcp-test-server.exe ."
+        );
+        return;
+    };
+    let exe_abs = std::fs::canonicalize(server_exe).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.mcp.json");
+    write_mcp_cfg(
+        &cfg,
+        serde_json::json!([{ "name": "hookra", "command": exe_abs.to_string_lossy(), "args": [],
+                             "transport_type": "stdio", "env": {}, "timeout": 15 }]),
+    );
+
+    let mut al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
+    al.enable_mcp_reload(cfg.clone());
+    // 启动挂载真实成功（ra 已在注册表）——钩子尚未注册（gateway 时序同款）。
+    assert!(
+        al.mcp_tool_snapshot()
+            .read()
+            .iter()
+            .any(|e| e.name.starts_with("mcp_hookra_")),
+        "启动挂载应在场"
+    );
+
+    let fired: std::sync::Arc<parking_lot::Mutex<Vec<(Vec<String>, Vec<String>)>>> =
+        std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let fired2 = std::sync::Arc::clone(&fired);
+    al.set_mcp_sync_hook(std::sync::Arc::new(move |removed, added| {
+        fired2
+            .lock()
+            .push((removed, added.into_iter().map(|(n, _)| n).collect()));
+    }));
+
+    // 热加第二个 server（真 exe）→ 重挂 → 钩子 added 携带 rb 注册名。
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    write_mcp_cfg(
+        &cfg,
+        serde_json::json!([
+            { "name": "hookra", "command": exe_abs.to_string_lossy(), "args": [],
+              "transport_type": "stdio", "env": {}, "timeout": 15 },
+            { "name": "hookrb", "command": exe_abs.to_string_lossy(), "args": [],
+              "transport_type": "stdio", "env": {}, "timeout": 15 }
+        ]),
+    );
+    al.check_mcp_reload();
+
+    {
+        let events = fired.lock();
+        assert_eq!(events.len(), 1, "热加重挂应触发一次钩子");
+        assert!(events[0].0.is_empty(), "无移除");
+        assert!(
+            events[0].1.iter().all(|n| n.starts_with("mcp_hookrb_")) && !events[0].1.is_empty(),
+            "added 应为 hookrb 注册名，实际 {:?}",
+            events[0].1
+        );
+    }
+    assert!(
+        al.mcp_tool_snapshot()
+            .read()
+            .iter()
+            .any(|e| e.name.starts_with("mcp_hookrb_")),
+        "hookrb 工具应在注册表可见"
+    );
+}

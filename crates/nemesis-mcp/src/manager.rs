@@ -50,6 +50,11 @@ pub struct McpManager {
     /// 单一消费点——stdio server 的相对路径命令随 gateway 部署形态
     /// （终端/托盘自启/任务计划的进程 cwd）漂移的根修。
     working_dir: Option<PathBuf>,
+    /// server 名 → ack 时序列化配置指纹（BUG-20261217-019）。ack 语义：
+    /// 该 server 的工具已成功挂载时刻的定义快照；热重载对账单一真相源
+    /// （ghost = ack 在册但配置缺席；changed = 同名但指纹漂移）。
+    /// 存序列化原值不做哈希——server 数量级小，原值比对即够，省碰撞面。
+    acked_servers: std::collections::HashMap<String, String>,
 }
 
 impl McpManager {
@@ -64,6 +69,7 @@ impl McpManager {
             browser_profile: None,
             image_sink: None,
             working_dir: None,
+            acked_servers: std::collections::HashMap::new(),
         };
         if let Err(e) = mgr.load_config() {
             warn!("[McpManager] Failed to load config on init: {}", e);
@@ -238,6 +244,51 @@ impl McpManager {
                 !registered_tool_prefixes.contains(&prefix)
             })
             .collect()
+    }
+
+    /// BUG-20261217-019：ack 该 server 的工具已挂载（记录当前配置指纹）。
+    /// 调用时序：工具注册成功后调用；配置中无同名条目 = 防御性 no-op
+    /// （发现与 ack 间配置被并发改写的窗口，不记录即视为未挂载）。
+    pub fn ack_server(&mut self, name: &str) {
+        if let Some(server) = self.config.servers.iter().find(|s| s.name == name) {
+            self.acked_servers
+                .insert(name.to_string(), Self::server_fingerprint(server));
+        }
+    }
+
+    /// 清除 ack（工具已从注册表摘除后调用；对账后再挂载前不得残留旧指纹）。
+    /// 返回是否确有 ack 记录。
+    pub fn unack_server(&mut self, name: &str) -> bool {
+        self.acked_servers.remove(name).is_some()
+    }
+
+    /// BUG-20261217-019：热重载对账——返回 (ghost, changed)。
+    /// ghost = ack 在册但当前配置已删该 server（工具滞留注册表 +
+    /// 孤儿 client 子进程照常存活的根因面）；changed = 同名 server 指纹
+    /// 漂移（替换命令/参数后旧定义永不生效的根因面）。两族都需上层摘除
+    /// 工具后清 ack；changed 随后经 find_new_servers 判新重挂载。
+    pub fn stale_servers(&self) -> (Vec<String>, Vec<String>) {
+        let mut ghosts = Vec::new();
+        let mut changed = Vec::new();
+        for (name, acked_fp) in &self.acked_servers {
+            match self.config.servers.iter().find(|s| &s.name == name) {
+                None => ghosts.push(name.clone()),
+                Some(server) => {
+                    if &Self::server_fingerprint(server) != acked_fp {
+                        changed.push(name.clone());
+                    }
+                }
+            }
+        }
+        ghosts.sort();
+        changed.sort();
+        (ghosts, changed)
+    }
+
+    /// 指纹单一真相源：ServerConfig 序列化字符串（失败回落 Debug 形态，
+    /// 序列化对全字段 struct 实际不达——防御性保底不断链）。
+    fn server_fingerprint(server: &ServerConfig) -> String {
+        serde_json::to_string(server).unwrap_or_else(|_| format!("{server:?}"))
     }
 
     // -----------------------------------------------------------------------

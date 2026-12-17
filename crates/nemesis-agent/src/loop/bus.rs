@@ -164,6 +164,7 @@ impl AgentLoop {
             active_model: parking_lot::RwLock::new(config.model.clone()),
             response_degradation: parking_lot::Mutex::new(HashMap::new()),
             tools: parking_lot::RwLock::new(HashMap::new()),
+            mcp_sync_hook: parking_lot::Mutex::new(None),
             config,
             outbound_tx: Some(outbound_tx),
             registry: Some(registry),

@@ -583,6 +583,19 @@ pub struct AgentLoop {
     security: SecurityState,
     /// MCP Manager for dynamic tool discovery and hot-reload.
     mcp_manager: Option<std::sync::Mutex<nemesis_mcp::manager::McpManager>>,
+    /// MCP 热重载同步钩子（BUG-20261217-019 第二腿）：gateway 在
+    /// workflow 工具桥接后注册——AgentLoop 注册表之外的第二个工具 Arc
+    /// 持有者（workflow 注册表 startup 全量 Arc::clone）对 MCP 移除/
+    /// 重注册永远失聪，purge 后孤儿 client 子进程被其钉死。热重载
+    /// 对账（移除 + 新增/替换重挂）经本钩子通知下游同步。None = 无下游
+    /// 持有者（单测/裸装配）零行为。
+    mcp_sync_hook: parking_lot::Mutex<
+        Option<
+            std::sync::Arc<
+                dyn Fn(Vec<String>, Vec<(String, std::sync::Arc<dyn Tool>)>) + Send + Sync,
+            >,
+        >,
+    >,
     /// per-agent 浏览器 profile（工厂经 setter 注入，
     /// `enable_mcp_reload` 转交给 McpManager——server 配置 opt-in
     /// `browser_profile: true` 的浏览器类 spawn 时拿 `--user-data-dir`）。
@@ -1181,6 +1194,7 @@ impl AgentLoop {
                 credential_auto: parking_lot::RwLock::new(None),
             },
             mcp_manager: None,
+            mcp_sync_hook: parking_lot::Mutex::new(None),
             browser_profile: None,
             mcp_tool_snapshot: Arc::new(parking_lot::RwLock::new(Vec::new())),
             data_store: None,
