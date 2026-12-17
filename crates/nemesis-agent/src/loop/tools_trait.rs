@@ -414,23 +414,38 @@ impl AgentLoop {
     /// all currently configured servers, and registers them. On each LLM round,
     /// the manager checks if the config file changed and loads new servers.
     pub fn enable_mcp_reload(&mut self, config_path: std::path::PathBuf) {
+        self.enable_mcp_reload_with_image_root(config_path, None);
+    }
+
+    /// `enable_mcp_reload` 的产物根显式形态（BUG-20261217-035）：统一注册
+    /// 面传主 workspace（bot 域产物根），MCP 回图不落边界根（项目 loop
+    /// 边界根 = 用户项目目录）。None = 边界根回落旧行为（测试时序零回归）。
+    pub fn enable_mcp_reload_with_image_root(
+        &mut self,
+        config_path: std::path::PathBuf,
+        image_root: Option<std::path::PathBuf>,
+    ) {
         let mut mgr = nemesis_mcp::manager::McpManager::new(config_path);
         // per-agent 浏览器 profile 随 manager 走——
         // 启动全量挂载与后续热重载补挂都经 mgr.discover_tools 单点消费
         // （注入与否的 opt-in 闸在 transport 侧按 server 配置执行）。
         mgr.set_browser_profile(self.browser_profile.clone());
-        // MCP 图像落盘槽（Phase 5 F1）：workspace 边界在场时把 MCP server
-        // 返回的 image content 落 `{root}/temp/mcp/`（内容寻址命名），文本
-        // 注记 `[Image saved: <path>]` 由 McpToolBridge 解析推图槽。边界
-        // 缺席（standalone/测试构造时序）= None = 旧占位行为（零回归）。
-        // 工厂时序：set_workspace_boundary 恒先于 register_tools_and_mcp
-        // （main.rs/spec.rs 同序），生产路径边界恒在场。
-        mgr.set_image_sink(mcp_image_sink_for_root(
+        // MCP 图像落盘槽（Phase 5 F1）：把 MCP server 返回的 image content
+        // 落 `{root}/temp/mcp/`（内容寻址命名），文本注记
+        // `[Image saved: <path>]` 由 McpToolBridge 解析推图槽。
+        // （BUG-20261217-035）root = 显式产物根优先，回落边界根；双缺席
+        // （standalone/测试构造时序）= None = 旧占位行为（零回归）。
+        // 项目 loop 边界根是用户项目目录——bot 域产物落进去 = 污染真实
+        // 工作树（与 bot_artifacts_root 裁决同源：screen_capture/
+        // desktop_automation/web_fetch spill 同批先例）。set_working_dir
+        // 不受此影响：MCP server cwd 锚边界根是用户域语义，正确。
+        mgr.set_image_sink(mcp_image_sink_for_root(resolve_mcp_image_root(
+            image_root.as_deref(),
             self.workspace_boundary
                 .read()
                 .as_ref()
-                .map(|b| b.root.clone()),
-        ));
+                .map(|b| b.root.as_path()),
+        )));
         // BUG-20261123-037：stdio MCP server 子进程 cwd 锚 workspace 根——
         // gateway 部署形态 cwd 不可预测（终端=启动目录 / 托盘自启=system32 /
         // 任务计划=system32），用户配置的相对路径命令（`python ./server.py`）
@@ -801,6 +816,21 @@ pub(crate) fn mcp_image_sink_for_root(
         std::fs::write(&path, bytes).ok()?;
         Some(path.to_string_lossy().to_string())
     }))
+}
+
+/// MCP 回图落盘根决策（BUG-20261217-035）：显式产物根优先（统一注册面传
+/// 主 workspace，bot 域产物不随边界根走），回落边界根，双缺席 = None
+/// （standalone/测试构造时序 = 旧占位行为）。绝不只认边界根——项目 loop
+/// 边界根是用户项目目录，回图落进去 = 污染真实工作树（temp/ 亦无清扫
+/// 覆盖）；与 bot_artifacts_root 裁决（screen_capture/desktop_automation/
+/// web_fetch spill）同源。
+pub(crate) fn resolve_mcp_image_root(
+    explicit_root: Option<&std::path::Path>,
+    boundary_root: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    explicit_root
+        .or(boundary_root)
+        .map(std::path::Path::to_path_buf)
 }
 
 /// mime → 图片扩展名映射（`mcp_image_sink_for_root` 的 magic 嗅探回落）。

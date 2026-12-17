@@ -1987,6 +1987,11 @@ mod l10_lazy_schema_tests;
 mod tests;
 #[cfg(test)]
 mod tools_trait_cov_tests;
+// MCP 回图落盘根决策回归（BUG-20261217-035）：显式产物根（统一注册面传
+// 主 workspace）优先 → 边界根回落 → 双缺席 None。项目 loop 边界根 = 用户
+// 项目目录，sink 只认边界根 = 回图污染真实工作树且 temp/ 无清扫覆盖。
+#[cfg(test)]
+mod tools_trait_mcp_root_tests;
 // llm_types.rs 覆盖率补充（observer 图片 base64 发射源脱敏 / 零超时直通 /
 // estop 翻转唤醒）。
 #[cfg(test)]
