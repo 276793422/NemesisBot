@@ -148,6 +148,16 @@ fn test_recovery_marker_line_is_valid_json_with_required_fields() {
         );
     }
     assert_eq!(v["level"], "WARN");
+    assert_eq!(
+        v["component"], "nemesis_logger",
+        "component 必须取 canonical 派生值（target 首段，与 build_sse_log_event 口径一致）；\
+         旧手搓 json! 硬编码连字符形态——BUG-20261217-024 回归钉"
+    );
+    assert_eq!(
+        v["fields"],
+        serde_json::json!({}),
+        "fields 必须在场（SseLogEvent 本体序列化，非手搓缺列）"
+    );
     let msg = v["message"].as_str().unwrap();
     assert!(
         msg.contains("丢弃约 4 条") || msg.contains("丢弃约 5 条"),
