@@ -700,15 +700,17 @@ export const useChatStore = defineStore('chat', () => {
     for (let j = view.length - 1; j >= 0; j--) {
       const v = view[j]
       if (v.role !== role) continue
+      // BUG-20261217-026：assistant 确认边界先于同文比对——「撞到首个已
+      // 盖章行即截停」是按位置的契约；此前边界检查排在 content continue
+      // 之后，异文已盖章行被跳过，扫描越界进历史区误吞同文旧行。
+      if (role === 'assistant' && v.seq !== undefined) return false
       if (String(v.content ?? '') !== content) continue
       if (role === 'user') {
         if (!v.optimistic || v.seq !== undefined) continue
         if (typeof seq === 'number') v.seq = seq
         return true
       }
-      // assistant：确认边界——已盖章行 = 已确认（环有此行），其下（更旧）
-      // 是历史区/已认领区，不再向深处匹配。
-      if (v.seq !== undefined) return false
+      // assistant：已过上方边界闸，此处必为未盖章行——认领盖章。
       if (typeof seq === 'number') v.seq = seq
       return true
     }

@@ -978,6 +978,17 @@ describe('chat store A1/A2/②③ history-vs-live merge', () => {
     expect(store.consumeReplayRow('assistant', 'a1', 9)).toBe(false)
   })
 
+  it('③ assistant boundary stops at first stamped row even when content differs (BUG-20261217-026)', () => {
+    const store = useChatStore()
+    // 历史区同文旧行（未盖章）位于已盖章异文行（尾部）更深处——边界按
+    // 位置截停，扫描不得越过异文已盖章行去认领历史区旧行（吞掉补拉回复）。
+    store.addMessage({ role: 'assistant', content: '已修复', timestamp: 't' })
+    store.addMessage({ role: 'user', content: 'q', timestamp: 't' })
+    store.addMessage({ role: 'assistant', content: '别的回复', timestamp: 't', seq: 10 })
+    expect(store.consumeReplayRow('assistant', '已修复', 12)).toBe(false)
+    expect(store.messages[0].seq).toBeUndefined()
+  })
+
   it('③ role must match exactly (user event never claims assistant row)', () => {
     const store = useChatStore()
     store.addMessage({ role: 'assistant', content: 'same', timestamp: 't' })
