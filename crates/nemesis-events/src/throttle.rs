@@ -153,11 +153,21 @@ impl MergeBuffer {
     }
 
     /// 静默期已过 = 可投递（`merge_window_secs` 0 = 有 buffer 即投）。
+    ///
+    /// BUG-20261218-009：只看 `last_ms` 的静默语义在持续事件流下会把投递
+    /// 无限延期（每个事件都刷新 last_ms → 永不满足静默窗）——补 first_ms
+    /// 起算的最长等待护栏：窗 ×4 且不低于 30s，突发形态行为不变，只有
+    /// 持续流（缺陷形态）到护栏即投。
     pub fn should_flush(&self, now_ms: u64, merge_window_secs: u64) -> bool {
         if merge_window_secs == 0 {
             return true;
         }
-        now_ms.saturating_sub(self.last_ms) >= merge_window_secs.saturating_mul(1000)
+        let window_ms = merge_window_secs.saturating_mul(1000);
+        if now_ms.saturating_sub(self.last_ms) >= window_ms {
+            return true;
+        }
+        let max_wait_ms = window_ms.saturating_mul(4).max(30_000);
+        now_ms.saturating_sub(self.first_ms) >= max_wait_ms
     }
 
     pub fn count(&self) -> u32 {

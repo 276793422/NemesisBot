@@ -71,6 +71,46 @@ fn merge_buffer_flushes_after_quiet_window_and_zero_is_immediate() {
 }
 
 #[test]
+fn sustained_stream_flushes_at_max_wait_not_starved() {
+    // BUG-20261218-009：持续流每 4s 一推（< 5s 静默窗），last_ms 一直前进
+    // → 静默判定永假；first_ms 起算 30s 护栏（窗 5s ×4=20s，下限 30s 兜底）
+    // 到点即投，不再无限延期。
+    let mut b = MergeBuffer::new(1000);
+    let mut t = 1000u64;
+    for _ in 0..8 {
+        b.push("a.txt", "a.txt", t);
+        t += 4_000;
+    } // 最后一次 push 在 29_000
+    assert!(!b.should_flush(30_999, 5)); // 静默 1_999ms 未满；护栏 29_999 < 30_000
+    assert!(b.should_flush(31_000, 5)); // 护栏恰满：last push 才 2s 前（静默仍假）也投
+}
+
+#[test]
+fn burst_within_max_wait_still_flushes_on_silence() {
+    // 有限突发（护栏内的既有形态）不被护栏提前打断，仍按静默窗放行。
+    let mut b = MergeBuffer::new(1000);
+    b.push("a.txt", "a.txt", 1000);
+    b.push("b.txt", "b.txt", 4000);
+    assert!(!b.should_flush(8_999, 5)); // 静默未满；护栏 7_999ms 远未到
+    assert!(b.should_flush(9_000, 5)); // 静默满 → 投（护栏无关）
+}
+
+#[test]
+fn large_merge_window_max_wait_scales_with_window() {
+    // 窗 60s → 护栏 = max(240s, 30s) = 240s：30s 下限不会反过来缩短大窗；
+    // 每 50s 持续一推（< 60s 静默窗）保持静默判定恒假，隔离护栏分支。
+    let mut b = MergeBuffer::new(1000);
+    let mut t = 1000u64;
+    for _ in 0..5 {
+        b.push("a.txt", "a.txt", t);
+        t += 50_000;
+    } // 最后一次 push 在 201_000
+    assert!(!b.should_flush(31_000, 60)); // 静默 30s 未满；30s 下限对大窗不生效
+    assert!(!b.should_flush(240_999, 60)); // 静默 39_999ms 未满；护栏差 1ms
+    assert!(b.should_flush(241_000, 60)); // 护栏恰满（最后 push 才 40s 前）→ 投
+}
+
+#[test]
 fn merge_buffer_counts_all_but_lists_capped() {
     let mut b = MergeBuffer::new(0);
     for i in 0..(MAX_PATHS_LISTED as u32 + 5) {

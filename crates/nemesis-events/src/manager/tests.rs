@@ -88,6 +88,24 @@ fn merge_window_holds_until_quiet() {
 }
 
 #[test]
+fn sustained_stream_delivers_at_max_wait_despite_fresh_last_ms() {
+    // BUG-20261218-009：持续流每 4s 一推（< 5s 静默窗 + debounce 500ms 不折叠）
+    // → 静默判定永假；first_ms 起算 30s 护栏到点 run_cycle 必须放行。
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    st.rules = vec![rule_with("r1", "C:/logs", 0, 5, 0)];
+    let (hits, _c, inj) = ok_injector();
+    let mut t = 1000u64;
+    while t <= 29_000 {
+        st.ingest(ev("C:/logs/a.txt", t));
+        st.run_cycle(t, false, &inj);
+        t += 4_000;
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0); // 护栏（30s）未到前持续流不投
+    st.run_cycle(31_000, false, &inj); // first_ms + 30s：护栏放行（last push 才 2s 前）
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn cooldown_drops_bursts_within_window_then_recovers() {
     let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
     st.rules = vec![rule_with("r1", "C:/logs", 60, 0, 0)];
