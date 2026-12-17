@@ -3,6 +3,8 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { on as sseOn, off as sseOff } from '../composables/useSSE'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 import SecurityLayerHeader from '../components/security/SecurityLayerHeader.vue'
 
 const { request } = useWSAPI()
@@ -43,6 +45,7 @@ const engines = ref<ScannerEngine[]>([])
 // 十层页面化（2026-11-10）：⑦ 病毒扫描层共享页头（层号/职责/状态徽标，
 // 与六层配置驱动页同视觉入口）。
 const layerStatus = computed(() => {
+  if (enginesBlocked.value) return { label: '状态未知', tone: 'warn' as const }
   const on = engines.value.filter((e) => e.enabled)
   if (!on.length) return { label: '未启用', tone: 'off' as const }
   return { label: `启用 ${on.length}/${engines.value.length}`, tone: 'on' as const }
@@ -51,6 +54,9 @@ const loading = ref(true)
 const scannerConfig = ref<any>({})
 const editing = ref(false)
 const editConfig = ref('')
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑面停用（读不到现状就不许改）。
+const { error: enginesLoadError, failed: enginesBlocked, run: runEnginesLoad } = useLoadError()
+const { error: configLoadError, failed: configBlocked, run: runConfigLoad } = useLoadError()
 let _onProgress: ((data: any) => void) | null = null
 
 // --- Inline edit state ---
@@ -147,30 +153,33 @@ function isBusy(e: ScannerEngine): boolean {
 async function loadEngines() {
   loading.value = true
   try {
-    const data = await request('scanner', 'status')
-    engines.value = (data?.engines || []).map((e: any) => ({
-      ...e,
-      state: e.state || { install_status: '', install_error: '', last_install_attempt: '', db_status: '', last_db_update: '' },
-      operation: '',
-      progress: 0,
-      progressMsg: '',
-    }))
-  } catch (err) {
-    console.error('[Scanner] Failed to load:', err)
+    const data = await runEnginesLoad(() => request('scanner', 'status'))
+    if (!enginesBlocked.value) {
+      engines.value = (data?.engines || []).map((e: any) => ({
+        ...e,
+        state: e.state || { install_status: '', install_error: '', last_install_attempt: '', db_status: '', last_db_update: '' },
+        operation: '',
+        progress: 0,
+        progressMsg: '',
+      }))
+    }
   } finally {
     loading.value = false
   }
 }
 
 async function loadConfig() {
-  try {
-    const data = await request('scanner', 'config.get')
-    scannerConfig.value = data || {}
-    editConfig.value = JSON.stringify(data, null, 2)
-  } catch { /* ignore */ }
+  const data = await runConfigLoad(() => request('scanner', 'config.get'))
+  if (configBlocked.value) return
+  scannerConfig.value = data || {}
+  editConfig.value = JSON.stringify(data, null, 2)
 }
 
 async function saveConfig() {
+  if (configBlocked.value) {
+    toast.error('扫描配置读取失败，暂不可保存——请先重试读取')
+    return
+  }
   try {
     const parsed = JSON.parse(editConfig.value)
     await request('scanner', 'config.save', parsed)
@@ -275,6 +284,10 @@ async function toggleEngine(name: string, enable: boolean) {
 }
 
 async function addClamav() {
+  if (enginesBlocked.value) {
+    toast.error('引擎状态读取失败，暂不可添加——请先重试读取')
+    return
+  }
   try {
     await request('scanner', 'add', { name: 'clamav' })
     toast.success('ClamAV 引擎已添加')
@@ -381,12 +394,19 @@ onUnmounted(() => {
 
         <!-- Engines Tab -->
         <div v-if="activeTab === 'engines'">
+          <LoadNotice
+            v-if="enginesBlocked"
+            label="引擎状态读取失败（scanner.status）"
+            :error="enginesLoadError"
+            test-id="scanner-engines-load-error"
+            @retry="loadEngines"
+          />
           <!-- Empty state -->
-          <div v-if="engines.length === 0" class="empty-state">
+          <div v-if="!enginesBlocked && engines.length === 0" class="empty-state">
             <div class="empty-state-icon">&#x1F6E1;&#xFE0F;</div>
             <h3>未检测到扫描引擎</h3>
             <p>点击下方按钮添加默认扫描引擎</p>
-            <button class="btn btn-primary" @click="addClamav" style="margin-top: var(--space-4);">添加 ClamAV</button>
+            <button class="btn btn-primary" data-test="scanner-add-clamav" @click="addClamav" style="margin-top: var(--space-4);">添加 ClamAV</button>
           </div>
 
           <!-- Engine cards -->
@@ -546,7 +566,7 @@ onUnmounted(() => {
               <h3>Scanner 配置</h3>
               <div style="display: flex; gap: var(--space-2);">
                 <template v-if="!editing">
-                  <button class="btn btn-sm" @click="editing = true">编辑</button>
+                  <button class="btn btn-sm" :disabled="configBlocked" @click="editing = true">编辑</button>
                 </template>
                 <template v-else>
                   <button class="btn btn-sm" @click="editing = false">取消</button>
@@ -555,10 +575,17 @@ onUnmounted(() => {
               </div>
             </div>
             <div class="card-body">
-              <div v-if="editing">
+              <LoadNotice
+                v-if="configBlocked"
+                label="扫描配置读取失败（scanner.config.get）"
+                :error="configLoadError"
+                test-id="scanner-config-load-error"
+                @retry="loadConfig"
+              />
+              <div v-if="editing && !configBlocked">
                 <textarea class="form-textarea" style="min-height: 60vh; font-family: var(--font-mono); font-size: var(--text-xs);" v-model="editConfig"></textarea>
               </div>
-              <div v-else>
+              <div v-else-if="!configBlocked">
                 <div class="settings-grid">
                   <template v-for="(value, key) in scannerConfig" :key="key">
                     <template v-if="typeof value !== 'object'">

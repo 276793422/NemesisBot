@@ -390,7 +390,10 @@ async fn mail_config_cmd(
                             )
                         })
                     }
-                    Err(_) => Ok(serde_json::json!({})), // 缺文件 = 空对象（全默认）
+                    // 缺文件 = 空对象（全默认）；其余读取错误上抛
+                    // （BUG-20261218-006：读失败 ≠ 缺席，config_set 整文件替换）。
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
+                    Err(e) => Err(format!("config.mail.json 读取失败: {e}")),
                 }
             })
             .await

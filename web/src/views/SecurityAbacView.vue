@@ -2,6 +2,8 @@
 import { ref, computed, onMounted } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 import SecurityLayerHeader from '../components/security/SecurityLayerHeader.vue'
 
 // ③ ABAC 访问控制专页（十层页面化 2026-11-10）：六族规则表行级编辑
@@ -128,6 +130,7 @@ function selectBucket(famKey: string, bKey: string) {
 }
 
 function addRule() {
+  if (editBlocked()) return
   const fam = config.value[familyKey.value] || (config.value[familyKey.value] = {})
   if (!Array.isArray(fam[bucketKey.value])) fam[bucketKey.value] = []
   fam[bucketKey.value].push({ pattern: '', action: 'deny', comment: '', resource: '' })
@@ -142,10 +145,12 @@ function bucketArr(): any[] {
 }
 
 function removeRule(i: number) {
+  if (editBlocked()) return
   bucketArr().splice(i, 1)
 }
 
 function moveRule(i: number, delta: number) {
+  if (editBlocked()) return
   const arr = bucketArr()
   const j = i + delta
   if (j < 0 || j >= arr.length) return
@@ -166,16 +171,19 @@ const chains = computed<any[]>(() => {
 })
 
 function addChain() {
+  if (editBlocked()) return
   if (!Array.isArray(config.value.chains)) config.value.chains = []
   config.value.chains.push({ tool: '', resource: '', user: '', source: '', comment: '' })
 }
 
 function removeChain(i: number) {
+  if (editBlocked()) return
   if (!Array.isArray(config.value.chains)) return
   config.value.chains.splice(i, 1)
 }
 
 async function save() {
+  if (editBlocked()) return
   saving.value = true
   try {
     await request('security', 'config.save', config.value)
@@ -195,11 +203,24 @@ const editorState = ref<{ injected: boolean; full_access: boolean; external_writ
   external_write: false,
 })
 
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑面停用（读不到现状就不许改）。
+const { error: configLoadError, failed: configBlocked, run: runConfig } = useLoadError()
+const { error: overviewLoadError, failed: overviewBlocked, run: runOverview } = useLoadError()
+
+/** 规则配置读取失败期间拒绝一切写回与编辑。 */
+function editBlocked(): boolean {
+  if (configBlocked.value) {
+    toast.error('规则配置读取失败，暂不可编辑——请先重试读取')
+    return true
+  }
+  return false
+}
+
 async function loadConfig() {
-  try {
-    config.value = (await request('security', 'config.get')) || {}
-    normalizeActions()
-  } catch { /* ignore */ }
+  const data = await runConfig(() => request('security', 'config.get'))
+  if (configBlocked.value) return
+  config.value = data || {}
+  normalizeActions()
 }
 
 /** 装载时把六族规则的 action 归一到 allow/ask/deny（auditor 兼容别名
@@ -217,11 +238,10 @@ function normalizeActions() {
 }
 
 async function loadOverview() {
-  try {
-    const o = await request('security', 'overview')
-    const e = o?.editor
-    if (e) editorState.value = e
-  } catch { /* ignore */ }
+  const o = await runOverview(() => request('security', 'overview'))
+  if (overviewBlocked.value) return
+  const e = o?.editor
+  if (e) editorState.value = e
 }
 
 onMounted(async () => {
@@ -249,12 +269,25 @@ onMounted(async () => {
         <!-- 六族规则表 -->
         <div class="card" style="margin-bottom: var(--space-4);">
           <div class="card-header">
-            <h3>规则表 <span class="hint-inline">共 {{ totalRuleCount() }} 条 · 默认姿态 {{ config.default_action || 'deny' }}</span></h3>
-            <button class="btn btn-sm btn-primary" data-test="abac-save" :disabled="saving" @click="save">
+            <h3>
+              规则表
+              <span v-if="!configBlocked" class="hint-inline">共 {{ totalRuleCount() }} 条 · 默认姿态 {{ config.default_action || 'deny' }}</span>
+            </h3>
+            <button class="btn btn-sm btn-primary" data-test="abac-save" :disabled="saving || configBlocked" @click="save">
               {{ saving ? '保存中…' : '保存' }}
             </button>
           </div>
           <div class="card-body" style="padding: 0;">
+            <!-- BUG-20261218-006：读失败 = 错误行 + 编辑面不渲染（读不到现状就不许改） -->
+            <div v-if="configBlocked" style="padding: var(--space-3);">
+              <LoadNotice
+                label="规则配置读取失败（security.config.get）"
+                :error="configLoadError"
+                test-id="abac-config-load-error"
+                @retry="loadConfig"
+              />
+            </div>
+            <template v-else>
             <div class="abac-tabs" data-test="abac-family-tabs">
               <template v-for="f in FAMILIES" :key="f.key">
                 <button
@@ -298,11 +331,12 @@ onMounted(async () => {
               </div>
               <button class="btn btn-sm" data-test="abac-rule-add" style="margin-top: var(--space-2);" @click="addRule">+ 加规则</button>
             </div>
+            </template>
           </div>
         </div>
 
         <!-- （#38）链条策略 -->
-        <div class="card" style="margin-bottom: var(--space-4);" data-test="abac-chains-card">
+        <div v-if="!configBlocked" class="card" style="margin-bottom: var(--space-4);" data-test="abac-chains-card">
           <div class="card-header">
             <h3>链条策略 <span class="hint-inline">共 {{ chains.length }} 条 · 声明命中的工具/实例必须全链匹配任一条，否则送审批卡</span></h3>
           </div>
@@ -338,7 +372,14 @@ onMounted(async () => {
         <div class="card" style="margin-bottom: var(--space-4);" data-test="editor-flags-card">
           <div class="card-header"><h3>编辑器 Full Access</h3></div>
           <div class="card-body">
-            <div class="state-row">
+            <LoadNotice
+              v-if="overviewBlocked"
+              label="编辑器状态读取失败（security.overview）"
+              :error="overviewLoadError"
+              test-id="abac-overview-load-error"
+              @retry="loadOverview"
+            />
+            <div v-else class="state-row">
               <span class="layer-status" :class="editorState.injected ? (editorState.full_access ? 'tone-warn' : 'tone-on') : 'tone-na'">
                 {{ editorState.injected ? (editorState.full_access ? '已开启（工具面解锁）' : '关闭（工作区围栏）') : '未装配' }}
               </span>

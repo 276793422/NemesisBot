@@ -3,6 +3,8 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 import { uploadConfigZip, downloadConfigExport } from '../composables/useConfigBackup'
 import { on, off } from '../composables/useSSE'
 
@@ -281,22 +283,23 @@ const fbCategory = ref('投诉')
 const fbContent = ref('')
 const fbSubmitting = ref(false)
 
+// BUG-20261218-005：加载失败 = 显式错误态（读失败渲染成「台账 0 条」= 虚假清洁陈述，缺省基底上的保存覆盖真实配置）。
+const { error: feedbackLoadError, failed: feedbackBlocked, run: runFeedback } = useLoadError()
+const { error: transparencyLoadError, run: runTransparency } = useLoadError()
+
 async function loadFeedback() {
-  try {
-    const [list, cfg] = await Promise.all([
-      request('feedback', 'list'),
-      request('feedback', 'config_get'),
-    ])
-    feedbackStats.value = {
-      total: list?.total ?? 0,
-      pending: list?.pending ?? 0,
-      overdue: list?.overdue ?? 0,
-    }
-    feedbackEntries.value = list?.entries ?? []
-    feedbackDeadline.value = cfg?.deadline_hours ?? 72
-  } catch {
-    // feedback 模块缺席（裁剪态）——面板不渲染，静默即可
+  const r = await runFeedback(() =>
+    Promise.all([request('feedback', 'list'), request('feedback', 'config_get')]),
+  )
+  if (feedbackBlocked.value) return
+  const [list, cfg] = r ?? []
+  feedbackStats.value = {
+    total: list?.total ?? 0,
+    pending: list?.pending ?? 0,
+    overdue: list?.overdue ?? 0,
   }
+  feedbackEntries.value = list?.entries ?? []
+  feedbackDeadline.value = cfg?.deadline_hours ?? 72
 }
 
 async function submitFeedback() {
@@ -327,6 +330,7 @@ async function resolveFeedback(e: FeedbackEntry) {
 }
 
 async function saveDeadline() {
+  if (feedbackLoadError.value) return
   const hours = Number(feedbackDeadline.value)
   if (!Number.isFinite(hours) || hours < 1 || hours > 8760) {
     toast.error('处理时限须在 1..=8760 小时内')
@@ -353,14 +357,13 @@ const transparency = ref<any>({
 const tpSaving = ref(false)
 
 async function loadTransparency() {
-  try {
-    transparency.value = (await request('transparency', 'get')) || transparency.value
-  } catch {
-    // transparency 模块缺席（裁剪态）——面板不渲染，静默即可
-  }
+  const t = await runTransparency(() => request('transparency', 'get'))
+  if (transparencyLoadError.value) return
+  transparency.value = t || transparency.value
 }
 
 async function saveTransparency() {
+  if (transparencyLoadError.value) return
   tpSaving.value = true
   try {
     transparency.value = await request('transparency', 'set', {
@@ -490,15 +493,24 @@ async function verifyChain() {
 }
 
 // ── 高级 JSON 编辑器（旧 SecurityView 迁移；唯一任意键写入口）─────────
+// BUG-20261218-006：读失败 = 显式错误态 + 写入口停用（读不到现状就不许改）。
+const { error: configLoadError, failed: configBlocked, run: runConfig } = useLoadError()
+const { error: overviewLoadError, failed: overviewBlocked, run: runOverview } = useLoadError()
+const { error: levelLoadError, failed: levelBlocked, run: runLevel } = useLoadError()
+const { error: agentLoadError, failed: agentBlocked, run: runAgent } = useLoadError()
+
 async function loadConfig() {
-  try {
-    const data = await request('security', 'config.get')
-    config.value = data || {}
-    editConfig.value = JSON.stringify(data, null, 2)
-  } catch { /* ignore */ }
+  const data = await runConfig(() => request('security', 'config.get'))
+  if (configBlocked.value) return
+  config.value = data || {}
+  editConfig.value = JSON.stringify(data, null, 2)
 }
 
 async function saveConfig() {
+  if (configBlocked.value) {
+    toast.error('安全配置读取失败，暂不可保存——请先重试读取')
+    return
+  }
   try {
     const parsed = JSON.parse(editConfig.value)
     await request('security', 'config.save', parsed)
@@ -511,10 +523,10 @@ async function saveConfig() {
 }
 
 async function loadOverview() {
-  try {
-    overview.value = (await request('security', 'overview')) || {}
-    timeline.value = ((overview.value?.events_timeline ?? []) as any[]).map(rowOf)
-  } catch { /* ignore */ }
+  const o = await runOverview(() => request('security', 'overview'))
+  if (overviewBlocked.value) return
+  overview.value = o || {}
+  timeline.value = ((overview.value?.events_timeline ?? []) as any[]).map(rowOf)
 }
 
 function formatDate(ts?: string): string {
@@ -546,14 +558,17 @@ const LEVELS = [
 ]
 
 async function loadLevel() {
-  try {
-    const d = await request('security', 'level.get')
-    levelInfo.value = d
-    if (d?.level) levelSel.value = d.level
-  } catch { /* 模块未编译 / 未连接——卡内诚实显示缺省 */ }
+  const d = await runLevel(() => request('security', 'level.get'))
+  if (levelBlocked.value) return
+  levelInfo.value = d
+  if (d?.level) levelSel.value = d.level
 }
 
 async function applyLevel() {
+  if (levelBlocked.value) {
+    toast.error('档位读取失败，暂不可切换——请先重试读取')
+    return
+  }
   const target = levelSel.value
   if (!target || target === levelInfo.value?.level) return
   const msg =
@@ -681,13 +696,22 @@ const agentRunning = ref(true)
 const agentLoading = ref(false)
 
 async function loadAgentStatus() {
-  try {
-    const data = await request('agent', 'status')
-    agentRunning.value = data?.running ?? true
-  } catch { /* ignore */ }
+  const data = await runAgent(() => request('agent', 'status'))
+  if (agentBlocked.value) return
+  agentRunning.value = data?.running ?? true
+}
+
+/** 状态不可读时开关 = 重读（不按假状态启停 Agent）。 */
+function onAgentToggle() {
+  if (agentBlocked.value) {
+    loadAgentStatus()
+    return
+  }
+  return agentRunning.value ? stopAgent() : startAgent()
 }
 
 async function startAgent() {
+  if (agentBlocked.value) return
   agentLoading.value = true
   try {
     const data = await request('agent', 'start')
@@ -703,6 +727,7 @@ async function startAgent() {
 }
 
 async function stopAgent() {
+  if (agentBlocked.value) return
   if (!confirm('确定停止 Agent Loop 吗？\n\nGateway 和 Web UI 将继续运行，但 Agent 将暂停处理消息。')) return
   agentLoading.value = true
   try {
@@ -719,7 +744,7 @@ async function stopAgent() {
 
 onMounted(async () => {
   await Promise.all([loadOverview(), loadConfig(), loadLevel(), loadAgentStatus()])
-  // 国标批 3：投诉台账 + 透明度配置（裁剪态模块缺席 → load 内部静默 catch）
+  // 国标批 3：投诉台账 + 透明度配置（读失败 → 各自面板显式错误态）
   await Promise.all([loadFeedback(), loadTransparency()])
   loading.value = false
 })
@@ -744,17 +769,26 @@ onMounted(async () => {
           <div class="card" data-test="level-card">
             <div class="card-header"><h3>安全档位</h3></div>
             <div class="card-body">
+              <!-- BUG-20261218-006：读失败 = 错误行 + 选择器禁用（读不到现状就不许改） -->
+              <LoadNotice
+                v-if="levelBlocked"
+                label="档位读取失败（security.level.get）"
+                :error="levelLoadError"
+                test-id="level-load-error"
+                style="margin-bottom: var(--space-2);"
+                @retry="loadLevel"
+              />
               <select
                 v-model="levelSel"
                 class="form-select"
                 style="width: 100%;"
                 data-test="level-select"
-                :disabled="levelBusy"
+                :disabled="levelBusy || levelBlocked"
                 @change="applyLevel"
               >
                 <option v-for="l in LEVELS" :key="l.v" :value="l.v">{{ l.label }}</option>
               </select>
-              <div class="hint">{{ LEVELS.find((l) => l.v === levelSel)?.desc }}</div>
+              <div v-if="!levelBlocked" class="hint">{{ LEVELS.find((l) => l.v === levelSel)?.desc }}</div>
               <div v-if="levelInfo?.invalid_note" class="hint warn-hint" data-test="level-invalid-note">
                 ⚠ config 中存在非法档位值「{{ levelInfo.invalid_note }}」，已按 Basic 兜底
               </div>
@@ -825,12 +859,21 @@ onMounted(async () => {
             <div class="card-header">
               <h3>Agent</h3>
               <div style="display: flex; align-items: center; gap: var(--space-3);">
-                <span class="badge" :class="agentRunning ? 'badge-success' : 'badge-error'" data-test="agent-badge">{{ agentRunning ? '启动中' : '停止中' }}</span>
+                <span class="badge" :class="agentBlocked ? 'badge-neutral' : agentRunning ? 'badge-success' : 'badge-error'" data-test="agent-badge">{{ agentBlocked ? '状态不可读' : agentRunning ? '启动中' : '停止中' }}</span>
                 <div v-if="agentLoading" class="spinner" style="width: 14px; height: 14px;"></div>
-                <div v-else class="toggle" :class="{ active: agentRunning }" data-test="agent-toggle" @click="agentRunning ? stopAgent() : startAgent()"></div>
+                <div v-else class="toggle" :class="{ active: agentRunning && !agentBlocked }" data-test="agent-toggle" @click="onAgentToggle"></div>
               </div>
             </div>
             <div class="card-body">
+              <!-- BUG-20261218-006：读失败 = 错误行，开关点击转为重读（不按假状态启停 Agent） -->
+              <LoadNotice
+                v-if="agentBlocked"
+                label="Agent 状态读取失败（agent.status）"
+                :error="agentLoadError"
+                test-id="agent-load-error"
+                style="margin-bottom: var(--space-2);"
+                @retry="loadAgentStatus"
+              />
               <div class="hint" style="margin-top: 0;">
                 档位切换 / 导入的配置在这里「停止 → 启动」后按磁盘 config 重建 AgentLoop（无需重启网关）。
               </div>
@@ -838,6 +881,16 @@ onMounted(async () => {
           </div>
         </div>
 
+        <!-- BUG-20261218-006：读失败 = 错误行 + 状态面不渲染（读不到现状就不许改） -->
+        <LoadNotice
+          v-if="overviewBlocked"
+          label="安全态势读取失败（security.overview）"
+          :error="overviewLoadError"
+          test-id="overview-load-error"
+          style="margin-bottom: var(--space-4);"
+          @retry="loadOverview"
+        />
+        <template v-else>
         <!-- 防线状态表（①…⑬ 闸门 + 不占号的凭据隔离行） -->
         <div class="card" style="margin-bottom: var(--space-4);">
           <div class="card-header"><h3>防线总览</h3></div>
@@ -1076,6 +1129,7 @@ onMounted(async () => {
             </div>
           </div>
         </div>
+        </template>
 
         <!-- 国标批 3（2026-12-06）：投诉举报通道（6.4）+ 服务透明度（6.2） -->
         <div v-if="complianceEnabled" class="card" style="margin-top: var(--space-4);" data-test="feedback-card">
@@ -1084,7 +1138,10 @@ onMounted(async () => {
             <button class="btn btn-sm" data-test="feedback-refresh" @click="loadFeedback">刷新</button>
           </div>
           <div class="card-body">
-            <div class="hint" data-test="feedback-stats">
+            <div v-if="feedbackLoadError" class="hint warn-hint" data-test="feedback-load-error">
+              无法读取投诉台账（feedback.list / config_get）— {{ feedbackLoadError }}
+            </div>
+            <div v-else class="hint" data-test="feedback-stats">
               台账 {{ feedbackStats.total }} 条 · 待处理
               <span :class="feedbackStats.pending > 0 ? 'tone-warn' : 'tone-on'">{{ feedbackStats.pending }}</span>
               · 逾期
@@ -1108,7 +1165,7 @@ onMounted(async () => {
               />
               <button class="btn btn-sm" :disabled="fbSubmitting" data-test="fb-submit" @click="submitFeedback">提交</button>
             </div>
-            <div v-if="feedbackEntries.length === 0" class="hint" data-test="fb-empty" style="margin-top: var(--space-2);">
+            <div v-if="!feedbackLoadError && feedbackEntries.length === 0" class="hint" data-test="fb-empty" style="margin-top: var(--space-2);">
               暂无投诉举报记录
             </div>
             <div
@@ -1141,9 +1198,10 @@ onMounted(async () => {
                 max="8760"
                 class="form-input"
                 style="width: 90px;"
+                :disabled="!!feedbackLoadError"
                 data-test="fb-deadline"
               />
-              <button class="btn btn-sm" data-test="fb-deadline-save" @click="saveDeadline">保存</button>
+              <button class="btn btn-sm" :disabled="!!feedbackLoadError" data-test="fb-deadline-save" @click="saveDeadline">保存</button>
               <span class="hint">只影响新受理单，不回溯既有条目</span>
             </div>
           </div>
@@ -1153,7 +1211,7 @@ onMounted(async () => {
           <div class="card-header">
             <h3>服务透明度公开页</h3>
             <label style="display: flex; align-items: center; gap: var(--space-2); font-weight: normal;">
-              <input v-model="transparency.enabled" type="checkbox" data-test="tp-enabled" />
+              <input v-model="transparency.enabled" type="checkbox" :disabled="!!transparencyLoadError" data-test="tp-enabled" />
               开启公开页
             </label>
           </div>
@@ -1162,6 +1220,11 @@ onMounted(async () => {
               开启后 <code>GET /api/transparency</code> 公开可读（无需登录）；关闭或缺席时端点 404。
               适用范围声明模板见工作区根目录 <code>APPLICABILITY_STATEMENT.md</code>。
             </div>
+            <div v-if="transparencyLoadError" class="hint warn-hint" data-test="tp-load-error" style="margin-top: var(--space-2);">
+              无法读取透明度配置（transparency.get）— {{ transparencyLoadError }}
+              <button class="btn btn-sm" style="margin-left: var(--space-2);" data-test="tp-retry" @click="loadTransparency">重试</button>
+            </div>
+            <template v-else>
             <div style="display: flex; gap: var(--space-2); margin-top: var(--space-2); flex-wrap: wrap;">
               <input v-model="transparency.service_name" class="form-input" style="flex: 1; min-width: 160px;" placeholder="服务名称" data-test="tp-service-name" />
               <input v-model="transparency.operator" class="form-input" style="flex: 1; min-width: 160px;" placeholder="运营主体" data-test="tp-operator" />
@@ -1170,8 +1233,9 @@ onMounted(async () => {
             <textarea v-model="transparency.statement" class="form-textarea" style="margin-top: var(--space-2);" rows="2" placeholder="服务声明（能力边界、适用范围）" data-test="tp-statement"></textarea>
             <textarea v-model="transparency.ai_disclosure" class="form-textarea" style="margin-top: var(--space-2);" rows="2" placeholder="AI 使用披露（哪些环节由 AI 参与生成）" data-test="tp-ai-disclosure"></textarea>
             <textarea v-model="transparency.data_retention" class="form-textarea" style="margin-top: var(--space-2);" rows="2" placeholder="数据保留说明（留存项 / 期限 / 删除途径）" data-test="tp-data-retention"></textarea>
+            </template>
             <div style="display: flex; gap: var(--space-2); margin-top: var(--space-2); align-items: center;">
-              <button class="btn btn-sm" :disabled="tpSaving" data-test="tp-save" @click="saveTransparency">保存</button>
+              <button class="btn btn-sm" :disabled="tpSaving || !!transparencyLoadError" data-test="tp-save" @click="saveTransparency">保存</button>
               <span v-if="transparency.updated_at" class="hint">最近更新：{{ transparency.updated_at }}</span>
             </div>
           </div>
@@ -1183,7 +1247,7 @@ onMounted(async () => {
             <h3>安全策略 JSON（高级）</h3>
             <div style="display: flex; gap: var(--space-2);">
               <template v-if="!editing">
-                <button class="btn btn-sm" data-test="json-edit" @click="editing = true">编辑</button>
+                <button class="btn btn-sm" data-test="json-edit" :disabled="configBlocked" @click="editing = true">编辑</button>
               </template>
               <template v-else>
                 <button class="btn btn-sm" @click="editing = false">取消</button>
@@ -1195,6 +1259,15 @@ onMounted(async () => {
             <div class="hint" style="margin: 0 0 var(--space-2);">
               完整 security 配置档（config.security.json）整体写回。层开关/策略下拉等常规编辑在各层页；这里兜底任意键编辑。保存后重启网关生效。
             </div>
+            <!-- BUG-20261218-006：读失败 = 错误行 + 编辑钮禁用（读不到现状就不许改） -->
+            <LoadNotice
+              v-if="configBlocked"
+              label="安全配置读取失败（security.config.get）"
+              :error="configLoadError"
+              test-id="json-load-error"
+              style="margin-bottom: var(--space-2);"
+              @retry="loadConfig"
+            />
             <textarea
               v-if="editing"
               v-model="editConfig"

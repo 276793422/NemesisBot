@@ -645,3 +645,49 @@ fn test_resolve_model_files_small_tier_in_config_dir() {
     assert_eq!(dim, 256);
     assert!(Path::new(&resolved).exists());
 }
+
+// ===========================================================================
+// BUG-20261218-007：严格读取 / Result 保存（RMW 臂专用语义）
+// ===========================================================================
+
+#[test]
+fn strict_load_missing_returns_default_without_creating_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = load_embedding_config_strict(dir.path()).unwrap();
+    // 缺席 = 首装态 default（enabled=false），且不落盘（落盘交给 save）。
+    assert!(!cfg.enabled);
+    assert!(!dir.path().join("config.enhanced_memory.json").exists());
+}
+
+#[test]
+fn strict_load_corrupt_errors_instead_of_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.enhanced_memory.json");
+    std::fs::write(&path, "{not json").unwrap();
+    // 损坏 = Err（lenient 会回落 default 并被 RMW save 固化覆写）。
+    assert!(load_embedding_config_strict(dir.path()).is_err());
+    // 盘上现状不被动。
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+}
+
+#[test]
+fn strict_load_read_failure_errors() {
+    // 目录占位 = 存在但读不了（跨平台确定性读失败模拟）。
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("config.enhanced_memory.json")).unwrap();
+    assert!(load_embedding_config_strict(dir.path()).is_err());
+}
+
+#[test]
+fn checked_save_roundtrip_and_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = EmbeddingConfig::default();
+    cfg.enabled = true;
+    save_embedding_config_checked(&cfg, dir.path()).unwrap();
+    let back = load_embedding_config_strict(dir.path()).unwrap();
+    assert!(back.enabled);
+    // 写失败上抛（同路径目录占位）。
+    let dir2 = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir2.path().join("config.enhanced_memory.json")).unwrap();
+    assert!(save_embedding_config_checked(&cfg, dir2.path()).is_err());
+}

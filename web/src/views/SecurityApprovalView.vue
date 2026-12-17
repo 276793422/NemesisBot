@@ -2,6 +2,8 @@
 import { ref, computed, onMounted } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 import SecurityLayerHeader from '../components/security/SecurityLayerHeader.vue'
 
 // 人工审批专页（十层页面化 2026-11-10）：免打扰开关（§2 无人值守）+
@@ -25,16 +27,23 @@ const autoApproveStatus = ref<{ injected: boolean; enabled?: boolean; auto_appro
   injected: false,
 })
 
+// BUG-20261218-006：读失败 = 显式错误态 + 写入口停用（读不到现状就不许改）。
+const { error: configLoadError, failed: configBlocked, run: runConfig } = useLoadError()
+const { error: statusLoadError, failed: statusBlocked, run: runStatus } = useLoadError()
+const { error: rulesLoadError, failed: rulesBlocked, run: runRules } = useLoadError()
+const { error: evalLoadError, failed: evalBlocked, run: runEvalRules } = useLoadError()
+
 async function loadApprovalStatus() {
-  try {
-    const r = await request('security', 'approvals.status', {})
-    autoApproveStatus.value = r || { injected: false }
-  } catch {
-    /* 状态读取失败不阻塞页面 */
-  }
+  const r = await runStatus(() => request('security', 'approvals.status', {}))
+  if (statusBlocked.value) return
+  autoApproveStatus.value = r || { injected: false }
 }
 
 async function onAutoApproveToggle(ev: Event) {
+  if (configBlocked.value) {
+    toast.error('安全配置读取失败，暂不可切换——请先重试读取')
+    return
+  }
   const on = (ev.target as HTMLInputElement).checked
   const prevApprovals = config.value.approvals
   config.value.approvals = { ...(prevApprovals || {}), auto_approve: on }
@@ -72,18 +81,19 @@ const AR_OP_SUGGESTIONS = [
 ]
 
 async function loadApprovalRules() {
-  try {
-    const r = await request('security', 'approvals.list', {})
-    approvalRules.value = r?.rules || []
-  } catch {
-    /* 列表失败不阻塞页面 */
-  }
+  const r = await runRules(() => request('security', 'approvals.list', {}))
+  if (rulesBlocked.value) return
+  approvalRules.value = r?.rules || []
 }
 
 async function addApprovalRule() {
   // 函数内 busy 闸（BUG-20261127-014 同族横向排查补修）：输入框 @keyup.enter
   // 直调绕过按钮 :disabled——在飞时连按 Enter 并发双发请求。
   if (arAdding.value) return
+  if (rulesBlocked.value) {
+    toast.error('规则表读取失败，暂不可添加——请先重试读取')
+    return
+  }
   const op = arForm.value.op.trim()
   const pattern = arForm.value.pattern.trim()
   if (!op || !pattern) {
@@ -120,6 +130,7 @@ function shortScope(scope: string): string {
 }
 
 async function removeApprovalRule(r: any) {
+  if (rulesBlocked.value) return
   const scoped = ruleIsScoped(r)
   const kind = scoped ? '任务内规则' : '规则'
   const where = scoped ? `（作用域：${shortScope(r.scope)}）` : ''
@@ -139,6 +150,10 @@ async function removeApprovalRule(r: any) {
 }
 
 async function clearApprovalRules() {
+  if (rulesBlocked.value) {
+    toast.error('规则表读取失败，暂不可清空——请先重试读取')
+    return
+  }
   if (!confirm('清空全部审批记忆规则（含任务内规则）？（运行中网关下一次审批查询自动感知）')) return
   try {
     await request('security', 'approvals.clear', {})
@@ -156,13 +171,10 @@ const evalRules = ref<any[]>([])
 const evalVersion = ref<number | null>(null)
 
 async function loadEvalRules() {
-  try {
-    const r = await request('security', 'eval_rules.list', {})
-    evalRules.value = r?.rules || []
-    evalVersion.value = r?.version ?? null
-  } catch {
-    /* 列表失败不阻塞页面 */
-  }
+  const r = await runEvalRules(() => request('security', 'eval_rules.list', {}))
+  if (evalBlocked.value) return
+  evalRules.value = r?.rules || []
+  evalVersion.value = r?.version ?? null
 }
 
 // 增改模态（inline detail-card 形态）：conditions 编辑器行内增删。
@@ -192,6 +204,10 @@ const erModal = ref({
 })
 
 function openEvalNew() {
+  if (evalBlocked.value) {
+    toast.error('评估规则读取失败，暂不可新增——请先重试读取')
+    return
+  }
   erModal.value = {
     open: true,
     editing: false,
@@ -232,6 +248,7 @@ function erRemoveCondition(i: number) {
 }
 
 async function submitEvalRule() {
+  if (evalBlocked.value) return
   const m = erModal.value
   if (!m.id.trim()) {
     toast.error('规则 id 必填')
@@ -275,6 +292,7 @@ async function submitEvalRule() {
 }
 
 async function toggleEvalRule(r: any, enabled: boolean) {
+  if (evalBlocked.value) return
   try {
     await request('security', 'eval_rules.set_enabled', { id: r.id, enabled })
     r.enabled = enabled
@@ -285,6 +303,7 @@ async function toggleEvalRule(r: any, enabled: boolean) {
 }
 
 async function removeEvalRule(r: any) {
+  if (evalBlocked.value) return
   if (!confirm(`删除评估规则「${r.id}」？`)) return
   try {
     await request('security', 'eval_rules.remove', { id: r.id })
@@ -295,6 +314,10 @@ async function removeEvalRule(r: any) {
 }
 
 async function resetEvalRules() {
+  if (evalBlocked.value) {
+    toast.error('评估规则读取失败，暂不可恢复默认集——请先重试读取')
+    return
+  }
   if (!confirm('恢复内置默认规则集？当前全部自定义规则将被替换（可从 eval_rules.json.bak 找回）。')) return
   try {
     const r = await request('security', 'eval_rules.reset', {})
@@ -343,9 +366,9 @@ function formatDate(ts?: string): string {
 }
 
 async function loadConfig() {
-  try {
-    config.value = (await request('security', 'config.get')) || {}
-  } catch { /* ignore */ }
+  const data = await runConfig(() => request('security', 'config.get'))
+  if (configBlocked.value) return
+  config.value = data || {}
 }
 
 onMounted(async () => {
@@ -378,7 +401,15 @@ onMounted(async () => {
         <div class="card" style="margin-bottom: var(--space-4);">
           <div class="card-header"><h3>无人值守免打扰</h3></div>
           <div class="card-body">
-            <label class="auto-approve-row" data-test="auto-approve-block">
+            <!-- BUG-20261218-006：读失败 = 错误行 + 开关不渲染（读不到现状就不许改） -->
+            <LoadNotice
+              v-if="configBlocked"
+              label="安全配置读取失败（security.config.get）"
+              :error="configLoadError"
+              test-id="approval-config-load-error"
+              @retry="loadConfig"
+            />
+            <label v-else class="auto-approve-row" data-test="auto-approve-block">
               <input
                 type="checkbox"
                 data-test="auto-approve-toggle"
@@ -397,6 +428,13 @@ onMounted(async () => {
               class="auto-approve-status"
               data-test="auto-approve-status"
             >✅ 免打扰中：本次会话已自动批准 {{ autoApproveStatus.auto_approved_count || 0 }} 条</div>
+            <LoadNotice
+              v-else-if="statusBlocked"
+              label="运行态读取失败（security.approvals.status）"
+              :error="statusLoadError"
+              test-id="approval-status-load-error"
+              @retry="loadApprovalStatus"
+            />
             <div v-else-if="!autoApproveStatus.injected" class="hint">
               免打扰运行态未装配（开发/降级形态）——开关只落配置，运行期投影以网关重启后为准。
             </div>
@@ -407,7 +445,7 @@ onMounted(async () => {
         <div class="card" style="margin-bottom: var(--space-4);" data-test="approval-rules-card">
           <div class="card-header">
             <h3>审批记忆规则</h3>
-            <button class="btn btn-sm" data-test="approval-rules-clear" @click="clearApprovalRules" :disabled="!approvalRules.length">清空</button>
+            <button class="btn btn-sm" data-test="approval-rules-clear" @click="clearApprovalRules" :disabled="rulesBlocked || !approvalRules.length">清空</button>
           </div>
           <div class="card-body">
             <div class="hint" style="margin: 0 0 var(--space-2);">
@@ -419,6 +457,7 @@ onMounted(async () => {
               <input
                 v-model="arForm.op"
                 list="ar-op-list"
+                :disabled="rulesBlocked"
                 placeholder="操作类型（如 process_exec）"
                 style="width: 180px;"
               />
@@ -427,14 +466,22 @@ onMounted(async () => {
               </datalist>
               <input
                 v-model="arForm.pattern"
+                :disabled="rulesBlocked"
                 placeholder="匹配 pattern（如 cargo test * 或完整路径）"
                 style="flex: 1; min-width: 220px;"
                 @keyup.enter="addApprovalRule"
               />
               <span class="ar-action-chip" title="v1 规则动作恒为 allow（deny 没有记忆意义）">allow</span>
-              <button class="btn btn-sm btn-primary" data-test="approval-rule-add" @click="addApprovalRule">添加</button>
+              <button class="btn btn-sm btn-primary" data-test="approval-rule-add" :disabled="rulesBlocked" @click="addApprovalRule">添加</button>
             </div>
-            <div v-if="approvalRules.length === 0" class="empty-state" style="padding: var(--space-4);">
+            <LoadNotice
+              v-if="rulesBlocked"
+              label="规则表读取失败（security.approvals.list）"
+              :error="rulesLoadError"
+              test-id="approval-rules-load-error"
+              @retry="loadApprovalRules"
+            />
+            <div v-else-if="approvalRules.length === 0" class="empty-state" style="padding: var(--space-4);">
               <p style="margin: 0;">暂无规则。审批卡选「总是允许」或用上方表单添加。</p>
             </div>
             <div v-else class="table-wrap">
@@ -474,8 +521,8 @@ onMounted(async () => {
           <div class="card-header">
             <h3>eval 评估规则 <span v-if="evalVersion != null" class="mono" style="font-size: var(--text-xs); color: var(--text-muted, #888);">v{{ evalVersion }}</span></h3>
             <div style="display: flex; gap: var(--space-2);">
-              <button class="btn btn-sm" data-test="eval-rule-new" @click="openEvalNew">新增规则</button>
-              <button class="btn btn-sm" data-test="eval-rule-reset" @click="resetEvalRules">恢复默认集</button>
+              <button class="btn btn-sm" data-test="eval-rule-new" :disabled="evalBlocked" @click="openEvalNew">新增规则</button>
+              <button class="btn btn-sm" data-test="eval-rule-reset" :disabled="evalBlocked" @click="resetEvalRules">恢复默认集</button>
             </div>
           </div>
           <div class="card-body">
@@ -530,7 +577,14 @@ onMounted(async () => {
               </div>
             </div>
 
-            <div v-if="evalRules.length === 0" class="empty-state">
+            <LoadNotice
+              v-if="evalBlocked"
+              label="评估规则读取失败（security.eval_rules.list）"
+              :error="evalLoadError"
+              test-id="eval-rules-load-error"
+              @retry="loadEvalRules"
+            />
+            <div v-else-if="evalRules.length === 0" class="empty-state">
               <h3>暂无规则</h3>
               <p>新增一条，或恢复内置默认集</p>
             </div>
@@ -553,7 +607,7 @@ onMounted(async () => {
                 </tbody>
               </table>
             </div>
-            <div class="hint" style="margin-top: var(--space-2);">
+            <div v-if="!evalBlocked" class="hint" style="margin-top: var(--space-2);">
               共 {{ evalRules.length }} 条，{{ evalRules.filter((r: any) => r.enabled).length }} 条启用。评估按 critical &gt; high &gt; medium &gt; low 取最高命中分级。
             </div>
           </div>

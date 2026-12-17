@@ -79,9 +79,13 @@ async fn cmd_enable(home: &Path) -> Result<()> {
     println!("Model files ready (dim={})", dim);
 
     // --- Step 3: Write config.enhanced_memory.json with enabled=true ---
-    let mut emb_cfg = nemesis_memory::vector::embedding_config::load_embedding_config(config_dir);
+    // BUG-20261218-007：严格读取 + Result 保存——写失败不再谎报成功。
+    let mut emb_cfg =
+        nemesis_memory::vector::embedding_config::load_embedding_config_strict(config_dir)
+            .map_err(anyhow::Error::msg)?;
     emb_cfg.enabled = true;
-    nemesis_memory::vector::embedding_config::save_embedding_config(&emb_cfg, config_dir);
+    nemesis_memory::vector::embedding_config::save_embedding_config_checked(&emb_cfg, config_dir)
+        .map_err(anyhow::Error::msg)?;
     println!("Enhanced memory config saved");
 
     // --- Step 4: Set config.json memory.enabled = true ---
@@ -119,9 +123,13 @@ fn cmd_disable(home: &Path) -> Result<()> {
 
     // Also set sub-switch to false via unified config
     let config_dir = em_cfg_path.parent().unwrap_or(home);
-    let mut emb_cfg = nemesis_memory::vector::embedding_config::load_embedding_config(config_dir);
+    // BUG-20261218-007：严格读取 + Result 保存——写失败不再谎报成功。
+    let mut emb_cfg =
+        nemesis_memory::vector::embedding_config::load_embedding_config_strict(config_dir)
+            .map_err(anyhow::Error::msg)?;
     emb_cfg.enabled = false;
-    nemesis_memory::vector::embedding_config::save_embedding_config(&emb_cfg, config_dir);
+    nemesis_memory::vector::embedding_config::save_embedding_config_checked(&emb_cfg, config_dir)
+        .map_err(anyhow::Error::msg)?;
 
     println!("Enhanced memory DISABLED");
     println!("  config.json → memory.enabled = false");

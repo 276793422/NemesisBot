@@ -33,6 +33,8 @@
 import { ref, computed, onMounted } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 
 const { request } = useWSAPI()
 const toast = useToast()
@@ -59,6 +61,13 @@ const injectState = ref<Record<'dialogue' | 'project', {
   dialogue: { draft: '', preview: '', manualCount: 0, saving: false },
   project: { draft: '', preview: '', manualCount: 0, saving: false },
 })
+
+// BUG-20261218-006：读失败 = 显式错误态 + 保存停用（manual_save 整体替换语义）。
+const dlgInjectLoad = useLoadError()
+const projInjectLoad = useLoadError()
+function injectLoadOf(key: string) {
+  return key === 'dialogue' ? dlgInjectLoad : projInjectLoad
+}
 
 const SCOPES: Array<{ key: 'dialogue' | 'project'; title: string; hint: string }> = [
   { key: 'dialogue', title: '对话', hint: '对话组会话（主对话 / 集群 / 命令行）注入这份' },
@@ -199,11 +208,13 @@ onMounted(load)
 /// render_section）。
 async function loadScopeInject(scope: 'dialogue' | 'project') {
   const st = injectState.value[scope]
+  const load = injectLoadOf(scope)
   try {
     const [mg, pv] = await Promise.all([
-      request('profile', 'manual_get', { scope }),
-      request('profile', 'preview', { scope }),
+      load.run(() => request('profile', 'manual_get', { scope })),
+      load.run(() => request('profile', 'preview', { scope })),
     ])
+    if (load.failed.value) return
     st.draft = (mg?.lines || []).join('\n')
     st.preview = pv?.preview || ''
     st.manualCount = pv?.manual_count || 0
@@ -243,6 +254,10 @@ async function load() {
 /// TAB2 表格。
 async function saveManual(scope: 'dialogue' | 'project') {
   const st = injectState.value[scope]
+  if (injectLoadOf(scope).failed.value) {
+    toast.error('习惯注入面读取失败，暂不可保存——请先重试读取')
+    return
+  }
   st.saving = true
   try {
     const lines = st.draft.split('\n')
@@ -437,6 +452,14 @@ async function reflectNow() {
             </div>
             <div class="card-body">
               <p class="inject-section-label">我的手动习惯 <span style="font-weight: 400; color: var(--text-muted);">（一并注入）</span></p>
+              <LoadNotice
+                v-if="injectLoadOf(sc.key).failed.value"
+                :label="`${sc.title}习惯注入面读取失败（profile.manual_get）`"
+                :error="injectLoadOf(sc.key).error.value"
+                test-id="profile-inject-load-error"
+                @retry="loadScopeInject(sc.key)"
+              />
+              <template v-else>
               <textarea
                 v-model="injectState[sc.key].draft"
                 class="form-textarea"
@@ -453,6 +476,7 @@ async function reflectNow() {
                 >保存手动习惯</button>
                 <span style="font-size: var(--text-xs); color: var(--text-muted);">{{ MANUAL_EDITOR_HINT }}</span>
               </div>
+              </template>
               <p class="inject-section-label" style="margin-top: var(--space-2);">
                 系统总结 <span style="font-weight: 400; color: var(--text-muted);">（实际注入提示词的内容，只读）</span>
                 <span v-if="injectState[sc.key].manualCount" style="font-weight: 400; color: var(--text-muted);">——已含你的手动 {{ injectState[sc.key].manualCount }} 条</span>

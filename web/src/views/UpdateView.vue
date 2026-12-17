@@ -2,6 +2,8 @@
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 import { on as onSSE, off as offSSE } from '../composables/useSSE'
 
 // 【更新】页（2026-10-27）：当前运行版本 vs 云端最新版本对照 + 手动更新
@@ -125,20 +127,23 @@ const proxySaving = ref(false)
 const proxyPath = ref('')
 const proxyFileExists = ref(false)
 const proxyParseError = ref<string | null>(null)
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑面停用（读不到现状就不许改）。
+const { error: proxyLoadError, failed: proxyBlocked, run: runProxyLoad } = useLoadError()
 
 async function loadProxy() {
-  try {
-    const resp: any = await request('proxy', 'get', {}, 8000)
-    proxyPath.value = resp?.path ?? ''
-    proxyFileExists.value = !!resp?.file_exists
-    proxyParseError.value = resp?.parse_error ?? null
-    downloadProxy.value = resp?.selfupdate?.proxy ?? ''
-  } catch {
-    // 代理配置读取失败不打断页面主体（输入框留空 = 清除独立代理，不影响其他配置）
-  }
+  const resp: any = await runProxyLoad(() => request('proxy', 'get', {}, 8000))
+  if (proxyBlocked.value) return
+  proxyPath.value = resp?.path ?? ''
+  proxyFileExists.value = !!resp?.file_exists
+  proxyParseError.value = resp?.parse_error ?? null
+  downloadProxy.value = resp?.selfupdate?.proxy ?? ''
 }
 
 async function saveProxy() {
+  if (proxyBlocked.value) {
+    useToast().error('代理配置读取失败，暂不可保存——请先重试读取')
+    return
+  }
   if (proxySaving.value) return
   const val = downloadProxy.value.trim()
   if (val && !/^(https?|socks|socks5|socks5h):\/\//.test(val)) {
@@ -426,7 +431,7 @@ onUnmounted(() => {
       <div class="card">
         <div class="card-header">
           <h3>下载代理</h3>
-          <button data-test="proxy-save" class="btn btn-primary btn-sm" :disabled="proxySaving" @click="saveProxy">
+          <button data-test="proxy-save" class="btn btn-primary btn-sm" :disabled="proxySaving || proxyBlocked" @click="saveProxy">
             {{ proxySaving ? '保存中…' : '保存' }}
           </button>
         </div>
@@ -437,10 +442,18 @@ onUnmounted(() => {
           <div v-if="proxyParseError" data-test="proxy-parse-error" class="badge badge-warn" style="margin-bottom: var(--space-2);">
             配置文件解析失败：{{ proxyParseError }}（保存将以空配置重建）
           </div>
+          <LoadNotice
+            v-if="proxyBlocked"
+            label="代理配置读取失败（proxy.get）"
+            :error="proxyLoadError"
+            test-id="update-proxy-load-error"
+            @retry="loadProxy"
+          />
           <input
             v-model="downloadProxy"
             data-test="proxy-input"
             class="form-input"
+            :disabled="proxyBlocked"
             style="width: 100%; max-width: 480px;"
             placeholder="http://host:port 或 socks5://host:port，留空 = 清除"
             @keyup.enter="saveProxy"

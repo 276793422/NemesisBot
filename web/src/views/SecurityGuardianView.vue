@@ -2,6 +2,8 @@
 import { ref, computed, onMounted } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 import SecurityLayerHeader from '../components/security/SecurityLayerHeader.vue'
 
 // Guardian 二审专页（十层页面化 2026-11-10）：guardian_failure_policy /
@@ -41,6 +43,10 @@ const misjudgeRate = computed(() => {
 })
 
 async function saveKey(key: 'guardian_failure_policy' | 'guardian_mode', value: string) {
+  if (configBlocked.value) {
+    toast.error('策略配置读取失败，暂不可编辑——请先重试读取')
+    return
+  }
   const prev = config.value[key]
   if (prev === value) return
   saving.value = true
@@ -58,21 +64,24 @@ async function saveKey(key: 'guardian_failure_policy' | 'guardian_mode', value: 
 
 // guardian 审计事件：policy_rule 以 guardian_ 前缀（guardian_approved /
 // guardian_denied / guardian_error 等 verdict 形态）。
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑面停用（读不到现状就不许改）。
+const { error: configLoadError, failed: configBlocked, run: runConfig } = useLoadError()
+const { error: auditLoadError, failed: auditBlocked, run: runAudit } = useLoadError()
+
 async function loadAudit() {
-  try {
-    const data = await request('security', 'audit', { limit: 100 })
-    const all: any[] = data?.entries || []
-    entries.value = all.filter((e) => (e.policy || '').startsWith('guardian'))
-    // 误拦统计：后端全量行计数（不受本页 limit=100 分页影响），见
-    // guardian_stats 块——escalated=0 或审计无 guardian 落盘时不显示比率。
-    guardianStats.value = data?.guardian_stats || null
-  } catch { /* ignore */ }
+  const data = await runAudit(() => request('security', 'audit', { limit: 100 }))
+  if (auditBlocked.value) return
+  const all: any[] = data?.entries || []
+  entries.value = all.filter((e) => (e.policy || '').startsWith('guardian'))
+  // 误拦统计：后端全量行计数（不受本页 limit=100 分页影响），见
+  // guardian_stats 块——escalated=0 或审计无 guardian 落盘时不显示比率。
+  guardianStats.value = data?.guardian_stats || null
 }
 
 async function loadConfig() {
-  try {
-    config.value = (await request('security', 'config.get')) || {}
-  } catch { /* ignore */ }
+  const data = await runConfig(() => request('security', 'config.get'))
+  if (configBlocked.value) return
+  config.value = data || {}
 }
 
 function verdictTone(policy?: string): 'on' | 'off' | 'warn' {
@@ -99,8 +108,8 @@ onMounted(async () => {
       num="⑪"
       title="Guardian 二审"
       duty="第⑪道闸 Guardian 二审：高危操作过规则层后由无上下文 LLM 做语义二审，防提示词注入绕过规则表；execute 同步返回 allow 后 agent loop 异步等待裁决。"
-      :status-label="guardianMode === 'off' ? '未开启' : guardianMode === 'critical' ? 'CRITICAL 全审' : 'HIGH+ 破坏形态预筛'"
-      :status-tone="guardianMode === 'off' ? 'na' : 'on'"
+      :status-label="configBlocked ? '状态不可读' : guardianMode === 'off' ? '未开启' : guardianMode === 'critical' ? 'CRITICAL 全审' : 'HIGH+ 破坏形态预筛'"
+      :status-tone="configBlocked ? 'warn' : guardianMode === 'off' ? 'na' : 'on'"
       effective="restart"
     />
     <div class="page-body">
@@ -113,6 +122,15 @@ onMounted(async () => {
         <div class="card" style="margin-bottom: var(--space-4);">
           <div class="card-header"><h3>策略</h3></div>
           <div class="card-body">
+            <!-- BUG-20261218-006：读失败 = 错误行 + 下拉不渲染（读不到现状就不许改） -->
+            <LoadNotice
+              v-if="configBlocked"
+              label="策略配置读取失败（security.config.get）"
+              :error="configLoadError"
+              test-id="guardian-config-load-error"
+              @retry="loadConfig"
+            />
+            <template v-else>
             <div class="guardian-param" data-test="guardian-failure-block">
               <span class="param-key">失败姿态</span>
               <select
@@ -141,6 +159,7 @@ onMounted(async () => {
               </select>
               <div class="hint">无上下文 LLM 命令审计覆盖面。off = 不审（默认，零 LLM 成本）；critical = CRITICAL 级工具全审；high = HIGH+CRITICAL 级先过破坏形态词表再进 LLM。审计模型走 agents.small_model（未配置用主模型）。</div>
             </div>
+            </template>
           </div>
         </div>
 
@@ -158,7 +177,14 @@ onMounted(async () => {
         <div class="card" style="margin-bottom: var(--space-4);" data-test="guardian-stats-block">
           <div class="card-header"><h3>误拦统计</h3></div>
           <div class="card-body">
-            <div v-if="!guardianStats || !guardianStats.available" class="hint" style="margin: 0;">
+            <LoadNotice
+              v-if="auditBlocked"
+              label="审计统计读取失败（security.audit）"
+              :error="auditLoadError"
+              test-id="guardian-stats-load-error"
+              @retry="loadAudit"
+            />
+            <div v-else-if="!guardianStats || !guardianStats.available" class="hint" style="margin: 0;">
               暂无数据（Guardian 未开启，或审计文件未接线/无判定记录）。
             </div>
             <template v-else>
@@ -183,7 +209,14 @@ onMounted(async () => {
         <div class="card">
           <div class="card-header"><h3>Guardian 裁决记录</h3></div>
           <div class="card-body">
-            <div v-if="entries.length === 0" class="empty-state" style="padding: var(--space-4);">
+            <LoadNotice
+              v-if="auditBlocked"
+              label="裁决记录读取失败（security.audit）"
+              :error="auditLoadError"
+              test-id="guardian-audit-load-error"
+              @retry="loadAudit"
+            />
+            <div v-else-if="entries.length === 0" class="empty-state" style="padding: var(--space-4);">
               <p style="margin: 0;">暂无 guardian 审计事件（未开启或尚无 CRITICAL 操作触发）。</p>
             </div>
             <div v-else class="table-wrap">
@@ -202,7 +235,7 @@ onMounted(async () => {
                 </tbody>
               </table>
             </div>
-            <div class="hint" style="margin-top: var(--space-2);">显示最近 {{ entries.length }} 条（policy_rule 以 guardian 开头的事件）。</div>
+            <div v-if="!auditBlocked" class="hint" style="margin-top: var(--space-2);">显示最近 {{ entries.length }} 条（policy_rule 以 guardian 开头的事件）。</div>
           </div>
         </div>
       </div>

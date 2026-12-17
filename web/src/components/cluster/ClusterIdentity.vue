@@ -1,13 +1,20 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useWSAPI } from '../../composables/useWSAPI'
 import { useToast } from '../../composables/useToast'
+import { useLoadError } from '../../composables/useLoadError'
+import LoadNotice from '../LoadNotice.vue'
 
 const { request } = useWSAPI()
 const toast = useToast()
 
 const loading = ref(true)
 const saving = ref(false)
+
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑面停用（读不到现状就不许改）。
+const { error: cfgLoadError, failed: cfgBlocked, run: runCfg } = useLoadError()
+const { error: nodesLoadError, failed: nodesBlocked, run: runNodes } = useLoadError()
+const identityBlocked = computed(() => cfgBlocked.value || nodesBlocked.value)
 
 // Identity fields
 const nodeId = ref('')
@@ -37,6 +44,7 @@ const PROFESSION_CATALOG = [
 ]
 
 function toggleProfession(slug: string) {
+  if (identityBlocked.value) return
   const i = professions.value.indexOf(slug)
   if (i >= 0) professions.value.splice(i, 1)
   else professions.value.push(slug)
@@ -46,31 +54,33 @@ function toggleProfession(slug: string) {
 const tagInput = ref('')
 
 async function loadIdentity() {
-  try {
-    const config = await request('cluster', 'config.get')
-    if (config) {
-      nodeId.value = config.node_id ?? ''
-      nodeName.value = config.name ?? ''
-      nodeRole.value = config.role ?? 'worker'
-      nodeCategory.value = config.category ?? ''
-      nodeType.value = config.node_type ?? ''
-      tags.value = config.tags ?? []
-      capabilities.value = config.capabilities ?? []
-    }
-  } catch { /* ignore */ }
+  const config = await runCfg(() => request('cluster', 'config.get'))
+  if (!cfgBlocked.value && config) {
+    nodeId.value = config.node_id ?? ''
+    nodeName.value = config.name ?? ''
+    nodeRole.value = config.role ?? 'worker'
+    nodeCategory.value = config.category ?? ''
+    nodeType.value = config.node_type ?? ''
+    tags.value = config.tags ?? []
+    capabilities.value = config.capabilities ?? []
+  }
   // 职能/档位：nodes.list 的本机行（行带 professions/tier，职能框架 M6）。
-  try {
-    const r = await request('cluster', 'nodes.list', {})
+  const r = await runNodes(() => request('cluster', 'nodes.list', {}))
+  if (!nodesBlocked.value) {
     const me = (r?.nodes || []).find((n: any) => n.isLocal)
     if (me) {
       professions.value = me.professions ?? []
       nodeTier.value = me.tier ?? ''
       nodeBackend.value = me.runtime_backend ?? ''
     }
-  } catch { /* ignore */ }
+  }
 }
 
 async function saveIdentity() {
+  if (identityBlocked.value) {
+    toast.error('节点身份读取失败，暂不可更新——请先重试读取')
+    return
+  }
   saving.value = true
   try {
     await request('cluster', 'node.update_identity', {
@@ -90,6 +100,7 @@ async function saveIdentity() {
 }
 
 function addTag() {
+  if (identityBlocked.value) return
   const input = tagInput.value.trim()
   if (!input) return
   const newTags = input.split(',').map(t => t.trim()).filter(t => t && !tags.value.includes(t))
@@ -100,6 +111,7 @@ function addTag() {
 }
 
 function removeTag(index: number) {
+  if (identityBlocked.value) return
   tags.value.splice(index, 1)
 }
 
@@ -122,7 +134,21 @@ onMounted(async () => {
   </div>
 
   <div v-if="!loading">
-    <div class="card">
+    <LoadNotice
+      v-if="cfgBlocked"
+      label="节点身份读取失败（cluster.config.get）"
+      :error="cfgLoadError"
+      test-id="identity-load-error"
+      @retry="loadIdentity"
+    />
+    <LoadNotice
+      v-if="nodesBlocked"
+      label="职能/档位读取失败（cluster.nodes.list）"
+      :error="nodesLoadError"
+      test-id="identity-nodes-load-error"
+      @retry="loadIdentity"
+    />
+    <div v-if="!identityBlocked" class="card" data-test="identity-form">
       <div class="card-header"><h3>节点身份</h3></div>
       <div class="card-body">
         <div class="form-group">

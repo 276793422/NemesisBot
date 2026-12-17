@@ -711,3 +711,15 @@ mod r7_enable_success_chain {
         assert!(!has_onnx_files(&plain));
     }
 }
+
+// BUG-20261218-007：现状损坏时诚实报错，不以 default 覆写（写失败不谎报成功）。
+#[test]
+fn test_cmd_disable_refuses_when_current_config_unreadable() {
+    let (_tmp, home) = setup_home(&serde_json::json!({"memory": {"enabled": true}}));
+    let em_path = common::enhanced_memory_config_path(&home);
+    std::fs::create_dir_all(em_path.parent().unwrap()).unwrap();
+    std::fs::write(&em_path, "{corrupt").unwrap();
+    let err = cmd_disable(&home).unwrap_err().to_string();
+    assert!(err.contains("解析失败"), "got: {err}");
+    assert_eq!(std::fs::read_to_string(&em_path).unwrap(), "{corrupt");
+}

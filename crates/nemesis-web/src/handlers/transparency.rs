@@ -43,7 +43,11 @@ impl ModuleHandler for TransparencyHandler {
             .to_string();
         match cmd {
             "get" => {
-                let cfg = load_config(&workspace);
+                // 损坏 = Err（BUG-20261218-005）：拒绝以缺省投影掩盖损坏
+                // （部署方看到空表单误以为未配置，实际是文件坏了）。
+                let cfg = load_config(&workspace).map_err(|e| {
+                    format!("{e}——get 拒绝投影缺省（损坏即失真）；请手工修正该文件")
+                })?;
                 Ok(Some(serde_json::to_value(&cfg).map_err(|e| e.to_string())?))
             }
             "set" => {
@@ -52,7 +56,12 @@ impl ModuleHandler for TransparencyHandler {
                 // 并发 set 互相丢更新（lost update）；对齐 charter/automations
                 // 同族纪律（锁先取，load→modify→save 全程锁内）。
                 let _g = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                let mut cfg = load_config(&workspace);
+                // 损坏 = 拒绝写入（BUG-20261218-005）：缺省基底上的 PATCH
+                // 合并会把部署方已声明字段覆盖成空串——与 config update 面
+                // 「读/解析失败 = Err 不落盘」同纪律。
+                let mut cfg = load_config(&workspace).map_err(|e| {
+                    format!("{e}——set 拒绝写入以免覆盖已声明字段；请手工修正该文件")
+                })?;
                 // PATCH 式部分合并：给出字段覆盖，缺字段保留现值（部分
                 // 更新对多字段声明面更友好）；enabled 是唯一闸字段。
                 if let Some(v) = data.get("enabled").and_then(|v| v.as_bool()) {

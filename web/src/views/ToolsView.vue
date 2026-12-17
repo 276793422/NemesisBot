@@ -2,6 +2,8 @@
 import { ref, onMounted } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 
 const { request } = useWSAPI()
 const toast = useToast()
@@ -10,23 +12,30 @@ const content = ref('')
 const editing = ref(false)
 const editContent = ref('')
 const loading = ref(true)
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑面停用（读不到现状就不许改）。
+const { error: toolsLoadError, failed: toolsBlocked, run: runToolsLoad } = useLoadError()
 
 async function loadTools() {
-  try {
-    const data = await request('tools', 'get')
-    content.value = data?.content || ''
-  } catch (e: any) {
-    toast.error('加载失败: ' + e)
+  const data = await runToolsLoad(() => request('tools', 'get'))
+  if (toolsBlocked.value) {
+    loading.value = false
+    return
   }
+  content.value = data?.content || ''
   loading.value = false
 }
 
 function startEdit() {
+  if (toolsBlocked.value) return
   editContent.value = content.value
   editing.value = true
 }
 
 async function saveTools() {
+  if (toolsBlocked.value) {
+    toast.error('TOOLS.md 读取失败，暂不可保存——请先重试读取')
+    return
+  }
   try {
     await request('tools', 'save', { content: editContent.value })
     toast.success('已保存')
@@ -197,7 +206,7 @@ onMounted(() => {
             <h3>TOOLS.md — 本地工具笔记</h3>
             <div style="display: flex; gap: var(--space-2);">
               <template v-if="!editing">
-                <button class="btn btn-sm" @click="startEdit">编辑</button>
+                <button class="btn btn-sm" :disabled="toolsBlocked" @click="startEdit">编辑</button>
               </template>
               <template v-else>
                 <button class="btn btn-sm" @click="editing = false">取消</button>
@@ -209,7 +218,14 @@ onMounted(() => {
             <p style="color: var(--text-muted); font-size: var(--text-sm); margin-bottom: var(--space-4);">
               此文件用于记录本地环境特有信息，如摄像头名称、SSH 别名、TTS 偏好、扬声器名称、设备昵称等。Agent 运行时可以读取这些信息。
             </p>
-            <div v-if="editing">
+            <LoadNotice
+              v-if="toolsBlocked"
+              label="TOOLS.md 读取失败（tools.get）"
+              :error="toolsLoadError"
+              test-id="tools-load-error"
+              @retry="loadTools"
+            />
+            <div v-else-if="editing">
               <textarea class="form-textarea" style="min-height: 60vh; font-family: var(--font-mono); font-size: var(--text-sm);" v-model="editContent"></textarea>
             </div>
             <div v-else class="markdown-body">

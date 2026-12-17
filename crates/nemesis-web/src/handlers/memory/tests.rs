@@ -444,3 +444,36 @@ fn bug279_collect_files_dfs_lexicographic_order() {
         ]
     );
 }
+
+// BUG-20261218-006：读失败 ≠ 缺席——目录占位读取错误必须上抛，
+// 不得以空串为编辑器底稿（config.set 的 embedding_config_content 臂整文件替换）。
+#[test]
+fn config_get_read_failure_errors_honestly_not_blank() {
+    let h = MemoryHandler;
+    let dir = tempfile::tempdir().unwrap();
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(config_dir.join("config.enhanced_memory.json")).unwrap();
+    let err = h
+        .config_get(&config_dir, dir.path().to_str().unwrap())
+        .unwrap_err();
+    assert!(err.contains("读取失败"), "got: {err}");
+}
+
+// BUG-20261218-007：RMW 臂防护——现状损坏时拒绝改写，不以 default 为底覆写。
+#[test]
+fn config_set_rmw_refuses_when_current_config_unreadable() {
+    let h = MemoryHandler;
+    let dir = tempfile::tempdir().unwrap();
+    let config_dir = dir.path().join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let em_path = config_dir.join("config.enhanced_memory.json");
+    std::fs::write(&em_path, "{corrupt").unwrap();
+    let data = serde_json::json!({ "similarity_threshold": 0.5 });
+    let ctx = make_ctx(Some(dir.path().to_str().unwrap()), false);
+    let err = h
+        .config_set(&config_dir, dir.path().to_str().unwrap(), &data, &ctx)
+        .unwrap_err();
+    assert!(err.contains("解析失败"), "got: {err}");
+    // 盘上现状未被 default 覆写。
+    assert_eq!(std::fs::read_to_string(&em_path).unwrap(), "{corrupt");
+}

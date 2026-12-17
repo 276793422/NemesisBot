@@ -12,8 +12,9 @@
 //!
 //! 存储：`<workspace>/feedback/ledger.json` 单文件台账（v1——投诉量级
 //! 预期低；`{"version","deadline_hours","next_id","entries":[...]}`），
-//! 进程内互斥串行写。裁剪态（compliance off）= 六命令与模块整体缺席
-//! （「裁剪=功能不存在」语义）。
+//! 进程内互斥串行写；损坏 = Err 拒读写（BUG-20261218-005，goals 注册表
+//! 同纪律——台账是唯一历史副本，fail-open 会被下次写覆盖销毁）。裁剪态
+//! （compliance off）= 六命令与模块整体缺席（「裁剪=功能不存在」语义）。
 
 use crate::handlers::estop::EstopAuditHook;
 use crate::ws_router::{ModuleHandler, RequestContext};
@@ -104,26 +105,30 @@ fn ledger_path(ctx: &RequestContext) -> Result<PathBuf, String> {
         .join("ledger.json"))
 }
 
-fn load_ledger(path: &std::path::Path) -> Ledger {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            // 台账损坏 = fail-open 空台账 + WARN（投诉受理不能被脏文件卡死；
-            // 与 goals 注册表损坏纪律一致）。
-            tracing::warn!(
-                "[feedback] ledger corrupt ({e}), starting fresh (old file preserved on next save)"
-            );
-            Ledger::default()
-        }),
-        Err(_) => Ledger::default(),
+fn load_ledger(path: &std::path::Path) -> Result<Ledger, String> {
+    match nemesis_utils::fsutil::read_config_string(path) {
+        Ok(body) => serde_json::from_str(&body)
+            .map_err(|e| format!("投诉台账损坏（{}）: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ledger::default()),
+        Err(e) => Err(format!("投诉台账读取失败（{}）: {e}", path.display())),
     }
+}
+
+/// 写路径读腿：损坏 = 拒绝执行（绝不覆盖历史）。错误自带恢复指引——
+/// 报错引导删文件的形态会把唯一历史副本真的删掉（goals 注册表同族教训）。
+fn load_ledger_for_write(path: &std::path::Path) -> Result<Ledger, String> {
+    load_ledger(path).map_err(|e| {
+        format!("{e}——写路径已拒绝执行以免覆盖历史记录；请手工修正该文件（勿删除，内含历史投诉）")
+    })
 }
 
 fn save_ledger(path: &std::path::Path, ledger: &Ledger) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(ledger).map_err(|e| format!("台账序列化失败: {e}"))?;
     // BUG-20261210-043：原子写家族（BUG-20261115-037 同款失败链）——旧形态
-    // 裸 std::fs::write 截断覆写，写一半（进程被杀/磁盘满）残留半截 JSON →
-    // load fail-open 空台账 → 下一次写把空台账固化 = 历史全丢。统一走
-    // write_file_atomic 单一真相源（内建 create_dir_all + 同目录原子 rename）。
+    // 裸 std::fs::write 截断覆写，写一半（进程被杀/磁盘满）残留半截 JSON。
+    // 前提是读腿诚实（BUG-20261218-005：损坏 = Err 拒写，绝不把空台账
+    // 固化到盘上）。统一走 write_file_atomic 单一真相源（内建
+    // create_dir_all + 同目录原子 rename）。
     nemesis_utils::write_file_atomic(&path.to_string_lossy(), &bytes, 0o644)
         .map_err(|e| format!("写台账失败: {e}"))
 }
@@ -198,7 +203,7 @@ impl ModuleHandler for FeedbackHandler {
                 // 文件 IO 同步短临界区——进程内互斥防撕裂。
                 let entry = {
                     let _g = LEDGER_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut ledger = load_ledger(&path);
+                    let mut ledger = load_ledger_for_write(&path)?;
                     let id = format!("FB-{}", ledger.next_id);
                     ledger.next_id += 1;
                     let entry = FeedbackEntry {
@@ -233,7 +238,7 @@ impl ModuleHandler for FeedbackHandler {
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
                 let path = ledger_path(ctx)?;
-                let ledger = load_ledger(&path);
+                let ledger = load_ledger(&path)?;
                 let now = now_ms();
                 let entries: Vec<serde_json::Value> = ledger
                     .entries
@@ -265,7 +270,7 @@ impl ModuleHandler for FeedbackHandler {
                     .and_then(|v| v.as_str())
                     .ok_or("missing 'id'")?;
                 let path = ledger_path(ctx)?;
-                let ledger = load_ledger(&path);
+                let ledger = load_ledger(&path)?;
                 let now = now_ms();
                 ledger
                     .entries
@@ -290,7 +295,7 @@ impl ModuleHandler for FeedbackHandler {
                 let resolved = now_ms();
                 let entry = {
                     let _g = LEDGER_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut ledger = load_ledger(&path);
+                    let mut ledger = load_ledger_for_write(&path)?;
                     let entry = ledger
                         .entries
                         .iter_mut()
@@ -312,7 +317,7 @@ impl ModuleHandler for FeedbackHandler {
             }
             "config_get" => {
                 let path = ledger_path(ctx)?;
-                let ledger = load_ledger(&path);
+                let ledger = load_ledger(&path)?;
                 Ok(Some(serde_json::json!({
                     "deadline_hours": ledger.deadline_hours,
                 })))
@@ -330,7 +335,7 @@ impl ModuleHandler for FeedbackHandler {
                 let path = ledger_path(ctx)?;
                 {
                     let _g = LEDGER_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut ledger = load_ledger(&path);
+                    let mut ledger = load_ledger_for_write(&path)?;
                     ledger.deadline_hours = hours;
                     save_ledger(&path, &ledger)?;
                 }

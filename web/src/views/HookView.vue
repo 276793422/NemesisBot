@@ -2,6 +2,8 @@
 import { ref, watch, computed, onMounted, nextTick } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 import { useSessionStore } from '../stores/session'
 
 // Hooks 钩子页（2026-08-29 自设置页迁移 + 双 TAB 重构）：
@@ -58,6 +60,8 @@ function emptyEntries(): Record<string, HookEntry[]> {
 
 const activeTab = ref<'overview' | 'editor'>('overview')
 const rawJson = ref('')
+// BUG-20261218-006：读失败 = 显式错误态 + 保存面停用（读不到现状就不许改）。
+const { error: hooksLoadError, failed: hooksBlocked, run: runHooksLoad } = useLoadError()
 const hooksExists = ref(false)
 const hooksValid = ref(true)
 const hooksError = ref<string | null>(null)
@@ -132,21 +136,22 @@ function serializeEntries(): string {
 }
 
 async function loadHooks() {
-  try {
-    const data = await request('hooks', 'get')
-    rawJson.value = data?.content ?? ''
-    hooksExists.value = !!data?.exists
-    hooksValid.value = data?.valid !== false
-    hooksError.value = data?.error || null
-    entries.value = parseEntries(rawJson.value)
-  } catch (e: any) {
-    toast.error('加载 hooks.json 失败: ' + e)
-  }
+  const data = await runHooksLoad(() => request('hooks', 'get'))
+  if (hooksBlocked.value) return
+  rawJson.value = data?.content ?? ''
+  hooksExists.value = !!data?.exists
+  hooksValid.value = data?.valid !== false
+  hooksError.value = data?.error || null
+  entries.value = parseEntries(rawJson.value)
 }
 
 /** 保存：前端先做 JSON 语法自检（语义校验由后端 parse_cc_hooks 把关，
  * 校验失败不落盘）。总览与设置页共用同一保存通道。 */
 async function saveContent(content: string, label: string) {
+  if (hooksBlocked.value) {
+    toast.error('hooks.json 读取失败，暂不可保存——请先重试读取')
+    return false
+  }
   try {
     JSON.parse(content)
   } catch (e: any) {
@@ -174,6 +179,7 @@ async function saveRaw() {
   const ok = await saveContent(rawJson.value, '原文')
   if (ok) entries.value = parseEntries(rawJson.value)
   rawSaving.value = false
+  return ok
 }
 
 async function saveEditor() {
@@ -313,7 +319,14 @@ onMounted(() => {
         <button class="tab" :class="{ active: activeTab === 'editor' }" @click="activeTab = 'editor'">设置</button>
       </div>
 
-      <div v-if="!hooksValid" class="hooks-banner hooks-banner--error">
+      <LoadNotice
+        v-if="hooksBlocked"
+        label="hooks.json 读取失败（hooks.get）"
+        :error="hooksLoadError"
+        test-id="hooks-load-error"
+        @retry="loadHooks"
+      />
+      <div v-else-if="!hooksValid" class="hooks-banner hooks-banner--error">
         磁盘上的 hooks.json 解析失败（Agent 启动时已跳过加载，fail-open）：{{ hooksError }}<br>
         请修正后保存即可恢复。
       </div>
@@ -322,7 +335,7 @@ onMounted(() => {
       </div>
 
       <!-- ===================== 总览 ===================== -->
-      <div v-if="activeTab === 'overview'">
+      <div v-if="activeTab === 'overview' && !hooksBlocked">
         <div class="card" style="margin-bottom: var(--space-4);">
           <div class="card-header"><h3>已配置钩子<span v-if="totalCount" style="font-weight: 400; font-size: var(--text-sm); color: var(--text-muted);">　共 {{ totalCount }} 条</span></h3></div>
           <div class="card-body">
@@ -354,14 +367,14 @@ onMounted(() => {
           <div class="card-header">
             <h3>hooks.json 原文</h3>
             <div style="display: flex; gap: var(--space-2);">
-              <button class="btn btn-sm" @click="loadHooks" :disabled="rawSaving">重载</button>
-              <button class="btn btn-sm btn-primary" @click="saveRaw" :disabled="rawSaving">
+              <button class="btn btn-sm" @click="loadHooks" :disabled="rawSaving || hooksBlocked">重载</button>
+              <button class="btn btn-sm btn-primary" @click="saveRaw" :disabled="rawSaving || hooksBlocked">
                 {{ rawSaving ? '保存中…' : '保存原文' }}
               </button>
             </div>
           </div>
           <div class="card-body">
-            <textarea class="form-textarea" style="min-height: 40vh; font-family: var(--font-mono); font-size: var(--text-xs);" v-model="rawJson"></textarea>
+            <textarea v-if="!hooksBlocked" class="form-textarea" style="min-height: 40vh; font-family: var(--font-mono); font-size: var(--text-xs);" v-model="rawJson"></textarea>
             <p class="form-hint" style="margin-top: var(--space-2);">
               可直接编辑；保存走后端方言语义校验，校验失败不落盘。保存后「设置」页随之更新。
             </p>
@@ -418,7 +431,7 @@ onMounted(() => {
       </div>
 
       <!-- ===================== 设置（结构化编辑） ===================== -->
-      <div v-else>
+      <div v-else-if="!hooksBlocked">
         <p style="font-size: var(--text-sm); color: var(--text-secondary); margin: 0 0 var(--space-3);">
           每条钩子 = 执行体类型（仅 Stop 事件可选提示词型）+ 触发工具（可选，留空对全部工具生效）+
           命令/提示词 + 超时（命令型）+ 作用会话（可选，不选 = 全部会话生效）。保存时后端做方言

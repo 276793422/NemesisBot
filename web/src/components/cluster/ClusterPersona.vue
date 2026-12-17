@@ -2,12 +2,17 @@
 import { ref, computed, onMounted } from 'vue'
 import { useWSAPI } from '../../composables/useWSAPI'
 import { useToast } from '../../composables/useToast'
+import { useLoadError } from '../../composables/useLoadError'
+import LoadNotice from '../LoadNotice.vue'
 
 const { request } = useWSAPI()
 const toast = useToast()
 
 const loading = ref(true)
 const saving = ref(false)
+
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑面停用（读不到现状就不许改）。
+const { error: filesLoadError, failed: filesBlocked, run: runFiles } = useLoadError()
 
 const files = ref<Record<string, string>>({})
 const activeFile = ref('IDENTITY.md')
@@ -22,21 +27,21 @@ const currentContent = computed(() => files.value[activeFile.value] ?? '')
 
 async function loadFiles() {
   loading.value = true
-  try {
-    const data = await request('cluster', 'identity.get_files')
-    if (data) {
-      files.value = {
-        'IDENTITY.md': data.identity ?? '',
-        'SOUL.md': data.soul ?? '',
-      }
+  const data = await runFiles(() => request('cluster', 'identity.get_files'))
+  if (!filesBlocked.value && data) {
+    files.value = {
+      'IDENTITY.md': data.identity ?? '',
+      'SOUL.md': data.soul ?? '',
     }
-  } catch {
-    toast.error('加载人格文件失败')
   }
   loading.value = false
 }
 
 async function saveFile() {
+  if (filesBlocked.value) {
+    toast.error('人格文件读取失败，暂不可保存——请先重试读取')
+    return
+  }
   saving.value = true
   try {
     await request('cluster', 'identity.save_file', {
@@ -59,7 +64,14 @@ onMounted(loadFiles)
       <div class="spinner" style="width:32px;height:32px;"></div>
     </div>
     <template v-else>
-      <div class="card">
+      <LoadNotice
+        v-if="filesBlocked"
+        label="人格文件读取失败（cluster.identity.get_files）"
+        :error="filesLoadError"
+        test-id="cluster-persona-load-error"
+        @retry="loadFiles"
+      />
+      <div v-else class="card">
         <div class="card-header">
           <h3>集群人格文件</h3>
           <div style="display:flex;gap:var(--space-1)">

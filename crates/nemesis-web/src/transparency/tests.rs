@@ -128,18 +128,58 @@ async fn enabled_config_projects_disclosure_fields() {
     assert_eq!(body["updated_at"], serde_json::json!("2026-12-06"));
 }
 
+// BUG-20261218-005 回归锁：损坏配置 = Err（旧形态 unwrap_or_default 钉的是
+// 「损坏 ≡ 缺省」——管理面 set 在缺省基底上 PATCH 落盘会覆盖销毁部署方已
+// 声明字段）。公开面 fail-closed 404 语义不受影响（下方端点级钉）。
 #[test]
-fn corrupt_config_falls_back_to_default() {
+fn corrupt_config_is_err_bug20261218_005() {
     let ws = tempfile::tempdir().unwrap();
     let root = ws.path().to_str().unwrap();
     let path = transparency_path(root);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, b"{ not json").unwrap();
-    let cfg = load_config(root);
-    assert!(
-        !cfg.enabled,
-        "非法配置 fail-closed 回落缺省（enabled=false）"
+    let err = load_config(root).expect_err("损坏必须 Err 透传");
+    assert!(err.contains("解析失败"), "{err}");
+    // 文件在读取路径不被触碰。
+    assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+    // 类型失配同判（手编 wrong type 是现实损坏形态）。
+    std::fs::write(&path, br#"{"enabled": "true"}"#).unwrap();
+    let err = load_config(root).expect_err("类型失配必须 Err");
+    assert!(err.contains("解析失败"), "{err}");
+}
+
+// BUG-20261218-005 公开面钉：损坏配置下公众端点保持 fail-closed 404
+// （不暴露存在性；损坏的发现面在 WSAPI get/set 诚实报错）。
+#[tokio::test]
+async fn corrupt_config_public_endpoint_is_404() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().to_str().unwrap();
+    let path = transparency_path(root);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"{ not json").unwrap();
+    let state = make_state(root);
+    let (status, _) = call(state).await.unwrap_err();
+    assert_eq!(
+        status,
+        axum::http::StatusCode::NOT_FOUND,
+        "损坏态公开面保持 404（不暴露存在性）"
     );
+}
+
+// BUG-20261120-025 家族钉：记事本「带 BOM 的 UTF-8」保存形态可手改配置
+// 面照常解析（旧形态裸 from_slice 遇 BOM 报解析错误）。
+#[test]
+fn bom_prefixed_config_loads() {
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path().to_str().unwrap();
+    let path = transparency_path(root);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut body = b"\xef\xbb\xbf".to_vec();
+    body.extend_from_slice(br#"{"enabled": true, "service_name": "svc"}"#);
+    std::fs::write(&path, &body).unwrap();
+    let cfg = load_config(root).expect("BOM 前缀照常解析");
+    assert!(cfg.enabled);
+    assert_eq!(cfg.service_name, "svc");
 }
 
 #[test]
@@ -157,7 +197,7 @@ fn save_load_roundtrip_preserves_fields() {
         updated_at: "u".to_string(),
     };
     save_config(root, &original).unwrap();
-    let loaded = load_config(root);
+    let loaded = load_config(root).expect("合法配置照常加载");
     assert!(loaded.enabled, "roundtrip 后保持开启");
     assert_eq!(loaded.service_name, "s");
     assert_eq!(loaded.statement, "st");

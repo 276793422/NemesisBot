@@ -14,6 +14,8 @@
 import { ref, onMounted } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 
 const toast = useToast()
 const { request } = useWSAPI()
@@ -54,6 +56,8 @@ const proxyParseError = ref<string | null>(null)
 const envFile = ref<EnvSection>(emptyEnv())
 const envProcess = ref<EnvSection>(emptyEnv())
 const envSaving = ref(false)
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑面停用（读不到现状就不许改）。
+const { error: envLoadError, failed: envBlocked, run: runEnvLoad } = useLoadError()
 
 async function load() {
   loading.value = true
@@ -69,27 +73,24 @@ async function load() {
 }
 
 async function loadProxyFile() {
-  try {
-    const resp = await request('proxy', 'get', {}, 8000)
-    proxyPath.value = resp?.path ?? ''
-    proxyFileExists.value = !!resp?.file_exists
-    proxyParseError.value = resp?.parse_error ?? null
-    const ef = resp?.env_file ?? {}
-    envFile.value = {
-      http_proxy: ef.http_proxy ?? '',
-      https_proxy: ef.https_proxy ?? '',
-      all_proxy: ef.all_proxy ?? '',
-      no_proxy: ef.no_proxy ?? '',
-    }
-    const ep = resp?.env_process ?? {}
-    envProcess.value = {
-      http_proxy: ep.http_proxy ?? '',
-      https_proxy: ep.https_proxy ?? '',
-      all_proxy: ep.all_proxy ?? '',
-      no_proxy: ep.no_proxy ?? '',
-    }
-  } catch (e: any) {
-    toast.error('加载代理配置文件失败: ' + (e?.message || e))
+  const resp = await runEnvLoad(() => request('proxy', 'get', {}, 8000))
+  if (envBlocked.value) return
+  proxyPath.value = resp?.path ?? ''
+  proxyFileExists.value = !!resp?.file_exists
+  proxyParseError.value = resp?.parse_error ?? null
+  const ef = resp?.env_file ?? {}
+  envFile.value = {
+    http_proxy: ef.http_proxy ?? '',
+    https_proxy: ef.https_proxy ?? '',
+    all_proxy: ef.all_proxy ?? '',
+    no_proxy: ef.no_proxy ?? '',
+  }
+  const ep = resp?.env_process ?? {}
+  envProcess.value = {
+    http_proxy: ep.http_proxy ?? '',
+    https_proxy: ep.https_proxy ?? '',
+    all_proxy: ep.all_proxy ?? '',
+    no_proxy: ep.no_proxy ?? '',
   }
 }
 
@@ -144,6 +145,10 @@ const envEntries: { key: keyof EnvSection; label: string }[] = [
 ]
 
 async function saveEnv() {
+  if (envBlocked.value) {
+    toast.error('代理配置读取失败，暂不可保存——请先重试读取')
+    return
+  }
   if (envSaving.value) return
   for (const e of envEntries) {
     const val = (envFile.value[e.key] || '').trim()
@@ -475,7 +480,7 @@ function copyKey(row: ProxyKeyRow) {
         <div class="card">
           <div class="card-header">
             <h3>进程环境变量代理</h3>
-            <button class="btn btn-sm btn-primary" :disabled="envSaving" @click="saveEnv">
+            <button class="btn btn-sm btn-primary" data-test="proxy-env-save" :disabled="envSaving || envBlocked" @click="saveEnv">
               {{ envSaving ? '保存中…' : '保存' }}
             </button>
           </div>
@@ -487,6 +492,13 @@ function copyKey(row: ProxyKeyRow) {
             <div v-if="proxyParseError" class="badge badge-warn" style="margin-bottom: var(--space-3);">
               配置文件解析失败：{{ proxyParseError }}（保存将以空配置重建）
             </div>
+            <LoadNotice
+              v-if="envBlocked"
+              label="代理配置读取失败（proxy.get）"
+              :error="envLoadError"
+              test-id="proxy-env-load-error"
+              @retry="loadProxyFile"
+            />
             <div class="table-wrap">
               <table class="table">
                 <thead>
@@ -499,6 +511,7 @@ function copyKey(row: ProxyKeyRow) {
                       <input
                         v-model="envFile[e.key]"
                         class="form-input"
+                        :disabled="envBlocked"
                         style="width: 100%; min-width: 220px;"
                         placeholder="留空 = 不设置该项"
                         @keyup.enter="saveEnv"

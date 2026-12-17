@@ -975,17 +975,34 @@ describe('SettingsView 编辑器放行 / 会话放行 / 配色 / 原始 JSON / �
     w.unmount()
   })
 
-  it('config save 失败与加载失败 toast', async () => {
+  it('config 加载失败 = 持久错误行替身全页（替换旧瞬时 toast 契约）；整档保存函数级闸；恢复后保存错误分支保留', async () => {
     requestMock.mockImplementation((_m: string, cmd: string) => {
       if (cmd === 'get') return Promise.reject(new Error('gone'))
       if (cmd === 'save' || cmd === 'set_field') return Promise.reject(new Error('ro'))
       return Promise.resolve({})
     })
     const w = await mountView()
-    expect(useToast().toasts.some(t => t.message.includes('加载配置失败'))).toBe(true)
-    // saveField 错误分支（set_field 拒绝）
+    expect(w.find('[data-test="settings-config-load-error"]').exists()).toBe(true)
+    expect(w.find('.tabs').exists()).toBe(false)
+    // BUG-20261218-006：整档保存函数级闸（{} 直通 typed 重置是旧缺陷主体）
+    ;(w.vm as any).editConfig = '{"a":1}'
+    await (w.vm as any).saveFullConfig()
+    await flushPromises()
+    expect(useToast().toasts.some(t => t.message.includes('暂不可保存'))).toBe(true)
+    expect(requestMock.mock.calls.filter(c => c[1] === 'save')).toHaveLength(0)
+    // saveField 错误分支保留（config.set_field 后端逐路径 RMW，非整档语义）
     await (w.vm as any).saveField('gateway.port', 1234)
     await flushPromises()
+    expect(useToast().toasts.filter(t => t.message.includes('保存失败')).length).toBe(1)
+    // 恢复读取 → 整档保存后端拒绝错误分支回归
+    requestMock.mockImplementation((_m: string, cmd: string) => {
+      if (cmd === 'get') return Promise.resolve({ gateway: {} })
+      if (cmd === 'save' || cmd === 'set_field') return Promise.reject(new Error('ro'))
+      return Promise.resolve({})
+    })
+    await w.find('[data-test="settings-config-load-error-retry"]').trigger('click')
+    await flushPromises()
+    ;(w.vm as any).editing = true
     ;(w.vm as any).editConfig = '{"a":1}'
     await (w.vm as any).saveFullConfig()
     await flushPromises()

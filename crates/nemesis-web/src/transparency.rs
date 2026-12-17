@@ -64,12 +64,18 @@ pub fn transparency_path(workspace: &str) -> std::path::PathBuf {
         .join("config.transparency.json")
 }
 
-/// 读配置（缺席/非法 = 缺省值——缺席是「未开启」的合法态，非法时公开面
-/// fail-closed 404、管理面回落缺省便于修正）。
-pub fn load_config(workspace: &str) -> TransparencyConfig {
-    match std::fs::read(transparency_path(workspace)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => TransparencyConfig::default(),
+/// 读配置：文件缺席 = Ok(缺省)（「未开启」的合法态）；读失败/解析失败 =
+/// Err 透传（BUG-20261218-005：旧形态损坏 ≡ 缺省，管理面 `set` 在缺省
+/// 基底上 PATCH 合并落盘 = 部署方已声明字段被覆盖销毁；公开面由调用方
+/// 映射 404）。BOM 剥除走 read_config_string（本文件可手改，
+/// BUG-20261120-025 家族纪律）。
+pub fn load_config(workspace: &str) -> Result<TransparencyConfig, String> {
+    let path = transparency_path(workspace);
+    match nemesis_utils::fsutil::read_config_string(&path) {
+        Ok(body) => serde_json::from_str(&body)
+            .map_err(|e| format!("config.transparency.json 解析失败: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TransparencyConfig::default()),
+        Err(e) => Err(format!("config.transparency.json 读取失败: {e}")),
     }
 }
 
@@ -92,10 +98,13 @@ pub async fn handle_api_transparency(
         return Err(not_found());
     };
     // 磁盘现读是小文件同步 IO——spawn_blocking 移出（share 同款纪律）。
+    // 读失败/解析失败同样 404（公开面 fail-closed 不暴露存在性；损坏的
+    // 发现面在 WSAPI transparency.get/set 的诚实报错，不在公众端点）。
     let ws = workspace.to_string();
-    let config = tokio::task::spawn_blocking(move || load_config(&ws))
-        .await
-        .map_err(|_| not_found())?;
+    let config = match tokio::task::spawn_blocking(move || load_config(&ws)).await {
+        Ok(Ok(config)) => config,
+        _ => return Err(not_found()),
+    };
     if !config.enabled {
         return Err(not_found());
     }

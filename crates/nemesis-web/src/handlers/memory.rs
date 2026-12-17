@@ -677,8 +677,11 @@ impl MemoryHandler {
             );
 
             // 2. Download model files
+            // BUG-20261218-007：严格读取——读不到现状就不许以 default 为底继续 RMW。
             let mut emb_cfg =
-                nemesis_memory::vector::embedding_config::load_embedding_config(&config_dir_clone);
+                nemesis_memory::vector::embedding_config::load_embedding_config_strict(
+                    &config_dir_clone,
+                )?;
             let (_model_dir, _dim) =
                 nemesis_memory::vector::embedding_config::download_model_files(
                     &mut emb_cfg,
@@ -693,23 +696,25 @@ impl MemoryHandler {
                     );
                     e
                 })?;
-            nemesis_memory::vector::embedding_config::save_embedding_config(
+            nemesis_memory::vector::embedding_config::save_embedding_config_checked(
                 &emb_cfg,
                 &config_dir_clone,
-            );
+            )
+            .map_err(|e| format!("embedding 配置写回失败: {e}"))?;
 
             // 3. Write enabled=true to unified config（写锁罩住 RMW 三连；
             // guard 不跨 await——模型下载已在上方完成，剩纯文件 IO）
             {
                 let _cfg_serial = nemesis_config::config_write_lock();
-                let mut emb_cfg = nemesis_memory::vector::embedding_config::load_embedding_config(
-                    &config_dir_clone,
-                );
+                let mut emb_cfg =
+                    nemesis_memory::vector::embedding_config::load_embedding_config_strict(
+                        &config_dir_clone,
+                    )?;
                 emb_cfg.enabled = true;
-                nemesis_memory::vector::embedding_config::save_embedding_config(
+                nemesis_memory::vector::embedding_config::save_embedding_config_checked(
                     &emb_cfg,
                     &config_dir_clone,
-                );
+                )?;
             }
 
             hub.publish(
@@ -755,9 +760,16 @@ impl MemoryHandler {
         let active_tier = emb_cfg.active.clone();
 
         // Read raw config file content
+        // BUG-20261218-006：缺席回落空串（首装态），读取失败上抛——该原文
+        // 是编辑器底稿，config.set 的 embedding_config_content 臂整文件替换，
+        // 以空串为底保存会抹掉真实增强记忆配置（读不到现状就不许改）。
         let emb_path = config_dir.join("config.enhanced_memory.json");
-        let embedding_config_content =
-            nemesis_utils::fsutil::read_config_string(&emb_path).unwrap_or_default();
+        let embedding_config_content = if emb_path.exists() {
+            nemesis_utils::fsutil::read_config_string(&emb_path)
+                .map_err(|e| format!("config.enhanced_memory.json 读取失败: {e}"))?
+        } else {
+            String::new()
+        };
 
         Ok(Some(serde_json::json!({
             "main_enabled": main_enabled,
@@ -805,7 +817,9 @@ impl MemoryHandler {
             if enabled {
                 // Check model files before enabling
                 let emb_cfg =
-                    nemesis_memory::vector::embedding_config::load_embedding_config(config_dir);
+                    nemesis_memory::vector::embedding_config::load_embedding_config_strict(
+                        config_dir,
+                    )?;
                 let emb_data_dir =
                     nemesis_memory::vector::embedding_config::embedding_data_dir(config_dir);
                 let model_ready = emb_cfg
@@ -826,22 +840,29 @@ impl MemoryHandler {
                 }
             }
             let mut emb_cfg =
-                nemesis_memory::vector::embedding_config::load_embedding_config(config_dir);
+                nemesis_memory::vector::embedding_config::load_embedding_config_strict(config_dir)?;
             emb_cfg.enabled = enabled;
-            nemesis_memory::vector::embedding_config::save_embedding_config(&emb_cfg, config_dir);
+            nemesis_memory::vector::embedding_config::save_embedding_config_checked(
+                &emb_cfg, config_dir,
+            )?;
             // Runtime control
             if let Some(mgr) = ctx.state.memory_manager.as_ref() {
                 if enabled {
                     if let Err(e) = mgr.init_vector_store_from_config(config_dir) {
                         // Init failed → rollback config
+                        // BUG-20261218-007：回滚臂同样严格化——读/写失败并入主错误。
                         let mut emb_cfg =
-                            nemesis_memory::vector::embedding_config::load_embedding_config(
+                            nemesis_memory::vector::embedding_config::load_embedding_config_strict(
                                 config_dir,
-                            );
+                            )
+                            .map_err(|re| {
+                                format!("向量存储初始化失败: {e}；回滚读取也失败: {re}")
+                            })?;
                         emb_cfg.enabled = false;
-                        nemesis_memory::vector::embedding_config::save_embedding_config(
+                        nemesis_memory::vector::embedding_config::save_embedding_config_checked(
                             &emb_cfg, config_dir,
-                        );
+                        )
+                        .map_err(|re| format!("向量存储初始化失败: {e}；回滚写入也失败: {re}"))?;
                         return Err(format!("向量存储初始化失败: {}", e));
                     }
                 } else {
@@ -853,9 +874,11 @@ impl MemoryHandler {
         // Active tier
         if let Some(tier) = get_opt_str_loud(data, "active_tier")? {
             let mut emb_cfg =
-                nemesis_memory::vector::embedding_config::load_embedding_config(config_dir);
+                nemesis_memory::vector::embedding_config::load_embedding_config_strict(config_dir)?;
             emb_cfg.active = tier.to_string();
-            nemesis_memory::vector::embedding_config::save_embedding_config(&emb_cfg, config_dir);
+            nemesis_memory::vector::embedding_config::save_embedding_config_checked(
+                &emb_cfg, config_dir,
+            )?;
         }
 
         // (UI entry gap): auto-inject flags. Persisted into
@@ -865,9 +888,11 @@ impl MemoryHandler {
         // user to restart the Agent (agent.stop → agent.start) after saving.
         if let Some(v) = get_opt_bool_loud(data, "auto_inject")? {
             let mut emb_cfg =
-                nemesis_memory::vector::embedding_config::load_embedding_config(config_dir);
+                nemesis_memory::vector::embedding_config::load_embedding_config_strict(config_dir)?;
             emb_cfg.auto_inject = v;
-            nemesis_memory::vector::embedding_config::save_embedding_config(&emb_cfg, config_dir);
+            nemesis_memory::vector::embedding_config::save_embedding_config_checked(
+                &emb_cfg, config_dir,
+            )?;
         }
         if let Some(v) = get_opt_u64_loud(data, "auto_inject_top_k")? {
             // Range check (1..=10): values outside would either disable the
@@ -877,9 +902,11 @@ impl MemoryHandler {
                 return Err(format!("auto_inject_top_k 必须在 1-10 之间（收到 {}）", v));
             }
             let mut emb_cfg =
-                nemesis_memory::vector::embedding_config::load_embedding_config(config_dir);
+                nemesis_memory::vector::embedding_config::load_embedding_config_strict(config_dir)?;
             emb_cfg.auto_inject_top_k = v as usize;
-            nemesis_memory::vector::embedding_config::save_embedding_config(&emb_cfg, config_dir);
+            nemesis_memory::vector::embedding_config::save_embedding_config_checked(
+                &emb_cfg, config_dir,
+            )?;
         }
 
         // BUG-20261209-015：similarity_threshold / max_results 持久化臂。
@@ -894,18 +921,22 @@ impl MemoryHandler {
                 return Err(format!("similarity_threshold 必须在 0-1 之间（收到 {v}）"));
             }
             let mut emb_cfg =
-                nemesis_memory::vector::embedding_config::load_embedding_config(config_dir);
+                nemesis_memory::vector::embedding_config::load_embedding_config_strict(config_dir)?;
             emb_cfg.similarity_threshold = v;
-            nemesis_memory::vector::embedding_config::save_embedding_config(&emb_cfg, config_dir);
+            nemesis_memory::vector::embedding_config::save_embedding_config_checked(
+                &emb_cfg, config_dir,
+            )?;
         }
         if let Some(v) = get_opt_u64_loud(data, "max_results")? {
             if !(1..=50).contains(&v) {
                 return Err(format!("max_results 必须在 1-50 之间（收到 {v}）"));
             }
             let mut emb_cfg =
-                nemesis_memory::vector::embedding_config::load_embedding_config(config_dir);
+                nemesis_memory::vector::embedding_config::load_embedding_config_strict(config_dir)?;
             emb_cfg.max_results = v as usize;
-            nemesis_memory::vector::embedding_config::save_embedding_config(&emb_cfg, config_dir);
+            nemesis_memory::vector::embedding_config::save_embedding_config_checked(
+                &emb_cfg, config_dir,
+            )?;
         }
 
         // Embedding config content (full overwrite of config.enhanced_memory.json)
@@ -1626,7 +1657,9 @@ impl MemoryHandler {
             );
 
             let mut emb_cfg =
-                nemesis_memory::vector::embedding_config::load_embedding_config(&config_dir_clone);
+                nemesis_memory::vector::embedding_config::load_embedding_config_strict(
+                    &config_dir_clone,
+                )?;
 
             // Temporarily set active to the requested tier
             let original_active = emb_cfg.active.clone();
@@ -1639,10 +1672,11 @@ impl MemoryHandler {
                 Ok((_model_dir, dim)) => {
                     // Restore original active and save
                     emb_cfg.active = original_active;
-                    nemesis_memory::vector::embedding_config::save_embedding_config(
+                    nemesis_memory::vector::embedding_config::save_embedding_config_checked(
                         &emb_cfg,
                         &config_dir_clone,
-                    );
+                    )
+                    .map_err(|e| format!("embedding 配置写回失败: {e}"))?;
 
                     hub.publish(
                         "memory-setup",
@@ -1657,10 +1691,16 @@ impl MemoryHandler {
                 Err(e) => {
                     // Restore and save even on failure
                     emb_cfg.active = original_active;
-                    nemesis_memory::vector::embedding_config::save_embedding_config(
-                        &emb_cfg,
-                        &config_dir_clone,
-                    );
+                    // BUG-20261218-007：失败路径恢复臂——写失败只丢 active 恢复，
+                    // warn 不吞主错误（主错误已上抛）。
+                    if let Err(re) =
+                        nemesis_memory::vector::embedding_config::save_embedding_config_checked(
+                            &emb_cfg,
+                            &config_dir_clone,
+                        )
+                    {
+                        tracing::warn!("[memory] model.install 失败路径回写也失败: {re}");
+                    }
 
                     hub.publish(
                         "memory-setup",

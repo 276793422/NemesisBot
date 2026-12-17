@@ -2,6 +2,8 @@
 import { ref, onMounted } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 
 const { request } = useWSAPI()
 const toast = useToast()
@@ -69,6 +71,8 @@ const browseCache = new Map<string, { data: { items: any[]; next_cursor: string 
 const skillsConfig = ref<any>({})
 const configEditing = ref(false)
 const configEditContent = ref('')
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑面停用（读不到现状就不许改）。
+const { error: configLoadError, failed: configBlocked, run: runConfigLoad } = useLoadError()
 
 // Source management state
 const sources = ref<Source[]>([])
@@ -307,14 +311,17 @@ function clearSearch() {
 }
 
 async function loadConfig() {
-  try {
-    const data = await request('skills', 'config.get')
-    skillsConfig.value = data || {}
-    configEditContent.value = JSON.stringify(data, null, 2)
-  } catch { /* ignore */ }
+  const data = await runConfigLoad(() => request('skills', 'config.get'))
+  if (configBlocked.value) return
+  skillsConfig.value = data || {}
+  configEditContent.value = JSON.stringify(data, null, 2)
 }
 
 async function saveConfig() {
+  if (configBlocked.value) {
+    toast.error('Skills 配置读取失败，暂不可保存——请先重试读取')
+    return
+  }
   try {
     const parsed = JSON.parse(configEditContent.value)
     await request('skills', 'config.save', parsed)
@@ -361,6 +368,10 @@ async function toggleSkillsEnabled(enabled: boolean) {
 
 async function openJsonEditor() {
   await loadConfig()
+  if (configBlocked.value) {
+    toast.error('Skills 配置读取失败，暂不可编辑——请先重试读取')
+    return
+  }
   configEditContent.value = JSON.stringify(skillsConfig.value, null, 2)
   configEditing.value = true
 }
@@ -644,17 +655,24 @@ onMounted(loadInstalled)
         <div class="card" style="margin-bottom: var(--space-4);">
           <div class="card-header">
             <h3>基础配置</h3>
-            <button class="btn btn-sm" @click="openJsonEditor">JSON 编辑</button>
+            <button class="btn btn-sm" data-test="skills-json-edit" :disabled="configBlocked" @click="openJsonEditor">JSON 编辑</button>
           </div>
           <div class="card-body">
-            <div v-if="configEditing">
+            <LoadNotice
+              v-if="configBlocked"
+              label="Skills 配置读取失败（skills.config.get）"
+              :error="configLoadError"
+              test-id="skills-config-load-error"
+              @retry="loadConfig"
+            />
+            <div v-if="configEditing && !configBlocked">
               <textarea class="form-textarea" style="min-height: 40vh; font-family: var(--font-mono); font-size: var(--text-xs);" v-model="configEditContent"></textarea>
               <div style="display: flex; gap: var(--space-2); margin-top: var(--space-3);">
                 <button class="btn btn-sm" @click="configEditing = false">取消</button>
                 <button class="btn btn-sm btn-primary" @click="saveConfig">保存</button>
               </div>
             </div>
-            <div v-else class="settings-grid">
+            <div v-else-if="!configBlocked" class="settings-grid">
               <span class="settings-key">Skills 系统</span>
               <span class="settings-value" style="display: flex; align-items: center; gap: var(--space-2);">
                 <span class="badge" :class="skillsConfig.enabled ? 'badge-success' : 'badge-error'">{{ skillsConfig.enabled ? '启用' : '停用' }}</span>

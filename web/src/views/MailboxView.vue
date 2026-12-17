@@ -24,6 +24,8 @@
 import { ref, reactive, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 import { on as onSSE, off as offSSE } from '../composables/useSSE'
 
 const { request } = useWSAPI()
@@ -88,6 +90,9 @@ const cfgLoadedOnce = ref(false)
 // 读到的原始 config 整体保留：保存时以它为底只覆写表单管辖键——表单是
 // 「已知键视图 + 未知键保留」，防整体落盘静默抹掉 notify 等表单外段。
 const cfgRaw = ref<any>({})
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑/开关面停用（读不到现状就不许改）。
+const { error: cfgLoadError, failed: cfgBlocked, run: runCfgLoad } = useLoadError()
+const { error: switchLoadError, failed: switchBlocked, run: runSwitchLoad } = useLoadError()
 // 扁平编辑态（嵌套键与表单互转集中在 applyToForm / formToConfig 两处，防散落）。
 const cfg = reactive({
   enabled: false,
@@ -112,13 +117,12 @@ async function ensureConfigLoaded() {
   if (cfgLoadedOnce.value) return
   cfgBusy.value = true
   try {
-    const v: any = await request('mail', 'config_get')
+    const v: any = await runCfgLoad(() => request('mail', 'config_get'))
+    if (cfgBlocked.value) return
     cfgPath.value = v?.path ?? ''
     cfgRaw.value = v?.config ?? {}
     applyToForm(cfgRaw.value)
     cfgLoadedOnce.value = true
-  } catch (e: any) {
-    toast.error(`读配置失败：${e?.message ?? e}`)
   } finally {
     cfgBusy.value = false
   }
@@ -225,6 +229,10 @@ function formToConfig(): any {
 }
 
 async function saveConfig(): Promise<boolean> {
+  if (cfgBlocked.value) {
+    toast.error('邮箱配置读取失败，暂不可保存——请先重试读取')
+    return false
+  }
   if (cfgSaving.value) return false
   cfgSaving.value = true
   try {
@@ -295,6 +303,7 @@ const localDomains = computed<string[]>(() =>
 )
 
 const addrDomainWarning = computed(() => {
+  if (cfgBlocked.value) return ''
   const a = addrInput.value.trim().toLowerCase()
   if (!a.includes('@')) return ''
   const dom = a.split('@').pop() as string
@@ -318,17 +327,18 @@ const emptySwitch = ref(false)
 const emptySwitchBusy = ref(false)
 
 async function prefetchEmptySwitch() {
-  try {
-    const v: any = await request('mail', 'config_get')
-    cfgRaw.value = v?.config ?? {} // 开关保存以盘上 config 为底（未知键保留）
-    emptySwitch.value = !!cfgRaw.value?.enabled
-  } catch {
-    emptySwitch.value = false
-  }
+  const v: any = await runSwitchLoad(() => request('mail', 'config_get'))
+  if (switchBlocked.value) return
+  cfgRaw.value = v?.config ?? {} // 开关保存以盘上 config 为底（未知键保留）
+  emptySwitch.value = !!cfgRaw.value?.enabled
 }
 
 async function toggleEmptySwitch(on: boolean) {
   if (emptySwitchBusy.value) return
+  if (switchBlocked.value) {
+    toast.error('邮箱配置读取失败，暂不可切换——请先重试读取')
+    return
+  }
   emptySwitchBusy.value = true
   try {
     const raw = JSON.parse(JSON.stringify(cfgRaw.value ?? {}))
@@ -692,12 +702,20 @@ onUnmounted(() => {
       <label class="empty-switch-row" :class="{ busy: emptySwitchBusy }">
         <input
           type="checkbox"
+          data-test="mail-empty-switch"
           :checked="emptySwitch"
-          :disabled="emptySwitchBusy"
+          :disabled="emptySwitchBusy || switchBlocked"
           @change="toggleEmptySwitch(($event.target as HTMLInputElement).checked)"
         />
         <span>启用邮箱插件（勾选即时装载，无需重启网关）</span>
       </label>
+      <LoadNotice
+        v-if="switchBlocked"
+        label="邮箱配置读取失败（mail.config_get）"
+        :error="switchLoadError"
+        test-id="mail-switch-load-error"
+        @retry="prefetchEmptySwitch"
+      />
       <ul class="empty-checklist">
         <li>确认 <code>plugins/plugin_mail.dll</code>（exe 旁 plugins/ 目录）存在</li>
         <li>总闸 <code>config.mail.json</code> <code>{"enabled": true}</code>——上方开关勾选即自动写入并热装载</li>
@@ -797,12 +815,19 @@ onUnmounted(() => {
 
     <!-- ======== TAB2 收信地址 ======== -->
     <div v-if="tab === 'addresses' && !notLoaded && booted" class="panel addr-panel">
+      <LoadNotice
+        v-if="cfgBlocked"
+        label="邮箱配置读取失败（mail.config_get）"
+        :error="cfgLoadError"
+        test-id="mailbox-config-load-error"
+        @retry="ensureConfigLoaded"
+      />
       <section class="cfg-sec">
         <h4>收信域名（决定哪些域的信投到本机）</h4>
         <div v-if="localDomains.length" class="domain-chips">
           <span class="chip" v-for="d in localDomains" :key="d">{{ d }}</span>
         </div>
-        <p v-else class="cfg-note warn">尚未配置收信域名——SMTP 将拒绝全部投递（550）。</p>
+        <p v-else-if="!cfgBlocked" class="cfg-note warn">尚未配置收信域名——SMTP 将拒绝全部投递（550）。</p>
         <button class="btn-link" @click="goServerDomains">→ 到服务端 TAB 管理域名</button>
       </section>
       <section class="cfg-sec">
@@ -838,6 +863,13 @@ onUnmounted(() => {
     <div v-if="tab === 'server' && !notLoaded && booted" class="panel server-panel">
       <p class="cfg-path">{{ cfgPath || 'workspace/config/config.mail.json' }}</p>
       <div v-if="cfgBusy" class="muted pad">加载配置中…</div>
+      <LoadNotice
+        v-else-if="cfgBlocked"
+        label="邮箱配置读取失败（mail.config_get）"
+        :error="cfgLoadError"
+        test-id="mailbox-config-load-error"
+        @retry="ensureConfigLoaded"
+      />
       <template v-else>
         <section class="cfg-sec">
           <h4>总闸</h4>
@@ -920,6 +952,13 @@ onUnmounted(() => {
     <div v-if="tab === 'client' && !notLoaded && booted" class="panel client-panel">
       <p class="cfg-path">{{ cfgPath || 'workspace/config/config.mail.json' }}</p>
       <div v-if="cfgBusy" class="muted pad">加载配置中…</div>
+      <LoadNotice
+        v-else-if="cfgBlocked"
+        label="邮箱配置读取失败（mail.config_get）"
+        :error="cfgLoadError"
+        test-id="mailbox-config-load-error"
+        @retry="ensureConfigLoaded"
+      />
       <template v-else>
         <section class="cfg-sec">
           <h4>出站发信（与【公网发信】TAB 同一组配置，两处编辑实时同步）</h4>
@@ -972,6 +1011,13 @@ onUnmounted(() => {
     <div v-if="tab === 'public' && !notLoaded && booted" class="panel public-panel">
       <p class="cfg-path">{{ cfgPath || 'workspace/config/config.mail.json' }}</p>
       <div v-if="cfgBusy" class="muted pad">加载配置中…</div>
+      <LoadNotice
+        v-else-if="cfgBlocked"
+        label="邮箱配置读取失败（mail.config_get）"
+        :error="cfgLoadError"
+        test-id="mailbox-config-load-error"
+        @retry="ensureConfigLoaded"
+      />
       <template v-else>
         <p class="panel-hint">
           <b>直投</b> = 不经中继服务商，本机直接连对方域的 MX 服务器投信。本插件协议面已备齐
@@ -1093,6 +1139,13 @@ onUnmounted(() => {
     <div v-if="tab === 'pubreceive' && !notLoaded && booted" class="panel pubreceive-panel">
       <p class="cfg-path">{{ cfgPath || 'workspace/config/config.mail.json' }}</p>
       <div v-if="cfgBusy" class="muted pad">加载配置中…</div>
+      <LoadNotice
+        v-else-if="cfgBlocked"
+        label="邮箱配置读取失败（mail.config_get）"
+        :error="cfgLoadError"
+        test-id="mailbox-config-load-error"
+        @retry="ensureConfigLoaded"
+      />
       <template v-else>
         <p class="panel-hint">
           让互联网上的邮箱（Gmail / QQ / 163…）能把信直接投进本机 SMTP：需要<b>域名 DNS 三条记录 + 25 端口入站放行</b>，

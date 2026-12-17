@@ -142,20 +142,25 @@ describe('ScannerView 加载与生命周期', () => {
     w.unmount()
   })
 
-  it('status 失败 console.error 且 UI 仍可用；config.get 失败静默忽略', async () => {
-    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+  it('status / config.get 失败 = 各自显式错误行（不拿假空态/空白编辑器冒充现状）；页面骨架仍可用', async () => {
+    // BUG-20261218-006：两路读失败不再 console.error / 静默忽略——常驻错误行
+    // 取代「未检测到扫描引擎」假空态与空白 JSON 编辑器。
     requestMock.mockImplementation((_m, cmd) => {
       if (cmd === 'status') return Promise.reject(new Error('ws down'))
       if (cmd === 'config.get') return Promise.reject(new Error('nope'))
       return defaultImpl(_m, cmd)
     })
     const w = await mountView()
-    expect(errSpy).toHaveBeenCalled()
-    expect(w.text()).toContain('未检测到扫描引擎')
-    expect(w.text()).toContain('未启用')
+    const enginesNotice = w.find('[data-test="scanner-engines-load-error"]')
+    expect(enginesNotice.exists()).toBe(true)
+    expect(enginesNotice.text()).toContain('ws down')
+    expect(w.text()).not.toContain('未检测到扫描引擎')
+    expect(w.find('[data-test="layer-status"]').text()).toBe('状态未知')
     await w.findAll('button.tab').find(b => b.text() === '配置')!.trigger('click')
     expect(w.text()).toContain('Scanner 配置')
-    errSpy.mockRestore()
+    const configNotice = w.find('[data-test="scanner-config-load-error"]')
+    expect(configNotice.exists()).toBe(true)
+    expect(configNotice.text()).toContain('nope')
     w.unmount()
   })
 })

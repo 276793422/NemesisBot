@@ -2,6 +2,8 @@
 import { ref, computed, onMounted } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 import SecurityLayerHeader from '../components/security/SecurityLayerHeader.vue'
 
 // 危险闸（2026-11-20）：确定性硬闸家族聚合页。审批是给「判断不准」的
@@ -101,7 +103,41 @@ function isEnabled(name: string): boolean {
   return !disabledDraft.value.has(name)
 }
 
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑面停用（读不到现状就不许改）。
+const { error: listLoadError, failed: gateBlocked, run: runList } = useLoadError()
+
+/** 读不到现状就不许改——词表读取失败期间拒绝一切写回与编辑。 */
+function editBlocked(): boolean {
+  if (gateBlocked.value) {
+    toast.error('词表读取失败，暂不可编辑——请先重试读取')
+    return true
+  }
+  return false
+}
+
+async function loadList() {
+  const data = await runList(() => request('security', 'exec_deny_list', {}))
+  if (gateBlocked.value) return
+  entries.value = data?.entries || []
+  extraSnapshot.value = data?.extra || []
+  extraDraft.value = [...extraSnapshot.value]
+  disabledSnapshot.value = (data?.entries || [])
+    .filter((e: DenyEntry) => !e.enabled)
+    .map((e: DenyEntry) => e.name)
+  disabledDraft.value = new Set(disabledSnapshot.value)
+  customReplacementActive.value = !!data?.custom_replacement_active
+  // 总开关：raw 键缺席按 true（旧 config 零迁移，与后端 serde default 同源）
+  gateEnabledSnapshot.value = data?.deny_enabled !== false
+  gateEnabledDraft.value = gateEnabledSnapshot.value
+}
+
+function toggleGate() {
+  if (editBlocked()) return
+  gateEnabledDraft.value = !gateEnabledDraft.value
+}
+
 function toggleRule(name: string) {
+  if (editBlocked()) return
   const next = new Set(disabledDraft.value)
   if (next.has(name)) next.delete(name)
   else next.add(name)
@@ -109,6 +145,7 @@ function toggleRule(name: string) {
 }
 
 function addExtra() {
+  if (editBlocked()) return
   const p = newPattern.value.trim()
   if (!p) return
   if (extraDraft.value.includes(p)) {
@@ -124,6 +161,7 @@ function addExtra() {
 }
 
 function removeExtra(idx: number) {
+  if (editBlocked()) return
   extraDraft.value = extraDraft.value.filter((_, i) => i !== idx)
 }
 
@@ -134,6 +172,7 @@ function rollback() {
 }
 
 async function save() {
+  if (editBlocked()) return
   saving.value = true
   try {
     await request('security', 'exec_deny_set', {
@@ -154,24 +193,8 @@ async function save() {
 }
 
 onMounted(async () => {
-  try {
-    const data = await request('security', 'exec_deny_list', {})
-    entries.value = data?.entries || []
-    extraSnapshot.value = data?.extra || []
-    extraDraft.value = [...extraSnapshot.value]
-    disabledSnapshot.value = (data?.entries || [])
-      .filter((e: DenyEntry) => !e.enabled)
-      .map((e: DenyEntry) => e.name)
-    disabledDraft.value = new Set(disabledSnapshot.value)
-    customReplacementActive.value = !!data?.custom_replacement_active
-    // 总开关：raw 键缺席按 true（旧 config 零迁移，与后端 serde default 同源）
-    gateEnabledSnapshot.value = data?.deny_enabled !== false
-    gateEnabledDraft.value = gateEnabledSnapshot.value
-  } catch (e: any) {
-    toast.error('加载失败: ' + e)
-  } finally {
-    loading.value = false
-  }
+  await loadList()
+  loading.value = false
 })
 </script>
 
@@ -181,10 +204,12 @@ onMounted(async () => {
       num="⑬"
       title="危险闸"
       duty="确定性硬闸家族聚合页：命中即拒、不经审批、不送语义二审——审批是给「判断不准」的操作准备的人工裁决，硬闸是给「明确不能干」的形态准备的确定性拦截。本期：工具执行词表（exec 命令内容级词表）；注册表路径硬闸、URL 硬闸等同类硬闸后续入页。"
-      :status-label="gateEnabledDraft
-        ? `${entries.length - disabledDraft.size}/${entries.length} 条生效`
-        : `已关闭（追加 ${extraDraft.length} 条仍生效）`"
-      :status-tone="gateEnabledDraft ? 'on' : 'off'"
+      :status-label="gateBlocked
+        ? '状态不可读'
+        : gateEnabledDraft
+          ? `${entries.length - disabledDraft.size}/${entries.length} 条生效`
+          : `已关闭（追加 ${extraDraft.length} 条仍生效）`"
+      :status-tone="gateBlocked ? 'warn' : gateEnabledDraft ? 'on' : 'off'"
       effective="live"
     />
     <div class="page-body">
@@ -193,6 +218,15 @@ onMounted(async () => {
       </div>
 
       <div v-if="!loading">
+        <!-- BUG-20261218-006：读失败 = 错误行 + 编辑面不渲染（读不到现状就不许改） -->
+        <LoadNotice
+          v-if="gateBlocked"
+          label="词表读取失败（security.exec_deny_list）"
+          :error="listLoadError"
+          test-id="gate-load-error"
+          @retry="loadList"
+        />
+        <template v-else>
         <!-- 总开关（2026-12-09）：默认开，用户手动关。false = 内置整表 +
              custom 替换表全部关闭，仅追加规则仍生效（deny_extra 不受管辖）。
              放页顶——整页生效面由它主导，其余开关都在它的管辖之下。 -->
@@ -217,7 +251,7 @@ onMounted(async () => {
                 :class="{ active: gateEnabledDraft }"
                 data-test="gate-toggle"
                 :title="gateEnabledDraft ? '点击关闭危险闸总开关' : '点击开启危险闸总开关'"
-                @click="gateEnabledDraft = !gateEnabledDraft"
+                @click="toggleGate"
               ></div>
             </div>
             <div v-if="!gateEnabledDraft" class="hint gate-off-note" data-test="gate-off-banner" style="margin-top: var(--space-2); margin-bottom: 0;">
@@ -330,6 +364,7 @@ onMounted(async () => {
             </div>
           </div>
         </div>
+        </template>
       </div>
     </div>
   </div>

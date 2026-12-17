@@ -2,6 +2,8 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 
 // 命令管理页（2026-08-29）：自定义 slash 命令的 CRUD。
 // 四维度 = 命令名称 / 命令描述 / 参数提示 / 命令提示词（$ARGUMENTS 占位）。
@@ -24,25 +26,27 @@ const activeTab = ref<'overview' | 'editor'>('overview')
 const commands = ref<CommandEntry[]>([])
 const loading = ref(true)
 const saving = ref(false)
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑面停用（读不到现状就不许改）。
+const { error: loadError, failed: blocked, run: runLoad } = useLoadError()
 
 const totalCount = computed(() => commands.value.length)
 
 async function loadCommands() {
-  try {
-    const data = await request('commands', 'list')
+  const data = await runLoad(() => request('commands', 'list'))
+  if (!blocked.value) {
     // 拷贝：不持有调用方数组引用（表单 push 不应污染数据源）。
     commands.value = [...(data?.commands || [])]
-  } catch (e: any) {
-    toast.error('加载命令失败: ' + e)
   }
   loading.value = false
 }
 
 function addCommand() {
+  if (blocked.value) return
   commands.value.push({ name: '', description: '', argument_hint: '', prompt: '' })
 }
 
 function removeCommand(i: number) {
+  if (blocked.value) return
   commands.value.splice(i, 1)
 }
 
@@ -63,6 +67,10 @@ function validate(): string | null {
 }
 
 async function saveAll() {
+  if (blocked.value) {
+    toast.error('命令表读取失败，暂不可保存——请先重试读取')
+    return
+  }
   const err = validate()
   if (err) {
     toast.error(err)
@@ -102,6 +110,13 @@ onMounted(loadCommands)
         <button class="tab" :class="{ active: activeTab === 'overview' }" @click="activeTab = 'overview'">概览</button>
         <button class="tab" :class="{ active: activeTab === 'editor' }" @click="activeTab = 'editor'">命令管理</button>
       </div>
+      <LoadNotice
+        v-if="blocked"
+        label="命令表读取失败（commands.list）"
+        :error="loadError"
+        test-id="commands-load-error"
+        @retry="loadCommands"
+      />
 
       <!-- ===================== 概览 ===================== -->
       <div v-if="activeTab === 'overview'">
@@ -126,7 +141,7 @@ onMounted(loadCommands)
             <button class="btn btn-sm" @click="loadCommands">重载</button>
           </div>
           <div class="card-body">
-            <div v-if="!totalCount" class="empty-state" style="padding: var(--space-6); text-align: center; color: var(--text-muted);">
+            <div v-if="!blocked && !totalCount" class="empty-state" style="padding: var(--space-6); text-align: center; color: var(--text-muted);">
               暂无自定义命令——切到「命令管理」TAB 添加。
             </div>
             <template v-else>
@@ -150,8 +165,8 @@ onMounted(loadCommands)
             <h3 style="margin: 0;">命令列表</h3>
             <div style="display: flex; gap: var(--space-2);">
               <button class="btn btn-sm" @click="loadCommands" :disabled="loading || saving">重载</button>
-              <button class="btn btn-sm" @click="addCommand" :disabled="saving">+ 添加命令</button>
-              <button class="btn btn-sm btn-primary" @click="saveAll" :disabled="loading || saving">
+              <button class="btn btn-sm" @click="addCommand" :disabled="saving || blocked">+ 添加命令</button>
+              <button class="btn btn-sm btn-primary" data-test="commands-save-all" @click="saveAll" :disabled="loading || saving || blocked">
                 {{ saving ? '保存中…' : '保存全部' }}
               </button>
             </div>
@@ -160,7 +175,7 @@ onMounted(loadCommands)
             <p style="font-size: var(--text-xs); color: var(--text-muted); margin: 0 0 var(--space-2);">
               保存走后端语义校验（名称非空/无空格/唯一、提示词非空），校验失败不落盘；保存后热更新，无需重启。
             </p>
-            <div v-if="!commands.length" class="empty-state" style="padding: var(--space-6); text-align: center; color: var(--text-muted);">
+            <div v-if="!blocked && !commands.length" class="empty-state" style="padding: var(--space-6); text-align: center; color: var(--text-muted);">
               暂无自定义命令——点右上角「+ 添加命令」创建。
             </div>
 

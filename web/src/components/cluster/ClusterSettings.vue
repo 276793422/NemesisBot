@@ -2,6 +2,8 @@
 import { ref, computed, onMounted } from 'vue'
 import { useWSAPI } from '../../composables/useWSAPI'
 import { useToast } from '../../composables/useToast'
+import { useLoadError } from '../../composables/useLoadError'
+import LoadNotice from '../LoadNotice.vue'
 import { uuidv4 } from '../../lib/uuid'
 // 跨网漫游卡（2026-10-23 自独立 TAB 收编：roaming 开关 + 名册同步观测；
 // 连接参数在【通道 → QUIC 中继】页——QUIC 是独立层，不寄居集群）
@@ -12,6 +14,9 @@ const toast = useToast()
 
 const loading = ref(true)
 const saving = ref(false)
+
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑面停用（读不到现状就不许改）。
+const { error: configLoadError, failed: configBlocked, run: runConfig } = useLoadError()
 
 const masterEnabled = ref(false)
 const enabled = ref(false)
@@ -103,18 +108,16 @@ function regenerateAuthToken() {
 }
 
 async function loadConfig() {
-  try {
-    const data = await request('cluster', 'config.get')
-    if (!data) return
-    masterEnabled.value = data.master_enabled ?? false
-    enabled.value = data.enabled ?? false
-    port.value = data.port ?? 11949
-    rpcPort.value = data.rpc_port ?? 21949
-    broadcastInterval.value = data.broadcast_interval ?? 30
-    llmTimeout.value = data.llm_timeout_secs ?? 7200
-    authToken.value = data.token ?? ''
-    savedAuthToken.value = authToken.value
-  } catch { /* ignore */ }
+  const data = await runConfig(() => request('cluster', 'config.get'))
+  if (configBlocked.value || !data) return
+  masterEnabled.value = data.master_enabled ?? false
+  enabled.value = data.enabled ?? false
+  port.value = data.port ?? 11949
+  rpcPort.value = data.rpc_port ?? 21949
+  broadcastInterval.value = data.broadcast_interval ?? 30
+  llmTimeout.value = data.llm_timeout_secs ?? 7200
+  authToken.value = data.token ?? ''
+  savedAuthToken.value = authToken.value
 }
 
 async function loadSnapshots() {
@@ -127,6 +130,10 @@ async function loadSnapshots() {
 }
 
 async function toggleMasterEnabled() {
+  if (configBlocked.value) {
+    toast.error('集群配置读取失败，暂不可切换——请先重试读取')
+    return
+  }
   const newVal = !masterEnabled.value
   try {
     await request('cluster', 'config.set_master_enabled', { enabled: newVal })
@@ -138,6 +145,10 @@ async function toggleMasterEnabled() {
 }
 
 async function saveConfig() {
+  if (configBlocked.value) {
+    toast.error('集群配置读取失败，暂不可保存——请先重试读取')
+    return
+  }
   saving.value = true
   try {
     await request('cluster', 'config.save', {
@@ -189,6 +200,10 @@ async function checkFirewall() {
 }
 
 async function addFirewallRules() {
+  if (configBlocked.value) {
+    toast.error('端口配置读取失败，暂不可添加规则——请先重试读取')
+    return
+  }
   addingRules.value = true
   ruleResult.value = null
   try {
@@ -229,6 +244,14 @@ onMounted(async () => {
       <div class="card">
         <div class="card-header"><h3>基础设置</h3></div>
         <div class="card-body">
+          <LoadNotice
+            v-if="configBlocked"
+            label="集群配置读取失败（cluster.config.get）"
+            :error="configLoadError"
+            test-id="cluster-config-load-error"
+            @retry="loadConfig"
+          />
+          <template v-else>
           <div class="form-group">
             <label class="form-label">
               启用集群
@@ -279,11 +302,12 @@ onMounted(async () => {
             </div>
           </div>
           <div style="display:flex;gap:var(--space-2);margin-top:var(--space-4)">
-            <button class="btn btn-primary" :disabled="saving" @click="saveConfig">
+            <button class="btn btn-primary" data-test="cluster-settings-save" :disabled="saving" @click="saveConfig">
               {{ saving ? '保存中...' : '保存' }}
             </button>
             <button class="btn" @click="resetConfig">重置</button>
           </div>
+          </template>
         </div>
       </div>
 
@@ -296,17 +320,17 @@ onMounted(async () => {
         <div class="card-body">
           <div class="form-group">
             <label class="form-label">发现端口 (UDP)</label>
-            <span style="font-family:var(--font-mono);font-size:var(--text-sm)">{{ port }}</span>
+            <span data-test="cluster-fw-ports-udp" style="font-family:var(--font-mono);font-size:var(--text-sm)">{{ configBlocked ? '--' : port }}</span>
           </div>
           <div class="form-group">
             <label class="form-label">RPC 端口 (TCP)</label>
-            <span style="font-family:var(--font-mono);font-size:var(--text-sm)">{{ rpcPort }}</span>
+            <span data-test="cluster-fw-ports-tcp" style="font-family:var(--font-mono);font-size:var(--text-sm)">{{ configBlocked ? '--' : rpcPort }}</span>
           </div>
           <div style="display:flex;gap:var(--space-2);margin-bottom:var(--space-3)">
             <button class="btn btn-primary btn-sm" :disabled="checking" @click="checkFirewall">
               {{ checking ? '检测中...' : '检测网络' }}
             </button>
-            <button class="btn btn-sm" :disabled="addingRules" @click="addFirewallRules">
+            <button class="btn btn-sm" data-test="cluster-fw-add" :disabled="addingRules || configBlocked" @click="addFirewallRules">
               {{ addingRules ? '添加中...' : '添加防火墙规则' }}
             </button>
           </div>

@@ -4,6 +4,8 @@ import { useWSAPI } from '../composables/useWSAPI'
 import { on as sseOn, off as sseOff } from '../composables/useSSE'
 import { addMessageHandler, removeMessageHandler } from '../composables/useWebSocket'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 import ModelInstallDialog from '../components/ModelInstallDialog.vue'
 
 const { request } = useWSAPI()
@@ -14,6 +16,10 @@ const loading = ref(true)
 const status = ref<any>(null)
 const showConfig = ref(false)
 const configContent = ref('')
+// BUG-20261218-006：读失败 = 显式错误态 + 保存面停用（读不到现状就不许改）。
+const { error: cfgLoadError, failed: cfgBlocked, run: runCfgLoad } = useLoadError()
+const { error: vCfgLoadError, failed: vCfgBlocked, run: runVCfgLoad } = useLoadError()
+const { error: rtLoadError, failed: rtBlocked, run: runRtLoad } = useLoadError()
 const configExists = ref(false)
 const setupProgress = ref('')
 
@@ -133,13 +139,10 @@ async function loadSpeakers() {
 }
 
 async function loadConfig() {
-  try {
-    const data = await request('voice', 'config_get')
-    configExists.value = data?.exists || false
-    configContent.value = data?.content || ''
-  } catch (e: any) {
-    toast.error('加载配置失败: ' + e)
-  }
+  const data = await runCfgLoad(() => request('voice', 'config_get'))
+  if (cfgBlocked.value) return
+  configExists.value = data?.exists || false
+  configContent.value = data?.content || ''
 }
 
 async function loadAll() {
@@ -237,6 +240,10 @@ async function installAec() {
 }
 
 async function saveConfig() {
+  if (cfgBlocked.value) {
+    toast.error('语音配置读取失败，暂不可保存——请先重试读取')
+    return
+  }
   try {
     await request('voice', 'config_set', { content: configContent.value })
     toast.success('配置已保存')
@@ -247,8 +254,12 @@ async function saveConfig() {
 }
 
 async function toggleConfig() {
-  showConfig.value = !showConfig.value
-  if (showConfig.value) await loadConfig()
+  if (showConfig.value) {
+    showConfig.value = false
+    return
+  }
+  showConfig.value = true
+  await loadConfig()
 }
 
 async function playTTS() {
@@ -341,9 +352,9 @@ addMessageHandler(_wsHandler)
 // --- Voice config persistence ---
 
 async function loadVoiceConfig() {
-  try {
-    const data = await request('voice', 'voice_config_get')
-    if (data) {
+  const data = await runVCfgLoad(() => request('voice', 'voice_config_get'))
+  if (vCfgBlocked.value) return
+  if (data) {
       if (data.speaker_id != null) selectedSpeaker.value = data.speaker_id
       if (data.volume != null) volume.value = data.volume
       if (data.speed != null) speed.value = data.speed
@@ -357,9 +368,6 @@ async function loadVoiceConfig() {
       if (data.aec_preprocess != null) aecPreprocess.value = data.aec_preprocess
       if (data.speaker_enabled != null) speakerEngineEnabled.value = data.speaker_enabled
       if (data.silence_timeout != null) silenceTimeout.value = data.silence_timeout
-    }
-  } catch (_e) {
-    // Use defaults
   }
 }
 
@@ -369,6 +377,7 @@ function saveVoiceConfigDebounced() {
   if (_saveTimer) clearTimeout(_saveTimer)
   _saveTimer = setTimeout(async () => {
     try {
+      if (vCfgBlocked.value) return // 读失败 = 现状未知，不许以默认视图覆写 13 字段
       await request('voice', 'voice_config_set', {
         speaker_id: selectedSpeaker.value,
         volume: volume.value,
@@ -400,7 +409,8 @@ async function loadRealtimeConfig() {
     // 模型在位探测（engine_status 顺带返回 stt_stream_model）
     const engines = await request('voice', 'engine_status').catch(() => null)
     sttStreamReady.value = !!engines?.stt_stream_model
-    const data = await request('voice', 'chat_config_get')
+    const data: any = await runRtLoad(() => request('voice', 'chat_config_get'))
+    if (rtBlocked.value) return
     const rt = (data as any)?.realtime
     if (rt) {
       rtEnabled.value = rt.enabled ?? false
@@ -411,8 +421,6 @@ async function loadRealtimeConfig() {
       rtSpokenForm.value = rt.spoken_form ?? false
       rtVoicePrompt.value = rt.voice_prompt ?? false
     }
-  } catch (_e) {
-    // Use defaults
   } finally {
     _skipRealtimeWatch.value = false
   }
@@ -424,6 +432,7 @@ function saveRealtimeDebounced() {
   if (_rtTimer) clearTimeout(_rtTimer)
   _rtTimer = setTimeout(async () => {
     try {
+      if (rtBlocked.value) return // 读失败 = 现状未知，不许以默认视图覆写段内字段
       // read-merge-write：chat_config_set 整文件替换，只写 realtime 会把
       // ChatPanel 管理的 4 键抹掉。读不到全文就中止——以空 base 写回会把
       // 其余键全部丢掉。
@@ -755,10 +764,19 @@ onUnmounted(() => {
 
         <!-- Config editor (toggle) -->
         <div v-if="showConfig" style="margin-top: var(--space-4); border-top: 1px solid var(--border); padding-top: var(--space-4);">
+          <LoadNotice
+            v-if="cfgBlocked"
+            label="语音配置读取失败（voice.config_get）"
+            :error="cfgLoadError"
+            test-id="voice-config-load-error"
+            @retry="loadConfig"
+          />
+          <template v-else>
           <textarea class="form-textarea" style="min-height: 300px; font-family: var(--font-mono); font-size: var(--text-xs);" v-model="configContent" :disabled="!configExists"></textarea>
           <div style="margin-top: var(--space-2); display: flex; justify-content: flex-end;">
             <button class="btn btn-sm btn-primary" @click="saveConfig" :disabled="!configExists">保存</button>
           </div>
+          </template>
         </div>
       </div>
     </div>
@@ -767,7 +785,14 @@ onUnmounted(() => {
     <div class="card">
       <div class="card-header"><h3 style="margin: 0;">语音配置</h3></div>
       <div class="card-body">
-        <div class="settings-grid">
+        <LoadNotice
+          v-if="vCfgBlocked"
+          label="语音参数读取失败（voice.voice_config_get）"
+          :error="vCfgLoadError"
+          test-id="voice-vcfg-load-error"
+          @retry="loadVoiceConfig"
+        />
+        <div v-else class="settings-grid">
           <!-- Speaker -->
           <span class="settings-key">输出音色</span>
           <select class="form-select" v-model.number="selectedSpeaker" style="width: 100%;">
@@ -900,7 +925,14 @@ onUnmounted(() => {
         <div style="font-size: var(--text-sm); color: var(--text-secondary); margin-bottom: var(--space-3); line-height: 1.6;">
           流式语音对话：边说边识别、回复语音接力播报、说话即打断。与聊天页工具栏的「实时语音」开关是同一总开关；以下子开关均可独立调节，<strong>保存即热生效，无需重启</strong>。
         </div>
-        <div class="settings-grid">
+        <LoadNotice
+          v-if="rtBlocked"
+          label="实时语音配置读取失败（voice.chat_config_get）"
+          :error="rtLoadError"
+          test-id="voice-rt-load-error"
+          @retry="loadRealtimeConfig"
+        />
+        <div v-else class="settings-grid">
           <!-- 总开关 -->
           <span class="settings-key">实时语音总开关</span>
           <label class="toggle-switch">

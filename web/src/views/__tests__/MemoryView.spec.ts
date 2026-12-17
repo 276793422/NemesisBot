@@ -415,14 +415,16 @@ describe('MemoryView 强化记忆 TAB：环境/配置（gap 补测）', () => {
     expect((ta.element as HTMLTextAreaElement).value).toContain('dim: 384')
     await w.findAll('button').find(b => b.text() === '隐藏配置')!.trigger('click')
     expect(w.findAll('textarea').length).toBe(1)
-    // 再次打开时拉取失败 → toast
+    // 再次打开时拉取失败 → 显式错误行（BUG-20261218-006：读不到现状就不许改，
+    // 瞬时 toast 换常驻错误行，编辑器不渲染）
     requestMock.mockImplementation((_m: string, cmd: string) => {
       if (cmd === 'config.get') return Promise.reject(new Error('x'))
       return Promise.resolve({})
     })
     await w.findAll('button').find(b => b.text() === '查看配置')!.trigger('click')
     await flushPromises()
-    expect(useToast().toasts.some(t => t.message.includes('加载配置失败'))).toBe(true)
+    expect(w.find('[data-test="memory-embedding-load-error"]').exists()).toBe(true)
+    expect(w.findAll('textarea').length).toBe(1)
     w.unmount()
   })
 
@@ -662,16 +664,17 @@ describe('MemoryView 强化记忆 TAB：内容与测试卡（gap 补测）', () 
     w.unmount()
   })
 
-  it('stats/entries 加载失败静默；config.get 失败提示；SSE 进度 handler', async () => {
+  it('stats/entries 加载失败静默；config.get 失败显式错误行；SSE 进度 handler', async () => {
     requestMock.mockImplementation((_m: string, cmd: string) => {
       if (cmd === 'config.get') return Promise.reject(new Error('gone'))
       if (cmd === 'stats' || cmd === 'entries.list' || cmd === 'status') return Promise.reject(new Error('silent'))
       return Promise.resolve({})
     })
     const w = await mountView('强化记忆')
-    expect(useToast().toasts.some(t => t.message.includes('加载配置失败'))).toBe(true)
-    // 静默失败：无其它 toast、页面无崩溃
-    expect(useToast().toasts.length).toBe(1)
+    // BUG-20261218-006：读失败 = 常驻错误行（瞬时 toast 不足以拦住缺省基底写回）
+    expect(w.find('[data-test="memory-config-load-error"]').text()).toContain('gone')
+    // 静默失败：无 toast、页面无崩溃
+    expect(useToast().toasts.length).toBe(0)
 
     // SSE memory-setup handler：message → 进度条；complete/error → 2 秒后清空
     const handler =

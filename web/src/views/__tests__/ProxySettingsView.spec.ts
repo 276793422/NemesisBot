@@ -111,7 +111,7 @@ describe('ProxySettingsView 挂载与渲染', () => {
     w.unmount()
   })
 
-  it('三类加载失败的 toast（Error 对象与字符串 rejection）', async () => {
+  it('三类加载失败的提示（Error 对象与字符串 rejection）', async () => {
     requestMock.mockImplementation((_m, cmd) => {
       if (cmd === 'proxy_overview') return Promise.reject(new Error('boom1'))
       if (cmd === 'get') return Promise.reject(new Error('boom2'))
@@ -121,13 +121,15 @@ describe('ProxySettingsView 挂载与渲染', () => {
     const w = await mountView()
     const msgs = useToast().toasts.map(t => t.message)
     expect(msgs.some(m => m.includes('加载代理信息失败') && m.includes('boom1'))).toBe(true)
-    expect(msgs.some(m => m.includes('加载代理配置文件失败') && m.includes('boom2'))).toBe(true)
+    // BUG-20261218-006：config.proxy.json 读失败 = 常驻错误行（env 段是整段写回基底，
+    // 瞬时 toast 不足以拦住空白基底写回）
+    expect(w.find('[data-test="proxy-env-load-error"]').text()).toContain('boom2')
     expect(msgs.some(m => m.includes('加载调用方 key 失败') && m.includes('rawstr'))).toBe(true)
-    // 字符串 rejection → e?.message || e 右路径
+    // 字符串 rejection → 错误行回显原始字符串
     requestMock.mockImplementation((_m, cmd) => cmd === 'get' ? Promise.reject('raw-boom2') : defaultImpl(_m, cmd))
     await (w.vm as any).loadProxyFile()
     await flushPromises()
-    expect(useToast().toasts.some(t => t.message.includes('加载代理配置文件失败') && t.message.includes('raw-boom2'))).toBe(true)
+    expect(w.find('[data-test="proxy-env-load-error"]').text()).toContain('raw-boom2')
     w.unmount()
   })
 

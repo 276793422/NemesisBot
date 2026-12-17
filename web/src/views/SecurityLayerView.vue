@@ -2,6 +2,8 @@
 import { ref, computed, onMounted } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 import SecurityLayerHeader from '../components/security/SecurityLayerHeader.vue'
 
 // 十层页面化（2026-11-10）③：六层配置驱动通用模板（用户拍板 1——不手写
@@ -128,25 +130,31 @@ const auditStats = computed(() => overview.value?.intercepts ?? { total: 0, deni
 const chain = computed(() => overview.value?.chain ?? { present: false, segments: 0 })
 
 // ── 数据装载 ─────────────────────────────────────────────────────────
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑面停用——config.get 是整档写回
+// 基底，旧形态静默留 {} 时任何 persist 都把安全配置整档重置；overview 失败
+// 页头谎报「已关闭」；audit 失败谎报「暂无记录」。
+const { error: configLoadError, failed: configBlocked, run: runConfig } = useLoadError()
+const { error: overviewLoadError, failed: overviewBlocked, run: runOverview } = useLoadError()
+const { error: auditLoadError, failed: auditBlocked, run: runAudit } = useLoadError()
+
 async function loadConfig() {
-  try {
-    config.value = (await request('security', 'config.get')) || {}
-  } catch { /* ignore */ }
+  const data = await runConfig(() => request('security', 'config.get'))
+  if (configBlocked.value) return
+  config.value = data || {}
 }
 
 async function loadOverview() {
-  try {
-    overview.value = (await request('security', 'overview')) || {}
-  } catch { /* ignore */ }
+  const data = await runOverview(() => request('security', 'overview'))
+  if (overviewBlocked.value) return
+  overview.value = data || {}
 }
 
 async function loadAudit() {
-  try {
-    const data = await request('security', 'audit', { limit: 100 })
-    const all: any[] = data?.entries || []
-    const pols = def.value?.policies ?? []
-    entries.value = pols.length ? all.filter((e) => pols.includes(e.policy)) : all
-  } catch { /* ignore */ }
+  const data = await runAudit(() => request('security', 'audit', { limit: 100 }))
+  if (auditBlocked.value) return
+  const all: any[] = data?.entries || []
+  const pols = def.value?.policies ?? []
+  entries.value = pols.length ? all.filter((e) => pols.includes(e.policy)) : all
 }
 
 async function loadStaticSnapshots() {
@@ -171,7 +179,17 @@ function layerObj(name: string): any {
   return c.layers[name]
 }
 
+/** BUG-20261218-006：读不到现状就不许改——配置/状态读取失败期间拒绝一切写回。 */
+function editBlocked(): boolean {
+  if (configBlocked.value || overviewBlocked.value) {
+    toast.error('配置或状态读取失败，暂不可编辑——请先重试读取')
+    return true
+  }
+  return false
+}
+
 async function persist(key: string) {
+  if (editBlocked()) return
   saving.value = true
   savingKey.value = key
   try {
@@ -188,13 +206,14 @@ async function persist(key: string) {
 }
 
 async function toggleLayer(ev: Event) {
-  if (!def.value) return
+  if (!def.value || editBlocked()) return
   const on = (ev.target as HTMLInputElement).checked
   layerObj(def.value.overviewKey).enabled = on
   await persist('layer-toggle')
 }
 
 async function saveThreshold(ev: Event) {
+  if (editBlocked()) return
   const raw = (ev.target as HTMLInputElement).value
   const t = Number(raw)
   const extra = layerObj('injection')
@@ -209,6 +228,7 @@ async function saveThreshold(ev: Event) {
 }
 
 async function saveExecPolicy(ev: Event) {
+  if (editBlocked()) return
   config.value.exec_unknown_policy = (ev.target as HTMLSelectElement).value
   await persist('exec_unknown_policy')
 }
@@ -220,12 +240,14 @@ function dlpArr(key: string): string[] {
 }
 
 async function saveDlpAction(key: 'action' | 'low_confidence_action' | 'inbound_action', ev: Event) {
+  if (editBlocked()) return
   layerObj('dlp')[key] = (ev.target as HTMLSelectElement).value
   await persist('dlp-' + key)
 }
 
 const newDlpRule = ref('')
 function addDlpRule() {
+  if (editBlocked()) return
   const name = newDlpRule.value.trim()
   if (!name) return
   const arr = dlpArr('rules')
@@ -234,6 +256,7 @@ function addDlpRule() {
   persist('dlp-rules')
 }
 function removeDlpRule(name: string) {
+  if (editBlocked()) return
   const arr = dlpArr('rules')
   const i = arr.indexOf(name)
   if (i >= 0) arr.splice(i, 1)
@@ -247,6 +270,7 @@ function ssrfHosts(): string[] {
 }
 const newHost = ref('')
 function addHost() {
+  if (editBlocked()) return
   const h = newHost.value.trim()
   if (!h) return
   const arr = ssrfHosts()
@@ -255,6 +279,7 @@ function addHost() {
   persist('ssrf-hosts')
 }
 function removeHost(h: string) {
+  if (editBlocked()) return
   const arr = ssrfHosts()
   const i = arr.indexOf(h)
   if (i >= 0) arr.splice(i, 1)
@@ -266,6 +291,7 @@ function topFlag(key: string): boolean {
   return typeof v === 'boolean' ? v : key === 'audit_log_file_enabled'
 }
 async function toggleAuditFlag(key: 'audit_log_file_enabled' | 'audit_chain_enabled', ev: Event) {
+  if (editBlocked()) return
   config.value[key] = (ev.target as HTMLInputElement).checked
   await persist(key)
 }
@@ -314,8 +340,8 @@ onMounted(async () => {
         :num="def.num"
         :title="def.title"
         :duty="def.duty"
-        :status-label="layerEnabled ? '已启用' : '已关闭'"
-        :status-tone="layerEnabled ? 'on' : 'off'"
+        :status-label="overviewBlocked ? '状态不可读' : layerEnabled ? '已启用' : '已关闭'"
+        :status-tone="overviewBlocked ? 'warn' : layerEnabled ? 'on' : 'off'"
         effective="restart"
       />
     </template>
@@ -335,6 +361,23 @@ onMounted(async () => {
         <div class="card" style="margin-bottom: var(--space-4);">
           <div class="card-header"><h3>层配置</h3></div>
           <div class="card-body">
+            <!-- BUG-20261218-006：读失败 = 错误行 + 编辑面不渲染（读不到现状就不许改） -->
+            <LoadNotice
+              v-if="overviewBlocked"
+              label="层状态读取失败（security.overview）"
+              :error="overviewLoadError"
+              test-id="layer-overview-load-error"
+              style="margin-bottom: var(--space-2);"
+              @retry="loadOverview"
+            />
+            <LoadNotice
+              v-if="configBlocked"
+              label="层配置读取失败（security.config.get）"
+              :error="configLoadError"
+              test-id="layer-config-load-error"
+              @retry="loadConfig"
+            />
+            <template v-if="!configBlocked && !overviewBlocked">
             <label v-if="layer !== 'audit'" class="layer-toggle-row" data-test="layer-toggle-row">
               <input
                 type="checkbox"
@@ -450,12 +493,17 @@ onMounted(async () => {
                   <div class="hint">审计事件追加进 append-only 哈希链（默认关），链校验可发现历史改写。</div>
                 </span>
               </label>
+            </template>
+            </template>
+
+            <!-- ⑧ 只读段：链状态 + 统计（编辑闸之外保持可见；BUG-20261218-006） -->
+            <template v-if="layer === 'audit'">
               <div class="layer-param" data-test="chain-status-block">
                 <span class="param-key">链状态</span>
-                <span class="chain-state">
-                  {{ chain.present ? `在场 · ${chain.segments} 段` : '不在场（未启用或无审计记录）' }}
+                <span class="chain-state" data-test="chain-state">
+                  {{ overviewBlocked ? '状态不可读（security.overview 读取失败）' : chain.present ? `在场 · ${chain.segments} 段` : '不在场（未启用或无审计记录）' }}
                 </span>
-                <button class="btn btn-sm" data-test="chain-verify" :disabled="!chain.present || chainVerifying" @click="verifyChain">
+                <button class="btn btn-sm" data-test="chain-verify" :disabled="overviewBlocked || !chain.present || chainVerifying" @click="verifyChain">
                   {{ chainVerifying ? '校验中…' : '校验链完整性' }}
                 </button>
                 <div v-if="chainVerifyResult" class="hint" data-test="chain-verify-result">
@@ -463,7 +511,7 @@ onMounted(async () => {
                   <span v-if="chainVerifyResult.note" class="chain-note">ℹ️ {{ chainVerifyResult.note }}</span>
                 </div>
               </div>
-              <div class="stats-grid" style="margin-top: var(--space-2);">
+              <div v-if="!overviewBlocked" class="stats-grid" style="margin-top: var(--space-2);" data-test="audit-stats-grid">
                 <div class="stat-card">
                   <div class="stat-label">审计事件总数</div>
                   <div class="stat-value">{{ auditStats.total || 0 }}</div>
@@ -532,7 +580,14 @@ onMounted(async () => {
         <div class="card">
           <div class="card-header"><h3>{{ layer === 'audit' ? '审计记录' : '拦截记录' }}</h3></div>
           <div class="card-body">
-            <div v-if="entries.length === 0" class="empty-state" style="padding: var(--space-4);">
+            <LoadNotice
+              v-if="auditBlocked"
+              label="记录读取失败（security.audit）"
+              :error="auditLoadError"
+              test-id="layer-audit-load-error"
+              @retry="loadAudit"
+            />
+            <div v-else-if="entries.length === 0" class="empty-state" style="padding: var(--space-4);">
               <p style="margin: 0;">暂无记录</p>
             </div>
             <div v-else class="table-wrap">
@@ -555,7 +610,7 @@ onMounted(async () => {
                 </tbody>
               </table>
             </div>
-            <div class="hint" style="margin-top: var(--space-2);">显示最近 {{ entries.length }} 条（{{ def.policies.length ? '按本层 policy 过滤' : '全部' }}）。</div>
+            <div v-if="!auditBlocked" class="hint" style="margin-top: var(--space-2);">显示最近 {{ entries.length }} 条（{{ def.policies.length ? '按本层 policy 过滤' : '全部' }}）。</div>
           </div>
         </div>
       </div>

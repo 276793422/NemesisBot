@@ -90,7 +90,7 @@ describe('MailboxView 插件缺席空态卡', () => {
     expect(w.find('.mail-tabs').exists()).toBe(false)
     expect(w.findAll('.mail-tab').length).toBe(0)
     expect(w.findAll('.panel').length).toBe(0)
-    expect(empty.text()).not.toContain('邮箱配置')
+    expect(empty.text()).not.toContain('⚙ 邮箱配置')
     // 缺席短路：loadAll 只发 status + 空态卡开关态预取（config_get），
     // 不发注定失败的 stats/addr_list/list
     expect(calls).toEqual(['status', 'config_get'])
@@ -122,7 +122,7 @@ describe('MailboxView 插件缺席空态卡', () => {
       if (cmd === 'list') return Promise.resolve({ items: [] })
       return Promise.resolve({})
     })
-    await w.find('.mail-empty button').trigger('click')
+    await w.find('.empty-actions button').trigger('click')
     await flushPromises()
     expect(w.find('.mail-empty').exists()).toBe(false)
     expect(w.find('.header-actions').exists()).toBe(true)

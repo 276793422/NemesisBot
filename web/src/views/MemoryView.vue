@@ -3,6 +3,8 @@ import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { on as sseOn, off as sseOff } from '../composables/useSSE'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 
 const { request } = useWSAPI()
 const toast = useToast()
@@ -35,6 +37,9 @@ const activeTier = ref('medium')
 const similarityThreshold = ref(0.7)
 const maxResults = ref(10)
 const _configInitialized = ref(false)
+// BUG-20261218-006：读失败 = 显式错误态 + 编辑面停用（读不到现状就不许改）。
+const { error: configLoadError, failed: configBlocked, run: runConfig } = useLoadError()
+const { error: editorLoadError, failed: editorBlocked, run: runEditor } = useLoadError()
 
 // --- 召回质量闸（项2 P2）：memory.status 回读（装配面 + 计数；计数活在
 // gateway 进程内，重启归零）---
@@ -156,20 +161,17 @@ async function loadEnvStatus() {
 }
 
 async function loadConfig() {
-  try {
-    const data = await request('memory', 'config.get')
-    mainEnabled.value = data?.main_enabled ?? false
-    subEnabled.value = data?.sub_enabled ?? false
-    activeTier.value = data?.active_tier ?? 'medium'
-    similarityThreshold.value = data?.similarity_threshold ?? 0.7
-    maxResults.value = data?.max_results ?? 10
-    autoInject.value = data?.auto_inject ?? false
-    autoInjectTopK.value = data?.auto_inject_top_k ?? 3
-    if (data?.embedding_config_content) {
-      embeddingConfigContent.value = data.embedding_config_content
-    }
-  } catch (e: any) {
-    toast.error('加载配置失败: ' + e)
+  const data = await runConfig(() => request('memory', 'config.get'))
+  if (configBlocked.value || !data) return
+  mainEnabled.value = data.main_enabled ?? false
+  subEnabled.value = data.sub_enabled ?? false
+  activeTier.value = data.active_tier ?? 'medium'
+  similarityThreshold.value = data.similarity_threshold ?? 0.7
+  maxResults.value = data.max_results ?? 10
+  autoInject.value = data.auto_inject ?? false
+  autoInjectTopK.value = data.auto_inject_top_k ?? 3
+  if (data.embedding_config_content) {
+    embeddingConfigContent.value = data.embedding_config_content
   }
 }
 
@@ -278,21 +280,26 @@ async function runTestSearch() {
   }
 }
 
+async function loadEditorConfig() {
+  const data = await runEditor(() => request('memory', 'config.get'))
+  if (editorBlocked.value || !data) return
+  if (data.embedding_config_content) {
+    embeddingConfigContent.value = data.embedding_config_content
+  }
+}
+
 async function toggleEmbeddingConfig() {
   showEmbeddingConfig.value = !showEmbeddingConfig.value
   if (showEmbeddingConfig.value) {
-    try {
-      const data = await request('memory', 'config.get')
-      if (data?.embedding_config_content) {
-        embeddingConfigContent.value = data.embedding_config_content
-      }
-    } catch (e: any) {
-      toast.error('加载配置失败: ' + e)
-    }
+    await loadEditorConfig()
   }
 }
 
 async function saveEmbeddingConfig() {
+  if (editorBlocked.value) {
+    toast.error('嵌入配置读取失败，暂不可保存——请先重试读取')
+    return
+  }
   try {
     await request('memory', 'config.set', {
       embedding_config_content: embeddingConfigContent.value,
@@ -309,9 +316,10 @@ async function saveEmbeddingConfig() {
 // ---------------------------------------------------------------------------
 
 function saveConfigDebounced() {
-  if (!_configInitialized.value) return
+  if (!_configInitialized.value || configBlocked.value) return
   if (_saveTimer) clearTimeout(_saveTimer)
   _saveTimer = setTimeout(async () => {
+    if (configBlocked.value) return
     try {
       await request('memory', 'config.set', {
         main_enabled: mainEnabled.value,
@@ -712,8 +720,15 @@ onUnmounted(() => {
 
               <!-- Config editor (toggle) -->
               <div v-if="showEmbeddingConfig" style="margin-top: var(--space-4); border-top: 1px solid var(--border); padding-top: var(--space-4);">
-                <textarea class="form-textarea" style="min-height: 200px; font-family: var(--font-mono); font-size: var(--text-xs);" v-model="embeddingConfigContent"></textarea>
-                <div style="margin-top: var(--space-2); display: flex; justify-content: flex-end;">
+                <LoadNotice
+                  v-if="editorBlocked"
+                  label="嵌入配置读取失败（memory.config.get）"
+                  :error="editorLoadError"
+                  test-id="memory-embedding-load-error"
+                  @retry="loadEditorConfig"
+                />
+                <textarea v-if="!editorBlocked" class="form-textarea" style="min-height: 200px; font-family: var(--font-mono); font-size: var(--text-xs);" v-model="embeddingConfigContent"></textarea>
+                <div v-if="!editorBlocked" style="margin-top: var(--space-2); display: flex; justify-content: flex-end;">
                   <button class="btn btn-sm btn-primary" @click="saveEmbeddingConfig">保存</button>
                 </div>
               </div>
@@ -724,11 +739,18 @@ onUnmounted(() => {
           <div class="card">
             <div class="card-header"><h3 style="margin: 0;">记忆配置</h3></div>
             <div class="card-body">
+              <LoadNotice
+                v-if="configBlocked"
+                label="记忆配置读取失败（memory.config.get）"
+                :error="configLoadError"
+                test-id="memory-config-load-error"
+                @retry="loadConfig"
+              />
               <div class="settings-grid">
                 <!-- Main switch -->
                 <span class="settings-key">主开关</span>
                 <label class="toggle-switch">
-                  <input type="checkbox" v-model="mainEnabled" />
+                  <input type="checkbox" v-model="mainEnabled" :disabled="configBlocked" />
                   <span class="toggle-slider"></span>
                   <span class="toggle-label">{{ mainEnabled ? '启用' : '停用' }}</span>
                 </label>
@@ -736,14 +758,14 @@ onUnmounted(() => {
                 <!-- Sub switch -->
                 <span class="settings-key">强化记忆</span>
                 <label class="toggle-switch">
-                  <input type="checkbox" v-model="subEnabled" :disabled="!mainEnabled" />
+                  <input type="checkbox" v-model="subEnabled" :disabled="!mainEnabled || configBlocked" />
                   <span class="toggle-slider"></span>
                   <span class="toggle-label">{{ subEnabled ? '启用' : '停用' }}</span>
                 </label>
 
                 <!-- Active tier -->
                 <span class="settings-key">模型规格</span>
-                <select class="form-select" v-model="activeTier" style="width: 100%;" :disabled="!subEnabled">
+                <select class="form-select" v-model="activeTier" style="width: 100%;" :disabled="!subEnabled || configBlocked">
                   <option value="large">大模型 (768d)</option>
                   <option value="medium">中模型 (384d)</option>
                   <option value="small">小模型 (256d)</option>
@@ -752,14 +774,14 @@ onUnmounted(() => {
                 <!-- Similarity threshold -->
                 <span class="settings-key">相似度阈值</span>
                 <div style="display: flex; align-items: center; gap: var(--space-3);">
-                  <input type="range" min="0.1" max="1.0" step="0.05" v-model.number="similarityThreshold" style="flex: 1;" :disabled="!subEnabled" />
+                  <input type="range" min="0.1" max="1.0" step="0.05" v-model.number="similarityThreshold" style="flex: 1;" :disabled="!subEnabled || configBlocked" />
                   <span style="font-size: var(--text-sm); min-width: 36px; text-align: right;">{{ similarityThreshold.toFixed(2) }}</span>
                 </div>
 
                 <!-- Max results -->
                 <span class="settings-key">最大结果数</span>
                 <div style="display: flex; align-items: center; gap: var(--space-2);">
-                  <input type="number" v-model.number="maxResults" min="1" max="50" style="width: 70px; text-align: center;" :disabled="!subEnabled" />
+                  <input type="number" v-model.number="maxResults" min="1" max="50" style="width: 70px; text-align: center;" :disabled="!subEnabled || configBlocked" />
                 </div>
 
                 <!-- Overall status -->
@@ -959,8 +981,15 @@ onUnmounted(() => {
 
             <!-- Config editor (toggle) -->
             <div v-if="showEmbeddingConfig" style="margin-top: var(--space-4); border-top: 1px solid var(--border); padding-top: var(--space-4);">
-              <textarea class="form-textarea" style="min-height: 200px; font-family: var(--font-mono); font-size: var(--text-xs);" v-model="embeddingConfigContent"></textarea>
-              <div style="margin-top: var(--space-2); display: flex; justify-content: flex-end;">
+              <LoadNotice
+                v-if="editorBlocked"
+                label="嵌入配置读取失败（memory.config.get）"
+                :error="editorLoadError"
+                test-id="memory-embedding-load-error"
+                @retry="loadEditorConfig"
+              />
+              <textarea v-if="!editorBlocked" class="form-textarea" style="min-height: 200px; font-family: var(--font-mono); font-size: var(--text-xs);" v-model="embeddingConfigContent"></textarea>
+              <div v-if="!editorBlocked" style="margin-top: var(--space-2); display: flex; justify-content: flex-end;">
                 <button class="btn btn-sm btn-primary" @click="saveEmbeddingConfig">保存</button>
               </div>
             </div>
@@ -981,18 +1010,25 @@ onUnmounted(() => {
               每轮 LLM 调用前，自动把与最新消息最相关的记忆注入上下文，模型不用自己开口问就能想起来。
               开关在 Agent 启动时读取，保存后需点击右上角「重启 Agent 生效」。
             </p>
+            <LoadNotice
+              v-if="configBlocked"
+              label="记忆配置读取失败（memory.config.get）"
+              :error="configLoadError"
+              test-id="memory-config-load-error"
+              @retry="loadConfig"
+            />
             <div class="settings-grid">
               <!-- 总开关（与「强化记忆」TAB 的记忆配置卡共享同一份状态/配置） -->
               <span class="settings-key">主开关</span>
               <label class="toggle-switch">
-                <input type="checkbox" v-model="mainEnabled" />
+                <input type="checkbox" v-model="mainEnabled" :disabled="configBlocked" />
                 <span class="toggle-slider"></span>
                 <span class="toggle-label">{{ mainEnabled ? '启用' : '停用' }}</span>
               </label>
 
               <span class="settings-key">强化记忆</span>
               <label class="toggle-switch">
-                <input type="checkbox" v-model="subEnabled" :disabled="!mainEnabled" />
+                <input type="checkbox" v-model="subEnabled" :disabled="!mainEnabled || configBlocked" />
                 <span class="toggle-slider"></span>
                 <span class="toggle-label">{{ subEnabled ? '启用' : '停用' }}</span>
               </label>
@@ -1020,7 +1056,7 @@ onUnmounted(() => {
 
               <!-- Active tier -->
               <span class="settings-key">模型规格</span>
-              <select class="form-select" v-model="activeTier" style="width: 100%;" :disabled="!subEnabled">
+              <select class="form-select" v-model="activeTier" style="width: 100%;" :disabled="!subEnabled || configBlocked">
                 <option value="large">大模型 (768d)</option>
                 <option value="medium">中模型 (384d)</option>
                 <option value="small">小模型 (256d)</option>
@@ -1029,7 +1065,7 @@ onUnmounted(() => {
               <!-- Auto-inject switch（级联：打开时自动带上强化记忆，不再禁用） -->
               <span class="settings-key">自动注入</span>
               <label class="toggle-switch">
-                <input type="checkbox" v-model="autoInject" />
+                <input type="checkbox" v-model="autoInject" :disabled="configBlocked" />
                 <span class="toggle-slider"></span>
                 <span class="toggle-label">{{ autoInject ? '启用' : '停用' }}</span>
               </label>
@@ -1037,7 +1073,7 @@ onUnmounted(() => {
               <!-- Top-K -->
               <span class="settings-key">注入条数</span>
               <div style="display: flex; align-items: center; gap: var(--space-3);">
-                <input type="number" v-model.number="autoInjectTopK" min="1" max="10" style="width: 70px; text-align: center;" :disabled="!subEnabled || !autoInject" />
+                <input type="number" v-model.number="autoInjectTopK" min="1" max="10" style="width: 70px; text-align: center;" :disabled="!subEnabled || !autoInject || configBlocked" />
                 <span style="color: var(--text-muted); font-size: var(--text-xs);">每轮最多注入的相关记忆条数（1-10，默认 3）</span>
               </div>
             </div>

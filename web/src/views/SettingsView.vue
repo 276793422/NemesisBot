@@ -2,6 +2,8 @@
 import { ref, computed, onMounted, watch, defineAsyncComponent } from 'vue'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 import { useEditorMode } from '../composables/useEditorMode'
 import { useSessionAllowAll } from '../composables/useSessionAllowAll'
 import { useSessionStore } from '../stores/session'
@@ -48,6 +50,8 @@ const config = ref<any>({})
 const loading = ref(true)
 const editing = ref(false)
 const editConfig = ref('')
+// BUG-20261218-006：读失败 = 显式错误态 + 全页可改面停用（读不到现状就不许改）。
+const { error: configLoadError, failed: configBlocked, run: runConfigLoad } = useLoadError()
 
 // CORS state
 const corsOrigins = ref<string[]>([])
@@ -137,12 +141,12 @@ async function toggleSessionAllow() {
 }
 
 async function loadConfig() {
-  try {
-    const data = await request('config', 'get')
-    config.value = data || {}
-  } catch (e: any) {
-    toast.error('加载配置失败: ' + e)
+  const data = await runConfigLoad(() => request('config', 'get'))
+  if (configBlocked.value) {
+    loading.value = false
+    return
   }
+  config.value = data || {}
   loading.value = false
 }
 
@@ -157,6 +161,10 @@ async function saveField(path: string, value: any) {
 }
 
 async function saveFullConfig() {
+  if (configBlocked.value) {
+    toast.error('配置读取失败，暂不可保存——请先重试读取')
+    return
+  }
   try {
     const parsed = JSON.parse(editConfig.value)
     await request('config', 'save', parsed)
@@ -538,7 +546,15 @@ onMounted(async () => {
         <div class="spinner spinner-lg" style="margin: 0 auto;"></div>
       </div>
 
-      <div v-if="!loading">
+      <LoadNotice
+        v-if="!loading && configBlocked"
+        label="配置读取失败（config.get）"
+        :error="configLoadError"
+        test-id="settings-config-load-error"
+        @retry="loadConfig"
+      />
+
+      <div v-if="!loading && !configBlocked">
         <div class="tabs">
           <button v-for="t in tabs" :key="t.id" class="tab" :class="{ active: activeTab === t.id }" @click="activeTab = t.id">{{ t.label }}</button>
         </div>

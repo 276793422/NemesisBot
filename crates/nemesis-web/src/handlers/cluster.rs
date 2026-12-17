@@ -2698,16 +2698,26 @@ impl ClusterHandler {
         })))
     }
 
+    /// BUG-20261218-006：身份文件读取——缺席（路径不存在）回落空串（首装态），
+    /// 其余读取错误上抛。
+    fn read_identity_file(workspace: &str, file: &str) -> Result<String, String> {
+        let path = crate::handlers::resolve_path(workspace, &format!("cluster/{file}"))?;
+        if !path.exists() {
+            return Ok(String::new());
+        }
+        crate::handlers::read_workspace_file(workspace, &format!("cluster/{file}"))
+    }
+
     /// Read cluster persona files from workspace.
     fn identity_get_files(
         &self,
         ctx: &RequestContext,
     ) -> Result<Option<serde_json::Value>, String> {
         let workspace = require_workspace(ctx)?;
-        let identity = crate::handlers::read_workspace_file(workspace, "cluster/IDENTITY.md")
-            .unwrap_or_default();
-        let soul =
-            crate::handlers::read_workspace_file(workspace, "cluster/SOUL.md").unwrap_or_default();
+        // BUG-20261218-006：读失败 ≠ 文件缺席；identity_save_file 是整文件
+        // 替换，以空串为底保存会抹掉真实身份文件（读不到现状就不许改）。
+        let identity = Self::read_identity_file(workspace, "IDENTITY.md")?;
+        let soul = Self::read_identity_file(workspace, "SOUL.md")?;
         Ok(Some(serde_json::json!({
             "identity": identity,
             "soul": soul,

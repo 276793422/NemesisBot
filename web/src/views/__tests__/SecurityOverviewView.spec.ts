@@ -401,3 +401,104 @@ describe('SecurityOverviewView 配置备份传输面', () => {
     w.unmount()
   })
 })
+
+// 国标批 3 面板错误态（BUG-20261218-005 前端消费臂）：后端对损坏台账/
+// 配置诚实 Err（拒读写）；面板不得把零计数与缺省空表单当当前事实渲染。
+// 旧形态 catch-all 静默——理由「模块缺席（裁剪态）面板不渲染」恒不成立
+//（面板存在即 complianceEnabled 真），吞掉的只会是真实失败。
+describe('SecurityOverviewView 合规面板加载错误态（BUG-20261218-005）', () => {
+  const CORRUPT_LEDGER =
+    '投诉台账损坏（C:/ws/feedback/ledger.json）: expected value at line 1 column 2'
+  const CORRUPT_TP =
+    'config.transparency.json 解析失败: expected value at line 1 column 1——get 拒绝投影缺省（损坏即失真）；请手工修正该文件'
+
+  function baseImpl(extra: (m: string, cmd: string) => any) {
+    return (_m: string, cmd: string, _d: any) => {
+      if (cmd === 'overview') return Promise.resolve(overviewResult())
+      if (cmd === 'config.get') return Promise.resolve({ default_action: 'deny' })
+      const hit = extra(_m, cmd)
+      return hit === undefined ? Promise.resolve({}) : hit
+    }
+  }
+
+  it('投诉台账读失败 → 统计行与空态行不渲染，错误行携带后端原文；时限输入与保存禁用；刷新成功后错误态清除', async () => {
+    requestMock.mockImplementation(
+      baseImpl((m, cmd) =>
+        m === 'feedback' && (cmd === 'list' || cmd === 'config_get') ? Promise.reject(CORRUPT_LEDGER) : undefined,
+      ),
+    )
+    const w = await mountView()
+    const err = w.find('[data-test="feedback-load-error"]')
+    expect(err.exists()).toBe(true)
+    expect(err.text()).toContain(CORRUPT_LEDGER)
+    // 零计数 / 「暂无记录」是合规陈述——数据面未证实时不得渲染
+    expect(w.find('[data-test="feedback-stats"]').exists()).toBe(false)
+    expect(w.find('[data-test="fb-empty"]').exists()).toBe(false)
+    // 时限输入停留在缺省 72（非真实配置值）——禁止以缺省基底覆盖真实配置
+    expect((w.find('[data-test="fb-deadline"]').element as HTMLInputElement).disabled).toBe(true)
+    expect((w.find('[data-test="fb-deadline-save"]').element as HTMLButtonElement).disabled).toBe(true)
+    // 受理入口保持可用（提交是后端整账 RMW 追加，无缺省基底覆盖面；后端拒绝经 toast 诚实上报）
+    expect((w.find('[data-test="fb-submit"]').element as HTMLButtonElement).disabled).toBe(false)
+
+    requestMock.mockImplementation(
+      baseImpl((m, cmd) => {
+        if (m !== 'feedback') return undefined
+        if (cmd === 'list') return Promise.resolve({ total: 3, pending: 1, overdue: 0, entries: [] })
+        if (cmd === 'config_get') return Promise.resolve({ deadline_hours: 48 })
+        return undefined
+      }),
+    )
+    await w.find('[data-test="feedback-refresh"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="feedback-load-error"]').exists()).toBe(false)
+    expect(w.find('[data-test="feedback-stats"]').text()).toContain('台账 3 条')
+    expect(w.find('[data-test="fb-empty"]').exists()).toBe(true)
+    expect((w.find('[data-test="fb-deadline"]').element as HTMLInputElement).value).toBe('48')
+    expect((w.find('[data-test="fb-deadline-save"]').element as HTMLButtonElement).disabled).toBe(false)
+    w.unmount()
+  })
+
+  it('透明度配置读失败 → 表单不渲染 + 保存禁用（缺省基底的整表 PATCH 会把已声明字段覆盖成空串）；重试成功后表单恢复真实值', async () => {
+    requestMock.mockImplementation(
+      baseImpl((m, cmd) => (m === 'transparency' && cmd === 'get' ? Promise.reject(CORRUPT_TP) : undefined)),
+    )
+    const w = await mountView()
+    const err = w.find('[data-test="tp-load-error"]')
+    expect(err.exists()).toBe(true)
+    expect(err.text()).toContain('解析失败')
+    // 缺省空表单 = 虚假「未配置」陈述；其整表保存载荷 = 全字段空串覆盖
+    expect(w.find('[data-test="tp-service-name"]').exists()).toBe(false)
+    expect(w.find('[data-test="tp-statement"]').exists()).toBe(false)
+    expect(w.find('[data-test="tp-data-retention"]').exists()).toBe(false)
+    expect((w.find('[data-test="tp-enabled"]').element as HTMLInputElement).disabled).toBe(true)
+    expect((w.find('[data-test="tp-save"]').element as HTMLButtonElement).disabled).toBe(true)
+    await w.find('[data-test="tp-save"]').trigger('click')
+    await flushPromises()
+    expect(requestMock.mock.calls.filter(c => c[0] === 'transparency' && c[1] === 'set')).toHaveLength(0)
+
+    requestMock.mockImplementation(
+      baseImpl((m, cmd) =>
+        m === 'transparency' && cmd === 'get'
+          ? Promise.resolve({
+              enabled: true,
+              service_name: '既有服务名',
+              operator: '既有主体',
+              contact: 'old@x',
+              statement: '既有声明',
+              ai_disclosure: '既有披露',
+              data_retention: '既有留存',
+              updated_at: '2026-12-17',
+            })
+          : undefined,
+      ),
+    )
+    await w.find('[data-test="tp-retry"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="tp-load-error"]').exists()).toBe(false)
+    expect((w.find('[data-test="tp-service-name"]').element as HTMLInputElement).value).toBe('既有服务名')
+    expect((w.find('[data-test="tp-statement"]').element as HTMLTextAreaElement).value).toBe('既有声明')
+    expect((w.find('[data-test="tp-enabled"]').element as HTMLInputElement).disabled).toBe(false)
+    expect((w.find('[data-test="tp-save"]').element as HTMLButtonElement).disabled).toBe(false)
+    w.unmount()
+  })
+})

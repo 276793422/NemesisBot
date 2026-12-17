@@ -311,6 +311,131 @@ async fn content_over_cap_is_rejected() {
 // RMW 纪律）+ save 后无 tmp 残留（write_file_atomic 原子形态——旧形态裸
 // std::fs::write 截断覆写，写一半残留半截 JSON 被 load fail-open 放大成
 // 台账全量丢失）。
+// BUG-20261218-005 回归锁：损坏台账读路径诚实报错（旧形态 fail-open 空台账
+// 会把「历史投诉若干」投影成「total: 0」——对合规面是虚假清洁陈述），
+// 文件字节不被触碰。
+#[tokio::test]
+async fn corrupt_ledger_reads_are_honest_errors_bug20261218_005() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let h = FeedbackHandler;
+    let path = tmp.path().join("feedback").join("ledger.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let corrupt = b"{ not json".to_vec();
+    std::fs::write(&path, &corrupt).unwrap();
+
+    for (cmd, data) in [
+        ("list", None),
+        ("get", Some(serde_json::json!({"id": "FB-1"}))),
+        ("config_get", None),
+    ] {
+        let err = h
+            .handle_cmd(cmd, data, &ctx)
+            .await
+            .expect_err(format!("{cmd} 损坏态诚实报错").as_str());
+        assert!(err.contains("损坏"), "{cmd}: {err}");
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt, "读路径不触文件");
+}
+
+// BUG-20261218-005 回归锁：损坏台账写路径拒绝执行且不覆盖——旧形态
+// fail-open 空台账 + 下一次 save 固化 = 历史投诉唯一副本被销毁（WARN
+// 宣称的「old file preserved」不成立）。修复后 submit/resolve/config_set
+// 全部拒绝、文件字节原样、无 tmp 残留。
+#[tokio::test]
+async fn corrupt_ledger_write_paths_refuse_without_overwrite_bug20261218_005() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let h = FeedbackHandler;
+    let path = tmp.path().join("feedback").join("ledger.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let corrupt = b"{ not json".to_vec();
+    std::fs::write(&path, &corrupt).unwrap();
+
+    let err = h
+        .handle_cmd(
+            "submit",
+            Some(serde_json::json!({"category": "c", "content": "x"})),
+            &ctx,
+        )
+        .await
+        .expect_err("损坏态 submit 拒绝");
+    assert!(err.contains("损坏") && err.contains("勿删除"), "{err}");
+    let err = h
+        .handle_cmd("resolve", Some(serde_json::json!({"id": "FB-1"})), &ctx)
+        .await
+        .expect_err("损坏态 resolve 拒绝（点名损坏而非「不存在」）");
+    assert!(err.contains("损坏"), "{err}");
+    let err = h
+        .handle_cmd(
+            "config_set",
+            Some(serde_json::json!({"deadline_hours": 48})),
+            &ctx,
+        )
+        .await
+        .expect_err("损坏态 config_set 拒绝");
+    assert!(err.contains("损坏"), "{err}");
+
+    // 文件字节原样保留 + 无 tmp 残留（拒绝发生在落盘前）。
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+    let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|name| name.contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "拒绝路径无 tmp 残留: {leftovers:?}");
+
+    // 手工修正后全链照常（恢复路径 = 手编台账文件）。
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&Ledger::default()).unwrap(),
+    )
+    .unwrap();
+    let e = submit(&h, &ctx, "after-repair").await;
+    assert_eq!(e["id"].as_str().unwrap(), "FB-1");
+}
+
+// BUG-20261120-025 家族钉：记事本「带 BOM 的 UTF-8」保存形态可照常解析
+// （修损坏的主要恢复路径就是手编该文件——BOM 前缀不得再触发解析失败）。
+#[tokio::test]
+async fn bom_prefixed_ledger_loads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let h = FeedbackHandler;
+    let path = tmp.path().join("feedback").join("ledger.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut body = b"\xef\xbb\xbf".to_vec();
+    body.extend_from_slice(
+        serde_json::to_string(&Ledger {
+            version: 1,
+            deadline_hours: 72,
+            next_id: 2,
+            entries: vec![FeedbackEntry {
+                id: "FB-1".to_string(),
+                category: "历史".to_string(),
+                content: "BOM 前缀历史投诉".to_string(),
+                source: "dashboard".to_string(),
+                status: "pending".to_string(),
+                created_ts_ms: 1,
+                deadline_ts_ms: 2,
+                resolved_ts_ms: None,
+                note: None,
+            }],
+        })
+        .unwrap()
+        .as_bytes(),
+    );
+    std::fs::write(&path, &body).unwrap();
+
+    let list = h
+        .handle_cmd("list", None, &ctx)
+        .await
+        .expect("BOM 前缀照常解析")
+        .unwrap();
+    assert_eq!(list["total"], serde_json::json!(1), "历史条目不丢");
+    assert_eq!(list["entries"][0]["id"].as_str().unwrap(), "FB-1");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_submits_all_persist_without_tmp_leftovers() {
     let tmp = tempfile::tempdir().unwrap();

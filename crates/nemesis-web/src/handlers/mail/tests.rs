@@ -778,3 +778,15 @@ async fn server_start_stop_passthrough_with_handle() {
         .unwrap();
     assert_eq!(v["ok"], true);
 }
+
+#[tokio::test]
+async fn config_get_read_failure_errors_honestly_not_empty_object() {
+    // BUG-20261218-006：读失败 ≠ 缺席——目录占位读取错误必须上抛
+    // （config_set 整文件替换，空对象为底保存=全默认覆写）。
+    let h = MailHandler;
+    let (ctx, dir) = make_ctx_with_workspace_dir("get-readdir-fail");
+    std::fs::create_dir_all(dir.join("config").join("config.mail.json")).unwrap();
+    let err = h.handle_cmd("config_get", None, &ctx).await.unwrap_err();
+    assert!(err.contains("读取失败"), "got: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

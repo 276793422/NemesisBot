@@ -389,6 +389,39 @@ pub fn save_embedding_config(config: &EmbeddingConfig, config_dir: &Path) {
     }
 }
 
+/// BUG-20261218-007：严格读取——RMW 臂专用。缺席（路径不存在）= Ok(default)
+/// （首装态）；读取失败/解析失败 = Err。lenient loader 读失败回落 default
+/// 后经 save 固化 = 现状永久丢失——读不到现状就不许以 default 为底改写。
+pub fn load_embedding_config_strict(config_dir: &Path) -> Result<EmbeddingConfig, String> {
+    let path = config_path(config_dir);
+    if !path.exists() {
+        return Ok(EmbeddingConfig::default());
+    }
+    let content = nemesis_utils::fsutil::read_config_string(&path)
+        .map_err(|e| format!("embedding 配置读取失败（{}）: {}", path.display(), e))?;
+    embedding_config_from_str(&content)
+        .map_err(|e| format!("embedding 配置解析失败（{}）: {e}", path.display()))
+}
+
+/// BUG-20261218-007：Result 版保存——RMW 臂专用。写失败上抛（旧 save 吞成
+/// warn = 写失败谎报成功，调用方按成功走完 RMW）。运行时尽力而为面
+/// （manager.rs disable 持久化）继续用旧 save。
+pub fn save_embedding_config_checked(
+    config: &EmbeddingConfig,
+    config_dir: &Path,
+) -> Result<(), String> {
+    let path = config_path(config_dir);
+    let content = serde_json::to_string_pretty(config)
+        .map_err(|e| format!("embedding 配置序列化失败: {e}"))?;
+    nemesis_utils::file::write_file_atomic(&path.to_string_lossy(), content.as_bytes(), 0o644)
+        .map_err(|e| format!("embedding 配置写入失败（{}）: {}", path.display(), e))?;
+    info!(
+        "[EmbeddingConfig] Embedding config saved to {}",
+        path.display()
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Model data directory
 // ---------------------------------------------------------------------------

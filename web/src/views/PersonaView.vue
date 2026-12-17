@@ -28,11 +28,18 @@
                   <button class="btn btn-sm" @click="cancelEdit">取消</button>
                   <button class="btn btn-sm btn-primary" @click="saveFile">保存</button>
                 </template>
-                <button v-else class="btn btn-sm" @click="startEdit(file)">编辑</button>
+                <button v-else class="btn btn-sm" :disabled="!!fileLoadErrors[file]" @click="startEdit(file)">编辑</button>
               </div>
             </div>
             <div class="card-body">
-              <pre class="persona-preview">{{ fileContents[file] || '(空文件)' }}</pre>
+              <LoadNotice
+                v-if="fileLoadErrors[file]"
+                :label="`${file} 读取失败（persona.file.get）`"
+                :error="fileLoadErrors[file]"
+                test-id="persona-file-load-error"
+                @retry="loadCurrent"
+              />
+              <pre v-else class="persona-preview">{{ fileContents[file] || '(空文件)' }}</pre>
             </div>
           </div>
         </div>
@@ -142,6 +149,8 @@ import { ref, onMounted } from 'vue'
 import { renderMarkdownHtml } from '../utils/markdown'
 import { useWSAPI } from '../composables/useWSAPI'
 import { useToast } from '../composables/useToast'
+import { useLoadError, errMsg } from '../composables/useLoadError'
+import LoadNotice from '../components/LoadNotice.vue'
 import { useChatStore } from '../stores/chat'
 
 const { request } = useWSAPI()
@@ -177,6 +186,8 @@ const editContent = ref('')
 // BUG-20261209-029：editContent 复制自哪个人格目录（保存闸与激活目录比对）
 const editSourceDir = ref('')
 const fileContents = ref<Record<string, string>>({})
+// BUG-20261218-006：逐文件读失败显式记账（失败 ≠ 空文件；读不到现状不许编辑保存）。
+const fileLoadErrors = ref<Record<string, string>>({})
 
 // Local preview state
 const previewingPersona = ref<PersonaInfo | null>(null)
@@ -219,13 +230,15 @@ async function loadCurrent() {
   try {
     const data = await request('persona', 'current')
     currentPersona.value = data
+    fileLoadErrors.value = {}
     // Load all file contents
     for (const file of data.files || []) {
       try {
         const result = await request('persona', 'file.get', { name: data.active_dir, file })
         fileContents.value[file] = result.content || ''
-      } catch {
+      } catch (e) {
         fileContents.value[file] = ''
+        fileLoadErrors.value[file] = errMsg(e)
       }
     }
   } catch (e: any) {
@@ -243,6 +256,10 @@ async function loadPersonas() {
 }
 
 function startEdit(file: string) {
+  if (fileLoadErrors.value[file]) {
+    toast.error(`此文件读取失败，暂不可编辑——请重试加载：${fileLoadErrors.value[file]}`)
+    return
+  }
   // BUG-20261209-029：编辑来源按当前激活人格目录捕获——人格切换后旧
   // 编辑会话的保存会被目录闸拒绝，不把旧人格内容写进新人格同名文件。
   editSourceDir.value = currentPersona.value?.active_dir || ''

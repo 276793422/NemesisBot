@@ -160,6 +160,63 @@ fn unknown_command_rejected() {
     assert_eq!(reg, &["get", "set"]);
 }
 
+// BUG-20261218-005 回归锁：损坏配置下 get/set 双双诚实拒绝——旧形态 get
+// 投影空表单掩盖损坏、set 在缺省基底上合并落盘 = 部署方已声明字段被覆盖
+// 销毁。修复后写盘前拒绝，文件字节原样保留；手工修正后 set 照常工作。
+#[tokio::test]
+async fn corrupt_config_get_set_refuse_and_preserve_file_bug20261218_005() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let h = TransparencyHandler;
+    let path = tmp.path().join("config").join("config.transparency.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let corrupt = b"{ not json".to_vec();
+    std::fs::write(&path, &corrupt).unwrap();
+
+    let err = h
+        .handle_cmd("get", None, &ctx)
+        .await
+        .expect_err("损坏态 get 拒绝投影");
+    assert!(
+        err.contains("解析失败") && err.contains("拒绝投影"),
+        "{err}"
+    );
+
+    let err = h
+        .handle_cmd(
+            "set",
+            Some(serde_json::json!({"enabled": true, "service_name": "svc"})),
+            &ctx,
+        )
+        .await
+        .expect_err("损坏态 set 拒绝写入");
+    assert!(err.contains("拒绝写入"), "{err}");
+    // 文件字节原样保留（拒绝发生在落盘前——未声明字段不被销毁）。
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+    assert!(
+        !path.with_extension("json.tmp").exists(),
+        "拒绝路径无 tmp 残留"
+    );
+
+    // 手工修正后管理面照常工作（恢复路径 = 手编该文件）。
+    std::fs::write(
+        &path,
+        r#"{"enabled": false, "service_name": "旧声明", "contact": "old@x"}"#.as_bytes(),
+    )
+    .unwrap();
+    h.handle_cmd("set", Some(serde_json::json!({"enabled": true})), &ctx)
+        .await
+        .expect("修正后 set 成功臂")
+        .expect("set 有回执");
+    let cfg = h.handle_cmd("get", None, &ctx).await.expect("get").unwrap();
+    assert_eq!(cfg["enabled"], serde_json::json!(true));
+    assert_eq!(
+        cfg["service_name"],
+        serde_json::json!("旧声明"),
+        "修正后已声明字段保留（PATCH 合并语义不变）"
+    );
+}
+
 // BUG-20261210-042 回归锁：并发 set 零丢更新。旧形态 load+modify 在锁外
 // （仅 save 锁内）——barrier 同步的并发 set 在 load 段互相踩踏，最后 save
 // 者覆盖全部前序字段（lost update）；修复后 RMW 全程罩锁 → 串行合并全存活。

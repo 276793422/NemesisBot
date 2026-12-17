@@ -1506,3 +1506,20 @@ async fn test_module_name_is_cluster() {
     let handler = cluster::ClusterHandler::new();
     assert_eq!(handler.module_name(), "cluster");
 }
+
+// BUG-20261218-006：读失败 ≠ 缺席——目录占位（存在但读不了）必须上抛，
+// 不得以空串冒充现状（identity_save_file 整文件替换，空串为底保存=抹掉身份文件）。
+#[tokio::test]
+async fn test_identity_get_files_read_failure_errors_honestly() {
+    let handler = cluster::ClusterHandler::new();
+    let dir = tempfile::tempdir().unwrap();
+    ensure_cluster_dir(dir.path());
+    std::fs::create_dir_all(dir.path().join("cluster/IDENTITY.md")).unwrap();
+    std::fs::write(dir.path().join("cluster/SOUL.md"), "soul rules").unwrap();
+    let ctx = make_ctx(&dir);
+    let err = handler
+        .handle_cmd("identity.get_files", None, &ctx)
+        .await
+        .unwrap_err();
+    assert!(err.contains("IDENTITY.md"), "got: {err}");
+}
