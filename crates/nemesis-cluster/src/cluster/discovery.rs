@@ -278,6 +278,15 @@ impl Cluster {
     /// `ip:port:rpc_port` 非法 primary——补形态检查防御（当前不可触发，
     /// 与 `is_self_endpoint` 的「host 允许携带端口」契约同口径）。
     fn addr_has_port(a: &str) -> bool {
+        // BUG-20261217-021：bracketed IPv6 full 形态 `[h]:p` 含 3+ 冒号，
+        // count==1 判据恒 false → primary 构造二次拼端口造 `[h]:p:rpc_port`
+        // 垃圾。bracket 臂：`]:` 后缀全数字 = 有端口；裸 `[h]` = 无。
+        if a.starts_with('[') {
+            return a
+                .rfind("]:")
+                .map(|idx| a[idx + 2..].parse::<u16>().is_ok())
+                .unwrap_or(false);
+        }
         a.matches(':').count() == 1
             && a.rsplit_once(':')
                 .map(|(_, p)| p.parse::<u16>().is_ok())
@@ -424,6 +433,30 @@ impl Cluster {
         source_addr: Option<&str>,
         build: &str,
     ) -> bool {
+        // 地址池条目归一为**拨号可直用形态**（BUG-20261217-021；池形态契约
+        // 与 host_fallback_candidate 同族）：拨号侧（rpc/client.rs
+        // full_addresses）把含冒号候选视为已限定全形态原样直拨，不含冒号才补
+        // rpc_port。故 IPv6 host-only 条目（静态 loader 从 UDP 形态地址拆出的
+        // "[::1]"）必须落 full `[h]:rpc_port`——否则无端口直拨恒败，且回退臂
+        // （resolve_dial_candidates host 回退）被该 host-only 条目 dedup 误
+        // 抑制，静态 IPv6 peer 永不可达。IPv4/hostname 裸 host 归一后逐字节
+        // 不变（池约定形态，announce 载荷零变化）；已限定全形态 / iroh 原样
+        // 透传（幂等——占位升级路径产出的 full 形态重入无害）。裸 IPv6（无
+        // bracket）同臂补 bracket + rpc_port（现实不可达：announce 载荷恒
+        // IPv4，network.rs 枚举全 Ipv4）。
+        let addresses: Vec<String> = addresses
+            .into_iter()
+            .map(|a| {
+                if Self::addr_is_roaming(&a) || Self::addr_has_port(&a) {
+                    a
+                } else if a.contains(':') {
+                    let core = a.trim_start_matches('[').trim_end_matches(']');
+                    format!("[{core}]:{rpc_port}")
+                } else {
+                    a
+                }
+            })
+            .collect();
         // 身份字符集闸（同族——畸形 announce 不入册）。
         // 含 `:`/`/` 的 id 会把下游复合键协议（session_key 的 `/` 分隔、
         // `__ASYNC__` marker 的 `:` 分隔、连接池键）切坏——段截断/会话串台。
@@ -598,19 +631,13 @@ impl Cluster {
             && let Some(existing) = self.registry.get(node_id)
         {
             let mut pinned = existing.addresses.clone();
-            // iroh 形态 base.address 是原子（node_id+可选 socket），
-            // 按冒号拆 host 会拆出 "iroh" 垃圾候选——iroh 形态整条入 pin。
-            let host = if Self::addr_is_roaming(&existing.base.address) {
-                existing.base.address.clone()
-            } else {
-                existing
-                    .base
-                    .address
-                    .split(':')
-                    .next()
-                    .unwrap_or("")
-                    .to_string()
-            };
+            // base.address → 池候选形态单一真相源 host_fallback_candidate
+            // （BUG-20261123-036 家族）：iroh 整条原子入 pin（按冒号拆会得
+            // "iroh" 垃圾候选）；IPv4 回落裸 host；IPv6 落 full `[h]:p`——
+            // 旧 `split(':').next()` 对 bracketed 形态恒拆出 "[" 垃圾候选
+            // （BUG-20261217-021：pin 前置语义下烧掉一个 fallback 拨号
+            // 预算位，静态 IPv6 peer 的 full 形态候选永不入池）。
+            let host = super::tasks::host_fallback_candidate(&existing.base.address);
             if !host.is_empty() && !pinned.contains(&host) {
                 pinned.push(host);
             }
