@@ -316,12 +316,31 @@ impl McpManager {
     /// （`cmd /c nemesisbot mcp-serve` / `bash -c "nemesisbot ..."` /
     /// powershell -Command），command 只指向 shell 本身 → command 臂
     /// （045/049/050 三轮防护）对该形态恒 miss，fork bomb 复活通路。
-    /// 每个 arg 按空白切 token 逐个走 [`Self::resolve_spawn_semantics`]：
-    /// Windows 子进程（cmd/bash/powershell）拿到命令行后**重新按空白切**，
-    /// 引号整串形态同样按 token 命中——token 切分与两侧实际执行形态一致。
+    /// 每个 arg 按空白切 token 逐个走镜像解析：Windows 子进程
+    /// （cmd/bash/powershell）拿到命令行后**重新按空白切**，引号整串形态
+    /// 同样按 token 命中——token 切分与两侧实际执行形态一致。
     /// 数据参数撞解析（arg 恰好指向本程序 exe 的数据形态）= 诚实拒绝
     /// （fail-closed；错误信息指引 `mcp test` 显式驱动，与 045 同取舍）。
+    /// BUG-20261218-002：tilde 前缀臂——BUG-20261206-072 让 stdio command
+    /// 构造期 expand_tilde 后可成功 spawn，而 which 6.0.3 的 tilde_expansion
+    /// 只作用于 PATH 条目（binary_name 自带 `~` 前缀落 cwd 相对分支按字面
+    /// 解析必 miss），`command: "~/nemesisbot.exe"` 形态过闸后 spawn 命中
+    /// 自身 = fork bomb 复活通路。镜像解析与 spawn 侧同序先展开；home 经
+    /// 参数注入（生产 dirs::home_dir()，测试临时 home）。
     pub fn is_self_referential_command_with_args(command: &str, args: &[String]) -> bool {
+        Self::is_self_referential_command_with_args_in(command, args, dirs::home_dir().as_deref())
+    }
+
+    /// [`Self::is_self_referential_command_with_args`] 的 home 注入变体
+    /// （BUG-20261218-002 测试 seam）：dirs 6.0 Windows 走
+    /// SHGetKnownFolderPath 不读 USERPROFILE，env 操作无法重定向真实
+    /// home，测试经 Some(临时目录) 布 tilde 形态；生产传
+    /// `dirs::home_dir().as_deref()`——与 expand_tilde 内部同源同调用时机。
+    fn is_self_referential_command_with_args_in(
+        command: &str,
+        args: &[String],
+        home: Option<&std::path::Path>,
+    ) -> bool {
         let Some(cur) = std::env::current_exe()
             .ok()
             .and_then(|p| std::fs::canonicalize(p).ok())
@@ -329,7 +348,7 @@ impl McpManager {
             return false;
         };
         let resolves_to_self = |token: &str| -> bool {
-            Self::resolve_spawn_semantics(token).is_some_and(|p| p == cur)
+            Self::resolve_spawn_semantics_in(token, home).is_some_and(|p| p == cur)
         };
         if !command.is_empty() && resolves_to_self(command) {
             return true;
@@ -344,24 +363,33 @@ impl McpManager {
     /// bare-name（无分隔符）走 CreateProcess 经典顺序五项镜像
     /// （①应用目录②cwd③System32④Windows⑤PATH），首个存在的文件即
     /// 命中——与「首个命中生效」一致，判「spawn 实际会跑什么」。
-    fn resolve_spawn_semantics(command: &str) -> Option<std::path::PathBuf> {
+    /// BUG-20261218-002：解析前先过 expand_tilde_with_home——spawn 侧
+    /// （BUG-20261206-072）构造期展开 `~` 后才解析，本镜像必须同序；
+    /// which 对 binary_name 自带的 `~` 不展开（只展开 PATH 条目）。
+    fn resolve_spawn_semantics_in(
+        command: &str,
+        home: Option<&std::path::Path>,
+    ) -> Option<std::path::PathBuf> {
+        let command = nemesis_config::expand_tilde_with_home(command, home)
+            .to_string_lossy()
+            .into_owned();
         #[cfg(not(windows))]
         {
             // BUG-20261209-007：块尾即返回值；显式 return 触发 Linux clippy needless_return 门禁红
-            which::which(command)
+            which::which(&command)
                 .ok()
                 .and_then(|p| std::fs::canonicalize(p).ok())
         }
         #[cfg(windows)]
         {
             if command.contains(['/', '\\']) {
-                return which::which(command)
+                return which::which(&command)
                     .ok()
                     .and_then(|p| std::fs::canonicalize(p).ok());
             }
             // CreateProcess：无扩展名补 .exe，带扩展名按原文。
-            let bare = match std::path::Path::new(command).extension() {
-                Some(_) => command.to_string(),
+            let bare = match std::path::Path::new(&command).extension() {
+                Some(_) => command.clone(),
                 None => format!("{command}.exe"),
             };
             let mut dirs: Vec<std::path::PathBuf> = Vec::with_capacity(8);
