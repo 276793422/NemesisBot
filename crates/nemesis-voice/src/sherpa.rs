@@ -720,7 +720,9 @@ unsafe fn get_raw_fn<F>(name: &[u8]) -> libloading::Symbol<'static, F> {
 
 macro_rules! sherpa_fn {
     // Generates a wrapper function with the C API name (PascalCase)
-    ($(#[$meta:meta])* $name:ident($($arg:ident : $arg_ty:ty),*) -> $ret:ty) => {
+    // $(,)? 容忍 rustfmt 多行重排后的尾逗号（2026-12-17 实录：fmt 重排加尾逗号
+    // 撞单行匹配器 = 38 处 no rules expected `)` 全仓编译炸）
+    ($(#[$meta:meta])* $name:ident($($arg:ident : $arg_ty:ty),* $(,)?) -> $ret:ty) => {
         #[allow(non_snake_case)]
         #[allow(clippy::missing_safety_doc)] // Safety 契约统一见上方宏注释
         $(#[$meta])*
@@ -732,7 +734,7 @@ macro_rules! sherpa_fn {
         }
     };
     // void return
-    ($(#[$meta:meta])* $name:ident($($arg:ident : $arg_ty:ty),*)) => {
+    ($(#[$meta:meta])* $name:ident($($arg:ident : $arg_ty:ty),* $(,)?)) => {
         #[allow(non_snake_case)]
         #[allow(clippy::missing_safety_doc)] // Safety 契约统一见上方宏注释
         $(#[$meta])*
@@ -747,37 +749,121 @@ macro_rules! sherpa_fn {
 
 // ---- Offline Recognizer (STT) ----
 
-sherpa_fn!(SherpaOnnxCreateOfflineRecognizer(config: *const SherpaOnnxOfflineRecognizerConfig) -> *const SherpaOnnxOfflineRecognizer);
+sherpa_fn!(
+    SherpaOnnxCreateOfflineRecognizer(
+        config: *const SherpaOnnxOfflineRecognizerConfig,
+    ) -> *const SherpaOnnxOfflineRecognizer
+);
 sherpa_fn!(SherpaOnnxDestroyOfflineRecognizer(recognizer: *const SherpaOnnxOfflineRecognizer));
-sherpa_fn!(SherpaOnnxCreateOfflineStream(recognizer: *const SherpaOnnxOfflineRecognizer) -> *const SherpaOnnxOfflineStream);
+sherpa_fn!(
+    SherpaOnnxCreateOfflineStream(
+        recognizer: *const SherpaOnnxOfflineRecognizer,
+    ) -> *const SherpaOnnxOfflineStream
+);
 sherpa_fn!(SherpaOnnxDestroyOfflineStream(stream: *const SherpaOnnxOfflineStream));
-sherpa_fn!(SherpaOnnxAcceptWaveformOffline(stream: *const SherpaOnnxOfflineStream, sample_rate: libc::c_int, samples: *const f32, n: libc::c_int));
-sherpa_fn!(SherpaOnnxDecodeOfflineStream(recognizer: *const SherpaOnnxOfflineRecognizer, stream: *const SherpaOnnxOfflineStream));
-sherpa_fn!(SherpaOnnxGetOfflineStreamResult(stream: *const SherpaOnnxOfflineStream) -> *const SherpaOnnxOfflineRecognizerResult);
-sherpa_fn!(SherpaOnnxDestroyOfflineRecognizerResult(result: *const SherpaOnnxOfflineRecognizerResult));
+sherpa_fn!(
+    SherpaOnnxAcceptWaveformOffline(
+        stream: *const SherpaOnnxOfflineStream,
+        sample_rate: libc::c_int,
+        samples: *const f32,
+        n: libc::c_int,
+    )
+);
+sherpa_fn!(
+    SherpaOnnxDecodeOfflineStream(
+        recognizer: *const SherpaOnnxOfflineRecognizer,
+        stream: *const SherpaOnnxOfflineStream,
+    )
+);
+sherpa_fn!(
+    SherpaOnnxGetOfflineStreamResult(
+        stream: *const SherpaOnnxOfflineStream,
+    ) -> *const SherpaOnnxOfflineRecognizerResult
+);
+sherpa_fn!(
+    SherpaOnnxDestroyOfflineRecognizerResult(result: *const SherpaOnnxOfflineRecognizerResult)
+);
 
 // ---- Online (streaming) Recognizer (STT) ----
 // AcceptWaveform / DestroyOnlineStream / InputFinished 与声纹段共用同名 C 符号
 // （同签名，已在下方 Speaker Embedding 段绑定），此处不重复绑定。
 
-sherpa_fn!(SherpaOnnxCreateOnlineRecognizer(config: *const SherpaOnnxOnlineRecognizerConfig) -> *const SherpaOnnxOnlineRecognizer);
+sherpa_fn!(
+    SherpaOnnxCreateOnlineRecognizer(
+        config: *const SherpaOnnxOnlineRecognizerConfig,
+    ) -> *const SherpaOnnxOnlineRecognizer
+);
 sherpa_fn!(SherpaOnnxDestroyOnlineRecognizer(recognizer: *const SherpaOnnxOnlineRecognizer));
-sherpa_fn!(SherpaOnnxCreateOnlineStream(recognizer: *const SherpaOnnxOnlineRecognizer) -> *const SherpaOnnxOnlineStream);
-sherpa_fn!(SherpaOnnxIsOnlineStreamReady(recognizer: *const SherpaOnnxOnlineRecognizer, stream: *const SherpaOnnxOnlineStream) -> libc::c_int);
-sherpa_fn!(SherpaOnnxDecodeOnlineStream(recognizer: *const SherpaOnnxOnlineRecognizer, stream: *const SherpaOnnxOnlineStream));
-sherpa_fn!(SherpaOnnxGetOnlineStreamResult(recognizer: *const SherpaOnnxOnlineRecognizer, stream: *const SherpaOnnxOnlineStream) -> *const SherpaOnnxOnlineRecognizerResult);
-sherpa_fn!(SherpaOnnxDestroyOnlineRecognizerResult(result: *const SherpaOnnxOnlineRecognizerResult));
-sherpa_fn!(SherpaOnnxOnlineStreamIsEndpoint(recognizer: *const SherpaOnnxOnlineRecognizer, stream: *const SherpaOnnxOnlineStream) -> libc::c_int);
-sherpa_fn!(SherpaOnnxOnlineStreamReset(recognizer: *const SherpaOnnxOnlineRecognizer, stream: *const SherpaOnnxOnlineStream));
+sherpa_fn!(
+    SherpaOnnxCreateOnlineStream(
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+    ) -> *const SherpaOnnxOnlineStream
+);
+sherpa_fn!(
+    SherpaOnnxIsOnlineStreamReady(
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+        stream: *const SherpaOnnxOnlineStream,
+    ) -> libc::c_int
+);
+sherpa_fn!(
+    SherpaOnnxDecodeOnlineStream(
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+        stream: *const SherpaOnnxOnlineStream,
+    )
+);
+sherpa_fn!(
+    SherpaOnnxGetOnlineStreamResult(
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+        stream: *const SherpaOnnxOnlineStream,
+    ) -> *const SherpaOnnxOnlineRecognizerResult
+);
+sherpa_fn!(
+    SherpaOnnxDestroyOnlineRecognizerResult(result: *const SherpaOnnxOnlineRecognizerResult)
+);
+sherpa_fn!(
+    SherpaOnnxOnlineStreamIsEndpoint(
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+        stream: *const SherpaOnnxOnlineStream,
+    ) -> libc::c_int
+);
+sherpa_fn!(
+    SherpaOnnxOnlineStreamReset(
+        recognizer: *const SherpaOnnxOnlineRecognizer,
+        stream: *const SherpaOnnxOnlineStream,
+    )
+);
 
 // ---- VAD ----
 
-sherpa_fn!(SherpaOnnxCreateVoiceActivityDetector(config: *const SherpaOnnxVadModelConfig, buffer_size_in_seconds: f32) -> *const SherpaOnnxVoiceActivityDetector);
+sherpa_fn!(
+    SherpaOnnxCreateVoiceActivityDetector(
+        config: *const SherpaOnnxVadModelConfig,
+        buffer_size_in_seconds: f32,
+    ) -> *const SherpaOnnxVoiceActivityDetector
+);
 sherpa_fn!(SherpaOnnxDestroyVoiceActivityDetector(vad: *const SherpaOnnxVoiceActivityDetector));
-sherpa_fn!(SherpaOnnxVoiceActivityDetectorAcceptWaveform(vad: *const SherpaOnnxVoiceActivityDetector, samples: *const f32, n: libc::c_int));
-sherpa_fn!(SherpaOnnxVoiceActivityDetectorEmpty(vad: *const SherpaOnnxVoiceActivityDetector) -> libc::c_int);
-sherpa_fn!(SherpaOnnxVoiceActivityDetectorDetected(vad: *const SherpaOnnxVoiceActivityDetector) -> libc::c_int);
-sherpa_fn!(SherpaOnnxVoiceActivityDetectorFront(vad: *const SherpaOnnxVoiceActivityDetector) -> *const SherpaOnnxSpeechSegment);
+sherpa_fn!(
+    SherpaOnnxVoiceActivityDetectorAcceptWaveform(
+        vad: *const SherpaOnnxVoiceActivityDetector,
+        samples: *const f32,
+        n: libc::c_int,
+    )
+);
+sherpa_fn!(
+    SherpaOnnxVoiceActivityDetectorEmpty(
+        vad: *const SherpaOnnxVoiceActivityDetector,
+    ) -> libc::c_int
+);
+sherpa_fn!(
+    SherpaOnnxVoiceActivityDetectorDetected(
+        vad: *const SherpaOnnxVoiceActivityDetector,
+    ) -> libc::c_int
+);
+sherpa_fn!(
+    SherpaOnnxVoiceActivityDetectorFront(
+        vad: *const SherpaOnnxVoiceActivityDetector,
+    ) -> *const SherpaOnnxSpeechSegment
+);
 sherpa_fn!(SherpaOnnxDestroySpeechSegment(segment: *const SherpaOnnxSpeechSegment));
 sherpa_fn!(SherpaOnnxVoiceActivityDetectorPop(vad: *const SherpaOnnxVoiceActivityDetector));
 sherpa_fn!(SherpaOnnxVoiceActivityDetectorFlush(vad: *const SherpaOnnxVoiceActivityDetector));
@@ -909,54 +995,171 @@ pub unsafe fn safe_tts_generate_audio(
 
 // ---- Linear Resampler ----
 
-sherpa_fn!(SherpaOnnxCreateLinearResampler(samp_rate_in: f32, samp_rate_out: f32, filter_cutoff_freq: f32, num_zeros: libc::c_int) -> *const SherpaOnnxLinearResampler);
+sherpa_fn!(
+    SherpaOnnxCreateLinearResampler(
+        samp_rate_in: f32,
+        samp_rate_out: f32,
+        filter_cutoff_freq: f32,
+        num_zeros: libc::c_int,
+    ) -> *const SherpaOnnxLinearResampler
+);
 sherpa_fn!(SherpaOnnxDestroyLinearResampler(resampler: *const SherpaOnnxLinearResampler));
-sherpa_fn!(SherpaOnnxLinearResamplerResample(resampler: *const SherpaOnnxLinearResampler, input: *const f32, input_dim: libc::c_int, n: libc::c_int, flush: libc::c_int, output: *mut *mut f32, output_dim: *mut libc::c_int, output_n: *mut libc::c_int) -> libc::c_int);
+sherpa_fn!(
+    SherpaOnnxLinearResamplerResample(
+        resampler: *const SherpaOnnxLinearResampler,
+        input: *const f32,
+        input_dim: libc::c_int,
+        n: libc::c_int,
+        flush: libc::c_int,
+        output: *mut *mut f32,
+        output_dim: *mut libc::c_int,
+        output_n: *mut libc::c_int,
+    ) -> libc::c_int
+);
 sherpa_fn!(SherpaOnnxLinearResamplerReset(resampler: *const SherpaOnnxLinearResampler));
 
 // ---- Wave I/O ----
 
 sherpa_fn!(SherpaOnnxReadWave(filename: *const libc::c_char) -> *const SherpaOnnxWave);
 sherpa_fn!(SherpaOnnxFreeWave(wave: *const SherpaOnnxWave));
-sherpa_fn!(SherpaOnnxWriteWave(samples: *const f32, n: libc::c_int, sample_rate: libc::c_int, filename: *const libc::c_char) -> libc::c_int);
+sherpa_fn!(
+    SherpaOnnxWriteWave(
+        samples: *const f32,
+        n: libc::c_int,
+        sample_rate: libc::c_int,
+        filename: *const libc::c_char,
+    ) -> libc::c_int
+);
 
 // ---- Offline Punctuation ----
 
-sherpa_fn!(SherpaOnnxCreateOfflinePunctuation(config: *const SherpaOnnxOfflinePunctuationConfig) -> *const SherpaOnnxOfflinePunctuation);
+sherpa_fn!(
+    SherpaOnnxCreateOfflinePunctuation(
+        config: *const SherpaOnnxOfflinePunctuationConfig,
+    ) -> *const SherpaOnnxOfflinePunctuation
+);
 sherpa_fn!(SherpaOnnxDestroyOfflinePunctuation(punct: *const SherpaOnnxOfflinePunctuation));
-sherpa_fn!(SherpaOfflinePunctuationAddPunct(punct: *const SherpaOnnxOfflinePunctuation, text: *const libc::c_char) -> *const libc::c_char);
+sherpa_fn!(
+    SherpaOfflinePunctuationAddPunct(
+        punct: *const SherpaOnnxOfflinePunctuation,
+        text: *const libc::c_char,
+    ) -> *const libc::c_char
+);
 sherpa_fn!(SherpaOfflinePunctuationFreeText(text: *const libc::c_char));
 
 // ---- Speaker Embedding Extractor ----
 
-sherpa_fn!(SherpaOnnxCreateSpeakerEmbeddingExtractor(config: *const SherpaOnnxSpeakerEmbeddingExtractorConfig) -> *const SherpaOnnxSpeakerEmbeddingExtractor);
-sherpa_fn!(SherpaOnnxDestroySpeakerEmbeddingExtractor(extractor: *const SherpaOnnxSpeakerEmbeddingExtractor));
-sherpa_fn!(SherpaOnnxSpeakerEmbeddingExtractorDim(extractor: *const SherpaOnnxSpeakerEmbeddingExtractor) -> libc::c_int);
-sherpa_fn!(SherpaOnnxSpeakerEmbeddingExtractorCreateStream(extractor: *const SherpaOnnxSpeakerEmbeddingExtractor) -> *const SherpaOnnxOnlineStream);
-sherpa_fn!(SherpaOnnxSpeakerEmbeddingExtractorIsReady(extractor: *const SherpaOnnxSpeakerEmbeddingExtractor, stream: *const SherpaOnnxOnlineStream) -> libc::c_int);
-sherpa_fn!(SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding(extractor: *const SherpaOnnxSpeakerEmbeddingExtractor, stream: *const SherpaOnnxOnlineStream) -> *const libc::c_float);
+sherpa_fn!(
+    SherpaOnnxCreateSpeakerEmbeddingExtractor(
+        config: *const SherpaOnnxSpeakerEmbeddingExtractorConfig,
+    ) -> *const SherpaOnnxSpeakerEmbeddingExtractor
+);
+sherpa_fn!(
+    SherpaOnnxDestroySpeakerEmbeddingExtractor(
+        extractor: *const SherpaOnnxSpeakerEmbeddingExtractor,
+    )
+);
+sherpa_fn!(
+    SherpaOnnxSpeakerEmbeddingExtractorDim(
+        extractor: *const SherpaOnnxSpeakerEmbeddingExtractor,
+    ) -> libc::c_int
+);
+sherpa_fn!(
+    SherpaOnnxSpeakerEmbeddingExtractorCreateStream(
+        extractor: *const SherpaOnnxSpeakerEmbeddingExtractor,
+    ) -> *const SherpaOnnxOnlineStream
+);
+sherpa_fn!(
+    SherpaOnnxSpeakerEmbeddingExtractorIsReady(
+        extractor: *const SherpaOnnxSpeakerEmbeddingExtractor,
+        stream: *const SherpaOnnxOnlineStream,
+    ) -> libc::c_int
+);
+sherpa_fn!(
+    SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding(
+        extractor: *const SherpaOnnxSpeakerEmbeddingExtractor,
+        stream: *const SherpaOnnxOnlineStream,
+    ) -> *const libc::c_float
+);
 sherpa_fn!(SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding(v: *const libc::c_float));
 
 // ---- Speaker Embedding OnlineStream ----
 
-sherpa_fn!(SherpaOnnxOnlineStreamAcceptWaveform(stream: *const SherpaOnnxOnlineStream, sample_rate: libc::c_int, samples: *const libc::c_float, n: libc::c_int));
+sherpa_fn!(
+    SherpaOnnxOnlineStreamAcceptWaveform(
+        stream: *const SherpaOnnxOnlineStream,
+        sample_rate: libc::c_int,
+        samples: *const libc::c_float,
+        n: libc::c_int,
+    )
+);
 sherpa_fn!(SherpaOnnxDestroyOnlineStream(stream: *const SherpaOnnxOnlineStream));
 sherpa_fn!(SherpaOnnxOnlineStreamInputFinished(stream: *const SherpaOnnxOnlineStream));
 
 // ---- Speaker Embedding Manager ----
 
-sherpa_fn!(SherpaOnnxCreateSpeakerEmbeddingManager(dim: libc::c_int) -> *const SherpaOnnxSpeakerEmbeddingManager);
-sherpa_fn!(SherpaOnnxDestroySpeakerEmbeddingManager(manager: *const SherpaOnnxSpeakerEmbeddingManager));
-sherpa_fn!(SherpaOnnxSpeakerEmbeddingManagerAdd(manager: *const SherpaOnnxSpeakerEmbeddingManager, name: *const libc::c_char, v: *const libc::c_float) -> libc::c_int);
-sherpa_fn!(SherpaOnnxSpeakerEmbeddingManagerAddListFlattened(manager: *const SherpaOnnxSpeakerEmbeddingManager, name: *const libc::c_char, v: *const libc::c_float, n: libc::c_int) -> libc::c_int);
-sherpa_fn!(SherpaOnnxSpeakerEmbeddingManagerRemove(manager: *const SherpaOnnxSpeakerEmbeddingManager, name: *const libc::c_char) -> libc::c_int);
-sherpa_fn!(SherpaOnnxSpeakerEmbeddingManagerSearch(manager: *const SherpaOnnxSpeakerEmbeddingManager, v: *const libc::c_float, threshold: libc::c_float) -> *const libc::c_char);
+sherpa_fn!(
+    SherpaOnnxCreateSpeakerEmbeddingManager(
+        dim: libc::c_int,
+    ) -> *const SherpaOnnxSpeakerEmbeddingManager
+);
+sherpa_fn!(
+    SherpaOnnxDestroySpeakerEmbeddingManager(manager: *const SherpaOnnxSpeakerEmbeddingManager)
+);
+sherpa_fn!(
+    SherpaOnnxSpeakerEmbeddingManagerAdd(
+        manager: *const SherpaOnnxSpeakerEmbeddingManager,
+        name: *const libc::c_char,
+        v: *const libc::c_float,
+    ) -> libc::c_int
+);
+sherpa_fn!(
+    SherpaOnnxSpeakerEmbeddingManagerAddListFlattened(
+        manager: *const SherpaOnnxSpeakerEmbeddingManager,
+        name: *const libc::c_char,
+        v: *const libc::c_float,
+        n: libc::c_int,
+    ) -> libc::c_int
+);
+sherpa_fn!(
+    SherpaOnnxSpeakerEmbeddingManagerRemove(
+        manager: *const SherpaOnnxSpeakerEmbeddingManager,
+        name: *const libc::c_char,
+    ) -> libc::c_int
+);
+sherpa_fn!(
+    SherpaOnnxSpeakerEmbeddingManagerSearch(
+        manager: *const SherpaOnnxSpeakerEmbeddingManager,
+        v: *const libc::c_float,
+        threshold: libc::c_float,
+    ) -> *const libc::c_char
+);
 sherpa_fn!(SherpaOnnxSpeakerEmbeddingManagerFreeSearch(name: *const libc::c_char));
-sherpa_fn!(SherpaOnnxSpeakerEmbeddingManagerVerify(manager: *const SherpaOnnxSpeakerEmbeddingManager, name: *const libc::c_char, v: *const libc::c_float, threshold: libc::c_float) -> libc::c_int);
-sherpa_fn!(SherpaOnnxSpeakerEmbeddingManagerGetAllSpeakers(manager: *const SherpaOnnxSpeakerEmbeddingManager) -> *const *const libc::c_char);
+sherpa_fn!(
+    SherpaOnnxSpeakerEmbeddingManagerVerify(
+        manager: *const SherpaOnnxSpeakerEmbeddingManager,
+        name: *const libc::c_char,
+        v: *const libc::c_float,
+        threshold: libc::c_float,
+    ) -> libc::c_int
+);
+sherpa_fn!(
+    SherpaOnnxSpeakerEmbeddingManagerGetAllSpeakers(
+        manager: *const SherpaOnnxSpeakerEmbeddingManager,
+    ) -> *const *const libc::c_char
+);
 sherpa_fn!(SherpaOnnxSpeakerEmbeddingManagerFreeAllSpeakers(names: *const *const libc::c_char));
-sherpa_fn!(SherpaOnnxSpeakerEmbeddingManagerContains(manager: *const SherpaOnnxSpeakerEmbeddingManager, name: *const libc::c_char) -> libc::c_int);
-sherpa_fn!(SherpaOnnxSpeakerEmbeddingManagerNumSpeakers(manager: *const SherpaOnnxSpeakerEmbeddingManager) -> libc::c_int);
+sherpa_fn!(
+    SherpaOnnxSpeakerEmbeddingManagerContains(
+        manager: *const SherpaOnnxSpeakerEmbeddingManager,
+        name: *const libc::c_char,
+    ) -> libc::c_int
+);
+sherpa_fn!(
+    SherpaOnnxSpeakerEmbeddingManagerNumSpeakers(
+        manager: *const SherpaOnnxSpeakerEmbeddingManager,
+    ) -> libc::c_int
+);
 
 // =============================================================================
 // Helper
