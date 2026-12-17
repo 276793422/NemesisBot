@@ -352,10 +352,29 @@ impl Engine {
                 // 与）。BUG-20261212-035（033 横扫补齐）：广告面未收敛，
                 // config 手写 default_variant 时 enable_site 会经本投影推
                 // 荐变体形态 model id，独立网关对同形态 400。
+                // BUG-20261218-004：多变体站点 config 手写 default_variant
+                // 指向不可路由变体时，本投影曾盲信照搬——enable_site 经
+                // default_model_id 推荐不在 model_ids 里的 id，WSAPI enable
+                // 在 upsert 后 set_default 报「model not found」（真因 =
+                // config 键指向错误，被误导性报错遮蔽），每次重试同样失败
+                // = 确定性死锁，且 config.toml enabled=true 已写盘成半状态。
+                // 广告面收敛：不可路由的 config 缺省回落适配器有效缺省
+                // （fb ∈ routable——default=true 恒可路由），WARN 点名
+                // config 键与路由面（assemble/resolve 拒绝文案）同词表。
                 let default_variant = if spec.model_variants.is_empty() {
                     String::new()
                 } else {
-                    self.cfg.default_variant(&spec.site.id, &fb)
+                    let configured = self.cfg.default_variant(&spec.site.id, &fb);
+                    if routable.contains(&configured) {
+                        configured
+                    } else {
+                        let site_id = spec.site.id.as_str();
+                        tracing::warn!(
+                            "[Webchat] config sites.{site_id}.default_variant 指向不可路由变体 \
+                             {configured:?}（可路由：{routable:?}）——广告面回落适配器缺省 {fb:?}"
+                        );
+                        fb
+                    }
                 };
                 let model_ids = if routable.is_empty() {
                     // 单变体站点：裸形态（gateway assemble 同款）。

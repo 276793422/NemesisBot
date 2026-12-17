@@ -215,6 +215,49 @@ fn list_sites_projection_shape() {
     assert_eq!(s.model_ids, vec!["webchat/deepseek-chat".to_string()]);
 }
 
+/// BUG-20261218-004 回归锁：多变体站点 config 手写 default_variant 指向
+/// 不可路由变体（reasoner 在册但未校准）——广告面投影必须回落适配器有效
+/// 缺省（chat），不得照搬不可路由名。此前盲信照搬使 enable_site 经
+/// default_model_id 推荐 `webchat/deepseek-reasoner`（∉ model_ids），WSAPI
+/// enable 在 upsert 后 set_default 报「model not found」确定性死锁，且
+/// config.toml enabled=true 已写盘成半状态。路由面（resolve/assemble）的
+/// loud 拒绝语义不受本修复影响（各自有专属回归锁）。
+#[test]
+fn list_sites_config_default_variant_unroutable_falls_back_bug20261218_004() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapters = load_adapters(dir.path()).expect("内置 deepseek 必装载");
+    let mut cfg = WebChatConfig::default();
+    cfg.sites.insert(
+        "deepseek".to_string(),
+        crate::config::SiteConfig {
+            enabled: true,
+            default_variant: "reasoner".to_string(),
+        },
+    );
+    let engine = super::Engine::new(&PathBuf::from("Z:/wc-test-home"), cfg, adapters);
+    let sites = engine.list_sites();
+    assert_eq!(sites.len(), 1);
+    let s = &sites[0];
+    // 投影收敛到可路由缺省——default_model_id 推荐恒 ∈ model_ids。
+    assert_eq!(
+        s.default_variant, "chat",
+        "不可路由 config 缺省必须回落适配器缺省"
+    );
+    assert_eq!(s.routable_variants, vec!["chat".to_string()]);
+    assert_eq!(
+        s.default_variant, s.routable_variants[0],
+        "投影缺省必须 ∈ routable（广告面收敛不变量）"
+    );
+    // model_ids 只含可路由形态——修复前 default_model_id 推荐会落在
+    // model_ids 之外触发 set_default not found 死锁。
+    assert!(!s.model_ids.is_empty());
+    assert!(
+        s.model_ids
+            .iter()
+            .all(|id| id.starts_with(&format!("webchat/{}-", s.id)))
+    );
+}
+
 #[tokio::test]
 async fn probe_login_unknown_site_is_unknown_not_error() {
     let dir = tempfile::tempdir().unwrap();
