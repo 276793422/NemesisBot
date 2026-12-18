@@ -344,33 +344,39 @@ fn rework_process_returns_to_packaging_then_reloops_to_verify() {
 
     // 后台重跑链（同步即返纪律）：无项目目录 = 诚实跳过出包 → 集成验证单
     // 派生 → phase=integrating。轮询等待后台线程走完（修复回流闭环成立）。
+    // BUG-20261218-022：生产次序刻意「先落 phase 再建单」（phase 先行 =
+    // 崩溃恢复语义：Integrating 无单由 recover_integration_verify 补建；反向
+    // 次序会让 Packaging 恢复链撞幂等闸卡死 phase）——观测到 phase ≠ 单已
+    // 落库，CI 重载下轮询会踩进两步之间的窗口（实录 left:0 right:1）。轮询
+    // 以「单在场」为终点，不能相位一到就断言。
     let deadline = Instant::now() + Duration::from_secs(10);
+    let verify_count = || -> usize {
+        deps.store
+            .list_issues(&IssueFilter {
+                project_id: Some(project_id),
+                ..Default::default()
+            })
+            .unwrap()
+            .into_iter()
+            .filter(|i| {
+                i.origin
+                    .as_ref()
+                    .is_some_and(|o| o.origin_type == nemesis_board::REQ_VERIFY_ORIGIN_TYPE)
+            })
+            .count()
+    };
     loop {
         let phase = deps.store.get_project(project_id).unwrap().phase;
-        if phase == ProjectPhase::Integrating.as_str() {
+        if phase == ProjectPhase::Integrating.as_str() && verify_count() > 0 {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "后台重跑应在 10s 内推进到集成验证（最后 phase={phase}）"
+            "后台重跑应在 10s 内推进到集成验证且验证单落库（最后 phase={phase}）"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
-    let verifies: Vec<_> = deps
-        .store
-        .list_issues(&IssueFilter {
-            project_id: Some(project_id),
-            ..Default::default()
-        })
-        .unwrap()
-        .into_iter()
-        .filter(|i| {
-            i.origin
-                .as_ref()
-                .is_some_and(|o| o.origin_type == nemesis_board::REQ_VERIFY_ORIGIN_TYPE)
-        })
-        .collect();
-    assert_eq!(verifies.len(), 1, "重跑后集成验证单恰好一张");
+    assert_eq!(verify_count(), 1, "重跑后集成验证单恰好一张");
 }
 
 #[test]
