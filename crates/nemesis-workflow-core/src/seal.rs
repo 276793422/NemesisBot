@@ -29,7 +29,8 @@
 //! 回滚评论 = 当前封存有效，settle 面重入返回 `Ok(None)` 跳过（reopen→done
 //! 不重复打；失败评论不含该字样，失败后修复原因重试合法）；回滚晚于最后
 //! 封存 = 环节已回滚，允许重新封存。修订批次面经 [`SealDedup::EveryBatch`]
-//! 每批必封。
+//! 每批必封。判据只在系统评论里匹配标记字样（BUG-20261218-034：引用型
+//! 评论不毒化防重/回滚定位，[`last_valid_seal_comment`] 单一真相源）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -234,6 +235,28 @@ pub enum SealDedup {
     EveryBatch,
 }
 
+/// 当前有效封存评论判定（防重判据与回滚 sha 定位共用，BUG-20261218-034
+/// 起单一真相源）：只在**系统评论**（`CommentType::System`，内核以
+/// system/board 身份写入的封存回填/回滚留痕）里匹配标记字样——worker/
+/// 用户/其他 agent 评论引用「📦 已封存 commit」「↩️ 环节封存回滚」字样
+/// （LLM 转述、人工回复的真实形态）不构成封存事实。无作者过滤的旧判据
+/// 会把防重毒化（真实交付被静默 `Ok(None)` 跳过；回滚后引用评论使 030
+/// 面 A 缺借引用复活）、把回滚 sha 定位到任意引用文本。
+/// 返回 `Some` = 最后一条 📦 之后（id 序）无 ↩️ = 当前封存有效。
+pub fn last_valid_seal_comment(
+    comments: &[nemesis_board::Comment],
+) -> Option<&nemesis_board::Comment> {
+    let is_system = |c: &nemesis_board::Comment| c.ctype == nemesis_board::CommentType::System;
+    let seal_c = comments
+        .iter()
+        .rev()
+        .find(|c| is_system(c) && c.content.contains("📦 已封存 commit"))?;
+    let rolled_back = comments
+        .iter()
+        .any(|c| c.id > seal_c.id && is_system(c) && c.content.contains("↩️ 环节封存回滚"));
+    if rolled_back { None } else { Some(seal_c) }
+}
+
 /// 环节封存内核（唯一实现）。
 ///
 /// 返回 `Ok(None)` = 幂等跳过（当前封存仍有效）；`Ok(Some)` = 封存
@@ -258,20 +281,12 @@ pub fn seal_delivery_commit_core_dedup(
     // 📦 封存评论之后（评论 id 序）无 ↩️ 回滚评论。旧判据「存在任何 📦」
     // 把合法重封存误判为重入：audit.rollback revert 后重验收，旧 📦 在、
     // 封存已被反向 commit 抵消，新交付静默不封存（Ok(None) 零提示）。
+    // BUG-20261218-034：判据再收窄到系统评论——引用型评论不毒化防重。
     if dedup == SealDedup::SkipIfSealed {
         let comments = store
             .list_comments(issue_id)
             .map_err(|e| format!("封存防重检查失败（评论读取）: {e}"))?;
-        let seal_valid = comments
-            .iter()
-            .rev()
-            .find(|c| c.content.contains("📦 已封存 commit"))
-            .is_some_and(|seal_c| {
-                !comments
-                    .iter()
-                    .any(|c| c.id > seal_c.id && c.content.contains("↩️ 环节封存回滚"))
-            });
-        if seal_valid {
+        if last_valid_seal_comment(&comments).is_some() {
             return Ok(None);
         }
     }

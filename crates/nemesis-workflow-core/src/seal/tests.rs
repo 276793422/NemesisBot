@@ -448,3 +448,101 @@ fn 封存_修订批次面_每批必封_新变更集新环节() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// BUG-20261218-034 回归锁：防重/回滚判据只认系统评论——worker/用户评论
+/// 引用「📦 已封存 commit」字样（LLM 转述/人工回复的真实形态）不构成封存
+/// 事实。场景 = 回滚后插入引用型评论再重验收：旧判据 reverse-find 命中
+/// 引用评论、真 ↩️ 在其前 → seal_valid 误判 true → 静默 Ok(None)（030 面 A
+/// 缺陷借引用复活）。
+#[test]
+fn 封存_引用型评论不毒化防重_回滚后仍重封存() {
+    let store = open_store("seal-quote");
+    let issue = new_issue(&store, "引用毒化单");
+    let root = unique_dir("seal-quote-root");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(root.join("v1.txt"), "one").expect("write v1");
+
+    let first = seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue))
+        .expect("首次封存成功")
+        .expect("首次封存应有产物");
+
+    // audit.rollback 衔接面同款回滚（revert 非 reset，↩️ 评论留痕）。
+    revert_delivery_commit_core(&store, issue.id, &root, &issue.number, &first.short_sha)
+        .expect("回滚成功");
+
+    // worker 交付评论引用封存标记字样（Delivery + agent 作者——真实形态）。
+    store
+        .add_comment(nemesis_board::NewComment {
+            issue_id: issue.id,
+            author: nemesis_board::Actor::agent("worker-x"),
+            content: "返工完成，交付见上一条 📦 已封存 commit 记录之后的全部变更。".into(),
+            parent_id: None,
+            ctype: nemesis_board::CommentType::Delivery,
+        })
+        .expect("插入引用型评论");
+
+    // 重验收：引用评论不得挡住重封存（旧判据在此静默 Ok(None) = 缺陷本体）。
+    std::fs::write(root.join("v2.txt"), "two").expect("write v2");
+    let second = seal_delivery_commit_core(&store, issue.id, &req_of(&root, &issue))
+        .expect("重封存成功")
+        .expect("回滚+引用后必须重封存（BUG-20261218-034）");
+    assert_ne!(first.commit_sha, second.commit_sha, "新环节 = 新 commit");
+    assert_eq!(
+        git_log(&root, &[]).len(),
+        3,
+        "封存 + 反向 + 重封存 = 3 commit"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG-20261218-034 纯函数面：[`last_valid_seal_comment`] 只在系统评论里
+/// 匹配标记——引用型评论四个位置全部不干扰判定。
+#[test]
+fn 封存_引用毒化判据只认系统评论四象限() {
+    use crate::seal::last_valid_seal_comment;
+
+    fn c(id: i64, system: bool, content: &str) -> nemesis_board::Comment {
+        nemesis_board::Comment {
+            id,
+            issue_id: 1,
+            author: if system {
+                nemesis_board::Actor::system("board")
+            } else {
+                nemesis_board::Actor::agent("worker-x")
+            },
+            content: content.into(),
+            parent_id: None,
+            ctype: if system {
+                nemesis_board::CommentType::System
+            } else {
+                nemesis_board::CommentType::Delivery
+            },
+            created_at: 0,
+        }
+    }
+    let seal = |id| c(id, true, "📦 已封存 commit abcd1234：NB-1 单");
+    let rollback = |id| {
+        c(
+            id,
+            true,
+            "↩️ 环节封存回滚：revert abcd1234 → 反向 commit ef01（NB-1）",
+        )
+    };
+    let quote = |id| c(id, false, "见 📦 已封存 commit abcd1234 之后的变更");
+
+    // 只有引用评论 = 没有真实封存 → None（首封存不被引用挡住）。
+    assert!(last_valid_seal_comment(&[quote(1)]).is_none());
+    // 封存后引用（无回滚）→ 仍返回真实封存评论（按 id 定位到 system 条）。
+    let seal_then_quote = [seal(1), quote(2)];
+    let v = last_valid_seal_comment(&seal_then_quote).expect("真实封存仍有效");
+    assert_eq!(v.id, 1, "定位到系统封存评论，非引用");
+    // 封存 → 引用 → 回滚 → None（引用不影响回滚检测）。
+    assert!(last_valid_seal_comment(&[seal(1), quote(2), rollback(3)]).is_none());
+    // 封存 → 回滚 → 引用 → None（引用不得让已回滚环节「复活」——旧判据
+    // 在此误判 valid，正是集成场景的判据根因）。
+    assert!(last_valid_seal_comment(&[seal(1), rollback(2), quote(3)]).is_none());
+    // 基线：封存无回滚 → Some；封存+回滚 → None（030 语义保持）。
+    assert!(last_valid_seal_comment(&[seal(1)]).is_some());
+    assert!(last_valid_seal_comment(&[seal(1), rollback(2)]).is_none());
+}

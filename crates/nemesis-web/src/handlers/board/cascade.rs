@@ -402,16 +402,10 @@ pub fn seal_revert_on_rollback(store: &Arc<BoardStore>, issue: &nemesis_board::m
     // 重验收会叠加第二条封存评论——rollback 应 revert 最近有效环节，而非
     // 首条（首条可能已被回滚过，revert 它 = 反向的反向 = 恢复已回滚改动）。
     // 末条 📦 之后已有 ↩️ = 最近封存已被回滚，无可回滚物。
-    let seal_c = comments
-        .iter()
-        .rev()
-        .find(|c| c.content.contains("📦 已封存 commit"))
-        .filter(|seal_c| {
-            !comments
-                .iter()
-                .any(|c| c.id > seal_c.id && c.content.contains("↩️ 环节封存回滚"))
-        });
-    let Some(seal_c) = seal_c else {
+    // BUG-20261218-034：判据收口到内核 [`last_valid_seal_comment`]（只认
+    // 系统评论）——引用型评论不得毒化 sha 定位（把 revert 打到任意引用
+    // 文本切出的 8 字符上）。
+    let Some(seal_c) = nemesis_workflow_core::seal::last_valid_seal_comment(&comments) else {
         return; // 该环节未封存过 / 最近封存已被回滚 = 无可回滚物
     };
     if seal_c.content.contains("无文件改动") {
