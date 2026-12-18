@@ -70,7 +70,14 @@ fn provision_is_idempotent_and_provider_resolves() {
     let got = nemesis_utils::storage_enc::dek_for_tests("chat_log").expect("provider 已注册");
     assert_eq!(got.len(), 32);
     let hex = encode_hex(&got);
-    assert_eq!(hex, dek_after, "provider 取回的 DEK 与 vault 条目一致");
+    // BUG-20261218-012 附带修复：resolve_alias_at 12-15 起（vault 内存擦除
+    // 加固）返回 Zeroizing<String>，本断言未跟上类型（E0277，compliance
+    // 组合编译才暴露）。
+    assert_eq!(
+        hex,
+        dek_after.as_str(),
+        "provider 取回的 DEK 与 vault 条目一致"
+    );
 
     // 未知组件不入册。
     assert!(

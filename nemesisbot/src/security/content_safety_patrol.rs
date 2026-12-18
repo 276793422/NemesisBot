@@ -61,17 +61,30 @@ struct DomainStat {
 }
 
 /// 装配点入口（security_setup 尾部调用）：interval_secs>0 才 spawn。
+/// token 由装配点传进程终态令牌（BUG-20261218-012：此前裸 sleep-park
+/// 无停机臂，drain 排空窗内继续巡检+台账 FS 写）。返回 JoinHandle：
+/// 生产调用点丢弃 = detach（令牌承担停机收口），测试 join 断言退出时序。
 pub(crate) fn spawn_content_safety_patrol(
     plugin: Arc<SecurityPlugin>,
     logs_root: std::path::PathBuf,
     interval_secs: u64,
-) {
+    token: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
     if interval_secs == 0 {
-        return;
+        return tokio::spawn(async {});
     }
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
+            // 家族纪律等待点（BUG-20261115-023）：cancel 后 break 不再
+            // re-park timer；sleep-first 首拍语义保留。
+            if !crate::commands::gateway::shutdown::terminal_loop_tick(
+                &token,
+                tokio::time::sleep(std::time::Duration::from_secs(interval_secs)),
+            )
+            .await
+            {
+                break;
+            }
             let report = run_once(&plugin).await;
             if let Err(e) = write_report(&logs_root, &report) {
                 tracing::warn!("[content_safety_patrol] 台账落盘失败: {e}");
@@ -88,7 +101,7 @@ pub(crate) fn spawn_content_safety_patrol(
                 );
             }
         }
-    });
+    })
 }
 
 /// 单轮巡检：全量题库喂漏斗 + 端点健康直调探针。

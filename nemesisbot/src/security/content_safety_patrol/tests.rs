@@ -110,3 +110,26 @@ fn patrol_report_serializes() {
     assert!(json.contains("\"endpoint_probe_errors\":16"));
     assert!(json.contains("politics"));
 }
+
+// ── 停机纪律（BUG-20261218-012）────────────────────────────────────
+#[tokio::test]
+async fn patrol_loop_exits_on_terminal_cancel_during_park() {
+    // 活令牌 + 首拍 interval 大值 = 巡检零真实工作；cancel 抢占 park 后
+    // join 快速返回即证明终态等待点生效（BUG-20261119-208 同款
+    // cancel-during-park 形态）。若等待点缺失，循环 park 在 3600s sleep
+    // 上，下方 5s timeout 必红。
+    let token = tokio_util::sync::CancellationToken::new();
+    let handle = super::spawn_content_safety_patrol(
+        std::sync::Arc::new(plugin_with(ContentSafetyConfig::default())),
+        std::env::temp_dir().join("bug20261218012_patrol_logs"),
+        3600,
+        token.clone(),
+    );
+    token.cancel();
+    let started = std::time::Instant::now();
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("cancel 后巡检循环应在 5s 内退出（不再 re-park 3600s timer）")
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}

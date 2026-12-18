@@ -620,6 +620,9 @@ pub(crate) async fn build_security_plugin_with(
                 Arc::clone(&plugin),
                 common::workspace_path(home).join("logs"),
                 cs.patrol_interval_secs,
+                // BUG-20261218-012：进程终态令牌（gateway/run/acp 退出路径
+                // 统一 cancel）——停机排空窗内巡检循环不再工作。
+                crate::commands::gateway::shutdown::terminal_cancel_token().clone(),
             );
             info!(
                 "[Security] content_safety patrol scheduled (interval={}s)",

@@ -829,7 +829,17 @@ pub(crate) async fn init_post_agent(
                 let reconcile_estop = sweep_task_deps.estop.clone();
                 tokio::spawn(async move {
                     loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                        // BUG-20261218-012：终态令牌等待点（家族纪律
+                        // BUG-20261115-023）——cancel 后 break 不再 re-park
+                        // timer，停机排空窗内不做看板对账写动作。
+                        if !terminal_loop_tick(
+                            terminal_cancel_token(),
+                            tokio::time::sleep(std::time::Duration::from_secs(300)),
+                        )
+                        .await
+                        {
+                            break;
+                        }
                         if reconcile_estop.is_engaged() {
                             continue;
                         }
