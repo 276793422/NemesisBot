@@ -239,6 +239,22 @@ fn test_private_ipv6_rfc6666_discard_only() {
 }
 
 #[test]
+fn test_private_ipv6_rfc3879_site_local_deprecated() {
+    // BUG-20261218-023：site-local fec0::/10（RFC 4291 定义、RFC 3879 废弃
+    // 的「站点内」地址类）——内核仍接受手工配置（WSL ip -6 addr add 实证
+    // scope site 可绑定），此前是唯一未封的内网语义 v6 段。
+    assert!(is_private_ip(&"fec0::1".parse().unwrap()));
+    assert!(is_private_ip(&"fecf:ffff::1".parse().unwrap()));
+    // /10 顶边 feff::（紧贴 ff00::/8 组播下界）仍命中。
+    assert!(is_private_ip(&"feff::1".parse().unwrap()));
+    // /10 外邻接不误伤：febf:: 属 fe80::/10 链路本地段（is_link_local_ip
+    // 单独承担），fe00:: 未分配段，fb00:: 无语义段。
+    assert!(!is_private_ip(&"febf::1".parse().unwrap()));
+    assert!(!is_private_ip(&"fe00::1".parse().unwrap()));
+    assert!(!is_private_ip(&"fb00::1".parse().unwrap()));
+}
+
+#[test]
 fn test_metadata_ipv6() {
     assert!(is_metadata_ip(&"fd00:ec2::254".parse().unwrap()));
     assert!(!is_metadata_ip(&"fd00:ec2::253".parse().unwrap()));

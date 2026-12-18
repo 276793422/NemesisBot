@@ -192,6 +192,14 @@ fn is_private_ipv6(_ip: &Ipv6Addr) -> bool {
         return true;
     }
 
+    // RFC 4291 site-local fec0::/10（RFC 3879 已废弃的「站点内」地址类——
+    // ULA 的前身，语义就是内网段）：内核仍接受手工配置（WSL `ip -6 addr
+    // add fec0::1/10 dev lo` 实证 scope site 可绑定）。与 fe80::/10 链路
+    // 本地段（& 0xffc0 == 0xfe80）按 /10 边界天然互斥（BUG-20261218-023）。
+    if (segments[0] & 0xffc0) == 0xfec0 {
+        return true;
+    }
+
     // RFC 6052 IPv4/IPv6 Translation: 64:ff9b:/96（前两段匹配天然盖住
     // well-known 64:ff9b::/96 与 local-use 64:ff9b:1::/96 两个保留前缀）
     if segments[0] == 0x0064 && segments[1] == 0xff9b {

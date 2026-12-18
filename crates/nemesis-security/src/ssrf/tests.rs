@@ -705,6 +705,20 @@ fn test_check_ip_blocks_6to4_and_documentation_v6() {
 }
 
 #[test]
+fn test_check_ip_blocks_site_local_v6() {
+    // site-local fec0::/10（RFC 3879 废弃的内网语义段）——内核仍接受手工
+    // 配置，必须由 is_private_ipv6 段表显式拦下（BUG-20261218-023 回归锁；
+    // 闸级锁 = URL 形态直查 + IP 直查两臂）。
+    let guard = Guard::new(SsrfConfig::default()).unwrap();
+    assert!(guard.check_ip("fec0::1").is_err());
+    assert!(guard.check_ip("feff::1").is_err());
+    let err = guard
+        .resolve_and_validate("http://[fec0::1]:8080/secret")
+        .unwrap_err();
+    assert!(err.to_string().contains("fec0::1"));
+}
+
+#[test]
 fn test_ssrf_error_variants() {
     let err = SsrfError::PrivateIp("10.0.0.1".to_string());
     assert!(err.to_string().contains("private IP"));
