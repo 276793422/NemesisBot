@@ -1311,15 +1311,19 @@ async fn concurrent_push_failure_accounting_intact() {
 /// 每 tick 单目标恰推 per_target 条（默认 2 条/15s）——全套 T1-T37 期间
 /// B 发件箱积压 324 条，队尾条目 6.5 分钟才推完，240s 测试窗口必败。
 /// 滑动窗口版单次 process_once 持续满载流动直至候选扫完。
-/// 夹具：单目标 60 条积压 + per_target=2 + 快传输（hold=2ms）→ 单次
+/// 夹具：单目标 60 条积压 + per_target=2 + 快传输 → 单次
 /// process_once 全部推完且瞬时并发恰 2；旧版同夹具单次恰推 2 条。
+/// hold=30ms（BUG-20261219-002）：2ms 驻留 << 测试组并行下的调度延迟，
+/// 「瞬时并发恰 2」的峰值观测在整组跑（34 测试同进程并行）下稳定塌成 1
+/// （单跑绿/整组红 4/4 实证）；30ms 与同族峰值断言位点对齐，驻留窗
+/// >> 调度延迟后重叠必然成立，断言语义不变。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn process_once_drains_backlog_in_single_call() {
     let ws = temp_ws("conc-backlog");
     for i in 0..60 {
         make_task_records(&ws, "node-m", &format!("task-{i:03}"), "payload");
     }
-    let pt = ProbeTransport::new(2);
+    let pt = ProbeTransport::new(30); // BUG-20261219-002：hold 窗口须 >> 调度延迟
     let ob = make_probe_outbox(&ws, pt.clone(), 8, 2);
     for i in 0..60 {
         ob.enqueue(&format!("task-{i:03}"), "node-m").unwrap();
