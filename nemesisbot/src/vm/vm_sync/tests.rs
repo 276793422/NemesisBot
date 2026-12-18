@@ -100,11 +100,26 @@ fn filter_host_unrepresentable_moves_unrepresentable_names_out() {
         assert_eq!(report.changed, vec!["src/main.rs".to_string()]);
         assert_eq!(report.deleted, vec!["keep.rs".to_string()]);
     } else {
-        assert_eq!(n, 1, "非 Windows 宿主只剔字面反斜杠（Path 分隔符语义）");
+        assert_eq!(n, 1, "非 Windows 宿主只剔字面反斜杠（全平台一致项）");
         assert_eq!(report.unrepresentable_skipped, vec!["a\\b.rs".to_string()]);
+        // 尾点/尾空格/冒号/保留名都是 Windows-only 拒项（is_host_unrepresentable_rel
+        // 的 bad() 整体 cfg!(windows) 门控）：非 Windows 宿主全部照留。
+        assert_eq!(
+            report.changed,
+            vec![
+                "src/main.rs".to_string(),
+                "README.md.".to_string(),
+                "x.txt:ads".to_string(),
+                "sub/nul.txt".to_string(),
+            ]
+        );
         assert_eq!(
             report.deleted,
-            vec!["gone.md ".to_string(), "keep.rs".to_string()]
+            vec![
+                "gone.md ".to_string(),
+                "keep.rs".to_string(),
+                "README.md.".to_string(),
+            ]
         );
     }
     // 可观测面：报告序列化带 skipped 明细（Dashboard/last_commit.json 消费）。

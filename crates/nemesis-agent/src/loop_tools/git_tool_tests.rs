@@ -613,6 +613,15 @@ async fn stash_roundtrip_and_no_stash_err_unregressed() {
 // 阳性对照：同一夹具下裸 `git`（无加固旗标）三个标记全部出现——夹具确实
 // 上膛，不是「本来就不会执行」的假绿。
 
+/// Linux git 只点火/执行有 exec 位的 hook 与外部程序（Windows git 不要求，
+/// 设位无害）——夹具落盘后统一补 0o755，缺位时阳性对照假红（基线 commit
+/// 反而成功）。
+#[cfg(unix)]
+fn ensure_exec_bit(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// 写一个「只落标记」的 sh 脚本（git 外部程序/hook 的跨平台可执行形态），
 /// 返回 git 配置可用的路径（正斜杠）。
 fn marker_script(dir: &std::path::Path, name: &str) -> String {
@@ -624,6 +633,8 @@ fn marker_script(dir: &std::path::Path, name: &str) -> String {
         format!("#!/bin/sh\necho ran > \"{marker_path}\"\nexit 0\n"),
     )
     .unwrap();
+    #[cfg(unix)]
+    ensure_exec_bit(&script);
     script.to_string_lossy().replace('\\', "/")
 }
 
@@ -765,6 +776,11 @@ async fn write_actions_do_not_run_repo_pre_commit_hook() {
         format!("#!/bin/sh\necho ran > \"{marker_path}\"\nexit 1\n"),
     )
     .unwrap();
+    // Linux git 只点火有 exec 位的 hook（Windows git 不要求，无条件设
+    // 0o755 在 Windows 是 no-op）——缺位时基线 commit 反而成功，阳性
+    // 对照假红。
+    #[cfg(unix)]
+    ensure_exec_bit(&hook.join("pre-commit"));
 
     // 阳性对照：裸 git commit 确实点火（标记出现 + commit 被钩子拦）。
     let plain = |args: &[&str]| {
