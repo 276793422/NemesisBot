@@ -106,6 +106,7 @@ func main() {
 	registry.Register(models.NewTestAIHonest())
 	registry.Register(models.NewTestAIRepeat())
 	registry.Register(models.NewTestAINoRepeat())
+	registry.Register(models.NewTestAIDoom())
 	registry.Register(models.NewTestAISteer())
 	registry.Register(models.NewTestAILoop())
 	registry.Register(models.NewTestAIMem())
