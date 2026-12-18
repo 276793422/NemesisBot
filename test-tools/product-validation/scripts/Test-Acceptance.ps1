@@ -118,6 +118,14 @@ foreach ($c in (Arr $cfg.commands)) {
     try {
         $out = & $c.argv[0] @($c.argv | Select-Object -Skip 1) 2>&1 | ForEach-Object { "$_" }
         $rc = $LASTEXITCODE
+    } catch {
+        # BUG-20261218-030: unresolvable command binary (typo/missing install) throws
+        # CommandNotFoundException — statement-terminating even under EAP=Continue, so
+        # try/finally-only let it abort the whole scan (acceptance.json never written,
+        # later commands and expect_files skipped). Record as a failed command
+        # (rc=127 = conventional not-found) and keep scanning.
+        $out = @("[command-not-executable] " + $_.Exception.Message)
+        $rc = 127
     } finally {
         $ErrorActionPreference = $prevEap
         Pop-Location
@@ -141,7 +149,11 @@ foreach ($f in (Arr $cfg.expect_files)) {
     $ok = Test-Path $fp
     if ($ok) {
         $content = Get-Content -Raw -Encoding UTF8 $fp
-        foreach ($needle in @($f.contains)) { if ($content -notlike "*$needle*") { $ok = $false } }
+        # Arr() like every other config-array consumption point (header note): a
+        # missing "contains" key yields @($null) under PS5.1, and "*$null*" is the
+        # pattern "**" which matches anything — the content check would silently
+        # degrade to an existence check (fail-open).
+        foreach ($needle in (Arr $f.contains)) { if ($content -notlike "*$needle*") { $ok = $false } }
     }
     if (-not $ok) { $filesOk = $false }
     $fileResults += [PSCustomObject]@{ path=$f.path; ok=$ok }

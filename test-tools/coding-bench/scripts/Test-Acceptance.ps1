@@ -118,6 +118,14 @@ foreach ($c in (Arr $cfg.commands)) {
     try {
         $out = & $c.argv[0] @($c.argv | Select-Object -Skip 1) 2>&1 | ForEach-Object { "$_" }
         $rc = $LASTEXITCODE
+    } catch {
+        # BUG-20261218-030: unresolvable command binary (typo/missing install) throws
+        # CommandNotFoundException — statement-terminating even under EAP=Continue, so
+        # try/finally-only let it abort the whole scan (acceptance.json never written,
+        # later commands and expect_files skipped). Record as a failed command
+        # (rc=127 = conventional not-found) and keep scanning.
+        $out = @("[command-not-executable] " + $_.Exception.Message)
+        $rc = 127
     } finally {
         $ErrorActionPreference = $prevEap
         Pop-Location

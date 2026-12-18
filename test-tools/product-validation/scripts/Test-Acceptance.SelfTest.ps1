@@ -36,7 +36,7 @@ function New-CaseRepo {
 
 function Invoke-Case {
     # run Test-Acceptance.ps1 against a hand-built experiment dir; return acceptance.json
-    param([string]$Label, [string]$ExpDir, [string]$TaskId, [string]$AllowedJson, [string]$Expect)
+    param([string]$Label, [string]$ExpDir, [string]$TaskId, [string]$AllowedJson, [string]$Expect, [string]$ConfigJson)
     $taskDir = Join-Path $ExpDir "tasks"
     New-Item -ItemType Directory -Path $taskDir -Force | Out-Null
     # PS5.1 trap: @(ConvertFrom-Json '["src.txt"]') wraps the deserialized array in a
@@ -47,8 +47,12 @@ function Invoke-Case {
         Set-Content -Encoding UTF8 (Join-Path $taskDir "$TaskId.json")
     $evalDir = Join-Path $ExpDir "evaluators\$TaskId"
     New-Item -ItemType Directory -Path $evalDir -Force | Out-Null
-    @{ inject = @(); commands = @(); fail_patterns = @(); runtime_paths = @(); expect_files = @(); require_diff = $false } |
-        ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $evalDir 'config.json')
+    if ($ConfigJson) {
+        Set-Content -Encoding UTF8 (Join-Path $evalDir 'config.json') $ConfigJson
+    } else {
+        @{ inject = @(); commands = @(); fail_patterns = @(); runtime_paths = @(); expect_files = @(); require_diff = $false } |
+            ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $evalDir 'config.json')
+    }
     $runDir = Join-Path $ExpDir "evidence\$TaskId\run1"
     New-Item -ItemType Directory -Path $runDir -Force | Out-Null
     if (-not (Test-Path (Join-Path $runDir 'run.json'))) {
@@ -167,6 +171,37 @@ New-Item -ItemType Directory -Path $runDir -Force | Out-Null
     ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $runDir 'run.json')
 Invoke-Case -Label 'boundary-slash' -ExpDir $exp -TaskId 'selftest' `
     -AllowedJson '["src/"]' -Expect 'pass' | Out-Null
+
+# --- BUG-20261218-030: a command whose binary cannot be resolved must fail THAT
+# command only, not abort the scan. CommandNotFoundException is statement-terminating
+# (EAP=Continue does not stop it); before the fix acceptance.json was never written
+# and all later commands / expect_files were skipped. Pins: rc=127 recorded, later
+# command still ran, expect_files still evaluated, verdict=fail with file present. ---
+$exp = Join-Path $root 'cmd-missing-binary'
+$copy = Join-Path $exp 'copy'
+New-Item -ItemType Directory -Path $exp -Force | Out-Null
+New-CaseRepo -Dir $copy
+Set-Content -Encoding UTF8 (Join-Path $copy 'src.txt') 'edited'
+$base = (git -C $copy rev-list --max-parents=0 HEAD)
+$runDir = Join-Path $exp "evidence\selftest\run1"
+New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+@{ run_copy = $copy; run_status = 'completed'; base_sha = $base } |
+    ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $runDir 'run.json')
+$cfgJson = @'
+{"inject": [], "commands": [
+   {"argv": ["acctest-definitely-missing-binary-xyzq"]},
+   {"argv": ["cmd", "/c", "echo", "suite-ok"]}],
+ "fail_patterns": [], "runtime_paths": [], "require_diff": false,
+ "expect_files": [{"path": "src.txt", "contains": ["edited"]}]}
+'@
+$acc = Invoke-Case -Label 'cmd-missing-binary' -ExpDir $exp -TaskId 'selftest' `
+    -AllowedJson '["src.txt"]' -Expect 'fail' -ConfigJson $cfgJson
+$cr = @($acc.command_results)
+if ($cr.Count -ne 2) { throw "[cmd-missing-binary] expected 2 command_results, got $($cr.Count)" }
+if ($cr[0].rc -ne 127 -or $cr[0].failed -ne $true) { throw "[cmd-missing-binary] first cmd expected rc=127 failed=true, got rc=$($cr[0].rc) failed=$($cr[0].failed)" }
+if ($cr[1].rc -ne 0) { throw "[cmd-missing-binary] second cmd should still have run rc=0, got $($cr[1].rc)" }
+if ($acc.files_ok -ne $true) { throw "[cmd-missing-binary] expect_files should still be evaluated (files_ok=true)" }
+Write-Output "  ok: cmd-missing-binary => scan survived (rc=127 recorded, later cmd ran, expect_files evaluated)"
 
 Write-Output "self-test done: pass=$($script:pass) fail=$($script:fail)"
 if ($script:fail -gt 0) { throw "$($script:fail) case(s) failed" }
