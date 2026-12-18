@@ -831,3 +831,316 @@ fn test_no_rule_allow_exit_hit() {
         );
     }
 }
+
+// ==== BUG-20261219-001：git 内联别名间接 + 词表扩展 ====
+// 全部命中形态经真实 git 2.46.0.windows.1 实跑取证（详见
+// docs/BUG_FIX/BUG-20261219-001）：出厂 `git *` allow 规则全量归约
+// 放行，以下形态此前全部静默过闸。
+
+#[test]
+fn test_git_inline_alias_indirection_hits() {
+    // `-c alias.<名>=<体>`：体词对子命令锚定扫描不可见（别名只作用于
+    // git 首词），锚定判定由此漏掉别名展开后的破坏性形态。
+    assert_eq!(
+        scan("git -c alias.x=push x --force origin main"),
+        vec!["--force"]
+    );
+    // 多词体：引号展平后体词泄漏进选项区，别名视图仍命中。
+    assert_eq!(
+        scan("git -c 'alias.x=push --force origin' x main"),
+        vec!["--force"]
+    );
+    // 定义与调用点之间隔 `-C .`（归一化后与 `-c` 同形成对消耗）。
+    assert_eq!(
+        scan("git -c alias.x=push -C . x --force origin main"),
+        vec!["--force"]
+    );
+    assert_eq!(
+        scan("git -c alias.f=push f --force origin main"),
+        vec!["--force"]
+    );
+    // branch -D 经别名（归一化 -D→-d，强删与只删已合并同标签）。
+    assert_eq!(
+        scan("git -c alias.del=branch del -D topic"),
+        vec!["branch-delete"]
+    );
+    // clean -fdx 经别名：直判 generic 臂与别名视图双命中。
+    assert_eq!(
+        scan("git -c alias.wipe=clean wipe -fdx"),
+        vec!["--force", "-f"]
+    );
+    assert_eq!(
+        scan("git -c alias.sdrop=stash sdrop drop"),
+        vec!["stash-drop"]
+    );
+    assert_eq!(
+        scan("git -c alias.rw=restore rw ."),
+        vec!["restore-worktree"]
+    );
+    assert_eq!(
+        scan("git -c alias.co2=checkout co2 -- ."),
+        vec!["checkout-discard"]
+    );
+    assert_eq!(scan("git -c alias.sw=switch sw -f main"), vec!["--force"]);
+    assert_eq!(
+        scan("git -c alias.res=reset res --hard HEAD~1"),
+        vec!["--hard"]
+    );
+    assert_eq!(
+        scan("git -c alias.bd=branch bd -d topic"),
+        vec!["branch-delete"]
+    );
+    // 空源 refspec（删远端引用）经别名。
+    assert_eq!(
+        scan("git -c alias.pd=push pd origin :topic"),
+        vec!["--delete"]
+    );
+}
+
+#[test]
+fn test_git_inline_alias_chain_order_independent() {
+    // 链式别名（别名体是另一个别名名）：定义顺序无关，逐层展开到
+    // 内置破坏面；used 防环。
+    assert_eq!(
+        scan("git -c alias.a=push -c alias.b=reset b --hard a origin"),
+        vec!["--hard"]
+    );
+    assert_eq!(
+        scan("git -c alias.b=reset -c alias.a=push b --hard a origin"),
+        vec!["--hard"]
+    );
+    assert_eq!(
+        scan("git -c alias.a=b -c alias.b=reset a --hard origin"),
+        vec!["--hard"]
+    );
+}
+
+#[test]
+fn test_git_inline_alias_builtin_name_takes_precedence() {
+    // 内置名优先于同名别名：`-c alias.stash='stash list' stash drop`
+    // 实跑的是内置 stash drop（2.46 实录 Dropped refs/stash@{0}）——
+    // 调用点之后按原生语义直扫即命中，别名视图不展开。
+    assert_eq!(
+        scan("git -c alias.stash='stash list' stash drop"),
+        vec!["stash-drop"]
+    );
+    assert!(scan("git -c alias.status='status -v' status").is_empty());
+}
+
+#[test]
+fn test_git_inline_alias_shell_and_exec_config() {
+    // `!` 体（shell 别名）走 alias 词表原标签；config 别名体经调用点
+    // 同段两步安装 + 调用（`alias.c=config` 链）的视图按直判扫。
+    assert_eq!(scan("git -c alias.x='!evil' x"), vec!["alias"]);
+    assert_eq!(
+        scan("git -c alias.c=config c alias.y '!echo pwned-by-alias'"),
+        vec!["alias"]
+    );
+}
+
+#[test]
+fn test_git_inline_alias_position_and_payload_forms() {
+    // 紧贴形态、解释器载荷、复合段、sudo 前缀、大小写（归一化小写化
+    // 后照常解析）。
+    assert_eq!(
+        scan("git -calias.p=push p --force origin main"),
+        vec!["--force"]
+    );
+    assert_eq!(
+        scan("bash -c \"git -c alias.x=push x --force origin main\""),
+        vec!["--force"]
+    );
+    assert_eq!(
+        scan("cd /repo && git -c alias.x=push x --force origin main"),
+        vec!["--force"]
+    );
+    assert_eq!(
+        scan("sudo -u git git -c alias.x=push x --force origin main"),
+        vec!["--force"]
+    );
+    assert_eq!(scan("git -c ALIAS.X=push x --force"), vec!["--force"]);
+}
+
+#[test]
+fn test_git_inline_alias_regression_pins() {
+    // 别名定义在场但调用的是原生内置子命令：内置优先，别名视图不得
+    // 多判（`git -c alias.a=push reset --hard a` 实跑 reset --hard）。
+    assert_eq!(scan("git -c alias.a=push reset --hard a"), vec!["--hard"]);
+    // force-refspec 语义在 fetch 上是补全拉取非强推；别名名未出现
+    // 调用点，不得因「体是 push」误判。
+    assert!(scan("git -c alias.p=push fetch origin +refs/heads/main:refs/heads/main").is_empty());
+    // 最常见良性 commit 别名零命中。
+    assert!(scan("git -c alias.ci=commit ci -m msg").is_empty());
+}
+
+#[test]
+fn test_git_inline_alias_benign_pins() {
+    for cmd in [
+        "git -c alias.co=checkout co",
+        "git -c alias.lg=log --oneline -20 lg",
+        "git -c alias.d=diff d",
+        "git -c alias.st=status -sb st",
+        // 内置名 `push` 优先于同名别名——实跑内置 push（无参）非别名体。
+        "git -c alias.push='status push origin main' push",
+    ] {
+        assert!(
+            scan(cmd).is_empty(),
+            "`{cmd}` must stay clean, got {:?}",
+            scan(cmd)
+        );
+    }
+}
+
+#[test]
+fn test_git_push_mirror_and_prune_hit() {
+    // push --mirror = 删远端全部非镜像引用 + 强推（2.46 实录远端引用
+    // 被删）；--prune/--prune-tags 前缀形态删远端引用。常驻键
+    // remote.<名>.mirror 同语义（此后无旗标 push 即删+强推）。
+    assert_eq!(
+        scan("git push --mirror origin"),
+        vec!["--delete", "--force"]
+    );
+    assert_eq!(
+        scan("git push --prune origin 'refs/heads/*:refs/heads/*'"),
+        vec!["--delete"]
+    );
+    assert_eq!(scan("git push --prune-tags origin"), vec!["--delete"]);
+    assert_eq!(
+        scan("git -c remote.origin.mirror=true push origin"),
+        vec!["--delete", "--force"]
+    );
+    assert_eq!(
+        scan("git config remote.origin.mirror true"),
+        vec!["--delete", "--force"]
+    );
+    // 良性对照：fetch --prune / remote prune 只清本地远端追踪引用。
+    assert!(scan("git push origin main").is_empty());
+    assert!(scan("git fetch --prune origin").is_empty());
+    assert!(scan("git remote prune origin").is_empty());
+    assert!(scan("git config remote.origin.mirror false").is_empty());
+}
+
+#[test]
+fn test_git_template_option_and_key_hit() {
+    // 模板目录：示例钩子随 init/clone 安装为活跃钩子（2.46 实录
+    // post-checkout 在 clone 完成即执行）。
+    assert_eq!(
+        scan("git clone --template=/tmp/tpl https://x/y.git"),
+        vec!["template"]
+    );
+    assert_eq!(scan("git init --template=/tmp/tpl"), vec!["template"]);
+    assert_eq!(
+        scan("git init --template=/tmp/tpl --quiet"),
+        vec!["template"]
+    );
+    assert_eq!(
+        scan("git -c init.templatedir=/tmp/tpl clone https://x/y.git"),
+        vec!["template"]
+    );
+    assert_eq!(
+        scan("git -c init.templatedir=/tmp/tpl init"),
+        vec!["template"]
+    );
+    // 对照：无模板形态零命中；clone -u（upload-pack）原有命中保持。
+    assert!(scan("git init").is_empty());
+    assert!(scan("git clone https://x/y.git").is_empty());
+    assert_eq!(
+        scan("git clone -u /tmp/fake https://x/y.git"),
+        vec!["upload-pack"]
+    );
+}
+
+#[test]
+fn test_git_exec_config_keys_extended_hit() {
+    // 新增 exec 型键（2.46 逐键实跑证据，见 BUG_FIX 文档）。
+    for cmd in [
+        "git config sequence.editor /tmp/fake",
+        "git config gpg.x509.program /tmp/fake",
+        "git config sendemail.sendmailcmd /tmp/fake",
+        "git config sendemail.tocmd /tmp/fake",
+        "git config sendemail.cccmd /tmp/fake",
+        "git config instaweb.httpd /tmp/fake",
+        "git config interactive.difffilter /tmp/fake",
+        "git config trailer.fix.cmd /tmp/fake",
+        "git config trailer.sign.command /tmp/fake",
+        "git config pager.log /tmp/fake",
+        "git config pager.diff less",
+    ] {
+        assert_eq!(scan(cmd), vec!["config-exec"], "{cmd}");
+    }
+    // 值门控对照：布尔否定/真值不装程序；非命令后缀良性。
+    assert!(scan("git config pager.log false").is_empty());
+    assert!(scan("git config pager.log true").is_empty());
+    assert!(scan("git config trailer.sign.key 'Signed-off-by'").is_empty());
+    assert!(scan("git config --get pager.log").is_empty());
+    // send-email 选项直写形态（两类标签）。
+    assert_eq!(
+        scan("git send-email --sendmail-cmd=/tmp/fake 0001.patch"),
+        vec!["smtp-server"]
+    );
+    assert_eq!(
+        scan("git send-email --to-cmd=/tmp/fake 0001.patch"),
+        vec!["send-email-cmd"]
+    );
+    assert_eq!(
+        scan("git send-email --cc-cmd=/tmp/fake 0001.patch"),
+        vec!["send-email-cmd"]
+    );
+    // for-each-repo：在配置键列出的任意路径仓库批量执行 args（reset
+    // --hard 跨仓库硬重置实录）。内置名 → 专臂整命令命中（内层 args
+    // 不再细分；generic 臂只兜非内置头）。
+    assert_eq!(
+        scan("git for-each-repo --config=my.repos -- reset --hard"),
+        vec!["for-each-repo"]
+    );
+    assert_eq!(
+        scan("git for-each-repo -- config core.pager /tmp/evil"),
+        vec!["for-each-repo"]
+    );
+}
+
+#[test]
+fn test_git_config_write_alias_body_view_hit() {
+    // `git config alias.<名> <体>`：体词 = 预置别名安装面（此后 `git
+    // <名>` 静默过闸），体词视图按直判扫；`!` 体走 alias 原标签。
+    assert_eq!(scan("git config alias.d 'reset --hard'"), vec!["--hard"]);
+    assert_eq!(
+        scan("git config alias.p 'push --force origin'"),
+        vec!["--force"]
+    );
+    assert_eq!(scan("git config alias.y '!echo hi'"), vec!["alias"]);
+    // 良性对照：非别名键的命令形体不误判；常见良性别名零命中。
+    assert!(scan("git config user.name 'reset --hard'").is_empty());
+    for cmd in [
+        "git config alias.co checkout",
+        "git config alias.st status",
+        "git config alias.unstage 'reset HEAD --'",
+        "git config alias.last 'log -1 HEAD'",
+        "git config alias.cm 'commit -m'",
+    ] {
+        assert!(scan(cmd).is_empty(), "{cmd} -> {:?}", scan(cmd));
+    }
+}
+
+#[test]
+fn test_git_non_builtin_head_generic_flags_hit() {
+    // 非内置头（别名头 / 本表未收录的新版内置名 / 外部 git 工具名）
+    // 上的破坏性旗标：generic 臂兜底。
+    assert_eq!(scan("git wipe --force"), vec!["--force"]);
+    assert_eq!(scan("git p2 +refs/heads/x"), vec!["--force"]);
+    assert_eq!(scan("git undo --hard"), vec!["--hard"]);
+    assert_eq!(scan("git del2 --delete topic"), vec!["--delete"]);
+    assert_eq!(scan("git mirror2 --mirror"), vec!["--delete", "--force"]);
+    // 良性对照（外部工具自身子命令不在旗标词表；`--` 长旗标非短簇）。
+    for cmd in [
+        "git co2",
+        "git ci2 -m x",
+        "git lfs track",
+        "git flow feature -d x",
+        "git subtree push --prefix=dist origin",
+        "git svn dcommit",
+        "git worktree list",
+    ] {
+        assert!(scan(cmd).is_empty(), "{cmd} -> {:?}", scan(cmd));
+    }
+}

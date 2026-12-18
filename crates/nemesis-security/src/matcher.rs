@@ -772,7 +772,7 @@ fn scan_family(tokens: &[String], git_only: bool) -> Vec<&'static str> {
     hits
 }
 
-/// git 危险形态判定：`rest` = git 命令词之后的 token 向量。三段口径
+/// git 危险形态判定：`rest` = git 命令词之后的 token 向量。四段口径
 /// 合并，全部**子命令锚定**——先用 [`git_global_scan`] 走完全局选项区
 /// 取子命令，再只看该子命令的参数区（[`sub_args`]，到语句屏障为止）。
 /// 与 git 命令词所在位置无关（任意位置扫描的前提）：
@@ -784,6 +784,11 @@ fn scan_family(tokens: &[String], git_only: bool) -> Vec<&'static str> {
 ///    `git *` allow 规则是全量归约放行，这些形态此前静默过闸；
 /// ③ A1（2026-12-18）：git 不可逆写面——未提交工作区内容/储藏/
 ///    分支引用的一次性销毁，出厂 `git *` allow 规则此前静默放行。
+/// ④ BUG-20261219-001：git 内联别名间接——`-c alias.x=<体>` 的别名
+///    只作用于 git 首词，体词展开后的破坏面对子命令锚定扫描不可见
+///    （出厂 `git *` allow 规则据此静默放行 `git -c alias.x=push x
+///    --force origin main`）；别名视图逐定义重扫（内置名优先 + 链式
+///    展开，见 [`git_alias_forms`]）。
 ///
 /// **子命令锚定**（复核批修正）：动词/旗标在 git 参数区是高频普通词
 /// ——`git commit -m "restore x"`、`git log --grep restore`、`git add
@@ -823,10 +828,19 @@ fn scan_family(tokens: &[String], git_only: bool) -> Vec<&'static str> {
 /// 外的同族破坏面（`tag -d`/`worktree remove --force`/`rebase --abort`
 /// 等长尾）不在此表，属策略清单待定项。
 fn git_dangerous_forms(rest: &[&str]) -> Vec<&'static str> {
-    let mut hits: Vec<&'static str> = Vec::new();
-    hits.extend(git_exec_forms(rest));
-    let (_, sub_idx) = git_global_scan(rest);
-    if let Some(idx) = sub_idx {
+    let scan = git_global_scan(rest);
+    let mut hits = git_direct_forms(rest, &scan);
+    // BUG-20261219-001：内联别名视图（④）——体词展开后的破坏面重扫。
+    hits.extend(git_alias_forms(rest, &scan.aliases));
+    hits
+}
+
+/// 子命令锚定的直判形态（BUG-20261219-001 从 [`git_dangerous_forms`]
+/// 拆出：别名调用点之后就是一条无 `git` 词的命令行，同一套判定复用）。
+/// `scan` = [`git_global_scan`] 走表产物。
+fn git_direct_forms(rest: &[&str], scan: &GitGlobalScan<'_>) -> Vec<&'static str> {
+    let mut hits = git_exec_forms(rest, scan);
+    if let Some(idx) = scan.sub_idx {
         let after = sub_args(rest, idx);
         let has = |f: &str| after.contains(&f);
         let starts = |p: &str| after.iter().any(|t| t.starts_with(p));
@@ -845,6 +859,16 @@ fn git_dangerous_forms(rest: &[&str]) -> Vec<&'static str> {
                     || after.iter().any(|t| t.starts_with('+'))
                 {
                     hits.push("--force");
+                }
+                // BUG-20261219-001：--mirror = 删远端全部非镜像引用 + 强推
+                // （2.46 实录远端引用被删）；--prune/--prune-tags 前缀形态
+                // 删远端引用。
+                if has("--mirror") {
+                    hits.push("--delete");
+                    hits.push("--force");
+                }
+                if starts("--prune") {
+                    hits.push("--delete");
                 }
                 if has("--delete")
                     || has("-d")
@@ -885,6 +909,26 @@ fn git_dangerous_forms(rest: &[&str]) -> Vec<&'static str> {
             "branch" if has("-d") || has("--delete") || cluster('d') => {
                 hits.push("branch-delete");
             }
+            // BUG-20261219-001：非内置头兜底——别名头（`-c alias.x=push x
+            // --force` 的头 `x`）与本表未收录的新版内置名上，破坏性旗标
+            // 照判（词表从紧：长旗标/精确 `-f`/短簇/`+` refspec；`git
+            // subtree push --prefix=dist` 等日常形态零误伤——短簇不认
+            // `--` 长旗标、`-d` 只在 branch/push 专臂认）。
+            _ if !git_is_builtin(rest[idx]) => {
+                if forced || starts("--force") || after.iter().any(|t| t.starts_with('+')) {
+                    hits.push("--force");
+                }
+                if has("--hard") {
+                    hits.push("--hard");
+                }
+                if has("--delete") {
+                    hits.push("--delete");
+                }
+                if has("--mirror") {
+                    hits.push("--delete");
+                    hits.push("--force");
+                }
+            }
             _ => {}
         }
     }
@@ -920,6 +964,315 @@ fn stash_subcommand<'a>(after: &[&'a str]) -> Option<&'a str> {
     None
 }
 
+/// git 内置子命令名（BUG-20261219-001）。`git --list-cmds=builtins,
+/// nohelpers`（2.46.0.windows.1）实测 137 名 + 新版增补 4 名（backfill/
+/// repo/maint/atlas）。用途单一：**内置名优先于同名别名**——别名视图只
+/// 对非内置名展开。本表不直接判危险；漏收新内置名只让该名的别名视图
+/// 多扫一遍（fail-closed 方向）。
+const GIT_BUILTINS: &[&str] = &[
+    "add",
+    "am",
+    "annotate",
+    "apply",
+    "archive",
+    "atlas",
+    "backfill",
+    "bisect",
+    "blame",
+    "branch",
+    "bugreport",
+    "bundle",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "check-mailmap",
+    "check-ref-format",
+    "checkout",
+    "checkout-index",
+    "cherry",
+    "cherry-pick",
+    "clean",
+    "clone",
+    "column",
+    "commit",
+    "commit-graph",
+    "commit-tree",
+    "config",
+    "count-objects",
+    "credential",
+    "credential-cache",
+    "credential-store",
+    "describe",
+    "diagnose",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "difftool",
+    "fast-export",
+    "fast-import",
+    "fetch",
+    "fetch-pack",
+    "fmt-merge-msg",
+    "for-each-ref",
+    "for-each-repo",
+    "format-patch",
+    "fsck",
+    "fsck-objects",
+    "gc",
+    "get-tar-commit-id",
+    "grep",
+    "hash-object",
+    "help",
+    "hook",
+    "index-pack",
+    "init",
+    "init-db",
+    "interpret-trailers",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "mailinfo",
+    "mailsplit",
+    "maint",
+    "maintenance",
+    "merge",
+    "merge-base",
+    "merge-file",
+    "merge-index",
+    "merge-ours",
+    "merge-recursive",
+    "merge-recursive-ours",
+    "merge-recursive-theirs",
+    "merge-subtree",
+    "merge-tree",
+    "mktag",
+    "mktree",
+    "multi-pack-index",
+    "mv",
+    "name-rev",
+    "notes",
+    "pack-objects",
+    "pack-redundant",
+    "pack-refs",
+    "patch-id",
+    "pickaxe",
+    "prune",
+    "prune-packed",
+    "pull",
+    "push",
+    "range-diff",
+    "read-tree",
+    "rebase",
+    "receive-pack",
+    "reflog",
+    "refs",
+    "remote",
+    "remote-ext",
+    "remote-fd",
+    "repack",
+    "replace",
+    "replay",
+    "repo",
+    "rerere",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "revert",
+    "rm",
+    "send-pack",
+    "shortlog",
+    "show",
+    "show-branch",
+    "show-index",
+    "show-ref",
+    "sparse-checkout",
+    "stage",
+    "stash",
+    "status",
+    "stripspace",
+    "switch",
+    "symbolic-ref",
+    "tag",
+    "unpack-file",
+    "unpack-objects",
+    "update-index",
+    "update-ref",
+    "update-server-info",
+    "upload-archive",
+    "upload-pack",
+    "var",
+    "verify-commit",
+    "verify-pack",
+    "verify-tag",
+    "version",
+    "whatchanged",
+    "worktree",
+    "write-tree",
+];
+
+/// 内置名判定（见 [`GIT_BUILTINS`]；token 已小写化）。
+fn git_is_builtin(name: &str) -> bool {
+    GIT_BUILTINS.contains(&name)
+}
+
+/// 内联别名定义（BUG-20261219-001）：`-c alias.<名>=<体>`。`v` = 定义值
+/// token 在段内的下标；`head` = 体首词。
+#[derive(Clone, Copy)]
+struct GitAliasDef<'a> {
+    v: usize,
+    name: &'a str,
+    head: &'a str,
+}
+
+/// [`git_global_scan`] 走表产物：全局选项命中、子命令下标、途经记录的
+/// 内联别名定义（别名视图的原料）。走表行为与旧 `(hits, sub_idx)` 元组
+/// 形态完全一致（BUG-20261219-001：raw 走表改跳转会让 `-c alias.a=push
+/// reset --hard a` 这类「定义在场但跑内置」形态误判）。
+struct GitGlobalScan<'a> {
+    hits: Vec<&'static str>,
+    sub_idx: Option<usize>,
+    aliases: Vec<GitAliasDef<'a>>,
+}
+
+/// `-c` 值的别名定义解析：`alias.<名>=<体>` → `(名, 体首词)`。体空或以
+/// `!` 开头（shell 别名）不进视图展开——后者已由 [`git_exec_config_key`]
+/// 的 alias 臂命中。
+fn inline_alias_def(value: &str) -> Option<(&str, &str)> {
+    let (key, body) = value.split_once('=')?;
+    let name = key.strip_prefix("alias.")?;
+    if name.is_empty() {
+        return None;
+    }
+    let body = body.trim();
+    if body.is_empty() || body.starts_with('!') {
+        return None;
+    }
+    Some((name, body.split_whitespace().next()?))
+}
+
+/// 别名调用点：`from` 起首个等于 `name` 的 token（遇语句屏障即止；
+/// `-c <v>` 成对值位置跳过——那里不会是调用点）。
+fn alias_invocation(rest: &[&str], from: usize, name: &str) -> Option<usize> {
+    let mut i = from;
+    while i < rest.len() {
+        let t = rest[i];
+        if t == STMT_BARRIER {
+            return None;
+        }
+        if t == name {
+            return Some(i);
+        }
+        i += if t == "-c" { 2 } else { 1 };
+    }
+    None
+}
+
+/// 别名体词 = 体首词 ++ 值 token 之后的泄漏词。多词体的引号展平把体词
+/// 摊进选项区，与外层参数的边界静态不可分——除 `-c <v>` 成对外全部收
+/// 进体（fail-closed 超近似）。`stop` = Some(o) 时到调用点 o 为止（顶层
+/// 已定位调用）；None 时到语句屏障/段尾（链式展开：体泄漏词中混着的
+/// 外层词保持超近似）。
+fn alias_body_words<'a>(
+    rest: &[&'a str],
+    d: &GitAliasDef<'a>,
+    stop: Option<usize>,
+) -> Vec<&'a str> {
+    let mut out = vec![d.head];
+    let end = stop.unwrap_or(rest.len());
+    let mut i = d.v + 1;
+    while i < end {
+        let t = rest[i];
+        if t == STMT_BARRIER {
+            break;
+        }
+        if t == "-c" {
+            i += 2;
+            continue;
+        }
+        out.push(t);
+        i += 1;
+    }
+    out
+}
+
+/// 视图组装：体词 ++ 调用点之后的参数（到语句屏障为止）。
+fn compose_view<'a>(body: Vec<&'a str>, tail: &[&'a str]) -> Vec<&'a str> {
+    let tail = tail
+        .split(|t| *t == STMT_BARRIER)
+        .next()
+        .unwrap_or_default();
+    body.into_iter().chain(tail.iter().copied()).collect()
+}
+
+/// 内联别名视图扫描（BUG-20261219-001）。git 别名只作用于首词且内置名
+/// 优先于同名别名，`git -c alias.x=push x --force origin main` 里别名体
+/// 对子命令锚定扫描不可见——出厂 `git *` allow 规则据此静默放行强推/
+/// 硬重置等不可逆写。对每个定义（同名取后定义）：
+/// - 任意名（含内置名）：调用点 o 之后按原生语义直扫 `rest[o..]`——
+///   覆盖内置优先形态（`-c alias.stash='stash list' stash drop` 实跑
+///   内置 stash drop）与 [`GIT_BUILTINS`] 未收录的新版内置名；
+/// - 非内置名：另构造视图 `[体首词] ++ 体泄漏词 ++ rest[o+1..]` 递归扫
+///   （链式别名逐层展开，`used` 防环）。
+fn git_alias_forms<'a>(rest: &[&'a str], defs: &[GitAliasDef<'a>]) -> Vec<&'static str> {
+    let mut hits: Vec<&'static str> = Vec::new();
+    for (di, d) in defs.iter().enumerate() {
+        if defs[di + 1..].iter().any(|e| e.name == d.name) {
+            continue;
+        }
+        let Some(o) = alias_invocation(rest, d.v + 1, d.name) else {
+            continue;
+        };
+        let direct = git_global_scan(&rest[o..]);
+        hits.extend(git_direct_forms(&rest[o..], &direct));
+        if git_is_builtin(d.name) {
+            continue;
+        }
+        let view = compose_view(alias_body_words(rest, d, Some(o)), &rest[o + 1..]);
+        let mut used = vec![di];
+        alias_chain_forms(&view, rest, defs, &mut used, &mut hits);
+    }
+    hits
+}
+
+/// 别名视图递归（BUG-20261219-001）：扫当前视图的直判形态；视图子命令
+/// = 未展开过的内联别名名 → 再展一层。`rest` = 原始段（链式定义体从
+/// 这里取）。
+fn alias_chain_forms<'a>(
+    view: &[&'a str],
+    rest: &[&'a str],
+    defs: &[GitAliasDef<'a>],
+    used: &mut Vec<usize>,
+    hits: &mut Vec<&'static str>,
+) {
+    let scan = git_global_scan(view);
+    hits.extend(git_direct_forms(view, &scan));
+    let Some(idx) = scan.sub_idx else {
+        return;
+    };
+    let name = view[idx];
+    if git_is_builtin(name) {
+        return;
+    }
+    // 同名后定义覆盖先定义（git 语义）；被本链用过即止（防环——定义
+    // 有限，`used` 保证终止）。
+    let Some(di) = defs.iter().rposition(|e| e.name == name) else {
+        return;
+    };
+    if used.contains(&di) {
+        return;
+    }
+    let tail = view[idx + 1..]
+        .split(|t| *t == STMT_BARRIER)
+        .next()
+        .unwrap_or_default();
+    let next = compose_view(alias_body_words(rest, &defs[di], None), tail);
+    used.push(di);
+    alias_chain_forms(&next, rest, defs, used, hits);
+}
+
 /// A2（2026-12-18）：命令里 env 赋值危险键扫描（消费面与
 /// [`scan_dangerous_flags`] 相同——auditor 两个自动放行臂 + 无规则放行
 /// 出口 + command.rs strict 闸）。
@@ -945,12 +1298,17 @@ fn stash_subcommand<'a>(after: &[&'a str]) -> Option<&'a str> {
 /// 空值赋值（`GIT_PAGER=`）不算：不安装任何执行面。
 ///
 /// 词表从紧论证（误拦率）：只收「值 = 可执行路径/参数、由消费程序
-/// **直接 exec**」的键，共 15 键——git 族 8 键（GIT_EXTERNAL_DIFF/
+/// **直接 exec**」的键，共 20 键——git 族 13 键（GIT_EXTERNAL_DIFF/
 /// GIT_PAGER/GIT_EDITOR/GIT_SSH/GIT_SSH_COMMAND/GIT_ASKPASS/
 /// GIT_CONFIG_COUNT（GIT_CONFIG_KEY_n/VALUE_n 家族的开关，无 `-c`
 /// 形态注入 exec 型配置键，与 S31-2 的 `-c`/`config` 扫描互补）/
 /// GIT_ALLOW_PROTOCOL（解锁 ext:: 助手协议——payload 本身由 ext-remote
-/// 臂拦，此键拦「先解锁后用」的分步形态））；loader 注入 2 键
+/// 臂拦，此键拦「先解锁后用」的分步形态）；BUG-20261219-001 增补 5 键
+/// （均 2.46 实跑取证）：GIT_CONFIG_PARAMETERS（`'key=value'` 列表注入，
+/// 含 exec 型键/`!` 别名，绕开 `-c`/COUNT 两闸的同族形态）/GIT_PROXY_
+/// COMMAND（传输代理程序）/GIT_SEQUENCE_EDITOR（rebase -i 序列编辑器）/
+/// GIT_EXEC_PATH（替换 git-* 子命令查找目录）/GIT_TEMPLATE_DIR（init/
+/// clone 模板目录，钩子预热））；loader 注入 2 键
 /// （LD_PRELOAD/DYLD_INSERT_LIBRARIES）；解释器自动执行钩子 5 键
 /// （BASH_ENV（bash 非交互脚本 source）/NODE_OPTIONS（--require 预载）/
 /// PYTHONSTARTUP/RUBYOPT/PERL5OPT）。**不收**：PATH/LD_LIBRARY_PATH/
@@ -972,6 +1330,12 @@ pub fn scan_dangerous_env_assignments(target: &str) -> Vec<&'static str> {
         "GIT_ASKPASS",
         "GIT_CONFIG_COUNT",
         "GIT_ALLOW_PROTOCOL",
+        // BUG-20261219-001 增补（2.46 实跑取证，见函数 doc）。
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_PROXY_COMMAND",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_EXEC_PATH",
+        "GIT_TEMPLATE_DIR",
         "LD_PRELOAD",
         "DYLD_INSERT_LIBRARIES",
         "BASH_ENV",
@@ -1100,6 +1464,17 @@ fn git_exec_config_key(key: &str, value: Option<&str>, hits: &mut Vec<&'static s
         "credential.helper",
         "gpg.program",
         "gpg.ssh.program",
+        // BUG-20261219-001 增补（2.46 实跑取证，见 BUG_FIX 文档）：
+        // 序列编辑器（rebase -i/cherry-pick）、X.509 签名程序（commit -S）、
+        // instaweb 的 httpd、add -p/reset -p 的补丁过滤命令（pty 实测）、
+        // 邮件投递与收件人解析命令。
+        "sequence.editor",
+        "gpg.x509.program",
+        "instaweb.httpd",
+        "interactive.difffilter",
+        "sendemail.sendmailcmd",
+        "sendemail.tocmd",
+        "sendemail.cccmd",
         "uploadpack.packobjectshook",
         "include.path",
         "diff.external",
@@ -1119,6 +1494,14 @@ fn git_exec_config_key(key: &str, value: Option<&str>, hits: &mut Vec<&'static s
         ("credential.", &[".helper"]),
         // 外部浏览器命令（`git web--browse` / `git help --web`）
         ("browser.", &[".cmd", ".path"]),
+        // --trailer 钩子命令（`git commit --trailer fix` 即执行；
+        // BUG-20261219-001，interpret-trailers 同面）。
+        ("trailer.", &[".cmd", ".command"]),
+        // per-命令 pager 覆盖（值门控：false=关、true=默认行为不装程序）。
+        ("pager.", &[""]),
+        // `remote.<名>.mirror`：常驻镜像语义，此后无旗标 push 即删远端
+        // 引用 + 强推（BUG-20261219-001，2.46 实录）。
+        ("remote.", &[".mirror"]),
         ("alias.", &[""]),
     ];
     if key == "core.fsmonitor" {
@@ -1134,6 +1517,12 @@ fn git_exec_config_key(key: &str, value: Option<&str>, hits: &mut Vec<&'static s
     let Some(value) = value else {
         return;
     };
+    if key == "init.templatedir" {
+        // BUG-20261219-001：模板目录——示例钩子随 init/clone 安装为活跃
+        // 钩子（可执行位照抄）。标签与 `--template` 选项同（"template"）。
+        hits.push("template");
+        return;
+    }
     if key == "sendemail.smtpserver" {
         // 值门控：主机名良性；路径形态（`git send-email` 把邮件管道给该
         // 命令，2.46 实测 `--smtp-server=<脚本>` 即执行）。
@@ -1181,6 +1570,20 @@ fn git_exec_config_key(key: &str, value: Option<&str>, hits: &mut Vec<&'static s
                     hits.push("config-exec");
                 }
             }
+            "pager." => {
+                // false = 关、true = 默认行为，都不装程序；其余值 = git
+                // 直接 exec 的分页程序（2.46 pty 实测；非 tty 的 agent exec
+                // 常态下不启动 pager，命中只在终端场景有实际意义——纵深保留）。
+                if !negated && value != "true" {
+                    hits.push("config-exec");
+                }
+            }
+            "remote." => {
+                if !negated {
+                    hits.push("--delete");
+                    hits.push("--force");
+                }
+            }
             _ => hits.push("config-exec"),
         }
         return;
@@ -1220,13 +1623,14 @@ fn git_dash_c_value(value: &str, hits: &mut Vec<&'static str>) {
 
 /// 全局选项区扫描（[`git_exec_forms`] 的前半段，另被 [`git_dangerous_forms`]
 /// 的子命令锚定复用——子命令下标是同一份全局选项消耗表的产物，不另
-/// 写一份走表逻辑）。返回 `(全局选项命中, 子命令下标)`；子命令 = 首个
-/// 不以 `-` 起头的 token（None = 无子命令，`git --version`；遇语句屏障
-/// 即止——本条 git 命令到此为止）。
-fn git_global_scan(rest: &[&str]) -> (Vec<&'static str>, Option<usize>) {
+/// 写一份走表逻辑）。返回走表产物 [`GitGlobalScan`]：命中标签、子命令
+/// 下标（首个不以 `-` 起头的 token；None = 无子命令，`git --version`；
+/// 遇语句屏障即止——本条 git 命令到此为止）与途经记录的内联别名定义。
+fn git_global_scan<'a>(rest: &[&'a str]) -> GitGlobalScan<'a> {
     let mut hits: Vec<&'static str> = Vec::new();
     let mut i = 0usize;
     let mut sub_idx: Option<usize> = None;
+    let mut aliases: Vec<GitAliasDef<'a>> = Vec::new();
     // 全局选项区（首个非 `-` token = 子命令）。逐 token 消耗：值分离形态
     // （`-C <path>`）消耗两个 token，防止值 token 被误认子命令。
     while i < rest.len() {
@@ -1242,11 +1646,23 @@ fn git_global_scan(rest: &[&str]) -> (Vec<&'static str>, Option<usize>) {
             // 段已小写化：`-c <k=v>`（配置注入）与 `-C <path>`（换目录）同形。
             if let Some(v) = rest.get(i + 1) {
                 git_dash_c_value(v, &mut hits);
+                // BUG-20261219-001：别名定义在册（视图展开的原料；raw
+                // 走表行为不变）。
+                if let Some((name, head)) = inline_alias_def(v) {
+                    aliases.push(GitAliasDef {
+                        v: i + 1,
+                        name,
+                        head,
+                    });
+                }
             }
             i += 2;
         } else if t.len() > 2 && t.starts_with("-c") {
             // 紧贴形态 `-ckey=value` / `-C<path>`
             git_dash_c_value(&t[2..], &mut hits);
+            if let Some((name, head)) = inline_alias_def(&t[2..]) {
+                aliases.push(GitAliasDef { v: i, name, head });
+            }
             i += 1;
         } else if t.starts_with("--config-env") {
             hits.push("config-env");
@@ -1297,7 +1713,11 @@ fn git_global_scan(rest: &[&str]) -> (Vec<&'static str>, Option<usize>) {
             i += 1;
         }
     }
-    (hits, sub_idx)
+    GitGlobalScan {
+        hits,
+        sub_idx,
+        aliases,
+    }
 }
 
 /// git 代码执行形态扫描（S31-2/B48 git 安全面，2026-12-18）。
@@ -1330,6 +1750,16 @@ fn git_global_scan(rest: &[&str]) -> (Vec<&'static str>, Option<usize>) {
 ///   `push --receive-pack=`/`--exec=`、
 ///   `fetch/pull/ls-remote/clone/remote/archive --upload-pack=`/
 ///   `-u`/`--remote-exec=`。
+/// - 子命令级扩展（BUG-20261219-001，2.46 实跑取证）：`for-each-repo`
+///   （配置键列出的仓库批量执行 args，跨仓库硬重置实录）；`send-email
+///   --to-cmd/--cc-cmd`（收件人解析外部命令）与 `--sendmail-cmd`；
+///   `clone/init --template=`（模板目录钩子预热）；`remote --mirror`
+///   （镜像语义 = 删远端引用 + 强推，同 `remote.<名>.mirror` 配置键）。
+/// - 内联别名视图：`-c alias.<名>=<体>` 定义后调用名 = 体命令在
+///   外层参数上执行（`git -c alias.wipe=push wipe --force origin main`
+///   出厂 `git *` allow 规则静默放行强推）——展开逻辑见
+///   [`git_alias_forms`]，`config` 写入臂对 `alias.<名> <体>` 位置对
+///   形态做同面检查（C2）。
 ///
 /// 消费点与 [`scan_dangerous_flags`] 相同（两个自动放行臂）——命中 =
 /// 降级弹卡 + 审计 `flag_hit=`，不拦截。词表从紧论证：全部命中项都执行
@@ -1352,10 +1782,10 @@ fn git_global_scan(rest: &[&str]) -> (Vec<&'static str>, Option<usize>) {
 ///
 /// 结构：全局选项区走表在 [`git_global_scan`]（返回子命令下标），本函数
 /// 在其后判子命令级形态 + `ext::` 任意位置兜底。`rest` = git 命令词之后
-/// 的 token 向量。
-fn git_exec_forms(rest: &[&str]) -> Vec<&'static str> {
-    let (mut hits, sub_idx) = git_global_scan(rest);
-    if let Some(idx) = sub_idx {
+/// 的 token 向量；`scan` = 该走表产物（命中与别名定义直接取用，不重走）。
+fn git_exec_forms(rest: &[&str], scan: &GitGlobalScan<'_>) -> Vec<&'static str> {
+    let mut hits = scan.hits.clone();
+    if let Some(idx) = scan.sub_idx {
         let sub = rest[idx];
         let after = sub_args(rest, idx);
         let has = |f: &str| after.contains(&f);
@@ -1373,9 +1803,21 @@ fn git_exec_forms(rest: &[&str]) -> Vec<&'static str> {
             "web--browse" => hits.push("web-browse"),
             "help" if has("--web") || has("-w") => hits.push("web-browse"),
             // `--smtp-server=<路径>` = 把邮件管道给该命令（同实测）。
-            "send-email" if starts("--smtp-server") => hits.push("smtp-server"),
+            // BUG-20261219-001：--sendmail-cmd 同管道面；--to-cmd/--cc-cmd
+            // 以外部命令解析收件人（2.46 实跑取证）。
+            "send-email" => {
+                if starts("--smtp-server") || starts("--sendmail-cmd") {
+                    hits.push("smtp-server");
+                }
+                if starts("--to-cmd") || starts("--cc-cmd") {
+                    hits.push("send-email-cmd");
+                }
+            }
             "submodule" if has("foreach") => hits.push("submodule-foreach"),
             "hook" if has("run") => hits.push("hook-run"),
+            // BUG-20261219-001：在配置键列出的任意路径仓库批量执行 args
+            // （跨仓库 reset --hard 实录）——整命令弹卡，内层 args 不再细分。
+            "for-each-repo" => hits.push("for-each-repo"),
             "config" => {
                 // 不安装执行面的形态跳过：只读（--get/--list/-l…——
                 // `git config --get core.sshcommand` 是无害读取）与纯移除
@@ -1411,16 +1853,31 @@ fn git_exec_forms(rest: &[&str]) -> Vec<&'static str> {
                         // 让给选项 token 而整体漏扫。`git config alias.x
                         // '!cmd'` 归一化剥引号后值是独立 token，同臂覆盖；
                         // `k=v` 连写形态 git 报错不落盘，照扫（多扫无害）。
-                        let (key, eq_value) = match a.split_once('=') {
-                            Some((k, v)) => (k, Some(v)),
-                            None => (
-                                *a,
-                                after[ai + 1..]
+                        let (key, eq_value, value_idx) = match a.split_once('=') {
+                            Some((k, v)) => (k, Some(v), None),
+                            None => {
+                                let vi = after[ai + 1..]
                                     .iter()
-                                    .copied()
-                                    .find(|v| !v.starts_with('-')),
-                            ),
+                                    .position(|v| !v.starts_with('-'))
+                                    .map(|p| ai + 1 + p);
+                                (*a, vi.map(|p| after[p]), vi)
+                            }
                         };
+                        // BUG-20261219-001（C2）：`config alias.<名> <体>`
+                        // 位置对 = 预置别名安装面（此后 `git <名>` 静默过
+                        // 闸）——体词起按直判扫；`!` 体由
+                        // [`git_exec_config_key`] 的 alias 臂原标签命中。
+                        if let Some(vi) = value_idx
+                            && let Some(name) = key.strip_prefix("alias.")
+                            && !name.is_empty()
+                            && !after[vi].starts_with('!')
+                        {
+                            let body: Vec<&str> = std::iter::once(after[vi])
+                                .chain(after[vi + 1..].iter().copied())
+                                .collect();
+                            let body_scan = git_global_scan(&body);
+                            hits.extend(git_direct_forms(&body, &body_scan));
+                        }
                         git_exec_config_key(key, eq_value, &mut hits);
                     }
                 }
@@ -1439,6 +1896,19 @@ fn git_exec_forms(rest: &[&str]) -> Vec<&'static str> {
                 hits.push("upload-pack")
             }
             _ => {}
+        }
+        // BUG-20261219-001：模板目录（示例钩子随 init/clone 安装为活跃
+        // 钩子，2.46 实录 post-checkout 在 clone 完成即执行）与 remote
+        // 镜像语义（此后无旗标 push 即删远端引用 + 强推；--mirror=fetch
+        // 只装 force-fetch refspec，与 fetch force-refspec 口径一致不命
+        // 中）。match 后追加而非入臂——避免与 upload-pack 臂互斥吞掉组
+        // 合形态的命中。
+        if matches!(sub, "clone" | "init" | "init-db") && starts("--template") {
+            hits.push("template");
+        }
+        if sub == "remote" && starts("--mirror") && !starts("--mirror=fetch") {
+            hits.push("--delete");
+            hits.push("--force");
         }
     }
     if rest.iter().any(|t| t.starts_with("ext::")) {

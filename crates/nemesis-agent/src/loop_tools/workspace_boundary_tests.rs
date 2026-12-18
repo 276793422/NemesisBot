@@ -1336,3 +1336,17 @@ fn git_tree_case_variant_is_distinct_dir_on_unix() {
     .unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(windows)]
+#[test]
+fn git_tree_dotted_suffix_form_resolves_to_git_denied() {
+    // `.git.` 尾点形态（BUG-20261219-001 横向排查钉）：NTFS 落盘剥尾点
+    // = 同一目录；canonicalize 归一后按实际组件判，仍落 .git 内部树。
+    let root = temp_dir("git7");
+    std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
+    let target = format!("{}\\.git.\\hooks\\pre-commit", root.display());
+    let err = validate_workspace_path(&target, &boundary(&root, false), FenceOpFamily::WriteDelete)
+        .unwrap_err();
+    assert!(err.contains(".git tree"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}

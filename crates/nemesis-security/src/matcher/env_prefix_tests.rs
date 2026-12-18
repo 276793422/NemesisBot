@@ -249,3 +249,41 @@ fn test_no_env_assignment_no_hit() {
     assert!(scan("").is_empty());
     assert!(scan("taskkill /F /IM x.exe").is_empty());
 }
+
+#[test]
+fn test_git_env_exec_keys_extended_hit() {
+    // BUG-20261219-001 增补 5 键（2.46 实跑证据：CONFIG_PARAMETERS 注入
+    // 'alias.x=!fake'；PROXY_COMMAND 传输代理；SEQUENCE_EDITOR 序列编辑
+    // 器；EXEC_PATH 替换 git-* 子命令查找目录；TEMPLATE_DIR 钩子预热）。
+    assert_eq!(
+        scan("GIT_CONFIG_PARAMETERS=\"'alias.x=!fake'\" git x"),
+        vec!["GIT_CONFIG_PARAMETERS"]
+    );
+    assert_eq!(
+        scan("GIT_PROXY_COMMAND=/tmp/fake git fetch origin"),
+        vec!["GIT_PROXY_COMMAND"]
+    );
+    assert_eq!(
+        scan("GIT_SEQUENCE_EDITOR=/tmp/fake git rebase -i main"),
+        vec!["GIT_SEQUENCE_EDITOR"]
+    );
+    assert_eq!(
+        scan("GIT_EXEC_PATH=/tmp/fake git fetch origin"),
+        vec!["GIT_EXEC_PATH"]
+    );
+    assert_eq!(
+        scan("GIT_TEMPLATE_DIR=/tmp/fake git clone https://x/y.git"),
+        vec!["GIT_TEMPLATE_DIR"]
+    );
+    // 任意位置口径覆盖：sudo 前缀后与解释器载荷里。
+    assert_eq!(
+        scan("sudo GIT_PROXY_COMMAND=/tmp/fake git fetch origin"),
+        vec!["GIT_PROXY_COMMAND"]
+    );
+    assert_eq!(
+        scan("bash -c \"export GIT_PROXY_COMMAND=/tmp/fake; git fetch origin\""),
+        vec!["GIT_PROXY_COMMAND"]
+    );
+    // 空值不装执行面（既有口径）。
+    assert!(scan("GIT_EXEC_PATH= git fetch origin").is_empty());
+}

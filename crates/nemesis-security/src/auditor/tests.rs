@@ -2491,6 +2491,76 @@ fn a2_env_prefix_blocks_rule_allow_arm() {
 }
 
 #[test]
+fn git_alias_and_extended_exec_block_rule_allow_arm() {
+    // BUG-20261219-001：git 内联别名间接（`-c alias.x=<体>` 的体对子命令
+    // 锚定扫描不可见）与新增 exec 型配置键 / env 键——出厂 `git *` allow
+    // 规则此前对这些形态静默放行，必须降级人工卡。
+    let config = AuditorConfig {
+        enabled: true,
+        default_action: "deny".to_string(),
+        ..Default::default()
+    };
+    let auditor = SecurityAuditor::new(config);
+    auditor.set_rules(OperationType::ProcessExec, vec![rule("git *", "allow")]);
+
+    // 良性对照（别名视角下零误伤）。
+    for (i, cmd) in [
+        "git status",
+        "git push origin main",
+        "git -c core.quotepath=false status",
+        "git config user.name bob",
+        "git -c alias.co=checkout co feature-x",
+        "git fetch --prune origin",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, err, _) = auditor.request_permission(&exec_request(&format!("gab{i}"), cmd));
+        assert!(allowed, "daily `{cmd}` must stay auto-allowed: {err:?}");
+    }
+
+    for (i, cmd) in [
+        "git -c alias.x=push x --force origin main",
+        "git -c alias.stash='stash list' stash drop",
+        "git push --mirror origin",
+        "git clone --template=/tmp/tpl https://x/y.git",
+        "git config remote.origin.mirror true",
+        "git for-each-repo --config=my.repos -- reset --hard",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, err, _) = auditor.request_permission(&exec_request(&format!("gae{i}"), cmd));
+        assert!(
+            !allowed,
+            "alias/exec form `{cmd}` must not be auto-allowed by `git *`"
+        );
+        assert!(
+            err.as_ref().is_some_and(|e| e.contains("flag_hit")),
+            "reason 必须带 flag_hit 供审计检索: {err:?}"
+        );
+    }
+
+    for (i, cmd) in [
+        "GIT_PROXY_COMMAND=/tmp/fake git fetch origin",
+        "GIT_TEMPLATE_DIR=/tmp/fake git clone https://x/y.git",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, err, _) = auditor.request_permission(&exec_request(&format!("gae2{i}"), cmd));
+        assert!(
+            !allowed,
+            "env-inject `{cmd}` must not be auto-allowed by `git *`"
+        );
+        assert!(
+            err.as_ref().is_some_and(|e| e.contains("env_hit")),
+            "reason 必须带 env_hit 供审计检索: {err:?}"
+        );
+    }
+}
+
+#[test]
 fn benign_interpreter_payload_falls_through_to_allow() {
     // 良性载荷不误伤：无 deny/ask 命中、无危险结构 → 外层 allow 生效。
     let auditor = auditor_with_rules(OperationType::ProcessExec, vec![rule("python *", "allow")]);
