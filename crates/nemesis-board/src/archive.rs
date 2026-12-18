@@ -122,6 +122,15 @@ pub fn resolve_project_directory(
     project_name: &str,
     existing: &[PathBuf],
 ) -> Result<PathBuf, String> {
+    // 对称归一（BUG-20261218-015）：existing 是 create_project 落库的原始
+    // 字符串，与候选侧 canonical（8.3 展开+剥 verbatim）形态分叉会让组件级
+    // 比较恒 miss，重叠预检漏判（真实事故面：本机/CI %TEMP% 用户组件
+    // LOCALA~1/RUNNER~1 短名）。入口归一一次，Some 重叠循环与 None
+    // 自动分配（default_directory 契约「canonical 形态集合」）两臂同吃。
+    let existing: Vec<PathBuf> = existing
+        .iter()
+        .map(|e| nemesis_path::canonicalize_for_compare(e))
+        .collect();
     let path = match requested.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             let p = PathBuf::from(raw);
@@ -154,7 +163,7 @@ pub fn resolve_project_directory(
                     workspace.display()
                 ));
             }
-            for e in existing {
+            for e in &existing {
                 if canonical == *e || canonical.starts_with(e) || e.starts_with(&canonical) {
                     return Err(format!(
                         "项目目录与其他项目目录重叠（拒绝）：{} ↔ {}",
@@ -165,7 +174,7 @@ pub fn resolve_project_directory(
             }
             p
         }
-        None => default_directory(workspace, project_name, existing)?,
+        None => default_directory(workspace, project_name, &existing)?,
     };
     if path.exists() && !path.is_dir() {
         return Err(format!(

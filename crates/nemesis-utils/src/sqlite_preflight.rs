@@ -355,8 +355,13 @@ pub fn open_sqlite_store(
             }
         }
     }
-    conn.pragma_update(None, "user_version", spec.schema_version)
-        .map_err(|e| format!("Failed to set schema version: {e}"))?;
+    // 条件盖章（BUG-20261218-014）：链实际推进过（或全新库）才写版本号，
+    // 已对齐库重开不再无条件重写页 1（脏 mtime + 无谓拿写锁）；
+    // taskstore migrate() 同族先例见 BUG-20261212-048「同守卫的另一半」。
+    if current_version != spec.schema_version {
+        conn.pragma_update(None, "user_version", spec.schema_version)
+            .map_err(|e| format!("Failed to set schema version: {e}"))?;
+    }
 
     Ok(conn)
 }

@@ -181,6 +181,25 @@ fn resolve_rejects_existing_project_overlap() {
 }
 
 #[test]
+#[cfg(windows)]
+fn resolve_rejects_overlap_with_raw_form_existing() {
+    // BUG-20261218-015：existing 是落库原始字符串形态（大小写/8.3 短名
+    // 变体），不得因形态分叉漏判重叠——比较前两侧都须 canonicalize_for_compare。
+    // 大小写变体在每台 Windows 上都确定性触发（Path 比较字节敏感，而
+    // canonicalize 折到盘上真名），不依赖本机 %TEMP% 短名注册状态。
+    let ws = temp_root("res_peer_raw");
+    let other = temp_root("res_peer_raw_other");
+    std::fs::create_dir_all(&other).unwrap();
+    let raw_variant: std::path::PathBuf = other.to_string_lossy().to_uppercase().as_str().into();
+    let existing = vec![raw_variant];
+    let err =
+        resolve_project_directory(Some(&other.to_string_lossy()), &ws, "p", &existing).unwrap_err();
+    assert!(err.contains("其他项目目录重叠"), "{err}");
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+#[test]
 fn resolve_auto_allocates_and_creates_dir() {
     let ws = temp_root("res_auto");
     // requested = None → 自动分配 + mkdir + 返回 canonical 显示路径。

@@ -258,6 +258,28 @@ fn open_sqlite_store_idempotent_second_open() {
 }
 
 #[test]
+fn open_sqlite_store_aligned_reopen_commits_nothing() {
+    // BUG-20261218-014：已对齐库重开零提交——旧链末无条件版本戳每次
+    // 开库都写页 1（脏 mtime + 拿写锁）。持外部连接读 data_version：
+    // 重开连接若有过提交，该值必然前进（SQLite 语义，无需 sleep）。
+    let dir = tempfile::tempdir().unwrap();
+    let p = temp_db(dir.path(), "facade_noop_reopen");
+    drop(open_sqlite_store(&p, &facade_spec(), &[]).unwrap());
+    let watcher = rusqlite::Connection::open(&p).unwrap();
+    let baseline: i64 = watcher
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap();
+    drop(open_sqlite_store(&p, &facade_spec(), &[]).unwrap());
+    let after: i64 = watcher
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        baseline, after,
+        "已对齐重开必须零提交（无条件盖章会写页 1）"
+    );
+}
+
+#[test]
 fn open_sqlite_store_rejects_foreign_header() {
     let dir = tempfile::tempdir().unwrap();
     let p = temp_db(dir.path(), "facade_foreign");
