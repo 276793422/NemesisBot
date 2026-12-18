@@ -731,6 +731,8 @@ fn extract_tar_to_host_refuses_backslash_named_entry() {
 }
 
 /// 递归列出目录下全部条目（`/` 分隔相对路径，排序）——宿主状态前后对照。
+/// BUG-20261218-021：唯一调用者在 `#[cfg(windows)]` 测试内，同门防 Linux dead_code。
+#[cfg(windows)]
 fn list_tree(root: &std::path::Path) -> Vec<String> {
     fn walk(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<String>) {
         let Ok(rd) = std::fs::read_dir(dir) else {
