@@ -74,6 +74,10 @@ if git rev-parse --short HEAD >/dev/null 2>&1; then
     GIT_COMMIT="$(git rev-parse --short HEAD)"
 fi
 
+# BUG-20261218-016: forward the tag version into the binary (same as
+# build-linux.sh BUG-20261212-043 — absent export = package version fallback).
+export NEMESISBOT_VERSION="$VERSION"
+
 RUSTC_VERSION="$(rustc --version 2>/dev/null || echo "unknown")"
 
 echo "============================================"
@@ -160,7 +164,9 @@ echo ""
 echo "[Step 3/5] Building release..."
 START_TIME=$SECONDS
 
-if ! cargo build --release 2>&1; then
+# git-https: libgit2 TLS 传输（board 档案 git 交付/repo_sync https 远端；
+# 走系统 OpenSSL，与 build-linux.sh 同款，BUG-20261218-016）
+if ! cargo build --release --features git-https 2>&1; then
     echo ""
     echo "[ERROR] Build failed!"
     exit 1

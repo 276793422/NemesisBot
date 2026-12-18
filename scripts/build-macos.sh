@@ -73,6 +73,10 @@ if git rev-parse --short HEAD >/dev/null 2>&1; then
     GIT_COMMIT="$(git rev-parse --short HEAD)"
 fi
 
+# BUG-20261218-016: forward the tag version into the binary (same as
+# build-linux.sh BUG-20261212-043 — absent export = package version fallback).
+export NEMESISBOT_VERSION="$VERSION"
+
 # 编译期价目表内嵌：值随构建变化 → 绕开 target 缓存强制 build.rs 重跑
 # （下载 LiteLLM 最新表内嵌；失败自动快照兜底，见 nemesis-data/build.rs）
 export NEMESIS_PRICES_REFRESH="${GIT_COMMIT}_$(date +%s)"
@@ -173,7 +177,9 @@ echo ""
 echo "[Step 3/5] Building release (nemesisbot only, skipping test-tools)..."
 START_TIME=$SECONDS
 
-if ! cargo build --release -p nemesisbot 2>&1; then
+# git-https: libgit2 TLS 传输（board 档案 git 交付/repo_sync https 远端；
+# macOS 走系统 SecureTransport，与 build-linux.sh 同款，BUG-20261218-016）
+if ! cargo build --release -p nemesisbot --features git-https 2>&1; then
     echo ""
     echo "[ERROR] Build failed!"
     exit 1
