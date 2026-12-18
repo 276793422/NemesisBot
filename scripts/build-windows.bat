@@ -31,10 +31,11 @@ REM                           enabled, default off; absent = mail honestly
 REM                           disabled)
 REM     plugins_wasm\        (WASM plugin payload dir, preset empty + README;
 REM                           installed plugins land here, NOT loaded by default)
-REM     tests\
+REM     tests\               (cargo members always; Go test tools when built)
 REM       cluster-test.exe
 REM       integration-test.exe
-REM       mcp-server.exe
+REM       testaiserver.exe      (Go: test-tools\TestAIServer, optional)
+REM       mcp-test-server.exe   (Go: test-tools\mcp\server, optional)
 
 REM Switch to project root (parent of scripts/)
 cd /d "%~dp0\.."
@@ -768,12 +769,28 @@ if exist "target\target_windows\plugins\plugin-mail\release\plugin_mail.dll" (
 )
 
 REM Copy test-tools binaries to bin\bin_windows\tests\
+REM BUG-20261218-031: the old loop listed ai-server.exe/mcp-server.exe -- names
+REM with zero producers repo-wide (TestAIServer / test-tools\mcp are Go projects;
+REM real artifacts: testaiserver.exe / mcp-test-server.exe). Cargo members copy
+REM from the cargo target dir; Go artifacts copy-if-present + honest SKIP.
 if not exist "bin\bin_windows\tests" mkdir "bin\bin_windows\tests"
-for %%e in (ai-server.exe cluster-test.exe integration-test.exe mcp-server.exe) do (
+for %%e in (cluster-test.exe integration-test.exe) do (
     if exist "target\target_windows\release\%%e" (
         copy /y "target\target_windows\release\%%e" "bin\bin_windows\tests\" >nul 2>&1
         set /a COPIED+=1
     )
+)
+if exist "test-tools\TestAIServer\testaiserver.exe" (
+    copy /y "test-tools\TestAIServer\testaiserver.exe" "bin\bin_windows\tests\" >nul 2>&1
+    set /a COPIED+=1
+) else (
+    echo   SKIP testaiserver.exe not built ^(Go: cd test-tools\TestAIServer ^&^& go build -o testaiserver.exe^)
+)
+if exist "test-tools\mcp\server\mcp-test-server.exe" (
+    copy /y "test-tools\mcp\server\mcp-test-server.exe" "bin\bin_windows\tests\" >nul 2>&1
+    set /a COPIED+=1
+) else (
+    echo   SKIP mcp-test-server.exe not built ^(Go: cd test-tools\mcp\server ^&^& go build -o mcp-test-server.exe main.go^)
 )
 
 echo   OK Copied !COPIED! file^(s^) to bin\bin_windows\

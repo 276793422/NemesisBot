@@ -25,8 +25,9 @@ REM   bin\bin_android\
 REM     arm64-v8a\
 REM       nemesisbot
 REM       plugins\
-REM         libplugin_ui.so
-REM         libplugin_onnx.so
+REM         libplugin_ui.so / libplugin_onnx.so  (only if pre-built externally;
+REM                               this script builds no desktop plugin, absent =
+REM                               feature honestly unavailable)
 REM         libplugin_roaming.so  (QUIC relay server + rendezvous registry; QUIC plugin
 REM                                M1 - iroh stack lives here, host zero increment;
 REM                                absent = relay/roaming honestly degraded)
@@ -298,7 +299,10 @@ echo [Step 5/5] Copying to bin\bin_android\%TARGET_ARCH%\...
 set BIN_DIR=bin\bin_android\%TARGET_ARCH%
 if not exist "%BIN_DIR%" mkdir "%BIN_DIR%"
 if not exist "%BIN_DIR%\plugins" mkdir "%BIN_DIR%\plugins"
-if not exist "%BIN_DIR%\tests" mkdir "%BIN_DIR%\tests"
+REM BUG-20261218-031: dropped the dead test-tools lane (tests\ mkdir + copy loop
+REM over cluster-test/integration-test/mcp-server) -- this script builds only
+REM -p nemesisbot for the android target, so none of those binaries ever existed
+REM and tests\ shipped permanently empty.
 
 set COPIED=0
 
@@ -329,14 +333,6 @@ if exist "target\target_android\plugins\plugin-roaming\%RUST_TARGET%\release\lib
     echo   OK libplugin_roaming.so copied
 ) else (
     echo   WARN libplugin_roaming.so not found ^(QUIC relay/roaming unavailable^)
-)
-
-REM Copy test-tools binaries
-for %%e in (cluster-test integration-test mcp-server) do (
-    if exist "%RELEASE_DIR%\%%e" (
-        copy /y "%RELEASE_DIR%\%%e" "%BIN_DIR%\tests\" >nul 2>&1
-        set /a COPIED+=1
-    )
 )
 
 echo   OK Copied !COPIED! file^(s^) to %BIN_DIR%\
