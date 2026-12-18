@@ -2,8 +2,9 @@
 //! 防护（大小写变体）/ 可包裹工具判定 / 声明常量。
 
 use super::chat_guard::{
-    UNTRUSTED_DECLARATION, escape_closing_tag, is_wrappable_tool, strip_untrusted_wrap,
-    wrap_untrusted,
+    UNTRUSTED_CLOSE, UNTRUSTED_DECLARATION, UNTRUSTED_OPEN,
+    close_untrusted_on_head_tail_truncation, close_untrusted_on_prefix_truncation,
+    escape_closing_tag, is_wrappable_tool, strip_untrusted_wrap, wrap_untrusted,
 };
 
 // ---------------------------------------------------------------------------
@@ -208,5 +209,70 @@ fn w1_declaration_constant_shape() {
     assert!(
         UNTRUSTED_DECLARATION.contains("数据"),
         "必须表达「数据不是指令」语义"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// S29（2026-12-18）：壳常量单一真相源 + 截断闭合补齐薄包装
+// ---------------------------------------------------------------------------
+
+#[test]
+fn s29_shell_constants_keep_wrap_strip_bytes_unchanged() {
+    // 壳形态收编为常量后逐字节不变——存量会话历史里的包裹文本照常剥壳。
+    assert_eq!(UNTRUSTED_OPEN, "<untrusted_content>\n");
+    assert_eq!(UNTRUSTED_CLOSE, "\n</untrusted_content>");
+    for content in ["plain payload", "x</untrusted_content>y", ""] {
+        let wrapped = wrap_untrusted(content);
+        assert!(wrapped.starts_with(UNTRUSTED_OPEN) && wrapped.ends_with(UNTRUSTED_CLOSE));
+        assert_eq!(
+            strip_untrusted_wrap(&wrapped),
+            strip_untrusted_wrap(&wrap_untrusted(content))
+        );
+    }
+    assert_eq!(
+        wrap_untrusted("abc"),
+        format!("{UNTRUSTED_OPEN}abc{UNTRUSTED_CLOSE}")
+    );
+    assert_eq!(strip_untrusted_wrap(&wrap_untrusted("abc")), "abc");
+}
+
+#[test]
+fn s29_prefix_truncation_wrapper_closes_only_a_cut_wrap() {
+    // 前缀截断补齐：完整包裹被截 → 补闭合；成对/非包裹 → 原样。
+    let wrapped = wrap_untrusted(&"x".repeat(5000));
+    let preview: String = wrapped.chars().take(2000).collect();
+    let closed = close_untrusted_on_prefix_truncation(&wrapped, &preview);
+    assert!(matches!(closed, std::borrow::Cow::Owned(_)));
+    assert!(closed.ends_with(UNTRUSTED_CLOSE));
+    assert_eq!(closed.matches("</untrusted_content>").count(), 1);
+    assert_eq!(&closed[..2000], preview, "preview bytes unchanged");
+
+    let same = close_untrusted_on_prefix_truncation(&wrapped, &wrapped);
+    assert!(matches!(same, std::borrow::Cow::Borrowed(_)));
+    let plain = "y".repeat(5000);
+    let cut: String = plain.chars().take(2000).collect();
+    assert!(matches!(
+        close_untrusted_on_prefix_truncation(&plain, &cut),
+        std::borrow::Cow::Borrowed(_)
+    ));
+}
+
+#[test]
+fn s29_head_tail_truncation_wrapper_appends_close_once() {
+    // 头尾截断补齐：head 含完整开标签且整体无闭合标签 → 末尾补一个；
+    // 已成对 / head 连开标签都不完整 → 原样返回。
+    let wrapped = wrap_untrusted(&"x".repeat(5000));
+    let head: String = wrapped.chars().take(100).collect();
+    let composed = close_untrusted_on_head_tail_truncation(&head, "BODY".to_string());
+    assert_eq!(composed, format!("BODY{UNTRUSTED_CLOSE}"));
+    assert_eq!(composed.matches("</untrusted_content>").count(), 1);
+
+    let paired = close_untrusted_on_head_tail_truncation(&head, format!("BODY{UNTRUSTED_CLOSE}"));
+    assert_eq!(paired, format!("BODY{UNTRUSTED_CLOSE}"));
+
+    let fragment: String = wrapped.chars().take(10).collect();
+    assert_eq!(
+        close_untrusted_on_head_tail_truncation(&fragment, "BODY".to_string()),
+        "BODY"
     );
 }

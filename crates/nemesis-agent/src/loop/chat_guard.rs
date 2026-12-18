@@ -37,11 +37,20 @@ pub(crate) fn escape_closing_tag(content: &str) -> String {
     nemesis_utils::sanitize::escape_closing_tag(content, "untrusted_content")
 }
 
+/// #46 壳形态单一真相源：包裹（[`wrap_untrusted`]）、剥壳
+/// （[`strip_untrusted_wrap`]）、截断补闭合（[`close_untrusted_on_prefix_truncation`]
+/// / [`close_untrusted_on_head_tail_truncation`]）三方共用——壳格式变
+/// 四处一起变。裸标签（不含换行）供 contains 判定。
+pub(crate) const UNTRUSTED_OPEN: &str = "<untrusted_content>\n";
+pub(crate) const UNTRUSTED_CLOSE: &str = "\n</untrusted_content>";
+const UNTRUSTED_BARE_OPEN: &str = "<untrusted_content>";
+const UNTRUSTED_BARE_CLOSE: &str = "</untrusted_content>";
+
 /// #46：包裹入口——`<untrusted_content>` 标记 + 内容 + 闭合标签，内容侧
 /// 先过闭合标签逃逸防护。
 pub(crate) fn wrap_untrusted(content: &str) -> String {
     format!(
-        "<untrusted_content>\n{}\n</untrusted_content>",
+        "{UNTRUSTED_OPEN}{}{UNTRUSTED_CLOSE}",
         escape_closing_tag(content)
     )
 }
@@ -55,15 +64,52 @@ pub(crate) fn wrap_untrusted(content: &str) -> String {
 /// 返回值——治理面要原始载荷，剥壳必须与包裹同源（壳格式变两处一起
 /// 变）。不要在调用方手搓 strip_prefix/strip_suffix。
 pub fn strip_untrusted_wrap(content: &str) -> &str {
-    const OPEN: &str = "<untrusted_content>\n";
-    const CLOSE: &str = "\n</untrusted_content>";
-    let Some(inner) = content.strip_prefix(OPEN) else {
+    let Some(inner) = content.strip_prefix(UNTRUSTED_OPEN) else {
         return content;
     };
-    let Some(inner) = inner.strip_suffix(CLOSE) else {
+    let Some(inner) = inner.strip_suffix(UNTRUSTED_CLOSE) else {
         return content;
     };
     inner
+}
+
+/// #46 包裹的**前缀截断**闭合补齐（治理面，2026-12-18 三方巡检自查
+/// S29）。消费点 = spill 预览（`spill::spill_tool_result` 的
+/// take(SPILL_PREVIEW_CHARS)）：包裹结果 ≥65536 字符落盘时，开标签在预览
+/// 内、闭合标签在被截掉的尾部——预览 + 定位符是「开标签无闭合」形态，
+/// 其后的定位符与后续对话在标记语义上都落进未闭合的外部数据区。
+///
+/// 判定与返回见
+/// [`nemesis_utils::sanitize::close_tag_on_prefix_truncation`]（通用纯
+/// 函数，本壳只钉 untrusted 标签字面量）。spill 文件本体写全量（成对），
+/// 不经本函数。
+pub(crate) fn close_untrusted_on_prefix_truncation<'a>(
+    original: &'a str,
+    truncated: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    nemesis_utils::sanitize::close_tag_on_prefix_truncation(
+        original,
+        truncated,
+        UNTRUSTED_OPEN,
+        UNTRUSTED_CLOSE,
+    )
+}
+
+/// #46 包裹的**头尾截断**闭合补齐（治理面，S29 同批）。消费点 = prune
+/// （`prune::prune_impl` 的 head + 省略标记 + tail）：输出是原文首部与
+/// 尾部的拼接，不是前缀形态，不走通用前缀函数。缺省预算（头尾各 3600）
+/// 与一切实用 cap 下 tail 恒含闭合标签（成对，本函数原样返回）；仅
+/// `agents.tool_result_cap` 缩到极小（<296）使头尾预算收缩到装不下闭
+/// 合标签时，head 含完整开标签而整体输出不含闭合标签 → 末尾补闭合。
+///
+/// `head` 不含完整开标签（预算连开标签都装不下、只剩残片）时不补——
+/// 补出来是「有闭无开」，不解决任何边界问题。
+pub(crate) fn close_untrusted_on_head_tail_truncation(head: &str, composed: String) -> String {
+    let mut composed = composed;
+    if head.contains(UNTRUSTED_BARE_OPEN) && !composed.contains(UNTRUSTED_BARE_CLOSE) {
+        composed.push_str(UNTRUSTED_CLOSE);
+    }
+    composed
 }
 
 /// #46：边界声明——build_messages 快照区注入（`security.untrusted_wrap`

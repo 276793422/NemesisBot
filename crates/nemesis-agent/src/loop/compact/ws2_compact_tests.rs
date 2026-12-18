@@ -2,7 +2,7 @@
 //!
 //! -token 预算尾巴（`token_budget_boundary` + fresh-read 配置 +
 //!   `maybe_update_summary` 接线 + 0=旧按条数回退 + tool 对安全）；
-//! -六节 schema 指令/解析/回退 + UPDATE 迭代语义（前缀形状不破）；
+//! -七节 schema 指令/解析/回退 + UPDATE 迭代语义（前缀形状不破）；
 //! -文件操作台账聚合/注入/累积/上限。
 //!
 //! 独立测试文件（生产文件只保留声明行，仓库 2026-08-25 纪律）。本文件自建
@@ -121,9 +121,9 @@ impl LlmProvider for OnceProvider {
     }
 }
 
-/// 六节 schema 合法回复（可带前导客套话）。
+/// 七节 schema 合法回复（可带前导客套话）。
 fn schema_reply() -> String {
-    "## Goal\n实现登录功能\n## Constraints\n（无）\n## Progress\n完成一半\n## Decisions\n用 OAuth\n## Files\n（无）\n## Next Steps\n继续联调\n".to_string()
+    "## Goal\n实现登录功能\n## Constraints\n（无）\n## Progress\n完成一半\n## Decisions\n用 OAuth\n## Files\n（无）\n## Key Results\n（无）\n## Next Steps\n继续联调\n".to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -330,17 +330,17 @@ async fn p5_maybe_update_summary_token_budget_tail() {
 // 结构化 schema + UPDATE 迭代
 // ---------------------------------------------------------------------------
 
-/// schema 解析：六节齐 → Some（剥前导客套）；缺一节 / 无标题 → None。
+/// schema 解析：七节齐 → Some（剥前导客套）；缺一节 / 无标题 → None。
 #[test]
 fn p6_parse_structured_summary_valid_and_fallback() {
     let reply = format!("好的，以下是摘要：\n{}", schema_reply());
-    let parsed = parse_structured_summary(&reply).expect("六节齐 → Some");
+    let parsed = parse_structured_summary(&reply).expect("七节齐 → Some");
     assert!(parsed.starts_with("## Goal"), "从首个 schema 标题截起");
     assert!(!parsed.contains("好的"), "前导客套剥离");
     assert!(parsed.ends_with("继续联调"));
 
     // 缺一节 → None（调用方回退自由文本）。
-    let missing = "## Goal\ng\n## Constraints\nc\n## Progress\np\n## Decisions\nd\n## Files\nf\n";
+    let missing = "## Goal\ng\n## Constraints\nc\n## Progress\np\n## Decisions\nd\n## Files\nf\n## Key Results\nkr\n";
     assert_eq!(parse_structured_summary(missing), None);
     // 纯自由文本 → None。
     assert_eq!(parse_structured_summary("plain text"), None);
@@ -350,11 +350,13 @@ fn p6_parse_structured_summary_valid_and_fallback() {
 #[test]
 fn p6_build_summary_instruction_fresh_vs_update() {
     let empty: Vec<FileOp> = Vec::new();
+    let no_exec: Vec<String> = Vec::new();
 
     let fresh = build_summary_instruction(&SummaryUpdate {
         existing: "",
         new_segment_turns: 0,
         ledger: &empty,
+        exec_ledger: &no_exec,
     });
     assert!(fresh.contains("简明摘要"));
     for s in SUMMARY_SCHEMA_SECTIONS {
@@ -367,6 +369,7 @@ fn p6_build_summary_instruction_fresh_vs_update() {
         existing: "OLD SUMMARY",
         new_segment_turns: 7,
         ledger: &empty,
+        exec_ledger: &no_exec,
     });
     assert!(update.contains("UPDATE"), "迭代语义标记");
     assert!(update.contains("约 7 条"), "新增段条数告知模型");
@@ -380,9 +383,13 @@ fn p6_build_summary_instruction_fresh_vs_update() {
             path: "/a.rs".to_string(),
             kind: "write",
         }],
+        exec_ledger: &["cargo test".to_string()],
     });
     assert!(with_ledger.contains(FILE_LEDGER_HEADING));
     assert!(with_ledger.contains("- [write] /a.rs"));
+    // B51：命令台账块与 Key Results 配套句同现。
+    assert!(with_ledger.contains(EXEC_LEDGER_HEADING));
+    assert!(with_ledger.contains("- cargo test"));
 }
 
 /// UPDATE 走线：existing 非空 → 尾部指令携带旧摘要 + 新增条数；schema 回复
@@ -458,7 +465,7 @@ async fn p6_schema_failure_falls_back_to_free_text() {
     assert_eq!(out.summary, "plain free-form summary");
 
     // 收尾函数直测：无台账无省略 → 原样。
-    assert_eq!(finalize_summary_text("free", &[], false), "free");
+    assert_eq!(finalize_summary_text("free", &[], &[], false), "free");
 }
 
 // ---------------------------------------------------------------------------
@@ -668,8 +675,110 @@ fn p7_ledger_section_cap_and_no_duplicate() {
 
     // finalize：摘要已含台账标题 → 不二次追加。
     let reply_with_ledger = format!("{}\n- [write] /a.rs", FILE_LEDGER_HEADING);
-    let done = finalize_summary_text(&reply_with_ledger, &ledger, false);
+    let done = finalize_summary_text(&reply_with_ledger, &ledger, &[], false);
     assert_eq!(done.matches(FILE_LEDGER_HEADING).count(), 1);
+}
+
+/// B51 命令台账：提取复用 checks_capture（exec=command 原文 / run_checks=
+/// scope/filter 渲染）；非检查类工具 / 空 command / 坏 JSON 不入账；
+/// 完全相同命令去重保首现；节渲染超上限截断 + 注记；finalize 按标题
+/// 去重兜底；压缩产物端到端含命令台账节。
+#[test]
+fn p8_exec_ledger_extract_dedup_and_cap() {
+    let msgs = vec![
+        turn("system", "s"),
+        assistant_tool_call("exec", r#"{"command":"cargo test -p nemesis-agent"}"#),
+        assistant_tool_call("exec", r#"{"command":"cargo fmt --all --check"}"#),
+        // run_checks：scope/filter 渲染形态（与 checks 交付证据同源）。
+        assistant_tool_call("run_checks", r#"{"scope":"all"}"#),
+        assistant_tool_call("run_checks", r#"{"scope":"changed","filter":"*.rs"}"#),
+        // 完全相同命令去重（构建/测试循环高频重复）。
+        assistant_tool_call("exec", r#"{"command":"cargo test -p nemesis-agent"}"#),
+        // 忽略面：非检查类工具 / 空 command / 坏 JSON / 非 assistant 轮。
+        assistant_tool_call("write_file", r#"{"path":"/a.rs"}"#),
+        assistant_tool_call("exec", r#"{"command":"  "}"#),
+        assistant_tool_call("exec", "not-json"),
+        {
+            let mut u = turn("user", "hi");
+            u.tool_calls = vec![crate::types::ToolCallInfo {
+                id: "tc-user".to_string(),
+                name: "exec".to_string(),
+                arguments: r#"{"command":"should-not-count"}"#.to_string(),
+            }];
+            u
+        },
+    ];
+    let refs: Vec<&crate::types::ConversationTurn> = msgs.iter().collect();
+    let exec = collect_exec_ledger(&refs);
+    assert_eq!(
+        exec,
+        vec![
+            "cargo test -p nemesis-agent".to_string(),
+            "cargo fmt --all --check".to_string(),
+            "run_checks scope=all".to_string(),
+            "run_checks scope=changed filter=*.rs".to_string(),
+        ]
+    );
+
+    // 节渲染：空 → None；超上限截断 + 诚实注记。
+    assert_eq!(format_exec_ledger_section(&[]), None);
+    let big: Vec<String> = (0..25).map(|i| format!("cmd{i}")).collect();
+    let section = format_exec_ledger_section(&big).unwrap();
+    assert!(section.contains("- cmd19"));
+    assert!(!section.contains("cmd20"), "超上限截断");
+    assert!(section.contains("（另有 5 条已执行命令未逐一列出）"));
+
+    // finalize：摘要已含命令台账标题 → 不二次追加。
+    let reply_with_exec = format!("{}\n- cargo test", EXEC_LEDGER_HEADING);
+    let done = finalize_summary_text(&reply_with_exec, &[], &exec, false);
+    assert_eq!(done.matches(EXEC_LEDGER_HEADING).count(), 1);
+    // 两类台账并存：文件在前、命令在后，互不挤掉。
+    let both = finalize_summary_text(
+        "plain summary",
+        &[FileOp {
+            path: "/a.rs".to_string(),
+            kind: "write",
+        }],
+        &exec,
+        false,
+    );
+    let f = both.find(FILE_LEDGER_HEADING).unwrap();
+    let e = both.find(EXEC_LEDGER_HEADING).unwrap();
+    assert!(f < e, "文件台账先于命令台账");
+}
+
+/// B51 端到端：覆盖段带 exec 调用 → 摘要产物含命令台账节（宿主追加守卫，
+/// 不依赖模型自觉）。
+#[tokio::test]
+async fn p8_summary_contains_exec_ledger_section() {
+    let provider = CaptureProvider::new("plain summary");
+    let msgs = [
+        turn("system", "SYS"),
+        turn("user", "run the tests"),
+        assistant_tool_call("exec", r#"{"command":"cargo test"}"#),
+        turn("user", "thanks"),
+    ];
+    let refs: Vec<&crate::types::ConversationTurn> = msgs.iter().collect();
+    let out = summarize_prefix_owned(
+        &refs,
+        "",
+        0,
+        32_000,
+        true,
+        true,
+        false,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await
+    .expect("free-text 回退不是 None");
+    assert!(
+        out.summary.contains(EXEC_LEDGER_HEADING) && out.summary.contains("- cargo test"),
+        "压缩产物必须含命令台账节：{}",
+        out.summary
+    );
 }
 
 // ---------------------------------------------------------------------------

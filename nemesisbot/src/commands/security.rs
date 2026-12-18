@@ -667,30 +667,36 @@ fn cmd_rules_test(
     // 匹配语义（process 类走命令归一化 + 锚定命令匹配；其余走路径
     // 通配匹配）。无命中落 default_action。CMD-12 同款 + 复检批桶语义：
     // deny/ask = 任一段命中即拦（另并整串锚定兜底）；allow = 全部段
-    // 命中才放；段先剥 env 前缀再匹配（与归约端同语义）。
+    // 命中才放；段先剥透明前缀（env 赋值 + 透传包装器，与归约端同一
+    // 判定核心）再匹配，透明/原样双形态（显式包装头规则照常生效）。
     // 闭环-13：exec 段准备/桶匹配消费
-    // `matcher:{exec_rule_segments, exec_rule_bucket_match}`，路径臂消费
+    // `matcher::{exec_rule_prepare, exec_rule_bucket_match}`，路径臂消费
     // `matcher::match_path_rule`（[`preview_path_match`] 薄委托）——两臂
     // 与 auditor 执行管线同一真相源（此前是字节级双拷贝，漂移即预览与
     // 真实判定分叉）。
     // 诚实边界：本预览**不含**解释器内层载荷扫描（auditor 内层载荷扫描的
     // glob_contains + 危险结构词表第二道）——`security rules test` 对
     // `python -c "os.system('rm -rf /')"` 可能显示无命中，运行时仍会被
-    // 内层扫描拦下；预览偏松方向，结论以运行时审计为准。
+    // 内层扫描拦下；预览偏松方向，结论以运行时审计为准。放行臂与无规则
+    // 出口的 flag/env 二次校验已同源（见下方 `second_check` / 出口校验）。
     let is_command_op = rule_type == "process";
     // BUG-20261116-037：network 族与运行时 auditor 同源消费
     // `matcher::match_network_rule`（URL host 归位 + 整串兜底）——此前
     // 预览走路径通配语义（`preview_path_match`），同一批网络规则在预览
     // 与运行时是两种语义（闭环-13 单一真相源缺口）。
     let is_network_op = rule_type == "network";
+    // 命令行 op（exec/spawn）：不透明包装闸与放行臂二次校验只对它们
+    // 生效（kill/suspend 的 target 是 PID 非命令行，与运行时同界）。
+    let is_exec_or_spawn = matches!(operation, "exec" | "spawn");
+    // 段准备产物：三遍扫、不透明闸、放行臂二次校验共用一次。
+    let exec_segs = is_command_op.then(|| nemesis_security::matcher::exec_rule_prepare(target));
     let pattern_matches = |bucket: &str, pattern: &str| -> bool {
-        if is_command_op {
-            let segs = nemesis_security::matcher::exec_rule_segments(target);
+        if let Some(segs) = exec_segs.as_ref() {
             nemesis_security::matcher::exec_rule_bucket_match(
                 bucket,
                 pattern,
                 &nemesis_security::matcher::normalize_exec_command(target),
-                &segs,
+                segs,
             )
         } else if is_network_op {
             nemesis_security::matcher::match_network_rule(pattern, target)
@@ -741,55 +747,143 @@ fn cmd_rules_test(
         }
     }
 
-    match matched {
+    // 放行出口二次校验（复核批，2026-12-18）——与运行时 auditor 同序：
+    // 不透明包装闸 → 敏感 flag → 危险 env 键 → 命令替换。此前预览只带
+    // flag 一道且无命中臂不读 `exec_unknown_policy`，同一命令在预览与
+    // 运行时是两种结论（闭环-13 单一真相源缺口的 CLI 侧）。
+    let opaque_reason = "opaque wrapper (透传包装器选项不可解析，内层命令静态不可见，需要人工确认)";
+    let second_check = |pattern: &str| -> Option<(&'static str, String)> {
+        if !is_exec_or_spawn {
+            return None;
+        }
+        if exec_segs.as_ref().is_some_and(|s| s.has_opaque) {
+            return Some(("ASK", opaque_reason.to_string()));
+        }
+        let flags = nemesis_security::matcher::scan_dangerous_flags(target);
+        if !flags.is_empty() {
+            return Some((
+                "ASK",
+                format!(
+                    "sensitive flag_hit={} behind allow rule `{}` (需要重新确认)",
+                    flags.join(","),
+                    pattern
+                ),
+            ));
+        }
+        let env_keys = nemesis_security::matcher::scan_dangerous_env_assignments(target);
+        if !env_keys.is_empty() {
+            return Some((
+                "ASK",
+                format!(
+                    "sensitive env_hit={} behind allow rule `{}` (env 赋值注入执行面，需要重新确认)",
+                    env_keys.join(","),
+                    pattern
+                ),
+            ));
+        }
+        if nemesis_security::matcher::has_command_substitution(target)
+            && !pattern.contains("$(")
+            && !pattern.contains('`')
+        {
+            return Some((
+                "ASK",
+                format!(
+                    "command substitution behind allow rule `{}` (动态构造命令静态不可解析，需要人工确认)",
+                    pattern
+                ),
+            ));
+        }
+        None
+    };
+    // 无规则放行出口二次校验（复核批）：运行时 auditor 的出口闸同源
+    // （`matcher::no_rule_allow_exit_hit`——git 族 + 危险 env 键）。
+    let exit_check = |via: &str| -> Option<String> {
+        if !is_exec_or_spawn {
+            return None;
+        }
+        nemesis_security::matcher::no_rule_allow_exit_hit(target, via).map(|(_, reason)| reason)
+    };
+
+    let action_label = |action: &str| match action {
+        "allow" | "allowed" => ("ALLOWED", "allowed"),
+        "ask" | "require_approval" => ("ASK", "requires approval"),
+        _ => ("DENIED", "denied"),
+    };
+    let (icon, reason): (&'static str, String) = match matched {
         Some((i, pattern, action)) => {
-            // 敏感 flag 放行臂二次校验：allow 命中后与 auditor 同源
-            // 跑扫描（预览与运行时判定不分叉—— 教训）。命中显示
-            // ASK + flag_hit，与运行时降级弹卡一致。
-            let flags = if (action == "allow" || action == "allowed") && is_command_op {
-                let segs = nemesis_security::matcher::exec_rule_segments(target);
-                nemesis_security::matcher::scan_dangerous_flags(&segs)
+            println!("  Matched rule [{}]: {} -> {}", i, pattern, action);
+            let (icon, label) = action_label(&action);
+            let downgraded = if action == "allow" || action == "allowed" {
+                second_check(&pattern)
             } else {
-                Vec::new()
+                None
             };
-            if !flags.is_empty() {
-                println!("  Matched rule [{}]: {} -> {}", i, pattern, action);
-                println!();
-                println!("  Result:  ASK");
-                println!(
-                    "  Reason:  sensitive flag_hit={} behind allow rule (需要重新确认)",
-                    flags.join(",")
-                );
-            } else {
-                let (icon, label) = match action.as_str() {
-                    "allow" | "allowed" => ("ALLOWED", "allowed"),
-                    "ask" | "require_approval" => ("ASK", "requires approval"),
-                    _ => ("DENIED", "denied"),
-                };
-                println!("  Matched rule [{}]: {} -> {}", i, pattern, action);
-                println!();
-                println!("  Result:  {}", icon);
-                println!("  Reason:  Matched rule ({})", label);
-            }
+            downgraded.unwrap_or_else(|| (icon, format!("Matched rule ({})", label)))
         }
         None => {
-            let default_action = cfg
-                .get("default_action")
-                .and_then(|v| v.as_str())
-                .unwrap_or("deny");
-            let (icon, label) = match default_action {
-                "allow" | "allowed" => ("ALLOWED", "allowed"),
-                "ask" | "require_approval" => ("ASK", "requires approval"),
-                _ => ("DENIED", "denied"),
+            // exec/spawn 无命中：运行时先过不透明包装闸（位置在 allow 遍
+            // 之前），再落 `exec_unknown_policy`（键缺席或值非法 = 落
+            // default_action，与 security_setup「键存在才注入」同语义）。
+            let opaque = is_exec_or_spawn && exec_segs.as_ref().is_some_and(|s| s.has_opaque);
+            let unknown_policy = if is_exec_or_spawn {
+                cfg.get("exec_unknown_policy")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_lowercase)
+                    .filter(|p| matches!(p.as_str(), "allow" | "ask" | "deny"))
+            } else {
+                None
             };
-            println!("  Result:  {}", icon);
-            println!(
-                "  Reason:  No rule matched; default_action={} ({}) applies",
-                default_action, label
-            );
+            if opaque {
+                ("ASK", opaque_reason.to_string())
+            } else if let Some(policy) = unknown_policy {
+                // 出口闸先于放行（allow 臂）：命中 = 降级 ASK，其余姿态
+                // （ask/deny）不经过出口闸，与运行时同序。
+                let exit_hit = if policy == "allow" {
+                    exit_check(&format!("exec_unknown_policy={policy}"))
+                } else {
+                    None
+                };
+                match exit_hit {
+                    Some(reason) => ("ASK", reason),
+                    None => {
+                        let (icon, label) = action_label(&policy);
+                        (
+                            icon,
+                            format!(
+                                "No rule matched; exec_unknown_policy={policy} ({label}) applies"
+                            ),
+                        )
+                    }
+                }
+            } else {
+                let default_action = cfg
+                    .get("default_action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("deny");
+                let exit_hit = if matches!(default_action, "allow" | "allowed") {
+                    exit_check(&format!("default_action={default_action}"))
+                } else {
+                    None
+                };
+                match exit_hit {
+                    Some(reason) => ("ASK", reason),
+                    None => {
+                        let (icon, label) = action_label(default_action);
+                        (
+                            icon,
+                            format!(
+                                "No rule matched; default_action={default_action} ({label}) applies"
+                            ),
+                        )
+                    }
+                }
+            }
         }
-    }
+    };
 
+    println!();
+    println!("  Result:  {}", icon);
+    println!("  Reason:  {}", reason);
     println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
     Ok(())
 }

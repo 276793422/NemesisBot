@@ -6078,7 +6078,7 @@ async fn test_summarize_prefix_reuse_true_keeps_g1_shape() {
     assert_eq!(msgs[1].role, "user");
     assert_eq!(msgs[1].content, "question one");
     assert_eq!(msgs[2].role, "assistant");
-    // ...trailing instruction as the final user message（六节 schema
+    // ...trailing instruction as the final user message（七节 schema
     // 指令——merge 后 loop 侧摘要指令由 build_summary_instruction 单源构建）。
     assert_eq!(msgs.last().unwrap().role, "user");
     assert!(msgs.last().unwrap().content.contains("## Goal"));
@@ -9228,7 +9228,7 @@ async fn test_summarize_multipart_batch_is_prefix_subset() {
     assert!(p1.last().unwrap().content.contains("摘要"));
     assert_eq!(p2.last().unwrap().role, "user");
     // The merge call is a plain user message (no system) — merge has no
-    // prefix to reuse（合并提示：两段编号 + 六节 schema 后缀）.
+    // prefix to reuse（合并提示：两段编号 + 七节 schema 后缀）.
     let merge = &requests[2];
     assert_eq!(merge.len(), 1);
     assert_eq!(merge[0].role, "user");

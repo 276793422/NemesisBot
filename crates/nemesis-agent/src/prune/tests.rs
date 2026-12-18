@@ -244,3 +244,84 @@ fn b30_default_cap_byte_identical_to_legacy_for_deeply_oversized() {
         "cap=8000 对 8001..=8192 灰区必须裁（预期行为变化）"
     );
 }
+
+// ---------------------------------------------------------------------------
+// S29（2026-12-18）：头尾截断下的 #46 untrusted 包裹闭合
+// ---------------------------------------------------------------------------
+
+/// 缺省预算（头尾各 3600）：tail 恒含闭合标签，输出原样成对——既有形态
+/// 逐字节不变（head 原样在前、tail 原样在后、闭合标签只有一个）。
+#[test]
+fn s29_prune_default_budget_keeps_wrap_paired_unchanged() {
+    use crate::r#loop::chat_guard::wrap_untrusted;
+
+    let wrapped = wrap_untrusted(&"x".repeat(20_000));
+    let out = prune_tool_result(&wrapped, "web_fetch", false).expect("must prune");
+    let head: String = wrapped.chars().take(3600).collect();
+    let tail: String = wrapped
+        .chars()
+        .skip(wrapped.chars().count() - 3600)
+        .collect();
+    assert!(out.starts_with(&head), "head unchanged");
+    assert!(
+        out.ends_with(&tail),
+        "tail (with the closing tag) unchanged"
+    );
+    assert_eq!(
+        out.matches("</untrusted_content>").count(),
+        1,
+        "no extra closing tag appended: {out}"
+    );
+}
+
+/// 极小 cap（294/295：头尾预算 19 字符——装得下开标签、装不下闭合标签）
+/// 才补闭合；实用 cap（tail 装得下闭合标签）不追加。
+#[test]
+fn s29_prune_tiny_cap_closes_cut_wrap() {
+    use crate::r#loop::chat_guard::wrap_untrusted;
+
+    let wrapped = wrap_untrusted(&"x".repeat(1000));
+    for cap in [294usize, 295] {
+        let out =
+            prune_tool_result_with_cap(&wrapped, "web_fetch", false, cap).expect("must prune");
+        assert!(
+            out.starts_with("<untrusted_content>"),
+            "cap {cap}: head keeps the open tag, got: {out}"
+        );
+        assert!(
+            out.ends_with("\n</untrusted_content>"),
+            "cap {cap}: closing tag must be appended, got: {out}"
+        );
+        assert_eq!(
+            out.matches("</untrusted_content>").count(),
+            1,
+            "cap {cap}: exactly one closing tag"
+        );
+    }
+    // 实用 cap：tail 自带闭合标签，不追加第二个。
+    let out = prune_tool_result_with_cap(&wrapped, "web_fetch", false, 300).expect("must prune");
+    assert!(out.ends_with("\n</untrusted_content>"));
+    assert_eq!(out.matches("</untrusted_content>").count(), 1);
+}
+
+/// 不补的形态：非包裹结果不凭空造标签；cap 连开标签都装不下（293：
+/// 头尾预算 18 字符）时不造「有闭无开」。
+#[test]
+fn s29_prune_tiny_cap_gains_no_tag_without_full_open_tag() {
+    use crate::r#loop::chat_guard::wrap_untrusted;
+
+    let out =
+        prune_tool_result_with_cap(&"y".repeat(1000), "exec", false, 294).expect("must prune");
+    assert!(
+        !out.contains("untrusted_content"),
+        "plain result stays plain: {out}"
+    );
+
+    let wrapped = wrap_untrusted(&"x".repeat(1000));
+    let out = prune_tool_result_with_cap(&wrapped, "web_fetch", false, 293).expect("must prune");
+    assert!(
+        !out.contains("</untrusted_content>"),
+        "no closing tag without a full open tag: {out}"
+    );
+    assert!(!out.contains("<untrusted_content>"));
+}

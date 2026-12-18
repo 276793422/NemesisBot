@@ -86,12 +86,12 @@ fn extract_interpreter_payloads_full_path_interpreter_hits_wrappers() {
 // ---------------------------------------------------------------------------
 
 fn deny_match(pattern: &str, target: &str) -> bool {
-    let segs = exec_rule_segments(target);
+    let segs = exec_rule_prepare(target);
     exec_rule_bucket_match("deny", pattern, &normalize_exec_command(target), &segs)
 }
 
 fn allow_match(pattern: &str, target: &str) -> bool {
-    let segs = exec_rule_segments(target);
+    let segs = exec_rule_prepare(target);
     exec_rule_bucket_match("allow", pattern, &normalize_exec_command(target), &segs)
 }
 

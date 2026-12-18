@@ -2380,7 +2380,7 @@ pub fn session_context_alive(session_key: &str) -> bool {
 }
 
 /// 清除会话分支摘要（rewind 删除语义，2026-11-24）：rewind 不再把被删
-/// 轮的六节前情提要写回本会话（Branch Context 注入点每轮重读 meta，
+/// 轮的结构化前情提要写回本会话（Branch Context 注入点每轮重读 meta，
 /// 摘要回注 = 已删内容以摘要形态回流模型上下文，且与 403 内容风控同族
 /// 互斥——rewind 正是清除风控毒内容的手段，回注会再次触发上游拒绝），
 /// 已有的一并清除。fork 保持生成（fork 非删除：遗弃内容仍活在父会话，
@@ -3351,7 +3351,7 @@ pub struct SessionMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_rewind: Option<RewindLineage>,
     /// 分支摘要（fork/rewind 丢弃后缀 ≥3 turn 时由小模型生成的
-    /// 六节结构化前情提要；新会话首轮 build_messages 注入）。None = 无摘要
+    /// 结构化前情提要（compact 七节 schema）；新会话首轮 build_messages 注入）。None = 无摘要
     /// （未达阈值 / 小模型未配置——诚实跳过）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_summary: Option<String>,

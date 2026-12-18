@@ -191,7 +191,80 @@ pub fn normalize_exec_command(command: &str) -> String {
     no_quotes.to_lowercase()
 }
 
-/// 解释器包装拆段（横扫存量加固）。
+/// 载荷旗标形态（S31 包装形态加固，2026-12-18）：
+/// - [`FlagSpec::Exact`]：整 token 精确等于该旗标（旧行为；载荷 = 后续
+///   全部 token）。
+/// - [`FlagSpec::Bundle`]：单短横 bundle 形态——token = `-` + 旗标区 +
+///   紧贴载荷；旗标区 = `-` 后最长字母数字前缀（`-ilc` 的 `ilc`），该
+///   字母须出现在旗标区内（首个出现位），旗标区之后到 token 末尾 =
+///   紧贴载荷（可空、可含任意字符）。
+///   覆盖组合短旗标 `bash -lc`/`-ec`/`-xc`/`-ilc`（POSIX 家族把旗标捆在
+///   一个 `-` 后，`c` 消耗余下全部实参——`-lc` 此前打不中）、
+///   `python3 -Ic`/`-Bc`（isolated/bytes 警告与 `-c` 捆扎）、
+///   `node -pe`/`perl -ne`/`-0777ne`（print/n-loop 与 `-e` 捆扎），以及
+///   **紧贴形态** `-c'payload'`（python/perl/ruby 的标准 getopt 语义接受
+///   紧贴值：`python3 -c'import os'` 合法执行——归一化剥引号后
+///   token = `-cimport`，精确匹配 `-c` 打不中 = 拆段整体丢失；紧贴载荷
+///   带括号/点号的 `-cprint(1)`/`-econsole.log(1)` 是单 token 同样要认）。
+/// - [`FlagSpec::Prefix`]：token 以该前缀开头（cmd 紧贴引号形态
+///   `cmd /c"del …"` → 归一化 `/cdel …`；powershell `-Command"…"` →
+///   `-commandget-date`——PowerShell 词法把参数名与紧随引号串拼读），
+///   前缀之后 = 紧贴载荷（可空）。
+///
+/// fail-closed 取向：拆段只**增加**扫描面（载荷多扫 deny/ask 词表与危险
+/// 结构词表），误拆的代价是把无害尾巴多扫一遍（不命中即无事），漏拆的
+/// 代价是内层载荷整体逃过闸门——宁可多拆。误拆已知无害例：
+/// `powershell -executionpolicy bypass` 会被 `Prefix("-e")` 拆出
+/// `xecutionpolicy bypass` 当载荷扫（多扫无害文本）；`python -Wc x`
+/// （`-W` 消耗 `c` 作值）会被 Bundle 拆出——同样只多扫。
+enum FlagSpec {
+    Exact(&'static str),
+    Bundle(char),
+    Prefix(&'static str),
+}
+
+/// 单 token 对旗标集的匹配（返回 `Some(attached)` = 命中，attached =
+/// 紧贴载荷切片（可空串）；`None` = 不命中）。按表序匹配（powershell
+/// 表按前缀从长到短排，`-encodedcommand` 不得被 `-e` 抢拆）。
+fn payload_flag_match<'a>(flags: &[FlagSpec], token: &'a str) -> Option<&'a str> {
+    for f in flags {
+        match f {
+            FlagSpec::Exact(p) => {
+                if token == *p {
+                    return Some("");
+                }
+            }
+            FlagSpec::Prefix(p) => {
+                if let Some(rest) = token.strip_prefix(p) {
+                    return Some(rest);
+                }
+            }
+            FlagSpec::Bundle(ch) => {
+                let Some(run) = token.strip_prefix('-') else {
+                    continue;
+                };
+                if token.starts_with("--") {
+                    continue;
+                }
+                // 旗标区 = `-` 后最长字母数字前缀（`-ilc` 的 `ilc`），flag
+                // 字母必须落在旗标区内；旗标区之后到 token 末尾是紧贴载荷
+                // ——可含任意字符（归一化剥引号后 `-cprint(1)`、
+                // `-econsole.log(1)` 是单 token，载荷带括号/点号是常态，
+                // 不能按「整个 token 纯字母数字」判形态）。
+                let flags_len = run
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric())
+                    .count();
+                if let Some(pos) = run[..flags_len].find(*ch) {
+                    return Some(&run[pos + 1..]);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 解释器包装拆段（横扫存量加固；S31 包装形态加固，2026-12-18）。
 ///
 /// 输入必须是 `normalize_exec_command` 的产物（已剥引号/合并空白/小写）。
 /// 从 `powershell -c <payload>`、`cmd /c <payload>`、`bash -c <payload>`、
@@ -199,10 +272,17 @@ pub fn normalize_exec_command(command: &str) -> String {
 /// 交由调用方做危险规则/结构扫描——外层 allow 规则（`python *`、
 /// `powershell *`）不得屏蔽内层 `rm -rf`/`Remove-Item -Recurse` 的视线。
 ///
-/// 一层拆段 + 载荷尾部并入（`cmd /c foo bar` 载荷 = `foo bar`）；链式包装
+/// 旗标形态支持三族（见 [`FlagSpec`]）：精确 token、组合短旗标/紧贴值
+/// （`bash -lc`、`python3 -Ic "…"`、`python3 -c'import os'`）、前缀紧贴
+/// （`cmd /c"…"`、`powershell -Command"…"`）。
+///
+/// 载荷取值 = 旗标之后原样取到行尾（`cmd /c foo bar` 载荷 = `foo bar`；
+/// 紧贴形态 = 紧贴部分 + 后续 token，中间不补空格——归一化串里已是
+/// 单空格分隔，按 token 拼接反而会在载荷中间多出空格。拼接只为统一扫描
+/// 面，语义由调用方的子串/词表扫描消费，不还原 argv）；链式包装
 /// （`bash -c '... && python -c...'`）由调用方对载荷重复调用实现递归。
 /// 无旗标的解释器调用（`python script.py`）返回空——脚本文件内容不可知，
-/// 由 exec_unknown_policy治理。
+/// 由 exec_unknown_policy 治理。
 pub fn extract_interpreter_payloads(normalized_command: &str) -> Vec<String> {
     fn bin_key(token: &str) -> &str {
         // 取 basename（复检批：`/bin/sh`、`C:\Windows\System32\cmd.exe`
@@ -211,22 +291,46 @@ pub fn extract_interpreter_payloads(normalized_command: &str) -> Vec<String> {
         let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
         base.strip_suffix(".exe").unwrap_or(base)
     }
-    // (解释器 token, 该解释器认的载荷旗标集)
-    const WRAPPERS: &[(&str, &[&str])] = &[
-        ("powershell", &["-c", "-command", "-e", "-enc"]),
-        ("pwsh", &["-c", "-command", "-e", "-enc"]),
-        ("cmd", &["/c", "/k"]),
-        ("sh", &["-c"]),
-        ("bash", &["-c"]),
-        ("zsh", &["-c"]),
-        ("ksh", &["-c"]),
-        ("fish", &["-c"]),
-        ("python", &["-c"]),
-        ("python3", &["-c"]),
-        ("python2", &["-c"]),
-        ("node", &["-e", "--eval"]),
-        ("perl", &["-e"]),
-        ("ruby", &["-e"]),
+    // (解释器 token, 该解释器认的载荷旗标形态集)
+    const WRAPPERS: &[(&str, &[FlagSpec])] = &[
+        (
+            "powershell",
+            &[
+                FlagSpec::Prefix("-command"),
+                FlagSpec::Prefix("-encodedcommand"),
+                FlagSpec::Prefix("-enc"),
+                FlagSpec::Prefix("-ec"),
+                FlagSpec::Prefix("-c"),
+                FlagSpec::Prefix("-e"),
+            ],
+        ),
+        (
+            "pwsh",
+            &[
+                FlagSpec::Prefix("-command"),
+                FlagSpec::Prefix("-encodedcommand"),
+                FlagSpec::Prefix("-enc"),
+                FlagSpec::Prefix("-ec"),
+                FlagSpec::Prefix("-c"),
+                FlagSpec::Prefix("-e"),
+            ],
+        ),
+        ("cmd", &[FlagSpec::Prefix("/c"), FlagSpec::Prefix("/k")]),
+        ("sh", &[FlagSpec::Bundle('c')]),
+        ("bash", &[FlagSpec::Bundle('c')]),
+        // dash/ash 新增（Debian sh 本尊 / busybox-alpine sh——`dash -c`
+        // 显式形态此前不进包装表）。
+        ("dash", &[FlagSpec::Bundle('c')]),
+        ("ash", &[FlagSpec::Bundle('c')]),
+        ("zsh", &[FlagSpec::Bundle('c')]),
+        ("ksh", &[FlagSpec::Bundle('c')]),
+        ("fish", &[FlagSpec::Bundle('c')]),
+        ("python", &[FlagSpec::Bundle('c')]),
+        ("python3", &[FlagSpec::Bundle('c')]),
+        ("python2", &[FlagSpec::Bundle('c')]),
+        ("node", &[FlagSpec::Bundle('e'), FlagSpec::Exact("--eval")]),
+        ("perl", &[FlagSpec::Bundle('e')]),
+        ("ruby", &[FlagSpec::Bundle('e')]),
     ];
 
     // normalized 已合并空白（单空格分隔），token 偏移可精确累计。
@@ -246,15 +350,26 @@ pub fn extract_interpreter_payloads(normalized_command: &str) -> Vec<String> {
         let Some((_, flags)) = WRAPPERS.iter().find(|(bin, _)| *bin == bin_key(token)) else {
             continue;
         };
-        // 向后找第一个载荷旗标（跳过该解释器自己的中间选项，如 -Recurse
-        // 之类不属于旗标集的 token 不影响——旗标集是精确匹配）。
-        if let Some(j) = (i + 1..tokens.len()).find(|&j| flags.contains(&tokens[j])) {
-            let payload_start = offsets[j] + tokens[j].len();
-            if let Some(payload) = normalized_command.get(payload_start..) {
-                let payload = payload.trim();
-                if !payload.is_empty() {
-                    payloads.push(payload.to_string());
-                }
+        // 向后找第一个载荷旗标（组合短旗标/紧贴值/前缀紧贴三形态都算，
+        // 见 [`FlagSpec`]；旗标集之外的中间选项——如 `-Recurse`——不命中，
+        // 扫描继续向后）。命中即取该 token 起的载荷。
+        let mut found: Option<(usize, &str)> = None;
+        for (j, cand) in tokens[i + 1..].iter().enumerate() {
+            if let Some(attached) = payload_flag_match(flags, cand) {
+                found = Some((i + 1 + j, attached));
+                break;
+            }
+        }
+        if let Some((j, attached)) = found {
+            // 旗标消耗的 token 前缀之后（紧贴载荷 + 后续 token）原样取到
+            // 行尾——归一化剥引号后紧贴载荷会跨 token（`-c'import os'` →
+            // `-cimport os`），按 token 切开再拼接会在载荷中间多出空格
+            // （`import  os` 打不中 `*import os*` 形态的 deny 规则）。精确
+            // 旗标形态 attached 为空，取值起点 = token 之后，字节不变。
+            let consumed = tokens[j].len() - attached.len();
+            let payload = normalized_command[offsets[j] + consumed..].trim();
+            if !payload.is_empty() {
+                payloads.push(payload.to_string());
             }
         }
     }
@@ -310,32 +425,85 @@ pub fn find_keyword_verb_position(text: &str, keyword: &str) -> Option<usize> {
     None
 }
 
+/// exec 规则匹配的段准备产物（[`exec_rule_prepare`]）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecRuleSegs {
+    /// 透明形态：每段剥掉头部透明前缀（env 赋值 + 透传包装器及其选项）
+    /// 后的归一化串——内层命令与裸形态同判（`env FOO=1 git push` 的段
+    /// = `git push`）。撞上不透明包装器的段保持未剥形态。
+    pub transparent: Vec<String>,
+    /// 原样形态：每段归一化串（不剥任何前缀）——显式包装头规则
+    /// （`deny env *` / `ask nice *` / `allow FOO=1 curl *`）的字面
+    /// 匹配面。透明化不得让这些规则在非首段失效（否则 `echo ok && env
+    /// evil.sh` 从命中 `deny env *` 变成不命中 = 透明化自己开的洞）。
+    pub raw: Vec<String>,
+    /// 任一段头部是不透明包装器（透传包装器 + 选项不可解析，内层命令
+    /// 对静态分析不可见）。
+    pub has_opaque: bool,
+}
+
 /// exec 规则匹配的段准备（闭环-13 收口：auditor 执行管线与
 /// `security.rs` CLI 预览的字节级双拷贝闭包上移为单一权威定义——两处语义
 /// 曾靠人肉同步，漂移即审批预览与真实判定分叉）。
 ///
 /// 在原文上切顶层复合段（`command_segments`：引号感知，引号内的 `&&`
 /// 不切；引号不平衡退 quote-blind 盲切——单段 fallback 是 fail-open，一
-/// 个撇号就能整体击穿），逐段归一化 + 剥 env 前缀（与归约端同语义）。
-pub fn exec_rule_segments(target: &str) -> Vec<String> {
-    crate::command_arity::command_segments(target)
-        .iter()
-        .map(|seg| {
-            crate::command_arity::strip_env_assignments(&normalize_exec_command(seg)).to_string()
-        })
-        .collect()
+/// 个撇号就能整体击穿），逐段做两件事：
+///
+/// - **透明形态**：引号感知分词（[`crate::command_arity::analysis_tokens`]
+///   ——逐 token 归一化，带空格的选项值边界不丢）后剥头部透明前缀
+///   （[`crate::command_arity::transparent_start`]，与归约端同一判定核心）。
+///   走 token 而不是先整段归一化再剥：归一化会剥引号，`time -f "x y"
+///   cmd` 剥完选项值边界消失，选项文法解析必错。
+/// - **原样形态**：整段归一化（[`normalize_exec_command`]），不剥。
+///
+/// 无透明前缀的段两形态相同（与旧 [`exec_rule_segments`] 字节兼容）。
+pub fn exec_rule_prepare(target: &str) -> ExecRuleSegs {
+    let mut out = ExecRuleSegs::default();
+    for seg in crate::command_arity::command_segments(target) {
+        let raw = normalize_exec_command(&seg);
+        let tokens = crate::command_arity::analysis_tokens(&seg);
+        let (start, opaque) = crate::command_arity::transparent_start(&tokens);
+        out.transparent.push(if start == 0 || opaque {
+            raw.clone()
+        } else {
+            tokens[start..].join(" ")
+        });
+        out.raw.push(raw);
+        out.has_opaque |= opaque;
+    }
+    out
 }
 
-/// exec 规则桶匹配（闭环-13 与 [`exec_rule_segments`] 一并上移）。
+/// [`exec_rule_prepare`] 的透明形态段（内层命令与裸形态同判）。
+/// 危险形态扫描（[`scan_dangerous_flags`] / [`scan_dangerous_env_assignments`]）
+/// 直接吃原始 target、内部自带同一套切段 + 透明前缀剥除，不再以本产物
+/// 为输入。
+pub fn exec_rule_segments(target: &str) -> Vec<String> {
+    exec_rule_prepare(target).transparent
+}
+
+/// 命令行任一顶层段头部是不透明包装器（见 [`ExecRuleSegs::has_opaque`]）。
+pub fn has_opaque_wrapper(target: &str) -> bool {
+    exec_rule_prepare(target).has_opaque
+}
+
+/// exec 规则桶匹配（闭环-13 与 [`exec_rule_prepare`] 一并上移）。
 ///
 /// 两端不对称：**allow = 全部段命中才放**——任一段命中会把
 /// `echo hi && cargo publish` 被 `cargo *` allow 规则整体放行（default
 /// deny 配置下的镜像洞）；空段显式不命中（`.all()` 空迭代器恒真，空命令
 /// 不得自动放行）。deny/ask = 任一段命中，或整串锚定命中——整串兜底是
-/// **双形态联合**：剥 env 整串（跨段通配 `*a*b*` 与空命令 `*` 规则的旧
-/// 拦截面）+ **未剥整串**（显式 env 形 deny 规则 `deny FOO=1 curl *` 的
+/// **双形态联合**：剥透明前缀整串（跨段通配 `*a*b*` 与空命令 `*` 规则的
+/// 旧拦截面）+ **未剥整串**（显式 env 形 deny 规则 `deny FOO=1 curl *` 的
 /// 字面形态——target 侧剥 env 后，pattern 侧的 env 头只有靠未剥整串才能
 /// 命中本尊输入；§九声称的三臂联合，上移单一真相源时曾丢失）。
+///
+/// **段匹配也是双形态**：每段「透明形态命中 **或** 原样形态命中」。只看
+/// 透明形态时，显式包装头规则在非首段会失效（`echo ok && nohup evil.sh`
+/// 的第二段剥成 `evil.sh`，`deny nohup *` 不再命中）；只看原样形态时，
+/// `deny rm -rf *` 罩不住 `env rm -rf x`。allow 桶同理：`allow nohup *`
+/// 是用户显式给包装器的授权，照常生效。
 ///
 /// - `bucket`：`"allow"` / `"deny"` / `"ask"`（其余按 deny 桶处理）
 /// - `pattern`：规则 pattern 原文（桶匹配内部过 [`normalize_exec_command`]
@@ -343,20 +511,22 @@ pub fn exec_rule_segments(target: &str) -> Vec<String> {
 ///   空白而 target 侧已剥已并，手写 shell 拟形 deny 规则（`rm "-rf" *`）
 ///   对归一化 target 永不命中 = 静默死规则 fail-open）
 /// - `target_normalized`：整串归一化（[`normalize_exec_command`] 产物）
-/// - `segs`：[`exec_rule_segments`] 的产物
+/// - `segs`：[`exec_rule_prepare`] 的产物
 pub fn exec_rule_bucket_match(
     bucket: &str,
     pattern: &str,
     target_normalized: &str,
-    segs: &[String],
+    segs: &ExecRuleSegs,
 ) -> bool {
     let pattern_lower = &normalize_exec_command(pattern);
     let hit = |seg: &str| match_command_pattern(pattern_lower, seg);
+    let hit_at = |i: usize| hit(&segs.transparent[i]) || hit(&segs.raw[i]);
+    let n = segs.transparent.len();
     match bucket {
-        "allow" => !segs.is_empty() && segs.iter().all(|seg| hit(seg)),
-        // deny/ask：任一段命中，或整串锚定兜底（剥 env + 未剥双形态）
+        "allow" => n != 0 && (0..n).all(hit_at),
+        // deny/ask：任一段命中，或整串锚定兜底（剥透明前缀 + 未剥双形态）
         _ => {
-            segs.iter().any(|seg| hit(seg))
+            (0..n).any(hit_at)
                 || hit(crate::command_arity::strip_env_assignments(
                     target_normalized,
                 ))
@@ -365,7 +535,7 @@ pub fn exec_rule_bucket_match(
     }
 }
 
-/// 敏感 flag 词表 + 放行臂二次校验。
+/// 危险 flag 词表 + 放行臂二次校验。
 ///
 /// 动机：pattern 归约（审批记忆 `git push *`、规则表 allow `git push *`）
 /// 不区分破坏性 flag——已批准过 `git push origin main` 的用户，此后敲
@@ -375,50 +545,184 @@ pub fn exec_rule_bucket_match(
 /// 会话 allow-all / 免打扰开关是用户显式无人值守意志，**刻意不拦**
 /// （显式意图优先）。
 ///
-/// 输入契约：[`exec_rule_segments`] 的产物（已归一化小写/剥引号/合并
-/// 空白/剥 env 头）。引号内文本不判 flag 由「命令头 gated」保证——头
-/// 不在词表的段（如 `echo`）整段跳过，`echo "--force"` 归一化剥引号后
-/// 也不会命中。子命令按**任意位置精确 token** 认（`git -C repo push`
-/// 的全局选项前置形态照常命中；代价是提交消息文本恰含词表组合的极端
-/// 误拦——fail-closed 方向，只多弹一次卡）。
+/// 输入契约：**原始 target**（内部自带切段 + 归一化 + 透明前缀剥除，
+/// 与 [`exec_rule_prepare`] 同管道）。两个命令族两种口径：
 ///
-/// 返回去重后的命中 flag 规范名（审计 reason 用；空 = 无命中 = 放行
-/// 不受影响）。词表从紧：只收明确破坏性项，每加一项都要论证误拦率。
-pub fn scan_dangerous_flags(segs: &[String]) -> Vec<&'static str> {
+/// - **git 族 = 段内任意位置的 `git` 命令词起扫描**（复核批，2026-12-18
+///   改）：危险形态判定自带「子命令 + 旗标」双重精确 token 条件，脱离
+///   命令头误拦率可控；而前导形态恰恰是绕过通道——`sudo`/`wsl`/`xargs`/
+///   `ssh`/`timeout`/`watch`/`find -exec`/`start` 这类非透传包装头、
+///   `(git …)` 子 shell、复合命令里的非首段（`cd x && git stash drop`），
+///   此前头不是 git 就整段跳过。git 命令词按 basename 认（`/usr/bin/git`、
+///   `git.exe`、`git.cmd` 同命中）。
+/// - **rm / taskkill / docker 族 = 段头判定**：`-f`/`-r`/`rm` 是通用
+///   旗标，脱离命令头会大面积误拦（`mv -f`/`ls -r`/`docker ps`），维持
+///   命令头 gated；透传包装头（`env rm -rf x`）剥掉后内层命令头照常
+///   判定。
+///
+/// 引号展平：引号内文本与命令词同等对待（`bash -c "git push --force"`/
+/// `eval "git push --force"` 的载荷只有展平后才以独立命令词出现；代价
+/// 是 `grep "git push --force"` 这类**引用**危险命令文本的命令多弹一次
+/// 卡——fail-closed 方向，与展平前放行臂对 `git commit -m "…"` 的行为
+/// 一致）。详见 [`unit_tokens`]。
+///
+/// 返回去重排序后的命中 flag 规范名（审计 reason 用；空 = 无命中 =
+/// 放行不受影响）。词表从紧：只收明确破坏性项，每加一项都要论证误拦率。
+pub fn scan_dangerous_flags(target: &str) -> Vec<&'static str> {
+    scan_units(target, false)
+}
+
+/// [`scan_dangerous_flags`] 的 git 族子集（只看 git 危险形态，rm/taskkill/
+/// docker 三族不看）。消费方：无规则放行出口的二次校验
+/// （[`no_rule_allow_exit_hit`]）——出厂姿态下 `taskkill /F /IM x.exe`/
+/// `docker rm -f c1` 本就静默，出口闸不擅自改写这部分姿态（策略项
+/// 待定），只收口 git 不可逆写面。
+pub fn scan_git_dangerous_forms(target: &str) -> Vec<&'static str> {
+    scan_units(target, true)
+}
+
+/// 无规则放行出口的二次校验（复核批，2026-12-18；auditor 的
+/// `exec_unknown_policy=allow` 臂 / default-allow 落点与 `security rules
+/// test` 预览同源消费）。动机：allow 臂的 flag/env 二次校验只在「规则
+/// 命中」路径上，而 allow 桶要求**全部顶层段**命中——拼一个无规则
+/// 覆盖的段（`git stash drop && echo ok`、`cd x && git stash drop`）、
+/// 非透传包装头（`sudo`/`wsl`/`xargs`/`find -exec`/`start`/`ssh`）、
+/// 解释器载荷（`bash -c "git push --force"`）、子 shell（`(git push
+/// --force)`）、不透明包装器（`time -c git push --force`）都落本出口，
+/// 此前在 `exec_unknown_policy=allow` 下全部静默放行。
+///
+/// 校验面只收 **git 族 + 危险 env 键**：git 形态判定是「子命令 + 旗标」
+/// 精确 token 组合、命令词任意位置可判；rm/taskkill/docker 族是通用
+/// 旗标、脱离命令头无法可靠判定，且 `taskkill /F`/`docker rm -f` 在本
+/// 出口本就是静默姿态——是否改写属策略项，不在本闸擅自变更。命令
+/// 替换不在出口校验（无规则约束的命令本就无「规则语义」可被替换体
+/// 绕过）。
+///
+/// `via` = 出口名（审计/预览标注用，如 `exec_unknown_policy=allow`）。
+/// 返回 `(policy_rule, reason)`；`None` = 出口照常放行。
+pub fn no_rule_allow_exit_hit(target: &str, via: &str) -> Option<(&'static str, String)> {
+    let flags = scan_git_dangerous_forms(target);
+    if !flags.is_empty() {
+        return Some((
+            "sensitive_flag",
+            format!(
+                "sensitive flag_hit={} on no-rule allow exit ({via}) (需要重新确认)",
+                flags.join(",")
+            ),
+        ));
+    }
+    let env_keys = scan_dangerous_env_assignments(target);
+    if !env_keys.is_empty() {
+        return Some((
+            "sensitive_env",
+            format!(
+                "sensitive env_hit={} on no-rule allow exit ({via}) (env 赋值注入执行面，需要重新确认)",
+                env_keys.join(",")
+            ),
+        ));
+    }
+    None
+}
+
+/// 扫描单元遍历：顶层段（引号感知切段）→ 分词归一化 → 剥透明前缀
+/// （`env rm -rf x` 的内层命令头照常判定；不透明包装段保持未剥形态，
+/// 头 = 包装器名）→ [`unit_tokens`] → [`scan_family`]。
+fn scan_units(target: &str, git_only: bool) -> Vec<&'static str> {
     let mut hits: Vec<&'static str> = Vec::new();
-    for seg in segs {
-        let tokens: Vec<&str> = seg.split(' ').filter(|t| !t.is_empty()).collect();
-        let Some(raw_head) = tokens.first() else {
-            continue;
-        };
-        // 命令头按 basename 认（/usr/bin/git、git.exe 同命中——与
-        // extract_interpreter_payloads 的 bin_key 同口径）。
-        let base = raw_head.rsplit(['/', '\\']).next().unwrap_or(raw_head);
-        let head = base.strip_suffix(".exe").unwrap_or(base);
-        let rest = &tokens[1.min(tokens.len())..];
-        let has = |f: &str| rest.contains(&f);
-        let starts = |p: &str| rest.iter().any(|t| t.starts_with(p));
-        let has_sub = |s: &str| rest.contains(&s);
-        match head {
-            "git" => {
-                // --force-with-lease 认前缀（`--force-with-lease=main` 带
-                // 等号值形态常用）；-f 精确（follow-tags 不误拦）。
-                if has_sub("push") && (has("--force") || has("-f") || starts("--force-with-lease"))
-                {
-                    hits.push("--force");
-                } else if has_sub("reset") && has("--hard") {
-                    hits.push("--hard");
-                } else if has_sub("clean")
-                    && rest.iter().any(|t| t.starts_with('-') && t.contains('f'))
-                {
-                    // clean 词表内含 f 的组合全破坏性（f/-fd/-dfx…）
-                    hits.push("-f");
-                } else if (has_sub("checkout") || has_sub("restore"))
-                    && (has("--force") || has("-f"))
-                {
-                    hits.push("--force");
+    for seg in crate::command_arity::command_segments(target) {
+        let tokens = crate::command_arity::analysis_tokens(&seg);
+        let (start, _) = crate::command_arity::transparent_start(&tokens);
+        hits.extend(scan_family(&unit_tokens(&tokens[start..]), git_only));
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    hits
+}
+
+/// 结构分隔符：载荷/脚本片段包裹命令词的开括号与逗号（
+/// `os.system(git push --force)`、`(git push --force)`、
+/// `subprocess.run([git, push, --force])`）。按它们切词，命令词与旗标
+/// 才能以独立 token 出现。分号不在此列——它是语句屏障，见
+/// [`unit_tokens`]。
+fn is_scan_delim(c: char) -> bool {
+    matches!(c, '(' | '[' | '{' | ',')
+}
+
+/// 语句屏障 token：[`unit_tokens`] 在被切开的分号位置留下的占位。顶层
+/// 分号早被 [`command_arity::command_segments`] 切段，流里出现屏障 =
+/// 引号载荷/转义形态里的语句边界（`"$env:X = ''; git log"`）。
+const STMT_BARRIER: &str = ";";
+
+/// 扫描面分词：在引号感知分词 + 归一化的词上，把每个词再按空白与
+/// [`is_scan_delim`] 切开、剥掉闭合括号（`)` `]` `}`，`--force)` 尾括号
+/// / `name]=value` 形态），逐片归一化。
+///
+/// 词内含空白 = 引号串被剥了引号（`bash -c "git push --force"` 的载荷
+/// 是一个 argv 词）。shell 里带空格的引号串不会被当命令执行——但
+/// **解释器会**（`bash -c`/`cmd /c`/`eval`/`iex`/`for /f` 的全部语义
+/// 就是把引号串当命令跑），而分词层分不出「这个引号串会不会被执行」：
+/// 不展平 = 给危险命令一行免检通道（静态分析只认 fail-closed）。
+///
+/// 展平的代价是引号串里的语句结构也被摊平成一条 token 流，所以分号
+/// 以 [`STMT_BARRIER`] 留在流里当语句边界：跨 token 判定（子命令参数区、
+/// 「名 + `=` + 值」）不得越过屏障——`$env:GIT_PAGER = ''; git log` 展平
+/// 后空串字面量消失，没有屏障就会把下一语句的 `git` 当成赋值的值；
+/// `git push; echo --force` 没有屏障会把 `--force` 算进 push 的参数区。
+fn unit_tokens(words: &[String]) -> Vec<String> {
+    fn push_pieces(out: &mut Vec<String>, text: &str) {
+        for piece in text.split(is_scan_delim) {
+            for raw in piece.split_whitespace() {
+                let cleaned = raw.replace([')', ']', '}'], "");
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let normalized = normalize_exec_command(&cleaned);
+                if !normalized.is_empty() {
+                    out.push(normalized);
                 }
             }
+        }
+    }
+    let mut out = Vec::with_capacity(words.len());
+    for word in words {
+        let mut rest = word.as_str();
+        while let Some(pos) = rest.find(STMT_BARRIER) {
+            push_pieces(&mut out, &rest[..pos]);
+            out.push(STMT_BARRIER.to_string());
+            rest = &rest[pos + STMT_BARRIER.len()..];
+        }
+        push_pieces(&mut out, rest);
+    }
+    out
+}
+
+/// git 命令词判定：basename 剥 `.exe`/`.cmd`/`.bat` 后是 `git`。
+fn is_git_token(tok: &str) -> bool {
+    let base = tok.rsplit(['/', '\\']).next().unwrap_or("");
+    ["", ".exe", ".cmd", ".bat"].iter().any(|suf| {
+        base.strip_suffix(suf)
+            .is_some_and(|b| b.eq_ignore_ascii_case("git"))
+    })
+}
+
+/// 一个扫描单元（token 向量）的危险形态判定，口径见
+/// [`scan_dangerous_flags`]。`git_only` = 只看 git 族。
+fn scan_family(tokens: &[String], git_only: bool) -> Vec<&'static str> {
+    let mut hits: Vec<&'static str> = Vec::new();
+    let Some(raw_head) = tokens.first() else {
+        return hits;
+    };
+    // 命令头按 basename 认（/usr/bin/git、git.exe 同命中——与
+    // extract_interpreter_payloads 的 bin_key 同口径）。
+    let base = raw_head.rsplit(['/', '\\']).next().unwrap_or(raw_head);
+    let head = base.strip_suffix(".exe").unwrap_or(base);
+    let rest: Vec<&str> = tokens[1.min(tokens.len())..]
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let has = |f: &str| rest.contains(&f);
+    if !git_only {
+        match head {
             "rm" => {
                 // 递归族 × 强制族任一交叉即命中（BUG-20261130-096）：组合串
                 // （rf/-fr/-rdf…含 r 且含 f）照旧；分写不再要求「纯对」——
@@ -454,8 +758,692 @@ pub fn scan_dangerous_flags(segs: &[String]) -> Vec<&'static str> {
             _ => {}
         }
     }
+    // git 族：命令词在单元内**任意位置**起扫描（口径见
+    // [`scan_dangerous_flags`] 文档）。rest = git 之后的全部 token（子 shell
+    // 括号与闭合括号已在 [`unit_tokens`] 剥掉）。
+    for (i, tok) in tokens.iter().enumerate() {
+        if is_git_token(tok) {
+            let rest: Vec<&str> = tokens[i + 1..].iter().map(String::as_str).collect();
+            hits.extend(git_dangerous_forms(&rest));
+        }
+    }
     hits.sort_unstable();
     hits.dedup();
+    hits
+}
+
+/// git 危险形态判定：`rest` = git 命令词之后的 token 向量。三段口径
+/// 合并，全部**子命令锚定**——先用 [`git_global_scan`] 走完全局选项区
+/// 取子命令，再只看该子命令的参数区（[`sub_args`]，到语句屏障为止）。
+/// 与 git 命令词所在位置无关（任意位置扫描的前提）：
+///
+/// ① 破坏性旗标（push 强推/删远端引用、reset --hard、clean -f 组合、
+///    checkout/restore/switch 强制形态）；
+/// ② S31-2（2026-12-18）：git「读命令之名、行进程执行之实」形态
+///    （exec 型配置键 / ext:: 远程助手 / rebase -x 等）——出厂
+///    `git *` allow 规则是全量归约放行，这些形态此前静默过闸；
+/// ③ A1（2026-12-18）：git 不可逆写面——未提交工作区内容/储藏/
+///    分支引用的一次性销毁，出厂 `git *` allow 规则此前静默放行。
+///
+/// **子命令锚定**（复核批修正）：动词/旗标在 git 参数区是高频普通词
+/// ——`git commit -m "restore x"`、`git log --grep restore`、`git add
+/// restore/`、`git commit -m "docs: explain git clean -fd"`。首版按 rest
+/// 任意位置取词，这些日常命令全部误拦；改按 [`git_global_scan`] 的子
+/// 命令下标判（与 S31-2 子命令臂同一锚点：`git -C repo stash drop` 的
+/// 子命令仍是 stash）。归一化产物已小写化（-S→-s、-W→-w、-D→-d）。
+///
+/// 词表论证（误拦率，从紧）：
+///
+/// - push：`--force`/`-f`/含 `f` 的短簇（`-fu` = 强推 + 上游，常用连写）
+///   /`--force-with-lease[=…]`（认前缀，带等号值形态常用；
+///   `--follow-tags` 是长旗标不算簇）；refspec 前导 `+`（`git push
+///   origin +main`）与 `--force` 同义，同标签；`--delete`/`-d`/空源
+///   refspec（`:branch`）= 销毁远端引用，标签 `--delete`。
+/// - reset：仅 `--hard`（`--merge`/`--keep` 遇未提交改动会中止，不丢）。
+/// - clean：词表内含 `f` 的旗标全破坏性（f/-fd/-dfx…）。
+/// - checkout：`--force`/`-f`/含 `f` 短簇（`-fb`）；`--` 分隔形态
+///   （分支名/树 + `--` 从引用恢复路径）丢工作区改动。
+/// - restore：默认臂即工作区恢复（丢未提交改动）；`--staged` 纯解除
+///   暂存、内容仍在工作区可恢复，**不命中**；`--staged --worktree`
+///   组合又回破坏面，命中。`--staged` 的短形态 `-S` 归一化后与
+///   `--source` 的 `-s` 同形（`git restore -s HEAD -- f` 是从树恢复
+///   工作区 = 破坏面），短形态一律按破坏面命中。
+/// - switch：`-f`/`--force`/`--discard-changes` 同义（索引与工作区一并
+///   还原到目标提交）。
+/// - stash：子命令 drop/clear 丢储藏栈；子命令 = 选项区之后首个非选项
+///   token（[`stash_subcommand`]；`-m` 带值，其值不认子命令——
+///   `git stash -m "drop x"` 是建储藏）。
+/// - branch：删除键 `-d`/`--delete`/含 `d` 的短簇——归一化后 `-D`（强删）
+///   已并入 `-d`（只删已合并），安全删除无从区分，一并命中（误拦成本
+///   只是一次人工卡，fail-closed）。
+///
+/// config 写形态**刻意不收**：执行型键写入已由 [`git_exec_forms`] 的
+/// config 臂覆盖（[`git_exec_config_key`] 写入臂同源共用），非执行键写入
+/// （`user.email` 等 CI 高频操作）无害，全宽命中误拦率不可接受。词表
+/// 外的同族破坏面（`tag -d`/`worktree remove --force`/`rebase --abort`
+/// 等长尾）不在此表，属策略清单待定项。
+fn git_dangerous_forms(rest: &[&str]) -> Vec<&'static str> {
+    let mut hits: Vec<&'static str> = Vec::new();
+    hits.extend(git_exec_forms(rest));
+    let (_, sub_idx) = git_global_scan(rest);
+    if let Some(idx) = sub_idx {
+        let after = sub_args(rest, idx);
+        let has = |f: &str| after.contains(&f);
+        let starts = |p: &str| after.iter().any(|t| t.starts_with(p));
+        // 含目标字母的短旗标簇（`-fu`/`-fb`/`-df`；精确 `-f`/`-d` 另判，
+        // 长旗标 `--…` 不算）。
+        let cluster = |ch: char| {
+            after.iter().any(|t| {
+                t.len() > 2 && t.starts_with('-') && !t.starts_with("--") && t.contains(ch)
+            })
+        };
+        let forced = has("--force") || has("-f") || cluster('f');
+        match rest[idx] {
+            "push" => {
+                if forced
+                    || starts("--force-with-lease")
+                    || after.iter().any(|t| t.starts_with('+'))
+                {
+                    hits.push("--force");
+                }
+                if has("--delete")
+                    || has("-d")
+                    || cluster('d')
+                    || after.iter().any(|t| t.starts_with(':'))
+                {
+                    hits.push("--delete");
+                }
+            }
+            "reset" if has("--hard") => hits.push("--hard"),
+            "clean" if after.iter().any(|t| t.starts_with('-') && t.contains('f')) => {
+                // clean 词表内含 f 的旗标全破坏性（f/-fd/-dfx…）
+                hits.push("-f");
+            }
+            "checkout" => {
+                if forced {
+                    hits.push("--force");
+                }
+                if has("--") {
+                    hits.push("checkout-discard");
+                }
+            }
+            "restore" => {
+                if forced {
+                    hits.push("--force");
+                }
+                // `--staged` 只认长形态：短形态 `-S` 归一化后与 `--source`
+                // 的 `-s` 同形（见函数文档）。
+                let staged_only = has("--staged") && !has("--worktree") && !has("-w");
+                if !staged_only {
+                    hits.push("restore-worktree");
+                }
+            }
+            "switch" if forced || has("--discard-changes") => hits.push("--force"),
+            "stash" if stash_subcommand(after).is_some_and(|s| s == "drop" || s == "clear") => {
+                hits.push("stash-drop");
+            }
+            "branch" if has("-d") || has("--delete") || cluster('d') => {
+                hits.push("branch-delete");
+            }
+            _ => {}
+        }
+    }
+    hits
+}
+
+/// 子命令参数区：子命令 token 之后、首个语句屏障（不含）之前。
+fn sub_args<'a>(rest: &'a [&'a str], idx: usize) -> &'a [&'a str] {
+    let end = rest[idx + 1..]
+        .iter()
+        .position(|t| *t == STMT_BARRIER)
+        .map_or(rest.len(), |p| idx + 1 + p);
+    &rest[idx + 1..end]
+}
+
+/// stash 子命令：选项区之后的首个非选项 token（git 的子命令分派语义；
+/// `-m <msg>` 带值，其值不是子命令）。None = 无子命令（默认建储藏）。
+fn stash_subcommand<'a>(after: &[&'a str]) -> Option<&'a str> {
+    let mut i = 0;
+    while let Some(t) = after.get(i) {
+        if *t == STMT_BARRIER {
+            return None;
+        }
+        i += if *t == "-m" || *t == "--message" {
+            2
+        } else {
+            1
+        };
+        if !t.starts_with('-') {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// A2（2026-12-18）：命令里 env 赋值危险键扫描（消费面与
+/// [`scan_dangerous_flags`] 相同——auditor 两个自动放行臂 + 无规则放行
+/// 出口 + command.rs strict 闸）。
+///
+/// 动机：exec 规则面把 `GIT_PAGER=evil git log` 剥 env 后与 `git log`
+/// 同判（[`crate::command_arity::strip_env_assignments`] 归约端语义，
+/// 必须保留——allow 记忆规则不能因 env 前缀重新弹卡），于是 env 赋值
+/// 成了注入执行面的通道：pager/editor/ssh 助手/diff 驱动等外部程序
+/// 恰由该 env 直接指定，`allow git *` 规则对 `GIT_EDITOR=evil git
+/// commit` 静默放行。剥 env 的同判语义不动，二次校验在消费点把 env
+/// KEY 捞回来查词表。
+///
+/// 收集口径（复核批，2026-12-18 改）：**赋值键在命令行任意位置**。
+/// 首版只看「头部赋值 + env 包装器赋值 + export/set 族」，而赋值并非
+/// 只发生在命令头——`export GIT_PAGER=evil; git log`、`set GIT_PAGER=evil
+/// && git log`、`sudo GIT_PAGER=evil git log`、解释器载荷里的 `cmd /c
+/// "set GIT_PAGER=evil && git log"`、`os.environ['GIT_PAGER']='evil'` 都是
+/// 活赋值，头位规则全部漏掉；且 export 臂在归一化产物上是死路径（值
+/// token 已带引号剥除后的 `=`，判定条件永不成立）。按位置枚举赋值
+/// 文法 = 每漏一种就是一个绕过通道，改按「词形」收：`NAME=value` /
+/// `$env:NAME=value` 出现在哪个位置都算。代价 = 把键值对当**数据**的
+/// 命令（`echo LD_PRELOAD=$LD_PRELOAD`）多弹一次卡——fail-closed 方向。
+/// 空值赋值（`GIT_PAGER=`）不算：不安装任何执行面。
+///
+/// 词表从紧论证（误拦率）：只收「值 = 可执行路径/参数、由消费程序
+/// **直接 exec**」的键，共 15 键——git 族 8 键（GIT_EXTERNAL_DIFF/
+/// GIT_PAGER/GIT_EDITOR/GIT_SSH/GIT_SSH_COMMAND/GIT_ASKPASS/
+/// GIT_CONFIG_COUNT（GIT_CONFIG_KEY_n/VALUE_n 家族的开关，无 `-c`
+/// 形态注入 exec 型配置键，与 S31-2 的 `-c`/`config` 扫描互补）/
+/// GIT_ALLOW_PROTOCOL（解锁 ext:: 助手协议——payload 本身由 ext-remote
+/// 臂拦，此键拦「先解锁后用」的分步形态））；loader 注入 2 键
+/// （LD_PRELOAD/DYLD_INSERT_LIBRARIES）；解释器自动执行钩子 5 键
+/// （BASH_ENV（bash 非交互脚本 source）/NODE_OPTIONS（--require 预载）/
+/// PYTHONSTARTUP/RUBYOPT/PERL5OPT）。**不收**：PATH/LD_LIBRARY_PATH/
+/// PYTHONPATH/NODE_PATH（搜索路径，需先落恶意文件才成武器，落文件面
+/// 由写族工具闸覆盖）、LANG/LC_ALL（locale，纯显示面）、ENV（ksh 交互
+/// 钩子，键名过于通用误拦率不可控）。键匹配大小写无关（归一化产物
+/// 小写，[`env_assignment_keys`] 统一回大写比对）。
+///
+/// 输入契约：原始 target（内部自带切段与归一化，与
+/// [`exec_rule_prepare`] 同管道）。返回去重排序后的命中键名（审计
+/// reason 用；空 = 无命中）。
+pub fn scan_dangerous_env_assignments(target: &str) -> Vec<&'static str> {
+    const DANGEROUS_ENV_KEYS: &[&str] = &[
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "GIT_EDITOR",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "GIT_CONFIG_COUNT",
+        "GIT_ALLOW_PROTOCOL",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "BASH_ENV",
+        "NODE_OPTIONS",
+        "PYTHONSTARTUP",
+        "RUBYOPT",
+        "PERL5OPT",
+    ];
+    let mut keys: Vec<String> = Vec::new();
+    for seg in crate::command_arity::command_segments(target) {
+        let tokens = crate::command_arity::analysis_tokens(&seg);
+        // 整段全部 token（含透明前缀区：`env GIT_PAGER=evil git log` 的
+        // 赋值在包装器参数位）。
+        keys.extend(env_assignment_keys(&unit_tokens(&tokens), false));
+        // 解释器载荷（`bash -c "…"`/`cmd /c "…"`/`python -c "…"`）：载荷
+        // 切段后按载荷口径再收一遍分离式键（见函数文档）。
+        let normalized = normalize_exec_command(&seg);
+        for payload in extract_interpreter_payloads(&normalized) {
+            for unit in crate::command_arity::command_segments(&payload) {
+                let unit_words = crate::command_arity::analysis_tokens(&unit);
+                keys.extend(env_assignment_keys(&unit_tokens(&unit_words), true));
+            }
+        }
+    }
+    let mut hits: Vec<&'static str> = Vec::new();
+    for key in keys {
+        if let Some(hit) = DANGEROUS_ENV_KEYS.iter().find(|k| **k == key) {
+            hits.push(hit);
+        }
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    hits
+}
+
+/// 扫描面 token 向量里的 env 赋值键（大写归一）。两种词形：
+///
+/// - 紧贴式：`NAME=value` / `$env:NAME=value`（`$env:` 前缀只剥一层，
+///   PowerShell 变量语法）。名合法性与归约端同源
+///   （[`crate::command_arity::is_env_name`]）；值为空不计。
+/// - 分离式：名与值被空格拆开（`$env:NAME = 'evil'`、`NAME = 'evil'`、
+///   `os.environ['NAME'] = 'evil'`、`process.env.NAME = 'evil'`——
+///   [`unit_tokens`] 已把括号/逗号/分号切开）。**载荷口径**
+///   （`payload=true`）才认裸 `NAME` 与 `点号前缀.NAME`（`os.environ`/
+///   `process.env`）：解释器载荷里赋值文法由脚本语言定，键名两侧没有
+///   shell 约束；顶层命令的裸 `NAME` 后随 `=` 多半是普通参数
+///   （`--opt NAME = value`），不认，压误拦。
+///
+/// `=` 与值之间也可有空格（`NAME= value` / `NAME =value`）。
+pub(crate) fn env_assignment_keys(tokens: &[String], payload: bool) -> Vec<String> {
+    const PS_PREFIX: &str = "$env:";
+    // `name` 之后的 token 是不是带非空值的 `=`（或 `=` 后随非空值 token）。
+    // 语句屏障与 PowerShell `$null`（`$env:X = $null` = 删除变量）都算
+    // 空值：不安装任何执行面。
+    let value_follows = |eq: &str, next: Option<&String>| {
+        if eq.len() > 1 {
+            return true;
+        }
+        next.is_some_and(|n| !n.is_empty() && n != STMT_BARRIER && n != "$null")
+    };
+    let tight = |word: &str| -> Option<String> {
+        // PowerShell `$env:NAME=value`：先剥前缀再按紧贴式解析
+        let word = word.strip_prefix(PS_PREFIX).unwrap_or(word);
+        let (name, value) = word.split_once('=')?;
+        if !crate::command_arity::is_env_name(name) || value.is_empty() {
+            return None;
+        }
+        Some(name.to_ascii_uppercase())
+    };
+    let mut keys = Vec::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        if let Some(key) = tight(tok) {
+            keys.push(key);
+            continue;
+        }
+        // 分离式：本 token 是「名」，下一个 token 以 `=` 起头
+        let Some(next) = tokens.get(i + 1) else {
+            continue;
+        };
+        let Some(eq_rest) = next.strip_prefix('=') else {
+            continue;
+        };
+        let name = if let Some(name) = tok.strip_prefix(PS_PREFIX) {
+            name
+        } else if payload {
+            tok.rsplit('.').next().unwrap_or("")
+        } else {
+            continue;
+        };
+        if !crate::command_arity::is_env_name(name) || !value_follows(eq_rest, tokens.get(i + 2)) {
+            continue;
+        }
+        keys.push(name.to_ascii_uppercase());
+    }
+    keys
+}
+
+/// exec 型 git 配置键判定（[`git_exec_forms`] 内核；`git config` 写入臂
+/// 同源共用）。`key` = 归一化小写后的配置键；`value` = 同一注入的值
+/// （`-c k=v` 的 `=` 右侧 / `git config k v` 的后随位置参数），**值缺席
+/// = 不安装任何执行面**（`-c k` 是单次解除、`git config k` 是只读查询）
+/// ——一律不命中。
+///
+/// 词表从紧论证（误拦率）：exact 表只收执行外部程序的键
+/// （core.sshcommand/core.pager/credential.helper/filter 入口 diff.external
+/// 等）；`core.fsmonitor` 值门控（`true`/`false` = 内置 daemon 开/关，
+/// 良性放行；hook 路径与其余值命中）；族表按键形态收窄——`diff.*` 只认
+/// `.textconv`/`.command` 后缀（`diff.algorithm`/`diff.renames` 等良性调优
+/// 键放行）、`filter.*` 只认 `.clean`/`.smudge`/`.process`
+/// （`filter.<drv>.required` 是布尔非执行）、`merge.*` 只认 `.driver`；
+/// 值门控族：`alias.*`/`submodule.*.update` 仅值以 `!` 开头（shell 语法
+/// 别名/更新命令——`alias.co=checkout` 良性放行）；`protocol.ext.allow`/
+/// `protocol.allow` 仅非否定值（出厂 ext = never，`user`/`always` 才解锁
+/// ext:: 助手协议——其余协议的 allow 取值只是传输许可，
+/// `-c protocol.file.allow=always` 是 CI 递归克隆本地子模块的常见写法）。
+fn git_exec_config_key(key: &str, value: Option<&str>, hits: &mut Vec<&'static str>) {
+    const EXEC_KEYS_EXACT: &[&str] = &[
+        "core.sshcommand",
+        "core.gitproxy",
+        "core.pager",
+        "core.editor",
+        "core.hookspath",
+        "core.askpass",
+        "core.alternaterefscommand",
+        "core.worktree",
+        "credential.helper",
+        "gpg.program",
+        "gpg.ssh.program",
+        "uploadpack.packobjectshook",
+        "include.path",
+        "diff.external",
+        "diff.externaldifftool",
+    ];
+    // (键前缀, 后缀集；空串 = 任意后缀)
+    const EXEC_KEY_FAMILIES: &[(&str, &[&str])] = &[
+        ("diff.", &[".textconv", ".command"]),
+        ("filter.", &[".clean", ".smudge", ".process"]),
+        ("merge.", &[".driver"]),
+        ("url.", &[".insteadof", ".pushinsteadof"]),
+        ("tar.", &[".command"]),
+        ("includeif.", &[".path"]),
+        ("submodule.", &[".update"]),
+        ("protocol.", &[".allow"]),
+        // per-URL 凭据助手（`credential.https://host.helper`）
+        ("credential.", &[".helper"]),
+        // 外部浏览器命令（`git web--browse` / `git help --web`）
+        ("browser.", &[".cmd", ".path"]),
+        ("alias.", &[""]),
+    ];
+    if key == "core.fsmonitor" {
+        // 值门控：true/false = 内置文件系统监视 daemon 开/关（进程内
+        // IPC，非外部程序）；其余值 = hook 路径（status/diff 刷新 index
+        // 时执行）。数字等冷门值不猜语义，按 hook 方向命中（多弹一次卡）。
+        if value.is_some_and(|v| v != "true" && v != "false") {
+            hits.push("config-exec");
+        }
+        return;
+    }
+    // 值缺席不安装执行面（见函数文档）。
+    let Some(value) = value else {
+        return;
+    };
+    if key == "sendemail.smtpserver" {
+        // 值门控：主机名良性；路径形态（`git send-email` 把邮件管道给该
+        // 命令，2.46 实测 `--smtp-server=<脚本>` 即执行）。
+        let path_like =
+            value.contains(['/', '\\']) || value.starts_with('.') || value.starts_with('~');
+        if path_like {
+            hits.push("config-exec");
+        }
+        return;
+    }
+    // 全协议默认策略（顶层键，无 `<协议>` 段）：非否定值把 ext:: 等助手
+    // 协议一并放开（git 的取值顺序：`protocol.<协议>.allow` → `protocol.allow`
+    // → 内置默认 ext=never）。
+    let negated = matches!(value, "never" | "false" | "off" | "no" | "0");
+    if key == "protocol.allow" {
+        if !negated {
+            hits.push("config-exec");
+        }
+        return;
+    }
+    if EXEC_KEYS_EXACT.contains(&key) {
+        hits.push("config-exec");
+        return;
+    }
+    for (prefix, suffixes) in EXEC_KEY_FAMILIES {
+        if !key.starts_with(prefix) {
+            continue;
+        }
+        if !suffixes
+            .iter()
+            .any(|s| key.len() >= prefix.len() + s.len() && key.ends_with(s))
+        {
+            continue;
+        }
+        match *prefix {
+            // 值门控族：良性值放行（`-c alias.co=checkout`、
+            // `-c submodule.x.update=checkout`、`-c protocol.http.allow=never`）。
+            "alias." | "submodule." => {
+                if value.starts_with('!') {
+                    hits.push("alias");
+                }
+            }
+            "protocol." => {
+                if key == "protocol.ext.allow" && !negated {
+                    hits.push("config-exec");
+                }
+            }
+            _ => hits.push("config-exec"),
+        }
+        return;
+    }
+}
+
+/// `-c`/`-C` 的值判定（[`git_exec_forms`] 全局选项臂；段已小写化，两旗标
+/// 同形——`-C <path>` 的换目录形态此前被当成配置注入整体漏判）：
+///
+/// - 含 `=` → 配置注入 `k=v`，交 [`git_exec_config_key`] 按键判定；
+/// - 无 `=` → 按目标形态分流：**逃逸形态**（绝对路径、`~`、`..` 上溯、
+///   盘符、`$`/`%` 变量展开头）= 换目录，命中 `c-path`；其余不命中——
+///   树内相对目录（`git -C docs status`）与裸配置键解除（`git -c
+///   core.pager status`，单次置空不安装执行面）都不跨出工作区。
+///
+/// 诚实边界：树内相对目录若是出工作区的符号链接/junction 静态看不出；
+/// 路径本身含 `=` 的换目录形态会被当成配置注入（键打不中词表）。
+fn git_dash_c_value(value: &str, hits: &mut Vec<&'static str>) {
+    if let Some((k, v)) = value.split_once('=') {
+        git_exec_config_key(k, Some(v), hits);
+        return;
+    }
+    let slash_norm = value.replace('\\', "/");
+    let bytes = slash_norm.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphanumeric() && bytes[1] == b':';
+    let escapes = slash_norm.starts_with('/')
+        || slash_norm.starts_with('~')
+        || slash_norm.starts_with("..")
+        || slash_norm.contains("/..")
+        || slash_norm.starts_with('$')
+        || slash_norm.starts_with('%')
+        || drive;
+    if escapes {
+        hits.push("c-path");
+    }
+}
+
+/// 全局选项区扫描（[`git_exec_forms`] 的前半段，另被 [`git_dangerous_forms`]
+/// 的子命令锚定复用——子命令下标是同一份全局选项消耗表的产物，不另
+/// 写一份走表逻辑）。返回 `(全局选项命中, 子命令下标)`；子命令 = 首个
+/// 不以 `-` 起头的 token（None = 无子命令，`git --version`；遇语句屏障
+/// 即止——本条 git 命令到此为止）。
+fn git_global_scan(rest: &[&str]) -> (Vec<&'static str>, Option<usize>) {
+    let mut hits: Vec<&'static str> = Vec::new();
+    let mut i = 0usize;
+    let mut sub_idx: Option<usize> = None;
+    // 全局选项区（首个非 `-` token = 子命令）。逐 token 消耗：值分离形态
+    // （`-C <path>`）消耗两个 token，防止值 token 被误认子命令。
+    while i < rest.len() {
+        let t = rest[i];
+        if t == STMT_BARRIER {
+            break;
+        }
+        if !t.starts_with('-') {
+            sub_idx = Some(i);
+            break;
+        }
+        if t == "-c" {
+            // 段已小写化：`-c <k=v>`（配置注入）与 `-C <path>`（换目录）同形。
+            if let Some(v) = rest.get(i + 1) {
+                git_dash_c_value(v, &mut hits);
+            }
+            i += 2;
+        } else if t.len() > 2 && t.starts_with("-c") {
+            // 紧贴形态 `-ckey=value` / `-C<path>`
+            git_dash_c_value(&t[2..], &mut hits);
+            i += 1;
+        } else if t.starts_with("--config-env") {
+            hits.push("config-env");
+            i += 1;
+        } else if t == "--exec-path" {
+            // 无后随 = 打印路径退出（良性）；有后随 = 设置形态（空格值）
+            if rest.len() > i + 1 {
+                hits.push("exec-path");
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if t.starts_with("--exec-path=") {
+            hits.push("exec-path");
+            i += 1;
+        } else if t.starts_with("--git-dir")
+            || t.starts_with("--work-tree")
+            || t.starts_with("--attr-source")
+        {
+            hits.push(if t.starts_with("--git-dir") {
+                "git-dir"
+            } else if t.starts_with("--work-tree") {
+                "work-tree"
+            } else {
+                "attr-source"
+            });
+            if t.contains('=') {
+                i += 1;
+            } else {
+                i += 2;
+            }
+        } else if t == "-p" || t == "--paginate" {
+            // 小写化后 `-P`（--no-pager）与本项同形：`git -P log` 误拦一次
+            // 卡（冷门短旗标，长形态 `--no-pager` 走下方无值消耗臂）。
+            // 输出是管道时 git 实际不启动 pager（agent exec 的常态），命中
+            // 只在终端/伪终端场景有实际拦截意义——纵深保留。
+            hits.push("paginate");
+            i += 1;
+        } else if t.starts_with("--namespace") || t.starts_with("--super-prefix") {
+            // 不命中但值分离形态照常消耗，防值 token 冒充子命令。
+            if t.contains('=') {
+                i += 1;
+            } else {
+                i += 2;
+            }
+        } else {
+            // 其余全局选项按无值选项消耗（-v/--bare/--no-pager/-P/…）。
+            i += 1;
+        }
+    }
+    (hits, sub_idx)
+}
+
+/// git 代码执行形态扫描（S31-2/B48 git 安全面，2026-12-18）。
+///
+/// 背景：出厂 allow 规则 `git *` 按 pattern 归约**全量放行**（不区分子
+/// 命令/选项），而 git 有一大批「读命令之名、行进程执行之实」的形态：
+///
+/// - 全局 `-c` 注入 exec 型配置键（`alias.*='!cmd'`、`core.sshCommand`、
+///   `core.fsmonitor`、`core.pager`、`credential.helper`、`diff.external`、
+///   `diff.*.textconv`、`filter.*.clean/smudge`、`merge.*.driver`、
+///   `url.*.insteadof`、`protocol.ext.allow=user`、`browser.*.cmd`…）——键表见
+///   [`git_exec_config_key`]；`--config-env=*` 值取自环境不可静态审视，
+///   一律命中。
+/// - `ext::` 远程助手协议：出厂策略 ext=never（2.46 实测
+///   `git clone "ext::…"` 报 `transport 'ext' not allowed`），要配合
+///   `protocol.ext.allow=user|always`（配置注入/写入/`.git/config`/
+///   `GIT_ALLOW_PROTOCOL` env）才活——后者各自的闸之外，这里对任意位置
+///   的 `ext::` 前缀 token 再兜一道（纵深：仓库本地配置/环境预置解锁后
+///   的使用面）。
+/// - 全局选项：`--exec-path=<path>`（替换 git-* 子命令查找目录）、
+///   `-C <逃逸路径>`（跨目录执行——工作区逃逸的读面/写面都从这里走；
+///   树内相对目录不命中，形态判定见 [`git_dash_c_value`]）、
+///   `--git-dir`/`--work-tree`（仓库重定向）、`--attr-source`、
+///   `-p`/`--paginate`（stdout 是终端时强制走 pager——执行 `core.pager`；
+///   管道/重定向输出时 git 不启动 pager，2.46 实测两种形态都验过）。
+/// - 子命令级：`rebase -x/--exec`、`bisect run`、`filter-branch`（全部
+///   *-filter 都进 shell）、`submodule foreach`、`difftool`/`mergetool`
+///   （外部对比工具由仓库配置决定）、`web--browse`/`help --web`（外部
+///   浏览器）、`send-email --smtp-server=`（管道给外部命令）、`hook run`、
+///   `push --receive-pack=`/`--exec=`、
+///   `fetch/pull/ls-remote/clone/remote/archive --upload-pack=`/
+///   `-u`/`--remote-exec=`。
+///
+/// 消费点与 [`scan_dangerous_flags`] 相同（两个自动放行臂）——命中 =
+/// 降级弹卡 + 审计 `flag_hit=`，不拦截。词表从紧论证：全部命中项都执行
+/// 外部程序或跨目录/换仓库上下文，agent 日常 git 读操作
+/// （status/log/diff/add/commit、无 flag push）零命中；`-c` 只对 exec 型
+/// 键命中（`-c core.quotepath=false` 等放行）；`-C` 只对逃逸路径形态
+/// 命中；`--paginate`/小写化后同形的 `-P` 误拦成本 = 一次人工卡
+/// （fail-closed 方向）。
+///
+/// 边界（诚实注记）：**隐式**外部 diff/textconv（仓库本地 .git/config 的
+/// `diff.external`/`textconv` 在 `git diff/show/log` 时静默执行）不在本
+/// 词表面——默认姿态下逐次弹卡会打爆日常读操作，由 GitTool 读动作构造
+/// `--no-ext-diff --no-textconv` + `-c core.fsmonitor=false` 封堵
+/// （nemesis-agent 侧）；未知的未来全局选项按无值选项消耗（新增 exec 型
+/// 全局选项需跟进本表）。**隐式 hooks / 编辑器**（`commit`/`push`/`merge`/
+/// `checkout` 触发 hooksPath 下的 hook、无 `-m` 的 `commit`/`tag -a` 启动
+/// `core.editor`——2.46 实测五种编辑器形态全部启动）同属隐式面不命中：
+/// 安装面由 `git config` 写入臂与 `-c` 键表把守，逐次提交弹卡会打爆日常
+/// 提交流；显式触发面 `hook run` 与写入面 `config -e` 仍命中。
+///
+/// 结构：全局选项区走表在 [`git_global_scan`]（返回子命令下标），本函数
+/// 在其后判子命令级形态 + `ext::` 任意位置兜底。`rest` = git 命令词之后
+/// 的 token 向量。
+fn git_exec_forms(rest: &[&str]) -> Vec<&'static str> {
+    let (mut hits, sub_idx) = git_global_scan(rest);
+    if let Some(idx) = sub_idx {
+        let sub = rest[idx];
+        let after = sub_args(rest, idx);
+        let has = |f: &str| after.contains(&f);
+        let starts = |p: &str| after.iter().any(|t| t.starts_with(p));
+        match sub {
+            "rebase" if after.iter().any(|t| *t == "-x" || t.starts_with("--exec")) => {
+                hits.push("rebase-exec")
+            }
+            "bisect" if has("run") => hits.push("bisect-run"),
+            "filter-branch" => hits.push("filter-branch"),
+            "difftool" | "mergetool" => hits.push("difftool"),
+            // 外部浏览器命令由配置决定（`browser.<tool>.cmd`/
+            // `browser.<tool>.path`；2.46 实测 `git -c browser.x.cmd='… %1'
+            // web--browse --browser=x <doc>` 即执行）。
+            "web--browse" => hits.push("web-browse"),
+            "help" if has("--web") || has("-w") => hits.push("web-browse"),
+            // `--smtp-server=<路径>` = 把邮件管道给该命令（同实测）。
+            "send-email" if starts("--smtp-server") => hits.push("smtp-server"),
+            "submodule" if has("foreach") => hits.push("submodule-foreach"),
+            "hook" if has("run") => hits.push("hook-run"),
+            "config" => {
+                // 不安装执行面的形态跳过：只读（--get/--list/-l…——
+                // `git config --get core.sshcommand` 是无害读取）与纯移除
+                // （--unset/--unset-all）。读写 flag 混用时 git 自身报参数
+                // 数错误、不落盘（2.46 实测五种混合全拒），按任一存在即跳
+                // 是安全的；读写混合段按段切分各自扫描。
+                let non_exec = after.iter().any(|t| {
+                    matches!(
+                        *t,
+                        "--get"
+                            | "--get-all"
+                            | "--get-regexp"
+                            | "--list"
+                            | "-l"
+                            | "--unset"
+                            | "--unset-all"
+                    )
+                });
+                if !non_exec {
+                    // 启动外部编辑器（core.editor）与整节改名（把非 exec
+                    // 节名改成 exec 键所在节，两步安装的收口）同为写入面。
+                    if after
+                        .iter()
+                        .any(|t| matches!(*t, "--edit" | "-e" | "--rename-section"))
+                    {
+                        hits.push("config-exec");
+                    }
+                    for (ai, a) in after.iter().enumerate() {
+                        // 位置参数对：裸键 + 其后首个非选项 token 为值。
+                        // 不取「紧邻 token」——git 的 parse-options 允许选项
+                        // 混排在位置参数之间（`git config core.pager --add
+                        // evil` 实际写入 core.pager=evil），紧邻取值会把值
+                        // 让给选项 token 而整体漏扫。`git config alias.x
+                        // '!cmd'` 归一化剥引号后值是独立 token，同臂覆盖；
+                        // `k=v` 连写形态 git 报错不落盘，照扫（多扫无害）。
+                        let (key, eq_value) = match a.split_once('=') {
+                            Some((k, v)) => (k, Some(v)),
+                            None => (
+                                *a,
+                                after[ai + 1..]
+                                    .iter()
+                                    .copied()
+                                    .find(|v| !v.starts_with('-')),
+                            ),
+                        };
+                        git_exec_config_key(key, eq_value, &mut hits);
+                    }
+                }
+            }
+            "push" | "send-pack" if starts("--receive-pack") || starts("--exec") => {
+                hits.push("receive-pack")
+            }
+            "fetch" | "pull" | "ls-remote" | "clone" | "remote" | "archive"
+                if after.iter().any(|t| {
+                    t.starts_with("--upload-pack")
+                        || t.starts_with("--exec")
+                        || t.starts_with("--remote-exec")
+                        || (sub == "clone" && t.starts_with("-u"))
+                }) =>
+            {
+                hits.push("upload-pack")
+            }
+            _ => {}
+        }
+    }
+    if rest.iter().any(|t| t.starts_with("ext::")) {
+        hits.push("ext-remote");
+    }
     hits
 }
 
@@ -590,6 +1578,10 @@ mod cov_tests;
 #[cfg(test)]
 mod dangerous_flag_tests;
 #[cfg(test)]
+mod env_prefix_tests;
+#[cfg(test)]
 mod substitution_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wrapper_forms_tests;

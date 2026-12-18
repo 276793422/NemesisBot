@@ -1,7 +1,8 @@
 use super::{
-    escape_closing_tag, escape_like, md_table_cell, redact_url_secrets, sanitize_csv,
-    sanitize_path_segment, sanitize_tsv, sanitize_url_for_log,
+    close_tag_on_prefix_truncation, escape_closing_tag, escape_like, md_table_cell,
+    redact_url_secrets, sanitize_csv, sanitize_path_segment, sanitize_tsv, sanitize_url_for_log,
 };
+use std::borrow::Cow;
 
 #[test]
 fn plain_ids_pass_through() {
@@ -733,4 +734,122 @@ fn md_table_cell_escapes_pipe_and_line_breaks() {
     assert_eq!(md_table_cell("a\r\nb"), "a  b");
     assert_eq!(md_table_cell("normal"), "normal");
     assert_eq!(md_table_cell(""), "");
+}
+
+// ===== S29（2026-12-18）：前缀截断后的标记闭合补齐 =====
+//
+// 外层包裹文本按前缀截断后「有开无闭」——其后追加的定位符/后续对话在
+// 标记语义上都落进未闭合的外部数据区。四判定臂逐臂钉死；不补的形态
+// 一律 Borrowed 直返（零分配零字节变化）。
+
+const S29_OPEN: &str = "<o>\n";
+const S29_CLOSE: &str = "\n</o>";
+
+#[test]
+fn close_tag_on_prefix_truncation_closes_a_cut_wrap() {
+    // 完整包裹被前缀截断：开标签在、闭合标签落在被截掉的部分 → 补闭合。
+    let original = format!("{S29_OPEN}abcdef{S29_CLOSE}");
+    let truncated = &original[..S29_OPEN.len() + 3];
+    assert_eq!(truncated, "<o>\nabc");
+    let out = close_tag_on_prefix_truncation(&original, truncated, S29_OPEN, S29_CLOSE);
+    assert!(matches!(out, Cow::Owned(_)), "补闭合必须是 Owned");
+    assert_eq!(out, "<o>\nabc\n</o>");
+    // 原件未被改写。
+    assert_eq!(original, "<o>\nabcdef\n</o>");
+}
+
+#[test]
+fn close_tag_on_prefix_truncation_cut_inside_close_tag_still_closes() {
+    // 截断点落在闭合标签内部（产物尾部是闭合标签残片、不含完整 close）：
+    // 剥掉残片补完整标签——输出以完整 close 收尾且只含一个 close。
+    let original = format!("{S29_OPEN}abcdef{S29_CLOSE}");
+    let tag_start = original.len() - S29_CLOSE.len();
+    for cut in tag_start + 1..original.len() {
+        let truncated = &original[..cut];
+        assert!(!truncated.contains(S29_CLOSE));
+        let out = close_tag_on_prefix_truncation(&original, truncated, S29_OPEN, S29_CLOSE);
+        assert!(
+            matches!(out, Cow::Owned(_)),
+            "cut inside the close tag must be Owned: {truncated:?}"
+        );
+        assert!(
+            out.ends_with(S29_CLOSE),
+            "output must end with the full closing tag: {out:?}"
+        );
+        assert_eq!(
+            out.matches(S29_CLOSE).count(),
+            1,
+            "no dangling fragment left behind: {out:?}"
+        );
+        assert!(
+            out.starts_with("<o>\nabcdef"),
+            "content before the tag must survive: {out:?}"
+        );
+    }
+    // 截断点恰在闭合标签起点 = 普通前缀截断臂（直接追加）。
+    let out =
+        close_tag_on_prefix_truncation(&original, &original[..tag_start], S29_OPEN, S29_CLOSE);
+    assert_eq!(out, "<o>\nabcdef\n</o>");
+}
+
+#[test]
+fn close_tag_on_prefix_truncation_multibyte_content() {
+    // 多字节内容：字符边界切片，补闭合不产生/不破坏 UTF-8 边界。
+    let original = format!("{S29_OPEN}中文内容{S29_CLOSE}");
+    let truncated: String = original
+        .chars()
+        .take(S29_OPEN.chars().count() + 2)
+        .collect();
+    assert_eq!(truncated, "<o>\n中文");
+    let out = close_tag_on_prefix_truncation(&original, &truncated, S29_OPEN, S29_CLOSE);
+    assert_eq!(out, "<o>\n中文\n</o>");
+}
+
+#[test]
+fn close_tag_on_prefix_truncation_leaves_unrelated_forms_untouched() {
+    let full = format!("{S29_OPEN}abcdef{S29_CLOSE}");
+    let cases: Vec<(String, String)> = vec![
+        // ① 未截断（等长）
+        (full.clone(), full.clone()),
+        // ① 不是前缀
+        (full.clone(), "zzz".to_string()),
+        // ② 截断产物不以 open 开头（含空串）
+        (full.clone(), "abc".to_string()),
+        (full.clone(), String::new()),
+        // ② 截断产物已含 close（内容自身带闭合标签的形态）
+        (
+            format!("{S29_OPEN}ab{S29_CLOSE}cd{S29_CLOSE}"),
+            format!("{S29_OPEN}ab{S29_CLOSE}"),
+        ),
+        // ③ 被截部分不含 close——开标签本就无配对，不替外部内容伪造结构
+        (format!("{S29_OPEN}abcdef"), "<o>\nabc".to_string()),
+    ];
+    for (original, truncated) in cases {
+        let out = close_tag_on_prefix_truncation(&original, &truncated, S29_OPEN, S29_CLOSE);
+        assert!(
+            matches!(out, Cow::Borrowed(_)),
+            "non-matching form must stay Borrowed: {truncated:?}"
+        );
+        assert_eq!(out, truncated, "bytes must be unchanged: {truncated:?}");
+    }
+}
+
+#[test]
+fn close_tag_on_prefix_truncation_untrusted_shell_shape() {
+    // 消费方的真实壳形态（untrusted_content 标签）端到端一例。
+    let open = "<untrusted_content>\n";
+    let close = "\n</untrusted_content>";
+    let original = format!("{open}page body{}{close}", "x".repeat(5000));
+    let truncated: String = original.chars().take(2000).collect();
+    let out = close_tag_on_prefix_truncation(&original, &truncated, open, close);
+    assert!(
+        out.ends_with(close),
+        "preview must end with the closing tag"
+    );
+    assert_eq!(out.matches("</untrusted_content>").count(), 1);
+    assert_eq!(
+        &out[..2000],
+        truncated,
+        "preview bytes before the tag unchanged"
+    );
 }

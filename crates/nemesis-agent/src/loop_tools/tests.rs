@@ -5977,7 +5977,14 @@ async fn exec_async_strips_sensitive_env_from_child() {
 }
 
 #[tokio::test]
-async fn git_tool_commit_hook_does_not_see_sensitive_env() {
+async fn git_tool_checkout_smudge_filter_does_not_see_sensitive_env() {
+    // S31-4（2026-12-18）后的通道迁移：原探针 = pre-commit 钩子（bug178），
+    // 钩子已被 core.hooksPath 硬化**结构性关闭**（钩子不再点火，泄露面
+    // 随之消失；钩子抑制本身由 git_tool_tests::write_actions_do_not_run_
+    // repo_pre_commit_hook 活体覆盖）。env 净化保证改用仍活着的 git 子
+    // 进程通道探针：clean/smudge filter（checkout 时对内容变化文件点火，
+    // -c fsmonitor/hooksPath 旗标不影响 filter 面）——语义等价：git 链
+    // 派生的任意外部程序不得看到敏感环境变量。
     let tmp = TempDir::new().unwrap();
     let git = |args: &[&str]| -> std::process::Output {
         std::process::Command::new("git")
@@ -5998,42 +6005,83 @@ async fn git_tool_commit_hook_does_not_see_sensitive_env() {
     for [k, v] in [["user.name", "t"], ["user.email", "t@example.com"]] {
         let _ = git(&["config", k, v]);
     }
-    // pre-commit 钩子（cwd = 工作树根）：把可见环境写进探针文件。仓库
-    // 内容模型可控 → 钩子是 git 链路上的任意代码执行点，必须同受闸。
-    let hook = tmp.path().join(".git").join("hooks").join("pre-commit");
+    // 探针脚本 = filter 驱动（clean/smudge 同体）：把可见环境写进探针
+    // 文件后 cat 透传（filter 契约必须回吐内容，否则文件被清空）。
+    // 仓库内容模型可控 → filter 驱动是 git 链路上的任意代码执行点，必须
+    // 同受闸。
+    let probe = tmp.path().join("probe_filter.sh");
+    let env_file = tmp.path().join("filter_env.txt");
+    let probe_path = probe.to_string_lossy().replace('\\', "/");
+    let env_path = env_file.to_string_lossy().replace('\\', "/");
     std::fs::write(
-        &hook,
-        "#!/bin/sh\necho \"SENS=$NB_BUG178_PROBE_KEY_GIT PLAIN=$NB_BUG178_PROBE_PLAIN_GIT\" > hook_env.txt\n",
+        &probe,
+        format!(
+            "#!/bin/sh\necho \"SENS=$NB_BUG178_PROBE_KEY_GIT PLAIN=$NB_BUG178_PROBE_PLAIN_GIT\" > \"{env_path}\"\ncat\n"
+        ),
     )
     .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    std::fs::write(tmp.path().join("a.txt"), "x").unwrap();
+    let _ = git(&["config", "filter.probe.clean", &probe_path]);
+    let _ = git(&["config", "filter.probe.smudge", &probe_path]);
+    std::fs::write(tmp.path().join(".gitattributes"), "f.txt filter=probe\n").unwrap();
+    std::fs::write(tmp.path().join("f.txt"), "v1\n").unwrap();
     assert!(
-        git(&["add", "a.txt"]).status.success(),
-        "git add must succeed"
+        git(&["add", "-A"]).status.success(),
+        "armed git add (clean filter) must succeed"
     );
+    assert!(
+        git(&["commit", "-q", "-m", "v1"]).status.success(),
+        "armed base commit must succeed"
+    );
+    assert!(
+        env_file.exists(),
+        "fixture must be armed: clean filter must have run during add"
+    );
+    let _ = std::fs::remove_file(&env_file);
+
+    let tool = GitTool::new(tmp.path().to_string_lossy().to_string());
+    // main 上推进一版（f.txt v2），再 checkout 回 v1 分支 → 内容变化
+    // → smudge 点火。
+    let _ = tool
+        .execute(
+            r#"{"action":"branch_create","name":"other"}"#,
+            &script_ctx(),
+        )
+        .await
+        .expect("branch_create must succeed");
+    std::fs::write(tmp.path().join("f.txt"), "v2\n").unwrap();
+    tool.execute(r#"{"action":"add","paths":"f.txt"}"#, &script_ctx())
+        .await
+        .expect("add must succeed");
+    tool.execute(r#"{"action":"commit","message":"v2"}"#, &script_ctx())
+        .await
+        .expect("commit must succeed");
 
     let _probe = EnvProbeGuard::set("GIT");
-    let tool = GitTool::new(tmp.path().to_string_lossy().to_string());
-    tool.execute(
-        r#"{"action":"commit","message":"bug178 probe"}"#,
-        &script_ctx(),
-    )
-    .await
-    .expect("commit with passing hook must succeed");
-    let content = std::fs::read_to_string(tmp.path().join("hook_env.txt"))
-        .expect("pre-commit hook must have run");
+    tool.execute(r#"{"action":"checkout","ref":"other"}"#, &script_ctx())
+        .await
+        .expect("checkout must succeed");
+    let content =
+        std::fs::read_to_string(&env_file).expect("smudge filter must have run during checkout");
     assert!(
         content.contains("PLAIN=plain-marker"),
-        "非敏感变量必须可见（钩子管道自证）: {content:?}"
+        "非敏感变量必须可见（filter 管道自证）: {content:?}"
     );
     assert!(
         !content.contains("sensitive-marker"),
-        "git 子进程链（钩子）不得看到敏感环境变量: {content:?}"
+        "git 子进程链（filter 驱动）不得看到敏感环境变量: {content:?}"
+    );
+    // 工作树内容经 cat 透传保持完好（filter 契约自证）；行尾交给平台
+    // core.autocrlf（Windows 检出常态 CRLF），只比内容。
+    let f = std::fs::read_to_string(tmp.path().join("f.txt")).unwrap();
+    assert_eq!(
+        f.trim_end(),
+        "v1",
+        "smudge passthrough must keep content intact"
     );
 }
 

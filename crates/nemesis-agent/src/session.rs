@@ -8,7 +8,7 @@
 //!   [`SessionStore::rebuild_from_chat_log`])
 //! - Token estimation and force compression utilities
 //!
-//! （对话摘要的 LLM 驱动实现已收敛到 `loop::compact` 的六节结构化摘要——
+//! （对话摘要的 LLM 驱动实现已收敛到 `loop::compact` 的结构化摘要——
 //! 旧 `Summarizer` 批式路径 2026-09-28 随真源归一退役。）
 
 use std::collections::HashMap;

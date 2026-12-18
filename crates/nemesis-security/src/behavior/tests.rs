@@ -370,6 +370,9 @@ fn seed_chain(ws: &std::path::Path, lines: &[String]) {
 
 #[test]
 fn run_baseline_end_to_end_reports_and_fires() {
+    // alert::tests 同款纪律：run_*baseline 可能向进程级 alert HUB 实发
+    // BehaviorAnomaly——与持锁断言 HUB 的测试互斥。
+    let _serial = crate::alert::HUB_TEST_LOCK.lock();
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("workspace");
     // 基线：3 天前/2 天前各 20 次 exec（活跃日均 20 → 阈值 max(60,20)=60）。
@@ -409,6 +412,8 @@ fn run_baseline_end_to_end_reports_and_fires() {
 
 #[test]
 fn run_baseline_immature_only_writes_report() {
+    // 同款纪律：与持锁断言 HUB 的测试互斥（见 run_baseline_end_to_end）。
+    let _serial = crate::alert::HUB_TEST_LOCK.lock();
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("workspace");
     // 基线只有 2 事件 < 10 → 建立期：今日再炸也只落报告。
@@ -429,6 +434,8 @@ fn run_baseline_immature_only_writes_report() {
 
 #[test]
 fn run_baseline_empty_chain_writes_report() {
+    // 同款纪律：与持锁断言 HUB 的测试互斥（见 run_baseline_end_to_end）。
+    let _serial = crate::alert::HUB_TEST_LOCK.lock();
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("workspace");
     std::fs::create_dir_all(&ws).unwrap();
@@ -443,6 +450,8 @@ fn run_baseline_empty_chain_writes_report() {
 
 #[test]
 fn run_baseline_window_slices_out_stale_days() {
+    // 同款纪律：与持锁断言 HUB 的测试互斥（见 run_baseline_end_to_end）。
+    let _serial = crate::alert::HUB_TEST_LOCK.lock();
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("workspace");
     // 30 天前 100 次（窗外，不进基线）+ 昨天 15 次（窗内）。
@@ -587,6 +596,8 @@ fn ueba_user_baseline_per_user_sample_gate() {
 
 #[test]
 fn ueba_run_end_to_end_user_report_and_alerts() {
+    // 同款纪律：与持锁断言 HUB 的测试互斥（见 run_baseline_end_to_end）。
+    let _serial = crate::alert::HUB_TEST_LOCK.lock();
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("workspace");
     // u1：基线 2 天 × 20 exec → 今天 120（frequency+operation_spike）。
@@ -635,6 +646,8 @@ fn ueba_run_end_to_end_user_report_and_alerts() {
 
 #[test]
 fn ueba_run_truncates_at_100_users() {
+    // 同款纪律：与持锁断言 HUB 的测试互斥（见 run_baseline_end_to_end）。
+    let _serial = crate::alert::HUB_TEST_LOCK.lock();
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("workspace");
     // 120 个用户各 1 条今日事件 → 报告截到 100 条，truncated=true。
@@ -660,6 +673,8 @@ fn ueba_run_truncates_at_100_users() {
 
 #[test]
 fn ueba_run_empty_chain_writes_report() {
+    // 同款纪律：与持锁断言 HUB 的测试互斥（见 run_baseline_end_to_end）。
+    let _serial = crate::alert::HUB_TEST_LOCK.lock();
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("workspace");
     std::fs::create_dir_all(&ws).unwrap();

@@ -424,3 +424,156 @@ fn workflow_edit_absent_yields_no_section() {
         .join("\n");
     assert!(!joined.contains("Workflow Editor Session"), "got: {joined}");
 }
+
+// ---------------------------------------------------------------------------
+// S30（2026-12-18）：自动记忆注入单条截断带显式标记
+// ---------------------------------------------------------------------------
+
+#[test]
+fn s30_clip_auto_inject_entry_under_limit_is_byte_identical() {
+    for content in [
+        "".to_string(),
+        "短条目".to_string(),
+        "a".repeat(299),
+        "a".repeat(300),
+        "中".repeat(300),
+    ] {
+        assert_eq!(
+            clip_auto_inject_entry(&content, MEMORY_INJECT_ENTRY_CHARS),
+            content,
+            "未超限逐字节原样：{:?}",
+            &content[..content.len().min(12)]
+        );
+    }
+}
+
+#[test]
+fn s30_clip_auto_inject_entry_over_limit_appends_mark() {
+    let out = clip_auto_inject_entry(&"a".repeat(301), MEMORY_INJECT_ENTRY_CHARS);
+    assert_eq!(
+        out,
+        format!("{}{}", "a".repeat(300), MEMORY_INJECT_TRUNCATION_MARK)
+    );
+    assert!(out.contains("已截断"), "truncation must be explicit");
+
+    let long = "b".repeat(5000);
+    let out = clip_auto_inject_entry(&long, MEMORY_INJECT_ENTRY_CHARS);
+    assert_eq!(
+        out.chars().count(),
+        300 + MEMORY_INJECT_TRUNCATION_MARK.chars().count()
+    );
+}
+
+#[test]
+fn s30_clip_auto_inject_entry_is_char_based_cjk_safe() {
+    // chars 口径：多字节内容不劈半不 panic；字符边界取前缀。
+    let out = clip_auto_inject_entry(&"中文".repeat(300), MEMORY_INJECT_ENTRY_CHARS);
+    let prefix: String = "中文".repeat(300).chars().take(300).collect();
+    assert_eq!(out, format!("{prefix}{MEMORY_INJECT_TRUNCATION_MARK}"));
+    assert_eq!(
+        out.chars().count(),
+        300 + MEMORY_INJECT_TRUNCATION_MARK.chars().count()
+    );
+
+    // 自定义上限与 0 上限。
+    assert_eq!(
+        clip_auto_inject_entry("abcdef", 3),
+        format!("abc{MEMORY_INJECT_TRUNCATION_MARK}")
+    );
+    assert_eq!(clip_auto_inject_entry("", 0), "");
+    assert_eq!(
+        clip_auto_inject_entry("x", 0),
+        MEMORY_INJECT_TRUNCATION_MARK
+    );
+}
+
+/// S30 调用点：超限记忆条目经 `prefetch_memory_context` 注入时带显式截断
+/// 标记，未超限条目逐字节原样（真实 MemoryManager + 确定性 embed，不依赖
+/// 向量插件）。
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn s30_prefetch_memory_context_marks_truncated_entries() {
+    use nemesis_memory::manager::{Config as MemoryManagerConfig, MemoryManager};
+    use nemesis_memory::types::{Entry, MemoryType};
+    use nemesis_memory::vector::{EmbeddingFunc, StoreConfig};
+
+    // 确定性 embed："match" 前缀 → [1,0]，其余 → [0,1]（正交 → 余弦 0）。
+    let embed: EmbeddingFunc = Box::new(|text: &str| -> Result<Vec<f32>, String> {
+        if text.starts_with("match") {
+            Ok(vec![1.0, 0.0])
+        } else {
+            Ok(vec![0.0, 1.0])
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = Arc::new(MemoryManager::new(&MemoryManagerConfig::new(dir.path())));
+    mgr.init_vector_store_with_embed(
+        embed,
+        StoreConfig {
+            embedding_tier: "ngram".into(),
+            plugin_path: None,
+            config_dir: None,
+            max_results: 10,
+            similarity_threshold: 0.7,
+            storage_path: dir.path().join("v.jsonl").to_string_lossy().to_string(),
+        },
+    )
+    .unwrap();
+    mgr.set_vector_enabled(true);
+
+    let long_body = format!("match {}", "细节".repeat(300)); // 606 字符 > 300
+    let short_body = "match short fact".to_string();
+    mgr.store_entry(Entry::new(MemoryType::LongTerm, long_body.clone()))
+        .await
+        .unwrap();
+    mgr.store_entry(Entry::new(MemoryType::LongTerm, short_body.clone()))
+        .await
+        .unwrap();
+
+    let al = cov_loop();
+    enable_auto_inject(&al, 3);
+    *al.memory.memory_inject_manager.write() = Some(mgr);
+    let inst = AgentInstance::new(cov_config());
+    inst.add_user_message("match anything");
+
+    let hits = al
+        .prefetch_memory_context(&inst, "test:chat1")
+        .await
+        .expect("two vector hits");
+    assert_eq!(hits.len(), 2, "both entries recalled: {hits:?}");
+
+    // 行形态 `[YYYY-MM-DD] <正文>`：剥日期戳后与截断函数产物逐字节一致。
+    fn body_of(line: &str) -> &str {
+        line.strip_prefix('[')
+            .and_then(|r| r.split_once("] "))
+            .map(|(_, b)| b)
+            .unwrap()
+    }
+    let long_line = hits
+        .iter()
+        .find(|h| h.contains("细节"))
+        .expect("long entry injected");
+    assert_eq!(
+        body_of(long_line),
+        clip_auto_inject_entry(&long_body, MEMORY_INJECT_ENTRY_CHARS),
+        "call site must route the entry through the clip"
+    );
+    assert!(body_of(long_line).ends_with(MEMORY_INJECT_TRUNCATION_MARK));
+    assert_eq!(
+        body_of(long_line).chars().count(),
+        300 + MEMORY_INJECT_TRUNCATION_MARK.chars().count()
+    );
+
+    let short_line = hits
+        .iter()
+        .find(|h| h.contains("short fact"))
+        .expect("short entry injected");
+    assert!(
+        short_line.ends_with(&short_body),
+        "under-limit entry stays verbatim"
+    );
+    assert!(
+        !short_line.contains("已截断"),
+        "no truncation mark on a full entry"
+    );
+}

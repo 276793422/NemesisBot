@@ -493,6 +493,47 @@ pub fn validate_workspace_path(
             }
         }
     }
+    // 仓库内部树保护（A4，2026-12-18）：写删族路径落在任何 `.git` 组件
+    // 下 = 拒（restrict 短路之前，**无条件不设开关**）。与 logs/config
+    // 两闸的「装配声明制」刻意不同：那两棵树在项目 loop 上下文是合法项目
+    // 内容（用户项目的 logs/、config/），故声明制；`.git` 在任何上下文
+    // 都不是文件工具的合法写面——hooks/config/objects 是仓库元数据，合法
+    // 修改面只有 git 工具与 exec（git 工具全链加固见 search_code.rs
+    // run_git 的 core.fsmonitor/core.hooksPath 双 -c；exec 面另有 S31 词表
+    // 与审批面）。威胁模型：write_file 写 `.git/hooks/pre-commit`（下个
+    // commit 任意命令执行——「克隆即执行」的自装形态）、写 `.git/config`
+    // 装 core.hooksPath/filter 驱动（绕执行体兜底，exec 面 git 不带 -c
+    // 硬化时即点火）、delete/rename `.git` 毁仓库。组件级精确比对
+    // （任意层级，对**归一后全路径**扫描——顺带覆盖 extra_roots 侧根）：
+    // 嵌套仓库（vendor/lib/.git）同罩；`.github`/`.gitignore`/
+    // `.gitattributes` 不是精确 `.git` 组件，不误伤；`x/../.git` 类假
+    // 形态经 canonicalize_for_compare 出栈按实际落点判。Windows 大小写
+    // 折叠（NTFS `.GIT` 与 `.git` 同目录）。
+    if family.is_write_delete() {
+        let resolved_guard = canonicalize_for_compare(&canonical);
+        let hits_git = resolved_guard.components().any(|c| match c {
+            std::path::Component::Normal(name) => {
+                #[cfg(windows)]
+                {
+                    name.to_string_lossy().eq_ignore_ascii_case(".git")
+                }
+                #[cfg(not(windows))]
+                {
+                    name == std::ffi::OsStr::new(".git")
+                }
+            }
+            _ => false,
+        });
+        if hits_git {
+            return Err(format!(
+                "access denied: '{}' is inside a repository's .git tree. \
+                 Git internals (hooks, config, objects, refs) must not be \
+                 created, modified or deleted via file tools; use the git \
+                 tool or shell git commands instead.",
+                path
+            ));
+        }
+    }
     if !boundary.restrict {
         return Ok(canonical);
     }

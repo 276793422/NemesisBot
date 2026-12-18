@@ -2540,13 +2540,17 @@ impl AgentLoop {
 // ---------------------------------------------------------------------------
 
 // / 文本真相已上收 nemesis-prompts（aux 模块，真源归一）：
-// 六节 schema 与文件台账标题在此 re-export——本 crate 内既有 `super:*`
+// 七节 schema 与两类台账标题在此 re-export——本 crate 内既有 `super:*`
 // 消费方（branch_summary、ws2 测试）路径不变。
-pub(crate) use crate::prompt::{FILE_LEDGER_HEADING, SUMMARY_SCHEMA_SECTIONS};
+pub(crate) use crate::prompt::{EXEC_LEDGER_HEADING, FILE_LEDGER_HEADING, SUMMARY_SCHEMA_SECTIONS};
 
 /// 台账条目上限。长会话的文件操作无界膨胀会反噬摘要本身；超限保
 /// 首次出现顺序截断，并聚合一行诚实注记。
 pub(crate) const FILE_LEDGER_MAX_ENTRIES: usize = 50;
+
+/// 命令台账条目上限（B51）。命令比文件操作更容易高频重复（构建/测试循环），
+/// 上限更紧；超限保首现顺序截断 + 诚实注记（与文件台账同款语义）。
+pub(crate) const EXEC_LEDGER_MAX_ENTRIES: usize = 20;
 
 /// 文件操作台账条目（宿主从覆盖段 assistant tool_calls 聚合，见
 /// [`collect_file_ops_ledger`]）。
@@ -2567,11 +2571,13 @@ pub(crate) struct FileOp {
 /// - `new_segment_turns`：旧摘要覆盖点之后的新增消息轮数（new_c - c），
 ///   UPDATE 指令据此告知模型「前缀末尾约 N 条是新增内容」。
 /// - `ledger`：宿主文件操作台账（空 = 覆盖段无文件操作）。
+/// - `exec_ledger`：宿主已执行命令台账（B51；空 = 覆盖段无命令执行）。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SummaryUpdate<'a> {
     pub existing: &'a str,
     pub new_segment_turns: usize,
     pub ledger: &'a [FileOp],
+    pub exec_ledger: &'a [String],
 }
 
 /// 构建摘要请求的尾部指令（batch / bare-concat / multipart 合并共用
@@ -2582,6 +2588,11 @@ pub(crate) fn build_summary_instruction(update: &SummaryUpdate<'_>) -> String {
         .iter()
         .map(|op| format!("- [{}] {}", op.kind, op.path))
         .collect();
+    let exec_lines: Vec<String> = update
+        .exec_ledger
+        .iter()
+        .map(|cmd| format!("- {cmd}"))
+        .collect();
     crate::prompt::render_summary_instruction(
         if update.existing.is_empty() {
             None
@@ -2590,10 +2601,11 @@ pub(crate) fn build_summary_instruction(update: &SummaryUpdate<'_>) -> String {
         },
         update.new_segment_turns,
         &ledger_lines,
+        &exec_lines,
     )
 }
 
-/// schema 解析。六节标题齐 → `Some(归一化文本)`（从首个 schema 节
+/// schema 解析。七节标题齐 → `Some(归一化文本)`（从首个 schema 节
 /// 标题行起截，剥掉模型客套前导）；任一缺失 → `None`（调用方回退自由
 /// 文本原样使用——解析失败绝不允许丢摘要或报错）。
 pub(crate) fn parse_structured_summary(reply: &str) -> Option<String> {
@@ -2723,11 +2735,73 @@ pub(crate) fn format_file_ledger_section(ledger: &[FileOp]) -> Option<String> {
     Some(out.trim_end().to_string())
 }
 
+/// 从覆盖段 assistant tool_calls 聚合已执行命令台账（B51）。
+///
+/// 命令提取复用 [`crate::checks_capture::extract_cmd`]（单一真相源——
+/// `exec` 取 `command` 字段原文、`run_checks` 渲染 `scope/filter` 摘要，
+/// 与交付证据 checks 块同源同形），名单复用
+/// [`crate::checks_capture::CHECKS_CLASS_TOOLS`]。与 checks 捕获的口径差
+/// （诚实边界）：这里只看 history 里的 tool_calls，无法区分「执行成功/
+/// 被闸拒绝」——被拒调用的 args 同样在 history 里。可接受：台账声明的是
+/// 「模型发起过这些命令」，Key Results 的结果证据仍以模型摘要 + checks
+/// 交付块为准；拒绝调用占比极小，个别噪声条目换取纯历史自洽（与
+/// collect_file_ops_ledger 同口径）。
+///
+/// 去重：完全相同的命令串只保留首次出现（构建/测试循环高频重复，不去重
+/// 会把 20 条预算烧光在同一个命令上）；首次出现顺序保留。累积性同文件
+/// 台账：每次压缩对完整前缀重算，旧摘要覆盖段的命令天然包含。
+pub(crate) fn collect_exec_ledger(messages: &[&crate::types::ConversationTurn]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in messages {
+        if m.role != "assistant" {
+            continue;
+        }
+        for tc in &m.tool_calls {
+            if !crate::checks_capture::is_checks_class(&tc.name) {
+                continue;
+            }
+            if let Some(cmd) = crate::checks_capture::extract_cmd(&tc.name, &tc.arguments)
+                && !out.contains(&cmd)
+            {
+                out.push(cmd);
+            }
+        }
+    }
+    out
+}
+
+/// 命令台账节渲染。空台账 → None；超 [`EXEC_LEDGER_MAX_ENTRIES`] 截断 +
+/// 注记（文件台账同款语义）。
+pub(crate) fn format_exec_ledger_section(exec: &[String]) -> Option<String> {
+    if exec.is_empty() {
+        return None;
+    }
+    let mut out = String::from(EXEC_LEDGER_HEADING);
+    out.push('\n');
+    let shown = exec.len().min(EXEC_LEDGER_MAX_ENTRIES);
+    for cmd in &exec[..shown] {
+        out.push_str(&format!("- {cmd}\n"));
+    }
+    if exec.len() > EXEC_LEDGER_MAX_ENTRIES {
+        out.push_str(&format!(
+            "- （另有 {} 条已执行命令未逐一列出）\n",
+            exec.len() - EXEC_LEDGER_MAX_ENTRIES
+        ));
+    }
+    Some(out.trim_end().to_string())
+}
+
 /// 收尾：schema 解析（失败回退自由文本原样，绝不炸）+ 超宽消息
-/// 省略注记 + 台账节宿主确定性追加（「压缩后摘要含台账节」不依赖模型
-/// 自觉；摘要已含该标题则不重复）。空回复原样返回空——调用方的
-/// `filter(|s| !s.is_empty())` 仍把它折叠回 None（契约不变）。
-pub(crate) fn finalize_summary_text(reply: &str, ledger: &[FileOp], omitted: bool) -> String {
+/// 省略注记 + 两类台账节宿主确定性追加（「压缩后摘要含台账节」不依赖模型
+/// 自觉；摘要已含对应标题则不重复；文件台账在前、命令台账在后）。空回复
+/// 原样返回空——调用方的 `filter(|s| !s.is_empty())` 仍把它折叠回 None
+/// （契约不变）。
+pub(crate) fn finalize_summary_text(
+    reply: &str,
+    ledger: &[FileOp],
+    exec: &[String],
+    omitted: bool,
+) -> String {
     let mut text = parse_structured_summary(reply).unwrap_or_else(|| reply.trim().to_string());
     if omitted && !text.is_empty() {
         text.push_str(
@@ -2737,6 +2811,15 @@ pub(crate) fn finalize_summary_text(reply: &str, ledger: &[FileOp], omitted: boo
     if !ledger.is_empty()
         && !text.contains(FILE_LEDGER_HEADING)
         && let Some(section) = format_file_ledger_section(ledger)
+    {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&section);
+    }
+    if !exec.is_empty()
+        && !text.contains(EXEC_LEDGER_HEADING)
+        && let Some(section) = format_exec_ledger_section(exec)
     {
         if !text.is_empty() {
             text.push_str("\n\n");
@@ -2917,17 +3000,19 @@ pub(crate) async fn summarize_multipart_owned(
 
     // UPDATE 语义挂在 part2（较新的一半——新增段尾部必在其中，指令里
     // 的「末尾约 N 条」按 part2 长度钳位）；part1 保持 fresh 常规摘要。
-    // 台账两半都注入：Files 台账必须出现在最终合并结果里，不依赖分片运气。
-    // （旧摘要在 part2 已折叠进其摘要文本，merge 只需合并两段。）
+    // 台账两半都注入：Files/命令台账必须出现在最终合并结果里，不依赖
+    // 分片运气。（旧摘要在 part2 已折叠进其摘要文本，merge 只需合并两段。）
     let part1_update = SummaryUpdate {
         existing: "",
         new_segment_turns: 0,
         ledger: update.ledger,
+        exec_ledger: update.exec_ledger,
     };
     let part2_update = SummaryUpdate {
         existing: update.existing,
         new_segment_turns: update.new_segment_turns.min(part2.len()),
         ledger: update.ledger,
+        exec_ledger: update.exec_ledger,
     };
     let s1 = summarize_batch_owned(
         system_msg,
@@ -2961,7 +3046,7 @@ pub(crate) async fn summarize_multipart_owned(
         }
     };
 
-    // Merge via LLM.：合并指令同样要求六节 schema 输出（合并的是两段
+    // Merge via LLM.：合并指令同样要求七节 schema 输出（合并的是两段
     // 结构化摘要，产出必须仍是结构化的）。文本真相在 nemesis-prompts（aux）。
     let merge_prompt = crate::prompt::render_summary_merge_prompt(&s1, &s2);
 
@@ -3487,6 +3572,8 @@ pub(crate) async fn summarize_prefix_owned(
     // 增量路径同样用全前缀台账（指令里带全量，模型把增量并入 Files 节；
     // [`finalize_summary_text`] 按标题去重不重复追加）。
     let ledger = collect_file_ops_ledger(messages);
+    // 命令台账（B51）：同前缀聚合语义，与文件台账同流。
+    let exec = collect_exec_ledger(messages);
     let max_msg_tokens = summarizer_max_msg_tokens(context_window);
 
     // 增量路径（F3）：existing 非空 + 非 grounding 轮 + 确有新增切片。
@@ -3526,6 +3613,7 @@ pub(crate) async fn summarize_prefix_owned(
             existing: existing_summary,
             new_segment_turns: valid.len(),
             ledger: &ledger,
+            exec_ledger: &exec,
         });
         let mut instruction_tokens = crate::session::estimate_tokens(&instruction);
 
@@ -3555,6 +3643,7 @@ pub(crate) async fn summarize_prefix_owned(
                 existing: &shrunk,
                 new_segment_turns: valid.len(),
                 ledger: &ledger,
+                exec_ledger: &exec,
             });
             instruction_tokens = crate::session::estimate_tokens(&instruction);
             if instruction_tokens * 2 > COMPACT_INCREMENT_SEG_MAX_TOKENS {
@@ -3607,6 +3696,7 @@ pub(crate) async fn summarize_prefix_owned(
                 existing: existing_for_call,
                 new_segment_turns: seg_refs.len(),
                 ledger: &ledger,
+                exec_ledger: &exec,
             },
             provider,
             model,
@@ -3614,7 +3704,7 @@ pub(crate) async fn summarize_prefix_owned(
             observer_manager,
         )
         .await?;
-        let folded = finalize_summary_text(&running, &ledger, omitted);
+        let folded = finalize_summary_text(&running, &ledger, &exec, omitted);
         if folded.is_empty() {
             return None;
         }
@@ -3648,6 +3738,7 @@ pub(crate) async fn summarize_prefix_owned(
         existing: existing_summary,
         new_segment_turns,
         ledger: &ledger,
+        exec_ledger: &exec,
     };
 
     let final_summary = if !prefix_reuse {
@@ -3702,7 +3793,7 @@ pub(crate) async fn summarize_prefix_owned(
     // 整个 messages（covers 推进到 new_c 原值；tool_safe 幂等复核在调用方）。
     final_summary
         .map(|s| SummarizeOutcome {
-            summary: finalize_summary_text(&s, &ledger, omitted),
+            summary: finalize_summary_text(&s, &ledger, &exec, omitted),
             consumed: messages.len(),
         })
         .filter(|out| !out.summary.is_empty())

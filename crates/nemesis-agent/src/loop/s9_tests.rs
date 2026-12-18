@@ -1619,6 +1619,7 @@ async fn summarize_bare_concat_owned_error_arm() {
         existing: "existing",
         new_segment_turns: 0,
         ledger: &[],
+        exec_ledger: &[],
     };
     let out = summarize_bare_concat_owned(
         "summarize-bare-concat",

@@ -115,6 +115,12 @@ fn anchor_missing_adopts_current_tail() {
 /// 后续 append 把锚重新对齐（自愈）。
 #[test]
 fn anchor_detects_full_chain_wipe_and_self_heals_on_append() {
+    // alert::tests 同款纪律：reconcile_anchor 对账 mismatch 向进程级 alert
+    // HUB 实发 ChainVerifyFailed(Critical)——与持锁断言 HUB 的测试互斥。
+    // integrity 是 security 单门控（无 compliance 时走 alert stub、无 HUB），
+    // 锁引用随真 alert 一起 cfg 门控。
+    #[cfg(all(feature = "security", feature = "compliance"))]
+    let _serial = crate::alert::HUB_TEST_LOCK.lock();
     let fx = AnchorFixture::new("wipe");
     let chain = fx.chain();
     chain.load_segments().expect("load");
@@ -167,6 +173,10 @@ fn anchor_detects_full_chain_wipe_and_self_heals_on_append() {
 /// 语义 4b：链被截断（尾段被剪）= 锚原样保留 + 头不一致可检测。
 #[test]
 fn anchor_detects_chain_truncation() {
+    // 同款纪律：与持锁断言 HUB 的测试互斥（见 wipe 测试注释；stub 态锁缺席
+    // → cfg 门控）。
+    #[cfg(all(feature = "security", feature = "compliance"))]
+    let _serial = crate::alert::HUB_TEST_LOCK.lock();
     let fx = AnchorFixture::new("trunc");
     let chain = fx.chain();
     chain.load_segments().expect("load");

@@ -151,6 +151,31 @@ pub(crate) fn tail_line(s: &str, cap: usize) -> String {
     }
 }
 
+/// 自动记忆注入单条内容的内联上限（字符）。
+pub(crate) const MEMORY_INJECT_ENTRY_CHARS: usize = 300;
+
+/// [`MEMORY_INJECT_ENTRY_CHARS`] 截断时的显式标记。
+pub(crate) const MEMORY_INJECT_TRUNCATION_MARK: &str = "…（已截断）";
+
+/// 自动记忆注入的单条内容截断（2026-12-18 三方巡检自查 S30）：超
+/// `max_chars` 字符取前缀并追加截断标记。此前静默截断——模型无从得知
+/// 条目不完整，可能把被截掉的后半段当作不存在。字符边界切片（CJK 安
+/// 全）；未超限逐字节原样（缺省路径零变化）。
+///
+/// 诚实边界：每条独立截断，无跨条全局预算——条数由 `top_k` 封顶，不会
+/// 出现「预算超限按字母序丢弃条目」那类静默丢失。
+pub(crate) fn clip_auto_inject_entry(content: &str, max_chars: usize) -> String {
+    match content.char_indices().nth(max_chars) {
+        Some((i, _)) => {
+            let mut out = String::with_capacity(i + MEMORY_INJECT_TRUNCATION_MARK.len());
+            out.push_str(&content[..i]);
+            out.push_str(MEMORY_INJECT_TRUNCATION_MARK);
+            out
+        }
+        None => content.to_string(),
+    }
+}
+
 impl AgentLoop {
     /// 对文本中的 `` !`cmd` `` 逐个执行并替换（相同命令只执行一次）。
     /// 无注入时零开销直返；cwd 取 workspace_root（未设则继承进程 cwd）。
@@ -331,12 +356,6 @@ impl AgentLoop {
                 .entries
                 .into_iter()
                 .map(|e| {
-                    let content = e.entry.content;
-                    let cut = content
-                        .char_indices()
-                        .nth(300)
-                        .map(|(i, _)| i)
-                        .unwrap_or(content.len());
                     // auto-inject 召回同样带日期
                     // 戳（时效判断不靠运气）；位于动态注入段尾部，稳定前缀
                     // 字节不受影响。
@@ -345,7 +364,7 @@ impl AgentLoop {
                         format!(
                             "[{}] {}",
                             e.entry.created_at.format("%Y-%m-%d"),
-                            &content[..cut]
+                            clip_auto_inject_entry(&e.entry.content, MEMORY_INJECT_ENTRY_CHARS)
                         ),
                     )
                 })
@@ -1107,7 +1126,7 @@ impl AgentLoop {
             }
             // /：分支前情提要（Branch Context）已上移为独立消息
             // （2026-12-13 缓存命中优化）：fork 遗弃后缀 ≥3 轮时由
-            // small_model 生成的六节结构化摘要，落盘在新会话 sidecar meta
+            // small_model 生成的结构化摘要（compact 七节 schema），落盘在新会话 sidecar meta
             // 的 branch_summary 字段；内容/闸（session_key None 不注入、
             // meta 无摘要/摘要为空不注入）逐字节保持，见块尾 branch_msg
             // 构造——role=snapshot_role、不包帧、messages[2]。rewind 已于

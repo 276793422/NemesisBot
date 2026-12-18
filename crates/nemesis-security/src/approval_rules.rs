@@ -63,8 +63,10 @@ fn is_install_op(op: &str) -> bool {
 /// `cargo test *`；`cargo publish` 归约后无参数也补 ` *`——「总是允许」
 /// 的意图是「这条命令 + 任意参数」，退化为精确串就丢了前缀粒度；
 /// [`matches_rule`] 对带 ` *` 的 pattern 做 token 前缀匹配，裸命令照常
-/// 命中，无回退损失）。归约结果为空（target 全是 env 前缀）→ 空串
-/// （不构成规则——空 token 前缀若带 ` *` 会变成全放行，绝不产生）。
+/// 命中，无回退损失）。归约结果为空 → 空串（不构成规则——空 token 前缀
+/// 若带 ` *` 会变成全放行，绝不产生），两种来源：target 全是透明前缀
+/// （`FOO=1`）；**不透明包装器头**（`env -S "git push --force"`——内层
+/// 命令不可见，派生 `env *` 包装级通配 = 一次批准罩住包装器下的一切）。
 /// **复合命令**（顶层 `&&`/`||`/`;`/`|`/`&` 多段）→ 空串：单一前缀
 /// pattern 表达不了「全段命中」语义（`cd *` 罩不住 `cd x && rm -rf y`
 /// 的删除段），宁拒绝写规则不放宽——CMD-12。
@@ -118,12 +120,14 @@ pub fn rule_permitted_for(op: &str, risk: &str) -> bool {
 ///   罩住 `cd /tmp && rm -rf y` 的删除段——按顶层段切分后逐段做
 ///   token 前缀匹配，任一段不命中即不放行；存量时期按旧语义写入的
 ///   复合来源规则随之自然失效（对复合命令重新弹卡，安全方向收紧）；
-///   **逐段剥 env 前缀**（闭环-13，与写侧归约端同语义）：
-///   `pattern_for`/`reduce_command` 产出的 pattern 永无 env 头，读侧
-///   不剥则 `FOO=1 cargo test` 永远弹卡——ABAC 侧（auditor）已剥，
-///   两侧不一致 = ABAC 放行、审批记忆不放行的重复打扰；
+///   **逐段剥透明前缀**（闭环-13，与写侧归约端同语义；复核批扩展到
+///   透传包装器 `env`/`nice`/`nohup`/`time`/`command`/`exec`/`call`）：
+///   `pattern_for`/`reduce_command` 产出的 pattern 永无透明前缀，读侧
+///   不剥则 `FOO=1 cargo test`、`nohup cargo test` 永远弹卡——ABAC 侧
+///   （auditor）已剥，两侧不一致 = ABAC 放行、审批记忆不放行的重复
+///   打扰；**不透明包装器头**（`env -S …`）任何规则不命中；
 /// - 其余 → exec 类 token 向量相等（pattern 侧 tokenize、target 侧
-///   tokenize+剥 env 头——：与写侧归约同源，引号/多余空白两侧归一；
+///   tokenize+剥透明前缀——：与写侧归约同源，引号/多余空白两侧归一；
 ///   非 exec 类 target 是路径/URL，精确相等）；
 /// - 手写裸 `*` pattern 永不命中（防规则文件被改成全放行）。
 pub fn matches_rule(rule_op: &str, rule_pattern: &str, op: &str, target: &str) -> bool {
@@ -131,6 +135,13 @@ pub fn matches_rule(rule_op: &str, rule_pattern: &str, op: &str, target: &str) -
         return false;
     }
     if rule_pattern == "*" {
+        return false;
+    }
+    // 不透明包装器头（`env -S …`：透传包装器 + 选项不可解析）：内层命令
+    // 对静态分析不可见，**任何**记忆规则不命中（存量包装头规则 `env *`
+    // 也一样）——与写侧 `reduce_command` 返回空串、auditor 不透明闸
+    // （policy `opaque_wrapper`）三处同判。
+    if is_command_op(rule_op) && crate::command_arity::has_opaque_wrapper(target) {
         return false;
     }
     match rule_pattern.strip_suffix(" *") {

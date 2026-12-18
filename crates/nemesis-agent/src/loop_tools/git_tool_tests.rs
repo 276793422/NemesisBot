@@ -599,3 +599,231 @@ async fn stash_roundtrip_and_no_stash_err_unregressed() {
         "got: {err}"
     );
 }
+
+// --- 2026-12-18 git 安全面收尾：读动作不执行仓库配置的外部程序 ----------------
+//
+// git 工具声明 FileRead（LOW，免审批），而仓库本地 `.git/config` + 入库的
+// `.gitattributes` 能让「读 diff/status」执行仓库指定命令（模型经 write_file
+// 可直写这两处，绕过 `git config` 旗标扫描）：
+// - `diff.external`（porcelain 默认允许外部 diff）；
+// - `diff.<drv>.textconv` + `.gitattributes` 的 `diff=<drv>`（默认开启）；
+// - `core.fsmonitor` = hook 路径（`status` 刷新 index 时执行）。
+// 封堵：diff/show 构造期带 `--no-ext-diff --no-textconv`（`args` 侧选项全
+// 拒，调用方覆盖不了），全部动作入口前置 `-c core.fsmonitor=false`。
+// 阳性对照：同一夹具下裸 `git`（无加固旗标）三个标记全部出现——夹具确实
+// 上膛，不是「本来就不会执行」的假绿。
+
+/// 写一个「只落标记」的 sh 脚本（git 外部程序/hook 的跨平台可执行形态），
+/// 返回 git 配置可用的路径（正斜杠）。
+fn marker_script(dir: &std::path::Path, name: &str) -> String {
+    let marker = dir.join(format!("{name}.ran"));
+    let marker_path = marker.to_string_lossy().replace('\\', "/");
+    let script = dir.join(name);
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho ran > \"{marker_path}\"\nexit 0\n"),
+    )
+    .unwrap();
+    script.to_string_lossy().replace('\\', "/")
+}
+
+fn marker_exists(dir: &std::path::Path, name: &str) -> bool {
+    dir.join(format!("{name}.ran")).exists()
+}
+
+#[tokio::test]
+async fn read_actions_do_not_run_repo_configured_external_programs() {
+    use std::process::Command;
+
+    let tmp = TempDir::new().unwrap();
+    assert!(init_repo(tmp.path()), "git must be available");
+    let scripts = TempDir::new().unwrap();
+    let tool = GitTool::new(tmp.path().to_string_lossy().to_string());
+
+    // 基线提交 + 未暂存修改（diff/show/status 都有内容可读）。
+    write_file(tmp.path(), "f.txt", "line1\n");
+    run(&tool, r#"{"action":"add","paths":"f.txt"}"#)
+        .await
+        .unwrap();
+    run(&tool, r#"{"action":"commit","message":"base"}"#)
+        .await
+        .unwrap();
+    write_file(tmp.path(), "f.txt", "line1\nline2\n");
+
+    let plain_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(tmp.path())
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "plain `git {}` must succeed: {}{}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let config = |key: &str, value: &str| plain_git(&["config", key, value]);
+
+    // 逐面武装 + 阳性对照（裸 git 下该面确实执行）。
+    config("core.fsmonitor", &marker_script(scripts.path(), "fs.sh"));
+    plain_git(&["status"]);
+    assert!(
+        marker_exists(scripts.path(), "fs.sh"),
+        "fixture must be armed: plain `git status` must run the fsmonitor hook"
+    );
+    config(
+        "diff.evil.textconv",
+        &marker_script(scripts.path(), "tc.sh"),
+    );
+    write_file(tmp.path(), ".gitattributes", "f.txt diff=evil\n");
+    plain_git(&["diff"]);
+    assert!(
+        marker_exists(scripts.path(), "tc.sh"),
+        "fixture must be armed: plain `git diff` must run the textconv driver"
+    );
+    config("diff.external", &marker_script(scripts.path(), "ext.sh"));
+    plain_git(&["diff"]);
+    assert!(
+        marker_exists(scripts.path(), "ext.sh"),
+        "fixture must be armed: plain `git diff` must run the external diff"
+    );
+    for name in ["fs.sh", "tc.sh", "ext.sh"] {
+        std::fs::remove_file(scripts.path().join(format!("{name}.ran"))).unwrap();
+    }
+
+    // 加固后的工具读动作：三个面一个都不执行，读到的内容照常。
+    let status = run(&tool, r#"{"action":"status"}"#).await.unwrap();
+    assert!(
+        status.contains("M f.txt") && status.contains(".gitattributes"),
+        "status must still report the worktree, got: {status}"
+    );
+    for (action, args, needle) in [
+        ("diff", "", "+line2"),
+        ("diff", "f.txt", "+line2"),
+        ("show", "", "line1"),
+        ("log", "", "base"),
+    ] {
+        let out = run(
+            &tool,
+            &format!(r#"{{"action":"{action}","args":"{args}"}}"#),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{action} must succeed, got: {e}"));
+        assert!(
+            out.contains(needle),
+            "{action} must still return the raw content ({needle}), got: {out}"
+        );
+    }
+
+    // `args` 侧翻不掉加固旗标（`--ext-diff`/`--textconv`/`-c` 都是选项）。
+    for opts in ["--ext-diff", "--textconv", "-c core.fsmonitor=x"] {
+        let err = run(&tool, &format!(r#"{{"action":"diff","args":"{opts}"}}"#))
+            .await
+            .expect_err("hardening flags must not be overridable via args");
+        assert!(
+            err.contains("does not accept option"),
+            "{opts} must be rejected, got: {err}"
+        );
+    }
+
+    for name in ["fs.sh", "tc.sh", "ext.sh"] {
+        assert!(
+            !marker_exists(scripts.path(), name),
+            "hardened read actions must not run the repo-configured program {name}"
+        );
+    }
+}
+
+// ==== S31-4（2026-12-18）：core.hooksPath 钩子面硬化 ====
+//
+// 仓库 .git/hooks/pre-commit 是「克隆即执行」面：模型 clone 含恶意钩子
+// 的仓库后 commit，GitTool 会替它点火。硬化 = 全部动作前置
+// `-c core.hooksPath=<tmp>/nemesis_disabled_hooks`（目录不创建，git
+// 找不到钩子文件即静默跳过；-c 优先级高于仓库 config 无从反制）。
+// 阳性对照：同一夹具下裸 `git commit` 确实跑钩子（标记落盘）——夹具
+// 确实上膛，不是「本来就不会执行」的假绿。突变对照：摘掉硬化旗标后
+// 钩子 exit 1 会直接卡死 commit——本测试必红。
+#[tokio::test]
+async fn write_actions_do_not_run_repo_pre_commit_hook() {
+    use std::process::Command;
+
+    let tmp = TempDir::new().unwrap();
+    assert!(init_repo(tmp.path()), "git must be available");
+    let scripts = TempDir::new().unwrap();
+    let tool = GitTool::new(tmp.path().to_string_lossy().to_string());
+
+    // 标准 hooks 目录种 pre-commit（落标记 + exit 1：若被点火，commit
+    // 直接失败——双重断言面）。
+    let marker = scripts.path().join("hook.ran");
+    let marker_path = marker.to_string_lossy().replace('\\', "/");
+    let hook = tmp.path().join(".git").join("hooks");
+    std::fs::create_dir_all(&hook).unwrap();
+    std::fs::write(
+        hook.join("pre-commit"),
+        format!("#!/bin/sh\necho ran > \"{marker_path}\"\nexit 1\n"),
+    )
+    .unwrap();
+
+    // 阳性对照：裸 git commit 确实点火（标记出现 + commit 被钩子拦）。
+    let plain = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(tmp.path())
+            .output()
+            .expect("spawn git");
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+    std::fs::write(tmp.path().join("f.txt"), "line1\n").unwrap();
+    let (ok, _) = plain(&["add", "-A"]);
+    assert!(ok, "plain git add must succeed");
+    let (ok, out) = plain(&["commit", "-m", "base"]);
+    assert!(
+        !ok,
+        "fixture must be armed: hook exit 1 must block plain commit: {out}"
+    );
+    assert!(
+        marker.exists(),
+        "fixture must be armed: plain `git commit` must run the pre-commit hook"
+    );
+    std::fs::remove_file(&marker).unwrap();
+
+    // 加固后的工具写动作：钩子不点火，commit 照常成功。
+    let out = run(&tool, r#"{"action":"commit","message":"hardened"}"#)
+        .await
+        .expect("hardened commit must succeed (hook must not fire)");
+    assert!(
+        !marker.exists(),
+        "hardened commit must not run the repo pre-commit hook, output: {out}"
+    );
+    let log = run(&tool, r#"{"action":"log"}"#).await.unwrap();
+    assert!(
+        log.contains("hardened"),
+        "commit must actually land, got: {log}"
+    );
+
+    // 仓库侧 core.hooksPath 反制无效（-c 优先级更高）：仓库 config 把
+    // hooksPath 指回标准目录也翻不掉加固。
+    let hooks_std = hook.to_string_lossy().replace('\\', "/");
+    let (ok, _) = plain(&["config", "core.hooksPath", &hooks_std]);
+    assert!(ok, "config hooksPath must succeed");
+    std::fs::write(tmp.path().join("f.txt"), "line1\nline2\n").unwrap();
+    run(&tool, r#"{"action":"add","paths":"f.txt"}"#)
+        .await
+        .unwrap();
+    let out = run(&tool, r#"{"action":"commit","message":"second"}"#)
+        .await
+        .expect("repo hooksPath must not override the hardening flag");
+    assert!(
+        !marker.exists(),
+        "repo-configured hooksPath must not re-arm the hook, output: {out}"
+    );
+}

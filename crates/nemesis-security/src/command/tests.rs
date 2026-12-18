@@ -73,6 +73,42 @@ fn test_strict_format_word_boundary() {
     assert!(guard.check("dotnet format --verify-no-changes").is_err());
 }
 
+// A2（2026-12-18）：strict 档补 env 赋值执行面——任意位置的 KEY=value
+//（头部前缀 / 复合命令段 / 解释器载荷，含 PowerShell `$env:KEY=` 形态）
+// 命中 matcher 词表 = 命令自带执行体注入，整拒；良性赋值不受影响。
+#[test]
+fn test_strict_mode_dangerous_env_assignment() {
+    let guard = Guard::with_config(GuardConfig {
+        strict_mode: true,
+        ..Default::default()
+    });
+    for cmd in [
+        "GIT_PAGER=evil git log",
+        "LD_PRELOAD=/x.so cargo build",
+        "NODE_OPTIONS=--require=/c/evil.js node app.js",
+        "git_pager=evil git log",
+        // 任意位置口径：非头部段里的危险赋值同样整拒。
+        "echo hi && GIT_PAGER=evil git log",
+        "powershell -Command \"$env:GIT_PAGER='evil'; git log\"",
+    ] {
+        assert!(
+            guard.check(cmd).is_err(),
+            "strict mode must reject dangerous env assignment: {cmd}"
+        );
+    }
+    for cmd in [
+        "FOO=1 git log",
+        "LANG=C.UTF-8 git log",
+        "PATH=/custom/bin git status",
+        "git log",
+    ] {
+        assert!(
+            guard.check(cmd).is_ok(),
+            "benign command must pass strict mode: {cmd}"
+        );
+    }
+}
+
 #[test]
 fn test_list_entries() {
     let guard = Guard::new(true);
@@ -550,6 +586,92 @@ fn strict_mode_blocks_partial_keyword_match() {
         "unexpected block reason: {msg}"
     );
     assert!(msg.contains("curl |"), "unexpected block reason: {msg}");
+}
+
+// --- S31-3（2026-12-18）：strict 词表漏掉的包装形态 -------------------------
+//
+// strict 词表是纯子串匹配：`bash -lc` 不含 `bash -c` 子串、`python3 -Ic`
+// 不含 `python3 -c` 子串、`python3 -c'import os'` 归一化成 `-cimport os`，
+// 三形态在 strict 档全部漏拦。补闸后由拆段层（单一真相源）兜底：拆段
+// 非空即拒；strict 语义 = 整拒包装不变。
+
+#[test]
+fn strict_mode_blocks_bundled_attached_and_prefix_wrapper_forms() {
+    let guard = Guard::with_config(GuardConfig {
+        strict_mode: true,
+        ..Default::default()
+    });
+    // strict 词表（纯子串）够不着的形态：由补闸拒绝，reason 带 strict mode。
+    for cmd in [
+        // 组合短旗标
+        "bash -lc \"echo hi\"",
+        "sh -ec 'echo hi'",
+        "python3 -Ic \"import os\"",
+        "python -Bc \"print(1)\"",
+        "node -pe \"1+1\"",
+        "perl -ne \"print\"",
+        // 紧贴值
+        "python3 -c'import os'",
+        "node -e\"console.log(1)\"",
+        // 词表外的新增解释器（dash/ash/ksh/fish）显式 -c 形态
+        "dash -c 'echo hi'",
+        "fish -c 'echo hi'",
+        "zsh -lc 'echo hi'",
+        // 带路径解释器
+        "/bin/sh -lc 'echo hi'",
+    ] {
+        let r = guard.check(cmd);
+        assert!(r.is_err(), "`{cmd}` must be blocked in strict mode");
+        let msg = r.unwrap_err().to_string();
+        assert!(
+            msg.contains("strict mode"),
+            "unexpected block reason for `{cmd}`: {msg}"
+        );
+    }
+    // cmd/powershell 前缀紧贴引号形态：默认 blocklist 的 `cmd_c` 与 strict
+    // 词表先行命中（`\b` 对紧随引号成立），补闸是其后的第二道——只断言被拒。
+    for cmd in [
+        "cmd /c\"echo hi\"",
+        "cmd /k\"echo hi\"",
+        "powershell -Command\"Get-Date\"",
+        "pwsh -c\"Get-Date\"",
+    ] {
+        assert!(
+            guard.check(cmd).is_err(),
+            "`{cmd}` must be blocked in strict mode"
+        );
+    }
+}
+
+#[test]
+fn strict_wrapper_gate_keeps_flagless_and_exact_semantics() {
+    let guard = Guard::with_config(GuardConfig {
+        strict_mode: true,
+        ..Default::default()
+    });
+    // 无载荷旗标的解释器调用不受影响（与词表口径一致：脚本内容不可知，
+    // 归 exec_unknown_policy）。
+    for cmd in ["python script.py", "bash script.sh", "node server.js"] {
+        assert!(
+            guard.check(cmd).is_ok(),
+            "`{cmd}` must stay allowed in strict mode"
+        );
+    }
+    // 旧行为不回归：精确 token 形态仍由词表/补闸拒绝。
+    assert!(guard.check("bash -c 'echo hi'").is_err());
+    assert!(guard.check("python -c \"print(1)\"").is_err());
+}
+
+#[test]
+fn non_strict_mode_ignores_wrapper_gate() {
+    // 补闸只在 strict 档生效：默认档由 ABAC 内层载荷扫描接管（`bash -lc`
+    // 之类正常运维不被硬拦），行为零变化。
+    let guard = Guard::with_config(GuardConfig {
+        strict_mode: false,
+        ..Default::default()
+    });
+    assert!(guard.check("bash -lc \"echo hi\"").is_ok());
+    assert!(guard.check("python3 -Ic \"print(1)\"").is_ok());
 }
 
 // ===========================================================================

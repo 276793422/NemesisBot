@@ -7,8 +7,16 @@
 //! 归约规则：
 //! 1. 分词（识别单双引号，引号剥除内容保留；不支持引号内反斜杠转义——
 //!    Windows 路径反斜杠照字面保留，这正是本项目的常见形态）。
-//! 2. 跳过头部 `VAR=value` 环境变量前缀（`FOO=1 cargo build` 与
-//!    `cargo build` 归约出同一 pattern，pattern 更可复用）。
+//! 2. 跳过头部 `VAR=value` 环境变量前缀与**透传包装器**及其选项
+//!    （`env`/`nice`/`nohup`/`time`/`command`/`exec`/`call`，名录见
+//!    [`PASS_THROUGH_WRAPPERS`]）：`FOO=1 cargo build`、`env FOO=1 git
+//!    push` 与 `cargo build`/`git push` 同判——包装器不改变内层命令。
+//!    归约端、匹配端、审批记忆读写两侧共用同一判定核心
+//!    （[`head_skip`]）——只改一侧 = 另一侧被一个包装头绕过。包装器
+//!    选项不可解析（`env -S`、未建模选项）= **不透明**：内层命令对
+//!    静态分析不可见，归约端返回空串（不派生记忆规则），匹配端一律
+//!    人工确认（不落 allow 规则、不走 `exec_unknown_policy=allow`
+//!    静默放行）。
 //! 3. 查静态 arity 表（最长匹配优先）：命中 → 保留对应 token 数；
 //!    未命中 → 退首 token。
 //! 4. 剩余 token 数 ≤ 保留数 → 原样输出整个命令（不加 ` *`，
@@ -23,7 +31,8 @@
 //! 已知边界：大小写敏感（`Git` ≠ `git`）；`cmd /c`、`powershell -Command`
 //! 等 shell 包装不展开（包装内命令按首 token 退化）；引号值恰好撞
 //! flag 名（`git commit -m "--force"`）会被判敏感——宁可多细化（多弹
-//! 一次卡，安全方向）不做引号态追踪。
+//! 一次卡，安全方向）不做引号态追踪；`sudo` 刻意不入透传名录（提权
+//! 边界，保持原语义：`sudo *` 仍按包装头归约）。
 
 /// 命令分词：按空白切分，识别单/双引号（引号剥除、内容保留）。
 /// 引号内空白不切分；引号内反斜杠不转义（照字面保留）。
@@ -183,24 +192,286 @@ fn finish_segments(segments: Vec<String>) -> Vec<String> {
     out
 }
 
-/// 剥头部 `VAR=value` 环境变量前缀（匹配端与归约端
-/// [`reduce_command`] 同语义——`FOO=1 git push` 必须与 `git push` 同判，
-/// 否则锚定 deny 被一个 env 前缀绕过而 allow 记忆规则反而重新弹卡）。
-/// 输入须是 `trim` 过的段；输出从首个非 env token 起的后缀切片
-/// （全 env token → 空串）。
+/// 剥头部透明前缀：`VAR=value` 环境变量赋值与透传包装器（及其选项）。
+/// 匹配端整串兜底与归约端 [`reduce_command`] 同语义——`FOO=1 git push`、
+/// `env FOO=1 git push` 必须与 `git push` 同判，否则锚定 deny 被一个
+/// env/包装头绕过而 allow 记忆规则反而重新弹卡。判定核心是 token 级的
+/// [`head_skip`]（与 [`strip_env_tokens`] 共用）。
+/// 输入须是 `trim` 过的段；输出从首个「真命令」token 起的后缀切片
+/// （全赋值/全包装选项 → 空串）。撞上不透明包装器即停（包装器名保留
+/// 为首词，调用方按未剥形态匹配）。
 pub fn strip_env_assignments(segment: &str) -> &str {
     let mut rest = segment;
-    while let Some(token) = rest.split_whitespace().next() {
-        if !is_env_assignment(token) {
-            break;
-        }
-        match rest.find(token) {
-            // token 是首词：跳过它与其后空白
-            Some(pos) => rest = rest[pos + token.len()..].trim_start(),
-            None => break,
+    loop {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        match head_skip(&words) {
+            HeadSkip::Skip(n) => match word_start(rest, n) {
+                Some(pos) => rest = rest[pos..].trim_start(),
+                None => return "",
+            },
+            _ => return rest,
         }
     }
-    rest
+}
+
+/// 原串第 n 个（0 起）非空白词的起始字节偏移；词数不足返回 `None`。
+fn word_start(s: &str, n: usize) -> Option<usize> {
+    let mut idx = 0usize;
+    let mut in_word = false;
+    for (pos, ch) in s.char_indices() {
+        if ch.is_whitespace() {
+            in_word = false;
+        } else if !in_word {
+            if idx == n {
+                return Some(pos);
+            }
+            idx += 1;
+            in_word = true;
+        }
+    }
+    None
+}
+
+/// 透传包装器名录（basename，ASCII 大小写无关、可带 `.exe` 后缀）。包装器
+/// 只为内层命令提供环境变量/调度优先级/会话保持/计时/命令解析方式，
+/// 内层命令原样执行——静态规则必须看穿到内层命令，否则一个包装头就让
+/// 段首 token 判定全部落空（deny/ask 规则不命中、allow 规则罩不住、
+/// 危险 flag/env 扫描看不见内层命令），最终落 `exec_unknown_policy`
+/// 静默放行。
+///
+/// **`sudo` 刻意不入名录**：提权是语义变化不是透传，`sudo *` 记忆规则
+/// 保持包装头粒度。其余未入名录的包装族（`xargs`/`watch`/`timeout`/
+/// `bash -c`/`cmd /c`/`powershell -Command` 等）同样保持原语义。
+const PASS_THROUGH_WRAPPERS: &[&str] = &["env", "nice", "nohup", "time", "command", "exec", "call"];
+
+/// 头部透明跳过判定（[`head_skip`] 的产物）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadSkip {
+    /// 首 token 既非 env 赋值、也非可透传的包装器（含裸包装器：后面没有
+    /// 内层命令可执行，如单独的 `env`、`time /t`）
+    None,
+    /// 跳过 n 个 token 后是内层命令
+    Skip(usize),
+    /// 首 token 是透传包装器，但其选项不可解析（`env -S`、未建模选项）
+    Opaque,
+}
+
+/// 包装器选项解析结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrapperOpts {
+    /// 包装器名 + 其选项共占 n 个 token
+    Span(usize),
+    /// 选项之后没有任何 token（无内层命令可执行）
+    Bare,
+    /// 选项不可解析
+    Opaque,
+}
+
+/// token 的 basename（最后一个 `/` 或 `\` 之后）并剥 `.exe` 后缀。
+fn program_base(tok: &str) -> &str {
+    let base = tok.rsplit(['/', '\\']).next().unwrap_or("");
+    const EXE: &str = ".exe";
+    let cut = base.len().checked_sub(EXE.len());
+    match cut.and_then(|c| base.get(c..)) {
+        Some(suffix) if suffix.eq_ignore_ascii_case(EXE) => &base[..base.len() - EXE.len()],
+        _ => base,
+    }
+}
+
+/// 首 token 是透传包装器时返回其规范名。
+fn pass_through_wrapper(tok: &str) -> Option<&'static str> {
+    let base = program_base(tok);
+    PASS_THROUGH_WRAPPERS
+        .iter()
+        .copied()
+        .find(|w| base.eq_ignore_ascii_case(w))
+}
+
+/// `-[0-9]+`（nice 的紧贴数值形态，如 `-10`）。
+fn is_neg_number(tok: &str) -> bool {
+    match tok.strip_prefix('-') {
+        Some(digits) => !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// 解析透传包装器的选项段。返回 [`WrapperOpts::Span`] 时下标 `< n` 的
+/// token 全部是包装器名与选项；解析不了的选项一律 [`WrapperOpts::Opaque`]
+/// （fail-closed：猜错选项文法 = 把选项参数当命令头 = 又一次静默放行）。
+/// 包装器停选项的语义按各自实现：`--` 结束；首个非选项 token 结束
+/// （GNU `env`/`nice` 的 getopt 带 `+` 前缀，不重排选项）。
+fn wrapper_opts<T: AsRef<str>>(kind: &str, tokens: &[T]) -> WrapperOpts {
+    // 三张语法表：无参选项 / 占下一 token 的带参选项 / 紧贴值前缀
+    let (no_arg, arg_next, inline): (&[&str], &[&str], &[&str]) = match kind {
+        "env" => (
+            &[
+                "-",
+                "-i",
+                "--ignore-environment",
+                "-0",
+                "--null",
+                "-v",
+                "--help",
+                "--version",
+            ],
+            &["-u", "--unset", "-C", "--chdir"],
+            &["-u", "-C", "--unset=", "--chdir="],
+        ),
+        "nice" => (
+            &["--help", "--version"],
+            &["-n", "--adjustment"],
+            &["-n", "--adjustment="],
+        ),
+        "nohup" => (&["--help", "--version"], &[], &[]),
+        // GNU time（usr/bin/time；shell 内建 time 无选项）：`-o FILE`/
+        // `-f FORMAT` 带参，其余无参。词表以 GNU 实现为据——曾误收
+        // `-c`/`--cwd`（env 的 `--chdir` 语法串台）：`time -c git push
+        // --force` 把 `git` 当选项参数吞掉，内层命令头错位成 `push`，
+        // 危险 flag 扫描与规则全部落空。
+        "time" => (
+            &[
+                "-p",
+                "-v",
+                "-q",
+                "-a",
+                "-?",
+                "--portability",
+                "--verbose",
+                "--quiet",
+                "--append",
+                "--help",
+                "--version",
+                // Windows cmd.exe 内建 `time /t`（只显示时间，无内层命令）
+                "/t",
+            ],
+            &["-o", "--output", "-f", "--format"],
+            &["-o", "-f", "--output=", "--format="],
+        ),
+        "command" => (&["-p", "-v", "-V"], &[], &[]),
+        // exec（bash 内建）：`-c`/`-l` 无参、`-a name` 带参；call（cmd.exe
+        // 内建）无选项
+        "exec" => (&["-c", "-l"], &["-a"], &[]),
+        // call 无选项
+        _ => (&[], &[], &[]),
+    };
+    let eq = |i: usize, lit: &str| tokens[i].as_ref().eq_ignore_ascii_case(lit);
+    let inline_hit = |i: usize| {
+        let t = tokens[i].as_ref();
+        inline.iter().any(|p| {
+            t.len() > p.len()
+                && t.get(..p.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(p))
+        })
+    };
+    let mut i = 1;
+    while i < tokens.len() {
+        let tok = tokens[i].as_ref();
+        if tok == "--" {
+            i += 1;
+            break;
+        }
+        let looks_option =
+            tok.starts_with('-') || (kind == "time" && tok.eq_ignore_ascii_case("/t"));
+        if !looks_option {
+            // 赋值或内层命令：选项段结束
+            break;
+        }
+        if no_arg.iter().any(|lit| eq(i, lit)) || (kind == "nice" && is_neg_number(tok)) {
+            i += 1;
+            continue;
+        }
+        if arg_next.iter().any(|lit| eq(i, lit)) {
+            // 带参选项占两格后**继续**解析：后面可能还有选项
+            // （`env -u FOO -i git log`——遇首个带参选项就收尾会把余下的
+            // `-i` 当成内层命令头，内层命令整体错位、规则全部落空）。
+            if i + 1 >= tokens.len() {
+                return WrapperOpts::Bare;
+            }
+            i += 2;
+            continue;
+        }
+        if inline_hit(i) {
+            i += 1;
+            continue;
+        }
+        return WrapperOpts::Opaque;
+    }
+    WrapperOpts::Span(i)
+}
+
+/// 头部透明跳过核心（归约端、匹配端、审批记忆读写两侧的唯一判定点）：
+/// 首 token 是 env 赋值 → 跳 1 个；是透传包装器 → 跳包装器名 + 选项 +
+/// 其后的连续赋值；判定一律在**已分词的 token** 上做（引号已在分词时
+/// 剥除，带空格的选项值边界不丢）。
+fn head_skip<T: AsRef<str>>(tokens: &[T]) -> HeadSkip {
+    let Some(first) = tokens.first().map(AsRef::as_ref) else {
+        return HeadSkip::None;
+    };
+    if is_env_assignment(first) {
+        return HeadSkip::Skip(1);
+    }
+    let Some(kind) = pass_through_wrapper(first) else {
+        return HeadSkip::None;
+    };
+    let n = match wrapper_opts(kind, tokens) {
+        WrapperOpts::Bare => return HeadSkip::None,
+        WrapperOpts::Opaque => return HeadSkip::Opaque,
+        WrapperOpts::Span(n) => n,
+    };
+    let mut i = n;
+    // 包装器之后的赋值位：`env` 按 POSIX 语义认「含 `=` 的前导参数」
+    // （首个不含 `=` 的参数才是内层命令；名合法性由 env 自己把关——
+    // `env 1FOO=1 git push --force` 若 env 拒名则不执行、若接受则照常
+    // 是 git push，两种结果都必须按内层命令判定）；其余来源（裸前缀
+    // 赋值由 shell 要求合法标识符）维持 [`is_env_assignment`]。
+    while i < tokens.len()
+        && (if kind == "env" {
+            tokens[i].as_ref().contains('=')
+        } else {
+            is_env_assignment(tokens[i].as_ref())
+        })
+    {
+        i += 1;
+    }
+    if i < tokens.len() {
+        HeadSkip::Skip(i)
+    } else {
+        HeadSkip::None
+    }
+}
+
+/// 透明前缀的终点：首个「真命令」token 的下标，以及是否撞上不透明
+/// 包装器（撞上时下标处就是那个包装器名本身）。
+pub(crate) fn transparent_start<T: AsRef<str>>(tokens: &[T]) -> (usize, bool) {
+    let mut i = 0;
+    loop {
+        match head_skip(&tokens[i..]) {
+            HeadSkip::Skip(n) => i += n,
+            HeadSkip::Opaque => return (i, true),
+            HeadSkip::None => return (i, false),
+        }
+    }
+}
+
+/// 命令行任一顶层段的头部是不透明包装器（透传包装器 + 选项不可解析）。
+/// 消费方：auditor 不透明闸（不落 allow 规则/静默放行）与
+/// `approval_rules::matches_rule`（任何记忆规则不命中）。判定走与
+/// [`crate::matcher::exec_rule_prepare`] 相同的 token 预处理
+/// （[`analysis_tokens`]），两侧结论恒一致。
+pub fn has_opaque_wrapper(cmd: &str) -> bool {
+    command_segments(cmd).iter().any(|seg| {
+        let tokens = analysis_tokens(seg);
+        transparent_start(&tokens).1
+    })
+}
+
+/// 静态分析的 token 预处理：引号感知分词 + 逐 token 归一化（与匹配端
+/// 整段归一化同一函数，NFKC/小写形态的赋值键、包装器名照样识别）。
+pub(crate) fn analysis_tokens(seg: &str) -> Vec<String> {
+    tokenize_command(seg)
+        .into_iter()
+        .map(|t| crate::matcher::normalize_exec_command(&t))
+        .collect()
 }
 
 /// 静态 arity 表：key（空格连接的前缀）→ 保留 token 数（含 key 自身）。
@@ -262,6 +533,17 @@ static ARITY_TABLE: &[(&str, usize)] = &[
     ("systemctl", 2),
 ];
 
+/// env 变量名判定（`[A-Za-z_][A-Za-z0-9_]*`）。消费方：[`is_env_assignment`]
+/// 与 matcher 侧的 env 赋值键收集（[`crate::matcher::env_assignment_keys`]
+/// ——任意位置的 `KEY=value` / PowerShell `$env:KEY=value` 形态）。
+pub(crate) fn is_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    !name.is_empty() && first_ok && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// `VAR=value` 环境变量前缀判定：`IDENT=`（值任意，可为空）。
 fn is_env_assignment(token: &str) -> bool {
     let Some(eq) = token.find('=') else {
@@ -270,12 +552,7 @@ fn is_env_assignment(token: &str) -> bool {
     if eq == 0 {
         return false;
     }
-    let name = &token[..eq];
-    let mut chars = name.chars();
-    let first_ok = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-    first_ok && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    is_env_name(&token[..eq])
 }
 
 /// 敏感 flag 表（B26，单一真相源——写侧 [`reduce_command`] 细化与读侧
@@ -300,24 +577,32 @@ pub(crate) fn sensitive_flags_in(tokens: &[String]) -> Vec<&'static str> {
     out
 }
 
-/// 剥 token 序列头部的 `VAR=value` 环境变量前缀（统一定义：
-/// 写侧 [`reduce_command`] 与读侧 `approval_rules::matches_rule` 都在
-/// **tokenize 之后**剥——在原串上剥的 [`strip_env_assignments`] 看见的
-/// 首 token 带引号（`"FOO=1" cargo test`），`is_env_assignment` 判非
-/// env，读侧剥不掉而写侧剥了 = 归约规则永远弹卡）。
+/// 剥 token 序列头部的透明前缀：`VAR=value` 环境变量赋值与透传包装器
+/// 及其选项（统一定义：写侧 [`reduce_command`] 与读侧
+/// `approval_rules::matches_rule` 都在**tokenize 之后**剥——在原串上剥的
+/// [`strip_env_assignments`] 看见的首 token 带引号（`"FOO=1" cargo
+/// test`），`is_env_assignment` 判非 env，读侧剥不掉而写侧剥了 = 归约
+/// 规则永远弹卡）。撞上不透明包装器即停：返回的切片首 token 就是
+/// 包装器名，调用方须先看 [`transparent_start`] 的不透明位。
 pub fn strip_env_tokens(tokens: &[String]) -> &[String] {
-    let start = tokens.iter().take_while(|t| is_env_assignment(t)).count();
-    &tokens[start..]
+    &tokens[transparent_start(tokens).0..]
 }
 
 /// 把命令行归约成可读前缀 pattern（详见模块文档）。
 ///
 /// 例：`cargo build --release` → `cargo build *`；`git status` → `git status`；
-/// `unknown-tool --flag` → `unknown-tool *`；空串 → 空串。
+/// `unknown-tool --flag` → `unknown-tool *`；`nohup cargo test` →
+/// `cargo test *`；空串 → 空串。**不透明包装器头**（`env -S …`）返回
+/// 空串：内层命令不可见，不派生任何记忆规则（空 pattern 在
+/// `approval_rules::pattern_for` 不成规则）。
 pub fn reduce_command(cmd: &str) -> String {
     let tokens = tokenize_command(cmd);
-    // 跳过头部 VAR=value 前缀（输出同样不含它们，pattern 更可复用）
-    let rest = strip_env_tokens(&tokens);
+    let (start, opaque) = transparent_start(&tokens);
+    if opaque {
+        return String::new();
+    }
+    // 跳过头部透明前缀（输出同样不含它们，pattern 更可复用）
+    let rest = &tokens[start..];
     if rest.is_empty() {
         return String::new();
     }
@@ -361,3 +646,5 @@ mod b26_flag_tests;
 mod cov_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wrapper_tests;

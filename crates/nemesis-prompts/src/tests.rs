@@ -160,10 +160,10 @@ fn description_for_serves_level_appropriate_text() {
 
 #[test]
 fn summary_schema_sections_and_ledger_heading_are_protocol_stable() {
-    // 六节 schema 是「提示词承诺 + 响应解析锚点」双面契约：agent 侧解析按
+    // 七节 schema 是「提示词承诺 + 响应解析锚点」双面契约：agent 侧解析按
     // 行首标题精确匹配，这里钉死节数、顺序与标题原文。
     let sections = aux::SUMMARY_SCHEMA_SECTIONS;
-    assert_eq!(sections.len(), 6);
+    assert_eq!(sections.len(), 7);
     assert_eq!(
         sections,
         [
@@ -172,11 +172,13 @@ fn summary_schema_sections_and_ledger_heading_are_protocol_stable() {
             "Progress",
             "Decisions",
             "Files",
+            "Key Results",
             "Next Steps"
         ]
     );
-    // 文件台账标题字节级契约（agent 侧 finalize 按 contains 去重守卫）。
+    // 两类台账标题字节级契约（agent 侧 finalize 按 contains 去重守卫）。
     assert_eq!(aux::FILE_LEDGER_HEADING, "## 本会话已修改文件");
+    assert_eq!(aux::EXEC_LEDGER_HEADING, "## 本会话已执行命令");
 }
 
 #[test]
@@ -207,11 +209,11 @@ fn summary_identifier_preservation_rule_reaches_all_summary_paths() {
     for (name, text) in [
         (
             "fresh",
-            aux::render_summary_instruction(None, 0, &[]).into_boxed_str(),
+            aux::render_summary_instruction(None, 0, &[], &[]).into_boxed_str(),
         ),
         (
             "update",
-            aux::render_summary_instruction(Some("旧摘要"), 3, &[]).into_boxed_str(),
+            aux::render_summary_instruction(Some("旧摘要"), 3, &[], &[]).into_boxed_str(),
         ),
         (
             "merge",
@@ -226,18 +228,23 @@ fn summary_identifier_preservation_rule_reaches_all_summary_paths() {
     for cls in ["文件路径", "主机名", "UUID", "issue/ticket"] {
         assert!(suffix.contains(cls), "标识符规则缺类别：{cls}");
     }
+    // B51：关键结果保全规则同走共享后缀（三路共用），且点名证据形态。
+    assert!(suffix.contains("关键结果保全"), "缺关键结果保全规则");
+    for cls in ["Exit code", "错误原文", "命中"] {
+        assert!(suffix.contains(cls), "关键结果规则缺类别：{cls}");
+    }
 }
 
 #[test]
 fn summary_instruction_fresh_and_update_arms() {
     // 首次全量：无 UPDATE 字样，含首次指令句 + schema 后缀。
-    let fresh = aux::render_summary_instruction(None, 0, &[]);
+    let fresh = aux::render_summary_instruction(None, 0, &[], &[]);
     assert!(!fresh.contains("UPDATE"), "首次摘要不得携带迭代语义");
     assert!(fresh.contains("前情提要"), "首次指令句应在场");
     assert!(fresh.contains("\n## Goal"), "schema 后缀应在场");
 
     // UPDATE 迭代：携带新增轮数 + 上一版摘要全文 + schema 后缀。
-    let update = aux::render_summary_instruction(Some("旧摘要内容"), 7, &[]);
+    let update = aux::render_summary_instruction(Some("旧摘要内容"), 7, &[], &[]);
     assert!(update.contains("UPDATE"), "迭代语义应在场");
     assert!(update.contains("约 7 条消息"), "新增轮数应注入");
     assert!(
@@ -251,14 +258,44 @@ fn summary_instruction_fresh_and_update_arms() {
 #[test]
 fn summary_instruction_carries_ledger_lines() {
     let ledger = vec!["- [write] /a.rs".to_string(), "- [edit] /b.ts".to_string()];
-    let with = aux::render_summary_instruction(None, 0, &ledger);
+    let with = aux::render_summary_instruction(None, 0, &ledger, &[]);
     assert!(with.contains(aux::FILE_LEDGER_HEADING), "台账标题应在场");
     assert!(with.contains("- [write] /a.rs"));
     assert!(with.contains("- [edit] /b.ts"));
     // 无台账：不得出现台账标题（finalize 靠「模型照抄了就不重复追加」守卫，
     // 指令层先注入标题是唯一来源）。
-    let without = aux::render_summary_instruction(None, 0, &[]);
+    let without = aux::render_summary_instruction(None, 0, &[], &[]);
     assert!(!without.contains(aux::FILE_LEDGER_HEADING));
+}
+
+#[test]
+fn summary_instruction_carries_exec_ledger_lines() {
+    // B51：命令台账注入 + Key Results 节配套句；空台账不出现标题。
+    // （与文件台账同构：render 层逐字透传行，`- ` bullet 由 compact 层
+    // build_summary_instruction 统一加。）
+    let exec = vec!["- cargo test -p nemesis-agent".to_string()];
+    let with = aux::render_summary_instruction(None, 0, &[], &exec);
+    assert!(
+        with.contains(aux::EXEC_LEDGER_HEADING),
+        "命令台账标题应在场"
+    );
+    assert!(with.contains("- cargo test -p nemesis-agent"));
+    assert!(
+        with.contains("Key Results"),
+        "命令台账须点名 Key Results 节"
+    );
+    let without = aux::render_summary_instruction(None, 0, &[], &[]);
+    assert!(!without.contains(aux::EXEC_LEDGER_HEADING));
+    // 双台账并存：文件在前、命令在后（finalize 追加顺序与指令一致）。
+    let both = aux::render_summary_instruction(
+        None,
+        0,
+        &["- [write] /a.rs".to_string()],
+        &["- exec cmd".to_string()],
+    );
+    let f = both.find(aux::FILE_LEDGER_HEADING).unwrap();
+    let e = both.find(aux::EXEC_LEDGER_HEADING).unwrap();
+    assert!(f < e, "文件台账先于命令台账");
 }
 
 #[test]
@@ -271,7 +308,7 @@ fn summary_merge_prompt_orders_parts_and_appends_schema() {
         m.contains("Merge these two conversation summaries"),
         "合并引导句"
     );
-    assert!(m.contains("\n## Goal"), "合并产出仍须六节结构化");
+    assert!(m.contains("\n## Goal"), "合并产出仍须七节结构化");
     assert!(
         m.contains("内容简明扼要"),
         "与单段指令共用的输出格式句（漂移归一）"

@@ -1187,3 +1187,152 @@ async fn write_file_into_config_tree_denied_end_to_end() {
     assert!(!target.exists(), "治理面文件不得被创建");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---------------------------------------------------------------------------
+// A4（2026-12-18）.git 仓库内部树保护矩阵（无条件闸，无装配开关）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn git_tree_hook_write_denied() {
+    // 核心威胁形态：write_file 装 pre-commit（下个 commit 任意命令执行）。
+    let root = temp_dir("git1");
+    std::fs::create_dir_all(root.join(".git").join("hooks")).unwrap();
+    let err = validate_workspace_path(
+        &ps(&root.join(".git").join("hooks").join("pre-commit")),
+        &boundary(&root, false),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap_err();
+    assert!(err.contains(".git tree"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_tree_config_write_denied_even_with_restrict_off() {
+    // 不变量：.git 写面在任何上下文都不是文件工具的合法面，restrict=false
+    // 不豁免（写 core.hooksPath/filter 驱动 = 绕 GitTool 执行体兜底）。
+    let root = temp_dir("git2");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let err = validate_workspace_path(
+        &ps(&root.join(".git").join("config")),
+        &boundary(&root, false),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap_err();
+    assert!(err.contains(".git tree"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_tree_delete_and_rename_denied() {
+    let root = temp_dir("git3");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    for target in [root.join(".git"), root.join(".git").join("HEAD")] {
+        let err = validate_workspace_path(
+            &ps(&target),
+            &boundary(&root, true),
+            FenceOpFamily::WriteDelete,
+        )
+        .unwrap_err();
+        assert!(err.contains(".git tree"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_tree_nested_repo_denied() {
+    // 组件级任意层级：嵌套仓库（vendor/lib/.git）同罩。
+    let root = temp_dir("git4");
+    std::fs::create_dir_all(root.join("vendor").join("lib").join(".git")).unwrap();
+    let err = validate_workspace_path(
+        &ps(&root.join("vendor").join("lib").join(".git").join("config")),
+        &boundary(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap_err();
+    assert!(err.contains(".git tree"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_tree_read_family_allowed() {
+    // 读族不设防（与 logs/config 同款）：读 .git 内部自查合法。
+    let root = temp_dir("git5");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    validate_workspace_path(
+        &ps(&root.join(".git").join("HEAD")),
+        &boundary(&root, true),
+        FenceOpFamily::Read,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_dotfiles_and_siblings_not_matched() {
+    // 精确组件比对：`.gitignore`/`.github`/`my.git` 都不是 `.git` 组件。
+    let root = temp_dir("git6");
+    std::fs::create_dir_all(root.join(".github")).unwrap();
+    std::fs::create_dir_all(root.join("my.git")).unwrap();
+    for target in [
+        root.join(".gitignore"),
+        root.join(".github").join("workflows").join("ci.yml"),
+        root.join("my.git").join("x.txt"),
+        root.join("vendor").join(".gitattributes"),
+    ] {
+        validate_workspace_path(
+            &ps(&target),
+            &boundary(&root, true),
+            FenceOpFamily::WriteDelete,
+        )
+        .unwrap_or_else(|e| panic!("{} must be writable: {e}", ps(&target)));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_traversal_out_not_matched() {
+    // `.git/../IDENTITY.md` 归一出栈成 IDENTITY.md——实际落点不在仓库
+    // 内部树，放行（与 config 树闸同款语义）。
+    let root = temp_dir("git7");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    validate_workspace_path(
+        ".git/../IDENTITY.md",
+        &boundary(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn git_tree_case_variant_denied_on_windows() {
+    // NTFS 大小写不敏感：`.GIT` 与 `.git` 是同一仓库内部树。
+    let root = temp_dir("git8");
+    std::fs::create_dir_all(root.join(".GIT")).unwrap();
+    let err = validate_workspace_path(
+        &ps(&root.join(".GIT").join("config")),
+        &boundary(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap_err();
+    assert!(err.contains(".git tree"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_tree_case_variant_is_distinct_dir_on_unix() {
+    // Linux/macOS 大小写敏感：`.GIT/` 是普通目录，不命中（放行）。
+    let root = temp_dir("git9");
+    std::fs::create_dir_all(root.join(".GIT")).unwrap();
+    validate_workspace_path(
+        &ps(&root.join(".GIT").join("config")),
+        &boundary(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -186,9 +186,36 @@ impl GitTool {
     /// 受限树下必死，附着成功=继承/未附着=DETACHED）。
     /// GitTool 在 MOVE_TOOLS 里（exec_worker 内运行），三处旧 `.output()`
     /// 调用在受限形态下全部 os error 5——本 helper 是它们的共同根修。
+    ///
+    /// 入口统一前置 `-c core.fsmonitor=false`（2026-12-18 git 安全面收尾）：
+    /// git 工具整体声明 FileRead（LOW，免审批），而 `status`/`diff` 刷新
+    /// index 时会执行仓库本地 `core.fsmonitor` 配成 hook 路径的外部程序——
+    /// 读原语变执行原语。命令级 `-c` 覆盖优先于仓库/全局配置，`false` =
+    /// 关闭监视（回落全量 lstat 刷新，仅性能差异，结果不变）；`true`
+    /// 形态的内置 daemon 是进程内 IPC 非外部程序，本就无执行面。
     fn run_git(&self, args: &[&str]) -> Result<GitOutput, String> {
+        // S31-4（2026-12-18）钩子面硬化：core.hooksPath 指向平台临时目录
+        // 下恒不创建的专用目录——仓库 .git/hooks 的 pre-commit/pre-push 等
+        // 钩子是「克隆即执行」面（模型 clone 了含恶意钩子的仓库后 commit，
+        // 本工具替它点火）。-c 优先级高于仓库 config（仓库侧 core.hooksPath
+        // 无从反制）；目录刻意不创建——git 对不存在的 hooksPath 找不到钩子
+        // 文件即静默跳过，无副作用。CI 语义同向（CI 跑 commit 不触发本地
+        // 钩子）。core.fsmonitor=false 同族前置硬化：内置 daemon 是进程内
+        // IPC 非外部程序，本就无执行面，保留是为省一次探测开销。
+        // 审计边界：这是执行体侧兜底，规则面（S31-2 matcher 词表）与审批
+        // 面不因此变化——用户显式批准的 commit 照常通过，只是不再触发
+        // 仓库自带钩子。
+        let hooks_dir = std::env::temp_dir().join("nemesis_disabled_hooks");
+        let hooks_arg = format!("core.hooksPath={}", hooks_dir.display());
+        const BASE_HARDENING: &[&str] = &["-c", "core.fsmonitor=false"];
+        let argv: Vec<&str> = BASE_HARDENING
+            .iter()
+            .copied()
+            .chain(["-c", hooks_arg.as_str()])
+            .chain(args.iter().copied())
+            .collect();
         let mut c = std::process::Command::new("git");
-        c.current_dir(&self.workspace).args(args);
+        c.current_dir(&self.workspace).args(&argv);
         // 环境凭据剥离：git 子进程链会经钩子执行
         // 任意仓库脚本（模型可控内容），钩子进程不得看到继承的凭据变量。
         let stripped = nemesis_utils::env_sanitize::sanitize_command(&mut c);
@@ -343,11 +370,19 @@ impl Tool for GitTool {
         let extra = v["args"].as_str().unwrap_or("");
 
         // --- Read actions: free-form extra args, as before (unchanged) ---
+        // diff/show 产出补丁，构造期即封死隐式外部程序（2026-12-18 git 安全
+        // 面收尾）：仓库本地配置的 `diff.external`（porcelain 默认允许）与
+        // `diff.<drv>.textconv`（默认开启）+ 入库的 `.gitattributes` 即可
+        // 让「读 diff」执行仓库指定命令——git 工具声明 FileRead 免审批，等
+        // 于绕过审批的执行面。gitattributes 驱动同理。`args` 侧选项全拒
+        // （见下），这两枚否定旗标无法被调用方覆盖；纯文本文件输出逐字节
+        // 不变，仅 textconv 驱动文件回落原始内容。`log --oneline` 不带 -p
+        // 不产出补丁，无需加。fsmonitor 封堵在 run_git 入口（全动作生效）。
         let base: Vec<&str> = match action {
             "status" => vec!["status", "--short", "--branch"],
-            "diff" => vec!["diff"],
+            "diff" => vec!["diff", "--no-ext-diff", "--no-textconv"],
             "log" => vec!["log", "--oneline", "-20"],
-            "show" => vec!["show"],
+            "show" => vec!["show", "--no-ext-diff", "--no-textconv"],
             "branch" => vec!["branch", "-vv"],
             // --- Write actions: dedicated params, enum-whitelisted ---
             "add" => {

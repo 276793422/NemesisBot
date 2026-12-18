@@ -10,7 +10,7 @@
 //! purge 已有摘要（`chat_log::clear_session_branch_summary`）。
 //!
 //! 设计要点（与 compaction 摘要同构但语义不同）：
-//! - **复用六节 schema**（Goal / Constraints / Progress / Decisions / Files
+//! - **复用七节 schema**（Goal / Constraints / Progress / Decisions / Files
 //!   / Next Steps）与 [`super::parse_structured_summary`] 解析——schema
 //!   单一真相源在 compact 域，这里只消费不复制；
 //! - **只走 small_model 槽位**（与标题生成同通道）：未配置 = 诚实跳过
@@ -170,7 +170,7 @@ impl PreparedBranchSummary {
         if text.is_empty() {
             return None;
         }
-        // 六节 schema 解析（compact 域统一定义）；解析失败回退自由文本
+        // 七节 schema 解析（compact 域统一定义）；解析失败回退自由文本
         // 原样使用——解析失败绝不允许丢摘要。
         let summary = super::parse_structured_summary(&text).unwrap_or(text);
         let summary = summary.trim();
@@ -233,7 +233,7 @@ fn build_transcript(rows: &[Value]) -> String {
     out.trim().to_string()
 }
 
-/// 分支摘要请求的 prompt（六节 schema 与 compaction 摘要同源——标题列表
+/// 分支摘要请求的 prompt（七节 schema 与 compaction 摘要同源——标题列表
 /// 直接引用 [`super::SUMMARY_SCHEMA_SECTIONS`]（文本真相在 nemesis-prompts
 /// aux 模块），防两处漂移）。
 fn build_branch_summary_prompt(transcript: &str) -> String {

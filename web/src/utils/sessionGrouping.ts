@@ -184,6 +184,10 @@ export function unpinProjectIfRemoved(key: string) {
 // ---------------------------------------------------------------------------
 export type LineageRow = SessionEntry & { lineageDepth: number }
 
+/** 归档组 key（B38 2026-12-18）。侧栏折叠逻辑按它取「默认折叠」的
+ *  反向语义（其余组默认展开）。 */
+export const ARCHIVE_GROUP_KEY = '__archived'
+
 /** 组行：header=null = 对话组（无组头，模板自加区块标题条）。 */
 export interface DerivedGroupRow {
   key: string
@@ -204,18 +208,36 @@ function groupItems(list: SessionEntry[]): LineageRow[] {
 }
 
 /** 展示顺序：置顶项目组（组内保持注册序）→ 未置顶项目组（注册序）→
- *  对话组 → 孤儿组（垫底）。`isWfEditSession` 由调用方注入（工作流编辑
- *  会话过滤是组合规则：composables 登记表 + 服务端绑定表并集，本模块
- *  不依赖那些单例）。 */
+ *  对话组 → 孤儿组 → 归档组（垫底；B38 2026-12-18）。`isWfEditSession`
+ *  由调用方注入（工作流编辑会话过滤是组合规则：composables 登记表 +
+ *  服务端绑定表并集，本模块不依赖那些单例）。 */
 export function deriveSessionGroups(
   sessions: SessionEntry[],
   projects: { id: string; name: string; running?: boolean }[],
   isWfEditSession: (id: string) => boolean,
 ): DerivedGroupRow[] {
-  const chatSessions = groupItems(sessions.filter(s => !s.projectId && !isWfEditSession(s.id)))
+  const chatSessions = groupItems(
+    sessions.filter(s => {
+      if (s.projectId || isWfEditSession(s.id)) return false
+      // B38：archived 拆去归档组；但置顶行不拆（pin = 常驻可见承诺，
+      // 归档组默认折叠会把它藏住）——置顶的 archived 会话留在对话组。
+      if (s.archived === true && !pinnedIds.value.has(s.id)) return false
+      return true
+    }),
+  )
   const known = new Set(projects.map(p => p.id))
   const orphanSessions = groupItems(
     sessions.filter(s => s.projectId && !known.has(s.projectId) && !isWfEditSession(s.id)),
+  )
+  // B38（2026-12-18）：归档组 = 对话区里服务端投影 archived=true 的会话
+  // （纯读盘派生：lastTime 距今 > 14 天，任意新消息自然脱离）。范围刻意
+  // 收窄：仅对话区（项目组是显式用户构造，不参与归档拆分）；置顶行不
+  // 拆（pin = 用户要求常驻可见，归档组默认折叠会把它藏住）。复用孤儿组
+  // 样式（灰显弱化），默认折叠置底可展开；行操作单源复用不变。
+  const archivedSessions = groupItems(
+    sessions.filter(
+      s => !s.projectId && !isWfEditSession(s.id) && s.archived === true && !pinnedIds.value.has(s.id),
+    ),
   )
   const all: DerivedGroupRow[] = projects.map(p => ({
     key: p.id,
@@ -229,6 +251,11 @@ export function deriveSessionGroups(
   rows.push({ key: '__chat', header: null, items: chatSessions })
   if (orphanSessions.length > 0) {
     rows.push({ key: '__orphan', header: { name: '已移除', available: false, orphan: true }, items: orphanSessions })
+  }
+  if (archivedSessions.length > 0) {
+    // orphan: true = 复用孤儿组灰显弱化 + 无 ＋/⋯ 按钮；available: true
+    // 刻意（有 ⚠ 时 tooltip 恒「项目已移除」——归档语义不符，宁可不亮警告）。
+    rows.push({ key: ARCHIVE_GROUP_KEY, header: { name: '归档', available: true, orphan: true }, items: archivedSessions })
   }
   return rows
 }

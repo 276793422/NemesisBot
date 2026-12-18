@@ -369,6 +369,67 @@ pub fn escape_closing_tag(content: &str, tag: &str) -> String {
     out
 }
 
+/// 前缀截断后的标记闭合补齐（2026-12-18 三方巡检自查 S29）。
+///
+/// 场景：外层包裹文本 `{open}{content}{close}`（如 untrusted_content 标
+/// 记）被**按前缀截断**（预览 take(N)、头预算）——开标签留在截断产物
+/// 里、闭合标签落在被截掉的部分。截断产物带开标签而无闭合标签，其后
+/// 追加的任何文本（定位符、提示、后续对话）在标记语义上都被读成「标记
+/// 区内的内容」——隔离边界从截断点起失效（该结果之后整段对话都落进
+/// 「外部数据」区，或反过来使标记约定失效）。
+///
+/// 判定（全部满足才补）：`truncated` 是 `original` 的字节前缀且严格更短；
+/// `truncated` 以 `open` 开头；`truncated` 内不含 `close`（尚未闭合）；
+/// `original` 在 `truncated` 之后的部分含 `close`（完整形态里闭合标签
+/// 确实存在、只是被截掉）→ 返回 `truncated + close`（Owned）。其余原样
+/// 返回（Borrowed——成对/无包裹/非前缀形态零分配零字节变化，既有调
+/// 用方的非包裹路径输出恒定不变）。
+///
+/// `original` 被截部分不含 `close` 时不补——那不是「完整包裹被截」而是
+/// 开标签本就无配对（内容自身以该标签开头的外部文本），补闭合等于替
+/// 外部内容伪造结构。唯一例外：截断点落在闭合标签**内部**（`original`
+/// 以 `close` 收尾、被截部分是 `close` 的真后缀）——产物尾部挂着标签
+/// 残片（`…\n</`），剥掉残片补完整标签（Owned）。
+///
+/// 字节前缀判定的切片安全性：`starts_with` 为真 ⇒ `truncated.len()`
+/// 是 `original` 的字符边界；`open`/`close` 是调用方字面量，`contains`
+/// 纯字节子串（本函数不改写任何字节，无全 Unicode 大小写映射的长度漂
+/// 移问题）。
+pub fn close_tag_on_prefix_truncation<'a>(
+    original: &'a str,
+    truncated: &'a str,
+    open: &str,
+    close: &str,
+) -> std::borrow::Cow<'a, str> {
+    if truncated.len() >= original.len() || !original.starts_with(truncated) {
+        return std::borrow::Cow::Borrowed(truncated);
+    }
+    if !truncated.starts_with(open) || truncated.contains(close) {
+        return std::borrow::Cow::Borrowed(truncated);
+    }
+    let rest = &original[truncated.len()..];
+    if rest.contains(close) {
+        let mut out = String::with_capacity(truncated.len() + close.len());
+        out.push_str(truncated);
+        out.push_str(close);
+        return std::borrow::Cow::Owned(out);
+    }
+    // 截断点落在闭合标签内部：`original` 以 `close` 收尾且 `rest` 是
+    // `close` 的真后缀（`rest` 非空由上面的「严格更短」保证），产物尾部
+    // 恰挂着 `close` 的前 `close.len() - rest.len()` 字节残片——剥掉补全。
+    // 字节减法无下溢：rest 是 close 的真后缀 ⇒ rest.len() < close.len()；
+    // 切片是字符边界：close = 残片 + rest，rest 以首字节（lead byte）起。
+    if original.ends_with(close) {
+        let fragment = close.len() - rest.len();
+        let kept = &truncated[..truncated.len() - fragment];
+        let mut out = String::with_capacity(kept.len() + close.len());
+        out.push_str(kept);
+        out.push_str(close);
+        return std::borrow::Cow::Owned(out);
+    }
+    std::borrow::Cow::Borrowed(truncated)
+}
+
 /// 剥一层**包裹型** markdown 代码围栏（LLM 回复清理单一真相源，
 /// BUG-20261128-022）。
 ///

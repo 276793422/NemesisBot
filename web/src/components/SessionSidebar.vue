@@ -53,6 +53,7 @@ import { lineageChainLines } from '../utils/sessionLineage'
 // 一侧变更两侧同步重算。本组件只保留视图态（折叠/展开/菜单/弹窗）。
 import {
   deriveSessionGroups,
+  ARCHIVE_GROUP_KEY,
   cycleSort,
   sessionTitle as title,
   sessionSort,
@@ -143,6 +144,9 @@ function persistCollapsed() {
 }
 
 function isCollapsed(key: string): boolean {
+  // 归档组（B38）默认折叠：展开是显式动作。集合语义对归档组取反
+  // （存「已展开」），toggleCollapse 主体不动、两侧语义自然互反。
+  if (key === ARCHIVE_GROUP_KEY) return !collapsed.value.has(key)
   return collapsed.value.has(key)
 }
 

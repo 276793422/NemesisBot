@@ -173,6 +173,28 @@ impl Guard {
                         )));
                     }
                 }
+                // S31-3（2026-12-18）：组合短旗标/紧贴值/前缀紧贴形态由拆段
+                // 层单一真相源补闸——strict 词表是纯子串匹配，`bash -lc`
+                // 不含 `bash -c` 子串、`python3 -Ic` 不含 `python3 -c` 子串、
+                // `python3 -c'import os'` 归一化成 `-cimport os`，三形态均
+                // 漏词表。strict 档语义 = 整拒包装（词表注释 CMD-02），拆段
+                // 非空即拒；拆段为空的解释器调用（`python script.py`）不受
+                // 影响——与词表口径完全一致。
+                if !crate::matcher::extract_interpreter_payloads(candidate).is_empty() {
+                    return Err(GuardError::Blocked(
+                        "strict mode: interpreter wrapper payload detected".to_string(),
+                    ));
+                }
+                // A2（2026-12-18）：strict 档补 env 赋值执行面——命令里
+                // env KEY 赋值命中 matcher 词表（GIT_PAGER/LD_PRELOAD 族，
+                // 值 = 由消费程序直接 exec 的外部程序）= 命令自带执行体
+                // 注入，strict 档语义整拒。位置口径随 matcher 复核批
+                // 放宽到任意位置赋值（`export`/`set`/载荷内赋值同拒）。
+                if !crate::matcher::scan_dangerous_env_assignments(candidate).is_empty() {
+                    return Err(GuardError::Blocked(
+                        "strict mode: dangerous env assignment detected".to_string(),
+                    ));
+                }
             }
         }
 

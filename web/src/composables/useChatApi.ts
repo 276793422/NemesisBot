@@ -72,6 +72,10 @@ export interface SessionEntry {
   /** 会话级全部放行（2026-10-24 长任务无人值守计划：sidecar `allow_all`
    *  投影）。缺省 = 关。侧栏 🔓 徽标的依据。 */
   allow_all?: boolean
+  /** B38（2026-12-18）：会话归档（sessions.list 纯读盘投影——lastTime
+   *  距今 > 14 天；不落盘无状态机，任意新消息自然脱离）。缺省/false =
+   *  活跃。侧栏「归档」灰组的分组依据；对话区 only（项目会话不参与）。 */
+  archived?: boolean
 }
 
 /** L6++（2026-09-08）：项目分组条目（镜像 handlers/projects.rs 的

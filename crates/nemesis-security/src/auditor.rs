@@ -88,6 +88,7 @@ const INTERPRETER_DANGEROUS_STRUCTURES: &[&str] = &[
     "rmdirsync",
     "removedirectory", // .NET Directory.Delete/RemoveDirectory 族
     "deltree",         // 经典递归删除
+    "rimraf",          // node 生态递归删除包（`require('rimraf')` / `npx rimraf`）
 ];
 
 // ---------------------------------------------------------------------------
@@ -1222,8 +1223,7 @@ impl SecurityAuditor {
                     req.op_type,
                     OperationType::ProcessExec | OperationType::ProcessSpawn
                 ) && {
-                    let flags =
-                        matcher::scan_dangerous_flags(&matcher::exec_rule_segments(&req.target));
+                    let flags = matcher::scan_dangerous_flags(&req.target);
                     let pattern_tokens = crate::command_arity::tokenize_command(&rule.pattern);
                     let unapproved: Vec<&str> = flags
                         .into_iter()
@@ -1277,7 +1277,77 @@ impl SecurityAuditor {
                         req.target
                     );
                 }
-                if !flag_blocked && !subst_blocked {
+                // A2（2026-12-18）env 赋值放行臂二次校验（与 sensitive
+                // flag / 命令替换臂同构）：剥透明前缀是归约端同判语义，
+                // 但 env KEY 是执行面注入通道（GIT_PAGER/LD_PRELOAD
+                // 族）——命中即跳过本条自动放行。**无 pattern 豁免臂**
+                // （与 flag/subst 臂不同）：危险键没有「写进规则就免卡」
+                // 的通道；要免卡走会话级放行/免打扰这类显式无人值守
+                // 意志。
+                let env_blocked = matches!(
+                    req.op_type,
+                    OperationType::ProcessExec | OperationType::ProcessSpawn
+                ) && {
+                    let unapproved = matcher::scan_dangerous_env_assignments(&req.target);
+                    if unapproved.is_empty() {
+                        false
+                    } else {
+                        let event = AuditEvent {
+                            event_id: uuid::Uuid::new_v4().to_string(),
+                            request: req.clone(),
+                            decision: "require_approval".to_string(),
+                            reason: format!(
+                                "sensitive env_hit={} blocked auto-allow rule ({})",
+                                unapproved.join(","),
+                                rule.pattern
+                            ),
+                            timestamp: chrono::Local::now().to_rfc3339(),
+                            policy_rule: "sensitive_env".to_string(),
+                        };
+                        self.log_audit_event(&event);
+                        true
+                    }
+                };
+                // 解释器载荷放行臂二次校验（复核批，2026-12-18）：记忆
+                // 规则按**外层**命令匹配——`bash *`/`python *` 罩住
+                // `bash -c "rm -rf ./build"` 的外层形态；evaluate 的载荷
+                // 扫描判了 RequireApproval，本臂却因外层命中粗规则又放
+                // 回去 = 载荷的 deny/ask 规则与危险结构词表对「包装器级
+                // 记忆规则」整体失效（探针坐实：ask `rm -rf *` + 记忆
+                // `bash *` 下 `bash -c "rm -rf ./build"` 自动放行）。
+                // 判定与 evaluate 同一函数（[`interpreter_payload_hit`]，
+                // 单一真相源）：载荷命中 deny/ask 规则或危险结构 = 跳过
+                // 本条自动放行。**无 pattern 豁免臂**（与 env 臂同理：
+                // 载荷语义留不进归约 pattern）。仅命令行 op。
+                let payload_blocked = req.op_type == OperationType::ProcessExec && {
+                    let payloads = matcher::extract_interpreter_payloads(
+                        &matcher::normalize_exec_command(&req.target),
+                    );
+                    let rules = self.rules.read();
+                    let hit = interpreter_payload_hit(
+                        rules.get(&req.op_type).map(Vec::as_slice),
+                        req,
+                        &payloads,
+                    );
+                    if let Some((_, reason, _)) = hit {
+                        let event = AuditEvent {
+                            event_id: uuid::Uuid::new_v4().to_string(),
+                            request: req.clone(),
+                            decision: "require_approval".to_string(),
+                            reason: format!(
+                                "sensitive payload blocked auto-allow rule ({}): {}",
+                                rule.pattern, reason
+                            ),
+                            timestamp: chrono::Local::now().to_rfc3339(),
+                            policy_rule: "interpreter_payload".to_string(),
+                        };
+                        self.log_audit_event(&event);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !flag_blocked && !subst_blocked && !env_blocked && !payload_blocked {
                     self.allowed_count.fetch_add(1, Ordering::SeqCst);
                     let scope_note = rule
                         .scope
@@ -1923,16 +1993,16 @@ impl SecurityAuditor {
             return (decision, reason, policy);
         }
 
-        let action_bucket = |action: &str| -> &'static str {
-            match action {
-                "deny" | "denied" => "deny",
-                "ask" | "require_approval" | "approval" | "pending" => "ask",
-                "allow" | "allowed" => "allow",
-                // 未知 action 语义 = normalize_decision 的 Denied 兜底 →
-                // 归入 deny 遍。
-                _ => "deny",
-            }
-        };
+        // exec 规则段准备（透明/原样双形态 + 不透明位）：三遍扫、
+        // 不透明闸共用一次产物（仅命令行/进程 op 计算）。
+        let exec_segs = matches!(
+            req.op_type,
+            OperationType::ProcessExec
+                | OperationType::ProcessSpawn
+                | OperationType::ProcessKill
+                | OperationType::ProcessSuspend
+        )
+        .then(|| matcher::exec_rule_prepare(&req.target));
         let rule_matches = |bucket: &str, rule: &SecurityRule| -> bool {
             match req.op_type {
                 OperationType::FileRead
@@ -1954,20 +2024,23 @@ impl SecurityAuditor {
                     // ——整串锚定打不中非首段（`echo hi && rm -rf y` 曾逃过
                     // `rm -rf *`）。段在原文上切（引号感知，引号内的 `&&`
                     // 不切；引号不平衡退 quote-blind 盲切——单段 fallback 是
-                    // fail-open，一个撇号就能整体击穿），逐段归一化 + 剥 env
-                    // 前缀（与归约端同语义）后匹配。
+                    // fail-open，一个撇号就能整体击穿），逐段归一化 + 剥
+                    // 透明前缀（env 赋值 + 透传包装器，与归约端同一判定
+                    // 核心）后匹配。
                     // 两端不对称（复检批补齐）：**allow 桶 = 全部段命中才放**
                     // ——任一段命中会把 `echo hi && cargo publish` 被 `cargo *`
                     // allow 规则整体放行（default deny 配置下的镜像洞）；空段
                     // 显式不命中（空命令不得自动放行）。
                     // deny/ask 另并整串锚定兜底（= 旧行为，恒不放宽）：跨段
                     // 通配（`*a*b*`）与空命令的 `*` 规则靠它维持旧拦截面。
-                    // 段准备与桶匹配在 [`matcher::exec_rule_segments`] /
+                    // 段准备与桶匹配在 [`matcher::exec_rule_prepare`] /
                     // [`matcher::exec_rule_bucket_match`]（闭环批上移的单一
                     // 真相源，`security.rs` CLI 预览同源消费；pattern 归一化
-                    // 在桶匹配内部—— 后两侧同管道）。
-                    let segs = matcher::exec_rule_segments(&req.target);
-                    matcher::exec_rule_bucket_match(bucket, &rule.pattern, &match_target, &segs)
+                    // 在桶匹配内部—— 后两侧同管道）。段匹配是透明/原样
+                    // 双形态：内层命令与裸形态同判，显式包装头规则照常生效。
+                    exec_segs.as_ref().is_some_and(|segs| {
+                        matcher::exec_rule_bucket_match(bucket, &rule.pattern, &match_target, segs)
+                    })
                 }
                 OperationType::NetworkDownload
                 | OperationType::NetworkUpload
@@ -1987,14 +2060,10 @@ impl SecurityAuditor {
         // 匹配的资源身份才命中（身份缺席 = 不命中——实例规则不打身份
         // 不明的请求，`*` 通配也不豁免：身份缺席时「任意实例」无从谈起；
         // 无约束规则维持旧行为字节不变）。三遍扫与解释器内层载荷扫描
-        // 共用同一闸：实例约束是**整条规则的适用域**，不是 target 匹配的
-        // 附加条件——资源不适用时内层载荷同样不该看见这条规则（否则实例
-        // allow 规则会拦住别的实例的载荷语义）。
-        let rule_resource_ok = |rule: &SecurityRule| -> bool {
-            rule.resource.is_empty()
-                || (!req.resource.is_empty()
-                    && matcher::match_resource_rule(&rule.resource, &req.resource))
-        };
+        // 共用同一闸（[`rule_resource_applies`]）：实例约束是**整条规则
+        // 的适用域**，不是 target 匹配的附加条件——资源不适用时内层
+        // 载荷同样不该看见这条规则（否则实例 allow 规则会拦住别的实例
+        // 的载荷语义）。
 
         // 三遍扫的 deny/ask 两遍先行；allow 遍刻意延后到解释器拆段扫描
         // 之后——外层 `python *` allow 若先命中就直接放行，内层载荷扫描
@@ -2002,10 +2071,10 @@ impl SecurityAuditor {
         for want in ["deny", "ask"] {
             if let Some(op_rules) = op_rules {
                 for (i, rule) in op_rules.iter().enumerate() {
-                    if action_bucket(&rule.action) != want {
+                    if rule_action_bucket(&rule.action) != want {
                         continue;
                     }
-                    if rule_resource_ok(rule) && rule_matches(want, rule) {
+                    if rule_resource_applies(rule, req) && rule_matches(want, rule) {
                         let reason = if rule.resource.is_empty() {
                             format!("rule matched: pattern={}", rule.pattern)
                         } else {
@@ -2026,76 +2095,61 @@ impl SecurityAuditor {
 
         // 解释器包装拆段——外层 allow（`python *`、
         // `powershell *`…）不得屏蔽内层载荷（`-c`/`-e` 后的代码）的视线：
-        // 载荷独立过一遍 deny/ask 规则（glob_contains 子串语义——载荷是
-        // 代码片段，整串锚定打不中 `os.system('rm -rf /data')` 里的
-        // `rm -r`）+ 危险结构词表。内层良性载荷自然落到下面的 allow 遍，
-        // 与「内层 allow」同义不损失语义。仅 ProcessExec（spawn 的 target
-        // 是可执行体不是命令行）。
+        // 载荷独立过一遍 deny/ask 规则 + 危险结构词表
+        // （[`interpreter_payload_hit`]，与审批记忆臂的载荷二次校验同一
+        // 判定函数）。内层良性载荷自然落到下面的 allow 遍，与「内层
+        // allow」同义不损失语义。仅 ProcessExec（spawn 的 target 是可执行
+        // 体不是命令行）。
         if req.op_type == OperationType::ProcessExec {
-            for payload in matcher::extract_interpreter_payloads(&match_target) {
-                if let Some(op_rules) = op_rules {
-                    let mut inner_hit: Option<(SecurityDecision, String, String)> = None;
-                    for want in ["deny", "ask"] {
-                        for (i, rule) in op_rules.iter().enumerate() {
-                            if action_bucket(&rule.action) != want {
-                                continue;
-                            }
-                            if rule_resource_ok(rule)
-                                && matcher::glob_contains(&rule.pattern.to_lowercase(), &payload)
-                            {
-                                inner_hit = Some((
-                                    normalize_decision(&rule.action),
-                                    format!(
-                                        "interpreter payload matched rule: pattern={} (inner of wrapper)",
-                                        rule.pattern
-                                    ),
-                                    format!("rule[{}]:interpreter_inner", i),
-                                ));
-                                break;
-                            }
-                        }
-                        if inner_hit.is_some() {
-                            break;
-                        }
-                    }
-                    if let Some(hit) = inner_hit {
-                        return hit;
-                    }
-                }
-                for structure in INTERPRETER_DANGEROUS_STRUCTURES {
-                    if payload.contains(structure) {
-                        return (
-                            SecurityDecision::RequireApproval,
-                            format!(
-                                "interpreter payload contains dangerous structure `{}` (需要人工确认)",
-                                structure
-                            ),
-                            "interpreter_structure".to_string(),
-                        );
-                    }
-                }
+            let payloads = matcher::extract_interpreter_payloads(&match_target);
+            if let Some(hit) = interpreter_payload_hit(op_rules.map(Vec::as_slice), req, &payloads)
+            {
+                return hit;
             }
+        }
+
+        // 透传包装不透明闸（复核批，2026-12-18）：段头是透传包装器
+        // （env/nice/nohup/time/command/exec/call）但选项不可解析
+        // （`env -S`、未建模选项）——内层命令对静态规则不可见：deny/ask
+        // 规则打不中内层、危险 flag/env 扫描看不见、allow 规则与
+        // `exec_unknown_policy=allow` 都会静默放行。一律人工确认。位置
+        // 在 deny/ask 两遍与解释器载荷扫描**之后**（显式 deny/ask 规则
+        // 与危险载荷结构照常优先生效，reason 保持可检索）、allow 遍
+        // **之前**。审批记忆臂与读侧 `approval_rules::matches_rule` 同判
+        // （不透明 = 任何记忆规则不命中）。覆盖两个命令行 op（exec/
+        // spawn；kill/suspend 的 target 是 PID 不经此闸）。
+        if matches!(
+            req.op_type,
+            OperationType::ProcessExec | OperationType::ProcessSpawn
+        ) && exec_segs.as_ref().is_some_and(|segs| segs.has_opaque)
+        {
+            return (
+                SecurityDecision::RequireApproval,
+                "opaque wrapper (透传包装器选项不可解析，内层命令静态不可见，需要人工确认)"
+                    .to_string(),
+                "opaque_wrapper".to_string(),
+            );
         }
 
         // allow 遍（延后，见上）。
         if let Some(op_rules) = op_rules {
             for (i, rule) in op_rules.iter().enumerate() {
-                if action_bucket(&rule.action) != "allow" {
+                if rule_action_bucket(&rule.action) != "allow" {
                     continue;
                 }
-                if rule_resource_ok(rule) && rule_matches("allow", rule) {
+                if rule_resource_applies(rule, req) && rule_matches("allow", rule) {
                     // 敏感 flag 放行臂二次校验：规则表 allow 的
                     // pattern 归约（`git push *`）不区分破坏性 flag，
                     // 命中 = 不放行，降级弹卡 + reason 带 flag_hit 供
                     // 审计链检索。仅命令行 op（kill/suspend 的 target
-                    // 是 PID 非命令行）。
+                    // 是 PID 非命令行）。扫描吃原始 target、自带切段与
+                    // 透明前缀剥除（复合命令任一段、git 命令词任意位置
+                    // ——口径见 `matcher::scan_dangerous_flags`）。
                     if matches!(
                         req.op_type,
                         OperationType::ProcessExec | OperationType::ProcessSpawn
                     ) {
-                        let flags = matcher::scan_dangerous_flags(&matcher::exec_rule_segments(
-                            &req.target,
-                        ));
+                        let flags = matcher::scan_dangerous_flags(&req.target);
                         if !flags.is_empty() {
                             return (
                                 SecurityDecision::RequireApproval,
@@ -2105,6 +2159,29 @@ impl SecurityAuditor {
                                     rule.pattern
                                 ),
                                 "sensitive_flag".to_string(),
+                            );
+                        }
+                        // A2（2026-12-18）env 赋值放行臂二次校验（与
+                        // sensitive flag / 命令替换臂同构）：allow 规则
+                        // 归约匹配剥透明前缀后的字面文本，env KEY 的
+                        // 执行面注入（GIT_PAGER/LD_PRELOAD 族）对静态
+                        // 模式不可见——命中即不放行，降级弹卡。**无
+                        // pattern 豁免臂**：显式写了危险键的 allow 规则
+                        // （原样形态臂可命中 `NODE_OPTIONS=… node *`）
+                        // 同样降级弹卡——危险键没有「写进规则就免卡」
+                        // 的通道（flag/subst 臂的豁免是 flag/替换体可留存
+                        // 在 pattern 里，与此不同）；要免卡走会话级
+                        // 放行/免打扰这类显式无人值守意志。
+                        let env_keys = matcher::scan_dangerous_env_assignments(&req.target);
+                        if !env_keys.is_empty() {
+                            return (
+                                SecurityDecision::RequireApproval,
+                                format!(
+                                    "sensitive env_hit={} behind allow rule `{}` (env 赋值注入执行面，需要重新确认)",
+                                    env_keys.join(","),
+                                    rule.pattern
+                                ),
+                                "sensitive_env".to_string(),
                             );
                         }
                         // P1-4 命令替换放行臂二次校验（与 sensitive flag
@@ -2149,6 +2226,34 @@ impl SecurityAuditor {
             }
         }
 
+        // 无规则放行出口的二次校验（复核批，2026-12-18）：allow 臂的
+        // flag/env 二次校验此前只在「规则命中」路径上——而 allow 桶要求
+        // **全部顶层段**命中，拼一个无规则覆盖的段就落本出口
+        // （`git stash drop && echo ok`、`cd x && git stash drop`）；
+        // 非透传包装头（`sudo git push --force`/`wsl …`/`xargs …`/
+        // `find -exec …`/`start …`/`ssh …`）、解释器载荷
+        // （`bash -c "git push --force"`）、子 shell（`(git push
+        // --force)`）、不透明包装器（`time -c git push --force`）同样
+        // 落这里，`exec_unknown_policy=allow` 下全部静默放行（出厂
+        // 姿态探针坐实）。校验面与动机详见
+        // `matcher::no_rule_allow_exit_hit`（`security rules test` 预览
+        // 同源消费）。kill/suspend 的 target 是 PID，不经此闸。
+        let exit_guard = |via: &str| -> Option<(SecurityDecision, String, String)> {
+            if !matches!(
+                req.op_type,
+                OperationType::ProcessExec | OperationType::ProcessSpawn
+            ) {
+                return None;
+            }
+            matcher::no_rule_allow_exit_hit(&req.target, via).map(|(policy, reason)| {
+                (
+                    SecurityDecision::RequireApproval,
+                    reason,
+                    policy.to_string(),
+                )
+            })
+        };
+
         // exec/spawn 未知命令（无规则命中）姿态。空串 = 未配置 →
         // 落 default_action（旧行为；老配置文件缺键不得悄悄变语义）。
         if matches!(
@@ -2172,6 +2277,9 @@ impl SecurityAuditor {
                     );
                 }
                 "allow" => {
+                    if let Some(hit) = exit_guard("exec_unknown_policy=allow") {
+                        return hit;
+                    }
                     return (
                         SecurityDecision::Allowed,
                         "unknown command (no rule matched), exec_unknown_policy=allow".to_string(),
@@ -2182,13 +2290,102 @@ impl SecurityAuditor {
             }
         }
 
-        let action = self.default_action.read();
+        let decision = {
+            let action = self.default_action.read();
+            normalize_decision(&action)
+        };
+        if decision == SecurityDecision::Allowed
+            && let Some(hit) = exit_guard("default_action=allow")
+        {
+            return hit;
+        }
         (
-            normalize_decision(&action),
+            decision,
             "no rules matched, using default action".to_string(),
             "default".to_string(),
         )
     }
+}
+
+/// 规则 action → 三遍扫桶名（`deny`/`ask`/`allow`）。未知 action 语义 =
+/// [`normalize_decision`] 的 Denied 兜底 → 归入 deny 桶。
+fn rule_action_bucket(action: &str) -> &'static str {
+    match action {
+        "deny" | "denied" => "deny",
+        "ask" | "require_approval" | "approval" | "pending" => "ask",
+        "allow" | "allowed" => "allow",
+        _ => "deny",
+    }
+}
+
+/// （实例级权限）资源闸：规则带 resource 约束时，请求须携带匹配的资源
+/// 身份才命中（身份缺席 = 不命中——实例规则不打身份不明的请求，`*`
+/// 通配也不豁免：身份缺席时「任意实例」无从谈起；无约束规则维持旧行为）。
+/// 三遍扫与解释器内层载荷扫描共用。
+fn rule_resource_applies(rule: &SecurityRule, req: &OperationRequest) -> bool {
+    rule.resource.is_empty()
+        || (!req.resource.is_empty() && matcher::match_resource_rule(&rule.resource, &req.resource))
+}
+
+/// 解释器载荷 × deny/ask 规则判定（载荷是代码片段，glob_contains 子串
+/// 语义——整串锚定打不中 `os.system('rm -rf /data')` 里的 `rm -r`）+
+/// [`INTERPRETER_DANGEROUS_STRUCTURES`] 词表。逐载荷：先 deny 桶再 ask
+/// 桶，再危险结构；命中即返回 `(decision, reason, policy)`；全部不命中
+/// 返回 `None`。
+///
+/// 消费方两处共用（单一真相源——两处判定分叉 = 又一条放行通道）：
+/// `evaluate_request_inner` 的载荷扫描（决定判定本身）与审批记忆臂的
+/// 载荷二次校验（决定 RequireApproval 是否可被包装器级记忆规则自动
+/// 放行）。
+fn interpreter_payload_hit(
+    op_rules: Option<&[SecurityRule]>,
+    req: &OperationRequest,
+    payloads: &[String],
+) -> Option<(SecurityDecision, String, String)> {
+    for payload in payloads {
+        if let Some(op_rules) = op_rules {
+            let mut inner_hit: Option<(SecurityDecision, String, String)> = None;
+            for want in ["deny", "ask"] {
+                for (i, rule) in op_rules.iter().enumerate() {
+                    if rule_action_bucket(&rule.action) != want {
+                        continue;
+                    }
+                    if rule_resource_applies(rule, req)
+                        && matcher::glob_contains(&rule.pattern.to_lowercase(), payload)
+                    {
+                        inner_hit = Some((
+                            normalize_decision(&rule.action),
+                            format!(
+                                "interpreter payload matched rule: pattern={} (inner of wrapper)",
+                                rule.pattern
+                            ),
+                            format!("rule[{}]:interpreter_inner", i),
+                        ));
+                        break;
+                    }
+                }
+                if inner_hit.is_some() {
+                    break;
+                }
+            }
+            if let Some(hit) = inner_hit {
+                return Some(hit);
+            }
+        }
+        for structure in INTERPRETER_DANGEROUS_STRUCTURES {
+            if payload.contains(structure) {
+                return Some((
+                    SecurityDecision::RequireApproval,
+                    format!(
+                        "interpreter payload contains dangerous structure `{}` (需要人工确认)",
+                        structure
+                    ),
+                    "interpreter_structure".to_string(),
+                ));
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -2645,5 +2842,7 @@ pub fn get_audit_log(auditor: &SecurityAuditor, filter: &AuditFilter) -> Vec<Aud
 
 #[cfg(test)]
 mod cov_tests;
+#[cfg(test)]
+mod factory_posture_tests;
 #[cfg(test)]
 mod tests;

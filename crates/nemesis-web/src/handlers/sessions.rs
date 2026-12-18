@@ -17,6 +17,57 @@ pub struct SessionsHandler;
 /// 取整——正常会话远达不到，挡的是误传巨型载荷/恶意输入）。
 const IMPORT_MAX_ROWS: usize = 50_000;
 
+/// （B38 会话归档筛选，2026-12-18）最后活跃距今超过该天数的会话在
+/// sessions.list 投影为 `archived=true`。纯读盘派生布尔：不落盘、无
+/// 状态机、无迁移——任意新消息写入即刷新 lastTime，会话自然脱离归档。
+const ARCHIVE_AFTER_DAYS: i64 = 14;
+
+/// 归档筛选请求参数语义（`archived` 键）：`all`=不过滤（默认，向后
+/// 兼容零行为变化——仅新增行投影字段）/ `hide`=只看活跃 / `only`=只看
+/// 归档。缺 key / null = all；非法值响亮报错（不静默纠偏）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ArchiveFilter {
+    All,
+    Hide,
+    Only,
+}
+
+pub(super) fn parse_archive_filter(
+    data: Option<&serde_json::Value>,
+) -> Result<ArchiveFilter, String> {
+    match data.and_then(|d| d.get("archived")) {
+        None | Some(serde_json::Value::Null) => Ok(ArchiveFilter::All),
+        Some(v) => match v.as_str() {
+            Some("all") => Ok(ArchiveFilter::All),
+            Some("hide") => Ok(ArchiveFilter::Hide),
+            Some("only") => Ok(ArchiveFilter::Only),
+            other => Err(format!(
+                "invalid archived filter: {other:?}（合法值 all|hide|only）"
+            )),
+        },
+    }
+}
+
+/// lastTime（Local offset RFC3339）→ millis；解析失败/缺席 = None。
+/// 与 logs.rs `last_time_rank` 同一解析形状，但语义分叉刻意：排序键把
+/// 失败沉底（i64::MIN）是「仅向前」视觉次序；归档是分组决策，无时间
+/// 锚宁可不归档也不误归档（诚实缺省）——故这里用 Option 不复用沉底。
+fn parse_last_time_ms(row: &serde_json::Value) -> Option<i64> {
+    row["lastTime"]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.timestamp_millis())
+}
+
+/// 归档判定纯函数：lastTime 距今 > [`ARCHIVE_AFTER_DAYS`] 天 = 归档。
+/// 边界恰等于 14 天不算（严格大于）；None（解析失败/缺席）不归档。
+pub(super) fn session_is_archived(last_time_ms: Option<i64>, now_ms: i64) -> bool {
+    match last_time_ms {
+        Some(t) => now_ms.saturating_sub(t) > ARCHIVE_AFTER_DAYS * 24 * 60 * 60 * 1000,
+        None => false,
+    }
+}
+
 #[async_trait::async_trait]
 impl ModuleHandler for SessionsHandler {
     fn module_name(&self) -> &str {
@@ -81,13 +132,32 @@ impl ModuleHandler for SessionsHandler {
                 // so the client gets the bare `sid` — exactly what it sends
                 // back as moduleData.session_id. (Legacy `agent_main_main`
                 // migration is Phase 2.)
-                let mut web: Vec<_> = all
+                let web: Vec<_> = all
                     .into_iter()
                     .filter_map(|mut s| {
                         let id = s["id"].as_str()?.to_string();
                         let sid = id.strip_prefix("agent_main_session_")?.to_string();
                         s["id"] = serde_json::Value::String(sid);
                         Some(s)
+                    })
+                    .collect();
+                // （B38 会话归档筛选，2026-12-18）归档投影 + 三态筛选。
+                // now 取一次统一判定（同一响应内口径一致，不逐行取钟）；
+                // 投影+筛选置于 usage/allow/pending/home 回填之前——hide/
+                // only 视图不为被滤掉的行做无用回填（all 视图行为与旧版
+                // 全同，仅多一个 archived 字段）。
+                let archived_mode = parse_archive_filter(data.as_ref())?;
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let mut web: Vec<_> = web
+                    .into_iter()
+                    .filter_map(|mut s| {
+                        let archived = session_is_archived(parse_last_time_ms(&s), now_ms);
+                        s["archived"] = serde_json::Value::Bool(archived);
+                        match archived_mode {
+                            ArchiveFilter::All => Some(s),
+                            ArchiveFilter::Hide => (!archived).then_some(s),
+                            ArchiveFilter::Only => archived.then_some(s),
+                        }
                     })
                     .collect();
                 // （2026-09-05） 侧栏条目回填 tokens/cost（session_key

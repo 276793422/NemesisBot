@@ -1016,7 +1016,7 @@ impl AgentLoop {
         // /：回退谱系落盘（last_rewind）——截断成功后记录本会话丢
         // 掉了哪些行/轮（meta sidecar upsert；no-op 回退无谱系事实，不写）。
         // /：分支摘要撤除（2026-11-24 快照复活封堵批）：rewind 是删除
-        // 语义——此前把被删轮的六节前情提要写回**本会话** sidecar meta
+        // 语义——此前把被删轮的结构化前情提要写回**本会话** sidecar meta
         // （branch_summary），经 Branch Context 注入（messages.rs
         // build_messages 每轮重读）把已删内容以摘要形态回进模型上下文，
         // 且与 403 内容风控同族互斥（rewind 正是清除风控毒内容的手段，

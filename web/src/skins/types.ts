@@ -44,9 +44,10 @@ export interface SkinSessionGroup {
 
 /** L6++ 双分组组行（2026-11-18 focus 皮肤；与原生 SessionSidebar 同源
  * 派生——utils/sessionGrouping.ts 单一真相源）。展示顺序：置顶项目组 →
- * 未置顶项目组 → 对话组（key='__chat'）→ 孤儿组（key='__orphan'，垫底）。 */
+ * 未置顶项目组 → 对话组（key='__chat'）→ 孤儿组（key='__orphan'）→
+ * 归档组（key='__archived'，B38 2026-12-18 垫底）。 */
 export interface SkinSessionColGroup {
-  /** 组寻址键：项目 id / '__chat' / '__orphan'。 */
+  /** 组寻址键：项目 id / '__chat' / '__orphan' / '__archived'。 */
   key: string
   /** 组头；null = 对话组（无组头，模板自加区块标题条）。 */
   header: { name: string; available: boolean; orphan: boolean } | null

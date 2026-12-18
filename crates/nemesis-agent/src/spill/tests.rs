@@ -731,3 +731,74 @@ fn test_cleanup_expired_all_covers_session_home_spills() {
     assert_eq!(dirs.len(), 2, "typed + 扁平两处 home/spill");
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+// ---------------------------------------------------------------------------
+// S29（2026-12-18）：包裹结果的预览补闭合
+// ---------------------------------------------------------------------------
+
+/// 带 #46 untrusted 包裹的结果（web_fetch/web_search/cluster_rpc/mcp_*，
+/// dispatch 尾包裹先于本闸）spill 时，预览是前缀截断——开标签在预览内、
+/// 闭合标签在被截掉的尾部。不补闭合则定位符（及其后整段对话）在标记
+/// 语义上都落进未闭合的外部数据区。
+#[test]
+fn s29_spill_preview_closes_untrusted_wrap_before_locator() {
+    use crate::r#loop::chat_guard::{UNTRUSTED_CLOSE, strip_untrusted_wrap, wrap_untrusted};
+
+    let root = temp_root("s29_wrap");
+    let payload = "x".repeat(SPILL_THRESHOLD_CHARS);
+    let wrapped = wrap_untrusted(&payload);
+    let text = match spill_tool_result(
+        &wrapped,
+        "web_fetch",
+        &root,
+        "s",
+        "20260821_000000",
+        "call1",
+        false,
+    ) {
+        SpillOutcome::Spilled(text) => text,
+        _ => panic!("expected spill"),
+    };
+
+    // 预览本体逐字节不变（前 2000 字符），其后紧跟闭合标签，定位符在
+    // 闭合标签之后。
+    let preview: String = wrapped.chars().take(SPILL_PREVIEW_CHARS).collect();
+    let (body, locator) = text.split_once("\n[输出过大").expect("locator present");
+    assert_eq!(body, format!("{preview}{UNTRUSTED_CLOSE}"));
+    assert!(
+        locator.contains("已完整保存到"),
+        "locator must sit outside the wrap, got: {locator}"
+    );
+    assert_eq!(body.matches("</untrusted_content>").count(), 1);
+
+    // 落盘文件写全量（成对），不经闭合补齐。
+    let files = walk(&root);
+    assert_eq!(files.len(), 1, "one spill file");
+    let on_disk = std::fs::read_to_string(&files[0]).unwrap();
+    assert_eq!(on_disk, wrapped, "spill file keeps the full paired text");
+    assert_eq!(strip_untrusted_wrap(&on_disk), payload);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 非包裹结果（本闸绝大多数输入）：预览零字节变化，不凭空造标签。
+#[test]
+fn s29_spill_preview_unchanged_for_unwrapped_result() {
+    let root = temp_root("s29_plain");
+    let result = "y".repeat(SPILL_THRESHOLD_CHARS);
+    let text = match spill_tool_result(
+        &result,
+        "exec",
+        &root,
+        "s",
+        "20260821_000000",
+        "call2",
+        false,
+    ) {
+        SpillOutcome::Spilled(text) => text,
+        _ => panic!("expected spill"),
+    };
+    let preview: String = result.chars().take(SPILL_PREVIEW_CHARS).collect();
+    assert!(text.starts_with(&preview), "preview bytes unchanged");
+    assert!(!text.contains("untrusted_content"));
+    let _ = std::fs::remove_dir_all(&root);
+}

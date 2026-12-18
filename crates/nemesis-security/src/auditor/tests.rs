@@ -2296,6 +2296,200 @@ fn interpreter_payload_dangerous_structure_requires_approval() {
     assert_eq!(auditor.pending_count(), 1);
 }
 
+// --- S31（2026-12-18）git 安全面 + 包装形态加固：消费点回归 ----------------
+
+#[test]
+fn interpreter_payload_rimraf_structure_requires_approval() {
+    // 结构词表补 node 生态递归删除包（`fs.rmSync` 的常用上层封装）。
+    let auditor = auditor_with_rules(OperationType::ProcessExec, vec![rule("node *", "allow")]);
+    for (i, cmd) in [
+        "node -e \"require('rimraf').sync('x')\"",
+        "node -pe \"import rimraf from 'rimraf'; rimraf.sync('x')\"",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, err, _) = auditor.request_permission(&exec_request(&format!("rr{i}"), cmd));
+        assert!(!allowed, "rimraf must require approval");
+        assert!(
+            err.unwrap().contains("rimraf"),
+            "audit reason must name the structure"
+        );
+    }
+}
+
+#[test]
+fn interpreter_payload_bundled_wrapper_forms_seen_beneath_allow_wrapper() {
+    // 组合短旗标/紧贴值形态此前拆段为空——内层 `rm -rf` 逃过 deny 规则，
+    // 外层 `bash *`/`python *` allow 规则直接放行。
+    let auditor = auditor_with_rules(
+        OperationType::ProcessExec,
+        vec![
+            rule("bash *", "allow"),
+            rule("sh *", "allow"),
+            rule("python3 *", "allow"),
+            rule("rm -r*", "deny"),
+        ],
+    );
+    for (i, cmd) in [
+        "bash -lc 'rm -rf /data'",
+        "sh -ec 'rm -rf /data'",
+        "python3 -Ic \"import os; os.system('rm -rf /data')\"",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, err, _) = auditor.request_permission(&exec_request(&format!("bw{i}"), cmd));
+        assert!(!allowed, "`{cmd}` inner deny must beat outer allow");
+        assert!(
+            err.unwrap().contains("interpreter payload"),
+            "audit reason must mark the inner-payload path"
+        );
+    }
+}
+
+#[test]
+fn git_exec_forms_block_rule_allow_arm() {
+    // 出厂 `git *` allow 规则全量归约放行——「读命令之名、行进程执行之实」
+    // 的形态必须降级人工卡（flag_hit），日常操作零误伤。
+    let config = AuditorConfig {
+        enabled: true,
+        default_action: "deny".to_string(),
+        ..Default::default()
+    };
+    let auditor = SecurityAuditor::new(config);
+    auditor.set_rules(OperationType::ProcessExec, vec![rule("git *", "allow")]);
+
+    for (i, cmd) in [
+        "git status",
+        "git add -A",
+        "git push origin main",
+        "git -c core.quotepath=false status",
+        "git config user.name bob",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, err, _) = auditor.request_permission(&exec_request(&format!("gx{i}"), cmd));
+        assert!(allowed, "daily `{cmd}` must stay auto-allowed: {err:?}");
+    }
+
+    for (i, cmd) in [
+        "git -c core.sshCommand=/tmp/evil push origin main",
+        "git -C /other/repo status",
+        "git config core.pager /tmp/evil",
+        "git clone 'ext::sh -c evil'",
+        "git rebase -x 'evil' main",
+        "git difftool -d",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, err, _) = auditor.request_permission(&exec_request(&format!("ge{i}"), cmd));
+        assert!(
+            !allowed,
+            "exec form `{cmd}` must not be auto-allowed by `git *`"
+        );
+        assert!(
+            err.as_ref().is_some_and(|e| e.contains("flag_hit")),
+            "reason 必须带 flag_hit 供审计检索: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a1_git_irreversible_write_forms_block_rule_allow_arm() {
+    // A1（2026-12-18）：git 不可逆写面（restore 裸形态/checkout `--`
+    // 路径恢复/stash drop|clear/branch 删除）——出厂 `git *` allow 规则
+    // 此前静默放行，必须降级人工卡。误拦率对照：日常形态保持放行。
+    let config = AuditorConfig {
+        enabled: true,
+        default_action: "deny".to_string(),
+        ..Default::default()
+    };
+    let auditor = SecurityAuditor::new(config);
+    auditor.set_rules(OperationType::ProcessExec, vec![rule("git *", "allow")]);
+
+    for (i, cmd) in [
+        "git restore src/main.rs",
+        "git checkout -- file.txt",
+        "git stash drop",
+        "git stash clear",
+        "git branch -D old-feature",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, err, _) = auditor.request_permission(&exec_request(&format!("a1{i}"), cmd));
+        assert!(
+            !allowed,
+            "irreversible `{cmd}` must not be auto-allowed by `git *`"
+        );
+        assert!(
+            err.as_ref().is_some_and(|e| e.contains("flag_hit")),
+            "reason 必须带 flag_hit 供审计检索: {err:?}"
+        );
+    }
+
+    // 良性对照（--staged 纯解除暂存可恢复；config 非执行键写入）。
+    for (i, cmd) in [
+        "git restore --staged file",
+        "git config user.email bot@example.com",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, err, _) = auditor.request_permission(&exec_request(&format!("a1b{i}"), cmd));
+        assert!(allowed, "benign `{cmd}` must stay auto-allowed: {err:?}");
+    }
+}
+
+#[test]
+fn a2_env_prefix_blocks_rule_allow_arm() {
+    // A2（2026-12-18）：头部 env KEY = 执行面注入通道（GIT_PAGER/
+    // LD_PRELOAD 族）——出厂 `git *` / `cargo *` allow 规则此前对
+    // env 前缀形态静默放行（剥 env 归约同判），必须降级人工卡。
+    let config = AuditorConfig {
+        enabled: true,
+        default_action: "deny".to_string(),
+        ..Default::default()
+    };
+    let auditor = SecurityAuditor::new(config);
+    auditor.set_rules(OperationType::ProcessExec, vec![rule("git *", "allow")]);
+
+    for (i, cmd) in [
+        "GIT_PAGER=evil git log",
+        "GIT_EDITOR=evil git commit -m x",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=evil git status",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, err, _) = auditor.request_permission(&exec_request(&format!("a2{i}"), cmd));
+        assert!(
+            !allowed,
+            "env-inject `{cmd}` must not be auto-allowed by `git *`"
+        );
+        assert!(
+            err.as_ref().is_some_and(|e| e.contains("env_hit")),
+            "reason 必须带 env_hit 供审计检索: {err:?}"
+        );
+    }
+
+    // 良性 env 前缀零误伤（搜索路径/locale 不在词表）。
+    for (i, cmd) in [
+        "FOO=1 git push origin main",
+        "GIT_DIR=/repo git status",
+        "LANG=C.UTF-8 git log",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, err, _) = auditor.request_permission(&exec_request(&format!("a2b{i}"), cmd));
+        assert!(allowed, "benign `{cmd}` must stay auto-allowed: {err:?}");
+    }
+}
+
 #[test]
 fn benign_interpreter_payload_falls_through_to_allow() {
     // 良性载荷不误伤：无 deny/ask 命中、无危险结构 → 外层 allow 生效。

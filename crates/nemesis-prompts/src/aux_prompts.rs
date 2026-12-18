@@ -13,16 +13,17 @@
 // 六节 schema 是唯一活跃摘要体系，本节即其文本真相。
 // ---------------------------------------------------------------------------
 
-/// 结构化摘要六节 schema（pi 对齐：Goal / Constraints / Progress /
-/// Decisions / Files / Next Steps）。标题即协议——agent 侧响应解析按行首
-/// Markdown 标题精确匹配这六个词，任一缺失即视为 schema 解析失败（调用方
+/// 结构化摘要七节 schema（pi 六节 + Key Results，2026-12-18 B51：压缩后
+/// 「跑过什么命令、结果如何」有节可落）。标题即协议——agent 侧响应解析按
+/// 行首 Markdown 标题精确匹配这七个词，任一缺失即视为 schema 解析失败（调用方
 /// 回退自由文本，绝不炸）。文本与解析锚点共用同一份列表，杜绝漂移。
-pub const SUMMARY_SCHEMA_SECTIONS: [&str; 6] = [
+pub const SUMMARY_SCHEMA_SECTIONS: [&str; 7] = [
     "Goal",
     "Constraints",
     "Progress",
     "Decisions",
     "Files",
+    "Key Results",
     "Next Steps",
 ];
 
@@ -31,7 +32,12 @@ pub const SUMMARY_SCHEMA_SECTIONS: [&str; 6] = [
 /// agent 侧按完整标题行匹配，勿改一字。
 pub const FILE_LEDGER_HEADING: &str = "## 本会话已修改文件";
 
-/// 六节 schema 输出格式后缀。compact 尾部指令 / multipart 合并提示 / 分支
+/// 已执行命令台账节标题（B51：命令面台账，与 [`FILE_LEDGER_HEADING`] 同构
+/// 的注入 + finalize 重复守卫双面契约）。字节级契约：agent 侧按完整标题行
+/// 匹配，勿改一字。
+pub const EXEC_LEDGER_HEADING: &str = "## 本会话已执行命令";
+
+/// 七节 schema 输出格式后缀。compact 尾部指令 / multipart 合并提示 / 分支
 /// 摘要三处共用——此前三份内联拷贝曾发生措辞漂移（合并变体丢失「内容
 /// 简明扼要」），收拢后单源。
 ///
@@ -39,9 +45,13 @@ pub const FILE_LEDGER_HEADING: &str = "## 本会话已修改文件";
 /// 「某服务器」会导致后续工具调用全部落空——摘要里的 UUID / 路径 / 主机名 /
 /// ticket 号等必须逐字保留。规则放后缀（三路摘要共用）而非单一指令变体，
 /// 保证 merge / 分支摘要路径同样受约束。
+///
+/// 含「关键结果保全」硬性规则（B51）：Key Results 节承载已执行命令的
+/// 客观证据（退出/通过统计、错误原文、命中计数），摘要器把「Exit code: 7」
+/// 改写成「已处理」会让压缩后的 agent 误判检查已过——证据必须逐字保留。
 pub fn render_summary_schema_suffix() -> String {
     let mut s = String::from(
-        "\n\n标识符保全（硬性规则）：摘要中出现的标识符——UUID、哈希值、文件路径、主机名、域名、URL、端口号、issue/ticket 编号（如 NB-37）、版本号、分支名、代码标识符（函数/类/变量/命令名）——必须逐字保留，禁止改写、缩写、意译或概括；不确定如何转述时原样照抄。\n\n输出格式：严格按以下六节 Markdown schema 输出（标题原样保留，内容简明扼要；某节无内容写「（无）」）：",
+        "\n\n标识符保全（硬性规则）：摘要中出现的标识符——UUID、哈希值、文件路径、主机名、域名、URL、端口号、issue/ticket 编号（如 NB-37）、版本号、分支名、代码标识符（函数/类/变量/命令名）——必须逐字保留，禁止改写、缩写、意译或概括；不确定如何转述时原样照抄。\n\n关键结果保全（硬性规则）：Key Results 节如实记录本会话已执行命令的关键结果——退出/通过统计（如 Exit code、通过/失败计数）、错误原文、命中/匹配计数——必须逐字保留，禁止把失败改写成「已处理」「已通过」这类无证据结论。\n\n输出格式：严格按以下七节 Markdown schema 输出（标题原样保留，内容简明扼要；某节无内容写「（无）」）：",
     );
     for sec in SUMMARY_SCHEMA_SECTIONS {
         s.push_str(&format!("\n## {sec}"));
@@ -56,10 +66,13 @@ pub fn render_summary_schema_suffix() -> String {
 ///   `new_segment_turns` 为旧摘要未覆盖的新增消息轮数。
 /// - `ledger_lines`：宿主文件操作台账行（已渲染为 `- [kind] path` 形态；
 ///   空 = 覆盖段无文件操作，不渲染台账块）。
+/// - `exec_lines`：宿主已执行命令台账行（B51；空 = 覆盖段无命令执行，
+///   不渲染命令台账块）。
 pub fn render_summary_instruction(
     existing: Option<&str>,
     new_segment_turns: usize,
     ledger_lines: &[String],
+    exec_lines: &[String],
 ) -> String {
     let mut ins = String::new();
     match existing {
@@ -82,12 +95,23 @@ pub fn render_summary_instruction(
             ins.push_str(&format!("\n{line}"));
         }
     }
+    if !exec_lines.is_empty() {
+        // 命令台账块（B51）：与文件台账同构——模型可照抄，finalize 按标题
+        // 去重兜底；Key Results 节与之配套。
+        ins.push_str(&format!(
+            "\n\n{}（宿主记录的客观台账，Key Results 节必须如实反映以下已执行命令及其关键结果）：",
+            EXEC_LEDGER_HEADING
+        ));
+        for line in exec_lines {
+            ins.push_str(&format!("\n{line}"));
+        }
+    }
     ins.push_str(&render_summary_schema_suffix());
     ins
 }
 
 /// 渲染两段结构化摘要的合并提示（multipart 压缩路径）：两段各占一号位
-/// （顺序 = 摘要一、摘要二），合并产出必须仍是六节结构化摘要，故 schema
+/// （顺序 = 摘要一、摘要二），合并产出必须仍是七节结构化摘要，故 schema
 /// 后缀与单段指令同源。
 pub fn render_summary_merge_prompt(part_one: &str, part_two: &str) -> String {
     format!(
@@ -98,7 +122,7 @@ pub fn render_summary_merge_prompt(part_one: &str, part_two: &str) -> String {
 
 /// 渲染「旧摘要收缩」提示（增量摘要预算打包的兜底路径）：旧摘要自身
 /// 膨胀到挤压掉新增内容段预算时，单独跑一次收缩调用——压缩旧摘要本身，
-/// 产出必须仍是六节结构化摘要（schema 后缀同源）。
+/// 产出必须仍是七节结构化摘要（schema 后缀同源）。
 pub fn render_summary_compress_prompt(prev: &str) -> String {
     format!(
         "以下是一份对话摘要。请把它压缩为更简明的版本：合并重复条目、删除已失效或低价值的状态描述、保留仍然有效的关键上下文与全部标识符；不要从零重写，不要丢失仍然有效的信息。目标篇幅约为原文的一半。\n\n原摘要：\n{prev}{}",

@@ -276,6 +276,13 @@ mod sessions_l22_tests;
 #[cfg(test)]
 mod sessions_list_order_tests;
 
+// （B38 会话归档筛选，2026-12-18）：sessions.list 归档投影 + 三态
+// 筛选——判定纯函数边界/诚实缺省（无时间锚不归档）/ 参数解析默认
+// all 与响亮拒绝 / handler hide·only·null 三态（home 单例重定向，
+// sessions_list_order_tests 同款 HomeGuard；老会话手写 20 天前 jsonl）。
+#[cfg(test)]
+mod sessions_archive_tests;
+
 // （2026-12-10 会话列表实时状态显示）：sessions.status 批量忙/闲
 // 快照——缺参 bail / loop 缺席 false 诚实缺省 / loop 在场 busy 投影。
 #[cfg(test)]

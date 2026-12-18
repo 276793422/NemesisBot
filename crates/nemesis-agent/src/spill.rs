@@ -99,7 +99,14 @@ pub fn spill_tool_result(
         let _ = std::fs::remove_file(&path);
         return SpillOutcome::SpillFailed;
     }
-    let preview: String = result.chars().take(SPILL_PREVIEW_CHARS).collect();
+    // S29（2026-12-18）：预览是前缀截断——结果若带 #46 untrusted 包裹
+    // （web_fetch/web_search/cluster_rpc/mcp_*，dispatch 尾包裹先于本闸），
+    // 开标签在预览内、闭合标签在被截掉的尾部；不补闭合则下方定位符与
+    // 其后的对话在标记语义上都落进未闭合的外部数据区。非包裹结果
+    // （本闸绝大多数输入）零字节变化（Borrowed 直返）。
+    let preview_raw: String = result.chars().take(SPILL_PREVIEW_CHARS).collect();
+    let preview =
+        crate::r#loop::chat_guard::close_untrusted_on_prefix_truncation(result, &preview_raw);
     let total = result.chars().count();
     let hint = if hint_subagent {
         crate::prune::SUBAGENT_HINT_SUFFIX

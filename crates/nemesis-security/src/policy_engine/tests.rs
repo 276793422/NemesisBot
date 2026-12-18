@@ -176,6 +176,9 @@ fn gate_off_level_never_escalates() {
 
 #[test]
 fn gate_drift_high_no_approval_channel_fails_closed() {
+    // alert::tests 同款纪律：drift gate 触发即在审批判定前向进程级 alert
+    // HUB 实发 PolicyDriftEscalation——与持锁断言 HUB 的测试互斥。
+    let _serial = crate::alert::HUB_TEST_LOCK.lock();
     let plugin = make_plugin().with_security_level(Some("basic".to_string()));
     plugin.set_session_drift("sess-w", 12); // Elevated @basic
     let blocked = drift_escalation_gate(&plugin, "sess-w", "exec", "HIGH", None)
@@ -192,6 +195,8 @@ fn gate_drift_high_no_approval_channel_fails_closed() {
 
 #[test]
 fn gate_strict_threshold_escalates_earlier() {
+    // 同款纪律：与持锁断言 HUB 的测试互斥（见 gate_drift_high_no_approval）。
+    let _serial = crate::alert::HUB_TEST_LOCK.lock();
     let plugin = make_plugin().with_security_level(Some("strict".to_string()));
     plugin.set_session_drift("sess-s", 3);
     let blocked = drift_escalation_gate(&plugin, "sess-s", "exec", "CRITICAL", None)
