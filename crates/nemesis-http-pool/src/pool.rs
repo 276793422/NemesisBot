@@ -638,6 +638,15 @@ impl ConnectionPool {
                     };
                     match chunk {
                         Ok(c) => {
+                            // BUG-20261219-004：实收超发（越过本段 want）不许落盘，
+                            // 对齐单连接路径实收兜底闸——超发会覆写邻居段已写
+                            // 区域且段「成功」后终量核对不设防，静默损坏档案。
+                            if written + c.len() as u64 > want {
+                                failed = Some(format!(
+                                    "segment over-delivery（请求 {want} 字节，实收超限拦截）"
+                                ));
+                                break;
+                            }
                             use std::io::Write;
                             file.write_all(&c).map_err(|e| format!("write: {}", e))?;
                             written += c.len() as u64;
