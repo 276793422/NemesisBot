@@ -10,7 +10,7 @@ use std::path::Path;
 use super::vm_bridge::{
     ImageRouteState, WslProbe, WslState, base_content_identical, classify_image_route,
     classify_wsl_tools, decode_wsl_output, gate_stale_base_new, is_distro_manifest,
-    parse_tool_probe, parse_wsl_distro_list, windows_to_wsl_path,
+    parse_tool_probe, parse_wsl_distro_list, resolution_args, variant_args, windows_to_wsl_path,
 };
 
 fn utf16le(s: &str) -> Vec<u8> {
@@ -395,4 +395,31 @@ fn base_content_identical_size_short_circuit_and_io_failure() {
 
     // 任一文件 IO 失败（缺失）→ false（拒绝方向）。
     assert!(!base_content_identical(&a, &tmp.path().join("missing.bin")));
+}
+
+/// BUG-20261218-035 回归锁：config `display_resolution` → 构建脚本
+/// `--display-resolution` 参数组装（镜像构建期烧定 guest xinitrc xrandr）。
+/// 接线断裂时 config 改值成静默 no-op（脚本恒落默认 1280x720），而
+/// `vm.display.status` 探针照回显 config 现值——状态面与实况背离。
+#[test]
+fn resolution_args_carries_config_value_into_build_script() {
+    // 非 config 默认值照传（用户改 1920x1080 必须进构建参数）。
+    assert_eq!(
+        resolution_args("1920x1080"),
+        vec!["--display-resolution".to_string(), "1920x1080".to_string()]
+    );
+    // config serde 缺省值 1280x720 同样显式传（与脚本默认巧合相等不靠
+    // 巧合维系——值链必须显式闭合）。
+    assert_eq!(
+        resolution_args("1280x720"),
+        vec!["--display-resolution".to_string(), "1280x720".to_string()]
+    );
+    // 防御臂：空串 = 空（脚本默认兜底）。
+    assert!(resolution_args("").is_empty());
+    // 既有 variant_args 语义保持（同族参数组装面一起钉）。
+    assert_eq!(
+        variant_args("full"),
+        vec!["--variant".to_string(), "desktop".to_string()]
+    );
+    assert!(variant_args("minimal").is_empty());
 }

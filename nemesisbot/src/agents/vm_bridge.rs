@@ -485,6 +485,11 @@ pub(crate) struct ImageBuildInputs {
     /// 空（脚本默认 base variant）。与 build-vm-image.sh 的
     /// VARIANT 值域同源。
     pub variant_arg: Vec<String>,
+    /// 首帧分辨率预设（BUG-20261218-035 接线）：config
+    /// `display_resolution` → `--display-resolution <值>`（镜像构建期烧定
+    /// 进 guest xinitrc xrandr——缺此参脚本恒落默认 1280x720，config 改值
+    /// 成静默 no-op 而 display.status 探针照回显，状态面与实况背离）。
+    pub resolution_arg: Vec<String>,
 }
 
 /// config `desktop` → 构建脚本 variant 参数（② 接线；两臂同源消费）。
@@ -493,6 +498,21 @@ pub(crate) fn variant_args(desktop: &str) -> Vec<String> {
     match desktop {
         "full" => vec!["--variant".to_string(), "desktop".to_string()],
         _ => Vec::new(),
+    }
+}
+
+/// config `display_resolution` → 构建脚本分辨率参数（BUG-20261218-035
+/// 接线；两臂同源消费）。typed serde 缺省恒 "1280x720"，非空照传；
+/// 防御臂：空串 = 空（脚本默认 1280x720 兜底）。值域形态由
+/// `ExecutorVmConfig::validate` 与脚本形态闸（宽x高 正整数）双端同闸。
+pub(crate) fn resolution_args(display_resolution: &str) -> Vec<String> {
+    if display_resolution.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            "--display-resolution".to_string(),
+            display_resolution.to_string(),
+        ]
     }
 }
 
@@ -576,6 +596,7 @@ pub(crate) fn image_build_inputs(
                     base_url: settings.image.source.clone(),
                     sha256: settings.image.sha256.clone(),
                     variant_arg: variant_args(&settings.desktop),
+                    resolution_arg: resolution_args(&settings.display_resolution),
                 })
             }
             WslState::NoDistro => Err(
@@ -610,6 +631,7 @@ pub(crate) fn image_build_inputs(
             base_url: settings.image.source.clone(),
             sha256: settings.image.sha256.clone(),
             variant_arg: variant_args(&settings.desktop),
+            resolution_arg: resolution_args(&settings.display_resolution),
         })
     }
 }
@@ -918,6 +940,7 @@ impl VmBridge for VmSupervisor {
                 inputs.sha256,
                 inputs.arch,
                 inputs.variant_arg,
+                inputs.resolution_arg,
                 update,
             )
             .await;
@@ -1679,6 +1702,7 @@ async fn run_image_build(
     sha256: String,
     arch: String,
     variant_arg: Vec<String>,
+    resolution_arg: Vec<String>,
     update: bool,
 ) {
     let log_path = image_build_log_path(&workspace);
@@ -1731,6 +1755,12 @@ async fn run_image_build(
     // ②：desktop=full → --variant desktop（带桌面镜像——display=vnc
     // 的前置；minimal = 脚本默认 base variant）。
     for a in &variant_arg {
+        cmd.arg(a);
+    }
+    // 首帧分辨率预设（BUG-20261218-035）：config display_resolution →
+    // 脚本 --display-resolution（镜像构建期烧定 guest xinitrc xrandr；
+    // 缺此参脚本恒落默认 1280x720，config 改值静默 no-op）。
+    for a in &resolution_arg {
         cmd.arg(a);
     }
     if !sha256.is_empty() {
