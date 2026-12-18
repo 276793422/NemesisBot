@@ -231,8 +231,8 @@ impl AgentLoop {
             return;
         }
         // 认领检查与入桶在同一把锁内（含目录 fs 读）原子完成——检查-入桶
-        // 之间无窗口。load_dir_instruction_files 是一次目录内两个文件的
-        // stat+read，短临界区；纯同步函数，无 await 持锁风险。
+        // 之间无窗口。load_dir_instruction_files_with_redirect 是一次目录
+        // 内两个文件的 stat+read，短临界区；纯同步函数，无 await 持锁风险。
         let files = {
             let mut claims = self.instruction_claims.lock();
             if claims
@@ -889,10 +889,12 @@ impl AgentLoop {
             // skills 目录（启动快照去重）：system#1 已有 ## Loaded Skills
             // （ContextBuilder bullet 形态）——当前目录与启动快照逐字节相等 →
             // 本节零字节（去重）；中途装卸过技能 → 渲染完整当前目录 + 更新
-            // 注记（变更可见，同时取代 system#1 的陈旧 bullet）。基线 = 本
-            // loop 首次 build 懒记录（OnceLock，含空目录基线——0→N 装也能
-            // 出更新节），会话内不漂移；loader 缺席不取基线（此后接入时首
-            // build 即基线，无假更新——已知极小窗口诚实边界见计划文档）。
+            // 注记（变更可见，同时取代 system#1 的陈旧 bullet）。基线 =
+            // 每会话首次 build 无条件落（含空目录/loader 缺席的 "" 基线
+            // ——0→N 装也能出更新节），会话内不漂移。loader 中途接入的
+            // 假更新窗在现有装配序下不可达（工厂在首 build 前接线）。
+            // （BUG-20261218-032：旧段描述退役 OnceLock 机制且虚构
+            // 「loader 缺席不取基线」守卫——该守卫从未实现。）
             let skills_catalog = crate::skills_digest::catalog_from_skills_infos(&skills_infos);
             let skills_rows = crate::skills_digest::render_skills_digest(&skills_catalog);
             // 会话级基线（BUG-20261217-010）：entry 首见落基线——每会话的
