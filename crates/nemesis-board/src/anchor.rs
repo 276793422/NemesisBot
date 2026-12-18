@@ -578,9 +578,15 @@ pub fn validate_exec_anchor_command(command: &str) -> Result<(), String> {
     // ——`r$m`（未设变量展开为空）/`r"m"`（引号剥离）在 sh 里拼成裸词
     // `rm`，切分臂只见 `r`/`m` 碎片看不见；删除臂对拼接还原形态兜底。
     // 合法命令删 `$`/引号后不产生黑名单词（`grep "foo bar"`→`grep foo bar`）。
+    // `^`（BUG-20261218-024）：cmd.exe 转义符（Windows 主执行路径
+    // `cmd /C` 下 `r^m` 实跑还原成 `rm`），且刻意**不进**切分界——切开
+    // 会把 `r^m` 拆成 `r`/`m` 碎片反而藏住危险词；与 `$`/引号同走删除臂
+    // （`grep ^foo` 删 `^` 后无黑名单词，合法行首锚正则不误伤；引号内
+    // `^` 也删——cmd 引号内 `^` 本就字面，过度删除只会多拒走语义评审
+    // 回落，安全方向）。
     let stripped: String = command
         .chars()
-        .filter(|c| !matches!(c, '$' | '"' | '\''))
+        .filter(|c| !matches!(c, '$' | '"' | '\'' | '^'))
         .collect();
     blocked_token_reason(&stripped)
 }
