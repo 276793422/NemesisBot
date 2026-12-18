@@ -723,3 +723,41 @@ fn extract_zip_archive_capped_sanitizes_ads_and_reserved_entry_names() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// BUG-20261218-017 行为级（Windows）：Win32 尾随归一化族条目净化落盘——
+// 既不写设备静默缺件（`NUL `/`NUL .` 实为 NUL 设备），也不别名互覆正牌
+// 条目（`SKILL.md.` 与 `SKILL.md` 同名，后写者胜）。条目内容必须全部照扫。
+#[cfg(windows)]
+#[test]
+fn extract_zip_archive_capped_lands_trailing_forms_without_alias() {
+    let bytes = zip_bytes(&[
+        ("SKILL.md", b"genuine" as &[u8]),
+        ("SKILL.md.", b"alias-overwrite"),
+        ("NUL ", b"nul-space-payload"),
+        ("NUL .", b"nul-space-dot-payload"),
+        ("sub/evil.exe ", b"trailing-space-payload"),
+    ]);
+    let dir = temp_dir("extract-trailing");
+    let zip_file = dir.join("evil.zip");
+    std::fs::write(&zip_file, &bytes).unwrap();
+    let dest = dir.join("out");
+    super::extract_zip_archive_capped(&zip_file, &dest, 4 * 1024 * 1024).unwrap();
+
+    let read = |rel: &str| std::fs::read(dest.join(rel)).unwrap();
+    assert_eq!(
+        read("SKILL.md"),
+        b"genuine",
+        "尾随点条目不得别名互覆正牌条目"
+    );
+    assert_eq!(read("SKILL.md_"), b"alias-overwrite", "内容必须照扫不缺件");
+    assert_eq!(read("_NUL_"), b"nul-space-payload", "设备名形态净化后落盘");
+    // `NUL .` 尾随 `.`+空格全剥 → `NUL`+`__`，保留名主干前缀 `_`。
+    assert_eq!(read("_NUL__"), b"nul-space-dot-payload");
+    assert_eq!(read("sub/evil.exe_"), b"trailing-space-payload");
+    assert!(
+        !dest.join("sub").join("evil.exe").exists(),
+        "尾随空格条目不得别名落到去尾名"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

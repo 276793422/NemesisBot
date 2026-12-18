@@ -937,6 +937,236 @@ fn test_is_unsafe_rel_path() {
     assert!(!is_unsafe_rel_path("console.md"));
     assert!(!is_unsafe_rel_path("com1x"));
     assert!(!is_unsafe_rel_path("com.note"));
+    // BUG-20261218-017：Win32 尾随归一化族（rustc 实证 Win11 26300）——
+    // Win32 先剥组件尾随点/空格再解析：
+    // - `NUL `/`NUL .` 实为 NUL 设备（写「成功」不产生文件，静默缺件）；
+    // - `SKILL.md.`/`SKILL.md ` 与 `SKILL.md` 同名（别名互覆，后写者胜）。
+    assert!(is_unsafe_rel_path("NUL "));
+    assert!(is_unsafe_rel_path("NUL ."));
+    assert!(is_unsafe_rel_path("nul ..bak"));
+    assert!(is_unsafe_rel_path("COM1 .dll"));
+    assert!(is_unsafe_rel_path("sub/NUL "));
+    assert!(is_unsafe_rel_path("SKILL.md."));
+    assert!(is_unsafe_rel_path("SKILL.md "));
+    assert!(is_unsafe_rel_path("SKILL.md. "));
+    assert!(is_unsafe_rel_path("plugin.toml."));
+    assert!(is_unsafe_rel_path("dir./x.md"));
+    assert!(is_unsafe_rel_path("sub dir /x.md"));
+    // 词中点/词中空格、尾随下划线不是别名形态。
+    assert!(!is_unsafe_rel_path("a.b .c.txt"));
+    assert!(!is_unsafe_rel_path("my file.md"));
+    assert!(!is_unsafe_rel_path("x_.md"));
+}
+
+/// BUG-20261218-017：保留名主干判定的尾随空格形态——Win32 先剥组件尾随
+/// 点/空格再比对设备名，主干（首 `.` 前）带尾随空格即设备名。
+#[test]
+fn test_is_windows_reserved_stem_trailing_space_forms() {
+    use super::{has_windows_trailing_dot_or_space, is_windows_reserved_stem};
+    use is_windows_unsafe_component as unsafe_comp;
+    for reserved in [
+        "NUL",
+        "NUL ",
+        "NUL .",
+        "NUL  ",
+        "NUL ..",
+        "nul .txt",
+        "CON ",
+        "COM1 .dll",
+        "lpt9 . a",
+    ] {
+        assert!(
+            is_windows_reserved_stem(reserved),
+            "{reserved:?} 须判保留名主干"
+        );
+    }
+    for normal in [
+        " NUL",
+        "NULL",
+        "NULX",
+        "null.txt",
+        "console.md",
+        "COM10",
+        "NUL x",
+    ] {
+        assert!(
+            !is_windows_reserved_stem(normal),
+            "{normal:?} 主干不精确命中，放行"
+        );
+    }
+    for trailing in ["a.", "a ", "a..", "a. ", "SKILL.md.", "SKILL.md ", "dir."] {
+        assert!(has_windows_trailing_dot_or_space(trailing), "{trailing:?}");
+    }
+    for clean in ["a", "a.b", "a .b", "a.b.c", "x_", "a..b"] {
+        assert!(!has_windows_trailing_dot_or_space(clean), "{clean:?}");
+    }
+    // 复合判定 = 尾随族 ∪ 保留名主干族；合法名两侧都不误伤。
+    for bad in [
+        "NUL", "NUL ", "NUL .", "nul.txt", "CON", "a.", "a ", "b.txt.",
+    ] {
+        assert!(unsafe_comp(bad), "{bad:?}");
+    }
+    for ok in [
+        "a",
+        "a.txt",
+        "null.txt",
+        "console.md",
+        "COM10",
+        "a .b",
+        "x_",
+    ] {
+        assert!(!unsafe_comp(ok), "{ok:?}");
+    }
+}
+
+/// BUG-20261218-018：非法字符 / 8.3 短名形态判定矩阵。
+#[test]
+fn test_invalid_filename_char_and_short_name_form() {
+    use super::{has_windows_invalid_filename_char, is_windows_short_name_form};
+    for bad in [
+        "a?.txt", "a\"b", "a<b", "a>b", "a|b", "a*b", "a\u{1}b", "a\u{1f}", "\u{0}",
+    ] {
+        assert!(has_windows_invalid_filename_char(bad), "{bad:?}");
+    }
+    for ok in [
+        "a.txt",
+        "my file.md",
+        "a'b",
+        "a;b",
+        "a,b=c",
+        "a\u{7f}b",
+        "中文名.txt",
+    ] {
+        assert!(!has_windows_invalid_filename_char(ok), "{ok:?}");
+    }
+    // 短名形态：BASE 非空、不含 `.`，BASE+`~`+1-4 位数字 ≤8 字符，EXT 空
+    // 或 ≤3 个 ASCII 字符。
+    for short in [
+        "LONGFI~1.MD",
+        "RUNNER~1",
+        "PROGRA~1",
+        "doc~12.TXT",
+        "ABCDEF~1.HTM",
+        "ABC~1.T",
+        "LONGF~10",
+        "a~1",
+    ] {
+        assert!(is_windows_short_name_form(short), "{short:?}");
+    }
+    for normal in [
+        "report~1.tar.gz",
+        "a.b~1.txt",
+        "my~notes.txt",
+        "v~2beta.txt",
+        "~1.txt",
+        "file~.txt",
+        "file~x.txt",
+        "LONGFI~12345.TXT",
+        "my file~1.txt",
+        "abcdef~1.notes",
+        "abcdef~1.文档",
+        "a..b.txt",
+        "tild~e.txt",
+    ] {
+        assert!(!is_windows_short_name_form(normal), "{normal:?}");
+    }
+}
+
+/// BUG-20261218-018：宿主可表示性判定——全平台拒空串/反斜杠；Windows
+/// 宿主另拒 ADS 冒号 / 尾随点空格 / 设备名 / 非法字符 / 8.3 短名形态；
+/// 结构形态（`.`/`..`/绝对）不计入（仍归调用方 fail-closed 闸）。
+#[test]
+fn test_is_host_unrepresentable_rel() {
+    use super::is_host_unrepresentable_rel as bad;
+    for all_hosts in ["", "a\\b.rs", "src\\main.rs", "a/b\\c/d.txt"] {
+        assert!(bad(all_hosts), "{all_hosts:?}");
+    }
+    let windows_only = [
+        // 设备名族
+        "NUL",
+        "nul.txt",
+        "NUL .txt",
+        "sub/nul.txt",
+        // ADS / 盘符冒号
+        "x.txt:ads",
+        "C:drive",
+        "a:b/c",
+        // 尾随点/空格（别名）
+        "README.md.",
+        "README.md ",
+        "dir./x.md",
+        "src/keep.rs.",
+        // 非法字符（写必败）
+        "bad?.txt",
+        "a<b",
+        "sub/a|b.txt",
+        "ctrl\u{1}x",
+        // 8.3 短名形态（长名文件别名；ext ≤3 ASCII 即形态命中——`.MD5`
+        // 是合法 8.3 扩展，别名 `LongFileName.md5`）
+        "LONGFI~1.MD",
+        "LONGFI~1.MD5",
+        "PROGRA~1/x.dll",
+    ];
+    for rel in windows_only {
+        assert_eq!(bad(rel), cfg!(windows), "{rel:?}");
+    }
+    for ok in [
+        "src/main.rs",
+        "a..b.txt",
+        "console.md",
+        "my file.md",
+        // base+~+序号超 8 字符 = 非 8.3 形态（8.3 主名上限 8）
+        "LONGFI~99.MD",
+        "report~1.tar.gz",
+    ] {
+        assert!(!bad(ok), "{ok:?}");
+    }
+    // 结构形态不是「不可表示」——留给 safe_rel 类 fail-closed 闸拒。
+    for structural in [".", "..", "./a", "a/../b", "/abs", "//x"] {
+        assert!(!bad(structural), "{structural:?}");
+    }
+}
+
+/// BUG-20261218-017 行为级：extract_zip 对 Win32 尾随点/空格与「保留名 +
+/// 尾随空格」条目整包拒绝（前者与去尾名别名互覆、后者写 NUL 设备静默
+/// 缺件——此前闸放行，extract 返回 Ok 而盘上无对应文件）。
+#[test]
+fn test_extract_zip_rejects_trailing_dot_or_space_entry() {
+    for (name, alias_of) in [
+        ("NUL ", ""),              // NUL 设备
+        ("NUL .", ""),             // NUL 设备
+        ("SKILL.md.", "SKILL.md"), // 别名互覆
+        ("dir/evil.exe ", "dir/evil.exe"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("dest");
+        let zip_path = dir.path().join("t.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file(name, options).unwrap();
+            std::io::Write::write_all(&mut writer, b"PAYLOAD").unwrap();
+            writer.finish().unwrap();
+        }
+        let err = extract_zip(
+            zip_path.to_string_lossy().as_ref(),
+            dest.to_string_lossy().as_ref(),
+        )
+        .unwrap_err();
+        assert!(err.contains("zip slip detected"), "{name:?}: {err}");
+        let landed: Vec<String> = std::fs::read_dir(&dest)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            landed.is_empty(),
+            "{name:?} 拒绝后不得有任何落盘产物（含别名 {alias_of:?}）: {landed:?}"
+        );
+    }
 }
 
 /// BUG-20261124-001 行为级：extract_zip 对 ADS 冒号条目整包拒绝（不再
@@ -995,6 +1225,27 @@ fn test_sanitize_windows_entry_name() {
     assert_eq!(
         sanitize_windows_entry_name(std::path::Path::new("null.txt")),
         std::path::Path::new("null.txt")
+    );
+    // BUG-20261218-017：尾随点/空格逐字符换 `_`（去掉与去尾名的别名），
+    // 保留名主干带尾随空格的形态同前缀 `_`。
+    assert_eq!(
+        sanitize_windows_entry_name(std::path::Path::new("SKILL.md.")),
+        std::path::Path::new("SKILL.md_")
+    );
+    assert_eq!(
+        sanitize_windows_entry_name(std::path::Path::new("dir/evil.exe ")),
+        std::path::Path::new("dir/evil.exe_")
+    );
+    assert_eq!(
+        sanitize_windows_entry_name(std::path::Path::new("NUL ")),
+        std::path::Path::new("_NUL_")
+    );
+    assert_eq!(
+        sanitize_windows_entry_name(std::path::Path::new("NUL .")),
+        // 尾随 `.`/空格逐字符换 `_`：`NUL .` → 去 2 个尾随字符 → `NUL` + `__`
+        // → 保留名主干再前缀 `_`。实测锚定（第一版期望 `_NUL ._` 把「保形」
+        // 错当成「保留分隔点」——trim_end_matches 吃掉全部尾随点/空格）。
+        std::path::Path::new("_NUL__")
     );
 }
 

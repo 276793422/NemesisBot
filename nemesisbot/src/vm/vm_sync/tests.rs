@@ -4,10 +4,10 @@
 use std::path::PathBuf;
 
 use super::{
-    BaselineManifest, DivergedEntry, FileSync, HostChangeKind, ParkedGateAction, SyncExclusion,
-    baseline_dir, case_gate_pairs, diverged_verdict, git_available, git_check_ignore,
-    host_fs_case_insensitive, load_baseline, pack_tar_blocking, parked_gate_action,
-    parse_index_modes, safe_rel, select_files,
+    BaselineManifest, CommitReport, DivergedEntry, FileSync, HostChangeKind, ParkedGateAction,
+    SyncExclusion, baseline_dir, case_gate_pairs, diverged_verdict, filter_host_unrepresentable,
+    git_available, git_check_ignore, host_fs_case_insensitive, load_baseline, pack_tar_blocking,
+    parked_gate_action, parse_index_modes, safe_rel, select_files,
 };
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -50,6 +50,82 @@ fn exclusion_detect_marks_git_root() {
     assert!(!SyncExclusion::detect(tmp.path()).is_git);
     std::fs::create_dir(tmp.path().join(".git")).unwrap();
     assert!(SyncExclusion::detect(tmp.path()).is_git);
+}
+
+// ---------------------------------------------------------------------------
+// commit 报告：名字不可表示过滤（BUG-20261218-018）
+// ---------------------------------------------------------------------------
+
+fn fresh_report(changed: &[&str], deleted: &[&str]) -> CommitReport {
+    CommitReport {
+        project_id: "p1".into(),
+        committed_at_ms: 0,
+        changed: changed.iter().map(|s| s.to_string()).collect(),
+        deleted: deleted.iter().map(|s| s.to_string()).collect(),
+        bytes: 0,
+        parked_skipped: Vec::new(),
+        unrepresentable_skipped: Vec::new(),
+    }
+}
+
+#[test]
+fn filter_host_unrepresentable_moves_unrepresentable_names_out() {
+    // changed：正常 / 尾随点 / ADS / 设备名族（nul.txt 非裸设备名但
+    // 主干命中）/ 字面反斜杠；deleted：尾随空格 / 正常 / 与 changed
+    // 重叠的尾随点（dedup 进 skipped 一份）。
+    let mut report = fresh_report(
+        &[
+            "src/main.rs",
+            "README.md.",
+            "x.txt:ads",
+            "sub/nul.txt",
+            "a\\b.rs",
+        ],
+        &["gone.md ", "keep.rs", "README.md."],
+    );
+    let n = filter_host_unrepresentable(&mut report);
+    if cfg!(windows) {
+        assert_eq!(n, 5, "Windows 宿主五形态全剔");
+        assert_eq!(
+            report.unrepresentable_skipped,
+            vec![
+                "README.md.".to_string(),
+                "a\\b.rs".to_string(),
+                "gone.md ".to_string(),
+                "sub/nul.txt".to_string(),
+                "x.txt:ads".to_string(),
+            ],
+            "skipped 排序去重（changed/deleted 双源合并）"
+        );
+        assert_eq!(report.changed, vec!["src/main.rs".to_string()]);
+        assert_eq!(report.deleted, vec!["keep.rs".to_string()]);
+    } else {
+        assert_eq!(n, 1, "非 Windows 宿主只剔字面反斜杠（Path 分隔符语义）");
+        assert_eq!(report.unrepresentable_skipped, vec!["a\\b.rs".to_string()]);
+        assert_eq!(
+            report.deleted,
+            vec!["gone.md ".to_string(), "keep.rs".to_string()]
+        );
+    }
+    // 可观测面：报告序列化带 skipped 明细（Dashboard/last_commit.json 消费）。
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(
+        json.contains("unrepresentable_skipped"),
+        "报告必须带 unrepresentable_skipped 字段: {json}"
+    );
+}
+
+#[test]
+fn filter_host_unrepresentable_clean_report_is_noop() {
+    let mut report = fresh_report(&["a/b.rs", "c.md"], &["d.md"]);
+    let n = filter_host_unrepresentable(&mut report);
+    assert_eq!(n, 0, "干净报告零剔除");
+    assert!(report.unrepresentable_skipped.is_empty());
+    assert_eq!(
+        report.changed,
+        vec!["a/b.rs".to_string(), "c.md".to_string()]
+    );
+    assert_eq!(report.deleted, vec!["d.md".to_string()]);
 }
 
 // ---------------------------------------------------------------------------
@@ -567,6 +643,23 @@ fn build_tar(entries: &[(&str, Option<&[u8]>, Option<u32>)]) -> Vec<u8> {
     b.into_inner().unwrap()
 }
 
+/// 原始 header 名造 tar（直写 name 字段）：`a\b.rs`/`bad?.txt`/`keep.md.`
+/// 这类名字经 `Path` 组件解析会被改写或拒绝，`append_data` 造不出来。
+fn build_tar_raw(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    for (name, data) in entries {
+        assert!(name.len() <= 100, "gnu 短名上限: {name:?}");
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        h.set_mtime(0);
+        h.as_mut_bytes()[0..name.len()].copy_from_slice(name.as_bytes());
+        h.set_cksum();
+        b.append(&h, *data).unwrap();
+    }
+    b.into_inner().unwrap()
+}
+
 #[test]
 fn extract_tar_to_host_writes_content_and_creates_parents() {
     let tar_bytes = build_tar(&[
@@ -615,6 +708,137 @@ fn extract_tar_to_host_rejects_traversal_entry() {
     let tmp = tempfile::tempdir().unwrap();
     let r = super::extract_tar_to_host(&tar_bytes, tmp.path());
     assert!(r.is_err(), "越界条目应拒绝");
+}
+
+#[test]
+fn extract_tar_to_host_refuses_backslash_named_entry() {
+    // BUG-20261218-018：名字含反斜杠——`Path` 语义下是分隔符，落盘路径被
+    // 改写成 `a/b.rs`（别名覆盖宿主文件）；guest 侧 safe_entry_rel 同款
+    // 改写也让该文件按名必取不到（missing → commit 每轮必败）。
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("ws");
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::write(root.join("a").join("b.rs"), b"genuine").unwrap();
+    let tar_bytes = build_tar_raw(&[("a\\b.rs", b"ALIAS")]);
+    let r = super::extract_tar_to_host(&tar_bytes, &root);
+    assert_eq!(
+        std::fs::read(root.join("a").join("b.rs")).unwrap(),
+        b"genuine",
+        "反斜杠名不得改写成路径分隔符覆盖宿主文件（返回 {r:?}）"
+    );
+    let err = r.unwrap_err();
+    assert!(err.contains("无法诚实表示"), "实际错误: {err}");
+}
+
+/// 递归列出目录下全部条目（`/` 分隔相对路径，排序）——宿主状态前后对照。
+fn list_tree(root: &std::path::Path) -> Vec<String> {
+    fn walk(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, base, out);
+            }
+            if let Ok(r) = p.strip_prefix(base) {
+                out.push(r.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+#[cfg(windows)]
+#[test]
+fn extract_tar_to_host_refuses_host_unrepresentable_entry() {
+    // BUG-20261218-018：条目名在 Windows 宿主无法诚实落盘的形态（Win11
+    // 26300 实测）——逐形态独立工作区：尾随点/空格与 8.3 短名是宿主现有
+    // 文件的别名（写成功=覆盖非条目名文件）；设备名写「成功」无文件；ADS
+    // 冒号落不可见主流；非法字符写必败。统一 fail-closed（错误理由点名
+    // 形态），宿主状态零变化；坏条目之后的好条目不落盘。
+    // (标签, 预置宿主文件, 条目名)
+    let cases: &[(&str, &[(&str, &[u8])], &str)] = &[
+        ("尾随点别名", &[("keep.md", b"genuine")], "keep.md."),
+        ("尾随空格别名", &[("keep.md", b"genuine")], "keep.md "),
+        (
+            "子目录尾随点别名",
+            &[("src/keep.rs", b"genuine")],
+            "src/keep.rs.",
+        ),
+        (
+            "8.3 短名别名",
+            &[("LongFileName.md", b"genuine")],
+            "LONGFI~1.MD",
+        ),
+        ("设备名", &[], "NUL"),
+        ("ADS 冒号", &[("x.txt", b"main")], "x.txt:ads"),
+        ("非法字符", &[], "bad?.txt"),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let mut report = Vec::new();
+    for (i, (label, pre, bad)) in cases.iter().enumerate() {
+        let root = tmp.path().join(format!("ws{i}"));
+        std::fs::create_dir_all(&root).unwrap();
+        for (name, body) in pre.iter() {
+            let p = root.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+        }
+        let before = list_tree(&root);
+        let tar_bytes = build_tar_raw(&[(bad, b"FROM-VM")]);
+        match super::extract_tar_to_host(&tar_bytes, &root) {
+            Err(e) if e.contains("无法诚实表示") => {}
+            Err(e) => report.push(format!("{label}: 错误理由不对: {e}")),
+            Ok(()) => report.push(format!("{label}: 条目 {bad:?} 被放行")),
+        }
+        let after = list_tree(&root);
+        if before != after {
+            report.push(format!("{label}: 宿主条目集变化 {before:?} → {after:?}"));
+        }
+        for (name, body) in pre.iter() {
+            match std::fs::read(root.join(name)) {
+                Ok(got) if got == *body => {}
+                Ok(got) => report.push(format!(
+                    "{label}: 宿主文件 {name} 被改写为 {:?}",
+                    String::from_utf8_lossy(&got)
+                )),
+                Err(e) => report.push(format!("{label}: 宿主文件 {name} 读取失败: {e}")),
+            }
+        }
+        if *bad == "x.txt:ads" && root.join(bad).exists() {
+            report.push("ADS 冒号: 宿主落了隐藏主流".to_string());
+        }
+    }
+    // 坏条目之后的好条目不落盘。
+    {
+        let root = tmp.path().join("ws_tail");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("keep.md"), b"genuine").unwrap();
+        let tar_bytes = build_tar_raw(&[("keep.md.", b"ALIAS"), ("ok.rs", b"LATE")]);
+        match super::extract_tar_to_host(&tar_bytes, &root) {
+            Err(e) if e.contains("无法诚实表示") => {}
+            Err(e) => report.push(format!("坏条目+好条目: 错误理由不对: {e}")),
+            Ok(()) => report.push("坏条目+好条目: 整包放行".to_string()),
+        }
+        if std::fs::read(root.join("keep.md")).unwrap() != b"genuine" {
+            report.push("坏条目+好条目: keep.md 被改写".to_string());
+        }
+        if root.join("ok.rs").exists() {
+            report.push("坏条目+好条目: 坏条目之后的好条目落了盘".to_string());
+        }
+    }
+    // 对照组：同一管线好条目照常落盘。
+    {
+        let root = tmp.path().join("ws_ok");
+        std::fs::create_dir_all(&root).unwrap();
+        super::extract_tar_to_host(&build_tar_raw(&[("ok.rs", b"FINE")]), &root).unwrap();
+        assert_eq!(std::fs::read(root.join("ok.rs")).unwrap(), b"FINE");
+    }
+    assert!(report.is_empty(), "\n{}", report.join("\n"));
 }
 
 // ---------------------------------------------------------------------------

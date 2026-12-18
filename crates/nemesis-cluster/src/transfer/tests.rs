@@ -723,6 +723,10 @@ fn begin_rejects_invalid_paths_in_manifest() {
         // 形态曾是静默完整性破坏（组装写进设备→空核验恒过→ACK ok 但落地
         // 缺文件）。
         "NUL",
+        // BUG-20261218-017：Win32 先剥尾随点/空格——`NUL .` 主干带尾随
+        // 空格同为 NUL 设备（size=0 同样骗过核验）；`b.txt.` 别名互覆。
+        "NUL .",
+        "b.txt.",
         "",
     ] {
         let reply = sink.begin(&mk(bad));
@@ -755,6 +759,17 @@ fn safe_relative_path_unit_matrix() {
         "lpt9",
         "AUX.log",
         "sub/CON/data.md",
+        // BUG-20261218-017：Win32 尾随归一化族——主干带尾随空格的设备名
+        // （`NUL .`/`NUL ..`/`nul ..bak`）与尾随点/空格组件（别名互覆）。
+        "NUL .",
+        "NUL ..",
+        "nul ..bak",
+        "COM1 .dll",
+        "sub/NUL .",
+        "b.txt.",
+        "b.txt. ",
+        "dir./x.md",
+        "sub dir /x.md",
         "",
         "   ",
     ] {

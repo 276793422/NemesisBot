@@ -446,3 +446,94 @@ fn ancestor_gate_passes_plain_and_deep_paths() {
     // 祖先缺席：放行（下游 NotFound 走缺席分类）。
     super::ensure_no_symlink_ancestors(tmp.path(), std::path::Path::new("x/y/f.txt")).unwrap();
 }
+
+// ---- BUG-20261218-018 回归：协议键不得把 `\` 改写成 `/`（别名/越界）----
+// `\` 在 Unix 是合法文件名字符。`walk_hash`/`safe_entry_rel` 曾无条件改写：
+// VM 文件 `a\b.rs` 被报成 `a/b.rs`（宿主按名回传必然缺席 → commit 永久
+// 失败；与真 `a/b.rs` 键互覆 → 静默丢件）；校验**后**的改写还把单组件
+// `..\evil.txt` 变成真 `..` 路径 → 解包逃出工作区。修复后：键 = 原样，
+// `\` 只在 Windows（它是分隔符）归一。
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hash_tree_reports_literal_backslash_name_verbatim() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    std::fs::write(ws.join("a\\b.rs"), b"literal").unwrap();
+    std::fs::create_dir_all(ws.join("a")).unwrap();
+    std::fs::write(ws.join("a").join("b.rs"), b"real").unwrap();
+    let val = serde_json::json!({ "mode": "files" });
+    let resp = super::hash_tree(&val, ws).await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    let paths: Vec<&str> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["a/b.rs", "a\\b.rs"],
+        "字面反斜杠名与真嵌套路径是两个文件两把键，不得互覆"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hash_tree_pinned_literal_backslash_path_resolves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    std::fs::write(ws.join("a\\b.rs"), b"literal").unwrap();
+    let val = serde_json::json!({ "mode": "files", "paths": ["a\\b.rs"] });
+    let resp = super::hash_tree(&val, ws).await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    let paths: Vec<&str> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        vec!["a\\b.rs"],
+        "定点指纹按字面名命中字面文件（改写即缺席误判 VM 已删）"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn extract_keeps_backslash_entry_as_literal_name_no_escape() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    // 单组件 `..\evil.txt`：校验后的 `\`→`/` 改写曾把它变成真 `..` 路径，
+    // 解到工作区外（tmp/evil.txt）。修复后按字面名落工作区内。
+    let tar = build_tar(&tmp.path().join("t"), "bs.tar", &[("..\\evil.txt", b"pwn")]);
+    let (written, skipped) = super::extract_tar_safe(&tar, &ws).unwrap();
+    assert_eq!((written, skipped), (1, 0));
+    assert!(
+        ws.join("..\\evil.txt").is_file(),
+        "字面反斜杠名必须作为单个文件名落在工作区内"
+    );
+    assert!(!tmp.path().join("evil.txt").exists(), "不得逃出工作区");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bulk_delete_literal_backslash_name_does_not_touch_alias() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path();
+    std::fs::create_dir_all(ws.join("a")).unwrap();
+    std::fs::write(ws.join("a").join("b.rs"), b"real").unwrap();
+    std::fs::write(ws.join("a\\b.rs"), b"literal").unwrap();
+    let val = serde_json::json!({ "paths": ["a\\b.rs"] });
+    let out = super::bulk_delete(&val, ws).await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["deleted"], 1, "字面名删除命中字面文件");
+    assert_eq!(
+        std::fs::read(ws.join("a").join("b.rs")).unwrap(),
+        b"real",
+        "改写会把删除落到真嵌套路径（删错文件）"
+    );
+    assert!(!ws.join("a\\b.rs").exists());
+}

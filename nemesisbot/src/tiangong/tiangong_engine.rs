@@ -1977,8 +1977,10 @@ fn zip_entry_rel_name(name: &str) -> Option<String> {
             "" | "." => continue,
             ".." => return None,
             _ if c.contains(':') && cfg!(windows) => return None,
-            // BUG-20261208-058：保留设备名主干（CON/PRN/AUX/NUL/COM1-9/LPT1-9）
-            _ if nemesis_utils::zip_util::is_windows_reserved_stem(c) => return None,
+            // BUG-20261208-058：保留设备名主干（CON/PRN/AUX/NUL/COM1-9/LPT1-9）。
+            // BUG-20261218-017：主干含尾随空格形态（`NUL `）+ 尾随点/空格
+            // 组件（Win32 剥尾随——恢复落盘名与归档记录名不一致/别名互覆）。
+            _ if nemesis_utils::zip_util::is_windows_unsafe_component(c) => return None,
             _ => comps.push(c),
         }
     }

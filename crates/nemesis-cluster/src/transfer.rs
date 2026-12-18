@@ -122,7 +122,8 @@ fn is_short_name(comp: &str) -> bool {
 /// 路径围栏：manifest 声明的相对路径单点校验（语义复用 anchor
 /// `resolve_anchor_path`，代码独立——nemesis-cluster 不依赖 nemesis-board）。
 /// 拒绝：空串、绝对路径、盘符、反斜杠、`..`/`.` 组件、8.3 短名组件、
-/// Windows 保留设备名组件、非 UTF-8。返回以 `/` 为分隔的相对 PathBuf
+/// Windows 保留设备名组件（含主干带尾随空格的设备名形态）、尾随 `.`/空格
+/// 组件、非 UTF-8。返回以 `/` 为分隔的相对 PathBuf
 /// （落地时 join 到接收目录）。
 pub fn safe_relative_path(rel: &str) -> Result<PathBuf, String> {
     let t = rel.trim();
@@ -159,8 +160,12 @@ pub fn safe_relative_path(rel: &str) -> Result<PathBuf, String> {
                 // 树可合法含这些名（意外触发），认证对端可恶意构造（SAN-03/05
                 // 同档威胁模型）。名单单一真相源 nemesis-utils::sanitize
                 // （BUG-20261112-087 同源；`CONST` 等仅前缀重合的普通名不误伤）。
-                if nemesis_utils::sanitize::is_windows_reserved_device_base(s) {
-                    return Err(format!("拒绝 Windows 保留设备名组件：{t}"));
+                // BUG-20261218-017：Win32 先剥组件尾随点/空格再解析——
+                // `NUL .`（主干带尾随空格）过首 `.` 主干闸、size=0 同样写进
+                // 设备骗过核验；`b.txt.` 与 `b.txt` 别名互覆。组件级判定改走
+                // zip_util 真相源（保留名主干含尾随空格形态 + 尾随点/空格）。
+                if nemesis_utils::zip_util::is_windows_unsafe_component(s) {
+                    return Err(format!("拒绝 Windows 保留设备名/尾随点空格组件：{t}"));
                 }
             }
             _ => return Err(format!("拒绝非普通路径组件：{t}")),

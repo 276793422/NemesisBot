@@ -85,6 +85,20 @@ fn valid_transfer_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+/// 相对路径 → 协议键（`/` 分隔）。`\` 只在本平台它是路径分隔符（Windows）
+/// 时归一为 `/`；Unix 上 `\` 是合法文件名字符，原样保留——无条件改写会把
+/// VM 文件 `a\b.rs` 报成 `a/b.rs`（宿主按名回传必然缺席 → commit 永久失败；
+/// 与真 `a/b.rs` 键互覆 → 静默丢件），校验后的改写还会把单组件
+/// `..\x` 变成真 `..` 路径（解包/删除越界）。BUG-20261218-018。
+fn rel_key(name: &Path) -> String {
+    let s = name.to_string_lossy();
+    if std::path::is_separator('\\') {
+        s.replace('\\', "/")
+    } else {
+        s.into_owned()
+    }
+}
+
 /// tar 条目名安全闸：拒绝绝对路径 / `..` 组件 / Windows 前缀与根组件。
 fn safe_entry_rel(name: &Path) -> Result<String, String> {
     if name.is_absolute() {
@@ -105,7 +119,7 @@ fn safe_entry_rel(name: &Path) -> Result<String, String> {
     if s.is_empty() {
         return Err("tar 条目名为空，拒绝".to_string());
     }
-    Ok(s.replace('\\', "/"))
+    Ok(rel_key(name))
 }
 
 /// 临时传输目录（懒建）。
@@ -929,17 +943,13 @@ fn walk_hash(
         // BUG-20261202-033：strip_prefix 失败 = 扫到了 workspace 外
         // （subtree 闸后理论不可达，防御兜底）——loud Err 而非静默空串
         // （空串会让全树条目互覆成 ("", …) 垃圾清单，宿主对账错乱）。
-        let rel = path
-            .strip_prefix(workspace)
-            .map_err(|e| {
-                format!(
-                    "条目 {} 不在工作区 {} 内: {e}",
-                    path.display(),
-                    workspace.display()
-                )
-            })?
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel = rel_key(path.strip_prefix(workspace).map_err(|e| {
+            format!(
+                "条目 {} 不在工作区 {} 内: {e}",
+                path.display(),
+                workspace.display()
+            )
+        })?);
         let excluded = prefixes
             .iter()
             .any(|p| rel == p.trim_end_matches('/') || rel.starts_with(p.as_str()));

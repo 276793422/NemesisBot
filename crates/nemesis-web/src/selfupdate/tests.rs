@@ -1308,6 +1308,22 @@ mod gated {
                 .contains("Windows 特殊名"),
             "ADS 冒号条目拒收"
         );
+        // BUG-20261218-017：保留名主干带尾随空格（`NUL ` 同设备）与尾随
+        // 点/空格组件（Win32 剥尾随——落盘名与包内记录名不一致）同拒收。
+        for bad in [
+            "plugins/nul .dll",
+            "plugins/NUL ",
+            "plugins/x.dll.",
+            "plugins/y.dll ",
+            "dir./x.dll",
+        ] {
+            assert!(
+                normalize_entry_name(bad)
+                    .unwrap_err()
+                    .contains("Windows 特殊名"),
+                "{bad:?} 须按 Windows 特殊名拒收"
+            );
+        }
         assert_eq!(
             normalize_entry_name("plugins/libfoo.dll").unwrap(),
             "plugins/libfoo.dll",

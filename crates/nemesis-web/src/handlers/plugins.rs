@@ -41,11 +41,13 @@ fn signature_dormant_fallback() -> serde_json::Value {
 
 /// probe 载荷 → 纯轨面两清单（`(loaded, unloaded)`；probe 缺席 / 缺 `pure`
 /// 键 = 空表诚实降级——与签名 dormant 同语义）。loaded 条目 join 运行期
-/// 信任位（[`crate::handlers::plugins_native::ui_trusted`]——per-boot 内存态，
-/// 信任阶梯 Dashboard 按钮消费）。测试直测本函数（probe 是 OnceLock 进程
-/// 单例，注入后不可复位）。
-fn pure_faces_from_probe(
+/// 信任位，谓词经参数注入（BUG-20261218-019：测试直测本形态可注入独立
+/// 谓词，不碰进程全局信任位）。生产入口 [`pure_faces_from_probe`] 绑定
+/// [`crate::handlers::plugins_native::ui_trusted`]（per-boot 内存态，
+/// 信任阶梯 Dashboard 按钮消费）。
+fn pure_faces_with(
     probe: &Option<serde_json::Value>,
+    trusted: impl Fn(&str) -> bool,
 ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
     let Some(pure) = probe.as_ref().and_then(|p| p.get("pure")) else {
         return (Vec::new(), Vec::new());
@@ -57,10 +59,9 @@ fn pure_faces_from_probe(
             arr.iter()
                 .map(|e| {
                     let mut obj = e.clone();
-                    obj["trusted"] =
-                        serde_json::json!(crate::handlers::plugins_native::ui_trusted(
-                            obj.get("id").and_then(|i| i.as_str()).unwrap_or_default(),
-                        ));
+                    obj["trusted"] = serde_json::json!(trusted(
+                        obj.get("id").and_then(|i| i.as_str()).unwrap_or_default(),
+                    ));
                     obj
                 })
                 .collect()
@@ -72,6 +73,16 @@ fn pure_faces_from_probe(
         .cloned()
         .unwrap_or_default();
     (loaded, unloaded)
+}
+
+/// 生产入口：join 进程全局信任位（[`crate::handlers::plugins_native::
+/// ui_trusted`]）。测试直测 [`pure_faces_with`] 注入独立谓词（probe 是
+/// OnceLock 进程单例，注入后不可复位；全局信任位 set→assert→reset 的
+/// 窗口撞并行测试读同一键 = 偶发红）。
+fn pure_faces_from_probe(
+    probe: &Option<serde_json::Value>,
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    pure_faces_with(probe, crate::handlers::plugins_native::ui_trusted)
 }
 
 /// WASM 插件开发包（devkit）的 Release 附件名与落位子目录——CI

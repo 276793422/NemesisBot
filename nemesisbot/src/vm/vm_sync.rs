@@ -234,6 +234,46 @@ pub struct CommitReport {
     /// （可观测面——不回传覆盖宿主，等用户手动合并后由开工闸解挂）。
     #[serde(default)]
     pub parked_skipped: Vec<String>,
+    /// 因名字在宿主文件系统无法诚实表示而跳过回传的条目清单
+    /// （BUG-20261218-018 可观测面：Win32 归一化别名/ADS/8.3 短名等
+    /// 落盘必名不符实——不回传、进基线吸收，明细在此供 Dashboard 呈现）。
+    #[serde(default)]
+    pub unrepresentable_skipped: Vec<String>,
+}
+
+/// 名字不可表示条目的 commit 过滤（BUG-20261218-018 宿主侧，纯函数）：
+/// changed/deleted 中在宿主文件系统无法按名诚实落盘的条目
+/// （[`nemesis_utils::zip_util::is_host_unrepresentable_rel`]）剔除出回传
+/// 面——落盘会被 Win32 归一化别名改写（互覆/静默缺件），回传必然名不符
+/// 实。VM 侧文件原样保留进 `current`/基线（吸收条目，下一轮不再反复
+/// 上报）；后续若 VM 真删了它，deleted 过滤后随基线自然收敛。返回剔除数
+/// （0 = 干净）。
+fn filter_host_unrepresentable(report: &mut CommitReport) -> usize {
+    let mut skipped: Vec<String> = Vec::new();
+    report.changed.retain(|rel| {
+        if nemesis_utils::zip_util::is_host_unrepresentable_rel(rel) {
+            skipped.push(rel.clone());
+            false
+        } else {
+            true
+        }
+    });
+    report.deleted.retain(|rel| {
+        if nemesis_utils::zip_util::is_host_unrepresentable_rel(rel) {
+            skipped.push(rel.clone());
+            false
+        } else {
+            true
+        }
+    });
+    if skipped.is_empty() {
+        return 0;
+    }
+    skipped.sort();
+    skipped.dedup();
+    let n = skipped.len();
+    report.unrepresentable_skipped = skipped;
+    n
 }
 
 /// 基线账本（serde 结构；`files` = rel(/)→sha256，内容 = guest 读回）。
@@ -1823,7 +1863,9 @@ async fn send_tar_chunks(
 
 /// commit 闸：VM 树全指纹 → 与基线 diff → 变更文件 bulk_read 回传落宿主
 /// → VM 侧删除同步删宿主（**明示清单，不静默**——`deleted` 随报告上抛）
-/// → 基线刷新 → `last_commit.json` 落盘。
+/// → 基线刷新 → `last_commit.json` 落盘。名字在宿主文件系统无法诚实
+/// 表示的条目先被过滤（`unrepresentable_skipped` 明细随报告上抛；
+/// BUG-20261218-018）。
 ///
 /// 返回 `None` = 无基线（未开工过，没有可 commit 的工作副本）。零变更
 /// 也返回 `Some`（changed/deleted 皆空——`last_commit.json` 照常刷新，
@@ -1859,6 +1901,7 @@ pub async fn commit_project(
         deleted,
         bytes: 0,
         parked_skipped: Vec::new(),
+        unrepresentable_skipped: Vec::new(),
     };
     if report.changed.is_empty() && report.deleted.is_empty() {
         write_json_atomic(
@@ -1867,6 +1910,17 @@ pub async fn commit_project(
         )
         .await?;
         return Ok(Some(report));
+    }
+
+    // 名字不可表示过滤（BUG-20261218-018）：先于停车过滤——不可表示名
+    // 根本不该进回传面。全剔空时走下方「全过滤早退」把 VM 树刷进基线
+    // （吸收条目，下一轮不再反复上报）。
+    let unrep = filter_host_unrepresentable(&mut report);
+    if unrep > 0 {
+        tracing::warn!(
+            "[vm_sync] commit 名字不可表示过滤：{unrep} 个条目不回传（宿主文件系统无法按名诚实落盘），首例: {:?}",
+            report.unrepresentable_skipped.first()
+        );
     }
 
     // 挂起过滤（停车语义的 commit 侧）：挂起中的文件不回传、不删宿主
@@ -1927,8 +1981,9 @@ pub async fn commit_project(
         }
     }
     if report.changed.is_empty() && report.deleted.is_empty() {
-        // 全过滤早退（停车 / gitignore），但基线仍要刷成 VM 树——上方
-        // 注释承诺的「挂起条目随 VM 走，解挂后三方对比照常」在这里兑现。
+        // 全过滤早退（停车 / 名字不可表示 / gitignore），但基线仍要刷成
+        // VM 树——上方注释承诺的「挂起条目随 VM 走，解挂后三方对比照常」
+        // 在这里兑现（不可表示条目同理：进基线吸收，不再反复上报）。
         // 不刷的后果（真机实测）：停车轮 commit 全被过滤 → 基线停在停车前
         // 旧值 → 宿主手动合并完成 → 开工闸 ReleaseMerged 解挂 → 三方对比
         // 对旧基线仍是「VM 偏离」→ 立刻再判 Conflict 再弹卡，「按正常变
@@ -2203,7 +2258,15 @@ pub(crate) fn extract_tar_to_host_with_caps(
             .path()
             .map_err(|e| format!("tar 条目路径读取失败: {e}"))?
             .to_string_lossy()
-            .replace('\\', "/");
+            .into_owned();
+        // 名字可表示性闸（BUG-20261218-018）：先于归一与组件闸——含 `\`
+        // 的条目名按 `/` 归一会把字面文件名别名化；宿主不可表示名（设备
+        // 名/尾随点空格/ADS/8.3 短名/非法字符）落盘必名不符实。fail-closed。
+        if nemesis_utils::zip_util::is_host_unrepresentable_rel(&rel_raw) {
+            return Err(format!(
+                "条目名 {rel_raw:?} 在宿主文件系统无法诚实表示，拒绝落盘"
+            ));
+        }
         let rel = safe_rel(&rel_raw)?;
         if !ent.header().entry_type().is_file() {
             continue; // 目录/链接条目忽略：父目录按需创建；symlink 不进工作副本

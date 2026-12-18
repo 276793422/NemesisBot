@@ -341,8 +341,8 @@ fn classify_import_entry(name: &str) -> Option<ImportEntryKind> {
 }
 
 /// zip 条目名安全闸（分类前第一道）：拒 Windows 反斜杠分隔 / 绝对形态 /
-/// 盘符冒号 / `..` 段 / 空段 / Windows 保留设备名主干。命中即 skipped
-/// （不炸整包——其余条目照常）。
+/// 盘符冒号 / `..` 段 / 空段 / Windows 保留设备名主干 / 尾随点空格组件。
+/// 命中即 skipped（不炸整包——其余条目照常）。
 #[cfg(feature = "security")]
 fn reject_import_entry_name(name: &str) -> Option<String> {
     if name.contains('\\') {
@@ -368,6 +368,14 @@ fn reject_import_entry_name(name: &str) -> Option<String> {
         .any(nemesis_utils::zip_util::is_windows_reserved_stem)
     {
         return Some("windows reserved device name".into());
+    }
+    // BUG-20261218-017：尾随点/空格组件（Win32 剥尾随——`config.json.`
+    // 与 `config.json` 同名；白名单精确匹配本就拦得住，此处给精确理由）。
+    if name
+        .split('/')
+        .any(nemesis_utils::zip_util::has_windows_trailing_dot_or_space)
+    {
+        return Some("windows trailing dot or space".into());
     }
     None
 }

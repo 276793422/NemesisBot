@@ -172,9 +172,12 @@ async fn native_set_enabled_persists_and_list_reflects() {
 
 #[test]
 fn pure_faces_from_probe_joins_trust_bits_and_degrades_empty() {
-    // probe 有 pure 面：loaded 条目 join 运行期信任位（同 crate 内存态）；
-    // unloaded 原样透传；probe 缺席 / 缺 pure 键 = 空表。
-    // 信任位是进程全局——独立键，用后清自己（不碰全局 reset，防并行互踩）。
+    // probe 有 pure 面：loaded 条目 join 运行期信任位；unloaded 原样透传；
+    // probe 缺席 / 缺 pure 键 = 空表。
+    // 信任位 join 经依赖注入直测（BUG-20261218-019）：生产包装读进程
+    // 全局信任位，测试里 set→assert→reset 的窗口撞上并行测试读同一键 =
+    // 偶发红（CI Linux shard 两次实录）——注入独立谓词，零全局态、
+    // 并行安全。
     const KEY: &str = "plugin_trust_probe_face";
     let probe = serde_json::json!({
         "pure": {
@@ -198,12 +201,14 @@ fn pure_faces_from_probe_joins_trust_bits_and_degrades_empty() {
         "unloaded 原样透传"
     );
 
-    crate::handlers::plugins_native::set_ui_trusted(KEY, true);
-    let (loaded, _) = pure_faces_from_probe(&Some(serde_json::json!({
-        "pure": {"loaded": [{"id": KEY}]}
-    })));
-    assert_eq!(loaded[0]["trusted"], true, "信任位 join");
-    crate::handlers::plugins_native::set_ui_trusted(KEY, false);
+    let (loaded, _) = pure_faces_with(
+        &Some(serde_json::json!({
+            "pure": {"loaded": [{"id": KEY}, {"id": "plugin_signed_ok"}]}
+        })),
+        |id| id == KEY,
+    );
+    assert_eq!(loaded[0]["trusted"], true, "信任位 join（注入谓词命中）");
+    assert_eq!(loaded[1]["trusted"], false, "谓词只命中注入键");
 
     // 降级面：probe None / 无 pure 键 → 空表。
     let (loaded, unloaded) = pure_faces_from_probe(&None);
@@ -401,11 +406,14 @@ mod bug20261124_001_tests {
     #[test]
     fn devkit_extract_rejects_reserved_device_entry() {
         // `NUL` 写「成功」不产生文件（静默缺件）——保留名必须前置拒绝。
-        let bytes = zip_bytes(&[("devkit/NUL", b"x")]);
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("out");
-        let err = super::extract_zip_root_stripped(&bytes, &dest).unwrap_err();
-        assert!(err.contains("路径不合法"), "{err}");
+        // BUG-20261218-017：主干带尾随空格的 `NUL `（Win32 先剥尾随）同拒。
+        for name in ["devkit/NUL", "devkit/NUL ", "devkit/nul .txt"] {
+            let bytes = zip_bytes(&[(name, b"x")]);
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("out");
+            let err = super::extract_zip_root_stripped(&bytes, &dest).unwrap_err();
+            assert!(err.contains("路径不合法"), "{name:?}: {err}");
+        }
     }
 
     #[test]

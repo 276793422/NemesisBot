@@ -455,9 +455,20 @@ async fn composite_web_card_carries_session_key_preview_and_batch_through_real_d
     composite.set_outbound_channels(vec!["web".to_string()]);
 
     let (tx, rx) = std::sync::mpsc::channel();
+    // 进度屏障（BUG-20261218-020）：裁决 mpsc 唤醒 requester 与 Resolved
+    // 广播是两条独立通路——requester 线程可跑在 Resolved 广播之前，把
+    // 下一张的 ApprovalRequested 抢进本张的 Resolved 槽位（CI Linux shard
+    // 两次实录；红/红/绿三采样确认非确定性）。逐张放行：测试侧消费完
+    // 整一轮（Requested→卡→respond→verdict→Resolved）才放下一张，时序
+    // 从「赌调度」变「串行协议」。生产顺序不改：先送达后广播是可用性
+    // 优先，本测试曾用 sleep 造红是诊断临时臂（已移除）。
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
     let c = composite.clone();
     std::thread::spawn(move || {
         for id in ["req-cx-1", "req-cx-2"] {
+            if go_rx.recv().is_err() {
+                return; // 测试侧已放弃（panic 传播），不再发卡
+            }
             let ctx = ApprovalContext {
                 channel: "web".to_string(),
                 chat_id: "legacy".to_string(),
@@ -481,8 +492,10 @@ async fn composite_web_card_carries_session_key_preview_and_batch_through_real_d
         }
     });
 
-    // 逐张：事件到达 → 字段断言 → 批准放行（线程才发下一张）。
+    // 逐张：放行 → 事件到达 → 字段断言 → 批准放行（Resolved 消费完才
+    // 发下一张）。
     for id in ["req-cx-1", "req-cx-2"] {
+        go_tx.send(()).unwrap();
         let ev = tokio::time::timeout(Duration::from_secs(5), brx.recv())
             .await
             .expect("ApprovalRequested 事件")

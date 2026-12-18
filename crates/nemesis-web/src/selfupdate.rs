@@ -2998,9 +2998,11 @@ fn normalize_entry_name(raw: &str) -> Result<String, String> {
     }
     // BUG-20261208-058：ADS 冒号 / Windows 保留设备名主干拒收（对齐
     // zip_util 真相源——plugins/ 插件文件名会落盘，老系统静默缺件）。
+    // BUG-20261218-017：保留名主干含尾随空格形态（`NUL ` 同设备）+ 尾随
+    // 点/空格（Win32 剥尾随——落盘名与包内记录名不一致/别名互覆）。
     if name
         .split('/')
-        .any(|seg| seg.contains(':') || nemesis_utils::zip_util::is_windows_reserved_stem(seg))
+        .any(|seg| seg.contains(':') || nemesis_utils::zip_util::is_windows_unsafe_component(seg))
     {
         return Err(format!("包内存在 Windows 特殊名条目（{raw}）：已拒收"));
     }

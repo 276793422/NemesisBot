@@ -349,6 +349,12 @@ async fn import_rejects_traversal_and_skips_non_whitelist() {
     // BUG-20261208-058：保留设备名主干条目（白名单内形态，靠名称闸拦截）。
     zw.start_file("workspace/config/CON.json", opts).unwrap();
     zw.write_all(br#"{"con": 1}"#).unwrap();
+    // BUG-20261218-017：保留名主干带尾随空格（`NUL .json`，首 `.` 主干闸
+    // 此前放行）与尾随点条目（`ok.json.` 别名形态）。
+    zw.start_file("workspace/config/NUL .json", opts).unwrap();
+    zw.write_all(br#"{"nul": 1}"#).unwrap();
+    zw.start_file("workspace/config/ok.json.", opts).unwrap();
+    zw.write_all(br#"{"alias": 1}"#).unwrap();
     zw.start_file("extra/file.txt", opts).unwrap();
     zw.write_all(b"noise").unwrap();
     zw.finish().unwrap();
@@ -378,6 +384,26 @@ async fn import_rejects_traversal_and_skips_non_whitelist() {
                     .unwrap()
                     .contains("reserved device name")),
         "保留设备名条目拒绝: {skipped:?}"
+    );
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["path"] == "workspace/config/NUL .json"
+                && s["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reserved device name")),
+        "保留名主干带尾随空格条目拒绝: {skipped:?}"
+    );
+    assert!(
+        skipped
+            .iter()
+            .any(|s| s["path"] == "workspace/config/ok.json."
+                && s["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("trailing dot or space")),
+        "尾随点条目拒绝: {skipped:?}"
     );
     assert!(
         skipped.iter().any(|s| s["path"] == "extra/file.txt"

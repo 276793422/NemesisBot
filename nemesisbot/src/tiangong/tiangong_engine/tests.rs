@@ -1681,6 +1681,19 @@ fn zip_entry_rel_name_slip_defense() {
         zip_entry_rel_name("src/a.con"),
         Some("src/a.con".to_string())
     );
+    // BUG-20261218-017：主干带尾随空格（Win32 先剥尾随再比对设备名）+ 尾随
+    // 点/空格组件（落盘别名互覆）恒拒；`.` 归一臂不受影响。
+    assert_eq!(zip_entry_rel_name("NUL "), None);
+    assert_eq!(zip_entry_rel_name("nul .txt"), None);
+    assert_eq!(zip_entry_rel_name("a.md."), None);
+    assert_eq!(zip_entry_rel_name("src/b.md "), None);
+    assert_eq!(zip_entry_rel_name("dir."), None);
+    assert_eq!(zip_entry_rel_name("./a/./b.md"), Some("a/b.md".to_string()));
+    assert_eq!(
+        zip_entry_rel_name("a.b .c.txt"),
+        Some("a.b .c.txt".to_string()),
+        "段间空格合法，不误伤"
+    );
 }
 
 #[test]
