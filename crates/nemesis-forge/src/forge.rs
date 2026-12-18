@@ -1227,8 +1227,13 @@ impl Forge {
         let artifact_dir = self.forge_dir.join("skills").join(&name);
         let artifact_path = artifact_dir.join("SKILL.md");
         std::fs::create_dir_all(&artifact_dir).map_err(|e| format!("create dir failed: {}", e))?;
-        std::fs::write(&artifact_path, &skill_content)
-            .map_err(|e| format!("write file failed: {}", e))?;
+        // BUG-20261218-013：SKILL.md 主内容原子写——撕裂 = 损坏技能静默入册。
+        nemesis_utils::write_file_atomic(
+            &artifact_path.to_string_lossy(),
+            skill_content.as_bytes(),
+            0o644,
+        )
+        .map_err(|e| format!("write file failed: {}", e))?;
 
         // 2. Register in registry
         let artifact_id = format!("skill-{}", name);

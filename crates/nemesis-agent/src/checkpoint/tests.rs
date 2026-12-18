@@ -619,3 +619,50 @@ async fn restore_code_flags_zero_entries_after_truncation() {
     assert!(report.no_checkpoint_from_turn, "条目退役后必须报零条目信号");
     assert!(report.written.is_empty() && report.deleted.is_empty());
 }
+
+// ── BUG-20261218-013：恢复臂原子写回归锁 ─────────────────────────
+// 行为锁：恢复内容正确 + 成功路径零 .tmp- 原子写残留（撕裂面由
+// helper tmp+rename 消除；此前裸 tokio::fs::write 直写工作区文件，
+// 崩溃/断电窗内用户文件半新半旧静默落盘）。
+#[tokio::test]
+async fn restore_writes_land_atomically_no_tmp_residue() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let store = CheckpointStore::new(None, root.clone());
+
+    store.begin(0, "edit the file");
+    snapshot_modify(&store, "a.txt", "original").await;
+    tokio::fs::write(root.join("a.txt"), "CHANGED")
+        .await
+        .unwrap();
+
+    let report = store.restore_code(0).await;
+    assert_eq!(report.written, vec!["a.txt".to_string()]);
+    let restored = tokio::fs::read_to_string(root.join("a.txt")).await.unwrap();
+    assert_eq!(restored, "original");
+
+    let residue: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".tmp-"))
+        .collect();
+    assert!(
+        residue.is_empty(),
+        "恢复后不得残留原子写临时文件: {residue:?}"
+    );
+}
+
+// 源码形态锁（memory_writes_route_through_atomic_helper 同族先例）：
+// hybrid_restore 的恢复写臂不得回退成裸 tokio::fs::write 直写。
+#[test]
+fn restore_arm_routes_through_atomic_helper() {
+    let src: String = include_str!("../checkpoint.rs")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert!(
+        !src.contains("tokio::fs::write(&abs,"),
+        "checkpoint.rs 恢复臂出现裸 tokio::fs::write（BUG-20261218-013 回归）：\
+         恢复内容必须走 write_file_atomic_async 原子落盘"
+    );
+}

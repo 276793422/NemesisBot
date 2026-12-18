@@ -2280,9 +2280,13 @@ impl CheckpointStore {
                     if let Some(parent) = abs.parent() {
                         let _ = tokio::fs::create_dir_all(parent).await;
                     }
-                    match tokio::fs::write(&abs, body).await {
+                    // BUG-20261218-013：恢复臂改原子写（同文件 persist 先例；
+                    // write_file_atomic_async unix 侧保留既有文件权限）——
+                    // 裸写撕裂 = 用户文件半新半旧静默落盘。
+                    match nemesis_utils::write_file_atomic_async(&abs, body.as_bytes(), 0o644).await
+                    {
                         Ok(()) => report.written.push(path),
-                        Err(e) => report.failures.push((path, e.to_string())),
+                        Err(e) => report.failures.push((path, e)),
                     }
                 }
             }

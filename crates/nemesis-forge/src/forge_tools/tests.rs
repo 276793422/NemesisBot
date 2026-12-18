@@ -4027,3 +4027,72 @@ fn find_latest_report_skips_link_entries() {
     assert!(!latest.contains("evil.md"), "got: {latest}");
     assert!(!latest.contains("outside"), "got: {latest}");
 }
+
+// ── BUG-20261218-013：快照/工件写原子化回归锁 ────────────────────
+// 行为锁：快照与工件写成功后零 .tmp- 残留 + 内容完整（撕裂面由
+// write_file_atomic tmp+rename 消除；撕裂 .bak 曾伪装有效备份、撕裂
+// 工件曾静默入册）。
+#[test]
+fn test_save_version_snapshot_atomic_no_tmp_residue() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("artifact.md");
+    std::fs::write(&file_path, "artifact body").unwrap();
+
+    save_version_snapshot(file_path.to_str().unwrap(), "1.0").unwrap();
+    let loaded = load_version_snapshot(file_path.to_str().unwrap(), "1.0").unwrap();
+    assert_eq!(loaded, "artifact body");
+
+    let versions = dir.path().join(".versions");
+    let residue: Vec<String> = std::fs::read_dir(&versions)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "1.0.bak")
+        .collect();
+    assert!(
+        residue.is_empty(),
+        "快照后 .versions 不得残留原子写临时文件: {residue:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_save_snapshot_atomic_no_tmp_residue_async_twin() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("artifact.md");
+    std::fs::write(&file_path, "async body").unwrap();
+
+    version::save_snapshot(&file_path, "1.0").await.unwrap();
+    let loaded = version::load_snapshot(&file_path, "1.0").await.unwrap();
+    assert_eq!(loaded, "async body");
+
+    let versions = dir.path().join(".versions");
+    let residue: Vec<String> = std::fs::read_dir(&versions)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "1.0.bak")
+        .collect();
+    assert!(
+        residue.is_empty(),
+        "快照后 .versions 不得残留原子写临时文件: {residue:?}"
+    );
+}
+
+// 源码形态锁：快照与工件主内容写臂不得回退成裸写（memory.rs 同族
+// 先例形态）。
+#[test]
+fn snapshot_and_artifact_writes_route_through_atomic_helper() {
+    let src: String = include_str!("../forge_tools.rs")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    for bad in [
+        "std::fs::write(&snapshot_path",
+        "tokio::fs::write(&snapshot_path",
+        "tokio::fs::write(&artifact_path",
+    ] {
+        assert!(
+            !src.contains(bad),
+            "forge_tools.rs 出现裸写 {bad}（BUG-20261218-013 回归）：\
+             快照/工件主内容必须走 write_file_atomic(_async)"
+        );
+    }
+}

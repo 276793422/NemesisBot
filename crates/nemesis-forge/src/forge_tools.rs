@@ -720,7 +720,10 @@ impl ForgeToolExecutor {
         if let Some(parent) = artifact_path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
-        if let Err(e) = tokio::fs::write(&artifact_path, &content).await {
+        // BUG-20261218-013：工件主内容原子写——撕裂 = 损坏工件静默入册。
+        if let Err(e) =
+            nemesis_utils::write_file_atomic_async(&artifact_path, content.as_bytes(), 0o644).await
+        {
             return ForgeToolResult::err(format!("Failed to write artifact file: {}", e));
         }
 
@@ -963,7 +966,11 @@ impl ForgeToolExecutor {
         }
 
         // Update file on disk
-        if let Err(e) = tokio::fs::write(&artifact_path, &content).await {
+        // BUG-20261218-013：工件主内容原子写——快照护住旧版，正文撕裂仍
+        // 是静默损坏（回滚链在用户察觉前失效）。
+        if let Err(e) =
+            nemesis_utils::write_file_atomic_async(&artifact_path, content.as_bytes(), 0o644).await
+        {
             return ForgeToolResult::err(format!("Failed to update file: {}", e));
         }
 
@@ -1802,7 +1809,10 @@ pub fn save_version_snapshot(artifact_path: &str, version: &str) -> std::io::Res
     // 由调用方决定处置；NotFound 也在内（工件不存在时快照无意义）。
     let content = std::fs::read_to_string(path)?;
     let snapshot_path = versions_dir.join(format!("{}.bak", version));
-    std::fs::write(&snapshot_path, content)?;
+    // BUG-20261218-013：快照写原子化（撕裂 .bak = 回滚点被毁且伪装有效，
+    // 读失败族 2026-11-14 修复的写侧半边）。
+    nemesis_utils::write_file_atomic(&snapshot_path.to_string_lossy(), content.as_bytes(), 0o644)
+        .map_err(std::io::Error::other)?;
     Ok(())
 }
 
@@ -1861,7 +1871,11 @@ pub mod version {
         // 时快照无意义），由调用方决定处置。
         let content = tokio::fs::read_to_string(artifact_path).await?;
         let snapshot_path = versions_dir.join(format!("{}.bak", version));
-        tokio::fs::write(&snapshot_path, content).await?;
+        // BUG-20261218-013：快照写原子化（同同步孪生；撕裂 .bak 伪装有效
+        // 备份）。
+        nemesis_utils::write_file_atomic_async(&snapshot_path, content.as_bytes(), 0o644)
+            .await
+            .map_err(std::io::Error::other)?;
         Ok(())
     }
 
