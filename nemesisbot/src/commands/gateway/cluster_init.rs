@@ -1459,10 +1459,10 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
         // 扫描间隔 dispatch_sweep_interval_secs（下限 1s）。失败处置
         // （⛔ 评论 + 通知）在 sweep_dispatch_timeouts 内完成，赢
         // fail_dispatch_checked 竞态才动账。
-        // ticker 无条件装配——自检取证恢复臂
-        // （sweep_selfcheck_pending）随本 ticker 常开，不随
-        // dispatch_timeout_secs=0 短路（恢复是正确性机制，空闲成本 =
-        // 每 tick 一条 list_selfcheck_pending SQL）。
+        // ticker 无条件装配——自检/试玩取证恢复臂 + 重规划触发点④
+        // 周期体检随本 ticker 常开，不随 dispatch_timeout_secs=0 短路
+        // （恢复是正确性机制；触发点④ 移出该闸见 BUG-20261218-025
+        // ——终态后无事件可挂，周期体检是其唯一触发面）。
         #[cfg(all(feature = "board", feature = "cluster"))]
         {
             let sweep_cfg = cfg.board.clone().unwrap_or_default();
@@ -1627,8 +1627,27 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                     // /：试玩取证路由兜底（臂 A 定案残留重放 + 臂 B
                     // 恢复轮询/超龄收口；estop 冻结在函数内自闸）。
                     crate::board::review::sweep_playtest_pending(&sweep_deps).await;
-                    // 派发超时 sweep：0=用户显式关（selfcheck 兜底臂
-                    // 不受此闸——见上注）。
+                    // 触发点④：子树全终态但 FINISH 谓词被未
+                    // 裁决 unknown 阻塞超时 → 起草重规划建议（周期体检
+                    // 兜底——终态后无事件可挂，唯一触发面；0=关）。
+                    // BUG-20261218-025：不随 dispatch_timeout_secs=0 短路
+                    // ——自有双闸（replan.enabled + unknown_block_timeout_secs
+                    // >0），与 selfcheck/playtest 兜底臂同理（恢复是正确性
+                    // 机制，丢失草稿靠本 sweep 周期重扫回收）。
+                    if replan_enabled && replan_unknown_timeout > 0 {
+                        for replan_issue_id in crate::board::replan::sweep_unknown_block_candidates(
+                            &sweep_deps,
+                            replan_unknown_timeout,
+                        ) {
+                            crate::board::replan::spawn_replan_draft(
+                                sweep_deps.clone(),
+                                replan_issue_id,
+                                "unknown_block_timeout",
+                            );
+                        }
+                    }
+                    // 派发超时 sweep：0=用户显式关（selfcheck/playtest/
+                    // 重规划触发点④ 兜底臂不受此闸——见上注）。
                     if timeout_secs == 0 {
                         continue;
                     }
@@ -1647,21 +1666,6 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
                                 issue_id: review_issue_id,
                             },
                         );
-                    }
-                    // 触发点④：子树全终态但 FINISH 谓词被未
-                    // 裁决 unknown 阻塞超时 → 起草重规划建议（周期体检
-                    // 兜底——终态后无事件可挂；0=关）。
-                    if replan_enabled && replan_unknown_timeout > 0 {
-                        for replan_issue_id in crate::board::replan::sweep_unknown_block_candidates(
-                            &sweep_deps,
-                            replan_unknown_timeout,
-                        ) {
-                            crate::board::replan::spawn_replan_draft(
-                                sweep_deps.clone(),
-                                replan_issue_id,
-                                "unknown_block_timeout",
-                            );
-                        }
                     }
                 }
             });
