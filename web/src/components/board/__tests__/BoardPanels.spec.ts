@@ -1271,7 +1271,7 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     // 专家自动阶梯（expert_auto，拆解后派发匹配位）；
     // 2026-12-03 挑战回路（challenge.enabled，无限模式之前）；
     // 2026-12-09 标准有效性闸：plan.allow_out_of_env_criteria（toggles 末尾）；
-    // 2026-12-17 本地档派发闸：allow_local_dispatch（拆解发车之后、本地专家之前）。
+    // 2026-12-17 集群档混源池闸：allow_local_dispatch（拆解发车之后、本地专家之前）。
     const checked = w.findAll('input[type="checkbox"]')
     expect(checked.length).toBe(15)
     // fullFlags：auto_review=true 开，其余关（toggles 顺序：[0]=plan.auto_confirm、
@@ -1297,7 +1297,7 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     // ::default false 同源）。
     expect((checked[14].element as HTMLInputElement).checked).toBe(false)
     // allow_local_dispatch 缺省 = 关（`!!` 归一，与服务端 BoardFlagConfig
-    // ::default false 同源——本机不进执行池是保守缺省）。
+    // ::default false 同源——本机不进集群档匹配池是保守缺省）。
     expect((checked[1].element as HTMLInputElement).checked).toBe(false)
   })
 
@@ -1530,11 +1530,15 @@ describe('BoardConfigPanel（配置 全自动流转 P1/A4）', () => {
     expect((box2.element as HTMLInputElement).checked).toBe(true)
   })
 
-  // 本地档派发闸（2026-12-17 allow_local_dispatch：开关进配置页，缺省关；
+  // 集群档混源池闸（2026-12-17 allow_local_dispatch：开关进配置页，缺省关；
   // toggles 下标 1——拆解发车之后、本地专家之前）。
   it('允许本机执行任务开关：默认关 → 开启发 config.set + 显式 true 回读', async () => {
     const w = await mountPanel({})
     expect(w.text()).toContain('允许本机执行任务')
+    // BUG-20261218-026：开关只管集群档——desc 必须带范围注记（本地档不经此开关），
+    // 防文案回退成「关 = 本机不接活」的双档前倒置叙述。
+    expect(w.text()).toContain('集群档')
+    expect(w.text()).toContain('本地档单据不经此开关')
     const box = w.findAll('input[type="checkbox"]')[1]
     expect((box.element as HTMLInputElement).checked).toBe(false)
     await box.setValue(true)

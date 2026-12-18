@@ -20,9 +20,11 @@ interface BoardFlags {
   /** 自治模式总开关（AOR 批三 5.1）：assisted=辅助（默认）/ autonomous=自治 */
   autonomy: 'assisted' | 'autonomous'
   conflict_auto_resolve: boolean
-  /** 本地档派发闸（缺省 false，与后端 BoardFlagConfig::default 同源）：
-   *  开 = master 本机进执行池参与匹配（单机/无集群 worker 场景必须开，否则派发停车转人工）；
-   *  关 = 本机不接活，执行位置变化必须是用户决策 */
+  /** 集群档混源池闸（缺省 false，与后端 BoardFlagConfig::default 同源）：
+   *  只约束集群档自动匹配——开 = 本机并入集群档候选池，集群 worker 全离线/
+   *  无节点时集群档子单由本机直驱；关 = 集群档只匹配在线集群节点，无人匹配
+   *  停车转人工。本地档/默认档单据不经此开关（默认档即本地执行，
+   *  BUG-20261218-026 勘误） */
   allow_local_dispatch: boolean
   /** 本地档专家自动阶梯（缺省 true，与后端 BoardFlagConfig::default 同源）：
    *  自动派发无显式指派时优先匹配已雇用专家；false 回旧形态恒通用子代理 */
@@ -94,7 +96,7 @@ async function load() {
       // 自治模式总开关（AOR 批三 5.1）：非 autonomous 一律归一 assisted。
       autonomy: r?.autonomy === 'autonomous' ? 'autonomous' : 'assisted',
       conflict_auto_resolve: !!r?.conflict_auto_resolve,
-      // 缺省关（与后端 BoardFlagConfig::default 同源）——开 = 本机进执行池。
+      // 缺省关（与后端 BoardFlagConfig::default 同源）——开 = 本机并入集群档匹配池（本地档不经此开关）。
       allow_local_dispatch: !!r?.allow_local_dispatch,
       // 缺省开（与后端 BoardFlagConfig::default 同源）——非 false 一律 true。
       expert_auto: r?.expert_auto !== false,
@@ -166,7 +168,7 @@ const toggles = computed(() =>
         {
           key: 'allow_local_dispatch',
           label: '允许本机执行任务',
-          desc: '开 = 本机（master 所在设备）进执行池参与任务匹配：单机部署 / 集群 worker 都离线时，子单由本机直驱执行。关（默认）= 本机不接活，没有在线执行节点时派发停车转人工。执行位置变化（任务在本机还是远端节点跑）是安全相关决策，必须由你显式开启',
+          desc: '只影响集群档自动派发：开 = 本机（master 所在设备）并入集群档候选池，集群 worker 全离线 / 没有集群 worker 节点时，集群档子单由本机直驱执行；关（默认）= 集群档只匹配在线集群节点，无人匹配时派发停车转人工。本地档单据不经此开关——执行档位由项目/单据显式选择，默认档即本机执行',
           value: flags.value.allow_local_dispatch,
         },
         {
