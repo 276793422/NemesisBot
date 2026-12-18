@@ -756,13 +756,11 @@ pub struct AgentDefaults {
     /// 改键下一轮生效。
     #[serde(default)]
     pub compact_boundary: bool,
-    /// （2026-12-11 压缩根本重构 F4）压缩链级 deadline（秒）——整条
-    /// 摘要链（multipart 两段+merge、增量两段顺序链）的总墙钟上界，
-    /// 超时 fail-open：本轮压缩诚实放弃（covers 不推进 + 压缩失败注记），
-    /// 主调用照常。缺省 180；**0 = 关**；负值 → 按缺省（负数不得关闭
-    /// 安全网）。loop 侧 fresh-read（同 `compact_keep_recent_tokens`
-    /// 模式），运行中改键下一轮生效。typed 字段的意义 = 防 typed
-    /// save_config round-trip 静默抹键。
+    /// （2026-12-11 压缩根本重构 F4；**2026-12-18 运行时退役**）压缩链级
+    /// deadline（秒）——曾约束整条摘要链的总墙钟上界；压缩形态改造（全量
+    /// 优先+确定性超限降级级联）后无运行时消费点，键保留仅防 typed
+    /// save_config round-trip 静默抹键（旧配置零漂移）。缺省 180；**0 = 关**；
+    /// 负值 → 按缺省。改键无效果（历史语义，勿新增消费点）。
     #[serde(default = "default_compact_chain_timeout_secs")]
     pub compact_chain_timeout_secs: i64,
     /// （集群无人值守硬化）：会话 token 预算——单会话累计

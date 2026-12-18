@@ -1994,7 +1994,7 @@ impl AgentLoop {
     /// 需先裁决空键 legacy 形态的终局去向。保留亦为 s9_tests 等套件直驱
     /// 旧路径行为面。
     /// Similarly, maybe_summarize calls the standalone
-    /// `summarize_history_owned` / `summarize_multipart_owned` / `summarize_batch_owned`
+    /// `summarize_history_owned` / `summarize_prefix_owned` / `summarize_batch_owned`
     /// free functions. These self methods are kept as reference implementations
     /// matching the Go AgentLoop method signatures.
     #[allow(dead_code)]

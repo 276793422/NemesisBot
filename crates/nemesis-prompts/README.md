@@ -47,7 +47,7 @@
 
 ### 占位符约定
 
-- `aux::render_summary_merge_prompt`：两段摘要各占一号/二号位（顺序固定），schema 后缀与单段指令同源（`render_summary_schema_suffix`，测试钉死六节齐全）。
+- `aux::render_summary_compress_prompt`：旧摘要自压收缩提示（增量摘要预算打包兜底），schema 后缀与单段指令同源（`render_summary_schema_suffix`，测试钉死六节齐全）。
 - `workflow::{CLASSIFIER,EXTRACTOR}`：命名占位 `{classes}`/`{parameters}`，消费方 `.replace()` 注入。
 - `subagents::render_system_prompt`：`Option<&str>` 自定义职责段注入角色模板。
 

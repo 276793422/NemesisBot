@@ -420,6 +420,7 @@ async fn p6_iterative_update_carries_existing_summary() {
         None,
     )
     .await
+    .expect("LLM 失败不应发生")
     .expect("schema 回复必须被采信");
     assert!(out.summary.contains("## Next Steps"));
 
@@ -461,6 +462,7 @@ async fn p6_schema_failure_falls_back_to_free_text() {
         None,
     )
     .await
+    .expect("LLM 失败不应发生")
     .expect("回退不是 None");
     assert_eq!(out.summary, "plain free-form summary");
 
@@ -584,6 +586,7 @@ async fn p7_summary_contains_ledger_section() {
         None,
     )
     .await
+    .expect("LLM 失败不应发生")
     .expect("summary produced");
     assert!(
         out.summary.contains(FILE_LEDGER_HEADING),
@@ -622,6 +625,7 @@ async fn p7_ledger_accumulates_across_iterations() {
         None,
     )
     .await
+    .unwrap()
     .unwrap();
     assert!(out1.summary.contains("/old.rs"));
     assert!(!out1.summary.contains("/new.rs"));
@@ -649,6 +653,7 @@ async fn p7_ledger_accumulates_across_iterations() {
         None,
     )
     .await
+    .unwrap()
     .unwrap();
     assert!(
         out2.summary.contains("/old.rs") && out2.summary.contains("/new.rs"),
@@ -773,6 +778,7 @@ async fn p8_summary_contains_exec_ledger_section() {
         None,
     )
     .await
+    .expect("LLM 失败不应发生")
     .expect("free-text 回退不是 None");
     assert!(
         out.summary.contains(EXEC_LEDGER_HEADING) && out.summary.contains("- cargo test"),
@@ -938,7 +944,8 @@ async fn incremental_single_segment_request_and_consumed() {
         None,
     )
     .await
-    .expect("增量路径成功");
+    .expect("增量路径成功")
+    .expect("增量路径应有产出");
 
     let captured = provider.captured.lock().unwrap();
     assert_eq!(captured.len(), 1, "预算分段后单段单发（旧对半链 2 次）");
@@ -977,7 +984,8 @@ async fn incremental_partial_pack_leaves_tail_observing() {
         None,
     )
     .await
-    .expect("部分打包成功");
+    .expect("部分打包成功")
+    .expect("部分打包应有产出");
 
     let captured = provider.captured.lock().unwrap();
     assert_eq!(captured.len(), 1);
@@ -1014,7 +1022,8 @@ async fn incremental_degrade_clips_and_non_degrade_verbatim() {
         None,
     )
     .await
-    .expect("降级形态成功");
+    .expect("降级形态成功")
+    .expect("降级形态应有产出");
     {
         let wire = &p_on.captured.lock().unwrap()[0][0].content;
         assert!(wire.contains("中间已截断"), "降级注记进请求：{wire}");
@@ -1075,7 +1084,8 @@ async fn incremental_oversized_tail_left_observing_no_note() {
         None,
     )
     .await
-    .expect("成功");
+    .expect("成功")
+    .expect("增量路径应有产出");
 
     assert_eq!(out.consumed, 3, "两条小轮消费，巨轮留观");
     assert!(
@@ -1108,7 +1118,8 @@ async fn incremental_oversized_within_consumed_noted() {
         None,
     )
     .await
-    .expect("成功");
+    .expect("成功")
+    .expect("增量路径应有产出");
 
     assert_eq!(out.consumed, 3);
     assert!(
@@ -1145,7 +1156,8 @@ async fn g1_replay_88k_slice_packed_into_budget() {
         None,
     )
     .await
-    .expect("预算分段下必须成功（G1 形态回归）");
+    .expect("预算分段下必须成功（G1 形态回归）")
+    .expect("预算分段应有产出");
 
     let captured = provider.captured.lock().unwrap();
     assert_eq!(captured.len(), 1, "单段单发");
@@ -1160,4 +1172,53 @@ async fn g1_replay_88k_slice_packed_into_budget() {
     assert!(out.consumed >= 9, "至少折 8 条切片：got {}", out.consumed);
     assert!(out.consumed < 31, "剩余留观：got {}", out.consumed);
     assert!(out.summary.contains("G1 SUMMARY"));
+}
+
+// ---------------------------------------------------------------------------
+// 失败注记组装（2026-12-18 全量优先改造配套）：放弃必须说清为什么
+// ---------------------------------------------------------------------------
+
+/// 注记正文点明因果链「失败 → 已自动重试仍失败 → 本轮放弃」，原因原文
+/// 完整携带（短原因不截断）。
+#[test]
+fn failed_note_with_reason_carries_chain_and_reason() {
+    let note = compaction_failed_note_with_reason("network down");
+    assert!(note.contains(COMPACT_FAILED_NOTE.trim_end_matches('。')));
+    assert!(note.contains("已自动重试仍失败"), "点明重试已发生：{note}");
+    assert!(note.contains("network down"), "原因原文进注记：{note}");
+    assert!(note.contains("本轮放弃"), "点明弃用决策：{note}");
+}
+
+/// 超长原因 200 字符钳位 + 省略号——上游错误文本千字刷屏不进回执。
+#[test]
+fn failed_note_truncates_long_reason() {
+    let long_reason = "x".repeat(500);
+    let note = compaction_failed_note_with_reason(&long_reason);
+    let reason_part = note
+        .split("已自动重试仍失败：")
+        .nth(1)
+        .expect("注记必含原因段")
+        .trim_end_matches("；本轮放弃。");
+    assert!(
+        reason_part.chars().count() <= 201,
+        "原因段钳位 200 正文 + 省略号：{}",
+        reason_part.chars().count()
+    );
+    assert!(
+        reason_part.ends_with('…'),
+        "超长加省略号收尾：{reason_part}"
+    );
+}
+
+/// truncate_reason_for_note 边界：恰 200 不截（逐字节不变）、超长输出
+/// 200 正文 + '…'（合计 201）。
+#[test]
+fn truncate_reason_boundary() {
+    let exact = "y".repeat(200);
+    assert_eq!(truncate_reason_for_note(&exact), exact, "恰 200 不截");
+    let over = "z".repeat(201);
+    let t = truncate_reason_for_note(&over);
+    assert_eq!(t.chars().count(), 201, "200 正文 + 省略号");
+    assert!(t.starts_with(&"z".repeat(200)), "正文 = 头 200 字符");
+    assert!(t.ends_with('…'));
 }

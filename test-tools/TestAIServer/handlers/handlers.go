@@ -109,6 +109,21 @@ func (h *Handler) ChatCompletions(c *gin.Context) {
 	// 追加在任务文本后——桩模型按「最后一条消息」路由会拿到帧而非任务）。
 	// 模型派发与流断消息判别同用有效对话；token 计数仍按原始载荷（记账面）。
 	effMsgs := models.EffectiveMessages(req.Messages)
+	// HardErrorer（2026-12-18 压缩活体测试）：按消息内容短路返回 HTTP
+	// 状态码错误——摘要调用的溢出/失败注入要打在非流式 HTTP 状态码面上
+	// （网关 provider 对非 2xx 读 body error.message 归类），先于流式分支。
+	if hardErrer, ok := model.(models.HardErrorer); ok {
+		if status, payload, hit := hardErrer.HardErrorFor(effMsgs); hit {
+			c.JSON(status, gin.H{
+				"error": gin.H{
+					"message": payload,
+					"type":    "invalid_request_error",
+					"code":    "compact_e2e_injected",
+				},
+			})
+			return
+		}
+	}
 	// L21 stream_break：流中断模型（StreamBreaker）在流式请求且命中中断
 	// 条件时短路——发 partial 后中途掐断传输（见 handleStreamBreakResponse
 	// 注释：干净 EOF 会被 http_provider J1 宽容层掩成成功）。

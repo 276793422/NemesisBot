@@ -110,16 +110,6 @@ pub fn render_summary_instruction(
     ins
 }
 
-/// 渲染两段结构化摘要的合并提示（multipart 压缩路径）：两段各占一号位
-/// （顺序 = 摘要一、摘要二），合并产出必须仍是七节结构化摘要，故 schema
-/// 后缀与单段指令同源。
-pub fn render_summary_merge_prompt(part_one: &str, part_two: &str) -> String {
-    format!(
-        "Merge these two conversation summaries into one cohesive summary:\n\n1: {part_one}\n\n2: {part_two}{}",
-        render_summary_schema_suffix()
-    )
-}
-
 /// 渲染「旧摘要收缩」提示（增量摘要预算打包的兜底路径）：旧摘要自身
 /// 膨胀到挤压掉新增内容段预算时，单独跑一次收缩调用——压缩旧摘要本身，
 /// 产出必须仍是七节结构化摘要（schema 后缀同源）。

@@ -44,10 +44,9 @@ func (l *Logger) LogRequest(c *gin.Context, modelName string, reqBody *models.Ch
 		return fmt.Errorf("创建模型目录失败: %w", err)
 	}
 
-	// 生成日志文件名（使用当前时间）
-	timestamp := time.Now().Format("20060102_150405.000")
-	logFileName := fmt.Sprintf("%s.log", timestamp)
-	logFilePath := filepath.Join(modelDir, logFileName)
+	// 防撞日志路径：毫秒时间戳同名已存在时追加 _N 序号（压缩活体测试的
+	// attempt+retry 两次请求毫秒级连发，直接覆盖会丢前一次现场）。
+	logFilePath := nextLogPath(modelDir, time.Now().Format("20060102_150405.000"))
 
 	// 创建日志文件
 	file, err := os.Create(logFilePath)
@@ -65,6 +64,20 @@ func (l *Logger) LogRequest(c *gin.Context, modelName string, reqBody *models.Ch
 	}
 
 	return nil
+}
+
+// nextLogPath 生成防撞日志路径：文件名已存在时追加 _1/_2 序号递增。
+func nextLogPath(modelDir, timestamp string) string {
+	path := filepath.Join(modelDir, timestamp+".log")
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return path
+	}
+	for i := 1; ; i++ {
+		cand := filepath.Join(modelDir, fmt.Sprintf("%s_%d.log", timestamp, i))
+		if _, err := os.Stat(cand); os.IsNotExist(err) {
+			return cand
+		}
+	}
 }
 
 // buildLogContent 构建日志内容
@@ -159,10 +172,8 @@ func (l *Logger) LogRequestDetails(c *gin.Context, modelName string, rawBody []b
 		return fmt.Errorf("创建模型目录失败: %w", err)
 	}
 
-	// 生成日志文件名
-	timestamp := time.Now().Format("20060102_150405.000")
-	logFileName := fmt.Sprintf("%s.log", timestamp)
-	logFilePath := filepath.Join(modelDir, logFileName)
+	// 防撞日志路径（同 LogRequest——attempt+retry 毫秒级连发防覆盖）。
+	logFilePath := nextLogPath(modelDir, time.Now().Format("20060102_150405.000"))
 
 	// 创建日志文件
 	file, err := os.Create(logFilePath)

@@ -3146,6 +3146,8 @@ async fn test_force_compression_short_history() {
 struct OutcomeMockProvider {
     outcomes: std::sync::Mutex<Vec<Result<LlmResponse, String>>>,
     calls: std::sync::Mutex<usize>,
+    /// 每次调用的请求 wire（级联 preamble 断言用）。
+    captured: std::sync::Mutex<Vec<Vec<LlmMessage>>>,
 }
 
 impl OutcomeMockProvider {
@@ -3153,11 +3155,16 @@ impl OutcomeMockProvider {
         Self {
             outcomes: std::sync::Mutex::new(outcomes),
             calls: std::sync::Mutex::new(0),
+            captured: std::sync::Mutex::new(Vec::new()),
         }
     }
 
     fn call_count(&self) -> usize {
         *self.calls.lock().unwrap()
+    }
+
+    fn captured(&self) -> Vec<Vec<LlmMessage>> {
+        self.captured.lock().unwrap().clone()
     }
 }
 
@@ -3166,11 +3173,12 @@ impl LlmProvider for OutcomeMockProvider {
     async fn chat(
         &self,
         _model: &str,
-        _messages: Vec<LlmMessage>,
+        messages: Vec<LlmMessage>,
         _options: Option<crate::types::ChatOptions>,
         _tools: Vec<crate::types::ToolDefinition>,
     ) -> Result<LlmResponse, String> {
         *self.calls.lock().unwrap() += 1;
+        self.captured.lock().unwrap().push(messages);
         let mut outcomes = self.outcomes.lock().unwrap();
         if outcomes.is_empty() {
             // No more programmed outcomes → treat as failure (never a
@@ -3182,21 +3190,18 @@ impl LlmProvider for OutcomeMockProvider {
     }
 }
 
-/// THE production regression: multipart path (>10 valid messages) where one
-/// part's summarizer call fails. Old behavior: the empty part fed the merge
-/// prompt, the merge model answered with a "you didn't paste the summaries"
-/// complaint, and that complaint was stored as the summary (covers advanced,
-/// prefix context silently lost). New contract: None, merge never called.
-///
-/// （重试版护栏接入：失败臂计入「重试一次」——part1 成功后
-/// part2 两次尝试全败（重试由 OutcomeMockProvider 的第二条 Err 承载），
-/// 合同不变：None + merge 零调用，总调用数 3。）
+/// 上下文溢出文案（命中 [`nemesis_utils::llm_error_class`] 词表，触发
+/// 确定性级联降级）。
+fn overflow_err() -> String {
+    "request too large: maximum context length exceeded".to_string()
+}
+
+/// 全量优先：非超限失败不降级——超时/网络类错误在 with_one_retry 内层
+/// 重试一次后原文本上抛本轮放弃，级联二次摘要绝不触发（服务器忙/
+/// 网络断时拆两半发照样失败，多烧调用）。
 #[tokio::test]
-async fn test_summarize_multipart_part_failure_returns_none() {
-    // 6 pairs = 12 valid messages → multipart. Part 1 Ok, part 2 Err ×2
-    // (attempt + one retry). The merge path must NEVER be reached.
+async fn test_full_path_non_overflow_failure_no_cascade() {
     let provider = OutcomeMockProvider::new(vec![
-        Ok(llm_text("part one summary")),
         Err("network down".to_string()),
         Err("network down again".to_string()),
     ]);
@@ -3218,21 +3223,26 @@ async fn test_summarize_multipart_part_failure_returns_none() {
     )
     .await;
 
-    assert!(out.is_none(), "part failure must yield None, got {out:?}");
+    let reason = out.expect_err("non-overflow failure must yield Err");
+    assert!(
+        reason.contains("network down"),
+        "错误文本须原样透传（失败注记素材）：{reason:?}"
+    );
     assert_eq!(
         provider.call_count(),
-        3,
-        "merge call must not happen when a part failed (part2 = attempt + retry)"
+        2,
+        "只有全量 attempt + retry 两次——级联不得触发"
     );
 }
 
-/// Both parts fail → None (merge skipped). With the retrying guard each part
-/// burns attempt + retry: 2 parts × 2 calls = 4 total.
+/// 确定性超限 → 降级级联；级联第一次（前半）也失败 → 整体 Err（级联
+/// 串行依赖：第二次需要第一次产出，无法进行），总调用 = 全量 2（attempt
+/// + retry）+ 级联前半 2（attempt + retry）。
 #[tokio::test]
-async fn test_summarize_multipart_both_parts_fail_returns_none() {
+async fn test_overflow_failure_cascade_part1_fail_aborts() {
     let provider = OutcomeMockProvider::new(vec![
-        Err("timeout".to_string()),
-        Err("timeout".to_string()),
+        Err(overflow_err()),
+        Err(overflow_err()),
         Err("timeout".to_string()),
         Err("timeout".to_string()),
     ]);
@@ -3254,56 +3264,92 @@ async fn test_summarize_multipart_both_parts_fail_returns_none() {
     )
     .await;
 
-    assert!(out.is_none());
+    assert!(out.is_err(), "cascade part1 failure must yield Err");
+    assert_eq!(provider.call_count(), 4, "全量 2 + 级联前半 2，后半不得发");
+}
+
+/// 确定性超限 → 级联成功形态：第一次摘前半（fresh），第二次请求 wire
+/// **必须携带前半摘要文本 + 后半原文**（级联核心契约——单一连贯产物，
+/// 无第三次 merge 调用）。
+#[tokio::test]
+async fn test_overflow_failure_cascade_second_call_carries_part1_summary() {
+    let provider = OutcomeMockProvider::new(vec![
+        Err(overflow_err()),
+        Err(overflow_err()),
+        Ok(llm_text("FIRST HALF SUMMARY")),
+        Ok(llm_text("## Goal\nfinal cohesive summary")),
+    ]);
+    let history = g1_history(6);
+    let prefix_refs: Vec<&crate::types::ConversationTurn> = history.iter().collect();
+
+    let out = summarize_prefix_owned(
+        &prefix_refs,
+        "",
+        0,
+        32_000,
+        true,
+        true,
+        false,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await;
+
+    let outcome = out
+        .expect("cascade must not error")
+        .expect("cascade must produce an outcome");
+    assert_eq!(
+        outcome.summary, "## Goal\nfinal cohesive summary",
+        "最终摘要 = 级联第二次调用产物（单一连贯，无拼接接缝）"
+    );
+    assert_eq!(
+        outcome.consumed,
+        prefix_refs.len(),
+        "全量路径消费边界 = 整个前缀（covers 推进到 new_c 原值）"
+    );
     assert_eq!(
         provider.call_count(),
         4,
-        "merge call must not happen (each part = attempt + retry)"
+        "全量 2 + 级联 2（无第三次 merge）"
     );
-}
 
-/// Both parts succeed but the MERGE call fails → degrade to concatenating the
-/// two validated part summaries (real content preserved), never a complaint.
-#[tokio::test]
-async fn test_summarize_multipart_merge_failure_falls_back_to_concat() {
-    let provider = OutcomeMockProvider::new(vec![
-        Ok(llm_text("part one summary")),
-        Ok(llm_text("part two summary")),
-        Err("merge endpoint down".to_string()),
-    ]);
-    let history = g1_history(6);
-    let prefix_refs: Vec<&crate::types::ConversationTurn> = history.iter().collect();
-
-    let out = summarize_prefix_owned(
-        &prefix_refs,
-        "",
-        0,
-        32_000,
-        true,
-        true,
-        false,
-        &provider,
-        "m",
-        "test-session",
-        None,
-    )
-    .await;
-
-    let summary = out
-        .expect("both parts valid → concat fallback, not None")
-        .summary;
+    let captured = provider.captured();
+    // 调用 3（级联第一次，index 2）：前半原文（fresh，无旧摘要）。
+    let c3 = captured[2]
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(c3.contains("user message 0"), "前半原文在第一次级联请求里");
+    assert!(!c3.contains("user message 5"), "后半不得混入第一次级联请求");
+    // 调用 4（级联第二次，index 3）：前半摘要 preamble + 后半原文。
+    let c4 = captured[3]
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        summary.contains("part one summary") && summary.contains("part two summary"),
-        "fallback must carry both validated parts, got {summary:?}"
+        c4.contains("FIRST HALF SUMMARY"),
+        "前半摘要文本必须作为 preamble 进第二次级联请求：{c4:?}"
+    );
+    assert!(c4.contains("user message 5"), "后半原文在第二次级联请求里");
+    assert!(
+        !c4.contains("user message 0"),
+        "后半请求不得重复前半原文（已由摘要承载）"
     );
 }
 
-/// Small-batch path (<=10 messages): a failed summarizer call → None
-/// (previously an empty string that prefix_owned already mapped to None, but
-/// the failure is now loud and explicit at the helper boundary).
+/// Small-batch path: a failed summarizer call → Err（原因文本透传，供
+/// 调用方失败注记；不再是静默 None/空串）。
 #[tokio::test]
-async fn test_summarize_batch_failure_returns_none() {
-    let provider = OutcomeMockProvider::new(vec![Err("500 upstream".to_string())]);
+async fn test_summarize_batch_failure_returns_err() {
+    // attempt + 内层重试各一次：两份 Err 队列，最终原因 = 第二次。
+    let provider = OutcomeMockProvider::new(vec![
+        Err("500 upstream".to_string()),
+        Err("500 upstream again".to_string()),
+    ]);
     let turns = [
         summary_turn("user", "question one"),
         summary_turn("assistant", "answer one"),
@@ -3324,7 +3370,12 @@ async fn test_summarize_batch_failure_returns_none() {
         None,
     )
     .await;
-    assert!(out.is_none());
+    let reason = out.expect_err("batch failure must yield Err");
+    assert!(
+        reason.contains("500 upstream"),
+        "原因透传（重试仍败的最末次）：{reason:?}"
+    );
+    assert_eq!(provider.call_count(), 2, "attempt + one retry");
 }
 
 /// 空输出重试回归（复查修正）：thinking 系模型烧穿预算的主要
@@ -3355,9 +3406,11 @@ async fn test_summarize_empty_output_retries_then_succeeds() {
     )
     .await;
 
+    let outcome = out
+        .expect("no error expected")
+        .expect("retry after empty output must recover");
     assert_eq!(
-        out.as_ref().map(|o| o.summary.as_str()),
-        Some("recovered summary"),
+        outcome.summary, "recovered summary",
         "retry after empty output must recover the summary"
     );
     assert_eq!(provider.call_count(), 2, "exactly attempt + one retry");
@@ -3391,14 +3444,22 @@ async fn test_summarize_both_empty_outputs_return_none() {
     )
     .await;
 
-    assert!(out.is_none(), "both attempts empty → honest None");
+    // 空→Err 归一在重试内层：预算耗尽后空输出以 Err 上抛（原因带
+    // aux-empty-output 标记）——不再伪装成 Ok(None)，失败注记有据可写。
+    let reason = out.expect_err("budget-exhausted empty outputs → honest Err");
+    assert!(
+        reason.contains("aux-empty-output") || reason.contains("空输出"),
+        "原因带空输出标记：{reason:?}"
+    );
     assert_eq!(provider.call_count(), 3);
 }
 
-/// prefix_reuse=false (bare-concat shape): failure → None as well.
+/// prefix_reuse=false (bare-concat shape): failure → Err（attempt + 内层
+/// 重试各一次，原因透传）。
 #[tokio::test]
 async fn test_summarize_bare_concat_failure_returns_none() {
-    let provider = OutcomeMockProvider::new(vec![Err("503".to_string())]);
+    let provider =
+        OutcomeMockProvider::new(vec![Err("503".to_string()), Err("503 again".to_string())]);
     let turns = [summary_turn("user", "q"), summary_turn("assistant", "a")];
     let refs: Vec<&crate::types::ConversationTurn> = turns.iter().collect();
 
@@ -3416,7 +3477,8 @@ async fn test_summarize_bare_concat_failure_returns_none() {
         None,
     )
     .await;
-    assert!(out.is_none());
+    let reason = out.expect_err("non-overflow failure must yield Err");
+    assert!(reason.contains("503"), "原因透传：{reason:?}");
 }
 
 /// End-to-end at the compression entry point: force_compression with a
@@ -6027,8 +6089,10 @@ async fn test_summarize_prefix_owned_returns_summary() {
         None,
     )
     .await;
-    assert!(result.is_some(), "prefix summarize should return a summary");
-    assert!(result.unwrap().summary.contains("prefix summary"));
+    let outcome = result
+        .expect("prefix summarize should not error")
+        .expect("prefix summarize should return a summary");
+    assert!(outcome.summary.contains("prefix summary"));
 }
 
 // -------------------------------------------------------------------------
@@ -6066,7 +6130,7 @@ async fn test_summarize_prefix_reuse_true_keeps_g1_shape() {
         None,
     )
     .await;
-    assert!(out.is_some());
+    assert!(out.is_ok());
 
     let seen = provider.captured.lock().unwrap();
     assert_eq!(seen.len(), 1, "small batch = one LLM call");
@@ -6115,7 +6179,7 @@ async fn test_summarize_prefix_reuse_false_uses_bare_shape() {
         None,
     )
     .await;
-    assert!(out.is_some());
+    assert!(out.is_ok());
 
     let seen = provider.captured.lock().unwrap();
     assert_eq!(seen.len(), 1, "old shape = one LLM call");
@@ -9143,10 +9207,8 @@ async fn test_summarize_request_reuses_conversation_prefix() {
     )
     .await;
 
-    assert_eq!(
-        out.as_ref().map(|o| o.summary.as_str()),
-        Some("summary text")
-    );
+    let outcome = out.expect("no error expected").expect("outcome expected");
+    assert_eq!(outcome.summary, "summary text");
     let requests = provider.captured.lock().unwrap();
     assert_eq!(requests.len(), 1, "single batch call for <=10 messages");
     let msgs = &requests[0];
@@ -9179,16 +9241,16 @@ async fn test_summarize_request_reuses_conversation_prefix() {
     assert!(last.content.contains("摘要"));
 }
 
-/// multipart: >10 covered messages split into two batches; each batch's
-/// message list is [system?,...contiguous prefix slice..., instruction] —
-/// i.e. an ordered subset of the covered prefix.
+/// 全量路径（原 multipart 形态锁改造）：>10 条覆盖消息也走**单请求**
+/// （全量优先；分批只是确定性超限的备选降级）——请求布局
+/// [system, u0..a5, instruction]，一次调用出摘要，无第二次 merge 调用。
 #[tokio::test]
-async fn test_summarize_multipart_batch_is_prefix_subset() {
+async fn test_summarize_full_path_single_request_layout() {
     let provider = CapturingMockProvider {
         captured: std::sync::Mutex::new(Vec::new()),
         reply: "part summary".to_string(),
     };
-    // 6 pairs = 12 valid user/assistant messages (>10 → multipart).
+    // 6 pairs = 12 valid user/assistant messages (>10 → 仍单请求全量).
     let history = g1_history(6);
     let prefix_refs: Vec<&crate::types::ConversationTurn> = history.iter().collect();
 
@@ -9207,38 +9269,21 @@ async fn test_summarize_multipart_batch_is_prefix_subset() {
     )
     .await;
 
-    assert!(out.is_some());
+    assert!(out.is_ok());
     let requests = provider.captured.lock().unwrap();
-    // 2 part calls + 1 merge call = 3.
-    assert_eq!(requests.len(), 3);
-    // Part 1: [system, u0..a2, instruction] = 1 + 6 + 1 = 8 messages.
-    let p1 = &requests[0];
-    assert_eq!(p1.len(), 8);
-    assert_eq!(p1[0].role, "system");
-    assert_eq!(p1[1].content, "user message 0");
-    assert_eq!(p1[6].content, "assistant reply 2");
-    // Part 2: [system, u3..a5, instruction].
-    let p2 = &requests[1];
-    assert_eq!(p2.len(), 8);
-    assert_eq!(p2[0].role, "system");
-    assert_eq!(p2[1].content, "user message 3");
-    assert_eq!(p2[6].content, "assistant reply 5");
-    // Both parts end with the instruction, not with history.
-    assert_eq!(p1.last().unwrap().role, "user");
-    assert!(p1.last().unwrap().content.contains("摘要"));
-    assert_eq!(p2.last().unwrap().role, "user");
-    // The merge call is a plain user message (no system) — merge has no
-    // prefix to reuse（合并提示：两段编号 + 七节 schema 后缀）.
-    let merge = &requests[2];
-    assert_eq!(merge.len(), 1);
-    assert_eq!(merge[0].role, "user");
-    assert!(merge[0].content.contains("1: part summary"));
-    assert!(merge[0].content.contains("2: part summary"));
+    assert_eq!(requests.len(), 1, "全量单请求（无分批调用、无 merge）");
+    // Layout: [system, u0, a0, ..., u5, a5, instruction] = 1 + 12 + 1 = 14.
+    let req = &requests[0];
+    assert_eq!(req.len(), 14);
+    assert_eq!(req[0].role, "system");
+    assert_eq!(req[1].content, "user message 0");
+    assert_eq!(req[12].content, "assistant reply 5");
+    // Trailing instruction is the final message, not history.
+    assert_eq!(req.last().unwrap().role, "user");
+    assert!(req.last().unwrap().content.contains("摘要"));
     // No bare-concatenation form anywhere.
-    for req in requests.iter() {
-        for m in req.iter() {
-            assert!(!m.content.contains("CONVERSATION:"));
-        }
+    for m in req.iter() {
+        assert!(!m.content.contains("CONVERSATION:"));
     }
 }
 

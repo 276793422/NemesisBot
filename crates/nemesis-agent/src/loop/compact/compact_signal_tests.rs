@@ -2202,8 +2202,8 @@ async fn f3_incremental_budget_packed_single_call() {
 }
 
 /// F3 grounding 节奏：since_grounding 达 COMPACT_GROUNDING_EVERY_ADOPTIONS →
-/// 强制全前缀校准（prefix_reuse 形态 = multipart 3 调用，wire 含最早覆盖轮），
-/// 采纳后计数归零；随后增量采纳 1 调用 +1。
+/// 强制全前缀校准（全量单请求，wire 含最早覆盖轮），采纳后计数归零；
+/// 随后增量采纳 1 调用 +1。（原 multipart 3 调用形态已退役。）
 #[tokio::test]
 async fn f3_grounding_cadence_full_prefix_then_reset() {
     let new_turn = |m: &str, role: &str| turn(role, &format!("{}{m}", "x".repeat(36)));
@@ -2221,12 +2221,8 @@ async fn f3_grounding_cadence_full_prefix_then_reset() {
         text: "OLD-SUM".to_string(),
     }));
 
-    let (provider, calls, requests) = CaptureProvider::boxed(vec![
-        Ok("P1".to_string()),
-        Ok("P2".to_string()),
-        Ok("MERGED".to_string()),
-        Ok("INC".to_string()),
-    ]);
+    let (provider, calls, requests) =
+        CaptureProvider::boxed(vec![Ok("GROUNDED".to_string()), Ok("INC".to_string())]);
     let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
     let agent_loop = AgentLoop::new_bus(
         provider,
@@ -2245,7 +2241,7 @@ async fn f3_grounding_cadence_full_prefix_then_reset() {
         st.since_grounding = COMPACT_GROUNDING_EVERY_ADOPTIONS;
     }
 
-    // 轮 1：12 条新增（tail 120 ≥ 75 触发）→ grounding 全前缀 multipart。
+    // 轮 1：12 条新增（tail 120 ≥ 75 触发）→ grounding 全前缀单请求。
     let mut hist = instance.get_history();
     for i in 1..=6 {
         hist.push(new_turn(&format!("GU{i}"), "user"));
@@ -2257,12 +2253,12 @@ async fn f3_grounding_cadence_full_prefix_then_reset() {
         .await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        3,
-        "grounding 校准 = multipart 3 调用"
+        1,
+        "grounding 校准 = 全量单请求（无分批/merge）"
     );
     let cache = instance.get_summary_cache().unwrap();
     assert_eq!(cache.covers_up_to, 20);
-    assert_eq!(cache.text, "MERGED");
+    assert_eq!(cache.text, "GROUNDED");
     // 全前缀 wire：part1 含最早覆盖轮（与增量切片的本质区别）。
     {
         let reqs = requests.lock().unwrap();
@@ -2293,7 +2289,7 @@ async fn f3_grounding_cadence_full_prefix_then_reset() {
     agent_loop
         .maybe_update_summary(&instance, "s", "web", "c", true)
         .await;
-    assert_eq!(calls.load(Ordering::SeqCst), 4, "增量 = 单调用");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "增量 = 单调用（累计 1+1）");
     assert_eq!(instance.get_summary_cache().unwrap().text, "INC");
     let sg = agent_loop
         .compact_state
@@ -2305,12 +2301,13 @@ async fn f3_grounding_cadence_full_prefix_then_reset() {
     let _ = std::fs::remove_file(&cfg_path);
 }
 
-/// F4 链级 deadline fail-open：极小 timeout + 慢 provider → 整链超时放弃
-/// （None 走失败臂：covers 不动、墙钟 ≈ timeout；failure 计数在下一轮 ⑩
-/// 处按「摘要无效果」入账——连续两轮超时后 consecutive_failures == 1）；
-/// timeout=0 = 不包裹（慢调用完整跑完、摘要正常采用）。
+/// F4 链级 deadline 退役锁（2026-12-18 全量优先改造）：链级包裹整体删除，
+/// `compact_chain_timeout_secs` 键保留仅为止（typed save round-trip 兼容）
+/// 但**零消费**——慢调用由 per-call 超时（AUX_SUMMARY_TIMEOUT=300s）守护，
+/// 不再出现「链 deadline 先死、内层超时形同虚设」的层序倒挂。显式配置
+/// 1s 也无包裹：慢摘要照常完整跑完并采纳，失败轴零入账。
 #[tokio::test]
-async fn f4_chain_deadline_fail_open_and_zero_disables() {
+async fn f4_chain_deadline_retired_slow_call_completes() {
     struct SlowProvider {
         delay_ms: u64,
         calls: Arc<AtomicUsize>,
@@ -2348,12 +2345,11 @@ async fn f4_chain_deadline_fail_open_and_zero_disables() {
         instance.set_history(h);
     };
 
-    // 臂 1：timeout=1s，provider 慢 3s → 链超时放弃。
     let calls1 = Arc::new(AtomicUsize::new(0));
     let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
     let agent_loop = AgentLoop::new_bus(
         Box::new(SlowProvider {
-            delay_ms: 3000,
+            delay_ms: 1500,
             calls: Arc::clone(&calls1),
         }),
         test_config(),
@@ -2362,71 +2358,28 @@ async fn f4_chain_deadline_fail_open_and_zero_disables() {
         8,
         0,
     );
-    let cfg_to = chain_timeout_config("f4to", 10, 1);
+    let cfg_to = chain_timeout_config("f4retired", 10, 1); // 显式 1s 也无包裹
     agent_loop.set_config_path(cfg_to.clone());
     let mut instance = AgentInstance::new(test_config());
     instance.set_context_window(100);
     mk_history(&instance);
 
-    let started = std::time::Instant::now();
     agent_loop
         .maybe_update_summary(&instance, "s", "web", "c", true)
         .await;
-    agent_loop
-        .maybe_update_summary(&instance, "s", "web", "c", true)
-        .await;
-    let elapsed = started.elapsed();
-    assert_eq!(
-        calls1.load(Ordering::SeqCst),
-        2,
-        "两轮都真实发起（链每轮重试）"
-    );
-    assert!(
-        instance.get_summary_cache().is_none(),
-        "超时放弃：covers 不推进"
-    );
-    assert!(
-        elapsed < std::time::Duration::from_secs(10),
-        "链在 deadline 处放弃（两轮各 ≈1s，慢调用 3s 未拖满）"
-    );
-    // failure 入账走下一轮 ⑩（summarize_was_ineffective(last=signal,
-    // signal) = 无进展）——单轮超时后为 0，连续两轮后 == 1。
+    assert_eq!(calls1.load(Ordering::SeqCst), 1, "单调用完成（无链级重试）");
+    let cache = instance
+        .get_summary_cache()
+        .expect("无链级包裹：慢摘要照常采用");
+    assert_eq!(cache.text, "SLOW-SUM");
     let failures = agent_loop
         .compact_state
         .lock()
         .get("s")
         .unwrap()
         .consecutive_failures;
-    assert_eq!(failures, 1, "连续两轮超时 → 失败轴入账 1");
-
-    // 臂 2：timeout=0（关）→ 不包裹，慢调用完整跑完、摘要采用。
-    let calls2 = Arc::new(AtomicUsize::new(0));
-    let (outbound_tx2, _) = tokio::sync::mpsc::channel(16);
-    let agent_loop2 = AgentLoop::new_bus(
-        Box::new(SlowProvider {
-            delay_ms: 500,
-            calls: Arc::clone(&calls2),
-        }),
-        test_config(),
-        outbound_tx2,
-        ConcurrentMode::Reject,
-        8,
-        0,
-    );
-    let cfg_off = chain_timeout_config("f4off", 10, 0);
-    agent_loop2.set_config_path(cfg_off.clone());
-    let mut instance2 = AgentInstance::new(test_config());
-    instance2.set_context_window(100);
-    mk_history(&instance2);
-    agent_loop2
-        .maybe_update_summary(&instance2, "s", "web", "c", true)
-        .await;
-    let cache = instance2
-        .get_summary_cache()
-        .expect("timeout=0 不包裹：慢摘要正常采用");
-    assert_eq!(cache.text, "SLOW-SUM");
+    assert_eq!(failures, 0, "成功轮不入账失败轴");
     let _ = std::fs::remove_file(&cfg_to);
-    let _ = std::fs::remove_file(&cfg_off);
 }
 
 /// 事故几何 e2e（验收锚）：covers 后为无 user 的长工具尾 + 压力过线 →

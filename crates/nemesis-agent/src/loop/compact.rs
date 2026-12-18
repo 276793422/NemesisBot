@@ -464,6 +464,17 @@ pub(crate) const COMPACT_DISCARDED_NOTE: &str =
 /// 摘要生成失败回执文本（仅实时不落盘，同 [`COMPACT_DISCARDED_NOTE`]）。
 pub(crate) const COMPACT_FAILED_NOTE: &str = "[自动压缩] 摘要未能生成，稍后自动重试。";
 
+/// 失败注记组装（带原因链）：用户要求放弃必须说清「为什么」——正文点明
+/// 「失败 → 已自动重试仍失败 → 本轮放弃」，原因截断钳位（防上游错误文本
+/// 千字刷屏，见 [`truncate_reason_for_note`]）。
+pub(crate) fn compaction_failed_note_with_reason(reason: &str) -> String {
+    format!(
+        "{} 已自动重试仍失败：{}；本轮放弃。",
+        COMPACT_FAILED_NOTE.trim_end_matches('。'),
+        truncate_reason_for_note(reason)
+    )
+}
+
 /// 空转前缀一次性注记（小窗口实测根修）：触发点已过但边界
 /// 无可摘要内容（逐字尾巴预算覆盖全部对话轮，前缀只剩 system/超限轮）时
 /// 发。此前该状态静默——触发侧把空转当失败记账，两轮烧掉 stuck 闩暂停
@@ -1195,7 +1206,11 @@ impl AgentLoop {
             .lock()
             .get(session_key)
             .is_some_and(|st| st.since_grounding >= COMPACT_GROUNDING_EVERY_ADOPTIONS);
-        let (summary, builtin_incremental) = {
+        let (summary, builtin_incremental, fail_reason): (
+            Option<SummarizeOutcome>,
+            bool,
+            Option<String>,
+        ) = {
             use crate::r#loop::policy::{CompactExecInput, CompactExecVerdict};
             let exec_input = CompactExecInput {
                 session_key,
@@ -1214,8 +1229,9 @@ impl AgentLoop {
                         consumed: new_c,
                     }),
                     false,
+                    None,
                 ),
-                CompactExecVerdict::Skip => (None, false),
+                CompactExecVerdict::Skip => (None, false, None),
                 CompactExecVerdict::Builtin => {
                     // Fold the prefix history[..new_c] into the summary, merged with the
                     // existing summary (which already covers history[..c]). summarize the
@@ -1226,12 +1242,6 @@ impl AgentLoop {
                     // 内部从同一前缀聚合注入。
                     let prefix_refs: Vec<&crate::types::ConversationTurn> =
                         history[..new_c].iter().collect();
-                    // F4 链级 deadline fail-open（BUG-20261211-023 直接死因
-                    // 封堵）：整条摘要链（1-3 个调用）的总墙钟上界，超时诚实
-                    // 放弃本轮（covers 不推进，走下方 None 失败路径）——压缩
-                    // 不该有把轮子 inline 绑死十几分钟的权力。0 = 关（显式
-                    // opt-out）；per-call 内层界 AUX_SUMMARY_TIMEOUT 保留。
-                    let chain_secs = self.current_compact_chain_timeout_secs();
                     // ③ 降级旗：stuck 闩置位下的尝试（含 ④ 救援放行臂）恒走
                     // 降级形态——段内每轮头尾截断，请求体积有界（G1 事故：
                     // 88K 字符段对上游恒 hang，降级是最后的可达路径）。
@@ -1240,7 +1250,13 @@ impl AgentLoop {
                         .lock()
                         .get(session_key)
                         .is_some_and(|st| st.stuck);
-                    let summarize_fut = summarize_prefix_owned(
+                    // 全量优先 + 确定性降级：summarize_prefix_owned 内部恒
+                    // 先发一次全量单请求，仅「上下文超限」类错误（错误分类
+                    // 词表判别）才降级级联二次摘要；超时/网络等其他失败在
+                    // 内层重试后原文本上抛。链级墙钟 deadline 已退役（旧
+                    // 180s 上界会把恒思考模型的长摘要误杀——per-call 内层
+                    // 界 AUX_SUMMARY_TIMEOUT 足够）。
+                    let s = summarize_prefix_owned(
                         &prefix_refs,
                         existing_summary,
                         new_c.saturating_sub(c),
@@ -1252,28 +1268,20 @@ impl AgentLoop {
                         &model,
                         session_key,
                         observer_mgr,
-                    );
-                    let s = if chain_secs == 0 {
-                        summarize_fut.await
-                    } else {
-                        match tokio::time::timeout(
-                            std::time::Duration::from_secs(chain_secs),
-                            summarize_fut,
-                        )
-                        .await
-                        {
-                            Ok(s) => s,
-                            Err(_) => {
-                                warn!(
-                                    "[AgentLoop] compaction chain deadline ({chain_secs}s) exceeded for {}: abandoning this compaction round (fail-open; covers untouched; failure arm below counts one attempt)",
-                                    session_key
-                                );
-                                None
-                            }
-                        }
-                    };
+                    )
+                    .await;
                     let incremental = !grounding_now && !existing_summary.is_empty();
-                    (s, incremental)
+                    match s {
+                        Ok(out) => (out, incremental, None),
+                        Err(reason) => {
+                            warn!(
+                                "[AgentLoop] compaction failed for {}: {} (after in-call retry); keeping full history",
+                                session_key,
+                                truncate_reason_for_note(&reason)
+                            );
+                            (None, incremental, Some(reason))
+                        }
+                    }
                 }
             }
         };
@@ -1419,10 +1427,18 @@ impl AgentLoop {
         } else {
             // 摘要静默失败修复：失败（或无可摘要内容）时绝不推进
             // covers —— 否则被折叠的上下文会静默丢失。Loud warn，不静默。
-            warn!(
-                "[AgentLoop] auto-summarization produced no summary for {} (LLM failure or no valid content); keeping full history, covers_up_to unchanged",
-                session_key
-            );
+            // 失败原因带进日志；用户注记同带（见下方失败回执）。
+            match fail_reason.as_deref() {
+                Some(reason) => warn!(
+                    "[AgentLoop] auto-summarization failed for {}: {} (after in-call retry); keeping full history, covers_up_to unchanged",
+                    session_key,
+                    truncate_reason_for_note(reason)
+                ),
+                None => warn!(
+                    "[AgentLoop] auto-summarization produced no summary for {} (no valid content); keeping full history, covers_up_to unchanged",
+                    session_key
+                ),
+            }
             // ④ 救援结账：本次失败若来自救援放行臂（rescue_pending 在途），
             // 计入救援连续失败；达限额 → 熔断静默 20 分钟 + 一次性注记
             // （锁外发）。常规失败不碰救援计数。
@@ -1454,14 +1470,19 @@ impl AgentLoop {
                     .await;
             }
             // 失败回执（2026-11-09 徽标化）：仅实时不落盘（无事发生 = 历史
-            // 零痕迹），限频防重试风暴刷屏（同弃用回执闸）。
+            // 零痕迹），限频防重试风暴刷屏（同弃用回执闸）。注记带原因链
+            // （用户要求：放弃必须说清是「失败 + 重试仍失败」才放弃的）。
             if self.compaction_note_gate(session_key, CompactReason::AutoSummarize.note_tag()) {
+                let note_text = fail_reason
+                    .as_deref()
+                    .map(compaction_failed_note_with_reason)
+                    .unwrap_or_else(|| COMPACT_FAILED_NOTE.to_string());
                 self.send_note_badge_frame(
                     channel,
                     chat_id,
                     session_key,
                     "compaction",
-                    COMPACT_FAILED_NOTE,
+                    &note_text,
                     None,
                 )
                 .await;
@@ -1666,22 +1687,6 @@ impl AgentLoop {
         nemesis_config::resolve_compact_boundary(cfg.as_ref())
     }
 
-    /// `agents.defaults.compact_chain_timeout_secs`（压缩链级 deadline，
-    /// 缺省 180；0=关；负值→按缺省）。fresh-read（同
-    /// [`Self::current_compact_keep_recent_tokens`] 模式——config.json
-    /// 唯一依据，运行中改键下一轮生效）；键路径与缺省值的统一定义在
-    /// `nemesis_config::resolve_compact_chain_timeout_secs`（typed
-    /// `AgentDefaults` 字段同源）。
-    pub(crate) fn current_compact_chain_timeout_secs(&self) -> u64 {
-        let cfg = self
-            .config_path
-            .read()
-            .clone()
-            .and_then(|p| nemesis_utils::fsutil::read_config_string(&p).ok())
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-        nemesis_config::resolve_compact_chain_timeout_secs(cfg.as_ref())
-    }
-
     /// Force-compress by aggressively advancing the summary cache.
     ///
     /// Last-resort path used when the LLM reports a context error and the
@@ -1778,10 +1783,8 @@ impl AgentLoop {
         // Fold the prefix history[..new_c] into the summary, merged with the
         // existing summary (which covers history[..current_c]).
         // /：同自动路径——UPDATE 迭代指令 + 文件操作台账注入。
-        // F4 链级 deadline（同 maybe_update_summary 的 Builtin 臂——force
-        // 路径多在 overflow 应急链里跑，被摘要卡死代价更高）。
+        // 全量优先 + 确定性降级（同 auto 路径）；链级墙钟 deadline 已退役。
         let prefix_refs: Vec<&crate::types::ConversationTurn> = history[..new_c].iter().collect();
-        let chain_secs = self.current_compact_chain_timeout_secs();
         // ③ 降级旗（与 auto 路径同源）：stuck 闩置位下手动 /compact 也走
         // 降级形态——用户在自救，降级请求更可能被上游受理（G1 事故形态）。
         let degrade = self
@@ -1789,7 +1792,7 @@ impl AgentLoop {
             .lock()
             .get(session_key)
             .is_some_and(|st| st.stuck);
-        let summarize_fut = summarize_prefix_owned(
+        let summary = summarize_prefix_owned(
             &prefix_refs,
             existing_summary,
             new_c.saturating_sub(current_c),
@@ -1805,25 +1808,10 @@ impl AgentLoop {
             &model,
             session_key,
             observer_mgr,
-        );
-        let summary = if chain_secs == 0 {
-            summarize_fut.await
-        } else {
-            match tokio::time::timeout(std::time::Duration::from_secs(chain_secs), summarize_fut)
-                .await
-            {
-                Ok(s) => s,
-                Err(_) => {
-                    warn!(
-                        "[AgentLoop] force compaction chain deadline ({chain_secs}s) exceeded for {}: abandoning this round (covers untouched)",
-                        session_key
-                    );
-                    None
-                }
-            }
-        };
+        )
+        .await;
 
-        if let Some(out) = summary {
+        if let Ok(Some(out)) = summary {
             // ① 预算分段：消费边界统一复核（同 maybe_update_summary——
             // 全量路径 consumed = new_c 原值，幂等行为不变）。
             let new_c_eff = tool_safe_boundary(&history, out.consumed);
@@ -1880,8 +1868,14 @@ impl AgentLoop {
         } else {
             // 摘要静默失败修复：force 路径同样绝不推进 covers。
             // 调用方的有界重试会放弃并向上报错（响亮失败优于静默失忆）。
+            // 失败原因带进日志（内层重试已跑过——不是首发失败）。
+            let reason_text = summary
+                .as_ref()
+                .err()
+                .map(|r| truncate_reason_for_note(r))
+                .unwrap_or_else(|| "no valid content".to_string());
             warn!(
-                "[AgentLoop] force-compression produced no summary (LLM failure or no valid content); covers_up_to stays {}, the caller's bounded retry will surface the error",
+                "[AgentLoop] force-compression failed (after in-call retry: {reason_text}); covers_up_to stays {}, the caller's bounded retry will surface the error",
                 current_c
             );
         }
@@ -2829,25 +2823,6 @@ pub(crate) fn finalize_summary_text(
     text
 }
 
-/// pre summary shape, restored as the per-model fallback
-/// (`summarizer_prefix_reuse: false`).
-///
-/// This is the OLD request form the refactor replaced: a single bare user
-/// message whose content is the covered messages flattened as
-/// `role: content` text lines, plus the instruction (and any existing-summary
-/// context). It shares NO prefix with real requests and destroys structure
-/// (tool_calls flatten to text) — which is exactly why it is NOT the default.
-/// It remains useful for cheap summarizer models whose warm-KV-prefix
-/// assumption relies on does not hold (different tokenizer, no prompt
-/// caching): a shape-neutral single message is the lowest-common-denominator
-/// request those models handle reliably. The prefix-reuse path
-/// (summarize_multipart_owned / summarize_batch_owned) stays the default for
-/// the main model; this function is invoked ONLY when the per-model switch
-/// opts out.
-/// Returns `Some(summary)` on a non-empty LLM reply; `None` on LLM failure or
-/// empty reply (failure must propagate — never fold history behind a failed
-/// summary; see the fix note on `summarize_prefix_owned`).
-///
 /// ② 旧摘要自压（增量段预算兜底，深度 1）：旧摘要自身膨胀到把
 /// [`COMPACT_INCREMENT_SEG_MAX_TOKENS`] 段预算挤光时（指令骨架本身就装
 /// 不进预算），单独跑一次收缩调用——压缩旧摘要本身（合并重复条目、
@@ -2907,6 +2882,24 @@ async fn compress_existing_summary_owned(
     }
 }
 
+/// pre summary shape, restored as the per-model fallback
+/// (`summarizer_prefix_reuse: false`).
+///
+/// This is the OLD request form the refactor replaced: a single bare user
+/// message whose content is the covered messages flattened as
+/// `role: content` text lines, plus the instruction (and any existing-summary
+/// context). It shares NO prefix with real requests and destroys structure
+/// (tool_calls flatten to text) — which is exactly why it is NOT the default.
+/// It remains useful for cheap summarizer models whose warm-KV-prefix
+/// assumption relies on does not hold (different tokenizer, no prompt
+/// caching): a shape-neutral single message is the lowest-common-denominator
+/// request those models handle reliably. The prefix-reuse path
+/// (summarize_batch_owned) stays the default for the main model; this
+/// function is invoked ONLY when the per-model switch opts out.
+/// Returns `Err(reason)` on LLM failure or empty reply, `Ok(content)` on a
+/// non-empty reply (failure must propagate — never fold history behind a
+/// failed summary; see the fix note on `summarize_prefix_owned`).
+///
 /// `label` rides into the observer/request-log pipeline (`emit_observer_events_around_llm`)
 /// so the incremental chain (`summarize-increment`) stays distinguishable from
 /// the legacy bare shape (`summarize-bare-concat`) in `llm/` request dirs.
@@ -2918,7 +2911,7 @@ pub(crate) async fn summarize_bare_concat_owned(
     model: &str,
     session_key: &str,
     observer_manager: Option<Arc<nemesis_observer::Manager>>,
-) -> Option<String> {
+) -> Result<String, String> {
     let mut content = String::new();
     for m in messages {
         content.push_str(&format!("{}: {}\n", m.role, m.content));
@@ -2959,33 +2952,43 @@ pub(crate) async fn summarize_bare_concat_owned(
     .await;
 
     match response {
-        Some(Ok(resp)) if !resp.content.is_empty() => Some(resp.content),
-        Some(Ok(_)) => None,
+        Some(Ok(resp)) if !resp.content.is_empty() => Ok(resp.content),
+        Some(Ok(_)) => {
+            let reason = "summarize_bare_concat_owned: LLM returned empty content".to_string();
+            warn!("[AgentLoop] {reason} (summary NOT produced, history stays unfolded)");
+            Err(reason)
+        }
         Some(Err(e)) => {
             warn!(
-                "[AgentLoop] summarize_bare_concat_owned LLM call failed (summary NOT produced, history stays unfolded): {}",
-                e
+                "[AgentLoop] summarize_bare_concat_owned LLM call failed (summary NOT produced, history stays unfolded): {e}"
             );
-            None
+            Err(e)
         }
-        None => None,
+        None => Err("summarize_bare_concat_owned: no LLM response produced".to_string()),
     }
 }
 
-/// Multi-part summarization (standalone, works in spawned task).
+/// Cascading two-call summarization（级联二次摘要，分批降级形态）.
 ///
-/// each part is summarized as `[system?,...part messages,
-/// instruction]` — a part is a contiguous slice of the covered prefix, so its
-/// message list is a true ordered prefix subset of the main request's history
-/// (prefix-cache friendly in the same way).
+/// **触发条件（调用方把关）**：全量单请求已失败且错误被
+/// [`nemesis_utils::llm_error_class::is_context_overflow`] 判为「确定性装
+/// 不下」——只有真实上下文超限才进这里（设置线 ≠ LLM 真实窗口，超线
+/// 不代表超窗，因此全量永远先试，见 [`summarize_prefix_owned`]）。
 ///
-/// Returns `Some` only when BOTH parts produced real summaries. If either
-/// part's LLM call fails → `None` (whole summarization fails; the caller must
-/// keep the history unfolded — a half-empty merge prompt makes the merge model
-/// answer with a "you didn't paste the summaries" complaint, and storing that
-/// complaint as the summary silently amnesiates the covered prefix; this is
-/// the exact production failure found in the legacy session).
-pub(crate) async fn summarize_multipart_owned(
+/// 形态：第一次调用摘要前半（fresh，不带旧摘要）；第二次调用把「前半
+/// 摘要文本 + 后半原文」一起送摘要（旧摘要 UPDATE 语义挂第二次），产出
+/// **单一连贯最终摘要**。共 2 次 LLM 调用，无第三次合并调用（旧
+/// multipart「两批+merge=3 调用」形态退役：恒思考模型 3×46-90s 撞死
+/// 链级 deadline 的生产病灶根除，且级联产物无拼接接缝）。
+///
+/// 级联是串行依赖：第一次失败 = 级联失败（第二次需要第一次的产出，无法
+/// 进行），错误文本原样透传；第二次失败同样透传。两段各约为全量一半体
+/// 积——全量超限而一半装得下的场景正常收敛；一半仍超限 = 模型真实窗口
+/// 支撑不了此对话，诚实失败（调用方按既有失败语义本轮放弃）。
+///
+/// 切分点 = 对半（与旧 multipart 相同）；悬空 tool_calls 剥离/tool 输出
+/// 过滤等 wire 形态由 [`summarize_batch_owned`] 单源保证。
+pub(crate) async fn summarize_cascade_owned(
     system_msg: Option<&LlmMessage>,
     messages: &[&crate::types::ConversationTurn],
     update: &SummaryUpdate<'_>,
@@ -2993,15 +2996,15 @@ pub(crate) async fn summarize_multipart_owned(
     model: &str,
     session_key: &str,
     observer_manager: Option<Arc<nemesis_observer::Manager>>,
-) -> Option<String> {
+) -> Result<String, String> {
     let mid = messages.len() / 2;
     let part1 = &messages[..mid];
     let part2 = &messages[mid..];
 
-    // UPDATE 语义挂在 part2（较新的一半——新增段尾部必在其中，指令里
-    // 的「末尾约 N 条」按 part2 长度钳位）；part1 保持 fresh 常规摘要。
-    // 台账两半都注入：Files/命令台账必须出现在最终合并结果里，不依赖
-    // 分片运气。（旧摘要在 part2 已折叠进其摘要文本，merge 只需合并两段。）
+    // UPDATE 语义挂在第二次调用（较新的一半——新增段尾部必在其中，指令里
+    // 的「末尾约 N 条」按 part2 长度钳位）；第一次保持 fresh 常规摘要。
+    // 台账两半都注入：Files/命令台账必须出现在最终摘要里，不依赖
+    // 分片运气。
     let part1_update = SummaryUpdate {
         existing: "",
         new_segment_turns: 0,
@@ -3014,7 +3017,10 @@ pub(crate) async fn summarize_multipart_owned(
         ledger: update.ledger,
         exec_ledger: update.exec_ledger,
     };
-    let s1 = summarize_batch_owned(
+
+    // 第一次：前半摘要。失败即级联失败（Err 透传——含超限文案时调用方
+    // 不再重试级联：一半都装不下说明窗口真实不够）。
+    let part1_summary = summarize_batch_owned(
         system_msg,
         part1,
         &part1_update,
@@ -3023,93 +3029,37 @@ pub(crate) async fn summarize_multipart_owned(
         session_key,
         observer_manager.clone(),
     )
-    .await;
-    let s2 = summarize_batch_owned(
+    .await?;
+
+    // 第二次：前半摘要 + 后半原文一起送摘要。
+    summarize_batch_with_preamble_owned(
         system_msg,
+        Some(&part1_summary),
         part2,
         &part2_update,
         provider,
         model,
         session_key,
-        observer_manager.clone(),
+        observer_manager,
     )
-    .await;
-
-    let (s1, s2) = match (s1, s2) {
-        (Some(a), Some(b)) => (a, b),
-        (failed, _) => {
-            warn!(
-                "[AgentLoop] multipart summarization aborted: one part failed to summarize ({}); summary NOT produced, history stays unfolded",
-                if failed.is_none() { "part 1" } else { "part 2" }
-            );
-            return None;
-        }
-    };
-
-    // Merge via LLM.：合并指令同样要求七节 schema 输出（合并的是两段
-    // 结构化摘要，产出必须仍是结构化的）。文本真相在 nemesis-prompts（aux）。
-    let merge_prompt = crate::prompt::render_summary_merge_prompt(&s1, &s2);
-
-    let llm_messages = vec![LlmMessage {
-        role: "user".to_string(),
-        content: merge_prompt,
-        tool_calls: None,
-        tool_call_id: None,
-        reasoning_content: None,
-        images: Vec::new(),
-    }];
-
-    let response = emit_observer_events_around_llm(
-        observer_manager.as_ref(),
-        "summarize-multipart-merge",
-        session_key,
-        model,
-        &llm_messages,
-        |max_tokens| {
-            let llm_messages = llm_messages.clone();
-            async move {
-                provider
-                    .chat(
-                        model,
-                        llm_messages,
-                        Some(aux_chat_options(max_tokens)),
-                        vec![],
-                    )
-                    .await
-            }
-        },
-    )
-    .await;
-
-    match response {
-        Some(Ok(resp)) if !resp.content.is_empty() => Some(resp.content),
-        Some(Ok(_)) => {
-            // Empty merge reply: both parts are validated non-empty —
-            // concatenate them instead of losing the coverage.
-            Some(format!("{}\n\n{}", s1, s2))
-        }
-        _ => {
-            // Merge call failed: same fallback — both parts hold real
-            // summaries, so concatenation preserves the information (the
-            // next compaction round will re-fold them into a merged one).
-            warn!(
-                "[AgentLoop] multipart merge LLM call failed; falling back to concatenating the two (validated) part summaries"
-            );
-            Some(format!("{}\n\n{}", s1, s2))
-        }
-    }
+    .await
 }
 
 /// Single-batch summarization (standalone, works in spawned task).
 ///
-/// the request is `[system?,...covered messages (original
+/// the request is `[system?, preamble?, ...covered messages (original
 /// structure), instruction]` — a genuine prefix of the conversation plus the
 /// trailing instruction, replacing the old single bare user message with
-/// `role: content` text concatenation.
+/// `role: content` text concatenation. `preamble`（级联二次摘要形态）:
+/// 分批降级时第一次调用产出的前半摘要文本，作为一条 user 消息插在 system
+/// 之后、原文之前——第二次调用把「前半摘要+后半原文」一起送摘要，产出
+/// 单一连贯最终摘要（全量优先被上下文超限打断时的降级形态，见
+/// [`summarize_prefix_owned`]）。
 ///
-/// Returns `Some` on a non-empty LLM reply; `None` on LLM failure or empty
-/// reply (failure propagates — see the fix note on
-/// `summarize_prefix_owned`).
+/// Returns `Ok` on a non-empty LLM reply; `Err(最后错误文本)` on LLM failure
+/// or empty reply（错误文本透传调用方——全量优先路径据此用
+/// `is_context_overflow` 判别「确定性装不下」触发级联降级；空输出在
+/// [`emit_observer_events_around_llm`] 内已归一为 Err）。
 pub(crate) async fn summarize_batch_owned(
     system_msg: Option<&LlmMessage>,
     batch: &[&crate::types::ConversationTurn],
@@ -3118,10 +3068,44 @@ pub(crate) async fn summarize_batch_owned(
     model: &str,
     session_key: &str,
     observer_manager: Option<Arc<nemesis_observer::Manager>>,
-) -> Option<String> {
-    let mut messages: Vec<LlmMessage> = Vec::with_capacity(batch.len() + 2);
+) -> Result<String, String> {
+    summarize_batch_with_preamble_owned(
+        system_msg,
+        None,
+        batch,
+        update,
+        provider,
+        model,
+        session_key,
+        observer_manager,
+    )
+    .await
+}
+
+/// [`summarize_batch_owned`] 的 preamble 泛化形态（级联二次摘要专用入口）。
+pub(crate) async fn summarize_batch_with_preamble_owned(
+    system_msg: Option<&LlmMessage>,
+    preamble: Option<&str>,
+    batch: &[&crate::types::ConversationTurn],
+    update: &SummaryUpdate<'_>,
+    provider: &dyn LlmProvider,
+    model: &str,
+    session_key: &str,
+    observer_manager: Option<Arc<nemesis_observer::Manager>>,
+) -> Result<String, String> {
+    let mut messages: Vec<LlmMessage> = Vec::with_capacity(batch.len() + 3);
     if let Some(sys) = system_msg {
         messages.push(sys.clone());
+    }
+    if let Some(pre) = preamble {
+        messages.push(LlmMessage {
+            role: "user".to_string(),
+            content: pre.to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            images: Vec::new(),
+        });
     }
     for m in batch {
         let mut msg = conversation_turn_to_llm_message(m);
@@ -3166,25 +3150,29 @@ pub(crate) async fn summarize_batch_owned(
     .await;
 
     match response {
-        Some(Ok(resp)) if !resp.content.is_empty() => Some(resp.content),
+        Some(Ok(resp)) if !resp.content.is_empty() => Ok(resp.content),
         Some(Ok(_)) => {
             // 真模型验证：此臂原为静默 None——thinking 系模型把
             // AUX_SUMMARY_MAX_TOKENS 烧在思考上 → text 空 → 摘要失败不可见，
             // 只剩 multipart abort 的一句间接 warn。响亮失败优于静默失忆。
+            // （emit 层已把空输出归一为 Err，此臂为防御保留——同样以 Err
+            // 透传，错误文本不含 overflow 词表词汇 → 不会误触发级联降级。）
+            let reason =
+                "summarize_batch_owned: LLM returned empty content (thinking-token exhaustion or refusal?)"
+                    .to_string();
             warn!(
-                "[AgentLoop] summarize_batch_owned: LLM returned empty content (thinking-token exhaustion or refusal? budget={} tokens); summary NOT produced, history stays unfolded",
+                "[AgentLoop] {reason} (budget={} tokens); summary NOT produced, history stays unfolded",
                 AUX_SUMMARY_MAX_TOKENS
             );
-            None
+            Err(reason)
         }
         Some(Err(e)) => {
             warn!(
-                "[AgentLoop] summarize_batch_owned LLM call failed (summary NOT produced, history stays unfolded): {}",
-                e
+                "[AgentLoop] summarize_batch_owned LLM call failed (summary NOT produced, history stays unfolded): {e}"
             );
-            None
+            Err(e)
         }
-        None => None,
+        None => Err("summarize_batch_owned: no LLM response produced".to_string()),
     }
 }
 
@@ -3507,7 +3495,7 @@ fn degraded_turn_content(content: &str, clip_chars: usize) -> String {
 /// legacy K_TARGET count fallback), so every
 /// message passed in is meant to be folded into the summary. Keeping a "last N"
 /// here would leave a gap between the summary and the verbatim tail. Reuses the
-/// multipart/batch machinery; merges `existing_summary` (which covers messages
+/// batch machinery; merges `existing_summary` (which covers messages
 /// before this prefix) into the result.
 ///
 /// prefix-reuse: the summary request is built as
@@ -3519,21 +3507,34 @@ fn degraded_turn_content(content: &str, clip_chars: usize) -> String {
 /// shared no prefix with real requests and destroyed structure (tool_calls
 /// flattened to text).
 ///
-/// Returns `Some(summary)` if a non-empty summary was produced, `None`
-/// otherwise. **None 的两种含义都不允许调用方推进 covers_up_to**：
-/// (a) 前缀里没有可摘要的 user/assistant 内容；(b) 摘要 LLM 调用失败
-/// （摘要静默失败修复：此前 batch 失败返回空字符串，multipart
-/// 拿两段空串去 merge，merge 模型回"你没把摘要贴给我"，这段**失败回复**
-/// 被当摘要存进 store、covers 照常推进——被折叠的上下文静默丢失。现在
-/// 失败一路传播为 None，调用方保持原 history 不折叠并 warn。）
+/// Returns `Ok(Some(outcome))` if a non-empty summary was produced,
+/// `Ok(None)` if nothing worth folding (无可摘要内容/增量路径诚实折叠），
+/// `Err(reason)` on LLM failure。**Ok(None)/Err 都不允许调用方推进
+/// covers_up_to**：（a）前缀里没有可摘要的 user/assistant 内容 →
+/// Ok(None)；（b）摘要 LLM 调用失败 → Err（原因文本原样上抛，调用方
+/// 用于失败注记——摘要静默失败修复：此前 batch 失败返回空字符串，
+/// multipart 拿两段空串去 merge，merge 模型回"你没把摘要贴给我"，这段
+/// **失败回复**被当摘要存进 store、covers 照常推进——被折叠的上下文
+/// 静默丢失。现在失败一路传播，调用方保持原 history 不折叠并 warn。）
+///
+/// **全量路径形态（2026-12-18 改造）**：恒先发一次**单请求全量摘要**
+/// （prefix_reuse=true → 结构化 batch；false → bare 拼接旧形态）；仅当
+/// 错误被 [`nemesis_utils::llm_error_class::is_context_overflow`] 判定为
+/// 「上下文超限」（设置线 ≠ LLM 真实窗口，超线不代表装不下——能不能
+/// 行只有发一次才知道）才降级[`summarize_cascade_owned`] 级联二次摘要
+/// （前半 fresh 摘要 + 前半摘要文本与后半原文合并再摘，2 次调用，单一
+/// 连贯产物）。其他失败（超时/网络/空输出）不降级——内层
+/// with_one_retry/空输出升档已重试过，仍失败则原文本上抛本轮放弃
+/// （服务器忙/网络断时拆两半发照样失败，还多烧调用）。旧「>10 条前置
+/// 分批 3 调用」形态删除。
 ///
 /// per-model switch: `prefix_reuse == false` falls back to the
 /// pre shape (`summarize_bare_concat_owned`) — per-model config
 /// `summarizer_prefix_reuse: false`, for cheap summarizer models that break
 /// the assumed warm KV prefix. Default (true) keeps the prefix-reuse shape.
 ///
-/// `grounding = true`（F3，层解耦重构）强制走全前缀路径（现行
-/// batch/multipart/merge 形态，字节不变）——增量链每
+/// `grounding = true`（F3，层解耦重构）强制走全前缀路径（现行 batch
+/// 形态，字节不变）——增量链每
 /// [`COMPACT_GROUNDING_EVERY_ADOPTIONS`] 次采纳后的定期校准轮。
 /// `grounding = false` 且 existing 摘要非空且确有新增切片
 /// （`new_segment_turns > 0`）时走**增量 UPDATE 链**：只摘新增切片
@@ -3551,9 +3552,9 @@ fn degraded_turn_content(content: &str, clip_chars: usize) -> String {
 /// 注记截断——上游对大请求 hang 的兜底形态（G1 事故：88K 字符段恒死，
 /// 降级后请求体积有界）。
 ///
-/// 调用代价：正常采纳 1 次（原全前缀路径恒 3 次），grounding 轮 3 次；
-/// 旧摘要膨胀挤压段预算时 +1 次自压（深度 1，见
-/// [`compress_existing_summary_owned`]）。
+/// 调用代价：正常采纳 1 次；全量路径常态 1 次（单请求全量），确定性
+/// 超限才降级 +2 次（级联二次摘要）；旧摘要膨胀挤压段预算时 +1 次自压
+/// （深度 1，见 [`compress_existing_summary_owned`]）。
 pub(crate) async fn summarize_prefix_owned(
     messages: &[&crate::types::ConversationTurn],
     existing_summary: &str,
@@ -3566,7 +3567,7 @@ pub(crate) async fn summarize_prefix_owned(
     model: &str,
     session_key: &str,
     observer_manager: Option<Arc<nemesis_observer::Manager>>,
-) -> Option<SummarizeOutcome> {
+) -> Result<Option<SummarizeOutcome>, String> {
     // 文件操作台账——对传入的完整前缀聚合（调用方传的是
     // history[..new_c]，旧摘要已覆盖段天然在内 → 台账随迭代累积）。
     // 增量路径同样用全前缀台账（指令里带全量，模型把增量并入 Files 节；
@@ -3600,10 +3601,10 @@ pub(crate) async fn summarize_prefix_owned(
             // 同谓词）保证增量切片必有 valid 消息——到这里只可能是 force
             // 路径撞上全 tool 切片。tool 往返本就不进摘要窗口（batch 路径
             // 同款过滤），携带旧摘要原样前进 covers = 零调用诚实折叠。
-            return Some(SummarizeOutcome {
+            return Ok(Some(SummarizeOutcome {
                 summary: existing_summary.to_string(),
                 consumed: slice.len(),
-            });
+            }));
         }
 
         // 段预算基线：先按全部 valid 构造一次 UPDATE 指令，测得指令骨架
@@ -3631,14 +3632,22 @@ pub(crate) async fn summarize_prefix_owned(
                 instruction_tokens,
                 COMPACT_INCREMENT_SEG_MAX_TOKENS
             );
-            let shrunk = compress_existing_summary_owned(
+            let shrunk = match compress_existing_summary_owned(
                 existing_summary,
                 provider,
                 model,
                 session_key,
                 observer_manager.clone(),
             )
-            .await?;
+            .await
+            {
+                Some(s) => s,
+                None => {
+                    // 自压失败（内部已 warn）——旧 `?` 传播语义保持：本轮
+                    // 放弃，无失败原因上抛（调用方按「未产出」处理）。
+                    return Ok(None);
+                }
+            };
             instruction = build_summary_instruction(&SummaryUpdate {
                 existing: &shrunk,
                 new_segment_turns: valid.len(),
@@ -3650,7 +3659,7 @@ pub(crate) async fn summarize_prefix_owned(
                 // 自压后骨架仍过半（病态：巨型台账/压缩产长文）——诚实
                 // 放弃本轮，不硬发超预算请求。
                 warn!(target: "compact", "旧摘要自压后骨架仍占段预算过半，增量压缩本轮放弃");
-                return None;
+                return Ok(None);
             }
             compressed = Some(shrunk);
         }
@@ -3689,7 +3698,7 @@ pub(crate) async fn summarize_prefix_owned(
             seg.clone()
         };
 
-        let running = summarize_bare_concat_owned(
+        let running = match summarize_bare_concat_owned(
             "summarize-increment",
             &seg_refs,
             &SummaryUpdate {
@@ -3703,15 +3712,23 @@ pub(crate) async fn summarize_prefix_owned(
             session_key,
             observer_manager,
         )
-        .await?;
+        .await
+        {
+            Ok(r) => r,
+            Err(reason) => {
+                // 增量段 LLM 失败——原因透传（内层 with_one_retry/升档已
+                // 重试过；错误文本供调用方失败注记）。
+                return Err(reason);
+            }
+        };
         let folded = finalize_summary_text(&running, &ledger, &exec, omitted);
         if folded.is_empty() {
-            return None;
+            return Ok(None);
         }
-        return Some(SummarizeOutcome {
+        return Ok(Some(SummarizeOutcome {
             summary: folded,
             consumed: slice_start + consumed_end_idx,
-        });
+        }));
     }
 
     // Oversized message guard.
@@ -3731,7 +3748,7 @@ pub(crate) async fn summarize_prefix_owned(
     }
 
     if valid_messages.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let update = SummaryUpdate {
@@ -3741,7 +3758,21 @@ pub(crate) async fn summarize_prefix_owned(
         exec_ledger: &exec,
     };
 
-    let final_summary = if !prefix_reuse {
+    // the system prompt anchoring the prefix. `messages` is
+    // history[..new_c]; history[0] is the system turn — include it verbatim
+    // (WITHOUT the summary block the main loop appends: that would leak the
+    // old summary into the prefix and change it between rounds)。全量
+    // 优先/级联降级两形态共用。
+    let system_msg: Option<LlmMessage> = messages
+        .first()
+        .filter(|m| m.role == "system")
+        .map(|m| conversation_turn_to_llm_message(m));
+
+    // 全量优先：恒先走单请求（prefix_reuse=true → 结构化 batch；false →
+    // bare 拼接旧形态）。旧「>10 条前置分批」删除——设置线 ≠ LLM 真实
+    // 窗口，超线不代表装不下，全量能不能行只有发一次才知道（三方实现同
+    // 款形态：单请求全量，真实超窗才降级）。
+    let first_attempt = if !prefix_reuse {
         // old shape — single bare user message, no structure.
         summarize_bare_concat_owned(
             "summarize-bare-concat",
@@ -3750,21 +3781,38 @@ pub(crate) async fn summarize_prefix_owned(
             provider,
             model,
             session_key,
-            observer_manager,
+            observer_manager.clone(),
         )
         .await
     } else {
-        // the system prompt anchoring the prefix. `messages` is
-        // history[..new_c]; history[0] is the system turn — include it verbatim
-        // (WITHOUT the summary block the main loop appends: that would leak the
-        // old summary into the prefix and change it between rounds).
-        let system_msg: Option<LlmMessage> = messages
-            .first()
-            .filter(|m| m.role == "system")
-            .map(|m| conversation_turn_to_llm_message(m));
+        summarize_batch_owned(
+            system_msg.as_ref(),
+            &valid_messages,
+            &update,
+            provider,
+            model,
+            session_key,
+            observer_manager.clone(),
+        )
+        .await
+    };
 
-        if valid_messages.len() > 10 {
-            summarize_multipart_owned(
+    // 失败分类（确定性降级）：仅「上下文超限」类错误（is_context_overflow
+    // 单一真相源词表）才降级级联二次摘要；超时/网络/空输出等先在内层
+    // with_one_retry/升档重试过，仍失败则本轮放弃（不降级——服务器忙/
+    // 网络断时拆两半发照样失败，还多烧调用）。
+    let final_summary = match first_attempt {
+        Ok(s) => s,
+        Err(reason) => {
+            if !nemesis_utils::llm_error_class::is_context_overflow(&reason) {
+                return Err(reason);
+            }
+            warn!(
+                "[AgentLoop] 全量摘要上下文超限（{}）；降级级联二次摘要（前半摘要 + 后半原文，2 次调用）for {}",
+                truncate_reason_for_note(&reason),
+                session_key
+            );
+            match summarize_cascade_owned(
                 system_msg.as_ref(),
                 &valid_messages,
                 &update,
@@ -3774,29 +3822,42 @@ pub(crate) async fn summarize_prefix_owned(
                 observer_manager,
             )
             .await
-        } else {
-            summarize_batch_owned(
-                system_msg.as_ref(),
-                &valid_messages,
-                &update,
-                provider,
-                model,
-                session_key,
-                observer_manager,
-            )
-            .await
+            {
+                Ok(s) => s,
+                Err(cascade_reason) => {
+                    warn!(
+                        "[AgentLoop] 级联二次摘要也失败（{}）；summary NOT produced, history stays unfolded",
+                        truncate_reason_for_note(&cascade_reason)
+                    );
+                    return Err(cascade_reason);
+                }
+            }
         }
     };
 
-    // 收尾：schema 解析/回退 + 省略注记 + 台账节（单点，batch 与
-    // multipart 两条路径共用同一收尾，不会漂移）。全量路径的消费边界 =
+    // 收尾：schema 解析/回退 + 省略注记 + 台账节（单点，全量/级联两条
+    // 路径共用同一收尾，不会漂移）。全量路径的消费边界 =
     // 整个 messages（covers 推进到 new_c 原值；tool_safe 幂等复核在调用方）。
-    final_summary
-        .map(|s| SummarizeOutcome {
-            summary: finalize_summary_text(&s, &ledger, &exec, omitted),
-            consumed: messages.len(),
-        })
-        .filter(|out| !out.summary.is_empty())
+    let folded = finalize_summary_text(&final_summary, &ledger, &exec, omitted);
+    if folded.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(SummarizeOutcome {
+        summary: folded,
+        consumed: messages.len(),
+    }))
+}
+
+/// 失败原因注记截断（用户面文案安全阀）：超限/provider 错误原文可能带
+/// 长尾（请求体片段、URL 等），注记与 warn 里钳到 200 字符。
+pub(crate) fn truncate_reason_for_note(reason: &str) -> String {
+    const NOTE_REASON_CAP: usize = 200;
+    if reason.chars().count() <= NOTE_REASON_CAP {
+        reason.to_string()
+    } else {
+        let clipped: String = reason.chars().take(NOTE_REASON_CAP).collect();
+        format!("{clipped}…")
+    }
 }
 
 // ---------------------------------------------------------------------------

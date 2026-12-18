@@ -665,11 +665,12 @@ fn default_compact_keep_recent_tokens() -> i64 {
     DEFAULT_COMPACT_KEEP_RECENT_TOKENS
 }
 
-/// （2026-12-11 上下文压缩根本重构 F4）压缩链级 deadline 缺省（秒）。
-/// 单次摘要调用的内层界是 agent 侧 `AUX_SUMMARY_TIMEOUT`（300s）；本键
-/// 约束**整条链**（multipart 两段+merge、增量两段顺序链）的总墙钟——
-/// 压缩不该有把轮子 inline 绑死十几分钟的权力（BUG-20261211-023 直接
-/// 死因）。
+/// （2026-12-11 上下文压缩根本重构 F4；**2026-12-18 运行时退役**）压缩链
+/// 级 deadline 缺省（秒）。曾约束**整条摘要链**的总墙钟（BUG-20261211-023
+/// 直接死因封堵）；2026-12-18 压缩形态改造（全量优先+确定性超限降级级联，
+/// 恒思考模型 3×46-90s 撞死 180s 链上界的生产病灶根除）后**无运行时消费
+/// 点**——typed 字段与解析函数保留仅为止：旧配置含此键时 typed save
+/// round-trip 不丢键（兼容零漂移），键不再有任何行为效果。勿新增消费点。
 pub const DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS: i64 = 180;
 
 /// [`DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS`] 的 serde 缺省函数形态。
@@ -679,6 +680,10 @@ fn default_compact_chain_timeout_secs() -> i64 {
 
 /// raw config JSON 读取 `agents.defaults.compact_chain_timeout_secs`
 /// （压缩链级 deadline，秒）。
+///
+/// **2026-12-18 运行时退役**：键已无行为效果（见
+/// [`DEFAULT_COMPACT_CHAIN_TIMEOUT_SECS`] 注记），函数保留供 typed 契约
+/// 测试与旧键兼容性验证；勿新增运行时消费点。语义描述以下为历史口径。
 ///
 /// 与 [`resolve_compact_keep_recent_tokens`] 同模式——AgentLoop compact
 /// 域 fresh-read raw JSON，键路径与缺省值必须和 typed 字段单源，这里就是

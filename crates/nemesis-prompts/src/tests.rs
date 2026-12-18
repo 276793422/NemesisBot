@@ -203,7 +203,7 @@ fn summary_schema_suffix_lists_all_sections() {
 #[test]
 fn summary_identifier_preservation_rule_reaches_all_summary_paths() {
     // 契约：标识符保全规则必须经由共享后缀抵达全部三路摘要调用
-    //（首次全量 / UPDATE 迭代 / multipart 合并）——分支摘要走
+    //（首次全量 / UPDATE 迭代 / 旧摘要自压收缩）——分支摘要走
     // render_summary_schema_suffix 本体，由上一用例覆盖。
     let marker = "逐字保留";
     for (name, text) in [
@@ -216,8 +216,8 @@ fn summary_identifier_preservation_rule_reaches_all_summary_paths() {
             aux::render_summary_instruction(Some("旧摘要"), 3, &[], &[]).into_boxed_str(),
         ),
         (
-            "merge",
-            aux::render_summary_merge_prompt("一", "二").into_boxed_str(),
+            "compress",
+            aux::render_summary_compress_prompt("旧摘要").into_boxed_str(),
         ),
     ] {
         assert!(text.contains(marker), "{name} 路径缺标识符保全规则");
@@ -296,23 +296,6 @@ fn summary_instruction_carries_exec_ledger_lines() {
     let f = both.find(aux::FILE_LEDGER_HEADING).unwrap();
     let e = both.find(aux::EXEC_LEDGER_HEADING).unwrap();
     assert!(f < e, "文件台账先于命令台账");
-}
-
-#[test]
-fn summary_merge_prompt_orders_parts_and_appends_schema() {
-    let m = aux::render_summary_merge_prompt("AAA", "BBB");
-    let a = m.find("1: AAA").expect("摘要一号位");
-    let b = m.find("2: BBB").expect("摘要二号位");
-    assert!(a < b, "摘要一必须先于摘要二");
-    assert!(
-        m.contains("Merge these two conversation summaries"),
-        "合并引导句"
-    );
-    assert!(m.contains("\n## Goal"), "合并产出仍须七节结构化");
-    assert!(
-        m.contains("内容简明扼要"),
-        "与单段指令共用的输出格式句（漂移归一）"
-    );
 }
 
 #[test]

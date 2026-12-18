@@ -1631,7 +1631,7 @@ async fn summarize_bare_concat_owned_error_arm() {
         None,
     )
     .await;
-    assert!(out.is_none(), "failed summary must yield None");
+    assert!(out.is_err(), "failed summary must yield Err");
 }
 
 /// maybe_update_summary 的 compaction stuck 计数（2882-2894）：预置
@@ -2095,8 +2095,8 @@ fn big_history_store(
     let mut turns = vec![turn("system", "sys prompt")];
     let body = "z".repeat(2400);
     // 50 条 × 2400 字符（2400/4 = 600 tok/条）≈ 30k tokens：超过 summarize
-    // 阈值（32k 窗 × 75% = 24k）；50 条 >10 → multipart（2 批 + 1 合并 =
-    // 3 次调用），provider 队列恰好备 3 份——条数再多会把队列烧穿。
+    // 阈值（32k 窗 × 75% = 24k）；50 条 >10 也走全量单请求（2026-12-18
+    // 全量优先改造——分批只是超限备选），provider 队列备 1 份摘要即可。
     for i in 0..50 {
         turns.push(turn(if i % 2 == 0 { "user" } else { "assistant" }, &body));
     }
@@ -2129,11 +2129,9 @@ async fn bus_flow_summary_success_notice_and_persist() {
     let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
     let mut agent_loop = AgentLoop::new_bus(
         Box::new(MockLlmProvider::new(vec![
-            // 轮顶压力闸：压缩先行——摘要路 3 次调用（2 批 + 1 合并）先消费
-            // 队列前三份；主轮答复拿最后一份 "final ok"（turn 末尾部已落
-            // 阈值之下，不再有第二次压缩调用）。
-            resp("S9 SUMMARY TEXT"),
-            resp("S9 SUMMARY TEXT"),
+            // 轮顶压力闸：压缩先行——全量单请求 1 次调用消费队列第一份；
+            // 主轮答复拿第二份 "final ok"（turn 末尾部已落阈值之下，不再有
+            // 第二次压缩调用）。
             resp("S9 SUMMARY TEXT"),
             resp("final ok"),
         ])),
