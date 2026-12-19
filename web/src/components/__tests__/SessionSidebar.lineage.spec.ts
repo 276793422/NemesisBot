@@ -28,6 +28,7 @@ vi.mock('../../composables/useChatApi', () => ({
 }))
 
 import SessionSidebar from '../SessionSidebar.vue'
+import { clickMenuItem as clickMenuItemShared, findMenuItem } from './sessionMenu'
 
 beforeEach(() => {
   setActivePinia(createPinia())
@@ -97,16 +98,16 @@ describe('SessionSidebar WS9 谱系树缩进排序', () => {
 
     // 分支会话菜单有「脱离父分支」，点击 → confirm + detach + 列表刷新。
     await childRow.find('.row-more').trigger('click')
-    const detachBtn = w.findAll('.menu-item').find(b => b.text().includes('脱离父分支'))
+    const detachBtn = findMenuItem('脱离父分支')
     expect(detachBtn).toBeTruthy()
-    await detachBtn!.trigger('click')
+    await clickMenuItemShared('脱离父分支')
     await flushPromises()
     expect(detachMock).toHaveBeenCalledWith('child')
 
     // 根会话（无 parent）菜单里没有该项。
     const rootRowAfter = w.findAll('.session-item').find(r => r.text().includes('根会话'))!
     await rootRowAfter.find('.row-more').trigger('click')
-    const rootDetach = w.findAll('.menu-item').find(b => b.text().includes('脱离父分支'))
+    const rootDetach = findMenuItem('脱离父分支')
     expect(rootDetach).toBeUndefined()
     vi.unstubAllGlobals()
     w.unmount()
@@ -141,8 +142,8 @@ describe('SessionSidebar 会话信息弹窗「谱系」节', () => {
     // 打开行菜单 → 会话信息。
     const childRow = w.findAll('.session-item').find(r => r.text().includes('子会话标题'))!
     await childRow.find('.row-more').trigger('click')
-    const infoBtn = w.findAll('.menu-item').find(b => b.text().includes('会话信息'))!
-    await infoBtn.trigger('click')
+    expect(findMenuItem('会话信息')).toBeTruthy()
+    await clickMenuItemShared('会话信息')
     await flushPromises()
 
     const box = w.find('.info-box')
@@ -166,8 +167,8 @@ describe('SessionSidebar 会话信息弹窗「谱系」节', () => {
     const w = await mountWith([{ id: 'plain', firstMessage: '普通会话' }])
     const row = w.findAll('.session-item')[0]
     await row.find('.row-more').trigger('click')
-    const infoBtn = w.findAll('.menu-item').find(b => b.text().includes('会话信息'))!
-    await infoBtn.trigger('click')
+    expect(findMenuItem('会话信息')).toBeTruthy()
+    await clickMenuItemShared('会话信息')
     await flushPromises()
 
     const box = w.find('.info-box')

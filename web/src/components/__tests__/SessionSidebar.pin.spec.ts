@@ -27,6 +27,7 @@ vi.mock('../../composables/useChatApi', () => ({
 
 import SessionSidebar from '../SessionSidebar.vue'
 import { reloadSessionGroupingFromStorage } from '../../utils/sessionGrouping'
+import { clickMenuItem as clickMenuItemShared } from './sessionMenu'
 
 const PIN_KEY = 'nb_pinned_sessions'
 const listMock = vi.fn()
@@ -57,13 +58,10 @@ async function openRowMenu(w: any, idx: number) {
   await w.findAll('.session-item')[idx].find('.row-more').trigger('click')
 }
 
-/** 在（当前打开的）行菜单里点指定文案的条目。 */
-async function clickMenuItem(w: any, text: string) {
-  const item = w
-    .findAll('.row-menu .menu-item')
-    .find((b: any) => b.text().includes(text))
-  expect(item, `menu item "${text}" must exist`).toBeTruthy()
-  await item.trigger('click')
+/** 在（当前打开的）行菜单里点指定文案的条目。菜单 Teleport 在 body——
+ *  经共享抓手从真 document 取。 */
+async function clickMenuItem(_w: any, text: string) {
+  await clickMenuItemShared(text)
 }
 
 describe('SessionSidebar pin（行菜单入口）', () => {

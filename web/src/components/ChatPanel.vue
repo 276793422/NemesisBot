@@ -55,6 +55,7 @@ import { fmtCost } from '../composables/useUsageFormat'
 import { useStickToBottom } from '../composables/useStickToBottom'
 import { escapeHtml, renderMarkdownHtml } from '../utils/markdown'
 import { planRegenerate, type RegenPlan } from '../utils/regenerate'
+import { MENU_ICON } from '../utils/sessionMenu'
 import hljs from 'highlight.js/lib/core'
 import javascript from 'highlight.js/lib/languages/javascript'
 import typescript from 'highlight.js/lib/languages/typescript'
@@ -2439,26 +2440,32 @@ function rewindActions(msg: ChatMessage) {
   if (!isDefaultChat.value) return []
   if (msg.role !== 'user' && msg.role !== 'assistant') return []
   if (msg.rowIndex === undefined) return []
-  const acts: { label: string; title: string; run: () => void }[] = []
+  // 图标走 MENU_ICON 16px 槽（单一真相源 utils/sessionMenu.ts）——项内不再
+  // 内嵌 glyph 前缀（↻/⏪/⑂ 各自渲染宽度不一，文字起点对不齐，2026-12-20）。
+  const acts: { icon: string; label: string; title: string; run: () => void }[] = []
   if (msg.role === 'user') {
     acts.push({
-      label: '↻ 重新生成',
+      icon: MENU_ICON.regenerate,
+      label: '重新生成',
       title: '回退到提问前并重新回答（其后对话一并移除，文件回滚）',
       run: () => doRegenerate(msg),
     })
     acts.push({
-      label: '⏪ 撤销此问',
+      icon: MENU_ICON.rewind,
+      label: '撤销此问',
       title: '删除本轮提问与回复（文件改动尽力回滚；其后对话一并移除）',
       run: () => doDeleteTurn(msg),
     })
   } else {
     acts.push({
-      label: '↻ 重新生成',
+      icon: MENU_ICON.regenerate,
+      label: '重新生成',
       title: '撤掉这条回复并重新回答（其后对话一并移除，文件回滚）',
       run: () => doRegenerate(msg),
     })
     acts.push({
-      label: '⏪ 删除整轮',
+      icon: MENU_ICON.rewind,
+      label: '删除整轮',
       title: '删除本轮提问与回复（文件改动尽力回滚；其后对话一并移除）',
       run: () => doDeleteTurn(msg),
     })
@@ -2469,8 +2476,9 @@ function rewindActions(msg: ChatMessage) {
 // ---------------------------------------------------------------------------
 // 2026-11-12 会话分叉入口（PLAN 234 批次 5）：message-time 的回退按钮组收编
 // 为「⋯」三点菜单——rewind 两项原样入列（语义/非末轮确认护栏零变化），
-// assistant 行追加「⑂ 从此分叉」直达 fork（不开弹窗，分叉入口只在回复
-// 消息上）。与全局右键菜单互斥单开：本菜单打开先关右键菜单；右键方向由
+// assistant 行追加「从此分叉」直达 fork（不开弹窗，分叉入口只在回复
+// 消息上）。菜单项图标走 MENU_ICON 16px 槽（2026-12-20，去 glyph 前缀）。
+// 与全局右键菜单互斥单开：本菜单打开先关右键菜单；右键方向由
 // registerCloser 登记（useContextMenu 事件开头统一回调）。
 // ---------------------------------------------------------------------------
 
@@ -2505,11 +2513,12 @@ function toggleMsgMenu(msg: ChatMessage, e: MouseEvent) {
 /** 「⋯」菜单项：rewind 组沿用 rewindActions（含 isDefaultChat/行号守卫，
  *  非默认聊天模块触发钮整个不渲染）+ assistant 行追加「从此分叉」。 */
 function msgMenuActions(msg: ChatMessage) {
-  const acts: { label: string; title: string; disabled?: boolean; run: () => void }[] =
+  const acts: { icon: string; label: string; title: string; disabled?: boolean; run: () => void }[] =
     rewindActions(msg)
   if (msg.role === 'assistant') {
     acts.push({
-      label: '⑂ 从此分叉',
+      icon: MENU_ICON.fork,
+      label: '从此分叉',
       title: '以这条回复为界复制出新会话（会话资产/记忆随分叉复制）',
       disabled: forkingFrom.value,
       run: () => void doForkFrom(msg),
@@ -4513,7 +4522,7 @@ onUnmounted(() => {
             <span v-if="concurrencyBadge(msg)" class="badge concurrency-badge" :class="concurrencyBadge(msg)!.cls">{{ concurrencyBadge(msg)!.label }}</span>
             <!-- 2026-11-12 会话分叉入口（PLAN 234）：回退按钮组收编为「⋯」
                  三点菜单（rewind 项语义/确认护栏零变化 + assistant 行
-                 「⑂ 从此分叉」直达 fork）。菜单本体 Teleport to body
+                 「从此分叉」直达 fork）。菜单本体 Teleport to body
                  （fixed 定位不受消息气泡 overflow 裁剪影响）；与全局右键
                  菜单互斥单开。 -->
             <span v-if="rewindActions(msg).length" class="msg-actions">
@@ -4546,7 +4555,8 @@ onUnmounted(() => {
                       :disabled="rewinding || a.disabled"
                       @click="runMsgMenuAction(a)"
                     >
-                      {{ a.label }}
+                      <svg class="msg-menu-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="a.icon" /></svg>
+                      <span class="msg-menu-label">{{ a.label }}</span>
                     </button>
                   </div>
                 </template>
@@ -6099,6 +6109,16 @@ onUnmounted(() => {
   cursor: pointer;
   border-radius: 4px;
   white-space: nowrap;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+/* 16px 固定图标槽 + 8px 间距：文字起点恒定（与侧栏菜单同款对齐纪律）。 */
+.msg-menu-icon {
+  flex: 0 0 16px;
+}
+.msg-menu-item:disabled .msg-menu-icon {
+  opacity: 0.45;
 }
 .msg-menu-item:hover:not(:disabled) {
   background: var(--bg-primary, rgba(0, 0, 0, 0.05));

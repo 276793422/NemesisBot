@@ -48,6 +48,7 @@ import SessionSidebar from '../SessionSidebar.vue'
 import { reloadSessionGroupingFromStorage } from '../../utils/sessionGrouping'
 import SessionChangesPanel from '../logs/SessionChangesPanel.vue'
 import { useSessionStore } from '../../stores/session'
+import { clickMenuItem as clickMenuItemShared } from './sessionMenu'
 
 function sess(id: string, over: Record<string, unknown> = {}) {
   return {
@@ -86,12 +87,12 @@ async function mountWith(sessions: any[], projects: any[] = []) {
   return w
 }
 
-/** 打开指定会话的「变更对比」弹窗（行菜单 → 菜单项）。 */
+/** 打开指定会话的「变更对比」弹窗（行菜单 → 菜单项）。菜单 Teleport 在
+ *  body——经共享抓手从真 document 取。 */
 async function openChangesFor(w: any, id: string) {
   const row = w.find(`.session-item[data-session-id="${id}"]`)
   await row.find('.row-more').trigger('click')
-  const item = w.findAll('.row-menu .menu-item').find((b: any) => b.text().includes('变更对比'))!
-  await item.trigger('click')
+  await clickMenuItemShared('变更对比')
   await flushPromises()
 }
 
@@ -166,29 +167,26 @@ describe('SessionSidebar 变更对比在飞围栏（BUG-20261106-029）', () => 
 describe('SessionSidebar 行操作失败反馈（BUG-20261106-029 横向）', () => {
   it('删除失败：error toast 且 pin 不丢、会话行保留；成功后 pin 才清', async () => {
     const w = await mountWith([sess('a1')])
-    const menuItems = async (w: any) => {
+    const clickItem = async (text: string) => {
       await w.find('.session-item[data-session-id="a1"] .row-more').trigger('click')
-      return w.findAll('.row-menu .menu-item')
+      await clickMenuItemShared(text)
     }
 
     // 先置顶
-    let items = await menuItems(w)
-    await items.find((b: any) => b.text().includes('置顶'))!.trigger('click')
+    await clickItem('置顶')
     await flushPromises()
     expect(JSON.parse(localStorage.getItem('nb_pinned_sessions') || '[]')).toContain('a1')
 
     // 删除失败：store.remove 吞错返回 false → toast + pin 保留
     deleteMock.mockRejectedValueOnce(new Error('backend down'))
-    items = await menuItems(w)
-    await items.find((b: any) => b.text().includes('删除会话'))!.trigger('click')
+    await clickItem('删除会话')
     await flushPromises()
     expect(useToast().toasts.some(t => t.type === 'error' && t.message.includes('删除会话失败'))).toBe(true)
     expect(JSON.parse(localStorage.getItem('nb_pinned_sessions') || '[]')).toContain('a1')
     expect(w.find('.session-item[data-session-id="a1"]').exists()).toBe(true)
 
     // 删除成功：pin 才清
-    items = await menuItems(w)
-    await items.find((b: any) => b.text().includes('删除会话'))!.trigger('click')
+    await clickItem('删除会话')
     await flushPromises()
     expect(JSON.parse(localStorage.getItem('nb_pinned_sessions') || '[]')).not.toContain('a1')
     expect(w.find('.session-item[data-session-id="a1"]').exists()).toBe(false)
@@ -196,21 +194,19 @@ describe('SessionSidebar 行操作失败反馈（BUG-20261106-029 横向）', ()
 
   it('重命名失败：error toast；成功：无 error 且行标题更新', async () => {
     const w = await mountWith([sess('a1')])
-    const openMenu = async () => {
+    const clickItem = async (text: string) => {
       await w.find('.session-item[data-session-id="a1"] .row-more').trigger('click')
-      return w.findAll('.row-menu .menu-item')
+      await clickMenuItemShared(text)
     }
 
     renameMock.mockRejectedValueOnce(new Error('backend down'))
-    let items = await openMenu()
-    await items.find((b: any) => b.text().includes('重命名'))!.trigger('click')
+    await clickItem('重命名')
     await flushPromises()
     expect(useToast().toasts.some(t => t.type === 'error' && t.message.includes('重命名失败'))).toBe(true)
 
     // 成功臂前清掉失败臂残留的 toast（error 时长 6s，真实 timer 不跨臂过期）
     useToast().toasts.splice(0)
-    items = await openMenu()
-    await items.find((b: any) => b.text().includes('重命名'))!.trigger('click')
+    await clickItem('重命名')
     await flushPromises()
     expect(useToast().toasts.filter(t => t.type === 'error').length).toBe(0)
     expect(w.find('.session-item[data-session-id="a1"]').text()).toContain('改名')
@@ -219,9 +215,8 @@ describe('SessionSidebar 行操作失败反馈（BUG-20261106-029 横向）', ()
   it('清空失败：error toast（confirm 通过、api.clear 拒绝）', async () => {
     const w = await mountWith([sess('a1')])
     await w.find('.session-item[data-session-id="a1"] .row-more').trigger('click')
-    const items = w.findAll('.row-menu .menu-item')
     clearMock.mockRejectedValueOnce(new Error('backend down'))
-    await items.find((b: any) => b.text().includes('清空消息'))!.trigger('click')
+    await clickMenuItemShared('清空消息')
     await flushPromises()
     expect(useToast().toasts.some(t => t.type === 'error' && t.message.includes('清空失败'))).toBe(true)
   })
