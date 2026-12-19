@@ -232,9 +232,11 @@ func (m *SuperLLM) Process(messages []Message) string {
 		}
 	}
 
-	// 默认兜底：testai-2.0 语义——最后一条消息内容原样返回。
+	// 默认兜底：testai-2.0 语义——最后一条业务消息内容原样返回。
+	// BUG-20261220-007：与 2.0 同用 LastBusinessMessage（F1 快照恒尾，
+	// 裸尾取值会把快照帧当回复——对拍门禁 TestEchoParity 快照尾用例钉）。
 	if len(msgs) > 0 {
-		return msgs[len(msgs)-1].Content
+		return LastBusinessMessage(msgs).Content
 	}
 	return ""
 }

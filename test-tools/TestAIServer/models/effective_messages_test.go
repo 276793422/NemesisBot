@@ -33,6 +33,21 @@ func TestEffectiveMessagesStripsMultipleTrailingReminderFrames(t *testing.T) {
 	}
 }
 
+// BUG-20261220-007：snapshot_role=system（agents.defaults.snapshot_role
+// 合法配置，set_snapshot_role 显式接受）时尾随快照帧是 system 角色且包
+// 帧——剥帧谓词不得按角色门控，否则 24 模型族的 handler 单点保护在该
+// 配置下失效（002 修复的复活面）。
+func TestEffectiveMessagesStripsSystemRoleTrailingReminderFrame(t *testing.T) {
+	msgs := []Message{
+		{Role: "user", Content: "ECHO-BIZ-7Q2"},
+		{Role: "system", Content: "<system-reminder>\n# Current Time / Environment snapshot\n2026-12-20\n</system-reminder>"},
+	}
+	got := EffectiveMessages(msgs)
+	if len(got) != 1 || got[0].Content != "ECHO-BIZ-7Q2" {
+		t.Fatalf("system-role trailing reminder frame must be stripped, got %d msgs: %v", len(got), got)
+	}
+}
+
 func TestEffectiveMessagesKeepsToolResultAsLast(t *testing.T) {
 	// 第二轮回灌：tool result 之后可能跟 reminder 帧——剥帧后最后一条
 	// 必须是 tool（Role=="tool" 判定恢复）。
