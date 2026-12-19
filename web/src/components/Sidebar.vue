@@ -289,12 +289,42 @@ const sigBadge = computed(() => {
   return { color: 'warn', label: '签名验证异常' }
 })
 
+// 悬浮提示人话化（2026-12-20）：原样透传后端枚举（模式: warn / 启动自验:
+// Valid / 签名者: 64hex）对用户不可读——改两张映射表译成中文结论句；指纹
+// 一行整个不进悬浮提示（用户看不懂，完整技术口径落关于页【关于】TAB 底部
+// 「签名验证详情」）。off/降级态后端 detail 本就是中文，直接沿用。
+const SIG_MODE_HUMAN: Record<string, string> = {
+  enforce: '强制——签名异常时拒绝启动',
+  warn: '仅告警——签名异常时继续运行并记录告警',
+  off: '关闭——不做签名验证',
+}
+const SIG_RESULT_HUMAN: Record<string, string> = {
+  Valid: '程序文件完整，与发布签名一致',
+  Tampered: '程序文件与签名不符，可能已被篡改',
+  NoSignature: '程序未带签名',
+  SignatureInvalid: '签名无效（密码学校验不通过）',
+  UnsupportedVersion: '签名版本不受支持',
+  Malformed: '签名格式损坏',
+  Untrusted: '签名链不在信任锚下（签名者不受信任）',
+  Revoked: '签名已被吊销',
+  Expired: '签名证书已过期',
+}
+
 const sigTitle = computed(() => {
-  const parts = [`模式: ${sigMode.value}${sigLocked.value ? '（锁定版，config 不可关）' : ''}`]
-  if (sigResult.value) parts.push(`启动自验: ${sigResult.value}`)
-  if (sigKeyFp.value) parts.push(`签名者: ${sigKeyFp.value}`)
-  if (sigDetail.value) parts.push(sigDetail.value)
-  return parts.join('\n')
+  const modeHuman = SIG_MODE_HUMAN[sigMode.value] ?? sigMode.value
+  const lockedNote = sigLocked.value ? '；锁定版构建，模式由出厂固定' : ''
+  if (!sigResult.value) {
+    // off / 无锚降级：后端 detail 已是中文结论（跳过原因/降级原因）。
+    return `签名验证：${modeHuman}。${sigDetail.value}`
+  }
+  const first = sigResult.value === 'Valid'
+    ? `签名验证通过：${SIG_RESULT_HUMAN.Valid}，本次启动自检未发现篡改。`
+    : `签名验证异常：${SIG_RESULT_HUMAN[sigResult.value] ?? sigResult.value}。`
+  const modeLine = `验证模式：${modeHuman}${lockedNote}`
+  const runNote = sigResult.value !== 'Valid' && sigMode.value === 'warn'
+    ? '\n本次按告警模式继续运行，建议核实程序来源。'
+    : ''
+  return `${first}\n${modeLine}${runNote}`
 })
 
 async function refreshSigVerify() {
