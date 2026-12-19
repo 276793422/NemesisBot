@@ -34,7 +34,8 @@ use tracing::{error, info, warn};
 // 消费方对称门控（裁剪验证补）：全部消费点（磁盘水位 / 合规联动循环 /
 // 基线循环 / 降级泵 / 看板资产扫描）都在 Step 15 的 health 门内（含标
 // 注「恒开」的降级泵亦在 health 块内）——health-off 裁剪态此导入失活。
-#[cfg(feature = "health")]
+// BUG-20261219-024：资产基址自愈循环（board+cluster 块）另有消费点——导入门并上该组合。
+#[cfg(any(feature = "health", all(feature = "board", feature = "cluster")))]
 use super::shutdown::{terminal_cancel_token, terminal_loop_tick};
 
 use super::GatewayCtx;

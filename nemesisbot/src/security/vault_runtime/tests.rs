@@ -418,6 +418,8 @@ fn write_alias_at_blocks_while_shared_vault_io_lock_held() {
 /// 并发写同文件不同别名，全部落盘一个不丢。锁在场时串行化（确定性绿）；
 /// 锁缺席时后写者用旧快照整文件覆盖先写者（竞争窗口非确定性红——确定性
 /// 锚在上一用例的锁可见性断言）。
+// BUG-20261219-022：插件 writer 借 plugins-wasm 闸桥，随闸（security-only 配置下测试目标可编译）。
+#[cfg(feature = "plugins-wasm")]
 #[test]
 fn concurrent_cross_writers_all_survive() {
     with_runtime_lock(|| {

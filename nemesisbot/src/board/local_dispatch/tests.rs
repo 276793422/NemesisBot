@@ -9,11 +9,16 @@
 //!   payload `repo_base_sha` == 钉住基线（agent 合法 commit 移动 HEAD 后
 //!   HEAD 当基线会失真的同族根修）+ patch 非空 + tree 在场；非 git
 //!   目录 → false（capture 缺席诚实上报）。
+//!
+//! BUG-20261219-022：git 捕获面用例随 checkpoint-git 闸、镜像面用例随 requirement-dev 闸
+//! （裁剪配置下测试目标可编译且不空转）。
 
 use super::*;
 use std::path::Path;
 
 /// 临时 git 仓库 + 首个 commit（unborn HEAD → 有 HEAD），返回 HEAD sha。
+// BUG-20261219-022：git 捕获面随 checkpoint-git 闸（关臂恒 None/失败，用例随闸才不空转）。
+#[cfg(feature = "checkpoint-git")]
 fn git_repo_with_seed_commit(dir: &Path) -> String {
     git2::Repository::init(dir).unwrap();
     std::fs::write(dir.join("seed.txt"), "seed\n").unwrap();
@@ -28,6 +33,8 @@ fn git_repo_with_seed_commit(dir: &Path) -> String {
         .to_string()
 }
 
+// BUG-20261219-022：git 捕获面随 checkpoint-git 闸（关臂恒 None/失败，用例随闸才不空转）。
+#[cfg(feature = "checkpoint-git")]
 #[test]
 fn pin_baseline_happy_returns_head_commit() {
     let dir = tempfile::tempdir().unwrap();
@@ -37,6 +44,8 @@ fn pin_baseline_happy_returns_head_commit() {
     assert_eq!(b.repo_dir, dir.path().to_path_buf());
 }
 
+// BUG-20261219-022：git 捕获面随 checkpoint-git 闸（关臂恒 None/失败，用例随闸才不空转）。
+#[cfg(feature = "checkpoint-git")]
 #[test]
 fn pin_baseline_non_git_dir_is_none() {
     let dir = tempfile::tempdir().unwrap();
@@ -46,6 +55,8 @@ fn pin_baseline_non_git_dir_is_none() {
     );
 }
 
+// BUG-20261219-022：git 捕获面随 checkpoint-git 闸（关臂恒 None/失败，用例随闸才不空转）。
+#[cfg(feature = "checkpoint-git")]
 #[test]
 fn pin_baseline_file_form_dot_git_is_none() {
     let dir = tempfile::tempdir().unwrap();
@@ -55,6 +66,8 @@ fn pin_baseline_file_form_dot_git_is_none() {
     assert!(pin_local_baseline(dir.path(), "loc-pin-3").is_none());
 }
 
+// BUG-20261219-022：git 捕获面随 checkpoint-git 闸（关臂恒 None/失败，用例随闸才不空转）。
+#[cfg(feature = "checkpoint-git")]
 #[test]
 fn pin_baseline_unborn_head_is_none() {
     let dir = tempfile::tempdir().unwrap();
@@ -65,6 +78,8 @@ fn pin_baseline_unborn_head_is_none() {
     );
 }
 
+// BUG-20261219-022：git 捕获面随 checkpoint-git 闸（关臂恒 None/失败，用例随闸才不空转）。
+#[cfg(feature = "checkpoint-git")]
 #[test]
 fn capture_records_branch_delivery_with_pinned_baseline() {
     let proj = tempfile::tempdir().unwrap();
@@ -125,6 +140,8 @@ fn capture_records_branch_delivery_with_pinned_baseline() {
     );
 }
 
+// BUG-20261219-022：git 捕获面随 checkpoint-git 闸（关臂恒 None/失败，用例随闸才不空转）。
+#[cfg(feature = "checkpoint-git")]
 #[test]
 fn capture_on_non_git_dir_is_false() {
     let proj = tempfile::tempdir().unwrap();
@@ -156,6 +173,8 @@ fn capture_on_non_git_dir_is_false() {
 /// 交付捕获（影子库写树 vs 基线 tree diff）与卫生闸都不得把它当成
 /// worker 的新增交付物——否则架构师交付清单混入 16KB+ 非交付内容；
 /// 真实改动（code/src/main.rs）必须照常入清单。
+// BUG-20261219-022：git 捕获面随 checkpoint-git 闸（关臂恒 None/失败，用例随闸才不空转）。
+#[cfg(feature = "checkpoint-git")]
 #[test]
 fn requirement_doc_mirror_is_not_captured_as_delivery_change() {
     let proj = tempfile::tempdir().unwrap();
@@ -260,6 +279,8 @@ fn requirement_doc_mirror_is_not_captured_as_delivery_change() {
 /// 只在 create 跑不回补）与用户改过 gitignore 的项目，捕获侧必须自己
 /// 排除 `.board/`（写树回调经 `is_workspace_ignored` 表命中）。夹具故意
 /// 不写 `.gitignore`：排除纯来自捕获侧即通过。
+// BUG-20261219-022：git 捕获面随 checkpoint-git 闸（关臂恒 None/失败，用例随闸才不空转）。
+#[cfg(feature = "checkpoint-git")]
 #[test]
 fn mirror_excluded_from_delivery_without_gitignore_cooperation() {
     let proj = tempfile::tempdir().unwrap();
@@ -603,10 +624,14 @@ fn board_store_absent_refuses_dispatch_not_moderator_fallback() {
 // 大文档需求镜像（需求开发 BUG-B 自读接口·派发侧）
 // =========================================================================
 
+// BUG-20261219-022：需求镜像面随 requirement-dev 闸。
+#[cfg(feature = "requirement-dev")]
 use crate::board::orchestration::requirement_dev::draft::{
     REQUIREMENT_DOC_MIRROR_REL, REQUIREMENT_DOC_PATH_NOTE_TITLE,
 };
 
+// BUG-20261219-022：需求镜像面随 requirement-dev 闸。
+#[cfg(feature = "requirement-dev")]
 #[test]
 fn mirror_small_or_absent_requirement_doc_is_noop() {
     let dir = tempfile::tempdir().unwrap();
@@ -625,6 +650,8 @@ fn mirror_small_or_absent_requirement_doc_is_noop() {
     assert!(!exec_root.join(REQUIREMENT_DOC_MIRROR_REL).exists());
 }
 
+// BUG-20261219-022：需求镜像面随 requirement-dev 闸。
+#[cfg(feature = "requirement-dev")]
 #[test]
 fn mirror_over_cap_requirement_doc_copies_into_exec_root() {
     let dir = tempfile::tempdir().unwrap();
@@ -678,6 +705,8 @@ fn mirror_over_cap_requirement_doc_copies_into_exec_root() {
     );
 }
 
+// BUG-20261219-022：需求镜像面随 requirement-dev 闸。
+#[cfg(feature = "requirement-dev")]
 #[test]
 fn mirror_skipped_when_exec_root_is_project_dir() {
     let dir = tempfile::tempdir().unwrap();
@@ -707,6 +736,8 @@ fn mirror_skipped_when_exec_root_is_project_dir() {
     );
 }
 
+// BUG-20261219-022：需求镜像面随 requirement-dev 闸。
+#[cfg(feature = "requirement-dev")]
 #[test]
 fn mirror_failure_degrades_to_truncated_fulltext_fallback() {
     let dir = tempfile::tempdir().unwrap();

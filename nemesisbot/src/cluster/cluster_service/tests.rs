@@ -669,6 +669,8 @@ fn sweep_stale_results_tick_sweeps_expired_within_ttl_and_never_reloads() {
 // =========================================================================
 
 /// 构造带 registry 节点（id=remote-001 / name=worker-1）的 Cluster。
+// BUG-20261219-022：消费方全部随 board+cluster 闸，helper 同门（免裁剪配置告警）。
+#[cfg(all(feature = "board", feature = "cluster"))]
 fn cd4_cluster() -> Arc<nemesis_cluster::cluster::Cluster> {
     let cluster = Arc::new(nemesis_cluster::cluster::Cluster::new(ClusterConfig {
         node_id: "test-node".to_string(),

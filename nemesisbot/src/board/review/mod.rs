@@ -588,10 +588,20 @@ pub(super) fn review_unattended_override(
 /// 在场 = 挂会话级全部放行（Drop = 任务窗摘除）；None = 无守卫。单守卫罩
 /// 整个面板（多检查员共享同键，避免并发守卫先 Drop 先摘的竞态）；重试轮
 /// 同键复用同一守卫窗。
+// BUG-20261219-024：守卫类型随 cluster+security 闸——security 关 = 无守卫（与状态槽缺席臂同义）。
+#[cfg(feature = "security")]
 pub(super) fn arm_unattended_review_guard(
     override_key: Option<&str>,
 ) -> Option<crate::approval::unattended_approval::UnattendedApprovalGuard> {
     override_key.and_then(crate::approval::unattended_approval::UnattendedApprovalGuard::arm)
+}
+
+/// BUG-20261219-024：security 关臂——恒 None。
+#[cfg(not(feature = "security"))]
+pub(super) fn arm_unattended_review_guard(
+    _override_key: Option<&str>,
+) -> Option<std::convert::Infallible> {
+    None
 }
 
 /// 标准有效性闸批 5：宿主环境不可达终局分流（情况 A/B 单一入口）。

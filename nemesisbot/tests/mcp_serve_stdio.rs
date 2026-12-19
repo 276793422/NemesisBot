@@ -514,24 +514,28 @@ fn run_tool_executes_task_and_writes_audit_chain() {
 
     // 安全 8 层行为证据：read_file 调用经 pipeline → Layer 8 审计链落账
     // （BUG-6 后链落 workspace/security_chain/，不再在 logs/security_logs/）。
-    let chain = home
-        .home()
-        .join("workspace/security_chain/audit_chain.jsonl");
-    let content = std::fs::read_to_string(&chain).unwrap_or_else(|e| {
-        panic!(
-            "审计链应存在（{}）：{e}\nstderr tail:\n{}",
-            chain.display(),
-            c.stderr_snapshot()
-        )
-    });
-    assert!(
-        content.lines().count() >= 1,
-        "审计链至少一条事件: {content}"
-    );
-    assert!(
-        content.contains("read_file"),
-        "审计链应记录 read_file 工具调用: {content}"
-    );
+    // BUG-20261219-022：审计链随 security feature——关（IoT 裁剪）无链可断言。
+    #[cfg(feature = "security")]
+    {
+        let chain = home
+            .home()
+            .join("workspace/security_chain/audit_chain.jsonl");
+        let content = std::fs::read_to_string(&chain).unwrap_or_else(|e| {
+            panic!(
+                "审计链应存在（{}）：{e}\nstderr tail:\n{}",
+                chain.display(),
+                c.stderr_snapshot()
+            )
+        });
+        assert!(
+            content.lines().count() >= 1,
+            "审计链至少一条事件: {content}"
+        );
+        assert!(
+            content.contains("read_file"),
+            "审计链应记录 read_file 工具调用: {content}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

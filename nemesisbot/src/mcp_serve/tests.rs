@@ -203,6 +203,8 @@ async fn assemble_missing_config_is_honest_err() {
     assert!(err.contains("nemesisbot onboard default"), "{err}");
 }
 
+// BUG-20261219-022：security_active 在位断言随 security feature——关（IoT 裁剪）= 诚实 false，无「在位」可断言（off 臂用例配置无关仍跑）。
+#[cfg(feature = "security")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn assemble_security_on_reports_pipeline_active() {
     let tmp = temp_home();

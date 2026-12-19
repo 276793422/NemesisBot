@@ -1395,7 +1395,8 @@ pub(crate) static WASM_HOST_DLL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::n
 #[cfg(test)]
 pub(crate) static VAULT_SLOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(test)]
+// BUG-20261219-022：全文件消费 security 闸模块 cabi_tool_bridge，随 security 闸。
+#[cfg(all(test, feature = "security"))]
 mod fixture_native_e2e_tests;
 #[cfg(test)]
 mod tests;

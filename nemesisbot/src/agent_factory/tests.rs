@@ -2553,6 +2553,8 @@ async fn cluster_factory_provider_create_warn_and_approval_gate_wired() {
 /// 四者字节一致。显式覆盖形态（headless --workspace）下 workspace_dir()
 /// 跟随覆盖——这正是「禁止各消费点从 home 手拼」的根据：手拼根在覆盖
 /// 形态下与真实工作区脱钩（假红的结构性根源）。
+// BUG-20261219-022：board::review 依赖 board+cluster，随闸（cluster-only 配置下测试目标可编译）。
+#[cfg(all(feature = "board", feature = "cluster"))]
 #[test]
 fn anchor_root_contract_single_source() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -2628,6 +2630,8 @@ fn anchor_root_contract_single_source() {
 // BUG-20261212-106：集群 loop editor 围栏闸 off 档漏门控（helper 裁决面）
 // ---------------------------------------------------------------------------
 
+// BUG-20261219-022：两个 helper 的消费方全部随 security 闸，随闸（免 security 关的裁剪配置下死代码告警）。
+#[cfg(feature = "security")]
 fn write_config_with_security_level(home: &std::path::Path, level: &str) {
     let cfg = serde_json::json!({
         "security": { "level": level },
@@ -2644,6 +2648,7 @@ fn write_config_with_security_level(home: &std::path::Path, level: &str) {
     std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
 }
 
+#[cfg(feature = "security")]
 fn gate_test_home(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "nb_cluster_gate_{tag}_{}_{}",

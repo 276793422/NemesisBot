@@ -840,7 +840,9 @@ fn test_security_templates_batch2_policy_keys_and_section_layout() {
 // 用户显式改回的 deny 永不动）。测试注入模板串，不依赖平台分支。
 // -------------------------------------------------------------------------
 
+// BUG-20261219-022：以下用例/helper 随所引 crate 的 feature 闸（裁剪配置下测试目标可编译）。
 /// 迁移测试指纹源（模板形态与真实出厂模板同构；deny 在此是历史形态占位）。
+#[cfg(feature = "security")]
 const MIG_TEST_TEMPLATE: &str = r#"{
   "default_action": "allow",
   "process_rules": {
@@ -858,6 +860,7 @@ const MIG_TEST_TEMPLATE: &str = r#"{
 
 /// 存量 deny 全量迁移：指纹命中翻 ask + 用户自写 deny 不动 + 标记落盘 +
 /// .bak 保存原字节。
+#[cfg(feature = "security")]
 #[test]
 fn test_factory_deny_migration_flips_marks_and_backs_up() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -911,6 +914,7 @@ fn test_factory_deny_migration_flips_marks_and_backs_up() {
 }
 
 /// 标记在场 = 跳过：用户显式改回的 deny 受尊重（不翻转、不写 .bak）。
+#[cfg(feature = "security")]
 #[test]
 fn test_factory_deny_migration_marker_skips_user_deny() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -940,6 +944,7 @@ fn test_factory_deny_migration_marker_skips_user_deny() {
 }
 
 /// 零翻档 = 零写盘：fresh 模板（全 ask）不落标记、不产 .bak、字节不变。
+#[cfg(feature = "security")]
 #[test]
 fn test_factory_deny_migration_noop_when_no_deny() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -958,6 +963,7 @@ fn test_factory_deny_migration_noop_when_no_deny() {
 }
 
 /// 损坏文件诚实跳过：不动盘、不产 .bak（迁移永不制造新故障面）。
+#[cfg(feature = "security")]
 #[test]
 fn test_factory_deny_migration_broken_file_untouched() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -1581,6 +1587,7 @@ fn test_cluster_result_persister_save_format() {
 // Peer TOML parsing logic tests
 // -------------------------------------------------------------------------
 
+#[cfg(feature = "cluster")]
 #[test]
 fn test_peer_toml_key_sanitization() {
     // 统一定义：nemesis_cluster::cluster_config:sanitize_peer_key
@@ -1597,6 +1604,7 @@ fn test_peer_toml_key_sanitization() {
     );
 }
 
+#[cfg(feature = "cluster")]
 #[test]
 fn test_peer_rpc_port_derivation() {
     // 统一定义：resolve_peer_rpc_port（显式字段优先 → udp+10000 约定兜底）。
@@ -1625,6 +1633,7 @@ fn test_peer_rpc_port_derivation() {
     );
 }
 
+#[cfg(feature = "cluster")]
 #[test]
 fn test_peer_rpc_port_zero_base() {
     let empty = toml::Value::Table(toml::value::Table::new());
@@ -1723,12 +1732,14 @@ fn test_security_disabled_check() {
 // peer_chat_handler::llm_timeout_from_config_secs。旧「24h 回退」断言按新
 // 语义改写属预期。
 
+#[cfg(feature = "cluster")]
 #[test]
 fn test_llm_timeout_zero_means_unlimited() {
     let timeout = nemesis_cluster::rpc::peer_chat_handler::llm_timeout_from_config_secs(0);
     assert_eq!(timeout, std::time::Duration::MAX, "0 = 不限（文档语义）");
 }
 
+#[cfg(feature = "cluster")]
 #[test]
 fn test_llm_timeout_custom_passthrough() {
     let timeout = nemesis_cluster::rpc::peer_chat_handler::llm_timeout_from_config_secs(7200);
@@ -3459,6 +3470,8 @@ mod gateway_agent_runner_tests {
 // 迁移 rename 失败分支。全部进程内、无网络、无弹窗、无子进程。
 // =========================================================================
 
+// BUG-20261219-022：成员全部随 security/cluster/workflow 闸，模块门与成员闸对齐（裁剪配置下测试目标零空模块告警）。
+#[cfg(any(feature = "security", feature = "cluster", feature = "workflow"))]
 mod wave_b {
     use super::*;
 
@@ -3915,6 +3928,9 @@ mod wave_b {
 // =========================================================================
 
 mod r9_gateway_boot_scenarios {
+    // BUG-20261219-022：模块成员全部随 windows / workflow 闸，import 同门
+    //（免 Linux + workflow 关的裁剪配置下 unused import 告警）。
+    #[cfg(any(windows, feature = "workflow"))]
     use super::*;
 
     // ---------------------------------------------------------------------
@@ -5513,6 +5529,7 @@ fn test_web_hosts_explicit_host_wins_both_scenarios() {
     assert_eq!(bind, "127.0.0.1", "空白环绕的 host 应 trim");
 }
 
+#[cfg(all(feature = "board", feature = "cluster"))]
 #[test]
 fn test_advertise_host_unspecified_bind_gets_lan_ip() {
     // 绑定 0.0.0.0 = 真实监听所有网卡 → 广告 LAN IP 为真承诺。
@@ -5538,6 +5555,7 @@ fn test_advertise_host_unspecified_bind_gets_lan_ip() {
     );
 }
 
+#[cfg(all(feature = "board", feature = "cluster"))]
 #[test]
 fn test_advertise_host_loopback_bind_is_honest() {
     // 病灶回归锁：回环绑定必须如实广告 127.0.0.1——绝不再谎报
@@ -5559,6 +5577,7 @@ fn test_advertise_host_loopback_bind_is_honest() {
     );
 }
 
+#[cfg(all(feature = "board", feature = "cluster"))]
 #[test]
 fn test_select_advertised_lan_ip_prefers_peer_subnet() {
     // 多重网卡机器：get_all_local_ips 首猜是虚拟适配器（10.x），但集群
@@ -5576,6 +5595,7 @@ fn test_select_advertised_lan_ip_prefers_peer_subnet() {
     );
 }
 
+#[cfg(all(feature = "board", feature = "cluster"))]
 #[test]
 fn test_select_advertised_lan_ip_falls_back_to_first_non_loopback() {
     // 无 peer 信号（注册表还空着）→ 回落首猜（旧行为，不做更差的猜测）。
@@ -5591,6 +5611,7 @@ fn test_select_advertised_lan_ip_falls_back_to_first_non_loopback() {
     );
 }
 
+#[cfg(all(feature = "board", feature = "cluster"))]
 #[test]
 fn test_select_advertised_lan_ip_skips_malformed_entries() {
     // IPv6 / 残缺地址不炸也不参与匹配，回退链仍成立。
@@ -5608,6 +5629,7 @@ fn test_select_advertised_lan_ip_skips_malformed_entries() {
     );
 }
 
+#[cfg(all(feature = "board", feature = "cluster"))]
 #[test]
 fn test_select_advertised_lan_ip_ignores_self_lookalike_hosts() {
     // peer 地址解析只取 host 段（host:port），残缺输入安全跳过。
@@ -5623,6 +5645,7 @@ fn test_select_advertised_lan_ip_ignores_self_lookalike_hosts() {
 // 二期 token 回传：record_cluster_usage 记账（全自动流转）
 // -------------------------------------------------------------------------
 
+#[cfg(feature = "cluster")]
 fn e1_temp_ds(name: &str) -> (std::sync::Arc<nemesis_data::DataStore>, std::path::PathBuf) {
     let dir =
         std::env::temp_dir().join(format!("nb-gateway-e1-usage-{}-{name}", std::process::id()));
@@ -5636,6 +5659,7 @@ fn e1_temp_ds(name: &str) -> (std::sync::Arc<nemesis_data::DataStore>, std::path
 /// serde 兼容：旧 worker 回调 payload 无 `usage` 字段 → 不记账、不炸；
 /// 带 usage → 记账行 session_key = `cluster_rpc:{worker}/{task_id}`，
 /// input/output/cost 逐字段入账（token 预算闸按此键精确聚合）。
+#[cfg(feature = "cluster")]
 #[test]
 fn test_record_cluster_usage_serde_compat_and_session_key() {
     let (ds, dir) = e1_temp_ds("compat");

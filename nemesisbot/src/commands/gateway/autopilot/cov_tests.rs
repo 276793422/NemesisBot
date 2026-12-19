@@ -144,7 +144,9 @@ fn fire_with_target_but_no_cluster_is_rejected_before_issue() {
 // 既有用例全部转 assisted（现状行为零回归面）。
 // ---------------------------------------------------------------------------
 
+// BUG-20261219-022：以下 helper 引用 cluster 闸 crate/类型，随 board+cluster 闸。
 /// 离线 Cluster 构造（with_workspace 只装配不监听；get_peer 查空注册表恒 None）。
+#[cfg(all(feature = "board", feature = "cluster"))]
 fn offline_cluster(
     workspace: &std::path::Path,
 ) -> std::sync::Arc<nemesis_cluster::cluster::Cluster> {
@@ -159,6 +161,7 @@ fn offline_cluster(
     ))
 }
 
+#[cfg(all(feature = "board", feature = "cluster"))]
 fn cov_issue(store: &nemesis_board::BoardStore) -> i64 {
     store
         .create_issue(nemesis_board::NewIssue {
@@ -171,6 +174,7 @@ fn cov_issue(store: &nemesis_board::BoardStore) -> i64 {
 }
 
 /// sweep 依赖集（BoardReviewDeps 测试构造，照抄 board_review/tests.rs 模式）。
+#[cfg(all(feature = "board", feature = "cluster"))]
 fn mk_deps(
     tmp: &tempfile::TempDir,
     store: &std::sync::Arc<nemesis_board::BoardStore>,
@@ -332,6 +336,7 @@ fn sweep_failure_skips_non_inprogress_issue() {
 
 /// 预算冻结夹具：同一 issue 两笔已失败派发 + 一笔活跃派发
 /// → 派发轮次 = 行数−1 = 2。
+#[cfg(all(feature = "board", feature = "cluster"))]
 fn seed_budget_fixture(store: &nemesis_board::BoardStore) -> i64 {
     let issue_id = cov_issue(store);
     for (i, task) in ["cov-bud-1", "cov-bud-2"].iter().enumerate() {
@@ -632,6 +637,7 @@ fn sweep_autonomous_offline_no_switch_candidates_falls_back_to_review() {
 
 /// 满载夹具：同 worker 两笔在途——一笔「别单占用槽」+ 一笔「被清扫对象」。
 /// 负载按 fail 后口径（被清扫记录自扣）→ 剩 1 ≥ cap 1 = 满载。
+#[cfg(all(feature = "board", feature = "cluster"))]
 fn seed_inflight_fixture(store: &nemesis_board::BoardStore) -> i64 {
     let other = cov_issue(store);
     store
@@ -771,6 +777,7 @@ fn sweep_assisted_mode_skips_inflight_gate() {
 // ---------------------------------------------------------------------------
 
 /// 回填 dispatched_at（rusqlite 直改，tempdir sqlite）。
+#[cfg(all(feature = "board", feature = "cluster"))]
 fn backfill_dispatched_at(tmp: &tempfile::TempDir, task_id: &str, minus_secs: i64) {
     let conn = rusqlite::Connection::open(tmp.path().join("board.db")).unwrap();
     conn.execute(

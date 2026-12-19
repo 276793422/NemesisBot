@@ -660,17 +660,30 @@ async fn record_spec_builds_loop_and_checkpoints_keyed_by_agent_id() {
         "装配后影子库不得急切预建（懒探测形态）: {}",
         shadow.display()
     );
+    // BUG-20261219-022：git 影子库后端随 checkpoint-git——关 = JSON 兜底后端，无 repo.git。
+    #[cfg(feature = "checkpoint-git")]
+    {
+        assert_eq!(
+            built
+                .checkpoint_store()
+                .expect("checkpoint store wired")
+                .backend(),
+            CheckpointBackend::Git
+        );
+        assert!(
+            shadow.is_dir(),
+            "checkpoint 影子库应按 agent_id 建键: {}",
+            shadow.display()
+        );
+    }
+    #[cfg(not(feature = "checkpoint-git"))]
     assert_eq!(
         built
             .checkpoint_store()
             .expect("checkpoint store wired")
             .backend(),
-        CheckpointBackend::Git
-    );
-    assert!(
-        shadow.is_dir(),
-        "checkpoint 影子库应按 agent_id 建键: {}",
-        shadow.display()
+        CheckpointBackend::Json,
+        "checkpoint-git 关 = JSON 兜底后端"
     );
 }
 
