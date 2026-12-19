@@ -447,6 +447,7 @@ pub struct BehaviorReport {
 
 /// 报告落盘：`<workspace>/logs/behavior_baseline/<YYYYMMDD_HHMMSS_mmm>.json`
 ///（毫秒后缀防同秒撞名）。写失败 = 观测降级（调用方 WARN）。
+/// 留存归 logs_sweeper `behavior_baseline` 族 TTL 清扫（BUG-20261219-011）。
 pub fn write_report(workspace: &Path, report: &BehaviorReport) -> std::io::Result<PathBuf> {
     let dir = workspace.join("logs").join(REPORT_DIR);
     std::fs::create_dir_all(&dir)?;

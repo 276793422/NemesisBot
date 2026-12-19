@@ -667,6 +667,7 @@ fn append_jsonl(dir: &PathBuf, event: &SecurityAlertEvent) {
     let path = dir.join(format!("{date}.jsonl"));
     // 目录按需创建（模块文档承诺的形态；首次发射时 logs/security_alerts
     // 尚不存在。失败不提前返回——open 的错误照常走 degraded 报告）。
+    // 留存归 logs_sweeper `security_alerts` 族 TTL 清扫（BUG-20261219-011）。
     let _ = std::fs::create_dir_all(dir);
     let result = std::fs::OpenOptions::new()
         .create(true)
