@@ -879,6 +879,56 @@ fn test_convert_config_defaults_model_partial_match_only_matching_provider() {
     );
 }
 
+// BUG-20261219-006：defaults.llm 与 defaults.model 双字段并存（OpenClaw
+// 跨版本升级真实形态）时，替换臂取值优先级必须与上方 llm 重写同序
+// （llm first、model 兜底）——旧实现替换臂 model-first，llm 引用与替换出
+// 的条目分家。
+#[test]
+fn test_convert_config_llm_and_model_both_present_llm_wins_consistently() {
+    // llm="anthropic/claude-opus-4-5" + 遗留 model="glm-4.7"：重写臂取 llm
+    // 原样，替换臂必须同源替换 anthropic 条目——否则条目保持 sonnet 预设，
+    // llm 六层查表全不命中 → 首启静默换模型
+    let mut data = HashMap::new();
+    data.insert(
+        "agents".to_string(),
+        serde_json::json!({"defaults": {
+            "llm": "anthropic/claude-opus-4-5",
+            "model": "glm-4.7"
+        }}),
+    );
+    data.insert(
+        "providers".to_string(),
+        serde_json::json!({
+            "anthropic": {"api_key": "sk-a", "api_base": "https://api.anthropic.com"},
+            "zhipu": {"api_key": "zk-1", "api_base": "https://open.bigmodel.cn/api/paas/v4"}
+        }),
+    );
+    let (config, warnings) = convert_config(&data);
+    assert!(warnings.is_empty());
+    let llm = config["agents"]["defaults"]["llm"].as_str().unwrap();
+    assert_eq!(llm, "anthropic/claude-opus-4-5");
+    let models = config["model_list"].as_array().unwrap();
+    // llm 命中的 anthropic 条目与 llm 同源取值（查表精确层直接命中）
+    let anthropic_entry = models
+        .iter()
+        .find(|m| m["model_name"] == "claude-opus-4-5")
+        .expect("anthropic entry must be substituted from defaults.llm");
+    assert_eq!(
+        anthropic_entry["model"].as_str().unwrap(),
+        "anthropic/claude-opus-4-5"
+    );
+    assert_eq!(llm, anthropic_entry["model"].as_str().unwrap());
+    // zhipu 条目：effective_provider=anthropic 不匹配 → 固定表预设不被替换
+    let zhipu_entry = models
+        .iter()
+        .find(|m| m["model_name"] == "glm-4.7")
+        .unwrap();
+    assert_eq!(
+        zhipu_entry["model"].as_str().unwrap(),
+        "zhipu/glm-4.7-flash"
+    );
+}
+
 // BUG-20261205-038：无 model_name 键的条目（CLI fallback 从 models.yaml
 // 生成的 {"model": name} 形态）旧去重双边 .get("model_name") 恒 None——
 // None==None 命中让同批条目只活第一条。修复后键=model_name 优先、model
