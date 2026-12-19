@@ -1932,7 +1932,7 @@ pub fn list_touchpoints(
 }
 
 /// workbench.get 的触点 provider（页面完整载荷：触点语义 + 承载单全
-/// 视图 + 默认动作 + 无人值守解析；kind 前缀 touchpoint-* 两值）。
+/// 视图 + 默认动作 + 无人值守解析；kind 前缀 touchpoint-* 全值域）。
 pub fn touchpoint_workbench_payload(
     store: &BoardStore,
     cfg: &BoardAttendanceConfig,

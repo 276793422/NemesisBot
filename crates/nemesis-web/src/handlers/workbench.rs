@@ -20,13 +20,14 @@ pub struct WorkbenchHandler;
 
 /// URL kind 段 → TouchpointKind（值域单一映射点；未知 loud 报错——
 /// 与触点动作词表同款「不静默纠偏」纪律）。URL 段带 `touchpoint-` 前缀
-/// （`touchpoint-spec` / `touchpoint-prototype` / `touchpoint-criteria`），
-/// 纯 kind 名 `spec` 也收（手打容错；报错文案列权威形态）。
+/// （值域 = [`TouchpointKind::as_str`] 全集），纯 kind 名 `spec` 也收
+/// （手打容错；报错文案列权威形态——BUG-20261219-014：清单曾缺
+/// delivery_accept，回归测试钉完整性防再漂移）。
 fn kind_from_str(s: &str) -> Result<TouchpointKind, String> {
     let stripped = s.strip_prefix("touchpoint-").unwrap_or(s);
     TouchpointKind::parse(stripped).ok_or_else(|| {
         format!(
-            "未知工作台 kind \"{s}\"（可选：touchpoint-spec / touchpoint-prototype / touchpoint-criteria / touchpoint-plan_confirm）"
+            "未知工作台 kind \"{s}\"（可选：touchpoint-spec / touchpoint-prototype / touchpoint-criteria / touchpoint-plan_confirm / touchpoint-delivery_accept）"
         )
     })
 }

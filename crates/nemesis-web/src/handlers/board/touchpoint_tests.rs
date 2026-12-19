@@ -1429,6 +1429,31 @@ async fn test_workbench_handler_routing() {
         err.contains("未知工作台 kind"),
         "报错应点名 kind 值域：{err}"
     );
+    // BUG-20261219-014：权威清单必须完整（曾缺 delivery_accept，恢复
+    // 文案误导手打 URL 的用户）——逐值断言防清单随值域扩张再漂移。
+    for form in [
+        "touchpoint-spec",
+        "touchpoint-prototype",
+        "touchpoint-criteria",
+        "touchpoint-plan_confirm",
+        "touchpoint-delivery_accept",
+    ] {
+        assert!(err.contains(form), "报错权威清单缺 {form}：{err}");
+    }
+
+    // delivery_accept 是合法 kind（错误清单曾把它当不存在）。
+    let err = WorkbenchHandler
+        .handle_cmd(
+            "get",
+            Some(serde_json::json!({ "kind": "touchpoint-delivery_accept", "id": spec_tp.id })),
+            &ctx,
+        )
+        .await
+        .expect_err("kind 与触点实体不一致应报 kind 不匹配而非未知 kind");
+    assert!(
+        err.contains("kind 不匹配"),
+        "delivery_accept 走到 kind 一致性检查（值域放行）：{err}"
+    );
 
     // 缺 id = 报错。
     let err = WorkbenchHandler
