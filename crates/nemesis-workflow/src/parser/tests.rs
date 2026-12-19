@@ -703,3 +703,150 @@ fn test_validate_ignores_expression_on_non_transform_nodes() {
     let wf = make_workflow("wf_script_expr", vec![node]);
     assert!(validate(&wf).is_ok());
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261219-010：transform 装载闸覆盖 parallel/loop 内联复合子节点
+// ---------------------------------------------------------------------------
+
+/// 内联 transform 子节点带未知表达式必须装载期拒绝（旧版只走顶层 wf.nodes，
+/// 内联子节点运行期经 execute_inline_node 同样分派 TransformNodeExecutor
+/// 却绕闸——首跑才败）。
+#[test]
+fn test_validate_rejects_unknown_transform_in_parallel_child() {
+    let mut config = HashMap::new();
+    config.insert(
+        "nodes".to_string(),
+        serde_json::json!([
+            { "id": "bad", "node_type": "transform", "config": { "expression": "normalize" } },
+        ]),
+    );
+    let wf = make_workflow(
+        "wf_inline_bad_expr",
+        vec![make_node_with_config("par", "parallel", config)],
+    );
+    let err = validate(&wf).unwrap_err();
+    assert!(
+        err.contains("unknown transform expression") && err.contains("normalize"),
+        "内联子节点未知表达式须装载期拒绝: {err}"
+    );
+    assert!(
+        err.contains("par/bad"),
+        "错误须带 parent/child 路径标签: {err}"
+    );
+}
+
+/// loop 的 branches 数组同闸：坏 regex_match pattern 装载期拒绝。
+#[test]
+fn test_validate_rejects_bad_regex_in_loop_branch_child() {
+    let mut config = HashMap::new();
+    config.insert(
+        "branches".to_string(),
+        serde_json::json!([
+            { "id": "t1", "node_type": "transform",
+              "config": { "expression": "regex_match", "arg": "([bad" } },
+        ]),
+    );
+    let wf = make_workflow(
+        "wf_inline_bad_regex",
+        vec![make_node_with_config("lp", "loop", config)],
+    );
+    let err = validate(&wf).unwrap_err();
+    assert!(
+        err.contains("does not compile"),
+        "内联子节点坏 pattern 须装载期拒绝: {err}"
+    );
+    assert!(
+        err.contains("lp/t1"),
+        "错误须带 parent/child 路径标签: {err}"
+    );
+}
+
+/// 嵌套复合（parallel → loop → transform）递归走查命中，路径标签逐级累积。
+#[test]
+fn test_validate_rejects_bad_transform_in_nested_composite() {
+    let mut config = HashMap::new();
+    config.insert(
+        "nodes".to_string(),
+        serde_json::json!([
+            {
+                "id": "inner",
+                "node_type": "loop",
+                "config": {
+                    "nodes": [
+                        { "id": "leaf", "node_type": "transform",
+                          "config": { "expression": "nope" } },
+                    ],
+                },
+            },
+        ]),
+    );
+    let wf = make_workflow(
+        "wf_nested_composite",
+        vec![make_node_with_config("outer", "parallel", config)],
+    );
+    let err = validate(&wf).unwrap_err();
+    assert!(
+        err.contains("unknown transform expression"),
+        "嵌套复合子节点须装载期拒绝: {err}"
+    );
+    assert!(
+        err.contains("outer/inner/leaf"),
+        "路径标签须逐级累积: {err}"
+    );
+}
+
+/// legacy `type` 键的 inline 子节点同款识别（与 get_config_node_list 对齐）。
+#[test]
+fn test_validate_rejects_bad_transform_child_with_legacy_type_key() {
+    let mut config = HashMap::new();
+    config.insert(
+        "nodes".to_string(),
+        serde_json::json!([
+            { "id": "t", "type": "transform", "config": { "expression": "normalize" } },
+        ]),
+    );
+    let wf = make_workflow(
+        "wf_legacy_key",
+        vec![make_node_with_config("lp", "loop", config)],
+    );
+    let err = validate(&wf).unwrap_err();
+    assert!(
+        err.contains("unknown transform expression"),
+        "legacy type 键须同款识别: {err}"
+    );
+}
+
+/// 契约对称：内联子节点 expression 缺席照旧放行（缺省 identity 语义，
+/// 与顶层 test_validate_allows_missing_transform_expression 同判）。
+#[test]
+fn test_validate_allows_missing_expression_on_inline_transform_child() {
+    let mut config = HashMap::new();
+    config.insert(
+        "nodes".to_string(),
+        serde_json::json!([
+            { "id": "t", "node_type": "transform", "config": {} },
+        ]),
+    );
+    let wf = make_workflow(
+        "wf_inline_missing_ok",
+        vec![make_node_with_config("par", "parallel", config)],
+    );
+    assert!(validate(&wf).is_ok());
+}
+
+/// 非 transform 的内联子节点带 expression 键不受本闸约束。
+#[test]
+fn test_validate_ignores_expression_on_inline_non_transform_children() {
+    let mut config = HashMap::new();
+    config.insert(
+        "branches".to_string(),
+        serde_json::json!([
+            { "id": "s", "node_type": "script", "config": { "expression": "whatever" } },
+        ]),
+    );
+    let wf = make_workflow(
+        "wf_inline_non_transform",
+        vec![make_node_with_config("par", "parallel", config)],
+    );
+    assert!(validate(&wf).is_ok());
+}
