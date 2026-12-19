@@ -571,6 +571,7 @@ pub fn build_cluster_agent_loop(
         // 实例治理配置树保护（BUG-20261213-049）：worker root=bot workspace，
         // config/ 同为治理面。
         protect_config_tree: true,
+        protect_overlay_config: None,
         read_extra_roots: Vec::new(),
     }));
     // 集群 loop 同挂钩子边界（同一 Arc 实例）。

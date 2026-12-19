@@ -281,6 +281,7 @@ async fn register_shared_tools_exec_inherits_editor_gate() {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
         read_extra_roots: Vec::new(),
     };
     let cfg = super::SharedToolConfig {
@@ -308,6 +309,7 @@ async fn register_shared_tools_exec_inherits_editor_gate() {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
         read_extra_roots: Vec::new(),
     };
     let cfg_plain = super::SharedToolConfig {

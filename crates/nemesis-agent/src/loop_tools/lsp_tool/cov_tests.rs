@@ -264,6 +264,7 @@ fn gate_and_write_boundary_rejects_out_of_workspace_files() {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
         read_extra_roots: Vec::new(),
     };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -317,6 +318,7 @@ fn gate_and_write_boundary_resolves_relative_paths_against_root() {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
         read_extra_roots: Vec::new(),
     };
     let rt = tokio::runtime::Builder::new_current_thread()

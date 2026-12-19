@@ -635,6 +635,7 @@ pub fn build_agent_loop(
         // env 透传真实发生。gateway/run/acp 三入口同源本臂 + workflow
         // script 注册表车道共用本 channel。
         Some(&knowledge_handle),
+        None,
     )?;
     // 主 loop 常驻路由——main 无实体（2026-11-29 退役：agents 表不再有
     // main 记录、无实体目录），身份静态合成：agent_id="main"、

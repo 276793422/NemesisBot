@@ -63,6 +63,7 @@ fn boundary(root: &Path, restrict: bool) -> WorkspaceBoundary {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
         read_extra_roots: Vec::new(),
     }
 }
@@ -528,6 +529,7 @@ fn boundary_with_read_extra(root: &Path, extra: &Path) -> WorkspaceBoundary {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
         read_extra_roots: vec![extra.to_path_buf()],
     }
 }
@@ -597,6 +599,7 @@ fn boundary_with_extra(root: &Path, extra: &Path) -> WorkspaceBoundary {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
         read_extra_roots: Vec::new(),
     }
 }
@@ -1348,5 +1351,94 @@ fn git_tree_dotted_suffix_form_resolves_to_git_denied() {
     let err = validate_workspace_path(&target, &boundary(&root, false), FenceOpFamily::WriteDelete)
         .unwrap_err();
     assert!(err.contains(".git tree"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// protect_overlay_config（会话独立配置 overlay 守卫，项目会话独立配置
+// 分层装载批 2）矩阵
+// ---------------------------------------------------------------------------
+
+/// 项目形态 boundary：root=项目目录、第二根=agent home（overlay 所在
+/// 放行树）、overlay 守卫=Some（spec.rs 项目臂装配语义）。
+fn boundary_with_overlay(root: &Path, agent_home: &Path) -> WorkspaceBoundary {
+    let mut b = boundary(root, true);
+    b.extra_roots = vec![agent_home.to_path_buf()];
+    b.protect_overlay_config = Some(nemesis_path::config_overlay_path_in_agent_home(agent_home));
+    b
+}
+
+#[test]
+fn overlay_write_denied_despite_extra_root() {
+    // 核心不变量：overlay 在放行第二根（agent_home）内，但写删族对
+    // 精确文件拒绝——无守卫即模型自我改配（模型/effort/tier 覆盖）闭环。
+    let root = temp_dir("ovl1_proj");
+    let home = root.join("agents").join("proj-1").join("home");
+    let b = boundary_with_overlay(&root, &home);
+    let overlay = nemesis_path::config_overlay_path_in_agent_home(&home);
+    let err = validate_workspace_path(&ps(&overlay), &b, FenceOpFamily::WriteDelete).unwrap_err();
+    assert!(
+        err.contains("protected per-session config overlay"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn overlay_sibling_file_allowed() {
+    // 精确文件比对：同目录兄弟文件（agent_home/config/ 其它文件）照常
+    // 放行——守卫不扩大成子树封禁。
+    let root = temp_dir("ovl2_sib");
+    let home = root.join("agents").join("proj-1").join("home");
+    let b = boundary_with_overlay(&root, &home);
+    let sibling = home.join("config").join("config.knowledge.json");
+    validate_workspace_path(&ps(&sibling), &b, FenceOpFamily::WriteDelete).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn overlay_read_family_allowed() {
+    // 读族不设防：agent 读自己的覆盖档自查合法且有用（与 protect_log_tree
+    // 读族放行同语义）。
+    let root = temp_dir("ovl3_read");
+    let home = root.join("agents").join("proj-1").join("home");
+    let b = boundary_with_overlay(&root, &home);
+    let overlay = nemesis_path::config_overlay_path_in_agent_home(&home);
+    validate_workspace_path(&ps(&overlay), &b, FenceOpFamily::Read).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn overlay_guard_none_is_inert() {
+    // None（主 loop / 记录臂降级形态 / 老网关子进程）：同形 boundary 无
+    // 守卫，写 overlay 照常放行（旧行为字节不变）。
+    let root = temp_dir("ovl4_none");
+    let home = root.join("agents").join("proj-1").join("home");
+    let mut b = boundary_with_overlay(&root, &home);
+    b.protect_overlay_config = None;
+    let overlay = nemesis_path::config_overlay_path_in_agent_home(&home);
+    validate_workspace_path(&ps(&overlay), &b, FenceOpFamily::WriteDelete).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn overlay_sibling_prefix_not_matched() {
+    // 精确比对不中前缀同名文件：`config.jsonfoo` / `config.json.bak`
+    // 都不是 overlay（放行）。
+    let root = temp_dir("ovl5_prefix");
+    let home = root.join("agents").join("proj-1").join("home");
+    let b = boundary_with_overlay(&root, &home);
+    validate_workspace_path(
+        &ps(&home.join("config").join("config.jsonfoo")),
+        &b,
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap();
+    validate_workspace_path(
+        &ps(&home.join("config").join("config.json.bak")),
+        &b,
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }

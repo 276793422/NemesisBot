@@ -951,6 +951,32 @@ impl AgentLoop {
         self.republish_config_generation(true);
     }
 
+    /// 会话独立配置 overlay 绑定（项目会话独立配置分层装载批 3）：项目
+    /// loop 装配点把 `<agent_home>/config/config.json` 绑进来后，世代层
+    /// 每次发布读双文件（主档 + overlay）出合并视图（overlay 优先）。
+    /// `Some(path)` 绑定 / `None` 解绑（运维面留口，当前装配链恒 Some）。
+    /// **两序安全**：先本 setter 后 `set_config_path`、或先 path 后本
+    /// setter——两序都会在最后一个绑定处 force 重发布，合并视图从当前
+    /// 两个路径现算（force 跳过内容闸，绑定即发布，与 set_config_path
+    /// 同语义）。
+    ///
+    /// 装配期绑定到尚未物化的 overlay 文件是合法预备态（惰性物化：首次
+    /// 资产写入才建 home，overlay 更晚）——发布时缺席 = overlay_raw None，
+    /// 与单文件行为同语义；文件出现后 round start / 模型切换 / 下次
+    /// 绑定任一发布点自动捕获（内容闸字节比对，不赌钟）。
+    pub fn set_config_overlay_path(&self, path: Option<std::path::PathBuf>) {
+        *self.config_overlay_path.write() = path;
+        self.republish_config_generation(true);
+    }
+
+    /// 当前绑定的 overlay 路径（`None` = 无 overlay 面）。pub——项目
+    /// 热切链（`ProjectLoopManager::reload_providers`）per-loop 分层解析
+    /// 用（模型 resolution 从主档+overlay 合并视图现算，与 loop 世代层
+    /// 同源）。
+    pub fn config_overlay_path(&self) -> Option<std::path::PathBuf> {
+        self.config_overlay_path.read().clone()
+    }
+
     /// prompt-pack pro：注入提示词体系。启动装配型（system
     /// prompt 与描述档位随实例冻结，运行时改 `agents.prompt_system` 需重启
     /// 生效）。Classic（缺省）= 工具描述恒回落注册表原文。

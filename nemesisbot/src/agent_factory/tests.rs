@@ -712,6 +712,7 @@ async fn build_agent_loop_with_executor_layer1_wraps_move_tools() {
         Vec::new(),
         true,
         None,
+        None,
     )
     .expect("channel build must not error offline");
     assert!(
@@ -1077,6 +1078,7 @@ mod r10 {
             store.handle(),
             Vec::new(),
             true,
+            None,
             None,
         )
         .expect("channel build must not error on unready sandbox");

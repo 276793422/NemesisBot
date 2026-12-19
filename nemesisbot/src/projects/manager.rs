@@ -1139,23 +1139,21 @@ impl ProjectLoopManager {
     /// runtime swap 同构：不重建 loop、不打断会话，in-flight 走旧 provider）。
     /// 解析/构造失败 = warn 保持现状——绝不把能用的 loop 换成 NullProvider；
     /// 无在跑 loop = 静默 no-op（新建项目 spawn 时自会读新 config）。
+    ///
+    /// per-loop 分层解析（项目会话独立配置分层装载批 3）：overlay 路径从
+    /// 各 loop 自身读（`config_overlay_path()`——与世代层单一真相源同源），
+    /// 模型 resolution 从主档+overlay 合并视图现算——项目会话自配的模型
+    /// 条目在 `models.set_default` 热切链同样生效（此前分层只在装配面，
+    /// 热切回读主档会把自配模型冲掉）。overlay 解析失败 = 该 loop 保持
+    /// 现状（warn），其余 loop 继续——装配失败 = loop 建不起、热切失败 =
+    /// 保持现状，语义分级。
     pub fn reload_providers(&self) {
         let config_path = self.shared.home.join("config.json");
-        let cfg = match nemesis_config::load_config(&config_path) {
+        let base = match nemesis_config::load_config(&config_path) {
             Ok(c) => c,
             Err(e) => {
                 warn!(
                     "[ProjectLoops] reload_providers: config.json 读取失败，项目 loop 保持现状: {e}"
-                );
-                return;
-            }
-        };
-        let llm_ref = nemesis_config::get_effective_llm(Some(&cfg));
-        let resolution = match nemesis_config::resolve_model_config(&cfg, &llm_ref) {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(
-                    "[ProjectLoops] reload_providers: 模型 '{llm_ref}' 解析失败，项目 loop 保持现状: {e}"
                 );
                 return;
             }
@@ -1179,6 +1177,33 @@ impl ProjectLoopManager {
         };
         for (project_id, agent_loop) in loops {
             let workspace = reload_workspace_for(&project_dirs, &project_id, &fallback_workspace);
+            // per-loop 分层解析（批 3）：overlay 从 loop 自身读，合并视图
+            // 出 per-loop resolution；失败 = 该 loop 保持现状（语义分级，
+            // 见方法 doc）。
+            let cfg = match agent_loop.config_overlay_path() {
+                None => base.clone(),
+                Some(ref overlay_path) => {
+                    match nemesis_config::load_config_layered(&config_path, Some(overlay_path)) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            warn!(
+                                "[ProjectLoops] reload_providers: 项目 '{project_id}' overlay 解析失败，该 loop 保持现状: {e}"
+                            );
+                            continue;
+                        }
+                    }
+                }
+            };
+            let llm_ref = nemesis_config::get_effective_llm(Some(&cfg));
+            let resolution = match nemesis_config::resolve_model_config(&cfg, &llm_ref) {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!(
+                        "[ProjectLoops] reload_providers: 项目 '{project_id}' 模型 '{llm_ref}' 解析失败，该 loop 保持现状: {e}"
+                    );
+                    continue;
+                }
+            };
             let factory_cfg = nemesis_providers::factory::FactoryConfig {
                 proxy: resolution.proxy.clone(),
                 stream_mode: resolution.stream_mode.clone(),
@@ -1221,9 +1246,8 @@ impl ProjectLoopManager {
         }
         if swapped > 0 {
             info!(
-                model = %resolution.model_name,
                 loops = swapped,
-                "[ProjectLoops] 项目 loop provider 已随模型热切同步"
+                "[ProjectLoops] 项目 loop provider 已随模型热切同步（per-loop 分层解析）"
             );
         }
     }

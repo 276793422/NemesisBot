@@ -197,6 +197,138 @@ fn load_config_inner(config_path: &Path, env_overlay: bool) -> Result<Config> {
     Ok(config)
 }
 
+// ============================================================================
+// 分层装载（项目会话独立配置批 2026-12-19）
+// ============================================================================
+
+/// 字段级配置合并（[`load_config_layered`] 与 nemesis-agent 热载代对象共用
+/// 的单一真相源纯函数）。
+///
+/// 合并语义（拍板 2026-12-19）：
+/// - **对象**：递归深合并——overlay 键覆盖/追加，主档兄弟键保留；
+/// - **`model_list` 数组**：按条目 `model` 字段名 upsert——同名条目
+///   **整条替换**（不支持按字段合并，要改单字段需整条重写）、新名追加到
+///   尾部；任一侧条目缺 `model` 字段或非字符串 = 不参与匹配，overlay
+///   条目按追加处理；
+/// - **其余数组**：overlay 整体替换（可预期规则，不做下标级缝合）；
+/// - **标量 / 类型不一致**：overlay 胜出（含显式 null）。
+pub fn merge_config_values(base: &mut serde_json::Value, overlay: &serde_json::Value) {
+    match (base, overlay) {
+        (serde_json::Value::Object(base_map), serde_json::Value::Object(overlay_map)) => {
+            for (key, overlay_val) in overlay_map {
+                match base_map.get_mut(key) {
+                    // model_list 特例：仅在两侧都是数组时走 upsert；形状
+                    // 不合预期的覆盖写法整体替换（诚实降级不猜）。
+                    Some(base_val) if key == "model_list" => {
+                        if let (Some(base_arr), Some(overlay_arr)) =
+                            (base_val.as_array_mut(), overlay_val.as_array())
+                        {
+                            merge_model_list(base_arr, overlay_arr);
+                        } else {
+                            *base_val = overlay_val.clone();
+                        }
+                    }
+                    Some(base_val) => merge_config_values(base_val, overlay_val),
+                    None => {
+                        base_map.insert(key.clone(), overlay_val.clone());
+                    }
+                }
+            }
+        }
+        (base_slot, overlay_val) => *base_slot = overlay_val.clone(),
+    }
+}
+
+/// `model_list` upsert 核心（按 `model` 名匹配；语义见
+/// [`merge_config_values`]）。
+fn merge_model_list(base: &mut Vec<serde_json::Value>, overlay: &[serde_json::Value]) {
+    for overlay_entry in overlay {
+        let overlay_name = overlay_entry.get("model").and_then(|m| m.as_str());
+        match overlay_name {
+            Some(name) => {
+                if let Some(slot) = base
+                    .iter_mut()
+                    .find(|e| e.get("model").and_then(|m| m.as_str()) == Some(name))
+                {
+                    *slot = overlay_entry.clone();
+                } else {
+                    base.push(overlay_entry.clone());
+                }
+            }
+            None => base.push(overlay_entry.clone()),
+        }
+    }
+}
+
+/// 分层装载：主 config + 可选覆盖 config（字段级合并；项目会话独立配置批）。
+///
+/// - `overlay_path = None` 或文件缺席 → 与 [`load_config`] **同语义零漂移**
+///   （含三级回落与 env overlay）；
+/// - 两档都在 → 主档原始 JSON 为基（主档文件缺席 = embedded 默认为基，
+///   与 [`load_config`] 回落序同源），覆盖档字段级合并
+///   （[`merge_config_values`]），合并产物一次 typed parse +
+///   [`finish_load`]——env 钉键仍最优先：**env > overlay > 主 config**；
+/// - 覆盖档读取失败 / 坏 JSON / 非 object = **fail-closed** Err（错误带
+///   覆盖档路径——装配期 loud 优于静默忽略；热载面的同形态失败走
+///   last-known-good 保留臂，见 nemesis-agent config_gen）。
+pub fn load_config_layered(config_path: &Path, overlay_path: Option<&Path>) -> Result<Config> {
+    let Some(overlay_path) = overlay_path else {
+        return load_config(config_path);
+    };
+    if !overlay_path.exists() {
+        return load_config(config_path);
+    }
+    let overlay_raw = nemesis_utils::fsutil::read_config_string(overlay_path).map_err(|e| {
+        error!(
+            "[Config] Failed to read config overlay file {:?}: {}",
+            overlay_path, e
+        );
+        // 包 Validation 带路径（Io/Json 变体不携带文件名——装配失败
+        // 信息必须自描述，错误落到哪个档一眼可辨）。
+        ConfigError::Validation(format!("config overlay {overlay_path:?} 读取失败: {e}"))
+    })?;
+    let overlay_value: serde_json::Value = serde_json::from_str(&overlay_raw).map_err(|e| {
+        error!(
+            "[Config] Failed to parse config overlay JSON {:?}: {}",
+            overlay_path, e
+        );
+        ConfigError::Validation(format!(
+            "config overlay {overlay_path:?} JSON 解析失败: {e}"
+        ))
+    })?;
+    // 形状闸（BUG-20261120-030 同族）：覆盖档唯一合法形状是 object。
+    if let Err(e) = nemesis_utils::json_shape::ensure_object(&overlay_value, "config overlay file")
+    {
+        error!("[Config] {}", e);
+        return Err(ConfigError::Validation(e));
+    }
+    // 基档：文件存在读文件；缺席 = embedded 默认 JSON（与 load_config_inner
+    // 回落序同源；embedded 缺席/不可解析 = hardcoded default 序列化）。
+    let mut merged: serde_json::Value = if config_path.exists() {
+        let base_raw = nemesis_utils::fsutil::read_config_string(config_path)?;
+        serde_json::from_str(&base_raw)?
+    } else {
+        let defaults = get_embedded_defaults();
+        if !defaults.config.is_empty() {
+            serde_json::from_slice(&defaults.config)?
+        } else {
+            serde_json::to_value(default_config())?
+        }
+    };
+    merge_config_values(&mut merged, &overlay_value);
+    if let Err(e) = nemesis_utils::json_shape::ensure_object(&merged, "merged config") {
+        error!("[Config] {}", e);
+        return Err(ConfigError::Validation(e));
+    }
+    let mut config: Config = serde_json::from_value(merged)?;
+    finish_load(&mut config, true);
+    info!(
+        "[Config] Layered config loaded (base {:?} + overlay {:?})",
+        config_path, overlay_path
+    );
+    Ok(config)
+}
+
 /// 加载收尾三件套（三级回落共用，顺序恒定）：env overlay → 兼容后处理 →
 /// 路径环境适配。`env_overlay=false` = 文件级配置（跳过第一件）。
 fn finish_load(config: &mut Config, env_overlay: bool) {

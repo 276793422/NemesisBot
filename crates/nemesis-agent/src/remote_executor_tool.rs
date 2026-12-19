@@ -268,6 +268,15 @@ pub struct ExecutorChannel {
     /// 给 `exec_worker`（缺省 true=保护，只在 false 时注入 0 值省 env）。
     /// 装配侧与 [`Self::protect_log_tree_child`] 同源取值。
     pub protect_config_tree_child: bool,
+    /// 会话独立配置 overlay 守卫镜像（项目会话独立配置分层装载批 2）：
+    /// 子进程 boundary 的 `protect_overlay_config`（overlay 文件精确守卫）
+    /// ——`Some(path)` 时 `env_pairs()` 写 `NEMESISBOT_PROTECT_OVERLAY_CONFIG`
+    /// 给 `exec_worker`（子进程围栏对同一文件设同款写删拒）。项目+executor
+    /// 组合形态下 agent_home 在 extra_roots 内，overlay 是围栏放行的自我
+    /// 提权点——开关一侧被绕即守卫失效，必须 env 镜像同根。
+    /// `None` = 老网关/主 ws/裸构造 = 不设 env（子进程无守卫，字节不变；
+    /// 「缺省不设 env」家族纪律）。
+    pub protect_overlay_config_child: Option<PathBuf>,
     /// exec deny 自定义词表透传（2026-11-08 接线激活）：`Some(patterns)`
     /// 时 `env_pairs()` 写 `NEMESISBOT_EXECUTOR_DENY_PATTERNS`（\x1f 分隔，
     /// executor 分离形态下子进程 deny 词表与主进程同源——不透传则
@@ -326,6 +335,7 @@ impl ExecutorChannel {
             restrict_child: true,
             protect_log_tree_child: true,
             protect_config_tree_child: true,
+            protect_overlay_config_child: None,
             deny_patterns_child: None,
             knowledge_config_path: None,
             credential_issuer: None,
@@ -360,6 +370,15 @@ impl ExecutorChannel {
     /// workspace」单一语义）。
     pub fn with_protect_config_tree_child(mut self, protect: bool) -> Self {
         self.protect_config_tree_child = protect;
+        self
+    }
+
+    /// 会话独立配置 overlay 守卫镜像：项目 loop 装配侧传
+    /// `Some(<agent_home>/config/config.json)`（与 gateway 侧围栏
+    /// `protect_overlay_config` 同源同值——同一 loop 装配点单点取值）；
+    /// 主 ws 装配不调用 = 缺省 None 不设 env，字节不变。
+    pub fn with_protect_overlay_config_child(mut self, overlay: Option<PathBuf>) -> Self {
+        self.protect_overlay_config_child = overlay;
         self
     }
 
@@ -509,6 +528,17 @@ impl ExecutorChannel {
             env.push((
                 "NEMESISBOT_PROTECT_CONFIG_TREE".to_string(),
                 "0".to_string(),
+            ));
+        }
+        // 会话独立配置 overlay 守卫镜像（项目会话独立配置分层装载批 2）：
+        // 只在有 overlay 路径时设（「缺省不设 env」家族纪律，老网关 spawn
+        // 的子进程字节不变）。子进程 exec_worker 据此对同一文件装同款
+        // 写删拒守卫——executor 分离形态下守卫两侧同根（开关一侧被绕即
+        // 守卫失效，见 protect_overlay_config_child 字段 doc）。
+        if let Some(overlay) = &self.protect_overlay_config_child {
+            env.push((
+                "NEMESISBOT_PROTECT_OVERLAY_CONFIG".to_string(),
+                overlay.to_string_lossy().into_owned(),
             ));
         }
         // 围栏第二根透传（平台原生路径分隔符 join；空 = 不设 env——

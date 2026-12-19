@@ -365,6 +365,29 @@ pub struct WorkspaceBoundary {
     /// 开发期写它完全合法。装配声明制：保护范围由构造点显式定，不按根名
     /// 猜测。
     pub protect_config_tree: bool,
+    /// 项目独立配置档保护闸（2026-12-19 独立配置批）：Some(path) 时**写删族**
+    /// 路径归一后**精确等于**该文件 = 拒绝（restrict 短路之前检查，
+    /// restrict=false 也不豁免，不受 editor_gate 旁路——与
+    /// [`Self::protect_log_tree`]/[`Self::protect_config_tree`] 同族语义）。
+    /// 读族不设防（读自家配置合法）。
+    ///
+    /// 威胁模型：项目 loop 的 overlay config.json 落 agent_home
+    /// （`home/config/config.json`，nemesis-path
+    /// `config_overlay_path_in_agent_home` 单点），而 agent_home 在项目写
+    /// 围栏 extra_roots 内（「Bot 可自改的数据域」）——无此闸 = 模型可
+    /// write_file 自改自家 tier/model_list/agents 行为键自我提权（下次
+    /// check_config_reload 热生效）。合法修改面 = 人（手写文件；二期
+    /// Dashboard/WSAPI 路由写面）。
+    ///
+    /// **精确文件比对**非子树：home/config/ 目录同时是知识库配置等合法
+    /// 资产域，只有 config.json 这一个文件是治理面；两侧
+    /// canonicalize_for_compare（Windows 大小写/8.3 归一；目标不存在按最长
+    /// 存在祖先解析，write 新建与改既有同判）。装配声明制：保护对象由
+    /// 构造点显式给路径，不按根名猜测。项目 loop（spec.rs）= Some(overlay
+    /// 路径)；主/集群 worker / executor 主档形态 = None（主 ws config/ 树
+    /// 已由 protect_config_tree 覆盖）；executor 分离子进程经 env
+    /// `NEMESISBOT_PROTECT_OVERLAY_CONFIG` 镜像同根（缺省 None）。
+    pub protect_overlay_config: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for WorkspaceBoundary {
@@ -378,6 +401,10 @@ impl std::fmt::Debug for WorkspaceBoundary {
             .field("goals_guard", &self.goals_guard.is_some())
             .field("protect_log_tree", &self.protect_log_tree)
             .field("protect_config_tree", &self.protect_config_tree)
+            .field(
+                "protect_overlay_config",
+                &self.protect_overlay_config.is_some(),
+            )
             .finish()
     }
 }
@@ -491,6 +518,25 @@ pub fn validate_workspace_path(
                     path
                 ));
             }
+        }
+    }
+    // 项目独立配置档保护（2026-12-19 独立配置批）：写删族路径归一后
+    // **精确等于**受保护的 overlay config.json = 拒（restrict 短路之前，
+    // 不随边界开关松动、不受 editor_gate 旁路——与 logs/config 两闸同族）。
+    // 威胁模型与「精确文件比对非子树」的理由见
+    // [`WorkspaceBoundary::protect_overlay_config`]。
+    if family.is_write_delete()
+        && let Some(overlay) = &boundary.protect_overlay_config
+    {
+        let resolved_guard = canonicalize_for_compare(&canonical);
+        if resolved_guard == canonicalize_for_compare(overlay) {
+            return Err(format!(
+                "access denied: '{}' is the protected per-session config overlay. \
+                 This file governs this session's own model/tier/behavior settings \
+                 and must not be created, modified or deleted via file tools; \
+                 ask the user to edit it instead.",
+                path
+            ));
         }
     }
     // 仓库内部树保护（A4，2026-12-18）：写删族路径落在任何 `.git` 组件

@@ -772,6 +772,17 @@ pub fn knowledge_config_path_in_agent_home(home: &Path) -> PathBuf {
     resolve_agent_config_dir_in_home(home).join("config.knowledge.json")
 }
 
+/// `<agent home>/config/config.json` —— Agent home 域**主配置覆盖档**
+/// 构建器（项目会话独立配置批 2026-12-19；与
+/// [`knowledge_config_path_in_agent_home`] 同构——「会话级配置覆盖 =
+/// home/config/config.json」单点表达。字段级合并语义单一真相源 =
+/// nemesis-config `load_config_layered`；治理守卫见
+/// `WorkspaceBoundary.protect_overlay_config`——档在写围栏
+/// extra_roots 内，无守卫即自我提权面）。
+pub fn config_overlay_path_in_agent_home(home: &Path) -> PathBuf {
+    resolve_agent_config_dir_in_home(home).join("config.json")
+}
+
 /// `<workspace>/agents/agent/<id>/home/config` —— Agent 专题配置目录
 /// （委托 [`resolve_agent_config_dir_in_home`]）。
 pub fn resolve_agent_config_dir_in_workspace(workspace: &Path, agent_id: &str) -> PathBuf {
