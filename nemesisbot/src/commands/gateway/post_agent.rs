@@ -1404,10 +1404,18 @@ pub(crate) async fn init_post_agent(
                 #[cfg(feature = "terminal")]
                 {
                     let estop = shared_resources.estop.clone();
+                    // BUG-20261220-005：订阅先于 spawn 同步完成（watch send
+                    // 零订阅者时值不落——家族纪律 background_registry.rs
+                    // BUG-20261205-004 同款）+ AtomicBool 兜底（接线时已
+                    // engaged 也杀既有会话；kill_all_sessions 幂等，新连接
+                    // 另有 /ws/pty 入口闸拒绝）。
+                    let mut estop_rx = estop.subscribe();
                     tokio::spawn(async move {
-                        let mut rx = estop.subscribe();
-                        while rx.changed().await.is_ok() {
-                            if *rx.borrow() {
+                        if estop.is_engaged() {
+                            let _ = nemesis_web::pty::kill_all_sessions();
+                        }
+                        while estop_rx.changed().await.is_ok() {
+                            if *estop_rx.borrow() {
                                 let _ = nemesis_web::pty::kill_all_sessions();
                             }
                         }

@@ -322,6 +322,104 @@ async fn estop_watcher_cancels_running_workflow_executions() {
     );
 }
 
+/// BUG-20261220-005 回归锁（subscribe 前已 engaged 丢沿形态）：estop.trigger()
+/// 发生在 spawn_estop_watcher **之前**（watch 零订阅者窗口，send 值不落），
+/// watcher 接线后必须靠 AtomicBool 初值兜底仍取消运行中执行。家族纪律 =
+/// plugin_bridge.rs（交付审查 1.4）+ background_registry.rs（BUG-20261205-004
+/// 调试实录）同款；修复前订阅在任务体内且无兜底，丢沿后 changed() 永不醒，
+/// 执行跑满 delay 也不会 Cancelled。
+#[tokio::test]
+async fn estop_watcher_engaged_before_spawn_still_cancels() {
+    let engine = nemesis_workflow::engine::WorkflowEngine::new_arc();
+
+    let mut config = std::collections::HashMap::new();
+    config.insert("seconds".to_string(), serde_json::json!(30.0));
+    let node = nemesis_workflow::types::NodeDef {
+        id: "slow".to_string(),
+        node_type: "delay".to_string(),
+        config,
+        depends_on: vec![],
+        retry_count: 0,
+        timeout: None,
+        is_terminal: false,
+    };
+    let wf = nemesis_workflow::types::Workflow {
+        name: "estop-watch-preengaged".to_string(),
+        description: String::new(),
+        version: "1.0.0".to_string(),
+        triggers: vec![],
+        nodes: vec![node],
+        edges: vec![],
+        variables: std::collections::HashMap::new(),
+        metadata: std::collections::HashMap::new(),
+    };
+    engine
+        .register_workflow(wf)
+        .expect("register estop-watch-preengaged");
+
+    let estop = Arc::new(nemesis_agent::estop::EstopState::new());
+
+    // 后台跑（watcher 尚未接线）。
+    let engine_bg = engine.clone();
+    tokio::spawn(async move {
+        let _ = engine_bg
+            .run(
+                "estop-watch-preengaged",
+                std::collections::HashMap::new(),
+                Some(nemesis_workflow::types::TriggerSource::Cli),
+            )
+            .await;
+    });
+
+    // 等执行进入 Running。
+    let exec_id = {
+        let mut found = None;
+        for _ in 0..100 {
+            let execs = engine.list_executions(Some("estop-watch-preengaged")).await;
+            if let Some(e) = execs
+                .iter()
+                .find(|e| e.state == nemesis_workflow::types::ExecutionState::Running)
+            {
+                found = Some(e.id.clone());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        found.expect("execution 应在 2s 内进入 Running")
+    };
+
+    // 关键时序：trigger 先于 watcher 接线——此刻 watch 无订阅者，send 值
+    // 不落（丢沿）；watcher 只能靠 AtomicBool 初值兜底发现已 engaged。
+    estop.trigger();
+    super::workflow_secure_executor::spawn_estop_watcher(&engine, &estop);
+
+    // 轮询终态：兜底路径 cancel_all_running → Cancelled。
+    let mut final_state = None;
+    for _ in 0..200 {
+        let e = engine.get_execution(&exec_id).await.expect("执行必须存在");
+        let s = e.state;
+        match s {
+            nemesis_workflow::types::ExecutionState::Cancelled => {
+                final_state = Some(s);
+                break;
+            }
+            nemesis_workflow::types::ExecutionState::Running
+            | nemesis_workflow::types::ExecutionState::Pending => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            other => panic!(
+                "estop 触发后执行不得落到其它状态（{:?}）——取消接线只应产生 Cancelled",
+                other
+            ),
+        }
+    }
+    assert_eq!(
+        final_state,
+        Some(nemesis_workflow::types::ExecutionState::Cancelled),
+        "spawn 前已 engaged 的急停必须仍取消运行中执行（AtomicBool 初值兜底）"
+    );
+}
+
 /// BUG-20261108-012 回归锁：槽空（adapter stop 后 / start 前）= 停机窗口，
 /// execute 诚实报错——绝不回退裸注册表（工具不幂等，静默双执行）。
 #[tokio::test]
