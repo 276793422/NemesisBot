@@ -54,27 +54,31 @@ pub struct PromptTicket {
 ///
 /// `ticket` 由调用方生成（uuid），本模块不引入 RNG 依赖。插入时顺带清扫
 /// 过期项（有界内存；清扫成本 O(表长)，表长受 MAX_TICKETS 钳制）。
-pub fn issue(ticket: &str, session_key: &str, segment: &str, now: Instant) -> PromptTicket {
+///
+/// **满表返回 `None`**（BUG-20261219-021 起诚实上浮：旧形态静默发死票，
+/// 调用方拿到成功响应包装的不可用凭证，查看器打开才报「已失效」——护栏
+/// 宣称「诚实拒绝」实为谎言；现调用方必须把 None 转成面向用户的报错）。
+pub fn issue(ticket: &str, session_key: &str, segment: &str, now: Instant) -> Option<PromptTicket> {
     let ttl = Duration::from_secs(PROMPT_TICKET_TTL_SECS);
     let mut map = store().lock();
     map.retain(|_, e| now < e.expires_at);
     if map.len() >= MAX_TICKETS {
         // 满表 = 异常风暴（正常 10s 内自然泄洪）；诚实拒绝新票，不静默挤兑。
         tracing::warn!("[prompt_ticket] ticket table full ({MAX_TICKETS}), rejecting issue");
-    } else {
-        map.insert(
-            ticket.to_string(),
-            TicketEntry {
-                session_key: session_key.to_string(),
-                segment: segment.to_string(),
-                expires_at: now + ttl,
-            },
-        );
+        return None;
     }
-    PromptTicket {
+    map.insert(
+        ticket.to_string(),
+        TicketEntry {
+            session_key: session_key.to_string(),
+            segment: segment.to_string(),
+            expires_at: now + ttl,
+        },
+    );
+    Some(PromptTicket {
         ticket: ticket.to_string(),
         ttl_secs: PROMPT_TICKET_TTL_SECS,
-    }
+    })
 }
 
 /// 消费（单次语义 = 取出即删）：票据不存在/已用/已过期/(会话,段) 错配

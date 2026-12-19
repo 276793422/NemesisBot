@@ -168,12 +168,16 @@ impl ModuleHandler for ChatHandler {
                 .ok_or_else(|| "missing segment".to_string())?
                 .to_string();
             let ticket = uuid::Uuid::new_v4().to_string();
+            // BUG-20261219-021:满表 None 必须上浮为用户可见报错——静默回
+            // 死票会把失败包成成功(查看器打开才报「已失效」,文案还指向
+            // 重新打开这条必然再失败的路)。
             let issued = crate::handlers::prompt_ticket::issue(
                 &ticket,
                 &session_key,
                 &segment,
                 std::time::Instant::now(),
-            );
+            )
+            .ok_or_else(|| "系统繁忙：访问票据已达上限，请稍后重试".to_string())?;
             return Ok(Some(serde_json::json!({
                 "session_id": session_id,
                 "session_key": session_key,
