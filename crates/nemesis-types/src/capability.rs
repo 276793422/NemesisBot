@@ -55,7 +55,9 @@ impl ModelTier {
     /// budget=1 时首个坏调用即停轮，模型从未见到结构化错误回灌就终结
     /// （glm 单响应 2 个 exec 调用全错，第一发就烧光预算）。2 给
     /// 强模型一次「看到错误 → 下轮自纠」的机会；真正的死循环仍由
-    /// turn_guard ⑥ 兜底，不会因放宽预算而空转。
+    /// turn_guard ⑥ 兜底，不会因放宽预算而空转。停止判定为严格大于：
+    /// 第 budget+1 个连续畸形调用才终局，预算内每个畸形调用各换一次
+    /// 带回灌的自纠轮（BUG-20261220-003 落实本承诺）。
     pub fn validation_retry_budget(self) -> u32 {
         match self {
             ModelTier::Mini => 3,
