@@ -66,6 +66,14 @@ impl AgentLoop {
                 "子代理已终态（{status_str}），steer 拒绝——飞行中驾驶只对运行中任务生效"
             ));
         }
+        // BUG-20261219-013：delegate 任务跑在远端 B 端节点，本地 steer 队列
+        // 无人消费（入册抄宿主 loop_origin，origin 闸放行）——诚实拒绝而非
+        // 乐观假确认。
+        if t.origin == "delegate" {
+            return Err(
+                "集群 delegate 任务跑在远端节点，中途驾驶指令无法送达，暂不支持".to_string(),
+            );
+        }
         let origin = self.loop_origin();
         if t.loop_origin != origin {
             return Err(format!(

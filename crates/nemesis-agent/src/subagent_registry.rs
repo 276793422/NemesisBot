@@ -219,6 +219,9 @@ impl SubagentRegistry {
     ) {
         let mut inner = self.inner.lock();
         if let Some(t) = inner.tasks.get_mut(id) {
+            // 无终态守卫是有意语义（delegate_registry_tests.rs 钉死）：
+            // B 端真实结局回灌覆盖用户 cancel 的本地视图——cancel 只代表
+            // 「不再等待显示」，任务真相以回灌为准。
             t.status = status;
             t.finished_at_ms = Some(now_ms());
             t.rounds = rounds;
