@@ -221,8 +221,9 @@ pub(crate) fn migrate_legacy_max_tool_iterations(config_file: &std::path::Path) 
 /// ② posture INFO 一行：档位 + 各档位联动键的生效形态（哪些来自档位
 ///    缺省、哪些被显式键覆盖）——strict 升级用户排查「为什么执行体隔离
 ///    没开」（模板/typed save 写下的显式 false 覆盖档位缺省）的直接答案；
-/// ③ charter 未登记 WARN（standard+ 且 `<workspace>/config/agent_charter.
-///    json` 缺席——登记是建议面不是闸门，只提醒不拦截）。
+/// ③ charter 未登记 WARN（standard+ 且登记缺口：文件缺席 / 损坏 /
+///    purpose 未填写，判定见 `charter::registration_gap`——登记是建议面
+///    不是闸门，只提醒不拦截）。
 ///
 /// 读失败 = 按缺省档位 Basic 报告（与装配行为一致），不阻塞启动。
 pub(crate) fn log_security_level_posture(home: &std::path::Path) {
@@ -289,16 +290,18 @@ pub(crate) fn log_security_level_posture(home: &std::path::Path) {
          （tier-default=按档位缺省，explicit=显式配置覆盖档位）"
     );
     if level.charter_required() {
-        let charter = crate::common::workspace_path(home)
-            .join("config")
-            .join("agent_charter.json");
-        if !charter.exists() {
+        // BUG-20261219-016：缺口判定归 charter 模块（onboard 恒播种空种子，
+        // 旧「文件缺席」谓词让走过 onboard 的未登记用户永不触发）。
+        let workspace = crate::common::workspace_path(home);
+        if let Some(gap) =
+            nemesis_web::handlers::charter::registration_gap(&workspace.to_string_lossy())
+        {
+            // BUG-20261219-015：Dashboard 无 charter 编辑面（W1 报告已知边界），指路改 WSAPI/文件。
             tracing::warn!(
-                "[Security] {:?} 档要求用途登记（agent_charter）但 {} 不存在：\
-                 建议完成用途/场景/边界声明（Dashboard 设置页或 WSAPI charter.set）。\
+                "[Security] {:?} 档要求用途登记（agent_charter）但 {gap}：\
+                 建议完成用途/场景/边界声明（WSAPI charter.set 或直接编辑该文件）。\
                  登记是建议面，不拦截启动。",
-                level,
-                charter.display()
+                level
             );
         }
     }

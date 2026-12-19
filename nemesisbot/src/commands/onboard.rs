@@ -53,7 +53,8 @@ pub fn onboard_default(home: &Path, local: bool, mode: OnboardMode) -> anyhow::R
     // --- Step 0: 用途登记种子（W1 #1 安全图谱批）---
     // agent_charter.json（用途/场景/边界声明）种子落盘（已存在不覆盖
     // ——登记是用户意志，onboard 只补缺席）。purpose 留空引导填写；
-    // 编辑面 = 直接改文件 / WSAPI charter.set / Dashboard。
+    // 编辑面 = 直接改文件 / WSAPI charter.set（BUG-20261219-015：Dashboard
+    // 无 charter 编辑面，勿再指路）。
     // BUG-20261212-110：恒传 Seed——注释声称「已存在不覆盖」但 Cli 模式
     // 下 write_if_absent 会覆写用户已填写的用途登记，自申报用途被模板
     // 静默清零与登记语义矛盾；charter 是补缺席种子，与 Cli 的「恢复模板」

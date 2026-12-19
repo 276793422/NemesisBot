@@ -2,7 +2,10 @@
 //! 全部用自建 temp workspace 显式传路径（read/write_charter 均按入参
 //! 定位），不重定向 home、不触碰真实盘工作区。
 
-use super::{AgentCharter, merge_charter_fields, plan_mode_hint, read_charter, write_charter};
+use super::{
+    AgentCharter, merge_charter_fields, plan_mode_hint, read_charter, registration_gap,
+    write_charter,
+};
 
 fn temp_workspace(tag: &str) -> std::path::PathBuf {
     let base = std::env::temp_dir().join(format!(
@@ -127,4 +130,71 @@ fn concurrent_sets_all_fields_survive() {
     assert!(c.read_only, "read_only 存活");
     assert_eq!(c.scenarios, vec!["场景A".to_string()], "scenarios 存活");
     assert_eq!(c.boundaries, vec!["不删库".to_string()], "boundaries 存活");
+}
+
+// BUG-20261219-016 回归锁：standard+ 档「charter 未登记 WARN」的缺口
+// 判定必须覆盖 onboard 播种态——旧谓词只看文件缺席，而 onboard Step 0
+// 恒播种空 purpose 种子，走过 onboard 的未登记用户结构性永不触发 WARN。
+#[test]
+fn registration_gap_covers_absent_seed_corrupt_and_registered() {
+    let ws = temp_workspace("gap");
+    let ws_str = ws.to_str().unwrap();
+    // ① 文件缺席（手建工作区）= 缺口。
+    let gap = registration_gap(ws_str).expect("缺席 = 未登记");
+    assert!(gap.contains("不存在"), "缺席缺口描述：{gap}");
+    // ② onboard 种子原样落盘（purpose 空）= 仍是缺口——旧谓词在此放行。
+    std::fs::create_dir_all(ws.join("config")).unwrap();
+    std::fs::write(super::charter_path(ws_str), super::seed_json()).unwrap();
+    let gap = registration_gap(ws_str).expect("空种子 = 未登记（purpose 空 = 未登记）");
+    assert!(gap.contains("未填写"), "空种子缺口描述：{gap}");
+    // ③ 填写 purpose（WSAPI set 盖章）= 已登记，无缺口。
+    merge_charter_fields(ws_str, &serde_json::json!({ "purpose": "代码审计" })).unwrap();
+    assert!(registration_gap(ws_str).is_none(), "purpose 已填 = 已登记");
+    // ④ 损坏文件 = 登记面不可用，视同缺口（不静默放行）。
+    std::fs::write(super::charter_path(ws_str), "{ not json").unwrap();
+    let gap = registration_gap(ws_str).expect("损坏 = 视同未登记");
+    assert!(gap.contains("解析失败"), "损坏缺口描述：{gap}");
+    // ⑤ 纯空白 purpose（手编文件）同样算未填写。
+    std::fs::write(
+        super::charter_path(ws_str),
+        r#"{"purpose":"   ","scenarios":[],"read_only":false,"boundaries":[],"updated_at":0}"#,
+    )
+    .unwrap();
+    assert!(
+        registration_gap(ws_str).is_some(),
+        "纯空白 purpose = 未填写"
+    );
+}
+
+// BUG-20261219-017 回归锁：set 响应必须是落盘真相（带本次盖章的
+// updated_at）——旧实现回传盖章前快照：首次 set 响应 updated_at:0（=
+// 「从未显式登记过」的谎报），旧戳文件上的 set 回传上一次的旧戳。
+#[test]
+fn merge_response_matches_disk_with_fresh_stamp() {
+    let ws = temp_workspace("stamp");
+    let ws_str = ws.to_str().unwrap();
+    // ① 首次 set（文件缺席起步）：响应必须带新盖的时间戳且 = 落盘值。
+    let (c, _) =
+        merge_charter_fields(ws_str, &serde_json::json!({ "purpose": "首次登记" })).unwrap();
+    assert!(
+        c.updated_at > 0,
+        "首次 set 响应的 updated_at 必须是盖章值：{}",
+        c.updated_at
+    );
+    let (disk, _) = read_charter(ws_str).unwrap();
+    assert_eq!(c, disk, "set 响应 = 落盘真相");
+    // ② 旧戳文件上的 set：响应时间戳必须前进到本次盖章（旧实现回传旧戳 5）。
+    std::fs::write(
+        super::charter_path(ws_str),
+        r#"{"purpose":"旧","scenarios":[],"read_only":false,"boundaries":[],"updated_at":5}"#,
+    )
+    .unwrap();
+    let (c, _) = merge_charter_fields(ws_str, &serde_json::json!({ "read_only": true })).unwrap();
+    assert!(
+        c.updated_at > 5,
+        "set 响应必须回传本次盖章而非旧戳：{}",
+        c.updated_at
+    );
+    assert!(c.read_only, "PATCH 字段生效");
+    assert_eq!(c.purpose, "旧", "缺省字段保留");
 }

@@ -9074,3 +9074,111 @@ fn events_injector_consumes_bus_acceptance_bug20261214_024() {
     unsafe { std::env::remove_var("NEMESISBOT_HOME") };
     drop(guard);
 }
+
+// -------------------------------------------------------------------------
+// charter 未登记 WARN（#2 安全分级 ③；BUG-20261219-016 回归锁）
+// -------------------------------------------------------------------------
+
+/// posture 日志捕获 writer（与 common/tests 的 PanicCaptureWriter 同款；
+/// 那边是模块私有件，就地写）。
+#[derive(Clone, Default)]
+struct PostureCaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for PostureCaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for PostureCaptureWriter {
+    type Writer = PostureCaptureWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// 在线程局部 subscriber 下跑 posture 函数，返回捕获到的 WARN 级输出。
+fn capture_posture_warns(home: &std::path::Path) -> String {
+    let captured = PostureCaptureWriter::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || log_security_level_posture(home));
+    String::from_utf8_lossy(&captured.0.lock().unwrap()).to_string()
+}
+
+/// BUG-20261219-016：standard+ 档「charter 未登记 WARN」必须能触达走过
+/// onboard 的用户——onboard Step 0 恒播种空 purpose 种子，旧谓词只看文件
+/// 缺席 → 全体 onboard 用户结构性静默（档位表 / onboard 模板描述承诺的
+/// 提醒永不出现）。
+#[test]
+fn charter_warn_reaches_seeded_empty_purpose_at_standard_plus() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let config_dir = |home: &std::path::Path| {
+        let charter = crate::common::workspace_path(home)
+            .join("config")
+            .join("agent_charter.json");
+        std::fs::create_dir_all(charter.parent().unwrap()).unwrap();
+        charter
+    };
+
+    // ① onboard 播种态（purpose 空）：standard / strict 都必须 WARN。
+    let seeded_home = tmp.path().join("seeded-home");
+    let charter = config_dir(&seeded_home);
+    std::fs::write(&charter, nemesis_web::handlers::charter::seed_json()).unwrap();
+    for level in ["standard", "strict"] {
+        std::fs::write(
+            crate::common::config_path(&seeded_home),
+            format!(r#"{{"security":{{"level":"{level}"}}}}"#),
+        )
+        .unwrap();
+        let out = capture_posture_warns(&seeded_home);
+        assert!(
+            out.contains("档要求用途登记") && out.contains("未填写"),
+            "{level} 档空种子 charter 必须触发未登记 WARN：{out:?}"
+        );
+    }
+
+    // ② 填写 purpose 后静默（已登记）。
+    std::fs::write(
+        &charter,
+        r#"{"purpose":"内部运维助手","scenarios":[],"read_only":false,"boundaries":[],"updated_at":1}"#,
+    )
+    .unwrap();
+    let out = capture_posture_warns(&seeded_home);
+    assert!(
+        !out.contains("档要求用途登记"),
+        "purpose 已填不得再 WARN：{out:?}"
+    );
+
+    // ③ 文件缺席（旧谓词唯一能触达的形态）照常 WARN。
+    let absent_home = tmp.path().join("absent-home");
+    config_dir(&absent_home);
+    std::fs::write(
+        crate::common::config_path(&absent_home),
+        r#"{"security":{"level":"standard"}}"#,
+    )
+    .unwrap();
+    let out = capture_posture_warns(&absent_home);
+    assert!(out.contains("不存在"), "缺席必须 WARN：{out:?}");
+
+    // ④ basic 档不要求登记：空种子不 WARN。
+    std::fs::write(
+        crate::common::config_path(&seeded_home),
+        r#"{"security":{"level":"basic"}}"#,
+    )
+    .unwrap();
+    std::fs::write(&charter, nemesis_web::handlers::charter::seed_json()).unwrap();
+    let out = capture_posture_warns(&seeded_home);
+    assert!(
+        !out.contains("档要求用途登记"),
+        "basic 档不要求 charter：{out:?}"
+    );
+}

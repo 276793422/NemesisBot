@@ -1088,8 +1088,8 @@ impl SecurityLevel {
         self == SecurityLevel::Strict
     }
 
-    /// charter（用途登记）是否要求（standard+：缺席只 WARN 不拦截——
-    /// 登记是建议面不是闸门）。
+    /// charter（用途登记）是否要求（standard+：未登记只 WARN 不拦截——
+    /// 缺席 / 损坏 / purpose 未填写都算未登记；登记是建议面不是闸门）。
     pub fn charter_required(self) -> bool {
         matches!(self, SecurityLevel::Standard | SecurityLevel::Strict)
     }
