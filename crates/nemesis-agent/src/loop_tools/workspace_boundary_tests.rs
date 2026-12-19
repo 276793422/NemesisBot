@@ -1442,3 +1442,42 @@ fn overlay_sibling_prefix_not_matched() {
     .unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// BUG-20261220-004 回归锁（Windows 专属形态）：NTFS 大小写不敏感——文件
+// 缺席窗口（惰性物化常态）走「存在祖先 + 词法尾巴」，尾巴保留输入大小写，
+// 整路径精确等值会被大小写变体绕过：写 `CONFIG.JSON` 即写出 overlay 本体
+// （NTFS 同名同目录条目），自我改配闭环复活。与 logs/config/.git 三闸的
+// eq_ignore_ascii_case 折叠先例同域。
+#[cfg(windows)]
+#[test]
+fn overlay_case_variant_denied_while_absent() {
+    let root = temp_dir("ovl6_case_absent");
+    let home = root.join("agents").join("proj-1").join("home");
+    let b = boundary_with_overlay(&root, &home);
+    let evil = home.join("config").join("CONFIG.JSON");
+    let err = validate_workspace_path(&ps(&evil), &b, FenceOpFamily::WriteDelete).unwrap_err();
+    assert!(
+        err.contains("protected per-session config overlay"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn overlay_case_variant_denied_after_existence() {
+    // 文件已在盘（NTFS 保留创建形态 CONFIG.JSON）：两侧 canonicalize 都
+    // 返回盘上真形 → 等值本来即命中；本测钉住该臂不因修复回退。
+    let root = temp_dir("ovl7_case_exists");
+    let home = root.join("agents").join("proj-1").join("home");
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    std::fs::write(home.join("config").join("CONFIG.JSON"), b"{}").unwrap();
+    let b = boundary_with_overlay(&root, &home);
+    let overlay = nemesis_path::config_overlay_path_in_agent_home(&home);
+    let err = validate_workspace_path(&ps(&overlay), &b, FenceOpFamily::WriteDelete).unwrap_err();
+    assert!(
+        err.contains("protected per-session config overlay"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

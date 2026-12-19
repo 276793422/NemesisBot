@@ -520,16 +520,27 @@ pub fn validate_workspace_path(
             }
         }
     }
-    // 项目独立配置档保护（2026-12-19 独立配置批）：写删族路径归一后
-    // **精确等于**受保护的 overlay config.json = 拒（restrict 短路之前，
-    // 不随边界开关松动、不受 editor_gate 旁路——与 logs/config 两闸同族）。
-    // 威胁模型与「精确文件比对非子树」的理由见
-    // [`WorkspaceBoundary::protect_overlay_config`]。
+    // 项目独立配置档保护（2026-12-19 独立配置批）：写删族路径归一后命中
+    // 受保护的 overlay config.json = 拒（restrict 短路之前，不随边界开关
+    // 松动、不受 editor_gate 旁路——与 logs/config 两闸同族）。威胁模型与
+    // 「精确文件比对非子树」的理由见 [`WorkspaceBoundary::protect_overlay_config`]。
     if family.is_write_delete()
         && let Some(overlay) = &boundary.protect_overlay_config
     {
         let resolved_guard = canonicalize_for_compare(&canonical);
-        if resolved_guard == canonicalize_for_compare(overlay) {
+        let resolved_overlay = canonicalize_for_compare(overlay);
+        // BUG-20261220-004：Windows 折叠比对（NTFS 大小写不敏感——文件缺席
+        // 窗口词法尾巴保留输入大小写，精确等值被 CONFIG.JSON 变体绕过，写出
+        // 即 overlay 本体）；Linux/macOS 大小写敏感=两个真不同文件，精确比
+        // 对不误伤。
+        let hits_overlay = if cfg!(windows) {
+            resolved_guard
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&resolved_overlay.to_string_lossy())
+        } else {
+            resolved_guard == resolved_overlay
+        };
+        if hits_overlay {
             return Err(format!(
                 "access denied: '{}' is the protected per-session config overlay. \
                  This file governs this session's own model/tier/behavior settings \
