@@ -1791,6 +1791,33 @@ fn trash_moves_pending_sidecar_and_taking_into_entry() {
 }
 
 #[test]
+fn restore_brings_pending_taking_back_to_derived_path() {
+    // BUG-20261219-025 回归：`.taking` 崩溃残留 restore 回 with_extension
+    // 派生路径（base 回 base 位、残留回残留位，各归各位——take 下一轮
+    // 残留优先收走的形态成立）。
+    let t = TempTrash::new("pend_taking_restore");
+    let key = make_session(&t, "ptr", "暂停中", &["q1"]);
+    put_pending(&t, &key, "排队一");
+    let taking = pending_src(&t, &key).with_extension("taking");
+    std::fs::write(
+        &taking,
+        serde_json::json!({"session_key": key, "content": "taking 残留"}).to_string(),
+    )
+    .unwrap();
+
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    assert!(!pending_src(&t, &key).exists() && !taking.exists());
+
+    let out = trash_restore_in(&t.loc, &entry, None).unwrap();
+    assert_eq!(out["restored"].as_str().unwrap(), key);
+    assert!(
+        pending_src(&t, &key).is_file(),
+        "base pending 必须回 base 位"
+    );
+    assert!(taking.is_file(), ".taking 残留必须回 with_extension 派生位");
+}
+
+#[test]
 fn restore_brings_pending_back_to_key() {
     let t = TempTrash::new("pend_restore");
     let key = make_session(&t, "pr", "暂停中", &["q1"]);
@@ -1931,4 +1958,884 @@ fn purge_reincarnated_keeps_session_error_lines() {
     trash_purge_in(&t.loc, &entry).unwrap();
 
     assert_eq!(se_line_count(&t), 1, "转世守卫：新会话行幸存");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261219-026/027/028/029：整树臂「存量扁平绑定」会话的平面材料 +
+// 回滚保条目 + 滞留树条目恢复
+// ---------------------------------------------------------------------------
+//
+// 存量扁平绑定 = 锚 meta 只带 home id（无类型段），资产树在扁平位
+// `agents/{id}/home`，**记录面留在全局平面位**（jsonl/pending/boundary/
+// todo/ledger/capture——定形纪律「存量原地」）。整树臂此前只收「树 + 锚
+// meta + 写位 log_path」，平面其余材料滞留原位；写位 log_path 在平面残留
+// 为空时把存量绑定升格 typed（锚与资产树解绑）。
+
+/// 造「存量扁平绑定」会话：锚 meta 只带 id，扁平位 home 树只装资产
+/// （plans/），记录面由调用方按需摆到平面位。返回 (key, home_id)。
+fn make_legacy_tree_session(t: &TempTrash, tag: &str, title: &str) -> (String, String) {
+    let key = web_key(tag);
+    let hid = home_id_hex(tag);
+    put_tree_meta(t, &key, title, &hid, None);
+    let tree = t.loc.home_tree_path(None, &hid);
+    std::fs::create_dir_all(tree.join("plans")).unwrap();
+    std::fs::write(tree.join("plans").join("p.md"), "# legacy plan\n").unwrap();
+    (key, hid)
+}
+
+/// 存量会话的平面记录面四件（boundary/todo/ledger/capture）及其平面位。
+struct LegacyFlatRecords {
+    boundary: PathBuf,
+    todo: PathBuf,
+    ledger: PathBuf,
+    capture: PathBuf,
+}
+
+fn put_legacy_flat_records(t: &TempTrash, key: &str) -> LegacyFlatRecords {
+    put_boundary(t, key, "turn_end");
+    put_todo(
+        t,
+        key,
+        &[serde_json::json!({"content": "t1", "status": "pending"})],
+    );
+    put_ledger(t, key);
+    put_capture(t, key);
+    LegacyFlatRecords {
+        boundary: t.loc.boundary_path(key),
+        todo: t.loc.todo_path(key),
+        ledger: t.loc.ledger_remove_targets(key).swap_remove(0),
+        capture: crate::capture_sink::capture_dir_at(t.loc.capture_root(), key),
+    }
+}
+
+/// 文件或目录树字节合计（清单 bytes 断言基线）。
+fn fs_size(p: &std::path::Path) -> u64 {
+    if p.is_dir() {
+        dir_size_recursive(p)
+    } else {
+        std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    }
+}
+
+/// BUG-20261219-026 回归：存量扁平绑定会话软删，平面 pending + `.taking`
+/// 崩溃残留必须随条目进站。旧实现整树臂不收平面 pending——滞留原点 →
+/// pending_sessions 仍列出 → drain「会话已删除」臂在恢复窗口内 take+丢弃
+/// → restore 排队丢失（BUG-20261215-010 声称消灭的形态在整树臂存量会话
+/// 上复现）。
+#[test]
+fn tree_legacy_binding_collects_flat_pending_and_restores() {
+    let t = TempTrash::new("tree-legacy-pend");
+    let (key, hid) = make_legacy_tree_session(&t, "legpend", "存量排队");
+    put_msg(&t, &key, "user", "flat q");
+    put_pending(&t, &key, "排队一");
+    let taking = pending_src(&t, &key).with_extension("taking");
+    std::fs::write(&taking, "{\"content\":\"taking 残留\"}\n").unwrap();
+
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    let ed = t.entry_dir(&entry);
+    assert!(
+        ed.join("pending.sidecar").is_file(),
+        "BUG-20261219-026：存量扁平绑定的平面 pending 必须随条目进站"
+    );
+    assert!(
+        ed.join("pending.taking").is_file(),
+        "BUG-20261219-026：.taking 崩溃残留必须随条目进站"
+    );
+    assert!(
+        !pending_src(&t, &key).exists() && !taking.exists(),
+        "原点不得滞留 pending（滞留 = drain 作废窗口）"
+    );
+
+    let out = trash_restore_in(&t.loc, &entry, None).expect("恢复");
+    assert_eq!(out["restored"], serde_json::json!(key));
+    assert!(pending_src(&t, &key).is_file(), "restore 带回 base pending");
+    assert!(taking.is_file(), "restore 带回 .taking 残留");
+    assert_eq!(read_msgs(&t, &key).len(), 1, "平面 jsonl 回位");
+    assert!(
+        t.loc
+            .home_tree_path(None, &hid)
+            .join("plans")
+            .join("p.md")
+            .is_file(),
+        "资产树回扁平位"
+    );
+    assert!(!ed.exists(), "条目清掉");
+}
+
+/// BUG-20261219-028 回归：存量扁平绑定会话软删，平面记录面（boundary /
+/// todo / ledger / capture）必须随条目进站、恢复各回各位。旧实现整树臂
+/// 把它们留在原位：ledger/boundary 被同键重建的会话继承（平面臂显式
+/// 摘除防的形态）、capture（会话内容副本，隐私面）滞留到 capture 族 TTL、
+/// todo 无 TTL 只等 purge。
+#[test]
+fn tree_legacy_binding_collects_flat_records_and_restores() {
+    let t = TempTrash::new("tree-legacy-records");
+    let (key, hid) = make_legacy_tree_session(&t, "legrec", "存量记录面");
+    put_msg(&t, &key, "user", "flat q");
+    let flat = put_legacy_flat_records(&t, &key);
+    let expected_bytes = fs_size(&t.loc.log_path(&key))
+        + fs_size(&t.loc.meta_path(&key))
+        + fs_size(&t.loc.home_tree_path(None, &hid))
+        + fs_size(&flat.boundary)
+        + fs_size(&flat.todo)
+        + fs_size(&flat.ledger)
+        + fs_size(&flat.capture);
+
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    let ed = t.entry_dir(&entry);
+    assert!(
+        ed.join("boundary.jsonl").is_file(),
+        "BUG-20261219-028：平面 boundary 必须随条目进站"
+    );
+    assert!(ed.join("todo.json").is_file(), "平面 todo 随条目进站");
+    assert!(ed.join("ledger.jsonl").is_file(), "平面 ledger 随条目进站");
+    assert!(
+        ed.join("capture").join("00.summary.json").is_file(),
+        "平面 capture 随条目进站"
+    );
+    assert!(
+        !flat.boundary.exists()
+            && !flat.todo.exists()
+            && !flat.ledger.exists()
+            && !flat.capture.exists(),
+        "BUG-20261219-028：平面位不得滞留记录面"
+    );
+    let mf: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(ed.join("trash.json")).unwrap()).unwrap();
+    assert_eq!(
+        mf["bytes"],
+        serde_json::json!(expected_bytes),
+        "清单字节合计含平面材料"
+    );
+    assert_eq!(
+        mf["todo"],
+        serde_json::json!(true),
+        "条目带 todo 副本标记如实"
+    );
+    assert_eq!(
+        mf["message_count"],
+        serde_json::json!(1),
+        "树内无 chat_log → 计数回落平面 jsonl"
+    );
+
+    trash_restore_in(&t.loc, &entry, None).expect("恢复");
+    assert!(
+        flat.boundary.is_file()
+            && flat.todo.is_file()
+            && flat.ledger.is_file()
+            && flat.capture.join("00.summary.json").is_file(),
+        "BUG-20261219-028：平面记录面恢复后各回各位"
+    );
+    assert_eq!(read_msgs(&t, &key).len(), 1, "平面 jsonl 回位");
+    assert!(
+        t.loc
+            .home_tree_path(None, &hid)
+            .join("plans")
+            .join("p.md")
+            .is_file(),
+        "资产树回扁平位"
+    );
+    assert!(!ed.exists(), "条目清掉");
+}
+
+/// BUG-20261219-029 回归（恢复面）：滞留树条目——树在条目、锚 meta 仍在
+/// 原键（删除在树搬走后失败且回滚未成 / 崩溃）。旧实现恢复冲突检测把它
+/// 当「目标键会话已重建」永久拒绝（只能 purge 丢树）；修复后识别为删除
+/// 事务的逆操作续作完成。
+#[test]
+fn tree_restore_recognizes_stranded_tree_entry() {
+    let t = TempTrash::new("tree-stranded");
+    let (key, hid) = make_tree_session(&t, "treestranded", "滞留树", Some("project"));
+    let tree_src = t.loc.home_tree_path(Some("project"), &hid);
+    let before = tree_listing(&tree_src);
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    let ed = t.entry_dir(&entry);
+    std::fs::rename(ed.join("meta.json"), t.loc.meta_path(&key)).unwrap();
+
+    let out = trash_restore_in(&t.loc, &entry, None).expect("滞留树条目恢复须续作完成");
+    assert_eq!(out["restored"], serde_json::json!(key));
+    assert_eq!(tree_listing(&tree_src), before, "树回原位");
+    assert!(t.loc.meta_path(&key).is_file(), "锚 meta 原样在键");
+    assert!(!ed.exists(), "条目清掉");
+}
+
+/// BUG-20261219-029 配套：存量扁平绑定的滞留条目（删除前缀做到一半——
+/// jsonl + pending 已进站、其余平面材料仍在原位、锚 meta 在键）恢复按
+/// 盘面事实续作：条目内有才算期望，各回各位。
+#[test]
+fn tree_restore_stranded_legacy_entry_resumes_from_disk_facts() {
+    let t = TempTrash::new("tree-stranded-legacy");
+    let (key, hid) = make_legacy_tree_session(&t, "legstrand", "存量滞留");
+    put_msg(&t, &key, "user", "flat q");
+    put_pending(&t, &key, "排队一");
+    let flat = put_legacy_flat_records(&t, &key);
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    let ed = t.entry_dir(&entry);
+    std::fs::rename(ed.join("meta.json"), t.loc.meta_path(&key)).unwrap();
+    for (name, origin) in [
+        ("boundary.jsonl", &flat.boundary),
+        ("todo.json", &flat.todo),
+        ("ledger.jsonl", &flat.ledger),
+        ("capture", &flat.capture),
+    ] {
+        let src = ed.join(name);
+        if src.exists() {
+            std::fs::rename(&src, origin).unwrap();
+        }
+    }
+
+    let out = trash_restore_in(&t.loc, &entry, None).expect("存量滞留条目恢复");
+    assert_eq!(out["restored"], serde_json::json!(key));
+    assert!(
+        flat.boundary.is_file()
+            && flat.todo.is_file()
+            && flat.ledger.is_file()
+            && flat.capture.join("00.summary.json").is_file(),
+        "未进站的平面材料原样在位"
+    );
+    assert!(
+        t.loc.log_path(&key).is_file() && pending_src(&t, &key).is_file(),
+        "已进站的 jsonl + pending 回位"
+    );
+    assert!(
+        t.loc
+            .home_tree_path(None, &hid)
+            .join("plans")
+            .join("p.md")
+            .is_file(),
+        "资产树回扁平位"
+    );
+    assert!(t.loc.meta_path(&key).is_file(), "锚 meta 原样在键");
+    assert!(!ed.exists(), "条目清掉");
+}
+
+/// BUG-20261219-028 兜底臂：修复前入站的存量整树条目（平面材料滞留原
+/// 位）——purge = 硬删归零，滞留的平面材料一并清。
+#[test]
+fn purge_cascades_stranded_flat_materials_of_legacy_tree_entry() {
+    let t = TempTrash::new("tree-legacy-purge");
+    let (key, _hid) = make_legacy_tree_session(&t, "legpurge", "存量清除");
+    put_msg(&t, &key, "user", "flat q");
+    put_pending(&t, &key, "排队一");
+    let taking = pending_src(&t, &key).with_extension("taking");
+    std::fs::write(&taking, "{}\n").unwrap();
+    let flat = put_legacy_flat_records(&t, &key);
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    let ed = t.entry_dir(&entry);
+    // 修复前入站的条目形态：平面材料滞留原位（条目只含树 + meta + jsonl）。
+    for (name, origin) in [
+        ("pending.sidecar", pending_src(&t, &key)),
+        ("pending.taking", taking.clone()),
+        ("boundary.jsonl", flat.boundary.clone()),
+        ("todo.json", flat.todo.clone()),
+        ("ledger.jsonl", flat.ledger.clone()),
+        ("capture", flat.capture.clone()),
+    ] {
+        let src = ed.join(name);
+        if src.exists() {
+            std::fs::rename(&src, &origin).unwrap();
+        }
+    }
+
+    trash_purge_in(&t.loc, &entry).expect("purge");
+    assert!(!ed.exists(), "条目清掉");
+    assert!(
+        !pending_src(&t, &key).exists() && !taking.exists(),
+        "BUG-20261219-028：滞留的 pending(+残留) 随 purge 清"
+    );
+    assert!(
+        !flat.boundary.exists()
+            && !flat.todo.exists()
+            && !flat.ledger.exists()
+            && !flat.capture.exists(),
+        "BUG-20261219-028：滞留的平面记录面随 purge 清"
+    );
+}
+
+/// BUG-20261219-029 回归（删除面，Windows 形态）：③ meta 搬移失败且树
+/// 回滚不成（原位类型段被占）——旧实现记一条 error 日志后照样
+/// `remove_dir_all(entry)`，滞留的 home 树被销毁（日志却声称「恢复可
+/// 重试」）。修复后回滚未成 = 条目保留（树在条目内）、Err 点名条目；
+/// 解障后恢复走滞留续作把树送回原位。
+#[cfg(windows)]
+#[test]
+fn tree_rollback_failure_keeps_entry_with_tree_for_restore() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let t = TempTrash::new("tree-rb-fail");
+    let (key, hid) = make_tree_session(&t, "treerbfail", "回滚失败", Some("project"));
+    let tree_src = t.loc.home_tree_path(Some("project"), &hid);
+    let type_dir = tree_src.parent().unwrap().parent().unwrap().to_path_buf();
+    let before = tree_listing(&tree_src);
+    // meta 持久句柄锁：③ rename 穿满重试窗口必败（≥500ms）。
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(t.loc.meta_path(&key))
+        .unwrap();
+    // 看守线程：树进条目（②）且类型段壳摘除后，在原位落一个普通文件 →
+    // 树回滚（父目录重建 + rename）必败。
+    let probe_root = t.loc.trash_root().to_path_buf();
+    let blocker_dir = type_dir.clone();
+    let watcher = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let entry = loop {
+            let hit = std::fs::read_dir(&probe_root).ok().and_then(|rd| {
+                rd.flatten()
+                    .find(|e| e.path().join("home").is_dir())
+                    .map(|e| e.path())
+            });
+            if let Some(e) = hit {
+                break e;
+            }
+            assert!(std::time::Instant::now() < deadline, "树未进条目");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        while blocker_dir.exists() {
+            assert!(std::time::Instant::now() < deadline, "类型段壳未摘除");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::write(&blocker_dir, "block").unwrap();
+        entry
+    });
+
+    let err = trash_chat_log_in(&t.loc, &key, "single").unwrap_err();
+    let entry_path = watcher.join().unwrap();
+    let entry_name = entry_path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    drop(lock);
+    assert!(
+        err.contains(&entry_name),
+        "Err 须点名滞留条目（可在回收站恢复）: {err}"
+    );
+    assert!(
+        entry_path.join("home").join("plans").join("p.md").is_file(),
+        "BUG-20261219-029：回滚未成时条目必须保留（树在条目内）: {err}"
+    );
+    assert!(t.loc.meta_path(&key).is_file(), "锚 meta 仍在原键");
+
+    // 解障后恢复：滞留树条目续作完成，树回原位。
+    std::fs::remove_file(&type_dir).unwrap();
+    let out = trash_restore_in(&t.loc, &entry_name, None).expect("滞留条目恢复");
+    assert_eq!(out["restored"], serde_json::json!(key));
+    assert_eq!(tree_listing(&tree_src), before, "树回原位");
+    assert!(!entry_path.exists(), "条目清掉");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261219-030：平面侧车四族的删除级联
+// ---------------------------------------------------------------------------
+
+/// 平面侧车四族的全局平面位（注入目录公式，与生产闭包同形：iqueue/
+/// notices 在 session_logs、wip 在 `{workspace}/logs/wip`、replay 在
+/// boundary 目录）。
+struct FlatSidecars {
+    iqueue: PathBuf,
+    notices: PathBuf,
+    wip: PathBuf,
+    replay: PathBuf,
+}
+
+/// 侧车崩溃残留位（追加后缀不换扩展——与 `mirror_take_raw` /
+/// `mirror_write` 同公式；sanitize 保留点号，`with_extension` 会截错名）。
+fn with_suffix(path: &std::path::Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn put_flat_sidecars(t: &TempTrash, key: &str) -> FlatSidecars {
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(key);
+    let sc = FlatSidecars {
+        iqueue: t.root.join("session_logs").join(format!("{safe}.iqueue")),
+        notices: t.root.join("session_logs").join(format!("{safe}.notices")),
+        wip: t
+            .root
+            .join("logs")
+            .join("wip")
+            .join(format!("{safe}.jsonl")),
+        replay: t.root.join("boundary").join(format!("{safe}.replay.jsonl")),
+    };
+    for (p, body) in [
+        (&sc.iqueue, "{\"content\":\"queued instruction\"}\n"),
+        (&sc.notices, "{\"content\":\"notice\"}\n"),
+        (
+            &sc.wip,
+            "{\"t\":\"tool_start\",\"ts\":1,\"call_id\":\"c1\",\"tool\":\"write_file\",\"args\":\"{}\"}\n",
+        ),
+        (&sc.replay, "{\"kind\":\"request_projection\"}\n"),
+    ] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+    sc
+}
+
+/// 仍在场的族名（断言面：空 = 四族平面位全清）。
+fn sidecars_present(sc: &FlatSidecars) -> Vec<&'static str> {
+    [
+        ("iqueue", &sc.iqueue),
+        ("notices", &sc.notices),
+        ("wip", &sc.wip),
+        ("replay", &sc.replay),
+    ]
+    .into_iter()
+    .filter(|(_, p)| p.exists())
+    .map(|(name, _)| name)
+    .collect()
+}
+
+/// A3 两族的镜像 + 崩溃残留共六位是否全清。
+fn a3_positions_clear(sc: &FlatSidecars) -> bool {
+    [
+        sc.iqueue.clone(),
+        with_suffix(&sc.iqueue, ".taking"),
+        with_suffix(&sc.iqueue, ".mirror.tmp"),
+        sc.notices.clone(),
+        with_suffix(&sc.notices, ".taking"),
+        with_suffix(&sc.notices, ".mirror.tmp"),
+    ]
+    .into_iter()
+    .all(|p| !p.exists())
+}
+
+/// BUG-20261219-030 回归（平面形态软删）：四族平面侧车不得滞留原位。
+/// 旧实现级联面只到 ledger/capture——iqueue/notices 等 sweeper tick（≤10s
+/// 窗口内同键新会话 hydrate 继承前任排队），wip/replay 无任何清扫臂
+/// 永久滞留（同键新会话读到前任「中断现场」被要求续做前任未完成的
+/// 工作；残留还把新会话钉死在全局平面档）。A3 两族无投递承诺、不随
+/// 恢复回带（R6188 口径）；wip/replay 属记录面，随条目进站、恢复回带。
+#[test]
+fn trash_cascades_flat_sidecars() {
+    let t = TempTrash::new("flat-sidecars");
+    let key = make_session(&t, "scflat", "侧车级联", &["q1"]);
+    let sc = put_flat_sidecars(&t, &key);
+    for p in [
+        with_suffix(&sc.iqueue, ".taking"),
+        with_suffix(&sc.iqueue, ".mirror.tmp"),
+        with_suffix(&sc.notices, ".taking"),
+        with_suffix(&sc.notices, ".mirror.tmp"),
+    ] {
+        std::fs::write(&p, "{}\n").unwrap();
+    }
+    let wip_body = std::fs::read_to_string(&sc.wip).unwrap();
+    let replay_body = std::fs::read_to_string(&sc.replay).unwrap();
+
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    let ed = t.entry_dir(&entry);
+    assert!(
+        sidecars_present(&sc).is_empty(),
+        "BUG-20261219-030：四族平面侧车不得滞留原位: {:?}",
+        sidecars_present(&sc)
+    );
+    assert!(
+        a3_positions_clear(&sc),
+        "BUG-20261219-030：A3 两族镜像与崩溃残留即时作废"
+    );
+    assert!(!ed.join("iqueue").exists() && !ed.join("notices").exists());
+    assert_eq!(
+        std::fs::read_to_string(ed.join("wip.jsonl")).unwrap(),
+        wip_body,
+        "wip 中断现场随条目进站"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ed.join("replay.jsonl")).unwrap(),
+        replay_body,
+        "replay 台账随条目进站"
+    );
+
+    let out = trash_restore_in(&t.loc, &entry, None).expect("恢复");
+    assert_eq!(out["restored"], serde_json::json!(key));
+    assert_eq!(read_msgs(&t, &key).len(), 1, "消息完整");
+    assert!(
+        sc.wip.is_file() && sc.replay.is_file(),
+        "BUG-20261219-030：wip/replay 恢复后回带原位"
+    );
+    assert!(
+        std::fs::read_to_string(&sc.wip).unwrap() == wip_body
+            && std::fs::read_to_string(&sc.replay).unwrap() == replay_body,
+        "回带内容逐字节一致"
+    );
+    assert!(a3_positions_clear(&sc), "A3 两族不随恢复复活");
+    assert!(!ed.exists(), "条目清掉");
+}
+
+/// BUG-20261219-030 配套（整树臂·存量扁平绑定）：记录面留全局平面位的
+/// 存量会话，wip/replay 同属平面记录面——随条目进站、恢复各回各位
+/// （与 typed 会话树内 wip/replay 随树走对齐）；A3 两族同平面形态即时
+/// 作废。
+#[test]
+fn tree_legacy_binding_carries_flat_wip_and_replay_and_restores() {
+    let t = TempTrash::new("tree-legacy-sidecars");
+    let (key, hid) = make_legacy_tree_session(&t, "legsc", "存量侧车");
+    put_msg(&t, &key, "user", "flat q");
+    let sc = put_flat_sidecars(&t, &key);
+    std::fs::write(with_suffix(&sc.iqueue, ".taking"), "{}\n").unwrap();
+    let wip_body = std::fs::read_to_string(&sc.wip).unwrap();
+
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    let ed = t.entry_dir(&entry);
+    assert!(
+        sidecars_present(&sc).is_empty(),
+        "BUG-20261219-030：平面侧车不得滞留原位: {:?}",
+        sidecars_present(&sc)
+    );
+    assert!(
+        a3_positions_clear(&sc),
+        "BUG-20261219-030：A3 两族镜像与崩溃残留即时作废"
+    );
+    assert!(
+        ed.join("wip.jsonl").is_file() && ed.join("replay.jsonl").is_file(),
+        "wip/replay 随条目进站"
+    );
+
+    let out = trash_restore_in(&t.loc, &entry, None).expect("恢复");
+    assert_eq!(out["restored"], serde_json::json!(key));
+    assert!(
+        sc.wip.is_file() && sc.replay.is_file(),
+        "BUG-20261219-030：wip/replay 恢复后各回各位"
+    );
+    assert_eq!(std::fs::read_to_string(&sc.wip).unwrap(), wip_body);
+    assert!(a3_positions_clear(&sc), "A3 两族不随恢复复活");
+    assert_eq!(read_msgs(&t, &key).len(), 1, "平面 jsonl 回位");
+    assert!(
+        t.loc
+            .home_tree_path(None, &hid)
+            .join("plans")
+            .join("p.md")
+            .is_file(),
+        "资产树回扁平位"
+    );
+    assert!(!ed.exists(), "条目清掉");
+}
+
+/// BUG-20261219-030 边界锁（typed 整树臂）：typed 会话的四族侧车在树内
+/// 随整树进站、恢复随树回位（既有行为，不另搬）；平面位不属 typed
+/// 会话——同键平面位的外来残留软删不动、恢复不动。
+#[test]
+fn tree_typed_trash_carries_tree_sidecars_leaves_flat_residue() {
+    use crate::chat_log::home_files;
+    let t = TempTrash::new("tree-typed-sidecars");
+    let (key, hid) = make_tree_session(&t, "typedsc", "typed 侧车", Some("project"));
+    let tree_src = t.loc.home_tree_path(Some("project"), &hid);
+    for name in [
+        home_files::IQUEUE,
+        home_files::NOTICES,
+        home_files::WIP,
+        home_files::REPLAY,
+    ] {
+        std::fs::write(tree_src.join(name), format!("{{\"name\":\"{name}\"}}\n")).unwrap();
+    }
+    let before = tree_listing(&tree_src);
+    // 同键平面位的外来残留（存量残留 / 漏网），typed 臂不认领。
+    let sc = put_flat_sidecars(&t, &key);
+
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    let ed = t.entry_dir(&entry);
+    assert_eq!(
+        tree_listing(&ed.join(ENTRY_TREE_SEGMENT)),
+        before,
+        "四族树内侧车随整树进站"
+    );
+    assert_eq!(
+        sidecars_present(&sc).len(),
+        4,
+        "typed 臂不认领平面位外来残留"
+    );
+
+    let out = trash_restore_in(&t.loc, &entry, None).expect("恢复");
+    assert_eq!(out["restored"], serde_json::json!(key));
+    assert_eq!(tree_listing(&tree_src), before, "树内侧车随树回位");
+    assert_eq!(sidecars_present(&sc).len(), 4, "平面位外来残留原样");
+    assert!(!ed.exists(), "条目清掉");
+}
+
+/// BUG-20261219-030 兜底臂（平面形态条目）：修复前软删的条目——四族侧车
+/// 滞留原位，purge = 硬删归零，一并清；转世守卫（键被新会话复用）不清
+/// 新会话的侧车。
+#[test]
+fn purge_cascades_stranded_flat_sidecars_unless_reincarnated() {
+    let t = TempTrash::new("purge-sidecars");
+    let key = make_session(&t, "pgsc", "清除侧车", &["q1"]);
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    // 修复前入站的条目形态：侧车滞留原位。
+    let sc = put_flat_sidecars(&t, &key);
+    std::fs::write(with_suffix(&sc.iqueue, ".taking"), "{}\n").unwrap();
+    std::fs::write(with_suffix(&sc.notices, ".mirror.tmp"), "{}\n").unwrap();
+
+    trash_purge_in(&t.loc, &entry).expect("purge");
+    assert!(!t.entry_dir(&entry).exists(), "条目清掉");
+    assert!(
+        sidecars_present(&sc).is_empty(),
+        "BUG-20261219-030：滞留的四族侧车随 purge 清: {:?}",
+        sidecars_present(&sc)
+    );
+    assert!(
+        a3_positions_clear(&sc),
+        "BUG-20261219-030：A3 崩溃残留随 purge 清"
+    );
+
+    // 转世守卫：键被新会话复用，purge 旧条目不得清新会话的侧车。
+    let key2 = make_session(&t, "pgrein", "转世侧车", &["q1"]);
+    let entry2 = trash_chat_log_in(&t.loc, &key2, "single").unwrap().unwrap();
+    let _again = make_session(&t, "pgrein", "新纪元", &["新问"]);
+    let sc2 = put_flat_sidecars(&t, &key2);
+
+    trash_purge_in(&t.loc, &entry2).expect("purge");
+    assert_eq!(
+        sidecars_present(&sc2).len(),
+        4,
+        "转世守卫：新会话的四族侧车幸存"
+    );
+}
+
+/// BUG-20261219-030 兜底臂（存量扁平绑定的整树条目）：同平面条目——
+/// 修复前入站的条目四族侧车滞留原位，purge 一并清。
+#[test]
+fn purge_cascades_stranded_flat_sidecars_of_legacy_tree_entry() {
+    let t = TempTrash::new("tree-legacy-purge-sc");
+    let (key, _hid) = make_legacy_tree_session(&t, "legpgsc", "存量清除侧车");
+    put_msg(&t, &key, "user", "flat q");
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    // 修复前入站的条目形态：侧车滞留原位（条目只含树 + meta + jsonl——
+    // 侧车在入站之后才落到原位，模拟旧实现不认领的盘面）。
+    let sc = put_flat_sidecars(&t, &key);
+
+    trash_purge_in(&t.loc, &entry).expect("purge");
+    assert!(
+        sidecars_present(&sc).is_empty(),
+        "BUG-20261219-030：滞留的四族侧车随 purge 清: {:?}",
+        sidecars_present(&sc)
+    );
+    assert!(
+        a3_positions_clear(&sc),
+        "BUG-20261219-030：A3 两族随 purge 作废"
+    );
+}
+
+/// BUG-20261219-028 转世守卫：键被新会话复用时，purge 存量整树条目不得
+/// 清新会话的平面材料。
+#[test]
+fn purge_reincarnated_keeps_legacy_flat_materials() {
+    let t = TempTrash::new("tree-legacy-purge-rein");
+    let (key, _hid) = make_legacy_tree_session(&t, "legpgrein", "存量转世");
+    put_msg(&t, &key, "user", "flat q");
+    let entry = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    // 键复用：同键新会话在世 + 其平面材料在位。
+    let _again = make_session(&t, "legpgrein", "新纪元", &["新问"]);
+    let flat = put_legacy_flat_records(&t, &key);
+    put_pending(&t, &key, "新会话排队");
+
+    trash_purge_in(&t.loc, &entry).expect("purge");
+
+    assert!(
+        pending_src(&t, &key).is_file(),
+        "转世守卫：新会话 pending 幸存"
+    );
+    assert!(
+        flat.boundary.is_file()
+            && flat.todo.is_file()
+            && flat.ledger.is_file()
+            && flat.capture.join("00.summary.json").is_file(),
+        "转世守卫：新会话平面材料幸存"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261219-029：删除面滞留条目续作与两侧并存守卫（便携形态）
+// ---------------------------------------------------------------------------
+
+/// 造滞留树条目（删除在树搬走后失败且回滚未成 / 崩溃的盘面形态）：条目
+/// 带清单（tree:true + 三元组）+ 树在条目内；锚 meta 仍在原键。返回条目名。
+fn plant_stranded_tree_entry(
+    t: &TempTrash,
+    key: &str,
+    hid: &str,
+    home_type: Option<&str>,
+    deleted_at_ms: u64,
+) -> String {
+    let name = entry_dir_name(key, deleted_at_ms);
+    let entry = create_entry_dir(&t.loc, &name).unwrap();
+    write_manifest(
+        &entry,
+        &TrashManifest {
+            original_session_key: key.to_string(),
+            display_id: display_id_of(key),
+            title: None,
+            deleted_at_ms,
+            message_count: 0,
+            bytes: 0,
+            source: "single".to_string(),
+            todo: false,
+            tree: true,
+            home_id: Some(hid.to_string()),
+            home_type: home_type.map(str::to_string),
+        },
+    )
+    .unwrap();
+    move_dir_retry(
+        &t.loc.home_tree_path(home_type, hid),
+        &entry.join(ENTRY_TREE_SEGMENT),
+    )
+    .unwrap();
+    name
+}
+
+/// BUG-20261219-029 原语锁：回滚按登记逆序；回滚未成的项点名上浮（滞留
+/// 材料是用户数据——调用方据此保留条目），回滚成功的项不出现。
+#[test]
+fn rollback_moves_reverse_order_reports_stuck_item() {
+    let t = TempTrash::new("rollback-order");
+    let (key, hid) = make_tree_session(&t, "rborder", "回滚逆序", Some("project"));
+    let tree_src = t.loc.home_tree_path(Some("project"), &hid);
+    let before = tree_listing(&tree_src);
+    let entry = t.entry_dir(&entry_dir_name(&key, 1));
+    std::fs::create_dir_all(entry.join(ENTRY_TREE_SEGMENT)).unwrap();
+    // 模拟已搬：树 + jsonl 都已在条目内。
+    let jsonl_origin = t.loc.flat_positions(&key).log;
+    move_dir_retry(&tree_src, &entry.join(ENTRY_TREE_SEGMENT)).unwrap();
+    std::fs::create_dir_all(jsonl_origin.parent().unwrap()).unwrap();
+    std::fs::write(&jsonl_origin, "{}\n").unwrap();
+    move_file_retry(&jsonl_origin, &entry.join("chat.jsonl")).unwrap();
+    // 原位类型段壳落普通文件 → 树回滚（父目录重建 + rename）必败。
+    let type_dir = tree_src.parent().unwrap().parent().unwrap().to_path_buf();
+    std::fs::remove_dir(tree_src.parent().unwrap()).unwrap();
+    std::fs::remove_dir(&type_dir).unwrap();
+    std::fs::write(&type_dir, "block").unwrap();
+
+    let stuck = rollback_moves(&[
+        (entry.join("chat.jsonl"), jsonl_origin.clone(), false),
+        (entry.join(ENTRY_TREE_SEGMENT), tree_src.clone(), true),
+    ]);
+
+    assert_eq!(stuck.len(), 1, "仅树回滚失败项上浮: {stuck:?}");
+    assert!(
+        stuck[0].contains(ENTRY_TREE_SEGMENT) && stuck[0].contains("重试耗尽"),
+        "滞留项点名现位置与根因: {:?}",
+        stuck[0]
+    );
+    assert!(
+        jsonl_origin.is_file() && !entry.join("chat.jsonl").exists(),
+        "逆序在后项（jsonl）照常回滚"
+    );
+    assert_eq!(
+        tree_listing(&entry.join(ENTRY_TREE_SEGMENT)),
+        before,
+        "回滚未成的树滞留条目内（用户数据不丢）"
+    );
+}
+
+/// BUG-20261219-029 回归（删除面，便携形态）：上次删除中途滞留的条目
+/// ——重试删除续作**同一事务**：不另开条目、删除时刻沿用滞留条目、
+/// 上次遗留的恢复标记作废，meta 最后进站；旧实现在滞留条目之外另开新
+/// 条目（同键两份材料分居两 entry）。
+#[test]
+fn tree_delete_retry_resumes_stranded_entry_in_place() {
+    let t = TempTrash::new("tree-retry-resume");
+    let (key, hid) = make_tree_session(&t, "treeresume", "续作删除", Some("project"));
+    let tree_src = t.loc.home_tree_path(Some("project"), &hid);
+    let before = tree_listing(&tree_src);
+    let entry = plant_stranded_tree_entry(&t, &key, &hid, Some("project"), 1_700_000_000_000);
+    let ed = t.entry_dir(&entry);
+    std::fs::write(ed.join(RESTORE_MARKER_FILE), "{\"target_key\":\"x\"}").unwrap();
+
+    let out = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    assert_eq!(out, entry, "BUG-20261219-029：续作同一滞留条目，不另开条目");
+    let entries = std::fs::read_dir(t.loc.trash_root())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .count();
+    assert_eq!(entries, 1, "同键只有一份条目");
+    let mf: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(ed.join("trash.json")).unwrap()).unwrap();
+    assert_eq!(
+        mf["deleted_at_ms"],
+        serde_json::json!(1_700_000_000_000u64),
+        "删除时刻沿用滞留条目"
+    );
+    assert!(ed.join("meta.json").is_file(), "锚 meta 最后进站");
+    assert!(
+        !ed.join(RESTORE_MARKER_FILE).exists(),
+        "上次遗留的恢复标记作废"
+    );
+    assert_eq!(
+        tree_listing(&ed.join(ENTRY_TREE_SEGMENT)),
+        before,
+        "树在条目内完好"
+    );
+
+    // 恢复往返。
+    let r = trash_restore_in(&t.loc, &entry, None).expect("恢复");
+    assert_eq!(r["restored"], serde_json::json!(key));
+    assert_eq!(tree_listing(&tree_src), before, "树回原位");
+    assert!(!ed.exists(), "条目清掉");
+}
+
+/// BUG-20261219-029 回归（删除面）：滞留期间原位有新写入（两侧并存）——
+/// 重试删除诚实拒绝不覆盖；条目、原位新数据、锚 meta 全部原样。
+#[test]
+fn tree_delete_retry_refuses_when_origin_rewritten() {
+    let t = TempTrash::new("tree-retry-diverged");
+    let (key, hid) = make_tree_session(&t, "treediv", "分歧拒绝", Some("project"));
+    let tree_src = t.loc.home_tree_path(Some("project"), &hid);
+    let entry = plant_stranded_tree_entry(&t, &key, &hid, Some("project"), 1_700_000_000_000);
+    let ed = t.entry_dir(&entry);
+    // 滞留期间原位重建了树（会话仍在原键——锚未摘，新 turn 写入）。
+    std::fs::create_dir_all(tree_src.join("plans")).unwrap();
+    std::fs::write(tree_src.join("plans").join("new.md"), "# new\n").unwrap();
+
+    let err = trash_chat_log_in(&t.loc, &key, "single").unwrap_err();
+    assert!(
+        err.contains("两侧并存") && err.contains("恢复"),
+        "拒绝文案点名原因与出路: {err}"
+    );
+    assert!(
+        ed.join(ENTRY_TREE_SEGMENT)
+            .join("plans")
+            .join("p.md")
+            .is_file(),
+        "条目内材料原样"
+    );
+    assert!(
+        tree_src.join("plans").join("new.md").is_file(),
+        "原位新写入原样"
+    );
+    assert!(t.loc.meta_path(&key).is_file(), "锚 meta 原样在键");
+}
+
+/// BUG-20261219-029 回归（恢复面守卫）：滞留条目——①锚留在原键，改名
+/// 恢复 = 锚与材料分键，诚实拒绝；②滞留期间原位有新写入（两侧并存）
+/// 无法自动合并，诚实拒绝不覆盖；两臂拒绝都不移动任何材料、条目保留。
+#[test]
+fn tree_restore_stranded_entry_refuses_rename_and_divergence() {
+    let t = TempTrash::new("tree-stranded-guards");
+    let (key, hid) = make_tree_session(&t, "treestrguard", "滞留守卫", Some("project"));
+    let tree_src = t.loc.home_tree_path(Some("project"), &hid);
+    let entry = plant_stranded_tree_entry(&t, &key, &hid, Some("project"), 1_700_000_000_000);
+    let ed = t.entry_dir(&entry);
+    let before = tree_listing(&ed.join(ENTRY_TREE_SEGMENT));
+
+    let err = trash_restore_in(&t.loc, &entry, Some("stranded-elsewhere")).unwrap_err();
+    assert!(err.contains("改名"), "①改名恢复拒绝: {err}");
+
+    std::fs::create_dir_all(tree_src.join("plans")).unwrap();
+    std::fs::write(tree_src.join("plans").join("new.md"), "# new\n").unwrap();
+    let err = trash_restore_in(&t.loc, &entry, None).unwrap_err();
+    assert!(err.contains("新写入"), "②两侧并存拒绝: {err}");
+    assert!(err.contains(ENTRY_TREE_SEGMENT), "点名并存的材料: {err}");
+
+    assert_eq!(
+        tree_listing(&ed.join(ENTRY_TREE_SEGMENT)),
+        before,
+        "条目内材料原样"
+    );
+    assert!(
+        tree_src.join("plans").join("new.md").is_file(),
+        "原位新写入原样"
+    );
+    assert!(t.loc.meta_path(&key).is_file(), "锚 meta 原样在键");
+    assert!(ed.exists(), "条目保留");
 }

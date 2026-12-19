@@ -718,3 +718,816 @@ async fn delete_with_snooze_pending_trash_restore_preserves_queue() {
     let _ = nemesis_agent::chat_log::take_session_pending(&key);
     nemesis_agent::chat_log::delete_chat_log(&key);
 }
+
+/// BUG-20261219-025 回归（生产寻址面）：`.taking` 崩溃残留（take rename
+/// 后进程终止形态）必须随软删进站。旧实现 zip 固定槽位名
+/// ["pending.sidecar","pending.taking"] 假设候选形态是 [base, taking]——
+/// 只与测试注入面一致；生产闭包（pending_read_candidates）返回
+/// [home_base, flat_base]，残留从不进站：滞留原点 → pending_sessions 仍
+/// 列出 → drain_orphan_pending「会话已删除」臂（jsonl 缺席）在 90d 恢复
+/// 窗口内 take+丢弃 → restore 排队丢失（BUG-20261215-010 声称消灭的形态
+/// 在残留形态上复现）。本测试用真 `.taking` 残留 + 平面 base（
+/// `{safe}.pending` 在场 = 存量闸，会话恒平面、生产闭包单候选形态）走
+/// handler 全链。
+#[tokio::test]
+async fn delete_trash_collects_taking_residue_and_restore_brings_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let ctx = make_ctx(&home);
+    let sid = "takingres";
+    let key = key_of(sid);
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(&key);
+    let logs = nemesis_path::default_path_manager().sessions_log_dir();
+
+    // 平面 base + `.taking` 崩溃残留先行落位（行形可解析，session_key
+    // 烧入——直写绕过 append 的烧键）。
+    let row = |c: &str| {
+        let mut m = nemesis_types::channel::InboundMessage::user_ingress(
+            "web".to_string(),
+            "u".to_string(),
+            "c".to_string(),
+            c.to_string(),
+        );
+        m.session_key = key.clone();
+        serde_json::to_string(&m).unwrap()
+    };
+    // 平面日志目录由 append 懒创建——直写先于任何 append，须先建目录
+    // （目录在场不影响存量闸：闸看文件在场不看目录）。
+    std::fs::create_dir_all(&logs).unwrap();
+    let base = logs.join(format!("{safe}.pending"));
+    std::fs::write(&base, format!("{}\n", row("排队一"))).unwrap();
+    let taking = logs.join(format!("{safe}.taking"));
+    std::fs::write(&taking, format!("{}\n", row("残留一条"))).unwrap();
+    assert!(nemesis_agent::chat_log::pending_sessions().contains(&key));
+
+    let key2 = seed(&home, sid, "要被删的话"); // 存量闸 → append 落平面 jsonl
+    assert_eq!(key2, key);
+
+    let out = run(
+        &ctx,
+        "delete",
+        Some(serde_json::json!({ "session_id": sid })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["trashed"], serde_json::Value::Bool(true));
+    let entry = out["trash_entry"].as_str().unwrap().to_string();
+
+    // 原点零滞留（base + 残留都进站）→ drain 无从作废。
+    assert!(!base.exists(), "base pending 必须进站");
+    assert!(!taking.exists(), ".taking 崩溃残留必须进站");
+    assert!(
+        !nemesis_agent::chat_log::pending_sessions().contains(&key),
+        "软删后残留不得滞留原点（滞留 = drain 在恢复窗口内作废）"
+    );
+
+    // restore：行为断言走生产读面，不钉物理位——软删把全部平面资产收进
+    // 条目，恢复时存量闸无平面资产可认，legacy 会话按缺席定形新绑定，
+    // 材料一致落同一记录根（物理位随根形态走，读者只认寻址面）。残留
+    // 优先收走 → base 二轮收走 = 唤醒重放面完整。
+    let rs = run(
+        &ctx,
+        "trash_restore",
+        Some(serde_json::json!({ "entry": entry })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rs["restored"], serde_json::json!(key));
+    assert!(
+        nemesis_agent::chat_log::pending_sessions().contains(&key),
+        "restore 后 pending 扫描必须重新列出该键"
+    );
+    assert_eq!(
+        nemesis_agent::chat_log::session_pending_count(&key),
+        1,
+        "base 排队必须回到可读位"
+    );
+    let first = nemesis_agent::chat_log::take_session_pending(&key);
+    assert_eq!(first.len(), 1, "`.taking` 残留必须优先收走");
+    assert_eq!(first[0].content, "残留一条");
+    let second = nemesis_agent::chat_log::take_session_pending(&key);
+    assert_eq!(second.len(), 1, "base 排队必须二轮收走");
+    assert_eq!(second[0].content, "排队一");
+    assert!(
+        nemesis_agent::chat_log::take_session_pending(&key).is_empty(),
+        "两轮收尽后不得再有残留"
+    );
+    nemesis_agent::chat_log::delete_chat_log(&key);
+}
+
+/// BUG-20261219-026/027/028 夹具（生产寻址面）：「存量扁平绑定」会话——
+/// 锚 meta 只带 home id（无类型段）、资产树在扁平位 `agents/{id}/home`、
+/// 记录面留全局平面位（存量闸：平面 pending 先行落位 → append 恒落平面
+/// jsonl）。返回 (key, home_id, 平面位清单)。
+struct LegacyFlat {
+    home: PathBuf,
+    jsonl: PathBuf,
+    pending: PathBuf,
+    taking: PathBuf,
+    ledger: PathBuf,
+    boundary: PathBuf,
+    todo: PathBuf,
+    capture: PathBuf,
+}
+
+fn seed_legacy_tree(home: &Path, sid: &str) -> (String, String, LegacyFlat) {
+    let _ = home; // 表意：会话落在 <home>/workspace（单例派生，与 ctx 同根）
+    let ws = nemesis_path::default_path_manager().workspace();
+    let key = key_of(sid);
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(&key);
+    let logs = nemesis_path::default_path_manager().sessions_log_dir();
+    std::fs::create_dir_all(&logs).unwrap();
+    let row = |c: &str| {
+        let mut m = nemesis_types::channel::InboundMessage::user_ingress(
+            "web".to_string(),
+            "u".to_string(),
+            "c".to_string(),
+            c.to_string(),
+        );
+        m.session_key = key.clone();
+        serde_json::to_string(&m).unwrap()
+    };
+    let pending = logs.join(format!("{safe}.pending"));
+    std::fs::write(&pending, format!("{}\n", row("排队一"))).unwrap();
+    let taking = logs.join(format!("{safe}.taking"));
+    std::fs::write(&taking, format!("{}\n", row("残留一条"))).unwrap();
+    nemesis_agent::chat_log::append_chat_log(&key, "user", "存量会话的话");
+    let jsonl = logs.join(format!("{safe}.jsonl"));
+    assert!(jsonl.is_file(), "夹具前提：存量闸 → append 落平面 jsonl");
+    let hid = nemesis_agent::session_home::assign_session_home_id(&ws, &key).unwrap();
+    nemesis_agent::session_home::assign_session_home(&ws, &key).unwrap();
+    let home = nemesis_agent::session_home::resolve_session_home(&ws, &key).unwrap();
+    assert_eq!(
+        home,
+        nemesis_path::resolve_typed_agent_home_in_workspace(&ws, None, &hid),
+        "夹具前提：存量扁平位"
+    );
+    std::fs::create_dir_all(home.join("plans")).unwrap();
+    std::fs::write(home.join("plans").join("p.md"), "# legacy plan\n").unwrap();
+    let meta = nemesis_agent::chat_log::read_session_meta_full(&key).unwrap();
+    assert!(meta.home_type.is_none(), "夹具前提：锚无类型段");
+    let ledger = nemesis_agent::event_ledger::flat_ledger_path(&key);
+    assert!(ledger.is_file(), "夹具前提：append 记账落平面 ledger");
+    let boundary = nemesis_path::default_path_manager()
+        .boundary_events_dir()
+        .join(format!("{safe}.jsonl"));
+    let todo = nemesis_path::session_todo_file_in_workspace(&ws, &key);
+    let capture =
+        nemesis_agent::capture_sink::capture_dir_at(&ws.join("logs").join("capture"), &key);
+    (
+        key,
+        hid,
+        LegacyFlat {
+            home,
+            jsonl,
+            pending,
+            taking,
+            ledger,
+            boundary,
+            todo,
+            capture,
+        },
+    )
+}
+
+/// BUG-20261219-026 回归（生产寻址面，整树臂存量扁平绑定）：平面 pending
+/// + `.taking` 崩溃残留必须随条目进站、恢复带回。旧实现整树臂不收平面
+/// pending——滞留原点 → pending_sessions 仍列出 → drain「会话已删除」臂在
+/// 90d 恢复窗口内 take+丢弃 → restore 排队丢失。
+#[tokio::test]
+async fn tree_arm_legacy_binding_collects_flat_pending_and_restores() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let ctx = make_ctx(&home);
+    let sid = "legtreepend";
+    let (key, hid, f) = seed_legacy_tree(&home, sid);
+    let ws = nemesis_path::default_path_manager().workspace();
+    assert!(nemesis_agent::chat_log::pending_sessions().contains(&key));
+
+    let out = run(
+        &ctx,
+        "delete",
+        Some(serde_json::json!({ "session_id": sid })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["trashed"], serde_json::Value::Bool(true));
+    let entry = out["trash_entry"].as_str().unwrap().to_string();
+
+    // 原点零滞留（整树臂存量会话：树 + meta + 平面记录面全部进站）。
+    assert!(
+        !f.pending.exists() && !f.taking.exists(),
+        "BUG-20261219-026：存量扁平绑定的平面 pending(+残留) 必须随条目进站"
+    );
+    assert!(
+        !nemesis_agent::chat_log::pending_sessions().contains(&key),
+        "软删后 pending 不得滞留原点（滞留 = drain 在恢复窗口内作废）"
+    );
+    assert!(!f.jsonl.exists(), "平面 jsonl 随条目进站");
+    assert!(!f.home.exists(), "扁平 home 树随条目进站");
+
+    let rs = run(
+        &ctx,
+        "trash_restore",
+        Some(serde_json::json!({ "entry": entry })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rs["restored"], serde_json::json!(key));
+    // 绑定原样（拍板 4 存量原地）：恢复不得升格 typed。
+    let meta = nemesis_agent::chat_log::read_session_meta_full(&key).unwrap();
+    assert!(
+        meta.home_type.is_none(),
+        "BUG-20261219-027：恢复不得把存量绑定升格 typed（锚与资产树解绑）"
+    );
+    assert_eq!(meta.home_agent_id.as_deref(), Some(hid.as_str()));
+    assert_eq!(
+        nemesis_agent::session_home::resolve_session_home(&ws, &key),
+        Some(f.home.clone()),
+        "锚仍指向资产树所在的扁平位"
+    );
+    assert!(
+        f.home.join("plans").join("p.md").is_file(),
+        "资产树回扁平位、锚可达"
+    );
+    assert!(f.jsonl.is_file(), "平面 jsonl 回平面位");
+    assert!(
+        nemesis_agent::chat_log::chat_log_exists(&key),
+        "读侧重新可见"
+    );
+    assert_eq!(
+        nemesis_agent::chat_log::session_pending_count(&key),
+        1,
+        "base 排队回到可读位"
+    );
+    let first = nemesis_agent::chat_log::take_session_pending(&key);
+    assert_eq!(first.len(), 1, "`.taking` 残留优先收走");
+    assert_eq!(first[0].content, "残留一条");
+    let second = nemesis_agent::chat_log::take_session_pending(&key);
+    assert_eq!(second.len(), 1, "base 排队二轮收走");
+    assert_eq!(second[0].content, "排队一");
+    nemesis_agent::chat_log::delete_chat_log(&key);
+}
+
+/// BUG-20261219-027 回归（生产寻址面，隔离升格副作用）：存量扁平绑定会话
+/// 的平面记录集合为空（账本 30d TTL 清扫后 / 从未写入）时，旧实现整树臂
+/// 恢复用**写位** log_path 当落点——定形内联把 id-only 锚升格 typed
+/// （写 home_type + 物化树内 home），jsonl 落树内、树回扁平位：锚从此
+/// 指向没有资产的树内目录，plans/uploads 等资产全部不可达。
+#[tokio::test]
+async fn tree_arm_restore_keeps_legacy_binding_when_flat_records_are_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let ctx = make_ctx(&home);
+    let sid = "legtreenoprom";
+    let (key, hid, f) = seed_legacy_tree(&home, sid);
+    let ws = nemesis_path::default_path_manager().workspace();
+    std::fs::remove_file(&f.pending).unwrap();
+    std::fs::remove_file(&f.taking).unwrap();
+
+    let out = run(
+        &ctx,
+        "delete",
+        Some(serde_json::json!({ "session_id": sid })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["trashed"], serde_json::Value::Bool(true));
+    let entry = out["trash_entry"].as_str().unwrap().to_string();
+    // 平面账本是最后一个在场的平面记录：旧实现不收（滞留原位）→ 摘掉
+    // 模拟 ledger 族 TTL 清扫后的闲置形态；修复后随条目进站（原位已空）。
+    if f.ledger.exists() {
+        std::fs::remove_file(&f.ledger).unwrap();
+    }
+
+    let rs = run(
+        &ctx,
+        "trash_restore",
+        Some(serde_json::json!({ "entry": entry })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rs["restored"], serde_json::json!(key));
+    let meta = nemesis_agent::chat_log::read_session_meta_full(&key).unwrap();
+    assert!(
+        meta.home_type.is_none(),
+        "BUG-20261219-027：恢复不得把存量绑定升格 typed（锚与资产树解绑）"
+    );
+    assert_eq!(meta.home_agent_id.as_deref(), Some(hid.as_str()));
+    assert_eq!(
+        nemesis_agent::session_home::resolve_session_home(&ws, &key),
+        Some(f.home.clone()),
+        "锚仍指向资产树所在的扁平位"
+    );
+    assert!(
+        f.home.join("plans").join("p.md").is_file(),
+        "资产树回扁平位、锚可达"
+    );
+    assert!(f.jsonl.is_file(), "平面 jsonl 回平面位（不进树内）");
+    nemesis_agent::chat_log::delete_chat_log(&key);
+}
+
+/// BUG-20261219-028 回归（生产寻址面）：存量扁平绑定会话软删，平面记录
+/// 面（boundary / todo / ledger / capture）必须随条目进站、恢复各回各位。
+/// 旧实现整树臂把它们留在原位：ledger/boundary 被同键重建的会话继承、
+/// capture（会话内容副本，隐私面）滞留到 TTL、todo 无 TTL 只等 purge。
+#[tokio::test]
+async fn tree_arm_legacy_binding_collects_flat_records_and_restores() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let ctx = make_ctx(&home);
+    let sid = "legtreenorecs";
+    let (key, _hid, f) = seed_legacy_tree(&home, sid);
+    std::fs::remove_file(&f.pending).unwrap();
+    std::fs::remove_file(&f.taking).unwrap();
+    std::fs::create_dir_all(f.boundary.parent().unwrap()).unwrap();
+    std::fs::write(&f.boundary, "{\"kind\":\"turn_end\"}\n").unwrap();
+    std::fs::create_dir_all(f.todo.parent().unwrap()).unwrap();
+    std::fs::write(&f.todo, "[{\"content\":\"t1\",\"status\":\"pending\"}]\n").unwrap();
+    std::fs::create_dir_all(&f.capture).unwrap();
+    std::fs::write(f.capture.join("00.summary.json"), "{}\n").unwrap();
+    assert!(
+        f.ledger.is_file() && f.boundary.is_file() && f.todo.is_file(),
+        "夹具前提：平面记录面四件在场"
+    );
+
+    let out = run(
+        &ctx,
+        "delete",
+        Some(serde_json::json!({ "session_id": sid })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["trashed"], serde_json::Value::Bool(true));
+    let entry = out["trash_entry"].as_str().unwrap().to_string();
+    assert!(
+        !f.boundary.exists() && !f.todo.exists() && !f.ledger.exists(),
+        "BUG-20261219-028：平面 boundary/todo/ledger 必须随条目进站"
+    );
+    assert!(
+        !f.capture.exists(),
+        "BUG-20261219-028：平面 capture（会话内容副本）必须随条目进站"
+    );
+
+    let rs = run(
+        &ctx,
+        "trash_restore",
+        Some(serde_json::json!({ "entry": entry })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rs["restored"], serde_json::json!(key));
+    assert!(
+        f.boundary.is_file() && f.todo.is_file() && f.ledger.is_file(),
+        "BUG-20261219-028：平面记录面恢复后各回各位"
+    );
+    assert!(
+        f.capture.join("00.summary.json").is_file(),
+        "平面 capture 恢复后回位"
+    );
+    assert!(f.jsonl.is_file(), "平面 jsonl 回平面位");
+    assert!(
+        f.home.join("plans").join("p.md").is_file(),
+        "资产树回扁平位"
+    );
+    nemesis_agent::chat_log::delete_chat_log(&key);
+}
+
+/// BUG-20261219-030 夹具：replay 台账一行（紧凑投影记录，字段取最小值）。
+fn projection_record(round: usize, key: &str) -> nemesis_agent::replay::RequestProjectionRecord {
+    nemesis_agent::replay::RequestProjectionRecord {
+        trace_id: format!("trace-{round}"),
+        session_key: key.to_string(),
+        round,
+        ts: "2026-12-19T07:00:00+08:00".to_string(),
+        messages_count: 1,
+        roles: vec!["user".to_string()],
+        history_len_at_build: 1,
+        injections: Vec::new(),
+        voice_append: None,
+        summary_as_of: None,
+        vision_projected: false,
+        vision_source: None,
+        system_prompt_sha256: None,
+        tools_sha256: None,
+    }
+}
+
+/// BUG-20261219-030 夹具：全局平面位的四族侧车——A3 两族经**生产写面**落位
+/// （`restore_instruction_queue` / `restore_notice_stash`，会话已是平面 →
+/// 定形认存量）+ 四个残留形态（`.taking` / `.mirror.tmp`，take 与镜像写的
+/// 崩溃窗口）直写；wip 经生产写面 `WipJournal::register` + `append`；replay
+/// 经生产写面 `append_projection_record`。返回 (iqueue, notices, wip, replay)
+/// 四个平面位。
+#[allow(clippy::type_complexity)]
+fn put_flat_sidecars(ws: &Path, key: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    use nemesis_agent::wip_journal::{WipEvent, WipJournal};
+    let pm = nemesis_path::default_path_manager();
+    let logs = pm.sessions_log_dir();
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(key);
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut instruction = nemesis_types::channel::InboundMessage::user_ingress(
+        "web".to_string(),
+        "u".to_string(),
+        "c".to_string(),
+        "排队指令".to_string(),
+    );
+    instruction.session_key = key.to_string();
+    nemesis_agent::chat_log::restore_instruction_queue(key, std::slice::from_ref(&instruction));
+    nemesis_agent::chat_log::restore_notice_stash(
+        key,
+        &[nemesis_agent::inbox::PersistedNotice {
+            session_key: key.to_string(),
+            entry: nemesis_agent::inbox::NoticeEntry {
+                kind: nemesis_types::channel::NoticeKind::Events,
+                channel: "events".to_string(),
+                chat_id: "c".to_string(),
+                content: "通告一条".to_string(),
+            },
+        }],
+    );
+    let iqueue = logs.join(format!("{safe}.iqueue"));
+    let notices = logs.join(format!("{safe}.notices"));
+    assert!(
+        iqueue.is_file() && notices.is_file(),
+        "夹具前提：A3 两族在全局平面位"
+    );
+    for residue in [
+        format!("{safe}.iqueue.taking"),
+        format!("{safe}.iqueue.mirror.tmp"),
+        format!("{safe}.notices.taking"),
+        format!("{safe}.notices.mirror.tmp"),
+    ] {
+        std::fs::write(logs.join(residue), "").unwrap();
+    }
+    let journal = WipJournal::default();
+    journal.register(ws, key);
+    journal.append(
+        key,
+        WipEvent::Text {
+            ts: 1,
+            text: "前任的中断叙述".to_string(),
+        },
+    );
+    let wip = ws.join("logs").join("wip").join(format!("{safe}.jsonl"));
+    assert!(
+        wip.is_file(),
+        "夹具前提：记录面在全局平面位的会话，wip 落平面位"
+    );
+    nemesis_agent::replay::append_projection_record(&projection_record(1, key));
+    let replay = pm
+        .boundary_events_dir()
+        .join(format!("{safe}.replay.jsonl"));
+    assert!(replay.is_file(), "夹具前提：replay 台账落平面位");
+    (iqueue, notices, wip, replay)
+}
+
+/// BUG-20261219-030 断言面：四族侧车在原位零滞留 + 读面不可见（A3 扫描器
+/// 不再列出、同键重建的会话消费不到前任中断现场、replay 读面为空）。
+fn assert_flat_sidecars_voided(ws: &Path, key: &str, p: &(PathBuf, PathBuf, PathBuf, PathBuf)) {
+    use nemesis_agent::wip_journal::WipJournal;
+    let (iqueue, _notices, wip, replay) = p;
+    let dir = iqueue.parent().unwrap();
+    let stem = iqueue.file_name().unwrap().to_string_lossy();
+    let stem = stem.trim_end_matches(".iqueue").to_string();
+    for name in [
+        format!("{stem}.iqueue"),
+        format!("{stem}.iqueue.taking"),
+        format!("{stem}.iqueue.mirror.tmp"),
+        format!("{stem}.notices"),
+        format!("{stem}.notices.taking"),
+        format!("{stem}.notices.mirror.tmp"),
+    ] {
+        assert!(
+            !dir.join(&name).exists(),
+            "BUG-20261219-030：A3 两族（含残留形态）不得滞留原位: {name}"
+        );
+    }
+    assert!(
+        !nemesis_agent::chat_log::instruction_queue_sessions()
+            .iter()
+            .any(|k| k == key),
+        "BUG-20261219-030：软删后 iqueue 扫描不得列出该键（滞留 = 窗口内被同键重建会话 hydrate 收走）"
+    );
+    assert!(
+        !nemesis_agent::chat_log::notice_stash_sessions()
+            .iter()
+            .any(|k| k == key),
+        "BUG-20261219-030：软删后 notices 扫描不得列出该键"
+    );
+    // ⚠ 此处不得用 read_instruction_queue/read_notice_stash 断言读面空
+    // （BUG-20261219-030 回归测试实录：两者走写侧定形分派，对刚软删的键
+    // 调用会铸锚 meta → 后续 trash_restore 冲突检测误判占用 →
+    // restored=Null 假红）。文件缺席（上方六名循环）+ 扫描面（上方两扫描
+    // 断言）已覆盖。
+    assert!(
+        !wip.exists(),
+        "BUG-20261219-030：wip 中断现场不得滞留平面位（无任何清扫臂）"
+    );
+    assert!(
+        !replay.exists(),
+        "BUG-20261219-030：replay 台账不得滞留平面位（已删对话的请求投影仍可读）"
+    );
+    assert!(
+        !WipJournal::default().consume_previous(ws, key),
+        "BUG-20261219-030：同键重建的会话不得消费到前任的「中断现场」"
+    );
+    assert!(
+        nemesis_agent::replay::load_projection_records(key).is_empty(),
+        "BUG-20261219-030：replay 读面为空"
+    );
+}
+
+/// BUG-20261219-030 回归（生产寻址面，平面形态软删 + 恢复）：级联面早于
+/// wip / replay / A3 两族上线——平面位四族滞留原位无任何清扫臂（sweeper
+/// 是 gateway 内 10s tick，headless `run` 没有；wip / replay 没有族级
+/// TTL）。软删：wip / replay 随条目进站、A3 在不可逆线后作废。恢复：纯
+/// 平面会话按缺席定形新 typed 绑定，两份必须落**树内固定名**（与写侧
+/// `register` / 台账写位同一分派）——放回平面位 = typed 读侧 lenient 回落
+/// 读得到、`register` 只截断树内位，中断现场每轮重复注入永不清除。
+#[tokio::test]
+async fn flat_arm_delete_voids_a3_and_carries_wip_replay() {
+    use nemesis_agent::wip_journal::WipJournal;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let ctx = make_ctx(&home);
+    let sid = "flata3wip";
+    let key = key_of(sid);
+    let ws = nemesis_path::default_path_manager().workspace();
+
+    // 存量闸：平面 pending 先行落位 → 会话恒平面（全局平面位）。
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(&key);
+    let logs = nemesis_path::default_path_manager().sessions_log_dir();
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut row = nemesis_types::channel::InboundMessage::user_ingress(
+        "web".to_string(),
+        "u".to_string(),
+        "c".to_string(),
+        "排队一".to_string(),
+    );
+    row.session_key = key.clone();
+    std::fs::write(
+        logs.join(format!("{safe}.pending")),
+        format!("{}\n", serde_json::to_string(&row).unwrap()),
+    )
+    .unwrap();
+    seed(&home, sid, "要被删的话");
+    assert!(
+        logs.join(format!("{safe}.jsonl")).is_file(),
+        "夹具前提：存量闸 → append 落平面 jsonl"
+    );
+    let paths = put_flat_sidecars(&ws, &key);
+    // 夹具前提：滞留形态在删除前对读面可见（= 危害真实存在的锚）。
+    assert_eq!(
+        nemesis_agent::chat_log::read_instruction_queue(&key).len(),
+        1
+    );
+    assert!(nemesis_agent::chat_log::instruction_queue_sessions().contains(&key));
+    assert!(WipJournal::default().consume_previous(&ws, &key));
+    assert_eq!(
+        nemesis_agent::replay::load_projection_records(&key).len(),
+        1
+    );
+
+    let out = run(
+        &ctx,
+        "delete",
+        Some(serde_json::json!({ "session_id": sid })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["trashed"], serde_json::Value::Bool(true));
+    let entry = out["trash_entry"].as_str().unwrap().to_string();
+    let entry_dir = nemesis_path::resolve_trash_sessions_dir_in_workspace(&ws).join(&entry);
+    assert_flat_sidecars_voided(&ws, &key, &paths);
+    assert!(
+        entry_dir.join("wip.jsonl").is_file() && entry_dir.join("replay.jsonl").is_file(),
+        "BUG-20261219-030：wip / replay 属记录面，随条目进站（恢复回带）"
+    );
+    let leaked: Vec<String> = std::fs::read_dir(&entry_dir)
+        .map(|it| {
+            it.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains("iqueue") || n.contains("notices"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(leaked.is_empty(), "A3 无投递承诺，不随条目走: {leaked:?}");
+
+    let rs = run(
+        &ctx,
+        "trash_restore",
+        Some(serde_json::json!({ "entry": entry })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rs["restored"], serde_json::json!(key));
+    let record_home = match nemesis_agent::chat_log::resolve_session_record_root(&key) {
+        nemesis_agent::chat_log::RecordRoot::SessionHome(h) => h,
+        nemesis_agent::chat_log::RecordRoot::GlobalFlat => {
+            panic!("夹具前提：恢复后平面资产都在树内 = 按缺席定形 typed")
+        }
+    };
+    assert!(
+        record_home.join("wip.jsonl").is_file(),
+        "BUG-20261219-030：恢复带回的中断现场落树内固定名（写侧同一分派）"
+    );
+    assert!(
+        record_home.join("replay.jsonl").is_file(),
+        "BUG-20261219-030：恢复带回的 replay 台账落树内固定名"
+    );
+    assert!(
+        !paths.2.exists() && !paths.3.exists(),
+        "BUG-20261219-030：typed 会话的两份不得回平面位（读侧 lenient 回落读得到、register 不截断）"
+    );
+    // 单次注入锁：consume → register 截断 → 再消费必须为空。
+    let journal = WipJournal::default();
+    assert!(
+        journal.consume_previous(&ws, &key),
+        "恢复带回的中断现场可消费"
+    );
+    journal.register(&ws, &key);
+    assert!(
+        !WipJournal::default().consume_previous(&ws, &key),
+        "BUG-20261219-030：register 截断后不得再消费到残留现场（落点与写侧分派不一致 = 每轮重复注入）"
+    );
+    assert_eq!(
+        nemesis_agent::replay::load_projection_records(&key).len(),
+        1,
+        "replay 台账恢复后读面可见"
+    );
+    assert!(
+        nemesis_agent::chat_log::read_instruction_queue(&key).is_empty()
+            && nemesis_agent::chat_log::read_notice_stash(&key).is_empty(),
+        "A3 作废不随恢复回带"
+    );
+    nemesis_agent::chat_log::delete_chat_log(&key);
+}
+
+/// BUG-20261219-030 回归（生产寻址面，整树臂存量扁平绑定）：记录面在全局
+/// 平面位 → 四族侧车都在平面位。软删：wip / replay 随条目进站、A3 在不可
+/// 逆线后作废；恢复：绑定不升格（BUG-20261219-027），两份回**平面位**
+/// （写侧对 id-only 锚恒分派全局平面位）。
+#[tokio::test]
+async fn tree_arm_legacy_binding_voids_a3_and_carries_wip_replay() {
+    use nemesis_agent::wip_journal::WipJournal;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let ctx = make_ctx(&home);
+    let sid = "legtreea3wip";
+    let (key, hid, f) = seed_legacy_tree(&home, sid);
+    let ws = nemesis_path::default_path_manager().workspace();
+    let paths = put_flat_sidecars(&ws, &key);
+    let record_home = nemesis_agent::chat_log::resolve_session_record_root(&key);
+    assert!(
+        matches!(record_home, nemesis_agent::chat_log::RecordRoot::GlobalFlat),
+        "夹具前提：id-only 锚的记录面在全局平面位"
+    );
+
+    let out = run(
+        &ctx,
+        "delete",
+        Some(serde_json::json!({ "session_id": sid })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["trashed"], serde_json::Value::Bool(true));
+    let entry = out["trash_entry"].as_str().unwrap().to_string();
+    let entry_dir = nemesis_path::resolve_trash_sessions_dir_in_workspace(&ws).join(&entry);
+    assert_flat_sidecars_voided(&ws, &key, &paths);
+    assert!(
+        entry_dir.join("wip.jsonl").is_file() && entry_dir.join("replay.jsonl").is_file(),
+        "BUG-20261219-030：存量扁平绑定的 wip / replay 随条目进站"
+    );
+    assert!(
+        !entry_dir.join("home").join("wip.jsonl").exists(),
+        "wip 不属扁平资产树（记录面不在树内），不得误搬进条目树"
+    );
+
+    let rs = run(
+        &ctx,
+        "trash_restore",
+        Some(serde_json::json!({ "entry": entry })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rs["restored"], serde_json::json!(key));
+    let meta = nemesis_agent::chat_log::read_session_meta_full(&key).unwrap();
+    assert!(
+        meta.home_type.is_none(),
+        "BUG-20261219-027：恢复不得把存量绑定升格 typed"
+    );
+    assert_eq!(meta.home_agent_id.as_deref(), Some(hid.as_str()));
+    assert!(
+        paths.2.is_file() && paths.3.is_file(),
+        "BUG-20261219-030：存量扁平绑定的 wip / replay 回平面位（写侧对 id-only 锚恒分派全局平面位）"
+    );
+    assert!(
+        !f.home.join("wip.jsonl").exists(),
+        "不得落扁平资产树（读侧候选不含它 = 永不可达的死副本）"
+    );
+    // 单次注入锁（平面位分派臂）：consume → register 截断 → 再消费为空。
+    let journal = WipJournal::default();
+    assert!(journal.consume_previous(&ws, &key));
+    journal.register(&ws, &key);
+    assert!(
+        !WipJournal::default().consume_previous(&ws, &key),
+        "BUG-20261219-030：register 截断后不得再消费到残留现场"
+    );
+    assert_eq!(
+        nemesis_agent::replay::load_projection_records(&key).len(),
+        1,
+        "replay 台账恢复后读面可见"
+    );
+    assert!(
+        nemesis_agent::chat_log::read_instruction_queue(&key).is_empty()
+            && nemesis_agent::chat_log::read_notice_stash(&key).is_empty(),
+        "A3 作废不随恢复回带"
+    );
+    nemesis_agent::chat_log::delete_chat_log(&key);
+}
+
+/// BUG-20261220-001：`sessions.clear` 清空级联 wip / replay ledger / todo
+/// （此前 clear 只截 jsonl + boundary：wip 滞留 = 同键首轮 consume_previous
+/// 注入前任「中断现场」；台账残留可读）。A3 两族不动（清空语义 = 会话
+/// 保留，busy 排队指令照常投递）。
+#[tokio::test]
+async fn clear_cascades_wip_replay_todo_keeps_a3() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let ctx = make_ctx(&home);
+    let sid = "clearsidecar";
+    let key = key_of(sid);
+    // 存量闸：平面记录先行落位 → 会话恒平面（全局平面位），A3/wip/replay
+    // 写面定形认存量（与 030 flat 夹具同纪律；无闸则首写定形进树，夹具落空）。
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(&key);
+    let logs = nemesis_path::default_path_manager().sessions_log_dir();
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join(format!("{safe}.jsonl")), "{\"role\":\"user\"}\n").unwrap();
+    assert!(
+        logs.join(format!("{safe}.jsonl")).is_file(),
+        "夹具前提：存量闸 → 会话恒平面"
+    );
+    let ws = nemesis_path::default_path_manager().workspace();
+    let paths = put_flat_sidecars(&ws, &key);
+    // 前置：前任中断现场可消费（缺陷窗口实证）。
+    assert!(nemesis_agent::wip_journal::WipJournal::default().consume_previous(&ws, &key));
+    let todo = nemesis_path::session_todo_file_in_workspace(&ws, &key);
+    std::fs::create_dir_all(todo.parent().unwrap()).unwrap();
+    std::fs::write(&todo, "{\"items\":[]}").unwrap();
+
+    run(
+        &ctx,
+        "clear",
+        Some(serde_json::json!({ "session_id": sid })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert!(
+        !paths.2.exists(),
+        "BUG-20261220-001：wip 中断现场随清空级联"
+    );
+    assert!(
+        !paths.3.exists() && nemesis_agent::replay::load_projection_records(&key).is_empty(),
+        "BUG-20261220-001：replay 台账随清空级联"
+    );
+    assert!(
+        !nemesis_agent::wip_journal::WipJournal::default().consume_previous(&ws, &key),
+        "BUG-20261220-001：清空后同键下轮不得再注入前任现场"
+    );
+    assert!(!todo.exists(), "BUG-20261220-001：todo 随清空级联");
+    // A3 不动（会话保留语义）。
+    assert_eq!(
+        nemesis_agent::chat_log::read_instruction_queue(&key).len(),
+        1,
+        "BUG-20261220-001：清空不得作废 busy 排队指令（会话保留，照常投递）"
+    );
+    // jsonl 截空（clear 主语义不变）。
+    assert!(
+        nemesis_agent::chat_log::read_chat_log(&key, 10, None)
+            .0
+            .is_empty()
+    );
+    nemesis_agent::chat_log::delete_chat_log(&key);
+}

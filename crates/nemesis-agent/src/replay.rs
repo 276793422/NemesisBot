@@ -223,7 +223,8 @@ fn replay_ledger_path(session_key: &str) -> PathBuf {
 }
 
 /// 全局平面旧位公式（[`replay_ledger_path`] 的 GlobalFlat 臂）。
-fn flat_replay_ledger_path(session_key: &str) -> PathBuf {
+/// pub(crate)（BUG-20261219-030）：删除级联按纯公式位清理，零定形副作用。
+pub(crate) fn flat_replay_ledger_path(session_key: &str) -> PathBuf {
     let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
     default_path_manager()
         .boundary_events_dir()
