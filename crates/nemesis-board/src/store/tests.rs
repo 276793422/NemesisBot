@@ -3529,6 +3529,64 @@ fn test_asset_register_lookup_upsert() {
     cleanup(&dir);
 }
 
+// BUG-20261219-018 回归锁：登记 chokepoint 过引用名统一闸（sanitize
+// 「注册登记与下载端点两侧都过这道」的登记侧）——穿越/分隔符/隐藏名/
+// 保留名/空白前导/超长一律 Err 且不入表；合法名不受影响。
+#[test]
+fn test_register_asset_enforces_ref_gate() {
+    let (store, dir) = temp_store("asset-gate");
+    assert!(
+        store
+            .register_asset(NewAsset {
+                ref_name: "report.md".to_string(),
+                origin_issue: Some(1),
+                sha256: "aaa".to_string(),
+                size: 1,
+            })
+            .is_ok(),
+        "合法 ref 不受闸影响"
+    );
+    let bad_refs = [
+        "../evil",       // 穿越序列
+        "..",            // 纯 ..
+        "sub/evil.txt",  // 正斜杠分隔符
+        "sub\\evil.txt", // 反斜杠分隔符
+        ".hidden",       // 隐藏名
+        "con",           // Windows 保留设备名
+        " x",            // 空白前导（旧 trim 空检查会放行入库的形态）
+    ];
+    for bad in bad_refs {
+        assert!(
+            store
+                .register_asset(NewAsset {
+                    ref_name: bad.to_string(),
+                    origin_issue: None,
+                    sha256: String::new(),
+                    size: 0,
+                })
+                .is_err(),
+            "ref `{bad}` 必须被登记闸拒绝"
+        );
+        assert!(
+            store.lookup_asset(bad.trim()).unwrap().is_none(),
+            "被拒 ref `{bad}` 不得入表"
+        );
+    }
+    let long = format!("{}x", "a".repeat(200));
+    assert!(
+        store
+            .register_asset(NewAsset {
+                ref_name: long,
+                origin_issue: None,
+                sha256: String::new(),
+                size: 0,
+            })
+            .is_err(),
+        "超长 ref（>200 字节）必须被登记闸拒绝"
+    );
+    cleanup(&dir);
+}
+
 #[test]
 fn test_asset_unbind_uses_reference_counting() {
     let (store, dir) = temp_store("asset-unbind");

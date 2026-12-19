@@ -5077,11 +5077,12 @@ impl BoardStore {
 
     /// 登记资产索引（实体文件由调用方先落 `assets/<ref>`，库只记索引）。
     /// 同 ref 重登记 = 幂等 upsert（新内容覆盖索引；path 恒 = ref）。
+    /// 登记侧过引用名统一闸（sanitize 文档「注册登记与下载端点两侧都过
+    /// 这道」——BUG-20261219-018：此前登记侧只有 trim 空检查，闸靠调用方
+    /// 自律；现网四个调用方全部自行过闸，chokepoint 补闸不改现网行为）。
     pub fn register_asset(&self, new: NewAsset) -> Result<BoardAsset, String> {
         let ref_name = new.ref_name;
-        if ref_name.trim().is_empty() {
-            return Err("asset ref must not be empty".to_string());
-        }
+        crate::sanitize_asset_ref(&ref_name)?;
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let now = Self::now();
         conn.execute(
