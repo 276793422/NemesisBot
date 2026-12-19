@@ -181,6 +181,9 @@ fn empty_target_falls_back_for_write_delete() {
     assert_eq!(s.evaluate(OperationType::DirDelete, "   "), None);
 }
 
+// Windows 形态归一化契约(大小写折叠/反斜杠/verbatim)——BUG-20261219-020
+// 起归一化平台条件化,本组断言只在 Windows 臂成立(Linux 契约见 unix 回归锁)。
+#[cfg(windows)]
 #[test]
 fn path_form_normalization() {
     // roots 大小写混写照样归一化;目标侧大小写/反斜杠/verbatim 全对齐。
@@ -209,6 +212,7 @@ fn path_form_normalization() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn unc_roots_and_targets() {
     let s = state_with_roots(&["//SERVER/Share"]);
@@ -288,7 +292,7 @@ fn roots_can_be_refreshed_at_runtime() {
 
     s.set_workspace_roots(vec![ROOT.to_string(), "D:/NewProj".to_string()]);
     let (decision, _, _) = s
-        .evaluate(OperationType::FileWrite, "d:/newproj/x.txt")
+        .evaluate(OperationType::FileWrite, "D:/NewProj/x.txt")
         .unwrap();
     assert_eq!(decision, SecurityDecision::Allowed);
 }
@@ -301,15 +305,56 @@ fn roots_can_be_refreshed_at_runtime() {
 fn normalize_target_contract() {
     assert_eq!(normalize_target(""), None);
     assert_eq!(normalize_target("   "), None);
-    assert_eq!(
-        normalize_target("  \\\\?\\C:\\A\\B.TXT "),
-        Some("c:/a/b.txt".to_string())
-    );
-    assert_eq!(
-        normalize_target("\\\\?\\UNC\\srv\\share\\f"),
-        Some("//srv/share/f".to_string())
-    );
+    // Windows 形态(verbatim/UNC 剥离 + 折叠)——BUG-20261219-020 起平台条件化。
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            normalize_target("  \\\\?\\C:\\A\\B.TXT "),
+            Some("c:/a/b.txt".to_string())
+        );
+        assert_eq!(
+            normalize_target("\\\\?\\UNC\\srv\\share\\f"),
+            Some("//srv/share/f".to_string())
+        );
+    }
     assert_eq!(normalize_target("rel/path"), Some("rel/path".to_string()));
+}
+
+// BUG-20261219-020 回归锁(非 Windows):Linux 大小写敏感、反斜杠是合法
+// 文件名字符——大小写兄弟目录(/Data/x)与反斜杠单段名(/data\evil)都
+// 不得被折成根内形态判 inside(修复前折叠加前缀匹配会把两者判成根内,
+// 写删族项目外绕过开关二,放行方向 fail-open)。
+#[cfg(unix)]
+#[test]
+fn unix_paths_are_case_sensitive_and_backslash_is_literal() {
+    let s = state_with_roots(&["/data"]);
+    s.set_flags(true, false);
+
+    // 真实根内路径:正判 inside 放行(基准臂)。
+    let (decision, _, policy) = s
+        .evaluate(OperationType::FileWrite, "/data/x.txt")
+        .expect("/data/x.txt 必须判 inside");
+    assert_eq!(decision, SecurityDecision::Allowed);
+    assert_eq!(policy, "editor_access:full");
+
+    // 大小写兄弟目录:Linux 上是根外路径,ext=false 必须回落(None)。
+    assert_eq!(
+        s.evaluate(OperationType::FileWrite, "/Data/secret.txt"),
+        None,
+        "/Data 与 /data 在 Linux 是不同目录,不得判 inside"
+    );
+    // 反斜杠单段名:/data\evil 是根外兄弟文件,不得折成 /data/evil。
+    assert_eq!(
+        s.evaluate(OperationType::FileDelete, "/data\\evil"),
+        None,
+        "反斜杠在 Linux 是文件名字符,不得当分隔符折叠"
+    );
+
+    // 相对路径语义不受平台条件化影响。
+    let (decision, _, _) = s
+        .evaluate(OperationType::FileWrite, "src/main.rs")
+        .expect("相对路径仍按工具链语义判 inside");
+    assert_eq!(decision, SecurityDecision::Allowed);
 }
 
 #[test]

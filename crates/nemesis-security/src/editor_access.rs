@@ -220,10 +220,16 @@ impl EditorAccessState {
     }
 }
 
-/// 路径归一化(与 auditor protected_paths 同款基调 + verbatim/UNC 剥离):
-/// 小写、反斜杠转正斜杠、剥 `\\?\` / `\\?\UNC\` 前缀。**调用方保证非空**
-/// (空串返回无意义,evaluate 已先滤)。
+/// 路径归一化(BUG-20261219-020 平台条件化):Windows 臂 = 小写化 +
+/// 反斜杠转正斜杠 + 剥 `\\?\` / `\\?\UNC\` 前缀;**非 Windows 臂原样
+/// 保留**——Linux 大小写敏感且反斜杠是合法文件名字符,无条件折叠会把
+/// 根外路径折成根内形态判 inside(放行方向 fail-open,写删族绕过
+/// 开关二)。deny 侧(matcher/protected_paths)的折叠是各自独立实现,
+/// 不受本函数影响。**调用方保证非空**(空串返回无意义,evaluate 已先滤)。
 fn normalize_path(p: &str) -> String {
+    if !cfg!(windows) {
+        return p.to_string();
+    }
     let mut s = p.to_lowercase().replace('\\', "/");
     // verbatim 前缀://?/c:/... → c:/...;//?/unc/server/share → //server/share
     if let Some(rest) = s.strip_prefix("//?/unc/") {
