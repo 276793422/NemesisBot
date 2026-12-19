@@ -261,6 +261,10 @@ fn restore_withholds_when_source_redispatch_budget_exhausted() {
         .find(|c| c.content.contains("恢复重派被预算闸拦下"))
         .expect("必须有预算闸拦下评论");
     assert!(note.content.contains("issue.dispatch"), "{}", note.content);
+    assert!(
+        !note.content.contains("review.retrigger"),
+        "BUG-20261219-005：retrigger 在本现场是死路（order Done/source Blocked，仅 in_review 可重触发），不得进人工通道指引"
+    );
     let _ = std::fs::remove_dir_all(&deps.home);
 }
 

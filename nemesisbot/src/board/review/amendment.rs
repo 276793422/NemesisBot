@@ -1664,7 +1664,10 @@ async fn replan_arm(
             "修订包影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}，多环节矛盾判定为计划结构错——逐环修订治不了结构性问题：人工核查修订链（拒绝链全程留板：修订单 {} 已取消、拒因评论在案）后修订需求再重派/复评",
             order.number
         ),
-        resume_entry: "issue.dispatch（修订后重派）/ review.retrigger（number=NB-x）复评".into(),
+        // BUG-20261219-005：本现场 retrigger 是死路（order Cancelled /
+        // source Blocked），人工通道只指 issue.dispatch（解挂臂可派）。
+        resume_entry:
+            "issue.dispatch（修订后重派；挑战终局停车单有专设解挂臂，Blocked 可直接派发）".into(),
         environment: super::last_dispatch_env(&dispatches),
         attempted: vec![serde_json::json!({
             "action": "challenge",
@@ -1892,8 +1895,7 @@ async fn reject_round(
                         super::SelfhealPending {
                             kind: "上溯产品·修订单建单失败",
                             hint: format!(
-                                "架构修订链烧尽（{consumed}/{max_rounds}），应上溯产品但产品修订单建单失败：{e}。重放/复评自动重入（review.retrigger number={}）。",
-                                source.number
+                                "架构修订链烧尽（{consumed}/{max_rounds}），应上溯产品但产品修订单建单失败：{e}。网关重启启动重放自动重入（BUG-20261219-005：source Blocked，retrigger 仅 in_review 可用）。"
                             ),
                             mail_key: "board_upgrade",
                         },
@@ -2045,9 +2047,12 @@ fn restore_source_and_redispatch(
             store,
             source.id,
             node_id,
+            // BUG-20261219-005：本现场 review.retrigger 是死路（order 已
+            // Done / source Blocked，仅 in_review 可重触发）——人工通道只
+            // 指 issue.dispatch（挑战终局停车单有专设解挂臂）。
             &format!(
-                "{head}；⏸ 恢复重派被预算闸拦下：源单重派预算已耗尽（{round}/{} 次）——自动恢复重派不再执行，本单保持挂起等人裁决。人工通道：issue.dispatch（人工裁决后重派）/ review.retrigger（number={}）复评。",
-                cfg.max_redispatch, order.number
+                "{head}；⏸ 恢复重派被预算闸拦下：源单重派预算已耗尽（{round}/{} 次）——自动恢复重派不再执行，本单保持挂起等人裁决。人工通道：issue.dispatch（人工裁决后重派；挑战终局停车单有专设解挂臂，Blocked 可直接派发）。",
+                cfg.max_redispatch
             ),
         );
         info!(
@@ -2153,8 +2158,11 @@ async fn amendment_recovery_budget_exhausted(
             "修订单 {} {fact}——源单重派预算已耗尽（{max_redispatch} 次），自动恢复重派被预算闸拦下：人工核查修订事实与最新差距后复评或重派",
             order.number
         ),
-        resume_entry: "issue.dispatch（人工裁决后重派）/ review.retrigger（number=NB-x）复评"
-            .into(),
+        // BUG-20261219-005：本现场 retrigger 是死路（order Done / source
+        // Blocked，仅 in_review 可重触发），人工通道只指 issue.dispatch。
+        resume_entry:
+            "issue.dispatch（人工裁决后重派；挑战终局停车单有专设解挂臂，Blocked 可直接派发）"
+                .into(),
         environment: super::last_dispatch_env(&dispatches),
         attempted: vec![serde_json::json!({
             "action": "challenge_chain",
