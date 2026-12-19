@@ -375,3 +375,69 @@ fn eval_failure_classifies_upstream_bug20261218_003() {
     assert_eq!(internal.kind, crate::error::ErrorKind::Internal);
     assert_eq!(internal.kind.status(), 500);
 }
+
+/// BUG-20261220-006 回归锁：页面 JS 异常（CDP 响应带 exceptionDetails）
+/// 必须诚实失败（502 Upstream 进 eval_fail_streak 熔断），不得吞成空串
+/// Ok——空快照把 JS 故障伪装成「首字超窗/输入框未出现/输入注入未生效」
+/// 403 误诊，且完成等待期已投递内容被空快照清零（last_text="" 覆写 +
+/// 假 REWRITE_NOTE + 墙钟终局空 content）。家族基准：nemesis-browser
+/// driver::eval_result_value 与 nemesis-guest browser 同款纪律。
+#[test]
+fn eval_exception_details_is_failure_not_empty_ok_bug20261220_006() {
+    // description 优先形态（DOM 操作抛错最常见）。
+    let thrown = serde_json::json!({
+        "result": { "type": "object", "subtype": "error" },
+        "exceptionDetails": {
+            "exceptionId": 1,
+            "text": "Uncaught",
+            "exception": {
+                "type": "object",
+                "subtype": "error",
+                "description": "TypeError: Cannot read properties of undefined (reading 'call')"
+            }
+        }
+    });
+    let err = super::parse_eval_outcome(&thrown).unwrap_err();
+    assert_eq!(
+        err.kind,
+        crate::error::ErrorKind::Upstream,
+        "求值异常 = 驱动类失败，502 族"
+    );
+    assert_eq!(err.kind.status(), 502);
+    assert!(
+        err.message.contains("页面 JS 异常"),
+        "错误须点名异常面: {}",
+        err.message
+    );
+    assert!(
+        err.message
+            .contains("TypeError: Cannot read properties of undefined"),
+        "exception.description 优先提取: {}",
+        err.message
+    );
+    // details[0].text 回落（无 description 形态，老协议/语法错误）。
+    let fallback = serde_json::json!({
+        "result": { "type": "object", "subtype": "error" },
+        "exceptionDetails": {
+            "text": "Uncaught",
+            "exception": { "details": [ { "text": "SyntaxError: Unexpected token" } ] }
+        }
+    });
+    let err2 = super::parse_eval_outcome(&fallback).unwrap_err();
+    assert!(
+        err2.message.contains("SyntaxError: Unexpected token"),
+        "details[0].text 回落: {}",
+        err2.message
+    );
+}
+
+/// 正常路径不回归：串结果原样透传（snapshot/mark/set_input 的
+/// JSON.stringify 契约）；undefined 结果（无 value 无异常）保持空 Ok
+/// 宽容（契约外但非异常）。
+#[test]
+fn eval_outcome_normal_string_and_valueless_ok_unchanged() {
+    let ok = serde_json::json!({ "result": { "type": "string", "value": "{\"text\":\"hi\"}" } });
+    assert_eq!(super::parse_eval_outcome(&ok).unwrap(), "{\"text\":\"hi\"}");
+    let undef = serde_json::json!({ "result": { "type": "undefined" } });
+    assert_eq!(super::parse_eval_outcome(&undef).unwrap(), "");
+}

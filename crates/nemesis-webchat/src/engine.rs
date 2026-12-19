@@ -1063,10 +1063,30 @@ async fn eval_via(rt: &Runtime, sid: &str, expression: &str) -> Result<String, W
         )
         .await
         .map_err(eval_failure)?;
-    if let Some(exc) = res.pointer("/exceptionDetails")
-        && !exc.is_null()
-    {
-        tracing::debug!("[webchat] 页面 JS 异常: {exc}");
+    parse_eval_outcome(&res)
+}
+
+/// CDP evaluate 响应 → 结果串（单一解析点）。BUG-20261220-006：页面 JS
+/// 异常（exceptionDetails 在场）此前只打 debug 日志吞成 Ok("")——探针
+/// 全空快照把 JS 故障伪装成「首字超窗/输入框未出现/输入注入未生效」403
+/// 误诊，且完成等待期已投递内容被空快照清零（last_text="" 覆写 + 假
+/// REWRITE_NOTE + 墙钟终局空 content）。家族纪律：nemesis-browser
+/// driver::eval_result_value 与 nemesis-guest browser 同款——求值异常 =
+/// 驱动类失败，走 eval_failure（502 Upstream）进 eval_fail_streak 熔断
+///（BUG-20261218-003 只收口了传输失败臂，异常臂同族补齐）。
+fn parse_eval_outcome(res: &Value) -> Result<String, WebChatError> {
+    if let Some(exc) = res.pointer("/exceptionDetails").filter(|v| !v.is_null()) {
+        let msg = exc
+            .pointer("/exception/description")
+            .and_then(|d| d.as_str())
+            .or_else(|| {
+                exc.pointer("/exception/details/0/text")
+                    .and_then(|t| t.as_str())
+            })
+            .or_else(|| exc.get("text").and_then(|t| t.as_str()))
+            .unwrap_or("未知异常");
+        tracing::debug!("[webchat] 页面 JS 异常: {msg}");
+        return Err(eval_failure(format!("页面 JS 异常: {msg}")));
     }
     Ok(res
         .pointer("/result/value")
