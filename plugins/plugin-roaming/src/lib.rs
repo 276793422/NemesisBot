@@ -46,6 +46,8 @@ mod registry_redirect_tests;
 #[cfg(test)]
 mod registry_running_tests;
 #[cfg(test)]
+mod transport_op_lock_tests;
+#[cfg(test)]
 mod trust_book_tests;
 
 use std::ffi::{CStr, CString};
@@ -92,8 +94,11 @@ static STATE: Mutex<Option<RoamingState>> = Mutex::new(None);
 
 /// BUG-20261212-102：endpoint/registry start/stop 操作串行锁——take 旧 →
 /// spawn 新 → 覆盖插槽非原子，宿主经 spawn_blocking 并发调用可双双过
-/// take 后到覆盖先到，先到句柄永久孤儿；串行化保「停旧起新」热更语义
-/// （relay 的保先到守卫是其文档化语义，不共用）。
+/// take 后到覆盖先到，先到句柄永久孤儿；串行化保「停旧起新」热更语义。
+/// BUG-20261220-019：覆盖面扩到全部槽变动入口（relay/registry/endpoint
+/// 的 start、stop/identity_set/shutdown）——shutdown/stop/relay-start 不
+/// 持锁时与 start 并发会吃掉 cover 段（`if let Some(s)` 落空），handle 无
+/// Drop 守卫 = 孤儿循环永不停机；relay 保先到守卫保留为插入侧纵深防御。
 static TRANSPORT_OP_LOCK: Mutex<()> = Mutex::new(());
 
 /// BUG-20261212-104：插件侧信任簿写操作串行锁——trust/revoke/unrevoke 是
@@ -254,6 +259,9 @@ pub unsafe extern "C" fn roaming_start() -> *const c_char {
 
 /// [`roaming_start`] 的函数体（屏障壳内调用）。
 unsafe fn roaming_start_impl() -> *const c_char {
+    // BUG-20261220-019：入口串行（stop/shutdown 与本臂互斥，防 stop 误报
+    // running:false / shutdown 吃掉 cover 段）。
+    let _op = TRANSPORT_OP_LOCK.lock();
     let (settings, workspace, runtime) = {
         let st = STATE.lock();
         match st.as_ref() {
@@ -342,6 +350,9 @@ pub unsafe extern "C" fn roaming_stop() -> *const c_char {
 
 /// [`roaming_stop`] 的函数体（屏障壳内调用）。
 unsafe fn roaming_stop_impl() -> *const c_char {
+    // BUG-20261220-019：入口串行（与 relay-start 互斥，防 stop 观察到
+    // 未落槽的 None 而误报 running:false）。
+    let _op = TRANSPORT_OP_LOCK.lock();
     let (runtime, taken) = {
         let st = STATE.lock();
         match st.as_ref() {
@@ -492,6 +503,10 @@ pub extern "C" fn roaming_shutdown() {
 
 /// [`roaming_shutdown`] 的函数体（屏障壳内调用）。
 fn roaming_shutdown_impl() {
+    // BUG-20261220-019：不持锁并发 registry/endpoint_start 会吃掉 cover
+    // 段（`if let Some(s)` 落空）→ 新 handle 静默丢弃且无 Drop 守卫 =
+    // 孤儿循环永不停机——串行化到在飞 start 完成 cover 后再拆槽。
+    let _op = TRANSPORT_OP_LOCK.lock();
     let taken = { STATE.lock().take() };
     if let Some(s) = taken {
         let mut relay = s.relay.lock().take();
