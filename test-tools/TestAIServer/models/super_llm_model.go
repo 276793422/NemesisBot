@@ -177,10 +177,14 @@ func applyDelayMarker(messages []Message) {
 	}
 }
 
-// isSystemReminderWrapper 网关注入投影（时间/环境/记忆快照以 user-role
-// <system-reminder> 包装随请求上行）——激活扫描跳过。
+// isSystemReminderWrapper 网关注入投影帧判定（时间/环境/记忆快照以
+// user-role <system-reminder> 包装随请求上行）——激活扫描跳过。
+// BUG-20261220-018：全帧匹配（前缀+后缀字节锚），不用包含性——含标签
+// 子串的业务/tool 尾消息（读入含标签文件）会被包含性误剥/误跳；gateway
+// 三个构造点全为纯全包独立消息，全帧匹配零漏剥。
 func isSystemReminderWrapper(content string) bool {
-	return strings.Contains(content, "<system-reminder>")
+	return strings.HasPrefix(content, "<system-reminder>") &&
+		strings.HasSuffix(content, "</system-reminder>")
 }
 
 // activeScenario 全历史激活扫描，两相位：
