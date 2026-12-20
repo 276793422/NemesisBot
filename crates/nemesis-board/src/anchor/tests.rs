@@ -2002,3 +2002,79 @@ fn contract_block_full_form_lists_all_kinds_and_selfcheck() {
     // 纯函数：同入参同输出（OnceLock/随机性回归防线）。
     assert_eq!(b, anchor_contract_block(Some(ac)).unwrap());
 }
+
+/// BUG-20261220-016 同族回归锁（anchor 侧）：exec 锚点超时臂必须树杀——
+/// 验证命令经 cmd /C / sh -c 包装，真实工作进程是孙进程；只杀直接子进程
+/// 会留下孤儿（持锁/继续写产物）。孙进程自报 PID → 超时后轮询确认死亡。
+/// 命令形态约束：pidfile 用**工作区相对路径**（exec 锚点解析闸按设计拒绝
+/// 盘符绝对路径 token）；免双引号/管道；Set-Content 必须带 -Value
+/// （缺省等 pipeline 输入，零报错零落盘）——见 package_tests.rs 同款注释。
+#[test]
+fn exec_anchor_timeout_kills_grandchild_tree() {
+    let ws = temp_workspace("exec-tree-kill");
+    let pidfile = ws.join("gc.pid");
+    let command = if cfg!(windows) {
+        "powershell -NoProfile -Command Set-Content -LiteralPath 'gc.pid' -Value $PID ; Start-Sleep -Seconds 300".to_string()
+    } else {
+        "sleep 300 & echo $! > 'gc.pid'; wait".to_string()
+    };
+    let (results, skipped) = run_anchors_dual_ext(
+        &exec_anchor(&command),
+        &ws,
+        None,
+        "",
+        &ExecAnchorPolicy::Enabled { timeout_secs: 3 },
+    );
+    if results.is_empty() {
+        // 工具探针瞬时误判 = EnvSkip 通道（诚实跳过，不假红）。
+        for note in &skipped {
+            eprintln!("[EnvSkip] exec 锚点树杀测试跳过: {note}");
+        }
+        return;
+    }
+    assert!(!results[0].passed, "{}", results[0].detail);
+    assert!(
+        results[0].detail.contains("超时"),
+        "明细须诚实注明超时: {}",
+        results[0].detail
+    );
+
+    // 等孙进程把 PID 落盘（拿不到 = 环境不具备前提，诚实 panic 不假绿）。
+    let mut pid: Option<u32> = None;
+    for _ in 0..30 {
+        if let Ok(s) = std::fs::read_to_string(&pidfile) {
+            pid = s.trim().parse().ok();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let gc_pid =
+        pid.unwrap_or_else(|| panic!("孙进程 PID 未落盘（{:?}）——环境不具备该测试前提", pidfile));
+
+    // 树杀后孙进程必须死（轮询给 taskkill/kill 传播时间）。
+    let mut dead = false;
+    for _ in 0..50 {
+        if !process_alive(gc_pid) {
+            dead = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(dead, "超时后孙进程 pid={gc_pid} 仍存活——树杀未落地");
+}
+
+fn process_alive(pid: u32) -> bool {
+    if cfg!(windows) {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH", "/FI", &format!("PID eq {pid}")])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output();
+        match out {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()),
+            Err(_) => false,
+        }
+    } else {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+}

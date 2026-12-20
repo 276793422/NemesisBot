@@ -428,6 +428,46 @@ fn collect_recent_artifacts(
     }
 }
 
+/// 超时树杀（shell.rs `kill_child_tree` / `background_registry::tree_kill`
+/// 同款语义的同步形态）：Windows = `taskkill /T /F`（OS 级树遍历，无 PID
+/// 重用窗口的收杀面由内核枚举整棵后代树）；Unix = 进程组 SIGKILL（配合
+/// sh -c 的会话形态按 pid 组收）。尽力而为：2s 护栏（try_wait 轮询），
+/// 超护栏/失败不阻塞超时错误返回——调用方紧随的 `child.kill()` 兜底直杀
+/// 包装 shell。同步上下文（std::process）无法复用 async 版，独立薄实现。
+fn kill_package_tree(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        c
+    } else {
+        let mut c = std::process::Command::new("kill");
+        c.args(["-9", "--", &format!("-{pid}")]);
+        c
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut guard = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while guard.try_wait().map(|s| s.is_none()).unwrap_or(false)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = guard.kill();
+    let _ = guard.wait();
+}
+
 /// 执行单条打包命令（带墙钟超时与 Windows `CREATE_NO_WINDOW` 禁弹窗约束）。
 pub(crate) fn run_package_command(
     working_dir: &Path,
@@ -453,6 +493,10 @@ pub(crate) fn run_package_command(
     cmd.current_dir(working_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // 树杀前提：Unix 侧进程组（BUG-20261220-016；对齐 shell.rs
+    // kill_child_tree 配套——`kill -9 -- -pid` 按进程组定向，子进程须是组长）。
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd
         .spawn()
@@ -484,6 +528,13 @@ pub(crate) fn run_package_command(
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     timed_out = true;
+                    // 树杀先行（BUG-20261220-016；shell.rs kill_child_tree
+                    // 同款语义）：打包命令经 cmd /C / sh -c 包装，真实工作
+                    // 进程（npm/node、cargo/rustc）是孙进程——只杀直接子进程
+                    // 会留下孤儿工作树（持文件锁 → 重试轮撞 Windows sharing
+                    // violation 烧尽预算假停车；残留孙进程写产物还污染重试
+                    // 轮的 mtime 证据面）。
+                    kill_package_tree(Some(child.id()));
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;

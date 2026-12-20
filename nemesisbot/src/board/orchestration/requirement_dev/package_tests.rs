@@ -292,3 +292,76 @@ fn package_stage_exhausts_fix_budget_after_three_rounds_and_stops_for_human() {
         .collect();
     assert_eq!(fixes.len(), MAX_FIX_ROUNDS, "超预算后不得再新建 req_fix 单");
 }
+
+/// BUG-20261220-016 回归锁：超时臂必须树杀——打包命令经 cmd /C / sh -c
+/// 包装，孙进程（powershell/sleep）只杀直接子进程会留孤儿。孙进程自报
+/// PID 落盘（免镜像名扫描歧义），超时后轮询判死（cov_more_tests 同款
+/// 技法）。测试时长 ≈ 8s 预算 + 传播轮询。
+#[test]
+fn run_package_command_timeout_kills_grandchild_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("gc.pid");
+    let pidfile_str = pidfile.to_string_lossy().to_string();
+    let cmd = if cfg!(windows) {
+        // 孙进程 = powershell：Set-Content 直接绑定 -Value $PID 落盘再长眠。
+        // 命令形态三约束（V1 探针实证形态）：免双引号/管道（run_package_command
+        // 经 args() 传串，Rust 转义把 `"` 变 `\"`，cmd 不认——anchor.rs
+        // raw_arg 注释同因；外层引号由 cmd 按两引号无特殊字符规则剥离）；
+        // Set-Content **必须带 -Value**（缺省等 pipeline 输入——独立语句
+        // `;` 不进管道，零报错零落盘）；PS 单引号路径由 PS 自行解析。
+        format!(
+            "powershell -NoProfile -Command Set-Content -LiteralPath '{}' -Value $PID ; Start-Sleep -Seconds 300",
+            pidfile_str
+        )
+    } else {
+        // 孙进程 = 后台 sleep；$! 即其 PID。
+        format!("sleep 300 & echo $! > '{}'; wait", pidfile_str)
+    };
+    let out = run_package_command(dir.path(), &cmd, 8).expect("打包命令执行不应返回 Err");
+    assert!(out.timed_out, "长眠孙进程必须在 8s 预算内被判超时");
+    assert_eq!(out.exit_code, -1, "超时退出码 = -1");
+
+    // 等孙进程把 PID 落盘（powershell 冷启动可到秒级；拿不到 = 环境问题，
+    // 诚实报错不做假绿）。
+    let mut pid: Option<u32> = None;
+    for _ in 0..30 {
+        if let Ok(s) = std::fs::read_to_string(&pidfile) {
+            pid = s.trim().parse().ok();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let gc_pid = pid.unwrap_or_else(|| {
+        panic!(
+            "孙进程 PID 未落盘（{:?} 不存在）——解释器未在预算内启动，环境不具备该测试前提",
+            pidfile
+        )
+    });
+
+    // 树杀后孙进程必须死（轮询给 taskkill/kill 一点传播时间）。
+    let mut dead = false;
+    for _ in 0..50 {
+        if !process_alive(gc_pid) {
+            dead = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(dead, "超时后孙进程 pid={} 仍存活——树杀未落地", gc_pid);
+}
+
+/// 平台进程存活检查（locale 无关；cov_more_tests / background_registry
+/// tests 同款模式）。
+#[cfg(target_os = "windows")]
+fn process_alive(pid: u32) -> bool {
+    let out = std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH", "/FI", &format!("PID eq {}", pid)])
+        .output()
+        .expect("tasklist");
+    String::from_utf8_lossy(&out.stdout).contains(&format!("\"{}\"", pid))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn process_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}

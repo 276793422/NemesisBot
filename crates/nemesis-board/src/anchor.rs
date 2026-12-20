@@ -875,6 +875,10 @@ fn run_exec_anchor(anchor: &AnchorCheck, root: &Path, timeout_secs: u64) -> Exec
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    // 树杀前提：Unix 侧进程组（BUG-20261220-016 同族；对齐 shell.rs
+    // kill_child_tree 配套——`kill -9 -- -pid` 按进程组定向，子进程须是组长）。
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -895,6 +899,13 @@ fn run_exec_anchor(anchor: &AnchorCheck, root: &Path, timeout_secs: u64) -> Exec
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
+                    // 树杀先行（BUG-20261220-016 同族；shell.rs kill_child_tree
+                    // 同款语义）：exec 锚点是 planner 产物的验证命令
+                    // （cargo test / npm test 类），经 cmd /C / sh -c 包装，
+                    // rustc/node 等真实工作进程是孙进程——只杀直接子进程留下
+                    // 孤儿工作树（持 target/ 文件锁 → 后续锚点撞 sharing
+                    // violation；孤儿测试进程继续烧 CPU）。
+                    kill_process_tree_best_effort(Some(child.id()));
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -1656,6 +1667,47 @@ pub fn render_required_check_gaps(gaps: &[RequiredCheckGap]) -> String {
         }
     }
     out
+}
+
+/// 超时树杀（shell.rs `kill_child_tree` / `background_registry::tree_kill`
+/// 同款语义的同步形态；nemesisboard 不依赖 nemesis-tools，按仓库 per-crate
+/// 本地同语义惯例独立薄实现）：Windows = `taskkill /T /F`（OS 级树遍历）；
+/// Unix = 进程组 SIGKILL。尽力而为：2s 护栏（try_wait 轮询），超护栏/
+/// 失败不阻塞超时错误返回——调用方紧随的 `child.kill()` 兜底直杀包装
+/// shell。仅超时臂消费（probe 探针无孙进程面，直杀足够）。
+fn kill_process_tree_best_effort(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        c
+    } else {
+        let mut c = std::process::Command::new("kill");
+        c.args(["-9", "--", &format!("-{pid}")]);
+        c
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut guard = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while guard.try_wait().map(|s| s.is_none()).unwrap_or(false)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = guard.kill();
+    let _ = guard.wait();
 }
 
 #[cfg(test)]
