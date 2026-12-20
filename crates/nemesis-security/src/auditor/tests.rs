@@ -1424,6 +1424,7 @@ fn test_auditor_with_approval_manager_deny_note_in_message() {
             Ok(ApprovalVerdict {
                 approved: false,
                 note: self.note.map(String::from),
+                system: false,
             })
         }
     }
@@ -4495,10 +4496,10 @@ fn test_manual_denial_verdict_lands_in_audit_chain_with_note() {
             _reason: &str,
             _timeout_secs: u64,
         ) -> Result<ApprovalVerdict, String> {
-            Ok(ApprovalVerdict {
-                approved: false,
-                note: Some("审批超时自动拒绝".to_string()),
-            })
+            // BUG-20261221-022：超时自动拒绝是系统裁决——mock 对齐 web
+            // 管理器超时臂真实形态（denied_system），断言链上归因为系统
+            // 语义（不再被一刀切叙述成「user rejected: …」）。
+            Ok(ApprovalVerdict::denied_system("审批超时自动拒绝"))
         }
     }
     let dir = tempfile::tempdir().unwrap();
@@ -4514,8 +4515,66 @@ fn test_manual_denial_verdict_lands_in_audit_chain_with_note() {
     assert!(
         mine.iter().any(|e| e.decision == "denied"
             && e.policy_rule == "manual_approval"
-            && e.reason.contains("审批超时自动拒绝")),
-        "缺 denied 终态事件（note 入链）: {:?}",
+            && e.reason.contains("审批超时自动拒绝")
+            && e.reason.contains("approval denied by system")
+            && !e.reason.contains("user rejected")),
+        "系统超时裁决应按系统语义入链（无 user rejected 前缀）: {:?}",
+        mine.iter()
+            .map(|e| (e.decision.as_str(), e.reason.as_str()))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// BUG-20261221-022：estop/orphan 清理（denied_system）裁决经主臂消费时，
+/// 审计链与回灌消息按系统语义呈现——「审批卡已被系统清理」不得被叙述成
+/// 「user rejected: …」。回灌 msg 同断言（模型读到系统归因而非伪造的
+/// 用户拒绝）。
+#[test]
+fn test_system_cleanup_verdict_lands_as_system_semantics() {
+    struct MockSystemCleanup;
+    impl ApprovalManager for MockSystemCleanup {
+        fn is_running(&self) -> bool {
+            true
+        }
+        fn request_approval_sync(
+            &self,
+            _request_id: &str,
+            _operation: &str,
+            _target: &str,
+            _risk_level: &str,
+            _reason: &str,
+            _timeout_secs: u64,
+        ) -> Result<ApprovalVerdict, String> {
+            Ok(ApprovalVerdict::denied_system(
+                "审批卡已被系统清理（estop），操作未执行",
+            ))
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let auditor = manual_audit_harness(MockSystemCleanup, &dir);
+    let (allowed, err, _) = auditor.request_permission(&manual_audit_req("manual-audit-cleanup"));
+    assert!(!allowed);
+    let err_msg = err.unwrap();
+    assert!(
+        err_msg.contains("Operation auto-denied") && err_msg.contains("审批卡已被系统清理"),
+        "回灌消息应按系统语义呈现（Operation auto-denied），实得: {err_msg}"
+    );
+    assert!(
+        !err_msg.contains("User rejected"),
+        "回灌消息不得伪造「User rejected」前缀，实得: {err_msg}"
+    );
+    let events = auditor.get_audit_log(AuditFilter::default());
+    let mine: Vec<_> = events
+        .iter()
+        .filter(|e| e.request.id == "manual-audit-cleanup")
+        .collect();
+    assert!(
+        mine.iter().any(|e| e.decision == "denied"
+            && e.policy_rule == "manual_approval"
+            && e.reason.contains("审批卡已被系统清理")
+            && e.reason.contains("approval denied by system")
+            && !e.reason.contains("user rejected")),
+        "系统清理裁决应按系统语义入链（无 user rejected 前缀）: {:?}",
         mine.iter()
             .map(|e| (e.decision.as_str(), e.reason.as_str()))
             .collect::<Vec<_>>()

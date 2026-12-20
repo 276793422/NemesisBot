@@ -173,6 +173,7 @@ impl nemesis_security::auditor::ApprovalManager for WfCapturingApprovalManager {
             WfApproveBehavior::Reject => Ok(nemesis_security::auditor::ApprovalVerdict {
                 approved: false,
                 note: Some("wf-fallback-note".to_string()),
+                system: false,
             }),
         }
     }
@@ -194,6 +195,7 @@ impl nemesis_security::auditor::ApprovalManager for WfCapturingApprovalManager {
             WfApproveBehavior::Reject => Ok(nemesis_security::auditor::ApprovalVerdict {
                 approved: false,
                 note: Some("wf-note".to_string()),
+                system: false,
             }),
         }
     }

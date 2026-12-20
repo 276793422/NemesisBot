@@ -282,6 +282,7 @@ impl nemesis_security::auditor::ApprovalManager for FakeApprovalManager {
             ApproveBehavior::Reject => Ok(nemesis_security::auditor::ApprovalVerdict {
                 approved: false,
                 note: Some("covw6 note".to_string()),
+                system: false,
             }),
             ApproveBehavior::Fail => Err("covw6: no approval channel".to_string()),
             // 慢审批：同步阻塞 ms 毫秒后批准（对齐真实 asker 的同步语义，

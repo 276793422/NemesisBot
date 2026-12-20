@@ -816,6 +816,12 @@ async fn approval_manager_maps_verdicts_and_fails_closed() {
         !note2.contains("user rejected"),
         "超时 note 不得伪造用户拒绝（BUG-20261210-004）"
     );
+    // BUG-20261221-022：FailClosed 是系统裁决——verdict.system 标记来源，
+    // auditor 侧据此按系统语义落链（不再被拼成「user rejected: …」）。
+    assert!(
+        v2.system,
+        "FailClosed verdict 必须标记 system 来源（BUG-20261221-022）"
+    );
     // 台账面（BUG-20261210-006）：FailClosed 归 Expired + note 归因 +
     // decided_by "timeout"——对齐 web/channel 超时臂口径（此前 Denied+None
     // 与 journal 头注释钦定口径分叉）。
@@ -842,10 +848,18 @@ async fn approval_manager_maps_verdicts_and_fails_closed() {
         .request_approval_sync("r3", "exec", "t", "HIGH", "why", 5)
         .unwrap();
     assert!(!v3.approved);
+    // BUG-20261221-022：显式拒绝 = 用户裁决（system=false），「user
+    // rejected」语义由 auditor 侧统一注入——note 不再自述话术（此前经
+    // 主臂拼接会产生双重前缀「user rejected: user rejected via editor
+    // (ACP)」）。来源区分由 system 标志承载：v3 用户裁决 vs v2 系统裁决。
     assert_eq!(
         v3.note.as_deref(),
-        Some("user rejected via editor (ACP)"),
-        "显式拒绝话术保留（BUG-20261210-004 后仅 FailClosed 换归因）"
+        None,
+        "显式拒绝 note 清空（user rejected 语义由 auditor 来源分流注入）"
+    );
+    assert!(
+        !v3.system,
+        "显式拒绝必须是用户裁决（system=false，与 v2 系统裁决区分）"
     );
     // 台账面（BUG-20261210-006）：显式拒绝 → denied（真实用户裁决）。
     let e3 = journal.entry("r3").unwrap();

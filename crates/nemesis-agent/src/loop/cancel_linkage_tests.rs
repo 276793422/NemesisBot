@@ -482,6 +482,7 @@ mod security_integration {
             Ok(ApprovalVerdict {
                 approved: false,
                 note: Some("fallback arm should not be hit".to_string()),
+                system: false,
             })
         }
         fn request_approval_sync_ctx(
@@ -510,6 +511,7 @@ mod security_integration {
                 None => Ok(ApprovalVerdict {
                     approved: false,
                     note: Some("gate dropped".to_string()),
+                    system: false,
                 }),
             }
         }
@@ -549,6 +551,7 @@ mod security_integration {
             let _ = self.gate_tx.try_send(ApprovalVerdict {
                 approved: false,
                 note: Some("turn cancelled — approval card drained".to_string()),
+                system: false,
             });
             1
         }

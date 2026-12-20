@@ -467,24 +467,22 @@ impl nemesis_security::auditor::ApprovalManager for ApprovalPopupAdapter {
             Ok(Err(e)) => {
                 warn!("[Gateway] Approval channel error: {}", e);
                 // BUG-20261210-004：通道错误 = 未获用户决定，note 归因不得
-                // 伪装用户拒绝（audit 只见无注记的 User rejected 基座串）。
-                Ok(nemesis_security::auditor::ApprovalVerdict {
-                    approved: false,
-                    note: Some(format!(
-                        "no user decision: approval popup channel error ({e}) (fail-closed)"
-                    )),
-                })
+                // 伪装用户拒绝。BUG-20261221-022：denied_system——审计链
+                // 如实归因系统裁决，不再套「User rejected」基座串。
+                Ok(nemesis_security::auditor::ApprovalVerdict::denied_system(
+                    format!("no user decision: approval popup channel error ({e}) (fail-closed)"),
+                ))
             }
             Err(_) => {
                 warn!("[Gateway] Approval timeout after {}s", timeout_secs);
                 // BUG-20261210-004：超时归因「未获用户裁决」，对齐
                 // web/channel 桥 timed out 话术（同族三桥一致）。
-                Ok(nemesis_security::auditor::ApprovalVerdict {
-                    approved: false,
-                    note: Some(format!(
+                // BUG-20261221-022：denied_system 同上。
+                Ok(nemesis_security::auditor::ApprovalVerdict::denied_system(
+                    format!(
                         "no user decision: approval popup timed out after {timeout_secs}s (fail-closed)"
-                    )),
-                })
+                    ),
+                ))
             }
         }
     }

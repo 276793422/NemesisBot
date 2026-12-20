@@ -102,6 +102,7 @@ fn denied_with(note: Option<&str>) -> ApprovalVerdict {
     ApprovalVerdict {
         approved: false,
         note: note.map(str::to_string),
+        system: false,
     }
 }
 

@@ -453,10 +453,13 @@ impl ChannelApprovalManager {
                 }
                 _ => {}
             }
-            let _ = entry.tx.send(nemesis_security::auditor::ApprovalVerdict {
-                approved: false,
-                note: Some(format!("审批卡已被系统清理（{reason}），操作未执行")),
-            });
+            // BUG-20261221-022：denied_system 标记系统来源——审计链不再把
+            // 急停清理叙述成「user rejected」。
+            let _ = entry
+                .tx
+                .send(nemesis_security::auditor::ApprovalVerdict::denied_system(
+                    format!("审批卡已被系统清理（{reason}），操作未执行"),
+                ));
             self.bus.publish_outbound(OutboundMessage::new(
                 &entry.channel,
                 &entry.chat_id,
@@ -660,7 +663,10 @@ impl ApprovalManager for ChannelApprovalManager {
                                 tracing::warn!(
                                     "[ChannelApproval] request {id}: raced decision not recoverable from channel; returning denial without timeout notice"
                                 );
-                                Ok(ApprovalVerdict::denied())
+                                // BUG-20261221-022：系统语义（web 管理器同款）。
+                                Ok(nemesis_security::auditor::ApprovalVerdict::denied_system(
+                                    "审批已被并发裁决",
+                                ))
                             }
                         }
                     }
@@ -688,7 +694,13 @@ impl ApprovalManager for ChannelApprovalManager {
                             &ctx.chat_id,
                             &format!("⌛ 审批 {id} 已超时，操作已自动拒绝。"),
                         ));
-                        Ok(ApprovalVerdict::denied())
+                        // BUG-20261221-022：denied_system + 超时注记——对齐
+                        // web 管理器 4.1 同款（超时带注记与用户显式拒绝区分，
+                        // 上游消费 verdict.note 的面不再把超时误报成「用户拒
+                        // 绝了」；审计链同按系统裁决归因）。
+                        Ok(nemesis_security::auditor::ApprovalVerdict::denied_system(
+                            "审批超时自动拒绝",
+                        ))
                     }
                 }
             }

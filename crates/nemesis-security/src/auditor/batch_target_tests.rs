@@ -339,6 +339,7 @@ fn batch_card_rejection_names_effective_path() {
             Ok(ApprovalVerdict {
                 approved: false,
                 note: Some("not this file".to_string()),
+                system: false,
             })
         }
     }

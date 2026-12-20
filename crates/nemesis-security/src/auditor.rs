@@ -141,6 +141,14 @@ pub struct ApprovalVerdict {
     /// 拒绝备注（可选；批准时恒 `None`）。空串/纯空白视同 `None`（审计侧
     /// 拼消息前 trim）。
     pub note: Option<String>,
+    /// BUG-20261221-022：裁决来源。`true` = 系统裁决（超时自动拒绝 / 并发
+    /// 裁决竞速丢失 / estop·orphan 清理 / 编辑器 fail-closed），`note` 承载
+    /// 系统归因文案；`false` = 用户显式拒绝，`note` 为用户备注（可能
+    /// `None`）。审计链与回灌消息据此区分「谁拒绝」——此前系统归因与用户
+    /// 备注同住 `note`，被一刀切拼进「user rejected: …」前缀，防篡改链把
+    /// 超时/急停清理叙述成用户拒绝（与 BUG-20261210-004「不伪造 user
+    /// rejected」、web 清理臂「模型得到『系统已终止』」的既有意图直接冲突）。
+    pub system: bool,
 }
 
 impl ApprovalVerdict {
@@ -148,13 +156,54 @@ impl ApprovalVerdict {
         Self {
             approved: true,
             note: None,
+            system: false,
         }
     }
 
+    /// 用户显式拒绝（备注可选）。
     pub fn denied() -> Self {
         Self {
             approved: false,
             note: None,
+            system: false,
+        }
+    }
+
+    /// 用户显式拒绝 + 备注。
+    pub fn denied_with_note(note: impl Into<String>) -> Self {
+        Self {
+            approved: false,
+            note: Some(note.into()),
+            system: false,
+        }
+    }
+
+    /// 系统裁决（非用户）：超时自动拒绝 / 并发裁决 / estop·orphan 清理 /
+    /// fail-closed。`note` = 系统归因文案（审计链与回灌按系统语义呈现）。
+    pub fn denied_system(note: impl Into<String>) -> Self {
+        Self {
+            approved: false,
+            note: Some(note.into()),
+            system: true,
+        }
+    }
+}
+
+/// BUG-20261221-022：拒绝裁决的归因文案单一真相源——按裁决来源（
+/// [`ApprovalVerdict::system`]）分流：系统裁决（超时/并发/estop·orphan
+/// 清理/fail-closed）不套「user rejected」前缀，如实呈现「谁拒绝」。
+/// `prefix` = 各审批臂的上下文前缀（如 "guardian judge failed (...)"）。
+fn verdict_denial_reason(v: &ApprovalVerdict, prefix: &str) -> String {
+    let note = v.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    if v.system {
+        match note {
+            Some(n) => format!("{prefix}; approval denied by system: {n}"),
+            None => format!("{prefix}; approval denied by system"),
+        }
+    } else {
+        match note {
+            Some(n) => format!("{prefix}; user rejected: {n}"),
+            None => format!("{prefix}; user rejected or approval timeout"),
         }
     }
 }
@@ -494,15 +543,7 @@ impl SecurityAuditor {
                 let why = if v.approved {
                     format!("guardian judge failed ({reason}); user approved")
                 } else {
-                    let note = v.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
-                    match note {
-                        Some(n) => {
-                            format!("guardian judge failed ({reason}); user rejected: {n}")
-                        }
-                        None => format!(
-                            "guardian judge failed ({reason}); user rejected or approval timeout"
-                        ),
-                    }
+                    verdict_denial_reason(&v, &format!("guardian judge failed ({reason})"))
                 };
                 audit_verdict(if v.approved { "approved" } else { "denied" }, why);
                 Ok(v)
@@ -594,13 +635,7 @@ impl SecurityAuditor {
                 let why = if v.approved {
                     format!("drift escalation ({reason}); user approved")
                 } else {
-                    let note = v.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
-                    match note {
-                        Some(n) => format!("drift escalation ({reason}); user rejected: {n}"),
-                        None => format!(
-                            "drift escalation ({reason}); user rejected or approval timeout"
-                        ),
-                    }
+                    verdict_denial_reason(&v, &format!("drift escalation ({reason})"))
                 };
                 audit_verdict(if v.approved { "approved" } else { "denied" }, why);
                 Ok(v)
@@ -755,15 +790,7 @@ impl SecurityAuditor {
                 let why = if v.approved {
                     format!("rate limit exceeded ({reason}); user approved the override")
                 } else {
-                    let note = v.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
-                    match note {
-                        Some(n) => {
-                            format!("rate limit exceeded ({reason}); user rejected: {n}")
-                        }
-                        None => format!(
-                            "rate limit exceeded ({reason}); user rejected or approval timeout"
-                        ),
-                    }
+                    verdict_denial_reason(&v, &format!("rate limit exceeded ({reason})"))
                 };
                 audit_verdict(if v.approved { "approved" } else { "denied" }, why);
                 Ok(v)
@@ -983,13 +1010,7 @@ impl SecurityAuditor {
                 let why = if v.approved {
                     format!("guardian verdict ({reason}); user approved")
                 } else {
-                    let note = v.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
-                    match note {
-                        Some(n) => format!("guardian verdict ({reason}); user rejected: {n}"),
-                        None => format!(
-                            "guardian verdict ({reason}); user rejected or approval timeout"
-                        ),
-                    }
+                    verdict_denial_reason(&v, &format!("guardian verdict ({reason})"))
                 };
                 audit_decision(if v.approved { "approved" } else { "denied" }, why);
                 Ok(v)
@@ -1745,20 +1766,39 @@ impl SecurityAuditor {
                             // 拼进拒绝消息回灌（模型知道为什么被拒）。
                             self.pending_count.fetch_sub(1, Ordering::SeqCst);
                             self.denied_count.fetch_add(1, Ordering::SeqCst);
-                            let base = format!(
-                                "User rejected {} on '{}' ({})",
-                                eff.op_type, eff.target, reason
-                            );
-                            let msg = match v.note.as_deref().map(str::trim) {
-                                Some(n) if !n.is_empty() => format!("{}: {}", base, n),
-                                _ => base,
-                            };
-                            // BUG-20261221-021：拒绝/超时终态同落审计链；
-                            // note 原样入链（超时/并发裁决在 manager 侧带
-                            // 注记，链上可分类）。
-                            let deny_why = match v.note.as_deref().map(str::trim) {
-                                Some(n) if !n.is_empty() => format!("user rejected: {n}"),
-                                _ => "user rejected or approval timeout".to_string(),
+                            let note = v.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
+                            // BUG-20261221-022：裁决来源分流。系统裁决（超时/
+                            // 并发/estop·orphan 清理/fail-closed）的归因不再
+                            // 套「user rejected」前缀——防篡改链与回灌消息
+                            // 如实呈现「谁拒绝」（BUG-20261210-004「不伪造
+                            // user rejected」、web 清理臂「系统已终止」语义
+                            // 在链上与回灌两侧同时成立）。
+                            let (msg, deny_why) = if v.system {
+                                let why = note
+                                    .map(|n| format!("approval denied by system: {n}"))
+                                    .unwrap_or_else(|| "approval denied by system".to_string());
+                                let m = format!(
+                                    "Operation auto-denied for {} on '{}' ({}): {}",
+                                    eff.op_type,
+                                    eff.target,
+                                    reason,
+                                    note.unwrap_or("system decision"),
+                                );
+                                (m, why)
+                            } else {
+                                let base = format!(
+                                    "User rejected {} on '{}' ({})",
+                                    eff.op_type, eff.target, reason
+                                );
+                                let m = match note {
+                                    Some(n) => format!("{}: {}", base, n),
+                                    _ => base,
+                                };
+                                let why = match note {
+                                    Some(n) => format!("user rejected: {n}"),
+                                    _ => "user rejected or approval timeout".to_string(),
+                                };
+                                (m, why)
                             };
                             self.log_audit_event(&AuditEvent {
                                 event_id: uuid::Uuid::new_v4().to_string(),
