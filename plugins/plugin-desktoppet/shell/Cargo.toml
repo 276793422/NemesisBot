@@ -1,0 +1,34 @@
+[package]
+name = "plugin-desktoppet"
+version = "0.1.1"
+license = "AGPL-3.0-only"
+edition = "2024"
+description = "NemesisBot 桌宠插件壳——np_* ABI v3 C-ABI 薄壳：监督 desktop-pet.exe 子进程（GUI 执行体）并转发工具面（cdylib，零 GUI 依赖）"
+
+# workspace 成员（根清单在 ../Cargo.toml，与桌宠执行体 pet/ 同仓）。
+# 构建一律从仓根跑：cd plugins/plugin-desktoppet && cargo build --release
+# Output: target/release/plugin_desktoppet.dll (libplugin_desktoppet.so / .dylib)
+#
+# 三方插件开发形态（fixture-pure-plugin 同款纪律）：契约文件逐字节副本 +
+# drift 测试钉死，不依赖宿主 workspace。
+
+[lib]
+# 库名 = 纯轨注册名 = 开关键（plugin_desktoppet）。纯轨文件名一致性闸要求
+# `plugin_<np_plugin_name>` 命名——np_plugin_name 返回 "desktoppet"，本库名
+# 与之构成一致性闸的两端，改任何一边 = 拒载。
+name = "plugin_desktoppet"
+crate-type = ["cdylib"]
+
+[dependencies]
+# 契约副本（native_plugin.rs）serde derive + JSON 解析。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 契约副本 ui_resource 信封的 base64 编码（v2 UI 面：内嵌资源编码上行）。
+base64 = "0.22"
+# 工具表单一真相源（动作词表 / 参数校验 / 工具 schema），与桌宠自带的
+# MCP 服务同源——壳不重复列动作名。
+desktop-pet-proto = { path = "../proto" }
+
+[dev-dependencies]
+# 集成测试经真实 DLL 验导出面（LoadLibrary/GetProcAddress 全链）
+libloading = "0.8"

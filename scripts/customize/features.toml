@@ -194,6 +194,13 @@ desc = "LINE Messaging API 通道"
 category = "channels"
 default = true
 
+[[feature]]
+id = "channels-desktoppet"
+label = "桌宠对话通道"
+desc = "桌面宠物对话窗接入（gateway 直连桌宠行协议端口；增值面默认关）"
+category = "channels"
+default = false
+
 # ── Subsystems (Class A leaves; on by default = current full build) ─────────
 
 [[feature]]

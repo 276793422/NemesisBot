@@ -1,0 +1,9 @@
+[package]
+name = "desktop-pet-proto"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "桌宠工具面词表——桌宠 MCP 服务与插件壳共用的「工具名 → 引擎命令行」路由"
+
+[dependencies]
+serde_json = "1"

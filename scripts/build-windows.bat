@@ -29,6 +29,10 @@ REM       plugin_mail.dll  (SMTP/POP3 servers + SMTP client + per-address
 REM                           maildir store; gate = workspace config.mail.json
 REM                           enabled, default off; absent = mail honestly
 REM                           disabled)
+REM       plugin_desktoppet.dll + desktop-pet.exe  (desktop pet plugin:
+REM                           supervisor shell DLL + child-process executor;
+REM                           executor binary resolves next to the DLL;
+REM                           absent = pet plugin honestly disabled)
 REM     plugins_wasm\        (WASM plugin payload dir, preset empty + README;
 REM                           installed plugins land here, NOT loaded by default)
 REM     tests\               (cargo members always; Go test tools when built)
@@ -605,6 +609,31 @@ if exist "plugins\plugin-resources\Cargo.toml" (
 )
 echo.
 
+:plugin_desktoppet
+REM --- plugin-desktoppet（桌宠插件：壳 DLL plugin_desktoppet.dll + 子进程
+REM     执行体 desktop-pet.exe，嵌套 workspace，两个产物都要进 Step 5 拷贝
+REM     面；构建失败 non-fatal——宿主 loader 缺席该 DLL = 桌宠插件诚实
+REM     关闭，其余功能零影响） ---
+if exist "plugins\plugin-desktoppet\Cargo.toml" (
+    echo   Building plugin-desktoppet...
+    pushd plugins\plugin-desktoppet
+    set CARGO_TARGET_DIR=..\..\target\target_windows\plugins\plugin-desktoppet
+    cargo build --release
+    if errorlevel 1 (
+        popd
+        echo   WARN Plugin-desktoppet build failed ^(non-fatal, desktop pet plugin unavailable^)
+        echo.
+        set CARGO_TARGET_DIR=target\target_windows
+        goto plugin_priv
+    )
+    popd
+    set CARGO_TARGET_DIR=target\target_windows
+    echo   OK Plugin-desktoppet built
+) else (
+    echo   SKIP plugins\plugin-desktoppet\Cargo.toml not found
+)
+echo.
+
 :plugin_priv
 REM --- plugins_priv (private plugin submodule; outside users clone without
 REM     it, so absent dir = honest SKIP — private plugin DLLs never appear in
@@ -768,6 +797,21 @@ if exist "target\target_windows\plugins\plugin-mail\release\plugin_mail.dll" (
     set /a COPIED+=1
 ) else (
     if "%SKIP_PLUGIN%"=="0" echo   WARN plugin_mail.dll not found in build output ^(mail subsystem unavailable^)
+)
+
+REM Copy plugin-desktoppet (shell DLL + child-process executor binary) into
+REM plugins\ subdir; either file absent = desktop pet plugin honestly disabled.
+if exist "target\target_windows\plugins\plugin-desktoppet\release\plugin_desktoppet.dll" (
+    copy /y "target\target_windows\plugins\plugin-desktoppet\release\plugin_desktoppet.dll" "bin\bin_windows\plugins\" >nul 2>&1
+    set /a COPIED+=1
+) else (
+    if "%SKIP_PLUGIN%"=="0" echo   WARN plugin_desktoppet.dll not found in build output ^(desktop pet plugin unavailable^)
+)
+if exist "target\target_windows\plugins\plugin-desktoppet\release\desktop-pet.exe" (
+    copy /y "target\target_windows\plugins\plugin-desktoppet\release\desktop-pet.exe" "bin\bin_windows\plugins\" >nul 2>&1
+    set /a COPIED+=1
+) else (
+    if "%SKIP_PLUGIN%"=="0" echo   WARN desktop-pet.exe not found in build output ^(desktop pet executor unavailable^)
 )
 
 REM Copy test-tools binaries to bin\bin_windows\tests\

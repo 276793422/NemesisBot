@@ -1,0 +1,37 @@
+[package]
+name = "desktop-pet"
+version = "0.4.0"
+edition = "2021"
+description = "方块桌宠 —— 零贴图，纯程序化生成；带 AI 操作引擎与 DLL 接口"
+
+[lib]
+name = "desktop_pet"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "desktop-pet"
+path = "src/main.rs"
+
+[dependencies]
+winit = "0.30"
+wgpu = "30"
+glam = "0.33"
+pollster = "0.4"
+muda = "0.19"
+bytemuck = "1"
+raw-window-handle = "0.6"
+eframe = "0.32"
+egui = "0.32"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 工具面词表（工具名 → 引擎命令行）与插件壳共用同一份
+desktop-pet-proto = { path = "../proto" }
+ab_glyph = "0.2"
+tiny_http = "0.12"
+winapi = { version = "0.3.9", features = ["winuser", "windef", "playsoundapi", "handleapi", "processthreadsapi", "winbase", "shellapi", "libloaderapi", "winreg"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+# release profile 在 workspace 根（../Cargo.toml）——成员清单里的
+# [profile.*] 会被 cargo 忽略。

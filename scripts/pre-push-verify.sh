@@ -64,6 +64,12 @@ if [ "$FULL" -eq 1 ]; then
     step "本地 plugin-roaming 测试（独立 workspace）"
     cargo test --manifest-path plugins/plugin-roaming/Cargo.toml 2>&1 | tail -3
     [ "${PIPESTATUS[0]}" -ne 0 ] && FAIL=1
+
+    # plugin-desktoppet 独立 workspace——同款显式补跑（桌宠插件：壳 DLL
+    # + 子进程执行体；live_executor 默认诚实 SKIP，实跑见插件 README）
+    step "本地 plugin-desktoppet 测试（独立 workspace）"
+    cargo test --manifest-path plugins/plugin-desktoppet/Cargo.toml 2>&1 | tail -3
+    [ "${PIPESTATUS[0]}" -ne 0 ] && FAIL=1
 fi
 
 # ---------------------------------------------------------------------------

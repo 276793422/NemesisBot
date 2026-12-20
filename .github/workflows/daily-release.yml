@@ -250,6 +250,14 @@ jobs:
           # enabled 总闸缺省 false，装了也不自动起）——全量 nightly 必须带，
           # non-fatal 同上。
           (cd plugins/plugin-mail && cargo build --release)
+          # plugin-desktoppet 是桌宠插件（嵌套 workspace：壳 DLL
+          # plugin_desktoppet + 子进程执行体 desktop-pet）。执行体是
+          # Windows-only（winit/CommandExt 直用，无跨平台守卫），只在
+          # Windows 编。缺席 = 桌宠插件诚实关闭——Windows nightly 必带，
+          # non-fatal 同上。
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            (cd plugins/plugin-desktoppet && cargo build --release)
+          fi
           # eval-monitor 是 Windows-only 注入 DLL（注入签名的 SbieCtrl.exe
           # 采集 Sandboxie 事件），只在 Windows 编
           if [ "${{ matrix.platform }}" = "windows" ]; then
@@ -318,6 +326,14 @@ jobs:
           # 对 staging/plugins/ 全目录签。
           cp plugins/plugin-mail/target/release/libplugin_mail.so staging/plugins/ 2>/dev/null || true
           cp plugins/plugin-mail/target/release/plugin_mail.dll   staging/plugins/ 2>/dev/null || true
+          # plugin-desktoppet（桌宠插件）：壳 DLL + 子进程执行体两个产物
+          # 都要进包（执行体与壳 DLL 同目录解析）；缺件 = 桌宠插件诚实
+          # 关闭，non-fatal 同上。签名无需单独接线——ci-sign-artifacts.sh
+          # 对 staging/plugins/ 全目录签。
+          cp plugins/plugin-desktoppet/target/release/libplugin_desktoppet.so staging/plugins/ 2>/dev/null || true
+          cp plugins/plugin-desktoppet/target/release/plugin_desktoppet.dll   staging/plugins/ 2>/dev/null || true
+          cp plugins/plugin-desktoppet/target/release/desktop-pet      staging/plugins/ 2>/dev/null || true
+          cp plugins/plugin-desktoppet/target/release/desktop-pet.exe  staging/plugins/ 2>/dev/null || true
           # plugin-vm 单文件部署（2026-10-22 资源内嵌拍板）：与其他插件同住
           # plugins/ 子目录（装载器 plugins/ 优先 + exe 同目录回落）；镜像
           # 脚本 + guest 双架构 musl ELF 已编译期内嵌进库文件（上方构建步

@@ -759,6 +759,9 @@ pub struct ChannelInitConfig {
     /// MaixCam channel configuration.
     #[cfg(feature = "maixcam")]
     pub maixcam: Option<crate::maixcam::MaixCamConfig>,
+    /// 桌宠对话通道配置（2026-12-20；gateway 直连桌宠执行体行协议端口）。
+    #[cfg(feature = "desktoppet")]
+    pub desktoppet: Option<crate::desktoppet::DesktoppetConfig>,
     /// Web channel configuration.
     pub web: Option<crate::web::WebChannelConfig>,
     /// WebServerOps for injecting into the WebChannel (outbound delivery).
@@ -1198,6 +1201,27 @@ impl ChannelManager {
                     }
                     Err(e) => {
                         error!(error = %e, "[ChannelManager] failed to initialize MQTT channel");
+                    }
+                }
+            }
+        }
+
+        // 桌宠对话通道（2026-12-20：gateway 连出桌宠执行体行协议端口，
+        // 对话窗 chat→inbound / bot 回复→chat_show；feature=desktoppet 门控）
+        #[cfg(feature = "desktoppet")]
+        {
+            if let Some(ref cfg) = config.desktoppet {
+                info!("[ChannelManager] attempting to initialize desktop pet channel");
+                match crate::desktoppet::DesktoppetChannel::new(cfg.clone(), bus_sender.clone()) {
+                    Ok(ch) => {
+                        self.register_or_replace(Arc::new(ch)).await;
+                        info!("[ChannelManager] desktop pet channel enabled successfully");
+                    }
+                    Err(e) => {
+                        error!(
+                            error = %e,
+                            "[ChannelManager] failed to initialize desktop pet channel"
+                        );
                     }
                 }
             }

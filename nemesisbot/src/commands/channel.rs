@@ -17,6 +17,7 @@ const KNOWN_CHANNELS: &[&str] = &[
     "dingtalk",
     "maixcam",
     "external",
+    "desktoppet",
 ];
 
 #[derive(clap::Subcommand)]

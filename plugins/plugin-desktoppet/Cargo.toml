@@ -1,0 +1,29 @@
+# 桌宠插件仓（plugin-desktoppet）——独立 workspace，不进主 workspace。
+#
+# 三个成员、两条产物链，运行期只经本机 TCP 行协议耦合（壳不链接桌宠）：
+# - shell：np_* C-ABI 插件壳（cdylib → plugin_desktoppet.dll）。进程内薄壳，
+#   在 gateway 里做生命周期监督 + 工具面转发；零 GUI/GPU 依赖——桌宠的
+#   崩溃域不进 gateway。
+# - pet：桌宠本体（desktop-pet.exe，winit + wgpu GUI 执行体）。由壳拉起或
+#   接管的独立子进程；保留独立项目形态（rlib + cdylib + bin 三 target，
+#   自带 README / INTEGRATION / SKILL 文档）。
+# - proto：工具面词表（工具名 / 动作名 → 引擎命令行）。pet 的 MCP 服务与
+#   shell 的工具面共用，只依赖 serde_json——改一处两边同步。
+#
+# 隔离纪律同 plugins/ 其余条目（plugin-vm / plugin-wasm 先例）：自有
+# [workspace] 表使 cargo 不向上找主 workspace；主仓门禁（fmt / clippy /
+# test --workspace）不覆盖本目录，本目录自测自跑。
+#
+# Build:  cd plugins/plugin-desktoppet && cargo build --release
+# Output: target/release/plugin_desktoppet.dll  ← 壳
+#         target/release/desktop-pet.exe        ← 执行体
+# 部署位置与开关见本目录 README.md。
+[workspace]
+resolver = "2"
+members = ["shell", "pet", "proto"]
+
+# 桌宠独立项目时期的 release 取值原样上提——profile 只认 workspace 根，
+# 成员清单里的 [profile.*] 会被 cargo 忽略并告警。
+[profile.release]
+opt-level = 3
+lto = "thin"

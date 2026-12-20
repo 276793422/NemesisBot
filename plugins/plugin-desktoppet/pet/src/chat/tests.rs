@@ -1,0 +1,358 @@
+//! 对话框模块的测试。
+//!
+//! 服务一律走 `server::spawn_with` + 临时目录端口文件（不碰全局落点）；
+//! 事件广播是进程级的（推给所有在线连接）：广播类用例与 managed/tests.rs
+//! 共享同一把串行锁（`EVENT_BROADCAST_LOCK`）——managed 的 event() 无过滤，
+//! 跨文件不互斥=并行交错互相吃帧假红。
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::server;
+
+/// 等待条件成立的墙钟上限
+const DEADLINE: Duration = Duration::from_secs(5);
+
+/// 广播类/进程级计数用例的串行锁（与 managed/tests.rs 共享，见文件头注释）
+use crate::server::EVENT_BROADCAST_LOCK as CHAT_LOCK;
+static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// 测试用临时目录（进程号 + 序号命名，Drop 时清理）
+struct TmpDir(std::path::PathBuf);
+
+impl TmpDir {
+    fn new() -> Self {
+        let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("desktop-pet-chat-{}-{n}", std::process::id()));
+        let _ = std::fs::create_dir_all(&p);
+        Self(p)
+    }
+}
+
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// 测试服务：临时端口文件 + 独立形态租约，不带控制台。引擎侧无人排水
+/// （收端留在结构体里保活），握手之外的命令一律 2 秒后 timeout——本文件
+/// 用例只走握手、事件推送与纯函数断言（chat_status 应答链路是
+/// App::drain_lines 的职责，测试进程没有 App，留给批 4 活体验收）。
+struct TestServer {
+    port: u16,
+    _dir: TmpDir,
+    _shared: std::sync::Arc<Mutex<server::Shared>>,
+    _engine_rx: mpsc::Receiver<server::LineReq>,
+}
+
+fn start() -> TestServer {
+    let dir = TmpDir::new();
+    let shared = std::sync::Arc::new(Mutex::new(server::Shared::default()));
+    let (tx, rx) = mpsc::channel();
+    let port = server::spawn_with(
+        std::sync::Arc::clone(&shared),
+        tx,
+        server::ServerOpts {
+            port_file: dir.0.join("pet.port"),
+            auto_console: false,
+            lease: crate::managed::Lease::standalone(),
+        },
+    );
+    TestServer {
+        port,
+        _dir: dir,
+        _shared: shared,
+        _engine_rx: rx,
+    }
+}
+
+/// 测试客户端：连接 + 持久行读缓冲（一个 TCP 段里到达多帧时不丢行）
+struct Client {
+    stream: TcpStream,
+    reader: BufReader<TcpStream>,
+}
+
+impl Client {
+    /// 连接 + 首行同步。`first_line`：Some(hello 行) = 以该握手行同步；
+    /// None = 用 `{"action":"hello"}` 探测同步（探测不置任何 hello 旗标）。
+    /// 必须同步：connect 返回 ≠ 服务端已完成本连接的广播注册（evt_tx
+    /// 入册先于首行读取，应答到达即证明注册完成）——不同步则首条
+    /// notify 广播存在竞窗，会静默丢失（实测：read 挂 5s 超时假红）。
+    fn connect_sync(port: u16, first_line: Option<&str>) -> Self {
+        let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream.set_read_timeout(Some(DEADLINE)).unwrap();
+        let _ = stream.set_nodelay(true);
+        let reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        let mut me = Self { stream, reader };
+        me.send(first_line.unwrap_or(r#"{"action":"hello"}"#));
+        let ack = me.response();
+        assert_eq!(
+            ack.get("ok"),
+            Some(&serde_json::json!(true)),
+            "首行同步应答"
+        );
+        me
+    }
+
+    fn connect(port: u16) -> Self {
+        Self::connect_sync(port, None)
+    }
+
+    fn send(&mut self, line: &str) {
+        self.stream.write_all(line.as_bytes()).unwrap();
+        self.stream.write_all(b"\n").unwrap();
+    }
+
+    fn next_json(&mut self) -> serde_json::Value {
+        let mut line = String::new();
+        let n = self.reader.read_line(&mut line).expect("read line");
+        assert!(n > 0, "连接被对端关闭");
+        serde_json::from_str(line.trim()).expect("json frame")
+    }
+
+    /// 下一条命令应答（跳过并发广播的事件帧）
+    fn response(&mut self) -> serde_json::Value {
+        loop {
+            let v = self.next_json();
+            if v.get("ok").is_some() {
+                return v;
+            }
+        }
+    }
+
+    /// 下一条对话事件帧（只认 chat / chat_reply——managed 广播的
+    /// show/action 帧即使漏进来也不吃）
+    fn chat_event(&mut self) -> serde_json::Value {
+        loop {
+            let v = self.next_json();
+            if matches!(
+                v.get("event").and_then(|e| e.as_str()),
+                Some("chat") | Some("chat_reply")
+            ) {
+                return v;
+            }
+        }
+    }
+}
+
+fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+    let t0 = Instant::now();
+    while !cond() {
+        if t0.elapsed() > DEADLINE {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+// ---------------- 纯函数 ----------------
+
+#[test]
+fn bubble_first_line_truncates_at_char_boundary() {
+    // 40 个中文字符：不截断
+    let s = "中".repeat(BUBBLE_MAX_CHARS);
+    assert_eq!(bubble_preview(&s, BUBBLE_MAX_CHARS), s);
+    // 41 个：截到 40 + 省略号（字符级，不是字节级——中文安全）
+    let long = "中".repeat(BUBBLE_MAX_CHARS + 1);
+    assert_eq!(bubble_preview(&long, BUBBLE_MAX_CHARS), format!("{s}…"));
+    assert_eq!(
+        bubble_preview(&long, BUBBLE_MAX_CHARS).chars().count(),
+        BUBBLE_MAX_CHARS + 1
+    );
+}
+
+#[test]
+fn bubble_multi_line_takes_first_line_only() {
+    let multi = "第一行回复\n第二行不应出现\n第三行";
+    assert_eq!(
+        bubble_preview(multi, BUBBLE_MAX_CHARS),
+        "第一行回复…",
+        "多行回复丢弃后续行应补省略号"
+    );
+    assert!(!bubble_preview(multi, BUBBLE_MAX_CHARS).contains('\n'));
+}
+
+#[test]
+fn bubble_short_line_untouched() {
+    assert_eq!(bubble_preview("你好", BUBBLE_MAX_CHARS), "你好");
+    assert_eq!(bubble_preview("", BUBBLE_MAX_CHARS), "");
+}
+
+#[test]
+fn trim_history_keeps_newest_within_cap() {
+    let mut hist: Vec<Entry> = (0..(HISTORY_CAP + 30))
+        .map(|i| Entry {
+            role: Role::User,
+            text: format!("m{i}"),
+        })
+        .collect();
+    trim_history(&mut hist, HISTORY_CAP);
+    assert_eq!(hist.len(), HISTORY_CAP);
+    // 头部（最旧）被裁掉，尾部（最新）保留
+    assert_eq!(hist[0].text, "m30");
+    assert_eq!(hist.last().unwrap().text, format!("m{}", HISTORY_CAP + 29));
+}
+
+#[test]
+fn classify_routes_chat_show_reply() {
+    assert_eq!(
+        classify(r#"{"action":"chat_show","text":"你好呀"}"#),
+        Some(ChatLine::ShowReply("你好呀".into()))
+    );
+    // 其他动作不拦（say 归引擎）
+    assert_eq!(classify(r#"{"action":"say","text":"嘿"}"#), None);
+    // 非 JSON 不拦
+    assert_eq!(classify("hello"), None);
+    // 缺 text 不拦
+    assert_eq!(classify(r#"{"action":"chat_show"}"#), None);
+}
+
+#[test]
+fn classify_routes_chat_upstream() {
+    assert_eq!(
+        classify(r#"{"event":"chat","text":"在吗","seq":3}"#),
+        Some(ChatLine::UpstreamChat("在吗".into()))
+    );
+    // chat_show 是下行回复形态，归 ShowReply（不归 UpstreamChat）
+    assert_eq!(
+        classify(r#"{"action":"chat_show","text":"x"}"#),
+        Some(ChatLine::ShowReply("x".into()))
+    );
+    // 其他事件不拦（quit/show/action 归各自处理）
+    assert_eq!(classify(r#"{"event":"quit"}"#), None);
+    assert_eq!(classify("junk"), None);
+}
+
+#[test]
+fn classify_routes_status_query() {
+    assert_eq!(
+        classify(r#"{"action":"chat_status"}"#),
+        Some(ChatLine::StatusQuery)
+    );
+    assert_eq!(classify(r#"{"action":"state"}"#), None);
+    assert_eq!(classify("junk"), None);
+}
+
+#[test]
+fn classify_routes_vis_report() {
+    // 对话窗子进程可见性回报（主进程气泡镜像供数）
+    assert_eq!(
+        classify(r#"{"action":"chat_vis","value":true}"#),
+        Some(ChatLine::VisReport(true))
+    );
+    assert_eq!(
+        classify(r#"{"action":"chat_vis","value":false}"#),
+        Some(ChatLine::VisReport(false))
+    );
+    // 缺 value / 非布尔 = 不拦（归引擎处理）
+    assert_eq!(classify(r#"{"action":"chat_vis"}"#), None);
+    assert_eq!(classify(r#"{"action":"chat_vis","value":"yes"}"#), None);
+    // chat_toggle 是子进程下行事件，不是主进程拦截面
+    assert_eq!(classify(r#"{"event":"chat_toggle"}"#), None);
+}
+
+// ---------------- 广播帧 / 通道计数（串行） ----------------
+
+#[test]
+fn chat_broadcast_frames_shape_and_seq_monotonic() {
+    let _g = CHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let srv = start();
+    let mut c = Client::connect(srv.port);
+
+    server::notify_chat_message("你好");
+    let m = c.chat_event();
+    assert_eq!(m.get("event"), Some(&serde_json::json!("chat")));
+    assert_eq!(m.get("text"), Some(&serde_json::json!("你好")));
+    let seq1 = m.get("seq").and_then(|v| v.as_u64()).expect("seq");
+
+    server::notify_chat_reply("这是回复");
+    let r = c.chat_event();
+    assert_eq!(r.get("event"), Some(&serde_json::json!("chat_reply")));
+    assert_eq!(r.get("text"), Some(&serde_json::json!("这是回复")));
+    let seq2 = r.get("seq").and_then(|v| v.as_u64()).expect("seq");
+    assert!(seq2 > seq1, "seq 必须单调递增：{seq1} -> {seq2}");
+
+    // 再发一条：seq 继续递增（连接内/进程级皆可观测）
+    server::notify_chat_message("第二条");
+    let m2 = c.chat_event();
+    let seq3 = m2.get("seq").and_then(|v| v.as_u64()).expect("seq");
+    assert!(seq3 > seq2);
+}
+
+#[test]
+fn chat_toggle_broadcast_reaches_clients() {
+    // 主进程呼出/收起对话框的广播帧：无 seq、事件名 chat_toggle
+    let _g = CHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let srv = start();
+    let mut c = Client::connect(srv.port);
+
+    server::notify_chat_toggle();
+    let mut got = None;
+    let deadline = std::time::Instant::now() + DEADLINE;
+    while got.is_none() && std::time::Instant::now() < deadline {
+        let v = c.next_json();
+        if v.get("event") == Some(&serde_json::json!("chat_toggle")) {
+            got = Some(v);
+        }
+    }
+    let v = got.expect("chat_toggle 广播未到达");
+    assert!(v.get("seq").is_none(), "chat_toggle 无 seq");
+}
+
+#[test]
+fn hello_channel_counts_online() {
+    let _g = CHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(server::channels_online(), 0);
+    let srv = start();
+    let c = Client::connect_sync(srv.port, Some(r#"{"hello":"channel"}"#));
+    assert!(
+        wait_until(|| server::channels_online() == 1),
+        "通道握手未计数"
+    );
+
+    // 断开 → 计数归零
+    drop(c);
+    assert!(
+        wait_until(|| server::channels_online() == 0),
+        "通道断开未归还计数"
+    );
+}
+
+#[test]
+fn chat_status_response_reflects_channel_presence() {
+    // chat_status_response 现读进程级通道计数：0 通道=false。
+    // 计数是进程全局的，与其他通道握手用例共享串行锁。
+    let _g = CHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(server::channels_online(), 0);
+    let before = serde_json::from_str::<serde_json::Value>(&chat_status_response()).expect("json");
+    assert_eq!(
+        before.get("channel_online"),
+        Some(&serde_json::json!(false))
+    );
+    assert_eq!(before.get("ok"), Some(&serde_json::json!(true)));
+
+    // 真实 channel 握手连接入册 → true；断开归还 → false
+    let srv = start();
+    let c = Client::connect_sync(srv.port, Some(r#"{"hello":"channel"}"#));
+    assert!(
+        wait_until(|| server::channels_online() == 1),
+        "通道握手未计数"
+    );
+    let during = serde_json::from_str::<serde_json::Value>(&chat_status_response()).expect("json");
+    assert_eq!(during.get("channel_online"), Some(&serde_json::json!(true)));
+
+    drop(c);
+    assert!(
+        wait_until(|| server::channels_online() == 0),
+        "断开未归还计数"
+    );
+    let after = serde_json::from_str::<serde_json::Value>(&chat_status_response()).expect("json");
+    assert_eq!(after.get("channel_online"), Some(&serde_json::json!(false)));
+}

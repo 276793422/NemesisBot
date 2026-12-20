@@ -2226,6 +2226,9 @@ async fn test_w4c_init_channels_invalid_configs_skip_registration() {
         #[cfg(feature = "websocket")]
         websocket: Some(crate::websocket::WebSocketChannelConfig::default()),
         web_server_ops: None,
+        // desktoppet：None=不装配（构造无校验臂不在本测试面，同 web_server_ops 形态）
+        #[cfg(feature = "desktoppet")]
+        desktoppet: None,
         // mqtt：default() 的 broker_host 为空 → Err 臂（记日志不注册，计数不变）
         #[cfg(feature = "mqtt")]
         mqtt: Some(crate::mqtt::MqttChannelConfig::default()),
@@ -2243,6 +2246,8 @@ async fn test_w4c_init_channels_invalid_configs_skip_registration() {
     assert!(mgr.get("web").await.is_some());
     #[cfg(feature = "websocket")]
     assert!(mgr.get("websocket").await.is_some());
+    #[cfg(feature = "desktoppet")]
+    assert!(mgr.get("desktoppet").await.is_none());
     // 其余全部因校验失败被跳过
     #[cfg(feature = "telegram")]
     assert!(mgr.get("telegram").await.is_none());

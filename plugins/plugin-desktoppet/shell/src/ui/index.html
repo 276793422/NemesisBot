@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>桌宠面板</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="app">
+  <header class="page-head">
+    <h1>桌宠面板</h1>
+    <span id="conn-dot" class="dot dot-bad"></span>
+    <span id="conn-text">连接中…</span>
+  </header>
+
+  <div id="banner" class="banner hidden"></div>
+
+  <!-- 状态 -->
+  <section class="pane" data-pane="status">
+    <fieldset class="card pet-dependent">
+      <h2>桌宠实况</h2>
+      <dl class="kv">
+        <dt>状态</dt><dd id="pet-status">—</dd>
+        <dt>当前动作</dt><dd id="pet-current">—</dd>
+        <dt>皮肤</dt><dd id="pet-scheme">—</dd>
+        <dt>位置</dt><dd id="pet-pos">—</dd>
+        <dt>控制台热键</dt><dd id="pet-hotkey">—</dd>
+        <dt>点击穿透</dt><dd id="pet-click-through">—</dd>
+        <dt>窗口置顶</dt><dd id="pet-top">—</dd>
+      </dl>
+      <p class="hint bad-text hidden" id="pet-error"></p>
+    </fieldset>
+    <div class="card">
+      <h2>监督器</h2>
+      <dl class="kv">
+        <dt>阶段</dt><dd id="sup-phase">—</dd>
+        <dt>桌宠进程</dt><dd id="sup-pid">—</dd>
+        <dt>桌宠版本</dt><dd id="sup-version">—</dd>
+        <dt>端口</dt><dd id="sup-port">—</dd>
+        <dt>形态</dt><dd id="sup-managed">—</dd>
+        <dt>重拉次数</dt><dd id="sup-relaunches">—</dd>
+        <dt>失败尝试</dt><dd id="sup-failed">—</dd>
+        <dt>最近错误</dt><dd id="sup-last-error" class="bad-text">—</dd>
+      </dl>
+      <p class="frozen-chip hidden" id="sup-frozen">⛔ 急停中：桌宠工具已冻结（释放急停后恢复）</p>
+    </div>
+    <div class="card">
+      <h2>最近事件</h2>
+      <ul id="recent" class="recent"></ul>
+    </div>
+  </section>
+
+  <!-- 外观 -->
+  <section class="pane hidden" data-pane="look">
+    <fieldset class="card pet-dependent">
+      <h2>皮肤</h2>
+      <label class="field">皮肤
+        <select id="scheme"></select>
+      </label>
+      <p class="hint">换皮肤会连同重置配色与外观细节（长发 / 裙子）。</p>
+      <h2>配色</h2>
+      <div class="color-grid" id="color-grid"></div>
+      <div class="row">
+        <button id="apply-colors" class="primary">应用配色</button>
+        <button id="reset-colors">回读当前配色</button>
+      </div>
+      <h2>外观细节</h2>
+      <label class="switch"><input type="checkbox" id="sw-long_hair"><span>长发</span></label>
+      <label class="switch"><input type="checkbox" id="sw-dress"><span>裙子</span></label>
+    </fieldset>
+  </section>
+
+  <!-- 行为 -->
+  <section class="pane hidden" data-pane="behavior">
+    <fieldset class="card pet-dependent">
+      <h2>行为开关</h2>
+      <label class="switch"><input type="checkbox" id="sw-auto_roam"><span>自动漫游</span></label>
+      <label class="switch"><input type="checkbox" id="sw-autonomy"><span>自主活动（自己散步做动作）</span></label>
+      <label class="switch"><input type="checkbox" id="sw-gravity"><span>重力坠落</span></label>
+      <label class="switch"><input type="checkbox" id="sw-follow"><span>跟随鼠标</span></label>
+      <label class="switch"><input type="checkbox" id="sw-sound"><span>音效</span></label>
+      <label class="switch"><input type="checkbox" id="sw-click_through"><span>点击穿透（需控制台热键可用）</span></label>
+      <label class="switch"><input type="checkbox" id="sw-always_on_top"><span>窗口置顶</span></label>
+    </fieldset>
+    <fieldset class="card pet-dependent">
+      <h2>幅度</h2>
+      <label class="field">缩放 <span class="range-val" id="scale-val">1.00</span>
+        <input type="range" id="scale" min="0.6" max="1.6" step="0.05">
+      </label>
+      <label class="field">动画速度 <span class="range-val" id="anim-val">1.00</span>
+        <input type="range" id="anim-speed" min="0.25" max="3" step="0.05">
+      </label>
+    </fieldset>
+    <fieldset class="card pet-dependent">
+      <h2>漫游范围</h2>
+      <p class="hint">设定后桌宠只在矩形（x, y, 宽, 高，逻辑像素）内活动且不再跨屏；清除后恢复全部屏幕（多显示器可跨屏）。</p>
+      <div class="row inputs">
+        <label class="num">x <input type="number" id="ra-x"></label>
+        <label class="num">y <input type="number" id="ra-y"></label>
+        <label class="num">宽 <input type="number" id="ra-w"></label>
+        <label class="num">高 <input type="number" id="ra-h"></label>
+      </div>
+      <div class="row">
+        <button id="apply-roam" class="primary">应用范围</button>
+        <button id="clear-roam">清除（全部屏幕）</button>
+      </div>
+    </fieldset>
+    <fieldset class="card pet-dependent">
+      <h2>控制台热键</h2>
+      <label class="field">热键
+        <input type="text" id="console-hotkey" placeholder="Ctrl+Alt+P">
+      </label>
+      <div class="row">
+        <button id="apply-hotkey" class="primary">应用热键</button>
+      </div>
+      <p class="hint" id="hotkey-hint">格式：Ctrl/Shift/Alt/Win + 字母 / 数字 / F1-F12，加号分隔。</p>
+    </fieldset>
+  </section>
+
+  <!-- 动作 -->
+  <section class="pane hidden" data-pane="actions">
+    <fieldset class="card pet-dependent">
+      <h2>说话</h2>
+      <div class="row inputs">
+        <input type="text" id="say-text" placeholder="让桌宠说一句话…">
+        <button id="say-send" class="primary">说</button>
+      </div>
+    </fieldset>
+    <fieldset class="card pet-dependent">
+      <h2>快捷动作</h2>
+      <div class="grid">
+        <button data-act="jump">跳一跳</button>
+        <button data-act="wake">叫醒</button>
+        <button data-act="sleep">睡觉</button>
+        <button data-act="idle">待机</button>
+        <button data-act="reset">视觉复位</button>
+        <button data-act="stop">停止一切</button>
+        <button data-pose="wave">挥手</button>
+        <button data-pose="nod">点头</button>
+        <button data-pose="shake">摇头</button>
+        <button data-pose="spin">转圈</button>
+        <button data-pose="dance">跳个舞</button>
+        <button data-pose="work">坐下办公</button>
+        <button data-emote="happy">开心</button>
+        <button data-emote="surprised">惊讶</button>
+        <button data-emote="sleepy">犯困</button>
+        <button data-act="console">弹出控制台</button>
+      </div>
+    </fieldset>
+    <div class="card">
+      <h2>唤出 / 关闭</h2>
+      <p class="hint">唤出与关闭桌宠是人的决定，只能在这里点（模型侧调用会被拒）。</p>
+      <div class="row">
+        <button id="launch" class="primary">唤出桌宠</button>
+        <button id="quit" class="danger" disabled>关闭桌宠</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>动作日志</h2>
+      <pre id="act-out" class="act-out">（尚无动作）</pre>
+    </div>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

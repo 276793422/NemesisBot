@@ -733,6 +733,18 @@ jobs:
         shell: bash
         run: cargo build --release --manifest-path plugins/fixture-pure-plugin/Cargo.toml
 
+      # plugin-desktoppet（桌宠插件，独立 workspace）——主 nextest 够不到
+      # （根 Cargo.toml members 不含它）。Windows 形态插件（执行体 winit/
+      # CommandExt 直用无跨平台守卫，Linux ET 兜不了）按 plugin-roaming
+      # 同款政策挂本 Windows 全量 job 落 shard 1。套件 = 纯回环 TCP 假桌宠
+      # 矩阵墙钟分钟级；live_executor 无 env 诚实 SKIP。失败不掐后面步
+      # （与 --no-fail-fast 同哲学）。刻意不进 rust-cache workspaces——改
+      # 输入会换 shared-key 缓存键，把整个 win-x64-r10 命名空间打回冷构建
+      # （bin 冷链接死亡彩票），单 crate ~2min 冷编不值得。
+      - name: plugin-desktoppet tests (independent workspace)
+        if: always() && matrix.shard == 1
+        run: cargo test --manifest-path plugins/plugin-desktoppet/Cargo.toml --release
+
       - name: Build workspace libs (watchdog)
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\.github\scripts\build-with-watchdog.ps1" -Tag cibuild1 -MaxMinutes 60 -BuildCommand "cargo build --workspace --exclude nemesisbot"

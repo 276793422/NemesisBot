@@ -1,0 +1,4 @@
+/target
+/pet/dist
+__pycache__/
+*.pyc

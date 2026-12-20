@@ -324,6 +324,9 @@ channels-websocket = ["nemesis-channels/websocket"]
 channels-external = ["nemesis-channels/external"]
 channels-maixcam = ["nemesis-channels/maixcam"]
 channels-line = ["nemesis-channels/line"]
+# 桌宠对话通道（2026-12-20）：**默认关**（拍板 8——桌宠对话属增值面；
+# customize TUI 或显式 --features channels-desktoppet 才编）。
+channels-desktoppet = ["nemesis-channels/desktoppet"]
 
 [dependencies]
 nemesis-types = { workspace = true }
