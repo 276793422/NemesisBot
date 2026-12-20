@@ -398,3 +398,76 @@ fn process_alive(pid: u32) -> bool {
 fn process_alive(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
+
+/// BUG-20261221-024 回归锁（引号实证，anchor `exec_anchor_quoted_command_runs`
+/// 同型）：带内嵌引号的打包命令经 raw_arg 原样到达 cmd——旧 args() 转义把
+/// `"` 变 `\"`，cmd 不认，`findstr /C:"..."` 形态假 FAIL。
+#[test]
+fn run_package_command_quoted_command_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("RESULT.md"), "E2E4-EXEC-OK\n2026-12-21\n").unwrap();
+    let command = if cfg!(windows) {
+        "findstr /C:\"E2E4-EXEC-OK\" RESULT.md"
+    } else {
+        "grep \"E2E4-EXEC-OK\" RESULT.md"
+    };
+    let out = run_package_command(dir.path(), command, 30).expect("打包命令执行不应返回 Err");
+    assert_eq!(
+        out.exit_code, 0,
+        "带引号打包命令应原样到达 shell 并通过（stdout: {:?} stderr: {:?}）",
+        out.stdout, out.stderr
+    );
+}
+
+/// BUG-20261221-024 回归锁（env 凭据剥离，anchor
+/// `exec_anchor_env_sanitized_secret_namespace_stripped` 同型差分设计）：
+/// 打包命令是 LLM 起草产物，`%VAR%`/`$VAR` 展开可经 stdout 摘要进评论
+/// 外泄凭据；剥离后敏感命名空间拿不到值，非敏感名照常展开（管线对照）。
+#[test]
+fn run_package_command_env_sanitized_secret_namespace_stripped() {
+    let dir = tempfile::tempdir().unwrap();
+    const SECRET_VAR: &str = "NEMESISBOT_TEST_SECRET_R6457";
+    const SECRET_VAL: &str = "SUP3RSECRET6457";
+    const PLAIN_VAR: &str = "PKG_PLAIN_R6457";
+    const PLAIN_VAL: &str = "PLAINOK6457";
+    // SAFETY: 进程内唯一名变量，其他测试不读这两个名字；用后即移。
+    unsafe {
+        std::env::set_var(SECRET_VAR, SECRET_VAL);
+        std::env::set_var(PLAIN_VAR, PLAIN_VAL);
+    }
+    let (command, secret_literal) = if cfg!(windows) {
+        // cmd：设置变量展开为值；剥离后未设置变量按字面回显。
+        (
+            format!("echo {PLAIN_VAR}-%{PLAIN_VAR}%-%{SECRET_VAR}%"),
+            format!("%{SECRET_VAR}%"),
+        )
+    } else {
+        // sh：未设置变量展开为空串（引号防 set -u 环境炸场）。
+        (
+            format!("echo {PLAIN_VAR}-\"${PLAIN_VAR}\"-\"${SECRET_VAR}\""),
+            String::new(),
+        )
+    };
+    let out = run_package_command(dir.path(), &command, 30).expect("打包命令执行不应返回 Err");
+    unsafe {
+        std::env::remove_var(SECRET_VAR);
+        std::env::remove_var(PLAIN_VAR);
+    }
+    assert!(
+        out.stdout.contains(PLAIN_VAL),
+        "非敏感名变量应照常展开（管线健康对照）：{:?}",
+        out.stdout
+    );
+    assert!(
+        !out.stdout.contains(SECRET_VAL),
+        "敏感命名空间值经剥离闸不得进打包输出：{:?}",
+        out.stdout
+    );
+    if cfg!(windows) {
+        assert!(
+            out.stdout.contains(&secret_literal),
+            "剥离后未设置变量应按字面回显（证明 cmd 展开真发生了但拿不到值）：{:?}",
+            out.stdout
+        );
+    }
+}

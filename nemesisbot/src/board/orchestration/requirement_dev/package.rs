@@ -475,11 +475,20 @@ pub(crate) fn run_package_command(
     timeout_secs: u64,
 ) -> Result<CommandRunOutput, String> {
     let mut cmd = if cfg!(windows) {
+        // raw_arg/creation_flags 同源于 CommandExt（Windows）。
+        #[cfg(windows)]
+        use std::os::windows::process::CommandExt;
         let mut c = std::process::Command::new("cmd");
-        c.args(["/C", command]);
+        c.arg("/C");
+        // BUG-20261221-024：raw_arg 原样传串（anchor.rs / cc_hooks.rs 同型
+        // 先例）——默认 argv 转义把内嵌引号变 `\"`，cmd 不认，带引号打包
+        // 命令假 FAIL。
+        #[cfg(windows)]
+        c.raw_arg(command);
+        #[cfg(not(windows))]
+        c.arg(command);
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             c.creation_flags(CREATE_NO_WINDOW);
         }
@@ -491,8 +500,14 @@ pub(crate) fn run_package_command(
     };
 
     cmd.current_dir(working_dir)
+        // BUG-20261221-024：stdin 钉 null（anchor 同款）——读 stdin 的打包
+        // 脚本在无人值守形态下会挂到超时。
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // BUG-20261221-024：env 凭据剥离（BUG-20261117-048 家族闸；anchor 同款
+    // ）——打包命令是 LLM 起草产物，`%VAR%` 展开可经 stdout 摘要外泄凭据。
+    let _stripped = nemesis_utils::env_sanitize::sanitize_command(&mut cmd);
     // 树杀前提：Unix 侧进程组（BUG-20261220-016；对齐 shell.rs
     // kill_child_tree 配套——`kill -9 -- -pid` 按进程组定向，子进程须是组长）。
     #[cfg(unix)]
@@ -506,23 +521,17 @@ pub(crate) fn run_package_command(
     // mpsc 回传（BUG-20261220-017，对齐 anchor.rs run_exec_anchor「exit
     // 后带超时回收」形态）——后台化孙进程持住管道写端时读线程等 EOF
     // 不到，裸 join() 会无限阻塞，超时契约被正常退出路径绕过。
+    // BUG-20261221-024：有界读循环（anchor 同款丢头保尾）——超长构建日志
+    // 不再整段驻留内存；ARTIFACT: 声明行在脚本末尾，保尾不伤标记契约。
     let (out_tx, out_rx) = std::sync::mpsc::channel::<String>();
     let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
     let _stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stdout_pipe {
-            let _ = std::io::Read::read_to_end(r, &mut buf);
-        }
-        let _ = out_tx.send(String::from_utf8_lossy(&buf).to_string());
+        let _ = out_tx.send(bounded_pipe_capture(stdout_pipe.map(|p| Box::new(p) as _)));
     });
+    let stderr_pipe = child.stderr.take();
     let _stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stderr_pipe {
-            let _ = std::io::Read::read_to_end(r, &mut buf);
-        }
-        let _ = err_tx.send(String::from_utf8_lossy(&buf).to_string());
+        let _ = err_tx.send(bounded_pipe_capture(stderr_pipe.map(|p| Box::new(p) as _)));
     });
 
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.max(5));
@@ -577,6 +586,32 @@ pub(crate) fn run_package_command(
         stderr,
         timed_out,
     })
+}
+
+/// BUG-20261221-024：有界管道捕获（anchor.rs `spawn_pipe_reader` 同款丢头
+/// 保尾 1MiB 上限）——超长构建日志不整段驻留内存；`ARTIFACT:` 声明行在
+/// 脚本末尾，保尾不伤标记契约（标记被裁时 `verify_package_artifacts`
+/// 回落磁盘 mtime 扫描）。
+fn bounded_pipe_capture(pipe: Option<Box<dyn std::io::Read + Send>>) -> String {
+    const PIPE_CAPTURE_CAP_BYTES: usize = 1 << 20;
+    let mut buf = std::collections::VecDeque::new();
+    if let Some(mut p) = pipe {
+        use std::io::Read;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match p.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend(&chunk[..n]);
+                    if buf.len() > PIPE_CAPTURE_CAP_BYTES {
+                        let drop = buf.len() - PIPE_CAPTURE_CAP_BYTES;
+                        buf.drain(..drop);
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(buf.make_contiguous()).to_string()
 }
 
 /// 统计项目已派生的 `req_fix` 修复单总数（用于预算封顶）。

@@ -579,8 +579,11 @@ fn rework_process(deps: &BoardReviewDeps, project: &Project, carrier_issue_id: i
     // 后台重跑（同步即返纪律；出包命令分钟级，不在触点收口路径上阻塞）。
     let deps2 = deps.clone();
     let pid = project.id;
+    // BUG-20261221-023：调用点捕获运行时句柄，线程体先 enter（与
+    // mod.rs::run_package_then_verify_detached 同款）。
+    let rt = tokio::runtime::Handle::try_current().ok();
     std::thread::spawn(move || {
-        run_package_then_verify(&deps2, pid);
+        super::run_in_captured_runtime(rt.as_ref(), || run_package_then_verify(&deps2, pid));
     });
     info!(
         "[ReqDev] 项目 {} 人工验收打回重新处理，已后台重跑出包+集成验证",

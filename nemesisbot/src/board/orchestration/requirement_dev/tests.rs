@@ -917,3 +917,71 @@ fn recover_skips_terminal_status_projects() {
         .count();
     assert_eq!(verify_count, 0, "终态项目不得补建集成验证单");
 }
+
+/// BUG-20261221-023 回归锁：裸 std 线程经 [`super::run_in_captured_runtime`]
+/// 进入捕获的多线程运行时后，线程体内三生产形态全部可用——
+/// `Handle::try_current()`（provider 重载等前件）+ 裸 `tokio::spawn`
+/// （local 后端 submit 形态，local_dispatch.rs）+ `block_in_place` +
+/// `Handle::block_on`（cluster 基线推送形态，cluster_backend.rs）。
+/// 助手若失去 enter()，tokio::spawn 在裸线程上 panic → join Err → 本测试红。
+#[test]
+fn bug_20261221_023_thread_body_uses_captured_runtime() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+    // 生产调用点形态：异步上下文内 try_current 捕获（网关 = 多线程运行时）。
+    let captured = rt.block_on(async { tokio::runtime::Handle::try_current().ok() });
+    assert!(captured.is_some(), "多线程运行时上 try_current 必命中");
+    let t = std::thread::Builder::new()
+        .name("reqdev-r023-probe".into())
+        .spawn(move || {
+            super::run_in_captured_runtime(captured.as_ref(), || {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    let _ = tx.send("try_current_ok");
+                }
+                let handle = tokio::runtime::Handle::current();
+                // 生产形态③：裸 tokio::spawn（GatewayLocalExecutor::submit）
+                let j = tokio::spawn(async { 21 + 21 });
+                if handle.block_on(j).ok() == Some(42) {
+                    let _ = tx.send("spawn_ok");
+                }
+                // 生产形态②：block_in_place + block_on（push_dispatch_baseline）
+                tokio::task::block_in_place(|| {
+                    let v = tokio::runtime::Handle::current().block_on(async { 40 + 2 });
+                    if v == 42 {
+                        let _ = tx.send("block_in_place_ok");
+                    }
+                });
+            });
+        })
+        .unwrap();
+    t.join().expect("BUG-20261221-023 线程体不得 panic");
+    let mut got = Vec::new();
+    while let Ok(m) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        got.push(m);
+    }
+    assert_eq!(got.len(), 3, "三形态全部上报：{got:?}");
+}
+
+/// BUG-20261221-023 None 臂：无捕获运行时（测试构建同步路径等）不 enter，
+/// 不碰 tokio 的线程体照常完成。
+#[test]
+fn bug_20261221_023_none_arm_no_enter() {
+    let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
+    let t = std::thread::Builder::new()
+        .name("reqdev-r023-none".into())
+        .spawn(move || {
+            super::run_in_captured_runtime(None, || {
+                let _ = tx.send("no_rt_done");
+            });
+        })
+        .unwrap();
+    t.join().expect("None 臂线程体不得 panic");
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(5)),
+        Ok("no_rt_done")
+    );
+}

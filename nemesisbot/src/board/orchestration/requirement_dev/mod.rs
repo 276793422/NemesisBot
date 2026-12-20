@@ -256,6 +256,15 @@ impl ProjectOrchestration for RequirementDevFlow {
     }
 }
 
+/// BUG-20261221-023：裸 std 线程内进入调用点捕获的 tokio 运行时上下文——
+/// 线程体派发链（local/cluster 后端 submit）依赖 `tokio::spawn` 与
+/// `Handle::current().block_on`，无运行时上下文即 panic。None = 不 enter
+/// （维持旧行为）；guard 随闭包结束撤销。
+fn run_in_captured_runtime(rt: Option<&tokio::runtime::Handle>, body: impl FnOnce()) {
+    let _rt_ctx = rt.map(|h| h.enter());
+    body();
+}
+
 /// [`run_package_then_verify`] 的派发纪律封装（BUG-20261220-015）：
 /// 本钩子经 WSAPI `issue.status`/`issue.move` → `on_issue_settled` →
 /// `dispatch_hook` **同步可达**——出包命令分钟级（600s×2 重试 + 修复回流
@@ -271,10 +280,14 @@ fn run_package_then_verify_detached(deps: &BoardReviewDeps, project_id: i64) {
     #[cfg(not(test))]
     {
         let deps2 = deps.clone();
+        // BUG-20261221-023：调用点捕获运行时句柄，线程体先 enter（同 cron
+        // service.rs BUG-20261127-023 先例），否则派发链 tokio 调用 panic。
+        let rt = tokio::runtime::Handle::try_current().ok();
         match std::thread::Builder::new()
             .name(format!("reqdev-package-{project_id}"))
-            .spawn(move || run_package_then_verify(&deps2, project_id))
-        {
+            .spawn(move || {
+                run_in_captured_runtime(rt.as_ref(), || run_package_then_verify(&deps2, project_id))
+            }) {
             Ok(_) => return,
             Err(e) => {
                 warn!("[ReqDev] 项目 {project_id} 出包后台线程 spawn 失败（{e}），回退同步执行");
