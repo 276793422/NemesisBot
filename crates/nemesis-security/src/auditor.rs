@@ -1167,13 +1167,113 @@ impl SecurityAuditor {
         req: &OperationRequest,
         ctx: Option<&ApprovalContext>,
     ) -> (bool, Option<String>, Option<String>) {
+        let (allowed, err, approval_id, _) = self.request_permission_tracked_batch(req, ctx, &[]);
+        (allowed, err, approval_id)
+    }
+
+    /// 批内多目标形态（BUG-20261220-011）：同
+    /// [`Self::request_permission_tracked`]，另评估 `extra_targets`——一次
+    /// 调用携带的其余操作对象（pipeline 经
+    /// [`crate::types::extract_secondary_targets`] 提取）。逐条按同一套
+    /// 规则评估：任一 Denied 即整批拒；RequireApproval 路径全部有记忆
+    /// 规则才自动放行，否则审批卡按首个待批路径发起。
+    ///
+    /// 第四返回值 = 生效路径：判定由批内**非主 target** 的路径决定（命中
+    /// deny/ask 的那条）时 `Some(path)`，审计/告警按它归因；单目标或主
+    /// target 判定 = `None`。命令行 op 的 target 是命令不是路径，
+    /// `extra_targets` 对其不生效。
+    pub fn request_permission_tracked_batch(
+        &self,
+        req: &OperationRequest,
+        ctx: Option<&ApprovalContext>,
+        extra_targets: &[String],
+    ) -> (bool, Option<String>, Option<String>, Option<String>) {
         if !self.is_enabled() {
-            return (true, None, None);
+            return (true, None, None, None);
         }
 
         self.total_events.fetch_add(1, Ordering::SeqCst);
 
-        let (decision, reason, policy) = self.evaluate_request(req);
+        let (mut decision, mut reason, mut policy) = self.evaluate_request(req);
+
+        // 批内多目标折叠（BUG-20261220-011）：`extra_targets` 逐条按同一
+        // 套规则评估（[`Self::evaluate_request`] 纯函数无副作用）——任一
+        // 路径 Denied 即整批拒（deny-first，与规则三遍扫同向）；无 deny
+        // 时收集全部 RequireApproval 路径（含主 target）。`folded` =
+        // 生效请求：判定由哪条路径决定就换哪条（审批卡 target / 拒绝
+        // 文案 / 审计事件 / 待批台账同源）；None = 单目标原判定（热路径
+        // 零额外开销）。主 target 已 Denied = 原判定优先，不再看其余路径。
+        let batch = !extra_targets.is_empty()
+            && !matches!(
+                req.op_type,
+                OperationType::ProcessExec
+                    | OperationType::ProcessSpawn
+                    | OperationType::ProcessKill
+                    | OperationType::ProcessSuspend
+            );
+        let mut askers: Vec<BatchAsk> = Vec::new();
+        let mut folded: Option<OperationRequest> = None;
+        // 批内去重后的路径总数（含主 target）；据此判断「批内是否有免审批
+        // 的路径」（连同各待审批路径理由是否一致）决定文案要不要逐条标注。
+        let mut path_count = 1usize;
+        if batch && decision != SecurityDecision::Denied {
+            if decision == SecurityDecision::RequireApproval {
+                askers.push(BatchAsk {
+                    target: req.target.clone(),
+                    reason: reason.clone(),
+                    policy: policy.clone(),
+                });
+            }
+            let mut seen: Vec<&str> = Vec::with_capacity(extra_targets.len() + 1);
+            seen.push(req.target.as_str());
+            let mut denied: Option<BatchAsk> = None;
+            for t in extra_targets {
+                let t = t.as_str();
+                if t.is_empty() || seen.contains(&t) {
+                    continue;
+                }
+                seen.push(t);
+                let mut probe = req.clone();
+                probe.target = t.to_string();
+                let (d, why, pol) = self.evaluate_request(&probe);
+                match d {
+                    SecurityDecision::Denied => {
+                        if denied.is_none() {
+                            denied = Some(BatchAsk {
+                                target: t.to_string(),
+                                reason: why,
+                                policy: pol,
+                            });
+                        }
+                    }
+                    SecurityDecision::RequireApproval => askers.push(BatchAsk {
+                        target: t.to_string(),
+                        reason: why,
+                        policy: pol,
+                    }),
+                    SecurityDecision::Allowed => {}
+                }
+            }
+            path_count = seen.len();
+            if let Some(d) = denied {
+                decision = SecurityDecision::Denied;
+                reason = d.reason;
+                policy = d.policy;
+                askers.clear();
+                let mut eff_req = req.clone();
+                eff_req.target = d.target;
+                folded = Some(eff_req);
+            } else if !askers.is_empty() {
+                decision = SecurityDecision::RequireApproval;
+                if batch_needs_path_labels(&askers, path_count) {
+                    reason = batch_ask_reason(&askers);
+                }
+                policy = askers[0].policy.clone();
+                let mut eff_req = req.clone();
+                eff_req.target = askers[0].target.clone();
+                folded = Some(eff_req);
+            }
+        }
 
         // 审批 pattern 记忆——require_approval 先查「总是允许」规则表，
         // 命中且层级安全门放行（CRITICAL 仅 process_exec 豁免）则自动放行，
@@ -1192,13 +1292,55 @@ impl SecurityAuditor {
             let rule_session = ctx
                 .map(|c| c.session_key.as_str())
                 .filter(|s| !s.is_empty());
-            if let Some(rule) = crate::approval_rules::find_auto_allow_rule(
-                &rules,
-                &req.op_type.to_string(),
-                &req.target,
-                &req.danger_level.to_string(),
-                rule_session,
-            ) {
+            // 批形态（BUG-20261220-011）：待审批路径**全部**有记忆规则才
+            // 自动放行；部分覆盖 = 剔除已覆盖路径，剩余的继续走后续臂
+            // （审批卡 target / 免打扰落规则都指向未覆盖的那条）。命令行
+            // op 不进批形态（上方 `batch` 已排除），下方三个二次校验臂
+            // 对批形态恒不触发。
+            let mut batch_residual = false;
+            if batch {
+                let mut hits: Vec<String> = Vec::new();
+                let mut residual: Vec<BatchAsk> = Vec::new();
+                for ask in askers {
+                    match crate::approval_rules::find_auto_allow_rule(
+                        &rules,
+                        &req.op_type.to_string(),
+                        &ask.target,
+                        &req.danger_level.to_string(),
+                        rule_session,
+                    ) {
+                        Some(rule) => hits.push(rule.pattern.clone()),
+                        None => residual.push(ask),
+                    }
+                }
+                if residual.is_empty() {
+                    self.allowed_count.fetch_add(1, Ordering::SeqCst);
+                    let event = AuditEvent {
+                        event_id: uuid::Uuid::new_v4().to_string(),
+                        request: req.clone(),
+                        decision: "allowed".to_string(),
+                        reason: format!(
+                            "auto allowed by approval rules (batch {} paths)",
+                            hits.len()
+                        ),
+                        timestamp: chrono::Local::now().to_rfc3339(),
+                        policy_rule: format!("auto_by_rule:{}", hits.join(",")),
+                    };
+                    self.log_audit_event(&event);
+                    return (true, None, None, None);
+                }
+                batch_residual = true;
+                askers = residual;
+            }
+            if !batch_residual
+                && let Some(rule) = crate::approval_rules::find_auto_allow_rule(
+                    &rules,
+                    &req.op_type.to_string(),
+                    &req.target,
+                    &req.danger_level.to_string(),
+                    rule_session,
+                )
+            {
                 // 敏感 flag 放行臂二次校验：**粗**记忆规则的归约形态
                 // （exec `git push *`）不区分破坏性 flag——已批准
                 // `git push origin main` 的记忆不得静默放行 --force
@@ -1366,12 +1508,32 @@ impl SecurityAuditor {
                         policy_rule: format!("auto_by_rule:{}", rule.pattern),
                     };
                     self.log_audit_event(&event);
-                    return (true, None, None);
+                    return (true, None, None, None);
                 }
                 // flag_blocked：fall through（会话 allow-all / 免打扰 /
                 // 人工卡照常接力）。
             }
+            if batch_residual {
+                // 记忆剔除了部分待审批路径：生效请求改指首个未覆盖路径。
+                let mut eff_req = req.clone();
+                eff_req.target = askers[0].target.clone();
+                folded = Some(eff_req);
+                if batch_needs_path_labels(&askers, path_count) {
+                    reason = batch_ask_reason(&askers);
+                }
+                policy = askers[0].policy.clone();
+            }
         }
+
+        // 生效请求：批形态下 = 判定归因的那条路径（`folded`），否则就是
+        // `req` 本身。后续各臂的 target / 审计事件 / 审批卡 / 待批台账
+        // 一律取它。`eff_target` = 判定归因到**非主 target** 路径时上报
+        // （pipeline 的拦截审计/告警按它归因），否则 None。
+        let eff = folded.as_ref().unwrap_or(req);
+        let eff_target = folded
+            .as_ref()
+            .filter(|r| r.target != req.target)
+            .map(|r| r.target.clone());
 
         // 会话级全部放行（长任务）：RequireApproval
         // 且 ctx.session_key 命中启用集 = 自动放行（**含 force_approval 卡
@@ -1391,7 +1553,7 @@ impl SecurityAuditor {
             sa.bump(&c.session_key);
             let event = AuditEvent {
                 event_id: uuid::Uuid::new_v4().to_string(),
-                request: req.clone(),
+                request: eff.clone(),
                 decision: "allowed".to_string(),
                 reason: "auto approved by session allow-all (session-scoped unattended mode)"
                     .to_string(),
@@ -1401,12 +1563,12 @@ impl SecurityAuditor {
             self.log_audit_event(&event);
             tracing::info!(
                 "[SessionAllowAll] auto-approved {} {} (risk {}) session {}",
-                req.op_type,
-                req.target,
-                req.danger_level,
+                eff.op_type,
+                eff.target,
+                eff.danger_level,
                 c.session_key
             );
-            return (true, None, None);
+            return (true, None, None, None);
         }
 
         // 免打扰开关（Part 2）：RequireApproval 且开关开 =
@@ -1428,46 +1590,59 @@ impl SecurityAuditor {
                 && let Some(hot) = self.approval_rules.read().clone()
             {
                 let rules_path = hot.path().to_path_buf();
-                let op = req.op_type.to_string();
-                let risk = req.danger_level.to_string();
-                let target = req.target.clone();
+                let op = eff.op_type.to_string();
+                let risk = eff.danger_level.to_string();
                 // 免打扰集群持久化保持全局规则（None）：显式无人值守意志 +
                 // 加速语义——任务内（scoped）形态只归「本任务内允许」按钮，
                 // 节点级加速规则不随单任务终态消失。
-                match crate::approval_rules::persist_auto_allow_rule(
-                    &rules_path,
-                    &op,
-                    &target,
-                    &risk,
-                    None,
-                ) {
-                    Ok(Some(pattern)) => {
-                        // 落盘即自刷新：规则当轮可见，不赌下次 ask 的
-                        // mtime 检测（分辨率/瞬时 stat 失败都可能漏检，
-                        // CI Windows 假红）。
-                        hot.force_reload();
-                        tracing::info!(
-                            "[ApprovalAuto] cluster ask auto-approved + persisted rule: {} {}",
-                            op,
-                            pattern
-                        );
-                    }
-                    Ok(None) => {
-                        tracing::warn!(
-                            "[ApprovalAuto] cluster ask auto-approved; rule not persisted \
-                             (layer gate: {op}/{risk})"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "[ApprovalAuto] cluster ask auto-approved; rule persist failed: {e}"
-                        );
+                // 批形态（BUG-20261220-011）= 每条待审批路径各落一条规则
+                // （单目标 = 原语义一条）。
+                let batch_targets: Vec<String> = if batch {
+                    askers.iter().map(|a| a.target.clone()).collect()
+                } else {
+                    Vec::new()
+                };
+                let persist_targets: &[String] = if batch {
+                    &batch_targets
+                } else {
+                    std::slice::from_ref(&eff.target)
+                };
+                for target in persist_targets {
+                    match crate::approval_rules::persist_auto_allow_rule(
+                        &rules_path,
+                        &op,
+                        target,
+                        &risk,
+                        None,
+                    ) {
+                        Ok(Some(pattern)) => {
+                            // 落盘即自刷新：规则当轮可见，不赌下次 ask 的
+                            // mtime 检测（分辨率/瞬时 stat 失败都可能漏检，
+                            // CI Windows 假红）。
+                            hot.force_reload();
+                            tracing::info!(
+                                "[ApprovalAuto] cluster ask auto-approved + persisted rule: {} {}",
+                                op,
+                                pattern
+                            );
+                        }
+                        Ok(None) => {
+                            tracing::warn!(
+                                "[ApprovalAuto] cluster ask auto-approved; rule not persisted \
+                                 (layer gate: {op}/{risk})"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "[ApprovalAuto] cluster ask auto-approved; rule persist failed: {e}"
+                            );
+                        }
                     }
                 }
             }
             let event = AuditEvent {
                 event_id: uuid::Uuid::new_v4().to_string(),
-                request: req.clone(),
+                request: eff.clone(),
                 decision: "allowed".to_string(),
                 reason: "auto approved by security.approvals.auto_approve (unattended mode)"
                     .to_string(),
@@ -1477,12 +1652,12 @@ impl SecurityAuditor {
             self.log_audit_event(&event);
             tracing::info!(
                 "[ApprovalAuto] auto-approved {} {} (risk {}) from channel {:?}",
-                req.op_type,
-                req.target,
-                req.danger_level,
+                eff.op_type,
+                eff.target,
+                eff.danger_level,
                 ctx.map(|c| c.channel.as_str()).unwrap_or("<none>")
             );
-            return (true, None, None);
+            return (true, None, None, None);
         }
 
         let decision_str = match decision {
@@ -1494,7 +1669,7 @@ impl SecurityAuditor {
         // Log the audit event to persistent storage
         let event = AuditEvent {
             event_id: uuid::Uuid::new_v4().to_string(),
-            request: req.clone(),
+            request: eff.clone(),
             decision: decision_str.to_string(),
             reason: reason.clone(),
             timestamp: chrono::Local::now().to_rfc3339(),
@@ -1505,7 +1680,7 @@ impl SecurityAuditor {
         match decision {
             SecurityDecision::Allowed => {
                 self.allowed_count.fetch_add(1, Ordering::SeqCst);
-                (true, None, None)
+                (true, None, None, None)
             }
             SecurityDecision::Denied => {
                 self.denied_count.fetch_add(1, Ordering::SeqCst);
@@ -1513,9 +1688,10 @@ impl SecurityAuditor {
                     false,
                     Some(format!(
                         "Security policy denied {} on '{}' ({})",
-                        req.op_type, req.target, reason
+                        eff.op_type, eff.target, reason
                     )),
                     None,
+                    eff_target,
                 )
             }
             SecurityDecision::RequireApproval => {
@@ -1531,18 +1707,18 @@ impl SecurityAuditor {
                     let verdict_res = match ctx {
                         Some(c) => mgr.request_approval_sync_ctx(
                             &req.id,
-                            &req.op_type.to_string(),
-                            &req.target,
-                            &req.danger_level.to_string(),
+                            &eff.op_type.to_string(),
+                            &eff.target,
+                            &eff.danger_level.to_string(),
                             &reason,
                             self.config.approval_timeout_secs,
                             c,
                         ),
                         None => mgr.request_approval_sync(
                             &req.id,
-                            &req.op_type.to_string(),
-                            &req.target,
-                            &req.danger_level.to_string(),
+                            &eff.op_type.to_string(),
+                            &eff.target,
+                            &eff.danger_level.to_string(),
                             &reason,
                             self.config.approval_timeout_secs,
                         ),
@@ -1552,7 +1728,7 @@ impl SecurityAuditor {
                             // User approved the operation
                             self.pending_count.fetch_sub(1, Ordering::SeqCst);
                             self.approved_count.fetch_add(1, Ordering::SeqCst);
-                            return (true, None, Some(req.id.clone()));
+                            return (true, None, Some(req.id.clone()), None);
                         }
                         Ok(v) => {
                             // User explicitly denied or timed out.: 用户备注
@@ -1561,13 +1737,13 @@ impl SecurityAuditor {
                             self.denied_count.fetch_add(1, Ordering::SeqCst);
                             let base = format!(
                                 "User rejected {} on '{}' ({})",
-                                req.op_type, req.target, reason
+                                eff.op_type, eff.target, reason
                             );
                             let msg = match v.note.as_deref().map(str::trim) {
                                 Some(n) if !n.is_empty() => format!("{}: {}", base, n),
                                 _ => base,
                             };
-                            return (false, Some(msg), None);
+                            return (false, Some(msg), None, eff_target);
                         }
                         Err(_) => {
                             // Dialog failed, fall through to pending request storage
@@ -1577,7 +1753,7 @@ impl SecurityAuditor {
 
                 // No approval manager available or dialog failed, store as pending request
                 let mut active = self.active_requests.write();
-                active.insert(req.id.clone(), req.clone());
+                active.insert(req.id.clone(), eff.clone());
                 (
                     false,
                     Some(format!(
@@ -1585,6 +1761,7 @@ impl SecurityAuditor {
                         reason, req.id
                     )),
                     None,
+                    eff_target,
                 )
             }
         }
@@ -2327,6 +2504,50 @@ fn rule_resource_applies(rule: &SecurityRule, req: &OperationRequest) -> bool {
         || (!req.resource.is_empty() && matcher::match_resource_rule(&rule.resource, &req.resource))
 }
 
+/// 批内待审批路径（BUG-20261220-011）：一次调用携带多条路径时，逐条
+/// 评估得出 RequireApproval 的那几条（含主 target）。
+struct BatchAsk {
+    target: String,
+    /// 该路径自己的判定理由（命中的规则等）。
+    reason: String,
+    /// 该路径自己的策略通道名。
+    policy: String,
+}
+
+/// 批形态的审批理由文案：按理由分组标注路径，保持首次出现顺序——
+/// `rule matched: pattern=x/** [path=a; path=b]; …`。
+fn batch_ask_reason(askers: &[BatchAsk]) -> String {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for ask in askers {
+        match groups.iter_mut().find(|(reason, _)| *reason == ask.reason) {
+            Some((_, paths)) => paths.push(ask.target.as_str()),
+            None => groups.push((ask.reason.as_str(), vec![ask.target.as_str()])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(reason, paths)| {
+            let listed = paths
+                .iter()
+                .map(|p| format!("path={p}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("{reason} [{listed}]")
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// 批形态的审批理由是否需要逐条标注路径：批内有免审批的路径（只有部分
+/// 路径要审批），或各待审批路径的理由不一致（一条文案说不清谁因何
+/// 要审批）。全部路径同一理由 = 整批同一判定，保留原判定文案。
+fn batch_needs_path_labels(askers: &[BatchAsk], path_count: usize) -> bool {
+    askers.len() < path_count
+        || askers
+            .first()
+            .is_some_and(|first| askers.iter().any(|a| a.reason != first.reason))
+}
+
 /// 解释器载荷 × deny/ask 规则判定（载荷是代码片段，glob_contains 子串
 /// 语义——整串锚定打不中 `os.system('rm -rf /data')` 里的 `rm -r`）+
 /// [`INTERPRETER_DANGEROUS_STRUCTURES`] 词表。逐载荷：先 deny 桶再 ask
@@ -2840,6 +3061,8 @@ pub fn get_audit_log(auditor: &SecurityAuditor, filter: &AuditFilter) -> Vec<Aud
     events
 }
 
+#[cfg(test)]
+mod batch_target_tests;
 #[cfg(test)]
 mod cov_tests;
 #[cfg(test)]

@@ -951,6 +951,32 @@ pub fn extract_target(tool_name: &str, args: &serde_json::Value) -> String {
     }
 }
 
+/// 批内次要目标（BUG-20261220-011）：一次调用携带多个操作对象、而
+/// [`extract_target`] 只取其一时，其余对象由此列出——按路径匹配的 ABAC
+/// 规则与审批记忆必须看见批内每一条路径。
+///
+/// - `multiedit`：`edits[1..].path`（首个 edit 的 path 已是主 target，
+///   见 BUG-20261028-118）；空串条目剔除，与主 target 的重复由消费方去重。
+/// - 其余工具：空（单目标工具，或对象不在路径语义上）。
+pub fn extract_secondary_targets(tool_name: &str, args: &serde_json::Value) -> Vec<String> {
+    match tool_name {
+        "multiedit" => args
+            .get("edits")
+            .and_then(|v| v.as_array())
+            .map(|edits| {
+                edits
+                    .iter()
+                    .skip(1)
+                    .filter_map(|e| e.get("path").and_then(|v| v.as_str()))
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 /// 处置联动归因目标（`alert_target_for`，W3 批二）。
 ///
 /// 与 [`extract_target`] 语义分轨：extract_target 服务审计链/ABAC
