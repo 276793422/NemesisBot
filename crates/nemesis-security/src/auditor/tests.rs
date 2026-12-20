@@ -4401,3 +4401,123 @@ fn test_resource_scoped_allow_and_wildcard_family() {
     let (allowed, _, _) = auditor.request_permission(&resource_req("w4", "https://x.com", ""));
     assert!(!allowed, "身份缺席不得命中 mcp:* 通配");
 }
+
+// BUG-20261221-021：主审批臂人工裁决终态必须落审计链——此前只有发起面
+// pending 事件，approve/deny（含超时）只进无完整性保护的 tasks.db 台账，
+// 梅克尔链无法回答「谁批准/谁拒绝了这次操作」（guardian 故障审批/策略
+// 升格两臂 A- 口径早已落链，主臂同族缺口）。
+fn manual_audit_req(id: &str) -> OperationRequest {
+    OperationRequest {
+        id: id.to_string(),
+        op_type: OperationType::FileWrite,
+        danger_level: DangerLevel::High,
+        user: "test".to_string(),
+        source: "web".to_string(),
+        target: "/tmp/manual_audit.txt".to_string(),
+        timestamp: None,
+        ..Default::default()
+    }
+}
+
+fn manual_audit_harness<M: ApprovalManager + 'static>(
+    mgr: M,
+    dir: &tempfile::TempDir,
+) -> SecurityAuditor {
+    let config = AuditorConfig {
+        enabled: true,
+        default_action: "ask".to_string(),
+        ..Default::default()
+    };
+    let auditor = SecurityAuditor::new(config);
+    auditor.set_audit_jsonl_log(true, dir.path().to_str().unwrap().to_string());
+    auditor.set_approval_manager(Arc::new(mgr));
+    auditor
+}
+
+#[test]
+fn test_manual_approval_verdict_lands_in_audit_chain() {
+    struct MockApprove;
+    impl ApprovalManager for MockApprove {
+        fn is_running(&self) -> bool {
+            true
+        }
+        fn request_approval_sync(
+            &self,
+            _request_id: &str,
+            _operation: &str,
+            _target: &str,
+            _risk_level: &str,
+            _reason: &str,
+            _timeout_secs: u64,
+        ) -> Result<ApprovalVerdict, String> {
+            Ok(ApprovalVerdict::approved())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let auditor = manual_audit_harness(MockApprove, &dir);
+    let (allowed, _, _) = auditor.request_permission(&manual_audit_req("manual-audit-approve"));
+    assert!(allowed);
+    let events = auditor.get_audit_log(AuditFilter::default());
+    let mine: Vec<_> = events
+        .iter()
+        .filter(|e| e.request.id == "manual-audit-approve")
+        .collect();
+    assert!(
+        mine.len() >= 2,
+        "发起 pending + 裁决 approved 两事件缺一不可，实得 {} 条",
+        mine.len()
+    );
+    assert!(
+        mine.iter()
+            .any(|e| e.decision == "approved" && e.policy_rule == "manual_approval"),
+        "缺 approved 终态事件: {:?}",
+        mine.iter().map(|e| e.decision.as_str()).collect::<Vec<_>>()
+    );
+    assert!(
+        mine.iter().any(|e| e.decision == "pending"),
+        "发起面 pending 事件不得丢"
+    );
+}
+
+#[test]
+fn test_manual_denial_verdict_lands_in_audit_chain_with_note() {
+    struct MockDenyNote;
+    impl ApprovalManager for MockDenyNote {
+        fn is_running(&self) -> bool {
+            true
+        }
+        fn request_approval_sync(
+            &self,
+            _request_id: &str,
+            _operation: &str,
+            _target: &str,
+            _risk_level: &str,
+            _reason: &str,
+            _timeout_secs: u64,
+        ) -> Result<ApprovalVerdict, String> {
+            Ok(ApprovalVerdict {
+                approved: false,
+                note: Some("审批超时自动拒绝".to_string()),
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let auditor = manual_audit_harness(MockDenyNote, &dir);
+    let (allowed, err, _) = auditor.request_permission(&manual_audit_req("manual-audit-deny"));
+    assert!(!allowed);
+    assert!(err.unwrap().contains("审批超时自动拒绝"));
+    let events = auditor.get_audit_log(AuditFilter::default());
+    let mine: Vec<_> = events
+        .iter()
+        .filter(|e| e.request.id == "manual-audit-deny")
+        .collect();
+    assert!(
+        mine.iter().any(|e| e.decision == "denied"
+            && e.policy_rule == "manual_approval"
+            && e.reason.contains("审批超时自动拒绝")),
+        "缺 denied 终态事件（note 入链）: {:?}",
+        mine.iter()
+            .map(|e| (e.decision.as_str(), e.reason.as_str()))
+            .collect::<Vec<_>>()
+    );
+}

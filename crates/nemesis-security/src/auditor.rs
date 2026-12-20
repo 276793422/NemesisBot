@@ -1728,6 +1728,16 @@ impl SecurityAuditor {
                             // User approved the operation
                             self.pending_count.fetch_sub(1, Ordering::SeqCst);
                             self.approved_count.fetch_add(1, Ordering::SeqCst);
+                            // BUG-20261221-021：人工批准终态落审计链（guardian
+                            // 故障审批/策略升格两臂 A- 口径同族）。
+                            self.log_audit_event(&AuditEvent {
+                                event_id: uuid::Uuid::new_v4().to_string(),
+                                request: eff.clone(),
+                                decision: "approved".to_string(),
+                                reason: "user approved via approval card".to_string(),
+                                timestamp: chrono::Local::now().to_rfc3339(),
+                                policy_rule: "manual_approval".to_string(),
+                            });
                             return (true, None, Some(req.id.clone()), None);
                         }
                         Ok(v) => {
@@ -1743,6 +1753,21 @@ impl SecurityAuditor {
                                 Some(n) if !n.is_empty() => format!("{}: {}", base, n),
                                 _ => base,
                             };
+                            // BUG-20261221-021：拒绝/超时终态同落审计链；
+                            // note 原样入链（超时/并发裁决在 manager 侧带
+                            // 注记，链上可分类）。
+                            let deny_why = match v.note.as_deref().map(str::trim) {
+                                Some(n) if !n.is_empty() => format!("user rejected: {n}"),
+                                _ => "user rejected or approval timeout".to_string(),
+                            };
+                            self.log_audit_event(&AuditEvent {
+                                event_id: uuid::Uuid::new_v4().to_string(),
+                                request: eff.clone(),
+                                decision: "denied".to_string(),
+                                reason: deny_why,
+                                timestamp: chrono::Local::now().to_rfc3339(),
+                                policy_rule: "manual_approval".to_string(),
+                            });
                             return (false, Some(msg), None, eff_target);
                         }
                         Err(_) => {
