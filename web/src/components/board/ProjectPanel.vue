@@ -76,7 +76,13 @@ const tpAll = ref<TouchpointRow[]>([])
 const milestonesByProject = computed(() => {
   const map: Record<
     number,
-    { plan_confirm?: TouchpointRow; spec?: TouchpointRow; prototype?: TouchpointRow; criteria?: TouchpointRow }
+    {
+      plan_confirm?: TouchpointRow
+      spec?: TouchpointRow
+      prototype?: TouchpointRow
+      criteria?: TouchpointRow
+      delivery_accept?: TouchpointRow
+    }
   > = {}
   for (const row of tpAll.value) {
     const pid = row.touchpoint.project_id
@@ -86,12 +92,13 @@ const milestonesByProject = computed(() => {
     if (k === 'plan_confirm') slot.plan_confirm = row
     else if (k === 'prototype') slot.prototype = row
     else if (k === 'criteria') slot.criteria = row
+    else if (k === 'delivery_accept') slot.delivery_accept = row
     else slot.spec = row
   }
   return map
 })
 
-/** 里程碑点投影（方案/规格/原型/标准四 slot；无触点项目返回空 = 不渲染条）。 */
+/** 里程碑点投影（方案/规格/原型/标准/验收五 slot；无触点项目返回空 = 不渲染条）。 */
 function milestonesOf(pid: number): { kind: string; label: string; row: TouchpointRow }[] {
   const slot = milestonesByProject.value[pid]
   if (!slot) return []
@@ -100,6 +107,7 @@ function milestonesOf(pid: number): { kind: string; label: string; row: Touchpoi
   if (slot.spec) out.push({ kind: 'spec', label: '规格', row: slot.spec })
   if (slot.prototype) out.push({ kind: 'prototype', label: '原型', row: slot.prototype })
   if (slot.criteria) out.push({ kind: 'criteria', label: '标准', row: slot.criteria })
+  if (slot.delivery_accept) out.push({ kind: 'delivery_accept', label: '验收', row: slot.delivery_accept })
   return out
 }
 
