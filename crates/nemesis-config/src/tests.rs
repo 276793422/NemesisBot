@@ -2118,10 +2118,22 @@ fn test_skills_full_config_enabled_by_default() {
 
 #[test]
 fn test_github_source_config_default() {
+    // BUG-20261221-029：Default 臂与 serde 缺键臂同源收敛 true（BUG-20261114-034
+    // 语义）；旧断言 !enabled 钉的是收敛前的 derive 零值，随本 BUG 改齐。
     let cfg = GitHubSourceConfig::default();
     assert!(cfg.name.is_empty());
     assert!(cfg.repo.is_empty());
-    assert!(!cfg.enabled);
+    assert!(cfg.enabled);
+}
+
+#[test]
+fn test_github_source_config_dual_default_aligned() {
+    // BUG-20261221-029 回归锁：serde 缺键臂与 Default 臂双路同源（enabled 同 true）。
+    let parsed: GitHubSourceConfig = serde_json::from_str("{}").unwrap();
+    let cfg = GitHubSourceConfig::default();
+    assert!(parsed.enabled);
+    assert!(cfg.enabled);
+    assert_eq!(parsed.enabled, cfg.enabled);
 }
 
 #[test]
