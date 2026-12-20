@@ -502,22 +502,27 @@ pub(crate) fn run_package_command(
         .spawn()
         .map_err(|e| format!("启动打包命令进程失败（{command}）：{e}"))?;
 
-    // 独立读取 stdout / stderr 线程防止大输出塞满管道死锁。
+    // 独立读取 stdout / stderr 线程防止大输出塞满管道死锁。读线程经
+    // mpsc 回传（BUG-20261220-017，对齐 anchor.rs run_exec_anchor「exit
+    // 后带超时回收」形态）——后台化孙进程持住管道写端时读线程等 EOF
+    // 不到，裸 join() 会无限阻塞，超时契约被正常退出路径绕过。
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<String>();
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
-    let stdout_handle = std::thread::spawn(move || {
+    let _stdout_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut r) = stdout_pipe {
             let _ = std::io::Read::read_to_end(r, &mut buf);
         }
-        String::from_utf8_lossy(&buf).to_string()
+        let _ = out_tx.send(String::from_utf8_lossy(&buf).to_string());
     });
-    let stderr_handle = std::thread::spawn(move || {
+    let _stderr_handle = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut r) = stderr_pipe {
             let _ = std::io::Read::read_to_end(r, &mut buf);
         }
-        String::from_utf8_lossy(&buf).to_string()
+        let _ = err_tx.send(String::from_utf8_lossy(&buf).to_string());
     });
 
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.max(5));
@@ -548,8 +553,18 @@ pub(crate) fn run_package_command(
         }
     };
 
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    // 排水回收（BUG-20261220-017）：2s 宽限/流，到点诚实放弃（对齐
+    // anchor.rs「孙进程占住管道时诚实放弃，不阻塞」语义）。超时臂同样
+    // 受益：taskkill 留下韧性孙进程时读线程仍有界。放弃即丢弃管道内
+    // 未 EOF 的残余输出（anchor 同款边界），stderr 注记指明不完整。
+    let drain_grace = Duration::from_secs(2);
+    let out_res = out_rx.recv_timeout(drain_grace);
+    let err_res = err_rx.recv_timeout(drain_grace);
+    let stdout = out_res.clone().unwrap_or_default();
+    let mut stderr = err_res.clone().unwrap_or_default();
+    if out_res.is_err() || err_res.is_err() {
+        stderr.push_str("\n[打包命令输出排水超宽限：后台子进程仍占住管道，输出可能不完整]");
+    }
     let exit_code = if timed_out {
         -1
     } else {

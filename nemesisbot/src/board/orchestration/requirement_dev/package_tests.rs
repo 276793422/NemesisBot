@@ -350,6 +350,39 @@ fn run_package_command_timeout_kills_grandchild_tree() {
     assert!(dead, "超时后孙进程 pid={} 仍存活——树杀未落地", gc_pid);
 }
 
+/// BUG-20261220-017 回归锁：正常退出臂排水必须有界——后台化孙进程
+/// （`start /B` / `&`）持住管道写端、主 shell 立即退出时，裸 join()
+/// 会无限阻塞（超时契约被正常退出路径绕过；实机定罪探针：cmd 100ms
+/// 退出后读线程 10s 仍阻塞）。修复后 2s×2 宽限内诚实放弃 + stderr
+/// 注记。放弃排水 = 不杀，孙进程 ~15s 后自然退出（瞬态孤儿可接受）。
+#[test]
+fn run_package_command_normal_exit_drain_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let cmd = if cfg!(windows) {
+        // 免双引号/管道形态（args() 转义约束同 BUG-016 锁）。
+        "start /B powershell -NoProfile -Command Start-Sleep -Seconds 15".to_string()
+    } else {
+        "sleep 15 & echo started".to_string()
+    };
+    let t0 = std::time::Instant::now();
+    let out = run_package_command(dir.path(), &cmd, 8).expect("打包命令执行不应返回 Err");
+    let elapsed = t0.elapsed();
+    assert!(!out.timed_out, "cmd/sh 正常退出，不应误判超时");
+    assert_eq!(out.exit_code, 0, "start /B 形态 cmd 立即退出 code 0");
+    // 有界性：修复前裸 join 会等满孙进程 15s 才返回；修复后宽限上限
+    // 2s×2（+启动开销）必须 <10s——10s 与孙进程 15s 之间留判别带。
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "正常退出应在排水宽限上限内返回（实际 {:?}）——排水护栏失效",
+        elapsed
+    );
+    assert!(
+        out.stderr.contains("排水超宽限"),
+        "放弃排水时必须诚实注记输出不完整，实际 stderr: {:?}",
+        out.stderr
+    );
+}
+
 /// 平台进程存活检查（locale 无关；cov_more_tests / background_registry
 /// tests 同款模式）。
 #[cfg(target_os = "windows")]

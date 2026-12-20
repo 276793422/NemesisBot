@@ -111,6 +111,36 @@ async fn run_hook_script_spawn_failure_reports_honestly() {
     );
 }
 
+/// BUG-20261220-017 回归锁：正常退出臂排水护栏——hook 脚本后台化孙
+/// 进程（`start /B` / `&`）持住管道写端、shell 立即退出时，排水 await
+/// 必须在 2s 宽限内有界返回（修复前裸 await 无限悬挂，hook 拖死 agent
+/// loop）。放弃时 stderr 诚实注记。
+#[tokio::test]
+async fn run_hook_script_drain_bounded_when_grandchild_holds_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let cmd = if cfg!(windows) {
+        // 免双引号形态（cmd /C args() 转义约束同 BUG-016 锁）。
+        "start /B powershell -NoProfile -Command Start-Sleep -Seconds 12".to_string()
+    } else {
+        "sleep 12 & echo started".to_string()
+    };
+    let t0 = std::time::Instant::now();
+    let out = run_hook_script(&cmd, 10, "{}", dir.path()).await;
+    let elapsed = t0.elapsed();
+    assert_eq!(out.code, Some(0), "start /B 形态 shell 立即退出 code 0");
+    assert!(!out.timed_out, "shell 正常退出，不应误判超时");
+    assert!(
+        elapsed < std::time::Duration::from_secs(8),
+        "排水应在宽限上限内返回（实际 {:?}）——护栏失效（修复前会挂满孙进程 12s）",
+        elapsed
+    );
+    assert!(
+        out.stderr.contains("排水超宽限"),
+        "放弃排水时必须诚实注记输出不完整，实际 stderr: {:?}",
+        out.stderr
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ScriptOutcome 方言语义
 // ---------------------------------------------------------------------------
