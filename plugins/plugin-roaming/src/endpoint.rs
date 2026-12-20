@@ -548,11 +548,13 @@ impl EndpointHandle {
         send.finish()
             .map_err(|e| format!("iroh ping finish 失败: {e}"))?;
         let mut buf = vec![0u8; ROAMING_PING.len() + 16];
-        let n = tokio::time::timeout(timeout, recv.read(&mut buf))
+        // BUG-20261221-027：QUIC 字节流 read() 可能短读——复用本文件
+        // read_up_to 循环读满/EOF（旧单次 read 短读 → 诚实但假阴性的
+        // 「回声不符」误报探针失败）。
+        let n = tokio::time::timeout(timeout, read_up_to(&mut recv, &mut buf))
             .await
             .map_err(|_| "iroh ping 超时（读阶段）".to_string())?
-            .map_err(|e| format!("iroh ping 读失败: {e}"))?
-            .unwrap_or(0);
+            .map_err(|e| format!("iroh ping 读失败: {e}"))?;
         if &buf[..n] != ROAMING_PING {
             return Err(format!(
                 "iroh ping 回声不符（读到 {n} 字节，期望 {}）",
@@ -693,8 +695,9 @@ impl ProtocolHandler for BridgeAcceptor {
 }
 
 /// 读满 `buf.len()` 或 EOF（QUIC 字节流 `read()` 可能返回不足——必须循环）。
-/// 返回实读字节数（0 = 首读即 EOF）。
-async fn read_up_to(recv: &mut RecvStream, buf: &mut [u8]) -> Result<usize, ReadError> {
+/// 返回实读字节数（0 = 首读即 EOF）。pub(crate)：ping 探针（BUG-20261221-027
+/// 修复后复用）与 accept 面 + endpoint_tests 短读回归锁共同消费的单一纪律源。
+pub(crate) async fn read_up_to(recv: &mut RecvStream, buf: &mut [u8]) -> Result<usize, ReadError> {
     let mut filled = 0;
     while filled < buf.len() {
         match recv.read(&mut buf[filled..]).await {
