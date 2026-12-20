@@ -1084,3 +1084,29 @@ async fn channel_start_all_deferred_until_agent_inbound_subscribed() {
     services.svc_mgr.shutdown();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(15), services.web_handle).await;
 }
+
+#[test]
+#[cfg(all(feature = "security", feature = "compliance"))]
+fn read_baseline_raw_tolerates_bom_prefixed_config() {
+    // BUG-20261221-028 回归锁：BOM 前缀 config.json 必须解析出 baseline
+    // 配置（裸读时代 → Null → 基线配置静默丢）。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(
+        &path,
+        format!(
+            "\u{feff}{}",
+            r#"{"security":{"baseline":{"enabled":true}}}"#
+        ),
+    )
+    .unwrap();
+    let raw = super::read_baseline_raw(&path);
+    assert_eq!(
+        raw.pointer("/security/baseline/enabled"),
+        Some(&serde_json::Value::Bool(true)),
+        "BOM 前缀文件的 baseline 配置必须可读"
+    );
+    // 坏文件维持 Null 降级语义。
+    std::fs::write(&path, "[{broken").unwrap();
+    assert_eq!(super::read_baseline_raw(&path), serde_json::Value::Null);
+}

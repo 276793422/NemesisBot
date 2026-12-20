@@ -1,5 +1,25 @@
 use super::*;
 
+#[test]
+fn read_security_raw_tolerates_bom_prefixed_config() {
+    // BUG-20261221-028 回归锁：BOM 前缀 config.json 的显式
+    // security.enabled=false 必须生效（裸读时代 → None → resolver 落默认
+    // true = 安全组件被静默重开）。
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(
+        &path,
+        format!("\u{feff}{}", r#"{"security":{"enabled":false}}"#),
+    )
+    .unwrap();
+    let raw = read_security_raw(&path);
+    assert!(raw.is_some(), "BOM 前缀 config.json 必须解析成功");
+    assert!(
+        !nemesis_config::resolve_security_enabled_raw(raw.as_ref()),
+        "显式 security.enabled=false 必须被 resolver 采信"
+    );
+}
+
 use crate::test_util::test_tempdir;
 
 // ---------------------------------------------------------------------------

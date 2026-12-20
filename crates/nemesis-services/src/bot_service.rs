@@ -1292,10 +1292,9 @@ impl BotService {
         // Security (config-driven；off 档批 2026-12-02：raw resolver 单点
         // ——level=off 恒关，组件状态诚实显示关；typed enabled 缺省 true
         // 会假绿，弃用旧 `config 结构 || 文件重读` OR 形态)
-        let security_raw: Option<serde_json::Value> =
-            std::fs::read_to_string(&self.config.config_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok());
+        // BUG-20261221-028：read_config_string 剥 BOM（裸读时记事本 BOM →
+        // None → 显式 security.enabled 被无视，resolver 落默认值）。
+        let security_raw: Option<serde_json::Value> = read_security_raw(&self.config.config_path);
         if nemesis_config::resolve_security_enabled_raw(security_raw.as_ref()) {
             enabled.enable(Component::Security);
             info!(
@@ -1582,6 +1581,14 @@ impl BotService {
             state, err
         );
     }
+}
+
+/// 读 config.json 原始 JSON 供安全组件门裁决（read_config_string 剥 BOM；
+/// 坏文件 = None）。BUG-20261221-028：裸读时记事本 BOM → None → 显式
+/// `security.enabled` 被无视，resolver 落默认值。
+fn read_security_raw(config_path: &std::path::Path) -> Option<serde_json::Value> {
+    let raw = nemesis_utils::fsutil::read_config_string(config_path).ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 // ---------------------------------------------------------------------------

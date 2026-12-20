@@ -765,10 +765,10 @@ pub(crate) async fn init_services(
                             } else {
                                 "periodic"
                             };
-                            let raw = std::fs::read_to_string(&b_cfg_path)
-                                .ok()
-                                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                                .unwrap_or(serde_json::Value::Null);
+                            // BUG-20261221-028：read_config_string 剥 BOM
+                            //（裸读时记事本 BOM → Null → 基线配置静默丢；
+                            // 同函数 :859 read_from 漏斗臂同源纪律）。
+                            let raw = read_baseline_raw(&b_cfg_path);
                             #[cfg(feature = "sandbox")]
                             let probe: Option<
                                 Box<nemesis_security::baseline::SandboxProbe>,
@@ -1310,6 +1310,19 @@ pub(crate) async fn init_services(
         real_port,
         internal_cmd_rx,
     })
+}
+
+/// 读 config.json 原始 JSON 供 baseline 配置（read_config_string 剥 BOM；
+/// 坏文件 = Null 维持原降级语义）。BUG-20261221-028：裸读时记事本 BOM →
+/// Null → 基线配置静默丢，同函数 BehaviorBaselineConfig::read_from
+/// 漏斗臂同源纪律。cfg 同消费点（:660 all(security, compliance) 块——
+/// compliance 默认关，缺闸 = 默认构建 dead_code）。
+#[cfg(all(feature = "security", feature = "compliance"))]
+fn read_baseline_raw(config_path: &std::path::Path) -> serde_json::Value {
+    nemesis_utils::fsutil::read_config_string(config_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or(serde_json::Value::Null)
 }
 
 #[cfg(test)]
