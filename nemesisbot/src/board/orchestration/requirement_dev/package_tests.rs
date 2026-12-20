@@ -471,3 +471,78 @@ fn run_package_command_env_sanitized_secret_namespace_stripped() {
         );
     }
 }
+
+/// BUG-20261221-025 回归锁：persist_manifest 写盘失败必须如实返回 false——
+/// 旧形态 `let _ = std::fs::write` 静默吞错，出包评论无条件宣称「清单已落盘」。
+/// 失败注入：项目路径本身是普通文件 → helper 的 docs/ 子目录 mkdir 必败。
+#[test]
+fn persist_manifest_write_failure_returns_false() {
+    let (dir, deps) = make_test_deps();
+    let fake_proj = dir.path().join("not-a-dir");
+    std::fs::write(&fake_proj, b"plain file blocks subdirectory mkdir").expect("blocker file");
+    let manifest = PackageManifest {
+        project_id: 991,
+        skipped: true,
+        skip_reason: Some("test".to_string()),
+        script_source: None,
+        command: None,
+        working_dir: Some(fake_proj.to_string_lossy().to_string()),
+        exit_code: 0,
+        artifacts: Vec::new(),
+        commit_sha: None,
+        created_at_ms: 0,
+    };
+    let ok = persist_manifest(&deps, &fake_proj, 1, &manifest);
+    assert!(!ok, "写盘失败必须返回 false，不得静默吞错");
+}
+
+/// BUG-20261221-025 回归锁（成功臂契约）：出包成功时清单原子在盘可解析，
+/// 且步骤 6 载体单（缺席回落伞单）评论如实携带「清单已落盘」断言——
+/// 评论断言与盘上真相绑定（写失败臂为 ⚠ 注记，失败分支由
+/// persist_manifest_write_failure_returns_false 锁定）。
+#[test]
+fn package_stage_success_comment_claims_manifest_on_disk() {
+    let (dir, deps) = make_test_deps();
+    let (proj, proj_dir) = create_req_project(&deps, dir.path());
+
+    let plan_path = proj_dir.join(PLAN_DOC_REL_PATH);
+    std::fs::create_dir_all(plan_path.parent().unwrap()).expect("mkdir docs");
+    std::fs::write(&plan_path, "## 打包脚本\n```sh\necho pkg-r6458\n```\n").expect("plan");
+
+    let outcome = run_package_stage_with_runner(&deps, proj.id, None, |wd, _cmd| {
+        let dist = wd.join("dist");
+        std::fs::create_dir_all(&dist).expect("mkdir dist");
+        std::fs::write(dist.join("app.bin"), b"payload-r6458").expect("write artifact");
+        Ok(CommandRunOutput {
+            exit_code: 0,
+            stdout: "ARTIFACT: dist/app.bin\n".to_string(),
+            stderr: String::new(),
+            timed_out: false,
+        })
+    })
+    .expect("package ok");
+    assert!(matches!(outcome, PackageOutcome::Succeeded(_)));
+
+    // 清单在盘且 serde 往返可解析（原子写落盘字节完整）。
+    let raw = std::fs::read_to_string(proj_dir.join(PACKAGE_MANIFEST_REL_PATH))
+        .expect("manifest on disk");
+    serde_json::from_str::<PackageManifest>(&raw).expect("manifest parses");
+
+    // 项目内全部载体单评论扫描：必须有一条如实断言「清单已落盘」。
+    let issues = deps
+        .store
+        .list_issues(&IssueFilter {
+            project_id: Some(proj.id),
+            ..Default::default()
+        })
+        .expect("list issues");
+    assert!(
+        issues.iter().any(|i| deps
+            .store
+            .list_comments(i.id)
+            .unwrap_or_default()
+            .iter()
+            .any(|c| c.content.contains("清单已落盘"))),
+        "成功臂评论必须如实断言清单已落盘"
+    );
+}

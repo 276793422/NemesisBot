@@ -814,20 +814,36 @@ fn register_verified_artifacts(
 }
 
 /// 将清单 JSON 落盘到 `<project_dir>/docs/package_manifest.json`，并同步登记到 `board/assets/`。
+/// 返回清单文件是否真实落盘（BUG-20261221-025：出包评论的「清单已落盘」
+/// 断言以真实写盘结果为准；序列化/写盘失败 warn 留痕不再静默吞掉）。
 fn persist_manifest(
     deps: &BoardReviewDeps,
     project_dir: &Path,
     umbrella_id: i64,
     manifest: &PackageManifest,
-) {
+) -> bool {
     let Ok(pretty) = serde_json::to_string_pretty(manifest) else {
-        return;
+        warn!(
+            "[ReqDev] 项目 {} 清单序列化失败，清单未落盘",
+            manifest.project_id
+        );
+        return false;
     };
     let manifest_path = project_dir.join(PACKAGE_MANIFEST_REL_PATH);
-    if let Some(parent) = manifest_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    // BUG-20261221-025：清单走原子写（tmp+sync+rename，失败清理）——
+    // 半截清单 = 后续验证/档案环节的证据面静默损坏。
+    if let Err(e) = nemesis_utils::write_file_atomic(
+        &manifest_path.to_string_lossy(),
+        format!("{pretty}\n").as_bytes(),
+        0o600,
+    ) {
+        warn!(
+            "[ReqDev] 项目 {} 清单落盘失败（{}）：{e}",
+            manifest.project_id,
+            manifest_path.display()
+        );
+        return false;
     }
-    let _ = std::fs::write(&manifest_path, format!("{pretty}\n"));
 
     let assets_dir = deps.workspace.join("board").join("assets");
     if std::fs::create_dir_all(&assets_dir).is_ok() {
@@ -843,9 +859,15 @@ fn persist_manifest(
                     sha256: sha,
                     size: pretty.len() as i64,
                 });
+            } else {
+                warn!(
+                    "[ReqDev] 项目 {} 清单副本登记 board/assets 失败（索引缺条，主清单不受影响）",
+                    manifest.project_id
+                );
             }
         }
     }
+    true
 }
 
 /// 仅对「独立于主 workspace 的项目目录」执行封存提交（严禁对主 workspace `git add -A`）。
@@ -1016,7 +1038,15 @@ where
                             commit_sha: commit_sha.clone(),
                             created_at_ms: now_ms,
                         };
-                        persist_manifest(deps, &project_dir, umbrella.id, &manifest);
+                        // BUG-20261221-025：评论的「清单已落盘」断言以真实
+                        // 写盘结果为准，失败臂诚实注记不再无条件宣称。
+                        let manifest_written =
+                            persist_manifest(deps, &project_dir, umbrella.id, &manifest);
+                        let manifest_note = if manifest_written {
+                            format!("清单已落盘 `{PACKAGE_MANIFEST_REL_PATH}`")
+                        } else {
+                            "⚠ 清单落盘失败（详情见网关日志），出包产物在但清单证据缺失".to_string()
+                        };
 
                         let art_summary = if artifacts.is_empty() {
                             "命令退出码 0（未显式声明独立制品文件）".to_string()
@@ -1043,7 +1073,7 @@ where
                             author: system,
                             content: format!(
                                 "📦 步骤 6/8（验证构建）出包成功（来源：{}，命令：`{}`，第 {attempt} 次尝试）。\n{}\
-                                 {sha_line}\n清单已落盘 `{PACKAGE_MANIFEST_REL_PATH}`。",
+                                 {sha_line}\n{manifest_note}。",
                                 resolved.source.label(),
                                 resolved.command,
                                 art_summary
