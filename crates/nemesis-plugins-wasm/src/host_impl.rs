@@ -399,7 +399,9 @@ pub(crate) fn read_workspace_rel(
     let cfg_hit = cfg_face.is_some_and(|c| {
         let s = c.as_os_str().to_string_lossy();
         if cfg!(windows) {
-            s.trim_end_matches(['.', ' '])
+            // BUG-20261220-014 横向收口：Win32 尾点/尾空格归一走
+            // nemesis-path 单一真相源（单组件字符串上行为与裸 trim 一致）。
+            nemesis_path::paths::normalize_win32_trailing_components(&s)
                 .eq_ignore_ascii_case("config")
         } else {
             s == "config"

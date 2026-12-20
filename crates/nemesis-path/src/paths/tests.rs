@@ -3416,3 +3416,62 @@ fn is_controlled_home_id_accepts_uuid_simple_only() {
     assert!(!is_controlled_home_id(&"a".repeat(31)), "长度不足拒绝");
     assert!(!is_controlled_home_id("../evil"), "路径注入拒绝");
 }
+
+// BUG-20261220-014：Win32 守卫比较归一（尾部点/空格逐组件剥）。
+#[test]
+fn normalize_win32_trailing_components_strips_per_component() {
+    assert_eq!(
+        normalize_win32_trailing_components(r"C:\ws\config\config.json."),
+        r"C:\ws\config\config.json"
+    );
+    assert_eq!(
+        normalize_win32_trailing_components(r"C:\ws\logs.\auth.log"),
+        r"C:\ws\logs\auth.log"
+    );
+    assert_eq!(
+        normalize_win32_trailing_components(r"C:\ws\repo\.git.\hooks\pre-commit"),
+        r"C:\ws\repo\.git\hooks\pre-commit"
+    );
+    // 尾空格同剥（CreateFileW 同规则）
+    assert_eq!(
+        normalize_win32_trailing_components(r"C:\ws\config\config.json "),
+        r"C:\ws\config\config.json"
+    );
+    assert_eq!(
+        normalize_win32_trailing_components(r"C:\ws\config \x.json"),
+        r"C:\ws\config\x.json"
+    );
+    // 正常路径恒等（无尾部点/空格不误动）
+    assert_eq!(
+        normalize_win32_trailing_components(r"C:\ws\config.json.bak"),
+        r"C:\ws\config.json.bak"
+    );
+    assert_eq!(
+        normalize_win32_trailing_components(r"C:\ws\logs\auth.log"),
+        r"C:\ws\logs\auth.log"
+    );
+    // 纯点/空格组件原样保留（探针实证 NotFound 非向量；`..` 出栈语义不破坏）
+    assert_eq!(
+        normalize_win32_trailing_components(r"C:\ws\..\x"),
+        r"C:\ws\..\x"
+    );
+    assert_eq!(
+        normalize_win32_trailing_components(r"C:\ws\...\x"),
+        r"C:\ws\...\x"
+    );
+    assert_eq!(
+        normalize_win32_trailing_components(r"C:\ws\ \x"),
+        r"C:\ws\ \x"
+    );
+    // 混合分隔符（goals fence 调用点传 `/` 形态）——join 恒 `\`（fence
+    // 侧自做 replace('\\', "/") 归一，双形态都进得了 head 折叠）
+    assert_eq!(
+        normalize_win32_trailing_components("goals./G1.goal.md"),
+        r"goals\G1.goal.md"
+    );
+    // UNC 前导空组件在 split/join 往返中保持
+    assert_eq!(
+        normalize_win32_trailing_components(r"\\srv\share\dir.\f"),
+        r"\\srv\share\dir\f"
+    );
+}

@@ -449,7 +449,13 @@ pub fn validate_workspace_path(
                 Some(std::path::Component::Normal(name)) => {
                     #[cfg(windows)]
                     {
-                        name.to_string_lossy().eq_ignore_ascii_case("logs")
+                        // BUG-20261220-014：先逐组件剥尾部点/空格再折叠——
+                        // 缺席窗词法尾巴保留 `logs.` 变体，OS 打开归一落
+                        // `logs\` 审计面，折叠比对被绕过。
+                        nemesis_path::paths::normalize_win32_trailing_components(
+                            &name.to_string_lossy(),
+                        )
+                        .eq_ignore_ascii_case("logs")
                     }
                     #[cfg(not(windows))]
                     {
@@ -478,10 +484,17 @@ pub fn validate_workspace_path(
     {
         let resolved_guard = canonicalize_for_compare(&canonical);
         let ws_guard = canonicalize_for_compare(&boundary.root);
-        if let Ok(rel) = resolved_guard.strip_prefix(&ws_guard)
-            && let Some(reason) = guard(&rel.to_string_lossy().replace('\\', "/"))
-        {
-            return Err(reason);
+        if let Ok(rel) = resolved_guard.strip_prefix(&ws_guard) {
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            // BUG-20261220-014：Windows 先逐组件剥尾部点/空格再进 fence——
+            // `goals./G1.goal.md` 首组件形态不中 head 折叠，OS 归一后落
+            // goals 树（人配目标 = 评估单一真相源）；非 Windows 点敏感是
+            // 真不同目录，原样传入不过匹配。
+            #[cfg(windows)]
+            let rel_s = nemesis_path::paths::normalize_win32_trailing_components(&rel_s);
+            if let Some(reason) = guard(&rel_s) {
+                return Err(reason);
+            }
         }
     }
     // 实例治理配置树保护（BUG-20261213-049）：写删族落 `config/` 子树 =
@@ -499,7 +512,12 @@ pub fn validate_workspace_path(
                 Some(std::path::Component::Normal(name)) => {
                     #[cfg(windows)]
                     {
-                        name.to_string_lossy().eq_ignore_ascii_case("config")
+                        // BUG-20261220-014：同 logs 闸——`config.` 变体
+                        // 缺席窗落 `config\` 治理面，剥尾后比对。
+                        nemesis_path::paths::normalize_win32_trailing_components(
+                            &name.to_string_lossy(),
+                        )
+                        .eq_ignore_ascii_case("config")
                     }
                     #[cfg(not(windows))]
                     {
@@ -532,11 +550,16 @@ pub fn validate_workspace_path(
         // BUG-20261220-004：Windows 折叠比对（NTFS 大小写不敏感——文件缺席
         // 窗口词法尾巴保留输入大小写，精确等值被 CONFIG.JSON 变体绕过，写出
         // 即 overlay 本体）；Linux/macOS 大小写敏感=两个真不同文件，精确比
-        // 对不误伤。
+        // 对不误伤。BUG-20261220-014：折叠前逐组件剥尾部点/空格——overlay
+        // 惰性物化缺席窗 `config.json.` 词法不等值，OS 归一落 overlay 本体。
         let hits_overlay = if cfg!(windows) {
-            resolved_guard
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&resolved_overlay.to_string_lossy())
+            let guard_norm = nemesis_path::paths::normalize_win32_trailing_components(
+                &resolved_guard.to_string_lossy(),
+            );
+            let overlay_norm = nemesis_path::paths::normalize_win32_trailing_components(
+                &resolved_overlay.to_string_lossy(),
+            );
+            guard_norm.eq_ignore_ascii_case(&overlay_norm)
         } else {
             resolved_guard == resolved_overlay
         };
@@ -572,7 +595,13 @@ pub fn validate_workspace_path(
             std::path::Component::Normal(name) => {
                 #[cfg(windows)]
                 {
-                    name.to_string_lossy().eq_ignore_ascii_case(".git")
+                    // BUG-20261220-014：`.git.` 变体（git init 前缺席窗）
+                    // OS 归一落真 `.git`——hooks 预置 = 首次 commit 任意
+                    // 命令执行；剥尾后比对。
+                    nemesis_path::paths::normalize_win32_trailing_components(
+                        &name.to_string_lossy(),
+                    )
+                    .eq_ignore_ascii_case(".git")
                 }
                 #[cfg(not(windows))]
                 {

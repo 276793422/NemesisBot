@@ -1263,6 +1263,28 @@ fn strip_verbatim(p: PathBuf) -> PathBuf {
     }
 }
 
+/// Win32 守卫比较归一（BUG-20261220-014）：按 `\`/`/` 切组件，非纯点/空格
+/// 组件剥掉尾部 `.` 与空格后以 `\` 重连。Windows 文件 API 打开路径时逐组
+/// 件剥尾部点/空格——`config.json.` 的真实落点是 `config.json`、`logs.\x`
+/// 落 `logs\x`；守卫按词法形态比对即被变体绕过（BUG-20261220-004 大小写
+/// 类的首写窗伴生缺口：缺席窗口 canonicalize 失败走「存在祖先 + 词法尾
+/// 巴」，尾巴保留变体形态）。纯点/空格组件（`..`/`.`/`...`）原样保留：
+/// 探针实证其打开即 NotFound（归一成空组件后不可达，非重定向向量），保守
+/// 不动避免破坏 `..` 出栈语义。仅 Windows 路径语义——非 Windows 点/空格
+/// 敏感，变体是真不同路径，调用方须在 cfg(windows) 分支内使用。
+pub fn normalize_win32_trailing_components(s: &str) -> String {
+    s.split(['\\', '/'])
+        .map(|c| {
+            if c.bytes().all(|b| b == b'.' || b == b' ') {
+                c
+            } else {
+                c.trim_end_matches(['.', ' '])
+            }
+        })
+        .collect::<Vec<&str>>()
+        .join("\\")
+}
+
 /// 词法规范化（不碰文件系统）：消掉 `.`，解析掉能解析的 `..`；
 /// 根部的 `..` 保留（向上逃逸留在路径里，前缀判断自然不命中）。
 /// 组件重建的天然产物：分隔符统一为平台原生形态（Windows 下混合
