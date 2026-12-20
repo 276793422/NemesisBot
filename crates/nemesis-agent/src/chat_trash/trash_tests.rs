@@ -1371,7 +1371,10 @@ fn tree_trash_captures_flat_jsonl_residue_and_restores() {
 /// 重试收敛；旧顺序（jsonl 先移）同一失败形态 = 对话主体已离开
 /// session_logs，调用方拿到不可行动的误报（sessions.list 永无重试路径），
 /// 且删除级联被跳过后 cron 按排程复活空会话僵尸。Windows 形态（share_mode
-/// 锁；Linux 编译期消失）。续作断言：解锁后重试成功 = 最终一致。
+/// 锁；Linux 编译期消失）。BUG-20261220-012 改判：失败 = 整体回滚——先行的
+/// boundary/todo 回原位、新建条目清除、Err 说明已回滚可重试（旧断言把
+/// 「boundary 留在条目 = 会话被摘走 sidecar」钉成契约）；解锁后重试收敛为
+/// 单份完整条目。
 #[cfg(windows)]
 #[test]
 fn trash_meta_locked_err_keeps_jsonl_in_session_logs() {
@@ -1392,6 +1395,7 @@ fn trash_meta_locked_err_keeps_jsonl_in_session_logs() {
         .unwrap();
 
     let err = trash_chat_log_in(&t.loc, &key, "single").unwrap_err();
+    drop(lock);
     assert!(
         t.loc.log_path(&key).exists(),
         "jsonl 必须未动（会话可见可重试）: err={err}"
@@ -1401,27 +1405,51 @@ fn trash_meta_locked_err_keeps_jsonl_in_session_logs() {
         "锁着的 meta 未移走: err={err}"
     );
     assert!(
-        !t.loc.boundary_path(&key).exists(),
-        "次要件先行：boundary 已在 meta 失败前移入条目"
+        t.loc.boundary_path(&key).is_file() && t.loc.todo_path(&key).is_file(),
+        "BUG-20261220-012：先行的 boundary/todo 回滚回原位（会话不被摘走 sidecar）: err={err}"
     );
-    drop(lock);
+    let leftovers: Vec<PathBuf> = std::fs::read_dir(t.loc.trash_root())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "BUG-20261220-012：回滚成功 = 本次新建的条目清除（不得留无清单孤儿）: {leftovers:?}"
+    );
+    assert!(
+        err.contains("已回滚") && !err.contains("回滚未成"),
+        "Err 说明已回滚可重试: {err}"
+    );
 
-    // 解锁后重试 = 可重试收敛（最终一致）：jsonl 移走、条目清单落位。
+    // 解锁后重试 = 可重试收敛：单份完整条目（四件套 + 清单）、原位清空。
     let entry2 = trash_chat_log_in(&t.loc, &key, "single")
         .expect("重试须成功")
         .expect("四件套在场的会话须产出条目");
+    let ed2 = t.entry_dir(&entry2);
+    for f in [
+        "chat.jsonl",
+        "meta.json",
+        "boundary.jsonl",
+        "todo.json",
+        "trash.json",
+    ] {
+        assert!(ed2.join(f).is_file(), "重试后 {f} 入条目（单份完整条目）");
+    }
     assert!(
-        t.entry_dir(&entry2).join("chat.jsonl").is_file(),
-        "重试后 jsonl 入条目"
+        !t.loc.log_path(&key).exists()
+            && !t.loc.meta_path(&key).exists()
+            && !t.loc.boundary_path(&key).exists()
+            && !t.loc.todo_path(&key).exists(),
+        "重试后四件套离开原位"
     );
-    assert!(
-        t.entry_dir(&entry2).join("trash.json").is_file(),
-        "重试后清单落位"
-    );
-    assert!(
-        !t.loc.log_path(&key).exists(),
-        "重试后 jsonl 离开 session_logs"
-    );
+    let entries = std::fs::read_dir(t.loc.trash_root())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .count();
+    assert_eq!(entries, 1, "同键只有一份条目");
 }
 
 // =========================================================================
@@ -2774,6 +2802,53 @@ fn tree_delete_retry_resumes_stranded_entry_in_place() {
     assert!(!ed.exists(), "条目清掉");
 }
 
+/// BUG-20261220-012 回归（删除面，Windows 形态）：滞留条目内遗留的恢复
+/// 标记作废不了（被持久句柄锁卡死）——续作诚实拒绝、材料不动。旧实现吞掉
+/// 删除失败照常续作：标记滞留在已完成条目内，后续恢复把它当「自己的
+/// 半成品」跳过冲突检测。解锁后重试收敛。
+#[cfg(windows)]
+#[test]
+fn tree_delete_resume_refuses_when_stale_marker_undeletable() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let t = TempTrash::new("tree-retry-marker-locked");
+    let (key, hid) = make_tree_session(&t, "treemarker", "标记锁", Some("project"));
+    let entry = plant_stranded_tree_entry(&t, &key, &hid, Some("project"), 1_700_000_000_000);
+    let ed = t.entry_dir(&entry);
+    std::fs::write(ed.join(RESTORE_MARKER_FILE), "{\"target_key\":\"x\"}").unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // 拒 WRITE|DELETE → 删除穿满重试窗口必败
+        .open(ed.join(RESTORE_MARKER_FILE))
+        .unwrap();
+
+    let err = trash_chat_log_in(&t.loc, &key, "single").unwrap_err();
+    drop(lock);
+    assert!(
+        err.contains("恢复标记"),
+        "作废不了 = 不续作，点名恢复标记: {err}"
+    );
+    assert!(
+        ed.join(RESTORE_MARKER_FILE).is_file() && ed.join("trash.json").is_file(),
+        "条目原样（标记仍在）"
+    );
+    assert!(!ed.join("meta.json").exists(), "续作未开始：锚 meta 未进站");
+    assert!(t.loc.meta_path(&key).is_file(), "锚 meta 原样在键");
+    let entries = std::fs::read_dir(t.loc.trash_root())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .count();
+    assert_eq!(entries, 1, "拒绝不另开条目");
+
+    let out = trash_chat_log_in(&t.loc, &key, "single").unwrap().unwrap();
+    assert_eq!(out, entry, "解锁后续作同一滞留条目");
+    assert!(!ed.join(RESTORE_MARKER_FILE).exists(), "恢复标记作废");
+    assert!(ed.join("meta.json").is_file(), "锚 meta 最后进站");
+    let r = trash_restore_in(&t.loc, &entry, None).expect("恢复");
+    assert_eq!(r["restored"], serde_json::json!(key));
+    assert!(!ed.exists(), "条目清掉");
+}
+
 /// BUG-20261219-029 回归（删除面）：滞留期间原位有新写入（两侧并存）——
 /// 重试删除诚实拒绝不覆盖；条目、原位新数据、锚 meta 全部原样。
 #[test]
@@ -2839,3 +2914,10 @@ fn tree_restore_stranded_entry_refuses_rename_and_divergence() {
     assert!(t.loc.meta_path(&key).is_file(), "锚 meta 原样在键");
     assert!(ed.exists(), "条目保留");
 }
+
+// BUG-20261220-012：平面形态软删事务的失败收口（回滚 / 滞留续作 / 滞留
+// 条目恢复）。子模块复用本文件的夹具。
+mod flat_txn_tests;
+
+// BUG-20261220-013：恢复续作不得覆盖上次恢复失败之后目标键的新写入。
+mod restore_resume_tests;

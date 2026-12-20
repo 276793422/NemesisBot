@@ -1531,3 +1531,595 @@ async fn clear_cascades_wip_replay_todo_keeps_a3() {
     );
     nemesis_agent::chat_log::delete_chat_log(&key);
 }
+
+/// BUG-20261220-012 夹具（生产寻址面）：存量纯平面会话 + 删除事务中途滞留
+/// 的条目。会话经生产写面落位——平面 pending 先行 = 存量闸，append /
+/// boundary 全落平面位；meta 只带标题（锚未物化）。`into_entry` 列出的
+/// 材料搬进无清单条目 `{ms}_{safe}`（= 次要件搬走后失败的滞留形态）。
+/// 返回 (key, 条目名, 平面位探针)。
+struct FlatProbe {
+    jsonl: PathBuf,
+    pending: PathBuf,
+    boundary: PathBuf,
+    meta: PathBuf,
+    todo: PathBuf,
+}
+
+fn seed_flat_stranded(sid: &str, into_entry: &[&str]) -> (String, String, FlatProbe) {
+    let pm = nemesis_path::default_path_manager();
+    let ws = pm.workspace();
+    let key = key_of(sid);
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(&key);
+    let logs = pm.sessions_log_dir();
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut row = nemesis_types::channel::InboundMessage::user_ingress(
+        "web".to_string(),
+        "u".to_string(),
+        "c".to_string(),
+        "排队一".to_string(),
+    );
+    row.session_key = key.clone();
+    let pending = logs.join(format!("{safe}.pending"));
+    std::fs::write(
+        &pending,
+        format!("{}\n", serde_json::to_string(&row).unwrap()),
+    )
+    .unwrap();
+    nemesis_agent::chat_log::append_chat_log(&key, "user", "存量会话的话");
+    let jsonl = logs.join(format!("{safe}.jsonl"));
+    assert!(jsonl.is_file(), "夹具前提：存量闸 → append 落平面 jsonl");
+    nemesis_agent::chat_log::append_boundary_event(&key, "turn_end", "存量审计一条");
+    let boundary = pm.boundary_events_dir().join(format!("{safe}.jsonl"));
+    assert!(boundary.is_file(), "夹具前提：boundary 落平面位");
+    nemesis_agent::chat_log::write_session_meta_manual(&key, "存量标题");
+    let meta = logs.join(format!("{safe}.meta.json"));
+    let m = nemesis_agent::chat_log::read_session_meta_full(&key).unwrap();
+    assert!(
+        m.home_agent_id.is_none() && m.home_type.is_none(),
+        "夹具前提：存量纯平面会话（锚未物化）"
+    );
+    let todo = nemesis_path::session_todo_file_in_workspace(&ws, &key);
+    std::fs::create_dir_all(todo.parent().unwrap()).unwrap();
+    std::fs::write(&todo, "{\"items\":[\"存量待办\"]}").unwrap();
+    let entry_name = format!("1700000000000_{safe}");
+    let entry = nemesis_path::resolve_trash_sessions_dir_in_workspace(&ws).join(&entry_name);
+    if !into_entry.is_empty() {
+        std::fs::create_dir_all(&entry).unwrap();
+    }
+    for (name, src) in [
+        ("boundary.jsonl", &boundary),
+        ("meta.json", &meta),
+        ("todo.json", &todo),
+    ] {
+        if into_entry.contains(&name) {
+            std::fs::rename(src, entry.join(name)).unwrap();
+        }
+    }
+    (
+        key,
+        entry_name,
+        FlatProbe {
+            jsonl,
+            pending,
+            boundary,
+            meta,
+            todo,
+        },
+    )
+}
+
+/// BUG-20261220-012 回归（生产寻址面，平面形态滞留条目·删除续作）：上次
+/// 删除在 boundary/meta/todo 搬走后失败/崩溃——条目无清单、对话主体仍在
+/// 原键。旧实现重试删除另开条目（同键材料分居两份条目）。修复后：续作
+/// 同一条目、删除时刻沿用条目原时刻、清单标题取条目内 meta；随后的完整
+/// 条目恢复照常（存量会话按缺席定形 typed，材料一致落同一记录根）。
+#[tokio::test]
+async fn flat_stranded_entry_delete_resumes_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let ctx = make_ctx(&home);
+    let sid = "flatstrand1";
+    let (key, entry_name, p) =
+        seed_flat_stranded(sid, &["boundary.jsonl", "meta.json", "todo.json"]);
+
+    let out = run(
+        &ctx,
+        "delete",
+        Some(serde_json::json!({ "session_id": sid })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["trashed"], serde_json::Value::Bool(true));
+    assert_eq!(
+        out["trash_entry"],
+        serde_json::json!(entry_name),
+        "续作原条目，不另开"
+    );
+    let ws = nemesis_path::default_path_manager().workspace();
+    let entry = nemesis_path::resolve_trash_sessions_dir_in_workspace(&ws).join(&entry_name);
+    let mut names: Vec<String> = std::fs::read_dir(&entry)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "boundary.jsonl",
+            "chat.jsonl",
+            "meta.json",
+            "pending.sidecar",
+            "todo.json",
+            "trash.json",
+        ],
+        "续作 = 原位余下材料并入同一条目"
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(entry.join("trash.json")).unwrap()).unwrap();
+    assert_eq!(
+        manifest["deleted_at_ms"],
+        serde_json::json!(1_700_000_000_000u64)
+    );
+    assert_eq!(manifest["title"], serde_json::json!("存量标题"));
+    assert_eq!(manifest["tree"], serde_json::Value::Bool(false));
+    for at in [&p.jsonl, &p.pending, &p.boundary, &p.meta, &p.todo] {
+        assert!(!at.exists(), "原位零滞留: {}", at.display());
+    }
+
+    let rs = run(
+        &ctx,
+        "trash_restore",
+        Some(serde_json::json!({ "entry": entry_name })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rs["restored"], serde_json::json!(key));
+    assert!(nemesis_agent::chat_log::chat_log_exists(&key));
+    assert_eq!(
+        nemesis_agent::chat_log::session_pending_count(&key),
+        1,
+        "排队随完整条目回位"
+    );
+    assert_eq!(
+        nemesis_agent::chat_log::read_session_meta_full(&key)
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("存量标题"),
+        "标题随条目内 meta 回位"
+    );
+    let _ = nemesis_agent::chat_log::take_session_pending(&key);
+    nemesis_agent::chat_log::delete_chat_log(&key);
+}
+
+/// BUG-20261220-012 回归（生产寻址面，平面形态滞留条目·恢复 = 删除事务
+/// 的逆操作）：条目内材料回原键原位、原位材料不动；存量会话不被定形
+/// typed（平面位在场 = 记录根仍 GlobalFlat，续聊接着写同一份 jsonl）；条目
+/// 清除。旧实现把「原键对话主体在场」报 `conflict:true`（原键恢复永久
+/// 卡死）。生产定形闭包与单测注入面语义不同（`log_path` / `boundary_path`
+/// 内联定形会给无记录的键物化锚 meta），本用例钉生产行为。
+#[tokio::test]
+async fn flat_stranded_entry_restore_is_inverse_and_stays_flat() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let ctx = make_ctx(&home);
+    let sid = "flatstrand2";
+    let (key, entry_name, p) =
+        seed_flat_stranded(sid, &["boundary.jsonl", "meta.json", "todo.json"]);
+    let jsonl_before = std::fs::read(&p.jsonl).unwrap();
+
+    let rs = run(
+        &ctx,
+        "trash_restore",
+        Some(serde_json::json!({ "entry": entry_name })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rs["restored"], serde_json::json!(key));
+    assert_ne!(
+        rs.get("conflict"),
+        Some(&serde_json::Value::Bool(true)),
+        "原键恢复不得报冲突"
+    );
+    assert!(p.boundary.is_file(), "boundary 回原位");
+    assert!(
+        std::fs::read_to_string(&p.boundary)
+            .unwrap()
+            .contains("存量审计一条"),
+    );
+    assert_eq!(
+        std::fs::read_to_string(&p.todo).unwrap(),
+        "{\"items\":[\"存量待办\"]}",
+        "todo 回原位，内容不变"
+    );
+    assert_eq!(
+        std::fs::read(&p.jsonl).unwrap(),
+        jsonl_before,
+        "原位对话主体不动"
+    );
+    assert_eq!(nemesis_agent::chat_log::session_pending_count(&key), 1);
+    assert_eq!(
+        nemesis_agent::chat_log::read_session_meta_full(&key)
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("存量标题")
+    );
+    assert_eq!(
+        nemesis_agent::chat_log::resolve_session_record_root(&key),
+        nemesis_agent::chat_log::RecordRoot::GlobalFlat,
+        "恢复不定形：记录根仍是全局平面位"
+    );
+    let ws = nemesis_path::default_path_manager().workspace();
+    assert!(
+        !nemesis_path::resolve_trash_sessions_dir_in_workspace(&ws)
+            .join(&entry_name)
+            .exists(),
+        "恢复完成清条目"
+    );
+
+    // 恢复后继续用：续聊写在同一份 jsonl 之后（会话不分裂）。
+    nemesis_agent::chat_log::append_chat_log(&key, "user", "续聊一句");
+    let jsonl_after = std::fs::read(&p.jsonl).unwrap();
+    assert!(
+        jsonl_after.starts_with(&jsonl_before),
+        "续聊追加在存量正文之后"
+    );
+    assert!(String::from_utf8_lossy(&jsonl_after).contains("续聊一句"));
+    let rows = nemesis_agent::chat_log::read_chat_log(&key, 10, None).0;
+    let contents: Vec<String> = rows
+        .iter()
+        .map(|r| r["content"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(contents.iter().any(|c| c.contains("存量会话的话")));
+    assert!(contents.iter().any(|c| c.contains("续聊一句")));
+    let _ = nemesis_agent::chat_log::take_session_pending(&key);
+    nemesis_agent::chat_log::delete_chat_log(&key);
+}
+
+/// BUG-20261220-012 回归（生产寻址面，两侧并存诚实拒绝）：滞留期间原位有
+/// 同名材料的新写入（boundary 追加 = 会话照常使用的典型形态）——删除续作
+/// 与滞留条目恢复都不覆盖、不合并，拒绝并如实点名出路；盘上零变动。
+#[tokio::test]
+async fn flat_stranded_entry_both_sides_refuses_delete_and_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let ctx = make_ctx(&home);
+    let sid = "flatstrand3";
+    let (key, entry_name, p) = seed_flat_stranded(sid, &["boundary.jsonl", "meta.json"]);
+    nemesis_agent::chat_log::append_boundary_event(&key, "turn_end", "滞留后新审计");
+    assert!(p.boundary.is_file(), "夹具前提：新审计落回平面 boundary");
+    let boundary_origin = std::fs::read(&p.boundary).unwrap();
+    let jsonl_before = std::fs::read(&p.jsonl).unwrap();
+    let ws = nemesis_path::default_path_manager().workspace();
+    let entry = nemesis_path::resolve_trash_sessions_dir_in_workspace(&ws).join(&entry_name);
+    let boundary_entry = std::fs::read(entry.join("boundary.jsonl")).unwrap();
+
+    let err = run(
+        &ctx,
+        "delete",
+        Some(serde_json::json!({ "session_id": sid })),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains(&entry_name)
+            && err.contains("两侧并存")
+            && err.contains("boundary.jsonl")
+            && err.contains("恢复")
+            && err.contains("清除"),
+        "删除续作拒绝并点名两条出路: {err}"
+    );
+    assert!(
+        err.contains("清空原位"),
+        "恢复侧同样拒绝并存材料，出路须如实: {err}"
+    );
+    let err2 = run(
+        &ctx,
+        "trash_restore",
+        Some(serde_json::json!({ "entry": entry_name })),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err2.contains("两侧并存") && err2.contains("boundary.jsonl"),
+        "滞留条目恢复拒绝并存材料: {err2}"
+    );
+
+    // 盘上零变动：两侧各自原样，条目保留。
+    assert_eq!(std::fs::read(&p.boundary).unwrap(), boundary_origin);
+    assert_eq!(std::fs::read(&p.jsonl).unwrap(), jsonl_before);
+    assert_eq!(
+        std::fs::read(entry.join("boundary.jsonl")).unwrap(),
+        boundary_entry
+    );
+    assert!(entry.join("meta.json").is_file());
+    assert!(!p.meta.exists());
+    let _ = nemesis_agent::chat_log::take_session_pending(&key);
+    nemesis_agent::chat_log::delete_chat_log(&key);
+}
+
+/// BUG-20261220-012 回归（生产寻址面·回滚）：次要件搬移失败（todo 被外部
+/// 句柄不带共享删除打开——rename 穿过重试窗口恒败）→ 已进条目的 boundary
+/// / meta / 排队回位，对话主体未动，回收站不留条目，会话照常可见。旧实现
+/// 无回滚：boundary/meta 遗留无清单条目内，会话报错看似未删实则侧件丢失。
+#[cfg(windows)]
+#[tokio::test]
+async fn flat_delete_sidecar_move_failure_rolls_back_on_production_paths() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let ctx = make_ctx(&home);
+    let sid = "flatstrand4";
+    let (key, _entry_name, p) = seed_flat_stranded(sid, &[]);
+    let jsonl_before = std::fs::read(&p.jsonl).unwrap();
+    let boundary_before = std::fs::read(&p.boundary).unwrap();
+    let meta_before = std::fs::read(&p.meta).unwrap();
+    let pending_before = std::fs::read(&p.pending).unwrap();
+    // share_mode = FILE_SHARE_READ：无 FILE_SHARE_DELETE → rename/delete 恒败。
+    let hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&p.todo)
+        .unwrap();
+
+    let err = run(
+        &ctx,
+        "delete",
+        Some(serde_json::json!({ "session_id": sid })),
+    )
+    .await
+    .unwrap_err();
+    drop(hold);
+    assert!(
+        err.contains("已回滚") && !err.contains("回滚未成"),
+        "错误文案说明已回滚可重试: {err}"
+    );
+
+    // 会话回到删除前：五件原位、字节不变。
+    assert_eq!(std::fs::read(&p.boundary).unwrap(), boundary_before);
+    assert_eq!(std::fs::read(&p.meta).unwrap(), meta_before);
+    assert_eq!(std::fs::read(&p.pending).unwrap(), pending_before);
+    assert_eq!(std::fs::read(&p.jsonl).unwrap(), jsonl_before);
+    assert!(p.todo.is_file());
+    assert!(nemesis_agent::chat_log::chat_log_exists(&key));
+    assert_eq!(nemesis_agent::chat_log::session_pending_count(&key), 1);
+    let ws = nemesis_path::default_path_manager().workspace();
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(&key);
+    let trash_root = nemesis_path::resolve_trash_sessions_dir_in_workspace(&ws);
+    let leftovers: Vec<String> = std::fs::read_dir(&trash_root)
+        .map(|it| {
+            it.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains(&safe))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "回滚成 = 回收站不留条目: {leftovers:?}"
+    );
+
+    // 句柄释放后重试删除 = 正常新事务。
+    let out = run(
+        &ctx,
+        "delete",
+        Some(serde_json::json!({ "session_id": sid })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["trashed"], serde_json::Value::Bool(true));
+    assert!(!p.jsonl.exists() && !p.todo.exists(), "重试删除成功");
+    let entry = nemesis_path::resolve_trash_sessions_dir_in_workspace(&ws)
+        .join(out["trash_entry"].as_str().unwrap());
+    assert!(entry.join("trash.json").is_file());
+    nemesis_agent::chat_log::delete_chat_log(&key);
+}
+
+/// BUG-20261220-013 回归（生产寻址面·恢复续作覆盖）：首次恢复在 chat 搬移
+/// 处失败（条目 chat.jsonl 被外部句柄不带共享删除打开——rename 穿过重试
+/// 窗口恒败；meta/定形已过 = 会话重新可见），此后生产写入（append 走
+/// 记录根，落 typed home）继续发生；续作恢复必须拒绝而不是把条目内旧
+/// 副本 rename 到新写入上还报成功。拒绝后按文案路径①清空目标位副本 →
+/// 重试完成、条目清除、旧史回位、失败后新写入按「以条目为准」被丢弃。
+#[cfg(windows)]
+#[tokio::test]
+async fn flat_restore_resume_refuses_post_failure_writes_on_production_paths() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let ctx = make_ctx(&home);
+    let sid = "flatresume1";
+    let (key, _entry_name, p) = seed_flat_stranded(sid, &[]);
+
+    let out = run(
+        &ctx,
+        "delete",
+        Some(serde_json::json!({ "session_id": sid })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let entry_name = out["trash_entry"].as_str().unwrap().to_string();
+    let ws = nemesis_path::default_path_manager().workspace();
+    let entry = nemesis_path::resolve_trash_sessions_dir_in_workspace(&ws).join(&entry_name);
+    // share_mode = FILE_SHARE_READ：无 FILE_SHARE_DELETE → rename 恒败。
+    let hold = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(entry.join("chat.jsonl"))
+        .unwrap();
+    let err = run(
+        &ctx,
+        "trash_restore",
+        Some(serde_json::json!({ "entry": entry_name })),
+    )
+    .await
+    .unwrap_err();
+    drop(hold);
+    assert!(
+        entry.join("restore-in-progress.json").is_file()
+            && entry.join("chat.jsonl").is_file()
+            && !p.jsonl.exists(),
+        "半途失败形态：条目留标记 + chat 未回位: {err}"
+    );
+
+    // 失败后生产写入继续（锚已定形 → 记录根 = typed home）。
+    nemesis_agent::chat_log::append_chat_log(&key, "user", "失败后新聊的一句");
+    let home_dir = match nemesis_agent::chat_log::resolve_session_record_root(&key) {
+        nemesis_agent::chat_log::RecordRoot::SessionHome(h) => h,
+        other => panic!("夹具前提：失败后写入落 typed home，实得 {:?}", other),
+    };
+    let home_chat = home_dir.join(nemesis_path::TYPED_HOME_CHAT_LOG);
+    let new_rows_before = std::fs::read(&home_chat).unwrap();
+    let entry_before = entry_file_names(&entry);
+
+    let err = run(
+        &ctx,
+        "trash_restore",
+        Some(serde_json::json!({ "entry": entry_name })),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("两侧并存") && err.contains("chat.jsonl"),
+        "续作须拒绝并点名并存材料: {err}"
+    );
+    assert_eq!(entry_file_names(&entry), entry_before, "拒绝不碰条目");
+    assert_eq!(
+        std::fs::read(&home_chat).unwrap(),
+        new_rows_before,
+        "拒绝不碰失败后新写入"
+    );
+
+    // 文案路径①：备份并清空目标位这几件 → 重试完成（以条目为准）。
+    for name in [
+        "chat_log.jsonl",
+        "boundary.jsonl",
+        "replay.jsonl",
+        "wip.jsonl",
+    ] {
+        let f = home_dir.join(name);
+        if f.is_file() {
+            std::fs::remove_file(&f).unwrap();
+        }
+    }
+    let rs = run(
+        &ctx,
+        "trash_restore",
+        Some(serde_json::json!({ "entry": entry_name })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rs["restored"], serde_json::json!(key));
+    assert!(!entry.exists(), "续作完成 = 条目清除");
+    let restored = std::fs::read(&home_chat).unwrap();
+    let restored_text = String::from_utf8_lossy(&restored);
+    assert!(restored_text.contains("存量会话的话"), "旧史回位");
+    assert!(
+        !restored_text.contains("失败后新聊的一句"),
+        "路径①语义 = 丢弃失败后新写入"
+    );
+    let _ = nemesis_agent::chat_log::take_session_pending(&key);
+    nemesis_agent::chat_log::delete_chat_log(&key);
+}
+
+/// BUG-20261220-013 回归（跨平台·续作两侧并存检测，生产双根读谓词）：
+/// 手工摆半途失败态（条目完整 + 恢复标记），生产写入定形 typed home 后
+/// 续作必须拒绝（条目内旧副本 ∥ 记录根新写入）；路径②清除条目 = 在世
+/// 会话（含失败后新写入）不受影响。单元注入面 `record_home_of` 恒 None
+/// 钉不到这族——生产闭包回归钉在此。
+#[tokio::test]
+async fn flat_restore_resume_refuses_shaped_home_cross_platform() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let ctx = make_ctx(&home);
+    let sid = "flatresume2";
+    let (key, _entry_name, _p) = seed_flat_stranded(sid, &[]);
+
+    let out = run(
+        &ctx,
+        "delete",
+        Some(serde_json::json!({ "session_id": sid })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let entry_name = out["trash_entry"].as_str().unwrap().to_string();
+    let ws = nemesis_path::default_path_manager().workspace();
+    let entry = nemesis_path::resolve_trash_sessions_dir_in_workspace(&ws).join(&entry_name);
+    std::fs::write(
+        entry.join("restore-in-progress.json"),
+        format!("{{\"target_key\":\"{key}\"}}"),
+    )
+    .unwrap();
+
+    // 失败后生产写入定形 typed home。
+    nemesis_agent::chat_log::append_chat_log(&key, "user", "失败后新聊的一句");
+    let home_dir = match nemesis_agent::chat_log::resolve_session_record_root(&key) {
+        nemesis_agent::chat_log::RecordRoot::SessionHome(h) => h,
+        other => panic!("夹具前提：失败后写入落 typed home，实得 {:?}", other),
+    };
+    let home_chat = home_dir.join(nemesis_path::TYPED_HOME_CHAT_LOG);
+    let new_rows_before = std::fs::read(&home_chat).unwrap();
+    let entry_before = entry_file_names(&entry);
+
+    let err = run(
+        &ctx,
+        "trash_restore",
+        Some(serde_json::json!({ "entry": entry_name })),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("两侧并存") && err.contains("chat.jsonl"),
+        "续作须拒绝并点名并存材料: {err}"
+    );
+    assert_eq!(entry_file_names(&entry), entry_before, "拒绝不碰条目");
+    assert_eq!(
+        std::fs::read(&home_chat).unwrap(),
+        new_rows_before,
+        "拒绝不碰失败后新写入"
+    );
+
+    // 文案路径②：放弃条目内旧副本 → 在世会话（含新写入）不受影响。
+    run(
+        &ctx,
+        "trash_purge",
+        Some(serde_json::json!({ "entry": entry_name })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!entry.exists(), "路径② = 条目清除");
+    assert!(
+        std::str::from_utf8(&std::fs::read(&home_chat).unwrap())
+            .unwrap()
+            .contains("失败后新聊的一句"),
+        "在世会话保留失败后新写入"
+    );
+    nemesis_agent::chat_log::delete_chat_log(&key);
+}
+
+/// 条目内文件名清单（排序；无子目录形态）。
+fn entry_file_names(entry: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(entry)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
