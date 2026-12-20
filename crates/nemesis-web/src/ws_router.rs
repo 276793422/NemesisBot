@@ -200,7 +200,34 @@ impl WsRouter {
                         );
                     }
                 }
-                handler.handle_cmd(&msg.cmd, msg.data.clone(), ctx).await
+                // BUG-20261221-026：handler panic 不再静默吞掉。同族纪律
+                // （AgentLoop tool_dispatch 工具 future catch_unwind→合成
+                // 错误）在 WSAPI 分派面缺位——76 模块任一 handler panic
+                // = 本 reqId 永无应答（客户端假超时）。panic → 合成 Err
+                // 诚实应答；panic 明细经全局 hook 仍落日志。
+                let call = handler.handle_cmd(&msg.cmd, msg.data.clone(), ctx);
+                match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(call)).await {
+                    Ok(r) => r,
+                    Err(panic_payload) => {
+                        let detail = if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                            (*s).to_string()
+                        } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+                            s.clone()
+                        } else {
+                            "opaque panic".to_string()
+                        };
+                        tracing::error!(
+                            module = %msg.module,
+                            cmd = %msg.cmd,
+                            detail = %detail,
+                            "[WSAPI] handler panicked; replying synthetic error"
+                        );
+                        Err(format!(
+                            "handler panicked: {}: {}: {detail}",
+                            msg.module, msg.cmd
+                        ))
+                    }
+                }
             }
             None => Err(format!("unknown module: {}", msg.module)),
         };
