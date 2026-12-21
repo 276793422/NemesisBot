@@ -945,6 +945,45 @@ async fn reload_reconciles_proc_offset_and_sys_firing_state() {
     assert!(!st.proc_state.contains_key("pr1"));
 }
 
+/// BUG-20261221-058 回归锁：proc 热重载对账必须比 job_id——offset/tail/
+/// seen_running 锚定在「同一个后台任务的输出流」上，同 id 同 pattern 换
+/// job_id 时旧任务坐标搬进新任务 = 新任务头部输出被旧 offset 静默跳过
+/// （漏报）+ 旧残段 tail 拼进新任务首行（假阳/假阴）+ seen_running 压掉
+/// 新任务启动通知。job_id 变更必须整状态丢弃（新任务从 0 重扫）。
+#[tokio::test]
+async fn reload_proc_job_id_change_drops_state_fresh_rescan() {
+    use crate::rules::save_rules;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.json");
+    save_rules(&path, &[proc_rule("pr1", 7, "err", true)]).unwrap();
+    let mut st = ManagerState::new(DEFAULT_GLOBAL_HOURLY_CAP);
+    st.load_rules(&path);
+    // 采样推进 offset + 置 seen_running（notify_start=true + running=true）
+    let reader: ProcReaderFn = Arc::new(|_j, o| {
+        Box::pin(async move {
+            Ok(serde_json::json!({
+                "chunk": "half-li", "next_offset": o + 7u64, "running": true
+            }))
+        })
+    });
+    st.sample_procs(Some(&reader), 0).await;
+    assert_eq!(st.proc_state["pr1"].offset, 7);
+    assert_eq!(st.proc_state["pr1"].tail, "half-li");
+    assert!(st.proc_state["pr1"].seen_running);
+    // 同 id 同 pattern 换 job_id（7→9）→ 状态必须整丢弃（不能把 job 7 的
+    // offset/tail/seen_running 搬进 job 9）
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    save_rules(&path, &[proc_rule("pr1", 9, "err", false)]).unwrap();
+    assert!(st.check_reload(&path));
+    assert!(
+        !st.proc_state.contains_key("pr1"),
+        "job_id 变更必须丢弃采样状态（旧坐标属于旧任务的输出流）"
+    );
+    // 新状态惰性重建后 offset 从 0（新任务全量重扫，诚实不漏）
+    st.sample_procs(Some(&reader), 1000).await;
+    assert_eq!(st.proc_state["pr1"].offset, 7, "新任务坐标必须从 0 起算");
+}
+
 // ── 事件源扩展 P2：probe 探测源 ──────────────────────────────────────
 
 fn probe_rule(id: &str, probe_type: &str, target: &str, interval: u64, timeout: u64) -> EventRule {

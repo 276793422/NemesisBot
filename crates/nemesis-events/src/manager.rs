@@ -429,10 +429,12 @@ impl ManagerState {
                 self.cooldowns.retain(|id, _| new_ids.contains(id.as_str()));
                 self.hour_windows
                     .retain(|id, _| new_ids.contains(id.as_str()));
-                // proc/sys/probe/content 采样状态对账：watch 段未变的规则保留
-                // 采样进度（offset 不回退 → 不重扫历史输出不重复触发），变更/
-                // 消失的丢弃（新 pattern 重新编译、新阈值滞回基态从 normal 重置、
-                // 新 probe 目标重新定基态——代次自增防在途回结果串台）。
+                // proc/sys/probe/content 采样状态对账：watch 身份轴未变的规则
+                // 保留采样进度（offset 不回退 → 不重扫历史输出不重复触发），
+                // 变更/消失的丢弃（新 pattern/job_id 重新编译并从 0 重扫——
+                // offset/tail/seen_running 锚定在旧任务的输出流上，BUG-20261221-058；
+                // 新阈值滞回基态从 normal 重置、新 probe 目标重新定基态——
+                // 代次自增防在途回结果串台）。
                 let old_proc = std::mem::take(&mut self.proc_state);
                 let old_sys = std::mem::take(&mut self.sys_state);
                 let old_probe = std::mem::take(&mut self.probe_state);
@@ -442,6 +444,15 @@ impl ManagerState {
                 for r in &loaded.rules {
                     if r.watch.kind == "proc"
                         && let Some(old) = old_proc.get(&r.id)
+                        // job_id 是采样坐标的身份轴（BUG-20261221-058）：offset/
+                        // tail/seen_running 全部锚定在「同一个后台任务的输出流」
+                        // 上——换 job_id 等于换坐标空间，旧 offset 会让新任务
+                        // 头部输出被静默跳过（漏报），旧残段 tail 会拼进新任务
+                        // 首行（假阳/假阴），seen_running=true 会压掉新任务的
+                        // 启动通知。与 sys/probe 臂同形态：对账比的是旧规则集
+                        // （self.rules 此刻仍是旧集，赋值在块尾）。
+                        && let Some(old_rule) = self.rules.iter().find(|o| o.id == r.id)
+                        && old_rule.watch.job_id == r.watch.job_id
                         && old.regex.as_str() == r.watch.pattern.as_deref().unwrap_or("")
                     {
                         self.proc_state.insert(
