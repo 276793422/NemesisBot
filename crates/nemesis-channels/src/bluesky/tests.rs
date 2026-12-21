@@ -759,3 +759,49 @@ fn test_session_response_debug_redacts_jwt() {
     let parsed: BlueskySessionResponse = serde_json::from_value(json).unwrap();
     assert_eq!(parsed.access_jwt, "aj");
 }
+
+// BUG-20261221-050：翻页判据纯函数——cursor+水位双闸；本页最老一条
+// （newest-first 尾部 indexedAt）新于水位才翻页；indexedAt 缺失/解析
+// 失败/无 cursor/无水位（首轮基线期）一律诚实停。
+#[test]
+fn bug050_keep_paging_watermark_predicate() {
+    let watermark = chrono::DateTime::parse_from_rfc3339("2026-12-21T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+
+    // 无 cursor：停
+    assert!(!BlueskyChannel::keep_paging(
+        None,
+        Some("2026-12-21T10:00:00Z"),
+        Some(watermark)
+    ));
+    // 无水位（首轮基线期）：停——家族语义，老积压不回灌
+    assert!(!BlueskyChannel::keep_paging(
+        Some("cur"),
+        Some("2026-12-21T10:00:00Z"),
+        None
+    ));
+    // 最老一条仍新于水位：翻页（窗口内条目可能在下一页）
+    assert!(BlueskyChannel::keep_paging(
+        Some("cur"),
+        Some("2026-12-21T00:00:01Z"),
+        Some(watermark)
+    ));
+    // 最老一条已落后水位：停
+    assert!(!BlueskyChannel::keep_paging(
+        Some("cur"),
+        Some("2026-12-20T23:59:59Z"),
+        Some(watermark)
+    ));
+    // indexedAt 缺失 / 解析失败：诚实停（不赌服务端排序）
+    assert!(!BlueskyChannel::keep_paging(
+        Some("cur"),
+        None,
+        Some(watermark)
+    ));
+    assert!(!BlueskyChannel::keep_paging(
+        Some("cur"),
+        Some("not-a-timestamp"),
+        Some(watermark)
+    ));
+}

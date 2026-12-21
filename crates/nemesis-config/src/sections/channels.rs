@@ -541,10 +541,13 @@ impl_redacted_debug!(MatrixConfig {
 pub struct IrcConfig {
     #[serde(default)]
     pub enabled: bool,
-    /// 服务器地址（如 `irc.libera.chat:6697`）。
+    /// 服务器地址（如 `irc.libera.chat:6667`）。
     #[serde(default)]
     pub server: String,
     /// 是否走 TLS（通道侧默认 true）。
+    ///
+    /// BUG-20261221-047：TLS 尚未实现——true 会被通道构造期 loud 拒绝
+    /// （绝不静默明文）；明文接入请显式 `use_tls=false`。
     #[serde(default = "default_true")]
     pub use_tls: bool,
     /// 昵称。

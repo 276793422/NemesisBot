@@ -117,6 +117,19 @@ impl MatrixChannel {
             ));
         }
 
+        // BUG-20261221-046：user_id（bot 自身 MX ID）是自回声闸的唯一防线——
+        // /sync 会送回 bot 自己发出的 m.room.message，`sender == bot_user_id`
+        // 不成立时每条 bot 回复都被当新消息再答 = 无限自对话循环（event_id
+        // 去重拦不住：每轮新事件）。配置层 serde 缺省空串、装配层直传，构造
+        // 期 loud 拒绝（不安全形态宁拒不起）。
+        if config.user_id.trim().is_empty() {
+            return Err(NemesisError::Channel(
+                "matrix user_id is required (bot 自身 MX ID，如 @bot:matrix.org；\
+                 缺失时自回声闸失效会无限自对话)"
+                    .to_string(),
+            ));
+        }
+
         let homeserver = config.homeserver.trim_end_matches('/').to_string();
 
         Ok(Self {

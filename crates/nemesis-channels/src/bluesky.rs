@@ -17,6 +17,11 @@ use nemesis_types::utils::split_message;
 
 use crate::base::{BaseChannel, Channel};
 
+/// BUG-20261221-050：单周期通知翻页硬帽（limit=25/页 → 单周期最多拉
+/// 500 条窗口内通知）。防初次接水/异常洪峰把轮询循环拖死；帽外窗口
+/// 顺延到下一周期（水位不推进前 seen 去重防重发）。
+const MAX_NOTIFICATION_PAGES: usize = 20;
+
 /// Bluesky channel configuration.
 /// SEC-002（BUG-20261111-068）：app password 脱敏（did 是 plain Option）。
 #[derive(Clone)]
@@ -382,6 +387,24 @@ impl BlueskyChannel {
 
     /// 首轮基线：把窗口内全部 mention/reply 通知 uri 标记为已见（不发布）。
     /// 供 start() 轮询循环在首次成功拉取后调用。
+    /// BUG-20261221-050：翻页判据（纯函数）。有 cursor 且本页最老一条
+    /// （newest-first 数组尾部的 indexedAt）仍新于上一轮水位 → 继续翻页；
+    /// 无 cursor / 无水位（首轮基线期）/ indexedAt 缺失或解析失败一律停
+    /// （不赌服务端排序，宁少拉不重拉）。
+    fn keep_paging(
+        cursor: Option<&str>,
+        oldest_indexed_at: Option<&str>,
+        watermark: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> bool {
+        match (cursor, watermark) {
+            (Some(_), Some(watermark)) => oldest_indexed_at
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.with_timezone(&chrono::Utc) > watermark)
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
     fn mark_notifications_seen(
         notifications: &[serde_json::Value],
         seen: &std::sync::Arc<parking_lot::RwLock<SeenTable>>,
@@ -511,6 +534,10 @@ impl Channel for BlueskyChannel {
             // 首轮成功拉取前为 true：首个窗口只建基线不发布（见下方
             // mark_notifications_seen 注释）。
             let mut first_poll = true;
+            // BUG-20261221-050：通知窗口高水位——上一轮成功周期的开始
+            // 时刻。翻页判据的水位；任何页面失败不推进（下轮从旧水位
+            // 重拉，seen 表去重防重发）。
+            let mut last_run_at: Option<chrono::DateTime<chrono::Utc>> = None;
 
             // Create session first
             let session_url = format!("{}/xrpc/com.atproto.server.createSession", server);
@@ -519,7 +546,7 @@ impl Channel for BlueskyChannel {
                 "password": password,
             });
 
-            loop {
+            'cycle: loop {
                 if !*running.read() {
                     break;
                 }
@@ -573,79 +600,117 @@ impl Channel for BlueskyChannel {
                     break;
                 }
 
-                // Poll notifications
-                let url = format!(
-                    "{}/xrpc/app.bsky.notification.listNotifications?limit=25",
-                    server
-                );
+                // BUG-20261221-050：本轮窗口起点（周期收尾写入水位）。
+                let cycle_started_at = chrono::Utc::now();
 
-                let resp = match http
-                    .get(&url)
-                    .header("Authorization", format!("Bearer {}", token))
-                    .send()
+                // BUG-20261221-050：固定 limit=25 单页拉取 + 响应里的
+                // cursor 声明而从不消费——高频账号一轮 25 条点赞即可把
+                // mention/reply 挤出 newest-first 窗口之外，通知永久丢失。
+                // 改为 indexedAt 高水位翻页：沿 cursor 翻页直到本页最老
+                // 一条落后上一轮水位或无 cursor；MAX_NOTIFICATION_PAGES
+                // 硬帽防初次接水/异常洪峰拖死轮询节拍。页面失败走
+                // 'cycle 短路（水位不推进，下轮重拉由 seen 去重防重发）。
+                let mut cursor: Option<String> = None;
+                let mut pages: usize = 0;
+                loop {
+                    pages += 1;
+                    if pages > MAX_NOTIFICATION_PAGES {
+                        warn!(
+                            "[BlueskyChannel] notification paging hit \
+                             {MAX_NOTIFICATION_PAGES}-page cap, deferring remainder"
+                        );
+                        break;
+                    }
+
+                    let mut req = http
+                        .get(format!(
+                            "{}/xrpc/app.bsky.notification.listNotifications",
+                            server
+                        ))
+                        .header("Authorization", format!("Bearer {}", token))
+                        .query(&[("limit", "25")]);
+                    if let Some(c) = &cursor {
+                        req = req.query(&[("cursor", c)]);
+                    }
+
+                    let resp = match req.send().await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            warn!("[BlueskyChannel] notification poll error: {e}");
+                            backoff = (backoff * 2).min(max_backoff);
+                            continue 'cycle;
+                        }
+                    };
+
+                    if !resp.status().is_success() {
+                        warn!(
+                            "[BlueskyChannel] notification poll returned {}",
+                            resp.status()
+                        );
+                        if resp.status().as_u16() == 401 {
+                            // Session expired, clear it
+                            *access_token.write() = String::new();
+                        }
+                        continue 'cycle;
+                    }
+
+                    backoff = std::time::Duration::from_secs(1);
+
+                    let body: serde_json::Value = match nemesis_utils::http_cap::read_json_capped(
+                        resp,
+                        crate::base::API_JSON_BODY_CAP,
+                    )
                     .await
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        warn!("[BlueskyChannel] notification poll error: {e}");
-                        backoff = (backoff * 2).min(max_backoff);
-                        continue;
-                    }
-                };
+                    {
+                        Ok(b) => b,
+                        // BUG-20261129-046（BUG-20261125-031 同族）：解析失败诚实告警
+                        // 而非静默 continue；poll_dur 在 loop 头节流，无洪水风险。
+                        Err(e) => {
+                            warn!("[BlueskyChannel] notification poll parse failed: {e}");
+                            continue 'cycle;
+                        }
+                    };
 
-                if !resp.status().is_success() {
-                    warn!(
-                        "[BlueskyChannel] notification poll returned {}",
-                        resp.status()
-                    );
-                    if resp.status().as_u16() == 401 {
-                        // Session expired, clear it
-                        *access_token.write() = String::new();
+                    let notifications = match body["notifications"].as_array() {
+                        Some(arr) => arr,
+                        // 同形态：响应体可解析但缺 notifications 数组，同样不可静默丢弃。
+                        None => {
+                            warn!("[BlueskyChannel] notification poll missing notifications array");
+                            continue 'cycle;
+                        }
+                    };
+
+                    // 首轮基线（nostr since=now / mastodon 同款家族语义）：进程
+                    // 首启/重启后的第一次成功拉取，把窗口内全部 mention/reply
+                    // 标记为已见、**不发布**。否则 seen 表只在内存（服务端
+                    // updateSeen 不参与 listNotifications 过滤），每次重启都会把
+                    // 最近 ≤25 条历史通知当新消息回灌，bot 对早已回复过的旧帖
+                    // 逐条重发回复。离线期间的 mention 不补答。基线只看第一页，
+                    // 老积压不翻页回灌。
+                    if first_poll {
+                        Self::mark_notifications_seen(notifications, &seen);
+                        first_poll = false;
+                        continue 'cycle;
                     }
-                    continue;
+
+                    for notif in notifications {
+                        Self::ingest_notification(notif, &own_did, &seen, &allow_from, &bus);
+                    }
+
+                    // 翻页判据：有 cursor 且本页最老一条（newest-first 数组
+                    // 尾部）仍新于上一轮水位 → 窗口内条目可能在下一页；否则
+                    // 停。indexedAt 缺失/解析失败诚实停（不赌服务端排序）。
+                    cursor = body["cursor"].as_str().map(str::to_string);
+                    let oldest_indexed_at =
+                        notifications.last().and_then(|n| n["indexedAt"].as_str());
+                    if !Self::keep_paging(cursor.as_deref(), oldest_indexed_at, last_run_at) {
+                        break;
+                    }
                 }
 
-                backoff = std::time::Duration::from_secs(1);
-
-                let body: serde_json::Value = match nemesis_utils::http_cap::read_json_capped(
-                    resp,
-                    crate::base::API_JSON_BODY_CAP,
-                )
-                .await
-                {
-                    Ok(b) => b,
-                    // BUG-20261129-046（BUG-20261125-031 同族）：解析失败诚实告警
-                    // 而非静默 continue；poll_dur 在 loop 头节流，无洪水风险。
-                    Err(e) => {
-                        warn!("[BlueskyChannel] notification poll parse failed: {e}");
-                        continue;
-                    }
-                };
-
-                let notifications = match body["notifications"].as_array() {
-                    Some(arr) => arr,
-                    // 同形态：响应体可解析但缺 notifications 数组，同样不可静默丢弃。
-                    None => {
-                        warn!("[BlueskyChannel] notification poll missing notifications array");
-                        continue;
-                    }
-                };
-
-                // 首轮基线（nostr since=now / mastodon 同款家族语义）：进程
-                // 首启/重启后的第一次成功拉取，把窗口内全部 mention/reply
-                // 标记为已见、**不发布**。否则 seen 表只在内存（服务端
-                // updateSeen 不参与 listNotifications 过滤），每次重启都会把
-                // 最近 ≤25 条历史通知当新消息回灌，bot 对早已回复过的旧帖
-                // 逐条重发回复。离线期间的 mention 不补答。
-                if first_poll {
-                    Self::mark_notifications_seen(notifications, &seen);
-                    first_poll = false;
-                    continue;
-                }
-
-                for notif in notifications {
-                    Self::ingest_notification(notif, &own_did, &seen, &allow_from, &bus);
-                }
+                // 水位推进：本轮起点（首轮基线臂不走这里——基线周期不
+                // 建窗口，第二周期起才翻页）。
+                last_run_at = Some(cycle_started_at);
 
                 // Mark notifications as seen
                 let mark_url = format!("{}/xrpc/app.bsky.notification.updateSeen", server);

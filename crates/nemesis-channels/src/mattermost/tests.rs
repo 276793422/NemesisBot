@@ -559,6 +559,8 @@ async fn test_ws_inbound_flow_publishes_inbound_message() {
         listen_channels: vec![],
         bus_sender: ch.bus_sender.clone(),
         running: ch.running.clone(),
+        http: ch.http.clone(),
+        base_url: base.clone(),
     };
 
     // 服务端：收鉴权帧 → 回 OK → 推 posted 事件 → 关连接
@@ -627,6 +629,9 @@ async fn test_ws_inbound_flow_publishes_inbound_message() {
     assert_eq!(inbound.content, "hello over ws", "提及已剥离");
     assert_eq!(inbound.metadata.get("was_mentioned").unwrap(), "true");
     assert_eq!(inbound.metadata.get("sender_name").unwrap(), "alice");
+    // BUG-20261221-048：data 无 channel_type → group per-peer 兜底
+    assert_eq!(inbound.metadata.get("peer_kind").unwrap(), "group");
+    assert_eq!(inbound.metadata.get("peer_id").unwrap(), "chanA");
 }
 
 #[tokio::test]
@@ -647,6 +652,8 @@ async fn test_ws_session_auth_fail_requests_reconnect() {
         listen_channels: vec![],
         bus_sender: tx,
         running: Arc::new(parking_lot::RwLock::new(true)),
+        http: reqwest::Client::new(),
+        base_url: base.clone(),
     };
 
     // 服务端：收鉴权帧 → 回 FAIL → 关闭
@@ -700,6 +707,8 @@ async fn b036_ws_session_auth_silence_times_out_requests_reconnect() {
         listen_channels: vec![],
         bus_sender: tx,
         running: Arc::new(parking_lot::RwLock::new(true)),
+        http: reqwest::Client::new(),
+        base_url: base.clone(),
     };
 
     // 服务端：收鉴权帧后**不回任何帧**也不关连接（挂起形态）
@@ -748,4 +757,44 @@ async fn test_start_idempotent_double_start_skips_duplicate_ws_loop() {
     assert!(ch.is_running());
     ch.stop().await.unwrap();
     assert!(!ch.is_running());
+}
+
+// BUG-20261221-048：路由元数据契约（qq/onebot D4-A 批次一同款）——
+// channel_type "D"（私聊）→ direct + peer_id=user_id；其余（O/P/G/缺失）
+// → group + peer_id=channel_id。此前无 peer_kind/peer_id，路由闸缺席回退
+// 把所有会话塌进 agent:main:main 跨频道互串。
+#[test]
+fn bug048_posted_event_carries_peer_routing_metadata() {
+    // 私聊（D）：direct，peer 取 user_id
+    let mut event = posted_event(sample_post(), "@alice");
+    event["data"]["channel_type"] = serde_json::json!("D");
+    let msg = MattermostChannel::parse_posted_event(&event, "botid", "testbot", &[], &[])
+        .expect("私聊事件必须解析成功");
+    assert_eq!(msg.metadata.get("peer_kind").unwrap(), "direct");
+    assert_eq!(msg.metadata.get("peer_id").unwrap(), "user1");
+
+    // 群聊族（O/P/G）：group，peer 取 channel_id
+    for ct in ["O", "P", "G"] {
+        let mut event = posted_event(sample_post(), "@alice");
+        event["data"]["channel_type"] = serde_json::json!(ct);
+        let msg = MattermostChannel::parse_posted_event(&event, "botid", "testbot", &[], &[])
+            .expect("群聊事件必须解析成功");
+        assert_eq!(
+            msg.metadata.get("peer_kind").unwrap(),
+            "group",
+            "channel_type={ct}"
+        );
+        assert_eq!(
+            msg.metadata.get("peer_id").unwrap(),
+            "chan1",
+            "channel_type={ct}"
+        );
+    }
+
+    // 字段缺失：group 兜底（绝不塌进 main）
+    let event = posted_event(sample_post(), "@alice");
+    let msg = MattermostChannel::parse_posted_event(&event, "botid", "testbot", &[], &[])
+        .expect("事件必须解析成功");
+    assert_eq!(msg.metadata.get("peer_kind").unwrap(), "group");
+    assert_eq!(msg.metadata.get("peer_id").unwrap(), "chan1");
 }

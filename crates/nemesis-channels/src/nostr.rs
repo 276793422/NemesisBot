@@ -387,11 +387,21 @@ pub fn build_event_frame(event: &NostrEvent) -> String {
     serde_json::to_string(&serde_json::json!(["EVENT", event])).expect("EVENT 帧序列化不可失败")
 }
 
-/// relay 下行消息归类（v1 只消费 EVENT，其余日志级处理）。
+/// relay 下行消息归类（v1 消费 EVENT / OK / NOTICE，其余日志级处理）。
+#[derive(Debug)]
 enum RelayFrame {
     /// `["EVENT", sub_id, event]` 下发事件。
     Event(Box<NostrEvent>),
-    /// 其余帧（EOSE/NOTICE/OK/CLOSE）——不需处理但需区分于解析失败。
+    /// NIP-01 `["OK", event_id, accepted, message]` 发布回执
+    /// （BUG-20261221-053：此前落 Ignored，relay 拒收不可观测）。
+    Ok {
+        event_id: String,
+        accepted: bool,
+        message: String,
+    },
+    /// `["NOTICE", message]` relay 运营层消息（限流公告等）。
+    Notice(String),
+    /// 其余帧（EOSE/CLOSE）——不需处理但需区分于解析失败。
     Ignored,
 }
 
@@ -407,6 +417,25 @@ fn parse_relay_frame(text: &str) -> Option<RelayFrame> {
             let event: NostrEvent = serde_json::from_value(event_value.clone()).ok()?;
             Some(RelayFrame::Event(Box::new(event)))
         }
+        "OK" => Some(RelayFrame::Ok {
+            event_id: arr
+                .get(1)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            accepted: arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false),
+            message: arr
+                .get(3)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        }),
+        "NOTICE" => Some(RelayFrame::Notice(
+            arr.get(1)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+        )),
         _ => Some(RelayFrame::Ignored),
     }
 }
@@ -515,11 +544,23 @@ impl NostrChannel {
             ));
         }
         let mut delivered = 0;
+        let mut dropped = 0;
         for sink in sinks.values() {
             // 满队列/已断连的单个 relay 不阻塞整体发布（fire-and-forget 语义）。
             if sink.try_send(frame.to_string()).is_ok() {
                 delivered += 1;
+            } else {
+                dropped += 1;
             }
+        }
+        if dropped > 0 {
+            // BUG-20261221-053：单 relay 投递失败此前零信号——多 relay 部分
+            // 投递时 delivered>0 掩盖逐点丢失（总数告警， sinks 不带 relay
+            // 标识，身份细节留给 relay_task 的 OK/断线日志）。
+            warn!(
+                dropped,
+                delivered, "[NostrChannel] 出站帧部分投递失败（队列满或断连）"
+            );
         }
         if delivered == 0 {
             return Err(NemesisError::Channel(
@@ -617,6 +658,34 @@ impl NostrChannel {
                                         if event_tx.send(*event).await.is_err() {
                                             break;
                                         }
+                                    }
+                                    Some(RelayFrame::Ok { event_id, accepted, message }) => {
+                                        // BUG-20261221-053：发布回执此前落 Ignored
+                                        // 整帧不可见——relay 拒收（accepted=false，
+                                        // 常见：验证失败/幂等重复/policy 拒绝）时
+                                        // send() 已按「送达任一 relay」返回 Ok，
+                                        // 拒收永久不可观测。
+                                        if accepted {
+                                            debug!(
+                                                relay = %relay_url,
+                                                event_id = %event_id,
+                                                "[NostrChannel] relay 接受事件"
+                                            );
+                                        } else {
+                                            warn!(
+                                                relay = %relay_url,
+                                                event_id = %event_id,
+                                                message = %message,
+                                                "[NostrChannel] relay 拒收事件"
+                                            );
+                                        }
+                                    }
+                                    Some(RelayFrame::Notice(text)) => {
+                                        warn!(
+                                            relay = %relay_url,
+                                            notice = %text,
+                                            "[NostrChannel] relay NOTICE"
+                                        );
                                     }
                                     Some(RelayFrame::Ignored) => {}
                                     None => {
