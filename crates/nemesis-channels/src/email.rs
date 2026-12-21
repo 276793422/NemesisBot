@@ -52,6 +52,22 @@ const MAX_IMAP_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// 聊天中继场景无合法用例，拒绝优于无界入内存。
 const MAX_IMAP_LITERAL_BYTES: usize = 64 * 1024 * 1024;
 
+/// IMAP 单次响应协议行条数帽（BUG-20261221-060，续行帽家族）：行级帽只封
+/// 单行/单字面量，协议行条数无界 = 恶意/失灵服务器逐行慢滴可无限拉长会话
+/// （send_command_multi 还逐行累积 responses = 内存无界）。本通道命令均为
+/// 单消息粒度（SELECT/STORE/单 UID FETCH），合法协议行十行量级，1000 裕量
+/// 充分；字面量内容行不计入本帽（字节面另有聚合帽）。
+const MAX_IMAP_RESPONSE_LINES: usize = 1_000;
+
+/// IMAP 单次响应跨字面量聚合字节帽（BUG-20261221-060 同缺陷另一面）：逐
+/// literal 64MB 帽不封条数——每条协议行声明一个新 literal 即可绕行帽无界
+/// 灌内存。单消息取信合法上界 = 单 literal 64MB + 头块，128MB 裕量充分。
+const MAX_IMAP_RESPONSE_LITERAL_BYTES: usize = 128 * 1024 * 1024;
+
+/// SMTP 单次响应续行条数帽（BUG-20261221-060 同族，plugin-mail client
+/// 同款 128）：EHLO 合法应答 ≤40 行量级；续行洪泛曾可挂死 smtp_command。
+const MAX_SMTP_RESPONSE_LINES: usize = 128;
+
 /// 包一层超时：超时映射 `io::ErrorKind::TimedOut`，调用方既有 `.map_err`
 /// 照常拿到带上下文的错误（错误面文案 = `{what} timed out after Ns`）。
 async fn io_timeout<T>(
@@ -620,7 +636,18 @@ impl EmailChannel {
         .map_err(|e| NemesisError::Channel(format!("SMTP read failed: {e}")))?;
 
         // Check for multi-line responses (EHLO)
+        // BUG-20261221-060：续行条数帽——行级帽只封单行，恶意服务器无限
+        // `250-x` 续行曾可逐行重置超时挂死本命令（dispatch_loop 串行
+        // await，一条挂死 = 全通道出站停摆）。
+        let mut continuations = 0usize;
         while buf.len() >= 4 && buf.as_bytes()[3] == b'-' {
+            continuations += 1;
+            if continuations > MAX_SMTP_RESPONSE_LINES {
+                return Err(NemesisError::Channel(format!(
+                    "SMTP multi-line response exceeds {} continuation lines",
+                    MAX_SMTP_RESPONSE_LINES
+                )));
+            }
             buf = io_timeout(
                 "SMTP read multi-line",
                 std::time::Duration::from_secs(IO_TIMEOUT_SECS),
@@ -1177,7 +1204,18 @@ impl ImapConnection {
         .await
         .map_err(|e| NemesisError::Channel(format!("IMAP write failed: {e}")))?;
 
+        // BUG-20261221-060：协议行条数帽——行级帽只封单行，恶意服务器逐行
+        // 慢滴曾可无限拉长本命令（un-tagged 行在此路径不累积，威胁面是
+        // 时间无界；send_command_multi 的内存无界见同款帽）。
+        let mut protocol_lines = 0usize;
         loop {
+            protocol_lines += 1;
+            if protocol_lines > MAX_IMAP_RESPONSE_LINES {
+                return Err(NemesisError::Channel(format!(
+                    "IMAP response exceeds {} protocol lines",
+                    MAX_IMAP_RESPONSE_LINES
+                )));
+            }
             let line = self
                 .read_line()
                 .await
@@ -1212,7 +1250,19 @@ impl ImapConnection {
         .map_err(|e| NemesisError::Channel(format!("IMAP write failed: {e}")))?;
 
         let mut responses = Vec::new();
+        // BUG-20261221-060：协议行条数帽 + 跨字面量聚合帽——本路径逐行累积
+        // responses 且 literal 内容切行后 extend 进来，行级帽只封单行/单
+        // literal，条数无界 = 恶意服务器可内存无界 + 慢滴挂死。
+        let mut protocol_lines = 0usize;
+        let mut literal_total = 0usize;
         loop {
+            protocol_lines += 1;
+            if protocol_lines > MAX_IMAP_RESPONSE_LINES {
+                return Err(NemesisError::Channel(format!(
+                    "IMAP response exceeds {} protocol lines",
+                    MAX_IMAP_RESPONSE_LINES
+                )));
+            }
             let line = self
                 .read_line()
                 .await
@@ -1229,6 +1279,16 @@ impl ImapConnection {
             // in_literal 启发式锚定），literal 内容按声明字节数精确消费
             // 后切行追加——内容不再流经 tagged 完成行判定（毒丸行失步根因）。
             if let Some(n) = trailing_literal_size(&line) {
+                // BUG-20261221-060：跨字面量聚合帽——逐 literal 64MB 帽不封
+                // 条数，每条协议行声明新 literal 即可绕帽灌内存。聚合检查
+                // 先于任何字节读（fail-closed，与单 literal 帽同序）。
+                literal_total = literal_total.saturating_add(n);
+                if literal_total > MAX_IMAP_RESPONSE_LITERAL_BYTES {
+                    return Err(NemesisError::Channel(format!(
+                        "IMAP response literal total exceeds cap {}",
+                        MAX_IMAP_RESPONSE_LITERAL_BYTES
+                    )));
+                }
                 let literal_lines = self.read_literal_lines(n).await?;
                 responses.extend(literal_lines);
             }

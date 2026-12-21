@@ -1338,6 +1338,140 @@ async fn test_literal_over_cap_claim_fails_closed() {
     );
 }
 
+// ---- BUG-20261221-060：多行响应循环缺条数帽家族（续行帽） ----
+
+/// 行级帽（8MB/行、64MB/literal）只封单行/单字面量；协议行条数无界 =
+/// 恶意/失灵服务器逐行慢滴拉长会话 + 本路径逐行累积 responses 内存无界。
+/// 1001 条 un-tagged 行（> 帽 1000）必须在 tagged 终行前报超限——无帽
+/// 实现会合法收满 1001 行直达终行返回 Ok（断言红）。
+#[tokio::test]
+async fn test_imap_send_command_multi_protocol_line_flood_hits_cap() {
+    let (client, mut server) = tokio::io::duplex(64 * 1024);
+    let (rd, wr) = tokio::io::split(EmailStream::Test(client));
+    let mut conn = ImapConnection {
+        reader: BufReader::new(rd),
+        writer: wr,
+        tag_counter: 0,
+    };
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let mut flood = String::new();
+        for i in 0..1001 {
+            flood.push_str(&format!("* OK {i}\r\n"));
+        }
+        flood.push_str("NB001 OK DONE\r\n");
+        let _ = server.write_all(flood.as_bytes()).await;
+    });
+    let err = conn.send_command_multi("NOOP").await;
+    let msg = format!("{}", err.expect_err("协议行洪泛必须报错"));
+    assert!(
+        msg.contains("protocol lines"),
+        "报错须点名条数帽，got: {msg}"
+    );
+}
+
+/// 同族 send_command 臂：un-tagged 行不累积、威胁面是时间无界（逐行重置
+/// 30s 超时慢滴挂死）——同款条数帽在同一循环口径上收口。
+#[tokio::test]
+async fn test_imap_send_command_protocol_line_flood_hits_cap() {
+    let (client, mut server) = tokio::io::duplex(64 * 1024);
+    let (rd, wr) = tokio::io::split(EmailStream::Test(client));
+    let mut conn = ImapConnection {
+        reader: BufReader::new(rd),
+        writer: wr,
+        tag_counter: 0,
+    };
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let mut flood = String::new();
+        for i in 0..1001 {
+            flood.push_str(&format!("* OK {i}\r\n"));
+        }
+        flood.push_str("NB001 OK DONE\r\n");
+        let _ = server.write_all(flood.as_bytes()).await;
+    });
+    let err = conn.send_command("NOOP").await;
+    let msg = format!("{}", err.expect_err("协议行洪泛必须报错"));
+    assert!(
+        msg.contains("protocol lines"),
+        "报错须点名条数帽，got: {msg}"
+    );
+}
+
+/// 同族另一面：跨字面量聚合帽 fail-closed——逐 literal 64MB 帽不封条数，
+/// 每条协议行声明新 literal 即可绕帽灌内存。单条 128MB+1 声明由聚合帽
+/// 先行拒绝（钉序：聚合检查先于任何字节读、也先于单 literal 帽所在的
+/// read_literal_lines 进入）——先读后查的实现在本测试挂死（超时兜底红）。
+#[tokio::test]
+async fn test_imap_literal_aggregate_budget_fail_closed() {
+    let (client, mut server) = tokio::io::duplex(4096);
+    let (rd, wr) = tokio::io::split(EmailStream::Test(client));
+    let mut conn = ImapConnection {
+        reader: BufReader::new(rd),
+        writer: wr,
+        tag_counter: 0,
+    };
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let _ = server.write_all(b"* 1 FETCH (BODY[] {134217729}\r\n").await;
+    });
+    let err = conn.send_command_multi("FETCH 1 (BODY[])").await;
+    let msg = format!("{}", err.expect_err("聚合超帽必须 fail-closed"));
+    assert!(
+        msg.contains("literal total"),
+        "报错须点名聚合帽，got: {msg}"
+    );
+}
+
+/// 同族 SMTP 面：EHLO 槽无限续行曾可逐行重置 30s 超时挂死 smtp_command
+/// （dispatch_loop 串行 await = 一条挂死全通道出站停摆）。129 条续行
+/// （>128 帽）必须报超限而非吞下——无帽实现槽位白名单照常放行直至成功。
+#[tokio::test]
+async fn test_smtp_ehlo_continuation_flood_hits_cap() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (stream, _) = listener.accept().await.unwrap();
+        let (r, mut w) = tokio::io::split(stream);
+        let mut r = tokio::io::BufReader::new(r);
+        w.write_all(b"220 fake ready\r\n").await.unwrap();
+        loop {
+            let mut line = String::new();
+            if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            if line.starts_with("EHLO") {
+                let mut flood = String::new();
+                for _ in 0..129 {
+                    flood.push_str("250-x\r\n");
+                }
+                flood.push_str("250 OK\r\n");
+                w.write_all(flood.as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let config = EmailConfig {
+        imap_host: "imap.example.com".to_string(),
+        smtp_host: addr.ip().to_string(),
+        smtp_port: addr.port(),
+        imap_username: "user".to_string(),
+        imap_password: "pass".to_string(),
+        ..Default::default()
+    };
+    let ch = EmailChannel::new(config, test_sender()).unwrap();
+    let err = ch
+        .smtp_send("to@example.com", "subject", "body")
+        .await
+        .expect_err("续行洪泛必须报错");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("continuation lines"),
+        "报错须点名条数帽，got: {msg}"
+    );
+    server.abort();
+}
+
 // ---- BUG-20261113-127：sender_map 回复线索表容量帽 ----
 
 /// 家族纪律对齐（seen_uids 同款）：超帽必须修剪有界——插入点在 allow-list
