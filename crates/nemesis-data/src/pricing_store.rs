@@ -351,6 +351,10 @@ impl PricingStore {
         entries: Vec<ModelPricing>,
         meta: PricingMeta,
     ) -> Result<(), String> {
+        // BUG-20261221-055：写前跨进程热载（BUG-20261221-040 同族收编）——
+        // rebuild 保留内存 custom 层，外部直写会被陈旧层顶住且紧随的
+        // refresh_fingerprint 钉死指纹，读路径永不自愈。
+        self.reload_if_changed();
         write_json_atomic(&self.data_dir.join(DOWNLOADED_FILE), &entries)?;
         write_json_atomic(&self.data_dir.join(META_FILE), &meta)?;
 
