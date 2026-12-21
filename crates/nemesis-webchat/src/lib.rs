@@ -6,7 +6,8 @@
 //! --base http://127.0.0.1:<port>` 接入——nemesis-providers 零改动，
 //! 流式/超时/failover/estop 全走既有 openai lane 语义。
 //!
-//! 分层（真相源 `docs/PLAN/2026-12-11_webchat网页聊天驱动网关计划.md`）：
+//! 分层（真相源，已归档 `docs/REPORT/2026-12-11_webchat网页聊天驱动网关计划.md`；
+//! BUG-20261221-031）：
 //! - [`error`]：统一错误类型 + OpenAI 风格错误体投影（400/403/502/503/
 //!   504/500；403 = 人工动作面终态，见模块文档）。
 //! - [`config`]：`<home>/webchat/config.toml`（server/browser/turn/queue/sites）。
