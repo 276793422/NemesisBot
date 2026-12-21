@@ -995,9 +995,13 @@ fn render_timeline(
     // 经 extra 注入聚合入口。
     let mut archive_events: BTreeMap<String, Vec<TimelineEvent>> = BTreeMap::new();
     if let Some(arch) = archive_root
-        && let Ok(body) = std::fs::read_to_string(arch.join("timeline.jsonl"))
+        && let Ok(raw) = std::fs::read(arch.join("timeline.jsonl"))
     {
-        for line in body.lines() {
+        // 逐行解码（BUG-20261222-006）：撕裂尾劈中多字节字符只损失该行，
+        // 不整文件读失败静默吞掉整段档案时间线。坏 JSON 行照旧跳过
+        //（投影文件允许手改，不因一行坏 JSON 拒绝整个档案）。
+        let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
+        for line in &lines {
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };

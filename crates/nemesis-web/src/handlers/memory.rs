@@ -347,17 +347,17 @@ pub(crate) async fn quarantine_count(
         return mgr.list_quarantined().await.ok().map(|v| v.len() as u64);
     }
     let jsonl_path = vector_store_jsonl_path(workspace);
-    let content = std::fs::read_to_string(&jsonl_path).ok()?;
+    // 逐行解码（BUG-20261222-006）：撕裂尾劈中多字节字符只损失该行，
+    // 不整文件读失败静默 None（与 nemesis-memory VectorStore 同文件的
+    // fallback 直读臂）。
+    let Ok(raw) = std::fs::read(&jsonl_path) else {
+        return None;
+    };
+    let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
     Some(
-        content
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                if line.is_empty() {
-                    return None;
-                }
-                serde_json::from_str::<serde_json::Value>(line).ok()
-            })
+        lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             // 章位键字面量与 META_QUARANTINE 同源（该 const cfg(memory) 门控，
             // 本函数两 feature 形态共用 fallback 臂）。
             .filter(|e| {
@@ -1053,11 +1053,13 @@ impl MemoryHandler {
             return Ok(Some(serde_json::json!({ "entries": [], "total": 0 })));
         }
 
-        let content = std::fs::read_to_string(&jsonl_path)
+        // 逐行解码（BUG-20261222-006）：撕裂尾只损失自身，不整文件 Err。
+        let raw = std::fs::read(&jsonl_path)
             .map_err(|e| format!("failed to read vector store: {}", e))?;
+        let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
 
         let mut entries = Vec::new();
-        for line in content.lines() {
+        for line in &lines {
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -1133,11 +1135,13 @@ impl MemoryHandler {
         let mut results: Vec<serde_json::Value> = tokio::task::spawn_blocking({
             let p = jsonl_path.clone();
             move || -> Result<Vec<serde_json::Value>, String> {
-                let content = std::fs::read_to_string(&p)
-                    .map_err(|e| format!("failed to read vector store: {}", e))?;
+                // 逐行解码（BUG-20261222-006）：撕裂尾只损失自身。
+                let raw =
+                    std::fs::read(&p).map_err(|e| format!("failed to read vector store: {}", e))?;
+                let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
                 let mut results: Vec<serde_json::Value> = Vec::new();
 
-                for line in content.lines() {
+                for line in &lines {
                     let line = line.trim();
                     if line.is_empty() {
                         continue;
@@ -1269,11 +1273,15 @@ impl MemoryHandler {
             move || -> Result<(), String> {
                 // Lock to prevent concurrent appends
                 let _guard = jsonl_write_lock().lock().unwrap();
+                // 撕裂尾修复（BUG-20261222-006）：append 前补齐无换行尾巴
+                // 不粘连；句柄 read+append 并申请（append 句柄 Windows 无读权限）。
                 let mut file = std::fs::OpenOptions::new()
+                    .read(true)
                     .create(true)
                     .append(true)
                     .open(&p)
                     .map_err(|e| format!("failed to open file: {}", e))?;
+                let _ = nemesis_utils::file::repair_torn_tail(&mut file);
                 file.write_all(line.as_bytes())
                     .map_err(|e| format!("failed to write: {}", e))?;
                 Ok(())
@@ -1322,9 +1330,11 @@ impl MemoryHandler {
             let p = jsonl_path.clone();
             let id = id.to_string();
             move || -> Result<Option<serde_json::Value>, String> {
-                let content = std::fs::read_to_string(&p)
-                    .map_err(|e| format!("failed to read vector store: {}", e))?;
-                for line in content.lines() {
+                // 逐行解码（BUG-20261222-006）：撕裂尾只损失自身。
+                let raw =
+                    std::fs::read(&p).map_err(|e| format!("failed to read vector store: {}", e))?;
+                let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
+                for line in &lines {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -1376,11 +1386,14 @@ impl MemoryHandler {
             let p = jsonl_path.clone();
             let id = id.to_string();
             move || -> Result<bool, String> {
-                let content = std::fs::read_to_string(&p)
-                    .map_err(|e| format!("failed to read vector store: {}", e))?;
+                // 逐行解码（BUG-20261222-006）：撕裂尾读失败不再静默 0 删；
+                // 解析失败行随 kept 原样保留（删除只作用于解析出的目标行）。
+                let raw =
+                    std::fs::read(&p).map_err(|e| format!("failed to read vector store: {}", e))?;
+                let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
                 let mut removed = false;
                 let mut kept = String::new();
-                for line in content.lines() {
+                for line in &lines {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -1509,10 +1522,12 @@ impl MemoryHandler {
         let items: Vec<serde_json::Value> = tokio::task::spawn_blocking({
             let p = jsonl_path.clone();
             move || -> Result<Vec<serde_json::Value>, String> {
-                let content = std::fs::read_to_string(&p)
-                    .map_err(|e| format!("failed to read vector store: {}", e))?;
+                // 逐行解码（BUG-20261222-006）：撕裂尾只损失自身。
+                let raw =
+                    std::fs::read(&p).map_err(|e| format!("failed to read vector store: {}", e))?;
+                let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
                 let mut items: Vec<serde_json::Value> = Vec::new();
-                for line in content.lines() {
+                for line in &lines {
                     let line = line.trim();
                     if line.is_empty() {
                         continue;
@@ -1572,11 +1587,14 @@ impl MemoryHandler {
             let p = jsonl_path.clone();
             let id = id.to_string();
             move || -> Result<bool, String> {
-                let content = std::fs::read_to_string(&p)
-                    .map_err(|e| format!("failed to read vector store: {}", e))?;
+                // 逐行解码（BUG-20261222-006）：撕裂尾读失败不再静默 0 放行；
+                // 解析失败行随 kept 原样保留（改写只作用于解析出的目标行）。
+                let raw =
+                    std::fs::read(&p).map_err(|e| format!("failed to read vector store: {}", e))?;
+                let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
                 let mut released = false;
                 let mut kept = String::new();
-                for line in content.lines() {
+                for line in &lines {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -1805,8 +1823,9 @@ fn count_jsonl_lines(path: &std::path::Path) -> usize {
     if !path.exists() {
         return 0;
     }
-    std::fs::read_to_string(path)
-        .map(|c| c.lines().filter(|l| !l.trim().is_empty()).count())
+    // 逐行解码（BUG-20261222-006）：撕裂尾文件计数不再静默 0。
+    std::fs::read(path)
+        .map(|raw| nemesis_utils::file::decode_jsonl_lines(&raw).0.len())
         .unwrap_or(0)
 }
 

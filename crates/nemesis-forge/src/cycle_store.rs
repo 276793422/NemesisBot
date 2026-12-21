@@ -62,11 +62,17 @@ impl CycleStore {
 
         let file_path = month_dir.join(format!("{}.jsonl", day_part));
 
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&file_path)
-            .await?;
+        // 撕裂尾修复（BUG-20261222-006）：append 前补齐无换行尾巴不粘连；
+        // 句柄 read+append 并申请（append 句柄 Windows 无读权限）。
+        let mut file = {
+            let mut std_file = std::fs::OpenOptions::new()
+                .read(true)
+                .create(true)
+                .append(true)
+                .open(&file_path)?;
+            let _ = nemesis_utils::file::repair_torn_tail(&mut std_file);
+            tokio::fs::File::from_std(std_file)
+        };
 
         let mut line = serde_json::to_string(cycle)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
@@ -128,12 +134,11 @@ impl CycleStore {
                     }
                 }
 
-                let content = tokio::fs::read_to_string(month_path.join(name_str)).await?;
-                for line in content.lines() {
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
+                // 逐行解码（BUG-20261222-006）：单月文件撕裂尾只损失该行，
+                // 不让一个坏月文件 Err 毒化全部历史读取。
+                let raw = tokio::fs::read(month_path.join(name_str)).await?;
+                let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
+                for line in &lines {
                     if let Ok(cycle) = serde_json::from_str::<LearningCycle>(line) {
                         results.push(cycle);
                     }

@@ -56,10 +56,14 @@ impl CaptureStore {
                 serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
             );
         }
+        // 撕裂尾修复（BUG-20261222-006）：append 前补齐无换行尾巴不粘连；
+        // 句柄 read+append 并申请（append 句柄 Windows 无读权限）。
         let mut f = std::fs::OpenOptions::new()
+            .read(true)
             .create(true)
             .append(true)
             .open(&path)?;
+        let _ = nemesis_utils::file::repair_torn_tail(&mut f);
         writeln!(f, "{record}")?;
         Ok(())
     }
@@ -75,7 +79,11 @@ impl CaptureStore {
         };
         let mut recent: std::collections::VecDeque<serde_json::Value> =
             std::collections::VecDeque::with_capacity(limit.min(1024));
-        for l in BufReader::new(f).lines().map_while(|l| l.ok()) {
+        for l in BufReader::new(f).lines() {
+            // 逐行隔离（BUG-20261222-006）：坏 UTF-8 行只损失自身——旧
+            // `map_while(|l| l.ok())` 在首个坏行处停转，坏行之后的全部
+            // 记录从「最近捕获」视图静默消失（BUG-20261121-058② 同根因）。
+            let Ok(l) = l else { continue };
             if limit == 0 {
                 break; // 旧形态 limit=0 返回空，语义不变
             }

@@ -1261,3 +1261,32 @@ async fn test_memory_config_set_recall_params_out_of_range_loud() {
             .exists()
     );
 }
+
+// BUG-20261222-006：fallback 直读路径撕裂尾——entries.list 不整文件 Err
+// （与 nemesis-memory VectorStore 同一文件、同一缺陷的旁路入口）。
+#[tokio::test]
+async fn entries_list_torn_multibyte_tail_lists_healthy_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    // 新路径（migrate 的目标；文件在场则 migrate no-op）。
+    let jsonl = ws
+        .join("memory_vector")
+        .join("vector")
+        .join("vector_store.jsonl");
+    std::fs::create_dir_all(jsonl.parent().unwrap()).unwrap();
+    let mut bytes: Vec<u8> = b"{\"id\":\"a\",\"content\":\"first\"}\n".to_vec();
+    bytes.extend_from_slice(b"{\"id\":\"\xE5");
+    std::fs::write(&jsonl, &bytes).unwrap();
+
+    let handler = MemoryHandler;
+    let ctx = make_ctx(&dir);
+    let result = handler
+        .handle_cmd("entries.list", None, &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    let arr = result["entries"].as_array().unwrap();
+    assert_eq!(arr.len(), 1, "撕裂尾只损失自身，完好条目照常列出");
+    assert_eq!(result["total"], 1);
+    assert_eq!(arr[0]["content"], "first");
+}

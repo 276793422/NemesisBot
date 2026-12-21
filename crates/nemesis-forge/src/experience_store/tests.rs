@@ -785,3 +785,64 @@ async fn bug071_cleanup_survives_transient_handle_hold() {
     assert!(!held.exists(), "held expired file must be gone after sweep");
     assert!(!free.exists());
 }
+
+// BUG-20261222-006：撕裂尾（无换行 + 劈中多字节字符）读侧不毒化整体、
+// append 前补尾不粘连。
+#[tokio::test]
+async fn torn_multibyte_tail_read_all_loads_healthy_prefix() {
+    use crate::types::CollectedExperience;
+    let dir = tempfile::tempdir().unwrap();
+    let exp_dir = dir.path().join("experiences");
+    std::fs::create_dir_all(&exp_dir).unwrap();
+    let path = exp_dir.join("experiences.jsonl");
+    let ce = CollectedExperience {
+        experience: make_experience("healthy"),
+        dedup_hash: "h".into(),
+    };
+    let mut bytes = serde_json::to_string(&ce).unwrap().into_bytes();
+    bytes.push(b'\n');
+    bytes.extend_from_slice(b"{\"experience\":{\"tool_name\":\"\xE5");
+    std::fs::write(&path, &bytes).unwrap();
+
+    let store = ExperienceStore::from_forge_dir(dir.path());
+    let all = store.read_all().await.unwrap();
+    assert_eq!(all.len(), 1, "撕裂尾只损失自身，完好前缀照常加载");
+    assert_eq!(all[0].experience.tool_name, "healthy");
+}
+
+#[tokio::test]
+async fn append_after_torn_tail_keeps_new_entry_parseable() {
+    use crate::types::CollectedExperience;
+    let dir = tempfile::tempdir().unwrap();
+    let exp_dir = dir.path().join("experiences");
+    std::fs::create_dir_all(&exp_dir).unwrap();
+    let path = exp_dir.join("experiences.jsonl");
+    // 好一行 + 无换行撕裂尾。
+    let mut bytes = serde_json::to_string(&CollectedExperience {
+        experience: make_experience("healthy"),
+        dedup_hash: "h".into(),
+    })
+    .unwrap()
+    .into_bytes();
+    bytes.push(b'\n');
+    bytes.extend_from_slice(b"{\"experience\":{\"tool_name\":\"\xE5");
+    std::fs::write(&path, &bytes).unwrap();
+
+    let store = ExperienceStore::from_forge_dir(dir.path());
+    store
+        .append(&CollectedExperience {
+            experience: make_experience("fresh"),
+            dedup_hash: "h2".into(),
+        })
+        .await
+        .unwrap();
+
+    let all = store.read_all().await.unwrap();
+    assert_eq!(
+        all.len(),
+        2,
+        "撕裂尾补齐后新条目独立成行（修复前：拼接撕裂尾同一行，两行解析全丢只剩 healthy）"
+    );
+    assert_eq!(all[0].experience.tool_name, "healthy");
+    assert_eq!(all[1].experience.tool_name, "fresh");
+}

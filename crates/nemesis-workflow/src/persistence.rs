@@ -1,7 +1,7 @@
 //! JSONL-based persistence for workflow executions.
 
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, TimeDelta};
@@ -44,10 +44,14 @@ impl WorkflowPersistence {
             std::fs::create_dir_all(parent)?;
         }
 
+        // 撕裂尾修复（BUG-20261222-006）：append 前补齐无换行尾巴不粘连；
+        // 句柄 read+append 并申请（append 句柄 Windows 无读权限）。
         let mut file = std::fs::OpenOptions::new()
+            .read(true)
             .create(true)
             .append(true)
             .open(&self.file_path)?;
+        let _ = nemesis_utils::file::repair_torn_tail(&mut file);
 
         let mut line = serde_json::to_string(execution)?;
         line.push('\n');
@@ -70,14 +74,16 @@ impl WorkflowPersistence {
             return Ok(vec![]);
         }
 
-        let file = std::fs::File::open(&self.file_path)?;
-        let reader = std::io::BufReader::new(file);
+        // 逐行解码（BUG-20261222-006）：撕裂尾劈中多字节字符只损失该行，
+        // 不让单条坏行 `line?` 整体 Err（engine 崩溃恢复 load_execution
+        // 走本读取面）。
+        let raw = std::fs::read(&self.file_path)?;
+        let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
 
         // Later entries overwrite earlier ones for the same ID.
         let mut map: HashMap<String, Execution> = HashMap::new();
 
-        for line in reader.lines() {
-            let line = line?;
+        for line in &lines {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -104,17 +110,36 @@ impl WorkflowPersistence {
             return Ok(false);
         }
 
-        let all = self.list_executions()?;
-        let before_len = all.len();
-        let remaining: Vec<&Execution> = all.iter().filter(|e| e.id != id).collect();
-
-        if remaining.len() == before_len {
-            // Not found
+        // 行级重写（BUG-20261222-005 同族不变量）：解析失败行原样保留，
+        // 改写只作用于解析出的目标条目；目标 id 的全部快照行删除。
+        let raw = std::fs::read(&self.file_path)?;
+        let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
+        let mut removed = false;
+        let mut kept = String::new();
+        for line in &lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let is_target = serde_json::from_str::<Execution>(trimmed)
+                .map(|e| e.id == id)
+                .unwrap_or(false);
+            if is_target {
+                removed = true;
+                continue;
+            }
+            kept.push_str(trimmed);
+            kept.push('\n');
+        }
+        if !removed {
             return Ok(false);
         }
-
-        // Rewrite the file with only the remaining executions
-        self.rewrite_file(&remaining)?;
+        nemesis_utils::file::write_file_atomic(
+            &self.file_path.to_string_lossy(),
+            kept.as_bytes(),
+            0o644,
+        )
+        .map_err(|e| PersistenceError::Io(std::io::Error::other(e)))?;
         Ok(true)
     }
 
@@ -128,41 +153,39 @@ impl WorkflowPersistence {
             return Ok(0);
         }
 
-        let all = self.list_executions()?;
         let cutoff = Local::now() - TimeDelta::days(max_age_days as i64);
-
-        let remaining: Vec<&Execution> = all.iter().filter(|e| e.started_at > cutoff).collect();
-
-        let removed = all.len() - remaining.len();
+        let raw = std::fs::read(&self.file_path)?;
+        let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
+        let mut removed = 0usize;
+        let mut kept = String::new();
+        for line in &lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // 解析失败行原样保留（BUG-20261222-005 同族：清理不吃数据）。
+            let Ok(execution) = serde_json::from_str::<Execution>(trimmed) else {
+                kept.push_str(trimmed);
+                kept.push('\n');
+                continue;
+            };
+            if execution.started_at > cutoff {
+                kept.push_str(trimmed);
+                kept.push('\n');
+            } else {
+                removed += 1;
+            }
+        }
         if removed > 0 {
-            self.rewrite_file(&remaining)?;
+            nemesis_utils::file::write_file_atomic(
+                &self.file_path.to_string_lossy(),
+                kept.as_bytes(),
+                0o644,
+            )
+            .map_err(|e| PersistenceError::Io(std::io::Error::other(e)))?;
         }
 
         Ok(removed)
-    }
-
-    /// Rewrite the JSONL file with the given executions.
-    fn rewrite_file(&self, executions: &[&Execution]) -> Result<(), PersistenceError> {
-        // Write to a temp file first, then rename for atomicity
-        let tmp_path = self.file_path.with_extension("jsonl.tmp");
-
-        {
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)?;
-
-            for execution in executions {
-                let mut line = serde_json::to_string(execution)?;
-                line.push('\n');
-                file.write_all(line.as_bytes())?;
-            }
-        }
-
-        // Atomic rename
-        std::fs::rename(&tmp_path, &self.file_path)?;
-        Ok(())
     }
 }
 

@@ -621,6 +621,34 @@ fn validate_decision_rejects_wrong_arity() {
     assert!(err.contains("只接受 1 条源"), "实际错误: {err}");
 }
 
+#[test]
+fn validate_decision_dedups_repeated_source_ids() {
+    let known: HashSet<String> = ["a".to_string(), "b".to_string()].into();
+
+    // 重复 id 不得充当多条源：merge ["a","a"] 去重后只剩 1 条 → 拒绝
+    let err = validate_decision(
+        &json!({"action": "merge", "source_ids": ["a", "a"]}),
+        &known,
+    )
+    .unwrap_err();
+    assert!(err.contains("至少 2 条源"), "实际错误: {err}");
+
+    // 含重复但去重后仍 >=2 条不同源 → 接受，source_ids 去重保序
+    let d = validate_decision(
+        &json!({"action": "merge", "source_ids": ["b", "a", "b"]}),
+        &known,
+    )
+    .unwrap();
+    assert_eq!(d.source_ids, vec!["b", "a"]);
+
+    // 单源动作的重复 id 同义于 1 条源 → 接受
+    for action in ["promote", "expire", "keep"] {
+        let d = validate_decision(&json!({"action": action, "source_ids": ["a", "a"]}), &known)
+            .unwrap_or_else(|e| panic!("{action} 应接受: {e}"));
+        assert_eq!(d.source_ids, vec!["a"]);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 宿主产出（merge 拼接去重 / apply 幂等）
 // ---------------------------------------------------------------------------
@@ -778,6 +806,29 @@ async fn apply_decision_rejects_already_settled() {
     assert!(err.contains("已被处理过"), "实际错误: {err}");
 }
 
+#[tokio::test]
+async fn apply_decision_rejects_repeated_source_id() {
+    let mgr = mem_manager();
+    let id = mgr.store_entry(entry("single source entry")).await.unwrap();
+
+    // 未经协议层校验的决策（手工构造）带重复 id：执行闸硬拦——
+    // 单源自我合并 = 把一条记忆原样复制成新 long_term 条目。
+    let decision = DreamDecision {
+        action: DreamAction::Merge,
+        source_ids: vec![id.clone(), id.clone()],
+        reason: String::new(),
+    };
+    let err = apply_decision(&mgr, &decision, Local::now())
+        .await
+        .unwrap_err();
+    assert!(err.contains("重复"), "实际错误: {err}");
+
+    // 效果面：库内条目数不变、原条目未被处理
+    let all = mgr.list_all_entries().await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert!(!is_dream_settled(&all[0]));
+}
+
 // ---------------------------------------------------------------------------
 // sweep 闭环（②+③ 一轮，mock LLM + 临时工作区）
 // ---------------------------------------------------------------------------
@@ -875,6 +926,56 @@ async fn run_sweep_second_round_idempotent() {
         merged.metadata.get(META_DREAM_MERGED_FROM).unwrap(),
         &format!("{id_a},{id_b}")
     );
+}
+
+#[tokio::test]
+async fn run_sweep_rejects_self_merge_by_repeated_id() {
+    let mgr = mem_manager();
+    // 布景：1 条活跃条目 + 1 条已处理（settled）的同内容旧条目——关系信号按
+    // 全量计算，活跃条目「疑似重复条目数=1」但候选视野里只有它一个 id。
+    let mut settled = entry("deploy bot on port 8080");
+    settled.metadata.insert(
+        META_DREAM_PROCESSED_AT.to_string(),
+        Local::now().to_rfc3339(),
+    );
+    mgr.store_entry(settled).await.unwrap();
+    let mut a = entry("deploy bot on port 8080");
+    a.metadata
+        .insert(META_RECALL_COUNT.to_string(), "5".to_string());
+    let id_a = mgr.store_entry(a).await.unwrap();
+
+    let all = mgr.list_all_entries().await.unwrap();
+    let cands = select_candidates(all, &DreamingWeights::default(), 8, Local::now());
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].signals.duplicate_count, 1);
+
+    // LLM 把唯一候选 id 重复填进 merge
+    let response = format!(
+        r#"{{"decisions": [{{"action": "merge", "source_ids": ["{id_a}", "{id_a}"], "reason": "重复"}}]}}"#
+    );
+    let (llm, _) = MockDreamLlm::new(response);
+    let report = run_sweep(&mgr, &llm, &DreamingWeights::default(), 8, Local::now())
+        .await
+        .unwrap();
+
+    assert_eq!(report.decisions_rejected, 1);
+    assert_eq!(report.merged, 0);
+    assert!(
+        report.notes.iter().any(|n| n.contains("至少 2 条源")),
+        "{:?}",
+        report.notes
+    );
+
+    // 效果面：没有复制出新条目；原条目未被处理（召回记账与硬保护保留）
+    let all = mgr.list_all_entries().await.unwrap();
+    assert_eq!(all.len(), 2);
+    assert!(
+        all.iter()
+            .all(|e| !e.metadata.contains_key(META_DREAM_MERGED_FROM))
+    );
+    let a_after = mgr.get(&id_a).await.unwrap().unwrap();
+    assert!(!is_dream_settled(&a_after));
+    assert_eq!(a_after.metadata.get(META_RECALL_COUNT).unwrap(), "5");
 }
 
 #[tokio::test]

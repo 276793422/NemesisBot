@@ -319,3 +319,81 @@ fn orphan_append_eval_rejected() {
         "迟到留痕不得复活已三清的台账文件"
     );
 }
+
+// BUG-20261222-006：evals 台账撕裂尾——读侧不整文件静默空、append 前补尾
+// 不粘连（修复前：read_to_string 失败 = 静默空 vec；无换行尾 = 新记录拼上
+// 撕裂行两行全丢）。
+#[test]
+fn torn_multibyte_tail_evals_still_load_healthy_prefix() {
+    let (_d, ws) = tmp_ws();
+    save_registry(&ws, &[mk_entry("G1", GoalStatus::Active)]).unwrap();
+    append_eval(
+        &ws,
+        "G1",
+        &EvalRecord {
+            at_ms: 1_000,
+            round: 1,
+            verdict: "continue".to_string(),
+            gap: Some("缺口".to_string()),
+            model: "test-model".to_string(),
+            duration_ms: 100,
+            raw_excerpt: String::new(),
+        },
+    )
+    .unwrap();
+    let path = goals_dir(&ws).join("G1.evals.jsonl");
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"{\"verdict\":\"\xE5").unwrap();
+    }
+    let tail = read_evals_tail(&ws, "G1", 10);
+    assert_eq!(tail.len(), 1, "撕裂尾只损失自身，完好前缀照常加载");
+    assert_eq!(tail[0].verdict, "continue");
+}
+
+#[test]
+fn append_eval_after_torn_tail_keeps_new_record_parseable() {
+    let (_d, ws) = tmp_ws();
+    save_registry(&ws, &[mk_entry("G1", GoalStatus::Active)]).unwrap();
+    let path = goals_dir(&ws).join("G1.evals.jsonl");
+    // 手工布景：好一行 + 无换行撕裂尾。
+    let mut bytes = serde_json::to_string(&EvalRecord {
+        at_ms: 1_000,
+        round: 1,
+        verdict: "continue".to_string(),
+        gap: None,
+        model: "test-model".to_string(),
+        duration_ms: 100,
+        raw_excerpt: String::new(),
+    })
+    .unwrap()
+    .into_bytes();
+    bytes.push(b'\n');
+    bytes.extend_from_slice(b"{\"verdict\":\"\xE5");
+    std::fs::create_dir_all(goals_dir(&ws)).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+
+    append_eval(
+        &ws,
+        "G1",
+        &EvalRecord {
+            at_ms: 2_000,
+            round: 2,
+            verdict: "done".to_string(),
+            gap: None,
+            model: "test-model".to_string(),
+            duration_ms: 100,
+            raw_excerpt: String::new(),
+        },
+    )
+    .unwrap();
+
+    let tail = read_evals_tail(&ws, "G1", 10);
+    assert_eq!(tail.len(), 2, "撕裂尾补齐后新记录独立成行");
+    assert_eq!(tail[0].verdict, "continue");
+    assert_eq!(tail[1].verdict, "done");
+}

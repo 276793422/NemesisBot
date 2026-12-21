@@ -473,11 +473,15 @@ pub fn append_timeline(
         "summary": summary,
     });
     use std::io::Write;
+    // 撕裂尾修复（BUG-20261222-006）：append 前补齐无换行尾巴不粘连；
+    // 句柄 read+append 并申请（append 句柄 Windows 无读权限）。
     let mut f = std::fs::OpenOptions::new()
+        .read(true)
         .create(true)
         .append(true)
         .open(root.join("timeline.jsonl"))
         .map_err(|e| format!("打开 timeline.jsonl 失败: {e}"))?;
+    let _ = nemesis_utils::file::repair_torn_tail(&mut f);
     writeln!(f, "{event}").map_err(|e| format!("追加 timeline 事件失败: {e}"))
 }
 

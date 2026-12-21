@@ -357,3 +357,54 @@ fn sweep_executions_missing_dir_is_zero() {
     let removed = super::sweep_stale_execution_files(&root, std::time::Duration::ZERO);
     assert_eq!(removed, 0);
 }
+
+// BUG-20261222-006：撕裂尾读侧——单条坏行不毒化 list_executions 整体。
+#[test]
+fn torn_multibyte_tail_list_executions_loads_healthy_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("executions.jsonl");
+    let persistence = WorkflowPersistence::new(&path);
+    persistence
+        .save_execution(&Execution::new("wf1".to_string(), HashMap::new()))
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"{\"id\":\"\xE5").unwrap();
+    }
+
+    let persistence2 = WorkflowPersistence::new(&path);
+    let list = persistence2.list_executions().unwrap();
+    assert_eq!(list.len(), 1, "撕裂尾只损失自身，完好前缀照常加载");
+    assert_eq!(list[0].workflow_name, "wf1");
+}
+
+// BUG-20261222-005：delete_execution 重写不丢解析失败行（与 nemesis-memory
+// episodic 同族不变量：改写只作用于解析出的条目）。
+#[test]
+fn delete_execution_keeps_unparsable_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("executions.jsonl");
+    let persistence = WorkflowPersistence::new(&path);
+    let e = Execution::new("wf2".to_string(), HashMap::new());
+    persistence.save_execution(&e).unwrap();
+    // 合法 UTF-8 但非 JSON 的损坏行。
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "{{not json").unwrap();
+    }
+
+    assert!(persistence.delete_execution("wf2", &e.id).unwrap());
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        content.lines().any(|l| l == "{not json"),
+        "delete 重写保留损坏行（修复前：重写只含解析出的条目，损坏行静默消失）"
+    );
+}

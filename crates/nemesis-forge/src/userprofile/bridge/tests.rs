@@ -690,3 +690,79 @@ fn concurrent_append_observation_and_resolve_no_lost_lines() {
         admitted_total
     );
 }
+
+// BUG-20261222-006：队列文件撕裂尾——读侧不静默空、ack 显式消费不被读失败
+// 阻断、append 前补尾不粘连。
+#[test]
+fn torn_multibyte_tail_pending_reads_and_ack_survive() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    append_lessons(ws, &[lesson("好教训")]);
+    let path = outbound_lessons_path(ws);
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"{\"id\":\"\xE5").unwrap();
+    }
+    let pending = read_pending_lessons(ws, 10);
+    assert_eq!(pending.len(), 1, "撕裂尾只损失自身，完好条目照常可见");
+    assert_eq!(ack_lessons(ws, &[pending[0].id.clone()]).unwrap(), 1);
+    // ack 重写保留撕裂行（与「损坏行原样保留」同一不变量）。
+    let bytes = std::fs::read(&path).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains('\u{FFFD}'),
+        "撕裂行 ack 重写后仍在（原样保留）"
+    );
+}
+
+#[test]
+fn append_observation_after_torn_tail_keeps_new_record_parseable() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    let path = observations_path(ws);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // 手工布景：好一行 + 无换行撕裂尾。
+    let mut bytes = serde_json::to_string(&ObservationEntry {
+        id: "obs-1".into(),
+        ts_ms: 1_700_000_000_000,
+        kind: "observation".into(),
+        category: "workflow".into(),
+        content: "好观察".into(),
+        confidence: 0.5,
+        steps: Vec::new(),
+        scope: String::new(),
+        status: OBS_STATUS_PENDING.into(),
+        resolved_ts_ms: None,
+    })
+    .unwrap()
+    .into_bytes();
+    bytes.push(b'\n');
+    bytes.extend_from_slice(b"{\"id\":\"\xE5");
+    std::fs::write(&path, &bytes).unwrap();
+
+    append_observations(
+        ws,
+        &[ObservationEntry {
+            id: "obs-2".into(),
+            ts_ms: 1_700_000_001_000,
+            kind: "observation".into(),
+            category: "workflow".into(),
+            content: "新观察".into(),
+            confidence: 0.5,
+            steps: Vec::new(),
+            scope: String::new(),
+            status: OBS_STATUS_PENDING.into(),
+            resolved_ts_ms: None,
+        }],
+    );
+
+    let pending = read_pending_observations(ws, 10);
+    assert_eq!(pending.len(), 2, "撕裂尾补齐后新观察独立成行");
+    // append 会重生成 id，按内容断言。
+    assert_eq!(pending[0].content, "好观察");
+    assert_eq!(pending[1].content, "新观察");
+}

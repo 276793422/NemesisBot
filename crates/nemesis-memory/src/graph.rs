@@ -252,7 +252,8 @@ impl InMemoryGraphStore {
     fn ensure_loaded(&self) {
         if let Some(ref dir) = self.persistence_dir {
             self.load_once.get_or_init(|| {
-                // Errors are logged and swallowed -- the store starts empty.
+                // Errors are logged and swallowed -- only the failing file's side
+                // starts empty (and its rewrite is frozen), see load_from_disk.
                 if let Err(e) = self.load_from_disk(dir) {
                     tracing::warn!("[GraphStore] failed to load from disk: {e}");
                 }
@@ -265,78 +266,100 @@ impl InMemoryGraphStore {
     /// 加载语义（数据保全优先，与 vector store 同型）：文件整体不可读
     /// → 置位对应降级旗标并返回 Err（后续该文件覆写冻结）；单行解析
     /// 失败 → 原始行留档（rewrite 时写回，不静默消失）。
+    ///
+    /// 两个文件各自独立加载（互不牵连）：任一侧失败只冻结该文件，另一侧
+    /// 照常进内存——「未加载 + 未冻结」= 空索引覆写销毁该文件历史。
     fn load_from_disk(&self, dir: &Path) -> Result<(), String> {
-        // Load entities
-        let entities_path = dir.join("entities.jsonl");
-        if entities_path.exists() {
-            let data = std::fs::read_to_string(&entities_path).map_err(|e| {
-                self.entities_load_failed
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                format!("entities.jsonl unreadable (rewrite frozen): {e}")
-            })?;
-            for line in data.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+        // BUG-20261222-004：两文件独立加载互不早退（旧实现 entities 读失败 `?`
+        // 早退，triples 未进内存却未冻结，首个 triple 变更即覆写销毁历史）。
+        let mut errs: Vec<String> = Vec::new();
+        if let Err(e) = self.load_entities_file(&dir.join("entities.jsonl")) {
+            errs.push(e);
+        }
+        if let Err(e) = self.load_triples_file(&dir.join("triples.jsonl")) {
+            errs.push(e);
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
+    }
+
+    /// 加载单个 `entities.jsonl`（文件不存在 = 空库，非失败）。
+    fn load_entities_file(&self, path: &Path) -> Result<(), String> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let data = std::fs::read_to_string(path).map_err(|e| {
+            self.entities_load_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            format!("entities.jsonl unreadable (rewrite frozen): {e}")
+        })?;
+        for line in data.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<GraphEntity>(trimmed) {
+                Ok(entity) => {
+                    let key = entity.name.to_lowercase();
+                    self.entities.insert(key, entity);
                 }
-                match serde_json::from_str::<GraphEntity>(trimmed) {
-                    Ok(entity) => {
-                        let key = entity.name.to_lowercase();
-                        self.entities.insert(key, entity);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            path = %entities_path.display(),
-                            "[GraphStore] unparsable entity line kept on disk at load"
-                        );
-                        self.unloaded_entity_lines.write().push(trimmed.to_string());
-                    }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        path = %path.display(),
+                        "[GraphStore] unparsable entity line kept on disk at load"
+                    );
+                    self.unloaded_entity_lines.write().push(trimmed.to_string());
                 }
             }
         }
+        Ok(())
+    }
 
-        // Load triples
-        let triples_path = dir.join("triples.jsonl");
-        if triples_path.exists() {
-            let data = std::fs::read_to_string(&triples_path).map_err(|e| {
-                self.triples_load_failed
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                format!("triples.jsonl unreadable (rewrite frozen): {e}")
-            })?;
-            for line in data.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+    /// 加载单个 `triples.jsonl`（文件不存在 = 空库，非失败）。
+    fn load_triples_file(&self, path: &Path) -> Result<(), String> {
+        if !path.exists() {
+            return Ok(());
+        }
+        let data = std::fs::read_to_string(path).map_err(|e| {
+            self.triples_load_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            format!("triples.jsonl unreadable (rewrite frozen): {e}")
+        })?;
+        for line in data.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<GraphTriple>(trimmed) {
+                Ok(triple) => {
+                    // 键统一小写归一，与 add_triple 同源。
+                    let subject = triple.subject.to_lowercase();
+                    let object = triple.object.to_lowercase();
+
+                    self.triples_by_subject
+                        .entry(subject)
+                        .or_default()
+                        .push(triple.clone());
+
+                    self.triples_by_object
+                        .entry(object)
+                        .or_default()
+                        .push(triple);
                 }
-                match serde_json::from_str::<GraphTriple>(trimmed) {
-                    Ok(triple) => {
-                        // 键统一小写归一，与 add_triple 同源。
-                        let subject = triple.subject.to_lowercase();
-                        let object = triple.object.to_lowercase();
-
-                        self.triples_by_subject
-                            .entry(subject)
-                            .or_default()
-                            .push(triple.clone());
-
-                        self.triples_by_object
-                            .entry(object)
-                            .or_default()
-                            .push(triple);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            path = %triples_path.display(),
-                            "[GraphStore] unparsable triple line kept on disk at load"
-                        );
-                        self.unloaded_triple_lines.write().push(trimmed.to_string());
-                    }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        path = %path.display(),
+                        "[GraphStore] unparsable triple line kept on disk at load"
+                    );
+                    self.unloaded_triple_lines.write().push(trimmed.to_string());
                 }
             }
         }
-
         Ok(())
     }
 

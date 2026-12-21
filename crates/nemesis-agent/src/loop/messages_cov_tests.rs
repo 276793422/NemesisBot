@@ -487,6 +487,26 @@ fn s30_clip_auto_inject_entry_is_char_based_cjk_safe() {
     );
 }
 
+/// BUG-20261222-007 回归锁：S30 截断三项的唯一生产消费点在 memory
+/// 特性块内——三项必须带 no-memory dead_code 闸，否则 agent 不带
+/// memory 的编译形态（`-p nemesis-web` 窄档 clippy）在 `-D warnings` 下红。
+#[test]
+fn s30_clip_helpers_carry_no_memory_dead_code_gate() {
+    const GATE: &str = r#"#[cfg_attr(not(feature = "memory"), allow(dead_code))]"#;
+    let src = include_str!("messages.rs");
+    for decl in [
+        "pub(crate) const MEMORY_INJECT_ENTRY_CHARS: usize",
+        "pub(crate) const MEMORY_INJECT_TRUNCATION_MARK: &str",
+        "pub(crate) fn clip_auto_inject_entry(",
+    ] {
+        let idx = src
+            .find(decl)
+            .unwrap_or_else(|| panic!("declaration missing: {decl}"));
+        let before = src[..idx].trim_end();
+        assert!(before.ends_with(GATE), "{decl} 缺 no-memory dead_code 闸");
+    }
+}
+
 /// S30 调用点：超限记忆条目经 `prefetch_memory_context` 注入时带显式截断
 /// 标记，未超限条目逐字节原样（真实 MemoryManager + 确定性 embed，不依赖
 /// 向量插件）。

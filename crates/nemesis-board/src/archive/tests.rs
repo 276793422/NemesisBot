@@ -614,3 +614,30 @@ fn git_baseline_respects_user_repo() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// BUG-20261222-006：append_timeline 前补撕裂尾，新事件独立成行不粘连。
+#[test]
+fn append_timeline_after_torn_tail_keeps_new_event_on_own_line() {
+    let root = temp_root("timeline-torn");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("timeline.jsonl");
+    // 手工布景：好一行 + 无换行撕裂尾。
+    let bytes: Vec<u8> = b"{\"kind\":\"old\",\"summary\":\"ok\"}\n{\"kind\":\"\xE5".to_vec();
+    std::fs::write(&path, &bytes).unwrap();
+
+    append_timeline(&root, "dispatch", Some("12"), "worker-1", "派发子任务").unwrap();
+
+    let raw = std::fs::read(&path).unwrap();
+    let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
+    let parsed: Vec<serde_json::Value> = lines
+        .iter()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    assert_eq!(
+        parsed.len(),
+        2,
+        "撕裂尾补齐后新事件独立成行（修复前：拼接撕裂尾同一行，两行全丢）"
+    );
+    assert_eq!(parsed[1]["kind"], "dispatch");
+    let _ = std::fs::remove_dir_all(&root);
+}
