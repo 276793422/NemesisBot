@@ -1475,7 +1475,11 @@ impl EventWatchManager {
                 self.rules_path.display(),
                 self.global_hourly_cap
             );
+            // BUG-20261222-008：缺省 Burst 在挂起/停转恢复后按全量补帧重放泵体
+            // （proc 采样 / watch reconcile 的 tick 计数器补帧期逐帧打满，千倍频
+            // 空转）。Skip = 采样泵语义：丢帧折叠为一拍，恢复后继续墙钟节奏。
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(PUMP_TICK_MS));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // 家族纪律等待点（BUG-20261115-023）：None 装配（测试常态）回落
             // never-cancelled 默认令牌——令牌臂恒 pending，select 形态与旧版
             // 一致；gateway 装配传真令牌，cancel 后排空窗内不再采样不注入。

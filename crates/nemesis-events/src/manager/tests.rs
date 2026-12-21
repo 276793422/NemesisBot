@@ -2394,3 +2394,26 @@ async fn pump_periodic_sampling_follows_wall_clock_not_iteration_count() {
         after - baseline
     );
 }
+
+// BUG-20261222-008 回归锁：泵 tick（250ms，全仓最高频泵）必须显式设
+// MissedTickBehavior——缺省 Burst 在挂起/长时间停转恢复后按全量补帧重放
+// 泵体（proc 采样与 watch reconcile 的 tick 计数器在补帧期逐帧打满，
+// 千倍频空转 fs 扫描）。Skip = 采样泵语义：丢帧折叠为一拍，恢复后按
+// 新拍继续墙钟节奏（与 BUG-20261212-093 的墙钟口径互补：093 固定
+// 「哪些轮次计数」，本闸固定「停摆后补发多少帧」）。挂 interval 构造
+// 紧邻位置的源码契约锁（运行期无法在单测内复现真实挂起恢复时序）。
+#[test]
+fn pump_tick_carries_missed_tick_behavior() {
+    const CONSTRUCTION: &str =
+        "let mut tick = tokio::time::interval(std::time::Duration::from_millis(PUMP_TICK_MS));";
+    const SKIP: &str = "tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);";
+    let src = include_str!("../manager.rs");
+    let idx = src
+        .find(CONSTRUCTION)
+        .unwrap_or_else(|| panic!("pump tick construction missing"));
+    let after = src[idx + CONSTRUCTION.len()..].trim_start();
+    assert!(
+        after.starts_with(SKIP),
+        "泵 tick 缺 MissedTickBehavior::Skip（挂起恢复 Burst 补帧风暴）"
+    );
+}
