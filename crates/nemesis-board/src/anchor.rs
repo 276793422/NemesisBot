@@ -877,8 +877,14 @@ fn run_exec_anchor(anchor: &AnchorCheck, root: &Path, timeout_secs: u64) -> Exec
     }
     // 树杀前提：Unix 侧进程组（BUG-20261220-016 同族；对齐 shell.rs
     // kill_child_tree 配套——`kill -9 -- -pid` 按进程组定向，子进程须是组长）。
+    // process_group 是 std::os::unix::process::CommandExt 的 trait 方法，
+    // 须 cfg(unix) 内导入才可见（Windows 臂 871-877 同型）；漏导入 =
+    // Linux face E0599 假绿 Windows（BUG-20261222-010）。
     #[cfg(unix)]
-    cmd.process_group(0);
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
