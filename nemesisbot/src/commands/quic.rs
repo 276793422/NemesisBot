@@ -275,7 +275,8 @@ pub(crate) async fn run_relay_server(home: &Path) -> Result<(), String> {
     println!("停机中…");
     match roaming_stop().await {
         Ok(_) => println!("已停机。"),
-        Err(e) => println!("停机异常（中继可能仍在运行）: {e}"),
+        // BUG-20261221-030：停机失败此前仍退码 0（中继可能仍在运行）。
+        Err(e) => return Err(format!("停机异常（中继可能仍在运行）: {e}")),
     }
     Ok(())
 }
