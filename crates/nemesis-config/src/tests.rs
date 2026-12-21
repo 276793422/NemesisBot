@@ -4967,6 +4967,66 @@ fn test_board_conflict_auto_resolve_default_and_roundtrip() {
     assert!(reparsed.board.as_ref().unwrap().conflict_auto_resolve);
 }
 
+#[test]
+fn test_typed_save_roundtrip_preserves_plugins_wasm_sub_keys() {
+    // plugins.wasm 子段未建模键（takeover 总闸 + limits 全局收紧表——
+    // 消费方 nemesisbot plugin_bridge::read_runtime_config 原始 pointer 现读
+    // fuel/max_memory_bytes/max_table_elements/max_instances/call_timeout_secs/
+    // max_host_calls_per_frame/observer_queue_depth）在 typed load→save
+    // round-trip 后必须原样保留。PluginsWasmHostConfig 只建模 enabled 且
+    // 无 flatten extra 时，任何走 typed save_config 的保存都会把 takeover
+    // 与 limits.* 静默抹掉——read_runtime_config 回落默认 = 收紧悄悄失效
+    // （PluginsHostConfig 段级 flatten 保真承诺未覆盖子层级，同款根修）。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let raw = serde_json::json!({
+        "plugins": {
+            "wasm": {
+                "enabled": true,
+                "takeover": false,
+                "limits": {
+                    "fuel": 123,
+                    "max_memory_bytes": 1024,
+                    "max_table_elements": 7,
+                    "max_instances": 2,
+                    "call_timeout_secs": 5,
+                    "max_host_calls_per_frame": 3,
+                    "observer_queue_depth": 16
+                },
+                "some_future_key": { "tuning": [1, 2, 3] }
+            },
+            "some_plugins_level_key": "keep-me"
+        }
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let mut cfg = crate::load_config(&path).unwrap();
+    crate::save_config(&path, &mut cfg).unwrap();
+
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let wasm = &after["plugins"]["wasm"];
+    assert_eq!(
+        wasm["takeover"], false,
+        "takeover 总闸被 typed 保存静默剥离"
+    );
+    assert_eq!(wasm["limits"]["fuel"], 123, "limits.fuel 被静默剥离");
+    assert_eq!(wasm["limits"]["max_memory_bytes"], 1024);
+    assert_eq!(wasm["limits"]["max_table_elements"], 7);
+    assert_eq!(wasm["limits"]["max_instances"], 2);
+    assert_eq!(wasm["limits"]["call_timeout_secs"], 5);
+    assert_eq!(wasm["limits"]["max_host_calls_per_frame"], 3);
+    assert_eq!(wasm["limits"]["observer_queue_depth"], 16);
+    assert_eq!(
+        wasm["some_future_key"]["tuning"][2], 3,
+        "wasm 子段未建模键被静默剥离"
+    );
+    assert_eq!(
+        after["plugins"]["some_plugins_level_key"], "keep-me",
+        "plugins 段级 flatten 保真"
+    );
+}
+
 // ============================================================
 // CFG-01（横扫存量加固）：SecurityConfig `dir_rules` rename 回归锁
 // ============================================================
