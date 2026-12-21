@@ -1257,3 +1257,23 @@ fn ingest_overflow_id_errs() {
         .expect_err("耗尽必须诚实 Err");
     assert!(err.contains("耗尽"), "{err}");
 }
+
+/// BUG-20261222-009：撕裂尾修复——ingest 追加前补 `\n`，断电残留半截行
+/// 不粘死下一批候选（读侧 015 族末行跳过只保前缀，粘行把新候选一起丢）。
+#[test]
+fn test_ingest_torn_tail_repair_keeps_next_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(dir.path());
+    store.ingest(vec![sample_draft("web_1", "问题甲")]).unwrap();
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(store.candidates_path())
+            .unwrap();
+        f.write_all(&[0xE5]).unwrap();
+    }
+    store.ingest(vec![sample_draft("web_2", "问题乙")]).unwrap();
+    let all = store.read_all();
+    assert_eq!(all.len(), 2, "撕裂尾后的新候选必须保全（修复前粘行双丢）");
+}

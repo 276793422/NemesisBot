@@ -458,7 +458,12 @@ fn write_chat_entry(
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+    let mut file = match OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&path)
+    {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!("[chat_log] Failed to open {}: {}", path.display(), e);
@@ -470,6 +475,9 @@ fn write_chat_entry(
             return;
         }
     };
+    // BUG-20261222-009：撕裂尾修复（006 家族同款）——015 只修读侧毒化，
+    // 写侧不修复时半截尾行粘住本行 → 两条记录一起 parse 失败。
+    let _ = nemesis_utils::file::repair_torn_tail(&mut file);
     let mut entry = serde_json::json!({
         "role": role,
         "content": content,
@@ -622,26 +630,24 @@ pub fn read_chat_log(
     )) else {
         return (Vec::new(), 0, false, 0);
     };
-    // is_file 而非 exists：Linux 上 File::open 对目录成功（O_RDONLY 合法），
-    // 而下面 BufReader::lines() 的 count/filter_map 在 read Err（目录 fd 每次
-    // read 都 EISDIR，Lines 迭代器不熔断）上会无限自旋。目录占位按缺失处理
-    // （Windows 上 open 目录本就失败走同臂）。（2026-09-01 Linux 首跑暴露）
-    let file = match File::open(&path) {
-        Ok(f) => f,
+    // BUG-20261222-009：读侧逐行隔离（006 家族同款 decode_jsonl_lines）。
+    // 旧 BufReader::lines() 在非法 UTF-8 行（撕裂尾行）返 Err 即中断——
+    // 其后全部记录从视图消失（写侧 repair 已保全的后续行同样被截断丢）。
+    // 逐行隔离：坏行只损失自身（仍占 raw 行号坐标），后续记录照常加载。
+    // std::fs::read 对目录 Err（Linux EISDIR；2026-09-01 首跑实录旧形态
+    // 对目录 fd 无限自旋）走同臂——原 is_file 语义由 read 失败臂等价承接。
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
         Err(_) => return (Vec::new(), 0, false, 0),
     };
+    let raw_lines = nemesis_utils::file::decode_jsonl_lines(&bytes).0;
 
     let whole_log = limit >= 100_000;
     let mut total = 0usize;
     let mut raw_window: std::collections::VecDeque<String> = Default::default();
     let mut parsed_window: std::collections::VecDeque<Option<Value>> = Default::default();
-    for item in std::io::BufReader::new(file).lines() {
-        // 计数含 Err 项（旧 count() 语义逐字节保持）；Err 后中断（旧
-        // count 照数、pass2 读不到——窗口端等价于在此截断）。
+    for raw in raw_lines {
         total += 1;
-        let Ok(raw) = item else {
-            break;
-        };
         // 静态加密：信封行先解密再进窗/解析（明文行零拷贝放行，
         // 新旧行平滑共存）；total 保持 raw 行号坐标（解密不改行数——
         // rewind message_index 锚与前端行编号链的契约不受影响）。
@@ -718,14 +724,16 @@ pub fn read_boundary_events(session_key: &str) -> Vec<Value> {
     )) else {
         return Vec::new();
     };
-    let file = match File::open(&path) {
-        Ok(f) => f,
+    // BUG-20261222-009：读侧逐行隔离——旧 lines().map_while(ok) 在非法
+    // UTF-8 撕裂行处断流，其后事件从审计/重放视图消失（009 同族读侧）。
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
         Err(_) => return Vec::new(),
     };
-    std::io::BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+    nemesis_utils::file::decode_jsonl_lines(&bytes)
+        .0
+        .iter()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .collect()
 }
 
@@ -2821,10 +2829,17 @@ pub fn append_session_pending(
     }
     let mut f = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(&path)
         .map_err(|e| format!("pending 写入失败: {e}"))?;
-    writeln!(f, "{line}").map_err(|e| format!("pending 写入失败: {e}"))?;
+    // BUG-20261222-009：撕裂尾修复 + 整行（含换行）单次 write_all
+    // （writeln! 两段写并发插段粘行，receipt 016 同款）。
+    let _ = nemesis_utils::file::repair_torn_tail(&mut f);
+    let mut buf = line;
+    buf.push('\n');
+    f.write_all(buf.as_bytes())
+        .map_err(|e| format!("pending 写入失败: {e}"))?;
     Ok(existing + 1)
 }
 
@@ -3678,7 +3693,12 @@ pub fn append_boundary_event(session_key: &str, kind: &str, detail: &str) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+    let mut file = match OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&path)
+    {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!(
@@ -3689,6 +3709,9 @@ pub fn append_boundary_event(session_key: &str, kind: &str, detail: &str) {
             return;
         }
     };
+    // BUG-20261222-009：撕裂尾修复——半截尾行粘住本事件（重放/审计
+    // 证据面丢行）。
+    let _ = nemesis_utils::file::repair_torn_tail(&mut file);
     let entry = serde_json::json!({
         "role": "boundary",
         "event": kind,

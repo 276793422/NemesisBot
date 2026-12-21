@@ -269,9 +269,13 @@ impl CandidateStore {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(self.candidates_path())
             .map_err(|e| format!("open candidates.jsonl: {e}"))?;
+        // BUG-20261222-009：撕裂尾修复——半截尾行粘住下一批候选行
+        // （读侧末行跳过只保前缀，粘行把新候选一起丢）。
+        let _ = nemesis_utils::file::repair_torn_tail(&mut f);
         f.write_all(lines.as_bytes())
             .map_err(|e| format!("append candidates.jsonl: {e}"))?;
         Ok(added)
