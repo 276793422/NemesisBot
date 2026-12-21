@@ -376,6 +376,13 @@ impl PricingStore {
     /// 新增/更新自定义条目（按 model_id 幂等 upsert）。
     pub fn upsert_custom(&self, entry: ModelPricing) -> Result<(), String> {
         validate_custom_entry(&entry)?;
+        // BUG-20261221-040：写路径补跨进程热载——读路径（lookup/list_custom/
+        // meta）有 reload_if_changed 指纹热载（BUG-20261214-001），写路径
+        // 漏接：gateway 常驻实例内存层陈旧时（CLI 独立进程刚直写
+        // pricing_custom.json），本函数以旧快照合并整体覆盖落盘，把外部
+        // 刚写的条目静默抹掉，两侧均无告警。写前与读路径同源重载；
+        // 自写后 refresh_fingerprint 免自读（下方既有逻辑）。
+        self.reload_if_changed();
         let mut layers = self.layers.write().map_err(|e| e.to_string())?;
         // 先从克隆落盘再改内存（对齐 replace_downloaded 的磁盘优先序）：
         // 此前 mem::take 后 `write_json_atomic(...)?` 提前返回——写盘失败
@@ -394,6 +401,9 @@ impl PricingStore {
 
     /// 删除自定义条目。返回是否真的删了。
     pub fn remove_custom(&self, model_id: &str) -> Result<bool, String> {
+        // BUG-20261221-040：写路径跨进程热载（upsert_custom 同款）——陈旧
+        // 内存层删除合并会复活外部刚删掉的条目（把外部删除顶回去）。
+        self.reload_if_changed();
         let mut layers = self.layers.write().map_err(|e| e.to_string())?;
         let before = layers.custom.len();
         // 先从克隆落盘再改内存（同 upsert_custom：写盘失败不清内存层）。

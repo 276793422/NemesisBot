@@ -741,7 +741,8 @@ pub(crate) fn restore_masked_entries(
 
 /// 数组元素身份指纹：剥掉敏感名字段后的深拷贝——掩码还原的元素配对不能
 /// 看凭据值本身（那正是要还原的东西），看其余全部字段。
-fn strip_sensitive_named_fields(v: &serde_json::Value) -> serde_json::Value {
+/// pub(crate)：config.import 的 restore_redacted 数组臂同用（BUG-20261221-041）。
+pub(crate) fn strip_sensitive_named_fields(v: &serde_json::Value) -> serde_json::Value {
     match v {
         serde_json::Value::Object(map) => {
             let mut out = serde_json::Map::new();
@@ -764,7 +765,8 @@ fn strip_sensitive_named_fields(v: &serde_json::Value) -> serde_json::Value {
 /// 的对象元素：唯一命中返回该元素（按身份配对）；零命中（元素同轮被编辑
 /// 过）/歧义（重复指纹，如两条仅 api_key 不同的条目）返回 None（调用方
 /// 回落按下标）。非对象元素（headers/env 等纯标量条目）恒 None。
-fn unique_fingerprint_match<'a>(
+/// pub(crate)：config.import 的 restore_redacted 数组臂同用（BUG-20261221-041）。
+pub(crate) fn unique_fingerprint_match<'a>(
     existing: &'a serde_json::Value,
     elem: &serde_json::Value,
 ) -> Option<&'a serde_json::Value> {

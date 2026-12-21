@@ -638,6 +638,13 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                             for (k, v) in old_obj {
                                 new_obj.entry(k.clone()).or_insert_with(|| v.clone());
                             }
+                            // BUG-20261221-042：model_name 是本命令唯一显式覆盖
+                            // 的旧键（新 entry 恒写尾段别名），or_insert 回填不到
+                            // → 重加丢旧别名，指向它的引用全部悬空；CLI 无
+                            // rename 入口，旧别名回填保引用不断。
+                            if let Some(old_alias) = old_obj.get("model_name") {
+                                new_obj.insert("model_name".to_string(), old_alias.clone());
+                            }
                         }
                         arr.retain(|m| m.get("model").and_then(|v| v.as_str()) != Some(&model));
                         arr.push(entry);

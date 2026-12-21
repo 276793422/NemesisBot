@@ -365,6 +365,59 @@ fn external_corrupt_custom_degrades_to_downloaded() {
     assert!(store.list_custom().is_empty());
 }
 
+// ---------------------------------------------------------------------------
+// BUG-20261221-040：写路径（upsert_custom/remove_custom）跨进程热载——
+// 读路径有指纹热载（20261214-001），写路径漏接：陈旧内存层合并整体覆盖
+// 落盘，把外部写者（CLI 独立进程）刚写的条目静默抹掉 / 刚删的条目复活。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn upsert_custom_reloads_external_writes_before_merge() {
+    let (dir, store) = fresh_store("writereload-upsert");
+    // 实例 1 写入 A（内存层 = [A]）。
+    store.upsert_custom(entry("m-a", 1.0, 1.0)).unwrap();
+    // 模拟 CLI 独立进程直写盘（实例 1 不经内存 API）：文件 = [A, B]。
+    let external = vec![entry("m-a", 1.0, 1.0), entry("m-b", 2.0, 2.0)];
+    std::fs::write(
+        dir.join(super::CUSTOM_FILE),
+        serde_json::to_string(&external).unwrap(),
+    )
+    .unwrap();
+    // 实例 1 upsert C：无修复时以陈旧内存 [A] 合并 → 落盘 [A, C]，B 静默
+    // 消失；修复后写前热载看到 [A, B] → 落盘 [A, B, C]。
+    store.upsert_custom(entry("m-c", 3.0, 3.0)).unwrap();
+    let listed = store.list_custom();
+    let ids: Vec<&str> = listed.iter().map(|p| p.model_id.as_str()).collect();
+    assert!(ids.contains(&"m-a"), "A 必须存活: {ids:?}");
+    assert!(
+        ids.contains(&"m-b"),
+        "外部写入的 B 不得被陈旧合并抹掉: {ids:?}"
+    );
+    assert!(ids.contains(&"m-c"), "C 必须落盘: {ids:?}");
+}
+
+#[test]
+fn remove_custom_reloads_external_writes_no_resurrection() {
+    let (dir, store) = fresh_store("writereload-remove");
+    store.upsert_custom(entry("m-a", 1.0, 1.0)).unwrap();
+    store.upsert_custom(entry("m-b", 2.0, 2.0)).unwrap();
+    // 外部（CLI）删掉 m-a：文件 = [m-b]。
+    let external = vec![entry("m-b", 2.0, 2.0)];
+    std::fs::write(
+        dir.join(super::CUSTOM_FILE),
+        serde_json::to_string(&external).unwrap(),
+    )
+    .unwrap();
+    // 实例 1 remove m-b：无修复时以陈旧内存 [A, B] 过滤 → 落盘 [A]，
+    // 外部删除被复活；修复后写前热载看到 [B] → 落盘空。
+    assert!(store.remove_custom("m-b").unwrap());
+    assert!(
+        store.list_custom().is_empty(),
+        "外部已删的 m-a 不得被陈旧合并复活: {:?}",
+        store.list_custom()
+    );
+}
+
 // BUG-20261214-001 第二张脸：条目侧裸尾段匹配——CLI/WSAPI 用户按配置名
 // （provider/model）加的自定义条目，要能被裸名运行时模型命中；反向
 // （条目裸名、查询带前缀）同样命中（对齐内嵌表查询侧语义）。

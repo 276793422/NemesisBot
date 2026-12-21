@@ -1527,6 +1527,82 @@ async fn test_fi_readd_preserves_tier_vision_and_probe_assets() {
     assert_eq!(e["api_key"], "sk-two", "显式新值照常覆盖");
 }
 
+// BUG-20261221-042：重复 add 不得丢旧 model_name 别名。add 的 entry 恒写
+// 尾段别名，merge 的 or_insert 回填不到这个键 → WSAPI rename / set_default
+// 同步写进来的自定义别名被静默抹掉，指向它的引用（agents.small_model、
+// forge judge_model、/model 切换等）全部悬空；CLI 无 rename 入口。
+#[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
+#[tokio::test]
+async fn test_fi_readd_preserves_custom_alias() {
+    let _guard = crate::GLOBAL_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let th = s11b_temp_home_env();
+    s11b_write_cfg(&th.home, serde_json::json!({"model_list": []}));
+    // 首次 add：model_name = 尾段 "qwen3-30b-a3b"。
+    super::run(
+        super::ModelAction::Add {
+            model: Some("qwen/qwen3-30b-a3b".into()),
+            provider: None,
+            key: Some("sk-one".into()),
+            base: None,
+            proxy: None,
+            auth: None,
+            protocol: None,
+            role: None,
+            stream: None,
+            vision: None,
+            data_class: None,
+            region: None,
+            vendor_filing: None,
+            vendor_agreement: None,
+            vendor_data_source: None,
+            default: false,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    // 模拟 WSAPI rename / set_default 同步写：自定义别名 + 引用它的消费键。
+    {
+        let mut cfg = s11b_read_cfg(&th.home);
+        cfg["model_list"][0]["model_name"] = serde_json::json!("my-qwen");
+        cfg["agents"]["defaults"]["small_model"] = serde_json::json!("my-qwen");
+        s11b_write_cfg(&th.home, cfg);
+    }
+    // 重复 add（换 key）：新 entry 显式写 model_name=尾段，merge 后必须
+    // 回填旧别名而不是让新尾段赢。
+    super::run(
+        super::ModelAction::Add {
+            model: Some("qwen/qwen3-30b-a3b".into()),
+            provider: None,
+            key: Some("sk-two".into()),
+            base: None,
+            proxy: None,
+            auth: None,
+            protocol: None,
+            role: None,
+            stream: None,
+            vision: None,
+            data_class: None,
+            region: None,
+            vendor_filing: None,
+            vendor_agreement: None,
+            vendor_data_source: None,
+            default: false,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let e = &s11b_read_cfg(&th.home)["model_list"][0];
+    assert_eq!(
+        e["model_name"], "my-qwen",
+        "重复 add 不得抹掉 rename 写入的自定义别名"
+    );
+    assert_eq!(e["api_key"], "sk-two", "显式新值照常覆盖");
+}
+
 #[cfg(windows)] // Windows-form CLI test (Linux nightly: excluded, sweep)
 #[tokio::test]
 async fn test_fi_new_add_still_tags_auto_tier() {

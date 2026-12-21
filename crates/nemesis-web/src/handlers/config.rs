@@ -458,11 +458,28 @@ fn restore_redacted(
             }
             n
         }
-        (serde_json::Value::Array(items), Some(serde_json::Value::Array(ex))) => items
-            .iter_mut()
-            .zip(ex.iter())
-            .map(|(iv, ev)| restore_redacted(iv, Some(ev)))
-            .sum(),
+        (serde_json::Value::Array(items), Some(serde_json::Value::Array(ex))) => {
+            let mut n = 0usize;
+            for (i, iv) in items.iter_mut().enumerate() {
+                // BUG-20261221-041：原实现按 `zip(ex.iter())` 下标配对且短路，
+                // 两处破坏：①导入机与导出机数组（model_list 等）顺序/集合
+                // 不同时，incoming 条目 i 的 marker 用 existing 条目 i 的真值
+                // 还原——跨条目凭据错配（同族 BUG-20261114-007，本函数独立
+                // 实现未吸取该教训）；②zip 短路：incoming 长于 existing 时
+                // 尾部条目不被遍历，`__REDACTED__` 占位串原样落盘（违反本
+                // 函数 doc「绝不把占位串当真值落盘」承诺）。改身份指纹配对
+                // （restore_masked_named_fields 数组臂同源）：唯一命中用命中
+                // 元素；零命中/歧义回落按下标（无重排的普通编辑行为不变）；
+                // 越界（`get(i)` None）与非对象 existing 视同无存量 → 占位串
+                // 按 doc 摘除，不落盘。
+                let ex_i = existing
+                    .and_then(|ev| crate::handlers::unique_fingerprint_match(ev, iv))
+                    .or_else(|| ex.get(i))
+                    .filter(|e| e.is_object());
+                n += restore_redacted(iv, ex_i);
+            }
+            n
+        }
         (serde_json::Value::Array(items), None) => {
             items.iter_mut().map(|iv| restore_redacted(iv, None)).sum()
         }
