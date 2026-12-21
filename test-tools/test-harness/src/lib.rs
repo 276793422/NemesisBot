@@ -631,9 +631,10 @@ pub fn spawn_fs_sentinels(roots: Vec<(&'static str, PathBuf)>) -> Vec<notify::Re
 
 /// An isolated test workspace with a .nemesisbot directory.
 pub struct TestWorkspace {
-    /// 仅保活：正常流程永不 Drop（套件 main 以 `std::process::exit` 收尾，
-    /// 不 unwind）；Drop 观测与现场保护见 [`TrackedTempDir`]。路径读取
-    /// 一律走 [`Self::root`]，禁止再摸 `temp_dir.path()`。
+    /// 仅保活：Drop 语义由构造形态决定——[`TestWorkspace::new`]（默认）/
+    /// [`TestWorkspace::new_internal`] = 静默删除；[`TestWorkspace::new_suite_level`]
+    /// = keep-on-drop 取证观测（见 [`TrackedTempDir`]）。路径读取一律走
+    /// [`Self::root`]，禁止再摸 `temp_dir.path()`。
     #[allow(dead_code)]
     temp_dir: TrackedTempDir,
     /// 长名形态的工作区根（无 8.3 短名组件、无 `\\?\` 前缀）。
@@ -674,17 +675,31 @@ fn strip_verbatim(s: &str) -> String {
 impl TestWorkspace {
     /// Create a new isolated test workspace.
     ///
-    /// **套件级**：正常流程永不 Drop（套件 main 以 process::exit 收尾），
-    /// Drop = 异常观测点（打印回溯 + 保现场）。VM/T-MIG 等测试自建自清的
-    /// 内部工作区用 [`TestWorkspace::new_internal`]。
+    /// **安全默认（删除态）**：Drop 静默删除工作区树（pre-033 长期语义）。
+    /// BUG-20261221-057：此前 new() 是套件级 keep-on-drop 形态，cargo-test
+    /// 作用域的用例（69 处）每跑一次触发 UNEXPECTED-WS-DROP 假阳性 +
+    /// `%TEMP%` 树泄漏（实测存量 2156 棵）。取证观测形态只归 bin 套件
+    /// main（process::exit 收尾、正常流程永不 Drop）——用
+    /// [`TestWorkspace::new_suite_level`] 显式取用。
     pub fn new() -> Result<Self> {
+        let temp_dir = TrackedTempDir::new_internal()?;
+        let root = long_form_path(temp_dir.path());
+        Ok(Self { temp_dir, root })
+    }
+
+    /// 套件级工作区（keep-on-drop 取证观测）：Drop 打印 UNEXPECTED-WS-DROP
+    /// 回溯并保现场。**只归 bin 套件 main**（cluster-uat/integration-test/
+    /// agent-bench，`std::process::exit` 收尾故正常流程永不 Drop）；
+    /// cargo-test 作用域一律用 [`TestWorkspace::new`]（删除态）。
+    pub fn new_suite_level() -> Result<Self> {
         let temp_dir = TrackedTempDir::new()?;
         let root = long_form_path(temp_dir.path());
         Ok(Self { temp_dir, root })
     }
 
     /// 内部级工作区：测试函数作用域内正常析构（Drop = 静默删除，不产
-    /// 异常观测假阳性）。其余行为与 [`TestWorkspace::new`] 一致。
+    /// 异常观测假阳性）。与 [`TestWorkspace::new`] 同语义（new 自
+    /// BUG-20261221-057 起即删除态；保留本名为既有调用点零改动）。
     pub fn new_internal() -> Result<Self> {
         let temp_dir = TrackedTempDir::new_internal()?;
         let root = long_form_path(temp_dir.path());

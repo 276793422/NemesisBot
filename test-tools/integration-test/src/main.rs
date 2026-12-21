@@ -352,7 +352,7 @@ async fn main() -> Result<()> {
     println!("  Gateway:   {}", cfg.gateway_bin.display());
 
     // Create isolated workspace for testing
-    let ws = TestWorkspace::new()?;
+    let ws = TestWorkspace::new_suite_level()?;
     println!("  Workspace: {}", ws.path().display());
 
     // Reset counters

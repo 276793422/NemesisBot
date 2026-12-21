@@ -3595,10 +3595,10 @@ async fn main() {
     // ------------------------------------------------------------------
     println!("\n--- Phase 3: Create workspaces ---");
 
-    let ws_a = TestWorkspace::new().expect("Cannot create workspace A");
-    let ws_b = TestWorkspace::new().expect("Cannot create workspace B");
-    let ws_c = TestWorkspace::new().expect("Cannot create workspace C");
-    let ws_d = TestWorkspace::new().expect("Cannot create workspace D");
+    let ws_a = TestWorkspace::new_suite_level().expect("Cannot create workspace A");
+    let ws_b = TestWorkspace::new_suite_level().expect("Cannot create workspace B");
+    let ws_c = TestWorkspace::new_suite_level().expect("Cannot create workspace C");
+    let ws_d = TestWorkspace::new_suite_level().expect("Cannot create workspace D");
     println!("  Workspace A: {}", ws_a.path().display());
     println!("  Workspace B: {}", ws_b.path().display());
     println!("  Workspace C: {}", ws_c.path().display());
