@@ -245,11 +245,12 @@ fn 闸二_冲突冻结_项目查询失败fail_closed() {
         })
         .expect("create issue");
     let conn = rusqlite::Connection::open(
-        std::env::temp_dir().join(format!(
-            "nemesis-core-gatetest-{}-conflict-gate-failclosed",
-            std::process::id()
-        ))
-        .join("board.db"),
+        std::env::temp_dir()
+            .join(format!(
+                "nemesis-core-gatetest-{}-conflict-gate-failclosed",
+                std::process::id()
+            ))
+            .join("board.db"),
     )
     .expect("二连接打开 board.db");
     conn.execute("DELETE FROM project WHERE id = ?1", [project.id])
