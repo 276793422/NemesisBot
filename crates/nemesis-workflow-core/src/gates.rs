@@ -116,14 +116,21 @@ pub fn dispatch_gates(
 
     // 冲突冻结闸（派发单一入口 = 唯一落点）：项目冲突冻结中一律
     // 诚实拒绝——解冻只有一条路（project.resume 补合并回放），不存在旁路。
-    if let Some(pid) = issue.project_id
-        && let Ok(project) = store.get_project(pid)
-        && project.conflict_frozen
-    {
-        return Err(format!(
-            "项目「{}」冲突冻结中，禁止派发（含重派/兜底/autopilot）：先 project.resume 人工落定冲突并补合并冻结期交付",
-            project.name
-        ));
+    // BUG-20261221-038：项目记录查询失败不再静默放行（原 `let Ok(project)`
+    // 把 Err 当「未冻结」= fail-open，与同链 read_input_gate 的 fail-closed
+    // 相反）——查不出 = 无法证明未冻结 = 拒绝派发。
+    if let Some(pid) = issue.project_id {
+        let project = store.get_project(pid).map_err(|e| {
+            format!(
+                "冲突冻结闸：项目记录查询失败（project_id={pid}）：{e}——无法证明项目未冻结，拒绝派发（fail-closed）"
+            )
+        })?;
+        if project.conflict_frozen {
+            return Err(format!(
+                "项目「{}」冲突冻结中，禁止派发（含重派/兜底/autopilot）：先 project.resume 人工落定冲突并补合并冻结期交付",
+                project.name
+            ));
+        }
     }
 
     // 状态闸：blocked/终态不可派发；backlog/todo/in_review 派发即转

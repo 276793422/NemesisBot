@@ -197,6 +197,70 @@ fn 闸二_冲突冻结_冻结拒_解冻放行() {
     dispatch_gates(&store, issue.id).expect("解冻后应放行");
 }
 
+/// BUG-20261221-038：项目记录查询失败 = fail-closed 拒派。原形态
+/// `let Ok(project) = store.get_project(pid)` 把 Err 静默当「未冻结」
+/// 放行（fail-open），与同链 read_input_gate 的 fail-closed 极性相反；
+/// 修复后查不出 = 无法证明未冻结 = 拒绝派发。
+/// （写入侧高位带纪律同模块头——issue id 播种 ≥300，避免与并行写入者
+/// 的进程级计划注册表低带相撞。）
+#[test]
+fn 闸二_冲突冻结_项目查询失败fail_closed() {
+    const ID_FLOOR: i64 = 300;
+    let store = open_store("conflict-gate-failclosed");
+    let actor = actor();
+    let mut last = store
+        .create_issue(NewIssue {
+            title: "id-band seed".into(),
+            ..Default::default()
+        })
+        .expect("seed issue");
+    while last.id < ID_FLOOR {
+        last = store
+            .create_issue(NewIssue {
+                title: format!("id-band filler #{}", last.id),
+                ..Default::default()
+            })
+            .expect("seed filler issue");
+    }
+    // 真建项目再删行（issue.project_id 无 FK，孤儿引用在真实库同样可能
+    // 出现：项目行损坏/迁移截断/手工清理）；create_issue 校验项目存在性，
+    // 故先挂引用后删行。
+    let project = store
+        .create_project(
+            "被删项目",
+            "d",
+            Some(&actor),
+            "📦",
+            "完成即收",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .expect("create project");
+    let issue = store
+        .create_issue(NewIssue {
+            title: "孤儿项目引用单".into(),
+            project_id: Some(project.id),
+            ..Default::default()
+        })
+        .expect("create issue");
+    let conn = rusqlite::Connection::open(
+        std::env::temp_dir().join(format!(
+            "nemesis-core-gatetest-{}-conflict-gate-failclosed",
+            std::process::id()
+        ))
+        .join("board.db"),
+    )
+    .expect("二连接打开 board.db");
+    conn.execute("DELETE FROM project WHERE id = ?1", [project.id])
+        .expect("删项目行（孤儿引用注入）");
+
+    let err = dispatch_gates(&store, issue.id).expect_err("查询失败必须 fail-closed 拒派");
+    assert!(err.contains("冲突冻结闸"), "{err}");
+    assert!(err.contains("fail-closed"), "{err}");
+    assert!(err.contains(&project.id.to_string()), "{err}");
+}
+
 // ---------------------------------------------------------------------------
 // 闸三：状态闸
 // ---------------------------------------------------------------------------

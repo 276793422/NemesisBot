@@ -798,13 +798,6 @@ pub fn dispatch_issue_core(
         serde_json::json!({ "issue_id": issue.id, "issue_number": issue.number }),
     );
 
-    // .5：注入计数只认实际发车的派发（提交失败不计 use_count）。
-    if !experience_ids.is_empty()
-        && let Err(e) = store.mark_team_memory_used(&experience_ids)
-    {
-        tracing::warn!("[Board] team_memory use_count 更新失败（不影响派发）：{e}");
-    }
-
     // 2. 登记派发绑定（peer_chat_callback 的写回路由键）+ 审计活动。
     //    原子占用闸（BUG-2 根修）：claim 返回 None = 并发路径（依赖闸
     //    补派 × 停车场 sweep 等）已占用该 issue → 本次 submit 的 task 诚实
@@ -918,6 +911,16 @@ pub fn dispatch_issue_core(
             ));
         }
     };
+
+    // .5：注入计数只认实际发车的派发（BUG-20261221-037：原在 claim 前计数
+    // ——竞态 Ok(None)/claim Err/transition 失败/submit Err 的未发车派发
+    // 也加 use_count，违反「提交失败不计」注释契约；移到 submit Ok 后，
+    // 任一失败路径零计数）。
+    if !experience_ids.is_empty()
+        && let Err(e) = store.mark_team_memory_used(&experience_ids)
+    {
+        tracing::warn!("[Board] team_memory use_count 更新失败（不影响派发）：{e}");
+    }
 
     // C 里程碑 2（看板项目档案 goal）：派发落定 → records/NB-xx/
     // dispatch.md + timeline（起第 5 参填基线 commit——执行档案 merge
@@ -1054,13 +1057,6 @@ pub fn dispatch_issue_local(
         serde_json::json!({ "issue_id": issue.id, "issue_number": issue.number }),
     );
 
-    // .5：注入计数只认实际发车的派发（镜像 core）。
-    if !experience_ids.is_empty()
-        && let Err(e) = store.mark_team_memory_used(&experience_ids)
-    {
-        tracing::warn!("[Board] team_memory use_count 更新失败（不影响派发）：{e}");
-    }
-
     // 2. 原子占用闸（BUG-2 镜像 core；claim 目标 = 接收者词）。
     //    远端签名升级：bool → Option<i64>（代际号）；None = 已被占用
     //    → 竞态取消；Some(generation) 随执行器请求下行、写回时原样
@@ -1142,6 +1138,14 @@ pub fn dispatch_issue_local(
             ));
         }
     };
+
+    // .5：注入计数只认实际发车的派发（BUG-20261221-037 镜像 core——
+    // submit Ok 后计数，失败路径零计数）。
+    if !experience_ids.is_empty()
+        && let Err(e) = store.mark_team_memory_used(&experience_ids)
+    {
+        tracing::warn!("[Board] team_memory use_count 更新失败（不影响派发）：{e}");
+    }
 
     // C 里程碑 2（镜像 core；POST-submit；本地形态无基线 → None）。
     nemesis_board::archive_writer::write_dispatch_milestone(
@@ -2184,6 +2188,9 @@ mod tier_tests;
 
 #[cfg(test)]
 mod claim_abort_tests;
+
+#[cfg(test)]
+mod use_count_tests;
 
 #[cfg(test)]
 mod read_input_gate_tests;

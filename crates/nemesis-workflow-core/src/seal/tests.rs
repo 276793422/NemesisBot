@@ -546,3 +546,103 @@ fn 封存_引用毒化判据只认系统评论四象限() {
     assert!(last_valid_seal_comment(&[seal(1)]).is_some());
     assert!(last_valid_seal_comment(&[seal(1), rollback(2)]).is_none());
 }
+
+/// BUG-20261221-035 回归锁：git 输出超过 OS 管道缓冲区不得假超时——原形态
+/// 轮询 try_wait 全程不读管道，子进程输出 >64KB（Windows 匿名管缓冲）时
+/// 阻塞在写、永不退出，父进程到点误判「挂死」kill——大索引仓库首封存
+///（ls-files --cached）假超时常态化。fake 进程先写 ~200KB 再正常退出：
+/// 修复前 = 管道填满阻塞 → 超时 Err；修复后 = drain 线程实时收走输出 →
+/// Ok 且输出完整。
+#[cfg(any(windows, unix))]
+#[test]
+fn git_large_output_does_not_deadlock_into_false_timeout() {
+    let root = unique_dir("git_pipefill_fake");
+    std::fs::create_dir_all(&root).expect("mkdir fake root");
+    let big = "x".repeat(200_000);
+    std::fs::write(root.join("big.txt"), &big).expect("write big payload");
+    let fake = root.join(if cfg!(windows) {
+        "git-fake-large.bat"
+    } else {
+        "git-fake-large"
+    });
+    #[cfg(windows)]
+    std::fs::write(&fake, "@echo off\r\ntype big.txt\r\n").expect("write fake");
+    #[cfg(unix)]
+    {
+        std::fs::write(&fake, "#!/bin/sh\ncat big.txt\n").expect("write fake");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake");
+    }
+    let out = super::git_program(fake.to_str().expect("utf8 tmp"), &root, &["status"]);
+    let stdout = out.expect("大输出 fake 必须正常返回（管道阻塞假超时 = 回归）");
+    assert!(
+        stdout.chars().count() >= 190_000,
+        "输出必须完整收走（截断 = drain 缺失）: len={}",
+        stdout.chars().count()
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG-20261221-036 回归锁 A：既有用户仓库零资产变异——info/exclude 幂等
+/// 追加（用户清单保留 + marker 恰一次）、autocrlf 不被改写。
+#[test]
+fn ensure_repo_user_repo_资产零变异() {
+    let root = unique_dir("ensure-user-repo");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    // 预置既有仓库：用户 exclude + autocrlf=true（模拟 Windows 用户全局默认）。
+    super::git(&root, &["init"]).expect("预置 git init");
+    let info_dir = root.join(".git").join("info");
+    std::fs::create_dir_all(&info_dir).expect("mkdir info");
+    std::fs::write(info_dir.join("exclude"), "my-secret*.log\nbuild-local/\n")
+        .expect("写用户 exclude");
+    super::git(&root, &["config", "core.autocrlf", "true"]).expect("钉用户 autocrlf");
+
+    super::ensure_repo(&root).expect("ensure_repo 应成功");
+
+    let exclude = std::fs::read_to_string(info_dir.join("exclude")).expect("读 exclude");
+    assert!(
+        exclude.contains("my-secret*.log") && exclude.contains("build-local/"),
+        "用户忽略清单必须保留: {exclude}"
+    );
+    assert_eq!(
+        exclude.matches(super::SEAL_EXCLUDE_MARKER).count(),
+        1,
+        "封存排除块恰一次（幂等追加）: {exclude}"
+    );
+    let autocrlf = super::git(&root, &["config", "core.autocrlf"]).expect("读 autocrlf");
+    assert_eq!(autocrlf.trim(), "true", "用户仓库 autocrlf 必须不动");
+
+    // 幂等：再次调用不重复追加。
+    super::ensure_repo(&root).expect("二次 ensure_repo");
+    let exclude2 = std::fs::read_to_string(info_dir.join("exclude")).expect("读 exclude2");
+    assert_eq!(
+        exclude2.matches(super::SEAL_EXCLUDE_MARKER).count(),
+        1,
+        "二次调用 marker 仍恰一次: {exclude2}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG-20261221-036 回归锁 B：fresh 仓库（本函数 init）保留原行为——
+/// autocrlf=false 钉扎 + 排除块一次性写入。
+#[test]
+fn ensure_repo_fresh_init_钉autocrlf与排除块() {
+    let root = unique_dir("ensure-fresh-repo");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    super::ensure_repo(&root).expect("fresh ensure_repo");
+    let autocrlf = super::git(&root, &["config", "core.autocrlf"]).expect("读 autocrlf");
+    assert_eq!(autocrlf.trim(), "false", "新封存仓库必须钉 autocrlf=false");
+    let exclude = std::fs::read_to_string(root.join(".git").join("info").join("exclude"))
+        .expect("读 exclude");
+    assert_eq!(
+        exclude.matches(super::SEAL_EXCLUDE_MARKER).count(),
+        1,
+        "fresh 仓库排除块恰一次: {exclude}"
+    );
+    assert!(
+        exclude.contains(".baseline.json"),
+        "管线自产物排除在场: {exclude}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

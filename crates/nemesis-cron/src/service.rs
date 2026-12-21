@@ -915,6 +915,22 @@ impl CronService {
         })
     }
 
+    /// 本进程 fire loop 是否在跑（start() 置 true / stop() 置 false）。
+    ///
+    /// BUG-20261221-034：REPL（`nemesisbot agent`）/ headless（`run`/`acp`）
+    /// 走 minimal 装配——工具注册齐全但从不调 start()，调度循环不存在；
+    /// CronTool 据此在成功响应上追加诚实注记（延迟生效 / 瞬态），
+    /// 与 CLI autopilot「cron 挂载于 gateway 启动同步时生效」注记先例同族。
+    pub fn is_running(&self) -> bool {
+        *self.running.lock()
+    }
+
+    /// 持久化 store 路径（空 = 纯内存形态：任务只在本进程内存，进程退出即
+    /// 蒸发——SharedResources::default() 的 `CronService::new("")` 即此形态）。
+    pub fn store_path(&self) -> &str {
+        &self.store_path
+    }
+
     /// Get a job by ID.
     pub fn get_job(&self, job_id: &str) -> Option<CronJob> {
         self.store
