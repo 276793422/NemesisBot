@@ -56,15 +56,21 @@ impl CaptureStore {
                 serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
             );
         }
-        // 撕裂尾修复（BUG-20261222-006）：append 前补齐无换行尾巴不粘连；
-        // 句柄 read+append 并申请（append 句柄 Windows 无读权限）。
+        // 逐条撕裂尾修复撤除（BUG-20261222-019，chat_log BUG-20261222-012
+        // 同判据）：CaptureStore 是 Arc 共享的无锁多写者（scheduler 定时
+        // 捕获与 session 操作并发 append 同一 profile 文件），补尾的探测+写
+        // 与他写者 write_all 半途不可区分，补出的 `\n` 劈行。崩溃残留尾行
+        // 由读端逐行隔离兜底（read_recent 坏行只损失自身）。整行（含换行）
+        // 单次 write_all——`writeln!` 两段写并发插段粘行（receipt 016 同款）。
         let mut f = std::fs::OpenOptions::new()
             .read(true)
             .create(true)
             .append(true)
             .open(&path)?;
-        let _ = nemesis_utils::file::repair_torn_tail(&mut f);
-        writeln!(f, "{record}")?;
+        let record_line = record.to_string();
+        let mut buf = record_line;
+        buf.push('\n');
+        f.write_all(buf.as_bytes())?;
         Ok(())
     }
 

@@ -50,7 +50,7 @@ fn append_projection_record_blocked_by_directory_warns() {
     let _ = std::fs::remove_file(&ledger);
 }
 
-// ── BUG-20261222-009：撕裂尾写修复 + 读侧断流 ──────────────────────────
+// ── BUG-20261222-009/-019：撕裂尾粘行有界 + 读侧断流 ────────────────────
 
 fn s9_rec(key: &str, trace: &str) -> RequestProjectionRecord {
     RequestProjectionRecord {
@@ -71,11 +71,13 @@ fn s9_rec(key: &str, trace: &str) -> RequestProjectionRecord {
     }
 }
 
-/// 写侧撕裂尾修复：断电残留半截行（无尾随换行）不补 `\n` 时粘住下一条
-/// 记录 → 两行一起 parse 失败，两条皆失。修复后 append 前补 `\n`，
-/// 撕裂行自损、新记录完整可载。
+/// BUG-20261222-019：append_projection_record 不逐条补尾（chat_log
+/// BUG-20261222-012 同判据——spawned 续行 vs 主循环并发 append，补尾的
+/// 探测+写与他写者 write_all 半途不可区分）。取代 BUG-20261222-009 的
+/// 「补尾保全下一条」缺陷钉：崩溃残留尾行使其后第一条记录粘行（读端
+/// decode_jsonl_lines 隔离丢弃，只损失粘住一条），其后记录完好。
 #[test]
-fn torn_tail_repaired_before_next_projection_append() {
+fn torn_tail_glue_loss_is_bounded_to_one_projection() {
     let _logs = capture_logs();
     crate::test_home::ensure_redirected();
     let key = format!("test:s9:torn:{}", std::process::id());
@@ -91,9 +93,14 @@ fn torn_tail_repaired_before_next_projection_append() {
         f.write_all(br#"{"trace_id":"to"#).unwrap();
     }
     append_projection_record(&s9_rec(&key, "t3"));
+    append_projection_record(&s9_rec(&key, "t4"));
     let loaded = load_projection_records(&key);
     let ids: Vec<&str> = loaded.iter().map(|r| r.trace_id.as_str()).collect();
-    assert!(ids.contains(&"t3"), "撕裂尾不得粘死后续记录（ids={ids:?}）");
+    assert_eq!(
+        ids,
+        vec!["t1", "t4"],
+        "粘行只损失粘住的一条（t3 牺牲），前后记录完好（ids={ids:?}）"
+    );
     let _ = std::fs::remove_file(&ledger);
 }
 

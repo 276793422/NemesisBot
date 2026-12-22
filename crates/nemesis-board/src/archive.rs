@@ -473,16 +473,22 @@ pub fn append_timeline(
         "summary": summary,
     });
     use std::io::Write;
-    // 撕裂尾修复（BUG-20261222-006）：append 前补齐无换行尾巴不粘连；
-    // 句柄 read+append 并申请（append 句柄 Windows 无读权限）。
+    // 逐条撕裂尾修复撤除（BUG-20261222-019，chat_log BUG-20261222-012 同
+    // 判据）：timeline.jsonl 无锁多写者（board 评审/收口事件并发回调），
+    // 补尾的探测+写与他写者 write_all 半途不可区分，补出的 `\n` 劈行。
+    // 崩溃残留尾行由读端逐行隔离兜底（dossier render_timeline 走
+    // decode_jsonl_lines，粘行只损失粘住那条）。整行（含换行）单次
+    // write_all——`writeln!` 两段写并发插段粘行（receipt 016 同款）。
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .create(true)
         .append(true)
         .open(root.join("timeline.jsonl"))
         .map_err(|e| format!("打开 timeline.jsonl 失败: {e}"))?;
-    let _ = nemesis_utils::file::repair_torn_tail(&mut f);
-    writeln!(f, "{event}").map_err(|e| format!("追加 timeline 事件失败: {e}"))
+    let mut buf = event.to_string();
+    buf.push('\n');
+    f.write_all(buf.as_bytes())
+        .map_err(|e| format!("追加 timeline 事件失败: {e}"))
 }
 
 #[cfg(test)]

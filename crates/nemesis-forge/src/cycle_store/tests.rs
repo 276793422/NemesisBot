@@ -713,9 +713,12 @@ async fn torn_multibyte_tail_read_all_loads_healthy_prefix() {
     assert_eq!(all[0].id, "healthy");
 }
 
-// BUG-20261222-006：append 前补撕裂尾，新 cycle 独立成行不粘连。
+// BUG-20261222-019：写侧不逐条补尾（BUG-20261222-012 同判据——多写者
+// 热路径补尾竞态）。崩溃残留尾行使其后第一条 append 粘行：该物理行
+// parse 失败由读端 decode_jsonl_lines 隔离丢弃（只损失粘住的一条），
+// 其后 cycle 全部完好。
 #[tokio::test]
-async fn append_after_torn_tail_keeps_new_cycle_parseable() {
+async fn append_after_torn_tail_glue_loss_is_bounded() {
     let dir = tempfile::tempdir().unwrap();
     let now = chrono::Local::now();
     let month_file = dir
@@ -736,9 +739,12 @@ async fn append_after_torn_tail_keeps_new_cycle_parseable() {
     let mut fresh = make_cycle("fresh");
     fresh.started_at = now.to_rfc3339();
     store.append(&fresh).await.unwrap();
+    let mut fresh2 = make_cycle("fresh2");
+    fresh2.started_at = now.to_rfc3339();
+    store.append(&fresh2).await.unwrap();
 
     let all = store.read_all().await.unwrap();
-    assert_eq!(all.len(), 2, "撕裂尾补齐后新 cycle 独立成行");
+    assert_eq!(all.len(), 2, "粘行只损失粘住的一条，其余 cycle 完好");
     assert_eq!(all[0].id, "healthy");
-    assert_eq!(all[1].id, "fresh");
+    assert_eq!(all[1].id, "fresh2");
 }

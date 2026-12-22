@@ -382,9 +382,11 @@ pub fn append_projection_record(rec: &RequestProjectionRecord) {
             return;
         }
     };
-    // BUG-20261222-009：撕裂尾修复（006 家族同款 read(true)+repair）——
-    // 断电残留半截行不补 `\n` 时粘住本条，读端两行一起 parse 失败。
-    let _ = nemesis_utils::file::repair_torn_tail(&mut file);
+    // 逐条撕裂尾修复撤除（BUG-20261222-019，chat_log BUG-20261222-012 同
+    // 判据）：本 ledger 无锁多写者（spawned 续行 vs 主循环并发 append），
+    // 补尾的探测+写与他写者 write_all 半途不可区分，补出的 `\n` 把别人的
+    // 半行劈成两条坏行。崩溃残留尾行由读端逐行隔离兜底
+    // （read_projection_records 走 decode_jsonl_lines，粘行只损失粘住那条）。
     let mut entry = serde_json::to_value(rec).unwrap_or_else(|_| serde_json::json!({}));
     // Marker parallel to the boundary events' `role: "boundary"` convention.
     if let Some(obj) = entry.as_object_mut() {

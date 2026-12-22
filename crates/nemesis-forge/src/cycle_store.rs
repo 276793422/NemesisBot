@@ -62,15 +62,18 @@ impl CycleStore {
 
         let file_path = month_dir.join(format!("{}.jsonl", day_part));
 
-        // 撕裂尾修复（BUG-20261222-006）：append 前补齐无换行尾巴不粘连；
-        // 句柄 read+append 并申请（append 句柄 Windows 无读权限）。
+        // 逐条撕裂尾修复撤除（BUG-20261222-019，chat_log BUG-20261222-012
+        // 同判据）：cycle 日文件无锁多写者（gateway learning_engine 循环与
+        // CLI forge reflect 跨进程并发 append），补尾的探测+写与他写者
+        // write_all 半途不可区分，补出的 `\n` 劈行。崩溃残留尾行由读端
+        // 逐行隔离兜底（read_all 走 decode_jsonl_lines，粘行只损失粘住
+        // 那条）。
         let mut file = {
-            let mut std_file = std::fs::OpenOptions::new()
+            let std_file = std::fs::OpenOptions::new()
                 .read(true)
                 .create(true)
                 .append(true)
                 .open(&file_path)?;
-            let _ = nemesis_utils::file::repair_torn_tail(&mut std_file);
             tokio::fs::File::from_std(std_file)
         };
 

@@ -1258,10 +1258,11 @@ fn ingest_overflow_id_errs() {
     assert!(err.contains("耗尽"), "{err}");
 }
 
-/// BUG-20261222-009：撕裂尾修复——ingest 追加前补 `\n`，断电残留半截行
-/// 不粘死下一批候选（读侧 015 族末行跳过只保前缀，粘行把新候选一起丢）。
+/// BUG-20261222-019：写侧不逐条补尾（BUG-20261222-012 同判据——多写者
+/// 热路径补尾竞态）。崩溃残留尾行使其后第一批候选粘行：该物理行 parse
+/// 失败由读端逐行隔离丢弃（只损失粘住的一条），其后候选全部完好。
 #[test]
-fn test_ingest_torn_tail_repair_keeps_next_candidate() {
+fn test_ingest_torn_tail_glue_loss_is_bounded_to_one_candidate() {
     let dir = tempfile::tempdir().unwrap();
     let store = store_in(dir.path());
     store.ingest(vec![sample_draft("web_1", "问题甲")]).unwrap();
@@ -1274,6 +1275,16 @@ fn test_ingest_torn_tail_repair_keeps_next_candidate() {
         f.write_all(&[0xE5]).unwrap();
     }
     store.ingest(vec![sample_draft("web_2", "问题乙")]).unwrap();
+    store.ingest(vec![sample_draft("web_3", "问题丙")]).unwrap();
     let all = store.read_all();
-    assert_eq!(all.len(), 2, "撕裂尾后的新候选必须保全（修复前粘行双丢）");
+    assert_eq!(all.len(), 2, "粘行只损失粘住的一条，其余候选完好");
+    let keys: Vec<&str> = all.iter().map(|c| c.draft.session_key.as_str()).collect();
+    assert!(
+        keys.contains(&"web_1"),
+        "撕裂尾之前的候选完好（keys={keys:?}）"
+    );
+    assert!(
+        keys.contains(&"web_3"),
+        "粘行之后的候选完好（keys={keys:?}）"
+    );
 }

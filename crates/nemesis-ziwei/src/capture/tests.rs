@@ -222,9 +222,11 @@ fn mid_file_bad_utf8_line_does_not_stop_reading() {
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&ws);
 }
 
-// BUG-20261222-006：append 前补撕裂尾，新记录独立成行不粘连。
+// BUG-20261222-019：写侧不逐条补尾（BUG-20261222-012 同判据——多写者
+// 热路径补尾竞态），崩溃残留尾行使其后第一条 append 粘行：该物理行
+// parse 失败由读端逐行隔离丢弃（只损失粘住的一条），其余记录全部完好。
 #[test]
-fn append_after_torn_tail_keeps_new_record_parseable() {
+fn torn_tail_glue_loss_is_bounded_to_one_record() {
     let ws = temp_ws("torn");
     let store = CaptureStore::new(&ws);
     store
@@ -246,9 +248,13 @@ fn append_after_torn_tail_keeps_new_record_parseable() {
     store
         .append("p1", serde_json::json!({ "tool": "t", "i": 2 }))
         .unwrap();
+    store
+        .append("p1", serde_json::json!({ "tool": "t", "i": 3 }))
+        .unwrap();
 
     let all = store.read_recent("p1", 100);
-    assert_eq!(all.len(), 2, "撕裂尾补齐后新记录独立成行");
-    assert_eq!(all[1]["i"], 2);
+    assert_eq!(all.len(), 2, "粘行只损失粘住的一条，其余记录完好");
+    assert_eq!(all[0]["i"], 1);
+    assert_eq!(all[1]["i"], 3);
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&ws);
 }
