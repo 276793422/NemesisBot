@@ -10,6 +10,7 @@
 //! OnceLock 接线与先装优先语义。
 
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use nemesis_board::IssueStatus;
 use nemesis_board::models::NewIssue;
@@ -385,8 +386,16 @@ fn 闸四_在途占用_重复派发拒() {
 // 闸五：未确认计划（RUNNING_PLANS 拆解进行中臂 / PLAN_CACHE 待确认臂）
 // ---------------------------------------------------------------------------
 
+/// 闸五两臂共用进程级串行锁：RUNNING_PLANS/PLAN_CACHE 是进程级全局表、
+/// key 为裸 issue_id，而两测试的独立 store 都把 id 播种到同一条 ≥300
+/// 高位带（各自 sqlite id 从 1 重来），并行跑时互见对方表项——两臂同红
+/// （CI 2026-12-22 实证）。串行后各自独占全局表（尾部摘除清理），旧
+/// 断言语义在隔离下依然成立。
+static PLAN_GATE_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn 闸五_计划闸_拆解进行中臂() {
+    let _serial = PLAN_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (store, issue) = seeded_store("plan-gate-running");
     let plan_id = "b32-run-1";
 
@@ -415,6 +424,7 @@ fn 闸五_计划闸_拆解进行中臂() {
 
 #[test]
 fn 闸五_计划闸_待确认臂带plan提示与ttl() {
+    let _serial = PLAN_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (store, issue) = seeded_store("plan-gate-ready");
     let plan_id = "b32-ready-1";
 
