@@ -1912,8 +1912,8 @@ pub(crate) async fn run_runtime(
                     )
                     .is_none()
             {
-                tracing::debug!(
-                    "[Gateway] tray estop audit not recorded (chain disabled); tracing fallback only"
+                tracing::warn!(
+                    "[Gateway] tray estop audit chain disabled or append failed; engage leaves only rotating text logs (no tamper-evident trail) — enable audit_chain_enabled in config.security.json"
                 );
             }
             tracing::info!("[Gateway] Tray: e-stop engaged");
@@ -1944,8 +1944,8 @@ pub(crate) async fn run_runtime(
                     )
                     .is_none()
             {
-                tracing::debug!(
-                    "[Gateway] tray estop audit not recorded (chain disabled); tracing fallback only"
+                tracing::warn!(
+                    "[Gateway] tray estop audit chain disabled or append failed; release leaves only rotating text logs (no tamper-evident trail) — enable audit_chain_enabled in config.security.json"
                 );
             }
             tracing::info!("[Gateway] Tray: e-stop released");

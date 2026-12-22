@@ -1669,8 +1669,9 @@ pub(crate) async fn init_post_agent(
     // 是最高级安全动作，此前只有 tracing::info（日志可改不算留痕）。闭包
     // 持 SecurityPlugin 真身走 append_direct_audit_event（非工具管线直接
     // 记账先例：cluster_support/delivery_ledger/selfupdate）；审计链未启用
-    // 时 append 返回 None（内部已 warn），tracing info 兜底可见性不变。
-    // 托盘入口不走此钩子（回调闭包在 run_runtime 直记）。
+    // 时 append 静默返回 None，闭包自身 WARN 诚实降级（rewind force 同族
+    // 先例为逐事件 WARN；BUG-20261222-010 纠正原「内部已 warn」虚报 +
+    // debug 级降级不可见）。托盘入口不走此钩子（回调闭包在 run_runtime 直记）。
     #[cfg(feature = "security")]
     if let Some(plugin) = agent.security_plugin.clone() {
         let hook: nemesis_web::handlers::estop::EstopAuditHook = std::sync::Arc::new(
@@ -1692,8 +1693,8 @@ pub(crate) async fn init_post_agent(
                     )
                     .is_none()
                 {
-                    tracing::debug!(
-                        "[Gateway] estop audit event not recorded (chain disabled or append failed); tracing fallback only"
+                    tracing::warn!(
+                        "[Gateway] estop audit chain disabled or append failed; engage/release leave only rotating text logs (no tamper-evident trail) — enable audit_chain_enabled in config.security.json"
                     );
                 }
             },
