@@ -388,6 +388,10 @@ fn upsert_custom_reloads_external_writes_before_merge() {
         f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
             .expect("backdate baseline mtime");
     }
+    // 后半步（BUG-20261222-022）：回拨值必须经读路径播进缓存指纹——只回拨
+    // 不重载时缓存仍是 priming 写的真实 mtime，外部写重新戳的「现在」与之
+    // 同 tick 照样漏闸（首修漏此半步，CI 51106760463 复红实证）。
+    assert_eq!(store.list_custom().len(), 1, "回拨重载不改内存内容");
     // 模拟 CLI 独立进程直写盘（实例 1 不经内存 API）：文件 = [A, B]。
     let external = vec![entry("m-a", 1.0, 1.0), entry("m-b", 2.0, 2.0)];
     std::fs::write(
@@ -424,6 +428,9 @@ fn remove_custom_reloads_external_writes_no_resurrection() {
         f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
             .expect("backdate baseline mtime");
     }
+    // 后半步（BUG-20261222-022）：回拨值经读路径播进缓存指纹（详见 upsert
+    // 用例注释）。
+    assert_eq!(store.list_custom().len(), 2, "回拨重载不改内存内容");
     // 外部（CLI）删掉 m-a：文件 = [m-b]。
     let external = vec![entry("m-b", 2.0, 2.0)];
     std::fs::write(
@@ -465,6 +472,9 @@ fn replace_downloaded_reloads_external_custom_writes() {
         f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
             .expect("backdate baseline mtime");
     }
+    // 后半步（BUG-20261222-022）：回拨值经读路径播进缓存指纹（详见 upsert
+    // 用例注释）。
+    assert_eq!(store.list_custom().len(), 1, "回拨重载不改内存内容");
     // 模拟 CLI 独立进程直写盘（store 不经内存 API）：文件 = [A, B]。
     let external = vec![entry("m-a", 1.0, 1.0), entry("m-b", 2.0, 2.0)];
     std::fs::write(
