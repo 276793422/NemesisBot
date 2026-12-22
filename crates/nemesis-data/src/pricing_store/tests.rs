@@ -376,6 +376,18 @@ fn upsert_custom_reloads_external_writes_before_merge() {
     let (dir, store) = fresh_store("writereload-upsert");
     // 实例 1 写入 A（内存层 = [A]）。
     store.upsert_custom(entry("m-a", 1.0, 1.0)).unwrap();
+    // 确定性 mtime（BUG-20261215-008 同款收编，BUG-20261222-021）：热载闸
+    // 是 mtime 指纹比对，Windows 相邻双写可同系统时间粒度 → 外部直写
+    // mtime 与 priming 写相等 = 指纹「未变」= 热载不触发（CI 实证 shards
+    // 6/8/9 同红）。回拨基线文件 mtime 拉开差值，外部写 mtime 必异于缓存。
+    {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(super::CUSTOM_FILE))
+            .expect("open baseline for mtime backdate");
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .expect("backdate baseline mtime");
+    }
     // 模拟 CLI 独立进程直写盘（实例 1 不经内存 API）：文件 = [A, B]。
     let external = vec![entry("m-a", 1.0, 1.0), entry("m-b", 2.0, 2.0)];
     std::fs::write(
@@ -401,6 +413,17 @@ fn remove_custom_reloads_external_writes_no_resurrection() {
     let (dir, store) = fresh_store("writereload-remove");
     store.upsert_custom(entry("m-a", 1.0, 1.0)).unwrap();
     store.upsert_custom(entry("m-b", 2.0, 2.0)).unwrap();
+    // 确定性 mtime（BUG-20261215-008 同款收编，BUG-20261222-021）：回拨
+    // 基线 mtime，外部直写必异于热载闸缓存指纹（Windows 同 tick 详见
+    // upsert 用例注释）。
+    {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(super::CUSTOM_FILE))
+            .expect("open baseline for mtime backdate");
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .expect("backdate baseline mtime");
+    }
     // 外部（CLI）删掉 m-a：文件 = [m-b]。
     let external = vec![entry("m-b", 2.0, 2.0)];
     std::fs::write(
@@ -431,6 +454,17 @@ fn remove_custom_reloads_external_writes_no_resurrection() {
 fn replace_downloaded_reloads_external_custom_writes() {
     let (dir, store) = fresh_store("writereload-replace");
     store.upsert_custom(entry("m-a", 1.0, 1.0)).unwrap();
+    // 确定性 mtime（BUG-20261215-008 同款收编，BUG-20261222-021）：回拨
+    // 基线 mtime，外部直写必异于热载闸缓存指纹（Windows 同 tick 详见
+    // upsert 用例注释）。
+    {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(super::CUSTOM_FILE))
+            .expect("open baseline for mtime backdate");
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .expect("backdate baseline mtime");
+    }
     // 模拟 CLI 独立进程直写盘（store 不经内存 API）：文件 = [A, B]。
     let external = vec![entry("m-a", 1.0, 1.0), entry("m-b", 2.0, 2.0)];
     std::fs::write(
