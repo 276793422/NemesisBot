@@ -475,9 +475,12 @@ fn write_chat_entry(
             return;
         }
     };
-    // BUG-20261222-009：撕裂尾修复（006 家族同款）——015 只修读侧毒化，
-    // 写侧不修复时半截尾行粘住本行 → 两条记录一起 parse 失败。
-    let _ = nemesis_utils::file::repair_torn_tail(&mut file);
+    // BUG-20261222-012：-009 的逐条 repair_torn_tail（尾无 `\n` 即补写）在
+    // 多写者热路径是撕裂源——「安静好尾」与「他线程 write_all 半途的尾」在
+    // append 时刻不可区分，补出的 `\n` 把别人的行劈成两条；r100 实测 1600
+    // 行出 1610（竞态 10 连中）。逐条读-判-写破坏 R100 单次 write_all 原子
+    // 性，撤；崩溃残留尾行由读侧逐行隔离兜底（粘行只损失粘住的那条，
+    // torn_tail_tests 新契约钉）。
     let mut entry = serde_json::json!({
         "role": role,
         "content": content,
@@ -640,7 +643,18 @@ pub fn read_chat_log(
         Ok(b) => b,
         Err(_) => return (Vec::new(), 0, false, 0),
     };
-    let raw_lines = nemesis_utils::file::decode_jsonl_lines(&bytes).0;
+    let (raw_lines, invalid_lines) = nemesis_utils::file::decode_jsonl_lines(&bytes);
+    // BUG-20261222-012：坏行（撕裂残留/粘行）只损失自身（-009 隔离），
+    // 但丢行不允许无痕（boundary 写侧同纪律）——降级登记表泵健康面。
+    if invalid_lines > 0 {
+        nemesis_utils::degraded::report(
+            "chat_log",
+            format!(
+                "read {}: {invalid_lines} invalid line(s) skipped",
+                path.display()
+            ),
+        );
+    }
 
     let whole_log = limit >= 100_000;
     let mut total = 0usize;
@@ -2833,9 +2847,9 @@ pub fn append_session_pending(
         .append(true)
         .open(&path)
         .map_err(|e| format!("pending 写入失败: {e}"))?;
-    // BUG-20261222-009：撕裂尾修复 + 整行（含换行）单次 write_all
-    // （writeln! 两段写并发插段粘行，receipt 016 同款）。
-    let _ = nemesis_utils::file::repair_torn_tail(&mut f);
+    // 整行（含换行）单次 write_all（writeln! 两段写并发插段粘行，receipt
+    // 016 同款）。逐条 repair_torn_tail 撤除（BUG-20261222-012，
+    // write_chat_entry 同注：多写者热路径补尾竞态）。
     let mut buf = line;
     buf.push('\n');
     f.write_all(buf.as_bytes())
@@ -3709,9 +3723,7 @@ pub fn append_boundary_event(session_key: &str, kind: &str, detail: &str) {
             return;
         }
     };
-    // BUG-20261222-009：撕裂尾修复——半截尾行粘住本事件（重放/审计
-    // 证据面丢行）。
-    let _ = nemesis_utils::file::repair_torn_tail(&mut file);
+    // 逐条 repair_torn_tail 撤除（BUG-20261222-012，write_chat_entry 同注）。
     let entry = serde_json::json!({
         "role": "boundary",
         "event": kind,

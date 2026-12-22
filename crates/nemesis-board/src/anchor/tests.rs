@@ -2018,12 +2018,16 @@ fn exec_anchor_timeout_kills_grandchild_tree() {
     } else {
         "sleep 300 & echo $! > 'gc.pid'; wait".to_string()
     };
+    // Windows 臂 15s：冷 runner 上 powershell 首启可被 AV/冷 .NET 拖过 3s
+    // 预算，gc.pid 未及落盘（2/2 face 复现；本机复现通过）；Linux 臂 sleep
+    // 即启保持 3s。（BUG-20261222-014）
+    let timeout_secs = if cfg!(windows) { 15 } else { 3 };
     let (results, skipped) = run_anchors_dual_ext(
         &exec_anchor(&command),
         &ws,
         None,
         "",
-        &ExecAnchorPolicy::Enabled { timeout_secs: 3 },
+        &ExecAnchorPolicy::Enabled { timeout_secs },
     );
     if results.is_empty() {
         // 工具探针瞬时误判 = EnvSkip 通道（诚实跳过，不假红）。

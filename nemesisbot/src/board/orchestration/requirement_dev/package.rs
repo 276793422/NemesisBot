@@ -510,8 +510,13 @@ pub(crate) fn run_package_command(
     let _stripped = nemesis_utils::env_sanitize::sanitize_command(&mut cmd);
     // 树杀前提：Unix 侧进程组（BUG-20261220-016；对齐 shell.rs
     // kill_child_tree 配套——`kill -9 -- -pid` 按进程组定向，子进程须是组长）。
+    // process_group 是 CommandExt trait 方法，cfg(unix) 块内导入才可见
+    // （commands/channel.rs 同款；漏导入 = Linux face E0599，BUG-20261222-011）。
     #[cfg(unix)]
-    cmd.process_group(0);
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     let mut child = cmd
         .spawn()

@@ -99,26 +99,37 @@ fn torn_tail_mirror_read_preserves_prefix() {
     assert_eq!(rows.len(), 2, "撕裂尾不得毒化侧车前缀行");
 }
 
-// ── BUG-20261222-009：写侧撕裂尾修复 ──────────────────────────────────
-// 015 只修读侧毒化（read_lossy）；写侧不修复时半截尾行粘住下一条 append
-// → 两条记录一起 parse 失败（每崩溃事件丢一条真实记录）。修复 = append
-// 打开时 repair_torn_tail 补 `\n`（006 家族同款）。
+// ── BUG-20261222-012：写侧不逐条修复，粘行损失有界 ─────────────────────
+// -009 曾逐条 repair_torn_tail（尾无 `\n` 即补写）保「撕裂尾后下一条保全」，
+// 但「安静好尾」与「他线程 write_all 半途的尾」在 append 时刻不可区分——
+// 补出的 `\n` 把别人的行劈成两条，r100 实测并发撕裂（1600 行出 1610）。
+// 撤逐条修复后契约：崩溃残留尾行使其后**第一条** append 粘行（该物理行
+// parse 失败由读侧隔离丢弃——只损失粘住的一条），其后记录全部完好；
+// raw 行号坐标仍按物理行计数（rewind 锚不漂移）。无竞态的启动期一次性
+// 补尾（进程 boot 静止期）留作后续方向。
 
-/// 主 log：撕裂尾后的新条目必须保全（修复前粘行双丢，read 只见前 2 行）。
+/// 主 log：粘行只损失粘住那条，其后条目完好，raw 坐标不漂移。
 #[test]
-fn torn_tail_write_side_repair_keeps_next_entry() {
+fn torn_tail_glue_loss_is_bounded_to_one_entry() {
     let k = uniq("wrepair");
     append_chat_log(&k, "user", "消息一");
     append_chat_log(&k, "assistant", "回复一");
     append_torn_multibyte_tail(&log_path(&k));
-    append_chat_log(&k, "user", "消息二");
-    let (rows, _total, _more, _oldest) = read_chat_log(&k, usize::MAX, None);
-    assert_eq!(rows.len(), 3, "撕裂尾后的新条目必须保全（修复前粘行双丢）");
+    append_chat_log(&k, "user", "粘行牺牲者");
+    append_chat_log(&k, "user", "消息三");
+    let (rows, total, _more, _oldest) = read_chat_log(&k, usize::MAX, None);
+    assert_eq!(total, 4, "raw 行数按物理行计数（含粘行坏行），坐标不漂移");
+    assert_eq!(rows.len(), 3, "粘行只损失粘住的一条，其后条目必须完好");
+    assert_eq!(
+        rows[2].get("content").and_then(Value::as_str),
+        Some("消息三"),
+        "粘行后的第二条必须完好"
+    );
 }
 
-/// pending：撕裂尾后的排队消息必须保全。
+/// pending：粘行不毒化计数，其后消息照常计入。
 #[test]
-fn torn_tail_pending_write_side_repair_keeps_next_message() {
+fn torn_tail_pending_glue_loss_is_bounded() {
     let k = uniq("pwrepair");
     let m = |c: &str| {
         nemesis_types::channel::InboundMessage::user_ingress(
@@ -130,31 +141,32 @@ fn torn_tail_pending_write_side_repair_keeps_next_message() {
     };
     append_session_pending(&k, &m("待投一")).expect("append");
     append_torn_multibyte_tail(&pending_path(&k));
-    append_session_pending(&k, &m("待投二")).expect("append");
+    append_session_pending(&k, &m("粘行牺牲者")).expect("append");
+    append_session_pending(&k, &m("待投三")).expect("append");
     assert_eq!(
         session_pending_count(&k),
         2,
-        "撕裂尾后的 pending 消息必须计入（修复前粘行双丢）"
+        "粘行 parse 失败不计入（parse 闸），其后消息必须照常计入"
     );
 }
 
-/// boundary 侧车：撕裂尾后的新事件必须保全（重放/审计证据面）。
+/// boundary 侧车：粘行只损失粘住事件，其后事件完好（重放/审计证据面）。
 #[test]
-fn torn_tail_boundary_write_side_repair_keeps_next_event() {
+fn torn_tail_boundary_glue_loss_is_bounded() {
     let k = uniq("bwrepair");
     append_boundary_event(&k, "turn_start", "r1");
     append_boundary_event(&k, "turn_end", "r1");
     append_torn_multibyte_tail(&boundary_path(&k));
     append_boundary_event(&k, "turn_start", "r2");
+    append_boundary_event(&k, "turn_start", "r3");
     let raw = std::fs::read(boundary_path(&k)).unwrap();
     let (lines, _inv) = nemesis_utils::file::decode_jsonl_lines(&raw);
     let ok = lines
         .iter()
         .filter(|l| serde_json::from_str::<serde_json::Value>(l).is_ok())
         .count();
-    assert_eq!(ok, 3, "撕裂尾后的 boundary 事件必须保全（修复前粘行双丢）");
-    // 读侧同钉：read_boundary_events 旧 lines().map_while 在撕裂行断流，
-    // 其后事件从审计/重放视图消失（009 同族读侧，GREEN 调试期发现）。
+    assert_eq!(ok, 3, "粘行只损失粘住的事件，其后事件必须完好");
+    // 读侧同钉：read_boundary_events 不得在坏行断流（-009 读侧隔离）。
     let evs = read_boundary_events(&k);
-    assert_eq!(evs.len(), 3, "read_boundary_events 读侧不得在撕裂行断流");
+    assert_eq!(evs.len(), 3, "read_boundary_events 读侧不得在坏行断流");
 }
