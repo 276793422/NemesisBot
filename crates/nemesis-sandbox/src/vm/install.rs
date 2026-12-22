@@ -1286,25 +1286,27 @@ async fn install_qemu_packages_pacman(entry: &QemuPlatformEntry) -> Result<QemuI
     }
     let script = format!("pacman -Sy --noconfirm {pkgs}");
     tracing::info!("[vm-install] MSYS2 pacman 安装开始：{script}");
-    let out = tokio::time::timeout(
-        PACKAGE_INSTALL_TIMEOUT,
-        tokio::process::Command::new("cmd")
-            .arg("/C")
-            .arg(&shell)
-            .args(["-clangarm64", "-defterm", "-no-start", "-c", &script])
-            .kill_on_drop(true)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output(),
-    )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "pacman 安装超时（{PACKAGE_INSTALL_TIMEOUT:?} 无退出，挂死进程已收割）——\
+    let mut cmd = tokio::process::Command::new("cmd");
+    cmd.arg("/C")
+        .arg(&shell)
+        .args(["-clangarm64", "-defterm", "-no-start", "-c", &script])
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // 黑窗根修（BUG-20261223-021 横向同族）：release gateway 是 windows 子系统
+    // （无 console），本函数经 WSAPI vm.bootstrap.install_qemu 可达（CLI 直跑
+    // 之外的在线入口），cmd 子进程默认 flags 会分配可见 console。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = tokio::time::timeout(PACKAGE_INSTALL_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "pacman 安装超时（{PACKAGE_INSTALL_TIMEOUT:?} 无退出，挂死进程已收割）——\
              检查 MSYS2 shell/网络源状态后重试"
-        )
-    })?
-    .map_err(|e| anyhow::anyhow!("msys2_shell.cmd 执行失败: {e}"))?;
+            )
+        })?
+        .map_err(|e| anyhow::anyhow!("msys2_shell.cmd 执行失败: {e}"))?;
     if !out.status.success() {
         let stderr = nemesis_utils::child_decode::decode_child_output(&out.stderr)
             .trim()

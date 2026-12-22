@@ -51,6 +51,10 @@ const OUTPUT_WRITE_TIMEOUT_SECS: u64 = 30;
 /// output EXE 退出等待超时（秒）——超时树杀（停机治理面：进程终态 =
 /// 收杀一切执行体，先例 LSP C5 / PTY BUG-20261126-098）。
 const OUTPUT_WAIT_TIMEOUT_SECS: u64 = 30;
+/// 树杀指令护栏（BUG-20261223-026）：`taskkill /T` 先枚举整棵树、收尾才
+/// 下杀；护栏内放弃等待后调用方紧随的直杀只覆盖直接子进程——护栏须容得
+/// 下高负载下的指令运行时长。
+const TREE_KILL_GUARD: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// 树杀（对齐 nemesis-agent `background_registry::tree_kill` 同款语义；
 /// 该真身 pub(crate) 跨 crate 不可达，与本仓 security middleware / tools
@@ -79,8 +83,18 @@ async fn tree_kill(pid: u32) {
         c.args(["-TERM", "--", &format!("-{}", pid)]);
         c
     };
-    // 2s 上限：树杀指令本身不该卡住停机链（与 background_registry 同纪律）。
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), cmd.output()).await;
+    // 护栏上限：树杀指令本身不该无限期卡住停机链（与 background_registry
+    // 同纪律）。
+    if tokio::time::timeout(TREE_KILL_GUARD, cmd.output())
+        .await
+        .is_err()
+    {
+        warn!(
+            pid,
+            guard_secs = TREE_KILL_GUARD.as_secs(),
+            "树杀指令超护栏：放弃等待，整棵树可能未杀净"
+        );
+    }
 }
 
 /// External channel configuration.

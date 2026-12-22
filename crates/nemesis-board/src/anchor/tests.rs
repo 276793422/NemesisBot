@@ -2082,3 +2082,85 @@ fn process_alive(pid: u32) -> bool {
         std::path::Path::new(&format!("/proc/{pid}")).exists()
     }
 }
+
+/// BUG-20261223-026 回归锁（anchor 侧）：树杀护栏必须容得下「先枚举整棵树、
+/// 收尾才下杀」的 taskkill /T 在高负载下的运行时长。慢替身 = 延迟 ~3s 后才
+/// 执行真 taskkill（模拟高负载下的 taskkill）：护栏过短 → 替身被中止 →
+/// 调用方紧随的直杀只杀包装 shell → 孙进程存活（修复前红实证）；护栏放宽 →
+/// 替身跑完 → 整棵树死亡。
+#[cfg(windows)]
+#[test]
+fn kill_tree_guard_outlasts_slow_tree_kill() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ws = temp_workspace("tree-kill-guard");
+    // 与 run_exec_anchor 同型：cmd /C + raw_arg 包装，真实工作进程是孙进程。
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.arg("/C").raw_arg(
+        "powershell -NoProfile -Command Set-Content -LiteralPath 'gc.pid' -Value $PID ; Start-Sleep -Seconds 300",
+    );
+    cmd.current_dir(&ws)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let mut root = cmd.spawn().expect("spawn root wrapper");
+    let root_pid = root.id();
+
+    // 等孙进程落盘 PID（拿不到 = 环境不具备前提，诚实 panic 不假绿）。
+    let pidfile = ws.join("gc.pid");
+    let mut gc_pid: Option<u32> = None;
+    for _ in 0..100 {
+        if let Ok(s) = std::fs::read_to_string(&pidfile)
+            && let Ok(p) = s.trim().parse::<u32>()
+        {
+            gc_pid = Some(p);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let Some(gc_pid) = gc_pid else {
+        super::kill_tree_bounded(root_pid, super::tree_kill_command);
+        let _ = root.kill();
+        let _ = root.wait();
+        panic!("孙进程 PID 未落盘（{pidfile:?}）——环境不具备该测试前提");
+    };
+
+    // 慢替身：~3s 延迟后才执行真 taskkill /T（目标 = root 的子树，替身自身
+    // 不在其中）。替身被中止时其 ping 延迟子进程 ≤3s 自行退出。
+    let stand_in = |pid: u32| {
+        let line = format!(
+            "%SystemRoot%\\System32\\ping.exe -n 4 127.0.0.1 > NUL & %SystemRoot%\\System32\\taskkill.exe /T /F /PID {pid}"
+        );
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").raw_arg(line).creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    let started = std::time::Instant::now();
+    super::kill_tree_bounded(root_pid, stand_in);
+    let waited = started.elapsed();
+    // 调用方紧随的兜底直杀（run_exec_anchor 超时臂同序）。
+    let _ = root.kill();
+    let _ = root.wait();
+
+    // 树杀后孙进程必须死（轮询给 taskkill 传播时间）。
+    let mut dead = false;
+    for _ in 0..50 {
+        if !process_alive(gc_pid) {
+            dead = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !dead {
+        // 清理孤儿再断言（失败不得遗留 300s 睡眠进程）。
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &gc_pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    assert!(
+        dead,
+        "树杀指令在护栏内被中止（等待 {waited:?}）→ 孙进程 pid={gc_pid} 仍存活：护栏须容得下慢树杀指令"
+    );
+}

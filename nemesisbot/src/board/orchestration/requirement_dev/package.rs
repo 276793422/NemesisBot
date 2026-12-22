@@ -428,16 +428,28 @@ fn collect_recent_artifacts(
     }
 }
 
-/// 超时树杀（shell.rs `kill_child_tree` / `background_registry::tree_kill`
+/// 树杀指令护栏（BUG-20261223-026）：`taskkill /T` 先枚举整棵树、收尾才
+/// 下杀，护栏内中止指令 = 枚举未完成时整棵树杀被丢弃；护栏须容得下高
+/// 负载下的指令运行时长。
+const TREE_KILL_GUARD: Duration = Duration::from_secs(20);
+
+/// 超时树杀（shell.rs `kill_child_tree` / background_registry::tree_kill`
 /// 同款语义的同步形态）：Windows = `taskkill /T /F`（OS 级树遍历，无 PID
 /// 重用窗口的收杀面由内核枚举整棵后代树）；Unix = 进程组 SIGKILL（配合
-/// sh -c 的会话形态按 pid 组收）。尽力而为：2s 护栏（try_wait 轮询），
-/// 超护栏/失败不阻塞超时错误返回——调用方紧随的 `child.kill()` 兜底直杀
-/// 包装 shell。同步上下文（std::process）无法复用 async 版，独立薄实现。
+/// sh -c 的会话形态按 pid 组收）。尽力而为：[`TREE_KILL_GUARD`] 护栏
+/// （try_wait 轮询），超护栏/失败不阻塞超时错误返回——调用方紧随的
+/// `child.kill()` 兜底直杀包装 shell。同步上下文（std::process）无法复用
+/// async 版，独立薄实现。
 fn kill_package_tree(pid: Option<u32>) {
     let Some(pid) = pid else {
         return;
     };
+    kill_tree_bounded(pid, tree_kill_command);
+}
+
+/// 树杀指令构造：Windows = `taskkill /T /F`（OS 级树遍历）+ CREATE_NO_WINDOW；
+/// Unix = 进程组 SIGKILL。
+fn tree_kill_command(pid: u32) -> std::process::Command {
     let mut cmd = if cfg!(windows) {
         let mut c = std::process::Command::new("taskkill");
         c.args(["/T", "/F", "/PID", &pid.to_string()]);
@@ -453,16 +465,30 @@ fn kill_package_tree(pid: Option<u32>) {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd
+}
+
+/// 同步有界树杀：指令进程最多等满 [`TREE_KILL_GUARD`]（try_wait 轮询）。
+/// 指令构造经入参注入——回归锁以「先延迟再收杀」的慢替身钉护栏语义。
+fn kill_tree_bounded(pid: u32, build_tree_kill: impl FnOnce(u32) -> std::process::Command) {
+    let mut cmd = build_tree_kill(pid);
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
     let mut guard = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => return,
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + TREE_KILL_GUARD;
     while guard.try_wait().map(|s| s.is_none()).unwrap_or(false)
         && std::time::Instant::now() < deadline
     {
         std::thread::sleep(Duration::from_millis(20));
+    }
+    if guard.try_wait().map(|s| s.is_none()).unwrap_or(true) {
+        warn!(
+            pid,
+            guard_secs = TREE_KILL_GUARD.as_secs(),
+            "树杀指令超护栏中止：整棵树可能未杀净（调用方直杀兜底只覆盖直接子进程）"
+        );
     }
     let _ = guard.kill();
     let _ = guard.wait();

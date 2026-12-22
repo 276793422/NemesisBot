@@ -176,12 +176,18 @@ pub fn delegation_cwd(session_key: &str) -> PathBuf {
 /// Windows 可执行扩展名的候选。
 pub fn find_cli_on_path(name: &str) -> Option<String> {
     let finder = if cfg!(windows) { "where" } else { "which" };
-    let out = std::process::Command::new(finder)
-        .arg(name)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut probe = std::process::Command::new(finder);
+    probe.arg(name).stdout(Stdio::piped()).stderr(Stdio::null());
+    // 黑窗根修（BUG-20261223-021 横向同族）：release gateway 无 console，
+    // where.exe 默认 flags 分配新可见 console（与下方 run_cli_delegation
+    // 的主 spawn 同纪律，探针位点此前漏接）。
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        probe.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = probe.output().ok()?;
     if !out.status.success() {
         return None;
     }

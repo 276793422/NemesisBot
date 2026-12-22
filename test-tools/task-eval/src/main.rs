@@ -358,6 +358,11 @@ struct Baseline {
     /// 兼容老基线缺字段 → 0 = 未知 → 对比侧静默跳过。
     #[serde(default)]
     bench_build_unix: u64,
+    /// BUG-20261223-024：录基线时的被测二进制路径（构建形态对比依据；
+    /// agent-bench 同修）。serde(default) 兼容老基线缺字段 → 空 = 未知 →
+    /// 对比侧静默跳过。
+    #[serde(default)]
+    nemesisbot: String,
 }
 
 fn baseline_from_report(report: &Report) -> Baseline {
@@ -370,6 +375,7 @@ fn baseline_from_report(report: &Report) -> Baseline {
         tasks,
         pass_rate: report.pass_rate,
         bench_build_unix: bench_build_unix(),
+        nemesisbot: report.nemesisbot.clone(),
     }
 }
 
@@ -408,6 +414,34 @@ fn build_stamp_note(baseline: &Baseline) -> Option<String> {
         Some(format!(
             "[note] task-eval 构建戳不一致（基线 {} vs 本轮 {cur}）——判定语义可能已漂移，先重编 task-eval 再下结论（必要时重录基线）",
             baseline.bench_build_unix
+        ))
+    } else {
+        None
+    }
+}
+
+/// BUG-20261223-024：被测二进制构建形态（按路径段推断，分隔符无关）：
+/// `debug` / `release` / `unknown`（认不出 = 不猜）。
+fn binary_shape(path: &str) -> &'static str {
+    path.replace('\\', "/")
+        .split('/')
+        .find_map(|seg| match seg.to_ascii_lowercase().as_str() {
+            "debug" => Some("debug"),
+            "release" => Some("release"),
+            _ => None,
+        })
+        .unwrap_or("unknown")
+}
+
+/// BUG-20261223-024：构建形态不一致提示（不判门——只给可见性；缺省探
+/// 二进制先 release 后 debug，跨形态录/比的通过率差异先对齐形态再下
+/// 结论）。任一侧认不出（老基线缺字段 / 自定义产物路径）= None。
+fn shape_note(baseline: &Baseline, current: &Report) -> Option<String> {
+    let base_shape = binary_shape(&baseline.nemesisbot);
+    let cur_shape = binary_shape(&current.nemesisbot);
+    if base_shape != cur_shape && base_shape != "unknown" && cur_shape != "unknown" {
+        Some(format!(
+            "[note] 被测二进制构建形态不一致（基线 {base_shape} / 本轮 {cur_shape}）——release 与 debug 的插件签名闸、子进程形态不同，通过率差异先对齐形态再下结论"
         ))
     } else {
         None
@@ -601,6 +635,10 @@ async fn run() -> Result<i32> {
         let baseline: Baseline = serde_json::from_str(&text)?;
         // BUG-20261104-369：构建戳漂移可见性（不判门）。
         if let Some(note) = build_stamp_note(&baseline) {
+            eprintln!("[task-eval] {note}");
+        }
+        // BUG-20261223-024：被测二进制构建形态不一致可见性（不判门）。
+        if let Some(note) = shape_note(&baseline, &report) {
             eprintln!("[task-eval] {note}");
         }
         let violations = compare_baseline(&baseline, &report);

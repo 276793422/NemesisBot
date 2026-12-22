@@ -1739,9 +1739,20 @@ fn run_firewall(action: FirewallAction) -> Result<()> {
     Ok(())
 }
 
+/// netsh spawn 单一出口（BUG-20261223-025）：release 镜像是 windows 子系统
+/// （无 console），console 子进程默认各自新分配可见控制台窗口。
+#[cfg(target_os = "windows")]
+fn netsh_cmd() -> std::process::Command {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("netsh");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 #[cfg(target_os = "windows")]
 fn firewall_add_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
-    let udp_result = std::process::Command::new("netsh")
+    let udp_result = netsh_cmd()
         .args([
             "advfirewall",
             "firewall",
@@ -1763,7 +1774,7 @@ fn firewall_add_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
     }
     println!("  UDP rule added: NemesisBot Discovery (port {})", udp_port);
 
-    let tcp_result = std::process::Command::new("netsh")
+    let tcp_result = netsh_cmd()
         .args([
             "advfirewall",
             "firewall",
@@ -1789,7 +1800,7 @@ fn firewall_add_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
 
 #[cfg(target_os = "windows")]
 fn firewall_remove_rules(_udp_port: u16, _tcp_port: u16) -> Result<()> {
-    let udp_result = std::process::Command::new("netsh")
+    let udp_result = netsh_cmd()
         .args([
             "advfirewall",
             "firewall",
@@ -1804,7 +1815,7 @@ fn firewall_remove_rules(_udp_port: u16, _tcp_port: u16) -> Result<()> {
         println!("  UDP rule not found or already removed");
     }
 
-    let tcp_result = std::process::Command::new("netsh")
+    let tcp_result = netsh_cmd()
         .args([
             "advfirewall",
             "firewall",
