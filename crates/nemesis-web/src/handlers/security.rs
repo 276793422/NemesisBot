@@ -2218,8 +2218,10 @@ impl SecurityHandler {
                 }
             }
         }
-        // 只取最近 7 天（含今日），旧→新输出。
-        let today = chrono::Utc::now().date_naive();
+        // 只取最近 7 天（含今日），旧→新输出。窗口钟必须与写者同钟：audit.jsonl
+        // 条目 timestamp 是 auditor 的 Local RFC3339（日期段=本地日期），Utc 开窗
+        // 会在非 UTC 时区的本地凌晨整窗偏一天（BUG-20261222-020）。
+        let today = chrono::Local::now().date_naive();
         let days: Vec<serde_json::Value> = (0..7)
             .rev()
             .map(|i| {
