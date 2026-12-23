@@ -1150,6 +1150,36 @@ fn test_sweep_stale_landed_large_age_keeps_everything() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// BUG-20261223-037 同类：`.dedup.json` 经 write_file_atomic 原子写，inbox
+/// 根层崩溃孤儿（`.tmp-` 前缀文件）此前被「隐藏条目与非目录条目不碰」跳过
+/// 永不清扫。宽限闸语义与 continuation_store / task_result_store 同族对齐：
+/// 超龄删、新鲜保留，目录清扫语义不变。
+#[test]
+fn test_sweep_stale_landed_sweeps_stale_tmp_orphans() {
+    let root = temp_root("landed-tmp-orphan");
+    let sink = TransferSink::new(&root.join("ws"), 0);
+
+    // 超龄孤儿（回拨 2h > 1h 固定宽限）+ 新鲜孤儿（宽限闸保留）。
+    let old = sink.inbox_root().join(".tmp-old-1-2-3");
+    std::fs::write(&old, b"partial").unwrap();
+    let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+    {
+        let f = std::fs::File::options().write(true).open(&old).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(aged))
+            .unwrap();
+    }
+    let fresh = sink.inbox_root().join(".tmp-fresh-1-2-4");
+    std::fs::write(&fresh, b"partial").unwrap();
+
+    // 无任务目录可清（inbox 空），仅孤儿臂生效；清除数含孤儿。
+    let removed = sink.sweep_stale_landed(std::time::Duration::ZERO);
+    assert_eq!(removed, 1, "超龄孤儿计入清除数；新鲜孤儿被宽限闸保留");
+    assert!(!old.exists(), "超龄孤儿被清");
+    assert!(fresh.exists(), "新鲜孤儿保留");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // sweep_stale_done_receipts（横扫六轮，2026-11-06）：幂等重放回执按龄清扫
 // ---------------------------------------------------------------------------
 
