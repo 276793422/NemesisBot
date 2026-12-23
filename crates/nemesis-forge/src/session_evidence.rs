@@ -269,9 +269,16 @@ impl CandidateStore {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(self.candidates_path())
             .map_err(|e| format!("open candidates.jsonl: {e}"))?;
+        // 逐条撕裂尾修复撤除（BUG-20261222-019，chat_log BUG-20261222-012
+        // 同判据）：candidates.jsonl 无锁多写者（gateway learn 循环与 CLI
+        // learn/reflect 跨进程并发 append），补尾的探测+写与他写者
+        // write_all 半途不可区分，补出的 `\n` 劈行。崩溃残留尾行由读端
+        // 逐行隔离兜底（unconsumed lossy 解码 + 游标账坏行 WARN 归零，
+        // 粘行只损失粘住那条）。
         f.write_all(lines.as_bytes())
             .map_err(|e| format!("append candidates.jsonl: {e}"))?;
         Ok(added)

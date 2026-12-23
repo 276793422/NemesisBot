@@ -1950,6 +1950,8 @@ fn w4c_valid_init_config() -> ChannelInitConfig {
             server: "irc.example.com".to_string(),
             nick: "nem".to_string(),
             channel: "#test".to_string(),
+            // BUG-20261221-047：构造期拒绝幻影 TLS，明文显式 false。
+            use_tls: false,
             ..Default::default()
         });
     }

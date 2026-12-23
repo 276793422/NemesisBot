@@ -106,6 +106,24 @@ fn secs_arg_to_ms(secs: u64) -> Result<i64, String> {
     nemesis_cron::secs_to_ms_checked(secs)
 }
 
+/// 创建成功响应的调度器状态注记（BUG-20261221-034；纯函数，三分支直测）。
+///
+/// 不变量：工具成功响应必须反映「任务何时真的会触发」。gateway 进程
+/// fire loop 在跑（`is_running()`）→ 零注记；minimal 装配（REPL /
+/// `run` / `acp`）从不 start() → 任务在本进程永不触发，必须诚实注记：
+/// 持久 store（REPL，与 gateway 同库）= 延迟到 gateway 启动接管；
+/// 空 store（run/acp 的 `SharedResources::default()`）= 进程退出即蒸发。
+pub(crate) fn deferred_effect_note(is_running: bool, store_path_empty: bool) -> String {
+    if is_running {
+        String::new()
+    } else if store_path_empty {
+        " [注：本进程调度器未运行且无持久化存储，任务仅存在于本进程内存，进程退出即失效]"
+            .to_string()
+    } else {
+        " [注：本进程调度器未运行，任务已入库，将在 gateway 启动后接管触发]".to_string()
+    }
+}
+
 #[async_trait]
 impl Tool for CronTool {
     fn description(&self) -> String {
@@ -360,9 +378,13 @@ impl Tool for CronTool {
                 } else {
                     String::new()
                 };
+                // BUG-20261221-034：调度器未运行时诚实注记延迟/瞬态语义
+                //（gateway 形态 is_running=true → 零注记，响应字节不变）。
+                let deferred_note =
+                    deferred_effect_note(svc.is_running(), svc.store_path().is_empty());
                 Ok(format!(
-                    "Created cron job: {} (ID: {}){}",
-                    job.name, job.id, mode_note
+                    "Created cron job: {} (ID: {}){}{}",
+                    job.name, job.id, mode_note, deferred_note
                 ))
             }
             "delete" => {

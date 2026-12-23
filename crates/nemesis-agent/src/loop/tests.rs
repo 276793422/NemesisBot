@@ -4,6 +4,7 @@
 // 测试域统一豁免（逐处 allow ~200 个不现实）。
 #![allow(clippy::await_holding_lock)]
 
+use super::compact::test_support::{PINNED_TRIGGER, SUMMARY_WINDOW};
 use super::*;
 
 /// Mock LLM provider for testing.
@@ -1496,13 +1497,14 @@ fn keep_tokens_config_file(budget: i64, suffix: &str) -> std::path::PathBuf {
         std::process::id(),
         suffix
     ));
-    // 条目带 context_window=100——窗口已知才不禁自动压缩
-    // （与这些测试 instance.set_context_window(100) 的阈值语义一致）。
+    // 条目带 context_window + compact_context_tokens=PINNED_TRIGGER——窗口
+    // 已知才不禁自动压缩；触发点钉 75（可行窗口 SUMMARY_WINDOW，玩具窗口
+    // 100 恒落降级带——见 compact/test_support.rs）。
     std::fs::write(
         &path,
         serde_json::json!({
             "agents": {"defaults": {"compact_keep_recent_tokens": budget}},
-            "model_list": [{"model_name": "test-model", "context_window": 100}]
+            "model_list": [{"model_name": "test-model", "context_window": SUMMARY_WINDOW, "compact_context_tokens": PINNED_TRIGGER}]
         })
         .to_string(),
     )
@@ -1918,21 +1920,6 @@ async fn degenerate_final_answer_retries_then_real_answer() {
         .collect();
     assert_eq!(done_events.len(), 1);
     assert_eq!(done_events[0], "here is the real answer");
-}
-
-#[test]
-fn compaction_ineffective_predicate_basics() {
-    // ⑩ summarize_was_ineffective: was there a prior summarize AND the prompt
-    // is still ≥ 90% of the pre-summarization size?
-    use crate::r#loop::summarize_was_ineffective;
-    // No prior summarize → never ineffective (need a baseline first).
-    assert!(!summarize_was_ineffective(0, 10_000));
-    // Dropped well below 90% → effective (not stuck).
-    assert!(!summarize_was_ineffective(10_000, 5_000));
-    // Barely dropped (still ≥ 90%) → ineffective.
-    assert!(summarize_was_ineffective(10_000, 9_500));
-    // Grew back → ineffective.
-    assert!(summarize_was_ineffective(10_000, 11_000));
 }
 
 #[test]
@@ -3215,7 +3202,6 @@ async fn test_full_path_non_overflow_failure_no_cascade() {
         32_000,
         true,
         true,
-        false,
         &provider,
         "m",
         "test-session",
@@ -3235,16 +3221,22 @@ async fn test_full_path_non_overflow_failure_no_cascade() {
     );
 }
 
-/// 确定性超限 → 降级级联；级联第一次（前半）也失败 → 整体 Err（级联
-/// 串行依赖：第二次需要第一次产出，无法进行），总调用 = 全量 2（attempt
-/// + retry）+ 级联前半 2（attempt + retry）。
+/// 级联前半失败 → 转入降级梯（规则 R：级联任何失败都按「体积装不下」类
+/// 处理，换一条体积有界的路，不再整体 Err）。首次折叠（无旧摘要）+ bare
+/// 原样请求按估算装得下、且未以此形态发过（全量/级联发的是 batch wire）
+/// → `Full{strict:false}` 入梯，第 0 轮原样 bare 一发成功即采纳。总调用
+/// = 全量 2（attempt + retry）+ 级联前半 2（attempt + retry）+ 梯第 0 轮
+/// 1（首发即成功——若失败档内 with_one_retry 照常同窗重试再缩档，「同一
+/// 请求不重发」是跨档去重不是档内禁重试，见 ws2 ladder_shrinks 系列；
+/// 级联后半串行依赖不得发）。
 #[tokio::test]
-async fn test_overflow_failure_cascade_part1_fail_aborts() {
+async fn test_cascade_non_overflow_failure_falls_back_to_clipped_ladder() {
     let provider = OutcomeMockProvider::new(vec![
         Err(overflow_err()),
         Err(overflow_err()),
         Err("timeout".to_string()),
         Err("timeout".to_string()),
+        Ok(llm_text("LADDER SUMMARY")),
     ]);
     let history = g1_history(6);
     let prefix_refs: Vec<&crate::types::ConversationTurn> = history.iter().collect();
@@ -3256,7 +3248,6 @@ async fn test_overflow_failure_cascade_part1_fail_aborts() {
         32_000,
         true,
         true,
-        false,
         &provider,
         "m",
         "test-session",
@@ -3264,8 +3255,30 @@ async fn test_overflow_failure_cascade_part1_fail_aborts() {
     )
     .await;
 
-    assert!(out.is_err(), "cascade part1 failure must yield Err");
-    assert_eq!(provider.call_count(), 4, "全量 2 + 级联前半 2，后半不得发");
+    let outcome = out
+        .expect("级联失败须转降级梯，梯第 0 轮成功不得 Err")
+        .expect("全量路径产出 Some(outcome)");
+    assert_eq!(
+        outcome.summary, "LADDER SUMMARY",
+        "梯第 0 轮原样请求产物直接采纳（无舍弃注记）"
+    );
+    assert_eq!(
+        outcome.consumed,
+        prefix_refs.len(),
+        "原样请求消费边界 = 整个前缀"
+    );
+    assert_eq!(
+        provider.call_count(),
+        5,
+        "全量 2 + 级联前半 2 + 梯第 0 轮 1（级联后半不得发）"
+    );
+    let reqs = provider.captured();
+    assert!(reqs[2].len() > 1, "级联前半 = 结构化 batch wire（多消息）");
+    assert_eq!(
+        reqs[4].len(),
+        1,
+        "梯第 0 轮 = bare-concat wire（单条 user，与刚失败的 batch 形态区分）"
+    );
 }
 
 /// 确定性超限 → 级联成功形态：第一次摘前半（fresh），第二次请求 wire
@@ -3289,7 +3302,6 @@ async fn test_overflow_failure_cascade_second_call_carries_part1_summary() {
         32_000,
         true,
         true,
-        false,
         &provider,
         "m",
         "test-session",
@@ -3341,6 +3353,66 @@ async fn test_overflow_failure_cascade_second_call_carries_part1_summary() {
     );
 }
 
+/// 全量 + 级联前半全是确定性超限（首次折叠：existing 空，无增量可降）→
+/// 不是失败：转入降级梯，第 0 轮原样 bare-concat 一发成功（本夹具全是
+/// 短轮，裁到预算与原样内容恰好一致）。旧形态在
+/// 级联失败处 Err → 失败退避 → 计数不动 → 每次触发重走同一条必败路径
+/// = 永久失败（6000 闸事故同构）。总调用 = 全量 2 + 级联前半 2 + 梯第 0 轮 1。
+#[tokio::test]
+async fn test_overflow_everywhere_falls_back_to_clipped_for_first_fold() {
+    let provider = OutcomeMockProvider::new(vec![
+        Err(overflow_err()),
+        Err(overflow_err()),
+        Err(overflow_err()),
+        Err(overflow_err()),
+        Ok(llm_text("CLIPPED SUMMARY")),
+    ]);
+    let history = g1_history(6);
+    let prefix_refs: Vec<&crate::types::ConversationTurn> = history.iter().collect();
+
+    let out = summarize_prefix_owned(
+        &prefix_refs,
+        "",
+        0,
+        32_000,
+        true,
+        true,
+        &provider,
+        "m",
+        "test-session",
+        None,
+    )
+    .await;
+
+    let outcome = out
+        .expect("级联仍超限不是失败——必须走降级梯")
+        .expect("梯第 0 轮应有产出");
+    assert_eq!(outcome.summary, "CLIPPED SUMMARY", "最终摘要 = 降级梯产物");
+    assert_eq!(
+        outcome.consumed,
+        prefix_refs.len(),
+        "降级梯全量消费整个前缀（covers 推进到 new_c 原值）"
+    );
+    assert!(outcome.grounded, "首次折叠降级梯产物按全前缀重摘计");
+    assert_eq!(
+        provider.call_count(),
+        5,
+        "全量 2 + 级联前半 2 + 梯第 0 轮 1（后半不得发）"
+    );
+
+    let captured = provider.captured();
+    assert_eq!(
+        captured[4].len(),
+        1,
+        "梯第 0 轮 = bare-concat 单条 user 消息"
+    );
+    let wire = &captured[4][0].content;
+    assert!(
+        wire.contains("user message 0") && wire.contains("assistant reply 5"),
+        "降级梯请求仍覆盖整个前缀的头尾：{wire:?}"
+    );
+}
+
 /// Small-batch path: a failed summarizer call → Err（原因文本透传，供
 /// 调用方失败注记；不再是静默 None/空串）。
 #[tokio::test]
@@ -3363,7 +3435,6 @@ async fn test_summarize_batch_failure_returns_err() {
         32_000,
         true,
         true,
-        false,
         &provider,
         "m",
         "test-session",
@@ -3398,7 +3469,6 @@ async fn test_summarize_empty_output_retries_then_succeeds() {
         32_000,
         true,
         true,
-        false,
         &provider,
         "m",
         "test-session",
@@ -3436,7 +3506,6 @@ async fn test_summarize_both_empty_outputs_return_none() {
         32_000,
         true,
         true,
-        false,
         &provider,
         "m",
         "test-session",
@@ -3470,7 +3539,6 @@ async fn test_summarize_bare_concat_failure_returns_none() {
         32_000,
         false,
         true,
-        false,
         &provider,
         "m",
         "test-session",
@@ -5746,7 +5814,7 @@ async fn test_maybe_update_summary_advances_cache_when_tail_over_threshold() {
     let cfg_path = keep_tokens_config_file(10, "advance");
     agent_loop.set_config_path(cfg_path.clone());
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100); // threshold = 75 tokens
+    instance.set_context_window(SUMMARY_WINDOW); // trigger = 75（PINNED_TRIGGER 钉住）
     for i in 0..5 {
         instance.add_user_message(&format!("user msg {} with padding to add tokens", i));
         instance.add_assistant_message(
@@ -5822,7 +5890,7 @@ async fn test_maybe_update_summary_no_stuck_when_tail_short_but_over_threshold()
     let cfg_path = keep_tokens_config_file(0, "stuck");
     agent_loop.set_config_path(cfg_path.clone());
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100); // threshold = 75 tokens
+    instance.set_context_window(SUMMARY_WINDOW); // trigger = 75（PINNED_TRIGGER 钉住）
     // 3 huge messages: tail_tokens way over 75, but tail_len = 3 <= K_TARGET(6).
     instance.add_user_message(&"x".repeat(500));
     instance.add_assistant_message(&"y".repeat(500), Vec::new(), None);
@@ -5925,7 +5993,7 @@ async fn test_maybe_update_summary_boundary_is_tool_pair_safe() {
     let cfg_path = keep_tokens_config_file(250, "tool_safe");
     agent_loop.set_config_path(cfg_path.clone());
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100); // threshold = 75 tokens
+    instance.set_context_window(SUMMARY_WINDOW); // trigger = 75（PINNED_TRIGGER 钉住）
     let tc = |id: &str| crate::types::ToolCallInfo {
         id: id.to_string(),
         name: "t".to_string(),
@@ -6006,7 +6074,7 @@ async fn test_e2e_summarize_persist_reload_inject() {
 
     // --- Turn 1: accumulate history, trigger summarization, persist. ---
     let mut inst = agent_loop.get_or_create_instance("e2e:k");
-    inst.set_context_window(100); // small threshold forces summarization
+    inst.set_context_window(SUMMARY_WINDOW); // pinned trigger (PINNED_TRIGGER) forces summarization
     for i in 0..8 {
         inst.add_user_message(&format!("user msg {} with padding to cross threshold", i));
         inst.add_assistant_message(&format!("assistant reply {}", i), Vec::new(), None);
@@ -6082,7 +6150,6 @@ async fn test_summarize_prefix_owned_returns_summary() {
         32000,
         true,
         true,
-        false,
         &provider,
         "test-model",
         "test-session",
@@ -6123,7 +6190,6 @@ async fn test_summarize_prefix_reuse_true_keeps_g1_shape() {
         32000,
         true,
         true,
-        false,
         &provider,
         "test-model",
         "test-session",
@@ -6172,7 +6238,6 @@ async fn test_summarize_prefix_reuse_false_uses_bare_shape() {
         32000,
         false,
         true,
-        false,
         &provider,
         "test-model",
         "test-session",
@@ -9199,7 +9264,6 @@ async fn test_summarize_request_reuses_conversation_prefix() {
         32_000,
         true,
         true,
-        false,
         &provider,
         "m",
         "test-session",
@@ -9261,7 +9325,6 @@ async fn test_summarize_full_path_single_request_layout() {
         32_000,
         true,
         true,
-        false,
         &provider,
         "m",
         "test-session",

@@ -781,3 +781,31 @@ async fn bug072_cert_paths_plain_form_unchanged() {
     let ch = MqttChannel::new(cfg, tx).expect("构造通过");
     assert_eq!(ch.config.ca_cert_path, "/etc/mqtt/ca.pem");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261221-045：keep_alive_secs 超 u16 上限构造期 loud 拒绝（wire 截断面
+// ——rumqttc 组 CONNECT 时 `as_secs() as u16` 静默取模，70000s 以 4464s 上线）。
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn bug045_keep_alive_over_u16_rejected_at_construction() {
+    let mut cfg = mock_channel_config(1883, vec![]);
+    cfg.keep_alive_secs = 70000;
+    let (tx, _rx) = tokio::sync::broadcast::channel(16);
+    let err = MqttChannel::new(cfg, tx).expect_err("70000s 应构造期拒绝");
+    assert!(
+        err.to_string().contains("0~65535"),
+        "错误应说明合法区间: {err}"
+    );
+
+    // 边界值放行：65535 = 协议上限，0 = 关闭保活（rumqttc is_zero 双守卫）。
+    let mut cfg = mock_channel_config(1883, vec![]);
+    cfg.keep_alive_secs = 65535;
+    let (tx, _rx) = tokio::sync::broadcast::channel(16);
+    assert!(MqttChannel::new(cfg, tx).is_ok());
+
+    let mut cfg = mock_channel_config(1883, vec![]);
+    cfg.keep_alive_secs = 0;
+    let (tx, _rx) = tokio::sync::broadcast::channel(16);
+    assert!(MqttChannel::new(cfg, tx).is_ok());
+}

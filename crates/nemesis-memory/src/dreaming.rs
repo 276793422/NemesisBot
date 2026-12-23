@@ -393,7 +393,7 @@ impl DreamAction {
     }
 }
 
-/// 校验通过的决策。
+/// 校验通过的决策（`source_ids` 已去重、保序，全部命中候选集）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DreamDecision {
     pub action: DreamAction,
@@ -433,7 +433,8 @@ pub fn parse_decisions(raw: &str) -> Result<Vec<serde_json::Value>, String> {
 ///   `text` 等正文字段 = 越界（模型不得产正文）→ 整条拒绝；
 /// - action 必须是四动作之一；
 /// - source_ids 必须非空且全部存在于候选集（引用不存在条目 → 拒绝）；
-/// - merge 需 >=2 条源；promote/expire/keep 恰好 1 条源。
+/// - 重复 id 去重（保序）后计数：merge 需 >=2 条不同的源；promote/expire/
+///   keep 恰好 1 条源。
 pub fn validate_decision(
     raw: &serde_json::Value,
     known_ids: &HashSet<String>,
@@ -463,7 +464,7 @@ pub fn validate_decision(
         .ok_or_else(|| "决策缺少 action 字符串".to_string())?;
     let action = DreamAction::parse(action_str)
         .ok_or_else(|| format!("拒绝决策：未知 action `{action_str}`"))?;
-    let ids: Vec<String> = obj
+    let mut ids: Vec<String> = obj
         .get("source_ids")
         .and_then(|s| s.as_array())
         .map(|arr| {
@@ -480,13 +481,16 @@ pub fn validate_decision(
             return Err(format!("拒绝决策：引用不存在的条目 id `{id}`"));
         }
     }
+    // BUG-20261222-003：source_ids 按集合语义去重（保序）——重复 id 不得充当多条源。
+    let mut seen: HashSet<String> = HashSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
     let need = match action {
         DreamAction::Merge => 2,
         _ => 1,
     };
     if ids.len() < need {
         return Err(format!(
-            "拒绝决策：action `{}` 需要至少 {need} 条源，实际 {}",
+            "拒绝决策：action `{}` 需要至少 {need} 条源，实际 {}（去重后）",
             action.as_str(),
             ids.len()
         ));
@@ -571,6 +575,12 @@ pub async fn apply_decision(
     // TOCTOU 复核：校验后源条目可能已被并发处理/删除——逐条现取。
     let mut sources: Vec<Entry> = Vec::with_capacity(decision.source_ids.len());
     for id in &decision.source_ids {
+        // BUG-20261222-003：执行闸复核——同一源不得充当多条（单源自我合并 = 复制条目）。
+        if sources.iter().any(|s| &s.id == id) {
+            return Err(format!(
+                "源条目 `{id}` 在决策中重复出现（一条源不得充当多条），决策拒绝"
+            ));
+        }
         let entry = manager
             .get(id)
             .await?

@@ -9,7 +9,10 @@
 // 交互调试）全依赖它，不得动。仅 Windows 生效，其它平台不触碰该属性。
 // 连带纪律：windows 子系统进程的 console 子进程会各自弹新控制台——生产
 // 路径 spawn 一律 CREATE_NO_WINDOW（remote_executor_tool.rs / background_registry.rs
-// 等既有先例，手动 CLI 命令交互场景除外）。
+// 等既有先例）。release 镜像下 CLI 子命令同样无 console，「手动 CLI 命令」
+// 不是豁免理由；豁免仅限子进程自身需要可见窗口/终端的交互场景（如编辑器）
+// 与 GUI 子系统 / 非 Windows 臂（BUG-20261223-025；漂移闸见
+// commands/console_spawn_drift_tests.rs）。
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
@@ -1398,5 +1401,9 @@ pub(crate) static VAULT_SLOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 // BUG-20261219-022：全文件消费 security 闸模块 cabi_tool_bridge，随 security 闸。
 #[cfg(all(test, feature = "security"))]
 mod fixture_native_e2e_tests;
+// 跨 crate Windows 树杀护栏守卫（BUG-20261223-026）：文本级扫描全平台
+// 同判，不随 cfg/feature 分叉。
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tree_kill_guard_tests;

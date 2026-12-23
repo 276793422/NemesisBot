@@ -614,3 +614,35 @@ fn git_baseline_respects_user_repo() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// BUG-20261222-019：写侧不逐条补尾（BUG-20261222-012 同判据——多写者
+// 热路径补尾竞态）。崩溃残留尾行使其后第一条 append 粘行：该物理行
+// parse 失败由读端 decode_jsonl_lines 隔离丢弃（只损失粘住的一条），
+// 其后事件全部完好。
+#[test]
+fn append_timeline_after_torn_tail_glue_loss_is_bounded() {
+    let root = temp_root("timeline-torn");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("timeline.jsonl");
+    // 手工布景：好一行 + 无换行撕裂尾。
+    let bytes: Vec<u8> = b"{\"kind\":\"old\",\"summary\":\"ok\"}\n{\"kind\":\"\xE5".to_vec();
+    std::fs::write(&path, &bytes).unwrap();
+
+    append_timeline(&root, "dispatch", Some("12"), "worker-1", "派发子任务").unwrap();
+    append_timeline(&root, "review", Some("12"), "reviewer", "验收通过").unwrap();
+
+    let raw = std::fs::read(&path).unwrap();
+    let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
+    let parsed: Vec<serde_json::Value> = lines
+        .iter()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .collect();
+    assert_eq!(
+        parsed.len(),
+        2,
+        "粘行只损失粘住的一条（dispatch 牺牲），old 与其后事件完好"
+    );
+    assert_eq!(parsed[0]["kind"], "old");
+    assert_eq!(parsed[1]["kind"], "review");
+    let _ = std::fs::remove_dir_all(&root);
+}

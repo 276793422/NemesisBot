@@ -151,10 +151,13 @@ pub(crate) fn tail_line(s: &str, cap: usize) -> String {
     }
 }
 
+// BUG-20261222-007：以下三项唯一生产消费点在 memory 特性块内——memory 关的裁剪构建保持零告警（闸形态同 textwise_similar）。
 /// 自动记忆注入单条内容的内联上限（字符）。
+#[cfg_attr(not(feature = "memory"), allow(dead_code))]
 pub(crate) const MEMORY_INJECT_ENTRY_CHARS: usize = 300;
 
 /// [`MEMORY_INJECT_ENTRY_CHARS`] 截断时的显式标记。
+#[cfg_attr(not(feature = "memory"), allow(dead_code))]
 pub(crate) const MEMORY_INJECT_TRUNCATION_MARK: &str = "…（已截断）";
 
 /// 自动记忆注入的单条内容截断（2026-12-18 三方巡检自查 S30）：超
@@ -164,6 +167,7 @@ pub(crate) const MEMORY_INJECT_TRUNCATION_MARK: &str = "…（已截断）";
 ///
 /// 诚实边界：每条独立截断，无跨条全局预算——条数由 `top_k` 封顶，不会
 /// 出现「预算超限按字母序丢弃条目」那类静默丢失。
+#[cfg_attr(not(feature = "memory"), allow(dead_code))]
 pub(crate) fn clip_auto_inject_entry(content: &str, max_chars: usize) -> String {
     match content.char_indices().nth(max_chars) {
         Some((i, _)) => {

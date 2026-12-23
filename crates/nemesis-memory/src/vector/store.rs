@@ -95,11 +95,11 @@ pub struct VectorStore {
     embed: std::sync::Arc<dyn Fn(&str) -> Result<Vec<f32>, String> + Send + Sync>,
     config: StoreConfig,
     persist_path: PathBuf,
-    /// 降级旗标：持久文件**整体**加载失败（不可读/非 UTF-8）时置位——
-    /// 此后 rewrite_persist_file 拒绝全量覆写（空/部分索引覆写会把磁盘
-    /// 历史整体覆没），delete/patch 的内存删除照常生效，append 型
-    /// persist_entry 不受限（追加不读旧数据，无销毁面）。下次启动文件
-    /// 可读即自然解除。
+    /// 降级旗标：持久文件**整体**加载失败（不可读，或含非 UTF-8 行且无任何
+    /// 可加载条目）时置位——此后 rewrite_persist_file 拒绝全量覆写（空/部分
+    /// 索引覆写会把磁盘历史整体覆没），delete/patch 的内存删除照常生效，
+    /// append 型 persist_entry 不受限（追加不读旧数据，无销毁面）。下次启动
+    /// 文件可读即自然解除。
     load_failed: std::sync::atomic::AtomicBool,
     /// 加载时未能入索引的原始行留档（embed 失败 / JSON 解析失败）：
     /// rewrite 时先行写回——无关条目的改写不会把这些条目从磁盘抹掉。
@@ -525,22 +525,25 @@ impl VectorStore {
     /// Load persisted entries from JSONL (sync version).
     ///
     /// 加载语义（数据保全优先）：
-    /// - 文件整体不可读（IO 错误 / 非 UTF-8）→ 置位 `load_failed` 降级
-    ///   旗标并返回 Err——后续 rewrite_persist_file 冻结全量覆写，防
-    ///   「空索引 + 一次无关改写」把磁盘历史整体覆没（数据销毁面）；
-    /// - 单行失败（embed 失败 / JSON 解析失败）→ 原始行留档进
-    ///   `unloaded_raw_lines`（不静默消失），rewrite 时写回磁盘。
+    /// - 文件整体不可读（IO 错误 / 非 UTF-8 行之外没有任何可加载条目）→
+    ///   置位 `load_failed` 降级旗标并返回 Err——后续 rewrite_persist_file
+    ///   冻结全量覆写，防「空索引 + 一次无关改写」把磁盘历史整体覆没
+    ///   （数据销毁面）；
+    /// - 单行失败（embed 失败 / JSON 解析失败 / 含非 UTF-8 字节）→ 原始行
+    ///   留档进 `unloaded_raw_lines`（不静默消失），rewrite 时写回磁盘。
     pub fn load_persisted_sync(&self) -> Result<(), String> {
         if !self.persist_path.exists() {
             return Ok(());
         }
 
-        let content = std::fs::read_to_string(&self.persist_path).map_err(|e| {
+        let bytes = std::fs::read(&self.persist_path).map_err(|e| {
             // 整体加载失败：挂降级旗标（rewrite 冻结），保磁盘原样。
             self.load_failed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             e.to_string()
         })?;
+        // 逐行解码（BUG-20261222-006）：撕裂尾劈中多字节字符只损失该行。
+        let (decoded, invalid_lines) = nemesis_utils::file::decode_jsonl_lines(&bytes);
 
         // 同 id 去重（keep-last，append 日志语义 = 后行覆盖前行）：历史
         // 竞态残留的同 id 双行（BUG-20261130-070 修复前写入的盘上存量）
@@ -548,8 +551,8 @@ impl VectorStore {
         // 从盘上消失；否则双份入索引（memory_search 同一条记忆返回两次）
         // 且每次重写都带着双份，永久自持。解析失败行无 id 可比对，照旧
         // 全量留档（宁多勿丢）。
-        let lines: Vec<&str> = content
-            .lines()
+        let lines: Vec<&str> = decoded
+            .iter()
             .map(|l| l.trim())
             .filter(|l| !l.is_empty())
             .collect();
@@ -566,6 +569,18 @@ impl VectorStore {
                 }
                 Err(_) => parsed.push(None),
             }
+        }
+        // 整体损坏判定：含非 UTF-8 行且没有任何一行解析得出条目 → 按整体
+        // 不可读处理（冻结覆写、磁盘字节保全）；逐行隔离只放行「坏行之
+        // 外还有可加载条目」的形态。
+        if invalid_lines > 0 && !parsed.iter().any(Option::is_some) {
+            self.load_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(format!(
+                "persisted file has invalid UTF-8 lines and no loadable entry \
+                 (rewrite frozen): {}",
+                self.persist_path.display()
+            ));
         }
 
         let mut duplicate_lines = 0usize;
@@ -625,9 +640,12 @@ impl VectorStore {
 
         let mut file = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(persist_path)
             .map_err(|e| e.to_string())?;
+        // 撕裂尾修复（BUG-20261222-006）：无换行尾巴不粘连本条记录。
+        let _ = nemesis_utils::file::repair_torn_tail(&mut file);
 
         let mut line = serde_json::to_string(entry).map_err(|e| e.to_string())?;
         line.push('\n');

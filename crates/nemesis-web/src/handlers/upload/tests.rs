@@ -347,6 +347,24 @@ fn resolve_media_ref_rejects_bad_refs() {
         resolve_media_ref(&serde_json::json!({ "path": "C:/pics/cat.jpg" }), None).as_deref(),
         Some("C:/pics/cat.jpg")
     );
+    // {url} 直通（BUG-20261222-017）：http(s) URL 原样返回（分类真相源在
+    // attach 层 is_http_url）；空 url 拒绝；非字符串 url 拒绝。
+    assert_eq!(
+        resolve_media_ref(
+            &serde_json::json!({ "url": "https://example.com/cat.png" }),
+            None
+        )
+        .as_deref(),
+        Some("https://example.com/cat.png")
+    );
+    assert_eq!(
+        resolve_media_ref(&serde_json::json!({ "url": "  " }), None),
+        None
+    );
+    assert_eq!(
+        resolve_media_ref(&serde_json::json!({ "url": 42 }), None),
+        None
+    );
 }
 
 #[test]

@@ -37,11 +37,17 @@ impl TraceStore {
         }
 
         let _w = self.write_lock.lock().await;
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .await?;
+        // 撕裂尾修复（BUG-20261222-006）：append 前补齐无换行尾巴不粘连；
+        // 句柄 read+append 并申请（append 句柄 Windows 无读权限）。
+        let mut file = {
+            let mut std_file = std::fs::OpenOptions::new()
+                .read(true)
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            let _ = nemesis_utils::file::repair_torn_tail(&mut std_file);
+            tokio::fs::File::from_std(std_file)
+        };
 
         let mut line = serde_json::to_string(event)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
@@ -57,13 +63,12 @@ impl TraceStore {
             return Ok(Vec::new());
         }
 
-        let content = tokio::fs::read_to_string(&self.path).await?;
+        // 逐行解码（BUG-20261222-006）：撕裂尾劈中多字节字符只损失该行，
+        // 不整文件 Err 毒化 trace 读取面。
+        let raw = tokio::fs::read(&self.path).await?;
+        let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
         let mut events = Vec::new();
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
+        for line in &lines {
             if let Ok(event) = serde_json::from_str::<TraceEvent>(line) {
                 events.push(event);
             }

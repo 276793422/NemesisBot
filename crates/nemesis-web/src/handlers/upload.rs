@@ -241,6 +241,17 @@ pub fn resolve_media_ref(item: &serde_json::Value, session_key: Option<&str>) ->
         let path = path.trim();
         return (!path.is_empty()).then(|| path.to_string());
     }
+    // {url} 直通（BUG-20261222-017）：media 三形态 {id}|{path}|http(s) URL
+    // 的第三形态（设计拍板：URL 类 media bot 侧拉取，SSRF 闸在 admission
+    // 层 fetch_url_media）。此前 url 形态在此落到 None → WS 层注记
+    // 「附件无效或已过期」，documented 的 URL 引用预取（T9）在唯一客户端
+    // 入口成为死路径。http/非 http 的分类单一真相源在 attach 层
+    // （is_http_url），本层不做 scheme 判断——与 path 形态同哲学：非空
+    // 原样直通。
+    if let Some(url) = item.get("url").and_then(|v| v.as_str()) {
+        let url = url.trim();
+        return (!url.is_empty()).then(|| url.to_string());
+    }
     None
 }
 

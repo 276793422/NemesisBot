@@ -548,25 +548,162 @@ fn write_minimal_qcow2(path: &std::path::Path, backing: Option<&str>) {
 }
 
 /// 引用集纯函数：run 目录名 + 记录 sanitize id + 记录 overlay stem 三族并集；
-/// run 根缺席 = 空集（此时所有 overlay 都成孤儿——全新 workspace 本来就
-/// 不该有 overlay，真出现即垃圾）。
+/// run 根缺席 = 空集（可信，此时所有 overlay 都成孤儿——全新 workspace 本来
+/// 就不该有 overlay，真出现即垃圾）。
 #[test]
 fn referenced_overlay_stems_three_families() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws = tmp.path();
-    assert!(referenced_overlay_stems(ws).is_empty(), "run 根缺席 = 空集");
+    let refs = referenced_overlay_stems(ws).expect("run 根缺席 = 空集可信");
+    assert!(refs.is_empty(), "run 根缺席 = 空集");
 
     let rec = VmInstanceRecord {
         overlay: PathBuf::from("/moved/past.qcow2"),
         ..sample_record("agent-x")
     };
     save_record(ws, "agent-x", &rec).expect("save");
-    let refs = referenced_overlay_stems(ws);
+    let refs = referenced_overlay_stems(ws).expect("run 根可读 = 引用集可信");
     assert!(refs.contains("agent-x"), "run 目录名族: {refs:?}");
     assert!(
         refs.contains("past"),
         "记录 overlay stem 族（迁移形态兜底）: {refs:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261223-041：目录枚举不可信（非 NotFound 打开失败 / 枚举中途失败）
+// 时 GC 判定面的保守处置。修复前 `let Ok(rd) = .. else { return refs }` 与
+// `rd.flatten()` 把「读不出」当「空集/全集」——引用集空 = 盘上 overlay
+// 全成孤儿被回收；backing 判定空 = 活 backing 被当残留删掉。
+// ---------------------------------------------------------------------------
+
+/// 目录位点用普通文件占住——确定性制造「非 NotFound 的目录打开失败」
+/// （Windows = ERROR_DIRECTORY / Unix = ENOTDIR，两平台均非 NotFound）。
+fn block_dir_with_file(dir: &Path) {
+    std::fs::create_dir_all(dir.parent().expect("dir has parent")).expect("mkdir parent");
+    std::fs::write(dir, b"not a directory").expect("block dir with file");
+}
+
+/// 真实 read_dir 条目流前 `keep` 项之后注入一个枚举错误，其后不再有条目
+/// （std 语义：OS 枚举中途失败后恰好一个 Err 即终止，其后的条目对调用方
+/// 不可见）。条目先按文件名排序——截断位与平台枚举序无关。
+fn entries_with_fault_at(
+    dir: &Path,
+    keep: usize,
+) -> impl Iterator<Item = std::io::Result<std::fs::DirEntry>> {
+    let mut head: Vec<_> = std::fs::read_dir(dir)
+        .expect("read_dir")
+        .map(|r| r.expect("entry"))
+        .collect();
+    head.sort_by_key(|e| e.file_name());
+    head.truncate(keep);
+    head.into_iter()
+        .map(Ok)
+        .chain(std::iter::once(Err(std::io::Error::other(
+            "injected mid-iteration",
+        ))))
+}
+
+/// 引用集：run 根读不出 / 枚举中途失败 = None（不可信）；可读时照常给出
+/// 目录名族并集。修复前两种形态都给出空集/截断集（= 假可信）。
+#[test]
+fn referenced_overlay_stems_untrusted_on_open_failure_and_mid_iteration_error() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    // 枚举中断臂（条目流核）：两个 run 目录，首项之后枚举失败。
+    for id in ["agent-1", "agent-2"] {
+        std::fs::create_dir_all(vm_run_dir(ws, id)).expect("run dir");
+    }
+    let clean = referenced_overlay_stems_in(ws, std::fs::read_dir(vm_run_root(ws)).unwrap())
+        .expect("完整枚举 = 引用集可信");
+    assert!(
+        clean.contains("agent-1") && clean.contains("agent-2"),
+        "干净对照：{clean:?}"
+    );
+    assert!(
+        referenced_overlay_stems_in(ws, entries_with_fault_at(&vm_run_root(ws), 1)).is_none(),
+        "枚举中途失败 = 引用集不可信（截断集不得当全集）"
+    );
+
+    // 打开失败臂（公开面）：run 根位点被文件占住。
+    let tmp2 = tempfile::tempdir().expect("tempdir");
+    let ws2 = tmp2.path();
+    block_dir_with_file(&vm_run_root(ws2));
+    assert!(
+        referenced_overlay_stems(ws2).is_none(),
+        "run 根读不出 = 引用集不可信"
+    );
+}
+
+/// GC 决策面：引用集不可信 → 本轮整体跳过、盘上分毫不动（修复前：空
+/// 引用集下无 registry 的 overlay = 孤儿 → 回收，base.new 一并回收）。
+/// 不可信态解除后下轮照常回收——保守处置不粘滞。
+#[tokio::test]
+async fn sweep_disk_garbage_skips_round_while_reference_set_untrusted() {
+    let _serial = GC_GATE_TEST_LOCK.lock().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    std::fs::create_dir_all(vm_overlays_root(ws)).unwrap();
+    std::fs::create_dir_all(vm_images_root(ws)).unwrap();
+    let live = overlay_path(ws, "agent-b");
+    std::fs::write(&live, vec![0u8; 64]).unwrap();
+    std::fs::write(vm_images_root(ws).join("base.qcow2"), vec![0u8; 64]).unwrap();
+    std::fs::write(vm_images_root(ws).join("base.new.qcow2"), vec![0u8; 64]).unwrap();
+    block_dir_with_file(&vm_run_root(ws));
+    let sup = VmSupervisor::new(ws.to_path_buf(), ws.join("config.json"));
+
+    assert_eq!(
+        sup.sweep_disk_garbage(),
+        0,
+        "引用集不可信 → 本轮不删任何东西"
+    );
+    assert!(live.exists(), "引用集不可信时盘上 overlay 不得被当孤儿回收");
+    assert!(
+        vm_images_root(ws).join("base.new.qcow2").exists(),
+        "本轮整体跳过（下轮重试）"
+    );
+
+    // 不可信态解除（位点恢复为空 run 根 = 引用集空且可信）：下轮照常回收。
+    std::fs::remove_file(vm_run_root(ws)).unwrap();
+    std::fs::create_dir(vm_run_root(ws)).unwrap();
+    assert_eq!(
+        sup.sweep_disk_garbage(),
+        2,
+        "保守处置不粘滞：可信后孤儿 overlay + 陈旧 base.new 照常回收"
+    );
+    assert!(!live.exists());
+    assert!(!vm_images_root(ws).join("base.new.qcow2").exists());
+}
+
+/// GC 决策面：overlay 目录读不出 → base.new 的 backing 引用判定不可信，
+/// 按有引用保守跳过（修复前：读不出 = 无引用 → canonical 在场即删
+/// base.new——它若正是换装中断的活 backing，删除 = 指针悬空）。
+#[tokio::test]
+async fn sweep_disk_garbage_keeps_base_new_while_overlay_listing_untrusted() {
+    let _serial = GC_GATE_TEST_LOCK.lock().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    std::fs::create_dir_all(vm_images_root(ws)).unwrap();
+    std::fs::write(vm_images_root(ws).join("base.qcow2"), vec![0u8; 64]).unwrap();
+    std::fs::write(vm_images_root(ws).join("base.new.qcow2"), vec![0u8; 64]).unwrap();
+    block_dir_with_file(&vm_overlays_root(ws));
+    let sup = VmSupervisor::new(ws.to_path_buf(), ws.join("config.json"));
+
+    assert_eq!(
+        sup.sweep_disk_garbage(),
+        0,
+        "backing 引用判定不可信 → base.new 不删"
+    );
+    assert!(
+        vm_images_root(ws).join("base.new.qcow2").exists(),
+        "判定不可信时 base.new 保留（下轮重试）"
+    );
+
+    // 不可信态解除（位点恢复为空 overlays 根）：陈旧残留照常回收。
+    std::fs::remove_file(vm_overlays_root(ws)).unwrap();
+    std::fs::create_dir(vm_overlays_root(ws)).unwrap();
+    assert_eq!(sup.sweep_disk_garbage(), 1, "可信后 base.new 照常回收");
+    assert!(!vm_images_root(ws).join("base.new.qcow2").exists());
 }
 
 /// 满员闸判定：max=0 = 恒满（诚实拒新——配置为 0 不该悄悄放行）。
@@ -1424,6 +1561,135 @@ fn any_live_qemu_scan_table() {
     // 不拦换装。
     backdate(&run3.join("starting"), Duration::from_secs(601));
     assert!(!any_live_qemu_scan(ws, &|_| me.clone()), "陈旧标记不算活");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261223-041：换装闸两个判定核 + 驱动清单的保守臂。修复前三者都把
+// 「读不出」当「空集」——活 QEMU 扫描空 = 换装闸放行（rebase 与漏扫的活
+// QEMU 并发写同一 overlay）；backing 判定空 = 调用方据此删盘；驱动清单
+// 空 = 漏枚举的 overlay 跳过 rebase。
+// ---------------------------------------------------------------------------
+
+/// 活 QEMU 扫描：run 根读不出 / 枚举中途失败 = 清单不可信，按「有活」
+/// 处置。干净对照：全死 pid = 无活。
+#[test]
+fn any_live_qemu_scan_conservative_when_run_listing_untrusted() {
+    let me = std::env::current_exe().expect("current_exe");
+
+    // 打开失败臂（公开面）：run 根位点被文件占住。
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    block_dir_with_file(&vm_run_root(ws));
+    assert!(
+        any_live_qemu_scan(ws, &|_| me.clone()),
+        "run 根读不出 = 按「有活」保守处理"
+    );
+
+    // 枚举中断臂（条目流核）：两个 run 目录全是死 pid。
+    let tmp2 = tempfile::tempdir().expect("tempdir");
+    let ws2 = tmp2.path();
+    for id in ["agent-1", "agent-2"] {
+        let run = vm_run_dir(ws2, id);
+        std::fs::create_dir_all(&run).expect("run dir");
+        std::fs::write(run.join("qemu.pid"), format!("{}\n", u32::MAX - 1)).expect("dead pid");
+    }
+    assert!(
+        !any_live_qemu_in(ws2, std::fs::read_dir(vm_run_root(ws2)).unwrap(), &|_| me
+            .clone()),
+        "干净对照：全死 pid = 无活"
+    );
+    for keep in 1..=2 {
+        assert!(
+            any_live_qemu_in(ws2, entries_with_fault_at(&vm_run_root(ws2), keep), &|_| me
+                .clone()),
+            "枚举中途失败（keep={keep}）= 按「有活」保守处理"
+        );
+    }
+}
+
+/// backing 引用判定：overlay 目录读不出 / 枚举中途失败 = 判定不可信，按
+/// 「有引用」处置。阳性对照：真引用照常命中；干净且无引用 = 无引用。
+#[test]
+fn any_overlay_backing_targets_conservative_when_overlay_listing_untrusted() {
+    let target = std::ffi::OsStr::new("base.new.qcow2");
+
+    // 打开失败臂（公开面）。
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    assert!(
+        !any_overlay_backing_targets(ws, Some(target)),
+        "overlays 根缺席 = 无引用面（可信）"
+    );
+    block_dir_with_file(&vm_overlays_root(ws));
+    assert!(
+        any_overlay_backing_targets(ws, Some(target)),
+        "overlay 目录读不出 = 按有引用保守处理"
+    );
+
+    // 枚举中断臂（条目流核）。
+    let tmp2 = tempfile::tempdir().expect("tempdir");
+    let ws2 = tmp2.path();
+    std::fs::create_dir_all(vm_overlays_root(ws2)).unwrap();
+    write_minimal_qcow2(&overlay_path(ws2, "agent-x"), Some("/images/base.qcow2"));
+    let root = vm_overlays_root(ws2);
+    assert!(
+        !any_overlay_backing_targets(ws2, Some(target)),
+        "干净且无引用 = 无引用（可信）"
+    );
+    assert!(
+        any_overlay_backing_in(entries_with_fault_at(&root, 1), &root, target),
+        "枚举中途失败 = 按有引用保守处理"
+    );
+
+    // 阳性对照：捕获的判定核在真引用上必须报真。
+    write_minimal_qcow2(
+        &overlay_path(ws2, "agent-y"),
+        Some("/images/base.new.qcow2"),
+    );
+    assert!(
+        any_overlay_backing_targets(ws2, Some(target)),
+        "真引用照常命中"
+    );
+}
+
+/// promote 驱动清单：overlays 根缺席 = 合法空清单；目录读不出 / 枚举中途
+/// 失败 = Err（清单不可信，换装中止）；可读时仅收 `*.qcow2` 且字典序。
+#[test]
+fn list_overlays_trusted_errs_while_listing_untrusted() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    assert!(
+        list_overlays_trusted(ws)
+            .expect("根缺席 = 合法空清单")
+            .is_empty()
+    );
+    block_dir_with_file(&vm_overlays_root(ws));
+    let err = list_overlays_trusted(ws).unwrap_err();
+    assert!(err.contains("不可信"), "清单不可信必须 Err: {err}");
+    assert!(
+        err.contains(&vm_overlays_root(ws).display().to_string()),
+        "错误必须带目录现场: {err}"
+    );
+
+    let tmp2 = tempfile::tempdir().expect("tempdir");
+    let ws2 = tmp2.path();
+    std::fs::create_dir_all(vm_overlays_root(ws2)).unwrap();
+    for name in ["b.qcow2", "a.qcow2", "notes.txt", "a.qcow2.bak"] {
+        std::fs::write(vm_overlays_root(ws2).join(name), b"x").unwrap();
+    }
+    assert_eq!(
+        list_overlays_trusted(ws2).unwrap(),
+        vec![overlay_path(ws2, "a"), overlay_path(ws2, "b")],
+        "仅收 *.qcow2，字典序与平台枚举序无关"
+    );
+    let root = vm_overlays_root(ws2);
+    let err = overlays_in(entries_with_fault_at(&root, 1), &root).unwrap_err();
+    assert!(err.contains("中断"), "枚举中途失败必须 Err: {err}");
+    assert!(err.contains("injected"), "错误必须带 OS 根因: {err}");
+    assert!(
+        err.contains(&root.display().to_string()),
+        "错误必须带目录现场: {err}"
+    );
 }
 
 /// 在途标记守卫终态纪律：Drop 移除标记（成功/失败各路径的 `?` 早退全

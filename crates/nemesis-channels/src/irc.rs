@@ -1,8 +1,10 @@
-//! IRC channel (RFC 1459, TCP+TLS, PING/PONG, auto-reconnect).
+//! IRC channel (RFC 1459, TCP, PING/PONG, auto-reconnect).
 //!
-//! Implements a raw IRC client using TCP (with optional TLS) that follows
+//! Implements a raw IRC client using TCP that follows
 //! the text-based IRC protocol. Supports PING/PONG, auto-reconnect with
 //! exponential backoff, and message splitting for IRC line limits.
+//! （BUG-20261221-047：TLS 未实现——`use_tls=true` 构造期 loud 拒绝，
+//! 不提供静默明文连接；接入明文端口请显式 `use_tls=false`。）
 //!
 //! The connection loop runs in a background task that:
 //! 1. Connects via TCP (optionally TLS)
@@ -35,7 +37,11 @@ const MAX_IRC_LINE_BYTES: usize = 16 * 1024;
 pub struct IRCConfig {
     /// Server address (e.g. "irc.libera.chat:6697").
     pub server: String,
-    /// Whether to use TLS.
+    /// 是否走 TLS。
+    ///
+    /// BUG-20261221-047：TLS **尚未实现**（历史默认 true 是幻影——连接恒裸
+    /// TCP）。true 现在构造期 loud 拒绝（绝不静默明文）；明文接入显式 false。
+    /// 默认值保持 true：不知情的用户会在启动日志看到明确报错而非静默明文。
     pub use_tls: bool,
     /// Nickname.
     pub nick: String,
@@ -61,6 +67,9 @@ impl Default for IRCConfig {
     fn default() -> Self {
         Self {
             server: String::new(),
+            // 默认保持 true（与配置层安全语义缺省对齐，BUG-20261119-187 单钉）：
+            // true 现在构造期 loud 拒绝——不知情用户拿到明确报错，而非静默明文
+            // （BUG-20261221-047）。
             use_tls: true,
             nick: String::new(),
             password: None,
@@ -119,6 +128,20 @@ impl IRCChannel {
         }
         if config.channel.is_empty() {
             return Err(NemesisError::Channel("irc channel is required".to_string()));
+        }
+
+        // BUG-20261221-047：use_tls 是幻影键——连接循环恒裸 TcpStream::connect
+        // （TLS 从未实现，本 crate 无 rustls/tokio-rustls 依赖），而配置文档与
+        // 默认值（true）一直声称加密；默认形态下 PASS 服务器密码与全部会话
+        // 内容明文上线而用户以为已加密。对齐 mqtt 通道纪律（「绝不静默回落
+        // 纯 TCP」）：true 构造期 loud 拒绝，明文接入必须显式 use_tls=false
+        // （manager 构造失败臂 = error 日志 + 跳过通道，网关不受牵连）。
+        if config.use_tls {
+            return Err(NemesisError::Channel(
+                "irc: use_tls=true 被拒绝——TLS 尚未实现，拒绝静默明文连接；\
+                 明文接入请显式配置 use_tls=false"
+                    .to_string(),
+            ));
         }
 
         let channel = ensure_hash_prefix(&config.channel);

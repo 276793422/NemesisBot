@@ -1566,6 +1566,11 @@ pub(crate) async fn stop_ladder(
     let _ = child.lock().await.start_kill();
 }
 
+/// 树杀指令护栏（BUG-20261223-026）：`taskkill /T` 先枚举整棵树、收尾才
+/// 下杀；护栏内放弃等待后调用方紧随的直杀只覆盖直接子进程——护栏须容得
+/// 下高负载下的指令运行时长。
+const TREE_KILL_GUARD: Duration = Duration::from_secs(20);
+
 /// 树杀：干掉 pid 及其整棵子树。
 ///
 /// - Windows：`taskkill /T /F /PID`（OS 级树遍历）。
@@ -1598,9 +1603,18 @@ pub(crate) async fn tree_kill(pid: u32) {
         c.args(["-TERM", "--", &format!("-{}", pid)]);
         c
     };
-    // 2s 上限：树杀指令本身不该卡住监督循环；超时按失败处理（监督循环
-    // 里 kill 旗标只发一次，兜底还有 start_kill 直杀 shell）。
-    let _ = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await;
+    // 护栏上限：树杀指令本身不该无限期卡住监督循环；超护栏按失败处理
+    // （监督循环里 kill 旗标只发一次，兜底还有 start_kill 直杀 shell）。
+    if tokio::time::timeout(TREE_KILL_GUARD, cmd.output())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            pid,
+            guard_secs = TREE_KILL_GUARD.as_secs(),
+            "树杀指令超护栏：放弃等待，整棵树可能未杀净"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

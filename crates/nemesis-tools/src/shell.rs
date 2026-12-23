@@ -1018,9 +1018,15 @@ async fn drain_child_pipe(pipe: Option<impl tokio::io::AsyncRead + Unpin + Send>
     )
 }
 
+/// 树杀指令护栏（BUG-20261223-026）：`taskkill /T` 先枚举整棵树、收尾才
+/// 下杀；护栏内放弃等待后调用方紧随的直杀只覆盖直接子进程——护栏须容得
+/// 下高负载下的指令运行时长。
+const TREE_KILL_GUARD: Duration = Duration::from_secs(20);
+
 /// 超时树杀（guest `tools::kill_tree` / `background_registry::tree_kill`
 /// 同款语义）：Windows = `taskkill /T /F`；Unix = 进程组 SIGKILL。尽力
-/// 而为：2s 护栏，失败不阻塞超时错误返回（start_kill 直杀 shell 兜底）。
+/// 而为：[`TREE_KILL_GUARD`] 护栏，失败不阻塞超时错误返回（start_kill
+/// 直杀 shell 兜底）。
 async fn kill_child_tree(pid: Option<u32>) {
     let Some(pid) = pid else {
         return;
@@ -1037,7 +1043,16 @@ async fn kill_child_tree(pid: Option<u32>) {
         c.args(["-9", "--", &format!("-{pid}")]);
         c
     };
-    let _ = tokio::time::timeout(Duration::from_secs(2), cmd.output()).await;
+    if tokio::time::timeout(TREE_KILL_GUARD, cmd.output())
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            pid,
+            guard_secs = TREE_KILL_GUARD.as_secs(),
+            "树杀指令超护栏：放弃等待，整棵树可能未杀净"
+        );
+    }
 }
 
 #[cfg(test)]

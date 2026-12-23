@@ -798,6 +798,102 @@ fn bug87_delete_removes_unloaded_line_by_id() {
     assert_eq!(store.len(), 1);
 }
 
+// ============================================================
+// BUG-20261222-006：追加式记忆存储撕裂尾读写双侧防线缺位（vector 侧）
+// ============================================================
+
+// 写侧：末行是无换行的半行（上一次写中途失败/崩溃残迹）时追加条目，旧
+// 实现直接拼接其后成同一行 → 下次加载整行解析失败被留档，新条目出索引
+// （persist_entry 却返回 Ok）。
+#[test]
+fn append_after_torn_tail_keeps_new_entry_indexed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vector_store.jsonl");
+    let mut half = serde_json::to_string(&make_entry("torn-1", "torn partial entry")).unwrap();
+    half.truncate(half.len() - 9);
+    std::fs::write(&path, &half).unwrap();
+    let config = StoreConfig {
+        storage_path: path.to_string_lossy().to_string(),
+        ..Default::default()
+    };
+
+    let store = VectorStore::new_from_embed(Box::new(|_: &str| Ok(vec![0.0; 4])), config.clone());
+    store
+        .persist_entry_sync(&make_entry("after-torn", "appended after torn tail"))
+        .unwrap();
+
+    let reopened = VectorStore::new_from_embed(Box::new(|_: &str| Ok(vec![0.0; 4])), config);
+    assert_eq!(
+        reopened.len(),
+        1,
+        "entry appended after a torn tail must stay indexed on reload"
+    );
+}
+
+// 读侧：尾行劈中多字节 UTF-8 字符（中文内容常态）→ 旧实现整文件判为不可
+// 读：load_failed 置位 = 空库 + 覆写冻结；而追加不受该旗标约束，文件永远
+// 含非法字节 → 每次启动都是空库（永久砖化），仅启动期一条 WARN。
+#[test]
+fn torn_multibyte_tail_loads_healthy_prefix_instead_of_bricking() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vector_store.jsonl");
+    let good = make_entry("good-1", "healthy entry about rust");
+    let mut bytes = format!("{}\n", serde_json::to_string(&good).unwrap()).into_bytes();
+    let torn = serde_json::to_string(&make_entry("torn-1", "撕裂的尾行 你好")).unwrap();
+    let cut = torn.find("好").unwrap() + 1; // 劈在「好」的 3 字节中间
+    bytes.extend_from_slice(&torn.as_bytes()[..cut]);
+    std::fs::write(&path, &bytes).unwrap();
+    let config = StoreConfig {
+        storage_path: path.to_string_lossy().to_string(),
+        ..Default::default()
+    };
+
+    let store = VectorStore::new_from_embed(Box::new(|_: &str| Ok(vec![0.0; 4])), config);
+    assert_eq!(
+        store.len(),
+        1,
+        "healthy entries before the torn tail must load (old shape: empty + frozen forever)"
+    );
+
+    // 覆写不再被冻结：无关改写落盘且完好条目留存。
+    store
+        .store_entry(&make_entry("tmp-1", "temporary entry"))
+        .unwrap();
+    assert!(store.delete_entry("tmp-1"));
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        raw.contains("good-1"),
+        "rewrite must be applied and keep the healthy entry: {raw:?}"
+    );
+}
+
+// 边界钉：含非法字节但一条完好条目都解析不出（文件整体损坏）→ 仍按整体
+// 不可读冻结覆写，磁盘字节逐位不变（088 的字节保全语义不因撕裂尾隔离
+// 而松动）。
+#[test]
+fn invalid_bytes_without_any_loadable_entry_still_freezes_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vector_store.jsonl");
+    let poisoned: &[u8] = b"\xFF\xFE{\"id\":\"\xE4\xBD\nnot-json\n{\"x\":1}\n";
+    std::fs::write(&path, poisoned).unwrap();
+    let config = StoreConfig {
+        storage_path: path.to_string_lossy().to_string(),
+        ..Default::default()
+    };
+
+    let store = VectorStore::new_from_embed(Box::new(|_: &str| Ok(vec![0.0; 4])), config);
+    store
+        .store_entry(&make_entry("tmp-1", "in-memory only entry"))
+        .unwrap();
+    assert!(store.delete_entry("tmp-1"));
+
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        poisoned,
+        "rewrite must stay frozen when no entry is loadable"
+    );
+}
+
 // M3（BUG-20261112-087）证伪钉子：子代理报告「嵌入模型切换维度不配 →
 // cosine 恒 0.0 静默全废」——机制描述与代码结构吻合但运行时不可达：
 // VectorEntry 不持久化 embedding，load 经 store_entry 按当前模型**重新

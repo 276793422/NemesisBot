@@ -325,12 +325,45 @@ pub(crate) fn load_record(workspace: &Path, agent_id: &str) -> Option<VmInstance
 /// sweep_disk_garbage`] 消费；独立纯函数便于单测）：全部 run 目录名 ∪ 各
 /// registry 记录 `sanitize(agent_id)` ∪ 记录 overlay 文件 stem。registry
 /// 损坏/缺席时目录名兜底——认不出 = 保守保留，绝不因记录损坏删数据盘。
-pub(crate) fn referenced_overlay_stems(workspace: &Path) -> std::collections::HashSet<String> {
-    let mut refs = std::collections::HashSet::new();
-    let Ok(rd) = std::fs::read_dir(vm_run_root(workspace)) else {
-        return refs;
+/// BUG-20261223-041：run 根读不出（NotFound = 从未起过实例，空集可信）
+/// 或枚举中途失败 = 引用集不可信，返回 None——空集/截断集当全集 = GC 把
+/// 活 overlay 当孤儿删盘。
+pub(crate) fn referenced_overlay_stems(
+    workspace: &Path,
+) -> Option<std::collections::HashSet<String>> {
+    let rd = match std::fs::read_dir(vm_run_root(workspace)) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some(std::collections::HashSet::new());
+        }
+        Err(e) => {
+            tracing::warn!(
+                "[vm-runtime] run 根 {} 读取失败（{e}）——引用集不可信",
+                vm_run_root(workspace).display()
+            );
+            return None;
+        }
     };
-    for entry in rd.flatten() {
+    referenced_overlay_stems_in(workspace, rd)
+}
+
+/// [`referenced_overlay_stems`] 的条目流核（条目流可注入，单测钉截断形态）。
+pub(crate) fn referenced_overlay_stems_in(
+    workspace: &Path,
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> Option<std::collections::HashSet<String>> {
+    let mut refs = std::collections::HashSet::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::warn!(
+                    "[vm-runtime] run 根 {} 枚举中断（{err}）——引用集不可信",
+                    vm_run_root(workspace).display()
+                );
+                return None;
+            }
+        };
         if !entry.path().is_dir() {
             continue;
         }
@@ -343,7 +376,7 @@ pub(crate) fn referenced_overlay_stems(workspace: &Path) -> std::collections::Ha
             }
         }
     }
-    refs
+    Some(refs)
 }
 
 /// registry 写盘序号（tmp 文件名唯一性：并发 save 同 agent 不互踩临时文件）。
@@ -614,12 +647,41 @@ fn starting_marker_fresh(path: &Path) -> bool {
 
 /// 活 QEMU 扫描核（[`any_live_qemu`] 的可注入形态，单测钉四态表）：
 /// run 根下每个 agent 目录的 pidfile 身份核验 + spawn 在途标记（新鲜），
-/// 任一命中 = 活。
+/// 任一命中 = 活。BUG-20261223-041：run 根读不出（NotFound = 从未起过
+/// 实例）或枚举中途失败 = 清单不可信，按「有活」保守处理——截断清单
+/// 当全集会让换装闸放行，rebase 与漏扫的活 QEMU 并发写同一 overlay。
 pub(crate) fn any_live_qemu_scan(workspace: &Path, qemu_bin_of: &dyn Fn(&str) -> PathBuf) -> bool {
-    let Ok(rd) = std::fs::read_dir(vm_run_root(workspace)) else {
-        return false;
+    let rd = match std::fs::read_dir(vm_run_root(workspace)) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(e) => {
+            tracing::warn!(
+                "[vm-runtime] run 根 {} 读取失败（{e}）——活 QEMU 扫描按「有活」保守处理",
+                vm_run_root(workspace).display()
+            );
+            return true;
+        }
     };
-    for entry in rd.flatten() {
+    any_live_qemu_in(workspace, rd, qemu_bin_of)
+}
+
+/// [`any_live_qemu_scan`] 的条目流核（条目流可注入，单测钉截断形态）。
+pub(crate) fn any_live_qemu_in(
+    workspace: &Path,
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    qemu_bin_of: &dyn Fn(&str) -> PathBuf,
+) -> bool {
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::warn!(
+                    "[vm-runtime] run 根 {} 枚举中断（{err}）——活 QEMU 扫描按「有活」保守处理",
+                    vm_run_root(workspace).display()
+                );
+                return true;
+            }
+        };
         if !entry.path().is_dir() {
             continue;
         }
@@ -1705,7 +1767,10 @@ impl VmSupervisor {
             return 0;
         };
         let mut removed = 0usize;
-        let refs = referenced_overlay_stems(&self.workspace);
+        // BUG-20261223-041：引用集不可信 = 本轮不删任何东西（下轮重试）。
+        let Some(refs) = referenced_overlay_stems(&self.workspace) else {
+            return 0;
+        };
         if let Ok(rd) = std::fs::read_dir(vm_overlays_root(&self.workspace)) {
             let mut paths: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
             // read_dir 顺序是平台实现细节（NTFS 字典序 vs ext4 哈希序）——
@@ -1750,7 +1815,7 @@ impl VmSupervisor {
         if new_base.exists() && images.join("base.qcow2").exists() {
             if any_overlay_backing_targets(&self.workspace, new_base.file_name()) {
                 tracing::warn!(
-                    "[vm-runtime] base.new.qcow2 仍被 overlay backing 指针引用（换装 rebase 中途失败/崩溃的中间态）——GC 本轮跳过（删除将制造悬空指针）。出路：重跑镜像换装走完整 promote 链收敛，或停机后手动 qemu-img rebase -u 修指针后重试"
+                    "[vm-runtime] base.new.qcow2 仍被 overlay backing 指针引用，或 overlay 引用扫描不可信（见上一条告警）——GC 本轮跳过（删除将制造悬空指针）。出路：重跑镜像换装走完整 promote 链收敛，或停机后手动 qemu-img rebase -u 修指针后重试"
                 );
             } else {
                 match std::fs::remove_file(&new_base) {
@@ -2140,6 +2205,9 @@ fn qcow2_backing_file(p: &Path) -> Option<String> {
 /// BUG-20261206-074 起 promote_staging 覆盖闸同源消费）。
 /// 按文件名段比较——qemu-img 存的是 rebase -b 传入的路径，workspace
 /// 迁移后绝对路径漂移不影响文件名匹配；无 overlay 目录 = 无引用面。
+/// BUG-20261223-041：目录读不出（NotFound 除外）或枚举中途失败 = 判定
+/// 不可信，按「有引用」保守处理——截断清单当全集会把活 backing 判成无
+/// 引用，调用方据此删盘 = 指针悬空。
 pub(crate) fn any_overlay_backing_targets(
     workspace: &Path,
     target_name: Option<&std::ffi::OsStr>,
@@ -2147,11 +2215,38 @@ pub(crate) fn any_overlay_backing_targets(
     let Some(target_name) = target_name else {
         return false;
     };
-    let Ok(rd) = std::fs::read_dir(vm_overlays_root(workspace)) else {
-        return false;
+    let overlays_root = vm_overlays_root(workspace);
+    let rd = match std::fs::read_dir(&overlays_root) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(e) => {
+            tracing::warn!(
+                "[vm-runtime] overlay 目录 {} 读取失败（{e}）——backing 引用判定按「有引用」保守处理",
+                overlays_root.display()
+            );
+            return true;
+        }
     };
-    for entry in rd.flatten() {
-        let p = entry.path();
+    any_overlay_backing_in(rd, &overlays_root, target_name)
+}
+
+/// [`any_overlay_backing_targets`] 的条目流核（条目流可注入，单测钉截断形态）。
+pub(crate) fn any_overlay_backing_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    overlays_root: &Path,
+    target_name: &std::ffi::OsStr,
+) -> bool {
+    for entry in entries {
+        let p = match entry {
+            Ok(e) => e.path(),
+            Err(err) => {
+                tracing::warn!(
+                    "[vm-runtime] overlay 目录 {} 枚举中断（{err}）——backing 引用判定按「有引用」保守处理",
+                    overlays_root.display()
+                );
+                return true;
+            }
+        };
         if p.extension().is_none_or(|x| x != "qcow2") {
             continue;
         }
@@ -2162,6 +2257,48 @@ pub(crate) fn any_overlay_backing_targets(
         }
     }
     false
+}
+
+/// overlays 根下全部 `*.qcow2` 的可信清单（路径字典序；镜像换装安全
+/// rebase 的驱动清单）。BUG-20261223-041：目录缺席（NotFound）= 合法空
+/// 清单；其他打开失败 / 枚举中途失败 = Err——截断清单会让漏枚举的
+/// overlay 跳过 rebase，换底后它们仍指 canonical 路径却叠在新 base 上。
+pub(crate) fn list_overlays_trusted(workspace: &Path) -> Result<Vec<PathBuf>, String> {
+    let overlays_root = vm_overlays_root(workspace);
+    let rd = match std::fs::read_dir(&overlays_root) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "读取 overlay 目录 {} 失败（{e}）——存量 overlay 清单不可信，换装中止",
+                overlays_root.display()
+            ));
+        }
+    };
+    overlays_in(rd, &overlays_root)
+}
+
+/// [`list_overlays_trusted`] 的条目流核（条目流可注入，单测钉截断形态）。
+pub(crate) fn overlays_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    overlays_root: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "枚举 overlay 目录 {} 中断（{e}）——存量 overlay 清单不可信，换装中止",
+                overlays_root.display()
+            )
+        })?;
+        let p = entry.path();
+        if p.extension().is_some_and(|x| x == "qcow2") {
+            paths.push(p);
+        }
+    }
+    // read_dir 顺序是平台实现细节（NTFS 字典序 vs ext4 哈希序）——显式排序。
+    paths.sort();
+    Ok(paths)
 }
 
 #[cfg(test)]

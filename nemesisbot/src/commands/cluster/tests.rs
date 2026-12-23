@@ -239,16 +239,17 @@ enabled = true
 #[test]
 fn test_enable_peer_in_toml_no_peers_section() {
     let result = enable_peer_in_toml("[other]\nkey = \"value\"", "1.2.3.4:11949", true);
-    assert!(result.is_err());
-    assert!(result.unwrap_err().contains("No [peers] section"));
+    assert!(matches!(result, Err(PeerOpError::Hard(ref m)) if m.contains("No [peers] section")));
 }
 
 #[test]
 fn test_enable_peer_in_toml_peer_not_found() {
     let toml_content = "[peers]\n[peers.node1]\naddress = \"1.1.1.1:11949\"";
     let result = enable_peer_in_toml(toml_content, "9.9.9.9:11949", true);
-    assert!(result.is_err());
-    assert!(result.unwrap_err().contains("not found"));
+    assert!(matches!(
+        result,
+        Err(PeerOpError::NotFound(ref m)) if m.contains("not found")
+    ));
 }
 
 #[test]
@@ -2736,7 +2737,8 @@ mod wave_b {
         run(ClusterAction::Status, false).await.unwrap();
     }
 
-    /// 338-339：Config 动作遇到无法解析的 config 文件时静默跳过且绝不改写原文件。
+    /// 338-339：Config 动作遇到无法解析的 config 文件 → 诚实报 Err
+    /// （BUG-20261221-030 前为静默跳过退 0），且绝不改写原文件。
     #[tokio::test]
     async fn wave_b_config_leaves_unparseable_config_byte_identical() {
         let _guard = crate::GLOBAL_STATE_LOCK
@@ -2755,7 +2757,7 @@ mod wave_b {
             false,
         )
         .await
-        .unwrap();
+        .expect_err("unparseable config must surface an error");
         assert_eq!(
             std::fs::read_to_string(&cfg_path).unwrap(),
             garbage,
@@ -2840,7 +2842,8 @@ mod wave_b {
     }
 
     /// 475：peers add 时权威写路径 append_peer_to_file 失败（peers.toml 是个
-    /// 目录 → read_to_string Err）→ 打印失败且目录不被破坏。
+    /// 目录 → read_to_string Err）→ 诚实报 Err（BUG-20261221-030 前为退 0
+    /// 打印失败）且目录不被破坏。
     /// 用路径形态混淆确定性触发，不依赖权限。
     #[tokio::test]
     async fn wave_b_peers_add_failure_when_peers_toml_is_directory() {
@@ -2864,7 +2867,7 @@ mod wave_b {
             false,
         )
         .await
-        .unwrap();
+        .expect_err("add onto directory-blocked peers.toml must surface an error");
         assert!(fake.is_dir(), "directory must remain untouched");
     }
 
@@ -2902,7 +2905,8 @@ mod wave_b {
     }
 
     /// 550 / 552 / 567：peers.toml 存在但没有 [peers] 段 →
-    /// enable_peer_in_toml 报错字符串 → Enable/Disable 都打印消息且不落盘。
+    /// enable_peer_in_toml 报 Hard（BUG-20261221-030 前为 Ok+打印消息），
+    /// Enable/Disable 都向上传播 Err 且不落盘。
     #[tokio::test]
     async fn wave_b_peers_enable_disable_reports_missing_section_and_keeps_file() {
         let _guard = crate::GLOBAL_STATE_LOCK
@@ -2920,7 +2924,7 @@ mod wave_b {
             false,
         )
         .await
-        .unwrap();
+        .expect_err("missing [peers] section must surface an error");
         run(
             ClusterAction::Peers {
                 action: Some(PeerAction::Disable {
@@ -2930,7 +2934,7 @@ mod wave_b {
             false,
         )
         .await
-        .unwrap();
+        .expect_err("missing [peers] section must surface an error");
         let content =
             std::fs::read_to_string(crate::common::cluster_dir(&th.home).join("peers.toml"))
                 .unwrap();
@@ -3000,9 +3004,10 @@ mod wave_b {
 // wave_c（coverage 补测批次 C）
 //
 // 目标 miss：目录阻断臂（路径形态：peers.toml / config.cluster.json 是
-// 目录 → exists()=true 但 read 失败 → 各动作静默跳过）、非对象 JSON 臂
+// 目录 → exists()=true 但 read 失败——写类动作诚实报 Err（BUG-20261221-030
+// 改向，Status 只读动作保持静默）、非对象 JSON 臂
 // （Value::Null/Array 解析成功但 as_object_mut()==None → 写回段整体跳过）、
-// Remove 的「doc 解析成功但无 [peers] 表」静默臂、enable_peer_in_toml
+// Remove 的「doc 解析成功但无 [peers] 表」报错臂、enable_peer_in_toml
 // 扫描循环的两种未命中形态（表项非 table / 缺 address 字段）、
 // update_cluster_config / update_main_config_cluster 只读与坏 JSON 的
 // 错误传播。
@@ -3089,16 +3094,17 @@ mod wave_c {
         assert!(peers.is_dir());
     }
 
-    /// Config 动作遇到目录形态的配置 → 完全静默跳过且不改写任何东西。
+    /// Config 动作遇到目录形态的配置 → 读取失败诚实报 Err（BUG-20261221-030
+    /// 前为静默跳过退 0），且不改写任何东西。
     #[tokio::test]
-    async fn wave_c_config_action_silent_when_config_is_directory() {
+    async fn wave_c_config_action_errors_when_config_is_directory() {
         let _guard = crate::GLOBAL_STATE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let th = temp_home_env();
         let cfg_path = crate::common::cluster_config_path(&th.home);
         make_path_a_directory(&cfg_path);
-        run(
+        let err = run(
             ClusterAction::Config {
                 udp_port: 11111,
                 rpc_port: 22222,
@@ -3107,7 +3113,11 @@ mod wave_c {
             false,
         )
         .await
-        .unwrap();
+        .expect_err("directory-blocked config must surface an error");
+        assert!(
+            err.to_string().contains("config.cluster.json"),
+            "error must name the file, got: {err}"
+        );
         assert!(cfg_path.is_dir(), "must not replace directory with file");
     }
 
@@ -3119,9 +3129,9 @@ mod wave_c {
     /// A) 合法 TOML 但无 [peers] 段 → get_mut("peers") None；
     /// B) 非法 TOML → parse Err；
     /// C) peers.toml 是目录 → read_to_string Err。
-    /// 三者都只静默不落盘、run 正常 Ok。
+    /// BUG-20261221-030：三者都诚实报 Err（前为静默 Ok），且都不落盘。
     #[tokio::test]
-    async fn wave_c_remove_silent_skip_arms_for_missing_section_bad_toml_and_directory() {
+    async fn wave_c_remove_error_arms_for_missing_section_bad_toml_and_directory() {
         let _guard = crate::GLOBAL_STATE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -3139,7 +3149,7 @@ mod wave_c {
             false,
         )
         .await
-        .unwrap();
+        .expect_err("missing [peers] section must surface an error");
         assert_eq!(
             std::fs::read_to_string(crate::common::cluster_dir(&th_a.home).join("peers.toml"))
                 .unwrap(),
@@ -3161,7 +3171,7 @@ mod wave_c {
             false,
         )
         .await
-        .unwrap();
+        .expect_err("unparseable toml must surface an error");
         assert_eq!(
             std::fs::read_to_string(crate::common::cluster_dir(&th_b.home).join("peers.toml"))
                 .unwrap(),
@@ -3183,14 +3193,14 @@ mod wave_c {
             false,
         )
         .await
-        .unwrap();
+        .expect_err("directory-blocked peers.toml must surface an error");
         assert!(peers.is_dir());
     }
 
-    /// Enable / Disable 遇到目录形态的 peers.toml → 读失败静默跳过，两个方向
-    /// 都不动那棵目录树。
+    /// Enable / Disable 遇到目录形态的 peers.toml → 读失败诚实报 Err
+    /// （BUG-20261221-030 前为静默跳过退 0），两个方向都不动那棵目录树。
     #[tokio::test]
-    async fn wave_c_enable_disable_silent_when_peers_toml_is_directory() {
+    async fn wave_c_enable_disable_error_when_peers_toml_is_directory() {
         let _guard = crate::GLOBAL_STATE_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -3206,7 +3216,7 @@ mod wave_c {
             false,
         )
         .await
-        .unwrap();
+        .expect_err("enable on directory-blocked peers.toml must surface an error");
         run(
             ClusterAction::Peers {
                 action: Some(PeerAction::Disable {
@@ -3216,7 +3226,7 @@ mod wave_c {
             false,
         )
         .await
-        .unwrap();
+        .expect_err("disable on directory-blocked peers.toml must surface an error");
         assert!(peers.is_dir());
     }
 
@@ -3396,7 +3406,7 @@ mod wave_c {
         assert!(doc["peers"]["noaddr"].get("enabled").is_none());
     }
 
-    /// 扫描完全未命中（全是异常形态）→ 报 "not found" 错误消息。
+    /// 扫描完全未命中（全是异常形态）→ 报 NotFound（实体未命中，退码 0 臂）。
     #[test]
     fn wc_enable_peer_scan_all_entries_unmatchable_reports_not_found() {
         let content = concat!(
@@ -3406,8 +3416,7 @@ mod wave_c {
             "role = \"worker\"\n"
         );
         let result = enable_peer_in_toml(content, "9.9.9.9:1", true);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("not found"));
+        assert!(matches!(result, Err(PeerOpError::NotFound(ref m)) if m.contains("not found")));
     }
 } // mod wave_c
 
@@ -4293,4 +4302,40 @@ fn cluster_config_differs_compares_in_u64_domain() {
         (11949, 21949, 30),
         (11950, 21949, 30)
     ));
+}
+
+// BUG-20261221-030：enable_peer_in_toml 错误二分回归锁——NotFound=实体
+// 未命中（无状态变更，CLI 退码 0），Hard=文件完整性/写回失败（退码非 0）。
+#[test]
+fn test_enable_peer_in_toml_ok_sets_enabled() {
+    let src = "[peers.node_a]\naddress = \"192.168.1.10:11949\"\nenabled = false\n";
+    let out = enable_peer_in_toml(src, "192.168.1.10:11949", true).unwrap();
+    assert!(out.contains("enabled = true"));
+    let out2 = enable_peer_in_toml(&out, "192.168.1.10:11949", false).unwrap();
+    assert!(out2.contains("enabled = false"));
+}
+
+#[test]
+fn test_enable_peer_in_toml_not_found_is_notfound_variant() {
+    let src = "[peers.node_a]\naddress = \"192.168.1.10:11949\"\n";
+    match enable_peer_in_toml(src, "10.0.0.1:1", true) {
+        Err(PeerOpError::NotFound(msg)) => assert!(msg.contains("not found")),
+        other => panic!("期望 NotFound，实际 {:?}", other),
+    }
+}
+
+#[test]
+fn test_enable_peer_in_toml_malformed_is_hard_variant() {
+    match enable_peer_in_toml("not toml at all =[", "10.0.0.1:1", true) {
+        Err(PeerOpError::Hard(msg)) => assert!(msg.contains("Failed to parse")),
+        other => panic!("期望 Hard，实际 {:?}", other),
+    }
+}
+
+#[test]
+fn test_enable_peer_in_toml_missing_peers_section_is_hard_variant() {
+    match enable_peer_in_toml("[other]\nx = 1\n", "10.0.0.1:1", true) {
+        Err(PeerOpError::Hard(msg)) => assert!(msg.contains("[peers]")),
+        other => panic!("期望 Hard，实际 {:?}", other),
+    }
 }

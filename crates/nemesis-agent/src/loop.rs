@@ -544,8 +544,8 @@ pub struct AgentLoop {
     /// 摘除由 [`crate::r#loop::compact::SummarizingSlotGuard`] RAII Drop
     /// 承担（BUG-20261113-170）：成功/失败/panic 各出口一致，不滞留。
     summarizing: Arc<parking_lot::Mutex<HashMap<String, bool>>>,
-    /// ⑩ Per-session compaction state for graded tiers (soft/summarize) and
-    /// stuck self-check. See `maybe_summarize`.
+    /// ⑩ Per-session compaction state for graded tiers (soft notice) and
+    /// failure backoff. See `maybe_update_summary`.
     compact_state: Arc<parking_lot::Mutex<HashMap<String, CompactState>>>,
     /// 压缩进行中登记（2026-11-09 刷新恢复方案 A）：compaction_start 徽标帧
     /// 瞬态不落盘，刷新/断连后前端经 chat.context_status 查询本表恢复

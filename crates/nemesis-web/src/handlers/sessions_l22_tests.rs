@@ -14,9 +14,9 @@
 //! 结束复位（对前序 panic 残留鲁棒：每个需要特定 hook 形态的测试自设）。
 
 use super::sessions::{
-    SessionsHandler, drain_orphan_instruction_queues, drain_orphan_notice_stashes,
-    drain_orphan_pending, inject_in_prefix_order, replay_pending_for, set_persisted_hold_probe,
-    set_persisted_replay_hook, set_snooze_replay_hook, wake_due_sessions,
+    SessionsHandler, drain_orphan_a3_once, drain_orphan_instruction_queues,
+    drain_orphan_notice_stashes, drain_orphan_pending, inject_in_prefix_order, replay_pending_for,
+    set_persisted_hold_probe, set_persisted_replay_hook, set_snooze_replay_hook, wake_due_sessions,
 };
 use crate::api_handlers::AppState;
 use crate::events::EventHub;
@@ -807,6 +807,56 @@ async fn a3_notice_sweeper_skips_live_shadow_hydrates_orphan() {
     drain_orphan_notice_stashes();
     assert!(nemesis_agent::chat_log::read_notice_stash(&key).is_empty());
     assert_eq!(injected.lock().as_slice(), [(key.clone(), 1usize)]);
+
+    set_persisted_hold_probe(None);
+    set_persisted_replay_hook(None);
+}
+
+#[tokio::test]
+async fn a3_startup_drain_once_sweeps_both_families_and_never_loses() {
+    // BUG-20261223-032：装配期抢跑入口——一次调用扫两族孤儿（gateway 在
+    // 通道/cron 启动前调用，hydrate 严格先于一切 admission 突变）。
+    // 有 hook 形态 = 立即投递；无 hook 形态（loop 全缺席）= take→replay(0)
+    // →余量全量写回（不丢，下轮重试）——装配早期最坏形态的行为下界。
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("nb-home");
+    let _g = isolate(&home);
+    let key = seed_session(&home, "a3boot");
+
+    // 两族孤儿残留（崩溃残留形态：盘上有行，持有区空）。
+    nemesis_agent::chat_log::restore_instruction_queue(&key, &[a3_instruction(&key)]);
+    let persisted = nemesis_agent::inbox::PersistedNotice {
+        session_key: key.clone(),
+        entry: nemesis_agent::inbox::NoticeEntry {
+            kind: nemesis_types::channel::NoticeKind::Events,
+            channel: "web".to_string(),
+            chat_id: "c1".to_string(),
+            content: "boot residue".to_string(),
+        },
+    };
+    nemesis_agent::chat_log::restore_notice_stash(&key, &[persisted]);
+
+    // 有 hook：一次调用两族全投。
+    let injected = install_recording_replay_hook();
+    set_persisted_hold_probe(Some(Arc::new(|_| false)));
+    drain_orphan_a3_once();
+    assert_eq!(
+        injected.lock().as_slice(),
+        [(key.clone(), 1usize), (key.clone(), 1usize)],
+        "两族孤儿各投一次（指令 + 通告）"
+    );
+    assert!(nemesis_agent::chat_log::read_instruction_queue(&key).is_empty());
+    assert!(nemesis_agent::chat_log::read_notice_stash(&key).is_empty());
+
+    // 无 hook（loop 全缺席形态）：take→replay(0)→余量全量写回，行不丢。
+    set_persisted_replay_hook(None);
+    nemesis_agent::chat_log::restore_instruction_queue(&key, &[a3_instruction(&key)]);
+    drain_orphan_a3_once();
+    assert_eq!(
+        nemesis_agent::chat_log::read_instruction_queue(&key).len(),
+        1,
+        "无 hook = 全量写回（不丢为优先不变量）"
+    );
 
     set_persisted_hold_probe(None);
     set_persisted_replay_hook(None);

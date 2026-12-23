@@ -86,6 +86,34 @@ pub fn repair_torn_tail(f: &mut std::fs::File) -> bool {
     }
 }
 
+/// 追加式 jsonl 的**读侧逐行隔离**（与 [`repair_torn_tail`] 写侧重开防线
+/// 配对）：按 `\n` 切行后**逐行**解码——完好的行原样返回；含非法 UTF-8 的
+/// 行（末行劈中多字节字符的撕裂尾）只损失自身（降级为 U+FFFD 文本，计入
+/// 返回的非法行数），不再让 [`std::fs::read_to_string`] 的整文件
+/// `Err(InvalidData)` 把前面完好的行全部陪葬。空行（纯 ASCII 空白）不入
+/// 返回值；行文本不 trim（保留 `\r` 等原样，调用方按既有纪律处理）。
+///
+/// 返回非法行数是为让调用方区分「坏行之外还有可加载内容」（逐行降级）
+/// 与「整个文件无一条可加载内容」（必须保持整体失败语义——冻结覆写 /
+/// 诚实报错，不能被替换符掩盖）。
+pub fn decode_jsonl_lines(bytes: &[u8]) -> (Vec<String>, usize) {
+    let mut lines = Vec::new();
+    let mut invalid = 0usize;
+    for raw in bytes.split(|b| *b == b'\n') {
+        if raw.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        match std::str::from_utf8(raw) {
+            Ok(text) => lines.push(text.to_string()),
+            Err(_) => {
+                invalid += 1;
+                lines.push(String::from_utf8_lossy(raw).into_owned());
+            }
+        }
+    }
+    (lines, invalid)
+}
+
 /// Atomically write data to a file: unique same-dir temp file → write →
 /// flush → `sync_all` → rename over target（unix 天然覆盖 / Windows
 /// `MOVEFILE_REPLACE_EXISTING`——rename 两平台都执行，见下方 bullet）

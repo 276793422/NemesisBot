@@ -118,6 +118,14 @@ impl McpManager {
     /// Load config from disk. Returns Ok() even if the file doesn't exist.
     pub fn load_config(&mut self) -> Result<(), String> {
         if !self.config_path.exists() {
+            // BUG-20261221-033：文件被删除（而非清空 servers）= 配置真相为空，
+            // 内存态必须同步清空。否则 check_config_changed 落账 None 后
+            // stale_servers/find_new_servers 拿陈旧 self.config 对账双空——
+            // 「Config file changed, reloaded」日志照打，但 ghost 工具与
+            // 孤儿 stdio 子进程永不收敛（热重载对账对删除形态结构性失明）。
+            // 启动臂（new）本就自 default 起步，行为不变；只修正热重载臂
+            // 的陈旧滞留。
+            self.config = McpConfig::default();
             return Ok(());
         }
         let data = nemesis_utils::fsutil::read_config_string(&self.config_path)
@@ -331,6 +339,17 @@ impl McpManager {
         Self::is_self_referential_command_with_args_in(command, args, dirs::home_dir().as_deref())
     }
 
+    /// BUG-20261221-032：server 条目闸入口——读**生效命令**
+    /// （[`McpClient::effective_stdio_command`] 单一真相源，url 回落与
+    /// spawn 分派同源）而非原始 `command` 字段。Dashboard stdio 形态
+    /// command 落盘空串、命令存 `url`（前端 payload 不发 command），旧闸
+    /// 读原始 command 对该形态恒 miss → 045 fork-bomb 对唯一生产入口
+    /// 形态无牙。
+    pub fn is_self_referential_server(server: &ServerConfig) -> bool {
+        let effective = McpClient::effective_stdio_command(server);
+        Self::is_self_referential_command_with_args(&effective, &server.args)
+    }
+
     /// [`Self::is_self_referential_command_with_args`] 的 home 注入变体
     /// （BUG-20261218-002 测试 seam）：dirs 6.0 Windows 走
     /// SHGetKnownFolderPath 不读 USERPROFILE，env 操作无法重定向真实
@@ -435,9 +454,14 @@ impl McpManager {
         // `mcp test/tools/inspect` 显式连接不经此路径，不受影响。
         // BUG-20261214-020：args 臂——包装器形态（`cmd /c nemesisbot` 等）
         // 自启动嵌在 args 里，command 臂对它无牙；args 扫描同闸收口。
-        if Self::is_self_referential_command_with_args(&server.command, &server.args) {
+        // BUG-20261221-032：闸读**生效命令**（is_self_referential_server，
+        // 与 spawn 分派的 url→command 回落单一真相源同源）——Dashboard
+        // stdio 约定命令存 `url` 字段（command 落盘空串），读原始 command
+        // 对该形态恒 miss，回落臂照常 spawn，045 fork-bomb 对唯一生产
+        // 入口形态无牙。
+        if Self::is_self_referential_server(server) {
             return Err(format!(
-                "自引用 MCP server '{}'（command/args 指向本程序自身，含包装器形态）拒绝自动挂载：会形成无限递归进程链（子进程装配期再次挂载同一条目）。如需验证请用 `mcp test {}` 显式驱动",
+                "自引用 MCP server '{}'（command/args/url 指向本程序自身，含包装器与 url 回落形态）拒绝自动挂载：会形成无限递归进程链（子进程装配期再次挂载同一条目）。如需验证请用 `mcp test {}` 显式驱动",
                 server.name, server.name
             ));
         }

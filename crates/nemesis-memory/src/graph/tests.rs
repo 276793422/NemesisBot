@@ -1189,3 +1189,157 @@ async fn bug87_graph_malformed_lines_survive_rewrite() {
     );
     assert!(raw_tri.contains("\"x\""));
 }
+
+// BUG-20261222-004：entities.jsonl 整体不可读时旧实现 `?` 早退——triples.jsonl
+// 既未进内存也未冻结，之后首个 triple 变更用近空索引全量覆写 = 磁盘 triples
+// 历史销毁。上一锁从空 triples 起步，覆盖不到「已有历史」形态。
+#[tokio::test]
+async fn entities_load_failure_must_not_leave_triples_history_unloaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let entities_path = dir.path().join("entities.jsonl");
+    let poisoned: &[u8] = &[0xFF, 0xFE, 0x80, 0x00, 0xC3];
+    std::fs::write(&entities_path, poisoned).unwrap();
+    let triples_path = dir.path().join("triples.jsonl");
+    let history = [
+        crate::graph::GraphTriple::new("old-s".to_string(), "rel".to_string(), "old-o".to_string()),
+        crate::graph::GraphTriple::new(
+            "old-o".to_string(),
+            "rel".to_string(),
+            "old-s2".to_string(),
+        ),
+    ];
+    let mut body = String::new();
+    for t in &history {
+        body.push_str(&serde_json::to_string(t).unwrap());
+        body.push('\n');
+    }
+    std::fs::write(&triples_path, &body).unwrap();
+
+    let store = InMemoryGraphStore::new().with_persistence(dir.path().to_path_buf());
+    // 懒加载：entities 侧失败不得牵连 triples 侧（历史照常进内存）。
+    assert_eq!(
+        store.triple_count().await.unwrap(),
+        2,
+        "triples history must load even when entities.jsonl is unreadable"
+    );
+
+    // 首个 triple 变更：历史须原样留存（旧实现近空索引覆写 = 历史销毁）。
+    store
+        .add_triple(crate::graph::GraphTriple::new(
+            "new-s".to_string(),
+            "rel".to_string(),
+            "new-o".to_string(),
+        ))
+        .await
+        .unwrap();
+    let raw = std::fs::read_to_string(&triples_path).unwrap();
+    assert_eq!(
+        raw.lines().count(),
+        3,
+        "triples history destroyed by unloaded-index overwrite: {raw:?}"
+    );
+    assert!(
+        raw.contains("\"old-s\"") && raw.contains("\"old-o\"") && raw.contains("\"new-s\""),
+        "history + new triple must all survive: {raw:?}"
+    );
+
+    // entities 侧冻结不变（per-file 语义）。
+    assert_eq!(
+        std::fs::read(&entities_path).unwrap(),
+        poisoned,
+        "entities rewrite must stay frozen"
+    );
+}
+
+// 对称侧补锁：triples.jsonl 整体不可读 → 该文件覆写冻结（磁盘字节不变），
+// 内存变更照常；entities 侧持久化不受牵连。
+#[tokio::test]
+async fn triples_load_failure_freezes_triples_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let entity = crate::graph::GraphEntity::new("disk-ent".to_string(), "tool".to_string());
+    std::fs::write(
+        dir.path().join("entities.jsonl"),
+        format!("{}\n", serde_json::to_string(&entity).unwrap()),
+    )
+    .unwrap();
+    let triples_path = dir.path().join("triples.jsonl");
+    let poisoned: &[u8] = &[0xFF, 0xFE, 0x80, 0x00, 0xC3];
+    std::fs::write(&triples_path, poisoned).unwrap();
+
+    let store = InMemoryGraphStore::new().with_persistence(dir.path().to_path_buf());
+    // 触发懒加载（triples 读失败置旗标；entities 照常进内存）。
+    let loaded = store.get_entity("disk-ent").await.unwrap();
+    assert!(
+        loaded.is_some(),
+        "entities must load despite triples-side failure"
+    );
+
+    store
+        .add_triple(crate::graph::GraphTriple::new(
+            "mem-only-s".to_string(),
+            "rel".to_string(),
+            "mem-only-o".to_string(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.triple_count().await.unwrap(),
+        1,
+        "in-memory change must still take effect under the freeze"
+    );
+    assert_eq!(
+        std::fs::read(&triples_path).unwrap(),
+        poisoned,
+        "triples rewrite must be frozen after failed load"
+    );
+
+    // per-file 粒度：entities 侧变更照常持久化。
+    store
+        .upsert_entity(crate::graph::GraphEntity::new(
+            "new-ent".to_string(),
+            "tool".to_string(),
+        ))
+        .await
+        .unwrap();
+    let raw_ent = std::fs::read_to_string(dir.path().join("entities.jsonl")).unwrap();
+    assert!(
+        raw_ent.contains("disk-ent") && raw_ent.contains("new-ent"),
+        "entities persistence must stay unaffected by triples-side freeze: {raw_ent:?}"
+    );
+}
+
+// 双侧同时不可读：两文件各自冻结（任一文件的磁盘字节都不被覆写）。
+#[tokio::test]
+async fn both_files_unreadable_freezes_both_rewrites() {
+    let dir = tempfile::tempdir().unwrap();
+    let entities_path = dir.path().join("entities.jsonl");
+    let triples_path = dir.path().join("triples.jsonl");
+    let poisoned_ent: &[u8] = &[0xFF, 0xFE, 0x80, 0x00, 0xC3];
+    let poisoned_tri: &[u8] = &[0xC3, 0x28, 0xFF, 0xFE];
+    std::fs::write(&entities_path, poisoned_ent).unwrap();
+    std::fs::write(&triples_path, poisoned_tri).unwrap();
+
+    let store = InMemoryGraphStore::new().with_persistence(dir.path().to_path_buf());
+    let _ = store.get_entity("anything").await.unwrap();
+
+    store
+        .add_triple(crate::graph::GraphTriple::new(
+            "s".to_string(),
+            "rel".to_string(),
+            "o".to_string(),
+        ))
+        .await
+        .unwrap();
+    store
+        .upsert_entity(crate::graph::GraphEntity::new(
+            "e".to_string(),
+            "tool".to_string(),
+        ))
+        .await
+        .unwrap();
+    // persist_all 路径（delete_entity）同样受双侧冻结罩住。
+    store.delete_entity("e").await.unwrap();
+
+    assert_eq!(std::fs::read(&entities_path).unwrap(), poisoned_ent);
+    assert_eq!(std::fs::read(&triples_path).unwrap(), poisoned_tri);
+}

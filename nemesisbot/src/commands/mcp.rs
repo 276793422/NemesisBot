@@ -439,6 +439,15 @@ fn server_entry_is_http(server: &serde_json::Value) -> bool {
 /// miss，`mcp.enabled` 从不真正置位（静默 no-op）。现由调用方直传
 /// `common::config_path(&home)`（真实主配置路径，唯一拼接点见
 /// nemesis-path / common.rs）。
+/// 读 config.json 原始 JSON（read_config_string 剥 BOM；坏文件 = None）。
+/// BUG-20261221-028：preinstall 门 raw 解析专用——裸读时记事本 BOM →
+/// None → 扫描门静默落默认，用户显式配置被无视。
+#[cfg(feature = "security")]
+fn read_config_raw(config_json_path: &std::path::Path) -> Option<serde_json::Value> {
+    let raw = nemesis_utils::fsutil::read_config_string(config_json_path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
 fn sync_mcp_master_switch(config_json_path: &std::path::Path, enabled: bool) -> Result<()> {
     if !config_json_path.exists() {
         return Ok(());
@@ -667,9 +676,9 @@ Remove it first: nemesisbot mcp remove {}",
         use nemesis_config::PreinstallScanMode;
         use nemesis_security::preinstall as pre;
 
-        let raw = std::fs::read_to_string(config_json_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+        // BUG-20261221-028：read_config_string 剥 BOM（裸读时记事本 BOM →
+        // None → preinstall 扫描门静默落默认，用户显式配置被无视）。
+        let raw = read_config_raw(config_json_path);
         let mode = nemesis_config::resolve_preinstall_scan(raw.as_ref());
         if mode != PreinstallScanMode::Off {
             let allowlist = pre::Allowlist::new(pre::Allowlist::path_in_workspace(workspace));

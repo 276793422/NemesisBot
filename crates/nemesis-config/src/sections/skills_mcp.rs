@@ -604,7 +604,7 @@ impl Default for SkillsSearchCacheConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitHubSourceConfig {
     #[serde(default)]
     pub name: String,
@@ -628,6 +628,24 @@ pub struct GitHubSourceConfig {
     pub timeout: i64,
     #[serde(default)]
     pub max_size: i64,
+}
+
+/// BUG-20261221-029：手写 Default 与 serde 缺键臂同源（enabled: default_true()）
+/// ——BUG-20261114-034 只收敛 serde 臂，derive 臂仍零值即其注记定性的有害形态。
+impl Default for GitHubSourceConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            repo: String::new(),
+            enabled: default_true(),
+            branch: String::new(),
+            index_type: String::new(),
+            index_path: String::new(),
+            skill_path_pattern: String::new(),
+            timeout: 0,
+            max_size: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -730,6 +730,24 @@ fn download_engine_client() -> reqwest::Client {
         .expect("download engine http client")
 }
 
+/// 归档解压工具 spawn（unzip / tar）：Windows 挂 CREATE_NO_WINDOW
+/// （BUG-20261223-025：release 镜像无 console，console 子进程需抑制新窗口）。
+/// 按 cfg 分面成块做尾表达式——外层绑定免 `mut`（Linux 面无 CommandExt
+/// 变更路径，外层 `mut` 会被 -D warnings 判 unused_mut）。
+fn extract_cmd(program: &str) -> std::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        let mut cmd = std::process::Command::new(program);
+        cmd.creation_flags(0x0800_0000);
+        cmd
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::process::Command::new(program)
+    }
+}
+
 async fn download_engine(url: &str, target_dir: &std::path::Path) -> Result<String> {
     let file_name = url.split('/').next_back().unwrap_or("engine.zip");
     let archive_path = target_dir.join(file_name);
@@ -759,7 +777,7 @@ async fn download_engine(url: &str, target_dir: &std::path::Path) -> Result<Stri
     // Try to extract if it's a zip archive
     let extracted_dir = if file_name.ends_with(".zip") {
         // Try using system unzip command
-        let output = std::process::Command::new("unzip")
+        let output = extract_cmd("unzip")
             .arg("-o")
             .arg(&archive_path)
             .arg("-d")
@@ -789,6 +807,8 @@ async fn download_engine(url: &str, target_dir: &std::path::Path) -> Result<Stri
                     // 而不是删掉归档留下一头雾水。
                     let ps_extracted = match std::process::Command::new("powershell")
                         .raw_arg(format!("-NoProfile -Command {}", ps_cmd))
+                        // BUG-20261223-025：release 镜像无 console，抑制新窗口
+                        .creation_flags(0x0800_0000)
                         .output()
                     {
                         Ok(o) if o.status.success() => std::fs::read_dir(target_dir)
@@ -818,7 +838,7 @@ async fn download_engine(url: &str, target_dir: &std::path::Path) -> Result<Stri
             }
         }
     } else if file_name.ends_with(".tar.gz") || file_name.ends_with(".tgz") {
-        let output = std::process::Command::new("tar")
+        let output = extract_cmd("tar")
             .args([
                 "xzf",
                 &archive_path.to_string_lossy(),

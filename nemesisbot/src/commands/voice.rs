@@ -172,38 +172,65 @@ fn cmd_download(voice_dir: &std::path::Path) -> Result<()> {
 
     std::fs::create_dir_all(cfg.model_dir())?;
 
+    // BUG-20261221-030：逐模型失败此前只打印仍退 0 + 无条件「Done.」——
+    // 汇总失败数，任一失败即退码非 0，全部就绪才报 Done。
+    let mut failed: Vec<&str> = Vec::new();
+
     println!("[1/5] STT ({})", cfg.stt.model_name);
     match nemesis_voice::model::ensure_stt_model(&cfg) {
         Ok(path) => println!("  Ready: {}\n", path.display()),
-        Err(e) => eprintln!("  Failed: {}\n", e),
+        Err(e) => {
+            eprintln!("  Failed: {}\n", e);
+            failed.push("STT");
+        }
     }
 
     println!("[2/5] VAD ({})", cfg.vad.model_name);
     match nemesis_voice::model::ensure_vad_model(&cfg) {
         Ok(path) => println!("  Ready: {}\n", path.display()),
-        Err(e) => eprintln!("  Failed: {}\n", e),
+        Err(e) => {
+            eprintln!("  Failed: {}\n", e);
+            failed.push("VAD");
+        }
     }
 
     println!("[3/5] TTS ({})", cfg.tts.model_name);
     match nemesis_voice::model::ensure_tts_model(&cfg) {
         Ok(path) => println!("  Ready: {}\n", path.display()),
-        Err(e) => eprintln!("  Failed: {}\n", e),
+        Err(e) => {
+            eprintln!("  Failed: {}\n", e);
+            failed.push("TTS");
+        }
     }
 
     println!("[4/5] Punct ({})", cfg.punct.model_name);
     match nemesis_voice::model::ensure_punct_model(&cfg) {
         Ok(path) => println!("  Ready: {}\n", path.display()),
-        Err(e) => eprintln!("  Failed: {}\n", e),
+        Err(e) => {
+            eprintln!("  Failed: {}\n", e);
+            failed.push("Punct");
+        }
     }
 
     println!("[5/5] Speaker ({})", cfg.speaker.model_name);
     match nemesis_voice::model::ensure_speaker_model(&cfg) {
         Ok(path) => println!("  Ready: {}\n", path.display()),
-        Err(e) => eprintln!("  Failed: {}\n", e),
+        Err(e) => {
+            eprintln!("  Failed: {}\n", e);
+            failed.push("Speaker");
+        }
     }
 
-    println!("Done.");
-    Ok(())
+    if failed.is_empty() {
+        println!("Done.");
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "语音模型下载失败 {} 个：{}（其余模型已就绪）",
+            failed.len(),
+            failed.join(", ")
+        ))
+    }
 }
 
 #[cfg(target_os = "windows")]

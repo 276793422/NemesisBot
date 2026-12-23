@@ -652,3 +652,42 @@ fn is_stale_oracle_error_rejects_unrelated_errors() {
         "stat failed: 权限不足"
     )));
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261221-057 回归锁：new() 是删除态安全默认（Drop 静默删树），
+// new_suite_level() 是套件级取证形态（Drop keep 现场）。两形态自清理
+// 零残留（套件级用例 assert 在场后自行 remove 清场）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn new_default_drops_silently_and_deletes_tree() {
+    let p = {
+        let ws = TestWorkspace::new().unwrap();
+        let p = ws.path().to_path_buf();
+        assert!(p.exists());
+        p
+    }; // Drop 在此发生（删除态）
+    assert!(
+        !p.exists(),
+        "new() 的树必须在 Drop 时静默删除: {}",
+        p.display()
+    );
+}
+
+#[test]
+fn new_suite_level_keeps_tree_for_forensics_then_self_cleans() {
+    let p = {
+        let ws = TestWorkspace::new_suite_level().unwrap();
+        let p = ws.path().to_path_buf();
+        assert!(p.exists());
+        p
+    }; // Drop 在此发生（取证形态：keep + 打 UNEXPECTED-WS-DROP 观测标记）
+    assert!(
+        p.exists(),
+        "new_suite_level() 的树必须在 Drop 后保留（取证现场）: {}",
+        p.display()
+    );
+    // 本用例自清理：观测语义已 assert，不留泄漏树。
+    std::fs::remove_dir_all(&p).expect("self-cleanup");
+    assert!(!p.exists());
+}

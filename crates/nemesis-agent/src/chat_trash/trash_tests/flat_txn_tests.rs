@@ -115,6 +115,10 @@ fn trash_dirs(t: &TempTrash) -> Vec<PathBuf> {
 
 /// 断言回收站已无条目（短轮询：Windows 删除挂起幻影——RemoveDirectory 已
 /// 成功但名字仍可枚举一瞬）。
+// 唯一调用者在下方 #[cfg(windows)] 测试（BUG-20261220-012 回归锁）；Linux
+// face 不编译该测试，helper 本体须同门，否则 dead_code 炸 clippy -D
+// warnings（BUG-20261222-013）。
+#[cfg(windows)]
 fn wait_trash_dirs_gone(t: &TempTrash, ctx: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {

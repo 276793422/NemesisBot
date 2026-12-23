@@ -55,12 +55,20 @@ fn json_block_cmd(reason: &str) -> String {
 }
 
 /// 追加一行到 marker 文件（SessionStart/UserPromptSubmit 触发计数用）。
+/// BUG-20261223-023：命令串只嵌文件名（相对 cwd）——hook 脚本 cwd =
+/// project_dir（run_hook_script current_dir），marker 落 project_dir 与断言
+/// 路径同位；绝对路径内嵌在带空格 TEMP 下被 cmd 重定向撕裂（目标截到首个
+/// 空格、余段并入 echo 输出，实证 stray 文件），引号形态被 MSVC 转义 +
+/// cmd /C 二次解析撕毁（实证探针 syntax error），零路径是唯一稳形态。
 fn append_cmd(path: &std::path::Path, tag: &str) -> String {
-    let p = path.to_string_lossy();
+    let name = path
+        .file_name()
+        .expect("marker file name")
+        .to_string_lossy();
     if cfg!(windows) {
-        format!("echo {tag}>>{p}")
+        format!("echo {tag}>>{name}")
     } else {
-        format!("echo {tag} >> {p}")
+        format!("echo {tag} >> {name}")
     }
 }
 
@@ -74,8 +82,11 @@ fn slow_cmd() -> String {
 }
 
 /// flag 文件存在则 exit 0，否则 stderr+exit 2（Stop 两段式：先拒停后放行）。
+/// BUG-20261223-023：只嵌文件名（相对 cwd = project_dir，flag 与其同位）——
+/// 绝对路径内嵌在带空格 TEMP 下被 cmd 撕裂（`if exist` 条件截到首 token，
+/// 实证误判存在后把路径余段当命令执行：`'space' is not recognized`）。
 fn stop_two_phase_cmd(flag: &std::path::Path) -> String {
-    let f = flag.to_string_lossy();
+    let f = flag.file_name().expect("flag file name").to_string_lossy();
     if cfg!(windows) {
         format!("if exist {f} (exit 0) else (echo more work to do 1>&2 & exit 2)")
     } else {
@@ -365,10 +376,15 @@ async fn compact_hooks_carry_session_and_respect_scope() {
     std::fs::create_dir_all(&cfg).unwrap();
     std::fs::create_dir_all(&proj).unwrap();
     let capture = proj.join("compact_payload.txt");
+    // BUG-20261223-023：只嵌文件名，落 cwd=project_dir=proj（同 append_cmd）。
+    let capture_name = capture
+        .file_name()
+        .expect("capture file name")
+        .to_string_lossy();
     let capture_cmd = if cfg!(windows) {
-        format!("findstr \"session_id\" >>{}", capture.display())
+        format!("findstr \"session_id\" >>{capture_name}")
     } else {
-        format!("grep session_id >> {}", capture.display())
+        format!("grep session_id >> {capture_name}")
     };
     std::fs::write(
         cfg.join("hooks.json"),
@@ -865,7 +881,10 @@ sys.exit(0)
 "#,
     )
     .unwrap();
-    let cmd = format!("{py} {}", script.to_string_lossy());
+    // BUG-20261223-023：脚本路径只嵌文件名——hook 脚本 cwd = project_dir
+    // （= tmp，脚本落点同位）；绝对路径在带空格 TEMP 下被 cmd 按空格撕成
+    // 两个 argv（interpreter 拿到断头路径）。
+    let cmd = format!("{py} cc_lint.py");
     let bridge = Arc::new(
         CcHookBridge::from_json(
             &hooks_doc("PreToolUse", Some("Edit"), &cmd, Some(30)),
@@ -2216,12 +2235,16 @@ fn notification_payload_kind_layer_and_extra() {
 }
 
 /// 追加 marker 并 exit 2（纯观察型验证：脚本跑了、退出码被吞、无 Err 通道）。
+/// BUG-20261223-023：只嵌文件名落 cwd=project_dir（同 append_cmd 注记）。
 fn notify_observe_cmd(path: &std::path::Path, tag: &str) -> String {
-    let p = path.to_string_lossy();
+    let name = path
+        .file_name()
+        .expect("marker file name")
+        .to_string_lossy();
     if cfg!(windows) {
-        format!("echo {tag}>>{p} & exit 2")
+        format!("echo {tag}>>{name} & exit 2")
     } else {
-        format!("echo {tag} >> {p}; exit 2")
+        format!("echo {tag} >> {name}; exit 2")
     }
 }
 

@@ -287,6 +287,17 @@ impl MqttChannel {
                 config.qos
             )));
         }
+        // BUG-20261221-045：MQTT keep-alive 帧是 u16 秒（协议上限 65535），
+        // rumqttc 0.25 组 CONNECT 时 `as_secs() as u16` 静默截断——70000s
+        // （近似「关闭保活」的意图）会以 4464s 上线，语义静默漂移。对齐
+        // broker_port/qos 同族验域纪律：越界构造期 loud 拒绝（0 = 关闭保活，
+        // rumqttc is_zero 双守卫，合法放行）。
+        if config.keep_alive_secs > 65535 {
+            return Err(NemesisError::Channel(format!(
+                "mqtt keep_alive_secs 必须为 0~65535（MQTT keep-alive 帧为 u16 秒），收到 {}",
+                config.keep_alive_secs
+            )));
+        }
         for mapping in &config.topics {
             if mapping.topic.trim().is_empty() {
                 return Err(NemesisError::Channel(

@@ -681,3 +681,70 @@ async fn bug071_cleanup_survives_transient_handle_hold() {
     assert!(!held.exists(), "held expired file must be gone after sweep");
     assert!(!free.exists());
 }
+
+// BUG-20261222-006：撕裂尾读侧——单月文件撕裂不毒化 read_all 整体（修复前
+// 严格 read_to_string 一个坏月 = 全历史 Err）。
+#[tokio::test]
+async fn torn_multibyte_tail_read_all_loads_healthy_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = CycleStore::from_base(dir.path());
+    // 单一 now 同源（test_append_uses_month_directory 同款纪律）。
+    let now = chrono::Local::now();
+    let mut cycle = make_cycle("healthy");
+    cycle.started_at = now.to_rfc3339();
+    store.append(&cycle).await.unwrap();
+
+    let month_file = dir
+        .path()
+        .join(now.format("%Y%m").to_string())
+        .join(format!("{}.jsonl", now.format("%Y%m%d")));
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&month_file)
+            .unwrap();
+        f.write_all(b"{\"id\":\"\xE5").unwrap();
+    }
+
+    let store2 = CycleStore::from_base(dir.path());
+    let all = store2.read_all().await.unwrap();
+    assert_eq!(all.len(), 1, "撕裂尾只损失自身，完好月份内容照常加载");
+    assert_eq!(all[0].id, "healthy");
+}
+
+// BUG-20261222-019：写侧不逐条补尾（BUG-20261222-012 同判据——多写者
+// 热路径补尾竞态）。崩溃残留尾行使其后第一条 append 粘行：该物理行
+// parse 失败由读端 decode_jsonl_lines 隔离丢弃（只损失粘住的一条），
+// 其后 cycle 全部完好。
+#[tokio::test]
+async fn append_after_torn_tail_glue_loss_is_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = chrono::Local::now();
+    let month_file = dir
+        .path()
+        .join(now.format("%Y%m").to_string())
+        .join(format!("{}.jsonl", now.format("%Y%m%d")));
+    std::fs::create_dir_all(month_file.parent().unwrap()).unwrap();
+    // 手工布景：好一行 + 无换行撕裂尾。
+    let mut bytes = serde_json::to_string(&make_cycle("healthy"))
+        .unwrap()
+        .into_bytes();
+    bytes.push(b'\n');
+    bytes.extend_from_slice(b"{\"id\":\"\xE5");
+    std::fs::create_dir_all(month_file.parent().unwrap()).unwrap();
+    std::fs::write(&month_file, &bytes).unwrap();
+
+    let store = CycleStore::from_base(dir.path());
+    let mut fresh = make_cycle("fresh");
+    fresh.started_at = now.to_rfc3339();
+    store.append(&fresh).await.unwrap();
+    let mut fresh2 = make_cycle("fresh2");
+    fresh2.started_at = now.to_rfc3339();
+    store.append(&fresh2).await.unwrap();
+
+    let all = store.read_all().await.unwrap();
+    assert_eq!(all.len(), 2, "粘行只损失粘住的一条，其余 cycle 完好");
+    assert_eq!(all[0].id, "healthy");
+    assert_eq!(all[1].id, "fresh2");
+}

@@ -131,27 +131,45 @@ pub fn append_eval(workspace: &Path, id: &str, rec: &EvalRecord) -> Result<(), S
     let dir = goals_dir(workspace);
     std::fs::create_dir_all(&dir).map_err(|e| format!("create goals dir failed: {e}"))?;
     let line = serde_json::to_string(rec).map_err(|e| format!("serialize failed: {e}"))?;
+    // 撕裂尾修复（BUG-20261222-006）：append 前补齐无换行尾巴不粘连；句柄
+    // read+append 并申请（append 句柄 Windows 无读权限）。
     let mut f = std::fs::OpenOptions::new()
+        .read(true)
         .create(true)
         .append(true)
         .open(evals_path_in(&dir, id))
         .map_err(|e| format!("open evals failed: {e}"))?;
+    let _ = nemesis_utils::file::repair_torn_tail(&mut f);
     writeln!(f, "{line}").map_err(|e| format!("append eval failed: {e}"))
 }
 
 /// 读评估台账尾部最近 `n` 条（原序旧→新；单行损坏 warn + 跳过）。
+///
+/// 读失败分型（BUG-20261223-039）：NotFound = 尚无评估静默返回空，其他
+/// 读失败 warn 留线索后按空表返回。
 pub fn read_evals_tail(workspace: &Path, id: &str, n: usize) -> Vec<EvalRecord> {
     let mut out = Vec::new();
-    let Ok(body) = std::fs::read_to_string(evals_path(workspace, id)) else {
-        return out;
+    let path = evals_path(workspace, id);
+    let raw = match std::fs::read(&path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(e) => {
+            tracing::warn!(
+                "[Goals] 读评估台账失败（{}）: {e}——按空台账处理",
+                path.display()
+            );
+            return out;
+        }
     };
+    // 逐行解码（BUG-20261222-006）：撕裂尾劈中多字节字符只损失该行，
+    // 不整文件读失败静默空（评估台账是 goal gate 的决策依据）。
+    let (mut lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
     // 同族收口（BUG-20261120-025）：剥 BOM——jsonl 首行带 BOM 会被逐行解析
     // 误判损坏静默跳过，丢第一条评估记录。
-    let body = nemesis_utils::fsutil::strip_bom(&body);
-    for line in body.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
+    if let Some(first) = lines.first_mut() {
+        *first = nemesis_utils::fsutil::strip_bom(first).to_string();
+    }
+    for line in &lines {
         match serde_json::from_str::<EvalRecord>(line) {
             Ok(rec) => out.push(rec),
             Err(e) => tracing::warn!("[Goals] skip corrupt eval line ({e})"),
@@ -187,19 +205,7 @@ pub fn alloc_id(workspace: &Path) -> Result<String, String> {
         }
     };
     if let Some(entries) = entries {
-        for e in entries.filter_map(|e| e.ok()) {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            let Some(stem) = name.strip_prefix('G') else {
-                continue;
-            };
-            let Some(num) = stem.split(['.', '_']).next() else {
-                continue;
-            };
-            if let Ok(n) = num.parse::<u64>() {
-                max = max.max(n);
-            }
-        }
+        max = max_goal_id_in(entries, &goals_dir(workspace))?;
     }
     let registry = load_registry(workspace)?;
     for e in registry {
@@ -211,6 +217,31 @@ pub fn alloc_id(workspace: &Path) -> Result<String, String> {
     max.checked_add(1)
         .map(|n| format!("G{n}"))
         .ok_or_else(|| "goal id 空间已耗尽（u64::MAX 已在用），无法分配新 id".to_string())
+}
+
+/// [`alloc_id`] 文件源的条目流核（条目流可注入，单测钉截断形态）。
+/// BUG-20261223-040：逐项枚举错误 = 文件源 id 集未知，与目录读失败同口径
+/// 诚实 Err——吞掉则截断清单的 max 偏小，分配到残留 goal.md 的 id。
+pub(crate) fn max_goal_id_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    dir: &Path,
+) -> Result<u64, String> {
+    let mut max = 0u64;
+    for e in entries {
+        let e = e.map_err(|e| format!("扫描 goals 目录 {} 中断: {e}", dir.display()))?;
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let Some(stem) = name.strip_prefix('G') else {
+            continue;
+        };
+        let Some(num) = stem.split(['.', '_']).next() else {
+            continue;
+        };
+        if let Ok(n) = num.parse::<u64>() {
+            max = max.max(n);
+        }
+    }
+    Ok(max)
 }
 
 /// 删除 goal 三清：goal.md + evals.jsonl + 注册表行。文件已被手删时幂等

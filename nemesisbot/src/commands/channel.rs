@@ -873,6 +873,12 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                                 .stdin(std::process::Stdio::piped())
                                 .stdout(std::process::Stdio::piped())
                                 .stderr(std::process::Stdio::piped());
+                            // BUG-20261223-025：release 镜像无 console，抑制探测子进程新窗口
+                            #[cfg(target_os = "windows")]
+                            {
+                                use std::os::windows::process::CommandExt as _;
+                                probe.creation_flags(0x0800_0000);
+                            }
                             // Unix 组杀前提：子进程自成一进程组（pgid == pid）
                             #[cfg(not(target_os = "windows"))]
                             {
@@ -904,6 +910,12 @@ pub fn run(action: ChannelAction, local: bool) -> Result<()> {
                             probe
                                 .stdout(std::process::Stdio::piped())
                                 .stderr(std::process::Stdio::piped());
+                            // BUG-20261223-025：release 镜像无 console，抑制探测子进程新窗口
+                            #[cfg(target_os = "windows")]
+                            {
+                                use std::os::windows::process::CommandExt as _;
+                                probe.creation_flags(0x0800_0000);
+                            }
                             // Unix 组杀前提：子进程自成一进程组（pgid == pid）
                             #[cfg(not(target_os = "windows"))]
                             {

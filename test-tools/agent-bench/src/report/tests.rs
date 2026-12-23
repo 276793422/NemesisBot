@@ -349,3 +349,170 @@ fn tool_defs_snapshot_recorded_and_compared_as_note() {
     );
     assert!(!has_regression(&diff), "tool defs 字节变化不判门");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261223-024：被测网关构建形态（debug/release）对比提示。
+// ---------------------------------------------------------------------------
+
+/// 形态推断纯函数表：路径段 debug/release（分隔符无关）；认不出 = unknown。
+#[test]
+fn gateway_shape_infers_from_path_segments() {
+    assert_eq!(gateway_shape("target/debug/nemesisbot.exe"), "debug");
+    assert_eq!(
+        gateway_shape("C:\\AI\\bot\\target\\release\\nemesisbot.exe"),
+        "release"
+    );
+    assert_eq!(
+        gateway_shape("C:/AI/bot/target/Release/nemesisbot.exe"),
+        "release"
+    );
+    assert_eq!(gateway_shape("/opt/bot/x/target/debug/nemesisbot"), "debug");
+    assert_eq!(gateway_shape("bin/bin_windows/nemesisbot.exe"), "unknown");
+    assert_eq!(gateway_shape("target/iotsmall/nemesisbot.exe"), "unknown");
+    assert_eq!(gateway_shape("test"), "unknown");
+    assert_eq!(gateway_shape(""), "unknown");
+}
+
+/// 写一份带指定网关标注的 baseline（单场景 mail_roundtrip，p50 = 1000）。
+fn shape_baseline(dir: &std::path::Path, gateway_version: &str, pass_rate: f64) -> PathBuf {
+    let base = json!({
+        "schema": "agent-bench/v1",
+        "host": "this-machine",
+        "gateway_version": gateway_version,
+        "scenarios": [scenario_entry("mail_roundtrip", pass_rate, 1000)],
+    });
+    let path = dir.join("baseline.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&base).unwrap()).unwrap();
+    path
+}
+
+fn shape_card(gateway_version: &str, passes: usize, latency_ms: u64) -> Scorecard {
+    let mut card = card_with("mail_roundtrip", passes, latency_ms, "this-machine");
+    card.gateway_version = gateway_version.to_string();
+    card
+}
+
+/// debug 基线对 release 运行：note 可见且不判门；反向同理。
+#[test]
+fn gateway_shape_mismatch_emits_note_without_regression() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let base = shape_baseline(dir.path(), "target/debug/nemesisbot.exe", 1.0);
+    let card = shape_card("C:\\AI\\bot\\target\\release\\nemesisbot.exe", 1, 1000);
+    let findings = compare_baseline(&card, &base, 0.30, true).unwrap();
+    assert_eq!(findings[0], "[ok] 无回退", "形态不一致不判门: {findings:?}");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.starts_with("[note] 被测网关构建形态不一致（基线 debug / 本轮 release）")),
+        "形态不一致必须给 note: {findings:?}"
+    );
+
+    // 反向：release 基线对 debug 运行。
+    let base = shape_baseline(dir.path(), "target/release/nemesisbot.exe", 1.0);
+    let card = shape_card("target/debug/nemesisbot.exe", 1, 1000);
+    let findings = compare_baseline(&card, &base, 0.30, true).unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("构建形态不一致（基线 release / 本轮 debug）")),
+        "反向形态不一致必须给 note: {findings:?}"
+    );
+    assert!(!has_regression(&findings));
+}
+
+/// 形态不一致不吞回退：mail_roundtrip 100%→0%（release 签名闸拒未签名
+/// 插件）照判，note 与回退项并存；延迟门同样不随形态跳过。
+#[test]
+fn gateway_shape_mismatch_keeps_rate_and_latency_gates() {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    // 通过率回退照判（2026-12-23 实录形态：debug 基线 / release 运行）。
+    let base = shape_baseline(dir.path(), "target/debug/nemesisbot.exe", 1.0);
+    let card = shape_card("target/release/nemesisbot.exe", 0, 1000);
+    let findings = compare_baseline(&card, &base, 0.30, true).unwrap();
+    assert!(
+        findings.iter().any(|f| f.contains("通过率回退")),
+        "{findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.starts_with("[note] 被测网关构建形态不一致")),
+        "{findings:?}"
+    );
+    assert!(has_regression(&findings));
+
+    // 延迟门不跳过：基线 p50 1000 → 本轮 3 轮全 2000（+100% > 容忍 30%）。
+    let card = shape_card("target/release/nemesisbot.exe", 3, 2000);
+    let findings = compare_baseline(&card, &base, 0.30, true).unwrap();
+    assert!(
+        findings.iter().any(|f| f.contains("p50 延迟回退")),
+        "{findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.starts_with("[note] 被测网关构建形态不一致")),
+        "{findings:?}"
+    );
+
+    // 安全套件形态（延迟门关）同样出 note：提示先于门资格判定，与
+    // latency_gate_enabled 正交。
+    let card = shape_card("target/release/nemesisbot.exe", 1, 1000);
+    let findings = compare_baseline(&card, &base, 0.30, false).unwrap();
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.starts_with("[note] 被测网关构建形态不一致")),
+        "安全套件形态也必须给 note: {findings:?}"
+    );
+    assert!(!has_regression(&findings));
+}
+
+/// 静默臂：同形态（分隔符混写也算同）或任一侧认不出 → 无 note。
+#[test]
+fn gateway_shape_match_or_unknown_stays_silent() {
+    let dir = tempfile::TempDir::new().unwrap();
+
+    // 同形态：基线正斜杠 / 本轮反斜杠。
+    let base = shape_baseline(dir.path(), "target/release/nemesisbot.exe", 1.0);
+    let card = shape_card("C:\\AI\\bot\\target\\release\\nemesisbot.exe", 1, 1000);
+    let findings = compare_baseline(&card, &base, 0.30, true).unwrap();
+    assert!(
+        !findings.iter().any(|f| f.contains("构建形态不一致")),
+        "同形态不应有 note: {findings:?}"
+    );
+
+    // 基线认不出（老格式 / 自定义产物路径）。
+    let base = shape_baseline(dir.path(), "test", 1.0);
+    let card = shape_card("target/debug/nemesisbot.exe", 1, 1000);
+    let findings = compare_baseline(&card, &base, 0.30, true).unwrap();
+    assert!(
+        !findings.iter().any(|f| f.contains("构建形态不一致")),
+        "基线形态未知应静默: {findings:?}"
+    );
+
+    // 本轮认不出。
+    let base = shape_baseline(dir.path(), "target/debug/nemesisbot.exe", 1.0);
+    let card = shape_card("bin/bin_windows/nemesisbot.exe", 1, 1000);
+    let findings = compare_baseline(&card, &base, 0.30, true).unwrap();
+    assert!(
+        !findings.iter().any(|f| f.contains("构建形态不一致")),
+        "本轮形态未知应静默: {findings:?}"
+    );
+
+    // 基线缺 gateway_version 字段。
+    let base = json!({
+        "schema": "agent-bench/v1",
+        "host": "this-machine",
+        "scenarios": [],
+    });
+    let path = dir.path().join("nofield.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&base).unwrap()).unwrap();
+    let card = shape_card("target/debug/nemesisbot.exe", 1, 1000);
+    let findings = compare_baseline(&card, &path, 0.30, true).unwrap();
+    assert!(
+        !findings.iter().any(|f| f.contains("构建形态不一致")),
+        "缺字段应静默: {findings:?}"
+    );
+}

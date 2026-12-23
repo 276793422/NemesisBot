@@ -1574,3 +1574,50 @@ fn timeline_comment_and_activity_lines_sanitized() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+// BUG-20261222-006：档案 timeline.jsonl 撕裂尾不静默吞掉整段时间线（修复前
+// read_to_string 整文件失败 → `let Ok(body) else` 跳过 → 档案时间线节消失）。
+#[test]
+fn torn_timeline_line_does_not_silently_drop_archive_events() {
+    let (store, dir) = temp_store("torntl");
+    let ws = temp_dir("ws");
+    let archive = temp_dir("archive");
+    let project = store
+        .create_project(
+            "撕裂",
+            "d",
+            None,
+            "🚀",
+            "验收",
+            Some(archive.to_str().unwrap()),
+            None,
+            crate::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .expect("project");
+    let a = store
+        .create_issue(NewIssue {
+            project_id: Some(project.id),
+            ..new_issue("任务A")
+        })
+        .expect("a");
+
+    // 档案 timeline：一行好事件 + 无换行撕裂多字节尾。
+    let mut bytes: Vec<u8> = format!(
+        "{{\"issue\":\"{}\",\"ts\":\"2026-09-29T10:00:00+08:00\",\"kind\":\"dispatch\",\"summary\":\"派出\"}}\n",
+        a.number
+    )
+    .into_bytes();
+    bytes.extend_from_slice(b"{\"issue\":\"\xE5");
+    std::fs::write(archive.join("timeline.jsonl"), &bytes).unwrap();
+
+    let outcome =
+        export_project(&store, project.id, &ws, &ws.join("out"), &NO_USAGE, None).expect("export");
+    let md = std::fs::read_to_string(outcome.root.join("timeline.md")).unwrap();
+    assert!(
+        md.contains("派出"),
+        "撕裂尾只损失自身：完好事件仍进档案时间线（修复前整段消失）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&archive);
+}

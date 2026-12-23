@@ -12,6 +12,16 @@ use std::time::Instant;
 
 use crate::config::{AppConfig, ModelSource};
 
+/// 下载落盘总帽（下载帽家族对齐：vm/install `MAX_DOWNLOAD_BYTES` /
+/// bootstrap `DOWNLOAD_ARCHIVE_MAX_BYTES` 同款双缝形态——家族纪律 =
+/// Content-Length 谎报/缺席的响应不许无限落盘）。合法最大语音模型条目
+/// GB 量级，4GiB 覆盖合法矩阵裕量充分。
+#[cfg(not(test))]
+const MAX_MODEL_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+// 测试帽 8MB：帽闸测试用 >8MB 流；既有 4MB midstream-flush 测试必须在帽内。
+#[cfg(test)]
+const MAX_MODEL_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Progress reporting — thread-local callback for UI progress updates
 // ---------------------------------------------------------------------------
@@ -751,6 +761,19 @@ fn download_file_resume(
 
     let total_size = get_remote_size(client, url);
 
+    // 总帽预检（第一道闸）：声明总长超帽诚实拒，不进下载循环
+    // （vm/install 同族形态；帽 = MAX_MODEL_FILE_BYTES）。
+    if let Some(t) = total_size
+        && t > MAX_MODEL_FILE_BYTES
+    {
+        anyhow::bail!(
+            "下载总帽预检：{} 声明 {} 字节 > 帽 {} 字节",
+            display_name,
+            t,
+            MAX_MODEL_FILE_BYTES
+        );
+    }
+
     // Try resuming if we have a partial file
     if existing_size > 0 {
         match part_disposition(existing_size, total_size) {
@@ -871,6 +894,19 @@ fn stream_to_file(
         match response.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                // 实收超帽拦截（第二道闸）：声明总长谎报/缺席时本闸兜底，
+                // 不许无限落盘（下载帽家族纪律）。
+                if start_offset
+                    .saturating_add(written)
+                    .saturating_add(n as u64)
+                    > MAX_MODEL_FILE_BYTES
+                {
+                    anyhow::bail!(
+                        "下载实收超帽（限 {} 字节，越界拦截）：{}",
+                        MAX_MODEL_FILE_BYTES,
+                        display_name
+                    );
+                }
                 file.write_all(&buf[..n])
                     .with_context(|| format!("Write failed for {}", display_name))?;
                 written += n as u64;
@@ -923,6 +959,21 @@ fn stream_to_file(
     }
 
     let _ = file.sync_data();
+
+    // 实收对账（第三道闸）：声明总长在场时实收必须精确相等——谎报短流
+    // （EOF 早到）的截断文件不许当完整收货（旧形态 rename 成终件后，
+    // 下次启动「final exists → skip」把坏模型永久短路成合法）。
+    if let Some(t) = total_size {
+        let actual = start_offset.saturating_add(written);
+        if actual != t {
+            anyhow::bail!(
+                "下载实收对账不符（声明 {} 字节，实收 {} 字节）：{}",
+                t,
+                actual,
+                display_name
+            );
+        }
+    }
 
     let elapsed = start.elapsed().as_secs_f64();
     let total_downloaded = start_offset + written;

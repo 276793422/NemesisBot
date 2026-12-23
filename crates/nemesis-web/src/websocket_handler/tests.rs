@@ -84,6 +84,25 @@ fn test_handle_chat_send_resolvable_media_id_populates_media() {
     );
 }
 
+// {url} 形态直通（BUG-20261222-017）：media 三形态的第三形态——url 原样
+// 进 media（分类与 SSRF 闸真相源在 admission 层 fetch_url_media），不注记
+// 不拒绝；此前该形态在此被注记「附件无效或已过期」，documented 的 URL
+// 引用预取（T9）在唯一客户端入口成为死路径。纯内存形态，无 FS 依赖。
+#[test]
+fn test_handle_chat_send_url_media_passes_through() {
+    let raw = r#"{"type":"message","module":"chat","cmd":"send","data":{"content":"看这张","media":[{"url":"https://example.com/cat.png"}]}}"#.as_bytes();
+    let result = handle_text_message("s1", "web:s1", "web:s1", raw);
+    let msg = result.unwrap().expect("url 形态 media 应放行");
+    assert!(
+        !msg.content.contains("[图片未附加"),
+        "url 直通不应有失败注记: {:?}",
+        msg.content
+    );
+    assert_eq!(msg.media.len(), 1, "url 形态 → media 填充");
+    assert_eq!(msg.media[0].media_type, "image");
+    assert_eq!(msg.media[0].url, "https://example.com/cat.png");
+}
+
 #[test]
 fn test_handle_heartbeat_ping() {
     let raw = br#"{"type":"system","module":"heartbeat","cmd":"ping","data":null}"#;

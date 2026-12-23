@@ -3321,3 +3321,126 @@ async fn synth_journal_records_child_feed_and_listing() {
         "导航行带子页首行：{root_doc}"
     );
 }
+
+// ── git 助手真 spawn 回归锁（BUG-20261223-021）─────────────────────────────
+//
+// git_command 是引擎全部 git spawn 的单一出口，Windows 挂 CREATE_NO_WINDOW
+// （release gateway 无 console）。flags 进程内不可内省，这里锁的是
+// 「flags 不破坏 spawn、退出码与管道 IO 三者完整」——先例 vm_sync
+// `git_available_probe_survives_no_window_flags` 同款锁法。
+
+/// 临时仓库形态：base 提交 → child 提交（HEAD），另有自 base 分叉的
+/// divergent 提交（与 child 无祖先关系）。
+struct GitRepo {
+    _dir: TempDir,
+    path: std::path::PathBuf,
+    base: String,
+    child: String,
+    divergent: String,
+}
+
+/// 测试夹具自身的 git 调用（直连，不经被测助手）：身份内联（CI 机器
+/// 可无全局 user.name）、禁签名（全局 commit.gpgsign 不干扰）。
+fn fixture_git(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .arg("-c")
+        .arg("commit.gpgsign=false")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git spawn 失败");
+    assert!(
+        out.status.success(),
+        "git {args:?} 失败: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// git 不在场（非 CI 的极简机器）→ None，调用方跳过。
+fn init_git_repo() -> Option<GitRepo> {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().to_path_buf();
+    let version = std::process::Command::new("git")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !matches!(version, Ok(s) if s.success()) {
+        eprintln!("SKIP: git 不在场，git 助手回归锁未执行");
+        return None;
+    }
+    fixture_git(&path, &["init", "-q"]);
+    std::fs::write(path.join("a.txt"), "a\n").unwrap();
+    fixture_git(&path, &["add", "-A"]);
+    fixture_git(&path, &["commit", "-q", "-m", "base"]);
+    let base = fixture_git(&path, &["rev-parse", "HEAD"]);
+    fixture_git(&path, &["checkout", "-q", "-b", "child"]);
+    std::fs::write(path.join("b.txt"), "b\n").unwrap();
+    fixture_git(&path, &["add", "-A"]);
+    fixture_git(&path, &["commit", "-q", "-m", "child"]);
+    let child = fixture_git(&path, &["rev-parse", "HEAD"]);
+    fixture_git(&path, &["checkout", "-q", "-b", "divergent", &base]);
+    std::fs::write(path.join("c.txt"), "c\n").unwrap();
+    fixture_git(&path, &["add", "-A"]);
+    fixture_git(&path, &["commit", "-q", "-m", "divergent"]);
+    let divergent = fixture_git(&path, &["rev-parse", "HEAD"]);
+    fixture_git(&path, &["checkout", "-q", "child"]);
+    Some(GitRepo {
+        _dir: dir,
+        path,
+        base,
+        child,
+        divergent,
+    })
+}
+
+/// merge-base --is-ancestor 三态：祖先 → Ok(true)、分叉 → Ok(false)
+/// （退出码 1）、bad object → Err（诚实上抛，不得归入「漂移」false）。
+#[test]
+fn git_is_ancestor_three_states_survive_no_window_flags() {
+    let Some(repo) = init_git_repo() else {
+        return;
+    };
+    assert!(git_is_ancestor(&repo.path, &repo.base).unwrap());
+    assert!(git_is_ancestor(&repo.path, &repo.child).unwrap());
+    assert!(!git_is_ancestor(&repo.path, &repo.divergent).unwrap());
+    let err = git_is_ancestor(&repo.path, "0000000000000000000000000000000000000000").unwrap_err();
+    assert!(
+        err.contains("git merge-base --is-ancestor 失败"),
+        "bad object 必须诚实上抛：{err}"
+    );
+}
+
+/// run_git 成功臂：stdout 全量回传（仓库根 canonical 等价、HEAD sha 精确）；
+/// 失败臂：Err 前缀带命令、stderr 正文经管道存活。
+#[test]
+fn run_git_piped_io_and_error_tail_survive_no_window_flags() {
+    let Some(repo) = init_git_repo() else {
+        return;
+    };
+    let root = git_repo_root(&repo.path).unwrap();
+    assert_eq!(
+        root.canonicalize().unwrap(),
+        repo.path.canonicalize().unwrap()
+    );
+    assert_eq!(git_head(&repo.path).unwrap(), repo.child);
+    let err = run_git(&repo.path, &["rev-parse", "--verify", "no-such-ref"]).unwrap_err();
+    assert!(
+        err.starts_with("git rev-parse --verify no-such-ref 失败: "),
+        "Err 须自带命令：{err}"
+    );
+    assert!(err.contains("fatal:"), "stderr 正文须经管道回传：{err}");
+}
+
+/// git_dirty：干净工作区 false、落未跟踪文件后 true（status --porcelain）。
+#[test]
+fn git_dirty_reflects_worktree_state() {
+    let Some(repo) = init_git_repo() else {
+        return;
+    };
+    assert!(!git_dirty(&repo.path));
+    std::fs::write(repo.path.join("untracked.txt"), "u\n").unwrap();
+    assert!(git_dirty(&repo.path));
+}

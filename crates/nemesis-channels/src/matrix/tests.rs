@@ -607,3 +607,35 @@ fn b123_slow_path_dedup_and_missing_id_conservative_pass() {
         "event_id 缺失的事件必须保守放行（宁重复不丢）"
     );
 }
+
+// BUG-20261221-046 回归锁：空 user_id 构造期 loud 拒绝——user_id 是自回声闸
+// 唯一防线（/sync 送回 bot 自己的消息；缺失时每条 bot 回复被当新消息再答 =
+// 无限自对话，event_id 去重拦不住）。齐备放行。
+#[test]
+fn test_matrix_new_rejects_empty_user_id() {
+    let base = MatrixConfig {
+        homeserver: "https://matrix.org".to_string(),
+        user_id: String::new(),
+        access_token: "token".to_string(),
+        room_id: None,
+        allow_from: Vec::new(),
+    };
+    // MatrixChannel 无 Debug，expect_err 不可用——match 取 Err。
+    let err = match MatrixChannel::new(base.clone(), test_bus()) {
+        Err(e) => e,
+        Ok(_) => panic!("空 user_id 应被拒绝"),
+    };
+    assert!(
+        err.to_string().contains("user_id"),
+        "错误应指向 user_id: {err}"
+    );
+
+    let ok = MatrixChannel::new(
+        MatrixConfig {
+            user_id: "@bot:matrix.org".to_string(),
+            ..base
+        },
+        test_bus(),
+    );
+    assert!(ok.is_ok(), "齐备 user_id 应构造通过");
+}

@@ -328,7 +328,7 @@ impl AgentLoop {
             // 轮顶压力闸（2026-11-27，turn 中途自动压缩；同日第二批起为
             // **唯一**压缩点）：与 turn 末同一条 maybe_update_summary 路径
             // ——自量压力（混合信号）、自带全套守卫（tool-safe 边界/
-            // 推进闸/空转前缀闸/stuck 闩/policy 槽），低压 = 纯计算 no-op
+            // 推进闸/空转前缀闸/失败退避/policy 槽），低压 = 纯计算 no-op
             // 零事件。压缩期间走既有 compaction_start 徽章 + 完成注记，UI
             // 零新增。estop/cancel 已由上方器官 1 顶检兜住；此处再查一次
             // 取消（器官间隙窗口），已取消不花几分钟压一个将死的 turn。

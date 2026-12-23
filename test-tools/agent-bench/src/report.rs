@@ -327,6 +327,20 @@ fn read_proc_hostname() -> Option<String> {
     None
 }
 
+/// 被测网关构建形态（按路径段推断，分隔符无关）：`debug` / `release` /
+/// `unknown`（认不出 = 不猜）。
+pub fn gateway_shape(gateway_version: &str) -> &'static str {
+    gateway_version
+        .replace('\\', "/")
+        .split('/')
+        .find_map(|seg| match seg.to_ascii_lowercase().as_str() {
+            "debug" => Some("debug"),
+            "release" => Some("release"),
+            _ => None,
+        })
+        .unwrap_or("unknown")
+}
+
 /// 对比 baseline（A3 修订）：
 /// - **pass_rate**：任何场景下降（>1e-9）= 倒退（任何机器都判）；
 /// - **覆盖**：baseline 有而本轮没有的场景 = 覆盖缩水，倒退；
@@ -358,6 +372,19 @@ pub fn compare_baseline(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+
+    // BUG-20261223-024：被测网关构建形态不一致只提示不判门（延迟门不跳过——
+    // release 专有缺陷正是靠 release 对 debug 基线的延迟回退暴露的）。
+    let base_shape = base
+        .get("gateway_version")
+        .and_then(|v| v.as_str())
+        .map_or("unknown", gateway_shape);
+    let cur_shape = gateway_shape(&card.gateway_version);
+    if base_shape != cur_shape && base_shape != "unknown" && cur_shape != "unknown" {
+        findings.push(format!(
+            "[note] 被测网关构建形态不一致（基线 {base_shape} / 本轮 {cur_shape}）——插件签名闸与延迟口径不同，通过率/延迟差异先对齐形态再下结论"
+        ));
+    }
 
     // 延迟门资格：基线带 host 且与本机一致。安全套件（latency_gate_enabled=false）
     // 整段跳过——deny 路径延迟是调度噪声（<200ms 秒拦）/固定墙（4s 审批超时），

@@ -1292,22 +1292,46 @@ fn resolve_posix_shell_path_sh_resolution_agrees_with_bash() {
 // 超时树杀——此前 `timeout(dur, output())` 超时丢 future 不 kill，
 // 被超时命令继续在后台跑。钉死「超时后命令链不再推进」：marker 由命令链
 // 末段落盘，孤儿若存活必在自然结束点后写入 → 断言红。
+//
+// marker 形态（BUG-20261223-023）：命令串零路径——相对名落 cwd 参数。
+// 绝对路径嵌命令串时，TEMP 含空格的机器上 cmd 把空格前缀当重定向目标
+// （语法错误 + 杂散文件），marker 永不落盘 → 负断言空转假绿。工作目录名
+// 刻意带空格；阳性对照（同形短链、不带超时）先于负断言。
 #[tokio::test]
 async fn test_timeout_kills_child_tree() {
     let tool = make_tool();
     let dir = tempfile::tempdir().expect("tempdir");
-    let marker = dir.path().join("orphan_marker");
-    let command = if cfg!(target_os = "windows") {
-        format!(
-            "ping -n 21 127.0.0.1 >nul & type nul > {}",
-            marker.display()
-        )
+    let work = dir.path().join("orphan dir");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+
+    // 阳性对照：同形链（延时 >nul & 内建重定向）跑完必须落盘——机制坏
+    // （含路径空格形态回归）时对照红，负断言不空转。
+    let control_cmd = if cfg!(target_os = "windows") {
+        "ping -n 2 127.0.0.1 >nul & type nul > control_marker"
     } else {
-        format!("sleep 21 && touch {}", marker.display())
+        "sleep 1 && touch control_marker"
+    };
+    let control = tool
+        .execute(&serde_json::json!({"command": control_cmd, "cwd": work}))
+        .await;
+    assert!(
+        !control.is_error,
+        "对照命令必须成功，got: {}",
+        control.for_llm
+    );
+    assert!(
+        work.join("control_marker").exists(),
+        "对照标记未落盘——marker 机制无效，负断言会空转"
+    );
+
+    let command = if cfg!(target_os = "windows") {
+        "ping -n 21 127.0.0.1 >nul & type nul > orphan_marker"
+    } else {
+        "sleep 21 && touch orphan_marker"
     };
     let started = std::time::Instant::now();
     let result = tool
-        .execute(&serde_json::json!({"command": command, "timeout": 1}))
+        .execute(&serde_json::json!({"command": command, "timeout": 1, "cwd": work}))
         .await;
     assert!(result.is_error, "超时命令应报错，got: {}", result.for_llm);
     assert!(
@@ -1323,7 +1347,7 @@ async fn test_timeout_kills_child_tree() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert!(
-        !marker.exists(),
+        !work.join("orphan_marker").exists(),
         "超时命令的子进程未被终止（孤儿存活，marker 已落盘）"
     );
 }

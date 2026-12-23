@@ -626,14 +626,17 @@ impl ModelsHandler {
         // 此校验（出口有 sanitize_csv/sanitize_path_segment）。
         nemesis_utils::sanitize::validate_model_entry_name(&model)?;
         let api_key = crate::handlers::get_str(data, "key")?;
-        // BUG-20261210-017：写入闸与 update_field proxy/api_base 两臂同源——
+        // BUG-20261221-044：本臂可选键读取统一走 loud 助手（键在场但类型
+        // 错 = 当轮报错；此前 get_opt_str 静默吞非字符串 → bool stream:true
+        // 落 auto、数字 base_url 落直连，违反本文件 loud 纪律）。
+        // 写入闸与 update_field proxy/api_base 两臂同源——
         // 裸写把 socks:// 直连假象 / 非 http 端点钉进盘，晚失败难归因。
-        let api_base = crate::handlers::get_opt_str(data, "base_url")
+        let api_base = crate::handlers::get_opt_str_loud(data, "base_url")?
             .unwrap_or_default()
             .trim()
             .to_string();
         nemesis_config::proxy_file::validate_model_api_base_write(&api_base)?;
-        let proxy = crate::handlers::get_opt_str(data, "proxy")
+        let proxy = crate::handlers::get_opt_str_loud(data, "proxy")?
             .unwrap_or_default()
             .trim()
             .to_string();
@@ -641,22 +644,18 @@ impl ModelsHandler {
         // LLM 协议选择器：可选显式协议，缺省 = 自动推断（空串）。
         // 值集校验/归一走单一权威定义；未知值 loud 拒绝。
         let protocol = nemesis_types::capability::normalize_model_protocol(
-            &crate::handlers::get_opt_str(data, "protocol").unwrap_or_default(),
+            &crate::handlers::get_opt_str_loud(data, "protocol")?.unwrap_or_default(),
         )?;
         // per-model 流式开关（stream 键）：可选，缺省不写键 = auto。
         // 归一走统一定义 normalize_stream_value（与 CLI --stream / 配置解析
-        // 同源），非法值 loud 拒绝（显式提交是当次意志，不做静默纠偏）。
-        let stream_raw = crate::handlers::get_opt_str(data, "stream").unwrap_or_default();
-        let stream = if stream_raw.is_empty() {
-            String::new()
-        } else {
-            nemesis_config::normalize_stream_value(&serde_json::json!(stream_raw)).ok_or_else(
-                || {
-                    format!(
-                        "Invalid stream value '{stream_raw}'. Use yes | no (aliases: true | false)."
-                    )
-                },
-            )?
+        // 同源；该定义本身接受 bool），非法值 loud 拒绝（显式提交是当次
+        // 意志，不做静默纠偏）。空串 = auto 维持既有语义。
+        let stream = match data.get("stream") {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(s)) if s.is_empty() => String::new(),
+            Some(v) => nemesis_config::normalize_stream_value(v).ok_or_else(|| {
+                format!("Invalid stream value '{v}'. Use yes | no (aliases: true | false).")
+            })?,
         };
 
         // 供应商合规档案三键（国标批 4，compliance 增强包）：可选透明记录
@@ -669,7 +668,8 @@ impl ModelsHandler {
         let vendor = {
             let mut m = std::collections::BTreeMap::new();
             for key in ["vendor_filing", "vendor_agreement", "vendor_data_source"] {
-                let v = crate::handlers::get_opt_str(data, key)
+                // BUG-20261221-044：loud 读取（同臂 base_url/proxy 同款）。
+                let v = crate::handlers::get_opt_str_loud(data, key)?
                     .unwrap_or_default()
                     .trim()
                     .to_string();
@@ -682,7 +682,8 @@ impl ModelsHandler {
         #[cfg(not(feature = "compliance"))]
         {
             for key in ["vendor_filing", "vendor_agreement", "vendor_data_source"] {
-                if !crate::handlers::get_opt_str(data, key)
+                // BUG-20261221-044：loud 读取（同臂 base_url/proxy 同款）。
+                if !crate::handlers::get_opt_str_loud(data, key)?
                     .unwrap_or_default()
                     .trim()
                     .is_empty()
@@ -2229,18 +2230,27 @@ pub(crate) fn aggregate_effort_probe(
     Some((record, summary))
 }
 
-/// effort_probe 写回（raw RMW 整体覆盖；条目按 model_name 精确命中）。
-/// 与 CLI set-tier / probe 的条目写法同族——不动兄弟 extras。
-fn write_effort_probe(home: &str, name: &str, record: &serde_json::Value) -> Result<(), String> {
+/// effort_probe 写回（raw RMW 整体覆盖；条目按 [`entry_index_by_ref`]
+/// 三层命中）。与 CLI set-tier / probe 的条目写法同族——不动兄弟 extras。
+/// pub(crate)：回归测试在 handlers 兄弟子模块（内联测试被
+/// check-inline-tests.sh 禁）。
+pub(crate) fn write_effort_probe(
+    home: &str,
+    name: &str,
+    record: &serde_json::Value,
+) -> Result<(), String> {
     super::config::update_raw_config(home, |cfg| {
         let list = cfg
             .get_mut("model_list")
             .and_then(|v| v.as_array_mut())
             .ok_or("config.json has no model_list")?;
-        let entry = list
-            .iter_mut()
-            .find(|m| m.get("model_name").and_then(|v| v.as_str()) == Some(name))
-            .ok_or_else(|| format!("model '{name}' not found"))?;
+        // BUG-20261221-043：单层 model_name 精确匹配漏无别名条目——
+        // probe_effort_entry 入口经 entry_index_by_ref 三层命中后下传
+        // entry_ref_identity（无别名=模型串），写回却只认 model_name 键，
+        // 探测结果被 not found 丢弃。与入口同源三层命中。
+        let idx =
+            entry_index_by_ref(list, name).ok_or_else(|| format!("model '{name}' not found"))?;
+        let entry = &mut list[idx];
         entry["effort_probe"] = record.clone();
         Ok(())
     })
@@ -2324,8 +2334,9 @@ fn effort_auto_fix_target(
 }
 
 /// 自动修正落盘（raw RMW）：改写 `reasoning_effort` + 在 `effort_probe`
-/// 记 `auto_fix` 显式注记（{from, to, at}）。条目按 model_name 精确命中，
-/// 不动兄弟 extras（与 [`write_effort_probe`] 同族写法）。
+/// 记 `auto_fix` 显式注记（{from, to, at}）。条目按 [`entry_index_by_ref`]
+/// 三层命中（BUG-20261221-043 同源收编），不动兄弟 extras（与
+/// [`write_effort_probe`] 同族写法）。
 ///
 /// **前提校验（BUG-20261110-053）**：`from` 来自探测开始时的条目快照，而
 /// 探测（基准 + 7 并发，最长约 60s；启动 sweep 串行多条可达分钟级）期间
@@ -2347,10 +2358,10 @@ pub(crate) fn apply_effort_autofix(
             .get_mut("model_list")
             .and_then(|v| v.as_array_mut())
             .ok_or("config.json has no model_list")?;
-        let entry = list
-            .iter_mut()
-            .find(|m| m.get("model_name").and_then(|v| v.as_str()) == Some(name))
-            .ok_or_else(|| format!("model '{name}' not found"))?;
+        // BUG-20261221-043：同 write_effort_probe——单层匹配漏无别名条目。
+        let idx =
+            entry_index_by_ref(list, name).ok_or_else(|| format!("model '{name}' not found"))?;
+        let entry = &mut list[idx];
         let current = entry
             .get("reasoning_effort")
             .and_then(|v| v.as_str())
@@ -2820,10 +2831,11 @@ pub fn runtime_fill_model_key(
             .get_mut("model_list")
             .and_then(|v| v.as_array_mut())
             .ok_or("config.json has no model_list")?;
-        let entry = list
-            .iter_mut()
-            .find(|m| m.get("model_name").and_then(|v| v.as_str()) == Some(name))
-            .ok_or_else(|| format!("model '{}' not found", name))?;
+        // BUG-20261221-043：单层 model_name 匹配漏无别名条目（提问下发的是
+        // entry_ref_identity=模型串），写回改走 entry_index_by_ref 三层。
+        let idx =
+            entry_index_by_ref(list, name).ok_or_else(|| format!("model '{}' not found", name))?;
+        let entry = &mut list[idx];
         entry["api_key"] = serde_json::Value::String(api_key.to_string());
         Ok(cfg.clone())
     })?;

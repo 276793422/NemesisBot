@@ -1396,10 +1396,16 @@ async fn test_s11b_run_edit_via_editor_env() {
         .unwrap_or_else(|e| e.into_inner());
     let _th = s11b_temp_home_env();
 
-    // 1) EDITOR=hostname（存在、退出 0）→ Configuration saved 分支；
-    //    同时覆盖「配置不存在时先落默认」的分支
+    // 1) EDITOR=自制 .bat（存在、退出 0）→ Configuration saved 分支；
+    //    同时覆盖「配置不存在时先落默认」的分支。（曾用 "hostname"：
+    //    runner PATH 先命中 coreutils 形态时带参 hostname 试改机器名退 1，
+    //    System32 形态退 0——环境脆断 BUG-20261222-015；自制 .bat 桩
+    //    零环境依赖，与 case 3 同型。）
+    let tmp_ok = tempfile::tempdir().unwrap();
+    let ok_bat = tmp_ok.path().join("ok0.bat");
+    std::fs::write(&ok_bat, "@exit /b 0\r\n").unwrap();
     {
-        let _ed = S11bEditorEnv::set("hostname");
+        let _ed = S11bEditorEnv::set(ok_bat.to_str().unwrap());
         run(
             SecurityAction::Config {
                 action: Some(SecurityConfigAction::Edit),
@@ -1412,17 +1418,23 @@ async fn test_s11b_run_edit_via_editor_env() {
         assert!(sec_cfg.exists(), "cmd_edit 先写默认配置再开编辑器");
     }
 
-    // 2) EDITOR=不存在的命令 → Failed to open editor 分支
+    // 2) EDITOR=不存在的命令 → Failed to open editor 分支。
+    //    BUG-20261221-030 起编辑器启动失败/非零退出传播 Err（不再静默退
+    //    0），本用例当时漏同步（case 1 的 hostname 环境红一直挡在此前）。
     {
         let _ed = S11bEditorEnv::set("definitely-missing-editor-s11b");
-        run(
+        let err = run(
             SecurityAction::Config {
                 action: Some(SecurityConfigAction::Edit),
             },
             false,
         )
         .await
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Failed to open editor"),
+            "期望 Failed to open editor 分支，实得: {err}"
+        );
     }
 
     // 3) EDITOR=脚本退出 3 → "Editor exited with status" 分支；顺带覆盖顶层 Edit arm
@@ -1431,7 +1443,11 @@ async fn test_s11b_run_edit_via_editor_env() {
     std::fs::write(&bat, "@exit /b 3\r\n").unwrap();
     {
         let _ed = S11bEditorEnv::set(bat.to_str().unwrap());
-        run(SecurityAction::Edit, false).await.unwrap();
+        let err = run(SecurityAction::Edit, false).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Editor exited with status"),
+            "期望 Editor exited with status 分支，实得: {err}"
+        );
     }
 }
 

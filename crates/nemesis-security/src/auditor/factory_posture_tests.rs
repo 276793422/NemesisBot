@@ -217,6 +217,58 @@ fn m1_residuals_stay_allowed_by_design() {
     }
 }
 
+/// BUG-20261223-036：拼接融合族绕过出厂 ask 规则。`r$(x)m -rf .`/
+/// `${x:-rm} -rf .` 等形态的静态文本不含 `rm` → ask 规则（内容前缀
+/// 匹配）打不中 → 落无规则 allow 出口（exec_unknown_policy=allow）→
+/// 修复前静默放行，真 shell 展开后执行 `rm`（融合语义全形态 sh 实机
+/// 实证）。出口动态展开臂必须与字面 `rm -rf .` 同待遇降级人工卡。
+#[test]
+fn factory_posture_splice_fusion_forms_require_approval() {
+    let auditor = factory_auditor();
+    // 基线：字面形态命中 ask 规则。
+    let (allowed, err, _) = auditor.request_permission(&exec_request("sp0", "rm -rf ."));
+    assert!(!allowed);
+    assert!(
+        err.as_ref().is_some_and(|e| e.contains("rule matched")),
+        "基线必须走 ask 规则命中路径: {err:?}"
+    );
+    // 拼接融合族：全部降级人工卡，reason 带 dyn_expansion_hit 标记。
+    let cases = [
+        "r$(x)m -rf .",       // $() 融合
+        "r`x`m -rf .",        // 反引号融合
+        "r${zzz}m -rf .",     // ${} 未设变量融合
+        "${x:-rm} -rf .",     // 算子缺省词落命令词位
+        "$*rm -rf .",         // 特殊参数融合
+        "$1rm -rf .",         // 位置参数融合
+        "rm -$(x)rf .",       // 旗标位融合
+        "zzz=rm; $zzz -rf .", // 顺序赋值+引用
+        "$(echo rm) -rf .",   // 命令词位替换体
+    ];
+    for (i, cmd) in cases.iter().enumerate() {
+        let (allowed, err, _) =
+            auditor.request_permission(&exec_request(&format!("sp{}", i + 1), cmd));
+        assert!(!allowed, "拼接形态 `{cmd}` 必须降级人工卡: {err:?}");
+        assert!(
+            err.as_ref()
+                .is_some_and(|e| e.contains("dyn_expansion_hit")),
+            "`{cmd}` reason 必须带 dyn_expansion_hit 标记: {err:?}"
+        );
+    }
+    // 零误伤对照：独立论元展开体在出厂姿态照常放行（出口不收论元位）。
+    for (i, cmd) in [
+        "echo $(date)",
+        "cat $(ls -t | head -1)",
+        "echo ${PATH} && ls",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, err, _) =
+            auditor.request_permission(&exec_request(&format!("spb{}", i), cmd));
+        assert!(allowed, "论元展开体 `{cmd}` 不在出口设防面: {err:?}");
+    }
+}
+
 // ---- 审批记忆臂（request_permission_tracked）：载荷二次校验 ----------------
 
 fn bash_memory_rules_hot(

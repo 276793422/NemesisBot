@@ -470,3 +470,47 @@ async fn cron_delete_rejects_reserved_namespace_jobs() {
         "内部作业必须仍在 store"
     );
 }
+
+// --- BUG-20261221-034：调度器未运行的诚实注记 ---
+
+#[test]
+fn deferred_note_zero_when_fire_loop_running() {
+    assert_eq!(
+        super::misc::deferred_effect_note(true, false),
+        "",
+        "gateway 形态（fire loop 在跑）必须零注记——响应字节不变"
+    );
+}
+
+#[test]
+fn deferred_note_deferred_when_persisted_store() {
+    let note = super::misc::deferred_effect_note(false, false);
+    assert!(note.contains("调度器未运行"), "note: {note}");
+    assert!(note.contains("gateway 启动"), "note: {note}");
+    assert!(!note.contains("进程退出"), "note: {note}");
+}
+
+#[test]
+fn deferred_note_ephemeral_when_empty_store() {
+    let note = super::misc::deferred_effect_note(false, true);
+    assert!(note.contains("进程退出即失效"), "note: {note}");
+    assert!(!note.contains("gateway 启动"), "note: {note}");
+}
+
+#[tokio::test]
+async fn cron_create_appends_deferred_note_when_scheduler_idle() {
+    let (tool, svc) = fresh_tool("cron-deferred-note");
+    let out = tool
+        .execute(
+            &serde_json::json!({"action": "create", "at_seconds": 60, "message": "remind"})
+                .to_string(),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+    // fresh_tool 从不 start() → is_running=false；tempdir store 非空 → 延迟臂
+    assert!(out.contains("调度器未运行"), "out: {out}");
+    assert!(out.contains("gateway 启动后接管触发"), "out: {out}");
+    // 任务本身照常入库（注记不改变创建行为）
+    assert_eq!(one_job(&svc).await.schedule.kind, "at");
+}

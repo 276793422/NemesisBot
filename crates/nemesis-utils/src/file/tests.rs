@@ -739,3 +739,54 @@ fn test_repair_torn_tail() {
     assert!(serde_json::from_str::<serde_json::Value>(lines[0]).is_err());
     assert!(serde_json::from_str::<serde_json::Value>(lines[1]).is_ok());
 }
+
+// ===== BUG-20261222-006：decode_jsonl_lines 读侧逐行隔离契约 =====
+
+/// 合法 UTF-8：与 `read_to_string` + 逐行等价（好文件零行为变化），空行
+/// （含 `\r\n` / 纯空白行）不入返回值，非法行数 0。
+#[test]
+fn test_decode_jsonl_lines_valid_utf8() {
+    let (lines, invalid) = decode_jsonl_lines(b"{\"a\":1}\n\r\n{\"b\":2}\n\n   \n");
+    assert_eq!(lines, vec!["{\"a\":1}", "{\"b\":2}"]);
+    assert_eq!(invalid, 0);
+}
+
+/// 撕裂尾劈中多字节字符：完好前缀逐字节保全，坏行降级 U+FFFD 且非法
+/// 行数计 1（只损失该行）。
+#[test]
+fn test_decode_jsonl_lines_torn_multibyte_tail() {
+    let mut bytes = b"{\"a\":1}\n{\"b\":2}\n".to_vec();
+    bytes.extend_from_slice(b"{\"c\":\"\xE5"); // 「好」(E5 A5 BD) 只落了首字节
+    let (lines, invalid) = decode_jsonl_lines(&bytes);
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0], "{\"a\":1}");
+    assert_eq!(lines[1], "{\"b\":2}");
+    assert_eq!(lines[2], "{\"c\":\"\u{FFFD}");
+    assert_eq!(invalid, 1);
+}
+
+/// 整个文件没有一条合法行：逐行全部计入非法行数（调用方按整体失败
+/// 处理），不以「解析出了 N 行」掩盖文件整体损坏。
+#[test]
+fn test_decode_jsonl_lines_all_invalid_counts_every_line() {
+    let (lines, invalid) = decode_jsonl_lines(&[0xFF, 0xFE, 0x00, 0x01, 0xF8]);
+    assert_eq!((lines.len(), invalid), (1, 1));
+
+    let (lines, invalid) = decode_jsonl_lines(b"\xFF\xFE\n\xF8\x00\n");
+    assert_eq!((lines.len(), invalid), (2, 2));
+}
+
+/// 空文件 / 仅空行：零行零非法。
+#[test]
+fn test_decode_jsonl_lines_empty() {
+    assert_eq!(decode_jsonl_lines(b""), (Vec::<String>::new(), 0));
+    assert_eq!(decode_jsonl_lines(b"\n\r\n \n"), (Vec::<String>::new(), 0));
+}
+
+/// CRLF 行尾：行文本不 trim（`\r` 原样保留，调用方留档写回不换形）。
+#[test]
+fn test_decode_jsonl_lines_keeps_line_text_untrimmed() {
+    let (lines, invalid) = decode_jsonl_lines(b"{\"a\":1}\r\n  spaced  \r\n");
+    assert_eq!(lines, vec!["{\"a\":1}\r", "  spaced  \r"]);
+    assert_eq!(invalid, 0);
+}

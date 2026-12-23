@@ -365,6 +365,140 @@ fn external_corrupt_custom_degrades_to_downloaded() {
     assert!(store.list_custom().is_empty());
 }
 
+// ---------------------------------------------------------------------------
+// BUG-20261221-040：写路径（upsert_custom/remove_custom）跨进程热载——
+// 读路径有指纹热载（20261214-001），写路径漏接：陈旧内存层合并整体覆盖
+// 落盘，把外部写者（CLI 独立进程）刚写的条目静默抹掉 / 刚删的条目复活。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn upsert_custom_reloads_external_writes_before_merge() {
+    let (dir, store) = fresh_store("writereload-upsert");
+    // 实例 1 写入 A（内存层 = [A]）。
+    store.upsert_custom(entry("m-a", 1.0, 1.0)).unwrap();
+    // 确定性 mtime（BUG-20261215-008 同款收编，BUG-20261222-021）：热载闸
+    // 是 mtime 指纹比对，Windows 相邻双写可同系统时间粒度 → 外部直写
+    // mtime 与 priming 写相等 = 指纹「未变」= 热载不触发（CI 实证 shards
+    // 6/8/9 同红）。回拨基线文件 mtime 拉开差值，外部写 mtime 必异于缓存。
+    {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(super::CUSTOM_FILE))
+            .expect("open baseline for mtime backdate");
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .expect("backdate baseline mtime");
+    }
+    // 后半步（BUG-20261222-022）：回拨值必须经读路径播进缓存指纹——只回拨
+    // 不重载时缓存仍是 priming 写的真实 mtime，外部写重新戳的「现在」与之
+    // 同 tick 照样漏闸（首修漏此半步，CI 51106760463 复红实证）。
+    assert_eq!(store.list_custom().len(), 1, "回拨重载不改内存内容");
+    // 模拟 CLI 独立进程直写盘（实例 1 不经内存 API）：文件 = [A, B]。
+    let external = vec![entry("m-a", 1.0, 1.0), entry("m-b", 2.0, 2.0)];
+    std::fs::write(
+        dir.join(super::CUSTOM_FILE),
+        serde_json::to_string(&external).unwrap(),
+    )
+    .unwrap();
+    // 实例 1 upsert C：无修复时以陈旧内存 [A] 合并 → 落盘 [A, C]，B 静默
+    // 消失；修复后写前热载看到 [A, B] → 落盘 [A, B, C]。
+    store.upsert_custom(entry("m-c", 3.0, 3.0)).unwrap();
+    let listed = store.list_custom();
+    let ids: Vec<&str> = listed.iter().map(|p| p.model_id.as_str()).collect();
+    assert!(ids.contains(&"m-a"), "A 必须存活: {ids:?}");
+    assert!(
+        ids.contains(&"m-b"),
+        "外部写入的 B 不得被陈旧合并抹掉: {ids:?}"
+    );
+    assert!(ids.contains(&"m-c"), "C 必须落盘: {ids:?}");
+}
+
+#[test]
+fn remove_custom_reloads_external_writes_no_resurrection() {
+    let (dir, store) = fresh_store("writereload-remove");
+    store.upsert_custom(entry("m-a", 1.0, 1.0)).unwrap();
+    store.upsert_custom(entry("m-b", 2.0, 2.0)).unwrap();
+    // 确定性 mtime（BUG-20261215-008 同款收编，BUG-20261222-021）：回拨
+    // 基线 mtime，外部直写必异于热载闸缓存指纹（Windows 同 tick 详见
+    // upsert 用例注释）。
+    {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(super::CUSTOM_FILE))
+            .expect("open baseline for mtime backdate");
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .expect("backdate baseline mtime");
+    }
+    // 后半步（BUG-20261222-022）：回拨值经读路径播进缓存指纹（详见 upsert
+    // 用例注释）。
+    assert_eq!(store.list_custom().len(), 2, "回拨重载不改内存内容");
+    // 外部（CLI）删掉 m-a：文件 = [m-b]。
+    let external = vec![entry("m-b", 2.0, 2.0)];
+    std::fs::write(
+        dir.join(super::CUSTOM_FILE),
+        serde_json::to_string(&external).unwrap(),
+    )
+    .unwrap();
+    // 实例 1 remove m-b：无修复时以陈旧内存 [A, B] 过滤 → 落盘 [A]，
+    // 外部删除被复活；修复后写前热载看到 [B] → 落盘空。
+    assert!(store.remove_custom("m-b").unwrap());
+    assert!(
+        store.list_custom().is_empty(),
+        "外部已删的 m-a 不得被陈旧合并复活: {:?}",
+        store.list_custom()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261221-055：replace_downloaded 写前跨进程热载（BUG-20261221-040
+// 同族收编）——rebuild 保留内存 custom 层；外部写者（CLI 独立进程）直写
+// pricing_custom.json 后，陈旧 custom 随 rebuild 进内存，且紧随的
+// refresh_fingerprint 把外部写后的盘面指纹钉成「已同步」，读路径指纹恒等
+// 永不热载 → 外部条目对常驻实例隐身（盘上数据完好但查表/列表看不到），
+// 直到下次外部写才自愈。写前与读路径/同族写路径同源重载。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn replace_downloaded_reloads_external_custom_writes() {
+    let (dir, store) = fresh_store("writereload-replace");
+    store.upsert_custom(entry("m-a", 1.0, 1.0)).unwrap();
+    // 确定性 mtime（BUG-20261215-008 同款收编，BUG-20261222-021）：回拨
+    // 基线 mtime，外部直写必异于热载闸缓存指纹（Windows 同 tick 详见
+    // upsert 用例注释）。
+    {
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(super::CUSTOM_FILE))
+            .expect("open baseline for mtime backdate");
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .expect("backdate baseline mtime");
+    }
+    // 后半步（BUG-20261222-022）：回拨值经读路径播进缓存指纹（详见 upsert
+    // 用例注释）。
+    assert_eq!(store.list_custom().len(), 1, "回拨重载不改内存内容");
+    // 模拟 CLI 独立进程直写盘（store 不经内存 API）：文件 = [A, B]。
+    let external = vec![entry("m-a", 1.0, 1.0), entry("m-b", 2.0, 2.0)];
+    std::fs::write(
+        dir.join(super::CUSTOM_FILE),
+        serde_json::to_string(&external).unwrap(),
+    )
+    .unwrap();
+    // 实例 1 replace_downloaded：无修复时 rebuild 保留陈旧内存 [A] 且
+    // refresh_fingerprint 毒化指纹（读路径永不自愈）→ B 隐身；修复后写前
+    // 热载看到 [A, B] → rebuild 保留 [A, B]。
+    store
+        .replace_downloaded(vec![entry("dl-1", 5.0, 5.0)], Default::default())
+        .unwrap();
+    let listed = store.list_custom();
+    let ids: Vec<&str> = listed.iter().map(|p| p.model_id.as_str()).collect();
+    assert!(ids.contains(&"m-a"), "A 必须存活: {ids:?}");
+    assert!(
+        ids.contains(&"m-b"),
+        "外部写入的 B 不得因指纹毒化隐身: {ids:?}"
+    );
+    // 下载层照常落位（本调用主语义不回归）。
+    assert_eq!(store.lookup("dl-1").unwrap().input_cost_per_million, 5.0);
+}
+
 // BUG-20261214-001 第二张脸：条目侧裸尾段匹配——CLI/WSAPI 用户按配置名
 // （provider/model）加的自定义条目，要能被裸名运行时模型命中；反向
 // （条目裸名、查询带前缀）同样命中（对齐内嵌表查询侧语义）。

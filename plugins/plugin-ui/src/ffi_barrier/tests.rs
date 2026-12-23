@@ -349,3 +349,125 @@ fn every_export_is_behind_panic_barrier() {
         &[("tray.rs", "plugin_tray_init")],
     );
 }
+
+// ---- 框架注册回调闭包完备性（BUG-20261222-001） -----------------------------
+
+/// 窗口后端框架注册闭包完备性：wry/tao/gtk 回调蹦床同穿 FFI 边界（蹦床是
+/// extern "C"/"system" fn，闭包内 panic 在蹦床边界 abort 宿主——导出壳的
+/// 屏障拦不到，蹦床先死）。锁形态：按注册关键词出现位置切区域，每个区域
+/// 必须出现对应 `barrier("<位点>"`；位点名与出现次数 = 阳性对照（多注册/
+/// 少屏障即红）。
+///
+/// 局限（诚实）：注册 API 无统一签名语法，「清单外新关键词」的注册抓不到
+/// ——新增框架注册回调时必须登记进 SITES（与导出锁的签名语法互补）。
+/// 单关键词注册位点：(注册关键词, 按出现序的 barrier 位点名)
+type KwSites = (&'static str, &'static [&'static str]);
+/// 每文件位点：(文件, 关键词表, 文件内其余合法 barrier 名（导出壳等）)
+type FileSites = (&'static str, &'static [KwSites], &'static [&'static str]);
+
+#[test]
+fn framework_callback_closures_behind_barrier() {
+    const SITES: [FileSites; 3] = [
+        (
+            "window.rs",
+            &[
+                (
+                    "with_navigation_handler",
+                    &["win nav dashboard", "win nav approval"],
+                ),
+                (
+                    "with_asynchronous_custom_protocol",
+                    &["win custom protocol"],
+                ),
+                // 带点形态：避免命中 use tao::platform::run_return:: 导入行
+                (".run_return(", &["win event loop"]),
+            ],
+            &[],
+        ),
+        (
+            "window_gtk.rs",
+            &[
+                ("connect_delete_event", &["gtk delete_event"]),
+                ("timeout_add_local", &["gtk tick"]),
+                ("register_uri_scheme", &["gtk uri_scheme"]),
+                ("connect_decide_policy", &["gtk decide_policy"]),
+            ],
+            &[],
+        ),
+        (
+            "tray.rs",
+            &[("connect_activate", &["tray menu_click"])],
+            // 导出壳屏障（导出锁另有签名级检查，此处只参与位点计数口径）
+            &["plugin_tray_create_indicator", "plugin_tray_destroy"],
+        ),
+    ];
+    let sources: std::collections::HashMap<_, _> = crate_sources().into_iter().collect();
+    for (file, keywords, other_barrier_names) in SITES {
+        let text = sources
+            .get(file)
+            .unwrap_or_else(|| panic!("缺源文件 {file}"));
+
+        // 全文件 barrier 位点名集合 = 闭包位点 ∪ 其余合法名（阳性对照：
+        // 孤儿屏障/漏屏障/改名漂移都红）
+        let mut found_names: Vec<&str> = Vec::new();
+        let mut from = 0usize;
+        while let Some(rel) = text[from..].find("barrier(\"") {
+            let start = from + rel + "barrier(\"".len();
+            let end = text[start..]
+                .find('"')
+                .unwrap_or_else(|| panic!("{file} barrier 位点名未闭合"));
+            found_names.push(&text[start..start + end]);
+            from = start + end;
+        }
+        let mut expected_names: Vec<&str> = keywords
+            .iter()
+            .flat_map(|(_, s)| s.iter().copied())
+            .chain(other_barrier_names.iter().copied())
+            .collect();
+        expected_names.sort_unstable();
+        found_names.sort_unstable();
+        assert_eq!(
+            found_names, expected_names,
+            "{file} 的 barrier 位点名漂移：新增框架回调必须包屏障并登记，删除同步销项"
+        );
+
+        // 每个关键词：出现次数 = 位点数；每次出现的区域（本出现 → 下一标记）
+        // 必须含对应位点名
+        let mut all_marks: Vec<usize> = Vec::new();
+        for (kw, _) in keywords {
+            let mut from = 0usize;
+            while let Some(rel) = text[from..].find(kw) {
+                all_marks.push(from + rel);
+                from += rel + kw.len();
+            }
+        }
+        all_marks.sort_unstable();
+        for (kw, sites) in keywords {
+            let mut from = 0usize;
+            for (idx, site) in sites.iter().enumerate() {
+                let rel = text[from..]
+                    .find(kw)
+                    .unwrap_or_else(|| panic!("{file} 的 {kw} 出现次数少于位点清单"));
+                let pos = from + rel;
+                let region_end = all_marks
+                    .iter()
+                    .find(|&&m| m > pos)
+                    .copied()
+                    .unwrap_or(text.len());
+                assert!(
+                    text[pos..region_end].contains(&format!("barrier(\"{site}\"")),
+                    "{file} 的 {kw} 注册闭包（第 {} 处）必须包屏障 barrier(\"{site}\", …)",
+                    idx + 1
+                );
+                from = pos + kw.len();
+            }
+            let count = text.matches(kw).count();
+            assert_eq!(
+                count,
+                sites.len(),
+                "{file} 的 {kw} 出现 {count} 次、位点清单 {} 条——注册面漂移",
+                sites.len()
+            );
+        }
+    }
+}

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use super::{
     MigrateCommitDeps, handle_migrate_commit, journal_exists, journal_path, landing_files_dir,
     migrate_staging_root, migrate_task_id, rewrite_record_for_target, sweep_migrating,
-    tombstone_exists, tombstone_path, validate_migrate_agent_id,
+    tombstone_exists, tombstone_path, validate_migrate_agent_id, write_journal, write_tombstone,
 };
 use nemesis_taskstore::agents::{kind as agent_kind, status as agent_status};
 use nemesis_taskstore::{AgentRecord, SqliteAgentsStore, TaskDb};
@@ -1190,4 +1190,39 @@ fn import_into_vault_blocks_while_shared_vault_io_lock_held() {
     if needs_pw {
         unsafe { std::env::remove_var("NEMESISBOT_VAULT_PASSPHRASE") };
     }
+}
+
+// ---------------------------------------------------------------------------
+// 墓碑/意图日志原子写回归（BUG-20261223-027）：落盘可解析 + 零 `.tmp-` 残留
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tombstone_and_journal_atomic_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // 墓碑：迁移去重权威——写入后存在 + 可解析（含目标节点）。
+    let tp = write_tombstone(&ws, AGENT_ID, "node-remote").unwrap();
+    assert!(tombstone_exists(&ws, AGENT_ID));
+    let body = std::fs::read_to_string(&tp).unwrap();
+    assert!(body.contains("node-remote"), "墓碑缺目标节点: {body}");
+
+    // 意图日志：复核面证据——写入后存在 + journal_path 命中同一文件。
+    write_journal(&ws, AGENT_ID, "node-remote").unwrap();
+    assert!(journal_exists(&ws, AGENT_ID));
+    let jp = journal_path(&ws, AGENT_ID);
+    let jbody = std::fs::read_to_string(&jp).unwrap();
+    assert!(jbody.contains("node-remote"), "意图日志缺目标节点: {jbody}");
+
+    // 原子写成功路径零 `.tmp-` 残留（tmp+rename，失败自清理）。
+    let leftovers: Vec<_> = std::fs::read_dir(ws.join("agents"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "原子写不得残留临时文件: {leftovers:?}"
+    );
 }

@@ -318,3 +318,131 @@ fn sync_arp_noop_when_uninstaller_missing() -> Result<()> {
     assert!(cleanup.is_ok());
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261221-056：桌面快捷方式恒落 legacy %USERPROFILE%\Desktop，错过
+// OneDrive 桌面备份/KFM 重定向（User Shell Folders Desktop 写重定向值）。
+// 桌面目录解析改注册表优先 + legacy 回落，决策面纯函数 + 注册表读数注入
+// 形态双测试。
+// ---------------------------------------------------------------------------
+
+/// 决策表：重定向值完整展开采用；未知变量/缺席/空白回落 legacy。
+#[test]
+fn desktop_dir_prefers_shell_folders_redirect() {
+    use std::path::PathBuf;
+    let vars = |name: &str| -> Option<String> {
+        match name {
+            "USERPROFILE" => Some(r"C:\Users\u".to_string()),
+            "OneDrive" => Some(r"C:\Users\u\OneDrive".to_string()),
+            _ => None,
+        }
+    };
+    let dir = nemesis_sysint::windows::desktop_dir_from;
+    // OneDrive KFM 重定向标准形态（%USERPROFILE% 下的 OneDrive\Desktop）。
+    assert_eq!(
+        dir(
+            r"C:\Users\u",
+            Some(r"%USERPROFILE%\OneDrive\Desktop"),
+            &vars
+        ),
+        PathBuf::from(r"C:\Users\u\OneDrive\Desktop")
+    );
+    // 独立 %OneDrive% 变量形态。
+    assert_eq!(
+        dir(r"C:\Users\u", Some(r"%OneDrive%\Desktop"), &vars),
+        PathBuf::from(r"C:\Users\u\OneDrive\Desktop")
+    );
+    // 未重定向出厂值（%USERPROFILE%\Desktop）→ 展开后同 legacy 位。
+    assert_eq!(
+        dir(r"C:\Users\u", Some(r"%USERPROFILE%\Desktop"), &vars),
+        PathBuf::from(r"C:\Users\u\Desktop")
+    );
+    // REG_SZ 绝对路径形态（无 %）→ 原样采用。
+    assert_eq!(
+        dir(r"C:\Users\u", Some(r"D:\MyDesktop"), &vars),
+        PathBuf::from(r"D:\MyDesktop")
+    );
+    // 重定向值引用缺席变量（如 %OneDrive% 无值）→ legacy 回落。
+    assert_eq!(
+        dir(r"C:\Users\u", Some(r"%Broken%\Desktop"), &vars),
+        PathBuf::from(r"C:\Users\u\Desktop")
+    );
+    // 值缺席 / 空白值 → legacy 回落。
+    assert_eq!(
+        dir(r"C:\Users\u", None, &vars),
+        PathBuf::from(r"C:\Users\u\Desktop")
+    );
+    assert_eq!(
+        dir(r"C:\Users\u", Some("   "), &vars),
+        PathBuf::from(r"C:\Users\u\Desktop")
+    );
+}
+
+/// 展开器语义 + 注册表读数注入形态（测试键 ExpandSz 原样读出未展开串，
+/// 用后即清）。
+#[test]
+fn expand_and_shell_folders_read_at_roundtrip() -> Result<()> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, REG_EXPAND_SZ, REG_SZ};
+
+    // winreg 0.55 RegValue 是 {bytes, vtype} 结构体：手工编码 UTF-16LE。
+    let mk_value = |s: &str, vtype: winreg::enums::RegType| -> winreg::RegValue {
+        winreg::RegValue {
+            bytes: s.encode_utf16().flat_map(|w| w.to_le_bytes()).collect(),
+            vtype,
+        }
+    };
+
+    // 展开器：常规 / 未知变量 None / 无闭合 % None / 无 % 原样。
+    let vars = |name: &str| -> Option<String> {
+        if name == "USERPROFILE" {
+            Some(r"C:\Users\u".to_string())
+        } else {
+            None
+        }
+    };
+    assert_eq!(
+        nemesis_sysint::windows::expand_reg_expand_sz(r"%USERPROFILE%\Desktop", &vars).as_deref(),
+        Some(r"C:\Users\u\Desktop")
+    );
+    assert!(
+        nemesis_sysint::windows::expand_reg_expand_sz(r"%Broken%\Desktop", &vars).is_none(),
+        "未知变量必须整体展不开（回落）"
+    );
+    assert!(
+        nemesis_sysint::windows::expand_reg_expand_sz(r"%USERPROFILE\Desktop", &vars).is_none(),
+        "无闭合 % 必须展不开"
+    );
+    assert_eq!(
+        nemesis_sysint::windows::expand_reg_expand_sz("plain", &vars).as_deref(),
+        Some("plain")
+    );
+
+    // 注册表读数：测试键 ExpandSz/Sz 原样读出（未展开），用后即清。
+    let pid = std::process::id();
+    let key_path = format!(r"Software\NemesisBotSysintTest_{pid}\UserShellFolders");
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu.create_subkey(&key_path)?;
+    key.set_raw_value(
+        "Desktop",
+        &mk_value(r"%USERPROFILE%\OneDrive\Desktop", REG_EXPAND_SZ),
+    )?;
+    assert_eq!(
+        nemesis_sysint::windows::read_shell_folders_desktop_at(&key_path).as_deref(),
+        Some(r"%USERPROFILE%\OneDrive\Desktop"),
+        "ExpandSz 必须读回原始未展开形态"
+    );
+    key.set_raw_value("Desktop", &mk_value(r"D:\MyDesktop", REG_SZ))?;
+    assert_eq!(
+        nemesis_sysint::windows::read_shell_folders_desktop_at(&key_path).as_deref(),
+        Some(r"D:\MyDesktop")
+    );
+
+    // 清理 + 缺席 = None。
+    hkcu.delete_subkey_all(&key_path)?;
+    assert!(
+        nemesis_sysint::windows::read_shell_folders_desktop_at(&key_path).is_none(),
+        "键摘除后读数必须 None"
+    );
+    Ok(())
+}

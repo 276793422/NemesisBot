@@ -1175,10 +1175,25 @@ pub(crate) fn parse_name_status_z(raw: &str) -> Vec<GitChange> {
     out
 }
 
+/// git spawn 单一出口（BUG-20261223-021）：release gateway 是 windows 子
+/// 系统进程（无 console），git 每次 spawn 默认分配新可见 console——桌面黑窗
+/// 闪烁 + conhost 创建 ~200ms/spawn 纯开销（tiangong 锚点双 spawn 实测
+/// ~450ms）。CREATE_NO_WINDOW 只压 console 分配，piped IO 不受影响。
+/// （main.rs 顶部纪律：生产路径 spawn 一律 CREATE_NO_WINDOW）
+fn git_command(cwd: &Path, args: &[&str]) -> std::process::Command {
+    let mut c = std::process::Command::new("git");
+    c.args(args).current_dir(cwd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new("git")
-        .args(args)
-        .current_dir(cwd)
+    let out = git_command(cwd, args)
         .output()
         .map_err(|e| format!("git {} 调用失败: {e}", args.join(" ")))?;
     if !out.status.success() {
@@ -1208,9 +1223,7 @@ fn git_head(code_root: &Path) -> Result<String, String> {
 /// anchored commit 是否在当前历史（漂移防御；退出码 1 = 不是祖先，
 /// 其他非零 = 调用本身失败——bad object 等诚实上抛，不归入漂移）。
 fn git_is_ancestor(code_root: &Path, base: &str) -> Result<bool, String> {
-    let out = std::process::Command::new("git")
-        .args(["merge-base", "--is-ancestor", base, "HEAD"])
-        .current_dir(code_root)
+    let out = git_command(code_root, &["merge-base", "--is-ancestor", base, "HEAD"])
         .output()
         .map_err(|e| format!("git merge-base 调用失败: {e}"))?;
     if out.status.success() {

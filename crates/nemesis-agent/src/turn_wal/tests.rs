@@ -298,18 +298,30 @@ async fn rotation_failure_does_not_kill_wal_or_drop_lines() {
 
 #[test]
 fn irreversible_call_predicate_narrow_list() {
-    // 清单四工具 + git push 嗅探命中。
+    // 清单四工具命中（BUG-20261223-038：git 臂删除——GitTool 自 D1 起
+    // 刻意不暴露 push（push 走 exec），真 push 面经 exec 落默认臂的既有
+    // 从窄决策；原 git 臂对本地操作（stash push / message 含 push 字样）
+    // 纯假阳性，误伤自动续轮）。
     assert!(is_irreversible_call("cluster_rpc", "{}"));
     assert!(is_irreversible_call("message", "{}"));
     assert!(is_irreversible_call("connector_invoke", "{}"));
     assert!(is_irreversible_call("mcp_call", "{}"));
-    assert!(is_irreversible_call(
+    // git 本地操作不命中（checkpoint 兜底，可安全续轮）——含真实 schema
+    // 形态下含 "push" 字样的两类假阳性前形态（stash push op / commit
+    // message 恰含 push 词）。
+    assert!(!is_irreversible_call(
         "git",
-        r#"{"args":"push origin main"}"#
+        r#"{"action":"stash","args":"push"}"#
     ));
-    // git 本地操作不命中（checkpoint 兜底，可安全续轮）。
-    assert!(!is_irreversible_call("git", r#"{"args":"commit -m x"}"#));
-    assert!(!is_irreversible_call("git", r#"{"args":"status"}"#));
+    assert!(!is_irreversible_call(
+        "git",
+        r#"{"action":"commit","message":"fix push notifications"}"#
+    ));
+    assert!(!is_irreversible_call(
+        "git",
+        r#"{"action":"commit","message":"wip"}"#
+    ));
+    assert!(!is_irreversible_call("git", r#"{"action":"status"}"#));
     // 本地写/读族不命中——误伤会把可自动续轮的会话推进人工队列。
     assert!(!is_irreversible_call("write_file", "{}"));
     assert!(!is_irreversible_call("exec", "curl https://x"));
@@ -363,27 +375,46 @@ async fn irreversible_admitted_only_still_resumes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// git 差分：push 断头 → unknown 不续轮；本地 git 断头 → 正常续轮。
+/// git 差分（BUG-20261223-038 后语义）：GitTool 本地动作全集（含 args/
+/// message 恰含 "push" 字样的两类）断头 → 一律续轮，零 unknown。
+/// （原 git_push_vs_local_git_split 的 push→unknown 分支针对 CLI 包装
+/// 形态 `{"args":"push origin main"}`——GitTool schema 从未产出过该形态，
+/// D1 起 push 即不可达、走 exec。）
 #[tokio::test]
-async fn git_push_vs_local_git_split() {
+async fn git_local_ops_with_push_word_all_resume() {
     let dir = tmp_dir("git-split");
     let wal = TurnWal::open(&dir).expect("open");
-    let mut push = call("push");
-    push.tool = "git".into();
-    push.call_id = "call-git-push".into();
-    wal.log(&push, STATE_STARTED, r#"{"args":"push origin main"}"#, None);
-    let mut local = call("local");
-    local.tool = "git".into();
-    local.call_id = "call-git-local".into();
-    wal.log(&local, STATE_STARTED, r#"{"args":"commit -m wip"}"#, None);
+    let mut stash = call("stash-push");
+    stash.tool = "git".into();
+    stash.call_id = "call-git-stash".into();
+    wal.log(
+        &stash,
+        STATE_STARTED,
+        r#"{"action":"stash","args":"push"}"#,
+        None,
+    );
+    let mut commit = call("commit");
+    commit.tool = "git".into();
+    commit.call_id = "call-git-commit".into();
+    wal.log(
+        &commit,
+        STATE_STARTED,
+        r#"{"action":"commit","message":"fix push notifications"}"#,
+        None,
+    );
 
     let candidates = wal.recover_and_finalize();
-    assert_eq!(candidates.len(), 1, "本地 git 断头应续轮: {candidates:?}");
-    assert_eq!(candidates[0].record.call_id, "call-git-local");
+    assert_eq!(
+        candidates.len(),
+        2,
+        "git 本地动作断头应全部续轮: {candidates:?}"
+    );
     let lines = read_lines(wal.path());
     let unknowns: Vec<_> = lines.iter().filter(|l| l.state == STATE_UNKNOWN).collect();
-    assert_eq!(unknowns.len(), 1, "push 断头应恰一行 unknown");
-    assert_eq!(unknowns[0].call_id, "call-git-push");
+    assert!(
+        unknowns.is_empty(),
+        "git 本地动作不得标 unknown: {unknowns:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

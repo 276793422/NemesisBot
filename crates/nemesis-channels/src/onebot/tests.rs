@@ -310,3 +310,53 @@ fn test_peer_routing_metadata() {
     assert_eq!(m3.get("peer_kind").unwrap(), "direct");
     assert_eq!(m3.get("peer_id").unwrap(), "u7");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261221-051：API 应答判定（此前 echo 应答帧整帧丢弃，send 写完
+// socket 即 Ok，实现合失败伪装成功）。judge_api_response 纯函数单测。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bug051_judge_api_response_retcode_semantics() {
+    // retcode 0 = 成功
+    assert!(
+        OneBotChannel::judge_api_response(serde_json::json!({
+            "echo": "e1", "status": "ok", "retcode": 0, "data": {}
+        }))
+        .is_ok()
+    );
+
+    // retcode 1 / status=async = 异步受理（成功语义）
+    assert!(
+        OneBotChannel::judge_api_response(serde_json::json!({
+            "echo": "e2", "status": "async", "retcode": 1
+        }))
+        .is_ok()
+    );
+
+    // retcode 非 0/1 = 失败（OneBot v11 failed 族）
+    let err = OneBotChannel::judge_api_response(serde_json::json!({
+        "echo": "e3", "status": "failed", "retcode": 1404, "wording": "invalid params"
+    }))
+    .expect_err("retcode=1404 必须判失败");
+    assert!(
+        format!("{err}").contains("1404"),
+        "错误信息必须带 retcode: {err}"
+    );
+    assert!(format!("{err}").contains("invalid params"));
+
+    // retcode 缺席：status=ok/async 兜底成功；其余判失败
+    assert!(
+        OneBotChannel::judge_api_response(serde_json::json!({
+            "echo": "e4", "status": "ok"
+        }))
+        .is_ok()
+    );
+    assert!(
+        OneBotChannel::judge_api_response(serde_json::json!({
+            "echo": "e5"
+        }))
+        .is_err(),
+        "retcode 与 status 双缺 = 判失败，不赌"
+    );
+}

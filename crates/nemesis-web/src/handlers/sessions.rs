@@ -1666,7 +1666,9 @@ pub fn spawn_snooze_sweeper(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
-        interval.tick().await; // 首 tick 立即返回（启动期无需抢跑，10s 内兜住）
+        interval.tick().await; // 首 tick 立即返回（启动期无需抢跑——A3 孤儿
+        // 已在装配期 drain_orphan_a3_once 抢跑扫过（BUG-20261223-032），
+        // pending 族 append 模型无覆写丢失面；本循环 +10s 首拍只是稳态兜底）
         loop {
             // 前置取消检查：收口语义优先于最后一拍工作量（预取消形态
             // wake/drain 都不跑）。
@@ -1957,6 +1959,19 @@ pub(crate) fn drain_orphan_notice_stashes() {
             );
         }
     }
+}
+
+/// A3 两族孤儿补投的一次性装配期入口（BUG-20261223-032）：gateway 在
+/// init_services（通道/web/cron 三个 Instruction 流量源启动）之前调用——
+/// sweeper 首个工作拍在 spawn+10s，且 cron arm 早于 hydrate 的旧时序下，
+/// 窗口内任何 admission 突变的镜像全量写穿（新指令入队覆写孤儿行 /
+/// notice stash 把 iqueue 侧写空删除）会把未 hydrate 的孤儿行静默吞掉，
+/// 违反「不丢为优先不变量」。装配期先扫一轮：此刻 hook/探针已在位、
+/// reinject 通道有界缓冲（空载必成功），hydrate 语义与 sweeper 完全同源
+/// （loop 缺席臂照常写回下轮重试）。pub：gateway 装配（gateway.rs）消费。
+pub fn drain_orphan_a3_once() {
+    drain_orphan_instruction_queues();
+    drain_orphan_notice_stashes();
 }
 
 /// 扫描到期暂停项并执行唤醒，返回唤醒数（pub(crate) 供测试直调）。

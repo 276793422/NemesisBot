@@ -1558,9 +1558,20 @@ fn close_temp_with_retry(tmp: tempfile::TempDir, eval_box_root: &Path) {
     }
 }
 
+/// SbieIni spawn 单一出口（BUG-20261223-025）：SbieIni.exe 是 console 子系统
+/// 程序，release 镜像（无 console）下默认每次 spawn 新分配可见控制台窗口。
+#[cfg(target_os = "windows")]
+fn sbieini_cmd(sbieini: &Path) -> Command {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new(sbieini);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 #[cfg(target_os = "windows")]
 fn sbieini_set(sbieini: &Path, section: &str, key: &str, value: &str) -> Result<()> {
-    let out = Command::new(sbieini)
+    let out = sbieini_cmd(sbieini)
         .args(["set", section, key, value])
         .output()
         .with_context(|| format!("run SbieIni set {section}.{key}"))?;
@@ -1575,7 +1586,7 @@ fn sbieini_set(sbieini: &Path, section: &str, key: &str, value: &str) -> Result<
 /// 只有 append 产出 Sandboxie 认的普通多行 `key=value`（2026-08-18 实测）。
 #[cfg(target_os = "windows")]
 fn sbieini_append(sbieini: &Path, section: &str, key: &str, value: &str) -> Result<()> {
-    let out = Command::new(sbieini)
+    let out = sbieini_cmd(sbieini)
         .args(["append", section, key, value])
         .output()
         .with_context(|| format!("run SbieIni append {section}.{key}"))?;

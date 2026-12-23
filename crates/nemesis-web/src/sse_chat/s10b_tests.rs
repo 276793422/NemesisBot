@@ -335,3 +335,131 @@ async fn estop_engaged_freezes_bare_stream_lane() {
         "fell through to provider arm, body: {body}"
     );
 }
+
+// BUG-20261221-039：流式不被该 provider 支持 → 回落非流式合成 SSE -------
+
+/// 无 `chat_stream` 覆写的 provider（codex/CLI 型 lane 同形态——走 trait
+/// 缺省实现，首帧恒 Err "not implemented"）。`chat()` 回固定完整回复。
+struct NoStreamOverride {
+    chat_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl nemesis_providers::router::LLMProvider for NoStreamOverride {
+    async fn chat(
+        &self,
+        _messages: &[nemesis_providers::types::Message],
+        _tools: &[nemesis_providers::types::ToolDefinition],
+        _model: &str,
+        _options: &nemesis_providers::types::ChatOptions,
+    ) -> Result<nemesis_providers::types::LLMResponse, FailoverError> {
+        self.chat_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(nemesis_providers::types::LLMResponse {
+            content: "完整回复".to_string(),
+            tool_calls: vec![],
+            finish_reason: "stop".to_string(),
+            usage: Some(nemesis_providers::types::UsageInfo {
+                prompt_tokens: 3,
+                completion_tokens: 7,
+                total_tokens: 10,
+                ..Default::default()
+            }),
+            reasoning_content: None,
+            extra: HashMap::new(),
+            raw_request_body: None,
+            raw_response_body: None,
+        })
+    }
+
+    fn name(&self) -> &str {
+        "no-stream-override"
+    }
+
+    fn default_model(&self) -> &str {
+        "nso-m"
+    }
+
+    // 刻意不覆写 chat_stream —— trait 缺省首帧报 "not implemented"。
+}
+
+#[tokio::test]
+async fn stream_unsupported_provider_falls_back_to_non_stream_sse() {
+    let provider = Arc::new(NoStreamOverride {
+        chat_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let body = post_stream(
+        make_state(Some(provider.clone()), None),
+        serde_json::json!({ "messages": [{ "role": "user", "content": "hi" }] }),
+    )
+    .await;
+
+    assert!(
+        !body.contains("event: error"),
+        "本地能力缺口不得伪装成上游错误: {body}"
+    );
+    assert!(
+        !body.contains("not implemented"),
+        "trait 缺省错误文案不得透传给客户端: {body}"
+    );
+    assert!(
+        body.contains("\"delta\":\"完整回复\""),
+        "非流式回复必须合成 chunk 帧: {body}"
+    );
+    assert!(
+        body.contains("\"finish_reason\":\"stop\""),
+        "finish_reason 必须随终帧透传: {body}"
+    );
+    assert!(
+        body.contains("\"total_tokens\":10"),
+        "usage 必须随终帧透传: {body}"
+    );
+    assert!(
+        body.contains("event: done") && body.contains("data: [DONE]"),
+        "流必须以 done/[DONE] 收口: {body}"
+    );
+    assert_eq!(
+        provider
+            .chat_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "回落必须恰好走一次非流式 chat()"
+    );
+}
+
+#[tokio::test]
+async fn unsupported_error_after_forwarded_deltas_does_not_fallback() {
+    // 极性红证：已转发任何字节后，即使错误文本含 "not implemented"
+    // （子串判定可命中上游真实错误），也绝不回落——合成全量会与已收
+    // chunk 重复。走普通 error 臂（retained_partial 形态）。
+    let state = make_state(
+        Some(Arc::new(ScriptedStream {
+            script: vec![
+                delta_chunk("前缀"),
+                Err(FailoverError::Unknown {
+                    provider: "scripted".to_string(),
+                    message: "upstream said: not implemented today".to_string(),
+                }),
+            ],
+        })),
+        None,
+    );
+    let body = post_stream(
+        state,
+        serde_json::json!({ "messages": [{ "role": "user", "content": "hi" }] }),
+    )
+    .await;
+
+    assert!(
+        body.contains("event: error"),
+        "已转发后必须走 error 臂: {body}"
+    );
+    assert!(
+        body.contains("\"retained_partial\":\"前缀\""),
+        "已转发增量进 retained_partial（不重复投递）: {body}"
+    );
+    assert!(
+        body.matches("\"delta\":\"完整回复\"").count() == 0 && !body.contains("完整回复"),
+        "已转发后绝不合成全量回复: {body}"
+    );
+}

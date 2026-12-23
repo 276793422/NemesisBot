@@ -660,6 +660,155 @@ fn download_file_resume_server_ignores_range_falls_back_to_full() {
     });
 }
 
+// ---------------------------------------------------------------------------
+// 下载帽家族三闸（BUG-20261221-059）——裸 TCP 假镜像：wiremock 的
+// Content-Length 与 body 绑定重算，谎报 CL / 无 CL 流必须裸 TCP 手写响应。
+// ---------------------------------------------------------------------------
+
+/// 裸 TCP 假镜像：HEAD/GET 分流，响应字面量手写（CL 谎报自由）。
+/// 每连接读一条请求（到 \r\n\r\n），按 method 回对应响应后关连接；
+/// 两连接服务完即退出 accept 循环。
+fn serve_raw_mirror(head_resp: String, get_resp: String) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let mut remaining = [("HEAD", head_resp), ("GET", get_resp)];
+        let mut served = 0usize;
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            // 读到请求头结束（\r\n\r\n）再分流（单包可靠但分片不赌）。
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            loop {
+                let n = std::io::Read::read(&mut stream, &mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let method = String::from_utf8_lossy(&buf)
+                .split(' ')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            if let Some((_, resp)) = remaining.iter_mut().find(|(m, _)| *m == method) {
+                let taken = std::mem::take(resp);
+                let _ = std::io::Write::write_all(&mut stream, taken.as_bytes());
+                let _ = std::io::Write::flush(&mut stream);
+            }
+            served += 1;
+            if served >= 2 {
+                break;
+            }
+        }
+    });
+    format!("http://{}", addr)
+}
+
+/// 第三道闸：谎报短流（HEAD CL=1000，GET chunked 干净收尾只送 5 字节）
+/// ——EOF 早到的截断文件不许 rename 成终件，报「实收对账不符」。
+#[test]
+fn download_file_resume_short_stream_rejected_final_not_created() {
+    with_runtime(|| async {
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n".to_string();
+        // chunked 编码干净收尾（超文本层 EOF 无 premature-close 错）：
+        // 5 字节一个 chunk + 终结 chunk。
+        let get = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                   5\r\nTRUNC\r\n0\r\n\r\n"
+            .to_string();
+        let base = serve_raw_mirror(head, get);
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("final.onnx");
+        let part = tmp.path().join("final.onnx.part");
+        let target_check = target.clone();
+        let part_check = part.clone();
+
+        let err = run_blocking(move || {
+            let client = reqwest::blocking::Client::new();
+            download_file_resume(
+                &client,
+                &format!("{base}/repo/resolve/main/model.onnx"),
+                &target,
+                &part,
+                "final.onnx",
+            )
+        })
+        .await
+        .expect_err("谎报短流必须被对账闸拒绝");
+        assert!(err.to_string().contains("实收对账不符"), "{err}");
+        assert!(!target_check.exists(), "截断文件不得 rename 成终件");
+        assert!(part_check.exists(), "对账失败的 .part 必须保留供续传判定");
+    });
+}
+
+/// 第二道闸：无 CL 流式超帽（测试帽 8MB，流 9MB）——越界拦截，
+/// 报「实收超帽」。
+#[test]
+fn download_file_resume_uncapped_stream_hits_total_cap() {
+    with_runtime(|| async {
+        // HEAD 无 CL（total None → 预检跳过），GET Connection: close 裸流
+        // 9MB 后关闭（无 CL 的 close 定界体）。
+        let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string();
+        let mut get = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string();
+        get.push_str(&"A".repeat(9_000_000));
+        let base = serve_raw_mirror(head, get);
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("final.onnx");
+        let part = tmp.path().join("final.onnx.part");
+        let target_check = target.clone();
+
+        let err = run_blocking(move || {
+            let client = reqwest::blocking::Client::new();
+            download_file_resume(
+                &client,
+                &format!("{base}/repo/resolve/main/model.onnx"),
+                &target,
+                &part,
+                "final.onnx",
+            )
+        })
+        .await
+        .expect_err("超帽流必须被越界闸拦截");
+        assert!(err.to_string().contains("实收超帽"), "{err}");
+        assert!(!target_check.exists(), "超帽文件不得落终件");
+    });
+}
+
+/// 第一道闸：HEAD 声明总长超帽（9.5MB > 8MB 测试帽）——预检诚实拒，
+/// GET 连接不发（服务端只被敲门一次）。
+#[test]
+fn download_file_resume_oversized_content_length_rejected_precheck() {
+    with_runtime(|| async {
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Length: 9500000\r\nConnection: close\r\n\r\n".to_string();
+        let get = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nSHOULD-NOT-BE-REQUESTED".to_string();
+        let base = serve_raw_mirror(head, get);
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("final.onnx");
+        let part = tmp.path().join("final.onnx.part");
+        let target_check = target.clone();
+
+        let err = run_blocking(move || {
+            let client = reqwest::blocking::Client::new();
+            download_file_resume(
+                &client,
+                &format!("{base}/repo/resolve/main/model.onnx"),
+                &target,
+                &part,
+                "final.onnx",
+            )
+        })
+        .await
+        .expect_err("声明总长超帽必须被预检拒绝");
+        assert!(err.to_string().contains("总帽预检"), "{err}");
+        assert!(!target_check.exists(), "预检拒绝不得落终件");
+    });
+}
+
 #[test]
 fn download_model_files_reports_progress_on_download_thread() {
     with_runtime(|| async {

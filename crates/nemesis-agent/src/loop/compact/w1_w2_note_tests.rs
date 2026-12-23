@@ -102,18 +102,6 @@ impl LlmProvider for OnceProvider {
     }
 }
 
-fn system_rows(key: &str) -> Vec<String> {
-    let (rows, _, _, _) = crate::chat_log::read_chat_log(key, 200, None);
-    rows.iter()
-        .filter(|v| v.get("role").and_then(Value::as_str) == Some("system"))
-        .filter_map(|v| {
-            v.get("content")
-                .and_then(Value::as_str)
-                .map(std::string::ToString::to_string)
-        })
-        .collect()
-}
-
 // ---------------------------------------------------------------------------
 // 纯函数
 // ---------------------------------------------------------------------------
@@ -318,7 +306,14 @@ async fn fallback_window_still_auto_summarizes() {
     let cache = instance
         .get_summary_cache()
         .expect("fallback 窗口下自动压缩照常跑");
-    assert_eq!(cache.text, "SUMMARY");
+    // 窗口 100 下覆盖段 > 2×窗口 → 首次折叠走降级梯（裁到预算饱和 0 →
+    // 只留最新 1 轮）：回复原样采用 + 产物侧舍弃注记。
+    assert!(cache.text.starts_with("SUMMARY"), "{}", cache.text);
+    assert!(
+        cache.text.contains("were left out of this summary"),
+        "{}",
+        cache.text
+    );
 
     crate::chat_log::delete_chat_log(&key);
     let _ = std::fs::remove_file(&cfg_path);
@@ -365,7 +360,9 @@ async fn auto_summarize_emits_soft_and_summarize_notes() {
         .await;
 
     let cache = instance.get_summary_cache().expect("摘要应已采用");
-    assert_eq!(cache.text, "SUMMARY");
+    // 小窗口降级梯产物（同 fallback_window_still_auto_summarizes）：回复
+    // 原样采用 + 舍弃注记。
+    assert!(cache.text.starts_with("SUMMARY"), "{}", cache.text);
     let rows = system_entries(&key);
     let soft = rows.iter().find(|v| {
         v.get("content")
@@ -398,70 +395,6 @@ async fn auto_summarize_emits_soft_and_summarize_notes() {
             "注记行必须带 note_kind 键: {row}"
         );
     }
-
-    crate::chat_log::delete_chat_log(&key);
-    let _ = std::fs::remove_file(&cfg_path);
-}
-
-/// ⑩ stuck 闩停用态聊天注记（可见性修复）回归锁：空摘要
-/// （thinking 烧穿形态，provider 恒回空正文）连续 COMPACT_STUCK_LIMIT 次
-/// 触发失效轴置位 → 聊天流落一条「[自动压缩已暂停]」system 注记（此前
-/// 只落 warn 日志——用户侧「98% 永不压缩」零解释）；false→true 转变沿
-/// 一次性，后续调用不重复。
-#[tokio::test]
-async fn stuck_pause_emits_one_shot_chat_note() {
-    let key = unique_key("stuck-note");
-    let cfg_path = known_window_config("stuck-note", 40);
-    let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
-    let agent_loop = AgentLoop::new_bus(
-        Box::new(OnceProvider {
-            reply: String::new(),
-        }),
-        test_config(),
-        outbound_tx,
-        ConcurrentMode::Reject,
-        8,
-        0,
-    );
-    agent_loop.set_config_path(cfg_path.clone());
-    let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100); // 阈值 75
-    // 空转前缀闸：单消息须在摘要上限内（window=100 → 50 tok →
-    // ≤125 字符；125+前缀会超限整段被判「无事可做」烧不到计数）。stuck
-    // 场景走真失败形态 = 有效尺寸轮 + provider 恒回空正文。
-    for i in 0..6 {
-        instance.add_user_message(&format!("user {i} {}", "x".repeat(95)));
-        instance.add_assistant_message(&format!("reply {i} {}", "x".repeat(95)), Vec::new(), None);
-    }
-
-    // 三轮：记账 last；/ 失效轴连续计数到
-    // COMPACT_STUCK_LIMIT(2) → stuck 置位 + 注记。
-    for _ in 0..3 {
-        agent_loop
-            .maybe_update_summary(&instance, &key, "web", "c", true)
-            .await;
-    }
-
-    assert!(instance.get_summary_cache().is_none(), "空摘要绝不折叠历史");
-    let count_stuck = |rows: &[String]| -> usize {
-        rows.iter()
-            .filter(|r| r.contains("[自动压缩已暂停]"))
-            .count()
-    };
-    let rows = system_rows(&key);
-    assert_eq!(count_stuck(&rows), 1, "恰好一条 stuck 停用注记: {rows:?}");
-    let hit = rows
-        .iter()
-        .find(|r| r.contains("[自动压缩已暂停]"))
-        .expect("stuck 注记在文");
-    assert!(hit.contains("连续 2 次"), "{}", hit);
-
-    // 闩保持（paused_stuck 提前返回），转变沿一次性不重复注记。
-    agent_loop
-        .maybe_update_summary(&instance, &key, "web", "c", true)
-        .await;
-    let rows = system_rows(&key);
-    assert_eq!(count_stuck(&rows), 1, "one-shot：不重复: {rows:?}");
 
     crate::chat_log::delete_chat_log(&key);
     let _ = std::fs::remove_file(&cfg_path);

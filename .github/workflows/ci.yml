@@ -144,6 +144,12 @@ jobs:
       - name: Provider-bake discipline gate
         run: bash scripts/check-provider-bake.sh
 
+      # msg_class 构造门禁（BUG-20261223-030：B4「静态第一道」此前从未挂载
+      # CI——同族纪律闸全在位唯独它缺席，白名单外 InboundMessage{ 字面量
+      # 静默放行；serde default=User 陷阱的静态兜底恢复生效）
+      - name: Inbound-message construction gate
+        run: bash scripts/check-inbound-construction.sh
+
       # 公开文档版本一致性闸（README Rust 版本 vs rust-toolchain.toml，
       # 防文档漂移——复评整改批次 A 加固项）
       - name: Doc version consistency gate
