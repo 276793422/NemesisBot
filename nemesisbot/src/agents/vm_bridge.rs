@@ -24,7 +24,7 @@ use nemesis_sandbox::vm::qemu_config;
 
 use crate::agents::vm_runtime::{
     GIB, GcDecision, VmSupervisor, VmSupervisorError, WakeKind, disk_usage_bytes, gc_decision,
-    load_record, now_ms, resolve_qemu_img, vm_images_root, vm_overlays_root, wake_kind_of,
+    load_record, now_ms, resolve_qemu_img, vm_images_root, wake_kind_of,
 };
 
 use nemesis_web::handlers::vm::VmBridge;
@@ -1822,7 +1822,7 @@ async fn run_image_build(
     if crate::agents::vm_runtime::any_live_qemu(&workspace) {
         log_line(
             &log_path,
-            "检测到运行中/启动中的 VM 实例——换装拒绝（rebase 不得触碰运行中实例的 overlay/base）：先睡眠或停机全部实例再重试；staging 保留、现有镜像未动；任务结束",
+            "换装拒绝：检测到运行中/启动中的 VM 实例，或实例目录扫描不可信（详见网关日志 [vm-runtime] 告警）——rebase 不得触碰运行中实例的 overlay/base；先睡眠或停机全部实例后重试；staging 保留、现有镜像未动；任务结束",
         );
         IMAGE_JOB.lock().expect("image job lock").take();
         return;
@@ -1939,12 +1939,20 @@ pub(crate) fn base_content_identical(a: &Path, b: &Path) -> bool {
 /// `-u` 重定向指针到转正路径（④失败时 rename 已执行、临时名已不在——
 /// 自动把转正 base 拷回临时名恢复落点，拷贝失败才留手动修复指引）。
 /// 任何一步失败：指针都有落点，全部实例仍可启动（诚实报错不留悬空）。
-async fn promote_staging(workspace: &Path, staging: &Path, log_path: &Path) -> Result<(), String> {
+pub(crate) async fn promote_staging(
+    workspace: &Path,
+    staging: &Path,
+    log_path: &Path,
+) -> Result<(), String> {
     let images = vm_images_root(workspace);
     let new_base_src = staging.join("base.qcow2");
     if !new_base_src.exists() {
         return Err("staging 缺 base.qcow2（构建产物不完整）".to_string());
     }
+    // 存量 overlay 可信清单——必须先于一切落盘动作取到（BUG-20261223-041：
+    // 清单不可信时换装中止，images 目录分毫未动；截断清单会让漏枚举的
+    // overlay 跳过 rebase，③ 换底后它们叠在新 base 上读旧内容 = 静默损坏）。
+    let overlays = super::vm_runtime::list_overlays_trusted(workspace)?;
     let new_base = images.join("base.new.qcow2");
     // BUG-20261206-074 换装残留闸（细节见 gate_stale_base_new）：base.new
     // 在场且仍有 overlay 指针引用时，staging 与 base.new 字节一致才可覆盖。
@@ -1977,19 +1985,6 @@ async fn promote_staging(workspace: &Path, staging: &Path, log_path: &Path) -> R
             .map_err(|e| format!("manifest.json 就位失败: {e}"))?;
     }
 
-    // 存量 overlay 清单（旧 base 在位才有 rebase 语义）。显式排序——
-    // read_dir 顺序是平台实现细节，rebase 日志序不应随文件系统漂移。
-    let overlays: Vec<PathBuf> = std::fs::read_dir(vm_overlays_root(workspace))
-        .map(|rd| {
-            let mut paths: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().is_some_and(|x| x == "qcow2"))
-                .collect();
-            paths.sort();
-            paths
-        })
-        .unwrap_or_default();
     let qemu_img = resolve_qemu_img(workspace);
 
     if !overlays.is_empty() && images.join("base.qcow2").exists() {
