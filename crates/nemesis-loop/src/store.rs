@@ -74,22 +74,47 @@ pub fn load_loop(dir: &Path, id: &str) -> Result<Option<LoopState>, String> {
 /// BUG-20261205-050：目录读失败 NotFound = 目录未建（合法空表）静默，
 /// 其他失败 warn 留线索不再静默吞成空表）。
 pub fn list_loops(dir: &Path) -> Vec<LoopState> {
-    let mut out = Vec::new();
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(e) => {
             tracing::warn!("[Loop] read_dir {} failed: {e}——按空表处理", dir.display());
-            return out;
+            return Vec::new();
         }
     };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
-        .collect();
+    list_loops_from(dir, entries)
+}
+
+/// [`list_loops`] 的条目流核（条目流可注入，单测钉截断形态）。
+/// BUG-20261223-040：逐项枚举错误不得静默吞——std 在 OS 枚举中途失败时
+/// 产出恰好一个 Err 后即终止，吞掉 = 把截断清单当全集（驱动器 sweep 漏
+/// tick、WSAPI 列表少报）。查询面维持「不因目录故障炸整表」：warn 后按
+/// 已枚举部分返回。
+pub(crate) fn list_loops_from(
+    dir: &Path,
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> Vec<LoopState> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for e in entries {
+        match e {
+            Ok(e) => {
+                let p = e.path();
+                if p.extension().map(|x| x == "json").unwrap_or(false) {
+                    paths.push(p);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "[Loop] read_dir {} interrupted: {err}——清单可能不全，按已枚举部分返回",
+                    dir.display()
+                );
+                break;
+            }
+        }
+    }
     // 显式排序：read_dir 顺序是平台实现细节（NTFS 字典序 vs ext4 哈希序）。
     paths.sort();
+    let mut out = Vec::new();
     for p in paths {
         match std::fs::read_to_string(&p)
             .map_err(|e| e.to_string())
@@ -126,15 +151,26 @@ pub fn remove_loop(dir: &Path, id: &str) -> Result<bool, String> {
 /// debug panic / release 回绕 L0（后续创建全撞 L0 互覆）；目录读失败
 /// （非 NotFound）时已存 id 集未知，冒险分配可能撞号覆写，一律诚实 Err。
 pub fn alloc_id(dir: &Path) -> Result<String, String> {
-    let mut max = 0u64;
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(format!("L{}", max + 1));
-        }
+    let max = match std::fs::read_dir(dir) {
+        Ok(e) => max_loop_id_in(e, dir)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(format!("扫描 loops 目录 {} 失败: {e}", dir.display())),
     };
-    for e in entries.filter_map(|e| e.ok()) {
+    max.checked_add(1)
+        .map(|n| format!("L{n}"))
+        .ok_or_else(|| "loop id 空间已耗尽（u64::MAX 已在用），无法分配新 id".to_string())
+}
+
+/// [`alloc_id`] 的条目流核（条目流可注入，单测钉截断形态）。BUG-20261223-040：
+/// 逐项枚举错误 = 已存 id 集未知，与目录读失败同口径诚实 Err——吞掉则
+/// 截断清单的 max 偏小，分配到已存 id 后 save_loop 原子覆写既有 loop。
+pub(crate) fn max_loop_id_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    dir: &Path,
+) -> Result<u64, String> {
+    let mut max = 0u64;
+    for e in entries {
+        let e = e.map_err(|e| format!("扫描 loops 目录 {} 中断: {e}", dir.display()))?;
         let name = e.file_name();
         let name = name.to_string_lossy();
         let Some(stem) = name.strip_suffix(".json") else {
@@ -147,9 +183,7 @@ pub fn alloc_id(dir: &Path) -> Result<String, String> {
             max = max.max(n);
         }
     }
-    max.checked_add(1)
-        .map(|n| format!("L{n}"))
-        .ok_or_else(|| "loop id 空间已耗尽（u64::MAX 已在用），无法分配新 id".to_string())
+    Ok(max)
 }
 
 /// 进程级状态互斥锁（BUG-20261125-003）：全部「读→改→写」状态文件的操作
