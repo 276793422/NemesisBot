@@ -781,14 +781,13 @@ fn cmd_rules_test(
                 ),
             ));
         }
-        if nemesis_security::matcher::has_command_substitution(target)
-            && !pattern.contains("$(")
-            && !pattern.contains('`')
+        if nemesis_security::matcher::has_dynamic_expansion(target)
+            && !nemesis_security::matcher::pattern_has_dynamic_sigil(pattern)
         {
             return Some((
                 "ASK",
                 format!(
-                    "command substitution behind allow rule `{}` (动态构造命令静态不可解析，需要人工确认)",
+                    "command substitution/expansion behind allow rule `{}` (动态构造命令静态不可解析，需要人工确认)",
                     pattern
                 ),
             ));
@@ -796,7 +795,8 @@ fn cmd_rules_test(
         None
     };
     // 无规则放行出口二次校验（复核批）：运行时 auditor 的出口闸同源
-    // （`matcher::no_rule_allow_exit_hit`——git 族 + 危险 env 键）。
+    // （`matcher::no_rule_allow_exit_hit`——git 族 + 危险 env 键 + 动态
+    // 展开形态）。
     let exit_check = |via: &str| -> Option<String> {
         if !is_exec_or_spawn {
             return None;
