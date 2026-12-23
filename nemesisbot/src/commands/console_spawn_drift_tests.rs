@@ -81,6 +81,13 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
         "真交互豁免：用户编辑器必须可见可用（stdio inherit + 阻塞等待）",
     ),
     (
+        "scanner.rs",
+        "Command::new(program)",
+        1,
+        "非 Windows 臂（cfg(not(target_os = \"windows\"))），Unix 无 console 窗口概念；\
+         Windows 臂位点自带 creation_flags 判抑制，不进 ALLOW（BUG-20261223-029）",
+    ),
+    (
         "gateway/display.rs",
         "Command::new(\"explorer\")",
         1,
