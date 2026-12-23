@@ -715,7 +715,80 @@ async fn p7_ledger_accumulates_across_iterations() {
     );
 }
 
-/// 台账节渲染：空 → None；超上限截断 + 诚实注记；摘要已含标题不重复追加。
+/// BUG-20261223-034 回归钉：UPDATE 回复照抄上一版摘要尾部旧台账节时，
+/// 不得挡掉宿主追加的当前台账——剥离照抄节 + 追加宿主重算（旧条目由
+/// 宿主全前缀重算天然保留，照抄面整体不可信）。旧 contains 守卫会把
+/// 持久化台账钉在上一版的形态（缺最新覆盖段，每次迭代都缺）。
+#[test]
+fn p7_stale_copied_ledger_replaced_by_host_ledger() {
+    // 模型回复：正文 + 照抄上一版摘要尾部的旧文件/命令台账（/old.rs、
+    // old-cmd——都是上一版覆盖段的东西，本次新增段不在其中）。
+    let stale = format!(
+        "## Goal\n修完登录 bug\n\n{}\n- [write] /old.rs\n\n{}\n- old-cmd",
+        FILE_LEDGER_HEADING, EXEC_LEDGER_HEADING
+    );
+    // 宿主对完整前缀重算：旧条目 + 新条目都在。
+    let ledger = vec![
+        FileOp {
+            path: "/old.rs".to_string(),
+            kind: "write",
+        },
+        FileOp {
+            path: "/new.rs".to_string(),
+            kind: "edit",
+        },
+    ];
+    let exec = vec!["old-cmd".to_string(), "new-cmd".to_string()];
+
+    let done = finalize_summary_text(&stale, &ledger, &exec, false, 0);
+    assert_eq!(done.matches(FILE_LEDGER_HEADING).count(), 1, "{}", done);
+    assert_eq!(done.matches(EXEC_LEDGER_HEADING).count(), 1, "{}", done);
+    // 新条目必须在场（旧守卫下这正是会缺的东西）。
+    assert!(done.contains("- [edit] /new.rs"), "{}", done);
+    assert!(done.contains("- new-cmd"), "{}", done);
+    // 旧条目由宿主重算保留（不是照抄面幸存）。
+    assert!(done.contains("- [write] /old.rs"), "{}", done);
+    assert!(done.contains("- old-cmd"), "{}", done);
+    // 条目顺序 = 宿主渲染形态（文件在前命令在后，旧条目在前新条目在后）。
+    let f = done.find(FILE_LEDGER_HEADING).unwrap();
+    let e = done.find(EXEC_LEDGER_HEADING).unwrap();
+    assert!(f < e);
+    assert!(done.find("- [write] /old.rs").unwrap() < done.find("- [edit] /new.rs").unwrap());
+}
+
+/// BUG-20261223-034 schema 解析路径变体：七节齐的 UPDATE 回复（照抄整个
+/// 上一版摘要的典型形态）尾部拖旧台账节——schema 切割后剥掉台账尾，
+/// 宿主当前台账追加。
+#[test]
+fn p7_stale_copied_ledger_schema_parse_path() {
+    let stale = format!(
+        "前言废话\n\n## Goal\n做完了\n## Constraints\n（无）\n## Progress\n三轮\n## Decisions\n（无）\n## Files\n（无）\n## Key Results\n（无）\n## Next Steps\n继续\n\n{}\n- [write] /old.rs\n\n{}\n- old-cmd",
+        FILE_LEDGER_HEADING, EXEC_LEDGER_HEADING
+    );
+    let ledger = vec![FileOp {
+        path: "/new.rs".to_string(),
+        kind: "edit",
+    }];
+    let exec = vec!["new-cmd".to_string()];
+    let done = finalize_summary_text(&stale, &ledger, &exec, false, 0);
+    // schema 切割生效（前言废话被切掉）+ 照抄台账尾剥离 + 宿主台账追加。
+    assert_eq!(done.matches(FILE_LEDGER_HEADING).count(), 1, "{}", done);
+    assert_eq!(done.matches(EXEC_LEDGER_HEADING).count(), 1, "{}", done);
+    assert!(
+        done.contains("- [edit] /new.rs") && done.contains("- new-cmd"),
+        "{}",
+        done
+    );
+    assert!(
+        !done.contains("/old.rs") && !done.contains("old-cmd"),
+        "{}",
+        done
+    );
+    assert!(done.starts_with("## Goal"), "前言被 schema 切割：{}", done);
+}
+
+/// 台账节渲染：空 → None；超上限截断 + 诚实注记；finalize 对模型照抄的
+/// 台账节剥离 + 宿主重算追加（BUG-20261223-034 契约）。
 #[test]
 fn p7_ledger_section_cap_and_no_duplicate() {
     assert_eq!(format_file_ledger_section(&[]), None);
@@ -731,10 +804,17 @@ fn p7_ledger_section_cap_and_no_duplicate() {
     assert!(!section.contains("/f50.rs"), "超上限截断");
     assert!(section.contains("（另有 5 个文件操作未逐一列出）"));
 
-    // finalize：摘要已含台账标题 → 不二次追加。
+    // finalize：模型照抄的台账节剥掉（BUG-20261223-034），宿主重算的
+    // 当前台账追加（本例 /a.rs 不在宿主台账里，照抄节剥离后消失）。
     let reply_with_ledger = format!("{}\n- [write] /a.rs", FILE_LEDGER_HEADING);
     let done = finalize_summary_text(&reply_with_ledger, &ledger, &[], false, 0);
     assert_eq!(done.matches(FILE_LEDGER_HEADING).count(), 1);
+    assert!(
+        !done.lines().any(|l| l == "- [write] /a.rs"),
+        "照抄的陈旧条目被剥离：{}",
+        done
+    );
+    assert!(done.contains("- [write] /f49.rs"), "宿主台账在场：{}", done);
 }
 
 /// B51 命令台账：提取复用 checks_capture（exec=command 原文 / run_checks=
@@ -786,10 +866,26 @@ fn p8_exec_ledger_extract_dedup_and_cap() {
     assert!(!section.contains("cmd20"), "超上限截断");
     assert!(section.contains("（另有 5 条已执行命令未逐一列出）"));
 
-    // finalize：摘要已含命令台账标题 → 不二次追加。
+    // finalize：模型照抄的命令台账节剥掉（BUG-20261223-034），宿主重算的
+    // 当前命令台账追加（照抄的裸 `- cargo test` 不在宿主台账里，被剥离）。
     let reply_with_exec = format!("{}\n- cargo test", EXEC_LEDGER_HEADING);
     let done = finalize_summary_text(&reply_with_exec, &[], &exec, false, 0);
     assert_eq!(done.matches(EXEC_LEDGER_HEADING).count(), 1);
+    assert!(
+        !done.lines().any(|l| l == "- cargo test"),
+        "照抄的陈旧条目被剥离（宿主条目是完整命令串）：{}",
+        done
+    );
+    assert!(
+        done.contains("- cargo test -p nemesis-agent"),
+        "宿主命令台账在场：{}",
+        done
+    );
+    // 模型照抄但宿主台账为空：照抄节剥掉后命令台账节整节缺席（不保留
+    // 未经宿主核对的条目）。
+    let done_empty = finalize_summary_text(&reply_with_exec, &[], &[], false, 0);
+    assert_eq!(done_empty.matches(EXEC_LEDGER_HEADING).count(), 0);
+    assert!(!done_empty.contains("cargo test"), "照抄条目不残留");
     // 两类台账并存：文件在前、命令在后，互不挤掉。
     let both = finalize_summary_text(
         "plain summary",
