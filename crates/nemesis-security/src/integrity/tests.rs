@@ -887,13 +887,13 @@ fn test_get_event_by_index() {
         .append("process_exec", "exec", "u", "c", "ls", "allowed", "")
         .unwrap();
 
-    let e0 = chain.get_event(0).unwrap();
+    let e0 = chain.get_event(0).unwrap().unwrap();
     assert_eq!(e0.operation, "file_read");
-    let e1 = chain.get_event(1).unwrap();
+    let e1 = chain.get_event(1).unwrap().unwrap();
     assert_eq!(e1.operation, "file_write");
-    let e2 = chain.get_event(2).unwrap();
+    let e2 = chain.get_event(2).unwrap().unwrap();
     assert_eq!(e2.operation, "process_exec");
-    assert!(chain.get_event(3).is_none());
+    assert!(chain.get_event(3).unwrap().is_none());
 }
 
 #[test]
@@ -1120,9 +1120,9 @@ fn test_get_event_across_rotated_segments_and_close() {
             .unwrap();
     }
     // 索引 4 落在第二个段文件里
-    let e4 = chain.get_event(4).unwrap();
+    let e4 = chain.get_event(4).unwrap().unwrap();
     assert_eq!(e4.target, "f4");
-    assert!(chain.get_event(5).is_none());
+    assert!(chain.get_event(5).unwrap().is_none());
 
     // 全新链 close（was_closed=false 路径）+ 幂等
     assert!(!chain.is_closed());
@@ -1807,4 +1807,145 @@ fn test_unknown_hash_version_above_v3_fails_closed() {
         AuditChain::compute_event_hash(&e).is_empty(),
         "超限版本 compute 返回空串（诊断面恒 mismatch）"
     );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261224-001：审计链读面枚举/段读失败诚实化回归锁
+// ---------------------------------------------------------------------------
+
+/// 条目流注入核：_seg 族过滤 + 排序正常路径 + 中途故障 = 整体 Err
+/// （不得返回截断清单——丢尾段 = 前缀链 verify 恒绿）。
+#[test]
+fn segment_files_in_mid_enumeration_fault_is_err_not_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let stem = "audit";
+    std::fs::write(dir.path().join("audit_seg0001.jsonl"), "x").unwrap();
+    std::fs::write(dir.path().join("audit_seg0002.jsonl"), "x").unwrap();
+    std::fs::write(dir.path().join("unrelated.txt"), "x").unwrap();
+
+    // 正常路径：只收 _seg 族、字典序排序。
+    let entries = std::fs::read_dir(dir.path()).unwrap();
+    let segs = segment_files_in(entries, stem).unwrap();
+    assert_eq!(segs.len(), 2, "非段名不收");
+    assert!(
+        segs[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("seg0001"),
+        "字典序排序"
+    );
+
+    // 中途故障：条目流注入 Err → 整体 Err。
+    let real = std::fs::read_dir(dir.path()).unwrap();
+    let injected = real
+        .take(1)
+        .chain(std::iter::once(Err(std::io::Error::other(
+            "injected fault",
+        ))));
+    let err = segment_files_in(injected, stem).unwrap_err();
+    assert!(err.to_string().contains("枚举中断"), "{err}");
+}
+
+/// 段文件读取失败（两平台确定性注入：当前段替换为同名目录——Windows
+/// ERROR_ACCESS_DENIED / Unix EISDIR）跨全部读面 fail-closed：回载拒绝
+/// 短链、导出拒绝残链、get_event/verify_range 拒绝（不混同 None/true）、
+/// 追加拒绝（对齐面诚实诊断而非「整链被清」误诊）。
+#[test]
+fn unreadable_segment_refused_by_all_read_faces() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join("audit.jsonl");
+    let config = AuditChainConfig {
+        storage_path: storage.clone(),
+        ..Default::default()
+    };
+    let chain = AuditChain::new(config);
+    chain
+        .append("file_read", "read_file", "u", "cli", "/t0", "allowed", "")
+        .unwrap();
+    chain
+        .append("file_write", "write_file", "u", "cli", "/t1", "allowed", "")
+        .unwrap();
+
+    // 当前段（主文件）替换成同名目录 = 段读取失败确定性注入。
+    std::fs::remove_file(&storage).unwrap();
+    std::fs::create_dir(&storage).unwrap();
+
+    // 回载拒绝（不静默短链）。
+    let cfg2 = AuditChainConfig {
+        storage_path: storage.clone(),
+        ..Default::default()
+    };
+    let chain2 = AuditChain::new(cfg2);
+    assert!(
+        chain2.load_segments().is_err(),
+        "段读失败必须 Err，不得按空段静默短链"
+    );
+
+    // 导出拒绝（残链自证绿 = 假完整导出）。
+    let out = dir.path().join("export.json");
+    assert!(chain.export_chain(&out).is_err(), "残链导出必须放弃");
+
+    // get_event / verify_range 拒绝（不混同 None/true）。
+    assert!(chain.get_event(0).is_err());
+    assert!(chain.verify_range(0, 1).is_err());
+
+    // 追加拒绝：对齐面扫描段读失败 = Err（诚实诊断），不得误采陈旧链尾
+    // 续链、也不得误诊成「整链被清」篡改嫌疑。
+    let err = chain
+        .append("process_exec", "exec", "u", "cli", "/t2", "allowed", "")
+        .unwrap_err();
+    assert!(
+        err.contains("段读取失败") || err.contains("段枚举失败"),
+        "诚实诊断（非篡改误诊）: {err}"
+    );
+}
+
+/// 缺头闸：段文件在场但主链段缺失（首事件 prev 非创世零值的残集）——
+/// verify 对缺头链恒绿（首事件免 prev 检查），导出与导入都必须显式拒绝。
+#[test]
+fn headless_event_set_refused_by_export_and_load_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join("audit.jsonl");
+    let config = AuditChainConfig {
+        storage_path: storage.clone(),
+        ..Default::default()
+    };
+    let chain = AuditChain::new(config);
+    chain
+        .append("file_read", "read_file", "u", "cli", "/t0", "allowed", "")
+        .unwrap();
+    chain
+        .append("file_write", "write_file", "u", "cli", "/t1", "allowed", "")
+        .unwrap();
+
+    // 构造缺头残集：主链删除，只留第二个事件（prev = 第一事件 hash ≠ 零）
+    // 组成的段文件。
+    let main_content = std::fs::read_to_string(&storage).unwrap();
+    let second_line = main_content.lines().nth(1).expect("第二事件行");
+    std::fs::remove_file(&storage).unwrap();
+    std::fs::write(dir.path().join("audit_seg0001.jsonl"), second_line).unwrap();
+
+    // 导出拒绝（缺头残集自证绿 = 假完整导出）。
+    let out = dir.path().join("export.json");
+    let err = chain.export_chain(&out).unwrap_err();
+    assert!(err.contains("缺头"), "{err}");
+    assert!(!out.exists(), "拒绝导出不得落盘残链");
+
+    // 导入拒绝（verify 对缺头链恒绿，必须在链校验前显式拒绝）。
+    // 用真实事件行组装单事件缺头 JSON。
+    let import_path = dir.path().join("headless.json");
+    let ev: AuditEvent = serde_json::from_str(second_line).unwrap();
+    std::fs::write(
+        &import_path,
+        serde_json::to_string_pretty(&vec![ev]).unwrap(),
+    )
+    .unwrap();
+    let cfg2 = AuditChainConfig {
+        storage_path: dir.path().join("import_target.jsonl"),
+        ..Default::default()
+    };
+    let chain2 = AuditChain::new(cfg2);
+    let err = chain2.load_chain(&import_path).unwrap_err();
+    assert!(err.contains("缺头"), "{err}");
 }

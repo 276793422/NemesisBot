@@ -67,8 +67,12 @@ pub trait ProjectsBridge: Send + Sync {
     /// 移除附加放行目录（`projects.remove_dir`；**摘列表不动磁盘**——
     /// 注册不拥有；入参按 canonical 比较匹配）。生效时机同 [`Self::add_dir`]。
     fn remove_dir(&self, project_id: &str, dir: &str) -> Result<ProjectInfo, String>;
-    /// 会话归属查询（session_key → project_id；None = 对话组）。
-    fn owner_of(&self, session_key: &str) -> Option<String>;
+    /// 会话归属查询（session_key → project_id）。三态（BUG-20261224-002）：
+    /// `Ok(Some)` = 项目绑定；`Ok(None)` = 无绑定（对话组）；`Err` =
+    /// sidecar **读不出**（非 NotFound：AV/索引器瞬时句柄等）——读不出 ≠
+    /// 无绑定，静默 None 会把项目会话送进对话组/主 loop = 工作区边界
+    /// 错位；消费方按各自面契约拒绝/重试/降级。
+    fn owner_of(&self, session_key: &str) -> Result<Option<String>, String>;
     /// 项目名下全部会话键（新④ / v3 批次 5：`projects.remove` 显式
     /// `delete_sessions` 的枚举面）。真相源 = sidecar meta 的 `project_id`
     /// 烧入字段（重启后仍成立；内存索引只是缓存投影）。默认空实现 =
@@ -181,13 +185,23 @@ pub fn resolve_session_loop(
         })?;
         return bridge.loop_for_agent(&agent_id);
     }
-    if let Some(bridge) = projects_bridge()
-        && let Some(pid) = bridge.owner_of(session_key)
-    {
-        return bridge.loop_for_session(&pid).ok_or_else(|| {
-            let name = bridge.display_label(&pid, session_key);
-            format!("项目「{name}」当前不可用（目录缺失或已移除），无法操作该会话")
-        });
+    if let Some(bridge) = projects_bridge() {
+        match bridge.owner_of(session_key) {
+            Ok(Some(pid)) => {
+                return bridge.loop_for_session(&pid).ok_or_else(|| {
+                    let name = bridge.display_label(&pid, session_key);
+                    format!("项目「{name}」当前不可用（目录缺失或已移除），无法操作该会话")
+                });
+            }
+            Ok(None) => {}
+            // BUG-20261224-002：归属读不出 ≠ 无绑定——绝不静默回落主
+            // loop（工作区边界错位），诚实拒绝让调用方重试。
+            Err(e) => {
+                return Err(format!(
+                    "项目归属暂不可判（{e}），拒绝回落主工作区——稍后重试"
+                ));
+            }
+        }
     }
     ctx.state
         .agent_loop
@@ -201,7 +215,16 @@ pub fn resolve_session_loop(
 /// 返回 canonical 绝对路径字符串。
 pub fn project_root_for_session(session_key: &str) -> Option<String> {
     let bridge = projects_bridge()?;
-    let pid = bridge.owner_of(session_key)?;
+    let pid = match bridge.owner_of(session_key) {
+        Ok(pid) => pid?,
+        // BUG-20261224-002：sidecar 读不出 → 展示根降级主 workspace +
+        // warn 留痕。fs 根切换是只读展示面（降级不越执行边界——真正
+        // 的围栏由 resolve_session_loop 诚实拒绝承担）。
+        Err(e) => {
+            tracing::warn!("[projects] 归属查询失败，fs 展示根降级主 workspace：{e}");
+            return None;
+        }
+    };
     bridge
         .project_path(&pid)
         .map(|p| p.to_string_lossy().to_string())
@@ -240,7 +263,16 @@ pub fn owned_session_cc_bridge(
             .and_then(|al| al.cc_hooks_bridge());
     }
     let bridge = projects_bridge()?;
-    let pid = bridge.owner_of(session_key)?;
+    let pid = match bridge.owner_of(session_key) {
+        Ok(pid) => pid?,
+        // BUG-20261224-002：归属读不出 → None 回落主桥 + warn（与既有
+        // 「cwd 降级主工作区」降级面同向；hooks.json 全实例共享，scope
+        // 圈定清除仍正确）。
+        Err(e) => {
+            tracing::warn!("[projects] 归属查询失败，SessionEnd 桥降级主桥：{e}");
+            return None;
+        }
+    };
     bridge.loop_for_session(&pid)?.cc_hooks_bridge()
 }
 

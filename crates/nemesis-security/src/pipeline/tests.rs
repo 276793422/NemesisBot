@@ -2475,7 +2475,7 @@ fn test_append_direct_audit_event_records_into_chain() {
 
     // 落盘可回读（get_event 从 segment 文件读）且链校验通过。
     let chain = plugin.audit_chain().unwrap();
-    let stored = chain.get_event(0).expect("事件应落盘可回读");
+    let stored = chain.get_event(0).expect("read").expect("事件应落盘可回读");
     assert_eq!(stored.id, ev.id);
     assert!(chain.verify_range(0, 0).unwrap(), "单事件链校验");
 }
@@ -3320,7 +3320,10 @@ async fn test_denied_event_recorded_into_audit_chain() {
     assert!(!allowed, "deny 规则必须拦截");
 
     let chain = plugin.audit_chain().expect("审计链已启用");
-    let stored = chain.get_event(0).expect("拦截事件应落链可回读");
+    let stored = chain
+        .get_event(0)
+        .expect("read")
+        .expect("拦截事件应落链可回读");
     assert_eq!(stored.decision, "denied");
     assert_eq!(stored.tool_name, "read_file");
     assert!(
@@ -3340,7 +3343,7 @@ async fn test_denied_event_recorded_into_audit_chain() {
     };
     let (allowed2, _) = plugin.execute(&inv2);
     assert!(allowed2);
-    let stored2 = chain.get_event(1).expect("放行事件应落链");
+    let stored2 = chain.get_event(1).expect("read").expect("放行事件应落链");
     assert_eq!(stored2.decision, "allowed");
     assert!(chain.verify_range(0, 1).unwrap(), "双事件链校验");
 }

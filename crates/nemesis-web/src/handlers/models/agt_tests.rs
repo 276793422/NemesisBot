@@ -336,8 +336,8 @@ impl crate::handlers::projects::ProjectsBridge for AgtRecordingBridge {
     ) -> Result<crate::handlers::projects::ProjectInfo, String> {
         Err("not wired".to_string())
     }
-    fn owner_of(&self, _session_key: &str) -> Option<String> {
-        None
+    fn owner_of(&self, _session_key: &str) -> Result<Option<String>, String> {
+        Ok(None)
     }
     fn loop_for_session(&self, _project_id: &str) -> Option<Arc<nemesis_agent::r#loop::AgentLoop>> {
         None

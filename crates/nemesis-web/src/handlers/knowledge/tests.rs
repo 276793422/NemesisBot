@@ -160,8 +160,8 @@ impl ProjectsBridge for OwnerBridge {
     fn remove_dir(&self, _id: &str, _d: &str) -> Result<ProjectInfo, String> {
         Err("noop".to_string())
     }
-    fn owner_of(&self, s: &str) -> Option<String> {
-        (s == "agent:main:session:__kb_sentinel__").then(|| "p-kb".to_string())
+    fn owner_of(&self, s: &str) -> Result<Option<String>, String> {
+        Ok((s == "agent:main:session:__kb_sentinel__").then(|| "p-kb".to_string()))
     }
     fn loop_for_session(&self, _id: &str) -> Option<Arc<nemesis_agent::r#loop::AgentLoop>> {
         None
@@ -202,8 +202,8 @@ impl ProjectsBridge for ProjectKbBridge {
     fn remove_dir(&self, _id: &str, _d: &str) -> Result<ProjectInfo, String> {
         Err("noop".to_string())
     }
-    fn owner_of(&self, s: &str) -> Option<String> {
-        (s == "agent:main:session:__kb_sentinel__").then(|| "p-kb".to_string())
+    fn owner_of(&self, s: &str) -> Result<Option<String>, String> {
+        Ok((s == "agent:main:session:__kb_sentinel__").then(|| "p-kb".to_string()))
     }
     fn loop_for_session(&self, _id: &str) -> Option<Arc<nemesis_agent::r#loop::AgentLoop>> {
         None

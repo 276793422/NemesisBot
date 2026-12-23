@@ -775,7 +775,16 @@ impl ProjectLoopManager {
         if msg.channel == "system" && !owned_subagent_continuation(msg) {
             return;
         }
-        let owner = self.owner_of(&msg.session_key);
+        // BUG-20261224-002：归属不可判（sidecar 读失败非 NotFound）= 诚实
+        // 拒绝投递——不投主 loop（围栏错位风险面），不静默丢弃（丢失必须
+        // 留痕纪律）；用户收到不可投递回执，稍后重发即恢复。
+        let owner = match self.owner_of(&msg.session_key) {
+            Ok(o) => o,
+            Err(e) => {
+                self.send_routing_unresolved_error(msg, &e);
+                return;
+            }
+        };
         let RouteDecision::ToProject(pid) = route_decision(msg, owner.as_deref()) else {
             // ToMain：主桥放行，这里丢弃。debug 留痕（丢失必须留痕纪律）：
             // 主桥 skip 臂与本臂**各自独立查归属索引**，forget_session
@@ -1019,6 +1028,25 @@ impl ProjectLoopManager {
         ));
     }
 
+    /// 归属裁决不可判的诚实回执（BUG-20261224-002）：与
+    /// [`Self::send_unroutable_error`] 同通道出站，文案区分「项目不可用」
+    /// 与「归属暂不可判」（后者重发即恢复）。
+    fn send_routing_unresolved_error(&self, msg: &InboundMessage, reason: &str) {
+        let content = format!("⚠ 会话归属暂不可判定（{reason}），消息未投递——稍后重发即可恢复。");
+        warn!(
+            channel = %msg.channel,
+            chat_id = %msg.chat_id,
+            session_key = %msg.session_key,
+            "[ProjectLoops] {content}"
+        );
+        self.bus.publish_outbound(honest_error_outbound(
+            &msg.channel,
+            &msg.chat_id,
+            &msg.session_key,
+            &content,
+        ));
+    }
+
     /// 取项目 loop 的调度转发端（`channels` 表；与 AgentLoop 实例解耦，
     /// 测试可注入裸通道）。
     pub(crate) fn project_inbound_tx(
@@ -1038,10 +1066,25 @@ impl ProjectLoopManager {
         if msg.channel == "system" && !owned_subagent_continuation(msg) {
             return false;
         }
-        matches!(
-            route_decision(msg, self.owner_of(&msg.session_key).as_deref()),
-            RouteDecision::ToProject(_)
-        )
+        // BUG-20261224-002：归属不可判 = 按 ToProject 同向处理（跳过主
+        // loop），由 route_one 的诚实拒绝臂出不可投递回执——与「已移除项目
+        // 跳主 + unroutable」先例同向。两侧 Err 必须同向：skip 臂 false 而
+        // route 臂拒绝 = 主 loop 消费（围栏错位），skip 臂 true 而主臂又
+        // 放行 = 消息双输；同向拒绝是唯一两侧自洽的诚实语义。
+        match self.owner_of(&msg.session_key) {
+            Ok(o) => matches!(
+                route_decision(msg, o.as_deref()),
+                RouteDecision::ToProject(_)
+            ),
+            Err(e) => {
+                debug!(
+                    error = %e,
+                    session_key = %msg.session_key,
+                    "[ProjectLoops] bridge_should_skip 归属不可判：跳过主 loop，交 route_one 诚实拒绝"
+                );
+                true
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1056,7 +1099,18 @@ impl ProjectLoopManager {
         let dir = nemesis_path::resolve_session_logs_dir_in_workspace(&self.main_workspace);
         let entries = match std::fs::read_dir(&dir) {
             Ok(e) => e,
-            Err(_) => return, // 目录不存在 = 零会话，索引为空
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return; // 目录不存在 = 零会话，索引为空
+            }
+            Err(e) => {
+                // BUG-20261224-002：目录在但读不出（瞬时句柄等）= 索引不动
+                // （仅启动期调用，此时即空）+ 留痕；绑定判定交 owner_of 的
+                // sidecar 兜底（查询期三态诚实裁决），不静默混同「零会话」。
+                warn!(
+                    "[ProjectLoops] session_logs 目录枚举失败：{e}——归属索引不重建（保持空态），兜底回读在查询期三态裁决"
+                );
+                return;
+            }
         };
         let mut idx = self.owner_index.write();
         idx.clear();
@@ -1069,8 +1123,21 @@ impl ProjectLoopManager {
                 continue;
             };
             let meta_path = path.with_extension("meta.json");
-            let Ok(data) = std::fs::read_to_string(&meta_path) else {
-                continue; // 无 sidecar = 无绑定
+            let data = match std::fs::read_to_string(&meta_path) {
+                Ok(d) => d,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    continue; // 无 sidecar = 无绑定
+                }
+                Err(e) => {
+                    // BUG-20261224-002：sidecar 读不出 ≠ 无 sidecar——索引
+                    // 不登记该会话（不猜归属）+ 留痕；绑定判定交 owner_of
+                    // 查询期三态兜底（读得出即回填，读不出即诚实拒绝）。
+                    warn!(
+                        path = %meta_path.display(),
+                        "[ProjectLoops] meta sidecar 读取失败，索引不登记（查询期三态兜底）：{e}"
+                    );
+                    continue;
+                }
             };
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) else {
                 warn!(
@@ -1115,30 +1182,48 @@ impl ProjectLoopManager {
     /// ① 内存索引（启动扫描 + remember/回填维护）；
     /// ② **miss 兜底回读 meta sidecar**（防 fork 等未通知路径漏索引
     /// ——fork 继承绑定但绕过 sessions.create）；命中后回填索引，后续
-    /// 消息走纯内存查询。sidecar 缺失/损坏/无 project_id = None（落对话组）。
-    pub fn owner_of(&self, session_key: &str) -> Option<String> {
+    /// 消息走纯内存查询。
+    ///
+    /// 三态（BUG-20261224-002）：`Ok(Some)` = 项目绑定；`Ok(None)` = 无
+    /// sidecar/损坏/无 project_id = 无绑定（落对话组）；`Err` = sidecar
+    /// **读不出**（非 NotFound：AV/索引器瞬时句柄等）——读不出 ≠ 不存在，
+    /// 静默 None 会把项目会话送进主 loop = 工作区边界错位，消费方按各自
+    /// 面契约拒绝/重试/降级（禁止静默回落主 loop）。
+    pub fn owner_of(&self, session_key: &str) -> Result<Option<String>, String> {
         if let Some(pid) = self.owner_index.read().get(session_key).cloned() {
-            return Some(pid);
+            return Ok(Some(pid));
         }
         if session_key.is_empty() {
-            return None;
+            return Ok(None);
         }
         let stem = stem_from_session_key(session_key);
         let meta_path = nemesis_path::resolve_session_logs_dir_in_workspace(&self.main_workspace)
             .join(format!("{stem}.meta.json"));
         let data = match std::fs::read_to_string(&meta_path) {
             Ok(d) => d,
-            Err(_) => return None, // 无 sidecar = 无绑定（大多数会话走这里）
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None); // 无 sidecar = 无绑定（大多数会话走这里）
+            }
+            Err(e) => {
+                return Err(format!(
+                    "会话 sidecar 读取失败（{}）：{e}（BUG-20261224-002）",
+                    meta_path.display()
+                ));
+            }
         };
         let pid = serde_json::from_str::<serde_json::Value>(&data)
-            .ok()?
-            .get("project_id")?
-            .as_str()?
-            .to_string();
-        self.owner_index
-            .write()
-            .insert(session_key.to_string(), pid.clone());
-        Some(pid)
+            .ok()
+            .and_then(|v| {
+                v.get("project_id")
+                    .and_then(|p| p.as_str())
+                    .map(|s| s.to_string())
+            });
+        if let Some(pid) = &pid {
+            self.owner_index
+                .write()
+                .insert(session_key.to_string(), pid.clone());
+        }
+        Ok(pid)
     }
 
     /// 测试专用：向 `channels` 表注入裸通道（不构建 AgentLoop——六矩阵
@@ -1531,7 +1616,7 @@ impl nemesis_web::handlers::projects::ProjectsBridge for ProjectLoopManager {
         })
     }
 
-    fn owner_of(&self, session_key: &str) -> Option<String> {
+    fn owner_of(&self, session_key: &str) -> Result<Option<String>, String> {
         ProjectLoopManager::owner_of(self, session_key)
     }
 

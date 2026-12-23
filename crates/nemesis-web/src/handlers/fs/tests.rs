@@ -691,8 +691,8 @@ fn open_resolve_anchor_chain_reaches_registered_project() {
         fn remove_dir(&self, _id: &str, _d: &str) -> Result<ProjectInfo, String> {
             Err("noop".to_string())
         }
-        fn owner_of(&self, _s: &str) -> Option<String> {
-            None
+        fn owner_of(&self, _s: &str) -> Result<Option<String>, String> {
+            Ok(None)
         }
         fn loop_for_session(&self, _id: &str) -> Option<Arc<nemesis_agent::r#loop::AgentLoop>> {
             None
@@ -764,8 +764,8 @@ fn open_resolve_project_leaf_prefix_strip() {
         fn remove_dir(&self, _id: &str, _d: &str) -> Result<ProjectInfo, String> {
             Err("noop".to_string())
         }
-        fn owner_of(&self, _s: &str) -> Option<String> {
-            None
+        fn owner_of(&self, _s: &str) -> Result<Option<String>, String> {
+            Ok(None)
         }
         fn loop_for_session(&self, _id: &str) -> Option<Arc<nemesis_agent::r#loop::AgentLoop>> {
             None
@@ -879,8 +879,8 @@ fn open_resolve_project_extra_dirs_allowed() {
         fn remove_dir(&self, _id: &str, _d: &str) -> Result<ProjectInfo, String> {
             Err("noop".to_string())
         }
-        fn owner_of(&self, _s: &str) -> Option<String> {
-            None
+        fn owner_of(&self, _s: &str) -> Result<Option<String>, String> {
+            Ok(None)
         }
         fn loop_for_session(&self, _id: &str) -> Option<Arc<nemesis_agent::r#loop::AgentLoop>> {
             None

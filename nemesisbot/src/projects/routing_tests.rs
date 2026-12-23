@@ -383,7 +383,7 @@ async fn matrix6_sidecar_fallback_hits_and_backfills_index() {
 
     // 第一次查询：索引 miss → sidecar 回读命中。
     assert_eq!(
-        mgr.owner_of(key).as_deref(),
+        mgr.owner_of(key).unwrap().as_deref(),
         Some(pid),
         "matrix6: fallback hits sidecar"
     );
@@ -391,7 +391,7 @@ async fn matrix6_sidecar_fallback_hits_and_backfills_index() {
     // 删 sidecar 后再查：仍命中 → 证明第一次命中已回填内存索引。
     std::fs::remove_file(logs_dir.join(format!("{stem}.meta.json"))).unwrap();
     assert_eq!(
-        mgr.owner_of(key).as_deref(),
+        mgr.owner_of(key).unwrap().as_deref(),
         Some(pid),
         "matrix6: backfilled index survives sidecar removal"
     );
@@ -401,7 +401,7 @@ async fn matrix6_sidecar_fallback_hits_and_backfills_index() {
         mgr.forget_session(key),
         "forget must report removed binding"
     );
-    assert_eq!(mgr.owner_of(key), None, "after forget: unbound");
+    assert_eq!(mgr.owner_of(key).unwrap(), None, "after forget: unbound");
 }
 
 // ---------------------------------------------------------------------------

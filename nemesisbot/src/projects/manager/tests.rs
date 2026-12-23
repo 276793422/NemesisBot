@@ -397,9 +397,12 @@ async fn manager_start_all_and_owner_index() {
     );
 
     let bound_key = session_key_from_stem(bound_stem);
-    assert_eq!(mgr.owner_of(&bound_key).as_deref(), Some(real.id.as_str()));
     assert_eq!(
-        mgr.owner_of(&session_key_from_stem(free_stem)),
+        mgr.owner_of(&bound_key).unwrap().as_deref(),
+        Some(real.id.as_str())
+    );
+    assert_eq!(
+        mgr.owner_of(&session_key_from_stem(free_stem)).unwrap(),
         None,
         "无 sidecar 的会话不进索引（落对话组）"
     );
@@ -407,7 +410,7 @@ async fn manager_start_all_and_owner_index() {
     // 增量登记 + 查询。
     mgr.remember_session("agent:main:session:new1", &real.id);
     assert_eq!(
-        mgr.owner_of("agent:main:session:new1").as_deref(),
+        mgr.owner_of("agent:main:session:new1").unwrap().as_deref(),
         Some(real.id.as_str())
     );
 
@@ -613,12 +616,15 @@ async fn bind_and_forget_session_roundtrip_with_sidecar() {
         err.contains("目录不存在"),
         "missing dir must fail honestly: {err}"
     );
-    assert_eq!(mgr.owner_of(key), None, "失败 bind 不得留下索引");
+    assert_eq!(mgr.owner_of(key).unwrap(), None, "失败 bind 不得留下索引");
 
     // bind happy path：索引登记 + sidecar 烧 project 字段（meta 原先不存在
     // ——upsert 语义直接建）。
     mgr.bind_session(key, &entry.id).expect("bind succeeds");
-    assert_eq!(mgr.owner_of(key).as_deref(), Some(entry.id.as_str()));
+    assert_eq!(
+        mgr.owner_of(key).unwrap().as_deref(),
+        Some(entry.id.as_str())
+    );
     let meta_path = nemesis_path::resolve_session_logs_dir_in_workspace(&main_ws)
         .join(format!("{}.meta.json", key.replace(':', "_")));
     let meta: serde_json::Value =
@@ -631,7 +637,7 @@ async fn bind_and_forget_session_roundtrip_with_sidecar() {
 
     // forget：索引摘除 + sidecar 归属摘除（title 等保留；meta 文件不删）。
     assert!(mgr.forget_session(key), "首次 forget 返回 true");
-    assert_eq!(mgr.owner_of(key), None);
+    assert_eq!(mgr.owner_of(key).unwrap(), None);
     let meta: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
     assert!(meta.get("project_id").and_then(|v| v.as_str()).is_none());
@@ -672,7 +678,10 @@ async fn remove_project_retains_session_binding_contract() {
     .expect("create project");
     let key = "agent:main:session:rmkeep1";
     mgr.bind_session(key, &entry.id).expect("bind succeeds");
-    assert_eq!(mgr.owner_of(key).as_deref(), Some(entry.id.as_str()));
+    assert_eq!(
+        mgr.owner_of(key).unwrap().as_deref(),
+        Some(entry.id.as_str())
+    );
 
     // remove：registry 摘除 + stop loop。绑定（索引 + sidecar）必须保留。
     // （singleton home 是进程内共享沙箱，注册表含其他用例残留——只断言
@@ -684,7 +693,7 @@ async fn remove_project_retains_session_binding_contract() {
     );
 
     assert_eq!(
-        mgr.owner_of(key).as_deref(),
+        mgr.owner_of(key).unwrap().as_deref(),
         Some(entry.id.as_str()),
         "remove 后归属刻意保留（Some(pid)），可用性闸在消费方"
     );
@@ -797,11 +806,11 @@ async fn recreate_same_path_project_adopts_orphan_sessions() {
     let v1 = mgr.create("收编A", dir_str).expect("create v1");
     let key = "agent:main:session:adopt18";
     mgr.bind_session(key, &v1.id).expect("bind to v1");
-    assert_eq!(mgr.owner_of(key).as_deref(), Some(v1.id.as_str()));
+    assert_eq!(mgr.owner_of(key).unwrap().as_deref(), Some(v1.id.as_str()));
 
     mgr.remove(&v1.id).expect("remove v1");
     assert_eq!(
-        mgr.owner_of(key).as_deref(),
+        mgr.owner_of(key).unwrap().as_deref(),
         Some(v1.id.as_str()),
         "remove 后绑定刻意保留（灰组语义）"
     );
@@ -810,7 +819,7 @@ async fn recreate_same_path_project_adopts_orphan_sessions() {
     let v2 = mgr.create("收编B", dir_str).expect("create v2 (same path)");
     assert_ne!(v1.id, v2.id, "重注册产生新 pid（缺陷形态的成因前置）");
     assert_eq!(
-        mgr.owner_of(key).as_deref(),
+        mgr.owner_of(key).unwrap().as_deref(),
         Some(v2.id.as_str()),
         "重注册后 owner_of 必须指向新 pid（重新收编，而非永久 unroutable）"
     );
@@ -1360,16 +1369,16 @@ mod w5r2 {
         let (mgr, _bus) = manager_with_bus(&home);
         mgr.reload_owner_index();
         assert_eq!(
-            mgr.owner_of("agent:main:session:w5a").as_deref(),
+            mgr.owner_of("agent:main:session:w5a").unwrap().as_deref(),
             Some("p_w5idx001"),
             "有效 sidecar 必须进索引"
         );
         assert!(
-            mgr.owner_of("agent:main:session:w5b").is_none(),
+            mgr.owner_of("agent:main:session:w5b").unwrap().is_none(),
             "坏 sidecar 跳过"
         );
         // 空 key 短路（不走磁盘）。
-        assert!(mgr.owner_of("").is_none());
+        assert!(mgr.owner_of("").unwrap().is_none());
         // display_label：注册表 miss + 空 session_key（sidecar 段短路）→ pid 兜底。
         assert_eq!(mgr.display_label("p_w5none1", ""), "p_w5none1");
     }
@@ -1508,12 +1517,12 @@ mod w5r2 {
         let sk = "agent:main:session:w5bind1";
         bridge.bind_session(sk, &entry.id).expect("bind ok");
         assert_eq!(
-            bridge.owner_of(sk).as_deref(),
+            bridge.owner_of(sk).unwrap().as_deref(),
             Some(entry.id.as_str()),
             "bind 后 owner_of 内存索引命中"
         );
         bridge.forget_session(sk);
-        assert!(bridge.owner_of(sk).is_none(), "forget 后索引清空");
+        assert!(bridge.owner_of(sk).unwrap().is_none(), "forget 后索引清空");
         // 二次 forget：索引已空（bool false）但 trait 委托照常走。
         bridge.forget_session(sk);
     }
@@ -1964,4 +1973,65 @@ fn adopt_candidates_in_fault_returns_enumerated_prefix() {
     // 首项即断 = 空候选（部分收尾语义，不 panic 不静默假装扫全）。
     let truncated = super::adopt_candidates_in(entries(Some(0)).into_iter(), &live, "D:/proj");
     assert!(truncated.is_empty());
+}
+
+/// BUG-20261224-002 回归锁：owner_of 三态——sidecar **读不出**（非
+/// NotFound）= `Err` 诚实上抛，不得混同「无 sidecar = 无绑定」的
+/// `Ok(None)`（静默 None 会把项目会话送进对话组/主 loop = 工作区边界
+/// 错位）。注入形态 = meta.json 换同名目录（确定性跨平台读失败）。
+#[tokio::test]
+async fn owner_of_sidecar_read_error_is_err_not_none() {
+    let home = unique_home("ownerof3state");
+    write_mini_model_config(&home);
+    let main_ws = home.join("workspace");
+    let shared = Arc::new(SharedResources {
+        home: home.clone(),
+        ..Default::default()
+    });
+    let sess_dir = home.join("sessions");
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    let store = Arc::new(nemesis_agent::session::SessionStore::new_with_storage(
+        &sess_dir,
+    ));
+    let mgr = ProjectLoopManager::new(shared, store, Arc::new(nemesis_bus::MessageBus::new()));
+
+    let logs_dir = nemesis_path::resolve_session_logs_dir_in_workspace(&main_ws);
+    std::fs::create_dir_all(&logs_dir).unwrap();
+
+    // 1) 无 sidecar = Ok(None)（合法无绑定，落对话组）；空 key 短路。
+    assert_eq!(
+        mgr.owner_of("agent:main:session:absent1").unwrap(),
+        None,
+        "无 sidecar = 合法无绑定"
+    );
+    assert_eq!(mgr.owner_of("").unwrap(), None);
+
+    // 2) 有效 sidecar = Ok(Some(pid))。
+    let stem_ok = "agent_main_session_boundok";
+    std::fs::write(
+        logs_dir.join(format!("{stem_ok}.meta.json")),
+        serde_json::json!({ "title": "ok", "project_id": "p_ok1", "project_path": "/x" })
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        mgr.owner_of("agent:main:session:boundok")
+            .unwrap()
+            .as_deref(),
+        Some("p_ok1"),
+        "有效 sidecar 命中绑定"
+    );
+
+    // 3) sidecar 读不出（meta.json 换同名目录）= Err（诚实拒绝），不得混同
+    //    None（读不出 ≠ 不存在）。
+    let stem_err = "agent_main_session_badread";
+    let meta_path = logs_dir.join(format!("{stem_err}.meta.json"));
+    std::fs::write(&meta_path, r#"{"project_id":"p_x"}"#).unwrap();
+    std::fs::remove_file(&meta_path).unwrap();
+    std::fs::create_dir(&meta_path).unwrap();
+    let err = mgr.owner_of("agent:main:session:badread").unwrap_err();
+    assert!(
+        err.contains("sidecar 读取失败"),
+        "诚实诊断（非静默无绑定）: {err}"
+    );
 }
