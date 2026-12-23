@@ -18,7 +18,7 @@
 //! - 2810 maybe_update_summary 的超阈值推进（长历史 + mock 摘要）。
 
 use super::*;
-use crate::test_support::{capture_logs, capture_logs_to_buf};
+use crate::test_support::capture_logs;
 use async_trait::async_trait;
 
 // ---------- 本地 mock（与 loop/tests.rs 同构，模块私有不可共享） ----------
@@ -1651,8 +1651,6 @@ async fn summarize_bare_concat_owned_error_arm() {
     let update = crate::r#loop::compact::SummaryUpdate {
         existing: "existing",
         new_segment_turns: 0,
-        ledger: &[],
-        exec_ledger: &[],
     };
     let out = summarize_bare_concat_owned(
         "summarize-bare-concat",
@@ -1665,78 +1663,6 @@ async fn summarize_bare_concat_owned_error_arm() {
     )
     .await;
     assert!(out.is_err(), "failed summary must yield Err");
-}
-
-/// maybe_update_summary 的 compaction stuck 计数（2882-2894）：预置
-/// last_summary_tokens + consecutive_failures，摘要失败 → 计数到顶 →
-/// stuck warn + paused。
-#[tokio::test]
-async fn maybe_update_summary_compaction_stuck_marks_paused() {
-    let (_guard, buf) = capture_logs_to_buf();
-    let instance = AgentInstance::new(test_config());
-    // 空转前缀闸：单消息须在摘要上限内（window=100 → 50 tok →
-    // ≤200 字符）——超限轮整段被闸门判「无事可做」，烧不到失败计数；stuck
-    // 闩的真失败形态 = 有效尺寸轮 + LLM 失败（ErrProvider）。同时总 tail
-    // 须超 keep_recent 预算（默认 20000）：600 轮 × 40 tok = 24000，边界
-    // 才会推进（new_c > c），触发侧记账块才可达。
-    let mut hist = vec![turn("system", "sys prompt")];
-    let body = "y".repeat(160);
-    for i in 0..600 {
-        hist.push(turn(if i % 2 == 0 { "user" } else { "assistant" }, &body));
-    }
-    instance.set_history(hist);
-
-    let agent_loop = AgentLoop::new(Box::new(ErrProvider), test_config());
-    // 窗口未知时 auto-summarization 整体被抑制（实证：
-    // 旧测试连 stuck 分支都没进过——capture 里只有 suppression warn）。挂
-    // config 文件给 model_list 条目带 context_window=100 解除抑制
-    // （loop/tests.rs keep_tokens_config_file 的注记）。
-    let cfg_path = std::env::temp_dir().join(format!(
-        "nemesis_test_s9_stuck_cfg_{}.json",
-        std::process::id()
-    ));
-    std::fs::write(
-        &cfg_path,
-        serde_json::json!({
-            "model_list": [{"model_name": "test-model", "context_window": 100}]
-        })
-        .to_string(),
-    )
-    .unwrap();
-    agent_loop.set_config_path(cfg_path.clone());
-    {
-        let mut states = agent_loop.compact_state.lock();
-        let st = states.entry("agent:test/s9stuck".to_string()).or_default();
-        st.last_summary_tokens = 1; // 任意 >0 → ineffective(1, 大 tail) = true
-        st.consecutive_failures = 1; // ineffective 再 +1 即达 COMPACT_STUCK_LIMIT=2
-    }
-    // stuck 判定在 summarize LLM 调用**之前**（纯 token 数比较）：大 tail →
-    // will_summarize → ineffective → 计数到顶 → warn + paused_stuck 提前
-    // return，provider 永不被调。
-    agent_loop
-        .maybe_update_summary(&instance, "agent:test/s9stuck", "web", "chat1", true)
-        .await;
-    // 名字承诺 marks_paused——此前零断言，计数到顶的
-    // warn + paused 闩回归（阈值比错/闩没置）测试照绿。
-    let captured = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
-    assert!(
-        !captured.contains("context window unknown"),
-        "config 已提供窗口，不得再被 W2 抑制\n--- captured ---\n{captured}"
-    );
-    assert!(
-        captured.contains("compaction stuck"),
-        "计数到顶必须发出 compaction stuck 警告并暂停自动压缩\n--- captured ---\n{captured}"
-    );
-    let states = agent_loop.compact_state.lock();
-    let st = states
-        .get("agent:test/s9stuck")
-        .expect("compact state entry");
-    assert!(
-        st.consecutive_failures >= 2,
-        "失败计数必须到达 COMPACT_STUCK_LIMIT(2)，实际 {}",
-        st.consecutive_failures
-    );
-    let _ = std::fs::remove_file(&cfg_path);
 }
 
 // ============================================================================

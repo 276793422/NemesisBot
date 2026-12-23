@@ -121,7 +121,7 @@ impl ValidationPolicy for BuiltinValidationPolicy {
 // CompactPolicy —— 上下文压缩（盘点 #17/#18；触发 + 执行两刀）
 // ---------------------------------------------------------------------------
 
-/// 压缩触发入参（混合信号投影；宿主在 stuck 闩 / soft 记账 / summarizing
+/// 压缩触发入参（混合信号投影；宿主在失败退避 / soft 记账 / summarizing
 /// 互斥等状态治理**之前**调——组件只决定「压不压」，状态治理照走原路径）。
 pub struct CompactTriggerInput {
     pub session_key: String,
@@ -155,8 +155,9 @@ pub enum CompactTriggerVerdict {
 /// 压缩执行入参（引用传递零克隆；WASM 桥在边界做截断投影）。
 pub struct CompactExecInput<'a> {
     pub session_key: &'a str,
-    /// 待折叠前缀 `history[..new_c]`（含旧摘要覆盖区间——内置语义每次从
-    /// 源头全量重摘，不增量）。
+    /// 待折叠前缀 `history[..new_c]`（含旧摘要覆盖区间——内置语义：增量轮
+    /// 只摘新增段，每若干次采纳后全前缀重摘一次；全量按估算装不下窗口时
+    /// 逐级降级，见 `compact::summarize_prefix_owned`）。
     pub prefix: &'a [crate::types::ConversationTurn],
     /// 既有摘要（空串 = 首次压缩）。
     pub existing_summary: &'a str,

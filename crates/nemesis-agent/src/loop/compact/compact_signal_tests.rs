@@ -5,12 +5,21 @@
 //!   比较（取大者早触发，安全侧）；无 usage 的 lane 回落纯估算（不多触发）；
 //! -无进展守卫——摘要采用前用同轴估算比较压缩前后（基线 = 旧摘要 +
 //!   尾巴，不含 provider 实报的 system+tools 开销——2026-10-19 根修），省幅
-//!   不足 5% 弃用并计入 no_progress；连续 2 次暂停自动压缩（stuck 闩，
-//!   provider 不再被调）；成功采用清零计数。
+//!   不足 5% 弃用（徽标限频单发可见；2026-12-23 减法手术：不再计数置闩
+//!   暂停自动压缩——模型能响应只是质量不行，同 tail 再触发仍发起）；成功
+//!   采用照常。
+//! -失败退避——LLM Err（含内层重试两连败）→ 600s 有界退避静默跳过；
+//!   成功采用 / 呼吸臂（信号回落）/ force 成功清退避；Skip 判定不置退避
+//!   （2026-12-23 减法手术，替代旧 stuck 永闩 + 救援 + 熔断三件套）。
+//! -玩具窗口退役——三次加固后摘要请求按自身 wire 估算分带（规则 R），窗口
+//!   100 连最小摘要请求（指令骨架 ≈ 200 tok）都装不下恒落降级带；机制类
+//!   用例统一可行窗口（`test_support::SUMMARY_WINDOW`）+ 钉住触发点 75
+//!   （`test_support::PINNED_TRIGGER`），触发/边界/尾巴算术逐位一致。
 //!
 //! 独立测试文件（生产文件只保留声明行，仓库纪律）；provider/turn 辅助自建
 //! （与 ws2_compact_tests 同理——那份的辅助是模块私有）。
 
+use super::test_support::{PINNED_TRIGGER, SUMMARY_WINDOW};
 use super::*;
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -63,7 +72,7 @@ fn tool_pair(id: &str, answer: &str, result: &str) -> Vec<crate::types::Conversa
 
 /// 计数 + 队列回复的 mock provider：队列按序消费；耗尽 → Err fallback。
 /// 计数器是 `Arc` 共享的（agent_loop 把 provider 装箱成 trait object 后
-/// 具体类型被抹掉——断言「守卫暂停后 provider 不再被调」走共享计数器）。
+/// 具体类型被抹掉——断言「失败退避窗内 provider 不再被调」走共享计数器）。
 struct QueueProvider {
     replies: std::sync::Mutex<std::collections::VecDeque<Result<String, String>>>,
     calls: Arc<AtomicUsize>,
@@ -118,14 +127,14 @@ fn keep_tokens_config(tag: &str, keep: usize) -> std::path::PathBuf {
         "nemesis_test_compact_signal_{tag}_{}.json",
         std::process::id()
     ));
-    // 条目带 context_window=100——窗口已知才不禁自动压缩
-    // （本文件测的是信号/预算机制，不是窗口解析；与 instance
-    // set_context_window(100) 的阈值语义一致）。
+    // 条目带 context_window + compact_context_tokens=PINNED_TRIGGER——窗口
+    // 已知才不禁自动压缩；触发点钉 75（机制类用例需可行窗口 SUMMARY_WINDOW，
+    // 玩具窗口 100 恒落降级带，见文件头）。
     std::fs::write(
         &path,
         serde_json::json!({
             "agents": {"defaults": {"compact_keep_recent_tokens": keep}},
-            "model_list": [{"model_name": "test-model", "context_window": 100}]
+            "model_list": [{"model_name": "test-model", "context_window": SUMMARY_WINDOW, "compact_context_tokens": PINNED_TRIGGER}]
         })
         .to_string(),
     )
@@ -134,8 +143,11 @@ fn keep_tokens_config(tag: &str, keep: usize) -> std::path::PathBuf {
 }
 
 /// keep + per-model `summarizer_prefix_reuse: true` 配置（F3 grounding
-/// multipart 形态用——false/缺省走 bare 单调用形态）。
-fn prefix_reuse_config(tag: &str, keep: usize) -> std::path::PathBuf {
+/// 全前缀重摘形态用——false/缺省走 bare 单调用形态）。窗口可指定：全量
+/// 路径「先估后发」（2026-12-23 减法手术）下只有覆盖段估算 ≤ 窗口才发
+/// 全量单请求——玩具窗口 100 装不下多轮前缀，测「真走到全量」的用例要
+/// 按前缀体积配窗口。
+fn prefix_reuse_window_config(tag: &str, keep: usize, window: usize) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
         "nemesis_test_compact_prefix_reuse_{tag}_{}.json",
         std::process::id()
@@ -144,7 +156,31 @@ fn prefix_reuse_config(tag: &str, keep: usize) -> std::path::PathBuf {
         &path,
         serde_json::json!({
             "agents": {"defaults": {"compact_keep_recent_tokens": keep}},
-            "model_list": [{"model_name": "test-model", "context_window": 100, "summarizer_prefix_reuse": true}]
+            "model_list": [{"model_name": "test-model", "context_window": window, "summarizer_prefix_reuse": true}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+/// pinned 变体：可行窗口 + per-model `compact_context_tokens` 钉住触发点
+/// （2026-12-23 三次加固配套——机制类用例不再依赖窗口比例推导触发点）。
+fn prefix_reuse_pinned_config(
+    tag: &str,
+    keep: usize,
+    window: usize,
+    trigger: i64,
+) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "nemesis_test_compact_prefix_pinned_{tag}_{}.json",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        serde_json::json!({
+            "agents": {"defaults": {"compact_keep_recent_tokens": keep}},
+            "model_list": [{"model_name": "test-model", "context_window": window, "summarizer_prefix_reuse": true, "compact_context_tokens": trigger}]
         })
         .to_string(),
     )
@@ -162,7 +198,7 @@ fn chain_timeout_config(tag: &str, keep: usize, secs: i64) -> std::path::PathBuf
         &path,
         serde_json::json!({
             "agents": {"defaults": {"compact_keep_recent_tokens": keep, "compact_chain_timeout_secs": secs}},
-            "model_list": [{"model_name": "test-model", "context_window": 100}]
+            "model_list": [{"model_name": "test-model", "context_window": SUMMARY_WINDOW, "compact_context_tokens": PINNED_TRIGGER}]
         })
         .to_string(),
     )
@@ -192,12 +228,13 @@ fn compact_point_config(tag: &str, keep: usize, compact: i64) -> std::path::Path
 }
 
 /// 标准低估算历史：system(4 tok) + 7 × user/assistant(各 "x".repeat(40) =
-/// 10 tok) → tail 估算 74 < threshold 75（context_window=100）——纯估算不触发。
+/// 10 tok) → tail 估算 74 < threshold 75（配套 config 钉住）——纯估算不触发。
 /// （2026-11-09 实报锚定 B1：估算公式 chars×2/5 → len/4，载荷长度按新公式
 /// 换算保持原 token 值，下游触发/边界算术逐位不变。）
 fn low_estimate_history() -> AgentInstance {
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100); // threshold = 75 tokens
+    // trigger=75 来自配套 config 的 compact_context_tokens 钉住（非窗口比例）。
+    instance.set_context_window(SUMMARY_WINDOW);
     instance.set_history(vec![
         turn("system", "system prompt!"),
         turn("user", &"x".repeat(40)),
@@ -639,14 +676,15 @@ fn context_status_exposes_anchor_components_and_state() {
 // 无进展守卫
 // ---------------------------------------------------------------------------
 
-/// 估算单独超阈值（无实报）→ 触发；摘要与尾巴同尺寸 → 守卫弃用 + no_progress
-/// 计数；连续 2 次弃用 → stuck 暂停（provider 不再被调）。
+/// 估算单独超阈值（无实报）→ 触发；摘要与尾巴同尺寸 → 守卫弃用。弃用
+/// 不暂停（2026-12-23 减法手术：no_progress 计数 / stuck 闩退役——模型能
+/// 响应只是质量不行，徽标限频单发可见即可）；同 tail 再次触发仍真实发起。
 #[tokio::test]
-async fn b2_no_progress_discard_then_pause() {
+async fn b2_no_progress_discard_no_pause() {
     // 触发形态：context_window=100（threshold 75），system(4) + 8 × 10 tok
     // = 84 ≥ 75；keep=10 → covers 8，新尾巴 1 条。
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100);
+    instance.set_context_window(SUMMARY_WINDOW);
     instance.set_history(vec![
         turn("system", "system prompt!"),
         turn("user", &"x".repeat(40)),
@@ -670,7 +708,7 @@ async fn b2_no_progress_discard_then_pause() {
         8,
         0,
     );
-    let cfg_path = keep_tokens_config("b2pause", 10);
+    let cfg_path = keep_tokens_config("b2nopause", 10);
     agent_loop.set_config_path(cfg_path.clone());
 
     // 第 1 轮：触发 → 摘要无进展 → 弃用（covers 不进、cache None）。
@@ -678,42 +716,27 @@ async fn b2_no_progress_discard_then_pause() {
         .maybe_update_summary(&instance, "s", "web", "c", true)
         .await;
     assert!(instance.get_summary_cache().is_none(), "无进展摘要被弃用");
-    let (np, stuck) = {
-        let states = agent_loop.compact_state.lock();
-        let st = states.get("s").unwrap();
-        (st.no_progress, st.stuck)
-    };
-    assert_eq!(np, 1, "第 1 次无进展计数");
-    assert!(!stuck);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "第 1 次真实发起");
 
-    // 第 2 轮：同 tail 再触发（last_summary_tokens 已记账 → ineffective 轴
-    // 同步 +1）→ 再弃用 → no_progress=2 → stuck 置位。
+    // 第 2 轮：同 tail 再触发 → 仍真实发起（弃用不暂停、无闩）→ 再弃用。
     agent_loop
         .maybe_update_summary(&instance, "s", "web", "c", true)
         .await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "弃用不暂停：同 tail 再触发仍发起摘要调用"
+    );
     assert!(instance.get_summary_cache().is_none());
-    let (np, stuck) = {
-        let states = agent_loop.compact_state.lock();
-        let st = states.get("s").unwrap();
-        (st.no_progress, st.stuck)
-    };
-    assert_eq!(np, 2, "连续第 2 次无进展");
-    assert!(stuck, "达 COMPACT_NO_PROGRESS_LIMIT → 暂停自动压缩");
-
-    // 第 3 轮：stuck 闩 → 提前 return，provider 不再被调。
-    agent_loop
-        .maybe_update_summary(&instance, "s", "web", "c", true)
-        .await;
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "暂停后不再烧摘要 LLM 调用");
     let _ = std::fs::remove_file(&cfg_path);
 }
 
-/// 正常压缩不受守卫影响：弃用 1 次后换小摘要 → 采用 + no_progress 清零；
-/// 守卫阈值 5% 不会被真实有效压缩误伤（signal 84 → projected 14，saved 83%）。
+/// 正常压缩不受守卫影响：弃用 1 次后换小摘要 → 采用；守卫阈值 5% 不会
+/// 被真实有效压缩误伤（signal 84 → projected 14，saved 83%）。
 #[tokio::test]
-async fn b2_effective_summary_adopted_and_counter_resets() {
+async fn b2_effective_summary_adopted_after_discard() {
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100);
+    instance.set_context_window(SUMMARY_WINDOW);
     instance.set_history(vec![
         turn("system", "system prompt!"),
         turn("user", &"x".repeat(40)),
@@ -755,13 +778,6 @@ async fn b2_effective_summary_adopted_and_counter_resets() {
     // 开头合法（wire 首条非 system = 摘要 user turn）。
     assert_eq!(cache.covers_up_to, 8);
     assert_eq!(cache.text, "SUMMARY");
-    let np = agent_loop
-        .compact_state
-        .lock()
-        .get("s")
-        .unwrap()
-        .no_progress;
-    assert_eq!(np, 0, "成功采用清零 no_progress");
     let _ = std::fs::remove_file(&cfg_path);
 }
 
@@ -771,10 +787,10 @@ async fn b2_effective_summary_adopted_and_counter_resets() {
 /// （旧摘要 + 尾巴），provider 信号只参与触发判定。
 #[tokio::test]
 async fn b2_baseline_is_estimate_axis_not_inflated_provider_signal() {
-    // 触发形态同 b2_no_progress_discard_then_pause：threshold 75，tail 84；
+    // 触发形态同 b2_no_progress_discard_no_pause：threshold 75，tail 84；
     // 预注 provider 信号 2000 模拟大 system+tools 开销。
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100);
+    instance.set_context_window(SUMMARY_WINDOW);
     instance.set_history(vec![
         turn("system", "system prompt!"),
         turn("user", &"x".repeat(40)),
@@ -815,13 +831,6 @@ async fn b2_baseline_is_estimate_axis_not_inflated_provider_signal() {
         instance.get_summary_cache().is_none(),
         "开销抬高的 provider 信号不得让零进展摘要过闸"
     );
-    let np = agent_loop
-        .compact_state
-        .lock()
-        .get("s")
-        .unwrap()
-        .no_progress;
-    assert_eq!(np, 1, "无进展计数照常 +1");
 
     // 第 2 轮：projected = 2 + 10 = 12 → saved 72 ≥ 4 → 采用（反向：provider
     // 信号在场也不得误弃有效摘要）。
@@ -942,7 +951,8 @@ async fn clamp_notice_fires_once_even_below_soft() {
 
 // ---------------------------------------------------------------------------
 // 空转前缀闸（小窗口实测根修）：system turn 占据前缀时
-// `new_c > c` 是假前进——空转曾按失败记账，两轮烧掉 stuck 闩暂停自动压缩。
+// `new_c > c` 是假前进——空转是 Skip 判定不烧失败轴（旧代码曾按失败记账，
+// 两轮置闩暂停自动压缩，该闩已退役）。
 // ---------------------------------------------------------------------------
 
 /// 纯函数：前缀只剩 system（边界停在 1）→ false（无事可做）。
@@ -1015,7 +1025,7 @@ fn gate_no_panic_on_boundary_regression() {
 }
 
 /// 行为回归（死亡螺旋逆向）：巨大 system + 小尾巴预算 → 首次触发被闸门
-/// 拦截（provider 零调用、失败计数零），历史长过尾巴预算后闸门自然放开
+/// 拦截（provider 零调用、失败轴零残留），历史长过尾巴预算后闸门自然放开
 /// → 摘要正常发生（covers 推进）。旧代码在就烧掉 stuck 闩。
 #[tokio::test]
 async fn noop_prefix_gate_blocks_then_opens_as_history_grows() {
@@ -1038,7 +1048,7 @@ async fn noop_prefix_gate_blocks_then_opens_as_history_grows() {
     // threshold 75 → 触发。
     let huge_system = "S".repeat(400);
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100);
+    instance.set_context_window(SUMMARY_WINDOW);
     instance.set_history(vec![
         turn("system", &huge_system),
         turn("user", &"x".repeat(40)),
@@ -1057,16 +1067,13 @@ async fn noop_prefix_gate_blocks_then_opens_as_history_grows() {
         instance.get_summary_cache().is_none(),
         "无事可摘要，covers 不推进"
     );
-    let failures = agent_loop
+    let backoff = agent_loop
         .compact_state
         .lock()
         .get("s")
-        .map(|s| s.consecutive_failures);
-    assert_eq!(
-        failures,
-        Some(0),
-        "空转不计失败（旧代码此处 +1，两轮烧掉 stuck 闩）"
-    );
+        .unwrap()
+        .backoff_until;
+    assert!(backoff.is_none(), "空转是 Skip 判定，不置失败退避");
 
     // 历史长过尾巴预算（3 组问答）→ 闸门放开，摘要发生。F2（钳制删除）
     // 后边界到 4（保留 [a4, u5, a6] 30 tok），折叠区 [system, u1, a2, u3]
@@ -1091,12 +1098,16 @@ async fn noop_prefix_gate_blocks_then_opens_as_history_grows() {
     );
     let cache = instance.get_summary_cache().expect("有效前进 → 摘要被采用");
     assert_eq!(cache.covers_up_to, 4);
-    let failures_after = agent_loop
-        .compact_state
-        .lock()
-        .get("s")
-        .map(|s| s.consecutive_failures);
-    assert_eq!(failures_after, Some(0), "全程零失败记账");
+    assert!(
+        agent_loop
+            .compact_state
+            .lock()
+            .get("s")
+            .unwrap()
+            .backoff_until
+            .is_none(),
+        "全程零失败记账"
+    );
     let _ = std::fs::remove_file(&cfg_path);
 }
 
@@ -1105,8 +1116,8 @@ async fn noop_prefix_gate_blocks_then_opens_as_history_grows() {
 // ---------------------------------------------------------------------------
 
 /// 配置助手：keep + `agents.defaults.compact_boundary` 开关二合一
-/// （`boundary=None` = 键不写 = 缺省 off；条目带 context_window=100 →
-/// trigger=75、soft=50）。
+/// （`boundary=None` = 键不写 = 缺省 off；条目带 context_window +
+/// compact_context_tokens=PINNED_TRIGGER → trigger=75、soft=50）。
 fn boundary_config(tag: &str, keep: usize, boundary: Option<bool>) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
         "nemesis_test_compact_boundary_{tag}_{}.json",
@@ -1120,7 +1131,7 @@ fn boundary_config(tag: &str, keep: usize, boundary: Option<bool>) -> std::path:
         &path,
         serde_json::json!({
             "agents": {"defaults": defaults},
-            "model_list": [{"model_name": "test-model", "context_window": 100}]
+            "model_list": [{"model_name": "test-model", "context_window": SUMMARY_WINDOW, "compact_context_tokens": PINNED_TRIGGER}]
         })
         .to_string(),
     )
@@ -1134,7 +1145,7 @@ fn boundary_config(tag: &str, keep: usize, boundary: Option<bool>) -> std::path:
 /// "sys prompt"=3、"x"×40=10。）
 fn soft_band_history() -> AgentInstance {
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100); // trigger = 75, soft = 50
+    instance.set_context_window(SUMMARY_WINDOW); // trigger = 75, soft = 50
     instance.set_history(vec![
         turn("system", "sys prompt"),
         turn("user", &"x".repeat(40)),
@@ -1249,7 +1260,7 @@ async fn b17_below_soft_no_trigger_even_boundary_on() {
     let cfg_path = boundary_config("below", 10, Some(true));
     agent_loop.set_config_path(cfg_path.clone());
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100);
+    instance.set_context_window(SUMMARY_WINDOW);
     instance.set_history(vec![
         turn("system", "sys prompt"),
         turn("user", &"x".repeat(40)),
@@ -1319,7 +1330,7 @@ async fn round_top_uses_standard_trigger_even_boundary_on() {
     let cfg_path = boundary_config("roundtop_over", 10, Some(true));
     agent_loop.set_config_path(cfg_path.clone());
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100); // trigger = 75
+    instance.set_context_window(SUMMARY_WINDOW); // trigger = 75
     instance.set_history(vec![
         turn("system", "sys prompt"),
         turn("user", &"x".repeat(40)),
@@ -1350,13 +1361,16 @@ async fn round_top_uses_standard_trigger_even_boundary_on() {
     let _ = std::fs::remove_file(&cfg_path);
 }
 
-/// 中途轴 user 边界 · live 400 回归钉（2026-11-27 glm-5.3-flash 实测抓捕）：
-/// turn-1 中途历史 [sys, user, assistant(tool_use), tool, tool]——折叠区在
-/// user 边界钳制后只剩 system 前缀（无可摘要内容）→ 诚实 no-op（provider
-/// 零调用、cache 不动），绝不把 user 折掉制造 assistant 开头请求
-/// （anthropic 端点 400 [1214] messages 参数非法）。
+/// 中途轴 no-op · live 400 回归钉（2026-11-27 glm-5.3-flash 实测抓捕）：
+/// turn-1 中途历史 [sys, user, assistant(tool_use), tool, tool]——可折叠区
+/// 唯一的 user 轮超限（9000 字符 ≈ 2250 tok > max_msg_tokens = 窗口/2 =
+/// 2048，超限由夹具体积构造；旧玩具窗口 100 的「75>50」判超限依赖已随
+/// 可行窗口退役）→ worthwhile 闸 false → 诚实 no-op（provider 零调用、
+/// cache 不动），绝不制造 assistant 开头的下一请求（anthropic 端点 400
+/// [1214] messages 参数非法）。F2 解耦后折叠边界可落任意几何，no-op 由
+/// 空转前缀闸 + worthwhile 闸把守。
 #[tokio::test]
-async fn mid_turn_user_boundary_skips_when_only_system_foldable() {
+async fn mid_turn_oversized_only_fold_region_skips_summarizer() {
     let (provider, calls) = QueueProvider::boxed(vec![]);
     let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
     let agent_loop = AgentLoop::new_bus(
@@ -1370,14 +1384,14 @@ async fn mid_turn_user_boundary_skips_when_only_system_foldable() {
     let cfg_path = boundary_config("midturn_skip", 10, None);
     agent_loop.set_config_path(cfg_path.clone());
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100); // trigger = 75
+    instance.set_context_window(SUMMARY_WINDOW); // trigger = 75, max_msg = 2048
     instance.set_history(vec![
         turn("system", "sys prompt"),
-        turn("user", &"x".repeat(300)), // 当前任务消息（>阈值的大尾巴成员）
+        turn("user", &"x".repeat(9000)), // 2250 tok > max_msg_tokens → 无可摘要轮
         turn("assistant", &"x".repeat(40)),
         turn("tool", &"x".repeat(40)),
         turn("tool", &"x".repeat(40)),
-    ]); // 尾部远超 75：触发条件满足，但可折叠区为空
+    ]); // 尾部远超 75：触发条件满足，但可折叠区无合格轮
 
     agent_loop
         .maybe_update_summary(&instance, "s", "web", "c", false)
@@ -1386,7 +1400,7 @@ async fn mid_turn_user_boundary_skips_when_only_system_foldable() {
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
-        "折叠区只剩 system → 无可摘要内容，诚实 no-op 不打摘要器"
+        "可折叠区唯一 user 轮超限 → worthwhile=false，诚实 no-op 不打摘要器"
     );
     assert!(
         instance.get_summary_cache().is_none(),
@@ -1414,7 +1428,7 @@ async fn mid_turn_boundary_folds_through_last_exchange() {
     let cfg_path = boundary_config("midturn_fold", 10, None);
     agent_loop.set_config_path(cfg_path.clone());
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100); // trigger = 75
+    instance.set_context_window(SUMMARY_WINDOW); // trigger = 75
     instance.set_history(vec![
         turn("system", "sys prompt"),
         turn("user", &"x".repeat(60)),      // u1
@@ -1532,20 +1546,10 @@ async fn force_full_fold_exempt_from_user_clamp() {
 // BUG-20261119-175 敌意实报不 panic
 // ---------------------------------------------------------------------------
 
-/// 纯函数面：usize::MAX 级入参裸乘 90 曾 debug panic（BUG-20261119-175）；
-/// 饱和后常规 90% 平台语义不变。
-#[test]
-fn summarize_was_ineffective_hostile_no_panic() {
-    assert!(summarize_was_ineffective(usize::MAX, usize::MAX));
-    assert!(!summarize_was_ineffective(usize::MAX, 0));
-    assert!(summarize_was_ineffective(100, 90));
-    assert!(!summarize_was_ineffective(100, 89));
-}
-
 /// 敌意端点 u64 大量级实报（`usage_full_input` 钳负饱和后的形状）——
-/// soft 提示 signal*100、stuck 判定 last*90、观测面 used*100/比例投影/
+/// soft 提示 signal*100、观测面 used*100/比例投影/
 /// 展示乘法全部走通不 panic。第二轮前重新锚定（首轮压缩采纳已作废锚点、
-/// 信号回落纯估算），才能踩到 last_summary_tokens 已记账巨值的 stuck 比较。
+/// 信号回落纯估算），退避/呼吸臂位点同样不 panic（巨值比较恒饱和）。
 #[tokio::test]
 async fn hostile_provider_signal_no_panic() {
     let (provider, _calls) =
@@ -1566,12 +1570,12 @@ async fn hostile_provider_signal_no_panic() {
     agent_loop.note_compaction_provider_signal("s", u64::MAX / 2, 8);
     // 锚点在 = 观测面 used 巨值——pct_trigger / 比例投影 / 展示乘法全走。
     let _status = agent_loop.session_context_status("s");
-    // 第一轮：soft 提示行（signal*100）+ 触发压缩 + last_summary_tokens 记账巨值。
+    // 第一轮：soft 提示行（signal*100）+ 触发压缩 + provider 实报记账巨值。
     agent_loop
         .maybe_update_summary(&instance, "s", "web", "c", true)
         .await;
     assert!(instance.get_summary_cache().is_some(), "巨值实报应触发压缩");
-    // 第二轮：summarize_was_ineffective(last*90) 位点（首轮已记账巨值）。
+    // 第二轮：重新锚定后的触发/退避/呼吸臂位点（首轮已记账巨值信号）。
     agent_loop.note_compaction_provider_signal("s", u64::MAX / 2, 8);
     agent_loop
         .maybe_update_summary(&instance, "s", "web", "c", true)
@@ -1580,15 +1584,15 @@ async fn hostile_provider_signal_no_panic() {
 }
 
 // ---------------------------------------------------------------------------
-// 2026-11-23 三 BUG 批 1：误记账根修 + force 清闩 + 死人开关
+// 2026-11-23 三 BUG 批 1：误记账根修（2026-12-23 减法手术后仍有效的语义）
 // ---------------------------------------------------------------------------
 
-/// ① 误记账根修回归锁（16:05 事故形态）：连续三轮**全部成功采用**的压缩
-/// 不得置 stuck 闩。旧代码：每轮 tick 在压缩运行前按上一轮基线记账——
-/// 成功臂不清 failures/last_summary_tokens → 旧基线被带到下一轮 tick →
-/// 「摘要成功」被误记账成 ineffective → 第三轮 tick failures=2 置闩 →
-/// provider 只被调 2 次。修复后：成功臂清零失败轴 → 下一轮 ineffective?(0,·)
-/// 恒 false → 三轮全跑（calls==3）。
+/// ① 误记账回归锁（16:05 事故形态）：连续三轮**全部成功采用**的压缩
+/// 全部真实执行（calls==3）。旧代码：每轮 tick 在压缩运行前按上一轮基线
+/// 记账——成功臂不清失败轴 → 旧基线被带到下一轮 tick → 「摘要成功」被误
+/// 记账成 ineffective → 第三轮 tick failures=2 置闩 → provider 只被调 2 次。
+/// 减法手术后失败轴只剩 backoff_until（成功臂清退避）——闩死形态结构性
+/// 不可能，本测试保住「三轮全跑」的原始语义。
 #[tokio::test]
 async fn success_adoption_clears_failure_axis_no_latch_on_successive_successes() {
     let (provider, calls) = QueueProvider::boxed(vec![
@@ -1610,7 +1614,7 @@ async fn success_adoption_clears_failure_axis_no_latch_on_successive_successes()
     let instance = low_estimate_history(); // 8 turns；window 100 → threshold 75
 
     // 轮 1：note(90, 8) → 触发 → tick（last=0 → ineffective false）→
-    // last=90 → 摘要成功采用 covers=7 → 成功臂清 failures/last。
+    // last=90 → 摘要成功采用 covers=7 → 成功臂清退避。
     agent_loop.note_compaction_provider_signal("s", 90, 8);
     agent_loop
         .maybe_update_summary(&instance, "s", "web", "c", true)
@@ -1645,27 +1649,31 @@ async fn success_adoption_clears_failure_axis_no_latch_on_successive_successes()
         3,
         "连续三轮成功压缩全部真实执行（旧代码第三轮被误记账闩死，calls==2）"
     );
-    let (failures, stuck, last) = {
-        let states = agent_loop.compact_state.lock();
-        let st = states.get("s").unwrap();
-        (st.consecutive_failures, st.stuck, st.last_summary_tokens)
-    };
-    assert_eq!(failures, 0);
-    assert!(!stuck, "全成功序列不得置闩");
-    assert_eq!(last, 0, "成功臂清零 last_summary_tokens（轴无关干净起点）");
+    assert!(
+        agent_loop
+            .compact_state
+            .lock()
+            .get("s")
+            .unwrap()
+            .backoff_until
+            .is_none(),
+        "全成功序列失败退避不得置位"
+    );
     let _ = std::fs::remove_file(&cfg_path);
 }
 
-/// ③ force 清闩：两轮无进展置闩后，手动 /compact（force_compression）成功
-/// → stuck/failures/no_progress/last_summary_tokens 全清 → 自动压缩恢复
-/// （下一条 auto 触发真实跑，不再被闩拦截）。两条暂停注记承诺的
-/// 「可手动 /compact 强制压缩」由此闭环。
+/// ③ 失败退避：LLM Err（with_one_retry 两连败）→ 600s 有界退避置位 →
+/// 退避窗内 auto 触发静默跳过（provider 不被调）→ 手动 /compact（force）
+/// 成功清退避 → 自动压缩恢复（下一条 auto 触发真实跑）。失败注记承诺的
+/// 「约 10 分钟后自动重试，手动 /compact 可立即重试」由此闭环
+/// （2026-12-23 减法手术：退避替代旧 stuck 闩 + force 清闩四件套）。
 #[tokio::test]
-async fn force_success_clears_latch_and_auto_resumes() {
+async fn failure_sets_backoff_and_skips_next_attempt_then_clears() {
     let (provider, calls) = QueueProvider::boxed(vec![
-        Ok("x".repeat(300)),       // 无进展摘要（弃用）
-        Ok("x".repeat(300)),       // 无进展摘要（弃用）→ no_progress=2 → stuck
-        Ok("SUMMARY".to_string()), // force 摘要（采用）
+        Err("upstream 500".to_string()), // with_one_retry 第 1 发
+        Err("upstream 500".to_string()), // 第 2 发 → 失败臂置 backoff_until
+        Ok("SUMMARY".to_string()),       // force 摘要（采用，清退避）
+        Ok("SUMMARY".to_string()),       // 恢复后的 auto 摘要
     ]);
     let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
     let agent_loop = AgentLoop::new_bus(
@@ -1676,11 +1684,11 @@ async fn force_success_clears_latch_and_auto_resumes() {
         8,
         0,
     );
-    let cfg_path = keep_tokens_config("forceclear", 10);
+    let cfg_path = keep_tokens_config("backoffclear", 10);
     agent_loop.set_config_path(cfg_path.clone());
     // 9 turns（system + 8），tail 估算 80 ≥ 75 触发；无实报纯估算。
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100);
+    instance.set_context_window(SUMMARY_WINDOW);
     instance.set_history(vec![
         turn("system", "system prompt!"),
         turn("user", &"x".repeat(40)),
@@ -1693,43 +1701,46 @@ async fn force_success_clears_latch_and_auto_resumes() {
         turn("assistant", &"x".repeat(40)),
     ]);
 
-    // 置闩（同 b2_no_progress_discard_then_pause 形态）。
+    // 失败一轮 → backoff_until 置位（600s 内）。
     agent_loop
         .maybe_update_summary(&instance, "s", "web", "c", true)
         .await;
-    agent_loop
-        .maybe_update_summary(&instance, "s", "web", "c", true)
-        .await;
-    assert!(
-        agent_loop.compact_state.lock().get("s").unwrap().stuck,
-        "前置：两轮无进展已置闩"
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(instance.get_summary_cache().is_none(), "失败无摘要产出");
+    let backoff = agent_loop
+        .compact_state
+        .lock()
+        .get("s")
+        .unwrap()
+        .backoff_until;
+    assert!(backoff.is_some(), "LLM Err 置失败退避");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "with_one_retry 两连败");
 
-    // force 成功 → 清闩四件套。
+    // 退避窗内再触发 → 静默跳过，provider 不被调。
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "退避期内不再烧摘要 LLM 调用（有界自释放，非永闩）"
+    );
+
+    // force 成功 → 清退避。
     agent_loop.force_compression(&instance, "s").await;
     assert_eq!(instance.get_summary_cache().unwrap().text, "SUMMARY");
-    let (stuck, failures, np, last) = {
-        let states = agent_loop.compact_state.lock();
-        let st = states.get("s").unwrap();
-        (
-            st.stuck,
-            st.consecutive_failures,
-            st.no_progress,
-            st.last_summary_tokens,
-        )
-    };
-    assert!(!stuck, "force 成功清 stuck 闩");
-    assert_eq!(
-        (failures, np, last),
-        (0, 0, 0),
-        "force 成功清失败轴两件 + no_progress"
+    assert!(
+        agent_loop
+            .compact_state
+            .lock()
+            .get("s")
+            .unwrap()
+            .backoff_until
+            .is_none(),
+        "force 成功清失败退避"
     );
 
-    // 自动压缩恢复：追加一组问答（user-first 钳制下 covers 已钉在 7——
-    // 旧历史无可推进，需新交换才能前进边界）→ 重新锚定触发 → tick 正常
-    // 记账（不被闩拦）→ 摘要真实发起（队列耗尽返回 Err 也算「发起了」
-    // ——断言对象是闸放行，不是摘要结果）。
+    // 自动压缩恢复：追加一组问答（user-first 钳制下 covers 已钉——旧历史
+    // 无可推进，需新交换才能前进边界）→ 重新锚定触发 → 摘要真实发起。
     {
         let mut hist = instance.get_history();
         hist.push(turn("user", &"x".repeat(40)));
@@ -1742,171 +1753,8 @@ async fn force_success_clears_latch_and_auto_resumes() {
         .await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        5,
-        "闩清后 auto 路径恢复发起摘要调用（2 弃用 + 1 force + 2 auto——队列耗尽 Err 走 with_one_retry 同窗重试一次）"
-    );
-    let _ = std::fs::remove_file(&cfg_path);
-}
-
-/// ④ 死人开关放行：stuck 闩置位 + 信号 ≥ 窗口 95% → 放行一次救援摘要
-/// （provider 被调、last_rescue 记账、摘要被采用）；随后同水位立刻再触发
-/// → 冷却期内（<600s）不放行（provider 不被调）——闩的省 token 语义在
-/// 冷却窗口内完整保留。
-#[tokio::test]
-async fn deadman_rescue_runs_at_high_water_then_cooldown_blocks() {
-    let (provider, calls) = QueueProvider::boxed(vec![
-        Ok("x".repeat(300)),       // 弃用
-        Ok("x".repeat(300)),       // 弃用 → stuck
-        Ok("SUMMARY".to_string()), // 救援摘要（采用）
-    ]);
-    let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
-    let agent_loop = AgentLoop::new_bus(
-        provider,
-        test_config(),
-        outbound_tx,
-        ConcurrentMode::Reject,
-        8,
-        0,
-    );
-    let cfg_path = keep_tokens_config("deadman", 10);
-    agent_loop.set_config_path(cfg_path.clone());
-    let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100);
-    instance.set_history(vec![
-        turn("system", "system prompt!"),
-        turn("user", &"x".repeat(40)),
-        turn("assistant", &"x".repeat(40)),
-        turn("user", &"x".repeat(40)),
-        turn("assistant", &"x".repeat(40)),
-        turn("user", &"x".repeat(40)),
-        turn("assistant", &"x".repeat(40)),
-        turn("user", &"x".repeat(40)),
-        turn("assistant", &"x".repeat(40)),
-    ]);
-    agent_loop
-        .maybe_update_summary(&instance, "s", "web", "c", true)
-        .await;
-    agent_loop
-        .maybe_update_summary(&instance, "s", "web", "c", true)
-        .await;
-    assert!(agent_loop.compact_state.lock().get("s").unwrap().stuck);
-
-    // 高危水位（96 ≥ 95%×100）→ 救援放行：provider 被调、last_rescue 记账。
-    agent_loop.note_compaction_provider_signal("s", 96, 9);
-    agent_loop
-        .maybe_update_summary(&instance, "s", "web", "c", true)
-        .await;
-    assert_eq!(calls.load(Ordering::SeqCst), 3, "救援摘要真实发起");
-    assert_eq!(instance.get_summary_cache().unwrap().text, "SUMMARY");
-    assert!(
-        agent_loop
-            .compact_state
-            .lock()
-            .get("s")
-            .unwrap()
-            .last_rescue
-            .is_some(),
-        "救援记账落盘"
-    );
-
-    // 冷却期内同水位再触发 → 闩照旧暂停（provider 不再被调）。
-    agent_loop.note_compaction_provider_signal("s", 96, 9);
-    agent_loop
-        .maybe_update_summary(&instance, "s", "web", "c", true)
-        .await;
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        3,
-        "冷却期内（<600s）救援不放行——闩的省 token 语义保留"
-    );
-    assert!(
-        agent_loop.compact_state.lock().get("s").unwrap().stuck,
-        "救援成功但信号未回落到阈值下（仍锚定 96），闩保持待呼吸臂清"
-    );
-    let _ = std::fs::remove_file(&cfg_path);
-}
-
-/// ④ 死人开关双闸：低水位（<95% 窗口）不放行不记账；直接模拟冷却到期
-/// （last_rescue 拨回 601s 前）→ 同水位放行再试（救援失败=队列耗尽也无妨，
-/// 断言对象是闸放行本身——闩不死会话）。
-#[tokio::test]
-async fn deadman_rescue_low_water_gated_and_cooldown_expiry_retries() {
-    let (provider, calls) = QueueProvider::boxed(vec![
-        Ok("x".repeat(300)), // 弃用
-        Ok("x".repeat(300)), // 弃用 → stuck
-                             // 后续救援尝试走队列耗尽（Err）——救援失败形态。
-    ]);
-    let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
-    let agent_loop = AgentLoop::new_bus(
-        provider,
-        test_config(),
-        outbound_tx,
-        ConcurrentMode::Reject,
-        8,
-        0,
-    );
-    let cfg_path = keep_tokens_config("deadman2", 10);
-    agent_loop.set_config_path(cfg_path.clone());
-    let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100);
-    instance.set_history(vec![
-        turn("system", "system prompt!"),
-        turn("user", &"x".repeat(40)),
-        turn("assistant", &"x".repeat(40)),
-        turn("user", &"x".repeat(40)),
-        turn("assistant", &"x".repeat(40)),
-        turn("user", &"x".repeat(40)),
-        turn("assistant", &"x".repeat(40)),
-        turn("user", &"x".repeat(40)),
-        turn("assistant", &"x".repeat(40)),
-    ]);
-    agent_loop
-        .maybe_update_summary(&instance, "s", "web", "c", true)
-        .await;
-    agent_loop
-        .maybe_update_summary(&instance, "s", "web", "c", true)
-        .await;
-    assert!(agent_loop.compact_state.lock().get("s").unwrap().stuck);
-
-    // 低水位（90 < 95%×100）→ 不放行、不记账。
-    agent_loop.note_compaction_provider_signal("s", 90, 9);
-    agent_loop
-        .maybe_update_summary(&instance, "s", "web", "c", true)
-        .await;
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "低水位闩照旧暂停");
-    assert!(
-        agent_loop
-            .compact_state
-            .lock()
-            .get("s")
-            .unwrap()
-            .last_rescue
-            .is_none(),
-        "低水位不记救援账"
-    );
-
-    // 模拟冷却到期 → 同低水位照旧不放行（双闸独立）。
-    {
-        let mut states = agent_loop.compact_state.lock();
-        states.get_mut("s").unwrap().last_rescue =
-            Some(std::time::Instant::now() - std::time::Duration::from_secs(601));
-    }
-    agent_loop.note_compaction_provider_signal("s", 90, 9);
-    agent_loop
-        .maybe_update_summary(&instance, "s", "web", "c", true)
-        .await;
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "冷却到期但低水位仍不放行");
-
-    // 高水位 + 冷却到期 → 放行（队列耗尽=救援失败，Err 带 with_one_retry
-    // 重试一次，闩保持，真实会话不死）。
-    agent_loop.note_compaction_provider_signal("s", 96, 9);
-    agent_loop
-        .maybe_update_summary(&instance, "s", "web", "c", true)
-        .await;
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
         4,
-        "高水位+冷却到期 → 救援真实发起（1 尝试 + 1 Err 重试）"
+        "退避清后 auto 路径恢复发起摘要调用（2 失败 + 1 force + 1 auto）"
     );
     let _ = std::fs::remove_file(&cfg_path);
 }
@@ -2046,7 +1894,7 @@ async fn f3_incremental_single_call_embeds_old_summary_not_full_prefix() {
     let covered = |m: &str| turn("user", &format!("{}{m}", "x".repeat(35)));
     let new_turn = |m: &str, role: &str| turn(role, &format!("{}{m}", "x".repeat(36)));
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100); // threshold = 75
+    instance.set_context_window(SUMMARY_WINDOW); // threshold = 75
     instance.set_history(vec![
         turn("system", "system prompt!"),
         covered("COVERED-U1"),
@@ -2136,7 +1984,7 @@ async fn f3_incremental_single_call_embeds_old_summary_not_full_prefix() {
 async fn f3_incremental_budget_packed_single_call() {
     let new_turn = |m: &str, role: &str| turn(role, &format!("{}{m}", "x".repeat(36)));
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100);
+    instance.set_context_window(SUMMARY_WINDOW);
     instance.set_history(vec![
         turn("system", "system prompt!"),
         turn("user", &"x".repeat(40)),
@@ -2204,20 +2052,28 @@ async fn f3_incremental_budget_packed_single_call() {
 /// F3 grounding 节奏：since_grounding 达 COMPACT_GROUNDING_EVERY_ADOPTIONS →
 /// 强制全前缀校准（全量单请求，wire 含最早覆盖轮），采纳后计数归零；
 /// 随后增量采纳 1 调用 +1。（原 multipart 3 调用形态已退役。）
+///
+/// 触发点钉 180（2026-12-23 三次加固配套，per-model compact_context_tokens
+/// ——旧窗口 240 的 75% 比例位，tail 触发算术不变）；窗口取可行域
+/// SUMMARY_WINDOW：全量路径「先估后发」下覆盖段估算含 system + 指令骨架
+/// （≈ 450 tok），玩具窗口会被判「按估算超窗」直接落降级臂（见下方
+/// `f3_grounding_infeasible_degrades_to_incremental_counts_forward`）。
+/// 本用例钉的是「可行域内 grounding = 全前缀单请求 + 归零」这条正路：
+/// 覆盖段 4 轮 + 新增 17 轮 + 指令 ≤ SUMMARY_WINDOW。
 #[tokio::test]
 async fn f3_grounding_cadence_full_prefix_then_reset() {
     let new_turn = |m: &str, role: &str| turn(role, &format!("{}{m}", "x".repeat(36)));
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100);
-    // system + 8 已覆盖轮 + 12 新增轮；预置摘要 covers=8。
+    instance.set_context_window(SUMMARY_WINDOW); // trigger = 180（compact_context_tokens 钉住）
+    // system + 4 已覆盖轮 + 18 新增轮；预置摘要 covers=4。
     let mut history = vec![turn("system", "system prompt!")];
-    for i in 1..=4 {
+    for i in 1..=2 {
         history.push(turn("user", &format!("{}COVERED-U{i}", "x".repeat(30))));
         history.push(turn("assistant", &"x".repeat(40)));
     }
     instance.set_history(history);
     instance.set_summary_cache(Some(crate::instance::SummaryCache {
-        covers_up_to: 8,
+        covers_up_to: 4,
         text: "OLD-SUM".to_string(),
     }));
 
@@ -2232,7 +2088,7 @@ async fn f3_grounding_cadence_full_prefix_then_reset() {
         8,
         0,
     );
-    let cfg_path = prefix_reuse_config("f3ground", 10);
+    let cfg_path = prefix_reuse_pinned_config("f3ground", 10, SUMMARY_WINDOW, 180);
     agent_loop.set_config_path(cfg_path.clone());
     // 预置校准点：since_grounding = 8。
     {
@@ -2241,9 +2097,11 @@ async fn f3_grounding_cadence_full_prefix_then_reset() {
         st.since_grounding = COMPACT_GROUNDING_EVERY_ADOPTIONS;
     }
 
-    // 轮 1：12 条新增（tail 120 ≥ 75 触发）→ grounding 全前缀单请求。
+    // 轮 1：18 条新增（tail 180 ≥ 180 触发；keep=10 → 尾巴留最后 1 条）→
+    // grounding 全前缀单请求（覆盖段 + 新增 + 指令骨架 ≈ 450 tok ≤
+    // SUMMARY_WINDOW，可行域内）。
     let mut hist = instance.get_history();
-    for i in 1..=6 {
+    for i in 1..=9 {
         hist.push(new_turn(&format!("GU{i}"), "user"));
         hist.push(new_turn(&format!("GA{i}"), "assistant"));
     }
@@ -2254,14 +2112,19 @@ async fn f3_grounding_cadence_full_prefix_then_reset() {
     assert_eq!(
         calls.load(Ordering::SeqCst),
         1,
-        "grounding 校准 = 全量单请求（无分批/merge）"
+        "grounding 校准 = 全量单请求（无分批/merge/级联）"
     );
     let cache = instance.get_summary_cache().unwrap();
-    assert_eq!(cache.covers_up_to, 20);
+    assert_eq!(cache.covers_up_to, 22);
     assert_eq!(cache.text, "GROUNDED");
-    // 全前缀 wire：part1 含最早覆盖轮（与增量切片的本质区别）。
+    // 全前缀 wire：结构化 batch（system + 覆盖段 + 指令），含最早覆盖轮
+    // （与增量切片的本质区别）。
     {
         let reqs = requests.lock().unwrap();
+        assert!(
+            reqs[0].len() > 1,
+            "全量单请求 = 结构化多消息 wire（非增量 bare 单条）"
+        );
         let w1 = reqs[0]
             .iter()
             .map(|m| m.content.as_str())
@@ -2279,7 +2142,144 @@ async fn f3_grounding_cadence_full_prefix_then_reset() {
         .since_grounding;
     assert_eq!(sg, 0, "grounding 采纳后归零");
 
-    // 轮 2：再 8 条 → 增量单调用，计数 +1。
+    // 轮 2：再 18 条（tail 180 ≥ 180 触发）→ 增量单调用，计数 +1。
+    let mut hist = instance.get_history();
+    for i in 1..=9 {
+        hist.push(new_turn(&format!("HU{i}"), "user"));
+        hist.push(new_turn(&format!("HA{i}"), "assistant"));
+    }
+    instance.set_history(hist);
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "增量 = 单调用（累计 1+1）");
+    assert_eq!(instance.get_summary_cache().unwrap().covers_up_to, 40);
+    assert_eq!(instance.get_summary_cache().unwrap().text, "INC");
+    let sg = agent_loop
+        .compact_state
+        .lock()
+        .get("s")
+        .unwrap()
+        .since_grounding;
+    assert_eq!(sg, 1, "增量采纳 +1");
+    let _ = std::fs::remove_file(&cfg_path);
+}
+
+/// F3 grounding 轮全前缀**按估算不可行**（覆盖段估算 > 2×窗口，级联也装
+/// 不下）→ 不是失败：零全量/级联请求，直接降级为增量折叠（只摘新增段，
+/// wire = bare 单条），covers 正常前进，`since_grounding` 按增量臂 +1
+/// （未校准成不归零——下次触发仍先试 grounding；可行域外的长会话每次
+/// 都这样降级 = 尽力而为，2026-12-23 减法手术）。
+///
+/// 旧形态在这里发全前缀单请求 → 上游超限 → 级联 → 仍超限 → Err → 失败
+/// 退避 → 计数不动 → 每次触发重走同一条必败路径 = 永久失败（6000 闸
+/// 事故同构的下一个必现死法）。
+#[tokio::test]
+async fn f3_grounding_infeasible_degrades_to_incremental_counts_forward() {
+    let new_turn = |m: &str, role: &str| turn(role, &format!("{}{m}", "x".repeat(36)));
+    let mut instance = AgentInstance::new(test_config());
+    instance.set_context_window(350); // grounding 前缀估算须 > 2×窗口（降级带夹具）
+    // system + 8 已覆盖轮（user 651 字符 ≈ 162 tok / assistant 120 字符 ≈ 30
+    // tok——user 须 ≤ max_msg_tokens = 窗口/2 = 175，否则被超大轮守卫剔出
+    // est_batch、前缀估算掉进 ≤ 2×窗口带先发级联）；预置摘要 covers=9
+    // （整个已覆盖段，共 9 条消息）。
+    let mut history = vec![turn("system", "system prompt!")];
+    for i in 1..=4 {
+        history.push(turn("user", &format!("{}COVERED-U{i}", "x".repeat(640))));
+        history.push(turn("assistant", &"x".repeat(120)));
+    }
+    instance.set_history(history);
+    instance.set_summary_cache(Some(crate::instance::SummaryCache {
+        covers_up_to: 9,
+        text: "OLD-SUM".to_string(),
+    }));
+
+    let (provider, calls, requests) = CaptureProvider::boxed(vec![
+        Ok("DEGRADED".to_string()),
+        Ok("DEGRADED-2".to_string()),
+    ]);
+    let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
+    let agent_loop = AgentLoop::new_bus(
+        provider,
+        test_config(),
+        outbound_tx,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    let cfg_path = prefix_reuse_pinned_config("f3degrade", 10, 350, PINNED_TRIGGER);
+    agent_loop.set_config_path(cfg_path.clone());
+    {
+        let mut states = agent_loop.compact_state.lock();
+        let st = states.entry("s".to_string()).or_default();
+        st.since_grounding = COMPACT_GROUNDING_EVERY_ADOPTIONS;
+    }
+
+    // 轮 1：12 条新增（各 ≈9 tok；tail 10 tok 预算只留最后一条逐字尾巴）→
+    // grounding 轮：前缀估算（指令骨架 + system + 已覆盖 4×(162+30) + 新增
+    // 11×9）≈ 1.2K > 2×窗口 700 → 零全量/级联请求，直接降级增量（只摘
+    // GU1..GU6 共 11 条新增段；最后一条 GA6 = 逐字尾巴）。若把已覆盖段缩小
+    // 到 (窗口, 2×窗口] 带，走的是级联（2 发、归零）——那是另一条分支。
+    let mut hist = instance.get_history();
+    for i in 1..=6 {
+        hist.push(new_turn(&format!("GU{i}"), "user"));
+        hist.push(new_turn(&format!("GA{i}"), "assistant"));
+    }
+    instance.set_history(hist);
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "grounding 降级 = 增量单调用（全量/级联一次都不发）"
+    );
+    let cache = instance.get_summary_cache().expect("降级增量被采纳");
+    assert_eq!(
+        cache.covers_up_to, 20,
+        "covers 正常前进（不是失败停摆）：9 + 12 新增 − 1 逐字尾巴"
+    );
+    assert_eq!(cache.text, "DEGRADED");
+    {
+        let reqs = requests.lock().unwrap();
+        assert_eq!(
+            reqs[0].len(),
+            1,
+            "降级 wire = bare 单条 user（非全前缀 batch）"
+        );
+        let wire = &reqs[0][0].content;
+        assert!(
+            wire.contains("GU1") && wire.contains("GA5") && wire.contains("GU6"),
+            "只摘新增段"
+        );
+        assert!(wire.contains("OLD-SUM"), "UPDATE 指令携带旧摘要");
+        assert!(
+            !wire.contains("COVERED-U1") && !wire.contains("GA6"),
+            "已覆盖段与逐字尾巴都不进请求"
+        );
+    }
+    let sg = agent_loop
+        .compact_state
+        .lock()
+        .get("s")
+        .unwrap()
+        .since_grounding;
+    assert_eq!(sg, 9, "降级轮按增量臂 +1（未校准成，不归零）");
+    assert!(
+        agent_loop
+            .compact_state
+            .lock()
+            .get("s")
+            .unwrap()
+            .backoff_until
+            .is_none(),
+        "降级不是失败：不置失败退避"
+    );
+
+    // 轮 2：再 8 条（tail 10 tok 预算仍只留最后一条）→ 仍是 grounding 轮
+    // （计数 9 ≥ 8）→ 前缀估算 ≈ 1.4K > 2×窗口 700，同样降级增量；covers
+    // 继续
+    // 前进、计数继续 +1——旧形态这里每次触发都失败（永久压不下来）。
     let mut hist = instance.get_history();
     for i in 1..=4 {
         hist.push(new_turn(&format!("HU{i}"), "user"));
@@ -2289,15 +2289,370 @@ async fn f3_grounding_cadence_full_prefix_then_reset() {
     agent_loop
         .maybe_update_summary(&instance, "s", "web", "c", true)
         .await;
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "增量 = 单调用（累计 1+1）");
-    assert_eq!(instance.get_summary_cache().unwrap().text, "INC");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "轮 2 同样单调用");
+    let cache = instance.get_summary_cache().expect("轮 2 增量被采纳");
+    assert_eq!(
+        cache.covers_up_to, 28,
+        "covers 持续前进：20 + 8 新增 − 1 逐字尾巴"
+    );
+    assert_eq!(cache.text, "DEGRADED-2");
+    {
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs[1].len(), 1, "轮 2 wire 同为 bare 单条");
+        let wire = &reqs[1][0].content;
+        assert!(
+            wire.contains("HU1") && wire.contains("HU4"),
+            "只摘轮 2 新增段（含上一轮遗留的逐字尾巴 GA6）"
+        );
+        assert!(wire.contains("GA6"), "上一轮的逐字尾巴本轮并入摘要");
+        assert!(wire.contains("DEGRADED"), "旧摘要 = 轮 1 产物");
+        assert!(!wire.contains("HA4"), "本轮最后一条 = 逐字尾巴，不进请求");
+        assert!(!wire.contains("GU1"), "更早的段不进请求");
+    }
     let sg = agent_loop
         .compact_state
         .lock()
         .get("s")
         .unwrap()
         .since_grounding;
-    assert_eq!(sg, 1, "增量采纳 +1");
+    assert_eq!(sg, 10, "连续降级轮持续 +1");
+    let _ = std::fs::remove_file(&cfg_path);
+}
+
+// ---------------------------------------------------------------------------
+// 硬窗口长会话 e2e（2026-12-23 减法手术 · grounding 漏洞回归锁）：mock
+// provider 真实执行窗口（请求估算 > 窗口即回超限类错误，与上游同形态），
+// 验证「每一级请求体积都有构造上界」在 loop 层成立——不为注定超限的
+// 请求付费、压缩链每一轮都活着。
+// ---------------------------------------------------------------------------
+
+/// 硬窗口 mock provider：请求估算 > 窗口 → 返回**超限类**错误（命中
+/// is_context_overflow 词表——走同一条降级判定），否则按序回队列。被拒
+/// 请求单独计数（「零被拒」的可断言面）。
+struct HardWindowProvider {
+    window: usize,
+    replies: std::sync::Mutex<std::collections::VecDeque<Result<String, String>>>,
+    calls: Arc<AtomicUsize>,
+    rejections: Arc<AtomicUsize>,
+    requests: Arc<std::sync::Mutex<Vec<Vec<LlmMessage>>>>,
+}
+
+/// 请求体积是否装得下窗口（硬窗口闸）：各消息 content 估算之和 + 每条
+/// 框架开销 4 tok。
+fn request_fits_window(messages: &[LlmMessage], window: usize) -> bool {
+    let est = messages.iter().fold(0usize, |acc, m| {
+        acc.saturating_add(crate::session::estimate_tokens(&m.content))
+            .saturating_add(4)
+    });
+    est <= window
+}
+
+impl HardWindowProvider {
+    #[allow(clippy::type_complexity)]
+    fn boxed(
+        window: usize,
+        replies: Vec<Result<String, String>>,
+    ) -> (
+        Box<dyn LlmProvider>,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<Vec<LlmMessage>>>>,
+    ) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let rejections = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Box::new(Self {
+                window,
+                replies: std::sync::Mutex::new(replies.into()),
+                calls: Arc::clone(&calls),
+                rejections: Arc::clone(&rejections),
+                requests: Arc::clone(&requests),
+            }),
+            calls,
+            rejections,
+            requests,
+        )
+    }
+}
+
+#[async_trait]
+impl LlmProvider for HardWindowProvider {
+    async fn chat(
+        &self,
+        _model: &str,
+        messages: Vec<LlmMessage>,
+        _options: Option<crate::types::ChatOptions>,
+        _tools: Vec<crate::types::ToolDefinition>,
+    ) -> Result<LlmResponse, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests.lock().unwrap().push(messages.clone());
+        if !request_fits_window(&messages, self.window) {
+            self.rejections.fetch_add(1, Ordering::SeqCst);
+            let est = messages.iter().fold(0usize, |acc, m| {
+                acc.saturating_add(crate::session::estimate_tokens(&m.content))
+                    .saturating_add(4)
+            });
+            return Err(format!(
+                "prompt is too long: {est} tokens > {} maximum",
+                self.window
+            ));
+        }
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Err("queue exhausted".to_string()))?;
+        Ok(LlmResponse {
+            finish_reason: None,
+            escalated_to: None,
+            content: reply,
+            tool_calls: Vec::new(),
+            finished: true,
+            reasoning_content: None,
+            usage: None,
+            raw_request_body: None,
+            raw_response_body: None,
+        })
+    }
+}
+
+/// 巨轮（硬窗口用例载荷）：`"word " × 2400` ≈ 3002 tok/轮，user/assistant
+/// 交替。
+fn big_turn(i: usize) -> crate::types::ConversationTurn {
+    let role = if i.is_multiple_of(2) {
+        "user"
+    } else {
+        "assistant"
+    };
+    turn(role, &format!("HEAD{i} {}", "word ".repeat(2400)))
+}
+
+/// 硬窗口下首次折叠覆盖段 > 2×窗口（25 轮 ≈ 75K，窗口 32K）：零全量/
+/// 级联请求，裁到预算 bare 重发**一发**即被上游接受并采纳——旧形态这里
+/// 全量被拒 ×2 → 级联两半各被拒 ×2 → Err → 失败退避，会话永远压不下来
+/// （会话恢复丢了摘要缓存 / 切到小窗口模型后的活性兜底）。
+#[tokio::test]
+async fn hard_window_first_fold_beyond_feasible_clips_and_adopts() {
+    const W: usize = 32_000;
+    // 闸自检：硬窗口是真的在拦（1 条巨轮装得下、12 条装不下）——否则下方
+    // 「零被拒」断言是空话。
+    let probe = |n: usize| {
+        vec![LlmMessage {
+            role: "user".to_string(),
+            content: "word ".repeat(2400 * n),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+            images: Vec::new(),
+        }]
+    };
+    assert!(request_fits_window(&probe(1), W));
+    assert!(!request_fits_window(&probe(12), W));
+
+    let mut instance = AgentInstance::new(test_config());
+    instance.set_context_window(W);
+    let mut history = vec![turn("system", "system prompt!")];
+    history.extend((0..25).map(big_turn));
+    instance.set_history(history);
+
+    let (provider, calls, rejections, requests) =
+        HardWindowProvider::boxed(W, vec![Ok("S-CLIPPED".to_string())]);
+    let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
+    let agent_loop = AgentLoop::new_bus(
+        provider,
+        test_config(),
+        outbound_tx,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    let cfg_path = prefix_reuse_window_config("hardclip", 4_000, W);
+    agent_loop.set_config_path(cfg_path.clone());
+
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "覆盖段 ≈ 72K > 2×窗口：全量/级联一次都不发，裁到预算 1 发"
+    );
+    assert_eq!(
+        rejections.load(Ordering::SeqCst),
+        0,
+        "零被拒——不为注定超限的请求付费"
+    );
+    let cache = instance
+        .get_summary_cache()
+        .expect("裁到预算产物被采纳（会话压下来了）");
+    assert_eq!(cache.covers_up_to, 25, "全量语义消费整个前缀");
+    assert_eq!(cache.text, "S-CLIPPED");
+    {
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs[0].len(), 1, "裁到预算 = bare 单条 user");
+        assert!(
+            request_fits_window(&reqs[0], W),
+            "裁后请求体积有界（原文 25 轮 ≈ 300K 字符）"
+        );
+        let wire = &reqs[0][0].content;
+        assert!(wire.contains("中间已截断"), "截断注记进请求");
+        assert!(
+            wire.contains("HEAD0") && wire.contains("HEAD23"),
+            "覆盖段首尾两端的轮都还在请求里（只裁内容不丢轮）"
+        );
+        assert!(!wire.contains("HEAD24 "), "逐字尾巴（HEAD24）不进请求");
+        assert!(
+            wire.chars().count() < 40_000,
+            "裁后 wire 远小于原文：{}",
+            wire.chars().count()
+        );
+    }
+    {
+        let states = agent_loop.compact_state.lock();
+        let st = states.get("s").unwrap();
+        assert_eq!(st.since_grounding, 0, "裁到预算全量按全前缀重摘计");
+        assert!(st.backoff_until.is_none(), "成功轮不置失败退避");
+    }
+    let _ = std::fs::remove_file(&cfg_path);
+}
+
+/// 硬窗口长会话跨 grounding 节点（窗口 32K，触发点 24K；巨轮 ≈ 3002
+/// tok/轮，每轮新增 9 条 + 尾巴 1 条 ≈ 30K ≥ 触发点）：压缩链**每一轮
+/// 都活着**——每轮调用数精确、零被拒请求、covers 每轮前进、失败退避
+/// 恒不置位。
+///
+/// - 轮 1（首次折叠，12 轮）：覆盖段 ≈ 33K ∈ (窗口, 2×窗口] → 跳过单
+///   请求直接级联 2 发（两半各 ≈ 15-18K，装得下）。
+/// - 轮 2-9：增量折叠各 1 发（≈ 27K + 指令 ≤ 窗口）。
+/// - 轮 10-12：`since_grounding` 达 8 起**每轮都是 grounding 轮**（降级
+///   不归零）——全前缀 ≈ 290K-370K 远超可行域 → 零全量/级联请求，降级
+///   增量各 1 发。
+///
+/// 旧形态（先估后发/降级梯之前）的轮 10：全前缀单请求被拒 ×2 → 级联
+/// 前半（≈145K）被拒 ×2 → Err → 失败退避；轮 11-12 退避窗内静默跳过，
+/// 600s 后重走同一条必败路径——会话永久压不下来（6000 闸事故同构）。
+#[tokio::test]
+async fn hard_window_long_session_compaction_stays_alive_across_grounding() {
+    const W: usize = 32_000;
+    let mut instance = AgentInstance::new(test_config());
+    instance.set_context_window(W); // trigger = 24_000
+    let mut history = vec![turn("system", "system prompt!")];
+    history.extend((0..12).map(big_turn));
+    instance.set_history(history);
+
+    let replies: Vec<Result<String, String>> = (0..13).map(|n| Ok(format!("SUM-R{n}"))).collect();
+    let (provider, calls, rejections, requests) = HardWindowProvider::boxed(W, replies);
+    let (outbound_tx, _) = tokio::sync::mpsc::channel(16);
+    let agent_loop = AgentLoop::new_bus(
+        provider,
+        test_config(),
+        outbound_tx,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    let cfg_path = prefix_reuse_window_config("hardlong", 4_000, W);
+    agent_loop.set_config_path(cfg_path.clone());
+    let since_grounding = |agent_loop: &AgentLoop| {
+        agent_loop
+            .compact_state
+            .lock()
+            .get("s")
+            .unwrap()
+            .since_grounding
+    };
+
+    // 轮 1：首次折叠 → 直接级联 2 发（前半 fresh + 后半带前半摘要）。
+    agent_loop
+        .maybe_update_summary(&instance, "s", "web", "c", true)
+        .await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "覆盖段 ∈ (窗口, 2×窗口]：跳过单请求直接级联恰好 2 发"
+    );
+    assert_eq!(rejections.load(Ordering::SeqCst), 0, "两半都装得下");
+    assert_eq!(instance.get_summary_cache().unwrap().covers_up_to, 12);
+    assert_eq!(since_grounding(&agent_loop), 0, "级联全量 = 全前缀重摘");
+
+    // 轮 2-12：每轮新增 9 条巨轮。
+    let mut next = 12usize;
+    for round in 2..=12 {
+        let mut hist = instance.get_history();
+        for _ in 0..9 {
+            hist.push(big_turn(next));
+            next += 1;
+        }
+        instance.set_history(hist);
+        let before = calls.load(Ordering::SeqCst);
+        agent_loop
+            .maybe_update_summary(&instance, "s", "web", "c", true)
+            .await;
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            before + 1,
+            "轮 {round}：恰好 1 发（增量 / grounding 降级增量）"
+        );
+        assert_eq!(
+            rejections.load(Ordering::SeqCst),
+            0,
+            "轮 {round}：零被拒请求"
+        );
+        let cache = instance
+            .get_summary_cache()
+            .unwrap_or_else(|| panic!("轮 {round}：摘要被采纳（压缩链活着，covers 前进）"));
+        assert_eq!(
+            cache.covers_up_to,
+            12 + 9 * (round - 1),
+            "轮 {round} covers"
+        );
+        assert!(
+            agent_loop
+                .compact_state
+                .lock()
+                .get("s")
+                .unwrap()
+                .backoff_until
+                .is_none(),
+            "轮 {round}：失败退避不得置位"
+        );
+        if round == 9 {
+            assert_eq!(since_grounding(&agent_loop), 8, "增量采纳逐轮 +1");
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 13, "2 + 11 轮 × 1 发");
+    assert_eq!(rejections.load(Ordering::SeqCst), 0, "全程零被拒");
+    assert_eq!(
+        since_grounding(&agent_loop),
+        11,
+        "轮 10-12 是 grounding 轮但都降级为增量：8 → 9 → 10 → 11（不归零）"
+    );
+
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 13);
+    for (i, req) in reqs.iter().enumerate() {
+        assert!(
+            request_fits_window(req, W),
+            "第 {i} 发请求装得下窗口（每一级请求体积都有构造上界）"
+        );
+    }
+    // 轮 10（第 11 发，index 10）：grounding 轮降级 = 增量 bare 单条——只含
+    // 新增段 9 轮（HEAD83..HEAD91：上一轮遗留的逐字尾巴 + 本轮前 8 条），
+    // 不是全前缀 batch；本轮最后一条（HEAD92）仍是逐字尾巴，不进请求。
+    assert_eq!(reqs[10].len(), 1, "grounding 降级 wire = bare 单条 user");
+    let w10 = &reqs[10][0].content;
+    assert!(
+        w10.contains("HEAD83") && w10.contains("HEAD91"),
+        "只摘本轮新增段"
+    );
+    assert!(w10.contains("SUM-R9"), "旧摘要 = 轮 9 产物");
+    assert!(!w10.contains("HEAD0 "), "全前缀不进请求");
+    assert!(!w10.contains("HEAD92 "), "逐字尾巴不进请求");
+    drop(reqs);
     let _ = std::fs::remove_file(&cfg_path);
 }
 
@@ -2361,7 +2716,7 @@ async fn f4_chain_deadline_retired_slow_call_completes() {
     let cfg_to = chain_timeout_config("f4retired", 10, 1); // 显式 1s 也无包裹
     agent_loop.set_config_path(cfg_to.clone());
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100);
+    instance.set_context_window(SUMMARY_WINDOW);
     mk_history(&instance);
 
     agent_loop
@@ -2372,13 +2727,16 @@ async fn f4_chain_deadline_retired_slow_call_completes() {
         .get_summary_cache()
         .expect("无链级包裹：慢摘要照常采用");
     assert_eq!(cache.text, "SLOW-SUM");
-    let failures = agent_loop
-        .compact_state
-        .lock()
-        .get("s")
-        .unwrap()
-        .consecutive_failures;
-    assert_eq!(failures, 0, "成功轮不入账失败轴");
+    assert!(
+        agent_loop
+            .compact_state
+            .lock()
+            .get("s")
+            .unwrap()
+            .backoff_until
+            .is_none(),
+        "成功轮不置失败退避"
+    );
     let _ = std::fs::remove_file(&cfg_to);
 }
 
@@ -2396,7 +2754,7 @@ async fn incident_geometry_userless_tool_tail_advances_and_single_call() {
         history.push(turn("tool", &format!("{}TOOL{i}", "x".repeat(32))));
     }
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100); // threshold = 75
+    instance.set_context_window(SUMMARY_WINDOW); // threshold = 75
     instance.set_history(history); // est ≈ 3 + 4×10 + 7×9 = 106 ≥ 75
 
     let (provider, calls, _requests) = CaptureProvider::boxed(vec![Ok("INCIDENT-SUM".to_string())]);
@@ -2438,7 +2796,7 @@ async fn incident_geometry_userless_tool_tail_advances_and_single_call() {
 #[tokio::test]
 async fn f5_no_increment_short_circuit_zero_calls_one_shot_note() {
     let mut instance = AgentInstance::new(test_config());
-    instance.set_context_window(100);
+    instance.set_context_window(SUMMARY_WINDOW);
     instance.set_history(vec![
         turn("system", "system prompt!"),
         // idx1：恰好 50 tok（= window/2 上限内，过 worthwhile 闸）。
@@ -2480,13 +2838,16 @@ async fn f5_no_increment_short_circuit_zero_calls_one_shot_note() {
     );
     let cache = instance.get_summary_cache().expect("setup 种入的缓存仍在");
     assert_eq!(cache.covers_up_to, 1, "covers 不动（短路不推进折叠边界）");
-    let failures = agent_loop
-        .compact_state
-        .lock()
-        .get("s")
-        .unwrap()
-        .consecutive_failures;
-    assert_eq!(failures, 0, "短路不计失败（不烧 stuck 闩）");
+    assert!(
+        agent_loop
+            .compact_state
+            .lock()
+            .get("s")
+            .unwrap()
+            .backoff_until
+            .is_none(),
+        "短路不计失败（Skip 判定不置退避）"
+    );
     let mut notes = Vec::new();
     while let Ok(msg) = outbound_rx.try_recv() {
         notes.push(msg.content);
