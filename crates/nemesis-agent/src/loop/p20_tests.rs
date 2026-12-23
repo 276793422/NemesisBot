@@ -255,6 +255,7 @@ async fn p20_rewind_force_records_audit_chain_event() {
 
     let ev = chain
         .get_event(0)
+        .expect("read")
         .expect("force rewind 必须在审计链落一条事件");
     assert_eq!(ev.operation, "session.rewind");
     assert_eq!(ev.tool_name, "rewind_to_message");

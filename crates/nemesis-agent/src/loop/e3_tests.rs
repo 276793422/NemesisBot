@@ -1807,6 +1807,7 @@ async fn e3_redo_force_records_audit_chain_event() {
 
     let ev = chain
         .get_event(0)
+        .expect("read")
         .expect("force redo 覆盖外部漂移必须在审计链落一条事件");
     assert_eq!(ev.operation, "session.redo");
     assert_eq!(ev.tool_name, "redo_rewind");
