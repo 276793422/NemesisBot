@@ -571,8 +571,10 @@ fn exec_command_tokens(command: &str) -> Vec<String> {
 /// 形态 token 整体拒绝（BUG-20261211-027）——含路径 token 一律跳过会让
 /// `/usr/bin/curl`、`C:\Windows\System32\cmd.exe` 整个绕过黑名单（网络
 /// 外联/删除/任意代码全部失效），而锚点命令不经安全 8 层，此闸是唯一
-/// 形态防线。三臂互补：切分臂 + sigil 删除臂（007/024/033：`$`/引号/
-/// `^`/`\`）+ 引用展开为空臂（033：`${IFS}rm` 前置拼接）。
+/// 形态防线。四臂互补：切分臂 + sigil 删除臂（007/024/033：`$`/引号/
+/// `^`/`\`）+ 引用/替换展开模拟臂（033 简单引用起步，035 扩全：命令替换
+/// `$(…)`/反引号、算子型 `${x:-rm}`、特殊参数 `$*`/`$@`/`$!`）+ 顺序赋值
+/// 解引用臂（035：`zzz=rm; ${zzz}` 使空展开模拟前提失效）。
 pub fn validate_exec_anchor_command(command: &str) -> Result<(), String> {
     blocked_token_reason(command)?;
     // 拼接还原臂（BUG-20261213-007）：`$`/引号**删除**后的形态再过一遍闸
@@ -596,54 +598,324 @@ pub fn validate_exec_anchor_command(command: &str) -> Result<(), String> {
     // 引用展开为空臂（BUG-20261223-033）：`$` sigil 删除对**前置引用拼接**
     // 无效——`${IFS}rm`/`$1rm` 删 `$` 后剩 `{IFS}rm`/`1rm` 碎片，而 sh 展开
     // 引用后命令词恰为裸词（`${IFS}`=默认分隔符经字段分裂消失、`${UNDEF}`/
-    // `$1` 未设=空串）。模拟展开为空：删除 `$名字`/`${名字}` 整段再过闸，
-    // 裸词暴露；`grep foo$`（`$` 后无引用体）保留原字符走切分臂不误伤。
-    blocked_token_reason(&strip_var_refs(command))
+    // `$1` 未设=空串）。模拟展开：删除引用/替换整段再过闸，裸词暴露；
+    // `grep foo$`（`$` 后无引用体）保留原字符走切分臂不误伤。
+    // 扩全（BUG-20261223-035）：033 只覆盖 `$名字`/`${名字}` 简单形态——
+    // 命令替换 `$(…)`/反引号（不存在命令展开为空输出）、算子型 `${x:-rm}`
+    // （缺省值字面零环境依赖）、特殊参数 `$*`/`$@`/`$!`（sh -c 无参上下文
+    // 展开为空）同族全漏；strip_var_refs 一并收编。
+    blocked_token_reason(&strip_var_refs(command))?;
+    // 顺序赋值解引用臂（BUG-20261223-035）：`zzz=rm; ${zzz} -rf .`——
+    // env-assignment token 跳过臂放行赋值段，而顺序赋值使「未设变量展开
+    // 为空」的模拟前提失效（引用展开为赋值字面，任意命令词可静态不可判
+    // 地还原）。赋值名与同命令引用同字即拒绝；`PATH=x:$PATH` 自引用从严
+    // 同拦——误拒方向 = 回落语义项 + 告警，保守安全。
+    if sequenced_assignment_feeds_reference(command) {
+        return Err(
+            "exec 锚点拒绝「变量赋值+引用」组合形态（顺序赋值使引用展开值不可静态判定，可还原任意命令词）：只允许无引用的赋值前缀".to_string(),
+        );
+    }
+    // 花括号展开模拟臂（BUG-20261223-035）：`r{m,m}`/`r{m..n}` 在 bash-sh
+    // 面实跑展开产出 `rm`——切分界无 `{`/`,`，删除臂/引用臂/赋值臂全不
+    // 认。模拟展开产出全部组合形态逐个过闸；组合超界（16 形态）= 展开
+    // 结果不可静态判定，直接拒绝（保守）。
+    let mut brace_forms = Vec::new();
+    if expand_all_braces(command, &mut brace_forms, 16) {
+        return Err(
+            "exec 锚点拒绝复杂花括号展开形态（展开组合超界，产物不可静态判定）".to_string(),
+        );
+    }
+    for form in &brace_forms {
+        blocked_token_reason(form)?;
+    }
+    Ok(())
 }
 
-/// 删除 `$名字`/`${名字}` 变量引用整段（模拟 sh 引用展开为空），返回
-/// 还原形态。名字段两条规则（BUG-20261223-033）：`$数字` = 位置参数只吃
-/// **一位**（`$1rm` = `$1` + 字面 `rm`，多吃会把字面量藏进引用段）；
-/// `$名字`/`${名字}` 吃最大字母数字下划线段。`$` 后无引用体（行尾正则锚
-/// `foo$`/`$$`/`$?`）不删——保留原字符，由切分臂按 `$` 分裂处理。
-fn strip_var_refs(command: &str) -> String {
-    let mut out = String::with_capacity(command.len());
-    let mut chars = command.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '$' {
-            out.push(c);
-            continue;
+/// 花括号展开模拟（BUG-20261223-035）：`r{m,m} -rf .` 在 bash-sh 面
+/// （macOS /bin/sh=bash、git-bash）实跑花括号展开为 `rm rm`——`{`/`,`
+/// 不在切分界、删除臂不删、引用臂不认，三臂+赋值臂全不见裸词；dash 面
+/// 字面失败安全，闸按危险面更大的解释器模拟（误拒方向保守）。递归展开
+/// 全部可展开组产出组合形态逐个过闸；组合超 cap = 结构性复杂形态直接
+/// 拒绝。单元素 `{x}` 与数字区间不展开（与 bash 语义一致：`{x}` 字面、
+/// 数字无法拼黑名单词）；字母区间 `{m..n}` 枚举（实跑产出 `rm`）。
+fn expand_all_braces(form: &str, out: &mut Vec<String>, cap: usize) -> bool {
+    match find_expandable_group(form) {
+        BraceScan::Literal => {
+            out.push(form.to_string());
+            false
         }
-        let mut seen_brace = false;
-        if chars.peek() == Some(&'{') {
-            chars.next();
-            seen_brace = true;
+        BraceScan::TooComplex => true,
+        BraceScan::Alts { open, close, alts } => {
+            let pre = &form[..open];
+            let post = &form[close + 1..];
+            for alt in &alts {
+                let expanded = format!("{pre}{alt}{post}");
+                if expand_all_braces(&expanded, out, cap) || out.len() > cap {
+                    return true;
+                }
+            }
+            false
         }
-        let mut ate = false;
-        if let Some(&n) = chars.peek() {
-            if !seen_brace && n.is_ascii_digit() {
-                // 位置参数：只吃一位。
-                chars.next();
-                ate = true;
-            } else if n.is_ascii_alphabetic() || n == '_' || (seen_brace && n.is_ascii_digit()) {
-                while let Some(&n2) = chars.peek() {
-                    if n2.is_ascii_alphanumeric() || n2 == '_' {
-                        chars.next();
-                    } else {
+    }
+}
+
+enum BraceScan {
+    Literal,
+    TooComplex,
+    Alts {
+        open: usize,
+        close: usize,
+        alts: Vec<String>,
+    },
+}
+
+/// 在 `form` 中找首个可展开花括号组（顶层含逗号，或单字符字母区间），
+/// 返回组字节位置与原始备选列表。字面组（单元素/数字区间——与 bash
+/// 展开语义一致）跳过继续找后面的组；未闭合 `{` = 真 shell 语法错误
+/// 必败，Literal；区间枚举超界 = TooComplex。
+fn find_expandable_group(form: &str) -> BraceScan {
+    let mut scan_from = 0usize;
+    while let Some(rel) = form[scan_from..].find('{') {
+        let open = scan_from + rel;
+        // 配对 `}`（深度扫描嵌套 `{`）。
+        let mut depth = 0usize;
+        let mut close = None;
+        for (i, c) in form[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(open + i);
                         break;
                     }
                 }
-                ate = true;
+                _ => {}
             }
         }
-        if seen_brace && chars.peek() == Some(&'}') {
-            chars.next();
+        let Some(close) = close else {
+            return BraceScan::Literal;
+        };
+        let segment = &form[open + 1..close];
+        match brace_group_alts(segment) {
+            SegmentAlts::Alts(alts) => return BraceScan::Alts { open, close, alts },
+            SegmentAlts::TooComplex => return BraceScan::TooComplex,
+            SegmentAlts::Literal => scan_from = close + 1,
         }
-        if !ate && !seen_brace {
+    }
+    BraceScan::Literal
+}
+
+/// 段级备选集（区分于携带组位置的 [`BraceScan`]）：顶层逗号 ≥2 =
+/// 逗号展开；单字符字母区间 `a..z` = 字符枚举（bash 实跑展开，可拼出
+/// 黑名单词；数字区间不展开——数字无法拼词）；其余 = Literal。
+/// 枚举 >16 = TooComplex。
+enum SegmentAlts {
+    Literal,
+    TooComplex,
+    Alts(Vec<String>),
+}
+
+fn brace_group_alts(segment: &str) -> SegmentAlts {
+    // 顶层逗号切分（嵌套深度 >0 的逗号不切）。
+    let mut alts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut seg_depth = 0usize;
+    for c in segment.chars() {
+        match c {
+            '{' => {
+                seg_depth += 1;
+                cur.push(c);
+            }
+            '}' => {
+                seg_depth = seg_depth.saturating_sub(1);
+                cur.push(c);
+            }
+            ',' if seg_depth == 0 => alts.push(std::mem::take(&mut cur)),
+            _ => cur.push(c),
+        }
+    }
+    alts.push(cur);
+    if alts.len() >= 2 {
+        return SegmentAlts::Alts(alts);
+    }
+    // 单字符字母区间 `X..Y`（bash 字符范围展开）。
+    let mut parts = segment.split("..");
+    if let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) {
+        let is_single_alpha =
+            |s: &str| s.len() == 1 && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
+        if is_single_alpha(a) && is_single_alpha(b) {
+            let (x, y) = (a.chars().next().unwrap(), b.chars().next().unwrap());
+            let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
+            let span = (hi as u8 - lo as u8) as usize + 1;
+            if span > 16 {
+                return SegmentAlts::TooComplex;
+            }
+            let alts: Vec<String> = (lo..=hi).map(|c| c.to_string()).collect();
+            return SegmentAlts::Alts(alts);
+        }
+    }
+    SegmentAlts::Literal
+}
+
+/// 删除 sh 引用/替换整段（模拟「展开后命令词只剩字面残骸」的还原形态），
+/// 返回还原形态。覆盖族（BUG-20261223-033 起步，035 扩全）：
+/// - `$数字` = 位置参数只吃一位（多吃会把字面量藏进引用段——`$1rm` =
+///   `$1` + 字面 `rm`，首版吃过头被回归锁当场打回）；
+/// - `$名字`/`${名字}`：吃最大字母数字下划线段；
+/// - `${算子…}`（`${x:-word}`/`${x#pat}`/`${x/a/b}`…）：展开结果可能是
+///   缺省/替换字面（`x` 未设时 `${x:-rm}` 恰为 `rm`，零环境依赖）——保留
+///   段内名字字符、丢弃算子标点，把缺省词暴露给黑名单；嵌套引用递归处理；
+/// - `$(…)`：命令替换整段删除（不存在命令展开为空输出——`r$(x)m` 融合
+///   还原 `rm`；段内独立危险词由切分臂在原串上照常拦截，两臂各管一面，
+///   删除臂只收融合态）；`$((…))` 算术同吃（展开为数字，模拟为空只多
+///   不多拒）；
+/// - 反引号替换：同 `$(…)` 整段删除（未闭合删到串尾——真 shell 语法错误
+///   必败，过度删除只往保守方向）；
+/// - `$*`/`$@`/`$!`：特殊参数在 `sh -c` 无参/无后台上下文展开为空，整段
+///   删除（`$?`/`$$`/`$#`/`$0` 展开为数字/壳名，融合词带前缀不成黑名单
+///   裸词，保留原字符不过删）。
+///
+/// `$` 后无引用体（行尾正则锚 `foo$`）不删——保留原字符，由切分臂按 `$`
+/// 分裂处理。
+fn strip_var_refs(command: &str) -> String {
+    let mut chars = command.chars().peekable();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        if c == '`' {
+            // 反引号命令替换：删到配对反引号（未闭合删到串尾——真 shell
+            // 语法错误必败，过度删除只往保守方向）。
+            for n in chars.by_ref() {
+                if n == '`' {
+                    break;
+                }
+            }
+        } else if c == '$' {
+            out.push_str(&scan_dollar_expr(&mut chars));
+        } else {
             out.push(c);
         }
     }
     out
+}
+
+/// 单个 `$…` 表达式的还原贡献（前置：`$` 已被消费）。非引用形态（`foo$`
+/// 行尾锚）原样保留 `$`；引用/替换段删除或保留字面残骸——见
+/// [`strip_var_refs`] 族清单。嵌套 `${x:-${y:-rm}}`：算子扫描遇 `$` 消费
+/// 后递归本函数，内层产出并入外层。
+fn scan_dollar_expr(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    if chars.peek() == Some(&'(') {
+        // 命令替换 `$(…)`：深度配对整段删除（`$((…))` 算术同吃——展开为
+        // 数字，融合词不成黑名单裸词，模拟为空只多不多拒）。
+        chars.next();
+        let mut depth = 1usize;
+        while depth > 0 {
+            match chars.next() {
+                Some('(') => depth += 1,
+                Some(')') => depth -= 1,
+                Some(_) => {}
+                None => break,
+            }
+        }
+        return String::new();
+    }
+    if matches!(chars.peek(), Some('*') | Some('@') | Some('!')) {
+        // 特殊参数（$*/$@/$!）：`sh -c` 无参/无后台上下文展开为空。
+        chars.next();
+        return String::new();
+    }
+    let mut seen_brace = false;
+    if chars.peek() == Some(&'{') {
+        chars.next();
+        seen_brace = true;
+    }
+    let mut ate = false;
+    if let Some(&n) = chars.peek() {
+        if !seen_brace && n.is_ascii_digit() {
+            // 位置参数：只吃一位。
+            chars.next();
+            ate = true;
+        } else if n.is_ascii_alphabetic() || n == '_' || (seen_brace && n.is_ascii_digit()) {
+            while let Some(&n2) = chars.peek() {
+                if n2.is_ascii_alphanumeric() || n2 == '_' {
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            ate = true;
+        }
+    }
+    if !seen_brace {
+        // `$名字`/`$数字` = 段删除；非引用（`foo$`）= 原样保留 `$`。
+        return if ate { String::new() } else { "$".to_string() };
+    }
+    if chars.peek() == Some(&'}') {
+        // 简单 ${name}：闭括号随段删除。
+        chars.next();
+        return String::new();
+    }
+    // 算子型 ${…}：保留段内名字字符（缺省词/替换字面暴露给黑名单），丢弃
+    // 算子标点与嵌套括号；内层 `$` 消费后递归。
+    let mut inner = String::new();
+    let mut brace_depth = 0usize;
+    while let Some(n3) = chars.peek().copied() {
+        if n3 == '}' && brace_depth == 0 {
+            chars.next();
+            break;
+        }
+        chars.next();
+        match n3 {
+            '{' => brace_depth += 1,
+            '}' => brace_depth -= 1,
+            '$' => inner.push_str(&scan_dollar_expr(chars)),
+            _ if n3.is_ascii_alphanumeric() || n3 == '_' => inner.push(n3),
+            _ => {}
+        }
+    }
+    inner
+}
+
+/// 顺序赋值解引用判定（[`validate_exec_anchor_command`] 第四臂）：命令中
+/// 存在合法标识符名的赋值 token（`name=value`），且同一命令文本里存在对
+/// 该名字的 `$name`/`${name}` 引用 → true。无需解析分号序——同命令内
+/// 赋值+引用即打破空展开模拟（sh 变量名区分大小写，原串比对不归一）。
+fn sequenced_assignment_feeds_reference(command: &str) -> bool {
+    let mut assigned: Vec<&str> = Vec::new();
+    for tok in command.split(|c: char| {
+        c.is_whitespace() || matches!(c, '|' | ';' | '&' | '(' | ')' | '<' | '>' | '`' | '$')
+    }) {
+        if let Some(eq) = tok.find('=') {
+            let name = &tok[..eq];
+            let ident = !name.is_empty()
+                && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if ident {
+                assigned.push(name);
+            }
+        }
+    }
+    assigned.iter().any(|name| reference_present(command, name))
+}
+
+/// 判定命令文本里是否存在对 `name` 的 `$name`/`${name}` 引用。裸形态按
+/// 名字边界找（`$name` 后继非名字字符——`$zzz` 不误命中 `$zz`）；大括号
+/// 形态独立搜索（`$name` 与 `${name}` 字面上不互含——`{` 隔断，漏搜
+/// braced 会让 `zzz=rm; ${zzz}` 静默放行）。
+fn reference_present(command: &str, name: &str) -> bool {
+    if command.contains(&format!("${{{}}}", name)) {
+        return true;
+    }
+    let bare = format!("${name}");
+    let mut rest = command;
+    while let Some(pos) = rest.find(&bare) {
+        let after = rest[pos + bare.len()..].chars().next();
+        if after.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_')) {
+            return true;
+        }
+        rest = &rest[pos + 1..];
+    }
+    false
 }
 
 /// 单形态黑名单校验（切分 + 路径臂），命中返回 Err 拒绝消息。
