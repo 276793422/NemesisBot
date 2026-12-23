@@ -12913,3 +12913,51 @@ fn security_level_seed_from_peers_toml_valid_and_invalid() {
         "非法档位必须 WARN 且不宣告（宁缺勿错）"
     );
 }
+
+// ---------------------------------------------------------------------------
+// paused.json 原子写回归（BUG-20261223-027）：roundtrip + 零临时残留 + 撕裂容忍
+// ---------------------------------------------------------------------------
+
+#[test]
+fn paused_json_atomic_roundtrip_and_torn_tolerant() {
+    let dir = tempfile::tempdir().unwrap();
+    let cluster = Cluster::with_workspace(make_config(), dir.path().to_path_buf());
+
+    // pause → persist（原子写）→ 盘上文件可解析、含记录。
+    cluster.pause_worker("Node-A");
+    cluster.pause_worker("node-b-xyz");
+    let path = dir.path().join("cluster").join("paused.json");
+    assert!(path.is_file(), "pause_worker 必须落盘 paused.json");
+    let body = std::fs::read_to_string(&path).unwrap();
+    assert!(body.contains("Node-A"), "记录 1 缺失: {body}");
+    assert!(body.contains("node-b-xyz"), "记录 2 缺失: {body}");
+
+    // 原子写成功路径零 `.tmp-` 残留（tmp+rename，失败自清理）。
+    assert_no_tmp_leftovers(&dir.path().join("cluster"), "paused.json 原子写");
+
+    // resume 幂等语义：命中 true / 重复 false；盘上集合同步收缩。
+    assert!(cluster.resume_worker("Node-A"));
+    assert!(
+        !cluster.resume_worker("Node-A"),
+        "重复 resume 必须幂等 false"
+    );
+    let body2 = std::fs::read_to_string(&path).unwrap();
+    assert!(!body2.contains("Node-A"), "resume 后盘上仍有记录: {body2}");
+    assert!(
+        body2.contains("node-b-xyz"),
+        "未 resume 的记录不得丢失: {body2}"
+    );
+
+    // 重启回读：with_workspace 构造即 load_paused_from_disk（#56 W3 批二）。
+    let cluster2 = Cluster::with_workspace(make_config(), dir.path().to_path_buf());
+    assert!(cluster2.is_paused_node("node-b-xyz"), "重启后恢复失败");
+    assert!(!cluster2.is_paused_node("Node-A"), "已 resume 的不得复活");
+
+    // 撕裂容忍（读侧既有语义，钉住防退化）：半截 JSON = 空表起步不炸不半读。
+    std::fs::write(&path, "{\"paused\": [\"Node-").unwrap();
+    let cluster3 = Cluster::with_workspace(make_config(), dir.path().to_path_buf());
+    assert!(
+        cluster3.paused_workers().is_empty(),
+        "撕裂文件必须被诚实忽略（空表起步），不得半读"
+    );
+}
