@@ -571,7 +571,8 @@ fn exec_command_tokens(command: &str) -> Vec<String> {
 /// 形态 token 整体拒绝（BUG-20261211-027）——含路径 token 一律跳过会让
 /// `/usr/bin/curl`、`C:\Windows\System32\cmd.exe` 整个绕过黑名单（网络
 /// 外联/删除/任意代码全部失效），而锚点命令不经安全 8 层，此闸是唯一
-/// 形态防线。
+/// 形态防线。三臂互补：切分臂 + sigil 删除臂（007/024/033：`$`/引号/
+/// `^`/`\`）+ 引用展开为空臂（033：`${IFS}rm` 前置拼接）。
 pub fn validate_exec_anchor_command(command: &str) -> Result<(), String> {
     blocked_token_reason(command)?;
     // 拼接还原臂（BUG-20261213-007）：`$`/引号**删除**后的形态再过一遍闸
@@ -584,11 +585,65 @@ pub fn validate_exec_anchor_command(command: &str) -> Result<(), String> {
     // （`grep ^foo` 删 `^` 后无黑名单词，合法行首锚正则不误伤；引号内
     // `^` 也删——cmd 引号内 `^` 本就字面，过度删除只会多拒走语义评审
     // 回落，安全方向）。
+    // `\`（BUG-20261223-033）：sh 转义符（Linux `sh -c` 下 `r\m` 还原成
+    // `rm`），与 `^` 同论证：不进切分界（切开藏字），只走删除臂；Windows
+    // 反斜杠相对路径（`tools\run.bat`）删除后拼接串非黑名单词，不误伤。
     let stripped: String = command
         .chars()
-        .filter(|c| !matches!(c, '$' | '"' | '\'' | '^'))
+        .filter(|c| !matches!(c, '$' | '"' | '\'' | '^' | '\\'))
         .collect();
-    blocked_token_reason(&stripped)
+    blocked_token_reason(&stripped)?;
+    // 引用展开为空臂（BUG-20261223-033）：`$` sigil 删除对**前置引用拼接**
+    // 无效——`${IFS}rm`/`$1rm` 删 `$` 后剩 `{IFS}rm`/`1rm` 碎片，而 sh 展开
+    // 引用后命令词恰为裸词（`${IFS}`=默认分隔符经字段分裂消失、`${UNDEF}`/
+    // `$1` 未设=空串）。模拟展开为空：删除 `$名字`/`${名字}` 整段再过闸，
+    // 裸词暴露；`grep foo$`（`$` 后无引用体）保留原字符走切分臂不误伤。
+    blocked_token_reason(&strip_var_refs(command))
+}
+
+/// 删除 `$名字`/`${名字}` 变量引用整段（模拟 sh 引用展开为空），返回
+/// 还原形态。名字段两条规则（BUG-20261223-033）：`$数字` = 位置参数只吃
+/// **一位**（`$1rm` = `$1` + 字面 `rm`，多吃会把字面量藏进引用段）；
+/// `$名字`/`${名字}` 吃最大字母数字下划线段。`$` 后无引用体（行尾正则锚
+/// `foo$`/`$$`/`$?`）不删——保留原字符，由切分臂按 `$` 分裂处理。
+fn strip_var_refs(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        let mut seen_brace = false;
+        if chars.peek() == Some(&'{') {
+            chars.next();
+            seen_brace = true;
+        }
+        let mut ate = false;
+        if let Some(&n) = chars.peek() {
+            if !seen_brace && n.is_ascii_digit() {
+                // 位置参数：只吃一位。
+                chars.next();
+                ate = true;
+            } else if n.is_ascii_alphabetic() || n == '_' || (seen_brace && n.is_ascii_digit()) {
+                while let Some(&n2) = chars.peek() {
+                    if n2.is_ascii_alphanumeric() || n2 == '_' {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                ate = true;
+            }
+        }
+        if seen_brace && chars.peek() == Some(&'}') {
+            chars.next();
+        }
+        if !ate && !seen_brace {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// 单形态黑名单校验（切分 + 路径臂），命中返回 Err 拒绝消息。
