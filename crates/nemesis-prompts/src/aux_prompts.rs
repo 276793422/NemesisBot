@@ -64,16 +64,10 @@ pub fn render_summary_schema_suffix() -> String {
 ///
 /// - `existing`：`None` = 首次全量摘要；`Some(prev)` = UPDATE 迭代修订，
 ///   `new_segment_turns` 为旧摘要未覆盖的新增消息轮数。
-/// - `ledger_lines`：宿主文件操作台账行（已渲染为 `- [kind] path` 形态；
-///   空 = 覆盖段无文件操作，不渲染台账块）。
-/// - `exec_lines`：宿主已执行命令台账行（B51；空 = 覆盖段无命令执行，
-///   不渲染命令台账块）。
-pub fn render_summary_instruction(
-    existing: Option<&str>,
-    new_segment_turns: usize,
-    ledger_lines: &[String],
-    exec_lines: &[String],
-) -> String {
+/// - 台账（文件/命令）不进指令（2026-12-23 减法手术：指令内嵌无上限台账
+///   曾把 UPDATE 指令顶爆内部预算闸；宿主改为 finalize 时在摘要侧确定性
+///   追加台账节——见 agent 侧 [`FILE_LEDGER_HEADING`] 的消费注释）。
+pub fn render_summary_instruction(existing: Option<&str>, new_segment_turns: usize) -> String {
     let mut ins = String::new();
     match existing {
         None => ins.push_str(
@@ -83,41 +77,8 @@ pub fn render_summary_instruction(
             "这是一次迭代式摘要更新（UPDATE）：以上对话前缀末尾约 {new_segment_turns} 条消息（含工具往返）是上一版摘要尚未覆盖的新增内容。请在下方上一版摘要的基础上修订产出新版简明摘要——合并新增进展、更新已变化的状态、删除已失效条目，保留仍然有效的旧信息；不要从零重写，不要丢失仍然有效的上下文。\n\n上一版摘要：\n{prev}"
         )),
     }
-    if !ledger_lines.is_empty() {
-        // 台账块直接以 FILE_LEDGER_HEADING 开头：模型可原样照抄该节结构；
-        // agent 侧 finalize 的「摘要已含标题则不重复追加」守卫与之配套
-        // （照抄了就不再宿主追加，没照抄才兜底）。
-        ins.push_str(&format!(
-            "\n\n{}（宿主记录的客观台账，Files 节必须如实包含以下文件操作）：",
-            FILE_LEDGER_HEADING
-        ));
-        for line in ledger_lines {
-            ins.push_str(&format!("\n{line}"));
-        }
-    }
-    if !exec_lines.is_empty() {
-        // 命令台账块（B51）：与文件台账同构——模型可照抄，finalize 按标题
-        // 去重兜底；Key Results 节与之配套。
-        ins.push_str(&format!(
-            "\n\n{}（宿主记录的客观台账，Key Results 节必须如实反映以下已执行命令及其关键结果）：",
-            EXEC_LEDGER_HEADING
-        ));
-        for line in exec_lines {
-            ins.push_str(&format!("\n{line}"));
-        }
-    }
     ins.push_str(&render_summary_schema_suffix());
     ins
-}
-
-/// 渲染「旧摘要收缩」提示（增量摘要预算打包的兜底路径）：旧摘要自身
-/// 膨胀到挤压掉新增内容段预算时，单独跑一次收缩调用——压缩旧摘要本身，
-/// 产出必须仍是七节结构化摘要（schema 后缀同源）。
-pub fn render_summary_compress_prompt(prev: &str) -> String {
-    format!(
-        "以下是一份对话摘要。请把它压缩为更简明的版本：合并重复条目、删除已失效或低价值的状态描述、保留仍然有效的关键上下文与全部标识符；不要从零重写，不要丢失仍然有效的信息。目标篇幅约为原文的一半。\n\n原摘要：\n{prev}{}",
-        render_summary_schema_suffix()
-    )
 }
 
 /// 会话标题生成提示（自动标题路径的统一定义）：格式约束 + 双向删减

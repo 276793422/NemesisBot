@@ -202,22 +202,18 @@ fn summary_schema_suffix_lists_all_sections() {
 
 #[test]
 fn summary_identifier_preservation_rule_reaches_all_summary_paths() {
-    // 契约：标识符保全规则必须经由共享后缀抵达全部三路摘要调用
-    //（首次全量 / UPDATE 迭代 / 旧摘要自压收缩）——分支摘要走
+    // 契约：标识符保全规则必须经由共享后缀抵达全部摘要调用
+    //（首次全量 / UPDATE 迭代）——分支摘要走
     // render_summary_schema_suffix 本体，由上一用例覆盖。
     let marker = "逐字保留";
     for (name, text) in [
         (
             "fresh",
-            aux::render_summary_instruction(None, 0, &[], &[]).into_boxed_str(),
+            aux::render_summary_instruction(None, 0).into_boxed_str(),
         ),
         (
             "update",
-            aux::render_summary_instruction(Some("旧摘要"), 3, &[], &[]).into_boxed_str(),
-        ),
-        (
-            "compress",
-            aux::render_summary_compress_prompt("旧摘要").into_boxed_str(),
+            aux::render_summary_instruction(Some("旧摘要"), 3).into_boxed_str(),
         ),
     ] {
         assert!(text.contains(marker), "{name} 路径缺标识符保全规则");
@@ -238,13 +234,13 @@ fn summary_identifier_preservation_rule_reaches_all_summary_paths() {
 #[test]
 fn summary_instruction_fresh_and_update_arms() {
     // 首次全量：无 UPDATE 字样，含首次指令句 + schema 后缀。
-    let fresh = aux::render_summary_instruction(None, 0, &[], &[]);
+    let fresh = aux::render_summary_instruction(None, 0);
     assert!(!fresh.contains("UPDATE"), "首次摘要不得携带迭代语义");
     assert!(fresh.contains("前情提要"), "首次指令句应在场");
     assert!(fresh.contains("\n## Goal"), "schema 后缀应在场");
 
     // UPDATE 迭代：携带新增轮数 + 上一版摘要全文 + schema 后缀。
-    let update = aux::render_summary_instruction(Some("旧摘要内容"), 7, &[], &[]);
+    let update = aux::render_summary_instruction(Some("旧摘要内容"), 7);
     assert!(update.contains("UPDATE"), "迭代语义应在场");
     assert!(update.contains("约 7 条消息"), "新增轮数应注入");
     assert!(
@@ -256,46 +252,24 @@ fn summary_instruction_fresh_and_update_arms() {
 }
 
 #[test]
-fn summary_instruction_carries_ledger_lines() {
-    let ledger = vec!["- [write] /a.rs".to_string(), "- [edit] /b.ts".to_string()];
-    let with = aux::render_summary_instruction(None, 0, &ledger, &[]);
-    assert!(with.contains(aux::FILE_LEDGER_HEADING), "台账标题应在场");
-    assert!(with.contains("- [write] /a.rs"));
-    assert!(with.contains("- [edit] /b.ts"));
-    // 无台账：不得出现台账标题（finalize 靠「模型照抄了就不重复追加」守卫，
-    // 指令层先注入标题是唯一来源）。
-    let without = aux::render_summary_instruction(None, 0, &[], &[]);
-    assert!(!without.contains(aux::FILE_LEDGER_HEADING));
-}
-
-#[test]
-fn summary_instruction_carries_exec_ledger_lines() {
-    // B51：命令台账注入 + Key Results 节配套句；空台账不出现标题。
-    // （与文件台账同构：render 层逐字透传行，`- ` bullet 由 compact 层
-    // build_summary_instruction 统一加。）
-    let exec = vec!["- cargo test -p nemesis-agent".to_string()];
-    let with = aux::render_summary_instruction(None, 0, &[], &exec);
-    assert!(
-        with.contains(aux::EXEC_LEDGER_HEADING),
-        "命令台账标题应在场"
-    );
-    assert!(with.contains("- cargo test -p nemesis-agent"));
-    assert!(
-        with.contains("Key Results"),
-        "命令台账须点名 Key Results 节"
-    );
-    let without = aux::render_summary_instruction(None, 0, &[], &[]);
-    assert!(!without.contains(aux::EXEC_LEDGER_HEADING));
-    // 双台账并存：文件在前、命令在后（finalize 追加顺序与指令一致）。
-    let both = aux::render_summary_instruction(
-        None,
-        0,
-        &["- [write] /a.rs".to_string()],
-        &["- exec cmd".to_string()],
-    );
-    let f = both.find(aux::FILE_LEDGER_HEADING).unwrap();
-    let e = both.find(aux::EXEC_LEDGER_HEADING).unwrap();
-    assert!(f < e, "文件台账先于命令台账");
+fn summary_instruction_never_embeds_ledgers() {
+    // 2026-12-23 减法手术回归锁：台账（文件/命令）不再进指令——UPDATE
+    // 指令内嵌无上限台账曾把指令顶爆内部预算闸（6000 闸结构性不可满足
+    // 六连失败）。台账只经 finalize 在摘要产物侧确定性追加；指令层任何
+    // 形态都不得携带两类台账标题。
+    for ins in [
+        aux::render_summary_instruction(None, 0),
+        aux::render_summary_instruction(Some("旧摘要"), 3),
+    ] {
+        assert!(
+            !ins.contains(aux::FILE_LEDGER_HEADING),
+            "指令不得携带文件台账标题"
+        );
+        assert!(
+            !ins.contains(aux::EXEC_LEDGER_HEADING),
+            "指令不得携带命令台账标题"
+        );
+    }
 }
 
 #[test]

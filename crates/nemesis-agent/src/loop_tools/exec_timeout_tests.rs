@@ -253,13 +253,22 @@ async fn normal_failure_path_unchanged() {
 
 #[tokio::test]
 async fn large_output_pipe_not_deadlocked() {
-    // 设计点回归：并发排干管道——输出超 ~64KB 管道缓冲时子进程不能被
-    // 墙钟顶破成假超时（只 wait 不读的老毛病）。120s：本测试区分的是
-    // 「死锁（永不完成→超时）」与「完成（tail 到达）」，墙钟只兜死锁；
-    // PowerShell 启动 + 2 万行在满载机（多套件并发/AV 扫描）可破 60s，
-    // 按 CLAUDE.md 环境敏感纪律给超限值，不压负载 flake。
+    // 设计点回归：并发排干管道——输出超管道缓冲时子进程不能被墙钟顶破成假超时
+    // （只 wait 不读的老毛病）。本测试区分的是「死锁（永不完成→超时）」与
+    // 「完成（tail 到达）」，墙钟只兜死锁。
+    //
+    // 【载荷必须整块写出，不能逐行写】Windows 匿名管道是 byte 型 + 同步写句柄：
+    // 读侧有挂起 read 时，写侧的 WriteFile 要等读侧把数据取走才返回——逐行
+    // 输出 = 每行一次调度乒乓，总耗时 = 行数 × 唤醒延迟。空闲机唤醒延迟
+    // ~0.1ms（2 万行 ~2.5s）；整机被同优先级 CPU 满载线程占满时每次唤醒要等
+    // 时间片轮转，实测掉到 ~140-170 行/s（12 线程饱和复现：同一测试 2.7s →
+    // 117s；全量套件实录 >120s 假红）。调度延迟没有理论上限——加墙钟只是
+    // 「通常够大」。改为 2 万行先拼成一个 ~240KB 字符串、经标准输出流整块写出：
+    // 乒乓次数 = 输出字节 / 管道缓冲，与行数、与调度延迟解耦。
+    // 死锁检出力不变：整块写同样远超管道缓冲，只 wait 不读的回归形态下写侧
+    // 卡在满缓冲上永不退出 → 仍撞墙钟假红。
     #[cfg(windows)]
-    let cmd = "powershell -NoProfile -Command \"1..20000 | ForEach-Object { \\\"line-{0:00000}\\\" -f $_ }\"";
+    let cmd = "powershell -NoProfile -Command \"$b = [Text.Encoding]::UTF8.GetBytes((1..20000 | ForEach-Object { 'line-{0:00000}' -f $_ }) -join [Environment]::NewLine); $s = [Console]::OpenStandardOutput(); $s.Write($b, 0, $b.Length)\"";
     #[cfg(not(windows))]
     let cmd = "seq 1 20000 | sed 's/^/line-/'";
     let out = tool()
