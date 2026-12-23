@@ -732,14 +732,20 @@ fn download_engine_client() -> reqwest::Client {
 
 /// 归档解压工具 spawn（unzip / tar）：Windows 挂 CREATE_NO_WINDOW
 /// （BUG-20261223-025：release 镜像无 console，console 子进程需抑制新窗口）。
+/// 按 cfg 分面成块做尾表达式——外层绑定免 `mut`（Linux 面无 CommandExt
+/// 变更路径，外层 `mut` 会被 -D warnings 判 unused_mut）。
 fn extract_cmd(program: &str) -> std::process::Command {
-    let mut cmd = std::process::Command::new(program);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt as _;
+        let mut cmd = std::process::Command::new(program);
         cmd.creation_flags(0x0800_0000);
+        cmd
     }
-    cmd
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::process::Command::new(program)
+    }
 }
 
 async fn download_engine(url: &str, target_dir: &std::path::Path) -> Result<String> {

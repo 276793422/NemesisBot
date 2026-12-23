@@ -448,24 +448,24 @@ fn kill_package_tree(pid: Option<u32>) {
 }
 
 /// 树杀指令构造：Windows = `taskkill /T /F`（OS 级树遍历）+ CREATE_NO_WINDOW；
-/// Unix = 进程组 SIGKILL。
+/// Unix = 进程组 SIGKILL。CREATE_NO_WINDOW 在 Windows 臂内应用——函数无外层
+/// 绑定（外层 `mut` 在 Linux 面判 unused_mut；外层绑定再尾返回判 let_and_return）。
 fn tree_kill_command(pid: u32) -> std::process::Command {
-    let mut cmd = if cfg!(windows) {
+    if cfg!(windows) {
         let mut c = std::process::Command::new("taskkill");
         c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+        }
         c
     } else {
         let mut c = std::process::Command::new("kill");
         c.args(["-9", "--", &format!("-{pid}")]);
         c
-    };
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd
 }
 
 /// 同步有界树杀：指令进程最多等满 [`TREE_KILL_GUARD`]（try_wait 轮询）。
