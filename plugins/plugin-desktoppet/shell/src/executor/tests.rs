@@ -62,39 +62,50 @@ fn port_file_falls_back_to_the_global_location() {
 }
 
 #[test]
-fn locate_exe_prefers_override_then_dll_dir() {
+fn locate_exe_prefers_override_then_host_exe() {
     let dir = TempDir::new("locate");
-    let exe = dir.join(exe_name().as_str());
-    std::fs::write(&exe, b"MZ").unwrap();
+    let host = dir.join("nemesisbot.exe");
+    std::fs::write(&host, b"MZ").unwrap();
 
-    // DLL 同目录有执行体
-    assert_eq!(
-        locate_exe(None, Some(&dir.path)),
-        Locate::Found(exe.clone())
-    );
-    // 同目录没有：原因里带期望的文件名
-    let empty = TempDir::new("locate-empty");
-    match locate_exe(None, Some(&empty.path)) {
-        Locate::Missing(why) => assert!(why.contains(&exe_name()), "{why}"),
-        other => panic!("应报缺席，实际 {other:?}"),
-    }
-    // 取不到 DLL 目录
+    // 宿主可执行文件（current_exe——gateway 进程内的壳取到 nemesisbot.exe）
+    assert_eq!(locate_exe(None, Some(&host)), Locate::Found(host.clone()));
+    // 取不到宿主路径（current_exe 失败，极罕见）
     assert!(matches!(locate_exe(None, None), Locate::Missing(_)));
 
-    // 覆盖路径优先于 DLL 目录
+    // 覆盖路径优先于宿主路径
     let other = dir.join("other-pet.bin");
     std::fs::write(&other, b"MZ").unwrap();
     assert_eq!(
-        locate_exe(Some(&other), Some(&dir.path)),
+        locate_exe(Some(&other), Some(&host)),
         Locate::Found(other.clone())
     );
-    // 覆盖路径不存在 = 如实报，不回落 DLL 目录（人显式指定的路径不能被
+    // 覆盖路径不存在 = 如实报，不回落宿主路径（人显式指定的路径不能被
     // 悄悄换掉）
     let missing = dir.join("nope.exe");
-    match locate_exe(Some(&missing), Some(&dir.path)) {
+    match locate_exe(Some(&missing), Some(&host)) {
         Locate::Missing(why) => assert!(why.contains(EXE_OVERRIDE_ENV), "{why}"),
         other => panic!("应报缺席，实际 {other:?}"),
     }
+}
+
+#[test]
+fn pet_home_prefers_override_then_user_profile() {
+    // 覆盖优先
+    assert_eq!(
+        pet_home_from(
+            Some(PathBuf::from("C:/run/pet-home")),
+            Some(Path::new("C:/Users/u"))
+        ),
+        Some(PathBuf::from("C:/run/pet-home"))
+    );
+    // 无覆盖 = 用户主目录下的固定目录名（独立于托盘 bot 的 .nemesisbot）
+    assert_eq!(
+        pet_home_from(None, Some(Path::new("C:/Users/u"))),
+        Some(PathBuf::from("C:/Users/u").join(PET_HOME_DIR_NAME))
+    );
+    // 主目录都取不到 = None（调用方诚实报错，不猜落点）
+    assert_eq!(pet_home_from(None, None), None);
+    assert_eq!(PET_HOME_DIR_NAME, ".nemesisbot-pet");
 }
 
 #[test]
@@ -193,7 +204,7 @@ fn capability_check_times_out_and_kills_an_old_executor() {
     let started = Instant::now();
     let verdict = run_capability_check(&exe, Duration::from_millis(300));
     assert!(
-        matches!(&verdict, Precheck::Incompatible(why) if why.contains("--check")),
+        matches!(&verdict, Precheck::Incompatible(why) if why.contains("--pet-check")),
         "{verdict:?}"
     );
     assert!(
@@ -226,18 +237,21 @@ fn capability_check_reports_unlaunchable_executor_as_unavailable() {
 }
 
 #[test]
-fn launch_managed_passes_port_file_and_managed_flag() {
+fn launch_managed_passes_port_file_and_env_injection() {
     let dir = TempDir::new("launch");
+    // 假执行体把四个注入 env 落盘（nemesisbot pet 形态无 CLI 参数——
+    // 形态与托管经 env 表达）。分隔符用 `;`：批处理里 `|` 是管道符。
     let fake = write_fake_exe(
         &dir.path,
         "launch-fake",
-        "@echo off\necho %DESKTOP_PET_PORT_FILE% %1 > \"%~dp0launch.txt\"\necho oops-from-stderr 1>&2\n",
-        "echo \"$DESKTOP_PET_PORT_FILE $1\" > \"$(dirname \"$0\")/launch.txt\"\necho oops-from-stderr 1>&2\n",
+        "@echo off\necho %DESKTOP_PET_PORT_FILE%;%NEMESISBOT_ROLE%;%NEMESISBOT_PET_MANAGED%;%NEMESISBOT_HOME% > \"%~dp0launch.txt\"\necho oops-from-stderr 1>&2\n",
+        "echo \"$DESKTOP_PET_PORT_FILE;$NEMESISBOT_ROLE;$NEMESISBOT_PET_MANAGED;$NEMESISBOT_HOME\" > \"$(dirname \"$0\")/launch.txt\"\necho oops-from-stderr 1>&2\n",
     );
     // 端口文件路径带空格与中文：环境变量透传不能被 shell 拆坏
     let port_file = dir.join("端口 文件").join("pet.port");
+    let pet_home = dir.join("pet-home");
     let err_log = dir.join("executor.err.log");
-    let child = launch_managed(&fake, &port_file, Some(&err_log)).expect("拉起假执行体");
+    let child = launch_managed(&fake, &port_file, &pet_home, Some(&err_log)).expect("拉起假执行体");
 
     let mut launched = ChildProcess { child };
     assert!(
@@ -258,13 +272,15 @@ fn launch_managed_passes_port_file_and_managed_flag() {
         "记录：{recorded:?} 应含端口文件路径 {port_text:?}"
     );
     assert!(
-        recorded.lines().count() == 1 && recorded.contains("--managed"),
-        "应同一行带托管旗标（路径不能被 shell 拆行）：{recorded:?}"
+        recorded.lines().count() == 1
+            && recorded.contains("desktoppet")
+            && recorded.contains(";1;"),
+        "应同一行带角色与托管标记（路径不能被 shell 拆行）：{recorded:?}"
     );
     #[cfg(not(windows))]
     assert!(
-        recorded.contains(&port_text),
-        "记录：{recorded:?} 应含端口文件路径 {port_text:?}"
+        recorded.contains(&port_text) && recorded.contains(&pet_home.to_string_lossy().as_ref()),
+        "记录：{recorded:?} 应含端口文件与 pet home 路径"
     );
     let stderr = std::fs::read_to_string(&err_log).expect("stderr 应落日志文件");
     assert!(stderr.contains("oops-from-stderr"), "{stderr:?}");

@@ -189,8 +189,8 @@ pub(crate) const fn sk(
     }
 }
 
-// 基准站姿约定（各乐句首帧向它看齐）：臂 ∓0.35 微外张、膝 0.25 微屈——
-// 与 joints() 的 idle 呼吸底噪同量级，w→0 归位时与底层姿势自然连续。
+/// 基准站姿约定（各乐句首帧向它看齐）：臂 ∓0.35 微外张、膝 0.25 微屈——
+/// 与 joints() 的 idle 呼吸底噪同量级，w→0 归位时与底层姿势自然连续。
 
 /// 拍内过渡窗插值：fract = 拍内进度 0..1，窗口内 smoothstep 从 prev 流向 next。
 fn kf_step(prev: &StepKey, next: &StepKey, fract: f32, spec: &DanceSpec) -> StepKey {
@@ -329,7 +329,11 @@ static SLEEP_FX: [SleepFxDef; 3] = [
     },
     SleepFxDef {
         names: &["coffin", "棺材"],
-        clock_cap: None,
+        // 入睡钉钟（与立棺 Some(SC_ALL) 同构）：躺棺故事线 et≥CX_ALL 后
+        // 画面恒为完全合盖棺材，钟停在 CX_ALL 无视觉损失；不钉则睡眠钟随
+        // 睡眠时长线性增长，唤醒倒放 0.49×T 秒——长睡眠（打盹不自醒累计
+        // 数十分钟）唤醒后合盖棺材挂十几分钟才退场。钉钟后收场恒 ~1.8s。
+        clock_cap: Some(CX_ALL),
         punch: None,
         rewind_rate: CX_ALL / 1.8, // 3.65s 故事线 → 1.8s 收场
         eyes_open: None,

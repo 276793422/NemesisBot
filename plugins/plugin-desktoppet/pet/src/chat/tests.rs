@@ -3,7 +3,8 @@
 //! 服务一律走 `server::spawn_with` + 临时目录端口文件（不碰全局落点）；
 //! 事件广播是进程级的（推给所有在线连接）：广播类用例与 managed/tests.rs
 //! 共享同一把串行锁（`EVENT_BROADCAST_LOCK`）——managed 的 event() 无过滤，
-//! 跨文件不互斥=并行交错互相吃帧假红。
+//! 跨文件不互斥=并行交错互相吃帧假红。共享态 `CORE` 也是进程级的，动它的
+//! 用例自带归零（`reset_core`）。
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -42,8 +43,8 @@ impl Drop for TmpDir {
 
 /// 测试服务：临时端口文件 + 独立形态租约，不带控制台。引擎侧无人排水
 /// （收端留在结构体里保活），握手之外的命令一律 2 秒后 timeout——本文件
-/// 用例只走握手、事件推送与纯函数断言（chat_status 应答链路是
-/// App::drain_lines 的职责，测试进程没有 App，留给批 4 活体验收）。
+/// 用例只走握手、事件推送、共享态与纯函数断言（chat_status 应答链路是
+/// App::drain_lines 的职责，测试进程没有 App，留给活体验收）。
 struct TestServer {
     port: u16,
     _dir: TmpDir,
@@ -241,21 +242,113 @@ fn classify_routes_status_query() {
 }
 
 #[test]
-fn classify_routes_vis_report() {
-    // 对话窗子进程可见性回报（主进程气泡镜像供数）
-    assert_eq!(
-        classify(r#"{"action":"chat_vis","value":true}"#),
-        Some(ChatLine::VisReport(true))
-    );
-    assert_eq!(
-        classify(r#"{"action":"chat_vis","value":false}"#),
-        Some(ChatLine::VisReport(false))
-    );
-    // 缺 value / 非布尔 = 不拦（归引擎处理）
-    assert_eq!(classify(r#"{"action":"chat_vis"}"#), None);
-    assert_eq!(classify(r#"{"action":"chat_vis","value":"yes"}"#), None);
-    // chat_toggle 是子进程下行事件，不是主进程拦截面
+fn classify_ignores_retired_subprocess_era_lines() {
+    // 子进程形态时代的两类行已随进程内窗口退役：显隐不再是跨进程回报
+    // （期望位直写 CORE），chat_toggle 广播不存在——都归引擎/忽略
+    assert_eq!(classify(r#"{"action":"chat_vis","value":true}"#), None);
     assert_eq!(classify(r#"{"event":"chat_toggle"}"#), None);
+}
+
+// ---------------- 共享态（进程级 CORE；广播类用例串行） ----------------
+
+/// 共享态归零（CORE 是进程级的，用例开头结尾都归，不把状态漏给别的用例）
+fn reset_core() {
+    let mut c = lock_core();
+    c.history.clear();
+    c.awaiting = false;
+    c.want_open = false;
+}
+
+fn history_texts() -> Vec<(Role, String)> {
+    lock_core()
+        .history
+        .iter()
+        .map(|e| (e.role, e.text.clone()))
+        .collect()
+}
+
+#[test]
+fn user_line_trims_and_rejects_blank() {
+    assert_eq!(user_line("  你好  "), Some("你好"));
+    assert_eq!(user_line(""), None);
+    assert_eq!(user_line(" \n\t"), None);
+}
+
+#[test]
+fn push_entry_trims_to_cap_keeping_newest() {
+    let mut hist: Vec<Entry> = Vec::new();
+    for i in 0..(HISTORY_CAP + 5) {
+        push_entry(&mut hist, Role::Bot, &format!("r{i}"), HISTORY_CAP);
+    }
+    assert_eq!(hist.len(), HISTORY_CAP);
+    assert_eq!(hist[0].text, "r5");
+    assert_eq!(hist.last().unwrap().text, format!("r{}", HISTORY_CAP + 4));
+}
+
+#[test]
+fn send_msg_appends_user_entry_sets_awaiting_and_broadcasts() {
+    let _g = CHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_core();
+    let srv = start();
+    let mut c = Client::connect(srv.port);
+
+    // 空白输入：不发、不入史、不置待回复
+    assert!(!send_msg("   "));
+    assert!(history_texts().is_empty());
+    assert!(!lock_core().awaiting);
+
+    assert!(send_msg("  在吗 "));
+    assert_eq!(
+        history_texts(),
+        vec![(Role::User, "在吗".to_string())],
+        "入史的是归一后的文本"
+    );
+    assert!(lock_core().awaiting);
+    // 广播到达在线客户端（desktoppet 通道靠这条转发进总线）
+    let m = c.chat_event();
+    assert_eq!(m.get("event"), Some(&serde_json::json!("chat")));
+    assert_eq!(m.get("text"), Some(&serde_json::json!("在吗")));
+    assert!(m.get("seq").is_some());
+    reset_core();
+}
+
+#[test]
+fn push_reply_appends_bot_entry_and_clears_awaiting() {
+    let _g = CHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_core();
+    assert!(send_msg("在吗"));
+    push_reply("在的");
+    assert_eq!(
+        history_texts(),
+        vec![
+            (Role::User, "在吗".to_string()),
+            (Role::Bot, "在的".to_string())
+        ]
+    );
+    assert!(!lock_core().awaiting);
+    // 无待回复位时的主动下行（桌宠自己冒话）照常入史
+    push_reply("再补一句");
+    assert_eq!(lock_core().history.len(), 3);
+    assert!(!lock_core().awaiting);
+    reset_core();
+}
+
+#[test]
+fn toggle_and_close_drive_want_open() {
+    reset_core();
+    assert!(!want_open());
+    assert!(!is_visible(), "诊断读数与期望位同源");
+    toggle();
+    assert!(want_open());
+    assert!(is_visible());
+    toggle();
+    assert!(!want_open());
+    // 关闭钮：期望位落 false，重复关闭幂等
+    toggle();
+    close();
+    assert!(!want_open());
+    close();
+    assert!(!want_open());
 }
 
 // ---------------- 广播帧 / 通道计数（串行） ----------------
@@ -284,26 +377,6 @@ fn chat_broadcast_frames_shape_and_seq_monotonic() {
     let m2 = c.chat_event();
     let seq3 = m2.get("seq").and_then(|v| v.as_u64()).expect("seq");
     assert!(seq3 > seq2);
-}
-
-#[test]
-fn chat_toggle_broadcast_reaches_clients() {
-    // 主进程呼出/收起对话框的广播帧：无 seq、事件名 chat_toggle
-    let _g = CHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let srv = start();
-    let mut c = Client::connect(srv.port);
-
-    server::notify_chat_toggle();
-    let mut got = None;
-    let deadline = std::time::Instant::now() + DEADLINE;
-    while got.is_none() && std::time::Instant::now() < deadline {
-        let v = c.next_json();
-        if v.get("event") == Some(&serde_json::json!("chat_toggle")) {
-            got = Some(v);
-        }
-    }
-    let v = got.expect("chat_toggle 广播未到达");
-    assert!(v.get("seq").is_none(), "chat_toggle 无 seq");
 }
 
 #[test]

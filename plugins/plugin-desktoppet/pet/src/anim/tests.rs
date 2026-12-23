@@ -1,4 +1,4 @@
-//! anim.rs 的测试模块（内联迁出：仓库纪律要求测试代码放独立文件）。
+//! anim.rs 的测试模块（自 pet3 原码内联测试块迁出：仓库纪律要求测试代码放独立文件）。
 //! 测试代码逐字节保留，只换了文件位置。
 //! 文件级 use super::*：内层测试模块写的是 use super::*（super 指本文件模块），本层先把父模块的名字引进来，内层才能经本层拿到。
 use super::*;
@@ -195,5 +195,112 @@ mod multimon_tests {
         assert!(a.monitors_eff_rects().is_empty()); // 限定范围=禁跨屏
         let b = Anim::new(); // 未注入 monitors
         assert!(b.monitors_eff_rects().is_empty());
+    }
+}
+
+/// 睡眠状态机行为锁定（睡中移动缺陷修复批回归，pet3 原码基底重施）：
+/// 1. 躺棺入睡钉钟——超长睡眠故事钟停在 CX_ALL，唤醒收场恒 ~1.8s；
+/// 2. 内建打盹按时自醒（idle_in 递减），且唤醒清 Zzz 气泡；
+/// 3. 退场尾巴中掷骰挂起（合盖棺材不走路）；
+/// 4. 睡眠/退场尾巴中 walk_to / apply_move_step 拒移动。
+#[cfg(test)]
+mod sleep_gate_tests {
+    use super::*;
+
+    fn drive(pet: &mut Anim, secs: f32, step: f32) {
+        let mut t = 0.0;
+        while t < secs {
+            pet.update(step);
+            t += step;
+        }
+    }
+
+    /// 躺棺钉钟：睡 40 分钟故事钟必须停在 CX_ALL（不钉则钟=2400s，唤醒倒放
+    /// 0.49×T≈20 分钟——合盖棺材满屏跑的根因）。
+    #[test]
+    fn coffin_sleep_clock_capped_at_story_end() {
+        let mut pet = Anim::new();
+        pet.sleep_for(40.0 * 60.0 * 1000.0, Some(1));
+        assert_eq!(pet.state, PetState::Sleep);
+        drive(&mut pet, 5.0, 0.05);
+        let (fx, clock) = pet.sleep_info();
+        assert_eq!(fx, 1.0);
+        let cap = crate::actions::CX_ALL;
+        assert!(
+            (clock - cap).abs() < 1e-4,
+            "故事钟应钉在 CX_ALL={cap}，实际 {clock}"
+        );
+    }
+
+    /// 内建打盹按时自醒：sleep_for(1s) 后驱动 1.2s，应回到 Idle（掷骰打盹
+    /// 没有引擎步骤钟，全靠 idle_in 递减自醒——此前永不自醒）。
+    #[test]
+    fn builtin_nap_wakes_up_on_time() {
+        let mut pet = Anim::new();
+        pet.sleep_for(1000.0, None);
+        assert_eq!(pet.state, PetState::Sleep);
+        drive(&mut pet, 1.5, 0.05);
+        assert_eq!(pet.state, PetState::Idle, "1s 打盹应已自醒");
+        // 自醒后气泡收走（呼噜气泡是睡姿的一部分）
+        assert!(pet.bubble.is_none(), "唤醒应清 Zzz 气泡");
+    }
+
+    /// 自醒后进退场尾巴（躺棺倒放），尾巴收完才允许掷骰。
+    #[test]
+    fn nap_wake_tail_gates_idle_rolls() {
+        let mut pet = Anim::new();
+        pet.sleep_for(4000.0, Some(1)); // 躺棺 4s
+        drive(&mut pet, 4.2, 0.05); // 睡满自醒（idle_in 递减）
+        assert_eq!(pet.state, PetState::Idle);
+        assert!(pet.sleeping_tail(), "自醒后应处于退场尾巴");
+        // 尾巴中 idle_in 到期也不掷骰：直接把 idle_in 归 0，推进中不得变 Walk/Sleep
+        pet.idle_in = 0.0;
+        drive(&mut pet, 0.5, 0.05);
+        assert_eq!(pet.state, PetState::Idle, "尾巴中掷骰必须挂起");
+        // 收场完毕（倒放 1.8s）后再推进，掷骰放行（结果不定，只验门已开）
+        drive(&mut pet, 2.5, 0.05);
+        assert!(!pet.sleeping_tail(), "钉钟后收场应已结束");
+    }
+
+    /// 睡眠/尾巴态 walk_to 拒绝开走（手动命令在睡眠/收场中到达时不得带着
+    /// 棺材走路，也不得经唤醒分支立即开走）。
+    #[test]
+    fn walk_to_rejected_while_sleeping_and_tail() {
+        let mut pet = Anim::new();
+        pet.sleep_for(4000.0, Some(1));
+        let at = pet.pos;
+        pet.walk_to(100.0, 50.0); // 睡眠中
+        assert_eq!(pet.pos, at, "睡眠中 walk_to 不得移动");
+        assert_eq!(pet.state, PetState::Sleep, "睡眠中 walk_to 不得唤醒");
+        drive(&mut pet, 4.5, 0.05); // 睡满自醒进尾巴
+        assert!(pet.sleeping_tail());
+        pet.walk_to(100.0, 50.0); // 尾巴中
+        assert_ne!(pet.state, PetState::Walk, "尾巴中 walk_to 不得进入 Walk");
+    }
+
+    /// 睡眠/尾巴中 apply_move_step 拒位移（引擎 MoveStep 步骤的纵深防御）。
+    #[test]
+    fn move_step_rejected_while_sleeping_and_tail() {
+        let mut pet = Anim::new();
+        pet.sleep_for(4000.0, Some(1));
+        let at = pet.pos;
+        pet.apply_move_step(30.0, 30.0);
+        assert_eq!(pet.pos, at, "睡眠中位移必须被拒");
+        drive(&mut pet, 4.5, 0.05);
+        assert!(pet.sleeping_tail());
+        pet.apply_move_step(30.0, 30.0);
+        assert_eq!(pet.pos, at, "退场尾巴中位移必须被拒");
+    }
+
+    /// 钉钟后收场时长有界：躺棺唤醒后 ~1.8s（±步长余量）尾巴必须收完。
+    #[test]
+    fn coffin_wake_tail_finite() {
+        let mut pet = Anim::new();
+        pet.sleep_for(6000.0, Some(1));
+        drive(&mut pet, 6.2, 0.05); // 睡满自醒（钉钟后睡眠时长不影响收场长度）
+        assert!(pet.sleeping_tail(), "自醒后应处于退场尾巴");
+        drive(&mut pet, 3.0, 0.05); // 倒放收场预算 3s > 1.8s
+        assert!(!pet.sleeping_tail(), "钉钟后收场必须 ~1.8s 内结束");
+        assert_eq!(pet.sleep_info().1, 0.0, "收场完故事钟归零");
     }
 }

@@ -103,6 +103,9 @@ pub struct App {
     /// 窗口中心连续未命中任何显示器的次数（≥2 才判真拔屏——条带穿越/投影
     /// 抖动会产生单次误报）
     miss_streak: u32,
+    /// 对话框窗口（桌宠事件循环上的第二个窗口；首次呼出才创建，见
+    /// `chat_service`）
+    chat_win: Option<crate::chatwin::ChatWin>,
 }
 
 // ==== 全局热键（呼出控制台）：系统级 RegisterHotKey + 子类化窗口过程 ====
@@ -372,7 +375,7 @@ fn set_auto_run(on: bool) -> bool {
 
 /// 窗口图标：32x32 方块小人（圆角大头+大眼+青衫，与 tools/app.ico 同形象）。
 /// 逐像素程序化画（零贴图纪律：仓库里的 ico 只给 exe 资源用）。
-fn pet_window_icon() -> winit::window::Icon {
+pub(crate) fn pet_window_icon() -> winit::window::Icon {
     const S: usize = 32;
     let mut px = vec![0u8; S * S * 4];
     let mut put = |x: usize, y: usize, c: [u8; 4]| {
@@ -631,6 +634,7 @@ impl App {
             mons: Vec::new(),
             last_poll: None,
             miss_streak: 0,
+            chat_win: None,
         }
     }
 
@@ -802,9 +806,24 @@ impl App {
             Effect::Console => crate::server::notify_show(),
             Effect::WalkTo { x, y } => self.anim.walk_to(x, y),
             Effect::Emote { kind, dur_ms } => self.anim.play_emote(&kind, dur_ms),
-            Effect::Speed { v } => self.anim.anim_speed = v.clamp(0.25, 3.0),
+            Effect::Speed { v } => {
+                let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                Self::apply_speed(&mut s, &mut self.anim.anim_speed, v);
+            }
             Effect::Quit => {}
         }
+    }
+
+    /// speed 生效单一入口：双写 Shared（配置真相源）与 anim（运行态）。
+    /// 背景：frame 每帧 `anim.anim_speed = s.anim_speed`（Shared → anim）
+    /// 同步会把只写 anim 态的命令效果覆盖回——speed 命令若只改 anim 态
+    /// 则效果只活 1 帧（pet3 原生缺陷，pet3 app.rs:737+1338 同款）。
+    /// 双写后同步变幂等。config_set "anim_speed" 键只写 Shared（经同一
+    /// 同步传导生效），两路消费时机不同、clamp 值域同源 0.25..3.0。
+    fn apply_speed(shared: &mut crate::server::Shared, anim_speed: &mut f32, v: f32) {
+        let clamped = v.clamp(0.25, 3.0);
+        shared.anim_speed = clamped;
+        *anim_speed = clamped;
     }
 
     /// 悬停穿透：光标不在当前帧人物包围盒上时，窗口对鼠标点击透明
@@ -1118,6 +1137,18 @@ impl ApplicationHandler for App {
         wid: winit::window::WindowId,
         ev: WindowEvent,
     ) {
+        // 对话窗（桌宠事件循环上的第二个窗口）：整窗转交，不进桌宠的交互
+        // 逻辑（拖拽/双击/滚轮缩放都是桌宠主窗的语义）
+        if let Some(chat) = self.chat_win.as_mut() {
+            if chat.id() == wid {
+                if matches!(ev, WindowEvent::RedrawRequested) {
+                    chat.redraw();
+                } else if chat.on_window_event(&ev) {
+                    chat.request_redraw();
+                }
+                return;
+            }
+        }
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -1282,6 +1313,7 @@ impl ApplicationHandler for App {
             el.exit();
             return;
         }
+        self.chat_service(el);
         if let Some(w) = &self.window {
             // 息屏/睡眠/锁屏：完全停帧（渲染无人看，纯烧 CPU/电）。不留闹钟；
             // 恢复靠电源/会话消息唤醒循环（wait 模式下任何窗口消息都走一圈回调）。
@@ -1309,6 +1341,13 @@ impl ApplicationHandler for App {
                 // （conformance 80 FAIL 回归实录）。
                 let next = self.last_frame.unwrap_or_else(Instant::now) + Duration::from_millis(50);
                 el.set_control_flow(ControlFlow::WaitUntil(next));
+                // 对话窗的延时重绘（滚动动画/光标闪烁）早于桌宠闹钟时收紧——
+                // 不收紧的话桌宠静止时对话窗的延时帧最晚迟到 50ms
+                if let Some(t) = self.chat_win.as_ref().and_then(|c| c.repaint_deadline()) {
+                    if t < next {
+                        el.set_control_flow(ControlFlow::WaitUntil(t));
+                    }
+                }
             }
         }
     }
@@ -1319,6 +1358,58 @@ impl App {
     /// 对话平面（chat_show / chat 上行 / chat_status）在进引擎前拦截——
     /// 它们不是精灵动作，不进引擎动作表，桌宠工具面词汇不受影响。
     /// 拦截裁决集中在 `chat::classify`（测试同源）。
+    /// 桌宠窗口矩形（物理像素，桌面坐标）：对话窗落位参照
+    fn pet_rect(&self) -> (i32, i32, u32, u32) {
+        let Some(w) = &self.window else {
+            return (0, 0, 0, 0);
+        };
+        let (x, y) = w
+            .outer_position()
+            .map(|p| (p.x, p.y))
+            .unwrap_or((self.win_pos.x, self.win_pos.y));
+        let s = w.inner_size();
+        (x, y, s.width, s.height)
+    }
+
+    /// 对话窗服务（主循环每圈）：按开合期望位（`chat::CORE.want_open`，单一
+    /// 真相源）创建/显隐**真实窗口句柄**；可见时按 egui 的重绘请求排帧。
+    /// 放在息屏早退之前——锁屏/睡眠期间期望位可能被改（菜单、通道回复），
+    /// 恢复后首圈就要对齐；帧调度与显隐铁律见 `chatwin.rs` 模块头。
+    fn chat_service(&mut self, el: &ActiveEventLoop) {
+        use crate::chat;
+        let want = chat::want_open();
+        if want && self.chat_win.is_none() {
+            let anchor = crate::chatwin::Anchor {
+                pet: self.pet_rect(),
+                monitor: self.screen,
+            };
+            match crate::chatwin::ChatWin::create(el, &anchor, self.dpi) {
+                Ok(w) => self.chat_win = Some(w),
+                Err(e) => {
+                    // 回滚期望位：否则每圈重试一次（无显卡环境刷屏），且
+                    // 「双击没反应」连一条错误日志都没有
+                    chat::close();
+                    crate::log::error(&format!("对话窗创建失败: {e}"));
+                }
+            }
+        }
+        let Some(cw) = self.chat_win.as_mut() else {
+            return;
+        };
+        if cw.is_visible() != want {
+            cw.set_visible(want);
+        }
+        // 最小化：不出帧（还原时的 Resized 事件补一帧）。不停下来的话
+        // 「排帧 → 最小化丢弃 → 下一圈再排」每圈打转
+        if !want || SUSPENDED.load(std::sync::atomic::Ordering::Relaxed) || cw.is_minimized() {
+            return;
+        }
+        cw.sync_online(crate::server::channels_online() > 0);
+        if cw.repaint_due() {
+            cw.request_redraw();
+        }
+    }
+
     fn drain_lines(&mut self) {
         while let Ok(LineReq(line, resp)) = self.lines_rx.try_recv() {
             use crate::chat::{chat_status_response, classify, ChatLine};
@@ -1330,6 +1421,12 @@ impl App {
                 //  存档面，两者并存（2026-12-21 用户实报「气泡没了」翻转）。
                 Some(ChatLine::ShowReply(reply)) => {
                     crate::server::notify_chat_reply(&reply);
+                    // 对话窗入史（同进程直调）+ 补排一帧：入史发生在 egui 帧
+                    // 之外，不排帧的话新回复要等下一次交互才画出来
+                    crate::chat::push_reply(&reply);
+                    if let Some(cw) = &self.chat_win {
+                        cw.request_redraw();
+                    }
                     let vis = crate::chat::is_visible();
                     crate::log::info(&format!(
                         "[diag] ShowReply vis={} reply={}",
@@ -1342,21 +1439,18 @@ impl App {
                     );
                     let _ = resp.send("{\"ok\":true}".to_string());
                 }
-                // ② 对话窗输入上行：广播给所有客户端（desktoppet 通道
-                //  订阅转发进总线；其他客户端如控制台忽略未知事件）
+                // ② 外部客户端的对话上行（FFI/MCP/测试注入）：广播给所有
+                //  客户端（desktoppet 通道订阅转发进总线；其他客户端如控制台
+                //  忽略未知事件）。对话窗自身输入不经行协议（chat::send_msg
+                //  直接广播）
                 Some(ChatLine::UpstreamChat(text)) => {
                     crate::server::notify_chat_message(&text);
                     let _ = resp.send("{\"ok\":true}".to_string());
                 }
-                // ③ 通道在线态探测（对话窗状态条供数）
+                // ③ 通道在线态探测（外部客户端/测试用；对话窗状态条同进程
+                //  直读 server::channels_online，不走这条）
                 Some(ChatLine::StatusQuery) => {
                     let _ = resp.send(chat_status_response());
-                }
-                // ④ 对话窗子进程可见性回报：镜像进 VISIBLE（气泡呈现
-                //  规则读；主进程与对话窗跨进程，这个位只能靠回报同步）
-                Some(ChatLine::VisReport(v)) => {
-                    crate::chat::set_visible(v);
-                    let _ = resp.send("{\"ok\":true}".to_string());
                 }
                 // 非对话平面：进引擎
                 None => {
@@ -1658,6 +1752,10 @@ impl App {
         );
         // 命中盒：当前帧人物顶点精确包络（逐帧跟随动画；道具一并计入）。
         // 悬停穿透与鼠标事件双保险共用（见 update_click_through / cursor_on_pet）
+        // 坐标系换算在此一处：顶点 NDC 按 surf_h（窗高+气泡区）投影，
+        // vertex_bounds 的 y 输出是"带系"（0=气泡区顶），减 bubble_room
+        // 转成窗口内逻辑坐标（0=窗口顶）——消费端（穿透判定/鼠标双保险/
+        // 遥测）直接按窗口系用，不各自换算。
         self.hit_box = model::vertex_bounds(
             &verts,
             &model::View {
@@ -1665,7 +1763,11 @@ impl App {
                 h: surf_h,
                 u: view.u,
             },
-        );
+        )
+        .map(|(x0, y0, x1, y1)| {
+            let band = bubble_room() as f32;
+            (x0, y0 - band, x1, y1 - band)
+        });
 
         // 影子：屏幕空间软椭圆（中心深、边缘淡），画在角色脚下
         let mut shadow_tverts: Vec<crate::gfx::TVertex> = Vec::new();
@@ -1956,3 +2058,6 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

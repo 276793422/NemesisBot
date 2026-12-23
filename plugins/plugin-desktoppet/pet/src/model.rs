@@ -198,7 +198,7 @@ pub(crate) fn joints(p: &Pose) -> Joints {
     let head_pitch = (-0.38 * gy).clamp(-0.32, 0.32);
 
     // —— 四肢基础姿势 ——
-    let walk = p.moving.then_some(p.walk_phase);
+    let walk = p.moving.then(|| p.walk_phase);
     let sit = p.sit;
     let knee_l = 0.0f32;
     let knee_r = 0.0f32;
@@ -1048,7 +1048,6 @@ fn push_box(
 
 /// 把一个三角形（矩阵已含关节变换，pts 为真实单位局部坐标）投影后写进顶点数组。
 /// 双面光照：法线点积取绝对值（管线 cull_mode=None，两面都可见）。
-#[allow(clippy::too_many_arguments)]
 fn push_tri(
     out: &mut Vec<Vertex>,
     m: &Mat4,

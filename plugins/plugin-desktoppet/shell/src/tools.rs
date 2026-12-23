@@ -375,7 +375,7 @@ fn send(rt: &Runtime, line: &str) -> Result<Outcome, String> {
     };
     match protocol::request(port, line, timing.command_timeout) {
         Reply::Ok(reply) => Ok(Outcome::Done(reply, snapshot.phase)),
-        Reply::Timeout(_) => Ok(Outcome::Pending(snapshot.phase)),
+        Reply::Timeout => Ok(Outcome::Pending(snapshot.phase)),
         Reply::Err(reply) => Err(rejection(&reply)),
         Reply::Unreachable(why) => {
             rt.kick();

@@ -350,3 +350,373 @@ mod auto_mons_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod motion_wake_gate_tests {
+    //! 位移唤醒门控：位移步骤（walk_to / move_by）撞上 anim 层睡眠或退场
+    //! 尾巴，而本实例并非刚睡满的 Sleep 步骤（典型：auto_roam 打盹不经
+    //! 引擎时间线，after_sleep 不会置位）。须先唤醒、等退场倒放收完再放行
+    //! 位移——不门控的话 anim 守卫拒走，位移命令被静默吞掉（回执 ok、
+    //! 宠物不动）。anim 信号由测试直接回填模拟。
+
+    use super::*;
+
+    /// 驱动一帧，返回（效果名列表, MoveStep 位移合计）
+    fn frame2(e: &mut Engine, dt: f32) -> (Vec<&'static str>, f32) {
+        let mut names = Vec::new();
+        let mut moved = 0.0;
+        for ef in e.update(dt) {
+            match ef {
+                Effect::Sleep { .. } => names.push("sleep"),
+                Effect::Wake => names.push("wake"),
+                Effect::WalkTo { .. } => names.push("walk_to"),
+                Effect::MoveStep { dx, .. } => {
+                    moved += dx;
+                    names.push("move_step");
+                }
+                Effect::Jump { .. } => names.push("jump"),
+                _ => names.push("other"),
+            }
+        }
+        (names, moved)
+    }
+
+    /// 驱动一帧，返回效果名列表
+    fn frame(e: &mut Engine, dt: f32) -> Vec<&'static str> {
+        frame2(e, dt).0
+    }
+
+    /// 驱动一帧，收集 MoveStep 的位移量
+    fn move_sum(e: &mut Engine, dt: f32) -> f32 {
+        frame2(e, dt).1
+    }
+
+    #[test]
+    fn walk_to_during_anim_nap_wakes_then_waits_tail() {
+        let mut e = Engine::new();
+        e.anim_sleeping = true; // anim 层打盹中：引擎时间线空闲
+        let resp = e.handle_json(r#"{"action":"walk_to","x":300,"y":200}"#);
+        assert!(resp.contains(r#""ok":true"#), "{resp}");
+        assert_eq!(e.busy_count(), 1);
+
+        // 睡着：恰补发一次 Wake，位移不放行
+        let mut wake = 0;
+        for _ in 0..5 {
+            let n = frame(&mut e, 0.05);
+            wake += n.iter().filter(|n| **n == "wake").count();
+            assert!(!n.contains(&"walk_to"), "睡着时 walk_to 不该出现: {n:?}");
+        }
+        assert_eq!(wake, 1, "睡着时应恰发一次 Wake: {wake}");
+        assert_eq!(e.busy_count(), 1, "位移实例应仍在等收场");
+
+        // 醒了但退场倒放中：不放行、不重复发 Wake
+        e.anim_sleeping = false;
+        e.tail_busy = true;
+        for _ in 0..5 {
+            let n = frame(&mut e, 0.05);
+            assert!(!n.contains(&"walk_to"), "倒放中 walk_to 不该出现: {n:?}");
+            assert!(!n.contains(&"wake"), "收场中不该重复发 Wake: {n:?}");
+        }
+
+        // 收场完毕：位移放行（walk_to 发效果即完成）
+        e.tail_busy = false;
+        let n = frame(&mut e, 0.05);
+        assert_eq!(n, vec!["walk_to"], "收场完毕应恰放行一次 walk_to: {n:?}");
+        assert_eq!(e.busy_count(), 0);
+    }
+
+    #[test]
+    fn walk_to_during_tail_only_waits_without_wake() {
+        // 已醒、只剩退场尾巴：不必再发 Wake，安静等尾巴收完再走
+        let mut e = Engine::new();
+        e.anim_sleeping = false;
+        e.tail_busy = true;
+        e.enqueue(vec![Step::WalkTo { x: 10.0, y: 10.0 }]);
+        for _ in 0..4 {
+            let n = frame(&mut e, 0.05);
+            assert!(n.is_empty(), "尾态只应安静等待: {n:?}");
+        }
+        e.tail_busy = false;
+        assert_eq!(frame(&mut e, 0.05), vec!["walk_to"]);
+    }
+
+    #[test]
+    fn move_by_during_anim_nap_waits_then_completes_full_distance() {
+        let mut e = Engine::new();
+        e.anim_sleeping = true;
+        let resp = e.handle_json(r#"{"action":"move_by","dx":100,"dy":0,"dur_ms":1000}"#);
+        assert!(resp.contains(r#""ok":true"#), "{resp}");
+        // 睡着：只发 Wake，一像素都不位移
+        let mut moved = 0.0;
+        let mut woke = false;
+        for _ in 0..5 {
+            let (n, mv) = frame2(&mut e, 0.1);
+            moved += mv;
+            assert!(!n.contains(&"move_step"), "睡着时不该位移: {n:?}");
+            woke |= n.contains(&"wake");
+        }
+        assert!(woke, "睡着时应补发 Wake");
+        assert_eq!(moved, 0.0);
+        e.anim_sleeping = false;
+        e.tail_busy = true;
+        for _ in 0..5 {
+            let n = frame(&mut e, 0.1);
+            assert!(!n.contains(&"move_step"), "倒放中不该位移: {n:?}");
+        }
+        // 收场完毕：余下位移全量放行
+        e.tail_busy = false;
+        for _ in 0..20 {
+            moved += move_sum(&mut e, 0.1);
+        }
+        assert!((moved - 100.0).abs() < 0.5, "move_by 应走完全程: {moved}");
+        assert_eq!(e.busy_count(), 0);
+    }
+
+    #[test]
+    fn move_by_midflight_nap_pauses_and_resumes() {
+        // move_by 走到一半撞上打盹：余下位移不能被 anim 守卫吞掉——
+        // 挂起（唤醒）→ 等收场 → 从停下的地方续走完全程
+        let mut e = Engine::new();
+        e.handle_json(r#"{"action":"move_by","dx":100,"dy":0,"dur_ms":1000}"#);
+        let mut moved = 0.0;
+        for _ in 0..3 {
+            moved += move_sum(&mut e, 0.1);
+        }
+        assert!((moved - 30.0).abs() < 0.5, "前 3 帧应走 30px: {moved}");
+
+        e.anim_sleeping = true; // 走到一半睡着
+        for _ in 0..5 {
+            let n = frame(&mut e, 0.1);
+            assert!(!n.contains(&"move_step"), "睡着时不该位移: {n:?}");
+        }
+        e.anim_sleeping = false;
+        e.tail_busy = true;
+        for _ in 0..5 {
+            let n = frame(&mut e, 0.1);
+            assert!(n.is_empty(), "倒放中应安静等待: {n:?}");
+        }
+        e.tail_busy = false;
+        for _ in 0..20 {
+            moved += move_sum(&mut e, 0.1);
+        }
+        assert!((moved - 100.0).abs() < 0.5, "续走后应走完全程: {moved}");
+    }
+
+    #[test]
+    fn composite_motion_step_is_gated_too() {
+        // 组合动作内的位移步骤同样门控：wait 走完撞上睡眠 → 先唤醒，不进位移
+        let mut e = Engine::new();
+        let resp = e.handle_json(
+            r#"{"action":"define","name":"混合","steps":[{"action":"wait","dur_ms":100},{"action":"walk_to","x":50,"y":60}]}"#,
+        );
+        assert!(resp.contains(r#""ok":true"#), "{resp}");
+        e.anim_sleeping = true;
+        e.handle_json(r#"{"action":"混合"}"#);
+        let mut woke = false;
+        for _ in 0..4 {
+            let n = frame(&mut e, 0.1);
+            assert!(
+                !n.contains(&"walk_to"),
+                "睡着时组合内 walk_to 不该出现: {n:?}"
+            );
+            woke |= n.contains(&"wake");
+        }
+        assert!(woke, "应补发 Wake");
+        e.anim_sleeping = false;
+        e.tail_busy = true;
+        assert!(!frame(&mut e, 0.1).contains(&"walk_to"));
+        e.tail_busy = false;
+        assert_eq!(
+            frame(&mut e, 0.1),
+            vec!["walk_to"],
+            "收场完毕组合内 walk_to 应放行"
+        );
+    }
+
+    #[test]
+    fn autonomous_walk_is_gated_like_explicit() {
+        // 自主散步撞上 anim 层打盹：同款叫醒→等收场→再走（pet3「叫醒即走」
+        // 的无棺材版）；不门控则被 anim 守卫拒掉、自主散步静默丢失
+        let mut e = Engine::new();
+        e.anim_sleeping = true;
+        e.enqueue_named("自主·散步", vec![Step::WalkTo { x: 20.0, y: 30.0 }]);
+        let mut wake = 0;
+        for _ in 0..4 {
+            let n = frame(&mut e, 0.05);
+            wake += n.iter().filter(|n| **n == "wake").count();
+            assert!(!n.contains(&"walk_to"), "睡着时自主散步不该放行: {n:?}");
+        }
+        assert_eq!(wake, 1, "应恰补发一次 Wake: {wake}");
+        e.anim_sleeping = false;
+        e.tail_busy = true;
+        for _ in 0..4 {
+            assert!(frame(&mut e, 0.05).is_empty());
+        }
+        e.tail_busy = false;
+        assert_eq!(frame(&mut e, 0.05), vec!["walk_to"]);
+    }
+
+    #[test]
+    fn stale_wake_sent_does_not_starve_the_gate() {
+        // 此前打盹中发过顶层 wake（队列空）会留下 wake_sent=true：新一轮
+        // 门控必须照常补发 Wake，否则宠物睡着时位移永远等不到叫醒
+        let mut e = Engine::new();
+        e.wake_sent = true;
+        e.anim_sleeping = true;
+        e.enqueue(vec![Step::WalkTo { x: 1.0, y: 1.0 }]);
+        let mut wake = 0;
+        for _ in 0..3 {
+            wake += frame(&mut e, 0.05).iter().filter(|n| **n == "wake").count();
+        }
+        assert_eq!(wake, 1, "陈旧标记不该压掉本轮 Wake: {wake}");
+    }
+
+    #[test]
+    fn awake_and_no_tail_motion_is_immediate() {
+        let mut e = Engine::new();
+        e.enqueue(vec![Step::WalkTo { x: 1.0, y: 1.0 }]);
+        assert_eq!(frame(&mut e, 0.05), vec!["walk_to"]);
+    }
+
+    #[test]
+    fn queue_order_is_kept_behind_gated_motion() {
+        // 被门控的位移排在前面时，后面的实例不许插队先跑
+        let mut e = Engine::new();
+        e.anim_sleeping = true;
+        e.enqueue(vec![Step::WalkTo { x: 1.0, y: 1.0 }]);
+        e.enqueue(vec![Step::Jump {
+            height: 3.0,
+            dur_ms: 500.0,
+        }]);
+        for _ in 0..3 {
+            let n = frame(&mut e, 0.05);
+            assert!(!n.contains(&"jump"), "位移放行前 jump 不该先跑: {n:?}");
+        }
+        e.anim_sleeping = false;
+        e.tail_busy = false;
+        assert_eq!(
+            frame(&mut e, 0.05),
+            vec!["walk_to", "jump"],
+            "收场后按序放行"
+        );
+    }
+}
+
+#[cfg(test)]
+mod moveby_convergence_tests {
+    //! MoveBy 收敛性回归：步长必须按剩余量钳制。帧时间抖动（RDP 掉帧/
+    //! 挂起恢复）可让单帧步长越过剩余量——不钳制则剩余量变负且
+    //! |left|<1 永不成立，宠物以恒速狂奔永不收敛（原码缺陷：单测全用
+    //! 固定 dt 收敛精确，从未暴露；活体首跑即触发）。
+
+    use super::*;
+
+    /// 累计一帧的 MoveStep 位移
+    fn step_sum(e: &mut Engine, dt: f32) -> f32 {
+        e.update(dt)
+            .into_iter()
+            .filter_map(|ef| match ef {
+                Effect::MoveStep { dx, .. } => Some(dx),
+                _ => None,
+            })
+            .sum()
+    }
+
+    #[test]
+    fn move_by_overshoot_frame_still_converges() {
+        // 速率 275px/s（dx=220, dur_ms=800）；单帧 dt=1.0s 步长 275px
+        // 越过剩余 220px——钳制后一步走完收敛，不得过冲发散
+        let mut e = Engine::new();
+        e.handle_json(r#"{"action":"move_by","dx":220,"dy":0,"dur_ms":800}"#);
+        let mut moved = 0.0;
+        for _ in 0..20 {
+            moved += step_sum(&mut e, 1.0);
+            if e.busy_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(e.busy_count(), 0, "过冲帧后必须收敛，不得发散");
+        assert!(
+            (moved - 220.0).abs() < 0.01,
+            "位移合计应恰为 dx=220（不过冲）：{moved}"
+        );
+    }
+
+    #[test]
+    fn move_by_bursty_dt_total_equals_dx() {
+        // 抖动 dt 序列（0.55s 大帧 + 0.01s 小帧交替，模拟掉帧/恢复）：
+        // 首个大帧即过冲路径，位移合计必须恒等于 dx、队列必须清空
+        let mut e = Engine::new();
+        e.handle_json(r#"{"action":"move_by","dx":100,"dy":0,"dur_ms":500}"#);
+        let mut moved = 0.0;
+        for i in 0..80 {
+            let dt = if i % 2 == 0 { 0.55 } else { 0.01 };
+            moved += step_sum(&mut e, dt);
+            if e.busy_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(e.busy_count(), 0, "抖动 dt 下必须收敛");
+        assert!(
+            (moved - 100.0).abs() < 0.01,
+            "位移合计应恒为 dx=100（步长钳制→总位移不超发令量）：{moved}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reset_escape_tests {
+    //! reset 逃生舱语义：清掉一切挂起命令再重置。原码 reset 自身入队
+    //! 不清场——队头被堵死（发散位移/超长动作）时 reset 排在后面永远
+    //! 执行不到，宠物无法自救（runaway 事故实证：q=4 全堵死、walk_to
+    //! 与后续 reset 全部排队无效，只能 quit 重建）。
+
+    use super::*;
+
+    #[test]
+    fn reset_clears_poisoned_queue_instead_of_queuing_behind_it() {
+        let mut e = Engine::new();
+        e.handle_json(r#"{"action":"move_by","dx":5000,"dy":0,"dur_ms":60000}"#); // 超长位移堵队头
+        e.handle_json(r#"{"action":"walk_to","x":100,"y":100}"#);
+        assert_eq!(e.busy_count(), 2);
+
+        let resp = e.handle_json(r#"{"action":"reset"}"#);
+        assert!(resp.contains(r#""ok":true"#), "{resp}");
+        assert_eq!(e.busy_count(), 1, "reset 应清空队列，只剩自身");
+
+        // 数帧内走完 reset（清场后队列唯一），不再残留
+        for _ in 0..10 {
+            let _ = e.update(0.05);
+            if e.busy_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(e.busy_count(), 0, "reset 后时间线应在数帧内清空");
+    }
+
+    #[test]
+    fn reset_discards_stuck_sleep_instance_and_lands_reset_effect() {
+        // 卡死的 Sleep 实例（睡满 60s 才醒）同样被清场丢弃；
+        // Step::Reset 走时间线落地 Effect::Reset（清临时效果，
+        // 不推 Idle——reset 保持「不唤醒睡眠宠物」的原语义）
+        let mut e = Engine::new();
+        e.handle_json(r#"{"action":"sleep","dur_ms":60000}"#);
+        assert_eq!(e.busy_count(), 1);
+
+        e.handle_json(r#"{"action":"reset"}"#);
+        assert_eq!(e.busy_count(), 1, "队列已清，只剩 reset 自身");
+
+        // 数帧内 Step::Reset 执行完毕（落地 Effect::Reset），时间线清空
+        let mut landed = false;
+        for _ in 0..10 {
+            if e.update(0.05).iter().any(|ef| matches!(ef, Effect::Reset)) {
+                landed = true;
+            }
+            if e.busy_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(e.busy_count(), 0, "reset 后时间线应在数帧内清空");
+        assert!(landed, "reset 应落地 Effect::Reset");
+    }
+}

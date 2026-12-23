@@ -104,12 +104,6 @@ fn lerp(c: f32, t: f32, rate: f32, dt: f32) -> f32 {
     c + (t - c) * (1.0 - (-rate * dt).exp())
 }
 
-impl Default for Anim {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Anim {
     pub fn new() -> Self {
         Self {
@@ -281,7 +275,7 @@ impl Anim {
             // 跳舞时间线：进行中 dance>0（beat=浮点拍数），退场 dance<0（beat 冻结在最后一整拍）
             dance: dance_v,
             dance_style: dance_st,
-            dance_beat,
+            dance_beat: dance_beat,
             // 睡眠特效（仅僵尸消费）：Sleep 中正播故事线，唤醒退场自动倒放
             // （update 在非 Sleep 态递减 sleep_clock，model 取 abs() 复用同一条曲线）
             sleep_fx: self.sleep_kind as f32,
@@ -508,13 +502,16 @@ impl Anim {
         if self.state == PetState::Drag || self.state == PetState::Fall {
             return;
         }
+        // 睡眠/退场尾巴拒走（与 Drag/Fall 拒绝同款语义）：睡眠中收 walk_to
+        // 原「唤醒即走」分支会拖着合盖棺材满屏跑；引擎队列 walk_to 由
+        // after_sleep 收场门保证收场完才放行，不受本守卫影响。
+        if self.state == PetState::Sleep || self.sleeping_tail() {
+            return;
+        }
         self.leave_work(); // 走路前先起立收桌
         self.leave_dance(); // 跳舞优雅退场（谢幕→归位）
-        if self.state == PetState::Sleep {
-            self.enter_idle(0.0);
-        }
-        // 未设范围=可跨屏（钳到任一屏，目标在别的屏就真走过去）；
-        // 设了 roam_area=用户显式限定范围（钳进范围∩当前屏，禁跨屏）
+                            // 未设范围=可跨屏（钳到任一屏，目标在别的屏就真走过去）；
+                            // 设了 roam_area=用户显式限定范围（钳进范围∩当前屏，禁跨屏）
         self.target = if self.roam_area.is_none() {
             self.clamp_to_any_monitor(x, y)
         } else {
@@ -529,7 +526,7 @@ impl Anim {
             return;
         }
         if self.state == PetState::Sleep {
-            self.enter_idle(0.0);
+            self.to_idle(0.0);
         }
         self.emote = Some((kind.to_string(), 0.0, dur_ms.max(200.0) / 1000.0));
     }
@@ -550,7 +547,7 @@ impl Anim {
     // ---- 引擎效果入口 ----
     pub fn say(&mut self, text: String, dur_ms: f32) {
         if self.state == PetState::Sleep {
-            self.enter_idle(0.0); // 说话前先醒
+            self.to_idle(0.0); // 说话前先醒
         }
         // 防线：超长文本会把气泡顶成任意高纹理，硬截到 500 字符
         let mut text = text;
@@ -570,7 +567,7 @@ impl Anim {
         self.leave_work(); // 坐着跳不了：先起立
         self.leave_dance(); // 舞中起跳：先谢幕归位
         if self.state == PetState::Sleep {
-            self.enter_idle(0.0); // 睡梦中被叫跳：先醒
+            self.to_idle(0.0); // 睡梦中被叫跳：先醒
         }
         let h = height.clamp(1.0, 7.0);
         self.state = PetState::Hop;
@@ -578,7 +575,7 @@ impl Anim {
     }
     pub fn play_pose(&mut self, name: &str, dur_ms: f32) {
         if self.state == PetState::Sleep {
-            self.enter_idle(0.0); // 做动作前先醒
+            self.to_idle(0.0); // 做动作前先醒
         }
         if name != "work" {
             self.leave_work(); // 其他姿势覆盖时先起立（work 本体走 work_for）
@@ -596,6 +593,10 @@ impl Anim {
         ));
     }
     pub fn apply_move_step(&mut self, dx: f32, dy: f32) {
+        // 睡眠/退场尾巴拒位移：睡眠中收 move_by 会拖着合盖棺材横移
+        if self.state == PetState::Sleep || self.sleeping_tail() {
+            return;
+        }
         // 同 walk_to：未设范围可跨屏（防 define 混排 walk_to 别屏 + move_by 被
         // 拽回旧屏）；设了 roam_area 钳进范围
         if self.roam_area.is_none() {
@@ -644,7 +645,8 @@ impl Anim {
     }
     pub fn wake(&mut self) {
         if self.state == PetState::Sleep {
-            self.enter_idle(2.0);
+            self.bubble = None; // 呼噜气泡是睡姿的一部分：醒着挂 "Z z z…" 不对劲
+            self.to_idle(2.0);
         }
     }
     /// 办公坐姿：转身坐下敲代码，dur_ms 毫秒后自己起立收桌转回正面
@@ -653,7 +655,7 @@ impl Anim {
             return;
         }
         if self.state == PetState::Sleep {
-            self.enter_idle(0.0);
+            self.to_idle(0.0);
         }
         self.leave_dance(); // 办公打断跳舞：先谢幕
         self.work = Some((0.0, dur_ms.max(3000.0) / 1000.0));
@@ -678,10 +680,10 @@ impl Anim {
             return;
         }
         if self.state == PetState::Sleep {
-            self.enter_idle(0.0);
+            self.to_idle(0.0);
         }
         if self.state == PetState::Walk {
-            self.enter_idle(0.0); // 边走边跳不行：停下起舞
+            self.to_idle(0.0); // 边走边跳不行：停下起舞
         }
         self.leave_work(); // 与办公互斥：先起立收桌
         let bar = 8.0 * style.beat_len();
@@ -752,7 +754,7 @@ impl Anim {
     }
     pub fn release_stay(&mut self) {
         self.squash_t = 0.12;
-        self.enter_idle(1.5);
+        self.to_idle(1.5);
     }
     pub fn release_fall(&mut self, vy: f32) {
         self.state = PetState::Fall;
@@ -760,9 +762,9 @@ impl Anim {
     }
     pub fn land_fall(&mut self) {
         self.squash_t = 0.18;
-        self.enter_idle(1.2);
+        self.to_idle(1.2);
     }
-    fn enter_idle(&mut self, delay: f32) {
+    fn to_idle(&mut self, delay: f32) {
         self.state = PetState::Idle;
         self.idle_in = delay;
         self.phase = 0.0;
@@ -854,7 +856,7 @@ impl Anim {
                 self.hop = None;
                 if self.state == PetState::Hop {
                     self.squash_t = 0.18;
-                    self.enter_idle(1.5);
+                    self.to_idle(1.5);
                 }
             }
         }
@@ -877,6 +879,14 @@ impl Anim {
             if self.z_in <= 0.0 {
                 self.zzz();
                 self.z_in = 3.5 + self.rnd_range(2.0);
+            }
+            // 内建打盹按时自醒：sleep_for 把时长写进 idle_in，Sleep 分支递减
+            // 到 0 即 wake——否则自主掷骰打盹（无引擎步骤钟）名义 5~10s 实际
+            // 永不自醒，长睡眠把躺棺收场时长同步放大。引擎命令 sleep 的唤醒
+            // 走引擎侧 after_sleep 门（先到者胜，wake 幂等——两钟不打架）。
+            self.idle_in -= dt;
+            if self.idle_in <= 0.0 {
+                self.wake();
             }
         } else {
             self.sit = lerp(self.sit, 0.0, 8.0, dt);
@@ -951,13 +961,13 @@ impl Anim {
             self.phase += dt * self.anim_speed * 9.0;
             if dist <= 6.0 {
                 let d = 2.0 + self.rnd_range(4.0);
-                self.enter_idle(d);
+                self.to_idle(d);
             }
         }
         if self.state == PetState::Fall {
             // 由 app 驱动窗口位移；这里只管落地前的姿势
         }
-        if self.state == PetState::Idle && self.auto {
+        if self.state == PetState::Idle && self.auto && !self.sleeping_tail() {
             self.idle_in -= dt;
             if self.idle_in <= 0.0 {
                 let r = self.rnd();
@@ -969,7 +979,7 @@ impl Anim {
                     self.sleep_for(d, None); // 自主打盹同样掷骰（80% 睡棺材）
                 } else {
                     let d = 2.5 + self.rnd_range(3.0);
-                    self.enter_idle(d);
+                    self.to_idle(d);
                 }
             }
         }

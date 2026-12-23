@@ -55,12 +55,13 @@ fn request_classifies_pet_replies() {
     }
     pet.set_rejecting(false);
 
-    // 桌宠侧超时帧 = Timeout（指令已送达，等它恢复后生效）
+    // 桌宠侧超时帧 = Timeout（指令已送达，等它恢复后生效）。分类只看错误码
+    // `timeout`——上面的普通拒绝帧归 Err 即反例
     pet.set_suspended(true);
-    match request(port, STATE_LINE, CMD_TIMEOUT) {
-        Reply::Timeout(reply) => assert_eq!(reply["err"], json!(PET_ERR_TIMEOUT)),
-        other => panic!("挂起态应为 Timeout，实际 {other:?}"),
-    }
+    assert!(
+        matches!(request(port, STATE_LINE, CMD_TIMEOUT), Reply::Timeout),
+        "挂起态应为 Timeout"
+    );
     pet.set_suspended(false);
 
     // 短连接免握手：首行就是命令

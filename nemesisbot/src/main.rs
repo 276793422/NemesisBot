@@ -124,6 +124,14 @@ mod native_ui_bridge;
 /// 项 C：出站通知记账 + 失败重试 sweeper——notify_state
 /// 三段推进（pending→channel_accepted→confirmed）与 notify_outbox 重投。
 mod notify;
+/// pet 运行形态入口（`NEMESISBOT_ROLE=desktoppet`，2026-12-21 桌宠进程
+/// 形态重构；同日拍板修正 = **纯桌宠宿主**）：进程内 desktop_pet.dll 桌宠
+/// UI + 轻量待机，零 gateway 装配——聊天经 gateway 进程的 desktoppet 通道
+/// （gateway 读桌宠行协议端口文件反向连接）。壳 spawn（工序 2）与用户
+/// 直启共用入口；Windows-only（非 Windows 构建无桌宠形态，env 无短路点
+/// 按普通 CLI 处理）。
+#[cfg(windows)]
+mod pet_worker;
 /// 项目注册表（config/projects.json）+ 项目常驻
 /// AgentLoop 管理（对话/项目双分组；注册不拥有——删项目只解除分组）。
 /// 中间态：registry API 尚无二进制消费方（manager / WSAPI 接线），
@@ -606,6 +614,39 @@ async fn async_main() -> Result<()> {
     // 短路同时要求无 CLI args——见 helper 文档。
     if executor_role_short_circuit("executor") {
         return exec_worker::run().await;
+    }
+
+    // Pet (desktop pet) role short-circuit: spawned by the desktoppet plugin
+    // shell (or launched directly) with NEMESISBOT_ROLE=desktoppet — lightweight
+    // pet-only host: in-process desktop_pet.dll UI + idle keep-alive loop, no
+    // gateway assembly (chat flows through the gateway process's desktoppet
+    // channel; 2026-12-21 same-day decision revision). Same no-args guard as
+    // the executor role (env-polluted CLI calls are never hijacked).
+    #[cfg(windows)]
+    if executor_role_short_circuit("desktoppet") {
+        return pet_worker::run().await;
+    }
+
+    // Desktop-pet UI capability-probe arm (2026-12-21 桌宠进程形态重构工序
+    // 3/4)：壳（plugin-desktoppet）驱动的预解析臂，必须先于 Cli::parse——
+    // clap 不认识这个旗标。
+    //   --pet-check            能力探针（壳 executor.rs run_capability_check
+    //                          拉起验证 pet 运行时可用；输出形态对齐 pet 侧
+    //                          capability_line，版本段取宿主版本）
+    // （对话框不再有进程臂：它是桌宠进程内 dll 事件循环上的第二个窗口。）
+    #[cfg(windows)]
+    {
+        let pre: Vec<String> = common::args_os_to_lossy(std::env::args_os())
+            .into_iter()
+            .skip(1)
+            .collect();
+        if pre.len() == 1 && pre[0] == "--pet-check" {
+            println!(
+                "desktop-pet caps managed=1 supervisor=1 version={}",
+                common::VERSION_INFO.version
+            );
+            return Ok(());
+        }
     }
 
     // Eval-agent role short-circuit: spawned inside the NemesisEvalBox sandbox

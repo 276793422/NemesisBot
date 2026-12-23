@@ -28,7 +28,8 @@ pub fn install(host: &HostServices) {
     *HOST_LOG.write().unwrap_or_else(|p| p.into_inner()) = host.log;
 }
 
-/// 是否有宿主日志回调
+/// 是否有宿主日志回调（测试断言装槽/拔槽用；生产日志路径只经 [`log`）
+#[cfg(test)]
 pub fn installed() -> bool {
     slot().is_some()
 }

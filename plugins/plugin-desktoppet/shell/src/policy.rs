@@ -20,9 +20,9 @@ pub enum Phase {
     UserStopped,
     /// 连续失败到上限，停止自动拉起
     GaveUp,
-    /// 找不到 desktop-pet.exe
+    /// 找不到桌宠执行体（nemesisbot.exe）
     ExecutorMissing,
-    /// 执行体不支持托管形态（预检 `--check` 没给出能力声明）
+    /// 执行体不支持 pet 形态（预检 `--pet-check` 没给出能力声明）
     ExecutorIncompatible,
     /// 当前会话没有可交互的桌面（服务会话 / 无可见窗口站）
     Unavailable,
@@ -33,6 +33,7 @@ pub enum Phase {
 
 impl Phase {
     /// 全部阶段（测试遍历裁决表用；顺序与声明序一致）
+    #[cfg(test)]
     pub const ALL: [Phase; 9] = [
         Phase::Starting,
         Phase::Running,
@@ -60,7 +61,9 @@ impl Phase {
         }
     }
 
-    /// 序列化名（与 `np_status` 输出一致）
+    /// snake_case 序列化名的手写对照表——测试拿它钉死派生的
+    /// `#[serde(rename_all = "snake_case")]`（生产序列化走派生，不走这里）
+    #[cfg(test)]
     pub fn wire_name(&self) -> &'static str {
         match self {
             Phase::Starting => "starting",
@@ -263,9 +266,9 @@ pub fn refused_reason(phase: Phase, last_error: Option<&str>) -> String {
         Phase::GaveUp => format!(
             "桌宠连续启动失败，已停止自动拉起{detail}。可以在桌宠面板查看原因并点「唤出」重试。"
         ),
-        Phase::ExecutorMissing => format!("找不到桌宠执行体 desktop-pet.exe{detail}"),
+        Phase::ExecutorMissing => format!("找不到桌宠执行体 nemesisbot.exe{detail}"),
         Phase::ExecutorIncompatible => {
-            format!("桌宠执行体不支持托管形态，需要支持 --check 与 --managed 的版本{detail}")
+            format!("桌宠执行体不支持 pet 形态，需要支持 --pet-check 的版本{detail}")
         }
         Phase::Unavailable => "当前会话没有可交互的桌面，桌宠不可用".to_string(),
         Phase::Stopped => "桌宠插件已停机".to_string(),

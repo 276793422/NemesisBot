@@ -1,11 +1,12 @@
 //! 执行体抽象：桌宠执行体在哪、能不能用、怎么拉起。
 //!
 //! 监督线程只认 [`ExecutorControl`] 这三个动作（定位 / 预检 / 拉起），具体
-//! 怎么做到由 [`LocalExecutor`] 实现（DLL 同目录的 `desktop-pet.exe`，可用
-//! 环境变量覆盖路径）。测试注入假实现。
+//! 怎么做到由 [`LocalExecutor`] 实现（宿主可执行文件 `nemesisbot.exe`——壳
+//! 跑在 gateway 进程内，`current_exe` 即它；可用环境变量覆盖路径）。测试注
+//! 入假实现。
 //!
 //! 壳对执行体进程只有「拉起」与「观察是否已退出」两个动作——**不结束任何
-//! 桌宠进程**（唯一的例外是预检 `--check` 子进程超时：那是壳自己起的、
+//! 桌宠进程**（唯一的例外是预检 `--pet-check` 子进程超时：那是壳自己起的、
 //! 不是桌宠实例）。
 
 use std::io;
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::platform::{dll_dir, no_window_flags};
+use crate::platform::no_window_flags;
 use crate::policy::Timing;
 
 /// 执行体路径覆盖的环境变量（非空 = 以它为准）
@@ -32,13 +33,25 @@ pub const PORT_FILE_OVERRIDE_ENV: &str = "NEMESIS_DESKTOPPET_PORT_FILE";
 /// 端口文件名（真相源：`pet/src/lib.rs` 的默认落点）
 pub const PORT_FILE_NAME: &str = "desktop-pet.port";
 
-/// 能力声明行前缀（真相源：`pet/src/lib.rs` 的 `--check` 输出）
+/// 能力声明行前缀（真相源：`pet/src/lib.rs` 的 `capability_line`——
+/// nemesisbot 的 `--pet-check` 短路径输出同一行）
 pub const CAPS_PREFIX: &str = "desktop-pet caps managed=1 supervisor=1 version=";
 
-/// 执行体文件名（按平台带不带 `.exe`）
-pub fn exe_name() -> String {
-    format!("desktop-pet{}", std::env::consts::EXE_SUFFIX)
-}
+/// 拉起 pet 形态时注入的角色 env（nemesisbot 角色短路判据：
+/// `NEMESISBOT_ROLE=desktoppet` + 无 CLI 参数 → pet_worker 完整装配）
+pub const PET_ROLE_ENV: &str = "NEMESISBOT_ROLE";
+
+/// 拉起 pet 形态时注入的托管标记 env（pet 进程侧经 `pet_start` config 的
+/// `managed:true` 键开启监督者租约——生死绑定在线监督者连接）
+pub const PET_MANAGED_ENV: &str = "NEMESISBOT_PET_MANAGED";
+
+/// pet 独立 home 覆盖的环境变量（壳侧；非空 = 以它为准）
+pub const PET_HOME_OVERRIDE_ENV: &str = "NEMESIS_DESKTOPPET_HOME";
+
+/// pet 独立 home 的默认目录名（相对用户主目录）。**必须独立于托盘 bot 的
+/// `~/.nemesisbot`**：pet 形态是完整 gateway，会取 `<home>/.gateway.lock`，
+/// 与托盘 gateway 同 home 必撞锁（第二个进程起不来）。
+pub const PET_HOME_DIR_NAME: &str = ".nemesisbot-pet";
 
 /// 环境变量覆盖取值（纯函数形态；空白 = 没设）——执行体路径与端口文件共用
 pub fn override_from(value: Option<String>) -> Option<PathBuf> {
@@ -50,6 +63,16 @@ pub fn override_from(value: Option<String>) -> Option<PathBuf> {
 /// 执行体路径覆盖的环境变量取值（纯函数形态；空白 = 没设）
 pub fn exe_override_from(value: Option<String>) -> Option<PathBuf> {
     override_from(value)
+}
+
+/// pet 独立 home 落点决策（纯函数形态）：壳侧覆盖 env 优先，否则用户主目录
+/// 下的 [`PET_HOME_DIR_NAME`]；连用户主目录都取不到 = None（调用方诚实报错，
+/// 不猜落点——猜错就是撞托盘 gateway 的锁）。
+pub fn pet_home_from(
+    override_path: Option<PathBuf>,
+    user_profile: Option<&Path>,
+) -> Option<PathBuf> {
+    override_path.or_else(|| user_profile.map(|h| h.join(PET_HOME_DIR_NAME)))
 }
 
 /// 端口文件落点决策（纯函数形态）：覆盖路径优先，否则 `temp_dir` 下的
@@ -73,8 +96,8 @@ pub enum Locate {
 pub enum Precheck {
     /// 能力声明对得上，可以拉起
     Capable,
-    /// 执行体明确不具备托管能力（`--check` 跑完了输出对不上，或对 `--check`
-    /// 无响应——不认识这个参数的旧版本会把它当普通启动）
+    /// 执行体明确不具备托管能力（`--pet-check` 跑完了输出对不上，或对
+    /// `--pet-check` 无响应——不认识这个参数的旧版本会把它当普通启动）
     Incompatible(String),
     /// 瞬时错误（拉不起来 / 状态读取失败）——不缓存，下一轮重跑
     Unavailable(String),
@@ -96,8 +119,9 @@ pub trait Launched: Send {
     fn try_exit(&mut self) -> Option<String>;
 }
 
-/// 定位决策（纯函数）：覆盖路径优先，其次 DLL 同目录的执行体
-pub fn locate_exe(override_path: Option<&Path>, dll_dir: Option<&Path>) -> Locate {
+/// 定位决策（纯函数）：覆盖路径优先，其次宿主可执行文件（壳跑在 gateway
+/// 进程内，`current_exe` 就是 nemesisbot.exe——pet 形态执行体与宿主同一份）。
+pub fn locate_exe(override_path: Option<&Path>, host_exe: Option<&Path>) -> Locate {
     if let Some(path) = override_path {
         return if path.is_file() {
             Locate::Found(path.to_path_buf())
@@ -108,20 +132,13 @@ pub fn locate_exe(override_path: Option<&Path>, dll_dir: Option<&Path>) -> Locat
             ))
         };
     }
-    match dll_dir {
-        Some(dir) => {
-            let exe = dir.join(exe_name());
-            if exe.is_file() {
-                Locate::Found(exe)
-            } else {
-                Locate::Missing(format!("应放在插件同目录：{}", exe.display()))
-            }
-        }
-        None => Locate::Missing("取不到插件所在目录，无法定位执行体".into()),
+    match host_exe {
+        Some(exe) => Locate::Found(exe.to_path_buf()),
+        None => Locate::Missing("取不到宿主程序路径，无法定位执行体".into()),
     }
 }
 
-/// 从 `--check` 的标准输出里取版本号（某一行须精确等于能力声明行）
+/// 从 `--pet-check` 的标准输出里取版本号（某一行须精确等于能力声明行）
 pub fn parse_capability_line(stdout: &str) -> Option<String> {
     stdout
         .lines()
@@ -132,13 +149,14 @@ pub fn parse_capability_line(stdout: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// 跑一次预检：`desktop-pet.exe --check` 应当打印能力声明后立刻退出。
+/// 跑一次预检：执行体 `--pet-check` 应当打印能力声明后立刻退出（nemesisbot
+/// 的 pet 形态短路径）。
 ///
-/// 超时结束的是**壳自己起的预检子进程**（旧版执行体不认识 `--check`，会把它
-/// 当普通启动参数拉出一个可见桌宠——必须由壳收掉）。
+/// 超时结束的是**壳自己起的预检子进程**（旧版执行体不认识 `--pet-check`，会把
+/// 它当普通启动参数拉出一个可见桌宠——必须由壳收掉）。
 pub fn run_capability_check(exe: &Path, timeout: Duration) -> Precheck {
     let mut child = match Command::new(exe)
-        .arg("--check")
+        .arg("--pet-check")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -157,7 +175,7 @@ pub fn run_capability_check(exe: &Path, timeout: Duration) -> Precheck {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Precheck::Incompatible(
-                        "执行体对 --check 无响应（可能是不支持托管形态的旧版本）".into(),
+                        "执行体对 --pet-check 无响应（可能是不支持托管形态的旧版本）".into(),
                     );
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -173,22 +191,34 @@ pub fn run_capability_check(exe: &Path, timeout: Duration) -> Precheck {
         Ok(out) => match parse_capability_line(&String::from_utf8_lossy(&out.stdout)) {
             Some(_) => Precheck::Capable,
             None => Precheck::Incompatible(
-                "执行体对 --check 的输出里没有能力声明（需要支持 --check 与 --managed 的版本）"
-                    .into(),
+                "执行体对 --pet-check 的输出里没有能力声明（需要支持 pet 形态的版本）".into(),
             ),
         },
         Err(e) => Precheck::Unavailable(format!("预检输出读取失败：{e}")),
     }
 }
 
-/// 拉起托管形态的桌宠。stdin / stdout 丢弃；stderr 落日志文件（每次拉起
-/// 截断；文件开不出来就丢弃）；端口文件路径恒经环境变量显式透传。
-pub fn launch_managed(exe: &Path, port_file: &Path, err_log: Option<&Path>) -> io::Result<Child> {
+/// 拉起托管形态的桌宠（nemesisbot pet 形态：纯桌宠宿主 + 进程内 dll 桌宠
+/// UI，零 gateway 装配）。stdin / stdout 丢弃；stderr 落日志文件（每次拉起截断；文件开不出
+/// 来就丢弃）。环境注入四件套：
+/// - [`PET_PORT_FILE_ENV`]：端口文件落点（既有链，不变）；
+/// - [`PET_ROLE_ENV`]＝`desktoppet`：nemesisbot 角色短路的判据；
+/// - [`PET_MANAGED_ENV`]＝`1`：托管形态（监督者租约生死绑定本壳）；
+/// - `NEMESISBOT_HOME`＝[`pet_home_from`](fn@pet_home_from) 的落点：独立
+///   home 防与托盘 gateway 撞 `.gateway.lock`。
+pub fn launch_managed(
+    exe: &Path,
+    port_file: &Path,
+    pet_home: &Path,
+    err_log: Option<&Path>,
+) -> io::Result<Child> {
     let mut cmd = Command::new(exe);
-    cmd.arg("--managed")
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .env(PET_PORT_FILE_ENV, port_file);
+        .env(PET_PORT_FILE_ENV, port_file)
+        .env(PET_ROLE_ENV, "desktoppet")
+        .env(PET_MANAGED_ENV, "1")
+        .env("NEMESISBOT_HOME", pet_home);
     cmd.stderr(match err_log.map(std::fs::File::create) {
         Some(Ok(file)) => Stdio::from(file),
         _ => Stdio::null(),
@@ -199,9 +229,10 @@ pub fn launch_managed(exe: &Path, port_file: &Path, err_log: Option<&Path>) -> i
     cmd.no_window().spawn()
 }
 
-/// 本机执行体：DLL 同目录的 `desktop-pet.exe`（可用 [`EXE_OVERRIDE_ENV`] 覆盖）
+/// 本机执行体：宿主可执行文件（`nemesisbot.exe`，可用 [`EXE_OVERRIDE_ENV`] 覆盖）
 pub struct LocalExecutor {
     exe_override: Option<PathBuf>,
+    pet_home_override: Option<PathBuf>,
     port_file: PathBuf,
     err_log: Option<PathBuf>,
     timing: Timing,
@@ -211,6 +242,7 @@ impl LocalExecutor {
     pub fn new(port_file: PathBuf, timing: Timing) -> Self {
         Self {
             exe_override: None,
+            pet_home_override: None,
             port_file,
             err_log: None,
             timing,
@@ -223,16 +255,30 @@ impl LocalExecutor {
         self
     }
 
-    /// 从环境变量读执行体路径覆盖（空白 = 没设）
+    /// 从环境变量读执行体路径与 pet 独立 home 覆盖（空白 = 没设）。pet home
+    /// 落点 = [`PET_HOME_OVERRIDE_ENV`] > 用户主目录下的
+    /// [`PET_HOME_DIR_NAME`]；主目录也取不到 = None（launch 诚实报错）。
     pub fn with_env_override(mut self) -> Self {
         self.exe_override = exe_override_from(std::env::var(EXE_OVERRIDE_ENV).ok());
+        self.pet_home_override = override_from(std::env::var(PET_HOME_OVERRIDE_ENV).ok());
         self
+    }
+
+    /// pet 独立 home 落点（构造期决策的展开；None = 诚实报错不猜）
+    fn pet_home(&self) -> Option<PathBuf> {
+        let user_profile = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty());
+        pet_home_from(self.pet_home_override.clone(), user_profile.as_deref())
     }
 }
 
 impl ExecutorControl for LocalExecutor {
     fn resolve(&self) -> Locate {
-        locate_exe(self.exe_override.as_deref(), dll_dir().as_deref())
+        locate_exe(
+            self.exe_override.as_deref(),
+            std::env::current_exe().ok().as_deref(),
+        )
     }
 
     fn precheck(&self, exe: &Path) -> Precheck {
@@ -240,7 +286,12 @@ impl ExecutorControl for LocalExecutor {
     }
 
     fn launch(&self, exe: &Path) -> io::Result<Box<dyn Launched>> {
-        launch_managed(exe, &self.port_file, self.err_log.as_deref())
+        let Some(home) = self.pet_home() else {
+            return Err(io::Error::other(format!(
+                "pet 独立 home 落点取不到（{PET_HOME_OVERRIDE_ENV} 与用户主目录都缺席）"
+            )));
+        };
+        launch_managed(exe, &self.port_file, &home, self.err_log.as_deref())
             .map(|child| Box::new(ChildProcess { child }) as Box<dyn Launched>)
     }
 }

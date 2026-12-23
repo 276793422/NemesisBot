@@ -3,9 +3,16 @@
 //! 这条通道同时面向 AI Agent 开放（DLL FFI 也走同一条 lines 通道）。
 //!
 //! 首行握手标记连接种类：`{"hello":"console"}` = 控制台；`{"hello":"supervisor"}`
-//! = 托管形态的监督者（网关侧插件壳，计入 managed.rs 的租约）；其余首行
-//! （含 `{"action":"hello"}` 探测）不标记。握手由本模块线程直接应答，不进
+//! = 托管形态的监督者（网关侧插件壳，计入 managed.rs 的租约）；
+//! `{"hello":"channel"}` = desktoppet 通道（gateway 进程内通道的反向连接，对话
+//! 上行/回复下行的载体，只计在线数不计租约）；其余首行（含
+//! `{"action":"hello"}` 探测）不标记。握手由本模块线程直接应答，不进
 //! 引擎——锁屏/睡眠挂起态事件循环停摆时握手照常成立。
+//!
+//! 对话平面走事件广播（不经引擎）：对话窗输入 → `{"event":"chat","text",..}`
+//! 广播（通道客户端转发进网关总线）；通道下行的 bot 回复 → 行协议
+//! `{"action":"chat_show","text":..}` → `{"event":"chat_reply",..}` 广播
+//! （对话窗入史，同进程直调）。裁决集中在 `chat.rs::classify`。
 
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -29,7 +36,7 @@ static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 /// 在线控制台连接数（托管形态呼出控制台时据此判断「是否已有控制台在线」）
 static CONSOLES: AtomicUsize = AtomicUsize::new(0);
 /// 在线的 desktoppet 通道连接数（`{"hello":"channel"}` 握手计数；不计租约、
-/// 断开不触发控制台重拉——对话窗的通道在线态探测 [`channels_online`] 供数）
+/// 断开不触发控制台重拉——对话窗状态条经 [`channels_online`] 每帧直读）
 static CHANNELS: AtomicUsize = AtomicUsize::new(0);
 /// chat 事件序号（进程级单调递增；对话上行/回复下行共用，供下游排序与排障）
 static CHAT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -66,20 +73,14 @@ pub fn notify_chat_message(text: &str) {
     clients.retain(|(_, tx)| tx.send(msg.clone()).is_ok());
 }
 
-/// chat_reply 事件广播：通道下行的 bot 回复（对话窗订阅显示）。
+/// chat_reply 事件广播：通道下行的 bot 回复。对话窗自己不经这条广播入史
+/// （同进程直接 [`crate::chat::push_reply`]）——广播面向其余在线客户端
+/// （控制台/测试探针的订阅显示）。
 /// `{"event":"chat_reply","text":..,"seq":N}`。
 pub fn notify_chat_reply(text: &str) {
     let seq = CHAT_SEQ.fetch_add(1, Ordering::Relaxed);
     let msg =
         serde_json::json!({"event": "chat_reply", "text": text, "seq": seq}).to_string() + "\n";
-    let mut clients = EVENT_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
-    clients.retain(|(_, tx)| tx.send(msg.clone()).is_ok());
-}
-
-/// chat_toggle 事件广播：主进程呼出/收起对话框子进程（窗口读线程转
-/// 显隐位）。`{"event":"chat_toggle"}`。
-pub fn notify_chat_toggle() {
-    let msg = "{\"event\": \"chat_toggle\"}\n".to_string();
     let mut clients = EVENT_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
     clients.retain(|(_, tx)| tx.send(msg.clone()).is_ok());
 }
@@ -231,9 +232,11 @@ pub fn spawn(shared: Arc<Mutex<Shared>>, lines_tx: Sender<LineReq>, auto_console
         lease,
     };
     let port = spawn_with(shared, lines_tx, opts);
-    if managed {
+    if managed && !crate::ffi::dll_host() {
         // 托管形态不自动带控制台：呼出请求（菜单/热键/面板）时没有控制台
-        // 在线就就地拉一个
+        // 在线就就地拉一个。dll 宿主形态（nemesisbot pet 形态）除外——
+        // 宿主进程不带 `--console` 短路径，呼出器装了也拉不起来，诚实缺席
+        //（ffi::dll_host 判定，2026-12-21 进程形态重构批）。
         set_console_spawner(Some(Arc::new(move || spawn_console_process(port))));
     }
     port
@@ -405,10 +408,11 @@ fn handle_conn(mut stream: TcpStream, lines_tx: &Sender<LineReq>, lease: &Arc<Le
             ReadLine::Line => {
                 if first {
                     first = false;
-                    // 握手三种形式：{"hello":"console"}（控制台标记自己，断开时
+                    // 握手四种形式：{"hello":"console"}（控制台标记自己，断开时
                     // 重新拉起）、{"hello":"supervisor"}（托管形态的监督者，计入
-                    // 租约）与 {"action":"hello"}（Agent 探测，不标记——否则
-                    // Agent 每次断连都会误拉一个多余的控制台进程，实测双控制台）
+                    // 租约）、{"hello":"channel"}（desktoppet 通道，只计在线数）
+                    // 与 {"action":"hello"}（Agent 探测，不标记——否则 Agent
+                    // 每次断连都会误拉一个多余的控制台进程，实测双控制台）
                     let v = serde_json::from_str::<serde_json::Value>(&line).ok();
                     let hello = v
                         .as_ref()

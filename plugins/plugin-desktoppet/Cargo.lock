@@ -822,6 +822,8 @@ dependencies = [
  "desktop-pet-proto",
  "eframe",
  "egui",
+ "egui-wgpu",
+ "egui-winit",
  "glam",
  "muda",
  "pollster",

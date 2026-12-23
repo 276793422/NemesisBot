@@ -18,6 +18,7 @@ path = "src/main.rs"
 default = [
     "channels-web", "channels-webhook", "channels-rpc",
     "channels-websocket", "channels-external", "channels-maixcam", "channels-line",
+    "channels-desktoppet",
     "migrate", "devices", "desktop", "health", "heartbeat", "auth", "voice", "voice-capture", "cluster",
     "forge", "memory", "workflow", "security", "scanner", "sandbox", "vm", "eval", "usage", "panel", "board",
     "requirement-dev",
@@ -324,8 +325,9 @@ channels-websocket = ["nemesis-channels/websocket"]
 channels-external = ["nemesis-channels/external"]
 channels-maixcam = ["nemesis-channels/maixcam"]
 channels-line = ["nemesis-channels/line"]
-# 桌宠对话通道（2026-12-20）：**默认关**（拍板 8——桌宠对话属增值面；
-# customize TUI 或显式 --features channels-desktoppet 才编）。
+# 桌宠对话通道（2026-12-20）：**默认开**（2026-12-21 拍板修正——pet 进程是
+# 纯桌宠宿主零 gateway 面，桌宠聊天唯一链路 = gateway 进程的 desktoppet
+# 通道反向连接桌宠行协议端口；通道是产品形态必备链路，不再属增值面）。
 channels-desktoppet = ["nemesis-channels/desktoppet"]
 
 [dependencies]

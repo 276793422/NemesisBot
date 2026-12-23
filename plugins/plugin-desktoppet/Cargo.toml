@@ -4,9 +4,10 @@
 # - shell：np_* C-ABI 插件壳（cdylib → plugin_desktoppet.dll）。进程内薄壳，
 #   在 gateway 里做生命周期监督 + 工具面转发；零 GUI/GPU 依赖——桌宠的
 #   崩溃域不进 gateway。
-# - pet：桌宠本体（desktop-pet.exe，winit + wgpu GUI 执行体）。由壳拉起或
-#   接管的独立子进程；保留独立项目形态（rlib + cdylib + bin 三 target，
-#   自带 README / INTEGRATION / SKILL 文档）。
+# - pet：桌宠本体（winit + wgpu GUI）。2026-12-21 进程形态重构后托管形态 =
+#   nemesisbot 宿主进程 LoadLibrary 直载本 crate 的 cdylib（desktop_pet.dll），
+#   桌宠 UI 与对话框全在 dll；desktop-pet.exe 仅存独立运行形态。保留
+#   rlib + cdylib + bin 三 target（自带 README / INTEGRATION / SKILL 文档）。
 # - proto：工具面词表（工具名 / 动作名 → 引擎命令行）。pet 的 MCP 服务与
 #   shell 的工具面共用，只依赖 serde_json——改一处两边同步。
 #
@@ -16,7 +17,8 @@
 #
 # Build:  cd plugins/plugin-desktoppet && cargo build --release
 # Output: target/release/plugin_desktoppet.dll  ← 壳
-#         target/release/desktop-pet.exe        ← 执行体
+#         target/release/desktop_pet.dll        ← 桌宠 UI dll（宿主直载）
+#         target/release/desktop-pet.exe        ← 独立运行形态
 # 部署位置与开关见本目录 README.md。
 [workspace]
 resolver = "2"

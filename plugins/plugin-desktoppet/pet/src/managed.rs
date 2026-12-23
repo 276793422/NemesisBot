@@ -1,6 +1,8 @@
-//! 托管形态（`--managed`）：桌宠由网关侧的插件壳拉起，生死绑定「在线监督者
-//! 连接数」。独立形态与 DLL 形态不走本模块的任何逻辑（`Lease::standalone()`
-//! 全部 no-op，`is_managed()` 恒 false）。
+//! 托管形态：桌宠由 nemesisbot pet 进程承载（2026-12-21 进程形态重构——
+//! 壳拉起的是完整 gateway 形态 nemesisbot，进程内 LoadLibrary 直载本 crate
+//! 的 cdylib；旧的 desktop-pet.exe `--managed` 启动参数已退役删除），生死
+//! 绑定「在线监督者连接数」。独立 exe 形态不走本模块的任何逻辑
+//! （`Lease::standalone()` 全部 no-op，`is_managed()` 恒 false）。
 //!
 //! 监督者 = 首行握手 `{"hello":"supervisor"}` 的连接（server.rs）。规则：
 //! - 计数曾 >0 后降到 0，且持续 `zero_after`（默认 3 秒）内没有新监督者
@@ -23,7 +25,7 @@ const POLL: Duration = Duration::from_millis(50);
 /// 失去监督者自退已触发（`server::notify_quit` 据此在 quit 事件上附带 reason）。
 /// 只由生产退出动作置位——租约本身是纯逻辑，测试触发租约不碰本标记。
 static LOST: AtomicBool = AtomicBool::new(false);
-/// 本进程是否为托管形态（启动参数 `--managed` 置位，进程生命周期内不变）
+/// 本进程是否为托管形态（ffi `pet_start` 的 `managed:true` 键置位，进程生命周期内不变）
 static MANAGED: AtomicBool = AtomicBool::new(false);
 
 /// 本进程是否为托管形态
@@ -31,7 +33,8 @@ pub fn is_managed() -> bool {
     MANAGED.load(Ordering::SeqCst)
 }
 
-/// 置托管形态标记（仅 `run_managed` 入口调用一次）
+/// 置托管形态标记（ffi `pet_start` 的 `managed:true` 键——2026-12-21 形态
+/// 重构后唯一入口；旧 `--managed` 启动参数已随 desktop-pet.exe 退役删除）
 pub(crate) fn mark_managed() {
     MANAGED.store(true, Ordering::SeqCst);
 }

@@ -1,10 +1,12 @@
 //! plugin_desktoppet — 桌宠插件壳（Native Plugin ABI v3，纯轨）。
 //!
-//! 形态 = **进程内薄壳 + 进程外执行体**：本 DLL 装进 gateway 进程，只做
-//! 生命周期监督与工具面转发；桌宠本体（`desktop-pet.exe`，winit + wgpu
-//! GUI + 动作引擎）是独立子进程，与本壳之间只走本机 TCP 行协议（协议
-//! 真相源：`../pet/INTEGRATION.md`）。壳零 GUI/GPU 依赖——桌宠的崩溃域、
-//! 事件循环约束（winit 一进程一循环）都不进 gateway。
+//! 形态 = **进程内薄壳 + 完整 pet 形态宿主进程**（2026-12-21 进程形态重构）：
+//! 本 DLL 装进 gateway 进程，只做生命周期监督与工具面转发；拉起的执行体是
+//! `nemesisbot.exe`（`NEMESISBOT_ROLE=desktoppet` 角色短路 → 完整 gateway
+//! 装配 + 进程内 LoadLibrary 直载 `desktop_pet.dll` 桌宠 UI——winit + wgpu
+//! 全在 dll 里），与本壳之间只走本机 TCP 行协议（协议真相源：
+//! `../pet/INTEGRATION.md`）。壳零 GUI/GPU 依赖——桌宠的崩溃域、事件循环
+//! 约束（winit 一进程一循环）都不进 gateway。
 //!
 //! # 导出面
 //!
@@ -455,7 +457,7 @@ fn estop_autostop(st: &PluginState) {
     };
     match protocol::request(port, AUTO_STOP_LINE, rt.timing().estop_stop_timeout) {
         Reply::Ok(_) => logging::info("急停：已通知桌宠停止自主活动；桌宠工具已冻结，桌宠进程未动"),
-        Reply::Timeout(_) => {
+        Reply::Timeout => {
             logging::warn("急停：桌宠没有在限时内应答 auto_stop；桌宠工具已冻结，桌宠进程未动")
         }
         Reply::Err(err) => logging::warn(&format!(

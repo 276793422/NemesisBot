@@ -232,7 +232,7 @@ impl Rig {
         let port_file = tmp.join("pet.port");
         let executor = Arc::new(FakeExecutor::new(
             port_file.clone(),
-            tmp.join("desktop-pet.exe"),
+            tmp.join("nemesisbot.exe"),
         ));
         let rt = Runtime::with_session_probe(port_file.clone(), timing, probe);
         Self {

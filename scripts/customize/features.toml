@@ -197,9 +197,9 @@ default = true
 [[feature]]
 id = "channels-desktoppet"
 label = "桌宠对话通道"
-desc = "桌面宠物对话窗接入（gateway 直连桌宠行协议端口；增值面默认关）"
+desc = "桌面宠物对话窗接入（gateway 反向连接桌宠行协议端口；桌宠聊天唯一链路，默认开）"
 category = "channels"
-default = false
+default = true
 
 # ── Subsystems (Class A leaves; on by default = current full build) ─────────
 

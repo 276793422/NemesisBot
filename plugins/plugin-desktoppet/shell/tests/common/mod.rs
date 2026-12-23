@@ -50,15 +50,6 @@ pub fn ensure_dll() -> PathBuf {
     target_dir().join("debug").join(dll_file_name())
 }
 
-/// 确保桌宠执行体已构建并返回其路径（仅 Windows）。
-#[cfg(windows)]
-pub fn ensure_pet_exe() -> PathBuf {
-    nested_build("desktop-pet");
-    target_dir()
-        .join("debug")
-        .join(format!("desktop-pet{}", std::env::consts::EXE_SUFFIX))
-}
-
 /// 与 host_services::HostServices 逐字节一致的最小 vtable 副本。
 /// 漂移即 ABI 回归（这个副本本身就是要测的对象之一）。
 pub type LogFn = extern "C" fn(level: i32, tag: *const c_char, msg: *const c_char);

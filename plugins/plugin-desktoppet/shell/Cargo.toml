@@ -3,7 +3,7 @@ name = "plugin-desktoppet"
 version = "0.1.1"
 license = "AGPL-3.0-only"
 edition = "2024"
-description = "NemesisBot 桌宠插件壳——np_* ABI v3 C-ABI 薄壳：监督 desktop-pet.exe 子进程（GUI 执行体）并转发工具面（cdylib，零 GUI 依赖）"
+description = "NemesisBot 桌宠插件壳——np_* ABI v3 C-ABI 薄壳：监督 nemesisbot pet 形态宿主进程（进程内 dll 桌宠 UI）并转发工具面（cdylib，零 GUI 依赖）"
 
 # workspace 成员（根清单在 ../Cargo.toml，与桌宠执行体 pet/ 同仓）。
 # 构建一律从仓根跑：cd plugins/plugin-desktoppet && cargo build --release

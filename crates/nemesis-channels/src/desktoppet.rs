@@ -1,7 +1,8 @@
 //! 桌宠对话通道（feature=`desktoppet`，**默认关**；计划真相源
 //! `docs/PLAN/2026-12-20_桌宠对话通道计划.md` §4）。
 //!
-//! gateway 进程内直连桌宠执行体（desktop-pet.exe）的行协议端口
+//! gateway 进程内直连桌宠进程（nemesisbot pet 形态，进程内 dll 桌宠 UI 的
+//! 行协议端口——2026-12-21 形态重构前执行体是 desktop-pet.exe 子进程）
 //! （桌宠是本机 127.0.0.1 的 TCP 服务，端口写在其端口文件）：
 //!
 //! - **上行**：对话窗用户输入以 `{"event":"chat","text":..,"seq":N}`

@@ -353,6 +353,8 @@ impl Runtime {
         self.lock_shared().clone()
     }
 
+    /// 当前阶段（测试与夹具读；生产快照走 [`Runtime::snapshot`]）
+    #[cfg(test)]
     pub fn phase(&self) -> Phase {
         self.lock_shared().phase
     }

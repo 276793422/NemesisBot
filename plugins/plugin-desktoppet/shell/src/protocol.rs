@@ -192,8 +192,9 @@ pub enum Reply {
     /// 桌宠应答了（`ok: true`）
     Ok(Value),
     /// 桌宠收到了，但引擎 2 秒内没处理完（锁屏 / 睡眠挂起）——指令已送达，
-    /// 恢复后仍会执行
-    Timeout(Value),
+    /// 恢复后仍会执行（应答帧恒为 `{"ok":false,"err":"timeout"}`，不含
+    /// 其他信息，故不带载荷）
+    Timeout,
     /// 桌宠处理了并拒绝（`ok: false`）
     Err(Value),
     /// 连不上 / 连接中断 / 应答不是 JSON / 等不到应答
@@ -205,7 +206,7 @@ impl Reply {
         if v.get("ok").and_then(Value::as_bool) == Some(true) {
             Reply::Ok(v)
         } else if v.get("err").and_then(Value::as_str) == Some(PET_ERR_TIMEOUT) {
-            Reply::Timeout(v)
+            Reply::Timeout
         } else {
             Reply::Err(v)
         }
@@ -247,12 +248,14 @@ pub struct PetInfo {
     /// 监听端口（打开监督者事件连接用）
     pub port: u16,
     pub pid: u32,
-    /// 桌宠自报的托管形态（`--managed` 启动）
+    /// 桌宠自报的托管形态（nemesisbot pet 形态 `pet_start` managed:true 置位）
     pub managed: bool,
     pub version: String,
 }
 
-/// 探测端口文件指向的桌宠：握手签名 + 状态三态
+/// 探测端口文件指向的桌宠：握手签名 + 状态三态（测试夹具入口；生产路径
+/// 持有的是已解析端口，直接走 [`probe_port`]）
+#[cfg(test)]
 pub fn probe(port_file: &Path, timing: &Timing) -> Probe {
     let Some(port) = read_port(port_file) else {
         return Probe::Gone;
@@ -289,7 +292,7 @@ pub fn probe_port(port: u16, timing: &Timing) -> Probe {
             Some(info) => Probe::Alive(info),
             None => Probe::Gone,
         },
-        Reply::Timeout(_) | Reply::Unreachable(_) => Probe::Unresponsive { port },
+        Reply::Timeout | Reply::Unreachable(_) => Probe::Unresponsive { port },
         Reply::Err(_) => Probe::Gone,
     }
 }

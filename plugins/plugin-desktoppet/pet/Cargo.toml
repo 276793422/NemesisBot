@@ -22,6 +22,11 @@ bytemuck = "1"
 raw-window-handle = "0.6"
 eframe = "0.32"
 egui = "0.32"
+# 对话框窗（chatwin.rs）：挂桌宠现有事件循环的第二个 winit 窗口，egui 事件
+# 胶水 + 渲染手动集成（eframe 只剩控制台进程在用）。egui-wgpu 自带 wgpu 25
+# 与桌宠本体的 wgpu 30 是两个版本、两套上下文，互不共享对象。
+egui-winit = "0.32"
+egui-wgpu = "0.32"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 工具面词表（工具名 → 引擎命令行）与插件壳共用同一份

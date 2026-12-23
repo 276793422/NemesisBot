@@ -6,8 +6,9 @@ description: 操控 Windows 桌面方块桌宠：说话/跳跃/跳舞/睡觉/办
 # 方块桌宠（desktop-pet）
 
 像素方块人桌宠，常驻 Windows 桌面。通过 MCP 工具下发动作指令，桌宠按时间线
-顺序执行动画。本包 = 桌宠程序（`desktop-pet.exe`）+ 本说明 + 完整协议文档
-`INTEGRATION.md`。
+顺序执行动画。本包 = 桌宠程序（`desktop-pet.exe`，独立运行形态）+ 本说明 +
+完整协议文档 `INTEGRATION.md`。（NemesisBot 部署形态下桌宠由 nemesisbot 宿主
+进程承载，走插件壳的 desktoppet.* 工具面，不用本包。）
 
 ## 启动（在目标 Windows 机器上）
 

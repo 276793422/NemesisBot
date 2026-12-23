@@ -19,7 +19,7 @@ const CODE_PALETTE: [[f32; 3]; 4] = [
 ];
 
 fn hash01(n: f32) -> f32 {
-    (n.mul_add(12.9898, 0.0).sin() * 43_758.547).fract().abs()
+    (n.mul_add(12.9898, 0.0).sin() * 43758.5453).fract().abs()
 }
 
 pub(crate) fn build_office_props(p: &Pose, skin: &SkinDef) -> (Vec<BoxDef>, Vec<TriJ>, Mat4) {

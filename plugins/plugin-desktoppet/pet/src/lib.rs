@@ -1,9 +1,11 @@
 //! 方块桌宠 —— 零贴图，方块、颜色、动画全部由代码生成。
 //!
 //! 编译形态：
-//! - `desktop-pet.exe`：独立运行（`cargo run --release`）
-//! - `desktop_pet.dll`（cdylib）：三方加载，C ABI 见 `ffi.rs`
-//! - `desktop-pet.exe --managed`：托管形态（网关侧插件壳拉起，见 `managed.rs`）
+//! - `desktop-pet.exe`：独立运行（`cargo run --release`；控制台伴生 `--console`）
+//! - `desktop_pet.dll`（cdylib）：nemesisbot 宿主承载（进程形态重构后的唯一
+//!   托管形态——nemesisbot pet 进程 LoadLibrary 直载，见 `ffi.rs`）。对话框是
+//!   **本进程的第二个窗口**，挂在桌宠同一个事件循环上（`chatwin.rs`）——
+//!   唤出桌宠只起这一个子进程，不再有对话框子进程）
 
 pub mod actions;
 pub mod anim;
@@ -11,6 +13,7 @@ pub mod app;
 pub mod audio;
 pub mod bubble;
 pub mod chat;
+pub mod chatwin;
 pub mod console;
 pub mod engine;
 pub mod ffi;
@@ -46,8 +49,11 @@ fn port_file_path_from(override_value: Option<String>) -> std::path::PathBuf {
     }
 }
 
-/// 能力声明行（`--check` 的标准输出）。监督者据此判定执行体是否支持托管：
-/// 旧版执行体不认识 `--check`，不会打印这一行。
+/// 能力声明行。形态契约锁：nemesisbot 的 `--pet-check` 预解析臂打印**字节
+/// 相同**的一行（零依赖硬编码，版本段取宿主版本；见 nemesisbot/src/main.rs
+/// 桌宠 UI 子进程臂注释）——壳 executor 的 `parse_capability_line` 据此判定
+/// 执行体可用。本函数与 `managed/tests.rs::capability_line_shape` 把行形态
+/// 钉在这里，两侧任一漂移测试即红。
 pub fn capability_line() -> String {
     format!(
         "desktop-pet caps managed=1 supervisor=1 version={}",
@@ -55,20 +61,8 @@ pub fn capability_line() -> String {
     )
 }
 
-/// `--check` 入口：打印能力声明后返回（调用方随即退出）。
-pub fn print_capabilities() {
-    println!("{}", capability_line());
-}
-
-/// 托管形态入口：桌宠由网关侧插件壳拉起，不带控制台与 MCP 服务，生死绑定
-/// 在线监督者连接（`{"hello":"supervisor"}` 握手的连接归零超时即自退）。
-pub fn run_managed() {
-    managed::mark_managed();
-    run_host(false, Some("off".into()));
-}
-
 /// 单实例接管：端口文件里若记着一个还活着的旧桌宠，请它退出并等它离场。
-/// 没有这一步时，旧实例会一直占着 MCP 端口 8808，新实例绑定失败又只打到没人看的
+/// 没有这一步时，旧实例会一直占着行协议端口，新实例绑定失败又只打到没人看的
 /// stderr——AI 的 say 全进了看不见的旧实例，用户盯着新桌宠等气泡（"弹不出来"实录）。
 fn takeover_previous() {
     let port_file = port_file_path();
@@ -165,13 +159,10 @@ pub fn run_host(auto_console: bool, mcp_addr: Option<String>) {
     let (lines_tx, lines_rx) = std::sync::mpsc::channel::<server::LineReq>();
     let _ = ffi::install_channels(lines_tx.clone(), shared.clone());
 
-    let _port = server::spawn(shared.clone(), lines_tx.clone(), auto_console);
+    server::spawn(shared.clone(), lines_tx.clone(), auto_console);
 
-    // 对话框子进程：winit 0.30 事件循环进程级单例，进程内第二线程跑
-    // eframe 会 RecreationAttempt panic（活体验收实录）——控制台同款
-    // 独立进程形态。exe 形态（含托管）启动即带隐藏窗；DLL 形态诚实缺席
-    // （current_exe 是宿主程序不能自拉，拉起开关关）
-    chat::init(_port, auto_console || managed::is_managed());
+    // 对话框不在这里起：它是桌宠事件循环上的第二个窗口，首次呼出才创建
+    // （chat.rs 模块头 + app.rs `chat_service`）。
 
     let addr = mcp_addr
         .or_else(|| std::env::var("DESKTOP_PET_MCP").ok())

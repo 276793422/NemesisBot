@@ -4,10 +4,10 @@
 //!
 //! 协议（每行一个 JSON 对象，字段 `action` 指定动作名）：
 //! - 元命令：list / state / stop / define / undefine / config_get / config_set / quit
-//! - 自主：auto_start / auto_stop（LLM 放养/召回：开启后桌宠自己散步做动作，
-//!   关闭立即停下不等当前动作结束）
-//! - 原语：say / jump / pose / look / set_color / move_by / wait / run / reset / speed
-//!   / sleep / wake / idle
+//! - 自主：  auto_start / auto_stop（LLM 放养/召回：开启后桌宠自己散步做动作，
+//!           关闭立即停下不等当前动作结束）
+//! - 原语：  say / jump / pose / look / set_color / move_by / wait / run / reset / speed
+//!           / sleep / wake / idle
 //!   （其中**顶层 say 立即生效、不进时间线**；组合动作里的 Step::Say 仍按时间线排队）
 //! - 组合：  define 注册的动作（步骤序列），运行时可用 define 教桌宠新行为
 //!
@@ -318,11 +318,8 @@ pub struct EngineHooks {
     pub set_autonomy: Box<dyn Fn(bool) + Send>,
     /// 动作事件推送（phase: "start"/"done"，name 为组合动作名）——app 接到
     /// server 的 TCP 广播，Agent 可订阅事件而不是轮询 queue
-    pub action_event: ActionEventFn,
+    pub action_event: Box<dyn Fn(&str, &str) + Send>,
 }
-
-/// 动作事件钩子类型：参数 (name, phase)。
-pub type ActionEventFn = Box<dyn Fn(&str, &str) + Send>;
 
 impl Default for EngineHooks {
     fn default() -> Self {
@@ -620,7 +617,7 @@ impl Engine {
                 let is_composite = name
                     .as_deref()
                     .and_then(|n| self.registry.get(n))
-                    .is_some_and(|e| matches!(e, Entry::Composite { .. }));
+                    .map_or(false, |e| matches!(e, Entry::Composite { .. }));
                 if let (Some(n), true) = (name, is_composite) {
                     match self.make_composite_instance(&n) {
                         Some(inst) => {
@@ -806,7 +803,15 @@ impl Engine {
             Cmd::WalkTo { x, y } => self.enqueue(vec![Step::WalkTo { x, y }]),
             Cmd::Emote { kind, dur_ms } => self.enqueue(vec![Step::Emote { kind, dur_ms }]),
             Cmd::Run { name } => self.enqueue(vec![Step::Run { name }]),
-            Cmd::Reset => self.enqueue(vec![Step::Reset]),
+            Cmd::Reset => {
+                // 逃生舱语义：清掉一切挂起命令再重置。pet3 原生形态是
+                // reset 自身入队不清场——队头被堵死（发散位移/超长动作）
+                // 时 reset 排在后面永远执行不到，宠物无法自救。
+                self.queue.clear();
+                self.stack.clear();
+                self.wait_left = 0.0;
+                self.enqueue(vec![Step::Reset])
+            }
             Cmd::Speed { v } => self.enqueue(vec![Step::Speed { v }]),
             Cmd::SetJoint { joint, deg, dur_ms } => {
                 // 关节名校验在引擎侧（未知名回 ok:false 可见，不悄悄吞掉）
@@ -1050,6 +1055,28 @@ impl Engine {
             // 还睡着 → 补发一次 Wake；倒放中 → 安静等收场；收完才放行推进。
             // （队列后续实例与组合动作内的下一步骤统一在此排队，僵尸还在
             // 棺材里时谁也不会先跑。）
+            //
+            // 同款门控的第二个入口——位移步骤（walk_to / move_by）撞上 anim 层
+            // 睡眠或退场尾巴，而本实例并非刚睡满的 Sleep 步骤：典型是
+            // auto_roam 下 Idle 挪骰的打盹（不经引擎时间线，after_sleep 不会
+            // 置位）。照「显式命令叫醒宠物」的先例（say/jump/pose 睡中先醒）
+            // 先唤醒，但位移要等倒放收完——否则 anim 守卫拒走，位移命令被
+            // 静默吞掉（回执 ok、宠物不动）。显式命令与自主行为（"自主·"
+            // 前缀）一视同仁：pet3 自主散步撞上打盹同样是叫醒再走。
+            // WalkTo 只在进入步那一刻要门控（发效果即完成）；MoveBy 逐帧
+            // 位移，中途撞上打盹也要门控（否则余下位移被拒、走一半停住）。
+            if !inst.after_sleep
+                && (self.anim_sleeping || self.tail_busy)
+                && match inst.steps.get(inst.cursor) {
+                    Some(Step::WalkTo { .. }) => inst.entering,
+                    Some(Step::MoveBy { .. }) => true,
+                    _ => false,
+                }
+            {
+                inst.after_sleep = true;
+                // 新一轮收场门控从此刻起算：清掉上一轮可能残留的「已发过 Wake」
+                self.wake_sent = false;
+            }
             if inst.after_sleep {
                 if self.anim_sleeping {
                     if !self.wake_sent {
@@ -1206,6 +1233,7 @@ impl Engine {
                 }
             }
 
+            if std::env::var("DBG_GATE").is_ok() {}
             let done = match &step {
                 Step::Wait { .. }
                 | Step::Say { .. }
@@ -1219,8 +1247,11 @@ impl Engine {
                 Step::MoveBy { .. } => {
                     let mut done = false;
                     if let Some((left_x, left_y, rx, ry)) = inst.move_left.as_mut() {
-                        let step_x = *rx * dt;
-                        let step_y = *ry * dt;
+                        // 步长按剩余量钳制：帧时间抖动（RDP 掉帧/挂起恢复）
+                        // 可让单帧步长越过剩余量——过冲后剩余量变负且
+                        // |left|<1 永不成立 → 逐帧恒速狂奔永不收敛。
+                        let step_x = (*rx * dt).clamp(-left_x.abs(), left_x.abs());
+                        let step_y = (*ry * dt).clamp(-left_y.abs(), left_y.abs());
                         effects.push(Effect::MoveStep {
                             dx: step_x,
                             dy: step_y,
@@ -1237,6 +1268,7 @@ impl Engine {
                 _ => true,
             };
 
+            if std::env::var("DBG_GATE").is_ok() {}
             if done {
                 // Sleep 步骤睡满：光标直接指到下一步骤，after_sleep 挂起实例
                 // 进"唤醒收场门"（循环头部）——等真醒+退场倒放收毕才放行下一步。
@@ -1257,6 +1289,7 @@ impl Engine {
                 break;
             }
 
+            if std::env::var("DBG_GATE").is_ok() {}
             if inst.cursor >= inst.steps.len() {
                 if inst.looped {
                     if let Some(mut again) = self.make_composite_instance(&inst.name) {

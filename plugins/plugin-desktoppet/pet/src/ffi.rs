@@ -1,11 +1,16 @@
 //! DLL 导出面（cdylib）：第三方宿主（或 AI Agent）加载后通过 C ABI 驱动桌宠。
 //!
 //! 导出：
+//!   pet_abi_version() -> u32                // ABI 版本握手（宿主装载器校验）
 //!   pet_start(config_json 或 NULL) -> bool   // 启动宿主（内部线程），幂等
 //!   pet_command(json) -> resp*               // 下发 JSON 命令（引擎协议）
 //!   pet_is_running() -> bool
 //!   pet_stop()                               // 关闭桌宠
 //!   pet_free_string(resp*)                   // 释放响应字符串
+//!
+//! 对话框不是导出面的一部分：它是桌宠宿主线程事件循环上的第二个窗口
+//! （`chatwin.rs`），由双击/菜单的期望位驱动——v1 的 `pet_chat_start`
+//! 导出（宿主 spawn 对话框子进程）已随子进程形态退役。
 //!
 //! 用法（Python ctypes 示例）：
 //! ```python
@@ -30,6 +35,31 @@ use crate::server::{LineReq, Shared};
 static LINES: Mutex<Option<Sender<LineReq>>> = Mutex::new(None);
 static SHARED: Mutex<Option<Arc<Mutex<Shared>>>> = Mutex::new(None);
 static STARTED: AtomicBool = AtomicBool::new(false);
+/// dll 宿主形态（pet_start 进来）标记：server::spawn 据此跳过控制台呼出器
+/// 装配——宿主进程（nemesisbot pet 形态）不带 `--console` 短路径，菜单/热键
+/// 呼出控制台拉不起来，诚实缺席（exe 托管形态照旧装配，不受影响）。
+static DLL_HOST: AtomicBool = AtomicBool::new(false);
+
+/// 是否处于 dll 宿主形态（server::spawn 控制台呼出器装配判定用）
+pub(crate) fn dll_host() -> bool {
+    DLL_HOST.load(Ordering::Relaxed)
+}
+
+/// C ABI 版本（宿主装载器握手用；不随 crate 版本漂移——ABI 面变更时手动
+/// bump。与 resources/roaming 装载器家族同款「手工 ABI 常量 + 精确匹配」纪律）。
+/// - v1：含 `pet_chat_start`（对话框子进程入口）
+/// - v2：`pet_chat_start` 退役（对话框收编桌宠进程内，2026-12-22）——导出集
+///   变了就是 ABI 变了：握手期精确匹配把「新宿主 + 旧 dll」挡在启动前
+///   （旧 dll 呼出对话框时仍 spawn `nemesisbot --chat` 子进程，而新宿主已无
+///   此臂——用到时才炸不如起不来）
+pub const PET_ABI_VERSION: u32 = 2;
+
+/// ABI 版本握手导出：宿主装载器在调 `pet_start` 前校验，不符诚实拒绝
+/// （desktop_pet.dll 与 nemesisbot 版本错配防线，2026-12-21 进程形态重构批）。
+#[no_mangle]
+pub extern "C" fn pet_abi_version() -> u32 {
+    PET_ABI_VERSION
+}
 
 /// 每次宿主启动时重装通道（支持 stop -> start 反复启停）
 pub(crate) fn install_channels(lines: Sender<LineReq>, shared: Arc<Mutex<Shared>>) -> bool {
@@ -50,7 +80,11 @@ unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a str> {
     CStr::from_ptr(p).to_str().ok()
 }
 
-/// 启动宿主（内部线程）。config_json 可选：`{"mcp": "host:port" | "off"}` 覆盖 MCP 监听。
+/// 启动宿主（内部线程）。config_json 可选：
+/// `{"mcp": "host:port" | "off"}` 覆盖 MCP 监听；
+/// `"managed": true` 托管形态（壳拉起的 nemesisbot pet 形态用——监督者租约
+/// 生死绑定 + 单实例互斥不强杀；2026-12-21 形态重构后这是托管唯一入口，
+/// 旧 desktop-pet.exe `--managed` 启动参数已退役删除）。
 /// 幂等：已启动时直接返回 true。
 ///
 /// # Safety
@@ -58,11 +92,15 @@ unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a str> {
 #[no_mangle]
 pub unsafe extern "C" fn pet_start(config_json: *const c_char) -> bool {
     let mut mcp_addr: Option<String> = None;
+    DLL_HOST.store(true, Ordering::Relaxed);
     if let Some(json) = cstr(config_json) {
         if !json.trim().is_empty() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
                 if let Some(m) = v.get("mcp").and_then(|x| x.as_str()) {
                     mcp_addr = Some(m.to_string());
+                }
+                if v.get("managed").and_then(|x| x.as_bool()) == Some(true) {
+                    crate::managed::mark_managed();
                 }
             }
         }
