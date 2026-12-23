@@ -151,3 +151,65 @@ fn read_all_events(main_path: &std::path::Path) -> Vec<nemesis_security::integri
     }
     events
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261223-047 回归锁：审计链家族清单枚举不可信 = Err（截断清单照常
+// 搬运会漏轮转段 = 新链缺段；残留清点假空 = 部分迁移失败无人知晓）。
+// std ReadDir 两平台均无真 OS 确定性中途失败触发形态——故障拼接条目流
+// 注入。
+// ---------------------------------------------------------------------------
+
+/// 健康清单：家族过滤（主链 + `_seg` 段）+ 排序；无关文件/目录不入列。
+#[test]
+fn audit_chain_family_files_healthy_filters_and_sorts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let old_dir = tmp.path().join("security_logs");
+    std::fs::create_dir_all(&old_dir).expect("dir");
+    std::fs::write(old_dir.join("audit_chain_seg0002.jsonl"), "").expect("seg");
+    std::fs::write(old_dir.join("audit_chain.jsonl"), "").expect("main");
+    std::fs::write(old_dir.join("unrelated.log"), "").expect("noise");
+    std::fs::create_dir_all(old_dir.join("audit_chain_seg_dir")).expect("subdir");
+
+    let files = audit_chain_family_files(&old_dir).expect("trusted listing");
+    let names: Vec<String> = files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "audit_chain.jsonl".to_string(),
+            "audit_chain_seg0002.jsonl".to_string()
+        ],
+        "主链+段排序在列，无关项与子目录不入列: {names:?}"
+    );
+}
+
+/// 清单中途 Err = Err 上抛（不得落残缺清单照常搬运/清点）。
+#[test]
+fn audit_chain_family_files_fault_rejects_listing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let old_dir = tmp.path().join("security_logs");
+    std::fs::create_dir_all(&old_dir).expect("dir");
+    std::fs::write(old_dir.join("audit_chain.jsonl"), "").expect("main");
+    std::fs::write(old_dir.join("audit_chain_seg0001.jsonl"), "").expect("seg1");
+
+    let mut entries: Vec<std::io::Result<std::fs::DirEntry>> = std::fs::read_dir(&old_dir)
+        .unwrap()
+        .map(|e| e.map_err(|e| std::io::Error::new(e.kind(), e.to_string())))
+        .collect();
+    entries.sort_by_key(|e| match e {
+        Ok(en) => en.file_name(),
+        Err(_) => std::ffi::OsString::new(),
+    });
+    entries.insert(
+        1,
+        Err(std::io::Error::other("injected mid-iteration fault")),
+    );
+
+    let err = audit_chain_family_files_in(entries.into_iter()).expect_err("枚举不可信必须 Err");
+    assert!(
+        err.to_string().contains("injected mid-iteration fault"),
+        "Err 必须如实携带根因: {err}"
+    );
+}

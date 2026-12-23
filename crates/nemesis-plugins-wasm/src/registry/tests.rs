@@ -1200,3 +1200,56 @@ async fn enqueue_without_queue_counts_drop_for_observer_kind() {
         "tool 类无队列不补计数"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261223-046 回归锁：旧载荷清单枚举不可信 = Err（迁移整体放弃，防
+// 半迁移 + info! 假宣称）。std ReadDir 两平台均无真 OS 确定性中途失败触发
+// 形态——逐项 Err 臂经故障拼接条目流注入。
+// ---------------------------------------------------------------------------
+
+/// 清单中途 Err = Err 上抛（不得落残缺清单照常迁移）；健康清单 = 排序
+/// 全量文件名。
+#[test]
+fn collect_legacy_names_in_fault_rejects_listing() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let legacy = tmp.path().join("plugins");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("lockfile.json"), "{}").unwrap();
+    std::fs::create_dir_all(legacy.join("alpha")).unwrap();
+    std::fs::create_dir_all(legacy.join("beta")).unwrap();
+
+    let entries = |fault: Option<usize>| -> Vec<std::io::Result<std::fs::DirEntry>> {
+        let mut list: Vec<std::io::Result<std::fs::DirEntry>> = std::fs::read_dir(&legacy)
+            .unwrap()
+            .map(|e| e.map_err(|e| std::io::Error::new(e.kind(), e.to_string())))
+            .collect();
+        list.sort_by_key(|e| match e {
+            Ok(en) => en.file_name(),
+            Err(_) => std::ffi::OsString::new(),
+        });
+        if let Some(i) = fault {
+            list.insert(
+                i,
+                Err(std::io::Error::other("injected mid-iteration fault")),
+            );
+        }
+        list
+    };
+
+    // 健康对照：排序全量（alpha / beta / lockfile.json）。
+    let names = super::collect_legacy_names_in(entries(None).into_iter())
+        .expect("trusted listing must be Ok");
+    assert_eq!(
+        names,
+        vec![
+            "alpha".to_string(),
+            "beta".to_string(),
+            "lockfile.json".to_string()
+        ]
+    );
+
+    // 故障注入：清单不可信 → Err。
+    let err = super::collect_legacy_names_in(entries(Some(1)).into_iter())
+        .expect_err("枚举不可信必须 Err");
+    assert!(err.contains("清单不可信"), "{err}");
+}

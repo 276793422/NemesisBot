@@ -1544,3 +1544,48 @@ fn copy_dir_recursive_skips_file_link_entries() {
     }
     assert!(dst.join("real.md").exists(), "真实条目不受影响");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261223-049 回归锁：项目绑定预扫描/存量回迁清单枚举不可信的诚实化
+// （warn + 按已枚举部分收尾；误归档由 repair_project_sessions 幂等自愈）。
+// std ReadDir 两平台均无真 OS 确定性中途失败触发形态——故障拼接条目流注入。
+// ---------------------------------------------------------------------------
+
+/// 健康预扫描：只收 project_id 非空的 meta stem；故障注入：截断集合如实
+/// 收尾（故障位之后的 stem 不虚构、不崩）。
+#[test]
+fn collect_project_session_stems_fault_returns_enumerated_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let logs = tmp.path().join("session_logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("proj-a.meta.json"), br#"{"project_id": "p1"}"#).unwrap();
+    std::fs::write(logs.join("chat-b.meta.json"), br#"{"project_id": ""}"#).unwrap();
+    std::fs::write(logs.join("proj-c.meta.json"), br#"{"project_id": "p2"}"#).unwrap();
+
+    // 健康对照：只收项目绑定 stem。
+    let set = collect_project_session_stems(&logs);
+    assert!(
+        set.contains("proj-a") && set.contains("proj-c") && !set.contains("chat-b"),
+        "项目绑定 stem 全集: {set:?}"
+    );
+
+    // 故障注入：清单中途 Err → 已枚举前缀（排序后 chat-b 最前被滤、proj-a 次之）。
+    let mut entries: Vec<std::io::Result<std::fs::DirEntry>> = std::fs::read_dir(&logs)
+        .unwrap()
+        .map(|e| e.map_err(|e| std::io::Error::new(e.kind(), e.to_string())))
+        .collect();
+    entries.sort_by_key(|e| match e {
+        Ok(en) => en.file_name(),
+        Err(_) => std::ffi::OsString::new(),
+    });
+    entries.insert(
+        2,
+        Err(std::io::Error::other("injected mid-iteration fault")),
+    );
+    let set = collect_project_session_stems_in(entries.into_iter());
+    assert_eq!(
+        set,
+        ["proj-a".to_string()].into_iter().collect::<HashSet<_>>(),
+        "截断集合按已枚举部分收尾: {set:?}"
+    );
+}

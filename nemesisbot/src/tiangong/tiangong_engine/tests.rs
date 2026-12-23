@@ -3444,3 +3444,95 @@ fn git_dirty_reflects_worktree_state() {
     std::fs::write(repo.path.join("untracked.txt"), "u\n").unwrap();
     assert!(git_dirty(&repo.path));
 }
+
+/// BUG-20261223-048 回归锁：清空清单枚举中途 Err = 整体失败（不得吞成
+/// Ok 让半清空态静默混入恢复）。std ReadDir 两平台均无真 OS 确定性中途
+/// 失败触发形态——故障拼接条目流注入。
+#[test]
+fn clear_info_root_in_fault_is_wholesale_failure() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("info_root");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    std::fs::write(dir.join("b.txt"), "b").unwrap();
+
+    let mut entries: Vec<std::io::Result<std::fs::DirEntry>> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.map_err(|e| std::io::Error::new(e.kind(), e.to_string())))
+        .collect();
+    entries.sort_by_key(|e| match e {
+        Ok(en) => en.file_name(),
+        Err(_) => std::ffi::OsString::new(),
+    });
+    entries.insert(
+        1,
+        Err(std::io::Error::other("injected mid-iteration fault")),
+    );
+
+    let err = clear_info_root_in(entries.into_iter()).expect_err("枚举不可信必须整体失败");
+    assert!(err.contains("清单不可信"), "{err}");
+    // 前缀条目可能已删（与删不动失败同一兜底语义：半清空态可重试）。
+    assert!(
+        dir.join("b.txt").exists() || dir.join("a.txt").exists(),
+        "整体失败面不要求回滚已删前缀（恢复前自动备份兜底）"
+    );
+
+    // 健康对照：可信清单全清 = Ok。
+    let entries: Vec<std::io::Result<std::fs::DirEntry>> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.map_err(|e| std::io::Error::new(e.kind(), e.to_string())))
+        .collect();
+    clear_info_root_in(entries.into_iter()).expect("healthy clear must be Ok");
+    let rest: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(rest.is_empty(), "健康清空后目录必须为空: {rest:?}");
+}
+
+// BUG-20261223-056：备份闸三态——「读不出」不得混同「空库」。
+#[test]
+fn info_root_has_content_three_state_real_fs() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // 目录缺席 = Ok(false)（空库 = 首次生成，无备份对象）。
+    assert!(!info_root_has_content(&root.join("absent")).unwrap());
+
+    // 空目录 = Ok(false)。
+    let empty = root.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    assert!(!info_root_has_content(&empty).unwrap());
+
+    // 含文件 = Ok(true)。
+    let with_file = root.join("with_file");
+    std::fs::create_dir_all(&with_file).unwrap();
+    std::fs::write(with_file.join("a.txt"), "a").unwrap();
+    assert!(info_root_has_content(&with_file).unwrap());
+
+    // 只含子目录 = Ok(true)。
+    let with_dir = root.join("with_dir");
+    std::fs::create_dir_all(with_dir.join("sub")).unwrap();
+    assert!(info_root_has_content(&with_dir).unwrap());
+
+    // 路径是普通文件（打开失败非 NotFound）= Err，不得当空库。
+    let file = root.join("plain.txt");
+    std::fs::write(&file, "x").unwrap();
+    let err = info_root_has_content(&file).expect_err("非目录路径必须 Err 而非空库");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory, "{err:?}");
+}
+
+// 首条目读不出 = Err（不落「空库」也不猜「有内容」）。
+#[test]
+fn has_content_from_first_entry_err_is_err_not_empty() {
+    assert!(!has_content_from_first(None).unwrap());
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("d");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    let entry = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+    assert!(has_content_from_first(Some(Ok(entry))).unwrap());
+    let err = has_content_from_first(Some(Err(std::io::Error::other("injected"))))
+        .expect_err("首条目读不出必须 Err");
+    assert_eq!(err.kind(), std::io::ErrorKind::Other);
+}

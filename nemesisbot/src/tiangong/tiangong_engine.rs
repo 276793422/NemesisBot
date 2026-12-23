@@ -1727,10 +1727,27 @@ fn journal_removed(journal: &RunJournal, reason: &'static str, removed: &[String
 }
 
 /// info_root 是否有内容（空库 = 首次生成，无备份对象）。
-fn info_root_has_content(info_root: &Path) -> bool {
-    std::fs::read_dir(info_root)
-        .map(|mut it| it.next().is_some())
-        .unwrap_or(false)
+/// 三态（BUG-20261223-056）：目录缺席 = `Ok(false)`（合法空库）；其余打开
+/// 失败 / 首条目读不出 = `Err`——「读不出」不得混同「空库」跳过覆盖前
+/// 备份（覆盖性破坏的唯一回退面，fail-closed）。
+fn info_root_has_content(info_root: &Path) -> std::io::Result<bool> {
+    match std::fs::read_dir(info_root) {
+        Ok(mut it) => has_content_from_first(it.next()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`info_root_has_content`] 的首条目判定核（BUG-20261223-056 回归锁经注入
+/// 覆盖「首条目读不出」臂——std ReadDir 无真 OS 确定性触发形态）。
+fn has_content_from_first(
+    first: Option<std::io::Result<std::fs::DirEntry>>,
+) -> std::io::Result<bool> {
+    match first {
+        Some(Ok(_)) => Ok(true),
+        Some(Err(e)) => Err(e),
+        None => Ok(false),
+    }
 }
 
 /// full 重建前 zip 备份。**专用平递归 walker，不做 ignore 剪枝**——
@@ -1940,12 +1957,26 @@ fn validate_archive_name(archive: &str) -> Result<(), String> {
 /// （同族——链接删 reparse 点本身，永不穿目标）；实体目录走 fsutil
 /// 韧性删除（Windows AV/索引器瞬时句柄常态）。任一条目删不动 = 整体
 /// 失败（半清空态由「恢复前自动备份」兜底，可重试/再恢复）。
+/// BUG-20261223-048：清单枚举中途 Err 同为整体失败——`.filter_map(ok)`
+/// 吞掉后照常返回 Ok = 半清空态静默混入恢复（旧+新 info 并存），与
+/// 「任一条目删不动 = 整体失败」自述同一语义。
 fn clear_info_root(info_root: &Path) -> Result<(), String> {
     if !info_root.is_dir() {
         return Ok(());
     }
     let rd = std::fs::read_dir(info_root).map_err(|e| format!("清空枚举失败: {e}"))?;
-    for e in rd.filter_map(|e| e.ok()) {
+    clear_info_root_in(rd)
+}
+
+/// 上者的条目流注入核（BUG-20261223-048 回归锁经故障拼接——std ReadDir
+/// 两平台均无真 OS 确定性中途失败触发形态）。
+fn clear_info_root_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> Result<(), String> {
+    for e in entries {
+        let e = e.map_err(|e| {
+            format!("清空枚举中断: {e}——清单不可信，整体失败（半清空态由恢复前自动备份兜底）")
+        })?;
         let ft = e
             .file_type()
             .map_err(|e| format!("条目类型读取失败: {e}"))?;
@@ -2437,7 +2468,12 @@ impl TiangongEngine {
             }
         }
         // 恢复前先备份当前库（fail-closed，与 full 前备份同源同参）。
-        if info_root_has_content(&info_root) {
+        if info_root_has_content(&info_root).map_err(|e| {
+            format!(
+                "知识库目录不可读（{}），拒绝恢复（防无备份覆盖）: {e}",
+                info_root.display()
+            )
+        })? {
             let cur_version = TiangongMeta::load(&info_root)
                 .map(|m| m.version)
                 .unwrap_or(0);
@@ -3145,17 +3181,11 @@ async fn run_task(
     // ── 全量前 zip 备份（B3；计划 §三：所有 full 前都备份——覆盖性破坏
     // 的唯一回退面，fail-closed；增量/续跑不备份。info_root 空库 = 首次
     // 生成，无备份对象）─────────────────────────────────────────────────
-    if !resume && incremental.is_none() && info_root_has_content(&info_root) {
-        let version = TiangongMeta::load(&info_root)
-            .map(|m| m.version)
-            .unwrap_or(0);
-        match zip_backup_library(&engine.workspace, &pair.code_root, &info_root, version) {
-            Ok(path) => shared.journal.log(JournalEvent::Backup {
-                file: path.to_string_lossy().into_owned(),
-                version_before: version,
-            }),
+    if !resume && incremental.is_none() {
+        let has_content = match info_root_has_content(&info_root) {
+            Ok(v) => v,
             Err(e) => {
-                let reason = format!("全量前备份失败（fail-closed）: {e}");
+                let reason = format!("全量前备份闸不可信（fail-closed）: 知识库目录不可读: {e}");
                 shared.journal.log(JournalEvent::Stop {
                     status: TaskStatus::Failed.as_str().to_string(),
                     reason: Some(reason.clone()),
@@ -3166,6 +3196,30 @@ async fn run_task(
                 });
                 engine.cleanup_running(&pair.code_root);
                 return;
+            }
+        };
+        if has_content {
+            let version = TiangongMeta::load(&info_root)
+                .map(|m| m.version)
+                .unwrap_or(0);
+            match zip_backup_library(&engine.workspace, &pair.code_root, &info_root, version) {
+                Ok(path) => shared.journal.log(JournalEvent::Backup {
+                    file: path.to_string_lossy().into_owned(),
+                    version_before: version,
+                }),
+                Err(e) => {
+                    let reason = format!("全量前备份失败（fail-closed）: {e}");
+                    shared.journal.log(JournalEvent::Stop {
+                        status: TaskStatus::Failed.as_str().to_string(),
+                        reason: Some(reason.clone()),
+                    });
+                    shared.emit(TiangongEvent::Failed {
+                        code_root: shared.root_label(),
+                        reason,
+                    });
+                    engine.cleanup_running(&pair.code_root);
+                    return;
+                }
             }
         }
     }

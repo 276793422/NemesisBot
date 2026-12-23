@@ -1490,3 +1490,48 @@ fn test_copy_dir_file_symlink_skipped_not_materialized() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261223-045 回归锁：归档收集条目流中途 Err = Err（残缺清单照常成档
+// = 载荷缺文件但 collect_dir_files 照报完整）。故障拼接注入（std ReadDir
+// 两平台均无真 OS 确定性中途失败触发形态）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn walk_in_fault_is_wholesale_err() {
+    let root = temp_root("r6526-walk-fault");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.txt"), b"a").unwrap();
+    std::fs::write(root.join("b.txt"), b"b").unwrap();
+
+    let entries = |fault: Option<usize>| -> Vec<std::io::Result<std::fs::DirEntry>> {
+        let mut list: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.map_err(|err| std::io::Error::new(err.kind(), err.to_string())))
+            .collect();
+        list.sort_by_key(|e| match e {
+            Ok(en) => en.file_name(),
+            Err(_) => std::ffi::OsString::new(),
+        });
+        if let Some(i) = fault {
+            list.insert(
+                i,
+                Err(std::io::Error::other("injected mid-iteration fault")),
+            );
+        }
+        list
+    };
+
+    // 健康对照：两文件全收。
+    let mut out = Vec::new();
+    super::walk_in(entries(None).into_iter(), &root, &root, &mut out)
+        .expect("trusted listing must be Ok");
+    assert_eq!(out.len(), 2, "健康清单两文件全收: {:?}", out);
+
+    // 故障注入：中途 Err → 整体 Err，不产半档。
+    let mut out2 = Vec::new();
+    let err = super::walk_in(entries(Some(1)).into_iter(), &root, &root, &mut out2)
+        .expect_err("truncated listing must be Err");
+    assert!(err.contains("清单不可信"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}

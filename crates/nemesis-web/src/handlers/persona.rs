@@ -1690,12 +1690,45 @@ fn session_stem_of_meta_file_name(name: &str) -> Option<&str> {
 /// 根会话日志的项目绑定 stem 全集（一次预扫描）。archive/clean/restore
 /// 统一消费这份快照，规避 read_dir 无序下「meta 先删导致 jsonl 误判为
 /// 对话」的次序坑（顺序是平台实现细节）。
+///
+/// 枚举纪律（BUG-20261223-049）：目录缺席 = 空集静默（无会话日志 = 无
+/// 项目绑定，合法）；其余打开失败 / 中途 Err = warn 后按已枚举部分收尾
+/// ——截断集合漏项目 stem 的后果是项目会话文件被误归档进人格镜像，
+/// `repair_project_sessions`（幂等，gateway 启动 + 每次人格激活重跑）
+/// 下一拍自愈回根，可观测优先于崩。
 fn collect_project_session_stems(root_session_logs: &std::path::Path) -> HashSet<String> {
-    let mut set = HashSet::new();
-    let Ok(entries) = std::fs::read_dir(root_session_logs) else {
-        return set;
+    let entries = match std::fs::read_dir(root_session_logs) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashSet::new(),
+        Err(e) => {
+            tracing::warn!(
+                root = %root_session_logs.display(),
+                error = %e,
+                "[persona] 项目绑定预扫描目录读取失败——按空集处理（误归档由 repair_project_sessions 自愈）"
+            );
+            return HashSet::new();
+        }
     };
-    for entry in entries.flatten() {
+    collect_project_session_stems_in(entries)
+}
+
+/// 上者的条目流注入核（BUG-20261223-049 回归锁经故障拼接——std ReadDir
+/// 两平台均无真 OS 确定性中途失败触发形态）。中途 Err = warn + 按已枚举
+/// 部分收尾。
+fn collect_project_session_stems_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!(
+                    "[persona] 项目绑定预扫描枚举中断：{e}——按已枚举部分收尾（漏的 stem 由 repair_project_sessions 自愈）"
+                );
+                break;
+            }
+        };
         let name = entry.file_name();
         let Some(stem) = name.to_str().and_then(session_stem_of_meta_file_name) else {
             continue;
@@ -1875,11 +1908,31 @@ pub fn repair_project_sessions(workspace: &str) -> Result<usize, String> {
             continue; // _active.json 等散文件
         }
         let persona_logs = persona_dir.join("logs").join("session_logs");
-        let Ok(log_entries) = std::fs::read_dir(&persona_logs) else {
-            continue; // 该人格没有会话归档
+        let log_entries = match std::fs::read_dir(&persona_logs) {
+            Ok(e) => e,
+            // 该人格没有会话归档（合法缺席）；其余打开失败 = 该人格本轮
+            // 跳过（其项目会话滞留镜像，下轮启动重扫——可观测，BUG-20261223-049）。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                tracing::warn!(
+                    persona_logs = %persona_logs.display(),
+                    error = %e,
+                    "[persona] 存量回迁：人格会话目录读取失败——该人格本轮跳过（下轮重扫）"
+                );
+                continue;
+            }
         };
         let persona_store = persona_dir.join("sessions");
-        for entry in log_entries.flatten() {
+        for entry in log_entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::warn!(
+                        "[persona] 存量回迁枚举中断：{e}——该人格按已枚举部分收尾（漏的会话下轮重扫）"
+                    );
+                    break;
+                }
+            };
             let name = entry.file_name();
             let Some(stem) = name.to_str().and_then(session_stem_of_meta_file_name) else {
                 continue;

@@ -368,20 +368,25 @@ impl ContinuationStore {
     ///
     /// Scans the cache directory for `.json` files and returns their task IDs
     /// (matching Go's `ListPending` which scans disk on startup).
+    ///
+    /// 枚举纪律（BUG-20261223-044）：目录缺席（NotFound）= 零挂起静默返回；
+    /// 其余打开失败 = warn 后返回已收集部分（空）——调用方是恢复面
+    /// （recover_to_manager / 集群重启恢复），不因读不出目录就崩；中途
+    /// Err = warn 后按已枚举部分收尾——截断清单可能漏快照（恢复不完整
+    /// 可观测），但不虚构、不崩。
     pub fn list_pending(&self) -> Vec<String> {
-        let mut task_ids = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&self.base_dir) else {
-            return task_ids;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().map(|e| e == "json").unwrap_or(false)
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            {
-                task_ids.push(stem.to_string());
+        let entries = match std::fs::read_dir(&self.base_dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) => {
+                warn!(
+                    "[Continuation] 挂起清单目录读取失败（{}）：{e}——按零挂起处理",
+                    self.base_dir.display()
+                );
+                return Vec::new();
             }
-        }
-        task_ids
+        };
+        list_pending_in(entries)
     }
 
     /// Recover all continuation snapshots from disk into the manager's
@@ -2337,6 +2342,35 @@ async fn execute_tool_for_continuation<T: ToolLookup>(
             ..Default::default()
         },
     }
+}
+
+/// [`ContinuationStore::list_pending`] 的条目流注入核（BUG-20261223-044：
+/// std ReadDir 两平台均无真 OS 确定性中途失败触发形态，逐项 Err 臂的回归
+/// 锁经故障拼接注入）。中途 Err = warn 后按已枚举部分收尾——截断清单
+/// 可能漏快照（恢复不完整可观测），不虚构、不崩。
+fn list_pending_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> Vec<String> {
+    let mut task_ids = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                warn!(
+                    "[Continuation] 挂起清单枚举中断：{e}——按已枚举部分收尾 \
+                     （漏掉的快照本轮不恢复）"
+                );
+                break;
+            }
+        };
+        let path = entry.path();
+        if path.extension().map(|e| e == "json").unwrap_or(false)
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            task_ids.push(stem.to_string());
+        }
+    }
+    task_ids
 }
 
 // ---------------------------------------------------------------------------

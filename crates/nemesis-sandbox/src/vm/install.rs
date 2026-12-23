@@ -594,31 +594,46 @@ pub fn install_dir_complete(install_dir: &Path, system: &str, img: &str) -> bool
 /// 不清场 = 下轮重拼同样坏字节、同一坏包现场死循环（本函数自述
 /// 「下轮重新下载」的意图被分片残留击穿）。cluster transfer 的续传锚
 /// 是 content_hash（同族正确形态）；本模块分片无内容指纹，哈希失败后
-/// 必须整批弃置。返回删除文件数（尽力而为，单文件删失败不阻断报错路径）。
-fn purge_bad_installer(work_dir: &Path, installer: &Path) -> usize {
+/// 返回删除文件数（尽力而为，单文件删失败不阻断报错路径）。
+/// 枚举纪律（BUG-20261223-052）：work_dir 打开失败 / 中途 Err = `Err`——
+/// 截断清单照常报「已清场」会让调用方误信分片已净，续传语义复用残片
+/// 重新进入同一坏包现场。
+fn purge_bad_installer(work_dir: &Path, installer: &Path) -> std::io::Result<usize> {
     let mut removed = 0usize;
     if std::fs::remove_file(installer).is_ok() {
         removed += 1;
     }
     let Some(stem) = installer.file_stem().and_then(|s| s.to_str()) else {
-        return removed;
+        return Ok(removed);
     };
-    let Ok(entries) = std::fs::read_dir(work_dir) else {
-        return removed;
-    };
+    let entries = std::fs::read_dir(work_dir)?;
     let prefix = format!("{stem}.");
-    for entry in entries.flatten() {
+    purge_shards_in(entries, &prefix).map(|n| n + removed)
+}
+
+/// 分片族清点+删除（条目流注入面；`prefix` = `{stem}.`）。
+fn purge_shards_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    prefix: &str,
+) -> std::io::Result<usize> {
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            std::io::Error::other(format!(
+                "清场枚举中断：{e}——分片清单不可信，无法保证残件已净（BUG-20261223-052）"
+            ))
+        })?;
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         // 安装包本体已在上方删除；前缀匹配只命中分片族，不误伤
         // unpack/ 目录与异名产物。
-        if name.starts_with(&prefix) && std::fs::remove_file(&path).is_ok() {
+        if name.starts_with(prefix) && std::fs::remove_file(&path).is_ok() {
             removed += 1;
         }
     }
-    removed
+    Ok(removed)
 }
 
 /// 取上游 sidecar SHA-512（`<url>.sha512`）。不可达 = Err（caller 决定
@@ -777,8 +792,14 @@ async fn install_qemu_archive(
         // `prior.is_some()` 跳过重下，`.partN` 残片会被续传语义整批复用
         // （长度吻合即跳过）——不清场 = 永远卡在同一坏包现场。全部清掉
         // 再报错，下轮全量重下。
-        let purged = purge_bad_installer(&dirs.work_dir, &installer);
-        return Err(e.context(format!("已清场坏包与 {purged} 个下载残件（下轮重新下载）")));
+        let detail = match purge_bad_installer(&dirs.work_dir, &installer) {
+            Ok(n) => format!("已清场坏包与 {n} 个下载残件（下轮重新下载）"),
+            Err(pe) => format!(
+                "坏包清场未完成：{pe}——分片可能残留，续传会复用坏字节再撞同一现场；请手动清空 {} 后重试",
+                dirs.work_dir.display()
+            ),
+        };
+        return Err(e.context(detail));
     }
 
     // 3. 7z 直解（NSIS 免安装直跑—— 实证；sync IO → spawn_blocking）。

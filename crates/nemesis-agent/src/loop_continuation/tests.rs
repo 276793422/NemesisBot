@@ -408,6 +408,39 @@ fn test_continuation_store_list_pending_with_snapshots() {
     assert!(pending.contains(&"task-list-2".to_string()));
 }
 
+/// BUG-20261223-044 回归锁：挂起清单枚举中途 Err = 按已枚举部分收尾
+/// （warn + 截断清单如实返回），不虚构、不崩、不吞成空集。std ReadDir
+/// 两平台均无真 OS 确定性中途失败触发形态——故障拼接条目流注入。
+#[test]
+fn list_pending_in_fault_returns_enumerated_prefix() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    for stem in ["a-task", "b-task", "c-task"] {
+        std::fs::write(dir.join(format!("{stem}.json")), "{}").unwrap();
+    }
+    // 真目录清单按文件名排序后注入中途 Err（序位确定）。
+    let mut entries: Vec<std::io::Result<std::fs::DirEntry>> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.map_err(|e| std::io::Error::new(e.kind(), e.to_string())))
+        .collect();
+    entries.sort_by_key(|e| match e {
+        Ok(en) => en.file_name(),
+        Err(_) => std::ffi::OsString::new(),
+    });
+    entries.insert(
+        1,
+        Err(std::io::Error::other("injected mid-iteration fault")),
+    );
+
+    let pending = super::list_pending_in(entries.into_iter());
+    // 故障位序 1（排序后 a-task 在前）→ 只返回已枚举前缀，b/c 不得虚构。
+    assert_eq!(
+        pending,
+        vec!["a-task".to_string()],
+        "截断清单如实收尾: {pending:?}"
+    );
+}
+
 #[test]
 fn test_continuation_snapshot_clone() {
     let snapshot = ContinuationSnapshot {

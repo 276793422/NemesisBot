@@ -277,23 +277,34 @@ pub(crate) fn run_factory_deny_demotion_migration(home: &std::path::Path) {
 
 /// 审计链家族文件收集（主文件 `audit_chain.jsonl` + `_segNNNN` 轮转段，
 /// 与 integrity.rs load_segments 同款家族口径）：返回排序后的路径列表。
-/// 目录不可读 = 空表（调用方按各自语义处置）。
+/// 枚举不可信（打开失败 / 中途 Err）= `Err` 上抛（BUG-20261223-047——
+/// 截断清单会漏轮转段：新链缺段、残留清点假空，调用方各自保守处置）。
 #[cfg(feature = "security")]
-fn audit_chain_family_files(old_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let Ok(entries) = std::fs::read_dir(old_dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<std::path::PathBuf> = entries
-        .flatten()
-        .map(|en| en.path())
-        .filter(|p| {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            name == "audit_chain.jsonl"
-                || (name.starts_with("audit_chain") && name.contains("_seg"))
-        })
-        .collect();
+fn audit_chain_family_files(old_dir: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    audit_chain_family_files_in(std::fs::read_dir(old_dir)?)
+}
+
+/// 上者的条目流注入核（BUG-20261223-047 回归锁经故障拼接——std ReadDir
+/// 两平台均无真 OS 确定性中途失败触发形态）。
+#[cfg(feature = "security")]
+fn audit_chain_family_files_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
+    for en in entries {
+        let en = en?;
+        let p = en.path();
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        // 目录不是链文件（rename 进链位=下游读不了的假段）；BUG-20261223-047
+        if p.is_file()
+            && (name == "audit_chain.jsonl"
+                || (name.starts_with("audit_chain") && name.contains("_seg")))
+        {
+            files.push(p);
+        }
+    }
     files.sort();
-    files
+    Ok(files)
 }
 
 /// BUG-6（2026-11-25 远程 home 取证）一次性迁移：Merkle 审计链整族从
@@ -318,7 +329,17 @@ fn migrate_audit_chain_to_security_chain(workspace: &std::path::Path) {
     let new_main = new_dir.join("audit_chain.jsonl");
     let old_main = old_dir.join("audit_chain.jsonl");
     if new_main.exists() {
-        let leftover = audit_chain_family_files(&old_dir);
+        let leftover = match audit_chain_family_files(&old_dir) {
+            Ok(l) => l,
+            Err(e) => {
+                warn!(
+                    "[Security] audit chain migration: 旧目录 {} 残留清点失败: {}——无法确认是否残留本族文件，保守不动作（下次启动重查；BUG-20261223-047）",
+                    old_dir.display(),
+                    e
+                );
+                return;
+            }
+        };
         if !leftover.is_empty() {
             let names: Vec<String> = leftover
                 .iter()
@@ -345,11 +366,22 @@ fn migrate_audit_chain_to_security_chain(workspace: &std::path::Path) {
         );
         return;
     }
-    let files = audit_chain_family_files(&old_dir);
+    let files = match audit_chain_family_files(&old_dir) {
+        Ok(f) => f,
+        Err(e) => {
+            warn!(
+                "[Security] audit chain migration: 枚举 {} 失败: {}（保留旧位置链不动，下次启动重试——BUG-20261223-047：截断清单照常搬运会让新链缺轮转段）",
+                old_dir.display(),
+                e
+            );
+            return;
+        }
+    };
     if files.is_empty() {
-        // 上方 old_main.exists() 已为真，空表只能来自 read_dir 失败。
+        // old_main.exists() 已为真而空表 = 存在性检查与枚举间的竞态（文件
+        // 恰被清走）——保守不动作，下次启动按新状态重判。
         warn!(
-            "[Security] audit chain migration: 读 {} 失败（保留旧位置链不动）",
+            "[Security] audit chain migration: {} 列出空表但主链检查在场（竞态？）——保守不动作",
             old_dir.display()
         );
         return;

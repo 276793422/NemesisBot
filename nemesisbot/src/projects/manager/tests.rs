@@ -1928,3 +1928,40 @@ async fn stop_project_cancels_pending_question_cards_of_project_sessions() {
     }
     assert!(broker.pending().is_empty(), "stop_project 后不得残留提问卡");
 }
+
+// ---：BUG-20261223-054 收编扫描枚举不可信 = warn + 已枚举部分收尾
+//      （幂等补偿面：截断会话下次 create 补收；绝不静默吞成空集）---
+
+#[test]
+fn adopt_candidates_in_fault_returns_enumerated_prefix() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path();
+    let meta =
+        |pid: &str, path: &str| format!(r#"{{"project_id":"{pid}","project_path":"{path}"}}"#);
+    std::fs::write(dir.join("sess_a.meta.json"), meta("dead-1", "D:/proj")).unwrap();
+    std::fs::write(dir.join("sess_b.meta.json"), meta("dead-1", "D:/proj")).unwrap();
+    std::fs::write(dir.join("sess_c.meta.json"), meta("live-1", "D:/proj")).unwrap();
+    std::fs::write(dir.join("sess_d.meta.json"), meta("dead-1", "D:/other")).unwrap();
+    std::fs::write(dir.join("unrelated.txt"), b"x").unwrap();
+    let live: std::collections::HashSet<String> = ["live-1".to_string()].into_iter().collect();
+    let entries = |fault: Option<usize>| -> Vec<std::io::Result<std::fs::DirEntry>> {
+        let mut list: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.map_err(|err| std::io::Error::new(err.kind(), err.to_string())))
+            .collect();
+        list.sort_by_key(|e| e.as_ref().map(|d| d.file_name()).ok());
+        if let Some(i) = fault {
+            list.insert(
+                i,
+                Err(std::io::Error::other("injected mid-iteration fault")),
+            );
+        }
+        list
+    };
+    // 健康对照：恰 a/b 两候选（c 活项目不动、d 路径不等、异名不扫）。
+    let healthy = super::adopt_candidates_in(entries(None).into_iter(), &live, "D:/proj");
+    assert_eq!(healthy, vec!["sess_a".to_string(), "sess_b".to_string()]);
+    // 首项即断 = 空候选（部分收尾语义，不 panic 不静默假装扫全）。
+    let truncated = super::adopt_candidates_in(entries(Some(0)).into_iter(), &live, "D:/proj");
+    assert!(truncated.is_empty());
+}

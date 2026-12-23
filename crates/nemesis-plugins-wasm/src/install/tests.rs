@@ -493,6 +493,57 @@ async fn load_all_tolerates_broken_payload() {
     assert!(mgr.get("broken").is_none());
 }
 
+// BUG-20261223-055：发现清单枚举中途 Err 不得被吞成「全集」——止于已枚举前缀。
+#[test]
+fn discover_slugs_in_fault_stops_at_enumerated_prefix() {
+    let tmp = crate::test_support::test_tempdir();
+    let dir = tmp.path().join("plugins");
+    for slug in ["alpha", "beta", "gamma"] {
+        let p = dir.join(slug);
+        std::fs::create_dir_all(&p).expect("mkdir");
+        std::fs::write(p.join("plugin.toml"), "slug").expect("write");
+    }
+    // 无 plugin.toml 的目录 + 散文件不是插件载荷目录。
+    std::fs::create_dir_all(dir.join("not-a-plugin")).expect("mkdir");
+    std::fs::write(dir.join("README.txt"), "x").expect("write");
+    let entries = |fault: Option<usize>| -> Vec<std::io::Result<std::fs::DirEntry>> {
+        let mut v: Vec<_> = std::fs::read_dir(&dir).expect("read_dir").collect();
+        v.sort_by_key(|e| match e {
+            Ok(e) => e.file_name(),
+            Err(_) => std::ffi::OsString::new(),
+        });
+        if let Some(i) = fault {
+            v.insert(
+                i.min(v.len()),
+                Err(std::io::Error::other("injected mid-iteration fault")),
+            );
+        }
+        v
+    };
+    // 健康对照：只认含 plugin.toml 的子目录，显式排序。
+    assert_eq!(
+        discover_slugs_in(entries(None).into_iter()),
+        vec!["alpha", "beta", "gamma"]
+    );
+    // 故障注入在第 k 位：结果 = 前 k 个条目里的插件 slug（止于故障，不越过）。
+    let total = entries(None).len();
+    for k in 0..=total {
+        let mut want: Vec<String> = entries(None)
+            .into_iter()
+            .take(k)
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().join("plugin.toml").is_file())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        want.sort();
+        assert_eq!(
+            discover_slugs_in(entries(Some(k)).into_iter()),
+            want,
+            "fault at index {k}"
+        );
+    }
+}
+
 // -- connector 装配自动注册 -----------------------------------------------------
 
 const CONNECTOR_TOML: &str = r#"[connector]

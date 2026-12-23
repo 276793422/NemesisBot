@@ -550,6 +550,83 @@ fn snapshot_save_latest_sweep_roundtrip() {
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&root);
 }
 
+// ── BUG-20261223-051：latest 枚举不可信 = Err，不得落 Ok(None) 充「无快照」
+//    或拿截断清单里的旧快照充当最新。std ReadDir 两平台均无真 OS 确定性
+//    中途失败触发形态——故障拼接条目流注入。
+#[test]
+fn latest_in_fault_is_err_not_none_nor_stale() {
+    let root = std::env::temp_dir().join(format!("zwrev-snapfault-{}", std::process::id()));
+    let ws = root.join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = snapshot::SnapshotStore::new(&ws, "zw-pro-f");
+    let meta = snapshot::SnapshotMeta {
+        profile_id: "zw-pro-f".into(),
+        ts_rfc3339: "2026-10-23T00:00:00Z".into(),
+        pid: 7,
+        module_base: 0x140000000,
+        machine: 0x8664,
+        exe_path: r"C:\t\dummy.exe".into(),
+        sections: vec![crate::pe::SectionInfo {
+            name: ".text".into(),
+            rva: 0x1000,
+            vsize: 0x1000,
+            raw_size: 0x200,
+            raw_ptr: 0x200,
+            characteristics: 0x6000_0020,
+        }],
+    };
+    store
+        .save(&meta, &[1, 2, 3], &[(".text".into(), vec![4; 16])], 1000)
+        .unwrap();
+    store
+        .save(&meta, &[9, 9, 9], &[(".text".into(), vec![7; 16])], 2000)
+        .unwrap();
+    // 快照根（SnapshotStore::new 的落位约定）做条目流源。
+    let snap_root = ws
+        .join("ziwei")
+        .join("setup")
+        .join("zw-pro-f")
+        .join("snapshots");
+    assert!(snap_root.is_dir(), "快照根缺席：{}", snap_root.display());
+    // 每次调用重建（io::Error 不是 Clone）
+    let entries = |fault: Option<usize>| -> Vec<std::io::Result<std::fs::DirEntry>> {
+        let mut list: Vec<std::io::Result<std::fs::DirEntry>> = std::fs::read_dir(&snap_root)
+            .unwrap()
+            .map(|e| e.map_err(|e| std::io::Error::new(e.kind(), e.to_string())))
+            .collect();
+        list.sort_by_key(|e| match e {
+            Ok(en) => en.file_name(),
+            Err(_) => std::ffi::OsString::new(),
+        });
+        if let Some(i) = fault {
+            list.insert(
+                i,
+                Err(std::io::Error::other("injected mid-iteration fault")),
+            );
+        }
+        list
+    };
+    // 健康对照：取最新（2000）
+    let (_, h, _) = snapshot::latest_in(entries(None).into_iter())
+        .unwrap()
+        .expect("healthy listing yields latest");
+    assert_eq!(h, vec![9, 9, 9], "健康清单取最新");
+    // 故障在首条目位：Err（不得落 Ok(None) 充「无快照」）
+    let e0 = snapshot::latest_in(entries(Some(0)).into_iter());
+    assert!(
+        e0.is_err(),
+        "首条目故障必须 Err，实得 {:?}",
+        e0.as_ref().err()
+    );
+    // 故障在旧快照（1000）之后：Err（不得拿截断清单的旧快照充当最新）
+    let e1 = snapshot::latest_in(entries(Some(1)).into_iter()).unwrap_err();
+    assert!(
+        e1.to_string().contains("injected"),
+        "截断清单不得返回旧快照，实得 Err: {e1}"
+    );
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&root);
+}
+
 // ── pe 32 位导入表─────────────────────────────────
 
 /// （machine 0x14C）最小镜像：.rdata 含普通导入表 + 延迟导入表，

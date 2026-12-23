@@ -296,7 +296,13 @@ pub struct TransferPullReply {
     /// queued = worker 已（重新）入队并触发推送；dead/over_limit = 条目
     /// 停车（不会被推送循环拾取—— 诚实态词，master 落
     /// no_archive_seen 停拉，手动重放后由收件箱重灌腿恢复）；no_archive =
-    /// worker 本地无该任务执行记录（诚实回答，master 侧记缺失）。
+    /// worker 本地无该任务执行记录（诚实回答，master 侧记缺失）；
+    /// assembling = 瞬态观望态（master **不记**缺失，下轮 sweep 重拉）——
+    /// 两种来源：① 装配未完（baseline sidecar + `.assembling-*` 标记，
+    /// 此刻重推只会送出无变更集的执行记录）；② 执行记录目录枚举不可信
+    /// （打开失败/中途 Err，BUG-20261223-045——不可答 no_archive：残缺
+    /// 清单 ≠ 无档，答 no_archive 会让 master 停拉固化粘滞；也不得新造
+    /// 未知态词——落入 master 缺省臂同样停拉）。
     pub status: String,
 }
 
@@ -328,7 +334,23 @@ pub fn collect_dir_files(root: &Path) -> Result<Vec<TransferFileEntry>, String> 
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<TransferFileEntry>) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("读目录 {}: {e}", dir.display()))?;
-    for entry in entries.flatten() {
+    walk_in(entries, root, dir, out)
+}
+
+/// 条目流注入核（BUG-20261223-045 回归锁经故障拼接——std ReadDir 两平台
+/// 均无真 OS 确定性中途失败触发形态）。递归下钻仍走真实 [`walk`]。
+fn walk_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<TransferFileEntry>,
+) -> Result<(), String> {
+    // BUG-20261223-045：`.flatten()` 吞中途 Err = 残缺清单照常成档——载荷
+    // 缺文件但 collect_dir_files 照报完整。与 read_dir 打开失败同哲学：诚实
+    // Err 上抛，不产半档。
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("枚举中断 {}：{e}——清单不可信，收集诚实失败", dir.display()))?;
         let path = entry.path();
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
