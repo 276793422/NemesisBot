@@ -98,6 +98,53 @@ pub fn session_key_from_stem(stem: &str) -> String {
     }
 }
 
+/// 重新收编候选 stem 清单（条目流注入面；死 pid + project_path 精确相等）。
+/// 枚举纪律（BUG-20261223-054）：条目中途 Err = warn + 按已枚举部分收尾
+/// ——收编是幂等补偿面（下次 create 同路径重扫补收），截断不阻塞
+/// create 本体，但必须 loud 留痕不许静默。
+fn adopt_candidates_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    live: &std::collections::HashSet<String>,
+    want_path: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for ent in entries {
+        let ent = match ent {
+            Ok(e) => e,
+            Err(e) => {
+                warn!(
+                    "[ProjectLoops] 重新收编扫描枚举中断：{e}——按已枚举部分收尾（漏的会话下次 create 补收；BUG-20261223-054）"
+                );
+                break;
+            }
+        };
+        let fname = ent.file_name();
+        let Some(stem) = fname.to_str().and_then(|s| s.strip_suffix(".meta.json")) else {
+            continue;
+        };
+        let Ok(data) = std::fs::read_to_string(ent.path()) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) else {
+            continue;
+        };
+        let Some(pid) = v.get("project_id").and_then(|p| p.as_str()) else {
+            continue;
+        };
+        if live.contains(pid) {
+            continue; // 活项目名下不动
+        }
+        let Some(old_path) = v.get("project_path").and_then(|p| p.as_str()) else {
+            continue; // 无 project_path 的旧 sidecar 无法按路径回捞
+        };
+        if old_path != want_path {
+            continue;
+        }
+        out.push(stem.to_string());
+    }
+    out
+}
+
 /// session_key → chat_log/meta 文件 stem（[`session_key_from_stem`] 的
 /// 正向逆变换）：白名单消毒（SAN-05 统一定义）。web 形态
 /// `agent:main:session:{sid}` 自然还原成带 `agent_main_session_` 前缀的
@@ -636,41 +683,29 @@ impl ProjectLoopManager {
     /// （不在当前注册表）名下会话，走 [`Self::bind_session`] 单一真相重写
     /// （内存索引 + sidecar）。活项目名下不动（含本 entry 自己）；无匹配
     /// 零改动；逐会话失败 warn 跳过不阻塞 create 本体。返回收编数。
+    /// 枚举纪律（BUG-20261223-054）：目录打开失败（非 NotFound）= warn + 按
+    /// 零可收编处理（NotFound = 目录不存在 = 合法空态）；条目中途 Err 由
+    /// [`adopt_candidates_in`] warn + 部分收尾。
     pub fn adopt_orphan_sessions(&self, entry: &ProjectEntry) -> usize {
         let live: std::collections::HashSet<String> = registry::list_projects(&self.registry_path)
             .into_iter()
             .map(|p| p.id)
             .collect();
         let dir = nemesis_path::resolve_session_logs_dir_in_workspace(&self.main_workspace);
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return 0; // 目录不存在 = 零会话可收编
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return 0; // 目录不存在 = 零会话可收编（合法空态）
+            }
+            Err(e) => {
+                warn!(error = %e, dir = %dir.display(), "[ProjectLoops] 重新收编扫描目录读取失败——按零可收编处理（BUG-20261223-054）");
+                return 0;
+            }
         };
         let want_path = entry.path.to_string_lossy().to_string();
         let mut adopted = 0usize;
-        for ent in entries.flatten() {
-            let fname = ent.file_name();
-            let Some(stem) = fname.to_str().and_then(|s| s.strip_suffix(".meta.json")) else {
-                continue;
-            };
-            let Ok(data) = std::fs::read_to_string(ent.path()) else {
-                continue;
-            };
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) else {
-                continue;
-            };
-            let Some(pid) = v.get("project_id").and_then(|p| p.as_str()) else {
-                continue;
-            };
-            if live.contains(pid) {
-                continue; // 活项目名下不动
-            }
-            let Some(old_path) = v.get("project_path").and_then(|p| p.as_str()) else {
-                continue; // 无 project_path 的旧 sidecar 无法按路径回捞
-            };
-            if old_path != want_path {
-                continue;
-            }
-            let key = session_key_from_stem(stem);
+        for stem in adopt_candidates_in(entries, &live, &want_path) {
+            let key = session_key_from_stem(&stem);
             match self.bind_session(&key, &entry.id) {
                 Ok(_) => adopted += 1,
                 Err(e) => warn!(key = %key, "[ProjectLoops] 重新收编失败（跳过）: {e}"),

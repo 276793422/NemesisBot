@@ -469,10 +469,13 @@ impl TransferOutbox {
         if dir.join("entry.json").exists() {
             return Ok(()); // 幂等
         }
-        let Some(src) = self.find_task_dir(source_node, task_id) else {
-            return Err(format!(
-                "cluster_logs 无该任务执行记录（{source_node}/…_{task_id}）"
-            ));
+        let src = match self.find_task_dir(source_node, task_id)? {
+            Some(p) => p,
+            None => {
+                return Err(format!(
+                    "cluster_logs 无该任务执行记录（{source_node}/…_{task_id}）"
+                ));
+            }
         };
         // payload 先落，entry.json 最后写（在场 = 完整）。
         crate::fsutil::remove_dir_all_resilient(&dir);
@@ -509,7 +512,9 @@ impl TransferOutbox {
 
     /// 兜底拉取（master → worker 的 transfer_pull 落地处）：全设备目录
     /// 找该任务执行记录，找到即入队 + 踢循环。返回 wire 状态（queued /
-    /// no_archive / dead / over_limit，诚实回答）。
+    /// assembling / no_archive / dead / over_limit，诚实回答；assembling =
+    /// 瞬态观望，master 不记缺失——装配未完与枚举不可信两臂，见
+    /// [`crate::transfer::TransferPullReply`]）。
     pub fn request_pull(&self, task_id: &str) -> &'static str {
         if task_id.is_empty() {
             return "no_archive";
@@ -542,9 +547,22 @@ impl TransferOutbox {
         // 必须取字典序最新轮（与 find_task_dir 同一不变量）而非 read_dir
         // 平台序首匹配——首匹配在 NTFS 上由设备名字典序决定，选中旧轮入队
         // 后条目幂等 + master 对已归档任务停拉，新轮永久不可达（粘滞）。
-        // logs 根不可读 = 无档（helper None 同语义）。
-        let Some((dev_name, _dir)) = self.find_latest_task_dir_across_devices(task_id) else {
-            return "no_archive";
+        // logs 根缺席 = 无档（Ok(None) 同语义）；枚举不可信（BUG-20261223-045）
+        // = 诚实答 assembling 瞬态观望——残缺清单 ≠ 无档，答 no_archive 会让
+        // master 落 no_archive_seen 停拉、把粘滞固化；也不得新造未知态词
+        // （落入 master 缺省停拉臂同伤害）。
+        let (dev_name, _dir) = match self.find_latest_task_dir_across_devices(task_id) {
+            Ok(Some(v)) => v,
+            Ok(None) => return "no_archive",
+            Err(e) => {
+                tracing::warn!(
+                    task_id = %task_id,
+                    error = %e,
+                    "[Transfer] master 兜底拉取：执行记录枚举不可信——诚实答 \
+                     assembling（master 观望，下轮 sweep 重拉）"
+                );
+                return "assembling";
+            }
         };
         match self.enqueue(task_id, &dev_name) {
             Ok(()) => {
@@ -607,67 +625,44 @@ impl TransferOutbox {
         // `find_task_dir` 同一不变量；BUG-20261121-061：旧形态 read_dir
         // 首匹配入队，平台序决定推旧轮还是新轮，且 entry.json 幂等闸会把
         // 错选固化）。年龄闸作用在最新轮上语义不变：最新轮超龄 = 更旧的
-        // 轮更超龄。
-        if let Ok(devices) = std::fs::read_dir(&self.logs_root) {
-            let mut newest: std::collections::HashMap<String, (String, String)> =
-                std::collections::HashMap::new(); // task_id -> (设备名, 目录名)
-            for dev in devices.flatten() {
-                let dev_name = dev.file_name().to_string_lossy().to_string();
-                if !dev.path().is_dir() {
-                    continue;
-                }
-                if dev_name == "_unknown" {
-                    // 无主记录（source 未知）不可寻址——补入队只会永久重试
-                    // 失败。诚实跳过（反向兜底拉取仍可救：master 知道
-                    // task_id 时主动来拉）。
-                    continue;
-                }
-                let Ok(tasks) = std::fs::read_dir(dev.path()) else {
-                    continue;
-                };
-                for t in tasks.flatten() {
-                    if !t.path().is_dir() {
-                        continue;
-                    }
-                    let name = t.file_name().to_string_lossy().to_string();
-                    let Some(task_id) = derive_task_id_from_dir(&name) else {
-                        continue;
-                    };
-                    newest
-                        .entry(task_id)
-                        .and_modify(|(d, n)| {
-                            if *n < name {
-                                *d = dev_name.clone();
-                                *n = name.clone();
-                            }
-                        })
-                        .or_insert((dev_name.clone(), name));
-                }
+        // 轮更超龄。BUG-20261223-045：残留扫描枚举不可信（打开失败非
+        // NotFound / 中途 Err）= 放弃整轮补入队（宁漏勿错——残缺清单可能
+        // 漏掉真正的最新轮，错选旧轮入队即 061 粘滞固化；下轮重启重扫，
+        // master request_pull 点名救取不受影响）。
+        let newest = match collect_residual_newest(&self.logs_root) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "[Transfer] 启动清扫残留扫描枚举不可信——本轮放弃补入队 \
+                     （宁漏勿错：错选旧轮入队会被条目幂等闸固化；下轮重扫）"
+                );
+                std::collections::HashMap::new()
             }
-            for (task_id, (dev_name, dir_name)) in newest {
-                // F-NEW-3（四轮审计）：年龄闸——只补「新近」
-                // 目录（崩溃窗口兜底本来意图）；更早的历史不自动重推，
-                // 否则每次重启全量重放保留期内所有已送达任务（master
-                // ingest 搬走落地实体后 dedup 放行）。超龄仍可由 master
-                // `request_pull` 点名救取。
-                if residual_dir_older_than(
-                    &dir_name,
-                    chrono::Local::now(),
-                    RESIDUAL_BACKFILL_MAX_AGE_SECS,
-                ) {
-                    continue;
-                }
-                if self.entry_dir(&task_id).join("entry.json").exists() {
-                    continue;
-                }
-                match self.enqueue(&task_id, &dev_name) {
-                    Ok(()) => enqueued += 1,
-                    Err(e) => tracing::warn!(
-                        task_id = %task_id,
-                        device = %dev_name,
-                        "[Transfer] 启动清扫补入队失败: {e}"
-                    ),
-                }
+        };
+        for (task_id, (dev_name, dir_name)) in newest {
+            // F-NEW-3（四轮审计）：年龄闸——只补「新近」
+            // 目录（崩溃窗口兜底本来意图）；更早的历史不自动重推，
+            // 否则每次重启全量重放保留期内所有已送达任务（master
+            // ingest 搬走落地实体后 dedup 放行）。超龄仍可由 master
+            // `request_pull` 点名救取。
+            if residual_dir_older_than(
+                &dir_name,
+                chrono::Local::now(),
+                RESIDUAL_BACKFILL_MAX_AGE_SECS,
+            ) {
+                continue;
+            }
+            if self.entry_dir(&task_id).join("entry.json").exists() {
+                continue;
+            }
+            match self.enqueue(&task_id, &dev_name) {
+                Ok(()) => enqueued += 1,
+                Err(e) => tracing::warn!(
+                    task_id = %task_id,
+                    device = %dev_name,
+                    "[Transfer] 启动清扫补入队失败: {e}"
+                ),
             }
         }
         if rearmed + enqueued > 0 {
@@ -1026,39 +1021,39 @@ impl TransferOutbox {
 
     /// 定位 `cluster_logs/{source_node}/…_{task_id}` 执行记录目录（多轮
     /// 执行取字典序最大 = 最新）。
-    fn find_task_dir(&self, source_node: &str, task_id: &str) -> Option<PathBuf> {
+    ///
+    /// BUG-20261223-045：枚举不可信（打开失败非 NotFound / 中途 Err）=
+    /// `Err` 上抛拒绝选轮——旧形态 open 失败静默 None、`.flatten()` 吞中途
+    /// Err 截断清单照常选轮；截断清单可能漏掉真正的最新轮（BUG-20261121-061
+    /// 旧轮粘滞同款伤害面）。
+    fn find_task_dir(&self, source_node: &str, task_id: &str) -> Result<Option<PathBuf>, String> {
         let device = self.logs_root.join(sanitize_transfer_id(source_node));
-        let mut best: Option<PathBuf> = None;
-        let Ok(tasks) = std::fs::read_dir(&device) else {
-            return None;
+        let tasks = match std::fs::read_dir(&device) {
+            Ok(t) => t,
+            // 设备目录缺席 = 无执行记录（合法无档），非枚举不可信。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "设备目录枚举失败（{}）：{e}——清单不可信，拒绝选轮",
+                    device.display()
+                ));
+            }
         };
-        for t in tasks.flatten() {
-            if !t.path().is_dir() {
-                continue;
-            }
-            let name = t.file_name().to_string_lossy().to_string();
-            if task_dir_matches(&name, task_id) {
-                let take_newer = match &best {
-                    Some(b) => b.to_string_lossy() < t.path().to_string_lossy(),
-                    None => true,
-                };
-                if take_newer {
-                    best = Some(t.path());
-                }
-            }
-        }
-        best
+        find_task_dir_in(tasks, task_id)
     }
 
     /// 跨设备定位该任务执行记录目录，取**字典序最新轮**，返回
-    /// (设备名, 目录)（logs 根不可读 / 无命中 = None）。
+    /// (设备名, 目录)（logs 根缺席 / 无命中 = Ok(None)；枚举不可信 =
+    /// `Err`，BUG-20261223-045）。
     ///
     /// 多轮执行（同 worker 同 task_id 重派 / 中继链各留一轮）可能跨设备
     /// 目录并存（BUG-20261121-061）：选择必须与 [`Self::find_task_dir`]
     /// 同一不变量——「多轮执行取字典序最大 = 最新」（ts 前缀定宽，字典序
     /// = 时间序）——而非 read_dir 平台序首匹配。首匹配在 NTFS 上由设备名
     /// 字典序决定；选中旧轮入队后条目幂等 + master 对已归档任务停拉，
-    /// 新轮**永久不可达**（粘滞，不只「推了旧轮」一轮的伤害）。
+    /// 新轮**永久不可达**（粘滞，不只「推了旧轮」一轮的伤害）。枚举不可信
+    /// 时同样拒绝选轮：截断清单可能漏掉真正的最新轮，照常选轮 = 同款
+    /// 粘滞伤害面。
     ///
     /// 按**目录名**（非全路径）比较：全路径比较会被设备名前缀支配——
     /// 设备名字典序 ≠ 轮次新旧（设备 `zeta` 的旧轮全路径 > 设备 `alpha`
@@ -1068,35 +1063,170 @@ impl TransferOutbox {
     /// 含 `_unknown` 设备：request_pull 点名救取是 `_unknown` 残留唯一
     /// 可救路径（sweep ③ 主动跳过它——无主记录不可寻址，注释在档）；
     /// 本 helper 只改选择策略，不改资格集。
-    fn find_latest_task_dir_across_devices(&self, task_id: &str) -> Option<(String, PathBuf)> {
-        let devices = std::fs::read_dir(&self.logs_root).ok()?;
-        let mut best: Option<(String, String, PathBuf)> = None; // (设备名, 目录名, 目录)
-        for dev in devices.flatten() {
-            if !dev.path().is_dir() {
-                continue;
+    fn find_latest_task_dir_across_devices(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<(String, PathBuf)>, String> {
+        let devices = match std::fs::read_dir(&self.logs_root) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "logs 根枚举失败（{}）：{e}——清单不可信，拒绝选轮",
+                    self.logs_root.display()
+                ));
             }
-            let dev_name = dev.file_name().to_string_lossy().to_string();
-            let Ok(tasks) = std::fs::read_dir(dev.path()) else {
-                continue;
+        };
+        find_latest_task_dir_in(devices, task_id)
+    }
+}
+
+/// 设备内选轮注入核（BUG-20261223-045）：真目录 wrapper 拆条目流——std
+/// ReadDir 两平台均无真 OS 确定性中途失败触发形态，回归锁经故障拼接注入。
+/// 每条目 Err = Err 上抛拒绝选轮（截断清单可能漏最新轮——旧轮粘滞伤害面）。
+fn find_task_dir_in(
+    tasks: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    task_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    let mut best: Option<PathBuf> = None;
+    for t in tasks {
+        let t =
+            t.map_err(|e| format!("设备目录枚举中断：{e}——清单不可信，拒绝选轮（防旧轮粘滞）"))?;
+        if !t.path().is_dir() {
+            continue;
+        }
+        let name = t.file_name().to_string_lossy().to_string();
+        if task_dir_matches(&name, task_id) {
+            let take_newer = match &best {
+                Some(b) => b.to_string_lossy() < t.path().to_string_lossy(),
+                None => true,
             };
-            for t in tasks.flatten() {
-                if !t.path().is_dir() {
-                    continue;
-                }
-                let name = t.file_name().to_string_lossy().to_string();
-                if task_dir_matches(&name, task_id) {
-                    let take_newer = match &best {
-                        Some((_, b, _)) => *b < name,
-                        None => true,
-                    };
-                    if take_newer {
-                        best = Some((dev_name.clone(), name, t.path()));
-                    }
-                }
+            if take_newer {
+                best = Some(t.path());
             }
         }
-        best.map(|(dev, _, dir)| (dev, dir))
     }
+    Ok(best)
+}
+
+/// 跨设备选轮注入核：设备级条目流注入（设备内清单枚举不可信臂与
+/// [`find_task_dir_in`] 同源同策略——设备经其二次收口）。设备目录打开
+/// NotFound = 清扫/搬走中途消失的竞态，该设备无候选不否决全局；其余
+/// 打开失败与逐条目 Err = 清单不可信，Err 上抛拒绝选轮。
+fn find_latest_task_dir_in(
+    devices: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    task_id: &str,
+) -> Result<Option<(String, PathBuf)>, String> {
+    let mut best: Option<(String, String, PathBuf)> = None; // (设备名, 目录名, 目录)
+    for dev in devices {
+        let dev = dev.map_err(|e| format!("logs 根枚举中断：{e}——清单不可信，拒绝选轮"))?;
+        if !dev.path().is_dir() {
+            continue;
+        }
+        let dev_name = dev.file_name().to_string_lossy().to_string();
+        let tasks = match std::fs::read_dir(dev.path()) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "设备目录枚举失败（{}）：{e}——清单不可信，拒绝选轮",
+                    dev.path().display()
+                ));
+            }
+        };
+        if let Some(dir) = find_task_dir_in(tasks, task_id)? {
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let take_newer = match &best {
+                Some((_, b, _)) => *b < name,
+                None => true,
+            };
+            if take_newer {
+                best = Some((dev_name, name, dir));
+            }
+        }
+    }
+    Ok(best.map(|(dev, _, dir)| (dev, dir)))
+}
+
+/// 启动清扫 ③ 的残留扫描（task_id → (设备名, 最新轮目录名)）。任何枚举
+/// 不可信（打开失败非 NotFound / 中途 Err）= `Err` 上抛——调用方放弃整轮
+/// 补入队（BUG-20261223-045 宁漏勿错：错选旧轮入队会被条目幂等闸固化，
+/// BUG-20261121-061 粘滞面；下轮重启重扫，master request_pull 点名救取
+/// 不受影响）。logs 根缺席 = Ok(空)（无事可补）。
+fn collect_residual_newest(
+    logs_root: &Path,
+) -> Result<std::collections::HashMap<String, (String, String)>, String> {
+    let devices = match std::fs::read_dir(logs_root) {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::HashMap::new());
+        }
+        Err(e) => {
+            return Err(format!(
+                "logs 根枚举失败（{}）：{e}——清单不可信",
+                logs_root.display()
+            ));
+        }
+    };
+    collect_residual_newest_in(devices)
+}
+
+/// 上者的设备级条目流注入核（BUG-20261223-045：std ReadDir 两平台均无真
+/// OS 确定性中途失败触发形态，回归锁经故障拼接注入）。`_unknown` 设备
+/// 跳过（无主记录不可寻址，反向兜底拉取仍可救——语义与原 inline 臂一致）；
+/// 设备目录打开 NotFound = 清扫/搬走竞态，跳过该设备；其余打开失败与
+/// 逐条目 Err = 清单不可信，Err 上抛。
+fn collect_residual_newest_in(
+    devices: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> Result<std::collections::HashMap<String, (String, String)>, String> {
+    let mut newest: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    for dev in devices {
+        let dev = dev.map_err(|e| format!("logs 根枚举中断：{e}——清单不可信"))?;
+        let dev_name = dev.file_name().to_string_lossy().to_string();
+        if !dev.path().is_dir() {
+            continue;
+        }
+        if dev_name == "_unknown" {
+            // 无主记录（source 未知）不可寻址——补入队只会永久重试
+            // 失败。诚实跳过（反向兜底拉取仍可救：master 知道
+            // task_id 时主动来拉）。
+            continue;
+        }
+        let tasks = match std::fs::read_dir(dev.path()) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "设备目录枚举失败（{}）：{e}——清单不可信",
+                    dev.path().display()
+                ));
+            }
+        };
+        for t in tasks {
+            let t = t.map_err(|e| format!("设备目录枚举中断：{e}——清单不可信"))?;
+            if !t.path().is_dir() {
+                continue;
+            }
+            let name = t.file_name().to_string_lossy().to_string();
+            let Some(task_id) = derive_task_id_from_dir(&name) else {
+                continue;
+            };
+            newest
+                .entry(task_id)
+                .and_modify(|(d, n)| {
+                    if *n < name {
+                        *d = dev_name.clone();
+                        *n = name.clone();
+                    }
+                })
+                .or_insert((dev_name.clone(), name));
+        }
+    }
+    Ok(newest)
 }
 
 // ---------------------------------------------------------------------------

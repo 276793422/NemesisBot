@@ -1564,27 +1564,41 @@ fn rollback_plugins_legacy(
     new: &Path,
     plugins_dir: &Path,
 ) -> Result<String, String> {
-    let mut restored = 0usize;
     if backup.exists() {
         let entries = std::fs::read_dir(backup)
             .map_err(|e| format!("plugins 备份目录读取失败（{}）：{e}", backup.display()))?;
-        let mut backup_names: Vec<String> = entries
-            .flatten()
-            .filter(|e| e.path().is_file())
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
-        backup_names.sort();
-        for name in &backup_names {
-            let dst = plugins_dir.join(name);
-            if dst.exists() {
-                remove_loaded_file(&dst)?;
-            }
-            let src = backup.join(name);
-            std::fs::rename(&src, &dst).map_err(|e| {
-                format!("插件归位失败（{} → {}）：{e}", src.display(), dst.display())
-            })?;
-            restored += 1;
+        // 清单必须完整可信才动第一刀（BUG-20261223-042）：枚举中途 Err =
+        // backup_names 不可信 → 立即中止（未枚举到的备份插件尚未归位，
+        // 旧形态带着残缺清单照常归位+删备份 = 未归位文件连备份一并消失，
+        // 与本函数「宁留毋删」自述相悖）。中止点在任何 rename 之前，
+        // 备份目录原样保留，可重试/人工核查。
+        let names = backup_names_in(entries)?;
+        rollback_plugins_legacy_with_names(backup, new, plugins_dir, Ok(names))
+    } else {
+        rollback_plugins_legacy_with_names(backup, new, plugins_dir, Ok(Vec::new()))
+    }
+}
+
+/// 上者的清单注入核（回归锁经 `backup_names_in` 故障拼接——std ReadDir
+/// 两平台均无真 OS 确定性中途失败触发形态）。`Err` = 枚举不可信：在任何
+/// 归位 rename 与备份删除**之前**原样返回，现场零改动。
+fn rollback_plugins_legacy_with_names(
+    backup: &Path,
+    new: &Path,
+    plugins_dir: &Path,
+    names: Result<Vec<String>, String>,
+) -> Result<String, String> {
+    let mut restored = 0usize;
+    let backup_names = names?;
+    for name in &backup_names {
+        let dst = plugins_dir.join(name);
+        if dst.exists() {
+            remove_loaded_file(&dst)?;
         }
+        let src = backup.join(name);
+        std::fs::rename(&src, &dst)
+            .map_err(|e| format!("插件归位失败（{} → {}）：{e}", src.display(), dst.display()))?;
+        restored += 1;
     }
     if backup.exists() {
         nemesis_utils::fsutil::remove_dir_all_resilient(backup);
@@ -1609,6 +1623,28 @@ fn rollback_plugins_legacy(
         "plugins 已回滚（旧 journal 无清单，保守模式：归位 {restored} 个，\
          未做新装清理{leftover}）"
     ))
+}
+
+/// 备份目录清单收集（仅普通文件，排序稳定）。枚举不可信（中途 Err）=
+/// `Err`（BUG-20261223-042；std ReadDir 两平台均无真 OS 确定性中途失败
+/// 触发形态，回归锁经故障拼接条目流注入）。
+fn backup_names_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> Result<Vec<String>, String> {
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "plugins 备份目录枚举中断：{e}——清单不可信，回滚中止（宁留毋删，\
+                 备份原样保留可重试）"
+            )
+        })?;
+        if entry.path().is_file() {
+            names.push(entry.file_name().to_string_lossy().to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 /// journal → plugins 回滚（boot 收口 / apply 内联双回滚共用入口）。双字段

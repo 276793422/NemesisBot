@@ -743,6 +743,106 @@ fn legacy_journal_without_manifest_restores_only_and_keeps_new_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// ---------------------------------------------------------------------------
+// BUG-20261223-042 回归锁：备份清单枚举不可信 = 回滚中止（宁留毋删）。
+// 破坏面（修复前形态）：`.flatten()` 吞中途 Err → 残缺清单照常归位 +
+// `remove_dir_all_resilient(backup)` 连备份一并删 = 未枚举到的备份插件
+// 永久消失。std ReadDir 两平台均无真 OS 确定性中途失败触发形态——逐项
+// Err 臂经故障拼接条目流注入。
+// ---------------------------------------------------------------------------
+
+/// 真目录清单 + 指定序位拼入中途 Err（按文件名排序后注入，序位确定；
+/// `None` = 不注入，健康对照）。
+fn backup_entries_with_fault_at(
+    dir: &std::path::Path,
+    fault_index: Option<usize>,
+) -> Vec<std::io::Result<std::fs::DirEntry>> {
+    let mut entries: Vec<std::io::Result<std::fs::DirEntry>> = std::fs::read_dir(dir)
+        .expect("fixture dir must be listable")
+        .map(|e| e.map_err(|e| std::io::Error::new(e.kind(), e.to_string())))
+        .collect();
+    entries.sort_by_key(|e| match e {
+        Ok(en) => en.file_name(),
+        Err(_) => std::ffi::OsString::new(),
+    });
+    if let Some(idx) = fault_index {
+        assert!(idx <= entries.len(), "fault index out of range");
+        entries.insert(
+            idx,
+            Err(std::io::Error::other("injected mid-iteration fault")),
+        );
+    }
+    entries
+}
+
+/// 注入核：备份目录枚举中途 Err = `Err`（宁留毋删文案），不得落残缺清单。
+#[test]
+fn backup_names_in_faults_on_mid_iteration_error() {
+    let dir = tmp_dir("r6526-backup-names");
+    let backup = dir.join("plugins.old-9");
+    std::fs::create_dir_all(&backup).unwrap();
+    std::fs::write(backup.join("a.dll"), b"old-a").unwrap();
+    std::fs::write(backup.join("b.dll"), b"old-b").unwrap();
+
+    let stream = backup_entries_with_fault_at(&backup, Some(1));
+    let err =
+        super::backup_names_in(stream.into_iter()).expect_err("枚举不可信必须 Err（宁留毋删）");
+    assert!(err.contains("宁留毋删"), "错误文案必须自带处置语义: {err}");
+
+    // 健康对照：完整可信清单 = 排序后的普通文件名（子目录滤除）。
+    std::fs::create_dir_all(backup.join("sub")).unwrap();
+    let stream = backup_entries_with_fault_at(&backup, None);
+    let names = super::backup_names_in(stream.into_iter()).expect("trusted listing must be Ok");
+    assert_eq!(names, vec!["a.dll".to_string(), "b.dll".to_string()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 破坏性不变量端到端：清单 Err 在任何归位 rename / 备份删除之前原样
+/// 返回——备份文件全数在场、plugins_dir 与 new staging 零改动。
+#[test]
+fn rollback_legacy_untrusted_listing_aborts_before_any_mutation() {
+    let dir = tmp_dir("r6526-rollback-abort");
+    let plugins = dir.join("plugins");
+    let backup = dir.join("plugins.old-9");
+    let new = dir.join("plugins.new-9");
+    for d in [&plugins, &backup, &new] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(backup.join("a.dll"), b"old-a").unwrap();
+    std::fs::write(backup.join("b.dll"), b"old-b").unwrap();
+    std::fs::write(new.join("a.dll"), b"new-a").unwrap();
+
+    let err = super::rollback_plugins_legacy_with_names(
+        &backup,
+        &new,
+        &plugins,
+        Err("枚举中断：injected".to_string()),
+    )
+    .expect_err("清单不可信必须 Err");
+    // seam 直通恒等（宁留毋删包装在枚举核 backup_names_in，已由
+    // backup_names_in_faults_on_mid_iteration_error 断言）；本层钉的是
+    // abort-before-mutation 不变量。
+    assert!(err.contains("枚举中断"), "{err}");
+    assert!(
+        backup.join("a.dll").exists(),
+        "备份原样保留（未归位不删备份）"
+    );
+    assert!(
+        backup.join("b.dll").exists(),
+        "备份原样保留（未归位不删备份）"
+    );
+    assert_eq!(
+        std::fs::read(plugins.join("a.dll")).unwrap_or_else(|_| b"MISSING".to_vec()),
+        b"MISSING",
+        "plugins_dir 零改动（abort 在任何 rename 之前）"
+    );
+    assert!(
+        new.join("a.dll").exists(),
+        "new staging 零改动（不删新装清理面）"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 清单计算纯函数：包内条目在 plugins/ 已有同名 = Replaced（false），缺席 =
 /// NewInstall（true）；用户自装件不在包内 = 天然不在清单。
 #[cfg(all(

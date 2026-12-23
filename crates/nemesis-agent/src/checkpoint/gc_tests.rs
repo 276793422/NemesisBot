@@ -605,3 +605,51 @@ fn dir_size_skips_link_entries() {
     let total = super::gc::dir_size(&dir);
     assert_eq!(total, 100, "链接目标树字节不得计入: {total}");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261223-050 回归锁：pack 闸逐条目扫描枚举不可信 = Err 诚实放弃
+// （截断清单漏 pack 文件时旧形态照常翻闸 = fail-open，手打包影子库可被
+// 重建式 gc 销毁）。std ReadDir 两平台均无真 OS 确定性中途失败触发形态
+// ——故障拼接条目流注入。
+// ---------------------------------------------------------------------------
+
+/// 健康清单（零 pack）= Ok 翻闸；含 pack = 既有语义拒绝；故障注入 = Err。
+#[test]
+#[cfg(feature = "checkpoint-git")]
+fn pack_gate_scan_fault_refuses_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pack_dir = tmp.path().join("pack");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+    std::fs::write(pack_dir.join("fake.pack"), b"x").unwrap();
+
+    let entries = |fault: Option<usize>| -> Vec<std::io::Result<std::fs::DirEntry>> {
+        let mut list: Vec<std::io::Result<std::fs::DirEntry>> = std::fs::read_dir(&pack_dir)
+            .unwrap()
+            .map(|e| e.map_err(|e| std::io::Error::new(e.kind(), e.to_string())))
+            .collect();
+        list.sort_by_key(|e| match e {
+            Ok(en) => en.file_name(),
+            Err(_) => std::ffi::OsString::new(),
+        });
+        if let Some(i) = fault {
+            list.insert(
+                i,
+                Err(std::io::Error::other("injected mid-iteration fault")),
+            );
+        }
+        list
+    };
+
+    // 既有语义对照：含 pack = 拒绝（「pack 文件」文案消费方在 report.skipped）。
+    let err = crate::checkpoint::gc::pack_gate_scan(entries(None).into_iter()).unwrap_err();
+    assert!(err.contains("pack 文件"), "{err}");
+
+    // 无 pack 健康清单 = 翻闸。
+    std::fs::remove_file(pack_dir.join("fake.pack")).unwrap();
+    crate::checkpoint::gc::pack_gate_scan(entries(None).into_iter())
+        .expect("clean listing must pass");
+
+    // 故障注入：清单不可信 = Err（不得照常翻闸）。
+    let err = crate::checkpoint::gc::pack_gate_scan(entries(Some(0)).into_iter()).unwrap_err();
+    assert!(err.contains("宁可不清"), "{err}");
+}
