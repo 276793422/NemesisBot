@@ -41,6 +41,7 @@ plugin-desktoppet/
 │   │   ├── export_surface.rs      经 libloading 真装 DLL 的导出面套件
 │   │   └── live_executor.rs       NEMESIS_DESKTOPPET_LIVE=1 才跑的活体链
 ├── proto/                         wire 类型薄 crate（shell/pet 共享，单一真相源）
+├── personas/                      桌宠示例人设（desktoppet/ 四件套：IDENTITY/SOUL/USER/AGENT）
 └── pet/                           桌宠本体（rlib + cdylib + bin 三 target，保留独立项目形态）
     ├── Cargo.toml / build.rs
     ├── src/                       main / lib / server / app / chat / chatwin（对话窗：桌宠事件循环上的
