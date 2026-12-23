@@ -43,6 +43,7 @@ vi.mock('../../composables/useChatApi', () => ({
 import SessionSidebar from '../SessionSidebar.vue'
 import { reloadSessionGroupingFromStorage } from '../../utils/sessionGrouping'
 import { useToast } from '../../composables/useToast'
+import { clickMenuItem as clickMenuItemShared, menuItemTexts } from './sessionMenu'
 
 beforeEach(() => {
   setActivePinia(createPinia())
@@ -77,13 +78,11 @@ function titles(w: any): string[] {
   return w.findAll('.session-item .session-title').map((t: any) => t.text().replace('📌', '').trim())
 }
 
-/** 在（当前打开的）菜单里点指定文案的条目。 */
-async function clickMenuItem(w: any, scope: string, text: string) {
-  const item = w
-    .findAll(`${scope} .menu-item`)
-    .find((b: any) => b.text().includes(text))
-  expect(item, `menu item "${text}" must exist in ${scope}`).toBeTruthy()
-  await item.trigger('click')
+/** 在（当前打开的）菜单里点指定文案的条目。2026-12-20 菜单 Teleport 到
+ *  body——不在 wrapper 子树内，经共享抓手从真 document 取；w/scope 形参
+ *  保留调用点原样（行/组菜单单开互斥，当前打开的菜单即目标）。 */
+async function clickMenuItem(_w: any, _scope: string, text: string) {
+  await clickMenuItemShared(text)
 }
 
 const P1 = { id: 'p1', name: '项目一', path: 'C:/x/1', created_at: 't', running: true }
@@ -219,7 +218,7 @@ describe('SessionSidebar 双分组 (L6++ G5)', () => {
     expect(header.find('.add-in-group').exists()).toBe(false)
     // 菜单可用：无「新建会话」，但打开目录/重命名/移除项目在。
     await header.find('.group-more').trigger('click')
-    const items = header.findAll('.group-menu .menu-item').map((b: any) => b.text())
+    const items = menuItemTexts()
     expect(items.some((t: string) => t.includes('新建会话'))).toBe(false)
     expect(items.some((t: string) => t.includes('打开目录'))).toBe(true)
     expect(items.some((t: string) => t.includes('移除项目'))).toBe(true)

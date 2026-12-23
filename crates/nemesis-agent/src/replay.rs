@@ -36,8 +36,8 @@
 use chrono::Local;
 use nemesis_path::default_path_manager;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, Write};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 
 use crate::r#loop::LlmMessage;
@@ -223,7 +223,8 @@ fn replay_ledger_path(session_key: &str) -> PathBuf {
 }
 
 /// 全局平面旧位公式（[`replay_ledger_path`] 的 GlobalFlat 臂）。
-fn flat_replay_ledger_path(session_key: &str) -> PathBuf {
+/// pub(crate)（BUG-20261219-030）：删除级联按纯公式位清理，零定形副作用。
+pub(crate) fn flat_replay_ledger_path(session_key: &str) -> PathBuf {
     let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
     default_path_manager()
         .boundary_events_dir()
@@ -369,20 +370,35 @@ pub fn append_projection_record(rec: &RequestProjectionRecord) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+    let mut file = match OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&path)
+    {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!("[replay] ledger open failed {}: {}", path.display(), e);
             return;
         }
     };
+    // 逐条撕裂尾修复撤除（BUG-20261222-019，chat_log BUG-20261222-012 同
+    // 判据）：本 ledger 无锁多写者（spawned 续行 vs 主循环并发 append），
+    // 补尾的探测+写与他写者 write_all 半途不可区分，补出的 `\n` 把别人的
+    // 半行劈成两条坏行。崩溃残留尾行由读端逐行隔离兜底
+    // （read_projection_records 走 decode_jsonl_lines，粘行只损失粘住那条）。
     let mut entry = serde_json::to_value(rec).unwrap_or_else(|_| serde_json::json!({}));
     // Marker parallel to the boundary events' `role: "boundary"` convention.
     if let Some(obj) = entry.as_object_mut() {
         obj.insert("kind".to_string(), serde_json::json!("request_projection"));
     }
+    // BUG-20261222-009：整行（含换行）单次 write_all——`writeln!` 的
+    // 「正文 + \n」两段写在同会话并发写方（spawned 续行 vs 主循环）下可被
+    // 插段粘行（receipt 016 / chat_log R100 同款）。
     if let Ok(line) = serde_json::to_string(&entry) {
-        let _ = writeln!(file, "{}", line);
+        let mut buf = line;
+        buf.push('\n');
+        let _ = file.write_all(buf.as_bytes());
     }
 }
 
@@ -403,15 +419,31 @@ pub fn load_projection_records(session_key: &str) -> Vec<RequestProjectionRecord
 /// workspace differs from the global path manager (dashboard logs handler —
 /// the ledger lives at `<workspace>/logs/boundary/{sanitized}.replay.jsonl`).
 pub fn load_projection_records_from(path: &std::path::Path) -> Vec<RequestProjectionRecord> {
-    let file = match File::open(path) {
-        Ok(f) => f,
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
         Err(_) => return Vec::new(),
     };
-    std::io::BufReader::new(file)
-        .lines()
-        .map_while(|l| l.ok())
-        .filter_map(|l| serde_json::from_str(&l).ok())
-        .collect()
+    // BUG-20261222-009：读侧逐行隔离——旧 `BufReader::lines().map_while`
+    // 在非法 UTF-8 行（`lines()` 返 Err）处**断流**，其后记录全部从视图
+    // 消失，rebuild/verify 把「账本在场的轮次」误判成 NoLedger（伪装成
+    // pre-feature 的隐式降级，违反本模块「degrades EXPLICITLY」契约）。
+    // 坏行（非法 UTF-8 / JSON 损坏）只损失自身，后续记录照常加载。
+    let (lines, _invalid_utf8) = nemesis_utils::file::decode_jsonl_lines(&bytes);
+    let mut out = Vec::new();
+    let mut skipped = 0usize;
+    for line in &lines {
+        match serde_json::from_str::<RequestProjectionRecord>(line) {
+            Ok(rec) => out.push(rec),
+            Err(_) => skipped += 1,
+        }
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            "[replay] ledger {} skipped {skipped} unreadable line(s) (torn tail / corruption)",
+            path.display()
+        );
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------

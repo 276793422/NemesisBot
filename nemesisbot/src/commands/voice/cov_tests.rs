@@ -1,7 +1,7 @@
 //! voice wave-5 round-2 补测：既有套件吃剩的离线可达缺口。
 //!
 //! - cmd_download 的五段 Failed 臂（sources 存在 + 文件缺失 +
-//!   auto_download=false → ensure_* 全 bail，绝不触网）。
+//!   auto_download=false → ensure_* 全 bail，绝不触网 → Err 汇总）。
 //! - Tts/Stt/Chat 在 config.toml 存在但语音运行时缺失时的 init_sherpa
 //!   干净 bail 行（main lib 不存在 → bail，不 LoadLibrary）。
 #![cfg(target_os = "windows")]
@@ -27,7 +27,8 @@ mod wave5 {
     }
 
     /// config 合法但 sources 指向的本地文件全部缺失 + auto_download=false
-    /// → 五个 ensure_* 逐段 bail → 五个 Failed eprintln 臂 + "Done." Ok。
+    /// → 五个 ensure_* 逐段 bail → 五个 Failed eprintln 臂 + Err 汇总
+    /// （BUG-20261221-030：任一失败即退码非 0，此前仍 Ok + 「Done.」）。
     fn seed_config_no_autodownload(voice_dir: &std::path::Path, tag: &str) {
         std::fs::create_dir_all(voice_dir).unwrap();
         std::fs::write(
@@ -84,7 +85,17 @@ base = "http://127.0.0.1:9"
             let voice_dir = home.join("workspace").join("tools").join("voice");
             seed_config_no_autodownload(&voice_dir, "w5miss");
             // 不预置任何模型文件 → ensure_* 全走 auto_download=false bail。
-            run(VoiceAction::Download, false).expect("五段 Failed 只打印不失败 → Ok");
+            // BUG-20261221-030 契约：五段全败 → Err 汇总点名五段（退码非 0）。
+            let err = run(VoiceAction::Download, false)
+                .expect_err("任一模型失败必须退码非 0（BUG-20261221-030）");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("语音模型下载失败 5 个"),
+                "期望五段失败汇总，实得: {msg}"
+            );
+            for seg in ["STT", "VAD", "TTS", "Punct", "Speaker"] {
+                assert!(msg.contains(seg), "失败汇总须点名 {seg}: {msg}");
+            }
         });
     }
 

@@ -457,6 +457,7 @@ mod wave7 {
     }
 
     /// Config 更新写盘失败（目标文件只读）：诚实报错不谎报成功，旧配置保留。
+    /// BUG-20261221-030 契约：写失败退码非 0（此前只诚实输出仍退 0）。
     #[tokio::test]
     async fn w7_config_write_failure_reports_and_keeps_old() {
         let g = EnvHomeGuard::new();
@@ -469,8 +470,8 @@ mod wave7 {
         perms.set_readonly(true);
         std::fs::set_permissions(&path, perms).unwrap();
 
-        // 端口值不同 → 进写盘臂 → 只读文件写入失败 → eprintln 后仍 Ok。
-        run(
+        // 端口值不同 → 进写盘臂 → 只读文件 rename 失败 → Err 告警（退码非 0）。
+        let err = run(
             ClusterAction::Config {
                 udp_port: 1,
                 rpc_port: 1,
@@ -479,7 +480,13 @@ mod wave7 {
             false,
         )
         .await
-        .expect("写失败已告警 → Ok");
+        .expect_err("写盘失败必须退码非 0（BUG-20261221-030）");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("配置写盘失败"),
+            "期望写盘失败告警，实得: {msg}"
+        );
+        assert!(msg.contains("变更未落盘"), "须声明变更未落盘: {msg}");
 
         // 测试收尾：还原可写，让 TempDir 能清目录。
         let meta = std::fs::metadata(&path).unwrap();

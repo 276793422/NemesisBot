@@ -385,6 +385,33 @@ pub(crate) fn read_workspace_rel(
             "path escapes workspace: {rel}"
         )));
     }
+    // 宿主配置面权威复核（canonicalize 后真身首段，BUG-20261220-010）：
+    // 上面的字面前闸按原始拼写比较，而 Windows NTFS 大小写不敏感 +
+    // 尾点/尾空格剥离会让 `Config/x`、`config./x`、`config /x` 物理解析
+    // 进真 config 目录；workspace 内符号链接别名（link → config）同理。
+    // 真身形态比较一次收口全部拼写变体——Windows 下大小写不敏感 + 尾点
+    // 尾空格修剪；unix 文件名大小写敏感且 canonicalize 已解析符号链接
+    // 真身，精确比较即可。
+    let cfg_face = canonical
+        .strip_prefix(root)
+        .ok()
+        .and_then(|p| p.components().next());
+    let cfg_hit = cfg_face.is_some_and(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        if cfg!(windows) {
+            // BUG-20261220-014 横向收口：Win32 尾点/尾空格归一走
+            // nemesis-path 单一真相源（单组件字符串上行为与裸 trim 一致）。
+            nemesis_path::paths::normalize_win32_trailing_components(&s)
+                .eq_ignore_ascii_case("config")
+        } else {
+            s == "config"
+        }
+    });
+    if cfg_hit {
+        return Err(WorkspaceReadError::Denied(format!(
+            "host config face is not readable via workspace-read: {rel}"
+        )));
+    }
     let meta = std::fs::metadata(&canonical).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => WorkspaceReadError::NotFound(format!("stat {rel}: {e}")),
         _ => WorkspaceReadError::Denied(format!("stat {rel}: {e}")),

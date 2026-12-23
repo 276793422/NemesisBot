@@ -16,9 +16,11 @@ import "strings"
 const SnapshotMarker = "# Current Time / Environment snapshot"
 
 // IsSnapshotMessage 判断消息内容是否为 F1 时间/环境快照（<system-reminder>
-// 包裹、含 SnapshotMarker 标记）。
+// 全帧包裹、含 SnapshotMarker 标记）。
+// BUG-20261220-018：组合全帧判定——纯 Contains(marker) 会把含标记短语
+// 的非帧尾消息（如读入本文件源码）误判为快照跳过。
 func IsSnapshotMessage(content string) bool {
-	return strings.Contains(content, SnapshotMarker)
+	return isSystemReminderWrapper(content) && strings.Contains(content, SnapshotMarker)
 }
 
 // LastBusinessMessage 返回从尾部向前第一条非快照消息（F1 快照恒尾，

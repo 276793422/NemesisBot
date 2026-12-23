@@ -305,6 +305,7 @@ fn baseline_compare_semantics() {
             .collect(),
         pass_rate: 0.5,
         bench_build_unix: 0,
+        nemesisbot: String::new(),
     };
     let cur = report_with(0.5, &["a", "b"]);
     assert!(compare_baseline(&base, &cur).is_empty());
@@ -361,6 +362,7 @@ fn build_stamp_note_arms() {
         tasks: std::collections::BTreeMap::new(),
         pass_rate: 1.0,
         bench_build_unix: bench_build_unix() + 1,
+        nemesisbot: String::new(),
     };
     let note = build_stamp_note(&base).expect("不一致必须给 note");
     assert!(note.contains("构建戳不一致"), "{note}");
@@ -384,6 +386,104 @@ fn baseline_old_format_missing_stamp_loads_as_zero() {
     let text = r#"{"saved_at":"","tasks":{},"pass_rate":1.0}"#;
     let bl: Baseline = serde_json::from_str(text).expect("老基线必须可加载");
     assert_eq!(bl.bench_build_unix, 0);
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261223-024：被测二进制构建形态提示（agent-bench 同修）
+// ---------------------------------------------------------------------------
+
+fn baseline_with_binary(nemesisbot: &str) -> Baseline {
+    Baseline {
+        saved_at: String::new(),
+        tasks: std::collections::BTreeMap::new(),
+        pass_rate: 1.0,
+        bench_build_unix: 0,
+        nemesisbot: nemesisbot.to_string(),
+    }
+}
+
+fn report_with_binary(nemesisbot: &str) -> Report {
+    let mut rep = report_with(1.0, &["a"]);
+    rep.nemesisbot = nemesisbot.to_string();
+    rep
+}
+
+/// 形态推断表：路径段 debug/release（分隔符、大小写无关）；认不出 = unknown。
+#[test]
+fn binary_shape_infers_from_path_segments() {
+    assert_eq!(binary_shape("target/release/nemesisbot.exe"), "release");
+    assert_eq!(binary_shape("target/debug/nemesisbot.exe"), "debug");
+    assert_eq!(
+        binary_shape("C:\\AI\\bot\\target\\Debug\\nemesisbot.exe"),
+        "debug"
+    );
+    assert_eq!(
+        binary_shape("/opt/bot/target/release/nemesisbot"),
+        "release"
+    );
+    assert_eq!(binary_shape("bin/bin_windows/nemesisbot.exe"), "unknown");
+    assert_eq!(binary_shape(""), "unknown");
+}
+
+/// 提示臂：不一致（双向）→ note；同形态 / 任一侧认不出（老基线）→ 静默。
+#[test]
+fn shape_note_arms() {
+    let rel_base = baseline_with_binary("target/release/nemesisbot.exe");
+    let note = shape_note(
+        &rel_base,
+        &report_with_binary("target/debug/nemesisbot.exe"),
+    )
+    .expect("形态不一致必须给 note");
+    assert!(
+        note.contains("构建形态不一致（基线 release / 本轮 debug）"),
+        "{note}"
+    );
+
+    let dbg_base = baseline_with_binary("target/debug/nemesisbot.exe");
+    let note = shape_note(
+        &dbg_base,
+        &report_with_binary("target/release/nemesisbot.exe"),
+    )
+    .expect("反向不一致必须给 note");
+    assert!(note.contains("基线 debug / 本轮 release"), "{note}");
+
+    // 同形态（分隔符混写）静默。
+    assert!(
+        shape_note(
+            &rel_base,
+            &report_with_binary("C:\\bot\\target/release/nemesisbot.exe")
+        )
+        .is_none()
+    );
+    // 老基线缺字段（空路径 = 未知）静默。
+    assert!(
+        shape_note(
+            &baseline_with_binary(""),
+            &report_with_binary("target/debug/nemesisbot.exe")
+        )
+        .is_none()
+    );
+    // 本轮认不出静默。
+    assert!(
+        shape_note(
+            &rel_base,
+            &report_with_binary("bin/bin_windows/nemesisbot.exe")
+        )
+        .is_none()
+    );
+}
+
+/// 基线落盘带被测二进制路径（serde 往返保真）；老格式缺字段可加载为空。
+#[test]
+fn baseline_carries_binary_path_and_old_format_loads() {
+    let bl = baseline_from_report(&report_with_binary("target/debug/nemesisbot.exe"));
+    assert_eq!(bl.nemesisbot, "target/debug/nemesisbot.exe");
+    let back: Baseline = serde_json::from_str(&serde_json::to_string(&bl).unwrap()).unwrap();
+    assert_eq!(back.nemesisbot, bl.nemesisbot);
+
+    let text = r#"{"saved_at":"","tasks":{},"pass_rate":1.0}"#;
+    let old: Baseline = serde_json::from_str(text).expect("老基线必须可加载");
+    assert_eq!(old.nemesisbot, "");
 }
 
 // ---------------------------------------------------------------------------

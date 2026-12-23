@@ -375,6 +375,10 @@ export const TOUCHPOINT_KIND_LABEL: Record<string, string> = {
   prototype: '🧪 原型评审',
   criteria: '📏 标准确认',
   plan_confirm: '📋 方案确认',
+  // BUG-20261220-009：requirement-dev 批 3 双层验收强人工闸（registry 同款
+  // 🛡️ 人工验收）；缺席时落「🎯 触点」通用兜底，工作台头徽标与里程碑
+  // 悬浮题都失名。
+  delivery_accept: '🛡️ 人工验收',
 }
 
 /** requirement-dev 项目编排步骤（拍板八步表）→ 人话标签（镜像
@@ -403,8 +407,10 @@ export function projectPhaseLabel(phase: string | undefined | null): string {
 // requirement-dev 项目（phase 非空且非归档）主徽标按 phase 推导：
 // 起草中不再整段显示「待确认」，只有真到方案确认人工闸（pending_confirm）
 // 才亮「待确认」。返回 undefined = 非 requirement-dev / 无 phase / 已归档 /
-// 未知 phase，由调用方回落现行 statusBadge（归档保持「已归档」，不按 phase
-// 演出进行中假象）。
+// 未知 phase，由调用方回落现行 statusBadge。旁路终态（已归档 / 已完成）主
+// 徽标如实反映终态，不按 phase 演出进行中假象——人工收口（BUG-20261220-009：
+// project.update status=completed 合法转移，phase 停在半途）此前落 default
+// 臂假亮「推进中」；未走环节的如实标注由步骤条「人工收口跳过」承担。
 export interface ReqDevStatusBadgeInput {
   project_type?: string
   phase?: string | null
@@ -417,14 +423,16 @@ export function reqDevStatusBadge(
   if (p.project_type !== 'requirement-dev') return undefined
   const phase = p.phase || ''
   if (!phase) return undefined
-  // 归档是旁路态：主徽标保持「已归档」。
+  // 旁路终态：已归档/已完成主徽标如实反映，不按 phase 演出进行中假象
+  // （人工收口态 status=completed + phase 半途是合法转移，步骤条标「人工
+  // 收口跳过」，徽标不能再亮「推进中」）。
   if (p.status === 'archived') return undefined
+  if (p.status === 'completed') return { label: '已完成', cls: 'badge-success' }
   switch (phase) {
     case 'identifying': return { label: '需求识别中', cls: 'badge-info' }
     case 'drafting': return { label: '方案设计中', cls: 'badge-info' }
     case 'pending_confirm': return { label: '待确认', cls: 'badge-warning' }
     case 'acceptance_designing': return { label: '验收设计中', cls: 'badge-info' }
-    case 'completed': return { label: '已完成', cls: 'badge-success' }
     default:
       // planning~delivering（步骤 4-8 执行推进段）统一「推进中」。
       if (phase in PROJECT_PHASE_LABEL) return { label: '推进中', cls: 'badge-info' }
@@ -599,6 +607,16 @@ export function touchpointCardSummary(row: TouchpointRow): string {
     const nac = Array.isArray(p?.acceptance_criteria) ? p.acceptance_criteria.length : 0
     const round = Number(p?.round || 1)
     return `第 ${round} 轮方案 · 验收标准 ${nac} 条`
+  }
+  if (row.touchpoint.kind === 'delivery_accept') {
+    // BUG-20261220-009：此前无臂落 spec 形兜底（读 assumptions/acceptance_checks
+    // ——DeliveryAccept 载荷没有这两个键 → 恒空摘要）。恢复补挂告警优先展示，
+    // 其次机器验收结论（对齐 plan_confirm/prototype 的 summary 先例），空载荷
+    // 给恒定状态行。
+    if (typeof p?.warning === 'string' && p.warning.trim()) return p.warning.trim()
+    if (typeof p?.auto_review_note === 'string' && p.auto_review_note.trim())
+      return p.auto_review_note.trim()
+    return '自动验收通过 · 待人工终审'
   }
   if (row.touchpoint.kind === 'prototype') {
     return typeof p?.summary === 'string' && p.summary ? p.summary : ''

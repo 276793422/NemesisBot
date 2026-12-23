@@ -436,9 +436,12 @@ fn cmd_enable(cfg_path: &std::path::Path, forge_dir: &std::path::Path) -> Result
     sync_forge_side_file_enabled(forge_dir, true)?;
 
     // Create empty registry.json if not exists
+    // BUG-20261221-025：种子落盘走原子写——半截 registry.json 被 !exists
+    // 守卫永久钉死（此后永不重播种），Forge 直接带伤运行。
     let registry_path = forge_dir.join(nemesis_forge::MANUAL_REGISTRY_FILE);
     if !registry_path.exists() {
-        std::fs::write(&registry_path, "[]")?;
+        nemesis_utils::write_file_atomic(&registry_path.to_string_lossy(), b"[]", 0o600)
+            .map_err(anyhow::Error::msg)?;
     }
 
     println!("Forge module enabled.");

@@ -365,6 +365,29 @@ pub struct WorkspaceBoundary {
     /// 开发期写它完全合法。装配声明制：保护范围由构造点显式定，不按根名
     /// 猜测。
     pub protect_config_tree: bool,
+    /// 项目独立配置档保护闸（2026-12-19 独立配置批）：Some(path) 时**写删族**
+    /// 路径归一后**精确等于**该文件 = 拒绝（restrict 短路之前检查，
+    /// restrict=false 也不豁免，不受 editor_gate 旁路——与
+    /// [`Self::protect_log_tree`]/[`Self::protect_config_tree`] 同族语义）。
+    /// 读族不设防（读自家配置合法）。
+    ///
+    /// 威胁模型：项目 loop 的 overlay config.json 落 agent_home
+    /// （`home/config/config.json`，nemesis-path
+    /// `config_overlay_path_in_agent_home` 单点），而 agent_home 在项目写
+    /// 围栏 extra_roots 内（「Bot 可自改的数据域」）——无此闸 = 模型可
+    /// write_file 自改自家 tier/model_list/agents 行为键自我提权（下次
+    /// check_config_reload 热生效）。合法修改面 = 人（手写文件；二期
+    /// Dashboard/WSAPI 路由写面）。
+    ///
+    /// **精确文件比对**非子树：home/config/ 目录同时是知识库配置等合法
+    /// 资产域，只有 config.json 这一个文件是治理面；两侧
+    /// canonicalize_for_compare（Windows 大小写/8.3 归一；目标不存在按最长
+    /// 存在祖先解析，write 新建与改既有同判）。装配声明制：保护对象由
+    /// 构造点显式给路径，不按根名猜测。项目 loop（spec.rs）= Some(overlay
+    /// 路径)；主/集群 worker / executor 主档形态 = None（主 ws config/ 树
+    /// 已由 protect_config_tree 覆盖）；executor 分离子进程经 env
+    /// `NEMESISBOT_PROTECT_OVERLAY_CONFIG` 镜像同根（缺省 None）。
+    pub protect_overlay_config: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for WorkspaceBoundary {
@@ -378,6 +401,10 @@ impl std::fmt::Debug for WorkspaceBoundary {
             .field("goals_guard", &self.goals_guard.is_some())
             .field("protect_log_tree", &self.protect_log_tree)
             .field("protect_config_tree", &self.protect_config_tree)
+            .field(
+                "protect_overlay_config",
+                &self.protect_overlay_config.is_some(),
+            )
             .finish()
     }
 }
@@ -422,7 +449,13 @@ pub fn validate_workspace_path(
                 Some(std::path::Component::Normal(name)) => {
                     #[cfg(windows)]
                     {
-                        name.to_string_lossy().eq_ignore_ascii_case("logs")
+                        // BUG-20261220-014：先逐组件剥尾部点/空格再折叠——
+                        // 缺席窗词法尾巴保留 `logs.` 变体，OS 打开归一落
+                        // `logs\` 审计面，折叠比对被绕过。
+                        nemesis_path::paths::normalize_win32_trailing_components(
+                            &name.to_string_lossy(),
+                        )
+                        .eq_ignore_ascii_case("logs")
                     }
                     #[cfg(not(windows))]
                     {
@@ -451,10 +484,17 @@ pub fn validate_workspace_path(
     {
         let resolved_guard = canonicalize_for_compare(&canonical);
         let ws_guard = canonicalize_for_compare(&boundary.root);
-        if let Ok(rel) = resolved_guard.strip_prefix(&ws_guard)
-            && let Some(reason) = guard(&rel.to_string_lossy().replace('\\', "/"))
-        {
-            return Err(reason);
+        if let Ok(rel) = resolved_guard.strip_prefix(&ws_guard) {
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            // BUG-20261220-014：Windows 先逐组件剥尾部点/空格再进 fence——
+            // `goals./G1.goal.md` 首组件形态不中 head 折叠，OS 归一后落
+            // goals 树（人配目标 = 评估单一真相源）；非 Windows 点敏感是
+            // 真不同目录，原样传入不过匹配。
+            #[cfg(windows)]
+            let rel_s = nemesis_path::paths::normalize_win32_trailing_components(&rel_s);
+            if let Some(reason) = guard(&rel_s) {
+                return Err(reason);
+            }
         }
     }
     // 实例治理配置树保护（BUG-20261213-049）：写删族落 `config/` 子树 =
@@ -472,7 +512,12 @@ pub fn validate_workspace_path(
                 Some(std::path::Component::Normal(name)) => {
                     #[cfg(windows)]
                     {
-                        name.to_string_lossy().eq_ignore_ascii_case("config")
+                        // BUG-20261220-014：同 logs 闸——`config.` 变体
+                        // 缺席窗落 `config\` 治理面，剥尾后比对。
+                        nemesis_path::paths::normalize_win32_trailing_components(
+                            &name.to_string_lossy(),
+                        )
+                        .eq_ignore_ascii_case("config")
                     }
                     #[cfg(not(windows))]
                     {
@@ -491,6 +536,41 @@ pub fn validate_workspace_path(
                     path
                 ));
             }
+        }
+    }
+    // 项目独立配置档保护（2026-12-19 独立配置批）：写删族路径归一后命中
+    // 受保护的 overlay config.json = 拒（restrict 短路之前，不随边界开关
+    // 松动、不受 editor_gate 旁路——与 logs/config 两闸同族）。威胁模型与
+    // 「精确文件比对非子树」的理由见 [`WorkspaceBoundary::protect_overlay_config`]。
+    if family.is_write_delete()
+        && let Some(overlay) = &boundary.protect_overlay_config
+    {
+        let resolved_guard = canonicalize_for_compare(&canonical);
+        let resolved_overlay = canonicalize_for_compare(overlay);
+        // BUG-20261220-004：Windows 折叠比对（NTFS 大小写不敏感——文件缺席
+        // 窗口词法尾巴保留输入大小写，精确等值被 CONFIG.JSON 变体绕过，写出
+        // 即 overlay 本体）；Linux/macOS 大小写敏感=两个真不同文件，精确比
+        // 对不误伤。BUG-20261220-014：折叠前逐组件剥尾部点/空格——overlay
+        // 惰性物化缺席窗 `config.json.` 词法不等值，OS 归一落 overlay 本体。
+        let hits_overlay = if cfg!(windows) {
+            let guard_norm = nemesis_path::paths::normalize_win32_trailing_components(
+                &resolved_guard.to_string_lossy(),
+            );
+            let overlay_norm = nemesis_path::paths::normalize_win32_trailing_components(
+                &resolved_overlay.to_string_lossy(),
+            );
+            guard_norm.eq_ignore_ascii_case(&overlay_norm)
+        } else {
+            resolved_guard == resolved_overlay
+        };
+        if hits_overlay {
+            return Err(format!(
+                "access denied: '{}' is the protected per-session config overlay. \
+                 This file governs this session's own model/tier/behavior settings \
+                 and must not be created, modified or deleted via file tools; \
+                 ask the user to edit it instead.",
+                path
+            ));
         }
     }
     // 仓库内部树保护（A4，2026-12-18）：写删族路径落在任何 `.git` 组件
@@ -515,7 +595,13 @@ pub fn validate_workspace_path(
             std::path::Component::Normal(name) => {
                 #[cfg(windows)]
                 {
-                    name.to_string_lossy().eq_ignore_ascii_case(".git")
+                    // BUG-20261220-014：`.git.` 变体（git init 前缺席窗）
+                    // OS 归一落真 `.git`——hooks 预置 = 首次 commit 任意
+                    // 命令执行；剥尾后比对。
+                    nemesis_path::paths::normalize_win32_trailing_components(
+                        &name.to_string_lossy(),
+                    )
+                    .eq_ignore_ascii_case(".git")
                 }
                 #[cfg(not(windows))]
                 {

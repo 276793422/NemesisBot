@@ -471,6 +471,7 @@ fn boundary_at(
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
         read_extra_roots: Vec::new(),
     })
 }

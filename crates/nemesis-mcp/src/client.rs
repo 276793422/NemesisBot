@@ -267,9 +267,9 @@ impl McpClient {
             )
         } else {
             let mut cfg = config.clone();
-            if cfg.command.is_empty() && !cfg.url.is_empty() {
-                cfg.command = cfg.url.clone();
-            }
+            // url→command 回落单一真相源（BUG-20261221-032）：自引用闸与
+            // 本分派必须读到同一生效命令，闸不再各自手抄这条规则。
+            cfg.command = Self::effective_stdio_command(&cfg);
             Box::new(
                 crate::stdio_transport::StdioTransport::from_config_with_profile(
                     &cfg,
@@ -294,6 +294,25 @@ impl McpClient {
         .as_millis() as u64)
             .saturating_add(1_000);
         Ok(client)
+    }
+
+    /// stdio 臂生效命令（BUG-20261221-032 单一真相源）：config `command`
+    /// 空、`url` 非空时以 `url` 充当命令（Dashboard MCP 管理页 stdio 约定：
+    /// 命令存 `url` 字段、payload 不发 `command`，条目落盘 `command` 为空；
+    /// `canonical_transport_type` 拒空值 → Dashboard stdio 条目
+    /// `transport_type` 必显式 "stdio"，恒走本函数所在的 stdio 臂）。
+    /// 此前该回落只存在于 [`Self::from_server_config_with_profile_cwd`]
+    /// 的 stdio 臂内，自引用闸（`McpManager::discover_tools`）读原始
+    /// `command` 字段——Dashboard 形态 `command=""` 恒空过闸，回落臂照常
+    /// spawn，045 fork-bomb 防护对唯一生产入口形态无牙。分派与闸统一
+    /// 消费本函数；http 条目 command 恒空 → 返回 url（URL 不会解析到
+    /// 本程序 exe，闸语义不受影响）。
+    pub fn effective_stdio_command(config: &ServerConfig) -> String {
+        if config.command.is_empty() {
+            config.url.clone()
+        } else {
+            config.command.clone()
+        }
     }
 
     // -- Connection lifecycle ------------------------------------------------

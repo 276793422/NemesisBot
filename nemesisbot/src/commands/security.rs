@@ -1222,8 +1222,11 @@ fn cmd_edit(security_cfg: &std::path::Path) -> Result<()> {
             println!("Configuration saved.");
             println!("Restart gateway to apply changes.");
         }
-        Ok(s) => println!("Editor exited with status: {}", s),
-        Err(e) => println!("Failed to open editor: {}", e),
+        // BUG-20261221-030：编辑器非零退出/启动失败此前仍退码 0。
+        Ok(s) => return Err(anyhow::anyhow!("Editor exited with status: {}", s)),
+        Err(e) => {
+            return Err(anyhow::anyhow!("Failed to open editor '{}': {}", editor, e));
+        }
     }
 
     Ok(())

@@ -656,6 +656,62 @@ fn test_discover_tools_rejects_self_referential_server() {
 }
 
 // ---------------------------------------------------------------------------
+// BUG-20261221-032：Dashboard stdio 形态（transport_type="stdio"、command
+// 落盘空串、命令存 url——canonical_transport_type 拒空值 → transport_type
+// 必显式；前端 payload 不发 command）——旧闸读原始 command 恒空过闸，
+// client stdio 臂回落 url→command 照常 spawn → 045 fork-bomb 对唯一生产
+// 入口形态无牙。闸入口 is_self_referential_server 改读生效命令
+// （McpClient::effective_stdio_command，与 spawn 分派回落单一真相源同源）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_self_ref_dashboard_url_form_detected_bug20261221_032() {
+    let exe = std::env::current_exe().unwrap();
+    // Dashboard 原生形态：command=""、url=本程序 exe、args 带启动参数。
+    let mut srv = ServerConfig::new("dash", "");
+    srv.transport_type = "stdio".to_string();
+    srv.url = exe.to_string_lossy().into_owned();
+    srv.args = vec!["--local".to_string(), "gateway".to_string()];
+    assert!(
+        McpManager::is_self_referential_server(&srv),
+        "command 空 + url=本程序 exe（Dashboard 形态）必须判自引用（BUG-20261221-032）"
+    );
+
+    // 负对照：http 条目 command 空、url 是端点 URL → 不误报
+    // （URL 不会解析到本程序 exe；effective_stdio_command 对 http 条目
+    // 返回 url 是无害投影）。
+    let mut http_srv = ServerConfig::new("web", "");
+    http_srv.transport_type = "http".to_string();
+    http_srv.url = "http://127.0.0.1:8808/mcp".to_string();
+    assert!(
+        !McpManager::is_self_referential_server(&http_srv),
+        "http 条目（url=端点）不得误报（BUG-20261221-032 负对照）"
+    );
+
+    // 兼容形态：命令直填 command 字段（CLI 约定）→ 生效命令 = command，
+    // 原判词不变。
+    let cmd_srv = ServerConfig::new("cli", exe.to_string_lossy().to_string());
+    assert!(McpManager::is_self_referential_server(&cmd_srv));
+}
+
+#[tokio::test]
+async fn test_discover_tools_rejects_self_referential_url_form_bug20261221_032() {
+    let tmp = TempDir::new().unwrap();
+    let mgr = McpManager::new(make_config_path(&tmp));
+    // Dashboard 形态条目直达 discover_tools：guard 必须在 spawn 前拒绝
+    // （修复前 command="" 过闸，回落臂 spawn 本进程 → 挂载面打开 fork-bomb）。
+    let exe = std::env::current_exe().unwrap();
+    let mut server = ServerConfig::new("self-url", "");
+    server.transport_type = "stdio".to_string();
+    server.url = exe.to_string_lossy().into_owned();
+    let err = match mgr.discover_tools(&server).await {
+        Ok(_) => panic!("url 形态自引用条目必须被拒绝挂载"),
+        Err(e) => e,
+    };
+    assert!(err.contains("自引用"), "错误必须自解释: {err}");
+}
+
+// ---------------------------------------------------------------------------
 // Full content-change → find_new_servers flow
 // ---------------------------------------------------------------------------
 
@@ -883,6 +939,48 @@ fn test_check_config_changed_reload_failure_keeps_mtime() {
     );
     assert!(mgr.check_config_changed());
     assert_eq!(mgr.list_servers().len(), 2);
+}
+
+/// BUG-20261221-033 回归锁：文件被**删除**（而非清空 servers）后热重载
+/// 必须收敛。修复前 load_config 对 !exists 早退且保留陈旧 self.config，
+/// check_config_changed 落账 None 后 stale_servers/find_new_servers 拿
+/// 陈旧列表对账双空——「reloaded」日志照打但 ghost 工具 + 孤儿 stdio
+/// 子进程永不摘除。
+#[test]
+fn r033_deleted_config_file_reloads_to_empty_and_reconciles() {
+    let tmp = TempDir::new().unwrap();
+    let path = make_config_path(&tmp);
+    write_config(
+        &path,
+        &McpConfig {
+            enabled: true,
+            servers: vec![ServerConfig::new("srv-a", "cmd_a")],
+            timeout: 30,
+        },
+    );
+    let mut mgr = McpManager::new(path);
+    assert_eq!(mgr.list_servers().len(), 1);
+    assert!(!mgr.check_config_changed(), "初载内容落账，无变化");
+
+    // 模拟已挂载 + ack（BUG-20261217-019 对账记账）。
+    mgr.ack_server("srv-a");
+
+    // 用户删除文件（而非清空 servers）。
+    std::fs::remove_file(mgr.config_path()).unwrap();
+
+    assert!(mgr.check_config_changed(), "删除文件必须判 changed");
+    assert!(
+        mgr.list_servers().is_empty(),
+        "删除后内存态必须清空（修复前滞留旧列表，对账双空）"
+    );
+    let (ghosts, changed) = mgr.stale_servers();
+    assert_eq!(
+        ghosts,
+        vec!["srv-a".to_string()],
+        "ack 在册 + 配置缺席 = ghost，上层可摘除工具并清 ack"
+    );
+    assert!(changed.is_empty());
+    assert!(!mgr.check_config_changed(), "删除态稳定，不逐轮重复触发");
 }
 
 #[test]

@@ -52,12 +52,77 @@ pub fn start_menu_shortcut() -> Result<PathBuf> {
         .join(format!("{}.lnk", content::APP_NAME)))
 }
 
-/// 桌面快捷方式路径。
+/// HKCU 桌面已知文件夹注册表位置（OneDrive 桌面备份/KFM 重定向写这里）。
+const SHELL_FOLDERS_PATH: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
+
+/// 桌面快捷方式路径。桌面目录优先取 HKCU User Shell Folders `Desktop`
+/// （展开 REG_EXPAND_SZ，感知 OneDrive 重定向），回落 legacy
+/// `%USERPROFILE%\Desktop`——BUG-20261221-056：此前恒用后者，重定向态
+/// 快捷方式落在不可见桌面。
 pub fn desktop_shortcut_path() -> Result<PathBuf> {
-    let home = std::env::var("USERPROFILE").context("USERPROFILE 环境变量缺席")?;
-    Ok(PathBuf::from(home)
-        .join("Desktop")
-        .join(format!("{}.lnk", content::APP_NAME)))
+    let profile = std::env::var("USERPROFILE").context("USERPROFILE 环境变量缺席")?;
+    let raw = read_shell_folders_desktop_at(SHELL_FOLDERS_PATH);
+    Ok(
+        desktop_dir_from(&profile, raw.as_deref(), &|name| std::env::var(name).ok())
+            .join(format!("{}.lnk", content::APP_NAME)),
+    )
+}
+
+/// 桌面目录决策（纯函数注入形态）：注册表原始值非空且可完整展开 → 采用
+/// （重定向态）；无值/空白/展不开（未知变量或无闭合 %）→ legacy 回落。
+pub fn desktop_dir_from(
+    user_profile: &str,
+    raw: Option<&str>,
+    resolve: &dyn Fn(&str) -> Option<String>,
+) -> PathBuf {
+    if let Some(raw) = raw
+        && !raw.trim().is_empty()
+        && let Some(expanded) = expand_reg_expand_sz(raw, resolve)
+    {
+        return PathBuf::from(expanded);
+    }
+    PathBuf::from(user_profile).join("Desktop")
+}
+
+/// REG_EXPAND_SZ `%VAR%` 展开。任一变量未解析（缺席/空值）或无闭合 % =
+/// None（调用方回落 legacy 形态）。
+pub fn expand_reg_expand_sz(raw: &str, resolve: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        match rest.find('%') {
+            None => {
+                out.push_str(rest);
+                return Some(out);
+            }
+            Some(i) => {
+                out.push_str(&rest[..i]);
+                let after = &rest[i + 1..];
+                let j = after.find('%')?;
+                let value = resolve(&after[..j]).filter(|v| !v.is_empty())?;
+                out.push_str(&value);
+                rest = &after[j + 1..];
+            }
+        }
+    }
+}
+
+/// User Shell Folders `Desktop` 注册表读数（键路径注入形态：生产传
+/// [`SHELL_FOLDERS_PATH`]，测试传测试键）。ExpandSz 读回**原始未展开**
+/// 形态，展开由 [`expand_reg_expand_sz`] 负责；值缺席/类型非字符串 = None。
+pub fn read_shell_folders_desktop_at(key_path: &str) -> Option<String> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ};
+    use winreg::types::FromRegValue;
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(key_path, KEY_READ)
+        .ok()?;
+    let v = key.get_raw_value("Desktop").ok()?;
+    if !matches!(v.vtype, REG_SZ | REG_EXPAND_SZ) {
+        return None; // 类型漂移（DWORD 等）不冒充路径
+    }
+    String::from_reg_value(&v).ok() // ExpandSz = 原始未展开形态
 }
 
 // ---------- 注册（逐项 best-effort） ----------

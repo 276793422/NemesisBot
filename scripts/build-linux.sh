@@ -28,10 +28,11 @@
 #   │                           disabled)
 #   ├── plugins_wasm/          (WASM plugin payload dir, preset empty + README;
 #   │                           installed plugins land here, NOT loaded by default)
-#   └── tests/
+#   └── tests/               (cargo members always; Go test tools when built)
 #       ├── cluster-test
 #       ├── integration-test
-#       └── mcp-server
+#       ├── testaiserver.exe      (Go: test-tools/TestAIServer, optional)
+#       └── mcp-test-server.exe   (Go: test-tools/mcp/server, optional)
 
 set -euo pipefail
 
@@ -432,6 +433,31 @@ else
         echo "  SKIP $PLUGIN_MAIL_DIR/Cargo.toml not found"
     fi
     echo ""
+
+    # --- plugins_priv（私有插件子模块；外部 clone 不含它，缺席 = 诚实 SKIP——
+    #     私有插件 .so 永不出现在公开构建。plugins_priv/plugins/ 下每个带
+    #     Cargo.toml 的目录按一方插件同款构建；产物与一方插件共用 Step-5
+    #     拷贝 lane 进 $BIN_DIR/plugins/。与 build-windows.bat :plugin_priv
+    #     同链——BUG-20261220-008：此前仅 Windows 侧构建+拷贝，Linux 初始化
+    #     子模块后被静默忽略（平台孪生断档，BUG-20261218-031 同族）） ---
+    PRIV_BUILT=0
+    if [ ! -d "plugins_priv/plugins" ]; then
+        echo "  SKIP plugins_priv submodule not initialized (private plugins absent)"
+    else
+        for priv_dir in plugins_priv/plugins/*/; do
+            [ -f "${priv_dir}Cargo.toml" ] || continue
+            priv_name="$(basename "$priv_dir")"
+            echo "  Building private plugin $priv_name..."
+            if (cd "$priv_dir" && CARGO_TARGET_DIR="${ROOT_DIR}/target/target_linux/plugins/$priv_name" cargo build --release 2>&1); then
+                PRIV_BUILT=$((PRIV_BUILT + 1))
+                echo "  OK Private plugin $priv_name built"
+            else
+                echo "  WARN Private plugin $priv_name build failed (non-fatal, continuing without it)"
+            fi
+        done
+    fi
+    echo "  Private plugins built: $PRIV_BUILT"
+    echo ""
 fi
 
 # ============================================
@@ -553,6 +579,22 @@ if [ "$MAIL_DLL_FOUND" = false ] && [ "$SKIP_PLUGIN" = false ]; then
     echo "  WARN libplugin_mail.so not found in build output (邮件子系统将不可用)"
 fi
 
+# 私有插件 .so 与一方插件共用拷贝 lane（子模块未初始化 = 空循环 no-op；
+# 与 build-windows.bat Step-5 私有段同语义——BUG-20261220-008 平台孪生补齐）
+if [ -d "plugins_priv/plugins" ]; then
+    for priv_dir in plugins_priv/plugins/*/; do
+        priv_name="$(basename "$priv_dir")"
+        for so_path in "target/target_linux/plugins/$priv_name"/release/*.so; do
+            if [ -f "$so_path" ]; then
+                cp "$so_path" "$BIN_DIR/plugins/"
+                SIZE=$(wc -c < "$so_path")
+                SIZE_MB=$(( SIZE / 1048576 ))
+                COPIED+=("$(basename "$so_path") (${SIZE_MB} MB)")
+            fi
+        done
+    done
+fi
+
 # 预置空 plugins_wasm/ 目录（2026-10-22 纪律：WASM 插件载荷落用户可见的
 # plugins\ 平级目录；安装落此处；默认不加载——开关记录在 workspace
 # config/config.plugin.wasm.json，Dashboard 插件页 / CLI plugin enable 切换）。
@@ -590,8 +632,12 @@ if [ "$VM_DLL_FOUND" = false ] && [ "$SKIP_PLUGIN" = false ]; then
 fi
 
 # Copy test-tools binaries to bin/bin_linux/tests/
+# BUG-20261220-008（BUG-20261218-031 的 Linux 孪生）：旧循环的 mcp-server 是
+# 全仓零生产者死条目（Cargo 成员无此 [[bin]]；Go 测试工具真名 testaiserver.exe /
+# mcp-test-server.exe——Go -o 名硬编码 .exe 后缀，跨平台沿用）。Cargo 成员从
+# cargo target 目录拷；Go 产物 copy-if-present + 诚实 SKIP（bat 侧同契约）。
 mkdir -p "$BIN_DIR/tests"
-for exe in cluster-test integration-test mcp-server; do
+for exe in cluster-test integration-test; do
     if [ -f "$RELEASE_DIR/$exe" ]; then
         cp "$RELEASE_DIR/$exe" "$BIN_DIR/tests/"
         chmod +x "$BIN_DIR/tests/$exe"
@@ -600,6 +646,24 @@ for exe in cluster-test integration-test mcp-server; do
         COPIED+=("$exe (${SIZE_MB} MB)")
     fi
 done
+if [ -f "test-tools/TestAIServer/testaiserver.exe" ]; then
+    cp "test-tools/TestAIServer/testaiserver.exe" "$BIN_DIR/tests/"
+    chmod +x "$BIN_DIR/tests/testaiserver.exe"
+    SIZE=$(wc -c < "test-tools/TestAIServer/testaiserver.exe")
+    SIZE_MB=$(( SIZE / 1048576 ))
+    COPIED+=("testaiserver.exe (${SIZE_MB} MB)")
+else
+    echo "  SKIP testaiserver.exe not built (Go: cd test-tools/TestAIServer && go build -o testaiserver.exe)"
+fi
+if [ -f "test-tools/mcp/server/mcp-test-server.exe" ]; then
+    cp "test-tools/mcp/server/mcp-test-server.exe" "$BIN_DIR/tests/"
+    chmod +x "$BIN_DIR/tests/mcp-test-server.exe"
+    SIZE=$(wc -c < "test-tools/mcp/server/mcp-test-server.exe")
+    SIZE_MB=$(( SIZE / 1048576 ))
+    COPIED+=("mcp-test-server.exe (${SIZE_MB} MB)")
+else
+    echo "  SKIP mcp-test-server.exe not built (Go: cd test-tools/mcp/server && go build -o mcp-test-server.exe main.go)"
+fi
 
 echo "  OK Copied ${#COPIED[@]} file(s) to $BIN_DIR/"
 echo ""

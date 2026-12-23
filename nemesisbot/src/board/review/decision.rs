@@ -955,7 +955,8 @@ pub(crate) fn notify_selfheal_pending(
             stop_kind: "selfheal_pending",
             suggested_action: "auto_retry",
             hint: pending.hint.chars().take(400).collect(),
-            resume_entry: "review.retrigger".to_string(),
+            // BUG-20261219-005：恢复全自动（sweep/重放），诚实指自动通道——部分现场载体 Blocked，retrigger 不可用。
+            resume_entry: "网关重启启动重放 / sweep 周期自动重入".to_string(),
         },
     );
 }

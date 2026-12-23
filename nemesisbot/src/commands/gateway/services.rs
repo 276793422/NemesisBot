@@ -34,7 +34,8 @@ use tracing::{error, info, warn};
 // 消费方对称门控（裁剪验证补）：全部消费点（磁盘水位 / 合规联动循环 /
 // 基线循环 / 降级泵 / 看板资产扫描）都在 Step 15 的 health 门内（含标
 // 注「恒开」的降级泵亦在 health 块内）——health-off 裁剪态此导入失活。
-#[cfg(feature = "health")]
+// BUG-20261219-024：资产基址自愈循环（board+cluster 块）另有消费点——导入门并上该组合。
+#[cfg(any(feature = "health", all(feature = "board", feature = "cluster")))]
 use super::shutdown::{terminal_cancel_token, terminal_loop_tick};
 
 use super::GatewayCtx;
@@ -764,10 +765,10 @@ pub(crate) async fn init_services(
                             } else {
                                 "periodic"
                             };
-                            let raw = std::fs::read_to_string(&b_cfg_path)
-                                .ok()
-                                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                                .unwrap_or(serde_json::Value::Null);
+                            // BUG-20261221-028：read_config_string 剥 BOM
+                            //（裸读时记事本 BOM → Null → 基线配置静默丢；
+                            // 同函数 :859 read_from 漏斗臂同源纪律）。
+                            let raw = read_baseline_raw(&b_cfg_path);
                             #[cfg(feature = "sandbox")]
                             let probe: Option<
                                 Box<nemesis_security::baseline::SandboxProbe>,
@@ -1309,6 +1310,19 @@ pub(crate) async fn init_services(
         real_port,
         internal_cmd_rx,
     })
+}
+
+/// 读 config.json 原始 JSON 供 baseline 配置（read_config_string 剥 BOM；
+/// 坏文件 = Null 维持原降级语义）。BUG-20261221-028：裸读时记事本 BOM →
+/// Null → 基线配置静默丢，同函数 BehaviorBaselineConfig::read_from
+/// 漏斗臂同源纪律。cfg 同消费点（:660 all(security, compliance) 块——
+/// compliance 默认关，缺闸 = 默认构建 dead_code）。
+#[cfg(all(feature = "security", feature = "compliance"))]
+fn read_baseline_raw(config_path: &std::path::Path) -> serde_json::Value {
+    nemesis_utils::fsutil::read_config_string(config_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or(serde_json::Value::Null)
 }
 
 #[cfg(test)]

@@ -751,6 +751,13 @@ pub struct AgentLoop {
     /// so dashboard-added models and CLI `model set-tier` are picked up live,
     /// with no stale snapshot.
     config_path: parking_lot::RwLock<Option<std::path::PathBuf>>,
+    /// 会话独立配置 overlay 路径（项目会话独立配置分层装载批 3；`None` =
+    /// 单文件旧行为——主 loop / 记录 loop / executor 子进程不绑定）。项目
+    /// loop 装配点经 [`Self::set_config_overlay_path`] 绑定（先 overlay 后
+    /// config_path 或反序两序都安全——两序都触发 force 重发布，合并视图
+    /// 从当前两个路径现算）。文件缺席 = 合法态（惰性物化），与单文件行为
+    /// 同语义；盘上变化走既有内容闸双锚（主档 raw + overlay_raw）。
+    config_overlay_path: parking_lot::RwLock<Option<std::path::PathBuf>>,
     /// per-loop 附加隐藏表——自建 agent
     /// tool_policy（deny/hidden/allow 折算）的 loop 级供给闸输入。与 config
     /// `agents.hidden_tools` 在 [`Self::current_hidden_tools`] 单点合并，
@@ -1235,6 +1242,7 @@ impl AgentLoop {
             wip_journal: crate::wip_journal::WipJournal::default(),
             effort_overrides: parking_lot::RwLock::new(HashMap::new()),
             config_path: parking_lot::RwLock::new(None),
+            config_overlay_path: parking_lot::RwLock::new(None),
             extra_hidden_tools: parking_lot::RwLock::new(Vec::new()),
             exclusive_hidden_provider: parking_lot::RwLock::new(None),
             tool_policy_allow: parking_lot::RwLock::new(Vec::new()),

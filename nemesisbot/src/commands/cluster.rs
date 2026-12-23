@@ -450,6 +450,7 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
                         );
                         // REL-002：统一原子写入。写失败不再静默宣称成功（横扫
                         // 族 C 四轮，2026-11-06）——CLI 面用户意志写必须诚实。
+                        // BUG-20261221-030：写失败退码非 0（此前只诚实输出仍退 0）。
                         match nemesis_utils::write_file_atomic(
                             &cfg_path.to_string_lossy(),
                             serde_json::to_string_pretty(&cfg)
@@ -458,9 +459,18 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
                             0o600,
                         ) {
                             Ok(()) => println!("Configuration updated."),
-                            Err(e) => eprintln!("配置写盘失败：{e}（变更未落盘，请重试）"),
+                            Err(e) => {
+                                return Err(anyhow::anyhow!(
+                                    "配置写盘失败：{e}（变更未落盘，请重试）"
+                                ));
+                            }
                         }
                     }
+                } else {
+                    // BUG-20261221-030：文件存在但读/解析失败此前静默跳过（退码 0）。
+                    return Err(anyhow::anyhow!(
+                        "config.cluster.json 读取或解析失败（文件损坏或不可读），未做任何修改"
+                    ));
                 }
             } else {
                 println!("Config file not found. Run 'nemesisbot cluster init' first.");
@@ -598,7 +608,8 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
                     0,
                 ) {
                     Ok(()) => println!("Peer added: {} ({})", display_name, id),
-                    Err(e) => println!("  Failed to add peer: {}", e),
+                    // BUG-20261221-030：写失败退码非 0（此前只打印仍退 0）。
+                    Err(e) => return Err(anyhow::anyhow!("Failed to add peer: {}", e)),
                 }
             }
             Some(PeerAction::Remove { id }) => {
@@ -662,9 +673,12 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
                                     0o600,
                                 ) {
                                     Ok(()) => println!("  Peer {} removed.", id),
-                                    Err(e) => eprintln!(
-                                        "  peers.toml 写盘失败：{e}（变更未落盘，peer 实际仍在）"
-                                    ),
+                                    // BUG-20261221-030：写失败退码非 0（此前只诚实输出仍退 0）。
+                                    Err(e) => {
+                                        return Err(anyhow::anyhow!(
+                                            "peers.toml 写盘失败：{e}（变更未落盘，peer 实际仍在）"
+                                        ));
+                                    }
                                 }
                             } else {
                                 println!("  Peer {} not found.", id);
@@ -672,6 +686,11 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
                         } else {
                             println!("  Peer {} not found.", id);
                         }
+                    } else {
+                        // BUG-20261221-030：文件存在但读/解析失败此前静默跳过（退码 0）。
+                        return Err(anyhow::anyhow!(
+                            "peers.toml 读取或解析失败（文件损坏或缺少 [peers] 段）"
+                        ));
                     }
                 } else {
                     println!("  No peers file found.");
@@ -681,24 +700,31 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
                 println!("Enabling peer: {}", id);
                 let peers_path = common::cluster_dir(&home).join("peers.toml");
                 if peers_path.exists() {
-                    if let Ok(data) = std::fs::read_to_string(&peers_path) {
-                        match enable_peer_in_toml(&data, &id, true) {
-                            Ok(new_data) => {
-                                // REL-002：统一原子写入。写失败诚实报错（横扫
-                                // 族 C 四轮，2026-11-06）。
-                                match nemesis_utils::write_file_atomic(
-                                    &peers_path.to_string_lossy(),
-                                    new_data.as_bytes(),
-                                    0o600,
-                                ) {
-                                    Ok(()) => println!("  Peer {} enabled.", id),
-                                    Err(e) => eprintln!(
-                                        "  peers.toml 写盘失败：{e}（变更未落盘，实际仍为禁用）"
-                                    ),
+                    let data = std::fs::read_to_string(&peers_path).map_err(|e| {
+                        // BUG-20261221-030：读取失败此前静默跳过（退码 0）。
+                        anyhow::anyhow!("peers.toml 读取失败：{e}")
+                    })?;
+                    match enable_peer_in_toml(&data, &id, true) {
+                        Ok(new_data) => {
+                            // REL-002：统一原子写入。写失败诚实报错（横扫
+                            // 族 C 四轮，2026-11-06）。
+                            match nemesis_utils::write_file_atomic(
+                                &peers_path.to_string_lossy(),
+                                new_data.as_bytes(),
+                                0o600,
+                            ) {
+                                Ok(()) => println!("  Peer {} enabled.", id),
+                                // BUG-20261221-030：写失败退码非 0。
+                                Err(e) => {
+                                    return Err(anyhow::anyhow!(
+                                        "peers.toml 写盘失败：{e}（变更未落盘，实际仍为禁用）"
+                                    ));
                                 }
                             }
-                            Err(msg) => println!("  {}", msg),
                         }
+                        Err(PeerOpError::NotFound(msg)) => println!("  {}", msg),
+                        // BUG-20261221-030：文件完整性/写回失败退码非 0。
+                        Err(PeerOpError::Hard(msg)) => return Err(anyhow::anyhow!("{}", msg)),
                     }
                 } else {
                     println!("  No peers file found.");
@@ -708,24 +734,31 @@ pub async fn run(action: ClusterAction, local: bool) -> Result<()> {
                 println!("Disabling peer: {}", id);
                 let peers_path = common::cluster_dir(&home).join("peers.toml");
                 if peers_path.exists() {
-                    if let Ok(data) = std::fs::read_to_string(&peers_path) {
-                        match enable_peer_in_toml(&data, &id, false) {
-                            Ok(new_data) => {
-                                // REL-002：统一原子写入。写失败诚实报错（横扫
-                                // 族 C 四轮，2026-11-06）。
-                                match nemesis_utils::write_file_atomic(
-                                    &peers_path.to_string_lossy(),
-                                    new_data.as_bytes(),
-                                    0o600,
-                                ) {
-                                    Ok(()) => println!("  Peer {} disabled.", id),
-                                    Err(e) => eprintln!(
-                                        "  peers.toml 写盘失败：{e}（变更未落盘，实际仍为启用）"
-                                    ),
+                    let data = std::fs::read_to_string(&peers_path).map_err(|e| {
+                        // BUG-20261221-030：读取失败此前静默跳过（退码 0）。
+                        anyhow::anyhow!("peers.toml 读取失败：{e}")
+                    })?;
+                    match enable_peer_in_toml(&data, &id, false) {
+                        Ok(new_data) => {
+                            // REL-002：统一原子写入。写失败诚实报错（横扫
+                            // 族 C 四轮，2026-11-06）。
+                            match nemesis_utils::write_file_atomic(
+                                &peers_path.to_string_lossy(),
+                                new_data.as_bytes(),
+                                0o600,
+                            ) {
+                                Ok(()) => println!("  Peer {} disabled.", id),
+                                // BUG-20261221-030：写失败退码非 0。
+                                Err(e) => {
+                                    return Err(anyhow::anyhow!(
+                                        "peers.toml 写盘失败：{e}（变更未落盘，实际仍为启用）"
+                                    ));
                                 }
                             }
-                            Err(msg) => println!("  {}", msg),
                         }
+                        Err(PeerOpError::NotFound(msg)) => println!("  {}", msg),
+                        // BUG-20261221-030：文件完整性/写回失败退码非 0。
+                        Err(PeerOpError::Hard(msg)) => return Err(anyhow::anyhow!("{}", msg)),
                     }
                 } else {
                     println!("  No peers file found.");
@@ -1706,9 +1739,20 @@ fn run_firewall(action: FirewallAction) -> Result<()> {
     Ok(())
 }
 
+/// netsh spawn 单一出口（BUG-20261223-025）：release 镜像是 windows 子系统
+/// （无 console），console 子进程默认各自新分配可见控制台窗口。
+#[cfg(target_os = "windows")]
+fn netsh_cmd() -> std::process::Command {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("netsh");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
 #[cfg(target_os = "windows")]
 fn firewall_add_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
-    let udp_result = std::process::Command::new("netsh")
+    let udp_result = netsh_cmd()
         .args([
             "advfirewall",
             "firewall",
@@ -1730,7 +1774,7 @@ fn firewall_add_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
     }
     println!("  UDP rule added: NemesisBot Discovery (port {})", udp_port);
 
-    let tcp_result = std::process::Command::new("netsh")
+    let tcp_result = netsh_cmd()
         .args([
             "advfirewall",
             "firewall",
@@ -1756,7 +1800,7 @@ fn firewall_add_rules(udp_port: u16, tcp_port: u16) -> Result<()> {
 
 #[cfg(target_os = "windows")]
 fn firewall_remove_rules(_udp_port: u16, _tcp_port: u16) -> Result<()> {
-    let udp_result = std::process::Command::new("netsh")
+    let udp_result = netsh_cmd()
         .args([
             "advfirewall",
             "firewall",
@@ -1771,7 +1815,7 @@ fn firewall_remove_rules(_udp_port: u16, _tcp_port: u16) -> Result<()> {
         println!("  UDP rule not found or already removed");
     }
 
-    let tcp_result = std::process::Command::new("netsh")
+    let tcp_result = netsh_cmd()
         .args([
             "advfirewall",
             "firewall",
@@ -2368,6 +2412,14 @@ fn mask_token(token: &str) -> String {
     format!("{}****{}", &token[..end], &token[start..])
 }
 
+/// BUG-20261221-030：peers 开关操作错误二分——NotFound=实体未命中（无状态
+/// 变更，保持提示+退码 0）；Hard=文件完整性/写回失败（操作已尝试，退码非 0）。
+#[derive(Debug)]
+enum PeerOpError {
+    NotFound(String),
+    Hard(String),
+}
+
 /// Enable or disable a specific peer in peers.toml using proper TOML parsing.
 ///
 /// Uses the `toml` crate to parse the TOML document, locates the peer section
@@ -2380,18 +2432,23 @@ fn mask_token(token: &str) -> String {
 /// * `enabled` - Whether to enable (true) or disable (false) the peer
 ///
 /// # Returns
-/// The modified TOML content, or an error message string.
-fn enable_peer_in_toml(toml_content: &str, addr: &str, enabled: bool) -> Result<String, String> {
+/// The modified TOML content, or a [`PeerOpError`] distinguishing entity-miss
+/// (NotFound) from file-integrity failures (Hard).
+fn enable_peer_in_toml(
+    toml_content: &str,
+    addr: &str,
+    enabled: bool,
+) -> Result<String, PeerOpError> {
     let mut doc: toml::Value = toml_content
         .parse::<toml::Value>()
-        .map_err(|e| format!("Failed to parse peers.toml: {}", e))?;
+        .map_err(|e| PeerOpError::Hard(format!("Failed to parse peers.toml: {}", e)))?;
 
     // Navigate to [peers] section
     let peers = doc
         .as_table_mut()
         .and_then(|t| t.get_mut("peers"))
         .and_then(|v| v.as_table_mut())
-        .ok_or_else(|| "No [peers] section found in peers.toml".to_string())?;
+        .ok_or_else(|| PeerOpError::Hard("No [peers] section found in peers.toml".to_string()))?;
 
     // Search for the peer with matching address.
     // The peer key is the sanitized address (dots, colons, hyphens → underscores).
@@ -2412,7 +2469,9 @@ fn enable_peer_in_toml(toml_content: &str, addr: &str, enabled: bool) -> Result<
                 break;
             }
         }
-        found.ok_or_else(|| format!("Peer {} not found in peers.toml", addr))?
+        found.ok_or_else(|| {
+            PeerOpError::NotFound(format!("Peer {} not found in peers.toml", addr))
+        })?
     };
 
     // Set the enabled field on the found peer
@@ -2421,7 +2480,8 @@ fn enable_peer_in_toml(toml_content: &str, addr: &str, enabled: bool) -> Result<
     }
 
     // Serialize back to TOML, preserving human-readable formatting
-    toml::to_string_pretty(&doc).map_err(|e| format!("Failed to serialize peers.toml: {}", e))
+    toml::to_string_pretty(&doc)
+        .map_err(|e| PeerOpError::Hard(format!("Failed to serialize peers.toml: {}", e)))
 }
 
 #[cfg(test)]

@@ -1596,3 +1596,237 @@ fn test_delete_chat_log_flat_session_unchanged() {
         "无锚会话不得物化树内位"
     );
 }
+
+/// BUG-20261219-030 回归：平面会话硬删，四族平面侧车随删——busy 指令队列
+/// `.iqueue` / 通告 stash `.notices`（含 `.taking` 崩溃残留）/ wip 中断
+/// 现场 `logs/wip/{safe}.jsonl` / replay 台账 `{safe}.replay.jsonl`。旧实现
+/// 的级联面集合早于这三族上线：硬删后它们永久滞留平面位（无 TTL、无
+/// 清扫臂），同键重建的会话经 lenient 双读继承前任的排队与中断现场，
+/// 且残留把新会话钉死在全局平面档。
+#[test]
+fn test_delete_chat_log_removes_flat_sidecars() {
+    let key = dispatch_unique_key("hard-del-sidecars");
+    let flat_jsonl = flat_log_path(&key);
+    std::fs::create_dir_all(flat_jsonl.parent().unwrap()).unwrap();
+    std::fs::write(&flat_jsonl, "{\"role\":\"user\"}").unwrap();
+    std::fs::write(meta_path(&key), r#"{"title":"flat"}"#).unwrap();
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(&key);
+    // `.taking` 残留 = 追加后缀不换扩展（mirror_take_raw 同公式）。
+    fn with_suffix(p: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+        let mut os = p.as_os_str().to_os_string();
+        os.push(suffix);
+        std::path::PathBuf::from(os)
+    }
+    let iqueue = flat_iqueue_path(&key);
+    let notices = flat_notices_path(&key);
+    let paths = [
+        iqueue.clone(),
+        with_suffix(&iqueue, ".taking"),
+        with_suffix(&iqueue, ".mirror.tmp"),
+        notices.clone(),
+        with_suffix(&notices, ".taking"),
+        with_suffix(&notices, ".mirror.tmp"),
+        singleton()
+            .workspace()
+            .join("logs")
+            .join("wip")
+            .join(format!("{safe}.jsonl")),
+        singleton()
+            .boundary_events_dir()
+            .join(format!("{safe}.replay.jsonl")),
+    ];
+    for p in &paths {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "{}\n").unwrap();
+    }
+
+    crate::chat_log::delete_chat_log(&key);
+
+    let left: Vec<&std::path::Path> = paths
+        .iter()
+        .map(std::path::PathBuf::as_path)
+        .filter(|p| p.exists())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "BUG-20261219-030：四族平面侧车随硬删级联清，滞留: {left:?}"
+    );
+    // 幂等：再删一次不炸不建。
+    crate::chat_log::delete_chat_log(&key);
+    assert!(paths.iter().all(|p| !p.exists()));
+}
+
+/// BUG-20261220-001：clear 级联 wip / replay ledger / todo（平面形态）。
+/// 此前 clear 只截 jsonl + boundary：wip 滞留 = 同键首轮 consume_previous
+/// 注入前任「中断现场」；replay 台账滞留 = 已清对话的注入内容（摘要 /
+/// 记忆注入正文）仍列在 Logs 面可读；/clear 与 chat.clear 入口连 todo
+/// 也不清（sessions.clear 在 web 层单独清，三入口级联面不一致）。
+#[test]
+fn test_clear_chat_log_cascades_wip_replay_todo_flat() {
+    let key = dispatch_unique_key("clear-sidecars");
+    let flat_jsonl = flat_log_path(&key);
+    std::fs::create_dir_all(flat_jsonl.parent().unwrap()).unwrap();
+    std::fs::write(&flat_jsonl, "{\"role\":\"user\"}\n").unwrap();
+    let ws = singleton().workspace();
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(&key);
+    let wip = ws.join("logs").join("wip").join(format!("{safe}.jsonl"));
+    let replay = singleton()
+        .boundary_events_dir()
+        .join(format!("{safe}.replay.jsonl"));
+    let todo = nemesis_path::session_todo_file_in_workspace(&ws, &key);
+    std::fs::create_dir_all(wip.parent().unwrap()).unwrap();
+    // 合法 WipEvent 行（垃圾行 render 空 = consume_previous false，测不到注入窗口）。
+    std::fs::write(&wip, "{\"t\":\"text\",\"ts\":1,\"text\":\"前任现场\"}\n").unwrap();
+    std::fs::create_dir_all(replay.parent().unwrap()).unwrap();
+    std::fs::write(&replay, "{\"kind\":\"request_projection\"}\n").unwrap();
+    std::fs::create_dir_all(todo.parent().unwrap()).unwrap();
+    std::fs::write(&todo, "{\"items\":[]}").unwrap();
+    // 缺陷窗口实证：前任现场可被消费。
+    assert!(crate::wip_journal::WipJournal::default().consume_previous(&ws, &key));
+
+    clear_chat_log(&key).unwrap();
+
+    let (rows, _, _, _) = read_chat_log(&key, 10, None);
+    assert!(rows.is_empty(), "jsonl 截空（clear 主语义不变）");
+    assert!(!wip.exists(), "BUG-20261220-001：wip 现场随清空级联");
+    assert!(
+        !replay.exists() && crate::replay::load_projection_records(&key).is_empty(),
+        "BUG-20261220-001：replay 台账随清空级联"
+    );
+    assert!(!todo.exists(), "BUG-20261220-001：todo 随清空级联");
+    // 级联后注入闸：同键下轮不再注入前任现场。
+    assert!(!crate::wip_journal::WipJournal::default().consume_previous(&ws, &key));
+    delete_chat_log(&key);
+}
+
+/// BUG-20261220-001 同族（typed 树形态）：树内 wip/replay/todo 随清空级联。
+#[test]
+fn test_clear_chat_log_cascades_wip_replay_todo_typed() {
+    let key = dispatch_unique_key("clear-typed-sidecars");
+    let raw = format!(
+        "{}clear-typed",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let mut hid = String::new();
+    for b in raw.bytes() {
+        hid.push_str(&format!("{b:02x}"));
+        if hid.chars().count() >= 32 {
+            break;
+        }
+    }
+    hid.truncate(32);
+    write_dispatch_meta(&key, Some(&hid), Some("chat"));
+    let home = singleton()
+        .workspace()
+        .join("agents")
+        .join("chat")
+        .join(&hid)
+        .join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let jsonl = home.join(crate::chat_log::home_files::CHAT_LOG);
+    let wip = home.join(crate::chat_log::home_files::WIP);
+    let replay = home.join(crate::chat_log::home_files::REPLAY);
+    let todo = home.join(crate::chat_log::home_files::TODO);
+    std::fs::write(&jsonl, "{\"role\":\"user\"}\n").unwrap();
+    std::fs::write(&wip, "{\"t\":\"text\",\"ts\":1,\"text\":\"前任现场\"}\n").unwrap();
+    std::fs::write(&replay, "{\"kind\":\"request_projection\"}\n").unwrap();
+    std::fs::write(&todo, "{\"items\":[]}").unwrap();
+    let ws = singleton().workspace();
+    assert!(crate::wip_journal::WipJournal::default().consume_previous(&ws, &key));
+
+    clear_chat_log(&key).unwrap();
+
+    let (rows, _, _, _) = read_chat_log(&key, 10, None);
+    assert!(rows.is_empty());
+    assert!(!wip.exists() && !replay.exists() && !todo.exists());
+    assert!(crate::replay::load_projection_records(&key).is_empty());
+    assert!(!crate::wip_journal::WipJournal::default().consume_previous(&ws, &key));
+    delete_chat_log(&key);
+}
+
+/// BUG-20261220-001（早退臂）：jsonl 缺席（零历史幂等）不清空主语义，
+/// 但异常路径滞留的副产物（wip/replay/todo 平面残留）照清——残留不清
+/// 则同键下轮注入前任中断现场。
+#[test]
+fn test_clear_chat_log_cascades_sidecars_even_without_jsonl() {
+    let key = dispatch_unique_key("clear-nolog");
+    assert!(!chat_log_exists(&key));
+    let ws = singleton().workspace();
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(&key);
+    let wip = ws.join("logs").join("wip").join(format!("{safe}.jsonl"));
+    let replay = singleton()
+        .boundary_events_dir()
+        .join(format!("{safe}.replay.jsonl"));
+    let todo = nemesis_path::session_todo_file_in_workspace(&ws, &key);
+    for p in [&wip, &replay, &todo] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "{}").unwrap();
+    }
+
+    clear_chat_log(&key).unwrap();
+
+    assert!(
+        [wip, replay, todo].iter().all(|p| !p.exists()),
+        "BUG-20261220-001：零历史清空也清副产物残留"
+    );
+    delete_chat_log(&key);
+}
+
+/// BUG-20261220-001 配套断言：清空不动 A3 两族（busy 指令队列 / 通告
+/// stash 属未投递面，clear 语义 = 会话保留，排队照常投递）。
+#[test]
+fn test_clear_chat_log_keeps_a3_queues() {
+    let key = dispatch_unique_key("clear-a3keep");
+    let msg = nemesis_types::channel::InboundMessage::user_ingress("rpc", "s", "c1", "排队指令");
+    crate::chat_log::restore_instruction_queue(&key, std::slice::from_ref(&msg));
+    assert_eq!(crate::chat_log::read_instruction_queue(&key).len(), 1);
+    // 早退臂（jsonl 缺席）：clear 不动 A3。
+    clear_chat_log(&key).unwrap();
+    assert_eq!(crate::chat_log::read_instruction_queue(&key).len(), 1);
+    // 主路径（jsonl 在场）：同样不动 A3。
+    append_chat_log(&key, "user", "row");
+    clear_chat_log(&key).unwrap();
+    let (rows, _, _, _) = read_chat_log(&key, 10, None);
+    assert!(rows.is_empty());
+    assert_eq!(crate::chat_log::read_instruction_queue(&key).len(), 1);
+    delete_chat_log(&key);
+}
+
+/// BUG-20261220-002：硬删补齐会话错误记录级联——软删/purge 臂自
+/// BUG-20261215-013 起按 sid/trace_id 过滤本会话 episode 行（含全量对话
+/// 快照），硬删（不可恢复语义更强）此前漏级联，报文滞留到写满才轮转。
+/// 他会话行必须留存（单会话级联不误伤）；清空（clear）刻意不级联。
+#[test]
+fn test_delete_chat_log_forgets_session_error_episodes() {
+    let key = dispatch_unique_key("delete-sep");
+    let ws = singleton().workspace();
+    let dir = crate::r#loop::session_error_recorder::dir_for(&ws);
+    std::fs::create_dir_all(&dir).unwrap();
+    let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+    // occurrence 行（sid 精确等值）+ outcome 行（trace_id 内嵌键）+
+    // 他会话行（留存对照）。
+    let row_occ =
+        format!("{{\"sid\":\"{key}\",\"trace_id\":\"{key}-1737\",\"class\":\"timeout\"}}");
+    let row_out = format!("{{\"trace_id\":\"{key}-1737\",\"outcome\":\"terminal\"}}");
+    let row_other = "{\"sid\":\"other-session\",\"trace_id\":\"other-session-1\"}";
+    std::fs::write(
+        dir.join(format!("{day}.jsonl")),
+        format!("{row_occ}\n{row_out}\n{row_other}\n"),
+    )
+    .unwrap();
+
+    delete_chat_log(&key);
+
+    let kept = std::fs::read_to_string(dir.join(format!("{day}.jsonl"))).unwrap_or_default();
+    assert!(
+        !kept.contains(&key),
+        "BUG-20261220-002：本会话 episode 行（sid + trace_id 两形态）随硬删级联"
+    );
+    assert!(
+        kept.contains("other-session"),
+        "BUG-20261220-002：他会话行留存（单会话级联不误伤）"
+    );
+}

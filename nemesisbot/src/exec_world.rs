@@ -247,6 +247,7 @@ pub fn build_executor_channel_with_extra_roots(
     extra_roots: Vec<std::path::PathBuf>,
     protect_log_tree_child: bool,
     knowledge: Option<&std::sync::Arc<nemesis_agent::knowledge::KnowledgeHandle>>,
+    protect_overlay_config_child: Option<std::path::PathBuf>,
 ) -> anyhow::Result<Option<Arc<nemesis_agent::ExecutorChannel>>> {
     // #2 安全分级（W2，2026-11-20）：enabled 走 raw resolver（键缺席 →
     // 档位缺省，strict 开）。**不走 ConfigHandle typed 读**：typed
@@ -817,6 +818,7 @@ pub fn build_executor_channel_with_extra_roots(
                 .with_restrict_child(restrict_child)
                 .with_protect_log_tree_child(protect_log_tree_child)
                 .with_protect_config_tree_child(protect_log_tree_child)
+                .with_protect_overlay_config_child(protect_overlay_config_child.clone())
                 .with_deny_patterns(deny_patterns_child.clone())
                 .with_knowledge_config_path(knowledge_config_path.clone());
             // #32 可验证凭据（feature=security 注入；None = 显式关 → 不设
@@ -886,6 +888,7 @@ pub fn build_executor_channel_with_extra_roots(
         .with_restrict_child(restrict_child)
         .with_protect_log_tree_child(protect_log_tree_child)
         .with_protect_config_tree_child(protect_log_tree_child)
+        .with_protect_overlay_config_child(protect_overlay_config_child)
         .with_deny_patterns(deny_patterns_child)
         .with_knowledge_config_path(knowledge_config_path)
         // Windows 盒缺位时的 ACL 降级选型钩子（其余平台不注入，
@@ -1067,6 +1070,9 @@ mod world {
             fence_extra_roots,
             true,
             knowledge,
+            // 工作流引擎车道无会话独立配置 overlay 面（workflow world 无
+            // agent home 语义）——恒 None，子进程字节不变。
+            None,
         )?;
         Ok(channel.map(|channel| {
             Arc::new(ExecutorWorld {

@@ -1244,8 +1244,14 @@ impl VoiceHandler {
             let config_path = dir.join("config.toml");
             if !config_path.exists() {
                 let default_config = nemesis_voice::bootstrap::default_config_toml();
-                std::fs::write(&config_path, default_config)
-                    .map_err(|e| format!("failed to write config: {}", e))?;
+                // BUG-20261221-025：种子落盘走原子写——半截 config.toml 被
+                // !exists 守卫永久钉死（此后永不重播种），语音自举带伤运行。
+                nemesis_utils::write_file_atomic(
+                    &config_path.to_string_lossy(),
+                    default_config.as_bytes(),
+                    0o600,
+                )
+                .map_err(|e| format!("failed to write config: {}", e))?;
             }
 
             hub.publish(

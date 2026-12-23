@@ -3090,6 +3090,85 @@ async fn test_download_file_capped_parallel_stall_gate() {
     assert!(!dest.exists(), "失败不留预分配半成品");
 }
 
+#[tokio::test]
+async fn test_download_file_capped_parallel_over_delivery_intercepted() {
+    // BUG-20261219-004：段响应 206 谎报 Content-Length 超发（请求 1024 字节
+    // 实发 5000）——实收兜底闸必须越界拦截（段失败重试），超发字节不落盘。
+    // 修复前：5000 字节全量写盘 → short read 5000/1024 假失败（超发字节
+    // 覆写邻居段区域且不被终量核对发现）。
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _handle = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = match tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let range = req
+                    .lines()
+                    .find(|l| l.to_lowercase().starts_with("range:"))
+                    .and_then(|l| l.split(':').nth(1))
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let spec = range.strip_prefix("bytes=").unwrap_or("");
+                let Some((a, b)) = spec.split_once('-') else {
+                    return;
+                };
+                let start: u64 = a.trim().parse().unwrap_or(0);
+                let end = if b.trim().is_empty() {
+                    0
+                } else {
+                    b.trim().parse::<u64>().unwrap_or(0)
+                };
+                let want = (end - start + 1) as usize;
+                if want == 1 {
+                    // 探针（bytes=0-0）：诚实 1 字节 + 谎报总长 1024，
+                    // 让下载进入分段路径。
+                    let head = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1024\r\nContent-Length: 1\r\nConnection: close\r\n\r\n";
+                    if stream.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = stream.write_all(&[0u8]).await;
+                    return;
+                }
+                // 段请求：头谎报 Content-Length 并超发 5000 字节（> want）。
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/1024\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = stream.write_all(&vec![0xABu8; 5000]).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("over.bin");
+    let dest_str = dest.to_str().unwrap().to_string();
+
+    let pool = ConnectionPool::with_defaults();
+    let err = pool
+        .download_file_capped_parallel(
+            &format!("http://127.0.0.1:{port}/file.bin"),
+            &dest_str,
+            1 << 20,
+            1024,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("over-delivery"), "超发拦截信息: {err}");
+    assert!(!dest.exists(), "失败不留半成品");
+}
+
 /// 诊断缝（#[ignore]——默认不进 CI/本地套件）：真网 GitHub 大文件分片
 /// 下载，失败时打出逐段真实错误（宿主 vtable -3 掩蔽了细节，2026-12-11
 /// jadx 三次三形态失败无从定位）。手动跑：cargo test -p nemesis-http-pool

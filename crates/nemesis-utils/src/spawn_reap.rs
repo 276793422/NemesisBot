@@ -18,6 +18,8 @@
 //! 断言（收尸验证 / 残留清查）。
 //!
 //! 消费方：`nemesis-auth::oauth::open_browser_impl`（三平台浏览器唤起）+
+//! `nemesisbot::commands::gateway::display::open_browser`（托盘/插件窗回落的
+//! 浏览器唤起，BUG-20261219-012 补齐——087 横扫漏网的同族第三面）+
 //! `nemesis-web::handlers::shell_open`（目录/文件/关联程序打开，该文件的
 //! 同名本地包装退化为转发）。
 

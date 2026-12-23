@@ -224,13 +224,26 @@ async fn assemble_coverage_arms_capture_off_board_db_failure_and_relay_gate() {
     std::fs::write(th.home.join("config.json"), cfg.to_string()).unwrap();
     // ② board store 打开失败臂：把 board.db 位置摆成目录 → rusqlite 拒开
     //    → warn + board_store=None（不阻断装配）。
-    let board_dir = th.home.join("workspace").join("board").join("board.db");
-    std::fs::create_dir_all(&board_dir).unwrap();
+    //    BUG-20261219-022：board 闸（裁剪配置下该臂随 feature 退出）。
+    #[cfg(feature = "board")]
+    {
+        let board_dir = th.home.join("workspace").join("board").join("board.db");
+        std::fs::create_dir_all(&board_dir).unwrap();
+    }
 
+    // BUG-20261219-022：board 关时无断言面，只验装配不 panic（绑定随闸免空变量）。
+    #[cfg(feature = "board")]
     let ctx: GatewayCtx = GatewayCtx::assemble(false, false, false, &[])
         .await
         .expect("assemble ok")
         .expect("非 relay 必返 Some");
+    #[cfg(not(feature = "board"))]
+    GatewayCtx::assemble(false, false, false, &[])
+        .await
+        .expect("assemble ok")
+        .expect("非 relay 必返 Some");
+    // BUG-20261219-022：board 闸（同上）。
+    #[cfg(feature = "board")]
     assert!(
         ctx.board_store.is_none(),
         "board.db 被目录占据时 store 必须诚实缺席"
@@ -248,6 +261,8 @@ async fn assemble_coverage_arms_capture_off_board_db_failure_and_relay_gate() {
 /// config.quic.json 缺席 → relay 段解析回落默认（token 空）→ 与
 /// `--relay` 同款 fail-closed 拒绝启动（不 bind 任何端口）。
 /// 解耦：断言随错误文案迁移（roaming.relay.token → quic.json relay.token）。
+// BUG-20261219-022：--quic-relay 解析面在 nemesis-cluster，随 cluster 闸（裁剪配置装配面诚实报「cluster 未编译」，fail-closed 语义由 cluster 腿钉）。
+#[cfg(feature = "cluster")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn assemble_quic_relay_early_exit_fails_closed_on_empty_token() {
     let th = ctx_env();
@@ -263,6 +278,8 @@ async fn assemble_quic_relay_early_exit_fails_closed_on_empty_token() {
 /// 三键老形态 + quic.json 缺席 → assemble 后 quic.json 在场且三键迁入。
 /// 钉住「assemble 必须做迁移」语义面：客户端消费面 `Cluster::setup_roaming`
 /// 读 config.quic.json，迁移缺失会让老配置用户静默回落 n0 公共中继。
+// BUG-20261219-022：QUIC 键迁移解析面在 nemesis-cluster，随 cluster 闸。
+#[cfg(feature = "cluster")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn assemble_migrates_legacy_quic_keys_to_config_quic_json() {
     let th = ctx_env();
@@ -416,6 +433,8 @@ async fn w5_init_web_bridge_server_token_empty_takes_else_arm() {
 
 /// enabled cluster（rpc_port>0）+ bridge.server.token → hub 身份 sink +
 /// 桥帧 RPC 枢纽 + 成员表快照三件套装配（init_web 的 hub 侧深水臂）。
+// BUG-20261219-022：cluster 依赖用例随 cluster feature 闸（裁剪配置下测试目标可编译）。
+#[cfg(feature = "cluster")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn w5_init_web_bridge_hub_rpc_hub_assembly_with_enabled_cluster() {
     let th = ctx_env();

@@ -149,6 +149,40 @@ impl FileEpisodicStore {
         self.data_dir.join(format!("{safe_name}.jsonl"))
     }
 
+    /// 读会话文件 → (按时间排序的 episodes, 解析失败行留档)。文件不存在 =
+    /// 空会话；读取失败（IO 错误）= Err。
+    async fn read_session(&self, session_key: &str) -> Result<(Vec<Episode>, Vec<String>), String> {
+        let path = self.session_file(session_key);
+        if !path.exists() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let bytes = fs::read(&path)
+            .await
+            .map_err(|e| format!("Failed to read session file: {e}"))?;
+        // 逐行解码（BUG-20261222-006）：撕裂尾劈中多字节字符只损失该行。
+        let (lines, invalid) = nemesis_utils::file::decode_jsonl_lines(&bytes);
+        if invalid > 0 {
+            tracing::warn!(
+                path = %path.display(),
+                invalid,
+                "[EpisodicStore] session file has non-UTF-8 lines (kept on disk, skipped)"
+            );
+        }
+
+        let mut episodes = Vec::new();
+        let mut kept = Vec::new();
+        for line in &lines {
+            match serde_json::from_str::<Episode>(line) {
+                Ok(ep) => episodes.push(ep),
+                // 留档返回（BUG-20261222-005）：重写路径把解析失败行写回磁盘。
+                Err(_) => kept.push(line.clone()),
+            }
+        }
+        episodes.sort_by_key(|e| e.timestamp);
+        Ok((episodes, kept))
+    }
+
     /// `delete_session` 的无锁内核：供已持 `io_lock` 的调用方
     ///（`delete_by_id` / `cleanup`）内部复用——tokio Mutex 不可重入，
     /// 锁内再锁即死锁。
@@ -158,11 +192,8 @@ impl FileEpisodicStore {
             return Ok(0);
         }
 
-        let data = fs::read_to_string(&path)
-            .await
-            .map_err(|e| format!("Failed to read session file: {e}"))?;
-
-        let count = data.lines().filter(|l| !l.trim().is_empty()).count();
+        let (episodes, kept) = self.read_session(session_key).await?;
+        let count = episodes.len() + kept.len();
 
         fs::remove_file(&path)
             .await
@@ -184,12 +215,19 @@ impl EpisodicStore for FileEpisodicStore {
             .map_err(|e| format!("Failed to create episodic dir: {e}"))?;
 
         let path = self.session_file(&episode.session_key);
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await
-            .map_err(|e| format!("Failed to open episode file: {e}"))?;
+        // 撕裂尾修复（BUG-20261222-006）：append 前补齐上次写失败/崩溃留下的
+        // 无换行尾巴，否则本条直接拼接其后成同一行、两条逐行解析全丢。
+        // 句柄 read+append 并申请（append 句柄在 Windows 上无读权限）。
+        let mut file = {
+            let mut std_file = std::fs::OpenOptions::new()
+                .read(true)
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|e| format!("Failed to open episode file: {e}"))?;
+            let _ = nemesis_utils::file::repair_torn_tail(&mut std_file);
+            fs::File::from_std(std_file)
+        };
 
         let mut line = serde_json::to_string(&episode)
             .map_err(|e| format!("Failed to serialize episode: {e}"))?;
@@ -207,23 +245,9 @@ impl EpisodicStore for FileEpisodicStore {
     }
 
     async fn get_session(&self, session_key: &str) -> Result<Vec<Episode>, String> {
-        let path = self.session_file(session_key);
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-
-        let data = fs::read_to_string(&path)
+        self.read_session(session_key)
             .await
-            .map_err(|e| format!("Failed to read session file: {e}"))?;
-
-        let mut episodes: Vec<Episode> = data
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
-
-        episodes.sort_by_key(|e| e.timestamp);
-        Ok(episodes)
+            .map(|(episodes, _kept)| episodes)
     }
 
     async fn delete_session(&self, session_key: &str) -> Result<usize, String> {
@@ -240,7 +264,7 @@ impl EpisodicStore for FileEpisodicStore {
         let _io = self.io_lock.lock().await;
         let sessions = self.list_sessions().await?;
         for session_key in &sessions {
-            let episodes = self.get_session(session_key).await?;
+            let (episodes, kept) = self.read_session(session_key).await?;
             let mut remaining = Vec::new();
             let mut found = false;
             for ep in &episodes {
@@ -251,12 +275,18 @@ impl EpisodicStore for FileEpisodicStore {
                 }
             }
             if found {
-                if remaining.is_empty() {
+                if remaining.is_empty() && kept.is_empty() {
                     // 已持锁：走无锁内核（delete_session 外部入口会重入死锁）。
                     self.delete_session_inner(session_key).await?;
                 } else {
                     let path = self.session_file(session_key);
                     let mut out = String::new();
+                    // 留档行先行写回（BUG-20261222-005）：改写只作用于解析出的
+                    // 条目，解析失败行不因同会话删除从磁盘消失。
+                    for line in &kept {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
                     for ep in &remaining {
                         out.push_str(&serde_json::to_string(ep).unwrap_or_default());
                         out.push('\n');
@@ -348,7 +378,7 @@ impl EpisodicStore for FileEpisodicStore {
         let mut total_removed = 0;
 
         for session_key in &sessions {
-            let episodes = self.get_session(session_key).await?;
+            let (episodes, kept) = self.read_session(session_key).await?;
             let mut remaining = Vec::new();
             for ep in &episodes {
                 if ep.timestamp > cutoff {
@@ -359,20 +389,25 @@ impl EpisodicStore for FileEpisodicStore {
             let removed = episodes.len() - remaining.len();
             if removed > 0 {
                 total_removed += removed;
-                if remaining.is_empty() {
+                if remaining.is_empty() && kept.is_empty() {
                     // Delete the whole session file
                     // 已持锁：走无锁内核（delete_session 外部入口会重入死锁）。
                     self.delete_session_inner(session_key).await?;
                 } else {
                     // Rewrite the session file with remaining episodes
                     let path = self.session_file(session_key);
-                    let mut lines = Vec::new();
+                    let mut content = String::new();
+                    // 留档行先行写回（BUG-20261222-005，同 delete_by_id）。
+                    for line in &kept {
+                        content.push_str(line);
+                        content.push('\n');
+                    }
                     for ep in &remaining {
                         let line = serde_json::to_string(ep)
                             .map_err(|e| format!("Failed to serialize episode: {e}"))?;
-                        lines.push(line);
+                        content.push_str(&line);
+                        content.push('\n');
                     }
-                    let content = lines.join("\n") + "\n";
                     // 原子重写（同 delete_by_id，
                     // 同族漏修兄弟）。
                     nemesis_utils::file::write_file_atomic(

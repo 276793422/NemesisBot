@@ -1352,9 +1352,17 @@ impl SecurityPlugin {
                 .cloned()
                 .unwrap_or_default(),
         };
-        let (allowed, err, approval_id) = self
-            .auditor
-            .request_permission_tracked(&req, Some(&approval_ctx));
+        // BUG-20261220-011：一次调用携带多条路径（multiedit 的
+        // `edits[].path`）时，按路径匹配的规则/审批记忆必须看见批内每
+        // 一条——其余路径交 auditor 逐条评估（主 target 仍是首个，见
+        // BUG-20261028-118）。第四返回值 = 判定归因到非主 target 路径时
+        // 的那条路径，拦截审计/告警按它归因。
+        let (allowed, err, approval_id, eff_target) =
+            self.auditor.request_permission_tracked_batch(
+                &req,
+                Some(&approval_ctx),
+                &crate::types::extract_secondary_targets(&invocation.tool_name, &invocation.args),
+            );
         // 审批引用出槽：仅交互审批批准臂 Some（见 request_permission_tracked
         // 契约）；直通/规则表/免打扰/拒绝全 None，槽保持空。
         approval_slot.set(approval_id);
@@ -1369,17 +1377,31 @@ impl SecurityPlugin {
             let is_ask_surface = err
                 .as_deref()
                 .is_some_and(|e| e.contains("approval required"));
+            // BUG-20261220-011：判定归因到批内其余路径时，拦截审计按该
+            // 路径归因；告警归因轨只在回落到主 target 的工具上跟着换
+            // （技能/插件族取「该禁谁」，不随路径变）。
+            let (audit_target, alert_attribution) = match eff_target.as_deref() {
+                Some(p) => (
+                    p.to_string(),
+                    if alert_target == target {
+                        p.to_string()
+                    } else {
+                        alert_target.clone()
+                    },
+                ),
+                None => (target.clone(), alert_target.clone()),
+            };
             self.log_audit_event(
                 "denied",
                 &op_type.to_string(),
                 &invocation.user,
                 &invocation.source,
-                &target,
+                &audit_target,
                 &get_danger_level(op_type).to_string(),
                 err.as_deref().unwrap_or("denied by policy"),
                 "abac",
                 &invocation.tool_name,
-                &alert_target,
+                &alert_attribution,
                 &alert_session,
                 is_ask_surface.then_some("warn"),
             );
@@ -2134,5 +2156,7 @@ impl SecurityPlugin {
 
 #[cfg(all(test, feature = "scanner"))]
 mod cov_tests;
+#[cfg(test)]
+mod multiedit_tests;
 #[cfg(test)]
 mod tests;

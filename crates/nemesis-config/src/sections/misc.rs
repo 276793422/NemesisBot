@@ -378,12 +378,15 @@ impl Default for WorkflowRuntimeConfig {
     }
 }
 
-/// 日志十八族 TTL 清扫（`config.json` 的 `logs` 段；M7/M8 统一清扫器，
+/// 日志族 TTL 清扫（`config.json` 的 `logs` 段；M7/M8 统一清扫器，
 /// 2026-10-27 整改批次三；2026-11-06 三轮横扫补 gateway/cluster_logs/eval、
 /// capture/dreaming/calibration/deliveries 与 heartbeat/ziwei/
 /// exec_checkpoints 十族；2026-11-24 自学习留痕补 forge_learn 第十七族；
 /// 2026-12-07 国标巡检台账补 content_safety_patrol 第十八族；2026-12-09
-/// 事件载荷记录账本补 events 第十九族。
+/// 事件载荷记录账本补 events 第十九族；2026-12-19 安全报告三族补齐
+/// security_baseline/behavior_baseline/security_alerts（BUG-20261219-011：
+/// 12-05 W3/W5 同批生的 content_safety_patrol 进了族表，此三族漏——
+/// behavior_baseline 缺省 enabled+1h 节奏是全产品最高频报告族）。
 /// 每族 = 保留天数，`0 = 该族关闭清扫`；缺键 = 全默认。清扫器（nemesisbot
 /// logs_sweeper）启动扫一次 + 每 6h 一拍，每族每拍限量 200 件防 IO 尖峰。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -455,6 +458,16 @@ pub struct LogsTtlConfig {
     /// 活跃规则保命、冷规则整目录清；record.rs 自身还有 keep-last-100
     /// rolling 上限，两层是独立护栏）。默认 30。
     pub events: u64,
+    /// 环境基线核查报告（`logs/security_baseline/{ts}.json` 平铺文件族，
+    /// gateway 启动 + 周期缺省 24h 各落一份）。默认 30。
+    pub security_baseline: u64,
+    /// AEBA 行为基线报告（`logs/behavior_baseline/{ts}.json` 平铺文件族，
+    /// 周期缺省 1h 且 enabled 缺省 true——全产品最高频报告族）。默认 30。
+    pub behavior_baseline: u64,
+    /// 安全告警 jsonl（`logs/security_alerts/{date}.jsonl` 按日轮转，
+    /// #60 态势页消费面；权威台账是 Merkle 审计链，不受本族清扫）。
+    /// 默认 30。
+    pub security_alerts: u64,
     /// 会话 home 树 TTL（v3 批次 5 / C18：锚 meta 命中的会话生命周期归
     /// 本键管——树新鲜（树目录 + 顶层条目 mtime 最大值在 TTL 内）= 整会
     /// 话保命；树死亡 = 整树 + 锚 meta + 平面 jsonl 残留一并进回收站（可
@@ -495,6 +508,9 @@ impl Default for LogsTtlConfig {
             forge_learn: 30,
             content_safety_patrol: 30,
             events: 30,
+            security_baseline: 30,
+            behavior_baseline: 30,
+            security_alerts: 30,
             session_tree: 30,
             session_tree_cluster: 7,
             session_tree_board: 0,

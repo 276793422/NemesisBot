@@ -167,6 +167,49 @@ async fn agt_audit_and_stats_skip_non_jsonl_entries() {
     assert_eq!(out["by_level"]["LOW"], 1, "{out}");
 }
 
+// audit.trends：窗口钟与写者钟对齐（BUG-20261222-020）
+
+/// 写者=auditor 的 audit.jsonl 条目 timestamp 是 Local RFC3339（日期段=本地
+/// 日期，auditor.rs 30+ 位点）；读窗必须同钟 Local 开窗。旧 Utc 开窗在
+/// UTC+8 本地 00:00–08:00 整窗偏一天：最新条目挤出全部 7 桶、今日桶错拿
+/// 昨天数据。判别力受时钟不可注入限制（UTC 机器 Local==Utc 恒绿；仅
+/// 「Utc 开窗 + 偏移窗内」才红）——契约由本断言 + 代码评审锚定。
+#[test]
+fn agt_audit_trends_window_clock_matches_writer_local_stamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().to_string_lossy().to_string();
+    let log_dir = dir.path().join("logs").join("security_logs");
+    std::fs::create_dir_all(&log_dir).unwrap();
+
+    // 生产写者形态：Local RFC3339 戳（同一时刻只取一次，跨本地午夜竞态免疫）。
+    let stamp = chrono::Local::now();
+    let entry = format!(
+        "{{\"event_id\":\"e1\",\"request\":{{\"op_type\":\"file_write\",\"danger_level\":\"HIGH\",\"target\":\"x\"}},\"decision\":\"denied\",\"timestamp\":\"{}\"}}\n",
+        stamp.to_rfc3339()
+    );
+    std::fs::write(log_dir.join("audit.jsonl"), entry).unwrap();
+
+    let out = SecurityHandler::audit_trends(&ws);
+    let days = out["days"].as_array().expect("days array").clone();
+    assert_eq!(days.len(), 7, "{out}");
+
+    // 主断言（确定性）：戳日期段必须命中一个桶且计数/拒判落对。
+    let stamp_day = stamp.format("%Y-%m-%d").to_string();
+    let hit = days
+        .iter()
+        .find(|d| d["date"].as_str() == Some(stamp_day.as_str()))
+        .unwrap_or_else(|| panic!("stamp day {stamp_day} missing from buckets: {out}"));
+    assert_eq!(hit["total"], 1, "{out}");
+    assert_eq!(hit["denied"], 1, "{out}");
+
+    // 次断言：末桶（今日）= Local 今天——仅当戳与读窗同日（无午夜跨越）时
+    // 才判，避免跨午夜假红。
+    let now_day = chrono::Local::now().date_naive().to_string();
+    if now_day == stamp_day {
+        assert_eq!(days.last().unwrap()["date"], now_day, "{out}");
+    }
+}
+
 // approvals.clear：无文件 removed=0 + config 目录创建失败
 
 #[tokio::test]

@@ -17,6 +17,12 @@
 #      （2026-11-28 BUG-20261128-037 补齐：旧跳过循环只认纯属性行与纯行注释，
 #      #[allow(dead_code)] // fixture 形态使跳过中断 → 后续 mod 头永不被检查；
 #      跨行属性/跨行块注释仍不覆盖——需真属性解析，留档边界）
+#   H. mod 名与 { 之间的尾随注释 / mod 头不带同行大括号
+#      （2026-12-23 BUG-20261223-031 补齐三形态：mod tests /* x */ { 同行体、
+#      mod tests /* x */ 换行{ 与 mod tests // c 换行{（尾注释断行）、
+#      #[cfg(test)] mod tests 换行{（属性+mod 头同行无括号——旧 F 形态只认
+#      同行 {，跳过循环从下一行起错过 mod 头）；mod 头带分号声明仍合法；
+#      跨行块注释仍是留档边界）
 #
 # 合法形态（不算违规）：
 #   - `#[cfg(test)] mod xxx;`（分号结尾的声明，指向独立测试文件）
@@ -121,8 +127,16 @@ for my $f (@files) {
         }
         # 形态 A/D/E/F：cfg(test) 系属性后面紧跟「带 body 的 mod」（all/any 门控均计）
         if ($ln =~ /^\s*#\[\s*cfg\(\s*((?:all|any)\()?\s*test/) {
-            # 形态 F：mod 头与 cfg 属性同一行（mod 头必须带 { ；分号声明不算）
-            if ($ln =~ /^\s*#\[\s*cfg\(\s*((?:all|any)\()?\s*test.*?\)\]\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\w+\s*\{/) {
+            # 形态 F：mod 头与 cfg 属性同一行（mod 头必须带 { ；分号声明不算；
+            # BUG-20261223-031：mod 名与 { 间尾随单行块注释同判）
+            if ($ln =~ /^\s*#\[\s*cfg\(\s*((?:all|any)\()?\s*test.*?\)\]\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\w+\s*(?:\/\*.*?\*\/\s*)*\{/) {
+                print "VIOLATION MODBODY $f:", $i + 1, ": ", $ln; $viol = 1;
+            }
+            # 形态 H：属性+mod 头同行但无同行大括号（体在后续行；
+            # BUG-20261223-031：#[cfg(test)] mod tests 换行{ 此前逃逸——F 形态
+            # 只认同行 {，跳过循环从下一行起错过 mod 头；尾块注释/行注释
+            # 变体同判；分号声明不算）
+            elsif ($ln =~ /^\s*#\[\s*cfg\(\s*((?:all|any)\()?\s*test.*?\)\]\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\w+\s*(?:\/\*.*?\*\/\s*)*(?:\/\/.*)?$/) {
                 print "VIOLATION MODBODY $f:", $i + 1, ": ", $ln; $viol = 1;
             }
             my $j = $i + 1;
@@ -138,11 +152,12 @@ for my $f (@files) {
         # 三个在库实存违规（security test_capture_sync / chat_dedup 与
         # chat_event_log 的 test_support）全部逃逸 = 门禁假绿，随本次正则加固
         # + 违规迁移一并修复）
-            if ($j < @lines && $lines[$j] =~ /^\s*(?:\/\*.*?\*\/\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\w+\s*\{/) {
+            if ($j < @lines && $lines[$j] =~ /^\s*(?:\/\*.*?\*\/\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\w+\s*(?:\/\*.*?\*\/\s*)*\{/) {
                 print "VIOLATION MODBODY $f:", $j + 1, ": ", $lines[$j]; $viol = 1;
             }
-            # mod 名与 { 换行分开的形态
-            elsif ($j < @lines && $lines[$j] =~ /^\s*(?:\/\*.*?\*\/\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\w+\s*$/) {
+            # mod 名与 { 换行分开的形态（BUG-20261223-031：mod 名行尾块注释/
+            # 行注释同判——mod tests /* x */ 换行{ 与 mod tests // c 换行{ 此前逃逸）
+            elsif ($j < @lines && $lines[$j] =~ /^\s*(?:\/\*.*?\*\/\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+\w+\s*(?:\/\*.*?\*\/\s*)*(?:\/\/.*)?$/) {
                 my $k = $j + 1;
                 while ($k < @lines && $lines[$k] =~ /^\s*$/) { $k++ }
                 if ($k < @lines && $lines[$k] =~ /^\s*\{/) {

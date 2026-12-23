@@ -233,6 +233,78 @@ pub(crate) async fn handle_chat_stream(
                         return;
                     }
                 }
+                // BUG-20261221-039：流式不被该 provider 支持（trait 缺省首帧
+                // Err——codex/CLI 型 lane 无 chat_stream 覆写）且零已转发增量
+                // 时，回落非流式 chat() 合成 SSE，不把本地能力缺口伪装成上游
+                // 故障（请求从未出网却对客户端报 error）。与 llm_bridge /
+                // openai_compat 两条既有回落链路同判同源（is_stream_unsupported）
+                // ——三条裸代理链路行为对齐。严格 forwarded.is_empty() 闸：
+                // 已转发任何字节绝不回落（合成全量会与已收 chunk 重复）。
+                Err(e) if forwarded.is_empty()
+                    && nemesis_providers::router::is_stream_unsupported(&e) =>
+                {
+                    tracing::info!(
+                        "[SseChat] streaming unsupported by provider, falling back to non-stream"
+                    );
+                    match provider.chat(&messages, &[], &model, &options).await {
+                        Ok(resp) => {
+                            record_proxy_usage(
+                                ds_block.as_deref(),
+                                ProxyUsageRecord {
+                                    execution_model: &em_block,
+                                    usage: resp.usage.as_ref(),
+                                    latency_ms: started.elapsed().as_millis() as u64,
+                                    // 请求形态是流式（回落是合成流的实现细节，
+                                    // openai_compat 回落同口径）。
+                                    is_streaming: true,
+                                    status_code: 200,
+                                    error_message: None,
+                                    session_key: sk_block.clone(),
+                                    trace_id: tid_block.clone(),
+                                },
+                            );
+                            // 终帧无条件发（空 delta 也携带 finish_reason/usage
+                            // ——与流式路径终帧行为一致）。
+                            let event = ChatStreamEvent {
+                                delta: resp.content,
+                                finish_reason: Some(resp.finish_reason),
+                                usage: resp.usage.map(|u| Usage {
+                                    prompt_tokens: u.prompt_tokens,
+                                    completion_tokens: u.completion_tokens,
+                                    total_tokens: u.total_tokens,
+                                }),
+                            };
+                            let data = serde_json::to_string(&event).unwrap_or_default();
+                            yield Ok(SseEvent::default().event("chunk").data(data));
+                            yield Ok(SseEvent::default().event("done").data("[DONE]"));
+                            return;
+                        }
+                        Err(e2) => {
+                            // 回落本身失败：诚实报非流式调用的根因
+                            // （openai_compat 回落失败同口径——不回卷成
+                            // 原始「not implemented」形态）。
+                            let err_msg = e2.to_string();
+                            record_proxy_usage(
+                                ds_block.as_deref(),
+                                ProxyUsageRecord {
+                                    execution_model: &em_block,
+                                    usage: None,
+                                    latency_ms: started.elapsed().as_millis() as u64,
+                                    is_streaming: true,
+                                    status_code: 500,
+                                    error_message: Some(&err_msg),
+                                    session_key: sk_block.clone(),
+                                    trace_id: tid_block.clone(),
+                                },
+                            );
+                            yield Ok(SseEvent::default()
+                                .event("error")
+                                .data(serde_json::json!({ "error": err_msg }).to_string()));
+                            yield Ok(SseEvent::default().event("done").data("[DONE]"));
+                            return;
+                        }
+                    }
+                }
                 Err(e) => {
                     // error 帧携带 retained_partial（仅累积非空白时
                     // 出现——空白增量无恢复价值，与 stream_util 判空口径

@@ -208,6 +208,152 @@ fn accept_second_chain_increments_seq() {
 }
 
 // ---------------------------------------------------------------------------
+// 恢复重派预算闸（BUG-20261219-003）：源单漏斗重派预算耗尽后，修订单
+// 否证/生效臂的自动恢复重派被拦下（源单保持挂起等人，防耗尽后第 N+1 派
+// 重入决策表终局把 blocked 停车终态冲成级联中继态）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn restore_withholds_when_source_redispatch_budget_exhausted() {
+    let (deps, ws) = crate::board::review::tests::review_deps("am-restore-withhold");
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "恢复预算闸单");
+    let block = nemesis_board::ChallengeBlock {
+        challenge_type: nemesis_board::ChallengeType::RequirementConflict,
+        constraints: Vec::new(),
+        proposal: "方向".into(),
+    };
+    let order_number =
+        accept_and_create_amendment_order(&deps, &source, &block).expect("受理建单必须成功");
+    let order = store.get_issue_by_number(&order_number).unwrap();
+    // 耗尽现场：首派 + ❌重派×2（max_redispatch 缺省 2 → round = 3−1 已耗尽）。
+    seed_done_dispatch(store, source.id, "task-rw-1");
+    seed_done_dispatch(store, source.id, "task-rw-2");
+    seed_done_dispatch(store, source.id, "task-rw-3");
+
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    let restored = super::restore_source_and_redispatch(
+        &deps,
+        &mut ledger,
+        &source,
+        &order,
+        1,
+        false,
+        "test-node",
+    )
+    .expect("预算闸拦下是诚实返回不是 Err");
+    assert!(!restored, "预算耗尽后恢复重派必须被拦下");
+    // 源单保持挂起（Blocked），不派第 4 次。
+    assert_eq!(
+        store.get_issue(source.id).unwrap().status,
+        IssueStatus::Blocked
+    );
+    assert_eq!(store.list_dispatches(source.id).unwrap().len(), 3);
+    // 链照常 settled（修订/否证事实已成立，只拦「派」这个动作）。
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    let chains = ledger.chains_for(source.id);
+    assert_eq!(chains.len(), 1);
+    assert_eq!(chains[0].state, "settled");
+    // 诚实评论留痕（事实 + 人工通道指引）。
+    let comments = store.list_comments(source.id).unwrap();
+    let note = comments
+        .iter()
+        .find(|c| c.content.contains("恢复重派被预算闸拦下"))
+        .expect("必须有预算闸拦下评论");
+    assert!(note.content.contains("issue.dispatch"), "{}", note.content);
+    assert!(
+        !note.content.contains("review.retrigger"),
+        "BUG-20261219-005：retrigger 在本现场是死路（order Done/source Blocked，仅 in_review 可重触发），不得进人工通道指引"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+#[test]
+fn restore_dispatches_when_redispatch_budget_remaining() {
+    let (deps, ws) = crate::board::review::tests::review_deps("am-restore-dispatch");
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "恢复派发单");
+    let block = nemesis_board::ChallengeBlock {
+        challenge_type: nemesis_board::ChallengeType::RequirementConflict,
+        constraints: Vec::new(),
+        proposal: "方向".into(),
+    };
+    let order_number =
+        accept_and_create_amendment_order(&deps, &source, &block).expect("受理建单必须成功");
+    let order = store.get_issue_by_number(&order_number).unwrap();
+    // 预算未耗尽现场：仅首派（round = 1−1 = 0 < 2），worker=self 走本地档。
+    store
+        .insert_dispatch(
+            "task-rd-1",
+            source.id,
+            "self",
+            &nemesis_board::Actor::agent("node-a"),
+        )
+        .unwrap();
+    store
+        .finish_dispatch("task-rd-1", dispatch_state::DONE)
+        .unwrap();
+
+    let mut ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    let restored = super::restore_source_and_redispatch(
+        &deps,
+        &mut ledger,
+        &source,
+        &order,
+        1,
+        true,
+        "test-node",
+    )
+    .expect("预算未耗尽必须照常恢复重派");
+    assert!(restored);
+    // Blocked→Todo→派发：in_progress + 派发行 +1。
+    assert_eq!(
+        store.get_issue(source.id).unwrap().status,
+        IssueStatus::InProgress
+    );
+    assert_eq!(store.list_dispatches(source.id).unwrap().len(), 2);
+    let ledger = nemesis_board::ChallengeChainLedger::load(&ws);
+    assert_eq!(ledger.chains_for(source.id)[0].state, "settled");
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+#[tokio::test]
+async fn recovery_budget_exhausted_without_loop_pends_selfheal_keeps_blocked() {
+    let (deps, _ws) = crate::board::review::tests::review_deps("am-recovery-selfheal");
+    let store = deps.store.as_ref();
+    let source = source_issue(store, "恢复收口单");
+    let block = nemesis_board::ChallengeBlock {
+        challenge_type: nemesis_board::ChallengeType::RequirementConflict,
+        constraints: Vec::new(),
+        proposal: "方向".into(),
+    };
+    let order_number =
+        accept_and_create_amendment_order(&deps, &source, &block).expect("受理建单必须成功");
+    let order = store.get_issue_by_number(&order_number).unwrap();
+    seed_done_dispatch(store, source.id, "task-rc-1");
+    seed_done_dispatch(store, source.id, "task-rc-2");
+    seed_done_dispatch(store, source.id, "task-rc-3");
+
+    // 无 agent_loop 环境（单测夹具）：裁决梯子落 PendingSelfheal（S 类
+    // 挂起，等自动重入）——源单保持挂起、无新派发、不落 🎩 停车牌。
+    super::amendment_recovery_budget_exhausted(&deps, &source, &order, 1, true, 2, "test-node", "")
+        .await;
+
+    assert_eq!(
+        store.get_issue(source.id).unwrap().status,
+        IssueStatus::Blocked,
+        "selfheal 挂起语义：源单保持 Blocked 等重入"
+    );
+    assert_eq!(store.list_dispatches(source.id).unwrap().len(), 3);
+    let comments = store.list_comments(source.id).unwrap();
+    assert!(
+        !comments.iter().any(|c| c.content.contains("🎩")),
+        "PendingSelfheal 不落牌不落档案（自动重入语义）"
+    );
+    let _ = std::fs::remove_dir_all(&deps.home);
+}
+
+// ---------------------------------------------------------------------------
 // 修订评审漏斗：LLM 前置臂
 // ---------------------------------------------------------------------------
 

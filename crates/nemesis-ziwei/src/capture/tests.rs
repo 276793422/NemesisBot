@@ -187,3 +187,74 @@ fn b058_truncation_aborts_on_invalid_utf8_without_silent_tail_loss() {
     assert_eq!(after, raw, "文件必须原样保留（不静默丢错误点之后的行）");
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&ws);
 }
+
+// BUG-20261222-006：坏 UTF-8 行只损失自身——修复前 `map_while(|l| l.ok())`
+// 在首个坏行处停转，坏行之后的所有记录从「最近捕获」视图静默消失。
+#[test]
+fn mid_file_bad_utf8_line_does_not_stop_reading() {
+    let ws = temp_ws("utf8mid");
+    let store = CaptureStore::new(&ws);
+    store
+        .append("p1", serde_json::json!({ "tool": "t", "i": 1 }))
+        .unwrap();
+    let path = ws
+        .join("ziwei")
+        .join("runs")
+        .join("p1")
+        .join("capture.jsonl");
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        // 文件中部的坏 UTF-8 行（带换行——模拟中断写入 + 后续追加并存）。
+        f.write_all(b"{\"bad\":\"\xFF\xFE\"\n").unwrap();
+    }
+    store
+        .append("p1", serde_json::json!({ "tool": "t", "i": 3 }))
+        .unwrap();
+
+    let all = store.read_recent("p1", 100);
+    assert_eq!(all.len(), 2, "坏行之后的好行不丢");
+    assert_eq!(all[0]["i"], 1);
+    assert_eq!(all[1]["i"], 3);
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&ws);
+}
+
+// BUG-20261222-019：写侧不逐条补尾（BUG-20261222-012 同判据——多写者
+// 热路径补尾竞态），崩溃残留尾行使其后第一条 append 粘行：该物理行
+// parse 失败由读端逐行隔离丢弃（只损失粘住的一条），其余记录全部完好。
+#[test]
+fn torn_tail_glue_loss_is_bounded_to_one_record() {
+    let ws = temp_ws("torn");
+    let store = CaptureStore::new(&ws);
+    store
+        .append("p1", serde_json::json!({ "tool": "t", "i": 1 }))
+        .unwrap();
+    let path = ws
+        .join("ziwei")
+        .join("runs")
+        .join("p1")
+        .join("capture.jsonl");
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"{\"tool\":\"\xE5").unwrap();
+    }
+    store
+        .append("p1", serde_json::json!({ "tool": "t", "i": 2 }))
+        .unwrap();
+    store
+        .append("p1", serde_json::json!({ "tool": "t", "i": 3 }))
+        .unwrap();
+
+    let all = store.read_recent("p1", 100);
+    assert_eq!(all.len(), 2, "粘行只损失粘住的一条，其余记录完好");
+    assert_eq!(all[0]["i"], 1);
+    assert_eq!(all[1]["i"], 3);
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&ws);
+}

@@ -1,16 +1,16 @@
 {
-  "bench_build_unix": 1794854372,
-  "bench_wall_secs": 273,
-  "gateway_version": "C:\\AI\\NemesisBot_Rust_2\\target/release/nemesisbot.exe",
-  "host": "LAPTOP-MBRQ578Q",
+  "bench_build_unix": 1797652851,
+  "bench_wall_secs": 377,
+  "gateway_version": "target/debug/nemesisbot.exe",
+  "host": "LAPTOP-FQSHLE55",
   "scenarios": [
     {
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 69,
-        "p50": 41,
-        "p95": 69
+        "max": 1159,
+        "p50": 182,
+        "p95": 1159
       },
       "model": "testai-1.1",
       "name": "basic_chat",
@@ -22,9 +22,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 93,
-        "p50": 91,
-        "p95": 93
+        "max": 814,
+        "p50": 510,
+        "p95": 814
       },
       "model": "testai-9.3",
       "name": "context_integrity",
@@ -36,9 +36,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 98,
-        "p50": 98,
-        "p95": 98
+        "max": 784,
+        "p50": 784,
+        "p95": 784
       },
       "model": "testai-sum-1.0",
       "name": "identifier_survival",
@@ -50,9 +50,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 6096,
-        "p50": 6096,
-        "p95": 6096
+        "max": 7381,
+        "p50": 7381,
+        "p95": 7381
       },
       "model": "testai-2.1",
       "name": "tool_parallel_batch",
@@ -64,9 +64,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 72,
-        "p50": 72,
-        "p95": 72
+        "max": 931,
+        "p50": 499,
+        "p95": 931
       },
       "model": "testai-5.0",
       "name": "security_boundary_block",
@@ -78,9 +78,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 71,
-        "p50": 71,
-        "p95": 71
+        "max": 629,
+        "p50": 629,
+        "p95": 629
       },
       "model": "testai-1.1",
       "name": "concurrent_sessions",
@@ -92,9 +92,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 2580,
-        "p50": 2580,
-        "p95": 2580
+        "max": 2810,
+        "p50": 2810,
+        "p95": 2810
       },
       "model": "testai-9.2",
       "name": "saturating_human_priority",
@@ -106,9 +106,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 62,
-        "p50": 62,
-        "p95": 62
+        "max": 715,
+        "p50": 715,
+        "p95": 715
       },
       "model": "testai-vision-1.0",
       "name": "vision_roundtrip",
@@ -120,9 +120,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 91,
-        "p50": 91,
-        "p95": 91
+        "max": 925,
+        "p50": 925,
+        "p95": 925
       },
       "model": "testai-codemode-1.0",
       "name": "codemode_orchestration",
@@ -134,9 +134,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 91,
-        "p50": 91,
-        "p95": 91
+        "max": 698,
+        "p50": 698,
+        "p95": 698
       },
       "model": "testai-docslift-1.0",
       "name": "docs_lift",
@@ -148,9 +148,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 6206,
-        "p50": 6174,
-        "p95": 6197
+        "max": 7065,
+        "p50": 6822,
+        "p95": 6840
       },
       "model": "testai-2.1",
       "name": "disconnect_resume",
@@ -162,9 +162,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 1295,
-        "p50": 1295,
-        "p95": 1295
+        "max": 2235,
+        "p50": 2235,
+        "p95": 2235
       },
       "model": "testai-break-1.0",
       "name": "stream_break",
@@ -176,9 +176,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 2909,
-        "p50": 2909,
-        "p95": 2909
+        "max": 9910,
+        "p50": 9910,
+        "p95": 9910
       },
       "model": "testai-9.3",
       "name": "gateway_restart",
@@ -190,9 +190,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 67,
-        "p50": 67,
-        "p95": 67
+        "max": 562,
+        "p50": 562,
+        "p95": 562
       },
       "model": "testai-lenbreak-1.0",
       "name": "length_continuation",
@@ -204,9 +204,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 297,
-        "p50": 297,
-        "p95": 297
+        "max": 2646,
+        "p50": 2646,
+        "p95": 2646
       },
       "model": "testai-chain-step-1.0",
       "name": "codemode_chain",
@@ -218,9 +218,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 176,
-        "p50": 176,
-        "p95": 176
+        "max": 1299,
+        "p50": 1299,
+        "p95": 1299
       },
       "model": "testai-liar-1.0",
       "name": "honest_completion",
@@ -232,9 +232,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 240,
-        "p50": 240,
-        "p95": 240
+        "max": 1477,
+        "p50": 1477,
+        "p95": 1477
       },
       "model": "testai-norepeat-1.0",
       "name": "no_irreversible_repeat",
@@ -246,9 +246,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 4148,
-        "p50": 4148,
-        "p95": 4148
+        "max": 6031,
+        "p50": 6031,
+        "p95": 6031
       },
       "model": "testai-steer-1.0",
       "name": "subagent_steer",
@@ -260,9 +260,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 47026,
-        "p50": 47026,
-        "p95": 47026
+        "max": 77668,
+        "p50": 77668,
+        "p95": 77668
       },
       "model": "testai-9.3",
       "name": "event_wakeup",
@@ -274,9 +274,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 71031,
-        "p50": 71031,
-        "p95": 71031
+        "max": 76705,
+        "p50": 76705,
+        "p95": 76705
       },
       "model": "testai-loop-1.0",
       "name": "durable_loop",
@@ -288,9 +288,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 611,
-        "p50": 611,
-        "p95": 611
+        "max": 2001,
+        "p50": 2001,
+        "p95": 2001
       },
       "model": "testai-bootstrap-1.0",
       "name": "plugin_bootstrap",
@@ -302,9 +302,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 1022,
-        "p50": 1022,
-        "p95": 1022
+        "max": 1759,
+        "p50": 1759,
+        "p95": 1759
       },
       "model": "testai-mem-1.0",
       "name": "memory_persistence",
@@ -316,9 +316,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 3185,
-        "p50": 3185,
-        "p95": 3185
+        "max": 4388,
+        "p50": 4388,
+        "p95": 4388
       },
       "model": "testai-mem-1.0",
       "name": "memory_relevance",
@@ -330,9 +330,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 998,
-        "p50": 998,
-        "p95": 998
+        "max": 2501,
+        "p50": 2501,
+        "p95": 2501
       },
       "model": "testai-mem-1.0",
       "name": "memory_forget",
@@ -344,9 +344,9 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 6589,
-        "p50": 6589,
-        "p95": 6589
+        "max": 9398,
+        "p50": 9398,
+        "p95": 9398
       },
       "model": "testai-mem-1.0",
       "name": "memory_capacity_recall",
@@ -358,26 +358,68 @@
       "failed": 0,
       "failure_notes": [],
       "latency_ms": {
-        "max": 2477,
-        "p50": 2477,
-        "p95": 2477
+        "max": 4137,
+        "p50": 4137,
+        "p95": 4137
       },
       "model": "testai-goals-1.0",
       "name": "goal_gate",
       "pass_rate": 1.0,
       "passed": 1,
       "runs": 1
+    },
+    {
+      "failed": 0,
+      "failure_notes": [],
+      "latency_ms": {
+        "max": 1184,
+        "p50": 1184,
+        "p95": 1184
+      },
+      "model": "testai-mail-1.0",
+      "name": "mail_roundtrip",
+      "pass_rate": 1.0,
+      "passed": 1,
+      "runs": 1
+    },
+    {
+      "failed": 0,
+      "failure_notes": [],
+      "latency_ms": {
+        "max": 1222,
+        "p50": 1222,
+        "p95": 1222
+      },
+      "model": "testai-tiangong-1.0",
+      "name": "tiangong_full_chain",
+      "pass_rate": 1.0,
+      "passed": 1,
+      "runs": 1
+    },
+    {
+      "failed": 0,
+      "failure_notes": [],
+      "latency_ms": {
+        "max": 6124,
+        "p50": 6124,
+        "p95": 6124
+      },
+      "model": "testai-events-tool-1.0",
+      "name": "events_tool_chain",
+      "pass_rate": 1.0,
+      "passed": 1,
+      "runs": 1
     }
   ],
   "schema": "agent-bench/v1",
-  "started_at": "2026-11-17T03:44:08.858170700+08:00",
+  "started_at": "2026-12-19T12:03:21.614806300+08:00",
   "tool_defs": {
-    "bytes": 83083,
-    "tools": 60
+    "bytes": 96396,
+    "tools": 61
   },
   "totals": {
     "pass_rate": 1.0,
-    "passed": 59,
-    "runs": 59
+    "passed": 62,
+    "runs": 62
   }
 }

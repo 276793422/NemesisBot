@@ -118,3 +118,10 @@ pub mod workflow;
 // 事故（worker 被「CLI 没有 vault 命令」假阴性误导）的机器闸。
 #[cfg(test)]
 mod cli_reference_drift_tests;
+
+// console 子进程 spawn 漂移守卫（BUG-20261223-025）：commands/ 下每个
+// `Command::new(` 位点必须带 console 抑制标记或登记带理由的豁免。
+// pub(crate) 仅因文本层助手 `code_part` 被 crate 根的树杀护栏守卫
+// （BUG-20261223-026）复用。
+#[cfg(test)]
+pub(crate) mod console_spawn_drift_tests;

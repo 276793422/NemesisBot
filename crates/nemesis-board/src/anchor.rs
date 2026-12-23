@@ -875,6 +875,16 @@ fn run_exec_anchor(anchor: &AnchorCheck, root: &Path, timeout_secs: u64) -> Exec
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    // 树杀前提：Unix 侧进程组（BUG-20261220-016 同族；对齐 shell.rs
+    // kill_child_tree 配套——`kill -9 -- -pid` 按进程组定向，子进程须是组长）。
+    // process_group 是 std::os::unix::process::CommandExt 的 trait 方法，
+    // 须 cfg(unix) 内导入才可见（Windows 臂 871-877 同型）；漏导入 =
+    // Linux face E0599 假绿 Windows（BUG-20261222-010）。
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -895,6 +905,13 @@ fn run_exec_anchor(anchor: &AnchorCheck, root: &Path, timeout_secs: u64) -> Exec
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
+                    // 树杀先行（BUG-20261220-016 同族；shell.rs kill_child_tree
+                    // 同款语义）：exec 锚点是 planner 产物的验证命令
+                    // （cargo test / npm test 类），经 cmd /C / sh -c 包装，
+                    // rustc/node 等真实工作进程是孙进程——只杀直接子进程留下
+                    // 孤儿工作树（持 target/ 文件锁 → 后续锚点撞 sharing
+                    // violation；孤儿测试进程继续烧 CPU）。
+                    kill_process_tree_best_effort(Some(child.id()));
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -1656,6 +1673,72 @@ pub fn render_required_check_gaps(gaps: &[RequiredCheckGap]) -> String {
         }
     }
     out
+}
+
+/// 树杀指令护栏（BUG-20261223-026）：`taskkill /T` 先枚举整棵树、收尾才
+/// 下杀，护栏内中止指令 = 枚举未完成时整棵树杀被丢弃；护栏须容得下高
+/// 负载下的指令运行时长。
+const TREE_KILL_GUARD: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// 超时树杀（shell.rs `kill_child_tree` / `background_registry::tree_kill`
+/// 同款语义的同步形态；nemesisboard 不依赖 nemesis-tools，按仓库 per-crate
+/// 本地同语义惯例独立薄实现）：Windows = `taskkill /T /F`（OS 级树遍历）；
+/// Unix = 进程组 SIGKILL。尽力而为：[`TREE_KILL_GUARD`] 护栏（try_wait
+/// 轮询），超护栏/失败不阻塞超时错误返回——调用方紧随的 `child.kill()`
+/// 兜底直杀包装 shell。仅超时臂消费（probe 探针无孙进程面，直杀足够）。
+fn kill_process_tree_best_effort(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    kill_tree_bounded(pid, tree_kill_command);
+}
+
+/// 树杀指令构造：Windows = `taskkill /T /F`（OS 级树遍历）+ CREATE_NO_WINDOW；
+/// Unix = 进程组 SIGKILL。CREATE_NO_WINDOW 在 Windows 臂内应用——函数无外层
+/// 绑定（外层 `mut` 在 Linux 面判 unused_mut；外层绑定再尾返回判 let_and_return）。
+fn tree_kill_command(pid: u32) -> std::process::Command {
+    if cfg!(windows) {
+        let mut c = std::process::Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+        }
+        c
+    } else {
+        let mut c = std::process::Command::new("kill");
+        c.args(["-9", "--", &format!("-{pid}")]);
+        c
+    }
+}
+
+/// 同步有界树杀：指令进程最多等满 [`TREE_KILL_GUARD`]（try_wait 轮询）。
+/// 指令构造经入参注入——回归锁以「先延迟再收杀」的慢替身钉护栏语义。
+fn kill_tree_bounded(pid: u32, build_tree_kill: impl FnOnce(u32) -> std::process::Command) {
+    let mut cmd = build_tree_kill(pid);
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut guard = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let deadline = std::time::Instant::now() + TREE_KILL_GUARD;
+    while guard.try_wait().map(|s| s.is_none()).unwrap_or(false)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if guard.try_wait().map(|s| s.is_none()).unwrap_or(true) {
+        tracing::warn!(
+            pid,
+            guard_secs = TREE_KILL_GUARD.as_secs(),
+            "树杀指令超护栏中止：整棵树可能未杀净（调用方直杀兜底只覆盖直接子进程）"
+        );
+    }
+    let _ = guard.kill();
+    let _ = guard.wait();
 }
 
 #[cfg(test)]

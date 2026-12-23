@@ -36,7 +36,15 @@ pub(crate) struct ConfigGeneration {
     ///（CI Windows /8/10 五测连红；proxy_keys
     /// 缓存同族同修）。config.json KB 级，每发布点一次直读比对成本可忽略。
     pub(crate) raw: Vec<u8>,
-    /// 代内容（读者持 `Arc` 引用，代内恒一致）。
+    /// 发布时锚定的会话独立配置 overlay 原始字节（项目会话独立配置分层
+    /// 装载批 3；`None` = 无 overlay 面 / overlay 文件缺席——与单文件旧行
+    /// 为逐字节同语义）。与主档 raw 同为内容闸比对基准：overlay 新建/
+    /// 修改/删除三态都被内容闸捕获，不赌钟。
+    pub(crate) overlay_raw: Option<Vec<u8>>,
+    /// 代内容（读者持 `Arc` 引用，代内恒一致）。有 overlay 时 = 主档与
+    /// overlay 的合并视图（[`nemesis_config::merge_config_values`] 单一
+    /// 真相源；overlay 优先），读者零感知——refresh_active_tier /
+    /// codemode / 小模型槽等全部 round 读者自动跟随。
     pub(crate) value: std::sync::Arc<serde_json::Value>,
 }
 
@@ -47,6 +55,9 @@ pub(crate) struct PreparedConfig {
     pub(crate) base_generation: u64,
     /// 准备所读的盘上原始字节（收敛比对基准，见 [`ConfigGeneration::raw`]）。
     pub(crate) raw: Vec<u8>,
+    /// 准备所读的 overlay 原始字节（`None` = 无 overlay 面/缺席，见
+    /// [`ConfigGeneration::overlay_raw`]）。
+    pub(crate) overlay_raw: Option<Vec<u8>>,
     pub(crate) value: std::sync::Arc<serde_json::Value>,
 }
 
@@ -102,13 +113,37 @@ impl AgentLoop {
                     return false;
                 }
             };
+            // 会话独立配置 overlay 原始字节（批 3 双文件化）：`None` = 无
+            // overlay 面（未绑定）/ 文件缺席（惰性物化合法态，与单文件旧
+            // 行为同语义）；在场但读失败（存在 + 瞬时 IO）= 保留上一代
+            // warn（last-known-good 家族纪律——主档读失败同臂）；坏 JSON =
+            // prepare 解析失败走既有保留臂。三态（新建/修改/删除）全在
+            // 内容闸字节比对内，不赌钟。
+            let overlay_path = self.config_overlay_path.read().clone();
+            let overlay_raw = match overlay_path.as_ref() {
+                None => None,
+                Some(op) => match nemesis_utils::fsutil::read_config_string(op) {
+                    Ok(s) => Some(s.into_bytes()),
+                    Err(_) if !op.exists() => None, // 惰性物化合法缺席
+                    Err(_) => {
+                        if self.config_gen.read().is_some() {
+                            tracing::warn!(
+                                path = %op.display(),
+                                "[ConfigGen] overlay 读取失败，保留上一代（last-known-good，下个发布点重试）"
+                            );
+                        }
+                        return false;
+                    }
+                },
+            };
             if !force
                 && let Some(g) = self.config_gen.read().as_ref()
                 && g.raw == bytes
+                && g.overlay_raw == overlay_raw
             {
                 return false;
             }
-            let prepared = match self.prepare_config_generation(bytes) {
+            let prepared = match self.prepare_config_generation(bytes, overlay_raw) {
                 Ok(p) => p,
                 Err(e) => {
                     // 校验失败：保留上一代（last-known-good）；无代 = 读者
@@ -133,10 +168,18 @@ impl AgentLoop {
         false
     }
 
-    /// 准备：原始字节 → JSON 解析（= 校验）。解析在锁外；基线代号在解析
-    /// 成功后现取（尽量缩小被取代窗口；CAS 兜底竞态）。
-    pub(crate) fn prepare_config_generation(&self, raw: Vec<u8>) -> Result<PreparedConfig, String> {
-        let value: serde_json::Value =
+    /// 准备：原始字节 → JSON 解析（= 校验）→ overlay 合并视图。解析在锁外；
+    /// 基线代号在解析成功后现取（尽量缩小被取代窗口；CAS 兜底竞态）。
+    /// `overlay_raw` = `None`（无 overlay 面/缺席）时与单文件旧行为逐字节
+    /// 同语义（合并无操作）；`Some` 时先过形状闸（与启动面
+    /// load_config_layered 同源同语义）再经 [`nemesis_config::merge_config_values`]
+    /// 合并（overlay 优先，model_list 按名 upsert）。
+    pub(crate) fn prepare_config_generation(
+        &self,
+        raw: Vec<u8>,
+        overlay_raw: Option<Vec<u8>>,
+    ) -> Result<PreparedConfig, String> {
+        let mut value: serde_json::Value =
             serde_json::from_slice(&raw).map_err(|e| format!("config 解析失败: {e}"))?;
         // 形状闸（BUG-20261120-030 热载面）：世代 Value 只做语法校验的话，
         // `[]` 文档会作为「合法空配置」发布——所有 section 访问器 `.get()`
@@ -145,6 +188,19 @@ impl AgentLoop {
         // 保留臂 + warn。语义单一真相源 = nemesis_utils::json_shape。
         if let Err(e) = nemesis_utils::json_shape::ensure_object(&value, "config") {
             return Err(format!("config 校验失败: {e}"));
+        }
+        if let Some(overlay) = &overlay_raw {
+            let overlay_value: serde_json::Value = serde_json::from_slice(overlay)
+                .map_err(|e| format!("config overlay 解析失败: {e}"))?;
+            if let Err(e) =
+                nemesis_utils::json_shape::ensure_object(&overlay_value, "config overlay file")
+            {
+                return Err(format!("config overlay 校验失败: {e}"));
+            }
+            // 合并语义单一真相源 = nemesis-config（启动面 load_config_layered
+            // 同一函数——对象深合并 + model_list 按名 upsert + 其余数组整体
+            // 替换 + 标量覆盖方胜出）。装配面与热载面合并视图零漂移。
+            nemesis_config::merge_config_values(&mut value, &overlay_value);
         }
         let base_generation = self
             .config_gen
@@ -155,12 +211,14 @@ impl AgentLoop {
         Ok(PreparedConfig {
             base_generation,
             raw,
+            overlay_raw,
             value: std::sync::Arc::new(value),
         })
     }
 
     /// CAS 发布：现行代号 == 准备基线才换代（generation+1）；否则检查赢家
-    /// 是否已发布同内容（收敛 = Ok(false)），未收敛 = Superseded。
+    /// 是否已发布同内容（收敛 = Ok(false)），未收敛 = Superseded。收敛
+    /// 比对双锚（主档 raw + overlay_raw）——任一文件相同即可收敛。
     pub(crate) fn publish_prepared_config(
         &self,
         prepared: PreparedConfig,
@@ -168,7 +226,10 @@ impl AgentLoop {
         let mut slot = self.config_gen.write();
         let cur = slot.as_ref().map(|g| g.generation).unwrap_or(0);
         if cur != prepared.base_generation {
-            if slot.as_ref().is_some_and(|g| g.raw == prepared.raw) {
+            if slot
+                .as_ref()
+                .is_some_and(|g| g.raw == prepared.raw && g.overlay_raw == prepared.overlay_raw)
+            {
                 return Ok(false); // 赢家已发布同内容 = 收敛，无需再发布
             }
             return Err(PublishSuperseded);
@@ -176,6 +237,7 @@ impl AgentLoop {
         *slot = Some(std::sync::Arc::new(ConfigGeneration {
             generation: cur + 1,
             raw: prepared.raw,
+            overlay_raw: prepared.overlay_raw,
             value: prepared.value,
         }));
         Ok(true)

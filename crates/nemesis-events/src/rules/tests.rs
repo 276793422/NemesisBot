@@ -174,6 +174,38 @@ fn load_roundtrip_preserves_fields() {
 }
 
 #[test]
+fn bom_prefixed_rules_file_loads() {
+    // BUG-20261221-028 回归锁：记事本「带 BOM 的 UTF-8」保存的 events.json
+    // 必须正常加载（裸 read_to_string 时代 → parse Err → 启动旧集为空 =
+    // 规则静默永不加载）。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.json");
+    let rules = vec![EventRule {
+        id: "bom-r1".to_string(),
+        watch: WatchSpec {
+            kind: "fs".to_string(),
+            path: PathBuf::from("C:/logs"),
+            glob: Some("*.log".to_string()),
+            ..Default::default()
+        },
+        deliver: DeliverSpec {
+            session_key: "agents:main:session:x".to_string(),
+            prompt: "文件 {path} 更新".to_string(),
+            cooldown_secs: Some(0),
+            merge_window_secs: Some(1),
+            max_per_hour: Some(0),
+            enabled: Some(false),
+        },
+    }];
+    save_rules(&path, &rules).unwrap();
+    let body = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("\u{feff}{}", body)).unwrap();
+    let out = load_rules(&path).unwrap();
+    assert_eq!(out.rules.len(), 1, "BOM 前缀文件必须解析出规则");
+    assert_eq!(out.rules[0].id, "bom-r1");
+}
+
+#[test]
 fn load_parse_error_is_err() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("events.json");

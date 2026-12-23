@@ -91,6 +91,11 @@ struct WsCtx {
     /// stop() 能即时打断存活中的 WS 会话——否则旧会话继续收发直到连接
     /// 自然断开，随后的 start() 再起第二条会话 → 双会话重复入站。
     running: Arc<parking_lot::RwLock<bool>>,
+    /// users/me 身份补试用（BUG-20261221-049）：重连循环每轮对空身份补试
+    /// 一次校验——start() 的一次瞬时失败（网络抖动/5xx）曾让身份永久为空，
+    /// posted 事件全量 fail-closed 丢弃（通道假活）。
+    http: reqwest::Client,
+    base_url: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -270,10 +275,21 @@ impl MattermostChannel {
 
     /// 校验 bot token（GET `users/me`），返回 (user_id, username)。
     async fn validate_bot_token(&self) -> Result<(String, String)> {
-        let resp = self
-            .http
-            .get(self.api_url("/users/me"))
-            .header("Authorization", format!("Bearer {}", self.config.bot_token))
+        Self::fetch_bot_identity(&self.http, &self.config.base_url, &self.config.bot_token).await
+    }
+
+    /// users/me 单一真相源（BUG-20261221-049）：start() 首次校验与重连循环
+    /// 身份补试共用同一实现。
+    async fn fetch_bot_identity(
+        http: &reqwest::Client,
+        base_url: &str,
+        bot_token: &str,
+    ) -> Result<(String, String)> {
+        let url = format!("{}/api/v4/users/me", base_url.trim().trim_end_matches('/'));
+
+        let resp = http
+            .get(&url)
+            .header("Authorization", format!("Bearer {bot_token}"))
             .send()
             .await
             .map_err(|e| NemesisError::Channel(format!("mattermost users/me failed: {e}")))?;
@@ -338,6 +354,7 @@ impl MattermostChannel {
 
     /// 启动 WebSocket 接收循环（断线指数退避重连，slack 同款骨架）。
     fn start_ws_loop(&self) {
+        let base_url = self.config.base_url.clone();
         let ctx = WsCtx {
             bot_token: self.config.bot_token.clone(),
             bot_user_id: self.bot_user_id.clone(),
@@ -346,8 +363,9 @@ impl MattermostChannel {
             listen_channels: self.config.channels.clone(),
             bus_sender: self.bus_sender.clone(),
             running: self.running.clone(),
+            http: self.http.clone(),
+            base_url: base_url.clone(),
         };
-        let base_url = self.config.base_url.clone();
         let running = self.running.clone();
 
         tokio::spawn(async move {
@@ -356,6 +374,33 @@ impl MattermostChannel {
             loop {
                 if !*running.read() {
                     break;
+                }
+
+                // BUG-20261221-049：users/me 启动期一次瞬时失败会让 bot 身份
+                // 永久为空（生产写入点只有 start() 成功臂），posted 事件全量
+                // fail-closed 丢弃——通道 running 但入站永久聋。重连循环每轮
+                // 对空身份补试一次校验，成功即解除聋态；已有身份零开销跳过。
+                if ctx.bot_user_id.read().is_empty() {
+                    match MattermostChannel::fetch_bot_identity(
+                        &ctx.http,
+                        &ctx.base_url,
+                        &ctx.bot_token,
+                    )
+                    .await
+                    {
+                        Ok((user_id, username)) => {
+                            *ctx.bot_user_id.write() = user_id.clone();
+                            *ctx.bot_username.write() = username.clone();
+                            info!(
+                                "[MattermostChannel] bot 身份补试成功（user_id: {user_id}, username: @{username}）"
+                            );
+                        }
+                        Err(e) => {
+                            warn!(
+                                "[MattermostChannel] bot 身份补试失败（posted 仍 fail-closed 丢弃）: {e}"
+                            );
+                        }
+                    }
                 }
 
                 let ws_url = MattermostChannel::ws_url_from_base(&base_url);
@@ -679,6 +724,28 @@ impl MattermostChannel {
         if !bot_username.is_empty() && text.contains(&format!("@{bot_username}")) {
             metadata.insert("was_mentioned".to_string(), "true".to_string());
         }
+
+        // BUG-20261221-048：路由元数据契约履约（qq/onebot D4-A 批次一同款，
+        // telegram 参照契约）——此前无 peer_kind/peer_id，路由闸缺席回退
+        // （peer 默认 direct + DMScope::Main）把所有频道/线程塌缩进
+        // agent:main:main 跨频道互串。channel_type "D"（bot 与用户的私聊）
+        // 按 direct（dm_scope Main 不动）；其余（O/P/G 及字段缺失）按
+        // group per-peer（agent:mattermost:group:<channel_id>），peer 取
+        // channel_id（线程 root_id 只进 chat_id 不进 peer 身份）。
+        let channel_type = data["channel_type"].as_str().unwrap_or("");
+        let is_direct = channel_type == "D";
+        metadata.insert(
+            "peer_kind".to_string(),
+            if is_direct { "direct" } else { "group" }.to_string(),
+        );
+        metadata.insert(
+            "peer_id".to_string(),
+            if is_direct {
+                user_id.to_string()
+            } else {
+                channel_id.to_string()
+            },
+        );
 
         // 入站格式映射：剥离 bot 自身提及
         let content = MattermostChannel::strip_bot_mention(text, bot_username);

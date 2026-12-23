@@ -131,27 +131,33 @@ pub fn append_eval(workspace: &Path, id: &str, rec: &EvalRecord) -> Result<(), S
     let dir = goals_dir(workspace);
     std::fs::create_dir_all(&dir).map_err(|e| format!("create goals dir failed: {e}"))?;
     let line = serde_json::to_string(rec).map_err(|e| format!("serialize failed: {e}"))?;
+    // 撕裂尾修复（BUG-20261222-006）：append 前补齐无换行尾巴不粘连；句柄
+    // read+append 并申请（append 句柄 Windows 无读权限）。
     let mut f = std::fs::OpenOptions::new()
+        .read(true)
         .create(true)
         .append(true)
         .open(evals_path_in(&dir, id))
         .map_err(|e| format!("open evals failed: {e}"))?;
+    let _ = nemesis_utils::file::repair_torn_tail(&mut f);
     writeln!(f, "{line}").map_err(|e| format!("append eval failed: {e}"))
 }
 
 /// 读评估台账尾部最近 `n` 条（原序旧→新；单行损坏 warn + 跳过）。
 pub fn read_evals_tail(workspace: &Path, id: &str, n: usize) -> Vec<EvalRecord> {
     let mut out = Vec::new();
-    let Ok(body) = std::fs::read_to_string(evals_path(workspace, id)) else {
+    let Ok(raw) = std::fs::read(evals_path(workspace, id)) else {
         return out;
     };
+    // 逐行解码（BUG-20261222-006）：撕裂尾劈中多字节字符只损失该行，
+    // 不整文件读失败静默空（评估台账是 goal gate 的决策依据）。
+    let (mut lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
     // 同族收口（BUG-20261120-025）：剥 BOM——jsonl 首行带 BOM 会被逐行解析
     // 误判损坏静默跳过，丢第一条评估记录。
-    let body = nemesis_utils::fsutil::strip_bom(&body);
-    for line in body.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
+    if let Some(first) = lines.first_mut() {
+        *first = nemesis_utils::fsutil::strip_bom(first).to_string();
+    }
+    for line in &lines {
         match serde_json::from_str::<EvalRecord>(line) {
             Ok(rec) => out.push(rec),
             Err(e) => tracing::warn!("[Goals] skip corrupt eval line ({e})"),

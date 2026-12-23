@@ -5,6 +5,7 @@
 
 #[cfg(not(target_os = "macos"))]
 use crate::bring_window_to_foreground;
+use crate::ffi_barrier::barrier;
 #[cfg(target_os = "windows")]
 use crate::set_active_hwnd;
 use crate::{
@@ -119,8 +120,14 @@ pub fn create_dashboard_window(config: &WindowConfig) -> Result<(), i32> {
 
     // Log navigation events for debugging (especially useful on Linux/WebKitGTK)
     builder = builder.with_navigation_handler(|url: String| {
-        eprintln!("[plugin-ui] navigation: {}", url);
-        true
+        // BUG-20261222-001：wry 回调经 WebView2 COM 蹦床（extern "system"），
+        // 闭包内 panic 在蹦床边界 abort 宿主——导出壳屏障拦不到。兜底放行
+        // （本闭包只做日志，无状态）。
+        barrier("win nav dashboard", || {
+            eprintln!("[plugin-ui] navigation: {}", url);
+            true
+        })
+        .unwrap_or(true)
     });
 
     let _webview = builder.build(&window).map_err(|e| {
@@ -188,75 +195,84 @@ pub fn create_approval_window(config: &WindowConfig) -> Result<(), i32> {
         // 与 Dashboard 同款剪贴板放行（审批页输入框粘贴路径同依赖）。
         .with_clipboard(true)
         .with_navigation_handler(|url: String| -> bool {
-            // Intercept approval result navigation from JS
-            if url.contains("/__approval_result") {
-                let action = url
-                    .split("action=")
-                    .nth(1)
-                    .map(|s| s.split('&').next().unwrap_or("rejected"))
-                    .unwrap_or("rejected");
-                eprintln!(
-                    "[plugin-ui] Navigation handler: approval result = {}",
-                    action
-                );
-                set_approval_result(action);
-                return false; // Block navigation, we handled it
-            }
-            true // Allow all other navigations
+            // BUG-20261222-001：同上 COM 蹦床。兜底放行（结果槽未置位时
+            // 超时兜底线程照常自动拒绝，审批语义不因 panic 降级为放行）。
+            barrier("win nav approval", || {
+                // Intercept approval result navigation from JS
+                if url.contains("/__approval_result") {
+                    let action = url
+                        .split("action=")
+                        .nth(1)
+                        .map(|s| s.split('&').next().unwrap_or("rejected"))
+                        .unwrap_or("rejected");
+                    eprintln!(
+                        "[plugin-ui] Navigation handler: approval result = {}",
+                        action
+                    );
+                    set_approval_result(action);
+                    return false; // Block navigation, we handled it
+                }
+                true // Allow all other navigations
+            })
+            .unwrap_or(true)
         })
         .with_asynchronous_custom_protocol(
             "nemesis".into(),
             move |_webview_id, request, responder| {
-                let uri = request.uri().path();
+                // BUG-20261222-001：同上 COM 蹦床。屏障只包「算响应」（respond
+                // 消费 responder，必须在屏障外恰好一次）；panic → 500 诚实响应
+                // （WebView2 请求不回会挂起）。体内 .unwrap() 从此受屏障保护。
+                let response = barrier("win custom protocol", || {
+                    let uri = request.uri().path();
 
-                // Serve the approval HTML
-                if uri == "/__approval_page" {
-                    responder.respond(
+                    // Serve the approval HTML
+                    if uri == "/__approval_page" {
                         wry::http::Response::builder()
                             .status(200)
                             .header("Content-Type", "text/html; charset=utf-8")
                             .body(html_for_protocol.as_bytes().to_vec())
-                            .unwrap(),
-                    );
-                    return;
-                }
-
-                if uri.starts_with("/__approval_result") {
-                    let action = request
-                        .uri()
-                        .query()
-                        .and_then(|q| {
-                            q.split('&').find_map(|pair| {
-                                let mut parts = pair.splitn(2, '=');
-                                let key = parts.next()?;
-                                let value = parts.next()?;
-                                if key == "action" {
-                                    Some(value.to_string())
-                                } else {
-                                    None
-                                }
+                            .unwrap()
+                    } else if uri.starts_with("/__approval_result") {
+                        let action = request
+                            .uri()
+                            .query()
+                            .and_then(|q| {
+                                q.split('&').find_map(|pair| {
+                                    let mut parts = pair.splitn(2, '=');
+                                    let key = parts.next()?;
+                                    let value = parts.next()?;
+                                    if key == "action" {
+                                        Some(value.to_string())
+                                    } else {
+                                        None
+                                    }
+                                })
                             })
-                        })
-                        .unwrap_or_else(|| "rejected".to_string());
+                            .unwrap_or_else(|| "rejected".to_string());
 
-                    eprintln!("[plugin-ui] Approval result: {}", action);
-                    set_approval_result(&action);
+                        eprintln!("[plugin-ui] Approval result: {}", action);
+                        set_approval_result(&action);
 
-                    responder.respond(
                         wry::http::Response::builder()
                             .status(200)
                             .body("ok".as_bytes().to_vec())
-                            .unwrap(),
-                    );
-                    return;
-                }
-
-                responder.respond(
+                            .unwrap()
+                    } else {
+                        wry::http::Response::builder()
+                            .status(404)
+                            .body("not found".as_bytes().to_vec())
+                            .unwrap()
+                    }
+                })
+                .unwrap_or_else(|| {
                     wry::http::Response::builder()
-                        .status(404)
-                        .body("not found".as_bytes().to_vec())
-                        .unwrap(),
-                );
+                        .status(500)
+                        .body("internal error".as_bytes().to_vec())
+                        .unwrap_or_else(|_| {
+                            wry::http::Response::new("internal error".as_bytes().to_vec())
+                        })
+                });
+                responder.respond(response);
             },
         )
         .with_devtools(true)
@@ -309,47 +325,52 @@ pub fn create_approval_window(config: &WindowConfig) -> Result<(), i32> {
 /// checks `CLOSE_REQUESTED` and `BRING_TO_FRONT_REQUESTED` flags.
 fn run_event_loop(mut event_loop: EventLoop<()>, window: tao::window::Window) {
     event_loop.run_return(move |event, _, control_flow| {
-        *control_flow = ControlFlow::WaitUntil(
-            std::time::Instant::now() + std::time::Duration::from_millis(100),
-        );
+        // BUG-20261222-001：tao 事件回调经 wnd_proc（extern "system"），panic
+        // 曾穿边界 abort 宿主——吞掉留痕；ControlFlow 维持上一迭代值继续轮询
+        // （WaitUntil 100ms 节拍下 close 检测下一 tick 照常命中）。
+        barrier("win event loop", || {
+            *control_flow = ControlFlow::WaitUntil(
+                std::time::Instant::now() + std::time::Duration::from_millis(100),
+            );
 
-        // Check for bring-to-front request (from parent via WebSocket)
-        process_bring_to_front(&window);
+            // Check for bring-to-front request (from parent via WebSocket)
+            process_bring_to_front(&window);
 
-        // Check for close request (set by set_approval_result or timeout thread)
-        if is_close_requested() {
-            eprintln!("[plugin-ui] Event loop: close requested, exiting");
-            *control_flow = ControlFlow::Exit;
-            return;
-        }
-
-        match event {
-            Event::NewEvents(tao::event::StartCause::Init) => {
-                process_bring_to_front(&window);
+            // Check for close request (set by set_approval_result or timeout thread)
+            if is_close_requested() {
+                eprintln!("[plugin-ui] Event loop: close requested, exiting");
+                *control_flow = ControlFlow::Exit;
+                return;
             }
-            Event::MainEventsCleared => {
-                process_bring_to_front(&window);
-                if is_close_requested() {
-                    eprintln!("[plugin-ui] MainEventsCleared: close requested, exiting");
+
+            match event {
+                Event::NewEvents(tao::event::StartCause::Init) => {
+                    process_bring_to_front(&window);
+                }
+                Event::MainEventsCleared => {
+                    process_bring_to_front(&window);
+                    if is_close_requested() {
+                        eprintln!("[plugin-ui] MainEventsCleared: close requested, exiting");
+                        *control_flow = ControlFlow::Exit;
+                    }
+                }
+                Event::WindowEvent {
+                    event: WindowEvent::CloseRequested,
+                    ..
+                } => {
+                    eprintln!("[plugin-ui] CloseRequested event, exiting");
                     *control_flow = ControlFlow::Exit;
                 }
+                Event::WindowEvent {
+                    event: WindowEvent::Destroyed,
+                    ..
+                } => {
+                    eprintln!("[plugin-ui] Destroyed event, exiting");
+                    *control_flow = ControlFlow::Exit;
+                }
+                _ => {}
             }
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => {
-                eprintln!("[plugin-ui] CloseRequested event, exiting");
-                *control_flow = ControlFlow::Exit;
-            }
-            Event::WindowEvent {
-                event: WindowEvent::Destroyed,
-                ..
-            } => {
-                eprintln!("[plugin-ui] Destroyed event, exiting");
-                *control_flow = ControlFlow::Exit;
-            }
-            _ => {}
-        }
+        });
     });
 }
 

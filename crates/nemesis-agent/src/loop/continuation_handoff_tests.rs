@@ -986,6 +986,7 @@ impl nemesis_security::auditor::ApprovalManager for DenyingApprovalManager {
         Ok(nemesis_security::auditor::ApprovalVerdict {
             approved: false,
             note: Some("fallback arm should not be hit".to_string()),
+            system: false,
         })
     }
     fn request_approval_sync_ctx(
@@ -1005,6 +1006,7 @@ impl nemesis_security::auditor::ApprovalManager for DenyingApprovalManager {
         Ok(nemesis_security::auditor::ApprovalVerdict {
             approved: false,
             note: Some("sentinel denies".to_string()),
+            system: false,
         })
     }
 }

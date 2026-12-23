@@ -377,6 +377,54 @@ fn test_extract_target_multiedit_reads_first_edit_path() {
     assert_eq!(extract_target("multiedit", &serde_json::json!({})), "");
 }
 
+// BUG-20261220-011：multiedit 其余 edit 的 path = 批内次要目标（主 target
+// 仍是首个，见上）——按路径匹配的规则/审批记忆经它看见 edits[1..]。
+#[test]
+fn test_extract_secondary_targets_multiedit_lists_later_edit_paths() {
+    let args = serde_json::json!({"edits": [
+        {"path": "src/a.rs", "old_text": "x", "new_text": "y"},
+        {"path": "src/b.rs", "old_text": "p", "new_text": "q"},
+        {"path": "docs/c.md", "old_text": "m", "new_text": "n"}
+    ]});
+    assert_eq!(
+        extract_secondary_targets("multiedit", &args),
+        vec!["src/b.rs", "docs/c.md"]
+    );
+    // 单 edit / edits 空 / edits 缺失或类型不对 = 无次要目标。
+    assert!(
+        extract_secondary_targets(
+            "multiedit",
+            &serde_json::json!({"edits": [{"path": "src/a.rs"}]})
+        )
+        .is_empty()
+    );
+    assert!(extract_secondary_targets("multiedit", &serde_json::json!({"edits": []})).is_empty());
+    assert!(extract_secondary_targets("multiedit", &serde_json::json!({})).is_empty());
+    assert!(
+        extract_secondary_targets("multiedit", &serde_json::json!({"edits": "src/a.rs"}))
+            .is_empty()
+    );
+    // 空串 / 非字符串 path 条目剔除。
+    let holey = serde_json::json!({"edits": [
+        {"path": "src/a.rs"},
+        {"path": ""},
+        {"old_text": "no path"},
+        {"path": "src/c.rs"}
+    ]});
+    assert_eq!(
+        extract_secondary_targets("multiedit", &holey),
+        vec!["src/c.rs"]
+    );
+    // 单目标工具 = 空（主 target 已是全部操作对象）。
+    assert!(
+        extract_secondary_targets("edit_file", &serde_json::json!({"path": "a.rs"})).is_empty()
+    );
+    assert!(
+        extract_secondary_targets("exec", &serde_json::json!({"command": "ls a.rs b.rs"}))
+            .is_empty()
+    );
+}
+
 // mcp_discover stdio 臂投影 process_exec 后，target 必须
 // 取命令行本体（command + args 拼接）让 Layer 2 命令守卫 / process_rules /
 // 审计链照常工作（run_script 同款先例）；HTTP 臂（无 command）取 url。

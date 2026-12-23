@@ -218,6 +218,11 @@ func TestEchoParity(t *testing.T) {
 		{u("hello world")},
 		{u("第一条"), a("assistant 回复"), u("第二条")},
 		{u("多行\n内容\n保持原样")},
+		// BUG-20261220-007：F1 快照恒尾（user/system 两角色）——super-llm
+		// 兜底必须与 2.0 同用 LastBusinessMessage（跳快照回显业务消息），
+		// 裸尾取值会把快照帧当回复。
+		{u("ECHO-BIZ-7Q3"), u("<system-reminder>\n# Current Time / Environment snapshot\n2026-12-20 (Saturday)\n</system-reminder>")},
+		{{Role: "user", Content: "ECHO-BIZ-7Q4"}, {Role: "system", Content: "<system-reminder>\n# Current Time / Environment snapshot\n2026-12-20 (Saturday)\n</system-reminder>"}},
 	}
 	for i, msgs := range cases {
 		want := NewTestAI20().Process(msgs)

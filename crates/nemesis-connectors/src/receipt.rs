@@ -109,9 +109,15 @@ pub fn append_receipt(workspace: &Path, r: &Receipt) -> Result<(), String> {
     let path = dir.join(day_file_name(Utc::now().date_naive()));
     let mut f = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(&path)
         .map_err(|e| format!("打开回执文件失败 {}: {e}", path.display()))?;
+    // 逐条撕裂尾修复撤除（BUG-20261222-019，chat_log BUG-20261222-012 同
+    // 判据）：回执文件无锁多写者（多会话 agent loop 并发执行 connector
+    // 工具），补尾的探测+写与他写者 write_all 半途不可区分，补出的 `\n`
+    // 劈行。崩溃残留尾行由读端逐行隔离兜底（list_receipts lossy 解码 +
+    // 逐行 parse 跳过，粘行只损失粘住那条）。
     let line = serde_json::to_string(r).map_err(|e| format!("序列化回执失败: {e}"))?;
     // 整行（含换行）单次 write_all 行原子性——多会话
     // agent loop 并发执行 connector 工具时无锁 append 的 `writeln!`（正文

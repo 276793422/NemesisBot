@@ -1499,6 +1499,45 @@ async fn client_explicit_plain_mode_delivers() {
     assert_eq!(items[0].subject, "interop-explicit-plain");
 }
 
+/// BUG-20261221-060：EHLO 续行洪泛 fail-closed（响应级条数帽）。行级帽
+/// （BUG-20261205-024）只封单行 8KB；恶意/失灵服务器无限 `250-x` 续行曾可
+/// 灌 lines 内存 + 逐行重置 60s 超时挂死会话。129 条续行（> 帽 128，帽
+/// 语义 = 总行数含终行 ≤128）必须在终行前报「续行超限」——无帽实现会
+/// 合法收满全部续行直达终行（expect_err 红）。
+#[tokio::test]
+async fn client_ehlo_continuation_flood_hits_response_line_cap() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (r, mut w) = tokio::io::split(stream);
+        let mut r = BufReader::new(r);
+        w.write_all(b"220 fake ready\r\n").await.unwrap();
+        // 消费 EHLO 命令行（客户端此后进入读响应循环）。
+        let mut line = String::new();
+        let _ = r.read_line(&mut line).await;
+        let mut flood = String::new();
+        for _ in 0..129 {
+            flood.push_str("250-x\r\n");
+        }
+        flood.push_str("250 OK\r\n");
+        w.write_all(flood.as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+    });
+    let st = ClientSettings {
+        enabled: true,
+        smtp_host: "127.0.0.1".into(),
+        smtp_port: port,
+        username: "bot@corp.example".into(),
+        tls_mode: "plain".into(),
+        ..Default::default()
+    };
+    let err = crate::client::send(&st, "peer@corp.example", "s", "b")
+        .await
+        .expect_err("续行洪泛必须报错而非吞下 129 行");
+    assert!(err.contains("续行超限"), "报错须点名条数帽，got: {err}");
+}
+
 // ---------------------------------------------------------------------------
 // BUG-20261205-024 有界行读（先限长后缓冲）
 // ---------------------------------------------------------------------------

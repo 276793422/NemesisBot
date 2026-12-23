@@ -116,6 +116,19 @@ describe('WorkbenchView 横条与决定史', () => {
     expect(w.find('[data-test="wb-unattended-banner"]').exists()).toBe(true)
   })
 
+  it('BUG-20261220-009：强人工闸（plan_confirm/delivery_accept）不受无人值守横幅影响', async () => {
+    // 两 kind 都是 timeout_secs=0 永不倒计时——「到点按默认动作继续」横幅
+    // 对它们是错误陈述，unattended=true 也不显示。
+    for (const kind of ['plan_confirm', 'delivery_accept']) {
+      paramsMock = { kind: `touchpoint-${kind}`, id: '9' }
+      requestMock.mockImplementation((_m, cmd) => cmd === 'get'
+        ? Promise.resolve({ touchpoint: { ...TP, kind, deadline_ms: 0 }, issue: ISSUE, overdue: false, default_action: 'await_human', unattended: true, timeout_secs: 0 })
+        : Promise.resolve({}))
+      const w = await mountView()
+      expect(w.find('[data-test="wb-unattended-banner"]').exists(), kind).toBe(false)
+    }
+  })
+
   it('归档项目只读横幅：project_archived=true 显示且操作条隐藏；false/缺席不显示', async () => {
     requestMock.mockImplementation((_m, cmd) => cmd === 'get'
       ? Promise.resolve({ touchpoint: TP, issue: ISSUE, overdue: false, default_action: 'proceed_with_draft', unattended: false, timeout_secs: 1800, project_archived: true })

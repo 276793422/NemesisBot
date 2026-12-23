@@ -505,5 +505,6 @@ pub(crate) fn sweep_dispatch_timeouts(
     for_review
 }
 
-#[cfg(test)]
+// BUG-20261219-022：cov_tests 用例全部以 board 为前提，随 board feature 闸（裁剪配置下测试目标可编译）。
+#[cfg(all(test, feature = "board"))]
 mod cov_tests;

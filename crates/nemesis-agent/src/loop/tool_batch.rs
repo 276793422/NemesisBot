@@ -904,7 +904,7 @@ impl AgentLoop {
         None
     }
 
-    /// 器官 8e-2：校验重试预算终局判定——连续畸形参数烧完预算即
+    /// 器官 8e-2：校验重试预算终局判定——连续畸形参数烧穿预算即
     /// bound consecutive validation failures so a struggling
     /// model cannot burn the whole max_turns budget on the same
     /// malformed arguments. Same latch pattern as escalation — a bare
@@ -918,7 +918,10 @@ impl AgentLoop {
         validation_failures: u32,
         tc_name: &str,
     ) -> Option<AgentEvent> {
-        if validation_failures >= self.validation_retry_budget() {
+        // BUG-20261220-003：严格大于——预算内第 budget 个连续畸形调用不停轮
+        // （批内双畸形也换到一次带回灌的自纠轮，P2C「看到错误 → 下轮自纠」
+        // 在其动机场景成立）；第 budget+1 个连败才终局。
+        if validation_failures > self.validation_retry_budget() {
             warn!(
                 "[AgentLoop] Validation retry budget exhausted ({}); stopping turn.",
                 validation_failures

@@ -165,16 +165,19 @@ pub fn convert_config(data: &HashMap<String, Value>) -> (Value, Vec<String>) {
         .and_then(|v| v.get("defaults"))
         .and_then(|v| v.get("llm"))
         .and_then(|v| v.as_str());
-    let (effective_provider, effective_bare): (String, String) = if !defaults_model.is_empty() {
-        (
-            infer_provider_from_model(defaults_model).to_string(),
-            defaults_model.to_string(),
-        )
-    } else if let Some(llm) = defaults_llm {
+    // BUG-20261219-006：双字段并存时优先级必须与上方 llm 重写同序（llm
+    // first、model 兜底）——旧实现替换臂 model-first，llm 引用与替换出的
+    // 条目分家，首启不命中 model_list。取值函数两侧同形。
+    let (effective_provider, effective_bare): (String, String) = if let Some(llm) = defaults_llm {
         match llm.split_once('/') {
             Some((p, b)) => (p.to_string(), b.to_string()),
             None => (infer_provider_from_model(llm).to_string(), llm.to_string()),
         }
+    } else if !defaults_model.is_empty() {
+        (
+            infer_provider_from_model(defaults_model).to_string(),
+            defaults_model.to_string(),
+        )
     } else {
         (String::new(), String::new())
     };

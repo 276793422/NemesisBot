@@ -3,8 +3,10 @@ import { setActivePinia, createPinia } from 'pinia'
 import { mount, flushPromises } from '@vue/test-utils'
 
 // 2026-11-12 会话分叉入口（PLAN 234 批次 5）：message-time 回退按钮组收编为
-// 「⋯」三点菜单 + assistant 行「⑂ 从此分叉」直达 fork。本 spec 钉：
+// 「⋯」三点菜单 + assistant 行「从此分叉」直达 fork。本 spec 钉：
 // - 菜单项构成：rewind 两项原样保留 + 分叉项只在 assistant 行；
+// - 图标槽契约（2026-12-20）：每项 16px 描边图标槽 + 纯文字标签——项内
+//   不再内嵌 ↻/⏪/⑂ glyph 前缀（各字符渲染宽度不一，文字起点对不齐）；
 // - 分叉参数（BUG-2 修复 2026-11-23）：直传 jsonl 绝对行号 message_index
 //   （= 消息 rowIndex）+ anchor_content 内容锚——换算在后端
 //   message_index_to_turn，前端不再自数轮次（窗口相对值曾把 70 轮会话切到
@@ -124,6 +126,27 @@ describe('ChatPanel「⋯」消息菜单与会话分叉入口', () => {
     const asstItems = await openMsgMenu(w, 'assistant')
     expect(asstItems.some((t) => t.includes('删除整轮'))).toBe(true)
     expect(asstItems.some((t) => t.includes('从此分叉'))).toBe(true)
+    w.unmount()
+  })
+
+  it('图标槽契约（2026-12-20）：每项恰一 16px 描边图标 + 纯文字标签（无 glyph 前缀）', async () => {
+    const w = await mountWithHistory([
+      { role: 'user', content: 'q1' },
+      { role: 'assistant', content: 'a1' },
+    ])
+    await openMsgMenu(w, 'assistant')
+
+    const items = Array.from(document.querySelectorAll<HTMLElement>('.msg-menu-item'))
+    expect(items.length).toBe(3)
+    for (const el of items) {
+      const icons = el.querySelectorAll('svg.msg-menu-icon')
+      expect(icons.length, '每项恰一个图标槽').toBe(1)
+      expect(icons[0].getAttribute('viewBox')).toBe('0 0 24 24')
+      // 文字只装在 .msg-menu-label 里，不带任何前缀字符
+      const label = el.querySelector('.msg-menu-label')
+      expect(label, '标签 span 存在').toBeTruthy()
+      expect(['重新生成', '删除整轮', '从此分叉']).toContain(label!.textContent?.trim())
+    }
     w.unmount()
   })
 

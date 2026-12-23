@@ -28,6 +28,48 @@ impl Drop for SvcEnv {
     }
 }
 
+/// BUG-20261219-022：ClusterHandoff 原料——与 gateway.rs 生产装配同源（bridge
+/// 槽取自 ClusterWiring，不借 board+cluster 闸的 ctx 槽）；cluster 按值进
+/// init_post_agent 之前截取，各裁剪配置下调用点零 cfg。
+#[cfg(feature = "cluster")]
+struct HandoffSrc(
+    std::sync::Arc<std::sync::OnceLock<std::sync::Arc<nemesis_cluster::cluster::Cluster>>>,
+);
+#[cfg(not(feature = "cluster"))]
+struct HandoffSrc;
+
+impl HandoffSrc {
+    fn capture(cluster: &ClusterWiring) -> Self {
+        #[cfg(feature = "cluster")]
+        {
+            Self(cluster.bridge_cluster_slot.clone())
+        }
+        #[cfg(not(feature = "cluster"))]
+        {
+            let _ = cluster;
+            Self
+        }
+    }
+
+    fn build(&self, post: &super::super::post_agent::PostAgentWiring) -> ClusterHandoff {
+        #[cfg(feature = "cluster")]
+        {
+            ClusterHandoff {
+                bridge_cluster_slot: self.0.clone(),
+                cluster_adapter: post.cluster_adapter.clone(),
+                cluster_arc_ref: post.cluster_arc_ref.clone(),
+            }
+        }
+        #[cfg(not(feature = "cluster"))]
+        {
+            let _ = (self, post);
+            ClusterHandoff {}
+        }
+    }
+}
+
+// BUG-20261219-022：board 依赖用例随 board feature 闸（裁剪配置下测试目标可编译）。
+#[cfg(feature = "board")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn init_services_full_phase_with_device_and_board_sync_arms() {
     let guard_env = {
@@ -119,6 +161,7 @@ async fn init_services_full_phase_with_device_and_board_sync_arms() {
     assert!(agent.initial_tool_count > 0, "默认工具必须已注册");
 
     let mut web_server = web.web_server;
+    let handoff_src = HandoffSrc::capture(&cluster);
     let post = init_post_agent(
         &ctx,
         &mut web_server,
@@ -130,11 +173,7 @@ async fn init_services_full_phase_with_device_and_board_sync_arms() {
     .await
     .expect("post_agent 装配");
 
-    let cluster_handoff = ClusterHandoff {
-        bridge_cluster_slot: ctx.autopilot_cluster_slot.clone(),
-        cluster_adapter: post.cluster_adapter.clone(),
-        cluster_arc_ref: post.cluster_arc_ref.clone(),
-    };
+    let cluster_handoff = handoff_src.build(&post);
     let services = init_services(
         &ctx,
         web_server,
@@ -174,6 +213,7 @@ async fn init_services_full_phase_with_device_and_board_sync_arms() {
 }
 
 /// cron 服务当前 job 数（锁内快照；闭包数据不可 Clone，取计数即可）。
+#[cfg(feature = "board")]
 fn guard_last_job_count(ctx: &GatewayCtx) -> usize {
     ctx.cron_service.lock().unwrap().list_jobs(true).len()
 }
@@ -183,6 +223,8 @@ fn guard_last_job_count(ctx: &GatewayCtx) -> usize {
 /// node_id 落盘（enabled cluster 必走；disabled 形态 cluster_adapter
 /// 在场但 lan_ip 选择/落盘同样执行——本测聚焦 enabled + bridge Some）。
 /// relay 用死端点 127.0.0.1:9（dial 即刻拒绝，泵自重连只打日志）。
+// BUG-20261219-022：资产落盘块与 board 钩子依赖 board+cluster，随闸。
+#[cfg(all(feature = "board", feature = "cluster"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn init_services_enabled_cluster_bridge_identity_and_asset_persist() {
     let guard_env = {
@@ -274,6 +316,7 @@ async fn init_services_enabled_cluster_bridge_identity_and_asset_persist() {
         .await
         .expect("agent 装配（死端点模型，无 LLM 调用）");
     let mut web_server = web.web_server;
+    let handoff_src = HandoffSrc::capture(&cluster);
     let post = init_post_agent(
         &ctx,
         &mut web_server,
@@ -301,11 +344,7 @@ async fn init_services_enabled_cluster_bridge_identity_and_asset_persist() {
         post.agent_adapter.clone(),
         web.channel_manager.clone(), // BUG-20261119-194：Step 14c 延迟 start_all
         10,
-        ClusterHandoff {
-            bridge_cluster_slot: ctx.autopilot_cluster_slot.clone(),
-            cluster_adapter: post.cluster_adapter.clone(),
-            cluster_arc_ref: post.cluster_arc_ref.clone(),
-        },
+        handoff_src.build(&post),
     )
     .await
     .expect("init_services enabled");
@@ -351,6 +390,7 @@ async fn init_services_enabled_cluster_bridge_identity_and_asset_persist() {
 // 复用本文件 SvcEnv 守卫；全网络面归零（web/gateway:0、死端点模型），
 // 无 LLM 调用；闭包在 assemble 内接线，无需 init_services 全链。
 // ---------------------------------------------------------------------------
+#[cfg(feature = "board")]
 mod wave6 {
     use crate::commands::gateway::{ClusterWiring, GatewayCtx, init_cluster};
 
@@ -718,6 +758,8 @@ async fn w3_cron_pauses_job_when_parent_session_deleted() {
 // watcher、合并依赖注入、resume/retry/父单/项目/总结五钩注册、
 // stuck-review 启动重放清扫）。coordinator 家族角色 = peers.toml
 // [node] role = "master"；网络面照抄上方 enabled 形态（端口 0/预占）。
+// BUG-20261219-022：board 钩子装配区依赖 board+cluster，随闸。
+#[cfg(all(feature = "board", feature = "cluster"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn w6_boot_master_cluster_arms_board_review_hooks() {
     let guard_env = {
@@ -800,6 +842,7 @@ async fn w6_boot_master_cluster_arms_board_review_hooks() {
         .await
         .expect("agent 装配（死端点模型）");
     let mut web_server = web.web_server;
+    let handoff_src = HandoffSrc::capture(&cluster);
     let post = init_post_agent(
         &ctx,
         &mut web_server,
@@ -822,11 +865,7 @@ async fn w6_boot_master_cluster_arms_board_review_hooks() {
         post.agent_adapter.clone(),
         web.channel_manager.clone(), // BUG-20261119-194：Step 14c 延迟 start_all
         10,
-        ClusterHandoff {
-            bridge_cluster_slot: ctx.autopilot_cluster_slot.clone(),
-            cluster_adapter: post.cluster_adapter.clone(),
-            cluster_arc_ref: post.cluster_arc_ref.clone(),
-        },
+        handoff_src.build(&post),
     )
     .await
     .expect("init_services master 形态");
@@ -1003,6 +1042,7 @@ async fn channel_start_all_deferred_until_agent_inbound_subscribed() {
         .await
         .expect("agent 装配（死端点模型，无 LLM 调用）");
     let mut web_server = web.web_server;
+    let handoff_src = HandoffSrc::capture(&cluster);
     let post = init_post_agent(
         &ctx,
         &mut web_server,
@@ -1014,11 +1054,7 @@ async fn channel_start_all_deferred_until_agent_inbound_subscribed() {
     .await
     .expect("post_agent 装配");
 
-    let cluster_handoff = ClusterHandoff {
-        bridge_cluster_slot: ctx.autopilot_cluster_slot.clone(),
-        cluster_adapter: post.cluster_adapter.clone(),
-        cluster_arc_ref: post.cluster_arc_ref.clone(),
-    };
+    let cluster_handoff = handoff_src.build(&post);
     let services = init_services(
         &ctx,
         web_server,
@@ -1047,4 +1083,30 @@ async fn channel_start_all_deferred_until_agent_inbound_subscribed() {
     // 优雅收尾（同姊妹测试）。
     services.svc_mgr.shutdown();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(15), services.web_handle).await;
+}
+
+#[test]
+#[cfg(all(feature = "security", feature = "compliance"))]
+fn read_baseline_raw_tolerates_bom_prefixed_config() {
+    // BUG-20261221-028 回归锁：BOM 前缀 config.json 必须解析出 baseline
+    // 配置（裸读时代 → Null → 基线配置静默丢）。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(
+        &path,
+        format!(
+            "\u{feff}{}",
+            r#"{"security":{"baseline":{"enabled":true}}}"#
+        ),
+    )
+    .unwrap();
+    let raw = super::read_baseline_raw(&path);
+    assert_eq!(
+        raw.pointer("/security/baseline/enabled"),
+        Some(&serde_json::Value::Bool(true)),
+        "BOM 前缀文件的 baseline 配置必须可读"
+    );
+    // 坏文件维持 Null 降级语义。
+    std::fs::write(&path, "[{broken").unwrap();
+    assert_eq!(super::read_baseline_raw(&path), serde_json::Value::Null);
 }

@@ -1571,6 +1571,35 @@ async fn steer_subagent_validation_chain_rejects() {
     assert!(err.contains("跨引擎"), "loop_origin 不一致拒绝: {err}");
 }
 
+/// BUG-20261219-013：delegate（集群远端）任务 steer 诚实拒绝——入册抄宿主
+/// loop_origin 使 origin 闸放行，但本地 steer 队列无人消费（子代理跑在
+/// B 端），旧形态乐观假确认、指令静默丢失。loop_origin 用 "main" 证明
+/// 拒绝来自 delegate 闸而非跨引擎闸。
+#[tokio::test]
+async fn steer_subagent_rejects_delegate_origin() {
+    let _logs = crate::test_support::capture_logs();
+    let agent_loop = AgentLoop::new(Box::new(DetachedMockProvider::failing()), test_config());
+    let id = "subagent:steer-t-del-0".to_string();
+    crate::subagent_registry::global().begin(crate::subagent_registry::SubagentBegin {
+        id: id.clone(),
+        parent_session_key: "agent:main:session:steer_t".to_string(),
+        parent_chat_id: String::new(),
+        origin: "delegate".to_string(),
+        agent_id: "default".to_string(),
+        task: "集群委派任务".to_string(),
+        role: String::new(),
+        tools_profile: "readonly".to_string(),
+        depth: 1,
+        background: true,
+        loop_origin: "main".to_string(),
+        bg_task_id: Some("bg-del".to_string()),
+    });
+    let err = agent_loop.steer_subagent(&id, "转向").unwrap_err();
+    assert!(err.contains("远端"), "delegate 拒绝: {err}");
+    let (nt, ns) = agent_loop.inbox_handle().pending(&id);
+    assert_eq!((nt, ns), (0, 0), "拒绝路径不得入队");
+}
+
 /// estop 冻结投递（loop 侧兜底闸——WSAPI handler 另有前置闸）。
 #[tokio::test]
 async fn steer_subagent_rejects_while_estop_engaged() {

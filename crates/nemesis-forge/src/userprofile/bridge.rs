@@ -121,12 +121,15 @@ pub fn append_lessons(workspace: &Path, lessons: &[LessonEntry]) {
     }
     let _w = WRITE_LOCK.lock();
     let Ok(mut f) = std::fs::OpenOptions::new()
+        .read(true)
         .create(true)
         .append(true)
         .open(&path)
     else {
         return;
     };
+    // 撕裂尾修复（BUG-20261222-006）：append 前补齐无换行尾巴不粘连。
+    let _ = nemesis_utils::file::repair_torn_tail(&mut f);
     use std::io::Write;
     for mut l in lessons.iter().cloned() {
         l.id = next_id();
@@ -164,10 +167,13 @@ pub fn ack_lessons(workspace: &Path, ids: &[String]) -> Result<usize, String> {
     // RMW 全程持锁（BUG-20261125-004）：读在锁外时，读→写窗内 sweep 并发
     // append 的行不在本次快照里，整文件写回即静默丢失。
     let _w = WRITE_LOCK.lock();
-    let content = std::fs::read_to_string(&path).map_err(|e| format!("read lessons: {e}"))?;
+    // 逐行解码（BUG-20261222-006）：撕裂尾读失败不再阻断显式消费；
+    // 解析失败行重写仍原样保留（下述 Err 臂不变）。
+    let raw = std::fs::read(&path).map_err(|e| format!("read lessons: {e}"))?;
+    let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
     let mut acked = 0usize;
     let mut out = String::new();
-    for line in content.lines() {
+    for line in &lines {
         match serde_json::from_str::<LessonEntry>(line) {
             Ok(mut l) => {
                 if l.status == LESSON_STATUS_PENDING && ids.iter().any(|i| i == &l.id) {
@@ -193,11 +199,13 @@ pub fn ack_lessons(workspace: &Path, ids: &[String]) -> Result<usize, String> {
 
 /// 全量读取（缺失 = 空 vec；损坏行跳过）。
 fn all_lessons(workspace: &Path) -> Vec<LessonEntry> {
-    let Ok(content) = std::fs::read_to_string(outbound_lessons_path(workspace)) else {
+    // 逐行解码（BUG-20261222-006）：撕裂尾只损失自身，队列不整文件静默空。
+    let Ok(raw) = std::fs::read(outbound_lessons_path(workspace)) else {
         return Vec::new();
     };
-    content
-        .lines()
+    let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
+    lines
+        .iter()
         .filter_map(|l| serde_json::from_str::<LessonEntry>(l).ok())
         .collect()
 }
@@ -274,11 +282,13 @@ pub fn observations_path(workspace: &Path) -> PathBuf {
 
 /// 全量读取观察队列（缺失 = 空 vec；损坏行跳过）。
 fn all_observations(workspace: &Path) -> Vec<ObservationEntry> {
-    let Ok(content) = std::fs::read_to_string(observations_path(workspace)) else {
+    // 逐行解码（BUG-20261222-006，all_lessons 同款）。
+    let Ok(raw) = std::fs::read(observations_path(workspace)) else {
         return Vec::new();
     };
-    content
-        .lines()
+    let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
+    lines
+        .iter()
         .filter_map(|l| serde_json::from_str::<ObservationEntry>(l).ok())
         .collect()
 }
@@ -312,12 +322,15 @@ pub fn append_observations(workspace: &Path, entries: &[ObservationEntry]) -> us
     }
     let admitted = budget.min(entries.len());
     let Ok(mut f) = std::fs::OpenOptions::new()
+        .read(true)
         .create(true)
         .append(true)
         .open(&path)
     else {
         return 0;
     };
+    // 撕裂尾修复（BUG-20261222-006）：append 前补齐无换行尾巴不粘连。
+    let _ = nemesis_utils::file::repair_torn_tail(&mut f);
     use std::io::Write;
     for mut o in entries.iter().take(admitted).cloned() {
         o.id = next_id();
@@ -362,10 +375,12 @@ pub fn resolve_observation(
     let path = observations_path(workspace);
     // RMW 全程持锁（BUG-20261125-004，同 ack_lessons）。
     let _w = WRITE_LOCK.lock();
-    let content = std::fs::read_to_string(&path).map_err(|e| format!("read observations: {e}"))?;
+    // 逐行解码（BUG-20261222-006，ack_lessons 同款）。
+    let raw = std::fs::read(&path).map_err(|e| format!("read observations: {e}"))?;
+    let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
     let mut resolved: Option<ObservationEntry> = None;
     let mut out = String::new();
-    for line in content.lines() {
+    for line in &lines {
         match serde_json::from_str::<ObservationEntry>(line) {
             Ok(mut o) => {
                 if o.status == OBS_STATUS_PENDING && o.id == id {
@@ -421,14 +436,17 @@ pub fn prune_lessons_older_than(workspace: &Path, cutoff_ms: i64) -> Result<usiz
     // RMW 全程持锁（BUG-20261125-004，同 ack_lessons）；缺文件早退在锁内
     // 发生（parking_lot 无 poison，提前 return 即释放）。
     let _w = WRITE_LOCK.lock();
-    let content = match std::fs::read_to_string(&path) {
+    // 逐行解码（BUG-20261222-006）：撕裂尾不阻断清理；解析失败行重写仍
+    // 原样保留（下述 Err 臂不变）。
+    let raw = match std::fs::read(&path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(format!("read lessons: {e}")),
     };
+    let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
     let mut pruned = 0usize;
     let mut out = String::new();
-    for line in content.lines() {
+    for line in &lines {
         match serde_json::from_str::<LessonEntry>(line) {
             Ok(l) => {
                 if l.status == LESSON_STATUS_ACKED && l.ts_ms < cutoff_ms {
@@ -460,14 +478,16 @@ pub fn prune_observations_older_than(workspace: &Path, cutoff_ms: i64) -> Result
     let path = observations_path(workspace);
     // RMW 全程持锁（BUG-20261125-004，同 ack_lessons）。
     let _w = WRITE_LOCK.lock();
-    let content = match std::fs::read_to_string(&path) {
+    // 逐行解码（BUG-20261222-006，prune_lessons 同款）。
+    let raw = match std::fs::read(&path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(format!("read observations: {e}")),
     };
+    let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
     let mut pruned = 0usize;
     let mut out = String::new();
-    for line in content.lines() {
+    for line in &lines {
         match serde_json::from_str::<ObservationEntry>(line) {
             Ok(o) => {
                 let resolved_at = o.resolved_ts_ms.unwrap_or(o.ts_ms);

@@ -555,14 +555,23 @@ fn test_cli_build_with_all_flags() {
     let names: Vec<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
     assert!(names.contains(&"gateway"));
     assert!(names.contains(&"model"));
-    assert!(names.contains(&"cluster"));
+    // BUG-20261219-022：子命令随 feature 条件编译，按 cfg! 断言（裁剪配置不断言缺席命令）。
+    if cfg!(feature = "cluster") {
+        assert!(names.contains(&"cluster"));
+    }
     assert!(names.contains(&"agent"));
     assert!(names.contains(&"channel"));
-    assert!(names.contains(&"security"));
-    assert!(names.contains(&"scanner"));
+    if cfg!(feature = "security") {
+        assert!(names.contains(&"security"));
+    }
+    if cfg!(feature = "scanner") {
+        assert!(names.contains(&"scanner"));
+    }
     assert!(names.contains(&"skills"));
     assert!(names.contains(&"mcp"));
-    assert!(names.contains(&"forge"));
+    if cfg!(feature = "forge") {
+        assert!(names.contains(&"forge"));
+    }
     assert!(names.contains(&"cors"));
     assert!(names.contains(&"cron"));
 }
@@ -844,11 +853,20 @@ fn test_cli_has_version_command() {
     assert!(names.contains(&"version"));
     assert!(names.contains(&"status"));
     assert!(names.contains(&"shutdown"));
-    assert!(names.contains(&"migrate"));
-    assert!(names.contains(&"auth"));
+    // BUG-20261219-022：子命令随 feature 条件编译，按 cfg! 断言。
+    if cfg!(feature = "migrate") {
+        assert!(names.contains(&"migrate"));
+    }
+    if cfg!(feature = "auth") {
+        assert!(names.contains(&"auth"));
+    }
     assert!(names.contains(&"log"));
-    assert!(names.contains(&"workflow"));
-    assert!(names.contains(&"voice"));
+    if cfg!(feature = "workflow") {
+        assert!(names.contains(&"workflow"));
+    }
+    if cfg!(feature = "voice") {
+        assert!(names.contains(&"voice"));
+    }
 }
 
 // =========================================================================

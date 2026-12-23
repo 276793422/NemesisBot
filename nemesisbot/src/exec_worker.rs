@@ -241,6 +241,15 @@ fn protect_config_tree_from_env(v: Option<&std::ffi::OsStr>) -> bool {
     v != Some(std::ffi::OsStr::new("0"))
 }
 
+/// 会话独立配置 overlay 守卫解析（项目会话独立配置分层装载批 2）：env
+/// `NEMESISBOT_PROTECT_OVERLAY_CONFIG` 缺席 = None（无守卫，老网关 spawn
+/// 的子进程字节不变）；在场 = Some(路径)——子进程围栏对同一文件装同款
+/// 写删拒守卫（与 gateway 侧 `WorkspaceBoundary.protect_overlay_config`
+/// 同根同语义，executor 分离形态下守卫两侧同根）。纯函数便于测试。
+fn protect_overlay_config_from_env(v: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+    v.map(std::path::PathBuf::from)
+}
+
 /// exec deny 自定义词表解析（2026-11-08 接线激活）：gateway 侧只在
 /// 自定义激活形态注入（`ExecutorChannel::env_pairs`），缺席 = None =
 /// 内置默认词表（现状）。分隔符 `\x1f`（unit separator，regex 词表不含
@@ -299,6 +308,13 @@ async fn run_loop(workspace: &str) -> Result<()> {
     // per-call 与 persistent 子进程共用本函数——一处接线两链同治。
     let knowledge_config_path =
         std::env::var_os("NEMESISBOT_EXECUTOR_KNOWLEDGE_CONFIG").map(std::path::PathBuf::from);
+    // 会话独立配置 overlay 守卫镜像（分层装载批 2）：gateway 侧只在项目
+    // 形态注入 `NEMESISBOT_PROTECT_OVERLAY_CONFIG`（缺席 = None 无守卫，
+    // 老 spawn 字节不变）。项目+executor 组合形态下 agent_home 在围栏
+    // extra_roots 内，overlay 文件是围栏放行的自我提权点——子进程必须
+    // 装同款守卫，开关一侧被绕即守卫失效。
+    let protect_overlay_config =
+        protect_overlay_config_from_env(std::env::var_os("NEMESISBOT_PROTECT_OVERLAY_CONFIG"));
     let cfg = SharedToolConfig {
         workspace: Some(workspace.to_string()),
         // 子进程侧同样设界——executor 工作区即边界根。
@@ -331,6 +347,9 @@ async fn run_loop(workspace: &str) -> Result<()> {
                 // 形态=true 治理面不可触碰；项目会话形态=false 项目 config/
                 // 是项目内容）。
                 protect_config_tree,
+                // 会话独立配置 overlay 守卫镜像（分层装载批 2）：env 透传
+                // 路径的精确文件写删拒（项目形态 Some；缺席 None 无守卫）。
+                protect_overlay_config,
                 // 读族专属放行根（goal 系统⑤）：executor 子进程无此需求
                 // （主会话 goals/ 本在 root 内；项目会话 executor 形态无
                 // goal 轮注入），恒空。

@@ -40,6 +40,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// 单次响应续行条数帽（BUG-20261221-060，续行帽家族）：行级帽
+/// （read_line_bounded 8KB/行，BUG-20261205-024 横向）只封单行，续行条数
+/// 无界 = 恶意/失灵服务器无限 `250-x` 续行灌 lines 内存 + 逐行超时重置
+/// 挂死会话。EHLO 合法应答 ≤40 行量级，128 裕量充分（响应级总量上限
+/// = 128×8KB = 1MB）。
+const MAX_RESPONSE_LINES: usize = 128;
+
 /// client 段配置（resolved 形态；`password_ref` 由宿主解析后以 `password`
 /// 注入——插件不见 vault）。
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -499,6 +506,14 @@ async fn read_response_all<R: AsyncRead + Unpin>(
 ) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
     loop {
+        // BUG-20261221-060：续行条数帽（帽语义 = 总行数含终行 ≤128）——
+        // 恶意/失灵服务器无限续行曾可灌 lines 内存 + 逐行超时重置挂死会话。
+        if lines.len() >= MAX_RESPONSE_LINES {
+            return Err(format!(
+                "响应续行超限（>{} 行，疑似恶意/失灵服务器）",
+                MAX_RESPONSE_LINES
+            ));
+        }
         let line = read_line(reader).await?;
         let trimmed = line.trim_end();
         if trimmed.len() < 3 {

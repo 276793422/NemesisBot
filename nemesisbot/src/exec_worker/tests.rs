@@ -1338,6 +1338,31 @@ fn protect_config_tree_env_zero_disables() {
 }
 
 // ---------------------------------------------------------------------------
+// 会话独立配置 overlay 守卫 env 镜像解析（分层装载批 2）：缺席 = None
+// （老网关/主 ws/裸构造 spawn 的子进程无守卫，字节不变）；在场 =
+// Some(路径)，与 gateway 侧 WorkspaceBoundary.protect_overlay_config
+// 同根同语义（项目+executor 组合形态守卫两侧同根）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn protect_overlay_config_env_none_when_unset() {
+    assert!(
+        protect_overlay_config_from_env(None).is_none(),
+        "env 未设 = 无守卫（主 ws 形态旧行为）"
+    );
+}
+
+#[test]
+fn protect_overlay_config_env_path_passthrough() {
+    let v = std::ffi::OsString::from(r"C:\proj\.nemesisbot\agents\p1\home\config\config.json");
+    let got = protect_overlay_config_from_env(Some(v.clone())).expect("Some(path)");
+    assert_eq!(got, std::path::PathBuf::from(v), "路径逐字节透传不变形");
+    // 空串也是 Some（gateway 侧只在有 overlay 面时注入，空串不该出现；
+    // 透传不纠偏与 deny_patterns 家族一致——装配面保证非空）。
+    assert!(protect_overlay_config_from_env(Some(std::ffi::OsString::new())).is_some());
+}
+
+// ---------------------------------------------------------------------------
 // exec deny 自定义词表 env 解析（2026-11-08 接线激活）：gateway 侧只在
 // 自定义激活形态注入（\x1f 分隔），缺席 = None = 内置默认词表。
 // ---------------------------------------------------------------------------

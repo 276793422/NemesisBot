@@ -28,27 +28,33 @@ pub(crate) fn open_browser(url: &str) -> Result<(), String> {
         // 分隔符——带查询串的 URL 在第一个 & 处被截断，余下 key=value 段被
         // 当独立命令执行。改 explorer 直启：URL 单一 argv 无 shell 中间层
         // （& 逐字保留）；GUI 子系统无控制台窗，无需 CREATE_NO_WINDOW。
-        windows_browser_command(url)
-            .spawn()
+        // BUG-20261219-012：收尸走 spawn_reap 单一真相源（BUG-20261117-087
+        // 同族第三面——087 横扫只收编 oauth/shell_open，本面漏网）。
+        let url = url.to_string();
+        nemesis_utils::spawn_reap::spawn_detached(|| windows_browser_command(&url).spawn())
             .map_err(|e| format!("opening browser: {}", e))?;
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open")
-            .arg(url)
-            .spawn()
-            .map_err(|e| format!("opening browser: {}", e))?;
+        // BUG-20261219-012：同上，收尸走 spawn_reap。
+        let url = url.to_string();
+        nemesis_utils::spawn_reap::spawn_detached(|| {
+            std::process::Command::new("open").arg(&url).spawn()
+        })
+        .map_err(|e| format!("opening browser: {}", e))?;
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
     {
-        std::process::Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .map_err(|e| format!("opening browser: {}", e))?;
+        // BUG-20261219-012：同上，收尸走 spawn_reap。
+        let url = url.to_string();
+        nemesis_utils::spawn_reap::spawn_detached(|| {
+            std::process::Command::new("xdg-open").arg(&url).spawn()
+        })
+        .map_err(|e| format!("opening browser: {}", e))?;
         Ok(())
     }
 

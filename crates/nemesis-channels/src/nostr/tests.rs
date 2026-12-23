@@ -424,14 +424,14 @@ fn test_parse_relay_frame_variants() {
         Some(RelayFrame::Event(_))
     ));
 
-    // EOSE / NOTICE → 忽略。
+    // EOSE → 忽略；NOTICE → Notice（BUG-20261221-053 运营层消息可见化）。
     assert!(matches!(
         parse_relay_frame(r#"["EOSE","nemesisbot"]"#),
         Some(RelayFrame::Ignored)
     ));
     assert!(matches!(
         parse_relay_frame(r#"["NOTICE","hi"]"#),
-        Some(RelayFrame::Ignored)
+        Some(RelayFrame::Notice(_))
     ));
     // 非法 JSON → None。
     assert!(parse_relay_frame("not json").is_none());
@@ -932,4 +932,52 @@ fn b016_register_seen_duplicate_returns_true_and_keeps_oldest_seq() {
     assert!(processor.register_seen("e1"), "重复丢弃");
     // 重复命中不得重写序号（首见序号 0 必须保留——序号反映首次登记先后）
     assert_eq!(processor.seen_events.read()["e1"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261221-053：NIP-01 OK 发布回执此前落 Ignored 整帧不可见——relay
+// 拒收（accepted=false）时 send() 已按「送达任一 relay」返回 Ok，失败
+// 永久不可观测。解析臂单测（ pumps 臂日志由编译+形态锚定）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bug053_parse_relay_frame_ok_receipt() {
+    // 接受回执：["OK", event_id, true, ""].
+    let ok = parse_relay_frame(r#"["OK","abc123",true,""]"#);
+    match ok {
+        Some(RelayFrame::Ok {
+            event_id,
+            accepted,
+            message,
+        }) => {
+            assert_eq!(event_id, "abc123");
+            assert!(accepted);
+            assert_eq!(message, "");
+        }
+        other => panic!("OK 帧必须解析为 RelayFrame::Ok，得到 {other:?}"),
+    }
+
+    // 拒收回执：accepted=false + 原因 message 逐字保留。
+    let rejected = parse_relay_frame(r#"["OK","deadbeef",false,"invalid: pow challenge failed"]"#);
+    match rejected {
+        Some(RelayFrame::Ok {
+            event_id,
+            accepted,
+            message,
+        }) => {
+            assert_eq!(event_id, "deadbeef");
+            assert!(!accepted);
+            assert_eq!(message, "invalid: pow challenge failed");
+        }
+        other => panic!("拒收回执必须解析为 RelayFrame::Ok，得到 {other:?}"),
+    }
+
+    // 形态缺损（accepted 非布尔 / 缺 message）：诚实落默认，不炸。
+    assert!(matches!(
+        parse_relay_frame(r#"["OK","xyz"]"#),
+        Some(RelayFrame::Ok {
+            accepted: false,
+            ..
+        })
+    ));
 }

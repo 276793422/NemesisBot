@@ -437,6 +437,7 @@ pub(super) fn build_shared_tool_config(
             // 实例治理配置树保护（BUG-20261213-049）：主 workspace 装配开启
             // （config/ 治理 agent 自身权限，文件工具写删族不得触碰）。
             protect_config_tree: true,
+            protect_overlay_config: None,
             read_extra_roots: Vec::new(),
         })),
         // F2 睡眠累计预算（等待事件化计划 2026-12-02）：本装配器覆盖的

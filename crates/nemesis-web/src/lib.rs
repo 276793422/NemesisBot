@@ -142,6 +142,13 @@ mod chat_dedup_tests;
 #[cfg(test)]
 mod test_home;
 
+// 锚 env 统一写锁（NEMESIS_ROOT_ANCHOR 进程级）：skins 与 selfupdate 锚
+// 测试共用（BUG-20261129-017 起）。原住 skins::tests 闸内——selfupdate-only
+// 裁剪配置借不到锁编译红，上移 crate 根随任一消费方 feature 进面
+//（BUG-20261219-023）。
+#[cfg(all(test, any(feature = "skins", feature = "selfupdate")))]
+pub(crate) static ANCHOR_ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[cfg(test)]
 mod sse_chat_extra_tests;
 #[cfg(all(test, feature = "workflow"))]

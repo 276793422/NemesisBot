@@ -458,7 +458,12 @@ fn write_chat_entry(
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+    let mut file = match OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&path)
+    {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!("[chat_log] Failed to open {}: {}", path.display(), e);
@@ -470,6 +475,12 @@ fn write_chat_entry(
             return;
         }
     };
+    // BUG-20261222-012：-009 的逐条 repair_torn_tail（尾无 `\n` 即补写）在
+    // 多写者热路径是撕裂源——「安静好尾」与「他线程 write_all 半途的尾」在
+    // append 时刻不可区分，补出的 `\n` 把别人的行劈成两条；r100 实测 1600
+    // 行出 1610（竞态 10 连中）。逐条读-判-写破坏 R100 单次 write_all 原子
+    // 性，撤；崩溃残留尾行由读侧逐行隔离兜底（粘行只损失粘住的那条，
+    // torn_tail_tests 新契约钉）。
     let mut entry = serde_json::json!({
         "role": role,
         "content": content,
@@ -622,26 +633,35 @@ pub fn read_chat_log(
     )) else {
         return (Vec::new(), 0, false, 0);
     };
-    // is_file 而非 exists：Linux 上 File::open 对目录成功（O_RDONLY 合法），
-    // 而下面 BufReader::lines() 的 count/filter_map 在 read Err（目录 fd 每次
-    // read 都 EISDIR，Lines 迭代器不熔断）上会无限自旋。目录占位按缺失处理
-    // （Windows 上 open 目录本就失败走同臂）。（2026-09-01 Linux 首跑暴露）
-    let file = match File::open(&path) {
-        Ok(f) => f,
+    // BUG-20261222-009：读侧逐行隔离（006 家族同款 decode_jsonl_lines）。
+    // 旧 BufReader::lines() 在非法 UTF-8 行（撕裂尾行）返 Err 即中断——
+    // 其后全部记录从视图消失（写侧 repair 已保全的后续行同样被截断丢）。
+    // 逐行隔离：坏行只损失自身（仍占 raw 行号坐标），后续记录照常加载。
+    // std::fs::read 对目录 Err（Linux EISDIR；2026-09-01 首跑实录旧形态
+    // 对目录 fd 无限自旋）走同臂——原 is_file 语义由 read 失败臂等价承接。
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
         Err(_) => return (Vec::new(), 0, false, 0),
     };
+    let (raw_lines, invalid_lines) = nemesis_utils::file::decode_jsonl_lines(&bytes);
+    // BUG-20261222-012：坏行（撕裂残留/粘行）只损失自身（-009 隔离），
+    // 但丢行不允许无痕（boundary 写侧同纪律）——降级登记表泵健康面。
+    if invalid_lines > 0 {
+        nemesis_utils::degraded::report(
+            "chat_log",
+            format!(
+                "read {}: {invalid_lines} invalid line(s) skipped",
+                path.display()
+            ),
+        );
+    }
 
     let whole_log = limit >= 100_000;
     let mut total = 0usize;
     let mut raw_window: std::collections::VecDeque<String> = Default::default();
     let mut parsed_window: std::collections::VecDeque<Option<Value>> = Default::default();
-    for item in std::io::BufReader::new(file).lines() {
-        // 计数含 Err 项（旧 count() 语义逐字节保持）；Err 后中断（旧
-        // count 照数、pass2 读不到——窗口端等价于在此截断）。
+    for raw in raw_lines {
         total += 1;
-        let Ok(raw) = item else {
-            break;
-        };
         // 静态加密：信封行先解密再进窗/解析（明文行零拷贝放行，
         // 新旧行平滑共存）；total 保持 raw 行号坐标（解密不改行数——
         // rewind message_index 锚与前端行编号链的契约不受影响）。
@@ -718,14 +738,16 @@ pub fn read_boundary_events(session_key: &str) -> Vec<Value> {
     )) else {
         return Vec::new();
     };
-    let file = match File::open(&path) {
-        Ok(f) => f,
+    // BUG-20261222-009：读侧逐行隔离——旧 lines().map_while(ok) 在非法
+    // UTF-8 撕裂行处断流，其后事件从审计/重放视图消失（009 同族读侧）。
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
         Err(_) => return Vec::new(),
     };
-    std::io::BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+    nemesis_utils::file::decode_jsonl_lines(&bytes)
+        .0
+        .iter()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .collect()
 }
 
@@ -1001,7 +1023,9 @@ pub(crate) mod home_files {
 // --- 全局平面旧位置（存量公式；拍板 4 原地永迁） ---
 
 /// 全局平面聊天记录路径（存量公式，与 [`log_path`] 的 GlobalFlat 臂同源）。
-fn flat_log_path(session_key: &str) -> PathBuf {
+/// pub(crate)（BUG-20261219-027）：chat_trash 整树臂只读消费——纯公式零
+/// 副作用，读位不得走 [`log_path`]（定形内联）。
+pub(crate) fn flat_log_path(session_key: &str) -> PathBuf {
     let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
     singleton()
         .sessions_log_dir()
@@ -1016,24 +1040,65 @@ pub(crate) fn flat_pending_path(session_key: &str) -> PathBuf {
         .join(format!("{}.pending", safe_key))
 }
 
-/// 全局平面 busy 指令队列 sidecar。
-fn flat_iqueue_path(session_key: &str) -> PathBuf {
+/// 全局平面 busy 指令队列 sidecar。pub(crate)（BUG-20261219-030）：删除
+/// 级联按纯公式位作废 A3 两族，零定形副作用。
+pub(crate) fn flat_iqueue_path(session_key: &str) -> PathBuf {
     let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
     singleton()
         .sessions_log_dir()
         .join(format!("{}.iqueue", safe_key))
 }
 
-/// 全局平面通告 stash sidecar。
-fn flat_notices_path(session_key: &str) -> PathBuf {
+/// 全局平面通告 stash sidecar。pub(crate)（BUG-20261219-030）：同上。
+pub(crate) fn flat_notices_path(session_key: &str) -> PathBuf {
     let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
     singleton()
         .sessions_log_dir()
         .join(format!("{}.notices", safe_key))
 }
 
-/// 全局平面边界事件 sidecar。
-fn flat_boundary_path(session_key: &str) -> PathBuf {
+/// 追加后缀派生（A3 镜像 tmp / take 临时名 / 删除级联的公式单一真相源）。
+///
+/// **追加而非替换扩展**：三族侧车（pending/iqueue/notices）同会话并存，
+/// [`Path::with_extension`] 会把 `.iqueue` 换掉造成跨族撞名；sanitize 白名单
+/// 保留点号（`a.b` 形态直通），替换扩展还会截错名。
+pub(crate) fn with_appended_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// 作废 A3 两族（busy 指令队列 + 通告 stash）在给定镜像位的全部盘上形态
+/// （BUG-20261219-030）：镜像本体 + `.taking` 崩溃残留 + `.mirror.tmp` 残留。
+///
+/// 旧口径「删除级联不认领、交 sweeper『会话已删 = 作废』臂收敛」的漏洞：
+/// sweeper 是 gateway 内 10s tick（headless `run` / 无 web 装配的实例根本没有
+/// sweeper），窗口内同键重建的会话 hydrate 会把前任的排队/通告收走注入；
+/// typed 会话的 A3 在树内随整树删除，只有全局平面档留下这条不对称。调用
+/// 时点 = 会话删除的不可逆线**之后**（回滚不再可能）——提前作废会让一次
+/// 失败回滚的删除白白丢掉在世会话的持有区。只删给定两位、不读锚不定形；
+/// 返回删除失败的位及其错误（调用方按自身上下文 warn 留痕，不阻塞删除
+/// 主流程；在世写入器可能重写镜像、或作废失败的残留，交 sweeper「会话已删
+/// = 作废」臂兜底收敛）。
+pub(crate) fn void_a3_at(iqueue: &Path, notices: &Path) -> Vec<(PathBuf, std::io::Error)> {
+    let mut failed = Vec::new();
+    for base in [iqueue, notices] {
+        for path in [
+            base.to_path_buf(),
+            with_appended_suffix(base, ".taking"),
+            with_appended_suffix(base, ".mirror.tmp"),
+        ] {
+            if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&path) {
+                failed.push((path, e));
+            }
+        }
+    }
+    failed
+}
+
+/// 全局平面边界事件 sidecar。pub(crate)（BUG-20261219-028）：chat_trash
+/// 整树臂存量扁平绑定平面材料收集，纯公式零副作用。
+pub(crate) fn flat_boundary_path(session_key: &str) -> PathBuf {
     let safe_key = nemesis_utils::sanitize::sanitize_path_segment(session_key);
     singleton()
         .boundary_events_dir()
@@ -2073,6 +2138,18 @@ pub fn delete_chat_log(session_key: &str) {
         &nemesis_path::default_path_manager().workspace(),
         session_key,
     );
+    // BUG-20261220-002：会话错误记录跟随删（硬删臂补齐）——软删/purge 臂
+    // 自 BUG-20261215-013 起级联过滤本会话 episode 行（含全量对话快照，
+    // 比 capture 更敏感），硬删（不可恢复语义更强）反而漏级联，报文滞留
+    // 到写满才轮转。目录按 workspace 真相源寻址（dir_for），失败 fail-open
+    // （行留存交后续删除/purge 重试）。清空（clear）刻意不级联：会话保留
+    // 语义，错误取证与被清内容账本同一保留决策。
+    crate::r#loop::session_error_recorder::SessionErrorRecorder::forget_session_in(
+        &crate::r#loop::session_error_recorder::dir_for(
+            &nemesis_path::default_path_manager().workspace(),
+        ),
+        session_key,
+    );
     let mpath = meta_path(session_key);
     if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&mpath) {
         tracing::warn!("[chat_log] Failed to delete {}: {}", mpath.display(), e);
@@ -2097,6 +2174,62 @@ pub fn delete_chat_log(session_key: &str) {
     // （2026-11-03 snooze 排队） 第四件套——暂停期 pending 队列随会话
     // 删除级联清理（会话没了，重放无主；滞留会被 orphan sweep 无限重试）。
     delete_session_pending(session_key);
+    // BUG-20261219-030：A3 两族（busy 指令队列 / 通告 stash，含 `.taking` /
+    // `.mirror.tmp` 残留）随删——旧口径交 sweeper 收敛，但 sweeper 是 gateway
+    // 内 10s tick（headless `run` 没有），窗口内同键重建的会话 hydrate 会把
+    // 前任持有区收走注入。平面位全删（与 delete_session_pending「双根全删」
+    // 同口径）；typed 会话自有 A3 在树内，随上方整树回收。
+    for (path, e) in void_a3_at(
+        &flat_iqueue_path(session_key),
+        &flat_notices_path(session_key),
+    ) {
+        tracing::warn!(
+            "[chat_log] Failed to void A3 sidecar {}: {}",
+            path.display(),
+            e
+        );
+    }
+    // BUG-20261219-030：wip 中断现场 / replay 台账随删（平面位；树内位随整树
+    // 回收）。BUG-20261220-001：级联收敛到 [`cascade_record_sidecars`] 单点
+    // （双根候选 + todo 同面覆盖；此前本块只删平面位两件，且删除入口与
+    // 清空入口的副产物级联面不一致）。
+    cascade_record_sidecars(session_key);
+}
+
+/// BUG-20261220-001：清空/删除共用的记录面副产物级联（wip 中断现场 /
+/// replay 投影台账 / todo 清单；lenient 双根候选，零定形副作用——寻址走
+/// [`record_read_candidates`] / [`session_todo_candidates`]，与删除级联同
+/// 纪律）。此前 clear 只截 jsonl + boundary：wip 滞留 = 同键会话首轮
+/// consume_previous 注入前任「中断现场」（headless `run` 无 sweeper，无
+/// 收敛臂）；replay 台账滞留 = 已清对话的注入内容（摘要/记忆注入正文）仍
+/// 在 Logs 面可读；`/clear` 与 `chat.clear` 入口连 todo 也不清（sessions.
+/// clear 在 web 层单独清 todo，三入口级联面不一致）。best-effort：单件
+/// 失败 warn 留痕不阻塞主操作。A3 两族（iqueue/notices）**不在此列**：
+/// 清空语义 = 会话保留，busy 排队指令照常投递（删除的 A3 级联见
+/// [`delete_chat_log`] 的 `void_a3_at`）。
+fn cascade_record_sidecars(session_key: &str) {
+    let ws = nemesis_path::default_path_manager().workspace();
+    let mut targets: Vec<PathBuf> = Vec::new();
+    targets.extend(record_read_candidates(
+        session_key,
+        home_files::WIP,
+        &crate::wip_journal::flat_wip_path(&ws, session_key),
+    ));
+    targets.extend(record_read_candidates(
+        session_key,
+        home_files::REPLAY,
+        &crate::replay::flat_replay_ledger_path(session_key),
+    ));
+    targets.extend(session_todo_candidates(&ws, session_key));
+    for path in targets {
+        if let Err(e) = nemesis_utils::fsutil::remove_file_retry(&path) {
+            tracing::warn!(
+                "[chat_log] Failed to cascade record sidecar {}: {}",
+                path.display(),
+                e
+            );
+        }
+    }
 }
 
 /// Clear (truncate) a session's chat log, keeping the file. Used by session
@@ -2116,6 +2249,9 @@ pub fn clear_chat_log(session_key: &str) -> Result<(), String> {
     // CLI /clear（BUG-20261116-032 修复后走本函数）与 WSAPI chat.clear
     // 对零历史会话都会误报失败。
     if !path.exists() {
+        // BUG-20261220-001：零历史幂等不清主语义，但异常路径滞留的副产物
+        // （wip/replay/todo）照清——残留不清则同键下轮注入前任中断现场。
+        cascade_record_sidecars(session_key);
         return Ok(());
     }
     // （扩展计划 D5） 清空即全删——清空前取原始行，成功后全额按
@@ -2165,6 +2301,9 @@ pub fn clear_chat_log(session_key: &str) -> Result<(), String> {
             format!("clear boundary write failed: {} ({e})", bpath.display()),
         );
     }
+    // BUG-20261220-001：副产物级联（wip/replay/todo）——前置读取失败路径
+    // 不级联（fail-closed：内容保留 = 现场一并保留，可重试）。
+    cascade_record_sidecars(session_key);
     Ok(())
 }
 
@@ -2704,10 +2843,17 @@ pub fn append_session_pending(
     }
     let mut f = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(&path)
         .map_err(|e| format!("pending 写入失败: {e}"))?;
-    writeln!(f, "{line}").map_err(|e| format!("pending 写入失败: {e}"))?;
+    // 整行（含换行）单次 write_all（writeln! 两段写并发插段粘行，receipt
+    // 016 同款）。逐条 repair_torn_tail 撤除（BUG-20261222-012，
+    // write_chat_entry 同注：多写者热路径补尾竞态）。
+    let mut buf = line;
+    buf.push('\n');
+    f.write_all(buf.as_bytes())
+        .map_err(|e| format!("pending 写入失败: {e}"))?;
     Ok(existing + 1)
 }
 
@@ -2941,9 +3087,7 @@ pub(crate) fn notices_stash_path(session_key: &str) -> PathBuf {
 /// 方（闸门热路径；丢持久性有内存态顶住，重启后该条丢失 = A3 至少一次
 /// 语义的诚实降级）。
 pub(crate) fn mirror_write(path: &PathBuf, lines: &[String]) {
-    let mut tmp_os = path.clone().into_os_string();
-    tmp_os.push(".mirror.tmp");
-    let tmp = PathBuf::from(tmp_os);
+    let tmp = with_appended_suffix(path, ".mirror.tmp");
     if lines.is_empty() {
         if path.exists()
             && let Err(e) = nemesis_utils::fsutil::remove_file_retry(path)
@@ -2998,9 +3142,7 @@ fn mirror_read<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
 /// 崩溃残留（rename 后删除前终止）由扫描器把 `{stem}.{own}.taking` 纳入
 /// 名单（与 pending 同纪律）。
 fn mirror_take_raw(path: &PathBuf) -> Option<String> {
-    let mut tmp_os = path.clone().into_os_string();
-    tmp_os.push(".taking");
-    let tmp = PathBuf::from(tmp_os);
+    let tmp = with_appended_suffix(path, ".taking");
     let src = if tmp.exists() {
         tmp.clone()
     } else {
@@ -3104,8 +3246,10 @@ pub fn restore_notice_stash(session_key: &str, entries: &[crate::inbox::Persiste
 
 /// 列出全部有指令队列侧车残留的会话键（含 `.taking` 崩溃残留——
 /// rename 后删除前终止的窗口，与 [`pending_sessions`] 同纪律）。输出按
-/// 键排序去重。删除级联（会话删除）不认领：会话已删的残留由 sweeper
-/// 的「会话已删 = 作废」臂收敛（与 drain_orphan_pending 同型）。
+/// 键排序去重。删除级联自 BUG-20261219-030 起认领全局平面位
+/// （[`void_a3_at`]：软删在不可逆线后、硬删收尾）；本扫描器 + sweeper 的
+/// 「会话已删 = 作废」臂仍是兜底——在世写入器在作废之后重写镜像、或作废
+/// 失败的残留由它收敛（与 drain_orphan_pending 同型）。
 /// v3 批次 1：双源并扫（全局平面 + home 树内固定名）。
 pub fn instruction_queue_sessions() -> Vec<String> {
     let mut out = sidecar_sessions(&["iqueue", "taking"], "iqueue");
@@ -3563,7 +3707,12 @@ pub fn append_boundary_event(session_key: &str, kind: &str, detail: &str) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+    let mut file = match OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&path)
+    {
         Ok(f) => f,
         Err(e) => {
             tracing::warn!(
@@ -3574,6 +3723,7 @@ pub fn append_boundary_event(session_key: &str, kind: &str, detail: &str) {
             return;
         }
     };
+    // 逐条 repair_torn_tail 撤除（BUG-20261222-012，write_chat_entry 同注）。
     let entry = serde_json::json!({
         "role": "boundary",
         "event": kind,

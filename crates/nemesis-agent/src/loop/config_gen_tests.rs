@@ -111,12 +111,13 @@ fn l18_superseded_prepare_is_retryable() {
     // 准备基于 base=1；随后并发赢家以**更新的盘上内容**先发布（模拟盘上已
     // 推进到更新的文件状态），输家发布被拒。
     let prepared = loop_
-        .prepare_config_generation(std::fs::read(&path).unwrap())
+        .prepare_config_generation(std::fs::read(&path).unwrap(), None)
         .expect("prepare succeeds");
     let winner_raw = br#"{"agents":{"image_downscale":true}}"#.to_vec();
     let winner = PreparedConfig {
         base_generation: 1,
         raw: winner_raw.clone(),
+        overlay_raw: None,
         value: std::sync::Arc::new(serde_json::json!({"agents": {"image_downscale": true}})),
     };
     assert!(matches!(loop_.publish_prepared_config(winner), Ok(true)));
@@ -133,6 +134,7 @@ fn l18_superseded_prepare_is_retryable() {
     let converged = PreparedConfig {
         base_generation: 1,
         raw: winner_raw,
+        overlay_raw: None,
         value: std::sync::Arc::new(serde_json::json!({"agents": {"image_downscale": true}})),
     };
     assert!(matches!(
@@ -363,7 +365,7 @@ fn l18_concurrent_republish_and_readers_smoke() {
 fn l19_prepare_rejects_array_payload() {
     let loop_ = fresh_loop();
     // PreparedConfig 无 Debug，不能用 expect_err——match 模式取 Err。
-    let err = match loop_.prepare_config_generation(b"[]".to_vec()) {
+    let err = match loop_.prepare_config_generation(b"[]".to_vec(), None) {
         Ok(p) => panic!(
             "array payload unexpectedly prepared ({} bytes)",
             p.raw.len()
@@ -372,4 +374,140 @@ fn l19_prepare_rejects_array_payload() {
     };
     assert!(err.contains("must be a JSON object"), "err={err}");
     assert!(err.contains("array"), "err={err}");
+}
+
+// ---------------------------------------------------------------------------
+// 会话独立配置 overlay（分层装载批 3）：世代层双文件化——绑定缺席/新建/
+// 修改/删除四态内容闸 + 合并视图读者 + 坏 overlay last-known-good。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn l19_overlay_missing_publishes_base_only() {
+    // 绑定到尚未物化的 overlay（惰性物化合法预备态）：代内 = 纯主档，
+    // overlay_raw None——与单文件旧行为逐字节同语义。
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(dir.path(), "config.json", cfg_with(false, 7));
+    let overlay = dir
+        .path()
+        .join("agents")
+        .join("p1")
+        .join("home")
+        .join("config")
+        .join("config.json");
+    let loop_ = fresh_loop();
+    loop_.set_config_overlay_path(Some(overlay));
+    assert_eq!(
+        loop_.config_generation_seq(),
+        0,
+        "standalone：无主档面不发布"
+    );
+    loop_.set_config_path(path);
+    assert_eq!(loop_.config_generation_seq(), 1);
+    assert_eq!(loop_.current_rate_limit_retries(), 7);
+    assert!(
+        loop_
+            .config_gen
+            .read()
+            .as_ref()
+            .unwrap()
+            .overlay_raw
+            .is_none()
+    );
+    // 反复 round start 零发布（overlay 缺席态字节恒 None，内容闸双锚短路）。
+    loop_.check_config_reload();
+    assert_eq!(loop_.config_generation_seq(), 1);
+}
+
+#[test]
+fn l19_overlay_creation_and_modification_picked_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(dir.path(), "config.json", cfg_with(false, 7));
+    let overlay = dir.path().join("overlay.json");
+    let loop_ = fresh_loop();
+    loop_.set_config_overlay_path(Some(overlay.clone()));
+    loop_.set_config_path(path);
+    assert_eq!(loop_.config_generation_seq(), 1);
+    // 新建 overlay（覆盖标量）→ 内容闸捕获（overlay_raw None→Some），合并
+    // 视图读者见覆盖值；主档兄弟键存活（深合并）。
+    std::fs::write(
+        &overlay,
+        serde_json::to_string(&serde_json::json!({
+            "agents": {"image_downscale": true}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    loop_.check_config_reload();
+    assert_eq!(loop_.config_generation_seq(), 2);
+    assert!(loop_.current_image_downscale(), "overlay 覆盖胜出");
+    assert_eq!(loop_.current_rate_limit_retries(), 7, "主档兄弟键存活");
+    // 修改 overlay → 再次发布，覆盖值更新。
+    std::fs::write(
+        &overlay,
+        serde_json::to_string(&serde_json::json!({
+            "agents": {"image_downscale": false, "defaults": {"rate_limit_retries": 9}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    loop_.check_config_reload();
+    assert_eq!(loop_.config_generation_seq(), 3);
+    assert!(!loop_.current_image_downscale());
+    assert_eq!(loop_.current_rate_limit_retries(), 9);
+}
+
+#[test]
+fn l19_overlay_deletion_falls_back_to_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(dir.path(), "config.json", cfg_with(false, 7));
+    let overlay = dir.path().join("overlay.json");
+    let loop_ = fresh_loop();
+    loop_.set_config_overlay_path(Some(overlay.clone()));
+    loop_.set_config_path(path);
+    std::fs::write(
+        &overlay,
+        r#"{"agents":{"defaults":{"rate_limit_retries":9}}}"#,
+    )
+    .unwrap();
+    loop_.check_config_reload();
+    assert_eq!(loop_.current_rate_limit_retries(), 9);
+    // 删除 overlay（Some→None 合法态）→ 发布回落主档，读者回 7。
+    std::fs::remove_file(&overlay).unwrap();
+    loop_.check_config_reload();
+    assert_eq!(loop_.config_generation_seq(), 3);
+    assert_eq!(
+        loop_.current_rate_limit_retries(),
+        7,
+        "删除 overlay 回落主档"
+    );
+    assert!(
+        loop_
+            .config_gen
+            .read()
+            .as_ref()
+            .unwrap()
+            .overlay_raw
+            .is_none()
+    );
+}
+
+#[test]
+fn l19_overlay_bad_json_keeps_last_known_good() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(dir.path(), "config.json", cfg_with(false, 7));
+    let overlay = dir.path().join("overlay.json");
+    let loop_ = fresh_loop();
+    loop_.set_config_overlay_path(Some(overlay.clone()));
+    loop_.set_config_path(path);
+    std::fs::write(&overlay, r#"{"agents":{"image_downscale":true}}"#).unwrap();
+    loop_.check_config_reload();
+    assert!(loop_.current_image_downscale());
+    // overlay 写坏（坏 JSON）→ 校验失败保留上一代（last-known-good 家族
+    // 纪律），代不前进；修好立即恢复。
+    std::fs::write(&overlay, "{broken").unwrap();
+    loop_.check_config_reload();
+    assert!(loop_.current_image_downscale(), "坏 overlay 期间现行代保留");
+    std::fs::write(&overlay, r#"{"agents":{"image_downscale":false}}"#).unwrap();
+    loop_.check_config_reload();
+    assert!(!loop_.current_image_downscale(), "修好立即恢复");
 }

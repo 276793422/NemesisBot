@@ -428,6 +428,72 @@ fn collect_recent_artifacts(
     }
 }
 
+/// 树杀指令护栏（BUG-20261223-026）：`taskkill /T` 先枚举整棵树、收尾才
+/// 下杀，护栏内中止指令 = 枚举未完成时整棵树杀被丢弃；护栏须容得下高
+/// 负载下的指令运行时长。
+const TREE_KILL_GUARD: Duration = Duration::from_secs(20);
+
+/// 超时树杀（shell.rs `kill_child_tree` / background_registry::tree_kill`
+/// 同款语义的同步形态）：Windows = `taskkill /T /F`（OS 级树遍历，无 PID
+/// 重用窗口的收杀面由内核枚举整棵后代树）；Unix = 进程组 SIGKILL（配合
+/// sh -c 的会话形态按 pid 组收）。尽力而为：[`TREE_KILL_GUARD`] 护栏
+/// （try_wait 轮询），超护栏/失败不阻塞超时错误返回——调用方紧随的
+/// `child.kill()` 兜底直杀包装 shell。同步上下文（std::process）无法复用
+/// async 版，独立薄实现。
+fn kill_package_tree(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    kill_tree_bounded(pid, tree_kill_command);
+}
+
+/// 树杀指令构造：Windows = `taskkill /T /F`（OS 级树遍历）+ CREATE_NO_WINDOW；
+/// Unix = 进程组 SIGKILL。CREATE_NO_WINDOW 在 Windows 臂内应用——函数无外层
+/// 绑定（外层 `mut` 在 Linux 面判 unused_mut；外层绑定再尾返回判 let_and_return）。
+fn tree_kill_command(pid: u32) -> std::process::Command {
+    if cfg!(windows) {
+        let mut c = std::process::Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+        }
+        c
+    } else {
+        let mut c = std::process::Command::new("kill");
+        c.args(["-9", "--", &format!("-{pid}")]);
+        c
+    }
+}
+
+/// 同步有界树杀：指令进程最多等满 [`TREE_KILL_GUARD`]（try_wait 轮询）。
+/// 指令构造经入参注入——回归锁以「先延迟再收杀」的慢替身钉护栏语义。
+fn kill_tree_bounded(pid: u32, build_tree_kill: impl FnOnce(u32) -> std::process::Command) {
+    let mut cmd = build_tree_kill(pid);
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut guard = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let deadline = std::time::Instant::now() + TREE_KILL_GUARD;
+    while guard.try_wait().map(|s| s.is_none()).unwrap_or(false)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if guard.try_wait().map(|s| s.is_none()).unwrap_or(true) {
+        warn!(
+            pid,
+            guard_secs = TREE_KILL_GUARD.as_secs(),
+            "树杀指令超护栏中止：整棵树可能未杀净（调用方直杀兜底只覆盖直接子进程）"
+        );
+    }
+    let _ = guard.kill();
+    let _ = guard.wait();
+}
+
 /// 执行单条打包命令（带墙钟超时与 Windows `CREATE_NO_WINDOW` 禁弹窗约束）。
 pub(crate) fn run_package_command(
     working_dir: &Path,
@@ -435,11 +501,20 @@ pub(crate) fn run_package_command(
     timeout_secs: u64,
 ) -> Result<CommandRunOutput, String> {
     let mut cmd = if cfg!(windows) {
+        // raw_arg/creation_flags 同源于 CommandExt（Windows）。
+        #[cfg(windows)]
+        use std::os::windows::process::CommandExt;
         let mut c = std::process::Command::new("cmd");
-        c.args(["/C", command]);
+        c.arg("/C");
+        // BUG-20261221-024：raw_arg 原样传串（anchor.rs / cc_hooks.rs 同型
+        // 先例）——默认 argv 转义把内嵌引号变 `\"`，cmd 不认，带引号打包
+        // 命令假 FAIL。
+        #[cfg(windows)]
+        c.raw_arg(command);
+        #[cfg(not(windows))]
+        c.arg(command);
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             c.creation_flags(CREATE_NO_WINDOW);
         }
@@ -451,29 +526,43 @@ pub(crate) fn run_package_command(
     };
 
     cmd.current_dir(working_dir)
+        // BUG-20261221-024：stdin 钉 null（anchor 同款）——读 stdin 的打包
+        // 脚本在无人值守形态下会挂到超时。
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // BUG-20261221-024：env 凭据剥离（BUG-20261117-048 家族闸；anchor 同款
+    // ）——打包命令是 LLM 起草产物，`%VAR%` 展开可经 stdout 摘要外泄凭据。
+    let _stripped = nemesis_utils::env_sanitize::sanitize_command(&mut cmd);
+    // 树杀前提：Unix 侧进程组（BUG-20261220-016；对齐 shell.rs
+    // kill_child_tree 配套——`kill -9 -- -pid` 按进程组定向，子进程须是组长）。
+    // process_group 是 CommandExt trait 方法，cfg(unix) 块内导入才可见
+    // （commands/channel.rs 同款；漏导入 = Linux face E0599，BUG-20261222-011）。
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动打包命令进程失败（{command}）：{e}"))?;
 
-    // 独立读取 stdout / stderr 线程防止大输出塞满管道死锁。
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stdout_pipe {
-            let _ = std::io::Read::read_to_end(r, &mut buf);
-        }
-        String::from_utf8_lossy(&buf).to_string()
+    // 独立读取 stdout / stderr 线程防止大输出塞满管道死锁。读线程经
+    // mpsc 回传（BUG-20261220-017，对齐 anchor.rs run_exec_anchor「exit
+    // 后带超时回收」形态）——后台化孙进程持住管道写端时读线程等 EOF
+    // 不到，裸 join() 会无限阻塞，超时契约被正常退出路径绕过。
+    // BUG-20261221-024：有界读循环（anchor 同款丢头保尾）——超长构建日志
+    // 不再整段驻留内存；ARTIFACT: 声明行在脚本末尾，保尾不伤标记契约。
+    let (out_tx, out_rx) = std::sync::mpsc::channel::<String>();
+    let (err_tx, err_rx) = std::sync::mpsc::channel::<String>();
+    let stdout_pipe = child.stdout.take();
+    let _stdout_handle = std::thread::spawn(move || {
+        let _ = out_tx.send(bounded_pipe_capture(stdout_pipe.map(|p| Box::new(p) as _)));
     });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut r) = stderr_pipe {
-            let _ = std::io::Read::read_to_end(r, &mut buf);
-        }
-        String::from_utf8_lossy(&buf).to_string()
+    let stderr_pipe = child.stderr.take();
+    let _stderr_handle = std::thread::spawn(move || {
+        let _ = err_tx.send(bounded_pipe_capture(stderr_pipe.map(|p| Box::new(p) as _)));
     });
 
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.max(5));
@@ -484,6 +573,13 @@ pub(crate) fn run_package_command(
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     timed_out = true;
+                    // 树杀先行（BUG-20261220-016；shell.rs kill_child_tree
+                    // 同款语义）：打包命令经 cmd /C / sh -c 包装，真实工作
+                    // 进程（npm/node、cargo/rustc）是孙进程——只杀直接子进程
+                    // 会留下孤儿工作树（持文件锁 → 重试轮撞 Windows sharing
+                    // violation 烧尽预算假停车；残留孙进程写产物还污染重试
+                    // 轮的 mtime 证据面）。
+                    kill_package_tree(Some(child.id()));
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
@@ -497,8 +593,18 @@ pub(crate) fn run_package_command(
         }
     };
 
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
+    // 排水回收（BUG-20261220-017）：2s 宽限/流，到点诚实放弃（对齐
+    // anchor.rs「孙进程占住管道时诚实放弃，不阻塞」语义）。超时臂同样
+    // 受益：taskkill 留下韧性孙进程时读线程仍有界。放弃即丢弃管道内
+    // 未 EOF 的残余输出（anchor 同款边界），stderr 注记指明不完整。
+    let drain_grace = Duration::from_secs(2);
+    let out_res = out_rx.recv_timeout(drain_grace);
+    let err_res = err_rx.recv_timeout(drain_grace);
+    let stdout = out_res.clone().unwrap_or_default();
+    let mut stderr = err_res.clone().unwrap_or_default();
+    if out_res.is_err() || err_res.is_err() {
+        stderr.push_str("\n[打包命令输出排水超宽限：后台子进程仍占住管道，输出可能不完整]");
+    }
     let exit_code = if timed_out {
         -1
     } else {
@@ -511,6 +617,32 @@ pub(crate) fn run_package_command(
         stderr,
         timed_out,
     })
+}
+
+/// BUG-20261221-024：有界管道捕获（anchor.rs `spawn_pipe_reader` 同款丢头
+/// 保尾 1MiB 上限）——超长构建日志不整段驻留内存；`ARTIFACT:` 声明行在
+/// 脚本末尾，保尾不伤标记契约（标记被裁时 `verify_package_artifacts`
+/// 回落磁盘 mtime 扫描）。
+fn bounded_pipe_capture(pipe: Option<Box<dyn std::io::Read + Send>>) -> String {
+    const PIPE_CAPTURE_CAP_BYTES: usize = 1 << 20;
+    let mut buf = std::collections::VecDeque::new();
+    if let Some(mut p) = pipe {
+        use std::io::Read;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match p.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend(&chunk[..n]);
+                    if buf.len() > PIPE_CAPTURE_CAP_BYTES {
+                        let drop = buf.len() - PIPE_CAPTURE_CAP_BYTES;
+                        buf.drain(..drop);
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(buf.make_contiguous()).to_string()
 }
 
 /// 统计项目已派生的 `req_fix` 修复单总数（用于预算封顶）。
@@ -713,20 +845,36 @@ fn register_verified_artifacts(
 }
 
 /// 将清单 JSON 落盘到 `<project_dir>/docs/package_manifest.json`，并同步登记到 `board/assets/`。
+/// 返回清单文件是否真实落盘（BUG-20261221-025：出包评论的「清单已落盘」
+/// 断言以真实写盘结果为准；序列化/写盘失败 warn 留痕不再静默吞掉）。
 fn persist_manifest(
     deps: &BoardReviewDeps,
     project_dir: &Path,
     umbrella_id: i64,
     manifest: &PackageManifest,
-) {
+) -> bool {
     let Ok(pretty) = serde_json::to_string_pretty(manifest) else {
-        return;
+        warn!(
+            "[ReqDev] 项目 {} 清单序列化失败，清单未落盘",
+            manifest.project_id
+        );
+        return false;
     };
     let manifest_path = project_dir.join(PACKAGE_MANIFEST_REL_PATH);
-    if let Some(parent) = manifest_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    // BUG-20261221-025：清单走原子写（tmp+sync+rename，失败清理）——
+    // 半截清单 = 后续验证/档案环节的证据面静默损坏。
+    if let Err(e) = nemesis_utils::write_file_atomic(
+        &manifest_path.to_string_lossy(),
+        format!("{pretty}\n").as_bytes(),
+        0o600,
+    ) {
+        warn!(
+            "[ReqDev] 项目 {} 清单落盘失败（{}）：{e}",
+            manifest.project_id,
+            manifest_path.display()
+        );
+        return false;
     }
-    let _ = std::fs::write(&manifest_path, format!("{pretty}\n"));
 
     let assets_dir = deps.workspace.join("board").join("assets");
     if std::fs::create_dir_all(&assets_dir).is_ok() {
@@ -742,9 +890,15 @@ fn persist_manifest(
                     sha256: sha,
                     size: pretty.len() as i64,
                 });
+            } else {
+                warn!(
+                    "[ReqDev] 项目 {} 清单副本登记 board/assets 失败（索引缺条，主清单不受影响）",
+                    manifest.project_id
+                );
             }
         }
     }
+    true
 }
 
 /// 仅对「独立于主 workspace 的项目目录」执行封存提交（严禁对主 workspace `git add -A`）。
@@ -915,7 +1069,15 @@ where
                             commit_sha: commit_sha.clone(),
                             created_at_ms: now_ms,
                         };
-                        persist_manifest(deps, &project_dir, umbrella.id, &manifest);
+                        // BUG-20261221-025：评论的「清单已落盘」断言以真实
+                        // 写盘结果为准，失败臂诚实注记不再无条件宣称。
+                        let manifest_written =
+                            persist_manifest(deps, &project_dir, umbrella.id, &manifest);
+                        let manifest_note = if manifest_written {
+                            format!("清单已落盘 `{PACKAGE_MANIFEST_REL_PATH}`")
+                        } else {
+                            "⚠ 清单落盘失败（详情见网关日志），出包产物在但清单证据缺失".to_string()
+                        };
 
                         let art_summary = if artifacts.is_empty() {
                             "命令退出码 0（未显式声明独立制品文件）".to_string()
@@ -942,7 +1104,7 @@ where
                             author: system,
                             content: format!(
                                 "📦 步骤 6/8（验证构建）出包成功（来源：{}，命令：`{}`，第 {attempt} 次尝试）。\n{}\
-                                 {sha_line}\n清单已落盘 `{PACKAGE_MANIFEST_REL_PATH}`。",
+                                 {sha_line}\n{manifest_note}。",
                                 resolved.source.label(),
                                 resolved.command,
                                 art_summary

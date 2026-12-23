@@ -1,6 +1,7 @@
 //! (quality-hardening goal 冲刺, web): WsRouter::dispatch's
 //! send-failure arm — a SendQueue whose receiver is dropped makes the response
 //! send fail; dispatch must warn and return without panicking.
+//! BUG-20261221-026 起兼覆盖 panic 臂：handler panic → 合成错误应答。
 
 use crate::api_handlers::AppState;
 use crate::events::EventHub;
@@ -107,4 +108,72 @@ async fn dispatch_with_dead_send_queue_warns_and_survives() {
     )
     .await
     .expect("dispatch returns promptly on send failure");
+}
+
+/// BUG-20261221-026 回归锁：handler panic 必须转合成错误应答而非静默吞掉
+/// （旧形态 panic 后 reqId 永无应答=客户端假超时；同族纪律 tool_dispatch
+/// 工具 future catch_unwind→合成错误的 WSAPI 分派面对齐）。
+struct PanickyHandler;
+
+#[async_trait::async_trait]
+impl ModuleHandler for PanickyHandler {
+    fn module_name(&self) -> &str {
+        "panicky"
+    }
+
+    async fn handle_cmd(
+        &self,
+        _cmd: &str,
+        _data: Option<serde_json::Value>,
+        _ctx: &RequestContext,
+    ) -> Result<Option<serde_json::Value>, String> {
+        panic!("boom-r6459");
+    }
+}
+
+#[tokio::test]
+async fn dispatch_converts_handler_panic_into_synthetic_error_response() {
+    let mut router = WsRouter::new();
+    router.register(Arc::new(PanickyHandler));
+
+    let (queue, mut hi_rx, _lo_rx, _done_tx) =
+        crate::websocket_handler::SendQueue::test_channels(8);
+    let msg = ProtocolMessage::request(
+        "panicky",
+        "explode",
+        "req-panic-1",
+        Some(serde_json::json!({})),
+    );
+    let ctx = make_ctx();
+
+    // dispatch 本身必须完成（任务不死锁不外泄 panic）。
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        router.dispatch(&msg, &ctx, &queue),
+    )
+    .await
+    .expect("dispatch must not hang on handler panic");
+
+    // 响应帧必须是 response 错误帧（error 槽）且携带 reqId + 诚实 panic 注记。
+    let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), hi_rx.recv())
+        .await
+        .expect("response arrives")
+        .expect("hi queue not closed");
+    let text = String::from_utf8_lossy(&bytes);
+    let frame: ProtocolMessage =
+        serde_json::from_str(&text).expect("response is a valid protocol frame");
+    assert_eq!(frame.msg_type, "response", "panic 必须有应答帧: {text}");
+    assert!(
+        frame.error.is_some(),
+        "panic 合成应答必须走 error 槽: {text}"
+    );
+    assert_eq!(frame.req_id.as_deref(), Some("req-panic-1"));
+    assert!(
+        text.contains("handler panicked") && text.contains("panicky: explode"),
+        "错误应答必须带诚实 panic 注记与 module: cmd 定位: {text}"
+    );
+    assert!(
+        text.contains("boom-r6459"),
+        "字符串 panic 载荷应如实透出: {text}"
+    );
 }

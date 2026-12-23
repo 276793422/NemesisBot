@@ -34,6 +34,12 @@ const touchpoint = computed(() => data.value?.touchpoint || null)
 const issue = computed(() => data.value?.issue || null)
 const isPending = computed(() => touchpoint.value?.status === 'pending')
 const isDefaulted = computed(() => touchpoint.value?.status === 'timeout_defaulted')
+// 强人工闸（方案确认/人工验收）：timeout_secs=0 永不超时，无人值守横幅的
+// 「到点按默认动作继续」对它们是错误陈述（BUG-20261220-009）。与后端
+// touchpoint_workbench_payload 的 timeout_secs 0 臂同值域。
+const isStrongGate = computed(() =>
+  touchpoint.value?.kind === 'plan_confirm' || touchpoint.value?.kind === 'delivery_accept',
+)
 // 归档项目只读（后端 workbench.get 投影；respond 侧同闸硬拦）：项目归档 =
 // 触点冻结，操作条隐藏 + 归档横幅明示——恢复项目后卡片原样回看板待办。
 const projectArchived = computed(() => data.value?.project_archived === true)
@@ -128,8 +134,10 @@ watch(() => [route.params.kind, route.params.id], load)
         ⏱ 已按默认继续：<b>{{ touchpointDefaultActionLabel(data.default_action || kindDef.defaultAction) }}</b>。
         本触点已结案，不再接受确认/否决；迟到意见请到承载单评论区补充（进变更管理）。
       </div>
-      <!-- 无人值守横幅：项目/单子挂 unattended 时该触点只是展示面（PlanConfirm 为强人工闸，不受无人值守影响） -->
-      <div v-if="data.unattended && touchpoint.kind !== 'plan_confirm'" class="wb-banner wb-banner-unattended" data-test="wb-unattended-banner">
+      <!-- 无人值守横幅：项目/单子挂 unattended 时该触点只是展示面
+           （PlanConfirm/DeliveryAccept 为强人工闸，timeout_secs=0 永不倒计时，
+           不受无人值守影响——BUG-20261220-009 补 delivery_accept） -->
+      <div v-if="data.unattended && !isStrongGate" class="wb-banner wb-banner-unattended" data-test="wb-unattended-banner">
         🤖 无人值守模式：此单子不等待人工裁决，倒计时到点按默认动作继续。下面的操作仍可提前介入。
       </div>
 

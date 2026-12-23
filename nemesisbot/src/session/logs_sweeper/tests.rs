@@ -382,6 +382,9 @@ fn flat_family_sweep_deletes_expired_keeps_fresh() {
             forge_learn: 30,
             content_safety_patrol: 30,
             events: 30,
+            security_baseline: 30,
+            behavior_baseline: 30,
+            security_alerts: 30,
             session_tree: 30,
             session_tree_cluster: 7,
             session_tree_board: 0,
@@ -1179,6 +1182,9 @@ impl LogsTtl {
             forge_learn: 0,
             content_safety_patrol: 0,
             events: 0,
+            security_baseline: 0,
+            behavior_baseline: 0,
+            security_alerts: 0,
             session_tree: 0,
             session_tree_cluster: 0,
             session_tree_board: 0,
@@ -1581,6 +1587,68 @@ fn content_safety_patrol_family_sweeps_flat_reports() {
         .1;
     assert_eq!(patrol.deleted, 0, "族关零触碰: {stats:?}");
     assert_eq!(names(&cp), vec!["fresh.json"]);
+}
+
+// —— 安全报告三族（BUG-20261219-011：二十~二十二族，2026-12-19 补齐）——
+// 形态与写端 security baseline.rs / behavior.rs / alert.rs 同构：
+// `logs/security_baseline/{ts}.json`、`logs/behavior_baseline/{ts}.json`
+// 平铺报告文件族 + `logs/security_alerts/{date}.jsonl` 按日轮转 jsonl。
+
+#[test]
+fn security_report_families_sweep_flat_files() {
+    let ws = tempfile::tempdir().unwrap();
+    let sb = ws.path().join("logs").join("security_baseline");
+    let bb = ws.path().join("logs").join("behavior_baseline");
+    let sa = ws.path().join("logs").join("security_alerts");
+    for dir in [&sb, &bb, &sa] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(sb.join("20261120_000000_000.json"), "{}").unwrap();
+    std::fs::write(bb.join("20261120_000000_000.json"), "{}").unwrap();
+    std::fs::write(sa.join("2026-11-20.jsonl"), "{\"a\":1}\n").unwrap();
+
+    // 时钟拨 40 天（默认 30d）：三族超龄件全删。
+    let stats = sweep_workspace_logs(ws.path(), &LogsTtl::default(), old_now());
+    for (dir, family) in [
+        (&sb, "security_baseline"),
+        (&bb, "behavior_baseline"),
+        (&sa, "security_alerts"),
+    ] {
+        let s = stats
+            .iter()
+            .find(|(f, _)| f.name() == family)
+            .unwrap_or_else(|| panic!("族 {family} 必须在统计行列: {stats:?}"))
+            .1;
+        assert_eq!(s.deleted, 1, "{family} 平铺件删: {stats:?}");
+        assert_eq!(names(dir), Vec::<String>::new(), "{family} 目录清空");
+    }
+
+    // 新鲜件保留（夹具 mtime 现下，时钟不拨 = < 30d）。
+    std::fs::write(sb.join("fresh.json"), "{}").unwrap();
+    std::fs::write(bb.join("fresh.json"), "{}").unwrap();
+    std::fs::write(sa.join("2026-12-19.jsonl"), "{}\n").unwrap();
+    let stats = sweep_workspace_logs(ws.path(), &LogsTtl::default(), now());
+    for (_dir, family) in [
+        (&sb, "security_baseline"),
+        (&bb, "behavior_baseline"),
+        (&sa, "security_alerts"),
+    ] {
+        let s = stats.iter().find(|(f, _)| f.name() == family).unwrap().1;
+        assert_eq!(s.deleted, 0, "{family} 新鲜件保留: {stats:?}");
+    }
+    assert_eq!(names(&sb), vec!["fresh.json"]);
+    assert_eq!(names(&bb), vec!["fresh.json"]);
+    assert_eq!(names(&sa), vec!["2026-12-19.jsonl"]);
+
+    // 族关（0）：已超龄件（拨老时钟 40d >= 30d）零触碰。
+    let stats = sweep_workspace_logs(ws.path(), &LogsTtl::all_disabled_shape(), old_now());
+    for family in ["security_baseline", "behavior_baseline", "security_alerts"] {
+        let s = stats.iter().find(|(f, _)| f.name() == family).unwrap().1;
+        assert_eq!(s.deleted, 0, "{family} 族关零触碰: {stats:?}");
+    }
+    assert_eq!(names(&sb), vec!["fresh.json"]);
+    assert_eq!(names(&bb), vec!["fresh.json"]);
+    assert_eq!(names(&sa), vec!["2026-12-19.jsonl"]);
 }
 
 // —— 看板项目会话树臂（2026-12-01 看板项目会话化改造 D2 第三分支）——

@@ -320,24 +320,37 @@ pub struct PluginsHostConfig {
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-/// `plugins.wasm` 子段（仅运行期消费的 `enabled` 键）。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// `plugins.wasm` 子段（运行期消费 `enabled`/`takeover`/`limits` 键——
+/// 消费方 `plugin_bridge::read_runtime_config` 原始 pointer 现读全部键，
+/// typed 字段只保证 `enabled` 保存面语义）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginsWasmHostConfig {
     /// 缺省 true（未表态 = 开；显式 false = 禁用——typed 保存必须保留）。
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 子段内未建模键保真（BUG-20261222-002：`takeover` 总闸与 `limits`
+    /// 全局收紧表是活消费键，无 flatten 时 typed 保存静默剥离 =
+    /// 收紧悄悄回落默认。ModelConfig.extra / 段级 extra 同款保真）。
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for PluginsWasmHostConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            extra: Default::default(),
+        }
     }
 }
 
 /// `plugins.wasm` 缺键默认（enabled=true，与 runtime_enabled 的
 /// `unwrap_or(true)` 同源口径）。
 fn default_plugins_wasm_enabled() -> PluginsWasmHostConfig {
-    PluginsWasmHostConfig { enabled: true }
+    PluginsWasmHostConfig {
+        enabled: true,
+        extra: Default::default(),
+    }
 }
 
 // 机械拆分：按配置域分文件。纯代码搬家，行为零变更；
@@ -1088,8 +1101,8 @@ impl SecurityLevel {
         self == SecurityLevel::Strict
     }
 
-    /// charter（用途登记）是否要求（standard+：缺席只 WARN 不拦截——
-    /// 登记是建议面不是闸门）。
+    /// charter（用途登记）是否要求（standard+：未登记只 WARN 不拦截——
+    /// 缺席 / 损坏 / purpose 未填写都算未登记；登记是建议面不是闸门）。
     pub fn charter_required(self) -> bool {
         matches!(self, SecurityLevel::Standard | SecurityLevel::Strict)
     }

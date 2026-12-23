@@ -756,3 +756,261 @@ async fn concurrent_delete_two_ids_no_resurrection() {
     let eps = store.get_session("s").await.unwrap();
     assert!(eps.is_empty(), "并发删除后不得有复活条目");
 }
+
+// ============================================================
+// BUG-20261222-005：解析失败行在同会话改写时被静默丢弃
+// ============================================================
+
+// 读路径 skip 掉的解析失败行，被同会话的按 id 删除 / 过期清理按「解析子集」
+// 重写时从磁盘抹掉。vector/graph 同位置已是「留档写回」，episodic 是漏点
+// （当时的判词「重启重读」不成立：重写先于下次重启发生时坏行永久消失）。
+#[tokio::test]
+async fn unparsable_line_survives_delete_by_id_and_cleanup_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileEpisodicStore::new(dir.path());
+
+    let victim = Episode::new(
+        "s1".to_string(),
+        "user".to_string(),
+        "delete me".to_string(),
+    );
+    let keep = Episode::new(
+        "s1".to_string(),
+        "assistant".to_string(),
+        "keep me".to_string(),
+    );
+    let mut old = Episode::new("s2".to_string(), "user".to_string(), "old".to_string());
+    old.timestamp = chrono::Local::now() - chrono::Duration::days(30);
+    let fresh = Episode::new(
+        "s2".to_string(),
+        "assistant".to_string(),
+        "fresh".to_string(),
+    );
+    for (file, first, second) in [("s1.jsonl", &victim, &keep), ("s2.jsonl", &old, &fresh)] {
+        std::fs::write(
+            dir.path().join(file),
+            format!(
+                "{}\nnot-json-episode\n{}\n",
+                serde_json::to_string(first).unwrap(),
+                serde_json::to_string(second).unwrap()
+            ),
+        )
+        .unwrap();
+    }
+
+    assert!(store.delete_by_id(&victim.id).await.unwrap());
+    let raw = std::fs::read_to_string(dir.path().join("s1.jsonl")).unwrap();
+    assert!(
+        raw.contains("not-json-episode"),
+        "delete_by_id rewrite dropped the unparsable line: {raw:?}"
+    );
+    assert!(
+        raw.contains("keep me") && !raw.contains("delete me"),
+        "delete must still apply: {raw:?}"
+    );
+
+    assert_eq!(store.cleanup(7).await.unwrap(), 1);
+    let raw = std::fs::read_to_string(dir.path().join("s2.jsonl")).unwrap();
+    assert!(
+        raw.contains("not-json-episode"),
+        "cleanup rewrite dropped the unparsable line: {raw:?}"
+    );
+    assert!(
+        raw.contains("fresh") && !raw.contains("\"old\""),
+        "cleanup must still apply: {raw:?}"
+    );
+}
+
+// 同缺陷的另一分支：末条 episode 被移除时走整文件删除 → 留档行陪葬。遗忘
+// 一条记忆 / 清理一批过期记录不是「删除会话」的显式意图；显式
+// delete_session 维持整文件删除语义不变。
+#[tokio::test]
+async fn removing_last_episode_keeps_unparsable_line_unless_session_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileEpisodicStore::new(dir.path());
+
+    let only = Episode::new("s1".to_string(), "user".to_string(), "only one".to_string());
+    std::fs::write(
+        dir.path().join("s1.jsonl"),
+        format!(
+            "{}\nnot-json-episode\n",
+            serde_json::to_string(&only).unwrap()
+        ),
+    )
+    .unwrap();
+    assert!(store.delete_by_id(&only.id).await.unwrap());
+    let raw = std::fs::read_to_string(dir.path().join("s1.jsonl")).unwrap();
+    assert_eq!(
+        raw, "not-json-episode\n",
+        "forgetting the last episode must keep the unparsable line: {raw:?}"
+    );
+    assert!(store.get_session("s1").await.unwrap().is_empty());
+
+    let mut old = Episode::new("s2".to_string(), "user".to_string(), "old".to_string());
+    old.timestamp = chrono::Local::now() - chrono::Duration::days(30);
+    std::fs::write(
+        dir.path().join("s2.jsonl"),
+        format!(
+            "{}\nnot-json-episode\n",
+            serde_json::to_string(&old).unwrap()
+        ),
+    )
+    .unwrap();
+    assert_eq!(store.cleanup(7).await.unwrap(), 1);
+    let raw = std::fs::read_to_string(dir.path().join("s2.jsonl")).unwrap();
+    assert_eq!(
+        raw, "not-json-episode\n",
+        "expiring the last episode must keep the unparsable line: {raw:?}"
+    );
+
+    // 显式删除会话：整文件删除语义不变（返回值 = 原非空行数口径）。
+    assert_eq!(store.delete_session("s1").await.unwrap(), 1);
+    assert!(!dir.path().join("s1.jsonl").exists());
+}
+
+// ============================================================
+// BUG-20261222-006：追加式记忆存储撕裂尾读写双侧防线缺位（episodic 侧）
+// ============================================================
+
+// 写侧：末行是无换行的半行（上一次写中途失败/崩溃残迹）时追加，旧实现
+// 直接拼接其后成同一行 → 两条记录逐行解析全丢（append 却返回 Ok）。
+#[tokio::test]
+async fn append_after_torn_tail_keeps_new_episode_parseable() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileEpisodicStore::new(dir.path());
+    let torn = Episode::new(
+        "s1".to_string(),
+        "user".to_string(),
+        "torn tail".to_string(),
+    );
+    let mut half = serde_json::to_string(&torn).unwrap();
+    half.truncate(half.len() - 9);
+    std::fs::write(dir.path().join("s1.jsonl"), &half).unwrap();
+
+    let added = Episode::new(
+        "s1".to_string(),
+        "assistant".to_string(),
+        "after torn".to_string(),
+    );
+    assert_eq!(store.append(added.clone()).await.unwrap(), added.id);
+
+    let eps = store.get_session("s1").await.unwrap();
+    assert!(
+        eps.iter().any(|e| e.id == added.id),
+        "episode appended after a torn tail must stay parseable: {eps:?}"
+    );
+}
+
+// 读侧：尾行劈中多字节 UTF-8 字符（中文内容常态）→ 旧实现 read_to_string
+// 整文件 Err——该会话读空，且 search / cleanup / delete_by_id 逐会话 `?`
+// 上抛 = 一个坏文件毒化全部跨会话操作。
+#[tokio::test]
+async fn torn_multibyte_tail_is_isolated_not_whole_session_poisoned() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileEpisodicStore::new(dir.path());
+
+    let good1 = Episode::new(
+        "s1".to_string(),
+        "user".to_string(),
+        "healthy one".to_string(),
+    );
+    let good2 = Episode::new(
+        "s1".to_string(),
+        "assistant".to_string(),
+        "healthy two".to_string(),
+    );
+    let torn = serde_json::to_string(&Episode::new(
+        "s1".to_string(),
+        "user".to_string(),
+        "撕裂 你好".to_string(),
+    ))
+    .unwrap();
+    let cut = torn.find("好").unwrap() + 1; // 劈在「好」的 3 字节中间
+    let mut bytes = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&good1).unwrap(),
+        serde_json::to_string(&good2).unwrap()
+    )
+    .into_bytes();
+    bytes.extend_from_slice(&torn.as_bytes()[..cut]);
+    std::fs::write(dir.path().join("s1.jsonl"), &bytes).unwrap();
+    let other = Episode::new(
+        "s2".to_string(),
+        "user".to_string(),
+        "other session".to_string(),
+    );
+    std::fs::write(
+        dir.path().join("s2.jsonl"),
+        format!("{}\n", serde_json::to_string(&other).unwrap()),
+    )
+    .unwrap();
+
+    let eps = store.get_session("s1").await.unwrap();
+    assert_eq!(
+        eps.len(),
+        2,
+        "healthy episodes before the torn tail must load: {eps:?}"
+    );
+
+    // 跨会话操作不被一个撕裂文件毒化。
+    let found = store.search("other session", 10).await.unwrap();
+    assert_eq!(found.len(), 1);
+    store.cleanup(7).await.unwrap();
+    assert_eq!(store.episode_count().await.unwrap(), 3);
+
+    // 同会话改写：坏尾区行留档写回，其余改写照常生效。
+    assert!(store.delete_by_id(&good1.id).await.unwrap());
+    let raw = std::fs::read_to_string(dir.path().join("s1.jsonl")).unwrap();
+    assert!(
+        raw.contains("healthy two") && !raw.contains("healthy one"),
+        "delete must still apply: {raw:?}"
+    );
+    assert!(
+        raw.contains("撕裂"),
+        "torn tail line must be kept through the rewrite: {raw:?}"
+    );
+}
+
+// 读侧极端形态：整个会话文件只有一条撕裂行（首次落盘即断头）——零可加载
+// 条目。Err 与「空会话」在这里意义完全不同：Err 让全部 search / cleanup /
+// forget 永久不可用（该会话没有后续追加就永远不自愈）。episodic 的重写只
+// 作用于「从同一文件解析出的条目」，无空索引覆写面 → 坏行与解析失败行同
+// 等对待（留档、无操作时盘上字节不动）。
+#[tokio::test]
+async fn session_with_only_a_torn_line_reads_empty_without_poisoning_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FileEpisodicStore::new(dir.path());
+    let torn = serde_json::to_string(&Episode::new(
+        "s-torn".to_string(),
+        "user".to_string(),
+        "撕裂 你好".to_string(),
+    ))
+    .unwrap();
+    let cut = torn.find("好").unwrap() + 1; // 劈在「好」的 3 字节中间
+    std::fs::write(dir.path().join("s-torn.jsonl"), &torn.as_bytes()[..cut]).unwrap();
+    let other = Episode::new(
+        "s2".to_string(),
+        "user".to_string(),
+        "other session".to_string(),
+    );
+    std::fs::write(
+        dir.path().join("s2.jsonl"),
+        format!("{}\n", serde_json::to_string(&other).unwrap()),
+    )
+    .unwrap();
+    let before = std::fs::read(dir.path().join("s-torn.jsonl")).unwrap();
+
+    assert!(
+        store.get_session("s-torn").await.unwrap().is_empty(),
+        "a session holding only a torn line reads as empty, not as an error"
+    );
+    assert_eq!(store.search("other session", 10).await.unwrap().len(), 1);
+    store.cleanup(7).await.unwrap();
+    assert_eq!(store.episode_count().await.unwrap(), 1);
+    assert!(!store.delete_by_id("no-such-id").await.unwrap());
+    assert_eq!(
+        std::fs::read(dir.path().join("s-torn.jsonl")).unwrap(),
+        before,
+        "no-op operations must leave the torn file byte-identical"
+    );
+}

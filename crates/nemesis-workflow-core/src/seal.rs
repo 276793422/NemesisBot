@@ -124,6 +124,29 @@ fn git_program(program: &str, root: &Path, args: &[&str]) -> Result<String, Stri
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("git 进程启动失败（PATH 无 git？）: {e}"))?;
+    // BUG-20261221-035：spawn 后**立刻**并行 drain 两管道（read_to_end 线程）。
+    // 原形态轮询 try_wait 全程不读管道：git 输出超过 OS 管道缓冲区
+    //（Windows 匿名管道 ~64KB——首封存 `ls-files --cached` 对千文件级执行
+    // 根输出数百 KB）时子进程阻塞在写、永不退出，父进程在 try_wait 空转至
+    // GIT_TIMEOUT 误判「挂死」kill——大索引仓库封存假超时常态化，且同步
+    // 消费链（WSAPI issue.status → on_issue_settled → seal）每次烧满
+    // 120s tokio worker。drain 线程在子进程退出/被杀（管道 EOF）后收敛。
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_drain = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_drain = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
     // 超时收敛（BUG-20261215-024）：sync 上下文的 wait_timeout 标准形态——
     // try_wait 轮询 + deadline 到点 kill 收割。挂死进程不得吊死消费链
     // （WSAPI issue.status → on_issue_settled → seal 在 gateway tokio
@@ -136,6 +159,9 @@ fn git_program(program: &str, root: &Path, args: &[&str]) -> Result<String, Stri
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // kill 后管道 EOF，drain 线程收敛；join 回收（不 detach）。
+                    let _ = stdout_drain.join();
+                    let _ = stderr_drain.join();
                     return Err(format!(
                         "git {} 超时（{GIT_TIMEOUT:?} 无退出，挂死进程已收割）——\
                          检查执行根文件系统/索引锁状态后重试",
@@ -144,18 +170,19 @@ fn git_program(program: &str, root: &Path, args: &[&str]) -> Result<String, Stri
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            Err(e) => return Err(format!("git wait 失败: {e}")),
+            Err(e) => {
+                // wait Err：句柄状态不明，kill 兜底收敛 EOF 后回收 drain
+                // （原形态此处直接上抛 = 子进程 + drain 线程双泄漏）。
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_drain.join();
+                let _ = stderr_drain.join();
+                return Err(format!("git wait 失败: {e}"));
+            }
         }
     };
-    // 子进程已退出 → 管道写端关闭，read_to_end 收敛不阻塞。
-    let mut stdout_bytes = Vec::new();
-    let mut stderr_bytes = Vec::new();
-    if let Some(mut s) = child.stdout.take() {
-        let _ = s.read_to_end(&mut stdout_bytes);
-    }
-    if let Some(mut s) = child.stderr.take() {
-        let _ = s.read_to_end(&mut stderr_bytes);
-    }
+    let stdout_bytes = stdout_drain.join().unwrap_or_default();
+    let stderr_bytes = stderr_drain.join().unwrap_or_default();
     if !status.success() {
         return Err(format!(
             "git {} 失败: {}",
@@ -173,16 +200,25 @@ fn git_program(program: &str, root: &Path, args: &[&str]) -> Result<String, Stri
 /// （与 exec 基线仓库 add 回调同一真相源——两形态（回调剪枝/文件排除）
 /// 内容恒一致）；`.baseline.json` / `_debug/` 是 exec 管线自产物（与 bot 侧
 /// `EXEC_REPO_EXCLUDE` 同面）。git CLI 的 `add -A` 无回调，排除必须以文件
-/// 形态生效；写文件会覆盖 exec 基线仓库的两行版 exclude——本内容是超集，
-/// 语义兼容（基线捕获侧回调照常剪枝，双保险不受影响）。
+/// 形态生效；写入为幂等**追加**（marker 去重，见
+/// [`SEAL_EXCLUDE_MARKER`]，BUG-20261221-036）——既有 exclude（含 exec
+/// 基线仓库的两行版）被保留并追加本超集，语义兼容（基线捕获侧回调照常
+/// 剪枝，双保险不受影响）。
+/// 排除面幂等追加标记（BUG-20261221-036）：`.git/info/exclude` 里出现该行
+/// = 封存排除块已在场，追加跳过——既有内容（用户私有本地忽略清单）永不
+/// 覆写。
+pub(crate) const SEAL_EXCLUDE_MARKER: &str =
+    "# === nemesisbot seal exclusions (idempotent append marker) ===";
+
 pub fn seal_exclude_content() -> String {
     let mut s = String::from(
         "# nemesisbot 看板环节封存：管线自产物 + 生态缓存排除。\n\
          # 生态缓存目录/扩展名投影自 is_workspace_ignored 表（单一真相源）；\n\
-         # 前两行与 exec 基线仓库同面（管线自产物）。\n\
-         .baseline.json\n\
-         _debug/\n",
+         # 前两行与 exec 基线仓库同面（管线自产物）。\n",
     );
+    s.push_str(SEAL_EXCLUDE_MARKER);
+    s.push('\n');
+    s.push_str(".baseline.json\n_debug/\n");
     for d in nemesis_path::WORKSPACE_IGNORED_DIRS {
         s.push_str(d);
         s.push_str("/\n");
@@ -200,9 +236,10 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 幂等就绪执行根仓库：init（未 git 化时）+ 钉 `core.autocrlf=false` +
-/// 写排除面。`.git` 为**文件**形态（linked worktree/submodule 链接指针）=
-/// Err（init/open 语义歧义，同 bot 侧 `ensure_exec_repo` 裁决，不碰）。
+/// 幂等就绪执行根仓库：init（未 git 化时）+ 钉 `core.autocrlf=false`（仅限
+/// 本函数 init 的新仓库）+ 排除面幂等追加。`.git` 为**文件**形态（linked
+/// worktree/submodule 链接指针）= Err（init/open 语义歧义，同 bot 侧
+/// `ensure_exec_repo` 裁决，不碰）。
 fn ensure_repo(root: &Path) -> Result<(), String> {
     let dot_git = root.join(".git");
     if dot_git.exists() && !dot_git.is_dir() {
@@ -211,15 +248,30 @@ fn ensure_repo(root: &Path) -> Result<(), String> {
             dot_git.display()
         ));
     }
+    // BUG-20261221-036：autocrlf 钉扎只发生在本函数 init 的新封存仓库——
+    // 既有仓库（用户注册的项目目录可能就是现成 git 仓库）是用户资产，
+    // 改写其行尾配置 = 未请求的仓库变异；新仓库钉 false 防全局
+    // autocrlf=true 把 CRLF 归一进对象库。
     if !dot_git.is_dir() {
         git(root, &["init"])?;
+        git(root, &["config", "core.autocrlf", "false"])?;
     }
-    // 行尾保真：每次重钉（幂等；用户仓库可能带全局 autocrlf=true）。
-    git(root, &["config", "core.autocrlf", "false"])?;
+    // 排除面：幂等**追加**（marker 去重），绝不覆写——既有仓库的
+    // info/exclude 是用户私有本地忽略清单（git 不入库、无副本），覆写
+    // = 不可恢复数据丢失。旧版全量覆写形态遗留的无 marker 块会被再追加
+    // 一份（模式重复在 git 语义下无害）。
     let info_dir = dot_git.join("info");
-    std::fs::create_dir_all(&info_dir)
-        .and_then(|()| std::fs::write(info_dir.join("exclude"), seal_exclude_content()))
-        .map_err(|e| format!("封存排除面写入失败: {e}"))?;
+    std::fs::create_dir_all(&info_dir).map_err(|e| format!("封存排除面目录创建失败: {e}"))?;
+    let exclude_path = info_dir.join("exclude");
+    let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+    if !existing.contains(SEAL_EXCLUDE_MARKER) {
+        let mut merged = existing;
+        if !merged.is_empty() && !merged.ends_with('\n') {
+            merged.push('\n');
+        }
+        merged.push_str(&seal_exclude_content());
+        std::fs::write(&exclude_path, merged).map_err(|e| format!("封存排除面写入失败: {e}"))?;
+    }
     Ok(())
 }
 

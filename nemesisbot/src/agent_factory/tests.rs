@@ -712,6 +712,7 @@ async fn build_agent_loop_with_executor_layer1_wraps_move_tools() {
         Vec::new(),
         true,
         None,
+        None,
     )
     .expect("channel build must not error offline");
     assert!(
@@ -1078,6 +1079,7 @@ mod r10 {
             Vec::new(),
             true,
             None,
+            None,
         )
         .expect("channel build must not error on unready sandbox");
         // 沙盒未就绪 ≠ 失败：降级为 stdio（Layer 1）通道仍然给出。
@@ -1387,11 +1389,19 @@ fn refuse_cmd() -> String {
 }
 
 fn append_marker_cmd(marker: &std::path::Path) -> String {
-    let m = marker.to_string_lossy();
+    // BUG-20261223-023：命令串只嵌文件名（相对 cwd）。hook 脚本 cwd =
+    // project_dir（cc_hooks run_hook_script current_dir），marker 落
+    // project_dir 与断言路径同位；绝对路径内嵌在带空格 TEMP 下被 cmd 重定
+    // 向撕裂（目标截到首个空格、余段并入 echo 输出）——引号形态被 MSVC
+    // 转义 + cmd /C 二次解析撕毁（实证探针五形态全灭），零路径是唯一稳形态。
+    let name = marker
+        .file_name()
+        .expect("marker file name")
+        .to_string_lossy();
     if cfg!(windows) {
-        format!("echo fired>>{m}")
+        format!("echo fired>>{name}")
     } else {
-        format!("echo fired >> {m}")
+        format!("echo fired >> {name}")
     }
 }
 
@@ -1410,8 +1420,23 @@ fn spawn_fixture(
     // keep：桥的 project_dir 是脚本 cwd——TempDir 句柄 drop 即删目录，脚本
     // 启动直接失败（非阻断放行），钩子永远不触发（cc_hooks 测试同款教训）。
     let tmp = tempfile::tempdir().expect("tempdir").keep();
+    spawn_fixture_in(doc, &tmp)
+}
+
+/// 同 [`spawn_fixture`]，但 project_dir 由调用方指定——marker 类测试用单
+/// 一 kept tempdir 兼任桥目录与 marker 位（BUG-20261223-023：hook 脚本
+/// cwd = project_dir，命令串只嵌文件名时 marker 落这里，断言须读同一位；
+/// 各自独立 tempdir + 相对名的组合会把 marker 写进桥目录而断言读空）。
+fn spawn_fixture_in(
+    doc: &str,
+    project_dir: &std::path::Path,
+) -> (
+    Arc<nemesis_agent::r#loop::AgentLoop>,
+    Arc<std::sync::OnceLock<nemesis_agent::loop_tools::SpawnFn>>,
+) {
     let bridge = Arc::new(
-        nemesis_agent::cc_hooks::CcHookBridge::from_json(doc, tmp.clone()).expect("bridge"),
+        nemesis_agent::cc_hooks::CcHookBridge::from_json(doc, project_dir.to_path_buf())
+            .expect("bridge"),
     );
     let loop_arc = Arc::new(fresh_unwired_loop());
     let slot: Arc<std::sync::OnceLock<nemesis_agent::loop_tools::SpawnFn>> =
@@ -1451,8 +1476,10 @@ async fn spawn_closure_foreground_refuse_and_stop_fires() {
     assert!(err.contains("refused-by-hook"), "err={err}");
 
     // ② 放行路径：Stop 观察型——detached 轮次失败（stub LLM）也发。
-    let tmp = tempfile::TempDir::new().unwrap();
-    let stop_marker = tmp.path().join("stop.txt");
+    // 单一 kept tempdir 兼任桥 project_dir 与 marker 位（BUG-20261223-023：
+    // 命令串只嵌文件名，marker 落 hook cwd = project_dir，断言读同一位）。
+    let tmp = tempfile::tempdir().expect("tempdir").keep();
+    let stop_marker = tmp.join("stop.txt");
     let doc = serde_json::json!({
         "hooks": {
             "SubagentStart": [{ "hooks": [{ "type": "command", "command": "exit 0" }] }],
@@ -1460,7 +1487,7 @@ async fn spawn_closure_foreground_refuse_and_stop_fires() {
         }
     })
     .to_string();
-    let (loop_arc, slot) = spawn_fixture(&doc);
+    let (loop_arc, slot) = spawn_fixture_in(&doc, &tmp);
     let spawn = slot.get().expect("closure injected");
     let _keep_alive = loop_arc; // Weak 升级需要 loop 活着
     let result = spawn(
@@ -1478,9 +1505,11 @@ async fn spawn_closure_foreground_refuse_and_stop_fires() {
 /// 完成后 Stop 落 marker（cancelled/failed/completed 三态判定见实现注记）。
 #[tokio::test]
 async fn spawn_closure_background_fires_start_then_stop() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let start_marker = tmp.path().join("start.txt");
-    let stop_marker = tmp.path().join("stop.txt");
+    // 单一 kept tempdir 兼任桥 project_dir 与 marker 位（BUG-20261223-023 同
+    // spawn_closure_foreground 注记：相对名 marker 落 hook cwd，断言读同一位）。
+    let tmp = tempfile::tempdir().expect("tempdir").keep();
+    let start_marker = tmp.join("start.txt");
+    let stop_marker = tmp.join("stop.txt");
     let doc = serde_json::json!({
         "hooks": {
             "SubagentStart": [{ "hooks": [{ "type": "command", "command": append_marker_cmd(&start_marker) }] }],
@@ -1488,7 +1517,7 @@ async fn spawn_closure_background_fires_start_then_stop() {
         }
     })
     .to_string();
-    let (loop_arc, slot) = spawn_fixture(&doc);
+    let (loop_arc, slot) = spawn_fixture_in(&doc, &tmp);
     let spawn = slot.get().expect("closure injected");
     let _keep_alive = loop_arc;
     let marker = spawn(
@@ -1577,13 +1606,17 @@ async fn approval_observer_wraps_manager_that_appears_later() {
     }
 
     // wrapper 委托时应触发的 Notification 脚本（追加 marker、exit 0）。
+    // BUG-20261223-023：只嵌文件名，落 cwd=project_dir（同 append_marker_cmd）。
     let tmp = tempfile::tempdir().expect("tempdir").keep();
     let marker = tmp.join("obs.marker");
-    let p = marker.to_string_lossy().to_string();
+    let name = marker
+        .file_name()
+        .expect("marker file name")
+        .to_string_lossy();
     let cmd = if cfg!(windows) {
-        format!("echo N1>>{p}")
+        format!("echo N1>>{name}")
     } else {
-        format!("echo N1 >> {p}")
+        format!("echo N1 >> {name}")
     };
     let doc = serde_json::json!({
         "hooks": { "Notification": [{ "hooks": [{ "type": "command", "command": cmd }] }] }
@@ -2084,8 +2117,22 @@ fn project_spawn_fixture(
     Arc<std::sync::OnceLock<nemesis_agent::loop_tools::SpawnFn>>,
 ) {
     let tmp = tempfile::tempdir().expect("tempdir").keep();
-    let bridge =
-        Arc::new(nemesis_agent::cc_hooks::CcHookBridge::from_json(doc, tmp).expect("bridge"));
+    project_spawn_fixture_in(doc, &tmp)
+}
+
+/// 同 [`project_spawn_fixture`]，project_dir 由调用方指定（marker 测试单一
+/// kept tempdir 兼任桥目录与 marker 位，BUG-20261223-023 同 [`spawn_fixture_in`]）。
+fn project_spawn_fixture_in(
+    doc: &str,
+    project_dir: &std::path::Path,
+) -> (
+    Arc<nemesis_agent::r#loop::AgentLoop>,
+    Arc<std::sync::OnceLock<nemesis_agent::loop_tools::SpawnFn>>,
+) {
+    let bridge = Arc::new(
+        nemesis_agent::cc_hooks::CcHookBridge::from_json(doc, project_dir.to_path_buf())
+            .expect("bridge"),
+    );
     let loop_arc = Arc::new(fresh_unwired_loop());
     let slot: Arc<std::sync::OnceLock<nemesis_agent::loop_tools::SpawnFn>> =
         Arc::new(std::sync::OnceLock::new());
@@ -2187,9 +2234,11 @@ async fn project_spawn_closure_rejects_unknown_profile_and_background() {
 /// Stop 观察型落 marker（failed 态）→ 原 Err 上抛。
 #[tokio::test]
 async fn project_spawn_closure_foreground_runs_and_fires_stop() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let start_marker = tmp.path().join("p_start.txt");
-    let stop_marker = tmp.path().join("p_stop.txt");
+    // 单一 kept tempdir 兼任桥 project_dir 与 marker 位（BUG-20261223-023 同
+    // spawn_closure_foreground 注记：相对名 marker 落 hook cwd，断言读同一位）。
+    let tmp = tempfile::tempdir().expect("tempdir").keep();
+    let start_marker = tmp.join("p_start.txt");
+    let stop_marker = tmp.join("p_stop.txt");
     let doc = serde_json::json!({
         "hooks": {
             "SubagentStart": [{ "hooks": [{ "type": "command", "command": append_marker_cmd(&start_marker) }] }],
@@ -2197,7 +2246,7 @@ async fn project_spawn_closure_foreground_runs_and_fires_stop() {
         }
     })
     .to_string();
-    let (loop_arc, slot) = project_spawn_fixture(&doc);
+    let (loop_arc, slot) = project_spawn_fixture_in(&doc, &tmp);
     let _keep_alive = loop_arc;
     let spawn = slot.get().expect("closure injected");
     let result = spawn(
@@ -2553,6 +2602,8 @@ async fn cluster_factory_provider_create_warn_and_approval_gate_wired() {
 /// 四者字节一致。显式覆盖形态（headless --workspace）下 workspace_dir()
 /// 跟随覆盖——这正是「禁止各消费点从 home 手拼」的根据：手拼根在覆盖
 /// 形态下与真实工作区脱钩（假红的结构性根源）。
+// BUG-20261219-022：board::review 依赖 board+cluster，随闸（cluster-only 配置下测试目标可编译）。
+#[cfg(all(feature = "board", feature = "cluster"))]
 #[test]
 fn anchor_root_contract_single_source() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -2628,6 +2679,8 @@ fn anchor_root_contract_single_source() {
 // BUG-20261212-106：集群 loop editor 围栏闸 off 档漏门控（helper 裁决面）
 // ---------------------------------------------------------------------------
 
+// BUG-20261219-022：两个 helper 的消费方全部随 security 闸，随闸（免 security 关的裁剪配置下死代码告警）。
+#[cfg(feature = "security")]
 fn write_config_with_security_level(home: &std::path::Path, level: &str) {
     let cfg = serde_json::json!({
         "security": { "level": level },
@@ -2644,6 +2697,7 @@ fn write_config_with_security_level(home: &std::path::Path, level: &str) {
     std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
 }
 
+#[cfg(feature = "security")]
 fn gate_test_home(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "nb_cluster_gate_{tag}_{}_{}",

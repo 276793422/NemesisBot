@@ -106,30 +106,20 @@ pub fn validate(wf: &Workflow) -> Result<(), String> {
     // BUG-20261214-018（047 同族补齐）：regex_match 的 pattern 编译同样
     // 上下文无关——坏 pattern 装载期点名拒绝（否则每跑必炸）；空 arg
     // 刻意不拦（运行期 "arg (pattern) is required" 诚实报错，语义归运行期）。
+    //
+    // BUG-20261219-010：闸覆盖 parallel/loop 内联复合子节点——旧版只走顶层
+    // wf.nodes，内联子节点运行期经 execute_inline_node 同样分派
+    // TransformNodeExecutor 却完全绕过本闸：未知表达式/坏 pattern 首跑才败
+    // （正是 047 要消灭的形态）。同模块两先例（human_review 拒绝闸、
+    // subworkflow 环检测引用收集）都走内联，此处对齐；expression 缺席 =
+    // 缺省 identity 语义放行（既有契约），顶层与内联同判。
     for n in &wf.nodes {
-        if n.node_type != "transform" {
-            continue;
+        let config_value = serde_json::to_value(&n.config).unwrap_or(serde_json::Value::Null);
+        if n.node_type == "transform" {
+            validate_transform_contract(&n.id, &config_value)?;
         }
-        if let Some(expr) = n.config.get("expression").and_then(|v| v.as_str())
-            && !crate::nodes::SUPPORTED_TRANSFORM_EXPRESSIONS.contains(&expr)
-        {
-            return Err(format!(
-                "node {:?} unknown transform expression {:?} (supported: {})",
-                n.id,
-                expr,
-                crate::nodes::SUPPORTED_TRANSFORM_EXPRESSIONS.join(", ")
-            ));
-        }
-        if n.config.get("expression").and_then(|v| v.as_str()) == Some("regex_match")
-            && let Some(pattern) = n.config.get("arg").and_then(|v| v.as_str())
-            && !pattern.is_empty()
-            && let Err(e) = regex::Regex::new(pattern)
-        {
-            return Err(format!(
-                "node {:?} regex_match pattern {:?} does not compile: {} \
-                     (the node would fail on every run)",
-                n.id, pattern, e
-            ));
+        if matches!(n.node_type.as_str(), "parallel" | "loop") {
+            validate_transform_composite_children(&n.id, &config_value)?;
         }
     }
 
@@ -252,6 +242,74 @@ fn reject_pausing_composite_children(
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
                 reject_pausing_composite_children(workflow_name, composite_id, &child_config)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// BUG-20261219-010（承接 047/018）：单 transform 节点装载契约——缺键放行
+/// （运行期缺省 identity），未知表达式 / 坏 regex_match pattern 点名拒绝。
+fn validate_transform_contract(node_id: &str, config: &serde_json::Value) -> Result<(), String> {
+    if let Some(expr) = config.get("expression").and_then(|v| v.as_str())
+        && !crate::nodes::SUPPORTED_TRANSFORM_EXPRESSIONS.contains(&expr)
+    {
+        return Err(format!(
+            "node {:?} unknown transform expression {:?} (supported: {})",
+            node_id,
+            expr,
+            crate::nodes::SUPPORTED_TRANSFORM_EXPRESSIONS.join(", ")
+        ));
+    }
+    if config.get("expression").and_then(|v| v.as_str()) == Some("regex_match")
+        && let Some(pattern) = config.get("arg").and_then(|v| v.as_str())
+        && !pattern.is_empty()
+        && let Err(e) = regex::Regex::new(pattern)
+    {
+        return Err(format!(
+            "node {:?} regex_match pattern {:?} does not compile: {} \
+             (the node would fail on every run)",
+            node_id, pattern, e
+        ));
+    }
+    Ok(())
+}
+
+/// BUG-20261219-010：递归走 parallel/loop 内联复合子节点（nodes/branches，
+/// node_type 或 legacy type），transform 子节点适用与顶层相同的装载契约；
+/// 错误信息带 parent/child 路径标签。
+fn validate_transform_composite_children(
+    composite_id: &str,
+    config: &serde_json::Value,
+) -> Result<(), String> {
+    for key in &["nodes", "branches"] {
+        let Some(arr) = config.get(*key).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for child in arr {
+            let Some(obj) = child.as_object() else {
+                continue;
+            };
+            let child_type = obj
+                .get("node_type")
+                .or_else(|| obj.get("type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let child_id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("(无 id)");
+            let child_label = format!("{composite_id}/{child_id}");
+            if child_type == "transform" {
+                let child_config = obj
+                    .get("config")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                validate_transform_contract(&child_label, &child_config)?;
+            }
+            if matches!(child_type, "parallel" | "loop") {
+                let child_config = obj
+                    .get("config")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                validate_transform_composite_children(&child_label, &child_config)?;
             }
         }
     }

@@ -52,6 +52,7 @@ fn project_boundary(root: std::path::PathBuf) -> Arc<WorkspaceBoundary> {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
     })
 }
 

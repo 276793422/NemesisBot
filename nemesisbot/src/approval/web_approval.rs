@@ -597,10 +597,13 @@ impl WebApprovalManager {
             }
             // 拒绝裁决送等待方（block_in_place 中的工具调用链）——真实终局
             // 原因随 note 送达，模型得到「系统已终止」而非「用户拒绝/超时」。
-            let _ = entry.tx.send(nemesis_security::auditor::ApprovalVerdict {
-                approved: false,
-                note: Some(format!("审批卡已被系统清理（{reason}），操作未执行")),
-            });
+            // BUG-20261221-022：denied_system 标记系统来源——审计链不再把
+            // 清理叙述成「user rejected」。
+            let _ = entry
+                .tx
+                .send(nemesis_security::auditor::ApprovalVerdict::denied_system(
+                    format!("审批卡已被系统清理（{reason}），操作未执行"),
+                ));
 
             self.broadcast_resolved(&id, "orphaned");
             tracing::warn!(
@@ -852,10 +855,10 @@ impl WebApprovalManager {
                                 tracing::warn!(
                                     "[WebApproval] request {request_id}: raced decision not recoverable from channel; returning denial without timeout broadcast"
                                 );
-                                Ok(nemesis_security::auditor::ApprovalVerdict {
-                                    approved: false,
-                                    note: Some("审批已被并发裁决".to_string()),
-                                })
+                                // BUG-20261221-022：竞速裁决丢失走系统语义。
+                                Ok(nemesis_security::auditor::ApprovalVerdict::denied_system(
+                                    "审批已被并发裁决",
+                                ))
                             }
                         }
                     }
@@ -879,13 +882,14 @@ impl WebApprovalManager {
                         // 裁决。两者都广播 timeout。
                         // 超时自动拒绝也是一次裁决——广播出去让所有前端摘卡。
                         self.broadcast_resolved(request_id, "timeout");
-                        Ok(nemesis_security::auditor::ApprovalVerdict {
-                            approved: false,
+                        // BUG-20261221-022：denied_system——超时自动拒绝是系
+                        // 统裁决，审计链不再叙述成「user rejected」。
+                        Ok(nemesis_security::auditor::ApprovalVerdict::denied_system(
                             // 4.1（交付审查）：超时拒绝带注记，与用户
                             // 显式拒绝区分——上游消费 verdict.note 的面（技能/插件
                             // 安装卡的拒绝原因）不再把超时误报成「用户拒绝了」。
-                            note: Some("审批超时自动拒绝".to_string()),
-                        })
+                            "审批超时自动拒绝",
+                        ))
                     }
                 }
             }
@@ -921,9 +925,11 @@ impl ApprovalResponder for WebApprovalManager {
         let verdict = if approved {
             nemesis_security::auditor::ApprovalVerdict::approved()
         } else {
-            nemesis_security::auditor::ApprovalVerdict {
-                approved: false,
-                note: note.clone(),
+            // BUG-20261221-022：用户显式拒绝——note 只承载用户备注，
+            // 「user rejected」语义由 auditor 侧统一注入（来源分流）。
+            match note.clone() {
+                Some(n) => nemesis_security::auditor::ApprovalVerdict::denied_with_note(n),
+                None => nemesis_security::auditor::ApprovalVerdict::denied(),
             }
         };
         // （三方复评）：**裁决状态转移以台账条件更新为准——先
@@ -1207,12 +1213,14 @@ impl ApprovalResponder for WebApprovalManager {
                 );
             }
             // 逐卡构造同值 verdict（ApprovalVerdict 非 Copy）。
+            // BUG-20261221-022：同单体 respond——用户裁决，note 只承载
+            // 用户备注，「user rejected」语义由 auditor 侧统一注入。
             let card_verdict = if approved {
                 nemesis_security::auditor::ApprovalVerdict::approved()
             } else {
-                nemesis_security::auditor::ApprovalVerdict {
-                    approved: false,
-                    note: note.clone(),
+                match note.clone() {
+                    Some(n) => nemesis_security::auditor::ApprovalVerdict::denied_with_note(n),
+                    None => nemesis_security::auditor::ApprovalVerdict::denied(),
                 }
             };
             if entry.tx.send(card_verdict).is_err() {

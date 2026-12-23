@@ -9,7 +9,7 @@ fn test_sender() -> tokio::sync::broadcast::Sender<InboundMessage> {
 async fn test_irc_channel_new_validates_server() {
     let config = IRCConfig {
         server: String::new(),
-        use_tls: true,
+        use_tls: false,
         nick: "bot".to_string(),
         password: None,
         channel: "#test".to_string(),
@@ -19,11 +19,35 @@ async fn test_irc_channel_new_validates_server() {
     assert!(IRCChannel::new(config, test_sender()).is_err());
 }
 
+// BUG-20261221-047 回归锁：use_tls=true 构造期 loud 拒绝（幻影 TLS 键——
+// 连接恒裸 TCP，默认 true 曾静默明文上送 PASS/会话）；false 放行。
+#[test]
+fn test_irc_new_rejects_use_tls_true() {
+    let config = IRCConfig {
+        server: "irc.libera.chat:6697".to_string(),
+        use_tls: true,
+        nick: "bot".to_string(),
+        password: None,
+        channel: "#test".to_string(),
+        allow_from: Vec::new(),
+        ..Default::default()
+    };
+    // IRCChannel 无 Debug，expect_err 不可用——match 取 Err。
+    let err = match IRCChannel::new(config, test_sender()) {
+        Err(e) => e,
+        Ok(_) => panic!("use_tls=true 应被拒绝"),
+    };
+    assert!(
+        err.to_string().contains("TLS 尚未实现") && err.to_string().contains("use_tls=false"),
+        "错误应说明拒绝原因与明文显式出口: {err}"
+    );
+}
+
 #[tokio::test]
 async fn test_irc_channel_lifecycle() {
     let config = IRCConfig {
         server: "irc.libera.chat:6697".to_string(),
-        use_tls: true,
+        use_tls: false,
         nick: "NemesisBot".to_string(),
         password: None,
         channel: "#nemesisbot".to_string(),
@@ -50,6 +74,9 @@ fn test_irc_reconnect_backoff_floors_zero() {
         channel: "#nemesisbot".to_string(),
         reconnect_backoff_secs: 0,
         max_reconnect_backoff_secs: 0,
+        // BUG-20261221-047：构造期拒绝幻影 TLS——Default 的 use_tls=true
+        // 不能再透传，明文接入显式 false。
+        use_tls: false,
         ..Default::default()
     };
     let ch = IRCChannel::new(config, test_sender()).unwrap();
@@ -96,7 +123,7 @@ fn test_extract_nick() {
 fn test_build_registration() {
     let config = IRCConfig {
         server: "irc.libera.chat:6697".to_string(),
-        use_tls: true,
+        use_tls: false,
         nick: "TestBot".to_string(),
         password: Some("secret".to_string()),
         channel: "#test".to_string(),
@@ -193,7 +220,7 @@ fn test_extract_nick_no_bang() {
 fn test_build_registration_no_password() {
     let config = IRCConfig {
         server: "irc.libera.chat:6697".to_string(),
-        use_tls: true,
+        use_tls: false,
         nick: "TestBot".to_string(),
         password: None,
         channel: "#test".to_string(),

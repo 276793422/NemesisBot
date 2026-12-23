@@ -278,7 +278,10 @@ pub fn parse_rules(path: &Path) -> Result<Vec<EventRule>, String> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    // BUG-20261221-028：走 read_config_string 剥 BOM（裸读时记事本保存的
+    // events.json → parse 失败 → 启动旧集为空 = 规则静默永不加载）。
+    let raw = nemesis_utils::fsutil::read_config_string(path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
     serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 

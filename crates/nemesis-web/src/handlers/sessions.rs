@@ -1339,35 +1339,6 @@ impl SessionsHandler {
 // 保证 busy 拒绝路径零副作用）。
 // ---------------------------------------------------------------------------
 
-/// BUG①（2026-11-05）：删除/清空链路的 live todo 清扫（回收站四件套之外
-/// 的直删路径：hard 删除、clear 清空）。文件缺席 = no-op；路径走
-/// nemesis-agent chat_log v3 双根候选单一真相源（批次 1：typed 树内 +
-/// 平面残留全遍历删除，零定形；与 TodoWriteTool 写路径、回收站寻址同源）。
-/// remove_file_retry 带 Windows 瞬时句柄重试，spawn_blocking 包裹防阻塞
-/// tokio worker（trash_chat_log 同款纪律）。
-/// BUG-20261127-029：函数保留 Err 契约（删不干净诚实报出，不静默），
-/// 但 delete/clear 两个调用点降级 warn 消费——调用点位于数据不可逆线
-/// 之后（delete = store+jsonl 已删；clear = jsonl 已截空），上浮只会
-/// 误报失败 + 跳过防僵尸级联，且硬删失败后会话已从 sessions.list 消失
-/// （list 扫 jsonl）永无重试路径；孤儿 todo 文件由 TodoWriteTool 同路径
-/// 覆写自愈，属装饰性残留。
-async fn remove_live_todo(workspace: &str, session_key: &str) -> Result<(), String> {
-    let candidates = nemesis_agent::chat_log::session_todo_candidates(
-        std::path::Path::new(workspace),
-        session_key,
-    );
-    for todo in candidates {
-        if !todo.exists() {
-            continue;
-        }
-        tokio::task::spawn_blocking(move || nemesis_utils::fsutil::remove_file_retry(&todo))
-            .await
-            .map_err(|e| format!("todo remove task join failed: {e}"))?
-            .map_err(|e| format!("删除 todo 文件失败: {e}"))?;
-    }
-    Ok(())
-}
-
 /// sessions.delete 操作体：store 删除（内存 + sessions/*.json + jsonl）→
 /// 方言 SessionEnd → cron 级联停用 → 项目归属/绑定摘除。
 ///
@@ -1468,21 +1439,11 @@ pub(crate) async fn delete_session_body(
             ),
         }
     }
-    // BUG①（2026-11-05）：hard=true 不走回收站（旧语义不可恢复），todo
-    // 文件也要一并删——四件套接管只覆盖软删链路。软删（!hard）的 todo 由
-    // trash_chat_log 四件套化 rename 进条目，无需此处动作。
-    if hard && let Some(ws) = ctx.workspace.as_deref() {
-        // BUG-20261127-029：此点已过不可逆线（store + jsonl 已删），Err
-        // 上浮 = ① UI 误报「删除失败」但会话已从 sessions.list 消失（list
-        // 扫 jsonl）——永无重试路径；② 下方防僵尸级联（SessionEnd/cron/
-        // autopilot/项目归属/绑定）全部跳过——cron job 保持 enabled 指向
-        // 已删会话，按排程复活空 jsonl 僵尸（下方级联注释正是为此而写，
-        // 不许被装饰性清理阻断）。孤儿 todo 文件由 TodoWriteTool 同路径
-        // 覆写自愈，warn 留痕即可。
-        if let Err(e) = remove_live_todo(ws, session_key).await {
-            tracing::warn!("[sessions] hard delete: todo 清理失败（孤儿残留不阻断级联）: {e}");
-        }
-    }
+    // BUG①（2026-11-05）：hard=true 不走回收站（旧语义不可恢复），todo/
+    // wip/replay 副产物级联。BUG-20261220-001：级联收敛进
+    // `chat_log::delete_chat_log`（`cascade_record_sidecars` 单点，双根
+    // 候选），web 层不再单列 todo 臂；软删（!hard）的 todo 由 trash_chat_log
+    // 四件套化 rename 进条目，无需此处动作。
     if !hard {
         // 移入回收站（guard 作用域外——trash 不持 store 锁）。三件套全
         // 缺席（从未物化）= Ok(None)，删除即完成（trashed:false）。
@@ -1614,15 +1575,9 @@ async fn clear_session_body(ctx: &RequestContext, session_key: &str) -> Result<(
         .map_err(|e| format!("清空会话 task join failed: {e}"))?
         .map_err(|e| format!("清空会话失败: {e}"))?;
     // BUG①（2026-11-05）：清空 = 全新会话语义，todo 清单一并清（不参与
-    // self-heal 重建，位置在 clear_chat_log 后保持「文件先动」惯例）。
-    if let Some(ws) = ctx.workspace.as_deref() {
-        // BUG-20261127-029 同族：clear_chat_log 已先截空（数据已清），
-        // todo 失败上浮只会跳过 store clear + autopilot 级联（空会话继承
-        // 零上下文 = 绑定无意义）——降级 warn，与硬删臂同纪律。
-        if let Err(e) = remove_live_todo(ws, session_key).await {
-            tracing::warn!("[sessions] clear: todo 清理失败（孤儿残留不阻断级联）: {e}");
-        }
-    }
+    // self-heal 重建）。BUG-20261220-001：todo/wip/replay 副产物级联收敛
+    // 进 `chat_log::clear_chat_log`（`cascade_record_sidecars` 单点，与
+    // `/clear`、`chat.clear` 入口同面），web 层不再单列 todo 臂。
     let guard = ctx.state.agent_loop.read();
     if let Some(al) = guard.as_ref()
         && let Some(store) = al.session_store()
@@ -1711,7 +1666,9 @@ pub fn spawn_snooze_sweeper(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
-        interval.tick().await; // 首 tick 立即返回（启动期无需抢跑，10s 内兜住）
+        interval.tick().await; // 首 tick 立即返回（启动期无需抢跑——A3 孤儿
+        // 已在装配期 drain_orphan_a3_once 抢跑扫过（BUG-20261223-032），
+        // pending 族 append 模型无覆写丢失面；本循环 +10s 首拍只是稳态兜底）
         loop {
             // 前置取消检查：收口语义优先于最后一拍工作量（预取消形态
             // wake/drain 都不跑）。
@@ -2002,6 +1959,19 @@ pub(crate) fn drain_orphan_notice_stashes() {
             );
         }
     }
+}
+
+/// A3 两族孤儿补投的一次性装配期入口（BUG-20261223-032）：gateway 在
+/// init_services（通道/web/cron 三个 Instruction 流量源启动）之前调用——
+/// sweeper 首个工作拍在 spawn+10s，且 cron arm 早于 hydrate 的旧时序下，
+/// 窗口内任何 admission 突变的镜像全量写穿（新指令入队覆写孤儿行 /
+/// notice stash 把 iqueue 侧写空删除）会把未 hydrate 的孤儿行静默吞掉，
+/// 违反「不丢为优先不变量」。装配期先扫一轮：此刻 hook/探针已在位、
+/// reinject 通道有界缓冲（空载必成功），hydrate 语义与 sweeper 完全同源
+/// （loop 缺席臂照常写回下轮重试）。pub：gateway 装配（gateway.rs）消费。
+pub fn drain_orphan_a3_once() {
+    drain_orphan_instruction_queues();
+    drain_orphan_notice_stashes();
 }
 
 /// 扫描到期暂停项并执行唤醒，返回唤醒数（pub(crate) 供测试直调）。

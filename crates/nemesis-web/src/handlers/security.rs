@@ -2089,10 +2089,15 @@ impl SecurityHandler {
     fn alert_events_timeline(workspace: &str, max: usize) -> Vec<serde_json::Value> {
         let mut out = Vec::new();
         'files: for path in Self::alert_jsonl_paths(workspace) {
-            let Ok(content) = std::fs::read_to_string(&path) else {
+            // 逐行解码（BUG-20261222-019）：read_to_string 对含非法 UTF-8 行
+            // （撕裂尾劈中多字节字符）的文件整体 Err → continue = 整日告警
+            // 时间线从态势页消失（receipt 读端 BUG-20261205-016 同族，此处
+            // 漏网）。坏 JSON 行照旧逐行跳过。
+            let Ok(raw) = std::fs::read(&path) else {
                 continue;
             };
-            for line in content.lines().rev() {
+            let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
+            for line in lines.iter().rev() {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
                     // ts：jsonl 行唯一承载字段是 ts_ms（SecurityAlertEvent），
                     // 裸 ts 键留作未来扩展——回放行缺 ts 键时回落 ts_ms，
@@ -2136,18 +2141,21 @@ impl SecurityHandler {
                 .and_then(|n| n.get(..10))
                 .unwrap_or("")
                 .to_string();
-            let Ok(content) = std::fs::read_to_string(&path) else {
+            // 逐行解码（BUG-20261222-019）：read_to_string 毒化同 timeline
+            // 臂——撕裂尾劈中多字节字符 = 整日告警计数从态势页消失。
+            let Ok(raw) = std::fs::read(&path) else {
                 continue;
             };
-            let day_count = content
-                .lines()
+            let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
+            let day_count = lines
+                .iter()
                 .filter(|l| serde_json::from_str::<serde_json::Value>(l).is_ok())
                 .count() as u64;
             total += day_count;
             if !day.is_empty() {
                 *by_day.entry(day).or_insert(0) += day_count;
             }
-            for line in content.lines() {
+            for line in &lines {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
                     let key = |f: &str| {
                         v.get(f)
@@ -2210,8 +2218,10 @@ impl SecurityHandler {
                 }
             }
         }
-        // 只取最近 7 天（含今日），旧→新输出。
-        let today = chrono::Utc::now().date_naive();
+        // 只取最近 7 天（含今日），旧→新输出。窗口钟必须与写者同钟：audit.jsonl
+        // 条目 timestamp 是 auditor 的 Local RFC3339（日期段=本地日期），Utc 开窗
+        // 会在非 UTC 时区的本地凌晨整窗偏一天（BUG-20261222-020）。
+        let today = chrono::Local::now().date_naive();
         let days: Vec<serde_json::Value> = (0..7)
             .rev()
             .map(|i| {
@@ -2982,3 +2992,8 @@ mod evidence_tests;
 #[cfg(all(test, feature = "security", not(feature = "compliance")))]
 #[cfg(test)]
 mod compliance_off_tests;
+
+// 态势页 alert jsonl 读端撕裂尾隔离（BUG-20261222-019）。
+#[cfg(all(test, feature = "security"))]
+#[cfg(test)]
+mod alert_jsonl_tests;

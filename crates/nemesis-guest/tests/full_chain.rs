@@ -195,17 +195,50 @@ fn stdio_exec_timeout_honest_error() {
 // 超时树杀——此前超时臂直接返回 Err 不 kill，被超时命令继续在后台
 // 跑。钉死「超时后命令链不再推进」：marker 由命令链末段落盘，孤儿若存活
 // 必在自然结束点后写入 → 断言红。
+//
+// 时序（BUG-20261223-022；同形先例 shell/tests.rs::test_timeout_kills_child_tree
+// 2026-11-27 改 21s，本副本当年横扫漏网）：子命令长度必须 ≥ 观察窗 − 余量，
+// 且给迟到 kill 留足竞速余量——Windows 超时臂树杀 = helper 进程 taskkill /T
+// （本机实测单发 1.4–2.5s）+ 2s 护栏，护栏先到期时本体 kill 落在 ~3.0s；旧
+// `ping -n 4` 的 marker 时刻 ≈3.1s，余量仅 0.1–0.2s → 满载假红。
+//
+// marker 形态（BUG-20261223-023）：命令串零路径——相对名落 cwd（exec 缺省
+// cwd = workspace）。绝对路径嵌命令串时，TEMP 含空格的机器上 cmd 把空格
+// 前缀当重定向目标（语法错误 + 杂散文件），marker 永不落盘 → 负断言空转
+// 假绿。工作目录名刻意带空格；阳性对照（同形短链、不带超时）先于负断言。
 #[test]
 fn stdio_exec_timeout_kills_child_tree() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (_g, mut reader, mut stdin) = spawn_stdio(dir.path());
-    let marker = dir.path().join("orphan_marker");
-    let command = if cfg!(windows) {
-        format!("ping -n 4 127.0.0.1 >nul & type nul > {}", marker.display())
+    let work = dir.path().join("orphan dir");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    let (_g, mut reader, mut stdin) = spawn_stdio(&work);
+
+    // 阳性对照：同形链（延时 >nul & 内建重定向）跑完必须落盘——机制坏
+    // （含路径空格形态回归）时对照红，负断言不空转。
+    let control = if cfg!(windows) {
+        "ping -n 2 127.0.0.1 >nul & type nul > control_marker"
     } else {
-        format!("sleep 3 && touch {}", marker.display())
+        "sleep 1 && touch control_marker"
     };
-    // json! 构造：tempdir 路径含反斜杠，format! 手拼 JSON 会产出非法转义。
+    let resp = send_and_read(
+        &mut stdin,
+        &mut reader,
+        &v2(
+            "exec",
+            &serde_json::json!({ "command": control }).to_string(),
+        ),
+    );
+    assert_eq!(resp["ok"], true, "{resp}");
+    assert!(
+        work.join("control_marker").exists(),
+        "对照标记未落盘——marker 机制无效，负断言会空转"
+    );
+
+    let command = if cfg!(windows) {
+        "ping -n 21 127.0.0.1 >nul & type nul > orphan_marker"
+    } else {
+        "sleep 21 && touch orphan_marker"
+    };
     let args = serde_json::json!({ "command": command, "timeout": 1 }).to_string();
     let line =
         build_v2_request_line("exec", &args, &serde_json::json!({}), "c-fc-treekill").unwrap();
@@ -219,12 +252,14 @@ fn stdio_exec_timeout_kills_child_tree() {
             .contains("command timed out after 1s"),
         "{resp}"
     );
-    // 等 sleep/ping 自然结束点过去（3s+ 余量），孤儿若活着必已落 marker。
-    while started.elapsed() < Duration::from_secs(5) {
+    // 观察窗覆盖子命令自然完成点（~20s + 余量）：孤儿若活着必已落 marker。
+    // 子命令长度必须 ≥ 观察窗 − 余量：窗内自然完成，未杀即红；同时给迟到
+    // kill 留足竞速余量（同形先例 2026-11-26/27 连死两轮的教训）。
+    while started.elapsed() < Duration::from_secs(23) {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(
-        !marker.exists(),
+        !work.join("orphan_marker").exists(),
         "超时命令的子进程未被终止（孤儿存活，marker 已落盘）"
     );
 }

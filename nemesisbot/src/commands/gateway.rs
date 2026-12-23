@@ -221,8 +221,9 @@ pub(crate) fn migrate_legacy_max_tool_iterations(config_file: &std::path::Path) 
 /// ② posture INFO 一行：档位 + 各档位联动键的生效形态（哪些来自档位
 ///    缺省、哪些被显式键覆盖）——strict 升级用户排查「为什么执行体隔离
 ///    没开」（模板/typed save 写下的显式 false 覆盖档位缺省）的直接答案；
-/// ③ charter 未登记 WARN（standard+ 且 `<workspace>/config/agent_charter.
-///    json` 缺席——登记是建议面不是闸门，只提醒不拦截）。
+/// ③ charter 未登记 WARN（standard+ 且登记缺口：文件缺席 / 损坏 /
+///    purpose 未填写，判定见 `charter::registration_gap`——登记是建议面
+///    不是闸门，只提醒不拦截）。
 ///
 /// 读失败 = 按缺省档位 Basic 报告（与装配行为一致），不阻塞启动。
 pub(crate) fn log_security_level_posture(home: &std::path::Path) {
@@ -289,16 +290,18 @@ pub(crate) fn log_security_level_posture(home: &std::path::Path) {
          （tier-default=按档位缺省，explicit=显式配置覆盖档位）"
     );
     if level.charter_required() {
-        let charter = crate::common::workspace_path(home)
-            .join("config")
-            .join("agent_charter.json");
-        if !charter.exists() {
+        // BUG-20261219-016：缺口判定归 charter 模块（onboard 恒播种空种子，
+        // 旧「文件缺席」谓词让走过 onboard 的未登记用户永不触发）。
+        let workspace = crate::common::workspace_path(home);
+        if let Some(gap) =
+            nemesis_web::handlers::charter::registration_gap(&workspace.to_string_lossy())
+        {
+            // BUG-20261219-015：Dashboard 无 charter 编辑面（W1 报告已知边界），指路改 WSAPI/文件。
             tracing::warn!(
-                "[Security] {:?} 档要求用途登记（agent_charter）但 {} 不存在：\
-                 建议完成用途/场景/边界声明（Dashboard 设置页或 WSAPI charter.set）。\
+                "[Security] {:?} 档要求用途登记（agent_charter）但 {gap}：\
+                 建议完成用途/场景/边界声明（WSAPI charter.set 或直接编辑该文件）。\
                  登记是建议面，不拦截启动。",
-                level,
-                charter.display()
+                level
             );
         }
     }
@@ -566,6 +569,138 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
     let cluster_adapter = post_wiring.cluster_adapter;
     #[cfg(feature = "cluster")]
     let cluster_arc_ref = post_wiring.cluster_arc_ref;
+
+    // （BUG-20261223-032）snooze/A3 sweeper 装配块：位于 init_post_agent
+    // 之后、init_services（Step 14c 起 channels）之前——此刻三臂 bridge
+    // 已装、loop 已活（reinject 通道有界缓冲，空载必成功），而通道/web/
+    // cron 三个 Instruction 流量源全部未启动。块尾一次性 A3 孤儿 hydrate
+    // 严格先于一切 admission 突变：原位在 run_runtime Step 18 cron arm
+    // 之后 1200 行 + sweeper 首个工作拍 spawn+10s，窗口内 enqueue 镜像
+    // 全量覆写 / notice stash 写空删除会吞掉未 hydrate 的崩溃残留行，
+    // 破坏「不丢为优先不变量」。
+    // （2026-10-18 snooze） 暂停会话到期唤醒 sweeper（每 10s 扫 meta
+    // sidecar；到期摘标记 + 注入恢复 system 行 + 事件广播）。
+    // （2026-11-03 snooze 排队） 装配重放 hook——摘标记后把 `.pending`
+    // sidecar 里的暂停期消息逐条注入该会话归属 loop。三臂解析与 web
+    // resolve_session_loop 同序（agents → projects → 主槽；直接取 bridge
+    // getter 免造 RequestContext）。注入走 loop 私有入站通道
+    // （inject_inbound）而非 bus.publish_inbound——bus 广播会 re-match
+    // workflow message-triggers（drain 重注入同纪律）。主槽臂每次调用
+    // agent_adapter.current() 现取——agent 重启后解析到最新 loop（捕获
+    // 一次性 Arc 会把重放注射进已关闭的旧通道，自愈链断裂）。
+    {
+        let agent_adapter_for_replay = std::sync::Arc::clone(&agent_adapter);
+        nemesis_web::handlers::sessions::set_snooze_replay_hook(Some(std::sync::Arc::new(
+            move |session_key: &str| -> usize {
+                let loop_arc: Option<std::sync::Arc<nemesis_agent::r#loop::AgentLoop>> =
+                    if let Some(agent_id) =
+                        nemesis_web::handlers::agents::agent_owner_of(session_key)
+                    {
+                        nemesis_web::handlers::agents::agents_bridge()
+                            .and_then(|b| b.loop_for_agent(&agent_id).ok())
+                    } else if let Some(b) = nemesis_web::handlers::projects::projects_bridge()
+                        && let Some(pid) = b.owner_of(session_key)
+                    {
+                        b.loop_for_session(&pid)
+                    } else {
+                        agent_adapter_for_replay.current()
+                    };
+                let Some(loop_arc) = loop_arc else {
+                    return 0; // 停机窗口：pending 落盘保留，sweeper 下轮重试
+                };
+                let msgs = nemesis_agent::chat_log::take_session_pending(session_key);
+                // BUG-20261127-030：前缀投递统一走 inject_in_prefix_order
+                //（遇败即断）——写回余量 msgs[delivered..] 与 A3 两臂同源
+                // 同语义（原 inline 循环 break 语义等价，收编单一真相源）。
+                let delivered =
+                    nemesis_web::handlers::sessions::inject_in_prefix_order(&msgs, |m| {
+                        loop_arc.inject_inbound(m.clone())
+                    });
+                if delivered < msgs.len() {
+                    // 通道满/关闭（停机窗口）：余量写回 pending（不丢
+                    // 失），已投数返回——sweeper 下轮重试。
+                    for back in &msgs[delivered..] {
+                        if let Err(e) =
+                            nemesis_agent::chat_log::append_session_pending(session_key, back)
+                        {
+                            tracing::warn!("[sessions] snooze 重放余量写回失败（诚实降级）: {e}");
+                        }
+                    }
+                }
+                delivered
+            },
+        )));
+        nemesis_web::handlers::sessions::spawn_snooze_sweeper(
+            crate::commands::gateway::shutdown::terminal_cancel_token().clone(),
+        );
+        tracing::info!("[Gateway] snooze sweeper started (10s interval, replay hook armed)");
+
+        // A3（msg_class 单轨 §10-8，2026-11-21 拍板）：指令队列/通告 stash
+        // 滞留补投 hook—— sweeper take-first 后把 hydrate 出的消息经同款
+        // 三臂解析注入归属 loop；失败余量由 sweeper 写回侧车（本 hook 只
+        // 报 delivered 数，不碰盘——take/写回都在 sweeper 侧，职责单点）。
+        // inject_inbound 同上：bus 广播会 re-match workflow triggers，不走。
+        let agent_adapter_for_a3 = std::sync::Arc::clone(&agent_adapter);
+        nemesis_web::handlers::sessions::set_persisted_replay_hook(Some(std::sync::Arc::new(
+            move |session_key: &str, msgs: Vec<nemesis_types::channel::InboundMessage>| -> usize {
+                let loop_arc: Option<std::sync::Arc<nemesis_agent::r#loop::AgentLoop>> =
+                    if let Some(agent_id) =
+                        nemesis_web::handlers::agents::agent_owner_of(session_key)
+                    {
+                        nemesis_web::handlers::agents::agents_bridge()
+                            .and_then(|b| b.loop_for_agent(&agent_id).ok())
+                    } else if let Some(b) = nemesis_web::handlers::projects::projects_bridge()
+                        && let Some(pid) = b.owner_of(session_key)
+                    {
+                        b.loop_for_session(&pid)
+                    } else {
+                        agent_adapter_for_a3.current()
+                    };
+                let Some(loop_arc) = loop_arc else {
+                    return 0; // 停机窗口：sweeper 写回侧车，下轮重试
+                };
+                // BUG-20261127-030：filter-continue 返回「成功条数」非前缀
+                // 长度——部分失败窗口（首条撞满、并发消费腾位后续成功）会
+                // 丢首条 + 重复后续（sweeper 按前缀切片写回余量）。统一走
+                // 前缀投递内核（遇败即断，余量下轮重试）。
+                nemesis_web::handlers::sessions::inject_in_prefix_order(&msgs, |m| {
+                    loop_arc.inject_inbound(m.clone())
+                })
+            },
+        )));
+        tracing::info!("[Gateway] A3 persisted replay hook armed (iqueue + notices hydrate)");
+
+        // BUG-20261202-032：A3 活阴影探针——持有区握有镜像对应活条目
+        // （Instruction 排队行/通告 stash 非空）的会话，侧车是活写穿镜像
+        // 非孤儿，sweeper 必须跳过 take（否则 busy 闸重持有 → 每 10s
+        // sweep 指数级复制）。三臂 loop 解析与 replay hook 同源；loop
+        // 缺席 = false（孤儿臂照常 hydrate）。
+        let agent_adapter_for_probe = std::sync::Arc::clone(&agent_adapter);
+        nemesis_web::handlers::sessions::set_persisted_hold_probe(Some(std::sync::Arc::new(
+            move |session_key: &str| -> bool {
+                let loop_arc: Option<std::sync::Arc<nemesis_agent::r#loop::AgentLoop>> =
+                    if let Some(agent_id) =
+                        nemesis_web::handlers::agents::agent_owner_of(session_key)
+                    {
+                        nemesis_web::handlers::agents::agents_bridge()
+                            .and_then(|b| b.loop_for_agent(&agent_id).ok())
+                    } else if let Some(b) = nemesis_web::handlers::projects::projects_bridge()
+                        && let Some(pid) = b.owner_of(session_key)
+                    {
+                        b.loop_for_session(&pid)
+                    } else {
+                        agent_adapter_for_probe.current()
+                    };
+                loop_arc.is_some_and(|l| l.inbox_holds_persisted(session_key))
+            },
+        )));
+
+        // BUG-20261223-032：A3 重启 hydrate 抢跑——此刻零流量源（通道
+        // 未起/web 未 bind/cron 未 arm），孤儿侧车行先于任何 admission
+        // 突变被收走注入；sweeper +10s 首拍退居稳态兜底。
+        nemesis_web::handlers::sessions::drain_orphan_a3_once();
+        tracing::info!("[Gateway] A3 startup hydrate swept (pre channels/cron)");
+    }
 
     // Phase （计划）：PB-6 服务族（Step 11–17：HealthServer 构建/
     // HeartbeatService 装配/设备监控/ServiceManager+基础服务/board autopilot

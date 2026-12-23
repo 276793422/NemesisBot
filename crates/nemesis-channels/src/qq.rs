@@ -28,6 +28,13 @@ const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(60);
 /// break/return 语义可达，重连臂接管。家族值对齐 IRC WRITE_TIMEOUT_SECS。
 const WS_WRITE_TIMEOUT_SECS: u64 = 30;
 
+/// BUG-20261221-052：被动回复窗口（秒）。QQ 平台契约：出站携带入站
+/// msg_id 即被动回复，仅收后 ~5 分钟内有效，超窗 msg_id 被平台拒收。
+const PASSIVE_REPLY_WINDOW_SECS: u64 = 300;
+/// BUG-20261221-052：同一 msg_id 被动回复次数上限（平台契约 5 条，
+/// 第 2 条起需递增 msg_seq）。
+const PASSIVE_REPLY_MAX_USES: u32 = 5;
+
 /// QQ 网关 op 码（wire 值按官方 botgo SDK dto/websocket_opcode.go iota 表）。
 /// BUG-20261201-157：op 层帧（HELLO/HEARTBEAT_ACK/RECONNECT/INVALID_SESSION）
 /// 无 `t` 字段，必须按 op 路由——此前解析结构没有 op，全部落 debug 臂。
@@ -198,6 +205,9 @@ struct QQSendC2CRequest {
     content: String,
     msg_type: i32,
     msg_id: Option<String>,
+    /// BUG-20261221-052：被动回复序号（第 2 条起平台要求递增；主动消息不带）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    msg_seq: Option<i32>,
 }
 
 /// QQ message send request (group).
@@ -206,6 +216,9 @@ struct QQSendGroupRequest {
     content: String,
     msg_type: i32,
     msg_id: Option<String>,
+    /// BUG-20261221-052：被动回复序号（第 2 条起平台要求递增；主动消息不带）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    msg_seq: Option<i32>,
 }
 
 /// QQ API response.
@@ -228,6 +241,10 @@ pub struct QQChannel {
     processed_ids: Arc<parking_lot::RwLock<HashMap<String, u64>>>,
     processed_seq: Arc<AtomicU64>,
     access_token: Arc<parking_lot::RwLock<String>>,
+    /// BUG-20261221-052：被动回复登记表（chat_id → (msg_id, 入站时刻,
+    /// 已用次数)）。入站 handler 登记、出站 send 消费——此前 msg_id
+    /// 硬编码 None，全部出站按主动消息发，群聊回复窗口外直接被平台拒收。
+    passive_replies: Arc<parking_lot::Mutex<HashMap<String, (String, std::time::Instant, u32)>>>,
     /// Bus sender for publishing inbound messages to the agent engine.
     bus_sender: broadcast::Sender<InboundMessage>,
     /// Cancellation sender for the receive loop.
@@ -261,6 +278,7 @@ impl QQChannel {
             processed_ids: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             processed_seq: Arc::new(AtomicU64::new(0)),
             access_token: Arc::new(parking_lot::RwLock::new(String::new())),
+            passive_replies: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             bus_sender,
             cancel_tx: parking_lot::Mutex::new(None),
         })
@@ -302,6 +320,42 @@ impl QQChannel {
         msg_id: &str,
     ) -> bool {
         msg_id.is_empty() || !Self::dedup_check(map, seq, msg_id)
+    }
+
+    /// BUG-20261221-052：入站登记被动回复窗口（静态形态：spawn 闭包持有
+    /// 的 Arc 槽位与实例方法同源）。登记前顺手清理过期项防长期泄漏。
+    fn record_passive_reply(
+        map: &parking_lot::Mutex<HashMap<String, (String, std::time::Instant, u32)>>,
+        chat_id: &str,
+        msg_id: &str,
+    ) {
+        if msg_id.is_empty() || chat_id.is_empty() {
+            return;
+        }
+        let mut m = map.lock();
+        m.retain(|_, (_, at, _)| at.elapsed().as_secs() < PASSIVE_REPLY_WINDOW_SECS);
+        m.insert(
+            chat_id.to_string(),
+            (msg_id.to_string(), std::time::Instant::now(), 0),
+        );
+    }
+
+    /// BUG-20261221-052：出站解析被动回复参数（纯逻辑，单测直测）。
+    /// 窗口内且未耗尽 → Some((msg_id, msg_seq)) 并计数递增（第 2 条起
+    /// 平台要求递增 msg_seq，上限 5）；过期/耗尽 → None 并清项
+    /// （= 旧行为：不带 msg_id 的主动消息）。
+    fn resolve_passive_reply(
+        map: &parking_lot::Mutex<HashMap<String, (String, std::time::Instant, u32)>>,
+        chat_id: &str,
+    ) -> Option<(String, i32)> {
+        let mut m = map.lock();
+        let (msg_id, at, uses) = m.get_mut(chat_id)?;
+        if at.elapsed().as_secs() >= PASSIVE_REPLY_WINDOW_SECS || *uses >= PASSIVE_REPLY_MAX_USES {
+            m.remove(chat_id);
+            return None;
+        }
+        *uses += 1;
+        Some((msg_id.clone(), *uses as i32))
     }
 
     /// 循环尾退避等待：睡满 `backoff` 返回 true；等待期间取消被触发
@@ -359,13 +413,25 @@ impl QQChannel {
     /// Sends a C2C message via QQ REST API.
     ///
     /// token 失效自愈骨架包装：见 [`Self::send_with_fresh_token`]。
-    pub async fn send_c2c_message(&self, openid: &str, content: &str) -> Result<()> {
-        self.send_with_fresh_token(|| self.send_c2c_once(openid, content))
+    /// `passive`（BUG-20261221-052）：入站窗口内的被动回复参数
+    /// (msg_id, msg_seq)；None = 主动消息（旧行为）。
+    pub async fn send_c2c_message(
+        &self,
+        openid: &str,
+        content: &str,
+        passive: Option<(String, i32)>,
+    ) -> Result<()> {
+        self.send_with_fresh_token(move || self.send_c2c_once(openid, content, passive.clone()))
             .await
     }
 
     /// 单次 C2C 发送尝试（token 自愈重试的原始请求）。
-    async fn send_c2c_once(&self, openid: &str, content: &str) -> Result<()> {
+    async fn send_c2c_once(
+        &self,
+        openid: &str,
+        content: &str,
+        passive: Option<(String, i32)>,
+    ) -> Result<()> {
         let token = self.access_token.read().clone();
         if token.is_empty() {
             return Err(NemesisError::Channel(
@@ -376,7 +442,8 @@ impl QQChannel {
         let request = QQSendC2CRequest {
             content: content.to_string(),
             msg_type: 0, // text
-            msg_id: None,
+            msg_id: passive.as_ref().map(|(id, _)| id.clone()),
+            msg_seq: passive.as_ref().map(|(_, seq)| *seq),
         };
 
         let url = format!("{}/v2/users/{}/messages", self.config.api_base, openid);
@@ -401,13 +468,27 @@ impl QQChannel {
     /// Sends a group message via QQ REST API.
     ///
     /// token 失效自愈骨架包装：见 [`Self::send_with_fresh_token`]。
-    pub async fn send_group_message(&self, group_openid: &str, content: &str) -> Result<()> {
-        self.send_with_fresh_token(|| self.send_group_once(group_openid, content))
-            .await
+    /// `passive`（BUG-20261221-052）：入站窗口内的被动回复参数
+    /// (msg_id, msg_seq)；None = 主动消息（旧行为）。
+    pub async fn send_group_message(
+        &self,
+        group_openid: &str,
+        content: &str,
+        passive: Option<(String, i32)>,
+    ) -> Result<()> {
+        self.send_with_fresh_token(move || {
+            self.send_group_once(group_openid, content, passive.clone())
+        })
+        .await
     }
 
     /// 单次群发送尝试（token 自愈重试的原始请求）。
-    async fn send_group_once(&self, group_openid: &str, content: &str) -> Result<()> {
+    async fn send_group_once(
+        &self,
+        group_openid: &str,
+        content: &str,
+        passive: Option<(String, i32)>,
+    ) -> Result<()> {
         let token = self.access_token.read().clone();
         if token.is_empty() {
             return Err(NemesisError::Channel(
@@ -418,7 +499,8 @@ impl QQChannel {
         let request = QQSendGroupRequest {
             content: content.to_string(),
             msg_type: 0,
-            msg_id: None,
+            msg_id: passive.as_ref().map(|(id, _)| id.clone()),
+            msg_seq: passive.as_ref().map(|(_, seq)| *seq),
         };
 
         let url = format!(
@@ -492,6 +574,7 @@ impl QQChannel {
         let allow_from = self.config.allow_from.clone();
         let processed_ids = self.processed_ids.clone();
         let processed_seq = self.processed_seq.clone();
+        let passive_replies = self.passive_replies.clone();
 
         tokio::spawn(async move {
             let mut cancel_rx = cancel_rx;
@@ -832,6 +915,7 @@ impl QQChannel {
                                                                             data,
                                                                             &bus_sender,
                                                                             &allow_from,
+                                                                            &passive_replies,
                                                                         );
                                                                     } else {
                                                                         debug!(msg_id = %msg_id, "[QQChannel] duplicate C2C message dropped");
@@ -853,6 +937,7 @@ impl QQChannel {
                                                                             data,
                                                                             &bus_sender,
                                                                             &allow_from,
+                                                                            &passive_replies,
                                                                         );
                                                                     } else {
                                                                         debug!(msg_id = %msg_id, "[QQChannel] duplicate group message dropped");
@@ -968,6 +1053,9 @@ impl QQChannel {
         data: &serde_json::Value,
         bus_sender: &broadcast::Sender<InboundMessage>,
         allow_from: &[String],
+        passive_replies: &Arc<
+            parking_lot::Mutex<HashMap<String, (String, std::time::Instant, u32)>>,
+        >,
     ) {
         let content = data
             .get("content")
@@ -999,6 +1087,9 @@ impl QQChannel {
             .to_string();
 
         let chat_id = format!("c2c:{}", &sender_id);
+
+        // BUG-20261221-052：登记被动回复窗口（出站 send 据此带 msg_id）。
+        Self::record_passive_reply(passive_replies, &chat_id, &msg_id);
 
         let mut metadata = std::collections::HashMap::new();
         if !msg_id.is_empty() {
@@ -1035,6 +1126,9 @@ impl QQChannel {
         data: &serde_json::Value,
         bus_sender: &broadcast::Sender<InboundMessage>,
         allow_from: &[String],
+        passive_replies: &Arc<
+            parking_lot::Mutex<HashMap<String, (String, std::time::Instant, u32)>>,
+        >,
     ) {
         let content = data
             .get("content")
@@ -1072,6 +1166,9 @@ impl QQChannel {
             .to_string();
 
         let chat_id = format!("group:{}", &group_id);
+
+        // BUG-20261221-052：登记被动回复窗口（出站 send 据此带 msg_id）。
+        Self::record_passive_reply(passive_replies, &chat_id, &msg_id);
 
         let mut metadata = std::collections::HashMap::new();
         if !msg_id.is_empty() {
@@ -1176,17 +1273,23 @@ impl Channel for QQChannel {
 
         self.base.record_sent();
 
+        // BUG-20261221-052：按入站登记解析被动回复参数（窗口内带
+        // msg_id+msg_seq；过期/耗尽/无登记 = None 主动消息旧行为）。
+        let passive = Self::resolve_passive_reply(&self.passive_replies, &msg.chat_id);
+
         // Determine message type from chat_id prefix
         if let Some(openid) = msg.chat_id.strip_prefix("c2c:") {
             debug!(openid = %openid, "[QQChannel] sending C2C message");
-            self.send_c2c_message(openid, &msg.content).await
+            self.send_c2c_message(openid, &msg.content, passive).await
         } else if let Some(group_id) = msg.chat_id.strip_prefix("group:") {
             debug!(group_id = %group_id, "[QQChannel] sending group message");
-            self.send_group_message(group_id, &msg.content).await
+            self.send_group_message(group_id, &msg.content, passive)
+                .await
         } else {
             // Default to C2C
             debug!(chat_id = %msg.chat_id, "[QQChannel] sending C2C message (default)");
-            self.send_c2c_message(&msg.chat_id, &msg.content).await
+            self.send_c2c_message(&msg.chat_id, &msg.content, passive)
+                .await
         }
     }
 }

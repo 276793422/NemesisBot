@@ -210,7 +210,16 @@ pub fn build_agent_loop_from_spec(
     //    调 ProjectLoopManager::reload_providers 对在跑项目 loop 热换 provider
     //    （与主 loop 的 runtime swap 同构）。
     let config_path = shared.home.join("config.json");
-    let cfg = nemesis_config::load_config(&config_path)
+    // 会话独立配置 overlay（项目会话独立配置分层装载批 2）：项目臂
+    // agent_home 在场时 overlay = <agent_home>/config/config.json（
+    // nemesis-path 单一派生式；文件缺席 = 惰性物化合法态，与主档零漂移
+    // 同语义；在场 = 深合并 overlay 优先）。selfbuilt/记录臂 agent_home
+    // = None = 无 overlay 面（字节同旧行为）。合并语义单一真相源 =
+    // nemesis-config merge_config_values（装配面与热载面同源）。
+    let config_overlay_path = agent_home
+        .as_ref()
+        .map(|h| nemesis_path::config_overlay_path_in_agent_home(h));
+    let cfg = nemesis_config::load_config_layered(&config_path, config_overlay_path.as_deref())
         .map_err(|e| anyhow::anyhow!("Failed to load config: {}", e))?;
     let llm_ref = nemesis_config::get_effective_llm(Some(&cfg));
     // 装配守卫④：同 build_agent_loop——utility/classifier
@@ -364,6 +373,10 @@ pub fn build_agent_loop_from_spec(
     // 上限安全阀（同会话仍串行）。
     agent_loop.set_max_concurrent_turns(cfg.agents.defaults.max_concurrent_turns.max(0) as usize);
     agent_loop.set_tier(resolved_tier);
+    // 会话独立配置 overlay 绑定（分层装载批 2）：**先 overlay 后
+    // config_path**——两序都安全（两个 setter 各自 force 重发布，合并
+    // 视图从当前双路径现算）；主档路径随后绑定把首次发布一并完成。
+    agent_loop.set_config_overlay_path(config_overlay_path.clone());
     agent_loop.set_config_path(config_path.clone());
     // 安全分级：项目 loop 同主 loop——默认对话模式按档位（strict → plan）。
     super::apply_default_chat_mode(&agent_loop, &cfg);
@@ -720,6 +733,12 @@ pub fn build_agent_loop_from_spec(
         // 项目自身的 config/（应用配置目录）是项目内容，开发期写入合法；
         // 主 ws config/ 在项目根之外（restrict 拒绝），无需此闸兜底。
         protect_config_tree: false,
+        // 会话独立配置 overlay 守卫（项目会话独立配置分层装载批 2）：
+        // **必须设防**——overlay 就在围栏 extra_roots 内（agent_home 是
+        // 放行第二根），无守卫 = 模型可改写自己的模型/effort/tier 覆盖
+        // （自我提权闭环）。精确文件比对（写删族），兄弟文件照常放行。
+        // None（记录臂缺位降级形态）= 无守卫，与旧行为同。
+        protect_overlay_config: config_overlay_path.clone(),
         // 读族专属放行根（goal 系统⑤）：goal 轮注入要求 agent 每轮重读
         // 主 workspace 的 goals/{id}.goal.md（绝对路径注入）——项目 loop
         // 执行根 = 项目目录且 restrict 强制 true，不放开读族放行根则
@@ -891,6 +910,10 @@ pub fn build_agent_loop_from_spec(
     // root=项目目录——项目自身的 logs/（如 node 项目运行日志）是项目内容，
     // agent 开发期写入合法；gateway 侧项目 boundary 同为 protect_log_tree
     // =false，两侧同相。
+    // 会话独立配置 overlay 守卫镜像（分层装载批 2）：项目+executor 组合
+    // 形态下 agent_home 同样在子进程围栏 extra_roots 内——overlay 守卫
+    // 经 env `NEMESISBOT_PROTECT_OVERLAY_CONFIG` 透传子进程（开关两侧
+    // 同根，缺 None = 记录臂降级形态无守卫与旧 spawn 字节同）。
     let executor_channel = crate::exec_world::build_executor_channel_with_extra_roots(
         &shared.home,
         &project_dir,
@@ -898,6 +921,7 @@ pub fn build_agent_loop_from_spec(
         executor_extra_roots,
         false,
         knowledge_handle.as_ref(),
+        config_overlay_path.clone(),
     )?;
     let persistent_route = spec
         .persistent_resolve

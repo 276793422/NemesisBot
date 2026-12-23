@@ -15,7 +15,7 @@ static TEST_LOCK: PlMutex<()> = PlMutex::new(());
 fn issue_then_consume_ok() {
     let _serial = TEST_LOCK.lock();
     let now = Instant::now();
-    let t = issue("t1", "agent:main:session:s1", "tools", now);
+    let t = issue("t1", "agent:main:session:s1", "tools", now).expect("发票必须成功");
     assert_eq!(t.ttl_secs, PROMPT_TICKET_TTL_SECS);
     assert!(consume(&t.ticket, "agent:main:session:s1", "tools", now).is_ok());
 }
@@ -24,7 +24,7 @@ fn issue_then_consume_ok() {
 fn consume_is_single_use() {
     let _serial = TEST_LOCK.lock();
     let now = Instant::now();
-    let t = issue("t2", "agent:main:session:s1", "tools", now);
+    let t = issue("t2", "agent:main:session:s1", "tools", now).expect("发票必须成功");
     assert!(consume(&t.ticket, "agent:main:session:s1", "tools", now).is_ok());
     // 第二次（刷新重放）= 已消费 → 诚实报错
     assert!(consume(&t.ticket, "agent:main:session:s1", "tools", now).is_err());
@@ -41,7 +41,7 @@ fn consume_unknown_ticket_err() {
 fn expired_ticket_rejected() {
     let _serial = TEST_LOCK.lock();
     let now = Instant::now();
-    let t = issue("t3", "agent:main:session:s1", "history", now);
+    let t = issue("t3", "agent:main:session:s1", "history", now).expect("发票必须成功");
     // 移针到 TTL 之后（零等待）
     let later = now + Duration::from_secs(PROMPT_TICKET_TTL_SECS);
     assert!(consume(&t.ticket, "agent:main:session:s1", "history", later).is_err());
@@ -51,7 +51,7 @@ fn expired_ticket_rejected() {
 fn mismatched_binding_rejected() {
     let _serial = TEST_LOCK.lock();
     let now = Instant::now();
-    let t = issue("t4", "agent:main:session:s1", "tools", now);
+    let t = issue("t4", "agent:main:session:s1", "tools", now).expect("发票必须成功");
     // 同票换段
     assert!(consume(&t.ticket, "agent:main:session:s1", "system", now).is_err());
     // 同票换会话
@@ -62,7 +62,7 @@ fn mismatched_binding_rejected() {
 fn expired_entries_swept_on_issue() {
     let _serial = TEST_LOCK.lock();
     let now = Instant::now();
-    issue("t5", "agent:main:session:s1", "tools", now);
+    let _ = issue("t5", "agent:main:session:s1", "tools", now);
     let later = now + Duration::from_secs(PROMPT_TICKET_TTL_SECS + 1);
     // 在 later 发新票：过期 t5 被清扫（表里只剩新票）
     let _ = issue("t6", "agent:main:session:s1", "tools", later);
@@ -75,13 +75,16 @@ fn full_table_rejects_issue_but_keeps_old_valid() {
     store().lock().clear();
     let now = Instant::now();
     // 预填一张有效票
-    let kept = issue("kept", "agent:main:session:s1", "tools", now);
+    let kept = issue("kept", "agent:main:session:s1", "tools", now).expect("预填票必须发票成功");
     for i in 0..MAX_TICKETS {
         let _ = issue(&format!("fill-{i}"), "agent:main:session:sX", "tools", now);
     }
-    let overflow = issue("overflow", "agent:main:session:s1", "tools", now);
-    // 满表：新票拒收（consume 报「已失效」）
-    assert!(consume(&overflow.ticket, "agent:main:session:s1", "tools", now).is_err());
+    // 满表：issue 必须 None（诚实拒绝上浮给调用方——BUG-20261219-021；
+    // 旧行为静默发死票 = 成功响应包装的不可用凭证）。
+    assert!(
+        issue("overflow", "agent:main:session:s1", "tools", now).is_none(),
+        "满表 issue 必须返回 None,不得静默发死票"
+    );
     // 先入的有效票不受挤兑
     assert!(consume(&kept.ticket, "agent:main:session:s1", "tools", now).is_ok());
     // 收尾清空，防污染同进程后续测试

@@ -1276,7 +1276,8 @@ async fn bus_flow_validator_fixed_arm_repairs_typo() {
 }
 
 /// Invalid 臂：缺必填回灌结构化错误，tier 预算（big=P2C 起 2）耗尽 → 停环
-/// 消息。预算耗尽需要**两**轮连续失败（P2C 前预算 1，一轮即停）。
+/// 消息。停止判定严格大于（BUG-20261220-003）：预算内**两**轮连续失败各
+/// 换一次带回灌的自纠轮，第**三**轮连败才终局（P2C 前预算 1 一轮即停）。
 #[tokio::test]
 async fn bus_flow_validator_invalid_arm_exhausts_budget() {
     let _logs = capture_logs();
@@ -1286,6 +1287,7 @@ async fn bus_flow_validator_invalid_arm_exhausts_budget() {
         Box::new(MockLlmProvider::new(vec![
             tc_resp(vec![s9_call("v2", "s9path", "{\"other\":1}")]),
             tc_resp(vec![s9_call("v3", "s9path", "{\"other\":1}")]),
+            tc_resp(vec![s9_call("v4", "s9path", "{\"other\":1}")]),
             resp("never reached"),
         ])),
         test_config(),
@@ -1304,6 +1306,37 @@ async fn bus_flow_validator_invalid_arm_exhausts_budget() {
         "got: {}",
         out.content
     );
+}
+
+/// 批内双畸形调用（单响应 2 个 Invalid）：budget=2 容忍 2 连败——两份
+/// 结构化错误都回灌后仍要给一次自纠 LLM 轮（BUG-20261220-003：旧判定
+/// `>=` 在批内第 2 败即停轮，P2C 承诺的「看到错误 → 下轮自纠」恰在其
+/// 动机场景落空；严格大于后第 3 败才终局）。
+#[tokio::test]
+async fn bus_flow_validator_batch_two_invalid_still_gets_retry_round() {
+    let _logs = capture_logs();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+    let mut agent_loop = AgentLoop::new_bus(
+        Box::new(MockLlmProvider::new(vec![
+            tc_resp(vec![
+                s9_call("b1", "s9path", "{\"other\":1}"),
+                s9_call("b2", "s9path", "{\"other\":1}"),
+            ]),
+            resp("batch recovered"),
+        ])),
+        test_config(),
+        out_tx,
+        ConcurrentMode::Reject,
+        8,
+        0,
+    );
+    agent_loop.register_tool("s9path".to_string(), Box::new(StrictPathTool));
+    in_tx.send(plain_msg("validate args twice")).await.unwrap();
+    drop(in_tx);
+    agent_loop.run_bus_owned(in_rx).await;
+    let out = out_rx.recv().await.expect("retry-round final");
+    assert_eq!(out.content, "batch recovered");
 }
 
 /// max_tokens 截断 → continue-generation（4338-4360 一带）。
@@ -2718,7 +2751,8 @@ async fn emit_observer_sync_reaches_manager_and_callback() {
 
 /// 并行只读批（≥2 个 read-only 调用）→ precomputed 重放两臂
 /// （4613-4618）：全 Valid（reset 0，正常走完）与含 Invalid（+1 → big 档
-/// 预算（P2C 起 2）被连续两批全 Invalid 耗尽 → 触发校验预算停）。
+/// 预算（P2C 起 2）被连续三批全 Invalid 耗尽（BUG-20261220-003 严格大于）
+/// → 触发校验预算停）。
 #[tokio::test]
 async fn parallel_readonly_batch_replays_validation_counters() {
     let _logs = capture_logs();
@@ -2753,10 +2787,11 @@ async fn parallel_readonly_batch_replays_validation_counters() {
             out.content
         );
     }
-    // 2) p2 缺必填 path → precompute 标 validation_failed → 重放 +1 臂
-    //    → big 档预算（P2C 起 2）连续两批失败耗尽 → 校验预算停（两个臂都
-    //    要真实跑到；P2C 前预算 1 一批即停）。批内只有失效调用——若混入
-    //    Valid 项，重放按序会先把计数器归零，单批净 +1 永远撞不到预算 2。
+    // 2) p2 缺必填 path → 校验失败 +1（串行臂；并行重放臂同源同一计数）
+    //    → big 档预算（P2C 起 2）连续三批失败耗尽 → 校验预算停（两个臂都
+    //    要真实跑到；P2C 前预算 1 一批即停）。停止判定严格大于
+    //    （BUG-20261220-003）：批内只有失效调用——若混入 Valid 项，重放
+    //    按序会先把计数器归零，单批净 +1 永远撞不到预算+1（=3）。
     {
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel(16);
         let (in_tx, in_rx) = tokio::sync::mpsc::channel(16);
@@ -2764,6 +2799,7 @@ async fn parallel_readonly_batch_replays_validation_counters() {
             Box::new(MockLlmProvider::new(vec![
                 tc_resp(vec![s9_call("p2", "s9strict", "{}")]),
                 tc_resp(vec![s9_call("p4", "s9strict", "{}")]),
+                tc_resp(vec![s9_call("p6", "s9strict", "{}")]),
             ])),
             test_config(),
             out_tx,

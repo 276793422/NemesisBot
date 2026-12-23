@@ -163,8 +163,10 @@ impl ProjectOrchestration for RequirementDevFlow {
             nemesis_board::models::ProjectPhase::Packaging
             | nemesis_board::models::ProjectPhase::Delivering
             | nemesis_board::models::ProjectPhase::Completed => {}
-            // 首次收口 / 修复回流：出包 → 集成验证。
-            _ => run_package_then_verify(deps, project_id),
+            // 首次收口 / 修复回流：出包 → 集成验证（后台派生——出包命令
+            // 分钟级，不在 WSAPI 消费链同步执行，见
+            // [`run_package_then_verify_detached`]）。
+            _ => run_package_then_verify_detached(deps, project_id),
         }
     }
 
@@ -252,6 +254,47 @@ impl ProjectOrchestration for RequirementDevFlow {
     ) -> bool {
         acceptance::enter_delivery_accept(deps, project_id, pass_note)
     }
+}
+
+/// BUG-20261221-023：裸 std 线程内进入调用点捕获的 tokio 运行时上下文——
+/// 线程体派发链（local/cluster 后端 submit）依赖 `tokio::spawn` 与
+/// `Handle::current().block_on`，无运行时上下文即 panic。None = 不 enter
+/// （维持旧行为）；guard 随闭包结束撤销。
+fn run_in_captured_runtime(rt: Option<&tokio::runtime::Handle>, body: impl FnOnce()) {
+    let _rt_ctx = rt.map(|h| h.enter());
+    body();
+}
+
+/// [`run_package_then_verify`] 的派发纪律封装（BUG-20261220-015）：
+/// 本钩子经 WSAPI `issue.status`/`issue.move` → `on_issue_settled` →
+/// `dispatch_hook` **同步可达**——出包命令分钟级（600s×2 重试 + 修复回流
+/// 多轮）同步执行会吊死消费链（tokio worker 饿死 + WSAPI 响应拖到分钟级，
+/// 前端拖拽 done 冻结；BUG-20261215-024 seal 限时同因）。
+/// 生产：后台线程派生（`acceptance::rework_process` 同款纪律；spawn 失败
+/// 回退同步执行——宁可慢不可丢，bridges.rs 终态钩子同款）。测试构建：
+/// 内联同步（hooks 契约测试同步断言出包产物/phase，tests.rs 六处）。
+/// 异步重入安全：`on_subtasks_complete` 的 Packaging/Delivering no-op
+/// 挡板 + `recover_packaging` 在途承接 + `has_active_fix_issue` 闸全在
+/// 被调函数链内，线程化不新增竞态面。
+fn run_package_then_verify_detached(deps: &BoardReviewDeps, project_id: i64) {
+    #[cfg(not(test))]
+    {
+        let deps2 = deps.clone();
+        // BUG-20261221-023：调用点捕获运行时句柄，线程体先 enter（同 cron
+        // service.rs BUG-20261127-023 先例），否则派发链 tokio 调用 panic。
+        let rt = tokio::runtime::Handle::try_current().ok();
+        match std::thread::Builder::new()
+            .name(format!("reqdev-package-{project_id}"))
+            .spawn(move || {
+                run_in_captured_runtime(rt.as_ref(), || run_package_then_verify(&deps2, project_id))
+            }) {
+            Ok(_) => return,
+            Err(e) => {
+                warn!("[ReqDev] 项目 {project_id} 出包后台线程 spawn 失败（{e}），回退同步执行");
+            }
+        }
+    }
+    run_package_then_verify(deps, project_id);
 }
 
 /// 出包节点 → 集成验证节点（步骤 6/8 验证构建 → 步骤 7/8 集成验证）。

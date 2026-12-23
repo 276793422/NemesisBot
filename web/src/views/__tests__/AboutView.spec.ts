@@ -54,6 +54,54 @@ describe('AboutView 关于页签', () => {
     const w = await mountView()
     expect(w.text()).toContain('查看许可与使用限制')
   })
+
+  it('作者与联系方式两行（mailto 链接）', async () => {
+    const w = await mountView()
+    expect(w.text()).toContain('三科道长')
+    const mail = w.find('a[href="mailto:276793422@qq.com"]')
+    expect(mail.exists()).toBe(true)
+    expect(mail.text()).toBe('276793422@qq.com')
+  })
+
+  it('签名验证详情：注入态渲染原始值（指纹完整不截断）', async () => {
+    requestMock.mockImplementation((_m, cmd) => cmd === 'signature_verify_status'
+      ? Promise.resolve({
+          injected: true,
+          mode: 'warn',
+          locked: false,
+          last_result: 'Valid',
+          key_fp: 'a'.repeat(64),
+          anchor_fp: 'b'.repeat(64),
+          detail: '自检通过',
+        })
+      : Promise.resolve({}))
+    const w = await mountView()
+    const text = w.text()
+    expect(text).toContain('签名验证详情')
+    expect(text).toContain('a'.repeat(64))
+    expect(text).toContain('b'.repeat(64))
+    expect(text).toContain('自检通过')
+    // 未启用行不出现
+    expect(text).not.toContain('本构建未启用签名验证')
+  })
+
+  it('未注入（injected:false）显示未启用一行，不渲染详情卡', async () => {
+    requestMock.mockImplementation((_m, cmd) => cmd === 'signature_verify_status'
+      ? Promise.resolve({ injected: false })
+      : Promise.resolve({}))
+    const w = await mountView()
+    expect(w.text()).toContain('本构建未启用签名验证')
+    expect(w.find('.sig-detail-card').exists()).toBe(false)
+  })
+
+  it('查询失败（security 裁剪构建）显示状态不可用', async () => {
+    requestMock.mockImplementation((_m, cmd) => cmd === 'signature_verify_status'
+      ? Promise.reject(new Error('unknown module'))
+      : Promise.resolve({}))
+    const w = await mountView()
+    expect(w.text()).toContain('签名验证状态不可用')
+    expect(w.find('.sig-detail-card').exists()).toBe(false)
+  })
 })
 
 describe('AboutView 构建形态页签', () => {

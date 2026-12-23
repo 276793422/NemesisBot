@@ -1,4 +1,6 @@
 use super::*;
+// BUG-20261219-022：消费方全部随 web-static 闸，import 同门（免裁剪配置告警）。
+#[cfg(feature = "web-static")]
 use nemesis_web::StaticFiles;
 
 #[cfg(feature = "web-static")]

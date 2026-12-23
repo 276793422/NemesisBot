@@ -314,7 +314,9 @@ fn write_tombstone(workspace: &Path, agent_id: &str, target_node: &str) -> Resul
         migrated_at: chrono::Utc::now().to_rfc3339(),
     };
     let json = serde_json::to_vec_pretty(&t).map_err(|e| format!("墓碑序列化失败: {e}"))?;
-    std::fs::write(&path, json).map_err(|e| format!("墓碑写入失败 ({}): {e}", path.display()))?;
+    // BUG-20261223-027：原子写——墓碑是迁移去重权威，撕裂窗 = 重复迁移。
+    nemesis_utils::write_file_atomic(&path.to_string_lossy(), &json, 0o600)
+        .map_err(|e| format!("墓碑写入失败 ({}): {e}", path.display()))?;
     Ok(path)
 }
 
@@ -356,7 +358,8 @@ fn write_journal(workspace: &Path, agent_id: &str, target_node: &str) -> Result<
         started_at: chrono::Utc::now().to_rfc3339(),
     };
     let json = serde_json::to_vec_pretty(&j).map_err(|e| format!("意图日志序列化失败: {e}"))?;
-    std::fs::write(&path, json)
+    // BUG-20261223-027：原子写（同墓碑——复核面证据完整性）。
+    nemesis_utils::write_file_atomic(&path.to_string_lossy(), &json, 0o600)
         .map_err(|e| format!("意图日志写入失败 ({}): {e}", path.display()))?;
     Ok(())
 }

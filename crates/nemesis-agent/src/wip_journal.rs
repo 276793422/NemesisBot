@@ -169,6 +169,12 @@ fn wip_path(root: &Path, session_key: &str) -> PathBuf {
     ))
 }
 
+/// 全局平面 wip 位公式（[`wip_path`] 的对外口，BUG-20261219-030）：删除级联
+/// 按纯公式位清理 / 回收站按位搬运，零定形副作用。
+pub(crate) fn flat_wip_path(root: &Path, session_key: &str) -> PathBuf {
+    wip_path(root, session_key)
+}
+
 /// v3 批次 1：wip lenient 双读候选（拍板 4）。typed 锚齐全 →
 /// `[home/wip.jsonl, root/logs/wip/{safe}.jsonl]`（平面臂保留调用方 root
 /// ——存量会话以传入 root 为准，与既有行为字节一致）；其余 =

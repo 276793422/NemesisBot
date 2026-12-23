@@ -60,11 +60,17 @@ impl ExperienceStore {
         let file_path = self.base_dir.join("experiences.jsonl");
         // 与 cleanup 平文件修剪/clear 同锁（见静态锁文档）。
         let _w = EXPERIENCES_FLAT_WRITE_LOCK.lock().await;
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&file_path)
-            .await?;
+        // 撕裂尾修复（BUG-20261222-006）：append 前补齐上次写失败/崩溃留下
+        // 的无换行尾巴；句柄 read+append 并申请（append 句柄 Windows 无读权限）。
+        let mut file = {
+            let mut std_file = std::fs::OpenOptions::new()
+                .read(true)
+                .create(true)
+                .append(true)
+                .open(&file_path)?;
+            let _ = nemesis_utils::file::repair_torn_tail(&mut std_file);
+            tokio::fs::File::from_std(std_file)
+        };
 
         let mut line = serde_json::to_string(exp)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
@@ -180,13 +186,12 @@ impl ExperienceStore {
             return Ok(Vec::new());
         }
 
-        let content = tokio::fs::read_to_string(&file_path).await?;
+        // 逐行解码（BUG-20261222-006）：撕裂尾劈中多字节字符只损失该行，
+        // 不整文件 Err 毒化学习分析读取面。
+        let raw = tokio::fs::read(&file_path).await?;
+        let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
         let mut experiences = Vec::new();
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
+        for line in &lines {
             if let Ok(exp) = serde_json::from_str::<CollectedExperience>(line) {
                 experiences.push(exp);
             }
@@ -204,8 +209,10 @@ impl ExperienceStore {
         if !file_path.exists() {
             return Ok(Vec::new());
         }
-        let content = tokio::fs::read_to_string(&file_path).await?;
-        let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+        // 逐行解码（BUG-20261222-006，read_all 同款）：撕裂尾只损失自身。
+        let raw = tokio::fs::read(&file_path).await?;
+        let (decoded, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
+        let lines: Vec<&str> = decoded.iter().map(|s| s.as_str()).collect();
         let start = lines.len().saturating_sub(limit.max(1));
         let mut experiences = Vec::new();
         for line in &lines[start..] {

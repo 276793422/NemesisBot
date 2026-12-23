@@ -107,3 +107,80 @@ fn autofix_does_not_create_probe_when_missing() {
         "缺失时不创建 effort_probe 键"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261221-043：无别名条目（legacy 手改 config，model_name 缺失/空）
+// 写回此前按单层 model_name 精确匹配 → probe_effort_entry 入口经
+// entry_index_by_ref 三层命中后下传 entry_ref_identity（=模型串），写回
+// 却 not found Err 把探测结果丢弃。修复后写回同源三层命中。
+// ---------------------------------------------------------------------------
+
+fn seed_no_alias_config(home: &std::path::Path, model: &str) {
+    let cfg = serde_json::json!({
+        "model_list": [
+            {
+                "model": model,
+                "reasoning_effort": "high",
+            }
+        ]
+    });
+    std::fs::write(
+        home.join("config.json"),
+        serde_json::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn autofix_resolves_no_alias_entry_by_model_string() {
+    let (_dir, home) = temp_home();
+    seed_no_alias_config(&home, "vendor/foo");
+
+    // 入口命中后下传的身份 = 模型串（entry_ref_identity 回退臂）。
+    let applied = apply_effort_autofix(
+        home.to_string_lossy().as_ref(),
+        "vendor/foo",
+        "high",
+        "medium",
+    )
+    .expect("无别名条目按模型串命中（层②），不得 not found");
+    assert!(applied);
+
+    let cfg = read_raw_config(home.to_string_lossy().as_ref()).unwrap();
+    assert_eq!(cfg["model_list"][0]["reasoning_effort"], "medium");
+}
+
+#[test]
+fn autofix_resolves_no_alias_entry_by_bare_suffix() {
+    let (_dir, home) = temp_home();
+    seed_no_alias_config(&home, "vendor/foo");
+
+    // 层③：裸尾段引用（无斜杠 ref）同样命中。
+    let applied = apply_effort_autofix(home.to_string_lossy().as_ref(), "foo", "high", "low")
+        .expect("无别名条目按裸尾段命中（层③）");
+    assert!(applied);
+
+    let cfg = read_raw_config(home.to_string_lossy().as_ref()).unwrap();
+    assert_eq!(cfg["model_list"][0]["reasoning_effort"], "low");
+}
+
+#[test]
+fn write_effort_probe_resolves_no_alias_entry() {
+    let (_dir, home) = temp_home();
+    seed_no_alias_config(&home, "vendor/foo");
+
+    let record = serde_json::json!({"accepted": ["minimal"], "probed_at": "t"});
+    super::models::write_effort_probe(home.to_string_lossy().as_ref(), "vendor/foo", &record)
+        .expect("无别名条目 effort_probe 写回按模型串命中，不得 not found");
+
+    let cfg = read_raw_config(home.to_string_lossy().as_ref()).unwrap();
+    assert_eq!(
+        cfg["model_list"][0]["effort_probe"]["accepted"],
+        serde_json::json!(["minimal"]),
+        "探测记录落盘"
+    );
+    assert!(
+        cfg["model_list"][0].get("model_name").is_none(),
+        "写回不得给无别名条目造出 model_name 键"
+    );
+}

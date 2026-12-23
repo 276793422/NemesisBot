@@ -2365,3 +2365,40 @@ async fn delete_by_id_also_removes_keyword_store_copy() {
         "keyword store 副本必须随 delete_by_id 一并清除"
     );
 }
+
+// ============================================================
+// BUG-20261222-005：forget 通路（manager.delete_by_id → episodic）接线钉
+// ============================================================
+
+// manager 层、真实 FileEpisodicStore：按 id 遗忘一条情景记忆时，同会话
+// 文件里解析失败的行必须留在盘上（存储层回归锁见 episodic/tests.rs；
+// 本钉锁的是生产接线不走旁路）。
+#[tokio::test]
+async fn manager_delete_by_id_keeps_unparsable_episodic_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config::new(dir.path());
+    let mgr = MemoryManager::new(&config);
+
+    let victim = Episode::new("s1".into(), "user".into(), "forget me".into());
+    let keep = Episode::new("s1".into(), "assistant".into(), "keep me".into());
+    let file = dir.path().join("episodic").join("s1.jsonl");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        format!(
+            "{}\nnot-json-episode\n{}\n",
+            serde_json::to_string(&victim).unwrap(),
+            serde_json::to_string(&keep).unwrap()
+        ),
+    )
+    .unwrap();
+
+    assert!(mgr.delete_by_id(&victim.id).await.unwrap());
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        raw.contains("not-json-episode") && raw.contains("keep me") && !raw.contains("forget me"),
+        "forget must remove the episode and keep the unparsable line: {raw:?}"
+    );
+    let (sessions, episodes) = mgr.episodic_stats().await.unwrap();
+    assert_eq!((sessions, episodes), (1, 1));
+}

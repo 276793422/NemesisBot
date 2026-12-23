@@ -260,6 +260,39 @@ fn read_workspace_rel_denies_host_config_subtree() {
     );
 }
 
+/// BUG-20261220-010：NTFS 规范化拼写不得让 config 面内容可读——字面前闸
+/// 只认原始拼写 `config`，而 Windows NTFS 大小写不敏感使 `Config/`
+/// 物理解析进真 config 目录（活绕过，canonicalize 真身权威复核收口）。
+/// 尾点/尾空格形态（`config./`、`config /`）对中间元素的规范化因 Windows
+/// 版本而异（Win11 26300 实证不剥 → OS 报 NotFound；剥的版本 → 命中
+/// 权威复核 Denied）——只断言内容不可读，不钉 OS 行为。
+#[test]
+fn read_workspace_rel_config_face_normalization_bypass() {
+    let dir = crate::test_support::test_tempdir();
+    let root = dir.path().canonicalize().expect("canonical root");
+    std::fs::create_dir_all(root.join("config")).expect("mkdir");
+    std::fs::write(root.join("config").join("vault.enc"), b"ciphertext").expect("write");
+    for (rel, hard) in [
+        ("Config/vault.enc", true),
+        ("config./vault.enc", false),
+        ("config /vault.enc", false),
+    ] {
+        match read_workspace_rel(&root, rel, 1024) {
+            Err(e) => {
+                if cfg!(windows) && hard {
+                    assert!(
+                        matches!(e, WorkspaceReadError::Denied(_))
+                            && e.text().contains("host config face is not readable"),
+                        "{rel}: {}",
+                        e.text()
+                    );
+                }
+            }
+            Ok(bytes) => panic!("{rel} 内容可读（{} 字节）——config 面绕过实锤", bytes.len()),
+        }
+    }
+}
+
 /// BUG-20261212-096：文件不存在 = NotFound 分型（WIT not-found 语义），
 /// 不再与策略拒绝混同。
 #[test]

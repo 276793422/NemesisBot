@@ -63,8 +63,12 @@ pub(crate) fn read_charter(workspace: &str) -> Result<(AgentCharter, bool), Stri
     Ok((charter, true))
 }
 
-/// 写 charter（原子写 + updated_at 盖章）。返回落盘路径。
-pub(crate) fn write_charter(workspace: &str, charter: &AgentCharter) -> Result<String, String> {
+/// 写 charter（原子写 + updated_at 盖章）。返回盖章后的 charter（=
+/// 落盘内容）与落盘路径。
+pub(crate) fn write_charter(
+    workspace: &str,
+    charter: &AgentCharter,
+) -> Result<(AgentCharter, String), String> {
     let mut c = charter.clone();
     c.updated_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -79,7 +83,7 @@ pub(crate) fn write_charter(workspace: &str, charter: &AgentCharter) -> Result<S
         serde_json::to_string_pretty(&c).map_err(|e| format!("charter 序列化失败：{}", e))?;
     nemesis_utils::write_file_atomic(&path.to_string_lossy(), data.as_bytes(), 0o644)
         .map_err(|e| format!("charter 写入失败（{}）：{}", path.display(), e))?;
-    Ok(path.to_string_lossy().to_string())
+    Ok((c, path.to_string_lossy().to_string()))
 }
 
 /// onboard 种子内容（`updated_at:0` = 未显式登记过；purpose 留空引导
@@ -117,8 +121,8 @@ pub(crate) fn merge_charter_fields(
     if let Some(b) = data.get("boundaries") {
         charter.boundaries = string_vec(b, "boundaries")?;
     }
-    let path = write_charter(workspace, &charter)?;
-    Ok((charter, path))
+    // BUG-20261219-017：回传盖章后的落盘内容（旧实现回传盖章前快照）。
+    write_charter(workspace, &charter)
 }
 
 pub struct CharterHandler;
@@ -195,6 +199,30 @@ pub(crate) fn plan_mode_hint(workspace: Option<&str>, mode: &str) -> Option<Stri
         ))
     } else {
         None
+    }
+}
+
+/// 登记缺口判定（gateway standard+ 档「charter 未登记 WARN」的单一真相
+/// 源）：None = 已登记；缺席 / 损坏 / purpose 未填写（字段口径：空 =
+/// 未登记）都算缺口。BUG-20261219-016：旧谓词只看文件缺席，onboard 恒
+/// 播种空种子致走过 onboard 的未登记用户永不触发 WARN。
+pub fn registration_gap(workspace: &str) -> Option<String> {
+    let path = charter_path(workspace);
+    if !path.exists() {
+        return Some(format!("{} 不存在", path.display()));
+    }
+    match read_charter(workspace) {
+        Err(e) => Some(format!("{e}（登记面不可用，视同未登记）")),
+        Ok((charter, _)) => {
+            if charter.purpose.trim().is_empty() {
+                Some(format!(
+                    "{} 已播种但用途未填写（purpose 为空）",
+                    path.display()
+                ))
+            } else {
+                None
+            }
+        }
     }
 }
 

@@ -450,3 +450,46 @@ async fn append_and_cleanup_serialize_on_write_lock() {
     let n = store.count().await.unwrap();
     assert_eq!(n, 2, "锁释放后两侧都必须完成且零丢失: {n}");
 }
+
+// BUG-20261222-006：撕裂尾读侧只损失自身 + append 前补尾不粘连。
+#[tokio::test]
+async fn torn_multibyte_tail_read_all_loads_healthy_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("traces.jsonl");
+    let store = TraceStore::new(&path);
+    store.append(&make_event("healthy")).await.unwrap();
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"{\"event_type\":\"\xE5").unwrap();
+    }
+
+    let store2 = TraceStore::new(&path);
+    let events = store2.read_all().await.unwrap();
+    assert_eq!(events.len(), 1, "撕裂尾只损失自身，完好前缀照常加载");
+    assert_eq!(events[0].event_type, "healthy");
+}
+
+#[tokio::test]
+async fn append_after_torn_tail_keeps_new_event_parseable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("traces.jsonl");
+    // 手工布景：好一行 + 无换行撕裂尾。
+    let mut bytes = serde_json::to_string(&make_event("healthy"))
+        .unwrap()
+        .into_bytes();
+    bytes.push(b'\n');
+    bytes.extend_from_slice(b"{\"event_type\":\"\xE5");
+    std::fs::write(&path, &bytes).unwrap();
+
+    let store = TraceStore::new(&path);
+    store.append(&make_event("fresh")).await.unwrap();
+
+    let events = store.read_all().await.unwrap();
+    assert_eq!(events.len(), 2, "撕裂尾补齐后新事件独立成行");
+    assert_eq!(events[0].event_type, "healthy");
+    assert_eq!(events[1].event_type, "fresh");
+}

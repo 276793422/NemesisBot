@@ -4208,7 +4208,7 @@ pub fn stage_mail_env(ws: &TestWorkspace, gateway_dir: &std::path::Path) -> Resu
 
     // 1. config.mail.json（键名与插件侧宽容解析面同源：smtp/port/bind/
     //    local_domains/tls + client/smtp_host/smtp_port/username/password/
-    //    ca_cert_path）。
+    //    tls_mode/ca_cert_path）。
     let mail_cfg = json!({
         "enabled": true,
         "smtp": {
@@ -4222,6 +4222,9 @@ pub fn stage_mail_env(ws: &TestWorkspace, gateway_dir: &std::path::Path) -> Resu
             "enabled": true,
             "smtp_host": "127.0.0.1",
             "smtp_port": sink_port,
+            // BUG-20261219-009：sink 是 implicit-TLS-only 且端口非 465——
+            // auto 按端口落 STARTTLS-opportunistic 与 sink 互等死锁，显式钉 implicit。
+            "tls_mode": "implicit",
             "username": "bench-agent@bench.local",
             "password": "",
             "ca_cert_path": ca_path_str

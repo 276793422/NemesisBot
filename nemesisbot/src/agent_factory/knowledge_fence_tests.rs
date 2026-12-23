@@ -142,6 +142,7 @@ fn executor_channel_receives_knowledge_fence_roots() {
         Vec::new(),
         true,
         Some(&handle),
+        None,
     )
     .expect("channel build must not error offline")
     .expect("executor.enabled=true → Some(channel)");

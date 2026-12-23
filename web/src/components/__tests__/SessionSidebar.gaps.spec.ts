@@ -94,6 +94,7 @@ import ForkSessionModal from '../ForkSessionModal.vue'
 import SessionChangesPanel from '../logs/SessionChangesPanel.vue'
 import { useSessionStore } from '../../stores/session'
 import * as sseModule from '../../composables/useSSE'
+import { clickMenuItem as clickMenuItemShared } from './sessionMenu'
 
 function sseDispatch(ev: string, data: any) {
   const hs = ((sseModule as any).__handlers[ev] || []) as Array<(d: any) => void>
@@ -159,21 +160,18 @@ async function mountWith(sessions: any[], projects: any[] = [], listOver: Record
   return w
 }
 
-/** 打开指定会话的行菜单并点击指定文案的菜单项。 */
+/** 打开指定会话的行菜单并点击指定文案的菜单项。菜单 Teleport 在
+ *  body——经共享抓手从真 document 取。 */
 async function clickRowMenu(w: any, id: string, text: string) {
   await w.find(`.session-item[data-session-id="${id}"] .row-more`).trigger('click')
-  const item = w.findAll('.row-menu .menu-item').find((b: any) => b.text().includes(text))
-  expect(item, `menu item "${text}" must exist`).toBeTruthy()
-  await item.trigger('click')
+  await clickMenuItemShared(text)
 }
 
 async function clickGroupMenu(w: any, _key: string, text: string) {
   // 本 spec 的组头用例都只挂一个注册项目 → 第一个 .group-header 即目标。
   const target = w.findAll('.group-header')[0]
   await target.find('.group-more').trigger('click')
-  const item = target.findAll('.group-menu .menu-item').find((b: any) => b.text().includes(text))
-  expect(item, `group menu item "${text}" must exist`).toBeTruthy()
-  await item.trigger('click')
+  await clickMenuItemShared(text)
   return target
 }
 
@@ -260,7 +258,7 @@ describe('SessionSidebar projects.max 与 SSE 刷新', () => {
     await flushPromises()
     expect(useToast().toasts.some((t) => t.type === 'error' && t.message.includes('新建会话失败'))).toBe(true)
 
-    await clickGroupMenu(w, 'p1', '＋')
+    await clickGroupMenu(w, 'p1', '新建会话')
     await flushPromises()
     expect(useToast().toasts.filter((t) => t.message.includes('新建会话失败')).length).toBe(2)
     w.unmount()
@@ -874,14 +872,14 @@ describe('SessionSidebar 会话置顶与项目置顶', () => {
 
     const headers = w.findAll('.group-header')
     await headers[1].find('.group-more').trigger('click')
-    await headers[1].findAll('.group-menu .menu-item').find((b: any) => b.text().includes('置顶项目'))!.trigger('click')
+    await clickMenuItemShared('置顶项目')
     await flushPromises()
     expect(JSON.parse(localStorage.getItem('nb_pinned_projects') || '[]')).toEqual(['p2'])
     expect(names()).toEqual(['项目二', '项目一'])
     expect(w.find('.group-header .pin-flag').exists()).toBe(true)
 
     await w.findAll('.group-header')[0].find('.group-more').trigger('click')
-    await w.findAll('.group-header')[0].findAll('.group-menu .menu-item').find((b: any) => b.text().includes('取消置顶'))!.trigger('click')
+    await clickMenuItemShared('取消置顶')
     await flushPromises()
     expect(JSON.parse(localStorage.getItem('nb_pinned_projects') || '[]')).toEqual([])
     expect(names()).toEqual(['项目一', '项目二'])

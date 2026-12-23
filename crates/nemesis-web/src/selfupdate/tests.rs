@@ -3139,7 +3139,7 @@ mod gated {
     }
     impl RuntimeAnchorGuard {
         fn new(hex: String) -> Self {
-            let _anchor_lock = crate::skins::tests::ANCHOR_ENV_LOCK.lock();
+            let _anchor_lock = crate::ANCHOR_ENV_LOCK.lock();
             // SAFETY: 统一锚锁持有中，写窗口独占；该键仅锚解析消费。
             unsafe {
                 std::env::set_var("NEMESIS_ROOT_ANCHOR", hex);
@@ -3328,18 +3328,16 @@ mod gated {
     }
 
     /// BUG-20261129-017 回归锁：RuntimeAnchorGuard 活跃期必须持有
-    /// `crate::skins::tests::ANCHOR_ENV_LOCK`（统一锚 env 锁）——
+    /// `crate::ANCHOR_ENV_LOCK`（统一锚 env 锁）——
     /// NEMESIS_ROOT_ANCHOR 是进程级 env，本模块 6 个锚测试与 skins
     /// 模块 7 个锚测试（持同一把锁）在本地并行 cargo test 下同键
     /// set/remove/drop-remove 互踩双向假红。修复前 guard 无锁：本测试
-    /// try_lock 成功（无人持锁）即红。（锚锁住在 skins 模块，本测试
-    /// 随 skins feature 门控。）
-    #[cfg(feature = "skins")]
+    /// try_lock 成功（无人持锁）即红。
     #[test]
     fn runtime_anchor_guard_holds_shared_anchor_env_lock() {
         let guard = RuntimeAnchorGuard::new("aa".repeat(64));
         assert!(
-            crate::skins::tests::ANCHOR_ENV_LOCK.try_lock().is_none(),
+            crate::ANCHOR_ENV_LOCK.try_lock().is_none(),
             "RuntimeAnchorGuard 活跃期必须持有统一锚锁 ANCHOR_ENV_LOCK \
              （与 skins 锚写者互斥）——无锁形态下并行测试同键互踩 \
              （BUG-20261129-017）"
@@ -3352,7 +3350,7 @@ mod gated {
         // 同题先行修复，被本版有界重试取代。）
         let mut released = false;
         for _ in 0..200 {
-            if crate::skins::tests::ANCHOR_ENV_LOCK.try_lock().is_some() {
+            if crate::ANCHOR_ENV_LOCK.try_lock().is_some() {
                 released = true;
                 break;
             }

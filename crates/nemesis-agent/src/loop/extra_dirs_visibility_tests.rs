@@ -199,6 +199,7 @@ fn build_messages_omits_extra_dirs_when_empty_and_never_leaks_boundary_internal_
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
         read_extra_roots: Vec::new(),
     }));
 
@@ -285,6 +286,7 @@ async fn handle_tool_call_enriches_read_file_denial_and_excludes_internal_roots(
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
         read_extra_roots: Vec::new(),
     });
 
@@ -355,6 +357,7 @@ async fn handle_tool_call_leaves_denial_unchanged_without_user_extra_dirs_and_fo
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
         read_extra_roots: Vec::new(),
     });
     let mut al_plain = make_loop();

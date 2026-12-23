@@ -1157,6 +1157,7 @@ fn handle_chat_send(
                 let raw = item
                     .get("id")
                     .or_else(|| item.get("path"))
+                    .or_else(|| item.get("url"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("<无效项>");
                 if !content.is_empty() {

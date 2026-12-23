@@ -195,6 +195,9 @@ pub fn run(action: CronAction, local: bool) -> Result<()> {
                 )
                 .map_err(anyhow::Error::msg)?;
             println!("Added job '{}' ({})", name, job.id);
+            // BUG-20261221-034：CLI 进程不跑调度循环（写盘即退），与 agent
+            // CronTool 的延迟注记同族——成功响应注明真实触发时机，不裸成功。
+            println!("注：本进程不运行调度循环，任务将在 gateway 启动后接管触发。");
         }
         CronAction::Remove { id } => {
             ensure_user_job(&svc, &id)?;

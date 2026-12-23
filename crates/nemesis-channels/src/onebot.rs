@@ -112,6 +112,16 @@ pub struct ParsedMessage {
 
 const DEDUP_SIZE: usize = 1024;
 
+/// BUG-20261221-051：单次 OneBot API 调用的应答等待上限。OneBot v11 的
+/// retcode 判定需要 echo 配对的应答帧；超时按既有语义放行（warn + Ok，
+/// 不因实现实现端不回 echo 而把可发消息堵死）。
+const API_RESPONSE_TIMEOUT_SECS: u64 = 10;
+
+/// BUG-20261221-054：连续读超时（120s 间隔）无任何帧（含 Pong）即主动
+/// 重连。5 次 ≈ 10 分钟无帧——半开连接的诚实探测上限；对端有任意帧
+/// （消息/心跳/Pong）即归零计数，避免误杀安静但存活的连接。
+const IDLE_RECONNECT_TIMEOUTS: u32 = 5;
+
 /// OneBot v11 channel using reverse WebSocket.
 pub struct OneBotChannel {
     base: BaseChannel,
@@ -123,6 +133,11 @@ pub struct OneBotChannel {
     last_message_ids: dashmap::DashMap<String, String>,
     transcriber: parking_lot::RwLock<Option<Arc<dyn crate::base::VoiceTranscriber>>>,
     bus_sender: broadcast::Sender<InboundMessage>,
+    /// BUG-20261221-051：echo → 应答等待者配对表。读循环按回显号唤醒，
+    /// send 侧据此判定 retcode（此前应答帧被整帧丢弃，send 写完即 Ok）。
+    pending_api: std::sync::Arc<
+        parking_lot::Mutex<HashMap<String, tokio::sync::oneshot::Sender<serde_json::Value>>>,
+    >,
     ws_sink: Arc<
         tokio::sync::RwLock<
             Option<
@@ -192,6 +207,7 @@ impl OneBotChannel {
             last_message_ids: dashmap::DashMap::new(),
             transcriber: parking_lot::RwLock::new(None),
             bus_sender,
+            pending_api: std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new())),
             ws_sink: Arc::new(tokio::sync::RwLock::new(None)),
         })
     }
@@ -455,6 +471,7 @@ impl Channel for OneBotChannel {
         let group_trigger_prefix = self.config.group_trigger_prefix.clone();
         let allow_from = self.config.allow_from.clone();
         let dedup = self.dedup.clone();
+        let pending_api = self.pending_api.clone();
         let self_id_arc = Arc::new(AtomicI64::new(0));
         let last_message_ids = self.last_message_ids.clone();
         let reconnect_interval = self.config.reconnect_interval;
@@ -505,6 +522,9 @@ impl Channel for OneBotChannel {
                 use futures::StreamExt;
                 use tokio_tungstenite::tungstenite::Message;
 
+                // BUG-20261221-054：连续无帧超时计数（任意帧归零）。
+                let mut idle_timeouts: u32 = 0;
+
                 loop {
                     if !*running.read() {
                         break;
@@ -526,10 +546,40 @@ impl Channel for OneBotChannel {
                             break;
                         }
                         Err(_) => {
-                            // Timeout, check if still running
+                            // BUG-20261221-054：读超时探活——半开连接此前
+                            // 无任何探测，通道假活直到下次写失败（分钟级
+                            // 盲区）。RFC 6455 层 Ping 激将对端回 Pong；
+                            // 连续 IDLE_RECONNECT_TIMEOUTS 次无任何帧 →
+                            // 主动 break 重建（对端无心跳部署的诚实处理）。
+                            idle_timeouts += 1;
+                            if idle_timeouts >= IDLE_RECONNECT_TIMEOUTS {
+                                warn!(
+                                    "[OneBotChannel] {idle_timeouts} consecutive read timeouts \
+                                     without frames, forcing reconnect"
+                                );
+                                break;
+                            }
+                            let mut guard = ws_sink.write().await;
+                            if let Some(sink) = guard.as_mut() {
+                                match Self::ws_send_bounded(sink, Message::Ping(Vec::new().into()))
+                                    .await
+                                {
+                                    Ok(BoundedSend::Sent) => {}
+                                    _ => {
+                                        warn!(
+                                            "[OneBotChannel] idle probe ping failed, forcing reconnect"
+                                        );
+                                        drop(guard);
+                                        break;
+                                    }
+                                }
+                            }
                             continue;
                         }
                     };
+
+                    // 任意帧（消息/Ping/Pong/Binary）都证明连接活着。
+                    idle_timeouts = 0;
 
                     let text = match msg {
                         Message::Text(t) => t,
@@ -562,7 +612,20 @@ impl Channel for OneBotChannel {
                     }
 
                     // Handle API responses (echo)
-                    if event.get("echo").is_some() {
+                    // BUG-20261221-051：应答帧此前整帧丢弃（echo 臂 continue），
+                    // send() 写完 socket 即返回 Ok——实现合失败/参数错误全部
+                    // 伪装成功。按回显号配对 pending 等待者，唤醒 send 侧
+                    // 判定 retcode；无等待者的应答 debug 记录（迟到/未知）。
+                    if let Some(echo) = event.get("echo").and_then(|v| v.as_str()) {
+                        let waiter = pending_api.lock().remove(echo);
+                        match waiter {
+                            Some(tx) => {
+                                let _ = tx.send(event.clone());
+                            }
+                            None => {
+                                debug!(echo, "[OneBotChannel] API response without pending waiter");
+                            }
+                        }
                         continue;
                     }
 
@@ -742,7 +805,7 @@ impl Channel for OneBotChannel {
         let request = OneBotApiRequest {
             action,
             params,
-            echo: Some(echo),
+            echo: Some(echo.clone()),
         };
 
         let json = serde_json::to_string(&request)
@@ -750,31 +813,69 @@ impl Channel for OneBotChannel {
 
         debug!(chat_id = %msg.chat_id, "[OneBotChannel] sending message");
 
+        // BUG-20261221-051：等待者必须在写帧**之前**入册——应答帧可能在
+        // 写返回的瞬间就到达读循环，后入册会输掉竞态丢应答。
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.pending_api.lock().insert(echo.clone(), tx);
+
         // Send via WebSocket
         // BUG-20261115-016：写必须有界——写锁跨无界 await 是三重级联死锁的根因。
         // 超时臂清槽（置 None）：重连臂可装新 sink，后续 send 快速失败
-        // "not connected" 而非继续挂起；守卫随函数返回释放，清理臂可达。
-        let mut ws_guard = self.ws_sink.write().await;
-        if let Some(sink) = ws_guard.as_mut() {
-            use tokio_tungstenite::tungstenite::Message;
-            match Self::ws_send_bounded(sink, Message::Text(json.into())).await {
-                Ok(BoundedSend::Sent) => {}
-                Ok(BoundedSend::TimedOut) => {
-                    *ws_guard = None;
-                    return Err(NemesisError::Channel(format!(
-                        "OneBot WS send timed out after {}s (connection suspected hung; slot cleared, awaiting reconnect)",
-                        WS_SEND_TIMEOUT_SECS
-                    )));
+        // "not connected" 而非继续挂起；写结果带出作用域后清等待者。
+        let write_result = {
+            let mut ws_guard = self.ws_sink.write().await;
+            if let Some(sink) = ws_guard.as_mut() {
+                use tokio_tungstenite::tungstenite::Message;
+                match Self::ws_send_bounded(sink, Message::Text(json.into())).await {
+                    Ok(BoundedSend::Sent) => Ok(()),
+                    Ok(BoundedSend::TimedOut) => {
+                        *ws_guard = None;
+                        Err(NemesisError::Channel(format!(
+                            "OneBot WS send timed out after {}s (connection suspected hung; slot cleared, awaiting reconnect)",
+                            WS_SEND_TIMEOUT_SECS
+                        )))
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => return Err(e),
+            } else {
+                Err(NemesisError::Channel(
+                    "OneBot WebSocket not connected".to_string(),
+                ))
             }
-        } else {
-            return Err(NemesisError::Channel(
-                "OneBot WebSocket not connected".to_string(),
-            ));
+        };
+
+        if let Err(e) = write_result {
+            self.pending_api.lock().remove(&echo);
+            return Err(e);
         }
 
-        Ok(())
+        // BUG-20261221-051：等待 echo 配对的应答帧判定 retcode（实现合
+        // 失败此前伪装成功）。超时 = 诚实降级回旧语义（warn + Ok）：
+        // OneBot 实现端回不回 echo 不是协议前提，不因实现端不回应答堵死
+        // 可发消息。
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(API_RESPONSE_TIMEOUT_SECS),
+            rx,
+        )
+        .await
+        {
+            Ok(Ok(resp)) => Self::judge_api_response(resp),
+            Ok(Err(_)) => {
+                warn!(
+                    echo = %echo,
+                    "[OneBotChannel] API response waiter dropped (raced), treating as sent"
+                );
+                Ok(())
+            }
+            Err(_) => {
+                self.pending_api.lock().remove(&echo);
+                warn!(
+                    echo = %echo,
+                    "[OneBotChannel] no API response within {API_RESPONSE_TIMEOUT_SECS}s, treating as sent (legacy semantics)"
+                );
+                Ok(())
+            }
+        }
     }
 }
 
@@ -783,6 +884,32 @@ impl Channel for OneBotChannel {
 // ---------------------------------------------------------------------------
 
 impl OneBotChannel {
+    /// BUG-20261221-051：OneBot v11 API 应答判定（纯函数，单测直测）。
+    /// retcode 0 = 成功；1 / status=="async" = 异步受理（成功语义）；
+    /// 其余 retcode = 失败；retcode 缺席按 status 判（缺失且 status 也
+    /// 非 ok/async = 失败，不赌）。
+    fn judge_api_response(resp: serde_json::Value) -> Result<()> {
+        let retcode =
+            Self::parse_json_int64(resp.get("retcode").unwrap_or(&serde_json::Value::Null));
+        let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        let wording = resp.get("wording").and_then(|v| v.as_str()).unwrap_or("");
+        match retcode {
+            Some(0) | Some(1) => Ok(()),
+            Some(code) => Err(NemesisError::Channel(format!(
+                "OneBot API failed: retcode={code} status={status} wording={wording}"
+            ))),
+            None => {
+                if status == "ok" || status == "async" {
+                    Ok(())
+                } else {
+                    Err(NemesisError::Channel(format!(
+                        "OneBot API failed: no retcode, status={status}"
+                    )))
+                }
+            }
+        }
+    }
+
     /// 有界单帧写。泛型 S 同时覆盖生产（
     /// `MaybeTlsStream<TcpStream>`）与回归锁（duplex 传输——tokio 层确定性
     /// 挂起，不依赖内核缓冲行为；Windows loopback RLS 快路径缓冲可达 MB 级，

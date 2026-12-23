@@ -4,7 +4,9 @@
 //! （路径真相源 [`nemesis_path::resolve_trash_sessions_dir_in_workspace`]），
 //! 每个子目录装原 chat_log 三件套的改名副本（`chat.jsonl` / `boundary.jsonl` /
 //! `meta.json`）+ todo 文件副本（`todo.json`，2026-11-05：删除链路此前不感知
-//! todo 文件，软删后 live 残留孤儿——BUG 根修四件套化）+ `trash.json` 清单。
+//! todo 文件，软删后 live 残留孤儿——BUG 根修四件套化）+ wip 中断现场 /
+//! replay 台账副本（`wip.jsonl` / `replay.jsonl`，BUG-20261219-030）+
+//! `trash.json` 清单。
 //! 设计要点：
 //!
 //! - **移入 = rename**：同卷 rename 是元数据操作，文件字节原样；同键多次
@@ -32,12 +34,30 @@
 //!   失败整体回滚（树搬回 + 条目清除）。**软删语义翻转（显式声明）**：
 //!   ledger/capture 随树进站、恢复随树回带（平面形态 = ledger 摘除不回带 +
 //!   capture 直接删——整树的「恢复 = 回到删除前」承诺覆盖全树）。
-//! - **平面形态**（无锚）：四件套 rename 进条目（原行为不变）。
+//! - **平面形态**（无锚）：四件套 rename 进条目（原行为不变）+ wip 中断
+//!   现场 / replay 台账两份记录面侧车（`wip.jsonl` / `replay.jsonl`，
+//!   BUG-20261219-030——恢复回带，落点与写侧记录根分派同源）。搬移逐件
+//!   登记，任一步失败（次要件 / 对话主体 / 清单写入）逆序回滚，回滚未成
+//!   = 条目保留为滞留条目，重试删除按滞留条目续作（BUG-20261220-012）。
+//!   A3 两族（busy 指令队列 / 通告 stash）无投递承诺、不随恢复回带：在
+//!   不可逆线之后即时作废（旧口径交 sweeper 收敛，gateway 外无 sweeper）。
 //!
 //! 恢复（C17 对偶）：meta 最先还位 → 平面 jsonl 残留回位 → 树回位（C16
 //! 三元组按清单重算）→ 完整性验证 → 删条目。冲突检测 C10 扩展 = meta ∥
 //! 读侧谓词 ∥ 重算树位。孤儿（清单缺失）整树条目：列表诚实反推，恢复
 //! 拒绝（树落点不可重算），purge 照常。
+//!
+//! **存量扁平绑定**（锚只有 id 无类型段；树在 `agents/{id}/home`，记录面
+//! 留全局平面位）：整树臂除树 + 锚 meta 外同收平面 jsonl 与平面材料
+//! （pending(+残留)/boundary/todo/ledger/capture/wip/replay），恢复各回各
+//! 位且不升格锚——寻址一律走纯平面公式，不走写位
+//! [`TrashLocations::log_path`]（定形内联会把 id-only 锚升格 typed = 锚与
+//! 资产树解绑）。BUG-20261219-026/027/028/030。平面位 A3 两族同平面形态
+//! 在不可逆线后作废。
+//! 删除/恢复中途滞留的条目（条目内无锚 meta、原键锚仍在）按滞留形态识别
+//! 续作；回滚未成时条目保留（BUG-20261219-029）。平面形态同纪律：滞留
+//! 条目 = 无清单 + 材料分居条目与原位两侧，重试删除续作、回收站恢复 =
+//! 删除事务的逆操作，两侧并存诚实拒绝（BUG-20261220-012）。
 //!
 //! 冲突语义：恢复目标三件套（jsonl 或 meta）已存在 = 结构化
 //! conflict 返回（调用方转提示）；web 键允许带 `new_sid` 改名恢复（新 sid 经
@@ -87,7 +107,9 @@ pub struct TrashManifest {
     /// chat.jsonl 非空行数（≈ 消息条数）。
     #[serde(default)]
     pub message_count: u64,
-    /// 四件套字节合计。
+    /// 四件套字节合计（整树形态 = 树 + 锚 meta + 平面 jsonl；存量扁平绑定
+    /// 另计随条目进站的平面材料，BUG-20261219-026/027/028；两形态另计
+    /// wip/replay 两份，BUG-20261219-030）。
     #[serde(default)]
     pub bytes: u64,
     /// 来源标记：`single`（单条删除）/ `batch`（批量删除）。
@@ -102,6 +124,11 @@ pub struct TrashManifest {
     /// （记录面 + 报文 llm/ + ledger + capture 随树同进同出，恢复**回带**——
     /// 软删语义翻转：平面形态 ledger 摘除不回带 / capture 直接删，整树形态
     /// 二者随树进站随树复活）；`false`/缺省 = 平面四件套形态（旧条目兼容）。
+    /// 存量扁平绑定（`home_type` 缺席）的条目另含条目级平面材料副本
+    /// （`pending.*` / `boundary.jsonl` / `todo.json` / `ledger.jsonl` /
+    /// `capture/` / `wip.jsonl` / `replay.jsonl`），恢复各回平面位；平面
+    /// 形态条目同样带 `wip.jsonl` / `replay.jsonl`（BUG-20261219-030，旧
+    /// 条目缺这两份 = 不追加）。
     #[serde(default)]
     pub tree: bool,
     /// C16 三元组之二：home id（32-hex 受控 id）。恢复经分派函数重算原位
@@ -184,9 +211,12 @@ pub struct TrashLocations {
     /// 不消费（capture 随树同进同出，语义翻转见 [`TrashManifest::tree`]）。
     capture_root: PathBuf,
     /// pending sidecar（L22 snooze 排队，BUG-20261215-010）读侧候选（零
-    /// 副作用）：软删搬移源 + `.taking` 崩溃残留一并跟走。生产 =
+    /// 副作用）：软删搬移源（**base 候选**；`.taking` 崩溃残留由搬移循环
+    /// 逐候选 `with_extension("taking")` 派生收集，BUG-20261219-025——
+    /// 候选本身不含 `.taking` 项）。生产 =
     /// [`chat_log::pending_read_candidates`]（树内优先 → 平面公式）；
-    /// 注入 = 注入目录平面公式。整树形态不消费（pending 在树内随树进站）。
+    /// 注入 = 注入目录平面公式（同形态，仅 base）。整树形态不消费
+    /// （pending 在树内随树进站）。
     #[allow(clippy::type_complexity)]
     pending_candidates: Arc<dyn Fn(&str) -> Vec<PathBuf> + Send + Sync>,
     /// pending sidecar 恢复 dest（写位）。恢复侧 meta-first 纪律保证 dest
@@ -194,6 +224,98 @@ pub struct TrashLocations {
     /// 生产 = [`chat_log::pending_path`]；注入 = 注入目录平面公式。
     #[allow(clippy::type_complexity)]
     pending_dest: Arc<dyn Fn(&str) -> PathBuf + Send + Sync>,
+    /// 全局平面位寻址（纯公式零副作用，整树形态专用）：jsonl / pending(+残留
+    /// 派生) / boundary / todo / ledger / capture。生产 = chat_log / nemesis-path
+    /// / event_ledger / capture_sink 各自的平面公式函数；注入 = 注入目录平面
+    /// 公式。整树臂一律经它取平面位——[`Self::log_path`] 是写位（定形内联，
+    /// 会把 id-only 锚升格 typed），读位/搬移位误用即 BUG-20261219-027。
+    #[allow(clippy::type_complexity)]
+    flat: Arc<dyn Fn(&str) -> FlatPositions + Send + Sync>,
+    /// 记录面根解析（恢复侧专用，BUG-20261219-030）：返回会话的 typed home
+    /// （`Some`）或非 typed（`None` = 存量扁平绑定 / 不分配档 / 锚缺席，
+    /// 记录面在全局平面位）。生产 = `chat_log::resolve_session_record_root`
+    /// （与 wip `register` / replay 台账写侧同一分派）；注入 = 恒 `None`
+    /// （注入面无 typed 根，全部落平面位）。
+    #[allow(clippy::type_complexity)]
+    record_home_of: Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>,
+}
+
+/// 全局平面位（存量公式，见 [`TrashLocations::flat_positions`]）。
+#[derive(Clone, Debug)]
+struct FlatPositions {
+    log: PathBuf,
+    pending: PathBuf,
+    boundary: PathBuf,
+    todo: PathBuf,
+    ledger: PathBuf,
+    capture: PathBuf,
+    /// BUG-20261219-030 四族补位：A3 两族镜像位（busy 指令队列 / 通告
+    /// stash，`.taking` / `.mirror.tmp` 残留由 `chat_log::void_a3_at` 按追加
+    /// 后缀派生——软删在不可逆线后作废、不随条目走）；wip 中断现场 /
+    /// replay 台账（记录面，随条目进站、恢复回带）。
+    iqueue: PathBuf,
+    notices: PathBuf,
+    wip: PathBuf,
+    replay: PathBuf,
+}
+
+/// 条目级平面材料（整树形态·存量扁平绑定专用）：`name` = 条目内文件名
+/// （`src = entry.join(name)`），`flat` = 该键的全局平面位，`is_dir` = 目录型
+/// （capture）。
+#[derive(Clone)]
+struct FlatMaterial {
+    name: &'static str,
+    flat: PathBuf,
+    is_dir: bool,
+}
+
+/// 条目内平面 capture 目录名（与树内 `home/capture` 区分）。
+const ENTRY_FLAT_CAPTURE: &str = "capture";
+
+/// 条目内平面材料文件名（搬移顺序；与 [`flat_materials`] 的平面位按同序
+/// 对应：pending `.taking` 残留 → pending → boundary → todo → ledger → wip
+/// → replay）。wip / replay 两名（BUG-20261219-030）与平面形态软删臂的
+/// 条目内名同名——两臂的条目形态在这两份上对齐，恢复侧同对回带。
+const ENTRY_FLAT_FILES: [&str; 7] = [
+    "pending.taking",
+    "pending.sidecar",
+    "boundary.jsonl",
+    "todo.json",
+    "ledger.jsonl",
+    "wip.jsonl",
+    "replay.jsonl",
+];
+
+/// 平面材料清单（顺序 = 搬移顺序；恢复侧同序回位）。与硬删
+/// （`delete_chat_log`）/ 平面形态软删的级联面同集合：pending + `.taking`
+/// 崩溃残留、boundary、todo、ledger、capture、wip、replay（后两族
+/// BUG-20261219-030）。A3 两族不在此清单——无投递承诺、不随恢复回带，
+/// 在删除的不可逆线之后即时作废（R6188 口径）。
+fn flat_materials(flat: &FlatPositions) -> Vec<FlatMaterial> {
+    let flats = [
+        flat.pending.with_extension("taking"),
+        flat.pending.clone(),
+        flat.boundary.clone(),
+        flat.todo.clone(),
+        flat.ledger.clone(),
+        flat.wip.clone(),
+        flat.replay.clone(),
+    ];
+    let mut out: Vec<FlatMaterial> = ENTRY_FLAT_FILES
+        .iter()
+        .zip(flats)
+        .map(|(name, flat)| FlatMaterial {
+            name,
+            flat,
+            is_dir: false,
+        })
+        .collect();
+    out.push(FlatMaterial {
+        name: ENTRY_FLAT_CAPTURE,
+        flat: flat.capture.clone(),
+        is_dir: true,
+    });
+    out
 }
 
 impl TrashLocations {
@@ -238,6 +360,30 @@ impl TrashLocations {
             workspace: workspace.clone(),
             anchor_of: Arc::new(crate::session_home::resolve_home_anchor),
             capture_root: workspace.join("logs").join("capture"),
+            flat: Arc::new({
+                let workspace = workspace.clone();
+                let capture_root = workspace.join("logs").join("capture");
+                move |k: &str| FlatPositions {
+                    log: chat_log::flat_log_path(k),
+                    pending: chat_log::flat_pending_path(k),
+                    boundary: chat_log::flat_boundary_path(k),
+                    todo: nemesis_path::session_todo_file_in_workspace(&workspace, k),
+                    ledger: crate::event_ledger::flat_ledger_path(k),
+                    capture: crate::capture_sink::capture_dir_at(&capture_root, k),
+                    iqueue: chat_log::flat_iqueue_path(k),
+                    notices: chat_log::flat_notices_path(k),
+                    // wip 平面位的 root = 主工作区（生产全部 loop 的
+                    // session_homes_root 链终点都是它）。
+                    wip: crate::wip_journal::flat_wip_path(&workspace, k),
+                    replay: crate::replay::flat_replay_ledger_path(k),
+                }
+            }),
+            record_home_of: Arc::new(
+                |k: &str| match crate::chat_log::resolve_session_record_root(k) {
+                    crate::chat_log::RecordRoot::SessionHome(home) => Some(home),
+                    crate::chat_log::RecordRoot::GlobalFlat => None,
+                },
+            ),
         }
     }
 
@@ -264,6 +410,13 @@ impl TrashLocations {
         let meta_dir_anchor = session_logs_dir.clone();
         let pending_dir = session_logs_dir.clone();
         let pending_taking_dir = session_logs_dir.clone();
+        let flat_logs = session_logs_dir.clone();
+        let flat_boundary = boundary_dir.clone();
+        let flat_sessions = sessions_dir.clone();
+        let flat_ledger = ledger_dir.clone();
+        let flat_capture = capture_root.clone();
+        let flat_sidecar_dir = session_logs_dir.clone();
+        let flat_wip_workspace = workspace.clone();
         Self {
             trash_root,
             log_path: Arc::new(move |k: &str| {
@@ -313,11 +466,14 @@ impl TrashLocations {
                 ))]
             }),
             pending_candidates: Arc::new(move |k: &str| {
+                // BUG-20261219-025：注入面与生产闭包同形态——只返回 base
+                // 候选（`.taking` 由搬移循环按 with_extension 逐候选派生，
+                // 见 trash_chat_log_in）。旧注入面返回 [pending, taking]，
+                // 是生产从不提供的形态（生产 = pending_read_candidates
+                // [home_base, flat_base]），把搬移循环的 zip 槽位错位盖成
+                // 测试假绿。
                 let safe = nemesis_utils::sanitize::sanitize_path_segment(k);
-                vec![
-                    pending_dir.join(format!("{safe}.pending")),
-                    pending_dir.join(format!("{safe}.taking")),
-                ]
+                vec![pending_dir.join(format!("{safe}.pending"))]
             }),
             pending_dest: Arc::new(move |k: &str| {
                 pending_taking_dir.join(format!(
@@ -350,6 +506,24 @@ impl TrashLocations {
             }),
             workspace,
             capture_root,
+            // 平面位注入（生产闭包同形：各目录平面公式；capture 走
+            // capture_sink 同源 sanitize）。
+            flat: Arc::new(move |k: &str| {
+                let safe = nemesis_utils::sanitize::sanitize_path_segment(k);
+                FlatPositions {
+                    log: flat_logs.join(format!("{safe}.jsonl")),
+                    pending: flat_logs.join(format!("{safe}.pending")),
+                    boundary: flat_boundary.join(format!("{safe}.jsonl")),
+                    todo: flat_sessions.join(format!("todo_{safe}.json")),
+                    ledger: flat_ledger.join(format!("{safe}.jsonl")),
+                    capture: crate::capture_sink::capture_dir_at(&flat_capture, k),
+                    iqueue: flat_sidecar_dir.join(format!("{safe}.iqueue")),
+                    notices: flat_sidecar_dir.join(format!("{safe}.notices")),
+                    wip: crate::wip_journal::flat_wip_path(&flat_wip_workspace, k),
+                    replay: flat_boundary.join(format!("{safe}.replay.jsonl")),
+                }
+            }),
+            record_home_of: Arc::new(|_: &str| None),
         }
     }
 
@@ -412,6 +586,11 @@ impl TrashLocations {
     /// 会话 home 路由锚读取（v3 批次 5 删除模式判定；见字段文档）。
     pub fn anchor_of(&self, session_key: &str) -> Option<(String, Option<String>)> {
         (self.anchor_of)(session_key)
+    }
+
+    /// 全局平面位（纯公式零副作用；见字段文档）。
+    fn flat_positions(&self, session_key: &str) -> FlatPositions {
+        (self.flat)(session_key)
     }
 }
 
@@ -497,7 +676,9 @@ fn move_file_retry(from: &Path, to: &Path) -> Result<(), String> {
 /// 目录版 rename 短重试（v3 批次 5 整树搬移原语；语义同
 /// [`move_file_retry`]——同卷目录 rename 是元数据操作，两平台都覆盖已
 /// 存在目标（Windows = MoveFileExW + REPLACE_EXISTING，要求目标目录为空，
-/// 本模块调用点目标恒不存在故等价）；瞬时句柄重试后诚实 Err）。
+/// 本模块调用点目标恒不存在故等价；滞留/续作态的既存目标由两侧并存核验
+/// 先行拒绝、空壳由 [`clear_empty_dir`] 先摘，BUG-20261220-013）；瞬时句柄
+/// 重试后诚实 Err）。
 fn move_dir_retry(from: &Path, to: &Path) -> Result<(), String> {
     if !from.is_dir() {
         return Ok(()); // 缺席 = 跳过（锚 meta-only 条目无树）
@@ -518,6 +699,17 @@ fn move_dir_retry(from: &Path, to: &Path) -> Result<(), String> {
         to.display(),
         last.map(|e| e.to_string()).unwrap_or_default()
     ))
+}
+
+/// 摘掉目标位的空目录壳（BUG-20261220-013：两侧并存核验放行的空目标，
+/// 摘掉后搬移不依赖平台「替换空目录」语义）。非空 / 读不开 = 诚实 Err，
+/// 绝不递归删。
+fn clear_empty_dir(dst: &Path) -> Result<(), String> {
+    if !dst.exists() {
+        return Ok(());
+    }
+    std::fs::remove_dir(dst)
+        .map_err(|e| format!("目标位目录非空或被占用（{}）: {e}", dst.display()))
 }
 
 /// 整树字节合计（清单 bytes 用；walk 失败的条目按 0 计，不阻塞删除——
@@ -555,6 +747,396 @@ fn count_nonempty_lines(path: &Path) -> u64 {
     }
 }
 
+/// 路径字节合计（文件 = len；目录 = 递归；缺席 = 0）。
+fn path_size(p: &Path) -> u64 {
+    if p.is_dir() {
+        dir_size_recursive(p)
+    } else {
+        std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+    }
+}
+
+/// 平面材料搬移（双向：删除 = 平面位 → 条目；恢复 = 条目 → 平面位）。
+/// 落点父目录先建；文件 = rename（覆盖既存目标）；目录 = 既存目标先清
+/// 再 rename（恢复侧的既存目标只可能是孤儿残留）。
+fn move_flat_material(from: &Path, to: &Path, is_dir: bool) -> Result<(), String> {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目录失败（{}）: {e}", parent.display()))?;
+    }
+    if is_dir {
+        if to.exists() {
+            nemesis_utils::fsutil::remove_dir_all_retry(to)
+                .map_err(|e| format!("清理既存目录失败（{}）: {e}", to.display()))?;
+        }
+        move_dir_retry(from, to)
+    } else {
+        move_file_retry(from, to)
+    }
+}
+
+/// 一次搬移事务的登记项：`(现位置, 原位置, 是否目录)`，按搬移先后入列。
+type MovedMaterial = (PathBuf, PathBuf, bool);
+
+/// 逆序回滚（BUG-20261219-029）：逐项把现位置搬回原位；现位置缺席 = 该项
+/// 未挪动/已回位，跳过。回滚失败的项收集上浮——调用方据此决定条目去留
+/// （滞留材料是用户数据，条目保留才能从回收站找回）。文件项的原位在事务
+/// 窗口内已有新写入 = 两侧都是用户数据，不覆盖、按回滚未成上浮
+/// （BUG-20261220-012）。
+fn rollback_moves(moves: &[MovedMaterial]) -> Vec<String> {
+    let mut stuck = Vec::new();
+    for (cur, origin, is_dir) in moves.iter().rev() {
+        if !cur.exists() {
+            continue;
+        }
+        if !*is_dir && origin.exists() {
+            stuck.push(format!(
+                "{} → {}: 原位已有新写入，未覆盖",
+                cur.display(),
+                origin.display()
+            ));
+            continue;
+        }
+        if let Some(parent) = origin.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let r = if *is_dir {
+            move_dir_retry(cur, origin)
+        } else {
+            move_file_retry(cur, origin)
+        };
+        if let Err(e) = r {
+            stuck.push(format!("{} → {}: {e}", cur.display(), origin.display()));
+        }
+    }
+    stuck
+}
+
+/// 整树臂删除失败收口：回滚已登记搬移。全部回滚成功 = 会话回到删除前
+/// 状态（本次新建的条目随之清除）；任一项回滚未成 = **条目保留**（滞留
+/// 材料留在条目内，可从回收站恢复；重试删除按滞留条目续作）。
+fn abort_tree_arm(entry: &Path, moves: &[MovedMaterial], cause: String, fresh: bool) -> String {
+    let stuck = rollback_moves(moves);
+    if !stuck.is_empty() {
+        return format!(
+            "{cause}；回滚未成，材料滞留回收站条目 {}（{}）——可在回收站恢复",
+            entry.display(),
+            stuck.join("、")
+        );
+    }
+    if fresh {
+        let _ = nemesis_utils::fsutil::remove_dir_all_retry(entry);
+    }
+    cause
+}
+
+/// 条目清单读取（损坏/缺席 = None）。
+fn read_manifest(entry_dir: &Path) -> Option<TrashManifest> {
+    std::fs::read_to_string(entry_dir.join("trash.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<TrashManifest>(&raw).ok())
+}
+
+/// 同键条目目录枚举：目录名 = `{ms}_{safe}` 或同毫秒换槽 `{ms}_{safe}-{n}`。
+/// 链接条目/非目录项跳过（BUG-20261127-038 纪律：不确定的东西不动）。
+fn key_entry_dirs(loc: &TrashLocations, session_key: &str) -> Vec<PathBuf> {
+    let safe = nemesis_utils::sanitize::sanitize_path_segment(session_key);
+    let Ok(entries) = std::fs::read_dir(loc.trash_root()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in entries.flatten() {
+        if e.file_type().map(|ft| ft.is_symlink()).unwrap_or(true) {
+            continue;
+        }
+        let path = e.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((_, rest)) = name.split_once('_') else {
+            continue;
+        };
+        let slot = rest
+            .strip_prefix(&format!("{safe}-"))
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+        if rest == safe || slot {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// 滞留条目查找（BUG-20261219-029）：同键同锚、条目内无锚 meta 的整树条目
+/// ——上次删除在树/记录搬走后失败且回滚未成（或进程崩溃），材料滞留条目
+/// 内、锚 meta 仍在原键。取最新一条。
+fn find_stranded_entry(
+    loc: &TrashLocations,
+    session_key: &str,
+    home_id: &str,
+    home_type: Option<&str>,
+) -> Option<PathBuf> {
+    let mut hits: Vec<PathBuf> = key_entry_dirs(loc, session_key)
+        .into_iter()
+        .filter(|path| !path.join("meta.json").is_file())
+        .filter(|path| {
+            read_manifest(path).is_some_and(|m| {
+                m.tree
+                    && m.original_session_key == session_key
+                    && m.home_id.as_deref() == Some(home_id)
+                    && m.home_type.as_deref() == home_type
+            })
+        })
+        .collect();
+    hits.sort();
+    hits.pop()
+}
+
+/// 平面形态条目内材料文件名（搬移顺序）：次要件在前、对话主体 `chat.jsonl`
+/// 最后 = 不可逆线（BUG-20261127-031）。寻址 / 滞留识别 / 回滚登记共用。
+const FLAT_ARM_FILES: [&str; 8] = [
+    "pending.taking",
+    "pending.sidecar",
+    "boundary.jsonl",
+    "meta.json",
+    "todo.json",
+    "wip.jsonl",
+    "replay.jsonl",
+    "chat.jsonl",
+];
+
+/// 平面形态材料分布（BUG-20261220-012）：条目内在场 / 原位在场 / 两侧并存
+/// （并存 = 滞留期间原位有新写入，两侧都是用户数据、无法合并）。
+#[derive(Debug, Default)]
+struct FlatSplit {
+    in_entry: Vec<&'static str>,
+    at_origin: Vec<&'static str>,
+    both: Vec<&'static str>,
+}
+
+/// 平面形态原位材料寻址（[`FLAT_ARM_FILES`] 同序，只列在场项）。chat /
+/// boundary 先走零副作用读位谓词、判在场后才取写位路径——`log_path` /
+/// `boundary_path` 定形内联会给无记录的键物化锚 meta（见
+/// [`trash_chat_log_in`] 守卫注释），在场键走快路径零写入。
+fn flat_arm_origins(loc: &TrashLocations, key: &str) -> Vec<(&'static str, PathBuf)> {
+    let mut out: Vec<(&'static str, PathBuf)> = Vec::new();
+    for base in (loc.pending_candidates)(key) {
+        let taking = base.with_extension("taking");
+        if taking.exists() {
+            out.push(("pending.taking", taking));
+        }
+        if base.exists() {
+            out.push(("pending.sidecar", base));
+        }
+    }
+    if (loc.boundary_exists)(key) {
+        out.push(("boundary.jsonl", loc.boundary_path(key)));
+    }
+    let meta = loc.meta_path(key);
+    if meta.exists() {
+        out.push(("meta.json", meta));
+    }
+    let todo = loc.todo_path(key);
+    if todo.exists() {
+        out.push(("todo.json", todo));
+    }
+    let flat = loc.flat_positions(key);
+    if flat.wip.exists() {
+        out.push(("wip.jsonl", flat.wip));
+    }
+    if flat.replay.exists() {
+        out.push(("replay.jsonl", flat.replay));
+    }
+    if (loc.log_exists)(key) {
+        out.push(("chat.jsonl", loc.log_path(key)));
+    }
+    out
+}
+
+/// 条目 ∥ 原位的材料分布（原位寻址见 [`flat_arm_origins`]）。
+fn flat_arm_split(loc: &TrashLocations, key: &str, entry: &Path) -> FlatSplit {
+    let mut split = FlatSplit {
+        in_entry: FLAT_ARM_FILES
+            .iter()
+            .copied()
+            .filter(|n| entry.join(n).exists())
+            .collect(),
+        ..FlatSplit::default()
+    };
+    for (name, _) in flat_arm_origins(loc, key) {
+        if !split.at_origin.contains(&name) {
+            split.at_origin.push(name);
+        }
+    }
+    split.both = FLAT_ARM_FILES
+        .iter()
+        .copied()
+        .filter(|n| split.in_entry.contains(n) && split.at_origin.contains(n))
+        .collect();
+    split
+}
+
+/// 平面形态滞留条目判据（BUG-20261220-012）：材料分居条目与原位两侧，且
+/// 对话主体不同时在两侧——删除事务在主体搬走前失败/崩溃留下的半成品
+/// （主体在条目、原位干净 = 完整孤儿，按孤儿语义走；主体同在两侧 = 条目是
+/// 另一份会话快照，不认领续作）。
+fn is_stranded_flat(split: &FlatSplit) -> bool {
+    !split.in_entry.is_empty() && !split.at_origin.is_empty() && !split.both.contains(&"chat.jsonl")
+}
+
+/// 平面形态滞留条目查找（BUG-20261220-012）：同键、无清单、无整树段、
+/// 分布满足 [`is_stranded_flat`] 的条目，取最新一条。
+fn find_stranded_flat_entry(
+    loc: &TrashLocations,
+    session_key: &str,
+) -> Option<(PathBuf, FlatSplit)> {
+    let mut hits: Vec<(PathBuf, FlatSplit)> = key_entry_dirs(loc, session_key)
+        .into_iter()
+        .filter(|path| !path.join(ENTRY_TREE_SEGMENT).exists())
+        .filter(|path| read_manifest(path).is_none())
+        .filter_map(|path| {
+            let split = flat_arm_split(loc, session_key, &path);
+            is_stranded_flat(&split).then_some((path, split))
+        })
+        .collect();
+    hits.sort_by(|a, b| a.0.cmp(&b.0));
+    hits.pop()
+}
+
+/// BUG-20261220-013：恢复续作的两侧并存材料（条目内仍在场 ∥ 原位同件，
+/// [`FLAT_ARM_FILES`] 同序）。rename 原子——本事务搬过去的件源即消失，两侧
+/// 同在只可能是上次失败之后的新写入。全程只读：原位寻址只走零副作用谓词
+/// 与纯公式。（核验先于锚回位与定形：无绑定锚此刻取不到 home，wip / replay
+/// 按平面位核——定形新绑定的 home 此刻尚不存在，不可能有新写入。）
+fn flat_resume_both_sides(loc: &TrashLocations, entry: &Path, key: &str) -> Vec<&'static str> {
+    let pending = (loc.pending_candidates)(key);
+    let home = (loc.record_home_of)(key);
+    let flat = loc.flat_positions(key);
+    let at_origin: Vec<&'static str> = [
+        (
+            "pending.taking",
+            pending.iter().any(|p| p.with_extension("taking").exists()),
+        ),
+        ("pending.sidecar", pending.iter().any(|p| p.exists())),
+        ("boundary.jsonl", loc.boundary_exists(key)),
+        ("meta.json", loc.meta_path(key).exists()),
+        ("todo.json", loc.todo_path(key).exists()),
+        (
+            "wip.jsonl",
+            side_dst(home.as_deref(), crate::chat_log::home_files::WIP, &flat.wip).exists(),
+        ),
+        (
+            "replay.jsonl",
+            side_dst(
+                home.as_deref(),
+                crate::chat_log::home_files::REPLAY,
+                &flat.replay,
+            )
+            .exists(),
+        ),
+        ("chat.jsonl", loc.log_exists(key)),
+    ]
+    .into_iter()
+    .filter(|(_, there)| *there)
+    .map(|(name, _)| name)
+    .collect();
+    FLAT_ARM_FILES
+        .iter()
+        .copied()
+        .filter(|n| entry.join(n).exists() && at_origin.contains(n))
+        .collect()
+}
+
+/// wip / replay 回带落点（typed → 树内固定名；存量扁平绑定 / 不分配档 →
+/// 全局平面位）——续作核验与 [`trash_restore_in`] 搬移同一公式。
+fn side_dst(home: Option<&Path>, home_name: &str, flat: &Path) -> PathBuf {
+    match home {
+        Some(h) => h.join(home_name),
+        None => flat.to_path_buf(),
+    }
+}
+
+/// 两侧并存核验的**目录对**判据（BUG-20261220-013）：目标目录在场但为空
+/// 不算并存——空壳里没有可丢的数据，搬移前先摘掉（[`clear_empty_dir`]）；
+/// 非空 = 失败之后原位有新写入。读不开按并存论（保守）。
+fn dir_both_sides(src: &Path, dst: &Path) -> bool {
+    src.exists()
+        && dst.exists()
+        && std::fs::read_dir(dst)
+            .map(|mut it| it.next().is_some())
+            .unwrap_or(true)
+}
+
+/// BUG-20261220-013：恢复续作的两侧并存拒绝文案（两条恢复臂共用）。
+fn resume_both_sides_err(entry: &str, names: &[&str]) -> String {
+    format!(
+        "条目 {entry} 上次恢复中途失败，此后原位有新写入（{} 两侧并存，无法自动合并）——\
+         条目保留、材料未动，二选一后重试：① 以条目内容为准：先备份并清空原位的这几件，\
+         再重试恢复；② 放弃条目内的旧副本：直接在回收站清除该条目",
+        names.join("、")
+    )
+}
+
+/// 条目删除时刻（目录名前缀；不成形态 = None）。
+fn entry_deleted_at_ms(entry: &Path) -> Option<u64> {
+    entry
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(derive_from_entry_name)
+        .map(|(ms, _)| ms)
+}
+
+/// 文件搬移 + 登记（回滚用）：缺席源跳过；搬移成功才入列（rename 原子，
+/// Err = 未挪动）。
+fn move_tracked(moves: &mut Vec<MovedMaterial>, from: &Path, to: &Path) -> Result<(), String> {
+    if !from.exists() {
+        return Ok(());
+    }
+    move_file_retry(from, to)?;
+    moves.push((to.to_path_buf(), from.to_path_buf(), false));
+    Ok(())
+}
+
+/// 平面形态删除失败收口（BUG-20261220-012）：逆序回滚已登记搬移。全部回滚
+/// 成功 = 会话回到本次删除前（本次新建的条目随之清除；续作滞留条目则条目
+/// 连同其原有材料保留）；任一项回滚未成 = **条目保留**（滞留材料是用户数据
+/// ——可从回收站恢复，重试删除按滞留条目续作）。
+fn abort_flat_arm(entry: &Path, moves: &[MovedMaterial], cause: String, fresh: bool) -> String {
+    let entry_name = entry
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| entry.display().to_string());
+    let stuck = rollback_moves(moves);
+    if !stuck.is_empty() {
+        return format!(
+            "{cause}；回滚未成，材料滞留回收站条目 {entry_name}（{}）——可在回收站恢复，\
+             重试删除按滞留条目续作",
+            stuck.join("、")
+        );
+    }
+    if fresh {
+        let _ = nemesis_utils::fsutil::remove_dir_all_retry(entry);
+    }
+    if fresh {
+        format!("{cause}（已回滚，会话未变动，可重试）")
+    } else {
+        format!("{cause}（已回滚，滞留条目保持原状，可重试）")
+    }
+}
+
+/// 条目级平面文件字节合计（列表孤儿反推用）：平面四件 + pending 两态 +
+/// ledger + capture 目录。
+fn entry_flat_files_size(entry: &Path) -> u64 {
+    ["chat.jsonl", "meta.json"]
+        .iter()
+        .chain(ENTRY_FLAT_FILES.iter())
+        .map(|f| path_size(&entry.join(f)))
+        .sum::<u64>()
+        + path_size(&entry.join(ENTRY_FLAT_CAPTURE))
+}
+
 // ---------------------------------------------------------------------------
 // 写侧：移入回收站
 // ---------------------------------------------------------------------------
@@ -571,9 +1153,18 @@ fn count_nonempty_lines(path: &Path) -> u64 {
 ///   除不回带 / capture 直接删——整树形态显式翻转，恢复即回带）。C17 原子
 ///   序 = 清单先写 → 整树搬 → meta 最后搬（meta 是会话存在性开关，最后摘
 ///   除最小化半可见窗口），任一步失败**整体回滚**（树/平面 jsonl 搬回原位 +
-///   条目清除）后诚实 Err。
-/// - **平面形态**（无锚 / 锚缺类型段前的纯平面会话）：四件套 rename 进
-///   条目（原行为不变；ledger 摘除 + capture 跟随删，恢复不回带）。
+///   条目清除）后诚实 Err；回滚未成 = 条目保留、Err 点名条目，重试删除按
+///   滞留条目续作（BUG-20261219-029）。存量扁平绑定（锚无类型段）另收
+///   平面材料（pending(+残留)/boundary/todo/ledger/capture + wip/replay，
+///   BUG-20261219-026/028/030）；平面位寻址一律纯公式（BUG-20261219-027）。
+/// - **平面形态**（无锚 / 锚缺类型段前的纯平面会话）：四件套 + wip/replay
+///   （BUG-20261219-030）rename 进条目（ledger 摘除 + capture 跟随删，恢复
+///   不回带）。搬移逐件登记，任一步失败（次要件 / 对话主体 / 清单写入）
+///   逆序回滚后会话回到删除前；回滚未成 = 条目保留为滞留条目，重试删除
+///   续作同一事务，滞留条目的恢复 = 删除事务的逆操作，两侧并存（滞留期间
+///   原位有新写入）诚实拒绝（BUG-20261220-012）。两形态的全局平面 A3 两族
+///   （busy 指令队列 / 通告 stash）不随条目走——不可逆线之后即时作废
+///   （BUG-20261219-030）。
 ///
 /// 全部缺席（从未物化的空会话）= 没有可恢复的东西 → 不建目录，返回
 /// `Ok(None)`（删除即完成，handler 报 `trashed: false`）。
@@ -609,19 +1200,49 @@ pub fn trash_chat_log_in(
     if !jsonl_present && !meta_present && !boundary_present && !todo_present {
         return Ok(None);
     }
-    let src_jsonl = loc.log_path(session_key);
-    let src_meta = loc.meta_path(session_key);
-    let src_boundary = loc.boundary_path(session_key);
-    let src_todo = loc.todo_path(session_key);
-    // todo 在场标记在移动前抓取（移动后 src_todo 已不存在）。
-    let has_todo = src_todo.exists();
 
+    // BUG-20261220-012：上次删除中途滞留的条目（搬移失败回滚未成或进程
+    // 崩溃——部分材料在条目内、对话主体仍在原键、无清单）：重试删除续作
+    // 同一事务，不另开条目。旧实现无回滚、清单最后写：次要件搬移失败后
+    // 已进条目的材料原地遗留成无清单条目，重试另开条目 = 同键材料分居两
+    // 份条目（旧条目的次要件恢复受限）。
+    let stranded = find_stranded_flat_entry(loc, session_key);
+    let fresh = stranded.is_none();
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let name = entry_dir_name(session_key, now_ms);
-    let entry = create_entry_dir(loc, &name)?;
+    let new_name = entry_dir_name(session_key, now_ms);
+    let entry = match &stranded {
+        Some((p, _)) => p.clone(),
+        None => create_entry_dir(loc, &new_name)?,
+    };
+    if let Some((_, split)) = &stranded {
+        // 续作前提：每件材料只在条目内或原位之一。两侧并存 = 滞留期间原位
+        // 有新写入（两侧都是用户数据、无法合并）——诚实拒绝：先在回收站
+        // 恢复该条目（恢复同样要求并存材料先备份清空）或直接清除它。
+        let entry_name = entry
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !split.both.is_empty() {
+            // 滞留条目的恢复对并存材料同样拒绝（见 trash_restore_in）——两条
+            // 出路如实点名，不把用户指向一条走不通的「恢复」。
+            return Err(format!(
+                "上次删除未完成的回收站条目 {entry_name} 仍滞留本会话材料，且滞留期间原位有新写入\
+                 （{} 两侧并存，无法自动合并）——二选一后重试删除：① 备份并清空原位的这几件，\
+                 在回收站恢复该条目；② 直接在回收站清除该条目（条目内这几件的旧副本随之丢弃）",
+                split.both.join("、")
+            ));
+        }
+        // 续作是新事务：上次遗留的恢复标记作废（否则后续恢复会把它当
+        // 「自己的半成品」跳过冲突检测）。作废不了 = 不续作（材料未动）。
+        if let Err(e) = nemesis_utils::fsutil::remove_file_retry(entry.join(RESTORE_MARKER_FILE)) {
+            return Err(format!(
+                "作废滞留条目内的恢复标记失败（条目原样，可重试）: {e}"
+            ));
+        }
+    }
 
     // BUG-20261215-010：pending sidecar（L22 snooze 排队）+ `.taking` 崩溃
     // 残留随条目进站。滞留危害：软删窗口内 drain_orphan_pending 的「会话
@@ -631,41 +1252,44 @@ pub fn trash_chat_log_in(
     // 破约且恢复行空响。随条目进站 = 滞留形态不出现（pending_sessions()
     // 不再列出该键，drain 天然跳过），restore 带回排队、唤醒重放完整。
     // 次要件纪律：先于 jsonl（不可逆线）移动，失败可重试收敛。
-    for (src, dest_name) in (loc.pending_candidates)(session_key)
-        .into_iter()
-        .zip(["pending.sidecar", "pending.taking"])
-    {
-        if src.exists() {
-            move_file_retry(&src, &entry.join(dest_name))?;
+    //
+    // BUG-20261219-025：搬移按「候选 × 各自 `.taking` 派生」收集
+    // （with_extension 同 [`crate::chat_log::delete_session_pending`] /
+    // take 的派生纪律）。旧实现 zip 固定槽位名 ["pending.sidecar",
+    // "pending.taking"]，假设候选形态是 [base, taking]——那只与测试注入
+    // 面一致；生产闭包 = pending_read_candidates = [home_base, flat_base]
+    // （无 .taking 项），后果：①`.taking` 崩溃残留从不进站（滞留原点 →
+    // pending_sessions 仍列出 → drain「会话已删除」臂在恢复窗口内
+    // take+丢弃 → restore 排队丢失，恰是 010 要消灭的形态）；②typed 会话
+    // 的候选[1]（平面 base）被错标进 taking 槽位名，restore 落到
+    // with_extension("taking") 残留路径。写侧单点分派保证 pending 至多
+    // 一根在场（含残留），单槽位语义成立。（收集实现 = [`flat_arm_origins`]。）
+    //
+    // BUG-20261127-031：移动顺序 = 次要件在前、jsonl（对话主体）最后。
+    // 不可逆线是「jsonl 离开 session_logs」——此后 sessions.list 扫不到该
+    // 会话，move_file_retry 的 Err 上浮就成了调用方无重试路径的误报（会话
+    // 看似报错实际已收走）。
+    //
+    // BUG-20261219-030：wip 中断现场 / replay 台账属记录面，同列次要件随条目
+    // 进站（恢复回带）。旧实现级联面早于这两族上线——滞留原位无任何清扫
+    // 臂：同键重建的会话首轮 consume_previous 读到前任「中断现场」被要求
+    // 续做前任未完成的工作，已删对话的完整请求投影（含历史正文）仍可读。
+    //
+    // BUG-20261220-012：搬移逐件登记（顺序与寻址单一来源
+    // [`flat_arm_origins`]），任一步失败——次要件 / 对话主体 / 下方清单
+    // 写入——逆序回滚，会话回到本次删除前；回滚未成 = 条目保留为滞留
+    // 条目，重试按上方续作。
+    let flat = loc.flat_positions(session_key);
+    let mut moves: Vec<MovedMaterial> = Vec::new();
+    let abort = |moves: Vec<MovedMaterial>, e: String| abort_flat_arm(&entry, &moves, e, fresh);
+    for (name, from) in flat_arm_origins(loc, session_key) {
+        if let Err(e) = move_tracked(&mut moves, &from, &entry.join(name)) {
+            return Err(abort(moves, e));
         }
     }
 
-    // BUG-20261127-031：移动顺序 = 次要件（boundary/meta/todo）在前、jsonl
-    //（对话主体）最后。不可逆线是「jsonl 离开 session_logs」——此后
-    // sessions.list 扫不到该会话，move_file_retry 的 Err 上浮就成了调用方
-    // 无重试路径的误报（会话看似报错实际已收走）。次要件任一失败时 jsonl
-    // 未动 → 会话仍可见 → 重试收敛（错误诚实、状态可重试）；jsonl 移动
-    // 成功之后只剩 trash.json 清单写入（失败有孤儿条目兜底臂：
-    // derive_from_entry_name 反推列出 + restore 接受无清单条目）。残余边界：
-    // 次要件成功 + jsonl 失败重试 → entry 内留次要件副本 + src 留 jsonl，
-    // 重试成功后最终一致；restore 对两态均可用（冲突检测按目标位逐一核实）。
-    let mut bytes = 0u64;
-    for (from, to) in [
-        (&src_boundary, entry.join("boundary.jsonl")),
-        (&src_meta, entry.join("meta.json")),
-        // todo 副本（2026-11-05 四件套化）：move_file_retry 对缺席源自动
-        // Ok 跳过——旧会话没有 todo 文件时本成员无副作用。
-        (&src_todo, entry.join("todo.json")),
-        // jsonl 最后（BUG-20261127-031）：不可逆线放最后，见上方顺序注释。
-        (&src_jsonl, entry.join("chat.jsonl")),
-    ] {
-        if from.exists() {
-            bytes += std::fs::metadata(from).map(|m| m.len()).unwrap_or(0);
-        }
-        move_file_retry(from, &to)?;
-    }
-
-    // title 从（已移入 entry 的）meta 快照；meta 解析失败不阻塞移入。
+    // 清单字段取自条目内（搬移之后）：标题 / 六件字节合计（pending 两态
+    // 不计，口径不变）/ todo 在场标记；meta 解析失败不阻塞移入。
     let title = std::fs::read_to_string(entry.join("meta.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<SessionMeta>(&raw).ok())
@@ -675,16 +1299,50 @@ pub fn trash_chat_log_in(
         original_session_key: session_key.to_string(),
         display_id: display_id_of(session_key),
         title,
-        deleted_at_ms: now_ms,
+        // 续作沿用滞留条目的删除时刻（目录名前缀同源）。
+        deleted_at_ms: match &stranded {
+            Some((p, _)) => entry_deleted_at_ms(p).unwrap_or(now_ms),
+            None => now_ms,
+        },
         message_count: count_nonempty_lines(&entry.join("chat.jsonl")),
-        bytes,
+        bytes: [
+            "boundary.jsonl",
+            "meta.json",
+            "todo.json",
+            "wip.jsonl",
+            "replay.jsonl",
+            "chat.jsonl",
+        ]
+        .iter()
+        .map(|f| path_size(&entry.join(f)))
+        .sum(),
         source: source.to_string(),
-        todo: has_todo,
+        todo: entry.join("todo.json").exists(),
         tree: false,
         home_id: None,
         home_type: None,
     };
-    write_manifest(&entry, &manifest)?;
+    // 清单最后写，失败同样回滚：对话主体此刻已在条目内，清单写不进去 =
+    // 会话从列表消失、回收站里只剩恢复受限的孤儿条目（复合通道键的孤儿
+    // 不可恢复）。回滚把对话主体搬回，会话照旧可见、可重试。
+    if let Err(e) = write_manifest(&entry, &manifest) {
+        return Err(abort(moves, e));
+    }
+
+    // BUG-20261219-030：A3 两族（busy 指令队列 / 通告 stash，含 `.taking` /
+    // `.mirror.tmp` 残留）在不可逆线之后即时作废。旧口径「不认领、交
+    // sweeper『会话已删 = 作废』臂」有窗口——sweeper 是 gateway 内 10s tick
+    // （headless `run` 没有），窗口内同键重建的会话 hydrate 会把前任持有区
+    // 收走注入。A3 无投递承诺、不随恢复回带（R6188 口径），故作废而非
+    // 进站；作废先于不可逆线会让失败回滚的删除白丢在世会话的持有区。
+    // 作废失败只 warn（删除已不可逆；残留交 sweeper 兜底）。
+    for (path, e) in chat_log::void_a3_at(&flat.iqueue, &flat.notices) {
+        tracing::warn!(
+            "[chat_trash] Failed to void A3 sidecar {}: {}",
+            path.display(),
+            e
+        );
+    }
 
     // FTS 懒索引：jsonl 已离开 session_logs，摘除索引登记——同键复用（复合
     // 通道键同节点同 chat 重开真实可达）的增量插入不得以旧 DB 行为基线推
@@ -741,12 +1399,12 @@ pub fn trash_chat_log_in(
         entry
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or(name),
+            .unwrap_or(new_name),
     ))
 }
 
-/// 整树形态移入（C17 原子序：清单先写 → 整树搬 → meta 最后搬，失败整体
-/// 回滚）。语义见 [`trash_chat_log_in`] 文档。
+/// 整树形态移入（C17 原子序：清单先写 → 存量平面材料 → 整树搬 → 平面
+/// jsonl → meta 最后搬，失败整体回滚）。语义见 [`trash_chat_log_in`] 文档。
 fn trash_chat_log_tree_in(
     loc: &TrashLocations,
     session_key: &str,
@@ -762,67 +1420,157 @@ fn trash_chat_log_tree_in(
         return Ok(None);
     }
 
+    // 平面位一律走纯公式（BUG-20261219-027）：写位 log_path 定形内联会把
+    // id-only 锚升格 typed（锚与资产树解绑）；typed 会话的写位 = 树内路径，
+    // 当平面位用会把树内字节重复计入清单。
+    let flat = loc.flat_positions(session_key);
+    let flat_present = flat.log.is_file();
+    // BUG-20261219-026/028：存量扁平绑定（无类型段）的记录面留全局平面
+    // 位——随条目进站（滞留原位 = 排队被 drain 作废 / ledger·boundary 被
+    // 同键重建的会话继承 / capture 隐私面滞留到 TTL）。typed 会话的这些
+    // 文件在树内随树走，平面位不属它，恒不收。wip / replay 两族同属
+    // 平面记录面（BUG-20261219-030），在 flat_materials 清单内同进同出。
+    let materials = if home_type.is_none() {
+        flat_materials(&flat)
+    } else {
+        Vec::new()
+    };
+
+    // BUG-20261219-029：上次删除中途滞留的条目（回滚未成或进程崩溃——材料
+    // 留在条目内、锚 meta 仍在原键）：重试删除续作同一事务，不另开条目。
+    let stranded = find_stranded_entry(loc, session_key, home_id, home_type.as_deref());
+    let fresh = stranded.is_none();
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let name = entry_dir_name(session_key, now_ms);
-    let entry = create_entry_dir(loc, &name)?;
+    let new_name = entry_dir_name(session_key, now_ms);
+    let entry = match &stranded {
+        Some(p) => p.clone(),
+        None => create_entry_dir(loc, &new_name)?,
+    };
+    let tree_in_entry = entry.join(ENTRY_TREE_SEGMENT);
+    let jsonl_in_entry = entry.join("chat.jsonl");
+    if !fresh {
+        // 续作前提：每件材料只在条目内或原位之一。两侧并存 = 滞留期间原键
+        // 有新写入（树重建 / 新排队 / 新对话），两侧都是用户数据、无法合并
+        // ——诚实拒绝，先在回收站恢复该条目再重试删除。
+        let entry_name = entry
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let diverged = (tree_in_entry.is_dir() && tree_present)
+            || (jsonl_in_entry.is_file() && flat_present)
+            || materials
+                .iter()
+                .any(|m| entry.join(m.name).exists() && m.flat.exists());
+        if diverged {
+            return Err(format!(
+                "上次删除未完成的回收站条目 {entry_name} 仍滞留本会话材料，且滞留期间原位有新写入\
+                 （两侧并存无法合并）——请先在回收站恢复该条目，再重试删除"
+            ));
+        }
+        // 续作是新事务：上次遗留的恢复标记作废（否则后续恢复会把它当
+        // 「自己的半成品」跳过冲突检测）。作废不了 = 不续作（材料未动）。
+        if let Err(e) = nemesis_utils::fsutil::remove_file_retry(entry.join(RESTORE_MARKER_FILE)) {
+            return Err(format!(
+                "作废滞留条目内的恢复标记失败（条目原样，可重试）: {e}"
+            ));
+        }
+    }
 
-    // 移动前抓取清单字段（C17 清单先写——所有展示性字段先算好）。
+    // 移动前抓取清单字段（C17 清单先写——所有展示性字段先算好；续作时
+    // 删除时刻沿用滞留条目的）。
     let title = std::fs::read_to_string(&meta_src)
         .ok()
         .and_then(|raw| serde_json::from_str::<SessionMeta>(&raw).ok())
         .and_then(|m| m.title);
-    // 记录面计数：树内 chat_log 优先，缺席回落平面 jsonl（定形前旧半段，
-    // 读侧 first-hit 同序——见 record_read_candidates）。
-    let flat_jsonl = loc.log_path(session_key);
-    let flat_present = flat_jsonl.is_file();
-    let message_count = if tree_present && tree_chat_log_path(&tree_src).is_file() {
-        count_nonempty_lines(&tree_chat_log_path(&tree_src))
-    } else if flat_present {
-        count_nonempty_lines(&flat_jsonl)
-    } else {
-        0
+    // 记录面计数（读侧 first-hit 同序——见 record_read_candidates）：树内
+    // chat_log（原位，或续作时已进条目的树）→ 平面 jsonl（定形前旧半段）→
+    // 条目内 jsonl（续作已进站）。树在场但树内无记录不截断回落链（存量
+    // 扁平绑定的资产树不含聊天记录，记录在平面位）。
+    let tree_log_count = |tree: &Path| -> Option<u64> {
+        let log = tree_chat_log_path(tree);
+        log.is_file().then(|| count_nonempty_lines(&log))
     };
-    let mut bytes = if tree_present {
-        dir_size_recursive(&tree_src)
-    } else {
-        0
-    } + if meta_present {
-        std::fs::metadata(&meta_src).map(|m| m.len()).unwrap_or(0)
-    } else {
-        0
-    };
-    if flat_present {
-        bytes += std::fs::metadata(&flat_jsonl).map(|m| m.len()).unwrap_or(0);
+    let message_count = [
+        tree_present.then(|| tree_log_count(&tree_src)).flatten(),
+        tree_in_entry
+            .is_dir()
+            .then(|| tree_log_count(&tree_in_entry))
+            .flatten(),
+        flat_present.then(|| count_nonempty_lines(&flat.log)),
+        jsonl_in_entry
+            .is_file()
+            .then(|| count_nonempty_lines(&jsonl_in_entry)),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .unwrap_or(0);
+    let mut bytes = path_size(&tree_src)
+        + path_size(&tree_in_entry)
+        + path_size(&meta_src)
+        + path_size(&flat.log)
+        + path_size(&jsonl_in_entry);
+    let mut todo = false;
+    for m in &materials {
+        let in_entry = entry.join(m.name);
+        todo |= m.name == "todo.json" && (m.flat.exists() || in_entry.exists());
+        bytes += path_size(&m.flat) + path_size(&in_entry);
     }
 
     let manifest = TrashManifest {
         original_session_key: session_key.to_string(),
         display_id: display_id_of(session_key),
         title,
-        deleted_at_ms: now_ms,
+        deleted_at_ms: match &stranded {
+            Some(p) => read_manifest(p).map(|m| m.deleted_at_ms).unwrap_or(now_ms),
+            None => now_ms,
+        },
         message_count,
         bytes,
         source: source.to_string(),
-        // 整树形态 todo 恒在树内（home_files::TODO），不再有平面 todo 副本
-        // ——标记位语义留给平面形态，整树恒 false（恢复侧不消费）。
-        todo: false,
+        // 平面 todo 副本只在存量扁平绑定时进站（typed 的 todo 恒在树内，
+        // 无平面副本——标记位如实 false）。
+        todo,
         tree: true,
         home_id: Some(home_id.to_string()),
         home_type: home_type.clone(),
     };
     // ① 清单先写（C17）：条目可见性锚点先落——任一后续步骤失败，条目
-    // 仍可被列表诚实呈现（清单描述的移动要么没开始要么已回滚）。
-    write_manifest(&entry, &manifest)?;
-
-    // ② 整树搬（rename 元数据操作；树缺席 = meta-only 条目跳过）。
-    let tree_in_entry = entry.join(ENTRY_TREE_SEGMENT);
-    if tree_present && let Err(e) = move_dir_retry(&tree_src, &tree_in_entry) {
-        // 树没挪动（rename 失败），条目只含清单——清掉即可回滚。
-        let _ = nemesis_utils::fsutil::remove_dir_all_retry(&entry);
+    // 仍可被列表诚实呈现（清单描述的移动要么没开始要么已回滚/滞留）。
+    if let Err(e) = write_manifest(&entry, &manifest) {
+        if fresh {
+            // 尚未搬任何材料：新条目只可能是空目录，清掉不留 0 字节孤儿。
+            let _ = nemesis_utils::fsutil::remove_dir_all_retry(&entry);
+        }
         return Err(e);
+    }
+    // 搬移登记（回滚用）：任一步失败 → 逆序搬回原位；回滚未成 = 条目保留。
+    let mut moves: Vec<MovedMaterial> = Vec::new();
+    let abort = |moves: Vec<MovedMaterial>, e: String| abort_tree_arm(&entry, &moves, e, fresh);
+
+    // ①-b 存量平面材料（次要件先行：失败时主体未动，会话仍可见、重试
+    // 收敛——BUG-20261127-031 的顺序纪律）。
+    for m in &materials {
+        if !m.flat.exists() {
+            continue;
+        }
+        let in_entry = entry.join(m.name);
+        if let Err(e) = move_flat_material(&m.flat, &in_entry, m.is_dir) {
+            return Err(abort(moves, e));
+        }
+        moves.push((in_entry, m.flat.clone(), m.is_dir));
+    }
+
+    // ② 整树搬（rename 元数据操作；树缺席 = meta-only 条目 / 续作已进站
+    // 跳过）。
+    if tree_present && let Err(e) = move_dir_retry(&tree_src, &tree_in_entry) {
+        return Err(abort(moves, e));
+    }
+    if tree_present {
+        moves.push((tree_in_entry.clone(), tree_src.clone(), true));
     }
     // 树搬走后摘空壳父目录（agents/{type}/{id}/ 与 agents/{type}/——best
     // effort 非空即败 rmdir：残留其他会话/并发写入时诚实留下，竞态护栏）。
@@ -840,48 +1588,43 @@ fn trash_chat_log_tree_in(
         }
     }
 
-    // ②-b 平面 jsonl 残留（定形前旧半段——树内优先已遮蔽或树内记录缺席
-    // 时它是读侧可见记录）：随条目走，tree arm = 会话全部记录位的完整快
-    // 照。与树同批、meta 之前；失败回滚（树搬回 + 条目清除）。
-    let jsonl_in_entry = entry.join("chat.jsonl");
-    if flat_present && let Err(e) = move_file_retry(&flat_jsonl, &jsonl_in_entry) {
-        if tree_present {
-            let _ = std::fs::create_dir_all(tree_src.parent().unwrap());
-            let _ = move_dir_retry(&tree_in_entry, &tree_src);
-        }
-        let _ = nemesis_utils::fsutil::remove_dir_all_retry(&entry);
-        return Err(e);
+    // ③ 平面 jsonl（定形前旧半段——树内优先已遮蔽或树内记录缺席时它是
+    // 读侧可见记录）：随条目走，tree arm = 会话全部记录位的完整快照。
+    if flat_present && let Err(e) = move_file_retry(&flat.log, &jsonl_in_entry) {
+        return Err(abort(moves, e));
+    }
+    if flat_present {
+        moves.push((jsonl_in_entry.clone(), flat.log.clone(), false));
     }
 
-    // ③ meta 最后搬（C17）：锚 meta 是会话存在性开关，最后摘除最小化
-    // 「会话半可见」窗口。失败 = 整体回滚：树/平面 jsonl 搬回原位（若已
-    // 挪动）+ 条目清除（清单随之消失），会话回到删除前状态。
+    // ④ meta 最后搬（C17）：锚 meta 是会话存在性开关，最后摘除最小化
+    // 「会话半可见」窗口。失败 = 整体回滚（已挪动的全部搬回原位）。
     if meta_present && let Err(e) = move_file_retry(&meta_src, &entry.join("meta.json")) {
-        if tree_present {
-            // 回滚树（entry/home → 原位；父目录可能已被摘壳，先重建落点）。
-            let _ = std::fs::create_dir_all(tree_src.parent().unwrap());
-            if let Err(rb) = move_dir_retry(&tree_in_entry, &tree_src) {
-                tracing::error!(
-                    "[chat_trash] 回滚失败（树滞留条目 {}，恢复可重试）: {}",
-                    entry.display(),
-                    rb
-                );
-            }
+        return Err(abort(moves, e));
+    }
+
+    // BUG-20261219-030：存量扁平绑定的 A3 两族（busy 指令队列 / 通告
+    // stash）在全局平面位——不可逆线（锚 meta 已摘、回滚不再可能）之后
+    // 即时作废（平面形态软删臂同款；提前到搬移段会让失败回滚的删除白丢
+    // 在世会话的持有区）。typed 会话的 A3 在树内随整树进站回带，不在此面。
+    if home_type.is_none() {
+        for (path, e) in chat_log::void_a3_at(&flat.iqueue, &flat.notices) {
+            tracing::warn!(
+                "[chat_trash] Failed to void A3 sidecar {}: {}",
+                path.display(),
+                e
+            );
         }
-        if flat_present {
-            let _ = move_file_retry(&jsonl_in_entry, &flat_jsonl);
-        }
-        let _ = nemesis_utils::fsutil::remove_dir_all_retry(&entry);
-        return Err(e);
     }
 
     // FTS 懒索引摘除（与平面形态同族；jsonl 已随树离开读侧候选位）。
     #[cfg(feature = "history-search")]
     crate::history_search::invalidate_session(session_key);
 
-    // 整树形态显式翻转面（不做什么也是语义）：ledger / capture 都在树内
-    // 随树进站、恢复随树回带（平面形态 = ledger 摘除不回带 / capture 直接
-    // 删）。报文 llm/ 同树生死（新②：树内资产不单独设 TTL）。
+    // 整树形态显式翻转面（不做什么也是语义）：typed 会话的 ledger / capture
+    // 都在树内随树进站、恢复随树回带（平面形态 = ledger 摘除不回带 /
+    // capture 直接删；存量扁平绑定的平面 ledger/capture 随 ①-b 进站回带）。
+    // 报文 llm/ 同树生死（新②：树内资产不单独设 TTL）。
     // 例外：会话错误记录不在树内（工作区级按日文件，BUG-20261215-013）——
     // 隐私清理语义与形态无关，整树软删同样级联过滤。
     crate::r#loop::session_error_recorder::SessionErrorRecorder::forget_session_in(
@@ -893,7 +1636,7 @@ fn trash_chat_log_tree_in(
         entry
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or(name),
+            .unwrap_or(new_name),
     ))
 }
 
@@ -960,9 +1703,7 @@ pub fn trash_list_in(loc: &TrashLocations) -> Vec<serde_json::Value> {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let manifest = std::fs::read_to_string(path.join("trash.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<TrashManifest>(&raw).ok());
+        let manifest = read_manifest(&path);
         let (key, deleted_at_ms, orphan) = match &manifest {
             Some(m) => (m.original_session_key.clone(), m.deleted_at_ms, false),
             None => match derive_from_entry_name(name) {
@@ -973,29 +1714,21 @@ pub fn trash_list_in(loc: &TrashLocations) -> Vec<serde_json::Value> {
         let (message_count, bytes) = match &manifest {
             Some(m) => (m.message_count, m.bytes),
             None => {
-                // 孤儿条目（清单缺失）反推：平面四件套；整树残骸（`home/`
-                // 在场 = 清单丢失的整树条目）按树内 chat_log 数行 + 整树
-                // 递归合计字节（meta 单文件另计）。
+                // 孤儿条目（清单缺失）反推：条目级平面文件（四件套 + pending
+                // + ledger + capture）逐个合计；整树残骸（`home/` 在场 =
+                // 清单丢失的整树条目）按树内 chat_log 数行 + 整树递归字节，
+                // 条目级平面文件另计。
                 let home = path.join(ENTRY_TREE_SEGMENT);
                 if home.is_dir() {
                     (
                         count_nonempty_lines(&tree_chat_log_path(&home)),
-                        dir_size_recursive(&home)
-                            + std::fs::metadata(path.join("meta.json"))
-                                .map(|m| m.len())
-                                .unwrap_or(0),
+                        dir_size_recursive(&home) + entry_flat_files_size(&path),
                     )
                 } else {
-                    let p = path.join("chat.jsonl");
-                    let b: u64 = ["chat.jsonl", "boundary.jsonl", "meta.json", "todo.json"]
-                        .iter()
-                        .map(|f| {
-                            std::fs::metadata(path.join(f))
-                                .map(|m| m.len())
-                                .unwrap_or(0)
-                        })
-                        .sum();
-                    (count_nonempty_lines(&p), b)
+                    (
+                        count_nonempty_lines(&path.join("chat.jsonl")),
+                        entry_flat_files_size(&path),
+                    )
                 }
             }
         };
@@ -1085,9 +1818,7 @@ pub fn trash_restore_in(
         return Err(format!("回收站条目不存在: {entry}"));
     }
 
-    let manifest = std::fs::read_to_string(entry_dir.join("trash.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<TrashManifest>(&raw).ok());
+    let manifest = read_manifest(&entry_dir);
     // v3 批次 5 整树形态分派：清单 `tree:true` 或条目含 `home/` 子目录
     // （清单丢失的整树条目——按平面协议恢复会假成功只还 meta、树滞留
     // 条目成孤儿）。整树恢复需要清单重算树落点（C16 三元组），孤儿整树
@@ -1173,15 +1904,56 @@ pub fn trash_restore_in(
         None => false,
     };
 
+    // BUG-20261220-012：平面形态滞留条目（无清单 + 材料分居条目与原位两侧
+    // + 对话主体不同时在两侧）= 删除事务中途失败/崩溃留下的半成品——
+    // 恢复 = 删除事务的逆操作：条目内材料回原键、原位材料不动。旧实现把
+    // 「原键对话主体在场」当目标已占位报 conflict:true（原键恢复永久卡
+    // 死），改名恢复则把次要件搬到另一个键（会话分裂还报成功）。原位寻址
+    // 只在读位谓词判在场后取写位路径（幽灵键零定形，同删除臂纪律）。
+    let stranded_split = match manifest
+        .is_none()
+        .then(|| flat_arm_split(loc, &original_key, &entry_dir))
+    {
+        Some(s) if is_stranded_flat(&s) => Some(s),
+        _ => None,
+    };
+    if let Some(split) = &stranded_split {
+        if renamed {
+            return Err(format!(
+                "条目 {entry} 是删除中途滞留的条目（材料与对话主体分居两侧）——\
+                 材料只能回原键，不支持改名恢复"
+            ));
+        }
+        if !split.both.is_empty() {
+            return Err(format!(
+                "条目 {entry} 滞留期间原位有新写入（{} 两侧并存，无法自动合并）——\
+                 条目保留，请先备份并清空原位后重试（或直接清除该条目）",
+                split.both.join("、")
+            ));
+        }
+    }
+
+    // BUG-20261220-013：续作先核两侧并存（条目内仍在场 ∥ 原位同件）——平面
+    // 形态无回滚，失败后会话已重新可见，两侧同在只可能是失败之后的新写入，
+    // 续作照搬会覆盖它还报成功。只读核验，先于任何搬移与定形。
+    if resuming {
+        let both = flat_resume_both_sides(loc, &entry_dir, &target_key);
+        if !both.is_empty() {
+            return Err(resume_both_sides_err(entry, &both));
+        }
+    }
+
     // 冲突检测：目标 jsonl 或 meta 已存在 = 该会话已物化（meta 单独存在 =
     // 建了但没消息的会话，同样拦截）。boundary 是审计 sidecar，clear 截断
     // 保留文件，不参与冲突判定（恢复覆盖之）。续作路径跳过——目标上的占用
     // 是本事务自己的半成品。判据语义与 [`crate::chat_log::session_occupied`]
     // 对齐（jsonl ∥ meta）；jsonl 在场走零副作用谓词 [`Self::log_exists`]
     // （log_path 读位误用会定形目标键 → 锚 meta 落盘 → 下半句恒真 =
-    // spurious conflict，生产 sessions_trash 回归三连红病根）。
-    let conflict =
-        !resuming && (loc.log_exists(&target_key) || loc.meta_path(&target_key).exists());
+    // spurious conflict，生产 sessions_trash 回归三连红病根）。滞留条目
+    // 跳过——原键的对话主体就是本条目自己的删除事务留下的那一半。
+    let conflict = !resuming
+        && stranded_split.is_none()
+        && (loc.log_exists(&target_key) || loc.meta_path(&target_key).exists());
     if conflict {
         let display_sid = display_id_of(&target_key);
         let ms = manifest
@@ -1299,6 +2071,43 @@ pub fn trash_restore_in(
             (loc.pending_dest)(&target_key).with_extension("taking"),
         ));
     }
+    // BUG-20261219-030：wip 中断现场 / replay 台账随条目回带（条目内有才算
+    // 期望——修复前的旧条目无这两份，不追加；冲突检测不参与，同 todo/
+    // pending）。落点与**写侧同一分派**（materialize_root 之后锚已定）：纯
+    // 平面会话恢复时平面资产都还在条目里 → 存量闸不认 → 按缺席定形新
+    // typed 绑定，此刻若把两份放回平面位，typed 读侧 lenient 回落会读到
+    // 它们、而 `register` 只截断树内位——中断现场每轮重复注入、永不清除；
+    // replay 新投影追加进树内后平面旧位被遮蔽滞留。typed → 树内固定名；
+    // 存量扁平绑定 / 不分配档 → 全局平面位（读侧候选同样以它们为唯一位）。
+    // dest 父目录显式预建（rename 不建目录；原位目录可能已被清扫臂摘走）。
+    {
+        let flat = loc.flat_positions(&target_key);
+        let home = (loc.record_home_of)(&target_key);
+        for (name, src, dst) in [
+            (
+                "wip.jsonl",
+                entry_dir.join("wip.jsonl"),
+                side_dst(home.as_deref(), crate::chat_log::home_files::WIP, &flat.wip),
+            ),
+            (
+                "replay.jsonl",
+                entry_dir.join("replay.jsonl"),
+                side_dst(
+                    home.as_deref(),
+                    crate::chat_log::home_files::REPLAY,
+                    &flat.replay,
+                ),
+            ),
+        ] {
+            if src.exists() {
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("创建侧车目录失败（{}）: {e}", parent.display()))?;
+                }
+                restore_pairs.push((name, src, dst));
+            }
+        }
+    }
     // 完成性验证基线：移动前「条目内有 或 目标键已有（续作半成品）」的成员
     // = 期望集合；两侧都缺席 = 本来就 lazy 不存在，不参与验证。
     let expected: Vec<usize> = restore_pairs
@@ -1342,16 +2151,23 @@ pub fn trash_restore_in(
 /// meta 在场 ∥ 读侧谓词在场 ∥ **重算树位在场**（同名树 = home 资产已被
 /// 占用，与目标键无关照拦）；续作跳过（目标占用是本事务半成品）。树位
 /// 按 C16 三元组（workspace + home_type + home_id）重算，零定形副作用。
-/// ② meta 最先还位（锚是会话存在性开关 + 树路由真相源）。③ 树回位：
-/// 父目录先建（删除时摘过壳）→ `entry/home` → 树位 rename；树缺席
-/// （meta-only 条目 / 续作已回位）按缺席跳过。④ 完整性验证（期望集纪
-/// 律）：meta + 树（条目内有才算期望）逐一核实在位，缺位诚实 Err（条目
-/// + 标记保留可重试）。⑤ 删条目（标记随之消失）。
+/// **滞留条目**（条目内无锚 meta、原键锚 = 清单三元组；BUG-20261219-029）
+/// = 删除事务的逆操作：锚本来就在原键，冲突检测同样跳过，条目内材料按
+/// 盘面事实各回各位；某件材料两侧并存 = 滞留期间原位有新写入，诚实拒绝
+/// 不覆盖。② meta 最先还位（锚是会话存在性开关 + 树路由真相源）。③ 平面
+/// jsonl 回**平面公式位** + 存量扁平绑定的平面材料各回平面位（寻址不走
+/// 写位 log_path——定形内联会把存量 id-only 锚升格 typed，锚与资产树解
+/// 绑，BUG-20261219-027/028）。④ 树回位：父目录先建（删除时摘过壳）→
+/// `entry/home` → 树位 rename；缺席（meta-only 条目 / 续作已回位）跳过。
+/// ⑤ 完整性验证（期望集纪律）+ 条目内零材料守卫，缺位诚实 Err。⑥ 删
+/// 条目（标记随之消失）。任一步失败：已挪动的逆序回滚（锚回条目 = 会话
+/// 存在性恢复），条目 + 标记保留可重试。
 ///
 /// **改名恢复树位不变**：树按 home_id 寻址，与目标键无关——meta 文件名
 /// 随新键、meta 内容锚不变，树回原位即完成「改名恢复」。改道（换目标）
 /// 的分裂数据面：meta 在旧目标键 = 已分裂拒绝；树位与目标键无关不构成
-/// 分裂信号（任何目标共用同一落点）。
+/// 分裂信号（任何目标共用同一落点）。滞留条目不支持改名（锚留在原键，
+/// 改名 = 锚与材料分键）。
 fn trash_restore_tree_in(
     loc: &TrashLocations,
     entry: &str,
@@ -1420,11 +2236,32 @@ fn trash_restore_tree_in(
         None => false,
     };
 
-    // C10 冲突扩展：meta 在场 ∥ 读侧谓词在场 ∥ 重算树位在场。
-    let conflict = !resuming
-        && (loc.meta_path(&target_key).exists()
-            || loc.log_exists(&target_key)
-            || tree_dst.is_dir());
+    // 滞留条目识别（BUG-20261219-029）：条目内无锚 meta + 原键锚 = 清单
+    // 三元组 = 删除事务中途失败/崩溃留下的形态（材料在条目、锚在原键）。
+    // 旧实现把它当「目标键会话已重建」永久 conflict（只能 purge 丢树）。
+    let meta_src = entry_dir.join("meta.json");
+    let meta_dst = loc.meta_path(&target_key);
+    let meta_in_entry = meta_src.is_file();
+    let stranded = !resuming
+        && !meta_in_entry
+        && loc.anchor_of(&original_key) == Some((home_id.clone(), home_type.clone()));
+    if stranded && renamed {
+        return Err(format!(
+            "条目 {entry} 是删除中途滞留的条目（锚 meta 仍在原键）——材料只能回原键，\
+             不支持改名恢复"
+        ));
+    }
+    if !meta_in_entry && !meta_dst.is_file() {
+        return Err(format!(
+            "条目 {entry} 不含锚 meta、目标键也无锚 meta——无可恢复的会话锚，\
+             不支持恢复（可 purge 清除）"
+        ));
+    }
+
+    // C10 冲突扩展：meta 在场 ∥ 读侧谓词在场 ∥ 重算树位在场。滞留条目
+    // 跳过——原键的占用就是本条目自己的锚（两侧并存的材料在下方逐件拒绝）。
+    let conflict = !(resuming || stranded)
+        && (meta_dst.exists() || loc.log_exists(&target_key) || tree_dst.is_dir());
     if conflict {
         let display_sid = display_id_of(&target_key);
         let ms = manifest.deleted_at_ms;
@@ -1438,12 +2275,62 @@ fn trash_restore_tree_in(
         }));
     }
 
-    // title 投影（移走 meta 前抓取；续作回落目标键的——同为本事务移入）。
-    let meta = std::fs::read_to_string(entry_dir.join("meta.json"))
+    // 平面位（纯公式；BUG-20261219-027）+ 存量扁平绑定的平面材料
+    // （BUG-20261219-026/028）。
+    let flat = loc.flat_positions(&target_key);
+    let materials = if home_type.is_none() {
+        flat_materials(&flat)
+    } else {
+        Vec::new()
+    };
+    let jsonl_src = entry_dir.join("chat.jsonl");
+    let tree_src = entry_dir.join(ENTRY_TREE_SEGMENT);
+    // BUG-20261220-013：两侧并存逐件拒绝——滞留（BUG-20261219-029）与续作
+    // （崩溃/回滚未成留下的半成品；续作同样跳过冲突检测）同核，两侧同在 =
+    // 失败之后原位有新写入，照搬会覆盖它。目录对（树 / capture）目标为空
+    // 不算并存（[`dir_both_sides`]）。
+    if stranded || resuming {
+        let both = |a: &Path, b: &Path| a.exists() && b.exists();
+        let mut names: Vec<&str> = Vec::new();
+        if both(&meta_src, &meta_dst) {
+            names.push("meta.json");
+        }
+        if dir_both_sides(&tree_src, &tree_dst) {
+            names.push(ENTRY_TREE_SEGMENT);
+        }
+        if both(&jsonl_src, &flat.log) {
+            names.push("chat.jsonl");
+        }
+        for m in &materials {
+            let src = entry_dir.join(m.name);
+            let clash = if m.is_dir {
+                dir_both_sides(&src, &m.flat)
+            } else {
+                both(&src, &m.flat)
+            };
+            if clash {
+                names.push(m.name);
+            }
+        }
+        if !names.is_empty() {
+            return Err(if stranded {
+                format!(
+                    "条目 {entry} 滞留期间原位有新写入（{} 两侧并存，无法自动合并）——\
+                     条目保留，请先备份并清空原位后重试",
+                    names.join("、")
+                )
+            } else {
+                resume_both_sides_err(entry, &names)
+            });
+        }
+    }
+
+    // title 投影（移走 meta 前抓取；续作/滞留回落目标键的——同为本条目的锚）。
+    let meta = std::fs::read_to_string(&meta_src)
         .ok()
         .and_then(|raw| serde_json::from_str::<SessionMeta>(&raw).ok())
         .or_else(|| {
-            std::fs::read_to_string(loc.meta_path(&target_key))
+            std::fs::read_to_string(&meta_dst)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<SessionMeta>(&raw).ok())
         });
@@ -1470,56 +2357,125 @@ fn trash_restore_tree_in(
         .map_err(|e| format!("恢复标记写入失败: {e}"))?;
     }
 
-    // ② meta 最先还位。
-    let meta_src = entry_dir.join("meta.json");
-    let meta_dst = loc.meta_path(&target_key);
-    move_file_retry(&meta_src, &meta_dst)?;
+    // 搬移登记 + 失败收口：已挪动的逆序回滚。全部回位 = 事务未发生，
+    // 标记一并摘除（留着会让重试跳过冲突检测）；回滚未成 = 半成品，条目
+    // 与标记保留，按同一目标重试续作。
+    let mut moves: Vec<MovedMaterial> = Vec::new();
+    let abort = |moves: &[MovedMaterial], e: String| -> String {
+        let stuck = rollback_moves(moves);
+        if stuck.is_empty() {
+            let _ = nemesis_utils::fsutil::remove_file_retry(&marker_path);
+            return e;
+        }
+        format!(
+            "{e}；回滚未成（{}）——条目与标记保留，按同一目标重试可续作",
+            stuck.join("、")
+        )
+    };
 
-    // ②-b 平面 jsonl 残留回位（删除时随条目走的定形前旧半段）：树缺
-    // chat_log.jsonl 时它是读侧可见记录（first-hit 回落平面位）必须回；
-    // 树已有 chat_log.jsonl 时回位仅是惰性残留（树内优先遮蔽，族 TTL 照
-    // 常收敛）。失败回滚 meta（锚回条目）。旧形态条目（本扩展前）无此文
-    // 件按缺席跳过。
-    let jsonl_src = entry_dir.join("chat.jsonl");
-    let jsonl_dst = loc.log_path(&target_key);
-    let jsonl_expected = jsonl_src.is_file();
-    if jsonl_expected && let Err(e) = move_file_retry(&jsonl_src, &jsonl_dst) {
-        let _ = move_file_retry(&meta_dst, &meta_src);
-        return Err(e);
+    // ② meta 最先还位（滞留条目的锚本就在原键，不搬）。
+    if meta_in_entry && let Err(e) = move_file_retry(&meta_src, &meta_dst) {
+        return Err(abort(&moves, e));
+    }
+    if meta_in_entry {
+        moves.push((meta_dst.clone(), meta_src.clone(), false));
     }
 
-    // ③ 树回位。失败回滚 meta（锚回条目 = 会话存在性恢复，无半可见窗口；
-    // 回滚失败留现场诚实 Err，续作可重试）。
-    let tree_src = entry_dir.join(ENTRY_TREE_SEGMENT);
+    // ③ 平面 jsonl 回平面公式位：树缺 chat_log.jsonl 时它是读侧可见记录
+    // （first-hit 回落平面位）必须回；树已有 chat_log.jsonl 时回位仅是惰性
+    // 残留（树内优先遮蔽，族 TTL 照常收敛）。
+    let jsonl_expected = jsonl_src.is_file();
+    if jsonl_expected && let Err(e) = move_flat_material(&jsonl_src, &flat.log, false) {
+        return Err(abort(&moves, e));
+    }
+    if jsonl_expected {
+        moves.push((flat.log.clone(), jsonl_src.clone(), false));
+    }
+
+    // ③-b 存量扁平绑定的平面材料各回平面位（条目内有才算期望——续作
+    // 已回位的 / 修复前入站滞留原位的按缺席跳过）。
+    let mut materials_expected: Vec<&FlatMaterial> = Vec::new();
+    for m in &materials {
+        let src = entry_dir.join(m.name);
+        if !src.exists() {
+            continue;
+        }
+        if let Err(e) = move_flat_material(&src, &m.flat, m.is_dir) {
+            return Err(abort(&moves, e));
+        }
+        moves.push((m.flat.clone(), src, m.is_dir));
+        materials_expected.push(m);
+    }
+
+    // ④ 树回位（父目录先建——删除时摘过壳）。
     let tree_expected = tree_src.is_dir();
     if tree_expected {
         let parent_result = tree_dst.parent().map(std::path::Path::to_path_buf);
         if let Some(parent) = parent_result
             && let Err(e) = std::fs::create_dir_all(&parent)
         {
-            let _ = move_file_retry(&meta_dst, &meta_src);
-            return Err(format!("树落点父目录创建失败（{}）: {e}", parent.display()));
+            return Err(abort(
+                &moves,
+                format!("树落点父目录创建失败（{}）: {e}", parent.display()),
+            ));
+        }
+        // 空壳目标目录先摘（两侧并存核验放行的那一种；常规路径冲突检测
+        // 已保证树位不在场，此处恒为 no-op）。
+        if let Err(e) = clear_empty_dir(&tree_dst) {
+            return Err(abort(&moves, e));
         }
         if let Err(e) = move_dir_retry(&tree_src, &tree_dst) {
-            let _ = move_file_retry(&meta_dst, &meta_src);
-            return Err(e);
+            return Err(abort(&moves, e));
+        }
+        moves.push((tree_dst.clone(), tree_src.clone(), true));
+    }
+
+    // ⑤ 完整性验证（期望集纪律）+ 条目内零材料守卫（⑥ 整目录删除前的
+    // 最后闸：条目里还剩任何材料就不许删）。
+    let mut missing: Vec<String> = Vec::new();
+    if !meta_dst.is_file() {
+        missing.push("meta.json".to_string());
+    }
+    if jsonl_expected && !flat.log.is_file() {
+        missing.push("chat.jsonl".to_string());
+    }
+    for m in &materials_expected {
+        if !m.flat.exists() {
+            missing.push(m.name.to_string());
         }
     }
-
-    // ④ 完整性验证（期望集纪律）。
-    if !meta_dst.is_file() {
-        return Err("恢复完成性校验失败: meta.json 未落到目标位置（条目保留，可重试）".to_string());
-    }
-    if jsonl_expected && !jsonl_dst.is_file() {
-        return Err(
-            "恢复完成性校验失败: chat.jsonl 未落到目标位置（条目保留，可重试）".to_string(),
-        );
-    }
     if tree_expected && !tree_dst.is_dir() {
-        return Err("恢复完成性校验失败: home 树未落到目标位置（条目保留，可重试）".to_string());
+        missing.push("home 树".to_string());
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "恢复完成性校验失败: {} 未落到目标位置（条目保留，可重试）",
+            missing.join(" / ")
+        ));
+    }
+    let mut leftover: Vec<&str> = Vec::new();
+    for (name, p) in [
+        ("meta.json", &meta_src),
+        ("chat.jsonl", &jsonl_src),
+        (ENTRY_TREE_SEGMENT, &tree_src),
+    ] {
+        if p.exists() {
+            leftover.push(name);
+        }
+    }
+    for m in &materials {
+        if entry_dir.join(m.name).exists() {
+            leftover.push(m.name);
+        }
+    }
+    if !leftover.is_empty() {
+        return Err(format!(
+            "回收站条目内仍有材料未回位（{}）——条目保留，可重试",
+            leftover.join("、")
+        ));
     }
 
-    // ⑤ 删条目（标记随之消失，此后同键再删是全新事务）。
+    // ⑥ 删条目（标记随之消失，此后同键再删是全新事务）。
     nemesis_utils::fsutil::remove_dir_all_retry(&entry_dir)
         .map_err(|e| format!("清理回收站条目失败: {e}"))?;
 
@@ -1559,9 +2515,7 @@ pub fn trash_purge_in(loc: &TrashLocations, entry: &str) -> Result<(), String> {
     // sid。目标键已有在世会话（jsonl/meta 在场，与 trash_restore 冲突检测
     // 同判据）= live todo 归属复用后的**新会话**，purge 旧条目不得清它；
     // 键无在世会话 = 旧纪元孤儿残留，照旧收口。
-    let manifest = std::fs::read_to_string(entry_dir.join("trash.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<TrashManifest>(&raw).ok());
+    let manifest = read_manifest(&entry_dir);
     if let Some(m) = &manifest {
         let original_key = &m.original_session_key;
         // 读位零副作用谓词（log_path 定形副作用病根同族：误用会给自己
@@ -1581,6 +2535,44 @@ pub fn trash_purge_in(loc: &TrashLocations, entry: &str) -> Result<(), String> {
                 &crate::r#loop::session_error_recorder::dir_for(&loc.workspace),
                 original_key,
             );
+            // BUG-20261219-028：存量扁平绑定的整树条目——修复前入站的条目
+            // 平面材料滞留原位（修复后随条目进站，原位为空 = 逐件幂等跳
+            // 过）。purge = 硬删归零，滞留的平面材料一并清；失败 = 诚实
+            // Err（条目保留可重试），不删条目装成功。
+            //
+            // BUG-20261219-030：四族侧车同归本臂（修复前入站的条目四族滞留
+            // 原位；修复后 wip/replay 在条目内随条目目录删除、A3 已在软删
+            // 时作废，原位为空 = 幂等跳过）。归属判定与两臂的搬移面对齐：
+            // 平面条目 + 存量扁平绑定的整树条目认领全局平面位；typed 条目
+            // 不认领（平面位不属它）。A3 best-effort 只 warn（无投递承诺，
+            // 残留交 sweeper 兜底）；wip/replay 失败 = 诚实 Err。
+            let flat = loc.flat_positions(original_key);
+            if !m.tree || m.home_type.is_none() {
+                for (path, e) in chat_log::void_a3_at(&flat.iqueue, &flat.notices) {
+                    tracing::warn!(
+                        "[chat_trash] Failed to void A3 sidecar {}: {}",
+                        path.display(),
+                        e
+                    );
+                }
+            }
+            if m.tree && m.home_type.is_none() {
+                for mat in flat_materials(&flat) {
+                    let r = if mat.is_dir {
+                        nemesis_utils::fsutil::remove_dir_all_retry(&mat.flat)
+                    } else {
+                        nemesis_utils::fsutil::remove_file_retry(&mat.flat)
+                    };
+                    r.map_err(|e| {
+                        format!("清理滞留平面材料失败（{}，条目保留可重试）: {e}", mat.name)
+                    })?;
+                }
+            } else if !m.tree {
+                for (name, path) in [("wip.jsonl", &flat.wip), ("replay.jsonl", &flat.replay)] {
+                    nemesis_utils::fsutil::remove_file_retry(path)
+                        .map_err(|e| format!("清理滞留侧车失败（{name}，条目保留可重试）: {e}"))?;
+                }
+            }
         }
     }
     nemesis_utils::fsutil::remove_dir_all_retry(&entry_dir)

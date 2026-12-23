@@ -787,7 +787,7 @@ pub(super) async fn review_amendment_order(
                         ripple_note
                     ),
                 )?;
-                restore_source_and_redispatch(
+                let restored = restore_source_and_redispatch(
                     deps,
                     &mut ledger,
                     &source,
@@ -796,26 +796,42 @@ pub(super) async fn review_amendment_order(
                     false,
                     node_id,
                 )?;
-                record_auto_decide(
-                    deps,
-                    source.id,
-                    "challenge_amendment_applied",
-                    "PASS",
-                    serde_json::json!({
-                        "order": order.number,
-                        "chain_seq": chain.seq,
-                        "rounds": chain.rounds,
-                        "files": applied.files.len(),
-                        "issues": applied.issues.len(),
-                    }),
-                );
-                info!(
-                    "[BoardReview] 修订单 {} 修订生效（工件 {} 件 / 单据 {} 件），源单 {} 恢复重派",
-                    order.number,
-                    applied.files.len(),
-                    applied.issues.len(),
-                    source.number
-                );
+                if restored {
+                    record_auto_decide(
+                        deps,
+                        source.id,
+                        "challenge_amendment_applied",
+                        "PASS",
+                        serde_json::json!({
+                            "order": order.number,
+                            "chain_seq": chain.seq,
+                            "rounds": chain.rounds,
+                            "files": applied.files.len(),
+                            "issues": applied.issues.len(),
+                        }),
+                    );
+                    info!(
+                        "[BoardReview] 修订单 {} 修订生效（工件 {} 件 / 单据 {} 件），源单 {} 恢复重派",
+                        order.number,
+                        applied.files.len(),
+                        applied.issues.len(),
+                        source.number
+                    );
+                } else {
+                    // 预算闸拦下恢复重派：级联无下一拍——裁决梯子收口
+                    // （总监前置 → 同方去重/轮次烧尽 → 原臂档案停车）。
+                    amendment_recovery_budget_exhausted(
+                        deps,
+                        &source,
+                        &order,
+                        chain.seq,
+                        false,
+                        cfg.max_redispatch,
+                        node_id,
+                        &human_mention,
+                    )
+                    .await;
+                }
             }
             None => {
                 // 复现失败申报成立：挑战被否证——单据保持原样，源单恢复重派。
@@ -834,7 +850,7 @@ pub(super) async fn review_amendment_order(
                     node_id,
                     "✅ 复现失败申报成立：挑战被否证（受质疑矛盾不成立）——单据保持原样，源单恢复派发。",
                 )?;
-                restore_source_and_redispatch(
+                let restored = restore_source_and_redispatch(
                     deps,
                     &mut ledger,
                     &source,
@@ -843,21 +859,37 @@ pub(super) async fn review_amendment_order(
                     true,
                     node_id,
                 )?;
-                record_auto_decide(
-                    deps,
-                    source.id,
-                    "challenge_refuted",
-                    "PASS",
-                    serde_json::json!({
-                        "order": order.number,
-                        "chain_seq": chain.seq,
-                        "rounds": chain.rounds,
-                    }),
-                );
-                info!(
-                    "[BoardReview] 修订单 {} 复现失败申报成立，挑战被否证：源单 {} 恢复重派",
-                    order.number, source.number
-                );
+                if restored {
+                    record_auto_decide(
+                        deps,
+                        source.id,
+                        "challenge_refuted",
+                        "PASS",
+                        serde_json::json!({
+                            "order": order.number,
+                            "chain_seq": chain.seq,
+                            "rounds": chain.rounds,
+                        }),
+                    );
+                    info!(
+                        "[BoardReview] 修订单 {} 复现失败申报成立，挑战被否证：源单 {} 恢复重派",
+                        order.number, source.number
+                    );
+                } else {
+                    // 预算闸拦下恢复重派：级联无下一拍——裁决梯子收口
+                    // （总监前置 → 同方去重/轮次烧尽 → 原臂档案停车）。
+                    amendment_recovery_budget_exhausted(
+                        deps,
+                        &source,
+                        &order,
+                        chain.seq,
+                        true,
+                        cfg.max_redispatch,
+                        node_id,
+                        &human_mention,
+                    )
+                    .await;
+                }
             }
         },
         nemesis_board::ReviewVerdict::Fail => {
@@ -1632,7 +1664,10 @@ async fn replan_arm(
             "修订包影响面 {impact_scope} 单 ≥ replan_min_scope={replan_min_scope}，多环节矛盾判定为计划结构错——逐环修订治不了结构性问题：人工核查修订链（拒绝链全程留板：修订单 {} 已取消、拒因评论在案）后修订需求再重派/复评",
             order.number
         ),
-        resume_entry: "issue.dispatch（修订后重派）/ review.retrigger（number=NB-x）复评".into(),
+        // BUG-20261219-005：本现场 retrigger 是死路（order Cancelled /
+        // source Blocked），人工通道只指 issue.dispatch（解挂臂可派）。
+        resume_entry:
+            "issue.dispatch（修订后重派；挑战终局停车单有专设解挂臂，Blocked 可直接派发）".into(),
         environment: super::last_dispatch_env(&dispatches),
         attempted: vec![serde_json::json!({
             "action": "challenge",
@@ -1860,8 +1895,7 @@ async fn reject_round(
                         super::SelfhealPending {
                             kind: "上溯产品·修订单建单失败",
                             hint: format!(
-                                "架构修订链烧尽（{consumed}/{max_rounds}），应上溯产品但产品修订单建单失败：{e}。重放/复评自动重入（review.retrigger number={}）。",
-                                source.number
+                                "架构修订链烧尽（{consumed}/{max_rounds}），应上溯产品但产品修订单建单失败：{e}。网关重启启动重放自动重入（BUG-20261219-005：source Blocked，retrigger 仅 in_review 可用）。"
                             ),
                             mail_key: "board_upgrade",
                         },
@@ -1975,6 +2009,10 @@ async fn reject_round(
 /// 源单恢复重派（链 settled 臂：修订生效 或 挑战被否证）。Blocked→Todo→
 /// dispatch 单一入口（原 worker 定向）；重派失败 = 诚实留痕人工兜底（链
 /// 照常 settled——修订/否证事实已成立，派发是执行层事务）。
+/// 恢复重派预算闸（BUG-20261219-003）：返回 `Ok(true)`=已恢复重派（旧
+/// 语义）；`Ok(false)`=源单漏斗重派预算已耗尽、自动恢复重派被拦下——源单
+/// 保持 Blocked 挂起，链照常 settled（只拦「派」这个动作）。调用方据
+/// false 走裁决梯子收口（amendment_recovery_budget_exhausted）。
 fn restore_source_and_redispatch(
     deps: &BoardReviewDeps,
     ledger: &mut nemesis_board::ChallengeChainLedger,
@@ -1983,8 +2021,46 @@ fn restore_source_and_redispatch(
     chain_seq: u32,
     refuted: bool,
     node_id: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let store = deps.store.as_ref();
+    // 预算闸：耗尽后第 N+1 派必然在下一轮 FAIL 评审重入决策表终局（总监
+    // 轮次烧尽 → in_review 停车），把「修订链收口等人（blocked）」的设计
+    // 终态冲成级联中继态。round 口径与 decide_review_action 同源（派发行
+    // 数 −1）。
+    let cfg = load_board_flags(&deps.home)?;
+    let round = store.list_dispatches(source.id)?.len().saturating_sub(1);
+    if !cfg.unlimited_mode && round >= cfg.max_redispatch as usize {
+        ledger.close_chain(source.id, "settled");
+        maybe_close_challenge_gate(deps, ledger, source, node_id);
+        let head = if refuted {
+            format!(
+                "✅ 挑战被否证（复现失败申报成立）：单据保持原样（修订单 {}）",
+                order.number
+            )
+        } else {
+            format!(
+                "✅ 修订已生效（修订单 {}）：单据已按修订包更新",
+                order.number
+            )
+        };
+        let _ = post_review_comment(
+            store,
+            source.id,
+            node_id,
+            // BUG-20261219-005：本现场 review.retrigger 是死路（order 已
+            // Done / source Blocked，仅 in_review 可重触发）——人工通道只
+            // 指 issue.dispatch（挑战终局停车单有专设解挂臂）。
+            &format!(
+                "{head}；⏸ 恢复重派被预算闸拦下：源单重派预算已耗尽（{round}/{} 次）——自动恢复重派不再执行，本单保持挂起等人裁决。人工通道：issue.dispatch（人工裁决后重派；挑战终局停车单有专设解挂臂，Blocked 可直接派发）。",
+                cfg.max_redispatch
+            ),
+        );
+        info!(
+            "[BoardReview] 挑战链 settled（源单 {} R{chain_seq}）：恢复重派被预算闸拦下（round={round}/max={}），保持挂起",
+            source.number, cfg.max_redispatch
+        );
+        return Ok(false);
+    }
     store.transition_issue(source.id, IssueStatus::Todo, &Actor::system("board-review"))?;
     let target = store
         .list_dispatches(source.id)?
@@ -2049,7 +2125,105 @@ fn restore_source_and_redispatch(
         "[BoardReview] 挑战链 settled（源单 {} R{chain_seq}）：恢复重派 {target}",
         source.number
     );
-    Ok(())
+    Ok(true)
+}
+
+/// 恢复重派预算闸拦下后的收口（BUG-20261219-003，否证/生效两臂共用）：
+/// 级联没有下一拍——走决策表终局同款裁决梯子（总监前置：可另开方向一次；
+/// 同方去重 / 轮次烧尽 → 原臂档案停车 🎩，与 FAIL 重派预算耗尽同一
+/// stop_kind = redispatch_budget）。事实基座（恢复被拦的诚实评论）已由
+/// restore_source_and_redispatch 落单，此处只做裁决与审计。
+#[allow(clippy::too_many_arguments)]
+async fn amendment_recovery_budget_exhausted(
+    deps: &BoardReviewDeps,
+    source: &nemesis_board::Issue,
+    order: &nemesis_board::Issue,
+    chain_seq: u32,
+    refuted: bool,
+    max_redispatch: u32,
+    node_id: &str,
+    human_mention: &str,
+) {
+    let store = deps.store.as_ref();
+    let fact = if refuted {
+        "复现失败申报成立（挑战被否证）"
+    } else {
+        "修订已生效"
+    };
+    let dispatches = store.list_dispatches(source.id).unwrap_or_default();
+    let arm_spec = nemesis_board::handoff::HandoffSpec {
+        stop_kind: "redispatch_budget",
+        suggested_action: "manual_check",
+        hint: format!(
+            "修订单 {} {fact}——源单重派预算已耗尽（{max_redispatch} 次），自动恢复重派被预算闸拦下：人工核查修订事实与最新差距后复评或重派",
+            order.number
+        ),
+        // BUG-20261219-005：本现场 retrigger 是死路（order Done / source
+        // Blocked，仅 in_review 可重触发），人工通道只指 issue.dispatch。
+        resume_entry:
+            "issue.dispatch（人工裁决后重派；挑战终局停车单有专设解挂臂，Blocked 可直接派发）"
+                .into(),
+        environment: super::last_dispatch_env(&dispatches),
+        attempted: vec![serde_json::json!({
+            "action": "challenge_chain",
+            "result": format!(
+                "修订单 {} 链 R{chain_seq} settled（{fact}），恢复重派被预算闸拦下（源单重派预算 {} 次已耗尽）",
+                order.number, max_redispatch
+            ),
+        })],
+    };
+    match adjudicate_or_park(
+        deps,
+        source,
+        resolve_issue_review_loop(deps, source).as_ref(),
+        &format!(
+            "挑战链恢复重派被预算闸拦下（修订单 {} {fact}，源单重派预算 {max_redispatch} 次已耗尽）——恢复动作不再自动执行，请读档案裁决最新差距归因（诊断证据/解决方案/验收判据）。",
+            order.number
+        ),
+        &Actor::agent(node_id),
+        human_mention,
+        Some(arm_spec),
+    )
+    .await
+    {
+        AdjudicatedExit::RemedyDispatched { attribution, note } => {
+            record_auto_decide(
+                deps,
+                source.id,
+                "director_dispatch",
+                "PASS",
+                serde_json::json!({
+                    "trigger_arm": "challenge_recovery_budget",
+                    "order": order.number,
+                    "chain_seq": chain_seq,
+                    "refuted": refuted,
+                    "attribution": attribution,
+                    "note": note,
+                }),
+            );
+        }
+        AdjudicatedExit::Parked => {
+            // 穷尽停车补记原臂审计行（修订链恢复预算闸语义）。
+            record_auto_decide(
+                deps,
+                source.id,
+                "escalate_human",
+                "PASS",
+                serde_json::json!({
+                    "trigger_arm": "challenge_recovery_budget",
+                    "order": order.number,
+                    "chain_seq": chain_seq,
+                    "refuted": refuted,
+                }),
+            );
+        }
+        // S 类挂起不落牌不落档案（恢复链自动重入）。
+        AdjudicatedExit::PendingSelfheal => {}
+    }
+    warn!(
+        "[BoardReview] 修订单 {} {fact}，源单 {} 恢复重派被预算闸拦下（R{chain_seq}）：总监前置收口",
+        order.number, source.number
+    );
 }
 
 // ---------------------------------------------------------------------------

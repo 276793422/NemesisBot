@@ -382,6 +382,129 @@ async fn ranged_download_errors_on_body_stall_instead_of_hanging() {
     assert_stall_timeouts(err, started.elapsed());
 }
 
+// ---------------------------------------------------------------------------
+// BUG-20261219-004 横向同族：实收兜底帽 / 分块实收超发拦截。
+// 修复前两路都只靠事后对账。桩形态注记：Content-Length 分帧下超发对客户端
+// 不可见（hyper 按声明长度截断）——敌意超发必须走无长度声明形态
+// （Transfer-Encoding: chunked）才能把超限字节送进读循环。
+// ---------------------------------------------------------------------------
+
+/// HEAD 诚实（Content-Length 1024、无 Accept-Ranges → 单线回落），GET 用
+/// chunked 无长度声明实发 64KiB（> 测试帽）——HEAD 声明与 GET 实发分裂的
+/// 说谎形态。
+async fn serve_over_cap() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let req = String::from_utf8_lossy(&buf);
+                if req.starts_with("HEAD") {
+                    let head =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(head).await;
+                    return;
+                }
+                // GET：chunked 两个 32KiB 块 + 终止块（首块即越过 16KiB 帽）。
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await;
+                for _ in 0..2 {
+                    let _ = s.write_all(b"8000\r\n").await;
+                    let _ = s.write_all(&[0xABu8; 32768]).await;
+                    let _ = s.write_all(b"\r\n").await;
+                }
+                let _ = s.write_all(b"0\r\n\r\n").await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn single_line_download_over_cap_intercepted() {
+    let base = serve_over_cap().await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("qemu.7z");
+    let url = format!("{base}/qemu.7z");
+    let err = ranged_download_capped(&url, &dest, 1, 16 * 1024)
+        .await
+        .expect_err("实收超帽必须拦截而非全量落盘后事后对账");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("实收超帽"),
+        "须是实收兜底帽拦截而非其它: {msg}"
+    );
+}
+
+/// HEAD 诚实（Content-Length 4096 + Accept-Ranges: bytes → 并行路径），分块
+/// GET 回 206 + chunked（无 Content-Length）实发 2×want（超发现场）。
+async fn serve_chunk_over_delivery() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let req = String::from_utf8_lossy(&buf);
+                if req.starts_with("HEAD") {
+                    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+                    let _ = s.write_all(head).await;
+                    return;
+                }
+                let range = req
+                    .lines()
+                    .find(|l| l.to_lowercase().starts_with("range:"))
+                    .and_then(|l| l.split(':').nth(1))
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let spec = range.strip_prefix("bytes=").unwrap_or("");
+                let Some((a, b)) = spec.split_once('-') else {
+                    return;
+                };
+                let start: u64 = a.trim().parse().unwrap_or(0);
+                let end: u64 = b.trim().parse().unwrap_or(0);
+                let want = (end - start + 1) as usize;
+                let over = want * 2;
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/4096\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                );
+                if s.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                let chunk_head = format!("{over:x}\r\n");
+                let _ = s.write_all(chunk_head.as_bytes()).await;
+                let _ = s.write_all(&vec![0xCDu8; over]).await;
+                let _ = s.write_all(b"\r\n0\r\n\r\n").await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn chunk_over_delivery_intercepted() {
+    let base = serve_chunk_over_delivery().await;
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("qemu.7z");
+    let url = format!("{base}/qemu.7z");
+    let err = ranged_download_capped(&url, &dest, 2, 64 * 1024)
+        .await
+        .expect_err("分块实收超发必须越界拦截而非全量落盘后事后对账");
+    let msg = format!("{err:#}");
+    assert!(msg.contains("实收超发"), "须是分块超发拦截而非其它: {msg}");
+}
+
 // ---：钉值诊断预览必须字符安全 ---
 
 #[test]

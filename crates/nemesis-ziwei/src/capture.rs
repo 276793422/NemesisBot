@@ -56,11 +56,21 @@ impl CaptureStore {
                 serde_json::Value::String(chrono::Utc::now().to_rfc3339()),
             );
         }
+        // 逐条撕裂尾修复撤除（BUG-20261222-019，chat_log BUG-20261222-012
+        // 同判据）：CaptureStore 是 Arc 共享的无锁多写者（scheduler 定时
+        // 捕获与 session 操作并发 append 同一 profile 文件），补尾的探测+写
+        // 与他写者 write_all 半途不可区分，补出的 `\n` 劈行。崩溃残留尾行
+        // 由读端逐行隔离兜底（read_recent 坏行只损失自身）。整行（含换行）
+        // 单次 write_all——`writeln!` 两段写并发插段粘行（receipt 016 同款）。
         let mut f = std::fs::OpenOptions::new()
+            .read(true)
             .create(true)
             .append(true)
             .open(&path)?;
-        writeln!(f, "{record}")?;
+        let record_line = record.to_string();
+        let mut buf = record_line;
+        buf.push('\n');
+        f.write_all(buf.as_bytes())?;
         Ok(())
     }
 
@@ -75,7 +85,11 @@ impl CaptureStore {
         };
         let mut recent: std::collections::VecDeque<serde_json::Value> =
             std::collections::VecDeque::with_capacity(limit.min(1024));
-        for l in BufReader::new(f).lines().map_while(|l| l.ok()) {
+        for l in BufReader::new(f).lines() {
+            // 逐行隔离（BUG-20261222-006）：坏 UTF-8 行只损失自身——旧
+            // `map_while(|l| l.ok())` 在首个坏行处停转，坏行之后的全部
+            // 记录从「最近捕获」视图静默消失（BUG-20261121-058② 同根因）。
+            let Ok(l) = l else { continue };
             if limit == 0 {
                 break; // 旧形态 limit=0 返回空，语义不变
             }

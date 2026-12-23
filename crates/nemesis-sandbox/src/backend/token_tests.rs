@@ -871,6 +871,43 @@ fn restricted_token_exec_tool_shape_spawn() {
     );
 }
 
+/// BUG-20261223-023：树外探针目录空格整形。绝对路径内嵌 `cmd /C` 命令串
+/// 在带空格目录下被重定向撕裂（目标截到首个空格、余段并入 echo 输出——
+/// 实证 stray 文件 `log/r6498`），引号形态被 MSVC 转义 + cmd 二次解析撕毁
+/// （syntax error）；带空格时改用 8.3 短名拼写（无空格）保命令串可解析，
+/// 断言钉住的是声明的目标而非错位 stray。短名解析失败或仍含空格（卷禁用
+/// 8dot3 / 目录不存在）→ None = 该臂诚实跳过（eprintln 注记，不静默）。
+fn outside_probe_dir(raw: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !raw.is_dir() {
+        eprintln!("[outside-probe] 跳过（目录不存在）: {raw:?}");
+        return None;
+    }
+    if !raw.to_string_lossy().contains(' ') {
+        return Some(raw.to_path_buf());
+    }
+    let script = format!(
+        "(New-Object -ComObject Scripting.FileSystemObject).GetFolder('{}').ShortPath",
+        raw.display()
+    );
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(out) = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        eprintln!("[outside-probe] 跳过（短名解析 spawn 失败）: {raw:?}");
+        return None;
+    };
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() && !s.is_empty() && !s.contains(' ') {
+        Some(std::path::PathBuf::from(s))
+    } else {
+        eprintln!("[outside-probe] 跳过（短名解析失败或仍含空格）: raw={raw:?} got={s:?}");
+        None
+    }
+}
+
 /// 树外写语义对照观测：真进程验收抓出「cmd 重定向写树外成功」
 /// （fence 的 std::fs::write 树外被拒与生产 exec 的 cmd 重定向行为相矛盾）。
 /// 本测试在**同一受限进程**内跑 cmd 重定向写树外，把 status/落盘/cmd_stderr
@@ -886,10 +923,14 @@ fn restricted_token_cmd_outside_redirect_observation() {
     // 首跑实证：%TEMP% 下 cmd 重定向被拒（exit 1），但生产
     // exec 里 cmd 写 C:\AI\NemesisBot_Rust\target\ 成功——目录位置变量
     // 的对照观测。
-    for outside in [
+    for raw_outside in [
         std::env::temp_dir(),
         std::path::PathBuf::from("C:\\AI\\NemesisBot_Rust\\target"),
     ] {
+        // BUG-20261223-023：空格目录整形为 8.3 短名（None = 诚实跳过该臂）。
+        let Some(outside) = outside_probe_dir(&raw_outside) else {
+            continue;
+        };
         let sid = derive_workspace_sid(ws.path()).unwrap();
         ensure_grant_ace_tree(ws.path(), &sid, 10_000).unwrap();
         let token = create_write_restricted_token(&sid).unwrap();
@@ -1046,10 +1087,14 @@ fn restricted_token_minimal_restricting_set_probe() {
             .1,
     )
     .expect("wl-minus-au 铸造");
-    for outside in [
+    for raw_outside in [
         std::env::temp_dir(),
         std::path::PathBuf::from("C:\\AI\\NemesisBot_Rust\\target"),
     ] {
+        // BUG-20261223-023：空格目录整形为 8.3 短名（None = 诚实跳过该臂）。
+        let Some(outside) = outside_probe_dir(&raw_outside) else {
+            continue;
+        };
         let target = outside.join("violated_by_cmd.txt");
         let _ = std::fs::remove_file(&target);
         let outcome = spawn_child_mode(

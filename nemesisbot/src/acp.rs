@@ -486,22 +486,20 @@ impl nemesis_security::auditor::ApprovalManager for AcpApprovalManager {
             }
         }
         Ok(match outcome {
-            PermissionOutcome::Allowed => nemesis_security::auditor::ApprovalVerdict {
-                approved: true,
-                note: None,
-            },
-            PermissionOutcome::Denied => nemesis_security::auditor::ApprovalVerdict {
-                approved: false,
-                note: Some("user rejected via editor (ACP)".to_string()),
-            },
+            PermissionOutcome::Allowed => nemesis_security::auditor::ApprovalVerdict::approved(),
+            // BUG-20261221-022：「user rejected」语义由 auditor 侧统一注入
+            // （来源分流）——note 不再自述，避免链上双重前缀
+            // （"user rejected: user rejected via editor (ACP)"）。
+            PermissionOutcome::Denied => nemesis_security::auditor::ApprovalVerdict::denied(),
             // BUG-20261210-004：超时/断连/不可解析归因「未获用户裁决」，
             // 不伪造「user rejected」——对齐 web/channel 桥的 timed out 话术。
-            PermissionOutcome::FailClosed => nemesis_security::auditor::ApprovalVerdict {
-                approved: false,
-                note: Some(format!(
+            // BUG-20261221-022：denied_system——fail-closed 是系统裁决，
+            // 审计链如实归因（不再被一刀切拼成「user rejected: …」）。
+            PermissionOutcome::FailClosed => {
+                nemesis_security::auditor::ApprovalVerdict::denied_system(format!(
                     "no user decision from editor within {timeout_secs}s budget (fail-closed)"
-                )),
-            },
+                ))
+            }
         })
     }
 }

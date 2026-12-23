@@ -670,7 +670,7 @@ async fn main() -> Result<()> {
         println!("  套件:      安全测评（{suite_label}）");
     }
 
-    let ws = TestWorkspace::new()?;
+    let ws = TestWorkspace::new_suite_level()?;
     println!("  Workspace: {}", ws.path().display());
 
     // ---- 环境清理 + 装配 ----

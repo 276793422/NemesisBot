@@ -308,6 +308,15 @@ describe('ProjectPanel（项目）', () => {
               issue_status: 'backlog',
               overdue: false,
             },
+            {
+              // BUG-20261220-009：delivery_accept 独立里程碑点（不再落 spec
+              // slot 折叠成第二个「规格」）。
+              touchpoint: { id: 13, issue_id: 21, project_id: 7, kind: 'delivery_accept', status: 'pending', deadline_ms: 0, payload: '{}', human_input: null, veto_rounds: 0 },
+              issue_number: 'NB-1',
+              issue_title: '需求开发项目',
+              issue_status: 'backlog',
+              overdue: false,
+            },
           ],
         })
       return Promise.resolve({})
@@ -319,6 +328,10 @@ describe('ProjectPanel（项目）', () => {
     const dots = w2.findAll('[data-test="milestone-strip"] .ms-dot').map((b) => b.text())
     expect(dots.some((t) => t.includes('方案'))).toBe(true)
     expect(dots.some((t) => t.includes('规格'))).toBe(true)
+    // BUG-20261220-009：delivery_accept 独立「验收」点；规格点仍恰好一个
+    //（此前 delivery_accept 折进 spec slot：验收点缺席 + 规格点被覆盖）。
+    expect(dots.some((t) => t.includes('验收'))).toBe(true)
+    expect(dots.filter((t) => t.includes('规格'))).toHaveLength(1)
     // 拍板八步步骤条：8 个环节逐个可见（瞬时环节也占位）；当前环节高亮、
     // 已过环节 ✓、未到环节灰。phase=pending_confirm（步骤 2 中）→ 1 过 2 现 3-8 未到。
     const chips = w2.findAll('[data-test="reqdev-steps"] .rs-chip').map((c) => ({
@@ -356,6 +369,9 @@ describe('ProjectPanel（项目）', () => {
     })
     const w = mount(ProjectPanel)
     await flushPromises()
+    // BUG-20261220-009：人工收口态主徽标如实「已完成」，不按半途 phase
+    // 假亮「推进中」（跳过细节由步骤条承担）。
+    expect(w.find('[data-test="project-status-badge"]').text()).toBe('已完成')
     const chips = w.findAll('[data-test="reqdev-steps"] .rs-chip').map((c) => c.classes())
     for (let i = 0; i < 4; i++) expect(chips[i]).toContain('rs-passed')
     expect(chips[4]).toContain('rs-current')

@@ -8,6 +8,27 @@ use super::*;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
+#[test]
+fn read_forge_judge_model_tolerates_bom_prefixed_config() {
+    // BUG-20261221-028 回归锁：BOM 前缀 config.forge.json 的 judge_model
+    // 必须被读到（裸读时代 → None → judge lane 静默落 small 链）。
+    let dir = tempfile::TempDir::new().unwrap();
+    let cfg_dir = dir.path().join("config");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let path = cfg_dir.join("config.forge.json");
+    std::fs::write(
+        &path,
+        format!("\u{feff}{}", r#"{"test":{"judge_model":"judge-alias"}}"#),
+    )
+    .unwrap();
+    let m = read_forge_judge_model(dir.path());
+    assert_eq!(
+        m.as_deref(),
+        Some("judge-alias"),
+        "BOM 前缀文件的 judge_model 必须可读"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 纯函数
 // ---------------------------------------------------------------------------

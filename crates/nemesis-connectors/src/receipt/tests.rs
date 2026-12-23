@@ -199,3 +199,28 @@ fn b386_concurrent_receipt_appends_never_tear() {
         );
     }
 }
+
+/// BUG-20261222-019：写侧不逐条补尾（BUG-20261222-012 同判据——多写者
+/// 热路径补尾竞态），崩溃残留尾行使其后第一条 append 粘行：该物理行
+/// parse 失败由读端 lossy+逐行隔离丢弃（只损失粘住的一条），其余回执
+/// 全部完好。
+#[test]
+fn torn_tail_glue_loss_is_bounded_to_one_receipt() {
+    let ws = tmpws();
+    append_receipt(ws.path(), &sample_receipt(1, "github")).unwrap();
+    let torn_path = receipts_dir(ws.path()).join(day_file_name(chrono::Utc::now().date_naive()));
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&torn_path)
+            .unwrap();
+        f.write_all(&[0xE5]).unwrap();
+    }
+    append_receipt(ws.path(), &sample_receipt(2, "github")).unwrap();
+    append_receipt(ws.path(), &sample_receipt(3, "github")).unwrap();
+    let rows = list_receipts(ws.path(), 10, None).unwrap();
+    assert_eq!(rows.len(), 2, "粘行只损失粘住的一条，其余回执完好");
+    assert_eq!(rows[0].receipt_id, sample_receipt(3, "github").receipt_id);
+    assert_eq!(rows[1].receipt_id, sample_receipt(1, "github").receipt_id);
+}

@@ -190,12 +190,13 @@ if "%SKIP_ZIWEI%"=="1" (
     echo   Ziwei payload skipped ^(--skip-ziwei^)
     goto step25
 )
+REM BUG-20261212-053: dump rustup targets to a temp file once - bare
+REM `rustup | findstr` pipes kill the whole script when rustup is missing.
+REM BUG-20261219-007: dump sits OUTSIDE the if-exist block - %ZW_TARGETS%
+REM expands at parse time inside a block, before the set executes.
+set "ZW_TARGETS=%TEMP%\nb-zw-rustup-targets-%RANDOM%.tmp"
+rustup target list --installed 2>nul > "%ZW_TARGETS%"
 if exist "plugins\ziwei-agent-dll\Cargo.toml" (
-    REM BUG-20261212-053: bare `rustup | findstr` pipes kill the whole script
-    REM (rc 255) when rustup is missing on current Windows builds - dump once,
-    REM findstr the file below.
-    set "ZW_TARGETS=%TEMP%\nb-zw-rustup-targets-%RANDOM%.tmp"
-    rustup target list --installed 2>nul > "%ZW_TARGETS%"
     echo   Building ziwei payload ^(x64^)...
     pushd plugins\ziwei-agent-dll
     set CARGO_TARGET_DIR=target
@@ -220,6 +221,7 @@ if exist "plugins\ziwei-agent-dll\Cargo.toml" (
     echo   OK ziwei x64 payload built
 ) else (
     echo   SKIP plugins\ziwei-agent-dll\Cargo.toml not found
+    del /q "%ZW_TARGETS%" 2>nul
     goto step25
 )
 :ziwei_x86

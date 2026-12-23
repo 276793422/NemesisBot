@@ -13,13 +13,17 @@
  * 收进 hover 显现的「⋯」菜单（替代旧的 6 个常驻按钮）；项目行菜单含
  * 打开目录（projects.open_dir，后端只放行注册表已知路径）。
  *
+ * 2026-12-20：「⋯」菜单浮层化 + 图标规整（根因与验收数字见交付报告）——
+ * 菜单 Teleport 到 body 固定定位（旧实现挂在滚动列表的行内：底部行被裁、
+ * 暂停/已移除行被邻行盖住），菜单项数据驱动 + 固定 16px 图标位。
+ *
  * L6++（2026-09-08）：对话/项目双分组。分组纯视图属性（会话行渲染与
  * 交互逻辑单源复用，组只是聚合键）：对话组=无 projectId；项目组=按
  * projectId 聚合；孤儿组=projectId 在注册表已不存在的会话 → 隐式
  * 「已移除」灰组（纯前端派生，零后端状态：可浏览/可删，不可新建——
  * 发送由后端诚实报错）。归属不可变投影：会话行没有「移动到别的项目」操作。
  */
-import { onMounted, onUnmounted, computed, ref } from 'vue'
+import { onMounted, onUnmounted, computed, nextTick, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useSessionStore } from '../stores/session'
 import { useChatStore } from '../stores/chat'
@@ -33,6 +37,7 @@ import { useBrowserPanel } from '../composables/useBrowserPanel'
 // SB（2026-09-17）：订阅 `session.created`（会话 jsonl 首行落盘）→ force
 // 刷新列表——修「零会话发消息隐式创建的会话不进侧栏，须手动刷新」。
 import { on as onSSE, off as offSSE } from '../composables/useSSE'
+import { MENU_ICON } from '../utils/sessionMenu'
 // M5 (2026-09-05): 会话用量小字（sessions.list 回填的 tokens/cost）——
 // 格式化与 ChatPanel 常驻条共用同一 helper。
 import { fmtUsageLine as usage } from '../composables/useUsageFormat'
@@ -67,6 +72,8 @@ import {
   type DerivedGroupRow as GroupRow,
   type LineageRow,
 } from '../utils/sessionGrouping'
+// 「⋯」浮层菜单落点（纯函数，视口坐标；下方放不下向上翻 + 贴视口收口）。
+import { placeAnchoredMenu, type MenuAnchor } from '../utils/anchoredMenu'
 
 const sessionStore = useSessionStore()
 const chatStore = useChatStore()
@@ -189,21 +196,230 @@ function visibleItems(grp: GroupRow): LineageRow[] {
 }
 
 // ---------------------------------------------------------------------------
-// 溢出菜单（单开互斥）：项目行菜单 + 会话行菜单共用一个开槽。
+// 溢出菜单（单开互斥）：项目组头菜单 + 会话行菜单共用一个开槽。
+//
+// 2026-12-20 改造（图标参差 + 两处点不到）：
+//  · 菜单是 Teleport 到 body 的固定定位浮层（仓内先例：ChatPanel 消息菜单
+//    / ContextMenu）。旧实现是滚动列表内行里的 absolute 子元素——列表底部
+//    行的菜单被列表容器裁掉下半截；暂停行/已移除行 opacity<1 自成层叠上下
+//    文，菜单被下一行盖住，点「会话信息」落到下一行会话。浮层不随行裁切、
+//    不受祖先层叠上下文影响；下方放不下时向上翻（placeAnchoredMenu）。
+//  · 菜单项数据驱动、图标位固定 16px（24×24 线性描边 SVG 单 path，与主导
+//    航 Sidebar.vue 同款风格，随文字色）。旧图标是按钮文字首字符（Unicode
+//    字符宽 6~16.5px 不等），九项文字八个起点。
+// 收起口径（刻意区别于先例的「透明覆盖层吞点击」）：菜单外按下 = 收起且
+// 该次点击照常生效（点另一行 = 收起 + 选中，与改造前一致）；Esc 收起并把
+// 焦点还给触发钮；列表滚动 / 视口缩放 / 目标行从列表消失 = 收起。
 // ---------------------------------------------------------------------------
 type MenuRef = { kind: 'group' | 'row'; key: string } | null
-const menu = ref<MenuRef>(null)
+/** 菜单项。run = 本组件既有动作（动作首行自带 closeMenus——关菜单单一归口）。 */
+type MenuItem = { key: string; label: string; icon: string; danger?: boolean; run: () => void }
 
-function toggleGroupMenu(key: string) {
-  menu.value = menu.value?.kind === 'group' && menu.value.key === key ? null : { kind: 'group', key }
+// 菜单图标单一真相源在 src/utils/sessionMenu.ts（ChatPanel 消息菜单共用）。
+
+
+const menu = ref<MenuRef>(null)
+/** Teleport 出去的菜单根（量实测尺寸 + 判定「菜单内」按下/滚动）。 */
+const menuEl = ref<HTMLElement | null>(null)
+/** 落点（视口坐标 px）。null = 尚未量尺——菜单先隐藏，量完落位再显（不闪跳）。 */
+const menuPos = ref<{ left: number; top: number } | null>(null)
+/** 打开时的锚点 = 触发钮所在行/组头：元素（列表刷新后跟着行重新落位）+
+ *  矩形快照（元素已离开文档时兜底）；触发钮（Esc 收起后还焦点）。 */
+let menuAnchorEl: Element | null = null
+let menuAnchorRect: MenuAnchor | null = null
+let menuTrigger: HTMLElement | null = null
+
+function findGroupHeader(key: string) {
+  return displayGroups.value.find(g => g.key === key)?.header ?? null
 }
 
-function toggleRowMenu(id: string) {
-  menu.value = menu.value?.kind === 'row' && menu.value.key === id ? null : { kind: 'row', key: id }
+/** 菜单动作取的是与模板同一份行对象（displayGroups 派生；列表刷新自动跟随）。 */
+function findRow(id: string): LineageRow | null {
+  for (const g of displayGroups.value) {
+    const hit = g.items.find(s => s.id === id)
+    if (hit) return hit
+  }
+  return null
+}
+
+/** 当前开槽对应的菜单项（目标行/组头已不在列表 → 空 → 自动收起）。 */
+const menuItems = computed<MenuItem[]>(() => {
+  const m = menu.value
+  if (!m) return []
+  if (m.kind === 'group') {
+    const header = findGroupHeader(m.key)
+    if (!header) return []
+    const pinned = isProjectPinned(m.key)
+    return [
+      ...(header.available
+        ? [{ key: 'new', label: '新建会话', icon: MENU_ICON.plus, run: () => newChatIn(m.key) }]
+        : []),
+      { key: 'open-dir', label: '打开目录', icon: MENU_ICON.folderOpen, run: () => openDir(m.key) },
+      { key: 'rename', label: '重命名', icon: MENU_ICON.pencil, run: () => startRename(m.key, header.name) },
+      {
+        key: 'pin',
+        label: pinned ? '取消置顶' : '置顶项目',
+        icon: pinned ? MENU_ICON.pinOff : MENU_ICON.pin,
+        run: () => toggleProjectPin(m.key),
+      },
+      {
+        key: 'remove',
+        label: '移除项目',
+        icon: MENU_ICON.folderMinus,
+        danger: true,
+        run: () => removeProject(m.key, header.name),
+      },
+      {
+        key: 'remove-all',
+        label: '移除并删除会话',
+        icon: MENU_ICON.folderX,
+        danger: true,
+        run: () => removeProject(m.key, header.name, true),
+      },
+    ]
+  }
+  const s = findRow(m.key)
+  if (!s) return []
+  const pinned = isPinned(s.id)
+  // B11（2026-10-18 snooze）：暂停/恢复互斥入口
+  const snoozeItem: MenuItem = isSnoozed(s)
+    ? { key: 'unsnooze', label: '取消暂停', icon: MENU_ICON.play, run: () => unsnoozeSession(s) }
+    : { key: 'snooze', label: '暂停会话', icon: MENU_ICON.clock, run: () => snoozeSession(s) }
+  return [
+    { key: 'info', label: '会话信息', icon: MENU_ICON.info, run: () => showInfo(s) },
+    {
+      key: 'pin',
+      label: pinned ? '取消置顶' : '置顶',
+      icon: pinned ? MENU_ICON.pinOff : MENU_ICON.pin,
+      run: () => togglePin(s.id),
+    },
+    snoozeItem,
+    { key: 'rename', label: '重命名', icon: MENU_ICON.pencil, run: () => renameSession(s) },
+    { key: 'fork', label: '创建分支', icon: MENU_ICON.fork, run: () => forkSession(s) },
+    // L22（2026-11-03 session PR 最小形态）：变更文件清单 + 逐文件 diff 对比
+    { key: 'compare', label: '变更对比', icon: MENU_ICON.compare, run: () => openChanges(s) },
+    // detach（2026-10-20）：仅分支会话显示——脱离后与父会话平级
+    ...(s.parent
+      ? [{ key: 'detach', label: '脱离父分支', icon: MENU_ICON.scissors, run: () => detachSession(s) }]
+      : []),
+    { key: 'clear', label: '清空消息', icon: MENU_ICON.eraser, run: () => clearSession(s) },
+    { key: 'export', label: '导出', icon: MENU_ICON.download, run: () => exportSession(s) },
+    { key: 'delete', label: '删除会话', icon: MENU_ICON.trash, danger: true, run: () => del(s.id) },
+  ]
+})
+
+/** 量菜单实测尺寸定落点（菜单 DOM 出来之后才有尺寸）。 */
+function positionMenu() {
+  const el = menuEl.value
+  if (!el) return
+  const rect = menuAnchorEl?.isConnected ? menuAnchorEl.getBoundingClientRect() : menuAnchorRect
+  if (!rect) return
+  menuPos.value = placeAnchoredMenu(
+    rect,
+    { width: el.offsetWidth, height: el.offsetHeight },
+    { width: window.innerWidth, height: window.innerHeight },
+  )
+}
+
+/** 菜单内焦点移动（↑/↓ 环绕；焦点不在菜单项上时落首项/末项）。 */
+function focusMenuItem(step: number) {
+  const items = Array.from(menuEl.value?.querySelectorAll<HTMLElement>('.session-menu-item') ?? [])
+  if (items.length === 0) return
+  const i = items.indexOf(document.activeElement as HTMLElement)
+  items[i < 0 ? (step > 0 ? 0 : items.length - 1) : (i + step + items.length) % items.length]?.focus()
+}
+
+async function openMenu(next: { kind: 'group' | 'row'; key: string }, e?: Event) {
+  closeMenus()
+  // 锚点 = 触发钮所在行/组头（落点与改造前行内菜单一致：右缘贴行右缘、
+  // 上缘贴行下缘）；取不到（无事件对象）退回触发钮自身。
+  const trigger = e?.currentTarget instanceof HTMLElement ? e.currentTarget : null
+  menuAnchorEl = trigger?.closest(next.kind === 'group' ? '.group-header' : '.session-item') ?? trigger
+  menuAnchorRect = menuAnchorEl?.getBoundingClientRect() ?? null
+  menuTrigger = trigger
+  menu.value = next
+  // 菜单 DOM 出来才有实测尺寸——量完定落点（此前 menuPos 为 null，菜单隐藏）。
+  await nextTick()
+  const cur = menu.value
+  if (!cur || cur.kind !== next.kind || cur.key !== next.key) return
+  positionMenu()
+  // 键盘打开（click.detail===0）：焦点进首项——浮层在 body 末尾，Tab 序不再
+  // 紧跟触发钮；↑/↓ 在菜单内移动（focusMenuItem）。
+  // 菜单可见性由 menuPos 驱动、Vue 异步 patch——真实浏览器对 visibility:hidden
+  // 的元素 focus() 是 no-op（jsdom 不查可见性），所以再等一拍等样式落盘再聚焦。
+  if (e instanceof MouseEvent && e.detail === 0) {
+    await nextTick()
+    // ref 包装后 menu.value 读出的是 reactive 代理——不能按对象同一性比较（恒不等，
+    // 键盘聚焦永远走不到），按 kind/key 比对。
+    const cur = menu.value
+    if (!cur || cur.kind !== next.kind || cur.key !== next.key) return
+    focusMenuItem(1)
+  }
+}
+
+function toggleGroupMenu(key: string, e?: Event) {
+  if (menu.value?.kind === 'group' && menu.value.key === key) closeMenus()
+  else void openMenu({ kind: 'group', key }, e)
+}
+
+function toggleRowMenu(id: string, e?: Event) {
+  if (menu.value?.kind === 'row' && menu.value.key === id) closeMenus()
+  else void openMenu({ kind: 'row', key: id }, e)
 }
 
 function closeMenus() {
   menu.value = null
+  menuPos.value = null
+  menuAnchorEl = null
+  menuAnchorRect = null
+  menuTrigger = null
+}
+
+/** 浮层定位：量尺前（首帧）隐藏在 (0,0)，量完落位再显。 */
+const menuStyle = computed(() =>
+  menuPos.value
+    ? { left: `${menuPos.value.left}px`, top: `${menuPos.value.top}px` }
+    : { left: 0, top: 0, visibility: 'hidden' as const },
+)
+
+// 目标行/组头从列表消失（删除/移除项目）→ 菜单自动收起；列表刷新（SSE
+// 增量）后行可能挪位 → 跟着行重新落位（改造前菜单在行内，天然跟随）。
+watch(menuItems, async (items) => {
+  if (!menu.value) return
+  if (items.length === 0) {
+    closeMenus()
+    return
+  }
+  await nextTick()
+  if (menu.value) positionMenu()
+})
+
+/** 菜单外按下 = 收起。不吞点击：该次点击照常生效。菜单内、触发钮自身的
+ *  按下不算（触发钮走 toggle：再点一次收起 / 点另一个换目标）。 */
+function onDocPointerDown(e: Event) {
+  if (!menu.value) return
+  const t = e.target
+  if (!(t instanceof Node)) return
+  if (menuEl.value?.contains(t)) return
+  if (t instanceof Element && t.closest('.row-more, .group-more')) return
+  closeMenus()
+}
+
+/** 列表滚动 = 收起（浮层 fixed 不随行走；菜单自身内部滚动不算）。 */
+function onDocScroll(e: Event) {
+  if (!menu.value) return
+  const t = e.target
+  if (t instanceof Node && menuEl.value?.contains(t)) return
+  closeMenus()
+}
+
+function onMenuKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Escape' || !menu.value) return
+  // Esc 先关最上层的菜单，不再往下传（弹窗等的 Esc 处理留到下一次按键）。
+  e.stopPropagation()
+  const t = menuTrigger
+  closeMenus()
+  t?.focus()
 }
 
 // 模块级 pinSession/pinProject 只管状态；关菜单是组件 UI 副作用，留在
@@ -314,6 +530,13 @@ const currentId = computed(() => sessionStore.currentId)
 const forkTarget = ref<{ id: string; title: string } | null>(null)
 
 onMounted(async () => {
+  // 「⋯」浮层菜单的收起监听（与 onUnmounted 对称；先注册再 await——await
+  // 期间组件可能已卸载，注册必须先于任何让出点）。捕获阶段：行内触发钮
+  // 自带 @click.stop，冒泡阶段到不了 document。
+  document.addEventListener('pointerdown', onDocPointerDown, true)
+  document.addEventListener('scroll', onDocScroll, true)
+  window.addEventListener('keydown', onMenuKeydown, true)
+  window.addEventListener('resize', closeMenus)
   // Refresh the list when the sidebar opens (5s cache in fetchList).
   // Auto-select of the default session is handled in ChatView (always
   // mounted) — NOT here, because this onMounted only fires when the sidebar
@@ -366,6 +589,10 @@ async function seedBusySnapshot() {
 }
 
 onUnmounted(() => {
+  document.removeEventListener('pointerdown', onDocPointerDown, true)
+  document.removeEventListener('scroll', onDocScroll, true)
+  window.removeEventListener('keydown', onMenuKeydown, true)
+  window.removeEventListener('resize', closeMenus)
   offSSE('session.created', onSessionCreated)
   offSSE('session.updated', onSessionCreated)
   offSSE('session_busy', onSessionBusy)
@@ -874,8 +1101,12 @@ function relTime(ts: string): string {
             :title="`会话排序：${SORT_LABELS[sessionSort]}（点击切换 最近 → 创建 → 名称）`"
           >⇅ {{ SORT_LABELS[sessionSort] }}</button>
         </div>
-        <!-- 组头：折叠 / 名称 / 计数 / 就地新建 / 溢出菜单 -->
-        <div v-else-if="grp.header" class="group-header" :class="{ unavailable: !grp.header.available, orphan: grp.header.orphan }">
+        <!-- 组头：折叠 / 名称 / 计数 / 就地新建 / 溢出菜单（菜单本体是文件末尾的 Teleport 浮层） -->
+        <div
+          v-else-if="grp.header"
+          class="group-header"
+          :class="{ unavailable: !grp.header.available, orphan: grp.header.orphan, 'menu-open': menu?.kind === 'group' && menu.key === grp.key }"
+        >
           <span class="caret" @click.stop="toggleCollapse(grp.key)">{{ isCollapsed(grp.key) ? '▸' : '▾' }}</span>
           <template v-if="renaming === grp.key">
             <input
@@ -914,17 +1145,15 @@ function relTime(ts: string): string {
                 @click="newChatIn(grp.key)"
                 :title="`在「${grp.header.name}」新建会话`"
               >＋</button>
-              <button class="group-more" @click="toggleGroupMenu(grp.key)" title="项目菜单">⋯</button>
+              <button
+                class="group-more"
+                aria-haspopup="menu"
+                :aria-expanded="menu?.kind === 'group' && menu.key === grp.key ? 'true' : 'false'"
+                @click="toggleGroupMenu(grp.key, $event)"
+                title="项目菜单"
+              >⋯</button>
             </template>
           </span>
-          <div v-if="menu?.kind === 'group' && menu.key === grp.key" class="group-menu" @click.stop>
-            <button v-if="grp.header.available" class="menu-item" @click="newChatIn(grp.key)">＋ 新建会话</button>
-            <button class="menu-item" @click="openDir(grp.key)">📂 打开目录</button>
-            <button class="menu-item" @click="startRename(grp.key, grp.header.name)">✏ 重命名</button>
-            <button class="menu-item" @click="toggleProjectPin(grp.key)">{{ isProjectPinned(grp.key) ? '取消置顶' : '置顶项目' }}</button>
-            <button class="menu-item danger" @click="removeProject(grp.key, grp.header.name)">移除项目</button>
-            <button class="menu-item danger" @click="removeProject(grp.key, grp.header.name, true)">移除并删除会话</button>
-          </div>
         </div>
 
         <!-- 会话行（对话组 / 项目组 / 孤儿组单源复用；折叠时不渲染）。
@@ -937,7 +1166,7 @@ function relTime(ts: string): string {
             :key="s.id"
             class="session-item"
             :data-session-id="s.id"
-            :class="{ active: s.id === currentId, orphaned: grp.header?.orphan, snoozed: isSnoozed(s), branched: s.lineageDepth > 0, batching: batchMode, picked: batchMode && batchSelected.has(s.id) }"
+            :class="{ active: s.id === currentId, orphaned: grp.header?.orphan, snoozed: isSnoozed(s), branched: s.lineageDepth > 0, batching: batchMode, picked: batchMode && batchSelected.has(s.id), 'menu-open': menu?.kind === 'row' && menu.key === s.id }"
             :title="isSnoozed(s) ? snoozeTip(s) : undefined"
             :style="s.lineageDepth > 0 ? { paddingLeft: `${10 + s.lineageDepth * 10}px`, '--depth': s.lineageDepth } : undefined"
             @click="batchMode ? toggleBatchSelect(s.id) : select(s.id)"
@@ -1003,24 +1232,14 @@ function relTime(ts: string): string {
             <div v-if="usage(s)" class="session-usage">{{ usage(s) }}</div>
             <div class="session-meta">
               <span>{{ relTime(s.lastTime || s.startTime) }}</span>
-              <button v-if="!batchMode" class="row-more" @click.stop="toggleRowMenu(s.id)" title="会话菜单">⋯</button>
-            </div>
-            <div v-if="menu?.kind === 'row' && menu.key === s.id" class="group-menu row-menu" @click.stop>
-              <button class="menu-item" @click="showInfo(s)">ℹ 会话信息</button>
-              <button class="menu-item" @click="togglePin(s.id)">{{ isPinned(s.id) ? '取消置顶' : '置顶' }}</button>
-              <!-- B11（2026-10-18 snooze）：暂停/恢复（互斥入口） -->
-              <button v-if="isSnoozed(s)" class="menu-item" @click="unsnoozeSession(s)">▶ 取消暂停</button>
-              <button v-else class="menu-item" @click="snoozeSession(s)">⏰ 暂停会话</button>
-              <button class="menu-item" @click="renameSession(s)">✏ 重命名</button>
-              <button class="menu-item" @click="forkSession(s)">⑂ 创建分支</button>
-              <!-- L22（2026-11-03 session PR 最小形态）：变更文件清单 + 逐
-                   文件 diff 对比（复用 M3 SessionChangesPanel）。 -->
-              <button class="menu-item" @click="openChanges(s)">🔀 变更对比</button>
-              <!-- detach（2026-10-20）：仅分支会话显示——脱离后与父会话平级 -->
-              <button v-if="s.parent" class="menu-item" @click="detachSession(s)">✂ 脱离父分支</button>
-              <button class="menu-item" @click="clearSession(s)">🗑 清空消息</button>
-              <button class="menu-item" @click="exportSession(s)">📥 导出</button>
-              <button class="menu-item danger" @click="del(s.id)">✕ 删除会话</button>
+              <button
+                v-if="!batchMode"
+                class="row-more"
+                aria-haspopup="menu"
+                :aria-expanded="menu?.kind === 'row' && menu.key === s.id ? 'true' : 'false'"
+                @click.stop="toggleRowMenu(s.id, $event)"
+                title="会话菜单"
+              >⋯</button>
             </div>
           </div>
           <!-- C：组内超出 SHOW_MORE_CAP 条时的展开/收起 footer（计数=全量-已见） -->
@@ -1128,6 +1347,36 @@ function relTime(ts: string): string {
     />
     <!-- L6++ F1: 新建项目弹窗（＋按钮恒走此弹窗；add-dir 分叉已归资源窗，2026-12-10） -->
     <ProjectCreateModal v-if="showProjectModal" @close="showProjectModal = false" />
+
+    <!-- 「⋯」浮层菜单（项目组头 / 会话行共用）：Teleport 到 body——脱离滚动
+         容器（底部行不被裁）与行的层叠上下文（暂停/已移除行不被邻行盖）；
+         落点由 placeAnchoredMenu 裁定。样式在文件末尾的非 scoped 块。 -->
+    <Teleport to="body">
+      <div
+        v-if="menu"
+        ref="menuEl"
+        class="session-menu"
+        role="menu"
+        :style="menuStyle"
+        @keydown.down.prevent="focusMenuItem(1)"
+        @keydown.up.prevent="focusMenuItem(-1)"
+      >
+        <button
+          v-for="it in menuItems"
+          :key="it.key"
+          class="session-menu-item"
+          :class="{ danger: it.danger }"
+          role="menuitem"
+          type="button"
+          @click="it.run()"
+        >
+          <span class="session-menu-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path :d="it.icon" /></svg>
+          </span>
+          <span class="session-menu-label">{{ it.label }}</span>
+        </button>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -1267,9 +1516,13 @@ function relTime(ts: string): string {
   border-left: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
 }
-.session-item:hover {
+.session-item:hover,
+.session-item.menu-open {
   background: var(--bg-primary);
 }
+/* 2026-12-20：「⋯」菜单开着的行保持强调（.menu-open）——菜单是 body 上的
+ * 浮层，指针移到菜单上时行的 :hover 丢了。menu-open 规则排在 .active 之前
+ * （同特异度后者胜）：活动行的菜单开着时仍保持活动底色。 */
 .session-item.active {
   background: var(--accent-muted);
   border-left-color: var(--accent);
@@ -1285,6 +1538,11 @@ function relTime(ts: string): string {
 }
 .session-item.snoozed:hover,
 .session-item.snoozed.active {
+  opacity: 1;
+}
+/* 菜单开着的暂停/已移除行同样恢复全亮（强调菜单归属的那一行） */
+.session-item.orphaned.menu-open,
+.session-item.snoozed.menu-open {
   opacity: 1;
 }
 /* 批量管理（2026-10-30）：勾选行高亮 + 勾选框 */
@@ -1377,7 +1635,8 @@ function relTime(ts: string): string {
   font-size: 11px;
   color: var(--text-muted);
 }
-/* 会话行「⋯」：hover 显现（触屏/键盘可聚焦），active 行常显 */
+/* 会话行「⋯」：hover 显现（触屏/键盘可聚焦），active 行常显；菜单开着时常显
+ * 并保持按下态（菜单是 body 上的浮层，指针在菜单上时行不再 :hover） */
 .row-more {
   background: none;
   border: none;
@@ -1391,10 +1650,12 @@ function relTime(ts: string): string {
 }
 .session-item:hover .row-more,
 .session-item.active .row-more,
+.session-item.menu-open .row-more,
 .row-more:focus-visible {
   opacity: 1;
 }
-.row-more:hover {
+.row-more:hover,
+.session-item.menu-open .row-more {
   color: var(--text);
   background: var(--accent-muted);
 }
@@ -1598,7 +1859,8 @@ function relTime(ts: string): string {
   opacity: 0;
 }
 .group-header:hover .group-actions,
-.group-actions:focus-within {
+.group-actions:focus-within,
+.group-header.menu-open .group-actions {
   opacity: 1;
 }
 .add-in-group {
@@ -1618,41 +1880,20 @@ function relTime(ts: string): string {
   padding: 0 4px;
   font-size: 14px;
   line-height: 1;
+  border-radius: 4px;
 }
 .group-more:hover,
 .add-in-group:hover {
   color: var(--accent);
 }
-.group-menu {
-  position: absolute;
-  top: 100%;
-  right: 0;
-  z-index: 30;
-  min-width: 120px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
-  overflow: hidden;
+/* 菜单开着的组头：「⋯」常显并保持按下态（菜单是 body 上的浮层，指针在
+ * 菜单上时组头不再 :hover） */
+.group-header.menu-open .group-more {
+  color: var(--accent);
+  background: var(--accent-muted);
 }
-.group-menu .menu-item {
-  display: block;
-  width: 100%;
-  padding: 6px 10px;
-  border: none;
-  background: none;
-  text-align: left;
-  font-size: 12px;
-  color: inherit;
-  cursor: pointer;
-  white-space: nowrap;
-}
-.group-menu .menu-item:hover {
-  background: var(--bg-primary);
-}
-.group-menu .menu-item.danger:hover {
-  color: #dc3545;
-}
+/* 「⋯」菜单本体（.session-menu*）Teleport 到 body，脱离 scoped 作用域——
+ * 样式在文件末尾的非 scoped 块。 */
 .rename-input {
   flex: 1;
   min-width: 0;
@@ -1736,5 +1977,69 @@ function relTime(ts: string): string {
 }
 .info-close:hover {
   background: var(--bg-primary);
+}
+</style>
+
+<style>
+/* 「⋯」浮层菜单（2026-12-20）：Teleport 到 body——脱离 scoped 作用域，用全局
+ * 类名（session-menu 命名空间，仓内无同名；先例 ChatPanel .msg-menu /
+ * ContextMenu .ctx-menu 同为此写法）。规格沿用改造前的菜单：12px 字号、
+ * 6px 圆角、无内边距、项高 28px；宽度 = 图标位 16 + 间距 8 + 文字 + 两侧
+ * 10px（文字起点统一 34px，最长项「移除并删除会话」撑出 128px，两种菜单同宽）。 */
+.session-menu {
+  position: fixed;
+  z-index: 2101;
+  min-width: 128px;
+  max-height: calc(100vh - 16px); /* = placeAnchoredMenu 的上下边距 8px×2 */
+  overflow-x: hidden;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+  color: var(--text);
+}
+.session-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 0;
+  background: none;
+  /* 无全局 button 字体重置：显式继承 body 字体（改造前菜单项是 UA 按钮字体） */
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+  color: inherit;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.session-menu-item:hover,
+.session-menu-item:focus-visible {
+  background: var(--bg-primary);
+  outline: none;
+}
+.session-menu-item.danger:hover,
+.session-menu-item.danger:focus-visible {
+  color: #dc3545;
+}
+/* 图标位：固定 16px（改造前图标是文字首字符，宽 6~16.5px 不等） */
+.session-menu-icon {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.session-menu-icon svg {
+  display: block;
+}
+.session-menu-label {
+  flex: 1 1 auto;
 }
 </style>

@@ -2693,7 +2693,9 @@ async fn sync_parent_status_all_done_cancel_gap_and_terminal_noop() {
 async fn reconcile_parent_status_heals_cli_bypass_stuck_parent() {
     let dir = unique_dir("parent-reconcile");
     let ctx = make_ctx_with_board(&dir);
-    let store = store_of(&ctx);
+    // BUG-20261219-019：本测试无 cluster 闸，不能调 cluster 闸 helper
+    // store_of（:2174 同闸约定），与文件主流内联提取形态对齐。
+    let store = ctx.state.board.as_ref().unwrap().store().clone();
     let actor = Actor::admin("test-session");
     // 固定世界形态：自装共享录制器钩子（钉共存面：钩子只在 all_done 臂
     // 触发收口评审；cancelled 缺口形态走停车等人，缺口评论照写）。

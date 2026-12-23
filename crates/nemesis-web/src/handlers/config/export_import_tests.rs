@@ -335,6 +335,123 @@ async fn import_redacted_marker_restores_or_drops() {
     assert_eq!(cfg["keep"], 1);
 }
 
+// BUG-20261221-041：数组条目 marker 按身份指纹配对（非下标）——异序导入
+// 跨条目凭据不错配。
+#[tokio::test]
+async fn import_redacted_array_reordered_matches_by_fingerprint() {
+    let dst = tempfile::tempdir().unwrap();
+    // 存量两条：alpha=KEY-A / beta=KEY-B。
+    std::fs::write(
+        dst.path().join("config.json"),
+        serde_json::json!({
+            "model_list": [
+                { "model_name": "alpha", "model": "v/alpha", "api_key": "KEY-A" },
+                { "model_name": "beta", "model": "v/beta", "api_key": "KEY-B" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 导入包同样两条但**顺序颠倒**、api_key 全 marker。
+    let zip_path = dst.path().join("redacted-arr.zip");
+    let f = std::fs::File::create(&zip_path).unwrap();
+    let mut zw = zip::ZipWriter::new(f);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zw.start_file("config.json", opts).unwrap();
+    zw.write_all(
+        serde_json::json!({
+            "model_list": [
+                { "model_name": "beta", "model": "v/beta", "api_key": "__REDACTED__" },
+                { "model_name": "alpha", "model": "v/alpha", "api_key": "__REDACTED__" }
+            ]
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    zw.finish().unwrap();
+
+    let ctx = make_ctx(dst.path());
+    let r = handle(
+        &ConfigHandler::new(),
+        "import",
+        serde_json::json!({ "path": zip_path.to_string_lossy() }),
+        &ctx,
+    )
+    .await;
+    assert_eq!(r["redacted_markers_resolved"], 2);
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dst.path().join("config.json")).unwrap())
+            .unwrap();
+    // 指纹配对：beta 还原 KEY-B（下标 zip 会把 position 0 的 beta 配上
+    // 存量 position 0 的 alpha=KEY-A——跨条目凭据错配）。
+    assert_eq!(
+        cfg["model_list"][0]["api_key"], "KEY-B",
+        "beta 条目拿自己的 key: {cfg}"
+    );
+    assert_eq!(
+        cfg["model_list"][1]["api_key"], "KEY-A",
+        "alpha 条目拿自己的 key: {cfg}"
+    );
+}
+
+// BUG-20261221-041 第二张脸：incoming 数组长于 existing 时 zip 短路，尾部
+// 条目的 marker 不被遍历 → 占位串原样落盘。修复后越界条目按「无存量」摘除。
+#[tokio::test]
+async fn import_redacted_array_tail_marker_dropped_not_persisted() {
+    let dst = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dst.path().join("config.json"),
+        serde_json::json!({
+            "model_list": [
+                { "model_name": "alpha", "model": "v/alpha", "api_key": "KEY-A" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // 导入包两条（多出一条存量没有的 beta），api_key 全 marker。
+    let zip_path = dst.path().join("redacted-tail.zip");
+    let f = std::fs::File::create(&zip_path).unwrap();
+    let mut zw = zip::ZipWriter::new(f);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    zw.start_file("config.json", opts).unwrap();
+    zw.write_all(
+        serde_json::json!({
+            "model_list": [
+                { "model_name": "alpha", "model": "v/alpha", "api_key": "__REDACTED__" },
+                { "model_name": "beta", "model": "v/beta", "api_key": "__REDACTED__" }
+            ]
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    zw.finish().unwrap();
+
+    let ctx = make_ctx(dst.path());
+    let r = handle(
+        &ConfigHandler::new(),
+        "import",
+        serde_json::json!({ "path": zip_path.to_string_lossy() }),
+        &ctx,
+    )
+    .await;
+    // alpha 还原 + beta 摘除 = 2。
+    assert_eq!(r["redacted_markers_resolved"], 2);
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dst.path().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(cfg["model_list"][0]["api_key"], "KEY-A");
+    let tail_key = cfg["model_list"][1].get("api_key");
+    assert!(
+        tail_key != Some(&serde_json::Value::String("__REDACTED__".into())),
+        "尾部条目占位串不得原样落盘: {cfg}"
+    );
+}
+
 #[tokio::test]
 async fn import_rejects_traversal_and_skips_non_whitelist() {
     let dst = tempfile::tempdir().unwrap();

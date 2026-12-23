@@ -275,6 +275,13 @@ jobs:
             preset: minimal-iot
           - name: desktop
             preset: desktop
+          - name: minimal-agent
+            # BUG-20261220-020：交付预设三件套之一从未进过矩阵（git log -S
+            # 零命中）——其派生集 {channels-web, secure-alloc} 与 minimal-iot
+            # {web,rpc,mqtt} / desktop 互不包含，secure-alloc-only 可编译性
+            # 零 CI 覆盖。derive 机制预设泛化，本腿零额外接线（无需 libssl-dev
+            # 步：派生集无 openssl 链）。
+            preset: minimal-agent
     steps:
       - name: Checkout code
         uses: actions/checkout@v5

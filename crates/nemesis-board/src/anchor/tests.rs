@@ -2002,3 +2002,165 @@ fn contract_block_full_form_lists_all_kinds_and_selfcheck() {
     // 纯函数：同入参同输出（OnceLock/随机性回归防线）。
     assert_eq!(b, anchor_contract_block(Some(ac)).unwrap());
 }
+
+/// BUG-20261220-016 同族回归锁（anchor 侧）：exec 锚点超时臂必须树杀——
+/// 验证命令经 cmd /C / sh -c 包装，真实工作进程是孙进程；只杀直接子进程
+/// 会留下孤儿（持锁/继续写产物）。孙进程自报 PID → 超时后轮询确认死亡。
+/// 命令形态约束：pidfile 用**工作区相对路径**（exec 锚点解析闸按设计拒绝
+/// 盘符绝对路径 token）；免双引号/管道；Set-Content 必须带 -Value
+/// （缺省等 pipeline 输入，零报错零落盘）——见 package_tests.rs 同款注释。
+#[test]
+fn exec_anchor_timeout_kills_grandchild_tree() {
+    let ws = temp_workspace("exec-tree-kill");
+    let pidfile = ws.join("gc.pid");
+    let command = if cfg!(windows) {
+        "powershell -NoProfile -Command Set-Content -LiteralPath 'gc.pid' -Value $PID ; Start-Sleep -Seconds 300".to_string()
+    } else {
+        "sleep 300 & echo $! > 'gc.pid'; wait".to_string()
+    };
+    // Windows 臂 15s：冷 runner 上 powershell 首启可被 AV/冷 .NET 拖过 3s
+    // 预算，gc.pid 未及落盘（2/2 face 复现；本机复现通过）；Linux 臂 sleep
+    // 即启保持 3s。（BUG-20261222-014）
+    let timeout_secs = if cfg!(windows) { 15 } else { 3 };
+    let (results, skipped) = run_anchors_dual_ext(
+        &exec_anchor(&command),
+        &ws,
+        None,
+        "",
+        &ExecAnchorPolicy::Enabled { timeout_secs },
+    );
+    if results.is_empty() {
+        // 工具探针瞬时误判 = EnvSkip 通道（诚实跳过，不假红）。
+        for note in &skipped {
+            eprintln!("[EnvSkip] exec 锚点树杀测试跳过: {note}");
+        }
+        return;
+    }
+    assert!(!results[0].passed, "{}", results[0].detail);
+    assert!(
+        results[0].detail.contains("超时"),
+        "明细须诚实注明超时: {}",
+        results[0].detail
+    );
+
+    // 等孙进程把 PID 落盘（拿不到 = 环境不具备前提，诚实 panic 不假绿）。
+    let mut pid: Option<u32> = None;
+    for _ in 0..30 {
+        if let Ok(s) = std::fs::read_to_string(&pidfile) {
+            pid = s.trim().parse().ok();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let gc_pid =
+        pid.unwrap_or_else(|| panic!("孙进程 PID 未落盘（{:?}）——环境不具备该测试前提", pidfile));
+
+    // 树杀后孙进程必须死（轮询给 taskkill/kill 传播时间）。
+    let mut dead = false;
+    for _ in 0..50 {
+        if !process_alive(gc_pid) {
+            dead = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(dead, "超时后孙进程 pid={gc_pid} 仍存活——树杀未落地");
+}
+
+fn process_alive(pid: u32) -> bool {
+    if cfg!(windows) {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FO", "CSV", "/NH", "/FI", &format!("PID eq {pid}")])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .output();
+        match out {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()),
+            Err(_) => false,
+        }
+    } else {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+}
+
+/// BUG-20261223-026 回归锁（anchor 侧）：树杀护栏必须容得下「先枚举整棵树、
+/// 收尾才下杀」的 taskkill /T 在高负载下的运行时长。慢替身 = 延迟 ~3s 后才
+/// 执行真 taskkill（模拟高负载下的 taskkill）：护栏过短 → 替身被中止 →
+/// 调用方紧随的直杀只杀包装 shell → 孙进程存活（修复前红实证）；护栏放宽 →
+/// 替身跑完 → 整棵树死亡。
+#[cfg(windows)]
+#[test]
+fn kill_tree_guard_outlasts_slow_tree_kill() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ws = temp_workspace("tree-kill-guard");
+    // 与 run_exec_anchor 同型：cmd /C + raw_arg 包装，真实工作进程是孙进程。
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.arg("/C").raw_arg(
+        "powershell -NoProfile -Command Set-Content -LiteralPath 'gc.pid' -Value $PID ; Start-Sleep -Seconds 300",
+    );
+    cmd.current_dir(&ws)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let mut root = cmd.spawn().expect("spawn root wrapper");
+    let root_pid = root.id();
+
+    // 等孙进程落盘 PID（拿不到 = 环境不具备前提，诚实 panic 不假绿）。
+    let pidfile = ws.join("gc.pid");
+    let mut gc_pid: Option<u32> = None;
+    for _ in 0..100 {
+        if let Ok(s) = std::fs::read_to_string(&pidfile)
+            && let Ok(p) = s.trim().parse::<u32>()
+        {
+            gc_pid = Some(p);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let Some(gc_pid) = gc_pid else {
+        super::kill_tree_bounded(root_pid, super::tree_kill_command);
+        let _ = root.kill();
+        let _ = root.wait();
+        panic!("孙进程 PID 未落盘（{pidfile:?}）——环境不具备该测试前提");
+    };
+
+    // 慢替身：~3s 延迟后才执行真 taskkill /T（目标 = root 的子树，替身自身
+    // 不在其中）。替身被中止时其 ping 延迟子进程 ≤3s 自行退出。
+    let stand_in = |pid: u32| {
+        let line = format!(
+            "%SystemRoot%\\System32\\ping.exe -n 4 127.0.0.1 > NUL & %SystemRoot%\\System32\\taskkill.exe /T /F /PID {pid}"
+        );
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").raw_arg(line).creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+    let started = std::time::Instant::now();
+    super::kill_tree_bounded(root_pid, stand_in);
+    let waited = started.elapsed();
+    // 调用方紧随的兜底直杀（run_exec_anchor 超时臂同序）。
+    let _ = root.kill();
+    let _ = root.wait();
+
+    // 树杀后孙进程必须死（轮询给 taskkill 传播时间）。
+    let mut dead = false;
+    for _ in 0..50 {
+        if !process_alive(gc_pid) {
+            dead = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !dead {
+        // 清理孤儿再断言（失败不得遗留 300s 睡眠进程）。
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &gc_pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    assert!(
+        dead,
+        "树杀指令在护栏内被中止（等待 {waited:?}）→ 孙进程 pid={gc_pid} 仍存活：护栏须容得下慢树杀指令"
+    );
+}

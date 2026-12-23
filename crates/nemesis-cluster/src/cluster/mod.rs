@@ -1856,13 +1856,12 @@ impl Cluster {
                 .unwrap_or(0),
         });
         let body = serde_json::to_string_pretty(&payload).unwrap_or_default();
-        if let Some(parent) = path.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
+        // BUG-20261223-027：原子写（与 config.json/state.toml 同一纪律）——
+        // 裸 truncate 写的崩溃窗把暂停注册表撕成半截，读侧空表起步 =
+        // 操作员已暂停的 worker 被自动重派静默复活。
+        if let Err(e) =
+            nemesis_utils::write_file_atomic(&path.to_string_lossy(), body.as_bytes(), 0o600)
         {
-            tracing::warn!("[security-response] paused.json mkdir failed: {}", e);
-            return;
-        }
-        if let Err(e) = std::fs::write(&path, body) {
             tracing::warn!("[security-response] paused.json write failed: {}", e);
         }
     }

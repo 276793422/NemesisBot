@@ -1,6 +1,22 @@
 use super::*;
 use tempfile::TempDir;
 
+#[cfg(feature = "security")]
+#[test]
+fn read_config_raw_tolerates_bom_prefixed_config() {
+    // BUG-20261221-028 回归锁：BOM 前缀 config.json 必须解析出 Value
+    // （裸 read_to_string 时代 → None → preinstall 扫描门静默落默认）。
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("config.json");
+    std::fs::write(&path, format!("\u{feff}{}", r#"{"mcp":{"enabled":true}}"#)).unwrap();
+    let raw = read_config_raw(&path);
+    assert!(raw.is_some(), "BOM 前缀 config.json 必须解析成功");
+    assert_eq!(
+        raw.unwrap().pointer("/mcp/enabled"),
+        Some(&serde_json::Value::Bool(true))
+    );
+}
+
 fn make_mcp_config(tmp: &TempDir) -> std::path::PathBuf {
     let dir = tmp.path().join("config");
     std::fs::create_dir_all(&dir).unwrap();

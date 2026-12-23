@@ -49,6 +49,14 @@ const DOWNLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 // 测试态 400ms：stall 回归测试经真实 ranged_download 跑，等待必须秒级以内。
 const DOWNLOAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
 
+/// 下载实收总帽（BUG-20261219-004 横向同族）：Content-Length 谎报/缺席的
+/// 响应不许无限落盘（对齐 http-pool `write_response_capped` 实收兜底闸）。
+/// QEMU 安装物 ~200-400MB 量级，4GiB 覆盖合法矩阵条目裕量充分。
+#[cfg(not(test))]
+const MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+#[cfg(test)]
+const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024;
+
 /// 包管理器安装硬顶（BUG-20261215-023 横向同族）：qemu 包组典型 1-3 分钟，
 /// 600s 覆盖慢网络慢盘——挂死的包管理器进程不得吊死 vm install 调用链
 /// （同族先例 = 本模块下载器两层读超时 + extract.rs 7z stall 超时，包管理
@@ -354,6 +362,11 @@ async fn download_chunk(
         .with_context(|| format!("分块 {start} 读超时（{CHUNK_READ_TIMEOUT_SECS}s 无进展）"))?;
         match item {
             Some(Ok(bytes)) => {
+                // BUG-20261219-004：实收超发（越过本块 len）不落盘——越界
+                // 拦截防无限写盘（对齐 http-pool 分段超发闸）。
+                if written + bytes.len() as u64 > len {
+                    bail!("分块 {start} 实收超发（限 {len} 字节，越界拦截）");
+                }
                 file.write_all(&bytes)
                     .await
                     .with_context(|| format!("write {}", part_path.display()))?;
@@ -375,6 +388,17 @@ async fn download_chunk(
 /// 完整分片）；否则单线流式（诚实回落）。完成后顺序拼接 + 总长对账。
 /// 返回落盘字节数。`dest` 已存在时覆盖。
 pub async fn ranged_download(url: &str, dest: &Path, parallel: usize) -> Result<u64> {
+    ranged_download_capped(url, dest, parallel, MAX_DOWNLOAD_BYTES).await
+}
+
+/// [`ranged_download`] 帽参数化形态（测试用小帽钉实收兜底闸；生产走
+/// [`MAX_DOWNLOAD_BYTES]）。
+async fn ranged_download_capped(
+    url: &str,
+    dest: &Path,
+    parallel: usize,
+    max_bytes: u64,
+) -> Result<u64> {
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
         .read_timeout(DOWNLOAD_READ_TIMEOUT)
@@ -389,6 +413,14 @@ pub async fn ranged_download(url: &str, dest: &Path, parallel: usize) -> Result<
 
     let probe = probe_range(&client, url).await?;
 
+    // BUG-20261219-004：总帽预检（声明总长超帽诚实拒，第一道闸）。
+    if probe.content_length > max_bytes {
+        bail!(
+            "下载总帽预检：Content-Length {} > 帽 {max_bytes}",
+            probe.content_length
+        );
+    }
+
     if !probe.ranges_ok || parallel <= 1 {
         // 单线诚实回落（weilnetz 慢——但能力缺失时不假装并行）。
         tracing::info!(
@@ -396,7 +428,7 @@ pub async fn ranged_download(url: &str, dest: &Path, parallel: usize) -> Result<
             probe.content_length
         );
         let part = dest.with_extension("part0");
-        download_single_line(&client, url, &part).await?;
+        download_single_line(&client, url, &part, max_bytes).await?;
         verify_len(&part, probe.content_length).await?;
         tokio::fs::rename(&part, dest)
             .await
@@ -479,7 +511,12 @@ pub async fn ranged_download(url: &str, dest: &Path, parallel: usize) -> Result<
 }
 
 /// 单线流式下载（无 range 能力时的诚实回落）。
-async fn download_single_line(client: &reqwest::Client, url: &str, dest: &Path) -> Result<()> {
+async fn download_single_line(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<()> {
     use futures::StreamExt;
     use tokio::io::AsyncWriteExt;
 
@@ -495,6 +532,7 @@ async fn download_single_line(client: &reqwest::Client, url: &str, dest: &Path) 
         .await
         .with_context(|| format!("create {}", dest.display()))?;
     let mut stream = resp.bytes_stream();
+    let mut written: u64 = 0;
     loop {
         let item = tokio::time::timeout(
             std::time::Duration::from_secs(CHUNK_READ_TIMEOUT_SECS),
@@ -503,7 +541,15 @@ async fn download_single_line(client: &reqwest::Client, url: &str, dest: &Path) 
         .await
         .context("单线下载读超时（120s 无进展）")?;
         match item {
-            Some(Ok(bytes)) => file.write_all(&bytes).await.context("write")?,
+            Some(Ok(bytes)) => {
+                // BUG-20261219-004：实收兜底帽——Content-Length 谎报/缺席的
+                // 响应不许无限落盘。
+                if written + bytes.len() as u64 > max_bytes {
+                    bail!("单线下载实收超帽（>{max_bytes} 字节，实收兜底拦截）");
+                }
+                file.write_all(&bytes).await.context("write")?;
+                written += bytes.len() as u64;
+            }
             Some(Err(e)) => return Err(e).context("流读失败"),
             None => break,
         }
@@ -1240,25 +1286,27 @@ async fn install_qemu_packages_pacman(entry: &QemuPlatformEntry) -> Result<QemuI
     }
     let script = format!("pacman -Sy --noconfirm {pkgs}");
     tracing::info!("[vm-install] MSYS2 pacman 安装开始：{script}");
-    let out = tokio::time::timeout(
-        PACKAGE_INSTALL_TIMEOUT,
-        tokio::process::Command::new("cmd")
-            .arg("/C")
-            .arg(&shell)
-            .args(["-clangarm64", "-defterm", "-no-start", "-c", &script])
-            .kill_on_drop(true)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output(),
-    )
-    .await
-    .map_err(|_| {
-        anyhow::anyhow!(
-            "pacman 安装超时（{PACKAGE_INSTALL_TIMEOUT:?} 无退出，挂死进程已收割）——\
+    let mut cmd = tokio::process::Command::new("cmd");
+    cmd.arg("/C")
+        .arg(&shell)
+        .args(["-clangarm64", "-defterm", "-no-start", "-c", &script])
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // 黑窗根修（BUG-20261223-021 横向同族）：release gateway 是 windows 子系统
+    // （无 console），本函数经 WSAPI vm.bootstrap.install_qemu 可达（CLI 直跑
+    // 之外的在线入口），cmd 子进程默认 flags 会分配可见 console。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = tokio::time::timeout(PACKAGE_INSTALL_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "pacman 安装超时（{PACKAGE_INSTALL_TIMEOUT:?} 无退出，挂死进程已收割）——\
              检查 MSYS2 shell/网络源状态后重试"
-        )
-    })?
-    .map_err(|e| anyhow::anyhow!("msys2_shell.cmd 执行失败: {e}"))?;
+            )
+        })?
+        .map_err(|e| anyhow::anyhow!("msys2_shell.cmd 执行失败: {e}"))?;
     if !out.status.success() {
         let stderr = nemesis_utils::child_decode::decode_child_output(&out.stderr)
             .trim()

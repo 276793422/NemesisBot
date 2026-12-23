@@ -104,8 +104,25 @@ pub(crate) fn spawn_estop_watcher(
 ) {
     let engine = engine.clone();
     let estop = estop.clone();
+    // BUG-20261220-005：订阅必须先于 spawn 同步完成——watch send 撞零订阅者
+    // 时不更新通道值直接 Err，订阅放任务体内会丢首 poll 前的 engage 沿
+    // （AtomicBool 已 true、watch 值停 false，changed() 永不醒）。家族纪律：
+    // plugin_bridge.rs（交付审查 1.4）+ background_registry.rs
+    //（BUG-20261205-004 调试实录）同款。
+    let mut rx = estop.subscribe();
     tokio::spawn(async move {
-        let mut rx = estop.subscribe();
+        // 接线时序兜底（纪律第二半）：spawn 时刻已 engaged 也扫一遍
+        //（cancel 幂等；丢沿窗口的唯一恢复面，权威面 = AtomicBool）。
+        if estop.is_engaged() {
+            let cancelled = engine.cancel_all_running().await;
+            if !cancelled.is_empty() {
+                tracing::info!(
+                    "[Gateway] estop already engaged at watcher spawn: \
+                     cancelled {} workflow execution(s)",
+                    cancelled.len()
+                );
+            }
+        }
         while rx.changed().await.is_ok() {
             if *rx.borrow() {
                 let cancelled = engine.cancel_all_running().await;

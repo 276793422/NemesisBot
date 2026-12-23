@@ -199,7 +199,9 @@ fn load_gateway_config(home: &Path) -> Result<nemesis_config::Config, String> {
 /// `resolve_judge_caller` 同语义；配置读失败不致命，warn 留痕）。
 fn read_forge_judge_model(workspace: &Path) -> Option<String> {
     let path = nemesis_path::resolve_forge_config_path_in_workspace(workspace);
-    let raw = std::fs::read_to_string(&path).ok()?;
+    // BUG-20261221-028：read_config_string 剥 BOM（裸读时记事本 BOM →
+    // None → judge lane 静默落 small 链；web 侧 resolve_judge_caller 同源走漏斗）。
+    let raw = nemesis_utils::fsutil::read_config_string(&path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
     let m = v
         .get("test")

@@ -118,7 +118,7 @@ describe('ChatPanel 回退链跨会话守卫（resync 安全超时缝隙）', ()
     const chat = useChatStore()
     expect(chat.messages).toHaveLength(2)
 
-    // assistant 行（a1）的「↻ 重新生成」（⋯ 菜单内）→ doRegenerate →
+    // assistant 行（a1）的「重新生成」（⋯ 菜单内）→ doRegenerate →
     // rewind 请求落地 → resyncFromLog 挂起（其响应不喂）。
     await clickMsgMenuItem(w, 'assistant', '重新生成')
     await flushPromises()

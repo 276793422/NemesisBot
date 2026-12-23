@@ -261,6 +261,30 @@ else
         echo "  SKIP $PLUGIN_ROAMING_DIR/Cargo.toml not found"
     fi
     echo ""
+
+    # --- plugins_priv（私有插件子模块；外部 clone 不含它，缺席 = 诚实 SKIP——
+    #     私有插件 .dylib 永不出现在公开构建。plugins_priv/plugins/ 下每个带
+    #     Cargo.toml 的目录按一方插件同款构建；产物与一方插件共用 Step-5
+    #     拷贝 lane 进 $BIN_DIR/plugins/。与 build-windows.bat :plugin_priv /
+    #     build-linux.sh priv 段同链——BUG-20261220-008 平台孪生补齐） ---
+    PRIV_BUILT=0
+    if [ ! -d "plugins_priv/plugins" ]; then
+        echo "  SKIP plugins_priv submodule not initialized (private plugins absent)"
+    else
+        for priv_dir in plugins_priv/plugins/*/; do
+            [ -f "${priv_dir}Cargo.toml" ] || continue
+            priv_name="$(basename "$priv_dir")"
+            echo "  Building private plugin $priv_name..."
+            if (cd "$priv_dir" && CARGO_TARGET_DIR="${ROOT_DIR}/target/target_macos/plugins/$priv_name" cargo build --release 2>&1); then
+                PRIV_BUILT=$((PRIV_BUILT + 1))
+                echo "  OK Private plugin $priv_name built"
+            else
+                echo "  WARN Private plugin $priv_name build failed (non-fatal, continuing without it)"
+            fi
+        done
+    fi
+    echo "  Private plugins built: $PRIV_BUILT"
+    echo ""
 fi
 
 # ============================================
@@ -350,6 +374,23 @@ for dylib_path in "target/target_macos/plugins/plugin-roaming/release/libplugin_
 done
 if [ "$ROAMING_FOUND" = false ] && [ "$SKIP_PLUGIN" = false ]; then
     echo "  WARN libplugin_roaming.dylib not found in build output (QUIC relay server unavailable)"
+fi
+
+# 私有插件 .dylib 与一方插件共用拷贝 lane（子模块未初始化 = 空循环 no-op；
+# .dylib/.so 双形态对齐本脚本既有插件拷贝惯例——BUG-20261220-008 平台孪生补齐）
+if [ -d "plugins_priv/plugins" ]; then
+    for priv_dir in plugins_priv/plugins/*/; do
+        priv_name="$(basename "$priv_dir")"
+        for dylib_path in "target/target_macos/plugins/$priv_name"/release/*.dylib \
+                          "target/target_macos/plugins/$priv_name"/release/*.so; do
+            if [ -f "$dylib_path" ]; then
+                cp "$dylib_path" "$BIN_DIR/plugins/"
+                SIZE=$(wc -c < "$dylib_path")
+                SIZE_MB=$(( SIZE / 1048576 ))
+                COPIED+=("$(basename "$dylib_path") (${SIZE_MB} MB)")
+            fi
+        done
+    done
 fi
 
 echo "  OK Copied ${#COPIED[@]} file(s) to $BIN_DIR/"

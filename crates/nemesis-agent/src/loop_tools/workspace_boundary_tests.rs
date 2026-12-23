@@ -63,6 +63,7 @@ fn boundary(root: &Path, restrict: bool) -> WorkspaceBoundary {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
         read_extra_roots: Vec::new(),
     }
 }
@@ -528,6 +529,7 @@ fn boundary_with_read_extra(root: &Path, extra: &Path) -> WorkspaceBoundary {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
         read_extra_roots: vec![extra.to_path_buf()],
     }
 }
@@ -597,6 +599,7 @@ fn boundary_with_extra(root: &Path, extra: &Path) -> WorkspaceBoundary {
         goals_guard: None,
         protect_log_tree: false,
         protect_config_tree: false,
+        protect_overlay_config: None,
         read_extra_roots: Vec::new(),
     }
 }
@@ -1348,5 +1351,267 @@ fn git_tree_dotted_suffix_form_resolves_to_git_denied() {
     let err = validate_workspace_path(&target, &boundary(&root, false), FenceOpFamily::WriteDelete)
         .unwrap_err();
     assert!(err.contains(".git tree"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// protect_overlay_config（会话独立配置 overlay 守卫，项目会话独立配置
+// 分层装载批 2）矩阵
+// ---------------------------------------------------------------------------
+
+/// 项目形态 boundary：root=项目目录、第二根=agent home（overlay 所在
+/// 放行树）、overlay 守卫=Some（spec.rs 项目臂装配语义）。
+fn boundary_with_overlay(root: &Path, agent_home: &Path) -> WorkspaceBoundary {
+    let mut b = boundary(root, true);
+    b.extra_roots = vec![agent_home.to_path_buf()];
+    b.protect_overlay_config = Some(nemesis_path::config_overlay_path_in_agent_home(agent_home));
+    b
+}
+
+#[test]
+fn overlay_write_denied_despite_extra_root() {
+    // 核心不变量：overlay 在放行第二根（agent_home）内，但写删族对
+    // 精确文件拒绝——无守卫即模型自我改配（模型/effort/tier 覆盖）闭环。
+    let root = temp_dir("ovl1_proj");
+    let home = root.join("agents").join("proj-1").join("home");
+    let b = boundary_with_overlay(&root, &home);
+    let overlay = nemesis_path::config_overlay_path_in_agent_home(&home);
+    let err = validate_workspace_path(&ps(&overlay), &b, FenceOpFamily::WriteDelete).unwrap_err();
+    assert!(
+        err.contains("protected per-session config overlay"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn overlay_sibling_file_allowed() {
+    // 精确文件比对：同目录兄弟文件（agent_home/config/ 其它文件）照常
+    // 放行——守卫不扩大成子树封禁。
+    let root = temp_dir("ovl2_sib");
+    let home = root.join("agents").join("proj-1").join("home");
+    let b = boundary_with_overlay(&root, &home);
+    let sibling = home.join("config").join("config.knowledge.json");
+    validate_workspace_path(&ps(&sibling), &b, FenceOpFamily::WriteDelete).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn overlay_read_family_allowed() {
+    // 读族不设防：agent 读自己的覆盖档自查合法且有用（与 protect_log_tree
+    // 读族放行同语义）。
+    let root = temp_dir("ovl3_read");
+    let home = root.join("agents").join("proj-1").join("home");
+    let b = boundary_with_overlay(&root, &home);
+    let overlay = nemesis_path::config_overlay_path_in_agent_home(&home);
+    validate_workspace_path(&ps(&overlay), &b, FenceOpFamily::Read).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn overlay_guard_none_is_inert() {
+    // None（主 loop / 记录臂降级形态 / 老网关子进程）：同形 boundary 无
+    // 守卫，写 overlay 照常放行（旧行为字节不变）。
+    let root = temp_dir("ovl4_none");
+    let home = root.join("agents").join("proj-1").join("home");
+    let mut b = boundary_with_overlay(&root, &home);
+    b.protect_overlay_config = None;
+    let overlay = nemesis_path::config_overlay_path_in_agent_home(&home);
+    validate_workspace_path(&ps(&overlay), &b, FenceOpFamily::WriteDelete).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn overlay_sibling_prefix_not_matched() {
+    // 精确比对不中前缀同名文件：`config.jsonfoo` / `config.json.bak`
+    // 都不是 overlay（放行）。
+    let root = temp_dir("ovl5_prefix");
+    let home = root.join("agents").join("proj-1").join("home");
+    let b = boundary_with_overlay(&root, &home);
+    validate_workspace_path(
+        &ps(&home.join("config").join("config.jsonfoo")),
+        &b,
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap();
+    validate_workspace_path(
+        &ps(&home.join("config").join("config.json.bak")),
+        &b,
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// BUG-20261220-004 回归锁（Windows 专属形态）：NTFS 大小写不敏感——文件
+// 缺席窗口（惰性物化常态）走「存在祖先 + 词法尾巴」，尾巴保留输入大小写，
+// 整路径精确等值会被大小写变体绕过：写 `CONFIG.JSON` 即写出 overlay 本体
+// （NTFS 同名同目录条目），自我改配闭环复活。与 logs/config/.git 三闸的
+// eq_ignore_ascii_case 折叠先例同域。
+#[cfg(windows)]
+#[test]
+fn overlay_case_variant_denied_while_absent() {
+    let root = temp_dir("ovl6_case_absent");
+    let home = root.join("agents").join("proj-1").join("home");
+    let b = boundary_with_overlay(&root, &home);
+    let evil = home.join("config").join("CONFIG.JSON");
+    let err = validate_workspace_path(&ps(&evil), &b, FenceOpFamily::WriteDelete).unwrap_err();
+    assert!(
+        err.contains("protected per-session config overlay"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn overlay_case_variant_denied_after_existence() {
+    // 文件已在盘（NTFS 保留创建形态 CONFIG.JSON）：两侧 canonicalize 都
+    // 返回盘上真形 → 等值本来即命中；本测钉住该臂不因修复回退。
+    let root = temp_dir("ovl7_case_exists");
+    let home = root.join("agents").join("proj-1").join("home");
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    std::fs::write(home.join("config").join("CONFIG.JSON"), b"{}").unwrap();
+    let b = boundary_with_overlay(&root, &home);
+    let overlay = nemesis_path::config_overlay_path_in_agent_home(&home);
+    let err = validate_workspace_path(&ps(&overlay), &b, FenceOpFamily::WriteDelete).unwrap_err();
+    assert!(
+        err.contains("protected per-session config overlay"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// BUG-20261220-014 回归锁（Windows 专属形态）：Win32 文件 API 打开路径时
+// 逐组件剥尾部 `.`/空格——`config.json.` 的真实落点是 `config.json`、
+// `logs.\x` 落 `logs\x`。缺席窗口（保护面惰性物化常态）canonicalize 失败
+// 走「存在祖先 + 词法尾巴」，尾巴保留变体形态，守卫比对不中即放行 →
+// OS 归一落受保护本体。与 BUG-20261220-004 大小写类同窗伴生（探针实证：
+// log/r6441_probe/probe2.rs——文件尾空格落真实条目；`...`/空格中间组件
+// NotFound 非向量；已存在变体 canonicalize 返回归一真路径=该臂本安全）。
+#[cfg(windows)]
+#[test]
+fn overlay_trailing_dot_variant_denied_while_absent() {
+    let root = temp_dir("ovl8_dot_absent");
+    let home = root.join("agents").join("proj-1").join("home");
+    let b = boundary_with_overlay(&root, &home);
+    // overlay 惰性物化 = 缺席是常态：写 `config.json.` / `config.json ` /
+    // `config.json..` 全部 OS 归一落 overlay 本体，守卫必须拦。
+    for evil in ["config.json.", "config.json ", "config.json.."] {
+        let p = home.join("config").join(evil);
+        let err = validate_workspace_path(&ps(&p), &b, FenceOpFamily::WriteDelete).unwrap_err();
+        assert!(
+            err.contains("protected per-session config overlay"),
+            "variant {evil:?}: {err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn log_tree_trailing_dot_component_denied_while_dir_absent() {
+    // 审计树缺席窗（fresh workspace 首次审计写之前）：`logs.\x.log` 归一
+    // 后落 `logs\x.log`——词法首组件比对不中变体即漏。
+    let root = temp_dir("lg8_dot_absent");
+    let err = validate_workspace_path(
+        &ps(&root.join("logs.").join("security_audit_2099.log")),
+        &boundary_with_log_tree(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap_err();
+    assert!(err.contains("protected log tree"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn config_tree_trailing_dot_component_denied_while_dir_absent() {
+    // 治理树缺席窗：`config.\approval_rules.json` = 自授权面。
+    let root = temp_dir("cfg8_dot_absent");
+    let err = validate_workspace_path(
+        &ps(&root.join("config.").join("approval_rules.json")),
+        &boundary_with_config_tree(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap_err();
+    assert!(err.contains("protected config tree"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn git_tree_trailing_dot_component_denied_while_dir_absent() {
+    // 仓库缺席窗（git init 之前）：`.git.\hooks\pre-commit` 预置真实
+    // hooks——首次 commit 即任意命令执行（克隆即执行的自装形态）。
+    let root = temp_dir("git8_dot_absent");
+    let err = validate_workspace_path(
+        &ps(&root
+            .join("repo")
+            .join(".git.")
+            .join("hooks")
+            .join("pre-commit")),
+        &boundary(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap_err();
+    assert!(err.contains(".git tree"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn goals_guard_trailing_dot_variants_denied() {
+    // goals 树缺席窗（goals 惰性创建）：`goals./G1.goal.md` 首组件形态不中
+    // head 折叠 → 放行 → OS 归一落真实 goals 树（人配目标 = 评估单一真相
+    // 源）。目录变体 + 已在盘 goals 下的文件名变体（防御纵深钉）双 assert。
+    let root = temp_dir("xg8_dot_absent");
+    let err = validate_workspace_path(
+        &ps(&root.join("goals.").join("G1.goal.md")),
+        &boundary_with_goals_guard(&root, false, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap_err();
+    assert!(
+        !err.contains("access denied: path"),
+        "应走 goals 守卫理由而非界外拒绝: {err}"
+    );
+    // 名字变体（goals 已在盘）：`G1.goal.md.` 归一落 `G1.goal.md`（人工目标
+    // 本体）——fence 名字臂 strip_suffix 不中会落「拒绝其他写入」兜底（拒绝
+    // 即安全方向），钉住不回退成放行。
+    std::fs::create_dir_all(root.join("goals")).unwrap();
+    std::fs::write(root.join("goals").join("G1.goal.md"), b"human").unwrap();
+    let err2 = validate_workspace_path(
+        &ps(&root.join("goals").join("G1.goal.md.")),
+        &boundary_with_goals_guard(&root, false, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap_err();
+    assert!(!err2.is_empty(), "名字变体必须拒绝: {err2}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(not(windows))]
+#[test]
+fn trailing_dot_variants_are_real_paths_on_posix() {
+    // 非 Windows 平台对照钉：点/空格敏感文件系统上变体是真不同路径——
+    // 放行是正确语义（Win32 归一化不上 POSIX，修复不得过匹配）。
+    let root = temp_dir("posix_dot_pin");
+    validate_workspace_path(
+        &ps(&root.join("logs.").join("x.log")),
+        &boundary_with_log_tree(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap();
+    validate_workspace_path(
+        &ps(&root
+            .join("repo")
+            .join(".git.")
+            .join("hooks")
+            .join("pre-commit")),
+        &boundary(&root, true),
+        FenceOpFamily::WriteDelete,
+    )
+    .unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }

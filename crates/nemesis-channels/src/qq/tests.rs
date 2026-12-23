@@ -152,7 +152,7 @@ fn test_handle_c2c_message() {
         "id": "msg-c2c-1"
     });
 
-    QQChannel::handle_c2c_message(&data, &tx, &[]);
+    QQChannel::handle_c2c_message(&data, &tx, &[], &empty_passive());
 
     let inbound = rx.try_recv().unwrap();
     assert_eq!(inbound.channel, "qq");
@@ -176,7 +176,7 @@ fn test_handle_group_message() {
         "id": "msg-group-1"
     });
 
-    QQChannel::handle_group_message(&data, &tx, &[]);
+    QQChannel::handle_group_message(&data, &tx, &[], &empty_passive());
 
     let inbound = rx.try_recv().unwrap();
     assert_eq!(inbound.channel, "qq");
@@ -199,7 +199,7 @@ fn test_handle_c2c_message_filtered() {
         "id": "msg-blocked"
     });
 
-    QQChannel::handle_c2c_message(&data, &tx, &["allowed_user".to_string()]);
+    QQChannel::handle_c2c_message(&data, &tx, &["allowed_user".to_string()], &empty_passive());
     assert!(rx.try_recv().is_err());
 }
 
@@ -468,6 +468,7 @@ fn test_peer_metadata_c2c_and_group() {
         }),
         &tx,
         &[],
+        &empty_passive(),
     );
     let inbound = rx.try_recv().unwrap();
     assert_eq!(inbound.metadata.get("peer_kind").unwrap(), "direct");
@@ -484,8 +485,96 @@ fn test_peer_metadata_c2c_and_group() {
         }),
         &tx2,
         &[],
+        &empty_passive(),
     );
     let inbound2 = rx2.try_recv().unwrap();
     assert_eq!(inbound2.metadata.get("peer_kind").unwrap(), "group");
     assert_eq!(inbound2.metadata.get("peer_id").unwrap(), "g-openid-1");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261221-052：被动回复登记/解析——此前出站 msg_id 硬编码 None，
+// 全部按主动消息发（平台 5 分钟回复窗口外拒收）。record/resolve 纯逻辑
+// 单测（Instant 可回拨构造过期项）。
+// ---------------------------------------------------------------------------
+
+/// 空被动回复表（既有 handler 测试同款签名适配）。
+fn empty_passive()
+-> std::sync::Arc<parking_lot::Mutex<HashMap<String, (String, std::time::Instant, u32)>>> {
+    std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new()))
+}
+
+#[test]
+fn bug052_passive_reply_record_and_resolve() {
+    let map = parking_lot::Mutex::new(HashMap::new());
+
+    // 登记：空 msg_id / 空 chat_id 是 no-op（不炸不登记）
+    QQChannel::record_passive_reply(&map, "c2c:u1", "");
+    QQChannel::record_passive_reply(&map, "", "m-1");
+    assert!(map.lock().is_empty());
+
+    // 正常登记 → 首次解析 Some((msg_id, seq=1))，计数递增
+    QQChannel::record_passive_reply(&map, "c2c:u1", "rawid-1");
+    let (id, seq) = QQChannel::resolve_passive_reply(&map, "c2c:u1").unwrap();
+    assert_eq!(id, "rawid-1");
+    assert_eq!(seq, 1);
+    // 第 2 条起递增 msg_seq（平台契约）
+    let (_, seq2) = QQChannel::resolve_passive_reply(&map, "c2c:u1").unwrap();
+    assert_eq!(seq2, 2);
+
+    // 未登记的 chat：None（主动消息旧行为）
+    assert!(QQChannel::resolve_passive_reply(&map, "c2c:ghost").is_none());
+}
+
+#[test]
+fn bug052_passive_reply_use_cap_and_expiry() {
+    let map = parking_lot::Mutex::new(HashMap::new());
+
+    // 用尽上限（5 次）→ 第 6 次解析 None 并清项
+    QQChannel::record_passive_reply(&map, "group:g1", "mid-cap");
+    for i in 1..=5 {
+        let (_, seq) = QQChannel::resolve_passive_reply(&map, "group:g1")
+            .unwrap_or_else(|| panic!("第 {i} 次应在窗口内"));
+        assert_eq!(seq, i);
+    }
+    assert!(
+        QQChannel::resolve_passive_reply(&map, "group:g1").is_none(),
+        "超 5 次必须耗尽"
+    );
+
+    // 过期项（回拨 Instant）→ None 并清项
+    map.lock().insert(
+        "group:g2".to_string(),
+        (
+            "mid-old".to_string(),
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(
+                    PASSIVE_REPLY_WINDOW_SECS + 30,
+                ))
+                .expect("回拨 330s 不溢出"),
+            0,
+        ),
+    );
+    assert!(
+        QQChannel::resolve_passive_reply(&map, "group:g2").is_none(),
+        "超窗 msg_id 必须回落主动消息（旧行为）"
+    );
+    assert!(!map.lock().contains_key("group:g2"), "过期项必须被清掉");
+
+    // 登记时顺手清理：插入过期项后再登记新键，旧键消失
+    map.lock().insert(
+        "group:g3".to_string(),
+        (
+            "stale".to_string(),
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(
+                    PASSIVE_REPLY_WINDOW_SECS + 30,
+                ))
+                .expect("回拨不溢出"),
+            0,
+        ),
+    );
+    QQChannel::record_passive_reply(&map, "group:g4", "fresh");
+    assert!(!map.lock().contains_key("group:g3"), "登记触发过期清扫");
+    assert!(map.lock().contains_key("group:g4"));
 }

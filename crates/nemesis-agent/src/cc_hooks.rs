@@ -1203,14 +1203,29 @@ pub async fn run_hook_script(
     });
     match tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), child.wait()).await {
         Ok(Ok(status)) => {
-            let out = out_task.await.unwrap_or_default();
-            let err = err_task.await.unwrap_or_default();
+            // 排水收尾护栏（BUG-20261220-017）：hook 脚本后台化孙进程持
+            // 住管道写端时，裸 await 会无限悬挂（超时只罩 child.wait）。
+            // 2s 宽限到点放弃（决议 JSON 本应先写完再退出；后台常驻进程
+            // 的残留输出无消费价值），放弃时 stderr 注记。
+            let (out_bytes, err_bytes, abandoned) =
+                match tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::join!(out_task, err_task)
+                })
+                .await
+                {
+                    Ok((o, e)) => (o.unwrap_or_default(), e.unwrap_or_default(), false),
+                    Err(_) => (Vec::new(), Vec::new(), true),
+                };
+            let mut stderr = nemesis_utils::child_decode::decode_child_output(&err_bytes);
+            if abandoned {
+                stderr.push_str("\n[hook 输出排水超宽限：后台子进程仍占住管道，输出可能不完整]");
+            }
             ScriptOutcome {
                 code: status.code(),
                 // 解码走单一真相源（BUG-20261115-034）：hook 经 cmd /C 无控制台
                 // 管道执行，cmd 内建/控制台工具输出按 OEM 码页产出。
-                stdout: nemesis_utils::child_decode::decode_child_output(&out),
-                stderr: nemesis_utils::child_decode::decode_child_output(&err),
+                stdout: nemesis_utils::child_decode::decode_child_output(&out_bytes),
+                stderr,
                 timed_out: false,
             }
         }

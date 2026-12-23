@@ -210,6 +210,8 @@ pub(crate) fn workdir_contract_block(
 /// 补充段）；`Some(section)` = 调用方把 section 前置进任务卡顶部——
 /// 镜像成功 = 路径注记；镜像失败 = 降级段（截断全文 + 失败原因注记，
 /// 信息可用性保底）。
+// BUG-20261219-024：镜像常量随 requirement-dev 闸——关（导引段同闸不产生）= 恒 None。
+#[cfg(feature = "requirement-dev")]
 fn mirror_requirement_doc(
     repo_dir: &std::path::Path,
     exec_root: &std::path::Path,
@@ -243,6 +245,15 @@ fn mirror_requirement_doc(
         Ok(()) => Some(requirement_doc_mirror_note()),
         Err(e) => Some(requirement_doc_fallback_section(trimmed, &e.to_string())),
     }
+}
+
+/// BUG-20261219-024：requirement-dev 关臂——无导引段可指路，prompt 不补段。
+#[cfg(not(feature = "requirement-dev"))]
+fn mirror_requirement_doc(
+    _repo_dir: &std::path::Path,
+    _exec_root: &std::path::Path,
+) -> Option<String> {
+    None
 }
 
 /// 网关侧本地执行器：项目 loop 管理器 / 看板 store / 评审依赖集 /
@@ -743,6 +754,8 @@ impl ExecutionBackend for GatewayLocalExecutor {
         let generation = req.generation;
         // 无人值守自动放行旗标（派发入口三态解析随请求下行；worker 执行窗
         // RAII 挂/摘会话级放行——见 unattended_approval 模块注释）。
+        // BUG-20261219-024：守卫模块随 cluster+security 闸，旗标随 security 闸（关 = 无守卫）。
+        #[cfg(feature = "security")]
         let board_unattended = req.board_unattended;
         let timeout_secs = local_dispatch_timeout_secs();
         let deadline = if timeout_secs == 0 {
@@ -758,11 +771,15 @@ impl ExecutionBackend for GatewayLocalExecutor {
             // 无人值守执行窗守卫（BUG 2026-12-03）：任务会话挂会话级全部放行，
             // 任务窗结束 RAII 摘除——Done/Failed/Estop/Timeout/叫停全部退出臂
             // 都经 Drop 收口。状态槽缺席（无 security 面）= None 无守卫。
+            // BUG-20261219-024：security 关（模块随 cluster+security 闸）= 无守卫，cluster_agent 同款两臂。
+            #[cfg(feature = "security")]
             let _unattended_guard = board_unattended
                 .then(|| {
                     crate::approval::unattended_approval::UnattendedApprovalGuard::arm(&session_key)
                 })
                 .flatten();
+            #[cfg(not(feature = "security"))]
+            let _unattended_guard = ();
             // 三臂竞速：执行链 / estop / 超时。run_detached 的 estop 冻结
             // 也会以 Err 收场——分类面 engaged 优先（Failed 臂归 estop 类）。
             enum LocalOutcome {
@@ -913,6 +930,8 @@ fn local_dispatch_timeout_secs() -> u64 {
 /// 非 git 目录 / 文件形态.git（worktree 链接）/ 空仓（无 HEAD commit）=
 /// None + WARN（交付捕获缺席可观测，不阻断发车；镜像 ensure_exec_repo
 /// 对文件形态.git 的裁决）。
+// BUG-20261219-024：git2 随 checkpoint-git 闸——关 = 恒 None（交付捕获缺席可观测点在 capture_delivery 既有 WARN）。
+#[cfg(feature = "checkpoint-git")]
 fn pin_local_baseline(project_dir: &std::path::Path, task_id: &str) -> Option<DeliveryBaseline> {
     let dot_git = project_dir.join(".git");
     if !dot_git.is_dir() {
@@ -945,6 +964,12 @@ fn pin_local_baseline(project_dir: &std::path::Path, task_id: &str) -> Option<De
             None
         }
     }
+}
+
+/// BUG-20261219-024：checkpoint-git 关臂——无 git 面，交付基线恒 None（不阻断发车）。
+#[cfg(not(feature = "checkpoint-git"))]
+fn pin_local_baseline(_project_dir: &std::path::Path, _task_id: &str) -> Option<DeliveryBaseline> {
+    None
 }
 
 /// 本地交付捕获 + 落账（capture → record 两步合一，`pub(crate)` 供回归锁

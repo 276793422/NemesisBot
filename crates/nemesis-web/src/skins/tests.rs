@@ -1,6 +1,7 @@
 //! skins 模块测试（内联纪律：生产文件只留 `mod tests;` 声明）。
 
 use super::*;
+use crate::ANCHOR_ENV_LOCK;
 use axum::body::Body;
 use axum::http::Request;
 use tower::ServiceExt;
@@ -597,12 +598,11 @@ fn tempdir() -> tempfile::TempDir {
 
 // ===== 渠道安装 + 吊销第五态 + CSS url() 消毒=====
 
-/// 锚 env 串行锁：`NEMESIS_ROOT_ANCHOR` 是进程全局，hooks 测试（本文件）、
-/// handlers 测试（`handlers/skins/tests.rs`）与 selfupdate 测试
-/// （`selfupdate/tests.rs` 的 RuntimeAnchorGuard，BUG-20261129-017 起）经
-/// `crate::skins::tests::ANCHOR_ENV_LOCK` 共用同一把——锚在场的断言窗口
-/// 内禁止其它测试并发读锚（resolve_anchors 在 install/scan 内部读 env）。
-pub(crate) static ANCHOR_ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+// 锚 env 串行锁：`NEMESIS_ROOT_ANCHOR` 是进程全局，本文件锚测试与
+// selfupdate 测试（`RuntimeAnchorGuard`）经同一把串行化——锚在场的
+// 断言窗口内禁止其它测试并发读锚（resolve_anchors 在 install/scan
+// 内部读 env）。锁本体住 crate 根 `crate::ANCHOR_ENV_LOCK`
+//（BUG-20261219-023 上移，selfupdate-only 裁剪配置也能编译）。
 
 /// RAII：设定/摘除 `NEMESIS_ROOT_ANCHOR`，drop 恢复原值（panic 展开也恢复）。
 /// 测试构建下 `NEMESIS_BUILD_ROOT_ANCHOR` 缺省 → resolve_anchors 走运行时

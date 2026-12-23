@@ -31,6 +31,7 @@ mod strict_channel_refusal {
             Vec::new(),
             true,
             None,
+            None,
         )
         .expect("build_executor_channel_with_extra_roots")
         .expect("enabled=true → Some(channel)");
@@ -73,6 +74,7 @@ mod strict_channel_refusal {
             Vec::new(),
             true,
             None,
+            None,
         )
         .expect("build_executor_channel_with_extra_roots")
         .expect("enabled=true → Some(channel)");
@@ -110,6 +112,7 @@ mod dacl_hook_wiring {
             handle.clone(),
             Vec::new(),
             true,
+            None,
             None,
         )
         .expect("build_executor_channel_with_extra_roots")
@@ -167,6 +170,7 @@ mod dacl_hook_wiring {
             store.handle(),
             Vec::new(),
             true,
+            None,
             None,
         )
         .expect("build")
@@ -316,6 +320,7 @@ mod layer0_and_live_probe {
             Vec::new(),
             true,
             None,
+            None,
         )
         .expect("build must not error on disabled config");
         assert!(channel.is_none(), "enabled=false → Layer 0, no channel");
@@ -330,6 +335,7 @@ mod layer0_and_live_probe {
             store.handle(),
             Vec::new(),
             true,
+            None,
             None,
         )
         .expect("build must not error on missing executor section");
@@ -347,6 +353,7 @@ mod layer0_and_live_probe {
             store.handle(),
             Vec::new(),
             true,
+            None,
             None,
         )
         .expect("build")
@@ -402,6 +409,7 @@ mod layer0_and_live_probe {
             Vec::new(),
             true,
             None,
+            None,
         )
         .expect("build")
         .expect("enabled=true → Some");
@@ -452,6 +460,7 @@ mod w5r2 {
             },
             Vec::new(),
             true,
+            None,
             None,
         )
         .expect("build_executor_channel")

@@ -35,7 +35,7 @@ type Message struct {
 	Parts []ContentPart `json:"-"`
 }
 
-// EffectiveMessages 返回剥掉尾部 <system-reminder> user 帧后的有效对话。
+// EffectiveMessages 返回剥掉尾部 <system-reminder> 帧后的有效对话。
 //
 // BUG-20261215-002：提示词稳定前缀拆分（网关 2026-12-14 起）把时间/环境/
 // 模式快照以 user 角色 <system-reminder> 帧追加在任务文本**之后**——按
@@ -45,11 +45,16 @@ type Message struct {
 // （handlers）先剥再派发，桩模型只见「有效对话」。与 R6160 侧
 // verify-mock-llm.mjs 的同名剥尾修复同族（node 侧先修，Go 侧补齐）。
 // 复用 isSystemReminderWrapper 单一判定（newestStreamMarker 同款）。
+//
+// BUG-20261220-007：剥帧谓词按**内容**不按角色——快照帧 role 由
+// agents.defaults.snapshot_role 配置（默认 user，"system" 为合法值，
+// 服务 strict chat template 的 user/user 相邻拒绝场景），role 门控会在
+// 该配置下漏剥（002 修复的复活面）。
 func EffectiveMessages(messages []Message) []Message {
 	end := len(messages)
 	for end > 0 {
 		m := messages[end-1]
-		if m.Role == "user" && isSystemReminderWrapper(m.Content) {
+		if isSystemReminderWrapper(m.Content) {
 			end--
 			continue
 		}

@@ -62,11 +62,20 @@ impl CycleStore {
 
         let file_path = month_dir.join(format!("{}.jsonl", day_part));
 
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&file_path)
-            .await?;
+        // 逐条撕裂尾修复撤除（BUG-20261222-019，chat_log BUG-20261222-012
+        // 同判据）：cycle 日文件无锁多写者（gateway learning_engine 循环与
+        // CLI forge reflect 跨进程并发 append），补尾的探测+写与他写者
+        // write_all 半途不可区分，补出的 `\n` 劈行。崩溃残留尾行由读端
+        // 逐行隔离兜底（read_all 走 decode_jsonl_lines，粘行只损失粘住
+        // 那条）。
+        let mut file = {
+            let std_file = std::fs::OpenOptions::new()
+                .read(true)
+                .create(true)
+                .append(true)
+                .open(&file_path)?;
+            tokio::fs::File::from_std(std_file)
+        };
 
         let mut line = serde_json::to_string(cycle)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
@@ -128,12 +137,11 @@ impl CycleStore {
                     }
                 }
 
-                let content = tokio::fs::read_to_string(month_path.join(name_str)).await?;
-                for line in content.lines() {
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
+                // 逐行解码（BUG-20261222-006）：单月文件撕裂尾只损失该行，
+                // 不让一个坏月文件 Err 毒化全部历史读取。
+                let raw = tokio::fs::read(month_path.join(name_str)).await?;
+                let (lines, _invalid) = nemesis_utils::file::decode_jsonl_lines(&raw);
+                for line in &lines {
                     if let Ok(cycle) = serde_json::from_str::<LearningCycle>(line) {
                         results.push(cycle);
                     }
