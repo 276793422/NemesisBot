@@ -16,7 +16,7 @@
 //!   快照捕获，restore_code_scoped 还原**上一版内容**而非删除文件。
 
 use super::Tool;
-use super::fs::{EditFileTool, WriteFileTool};
+use super::fs::{DeleteFileTool, EditFileTool, WriteFileTool};
 use crate::checkpoint::CheckpointStore;
 use crate::loop_tools::FileChangeKind;
 use std::fs;
@@ -198,6 +198,67 @@ async fn rewind_restores_rel_path_overwrite_baseline() {
         fs::read_to_string(root.join("a.txt")).unwrap(),
         "v1",
         "rewind over overwrite turn must restore pre-turn content v1"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+// --------------------------------------------------------------------------
+// BUG-20261224-009：DeleteFileTool::preview 围栏/存在性对齐（039 横扫「Delete
+// 免疫」判词的漏审维度——判词只覆盖 Create 误报形态，未覆盖围栏/幻影基线）。
+// preview 必须 mirror execute 的失败面：围栏必拒 → None（无基线可预览）、
+// 不存在/是目录 → None（execute 报错不删），界内现存文件 → Some(Delete)。
+// --------------------------------------------------------------------------
+
+#[test]
+fn preview_delete_outside_ws_returns_none() {
+    let root = temp_root("del_out");
+    let outside = temp_root("del_out_tgt");
+    let out_file = outside.join("secret.txt");
+    fs::write(&out_file, "outside content").unwrap();
+    let tool = DeleteFileTool::with_boundary(Arc::new(boundary(&root)));
+    let args = format!(
+        r#"{{"path":"{}"}}"#,
+        out_file.display().to_string().replace('\\', "/")
+    );
+    assert!(
+        tool.preview(&args).is_none(),
+        "fence-doomed out-of-root delete must not preview a baseline \
+         (old code returned Some(Delete) on the raw declared path → checkpoint \
+         read the outside file's content into turn snapshot and rewind wrote \
+         it back unfenced)"
+    );
+    let _ = fs::remove_dir_all(&outside);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn preview_delete_missing_file_or_dir_returns_none() {
+    let root = temp_root("del_noent");
+    let tool = DeleteFileTool::with_boundary(Arc::new(boundary(&root)));
+    assert!(
+        tool.preview(r#"{"path":"ghost.txt"}"#).is_none(),
+        "execute fails File not found — no baseline to preview"
+    );
+    fs::create_dir_all(root.join("subdir")).unwrap();
+    assert!(
+        tool.preview(r#"{"path":"subdir"}"#).is_none(),
+        "execute rejects directories — no baseline to preview"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn preview_delete_in_root_existing_is_delete() {
+    let root = temp_root("del_ok");
+    fs::write(root.join("a.txt"), "v1").unwrap();
+    let tool = DeleteFileTool::with_boundary(Arc::new(boundary(&root)));
+    let fc = tool
+        .preview(r#"{"path":"a.txt"}"#)
+        .expect("in-root existing file delete must preview a baseline");
+    assert!(
+        matches!(fc.kind, FileChangeKind::Delete),
+        "kind must stay Delete, got {:?}",
+        fc.kind
     );
     let _ = fs::remove_dir_all(&root);
 }

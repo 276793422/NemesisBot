@@ -1120,6 +1120,18 @@ pub(crate) fn apply_edit_to_content(
     replace_all: bool,
     path_disp: &str,
 ) -> Result<EditOutcome, String> {
+    // 空 old_text 无锚（BUG-20261224-010）：`matches("")` 按字符边界计数
+    // （非空文件 = chars+1 处），单处替换走 replacen 前插、replace_all 走
+    // replace 全位交错损毁文件。级联层同判词（edit_replacers「空/全空白
+    // old 无锚可依」）先落地，exact 臂漏挂同款闸。只拒 is_empty 不拒
+    // trim-empty——纯空白 old（空格→制表符替换）是合法锚。
+    if old_text.is_empty() {
+        return Err(format!(
+            "old_text must not be empty: there is no anchor text to locate \
+             the replacement in {}",
+            path_disp
+        ));
+    }
     let count = content.matches(old_text).count();
     if count > 1 && !replace_all {
         let lines = edit_hint::match_line_numbers(content, old_text);
@@ -1818,6 +1830,22 @@ impl Tool for DeleteFileTool {
 
     fn preview(&self, args: &str) -> Option<FileChange> {
         let path = extract_path(args).ok()?;
+        // 围栏/存在性对齐（BUG-20261224-009）：preview 必须 mirror execute 的
+        // 失败面。039 横扫判词「Delete 免疫」只覆盖 Create 误报形态，围栏维度
+        // 漏审——界外路径（围栏必拒）照样 Some 会让 checkpoint 把界外文件全文
+        // 读进 turn 快照（safe_path 对绝对路径不设防；logs/checkpoints 读族
+        // 不设围栏 = agent 可回读，构成围栏读侧旁路），rewind 还原臂不设围栏
+        // 又把内容写回界外（BUG-20261127-048 契约：围栏必死的操作不许预览
+        // 基线）。execute 的早退失败点（不存在 / 是目录）同样不会发生删除。
+        // 删除不做知识库重定向（execute 同款 resolve_tool_path），声明路径与
+        // execute 所见一致；FileChange.path 保持裸 args 形态（039 设计注记：
+        // checkpoint 记录 / 消息↔文件映射消费语义不变）。
+        let resolved =
+            resolve_tool_path(&path, self.boundary.as_deref(), FenceOpFamily::WriteDelete).ok()?;
+        if !resolved.is_file() {
+            // execute 要求存在且非目录，否则报错不删——无基线可预览。
+            return None;
+        }
         Some(FileChange {
             path,
             kind: FileChangeKind::Delete,

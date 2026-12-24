@@ -2581,12 +2581,33 @@ impl CheckpointStore {
     /// 工具入参逐字串（常态绝对路径）——不归一直接喂树接口必错位。工作区
     /// 内绝对路径剥根：先词法剥，失败再双方 canonicalize（8.3 短名 / 大小
     /// 写 / `\\?\` 形态差异兜底，已删文件此路不可达）；相对输入原样归一；
-    /// `..` / 界外 / 无法确定 → None（消费方按 hybrid/raw 兜底，绝不猜）。
+    /// 界外 / 无法确定 → None（消费方按 hybrid/raw 兜底，绝不猜）。
+    ///
+    /// BUG-20261224-011：`..` 形态声明路径先 FS 级解析到实际落点再求 rel
+    /// （相对输入先 join root——canonicalize 对相对路径按进程 CWD 展开），
+    /// 同物异形声明（`sub/../x.txt` 与 `x.txt`）归一进同一 dedup 键；旧
+    /// 一刀切 None → 形态变体绕过 hybrid_seen 去重，mid-turn 内容冒充最早
+    /// 基线（BUG-20261110-047 同族复发窗）。解析仍含 `..`（越根悬空）维持
+    /// 旧保守 None（与 path_inside_root 同语义）。
     pub(crate) fn repo_relative_path(&self, path: &str) -> Option<String> {
-        if path.contains("..") {
-            return None; // 保守：与 path_inside_root 同语义
-        }
-        let norm = Self::norm_path_form(path);
+        let path: String = if path.contains("..") {
+            let joined = if Path::new(path).is_absolute() {
+                std::path::PathBuf::from(path)
+            } else {
+                self.root.join(path)
+            };
+            let resolved = nemesis_path::paths::canonicalize_for_compare(&joined);
+            if resolved
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return None; // 解析后仍越根悬空：保守拒绝（旧语义）
+            }
+            resolved.to_string_lossy().into_owned()
+        } else {
+            path.to_string()
+        };
+        let norm = Self::norm_path_form(&path);
         if !norm.is_empty() && !norm.starts_with('/') && !Self::is_windows_abs(&norm) {
             return Some(norm); // 相对输入
         }
@@ -2733,14 +2754,38 @@ impl CheckpointStore {
     /// 调用进入 checkpoint；restore 只是重放。checkpoint 存储本身即 restore
     /// 的信任锚（能篡改它的人早已能改写任意快照内容），边界拦不住新增威胁
     /// 反而砍掉合法功能。
+    ///
+    /// BUG-20261224-011：含 `..` 的声明路径不再一刀切 None——声明式工具
+    /// （write/edit 族按 039 契约声明裸 args 路径）完全可能以 `sub/../x.txt`
+    /// 形态触碰真实文件，execute 侧经 canonicalize_for_compare 归一后正常
+    /// 落盘；快照/还原侧旧一刀切 None → 基线读不到（capture_failures）或
+    /// 还原 IO 静默跳过。现 FS 级解析到实际落点再 IO（相对输入先 join
+    /// root——canonicalize 对相对路径按进程 CWD 展开，工作区相对声明必须
+    /// 锚定 root）；解析结果仍含 `..`（越根悬空，如 `../..`）维持旧保守
+    /// None。与 SAN-10 结论不冲突：不新增边界校验，只是把 IO 目标对齐到
+    /// 工具真正触碰的文件。
     fn safe_path(&self, p: &str) -> Option<PathBuf> {
-        if p.contains("..") {
-            return None;
-        }
-        let abs = if Path::new(p).is_absolute() {
-            PathBuf::from(p)
+        let path = if p.contains("..") {
+            let joined = if Path::new(p).is_absolute() {
+                PathBuf::from(p)
+            } else {
+                self.root.join(p)
+            };
+            let resolved = nemesis_path::paths::canonicalize_for_compare(&joined);
+            if resolved
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return None; // 解析后仍越根悬空：保守拒绝（旧语义）
+            }
+            resolved
         } else {
-            self.root.join(p)
+            PathBuf::from(p)
+        };
+        let abs = if path.is_absolute() {
+            path
+        } else {
+            self.root.join(path)
         };
         Some(abs)
     }

@@ -98,3 +98,55 @@ async fn truncate_from_removes_persisted_turn_files() {
     assert_eq!(metas[0].turn, 1);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// BUG-20261224-011：`..` 形态声明路径双连失真。
+/// 旧代码 safe_path/repo_relative_path 对含 `..` 路径一刀切 None：
+/// ① 基线读不到（content=None → restore capture_failures，还原诚实失败）；
+/// ② dedup 键按声明形态分裂（`sub/../x.txt` raw: vs `x.txt` rel:）→
+/// 形态变体绕过去重，mid-turn 内容冒充最早基线（BUG-20261110-047 同族
+/// 复发窗：restore「applied」写回的却是变更后内容 = 静默假还原）。
+/// FS 级解析后同物同键、基线按实际落点 IO。
+#[tokio::test]
+async fn dotdot_declared_path_baseline_captured_and_restorable() {
+    let root = temp_root("dotdot");
+    let ckpt_dir = root.join(".checkpoints").join("dotdot.ckpt");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::write(root.join("x.txt"), "v1").unwrap();
+
+    let store = CheckpointStore::new(Some(ckpt_dir), root.clone());
+    store.begin(1, "dotdot turn");
+    store
+        .snapshot(&FileChange {
+            path: "sub/../x.txt".to_string(),
+            kind: FileChangeKind::Modify,
+        })
+        .await;
+    // 轮内变更 + 第二形态声明同一文件（旧代码两键并存，v2 冒充基线）。
+    std::fs::write(root.join("x.txt"), "v2").unwrap();
+    store
+        .snapshot(&FileChange {
+            path: "x.txt".to_string(),
+            kind: FileChangeKind::Modify,
+        })
+        .await;
+
+    let report = store.restore_code(1).await;
+    assert!(
+        !report.written.is_empty(),
+        "baseline must be captured and restored, failures={:?}",
+        report.failures
+    );
+    assert!(
+        report.failures.is_empty(),
+        "no capture failures expected: {:?}",
+        report.failures
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("x.txt")).unwrap(),
+        "v1",
+        "restore must bring back turn-start content v1 \
+         (old code either honestly failed capture or silently wrote v2 back)"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
