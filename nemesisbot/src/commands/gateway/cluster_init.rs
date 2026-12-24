@@ -46,6 +46,162 @@ use super::{sweep_dispatch_timeouts, write_back_board_dispatch};
 #[cfg(feature = "cluster")]
 use crate::common;
 
+// ---------------------------------------------------------------------------
+// peer_chat 就绪闸（BUG-20261224-015）
+// ---------------------------------------------------------------------------
+
+/// peer_chat 真 handler 槽内容：(PeerChatHandler, Arc<Cluster>)——与原
+/// 「装配尾段直接注册」闭包捕获的二元组同构，只是捕获点前移。
+#[cfg(feature = "cluster")]
+type PeerChatReady = (
+    Arc<nemesis_cluster::rpc::peer_chat_handler::PeerChatHandler>,
+    Arc<nemesis_cluster::cluster::Cluster>,
+);
+
+/// 就绪闸等待上限。必须小于派发侧 RPC 超时（board 派发
+/// `call_with_timeout` 30s）：装配真的没走完时，本侧 error 帧先于对端
+/// 超时到达，派发侧按「handler 失败」补偿（D0b 转派失败注释）而不是
+/// 悬到超时。实测装配间隙 ~1.6s，上限只作 fail-closed 兜底。
+#[cfg(feature = "cluster")]
+const PEER_CHAT_READY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// 就绪闸轮询步长（就绪延迟上界 = 一个步长）。
+#[cfg(feature = "cluster")]
+const PEER_CHAT_READY_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// 等待 peer_chat 真 handler 就绪：槽已填即返回真身；未填则有界轮询，
+/// 超过 `budget` 仍未填 → `Err`（fail-closed：调用方回 error 帧，绝不回
+/// 假 ACK）。`budget` 为零 = 只探一次（单测用；生产恒传
+/// [`PEER_CHAT_READY_WAIT`]）。对槽内容泛型只为单测免建真 Cluster。
+#[cfg(feature = "cluster")]
+fn peer_chat_wait_ready<T: Clone>(
+    slot: &std::sync::OnceLock<T>,
+    budget: std::time::Duration,
+) -> Result<T, String> {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(ready) = slot.get() {
+            return Ok(ready.clone());
+        }
+        let waited = start.elapsed();
+        if waited >= budget {
+            return Err(format!(
+                "peer_chat handler not ready after {}ms (gateway cluster assembly incomplete)",
+                waited.as_millis()
+            ));
+        }
+        std::thread::sleep(PEER_CHAT_READY_POLL);
+    }
+}
+
+/// 把 gated peer_chat handler 交给 `register`（生产 = `cluster.
+/// register_rpc_handler`；单测 = `RpcServer::register_handler`，经真
+/// handler 表回归）。handler 语义：先过就绪闸（窗口期保持、超时
+/// fail-closed 回 error），就绪后 `serve(真身, payload)`。槽内容与真身
+/// 处理泛型化只为单测免建真 Cluster——生产恒为 [`PeerChatReady`] +
+/// [`peer_chat_serve`]。
+#[cfg(feature = "cluster")]
+fn register_peer_chat_gated<T, F>(
+    register: F,
+    slot: &Arc<std::sync::OnceLock<T>>,
+    budget: std::time::Duration,
+    serve: fn(T, serde_json::Value) -> Result<serde_json::Value, String>,
+) -> Result<(), String>
+where
+    T: Clone + Send + Sync + 'static,
+    F: FnOnce(&str, nemesis_cluster::rpc::server::RpcHandlerFn) -> Result<(), String>,
+{
+    let slot = Arc::clone(slot);
+    register(
+        "peer_chat",
+        Box::new(move |payload| {
+            // 真 handler 就绪闸：窗口期到达的请求保持到就绪。
+            let wait_start = std::time::Instant::now();
+            let ready = match peer_chat_wait_ready(&slot, budget) {
+                Ok(ready) => ready,
+                Err(e) => {
+                    let task_id = payload
+                        .get("task_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    error!(
+                        task_id = %task_id,
+                        "[Gateway] peer_chat 就绪闸等待超时（拒绝，不回假 ACK）: {}",
+                        e
+                    );
+                    return Err(e);
+                }
+            };
+            let waited = wait_start.elapsed();
+            if waited >= PEER_CHAT_READY_POLL {
+                info!(
+                    waited_ms = waited.as_millis() as u64,
+                    "[Gateway] peer_chat 就绪闸放行（请求在真 handler 装配期间到达，已保持）"
+                );
+            }
+            serve(ready, payload)
+        }),
+    )
+}
+
+/// peer_chat 处理本体（真 handler 就绪后；原「装配尾段直接注册」闭包体
+/// 逐字迁出）。
+#[cfg(feature = "cluster")]
+fn peer_chat_serve(
+    (handler_ref, cluster_ref): PeerChatReady,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    // Extract source node ID from RPC metadata injected by the server.
+    let source_node_id = payload
+        .get("_rpc")
+        .and_then(|r| r.get("from"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    if !source_node_id.is_empty() {
+        // Register the remote node in our registry so we can callback later.
+        // The remote node may not be known via UDP discovery yet (static peers
+        // use peer names, not node_ids). We use the RPC port from the payload
+        // (sent by the remote node's ClusterRpcTool).
+        if cluster_ref.get_peer(&source_node_id).is_none() {
+            // 根修：不再以硬编码缺省值（name=id、
+            // 127.0.0.1、"worker"、"general"、21949 fallback）直接
+            // 登记——RPC 先于 announce 到达时会触发地址匹配占位
+            // 升级，把 operator 配置的 role=coordinator/category/
+            // udp 地址整体覆盖成缺省值并落盘 peers.toml（重启复
+            // 活，worker_sync_once 找不到 coordinator）。改为
+            // cluster 侧继承占位身份（payload 缺端口提示时传 0，
+            // 由占位端口派生）。
+            // 远端自报端口先在 u64 域验域再 cast（web handlers/
+            // cluster 同款习语）——裸 `as u16` 会把 70000 回绕成
+            // 4464 穿过 0 哨兵闸，register_rpc_peer 落错端口。
+            // 越域归 0 = 缺端口提示哨兵（由占位端口派生）。
+            let remote_rpc_port = payload
+                .get("_source_rpc_port")
+                .and_then(|v| v.as_u64())
+                .filter(|p| *p > 0 && *p <= u16::MAX as u64)
+                .unwrap_or(0) as u16;
+            cluster_ref.register_rpc_peer(&source_node_id, remote_rpc_port);
+        }
+    }
+
+    // Pass RpcMeta to PeerChatHandler so it can read source_node_id from
+    // `rpc_meta.from` (authoritative wire-level sender ID) and chat_id from
+    // `payload._source.chat_id` (filled by the originating node's tasks_submit).
+    // Together these form the composite session_key `cluster_rpc:{node_id}/{chat_id}`
+    // for LLM conversation isolation.
+    let rpc_meta = nemesis_cluster::rpc::peer_chat_handler::RpcMeta {
+        from: if source_node_id.is_empty() {
+            None
+        } else {
+            Some(source_node_id.clone())
+        },
+    };
+    let ack = handler_ref.handle(payload, Some(rpc_meta));
+    Ok(serde_json::to_value(&ack).unwrap_or_else(|_| serde_json::json!({"status": "error"})))
+}
+
 /// PB-2 产物 struct。无门 trio 由 SharedResources（PB-4）无门
 /// 消费；cluster 门字段由 PB-3/PB-5/PB-7 消费。未启用 cluster 时整体为
 /// None/缺省——与原 pre-block 前向声明语义一致。
@@ -522,6 +678,35 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
         // Register RPC handlers on the server
         if let Err(e) = cluster.register_basic_handlers() {
             warn!("[Gateway] Failed to register basic RPC handlers: {}", e);
+        }
+
+        // --- peer_chat 就绪闸（BUG-20261224-015）：抢占在 RPC 端口开放之前 ---
+        // 真 PeerChatHandler 要到本块后段（~800 行装配之后）才就绪，而 RPC
+        // 端口在下面的 `rpc_server_ref.start()` 就已开放——窗口期内到达的
+        // peer_chat 落进 RpcServer 的默认桩：只回 `accepted` 不入队（假 ACK）。
+        // 实证（cluster UAT T47，12-24 ET39/ET40 连发）：节点 B 重启，RPC
+        // 端口开放比真 handler 注册早 ~1.6s；A 的健康探针在窗口内成功 →
+        // Offline→Online 翻转 → D0b 重平衡把排队单转派给 B → 被默认桩吞掉
+        // → 发放账本停在 [cancelled, dispatched]。
+        // 修法：这里先把 gated handler 装进 live handler 表（覆盖默认桩），
+        // 真 handler 未就绪时请求**有界等待**（不回假 ACK），就绪即交真身；
+        // 超时回 error 帧（派发侧按失败补偿——fail-closed）。等待上限远小于
+        // 派发侧 RPC 超时（board 派发 30s）。handler 跑在
+        // `run_off_worker`（block_in_place）内，有界睡眠不卡 runtime。
+        let peer_chat_ready: Arc<std::sync::OnceLock<PeerChatReady>> =
+            Arc::new(std::sync::OnceLock::new());
+        if let Err(e) = register_peer_chat_gated(
+            |action, handler| cluster.register_rpc_handler(action, handler),
+            &peer_chat_ready,
+            PEER_CHAT_READY_WAIT,
+            peer_chat_serve,
+        ) {
+            // 抢占失败 = 默认桩仍在位（窗口期可吞单）。cluster.start() 已
+            // 先行，正常不可达；留 error 取证。
+            error!(
+                "[Gateway] peer_chat 就绪闸注册失败——RPC 端口开放后将回落默认桩（假 ACK 风险）: {}",
+                e
+            );
         }
 
         // Start RPC server (network operation — only when cluster is fully enabled).
@@ -1350,69 +1535,13 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
             }
         }
 
-        // --- Register peer_chat handler (needs Arc<Cluster> to register remote nodes) ---
-        {
-            let handler_ref = handler_arc.clone();
-            let cluster_ref = cluster.clone();
-            let _ = cluster.register_rpc_handler(
-                "peer_chat",
-                Box::new(move |payload| {
-                    // Extract source node ID from RPC metadata injected by the server.
-                    let source_node_id = payload
-                        .get("_rpc")
-                        .and_then(|r| r.get("from"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-
-                    if !source_node_id.is_empty() {
-                        // Register the remote node in our registry so we can callback later.
-                        // The remote node may not be known via UDP discovery yet (static peers
-                        // use peer names, not node_ids). We use the RPC port from the payload
-                        // (sent by the remote node's ClusterRpcTool).
-                        if cluster_ref.get_peer(&source_node_id).is_none() {
-                            // 根修：不再以硬编码缺省值（name=id、
-                            // 127.0.0.1、"worker"、"general"、21949 fallback）直接
-                            // 登记——RPC 先于 announce 到达时会触发地址匹配占位
-                            // 升级，把 operator 配置的 role=coordinator/category/
-                            // udp 地址整体覆盖成缺省值并落盘 peers.toml（重启复
-                            // 活，worker_sync_once 找不到 coordinator）。改为
-                            // cluster 侧继承占位身份（payload 缺端口提示时传 0，
-                            // 由占位端口派生）。
-                            // 远端自报端口先在 u64 域验域再 cast（web handlers/
-                            // cluster 同款习语）——裸 `as u16` 会把 70000 回绕成
-                            // 4464 穿过 0 哨兵闸，register_rpc_peer 落错端口。
-                            // 越域归 0 = 缺端口提示哨兵（由占位端口派生）。
-                            let remote_rpc_port = payload
-                                .get("_source_rpc_port")
-                                .and_then(|v| v.as_u64())
-                                .filter(|p| *p > 0 && *p <= u16::MAX as u64)
-                                .unwrap_or(0)
-                                as u16;
-                            cluster_ref.register_rpc_peer(&source_node_id, remote_rpc_port);
-                        }
-                    }
-
-                    // Pass RpcMeta to PeerChatHandler so it can read source_node_id from
-                    // `rpc_meta.from` (authoritative wire-level sender ID) and chat_id from
-                    // `payload._source.chat_id` (filled by the originating node's tasks_submit).
-                    // Together these form the composite session_key `cluster_rpc:{node_id}/{chat_id}`
-                    // for LLM conversation isolation.
-                    let rpc_meta = nemesis_cluster::rpc::peer_chat_handler::RpcMeta {
-                        from: if source_node_id.is_empty() {
-                            None
-                        } else {
-                            Some(source_node_id.clone())
-                        },
-                    };
-                    let h = handler_ref.clone();
-                    let ack = h.handle(payload, Some(rpc_meta));
-                    Ok(serde_json::to_value(&ack)
-                        .unwrap_or_else(|_| serde_json::json!({"status": "error"})))
-                }),
-            );
-            info!("[Gateway] Registered PeerChatHandler (async LLM + callback) for peer_chat");
-        }
+        // --- peer_chat 真 handler 就绪（BUG-20261224-015 就绪闸回填）---
+        // gated handler 已在 RPC 端口开放前抢占注册（见上文「peer_chat
+        // 就绪闸」）；这里回填真身——窗口期保持的请求与本行之后到达的请求
+        // 同由 PeerChatHandler 处理（提 `_rpc.from`、自动登记未知节点、入队
+        // ClusterTaskList 异步处理）。OnceLock 单写：实例内只到本行一次。
+        let _ = peer_chat_ready.set((handler_arc.clone(), cluster.clone()));
+        info!("[Gateway] Registered PeerChatHandler (async LLM + callback) for peer_chat");
 
         // ---: 任务恢复 handler（query_task_result / confirm_task_delivery）---
         // gateway 装配不走 set_rpc_channel（该入口无人触发 →
@@ -2610,4 +2739,146 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
         #[cfg(all(feature = "board", feature = "cluster"))]
         transfer_outbox: transfer_outbox_for_wiring,
     })
+}
+
+#[cfg(all(test, feature = "cluster"))]
+mod peer_chat_ready_tests {
+    use super::{
+        PEER_CHAT_READY_POLL, PEER_CHAT_READY_WAIT, peer_chat_wait_ready, register_peer_chat_gated,
+    };
+    use nemesis_cluster::rpc::server::{RpcServer, RpcServerConfig};
+    use serde_json::json;
+    use std::sync::{Arc, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// 就绪后到达：零等待直取真身（budget=0 也成立）。
+    #[test]
+    fn ready_slot_returns_immediately() {
+        let slot: OnceLock<u32> = OnceLock::new();
+        let _ = slot.set(42);
+        let got = peer_chat_wait_ready(&slot, Duration::ZERO).expect("ready slot must resolve");
+        assert_eq!(got, 42);
+    }
+
+    /// 未就绪 + 零预算：拒绝（Err）而不是放行——fail-closed 契约本体。
+    #[test]
+    fn empty_slot_is_rejected_not_acked() {
+        let slot: OnceLock<u32> = OnceLock::new();
+        let start = Instant::now();
+        let err = peer_chat_wait_ready(&slot, Duration::ZERO)
+            .expect_err("empty slot with zero budget must be Err");
+        assert!(err.contains("not ready"), "unexpected error text: {err}");
+        // 只探一次：不得落入轮询睡眠。
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    /// T47 竞态本体：请求在装配间隙到达 → 保持到真 handler 就绪 → 交真身。
+    #[test]
+    fn request_during_gap_is_held_until_ready() {
+        let slot: Arc<OnceLock<u32>> = Arc::new(OnceLock::new());
+        let filler = Arc::clone(&slot);
+        let fill_after = Duration::from_millis(40);
+        std::thread::spawn(move || {
+            std::thread::sleep(fill_after);
+            let _ = filler.set(7);
+        });
+        let start = Instant::now();
+        let got = peer_chat_wait_ready(&slot, Duration::from_secs(10))
+            .expect("slot must be filled by the filler thread");
+        let waited = start.elapsed();
+        assert_eq!(got, 7);
+        // 保持时长 ≥ 填充延迟 − 一个轮询步长的调度松弛（Windows 计时器
+        // 粒度 ~15ms）：证明请求确实被保持，而不是提前放行/拒绝。
+        let slack = PEER_CHAT_READY_POLL + Duration::from_millis(15);
+        assert!(
+            waited + slack >= fill_after,
+            "request was not held until ready: waited {waited:?}"
+        );
+    }
+
+    /// 永不就绪：预算耗尽 → Err（不无限等，不假放行）。
+    #[test]
+    fn budget_expiry_rejects_when_never_ready() {
+        let slot: OnceLock<u32> = OnceLock::new();
+        let budget = Duration::from_millis(60);
+        let start = Instant::now();
+        let err = peer_chat_wait_ready(&slot, budget)
+            .expect_err("never-ready slot must exhaust budget with Err");
+        assert!(err.contains("not ready"), "unexpected error text: {err}");
+        let waited = start.elapsed();
+        assert!(waited >= budget, "gave up before budget: {waited:?}");
+        assert!(
+            waited < Duration::from_secs(5),
+            "overslept budget: {waited:?}"
+        );
+    }
+
+    /// T47 竞态回归锁（经真 RpcServer handler 表，与生产同一注册形态）：
+    /// gated handler 覆盖默认桩后，装配间隙到达的 peer_chat 被保持，真身
+    /// 就绪后拿到**真身应答**——而不是默认桩的假 ACK `accepted`。
+    #[test]
+    fn request_in_gap_is_held_then_served_by_real_handler() {
+        let server = Arc::new(RpcServer::new(RpcServerConfig::default()));
+        let slot: Arc<OnceLock<&'static str>> = Arc::new(OnceLock::new());
+        register_peer_chat_gated(
+            |action, handler| {
+                server.register_handler(action, handler);
+                Ok(())
+            },
+            &slot,
+            Duration::from_secs(30),
+            |real, _payload| Ok(json!({ "status": real })),
+        )
+        .expect("gated handler registration must succeed");
+
+        let srv = Arc::clone(&server);
+        let request = std::thread::spawn(move || {
+            srv.handle_request_sync("peer_chat", json!({ "task_id": "gap-1" }))
+        });
+        // 间隙内：请求必须仍被保持（未被默认桩假 ACK、未被拒绝）。
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !request.is_finished(),
+            "peer_chat in assembly gap must be held, not answered"
+        );
+
+        // 真身就绪 = 装配尾段回填槽。
+        let _ = slot.set("real");
+        let resp = request
+            .join()
+            .expect("request thread")
+            .expect("real handler must answer once ready");
+        assert_eq!(resp["status"], "real");
+    }
+
+    /// 装配始终没走完：超时回 Err（error 帧），不是默认桩的 `accepted`。
+    #[test]
+    fn request_when_never_ready_is_rejected_not_fake_acked() {
+        let server = RpcServer::new(RpcServerConfig::default());
+        let slot: Arc<OnceLock<&'static str>> = Arc::new(OnceLock::new());
+        register_peer_chat_gated(
+            |action, handler| {
+                server.register_handler(action, handler);
+                Ok(())
+            },
+            &slot,
+            Duration::from_millis(50),
+            |real, _payload| Ok(json!({ "status": real })),
+        )
+        .expect("gated handler registration must succeed");
+        let err = server
+            .handle_request_sync("peer_chat", json!({ "task_id": "never" }))
+            .expect_err("never-ready gate must reject with Err (no fake ACK)");
+        assert!(err.contains("not ready"), "unexpected error text: {err}");
+    }
+
+    /// 生产预算漂移锁：必须显著小于 board 派发侧 RPC 超时 30s
+    /// （`nemesis-web` handlers/board/cluster_backend.rs `dispatch` 内联
+    /// `Duration::from_secs(30)`）——否则超时兜底晚于对端超时，
+    /// fail-closed 退化为悬等。
+    #[test]
+    fn production_wait_stays_under_dispatch_rpc_timeout() {
+        assert!(PEER_CHAT_READY_WAIT < Duration::from_secs(30));
+        assert!(PEER_CHAT_READY_WAIT > Duration::from_secs(5));
+    }
 }
