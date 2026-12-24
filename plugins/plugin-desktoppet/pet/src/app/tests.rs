@@ -213,3 +213,118 @@ fn apply_config_key_unknown_key_still_reports() {
         ConfigSetVerdict::UnknownKey
     );
 }
+
+/// BUG-20261224-017 回归锁：roam_area 入口的数值域校验——非有限分量
+/// （JSON 1e39 → f32 inf）与负宽高必须诚实拒绝（BadValue，状态不变），
+/// 不许静默落 inf 进 anim 的变量边界 clamp（f32::clamp 断言 panic）。
+#[test]
+fn apply_config_key_roam_area_rejects_non_finite_or_negative() {
+    let bad: Vec<serde_json::Value> = vec![
+        json!([1e39, 0, 800, 600]),
+        json!([0, 0, 1e39, 600]),
+        json!([0, 0, 800, -1.5]),
+        json!([0, 0, -800, 600]),
+        json!({"x": 0, "y": 0, "w": 1e39, "h": 600}),
+        json!({"x": 0, "y": 0, "w": -1, "h": 600}),
+    ];
+    for v in bad {
+        let mut s = crate::server::Shared {
+            roam_area: Some([10.0, 20.0, 800.0, 600.0]),
+            ..Default::default()
+        };
+        let verdict = apply_config_key(&mut s, "roam_area", &v);
+        assert!(
+            matches!(verdict, ConfigSetVerdict::BadValue(_)),
+            "必须 BadValue: {v} → {verdict:?}"
+        );
+        assert_eq!(
+            s.roam_area,
+            Some([10.0, 20.0, 800.0, 600.0]),
+            "被拒的坏值不许改状态: {v}"
+        );
+    }
+}
+
+/// 合法值照常放行（get→set 回写恒等契约由 conformance_test.py 钉，这里
+/// 钉应用面）：数组/对象两形态等价、缺席元素落默认、null 清除。
+#[test]
+fn apply_config_key_roam_area_accepts_finite_values() {
+    let mut s = crate::server::Shared::default();
+    assert_eq!(
+        apply_config_key(&mut s, "roam_area", &json!([10, 20, 800, 600])),
+        ConfigSetVerdict::Applied
+    );
+    assert_eq!(s.roam_area, Some([10.0, 20.0, 800.0, 600.0]));
+
+    assert_eq!(
+        apply_config_key(
+            &mut s,
+            "roam_area",
+            &json!({"x": 5, "y": 6, "w": 300, "h": 400})
+        ),
+        ConfigSetVerdict::Applied
+    );
+    assert_eq!(s.roam_area, Some([5.0, 6.0, 300.0, 400.0]));
+
+    // 缺席元素落默认（既有行为保持）
+    assert_eq!(
+        apply_config_key(&mut s, "roam_area", &json!([7, 8])),
+        ConfigSetVerdict::Applied
+    );
+    assert_eq!(s.roam_area, Some([7.0, 8.0, 800.0, 600.0]));
+
+    assert_eq!(
+        apply_config_key(&mut s, "roam_area", &json!(null)),
+        ConfigSetVerdict::Applied
+    );
+    assert_eq!(s.roam_area, None);
+}
+
+/// BUG-20261224-018 回归锁：热键必须带至少一个修饰键——裸键（"P"/"F5"）
+/// 注册成全局热键后会在桌宠运行期间把该按键整个吞掉（系统级），用户打字
+/// 丢键且难排查。parse_hotkey 对 mods==0 一律 None。
+#[test]
+fn parse_hotkey_requires_modifier() {
+    // winapi MOD_CONTROL=0x2 / MOD_ALT=0x1；'P'=0x50
+    assert_eq!(
+        parse_hotkey("Ctrl+Alt+P"),
+        Some((0x0002 | 0x0001, 'P' as u32)),
+        "带修饰键的合法热键不受影响"
+    );
+    assert_eq!(
+        parse_hotkey("Shift+F5"),
+        Some((0x0004, 0x74)),
+        "F5=VK_F5 0x74"
+    );
+    for bare in ["P", "p", "F5", "f12", "0"] {
+        assert_eq!(
+            parse_hotkey(bare),
+            None,
+            "裸键必须拒绝（系统级吞键）：{bare}"
+        );
+    }
+    // 既有形态保持
+    assert_eq!(parse_hotkey(""), None);
+    assert_eq!(parse_hotkey("Ctrl"), None);
+    assert_eq!(parse_hotkey("Ctrl+"), None);
+    assert_eq!(parse_hotkey("Ctrl+坏键"), None);
+}
+
+/// config_set("console_hotkey") 收到裸键：状态保持 + 提示（Applied 承载
+/// 提示语义既有拍板），不落无修饰键热键。
+#[test]
+fn apply_config_key_console_hotkey_rejects_bare_key() {
+    let mut s = crate::server::Shared::default();
+    assert_eq!(
+        apply_config_key(&mut s, "console_hotkey", &json!("P")),
+        ConfigSetVerdict::Applied,
+        "拒绝走提示语义（BUG-20261224-006 拍板：Applied+toast）"
+    );
+    assert_eq!(s.console_hotkey, "Ctrl+Alt+P", "裸键不许改热键");
+    assert!(s.toast.is_some(), "必须给用户提示");
+    assert_eq!(
+        apply_config_key(&mut s, "console_hotkey", &json!("Ctrl+Shift+P")),
+        ConfigSetVerdict::Applied
+    );
+    assert_eq!(s.console_hotkey, "Ctrl+Shift+P");
+}

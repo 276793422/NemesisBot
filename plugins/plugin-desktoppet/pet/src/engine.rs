@@ -607,13 +607,19 @@ impl Engine {
             return;
         };
         for item in items {
-            let parsed = serde_json::from_value::<Cmd>(json!({
+            let body = json!({
                 "action": "define",
                 "name": item.get("name").cloned().unwrap_or(Value::Null),
                 "desc": item.get("desc").cloned().unwrap_or(json!("")),
                 "looped": item.get("looped").cloned().unwrap_or(json!(false)),
                 "steps": item.get("steps").cloned().unwrap_or(Value::Null),
-            }));
+            });
+            // 数值域防线同 handle_json（BUG-20261224-017）：落盘坏数据
+            // （越界数）整条跳过，不进注册表
+            if out_of_range_number(&body, "").is_some() {
+                continue;
+            }
+            let parsed = serde_json::from_value::<Cmd>(body);
             if let Ok(Cmd::Define {
                 name,
                 desc,
@@ -649,28 +655,36 @@ impl Engine {
     pub fn handle_json(&mut self, line: &str) -> String {
         let resp: Value = match serde_json::from_str::<Value>(line) {
             Ok(mut v) => {
-                rewrite_composite_refs(&mut v, self);
-                let name = v.get("action").and_then(|a| a.as_str()).map(str::to_string);
-                let is_composite = name
-                    .as_deref()
-                    .and_then(|n| self.registry.get(n))
-                    .map_or(false, |e| matches!(e, Entry::Composite { .. }));
-                if let (Some(n), true) = (name, is_composite) {
-                    match self.make_composite_instance(&n) {
-                        Some(inst) => {
-                            // 组合动作分发与 enqueue 同一上限（否则千步组合可绕过 64 防线）
-                            if self.busy_count() >= 64 {
-                                return json!({"ok": false, "err": "动作队列已满(64)，请先 stop 或等待当前动作结束"}).to_string();
-                            }
-                            self.queue.push_back(inst);
-                            json!({"ok": true, "queued": self.busy_count()})
-                        }
-                        None => json!({"ok": false, "err": "无法启动动作"}),
-                    }
+                // 数值域防线（BUG-20261224-017）：JSON 数 1e39 经 serde
+                // f64→f32 落成 inf，MoveBy 等步骤的变量边界 clamp 下一帧对
+                // NaN 钳制（f32::clamp 断言 panic 炸宿主线程）。协议入口
+                // 统一拒收不可表示为有限 f32 的数，错误指认字段路径。
+                if let Some(path) = out_of_range_number(&v, "") {
+                    json!({"ok": false, "err": format!("命令解析失败: 数值超出可表示范围（f32）: {path}")})
                 } else {
-                    match serde_json::from_value::<Cmd>(v) {
-                        Ok(cmd) => self.dispatch(cmd),
-                        Err(e) => json!({"ok": false, "err": format!("命令解析失败: {e}")}),
+                    rewrite_composite_refs(&mut v, self);
+                    let name = v.get("action").and_then(|a| a.as_str()).map(str::to_string);
+                    let is_composite = name
+                        .as_deref()
+                        .and_then(|n| self.registry.get(n))
+                        .map_or(false, |e| matches!(e, Entry::Composite { .. }));
+                    if let (Some(n), true) = (name, is_composite) {
+                        match self.make_composite_instance(&n) {
+                            Some(inst) => {
+                                // 组合动作分发与 enqueue 同一上限（否则千步组合可绕过 64 防线）
+                                if self.busy_count() >= 64 {
+                                    return json!({"ok": false, "err": "动作队列已满(64)，请先 stop 或等待当前动作结束"}).to_string();
+                                }
+                                self.queue.push_back(inst);
+                                json!({"ok": true, "queued": self.busy_count()})
+                            }
+                            None => json!({"ok": false, "err": "无法启动动作"}),
+                        }
+                    } else {
+                        match serde_json::from_value::<Cmd>(v) {
+                            Ok(cmd) => self.dispatch(cmd),
+                            Err(e) => json!({"ok": false, "err": format!("命令解析失败: {e}")}),
+                        }
                     }
                 }
             }
@@ -1430,6 +1444,32 @@ fn rewrite_composite_refs(v: &mut Value, engine: &Engine) {
             }
         }
         _ => {}
+    }
+}
+
+/// 数值域防线（BUG-20261224-017）：递归找第一个落不成有限 f32 的 JSON 数，
+/// 返回其字段路径（如 `dx` / `steps[0].dy`）。用落 f32 的同一转换当谓词，
+/// 与下游消费（serde f64→f32、f32 运算）同口径；全量命令字段（含 config_set
+/// 的 value、未知字段）同罩——引擎数值域 = 有限 f32。
+fn out_of_range_number(v: &Value, path: &str) -> Option<String> {
+    match v {
+        Value::Number(n) => match n.as_f64() {
+            Some(x) if (x as f32).is_finite() => None,
+            _ => Some(path.to_string()),
+        },
+        Value::Array(a) => a
+            .iter()
+            .enumerate()
+            .find_map(|(i, x)| out_of_range_number(x, &format!("{path}[{i}]"))),
+        Value::Object(o) => o.iter().find_map(|(k, x)| {
+            let p = if path.is_empty() {
+                k.clone()
+            } else {
+                format!("{path}.{k}")
+            };
+            out_of_range_number(x, &p)
+        }),
+        _ => None,
     }
 }
 

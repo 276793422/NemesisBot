@@ -235,12 +235,12 @@ joint_ovr / hotkey{want,now,ok} / last_error`。
 | `sound` | bool | — | 音效开关（跳舞合成鼓点 + 跳跃/拿起/放下提示音，合成音无音频文件）。**默认 false**；关闭时正在播的立即静音 |
 | `click_through` | bool | — | 全局穿透：窗口对一切点击透明（含人物本体），点击全落桌面，桌宠自行玩耍不影响操作。**默认 false**；热键不可用时拒绝开启（防死局）。出口=全局热键呼出控制台 |
 | `always_on_top` | bool | — | 总在最前：窗口置顶，不被其他窗口遮挡。**默认 true**（历史行为） |
-| `console_hotkey` | str | — | 控制台全局热键（呼出控制台；穿透态唯一出口）。如 `"Ctrl+Alt+P"`，支持 Ctrl/Shift/Alt/Win + 字母/数字/F1-F12。注册失败自动沿降级链（Ctrl+Alt+P→O→0→Ctrl+Shift+Alt+P）；`hotkey_ok`（只读）=注册是否可用 |
+| `console_hotkey` | str | — | 控制台全局热键（呼出控制台；穿透态唯一出口）。如 `"Ctrl+Alt+P"`，支持 Ctrl/Shift/Alt/Win + 字母/数字/F1-F12，**必须带至少一个修饰键（裸键拒绝——裸键会注册成全局吞键热键）**。注册失败自动沿降级链（Ctrl+Alt+P→O→0→Ctrl+Shift+Alt+P）；`hotkey_ok`（只读）=注册是否可用 |
 | `long_hair` / `dress` | bool | — | 外观 |
 | `auto_run` | bool | — | 开机自启（写 HKCU Run 注册表键；DLL 模式拒绝，仅 exe 独立进程可用） |
 | `scheme` | int | 0..内置 11 + 自定义 | 皮肤预设：0史蒂夫 1小美 2阿蓝 3墨墨 4像素猫 5机器人 6Nemesis 7霓霓 8薇拉 9擎天（变形机器人：机器人/大卡车/战斗机三形态）10夜刀（哥特萝莉塔：眼罩+邪王真眼+双马尾+蛋糕裙）11僵小宝（中国古典僵尸：清代官服+黄符+顶戴花翎；走=双脚并拢直跳/睡=站睡歪头/棺材入殓/立棺封棺三选一（style=stand/coffin/stand_coffin，缺省按 20/40/40 掷骰）/wave=左右摇摆/办公=左右巡逻跳+说【巡逻中】/dance 缺省=绕篝火蹦跳两圈）。**用户肤色包（`%APPDATA%/desktop-pet/skins/*.json`，见 3.5）追加在内置表之后**（12 起，按文件名序） |
 | `color.skin` 等 | "#RRGGBB" | — | 五部件+眼睛单色覆盖 |
-| `roam_area` | {x,y,w,h} 或 [x,y,w,h] / null | — | 步行范围钳制（全局逻辑像素），null=**全部屏幕**自由活动（多显示器可跨屏漫游）；设了非 null 即限定在该矩形内（=禁跨屏）；get 返回 `[x,y,w,h]` 数组，两种 set 形式等价 |
+| `roam_area` | {x,y,w,h} 或 [x,y,w,h] / null | — | 步行范围钳制（全局逻辑像素），null=**全部屏幕**自由活动（多显示器可跨屏漫游）；设了非 null 即限定在该矩形内（=禁跨屏）；get 返回 `[x,y,w,h]` 数组，两种 set 形式等价。**分量必须为有限数、宽高非负**（否则 BadValue 拒绝）；与屏幕不相交时钉在最近屏幕边缘（不放养全屏），部分相交取交集 |
 | `colors` / `status` / `version` | 只读 | — | 当前部件色 / 状态摘要 / 程序版本（与 state.version 同源） |
 
 ### 3.4 响应格式

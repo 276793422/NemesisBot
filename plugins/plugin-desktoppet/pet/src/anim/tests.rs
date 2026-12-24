@@ -304,3 +304,280 @@ mod sleep_gate_tests {
         assert_eq!(pet.sleep_info().1, 0.0, "收场完故事钟归零");
     }
 }
+
+/// 范围钳制总函数性（BUG-20261224-017）：roam_area 与当前屏不相交 / 含非有限
+/// 分量 / 负尺寸 / 屏比窗窄时，「屏幕 ∩ 步行范围」必须恒为有限且有序的矩形
+/// （x0<=x1、y0<=y1）；walk_to / apply_move_step / pick_target /
+/// clamp_to_monitor 不得 panic——f32::clamp 对 min>max 有断言，会连 UI 线程
+/// （整个桌宠进程）一起炸掉。
+#[cfg(test)]
+mod roam_total_tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    /// 主屏 eff 矩形（窗 260x380：x0=132/x1=1788；y0=382/y1=1078）
+    const EFF: (f32, f32, f32, f32) = (132.0, 382.0, 1788.0, 1078.0);
+
+    fn mk() -> Anim {
+        let mut a = Anim::new();
+        a.set_view(260.0, 380.0);
+        a.set_monitor(0.0, 0.0, 1920.0, 1080.0);
+        a.set_monitors(vec![
+            (0.0, 0.0, 1920.0, 1080.0),
+            (1920.0, 0.0, 1920.0, 1080.0),
+        ]);
+        a
+    }
+
+    fn within(x: f32, y: f32, r: (f32, f32, f32, f32)) -> bool {
+        x >= r.0 && x <= r.2 && y >= r.1 && y <= r.3
+    }
+
+    fn fin_ord(r: (f32, f32, f32, f32), what: &str) {
+        let (x0, y0, x1, y1) = r;
+        assert!(
+            x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite(),
+            "{what}: 矩形含非有限分量 {r:?}"
+        );
+        assert!(x0 <= x1 && y0 <= y1, "{what}: 矩形倒置 {r:?}");
+    }
+
+    fn pmsg(p: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(s) = p.downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = p.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else {
+            "非字符串 panic 载荷".into()
+        }
+    }
+
+    /// 退化漫游范围样本（名称，x,y,w,h）
+    type RoamSample = (&'static str, (f32, f32, f32, f32));
+    fn degenerate_roams() -> Vec<RoamSample> {
+        vec![
+            ("副屏整屏", (1920.0, 0.0, 1920.0, 1080.0)),
+            ("左侧屏外", (-2000.0, 500.0, 1900.0, 300.0)),
+            ("右侧屏外", (3000.0, 500.0, 500.0, 300.0)),
+            ("上方屏外", (500.0, -500.0, 300.0, 400.0)),
+            ("下方屏外", (500.0, 2000.0, 300.0, 400.0)),
+            ("负尺寸", (500.0, 500.0, -200.0, -100.0)),
+            ("x=+inf", (f32::INFINITY, 0.0, 800.0, 600.0)),
+            ("x=-inf", (f32::NEG_INFINITY, 0.0, 800.0, 600.0)),
+            ("y=+inf", (0.0, f32::INFINITY, 800.0, 600.0)),
+            ("y=-inf", (0.0, f32::NEG_INFINITY, 800.0, 600.0)),
+            ("w=+inf", (0.0, 0.0, f32::INFINITY, 600.0)),
+            ("w=-inf", (0.0, 0.0, f32::NEG_INFINITY, 600.0)),
+            ("h=+inf", (0.0, 0.0, 800.0, f32::INFINITY)),
+            ("h=-inf", (0.0, 0.0, 800.0, f32::NEG_INFINITY)),
+            ("x=NaN", (f32::NAN, 0.0, 800.0, 600.0)),
+            ("w=NaN", (0.0, 0.0, f32::NAN, 600.0)),
+            (
+                "全非有限",
+                (f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN),
+            ),
+        ]
+    }
+
+    /// 逐样本：活动矩形有序有限且落在当前屏内；walk_to / apply_move_step /
+    /// pick_target 不 panic，落点恒在当前屏 eff 矩形内。
+    #[test]
+    fn degenerate_roam_area_never_panics_and_stays_on_screen() {
+        for (name, r) in degenerate_roams() {
+            let mut a = mk();
+            a.set_pos((960.0, 700.0));
+            a.set_roam_area(Some(r));
+            let rect = a.roam_rect();
+            fin_ord(rect, &format!("{name}: roam_rect"));
+            assert!(
+                within(rect.0, rect.1, EFF) && within(rect.2, rect.3, EFF),
+                "{name}: 活动矩形必须落在当前屏内 {rect:?}"
+            );
+
+            let mut b = mk();
+            b.set_roam_area(Some(r));
+            for (x, y) in [(960.0, 700.0), (-5.0, 5000.0)] {
+                let got = catch_unwind(AssertUnwindSafe(|| b.walk_to(x, y)));
+                assert!(
+                    got.is_ok(),
+                    "{name}: walk_to({x},{y}) panic: {}",
+                    got.err().map(pmsg).unwrap_or_default()
+                );
+                assert!(
+                    b.target.0.is_finite() && b.target.1.is_finite(),
+                    "{name}: walk_to 目标非有限 {:?}",
+                    b.target
+                );
+                assert!(
+                    within(b.target.0, b.target.1, EFF),
+                    "{name}: walk_to 目标落在屏外 {:?}",
+                    b.target
+                );
+            }
+
+            let mut c = mk();
+            c.set_roam_area(Some(r));
+            c.set_pos((960.0, 700.0));
+            for (dx, dy) in [
+                (30.0, 0.0),
+                (-30.0, 0.0),
+                (0.0, 30.0),
+                (0.0, -30.0),
+                (200.0, -150.0),
+                (1e37, -1e37),
+            ] {
+                let got = catch_unwind(AssertUnwindSafe(|| c.apply_move_step(dx, dy)));
+                assert!(
+                    got.is_ok(),
+                    "{name}: apply_move_step({dx},{dy}) panic: {}",
+                    got.err().map(pmsg).unwrap_or_default()
+                );
+                assert!(
+                    c.pos.0.is_finite() && c.pos.1.is_finite(),
+                    "{name}: 位移后 pos 非有限 {:?}",
+                    c.pos
+                );
+                assert!(
+                    within(c.pos.0, c.pos.1, EFF),
+                    "{name}: 位移后落在屏外 {:?}",
+                    c.pos
+                );
+            }
+
+            let mut d = mk();
+            d.set_roam_area(Some(r));
+            for _ in 0..60 {
+                let got = catch_unwind(AssertUnwindSafe(|| d.pick_target()));
+                assert!(
+                    got.is_ok(),
+                    "{name}: pick_target panic: {}",
+                    got.err().map(pmsg).unwrap_or_default()
+                );
+                assert!(
+                    within(d.target.0, d.target.1, EFF),
+                    "{name}: 自主散步点落在屏外 {:?}",
+                    d.target
+                );
+            }
+        }
+    }
+
+    /// 语义钉：范围与当前屏不相交时，不相交的轴钉在离范围最近的屏幕边，
+    /// 相交的轴照常取交集——人走不进范围，也不被放养到全屏（静默解除限定），
+    /// 更不被倒置 clamp 炸掉。
+    #[test]
+    fn roam_area_disjoint_axis_pins_to_nearest_screen_edge() {
+        // 右侧屏外（副屏整屏）：x 钉右 eff 边 1788，y 照常
+        let mut a = mk();
+        a.set_pos((960.0, 700.0));
+        a.set_roam_area(Some((1920.0, 0.0, 1920.0, 1080.0)));
+        assert_eq!(a.roam_rect(), (1788.0, 382.0, 1788.0, 1078.0));
+        a.walk_to(960.0, 700.0);
+        assert_eq!(a.target, (1788.0, 700.0));
+        a.apply_move_step(-30.0, 0.0);
+        assert_eq!(a.pos, (1788.0, 700.0), "位移钳进钉边矩形");
+
+        // 左侧屏外 → 钉左 eff 边
+        let mut b = mk();
+        b.set_roam_area(Some((-1920.0, 0.0, 1900.0, 1080.0)));
+        b.walk_to(960.0, 500.0);
+        assert_eq!(b.target, (132.0, 500.0));
+
+        // 上方屏外 → 钉 eff 上缘
+        let mut c = mk();
+        c.set_roam_area(Some((500.0, -500.0, 300.0, 400.0)));
+        c.walk_to(600.0, 700.0);
+        assert_eq!(c.target, (600.0, 382.0));
+
+        // 下方屏外 → 钉 eff 底边
+        let mut d = mk();
+        d.set_roam_area(Some((500.0, 2000.0, 300.0, 400.0)));
+        d.walk_to(600.0, 700.0);
+        assert_eq!(d.target, (600.0, 1078.0));
+
+        // 部分相交：x 照常取交集，y 不相交钉上缘
+        let mut e = mk();
+        e.set_roam_area(Some((500.0, -500.0, 300.0, 1000.0)));
+        assert_eq!(e.roam_rect(), (500.0, 382.0, 800.0, 500.0));
+
+        // 负尺寸先归一再求交（归一后 x∈[300,500]、y∈[400,500]）
+        let mut f = mk();
+        f.set_roam_area(Some((500.0, 500.0, -200.0, -100.0)));
+        assert_eq!(f.roam_rect(), (300.0, 400.0, 500.0, 500.0));
+
+        // 无 roam 的窄屏（eff 倒置）：退化为中点，不再倒置
+        let mut g = mk();
+        g.set_monitor(0.0, 0.0, 200.0, 300.0);
+        let r = g.roam_rect();
+        fin_ord(r, "窄屏无 roam");
+    }
+
+    /// 钉成一点/极窄的活动矩形：自主散步点也必须落在矩形内（原式
+    /// `x0+4+rnd(max(1))` 在宽度 <8 的矩形里会取到矩形外——矩形钉在屏幕边
+    /// 时就是取到屏幕外）。
+    #[test]
+    fn pick_target_stays_inside_pinned_or_tiny_rect() {
+        let mut a = mk();
+        a.set_roam_area(Some((1920.0, 0.0, 1920.0, 1080.0))); // x 钉在 1788
+        for _ in 0..80 {
+            a.pick_target();
+            assert_eq!(a.target.0, 1788.0, "x 轴钉死为一点 {:?}", a.target);
+            assert!(
+                a.target.1 >= 382.0 && a.target.1 <= 1078.0,
+                "{:?}",
+                a.target
+            );
+        }
+        let mut b = mk();
+        b.set_roam_area(Some((600.0, 600.0, 3.0, 3.0))); // 3x3：不足以留边
+        for _ in 0..40 {
+            b.pick_target();
+            assert!(
+                within(b.target.0, b.target.1, (600.0, 600.0, 603.0, 603.0)),
+                "极窄矩形取点越界 {:?}",
+                b.target
+            );
+        }
+    }
+
+    /// 屏比窗窄（当前屏 eff 区间倒置）：clamp_to_monitor 取中点不 panic
+    /// （放手/切屏钳制路径；clamp_to_any_monitor 已防同形，本位点漏防——
+    /// 同文件形态不一致），walk_to / apply_move_step / pick_target 同样安全。
+    #[test]
+    fn screen_narrower_than_window_never_panics() {
+        let mut a = mk();
+        a.set_monitor(0.0, 0.0, 200.0, 300.0); // 宽 200 < 窗宽 260
+        a.set_pos((5000.0, -5000.0));
+        let got = catch_unwind(AssertUnwindSafe(|| a.clamp_to_monitor()));
+        assert!(
+            got.is_ok(),
+            "clamp_to_monitor panic: {}",
+            got.err().map(pmsg).unwrap_or_default()
+        );
+        assert_eq!(a.pos, (100.0, 0.0), "倒置轴取中点，其余轴照常钳");
+
+        for r in [
+            None,
+            Some((0.0, 0.0, 100.0, 100.0)),
+            Some((5000.0, 5000.0, 10.0, 10.0)),
+        ] {
+            let mut b = mk();
+            b.set_monitor(0.0, 0.0, 200.0, 300.0);
+            b.set_roam_area(r);
+            let rect = b.roam_rect();
+            fin_ord(rect, "窄屏");
+            let got = catch_unwind(AssertUnwindSafe(|| {
+                b.walk_to(100.0, 100.0);
+                b.apply_move_step(30.0, 30.0);
+                for _ in 0..20 {
+                    b.pick_target();
+                }
+            }));
+            assert!(
+                got.is_ok(),
+                "窄屏 roam={r:?} panic: {}",
+                got.err().map(pmsg).unwrap_or_default()
+            );
+        }
+    }
+}

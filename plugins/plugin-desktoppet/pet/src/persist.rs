@@ -169,16 +169,10 @@ pub fn apply_saved(s: &mut Shared, v: &Value) {
         s.appearance.dress = x;
     }
     if let Some(a) = g("roam_area") {
-        s.roam_area = match a {
-            Value::Null => None,
-            Value::Array(a) if a.len() == 4 => Some([
-                a[0].as_f64().unwrap_or(0.0) as f32,
-                a[1].as_f64().unwrap_or(0.0) as f32,
-                a[2].as_f64().unwrap_or(800.0) as f32,
-                a[3].as_f64().unwrap_or(600.0) as f32,
-            ]),
-            _ => None,
-        };
+        // 校验单一真相源 parse_roam_area（BUG-20261224-017）：坏值
+        // （非数字/非有限/负宽高）落默认=清除，不许静默落 inf 进 anim 的
+        // 变量边界 clamp
+        s.roam_area = crate::app::parse_roam_area(a).unwrap_or(None);
     }
     if let Some(cols) = g("colors") {
         let set = |slot: &mut [f32; 3], key: &str| {
@@ -194,3 +188,6 @@ pub fn apply_saved(s: &mut Shared, v: &Value) {
         set(&mut s.colors.eye, "eye");
     }
 }
+
+#[cfg(test)]
+mod tests;

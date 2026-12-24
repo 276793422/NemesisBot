@@ -164,7 +164,7 @@ pub fn tools_json() -> Value {
             "part": {"type": "string", "enum": ["skin","hair","shirt","pants","shoes","eye"]},
             "hex": {"type": "string", "description": "#RRGGBB"}
          }), &["part", "hex"])},
-        {"name": "config", "description": "读取或设置配置。键：scale(0.6-1.6)/anim_speed(0.25-3)/auto_roam/autonomy/gravity/follow/sound(音效=跳舞鼓点+跳跃/拿起/放下提示音,默认关)/click_through(全局穿透=点击全落桌面,热键不可用时拒绝开启,默认关)/always_on_top(总在最前=窗口置顶不被遮挡,默认开)/console_hotkey(控制台热键,如 Ctrl+Alt+P,支持 Ctrl/Shift/Alt/Win+字母/数字/F1-F12)/long_hair/dress/scheme(0史蒂夫 7霓霓 8薇拉 9擎天 10夜刀 11僵小宝 等0-11，用户肤色包(skins/*.json)追加其后)/roam_area({x,y,w,h} 或 [x,y,w,h] 数组，null=全部屏幕（多显示器可跨屏）；设了即锁定范围禁跨屏；get 返回数组)/color.*(skin/hair/shirt/pants/shoes/eye) 等；colors/status 只读。带 value=设置，不带=读取",
+        {"name": "config", "description": "读取或设置配置。键：scale(0.6-1.6)/anim_speed(0.25-3)/auto_roam/autonomy/gravity/follow/sound(音效=跳舞鼓点+跳跃/拿起/放下提示音,默认关)/click_through(全局穿透=点击全落桌面,热键不可用时拒绝开启,默认关)/always_on_top(总在最前=窗口置顶不被遮挡,默认开)/console_hotkey(控制台热键,如 Ctrl+Alt+P,支持 Ctrl/Shift/Alt/Win+字母/数字/F1-F12,必须带至少一个修饰键,裸键拒绝)/long_hair/dress/scheme(0史蒂夫 7霓霓 8薇拉 9擎天 10夜刀 11僵小宝 等0-11，用户肤色包(skins/*.json)追加其后)/roam_area({x,y,w,h} 或 [x,y,w,h] 数组，null=全部屏幕（多显示器可跨屏）；设了即锁定范围禁跨屏；分量须有限数且宽高非负，否则拒绝；与屏幕不相交时钉最近屏幕边缘；get 返回数组)/color.*(skin/hair/shirt/pants/shoes/eye) 等；colors/status 只读。带 value=设置，不带=读取",
          "inputSchema": schema_obj(json!({
             "key": {"type": "string"},
             "value": {"description": "任意 JSON；缺省为读取"}

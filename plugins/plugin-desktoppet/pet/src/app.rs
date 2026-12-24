@@ -120,6 +120,8 @@ const HOTKEY_FALLBACKS: [&str; 4] = ["Ctrl+Alt+P", "Ctrl+Alt+O", "Ctrl+Alt+0", "
 static ORIG_WNDPROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// "Ctrl+Alt+P" → (MOD_CONTROL|MOD_ALT, 'P')。支持 Ctrl/Shift/Alt/Win + A-Z 0-9 F1-F12。
+/// 裸键（无修饰键）拒绝（BUG-20261224-018：注册成全局热键会在桌宠运行期
+/// 间把该按键系统级吞掉，用户打字丢键且难排查）。
 pub(crate) fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
     use winapi::um::winuser::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_F1};
     let mut mods = 0u32;
@@ -147,6 +149,9 @@ pub(crate) fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
                 });
             }
         }
+    }
+    if mods == 0 {
+        return None; // BUG-20261224-018
     }
     key.map(|vk| (mods, vk))
 }
@@ -1032,49 +1037,61 @@ fn apply_config_key(s: &mut Shared, key: &str, value: &serde_json::Value) -> Con
         "color.shoes" => color_verdict(set_part_color(s, 4, value)),
         "color.eye" => color_verdict(set_part_color(s, 5, value)),
         "roam_area" => {
-            // 兼容两种形式：{x,y,w,h} 对象（文档主形式）与 [x,y,w,h] 数组
-            // （config_get 返回的就是数组——get→set 原样回写必须恒等，
-            //   否则 Agent 回写时对象字段取不到、静默落到默认值）。
-            // Null = 清除限制。元素缺席落默认值；元素在但非数字诚实拒绝
-            // （BUG-20261224-006）。
-            const DEFAULTS: [f64; 4] = [0.0, 0.0, 800.0, 600.0];
-            let nums: Option<[f64; 4]> = match value {
-                serde_json::Value::Null => None,
-                serde_json::Value::Array(a) => {
-                    let mut n = DEFAULTS;
-                    for (i, item) in a.iter().enumerate().take(4) {
-                        match item.as_f64() {
-                            Some(v) => n[i] = v,
-                            None => {
-                                return ConfigSetVerdict::BadValue("数组元素需要数字（[x,y,w,h]）")
-                            }
-                        }
-                    }
-                    Some(n)
+            // 校验/应用单一真相源 parse_roam_area（BUG-20261224-017）：
+            // 两种 set 形式等价（数组=config_get 回写原样）、null=清除、
+            // 缺席元素落默认；非数字/非有限/负宽高诚实拒绝（BUG-20261224-006）
+            match parse_roam_area(value) {
+                Ok(r) => {
+                    s.roam_area = r;
+                    ConfigSetVerdict::Applied
                 }
-                serde_json::Value::Object(o) => {
-                    let mut n = DEFAULTS;
-                    for (i, k) in ["x", "y", "w", "h"].iter().enumerate() {
-                        if let Some(item) = o.get(*k) {
-                            match item.as_f64() {
-                                Some(v) => n[i] = v,
-                                None => {
-                                    return ConfigSetVerdict::BadValue("字段需要数字（{x,y,w,h}）")
-                                }
-                            }
-                        }
-                    }
-                    Some(n)
-                }
-                _ => {
-                    return ConfigSetVerdict::BadValue("需要 null、[x,y,w,h] 数组或 {x,y,w,h} 对象")
-                }
-            };
-            s.roam_area = nums.map(|n| [n[0] as f32, n[1] as f32, n[2] as f32, n[3] as f32]);
-            ConfigSetVerdict::Applied
+                Err(msg) => ConfigSetVerdict::BadValue(msg),
+            }
         }
         _ => ConfigSetVerdict::UnknownKey,
     }
+}
+
+/// roam_area 值校验（BUG-20261224-017 单一真相源，config_set 与落盘加载
+/// 共用）：Null=清除；[x,y,w,h] / {x,y,w,h}（缺席元素落默认 0,0,800,600）；
+/// 分量必须可表示为有限 f32（JSON 1e39 经 f32 落 inf 会炸 anim 的变量边界
+/// clamp）且宽高非负。
+pub(crate) fn parse_roam_area(value: &serde_json::Value) -> Result<Option<[f32; 4]>, &'static str> {
+    const DEFAULTS: [f64; 4] = [0.0, 0.0, 800.0, 600.0];
+    let nums: [f64; 4] = match value {
+        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::Array(a) => {
+            let mut n = DEFAULTS;
+            for (i, item) in a.iter().enumerate().take(4) {
+                n[i] = item.as_f64().ok_or("数组元素需要数字（[x,y,w,h]）")?;
+            }
+            n
+        }
+        serde_json::Value::Object(o) => {
+            let mut n = DEFAULTS;
+            for (i, k) in ["x", "y", "w", "h"].iter().enumerate() {
+                if let Some(item) = o.get(*k) {
+                    n[i] = item.as_f64().ok_or("字段需要数字（{x,y,w,h}）")?;
+                }
+            }
+            n
+        }
+        _ => return Err("需要 null、[x,y,w,h] 数组或 {x,y,w,h} 对象"),
+    };
+    for v in nums {
+        if !(v as f32).is_finite() {
+            return Err("数值超出可表示范围（需要有限数）");
+        }
+    }
+    if nums[2] < 0.0 || nums[3] < 0.0 {
+        return Err("宽高不能为负");
+    }
+    Ok(Some([
+        nums[0] as f32,
+        nums[1] as f32,
+        nums[2] as f32,
+        nums[3] as f32,
+    ]))
 }
 
 /// set_part_color 结果 → config_set 裁决

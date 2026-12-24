@@ -860,3 +860,172 @@ mod define_reserved_name_tests {
         assert!(s.contains("正常的"), "{s}");
     }
 }
+
+/// 数值域防线（BUG-20261224-017）：所有数值入参必须可表示为有限 f32——
+/// JSON 数 `1e39` 经 serde f64→f32 落成 inf，MoveBy 的
+/// `(*rx * dt).clamp(-left.abs(), left.abs())` 在下一帧变成对 NaN 钳制，
+/// 触发 f32::clamp 的 min>max 断言 panic（引擎宿主线程）。
+#[cfg(test)]
+mod numeric_domain_tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    fn pump(e: &mut Engine, frames: usize) {
+        for _ in 0..frames {
+            for _fx in e.update(0.05) {}
+        }
+    }
+
+    fn pump_no_panic(e: &mut Engine, frames: usize, what: &str) {
+        let got = catch_unwind(AssertUnwindSafe(|| pump(e, frames)));
+        assert!(
+            got.is_ok(),
+            "{what}: update panic: {:?}",
+            got.err().map(|p| {
+                if let Some(s) = p.downcast_ref::<String>() {
+                    s.clone()
+                } else if let Some(s) = p.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else {
+                    "非字符串载荷".into()
+                }
+            })
+        );
+    }
+
+    /// 越界数被拒绝 + last_error 让 Agent 可见（state 面）+ 不入队。
+    #[test]
+    fn out_of_range_move_by_rejected_and_visible_in_state() {
+        let mut e = Engine::new();
+        let resp = e.handle_json(r#"{"action":"move_by","dx":1e39,"dy":0,"dur_ms":100}"#);
+        assert!(!resp.contains(r#""ok":true"#), "越界数必须拒绝: {resp}");
+        assert!(resp.contains("dx"), "错误必须指认越界字段: {resp}");
+        assert_eq!(e.busy_count(), 0, "被拒命令不得入队");
+        let st = e.handle_json(r#"{"action":"state"}"#);
+        assert!(st.contains("dx"), "last_error 必须可被 Agent 看见: {st}");
+    }
+
+    /// 即使解析面漏了，update 循环也绝不 panic（纵深）；修复后此路径根本
+    /// 不会入队，busy 归 0。
+    #[test]
+    fn hostile_move_by_never_panics_engine_update() {
+        let mut e = Engine::new();
+        let resp = e.handle_json(r#"{"action":"move_by","dx":1e39,"dy":0,"dur_ms":100}"#);
+        let _ = resp;
+        pump_no_panic(&mut e, 5, "hostile move_by");
+        assert_eq!(e.busy_count(), 0);
+    }
+
+    /// 逐字段扫：每个数值字段喂 1e39（f64→f32=inf）都必须被拒绝且不 panic。
+    #[test]
+    fn every_numeric_field_out_of_f32_range_is_rejected() {
+        let cases: Vec<(&str, String)> = vec![
+            ("walk_to.x", r#"{"action":"walk_to","x":1e39,"y":0}"#.into()),
+            (
+                "walk_to.y",
+                r#"{"action":"walk_to","x":0,"y":-1e39}"#.into(),
+            ),
+            ("wait.dur_ms", r#"{"action":"wait","dur_ms":1e39}"#.into()),
+            (
+                "say.dur_ms",
+                r#"{"action":"say","text":"x","dur_ms":1e39}"#.into(),
+            ),
+            (
+                "jump.height",
+                r#"{"action":"jump","height":1e39,"dur_ms":600}"#.into(),
+            ),
+            (
+                "pose.dur_ms",
+                r#"{"action":"pose","name":"idle","dur_ms":1e39}"#.into(),
+            ),
+            (
+                "look.y",
+                r#"{"action":"look","x":0,"y":-1e39,"dur_ms":100}"#.into(),
+            ),
+            ("sleep.dur_ms", r#"{"action":"sleep","dur_ms":1e39}"#.into()),
+            (
+                "emote.dur_ms",
+                r#"{"action":"emote","kind":"happy","dur_ms":1e39}"#.into(),
+            ),
+            ("speed.v", r#"{"action":"speed","v":1e39}"#.into()),
+            (
+                "set_joint.deg",
+                r#"{"action":"set_joint","joint":"arm","deg":1e39,"dur_ms":100}"#.into(),
+            ),
+            (
+                "move_by.dur_ms",
+                r#"{"action":"move_by","dx":1,"dy":1,"dur_ms":1e39}"#.into(),
+            ),
+        ];
+        for (label, line) in cases {
+            let mut e = Engine::new();
+            let resp = e.handle_json(&line);
+            assert!(!resp.contains(r#""ok":true"#), "{label}: 必须拒绝: {resp}");
+            assert_eq!(e.busy_count(), 0, "{label}: 被拒命令不得入队");
+            pump_no_panic(&mut e, 3, label);
+        }
+    }
+
+    /// define 的嵌套 steps 同罩：顶层命令带越界 step 必须整体拒绝。
+    #[test]
+    fn define_with_out_of_range_step_rejected() {
+        let mut e = Engine::new();
+        let resp = e.handle_json(
+            r#"{"action":"define","name":"坏动作","steps":[{"action":"move_by","dx":1,"dy":1e39,"dur_ms":100}]}"#,
+        );
+        assert!(!resp.contains(r#""ok":true"#), "嵌套越界必须拒绝: {resp}");
+        assert!(resp.contains("steps"), "错误必须指认嵌套路径: {resp}");
+        let exported = e.export_defines().to_string();
+        assert!(
+            !exported.contains("坏动作"),
+            "坏 define 不得入册: {exported}"
+        );
+    }
+
+    /// 启动导入（persist 面同源入口）：含越界 step 的条目跳过，其余照常。
+    #[test]
+    fn poisoned_import_step_out_of_range_is_skipped() {
+        let mut e = Engine::new();
+        e.import_defines(&json!({"defines": [
+            {"name": "越界动作", "steps": [
+                {"action": "move_by", "dx": 1, "dy": 1e39, "dur_ms": 100}
+            ]},
+            {"name": "正常动作", "steps": [{"action": "wait", "dur_ms": 50}]}
+        ]}));
+        let exported = e.export_defines().to_string();
+        assert!(!exported.contains("越界动作"), "{exported}");
+        assert!(exported.contains("正常动作"), "{exported}");
+    }
+
+    /// 边界内放行（诚实边界）：f32 可表示的有限大值照常工作——
+    /// 3.4028235e38（≈f32::MAX）放行；1e37 位移正常收敛；
+    /// 3.5e38（f64→f32=inf）拒绝。
+    #[test]
+    fn finite_values_within_f32_are_accepted() {
+        let mut e = Engine::new();
+        let resp = e.handle_json(r#"{"action":"walk_to","x":3.4028235e38,"y":-3.4028235e38}"#);
+        assert!(resp.contains(r#""ok":true"#), "f32 边界内必须放行: {resp}");
+
+        let resp2 = e.handle_json(r#"{"action":"move_by","dx":1e37,"dy":-1e37,"dur_ms":100}"#);
+        assert!(resp2.contains(r#""ok":true"#), "{resp2}");
+        let mut total = 0.0f64;
+        for _ in 0..10 {
+            for fx in e.update(0.05) {
+                if let Effect::MoveStep { dx, .. } = fx {
+                    total += dx as f64;
+                }
+            }
+            if e.busy_count() == 0 {
+                break;
+            }
+        }
+        assert_eq!(e.busy_count(), 0, "有限大位移必须收敛");
+        assert!((total - 1e37).abs() < 1e30, "位移总量应≈1e37，got {total}");
+
+        let resp3 = e.handle_json(r#"{"action":"move_by","dx":3.5e38,"dy":0,"dur_ms":100}"#);
+        assert!(
+            !resp3.contains(r#""ok":true"#),
+            "3.5e38 超出 f32 必须拒绝: {resp3}"
+        );
+    }
+}

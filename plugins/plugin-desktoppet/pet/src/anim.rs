@@ -350,25 +350,34 @@ impl Anim {
         let (ox, oy) = self.mon_origin;
         let (bw, bh) = self.bounds;
         let (vw, _) = self.view;
-        self.pos.0 = self.pos.0.clamp(ox + vw * 0.5, ox + bw - vw * 0.5);
-        self.pos.1 = self.pos.1.clamp(oy, oy + bh);
+        // 变量边界不许直接 clamp（BUG-20261224-017：屏比窗窄时区间倒置，
+        // f32::clamp 的 min>max 断言会炸 UI 线程）
+        self.pos.0 = clamp_span(self.pos.0, ox + vw * 0.5, ox + bw - vw * 0.5);
+        self.pos.1 = clamp_span(self.pos.1, oy, oy + bh);
     }
     /// 自定义步行范围（逻辑像素矩形 x,y,w,h）；None = 全屏
     pub fn set_roam_area(&mut self, r: Option<(f32, f32, f32, f32)>) {
         self.roam_area = r;
     }
-    /// 落地点允许的活动矩形（屏幕 ∩ 步行范围）
+    /// 落地点允许的活动矩形（屏幕 ∩ 步行范围；总函数—— roam_area/屏幕
+    /// 任何组合都返回有限有序矩形，BUG-20261224-017）
     fn eff_bounds(&self) -> (f32, f32, f32, f32) {
         let (bw, bh) = self.bounds;
         let (vw, vh) = self.view;
         let (ox, oy) = self.mon_origin;
-        let (x0, y0) = (ox + vw * 0.5 + 2.0, oy + vh + 2.0);
-        let (x1, y1) = (ox + bw - vw * 0.5 - 2.0, oy + bh - 2.0);
+        let (sx0, sy0) = (ox + vw * 0.5 + 2.0, oy + vh + 2.0);
+        let (sx1, sy1) = (ox + bw - vw * 0.5 - 2.0, oy + bh - 2.0);
         match self.roam_area {
             Some((ax, ay, aw, ah)) => {
-                (ax.max(x0), ay.max(y0), (ax + aw).min(x1), (ay + ah).min(y1))
+                let (x0, x1) = axis_span(ax, ax + aw, sx0, sx1);
+                let (y0, y1) = axis_span(ay, ay + ah, sy0, sy1);
+                (x0, y0, x1, y1)
             }
-            None => (x0, y0, x1, y1),
+            None => {
+                let (x0, x1) = axis_span(f32::NEG_INFINITY, f32::INFINITY, sx0, sx1);
+                let (y0, y1) = axis_span(f32::NEG_INFINITY, f32::INFINITY, sy0, sy1);
+                (x0, y0, x1, y1)
+            }
         }
     }
     /// 引擎自主模式取随机散步点用（同 eff_bounds，单一事实来源）
@@ -464,18 +473,9 @@ impl Anim {
             }
         }
         let (x0, y0, x1, y1) = rects[best];
-        // 倒置矩形（屏比窗还窄）：clamp 的 min>max 会 panic，退化取中点
-        let cx = if x1 >= x0 {
-            x.clamp(x0, x1)
-        } else {
-            (x0 + x1) * 0.5
-        };
-        let cy = if y1 >= y0 {
-            y.clamp(y0, y1)
-        } else {
-            (y0 + y1) * 0.5
-        };
-        (cx, cy)
+        // 倒置矩形（屏比窗还窄）：退化取中点（BUG-20261224-017 收编到
+        // clamp_span 单一事实来源）
+        (clamp_span(x, x0, x1), clamp_span(y, y0, y1))
     }
     /// 拔屏恢复：pos 吸附到最近屏的 eff 矩形内（pos 已在任何屏内=原样，幂等）。
     pub fn clamp_to_nearest_monitor(&mut self) {
@@ -770,6 +770,18 @@ impl Anim {
         self.phase = 0.0;
     }
 
+    /// 矩形内取一个散步坐标（留 margin 边距；BUG-20261224-017：留边后不足
+    /// 容纳边距的窄矩形/钉成一点的边退化为矩形中心——原式
+    /// `lo+边距+rnd(max(1))` 会取到矩形外，矩形钉在屏幕边时就是屏外）
+    fn pick_in(&mut self, lo: f32, hi: f32, margin: f32) -> f32 {
+        let inner = hi - lo - margin * 2.0;
+        if inner > 0.0 {
+            lo + margin + self.rnd_range(inner)
+        } else {
+            (lo + hi) * 0.5
+        }
+    }
+
     fn pick_target(&mut self) {
         // 多屏且未限定范围：等权随机选屏（含当前屏）再屏内取点——面积加权会让
         // 小屏形同虚设，等权让"每块屏约 1/n 的散步"可预期。
@@ -778,15 +790,15 @@ impl Anim {
             let i = (self.rnd() * n as f32) as usize % n;
             let (x0, y0, x1, y1) = self.eff_rect_of(self.monitors[i]);
             if x1 > x0 && y1 > y0 {
-                let x = x0 + 4.0 + self.rnd_range((x1 - x0 - 8.0).max(1.0));
-                let y = y0 + 8.0 + self.rnd_range((y1 - y0 - 8.0).max(1.0));
+                let x = self.pick_in(x0, x1, 4.0);
+                let y = self.pick_in(y0, y1, 8.0);
                 self.target = (x, y);
             } // 倒置矩形（屏比窗还小）：保持原 target，下轮再掷
             return;
         }
         let (x0, y0, x1, y1) = self.eff_bounds();
-        let x = x0 + 4.0 + self.rnd_range((x1 - x0 - 8.0).max(1.0));
-        let y = y0 + 8.0 + self.rnd_range((y1 - y0 - 8.0).max(1.0));
+        let x = self.pick_in(x0, x1, 4.0);
+        let y = self.pick_in(y0, y1, 8.0);
         self.target = (x, y);
     }
 
@@ -1061,6 +1073,50 @@ impl Anim {
         }
 
         self.prev_cursor = self.cursor;
+    }
+}
+
+/// 变量边界安全钳（BUG-20261224-017）：区间倒置（lo>hi）时 f32::clamp 的
+/// min>max 断言会 panic（UI 线程=整个桌宠进程），退化取中点——原
+/// clamp_to_any_monitor 内联防线的单一事实来源。
+fn clamp_span(v: f32, lo: f32, hi: f32) -> f32 {
+    if lo <= hi {
+        v.clamp(lo, hi)
+    } else {
+        (lo + hi) * 0.5
+    }
+}
+
+/// 轴区间求交（BUG-20261224-017）：roam 轴区间 [r_lo, r_hi] ∩ 屏幕轴区间
+/// [s_lo, s_hi]。总函数：屏幕侧倒置（屏比窗窄）退化取中点；roam 侧 NaN
+/// 端点=该侧不约束、负尺寸按 swap 归一；不相交钉在离 roam 最近的屏幕边上
+/// （不放养全屏=静默解除限定，也不许落屏外点）。
+fn axis_span(r_lo: f32, r_hi: f32, s_lo: f32, s_hi: f32) -> (f32, f32) {
+    let (s_lo, s_hi) = if s_lo <= s_hi {
+        (s_lo, s_hi)
+    } else {
+        let m = (s_lo + s_hi) * 0.5;
+        (m, m)
+    };
+    let r_lo = if r_lo.is_nan() {
+        f32::NEG_INFINITY
+    } else {
+        r_lo
+    };
+    let r_hi = if r_hi.is_nan() { f32::INFINITY } else { r_hi };
+    let (r_lo, r_hi) = if r_lo <= r_hi {
+        (r_lo, r_hi)
+    } else {
+        (r_hi, r_lo)
+    };
+    let lo = r_lo.max(s_lo);
+    let hi = r_hi.min(s_hi);
+    if lo <= hi {
+        (lo, hi)
+    } else if r_lo > s_hi {
+        (s_hi, s_hi)
+    } else {
+        (s_lo, s_lo)
     }
 }
 
