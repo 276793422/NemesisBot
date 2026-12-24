@@ -116,7 +116,7 @@
   "chat_log": [],
   "events": [
     {
-      "Done": "completed after continuing"
+      "Done": "partial preamble that got cutcompleted after continuing"
     }
   ],
   "history": [

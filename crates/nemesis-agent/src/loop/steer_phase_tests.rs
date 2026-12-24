@@ -226,7 +226,19 @@ async fn steer_phase_atomic_drain_budget_exempt_and_resume() {
     let msg = make_inbound("干第一轮活", &key);
     let (_id, resp, err, _) = agent_loop.process_inbound_message(&msg).await;
     assert!(err.is_none(), "turn must not error: {err:?}");
-    assert_eq!(resp, "主线收尾", "终答 = 续跑轮的主线文本");
+    // 终答形态（2026-12-24 续跑吞结论修复）：两段专轮的回应（回应A /
+    // 回应B）是已验收正文——收口续跑时入列，终局统一合成
+    // `回应A SEP 回应B SEP 主线收尾`（修复前 Done 只剩主线收尾，插话
+    // 回应对持久气泡面 / 落盘 assistant 行全缺；注记帧照旧实时出站）。
+    assert_eq!(
+        resp,
+        format!(
+            "回应A{}回应B{}主线收尾",
+            crate::held_text::HELD_SEGMENT_SEP,
+            crate::held_text::HELD_SEGMENT_SEP
+        ),
+        "终答 = 插话回应两段 + 续跑轮的主线文本"
+    );
 
     // ① note_kind 帧序：claim(A) → 收口(A) → claim(B) → 收口(B)。B 的
     // claim 帧排在 A 的收口帧之后 = 阶段进行中 B 未被认领（原子性黑盒）。
