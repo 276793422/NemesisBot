@@ -838,14 +838,17 @@ impl Tool for SlowTool {
     }
 }
 
-/// 在飞窗口时长：drop / 并发放行用例只需窗口存在；封顶用例的第 N+1
-/// 跳必须落在窗口内，给宽窗口防慢机调度抖动假红（脚本预算 10s 内）。
+/// 在飞窗口时长（脚本预算 10s 内）：drop 用例 abort 在先，只需窗口存在
+/// （800ms）；封顶 / 合法并发放行用例要求全部脚本同时在飞且后续断言
+/// 落在窗口内，给宽窗口 3s（留 7s 给 runtime 初始化与调度饥饿）。
 const SLOW_WINDOW: std::time::Duration = std::time::Duration::from_millis(800);
-const SLOW_WINDOW_CAP: std::time::Duration = std::time::Duration::from_millis(3000);
+const SLOW_WINDOW_WIDE: std::time::Duration = std::time::Duration::from_millis(3000);
 
-/// 轮询在飞计数到目标值（带超时上限，防调度延迟假挂）。
+/// 轮询在飞计数到目标值。上限 5s 按理论关系取值：不小于宽窗口 3s
+/// （否则被饿的轮询永远追不上窗口），又远小于脚本预算 10s；到顶即
+/// 判死不假挂，失败信息带当前计数。
 async fn wait_in_flight(tool: &CodeRunTool, want: usize) {
-    for _ in 0..200 {
+    for _ in 0..500 {
         if tool.in_flight.load(std::sync::atomic::Ordering::SeqCst) == want {
             return;
         }
@@ -864,7 +867,7 @@ async fn wait_in_flight(tool: &CodeRunTool, want: usize) {
 async fn in_flight_limit_rejects_beyond_cap_then_recovers() {
     let (_al, tool) = build_loop_with_extra(vec![(
         "slow_tool".to_string(),
-        Box::new(SlowTool(SLOW_WINDOW_CAP)) as Box<dyn Tool>,
+        Box::new(SlowTool(SLOW_WINDOW_WIDE)) as Box<dyn Tool>,
     )]);
 
     // 上限数个脚本同时在飞（都停在慢工具的 dispatch await 上）。
@@ -937,7 +940,7 @@ async fn in_flight_guard_releases_when_future_dropped() {
 async fn in_flight_limit_allows_concurrent_sessions() {
     let (_al, tool) = build_loop_with_extra(vec![(
         "slow_tool".to_string(),
-        Box::new(SlowTool(SLOW_WINDOW)) as Box<dyn Tool>,
+        Box::new(SlowTool(SLOW_WINDOW_WIDE)) as Box<dyn Tool>,
     )]);
 
     let mut runs = Vec::new();
