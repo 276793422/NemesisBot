@@ -813,3 +813,98 @@ async fn code_run_mediated_spawn_respects_max_depth() {
     );
     assert!(!out.contains("spawned"), "不得放行: {out}");
 }
+
+// ---------------------------------------------------------------------------
+// 在飞闸（BUG-20261224-014：插件中转递归链封顶 + drop 安全）
+// ---------------------------------------------------------------------------
+
+// —— 慢工具：在飞闸测试的 dispatch await 窗口 ——
+
+struct SlowTool;
+
+#[async_trait::async_trait]
+impl Tool for SlowTool {
+    fn description(&self) -> String {
+        "sleeps then echoes".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object", "properties": {}, "required": [] })
+    }
+
+    async fn execute(&self, _args: &str, _context: &RequestContext) -> Result<String, String> {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        Ok("slow done".to_string())
+    }
+}
+
+/// 轮询在飞计数到目标值（带超时上限，防调度延迟假挂）。
+async fn wait_in_flight(tool: &CodeRunTool, want: usize) {
+    for _ in 0..200 {
+        if tool.in_flight.load(std::sync::atomic::Ordering::SeqCst) == want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("in_flight never reached {want}");
+}
+
+/// 在飞闸互斥语义：第二跳（并发重入形态——插件中转递归同闸）诚实拒绝
+/// 且不污染计数；第一跑完成后计数释放，串行第三跑成功。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_guard_rejects_second_execution_then_releases() {
+    let (_al, tool) = build_loop_with_extra(vec![(
+        "slow_tool".to_string(),
+        Box::new(SlowTool) as Box<dyn Tool>,
+    )]);
+
+    // 第一跑：脚本内 tool() 打慢工具（blocking 线程停在 dispatch await）。
+    let t1 = tool.clone();
+    let first =
+        tokio::spawn(async move { run_script_with(&t1, r#"tool("slow_tool", "{}")"#).await });
+    wait_in_flight(&tool, 1).await;
+
+    // 第二跑（并发重入形态）：execute 侧闸诚实 Err，可自纠文案。
+    let second = run_script(&tool, "1+1").await;
+    match second {
+        Err(msg) => assert!(msg.contains("already executing"), "{msg}"),
+        Ok(other) => panic!("second execution must be rejected, got: {other}"),
+    }
+    assert_eq!(
+        tool.in_flight.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "被拒的第二跳不得污染计数（仍为第一跑持有的 1）"
+    );
+
+    // 第一跑完成 → 计数释放 → 第三跑成功。
+    first.await.unwrap();
+    wait_in_flight(&tool, 0).await;
+    assert_eq!(run_script_with(&tool, "1+1").await, "2", "释放后串行可跑");
+}
+
+/// 在飞闸 drop 安全：execute future 被丢（dispatch estop/cancel 臂同
+/// 形态）→ guard 随 drop 释放计数，闸不泄漏（后续执行可进；被丢脚本的
+/// blocking 线程跑完即弃，不影响计数）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_guard_releases_when_future_dropped() {
+    let (_al, tool) = build_loop_with_extra(vec![(
+        "slow_tool".to_string(),
+        Box::new(SlowTool) as Box<dyn Tool>,
+    )]);
+
+    let t1 = tool.clone();
+    let first =
+        tokio::spawn(async move { run_script_with(&t1, r#"tool("slow_tool", "{}")"#).await });
+    wait_in_flight(&tool, 1).await;
+
+    // 丢 future（= guard drop）。
+    first.abort();
+    wait_in_flight(&tool, 0).await;
+
+    // 计数已释放：后续执行不被泄漏的计数卡死。
+    assert_eq!(
+        run_script_with(&tool, "2+2").await,
+        "4",
+        "future drop 后计数必须释放（闸不泄漏）"
+    );
+}

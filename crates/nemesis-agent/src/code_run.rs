@@ -11,7 +11,9 @@
 //! - dispatch 携带**发起实例的真实嵌套深度**（`set_invocation_depth` 注入
 //!   → execute 快照 → 透传），spawn 的 `max_depth` 闸不被脚本中转绕过
 //!   ——与 WASM 桥同一深度契约；
-//! - 脚本内不能调 `code_run` 自身（深度 1 闸，防递归线程放大）；
+//! - 脚本内不能调 `code_run` 自身（深度 1 闸，防递归线程放大；插件
+//!   工具中转链由 execute 侧在飞闸封顶——同实例同时至多 1 个脚本，
+//!   BUG-20261224-014）；
 //! - 资源闸：interrupt handler 掐墙钟（`agents.codemode.timeout_secs`，
 //!   JS 字节码检查点生效 + 每次工具调用的剩余预算透传）、
 //!   `set_memory_limit` 限 JS 堆；脚本错误回传文本（不返 Err），模型可自纠；
@@ -201,6 +203,20 @@ mod imp {
         /// 行为与旧代码一致。注入→快照窗口的并发误归属与 SpawnTool 的
         /// set-then-read 竞态同类（已接受，边际误归属）。
         invocation_depth: std::sync::atomic::AtomicUsize,
+        /// 在飞脚本计数（BUG-20261224-014 递归放大闸；pub(crate) 供测试
+        /// 轮询）。见 execute 顶部闸注释。
+        pub(crate) in_flight: std::sync::atomic::AtomicUsize,
+    }
+
+    /// 在飞计数 RAII guard：execute future 被 dispatch estop/cancel 臂
+    /// drop 时（脚本 blocking 线程跑完即弃、结果不记账——既有语义），
+    /// guard 随 future drop 释放计数，闸不泄漏。
+    struct InFlightGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     impl CodeRunTool {
@@ -208,6 +224,7 @@ mod imp {
             Self {
                 loop_ref: parking_lot::RwLock::new(None),
                 invocation_depth: std::sync::atomic::AtomicUsize::new(0),
+                in_flight: std::sync::atomic::AtomicUsize::new(0),
                 // 0 = 不限时（诚实语义：配置者显式选了不限）。运行形态是
                 // Option<Instant> deadline（run_script）：`Duration::MAX` 与
                 // `Instant` 相加必溢出 panic——checked_add
@@ -298,6 +315,35 @@ cannot call code_run itself.",
             if script.trim().is_empty() {
                 return Err("script is empty".to_string());
             }
+
+            // 在飞闸（BUG-20261224-014）：同一实例同时至多 1 个脚本。
+            // 脚本内直调 code_run 已由桥侧 name 闸挡（invoke_tool），但
+            // 「脚本 → 插件工具 → 插件桥 tool-invoke code_run」中转链的
+            // dispatch 深度恒不递增（R3078 透传语义）→ 递归每层 1 个
+            // blocking 线程 + 1 个 QuickJS runtime 无闸放大，blocking 池
+            // 耗尽 = 全局工具执行饿死。本闸在 execute 侧封顶：第二跳
+            // （无论插件中转递归还是并发重入）诚实拒绝。合法并发面收窄
+            // 论证：并行批天然不含 code_run（is_parallel_safe 默认
+            // false fail-closed）；装配面仅主 gateway loop 一实例（项目
+            // loop / 集群不含）→ 实例粒度 = loop 粒度，跨实例递归被
+            // 「仅主 loop 装配」断链。
+            if self
+                .in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                >= 1
+            {
+                self.in_flight
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(
+                    "code_run is already executing on this loop: nested or concurrent \
+                     script execution is rejected (recursion amplification guard) — \
+                     wait for the running script to finish"
+                        .to_string(),
+                );
+            }
+            // guard 持有到函数尾：正常完成在此 drop；future 被 drop 时
+            // guard 同步释放（blocking 线程继续跑完即弃，不影响计数）。
+            let _in_flight = InFlightGuard(&self.in_flight);
 
             let loop_weak = self.loop_ref.read().clone();
             let timeout = self.timeout;
