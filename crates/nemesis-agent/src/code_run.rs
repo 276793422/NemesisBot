@@ -12,8 +12,7 @@
 //!   → execute 快照 → 透传），spawn 的 `max_depth` 闸不被脚本中转绕过
 //!   ——与 WASM 桥同一深度契约；
 //! - 脚本内不能调 `code_run` 自身（深度 1 闸，防递归线程放大；插件
-//!   工具中转链由 execute 侧在飞闸封顶——同实例同时至多 1 个脚本，
-//!   BUG-20261224-014）；
+//!   工具中转链由 execute 侧在飞闸封顶，BUG-20261224-014）；
 //! - 资源闸：interrupt handler 掐墙钟（`agents.codemode.timeout_secs`，
 //!   JS 字节码检查点生效 + 每次工具调用的剩余预算透传）、
 //!   `set_memory_limit` 限 JS 堆；脚本错误回传文本（不返 Err），模型可自纠；
@@ -56,6 +55,10 @@ mod imp {
     /// console 聚合行数上限（残余）。超限丢弃后续行并附
     /// 诚实注记——脚本里 console.log 一百万行同样是被共享上下文的事故。
     pub(crate) const MAX_CONSOLE_LINES: usize = 200;
+
+    /// 同实例同时在飞脚本上限（BUG-20261224-014 递归放大封顶；取 loop
+    /// 并发 turn 缺省上限同数，缺省配置下合法跨会话并发不触顶）。
+    pub(crate) const MAX_IN_FLIGHT_SCRIPTS: usize = 8;
 
     /// 单行字节上限：行数闸只数行不数字节——单行可在
     /// JS 堆内长到内存上限量级，`to_string()` 拷进宿主 Rust 堆时无预算可依
@@ -203,14 +206,12 @@ mod imp {
         /// 行为与旧代码一致。注入→快照窗口的并发误归属与 SpawnTool 的
         /// set-then-read 竞态同类（已接受，边际误归属）。
         invocation_depth: std::sync::atomic::AtomicUsize,
-        /// 在飞脚本计数（BUG-20261224-014 递归放大闸；pub(crate) 供测试
-        /// 轮询）。见 execute 顶部闸注释。
+        /// 在飞脚本计数（BUG-20261224-014；pub(crate) 供测试轮询）。
         pub(crate) in_flight: std::sync::atomic::AtomicUsize,
     }
 
-    /// 在飞计数 RAII guard：execute future 被 dispatch estop/cancel 臂
-    /// drop 时（脚本 blocking 线程跑完即弃、结果不记账——既有语义），
-    /// guard 随 future drop 释放计数，闸不泄漏。
+    /// 在飞计数 RAII guard：随 execute future drop 释放（被丢脚本的
+    /// blocking 线程跑完即弃，不占计数——BUG-20261224-014）。
     struct InFlightGuard<'a>(&'a std::sync::atomic::AtomicUsize);
 
     impl Drop for InFlightGuard<'_> {
@@ -316,30 +317,21 @@ cannot call code_run itself.",
                 return Err("script is empty".to_string());
             }
 
-            // 在飞闸（BUG-20261224-014）：同一实例同时至多 1 个脚本。
-            // 脚本内直调 code_run 已由桥侧 name 闸挡（invoke_tool），但
-            // 「脚本 → 插件工具 → 插件桥 tool-invoke code_run」中转链的
-            // dispatch 深度恒不递增（R3078 透传语义）→ 递归每层 1 个
-            // blocking 线程 + 1 个 QuickJS runtime 无闸放大，blocking 池
-            // 耗尽 = 全局工具执行饿死。本闸在 execute 侧封顶：第二跳
-            // （无论插件中转递归还是并发重入）诚实拒绝。合法并发面收窄
-            // 论证：并行批天然不含 code_run（is_parallel_safe 默认
-            // false fail-closed）；装配面仅主 gateway loop 一实例（项目
-            // loop / 集群不含）→ 实例粒度 = loop 粒度，跨实例递归被
-            // 「仅主 loop 装配」断链。
+            // 在飞闸（BUG-20261224-014）：插件中转递归链的 dispatch 深度
+            // 恒不递增，逐层放大 blocking 线程 + QuickJS runtime；在资源
+            // 分配点按 MAX_IN_FLIGHT_SCRIPTS 封顶，触顶后的下一跳诚实拒绝。
             if self
                 .in_flight
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                >= 1
+                >= MAX_IN_FLIGHT_SCRIPTS
             {
                 self.in_flight
                     .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                return Err(
-                    "code_run is already executing on this loop: nested or concurrent \
-                     script execution is rejected (recursion amplification guard) — \
-                     wait for the running script to finish"
-                        .to_string(),
-                );
+                return Err(format!(
+                    "code_run in-flight limit reached: {MAX_IN_FLIGHT_SCRIPTS} scripts already in \
+                     flight on this loop (nested plugin relay or concurrent burst), cap is \
+                     {MAX_IN_FLIGHT_SCRIPTS} — retry after a running script finishes"
+                ));
             }
             // guard 持有到函数尾：正常完成在此 drop；future 被 drop 时
             // guard 同步释放（blocking 线程继续跑完即弃，不影响计数）。
