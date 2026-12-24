@@ -149,11 +149,14 @@ async fn track_prunes_finished_handles() {
     assert_eq!(mgr.tracked_len(), 1);
 }
 
-/// BUG-20261116-004 回归锁：下行泵有界背压 + 丢最新帧契约。cap=2 灌 5 帧
-/// → 只缓存最早 2 帧、丢最新 3 帧（画面流「后到先弃」自愈语义）；排空后
-/// 新帧继续到达（泵不死）；unbounded 复辟 = 5 帧全数出现 → 此断言必红。
+/// BUG-20261225-001 回归锁：下行泵有界背压 + **零丢失**契约。cap=2 灌 5 帧
+/// （消费端暂不排空）→ 泵必须阻塞在满队列（内存有界，BUG-20261116-004 原
+/// 诉求保留）；恢复消费后 5 帧必须**全部按序**抵达。RFB server→client 是
+/// 顺序敏感字节流（noVNC `_normalMsg` 按字节位置增量解析、无重同步机制，
+/// 插件重帧是任意 64KiB 读块）——静默丢任意一帧 = 字节流中段缺口 = 永久
+/// 失步；旧「丢最新帧」形态在此红（frame-2 起永不出现）。
 #[tokio::test]
-async fn pump_downstream_bounds_backlog_and_drops_newest() {
+async fn pump_downstream_backpressure_delivers_all_frames_in_order() {
     const CAP: usize = 2;
     let (client, mut server) = tokio::io::duplex(4096);
     let (mut rx, pump) = pump_downstream(client, MAX_DOWNSTREAM_FRAME, CAP);
@@ -165,28 +168,28 @@ async fn pump_downstream_bounds_backlog_and_drops_newest() {
             .expect("write ok");
     }
 
-    // 泵沉降：队里只该有最早 CAP 帧。
+    // 泵沉降：满队列稳定阻塞（丢帧形态下此刻后 3 帧已被丢弃）。
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
 
-    let f0 = rx.recv().await.expect("前 CAP 帧缓存可达");
-    assert_eq!(f0, b"frame-0");
-    let f1 = rx.recv().await.expect("前 CAP 帧缓存可达");
-    assert_eq!(f1, b"frame-1");
+    // 零丢失 + 有序：5 帧全部按序可达。
+    for i in 0..5u8 {
+        let f = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("frame-{i} 未在 2s 内抵达（被丢或泵死）"));
+        assert_eq!(
+            f,
+            Some(format!("frame-{i}").into_bytes()),
+            "帧必须按序完整抵达（丢帧 = RFB 字节流失步）"
+        );
+    }
 
-    // 丢帧契约：try_send 满即弃最新——第 3-5 帧不得出现。
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert!(
-        rx.try_recv().is_err(),
-        "cap=2 且消费端未再排空时不得出现第 3 帧（unbounded 复辟必红）"
-    );
-
-    // 排空后续流：新帧继续到达（泵活跃，未因丢帧停摆）。
+    // 排空后续流：新帧继续到达（泵活跃，未死）。
     write_frame(&mut server, b"frame-new")
         .await
         .expect("write ok");
     let fresh = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
         .await
-        .expect("排空后新帧必须可达（泵未死）");
+        .expect("后续帧必须可达（泵未死）");
     assert_eq!(fresh, Some(b"frame-new".to_vec()));
 
     pump.abort();
