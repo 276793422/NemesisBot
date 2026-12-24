@@ -21,8 +21,8 @@
 //! ## estop 联动
 //!
 //! gateway 启动时订阅 `EstopState`（nemesis-agent），engaged 上升沿调用
-//! [`estop_hook::run_estop_unload`]：停 poll → 停 hook → 远线程 FreeLibrary
-//! → 校验，全程审计。槽在位、无会话时为 no-op。
+//! [`estop_hook::run_estop_unload`]：停 poll → 停 hook → 发 unload（payload
+//! FreeLibraryAndExitThread 自卸）→ 校验，全程审计。槽在位、无会话时为 no-op。
 
 pub mod estop_hook;
 /// 配置期引擎：SetupManager 六步向导 + rev 分析面转发

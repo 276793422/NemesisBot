@@ -13,7 +13,8 @@ use std::sync::Mutex;
 
 use crate::{
     build_stub_x64, call_fn, hook_set, poll_events, unload_prepare, FlushInstructionCache, Sleep,
-    VirtualAlloc, CALL, CONV_MSX64, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VEH_HANDLE,
+    VirtualAlloc, CALL, CONV_MSX64, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE,
+    UNLOAD_TRANSIT_GRACE_MS, VEH_HANDLE,
 };
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -157,4 +158,27 @@ fn bug200_unload_removes_veh_after_call() {
 
     unsafe { unload_prepare() }.expect("unload 放行（关②等退出的线程即收口）");
     assert_eq!(VEH_HANDLE.load(Ordering::Acquire), 0, "VEH 已摘除");
+}
+
+/// BUG-20261225-002（BUG-200 第四悬垂臂）：hook 还原后到 FreeLibrary 之间，
+/// 已越过入口 E9、仍在 stub→common→ring_push 中的宿主线程还在执行 DLL 镜像内
+/// 代码——镜像卸载后取指 unmapped = AV 且 VEH 已随镜像摘除 → 宿主进程死。
+/// 放行前必须有 ≥ 宽限期的穿越排空睡眠（穿越 µs 级，宽限 4 个数量级余量）。
+/// 红 = 宽限被删/缩短。
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn bug20261225_002_unload_transit_grace_sleeps_before_release() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let page = unsafe { rwx_page(0x90) }; // 入口 5×0x90（hook_set 二次实核前提）
+    let addr = page as u64 + 0x100;
+    unsafe { hook_set(79, addr) }.expect("装 hook");
+    let t0 = std::time::Instant::now();
+    let n = unsafe { unload_prepare() }.expect("unload 放行");
+    assert_eq!(n, 1, "解除 1 个 hook");
+    assert!(
+        t0.elapsed().as_millis() >= (UNLOAD_TRANSIT_GRACE_MS as u128).saturating_sub(50),
+        "放行前必须有 ≥{UNLOAD_TRANSIT_GRACE_MS}ms 在途穿越宽限（红=宽限被删），实测 {:?}",
+        t0.elapsed()
+    );
 }
