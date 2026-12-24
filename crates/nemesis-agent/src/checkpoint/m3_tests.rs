@@ -121,10 +121,17 @@ async fn repo_relative_path_form_normalization() {
     // 工作区外绝对路径 → None。
     let outside = dir.path().join("outside.txt");
     assert_eq!(store.repo_relative_path(&outside.to_string_lossy()), None);
-    // `..` 保守拒绝（与 path_inside_root 同语义）。
+    // `..` 越根形态保守拒绝（BUG-20261224-011 契约：FS 级解析落点越根/
+    // 界外无法确定 → None）。分隔符必须用 MAIN_SEPARATOR——字面 `\\` 在
+    // Linux 只是普通字符，整段拼成单组件路径绕过 `..` 解析后仍被词法剥根
+    // 吐出 Some("../x")（ET Linux shard 2 实证）。
     assert_eq!(store.repo_relative_path("a/../../b.txt"), None);
     assert_eq!(
-        store.repo_relative_path(&format!("{root_str}\\..\\x")),
+        store.repo_relative_path(&format!(
+            "{root_str}{}..{}x",
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR
+        )),
         None
     );
 
