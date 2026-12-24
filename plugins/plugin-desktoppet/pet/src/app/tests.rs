@@ -37,3 +37,179 @@ fn apply_speed_clamps_to_025_3() {
     assert!((a - 0.25).abs() < 1e-6);
     assert!((shared.anim_speed - 0.25).abs() < 1e-6);
 }
+
+// ---------------------------------------------------------------------------
+// apply_config_key（BUG-20261224-006：值类型不合法诚实拒绝，不许静默取缺省）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn apply_config_key_numeric_keys_reject_non_numeric() {
+    let mut s = crate::server::Shared::default();
+    assert_eq!(
+        apply_config_key(&mut s, "scale", &json!("big")),
+        ConfigSetVerdict::BadValue("需要数字")
+    );
+    assert!((s.scale - 1.0).abs() < 1e-6, "坏值不许改状态");
+    assert_eq!(
+        apply_config_key(&mut s, "anim_speed", &json!(null)),
+        ConfigSetVerdict::BadValue("需要数字")
+    );
+    // 合法数字照常（含 clamp）
+    assert_eq!(
+        apply_config_key(&mut s, "scale", &json!(1.2)),
+        ConfigSetVerdict::Applied
+    );
+    assert!((s.scale - 1.2).abs() < 1e-6);
+    assert_eq!(
+        apply_config_key(&mut s, "anim_speed", &json!(9.0)),
+        ConfigSetVerdict::Applied
+    );
+    assert!((s.anim_speed - 3.0).abs() < 1e-6, "9.0 应 clamp 到 3.0");
+}
+
+#[test]
+fn apply_config_key_bool_keys_reject_non_bool() {
+    let mut s = crate::server::Shared::default();
+    for key in [
+        "auto_roam",
+        "autonomy",
+        "gravity",
+        "follow",
+        "sound",
+        "click_through",
+        "always_on_top",
+        "auto_run",
+        "long_hair",
+        "dress",
+    ] {
+        let before = snapshot_bool_state(&s, key);
+        assert_eq!(
+            apply_config_key(&mut s, key, &json!("yes")),
+            ConfigSetVerdict::BadValue("需要布尔值"),
+            "{key} 非布尔应拒绝"
+        );
+        assert_eq!(snapshot_bool_state(&s, key), before, "{key} 坏值不许改状态");
+    }
+    // 合法布尔照常
+    assert_eq!(
+        apply_config_key(&mut s, "sound", &json!(true)),
+        ConfigSetVerdict::Applied
+    );
+    assert!(s.sound);
+}
+
+/// 布尔族键的状态快照（坏值不许改状态断言用）
+fn snapshot_bool_state(s: &crate::server::Shared, key: &str) -> String {
+    match key {
+        "auto_roam" => s.auto_roam.to_string(),
+        "autonomy" => s.autonomy.to_string(),
+        "gravity" => s.gravity.to_string(),
+        "follow" => s.follow.to_string(),
+        "sound" => s.sound.to_string(),
+        "click_through" => s.click_through.to_string(),
+        "always_on_top" => s.always_on_top.to_string(),
+        "auto_run" => s.auto_run.to_string(),
+        "long_hair" => s.appearance.long_hair.to_string(),
+        "dress" => s.appearance.dress.to_string(),
+        _ => unreachable!("{key}"),
+    }
+}
+
+#[test]
+fn apply_config_key_scheme_rejects_non_integer() {
+    let mut s = crate::server::Shared::default();
+    let scheme0 = s.scheme;
+    assert_eq!(
+        apply_config_key(&mut s, "scheme", &json!("3")),
+        ConfigSetVerdict::BadValue("需要非负整数（主题编号）")
+    );
+    assert_eq!(s.scheme, scheme0, "坏值不许换主题");
+    assert_eq!(
+        apply_config_key(&mut s, "scheme", &json!(0)),
+        ConfigSetVerdict::Applied
+    );
+}
+
+#[test]
+fn apply_config_key_console_hotkey_rejects_non_string() {
+    let mut s = crate::server::Shared::default();
+    let hk0 = s.console_hotkey.clone();
+    assert_eq!(
+        apply_config_key(&mut s, "console_hotkey", &json!(123)),
+        ConfigSetVerdict::BadValue("需要热键字符串")
+    );
+    assert_eq!(s.console_hotkey, hk0, "坏值不许改热键");
+}
+
+#[test]
+fn apply_config_key_roam_area_strict_elements() {
+    let mut s = crate::server::Shared::default();
+    // 数组元素非数字 → 拒绝
+    assert_eq!(
+        apply_config_key(&mut s, "roam_area", &json!(["a", 0, 800, 600])),
+        ConfigSetVerdict::BadValue("数组元素需要数字（[x,y,w,h]）")
+    );
+    assert!(s.roam_area.is_none(), "坏值不许改漫游区");
+    // 对象字段非数字 → 拒绝
+    assert_eq!(
+        apply_config_key(&mut s, "roam_area", &json!({"x":0,"y":0,"w":"宽","h":600})),
+        ConfigSetVerdict::BadValue("字段需要数字（{x,y,w,h}）")
+    );
+    // 标量 → 拒绝
+    assert_eq!(
+        apply_config_key(&mut s, "roam_area", &json!(42)),
+        ConfigSetVerdict::BadValue("需要 null、[x,y,w,h] 数组或 {x,y,w,h} 对象")
+    );
+    // 合法数组（get→set 原样回写形态）
+    assert_eq!(
+        apply_config_key(&mut s, "roam_area", &json!([10, 20, 800, 600])),
+        ConfigSetVerdict::Applied
+    );
+    let r = s.roam_area.expect("应已设置");
+    assert_eq!(r, [10.0, 20.0, 800.0, 600.0]);
+    // null = 清除
+    assert_eq!(
+        apply_config_key(&mut s, "roam_area", &json!(null)),
+        ConfigSetVerdict::Applied
+    );
+    assert!(s.roam_area.is_none());
+}
+
+#[test]
+fn apply_config_key_colors_reject_bad_hex() {
+    let mut s = crate::server::Shared::default();
+    let colors0 = s.colors;
+    for bad in ["red", "#GGGGGG", "#FFF", "12345", ""] {
+        assert_eq!(
+            apply_config_key(&mut s, "color.hair", &json!(bad)),
+            ConfigSetVerdict::BadValue("需要 #RRGGBB 颜色字符串"),
+            "坏色值 {bad:?} 应拒绝"
+        );
+    }
+    // 非字符串同样拒绝
+    assert_eq!(
+        apply_config_key(&mut s, "color.hair", &json!(16711680)),
+        ConfigSetVerdict::BadValue("需要 #RRGGBB 颜色字符串")
+    );
+    assert!(s.colors == colors0, "坏色值不许改颜色");
+    // 合法色照常（带 # 与不带 # 两形态）
+    assert_eq!(
+        apply_config_key(&mut s, "color.hair", &json!("#FF0000")),
+        ConfigSetVerdict::Applied
+    );
+    assert!((s.colors.hair[0] - 1.0).abs() < 1e-6, "红色 R 通道应为 1.0");
+    assert_eq!(
+        apply_config_key(&mut s, "color.eye", &json!("00FF00")),
+        ConfigSetVerdict::Applied
+    );
+    assert!((s.colors.eye[1] - 1.0).abs() < 1e-6, "绿色 G 通道应为 1.0");
+}
+
+#[test]
+fn apply_config_key_unknown_key_still_reports() {
+    let mut s = crate::server::Shared::default();
+    assert_eq!(
+        apply_config_key(&mut s, "没有这个键", &json!(1)),
+        ConfigSetVerdict::UnknownKey
+    );
+}

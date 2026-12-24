@@ -75,6 +75,40 @@ fn route_tool_rejects_unknown_and_malformed() {
 }
 
 #[test]
+fn numeric_args_are_strict_not_silently_defaulted() {
+    // BUG-20261224-006：必填数字给了非数字 / null → 整条指令不合法，
+    // 不许悄悄按 0/缺省发出去（move_by dx="左" 静默变 0 = 假成功）
+    assert!(route_tool("move_by", &json!({"dx": "左", "dy": 1})).is_none());
+    assert!(route_tool("walk_to", &json!({"x": 1, "y": null})).is_none());
+    assert!(route_tool("set_joint", &json!({"joint": "head_yaw", "deg": "直"})).is_none());
+    let err = route_act("move_by", &json!({"dx": "左", "dy": 1})).unwrap_err();
+    assert!(err.contains("参数类型不合法"), "{err}");
+
+    // act 面上必填参数 null 算没填 →「缺少必填参数」
+    let err = route_act("look", &json!({"x": null, "y": 0.5})).unwrap_err();
+    assert!(err.contains("缺少必填参数 x"), "{err}");
+    let err = route_act("move_by", &json!({})).unwrap_err();
+    assert!(err.contains("缺少必填参数 dx"), "{err}");
+
+    // 可选数字缺省 / null → 默认值不变；非数字 → 不合法
+    let say: serde_json::Value =
+        serde_json::from_str(&route_tool("say", &json!({"text": "你好", "dur_ms": null})).unwrap())
+            .unwrap();
+    assert_eq!(say["dur_ms"], 2000.0);
+    let err = route_act("say", &json!({"text": "你好", "dur_ms": "很久"})).unwrap_err();
+    assert!(err.contains("参数类型不合法"), "{err}");
+
+    // config_set 的 value 允许显式 null（roam_area null=全部屏幕是文档行为）
+    let set: serde_json::Value = serde_json::from_str(
+        &route_tool("config_set", &json!({"key": "roam_area", "value": null})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(set["value"], serde_json::Value::Null);
+    let ok = route_act("config_set", &json!({"key": "roam_area", "value": null})).unwrap();
+    assert!(ok.contains(r#""value":null"#), "{ok}");
+}
+
+#[test]
 fn route_act_enforces_whitelist_and_required_args() {
     assert!(
         route_act("state", &json!({})).is_err(),
@@ -93,6 +127,27 @@ fn route_act_enforces_whitelist_and_required_args() {
 
     let ok = route_act("say", &json!({"text": "你好"})).unwrap();
     assert!(ok.contains(r#""text":"你好""#), "{ok}");
+}
+
+#[test]
+fn set_color_hex_must_be_rrggbb_format() {
+    // BUG-20261224-006：hex 只查类型字符串还不够——"red"/坏长度/非十六进制
+    // 字符不许入队假成功，必须给出 #RRGGBB 的诚实拒绝
+    for bad in ["red", "#GGGGGG", "#FFF", "12345", "", "##", "#FF000!"] {
+        let err = route_act("set_color", &json!({"part": "hair", "hex": bad})).unwrap_err();
+        assert!(err.contains("#RRGGBB"), "坏色值 {bad:?} 应报格式: {err}");
+    }
+    // 非字符串 hex 同样拒绝
+    let err = route_act("set_color", &json!({"part": "hair", "hex": 16711680})).unwrap_err();
+    assert!(err.contains("#RRGGBB"), "{err}");
+
+    // 合法形态照常入队（带 # 与不带 #、大小写混合）
+    let ok = route_act("set_color", &json!({"part": "hair", "hex": "#FF0000"})).unwrap();
+    assert!(ok.contains("\"hex\":\"#FF0000\""), "{ok}");
+    let ok = route_act("set_color", &json!({"part": "eye", "hex": "00ff00"})).unwrap();
+    assert!(ok.contains(r#""hex":"00ff00""#), "{ok}");
+    let ok = route_act("set_color", &json!({"part": "skin", "hex": "#A1B2c3"})).unwrap();
+    assert!(ok.contains("\"hex\":\"#A1B2c3\""), "{ok}");
 }
 
 #[test]

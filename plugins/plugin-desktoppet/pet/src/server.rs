@@ -370,25 +370,6 @@ fn handle_conn(mut stream: TcpStream, lines_tx: &Sender<LineReq>, lease: &Arc<Le
     // 事件表条目永久泄漏）。10 分钟无任何数据即断开——控制台 0.3s 轮询、
     // Agent 命令间隔远小于此，不会误伤活连接。
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(600)));
-    let mut evt_writer = match stream.try_clone() {
-        Ok(w) => w,
-        Err(_) => return false,
-    };
-    let (evt_tx, evt_rx) = mpsc::channel::<String>();
-    EVENT_CLIENTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((id, evt_tx));
-    std::thread::Builder::new()
-        .name("pet-server-evt".into())
-        .spawn(move || {
-            for msg in evt_rx {
-                if evt_writer.write_all(msg.as_bytes()).is_err() {
-                    break;
-                }
-            }
-        })
-        .ok();
 
     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
     let mut line = String::new();
@@ -438,6 +419,29 @@ fn handle_conn(mut stream: TcpStream, lines_tx: &Sender<LineReq>, lease: &Arc<Le
                                 CHANNELS.fetch_add(1, Ordering::Relaxed);
                             }
                             _ => {}
+                        }
+                        // BUG-20261224-007：事件订阅挂首行读取之后、应答写出之前。
+                        // 旧实现 accept 即入册，握手窗口内的广播会抢在 {"ok":true}
+                        // 前成为对端读到的首行（探测误判不在场→重拉风暴；通道/
+                        // 监督者误判握手失败→丢连接）。先读首行再入册，广播只会
+                        // 落在本连接自己的应答之后。try_clone 失败则降级为无事件
+                        // 连接（命令应答面不受影响），不再整条拒绝。
+                        if let Ok(mut evt_writer) = stream.try_clone() {
+                            let (evt_tx, evt_rx) = mpsc::channel::<String>();
+                            EVENT_CLIENTS
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((id, evt_tx));
+                            std::thread::Builder::new()
+                                .name("pet-server-evt".into())
+                                .spawn(move || {
+                                    for msg in evt_rx {
+                                        if evt_writer.write_all(msg.as_bytes()).is_err() {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .ok();
                         }
                         let _ = stream.write_all(b"{\"ok\":true}\n");
                         continue;

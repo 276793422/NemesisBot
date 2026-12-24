@@ -202,19 +202,28 @@ pub fn tools_json() -> Value {
 /// 除 MCP 工具名外，另认三个引擎动作名：`config_get` / `config_set` / `list`。
 pub fn route_tool(name: &str, a: &Value) -> Option<String> {
     let g = |k: &str| a.get(k);
-    let f = |k: &str, d: f64| g(k).and_then(|x| x.as_f64()).unwrap_or(d);
+    // 必填数字（BUG-20261224-006）：缺了 / null / 不是数字都不行——不许悄悄按
+    // 缺省值发出去（move_by dx="左" 静默变 0 = 假成功）
+    let rn = |k: &str| g(k).and_then(|x| x.as_f64());
+    // 可选数字：缺省或 null → 默认值；给了非数字 → 不合法（None）
+    let f = |k: &str, d: f64| -> Option<f64> {
+        match g(k) {
+            None | Some(Value::Null) => Some(d),
+            Some(x) => x.as_f64(),
+        }
+    };
     let s = |k: &str| g(k).and_then(|x| x.as_str()).map(str::to_string);
     let line = match name {
         "say" => json!({
             "action": "say",
             "text": s("text")?,
-            "dur_ms": f("dur_ms", 2000.0),
+            "dur_ms": f("dur_ms", 2000.0)?,
         }),
         "jump" => {
-            json!({"action": "jump", "height": f("height", 6.0), "dur_ms": f("dur_ms", 600.0)})
+            json!({"action": "jump", "height": f("height", 6.0)?, "dur_ms": f("dur_ms", 600.0)?})
         }
         "sleep" => {
-            let mut v = json!({"action": "sleep", "dur_ms": f("dur_ms", 3000.0)});
+            let mut v = json!({"action": "sleep", "dur_ms": f("dur_ms", 3000.0)?});
             if let Some(st) = g("style").and_then(|x| x.as_str()) {
                 v["style"] = json!(st);
             }
@@ -222,27 +231,27 @@ pub fn route_tool(name: &str, a: &Value) -> Option<String> {
         }
         "wake" => json!({"action": "wake"}),
         "idle" => json!({"action": "idle"}),
-        "wait" => json!({"action": "wait", "dur_ms": f("dur_ms", 500.0)}),
+        "wait" => json!({"action": "wait", "dur_ms": f("dur_ms", 500.0)?}),
         "reset" => json!({"action": "reset"}),
         "console" => json!({"action": "console"}),
         "pose" => {
             let mut v =
-                json!({"action": "pose", "name": s("name")?, "dur_ms": f("dur_ms", 1500.0)});
+                json!({"action": "pose", "name": s("name")?, "dur_ms": f("dur_ms", 1500.0)?});
             if let Some(st) = g("style").and_then(|x| x.as_str()) {
                 v["style"] = json!(st);
             }
             v
         }
         "look" => {
-            json!({"action": "look", "x": f("x", 0.0), "y": f("y", 0.0), "dur_ms": f("dur_ms", 1000.0)})
+            json!({"action": "look", "x": rn("x")?, "y": rn("y")?, "dur_ms": f("dur_ms", 1000.0)?})
         }
-        "walk_to" => json!({"action": "walk_to", "x": f("x", 0.0), "y": f("y", 0.0)}),
-        "emote" => json!({"action": "emote", "kind": s("kind")?, "dur_ms": f("dur_ms", 1500.0)}),
+        "walk_to" => json!({"action": "walk_to", "x": rn("x")?, "y": rn("y")?}),
+        "emote" => json!({"action": "emote", "kind": s("kind")?, "dur_ms": f("dur_ms", 1500.0)?}),
         "set_joint" => {
-            json!({"action": "set_joint", "joint": s("joint")?, "deg": f("deg", 0.0), "dur_ms": f("dur_ms", 1500.0)})
+            json!({"action": "set_joint", "joint": s("joint")?, "deg": rn("deg")?, "dur_ms": f("dur_ms", 1500.0)?})
         }
         "move_by" => {
-            json!({"action": "move_by", "dx": f("dx", 0.0), "dy": f("dy", 0.0), "dur_ms": f("dur_ms", 600.0)})
+            json!({"action": "move_by", "dx": rn("dx")?, "dy": rn("dy")?, "dur_ms": f("dur_ms", 600.0)?})
         }
         "set_color" => json!({"action": "set_color", "part": s("part")?, "hex": s("hex")?}),
         "config" => {
@@ -309,10 +318,36 @@ pub fn route_query(query: &str, args: &Value) -> Result<String, String> {
     route_checked(query, args)
 }
 
-fn route_checked(name: &str, args: &Value) -> Result<String, String> {
+/// 带校验的路由（必填参数 + set_color hex 格式 + 参数类型）。
+/// `Err` = 可直接回给调用方的中文原因。pet 的独立 MCP 面与 shell 的
+/// act/query 工具共用同一条校验路径（BUG-20261224-006：不许任何
+/// 入口绕过校验把坏参数发往桌宠）。
+pub fn route_checked(name: &str, args: &Value) -> Result<String, String> {
     for key in required_args(name) {
-        if args.get(*key).is_none() {
+        // null 同样算没填（BUG-20261224-006）；唯一例外 config_set 的 value——
+        // roam_area null=全部屏幕是文档化的合法写入
+        let nullable_value = name == "config_set" && *key == "value";
+        let missing = match args.get(*key) {
+            Some(v) => !nullable_value && v.is_null(),
+            None => true,
+        };
+        if missing {
             return Err(format!("动作 {name} 缺少必填参数 {key}"));
+        }
+    }
+    // set_color 的 hex 需 #RRGGBB 格式（BUG-20261224-006：旧实现只查了
+    // 是字符串，"red" / 长度不对 / 含非十六进制字符照样入队 = 假成功）
+    if name == "set_color" {
+        let hex_ok = args
+            .get("hex")
+            .and_then(|v| v.as_str())
+            .map(|h| {
+                let h = h.trim_start_matches('#');
+                h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit())
+            })
+            .unwrap_or(false);
+        if !hex_ok {
+            return Err("动作 set_color 参数 hex 需 #RRGGBB 颜色（形如 #FF0000）".to_string());
         }
     }
     route_tool(name, args).ok_or_else(|| format!("动作 {name} 的参数类型不合法"))

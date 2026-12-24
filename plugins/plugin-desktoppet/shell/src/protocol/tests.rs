@@ -350,3 +350,82 @@ fn oversized_and_unterminated_lines_are_handled() {
         other => panic!("无换行残行应交付，实际 {other:?}"),
     }
 }
+
+#[test]
+fn handshake_tolerates_event_frames_before_the_ack() {
+    // BUG-20261224-007：服务端把连接挂进广播表与写握手应答不在同一原子段，
+    // 握手窗口内的广播（quit/action/show…）会抢在 {"ok":true} 前成为对端
+    // 读到的首行。握手读方不许把事件帧当成签名对不上——否则健康桌宠被
+    // 误判不在场，触发重拉风暴或连接丢弃。探测与监督者在此验证（通道在
+    // nemesis-channels 的 desktoppet 测试里，服务端次序在 pet 的 chat 测试里）。
+    let timing = Timing::default();
+    let probe_port_no = raw_server(|mut s| {
+        let _ = s.write_all(b"{\"event\":\"action\",\"name\":\"wave\"}\n");
+        let _ = s.write_all(b"{\"ok\":true}\n");
+        let _ = s.write_all(
+            b"{\"ok\":true,\"state\":{\"pid\":77,\"managed\":true,\"version\":\"9.9.9-fake\"}}\n",
+        );
+        // 吸干净客户端发来的握手/状态请求再收尾：close 带未读数据触发 RST
+        // （Windows 会把对端已缓冲的应答一起冲掉），客户端就读不到三行
+        let _ = s.set_read_timeout(Some(Duration::from_millis(150)));
+        let mut buf = [0u8; 512];
+        loop {
+            match s.read(&mut buf) {
+                Ok(n) if n > 0 => {}
+                _ => break,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    });
+    let info = PetInfo {
+        port: probe_port_no,
+        pid: 77,
+        managed: true,
+        version: FAKE_PET_VERSION.into(),
+    };
+    assert_eq!(
+        probe_port(probe_port_no, &timing),
+        Probe::Alive(info),
+        "事件帧先到不许判不在场（会触发重拉）"
+    );
+
+    let sup_port = raw_server(|mut s| {
+        let _ = s.write_all(b"{\"event\":\"quit\"}\n");
+        let _ = s.write_all(b"{\"ok\":true}\n");
+        // 同上：吸干净握手行再收尾，避免 RST 冲掉已缓冲的应答
+        let _ = s.set_read_timeout(Some(Duration::from_millis(150)));
+        let mut buf = [0u8; 512];
+        loop {
+            match s.read(&mut buf) {
+                Ok(n) if n > 0 => {}
+                _ => break,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    });
+    assert!(
+        SupervisorConn::connect(sup_port, &timing).is_ok(),
+        "监督者握手不许被事件帧打断"
+    );
+
+    // 事件帧先到、签名一直不来：探测归挂起态（在场但不应答；判 Gone 会
+    // 重拉出双实例），监督者按超时错误返回
+    let slow = Timing {
+        probe_hello_timeout: Duration::from_millis(300),
+        ..Timing::default()
+    };
+    let quiet_port = raw_server(|mut s| {
+        let _ = s.write_all(b"{\"event\":\"action\",\"name\":\"jump\"}\n");
+        std::thread::sleep(Duration::from_millis(1500));
+    });
+    assert_eq!(
+        probe_port(quiet_port, &slow),
+        Probe::Unresponsive { port: quiet_port },
+        "事件帧之后仍无签名 = 在场但不应答"
+    );
+    let err = match SupervisorConn::connect(quiet_port, &slow) {
+        Err(e) => e,
+        Ok(_) => panic!("签名一直不来应按超时错误返回"),
+    };
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+}

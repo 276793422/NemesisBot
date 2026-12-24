@@ -217,6 +217,30 @@ pub enum Cmd {
     },
 }
 
+/// 保留命令名判定（BUG-20261224-008）：`define` 的动作名不许与任何顶层
+/// [`Cmd`] 变体重名——否则组合动作分发会抢先吞掉同名命令（`{"action":"state"}`
+/// 变 `{"ok":true,"queued":N}`，quit/stop 被劫持、监督探针误判宠物已死触发
+/// 重拉风暴），且影子随 actions.json 持久化、每次启动被 import 回来。
+///
+/// 构造上是「超集探测」：把一个带全所有变体必填字段的探测 JSON 按 `Cmd`
+/// 反序列化，能解析即为保留名。serde 默认忽略未知字段，所以一个全字段
+/// 探测覆盖全部变体（10 个元命令 + 17 个原语）。未来给 `Cmd` 加变体时，
+/// 新必填字段必须同步补进探测——`engine::tests::define_reserved_name_tests`
+/// 里的词表测试会红出来。
+fn is_command_name(name: &str) -> bool {
+    let probe = json!({
+        "action": name,
+        // 元命令字段：define(name/steps) undefine(name) config_get(key)
+        // config_set(key/value) pose/run(name)
+        "name": "x", "steps": [], "key": "k", "value": 0,
+        // 原语必填字段：say(text) look/walk_to(x/y) set_color(part/hex)
+        // move_by(dx/dy) emote(kind) set_joint(joint/deg) speed(v)
+        "text": "x", "x": 0, "y": 0, "part": "p", "hex": "#000000",
+        "dx": 0, "dy": 0, "kind": "happy", "joint": "head_yaw", "deg": 0, "v": 1,
+    });
+    serde_json::from_value::<Cmd>(probe).is_ok()
+}
+
 /// 引擎产出的效果，由 app 层逐帧应用。
 #[derive(Clone, Debug)]
 pub enum Effect {
@@ -304,13 +328,25 @@ struct Instance {
     after_sleep: bool,
 }
 
-/// config_set 钩子类型：返回 false = 键未识别
-pub type ConfigSetFn = Box<dyn Fn(&str, &Value) -> bool + Send>;
+/// config_set 钩子裁决（BUG-20261224-006：值类型不合法必须诚实拒绝，
+/// 不许静默取缺省值 = 假成功）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigSetVerdict {
+    /// 已应用
+    Applied,
+    /// 键未识别
+    UnknownKey,
+    /// 键认识但值类型/格式不合法（未应用）
+    BadValue(&'static str),
+}
+
+/// config_set 钩子类型
+pub type ConfigSetFn = Box<dyn Fn(&str, &Value) -> ConfigSetVerdict + Send>;
 
 /// app 注入的钩子：配置类命令的同步回调。
 pub struct EngineHooks {
     pub config_get: Box<dyn Fn(&str) -> Value + Send>,
-    /// 返回 false = 键未识别（config_set 回 ok:false，Agent 可见）
+    /// 裁决 Applied / UnknownKey / BadValue（config_set 按裁决回 ok，Agent 可见）
     pub config_set: ConfigSetFn,
     pub quit: Box<dyn Fn() + Send>,
     pub show_console: Box<dyn Fn() + Send>,
@@ -325,7 +361,7 @@ impl Default for EngineHooks {
     fn default() -> Self {
         Self {
             config_get: Box::new(|_| json!(null)),
-            config_set: Box::new(|_, _| true),
+            config_set: Box::new(|_, _| ConfigSetVerdict::Applied),
             quit: Box::new(|| {}),
             show_console: Box::new(|| {}),
             set_autonomy: Box::new(|_| {}),
@@ -586,6 +622,7 @@ impl Engine {
             }) = parsed
             {
                 if steps.is_empty()
+                    || is_command_name(&name)
                     || self.builtins.iter().any(|b| b == &name)
                     || matches!(self.registry.get(&name), Some(Entry::Primitive { .. }))
                 {
@@ -712,6 +749,11 @@ impl Engine {
                 steps,
                 looped,
             } => {
+                // 保留名不许教（BUG-20261224-008）：遮蔽元命令/原语会让组合
+                // 分发抢先吞掉同名命令（state 变哑、quit/stop 被劫持）
+                if is_command_name(&name) {
+                    return json!({"ok": false, "err": format!("{name} 是保留命令名，不能用作自定义动作名")});
+                }
                 if steps.is_empty() {
                     return json!({"ok": false, "err": "steps 不能为空"});
                 }
@@ -747,13 +789,15 @@ impl Engine {
                 let v = (self.hooks.config_get)(&key);
                 json!({"ok": true, "key": key, "value": v})
             }
-            Cmd::ConfigSet { key, value } => {
-                if (self.hooks.config_set)(&key, &value) {
-                    json!({"ok": true})
-                } else {
+            Cmd::ConfigSet { key, value } => match (self.hooks.config_set)(&key, &value) {
+                ConfigSetVerdict::Applied => json!({"ok": true}),
+                ConfigSetVerdict::UnknownKey => {
                     json!({"ok": false, "err": format!("未知配置键: {key}（config_get 可用的键见 INTEGRATION 文档）")})
                 }
-            }
+                ConfigSetVerdict::BadValue(why) => {
+                    json!({"ok": false, "err": format!("配置键 {key} 的值不合法：{why}")})
+                }
+            },
             Cmd::Say { text, dur_ms } => {
                 // 顶层 say 立即生效（不进时间线）；组合动作内部的 Step::Say 仍按时间线走
                 self.pending_effects.push(Effect::Say { text, dur_ms });

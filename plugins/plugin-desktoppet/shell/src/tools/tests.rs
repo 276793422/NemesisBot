@@ -13,14 +13,14 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::*;
 use crate::executor::{ExecutorControl, Launched, Locate, Precheck};
-use crate::native_plugin::{parse_tools_list, NpToolContext};
+use crate::native_plugin::{NpToolContext, parse_tools_list};
 use crate::policy::{Timing, UI_SOURCE};
-use crate::runtime::test_support::{fast_timing, Behavior, FakeExecutor, Rig};
-use crate::testutil::{wait_until, FakePet};
+use crate::runtime::test_support::{Behavior, FakeExecutor, Rig, fast_timing};
+use crate::testutil::{FakePet, wait_until};
 
 /// 等待类断言的统一上限
 const T: Duration = Duration::from_secs(5);
@@ -213,7 +213,10 @@ fn act_schema_spells_out_required_args_per_action() {
     for action in proto::ACT_ACTIONS {
         assert!(text.contains(action), "act schema 没写动作 {action}");
         for key in proto::required_args(action) {
-            assert!(text.contains(key), "act schema 没写 {action} 的必填参数 {key}");
+            assert!(
+                text.contains(key),
+                "act schema 没写 {action} 的必填参数 {key}"
+            );
         }
     }
 }
@@ -251,12 +254,23 @@ fn query_config_get_and_list_actions_route() {
     let rig = running_rig("tools-query-other");
     let pet = pet(&rig);
     let base = pet.commands().len();
-    let out = run(&rig, TOOL_QUERY, json!({"query": "config_get", "key": "scale"}), &ui_ctx())
-        .expect("应成功");
+    let out = run(
+        &rig,
+        TOOL_QUERY,
+        json!({"query": "config_get", "key": "scale"}),
+        &ui_ctx(),
+    )
+    .expect("应成功");
     // 假桌宠对 config_get 回 key/value
     assert_eq!(out["key"], "scale");
     assert_eq!(out["value"], false);
-    run(&rig, TOOL_QUERY, json!({"query": "list_actions"}), &ui_ctx()).expect("应成功");
+    run(
+        &rig,
+        TOOL_QUERY,
+        json!({"query": "list_actions"}),
+        &ui_ctx(),
+    )
+    .expect("应成功");
     assert_eq!(
         commands_after(&pet, base),
         vec![
@@ -271,14 +285,21 @@ fn act_is_acknowledged_as_queued() {
     let rig = running_rig("tools-act-say");
     let pet = pet(&rig);
     let base = pet.commands().len();
-    let out = run(&rig, TOOL_ACT, json!({"action": "say", "text": "你好"}), &agent_ctx())
-        .expect("应成功");
+    let out = run(
+        &rig,
+        TOOL_ACT,
+        json!({"action": "say", "text": "你好"}),
+        &agent_ctx(),
+    )
+    .expect("应成功");
     assert_eq!(out["ok"], true);
     assert_eq!(out["queued"], 1);
     assert!(out.get("pending").is_none(), "正常受理不带 pending");
+    // proto 会把缺省参数补齐（say 的 dur_ms 缺省 2000，与引擎缺省一致，
+    // 由 proto 的 route_defaults_match_engine_defaults 钉住）
     assert_eq!(
         commands_after(&pet, base),
-        vec![json!({"action": "say", "text": "你好"})]
+        vec![json!({"action": "say", "text": "你好", "dur_ms": 2000.0})]
     );
 }
 
@@ -313,16 +334,21 @@ fn act_on_suspended_pet_is_pending_not_lost() {
     let pet = pet(&rig);
     let base = pet.commands().len();
     pet.set_suspended(true);
-    let out = run(&rig, TOOL_ACT, json!({"action": "say", "text": "稍后说"}), &agent_ctx())
-        .expect("挂起的桌宠不算失败");
+    let out = run(
+        &rig,
+        TOOL_ACT,
+        json!({"action": "say", "text": "稍后说"}),
+        &agent_ctx(),
+    )
+    .expect("挂起的桌宠不算失败");
     assert_eq!(out["ok"], true);
     assert_eq!(out["pending"], true);
     assert_eq!(out["phase"], "running");
     assert!(out["note"].as_str().unwrap().contains("锁屏"), "{out}");
-    // 指令确实送到了桌宠
+    // 指令确实送到了桌宠（proto 补齐 dur_ms 缺省 2000，同上）
     assert_eq!(
         commands_after(&pet, base),
-        vec![json!({"action": "say", "text": "稍后说"})]
+        vec![json!({"action": "say", "text": "稍后说", "dur_ms": 2000.0})]
     );
 }
 
@@ -363,17 +389,21 @@ fn unanswering_pet_kicks_the_supervisor_and_is_never_doubled() {
 
 #[test]
 fn crashed_pet_is_reported_and_relaunched() {
-    let mut timing = tool_timing();
-    // 给主线程留出「等查询送到、再让桌宠崩」的窗口
-    timing.command_timeout = Duration::from_secs(3);
-    let rig = running_rig_with("tools-crashed", timing);
+    let rig = running_rig("tools-crashed");
     let pet = pet(&rig);
     let base = pet.commands().len();
     let old_pid = pet.pid();
 
     let err = thread::scope(|scope| {
+        // 静默应答：命令行已送达但应答永远不来——这样 kill 必然落在
+        // 请求进行中。假桌宠的应答是即时的，不静默的话「等查询送到再
+        // 崩」的窗口根本不存在：应答早已发完，调用方拿到 Ok 而非断连。
+        pet.set_muted(true);
         let caller = scope.spawn(|| run(&rig, TOOL_QUERY, json!({"query": "state"}), &ui_ctx()));
-        assert!(wait_until(T, || pet.commands().len() > base), "查询应先送到桌宠");
+        assert!(
+            wait_until(T, || pet.commands().len() > base),
+            "查询应先送到桌宠"
+        );
         // 桌宠崩溃：断掉全部连接、不广播任何事件
         pet.kill();
         caller.join().expect("调用线程不应 panic").unwrap_err()
@@ -400,7 +430,8 @@ fn tool_waits_for_a_pet_that_is_starting() {
     let hold = Duration::from_millis(600);
     let rig = starting_rig_with("tools-wait-starting", hold, tool_timing());
     let began = Instant::now();
-    let out = run(&rig, TOOL_QUERY, json!({"query": "state"}), &ui_ctx()).expect("等到启动后应成功");
+    let out =
+        run(&rig, TOOL_QUERY, json!({"query": "state"}), &ui_ctx()).expect("等到启动后应成功");
     // 确实等了执行体起来（不是撞上一个已经在运行的桌宠）
     assert!(began.elapsed() >= hold / 2, "没等启动窗口就返回了");
     assert_eq!(out["phase"], "running");
@@ -447,7 +478,10 @@ fn act_cannot_smuggle_life_or_death_actions() {
     let before = pet.commands().len();
     for action in ["quit", "launch"] {
         let err = run(&rig, TOOL_ACT, json!({"action": action}), &ui_ctx()).unwrap_err();
-        assert!(err.contains("只能由用户在桌宠面板里操作"), "{action}: {err}");
+        assert!(
+            err.contains("只能由用户在桌宠面板里操作"),
+            "{action}: {err}"
+        );
     }
     assert_eq!(pet.commands().len(), before);
     assert_eq!(rig.rt.phase(), Phase::Running);
@@ -460,7 +494,10 @@ fn panel_can_quit_the_pet() {
     let base = pet.commands().len();
     let out = run(&rig, TOOL_QUIT, json!({}), &ui_ctx()).expect("面板应能关闭");
     assert_eq!(out["ok"], true);
-    assert!(out["note"].as_str().unwrap().contains("不会自动重新拉起"), "{out}");
+    assert!(
+        out["note"].as_str().unwrap().contains("不会自动重新拉起"),
+        "{out}"
+    );
     assert_eq!(commands_after(&pet, base), vec![json!({"action": "quit"})]);
     // 桌宠退出前广播的 quit 不带 reason → 用户关闭（不重拉）
     user_closes(&rig);
@@ -489,7 +526,10 @@ fn launch_on_a_running_pet_is_a_no_op() {
     let out = run(&rig, TOOL_LAUNCH, json!({}), &ui_ctx()).expect("应成功");
     assert_eq!(out["phase"], "running");
     assert_eq!(out["pid"], 5001);
-    assert!(out["note"].as_str().unwrap().contains("已经在运行"), "{out}");
+    assert!(
+        out["note"].as_str().unwrap().contains("已经在运行"),
+        "{out}"
+    );
     assert_eq!(rig.executor.launches(), 1, "不该重复拉起");
 }
 
@@ -497,7 +537,11 @@ fn launch_on_a_running_pet_is_a_no_op() {
 fn launch_joins_a_start_already_in_progress() {
     // 监督线程正等执行体起来（这段窗口里唤出命令的「受理计数」照样递增）
     // ——唤出不该因此报失败，也不该拉第二个
-    let rig = starting_rig_with("tools-launch-joining", Duration::from_millis(600), tool_timing());
+    let rig = starting_rig_with(
+        "tools-launch-joining",
+        Duration::from_millis(600),
+        tool_timing(),
+    );
     let out = run(&rig, TOOL_LAUNCH, json!({}), &ui_ctx()).expect("应等到桌宠起来");
     assert_eq!(out["phase"], "running");
     assert_eq!(out["pid"], 5001);
@@ -535,7 +579,10 @@ fn launch_fails_honestly_when_executor_stays_missing() {
     assert!(rig.wait_phase(Phase::ExecutorMissing, T));
     let err = run(&rig, TOOL_LAUNCH, json!({}), &ui_ctx()).unwrap_err();
     assert!(err.contains("找不到桌宠执行体"), "{err}");
-    assert!(err.contains("测试注入：执行体缺席"), "要带上具体原因：{err}");
+    assert!(
+        err.contains("测试注入：执行体缺席"),
+        "要带上具体原因：{err}"
+    );
     assert_eq!(rig.rt.phase(), Phase::ExecutorMissing);
 }
 
@@ -547,8 +594,8 @@ fn launch_fails_honestly_when_executor_is_incompatible() {
     rig.start();
     assert!(rig.wait_phase(Phase::ExecutorIncompatible, T));
     let err = run(&rig, TOOL_LAUNCH, json!({}), &ui_ctx()).unwrap_err();
-    assert!(err.contains("不支持托管形态"), "{err}");
-    assert!(err.contains("旧版本"), "{err}");
+    assert!(err.contains("不支持 pet 形态"), "{err}");
+    assert!(err.contains("旧版本"), "要带上具体原因：{err}");
     assert_eq!(rig.executor.launches(), 0, "不兼容的执行体不该被拉起");
 }
 
@@ -575,7 +622,8 @@ fn launch_reports_give_up_when_pet_keeps_dying() {
     // 要盖得住整整三轮「拉起 → 即退 → 等后继 → 退避」
     timing.tool_start_wait = Duration::from_secs(6);
     let rig = Rig::with_timing("tools-launch-dying", timing);
-    rig.executor.set_behavior(Behavior::DieAfter(Duration::from_millis(50)));
+    rig.executor
+        .set_behavior(Behavior::DieAfter(Duration::from_millis(50)));
     rig.start();
     assert!(rig.wait_phase(Phase::GaveUp, Duration::from_secs(10)));
     let attempts = rig.rt.snapshot().failed_attempts;
@@ -706,7 +754,10 @@ fn unknown_actions_and_missing_args_come_from_proto() {
     )
     .unwrap_err();
     assert!(err.contains("参数类型不合法"), "{err}");
-    assert!(commands_after(&pet, base).is_empty(), "不合法的指令不该送到桌宠");
+    assert!(
+        commands_after(&pet, base).is_empty(),
+        "不合法的指令不该送到桌宠"
+    );
 }
 
 #[test]
@@ -725,7 +776,10 @@ fn auto_run_cannot_be_written_through_tools() {
         .unwrap_err();
         assert!(err.contains("auto_run 不许改"), "{key:?}: {err}");
     }
-    assert!(commands_after(&pet, base).is_empty(), "被拦的写入不该送到桌宠");
+    assert!(
+        commands_after(&pet, base).is_empty(),
+        "被拦的写入不该送到桌宠"
+    );
     // 别的配置键照常可写
     let out = run(
         &rig,
@@ -747,9 +801,18 @@ fn oversized_command_is_refused_before_sending() {
     let pet = pet(&rig);
     let base = pet.commands().len();
     let text = "长".repeat(protocol::MAX_LINE_BYTES);
-    let err = run(&rig, TOOL_ACT, json!({"action": "say", "text": text}), &ui_ctx()).unwrap_err();
+    let err = run(
+        &rig,
+        TOOL_ACT,
+        json!({"action": "say", "text": text}),
+        &ui_ctx(),
+    )
+    .unwrap_err();
     assert!(err.contains("指令太长"), "{err}");
-    assert!(commands_after(&pet, base).is_empty(), "超长指令不该发出去等假超时");
+    assert!(
+        commands_after(&pet, base).is_empty(),
+        "超长指令不该发出去等假超时"
+    );
     // 上限之内照发
     let out = run(
         &rig,
@@ -763,7 +826,10 @@ fn oversized_command_is_refused_before_sending() {
 
 #[test]
 fn accepted_reply_shape_is_flat_and_phase_wins() {
-    let out = accepted(json!({"ok": true, "queued": 3, "phase": "骗人"}), Phase::Running);
+    let out = accepted(
+        json!({"ok": true, "queued": 3, "phase": "骗人"}),
+        Phase::Running,
+    );
     assert_eq!(out, json!({"queued": 3, "phase": "running", "ok": true}));
     let bare = accepted(json!({"ok": true}), Phase::Running);
     assert_eq!(bare, json!({"phase": "running", "ok": true}));

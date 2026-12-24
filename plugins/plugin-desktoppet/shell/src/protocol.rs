@@ -11,7 +11,9 @@
 //!   （命令已入队，恢复后仍会执行）；
 //! - 事件帧广播给所有在线连接：`{"event":"quit"}`（不带 reason = 用户关闭；
 //!   `reason:"supervisor_lost"` = 失去监督者自退）、`{"event":"show"}`、
-//!   `{"event":"action",…}`——读应答时必须跳过它们；
+//!   `{"event":"action",…}`——读应答时必须跳过它们；旧版桌宠把连接挂进
+//!   广播表早于写握手应答，握手窗口内的广播可能抢在 `{"ok":true}` 前成为
+//!   首行（BUG-20261224-007），握手读方一律跳过事件帧再认签名；
 //! - 单行上限 1MB；连接 600 秒无数据被桌宠侧断开。
 
 use std::io::{self, BufRead, BufReader, Write};
@@ -44,6 +46,14 @@ pub fn read_port(port_file: &Path) -> Option<u16> {
     let text = std::fs::read_to_string(port_file).ok()?;
     let port = text.trim().parse::<u16>().ok()?;
     (port != 0).then_some(port)
+}
+
+/// 是否是事件帧（带 `event` 键的 JSON 行）。握手窗口内广播可能抢在握手
+/// 应答前到达（BUG-20261224-007），握手读方靠它跳过事件帧再认签名。
+fn is_event_frame(line: &str) -> bool {
+    serde_json::from_str::<Value>(line)
+        .map(|v| v.get("event").is_some())
+        .unwrap_or(false)
 }
 
 /// 带上限的行读取器：读超时时保留已读到的半行，下次续读
@@ -269,17 +279,24 @@ pub fn probe_port(port: u16, timing: &Timing) -> Probe {
         Err(_) => return Probe::Gone,
     };
     // 第一段：握手签名。桌宠服务线程直接回 {"ok":true}——端口文件陈旧、
-    // 端口被别的行协议程序复用时对不上，判 Gone（可以放心拉起新实例）
+    // 端口被别的行协议程序复用时对不上，判 Gone（可以放心拉起新实例）。
+    // 事件帧先到照常跳过（BUG-20261224-007：旧版桌宠在握手应答前就可能
+    // 广播事件，不许把它当签名对不上误判不在场→重拉风暴）
     if conn.send(PROBE_HELLO).is_err() {
         return Probe::Gone;
     }
-    match conn.read_line(Instant::now() + timing.probe_hello_timeout) {
-        Ok(LinePoll::Line(line)) if line == HELLO_OK => {}
-        // 连上了却一声不吭（引擎在问候前就挂死）= 仍然在场，归挂起态——
-        // 与 state 段对静默的裁决一致：凭静默重拉会造出双实例，只有明确
-        // 拒绝（断开 / 行协议对不上）才判不在场
-        Ok(LinePoll::Pending) => return Probe::Unresponsive { port },
-        _ => return Probe::Gone,
+    let hello_deadline = Instant::now() + timing.probe_hello_timeout;
+    let mut acked = false;
+    while !acked {
+        match conn.read_line(hello_deadline) {
+            Ok(LinePoll::Line(line)) if line == HELLO_OK => acked = true,
+            Ok(LinePoll::Line(line)) if is_event_frame(&line) => continue,
+            // 连上了却一声不吭（引擎在问候前就挂死）= 仍然在场，归挂起态——
+            // 与 state 段对静默的裁决一致：凭静默重拉会造出双实例，只有明确
+            // 拒绝（断开 / 行协议对不上）才判不在场
+            Ok(LinePoll::Pending) => return Probe::Unresponsive { port },
+            _ => return Probe::Gone,
+        }
     }
     // 第二段：状态。Unreachable（握手成立但 state 没等到应答）同样归挂起
     // 态——握手成立说明对面是桌宠且服务线程刚才还活着；真死了的话接管
@@ -339,27 +356,31 @@ pub enum Poll {
 
 impl SupervisorConn {
     /// 建连 + 监督者握手。握手应答不是精确的 `{"ok":true}` = 对面不是
-    /// 桌宠（或已死），按错误返回。
+    /// 桌宠（或已死），按错误返回；握手窗口内的事件帧跳过（BUG-20261224-007）。
     pub fn connect(port: u16, timing: &Timing) -> io::Result<Self> {
         let mut conn = Conn::open(port, timing)?;
         conn.send(SUPERVISOR_HELLO)?;
         let deadline = Instant::now() + timing.probe_hello_timeout;
-        match conn.read_line(deadline)? {
-            LinePoll::Line(line) if line == HELLO_OK => {}
-            LinePoll::Line(line) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("监督者握手应答不是 {HELLO_OK}：{line}"),
-                ));
-            }
-            LinePoll::Pending => {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "监督者握手应答超时",
-                ));
-            }
-            LinePoll::Closed => {
-                return Err(io::Error::other("监督者握手前连接被关闭"));
+        let mut acked = false;
+        while !acked {
+            match conn.read_line(deadline)? {
+                LinePoll::Line(line) if line == HELLO_OK => acked = true,
+                LinePoll::Line(line) if is_event_frame(&line) => continue,
+                LinePoll::Line(line) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("监督者握手应答不是 {HELLO_OK}：{line}"),
+                    ));
+                }
+                LinePoll::Pending => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "监督者握手应答超时",
+                    ));
+                }
+                LinePoll::Closed => {
+                    return Err(io::Error::other("监督者握手前连接被关闭"));
+                }
             }
         }
         Ok(Self {

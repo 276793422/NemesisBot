@@ -167,7 +167,13 @@ mod sleep_gate_tests {
         // 未知配置键必须 ok:false 且进 state.last_error（Agent 静默失败防线）
         let mut e = Engine::new();
         // 模拟 app 接线：只认识 sound 键
-        e.hooks.config_set = Box::new(|key, _| key == "sound");
+        e.hooks.config_set = Box::new(|key, _| {
+            if key == "sound" {
+                ConfigSetVerdict::Applied
+            } else {
+                ConfigSetVerdict::UnknownKey
+            }
+        });
         let resp = e.handle_json(r#"{"action":"config_set","key":"没有这个键","value":1}"#);
         assert!(resp.contains(r#""ok":false"#), "未知键应报错: {resp}");
         assert!(resp.contains("未知配置键"), "错误消息应可读: {resp}");
@@ -183,6 +189,38 @@ mod sleep_gate_tests {
         // 已知键仍成功
         let resp = e.handle_json(r#"{"action":"config_set","key":"sound","value":true}"#);
         assert!(resp.contains(r#""ok":true"#), "已知键应成功: {resp}");
+    }
+
+    #[test]
+    fn config_set_bad_value_reports_error_not_fake_success() {
+        // BUG-20261224-006：值类型不合法必须 ok:false + last_error，
+        // 不许静默取缺省值假成功
+        let mut e = Engine::new();
+        e.hooks.config_set = Box::new(|key, value| {
+            if key == "sound" {
+                return match value.as_bool() {
+                    Some(_) => ConfigSetVerdict::Applied,
+                    None => ConfigSetVerdict::BadValue("需要布尔值"),
+                };
+            }
+            ConfigSetVerdict::UnknownKey
+        });
+        let resp = e.handle_json(r#"{"action":"config_set","key":"sound","value":"开"}"#);
+        assert!(resp.contains(r#""ok":false"#), "坏值应报错: {resp}");
+        assert!(resp.contains("值不合法"), "错误消息应说明值不合法: {resp}");
+        assert!(resp.contains("需要布尔值"), "错误消息应带原因: {resp}");
+        let resp = e.handle_json(r#"{"action":"state"}"#);
+        let v: Value = serde_json::from_str(&resp).unwrap();
+        assert!(
+            v["state"]["last_error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("sound"),
+            "坏值也应进 last_error: {resp}"
+        );
+        // 合法值仍成功
+        let resp = e.handle_json(r#"{"action":"config_set","key":"sound","value":false}"#);
+        assert!(resp.contains(r#""ok":true"#), "合法值应成功: {resp}");
     }
 
     #[test]
@@ -718,5 +756,107 @@ mod reset_escape_tests {
         }
         assert_eq!(e.busy_count(), 0, "reset 后时间线应在数帧内清空");
         assert!(landed, "reset 应落地 Effect::Reset");
+    }
+}
+
+#[cfg(test)]
+mod define_reserved_name_tests {
+    //! define 保留名闸（BUG-20261224-008）：自定义动作名不许遮蔽任何顶层
+    //! 命令，否则组合动作分发抢先吞掉同名命令——`{"action":"state"}` 变
+    //! `{"ok":true,"queued":N}`（state 变哑、quit/stop 被劫持、监督探针误判
+    //! 宠物已死触发重拉风暴），且影子随 actions.json 持久化、启动时被
+    //! import 回来。
+
+    use super::*;
+
+    /// 当前词表全集：探测 JSON 必须覆盖每个变体的必填字段——未来给 `Cmd`
+    /// 加变体时若没同步扩充 `is_command_name` 的探测，这里会红出来
+    const ALL_COMMAND_NAMES: [&str; 27] = [
+        // 元命令
+        "list",
+        "state",
+        "stop",
+        "auto_start",
+        "auto_stop",
+        "quit",
+        "define",
+        "undefine",
+        "config_get",
+        "config_set",
+        // 原语
+        "say",
+        "jump",
+        "pose",
+        "look",
+        "set_color",
+        "move_by",
+        "wait",
+        "sleep",
+        "wake",
+        "idle",
+        "console",
+        "walk_to",
+        "emote",
+        "run",
+        "reset",
+        "speed",
+        "set_joint",
+    ];
+
+    #[test]
+    fn every_command_name_is_recognized_as_reserved() {
+        for name in ALL_COMMAND_NAMES {
+            assert!(
+                is_command_name(name),
+                "{name} 应被识别为保留命令名（探测 JSON 缺该变体的必填字段？）"
+            );
+        }
+        assert!(!is_command_name("跳舞"), "普通名字不保留");
+        assert!(!is_command_name("state_like"), "近似名不保留");
+    }
+
+    #[test]
+    fn define_a_meta_name_is_rejected_and_state_still_works() {
+        let mut e = Engine::new();
+        let resp: Value = serde_json::from_str(&e.handle_json(
+            r#"{"action":"define","name":"state","steps":[{"action":"wait","dur_ms":100}]}"#,
+        ))
+        .unwrap();
+        assert_eq!(resp["ok"], false, "define 保留名应被拒绝: {resp}");
+        assert!(
+            resp["err"].as_str().unwrap_or("").contains("保留"),
+            "错误要说人话: {resp}"
+        );
+
+        // 关键回归面：state 仍是查询，不是被劫持后的 queued
+        let resp: Value = serde_json::from_str(&e.handle_json(r#"{"action":"state"}"#)).unwrap();
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert!(
+            resp.get("queued").is_none(),
+            "state 不许被组合分发吞掉: {resp}"
+        );
+        assert!(resp["state"].is_object(), "state 应返回状态快照: {resp}");
+
+        // 也没有写进注册表、不会被导出持久化
+        let exported = e.export_defines();
+        assert!(
+            !exported.to_string().contains(r#""name":"state""#),
+            "保留名影子不许进持久化: {exported}"
+        );
+    }
+
+    #[test]
+    fn poisoned_import_skips_reserved_names() {
+        let mut e = Engine::new();
+        e.import_defines(&json!({"defines": [
+            {"name": "state", "desc": "毒数据", "steps": [{"action": "wait", "dur_ms": 50}]},
+            {"name": "quit", "desc": "毒数据", "steps": [{"action": "wait", "dur_ms": 50}]},
+            {"name": "正常的", "desc": "", "steps": [{"action": "wait", "dur_ms": 50}]}
+        ]}));
+        // 保留名没进来，正常名字进来了
+        let s = e.export_defines().to_string();
+        assert!(!s.contains(r#""name":"state""#), "{s}");
+        assert!(!s.contains(r#""name":"quit""#), "{s}");
+        assert!(s.contains("正常的"), "{s}");
     }
 }

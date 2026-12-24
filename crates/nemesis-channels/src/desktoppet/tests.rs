@@ -430,3 +430,56 @@ async fn start_is_idempotent_and_stop_cleans_state() {
     assert!(!channel.is_running());
     assert!(!channel.is_connected());
 }
+
+#[tokio::test]
+async fn handshake_tolerates_leading_event_frame_before_ack() {
+    // BUG-20261224-007：桌宠侧把连接挂进广播表与写握手应答不在同一原子段，
+    // 握手窗口内的广播会抢在 {"ok":true} 前成为首行。通道握手不许把事件
+    // 帧当成握手失败丢连接（丢了就丢掉桌面宠对话上行，直到下轮重连）。
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let mut setup = TestSetup::new(port).await;
+
+    let (stream, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .expect("accept timeout")
+        .expect("accept failed");
+    let mut stream = stream;
+    {
+        let mut hs_reader = BufReader::new(&mut stream);
+        let (raw, trunc) = tokio::time::timeout(WAIT, read_line_capped(&mut hs_reader, 64 * 1024))
+            .await
+            .expect("hello read timeout")
+            .expect("hello read eof")
+            .expect("hello read error");
+        assert!(!trunc, "hello line truncated");
+        let hello = String::from_utf8_lossy(&raw).into_owned();
+        assert!(
+            hello.contains("\"hello\":\"channel\""),
+            "handshake must be hello:channel, got: {hello}"
+        );
+    }
+    // 先广播一帧事件、再回握手应答（服务端握手窗口的真实形态）
+    stream
+        .write_all(b"{\"event\":\"action\",\"name\":\"wave\"}\n")
+        .await
+        .expect("event write failed");
+    stream
+        .write_all(b"{\"ok\":true}\n")
+        .await
+        .expect("ack write failed");
+    let (_pet_r, mut pet_w) = stream.into_split();
+
+    setup.wait_connected().await;
+
+    // 连接活着：对话上行照常进总线
+    pet_w
+        .write_all(b"{\"event\":\"chat\",\"text\":\"\xE6\x97\xA9\",\"seq\":2}\n")
+        .await
+        .expect("upstream write");
+    let inbound = tokio::time::timeout(WAIT, setup.bus_rx.recv())
+        .await
+        .expect("no inbound within timeout")
+        .expect("bus closed");
+    assert_eq!(inbound.content, "早");
+}

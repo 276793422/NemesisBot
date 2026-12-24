@@ -250,21 +250,39 @@ impl DesktoppetChannel {
         // 握手：hello:"channel"（桌宠侧通道计数；不计租约、断开不触发
         // 控制台重拉）。应答形态 {"ok":true}，非 ok 视为握手失败。
         // 握手读写都在 split 之前完成（借 &mut stream 读，读完再拆两半）。
+        // 事件帧先到照常跳过（BUG-20261224-007：旧版桌宠把连接挂广播表
+        // 早于写握手应答，握手窗口内的广播可能抢在 {"ok":true} 前成为首行，
+        // 不许把它当握手失败丢连接——丢了就丢掉桌面宠对话上行）。
         if let Err(e) = stream.write_all(b"{\"hello\":\"channel\"}\n").await {
             debug!(error = %e, "[DesktoppetChannel] handshake write failed");
             return;
         }
         let ack = {
             let mut hs_reader = BufReader::new(&mut stream);
-            match tokio::time::timeout(
-                HANDSHAKE_TIMEOUT,
-                read_line_capped(&mut hs_reader, MAX_LINE_BYTES),
-            )
-            .await
-            {
-                Ok(Ok(Some((raw, false)))) => Some(String::from_utf8_lossy(&raw).into_owned()),
-                _ => None,
+            let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+            let mut acked: Option<String> = None;
+            while acked.is_none() {
+                let read = tokio::time::timeout_at(deadline, async {
+                    read_line_capped(&mut hs_reader, MAX_LINE_BYTES).await
+                })
+                .await;
+                match read {
+                    Err(_) => break,                     // 握手窗口耗尽
+                    Ok(Err(_)) => break,                 // 读失败 = 连接已死
+                    Ok(Ok(None)) => break,               // EOF
+                    Ok(Ok(Some((_raw, true)))) => break, // 超长残行 = 行协议对不上
+                    Ok(Ok(Some((raw, false)))) => {
+                        let line = String::from_utf8_lossy(&raw).into_owned();
+                        let is_event = serde_json::from_str::<serde_json::Value>(&line)
+                            .map(|v| v.get("event").is_some())
+                            .unwrap_or(false);
+                        if !is_event {
+                            acked = Some(line);
+                        }
+                    }
+                }
             }
+            acked
         };
         let ack_ok = ack
             .as_deref()

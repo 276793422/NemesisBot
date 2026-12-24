@@ -17,7 +17,7 @@ use winit::window::{Window, WindowLevel};
 
 use crate::anim::{Anim, PetState, FALL_G, PET_H, U};
 use crate::bubble::BubbleRenderer;
-use crate::engine::{Effect, Engine};
+use crate::engine::{ConfigSetVerdict, Effect, Engine};
 use crate::gfx::Gfx;
 use crate::model::{self, DanceStyle};
 use crate::server::{notify_quit, notify_show, LineReq, Shared};
@@ -483,100 +483,7 @@ impl App {
         let sh = shared.clone();
         engine.hooks.config_set = Box::new(move |key, value| {
             let mut s = sh.lock().unwrap_or_else(|e| e.into_inner());
-            let mut known = true;
-            match key {
-                "scale" => s.scale = value.as_f64().unwrap_or(1.0).clamp(0.6, 1.6) as f32,
-                "anim_speed" => {
-                    s.anim_speed = value.as_f64().unwrap_or(1.0).clamp(0.25, 3.0) as f32
-                }
-                "auto_roam" => s.auto_roam = value.as_bool().unwrap_or(true),
-                "autonomy" => set_autonomy_impl(&mut s, value.as_bool().unwrap_or(false)),
-                "gravity" => s.gravity = value.as_bool().unwrap_or(false),
-                "follow" => s.follow = value.as_bool().unwrap_or(true),
-                "sound" => s.sound = value.as_bool().unwrap_or(false),
-                // 全局穿透：热键不可用时拒绝开启（出口不存在=死局），气泡说明
-                "click_through" => {
-                    let v = value.as_bool().unwrap_or(false);
-                    if v && !s.hotkey_ok {
-                        s.toast = Some("热键不可用，无法开启全局穿透；请先在控制台修改热键".into());
-                    } else {
-                        s.click_through = v;
-                    }
-                }
-                // 总在最前：App 帧轮询此值变化后切换窗口层级
-                "always_on_top" => s.always_on_top = value.as_bool().unwrap_or(true),
-                // 开机自启：写/删 HKCU Run 键（DLL 模式 current_exe 是宿主，
-                // 注册表操作只认 exe 形态——拒绝写入防宿主被自启；托管形态
-                // 桌宠随网关启停，拒绝开启。关闭方向各形态都放行）
-                "auto_run" => {
-                    let v = value.as_bool().unwrap_or(false);
-                    let exe_form = std::env::current_exe()
-                        .map(|p| p.extension().map(|e| e == "exe").unwrap_or(false))
-                        .unwrap_or(false);
-                    match crate::managed::auto_run_verdict(
-                        v,
-                        crate::managed::is_managed(),
-                        exe_form,
-                    ) {
-                        crate::managed::AutoRunVerdict::Proceed => {
-                            if set_auto_run(v) {
-                                s.auto_run = v;
-                            } else {
-                                s.toast = Some("开机自启设置失败（注册表写入被拒？）".into());
-                            }
-                        }
-                        crate::managed::AutoRunVerdict::RejectManaged => {
-                            s.toast = Some("托管形态不支持开机自启（桌宠随网关启停）".into());
-                        }
-                        crate::managed::AutoRunVerdict::RejectDll => {
-                            s.toast = Some("DLL 模式不支持开机自启".into());
-                        }
-                    }
-                }
-                // 期望热键：解析合法才接受；App 帧轮询检测变更后重新注册
-                "console_hotkey" => match value.as_str().filter(|k| parse_hotkey(k).is_some()) {
-                    Some(k) => s.console_hotkey = k.to_string(),
-                    None => {
-                        if value.as_str().is_some() {
-                            s.toast = Some(
-                                "无法识别热键（支持 Ctrl/Shift/Alt/Win + 字母/数字/F1-F12）".into(),
-                            );
-                        }
-                    }
-                },
-                "scheme" => apply_scheme(&mut s, value.as_u64().unwrap_or(0) as usize),
-                "long_hair" => s.appearance.long_hair = value.as_bool().unwrap_or(false),
-                "dress" => s.appearance.dress = value.as_bool().unwrap_or(false),
-                "color.skin" => set_part_color(&mut s, 0, value),
-                "color.hair" => set_part_color(&mut s, 1, value),
-                "color.shirt" => set_part_color(&mut s, 2, value),
-                "color.pants" => set_part_color(&mut s, 3, value),
-                "color.shoes" => set_part_color(&mut s, 4, value),
-                "color.eye" => set_part_color(&mut s, 5, value),
-                "roam_area" => {
-                    // 兼容两种形式：{x,y,w,h} 对象（文档主形式）与 [x,y,w,h] 数组
-                    // （config_get 返回的就是数组——get→set 原样回写必须恒等，
-                    //   否则 Agent 回写时对象字段取不到、静默落到默认值）
-                    let r = match value {
-                        serde_json::Value::Null => None,
-                        serde_json::Value::Array(a) => Some([
-                            a.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-                            a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-                            a.get(2).and_then(|x| x.as_f64()).unwrap_or(800.0) as f32,
-                            a.get(3).and_then(|x| x.as_f64()).unwrap_or(600.0) as f32,
-                        ]),
-                        v => Some([
-                            v.get("x").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-                            v.get("y").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-                            v.get("w").and_then(|x| x.as_f64()).unwrap_or(800.0) as f32,
-                            v.get("h").and_then(|x| x.as_f64()).unwrap_or(600.0) as f32,
-                        ]),
-                    };
-                    s.roam_area = r;
-                }
-                _ => known = false,
-            }
-            known
+            apply_config_key(&mut s, key, value)
         });
         let sh = shared.clone();
         engine.hooks.quit = Box::new(move || {
@@ -783,7 +690,9 @@ impl App {
                     "eye" => 5,
                     _ => return,
                 };
-                set_part_color(&mut s, slot, &json!(hex));
+                // set_color 动作入队前已过 #RRGGBB 校验（BUG-20261224-006），
+                // 这里防御性收尾——校验层失守时拒绝应用而非落灰假成功
+                let _ = set_part_color(&mut s, slot, &json!(hex));
             }
             Effect::MoveStep { dx, dy } => self.anim.apply_move_step(dx, dy),
             Effect::Sleep { dur_ms, style } => {
@@ -981,16 +890,217 @@ fn set_autonomy_impl(s: &mut Shared, v: bool) {
     }
 }
 
-fn set_part_color(s: &mut Shared, slot: usize, value: &serde_json::Value) {
-    let hex = match value {
-        serde_json::Value::String(h) => h.clone(),
-        _ => return,
+/// config_set 单键应用（BUG-20261224-006：值类型不合法诚实拒绝返回
+/// BadValue，不许静默取缺省值=假成功；键未识别报 UnknownKey）。
+/// 从 hooks 闭包抽成自由函数，单测可直测。
+fn apply_config_key(s: &mut Shared, key: &str, value: &serde_json::Value) -> ConfigSetVerdict {
+    match key {
+        "scale" => match value.as_f64() {
+            Some(v) => {
+                s.scale = v.clamp(0.6, 1.6) as f32;
+                ConfigSetVerdict::Applied
+            }
+            None => ConfigSetVerdict::BadValue("需要数字"),
+        },
+        "anim_speed" => match value.as_f64() {
+            Some(v) => {
+                s.anim_speed = v.clamp(0.25, 3.0) as f32;
+                ConfigSetVerdict::Applied
+            }
+            None => ConfigSetVerdict::BadValue("需要数字"),
+        },
+        "auto_roam" => match value.as_bool() {
+            Some(v) => {
+                s.auto_roam = v;
+                ConfigSetVerdict::Applied
+            }
+            None => ConfigSetVerdict::BadValue("需要布尔值"),
+        },
+        "autonomy" => match value.as_bool() {
+            Some(v) => {
+                set_autonomy_impl(s, v);
+                ConfigSetVerdict::Applied
+            }
+            None => ConfigSetVerdict::BadValue("需要布尔值"),
+        },
+        "gravity" => match value.as_bool() {
+            Some(v) => {
+                s.gravity = v;
+                ConfigSetVerdict::Applied
+            }
+            None => ConfigSetVerdict::BadValue("需要布尔值"),
+        },
+        "follow" => match value.as_bool() {
+            Some(v) => {
+                s.follow = v;
+                ConfigSetVerdict::Applied
+            }
+            None => ConfigSetVerdict::BadValue("需要布尔值"),
+        },
+        "sound" => match value.as_bool() {
+            Some(v) => {
+                s.sound = v;
+                ConfigSetVerdict::Applied
+            }
+            None => ConfigSetVerdict::BadValue("需要布尔值"),
+        },
+        // 全局穿透：热键不可用时拒绝开启（出口不存在=死局），气泡说明
+        "click_through" => match value.as_bool() {
+            Some(v) => {
+                if v && !s.hotkey_ok {
+                    s.toast = Some("热键不可用，无法开启全局穿透；请先在控制台修改热键".into());
+                } else {
+                    s.click_through = v;
+                }
+                ConfigSetVerdict::Applied
+            }
+            None => ConfigSetVerdict::BadValue("需要布尔值"),
+        },
+        // 总在最前：App 帧轮询此值变化后切换窗口层级
+        "always_on_top" => match value.as_bool() {
+            Some(v) => {
+                s.always_on_top = v;
+                ConfigSetVerdict::Applied
+            }
+            None => ConfigSetVerdict::BadValue("需要布尔值"),
+        },
+        // 开机自启：写/删 HKCU Run 键（DLL 模式 current_exe 是宿主，
+        // 注册表操作只认 exe 形态——拒绝写入防宿主被自启；托管形态
+        // 桌宠随网关启停，拒绝开启。关闭方向各形态都放行）
+        "auto_run" => match value.as_bool() {
+            Some(v) => {
+                let exe_form = std::env::current_exe()
+                    .map(|p| p.extension().map(|e| e == "exe").unwrap_or(false))
+                    .unwrap_or(false);
+                match crate::managed::auto_run_verdict(v, crate::managed::is_managed(), exe_form) {
+                    crate::managed::AutoRunVerdict::Proceed => {
+                        if set_auto_run(v) {
+                            s.auto_run = v;
+                        } else {
+                            s.toast = Some("开机自启设置失败（注册表写入被拒？）".into());
+                        }
+                    }
+                    crate::managed::AutoRunVerdict::RejectManaged => {
+                        s.toast = Some("托管形态不支持开机自启（桌宠随网关启停）".into());
+                    }
+                    crate::managed::AutoRunVerdict::RejectDll => {
+                        s.toast = Some("DLL 模式不支持开机自启".into());
+                    }
+                }
+                ConfigSetVerdict::Applied
+            }
+            None => ConfigSetVerdict::BadValue("需要布尔值"),
+        },
+        // 期望热键：解析合法才接受；App 帧轮询检测变更后重新注册
+        "console_hotkey" => match value.as_str() {
+            Some(k) => {
+                if parse_hotkey(k).is_some() {
+                    s.console_hotkey = k.to_string();
+                } else {
+                    s.toast =
+                        Some("无法识别热键（支持 Ctrl/Shift/Alt/Win + 字母/数字/F1-F12）".into());
+                }
+                ConfigSetVerdict::Applied
+            }
+            None => ConfigSetVerdict::BadValue("需要热键字符串"),
+        },
+        "scheme" => match value.as_u64() {
+            Some(v) => {
+                apply_scheme(s, v as usize);
+                ConfigSetVerdict::Applied
+            }
+            None => ConfigSetVerdict::BadValue("需要非负整数（主题编号）"),
+        },
+        "long_hair" => match value.as_bool() {
+            Some(v) => {
+                s.appearance.long_hair = v;
+                ConfigSetVerdict::Applied
+            }
+            None => ConfigSetVerdict::BadValue("需要布尔值"),
+        },
+        "dress" => match value.as_bool() {
+            Some(v) => {
+                s.appearance.dress = v;
+                ConfigSetVerdict::Applied
+            }
+            None => ConfigSetVerdict::BadValue("需要布尔值"),
+        },
+        "color.skin" => color_verdict(set_part_color(s, 0, value)),
+        "color.hair" => color_verdict(set_part_color(s, 1, value)),
+        "color.shirt" => color_verdict(set_part_color(s, 2, value)),
+        "color.pants" => color_verdict(set_part_color(s, 3, value)),
+        "color.shoes" => color_verdict(set_part_color(s, 4, value)),
+        "color.eye" => color_verdict(set_part_color(s, 5, value)),
+        "roam_area" => {
+            // 兼容两种形式：{x,y,w,h} 对象（文档主形式）与 [x,y,w,h] 数组
+            // （config_get 返回的就是数组——get→set 原样回写必须恒等，
+            //   否则 Agent 回写时对象字段取不到、静默落到默认值）。
+            // Null = 清除限制。元素缺席落默认值；元素在但非数字诚实拒绝
+            // （BUG-20261224-006）。
+            const DEFAULTS: [f64; 4] = [0.0, 0.0, 800.0, 600.0];
+            let nums: Option<[f64; 4]> = match value {
+                serde_json::Value::Null => None,
+                serde_json::Value::Array(a) => {
+                    let mut n = DEFAULTS;
+                    for (i, item) in a.iter().enumerate().take(4) {
+                        match item.as_f64() {
+                            Some(v) => n[i] = v,
+                            None => {
+                                return ConfigSetVerdict::BadValue("数组元素需要数字（[x,y,w,h]）")
+                            }
+                        }
+                    }
+                    Some(n)
+                }
+                serde_json::Value::Object(o) => {
+                    let mut n = DEFAULTS;
+                    for (i, k) in ["x", "y", "w", "h"].iter().enumerate() {
+                        if let Some(item) = o.get(*k) {
+                            match item.as_f64() {
+                                Some(v) => n[i] = v,
+                                None => {
+                                    return ConfigSetVerdict::BadValue("字段需要数字（{x,y,w,h}）")
+                                }
+                            }
+                        }
+                    }
+                    Some(n)
+                }
+                _ => {
+                    return ConfigSetVerdict::BadValue("需要 null、[x,y,w,h] 数组或 {x,y,w,h} 对象")
+                }
+            };
+            s.roam_area = nums.map(|n| [n[0] as f32, n[1] as f32, n[2] as f32, n[3] as f32]);
+            ConfigSetVerdict::Applied
+        }
+        _ => ConfigSetVerdict::UnknownKey,
+    }
+}
+
+/// set_part_color 结果 → config_set 裁决
+fn color_verdict(r: Result<(), &'static str>) -> ConfigSetVerdict {
+    match r {
+        Ok(()) => ConfigSetVerdict::Applied,
+        Err(why) => ConfigSetVerdict::BadValue(why),
+    }
+}
+
+/// 设置部位颜色（slot 0..5）。值必须是 "#RRGGBB"（# 可省）颜色字符串，
+/// 非字符串 / 长度不对 / 非十六进制字符一律 Err（BUG-20261224-006：
+/// 旧实现坏值静默落灰 0x888888 = 假成功）。
+fn set_part_color(
+    s: &mut Shared,
+    slot: usize,
+    value: &serde_json::Value,
+) -> Result<(), &'static str> {
+    let serde_json::Value::String(hex) = value else {
+        return Err("需要 #RRGGBB 颜色字符串");
     };
     let h = hex.trim_start_matches('#');
-    if h.len() != 6 {
-        return;
+    if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("需要 #RRGGBB 颜色字符串");
     }
-    let n = u32::from_str_radix(h, 16).unwrap_or(0x888888);
+    let n = u32::from_str_radix(h, 16).unwrap_or(0x888888); // 已过字符校验，兜底不可达
     let c = [
         ((n >> 16) & 255) as f32 / 255.0,
         ((n >> 8) & 255) as f32 / 255.0,
@@ -1006,6 +1116,7 @@ fn set_part_color(s: &mut Shared, slot: usize, value: &serde_json::Value) {
         _ => pc.eye = c,
     }
     s.colors = pc;
+    Ok(())
 }
 
 impl ApplicationHandler for App {

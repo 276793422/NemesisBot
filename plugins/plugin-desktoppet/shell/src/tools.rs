@@ -404,3 +404,6 @@ fn rejection(reply: &Value) -> String {
         _ => format!("桌宠拒绝了指令：{reply}"),
     }
 }
+
+#[cfg(test)]
+mod tests;

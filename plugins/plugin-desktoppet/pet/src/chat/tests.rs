@@ -82,8 +82,8 @@ struct Client {
 impl Client {
     /// 连接 + 首行同步。`first_line`：Some(hello 行) = 以该握手行同步；
     /// None = 用 `{"action":"hello"}` 探测同步（探测不置任何 hello 旗标）。
-    /// 必须同步：connect 返回 ≠ 服务端已完成本连接的广播注册（evt_tx
-    /// 入册先于首行读取，应答到达即证明注册完成）——不同步则首条
+    /// 必须同步：服务端事件订阅挂在首行读取之后、应答写出之前
+    /// （BUG-20261224-007），应答到达即证明注册完成——不同步则首条
     /// notify 广播存在竞窗，会静默丢失（实测：read 挂 5s 超时假红）。
     fn connect_sync(port: u16, first_line: Option<&str>) -> Self {
         let stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
@@ -428,4 +428,45 @@ fn chat_status_response_reflects_channel_presence() {
     );
     let after = serde_json::from_str::<serde_json::Value>(&chat_status_response()).expect("json");
     assert_eq!(after.get("channel_online"), Some(&serde_json::json!(false)));
+}
+
+// ---------------- 握手窗口（BUG-20261224-007） ----------------
+
+#[test]
+fn broadcast_during_handshake_window_does_not_precede_the_ack() {
+    // 旧实现连接一被 accept 就进广播表，握手窗口内（对端还没发首行）的
+    // 广播会抢在 {"ok":true} 前成为首行——探测判不在场触发重拉、监督者/
+    // 通道握手判失败丢连接。事件订阅必须挂在首行读取之后。
+    let _serial = CHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let srv = start();
+
+    // 连上但先不发首行；给服务线程一点时间完成 accept（旧实现此刻即入册）
+    let mut stream = TcpStream::connect(("127.0.0.1", srv.port)).expect("connect");
+    stream.set_read_timeout(Some(DEADLINE)).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+
+    // 握手窗口内的广播（旧实现会投给这条还没握手的连接）
+    server::notify_chat_message("窗口内");
+
+    // 现在才发首行（探测形态，不置任何旗标）：应答必须是首行
+    stream
+        .write_all(b"{\"action\":\"hello\"}\n")
+        .expect("send hello");
+    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+    let mut first = String::new();
+    reader.read_line(&mut first).expect("read first line");
+    let v: serde_json::Value = serde_json::from_str(first.trim()).expect("json");
+    assert_eq!(
+        v.get("ok"),
+        Some(&serde_json::json!(true)),
+        "握手应答必须是首行，实际: {first}"
+    );
+
+    // 握手完成后广播照常送达（订阅挂上了，不是事件全被吞）
+    server::notify_chat_message("握手后");
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read event after ack");
+    let v: serde_json::Value = serde_json::from_str(line.trim()).expect("json");
+    assert_eq!(v.get("event").and_then(|e| e.as_str()), Some("chat"));
+    assert_eq!(v.get("text").and_then(|t| t.as_str()), Some("握手后"));
 }

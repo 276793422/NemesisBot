@@ -10,7 +10,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Response, Server};
 
-use desktop_pet_proto::{route_tool, tools_json};
+use desktop_pet_proto::{route_checked, tools_json};
 
 use crate::server::{LineReq, Shared};
 
@@ -176,8 +176,11 @@ fn handle(request: &mut tiny_http::Request, lines: &Sender<LineReq>) -> (u16, St
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match route_tool(name, &args) {
-                Some(line) => {
+            // 与 shell act/query 同一条校验路径（BUG-20261224-006：必填参数
+            // / set_color hex 格式 / 参数类型不合法直接 -32602，不发坏参数
+            // 给桌宠）
+            match route_checked(name, &args) {
+                Ok(line) => {
                     let (resp_tx, resp_rx) = std::sync::mpsc::channel();
                     if lines.send(LineReq(line, resp_tx)).is_err() {
                         Err((-32000, "桌宠宿主离线".into()))
@@ -192,7 +195,7 @@ fn handle(request: &mut tiny_http::Request, lines: &Sender<LineReq>) -> (u16, St
                         }))
                     }
                 }
-                None => Err((-32602, format!("未知工具: {name}"))),
+                Err(why) => Err((-32602, why)),
             }
         }
         "resources/list" => Ok(json!({"resources": []})),
