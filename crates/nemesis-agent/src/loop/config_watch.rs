@@ -1647,7 +1647,8 @@ impl AgentLoop {
 
 /// [`AgentLoop::mark_effort_probe_stale`] 的自由函数核（单一真相源，
 /// 方法只供 config 路径；自由形态供单测直测——不必造 AgentLoop）。
-/// 读 → 找精确条目 → `effort_probe.stale=true`（幂等：已标过不重写）→
+/// 读 → 找条目（find_model_entry 六层，BUG-20261225-003：身份=wire model
+/// id 或别名皆命中）→ `effort_probe.stale=true`（幂等：已标过不重写）→
 /// 原子语义化写回。任何 IO/解析失败静默 return（best-effort 标记绝不
 /// 影响 agent turn）。
 pub(crate) fn mark_effort_probe_stale_at(path: &std::path::Path, model_name: &str) {
@@ -1667,26 +1668,31 @@ pub(crate) fn mark_effort_probe_stale_at(path: &std::path::Path, model_name: &st
     let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return;
     };
+    // BUG-20261225-003：目标条目定位复用 find_model_entry 六层单一真相源
+    // （生产身份 = wire model id；单层 model_name 匹配漏无别名/别名≠wire id
+    // 条目——BUG-20261221-043 同族）。裸指针恒等定位解析出的条目（Copy 值
+    // 收尾借用），再取可变位改写。
+    let target_ptr = match nemesis_types::capability::find_model_entry(&cfg, model_name) {
+        Some(t) => t as *const serde_json::Value,
+        None => return,
+    };
     let Some(list) = cfg.get_mut("model_list").and_then(|v| v.as_array_mut()) else {
         return;
     };
     let mut marked = false;
-    for entry in list.iter_mut() {
-        let is_target = entry.get("model_name").and_then(|v| v.as_str()) == Some(model_name);
-        if !is_target {
-            continue;
-        }
-        if let Some(probe) = entry
+    let idx = list
+        .iter_mut()
+        .position(|e| std::ptr::eq(e as *const serde_json::Value, target_ptr));
+    if let Some(idx) = idx
+        && let Some(probe) = list[idx]
             .get_mut("effort_probe")
             .and_then(|v| v.as_object_mut())
-        {
-            if probe.get("stale").and_then(|v| v.as_bool()) == Some(true) {
-                return; // 已标记过，不重复写盘
-            }
-            probe.insert("stale".into(), serde_json::Value::Bool(true));
-            marked = true;
+    {
+        if probe.get("stale").and_then(|v| v.as_bool()) == Some(true) {
+            return; // 已标记过，不重复写盘
         }
-        break; // 精确命中（含无 effort_probe 条目）：不扫后续
+        probe.insert("stale".into(), serde_json::Value::Bool(true));
+        marked = true;
     }
     if !marked {
         return; // 条目无 effort_probe = 无可失效判定
@@ -1704,7 +1710,8 @@ pub(crate) fn mark_effort_probe_stale_at(path: &std::path::Path, model_name: &st
 
 /// [`AgentLoop::effort_probe_accepted`] 的自由函数核（单一真相源，方法
 /// 只供 config 路径；自由形态供单测直测——不必造 AgentLoop）。读 → 找
-/// 精确条目 → 取 `effort_probe.accepted` 数组。任何 IO/解析失败返回
+/// 条目（find_model_entry 六层，BUG-20261225-003：身份=wire model id 或
+/// 别名皆命中）→ 取 `effort_probe.accepted` 数组。任何 IO/解析失败返回
 /// None（best-effort 建议绝不影响 agent turn）。
 pub(crate) fn effort_probe_accepted_at(
     path: &std::path::Path,
@@ -1712,10 +1719,7 @@ pub(crate) fn effort_probe_accepted_at(
 ) -> Option<Vec<String>> {
     let raw = nemesis_utils::fsutil::read_config_string(path).ok()?;
     let cfg = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
-    let list = cfg.get("model_list")?.as_array()?;
-    let entry = list
-        .iter()
-        .find(|m| m.get("model_name").and_then(|v| v.as_str()) == Some(model_name))?;
+    let entry = nemesis_types::capability::find_model_entry(&cfg, model_name)?;
     let accepted = entry
         .get("effort_probe")?
         .get("accepted")?
