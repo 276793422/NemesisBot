@@ -226,16 +226,21 @@ async fn m3_diff_git_mode_absolute_declared_path() {
     assert!(diff_rel.contains("--- a/code.txt"), "{out_rel}");
 
     // `\\?\` verbose 前缀形态查询（canonicalize 产物常见形态）同命中。
-    let verbose = format!(r"\\?\{}", abs_str);
-    let out_verbose = al
-        .session_file_diff(&key, &verbose)
-        .await
-        .expect("verbose 前缀跨形态命中");
-    let diff_verbose = out_verbose["diff"].as_str().unwrap();
-    assert!(
-        diff_verbose.contains("-v1") && diff_verbose.contains("+v2"),
-        "{out_verbose}"
-    );
+    // Windows 专属语义——POSIX 下 verbatim 前缀是普通文件名字符逐字
+    // 保留，不得命中真文件（BUG-20261224-013 契约随 norm 平台闸收紧）。
+    #[cfg(windows)]
+    {
+        let verbose = format!(r"\\?\{}", abs_str);
+        let out_verbose = al
+            .session_file_diff(&key, &verbose)
+            .await
+            .expect("verbose 前缀跨形态命中");
+        let diff_verbose = out_verbose["diff"].as_str().unwrap();
+        assert!(
+            diff_verbose.contains("-v1") && diff_verbose.contains("+v2"),
+            "{out_verbose}"
+        );
+    }
 
     delete_chat_log(&key);
     let _ = dir;
