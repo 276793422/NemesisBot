@@ -127,11 +127,13 @@ pub fn is_system_terminal_text(raw: &str) -> bool {
     if raw.trim() == "已取消" {
         return true;
     }
-    const MARKERS: [&str; 4] = [
+    const MARKERS: [&str; 5] = [
         "(E-STOP)",                             // 急停三形态（任务/LLM 调用/工具调用）
         "轮工具调用后暂停，已完成的工作已保存", // max_turns 暂停（预算/非预算两分支）
         "HOOK BLOCKED",                         // LLM hook 拦截终局
         "模型多次未给出有效答复",               // turn_guard 退化输出 GiveUp
+        "以下为取消前已完成的结论",             // 取消合成形态（2026-12-24 续跑吞结论修复：
+                                                // 「已取消」整串比对对合成文本失效，靠澄清行识别）
     ];
     MARKERS.iter().any(|m| raw.contains(m))
 }

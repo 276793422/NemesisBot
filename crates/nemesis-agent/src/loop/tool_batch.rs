@@ -43,13 +43,17 @@ impl AgentLoop {
     /// in which case we fall back to the bare target_id.
     /// 快照 + 中间消息（原批内 `events.push + hit_async + break` 整段）。
     /// 命中（marker 合法）= `Some(Done(中间消息))`；marker 畸形 = `None`
-    /// （落回批次继续，与原 fall-through 一致）。
+    /// （落回批次继续，与原 fall-through 一致）。`held` = 通知型终局合成
+    /// 闭包（2026-12-24 续跑吞结论修复：中间消息是系统通知型终局，有
+    /// 持有正文时附于其后；无持有原样返回）。合成在
+    /// `format_rpc_message` **之前**——RPC correlation 前缀必须最前。
     pub(crate) async fn save_async_continuation(
         &self,
         instance: &AgentInstance,
         context: &RequestContext,
         tc: &crate::types::ToolCallInfo,
         result: &str,
+        held: impl Fn(&str) -> String,
     ) -> Option<AgentEvent> {
         let parts: Vec<String> = result.splitn(4, ':').map(|s| s.to_string()).collect();
         if parts.len() < 3 {
@@ -159,7 +163,7 @@ impl AgentLoop {
                             target_id, task_id, task_id, target_id
                         ));
 
-        let formatted = context.format_rpc_message(&intermediate);
+        let formatted = context.format_rpc_message(&held(&intermediate));
         Some(AgentEvent::Done(formatted))
     }
 
@@ -1047,10 +1051,14 @@ impl AgentLoop {
                 tool_calls.len()
             );
             st.terminal_reason = Some("estop");
-            return TurnFlow::Stop(AgentEvent::Done(
-                "⛔ 已急停 (E-STOP) — 工具调用已拒绝。发送 `nemesisbot estop --release` 恢复。"
-                    .to_string(),
-            ));
+            // 急停出口 flush（2026-12-24 续跑吞结论修复）：有持有正文时
+            // 附于恢复指引之后（澄清行按急停前缀选）；无持有原文案逐字节
+            // 不变。与骨架取消/急停出口同一合成入口。
+            let estop_notice =
+                "⛔ 已急停 (E-STOP) — 工具调用已拒绝。发送 `nemesisbot estop --release` 恢复。";
+            return TurnFlow::Stop(
+                st.flush_terminal_event(AgentEvent::Done(estop_notice.to_string())),
+            );
         }
         // 批后取消检查点（Phase 5 A2）——并行批窗口内到达的会话取消
         // （chokepoint cancel 臂已中断在飞执行并补发中断面 ToolFinished）
@@ -1064,7 +1072,12 @@ impl AgentLoop {
                 tool_calls.len()
             );
             st.terminal_reason = Some("cancelled");
-            return TurnFlow::Stop(AgentEvent::Done("已取消".to_string()));
+            // 取消出口 flush（2026-12-24 续跑吞结论修复）：有持有正文时
+            // 附注记后投出；无持有返回原文案逐字节不变。文案单一真相源 =
+            // recovery::CANCEL_DONE_MSG（合成入口按它选取消专用澄清行）。
+            return TurnFlow::Stop(st.flush_terminal_event(AgentEvent::Done(
+                super::recovery::CANCEL_DONE_MSG.to_string(),
+            )));
         }
         for (batch_idx, tc) in tool_calls.iter().enumerate() {
             // Check cancellation before each tool execution.
@@ -1078,7 +1091,11 @@ impl AgentLoop {
                 // 聊天里出现两条「已取消」。改走 Stop 出口与 8a/8b/8e 终局
                 // 归一（骨架 push + break + 收尾一次到位）。
                 st.terminal_reason = Some("cancelled");
-                return TurnFlow::Stop(AgentEvent::Done("已取消".to_string()));
+                // 取消出口 flush（2026-12-24 续跑吞结论修复）：有持有正文时
+                // 附注记后投出；无持有返回原文案逐字节不变。
+                return TurnFlow::Stop(st.flush_terminal_event(AgentEvent::Done(
+                    super::recovery::CANCEL_DONE_MSG.to_string(),
+                )));
             }
 
             // 全局急停检查：触发则拒绝后续工具调用并结束当前轮。
@@ -1092,10 +1109,13 @@ impl AgentLoop {
                 // 触发，finalize_turn 靠 terminal_reason 记 "estop"——
                 // turn_end 边界标记不再谎报 "done"（599 行同款纪律）。
                 st.terminal_reason = Some("estop");
-                return TurnFlow::Stop(AgentEvent::Done(
-                    "⛔ 已急停 (E-STOP) — 工具调用已拒绝。发送 `nemesisbot estop --release` 恢复。"
-                        .to_string(),
-                ));
+                // 急停出口 flush（2026-12-24 续跑吞结论修复）：有持有正文时
+                // 附于恢复指引之后；无持有原文案逐字节不变。
+                let estop_notice =
+                    "⛔ 已急停 (E-STOP) — 工具调用已拒绝。发送 `nemesisbot estop --release` 恢复。";
+                return TurnFlow::Stop(
+                    st.flush_terminal_event(AgentEvent::Done(estop_notice.to_string())),
+                );
             }
 
             let tool_start = std::time::Instant::now();
@@ -1318,7 +1338,9 @@ impl AgentLoop {
             // 中间消息；Some = 终局 Done（return Stop，骨架 push + break）。
             if result.starts_with("__ASYNC__:")
                 && let Some(ev) = self
-                    .save_async_continuation(instance, context, tc, &result)
+                    .save_async_continuation(instance, context, tc, &result, |text| {
+                        st.compose_notice(text, crate::held_text::NOTICE_HELD_CLARIFIER)
+                    })
                     .await
             {
                 return TurnFlow::Stop(ev);
@@ -1380,10 +1402,14 @@ impl AgentLoop {
                 .await
             {
                 st.terminal_reason = Some("escalation");
-                return TurnFlow::Stop(ev);
+                // 升级停轮 flush（2026-12-24 续跑吞结论修复）：有持有正文
+                // 时附于停轮通知之后；无持有事件逐字节不变。
+                return TurnFlow::Stop(st.flush_terminal_event(ev));
             }
             if let Some(ev) = self.check_validation_budget(st.validation_failures, &tc.name) {
                 st.terminal_reason = Some("validation_exhausted");
+                // Error 契约面出口不合成（类别行被 worker
+                // classify_terminal_failure `strip_prefix` 解析）。
                 return TurnFlow::Stop(ev);
             }
         }
@@ -1399,16 +1425,18 @@ impl AgentLoop {
                 crate::loop_tools::PlanPresentVerdict::Approved => {}
                 crate::loop_tools::PlanPresentVerdict::Rejected => {
                     st.terminal_reason = Some("plan_rejected");
-                    return TurnFlow::Stop(AgentEvent::Done(
+                    // 通知型终局 flush（2026-12-24 续跑吞结论修复）：有持有
+                    // 正文时附于通知之后；无持有文案逐字节不变。
+                    return TurnFlow::Stop(st.flush_terminal_event(AgentEvent::Done(
                         "❌ 计划已被用户驳回 — 本轮到此结束（仍处于 plan 模式）。请根据用户反馈修改计划后再次调用 present_plan。"
                             .to_string(),
-                    ));
+                    )));
                 }
                 crate::loop_tools::PlanPresentVerdict::Timeout => {
                     st.terminal_reason = Some("plan_timeout");
-                    return TurnFlow::Stop(AgentEvent::Done(
+                    return TurnFlow::Stop(st.flush_terminal_event(AgentEvent::Done(
                         "⏱ 计划审批超时未获响应 — 本轮到此结束（仍处于 plan 模式）。".to_string(),
-                    ));
+                    )));
                 }
             }
         }

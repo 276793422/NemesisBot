@@ -12741,6 +12741,36 @@ fn system_terminal_text_matches_engine_done_forms() {
     ));
 }
 
+/// （2026-12-24 续跑吞结论修复）通知型合成形态：通知 + "\n" + 澄清行 +
+/// 分隔符 + 持有正文。急停/暂停/hook/GiveUp 的 marker 在首段通知里
+/// contains 照常命中；取消原本靠整串比对，合成后失效——靠新增澄清行
+/// marker 兜住。
+#[test]
+fn system_terminal_text_matches_composed_forms() {
+    const SEP: &str = "\n\n---\n\n";
+    // 取消合成（修复前漏检的形态——整串比对失效，澄清行 marker 兜底）。
+    assert!(super::is_system_terminal_text(&format!(
+        "已取消\n（以下为取消前已完成的结论）{SEP}此前已写了一半的结论正文"
+    )));
+    // 急停合成（marker 在首段，不受合成影响）。
+    assert!(super::is_system_terminal_text(&format!(
+        "⛔ 已急停 (E-STOP) — 已停止当前任务。\n（以下为急停前已完成的结论）{SEP}已产出的正文"
+    )));
+    // 暂停合成。
+    assert!(super::is_system_terminal_text(&format!(
+        "已在 20 轮工具调用后暂停，已完成的工作已保存。\n（以下为通知前已产出的正文）{SEP}已产出的正文"
+    )));
+    // GiveUp 合成。
+    assert!(super::is_system_terminal_text(&format!(
+        "（模型多次未给出有效答复，已停止重试。请重试或换一种问法。）\n（以下为通知前已产出的正文）{SEP}片段"
+    )));
+    // 模型回复型合成（compose_final，无通知无澄清行）不是系统文本——
+    // 照常走评审，不受分段形态影响。
+    assert!(!super::is_system_terminal_text(&format!(
+        "第一段结论{SEP}最终结论正文"
+    )));
+}
+
 #[test]
 fn system_terminal_text_does_not_flag_legit_review_output() {
     // 评审 JSON 正常内容（含偶现同词）不得误伤——否则真评审结论被当污染丢弃。

@@ -67,6 +67,12 @@ fn d5_unique(tag: &str) -> String {
     format!("d5-{tag}-{nanos}")
 }
 
+/// 通知型终局合成闭包的直通形态：本文件只测注册表咬合，不涉及持有
+/// 正文（生产调用点传 `st.compose_notice`，无持有时同样是直通）。
+fn d5_passthrough(text: &str) -> String {
+    text.to_string()
+}
+
 // ---------------------------------------------------------------------------
 // begin 侧：合法 `__ASYNC__` marker → 注册表 delegate 行全字段投影
 // ---------------------------------------------------------------------------
@@ -82,7 +88,7 @@ async fn delegate_begin_registers_row_with_full_projection() {
     let marker = format!("__ASYNC__:{task_id}:node-b-1:Node-B");
 
     let ev = loop_
-        .save_async_continuation(&instance, &ctx, &tc, &marker)
+        .save_async_continuation(&instance, &ctx, &tc, &marker, d5_passthrough)
         .await;
     assert!(
         matches!(ev, Some(AgentEvent::Done(_))),
@@ -135,7 +141,13 @@ async fn delegate_no_begin_on_malformed_marker() {
 
     // 两段式（<3 段）畸形 marker → None（落回批次继续），不入册。
     let ev = loop_
-        .save_async_continuation(&instance, &ctx, &tc, &format!("__ASYNC__:{bad_id}"))
+        .save_async_continuation(
+            &instance,
+            &ctx,
+            &tc,
+            &format!("__ASYNC__:{bad_id}"),
+            d5_passthrough,
+        )
         .await;
     assert!(ev.is_none(), "畸形 marker 必须 None");
     assert!(
@@ -161,7 +173,13 @@ async fn delegate_finish_on_continuation_arrival() {
     let done_id = d5_unique("fin-done");
     let tc = d5_call("call-1", r#"{"message":"任务A"}"#);
     loop_
-        .save_async_continuation(&instance, &ctx, &tc, &format!("__ASYNC__:{done_id}:w1:W1"))
+        .save_async_continuation(
+            &instance,
+            &ctx,
+            &tc,
+            &format!("__ASYNC__:{done_id}:w1:W1"),
+            d5_passthrough,
+        )
         .await;
     loop_
         .dispatch_continuation(
@@ -184,6 +202,7 @@ async fn delegate_finish_on_continuation_arrival() {
             &ctx,
             &tc2,
             &format!("__ASYNC__:{failed_id}:w2:W2"),
+            d5_passthrough,
         )
         .await;
     let mut meta = std::collections::HashMap::new();
@@ -236,7 +255,13 @@ async fn delegate_real_outcome_overwrites_user_cancel_view() {
     let task_id = d5_unique("cancel");
     let tc = d5_call("call-1", r#"{"message":"任务C"}"#);
     loop_
-        .save_async_continuation(&instance, &ctx, &tc, &format!("__ASYNC__:{task_id}:w3:W3"))
+        .save_async_continuation(
+            &instance,
+            &ctx,
+            &tc,
+            &format!("__ASYNC__:{task_id}:w3:W3"),
+            d5_passthrough,
+        )
         .await;
 
     // 用户侧 cancel → Cancelled 本地视图。

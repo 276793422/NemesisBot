@@ -46,6 +46,18 @@ const DEGENERATE_GIVEUP_NOTICE: &str =
 /// 的词→类桥共用（BUG-20261207-030：桥的可达前提）。
 const FAILURE_REPORT_PREFIX: &str = "失败类别：";
 
+/// GiveUp 兜底告知识别（段感知，2026-12-24 续跑吞结论修复配套）：worker turn
+/// 终局的 GiveUp 通知可能带合成形态——`通知 + "\n" + 澄清行 + 分隔符 + 持有
+/// 正文`（`nemesis_agent::held_text::compose_notice`，通知型合成恒通知在前）。
+/// 首段（无持有 = 整串；有持有 = 通知+澄清行）与 [`DEGENERATE_GIVEUP_NOTICE`]
+/// 对齐即命中——空交付改判臂对合成前后同口径。
+fn is_degenerate_giveup(result: &str) -> bool {
+    let seg = nemesis_agent::held_text::first_segment(result);
+    let notice = nemesis_agent::held_text::NOTICE_HELD_CLARIFIER;
+    seg.trim() == DEGENERATE_GIVEUP_NOTICE
+        || seg.trim() == format!("{DEGENERATE_GIVEUP_NOTICE}\n{notice}")
+}
+
 // ---------------------------------------------------------------------------
 // DiscussionInbox — 讨论事件入站箱（worker 生产者 → cluster agent loop）
 // ---------------------------------------------------------------------------
@@ -630,8 +642,9 @@ async fn execute_new_task(
     // 同族：turn_guard 退化三判 GiveUp 的兜底告知不是工作
     // 交付——置空后走下方 (None, true) 空交付改判臂（error「worker 返回空
     // 结果…」），否则放弃告知会被当 success 交付给 A 端（同 P2A 升级硬停
-    // 的改判理由）。文案对齐见 DEGENERATE_GIVEUP_NOTICE。
-    if result.trim() == DEGENERATE_GIVEUP_NOTICE {
+    // 的改判理由）。文案对齐见 DEGENERATE_GIVEUP_NOTICE。合成形态
+    // （通知+澄清行+分隔符+持有正文）同样置空——告知识别走段感知 helper。
+    if is_degenerate_giveup(&result) {
         result.clear();
     }
     // Persist the full instance history + cache to SessionStore before sending
@@ -657,13 +670,22 @@ async fn execute_new_task(
     // classify_terminal_failure 的词→类桥（解析优先级最高）真正可达。此前
     // 桥只在 status=="error" 时执行，而契约自报恒以 Done 终结 → success
     // 回调 → 桥死路径，A 端把失败上报当成功交付评审、重派策略拿不到类别
-    // 信号。trim_start 保证 classify 的 strip_prefix 命中。
-    let worker_failure_report =
-        error_text.is_none() && result.trim_start().starts_with(FAILURE_REPORT_PREFIX);
+    // 信号。段感知（2026-12-24 续跑吞结论修复配套）：自报是最后一轮响应，
+    // 可能落在合成文本的尾段（前文有续跑搁置段）——tail_from_last_segment_
+    // starting_with 取最后一个自报段到串尾（无命中 None），trim_start 保证
+    // classify 的 strip_prefix 命中。
+    let worker_failure_tail = if error_text.is_none() {
+        nemesis_agent::held_text::tail_from_last_segment_starting_with(
+            &result,
+            FAILURE_REPORT_PREFIX,
+        )
+    } else {
+        None
+    };
     let mut status = if escalation_stop {
         (result.clone(), "error")
-    } else if worker_failure_report {
-        (result.trim_start().to_string(), "error")
+    } else if let Some(tail) = worker_failure_tail {
+        (tail.trim_start().to_string(), "error")
     } else {
         match (&error_text, result.trim().is_empty()) {
             (Some(err), _) => (err.clone(), "error"),
@@ -954,7 +976,7 @@ async fn resume_task(
     let mut result = extract_final_message(&events);
     // 同族：续行轮同样把 turn_guard GiveUp 兜底告知按空交付
     // 处理（与 execute_new_task 同一段注释，此处走「续行正常结束」文案臂）。
-    if result.trim() == DEGENERATE_GIVEUP_NOTICE {
+    if is_degenerate_giveup(&result) {
         result.clear();
     }
     // Persist the full instance history + cache. The original user request and
@@ -972,13 +994,20 @@ async fn resume_task(
     let error_text = terminal_error(&events);
     let escalation_stop = error_text.is_none() && result.contains(ESCALATION_MARKER);
     // 六词失败纪律桥（BUG-20261207-030）：同 execute_new_task——续行腿的
-    // 契约自报同样改判 error，词→类桥对多跳任务的最终腿同样可达。
-    let worker_failure_report =
-        error_text.is_none() && result.trim_start().starts_with(FAILURE_REPORT_PREFIX);
+    // 契约自报同样改判 error，词→类桥对多跳任务的最终腿同样可达；段感知
+    // 取尾段自报（同 execute_new_task 注释）。
+    let worker_failure_tail = if error_text.is_none() {
+        nemesis_agent::held_text::tail_from_last_segment_starting_with(
+            &result,
+            FAILURE_REPORT_PREFIX,
+        )
+    } else {
+        None
+    };
     let mut status = if escalation_stop {
         (result.clone(), "error")
-    } else if worker_failure_report {
-        (result.trim_start().to_string(), "error")
+    } else if let Some(tail) = worker_failure_tail {
+        (tail.trim_start().to_string(), "error")
     } else {
         match (&error_text, result.trim().is_empty()) {
             (Some(err), _) => (err.clone(), "error"),
@@ -2001,7 +2030,11 @@ fn classify_terminal_failure(status: &str, response: &str, error: &str) -> Optio
         // exec 兜底细分（② b）：窄环境特征命中 → environmental（换
         // 节点重试有意义）；不命中仍按 exec_failed（能力类保守）。「not
         // found」太宽不收（任务级缺文件 ≠ 环境缺失），只收强环境信号。
-        let lower = text.to_ascii_lowercase();
+        // 段感知（2026-12-24）：合成响应的持有段（历史轮正文）可能含
+        // 环境词噪声——只扫首段（Error 契约面不合成，first_segment = 原文
+        // 同口径；合成响应首段 = 本轮通知 / 首个搁置段）。
+        let probe = nemesis_agent::held_text::first_segment(text);
+        let lower = probe.to_ascii_lowercase();
         if [
             "permission denied",
             "access is denied",
@@ -2011,7 +2044,7 @@ fn classify_terminal_failure(status: &str, response: &str, error: &str) -> Optio
         ]
         .iter()
         .any(|p| lower.contains(p))
-            || text.contains("拒绝访问")
+            || probe.contains("拒绝访问")
         {
             Some("environmental")
         } else {

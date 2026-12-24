@@ -999,6 +999,10 @@ async fn loop_integration_stop_block_forces_extra_rounds() {
     );
     // r1 → Stop 拒停 → r2 → Stop 拒停 → r3 → Stop 拒停但缺省预算（2）耗尽 →
     // fail-open 停在 r3。共 1 + 2 次 LLM 调用。
+    // 终答形态（2026-12-24 续跑吞结论修复）：被拒停的 r1 / r2 是已验收
+    // 正文——入列待终局统一合成，Done = `r1 SEP r2 SEP r3`（修复前只剩
+    // r3：前两轮结论滞留模型历史、对人的面全缺）。SEP =
+    // `held_text::HELD_SEGMENT_SEP`。
     let (provider, recorder) = recording_provider(vec![
         scripted_resp("r1"),
         scripted_resp("r2"),
@@ -1010,10 +1014,11 @@ async fn loop_integration_stop_block_forces_extra_rounds() {
     let instance = AgentInstance::new(test_config());
     let events = lp.run(&instance, "work", &test_context()).await;
 
+    let sep = crate::held_text::HELD_SEGMENT_SEP;
     assert_eq!(
         first_done(&events),
-        "r3",
-        "fail-open stops on last response"
+        format!("r1{sep}r2{sep}r3"),
+        "fail-open stops on last response; held rounds are delivered ahead of it"
     );
     let calls = recorder.calls();
     assert_eq!(
@@ -1062,6 +1067,8 @@ async fn loop_integration_stop_block_unlimited_opt_in() {
     }
 
     // r1 拒停 → r2 拒停 → r3 拒停 → r4 放行（帽已过 3 次，Stop 生效）。
+    // 终答形态（2026-12-24 续跑吞结论修复）：拒停三轮的已验收正文随 r4
+    // 一并投递——Done = `r1 SEP r2 SEP r3 SEP r4`。
     let (provider, recorder) = recording_provider(vec![
         scripted_resp("r1"),
         scripted_resp("r2"),
@@ -1079,10 +1086,12 @@ async fn loop_integration_stop_block_unlimited_opt_in() {
     let instance = AgentInstance::new(test_config());
     let events = lp.run(&instance, "work", &test_context()).await;
 
+    let sep = crate::held_text::HELD_SEGMENT_SEP;
     assert_eq!(
         first_done(&events),
-        "r4",
-        "opt-in unlimited honors every stop block until the hook allows"
+        format!("r1{sep}r2{sep}r3{sep}r4"),
+        "opt-in unlimited honors every stop block until the hook allows; \
+         held rounds are delivered ahead of the final one"
     );
     assert_eq!(
         recorder.calls().len(),

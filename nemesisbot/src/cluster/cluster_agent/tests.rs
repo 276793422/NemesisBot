@@ -2265,6 +2265,100 @@ fn test_classify_exec_fallback_environmental_features() {
     );
 }
 
+/// （2026-12-24 续跑吞结论修复配套）GiveUp 兜底告知识别的段感知形态：
+/// 通知型合成 = 通知 + "\n" + 澄清行 + 分隔符 + 持有正文——首段
+/// （通知+澄清行）或无持有整串命中；持有正文在通知之后不影响判定。
+#[test]
+fn test_is_degenerate_giveup_segment_aware() {
+    // 无持有：整串 = 通知原文（旧行为不变）。
+    assert!(super::is_degenerate_giveup(super::DEGENERATE_GIVEUP_NOTICE));
+    // 合成形态：首段 = 通知 + 澄清行。
+    assert!(super::is_degenerate_giveup(&format!(
+        "{}\n{}\n\n---\n\n此前已完成的结论正文",
+        super::DEGENERATE_GIVEUP_NOTICE,
+        nemesis_agent::held_text::NOTICE_HELD_CLARIFIER
+    )));
+    // 前导空白容忍（旧 trim 语义）。
+    assert!(super::is_degenerate_giveup(&format!(
+        "  {}  ",
+        super::DEGENERATE_GIVEUP_NOTICE
+    )));
+    // 非命中：正常交付正文（首段不是通知）。
+    assert!(!super::is_degenerate_giveup("正常交付：修改完成"));
+    // 非命中：通知文本只出现在后面的持有段（合成恒通知在最前，
+    // 首段不是通知 = 不是 GiveUp 终局）。
+    assert!(!super::is_degenerate_giveup(&format!(
+        "正常交付\n\n---\n\n{}",
+        super::DEGENERATE_GIVEUP_NOTICE
+    )));
+}
+
+/// （2026-12-24 配套）六词自报桥对合成文本的段感知：自报是最后一轮
+/// 响应，落在尾段——tail 取「最后一个自报段到串尾」，classify 按
+/// strip_prefix 命中类别。
+#[test]
+fn test_classify_worker_failure_composed_tail() {
+    // 自报在尾段：status.0 = worker_failure_tail.trim_start()（生产形态）。
+    let result = "已完成的中间结论\n\n---\n\n失败类别：环境缺失 构建机无 cargo 且无网络";
+    let tail = nemesis_agent::held_text::tail_from_last_segment_starting_with(
+        result,
+        super::FAILURE_REPORT_PREFIX,
+    )
+    .expect("自报段应命中");
+    assert_eq!(
+        super::classify_terminal_failure("error", tail.trim_start(), ""),
+        Some("environmental")
+    );
+    // 无持有（无分隔符）：tail = 整串，与旧 starts_with 同口径。
+    let plain = "失败类别：超时 30 分钟墙钟内构建未完成";
+    let tail = nemesis_agent::held_text::tail_from_last_segment_starting_with(
+        plain,
+        super::FAILURE_REPORT_PREFIX,
+    )
+    .unwrap();
+    assert_eq!(
+        super::classify_terminal_failure("error", tail.trim_start(), ""),
+        Some("llm_timeout")
+    );
+    // 自报不在任何段首（模型把类别词写进正文中间）不误判。
+    assert!(
+        nemesis_agent::held_text::tail_from_last_segment_starting_with(
+            "结论：不符合失败类别：超时 的定义",
+            super::FAILURE_REPORT_PREFIX,
+        )
+        .is_none()
+    );
+}
+
+/// （2026-12-24 配套）exec 兜底环境词臂只扫首段：合成响应的持有段
+/// （历史轮正文）含环境词噪声不得污染本轮分类。
+#[test]
+fn test_classify_exec_fallback_probes_first_segment_only() {
+    // 持有段带环境词、首段不带 → exec_failed（修复前整串扫描误判 environmental）。
+    assert_eq!(
+        super::classify_terminal_failure(
+            "error",
+            "本轮交付与预期不符，断言 count == 3 失败\n\n---\n\n历史轮输出 cargo: command not found",
+            ""
+        ),
+        Some("exec_failed")
+    );
+    // 首段带环境词 → environmental（本口径不变）。
+    assert_eq!(
+        super::classify_terminal_failure(
+            "error",
+            "本轮执行 permission denied 写配置\n\n---\n\n历史轮正常输出",
+            ""
+        ),
+        Some("environmental")
+    );
+    // Error 契约面不合成（first_segment = 原文同口径）。
+    assert_eq!(
+        super::classify_terminal_failure("error", "", "cargo: command not found"),
+        Some("environmental")
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 批3 安全拦截处置闭环：deny 证据扫描 + fail_class 置顶覆盖
 // ---------------------------------------------------------------------------

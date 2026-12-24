@@ -73,6 +73,10 @@ pub mod fs_watcher;
 /// 合成闸缺席且文档声称继承）。
 #[cfg(feature = "security")]
 pub mod guardian_gate;
+/// 续跑搁置正文的合成规则（2026-12-24 系统续跑吞结论修复）：持有段 /
+/// 截断前缀 / 系统通知的纯函数合成 + 段感知切分（集群 worker 终态改判
+/// 同源消费）。
+pub mod held_text;
 pub mod history;
 // 会话全文检索（FTS5）——随 history-search feature（rusqlite）进出。
 #[cfg(feature = "history-search")]

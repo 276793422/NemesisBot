@@ -77,6 +77,25 @@ pub(crate) struct TurnState {
     /// 一条**）。与 [`Self::mid_reply_sent`] 同点维护——内容在接线点随手
     /// 暂存，判定点无需反查时间线桶。
     pub(crate) mid_reply_contents: Vec<String>,
+    /// 系统续跑搁置的已验收正文段（2026-12-24 续跑吞结论修复）。Accept 臂
+    /// 正文因 hook/插话/escape 续跑被搁置时入列（[`Self::hold_segment`]），
+    /// 终局统一合成投递（模型回复型 [`Self::compose_final`] / 系统通知型
+    /// [`Self::compose_notice`]，规则单一真相源 [`crate::held_text`]）。修复前
+    /// 这些段落滞留模型历史（add_assistant_message 已记录，不销毁），对人
+    /// 的四投递面全缺——Done 单值槽只装最后一次响应正文，前文登记作废
+    /// （BUG 文档 2026-12-24_系统续跑搁置正文丢失终答只剩尾段：接力断链
+    /// 三环节）。每 turn 新建，无跨 turn 语义。时间顺序。
+    pub(crate) held_segments: Vec<String>,
+    /// max_tokens 截断续写的无缝累积（同一段话的前半截）。截断轮正文入此
+    /// （[`Self::push_truncated`]，不闭合段）。链的去向三种——① 下一次被
+    /// 验收的纯文本是它的后半截：hold / 终局合成时**直接拼接不加段分隔**
+    /// （修复前终答只剩续写段：da40 形态）；② 下一次续写换了起点（插话
+    /// 阶段开启 / canvas 回灌重发 / 退化空响应后的 nudge 重答 / 空终局收作
+    /// 中途回复）→ 独立成一段（[`Self::seal_seamless_prefix`]，不丢字）；
+    /// ③ 模型转去调工具 → 链断（[`Self::discard_seamless`]：截断文本是
+    /// 工具前中间行文，不进终局投递、改发 Work 时间线）。停轮终局（截断
+    /// 预算耗尽 / 空输出撞 cap）同样消费——长答案不再只显「被截断」通知。
+    pub(crate) seamless_prefix: String,
     /// break 点记录的终端原因（turn_end 边界标记不再靠文案嗅探）。
     pub(crate) terminal_reason: Option<&'static str>,
     /// turn-end 钩子（Stop 方言）续命计数；预算 = config
@@ -99,6 +118,105 @@ pub(crate) struct TurnState {
     pub(crate) log_boundaries: bool,
     /// 本 turn 的 LLM 调用选项（max_tokens/temperature/reasoning_effort）。
     pub(crate) chat_opts: crate::types::ChatOptions,
+}
+
+impl TurnState {
+    /// 截断轮正文入无缝累积（器官 6）：同一段话的前半截，不闭合段。
+    pub(crate) fn push_truncated(&mut self, content: &str) {
+        self.seamless_prefix.push_str(content);
+    }
+
+    /// 截断链闭合为独立段：未闭合的截断累积入持有列、清零。用于下一次
+    /// 续写**换了起点**、不再是同一段话后半截的情形——插话阶段开启（器官
+    /// 2 claim 置位处：模型接下来回应的是插话，原任务的续写在其后另起）、
+    /// canvas 预检回灌（模型整条重发，可能与前缀重叠）、退化空响应后的
+    /// nudge 重答（接着写或从头重发无法判定）、空终局收作中途回复（独立的
+    /// 一条完整回复）。这些去向下前缀与后续正文都加分隔——不丢字也不粘连。
+    pub(crate) fn seal_seamless_prefix(&mut self) {
+        if !self.seamless_prefix.is_empty() {
+            self.held_segments
+                .push(std::mem::take(&mut self.seamless_prefix));
+        }
+    }
+
+    /// 截断链断裂：未闭合的截断累积从终局投递面摘除，返回被摘除的文本
+    /// （调用方按工具前中间行文发布到 Work 时间线——与未截断工具轮行文
+    /// 同待遇：未截断时这段行文本就经 emit_round_output 可见，不因截断
+    /// 续写一轮反而对人的面全缺）。用于模型转去调工具：截断文本不是终答
+    /// 的前半截（终答要等工具结果之后另写）。
+    pub(crate) fn discard_seamless(&mut self) -> String {
+        std::mem::take(&mut self.seamless_prefix)
+    }
+
+    /// hold：被系统续跑（turn-end hook / 插话收口 / steer escape）搁置的
+    /// 已验收正文入列。未闭合的截断累积（seamless_prefix）与本次正文同属
+    /// 一段——并入段首后清零（截断续写后再 hook 续跑：前缀 + 续写正文 =
+    /// 被搁置的完整一段）。纯空白段不入列。
+    pub(crate) fn hold_segment(&mut self, content: &str) {
+        let mut seg = std::mem::take(&mut self.seamless_prefix);
+        seg.push_str(content);
+        if !seg.trim().is_empty() {
+            self.held_segments.push(seg);
+        }
+    }
+
+    /// 持有正文整体（持有段 + 未闭合截断累积）——系统通知型终局附在通知
+    /// 之后的那部分。无持有 = 空串。
+    pub(crate) fn held_body(&self) -> String {
+        crate::held_text::compose_reply(&self.held_segments, &self.seamless_prefix, "")
+    }
+
+    /// 模型回复型终局合成（单一出口）：`held₁ SEP … SEP (截断前缀 + 本次
+    /// 正文)`——持有段按时间顺序加分隔，截断前缀与续写正文语义同段**不
+    /// 加分隔**。**无持有且无前缀时返回值与 content 逐字节一致**——无续跑
+    /// 轮次零行为变化的锚点（既有 golden/回归全靠此不变量）。规则纯函数
+    /// 见 [`crate::held_text::compose_reply`]。
+    pub(crate) fn compose_final(&self, content: &str) -> String {
+        crate::held_text::compose_reply(&self.held_segments, &self.seamless_prefix, content)
+    }
+
+    /// 系统通知型终局合成（取消 / 急停 / 暂停 / 停轮报错 / GiveUp / 钩子
+    /// 否决 / 集群中间消息…）：`通知 + 换行 + 澄清行 + SEP + 持有正文`——
+    /// 通知恒在最前（机器可读的类别行 / 恢复指引留在首段），澄清行向人
+    /// 说明后文是什么。无持有返回通知文案**逐字节不变**。规则纯函数见
+    /// [`crate::held_text::compose_notice`]。
+    pub(crate) fn compose_notice(&self, notice: &str, clarifier: &str) -> String {
+        crate::held_text::compose_notice(notice, clarifier, &self.held_body())
+    }
+
+    /// 系统通知型终局事件的统一出口（骨架消费：器官 1 轮顶终局——取消 /
+    /// 急停 / 三类暂停，探针注记追加**之后**；器官 3 pre-hook 否决与器官 4
+    /// LLM 调用面的 `Err(Done)`——取消 / 急停 / post-hook 否决；器官 8
+    /// escalation 停轮）。`Done(通知)` = 有持有时合成（澄清行按文案选：
+    /// [`interrupt_clarifier`]）；`Error` 是契约面（类别行被下游
+    /// `strip_prefix` 解析、未知整串消费者）**原样透传不合成**；其余事件
+    /// 原样。有持有时正文滞留模型历史而对人的面全缺，是续跑吞结论的
+    /// 同一缺口在打断出口的形态（三方同款：goose 中断保存已流出输出并
+    /// 补回应、codex 打断路径显式交付 last_agent_message、crush 取消轮落
+    /// 盘防停机吞——flush 须在 loop 尚存活的窗口内完成，本方法在出口
+    /// 同步调用即满足）。
+    pub(crate) fn flush_terminal_event(&self, ev: AgentEvent) -> AgentEvent {
+        match ev {
+            AgentEvent::Done(msg) => {
+                AgentEvent::Done(self.compose_notice(&msg, interrupt_clarifier(&msg)))
+            }
+            other => other,
+        }
+    }
+}
+
+/// 通知文案对应的澄清行：取消文案（单一真相源
+/// [`super::recovery::CANCEL_DONE_MSG`]）→ 取消；急停文案（三种措辞共用
+/// [`super::recovery::ESTOP_DONE_PREFIX`] 前缀）→ 急停；其余（暂停 /
+/// 停轮报错 / 钩子否决 / escalation…）→ 通用。
+fn interrupt_clarifier(msg: &str) -> &'static str {
+    if msg == super::recovery::CANCEL_DONE_MSG {
+        crate::held_text::CANCEL_HELD_CLARIFIER
+    } else if msg.starts_with(super::recovery::ESTOP_DONE_PREFIX) {
+        crate::held_text::ESTOP_HELD_CLARIFIER
+    } else {
+        crate::held_text::NOTICE_HELD_CLARIFIER
+    }
 }
 
 /// max_tokens 截断续写预算上限（organ 6）——真超限的大文件要给出清晰
@@ -229,6 +347,8 @@ impl AgentLoop {
             steer_exempt_rounds: 0,
             mid_reply_sent: false,
             mid_reply_contents: Vec::new(),
+            held_segments: Vec::new(),
+            seamless_prefix: String::new(),
             terminal_reason: None,
             turn_end_continues: 0,
             pending_prompt_inject: None,
@@ -285,7 +405,10 @@ impl AgentLoop {
                 if matches!(reason, Some("budget_exhausted") | Some("max_turns")) {
                     self.attach_pre_pause_probe_note(&mut ev, &st).await;
                 }
-                events.push(ev);
+                // 续跑搁置 flush（2026-12-24）：有持有正文时在通知文案
+                // （含上方探针注记）之后合成投出——通知在前、类别行留在
+                // 首段；无持有事件逐字节不变。
+                events.push(st.flush_terminal_event(ev));
                 break;
             }
 
@@ -366,8 +489,10 @@ impl AgentLoop {
                 .await
             {
                 Ok(v) => v,
+                // Err = LLM pre-hook 否决终局（通知型 Done）——有持有正文
+                // 时合成投出（2026-12-24 续跑吞结论修复）。
                 Err(ev) => {
-                    events.push(ev);
+                    events.push(st.flush_terminal_event(ev));
                     break;
                 }
             };
@@ -415,8 +540,12 @@ impl AgentLoop {
                     }
                     resp
                 }
+                // Err = LLM 调用面终局：取消 / 急停 / post-hook 否决是
+                // 通知型 Done——有持有正文时合成投出（2026-12-24 续跑吞
+                // 结论修复：打断出口同样是「正文滞留模型历史、对人的面
+                // 全缺」）；LLM 错误是 Error 契约面，原样透传。
                 Err(ev) => {
-                    events.push(ev);
+                    events.push(st.flush_terminal_event(ev));
                     break;
                 }
             };
@@ -523,7 +652,15 @@ impl AgentLoop {
                     events.push(ev);
                     break;
                 }
-                None => {}
+                None => {
+                    // 截断链断裂（2026-12-24 续跑吞结论修复）：非终答 =
+                    // 模型转去调工具——上一轮截断累积的正文是工具前中间
+                    // 行文，不是终答的前半截，摘出终局投递面；按未截断
+                    // 工具轮行文同待遇发布到 Work 时间线（器官 8 只发布
+                    // 本轮行文，截断那轮的行文此前对人的面全缺）。
+                    let dropped = st.discard_seamless();
+                    self.emit_round_output(&context.session_key, &context.chat_id, &dropped, None);
+                }
             }
 
             // 器官 8（§4.2 → tool_batch.rs）：中间消息落账 + 批次执行。
@@ -723,8 +860,14 @@ impl AgentLoop {
                         ),
                     };
                     instance.add_assistant_message(&notice, Vec::new(), None);
+                    // 停轮终局走合成（2026-12-24）：此前截断轮可能已累积
+                    // seamless_prefix（先非空截断续写、后连续空输出撞 cap
+                    // 的序列），通知文案直接投出会丢前文。通知在前（系统
+                    // 通知型），持有正文附后。
                     return Some(TurnFlow::Stop(AgentEvent::Error(
-                        context.format_rpc_message(&notice),
+                        context.format_rpc_message(
+                            &st.compose_notice(&notice, crate::held_text::NOTICE_HELD_CLARIFIER),
+                        ),
                     )));
                 }
                 warn!(
@@ -745,6 +888,11 @@ impl AgentLoop {
                      continue-generation {}/{}",
                     token_cap, st.length_continuations, MAX_LENGTH_CONTINUATIONS
                 );
+                // 无缝累积（2026-12-24 续跑吞结论修复）：截断正文是同一段
+                // 话的前半截——入 seamless_prefix（不闭合段），续写轮终局时
+                // 与后续正文直接拼接。修复前截断轮正文只进模型历史，终答
+                // 只剩续写段（da40 形态：长答案只显尾巴）。
+                st.push_truncated(&response.content);
                 instance.add_assistant_message(
                     &response.content,
                     Vec::new(),
@@ -764,8 +912,16 @@ impl AgentLoop {
                 token_cap
             );
             instance.add_assistant_message(&notice, Vec::new(), None);
+            // 停轮终局走合成（2026-12-24）：既有截断累积（seamless_prefix）
+            // 与此前 hold 段一并投出——长答案不再只显「被截断」通知。通知
+            // 在前（系统通知型）。本轮被截断的正文不入：模型历史同样只
+            // 记了通知（追加会让两条 assistant 消息相连，破坏 provider
+            // 交替），投递文本与模型已记录文本同口径——用户说「继续」时
+            // 模型从上一段截断处无缝接续。
             return Some(TurnFlow::Stop(AgentEvent::Error(
-                context.format_rpc_message(&notice),
+                context.format_rpc_message(
+                    &st.compose_notice(&notice, crate::held_text::NOTICE_HELD_CLARIFIER),
+                ),
             )));
         }
         // Complete (non-truncated) response — reset the counter.
@@ -799,7 +955,10 @@ impl AgentLoop {
                     Vec::new(),
                     response.reasoning_content.clone(),
                 );
-                let formatted = context.format_rpc_message(&content);
+                // 终局合成（2026-12-24）：heartbeat 轮内同样可能先有截断
+                // 续写（seamless_prefix）——同口径合成；无持有时返回值与
+                // 本轮正文逐字节一致（heartbeat 既有断言不受影响）。
+                let formatted = context.format_rpc_message(&st.compose_final(&content));
                 return Some(TurnFlow::Stop(AgentEvent::Done(formatted)));
             }
             // message 工具中途回复收作终局（2026-12-07 中途回复接线批，
@@ -821,6 +980,10 @@ impl AgentLoop {
                     adopted.len(),
                     context.session_key
                 );
+                // 收作终局的是一条独立完整的中途回复——此前若有截断前缀
+                // 未闭合，先闭合独立成段（截断前缀与中途回复不是同一段
+                // 话，无缝拼接会把两段不相干文本粘在一起）。
+                st.seal_seamless_prefix();
                 adopted
             } else {
                 content
@@ -879,6 +1042,13 @@ impl AgentLoop {
                     // 预检 / I1 escape / turn-end hook / Done。
                     if st.steer_phase_active {
                         st.steer_phase_active = false;
+                        // 续跑搁置持有（2026-12-24 续跑吞结论修复）：插话
+                        // 回应不是 turn 终答——下方两条 Continue 出口（排空
+                        // / STEER_RESUME 续跑）之后 turn 继续跑到新终答，
+                        // 本轮已验收正文若不入列将被 Done 单值槽顶掉
+                        // （修复前 48b8/e17c 形态）。注记帧照发（拍板 2：
+                        // busy 期实时可见面与持久气泡面并存）。
+                        st.hold_segment(&content);
                         self.work_recorder
                             .record_steer_response(&context.session_key, &content);
                         info!(
@@ -922,6 +1092,12 @@ impl AgentLoop {
                                 crate::canvas::MAX_SYNTAX_RETRIES
                             );
                             instance.add_user_message(&feedback);
+                            // 截断链换起点（2026-12-24）：canvas 回灌后模型
+                            // 整条重发自纠——新正文可能与截断前缀重叠（从
+                            // 头重发）也可能只补后半截，无法判定。前缀
+                            // 闭合独立成段：两种模型行为下都不丢字，也
+                            // 不把重叠文本无缝粘在一起。
+                            st.seal_seamless_prefix();
                             return Some(TurnFlow::Continue);
                         }
                         warn!(
@@ -946,6 +1122,9 @@ impl AgentLoop {
                         info!(
                             "[AgentLoop] escape hatch: pending steer at turn end, one more round"
                         );
+                        // 续跑搁置持有（同插话收口）：本轮已验收正文入列，
+                        // 终局统一合成——修复前 escape 续跑直接顶掉本正文。
+                        st.hold_segment(&content);
                         // Loop again — the claim at the top of the next
                         // iteration injects the steer message(s).
                         return Some(TurnFlow::Continue);
@@ -996,6 +1175,13 @@ impl AgentLoop {
                                     let cap = self.current_turn_end_continues();
                                     if cap == 0 || st.turn_end_continues < cap {
                                         st.turn_end_continues += 1;
+                                        // 续跑搁置持有（2026-12-24 续跑吞结
+                                        // 论修复）：hook 续跑 = 本轮已验收
+                                        // 正文不作为终答投出，入列待终局统
+                                        // 一合成。fail-open 臂（预算耗尽向
+                                        // 下方 Done 直通）不持有——那条路
+                                        // Done 照发正文。
+                                        st.hold_segment(&content);
                                         if cap == 0 {
                                             info!(
                                                 "[AgentLoop] turn-end hook blocked stopping \
@@ -1047,7 +1233,13 @@ impl AgentLoop {
                             );
                         }
                     }
-                    let formatted = context.format_rpc_message(&content);
+                    // 终局合成（2026-12-24 续跑吞结论修复，单一出口）：
+                    // held 段 + 截断前缀 + 本轮正文统一投递——无持有轮次
+                    // compose_final 返回值与本轮正文逐字节一致（零行为变
+                    // 化锚点）；有续跑轮次把被搁置的已验收段落一并送达
+                    // （修复前 Done 单值槽只装最后一次响应正文，48b8/e17c
+                    // 形态根修）。
+                    let formatted = context.format_rpc_message(&st.compose_final(&content));
                     return Some(TurnFlow::Stop(AgentEvent::Done(formatted)));
                 }
                 crate::turn_guard::FinalAnswerVerdict::RetryWithNudge(nudge) => {
@@ -1061,17 +1253,30 @@ impl AgentLoop {
                         Vec::new(),
                         response.reasoning_content.clone(),
                     );
+                    // 截断链换起点（2026-12-24，与 canvas 回灌同款）：空
+                    // 响应后的 nudge 重答——模型可能从截断处接着写，也可能
+                    // 从头重发，无法判定。截断前缀闭合独立成段：两种行为下
+                    // 已产出正文都不丢（丢弃则「只显尾巴」在本路径复现），
+                    // 最坏是重发时前缀重复一段。
+                    st.seal_seamless_prefix();
                     st.degenerate_nudge_pending = Some(nudge);
                     return Some(TurnFlow::Continue);
                 }
                 crate::turn_guard::FinalAnswerVerdict::GiveUp(notice) => {
                     warn!("[AgentLoop] degenerate final answer retry budget exhausted; giving up");
                     instance.add_assistant_message(&notice, Vec::new(), None);
-                    let formatted = context.format_rpc_message(&notice);
+                    // 通知型终局合成（2026-12-24）：GiveUp 前可能已有
+                    // hook/插话 hold 的段落或未闭合的截断前缀——通知在前，
+                    // 持有正文附后。无持有时返回值与通知文案逐字节一致。
+                    let formatted = context.format_rpc_message(
+                        &st.compose_notice(&notice, crate::held_text::NOTICE_HELD_CLARIFIER),
+                    );
                     return Some(TurnFlow::Stop(AgentEvent::Done(formatted)));
                 }
             }
         }
+        // `None` = 非终答落器官 8；截断链断裂的摘除在骨架该臂统一处理
+        //（`run_llm_loop` 器官 7/8 之间，工具批次唯一入口）。
         None
     }
 
@@ -1153,7 +1358,14 @@ impl AgentLoop {
                 "[AgentLoop] LLM loop cancelled at top of iteration, turns_used={}",
                 turns_used
             );
-            return Some((AgentEvent::Done("已取消".to_string()), None));
+            // 取消出口 flush（2026-12-24 续跑吞结论修复；三方同款：goose
+            // 中断保存已流出输出并补回应、codex 打断路径显式交付）。这里
+            // 只返回裸文案，合成统一在骨架 `flush_terminal_event`（澄清行
+            // 按文案选 cancel 专用）；held 为空时返回原文案逐字节不变。
+            return Some((
+                AgentEvent::Done(super::recovery::CANCEL_DONE_MSG.to_string()),
+                None,
+            ));
         }
 
         // 全局急停检查：触发则立刻结束当前轮。未接线（None）时整块跳过。
@@ -1166,13 +1378,12 @@ impl AgentLoop {
             // reason 照记 "estop"（2026-10-31 与 tool_batch 批内 estop 臂同款
             // 纪律）：finalize_turn 的 end_reason 优先采 terminal_reason——
             // 缺省 unwrap_or("done") 会把急停终局谎报成 done。
-            return Some((
-                AgentEvent::Done(
-                    "⛔ 已急停 (E-STOP) — 已停止当前任务。发送 `nemesisbot estop --release` 恢复。"
-                        .to_string(),
-                ),
-                Some("estop"),
-            ));
+            // 急停出口 flush（2026-12-24）：恢复指引文案保留在前，合成在
+            // 骨架 `flush_terminal_event`（急停专用澄清行），held 非空时
+            // 把已验收正文附于其后。
+            let estop_notice =
+                "⛔ 已急停 (E-STOP) — 已停止当前任务。发送 `nemesisbot estop --release` 恢复。";
+            return Some((AgentEvent::Done(estop_notice.to_string()), Some("estop")));
         }
 
         // ①/② max_turns cap + grace round. max_turns == 0 means unlimited
@@ -1278,6 +1489,11 @@ impl AgentLoop {
             // （存量语义——正常入站消息进首轮上下文），不置位。
             if st.turns_used > 0 {
                 st.steer_phase_active = true;
+                // 截断链换起点（2026-12-24 续跑吞结论修复）：插话专轮开启
+                // 后本轮产出的是插话回应——与截断前缀不是同一段话。前缀
+                // 闭合独立成段（专轮内若再截断，续写在同一专轮内无缝），
+                // 防专轮收口时把前缀和插话回应并成一段粘连。
+                st.seal_seamless_prefix();
                 info!(
                     "[AgentLoop] steer phase armed: {} queued message(s) claimed at round \
                      boundary (turns_used={})",
@@ -1725,8 +1941,13 @@ impl AgentLoop {
                             "[AgentLoop] LLM hook blocked the call, turns_used={}: {}",
                             turns_used, reason
                         );
+                        // 前缀常量（recovery.rs `HOOK_BLOCK_DONE_PREFIX`）：
+                        // 本出口的 Done 文案带 reason 后缀，骨架
+                        // `flush_terminal_event` 按前缀识别为 hook Block
+                        // 终局（两出口同款识别）；合成前逐字节不变。
                         return Err(AgentEvent::Done(format!(
-                            "⛔ HOOK BLOCKED [layer:hook|policy:llm_hook] {} — A registered LLM hook denied this round. Do NOT retry unless the user changes the hook policy.",
+                            "{}{} — A registered LLM hook denied this round. Do NOT retry unless the user changes the hook policy.",
+                            super::recovery::HOOK_BLOCK_DONE_PREFIX,
                             reason
                         )));
                     }
@@ -1857,3 +2078,8 @@ mod m4b_empty_cap_tests;
 #[cfg(test)]
 #[path = "length_fallback_tests.rs"]
 mod length_fallback_tests;
+
+// （2026-12-24 续跑吞结论修复） 续跑搁置正文持有 + 终局合成测试。
+#[cfg(test)]
+#[path = "held_segments_tests.rs"]
+mod held_segments_tests;
