@@ -930,6 +930,18 @@ fn blocked_token_reason(command: &str) -> Result<(), String> {
             ));
         }
         if tok.contains('/') || tok.contains('\\') {
+            // 相对路径的脚本调用不按裸词匹配（del.js 不误伤），但 basename
+            // 段仍须过黑名单（BUG-20261226-015）：exec 锚点主执行通道 cmd /C
+            // 会先展开 `%VAR%` 再执行——`%systemroot%\system32\curl` 与字面
+            // 绝对路径 `/usr/bin/curl` 实跑同效，而绝对路径闸只拒字面形态，
+            // `%VAR%` 拼接段借本豁免臂整体跳过黑名单。basename 检查保住
+            // `tools\run.bat`（basename 非黑名单词）合法面。
+            let base = tok.rsplit(['/', '\\']).next().unwrap_or("");
+            if EXEC_ANCHOR_BLOCKED_TOKENS.contains(&base) {
+                return Err(format!(
+                    "exec 锚点拒绝危险命令形态（路径段 basename 命中黑名单词「{base}」，含 %VAR% 展开的路径前缀与字面绝对路径同效）：验证锚点只允许只读/测试类命令"
+                ));
+            }
             continue; // 相对路径的脚本调用不按裸词匹配（del.js 不误伤）
         }
         if EXEC_ANCHOR_BLOCKED_TOKENS.contains(&tok.as_str()) {
