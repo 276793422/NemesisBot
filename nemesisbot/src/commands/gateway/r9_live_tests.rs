@@ -1556,7 +1556,25 @@ fn r10_wsapi_request(
     };
     send_masked_text(&mut s, &payload)?;
 
-    let raw = read_text_frame(&mut s)?;
+    // BUG-20261226-002：读到应答帧（type=response）为止，跳过抢在应答之前
+    // 落进本连接的非应答帧——web 通道聊天广播（type=message）。前一阶段续行
+    // 终文本 finalized→target_channel=web 的推送与本请求只差亚毫秒（CI shard
+    // 实证：tasks.submit 单帧读拿到 R10-ERR-FINAL-DONE 广播，断言「未返回
+    // task_id」假红）。Ping 已在 read_text_frame 内处理；这里兜广播帧，上限
+    // 64 帧防失控（读超时 8s 仍生效）。
+    let mut response_frame = None;
+    for _ in 0..64 {
+        let frame = read_text_frame(&mut s)?;
+        let is_response = serde_json::from_str::<serde_json::Value>(&frame)
+            .ok()
+            .is_some_and(|v| v.get("type").and_then(|t| t.as_str()) == Some("response"));
+        if is_response {
+            response_frame = Some(frame);
+            break;
+        }
+    }
+    let raw = response_frame
+        .ok_or_else(|| "no response frame within 64 ws frames (broadcast flood?)".to_string())?;
     serde_json::from_str(&raw).map_err(|e| format!("response json: {e}: {raw}"))
 }
 
