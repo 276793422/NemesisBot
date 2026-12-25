@@ -1206,7 +1206,7 @@ fn run_exec_anchor(anchor: &AnchorCheck, root: &Path, timeout_secs: u64) -> Exec
     // kill_child_tree 配套——`kill -9 -- -pid` 按进程组定向，子进程须是组长）。
     // process_group 是 std::os::unix::process::CommandExt 的 trait 方法，
     // 须 cfg(unix) 内导入才可见（Windows 臂 871-877 同型）；漏导入 =
-    // Linux face E0599 假绿 Windows（BUG-20261222-010）。
+    // Linux face E0599 假绿 Windows（BUG-20261225-009，原提交误编 010 已改号）。
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
