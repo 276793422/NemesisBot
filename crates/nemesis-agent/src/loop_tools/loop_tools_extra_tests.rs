@@ -829,7 +829,9 @@ async fn test_skills_list_tool_description_and_params() {
     let tool = SkillsListTool::new(None);
     assert!(tool.description().contains("skills"));
     let p = tool.parameters();
-    assert!(p["properties"]["category"].is_object());
+    // BUG-20261225-015 回归锁：category 死字段不得回归（无实现不声明）。
+    assert!(p["properties"].as_object().unwrap().is_empty());
+    assert!(p["properties"].get("category").is_none());
 }
 
 #[tokio::test]
