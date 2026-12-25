@@ -161,8 +161,8 @@ async fn exec(val: &serde_json::Value, workspace: &Path) -> Result<String, Strin
     let waited = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
     match waited {
         Ok(Ok(status)) => {
-            let stdout = out_task.await.unwrap_or_default();
-            let stderr = err_task.await.unwrap_or_default();
+            let stdout = join_drain(out_task).await;
+            let stderr = join_drain(err_task).await;
             if status.success() {
                 Ok(if stdout.trim().is_empty() {
                     "(no output)".to_string()
@@ -184,13 +184,15 @@ async fn exec(val: &serde_json::Value, workspace: &Path) -> Result<String, Strin
         Err(_) => {
             // 超时 = 终止整棵进程树并收尸后再报错。此前直接返回 Err，
             // Child 默认 drop 不 kill——被超时的命令继续在 VM 后台跑。
-            // 树杀对齐宿主 background_registry::tree_kill；2s 护栏防 kill
-            // 指令自身卡住应答。收尾 drain 等管道关闭，避免残余输出串扰。
+            // 树杀对齐宿主 background_registry::tree_kill；[`TREE_KILL_GUARD`]
+            // 护栏防 kill 指令自身卡住应答。收尾 drain 走 [`join_drain`]
+            // 帽（孙进程持管道时 EOF 不达，BUG-20261226-010），避免残余
+            // 输出串扰与应答永挂。
             kill_tree(child.id()).await;
             let _ = child.start_kill();
             let _ = child.wait().await;
-            let _ = out_task.await;
-            let _ = err_task.await;
+            join_drain(out_task).await;
+            join_drain(err_task).await;
             Err(format!(
                 "command timed out after {timeout_secs}s (process killed)"
             ))
@@ -237,6 +239,21 @@ async fn drain_pipe(pipe: Option<impl tokio::io::AsyncRead + Unpin + Send>) -> S
     nemesis_utils::child_decode::decode_child_output(
         &nemesis_utils::pipe_cap::drain_capped_async(pipe).await,
     )
+}
+
+/// 排水收尾帽（BUG-20261226-010）：shell 退出后孙进程可继承管道写端
+/// （`cmd &` 形态），EOF 永不达——无帽 await 排水任务会让 exec 应答永挂
+/// （宿主侧 VM 通路 GUEST_CALL_TIMEOUT 随之先死，超时阶梯违反）。帽内放弃
+/// = abort 排水任务，已积攒部分随 abort 丢弃，如实返回空残余（宿主
+/// `loop_tools::exec::join_pipe_task` 同款纪律，guest 此前漏帽）。
+const DRAIN_JOIN_CAP: Duration = Duration::from_secs(5);
+
+async fn join_drain(handle: tokio::task::JoinHandle<String>) -> String {
+    tokio::time::timeout(DRAIN_JOIN_CAP, handle)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default()
 }
 
 fn truncate(s: &str) -> String {

@@ -201,6 +201,8 @@ fn stdio_exec_timeout_honest_error() {
 // 且给迟到 kill 留足竞速余量——Windows 超时臂树杀 = helper 进程 taskkill /T
 // （本机实测单发 1.4–2.5s）+ 2s 护栏，护栏先到期时本体 kill 落在 ~3.0s；旧
 // `ping -n 4` 的 marker 时刻 ≈3.1s，余量仅 0.1–0.2s → 满载假红。
+// （BUG-20261223-026 后护栏已抬 20s——本段为当时 2s 护栏下的时序分析，
+// 窗余量随之更进一步扩大。）
 //
 // marker 形态（BUG-20261223-023）：命令串零路径——相对名落 cwd（exec 缺省
 // cwd = workspace）。绝对路径嵌命令串时，TEMP 含空格的机器上 cmd 把空格
