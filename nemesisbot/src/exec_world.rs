@@ -287,7 +287,8 @@ pub fn build_executor_channel_with_extra_roots(
     // executor.sandbox (dashboard stop/start, config edit) takes effect WITHOUT
     // a gateway restart.
     // ⚠ 闭包必须用 clone 出来的句柄（strict/lease/net 四个探针同款）——直接
-    // move `config_handle` 本体会让后文的 `.clone()` 全部 。
+    // move `config_handle` 本体会让后文的 `.clone()` 全部失效（值已 move，
+    // 借用检查拒绝编译）。
     let sandbox_handle = config_handle.clone();
     let strict_handle = config_handle.clone();
     let sandbox_probe: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
