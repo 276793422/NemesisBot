@@ -143,6 +143,15 @@ fn walk(
     Ok(())
 }
 
+/// 比较键（BUG-20261226-009）：Windows 大小写不敏感 FS——盒镜像目录以盒内
+/// 进程首次写入的大小写形态物化，drive/user 臂重建的 real path 可带漂移
+/// 组件（与 workspace_real 的 env 派生形态分叉），判含与去重都按折叠键；
+/// Linux 大小写敏感恒等（case 变体 = 真实不同路径，不判等不合并）。
+fn path_key(p: &Path) -> String {
+    let s = p.to_string_lossy().into_owned();
+    if cfg!(windows) { s.to_lowercase() } else { s }
+}
+
 /// Pending files whose real path is under `workspace_real` (the safety-scoped set
 /// the user is allowed to commit). `user_profile` is %USERPROFILE% (for the
 /// user/ mapping).
@@ -154,31 +163,34 @@ fn walk(
 /// 浏览器缓存类写入）再大也只影响走盒耗时（read_dir 线性，秒级），不影响
 /// 清单完整性。
 ///
-/// **双镜像去重**：同一 real path 可经 `user/<marker>/<rest>` 与
-/// `drive/<L>/<rest>` 两个盒内镜像形态各出现一份（写路径解析形态决定落点；
-/// 同 marker 族多形态同理），两次写经不同形态时内容可能分叉。去重保留盒内
+/// **判含按折叠键**（BUG-20261226-009，Windows）：盒镜像目录以盒内进程
+/// 首次写入的大小写物化，real path 组件大小写可与 workspace_real 分叉——
+/// 折叠后按组件边界 `starts_with`（防 `workspace2` 误前缀）。
+///
+/// **双镜像去重（折叠键）**：同一 real path 可经 `user/<marker>/<rest>` 与
+/// `drive/<L>/<rest>` 两个盒内镜像形态各出现一份（大小写形态漂移同理，
+/// BUG-20261226-009），两次写经不同形态时内容可能分叉。去重保留盒内
 /// mtime 最新的一份（`fs::copy` 保留源 mtime → 提交结果确定 = 最新版胜出，
 /// 提交次序不再敏感）。
-///
-/// NOTE: comparison is a raw case-sensitive `starts_with` on the constructed
-/// real path — the real paths share the workspace's root + case (both derive
-/// from the same system env), so this is correct for the common case. Symlink /
-/// mixed-case edge cases are a refinement.
 pub fn pending_workspace(
     box_root: &Path,
     workspace_real: &Path,
     user_profile: &Path,
 ) -> Result<Vec<PendingFile>> {
     let (all, _truncated) = enumerate_box_capped(box_root, user_profile, None)?;
-    let mut newest: HashMap<PathBuf, (PendingFile, Option<std::time::SystemTime>)> = HashMap::new();
+    let ws_key = path_key(workspace_real);
+    let mut newest: HashMap<String, (PendingFile, Option<std::time::SystemTime>)> = HashMap::new();
     for f in all {
-        if !f.real_path.starts_with(workspace_real) {
+        let real_key = path_key(&f.real_path);
+        // 折叠键判含：组件边界语义保留（折叠不改分隔符，Path::starts_with
+        // 仍按组件比较，`workspace2` 不会误判为 workspace 子路径）。
+        if !Path::new(&real_key).starts_with(&ws_key) {
             continue;
         }
         let mtime = std::fs::metadata(&f.box_path)
             .and_then(|m| m.modified())
             .ok();
-        match newest.get_mut(&f.real_path) {
+        match newest.get_mut(&real_key) {
             Some((old, old_mtime)) => {
                 if mtime > *old_mtime {
                     *old = f;
@@ -186,7 +198,7 @@ pub fn pending_workspace(
                 }
             }
             None => {
-                newest.insert(f.real_path.clone(), (f, mtime));
+                newest.insert(real_key, (f, mtime));
             }
         }
     }
