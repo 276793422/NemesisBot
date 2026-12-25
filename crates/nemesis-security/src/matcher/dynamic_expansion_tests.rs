@@ -246,3 +246,25 @@ fn test_exit_payload_recursion_depth_bound() {
     }
     assert!(exit_hit(&cmd6));
 }
+
+// BUG-20261226-006：递归预算（4 轮）耗尽仍有未扫载荷 = 深层嵌套静态不可
+// 判 → fail-closed 人工确认，不静默放行。真实形态 = 双引号嵌套每层转义；
+// 修复前深度 ≥7 翻 miss（预算耗尽静默 None → 出厂 allow 姿态静默执行）。
+#[test]
+fn test_exit_payload_recursion_budget_fails_closed() {
+    for depth in 6..=9 {
+        let mut cmd = String::from("$(echo rm) -rf .");
+        for _ in 0..depth {
+            cmd = cmd.replace('"', "\\\"");
+            cmd = format!("bash -c \"{}\"", cmd);
+        }
+        assert!(
+            exit_hit(&cmd),
+            "depth={depth} 应命中（内容或预算 fail-closed）"
+        );
+    }
+    // 干净耗尽（无更深载荷）不受影响：浅层良性形态照常 None。
+    assert!(!exit_hit("bash -c \"echo hi\""));
+    assert!(!exit_hit("echo $(date)"));
+    assert!(!exit_hit("git commit -m \"$(date) auto\""));
+}

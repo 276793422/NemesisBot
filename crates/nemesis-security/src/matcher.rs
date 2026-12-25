@@ -2277,9 +2277,16 @@ fn dynamic_expansion_exit_hit_deep(target: &str) -> Option<String> {
             }
         }
         if next.is_empty() {
+            // BUG-20261226-006：干净耗尽（无更深载荷）→ 正常 None。
+            frontier.clear();
             break;
         }
         frontier = next;
+    }
+    // BUG-20261226-006：递归预算耗尽仍有未扫载荷 = 深层嵌套静态不可判 →
+    // fail-closed 人工确认（不静默放行）。
+    if !frontier.is_empty() {
+        return Some("recursion_budget".to_string());
     }
     None
 }
