@@ -718,7 +718,8 @@ impl CheckpointStore {
     /// 扩展根归一匹配键（统一围栏批次 3）：norm + 大小写折叠。条目里的
     /// `ExtraTreeSnapshot.root` 与注册表 / 目标条目的根配对同走此函数——
     /// 跨会话形态漂移（大小写/分隔符）不致基线配对失败。
-    #[cfg(feature = "checkpoint-git")]
+    /// 不设 `checkpoint-git` 门：纯词法零 IO，restore 预检（无门）在裁剪
+    /// 面同样调用（BUG-20261226-001：门内定义+门外调用=E0599）。
     fn extra_root_matches(a: &str, b: &str) -> bool {
         Self::norm_path_form(a).to_lowercase() == Self::norm_path_form(b).to_lowercase()
     }
