@@ -1949,3 +1949,109 @@ fn headless_event_set_refused_by_export_and_load_chain() {
     let err = chain2.load_chain(&import_path).unwrap_err();
     assert!(err.contains("缺头"), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261225-006：诊断哈希截断字符安全（可篡改面字段字节切片 panic）
+// ---------------------------------------------------------------------------
+
+/// 链文件/锚文件是可篡改面（审计链威胁模型），哈希字段无格式校验——
+/// 诊断截断按字节 `[..n]` 在多字节 UTF-8 中段 panic（诚实拒绝路径自身
+/// 崩溃，iotsmall panic=abort 即进程死）。载荷 `"链é"`×4（5 字节/周期，
+/// 字节 12/16 均落字符中段）注入三臂：导出缺头闸（prev_hash@12）/
+/// 锚对账不一致臂（head_hash+disk_head@16）/ 锚对账空链臂
+/// （head_hash@16）。修复前三臂全 panic，修复后诚实 Err / 正常返回。
+#[test]
+fn diagnostic_hash_truncation_is_char_safe_on_tampered_multibyte_fields() {
+    let tampered = "链é".repeat(4); // 20 字节；字节 12 与 16 均在字符中段
+
+    // ① 导出缺头闸：首事件 prev_hash 多字节 → Err（含「缺头」）非 panic。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("audit.jsonl");
+        let chain = AuditChain::new(AuditChainConfig {
+            storage_path: storage.clone(),
+            ..Default::default()
+        });
+        chain
+            .append("file_read", "read_file", "u", "cli", "/t0", "allowed", "")
+            .unwrap();
+        chain
+            .append("file_write", "write_file", "u", "cli", "/t1", "allowed", "")
+            .unwrap();
+        // 构造缺头残集：只留第二事件行（prev ≠ 创世零值），篡改 prev_hash
+        // 为多字节。verify 对缺头链恒绿——缺头闸是唯一防线，闸的错误信息
+        // 构造不得 panic。
+        let main_content = std::fs::read_to_string(&storage).unwrap();
+        let mut ev: AuditEvent =
+            serde_json::from_str(main_content.lines().nth(1).unwrap()).unwrap();
+        ev.prev_hash = tampered.clone();
+        std::fs::remove_file(&storage).unwrap();
+        std::fs::write(
+            dir.path().join("audit_seg0001.jsonl"),
+            serde_json::to_string(&ev).unwrap(),
+        )
+        .unwrap();
+        let out = dir.path().join("export.json");
+        let err = chain.export_chain(&out).unwrap_err();
+        assert!(err.contains("缺头"), "{err}");
+        assert!(!out.exists(), "拒绝导出不得落盘残链");
+    }
+
+    // ② 锚对账不一致臂：锚 head_hash 多字节 ≠ 盘上链尾 → 走 warn 臂
+    //    不 panic，回载照常返回。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("audit.jsonl");
+        let chain = AuditChain::new(AuditChainConfig {
+            storage_path: storage.clone(),
+            ..Default::default()
+        });
+        chain
+            .append("file_read", "read_file", "u", "cli", "/t0", "allowed", "")
+            .unwrap();
+        let anchor_path = dir.path().join("anchor.json");
+        std::fs::write(
+            &anchor_path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "head_hash": tampered,
+                    "total_events": 1,
+                    "segment_count": 1,
+                    "updated_at": "2026-12-25T00:00:00+08:00"
+                })
+            ),
+        )
+        .unwrap();
+        chain.set_anchor_path(Some(anchor_path));
+        let restored = chain.load_segments().unwrap();
+        assert_eq!(restored, 1, "对账不一致臂只告警不阻断回载");
+    }
+
+    // ③ 锚对账空链臂：链目录空 + 锚有账（head_hash 多字节）→ error 臂
+    //    不 panic，回载返回 0。
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = AuditChain::new(AuditChainConfig {
+            storage_path: dir.path().join("audit.jsonl"),
+            ..Default::default()
+        });
+        let anchor_path = dir.path().join("anchor.json");
+        std::fs::write(
+            &anchor_path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "head_hash": tampered,
+                    "total_events": 5,
+                    "segment_count": 1,
+                    "updated_at": "2026-12-25T00:00:00+08:00"
+                })
+            ),
+        )
+        .unwrap();
+        chain.set_anchor_path(Some(anchor_path));
+        let restored = chain.load_segments().unwrap();
+        assert_eq!(restored, 0, "空链回载零事件");
+    }
+}

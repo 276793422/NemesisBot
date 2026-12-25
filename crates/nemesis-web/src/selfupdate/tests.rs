@@ -3459,3 +3459,29 @@ mod gated {
         assert!(released, "guard 释放后统一锚锁必须可用（2s 重试预算内）");
     }
 }
+
+/// 自更新展示性截断统一走 `trunc_prefix`（BUG-20261225-006 横向收口）。
+/// 模块契约「损坏 → 诚实清理/拒绝，不崩」：release body / pending.json /
+/// journal / version.txt 是可篡改/可损坏面，裸 `&s[..s.len().min(N)]`
+/// 字节切片在多字节 UTF-8 中段 panic（诚实拒绝路径自崩）。守卫形态：源里
+/// （非注释行）不得再出现 `.len().min(` 截断——既有位点 revert 或新增位点
+/// 都会在此红出来；bytes 切片（&buf/&carrier）不经该形态不受影响；
+/// trunc_prefix 自身行为由 `trunc_prefix_char_boundary_safe` 钉住。
+#[test]
+fn diagnostic_truncation_all_delegate_to_trunc_prefix() {
+    let src = include_str!("../selfupdate.rs");
+    let offenders: Vec<String> = src
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| {
+            let t = l.trim_start();
+            !t.starts_with("//") && l.contains(".len().min(")
+        })
+        .map(|(i, l)| format!("{}: {}", i + 1, l.trim()))
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "自更新诊断截断必须走 trunc_prefix（char 边界安全），发现裸字节切片形态：\n{}",
+        offenders.join("\n")
+    );
+}

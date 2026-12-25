@@ -679,7 +679,7 @@ impl AuditChain {
             }
             Some(anchor) => {
                 if restored_total == 0 && anchor.total_events > 0 {
-                    let head_short = &anchor.head_hash[..16.min(anchor.head_hash.len())];
+                    let head_short = short_hash(&anchor.head_hash, 16);
                     let msg = format!(
                         "审计链目录为空，但外置锚记录链尾 {head_short}…（共 {} 事件）——审计链可能被整链清除/破坏（锚文件原样保留于 {}）",
                         anchor.total_events,
@@ -702,9 +702,9 @@ impl AuditChain {
                 } else if anchor.head_hash != disk_head {
                     let msg = format!(
                         "外置锚记录链尾 {}…（{} 事件）与盘上链尾 {}…（{} 事件）不一致——链可能被截断/篡改，或上会话锚写入失败滞后",
-                        &anchor.head_hash[..16.min(anchor.head_hash.len())],
+                        short_hash(&anchor.head_hash, 16),
                         anchor.total_events,
-                        &disk_head[..16.min(disk_head.len())],
+                        short_hash(&disk_head, 16),
                         restored_total
                     );
                     tracing::warn!(
@@ -839,7 +839,7 @@ impl AuditChain {
         {
             return Err(format!(
                 "导出物缺头（首事件 prev_hash={}… 非创世零值——主链段缺失或被删）——拒绝产出自证绿的残链导出（BUG-20261224-001）",
-                &first.prev_hash[..first.prev_hash.len().min(12)]
+                short_hash(&first.prev_hash, 12)
             ));
         }
         std::fs::write(output_path, json).map_err(|e| e.to_string())?;
@@ -1320,6 +1320,15 @@ fn segment_files_in(
     }
     seg_files.sort();
     Ok(seg_files)
+}
+
+/// 诊断展示用哈希截断，按**字符**安全截断（BUG-20261225-006）。链文件/
+/// 锚文件是可篡改面（审计链威胁模型），哈希字段内容不受信任且无格式
+/// 校验——字节切片 `[..n]` 在多字节 UTF-8 中段会 panic（char boundary），
+/// 诚实拒绝路径自身崩溃。调用点：导出缺头闸（prev_hash）、锚对账两臂
+/// （anchor.head_hash / disk_head）。
+fn short_hash(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
 }
 
 /// 从段文件名解析段号：`{stem}_seg{NNNN}{ext}` → NNNN

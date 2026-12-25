@@ -2219,7 +2219,7 @@ impl SelfUpdateManager {
         {
             return Err(DownloadFailure::Other(format!(
                 "当前已是最新版本（commit {}），无需下载。",
-                &latest[..latest.len().min(12)]
+                trunc_prefix(&latest, 12)
             )));
         }
         let url = meta
@@ -2311,7 +2311,7 @@ impl SelfUpdateManager {
         let desc = format!(
             "待装包已就绪（{}，commit {}，{}MB）",
             pending.release_tag,
-            &pending.target_commit[..pending.target_commit.len().min(12)],
+            trunc_prefix(&pending.target_commit, 12),
             pending.size_bytes / (1024 * 1024)
         );
         tracing::info!("[SelfUpdate] {desc}");
@@ -2445,7 +2445,7 @@ impl SelfUpdateManager {
                     self.audit_event("selfupdate", "denied", "reconcile: already at latest");
                     return Err(format!(
                         "当前已是最新版本（commit {}），待装包已清空。",
-                        &latest[..latest.len().min(12)]
+                        trunc_prefix(&latest, 12)
                     ));
                 }
                 if !latest.is_empty()
@@ -2463,7 +2463,7 @@ impl SelfUpdateManager {
                         "本地待装包（{}）已过期（发布源已有更新版本 {}）：已清空，\
                          请重新下载。",
                         pending.release_tag,
-                        &latest[..latest.len().min(12)]
+                        trunc_prefix(&latest, 12)
                     ));
                 }
             }
@@ -2623,7 +2623,7 @@ impl SelfUpdateManager {
             self.audit_event("selfupdate", "denied", "already at target commit");
             return Err(format!(
                 "当前已是目标版本（commit {}），待装包已清空。",
-                &target_commit[..target_commit.len().min(12)]
+                trunc_prefix(&target_commit, 12)
             ));
         }
         // ⑤ 顺序降级闸：sequence 数值比较，基准 = `<exe_dir>/applied_manifest.json`
@@ -2654,7 +2654,7 @@ impl SelfUpdateManager {
         }
         // 审批卡已退役（Dashboard 确认框即主体意志表达；真正的
         // 安全闸 = v4 签名验签 + sequence 单调闸 + estop + 单飞锁）。
-        let target_desc = format!("commit {}", &target_commit[..target_commit.len().min(12)]);
+        let target_desc = format!("commit {}", trunc_prefix(&target_commit, 12));
 
         // ── 步骤 4：v4 验签（Valid-only；锚 = 编译期固化，不依赖包内证书；
         //    锚/时钟已在步骤 1e 构造，此处复用同一份）──
