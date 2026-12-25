@@ -245,6 +245,38 @@ impl SetupManager {
         }
     }
 
+    /// 分析缓存归属校验式写回（BUG-20261225-021，与
+    /// [`Self::publish_state_if_owned`] 同一不变量）：归属命中覆写；
+    /// 态缺席仅当 draft.json 仍在才重建（并发 abort 清盘后不复活）；
+    /// 易主不覆写他人态。
+    fn publish_analysis_cache(&self, workspace: &Path, info: &SetupInfo, cache: AnalysisCache) {
+        let mut cache = Some(cache);
+        let mut guard = self.state_mut();
+        let owned = matches!(&*guard, Some(st) if st.info.profile_id == info.profile_id);
+        if owned {
+            let st = guard.as_mut().expect("归属判定刚成立");
+            st.info = info.clone();
+            st.analysis = Some(cache.take().expect("cache 仅消费一次"));
+        } else if guard.is_none() && draft_json_path(workspace, &info.profile_id).exists() {
+            let st = guard.get_or_insert_with(|| SetupState {
+                info: info.clone(),
+                analysis: None,
+                reserved: false,
+            });
+            st.analysis = Some(cache.take().expect("cache 仅消费一次"));
+        } else if guard.is_some() {
+            tracing::warn!(
+                "[ziwei][setup] draft {} 分析缓存未写回：向导态已易主（并发 select_target），不覆写他人态",
+                info.profile_id
+            );
+        } else {
+            tracing::warn!(
+                "[ziwei][setup] draft {} 分析缓存未写回：draft 已被并发 abort 清理，不复活僵尸态",
+                info.profile_id
+            );
+        }
+    }
+
     /// 取活跃状态标量面。内存态不在（gateway 重启）时从 draft.json 重建：
     /// pid/模块基址未知 → 0——文件面步骤（annotate/struct/tool/commit）照常
     /// 可用；快照/差分依赖真实基址，见 [`Self::require_live_info`]。
@@ -743,6 +775,15 @@ impl SetupManager {
             }
         }
         let analysis_bytes = serde_json::to_vec_pretty(&summary).map_err(|e| e.to_string())?;
+        // BUG-20261225-021：落盘前核 draft 仍在——分析期间被并发 abort 清掉时
+        // 诚实报错丢弃（write_file_atomic 的 create_dir_all 会重建目录壳，
+        // 对已死向导「成功」落盘分析属谎报）。
+        if !draft_json_path(workspace, &info.profile_id).exists() {
+            return Err(format!(
+                "draft {} 已不在盘上（可能被并发 abort 清理）：分析结果丢弃，请重新 select_target",
+                info.profile_id
+            ));
+        }
         // 原子写（横扫族 C 二轮，2026-11-06）：与 draft.json/anchors.json 同惯例。
         nemesis_utils::file::write_file_atomic(
             &draft_dir(workspace, &info.profile_id)
@@ -756,29 +797,27 @@ impl SetupManager {
         // 缓存进状态（重建即覆盖旧缓存）。内存态缺席（gateway 重启后 analyze
         // 重算、查询面直调）= 从磁盘重建 info 建态——与 require_info 同语义；
         // pid=0 的重建态被 require_live_info 闸住快照/差分（须重新 select_target）。
-        let mut guard = self.state_mut();
-        let st = guard.get_or_insert_with(|| SetupState {
-            info: info.clone(),
-            analysis: None,
-            reserved: false,
-        });
-        st.info = info.clone();
-        st.analysis = Some(AnalysisCache {
-            img,
-            set,
-            idx,
-            reverse,
-            crt,
-            imports,
-            exports,
-            pdata,
-            cfg_funcs,
-            tls_callbacks,
-            debug: debug_info,
-            rich: rich_info,
-            relocs,
-            arch,
-        });
+        // 写回经 publish_analysis_cache 归属校验（BUG-20261225-021）。
+        self.publish_analysis_cache(
+            workspace,
+            &info,
+            AnalysisCache {
+                img,
+                set,
+                idx,
+                reverse,
+                crt,
+                imports,
+                exports,
+                pdata,
+                cfg_funcs,
+                tls_callbacks,
+                debug: debug_info,
+                rich: rich_info,
+                relocs,
+                arch,
+            },
+        );
         let analysis_path = draft_dir(workspace, &info.profile_id)
             .join("analysis.json")
             .display()

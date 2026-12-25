@@ -926,6 +926,142 @@ fn analyze_error_paths_without_snapshot_and_bad_headers() {
     cleanup(&ws);
 }
 
+// ── BUG-20261225-021：分析缓存写回归属校验（僵尸复活 / 易主覆写）──────────
+// 竞态与危害链细节见 BUG_FIX 对应档；此处钉四臂行为 + analyze 落盘前闸。
+
+/// 从夹具 donor 的状态里 take 出真实 AnalysisCache（避免测试手搓内部结构）。
+fn take_cache(mgr: &SetupManager) -> super::AnalysisCache {
+    mgr.state
+        .lock()
+        .unwrap()
+        .as_mut()
+        .expect("donor 已 analyze")
+        .analysis
+        .take()
+        .expect("analyze 后缓存应在")
+}
+
+#[test]
+fn publish_analysis_cache_rebuilds_state_when_draft_on_disk() {
+    // 态缺席 + draft.json 在 = restart-rebuild 重建臂（既有契约保持）
+    let ws = temp_ws("pub-rebuild");
+    let id = "zw-pro-dpub1";
+    seed_analyze_env(&ws, id);
+    let donor = SetupManager::new();
+    donor.analyze(&ws).unwrap();
+    let cache = take_cache(&donor);
+
+    let mgr = SetupManager::new();
+    mgr.publish_analysis_cache(&ws, &placeholder_info(id), cache);
+    let st = mgr.state.lock().unwrap();
+    let st = st.as_ref().expect("重建臂应插入状态");
+    assert_eq!(st.info.profile_id, id);
+    assert!(st.analysis.is_some(), "缓存应已写回");
+    assert!(!st.reserved);
+    cleanup(&ws);
+}
+
+#[test]
+fn publish_analysis_cache_does_not_resurrect_aborted_draft() {
+    // 态缺席 + draft.json 不在（并发 abort 已清盘）→ 不插入（僵尸修复点）
+    let ws = temp_ws("pub-zombie");
+    let id = "zw-pro-dpub2";
+    seed_analyze_env(&ws, id);
+    let donor = SetupManager::new();
+    donor.analyze(&ws).unwrap();
+    let cache = take_cache(&donor);
+    // 模拟 abort 的磁盘效应：draft 目录整体删除
+    nemesis_utils::fsutil::remove_dir_all_retry(draft_dir(&ws, id)).unwrap();
+
+    let mgr = SetupManager::new();
+    mgr.publish_analysis_cache(&ws, &placeholder_info(id), cache);
+    assert!(mgr.state.lock().unwrap().is_none(), "僵尸态不得复活");
+    cleanup(&ws);
+}
+
+#[test]
+fn publish_analysis_cache_does_not_clobber_foreign_state() {
+    // 态易主（内存态属于新向导 B）→ 不覆写他人态
+    let ws = temp_ws("pub-foreign");
+    let id = "zw-pro-dpub3";
+    seed_analyze_env(&ws, id);
+    let donor = SetupManager::new();
+    donor.analyze(&ws).unwrap();
+    let cache = take_cache(&donor);
+
+    let mgr = SetupManager::new();
+    mgr.state.lock().unwrap().replace(SetupState {
+        info: placeholder_info("zw-pro-dpub3b"),
+        analysis: None,
+        reserved: false,
+    });
+    mgr.publish_analysis_cache(&ws, &placeholder_info(id), cache);
+    let st = mgr.state.lock().unwrap();
+    let st = st.as_ref().expect("易主态不得被清");
+    assert_eq!(st.info.profile_id, "zw-pro-dpub3b", "他人态不得被覆写");
+    assert!(st.analysis.is_none(), "他人态不得被塞入旧 draft 的缓存");
+    cleanup(&ws);
+}
+
+#[test]
+fn publish_analysis_cache_overwrites_owned_state() {
+    // 归属命中 → 覆写缓存（正常路径）
+    let ws = temp_ws("pub-owned");
+    let id = "zw-pro-dpub4";
+    seed_analyze_env(&ws, id);
+    let donor = SetupManager::new();
+    donor.analyze(&ws).unwrap();
+    let cache = take_cache(&donor);
+
+    let mgr = SetupManager::new();
+    mgr.state.lock().unwrap().replace(SetupState {
+        info: placeholder_info(id),
+        analysis: None,
+        reserved: false,
+    });
+    mgr.publish_analysis_cache(&ws, &placeholder_info(id), cache);
+    let st = mgr.state.lock().unwrap();
+    assert!(st.as_ref().unwrap().analysis.is_some(), "归属态应获得缓存");
+    drop(st);
+    cleanup(&ws);
+}
+
+#[test]
+fn analyze_after_draft_deleted_honest_error_no_shell_write() {
+    // analyze 落盘前闸：draft 已被并发 abort 清掉（draft.json 不在）→
+    // 诚实 Err 丢弃，不借 create_dir_all 重建壳「成功」落盘
+    let ws = temp_ws("ana-abort");
+    let id = "zw-pro-dana-abort";
+    seed_analyze_env(&ws, id);
+    let mgr = SetupManager::new();
+    // 建立内存态（require_info 走内存臂），随后删 draft.json 模拟并发 abort
+    let info = mgr.require_info(&ws).unwrap();
+    mgr.state.lock().unwrap().replace(SetupState {
+        info,
+        analysis: None,
+        reserved: false,
+    });
+    std::fs::remove_file(draft_dir(&ws, id).join("draft.json")).unwrap();
+
+    let err = mgr.analyze(&ws).unwrap_err();
+    assert!(err.contains("并发 abort"), "实际：{err}");
+    assert!(
+        !draft_dir(&ws, id).join("analysis.json").exists(),
+        "壳目录不得被重建、分析不得落盘"
+    );
+    assert!(
+        mgr.state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .analysis
+            .is_none(),
+        "诚实失败不得留半态"
+    );
+    cleanup(&ws);
+}
+
 #[test]
 fn analyze_rejects_bad_and_elf_snapshot_headers() {
     let ws = temp_ws("ana-hdr");
