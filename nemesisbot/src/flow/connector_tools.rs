@@ -2461,7 +2461,15 @@ fn monitor_finalize(
     let dir = ws.join("data").join("monitor_snapshots");
     std::fs::create_dir_all(&dir).map_err(|e| format!("快照目录创建失败: {e}"))?;
     let snap = dir.join(format!("{slug}.txt"));
-    let previous = std::fs::read_to_string(&snap).ok();
+    // 读回三态（BUG-20261225-019）：缺席=真基线；读失败=诚实 Err（本轮
+    // 变化检测不可信，未轮转不落账——与写侧「快照写入失败诚实报错」同
+    // 纪律；旧 `.ok()` 把读失败混同缺席 → 假「首次抓取」+ 旧快照被轮转
+    // 覆盖）。残档 lossy 解码照常可比对。
+    let previous = match std::fs::read(&snap) {
+        Ok(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("快照读回失败（{e}）——本轮变化检测不可信，未轮转")),
+    };
     let changed = previous
         .as_deref()
         .map(|prev| monitor_clip(prev) != monitor_clip(fresh));
@@ -2589,18 +2597,28 @@ fn classify_tool_result(result: &str) -> ToolBindingClass {
     if result.starts_with('⛔') {
         return ToolBindingClass::DispatchRejected;
     }
-    // 超时特判扩面（script 绑定实测发现）：exec 工具的超时收尸 =
-    // `Ok("Command timed out …")`（loop_tools.rs `exec_output_passed` 单一
-    // 真相源的失败形态之二），**无错误前缀**——走不到下面的错误头分支，
-    // 会被误判 Done → 假 executed 凭条。含 "timed out" 即结果未知（命令
-    // 可能已被处理了一部分）；`Exit code:` 前缀 = 进程跑完退出非零（确定
-    // 性失败），输出含 "timed out" 字样也不误判（防线保留）。
-    if !result.starts_with("Exit code:") && result.contains("timed out") {
+    // prefix-less 超时收尸只认两族首词锚（exec 收尸 =
+    // `exec_output_passed` 单一真相源同款锚；script runner 不在
+    // tool_result_indicates_error 词表，单独锚）。BUG-20261225-020：
+    // 旧全文 contains 判据会把成功输出恰含 "timed out" 字样的数据文本
+    // （grep/read/web_fetch）误判 unknown。
+    // prefix-less 超时收尸只认两族首词锚（exec 收尸 =
+    // `exec_output_passed` 单一真相源同款锚；script runner 不在
+    // tool_result_indicates_error 词表，单独锚）。BUG-20261225-020：
+    // 旧全文 contains 判据会把成功输出恰含 "timed out" 字样的数据文本
+    // （grep/read/web_fetch）误判 unknown。
+    if result.starts_with("Command timed out") || result.starts_with("Script timed out") {
         return ToolBindingClass::UnknownOutcome;
     }
-    if nemesis_agent::turn_guard::tool_result_indicates_error(result)
-        || result.starts_with("Plan mode:")
-    {
+    let error_form = nemesis_agent::turn_guard::tool_result_indicates_error(result)
+        || result.starts_with("Plan mode:");
+    if error_form {
+        // 错误形态文本自身提及超时 = 结果未知（可能已部分执行，保留账
+        // 目）；`Exit code:` = 进程跑完的确定性失败，含 "timed out" 字样
+        // 不误判（防线保留）。
+        if !result.starts_with("Exit code:") && result.contains("timed out") {
+            return ToolBindingClass::UnknownOutcome;
+        }
         return ToolBindingClass::Failed;
     }
     ToolBindingClass::Done
