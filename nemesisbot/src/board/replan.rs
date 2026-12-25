@@ -896,6 +896,10 @@ async fn draft_project_level_replan(
 /// modify → add 三段执行，单动作失败 warn 继续、差异评论诚实记账）。
 /// 与 LLM 完全无关：`draft_replan_proposal` 起草后调用；单测直驱本函数
 /// 覆盖执行链。
+///
+/// `root`/`children` 是起草前快照（起草隔着分钟级 LLM）：过闸与执行前
+/// 按 id 回读现态——根单已终态不执行；子单成员集仍取快照（不扩作用域），
+/// 已移出本单的剔除，状态以现态为准。
 fn autonomous_execute(
     deps: &BoardReviewDeps,
     root: &nemesis_board::Issue,
@@ -919,7 +923,26 @@ fn autonomous_execute(
         return Ok(());
     }
     let store = &deps.store;
-    let violations = evaluate_policy_gates(root, children, output, cfg);
+    // BUG-20261225-023：根单起草期间已落终态 = 计划前提失效，不执行任何动作。
+    if let Ok(live_root) = store.get_issue(root.id)
+        && live_root.status.is_terminal()
+    {
+        let skipped = vec![format!(
+            "根单已终态 {}（起草期间落定），计划未执行",
+            live_root.status.as_str()
+        )];
+        return record_execute_outcome(deps, root, version, trigger_source, &[], &[], 0, &skipped);
+    }
+    // BUG-20261225-023：子单按 id 回读现态再过闸/执行——成员集仍是快照
+    //（LLM 见过的单子，不扩作用域），已移出本单的剔除，回读失败留快照。
+    let live_children: Vec<nemesis_board::Issue> = children
+        .iter()
+        .filter_map(|c| match store.get_issue(c.id) {
+            Ok(live) => (live.parent_issue_id == Some(root.id)).then_some(live),
+            Err(_) => Some(c.clone()),
+        })
+        .collect();
+    let violations = evaluate_policy_gates(root, &live_children, output, cfg);
     if !violations.is_empty() {
         let msg = format!(
             "{BLOCKED_COMMENT_PREFIX}计划 v{version} 未执行。被以下约束拒绝：\n- {}\n\n\
@@ -968,14 +991,19 @@ fn autonomous_execute(
     let mut cancelled: Vec<String> = Vec::new();
     let mut modified: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
+    let mut cancel_seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
     for a in &output.actions {
         if a.op != Some(nemesis_board::replan::ReplanOp::Cancel) {
             continue;
         }
-        let Some(child) = children.iter().find(|c| c.number == a.number.trim()) else {
+        let Some(child) = live_children.iter().find(|c| c.number == a.number.trim()) else {
             skipped.push(format!("取消 {}（编号不在直接子单集合）", a.number.trim()));
             continue;
         };
+        if !cancel_seen.insert(child.id) {
+            skipped.push(format!("{}（计划内重复取消动作，已合并）", child.number));
+            continue;
+        }
         if child.status.is_terminal() {
             skipped.push(format!(
                 "{}（已终态 {}）",
@@ -983,21 +1011,6 @@ fn autonomous_execute(
                 child.status.as_str()
             ));
             continue;
-        }
-        // BUG-20261118-173：取消通知评论写失败不再静默（惯例对齐）。
-        if let Err(e) = store.add_comment(nemesis_board::NewComment {
-            issue_id: child.id,
-            author: replan_actor(),
-            content: format!(
-                "🔁 重规划取消（计划 v{version}）：{}\n证据：{}",
-                a.reason.trim(),
-                a.evidence.trim()
-            ),
-            parent_id: None,
-            ctype: nemesis_board::CommentType::System,
-        }) {
-            warn!(issue = %child.number,
-                "[BoardReplan] 重规划取消通知评论落库失败：{e}（取消流程照常）");
         }
         // 在途派发连带取消（竞态守卫赢才动派发行 + 下行 task_cancel）。
         if let Ok(Some(d)) = store.get_active_dispatch(child.id) {
@@ -1018,6 +1031,22 @@ fn autonomous_execute(
         match store.transition_issue(child.id, nemesis_board::IssueStatus::Cancelled, &actor) {
             Ok(_) => {
                 cancelled.push(child.number.clone());
+                // BUG-20261225-023：通知评论转移成功后才落（评论恒为事实）；
+                // BUG-20261118-173：写失败不再静默（惯例对齐）。
+                if let Err(e) = store.add_comment(nemesis_board::NewComment {
+                    issue_id: child.id,
+                    author: replan_actor(),
+                    content: format!(
+                        "🔁 重规划取消（计划 v{version}）：{}\n证据：{}",
+                        a.reason.trim(),
+                        a.evidence.trim()
+                    ),
+                    parent_id: None,
+                    ctype: nemesis_board::CommentType::System,
+                }) {
+                    warn!(issue = %child.number,
+                        "[BoardReplan] 重规划取消通知评论落库失败：{e}（取消流程照常）");
+                }
                 // 落定联动单一出口（父单 sync + 级联阻塞 + 项目收口 notify）。
                 nemesis_web::handlers::board::on_issue_settled(
                     store,
@@ -1036,10 +1065,19 @@ fn autonomous_execute(
         if a.op != Some(nemesis_board::replan::ReplanOp::Modify) {
             continue;
         }
-        let Some(child) = children.iter().find(|c| c.number == a.number.trim()) else {
+        let Some(child) = live_children.iter().find(|c| c.number == a.number.trim()) else {
             skipped.push(format!("修改 {}（编号不在直接子单集合）", a.number.trim()));
             continue;
         };
+        // BUG-20261225-023：终态子单一律不修改（纪律 1 的执行体兜底）。
+        if child.status.is_terminal() {
+            skipped.push(format!(
+                "{}（已终态 {}，不修改）",
+                child.number,
+                child.status.as_str()
+            ));
+            continue;
+        }
         let title = non_empty(&a.title);
         let description = non_empty(&a.description);
         let acceptance_criteria = non_empty(&a.acceptance_criteria);
@@ -1056,7 +1094,12 @@ fn autonomous_execute(
             },
             &actor,
         ) {
-            Ok(_) => modified.push(child.number.clone()),
+            Ok(_) => {
+                // 同一子单的多个 modify 动作字段合并落库，修改段只记一次。
+                if !modified.contains(&child.number) {
+                    modified.push(child.number.clone());
+                }
+            }
             Err(e) => {
                 skipped.push(format!("{}（修改失败：{e}）", child.number));
                 warn!("[BoardReplan] {} 修改失败（跳过）：{e}", child.number);
@@ -1110,9 +1153,32 @@ fn autonomous_execute(
         }
     }
 
-    // ---- 差异评论（每次重估追加「计划 vN 执行差异」）----
+    record_execute_outcome(
+        deps,
+        root,
+        version,
+        trigger_source,
+        &cancelled,
+        &modified,
+        if added_ok { add_count } else { 0 },
+        &skipped,
+    )
+}
+
+/// 执行差异评论 + `replan_execute` 审计漏斗（每次重估追加「计划 vN 执行
+/// 差异」，诚实记账；`added` = 实际落库发波的新增条数）。
+fn record_execute_outcome(
+    deps: &BoardReviewDeps,
+    root: &nemesis_board::Issue,
+    version: u64,
+    trigger_source: &str,
+    cancelled: &[String],
+    modified: &[String],
+    added: usize,
+    skipped: &[String],
+) -> Result<(), String> {
     let mut diff = format!("🔁 重规划执行差异（计划 v{version}，{trigger_source}）：\n");
-    if cancelled.is_empty() && modified.is_empty() && !added_ok && skipped.is_empty() {
+    if cancelled.is_empty() && modified.is_empty() && added == 0 && skipped.is_empty() {
         diff.push_str("\n（无实际改动——建议为空或全部动作跳过）\n");
     } else {
         if !cancelled.is_empty() {
@@ -1121,16 +1187,14 @@ fn autonomous_execute(
         if !modified.is_empty() {
             diff.push_str(&format!("\n- 修改：{}\n", modified.join("、")));
         }
-        if added_ok {
-            diff.push_str(&format!(
-                "\n- 新增子单：{add_count} 条（已按依赖落库发波）\n"
-            ));
+        if added > 0 {
+            diff.push_str(&format!("\n- 新增子单：{added} 条（已按依赖落库发波）\n"));
         }
         if !skipped.is_empty() {
             diff.push_str(&format!("\n- 跳过/失败：{}\n", skipped.join("、")));
         }
     }
-    store.add_comment(nemesis_board::NewComment {
+    deps.store.add_comment(nemesis_board::NewComment {
         issue_id: root.id,
         author: replan_actor(),
         content: diff,
@@ -1146,7 +1210,7 @@ fn autonomous_execute(
             "version": version,
             "cancelled": cancelled,
             "modified": modified,
-            "added": if added_ok { add_count } else { 0 },
+            "added": added,
             "skipped": skipped,
         }),
     );
@@ -1155,7 +1219,7 @@ fn autonomous_execute(
         root.number,
         cancelled.len(),
         modified.len(),
-        if added_ok { add_count } else { 0 }
+        added
     );
     Ok(())
 }
@@ -1176,7 +1240,8 @@ fn non_empty(s: &str) -> Option<String> {
 /// - **闸 C**：cancel/modify 的 number 必须能解析为根单的直接子单
 ///   （cancel 目标已终态不算违反——执行时按 no-op 跳过）。
 ///
-/// 任一违反 → 全部拒绝，不部分执行（宁可停不可闯）。
+/// 任一违反 → 全部拒绝，不部分执行（宁可停不可闯）。终态与归属按执行
+/// 入口回读的现态判（`children` 已按 id 刷新）。
 fn evaluate_policy_gates(
     root: &nemesis_board::Issue,
     children: &[nemesis_board::Issue],

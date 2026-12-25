@@ -935,6 +935,246 @@ async fn agt_execute_plan_chain_ac_draft_failure_does_not_block() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// BUG-20261225-024 夹具：planner 调用瞬间把父单转移终态——确定性复现
+/// 「拆解窗口内父单被人工取消/验收」竞态（快照 Backlog，库态在 LLM 期间
+/// 分叉）。planner 形态回合法计划 JSON；起草形态回固定文本（修复后不应
+/// 到达——到达即 AC 被改写的直接证据）。转移幂等：已终态再转被状态机
+/// 拒绝，忽略结果。
+struct AgtSettleDuringPlannerProvider {
+    store: Arc<BoardStore>,
+    parent_id: i64,
+    to: IssueStatus,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for AgtSettleDuringPlannerProvider {
+    async fn chat(
+        &self,
+        _: &str,
+        messages: Vec<LlmMessage>,
+        _: Option<nemesis_agent::types::ChatOptions>,
+        _: Vec<nemesis_agent::types::ToolDefinition>,
+    ) -> Result<LlmResponse, String> {
+        let drafting = messages
+            .iter()
+            .rfind(|m| {
+                m.role == "user" && !m.content.contains("# Current Time / Environment snapshot")
+            })
+            .map(|m| m.content.contains("起草"))
+            .unwrap_or(false);
+        if !drafting {
+            let _ = self
+                .store
+                .transition_issue(self.parent_id, self.to, &Actor::system("board"));
+        }
+        let content = if drafting {
+            "- 草稿不应到达".to_string()
+        } else {
+            AGT_PLAN_JSON.to_string()
+        };
+        Ok(LlmResponse {
+            finish_reason: None,
+            escalated_to: None,
+            content,
+            tool_calls: Vec::new(),
+            finished: true,
+            reasoning_content: None,
+            usage: None,
+            raw_request_body: None,
+            raw_response_body: None,
+        })
+    }
+}
+
+/// BUG-20261225-024：拆解窗口内父单被人工取消（快照 Backlog → 现态
+/// Cancelled）——链回读现态整链放弃：不写父单 AC、不发「拆解完成」、
+/// 不落预览缓存、不建子单，作废留痕。
+#[tokio::test]
+async fn agt_execute_discards_when_parent_cancelled_during_planning() {
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("agt-parent-cancel-window");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = test_store(&dir);
+    let hub = EventHub::new();
+    let mut parent = store
+        .create_issue(NewIssue {
+            title: "拆解窗口父单".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    parent.acceptance_criteria = None;
+    let al = Arc::new(AgentLoop::new(
+        Box::new(AgtSettleDuringPlannerProvider {
+            store: store.clone(),
+            parent_id: parent.id,
+            to: IssueStatus::Cancelled,
+        }),
+        AgentConfig::default(),
+    ));
+    let out = execute_plan_chain(
+        &store,
+        None,
+        al,
+        parent.clone(),
+        Actor::admin("agt"),
+        "agt-psettle-manual",
+        None,
+        Some(&hub),
+        1,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["status"], serde_json::json!("parent_settled"), "{out}");
+    let live = store.get_issue(parent.id).unwrap();
+    assert_ne!(
+        live.acceptance_criteria.as_deref(),
+        Some("- 草稿不应到达"),
+        "终态父单 AC 不得被起草改写"
+    );
+    let comments = store.list_comments(parent.id).unwrap();
+    assert!(
+        comments.iter().any(|c| c.content.contains("拆解作废")),
+        "作废留痕: {comments:?}"
+    );
+    assert!(
+        !comments
+            .iter()
+            .any(|c| c.content.contains("planner 拆解完成")),
+        "终态父单不发「拆解完成」: {comments:?}"
+    );
+    assert!(
+        !comments.iter().any(|c| c.content.contains("自动起草")),
+        "终态父单不起草 AC: {comments:?}"
+    );
+    assert!(
+        PLAN_CACHE.lock().values().all(|p| p.issue_id != parent.id),
+        "预览不得落缓存"
+    );
+    assert!(
+        store.list_children(parent.id).unwrap().is_empty(),
+        "终态父单不得落子单"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// BUG-20261225-024 发起闸：父单已终态（快照时刻即终态——重拆/恢复重拉
+/// 同样命中）不发起拆解：诚实 Err，不发「已开始拆解」评论、零子单。
+#[tokio::test]
+async fn agt_execute_refuses_when_parent_already_terminal() {
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("agt-parent-cancel-entry");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = test_store(&dir);
+    let hub = EventHub::new();
+    let parent = store
+        .create_issue(NewIssue {
+            title: "发起前已取消父单".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .transition_issue(parent.id, IssueStatus::Cancelled, &Actor::admin("agt"))
+        .unwrap();
+    let al = Arc::new(AgentLoop::new(
+        Box::new(AgtGoodPlannerProvider),
+        AgentConfig::default(),
+    ));
+    let out = execute_plan_chain(
+        &store,
+        None,
+        al,
+        parent.clone(),
+        Actor::admin("agt"),
+        "agt-psettle-entry",
+        None,
+        Some(&hub),
+        1,
+        None,
+        None,
+    )
+    .await;
+    let err = out.expect_err("终态父单不得发起拆解");
+    assert!(err.contains("终态"), "发起闸诚实拒绝: {err}");
+    let comments = store.list_comments(parent.id).unwrap();
+    assert!(
+        !comments
+            .iter()
+            .any(|c| c.content.contains("已开始自动拆解") || c.content.contains("拆解完成")),
+        "发起闸先行：无拆解评论: {comments:?}"
+    );
+    assert!(
+        store.list_children(parent.id).unwrap().is_empty(),
+        "终态父单不得落子单"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// BUG-20261225-024 自动发车臂：拆解窗口内父单被取消 → 不发车不落子单
+///（此前形态 = 子单落到 cancelled 父单下成死单；done 父单更是直接派发）。
+#[tokio::test]
+async fn agt_auto_confirm_refuses_children_under_cancelled_parent() {
+    let _serial = PLAN_TEST_LOCK.lock().await;
+    clear_plan_globals();
+    let dir = unique_dir("agt-parent-cancel-auto");
+    std::fs::create_dir_all(&dir).unwrap();
+    let home = unique_dir("agt-parent-cancel-auto-home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        r#"{"board":{"plan":{"auto_confirm":true}}}"#,
+    )
+    .unwrap();
+    let store = test_store(&dir);
+    let hub = EventHub::new();
+    let parent = store
+        .create_issue(NewIssue {
+            title: "自动发车窗口父单".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let al = Arc::new(AgentLoop::new(
+        Box::new(AgtSettleDuringPlannerProvider {
+            store: store.clone(),
+            parent_id: parent.id,
+            to: IssueStatus::Cancelled,
+        }),
+        AgentConfig::default(),
+    ));
+    let out = execute_plan_chain(
+        &store,
+        None,
+        al,
+        parent.clone(),
+        Actor::admin("agt"),
+        "agt-psettle-auto",
+        Some(&home),
+        Some(&hub),
+        1,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["status"], serde_json::json!("parent_settled"), "{out}");
+    assert!(
+        store.list_children(parent.id).unwrap().is_empty(),
+        "终态父单下不得自动落子单发车"
+    );
+    let comments = store.list_comments(parent.id).unwrap();
+    assert!(
+        !comments
+            .iter()
+            .any(|c| c.content.contains("auto_confirm 已开启")),
+        "终态父单不发车留痕: {comments:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// prompt 带节点画像（tags「—」/空 caps 与非空两态都渲染）→ planned +
 /// planner done 收尾。
 #[tokio::test]

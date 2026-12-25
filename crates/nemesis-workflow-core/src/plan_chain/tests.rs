@@ -256,6 +256,70 @@ fn confirm_plan_dependency_failure_leaves_parent_trace_and_errors() {
     let _ = std::fs::remove_dir_all(db.parent().expect("db parent"));
 }
 
+/// BUG-20261225-024：确认/落库前按现态回读父单——终态父单（cancelled/
+/// done）拒发，零子单落库（预览从生成到确认隔着人工窗口，父单可能已
+/// 落定；dispatch 父单存活闸只拦 Cancelled 的派发，拦不住落库）。非终态
+///（blocked）照常确认（对照臂；空候选 = 派发波自然停车，既有语义）。
+#[test]
+fn confirm_plan_refuses_terminal_parent_by_live_read() {
+    // cancelled 臂
+    let (store, parent, db) = open_fault_store("confirm-cancelled-parent");
+    store
+        .transition_issue(
+            parent.id,
+            nemesis_board::IssueStatus::Cancelled,
+            &nemesis_board::Actor::system("t"),
+        )
+        .expect("cancel parent");
+    let err = run_confirm(&store, &parent, vec![fault_sub("甲")]).unwrap_err();
+    assert!(err.contains("终态"), "诚实拒发: {err}");
+    assert!(
+        store
+            .list_children(parent.id)
+            .expect("list children")
+            .is_empty(),
+        "终态父单零子单"
+    );
+    let _ = std::fs::remove_dir_all(db.parent().expect("db parent"));
+
+    // done 臂
+    let (store, parent, db) = open_fault_store("confirm-done-parent");
+    store
+        .transition_issue(
+            parent.id,
+            nemesis_board::IssueStatus::Done,
+            &nemesis_board::Actor::system("t"),
+        )
+        .expect("done parent");
+    let err = run_confirm(&store, &parent, vec![fault_sub("甲")]).unwrap_err();
+    assert!(err.contains("终态"), "done 父单同样拒发: {err}");
+    assert!(
+        store
+            .list_children(parent.id)
+            .expect("list children")
+            .is_empty(),
+        "done 父单零子单"
+    );
+    let _ = std::fs::remove_dir_all(db.parent().expect("db parent"));
+
+    // 对照臂：blocked（非终态）照常确认落库
+    let (store, parent, db) = open_fault_store("confirm-blocked-parent-ok");
+    store
+        .transition_issue(
+            parent.id,
+            nemesis_board::IssueStatus::Blocked,
+            &nemesis_board::Actor::system("t"),
+        )
+        .expect("block parent");
+    let out = run_confirm(&store, &parent, vec![fault_sub("甲")]).expect("非终态父单照常确认");
+    assert_eq!(
+        out["created"].as_array().expect("created 数组").len(),
+        1,
+        "非终态父单照常落库: {out}"
+    );
+    let _ = std::fs::remove_dir_all(db.parent().expect("db parent"));
+}
+
 #[test]
 fn confirm_plan_tail_view_failure_degrades_instead_of_reversing() {
     let (store, parent, db) = open_fault_store("tail-view-fault");
