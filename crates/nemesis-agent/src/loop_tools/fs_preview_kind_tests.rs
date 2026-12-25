@@ -449,3 +449,275 @@ fn preview_delete_dir_skips_symlink_entries() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+/// 恰在帽上（1000）必须放行——帽闸是 `>` 不是 `>=`。此钉防「off-by-one
+/// 收紧」变异（R6528 纪律：守卫边界必须钉死，超帽钉只锁住越限侧）。
+#[tokio::test]
+async fn execute_delete_dir_at_cap_deletes() {
+    let root = temp_root("ddircapok");
+    let tool = DeleteDirTool::with_boundary(Arc::new(boundary(&root)));
+    let dir = root.join("exact");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..1000 {
+        fs::write(dir.join(format!("f{i:04}.txt")), "x").unwrap();
+    }
+    let args = format!(
+        r#"{{"path":"{}"}}"#,
+        dir.display().to_string().replace('\\', "/")
+    );
+    tool.execute(
+        &args,
+        &RequestContext::new("web", "chat", "u", "agent:prevkind"),
+    )
+    .await
+    .unwrap();
+    assert!(!dir.exists(), "at-cap dir must delete");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 超帽 preview 必空（execute 必拒，无基线可预览）——039 mirror 纪律的
+/// 枚举臂补钉（BUG-20261225-013；008 首版只钉了 execute 侧拒绝面）。
+#[test]
+fn preview_delete_dir_over_cap_is_empty() {
+    let root = temp_root("ddircappv");
+    let tool = DeleteDirTool::with_boundary(Arc::new(boundary(&root)));
+    let dir = root.join("big");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..1001 {
+        fs::write(dir.join(format!("f{i:04}.txt")), "x").unwrap();
+    }
+    let fcs = tool.preview_all(r#"{"path":"big"}"#);
+    assert!(
+        fcs.is_empty(),
+        "over-cap dir must not preview, got {} declarations",
+        fcs.len()
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 总字节超快照预算：诚实拒绝且目录保留——数帽 1000 远未到，证明两道闸
+/// 独立（BUG-20261225-014）。O(N²) 全量克隆持久化的快照体量必须被框住。
+#[tokio::test]
+async fn execute_delete_dir_over_budget_refuses_and_keeps_dir() {
+    let root = temp_root("ddirbud");
+    let tool = DeleteDirTool::with_boundary(Arc::new(boundary(&root)));
+    let dir = root.join("heavy");
+    fs::create_dir_all(&dir).unwrap();
+    // 预算常量 32MiB：单文件 33MiB 越限。
+    let blob = vec![0u8; 33 * 1024 * 1024];
+    fs::write(dir.join("blob.bin"), &blob).unwrap();
+    drop(blob);
+    let args = format!(
+        r#"{{"path":"{}"}}"#,
+        dir.display().to_string().replace('\\', "/")
+    );
+    let err = tool
+        .execute(
+            &args,
+            &RequestContext::new("web", "chat", "u", "agent:prevkind"),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("snapshot budget"),
+        "refusal must be honest, err={err}"
+    );
+    assert!(dir.exists(), "over-budget dir must be kept");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// restrict 围栏契约钉（Windows junction 形态）：围栏把链接根解析成物理
+/// 目标（BUG-20261204-038「校验过的就是打开的」），删除作用在物理目录，
+/// 声明清单 = 物理文件（与实际删除集对称，rewind 恢复物理目标后悬空
+/// junction 自动恢复工作）；junction 本体存活。注意断言方向：早期版本
+/// 本钉误按「链接透明、只摘链接」断言，Windows 实跑当场红——restrict
+/// 契约是解析不是透明，见 docs/BUG_FIX/BUG-20261225-013。
+#[cfg(windows)]
+#[tokio::test]
+async fn delete_dir_root_junction_resolves_to_physical_target_under_restrict() {
+    let root = temp_root("ddirjnct");
+    let tool = DeleteDirTool::with_boundary(Arc::new(boundary(&root)));
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("kept.txt"), "kept").unwrap();
+    let link = root.join("jlink");
+    let out = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .output()
+        .expect("spawn mklink");
+    assert!(
+        out.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let fcs = tool.preview_all(r#"{"path":"jlink"}"#);
+    assert_eq!(
+        fcs.len(),
+        1,
+        "restrict fence resolves link root to physical target; declarations \
+         must enumerate physical files, got {:?}",
+        fcs
+    );
+    assert_eq!(
+        fcs[0].path,
+        nemesis_path::paths::canonicalize_for_compare(&target.join("kept.txt"))
+            .to_string_lossy()
+            .to_string(),
+        "declaration path must be the physical target file (canonicalized \
+         form — temp env 可能是 8.3 短名，围栏归一成长名)"
+    );
+
+    let args = format!(
+        r#"{{"path":"{}"}}"#,
+        root.join("jlink").display().to_string().replace('\\', "/")
+    );
+    tool.execute(
+        &args,
+        &RequestContext::new("web", "chat", "u", "agent:prevkind"),
+    )
+    .await
+    .unwrap();
+    assert!(!target.exists(), "physical target dir must be removed");
+    assert!(
+        fs::symlink_metadata(&link).is_ok(),
+        "junction entry itself survives (dangling after target removal)"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 无边界（baseline）形态契约钉（Windows junction）：无围栏解析，链接根
+/// 直通枚举——fs.rs 根链接检查把声明集对齐到实际删除集：remove_dir_all
+/// 对链接根只摘链接本体（std ≥1.59 加固），声明必须为空，目标目录原样
+/// 存活（BUG-20261225-013）。junction 经 std is_symlink/meta_is_link 命中。
+#[cfg(windows)]
+#[tokio::test]
+async fn delete_dir_root_junction_no_boundary_declares_nothing_removes_link_only() {
+    let root = temp_root("ddirjnctnb");
+    let tool = DeleteDirTool::default();
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("kept.txt"), "kept").unwrap();
+    let link = root.join("jlink");
+    let out = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .output()
+        .expect("spawn mklink");
+    assert!(
+        out.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let args = format!(
+        r#"{{"path":"{}"}}"#,
+        link.display().to_string().replace('\\', "/")
+    );
+    let fcs = tool.preview_all(&args);
+    assert!(
+        fcs.is_empty(),
+        "link root must declare nothing (removal set = link only), got {:?}",
+        fcs
+    );
+    tool.execute(
+        &args,
+        &RequestContext::new("web", "chat", "u", "agent:prevkind"),
+    )
+    .await
+    .unwrap();
+    assert!(fs::symlink_metadata(&link).is_err(), "link itself removed");
+    assert!(target.exists(), "junction target dir must survive");
+    assert_eq!(
+        fs::read_to_string(target.join("kept.txt")).unwrap(),
+        "kept",
+        "junction target content must survive"
+    );
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&target);
+}
+
+/// 同上契约的 Unix 符号链接孪生钉：meta_is_link 的 cfg(unix) 分支
+/// （FileType::is_symlink）在根位与 cfg(windows) reparse 分支同逻辑，
+/// Linux CI 夜全量借此钉覆盖。
+#[cfg(unix)]
+#[tokio::test]
+async fn delete_dir_root_symlink_no_boundary_declares_nothing_removes_link_only() {
+    use std::os::unix::fs::symlink;
+    let root = temp_root("ddirrootnb");
+    let tool = DeleteDirTool::default();
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("kept.txt"), "kept").unwrap();
+    let link = root.join("slink");
+    symlink(&target, &link).unwrap();
+
+    let args = format!(
+        r#"{{"path":"{}"}}"#,
+        link.display().to_string().replace('\\', "/")
+    );
+    let fcs = tool.preview_all(&args);
+    assert!(
+        fcs.is_empty(),
+        "link root must declare nothing (removal set = link only), got {:?}",
+        fcs
+    );
+    tool.execute(
+        &args,
+        &RequestContext::new("web", "chat", "u", "agent:prevkind"),
+    )
+    .await
+    .unwrap();
+    assert!(fs::symlink_metadata(&link).is_err(), "link itself removed");
+    assert!(target.exists(), "symlink target dir must survive");
+    assert_eq!(
+        fs::read_to_string(target.join("kept.txt")).unwrap(),
+        "kept",
+        "symlink target content must survive"
+    );
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&target);
+}
+
+/// 子树读取失败（chmod 000）→ fail-closed 拒绝整删且目录保留——旧代码
+/// `continue` 静默跳过 = locked 子树整体未声明删除（BUG-20261225-013 案
+/// 发现场）。root 容器跑测试时 chmod 拦不住 → 诚实跳过本钉而非假绿。
+#[cfg(unix)]
+#[tokio::test]
+async fn execute_delete_dir_unreadable_subtree_refuses_and_keeps_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_root("ddirunread");
+    let tool = DeleteDirTool::with_boundary(Arc::new(boundary(&root)));
+    let dir = root.join("tree");
+    let locked = dir.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(dir.join("a.txt"), "x").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        // 特权环境（chmod 000 无效）：恢复权限后诚实跳过。
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+    let args = format!(
+        r#"{{"path":"{}"}}"#,
+        dir.display().to_string().replace('\\', "/")
+    );
+    let err = tool
+        .execute(
+            &args,
+            &RequestContext::new("web", "chat", "u", "agent:prevkind"),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("could not be fully enumerated"),
+        "refusal must be honest, err={err}"
+    );
+    assert!(dir.exists(), "unreadable-subtree dir must be kept");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
