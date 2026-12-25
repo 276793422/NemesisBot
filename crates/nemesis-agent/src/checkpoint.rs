@@ -2681,10 +2681,20 @@ impl CheckpointStore {
     /// 不可定 → `raw:<字符串归一形态>`。声明侧与查询侧同函数归一，形态差
     /// 异（绝对 vs 相对、分隔符、`\\?\`）不再造成索引漏匹配。pub(crate)：
     /// turn 投影（drain_turn_file_changes 的去重键）与冲突预检收集键共用。
+    ///
+    /// BUG-20261225-007：Windows 卷大小写不敏感，大小写变体声明是同一
+    /// 文件——键必须折叠，否则第二变体 mid-turn 内容冒充第二份基线（047
+    /// 同族，restore 后写覆盖先写）。仅折叠 identity 键，`repo_relative_path`
+    /// 原值不动（IO/树接口要真实大小写）。POSIX 大小写敏感，不折叠。
     pub(crate) fn comparable_path_form(&self, p: &str) -> String {
-        match self.repo_relative_path(p) {
+        let key = match self.repo_relative_path(p) {
             Some(rel) => format!("rel:{rel}"),
             None => format!("raw:{}", Self::norm_path_form(p)),
+        };
+        if cfg!(windows) {
+            key.to_lowercase()
+        } else {
+            key
         }
     }
 
