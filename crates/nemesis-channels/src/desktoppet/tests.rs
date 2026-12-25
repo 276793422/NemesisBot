@@ -145,11 +145,17 @@ struct TestSetup {
 
 impl TestSetup {
     async fn new(port: u16) -> Self {
+        Self::new_with_capacity(port, 16).await
+    }
+
+    /// 指定总线容量（回放突发类用例需要容量 ≥ 回放帧数——广播满即 Lagged；
+    /// 生产入站容量 1024）
+    async fn new_with_capacity(port: u16, bus_capacity: usize) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let port_file = dir.path().join("desktop-pet.port");
         std::fs::write(&port_file, port.to_string()).expect("write port file");
 
-        let (bus_tx, bus_rx) = tokio::sync::broadcast::channel(16);
+        let (bus_tx, bus_rx) = tokio::sync::broadcast::channel(bus_capacity);
         let channel = std::sync::Arc::new(
             DesktoppetChannel::new(
                 DesktoppetConfig {
@@ -482,4 +488,129 @@ async fn handshake_tolerates_leading_event_frame_before_ack() {
         .expect("no inbound within timeout")
         .expect("bus closed");
     assert_eq!(inbound.content, "早");
+}
+
+#[tokio::test]
+async fn handshake_window_chat_event_is_replayed_not_dropped() {
+    // BUG-20261226-004：握手窗口内的对话事件在 007 修复后仍被整行丢弃
+    // （007 只保连接、帧本身照旧扔掉=丢对话上行）。窗口内 chat 上行必须
+    // 缓冲并在握手成功后回放。
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let mut setup = TestSetup::new(port).await;
+
+    let (stream, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .expect("accept timeout")
+        .expect("accept failed");
+    let mut stream = stream;
+    {
+        let mut hs_reader = BufReader::new(&mut stream);
+        let (raw, trunc) = tokio::time::timeout(WAIT, read_line_capped(&mut hs_reader, 64 * 1024))
+            .await
+            .expect("hello read timeout")
+            .expect("hello read eof")
+            .expect("hello read error");
+        assert!(!trunc, "hello line truncated");
+        let hello = String::from_utf8_lossy(&raw).into_owned();
+        assert!(
+            hello.contains("\"hello\":\"channel\""),
+            "handshake must be hello:channel, got: {hello}"
+        );
+    }
+    // 握手窗口内：对话事件先到、ack 后到（用户抢在握手应答前发消息）
+    stream
+        .write_all(b"{\"event\":\"chat\",\"text\":\"\xE6\x97\xA9\",\"seq\":1}\n")
+        .await
+        .expect("window chat write failed");
+    stream
+        .write_all(b"{\"ok\":true}\n")
+        .await
+        .expect("ack write failed");
+    let (_pet_r, mut pet_w) = stream.into_split();
+
+    setup.wait_connected().await;
+
+    // 窗口内的消息必须出现在总线（回放），且是总线首条
+    let inbound = tokio::time::timeout(WAIT, setup.bus_rx.recv())
+        .await
+        .expect("no inbound within timeout")
+        .expect("bus closed");
+    assert_eq!(inbound.content, "早");
+
+    // 回放后连接照常：新消息不重不漏
+    pet_w
+        .write_all(b"{\"event\":\"chat\",\"text\":\"\xE6\x96\xB0\",\"seq\":2}\n")
+        .await
+        .expect("post-handshake write");
+    let inbound = tokio::time::timeout(WAIT, setup.bus_rx.recv())
+        .await
+        .expect("no inbound within timeout")
+        .expect("bus closed");
+    assert_eq!(inbound.content, "新");
+}
+
+#[tokio::test]
+async fn handshake_window_event_buffer_cap_drops_beyond_32() {
+    // BUG-20261226-004 缓冲帽：窗口内超过 32 帧丢弃超帽帧（握手异常时
+    // 无界缓冲防线），帽内帧保序回放、帽后新帧照常。夹具默认容量 16 < 回放
+    // 帽，本用例显式配 64（生产入站容量 1024）。
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let mut setup = TestSetup::new_with_capacity(port, 64).await;
+
+    let (stream, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .expect("accept timeout")
+        .expect("accept failed");
+    let mut stream = stream;
+    {
+        let mut hs_reader = BufReader::new(&mut stream);
+        let (_raw, trunc) = tokio::time::timeout(WAIT, read_line_capped(&mut hs_reader, 64 * 1024))
+            .await
+            .expect("hello read timeout")
+            .expect("hello read eof")
+            .expect("hello read error");
+        assert!(!trunc, "hello line truncated");
+    }
+    // 40 帧对话事件 + ack（前 32 帧应回放，第 33-40 帧落帽丢弃）
+    for i in 1..=40 {
+        stream
+            .write_all(format!("{{\"event\":\"chat\",\"text\":\"t{i}\",\"seq\":{i}}}\n").as_bytes())
+            .await
+            .expect("window chat write failed");
+    }
+    stream
+        .write_all(b"{\"ok\":true}\n")
+        .await
+        .expect("ack write failed");
+    let (_pet_r, mut pet_w) = stream.into_split();
+
+    setup.wait_connected().await;
+
+    // 帽内 32 帧按序回放
+    for i in 1..=32 {
+        let inbound = tokio::time::timeout(WAIT, setup.bus_rx.recv())
+            .await
+            .expect("no inbound within timeout")
+            .expect("bus closed");
+        assert_eq!(
+            inbound.content,
+            format!("t{i}"),
+            "replay order broken at {i}"
+        );
+    }
+    // 帽后新帧照常进来
+    pet_w
+        .write_all(b"{\"event\":\"chat\",\"text\":\"t41\",\"seq\":41}\n")
+        .await
+        .expect("post-handshake write");
+    let inbound = tokio::time::timeout(WAIT, setup.bus_rx.recv())
+        .await
+        .expect("no inbound within timeout")
+        .expect("bus closed");
+    assert_eq!(inbound.content, "t41");
+    // 超帽帧（t33-t40）不得出现：静默窗内总线无更多消息
+    let extra = tokio::time::timeout(QUIET, setup.bus_rx.recv()).await;
+    assert!(extra.is_err(), "dropped frames must not surface: {extra:?}");
 }

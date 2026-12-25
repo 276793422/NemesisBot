@@ -92,8 +92,9 @@ struct WsCtx {
     /// 自然断开，随后的 start() 再起第二条会话 → 双会话重复入站。
     running: Arc<parking_lot::RwLock<bool>>,
     /// users/me 身份补试用（BUG-20261221-049）：重连循环每轮对空身份补试
-    /// 一次校验——start() 的一次瞬时失败（网络抖动/5xx）曾让身份永久为空，
-    /// posted 事件全量 fail-closed 丢弃（通道假活）。
+    /// （失败按退避重试且不建会话，BUG-20261226-003）——start() 的一次瞬时
+    /// 失败（网络抖动/5xx）曾让身份永久为空，posted 事件全量 fail-closed
+    /// 丢弃（通道假活）。
     http: reqwest::Client,
     base_url: String,
 }
@@ -379,7 +380,8 @@ impl MattermostChannel {
                 // BUG-20261221-049：users/me 启动期一次瞬时失败会让 bot 身份
                 // 永久为空（生产写入点只有 start() 成功臂），posted 事件全量
                 // fail-closed 丢弃——通道 running 但入站永久聋。重连循环每轮
-                // 对空身份补试一次校验，成功即解除聋态；已有身份零开销跳过。
+                // 对空身份补试，成功即解除聋态，失败按退避重试且不建会话
+                // （BUG-20261226-003）；已有身份零开销跳过。
                 if ctx.bot_user_id.read().is_empty() {
                     match MattermostChannel::fetch_bot_identity(
                         &ctx.http,
@@ -396,9 +398,13 @@ impl MattermostChannel {
                             );
                         }
                         Err(e) => {
+                            // BUG-20261226-003：补试失败按退避重试，身份未知不建会话
                             warn!(
-                                "[MattermostChannel] bot 身份补试失败（posted 仍 fail-closed 丢弃）: {e}"
+                                "[MattermostChannel] bot 身份补试失败（身份未知不建会话），{backoff:?} 后重试: {e}"
                             );
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(MAX_BACKOFF);
+                            continue;
                         }
                     }
                 }

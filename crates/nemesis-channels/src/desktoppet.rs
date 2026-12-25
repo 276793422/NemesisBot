@@ -48,6 +48,11 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// 连接握手超时（loopback 本机连接，5s 已远超任何合法路径）
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// 握手窗口事件帧缓冲帽（BUG-20261226-004）：窗口内 chat 上行缓冲待握手
+/// 成功后回放；超帽丢弃防握手异常时无界缓冲。帽远低于生产入站总线容量
+/// （1024）——回放突发自身不致消费者 Lagged。
+const HANDSHAKE_EVENT_BUFFER_CAP: usize = 32;
+
 /// chat_show 应答等待超时：超时按已投递处理（**不重发**——重复
 /// chat_show 会让对话框出现双份回复），warn 留痕
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -250,13 +255,15 @@ impl DesktoppetChannel {
         // 握手：hello:"channel"（桌宠侧通道计数；不计租约、断开不触发
         // 控制台重拉）。应答形态 {"ok":true}，非 ok 视为握手失败。
         // 握手读写都在 split 之前完成（借 &mut stream 读，读完再拆两半）。
-        // 事件帧先到照常跳过（BUG-20261224-007：旧版桌宠把连接挂广播表
+        // 事件帧先到不丢连接（BUG-20261224-007：旧版桌宠把连接挂广播表
         // 早于写握手应答，握手窗口内的广播可能抢在 {"ok":true} 前成为首行，
-        // 不许把它当握手失败丢连接——丢了就丢掉桌面宠对话上行）。
+        // 不许把它当握手失败丢连接）；事件帧缓冲待握手成功后回放
+        // （BUG-20261226-004：007 只保连接、帧本身仍被丢弃=丢对话上行）。
         if let Err(e) = stream.write_all(b"{\"hello\":\"channel\"}\n").await {
             debug!(error = %e, "[DesktoppetChannel] handshake write failed");
             return;
         }
+        let mut buffered_events: Vec<String> = Vec::new();
         let ack = {
             let mut hs_reader = BufReader::new(&mut stream);
             let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
@@ -276,7 +283,14 @@ impl DesktoppetChannel {
                         let is_event = serde_json::from_str::<serde_json::Value>(&line)
                             .map(|v| v.get("event").is_some())
                             .unwrap_or(false);
-                        if !is_event {
+                        if is_event {
+                            // BUG-20261226-004：缓冲回放；超帽丢弃
+                            if buffered_events.len() < HANDSHAKE_EVENT_BUFFER_CAP {
+                                buffered_events.push(line);
+                            } else {
+                                debug!("[DesktoppetChannel] handshake event buffer full, dropping");
+                            }
+                        } else {
                             acked = Some(line);
                         }
                     }
@@ -300,6 +314,11 @@ impl DesktoppetChannel {
         let (reader, writer_half) = stream.into_split();
         let writer: SharedWriter = Arc::new(tokio::sync::Mutex::new(writer_half));
         *ctx.writer.lock() = Some(writer);
+        // BUG-20261226-004：握手窗口缓冲的事件帧按主循环同路径回放
+        // （先于主循环首读 = 顺序保证；握手失败臂不回放，缓冲随连接丢弃）
+        for line in &buffered_events {
+            Self::handle_line(ctx, line.trim());
+        }
         let mut reader = BufReader::new(reader);
 
         // 端口变更检测：连接期内每拍重读端口文件，值变了（≠ 本连接建立
