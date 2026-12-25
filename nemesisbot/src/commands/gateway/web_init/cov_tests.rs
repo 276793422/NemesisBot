@@ -65,6 +65,10 @@ async fn init_web_branch_matrix_via_assemble() {
         .expect("非 relay 必返 Some");
     // 模型解析失败降级臂：model_list 空 → resolution 回落默认（NullProvider）。
     assert!(!ctx.model_name.is_empty(), "降级也要有诚实模型名");
+    // 桌宠通道钉关（默认开=生产语义，2026-12-25 待机批）：本矩阵的主体是
+    // web/websocket 装配臂，desktoppet 进清单会污染变体 B（空列表）与
+    // C（websocket 单项）断言——默认开的覆盖归 services 全相测试。
+    ctx.cfg.channels.desktoppet.enabled = false;
     let cluster: ClusterWiring = init_cluster(&ctx).await.expect("cluster disabled 廉价路径");
 
     // 变体 A：基线（web on）。

@@ -173,12 +173,18 @@ impl BrowserSession {
 
         let mut cmd = tokio::process::Command::new(&executable);
         // F51a（2026-11-16 十二审收尾，cargo 挂死 20 分钟活体实证）：三流必须
-        // **全部**显式设置——stdin 缺省 inherit 时 std 的 Windows 句柄继承
-        // 限制（PROC_THREAD_ATTRIBUTE_HANDLE_LIST）失效，浏览器进程把上层
-        // 调用方的输出管道写端一并继承走：headless `run`/脚本驱动 agent 调
-        // host_browser 时，NDJSON stdout 管道因 Edge 持有写端永不 EOF，消费
-        // 方脚本挂死。stdin(null) + stdout(null) + stderr(日志文件) 三流全脱
-        // 后只传显式句柄（Playwright stdio:[ignore,ignore,pipe] 同款纪律）。
+        // **全部**显式设置——stdout 缺省 inherit 时，std 会把调用方 stdout 管道
+        // 的写端 duplicate 一份（inherit=TRUE）交给浏览器进程：headless `run`/
+        // 脚本驱动 agent 调 host_browser 时，NDJSON stdout 管道因 Edge 持有写
+        // 端永不 EOF，消费方脚本挂死。stdin(null) + stdout(null) + stderr(日志
+        // 文件) 三流全脱后浏览器 std 句柄不再是调用方管道（Playwright
+        // stdio:[ignore,ignore,pipe] 同款纪律）。
+        // ⚠ 口径修正（2026-12-26 句柄继承取证）：stable std 的 Command::spawn
+        // 从不构造 PROC_THREAD_ATTRIBUTE_HANDLE_LIST（属性列表接口 unstable），
+        // bInheritHandles=TRUE 下父进程全部可继承句柄照常被子进程继承——三流
+        // 全脱只解决「子进程 std 句柄占用调用方管道」，**不限制**其他可继承句
+        // 柄（如 mio 1.2.0 的可继承监听套接字，见 BUG 文档
+        // 2026-12-26_子进程继承网关监听套接字致幽灵端口）。
         cmd.args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

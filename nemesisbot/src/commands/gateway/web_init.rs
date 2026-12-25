@@ -1149,12 +1149,25 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
             } else {
                 None
             },
-            // 桌宠对话通道（2026-12-20）：端口文件路径直透（无凭据面；
-            // 空 = env > 临时目录默认，解析在通道侧与桌宠执行体同源）。
+            // 桌宠对话通道（2026-12-20；2026-12-25 属主绑定重定缺省）：
+            // port_file = 显式钉死值（可空——空 = 未钉死，env 显式在通道侧
+            // 仍生效）；default_port_file = 插件自有配置目录下的私有会合
+            // 文件——与壳拉起桌宠时写的端口文件同源派生（宿主 vtable 与此
+            // 共用 nemesis_plugin 派生函数，地址即身份：外来 gateway 拿不到
+            // 路径）。缺省形态由通道侧解析：私有优先 + 全局 temp 兜底
+            // （独立形态桌宠发现）。文件名真相源：shell executor::PORT_FILE_NAME
+            // / pet lib.rs 默认落点。
             #[cfg(feature = "channels-desktoppet")] // nemesis-channels 侧 feature 名：desktoppet
             desktoppet: if cfg.channels.desktoppet.enabled {
                 Some(nemesis_channels::desktoppet::DesktoppetConfig {
                     port_file: cfg.channels.desktoppet.port_file.clone(),
+                    default_port_file: nemesis_plugin::native_plugin_owned_config_dir(
+                        &crate::common::workspace_path(&home),
+                        "plugin_desktoppet",
+                    )
+                    .join("desktop-pet.port")
+                    .to_string_lossy()
+                    .into_owned(),
                 })
             } else {
                 None
@@ -1163,6 +1176,29 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
             // Default（None）——装配面按需扩展。
             ..Default::default()
         };
+
+        // 桌宠统一通道反连（2026-12-25 统一通道反连改造批 B1）：token 生成
+        // + 消费方注册表/枢纽/host vtable 调用器装配。反连配置文件
+        // desktop-pet.ws.json **不在此落盘**——此刻监听端口未知（WebServer
+        // bind 带端口走查，配置端口 ≠ 真实端口是常态路径），由 services.rs
+        // Step 17 bind 结果处以真实地址发布（pet_hub::publish_pet_link）；
+        // 壳经 env NEMESIS_PET_WS_CONNECT 指文件路径，pet 每次重连重读——
+        // gateway 重启后旧 pet 拿新 token 无缝重连。注册表必须先于 listener
+        // 就位（窗口期内连进来的 pet 不得撞空注册表）。gate 镜像桌面通道闸；
+        // 装配失败 = 桌宠反连不可用（warn 继续不炸 gateway——Sandboxie 同款
+        // 「gateway 不被可选件绑架」纪律），pet 侧 auth 诚实拒绝退避。
+        #[cfg(feature = "channels-desktoppet")]
+        if cfg.channels.desktoppet.enabled {
+            let workspace = crate::common::workspace_path(&home);
+            match crate::pet_hub::build_pet_link(&workspace, "plugin_desktoppet") {
+                Ok(components) => {
+                    crate::pet_hub::install_pet_link(&components, "plugin_desktoppet")
+                }
+                Err(e) => {
+                    warn!("[Gateway] 桌宠统一通道反连装配失败（桌宠通道降级为不可用）: {e}")
+                }
+            }
+        }
 
         // Initialize channels from config (registers them in the manager).
         let bus_inbound_sender = bus.inbound_sender();

@@ -163,6 +163,10 @@ impl GatewayProcess {
         for (k, v) in envs {
             cmd.env(k, v);
         }
+        // 桌宠通道隔离（channels.desktoppet 缺省开，2026-12-25）：UAT gateway
+        // 不得连上本机真实桌宠（上行广播各收一份/回复各写一份）。调用方已
+        // 显式指过该键的用例（私有端口文件的桌宠相关测试）照留不覆盖。
+        test_harness::isolate_desktop_pet_port_file(cmd.as_std_mut());
         let child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn {}", name))?;

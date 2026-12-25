@@ -2600,6 +2600,7 @@ fn ws_chat_auth_frame(index: &str, pwd: Option<&str>) -> crate::ws_auth::AuthFra
         token: None,
         workflow_chat: Some(index.to_string()),
         pwd: pwd.map(|p| p.to_string()),
+        role: None,
     }
 }
 

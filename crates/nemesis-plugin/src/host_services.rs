@@ -133,6 +133,29 @@ pub struct HostServices {
             out_value: *mut *mut c_char,
         ) -> i32,
     >,
+
+    // ---- 消费方请求投递（v5 尾插）----
+    /// 经宿主统一通道反连枢纽向消费方对端进程投递一行请求并等待回复（v5 尾插，
+    /// 2026-12-25 桌宠统一通道反连批 B1）。宿主把请求以信封
+    /// `{"reqId":N,"line":payload}` 写进该消费方反连连接的下行队列，对端进程的
+    /// 响应帧（`{"reqId":N,"reply"|"error"}`）兑现为返回值。
+    /// `plugin_name`：路由键——宿主按插件注册名校验路由到对应消费方枢纽
+    /// （未注册名 = -6，不跨消费方误路由）。`payload`：原样一行载荷（协议
+    /// 语义归插件与对端，宿主零解释）。`timeout_ms`：单超时（同时约束入队
+    /// 背压与响应等待）。
+    /// out_response：成功时宿主填回复行指针（调用方所有——经 `free_string`
+    /// 释放）；失败且细节可得时也填（`{"error":...}` 信封，同样归调用方）。
+    /// 返回：0=成功；-1=参数无效；-2=响应编码失败；-4=宿主未接线；-6=请求失败
+    /// （无连接/超时/链路丢失，细节在 out_response）。
+    /// **同步阻塞调用**——插件侧不得在异步 executor 线程直呼（spawn_blocking 纪律）。
+    pub request_consumer: Option<
+        extern "C" fn(
+            plugin_name: *const c_char,
+            payload: *const c_char,
+            timeout_ms: u32,
+            out_response: *mut *mut c_char,
+        ) -> i32,
+    >,
 }
 
 // ---------------------------------------------------------------------------
@@ -153,7 +176,12 @@ pub struct HostServices {
 ///   （凭据 vault 按插件命名空间取回，真实调用器经 [`set_secret_get_invoker`]
 ///   装配期注入——nemesis-plugin 不依赖 vault 实现）。命名空间由 host
 ///   单点强制：alias 必须带 `plugin/<plugin_name>/` 前缀，越界 = -1。
-pub const HOST_SERVICES_VERSION: u32 = 4;
+/// - v4→v5（2026-12-25，桌宠统一通道反连批 B1）：尾插 `request_consumer`
+///   （经宿主统一通道反连枢纽向消费方对端进程投递一行请求，真实调用器经
+///   [`set_consumer_request_invoker`] 装配期注入——nemesis-plugin 不依赖
+///   web 层。`plugin_name` 是路由键：宿主侧按插件注册名校验，未注册名
+///   诚实拒绝，不跨消费方误路由）。
+pub const HOST_SERVICES_VERSION: u32 = 5;
 
 /// barrier 兜底返回码（-9）：回调体内部 panic。负数=错误，与各回调既有
 /// 错误码词汇（-1/-2/-3）不冲突。
@@ -181,8 +209,8 @@ pub fn build_host_services(workspace_dir: &Path) -> HostServices {
         .expect("no null bytes in workspace path");
     let _ = WORKSPACE_DIR_PTR.set(StaticPtr(ws_cstring.into_raw()));
 
-    // Store config dir: workspace/config/plugins/
-    let config_dir = workspace_dir.join("config").join("plugins");
+    // Store config dir: workspace/config/plugins/ (单一派生函数)
+    let config_dir = native_plugin_config_root(workspace_dir);
     let config_cstring = std::ffi::CString::new(config_dir.to_string_lossy().into_owned())
         .expect("no null bytes in config path");
     let _ = CONFIG_DIR_PTR.set(StaticPtr(config_cstring.into_raw()));
@@ -201,6 +229,7 @@ pub fn build_host_services(workspace_dir: &Path) -> HostServices {
         llm_complete: Some(host_llm_complete), // 调用器未注入 = 调用时诚实报 -4
         get_plugin_owned_config_dir: Some(host_get_plugin_owned_config_dir),
         secret_get: Some(host_secret_get), // 调用器未注入 = 调用时诚实报 -4
+        request_consumer: Some(host_request_consumer), // 调用器未注入 = 调用时诚实报 -4
     }
 }
 
@@ -316,6 +345,28 @@ fn fill_error_envelope(out_response_json: *mut *mut c_char, msg: &str) -> bool {
 
 /// 配置子目录名段校验（单一裁决：插件可控输入决定 host 路径，必须消毒）。
 /// 纪律与 image_gen_tool 路径消毒同族：名段字符白名单 + Windows 保留名清单。
+/// 原生插件配置根目录（全部插件自有目录的父级）：`<workspace>/config/plugins/`。
+/// `build_host_services` 的 vtable 静态根由此派生——自有目录派生
+/// （[`native_plugin_owned_config_dir`]）与 vtable 根必须同源，分叉即 bug。
+pub fn native_plugin_config_root(workspace_dir: &Path) -> std::path::PathBuf {
+    workspace_dir.join("config").join("plugins")
+}
+
+/// 插件自有配置目录的**单一派生函数**：`<workspace>/config/plugins/<name>/`。
+///
+/// `build_host_services`（vtable 的 CONFIG_DIR_PTR 静态根）与
+/// `host_get_plugin_owned_config_dir`（运行时按名 join）都必须经由本函数族
+/// 派生——宿主侧（如 nemesisbot web_init 为桌宠通道填私有会合路径）与
+/// 插件侧（如桌宠壳）各自独立推导时，同名字符串必须得到同一路径，
+/// 分叉即 bug（2026-12-25 桌宠属主绑定修复的根锚）。
+/// 调用方自行消毒 `plugin_name`（vtable 路径走 [`validate_plugin_dir_name`]）。
+pub fn native_plugin_owned_config_dir(
+    workspace_dir: &Path,
+    plugin_name: &str,
+) -> std::path::PathBuf {
+    native_plugin_config_root(workspace_dir).join(plugin_name)
+}
+
 pub fn validate_plugin_dir_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 64 {
         return false;
@@ -444,6 +495,73 @@ extern "C" fn host_secret_get(
         // 失败不改变失败码（信封是细节增益不是语义面）。
         let _ = fill_error_envelope(out_value, &code_and_detail.1);
         code_and_detail.0
+    })
+    .unwrap_or(HOST_E_PANIC)
+}
+
+// ---------------------------------------------------------------------------
+// v5: 消费方请求投递调用器注入点（llm_complete 同款「caller wires the real impl」）
+// ---------------------------------------------------------------------------
+
+/// 消费方请求投递调用器（gateway 装配期注入）。入参 `(plugin_name, payload,
+/// timeout_ms)`，返回回复行或错误消息。nemesis-plugin 不依赖 web 层——
+/// 反连枢纽（ConsumerHub）、消费方路由校验、超时全部住在注入侧
+/// （nemesisbot 装配器）。
+pub type ConsumerRequestInvoker =
+    std::sync::Arc<dyn Fn(&str, &str, u64) -> Result<String, String> + Send + Sync>;
+
+static CONSUMER_REQUEST_INVOKER: OnceLock<parking_lot::RwLock<Option<ConsumerRequestInvoker>>> =
+    OnceLock::new();
+
+fn consumer_request_invoker_slot() -> &'static parking_lot::RwLock<Option<ConsumerRequestInvoker>> {
+    CONSUMER_REQUEST_INVOKER.get_or_init(|| parking_lot::RwLock::new(None))
+}
+
+/// 注入/更换消费方请求投递调用器（gateway 装配期调用；None = 摘除，之后
+/// `request_consumer` 调用诚实报 -4 未接线）。多消费方路由（未来第三 UI）
+/// 由注入侧闭包内部按 `plugin_name` 分发——本槽恒单调用器。
+pub fn set_consumer_request_invoker(invoker: Option<ConsumerRequestInvoker>) {
+    *consumer_request_invoker_slot().write() = invoker;
+}
+
+extern "C" fn host_request_consumer(
+    plugin_name: *const c_char,
+    payload: *const c_char,
+    timeout_ms: u32,
+    out_response: *mut *mut c_char,
+) -> i32 {
+    barrier("host_request_consumer", || {
+        if plugin_name.is_null() || payload.is_null() || out_response.is_null() {
+            return -1;
+        }
+        let invoker = consumer_request_invoker_slot().read().clone();
+        let Some(invoker) = invoker else {
+            // 信封留空——未接线无细节可给。
+            return -4;
+        };
+        let name = unsafe { CStr::from_ptr(plugin_name) }
+            .to_string_lossy()
+            .into_owned();
+        let line = unsafe { CStr::from_ptr(payload) }
+            .to_string_lossy()
+            .into_owned();
+        match invoker(&name, &line, timeout_ms as u64) {
+            Ok(resp) => match std::ffi::CString::new(resp) {
+                Ok(c) => {
+                    unsafe { *out_response = c.into_raw() };
+                    0
+                }
+                Err(_) => -2,
+            },
+            Err(e) => {
+                // 失败信封（{"error":...}）也经宿主分配器，插件 free_string 归还。
+                if fill_error_envelope(out_response, &e) {
+                    -6
+                } else {
+                    -2
+                }
+            }
+        }
     })
     .unwrap_or(HOST_E_PANIC)
 }

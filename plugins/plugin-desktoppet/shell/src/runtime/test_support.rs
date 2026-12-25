@@ -243,8 +243,20 @@ impl Rig {
         }
     }
 
+    /// 以「自动拉起」启动（auto_start=true：监督线程直接进启动中）
     pub fn start(&self) {
-        assert!(self.rt.start(self.executor.clone()), "监督线程应能启动");
+        assert!(
+            self.rt.start(self.executor.clone(), true),
+            "监督线程应能启动"
+        );
+    }
+
+    /// 以「待机」启动（auto_start=false：不自动拉起，等人唤出或接管）
+    pub fn start_standby(&self) {
+        assert!(
+            self.rt.start(self.executor.clone(), false),
+            "监督线程（待机）应能启动"
+        );
     }
 
     /// 等到指定阶段（返回是否等到）

@@ -24,6 +24,14 @@
 //! lib.pet_free_string(p)
 //! ```
 //! 注意：restype 必须是 c_void_p（c_char_p 会导致堆损坏延迟崩溃）。
+//!
+//! 装载形态（2026-12-25 单 dll 融合）：NemesisBot 托管形态下 nemesisbot pet
+//! 进程装载的是插件壳 `plugin_desktoppet.dll`——本模块的六导出经壳
+//! `shell/src/lib.rs` 的 `#[used]` 锚表静态并入壳 cdylib（锚表承重：链接器对
+//! 没被拉进链接的导出静默丢弃），在场性由壳 `tests/export_surface.rs` 钉死。
+//! 本 crate 自身的 cdylib 产物 `desktop_pet.dll` 只服务上面这种独立直载。
+//! ⚠ 增删/更名导出 = ABI 变更：bump [`PET_ABI_VERSION`] + 同步壳锚表与
+//!   nemesisbot `pet_worker.rs` 握手消费点。
 
 use std::ffi::{c_char, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -152,6 +152,65 @@ async fn channels_update_array_config_loud_rejected_and_disk_unchanged() {
     );
 }
 
+/// set_enabled（2026-12-25 桌宠批）：一键开关写盘语义——只动 enabled
+/// 键、其余字段原样；未知通道 loud 拒绝；响应如实标注重启生效。
+#[tokio::test]
+async fn channels_set_enabled_toggles_disk_and_unknown_name_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(&dir, true);
+    let handler = ChannelsHandler::new();
+
+    // 默认态 desktoppet enabled=true（2026-12-25 拍板翻转）→ 关。
+    let out = handler
+        .handle_cmd(
+            "set_enabled",
+            Some(serde_json::json!({ "name": "desktoppet", "enabled": false })),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["updated"], true);
+    assert_eq!(out["enabled"], false);
+    assert_eq!(out["apply"], "restart", "生效语义必须如实标注");
+
+    // 未知通道 loud 拒绝（序列化后的在册集合是单一裁决面）。
+    let err = handler
+        .handle_cmd(
+            "set_enabled",
+            Some(serde_json::json!({ "name": "nonexistent", "enabled": true })),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("channel 'nonexistent' not found"), "{err}");
+
+    // 再翻开 + 全程只动 enabled 键（其余字段原样保留）。
+    let out = handler
+        .handle_cmd(
+            "set_enabled",
+            Some(serde_json::json!({ "name": "desktoppet", "enabled": true })),
+            &ctx,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(out["enabled"], true);
+
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(on_disk["channels"]["desktoppet"]["enabled"], true);
+    assert_eq!(
+        on_disk["channels"]["desktoppet"]["port_file"], "",
+        "set_enabled 只动 enabled 键，兄弟字段原样"
+    );
+    assert_eq!(
+        on_disk["channels"]["web"]["enabled"], true,
+        "其他通道不受牵连"
+    );
+}
+
 #[test]
 fn mask_sensitive_fields_masks_sensitive_and_recurses() {
     let v = serde_json::json!({

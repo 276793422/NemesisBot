@@ -1,8 +1,9 @@
 //! 面板声明面：UI 清单 + 内嵌资源（单 DLL 零外部文件，夹具同款形态）。
 //!
 //! 页面四分区（状态/外观/行为/动作）经宿主 `plugins.native.call` 直调壳工具
-//! （query / act / launch / quit，裸名）；资源经 [`resource`] 按名取用，
-//! `np_ui_resource` 导出在 `lib.rs`。
+//! （query / act / launch / quit / auto_start，裸名；auto_start 写壳配置不走
+//! 桌宠，监督器停着也能切）；资源经 [`resource`] 按名取用，`np_ui_resource`
+//! 导出在 `lib.rs`。
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;

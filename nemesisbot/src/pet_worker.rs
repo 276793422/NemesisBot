@@ -1,20 +1,22 @@
 //! pet 运行形态入口（NEMESISBOT_ROLE=desktoppet，2026-12-21 桌宠进程形态重构；
 //! 同日拍板修正：pet 进程 = **纯桌宠宿主**）。
 //!
-//! pet 进程只承载桌宠本身：UI（desktop_pet.dll，LoadLibrary 直载）+ 行协议
-//! 端口。对话框是 dll 内桌宠事件循环上的第二个窗口（同进程，不再 spawn
-//! 对话框子进程）。**不装配** dashboard/web/agent/通道——pet 进程与 gateway
-//! 进程是两个独立进程，聊天链路 = 桌宠对话框 → gateway 进程的 desktoppet
-//! 通道（gateway 读桌宠行协议端口文件反向连接）→ gateway 的 AgentLoop →
-//! 回复经通道回桌宠显示。模型/会话/安全审计全部在 gateway 进程侧，pet
-//! 进程零 LLM 面。
+//! pet 进程只承载桌宠本身：UI（plugin_desktoppet.dll，LoadLibrary 直载，
+//! 单 dll 融合 2026-12-25——gateway 装载与 pet 宿主消费同一文件，pet_*
+//! 导出静态并入插件 cdylib）+ 行协议端口。对话框是 dll 内桌宠事件循环上
+//! 的第二个窗口（同进程，不再 spawn 对话框子进程）。**不装配**
+//! dashboard/web/agent/通道——pet 进程与 gateway 进程是两个独立进程，聊天
+//! 链路 = 桌宠对话框 → gateway 进程的 desktoppet 通道（gateway 读桌宠行
+//! 协议端口文件反向连接）→ gateway 的 AgentLoop → 回复经通道回桌宠显示。
+//! 模型/会话/安全审计全部在 gateway 进程侧，pet 进程零 LLM 面。
 //!
 //! 装配链（任一步失败 = 诚实报错退出——无 UI 的 pet 进程没意义，fail-fast
 //! 不静默）：
 //! 1. UI dll 定位（候选序：`NEMESIS_DESKTOPPET_UI_DLL` env 覆盖 → exe 旁
-//!    `plugins/desktop_pet.dll` → 开发路径——wasm 壳 loader 候选序纪律同款）；
-//! 2. dlopen + `pet_abi_version` 握手（错版诚实拒绝——desktop_pet.dll 与
-//!    nemesisbot 版本漂移防线；resources/roaming 装载器家族同款纪律）；
+//!    `plugins/plugin_desktoppet.dll` → 开发路径——wasm 壳 loader 候选序
+//!    纪律同款）；
+//! 2. dlopen + `pet_abi_version` 握手（错版诚实拒绝——plugin_desktoppet.dll
+//!    与 nemesisbot 版本漂移防线；resources/roaming 装载器家族同款纪律）；
 //! 3. `pet_start`（内部线程起 winit/wgpu 宿主循环，`{"mcp":"off"}` 关裸
 //!    MCP 监听面——桌宠驱动走 desktoppet 工具/行协议，不开 0.0.0.0:8808）；
 //! 4. 轻量待机循环（[`run`]）——轮询 `pet_is_running` 保活进程，零 gateway
@@ -53,6 +55,11 @@ pub(crate) fn is_pet_managed() -> bool {
     std::env::var(PET_MANAGED_ENV).as_deref() == Ok("1")
 }
 
+/// UI dll 文件名（单 dll 融合 2026-12-25：桌宠宿主消费与 gateway 装载是
+/// 同一个 plugin_desktoppet.dll——pet_* 导出静态并入插件 cdylib，
+/// desktop_pet.dll 退役）。
+const UI_DLL_NAME: &str = "plugin_desktoppet.dll";
+
 /// UI dll 定位（候选序；纯函数形态便于测试注入）。
 /// `exe_dir` = 当前进程 exe 所在目录（None = 取不到——诚实 Missing）。
 fn resolve_ui_dll(
@@ -70,10 +77,10 @@ fn resolve_ui_dll(
         }
         anyhow::bail!("{UI_DLL_ENV} 指定的桌宠 UI dll 不存在：{}", path.display());
     }
-    // ② exe 旁 plugins/（部署形态：desktop_pet.dll 与 plugin_desktoppet.dll
-    //    同落 exe 旁 plugins/）
+    // ② exe 旁 plugins/（部署形态：plugin_desktoppet.dll 单 dll 落 exe 旁
+    //    plugins/——gateway 装载与 pet 宿主消费同一文件）
     if let Some(dir) = exe_dir {
-        let path = dir.join("plugins").join("desktop_pet.dll");
+        let path = dir.join("plugins").join(UI_DLL_NAME);
         if path.is_file() {
             return Ok(path);
         }
@@ -88,15 +95,16 @@ fn resolve_ui_dll(
             .join("plugin-desktoppet")
             .join("target")
             .join(profile)
-            .join("desktop_pet.dll");
+            .join(UI_DLL_NAME);
         if path.is_file() {
             return Ok(path);
         }
     }
     anyhow::bail!(
-        "桌宠 UI dll 未找到（候选序：{UI_DLL_ENV} → <exe>\\plugins\\desktop_pet.dll → \
+        "桌宠 UI dll 未找到（候选序：{UI_DLL_ENV} → <exe>\\plugins\\plugin_desktoppet.dll → \
          开发路径 plugins/plugin-desktoppet/target/{{debug,release}}）——\
-         pet 形态无 UI 无意义，拒绝启动。请先构建 desktop_pet.dll 或部署到 plugins/ 目录。"
+         pet 形态无 UI 无意义，拒绝启动。请先构建 plugin_desktoppet.dll（单 dll 融合形态）\
+         或部署到 plugins/ 目录。"
     )
 }
 
@@ -104,7 +112,7 @@ fn resolve_ui_dll(
 /// 装载器同款 `Box::leak` 纪律——句柄 fn 指针恒有效）。
 fn load_ui_dll(path: &std::path::Path) -> Result<&'static Library> {
     // plugin-ui.dll 同级纪律：自产 UI 组件 dlopen 直载，不挂 v4 签名闸
-    // （desktop_pet.dll 不是三方插件，不进名册）。
+    // （plugin_desktoppet.dll 是自产单 dll 插件，不进名册）。
     let lib = unsafe { Library::new(path) }
         .with_context(|| format!("桌宠 UI dll 加载失败：{}", path.display()))?;
     let lib: &'static Library = Box::leak(Box::new(lib));
@@ -117,7 +125,7 @@ fn load_ui_dll(path: &std::path::Path) -> Result<&'static Library> {
     if plugin_abi != HOST_PET_ABI_VERSION {
         anyhow::bail!(
             "桌宠 UI dll ABI 版本不匹配：dll v{plugin_abi}，宿主 v{HOST_PET_ABI_VERSION}\
-             （desktop_pet.dll 与 nemesisbot 版本错配——升级到匹配版本）"
+             （plugin_desktoppet.dll 与 nemesisbot 版本错配——升级到匹配版本）"
         );
     }
     Ok(lib)

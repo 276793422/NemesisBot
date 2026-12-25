@@ -5,7 +5,9 @@
 //! 首行握手标记连接种类：`{"hello":"console"}` = 控制台；`{"hello":"supervisor"}`
 //! = 托管形态的监督者（网关侧插件壳，计入 managed.rs 的租约）；
 //! `{"hello":"channel"}` = desktoppet 通道（gateway 进程内通道的反向连接，对话
-//! 上行/回复下行的载体，只计在线数不计租约）；其余首行（含
+//! 上行/回复下行的载体，只计在线数不计租约；**单属主**——2026-12-25 属主
+//! 绑定，先到先得，属主在场时后来 gateway 诚实拒绝
+//! `{"ok":false,"err":"chat_owned"}`，属主断开自动让位）；其余首行（含
 //! `{"action":"hello"}` 探测）不标记。握手由本模块线程直接应答，不进
 //! 引擎——锁屏/睡眠挂起态事件循环停摆时握手照常成立。
 //!
@@ -13,6 +15,10 @@
 //! 广播（通道客户端转发进网关总线）；通道下行的 bot 回复 → 行协议
 //! `{"action":"chat_show","text":..}` → `{"event":"chat_reply",..}` 广播
 //! （对话窗入史，同进程直调）。裁决集中在 `chat.rs::classify`。
+//!
+//! 广播的第二类订阅方是统一通道反连线程（[`subscribe_events`]，
+//! `ws_link.rs`）：它把同一份事件帧经 WS 上行给网关；下行命令同样以
+//! [`LineReq`] 进引擎命令通道——引擎与对话窗对「帧从哪条连接来」无感。
 
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -38,6 +44,11 @@ static CONSOLES: AtomicUsize = AtomicUsize::new(0);
 /// 在线的 desktoppet 通道连接数（`{"hello":"channel"}` 握手计数；不计租约、
 /// 断开不触发控制台重拉——对话窗状态条经 [`channels_online`] 每帧直读）
 static CHANNELS: AtomicUsize = AtomicUsize::new(0);
+/// 对话链路单属主（2026-12-25 属主绑定，BUG「桌宠通道多脑互连」的 pet 侧
+/// 防线）：`{"hello":"channel"}` 握手先到先得——属主连接活着期间，后来
+/// gateway 的握手诚实拒绝（`{"ok":false,"err":"chat_owned"}`），属主断开
+/// 自动释放。存连接 id（NEXT_CONN 口径），与 EVENT_CLIENTS 注册表对账。
+static CHAT_OWNER: SyncMutex<Option<u64>> = SyncMutex::new(None);
 /// chat 事件序号（进程级单调递增；对话上行/回复下行共用，供下游排序与排障）
 static CHAT_SEQ: AtomicU64 = AtomicU64::new(1);
 /// 控制台呼出器：拉起一个控制台进程并让它连到本桌宠
@@ -62,6 +73,55 @@ pub fn console_online() -> usize {
 /// 在线 desktoppet 通道连接数（对话窗状态条的「网关通道未连接」诚实提示供数）
 pub fn channels_online() -> usize {
     CHANNELS.load(Ordering::Relaxed)
+}
+
+/// 对话链路单属主认领（先到先得）：属主缺席或已死（事件通道 send 探针
+/// 失败 = 连接半死态，陈旧属主就地逐出）→ 认领成功；属主在场 → false
+/// （调用方诚实拒绝）。`pub(crate)` 供测试直接驱动（纯进程态，无 socket）。
+pub(crate) fn chat_owner_claim(id: u64) -> bool {
+    let mut owner = CHAT_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+    match *owner {
+        Some(cur) if chat_owner_alive(cur) => false,
+        _ => {
+            *owner = Some(id);
+            true
+        }
+    }
+}
+
+/// 属主活性探测：EVENT_CLIENTS 里找到其事件发送端，send 探针帧——
+/// send 失败 = 事件写线程已死（半开连接的 reader 还没超时退场的窗口），
+/// 陈旧条目就地摘除并判死；注册表里已不在 = 该连接从未入册（try_clone
+/// 失败的降级形态）或清理已过，同样判死（降级形态的属主收不到上行
+/// chat 事件，对话链路实质无效，让位合理）。探针帧 `{"event":"ping"}` 对
+/// 既有消费方全是未知事件（通道 classify_upstream 非 chat 忽略、控制台/
+/// 探针静默落空），无可见副作用。
+fn chat_owner_alive(id: u64) -> bool {
+    let mut clients = EVENT_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
+    match clients.iter_mut().find(|(cid, _)| *cid == id) {
+        Some((_, tx)) => tx.send("{\"event\":\"ping\"}\n".to_string()).is_ok(),
+        None => false,
+    }
+}
+
+/// 释放认领（守卫式：只清自己的——被接管后旧属主断开不清新属主）。
+pub(crate) fn chat_owner_release(id: u64) {
+    let mut owner = CHAT_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+    if *owner == Some(id) {
+        *owner = None;
+    }
+}
+
+/// 测试专用：进程级 CHAT_OWNER 跨用例残留归零（CORE 同款「自带归零」纪律）。
+#[cfg(test)]
+pub(crate) fn chat_owner_reset_for_tests() {
+    *CHAT_OWNER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// 测试专用：当前属主观察（认领/逐出/释放语义的直接断言面）。
+#[cfg(test)]
+pub(crate) fn chat_owner_get_for_tests() -> Option<u64> {
+    CHAT_OWNER.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// chat 事件广播：用户在对话窗输入（desktoppet 通道订阅后转发进总线）。
@@ -142,6 +202,32 @@ pub fn notify_action(name: &str, phase: &str) {
         serde_json::json!({"event": "action", "name": name, "phase": phase}).to_string() + "\n";
     let mut clients = EVENT_CLIENTS.lock().unwrap_or_else(|e| e.into_inner());
     clients.retain(|(_, tx)| tx.send(msg.clone()).is_ok());
+}
+
+/// 订阅进程级事件广播（统一通道反连 [`crate::ws_link`] 用：把 `{"event":..}`
+/// 帧经 WS 上行给网关）。返回 `(订阅 id, 接收端)`；接收端存活期间
+/// [`notify_chat_message`] 等各广播每条投递一份，帧文本与行协议连接收到的
+/// 逐字节相同（带尾 `\n`，上行前由订阅方剥）。退订走 [`unsubscribe_events`]
+/// （或丢弃接收端——下一次广播 send 失败时注册表顺手摘除）。
+///
+/// 只订阅事件：**不计**对话属主（[`chat_owner_claim`] 只属 `{"hello":"channel"}`
+/// 行协议握手）、不计 [`channels_online`]。
+pub(crate) fn subscribe_events() -> (u64, Receiver<String>) {
+    let id = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel();
+    EVENT_CLIENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((id, tx));
+    (id, rx)
+}
+
+/// 退订事件广播（[`subscribe_events`] 的对称收尾；未知 id = no-op）。
+pub(crate) fn unsubscribe_events(id: u64) {
+    EVENT_CLIENTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(cid, _)| *cid != id);
 }
 
 /// 一条命令请求 + 回应通道（app 侧处理后经它同步返回）
@@ -414,7 +500,16 @@ fn handle_conn(mut stream: TcpStream, lines_tx: &Sender<LineReq>, lease: &Arc<Le
                             }
                             Some("channel") => {
                                 // desktoppet 通道：只计数（在线态探测供数），
-                                // 不计租约、断开不触发控制台重拉
+                                // 不计租约、断开不触发控制台重拉。单属主认领
+                                // （2026-12-25）：先到先得，属主在场时后来者
+                                // 诚实拒绝且不入册（CHANNELS 计数不再被外来
+                                // gateway 污染）；拒绝不进正常握手面（无事件
+                                // 注册、无 ok:true），连接即断。
+                                if !chat_owner_claim(id) {
+                                    let _ = stream
+                                        .write_all(b"{\"ok\":false,\"err\":\"chat_owned\"}\n");
+                                    return false;
+                                }
                                 is_channel = true;
                                 CHANNELS.fetch_add(1, Ordering::Relaxed);
                             }
@@ -481,7 +576,9 @@ fn handle_conn(mut stream: TcpStream, lines_tx: &Sender<LineReq>, lease: &Arc<Le
         lease.supervisor_disconnected();
     }
     if is_channel {
+        // 通道断开：计数归还 + 认领释放（守卫式，被接管后不清新属主）
         CHANNELS.fetch_sub(1, Ordering::Relaxed);
+        chat_owner_release(id);
     }
     is_console
 }

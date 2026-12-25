@@ -26,6 +26,9 @@ const QUIT_LINE_TEST: &str = r#"{"action":"quit"}"#;
 
 static CAPTURED_LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static DATA_DIR_REQUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static CONFIG_DIR_REQUESTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// 自有配置目录的测试指路牌：None = 缺省路径（不存在的目录——配置缺席形态）
+static CONFIG_DIR_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
 
 extern "C" fn capture_log(level: i32, tag: *const c_char, msg: *const c_char) {
     // SAFETY: 宿主契约——两个指针在调用期有效且以 \0 结尾
@@ -49,6 +52,25 @@ extern "C" fn capture_data_dir(
         .unwrap_or_else(|e| e.into_inner())
         .push(name);
     write_path_to_buf("C:\\desktoppet-test-data", buf, buf_len)
+}
+
+extern "C" fn capture_config_dir(
+    plugin_name: *const c_char,
+    buf: *mut c_char,
+    buf_len: usize,
+) -> i32 {
+    // SAFETY: 插件名指针调用期有效且以 \0 结尾
+    let name = unsafe { read_c(plugin_name) }.unwrap_or_default();
+    CONFIG_DIR_REQUESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(name);
+    let dir = CONFIG_DIR_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| "C:\\desktoppet-test-config-absent".to_string());
+    write_path_to_buf(&dir, buf, buf_len)
 }
 
 /// 照宿主契约把路径写进缓冲（返回写入字节数，不含 \0）
@@ -82,7 +104,29 @@ fn test_host() -> HostServices {
         llm_complete: None,
         get_plugin_owned_config_dir: None,
         secret_get: None,
+        request_consumer: None,
     }
+}
+
+/// 给了自有配置目录的宿主（目录由 `CONFIG_DIR_OVERRIDE` 指路，默认指一个
+/// 不存在的路径 = 配置缺席形态）。
+fn test_host_with_config() -> HostServices {
+    HostServices {
+        get_plugin_owned_config_dir: Some(capture_config_dir),
+        ..test_host()
+    }
+}
+
+fn set_config_dir(dir: &TempDir) {
+    *CONFIG_DIR_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(dir.path.to_string_lossy().into_owned());
+}
+
+fn clear_config_dir() {
+    *CONFIG_DIR_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 // ---------------------------------------------------------------------------
@@ -246,7 +290,7 @@ fn identity_exports_report_abi_and_name() {
 }
 
 #[test]
-fn tools_list_has_four_tools() {
+fn tools_list_has_five_tools() {
     let _guard = begin_case();
     // SAFETY: 纯读导出；返回指针经 np_free_string 归还
     let raw = unsafe {
@@ -263,17 +307,19 @@ fn tools_list_has_four_tools() {
             tools::TOOL_QUERY,
             tools::TOOL_ACT,
             tools::TOOL_LAUNCH,
-            tools::TOOL_QUIT
+            tools::TOOL_QUIT,
+            tools::TOOL_AUTO_START
         ]
     );
     let ops: Vec<&str> = list.iter().map(|d| d.operation_type.as_str()).collect();
-    assert_eq!(ops, vec!["read", "write", "write", "write"]);
-    assert!(list.iter().all(|d| d.min_tier == "big"), "四工具全 big");
+    assert_eq!(ops, vec!["read", "write", "write", "write", "write"]);
+    assert!(list.iter().all(|d| d.min_tier == "big"), "五工具全 big");
     assert!(list.iter().all(|d| d.mode == "sync"), "全同步（无 job 面）");
     assert!(list[0].parameters.is_object(), "query 带参数 schema");
     assert!(list[1].parameters.is_object(), "act 带参数 schema");
     assert!(list[2].parameters.is_null(), "launch 无参");
     assert!(list[3].parameters.is_null(), "quit 无参");
+    assert!(list[4].parameters.is_object(), "auto_start 带 enabled 参数");
 }
 
 #[test]
@@ -411,6 +457,69 @@ fn init_records_port_file_and_plugin_keys() {
     );
 }
 
+/// 无 override env 时，端口文件缺省落在宿主自有配置目录（本 gateway 私有会合点）
+#[test]
+fn init_port_file_defaults_to_owned_config_dir() {
+    let _guard = begin_case();
+    let dir = TempDir::new("lib-owned");
+    set_config_dir(&dir);
+    assert_eq!(
+        // SAFETY: host 指向调用期有效的栈上 vtable；config 传 null
+        unsafe { np_init(&test_host_with_config(), std::ptr::null()) },
+        NP_OK
+    );
+    let status = status_json().expect("init 后应有状态");
+    let port_file = status["port_file"].as_str().expect("port_file 应是字符串");
+    assert!(
+        port_file.ends_with(executor::PORT_FILE_NAME) && port_file.contains("lib-owned"),
+        "无 override env 时端口文件应落在宿主自有配置目录，得到 {port_file}"
+    );
+    clear_config_dir();
+}
+
+/// 显式 override env 优先于宿主自有配置目录（测试隔离缝保留）
+#[test]
+fn init_port_file_env_override_beats_owned_config_dir() {
+    let _guard = begin_case();
+    let owned = TempDir::new("lib-owned-pre");
+    let dir = TempDir::new("lib-override");
+    set_config_dir(&owned);
+    let explicit = dir.path.join("explicit.pet.port");
+    let _env = EnvGuard::set(&[(
+        executor::PORT_FILE_OVERRIDE_ENV,
+        explicit.to_str().expect("端口文件路径可编码"),
+    )]);
+    assert_eq!(
+        // SAFETY: host 指向调用期有效的栈上 vtable；config 传 null
+        unsafe { np_init(&test_host_with_config(), std::ptr::null()) },
+        NP_OK
+    );
+    let status = status_json().expect("init 后应有状态");
+    let port_file = status["port_file"].as_str().expect("port_file 应是字符串");
+    assert_eq!(
+        std::path::Path::new(port_file),
+        explicit.as_path(),
+        "显式 override env 应压过自有配置目录，得到 {port_file}"
+    );
+    drop(_env);
+    clear_config_dir();
+}
+
+/// 宿主未给自有配置目录（vtable 缺席）且无 override env → 降级全局 temp（独立形态发现）
+#[test]
+fn init_port_file_falls_back_to_global_temp_without_owned_dir() {
+    let _guard = begin_case();
+    assert_eq!(init_with_test_host(), NP_OK);
+    let status = status_json().expect("init 后应有状态");
+    let port_file = status["port_file"].as_str().expect("port_file 应是字符串");
+    let expected = std::env::temp_dir().join(executor::PORT_FILE_NAME);
+    assert_eq!(
+        std::path::Path::new(port_file),
+        expected.as_path(),
+        "自有目录缺席应降级全局 temp 兜底，得到 {port_file}"
+    );
+}
+
 #[test]
 fn tools_before_start_refuse_with_stopped_reason() {
     let _guard = begin_case();
@@ -466,6 +575,15 @@ fn stop_and_shutdown_are_idempotent_and_reset_frozen() {
 /// 与 backoff 之间摆动）；返回后 np_stop 由调用方负责（或靠 begin_case 收）。
 fn start_plugin_missing_executor(_dir: &TempDir) {
     assert_eq!(init_with_test_host(), NP_OK);
+    // 测试宿主没给自有配置目录（auto_start 缺省关）：经面板工具把运行态
+    // 镜像拨到开——待机只接管不拉起，监督线程要看到「随网关启动自动拉起」
+    // 才会走启动路径（探测 → 执行体缺席）
+    let out = call_tool(
+        tools::TOOL_AUTO_START,
+        Some(r#"{"enabled":true}"#),
+        Some(&ctx_json(UI_SOURCE)),
+    );
+    assert!(!out.is_error, "拨镜像应成功：{}", out.content);
     assert_eq!(np_start(), NP_OK, "首次启动应成功");
     assert_eq!(np_start(), NP_OK, "np_start 幂等（已在跑只 Kick）");
     let reached = wait_until(std::time::Duration::from_secs(15), || {
@@ -511,7 +629,7 @@ fn start_is_idempotent_and_missing_executor_refuses_tools() {
 }
 
 #[test]
-fn launch_and_quit_are_ui_only() {
+fn launch_quit_and_auto_start_are_ui_only() {
     let _guard = begin_case();
     let dir = TempDir::new("lib-uionly");
     let _env = isolated_env(&dir);
@@ -524,6 +642,16 @@ fn launch_and_quit_are_ui_only() {
             "{name} 对 agent 源应给 ui-only 文案，得到 {err}"
         );
     }
+    // auto_start 走拦截分流（停机闸之前），来源闸在分流函数里照常生效
+    let err = tool_err(
+        tools::TOOL_AUTO_START,
+        Some(r#"{"enabled":true}"#),
+        Some(&ctx_json("web")),
+    );
+    assert!(
+        err.contains("只能由用户在桌宠面板里操作"),
+        "auto_start 对 agent 源应给 ui-only 文案，得到 {err}"
+    );
     assert_eq!(np_stop(), NP_OK);
 }
 
@@ -635,4 +763,135 @@ fn estop_notifies_live_pet_auto_stop_and_stop_never_quits() {
         !commands.iter().any(|c| c == QUIT_LINE_TEST),
         "停机不应发 quit，桌宠收到 {commands:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// auto_start 开关：init 读盘初值 + 拦截面（停机可切 / 来源闸 / 冻结闸）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn auto_start_flag_flows_from_disk_through_init_and_tool() {
+    let _guard = begin_case();
+    let dir = TempDir::new("lib-autostart-flow");
+    let _env = isolated_env(&dir);
+    set_config_dir(&dir);
+
+    // 缺文件 = 默认关（存量升级不蹦）
+    // SAFETY: host 指向调用期有效的栈上 vtable；config 传 null
+    assert_eq!(
+        unsafe { np_init(&test_host_with_config(), std::ptr::null()) },
+        NP_OK
+    );
+    assert_eq!(
+        status_json().expect("状态在场")["auto_start"],
+        false,
+        "配置文件缺席 = 默认关"
+    );
+    // 自有配置目录请求收到了注册名
+    let requests = CONFIG_DIR_REQUESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert!(
+        requests.iter().any(|n| n == "plugin_desktoppet"),
+        "自有配置目录请求应带注册名，得到 {requests:?}"
+    );
+
+    // 面板热切：镜像 + 盘上真相一起翻（status 立即可见）
+    let out = call_tool(
+        tools::TOOL_AUTO_START,
+        Some(r#"{"enabled":true}"#),
+        Some(&ctx_json(UI_SOURCE)),
+    );
+    assert!(!out.is_error, "{}", out.content);
+    let payload: Value = serde_json::from_str(&out.content).expect("auto_start 回包应是 JSON");
+    assert_eq!(payload["auto_start"], true);
+    assert!(
+        payload["note"].as_str().unwrap().contains("唤出"),
+        "{payload}"
+    );
+    assert_eq!(
+        status_json().expect("状态在场")["auto_start"],
+        true,
+        "热切应立即反映到状态"
+    );
+    assert!(
+        crate::shell_config::ShellConfigStore::new(&dir.path).load(),
+        "盘上应存住 true"
+    );
+
+    // 重 init（替换状态槽）：初值跟盘上走
+    // SAFETY: 同上
+    assert_eq!(
+        unsafe { np_init(&test_host_with_config(), std::ptr::null()) },
+        NP_OK
+    );
+    assert_eq!(
+        status_json().expect("状态在场")["auto_start"],
+        true,
+        "重 init 应从盘上读到 true"
+    );
+
+    // 关闭：镜像回 false，盘上跟着回 false
+    let out = call_tool(
+        tools::TOOL_AUTO_START,
+        Some(r#"{"enabled":false}"#),
+        Some(&ctx_json(UI_SOURCE)),
+    );
+    assert!(!out.is_error, "{}", out.content);
+    assert_eq!(status_json().expect("状态在场")["auto_start"], false);
+    assert!(
+        !crate::shell_config::ShellConfigStore::new(&dir.path).load(),
+        "盘上应存住 false"
+    );
+    clear_config_dir();
+}
+
+#[test]
+fn auto_start_is_intercepted_before_the_supervisor_gate() {
+    let _guard = begin_case();
+    let dir = TempDir::new("lib-autostart-gate");
+    let _env = isolated_env(&dir);
+    set_config_dir(&dir);
+    // SAFETY: host 指向调用期有效的栈上 vtable；config 传 null
+    assert_eq!(
+        unsafe { np_init(&test_host_with_config(), std::ptr::null()) },
+        NP_OK
+    );
+    // 监督器没起（停机）：query 被停机闸拒绝，auto_start 照常受理
+    assert_eq!(
+        tool_err(
+            tools::TOOL_QUERY,
+            Some(r#"{"query":"state"}"#),
+            Some(&ctx_json("web"))
+        ),
+        policy::refused_reason(Phase::Stopped, None)
+    );
+    let out = call_tool(
+        tools::TOOL_AUTO_START,
+        Some(r#"{"enabled":true}"#),
+        Some(&ctx_json(UI_SOURCE)),
+    );
+    assert!(!out.is_error, "停机态也该能切：{}", out.content);
+    assert_eq!(status_json().expect("状态在场")["auto_start"], true);
+
+    // 面板但缺参数：参数文案（来源闸之后的第二道）
+    let err = tool_err(
+        tools::TOOL_AUTO_START,
+        Some("{}"),
+        Some(&ctx_json(UI_SOURCE)),
+    );
+    assert!(err.contains("缺少 enabled"), "{err}");
+
+    // 冻结先于 auto_start：急停连开关也冻结
+    assert_eq!(np_emergency_stop(1), NP_OK);
+    assert_eq!(
+        tool_err(
+            tools::TOOL_AUTO_START,
+            Some(r#"{"enabled":true}"#),
+            Some(&ctx_json(UI_SOURCE))
+        ),
+        tools::FROZEN_MESSAGE
+    );
+    clear_config_dir();
 }

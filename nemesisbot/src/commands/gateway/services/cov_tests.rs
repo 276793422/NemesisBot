@@ -153,7 +153,11 @@ async fn init_services_full_phase_with_device_and_board_sync_arms() {
 
     let cluster: ClusterWiring = init_cluster(&ctx).await.expect("cluster 关 = 廉价路径");
     let web: WebWiring = init_web(&ctx, &cluster).await.expect("init_web");
-    assert_eq!(web.enabled_channels, vec!["web".to_string()]);
+    assert_eq!(
+        web.enabled_channels,
+        vec!["web".to_string(), "desktoppet".to_string()],
+        "desktoppet 通道默认开（2026-12-25 待机初态批 enabled 缺省 true）"
+    );
 
     let agent = init_agent(&ctx, &web, &cluster)
         .await
@@ -1022,7 +1026,11 @@ async fn channel_start_all_deferred_until_agent_inbound_subscribed() {
         .expect("非 relay 必返 Some");
     let cluster: ClusterWiring = init_cluster(&ctx).await.expect("cluster 关 = 廉价路径");
     let web: WebWiring = init_web(&ctx, &cluster).await.expect("init_web");
-    assert_eq!(web.enabled_channels, vec!["web".to_string()]);
+    assert_eq!(
+        web.enabled_channels,
+        vec!["web".to_string(), "desktoppet".to_string()],
+        "desktoppet 通道默认开（2026-12-25 待机初态批 enabled 缺省 true）"
+    );
 
     // 窗口①：init_web 完成时刻通道必须全部未启动。
     assert!(

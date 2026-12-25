@@ -1,6 +1,6 @@
 //! 工具面：宿主工具桥调进来的裸名 → 桌宠。
 //!
-//! 四个工具（裸名；agent 面全名 `desktoppet_<裸名>` 由宿主拼装）：
+//! 五个工具（裸名；agent 面全名 `desktoppet_<裸名>` 由宿主拼装）：
 //!
 //! | 裸名 | 操作类型 | 用途 | 谁能调 |
 //! |---|---|---|---|
@@ -8,14 +8,19 @@
 //! | `act` | write | 做动作 / 写配置 | 模型 + 面板 |
 //! | `launch` | write | 唤出桌宠 | 仅面板 |
 //! | `quit` | write | 关闭桌宠 | 仅面板 |
+//! | `auto_start` | write | 设「随网关启动自动拉起」 | 仅面板 |
 //!
 //! 纪律：
 //! - 动作词表与参数校验在 proto crate（与桌宠自带的 MCP 服务同一张表）
 //!   ——这里不重复列动作名，只做来源闸、冻结闸、阶段裁决与回包整理；
 //! - 唤出与关闭是人的操作：`launch` / `quit` 只认面板直调来源，模型只能
 //!   操作在场的桌宠，不能决定它的生死；
+//! - `auto_start` 同样只认面板直调（要不要默认出现桌宠是人的决定），且
+//!   不走桌宠——写壳配置 + 更新运行态镜像，由 lib.rs 的派发入口拦截分流
+//!   （见 [`set_auto_start`]）；
 //! - 托管形态下桌宠随网关启停，开机自启（`auto_run`）不许经工具写；
-//! - 急停冻结全部四个工具（含面板的唤出 / 关闭），但不杀桌宠进程。
+//! - 急停冻结全部五个工具（含面板的唤出 / 关闭 / 自动拉起开关），但不杀
+//!   桌宠进程。
 //!
 //! 本模块的每个函数都是纯转发 + 裁决：不持锁、不起线程，阻塞上限 =
 //! [`Timing::tool_start_wait`]（等启动）或一次桌宠应答。
@@ -39,6 +44,9 @@ pub const TOOL_ACT: &str = "act";
 pub const TOOL_LAUNCH: &str = "launch";
 /// 裸名：关闭桌宠（write，仅面板）
 pub const TOOL_QUIT: &str = "quit";
+/// 裸名：设「随网关启动自动拉起」（write，仅面板；不进 [`dispatch`]——
+/// 它写壳配置不走桌宠，由 lib.rs 拦截分流到 [`set_auto_start`]）
+pub const TOOL_AUTO_START: &str = "auto_start";
 
 /// 关闭桌宠的命令行（与 proto 的 `route_act("quit", …)` 输出同形；quit
 /// 不在工具词表里，所以在这里写死）
@@ -50,7 +58,7 @@ const CONFIG_SET: &str = "config_set";
 /// 工具描述里的统一称呼（模型读）
 const PET: &str = "桌宠（屏幕上的桌面宠物）";
 
-/// 急停冻结时四个工具统一的拒绝文案
+/// 急停冻结时全部工具统一的拒绝文案
 pub const FROZEN_MESSAGE: &str = "急停中：桌宠工具已冻结（释放急停后恢复）";
 
 /// 引擎挂起时 `act` 的回包注记
@@ -107,6 +115,26 @@ pub fn descriptors() -> Vec<NpToolDescriptor> {
                 "关闭{PET}（关掉后不会自动重新拉起，可以在桌宠面板再点唤出）。只有桌宠面板能调（关闭是人的操作）。"
             ),
             parameters: Value::Null,
+            operation_type: "write".into(),
+            min_tier: "big".into(),
+            mode: "sync".into(),
+        },
+        NpToolDescriptor {
+            name: TOOL_AUTO_START.into(),
+            description: format!(
+                "设置{PET}是否随网关启动自动拉起（默认关：开启前网关启动后桌宠不会自己出现）。只有桌宠面板能调（要不要默认出现桌宠是人的决定，模型不能代做）。改动立即保存，下次网关启动生效。"
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "true = 下次网关启动自动拉起桌宠；false = 保持待机（默认）"
+                    }
+                },
+                "required": ["enabled"],
+                "additionalProperties": false
+            }),
             operation_type: "write".into(),
             min_tier: "big".into(),
             mode: "sync".into(),
@@ -169,8 +197,60 @@ fn require_ui_source(ctx: &NpToolContext, tool: &str) -> Result<(), String> {
 
 fn ui_only_message(tool: &str) -> String {
     format!(
-        "`{tool}` 只能由用户在桌宠面板里操作（唤出与关闭桌宠是人的决定，模型不能代做）。需要的话请告诉用户去桌宠面板点。"
+        "`{tool}` 只能由用户在桌宠面板里操作（唤出、关闭桌宠与「随网关启动自动拉起」是人的决定，模型不能代做）。需要的话请告诉用户去桌宠面板点。"
     )
+}
+
+// ---------------------------------------------------------------------------
+// 壳面工具（auto_start：不进 dispatch，写壳配置不走桌宠）
+// ---------------------------------------------------------------------------
+
+/// `auto_start`：设「随网关启动自动拉起」。写壳配置文件 + 更新运行态镜像。
+///
+/// 需要 `PluginState`（壳配置存储与运行态开关都在它上面，[`Runtime`] 没有）
+/// ——不进 [`dispatch`]，由 lib.rs 的派发入口在工具派发前拦截分流。停机态
+/// 也能切（监督器在不在跑都不影响配置盘上真相）。
+///
+/// 宿主没给插件自有配置目录 = 改不了盘上初值：照常更新本次进程内的运行态
+/// 镜像，回包注记里诚实说明重启后回落缺省（关）。
+pub fn set_auto_start(
+    st: &crate::PluginState,
+    args: &Value,
+    ctx: &NpToolContext,
+) -> Result<Value, String> {
+    require_ui_source(ctx, TOOL_AUTO_START)?;
+    let enabled = args
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            "缺少 enabled（布尔值：true = 随网关启动自动拉起，false = 保持待机）".to_string()
+        })?;
+    let note = match &st.config_store {
+        Some(store) => {
+            store
+                .store(enabled)
+                .map_err(|e| format!("写配置文件失败（{}）：{e}", store.path().display()))?;
+            if enabled {
+                "已开启：下次网关启动会自动拉起桌宠（本次不生效——现在想看桌宠，在面板点「唤出」）。"
+            } else {
+                "已关闭：下次网关启动桌宠保持待机，不会自己出现（现在已在场的桌宠不受影响）。"
+            }
+        }
+        None => {
+            if enabled {
+                "已开启（本次进程内生效）。宿主没有提供插件配置目录，网关重启后回落为默认关。"
+            } else {
+                "已关闭（宿主没有提供插件配置目录，本来就默认关）。"
+            }
+        }
+    };
+    st.auto_start
+        .store(enabled, std::sync::atomic::Ordering::Release);
+    Ok(json!({
+        "ok": true,
+        "auto_start": enabled,
+        "note": note,
+    }))
 }
 
 /// 入参里的字符串字段（入参 null / 缺键 / 不是字符串都算没有）

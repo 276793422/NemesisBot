@@ -955,6 +955,7 @@ dependencies = [
  "clap",
  "rand 0.8.6",
  "serde_json",
+ "test-harness",
 ]
 
 [[package]]

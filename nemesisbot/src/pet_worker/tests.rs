@@ -41,7 +41,7 @@ fn test_exe_side_plugins_dir_hit() {
     let dir = tempfile::tempdir().unwrap();
     let plugins = dir.path().join("plugins");
     std::fs::create_dir(&plugins).unwrap();
-    let dll = plugins.join("desktop_pet.dll");
+    let dll = plugins.join("plugin_desktoppet.dll");
     std::fs::write(&dll, b"dll").unwrap();
     let got = resolve_ui_dll(None, Some(dir.path())).unwrap();
     assert_eq!(got, dll);
@@ -49,11 +49,11 @@ fn test_exe_side_plugins_dir_hit() {
 
 #[test]
 fn test_dev_path_fallback_hit() {
-    // 开发路径：仓内嵌套 workspace 产物（本测试机已构建 debug 版——spike 用过）。
-    // 缺席（CI 无产物）= 报候选序耗尽，不假红。
+    // 开发路径：仓内嵌套 workspace 产物（本测试机已构建——单 dll 融合后
+    // 嵌套 target 常备）。缺席（CI 无产物）= 报候选序耗尽，不假红。
     let got = resolve_ui_dll(None, Some(std::path::Path::new("Z:\\no-such-exe-dir")));
     match got {
-        Ok(path) => assert!(path.ends_with("desktop_pet.dll") && path.is_file()),
+        Ok(path) => assert!(path.ends_with("plugin_desktoppet.dll") && path.is_file()),
         Err(e) => assert!(e.to_string().contains("候选序")),
     }
 }
@@ -68,8 +68,8 @@ fn test_dev_path_prefers_debug_over_release() {
         .join("plugins")
         .join("plugin-desktoppet")
         .join("target");
-    let dbg = base.join("debug").join("desktop_pet.dll");
-    let rel = base.join("release").join("desktop_pet.dll");
+    let dbg = base.join("debug").join("plugin_desktoppet.dll");
+    let rel = base.join("release").join("plugin_desktoppet.dll");
     if dbg.is_file() && rel.is_file() {
         let got = resolve_ui_dll(None, Some(std::path::Path::new("Z:\\no-such-exe-dir"))).unwrap();
         assert_eq!(got, dbg);

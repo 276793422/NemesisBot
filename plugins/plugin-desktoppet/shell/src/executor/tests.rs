@@ -51,14 +51,38 @@ fn exe_override_env_blank_means_unset() {
 #[test]
 fn port_file_falls_back_to_the_global_location() {
     let temp = Path::new("/tmp/pet-test");
-    // 覆盖路径（首尾空白已剥）优先
+    let owned = Path::new("/tmp/pet-test/owned");
+    // 覆盖路径（首尾空白已剥）优先——连自有目录在场也压不过显式钉死
     assert_eq!(
-        port_file_from(Some(" C:/run/pet.port ".into()), temp),
+        port_file_from(Some(" C:/run/pet.port ".into()), Some(owned), temp),
         PathBuf::from("C:/run/pet.port")
     );
-    // 没设覆盖 = 临时目录下的固定文件名（与桌宠独立运行时同一个落点）
-    assert_eq!(port_file_from(None, temp), temp.join("desktop-pet.port"));
+    // 没设覆盖 = 自有配置目录下的私有会合文件（地址即身份）
+    assert_eq!(
+        port_file_from(None, Some(owned), temp),
+        owned.join("desktop-pet.port")
+    );
+    // 宿主连自有目录都没给 = 降级全局落点（与桌宠独立运行时同一个落点）
+    assert_eq!(
+        port_file_from(None, None, temp),
+        temp.join("desktop-pet.port")
+    );
     assert_eq!(PORT_FILE_OVERRIDE_ENV, "NEMESIS_DESKTOPPET_PORT_FILE");
+}
+
+#[test]
+fn ws_config_file_derives_from_owned_dir() {
+    let owned = Path::new("/tmp/pet-test/owned");
+    // 自有目录在场 = 目录下的契约文件名（gateway build_pet_link 写同一落点）
+    assert_eq!(
+        ws_config_file_from(Some(owned)),
+        Some(PathBuf::from("/tmp/pet-test/owned/desktop-pet.ws.json"))
+    );
+    // 宿主没给自有目录 = None（不注入 env，pet 无 WS 客户端，兼容窗口）
+    assert_eq!(ws_config_file_from(None), None);
+    // 跨编译单元契约（真相源：nemesisbot/src/pet_hub.rs）
+    assert_eq!(PET_WS_CONNECT_ENV, "NEMESIS_PET_WS_CONNECT");
+    assert_eq!(PET_WS_CONFIG_FILE_NAME, "desktop-pet.ws.json");
 }
 
 #[test]
@@ -239,19 +263,27 @@ fn capability_check_reports_unlaunchable_executor_as_unavailable() {
 #[test]
 fn launch_managed_passes_port_file_and_env_injection() {
     let dir = TempDir::new("launch");
-    // 假执行体把四个注入 env 落盘（nemesisbot pet 形态无 CLI 参数——
+    // 假执行体把五个注入 env 落盘（nemesisbot pet 形态无 CLI 参数——
     // 形态与托管经 env 表达）。分隔符用 `;`：批处理里 `|` 是管道符。
     let fake = write_fake_exe(
         &dir.path,
         "launch-fake",
-        "@echo off\necho %DESKTOP_PET_PORT_FILE%;%NEMESISBOT_ROLE%;%NEMESISBOT_PET_MANAGED%;%NEMESISBOT_HOME% > \"%~dp0launch.txt\"\necho oops-from-stderr 1>&2\n",
-        "echo \"$DESKTOP_PET_PORT_FILE;$NEMESISBOT_ROLE;$NEMESISBOT_PET_MANAGED;$NEMESISBOT_HOME\" > \"$(dirname \"$0\")/launch.txt\"\necho oops-from-stderr 1>&2\n",
+        "@echo off\necho %DESKTOP_PET_PORT_FILE%;%NEMESISBOT_ROLE%;%NEMESISBOT_PET_MANAGED%;%NEMESIS_PET_WS_CONNECT%;%NEMESISBOT_HOME% > \"%~dp0launch.txt\"\necho oops-from-stderr 1>&2\n",
+        "echo \"$DESKTOP_PET_PORT_FILE;$NEMESISBOT_ROLE;$NEMESISBOT_PET_MANAGED;$NEMESIS_PET_WS_CONNECT;$NEMESISBOT_HOME\" > \"$(dirname \"$0\")/launch.txt\"\necho oops-from-stderr 1>&2\n",
     );
     // 端口文件路径带空格与中文：环境变量透传不能被 shell 拆坏
     let port_file = dir.join("端口 文件").join("pet.port");
+    let ws_config = dir.join("owned").join("desktop-pet.ws.json");
     let pet_home = dir.join("pet-home");
     let err_log = dir.join("executor.err.log");
-    let child = launch_managed(&fake, &port_file, &pet_home, Some(&err_log)).expect("拉起假执行体");
+    let child = launch_managed(
+        &fake,
+        &port_file,
+        Some(&ws_config),
+        &pet_home,
+        Some(&err_log),
+    )
+    .expect("拉起假执行体");
 
     let mut launched = ChildProcess { child };
     assert!(
@@ -282,6 +314,40 @@ fn launch_managed_passes_port_file_and_env_injection() {
         recorded.contains(&port_text) && recorded.contains(&pet_home.to_string_lossy().as_ref()),
         "记录：{recorded:?} 应含端口文件与 pet home 路径"
     );
+    // 统一通道反连 WS 配置文件落点（Some = 注入 env）
+    assert!(
+        recorded.contains("desktop-pet.ws.json"),
+        "记录：{recorded:?} 应含 WS 配置文件路径"
+    );
     let stderr = std::fs::read_to_string(&err_log).expect("stderr 应落日志文件");
     assert!(stderr.contains("oops-from-stderr"), "{stderr:?}");
+}
+
+#[test]
+fn launch_managed_without_ws_config_omits_env() {
+    let dir = TempDir::new("launch-nows");
+    // 假执行体把 WS env 落盘（带方括号哨兵——未注入时展开为空或字面量）
+    let fake = write_fake_exe(
+        &dir.path,
+        "launch-nows-fake",
+        "@echo off\necho WS=[%NEMESIS_PET_WS_CONNECT%] > \"%~dp0launch.txt\"\n",
+        "echo \"WS=[$NEMESIS_PET_WS_CONNECT]\" > \"$(dirname \"$0\")/launch.txt\"\n",
+    );
+    let pet_home = dir.join("pet-home");
+    let child =
+        launch_managed(&fake, &dir.join("pet.port"), None, &pet_home, None).expect("拉起假执行体");
+    let mut launched = ChildProcess { child };
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            launched.try_exit().is_some()
+        }),
+        "假执行体应自行退出"
+    );
+    let recorded = std::fs::read_to_string(dir.join("launch.txt")).expect("应落下启动参数记录");
+    let line = recorded.trim();
+    // cmd 批处理对未定义变量保持字面量；sh 展开为空——两者都 = 未注入
+    assert!(
+        line == "WS=[]" || line == "WS=[%NEMESIS_PET_WS_CONNECT%]",
+        "None 时不得注入 WS env（实际 {line:?}）"
+    );
 }

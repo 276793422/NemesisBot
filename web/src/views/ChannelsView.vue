@@ -17,6 +17,8 @@ const selectedChannel = ref<string | null>(null)
 const channelDetail = ref<any>({})
 const editConfig = ref('')
 const editing = ref(false)
+// 一键开关（2026-12-25 桌宠批）：切换中的通道名（防抖 + busy 态）。
+const togglingName = ref<string | null>(null)
 const activeTab = ref<'local' | 'cloud' | 'voice' | 'bridge' | 'relay'>('local')
 
 const channelLabels: Record<string, string> = {
@@ -24,10 +26,12 @@ const channelLabels: Record<string, string> = {
   whatsapp: 'WhatsApp', feishu: '飞书', slack: 'Slack', line: 'LINE',
   onebot: 'OneBot', qq: 'QQ', dingtalk: '钉钉', maixcam: 'MaixCam', external: 'External',
   bluesky: 'Bluesky', email: 'Email', irc: 'IRC', matrix: 'Matrix',
-  mastodon: 'Mastodon', signal: 'Signal',
+  mastodon: 'Mastodon', signal: 'Signal', desktoppet: '桌宠',
 }
 
-const localNames = new Set(['web', 'websocket'])
+// 本地通道白名单：web/websocket 是本机 HTTP/WS 暴露面，desktoppet 走本机
+// 127.0.0.1 行协议连桌宠进程（2026-12-25 拍板——此前漏列被误归云端通道）。
+const localNames = new Set(['web', 'websocket', 'desktoppet'])
 
 const localChannels = computed(() => channels.value.filter(ch => localNames.has(ch.name)))
 const cloudChannels = computed(() => channels.value.filter(ch => !localNames.has(ch.name)))
@@ -73,6 +77,23 @@ async function updateChannel() {
     await loadChannels()
   } catch (e: any) {
     toast.error('保存失败: ' + e)
+  }
+}
+
+// 一键开关：channels.set_enabled 只动 enabled 键写盘；通道实例在网关
+// 装配期构造，重启网关后生效（后端响应 apply:"restart"，toast 如实转述）。
+async function toggleChannel(ch: ChannelInfo) {
+  if (togglingName.value) return
+  const next = !ch.enabled
+  togglingName.value = ch.name
+  try {
+    await request('channels', 'set_enabled', { name: ch.name, enabled: next })
+    ch.enabled = next
+    toast.success(`${channelLabels[ch.name] || ch.name} 已${next ? '启用' : '停用'}，重启网关后生效`)
+  } catch (e: any) {
+    toast.error('切换失败: ' + e)
+  } finally {
+    togglingName.value = null
   }
 }
 
@@ -125,6 +146,14 @@ onMounted(loadChannels)
                   <span class="badge" :class="ch.enabled ? 'badge-success' : 'badge-neutral'">
                     {{ ch.enabled ? '已启用' : '未启用' }}
                   </span>
+                  <!-- 一键开关（2026-12-25 桌宠批）：@click.stop 防误触进详情 -->
+                  <div style="margin-top: var(--space-2);">
+                    <label class="ch-toggle" :class="{ on: ch.enabled, busy: togglingName === ch.name }" @click.stop
+                      :title="ch.enabled ? '点击停用（重启网关后生效）' : '点击启用（重启网关后生效）'">
+                      <input type="checkbox" :checked="ch.enabled" :disabled="togglingName === ch.name" @change="toggleChannel(ch)" />
+                      <span class="ch-toggle-track"><span class="ch-toggle-thumb"></span></span>
+                    </label>
+                  </div>
                 </div>
               </div>
             </div>
@@ -139,6 +168,13 @@ onMounted(loadChannels)
                   <span class="badge" :class="ch.enabled ? 'badge-success' : 'badge-neutral'">
                     {{ ch.enabled ? '已启用' : '未启用' }}
                   </span>
+                  <div style="margin-top: var(--space-2);">
+                    <label class="ch-toggle" :class="{ on: ch.enabled, busy: togglingName === ch.name }" @click.stop
+                      :title="ch.enabled ? '点击停用（重启网关后生效）' : '点击启用（重启网关后生效）'">
+                      <input type="checkbox" :checked="ch.enabled" :disabled="togglingName === ch.name" @change="toggleChannel(ch)" />
+                      <span class="ch-toggle-track"><span class="ch-toggle-thumb"></span></span>
+                    </label>
+                  </div>
                 </div>
               </div>
             </div>
@@ -201,4 +237,35 @@ onMounted(loadChannels)
   color: var(--accent);
   border-bottom-color: var(--accent);
 }
+/* 一键开关（2026-12-25 桌宠批）：紧凑滑块开关 */
+.ch-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.ch-toggle input { display: none; }
+.ch-toggle-track {
+  width: 30px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--border, #ccc);
+  position: relative;
+  display: inline-block;
+  transition: background 0.15s;
+}
+.ch-toggle-thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  transition: left 0.15s;
+}
+.ch-toggle.on .ch-toggle-track { background: var(--accent, #4a9eff); }
+.ch-toggle.on .ch-toggle-thumb { left: 16px; }
+.ch-toggle.busy { opacity: 0.6; pointer-events: none; }
 </style>

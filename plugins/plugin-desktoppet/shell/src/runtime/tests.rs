@@ -792,6 +792,97 @@ fn no_interactive_session_means_unavailable_until_one_appears() {
 }
 
 // ---------------------------------------------------------------------------
+// 待机（auto_start 关：默认不拉起）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn standby_does_not_launch_until_asked() {
+    let rig = Rig::new("standby");
+    rig.start_standby();
+
+    assert!(rig.wait_phase(Phase::Standby, T), "应进入待机");
+    // 稳定在待机：不碰执行体（不定位 / 不预检 / 不拉起）
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(rig.rt.phase(), Phase::Standby);
+    assert_eq!(rig.executor.launches(), 0, "待机不应拉起");
+    assert_eq!(rig.executor.prechecks(), 0, "待机不应预检");
+    let snap = rig.rt.snapshot();
+    assert_eq!(snap.pid, None);
+    assert_eq!(snap.last_error, None, "待机不是错误");
+    assert_eq!(snap.consecutive_failures, 0);
+
+    // 面板唤出：从头拉起
+    assert!(rig.rt.request_launch());
+    let snap = running(&rig);
+    assert_eq!(snap.pid, Some(5001));
+    assert_eq!(rig.executor.launches(), 1);
+    assert_eq!(rig.executor.prechecks(), 1);
+    assert_eq!(snap.restarts, 0);
+    let texts = recent_texts(&snap);
+    assert!(texts[0].starts_with("已接管桌宠"), "{texts:?}");
+    assert_eq!(texts[1], "面板请求唤出桌宠", "{texts:?}");
+}
+
+#[test]
+fn standby_adopts_an_independently_launched_pet() {
+    // 用户自己双击了桌宠（独立形态在场）：待机照常接管，只是不主动拉起
+    let rig = Rig::new("standby-adopt");
+    let pet = rig.executor.track(FakePet::start(&rig.port_file, 4242));
+    rig.start_standby();
+
+    let snap = running(&rig);
+    assert_eq!(snap.pid, Some(4242));
+    assert_eq!(rig.executor.launches(), 0, "接管不拉起");
+    assert_eq!(rig.executor.prechecks(), 0);
+    let texts = recent_texts(&snap);
+    assert!(
+        texts[0].starts_with("已接管桌宠"),
+        "待机接管应照常记账：{texts:?}"
+    );
+
+    // 用户关掉它：记「用户关闭」，不回待机也不拉起（auto_start 只管
+    // 网关启动那一拍，之后的去留归用户）
+    pet.broadcast_quit(None);
+    pet.kill();
+    reaches(&rig, Phase::UserStopped);
+    assert!(
+        !wait_until(Duration::from_millis(600), || rig.executor.launches() > 0),
+        "待机接管过的桌宠被关闭后也不应自动拉起"
+    );
+}
+
+#[test]
+fn unavailable_during_standby_returns_to_standby_without_launching() {
+    let interactive = Arc::new(AtomicBool::new(false));
+    let probe = {
+        let interactive = Arc::clone(&interactive);
+        move || Some(interactive.load(Ordering::Relaxed))
+    };
+    let rig = Rig::with_timing_and_probe("standby-unavailable", fast_timing(), probe);
+    rig.start_standby();
+    reaches(&rig, Phase::Unavailable);
+    assert_eq!(rig.executor.launches(), 0);
+
+    // 桌面恢复：回待机（不是启动中——待机的「不拉起」意图要保留）
+    interactive.store(true, Ordering::Relaxed);
+    assert!(
+        rig.wait_phase(Phase::Standby, T),
+        "恢复后应回待机，实际：{}",
+        rig.rt.snapshot().phase.label()
+    );
+    // 稳定回待机：不拉起
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(rig.rt.phase(), Phase::Standby);
+    assert_eq!(rig.executor.launches(), 0);
+    assert_eq!(rig.executor.prechecks(), 0);
+
+    // 面板唤出照常能拉起
+    assert!(rig.rt.request_launch());
+    let snap = running(&rig);
+    assert_eq!(snap.pid, Some(5001));
+}
+
+// ---------------------------------------------------------------------------
 // 启动幂等 / 停机 / 多监督器
 // ---------------------------------------------------------------------------
 
@@ -808,7 +899,7 @@ fn start_is_idempotent_and_kick_rereads_state() {
     let pet = rig.executor.pets()[0].clone();
 
     assert!(
-        rig.rt.start(rig.executor.clone()),
+        rig.rt.start(rig.executor.clone(), true),
         "已在跑：第二次启动应无副作用地成功"
     );
     std::thread::sleep(Duration::from_millis(150));
@@ -859,7 +950,7 @@ fn stop_disconnects_without_quit() {
     );
 
     // 再次启动：原样接管同一个桌宠（不拉新的）
-    assert!(rig.rt.start(rig.executor.clone()));
+    assert!(rig.rt.start(rig.executor.clone(), true));
     let snap = running(&rig);
     assert_eq!(snap.pid, Some(5001));
     assert_eq!(rig.executor.launches(), 1);
@@ -891,7 +982,7 @@ fn two_runtimes_adopt_the_same_pet() {
         fast_timing(),
         || Some(true),
     ));
-    assert!(other.0.start(rig.executor.clone()));
+    assert!(other.0.start(rig.executor.clone(), true));
     assert!(wait_until(T, || other.0.phase() == Phase::Running));
     rig.start();
 

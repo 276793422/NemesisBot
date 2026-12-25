@@ -1,13 +1,14 @@
 [package]
 name = "plugin-desktoppet"
-version = "0.1.1"
+version = "0.1.2"
 license = "AGPL-3.0-only"
 edition = "2024"
-description = "NemesisBot 桌宠插件壳——np_* ABI v3 C-ABI 薄壳：监督 nemesisbot pet 形态宿主进程（进程内 dll 桌宠 UI）并转发工具面（cdylib，零 GUI 依赖）"
+description = "NemesisBot 桌宠插件——np_* ABI v3 C-ABI 插件 + pet_* 宿主 ABI 单 dll（gateway 装载调 np_*；nemesisbot pet 进程 LoadLibrary 同一文件调 pet_* 起 winit/wgpu 宿主循环）"
 
 # workspace 成员（根清单在 ../Cargo.toml，与桌宠执行体 pet/ 同仓）。
 # 构建一律从仓根跑：cd plugins/plugin-desktoppet && cargo build --release
-# Output: target/release/plugin_desktoppet.dll (libplugin_desktoppet.so / .dylib)
+# Output: target/release/plugin_desktoppet.dll（单 dll 融合 2026-12-25：
+#         np_* 与 pet_* 六导出共存于本 cdylib，desktop_pet.dll 退役）
 #
 # 三方插件开发形态（fixture-pure-plugin 同款纪律）：契约文件逐字节副本 +
 # drift 测试钉死，不依赖宿主 workspace。
@@ -28,6 +29,14 @@ base64 = "0.22"
 # 工具表单一真相源（动作词表 / 参数校验 / 工具 schema），与桌宠自带的
 # MCP 服务同源——壳不重复列动作名。
 desktop-pet-proto = { path = "../proto" }
+# 桌宠执行体（单 dll 融合 2026-12-25）：pet 的 pet_* 六导出随依赖链静态
+# 并入本 cdylib（符号由 src/lib.rs 的 #[used] 锚表钉成链接根——链接器对
+# 没被拉进链接的导出静默丢弃，锚表承重；导出面由 tests/export_surface.rs
+# 回归锁钉死，无需 build.rs /EXPORT）。gateway 只调 np_*，UI 初始化代码在
+# gateway 进程内不执行——winit/wgpu 渲染循环仍只跑在 nemesisbot pet 宿主
+# 进程（崩溃域语义不变；代价 = gateway 地址空间多映射渲染栈静态代码，
+# 交付面单 dll——用户 2026-12-25 拍板接受）。
+desktop-pet = { path = "../pet" }
 
 [dev-dependencies]
 # 集成测试经真实 DLL 验导出面（LoadLibrary/GetProcAddress 全链）

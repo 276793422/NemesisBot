@@ -45,6 +45,17 @@ pub enum AuthMethod {
         /// 凭据绑定的插件注册名（= 允许的 WSAPI 模块名）。
         plugin: String,
     },
+    /// 消费方凭据会话（统一通道反连，2026-12-25）：auth 帧 `role` 字段
+    /// 声明 + 消费方注册表校验通过（凭据由消费方自己的 authenticator
+    /// 校验——一次性 token 等形态各管各的）。整个会话的帧分发按 role
+    /// 移交给消费方回调（[`crate::ws_consumer`]）——不进 ws_router、
+    /// 不进 legacy bus 路径（同 WorkflowChat/PluginUi 的能力限权纪律，
+    /// fail-closed）；会话存在只为复用 SendQueue 下行写口与连接生命
+    /// 周期管理（断线清理/逐出/停机信号）。
+    Consumer {
+        /// 消费方 role（auth 帧声明，注册表匹配键；如 `"desktoppet"`）。
+        role: String,
+    },
 }
 
 // Session

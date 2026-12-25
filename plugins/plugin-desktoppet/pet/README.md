@@ -5,7 +5,9 @@
 所有动画都是三角函数（呼吸、眨眼、走路、跳跃……没有关键帧文件）。
 
 > 2026-12-21 进程形态重构：NemesisBot 部署形态 = nemesisbot pet 进程 LoadLibrary
-> 直载 `desktop_pet.dll`（托管由宿主承载）；本 README 描述的独立 exe 形态照常
+> 直载宿主 dll 承载桌宠（2026-12-25 单 dll 融合后装载的是插件壳
+> `plugin_desktoppet.dll`——本 crate 的 `pet_*` 六导出静态并入其中，
+> `desktop_pet.dll` 不再随包部署）；本 README 描述的独立 exe 形态照常
 > 可用。对话框在两种形态下都是**桌宠进程内的第二个窗口**（双击桌宠 / 右键菜单
 > 「对话」呼出；此前的 `--chat` 子进程模式已退役）。独立形态没有 gateway 时，
 > 外部 Agent 以 `{"hello":"channel"}` 握手连入行协议即可充当对话通道。插件集成

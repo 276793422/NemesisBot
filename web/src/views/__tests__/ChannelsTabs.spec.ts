@@ -56,3 +56,53 @@ describe('ChannelsView TAB 结构', () => {
     expect(w.text()).toContain('QUIC 中继（内网穿透）')
   })
 })
+
+// 通道一键开关（2026-12-25 桌宠批）：卡片滑块 → channels.set_enabled，
+// 只动 enabled 键；@click.stop 防误触进详情。
+describe('ChannelsView 通道一键开关', () => {
+  it('toggle 调 set_enabled 翻本地态，且不触发详情加载', async () => {
+    requestMock.mockImplementation((mod: string, cmd: string) => {
+      if (mod === 'channels' && cmd === 'list') {
+        return Promise.resolve({
+          channels: [
+            { name: 'desktoppet', enabled: false },
+            { name: 'telegram', enabled: false },
+          ],
+        })
+      }
+      return Promise.resolve({})
+    })
+    const w = mount(ChannelsView)
+    await flushPromises()
+    // 默认本地 TAB：只有桌宠卡片（telegram 归云端 TAB）
+    const toggles = w.findAll('.ch-toggle')
+    expect(toggles.length).toBe(1)
+    await toggles[0].find('input').setValue(true)
+    await flushPromises()
+    expect(requestMock).toHaveBeenCalledWith('channels', 'set_enabled', {
+      name: 'desktoppet',
+      enabled: true,
+    })
+    // 本地态已翻（开关 on 类 + badge 文案）
+    expect(w.find('.ch-toggle').classes()).toContain('on')
+    expect(w.text()).toContain('已启用')
+    // @click.stop：切开关绝不触发 channels.get（详情加载）
+    const getCalls = requestMock.mock.calls.filter((c: any[]) => c[1] === 'get')
+    expect(getCalls.length).toBe(0)
+  })
+
+  it('云端通道卡片同样带开关', async () => {
+    requestMock.mockImplementation((mod: string, cmd: string) => {
+      if (mod === 'channels' && cmd === 'list') {
+        return Promise.resolve({ channels: [{ name: 'telegram', enabled: true }] })
+      }
+      return Promise.resolve({})
+    })
+    const w = mount(ChannelsView)
+    await flushPromises()
+    await w.findAll('.ch-tab').find(b => b.text() === '云端通道')!.trigger('click')
+    await flushPromises()
+    expect(w.findAll('.ch-toggle').length).toBe(1)
+    expect(w.find('.ch-toggle').classes()).toContain('on')
+  })
+})

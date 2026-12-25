@@ -131,7 +131,7 @@ fn starting_rig_with(tag: &str, hold: Duration, timing: Timing) -> Rig {
         inner: rig.executor.clone(),
         hold,
     });
-    assert!(rig.rt.start(slow), "监督线程应能启动");
+    assert!(rig.rt.start(slow, true), "监督线程应能启动");
     assert_eq!(rig.rt.phase(), Phase::Starting);
     rig
 }
@@ -169,7 +169,7 @@ fn run(rig: &Rig, name: &str, args: Value, ctx: &NpToolContext) -> Result<Value,
 fn tool_table_passes_host_validation() {
     let list = parse_tools_list(&tools_json()).expect("工具表应过宿主校验");
     let names: Vec<&str> = list.iter().map(|d| d.name.as_str()).collect();
-    assert_eq!(names, ["query", "act", "launch", "quit"]);
+    assert_eq!(names, ["query", "act", "launch", "quit", "auto_start"]);
     for d in &list {
         assert!(d.description.len() <= 4000, "{} 描述超帽", d.name);
         assert_eq!(d.mode, "sync");
@@ -183,6 +183,13 @@ fn tool_table_passes_host_validation() {
     assert_eq!(list[1].parameters, proto::act_schema());
     assert!(list[2].parameters.is_null());
     assert!(list[3].parameters.is_null());
+    // auto_start 是唯一带参数的生死面工具：enabled 必填布尔
+    assert!(list[4].parameters.is_object());
+    assert!(
+        list[4].parameters.to_string().contains("enabled"),
+        "auto_start 参数说明要写 enabled：{}",
+        list[4].parameters
+    );
 }
 
 #[test]
@@ -204,6 +211,10 @@ fn descriptions_cover_the_rules_the_caller_must_know() {
         assert!(d.description.contains("只有桌宠面板能调"), "{}", d.name);
     }
     assert!(list[3].description.contains("不会自动重新拉起"));
+    let auto_start = &list[4].description;
+    // 人的决定 + 默认关 + 不当场蹦（下次启动才生效）都要说清楚
+    assert!(auto_start.contains("默认关"), "{auto_start}");
+    assert!(auto_start.contains("下次网关启动生效"), "{auto_start}");
 }
 
 #[test]
@@ -836,4 +847,130 @@ fn accepted_reply_shape_is_flat_and_phase_wins() {
     // 桌宠应答不是对象（不该出现）：只回阶段与 ok
     let odd = accepted(json!("fine"), Phase::Running);
     assert_eq!(odd, json!({"phase": "running", "ok": true}));
+}
+
+// ---------------------------------------------------------------------------
+// auto_start：壳面工具（写壳配置不走桌宠，由 lib.rs 拦截分流到这里）
+// ---------------------------------------------------------------------------
+
+/// 手构一个最小 `PluginState`（set_auto_start 不走监督器，runtime 恒 None；
+/// `with_store` = 是否给壳配置存储——false 是「宿主没给配置目录」形态）。
+fn minimal_state(tmp: &crate::testutil::TempDir, with_store: bool) -> crate::PluginState {
+    crate::PluginState {
+        runtime: std::sync::Mutex::new(None),
+        port_file: tmp.path.join("pet.port"),
+        ws_config_file: None,
+        data_dir: None,
+        config_store: with_store.then(|| crate::shell_config::ShellConfigStore::new(&tmp.path)),
+        auto_start: std::sync::atomic::AtomicBool::new(false),
+        timing: Timing::default(),
+    }
+}
+
+#[test]
+fn auto_start_requires_the_panel_source() {
+    let tmp = crate::testutil::TempDir::new("tools-autostart-gate");
+    let st = minimal_state(&tmp, true);
+    for ctx in [agent_ctx(), NpToolContext::default()] {
+        let err = set_auto_start(&st, &json!({"enabled": true}), &ctx).unwrap_err();
+        assert!(err.contains("只能由用户在桌宠面板里操作"), "{err}");
+    }
+    assert!(
+        !st.auto_start.load(std::sync::atomic::Ordering::Relaxed),
+        "被拒的调用不许改镜像"
+    );
+    assert!(
+        !tmp.path.join("desktoppet.json").exists(),
+        "被拒的调用不许写盘"
+    );
+}
+
+#[test]
+fn panel_can_toggle_auto_start_and_it_persists() {
+    let tmp = crate::testutil::TempDir::new("tools-autostart-toggle");
+    let st = minimal_state(&tmp, true);
+    // 打开：写盘 + 更新镜像 + 注记说清「下次启动才生效，现在想看就唤出」
+    let out = set_auto_start(&st, &json!({"enabled": true}), &ui_ctx()).expect("面板应能开");
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["auto_start"], true);
+    let note = out["note"].as_str().unwrap();
+    assert!(note.contains("下次网关启动会自动拉起"), "{out}");
+    assert!(note.contains("唤出"), "要指路面板唤出：{out}");
+    assert!(
+        st.auto_start.load(std::sync::atomic::Ordering::Relaxed),
+        "镜像应跟着改"
+    );
+    // 盘上真相：新读一遍存储就是开（不是只改了内存）
+    let reread = crate::shell_config::ShellConfigStore::new(&tmp.path);
+    assert!(reread.load(), "盘上应存住 true");
+
+    // 关闭：同样写盘 + 镜像回 false + 注记说清已在场的桌宠不受影响
+    let out = set_auto_start(&st, &json!({"enabled": false}), &ui_ctx()).expect("面板应能关");
+    assert_eq!(out["auto_start"], false);
+    let note = out["note"].as_str().unwrap();
+    assert!(note.contains("保持待机"), "{out}");
+    assert!(note.contains("已在场的桌宠不受影响"), "{out}");
+    assert!(
+        !st.auto_start.load(std::sync::atomic::Ordering::Relaxed),
+        "镜像应跟着改"
+    );
+    assert!(!reread.load(), "盘上应存住 false");
+}
+
+#[test]
+fn auto_start_without_enabled_names_the_field() {
+    let tmp = crate::testutil::TempDir::new("tools-autostart-arg");
+    let st = minimal_state(&tmp, true);
+    for bad in [json!({}), json!({"enabled": "yes"}), Value::Null] {
+        let err = set_auto_start(&st, &bad, &ui_ctx()).unwrap_err();
+        assert!(err.contains("缺少 enabled"), "{bad}: {err}");
+        assert!(err.contains("true"), "要说明两个方向：{err}");
+    }
+    assert!(
+        !st.auto_start.load(std::sync::atomic::Ordering::Relaxed),
+        "坏参数不许改镜像"
+    );
+    assert!(!tmp.path.join("desktoppet.json").exists(), "坏参数不许写盘");
+}
+
+#[test]
+fn auto_start_without_a_config_store_updates_the_mirror_honestly() {
+    // 宿主没给配置目录：改不了盘上初值——镜像照改，注记诚实说明重启回落
+    let tmp = crate::testutil::TempDir::new("tools-autostart-nostore");
+    let st = minimal_state(&tmp, false);
+    let out = set_auto_start(&st, &json!({"enabled": true}), &ui_ctx()).expect("应成功");
+    assert_eq!(out["auto_start"], true);
+    let note = out["note"].as_str().unwrap();
+    assert!(note.contains("重启后回落"), "要诚实说明重启回落：{out}");
+    assert!(
+        st.auto_start.load(std::sync::atomic::Ordering::Relaxed),
+        "镜像照改"
+    );
+    // 关闭方向：没有存储本来就默认关——注记照实说
+    let out = set_auto_start(&st, &json!({"enabled": false}), &ui_ctx()).expect("应成功");
+    let note = out["note"].as_str().unwrap();
+    assert!(note.contains("本来就默认关"), "{out}");
+}
+
+#[test]
+fn auto_start_reports_the_write_failure_honestly() {
+    // 配置目录本身不存在：写盘失败要报路径，不静默
+    let st = crate::PluginState {
+        runtime: std::sync::Mutex::new(None),
+        port_file: std::path::PathBuf::from("unused.port"),
+        ws_config_file: None,
+        data_dir: None,
+        config_store: Some(crate::shell_config::ShellConfigStore::new(Path::new(
+            "Z:\\no-such-dir-for-sure\\sub",
+        ))),
+        auto_start: std::sync::atomic::AtomicBool::new(false),
+        timing: Timing::default(),
+    };
+    let err = set_auto_start(&st, &json!({"enabled": true}), &ui_ctx()).unwrap_err();
+    assert!(err.starts_with("写配置文件失败（"), "{err}");
+    assert!(err.contains("no-such-dir-for-sure"), "要带上路径：{err}");
+    assert!(
+        !st.auto_start.load(std::sync::atomic::Ordering::Relaxed),
+        "写盘失败不许改镜像"
+    );
 }

@@ -1,12 +1,14 @@
-//! plugin_desktoppet — 桌宠插件壳（Native Plugin ABI v3，纯轨）。
+//! plugin_desktoppet — 桌宠插件（Native Plugin ABI v3，纯轨；单 dll 融合
+//! 2026-12-25）。
 //!
-//! 形态 = **进程内薄壳 + 完整 pet 形态宿主进程**（2026-12-21 进程形态重构）：
-//! 本 DLL 装进 gateway 进程，只做生命周期监督与工具面转发；拉起的执行体是
-//! `nemesisbot.exe`（`NEMESISBOT_ROLE=desktoppet` 角色短路 → 完整 gateway
-//! 装配 + 进程内 LoadLibrary 直载 `desktop_pet.dll` 桌宠 UI——winit + wgpu
-//! 全在 dll 里），与本壳之间只走本机 TCP 行协议（协议真相源：
-//! `../pet/INTEGRATION.md`）。壳零 GUI/GPU 依赖——桌宠的崩溃域、事件循环
-//! 约束（winit 一进程一循环）都不进 gateway。
+//! 形态 = **一个 dll 两套 ABI**：本 DLL 装进 gateway 进程，只做生命周期
+//! 监督与工具面转发（`np_*`）；拉起的执行体是 `nemesisbot.exe`
+//! （`NEMESISBOT_ROLE=desktoppet` 角色短路 → 纯桌宠宿主 + LoadLibrary
+//! **同一文件**走 `pet_*` 导出起 winit + wgpu 桌宠 UI），与本插件之间只走
+//! 本机 TCP 行协议（协议真相源：`../pet/INTEGRATION.md`）。pet 执行体代码
+//! 经依赖链静态并入本 cdylib——gateway 进程只映射不执行（UI 初始化代码
+//! 在 gateway 内不跑），渲染循环与崩溃域仍在 pet 宿主进程；换取交付面
+//! 单 dll（desktop_pet.dll 退役——用户 2026-12-25 拍板接受）。
 //!
 //! # 导出面
 //!
@@ -16,9 +18,10 @@
 //! | `np_init` / `np_start` / `np_stop` / `np_shutdown` | 生命周期 |
 //! | `np_status` | 运行态快照（监督器阶段 + 桌宠 pid/版本/端口 + 最近动态） |
 //! | `np_emergency_stop` | 急停（冻结工具面 + 通知桌宠停止自主活动，不杀进程） |
-//! | `np_tools_list` / `np_tool_execute` | 工具面（`query`/`act`/`launch`/`quit`，全同步） |
-//! | `np_ui_manifest` / `np_ui_resource` | 内嵌控制面板（四分区，单 DLL 零外部文件） |
+//! | `np_tools_list` / `np_tool_execute` | 工具面（`query`/`act`/`launch`/`quit`/`auto_start`，全同步） |
+//! | `np_ui_manifest` / `np_ui_resource` | 内嵌控制面板（分区，单 DLL 零外部文件） |
 //! | `np_free_string` | 字符串归还 |
+//! | `pet_*` 六导出 | 桌宠宿主 ABI（nemesisbot pet 进程 LoadLibrary 消费；见 `pet/src/ffi.rs`） |
 //!
 //! 全同步（无 `np_job_poll`/`np_job_cancel`）——工具面最重操作也就一次
 //! 行协议往返（秒级超时），异步 job 机制是给长任务留的，用不上。
@@ -68,6 +71,7 @@ mod platform;
 mod policy;
 mod protocol;
 mod runtime;
+mod shell_config;
 #[cfg(test)]
 mod testutil;
 mod tools;
@@ -76,7 +80,7 @@ mod ui;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::panic::AssertUnwindSafe;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -88,6 +92,37 @@ use native_plugin::{
 use policy::{Phase, Timing};
 use protocol::Reply;
 use runtime::Runtime;
+
+// ---------------------------------------------------------------------------
+// pet_* 导出锚（单 dll 融合）
+// ---------------------------------------------------------------------------
+
+// pet 的六导出在本 crate 里零引用。它们能进本 cdylib 的导出表靠两段：
+// ① rustc 为 cdylib 生成的 DEF 会列出上游 rlib 的 #[no_mangle] 符号；
+// ② 链接器对「DEF 列了、定义却没被拉进链接」的导出**静默丢弃**，不报错。
+// 所以光有 DEF 不够——这组 #[used] 静态以函数指针形态把六个符号钉成链接
+// 根，定义进产物、导出才兑现（对照实验：去掉锚表后产物只剩 13 个 np_*，
+// 链接零告警）。无需 /EXPORT 链接参数，build.rs 免设。在场性由
+// tests/export_surface.rs 的 pet 导出回归锁经 LoadLibrary 全链钉死，debug
+// 与 release（thin LTO）两 profile 都要过。pet_* 前缀与壳侧 np_* 零冲突；
+// 真相源 = pet/src/ffi.rs，宿主消费点 = nemesisbot/src/pet_worker.rs。
+// ⚠ 改 pet 导出面（增删/更名）必须同步此锚 + 该回归锁的 PET_EXPORTS
+//   + pet_worker.rs 握手消费点。
+#[used]
+static PET_ANCHOR_ABI_VERSION: extern "C" fn() -> u32 = desktop_pet::ffi::pet_abi_version;
+#[used]
+static PET_ANCHOR_IS_RUNNING: extern "C" fn() -> bool = desktop_pet::ffi::pet_is_running;
+#[used]
+static PET_ANCHOR_STOP: extern "C" fn() = desktop_pet::ffi::pet_stop;
+#[used]
+static PET_ANCHOR_START: unsafe extern "C" fn(*const std::ffi::c_char) -> bool =
+    desktop_pet::ffi::pet_start;
+#[used]
+static PET_ANCHOR_COMMAND: unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_char =
+    desktop_pet::ffi::pet_command;
+#[used]
+static PET_ANCHOR_FREE_STRING: unsafe extern "C" fn(*mut std::ffi::c_char) =
+    desktop_pet::ffi::pet_free_string;
 
 /// 裸身份名（= 工具前缀 = `plugin_<本值>` 库名）。np_plugin_name 与
 /// np_tools_list 工具前缀共同指向此值——纯轨身份单一真相源。
@@ -124,8 +159,16 @@ struct PluginState {
     runtime: Mutex<Option<Arc<Runtime>>>,
     /// 端口文件（测试缝 `NEMESIS_DESKTOPPET_PORT_FILE` 覆盖，缺省落全局临时目录）。
     port_file: PathBuf,
+    /// 统一通道反连 WS 配置文件落点（自有配置目录派生；宿主没给自有目录 =
+    /// None——不注入 env，pet 无 WS 客户端，行协议兼容窗口）。
+    ws_config_file: Option<PathBuf>,
     /// 插件数据目录（宿主 vtable 给的 `<workspace>/plugins/plugin_desktoppet`）。
     data_dir: Option<PathBuf>,
+    /// 壳配置存储（宿主没给自有配置目录 = None——`auto_start` 恒缺省关）。
+    config_store: Option<shell_config::ShellConfigStore>,
+    /// 「随网关启动自动拉起」运行态镜像：init 时读盘定初值，`auto_start`
+    /// 工具改（写盘 + 更新镜像）；`np_start` 按它定监督线程初相。
+    auto_start: AtomicBool,
     timing: Timing,
 }
 
@@ -228,6 +271,16 @@ fn plugin_data_dir(host: &HostServices) -> Option<PathBuf> {
     path_from_cbuf(&buf, written)
 }
 
+/// 插件自有配置目录（宿主 vtable；拿不到 = None——壳配置缺席，
+/// `auto_start` 恒缺省关）。
+fn plugin_owned_config_dir(host: &HostServices) -> Option<PathBuf> {
+    let get = host.get_plugin_owned_config_dir?;
+    let name = CString::new(PLUGIN_FILE_STEM).ok()?;
+    let mut buf = vec![0 as c_char; PATH_BUF_LEN];
+    let written = get(name.as_ptr(), buf.as_mut_ptr(), buf.len());
+    path_from_cbuf(&buf, written)
+}
+
 // ---------------------------------------------------------------------------
 // 生命周期 7 符号（必备面）
 // ---------------------------------------------------------------------------
@@ -270,14 +323,41 @@ fn init_state(host: Option<HostServices>, config: Option<&str>) -> c_int {
     let _ = config;
     logging::install(&host);
     let data_dir = plugin_data_dir(&host);
-    let port_file = executor::port_file_from(
-        executor::override_from(std::env::var(executor::PORT_FILE_OVERRIDE_ENV).ok()),
-        &std::env::temp_dir(),
-    );
+    // 端口文件落点：覆盖 env（隔离/测试）优先；缺省 = 宿主自有配置目录下的
+    // 私有会合文件（地址即身份——只有本 gateway 知道路径，多脑互连被拓扑
+    // 挡死）；宿主没给自有目录 = 降级全局 temp（pet 侧单属主认领兜底）。
+    let override_path =
+        executor::override_from(std::env::var(executor::PORT_FILE_OVERRIDE_ENV).ok());
+    let owned_dir = plugin_owned_config_dir(&host);
+    if override_path.is_none()
+        && let Some(dir) = owned_dir.as_deref()
+    {
+        // pet 进程要在该目录写端口文件——确保目录存在（失败留给 pet
+        // 侧诚实报错，不在这里炸 init）。
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let port_file =
+        executor::port_file_from(override_path, owned_dir.as_deref(), &std::env::temp_dir());
+    // 统一通道反连 WS 配置文件落点：与 gateway `build_pet_link` 写出地址同源
+    // （自有配置目录派生）。文件此刻不在场是合法态（装配时序 gateway 在
+    // np_start 之后才写出），pet 侧每次连接尝试重读、缺席退避。
+    let ws_config_file = executor::ws_config_file_from(owned_dir.as_deref());
+    // 壳配置（auto_start）：宿主没给自有配置目录 = 缺席，缺省关；
+    // 文件缺失 / 损坏也缺省关——存量升级默认不蹦，坏文件不复活自动拉起。
+    let config_store = plugin_owned_config_dir(&host)
+        .map(|dir| shell_config::ShellConfigStore::new(Path::new(&dir)));
+    let auto_start = config_store.as_ref().is_some_and(|store| store.load());
+    let ws_note = ws_config_file
+        .as_ref()
+        .map(|p| format!("反连 WS 配置 {}", p.display()))
+        .unwrap_or_else(|| "反连 WS 配置缺席（pet 无 WS 客户端）".to_string());
     let fresh = Arc::new(PluginState {
         runtime: Mutex::new(None),
         port_file: port_file.clone(),
+        ws_config_file,
         data_dir: data_dir.clone(),
+        config_store,
+        auto_start: AtomicBool::new(auto_start),
         timing: Timing::default(),
     });
     let previous = {
@@ -290,12 +370,12 @@ fn init_state(host: Option<HostServices>, config: Option<&str>) -> c_int {
     }
     match data_dir {
         Some(dir) => logging::info(&format!(
-            "桌宠插件已初始化（端口文件 {}，数据目录 {}）",
+            "桌宠插件已初始化（{ws_note}；端口文件 {}，数据目录 {}）",
             port_file.display(),
             dir.display()
         )),
         None => logging::info(&format!(
-            "桌宠插件已初始化（端口文件 {}，宿主未提供数据目录）",
+            "桌宠插件已初始化（{ws_note}；端口文件 {}，宿主未提供数据目录）",
             port_file.display()
         )),
     }
@@ -327,10 +407,13 @@ fn start_supervisor() -> c_int {
     };
     let mut executor =
         executor::LocalExecutor::new(st.port_file.clone(), st.timing).with_env_override();
+    if let Some(ws) = &st.ws_config_file {
+        executor = executor.with_ws_config_file(ws.clone());
+    }
     if let Some(dir) = &st.data_dir {
         executor = executor.with_err_log(dir.join(ERR_LOG_NAME));
     }
-    if !rt.start(Arc::new(executor)) {
+    if !rt.start(Arc::new(executor), st.auto_start.load(Ordering::Acquire)) {
         stop_runtime(Some(&st));
         return NP_ERR_INTERNAL;
     }
@@ -414,6 +497,10 @@ fn status_payload(st: &PluginState) -> String {
         obj.insert(
             "failed_attempts".into(),
             serde_json::json!(snapshot.failed_attempts),
+        );
+        obj.insert(
+            "auto_start".into(),
+            serde_json::json!(st.auto_start.load(Ordering::Acquire)),
         );
     }
     payload.to_string()
@@ -516,7 +603,11 @@ fn dispatch_tool(name: &str, args: Option<&str>, ctx: Option<&str>) -> String {
     serde_json::to_string(&result).unwrap_or_else(|_| RESULT_SERIALIZE_FAILED.to_string())
 }
 
-/// 工具执行检查链：未 init → 急停 → 参数/上下文解析 → 停机 → 派发。
+/// 工具执行检查链：未 init → 急停 → 参数/上下文解析 → `auto_start` 拦截
+/// 分流 → 停机 → 派发。
+///
+/// `auto_start` 在「停机」闸**之前**拦截：它写壳配置不走监督器，监督器
+/// 停着（或没起过）也能切开关；冻结 / 未初始化闸照常前置。
 fn dispatch_checked(
     name: &str,
     args: Option<&str>,
@@ -538,6 +629,9 @@ fn dispatch_checked(
         Some(raw) => serde_json::from_str(raw).unwrap_or_default(),
         None => NpToolContext::default(),
     };
+    if name == tools::TOOL_AUTO_START {
+        return tools::set_auto_start(&st, &args, &ctx);
+    }
     let Some(rt) = current_runtime(&st) else {
         return Err(policy::refused_reason(Phase::Stopped, None));
     };

@@ -19,6 +19,27 @@ fn parse_accepts_workflow_chat_shape() {
 }
 
 #[test]
+fn parse_accepts_consumer_role_shape() {
+    // 消费方形态（统一通道反连）：role 声明 + 消费方 token。
+    let f = parse_auth_frame(r#"{"type":"auth","role":"desktoppet","token":"one-shot"}"#)
+        .expect("合法 consumer role auth 帧");
+    assert_eq!(f.role.as_deref(), Some("desktoppet"));
+    assert_eq!(f.token.as_deref(), Some("one-shot"));
+    assert!(f.workflow_chat.is_none());
+    assert!(f.pwd.is_none());
+}
+
+#[test]
+fn parse_role_absent_defaults_to_none_dashboard_semantics() {
+    // role 缺省 = dashboard 既有语义（旧客户端零迁移）。
+    let f = parse_auth_frame(r#"{"type":"auth","token":"t-123"}"#).expect("dashboard 帧");
+    assert!(f.role.is_none());
+    // role 显式空串也合法载荷（裁决由 nemesis-web 臂过滤空串）。
+    let f = parse_auth_frame(r#"{"type":"auth","role":""}"#).expect("空 role 合法载荷");
+    assert_eq!(f.role.as_deref(), Some(""));
+}
+
+#[test]
 fn parse_accepts_bootstrap_shape_all_fields_absent() {
     // 引导态：客户端发 `{"type":"auth"}`（token 缺省）——合法（服务端
     // 引导凭据态下空 token 放行）。

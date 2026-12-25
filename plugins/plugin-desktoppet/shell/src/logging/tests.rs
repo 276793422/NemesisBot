@@ -47,6 +47,7 @@ fn host_with_log(log: LogFn) -> HostServices {
         llm_complete: None,
         get_plugin_owned_config_dir: None,
         secret_get: None,
+        request_consumer: None,
     }
 }
 
@@ -105,6 +106,7 @@ fn installed_tracks_slot_state() {
         llm_complete: None,
         get_plugin_owned_config_dir: None,
         secret_get: None,
+        request_consumer: None,
     });
     assert!(!installed());
 }
@@ -127,6 +129,7 @@ fn host_without_log_slot_falls_back_without_panicking() {
         llm_complete: None,
         get_plugin_owned_config_dir: None,
         secret_get: None,
+        request_consumer: None,
     });
     log(LEVEL_INFO, "回落 stderr 的一行");
 }

@@ -15,7 +15,7 @@ use crate::base::Channel;
 
 use super::{
     DesktoppetChannel, DesktoppetConfig, LoopCtx, SESSION_KEY, classify_upstream,
-    parse_port_file_text, port_file_path,
+    parse_port_file_text, port_file_candidates,
 };
 
 /// 测试统一节奏：连接收敛 / 行读等待上限
@@ -30,27 +30,35 @@ const QUIET: Duration = Duration::from_millis(300);
 // ---------------------------------------------------------------------------
 
 #[test]
-fn port_file_path_prefers_config_over_env_over_temp() {
-    // config 覆盖最高（含 trim）
+fn port_file_candidates_explicit_pins_single_file_default_falls_back() {
+    let global = || std::env::temp_dir().join("desktop-pet.port");
+    // config 显式 = 单候选（含 trim），env 在场也不看
     assert_eq!(
-        port_file_path(" C:\\pets\\p.port ", Some("C:\\env\\p.port".into())),
-        std::path::PathBuf::from("C:\\pets\\p.port")
+        port_file_candidates(
+            " C:\\pets\\p.port ",
+            Some("C:\\env\\p.port".into()),
+            "/priv"
+        ),
+        vec![std::path::PathBuf::from("C:\\pets\\p.port")]
     );
-    // config 空 → env
+    // config 空 → env 显式 = 单候选不兜底（测试隔离缝：指向不存在的
+    // 路径就必须哑等，不许摸全局落点撞真桌宠）
     assert_eq!(
-        port_file_path("", Some("C:\\env\\p.port".into())),
-        std::path::PathBuf::from("C:\\env\\p.port")
+        port_file_candidates("", Some("C:\\env\\p.port".into()), "/priv/def.port"),
+        vec![std::path::PathBuf::from("C:\\env\\p.port")]
     );
-    // env 空白 → temp 默认
+    // env 空白 = 没设
     assert_eq!(
-        port_file_path("  ", Some("   ".into())),
-        std::env::temp_dir().join("desktop-pet.port")
+        port_file_candidates("  ", Some("   ".into()), "/priv/def.port"),
+        vec![std::path::PathBuf::from("/priv/def.port"), global(),]
     );
-    // 双空 → temp 默认
+    // 双空 + 私有缺省 = 私有优先 + 全局兜底（独立形态桌宠发现）
     assert_eq!(
-        port_file_path("", None),
-        std::env::temp_dir().join("desktop-pet.port")
+        port_file_candidates("", None, "/priv/def.port"),
+        vec![std::path::PathBuf::from("/priv/def.port"), global(),]
     );
+    // 缺省私有路径也空（旧形态构造）= 只有全局（等价旧行为）
+    assert_eq!(port_file_candidates("", None, ""), vec![global()]);
 }
 
 #[test]
@@ -160,6 +168,7 @@ impl TestSetup {
             DesktoppetChannel::new(
                 DesktoppetConfig {
                     port_file: port_file.display().to_string(),
+                    default_port_file: String::new(),
                 },
                 bus_tx,
             )
@@ -420,6 +429,7 @@ async fn start_is_idempotent_and_stop_cleans_state() {
     let channel = DesktoppetChannel::new(
         DesktoppetConfig {
             port_file: port_file.display().to_string(),
+            default_port_file: String::new(),
         },
         bus_tx,
     )
@@ -613,4 +623,50 @@ async fn handshake_window_event_buffer_cap_drops_beyond_32() {
     // 超帽帧（t33-t40）不得出现：静默窗内总线无更多消息
     let extra = tokio::time::timeout(QUIET, setup.bus_rx.recv()).await;
     assert!(extra.is_err(), "dropped frames must not surface: {extra:?}");
+}
+
+#[tokio::test]
+async fn chat_owned_rejection_warns_once_and_keeps_retrying() {
+    // 2026-12-25 属主绑定：对话链路被其他 gateway 认领时握手被拒
+    // （{"ok":false,"err":"chat_owned"}）——通道侧不入连接态、诚实
+    // warn 限频（episode 一次），退避后继续重试；属主退场（改应答 ok）
+    // 自动接手。
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let setup = TestSetup::new(port).await;
+
+    // 第一幕：握手被拒（chat_owned）
+    let (stream, _) = tokio::time::timeout(WAIT, listener.accept())
+        .await
+        .expect("accept timeout")
+        .expect("accept failed");
+    let mut stream = stream;
+    {
+        let mut hs_reader = BufReader::new(&mut stream);
+        let (raw, _) = tokio::time::timeout(WAIT, read_line_capped(&mut hs_reader, 64 * 1024))
+            .await
+            .expect("hello read timeout")
+            .expect("hello read eof")
+            .expect("hello read error");
+        let hello = String::from_utf8_lossy(&raw).into_owned();
+        assert!(hello.contains("\"hello\":\"channel\""), "got: {hello}");
+    }
+    stream
+        .write_all(b"{\"ok\":false,\"err\":\"chat_owned\"}\n")
+        .await
+        .expect("reject write failed");
+    drop(stream);
+
+    // 被拒 = 不入连接态
+    tokio::time::sleep(QUIET * 3).await;
+    assert!(
+        !setup.channel.is_connected(),
+        "rejected handshake must not register writer"
+    );
+
+    // 第二幕：属主退场（假桌宠改应答 ok）→ 通道自动接手
+    let (r, _w, hello) = serve_one(&listener).await;
+    assert!(hello.contains("\"hello\":\"channel\""), "got: {hello}");
+    drop(r);
+    setup.wait_connected().await;
 }

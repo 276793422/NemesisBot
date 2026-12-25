@@ -26,8 +26,9 @@ pub const PET_PORT_FILE_ENV: &str = "DESKTOP_PET_PORT_FILE";
 
 /// 壳侧端口文件覆盖的环境变量（非空 = 以它为准）。壳与桌宠必须看同一个
 /// 端口文件——拉起时它恒经 [`PET_PORT_FILE_ENV`] 透传给桌宠。隔离实例与
-/// 测试靠它把落点指到私有路径；不设 = 系统临时目录下的全局落点（同一个
-/// 端口文件 = 同一个桌宠身份，与本机独立运行的桌宠共用）。
+/// 测试靠它把落点指到私有路径；不设 = 宿主自有配置目录下的私有落点
+/// （2026-12-25 属主绑定：只有拉起者 gateway 知道路径），宿主没给自有
+/// 目录才降级系统临时目录全局落点。
 pub const PORT_FILE_OVERRIDE_ENV: &str = "NEMESIS_DESKTOPPET_PORT_FILE";
 
 /// 端口文件名（真相源：`pet/src/lib.rs` 的默认落点）
@@ -53,6 +54,15 @@ pub const PET_HOME_OVERRIDE_ENV: &str = "NEMESIS_DESKTOPPET_HOME";
 /// 与托盘 gateway 同 home 必撞锁（第二个进程起不来）。
 pub const PET_HOME_DIR_NAME: &str = ".nemesisbot-pet";
 
+/// 统一通道反连 WS 配置文件环境变量（拉起时条件注入——落点派生得出的实例
+/// 才注；pet 侧每次连接尝试重读该文件拾最新 token，gateway 重启零停机跟进）
+pub const PET_WS_CONNECT_ENV: &str = "NEMESIS_PET_WS_CONNECT";
+
+/// WS 配置文件名。跨编译单元契约：真相源 = `nemesisbot/src/pet_hub.rs` 的
+/// `PET_WS_CONFIG_FILE`，两侧字面量必须一致（pet 侧测试锁名）；落点 =
+/// 插件自有配置目录下（gateway `build_pet_link` 写同一文件）。
+pub const PET_WS_CONFIG_FILE_NAME: &str = "desktop-pet.ws.json";
+
 /// 环境变量覆盖取值（纯函数形态；空白 = 没设）——执行体路径与端口文件共用
 pub fn override_from(value: Option<String>) -> Option<PathBuf> {
     let raw = value?;
@@ -75,12 +85,32 @@ pub fn pet_home_from(
     override_path.or_else(|| user_profile.map(|h| h.join(PET_HOME_DIR_NAME)))
 }
 
-/// 端口文件落点决策（纯函数形态）：覆盖路径优先，否则 `temp_dir` 下的
-/// [`PORT_FILE_NAME`]——与桌宠独立运行时的默认落点是同一个文件。
-pub fn port_file_from(override_path: Option<PathBuf>, temp_dir: &Path) -> PathBuf {
-    override_path
-        .map(|p| PathBuf::from(p.to_string_lossy().trim()))
-        .unwrap_or_else(|| temp_dir.join(PORT_FILE_NAME))
+/// 端口文件落点决策（纯函数形态）：覆盖路径优先（隔离实例/测试显式钉死）；
+/// 其次宿主自有配置目录下的 [`PORT_FILE_NAME`]——**本 gateway 私有会合**
+/// （Dashboard 模型「地址即身份」：只有拉起者知道路径，外来 gateway 拿不到）；
+/// 宿主连自有目录都没给 = 降级 `temp_dir` 全局落点（与桌宠独立运行时的
+/// 默认落点同一个文件，多脑互连在降级形态下靠 pet 侧单属主认领兜底）。
+pub fn port_file_from(
+    override_path: Option<PathBuf>,
+    owned_dir: Option<&Path>,
+    temp_dir: &Path,
+) -> PathBuf {
+    if let Some(p) = override_path {
+        return PathBuf::from(p.to_string_lossy().trim());
+    }
+    if let Some(dir) = owned_dir {
+        return dir.join(PORT_FILE_NAME);
+    }
+    temp_dir.join(PORT_FILE_NAME)
+}
+
+/// WS 配置文件落点决策（纯函数形态）：宿主自有配置目录下的
+/// [`PET_WS_CONFIG_FILE_NAME`]——gateway 装配期经同源 vtable 槽写同一文件，
+/// 壳侧派生即指向 gateway 写的地址；目录缺席 = None（不注入 env，pet 无
+/// WS 客户端，兼容窗口）。文件此刻不在场是合法态：装配时序上 gateway 在
+/// np_start 之后才写出，pet 侧每次连接尝试重读、缺席退避。
+pub fn ws_config_file_from(owned_dir: Option<&Path>) -> Option<PathBuf> {
+    owned_dir.map(|dir| dir.join(PET_WS_CONFIG_FILE_NAME))
 }
 
 /// 定位结果
@@ -200,15 +230,18 @@ pub fn run_capability_check(exe: &Path, timeout: Duration) -> Precheck {
 
 /// 拉起托管形态的桌宠（nemesisbot pet 形态：纯桌宠宿主 + 进程内 dll 桌宠
 /// UI，零 gateway 装配）。stdin / stdout 丢弃；stderr 落日志文件（每次拉起截断；文件开不出
-/// 来就丢弃）。环境注入四件套：
+/// 来就丢弃）。环境注入四件套 + 反连信封：
 /// - [`PET_PORT_FILE_ENV`]：端口文件落点（既有链，不变）；
 /// - [`PET_ROLE_ENV`]＝`desktoppet`：nemesisbot 角色短路的判据；
 /// - [`PET_MANAGED_ENV`]＝`1`：托管形态（监督者租约生死绑定本壳）；
 /// - `NEMESISBOT_HOME`＝[`pet_home_from`](fn@pet_home_from) 的落点：独立
-///   home 防与托盘 gateway 撞 `.gateway.lock`。
+///   home 防与托盘 gateway 撞 `.gateway.lock`；
+/// - [`PET_WS_CONNECT_ENV`]＝`ws_config_file`：统一通道反连 WS 配置文件
+///   落点（None = 不注入，pet 无 WS 客户端——行协议兼容窗口）。
 pub fn launch_managed(
     exe: &Path,
     port_file: &Path,
+    ws_config_file: Option<&Path>,
     pet_home: &Path,
     err_log: Option<&Path>,
 ) -> io::Result<Child> {
@@ -219,6 +252,9 @@ pub fn launch_managed(
         .env(PET_ROLE_ENV, "desktoppet")
         .env(PET_MANAGED_ENV, "1")
         .env("NEMESISBOT_HOME", pet_home);
+    if let Some(ws) = ws_config_file {
+        cmd.env(PET_WS_CONNECT_ENV, ws);
+    }
     cmd.stderr(match err_log.map(std::fs::File::create) {
         Some(Ok(file)) => Stdio::from(file),
         _ => Stdio::null(),
@@ -234,6 +270,7 @@ pub struct LocalExecutor {
     exe_override: Option<PathBuf>,
     pet_home_override: Option<PathBuf>,
     port_file: PathBuf,
+    ws_config_file: Option<PathBuf>,
     err_log: Option<PathBuf>,
     timing: Timing,
 }
@@ -244,6 +281,7 @@ impl LocalExecutor {
             exe_override: None,
             pet_home_override: None,
             port_file,
+            ws_config_file: None,
             err_log: None,
             timing,
         }
@@ -252,6 +290,13 @@ impl LocalExecutor {
     /// 执行体 stderr 的落点
     pub fn with_err_log(mut self, path: PathBuf) -> Self {
         self.err_log = Some(path);
+        self
+    }
+
+    /// 统一通道反连 WS 配置文件落点（`ws_config_file_from` 的派生结果；
+    /// None = 不注入 env，pet 无 WS 客户端）
+    pub fn with_ws_config_file(mut self, path: PathBuf) -> Self {
+        self.ws_config_file = Some(path);
         self
     }
 
@@ -291,8 +336,14 @@ impl ExecutorControl for LocalExecutor {
                 "pet 独立 home 落点取不到（{PET_HOME_OVERRIDE_ENV} 与用户主目录都缺席）"
             )));
         };
-        launch_managed(exe, &self.port_file, &home, self.err_log.as_deref())
-            .map(|child| Box::new(ChildProcess { child }) as Box<dyn Launched>)
+        launch_managed(
+            exe,
+            &self.port_file,
+            self.ws_config_file.as_deref(),
+            &home,
+            self.err_log.as_deref(),
+        )
+        .map(|child| Box::new(ChildProcess { child }) as Box<dyn Launched>)
     }
 }
 

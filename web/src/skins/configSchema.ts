@@ -184,6 +184,7 @@ const CHANNEL_NAMES: Record<string, string> = {
   whatsapp: 'WhatsApp', telegram: 'Telegram', feishu: '飞书', discord: 'Discord',
   maixcam: 'MaixCam', qq: 'QQ', dingtalk: '钉钉', wecom: '企业微信', slack: 'Slack',
   line: 'LINE', onebot: 'OneBot', web: 'Web', websocket: 'WebSocket', external: 'External',
+  desktoppet: '桌宠',
 }
 
 /** 通道字段映射（`channels.<id>.<field>` 的 field 段；所有已配置通道共用）。 */
@@ -222,6 +223,8 @@ const CHANNEL_FIELDS: Record<string, Omit<SchemaField, 'key' | 'default'>> = {
   chat_id: { label: '会话 ID', type: 'string' },
   client_id: { label: 'Client ID', type: 'string' },
   client_secret: { label: 'Client Secret', type: 'string', secret: true },
+  persona_dir: { label: '人格目录', type: 'string' },
+  port_file: { label: '端口文件', type: 'string' },
 }
 
 /** 页标题（pageId → 中文标题；pageId = config 顶层段名）。 */

@@ -26,7 +26,7 @@ impl ModuleHandler for ChannelsHandler {
     }
 
     fn commands(&self) -> &'static [&'static str] {
-        &["list", "get", "update", "test"]
+        &["list", "get", "update", "test", "set_enabled"]
     }
 
     async fn handle_cmd(
@@ -47,6 +47,15 @@ impl ModuleHandler for ChannelsHandler {
                 let data = data.ok_or("missing data")?;
                 let name = crate::handlers::get_str(&data, "name")?;
                 self.update(home, &name, &data)
+            }
+            "set_enabled" => {
+                let data = data.ok_or("missing data")?;
+                let name = crate::handlers::get_str(&data, "name")?;
+                let enabled = data
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .ok_or("missing bool field: enabled")?;
+                self.set_enabled(home, &name, enabled)
             }
             "test" => {
                 let data = data.ok_or("missing data")?;
@@ -126,6 +135,41 @@ impl ChannelsHandler {
             Ok(())
         })?;
         Ok(Some(serde_json::json!({ "updated": true, "name": name })))
+    }
+
+    fn set_enabled(
+        &self,
+        home: &str,
+        name: &str,
+        enabled: bool,
+    ) -> Result<Option<serde_json::Value>, String> {
+        // 通道一键开关（2026-12-25 桌宠批）：typed 定位 channels 段子项
+        // `enabled` 键写盘。与 update 同走 update_config 锁内「serialize
+        // → 校验在册 → 回写 → re-parse」串行模式，只动 enabled 键不触碰
+        // 其余字段（无整档 JSON 上行，无掩码还原面）。
+        // 生效语义：通道实例在 gateway 装配期构造（web_init init_channels），
+        // 写盘后重启网关生效——响应带 apply:"restart"，前端如实标注。
+        super::config::update_config(home, |config| {
+            let mut channels_json = serde_json::to_value(&config.channels)
+                .map_err(|e| format!("failed to serialize channels: {}", e))?;
+            let entry = channels_json
+                .get_mut(name)
+                .ok_or_else(|| format!("channel '{}' not found", name))?;
+            if !entry.is_object() {
+                return Err(format!("channel '{}' config is not an object", name));
+            }
+            entry["enabled"] = serde_json::Value::Bool(enabled);
+            config.channels = serde_json::from_value(channels_json)
+                .map_err(|e| format!("failed to parse updated channels: {}", e))?;
+            Ok(())
+        })?;
+        Ok(Some(serde_json::json!({
+            "updated": true,
+            "name": name,
+            "enabled": enabled,
+            "apply": "restart",
+            "note": "重启网关后生效",
+        })))
     }
 
     fn test(&self, name: &str) -> Result<Option<serde_json::Value>, String> {

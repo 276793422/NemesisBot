@@ -1,7 +1,7 @@
 /* 桌宠面板逻辑（原生 JS，无构建步骤）。
  *
  * 握手契约照夹具（npui-ready → npui-ticket → /ui/exchange → 作用域凭据 → WS）；
- * 工具直调走 plugins.native.call（裸名 query/act/launch/quit），
+ * 工具直调走 plugins.native.call（裸名 query/act/launch/quit/auto_start），
  * 状态轮询走 plugins.native.status（约 2 秒）。
  * 分区切换经宿主导航（window.GCUI.navigate，页内接管零重载）。
  */
@@ -273,6 +273,8 @@
   }
 
   /* ---------- 监督器快照渲染 ---------- */
+  var pendingAutoStart = false;  /* 刚提交未回读核对的自动拉起开关 */
+
   function renderSupervisor(s) {
     if (!s) {
       ['sup-phase', 'sup-pid', 'sup-version', 'sup-port', 'sup-managed',
@@ -293,6 +295,13 @@
       s.managed === false ? '独立运行' : '—');
     setText('sup-relaunches', String(s.relaunches != null ? s.relaunches : 0));
     setText('sup-failed', String(s.failed_attempts != null ? s.failed_attempts : 0));
+    /* 「随网关启动自动拉起」开关（跳过聚焦中 / 刚提交未回读的）——插件级
+       状态，不依赖桌宠在场 */
+    var asw = $('sw-auto_start');
+    if (asw && !focused(asw) && !pendingAutoStart
+        && typeof s.auto_start === 'boolean') {
+      asw.checked = s.auto_start;
+    }
     var le = $('sup-last-error');
     if (s.last_error) {
       le.textContent = s.last_error;
@@ -583,6 +592,23 @@
       setTimeout(poll, 1500);
     }).catch(function (e) {
       logLine('关闭失败：' + e.message);
+    });
+  });
+
+  /* 「随网关启动自动拉起」：壳面工具 auto_start（写壳配置不走桌宠——
+   * 监督器停着也能切）。改动立即保存，下次网关启动生效。 */
+  var autoStartEl = $('sw-auto_start');
+  autoStartEl.addEventListener('change', function () {
+    var want = autoStartEl.checked;
+    pendingAutoStart = true;
+    nativeCall('auto_start', { enabled: want }).then(function (r) {
+      logLine('随网关启动自动拉起：' + (want ? '已开启' : '已关闭')
+        + (r && typeof r.note === 'string' ? '——' + r.note : ''));
+      setTimeout(function () { pendingAutoStart = false; poll(); }, 700);
+    }).catch(function (e) {
+      pendingAutoStart = false;
+      logLine('自动拉起设置失败：' + e.message);
+      setTimeout(poll, 300);
     });
   });
 

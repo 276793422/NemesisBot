@@ -33,10 +33,29 @@ pub fn target_dir() -> PathBuf {
         .unwrap_or_else(|_| ws_root().join("target"))
 }
 
-/// 嵌套 cargo 构建（同 target 目录，增量极快）。
+/// 测试二进制自身的 cargo profile 目录名：`cargo test` = debug，
+/// `cargo test --release` = release（release 下 debug_assertions 关）。
+pub fn test_profile() -> &'static str {
+    if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    }
+}
+
+/// 嵌套 cargo 构建（同 target 目录，增量极快）。profile 跟随测试二进制自身：
+/// 测试与被测 DLL 必须同 profile——`cargo test --release` 时构建并装载
+/// release DLL，验的就是出货 profile（thin LTO 下的导出面与 debug 不是
+/// 一回事；CI 以 `--release` 跑本套测试）。此前恒建 debug：release 测试
+/// 装的是 debug DLL，出货形态从未被验过，release job 里还多一次全量
+/// debug 构建（2026-12-25 复查修）。
 fn nested_build(crate_name: &str) {
-    let status = Command::new("cargo")
-        .args(["build", "-p", crate_name])
+    let mut cargo = Command::new("cargo");
+    cargo.args(["build", "-p", crate_name]);
+    if test_profile() == "release" {
+        cargo.arg("--release");
+    }
+    let status = cargo
         .current_dir(ws_root())
         .status()
         .expect("嵌套 cargo 启动");
@@ -44,11 +63,22 @@ fn nested_build(crate_name: &str) {
 }
 
 /// 确保壳 cdylib 已构建并返回其路径（测试二进制与 DLL 是不同产物，
-/// cargo test 不自动产出 DLL，必须显式构建）。
+/// cargo test 不自动产出 DLL，必须显式构建）。路径与测试二进制同 profile。
 pub fn ensure_dll() -> PathBuf {
     nested_build("plugin-desktoppet");
-    target_dir().join("debug").join(dll_file_name())
+    target_dir().join(test_profile()).join(dll_file_name())
 }
+
+/// pet_* 宿主 ABI 导出名单（真相源 `pet/src/ffi.rs`；与壳
+/// `src/lib.rs` 的 PET_ANCHOR_* 锚表一一对应——改导出面三处同步）。
+pub const PET_EXPORTS: [&str; 6] = [
+    "pet_abi_version",
+    "pet_command",
+    "pet_free_string",
+    "pet_is_running",
+    "pet_start",
+    "pet_stop",
+];
 
 /// 与 host_services::HostServices 逐字节一致的最小 vtable 副本。
 /// 漂移即 ABI 回归（这个副本本身就是要测的对象之一）。
@@ -301,6 +331,51 @@ impl PluginDll {
         let s = unsafe { read_c(p) };
         let free: libloading::Symbol<'_, FreeStrFn> = unsafe { self.sym("np_free_string") };
         free(p);
+        s
+    }
+
+    // ---- pet_* 宿主 ABI（单 dll 融合面：与 np_* 同住一个 cdylib）----
+
+    /// pet_* 六导出里取不到符号的名单（空 = 全在场）。只走 GetProcAddress
+    /// 不调用——pet_start 会真起 winit 宿主线程，不在导出面测试里碰。
+    /// 符号类型取指针宽度（`libloading` 0.8 的 `get::<T>` 先比 `size_of::<T>()`
+    /// 与 FARPROC，零尺寸的 `()` 恒报 IncompatibleSize——拿它探在场性=恒缺席假红，
+    /// 2026-12-25 复查首跑实录）。
+    pub fn missing_pet_exports(&self) -> Vec<&'static str> {
+        PET_EXPORTS
+            .iter()
+            .copied()
+            .filter(|name| {
+                unsafe { self.lib.get::<*const std::ffi::c_void>(name.as_bytes()) }.is_err()
+            })
+            .collect()
+    }
+
+    /// pet_abi_version：宿主装载器的握手值。
+    pub fn pet_abi_version(&self) -> u32 {
+        let f: libloading::Symbol<'_, extern "C" fn() -> u32> =
+            unsafe { self.sym("pet_abi_version") };
+        f()
+    }
+
+    /// pet_is_running：本进程内桌宠宿主是否在跑。
+    pub fn pet_is_running(&self) -> bool {
+        let f: libloading::Symbol<'_, extern "C" fn() -> bool> =
+            unsafe { self.sym("pet_is_running") };
+        f()
+    }
+
+    /// pet_command 往返：响应串经 pet_free_string 归还（宿主消费点同款纪律）。
+    pub fn pet_command(&self, json: &str) -> String {
+        let f: libloading::Symbol<'_, unsafe extern "C" fn(*const c_char) -> *mut c_char> =
+            unsafe { self.sym("pet_command") };
+        let c = std::ffi::CString::new(json).expect("命令无内嵌 NUL");
+        let p = unsafe { f(c.as_ptr()) };
+        assert!(!p.is_null(), "pet_command 不应返回 null");
+        let s = unsafe { read_c(p) };
+        let free: libloading::Symbol<'_, unsafe extern "C" fn(*mut c_char)> =
+            unsafe { self.sym("pet_free_string") };
+        unsafe { free(p) };
         s
     }
 }

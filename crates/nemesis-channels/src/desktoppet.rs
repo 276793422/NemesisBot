@@ -1,5 +1,7 @@
-//! 桌宠对话通道（feature=`desktoppet`，**默认关**；计划真相源
-//! `docs/PLAN/2026-12-20_桌宠对话通道计划.md` §4）。
+//! 桌宠对话通道（feature=`desktoppet`；`enabled` 缺省 **true**——2026-12-25
+//! 起，桌宠装了就能聊，关闭走通道页开关；通道实例只是连出方，桌宠不在
+//! 时每拍重读端口文件空转，gateway 侧对话 loop 另需 `persona_dir` 非空才
+//! 装配。计划真相源 `docs/REPORT/2026-12-20_桌宠对话通道计划.md` §4）。
 //!
 //! gateway 进程内直连桌宠进程（nemesisbot pet 形态，进程内 dll 桌宠 UI 的
 //! 行协议端口——2026-12-21 形态重构前执行体是 desktop-pet.exe 子进程）
@@ -19,11 +21,17 @@
 //!   `{"hello":"channel"}` 握手（桌宠侧通道计数供对话窗「网关通道
 //!   未连接」诚实提示供数，不计租约）。
 //!
-//! 多实例（拍板 5）：端口文件落点 config `channels.desktoppet.port_file`
-//! 覆盖，其次环境变量 `DESKTOP_PET_PORT_FILE`（与桌宠执行体同一解析链），
-//! 最后系统临时目录 `desktop-pet.port`。多个 gateway 指向同一个桌宠时
-//! 上行会各收一份（对话窗广播给所有客户端）、下行各写一份（回复重复
-//! 显示）——文档约定一机一 gateway 接桌宠，不在代码层去重。
+//! 多实例（2026-12-25 属主绑定，推翻 2026-12-20 拍板 5 的「文档约定一机
+//! 一 gateway」形态）：显式钉死（config `channels.desktoppet.port_file` 或
+//! env `DESKTOP_PET_PORT_FILE`）= 只看该文件不兜底；缺省 = 插件自有配置
+//! 目录私有会合文件优先（与壳拉起桌宠写的端口文件同源派生，地址即身份
+//! ——外来 gateway 拿不到路径）+ 全局 temp 兜底（独立形态桌宠发现）。
+//! 独立形态桌宠的多脑互连由 pet 侧单属主认领挡住：对话链路先到先得，
+//! 属主在场时后来者握手被拒（`chat_owned`），诚实 warn 限频一次后照常
+//! 退避——属主断开自动接手。managed 桌宠的同族防线 = 私有会合（拉起者
+//! 独占路径）+ 同一认领闸。缺省开之后**测试拉起的 gateway** 仍一律注入
+//! 私有 `DESKTOP_PET_PORT_FILE`（指向不存在的路径）与本机真实桌宠隔离
+//! ——新增不经这些入口的测试 gateway 必须照做。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,21 +81,38 @@ type AckSlot = Arc<parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<serde_
 /// `enabled`/`persona_dir` 在 gateway 侧消费，不进本结构）
 #[derive(Debug, Clone, Default)]
 pub struct DesktoppetConfig {
-    /// 桌宠行协议端口文件路径（空 = `DESKTOP_PET_PORT_FILE` env >
-    /// 临时目录 `desktop-pet.port`，与桌宠执行体解析链同源）
+    /// 显式钉死的端口文件路径（空 = 未钉死，走缺省解析链）。显式值
+    /// （config 或 env）单候选不兜底——用户钉死就是只看这个文件。
     pub port_file: String,
+    /// 缺省私有会合文件（2026-12-25 属主绑定）：gateway 转换点按插件自有
+    /// 配置目录派生（与壳拉起桌宠写的端口文件同源）；`port_file`/env 都空
+    /// 时优先试它，再兜底全局 temp（独立形态桌宠发现）。空 = 退回旧形态
+    /// （只有全局 temp）。
+    pub default_port_file: String,
 }
 
-/// 端口文件落点解析（config 覆盖 > env > 临时目录默认；纯函数形态
-/// 便于测试注入）
-fn port_file_path(config_value: &str, env_value: Option<String>) -> std::path::PathBuf {
-    if !config_value.trim().is_empty() {
-        return std::path::PathBuf::from(config_value.trim());
+/// 端口文件候选解析（2026-12-25 属主绑定，纯函数形态便于测试注入）：
+/// config 显式 > env 显式 = 单候选不兜底；都空 = 私有缺省优先 + 全局
+/// temp 兜底（独立形态桌宠发现；多脑互连由 pet 侧单属主认领挡住）。
+/// 兜底仅限缺省形态——显式钉死某个文件时连独立桌宠也不找。
+fn port_file_candidates(
+    config_value: &str,
+    env_value: Option<String>,
+    default_private: &str,
+) -> Vec<std::path::PathBuf> {
+    if let Some(p) = (!config_value.trim().is_empty()).then(|| config_value.trim()) {
+        return vec![std::path::PathBuf::from(p)];
     }
-    if let Some(p) = env_value.filter(|p| !p.trim().is_empty()) {
-        return std::path::PathBuf::from(p);
+    if let Some(env) = env_value.filter(|p| !p.trim().is_empty()) {
+        return vec![std::path::PathBuf::from(env)];
     }
-    std::env::temp_dir().join("desktop-pet.port")
+    let mut candidates = Vec::new();
+    let private = default_private.trim();
+    if !private.is_empty() {
+        candidates.push(std::path::PathBuf::from(private));
+    }
+    candidates.push(std::env::temp_dir().join("desktop-pet.port"));
+    candidates
 }
 
 /// 端口文件文本 → 端口（trim + u16 解析；坏文件 = None，下个周期重读）
@@ -122,6 +147,10 @@ struct LoopCtx {
     pending_ack: AckSlot,
     bus_sender: tokio::sync::broadcast::Sender<InboundMessage>,
     port_file_cfg: String,
+    default_port_file: String,
+    /// chat_owned 诚实警告限频：属主变更 episode 只 warn 一次，握手成功
+    /// （拿到属主）后重置——属主断开自动接手的场景不该刷屏。
+    chat_owned_logged: Arc<std::sync::atomic::AtomicBool>,
     poll: Duration,
 }
 
@@ -133,14 +162,19 @@ impl LoopCtx {
             pending_ack: ch.pending_ack.clone(),
             bus_sender: ch.bus_sender.clone(),
             port_file_cfg: ch.config.port_file.clone(),
+            default_port_file: ch.config.default_port_file.clone(),
+            chat_owned_logged: ch.chat_owned_logged.clone(),
             poll: POLL_INTERVAL,
         }
     }
 
-    fn port_file(&self) -> std::path::PathBuf {
-        port_file_path(
+    /// 端口文件候选（显式单文件 / 缺省私有+全局兜底；见
+    /// [`port_file_candidates`]）
+    fn port_candidates(&self) -> Vec<std::path::PathBuf> {
+        port_file_candidates(
             &self.port_file_cfg,
             std::env::var("DESKTOP_PET_PORT_FILE").ok(),
+            &self.default_port_file,
         )
     }
 }
@@ -153,6 +187,8 @@ pub struct DesktoppetChannel {
     running: Arc<parking_lot::RwLock<bool>>,
     writer: Arc<parking_lot::Mutex<Option<SharedWriter>>>,
     pending_ack: AckSlot,
+    /// chat_owned 警告限频（连接循环跨界持久——见 LoopCtx 同名字段）
+    chat_owned_logged: Arc<std::sync::atomic::AtomicBool>,
     cancel_tx: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
@@ -168,6 +204,7 @@ impl DesktoppetChannel {
             running: Arc::new(parking_lot::RwLock::new(false)),
             writer: Arc::new(parking_lot::Mutex::new(None)),
             pending_ack: Arc::new(parking_lot::Mutex::new(None)),
+            chat_owned_logged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_tx: parking_lot::Mutex::new(None),
         })
     }
@@ -197,8 +234,11 @@ impl DesktoppetChannel {
         }
     }
 
-    /// 单次尝试：读端口文件 → 连接 → 握手 → 读循环直至断开/取消/换端口。
-    /// 返回即本次尝试已结束（成功连过或失败），写半部已不在槽内。
+    /// 单次尝试：逐候选读端口文件 → 连接 → 握手 → 读循环直至断开/取消/
+    /// 换端口。返回即本次尝试已结束（成功连过或失败），写半部已不在槽内。
+    /// 候选语义（2026-12-25 属主绑定）：显式钉死 = 只试一个文件；缺省 =
+    /// 私有缺省优先、全局 temp 兜底（独立形态桌宠发现）。某候选文件缺席/
+    /// 坏值/连不上都顺延下一候选，全部落空按「桌宠还没起」诚实等待。
     async fn try_connect_and_run(
         ctx: &LoopCtx,
         cancel_rx: &mut tokio::sync::oneshot::Receiver<()>,
@@ -206,58 +246,65 @@ impl DesktoppetChannel {
         if !*ctx.running.read() {
             return;
         }
-        let port_file = ctx.port_file();
-        let Ok(text) = tokio::fs::read_to_string(&port_file).await else {
-            debug!(
-                file = %port_file.display(),
-                "[DesktoppetChannel] port file not readable yet (desktop pet not started?)"
-            );
-            return;
-        };
-        let Some(port) = parse_port_file_text(&text) else {
-            warn!(
-                file = %port_file.display(),
-                "[DesktoppetChannel] port file malformed, waiting next tick"
-            );
-            return;
-        };
-        let connect = tokio::net::TcpStream::connect(("127.0.0.1", port));
-        let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connect).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                debug!(port, error = %e, "[DesktoppetChannel] connect failed, waiting next tick");
-                return;
-            }
-            Err(_) => {
+        for port_file in ctx.port_candidates() {
+            let Ok(text) = tokio::fs::read_to_string(&port_file).await else {
                 debug!(
-                    port,
-                    "[DesktoppetChannel] connect timed out, waiting next tick"
+                    file = %port_file.display(),
+                    "[DesktoppetChannel] port file not readable yet (desktop pet not started?)"
                 );
-                return;
-            }
-        };
-        info!(port, "[DesktoppetChannel] connected to desktop pet");
-        Self::run_connection(ctx, stream, port, cancel_rx).await;
-        info!("[DesktoppetChannel] connection ended, will retry next tick");
+                continue;
+            };
+            let Some(port) = parse_port_file_text(&text) else {
+                warn!(
+                    file = %port_file.display(),
+                    "[DesktoppetChannel] port file malformed, trying next candidate"
+                );
+                continue;
+            };
+            let connect = tokio::net::TcpStream::connect(("127.0.0.1", port));
+            let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connect).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    debug!(port, error = %e, "[DesktoppetChannel] connect failed, trying next candidate");
+                    continue;
+                }
+                Err(_) => {
+                    debug!(
+                        port,
+                        "[DesktoppetChannel] connect timed out, trying next candidate"
+                    );
+                    continue;
+                }
+            };
+            info!(port, "[DesktoppetChannel] connected to desktop pet");
+            Self::run_connection(ctx, stream, port, port_file, cancel_rx).await;
+            info!("[DesktoppetChannel] connection ended, will retry next tick");
+            return;
+        }
     }
 
     /// 单连接生命周期：握手 → 注册写半部 → 读循环（上行转发 / 应答
     /// 兑现 / 端口变更自愈）。返回即连接已死（写半部已摘除）。
+    /// `port_file` = 本连接来源候选文件（端口变更检测只看它——其他候选
+    /// 的变更与本连接无关）。
     async fn run_connection(
         ctx: &LoopCtx,
         stream: tokio::net::TcpStream,
         connected_port: u16,
+        port_file: std::path::PathBuf,
         cancel_rx: &mut tokio::sync::oneshot::Receiver<()>,
     ) {
         let mut stream = stream;
         let _ = stream.set_nodelay(true);
 
         // 握手：hello:"channel"（桌宠侧通道计数；不计租约、断开不触发
-        // 控制台重拉）。应答形态 {"ok":true}，非 ok 视为握手失败。
-        // 握手读写都在 split 之前完成（借 &mut stream 读，读完再拆两半）。
-        // 事件帧先到不丢连接（BUG-20261224-007：旧版桌宠把连接挂广播表
-        // 早于写握手应答，握手窗口内的广播可能抢在 {"ok":true} 前成为首行，
-        // 不许把它当握手失败丢连接）；事件帧缓冲待握手成功后回放
+        // 控制台重拉）。应答形态 {"ok":true}；{"ok":false,"err":"chat_owned"}
+        // = 对话链路已被其他 gateway 认领（2026-12-25 单属主）——诚实 warn
+        // 限频一次后照常退避重试（属主断开自动接手）；其余非 ok 视为握手
+        // 失败。握手读写都在 split 之前完成（借 &mut stream 读，读完再拆
+        // 两半）。事件帧先到不丢连接（BUG-20261224-007：旧版桌宠把连接挂
+        // 广播表早于写握手应答，握手窗口内的广播可能抢在 {"ok":true} 前成为
+        // 首行，不许把它当握手失败丢连接）；事件帧缓冲待握手成功后回放
         // （BUG-20261226-004：007 只保连接、帧本身仍被丢弃=丢对话上行）。
         if let Err(e) = stream.write_all(b"{\"hello\":\"channel\"}\n").await {
             debug!(error = %e, "[DesktoppetChannel] handshake write failed");
@@ -298,18 +345,38 @@ impl DesktoppetChannel {
             }
             acked
         };
-        let ack_ok = ack
+        let ack_json = ack
             .as_deref()
-            .and_then(|a| serde_json::from_str::<serde_json::Value>(a.trim()).ok())
+            .and_then(|a| serde_json::from_str::<serde_json::Value>(a.trim()).ok());
+        let ack_ok = ack_json
+            .as_ref()
             .and_then(|v| v.get("ok").and_then(|o| o.as_bool()))
             .unwrap_or(false);
         if !ack_ok {
-            debug!(
-                ack = ?ack,
-                "[DesktoppetChannel] handshake rejected or malformed, dropping connection"
-            );
+            let owned = ack_json
+                .as_ref()
+                .and_then(|v| v.get("err").and_then(|e| e.as_str()))
+                .is_some_and(|e| e == "chat_owned");
+            if owned {
+                if !ctx
+                    .chat_owned_logged
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    warn!(
+                        "[DesktoppetChannel] desktop pet chat link already owned by another \
+                         gateway; will keep retrying until the owner disconnects"
+                    );
+                }
+            } else {
+                debug!(
+                    ack = ?ack,
+                    "[DesktoppetChannel] handshake rejected or malformed, dropping connection"
+                );
+            }
             return;
         }
+        ctx.chat_owned_logged
+            .store(false, std::sync::atomic::Ordering::Relaxed);
 
         let (reader, writer_half) = stream.into_split();
         let writer: SharedWriter = Arc::new(tokio::sync::Mutex::new(writer_half));
@@ -321,11 +388,10 @@ impl DesktoppetChannel {
         }
         let mut reader = BufReader::new(reader);
 
-        // 端口变更检测：连接期内每拍重读端口文件，值变了（≠ 本连接建立
-        // 时的端口）= 桌宠重启换了端口，当前连接作废重连。
+        // 端口变更检测：连接期内每拍重读来源候选文件，值变了（≠ 本连接
+        // 建立时的端口）= 桌宠重启换了端口，当前连接作废重连。
         let mut port_tick = tokio::time::interval(ctx.poll);
         port_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let port_file = ctx.port_file();
 
         loop {
             tokio::select! {

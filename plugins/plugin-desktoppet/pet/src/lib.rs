@@ -2,10 +2,13 @@
 //!
 //! 编译形态：
 //! - `desktop-pet.exe`：独立运行（`cargo run --release`；控制台伴生 `--console`）
-//! - `desktop_pet.dll`（cdylib）：nemesisbot 宿主承载（进程形态重构后的唯一
-//!   托管形态——nemesisbot pet 进程 LoadLibrary 直载，见 `ffi.rs`）。对话框是
+//! - `pet_*` 宿主 ABI（见 `ffi.rs`）：托管形态的入口——nemesisbot pet 进程
+//!   LoadLibrary 直载。2026-12-25 单 dll 融合后宿主装载的是插件壳
+//!   `plugin_desktoppet.dll`（本 crate 的六导出经壳的 `#[used]` 锚静态并入
+//!   壳 cdylib，不在交付面单独出现）；本 crate 自身的 cdylib 产物
+//!   `desktop_pet.dll` 只剩三方 ctypes 直载通道（`ffi.rs` 示例）。对话框是
 //!   **本进程的第二个窗口**，挂在桌宠同一个事件循环上（`chatwin.rs`）——
-//!   唤出桌宠只起这一个子进程，不再有对话框子进程）
+//!   唤出桌宠只起这一个子进程，不再有对话框子进程
 
 pub mod actions;
 pub mod anim;
@@ -25,6 +28,7 @@ pub mod model;
 pub mod persist;
 pub mod server;
 pub mod skins;
+pub mod ws_link;
 
 use app::App;
 use std::io::Write;
@@ -160,6 +164,12 @@ pub fn run_host(auto_console: bool, mcp_addr: Option<String>) {
     let _ = ffi::install_channels(lines_tx.clone(), shared.clone());
 
     server::spawn(shared.clone(), lines_tx.clone(), auto_console);
+
+    // 统一通道反连（2026-12-25 批 B1）：桌宠作为 consumer 直连 gateway /ws
+    // 端点（Dashboard 同款鉴权与帧协议）。env 指向反连配置文件路径（gateway
+    // 装配期落盘 desktop-pet.ws.json）；缺席 = 未启用，安静返回。行协议 TCP
+    // 服务并行保留（B2 迁移、B3 退役）。
+    ws_link::spawn(lines_tx.clone());
 
     // 对话框不在这里起：它是桌宠事件循环上的第二个窗口，首次呼出才创建
     // （chat.rs 模块头 + app.rs `chat_service`）。

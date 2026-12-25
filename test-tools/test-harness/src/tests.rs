@@ -444,6 +444,43 @@ fn strip_keeps_explicit_nemesisbot_keys_regardless_of_call_order() {
     );
 }
 
+/// 桌宠通道端口文件隔离（channels.desktoppet 缺省开，2026-12-25）：strip 后
+/// 未显式指过 `DESKTOP_PET_PORT_FILE` 的子进程必须注入私有落点；显式 set /
+/// 显式 remove 是调用方的表态，照留。纯 env 表断言，零 spawn。
+#[test]
+fn desktoppet_port_file_isolated_unless_explicit() {
+    const K: &str = "DESKTOP_PET_PORT_FILE";
+    fn find(cmd: &std::process::Command) -> Option<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> {
+        cmd.get_envs()
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(K))
+    }
+    // ① 未指过 → 注入隔离落点（strip 与裸 isolate 两入口同效）。
+    let mut cmd = std::process::Command::new("never-spawned");
+    strip_nemesisbot_env(&mut cmd);
+    assert_eq!(
+        find(&cmd).and_then(|(_, v)| v.map(|v| v.to_os_string())),
+        Some(isolated_desktop_pet_port_file().into_os_string()),
+        "未显式指过端口文件的子进程必须注入隔离落点"
+    );
+    // ② 显式 set → 照留原值（私有端口文件的桌宠测试不受影响）。
+    let mut cmd = std::process::Command::new("never-spawned");
+    cmd.env(K, "C:/my/private-port.file");
+    strip_nemesisbot_env(&mut cmd);
+    assert_eq!(
+        find(&cmd).and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned())),
+        Some("C:/my/private-port.file".to_string()),
+        "显式 set 的端口文件键必须保留"
+    );
+    // ③ 显式 remove → 照留为移除标记（后写胜出语义不被覆盖注入复活）。
+    let mut cmd = std::process::Command::new("never-spawned");
+    cmd.env_remove(K);
+    isolate_desktop_pet_port_file(&mut cmd);
+    assert!(
+        matches!(find(&cmd), Some((_, None))),
+        "显式移除的端口文件键不得被注入复活"
+    );
+}
+
 // ===========================================================================
 // 端口占用解析（BUG-20261129-060，R3409）：TIME_WAIT 剔除 + 真占用保留
 // ===========================================================================

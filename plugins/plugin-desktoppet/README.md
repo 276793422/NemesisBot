@@ -1,18 +1,18 @@
 # plugin-desktoppet —— 桌宠插件仓
 
-方块桌宠以 **插件壳 + 宿主承载桌宠 UI dll** 的形态进驻主仓（2026-12-21 进程形态重构：执行体从独立 `desktop-pet.exe` 子进程换成 nemesisbot pet 形态宿主进程，桌宠 UI 与对话框全在 `desktop_pet.dll` 里，宿主 LoadLibrary 直载；同日拍板修正：pet 进程 = **纯桌宠宿主**——零 gateway 装配，聊天经 gateway 进程的 desktoppet 通道反向连接桌宠行协议端口；2026-12-22 再拍板：唤出桌宠**只起这一个子进程**，对话框是桌宠进程内的第二个窗口，不再 spawn 对话框子进程）：
+方块桌宠以 **单 dll 插件** 的形态进驻主仓（2026-12-21 进程形态重构：执行体从独立 `desktop-pet.exe` 子进程换成 nemesisbot pet 形态宿主进程，桌宠 UI 与对话框进 dll，宿主 LoadLibrary 直载；同日拍板修正：pet 进程 = **纯桌宠宿主**——零 gateway 装配，聊天经 gateway 进程的 desktoppet 通道反向连接桌宠行协议端口；2026-12-22 再拍板：唤出桌宠**只起这一个子进程**，对话框是桌宠进程内的第二个窗口，不再 spawn 对话框子进程；**2026-12-25 单 dll 融合**：pet_* 宿主导出静态并入插件 cdylib，`desktop_pet.dll` 退役——交付面只剩 `plugin_desktoppet.dll` 一个文件）：
 
 ```
 gateway 进程                                          pet 形态宿主进程
 ┌─────────────────────────────────┐            ┌───────────────────────────────┐
-│ plugin_desktoppet.dll（壳）      │   本机 TCP  │ nemesisbot.exe (pet 形态)      │
-│  np_* C-ABI v3                  │───────────▶│  纯桌宠宿主（零 gateway 面）    │
-│  生命周期监督 + 工具面转发         │   行协议    │  └ desktop_pet.dll（LoadLibrary │
-│  desktoppet 通道（聊天链路）      │◀──────────│     winit + wgpu + JSON 引擎）  │
+│ plugin_desktoppet.dll（单 dll）  │   本机 TCP  │ nemesisbot.exe (pet 形态)      │
+│  np_* C-ABI v3（gateway 装载）    │───────────▶│  纯桌宠宿主（零 gateway 面）    │
+│  生命周期监督 + 工具面转发         │   行协议    │  └ LoadLibrary 同一 dll 走      │
+│  desktoppet 通道（聊天链路）      │◀──────────│     pet_*（winit+wgpu+引擎）    │
 └─────────────────────────────────┘            └───────────────────────────────┘
 ```
 
-- **壳不链接桌宠**：`pet` 的 rlib 不进 `shell` 的依赖，桌宠的 GUI/GPU 崩溃域不进 gateway（也不进 nemesisbot 主二进制——dll 运行期直载）。
+- **gateway 只映射不执行桌宠代码**：pet 执行体经依赖链静态并入插件 cdylib，但 UI 初始化代码在 gateway 进程内不跑——渲染循环与崩溃域仍在 pet 宿主进程（2026-12-25 拍板：接受 gateway 地址空间多映射渲染栈静态代码，换取交付面单 dll）。
 - 壳与桌宠只在**运行期**经本机 TCP 行协议耦合（`127.0.0.1:<动态端口>`，UTF-8、每行一个 JSON）。协议真相源：`pet/INTEGRATION.md`。
 - 本目录是**独立 workspace**，不进主 workspace（同 `plugins/` 其余条目的隔离纪律）。
 
@@ -32,7 +32,7 @@ plugin-desktoppet/
 │   │   ├── policy.rs              阶段状态机 + 时序参数 + 唤出裁决（纯函数）
 │   │   ├── protocol.rs            行协议客户端（握手/命令/保活/探测）
 │   │   ├── executor.rs            执行体定位 + precheck 缓存 + 拉起
-│   │   ├── tools.rs               四工具实现（query/act/launch/quit）
+│   │   ├── tools.rs               五工具实现（query/act/launch/quit/auto_start）
 │   │   ├── ui.rs                  声明式面板（MANIFEST_JSON + 内嵌资源三件）
 │   │   ├── platform.rs            平台路径/登录会话探针
 │   │   ├── logging.rs             宿主日志槽转发
@@ -58,7 +58,7 @@ plugin-desktoppet/
 ```bash
 cd plugins/plugin-desktoppet
 cargo build --release       # 两个成员一起出产物
-cargo test --workspace      # 266 passed（pet 127 + proto 9 + shell 122 + 导出面 7 + 活体链 1；活体链需
+cargo test --workspace      # 373 passed（pet 177 + proto 11 + shell 177 + 导出面 7 + 活体链 1；活体链需
                             # NEMESIS_DESKTOPPET_LIVE=1 且主仓 nemesisbot.exe 已构建，否则按跳过计 passed）
 cargo fmt --all --check
 cargo clippy --workspace --tests
@@ -70,14 +70,13 @@ cargo clippy --workspace --tests
 
 | 产物 | 去向 |
 |------|------|
-| `target/release/plugin_desktoppet.dll` | `<nemesisbot.exe 同目录>/plugins/plugin_desktoppet.dll` |
-| `target/release/desktop_pet.dll` | `<nemesisbot.exe 同目录>/plugins/desktop_pet.dll`（pet 形态宿主进程 LoadLibrary 直载；缺席 = pet 进程拒绝启动） |
+| `target/release/plugin_desktoppet.dll` | `<nemesisbot.exe 同目录>/plugins/plugin_desktoppet.dll`（单 dll：gateway 装载 np_* 面 + pet 形态宿主进程 LoadLibrary 直载 pet_* 面；缺席 = 桌宠插件诚实关闭） |
 
-`desktop-pet.exe` **不再部署**（2026-12-21 形态重构退役部署链；产物仍在，仅存独立运行形态，见下方「桌宠独立形态保留」）。
+`desktop-pet.exe` **不再部署**（2026-12-21 形态重构退役部署链；产物仍在，仅存独立运行形态，见下方「桌宠独立形态保留」）。`desktop_pet.dll` **不再随包部署**（2026-12-25 单 dll 融合退役；pet crate 的 cdylib target 保留，仅存三方 ctypes 直载通道，见下）。
 
-两个部署文件都放 `plugins/` **顶层平面**，不建子目录：
+部署文件放 `plugins/` **顶层平面**，不建子目录：
 
-- 装载器只认 `plugins/` 顶层、词干为 `plugin_<名>` 的 dll/so/dylib——`desktop_pet.dll` 词干不带 `plugin_` 前缀，对扫描器不可见，不会误认；
+- 装载器只认 `plugins/` 顶层、词干为 `plugin_<名>` 的 dll/so/dylib——单 dll 词干 `plugin_desktoppet` 正好命中；
 - 发布签名对 `plugins/` 顶层文件全签，不需要单独接线；
 - 自更新整包替换只收 `plugins/` 平面文件，嵌套子目录拒收。
 
@@ -91,7 +90,7 @@ cargo clippy --workspace --tests
 
 2. **签名**：键缺席时只有「编译期根锚在场且验签 Valid」的发行签名版才装载；本地未签构建要显式写 `enabled: true`，且只在验签休眠态（本机构建、无编译期根锚）下放行。开关无热生效，改完重启 gateway（Dashboard 插件页开关 `plugins.native_set_enabled` 同理）。
 
-主仓的构建脚本与 CI **已接线**本插件：`scripts/build-windows.bat` 自动构建壳 + 桌宠 UI dll 并拷贝双产物到 `bin\bin_windows\plugins\`（构建失败 non-fatal WARN，插件缺席=诚实降级）；CI 跑插件套件（`ci.yml` 独立 workspace 段）；发行包收双产物（`daily-release.yml`）。
+主仓的构建脚本与 CI **已接线**本插件：`scripts/build-windows.bat` 自动构建插件并拷贝单 dll 产物到 `bin\bin_windows\plugins\`（构建失败 non-fatal WARN，插件缺席=诚实降级）；CI 跑插件套件（`ci.yml` 独立 workspace 段）；发行包收单产物（`daily-release.yml`）。
 
 ## 当前状态
 
@@ -104,7 +103,7 @@ cargo clippy --workspace --tests
 | 形态 | 入口 | 说明 |
 |------|------|------|
 | 独立 exe | `desktop-pet.exe`（双击） | 自动带控制台进程 + MCP Server（8808）；对话框照常可呼出，没有对话通道时状态条提示「网关通道未连接」——外部 Agent 以 `{"hello":"channel"}` 握手连入即可充当 |
-| DLL | `desktop_pet.dll` | C ABI，见 `pet/src/ffi.rs` 文档；NemesisBot 宿主形态即此通道 |
+| DLL | `desktop_pet.dll` | C ABI，见 `pet/src/ffi.rs` 文档；三方 ctypes 直载通道（NemesisBot 宿主形态 2026-12-25 起走 plugin_desktoppet.dll 的 pet_* 导出，此独立产物不再随包发布） |
 | MCP Server | `desktop-pet.exe --mcp [addr]` | HTTP JSON-RPC，见 `pet/INTEGRATION.md` |
 
 文档在 `pet/README.md`、`pet/INTEGRATION.md`、`pet/SKILL.md`，内容按独立项目原样保留。其中的 `cargo run --release` 一类命令现在要么在 `plugin-desktoppet/` 下带 `-p desktop-pet`，要么进 `pet/` 目录跑。

@@ -981,6 +981,15 @@ pub(crate) async fn init_services(
     let real_port: i64 = match bound_rx.await {
         Ok(addr) => {
             info!("[Gateway] Web server bound to {}", addr);
+            // 桌宠统一通道反连（2026-12-25 批 B1）：以**真实监听地址**发布
+            // 反连配置 desktop-pet.ws.json——bind 带端口走查且支持端口 0，
+            // 配置端口 ≠ addr.port() 是常态路径，配置里的 ws URL 只认 bind
+            // 结果。桌面通道禁用 = 未装配 = no-op；写失败只 warn（pet 侧
+            // 持续退避重读文件，gateway 不被可选件绑架）。
+            #[cfg(feature = "channels-desktoppet")]
+            if let Err(e) = crate::pet_hub::publish_pet_link(addr) {
+                warn!("[Gateway] 桌宠反连配置发布失败（桌宠反连不可用）: {e}");
+            }
             // Swarm：对外资产基址落槽。（结构修复）：
             // ① 只在 socket 真实监听所有网卡（unspecified 绑定）时广告 LAN
             //   IP；回环绑定如实广告 127.0.0.1——回环绑定 + 广告 LAN IP =

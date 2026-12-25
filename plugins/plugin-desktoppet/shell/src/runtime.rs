@@ -80,6 +80,15 @@ impl Snapshot {
         }
     }
 
+    /// 「待机」基线：`auto_start` 关时的监督线程初相——同相纪律同
+    /// [`Snapshot::starting`]（共享快照与线程私有 core 必须同相）。
+    pub fn standby() -> Self {
+        Self {
+            phase: Phase::Standby,
+            ..Self::EMPTY_BASE
+        }
+    }
+
     const EMPTY_BASE: Self = Self {
         phase: Phase::Stopped,
         pid: None,
@@ -266,8 +275,10 @@ impl Runtime {
         }
     }
 
-    /// 起监督线程（幂等：已在跑就只踢一脚）。
-    pub fn start(&self, executor: Arc<dyn ExecutorControl>) -> bool {
+    /// 起监督线程（幂等：已在跑就只踢一脚）。`auto_start` = 是否随网关
+    /// 启动自动拉起（壳配置 `auto_start`，缺省关）：开 = 直接进入启动中；
+    /// 关 = 待机（等人唤出，或接管独立形态的桌宠）。
+    pub fn start(&self, executor: Arc<dyn ExecutorControl>, auto_start: bool) -> bool {
         let mut worker = self.lock_worker();
         if worker.tx.is_some() {
             let alive = worker
@@ -280,14 +291,20 @@ impl Runtime {
             // 上一个线程已经退出，收尸后重起
             Self::reap(&mut worker, self.timing.stop_wait);
         }
-        // 先置「启动中」再起线程：线程的第一次发布会覆盖它，不会反过来。
-        // 线程私有 core 与共享快照同相（starting）——若从 stopped 起步，
-        // `auto_launches` 闸在第一次发布前是关的，线程会永远 park 不拉起。
-        self.publish(|snapshot| snapshot.phase = Phase::Starting);
+        // 先定初相再起线程：线程的第一次发布会覆盖它，不会反过来。线程
+        // 私有 core 与共享快照同相——若从 stopped 起步，`auto_launches` 闸
+        // 在第一次发布前是关的，线程会永远 park 不拉起（待机同相语义见
+        // [`Snapshot::standby`]）。
+        let initial = if auto_start {
+            Snapshot::starting()
+        } else {
+            Snapshot::standby()
+        };
+        self.publish(|snapshot| *snapshot = initial.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         let supervisor = Supervisor {
             executor,
-            core: Snapshot::starting(),
+            core: initial,
             shared: Arc::clone(&self.shared),
             rx,
             precheck: PrecheckCache::default(),
@@ -300,6 +317,7 @@ impl Runtime {
             lost_at: None,
             reprobe_until: None,
             closed_pet: None,
+            pre_unavailable: None,
         };
         match std::thread::Builder::new()
             .name("desktoppet-supervisor".into())
@@ -420,6 +438,9 @@ struct Supervisor {
     reprobe_until: Option<Instant>,
     /// 用户刚关闭的那只桌宠（退出前的一小会儿里还回握手，不重新接管）
     closed_pet: Option<ClosedPet>,
+    /// 进入「不可用」前的阶段（无桌面时桌宠本来的去留意图）。恢复后按它
+    /// 回位——待机恢复回待机（不拉起），启动意图恢复继续拉起
+    pre_unavailable: Option<Phase>,
 }
 
 impl Supervisor {
@@ -428,6 +449,8 @@ impl Supervisor {
         loop {
             if (self.session_probe)() == Some(false) {
                 if self.core.phase != Phase::Unavailable {
+                    // 记下进不可用前的阶段（去留意图），恢复时按它回位
+                    self.pre_unavailable = Some(self.core.phase);
                     self.core.phase = Phase::Unavailable;
                     self.core.last_error = None;
                     self.push_recent("当前登录会话没有可交互桌面——桌宠不可用");
@@ -444,7 +467,12 @@ impl Supervisor {
                 continue;
             }
             if self.core.phase == Phase::Unavailable {
-                self.core.phase = Phase::Starting;
+                // 恢复回位：待机回待机（不拉起）；待拉起的意图继续拉起。
+                // 记忆缺席（防御臂）按旧语义进启动中。
+                self.core.phase = match self.pre_unavailable {
+                    Some(pre) if !pre.auto_launches() => pre,
+                    _ => Phase::Starting,
+                };
                 self.publish();
             }
             let conn = match self.ensure_pet() {

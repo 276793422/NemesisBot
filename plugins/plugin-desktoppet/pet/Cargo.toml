@@ -33,6 +33,11 @@ serde_json = "1"
 desktop-pet-proto = { path = "../proto" }
 ab_glyph = "0.2"
 tiny_http = "0.12"
+# 统一通道反连（ws_link.rs）：桌宠经网关 Dashboard 同款 /ws 端点反连。同步
+# 客户端（无异步运行时——pet 是纯线程模型），默认 feature、不带 TLS（回环
+# ws://）。与网关 /ws 的服务端实现同主版本（axum 0.8 → tungstenite 0.26）。
+# 传递依赖 log facade：pet 不装配 logger，库内 trace/debug 静默。
+tungstenite = "0.26"
 winapi = { version = "0.3.9", features = ["winuser", "windef", "playsoundapi", "handleapi", "processthreadsapi", "winbase", "shellapi", "libloaderapi", "winreg"] }
 
 [build-dependencies]

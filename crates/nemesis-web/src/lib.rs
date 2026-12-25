@@ -86,6 +86,12 @@ pub mod ws_router;
 // 在 nemesis_utils::ws_first_auth（测试随核心住 utils）。
 pub mod ws_auth;
 
+// WS 消费方注册表——连接级 role 分发（统一通道反连基建 2026-12-25）。
+pub mod ws_consumer;
+
+// 消费方会话枢纽——role 连接的单连接 reqId 配对/事件上行内核（B1 2026-12-25）。
+pub mod ws_hub;
+
 pub use conv_router::ConvRouter;
 pub use conv_router::SharedConvRouter;
 pub use cors::CORSConfig;

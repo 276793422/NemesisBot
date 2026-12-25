@@ -1,5 +1,6 @@
 //! 活体执行体集成测试：真实壳 DLL + 真实 nemesisbot.exe（pet 形态宿主），
-//! 全链监督（启动→握手→工具→关闭→重拉→急停→停机租约释放）。
+//! 全链监督（装载待机→面板唤出→握手→工具→关闭→重拉→急停→停机租约释放；
+//! 2026-12-25 单 dll 融合 + 待机初态契约对齐）。
 //!
 //! 运行条件：`NEMESIS_DESKTOPPET_LIVE=1`（会真在桌面弹出桌宠窗口）+ 主仓
 //! `target/{debug,release}/nemesisbot.exe` 已构建（本测试不递归构建主仓，
@@ -144,33 +145,14 @@ fn live_full_chain_with_real_pet() {
         .path()
         .join(format!("nemesisbot{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(&exe_src, &exe_path).expect("拷贝执行体（宿主 nemesisbot.exe）");
-    // pet 进程 LoadLibrary desktop_pet.dll——候选序 exe 旁 plugins/，模拟
-    // 部署形态拷进私有 plugins/ 子目录。源必须是**桌宠 UI dll**（pet crate
-    // 的 cdylib，pet 宿主 ABI v2），不是壳 dll——此前拷错对象（拿壳 dll
-    // 当 UI dll），pet 加载即退 exit 1，监督者三连失败 gave_up。
+    // pet 进程 LoadLibrary plugin_desktoppet.dll——单 dll 融合（2026-12-25）
+    // 后 pet 宿主消费与 gateway 装载是同一文件，私有部署 = 壳 dll 再拷一份
+    // 进 plugins/ 子目录（候选序 exe 旁 plugins/）。此前双 dll 时代拷的是
+    // pet crate 独立 cdylib desktop_pet.dll，该产物已退役。
     let plugins_dir = tmp.path().join("plugins");
     std::fs::create_dir_all(&plugins_dir).expect("创建私有 plugins 目录");
-    let dll_suffix = format!("desktop_pet{}", std::env::consts::DLL_SUFFIX);
-    let pet_dll_nested = common::ws_root()
-        .join("target")
-        .join("debug")
-        .join(&dll_suffix);
-    let pet_dll_deployed = repo_root()
-        .map(|repo| {
-            repo.join("target")
-                .join("debug")
-                .join("plugins")
-                .join(&dll_suffix)
-        })
-        .filter(|p| p.is_file());
-    let pet_src = if pet_dll_nested.is_file() {
-        pet_dll_nested
-    } else {
-        pet_dll_deployed.unwrap_or_else(|| {
-            panic!("desktop_pet.dll 未构建（嵌套 target 与主仓 target/debug/plugins 均缺席）")
-        })
-    };
-    std::fs::copy(&pet_src, plugins_dir.join(&dll_suffix)).expect("拷贝桌宠 UI dll");
+    std::fs::copy(&dll_src, plugins_dir.join("plugin_desktoppet.dll"))
+        .expect("拷贝插件 dll（壳 + 桌宠 UI 单 dll）进私有 plugins/");
 
     // 测试宿主的插件数据目录（executor.err.log 落点）——宿主不创建，壳
     // File::create 失败会把执行体 stderr 丢掉，失败现场就只剩 exit code。
@@ -199,7 +181,22 @@ fn live_full_chain_with_real_pet() {
     assert_eq!(dll.np_init(&common::test_host()), 0);
     assert_eq!(dll.np_start(), 0, "监督器启动");
 
-    // —— 全链一：拉起到 running（真实 precheck+launch+握手）。 ——
+    // —— 全链零：装载 ≠ 拉起（2026-12-25 待机初态拍板）。私有部署无壳配置
+    // 目录 → auto_start 缺省 false → 进 Standby，不探测不拉起。 ——
+    let ok0 = wait_until(Duration::from_secs(3), Duration::from_millis(200), || {
+        phase_of(&dll) == "standby"
+    });
+    assert!(ok0, "np_start 后应进 standby（当前 {}）", phase_of(&dll));
+    let st0 = status_json(&dll);
+    assert_eq!(st0["auto_start"], false, "无配置目录 = 缺省不自动拉起");
+    assert_eq!(st0["pid"], serde_json::Value::Null, "待机期无桌宠进程");
+
+    // —— 全链一：面板唤出（launch）→ running（真实 precheck+launch+握手）——
+    // 单 dll 融合验收点：pet 宿主 LoadLibrary 同一 plugin_desktoppet.dll。
+    let launch_res: serde_json::Value =
+        serde_json::from_str(&dll.tool_execute("launch", "null", r#"{"source":"ui-direct"}"#))
+            .expect("launch 结果 JSON");
+    assert_eq!(launch_res["is_error"], false, "面板唤出放行");
     let ok = wait_until(Duration::from_secs(45), Duration::from_millis(500), || {
         phase_of(&dll) == "running"
     });

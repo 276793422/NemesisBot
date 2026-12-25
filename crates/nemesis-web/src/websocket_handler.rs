@@ -482,6 +482,33 @@ pub(crate) async fn verify_first_frame_auth(
     frame: &crate::ws_auth::AuthFrame,
     peer_ip: std::net::IpAddr,
 ) -> Result<crate::session::AuthMethod, ()> {
+    // 消费方 role 臂（统一通道反连 2026-12-25）：注册表**最先查**——
+    // 引导态纪律同插件 UI 臂（auth_token 空 = allow-all 时任何 token 都
+    // 会落 dashboard 臂，scoped 凭据若晚查会被吞成 Dashboard 全权会话，
+    // 提权缺口）。role 缺席/空 = dashboard 既有语义零变化；role 声明但
+    // 注册表缺席/无此 role = 诚实拒绝（不回落 dashboard 臂——防引导态
+    // 任意 token 借 role 形态钻全权会话）。
+    if let Some(role) = frame.role.as_deref().filter(|r| !r.is_empty()) {
+        match crate::ws_consumer::authenticate_consumer_role(
+            crate::ws_consumer::consumer_registry().map(|r| r.as_ref()),
+            role,
+            frame.token.as_deref().unwrap_or_default(),
+        ) {
+            Ok(()) => {
+                tracing::info!(
+                    role = %role,
+                    "[WebSocket] consumer authentication accepted (role-scoped session)"
+                );
+            }
+            Err(reason) => {
+                tracing::warn!(role = %role, "[WebSocket] consumer role auth rejected: {reason}");
+                return Err(());
+            }
+        }
+        return Ok(crate::session::AuthMethod::Consumer {
+            role: role.to_string(),
+        });
+    }
     if let Some(ref index) = frame.workflow_chat {
         // Standalone workflow-chat path. Password verification rules:
         //   - If a password is configured for this workflow → pwd must match.
@@ -639,6 +666,26 @@ pub async fn handle_websocket(
     let sender_id = session.sender_id.clone();
     let chat_id = session.chat_id.clone();
 
+    // 消费方连接准备（统一通道反连 2026-12-25）：role 会话在会话表登记
+    // 前先解析消费方对象——注册表是 OnceLock 单例（认证与 setup 之间同
+    // 实例、无 unregister API），认证时在册 → 此处 miss 只可能是装配
+    // 逻辑 bug：诚实断开（fail-closed，不给无主连接留活口）。非 role
+    // 会话恒 None，零额外开销。
+    let consumer = if let crate::session::AuthMethod::Consumer { role } = &auth_method {
+        match crate::ws_consumer::consumer_registry().and_then(|r| r.find(role)) {
+            Some(c) => Some(c),
+            None => {
+                tracing::error!(
+                    role = %role,
+                    "[WebSocket] consumer missing after auth (registry mutated?) — closing"
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     tracing::info!(
         session_id = %session_id,
         "[WebSocket] Connection established"
@@ -654,6 +701,18 @@ pub async fn handle_websocket(
     state
         .session_manager_ref()
         .set_send_queue(&session_id, send_queue.clone());
+
+    // 消费方移交上下文（role 会话）：sink 接到本连接的下行写口——消费
+    // 方经它向对端进程回写帧（与 dashboard 会话同一 SendQueue 单写者纪律）。
+    let consumer_ctx = consumer.map(|c| {
+        (
+            c,
+            Arc::new(crate::ws_consumer::ConsumerCtx {
+                session_id: session_id.clone(),
+                sink: send_queue.clone(),
+            }),
+        )
+    });
 
     // Increment session count
     state
@@ -692,6 +751,16 @@ pub async fn handle_websocket(
                     Some(Ok(Message::Text(text))) => {
                         // Update last active
                         state.session_manager_ref().touch_session(&session_id);
+
+                        // 消费方帧分发移交（统一通道反连 2026-12-25）：role
+                        // 会话的文本帧不进 dashboard 协议面（ProtocolMessage
+                        // 解析 / ws_router / legacy bus 全部跳过）——原样移交
+                        // 消费方回调（行协议 payload 语义归消费方）。连接循环
+                        // 本体（shutdown/ping/touch/断开清理）不移交。
+                        if let Some((consumer, ctx)) = &consumer_ctx {
+                            consumer.on_frame(ctx, &text);
+                            continue;
+                        }
 
                         let raw = text.as_bytes();
 
@@ -983,6 +1052,12 @@ pub async fn handle_websocket(
     }
 
     // Cleanup
+    // 消费方断开通知先行（统一通道反连）：消费方在此收拾每连接状态
+    // （hub 摘连接/回执等待失败化）——早于会话表摘除，防消费方在
+    // on_disconnect 里回写时撞已摘的 sink。
+    if let Some((consumer, _)) = &consumer_ctx {
+        consumer.on_disconnect(&session_id);
+    }
     state.session_manager_ref().remove_session(&session_id);
     state
         .session_count

@@ -470,3 +470,85 @@ fn broadcast_during_handshake_window_does_not_precede_the_ack() {
     assert_eq!(v.get("event").and_then(|e| e.as_str()), Some("chat"));
     assert_eq!(v.get("text").and_then(|t| t.as_str()), Some("握手后"));
 }
+
+// ---------------- 对话链路单属主（2026-12-25 属主绑定） ----------------
+
+#[test]
+fn chat_owner_claim_release_and_eviction_unit_flow() {
+    let _g = CHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    server::chat_owner_reset_for_tests();
+
+    // 空闲 → 认领成功
+    assert!(server::chat_owner_claim(101), "空闲认领必须成功");
+    assert_eq!(server::chat_owner_get_for_tests(), Some(101));
+
+    // 第二连接：属主 101 不在 EVENT_CLIENTS 注册表 = 死属主 → 逐出接管
+    assert!(server::chat_owner_claim(202), "死属主必须被逐出让位");
+    assert_eq!(server::chat_owner_get_for_tests(), Some(202));
+
+    // 守卫式释放：旧属主 101 断开不清新属主 202
+    server::chat_owner_release(101);
+    assert_eq!(
+        server::chat_owner_get_for_tests(),
+        Some(202),
+        "守卫式释放不得清掉接管者的认领"
+    );
+
+    // 属主自己断开 → 归零
+    server::chat_owner_release(202);
+    assert_eq!(server::chat_owner_get_for_tests(), None);
+}
+
+#[test]
+fn chat_link_single_owner_second_gateway_rejected() {
+    let _g = CHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    server::chat_owner_reset_for_tests();
+    let srv = start();
+
+    // 属主连接：正常握手 ok:true
+    let owner = Client::connect_sync(srv.port, Some(r#"{"hello":"channel"}"#));
+    assert!(
+        wait_until(|| server::channels_online() == 1),
+        "属主握手未计数"
+    );
+
+    // 后来者：raw 连接发 hello:channel → 诚实拒绝（ok:false + err=chat_owned），
+    // 不入计数、连接即断
+    let mut second = TcpStream::connect(("127.0.0.1", srv.port)).expect("connect");
+    second
+        .write_all(b"{\"hello\":\"channel\"}\n")
+        .expect("write hello");
+    let mut line = String::new();
+    second.set_read_timeout(Some(DEADLINE)).unwrap();
+    BufReader::new(second.try_clone().expect("clone"))
+        .read_line(&mut line)
+        .expect("read reject");
+    let v: serde_json::Value = serde_json::from_str(line.trim()).expect("reject json");
+    assert_eq!(v.get("ok"), Some(&serde_json::json!(false)));
+    assert_eq!(v.get("err"), Some(&serde_json::json!("chat_owned")));
+    // 连接已被服务端关闭（EOF）
+    let mut eof_line = String::new();
+    let n = BufReader::new(second)
+        .read_line(&mut eof_line)
+        .expect("eof read");
+    assert_eq!(n, 0, "拒绝后服务端必须关闭连接");
+    assert_eq!(server::channels_online(), 1, "被拒连接不得计入在线数");
+
+    // 属主退场 → 自动让位 → 第三个连接正常握手
+    drop(owner);
+    assert!(
+        wait_until(|| server::channels_online() == 0),
+        "属主断开未归还计数"
+    );
+    let third = Client::connect_sync(srv.port, Some(r#"{"hello":"channel"}"#));
+    assert!(
+        wait_until(|| server::channels_online() == 1),
+        "让位后新属主握手未计数"
+    );
+    drop(third);
+    assert!(
+        wait_until(|| server::channels_online() == 0),
+        "收尾未归还计数"
+    );
+    server::chat_owner_reset_for_tests();
+}

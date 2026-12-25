@@ -1,6 +1,7 @@
 //! 导出面集成测试：经真实 DLL（LoadLibrary 全链）验 ABI 版本、身份、
-//! 工具清单、UI 清单/资源、初始化前后拒绝语义。自声明的 vtable 副本
-//! 若与壳的 repr(C) 布局漂移，这里第一个红。
+//! 工具清单、UI 清单/资源、初始化前后拒绝语义，以及单 dll 融合面的
+//! pet_* 宿主导出在场性。自声明的 vtable 副本若与壳的 repr(C) 布局漂移，
+//! 这里第一个红。
 
 mod common;
 
@@ -29,22 +30,22 @@ fn abi_and_identity_report_expected_values() {
 }
 
 #[test]
-fn tools_list_is_parseable_four_tool_catalog() {
+fn tools_list_is_parseable_five_tool_catalog() {
     let dll = PluginDll::load(&ensure_dll());
     let raw = dll.tools_list();
     let list: Vec<serde_json::Value> =
         serde_json::from_str(&raw).expect("tools_list 必须是 JSON 数组");
-    assert_eq!(list.len(), 4, "四个工具：query/act/launch/quit");
+    assert_eq!(list.len(), 5, "五个工具：query/act/launch/quit/auto_start");
     let names: Vec<&str> = list
         .iter()
         .map(|t| t["name"].as_str().expect("name 字段"))
         .collect();
-    assert_eq!(names, ["query", "act", "launch", "quit"]);
+    assert_eq!(names, ["query", "act", "launch", "quit", "auto_start"]);
     let ops: Vec<&str> = list
         .iter()
         .map(|t| t["operation_type"].as_str().expect("operation_type 字段"))
         .collect();
-    assert_eq!(ops, ["read", "write", "write", "write"]);
+    assert_eq!(ops, ["read", "write", "write", "write", "write"]);
     for t in &list {
         assert_eq!(t["min_tier"], "big", "全工具 min_tier=big");
         assert_eq!(t["mode"], "sync", "全工具 sync 形态");
@@ -59,6 +60,10 @@ fn tools_list_is_parseable_four_tool_catalog() {
     );
     assert!(list[2]["parameters"].is_null(), "launch 无参");
     assert!(list[3]["parameters"].is_null(), "quit 无参");
+    assert!(
+        list[4]["parameters"].is_object(),
+        "auto_start 必须带 enabled 参数 schema"
+    );
 }
 
 #[test]
@@ -216,4 +221,41 @@ fn estop_freezes_tools_via_dll() {
         serde_json::from_str(&dll.status().expect("status")).expect("status JSON");
     assert_eq!(after["frozen"], false);
     assert_eq!(dll.np_shutdown(), 0);
+}
+
+/// 单 dll 融合回归锁：pet_* 宿主 ABI 六导出必须随壳 cdylib 一起出场。
+///
+/// 机制是两条工具链行为的叠加，任何一条变了都是**静默**丢导出：
+/// ① rustc 为 cdylib 生成的 DEF 会列出上游 rlib 的 `#[no_mangle]` 符号；
+/// ② 链接器对「DEF 列了、定义却没被拉进链接」的导出不报错直接丢弃。
+/// `src/lib.rs` 的 `#[used]` 锚表把六个符号钉成链接根，导出才兑现（对照
+/// 实验：锚表去掉后产物只剩 13 个 np_*，链接零告警）。丢了的后果在别的
+/// 进程才暴露——nemesisbot pet 进程 LoadLibrary 后取 pet_* 失败、桌宠
+/// 起不来。所以这里经 LoadLibrary / GetProcAddress 全链钉在场性；debug
+/// 与 release（thin LTO）两 profile 都要过——`ensure_dll` 跟随测试二进制
+/// 自身的 profile，CI 以 `--release` 跑的就是出货形态。
+#[test]
+fn pet_host_abi_exports_live_in_the_fused_dll() {
+    let dll = PluginDll::load(&ensure_dll());
+    let missing = dll.missing_pet_exports();
+    assert!(
+        missing.is_empty(),
+        "pet_* 导出缺席 {missing:?}（六个应全在场）——核对 src/lib.rs 的 PET_ANCHOR_* \
+         锚表是否与 pet/src/ffi.rs 导出面同步、链接器是否丢弃了导出"
+    );
+
+    // 握手值：与 pet crate 常量同源，另字面钉 2——nemesisbot pet_worker.rs 的
+    // HOST_PET_ABI_VERSION 精确匹配握手，升版必须两侧同步，这里逼改动方路过。
+    assert_eq!(dll.pet_abi_version(), desktop_pet::ffi::PET_ABI_VERSION);
+    assert_eq!(
+        dll.pet_abi_version(),
+        2,
+        "pet ABI 版本字面钉：升版须同步 nemesisbot/src/pet_worker.rs 的 HOST_PET_ABI_VERSION"
+    );
+
+    // 本进程没起过桌宠宿主：未运行 + 命令诚实拒绝（响应串经 pet_free_string 归还）。
+    assert!(!dll.pet_is_running(), "未 pet_start 的进程内宿主不应在跑");
+    let reply: serde_json::Value = serde_json::from_str(&dll.pet_command(r#"{"action":"state"}"#))
+        .expect("pet_command 响应是 JSON");
+    assert_eq!(reply, serde_json::json!({ "ok": false, "err": "未启动" }));
 }

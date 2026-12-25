@@ -6,7 +6,7 @@
 
 桌宠进程有两种宿主形态（2026-12-21 进程形态重构；行协议与动作引擎两种形态完全一致）：
 
-- **宿主形态（NemesisBot 部署形态）**：`nemesisbot.exe` pet 进程（`NEMESISBOT_ROLE=desktoppet`）——**纯桌宠宿主**（2026-12-21 拍板修正：零 gateway 装配，无 dashboard/web/agent/通道；模型/会话/安全审计全在 gateway 进程侧）+ 进程内 LoadLibrary 直载 `desktop_pet.dll` 跑桌宠 UI；由插件壳（plugin_desktoppet.dll）监督拉起。聊天链路 = **gateway 进程的 desktoppet 通道**读本进程行协议端口文件反向连接（pet 进程零 LLM 面）。
+- **宿主形态（NemesisBot 部署形态）**：`nemesisbot.exe` pet 进程（`NEMESISBOT_ROLE=desktoppet`）——**纯桌宠宿主**（2026-12-21 拍板修正：零 gateway 装配，无 dashboard/web/agent/通道；模型/会话/安全审计全在 gateway 进程侧）+ 进程内 LoadLibrary 直载 `plugin_desktoppet.dll`（2026-12-25 单 dll 融合：pet_* 导出静态并入插件 cdylib，desktop_pet.dll 退役）走 `pet_start` 跑桌宠 UI；由同一 dll 的 np_* 插件面（gateway 装载）监督拉起。聊天链路 = **gateway 进程的 desktoppet 通道**读本进程行协议端口文件反向连接（pet 进程零 LLM 面）。
 - **独立形态**：`desktop-pet.exe` 双击直启（`cargo run --release`），或三方程序加载 `desktop_pet.dll`（通道 B）。没有 gateway 时对话框照常可用，只是需要有人充当对话通道——外部 Agent 以 `{"hello":"channel"}` 握手连入行协议即可（见「握手」与「对话平面行协议」）。
 
 **对话框 = 桌宠进程内的第二个窗口**（两种形态一致；2026-12-22 拍板：唤出桌宠只起

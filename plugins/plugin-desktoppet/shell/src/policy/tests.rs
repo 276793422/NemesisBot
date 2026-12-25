@@ -21,7 +21,7 @@ fn phase_wire_names_are_snake_case_and_round_trip() {
         assert_eq!(back, phase);
         assert!(!phase.label().is_empty());
     }
-    // 九个阶段的人话名互不重复（面板 / 日志靠它区分）
+    // 十个阶段的人话名互不重复（面板 / 日志靠它区分）
     let mut labels: Vec<&str> = Phase::ALL.iter().map(Phase::label).collect();
     labels.sort_unstable();
     labels.dedup();
@@ -85,8 +85,13 @@ fn request_verdict_table() {
         let bare = refused_reason(phase, None);
         assert!(!bare.is_empty() && !bare.contains("："), "{phase:?} {bare}");
     }
-    // 固定文案阶段：细节不进（UserStopped / 无桌面 / 停机的解释本身是完整的）
-    for phase in [Phase::UserStopped, Phase::Unavailable, Phase::Stopped] {
+    // 固定文案阶段：细节不进（待机 / 用户关闭 / 无桌面 / 停机的解释本身是完整的）
+    for phase in [
+        Phase::Standby,
+        Phase::UserStopped,
+        Phase::Unavailable,
+        Phase::Stopped,
+    ] {
         assert_eq!(request_verdict(phase), RequestVerdict::Refused, "{phase:?}");
         let reason = refused_reason(phase, Some("细节"));
         assert!(!reason.is_empty(), "{phase:?}");
@@ -107,6 +112,8 @@ fn launch_verdict_table() {
     );
     assert_eq!(launch_verdict(Phase::Starting), LaunchVerdict::Starting);
     assert_eq!(launch_verdict(Phase::Backoff), LaunchVerdict::Starting);
+    // 待机 = 唤出的解法目标之一（不自动拉起，等人唤出）
+    assert_eq!(launch_verdict(Phase::Standby), LaunchVerdict::Relaunch);
     assert_eq!(launch_verdict(Phase::UserStopped), LaunchVerdict::Relaunch);
     assert_eq!(launch_verdict(Phase::GaveUp), LaunchVerdict::Relaunch);
     // 执行体缺席 / 不兼容：人点一次就重新定位 + 重新预检（刚放进去的执行体、
@@ -122,8 +129,9 @@ fn launch_verdict_table() {
     assert_eq!(launch_verdict(Phase::Unavailable), LaunchVerdict::Refused);
     assert_eq!(launch_verdict(Phase::Stopped), LaunchVerdict::Refused);
     // 失败态 = 唤出受理之后还会停回来的终局：熔断 / 执行体缺席或不兼容 /
-    // 无桌面 / 已停机（工具面靠它如实回「这次没起来」）。UserStopped 是
-    // 唤出的解法目标、Starting/Backoff 还在路上、Running 已在位——都不算
+    // 无桌面 / 已停机（工具面靠它如实回「这次没起来」）。UserStopped 与
+    // Standby 是唤出的解法目标、Starting/Backoff 还在路上、Running 已在位
+    // ——都不算
     for phase in [
         Phase::GaveUp,
         Phase::ExecutorMissing,
@@ -137,6 +145,7 @@ fn launch_verdict_table() {
         Phase::Running,
         Phase::Starting,
         Phase::Backoff,
+        Phase::Standby,
         Phase::UserStopped,
     ] {
         assert!(!launch_failed(phase), "{phase:?} 不应算唤出失败");
@@ -149,9 +158,10 @@ fn ui_only_gate_and_blocked_config_key() {
     assert!(!ui_only_allowed("web"));
     assert!(!ui_only_allowed("plugin-ui"));
     assert!(!ui_only_allowed(""));
-    assert_eq!(UI_ONLY_TOOLS, &["launch", "quit"]);
+    assert_eq!(UI_ONLY_TOOLS, &["launch", "quit", "auto_start"]);
     assert!(is_ui_only_tool("launch"));
     assert!(is_ui_only_tool("quit"));
+    assert!(is_ui_only_tool("auto_start"));
     assert!(!is_ui_only_tool("act"));
     assert!(!is_ui_only_tool(""));
     assert!(blocked_config_key("auto_run"));

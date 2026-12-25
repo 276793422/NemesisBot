@@ -124,8 +124,15 @@ mod native_ui_bridge;
 /// 项 C：出站通知记账 + 失败重试 sweeper——notify_state
 /// 三段推进（pending→channel_accepted→confirmed）与 notify_outbox 重投。
 mod notify;
+/// 桌宠统一通道反连——gateway 侧消费方装配（2026-12-25 统一通道反连改造批
+/// B1）：PetConsumer（token 校验 + 帧移交 nemesis-web ConsumerHub）+ 装配
+/// （token 生成 / desktop-pet.ws.json 落盘 / 注册表与 host vtable 调用器
+/// 注入）。feature 随桌面通道（channels-desktoppet）同行裁剪。
+#[cfg(feature = "channels-desktoppet")]
+mod pet_hub;
 /// pet 运行形态入口（`NEMESISBOT_ROLE=desktoppet`，2026-12-21 桌宠进程
-/// 形态重构；同日拍板修正 = **纯桌宠宿主**）：进程内 desktop_pet.dll 桌宠
+/// 形态重构；同日拍板修正 = **纯桌宠宿主**）：进程内 plugin_desktoppet.dll
+/// （单 dll 融合）桌宠
 /// UI + 轻量待机，零 gateway 装配——聊天经 gateway 进程的 desktoppet 通道
 /// （gateway 读桌宠行协议端口文件反向连接）。壳 spawn（工序 2）与用户
 /// 直启共用入口；Windows-only（非 Windows 构建无桌宠形态，env 无短路点
@@ -618,7 +625,7 @@ async fn async_main() -> Result<()> {
 
     // Pet (desktop pet) role short-circuit: spawned by the desktoppet plugin
     // shell (or launched directly) with NEMESISBOT_ROLE=desktoppet — lightweight
-    // pet-only host: in-process desktop_pet.dll UI + idle keep-alive loop, no
+    // pet-only host: in-process plugin_desktoppet.dll UI + idle keep-alive loop, no
     // gateway assembly (chat flows through the gateway process's desktoppet
     // channel; 2026-12-21 same-day decision revision). Same no-args guard as
     // the executor role (env-polluted CLI calls are never hijacked).

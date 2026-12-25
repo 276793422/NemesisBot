@@ -330,6 +330,10 @@ pub fn coverage_cli_env() -> Vec<(String, String)> {
 ///
 /// 顺序无关（BUG-20261206-094）：调用方已显式 `.env` 的键恒保留——`env_remove`
 /// 是后写胜出的移除标记，裸剥离会把显式 set 静默降级成移除。
+///
+/// 附加副作用：末尾调 [`isolate_desktop_pet_port_file`]——`channels.desktoppet`
+/// 缺省开（2026-12-25）后，测试拉起的 gateway 不得连上本机真实桌宠（见该函数
+/// 文档）。调用方已显式设过（或显式移除过）`DESKTOP_PET_PORT_FILE` 时不注入。
 pub fn strip_nemesisbot_env(cmd: &mut std::process::Command) {
     let explicit: Vec<std::ffi::OsString> = cmd
         .get_envs()
@@ -342,6 +346,39 @@ pub fn strip_nemesisbot_env(cmd: &mut std::process::Command) {
             cmd.env_remove(k);
         }
     }
+    isolate_desktop_pet_port_file(cmd);
+}
+
+/// 桌宠通道端口文件隔离键（与桌宠执行体/通道共用同一解析链的 env 名）。
+pub const DESKTOP_PET_PORT_FILE_ENV: &str = "DESKTOP_PET_PORT_FILE";
+
+/// 隔离落点：临时目录下带本进程 PID 的**永不创建**的文件名——通道读不到
+/// 端口文件 = 纯空转（连接循环按「桌宠还没起」诚实等待，debug 级不刷日志）。
+pub fn isolated_desktop_pet_port_file() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "nemesis-test-isolated-desktop-pet-{}.port",
+        std::process::id()
+    ))
+}
+
+/// 测试拉起的 gateway 与本机真实桌宠隔离：`channels.desktoppet` 缺省开
+/// （2026-12-25）后，任何测试 gateway 都会每拍读机器全局的
+/// `%TEMP%\desktop-pet.port`，本机真实桌宠在跑就真连上——对话窗上行广播
+/// 每台 gateway 各收一份、回复各写一份（用户的桌宠对话框被测试网关答题）。
+///
+/// 注入一条指向不存在路径的私有 `DESKTOP_PET_PORT_FILE`，除非调用方已
+/// 显式 `.env` 设过该键（含显式 `env_remove`——调用方的表态照留；显式指向
+/// 私有端口文件的桌宠测试不受影响）。harness 内所有子进程出口统一接线：
+/// [`strip_nemesisbot_env`]（CLI/网关 spawn 的环境卫生函数）与
+/// [`ManagedProcess::spawn`]。
+pub fn isolate_desktop_pet_port_file(cmd: &mut std::process::Command) {
+    let explicit = cmd
+        .get_envs()
+        .any(|(k, _)| env_key_eq(k, std::ffi::OsStr::new(DESKTOP_PET_PORT_FILE_ENV)));
+    if explicit {
+        return;
+    }
+    cmd.env(DESKTOP_PET_PORT_FILE_ENV, isolated_desktop_pet_port_file());
 }
 
 /// env 键比较：Windows 环境变量名大小写不敏感（镜像 std `EnvKey` 语义）。
@@ -378,6 +415,9 @@ impl ManagedProcess {
         if let Some(profile) = coverage_profile_file(name) {
             cmd.env("LLVM_PROFILE_FILE", &profile);
         }
+        // 桌宠通道隔离（channels.desktoppet 缺省开）：不经 strip 路径的
+        // spawn（如 TestAIServer）也统一注入私有端口文件落点。
+        isolate_desktop_pet_port_file(cmd.as_std_mut());
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn {}: {}", name, program.display()))?;

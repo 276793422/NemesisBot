@@ -174,7 +174,7 @@ fn get_plugin_config_dir_writes_workspace_config_plugins() {
     assert!(n > 0, "config dir path should fit in 4096 bytes");
     let got = read_c_str(&buf, n as usize);
 
-    let expect = Path::new(&ws).join("config").join("plugins");
+    let expect = native_plugin_config_root(Path::new(&ws));
     assert_eq!(Path::new(&got), expect, "config dir = <ws>/config/plugins");
 }
 
@@ -400,16 +400,49 @@ fn owned_config_dir_creates_and_writes_subdir_under_config_plugins() {
     let n = (hs.get_plugin_owned_config_dir.unwrap())(name.as_ptr(), buf.as_mut_ptr(), buf.len());
     assert!(n > 0, "合法名必须写回路径");
     let got = read_c_str(&buf, n as usize);
-    let expect = Path::new(&ws)
-        .join("config")
-        .join("plugins")
-        .join("hs-v3-owned-config-test");
+    let expect = native_plugin_owned_config_dir(Path::new(&ws), "hs-v3-owned-config-test");
     assert_eq!(
         Path::new(&got),
         expect,
         "owned config dir = <ws>/config/plugins/<name>"
     );
     assert!(expect.is_dir(), "host 必须保证目录已创建");
+}
+
+/// 派生纯函数与 vtable 同源：同一 workspace 下两者写出同一路径
+#[test]
+fn native_plugin_config_dir_helpers_match_vtable() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    let mut ws_buf = vec![0i8; 4096];
+    let ws_n = (hs.get_workspace_dir.unwrap())(ws_buf.as_mut_ptr(), ws_buf.len());
+    assert!(ws_n > 0);
+    let ws = read_c_str(&ws_buf, ws_n as usize);
+    let ws_path = Path::new(&ws);
+
+    // 纯函数形状直断
+    assert_eq!(
+        native_plugin_config_root(ws_path),
+        ws_path.join("config").join("plugins"),
+        "config root = <ws>/config/plugins"
+    );
+    assert_eq!(
+        native_plugin_owned_config_dir(ws_path, "some_plugin"),
+        ws_path.join("config").join("plugins").join("some_plugin"),
+        "owned dir = <ws>/config/plugins/<name>"
+    );
+
+    // 与 vtable 派生同源
+    let name = CString::new("some_plugin").unwrap();
+    let mut buf = vec![0i8; 4096];
+    let n = (hs.get_plugin_owned_config_dir.unwrap())(name.as_ptr(), buf.as_mut_ptr(), buf.len());
+    assert!(n > 0);
+    let got = read_c_str(&buf, n as usize);
+    assert_eq!(
+        Path::new(&got),
+        native_plugin_owned_config_dir(ws_path, "some_plugin"),
+        "vtable 与纯函数必须同源"
+    );
 }
 
 #[test]
@@ -851,4 +884,120 @@ fn secret_get_panicking_invoker_returns_panic_code_not_abort() {
     assert!(out.is_null(), "panic 路径不得写 out");
 
     set_secret_get_invoker(None); // 恢复未接线态，不污染其他测试
+}
+
+// ==================== v5：request_consumer（消费方请求投递） ====================
+// （桌宠统一通道反连批 B1 2026-12-25 尾插；调用器是全局 RwLock 可置可清，
+// 与 v3/v4 共用 INVOKER_LOCK 串行防并行互踩。）
+
+#[test]
+fn v5_slot_present_in_built_vtable() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    assert!(
+        hs.request_consumer.is_some(),
+        "v5 request_consumer 槽必须恒填（未接线 = 调用时诚实报 -4）"
+    );
+}
+
+#[test]
+fn request_consumer_param_gates_return_minus_1() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i = INVOKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_consumer_request_invoker(None); // 参数闸先于接线闸，不依赖接线态
+    let hs = build_host_services(&std::env::temp_dir());
+    let f = hs.request_consumer.unwrap();
+    let name = CString::new("plugin_desktoppet").unwrap();
+    let payload = CString::new(r#"{"action":"state"}"#).unwrap();
+    let mut out: *mut c_char = std::ptr::null_mut();
+    // null 三参各自 -1。
+    assert_eq!(f(std::ptr::null(), payload.as_ptr(), 3000, &mut out), -1);
+    assert_eq!(f(name.as_ptr(), std::ptr::null(), 3000, &mut out), -1);
+    assert_eq!(
+        f(name.as_ptr(), payload.as_ptr(), 3000, std::ptr::null_mut()),
+        -1
+    );
+    assert!(out.is_null(), "参数无效路径不得写 out");
+}
+
+#[test]
+fn request_consumer_unwired_returns_minus_4() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i = INVOKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_consumer_request_invoker(None);
+    let hs = build_host_services(&std::env::temp_dir());
+    let f = hs.request_consumer.unwrap();
+    let name = CString::new("plugin_desktoppet").unwrap();
+    let payload = CString::new(r#"{"action":"state"}"#).unwrap();
+    let mut out: *mut c_char = std::ptr::null_mut();
+    assert_eq!(
+        f(name.as_ptr(), payload.as_ptr(), 3000, &mut out),
+        -4,
+        "未接线 -4"
+    );
+    assert!(out.is_null(), "未接线无细节，不写 out");
+}
+
+#[test]
+fn request_consumer_wired_success_failure_and_routing_args() {
+    let _v = VTABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i = INVOKER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let hs = build_host_services(&std::env::temp_dir());
+    let f = hs.request_consumer.unwrap();
+    let name = CString::new("plugin_desktoppet").unwrap();
+    let payload = CString::new(r#"{"action":"state"}"#).unwrap();
+
+    // 成功臂：0 + 回复行 + free_string 归还；plugin_name/payload/timeout 全透传。
+    set_consumer_request_invoker(Some(std::sync::Arc::new(
+        |plugin: &str, line: &str, timeout_ms: u64| -> Result<String, String> {
+            assert_eq!(plugin, "plugin_desktoppet", "plugin_name 必须透传给调用器");
+            assert_eq!(line, r#"{"action":"state"}"#, "payload 原样透传");
+            assert_eq!(timeout_ms, 3000, "timeout_ms 必须透传给调用器");
+            Ok(r#"{"ok":true}"#.to_string())
+        },
+    )));
+    let mut out: *mut c_char = std::ptr::null_mut();
+    assert_eq!(f(name.as_ptr(), payload.as_ptr(), 3000, &mut out), 0);
+    assert!(!out.is_null());
+    let got = unsafe { std::ffi::CStr::from_ptr(out) }
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(got, r#"{"ok":true}"#, "成功臂回回复行不回信封");
+    (hs.free_string.unwrap())(out);
+    out = std::ptr::null_mut();
+
+    // -6 臂：请求失败（无连接/超时）+ error 信封（归插件，free_string 归还）。
+    set_consumer_request_invoker(Some(std::sync::Arc::new(
+        |_p: &str, _l: &str, _t: u64| -> Result<String, String> {
+            Err("no active consumer connection".to_string())
+        },
+    )));
+    assert_eq!(f(name.as_ptr(), payload.as_ptr(), 3000, &mut out), -6);
+    assert!(!out.is_null(), "-6 信封必须可得");
+    let ev: serde_json::Value =
+        serde_json::from_str(&unsafe { std::ffi::CStr::from_ptr(out) }.to_string_lossy())
+            .expect("失败信封必须是合法 JSON");
+    assert!(
+        ev["error"]
+            .as_str()
+            .map(|s| s.contains("no active consumer connection"))
+            .unwrap_or(false),
+        "-6 信封必须携带根因"
+    );
+    (hs.free_string.unwrap())(out);
+    out = std::ptr::null_mut();
+
+    // panic 臂：调用器 panic = 屏障拦下回 HOST_E_PANIC，不 abort 测试进程。
+    set_consumer_request_invoker(Some(std::sync::Arc::new(
+        |_p: &str, _l: &str, _t: u64| -> Result<String, String> {
+            panic!("consumer invoker exploded");
+        },
+    )));
+    assert_eq!(
+        f(name.as_ptr(), payload.as_ptr(), 3000, &mut out),
+        HOST_E_PANIC
+    );
+    assert!(out.is_null(), "panic 路径不得写 out");
+
+    set_consumer_request_invoker(None); // 恢复未接线态，不污染其他测试
 }

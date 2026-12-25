@@ -16,6 +16,9 @@ pub enum Phase {
     Running,
     /// 丢了桌宠，退避后重拉
     Backoff,
+    /// 插件已装载但不自动拉起（`auto_start` 关，缺省初相）：等人唤出，
+    /// 或接管独立形态的桌宠
+    Standby,
     /// 用户关闭了桌宠——不重拉，只等它自己回来或面板唤出
     UserStopped,
     /// 连续失败到上限，停止自动拉起
@@ -34,10 +37,11 @@ pub enum Phase {
 impl Phase {
     /// 全部阶段（测试遍历裁决表用；顺序与声明序一致）
     #[cfg(test)]
-    pub const ALL: [Phase; 9] = [
+    pub const ALL: [Phase; 10] = [
         Phase::Starting,
         Phase::Running,
         Phase::Backoff,
+        Phase::Standby,
         Phase::UserStopped,
         Phase::GaveUp,
         Phase::ExecutorMissing,
@@ -52,6 +56,7 @@ impl Phase {
             Phase::Starting => "启动中",
             Phase::Running => "运行中",
             Phase::Backoff => "重启退避中",
+            Phase::Standby => "待机（不自动拉起）",
             Phase::UserStopped => "已被用户关闭",
             Phase::GaveUp => "连续启动失败，已停止自动拉起",
             Phase::ExecutorMissing => "找不到桌宠执行体",
@@ -69,6 +74,7 @@ impl Phase {
             Phase::Starting => "starting",
             Phase::Running => "running",
             Phase::Backoff => "backoff",
+            Phase::Standby => "standby",
             Phase::UserStopped => "user_stopped",
             Phase::GaveUp => "gave_up",
             Phase::ExecutorMissing => "executor_missing",
@@ -206,9 +212,9 @@ pub fn failures_after_loss(consecutive_failures: u32, alive: Duration) -> u32 {
 /// 面板直调的来源标记（宿主 UI 直调链路给 `ctx.source` 的值）
 pub const UI_SOURCE: &str = "ui-direct";
 
-/// 仅面板可用的工具（launch / quit）：唤出与关闭是人的操作，模型只能操作
-/// 在场的桌宠，不能决定它的生死
-pub const UI_ONLY_TOOLS: &[&str] = &["launch", "quit"];
+/// 仅面板可用的工具（launch / quit / auto_start）：唤出、关闭与「随网关
+/// 启动自动拉起」都是人的操作，模型只能操作在场的桌宠，不能决定它的生死
+pub const UI_ONLY_TOOLS: &[&str] = &["launch", "quit", "auto_start"];
 
 /// 托管形态下不许写的配置键：桌宠随网关启停，开机自启没有意义（写的是
 /// 当前用户 Run 注册表项）
@@ -244,7 +250,8 @@ pub fn request_verdict(phase: Phase) -> RequestVerdict {
     match phase {
         Phase::Running => RequestVerdict::Go,
         Phase::Starting | Phase::Backoff => RequestVerdict::Starting,
-        Phase::UserStopped
+        Phase::Standby
+        | Phase::UserStopped
         | Phase::GaveUp
         | Phase::ExecutorMissing
         | Phase::ExecutorIncompatible
@@ -272,6 +279,10 @@ pub fn refused_reason(phase: Phase, last_error: Option<&str>) -> String {
         }
         Phase::Unavailable => "当前会话没有可交互的桌面，桌宠不可用".to_string(),
         Phase::Stopped => "桌宠插件已停机".to_string(),
+        Phase::Standby => {
+            "桌宠处于待机（默认不随网关自动拉起）。请在桌宠面板点「唤出」，或打开「随网关启动自动拉起」。"
+                .to_string()
+        }
         Phase::Starting | Phase::Backoff => "桌宠正在启动".to_string(),
         Phase::Running => String::new(),
     }
@@ -296,7 +307,8 @@ pub fn launch_verdict(phase: Phase) -> LaunchVerdict {
     match phase {
         Phase::Running => LaunchVerdict::AlreadyRunning,
         Phase::Starting | Phase::Backoff => LaunchVerdict::Starting,
-        Phase::UserStopped
+        Phase::Standby
+        | Phase::UserStopped
         | Phase::GaveUp
         | Phase::ExecutorMissing
         | Phase::ExecutorIncompatible => LaunchVerdict::Relaunch,
