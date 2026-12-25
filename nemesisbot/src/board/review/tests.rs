@@ -2594,6 +2594,96 @@ async fn f3_pass_auto_completes_umbrella_issue() {
     );
 }
 
+/// BUG-20261225-022 回归锁：项目收口未定案停车臂（Parked），批 3 事实评论
+/// 已前置落**全部**父单——镜像父单的停车评论只补档案指针，不得把整段
+/// 差距/未定案正文再落一遍（同 range_gap / defect_gate 两姊妹臂「不重复
+/// 正文」契约）。变异方向：镜像评论重新拼回 {context} → 未定案计数 2 红。
+#[tokio::test]
+async fn f3_fail_parked_mirror_context_posted_once() {
+    let (deps, _ws) = review_deps("f3-parked-mirror");
+    let pid = deps
+        .store
+        .create_project(
+            "镜像停车",
+            "",
+            None,
+            "",
+            "",
+            None,
+            None,
+            nemesis_board::PROJECT_TYPE_PROJECT_DEV,
+        )
+        .unwrap()
+        .id;
+    let creator = nemesis_board::Actor::agent("admin");
+    let carrier = deps
+        .store
+        .create_issue(nemesis_board::NewIssue {
+            title: "镜像停车载体父单".to_string(),
+            creator: creator.clone(),
+            project_id: Some(pid),
+            ..Default::default()
+        })
+        .unwrap();
+    let mirror = deps
+        .store
+        .create_issue(nemesis_board::NewIssue {
+            title: "镜像停车镜像父单".to_string(),
+            creator: creator.clone(),
+            project_id: Some(pid),
+            ..Default::default()
+        })
+        .unwrap();
+    // 总监「判不可达成」→ 载体单 terminal_close → AdjudicatedExit::Parked，
+    // 镜像父单走镜像评论臂。
+    attach_loop(
+        &deps,
+        Arc::new(CapturingLlm {
+            director_reply: Some(director_infeasible_reply()),
+            negotiation_reply: None,
+            prompts: std::sync::Mutex::new(Vec::new()),
+            reply: review_json("FAIL", "镜像父单重复差距"),
+        }),
+    );
+
+    apply_project_review_outcome(
+        &deps,
+        &deps.store.get_project(pid).unwrap(),
+        &[carrier.clone(), mirror.clone()],
+        &f3_output(nemesis_board::ReviewVerdict::Fail, "镜像父单重复差距"),
+    )
+    .await
+    .unwrap();
+
+    let mirror_comments = deps.store.list_comments(mirror.id).unwrap();
+    let unresolved_count = mirror_comments
+        .iter()
+        .filter(|c| c.content.contains("收口验收未定案"))
+        .count();
+    assert_eq!(
+        unresolved_count, 1,
+        "镜像父单的未定案事实评论必须恰好一条（批 3 前置落库），停车臂不得重复正文: {mirror_comments:?}"
+    );
+    let pointer = mirror_comments
+        .iter()
+        .find(|c| c.content.contains("停车现场已存档"))
+        .expect("镜像父单必须有停车档案指针评论（U-A resume 载体）");
+    assert!(
+        !pointer.content.contains("差距："),
+        "停车指针评论不得携带差距正文（重复落库即本 BUG 回归）: {}",
+        pointer.content
+    );
+    // 载体单：事实底座在场即可（🎩 终局评论内嵌 trigger 引文，不做精确计数）。
+    assert!(
+        deps.store
+            .list_comments(carrier.id)
+            .unwrap()
+            .iter()
+            .any(|c| c.content.contains("收口验收未定案")),
+        "载体单事实评论必须在前置循环落库"
+    );
+}
+
 // ===== / 多检查员聚合（aggregate_verdicts 纯函数穷举）=====
 
 fn pv(verdict: ReviewVerdict) -> nemesis_board::ReviewOutput {
