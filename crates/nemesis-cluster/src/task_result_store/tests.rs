@@ -1179,6 +1179,72 @@ fn test_sweep_no_persistence_noop() {
     assert!(store.get("sweep-mem").is_some(), "fresh memory entry kept");
 }
 
+/// BUG-20261223-037：崩溃残留 `.tmp-` 原子写孤儿此前永不清扫——sweep 只认
+/// `.json` 扩展名，`write_file_atomic` 在 create↔rename 窗口崩溃/断电留下
+/// 的 `.tmp-{pid}-{seq}-{nanos}` 在 `rpc_cache/results/` 无限积累（启动清扫
+/// 与午夜清扫两个生产调用点都经本函数，全部跳过）。姊妹 store
+/// `continuation_store::cleanup_old` 已有同款孤儿臂（固定宽限 + 韧性删除），
+/// 本测对齐其语义：超龄孤儿删、新鲜孤儿保留（宽限闸与 max_age 无关，
+/// ZERO「清全部」也绝不误删在写临时文件）。
+#[test]
+fn test_sweep_removes_stale_tmp_orphans_with_fixed_grace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = TaskResultStore::with_disk_persistence(100, tmp.path());
+
+    // 超龄孤儿（回拨 2h > 1h 固定宽限），文件名形态对齐
+    // write_file_atomic 真实临时名（`.tmp-{pid}-{seq}-{nanos}`）。
+    let old = tmp
+        .path()
+        .join(format!(".tmp-{}-999-1", std::process::id()));
+    std_fs::write(&old, b"partial json").unwrap();
+    let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+    {
+        let f = std_fs::File::options().write(true).open(&old).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(aged))
+            .unwrap();
+    }
+
+    // 新鲜孤儿（模拟刚崩出来的残留）——宽限闸必须保留。
+    let fresh = tmp.path().join(".tmp-1-2-4-fresh-sim");
+    std_fs::write(&fresh, b"partial json").unwrap();
+
+    // 对照组：新鲜真结果走正常 API + 手写陈旧 stored_at 的 .json，
+    // 证明本轮 sweep 确实执行且 .json 语义不受扰动。
+    store.store_success("sweep-fresh-tmp", "peer_chat", serde_json::json!("ok"));
+    let stale_stored_at = (chrono::Local::now() - chrono::Duration::days(8)).to_rfc3339();
+    let stale = serde_json::json!({
+        "task_id": "sweep-stale-tmp",
+        "action": "peer_chat",
+        "result": "old",
+        "success": true,
+        "stored_at": stale_stored_at,
+    });
+    let stale_path = tmp.path().join("sweep-stale-tmp.json");
+    std_fs::write(&stale_path, stale.to_string()).unwrap();
+
+    let removed = store.sweep_older_than(chrono::Duration::days(7));
+    assert_eq!(
+        removed, 2,
+        "超龄 .json + 超龄孤儿；新鲜孤儿被宽限闸保留不计入"
+    );
+    assert!(!stale_path.exists(), "陈旧 .json 语义不变");
+    assert!(
+        tmp.path().join("sweep-fresh-tmp.json").exists(),
+        "新鲜 .json 保留"
+    );
+    assert!(!old.exists(), "超龄孤儿被清");
+    assert!(
+        fresh.exists(),
+        "新鲜孤儿被宽限闸保留（ZERO 也不误删在写临时文件）"
+    );
+    // 孤儿不进回载（load 只认 .json，扩展名过滤防误判语义保持）。
+    assert_eq!(
+        store.load_from_disk(),
+        1,
+        "只有新鲜真结果可回载，孤儿不计入"
+    );
+}
+
 /// Bug D 回归（真机发现）：set_running 占位条目不随盘复活。
 /// 占位代表的在途工作随进程死亡而消失（B 端 peer_chat 任务不进
 /// ClusterTaskList，重启后无人重跑）；占位若被 load_from_disk 回载，

@@ -1150,6 +1150,36 @@ fn test_sweep_stale_landed_large_age_keeps_everything() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// BUG-20261223-037 同类：`.dedup.json` 经 write_file_atomic 原子写，inbox
+/// 根层崩溃孤儿（`.tmp-` 前缀文件）此前被「隐藏条目与非目录条目不碰」跳过
+/// 永不清扫。宽限闸语义与 continuation_store / task_result_store 同族对齐：
+/// 超龄删、新鲜保留，目录清扫语义不变。
+#[test]
+fn test_sweep_stale_landed_sweeps_stale_tmp_orphans() {
+    let root = temp_root("landed-tmp-orphan");
+    let sink = TransferSink::new(&root.join("ws"), 0);
+
+    // 超龄孤儿（回拨 2h > 1h 固定宽限）+ 新鲜孤儿（宽限闸保留）。
+    let old = sink.inbox_root().join(".tmp-old-1-2-3");
+    std::fs::write(&old, b"partial").unwrap();
+    let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+    {
+        let f = std::fs::File::options().write(true).open(&old).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(aged))
+            .unwrap();
+    }
+    let fresh = sink.inbox_root().join(".tmp-fresh-1-2-4");
+    std::fs::write(&fresh, b"partial").unwrap();
+
+    // 无任务目录可清（inbox 空），仅孤儿臂生效；清除数含孤儿。
+    let removed = sink.sweep_stale_landed(std::time::Duration::ZERO);
+    assert_eq!(removed, 1, "超龄孤儿计入清除数；新鲜孤儿被宽限闸保留");
+    assert!(!old.exists(), "超龄孤儿被清");
+    assert!(fresh.exists(), "新鲜孤儿保留");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // sweep_stale_done_receipts（横扫六轮，2026-11-06）：幂等重放回执按龄清扫
 // ---------------------------------------------------------------------------
 
@@ -1458,5 +1488,50 @@ fn test_copy_dir_file_symlink_skipped_not_materialized() {
             }
         }
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261223-045 回归锁：归档收集条目流中途 Err = Err（残缺清单照常成档
+// = 载荷缺文件但 collect_dir_files 照报完整）。故障拼接注入（std ReadDir
+// 两平台均无真 OS 确定性中途失败触发形态）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn walk_in_fault_is_wholesale_err() {
+    let root = temp_root("r6526-walk-fault");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.txt"), b"a").unwrap();
+    std::fs::write(root.join("b.txt"), b"b").unwrap();
+
+    let entries = |fault: Option<usize>| -> Vec<std::io::Result<std::fs::DirEntry>> {
+        let mut list: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.map_err(|err| std::io::Error::new(err.kind(), err.to_string())))
+            .collect();
+        list.sort_by_key(|e| match e {
+            Ok(en) => en.file_name(),
+            Err(_) => std::ffi::OsString::new(),
+        });
+        if let Some(i) = fault {
+            list.insert(
+                i,
+                Err(std::io::Error::other("injected mid-iteration fault")),
+            );
+        }
+        list
+    };
+
+    // 健康对照：两文件全收。
+    let mut out = Vec::new();
+    super::walk_in(entries(None).into_iter(), &root, &root, &mut out)
+        .expect("trusted listing must be Ok");
+    assert_eq!(out.len(), 2, "健康清单两文件全收: {:?}", out);
+
+    // 故障注入：中途 Err → 整体 Err，不产半档。
+    let mut out2 = Vec::new();
+    let err = super::walk_in(entries(Some(1)).into_iter(), &root, &root, &mut out2)
+        .expect_err("truncated listing must be Err");
+    assert!(err.contains("清单不可信"), "{err}");
     let _ = std::fs::remove_dir_all(&root);
 }

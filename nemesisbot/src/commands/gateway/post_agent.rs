@@ -1062,9 +1062,28 @@ pub(crate) async fn init_post_agent(
     // 主桥 skip 谓词（项目会话消息不进主 loop，由项目
     // 调度器转发）+ 全进程唯一 1 个项目调度订阅。时序在 web bind 之前，
     // 满足「loop 订阅 bus → web bind」不变量。
+    // 桌宠 L1（批 3 角色层）：persona_dir 非空且通道开 = 装配桌宠专属
+    // loop，skip 谓词追加桌宠前缀臂（`desktoppet_loop` 内部路由任务
+    // 消费；谓词与路由同一纯函数裁决——L0/降级臂不含桌宠臂，消息照常
+    // 进主 loop，两层口径天然一致）。
+    let desktoppet_loop = crate::agent_factory::desktoppet::maybe_build_desktoppet_loop(
+        &shared_resources,
+        &cfg.channels.desktoppet.persona_dir,
+        agent_loop
+            .session_store()
+            .cloned()
+            .expect("main agent loop must carry a session store"),
+        &bus,
+        cfg.channels.desktoppet.enabled,
+    );
     {
         let mgr_for_pred = projects_manager.clone();
-        agent_adapter.set_skip_predicate(Arc::new(move |msg| mgr_for_pred.bridge_should_skip(msg)));
+        let desktoppet_routed = desktoppet_loop.is_some();
+        agent_adapter.set_skip_predicate(Arc::new(move |msg| {
+            mgr_for_pred.bridge_should_skip(msg)
+                || (desktoppet_routed
+                    && crate::agent_factory::desktoppet::is_desktoppet_session(&msg.session_key))
+        }));
         projects_manager.start_routing();
         // 评审同根（2026-12-01 NB-21 三连假 FAIL 根修）：项目归属单的评审
         // 跑项目 loop（评审员工具根 = 项目目录）——装配器在此注入静态槽

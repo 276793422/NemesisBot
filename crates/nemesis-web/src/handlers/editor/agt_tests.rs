@@ -49,8 +49,8 @@ impl ProjectsBridge for AgtOneProjectBridge {
     fn remove_dir(&self, _project_id: &str, _dir: &str) -> Result<ProjectInfo, String> {
         Err("agt: not implemented".to_string())
     }
-    fn owner_of(&self, _session_key: &str) -> Option<String> {
-        None
+    fn owner_of(&self, _session_key: &str) -> Result<Option<String>, String> {
+        Ok(None)
     }
     fn loop_for_session(&self, _project_id: &str) -> Option<Arc<nemesis_agent::r#loop::AgentLoop>> {
         None

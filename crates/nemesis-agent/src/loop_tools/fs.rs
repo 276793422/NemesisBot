@@ -1159,6 +1159,18 @@ pub(crate) fn apply_edit_to_content(
     replace_all: bool,
     path_disp: &str,
 ) -> Result<EditOutcome, String> {
+    // 空 old_text 无锚（BUG-20261224-010）：`matches("")` 按字符边界计数
+    // （非空文件 = chars+1 处），单处替换走 replacen 前插、replace_all 走
+    // replace 全位交错损毁文件。级联层同判词（edit_replacers「空/全空白
+    // old 无锚可依」）先落地，exact 臂漏挂同款闸。只拒 is_empty 不拒
+    // trim-empty——纯空白 old（空格→制表符替换）是合法锚。
+    if old_text.is_empty() {
+        return Err(format!(
+            "old_text must not be empty: there is no anchor text to locate \
+             the replacement in {}",
+            path_disp
+        ));
+    }
     let count = content.matches(old_text).count();
     if count > 1 && !replace_all {
         let lines = edit_hint::match_line_numbers(content, old_text);
@@ -1857,6 +1869,22 @@ impl Tool for DeleteFileTool {
 
     fn preview(&self, args: &str) -> Option<FileChange> {
         let path = extract_path(args).ok()?;
+        // 围栏/存在性对齐（BUG-20261224-009）：preview 必须 mirror execute 的
+        // 失败面。039 横扫判词「Delete 免疫」只覆盖 Create 误报形态，围栏维度
+        // 漏审——界外路径（围栏必拒）照样 Some 会让 checkpoint 把界外文件全文
+        // 读进 turn 快照（safe_path 对绝对路径不设防；logs/checkpoints 读族
+        // 不设围栏 = agent 可回读，构成围栏读侧旁路），rewind 还原臂不设围栏
+        // 又把内容写回界外（BUG-20261127-048 契约：围栏必死的操作不许预览
+        // 基线）。execute 的早退失败点（不存在 / 是目录）同样不会发生删除。
+        // 删除不做知识库重定向（execute 同款 resolve_tool_path），声明路径与
+        // execute 所见一致；FileChange.path 保持裸 args 形态（039 设计注记：
+        // checkpoint 记录 / 消息↔文件映射消费语义不变）。
+        let resolved =
+            resolve_tool_path(&path, self.boundary.as_deref(), FenceOpFamily::WriteDelete).ok()?;
+        if !resolved.is_file() {
+            // execute 要求存在且非目录，否则报错不删——无基线可预览。
+            return None;
+        }
         Some(FileChange {
             path,
             kind: FileChangeKind::Delete,
@@ -1949,6 +1977,43 @@ impl Tool for DeleteDirTool {
 
         // 韧性删除：Defender/索引器瞬时句柄是常态，单发失败 = 对模型假报错；
         // spawn_blocking 装同步重试内核（最坏 ~4.4s，不占 async worker）。
+        // BUG-20261225-008：递归删除前先枚举受害者——超帽诚实拒绝
+        // （fail-closed：JSON 快照形态无影子树，未声明 = rewind 不可恢复）；
+        // 帽内清单由 preview_all 声明给 checkpoint，rewind 才有基线可还。
+        // BUG-20261225-013/014：枚举三拒绝面（超帽 / 总字节超快照预算 /
+        // 重试后仍读不出内容）全部 fail-closed 拒绝整删；枚举含退避 sleep，
+        // 与删除同入 spawn_blocking（BUG-172 家族纪律）。
+        let enum_path = path.clone();
+        let enumeration = tokio::task::spawn_blocking(move || enumerate_dir_files(&enum_path))
+            .await
+            .map_err(|e| format!("Failed to enumerate directory: {e}"))?;
+        match enumeration {
+            Ok(_) => {}
+            Err(DeleteDirEnumerateError::OverCap) => {
+                return Err(format!(
+                    "Refusing to delete '{}': it contains more than {MAX_DELETE_DIR_DECLARED_FILES} \
+                     files, above the checkpoint declaration cap. Delete a narrower subdirectory, \
+                     or use a git-tracked workspace where the shadow tree can restore bulk deletions",
+                    path.display()
+                ));
+            }
+            Err(DeleteDirEnumerateError::OverBudget { total_bytes }) => {
+                return Err(format!(
+                    "Refusing to delete '{}': its files total {total_bytes} bytes, above the \
+                     checkpoint snapshot budget ({MAX_DELETE_DIR_TOTAL_BYTES} bytes). Delete a \
+                     narrower subdirectory, or use a git-tracked workspace where the shadow \
+                     tree can restore bulk deletions",
+                    path.display()
+                ));
+            }
+            Err(DeleteDirEnumerateError::Unreadable(msg)) => {
+                return Err(format!(
+                    "Refusing to delete '{}': directory contents could not be fully enumerated \
+                     ({msg}); a partial declaration would leave files unrestorable on rewind",
+                    path.display()
+                ));
+            }
+        }
         let retry_path = path.clone();
         tokio::task::spawn_blocking(move || {
             nemesis_utils::fsutil::remove_dir_all_retry(&retry_path)
@@ -1958,6 +2023,167 @@ impl Tool for DeleteDirTool {
         .map_err(|e| format!("Failed to remove directory: {}", e))?;
 
         Ok("Directory removed".to_string())
+    }
+
+    fn preview_all(&self, args: &str) -> Vec<FileChange> {
+        // BUG-20261225-008：递归删目录的 checkpoint 声明面——目录内每个
+        // 常规文件一条 Delete（快照读现盘作基线，restore 写回复活）。
+        // mirror execute 失败面（BUG-20261224-009 纪律）：围栏必拒 / 不存在 /
+        // 非目录 / 超帽 → execute 必死或必拒，无基线可预览，空清单。
+        let Ok(path) = extract_path(args) else {
+            return Vec::new();
+        };
+        let Ok(resolved) =
+            resolve_tool_path(&path, self.boundary.as_deref(), FenceOpFamily::WriteDelete)
+        else {
+            return Vec::new();
+        };
+        if !resolved.is_dir() {
+            return Vec::new();
+        }
+        match enumerate_dir_files(&resolved) {
+            Ok(files) => files
+                .into_iter()
+                .map(|f| FileChange {
+                    path: f.to_string_lossy().to_string(),
+                    kind: FileChangeKind::Delete,
+                })
+                .collect(),
+            Err(_) => Vec::new(), // 任一拒绝面（超帽/超预算/读不出）：execute 将诚实拒绝，此调用不会有删除
+        }
+    }
+}
+
+/// delete_dir 受害者清单单一真相源（BUG-20261225-008）：preview 声明与
+/// execute 帽闸共用。递归枚举常规文件；符号链接条目不跟随不入栈
+/// （BUG-20261110-059 同族）也不声明（FileSnap 无链接语义，声明会把链接
+/// 目标内容复制进工作区）。三拒绝面（BUG-20261225-013/014，全部
+/// fail-closed）：文件数超帽 / 常规文件总字节超快照预算 / 目录条目读取
+/// 失败——声明不完整 = rewind 静默漏还（008 要关的正是这扇门），宁可
+/// 拒绝整删。根目录本身是符号链接（含 Windows junction，meta_is_link
+/// 一个口径命中）→ 空清单：std::fs::remove_dir_all 对链接根只摘链接本体
+/// （不删目标），实际删除集 = {链接}，声明集必须为空——跟随枚举会把
+/// 目标文件误声明为受害者。注：restrict 围栏（生产主形态）会在
+/// validate_workspace_path 把链接根解析成物理目标（BUG-20261204-038
+/// 「校验过的就是打开的」），本检查只对无边界/baseline 与 restrict=false
+/// 形态生效；restrict 形态的契约（删物理目标、声明=物理文件）由
+/// fs_preview_kind_tests 的 junction restrict 钉钉死。
+const MAX_DELETE_DIR_DECLARED_FILES: usize = 1_000;
+/// BUG-20261225-014：JSON 快照形态的 checkpoint 逐变更持久化是全量克隆 +
+/// 全量序列化，N 文件 × 无字节上限 = O(N²) 写盘 + 无界内存。总字节预算
+/// 框住单次 delete_dir 注入快照的体量（与 013 的数帽独立成两道闸）。
+const MAX_DELETE_DIR_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+
+/// 枚举拒绝面三变体（BUG-20261225-013）。execute 逐一诚实报错；
+/// preview_all 对任一变体返回空清单（execute 必拒，此调用不会有删除）。
+#[derive(Debug)]
+enum DeleteDirEnumerateError {
+    /// 文件数越帽（早退：越帽即停——具体越界数无信息量，报错文案以帽值为准）。
+    OverCap,
+    /// 常规文件总字节数超快照预算。
+    OverBudget { total_bytes: u64 },
+    /// 退避重试耗尽仍读不出目录内容（fail-closed，不做部分声明）。
+    Unreadable(String),
+}
+
+/// 枚举侧瞬时句柄重试（BUG-20261225-013）：删除臂 remove_dir_all_retry
+/// 是 10 次 ~4.4s 窗口，枚举若单发直退，索引器/Defender 抓句柄的瞬间就是
+/// 「删得掉但声明不完整」的不对偶窗口。枚举侧 3 次 ~480ms 窗口覆盖瞬时态
+/// （preview_all 直调本函数，窗口不能像删除臂那么久）。
+const ENUMERATE_MAX_ATTEMPTS: u32 = 3;
+const ENUMERATE_BACKOFF_MS: u64 = 80;
+
+fn io_with_retry<T>(mut op: impl FnMut() -> std::io::Result<T>, what: &str) -> Result<T, String> {
+    let mut last_err = None;
+    for attempt in 0..ENUMERATE_MAX_ATTEMPTS {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                tracing::debug!(what, attempt, error = %e, "[DeleteDir] 枚举读取失败，退避重试");
+                last_err = Some(e);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(
+            ENUMERATE_BACKOFF_MS * (attempt as u64 + 1),
+        ));
+    }
+    Err(format!(
+        "{what}: {}",
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    ))
+}
+
+fn enumerate_dir_files(dir: &Path) -> Result<Vec<PathBuf>, DeleteDirEnumerateError> {
+    // 根本体链接检查（先于任何枚举）：链接根的删除只摘链接本体，
+    // 声明集必须为空（见上方模块注释）。非链接形态照常走枚举。
+    let root_meta = io_with_retry(|| std::fs::symlink_metadata(dir), "stat root")
+        .map_err(DeleteDirEnumerateError::Unreadable)?;
+    if meta_is_link(&root_meta) {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        // BUG-20261225-013：read_dir 打开失败不再静默跳过整棵子树（跳过 =
+        // 子树全体潜在未声明删除）；迭代中途 Err（平台可在任意一次 next()
+        // 返回 IO 错）同样不再被 flatten 吞掉——两者都 fail-closed。
+        let entries = io_with_retry(|| std::fs::read_dir(&d), "read_dir")
+            .map_err(DeleteDirEnumerateError::Unreadable)?;
+        for ent in entries {
+            let ent = match ent {
+                Ok(e) => e,
+                Err(e) => {
+                    return Err(DeleteDirEnumerateError::Unreadable(format!(
+                        "iterate {}: {e}",
+                        d.display()
+                    )));
+                }
+            };
+            // 一次 metadata 服务三事：链接判定 / 目录入栈 / 文件计字节数
+            // （DirEntry::metadata 不跟随链接——reparse 属性原样可见）。
+            let meta = io_with_retry(|| ent.metadata(), "metadata")
+                .map_err(DeleteDirEnumerateError::Unreadable)?;
+            // BUG-20261225-013：链接判定不再走 FileType::is_symlink——
+            // Windows junction 本工具链实测 is_symlink()==false（junction 钉
+            // 当场 RED），按 FILE_ATTRIBUTE_REPARSE_POINT 判定（meta_is_link）。
+            // 链接条目不跟随不入栈不声明（059 同族）。
+            if meta_is_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(ent.path());
+            } else {
+                total_bytes += meta.len();
+                files.push(ent.path());
+                if files.len() > MAX_DELETE_DIR_DECLARED_FILES {
+                    // 早退：越帽即停，不再走完全树（超大规模树枚举成本有界）。
+                    return Err(DeleteDirEnumerateError::OverCap);
+                }
+            }
+        }
+    }
+    if total_bytes > MAX_DELETE_DIR_TOTAL_BYTES {
+        return Err(DeleteDirEnumerateError::OverBudget { total_bytes });
+    }
+    Ok(files)
+}
+
+/// 链接形态判定（BUG-20261225-013）：Unix 上 is_symlink 即是；Windows 上
+/// junction 以 FILE_ATTRIBUTE_REPARSE_POINT 落盘且本工具链实测
+/// FileType::is_symlink() 不命中 junction——按 reparse 属性判定，符号链接
+/// 同样带此属性（并集覆盖两者，junction 与 symlink 一个口径）。
+fn meta_is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & 0x400) != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
     }
 }
 

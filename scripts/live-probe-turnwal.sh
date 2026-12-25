@@ -2,6 +2,9 @@
 # 活体探针：kill-9 形态 WAL 播种 → 真 gateway 启动 → 验证恢复分流
 #   - cluster_rpc（不可逆清单命中）→ unknown 收尾、不续轮（WARN 可见）
 #   - read_file（幂等）→ interrupted + 正常续轮
+#   - git stash push 形态（含 "push" 字样本地动作）→ interrupted + 续轮
+#     （BUG-20261223-038：git 不进不可逆清单——GitTool 无 push 面，
+#     原 contains("push") 嗅探臂假阳性误标 unknown 断续轮）
 # 用法：bash scripts/live-probe-turnwal.sh   (需先 cargo build --release -p nemesisbot)
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -61,7 +64,10 @@ def rec(call_id, tool, args):
 d = home + "/workspace/logs/turn_wal"
 os.makedirs(d, exist_ok=True)
 recs = [rec("probe-irr-1", "cluster_rpc", '{"target":"node-b","task":"x"}'),
-        rec("probe-idem-1", "read_file", '{"path":"x.txt"}')]
+        rec("probe-idem-1", "read_file", '{"path":"x.txt"}'),
+        # BUG-20261223-038 回归锚：git 本地动作含 "push" 字样（真实 schema
+        # 形态 stash push op）→ 续轮不标 unknown（原 contains("push") 嗅探臂假阳性）。
+        rec("probe-git-1", "git", '{"action":"stash","args":"push"}')]
 with open(d + "/wal.jsonl", "w", encoding="utf-8") as f:
     for r in recs:
         f.write(json.dumps(r) + "\n")
@@ -94,6 +100,8 @@ echo ""
 echo "--- 断言 ---"
 python - "$REAL_HOME" <<'PYEOF'
 import json, sys
+# Windows 控制台 cp1252 编码崩（中文 PASS 打印）——脚本内 reconfigure 自管。
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 home = sys.argv[1]
 lines = [json.loads(l) for l in open(home + "/workspace/logs/turn_wal/wal.jsonl", encoding="utf-8") if l.strip()]
 by_call = {}
@@ -112,6 +120,13 @@ if "interrupted" in idem_states:
     print("PASS 幂等 read_file → interrupted + 续轮:", idem_states)
 else:
     print("FAIL read_file 未按旧行为续轮:", idem_states); ok = False
+# probe-git-1（BUG-20261223-038）：git 本地动作（stash push 形态）→ interrupted + 续轮，
+# 不得标 unknown（原 contains("push") 嗅探臂会误标 unknown 断续轮）。
+git_states = [r["state"] for r in by_call.get("probe-git-1", [])]
+if "interrupted" in git_states and "unknown" not in git_states:
+    print("PASS git 本地动作（含 push 字样）→ interrupted + 续轮:", git_states)
+else:
+    print("FAIL git 本地动作被误标 unknown 或未续轮:", git_states); ok = False
 sys.exit(0 if ok else 1)
 PYEOF
 ASSERT_EXIT=$?
@@ -124,3 +139,5 @@ echo "== 7. 清理 ="
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='nemesisbot.exe'\" | Where-Object { \$_.ExecutablePath -like \"$ROOT_WIN\\target\\release\\*\" } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force }" > /dev/null 2>&1
 powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \"Name='testaiserver.exe'\" | Where-Object { \$_.CommandLine -like '*--port $AI_PORT*' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force }" > /dev/null 2>&1
 echo "ASSERT_EXIT=$ASSERT_EXIT（0=两臂全过）"
+# 断言退码传播（此前末行 echo 吞掉非零退码——CI/脚本消费恒假绿）。
+exit "$ASSERT_EXIT"

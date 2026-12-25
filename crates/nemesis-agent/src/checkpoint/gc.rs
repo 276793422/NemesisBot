@@ -436,14 +436,34 @@ impl CheckpointStore {
 
         // 前置 fail-closed：影子库被手动打包过（pack 文件在场）→ 重建式不
         // 支持，诚实放弃（宁可不清，不赌对象搬运的完整性）。
+        // BUG-20261223-050：枚举不可信（打开失败 / 中途 Err）= 同为诚实
+        // 放弃——`.flatten()` 截断清单漏掉 pack 文件时旧形态照常翻过闸门
+        // 走重建 = 手打包影子库可被销毁（fail-open 翻转，与「宁可不清」
+        // 自述相反）。
         let pack_dir = shadow.join("objects").join("pack");
-        if let Ok(rd) = std::fs::read_dir(&pack_dir) {
-            for ent in rd.flatten() {
-                let name = ent.file_name().to_string_lossy().to_string();
-                if name.ends_with(".pack") {
-                    return Err(format!("影子库含 pack 文件（{name}），重建式 gc 不支持"));
+        let rd = match std::fs::read_dir(&pack_dir) {
+            Ok(d) => Some(d),
+            // pack 目录缺席 = 确定性零 pack 文件（git 标准布局；缺席不等于
+            // 读不出），照常翻闸——后置 Repository::open 会对影子库整体在
+            // 场性把关。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !shadow.exists() {
+                    return Err(format!(
+                        "影子库缺席（{}）——重建式 gc 诚实放弃（宁可不清）",
+                        shadow.display()
+                    ));
                 }
+                None
             }
+            Err(e) => {
+                return Err(format!(
+                    "pack 目录枚举失败（{}）: {e}——闸门不可信，重建式 gc 诚实放弃（宁可不清）",
+                    pack_dir.display()
+                ));
+            }
+        };
+        if let Some(rd) = rd {
+            pack_gate_scan(rd)?;
         }
 
         let old = git2::Repository::open_ext(&shadow, open_flags, Vec::<&std::ffi::OsStr>::new())
@@ -700,4 +720,24 @@ pub(super) fn dir_size(dir: &std::path::Path) -> u64 {
         }
     }
     total
+}
+
+/// pack 闸逐条目扫描（[`crate::checkpoint::gc`] 重建式 gc 的注入核，
+/// BUG-20261223-050：std ReadDir 两平台均无真 OS 确定性中途失败触发形态，
+/// 回归锁经故障拼接条目流注入）。每条目 Err = Err 上抛诚实放弃（截断
+/// 清单漏 pack 文件 = fail-open 翻转，手打包影子库可被销毁）。
+#[cfg_attr(not(feature = "checkpoint-git"), allow(dead_code))]
+pub(super) fn pack_gate_scan(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> Result<(), String> {
+    for ent in entries {
+        let ent = ent.map_err(|e| {
+            format!("pack 目录枚举中断: {e}——清单不可信，重建式 gc 诚实放弃（宁可不清）")
+        })?;
+        let name = ent.file_name().to_string_lossy().to_string();
+        if name.ends_with(".pack") {
+            return Err(format!("影子库含 pack 文件（{name}），重建式 gc 不支持"));
+        }
+    }
+    Ok(())
 }

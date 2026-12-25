@@ -226,7 +226,7 @@ fn test_known_channels_contains_telegram() {
 
 #[test]
 fn test_known_channels_count() {
-    assert_eq!(KNOWN_CHANNELS.len(), 13);
+    assert_eq!(KNOWN_CHANNELS.len(), 14); // desktoppet 进程形态重构批（工序 1 通道注册）
 }
 
 #[test]
@@ -291,6 +291,7 @@ fn test_known_channels_contains_all_expected() {
         "dingtalk",
         "maixcam",
         "external",
+        "desktoppet",
     ];
     for name in &expected {
         assert!(KNOWN_CHANNELS.contains(name), "Missing channel: {}", name);
@@ -553,7 +554,7 @@ fn test_known_channels_contains_expected() {
 
 #[test]
 fn test_known_channels_count_v2() {
-    assert_eq!(KNOWN_CHANNELS.len(), 13);
+    assert_eq!(KNOWN_CHANNELS.len(), 14); // desktoppet 进程形态重构批（工序 1 通道注册）
 }
 
 // -------------------------------------------------------------------------

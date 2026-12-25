@@ -2078,12 +2078,14 @@ pub(super) async fn apply_project_review_outcome(
                                 };
                                 // U-A：缺口落在哪个父单，停车档案就落在哪个
                                 // 父单（resume 载体与评论载体一致）。
+                                // BUG-20261225-022：事实评论已前置落全部父单，
+                                // 镜像只补档案指针不重复正文（同姊妹臂契约）。
                                 let handoff_note =
                                     park_with_handoff(deps, &p.number, p.id, mirror_spec.clone());
                                 store.add_comment(NewComment {
                                     issue_id: p.id,
                                     author: reviewer.clone(),
-                                    content: format!("{human_mention}{context}{handoff_note}"),
+                                    content: format!("{human_mention}{handoff_note}"),
                                     parent_id: None,
                                     ctype: CommentType::Comment,
                                 })?;

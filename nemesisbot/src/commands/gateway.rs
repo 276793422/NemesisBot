@@ -598,12 +598,23 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
                     {
                         nemesis_web::handlers::agents::agents_bridge()
                             .and_then(|b| b.loop_for_agent(&agent_id).ok())
-                    } else if let Some(b) = nemesis_web::handlers::projects::projects_bridge()
-                        && let Some(pid) = b.owner_of(session_key)
-                    {
-                        b.loop_for_session(&pid)
                     } else {
-                        agent_adapter_for_replay.current()
+                        match nemesis_web::handlers::projects::projects_bridge() {
+                            Some(b) => match b.owner_of(session_key) {
+                                Ok(Some(pid)) => b.loop_for_session(&pid),
+                                Ok(None) => agent_adapter_for_replay.current(),
+                                // BUG-20261224-002：归属读不出 ≠ 无绑定——
+                                // 0 = 本轮不投，sweeper 写回侧车下轮重试
+                                //（不静默投主 loop = 工作区边界错位）。
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "[sessions] snooze 重放归属暂不可判，本轮跳过：{e}"
+                                    );
+                                    return 0;
+                                }
+                            },
+                            None => agent_adapter_for_replay.current(),
+                        }
                     };
                 let Some(loop_arc) = loop_arc else {
                     return 0; // 停机窗口：pending 落盘保留，sweeper 下轮重试
@@ -649,12 +660,20 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
                     {
                         nemesis_web::handlers::agents::agents_bridge()
                             .and_then(|b| b.loop_for_agent(&agent_id).ok())
-                    } else if let Some(b) = nemesis_web::handlers::projects::projects_bridge()
-                        && let Some(pid) = b.owner_of(session_key)
-                    {
-                        b.loop_for_session(&pid)
                     } else {
-                        agent_adapter_for_a3.current()
+                        match nemesis_web::handlers::projects::projects_bridge() {
+                            Some(b) => match b.owner_of(session_key) {
+                                Ok(Some(pid)) => b.loop_for_session(&pid),
+                                Ok(None) => agent_adapter_for_a3.current(),
+                                // BUG-20261224-002：归属读不出 ≠ 无绑定——
+                                // 0 = 本轮不投，sweeper 写回侧车下轮重试。
+                                Err(e) => {
+                                    tracing::warn!("[sessions] A3 补投归属暂不可判，本轮跳过：{e}");
+                                    return 0;
+                                }
+                            },
+                            None => agent_adapter_for_a3.current(),
+                        }
                     };
                 let Some(loop_arc) = loop_arc else {
                     return 0; // 停机窗口：sweeper 写回侧车，下轮重试
@@ -684,12 +703,24 @@ pub async fn run(local: bool, relay: bool, quic_relay: bool, extra_args: &[Strin
                     {
                         nemesis_web::handlers::agents::agents_bridge()
                             .and_then(|b| b.loop_for_agent(&agent_id).ok())
-                    } else if let Some(b) = nemesis_web::handlers::projects::projects_bridge()
-                        && let Some(pid) = b.owner_of(session_key)
-                    {
-                        b.loop_for_session(&pid)
                     } else {
-                        agent_adapter_for_probe.current()
+                        match nemesis_web::handlers::projects::projects_bridge() {
+                            Some(b) => match b.owner_of(session_key) {
+                                Ok(Some(pid)) => b.loop_for_session(&pid),
+                                Ok(None) => agent_adapter_for_probe.current(),
+                                // BUG-20261224-002：归属读不出 ≠ 无绑定——
+                                // false = 孤儿臂照常 hydrate（与 loop 缺席
+                                // 同向；持有态误判会造成 sweep 指数复制，
+                                // 宁可漏判不可误跳）。
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "[sessions] A3 hold 探针归属暂不可判，按孤儿臂处理：{e}"
+                                    );
+                                    return false;
+                                }
+                            },
+                            None => agent_adapter_for_probe.current(),
+                        }
                     };
                 loop_arc.is_some_and(|l| l.inbox_holds_persisted(session_key))
             },

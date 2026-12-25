@@ -331,9 +331,11 @@ impl CheckpointStore for FileCheckpointStore {
 /// 删除条件（同时满足）：目录内最新 checkpoint（按 `saved_at`）带
 /// `terminal=true` 旗标 **且** `saved_at`（缺省回落目录 mtime）早于
 /// `max_age`。`terminal=false`（Pending/Running/Waiting——human_review
-/// 可挂起任意久）**永不删**，restore 恢复链依赖它。目录内无可解析
+/// 可挂起任意久）**永不删**，restore 恢复链依赖它。可信清单内无可解析
 /// checkpoint（空 / 全部损坏已被隔离进 `.corrupt`）时回落目录 mtime
-/// 闸——没有任何可恢复数据可丢，`.corrupt` 隔离件随之清走。非目录
+/// 闸——没有任何可恢复数据可丢，`.corrupt` 隔离件随之清走。内层清单枚举不可信（打开失败/中途
+/// Err）= 该目录本轮**不判不删**（fail-closed，BUG-20261223-043——活
+/// checkpoint 可能藏在读不出的条目里）。非目录
 /// 条目与隐藏目录不碰；扫描期损坏文件只跳过不隔离（清扫面不产生
 /// 读之外的写副作用）。删除走 fsutil 韧性包装（尽力而为，残留交
 /// 下轮）。返回清除目录数。
@@ -342,9 +344,34 @@ pub fn sweep_stale_checkpoint_dirs(root: &Path, max_age: std::time::Duration) ->
     let Ok(entries) = fs::read_dir(&checkpoints_dir) else {
         return 0;
     };
-    let now = std::time::SystemTime::now();
+    sweep_stale_checkpoint_dirs_in(entries, std::time::SystemTime::now(), max_age)
+}
+
+/// 上者的条目流注入核（回归锁经故障拼接条目流——BUG-20261223-043：std
+/// ReadDir 两平台均无真 OS 确定性中途失败触发形态）。内层清单枚举不可信
+/// （打开失败 / 中途 Err）的执行目录**本轮不判不删**（fail-closed）——
+/// `terminal=false`（Pending/Running/Waiting）快照可能恰好藏在读不出的
+/// 条目里，restore 恢复链依赖它，「永不删」自述优先于清扫收益；下轮
+/// 重扫自愈。旧形态读失败/截断落「无可解析 checkpoint」→ 目录 mtime 闸
+/// → 活 checkpoint 目录可被误删（本 BUG 破坏面）。
+fn sweep_stale_checkpoint_dirs_in(
+    entries: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) -> usize {
     let mut removed = 0usize;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "[checkpoint-sweep] checkpoints 根枚举中断——清单可能不全，\
+                     按已枚举部分收尾（漏扫目录下轮重扫）"
+                );
+                break;
+            }
+        };
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if !path.is_dir() || name.starts_with('.') {
@@ -352,28 +379,18 @@ pub fn sweep_stale_checkpoint_dirs(root: &Path, max_age: std::time::Duration) ->
         }
         // 最新 checkpoint：只读扫描 *.json，按 saved_at 取最大；损坏文件
         // 跳过（不隔离——清扫面零写副作用，交 latest()/list() 既有路径处理）。
-        let mut latest: Option<(Checkpoint, chrono::DateTime<chrono::Utc>)> = None;
-        if let Ok(files) = fs::read_dir(&path) {
-            for file in files.flatten() {
-                let fp = file.path();
-                if fp.is_dir() || fp.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                let Ok(bytes) = fs::read(&fp) else {
-                    continue;
-                };
-                if let Ok(cp) = serde_json::from_slice::<Checkpoint>(&bytes) {
-                    match &latest {
-                        None => latest = Some((cp.clone(), cp.saved_at)),
-                        Some((_, ts)) => {
-                            if cp.saved_at > *ts {
-                                latest = Some((cp.clone(), cp.saved_at));
-                            }
-                        }
-                    }
-                }
+        let latest = match latest_checkpoint_in(&path) {
+            Ok(v) => v,
+            Err(e) => {
+                warn!(
+                    dir = %path.display(),
+                    error = %e,
+                    "[checkpoint-sweep] 执行目录枚举不可信——本轮跳过该目录 \
+                     （terminal=false 快照可能藏在读不出的条目里，永不赌删）"
+                );
+                continue;
             }
-        }
+        };
         let expired = match latest {
             Some((cp, saved_at)) => {
                 if !cp.terminal {
@@ -386,7 +403,7 @@ pub fn sweep_stale_checkpoint_dirs(root: &Path, max_age: std::time::Duration) ->
                     max_age,
                 )
             }
-            // 无可解析 checkpoint：回落目录 mtime 闸。
+            // 可信清单下无可解析 checkpoint：回落目录 mtime 闸。
             None => stale_anchor(None, &path, now, max_age),
         };
         if expired && nemesis_utils::fsutil::remove_dir_all_resilient(&path) {
@@ -394,6 +411,43 @@ pub fn sweep_stale_checkpoint_dirs(root: &Path, max_age: std::time::Duration) ->
         }
     }
     removed
+}
+
+/// 执行目录内最新可解析 checkpoint（按 `saved_at`）。枚举不可信（打开
+/// 失败 / 中途 Err）= `Err` 上抛，调用方 fail-closed 跳过该目录
+/// （BUG-20261223-043）。
+fn latest_checkpoint_in(
+    path: &Path,
+) -> std::io::Result<Option<(Checkpoint, chrono::DateTime<chrono::Utc>)>> {
+    latest_checkpoint_in_entries(fs::read_dir(path)?)
+}
+
+/// 上者的条目流注入核。
+fn latest_checkpoint_in_entries(
+    entries: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
+) -> std::io::Result<Option<(Checkpoint, chrono::DateTime<chrono::Utc>)>> {
+    let mut latest: Option<(Checkpoint, chrono::DateTime<chrono::Utc>)> = None;
+    for file in entries {
+        let file = file?;
+        let fp = file.path();
+        if fp.is_dir() || fp.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&fp) else {
+            continue;
+        };
+        if let Ok(cp) = serde_json::from_slice::<Checkpoint>(&bytes) {
+            match &latest {
+                None => latest = Some((cp.clone(), cp.saved_at)),
+                Some((_, ts)) => {
+                    if cp.saved_at > *ts {
+                        latest = Some((cp.clone(), cp.saved_at));
+                    }
+                }
+            }
+        }
+    }
+    Ok(latest)
 }
 
 /// 锚点按龄判定：锚点缺席回落目录 mtime；无锚点或未来时间戳（时钟

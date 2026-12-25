@@ -111,35 +111,21 @@ impl SnapshotStore {
     }
 
     /// 最新快照（按目录数字序）→ (meta, headers, sections)。
+    ///
+    /// 枚举纪律（BUG-20261223-051）：目录缺席（NotFound）= Ok(None)（无
+    /// 快照，合法）；其余打开失败 / 中途 Err = `Err` 上抛——旧形态吞成
+    /// Ok(None) 把「读不出」混同「无快照」，且截断清单会拿旧快照目录充当
+    /// 最新（回滚目标错代）。签名本就 `io::Result<Option<...>>`，如实走
+    /// Err 臂。
     pub fn latest(
         &self,
     ) -> std::io::Result<Option<(SnapshotMeta, Vec<u8>, Vec<(String, Vec<u8>)>)>> {
         let entries = match std::fs::read_dir(&self.root) {
             Ok(e) => e,
-            Err(_) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
         };
-        let mut dirs: Vec<(u64, PathBuf)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().into_string().ok()?;
-                name.parse::<u64>().ok().map(|ts| (ts, e.path()))
-            })
-            .collect();
-        dirs.sort(); // read_dir 顺序是平台细节——显式排序
-        let latest = match dirs.last() {
-            Some((_, p)) => p.join("data"),
-            None => return Ok(None),
-        };
-        let meta: SnapshotMeta = serde_json::from_slice(&std::fs::read(latest.join("meta.json"))?)?;
-        let headers = std::fs::read(latest.join("headers.bin"))?;
-        let mut sections = Vec::new();
-        for si in &meta.sections {
-            let p = latest.join(format!("{}.bin", si.name));
-            if p.exists() {
-                sections.push((si.name.clone(), std::fs::read(p)?));
-            }
-        }
-        Ok(Some((meta, headers, sections)))
+        latest_in(entries)
     }
 
     /// TTL + 快照目录总数上限清扫（超出上限删最旧；目录粒度）。
@@ -207,6 +193,40 @@ impl SnapshotStore {
         report.kept = dirs.iter().filter(|(_, p)| p.exists()).count();
         report
     }
+}
+
+/// [`SnapshotStore::latest`] 的条目流核（BUG-20261223-051 回归锁经故障
+/// 拼接注入——std ReadDir 两平台均无真 OS 确定性中途失败触发形态）：
+/// 逐条目 Err = `Err` 上抛，不落 Ok(None) 充当「无快照」。
+pub(super) fn latest_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> std::io::Result<Option<(SnapshotMeta, Vec<u8>, Vec<(String, Vec<u8>)>)>> {
+    let mut dirs: Vec<(u64, PathBuf)> = Vec::new();
+    for e in entries {
+        let e = e?;
+        let name = match e.file_name().into_string() {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        if let Ok(ts) = name.parse::<u64>() {
+            dirs.push((ts, e.path()));
+        }
+    }
+    dirs.sort(); // read_dir 顺序是平台细节——显式排序
+    let latest = match dirs.last() {
+        Some((_, p)) => p.join("data"),
+        None => return Ok(None),
+    };
+    let meta: SnapshotMeta = serde_json::from_slice(&std::fs::read(latest.join("meta.json"))?)?;
+    let headers = std::fs::read(latest.join("headers.bin"))?;
+    let mut sections = Vec::new();
+    for si in &meta.sections {
+        let p = latest.join(format!("{}.bin", si.name));
+        if p.exists() {
+            sections.push((si.name.clone(), std::fs::read(p)?));
+        }
+    }
+    Ok(Some((meta, headers, sections)))
 }
 
 /// PeInfo 解析辅助：从快照头页重建（analyze 路径）。

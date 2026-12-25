@@ -13,7 +13,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::imp::MAX_CONSOLE_LINES;
+use super::imp::{MAX_CONSOLE_LINES, MAX_IN_FLIGHT_SCRIPTS};
 use super::*;
 use crate::context::RequestContext;
 use crate::estop::EstopState;
@@ -812,4 +812,149 @@ async fn code_run_mediated_spawn_respects_max_depth() {
         "深度 1 子代理经脚本中转 spawn 必须被 max_depth 闸拒绝，实际: {out}"
     );
     assert!(!out.contains("spawned"), "不得放行: {out}");
+}
+
+// ---------------------------------------------------------------------------
+// 在飞闸（BUG-20261224-014：插件中转递归链封顶 + 合法并发面 + drop 安全）
+// ---------------------------------------------------------------------------
+
+// —— 慢工具：在飞闸测试的 dispatch await 窗口（时长由用例给定）——
+
+struct SlowTool(std::time::Duration);
+
+#[async_trait::async_trait]
+impl Tool for SlowTool {
+    fn description(&self) -> String {
+        "sleeps then echoes".to_string()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object", "properties": {}, "required": [] })
+    }
+
+    async fn execute(&self, _args: &str, _context: &RequestContext) -> Result<String, String> {
+        tokio::time::sleep(self.0).await;
+        Ok("slow done".to_string())
+    }
+}
+
+/// 在飞窗口时长（脚本预算 10s 内）：drop 用例 abort 在先，只需窗口存在
+/// （800ms）；封顶 / 合法并发放行用例要求全部脚本同时在飞且后续断言
+/// 落在窗口内，给宽窗口 3s（留 7s 给 runtime 初始化与调度饥饿）。
+const SLOW_WINDOW: std::time::Duration = std::time::Duration::from_millis(800);
+const SLOW_WINDOW_WIDE: std::time::Duration = std::time::Duration::from_millis(3000);
+
+/// 轮询在飞计数到目标值。上限 5s 按理论关系取值：不小于宽窗口 3s
+/// （否则被饿的轮询永远追不上窗口），又远小于脚本预算 10s；到顶即
+/// 判死不假挂，失败信息带当前计数。
+async fn wait_in_flight(tool: &CodeRunTool, want: usize) {
+    for _ in 0..500 {
+        if tool.in_flight.load(std::sync::atomic::Ordering::SeqCst) == want {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!(
+        "in_flight never reached {want} (now {})",
+        tool.in_flight.load(std::sync::atomic::Ordering::SeqCst)
+    );
+}
+
+/// 在飞闸封顶语义：中转递归 / 并发叠加到上限后的下一跳（并发重入
+/// 形态——插件中转递归同闸）诚实拒绝且不污染计数；上限内的在飞脚本
+/// 全部完成 → 计数归零 → 后续执行恢复。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_limit_rejects_beyond_cap_then_recovers() {
+    let (_al, tool) = build_loop_with_extra(vec![(
+        "slow_tool".to_string(),
+        Box::new(SlowTool(SLOW_WINDOW_WIDE)) as Box<dyn Tool>,
+    )]);
+
+    // 上限数个脚本同时在飞（都停在慢工具的 dispatch await 上）。
+    let mut runs = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT_SCRIPTS {
+        let t = tool.clone();
+        runs.push(tokio::spawn(async move {
+            run_script_with(&t, r#"tool("slow_tool", "{}")"#).await
+        }));
+    }
+    wait_in_flight(&tool, MAX_IN_FLIGHT_SCRIPTS).await;
+
+    // 第 N+1 跳：execute 侧闸诚实 Err，可自纠文案。
+    let over = run_script(&tool, "1+1").await;
+    match over {
+        Err(msg) => assert!(msg.contains("in-flight limit"), "{msg}"),
+        Ok(other) => panic!("execution beyond the in-flight limit must be rejected, got: {other}"),
+    }
+    assert_eq!(
+        tool.in_flight.load(std::sync::atomic::Ordering::SeqCst),
+        MAX_IN_FLIGHT_SCRIPTS,
+        "被拒的超限跳不得污染计数（仍为在飞脚本持有的上限数）"
+    );
+
+    // 上限内的脚本全部成功 → 计数释放 → 后续执行恢复。
+    for (i, run) in runs.into_iter().enumerate() {
+        assert_eq!(run.await.unwrap(), "slow done", "在飞脚本 #{} 必须成功", i);
+    }
+    wait_in_flight(&tool, 0).await;
+    assert_eq!(
+        run_script_with(&tool, "1+1").await,
+        "2",
+        "在飞清空后执行恢复"
+    );
+}
+
+/// 在飞闸 drop 安全：execute future 被丢（dispatch estop/cancel 臂同
+/// 形态）→ guard 随 drop 释放计数，闸不泄漏（后续执行可进；被丢脚本的
+/// blocking 线程跑完即弃，不影响计数）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_guard_releases_when_future_dropped() {
+    let (_al, tool) = build_loop_with_extra(vec![(
+        "slow_tool".to_string(),
+        Box::new(SlowTool(SLOW_WINDOW)) as Box<dyn Tool>,
+    )]);
+
+    let t1 = tool.clone();
+    let first =
+        tokio::spawn(async move { run_script_with(&t1, r#"tool("slow_tool", "{}")"#).await });
+    wait_in_flight(&tool, 1).await;
+
+    // 丢 future（= guard drop）。
+    first.abort();
+    wait_in_flight(&tool, 0).await;
+
+    // 计数已释放：后续执行不被泄漏的计数卡死。
+    assert_eq!(
+        run_script_with(&tool, "2+2").await,
+        "4",
+        "future drop 后计数必须释放（闸不泄漏）"
+    );
+}
+
+/// 在飞闸合法并发面（二次自查回归锁）：跨会话并行 turn 是 loop 结构
+/// 不变量（`agents.defaults.max_concurrent_turns` 缺省 8；子代理经同一
+/// dispatch 漏斗共用本实例）——上限内的并发脚本必须全部放行，不得
+/// 互斥拒绝（首切「至多 1 个」会让 B 会话在 A 会话脚本整个墙钟内被
+/// 拒并吃 turn_guard storm nudge）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_limit_allows_concurrent_sessions() {
+    let (_al, tool) = build_loop_with_extra(vec![(
+        "slow_tool".to_string(),
+        Box::new(SlowTool(SLOW_WINDOW_WIDE)) as Box<dyn Tool>,
+    )]);
+
+    let mut runs = Vec::new();
+    for _ in 0..3 {
+        let t = tool.clone();
+        runs.push(tokio::spawn(async move {
+            run_script_with(&t, r#"tool("slow_tool", "{}")"#).await
+        }));
+    }
+    // 三个脚本同时在飞（都停在慢工具的 dispatch await 上）。
+    wait_in_flight(&tool, 3).await;
+
+    for (i, run) in runs.into_iter().enumerate() {
+        assert_eq!(run.await.unwrap(), "slow done", "并发脚本 #{} 必须成功", i);
+    }
+    wait_in_flight(&tool, 0).await;
 }

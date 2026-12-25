@@ -260,8 +260,13 @@ fn audit_chain_records_path_and_sha256() {
 
         let mut found = false;
         for i in 0..total {
-            let Some(ev) = chain.get_event(i) else {
-                continue;
+            // BUG-20261224-003：get_event 读失败 = Err（BUG-20261224-001 起
+            // 枚举/段读失败不再混同 None）——不可吞成「跳过」，否则红文案
+            // 会把读失败谎报成「事件缺失」。
+            let ev = match chain.get_event(i) {
+                Ok(Some(ev)) => ev,
+                Ok(None) => continue,
+                Err(e) => panic!("审计链第 {i} 条读取失败：{e}"),
             };
             if ev.operation != "image_attach" {
                 continue;

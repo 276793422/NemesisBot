@@ -1105,3 +1105,61 @@ fn current_vision_folds_lane_into_projection_annotation() {
     let vision3 = loop3.current_vision();
     assert!(vision3.supported && vision3.source == VisionSource::DefaultAllow);
 }
+
+// BUG-20261225-003：effort 保鲜层③读/标记路径按 model_name（别名键）单层
+// 匹配，生产身份 = wire model id（factory resolution.model_name / swap 直存）
+// ——无别名条目与别名≠wire id 条目双双漏（BUG-20261221-043 同族残点，043
+// 只收编 web 侧写点）。修复 = 复用 find_model_entry 六层单一真相源。
+
+#[test]
+fn bug20261225_003_effort_accepted_found_by_wire_id_model_only_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = stale_write_config(
+        dir.path(),
+        r#"{ "model_list": [ { "model": "vendor/solo-x", "effort_probe": { "accepted": ["low","mid"], "control": "strict" } } ] }"#,
+    );
+    let accepted = crate::r#loop::config_watch::effort_probe_accepted_at(&path, "vendor/solo-x");
+    assert_eq!(
+        accepted,
+        Some(vec!["low".to_string(), "mid".to_string()]),
+        "无别名条目按 wire id 命中（红=单层别名匹配漏）"
+    );
+}
+
+#[test]
+fn bug20261225_003_effort_stale_marks_model_only_entry_by_wire_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = stale_write_config(
+        dir.path(),
+        r#"{ "model_list": [ { "model": "vendor/solo-x", "effort_probe": { "accepted": ["low"], "control": "strict" } } ] }"#,
+    );
+    crate::r#loop::config_watch::mark_effort_probe_stale_at(&path, "vendor/solo-x");
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        cfg["model_list"][0]["effort_probe"]["stale"], true,
+        "无别名条目按 wire id 被标 stale（红=标记静默丢）"
+    );
+}
+
+#[test]
+fn bug20261225_003_effort_paths_hit_alias_ne_wire_id_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = stale_write_config(
+        dir.path(),
+        r#"{ "model_list": [ { "model_name": "alias-x", "model": "vendor/real-x", "effort_probe": { "accepted": ["high"], "control": "strict" } } ] }"#,
+    );
+    let accepted = crate::r#loop::config_watch::effort_probe_accepted_at(&path, "vendor/real-x");
+    assert_eq!(
+        accepted,
+        Some(vec!["high".to_string()]),
+        "别名≠wire id 条目按 wire id 命中（红=单层别名匹配漏）"
+    );
+    crate::r#loop::config_watch::mark_effort_probe_stale_at(&path, "vendor/real-x");
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        cfg["model_list"][0]["effort_probe"]["stale"], true,
+        "别名≠wire id 条目按 wire id 被标 stale（红=标记静默丢）"
+    );
+}

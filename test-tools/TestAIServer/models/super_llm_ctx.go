@@ -66,8 +66,10 @@ func ctxProbeFNV32(s string) string {
 
 // ctxProbeScenarioIn 判定一条消息是否为「真实 user 轮」（跳过
 // <system-reminder> 包装——与 scenarioZ1Count 同源纪律）。
+// BUG-20261225-005（BUG-20261220-018 同族漏迁）：全帧谓词单一真相源，
+// 包含性会把含标签子串的真实 user 轮误跳、lastUser/du 随之失真。
 func ctxProbeScenarioIn(role, content string) bool {
-	return role == "user" && !strings.Contains(content, "<system-reminder>")
+	return role == "user" && !isSystemReminderWrapper(content)
 }
 
 func scenarioCtxProbe(messages []Message) string {
@@ -88,7 +90,10 @@ func scenarioCtxProbe(messages []Message) string {
 	mem := 0
 	for i := range messages {
 		c := messages[i].Content
-		if strings.HasPrefix(c, "<system-reminder>") && strings.Contains(c, "# Current Time") {
+		// BUG-20261225-005：digest/mem 帧判定同走全帧谓词——网关三个
+		// 构造点全为纯全包独立消息（018 审计），半帧前缀形态只会引入
+		// 「真实 user 消息以标签开头」的假阳性。
+		if isSystemReminderWrapper(c) && strings.Contains(c, "# Current Time") {
 			digestPos = i
 			digestMsg = c
 		}
@@ -98,7 +103,7 @@ func scenarioCtxProbe(messages []Message) string {
 		if strings.Contains(c, "# Branch Context（分支前情提要）") {
 			branchPos = i
 		}
-		if strings.Contains(c, "# Memory Context") && strings.HasPrefix(c, "<system-reminder>") {
+		if strings.Contains(c, "# Memory Context") && isSystemReminderWrapper(c) {
 			mem = 1
 		}
 	}

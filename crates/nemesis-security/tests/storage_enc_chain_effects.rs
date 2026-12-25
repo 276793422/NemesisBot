@@ -113,14 +113,18 @@ fn encrypted_chain_disk_envelope_verify_roundtrip() {
     assert_eq!(nonces.len(), 3, "每行 nonce 必须唯一（逐行独立加密）");
 
     // 解密读面：回载计数 + 逐事件字段 + 链验证。
+    // BUG-20261224-004：get_event = Result<Option<_>>（BUG-20261224-001 起段
+    // 枚举/读失败 = Err，不混同 None）——read 失败必须炸红，不得静默跳过。
+    // 本二进制整文件 compliance 门控：默认面 check/clippy/nextest 全都编不到，
+    // 签名变更的调用方横扫必须带 `--features compliance` 面（003 漏网实证）。
     assert_eq!(chain.load_segments().expect("load_segments"), 3);
-    let ev0 = chain.get_event(0).expect("event 0");
+    let ev0 = chain.get_event(0).expect("read").expect("event 0");
     assert_eq!(ev0.target, "目标A-rt");
     assert_eq!(ev0.decision, "allow");
-    let ev1 = chain.get_event(1).expect("event 1");
+    let ev1 = chain.get_event(1).expect("read").expect("event 1");
     assert_eq!(ev1.decision, "deny");
     assert_eq!(ev1.reason, "原因乙-rt");
-    let ev2 = chain.get_event(2).expect("event 2");
+    let ev2 = chain.get_event(2).expect("read").expect("event 2");
     assert_eq!(ev2.target, "目标C-rt");
     assert_eq!(
         ev2.sign.as_deref(),
@@ -209,8 +213,14 @@ fn plaintext_legacy_lines_coexist_in_chain() {
     //（链连续性跨明文/信封边界成立——hash 只算事件内容，与信封无关）。
     let chain2 = new_chain(dir.path());
     assert_eq!(chain2.load_segments().expect("load_segments"), 4);
-    assert_eq!(chain2.get_event(1).expect("e1").target, "旧目标2");
-    assert_eq!(chain2.get_event(2).expect("e2").target, "新目标3");
+    assert_eq!(
+        chain2.get_event(1).expect("read").expect("e1").target,
+        "旧目标2"
+    );
+    assert_eq!(
+        chain2.get_event(2).expect("read").expect("e2").target,
+        "新目标3"
+    );
     assert!(chain2.verify_range(0, 3).expect("verify_range"));
 }
 
@@ -237,7 +247,10 @@ fn dek_missing_degrades_to_plaintext_append() {
     let raw = std::fs::read_to_string(dir.path().join("chain.jsonl")).expect("链文件");
     assert!(raw.contains("降级目标"), "DEK 缺席必须明文落盘: {raw}");
     assert!(!raw.contains(ENVELOPE_PREFIX));
-    assert_eq!(chain.get_event(0).expect("e0").target, "降级目标");
+    assert_eq!(
+        chain.get_event(0).expect("read").expect("e0").target,
+        "降级目标"
+    );
 }
 
 /// 效果面④：export_chain 导出明文 JSON（外部可验证形态）；
@@ -271,7 +284,10 @@ fn export_plaintext_load_chain_reencrypts() {
     }
     assert!(!raw.contains("目标A-ex"));
     assert_eq!(chain2.load_segments().expect("load_segments"), 3);
-    assert_eq!(chain2.get_event(2).expect("e2").reason, "原因丙-ex");
+    assert_eq!(
+        chain2.get_event(2).expect("read").expect("e2").reason,
+        "原因丙-ex"
+    );
     assert!(chain2.verify_range(0, 2).expect("verify_range"));
 }
 
@@ -309,9 +325,16 @@ fn tampered_envelope_line_is_honestly_skipped() {
         "被篡改信封行必须诚实跳过（计数下降），不得静默当有效事件"
     );
     assert_eq!(
-        chain2.get_event(1).expect("序数重映射后可达").target,
+        chain2
+            .get_event(1)
+            .expect("read")
+            .expect("序数重映射后可达")
+            .target,
         "目标C-tp",
         "跳行后 get_event(1) = 原 ordinal 2（位置语义），被篡改事件本身不可达"
     );
-    assert_eq!(chain2.get_event(0).expect("e0").target, "目标A-tp");
+    assert_eq!(
+        chain2.get_event(0).expect("read").expect("e0").target,
+        "目标A-tp"
+    );
 }

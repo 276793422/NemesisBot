@@ -153,3 +153,19 @@ envelope_keys*.json
 # 私有插件库（plugins_priv submodule；公开构建缺席=诚实跳过）——防误放回公开 plugins/
 /plugins/plugin-gouchen
 /plugins_priv/plugins/*/target
+
+# Claude Code 本地会话态（hook 脚本、轮次状态、内部决策台账、本地权限设置）——
+# 与首行 CLAUDE.md 同理永不入库：决策台账属内部叙事口径，推到服务器即泄漏；
+# info/exclude 只护本机部分文件（scheduled_tasks 等），共享 .gitignore 补齐
+# 全部机器的防线。若未来要共享 hooks，在本目录内显式取反。
+/.claude/
+
+# nemesisbot 二进制以 crate 目录为 cwd 运行时的 LLM 请求日志落点（<cwd>/log/，
+# 按模型分目录存请求/响应原文=对话内容）。根目录 /log 只锚仓库根，
+# 这里补 crate cwd 形态（2026-12-14 起实测 15+ 个请求日志已散落此处）。
+/nemesisbot/log/
+
+# TestAIServer 目录下被拉起的 gateway 运行时 home（--local 形态落 ./.nemesisbot，
+# config.json 含 dashboard auth_token 与各通道凭据键位）。不可整目录忽略
+# （models/*.go 必须可入库，见上方 TestAIServer 注释），只钉这个嵌套 home。
+/test-tools/TestAIServer/.nemesisbot/

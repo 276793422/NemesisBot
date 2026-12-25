@@ -32,9 +32,18 @@ pub(crate) const STREAM_TOOL_CALLS_TRUNCATED_MARK: &str = "，工具调用已截
 /// estop_engaged 同款防漂移抽取先例），恢复环接入后位点更多，收拢成常量。
 pub(crate) const CANCEL_DONE_MSG: &str = "已取消";
 pub(crate) const CANCEL_SINK_MSG: &str = "已取消（用户中断）";
+/// 急停终局文案的公共前缀：三种措辞（本模块「LLM 调用已中断」/
+/// run_loop 轮顶「已停止当前任务」/ tool_batch 批内「工具调用已拒绝」）
+/// 共用。续跑搁置合成按它识别急停文案选澄清行
+/// （`run_loop::interrupt_clarifier`）。
+pub(crate) const ESTOP_DONE_PREFIX: &str = "⛔ 已急停 (E-STOP)";
 pub(crate) const ESTOP_DONE_MSG: &str =
     "⛔ 已急停 (E-STOP) — LLM 调用已中断。发送 `nemesisbot estop --release` 恢复。";
 pub(crate) const ESTOP_SINK_MSG: &str = "已急停（E-STOP），LLM 调用已中断";
+/// LLM 钩子否决终局文案的公共前缀：pre-hook 拒呼（run_loop
+/// build_round_messages）与 post-hook 终止（本模块）两处构造共用——两处
+/// 文案后半句不同，前缀逐字节一致（续跑搁置合成的 drift 锁按它识别）。
+pub(crate) const HOOK_BLOCK_DONE_PREFIX: &str = "⛔ HOOK BLOCKED [layer:hook|policy:llm_hook] ";
 
 /// 流中断 partial 提取纯函数。
 ///
@@ -1723,7 +1732,7 @@ impl AgentLoop {
                             &response,
                         );
                         return Err(AgentEvent::Done(format!(
-                            "⛔ HOOK BLOCKED [layer:hook|policy:llm_hook] {} — A registered LLM hook terminated this round. Inform the user.",
+                            "{HOOK_BLOCK_DONE_PREFIX}{} — A registered LLM hook terminated this round. Inform the user.",
                             reason
                         )));
                     }

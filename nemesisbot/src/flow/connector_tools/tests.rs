@@ -1521,10 +1521,13 @@ async fn gitea_real_chain_e2e_inner() {
 
 /// 分类矩阵：⛔ 家族 = 安全层已裁决（透传不双写）；错误形态文本
 /// （Error:/Tool error:/Exit code:/Plan mode）= dispatch 未代写凭条 →
-/// error 回执；其余 = 成功。超时特判（二轮复查）：错误形态
-/// 且含 "timed out" 且非 `Exit code:` 前缀 = 结果未知（UnknownOutcome，
-/// 保留账目不回吐）——`Exit code:` 是进程跑完的确定性失败，即便输出里
-/// 恰好含 "timed out" 字样（测试二进制超时输出混入）也保持 Failed。
+/// error 回执；其余 = 成功。prefix-less 超时收尸只认首词锚
+/// （BUG-20261225-020：`Command timed out` / `Script timed out` 开头 =
+/// UnknownOutcome；旧全文 contains 判据会把成功输出恰含 "timed out"
+/// 字样的数据文本误判 unknown）。错误形态且含 "timed out" 且非
+/// `Exit code:` 前缀 = 结果未知（保留账目不回吐）——`Exit code:` 是
+/// 进程跑完的确定性失败，即便输出里恰好含 "timed out" 字样也保持
+/// Failed。
 #[test]
 fn test_classify_tool_result_receipt_semantics() {
     use ToolBindingClass::{DispatchRejected, Done, Failed, UnknownOutcome};
@@ -1587,6 +1590,48 @@ fn test_classify_tool_result_receipt_semantics() {
     // 成功（含多行首行为空形态）
     assert_eq!(classify_tool_result("page title: Example"), Done);
     assert_eq!(classify_tool_result("{\"status\":\"ok\"}"), Done);
+}
+
+/// BUG-20261225-020 回归锁：超时判定按首词锚定不按全文 contains——
+/// 成功输出中段恰含 "timed out" 字样（grep/read/web_fetch 找超时日志是
+/// 常见任务）= Done；script runner 整体收尸（不在
+/// tool_result_indicates_error 词表）= UnknownOutcome；既有锚定形态与
+/// `Exit code:` 防线保持。
+#[test]
+fn test_classify_tool_result_timed_out_anchor_not_full_text() {
+    use ToolBindingClass::{Done, Failed, UnknownOutcome};
+    // 成功输出中段词样 → Done（旧 contains 判据误判 unknown：预算误保留
+    // + 假「可能已执行」审计账 + monitor 对此类页面恒失败）
+    assert_eq!(
+        classify_tool_result("grep 结果：\nline 12: Connection timed out (retry 3)\n2 hits"),
+        Done
+    );
+    assert_eq!(
+        classify_tool_result("{\"summary\": \"gateway timed out twice\", \"ok\": true}"),
+        Done
+    );
+    // script runner 整体收尸 → Unknown
+    assert_eq!(
+        classify_tool_result(
+            "Script timed out after 10 seconds (interpreter: node). It may be still running."
+        ),
+        UnknownOutcome
+    );
+    // exec 整体收尸（既有锚）保持 Unknown
+    assert_eq!(
+        classify_tool_result("Command timed out after 30 seconds. Partial output:\nx"),
+        UnknownOutcome
+    );
+    // 错误形态文本提及超时 → Unknown（既有契约保持）
+    assert_eq!(
+        classify_tool_result("Tool error: HTTP 504 gateway timed out"),
+        UnknownOutcome
+    );
+    // `Exit code:` 防线保持
+    assert_eq!(
+        classify_tool_result("Exit code: 2\nbenchmark timed out"),
+        Failed
+    );
 }
 
 /// （二轮复查）：unknown 是最需要推送的结局（结果未知 →
@@ -2509,6 +2554,41 @@ fn test_monitor_finalize_semantic_off_full_chain() {
         std::fs::read_to_string(snap_path(ws, "首页")).expect("snap"),
         "内容A"
     );
+}
+
+/// BUG-20261225-019 回归锁：快照读失败 ≠ 缺席——目录占位（read Err 非
+/// NotFound）诚实 Err 不谎称 Baseline，且失败路径不轮转不覆盖现场。
+#[test]
+fn test_monitor_finalize_read_failure_is_honest_error_not_baseline() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    let snap = snap_path(ws, "首页");
+    std::fs::create_dir_all(snap.parent().expect("parent")).expect("mkdir");
+    std::fs::create_dir(&snap).expect("dir placeholder"); // read → Err 非 NotFound
+
+    let r = monitor_finalize(ws, "首页", "https://a.example.com/z", false, "内容A");
+    let err = r.expect_err("读失败必须诚实 Err，不得谎称 Baseline");
+    assert!(err.contains("快照读回失败"), "{err}");
+    assert!(snap.is_dir(), "失败路径不得轮转/覆盖现场");
+}
+
+/// BUG-20261225-019 回归锁：残档（非 UTF-8 截断写）lossy 读回可比对 →
+/// Changed 臂，不谎称「首次抓取」；快照照常轮转。
+#[test]
+fn test_monitor_finalize_corrupt_snapshot_is_not_baseline() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    let snap = snap_path(ws, "首页");
+    std::fs::create_dir_all(snap.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&snap, [0xFFu8, 0xFE, b'a']).expect("write corrupt snap");
+
+    let d = monitor_finalize(ws, "首页", "https://a.example.com/z", false, "内容A")
+        .expect("lossy 读回可比对");
+    assert!(
+        matches!(d, MonitorDecision::ChangedMechanical { .. }),
+        "残档 ≠ 缺席，got {d:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&snap).expect("snap"), "内容A");
 }
 
 #[test]

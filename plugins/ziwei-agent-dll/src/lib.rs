@@ -14,8 +14,9 @@
 //! - read_mem 用 ReadProcessMemory(self)（ntdll 内部 SEH 守护，坏地址诚实报错
 //!   而非崩溃）；残余风险（释放竞态 TOCTOU）已在总控 §14 声明。
 //! - unload 先过 `unload_prepare` 三关闸（在途 call / 泄漏线程 / 在场 hook /
-//!   VEH 全部清场）才 FreeLibraryAndExitThread——任一关不过 = 诚实拒绝继续
-//!   服务（宿主进程安全优先于卸载意愿，BUG-200）。
+//!   VEH 全部清场）+ 在途蹦床穿越宽限排空（BUG-20261225-002）才
+//!   FreeLibraryAndExitThread——任一关不过 = 诚实拒绝继续服务
+//!   （宿主进程安全优先于卸载意愿，BUG-200）。
 //!
 //! 帧协议：`[u32 LE 长度][JSON UTF-8]`（长度=JSON 字节数，≤4MB）。
 //! 值域约束：本协议所有字符串值不含 JSON 转义字符（令牌/base64/固定命令名），
@@ -965,6 +966,15 @@ unsafe fn hook_unset(addr: u64) -> Result<String, String> {
 /// 收尾：摘 VEH handler（代码在镜像内——悬垂 handler 是卸载后宿主任何
 /// first-chance 异常的死路）。
 /// 返回解除的 hook 数（bot 侧 detach 据此与应答审计对账）。
+///
+/// 第四悬垂臂（BUG-20261225-002）：在途蹦床穿越宽限。还原后到 FreeLibrary
+/// 之间，已越过 E9、仍在 stub→common→emit→ring_push 中的宿主线程还在执行
+/// 镜像内代码——卸镜像后取指 unmapped = AV 且 VEH 已随镜像摘除 → 宿主进程
+/// 死（违反 §4.6「宿主绝不被带崩」）。还原后不可能有新入场（入口已是
+/// 5×0x90），在场的都是还原前越线的；穿越全程 µs 级，宽限睡眠 = 让其在
+/// 卸载前自然排空。非拒绝闸（无不过态），是放行前的固定排空等待。
+const UNLOAD_TRANSIT_GRACE_MS: u32 = 250;
+
 unsafe fn unload_prepare() -> Result<u32, String> {
     if CALL.active.load(Ordering::Acquire) != 0 {
         return Err("在途 call_fn 未完成".to_string());
@@ -992,6 +1002,8 @@ unsafe fn unload_prepare() -> Result<u32, String> {
     if veh != 0 {
         RemoveVectoredExceptionHandler(veh as *mut c_void);
     }
+    // BUG-20261225-002 第四悬垂臂收尾：放行前等在途蹦床穿越排空（见常量 doc）
+    Sleep(UNLOAD_TRANSIT_GRACE_MS);
     Ok(unhooked)
 }
 

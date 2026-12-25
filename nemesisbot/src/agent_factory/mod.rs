@@ -78,6 +78,11 @@ mod vault_domain_formula_tests;
 #[cfg(test)]
 mod security_level_tests;
 
+// 桌宠专属 loop 装配（批 3 角色层 L1；`channels.desktoppet.persona_dir`
+// 非空时启用）。装配体不依赖 channels feature（typed config 恒可解析）。
+// pub(crate)：gateway 装配点（post_agent.rs）按配置裁决调用。
+pub(crate) mod desktoppet;
+
 // ---------------------------------------------------------------------------
 // SharedResources — infrastructure that survives Agent restart
 // ---------------------------------------------------------------------------

@@ -35,6 +35,7 @@
  * 追加写进 --evidence 文件（V4/I5 验证 = 后端注入链真实生效）。
  *
  * 用法：node scripts/verify-mock-llm.mjs [--port 18901] [--evidence <file>]
+ *       node scripts/verify-mock-llm.mjs --self-test   （帧判定回归钉，不监听端口）
  */
 
 import http from 'node:http'
@@ -161,18 +162,24 @@ function lastToolCallName(body) {
   return null
 }
 
+// BUG-20261225-005（BUG-20261220-018 同款误判类）：快照帧判定用全帧形态
+// （前缀+后缀字节锚）——纯前缀/包含性会把以标签开头的真实用户指令误剥/
+// 误跳；gateway 三个构造点全为纯全包独立消息，全帧匹配零漏剥。
+function isReminderFrame(content) {
+  const s = String(content ?? '')
+  return (
+    s.trimStart().startsWith('<system-reminder>') && s.trimEnd().endsWith('</system-reminder>')
+  )
+}
+
 function lastUserText(body) {
   // R6160 实录修复：提示词稳定前缀拆分（f67169301）后，时间/环境/模式
   // 快照以 user 角色 `<system-reminder>` 帧追加在任务文本**之后**——裸取
   // 最后一条 user 会让所有 marker 路由（exec/spawn/slow_tool/bg/…）全部
   // 落 text 直答（16 spec 连锁假红实录）。从尾向头跳过纯 reminder 帧，
-  // 取最近一条真实用户指令。
+  // 取最近一条真实用户指令（帧判定见 isReminderFrame）。
   const msgs = (body?.messages ?? []).filter(
-    (m) =>
-      m?.role === 'user' &&
-      !String(m.content ?? '')
-        .trimStart()
-        .startsWith('<system-reminder>'),
+    (m) => m?.role === 'user' && !isReminderFrame(m.content),
   )
   const last = msgs[msgs.length - 1]
   if (!last) return ''
@@ -199,11 +206,7 @@ function routeRequest(body0) {
   // 视图；下游既有路由逻辑零改动。
   const msgs0 = body0?.messages ?? []
   let end = msgs0.length
-  while (
-    end > 0 &&
-    msgs0[end - 1]?.role === 'user' &&
-    String(msgs0[end - 1]?.content ?? '').trimStart().startsWith('<system-reminder>')
-  ) {
+  while (end > 0 && msgs0[end - 1]?.role === 'user' && isReminderFrame(msgs0[end - 1]?.content)) {
     end -= 1
   }
   const body = end === msgs0.length ? body0 : { ...body0, messages: msgs0.slice(0, end) }
@@ -773,6 +776,66 @@ function sseFrames(route, body) {
 
 function sseChunks(route, body) {
   return sseFrames(route, body).join('')
+}
+
+// BUG-20261225-005 回归钉（帧判定三用点：isReminderFrame / lastUserText /
+// routeRequest 尾剥）：纯全帧=快照帧；含标签子串、以标签开头带业务尾文的
+// 真实用户指令不得被误跳（纯前缀/包含性旧形态下 marker 路由落空 → 落
+// text 直答）。不监听端口，跑完即退（非零退出=回归）。
+if (args.includes('--self-test')) {
+  const FRAME = '<system-reminder>\n# Current Time\n2026-12-25 10:00\n</system-reminder>'
+  const u = (content) => ({ role: 'user', content })
+  const trailing = (last) => ({ messages: [u('旧任务'), u(last)] })
+  const cases = [
+    ['full frame is a reminder frame', isReminderFrame(FRAME), true],
+    [
+      'leading-tag turn with tail is not a frame',
+      isReminderFrame('<system-reminder> 残片段 E2E_TOOL_EXEC'),
+      false,
+    ],
+    [
+      'inline substring is not a frame',
+      isReminderFrame('检查 <system-reminder> 旧快照 </system-reminder> E2E_TOOL_EXEC'),
+      false,
+    ],
+    ['lastUserText skips trailing full frame', lastUserText(trailing(FRAME)), '旧任务'],
+    [
+      'lastUserText keeps leading-tag turn',
+      lastUserText(trailing('<system-reminder> 残片段 E2E_TOOL_EXEC')),
+      '<system-reminder> 残片段 E2E_TOOL_EXEC',
+    ],
+    [
+      'route sees marker in leading-tag turn',
+      routeRequest(trailing('<system-reminder> 残片段 E2E_TOOL_EXEC')),
+      'exec_tool',
+    ],
+    [
+      'route sees marker in inline-substring turn',
+      routeRequest(trailing('检查 <system-reminder> 旧快照 </system-reminder> E2E_TOOL_EXEC')),
+      'exec_tool',
+    ],
+    [
+      'route strips trailing frame before tool result',
+      routeRequest({
+        messages: [
+          u('E2E_TOOL_EXEC 请执行'),
+          { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'exec', arguments: '{}' } }] },
+          { role: 'tool', tool_call_id: 'c1', content: 'ok' },
+          u(FRAME),
+        ],
+      }),
+      'final',
+    ],
+  ]
+  const failed = cases.filter(([, got, want]) => got !== want)
+  for (const [name, got, want] of failed)
+    console.error(`[self-test] FAIL ${name}: got ${JSON.stringify(got)} want ${JSON.stringify(want)}`)
+  if (failed.length > 0) {
+    console.error(`[self-test] ${failed.length}/${cases.length} failed`)
+    process.exit(1)
+  }
+  console.log(`[self-test] ${cases.length}/${cases.length} passed`)
+  process.exit(0)
 }
 
 const server = http.createServer((req, res) => {

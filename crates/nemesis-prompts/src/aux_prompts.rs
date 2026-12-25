@@ -27,14 +27,16 @@ pub const SUMMARY_SCHEMA_SECTIONS: [&str; 7] = [
     "Next Steps",
 ];
 
-/// 文件操作台账节标题。摘要注入守卫与重复守卫共用（agent 侧 finalize
-/// 只在摘要未含该标题时宿主追加，模型照抄 prompt 不致重复）。字节级契约：
-/// agent 侧按完整标题行匹配，勿改一字。
+/// 文件操作台账节标题。UPDATE 指令嵌上一版摘要原文后，旧台账节会随
+/// prev 进入模型视野——agent 侧 finalize 对模型产出里的台账节一律剥离
+/// 再无条件追加宿主重算的当前台账（BUG-20261223-034：照抄旧节曾被
+/// contains 守卫挡掉新台账，持久化台账系统性陈旧）。字节级契约：
+/// agent 侧按完整标题行派生匹配词，勿改一字。
 pub const FILE_LEDGER_HEADING: &str = "## 本会话已修改文件";
 
-/// 已执行命令台账节标题（B51：命令面台账，与 [`FILE_LEDGER_HEADING`] 同构
-/// 的注入 + finalize 重复守卫双面契约）。字节级契约：agent 侧按完整标题行
-/// 匹配，勿改一字。
+/// 已执行命令台账节标题（B51：命令面台账，与 [`FILE_LEDGER_HEADING`]
+/// 同构的 finalize 剥离 + 宿主追加契约）。字节级契约：agent 侧按完整
+/// 标题行派生匹配词，勿改一字。
 pub const EXEC_LEDGER_HEADING: &str = "## 本会话已执行命令";
 
 /// 七节 schema 输出格式后缀。compact 尾部指令 / multipart 合并提示 / 分支

@@ -74,9 +74,9 @@ fn chain_full_lifecycle_rotation_export_load_verify_and_close() {
     assert_ne!(chain2.current_hash(), "");
 
     // get_event：命中首条 / 跳过首条命中次条（count += 1 臂）/ 越界 None。
-    assert_eq!(chain2.get_event(0).unwrap().target, "f0.txt");
-    assert_eq!(chain2.get_event(1).unwrap().target, "f1.txt");
-    assert!(chain2.get_event(999).is_none());
+    assert_eq!(chain2.get_event(0).unwrap().unwrap().target, "f0.txt");
+    assert_eq!(chain2.get_event(1).unwrap().unwrap().target, "f1.txt");
+    assert!(chain2.get_event(999).unwrap().is_none());
 
     // verify_range(0,1) → to+1=2：首段满 2 条触发内层 break（500），
     // 进入第二个文件时外层 break（488）。

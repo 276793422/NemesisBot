@@ -1015,6 +1015,140 @@ fn residual_age_gate_classifies_dir_names() {
     assert!(residual_dir_older_than(&multibyte, now, 24 * 3600));
 }
 
+// ---------------------------------------------------------------------------
+// BUG-20261223-045 回归锁：选轮/残留扫描清单枚举不可信 = 拒绝选轮 /
+// 放弃补入队（防旧轮粘滞固化，BUG-20261121-061 同款伤害面）。std ReadDir
+// 两平台均无真 OS 确定性中途失败触发形态——逐项 Err 臂经故障拼接条目流
+// 注入。
+// ---------------------------------------------------------------------------
+
+/// 真目录清单 + 指定序位拼入中途 Err（按文件名排序后注入，序位确定；
+/// `None` = 不注入，健康对照）。
+fn log_entries_with_fault_at(
+    dir: &Path,
+    fault_index: Option<usize>,
+) -> Vec<std::io::Result<std::fs::DirEntry>> {
+    let mut entries: Vec<std::io::Result<std::fs::DirEntry>> = std::fs::read_dir(dir)
+        .expect("fixture dir must be listable")
+        .map(|e| e.map_err(|e| std::io::Error::new(e.kind(), e.to_string())))
+        .collect();
+    entries.sort_by_key(|e| match e {
+        Ok(en) => en.file_name(),
+        Err(_) => std::ffi::OsString::new(),
+    });
+    if let Some(idx) = fault_index {
+        assert!(idx <= entries.len(), "fault index out of range");
+        entries.insert(
+            idx,
+            Err(std::io::Error::other("injected mid-iteration fault")),
+        );
+    }
+    entries
+}
+
+/// 设备内选轮：清单中途 Err = Err 拒绝选轮（哪怕已见过一个合法候选——
+/// 截断清单可能漏掉字典序更大的最新轮）；健康清单取字典序最新轮。
+#[test]
+fn find_task_dir_in_fault_rejects_selection() {
+    let ws = temp_ws("r6526-find-in");
+    let dev = ws.join("dev");
+    std::fs::create_dir_all(&dev).unwrap();
+    let old_dir = dev.join("2026-09-14_10-30-00-123_t-multi");
+    let new_dir = dev.join("2026-09-14_11-45-00-999_t-multi");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::create_dir_all(&new_dir).unwrap();
+
+    // 健康对照：取字典序最新轮。
+    let best = find_task_dir_in(log_entries_with_fault_at(&dev, None).into_iter(), "t-multi")
+        .expect("trusted listing must be Ok");
+    assert_eq!(best.as_deref(), Some(new_dir.as_path()), "必须取最新一轮");
+
+    // 故障注入：清单不可信 → Err（拒绝选轮），不落残缺选择。
+    let err = find_task_dir_in(
+        log_entries_with_fault_at(&dev, Some(1)).into_iter(),
+        "t-multi",
+    )
+    .expect_err("枚举不可信必须 Err");
+    assert!(err.contains("拒绝选轮"), "{err}");
+}
+
+/// 跨设备选轮：设备级清单中途 Err = Err 拒绝选轮；健康清单跨设备取目录
+/// 名字典序最新轮（设备名不支配比较）；已消失设备（打开 NotFound）跳过
+/// 不否决全局。
+#[test]
+fn find_latest_task_dir_in_fault_and_cross_device_latest() {
+    let ws = temp_ws("r6526-latest-in");
+    let logs = ws.join("cluster_logs");
+    let alpha = logs.join("alpha");
+    let zeta = logs.join("zeta");
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(&zeta).unwrap();
+    // alpha 有新轮（11 点），zeta 有旧轮（10 点）——跨设备按目录名取新。
+    let alpha_new = alpha.join("2026-09-14_11-45-00-999_t-multi");
+    let zeta_old = zeta.join("2026-09-14_10-30-00-123_t-multi");
+    std::fs::create_dir_all(&alpha_new).unwrap();
+    std::fs::create_dir_all(&zeta_old).unwrap();
+
+    // 健康对照：跨设备取字典序最新轮（alpha 的新轮胜出，设备名序无关）。
+    let (dev_name, dir) = find_latest_task_dir_in(
+        log_entries_with_fault_at(&logs, None).into_iter(),
+        "t-multi",
+    )
+    .expect("trusted listing must be Ok")
+    .expect("must find a round");
+    assert_eq!(dev_name, "alpha");
+    assert_eq!(dir, alpha_new);
+
+    // 已消失设备竞态：先固化设备清单，再删 zeta 目录 → 打开 NotFound →
+    // 跳过该设备，alpha 候选照常返回（不否决全局）。
+    let snapshot = log_entries_with_fault_at(&logs, None);
+    std::fs::remove_dir_all(&zeta).unwrap();
+    let (dev_name, dir) = find_latest_task_dir_in(snapshot.into_iter(), "t-multi")
+        .expect("NotFound device race must be skipped, not fatal")
+        .expect("alpha round must survive zeta race");
+    assert_eq!(dev_name, "alpha");
+    assert_eq!(dir, alpha_new);
+
+    // 故障注入：设备清单中途 Err → Err 拒绝选轮（粘滞伤害面）。
+    let err = find_latest_task_dir_in(
+        log_entries_with_fault_at(&logs, Some(1)).into_iter(),
+        "t-multi",
+    )
+    .expect_err("枚举不可信必须 Err");
+    assert!(err.contains("拒绝选轮"), "{err}");
+}
+
+/// 启动清扫残留扫描：设备级清单中途 Err = Err（调用方放弃整轮补入队）；
+/// 健康清单按 task_id 取最新轮且 `_unknown` 设备跳过。
+#[test]
+fn collect_residual_newest_in_fault_aborts_scan() {
+    let ws = temp_ws("r6526-residual-in");
+    let logs = ws.join("cluster_logs");
+    let alpha = logs.join("alpha");
+    let unknown = logs.join("_unknown");
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::create_dir_all(&unknown).unwrap();
+    let old_round = alpha.join("2026-09-14_10-30-00-123_task-a");
+    let new_round = alpha.join("2026-09-14_11-45-00-999_task-a");
+    let unknown_round = unknown.join("2026-09-14_12-00-00-000_task-a");
+    for d in [&old_round, &new_round, &unknown_round] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    // 健康对照：取最新轮；_unknown 不可寻址不入补入队集。
+    let map = collect_residual_newest_in(log_entries_with_fault_at(&logs, None).into_iter())
+        .expect("trusted listing must be Ok");
+    assert_eq!(
+        map.get("task-a").map(|(d, n)| (d.as_str(), n.as_str())),
+        Some(("alpha", new_round.file_name().unwrap().to_str().unwrap()))
+    );
+
+    // 故障注入：清单不可信 → Err（放弃整轮补入队，宁漏勿错）。
+    let err = collect_residual_newest_in(log_entries_with_fault_at(&logs, Some(1)).into_iter())
+        .expect_err("枚举不可信必须 Err");
+    assert!(err.contains("清单不可信"), "{err}");
+}
+
 /// request_pull 对停车条目（dead/over_limit）诚实报
 /// 停车态——不谎报 "queued"（master sweep 对 queued 无停车闸，谎报 =
 /// 每轮空拉无限循环）；翻回 pending（手动重放）后恢复 queued 语义。

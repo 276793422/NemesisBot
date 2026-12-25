@@ -867,11 +867,20 @@ impl CheckpointStore {
     fn ensure_alternates(shadow: &Path, root: &Path) -> std::io::Result<()> {
         let info_dir = shadow.join("objects").join("info");
         let file = info_dir.join("alternates");
+        // BUG-20261224-013 同族：分隔符折叠仅 Windows（git alternates 语法
+        // 要正斜杠）；POSIX 折叠会把字面 `\` 目录名指错位。
+        #[cfg(windows)]
         let want = root
             .join(".git")
             .join("objects")
             .to_string_lossy()
             .replace('\\', "/");
+        #[cfg(not(windows))]
+        let want = root
+            .join(".git")
+            .join("objects")
+            .to_string_lossy()
+            .to_string();
         if std::fs::read_to_string(&file).is_ok_and(|c| c.lines().any(|l| l.trim() == want)) {
             return Ok(());
         }
@@ -924,10 +933,15 @@ impl CheckpointStore {
 
     #[cfg(feature = "checkpoint-git")]
     fn normalized_git_path(path: &Path) -> String {
-        path.to_string_lossy()
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_string()
+        // BUG-20261224-013 同族：git 索引/tree 路径身份对齐——折叠仅
+        // Windows（工作区扫描产出 `\` 而 git 面要 `/`）；POSIX 上 `\` 是
+        // 字面文件名字符，git 索引逐字存储，折叠会写错 tree 路径（还原
+        // 找不到原文件）。
+        #[cfg(windows)]
+        let s = path.to_string_lossy().replace('\\', "/");
+        #[cfg(not(windows))]
+        let s = path.to_string_lossy().to_string();
+        s.trim_end_matches('/').to_string()
     }
 
     #[cfg(feature = "checkpoint-git")]
@@ -955,7 +969,12 @@ impl CheckpointStore {
         };
         let mut out = Vec::new();
         for entry in real_index.iter().filter(|entry| entry.mode == 0o160000) {
+            // BUG-20261224-013 同族：POSIX 逐字保留（与 normalized_git_path
+            // 配对——candidate/match 两侧归一必须同平台同语义）。
+            #[cfg(windows)]
             let match_path = String::from_utf8_lossy(&entry.path).replace('\\', "/");
+            #[cfg(not(windows))]
+            let match_path = String::from_utf8_lossy(&entry.path).to_string();
             let submodule_path = root.join(Path::new(&match_path));
             let oid = git2::Repository::open(&submodule_path)
                 .ok()
@@ -1605,11 +1624,21 @@ impl CheckpointStore {
                 }
             };
             // 路径取两侧中在场的一侧（delete 只有 old，add 只有 new）。
+            // BUG-20261224-013 同族：libgit2 delta 路径 POSIX 侧已是逐字
+            // 规范形（`\` 是字面文件名字符），折叠会错写交付清单路径。
+            #[cfg(windows)]
             let path = delta
                 .new_file()
                 .path()
                 .or_else(|| delta.old_file().path())
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .ok_or_else(|| format!("交付清单 delta 无路径（{kind:?}）"))?;
+            #[cfg(not(windows))]
+            let path = delta
+                .new_file()
+                .path()
+                .or_else(|| delta.old_file().path())
+                .map(|p| p.to_string_lossy().to_string())
                 .ok_or_else(|| format!("交付清单 delta 无路径（{kind:?}）"))?;
             files.push(DeliveryFileEntry {
                 path,
@@ -3238,17 +3267,34 @@ impl CheckpointStore {
     /// 纯字符串路径归一（零 IO）：剥 Windows verbose 前缀（`\\?\UNC\` →
     /// `//` 保 UNC 绝对性；`\\?\` 直剥）、反斜杠 → 正斜杠、剥前导 `./`、
     /// 去尾 `/`。
+    ///
+    /// BUG-20261224-013：分隔符折叠与 verbatim 剥除是 **Windows 语义**
+    /// （与 image_path_detector::dedup_key 同款平台闸）。POSIX 下 `\` 是
+    /// 合法文件名字符，无条件折叠会把单组件字面名拼成假路径边界——
+    /// `foo\bar`（单组件文件）撞真文件 `foo/bar` 的 dedup 键 → 基线冒充
+    /// （047 家族形态变体）；`<root>\..\x` 字面单组件（实为界外文件）被
+    /// 词法剥根吐出 Some("../x")，违反界外→None 契约。POSIX 侧逐字保留，
+    /// 仅做跨平台等价的正斜杠形态微归一（前导 `./` 与尾 `/`——两者在
+    /// POSIX 也是真分隔符语义）。
     fn norm_path_form(p: &str) -> String {
-        let s = if let Some(rest) = p.strip_prefix(r"\\?\UNC\") {
-            format!("//{rest}")
-        } else if let Some(rest) = p.strip_prefix(r"\\?\") {
-            rest.to_string()
-        } else {
-            p.to_string()
-        };
-        let s = s.replace('\\', "/");
-        let s = s.strip_prefix("./").unwrap_or(&s).to_string();
-        s.trim_end_matches('/').to_string()
+        #[cfg(windows)]
+        {
+            let s = if let Some(rest) = p.strip_prefix(r"\\?\UNC\") {
+                format!("//{rest}")
+            } else if let Some(rest) = p.strip_prefix(r"\\?\") {
+                rest.to_string()
+            } else {
+                p.to_string()
+            };
+            let s = s.replace('\\', "/");
+            let s = s.strip_prefix("./").unwrap_or(&s).to_string();
+            s.trim_end_matches('/').to_string()
+        }
+        #[cfg(not(windows))]
+        {
+            let s = p.strip_prefix("./").unwrap_or(p);
+            s.trim_end_matches('/').to_string()
+        }
     }
 
     fn is_windows_abs(p: &str) -> bool {
@@ -3262,12 +3308,33 @@ impl CheckpointStore {
     /// 工具入参逐字串（常态绝对路径）——不归一直接喂树接口必错位。工作区
     /// 内绝对路径剥根：先词法剥，失败再双方 canonicalize（8.3 短名 / 大小
     /// 写 / `\\?\` 形态差异兜底，已删文件此路不可达）；相对输入原样归一；
-    /// `..` / 界外 / 无法确定 → None（消费方按 hybrid/raw 兜底，绝不猜）。
+    /// 界外 / 无法确定 → None（消费方按 hybrid/raw 兜底，绝不猜）。
+    ///
+    /// BUG-20261224-011：`..` 形态声明路径先 FS 级解析到实际落点再求 rel
+    /// （相对输入先 join root——canonicalize 对相对路径按进程 CWD 展开），
+    /// 同物异形声明（`sub/../x.txt` 与 `x.txt`）归一进同一 dedup 键；旧
+    /// 一刀切 None → 形态变体绕过 hybrid_seen 去重，mid-turn 内容冒充最早
+    /// 基线（BUG-20261110-047 同族复发窗）。解析仍含 `..`（越根悬空）维持
+    /// 旧保守 None（与 path_inside_root 同语义）。
     pub(crate) fn repo_relative_path(&self, path: &str) -> Option<String> {
-        if path.contains("..") {
-            return None; // 保守：与 path_inside_root 同语义
-        }
-        let norm = Self::norm_path_form(path);
+        let path: String = if path.contains("..") {
+            let joined = if Path::new(path).is_absolute() {
+                std::path::PathBuf::from(path)
+            } else {
+                self.root.join(path)
+            };
+            let resolved = nemesis_path::paths::canonicalize_for_compare(&joined);
+            if resolved
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return None; // 解析后仍越根悬空：保守拒绝（旧语义）
+            }
+            resolved.to_string_lossy().into_owned()
+        } else {
+            path.to_string()
+        };
+        let norm = Self::norm_path_form(&path);
         if !norm.is_empty() && !norm.starts_with('/') && !Self::is_windows_abs(&norm) {
             return Some(norm); // 相对输入
         }
@@ -3295,10 +3362,20 @@ impl CheckpointStore {
     /// 不可定 → `raw:<字符串归一形态>`。声明侧与查询侧同函数归一，形态差
     /// 异（绝对 vs 相对、分隔符、`\\?\`）不再造成索引漏匹配。pub(crate)：
     /// turn 投影（drain_turn_file_changes 的去重键）与冲突预检收集键共用。
+    ///
+    /// BUG-20261225-007：Windows 卷大小写不敏感，大小写变体声明是同一
+    /// 文件——键必须折叠，否则第二变体 mid-turn 内容冒充第二份基线（047
+    /// 同族，restore 后写覆盖先写）。仅折叠 identity 键，`repo_relative_path`
+    /// 原值不动（IO/树接口要真实大小写）。POSIX 大小写敏感，不折叠。
     pub(crate) fn comparable_path_form(&self, p: &str) -> String {
-        match self.repo_relative_path(p) {
+        let key = match self.repo_relative_path(p) {
             Some(rel) => format!("rel:{rel}"),
             None => format!("raw:{}", Self::norm_path_form(p)),
+        };
+        if cfg!(windows) {
+            key.to_lowercase()
+        } else {
+            key
         }
     }
 
@@ -3414,14 +3491,38 @@ impl CheckpointStore {
     /// 调用进入 checkpoint；restore 只是重放。checkpoint 存储本身即 restore
     /// 的信任锚（能篡改它的人早已能改写任意快照内容），边界拦不住新增威胁
     /// 反而砍掉合法功能。
+    ///
+    /// BUG-20261224-011：含 `..` 的声明路径不再一刀切 None——声明式工具
+    /// （write/edit 族按 039 契约声明裸 args 路径）完全可能以 `sub/../x.txt`
+    /// 形态触碰真实文件，execute 侧经 canonicalize_for_compare 归一后正常
+    /// 落盘；快照/还原侧旧一刀切 None → 基线读不到（capture_failures）或
+    /// 还原 IO 静默跳过。现 FS 级解析到实际落点再 IO（相对输入先 join
+    /// root——canonicalize 对相对路径按进程 CWD 展开，工作区相对声明必须
+    /// 锚定 root）；解析结果仍含 `..`（越根悬空，如 `../..`）维持旧保守
+    /// None。与 SAN-10 结论不冲突：不新增边界校验，只是把 IO 目标对齐到
+    /// 工具真正触碰的文件。
     fn safe_path(&self, p: &str) -> Option<PathBuf> {
-        if p.contains("..") {
-            return None;
-        }
-        let abs = if Path::new(p).is_absolute() {
-            PathBuf::from(p)
+        let path = if p.contains("..") {
+            let joined = if Path::new(p).is_absolute() {
+                PathBuf::from(p)
+            } else {
+                self.root.join(p)
+            };
+            let resolved = nemesis_path::paths::canonicalize_for_compare(&joined);
+            if resolved
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return None; // 解析后仍越根悬空：保守拒绝（旧语义）
+            }
+            resolved
         } else {
-            self.root.join(p)
+            PathBuf::from(p)
+        };
+        let abs = if path.is_absolute() {
+            path
+        } else {
+            self.root.join(path)
         };
         Some(abs)
     }

@@ -3,7 +3,7 @@
 //! **VNC 语义全部住在插件里**：RFB 握手/像素/键鼠字节只是透传，本插件
 //! 唯一「懂 VNC」的地方是 **readonly 过滤**——mode=ro 会话丢弃 RFB
 //! client→server 写类消息（4=KeyEvent / 5=PointerEvent / 6=ClientCutText，
-//! RFB 6.3 协议消息类型）。QEMU 层 `-vnc ...,readonly` 不用（锁死所有
+//! RFC 6143 / RFB 003.008 协议消息类型，与 noVNC 发送侧实测一致）。QEMU 层 `-vnc ...,readonly` 不用（锁死所有
 //! viewer 且改档要重启 VM；per-session 过滤在插件侧天然按会话分档）。
 //!
 //! 架构（网关 shim ⇄ 本插件 ⇄ QEMU VNC）：
@@ -87,7 +87,7 @@ const DOWN_CHUNK: usize = 64 * 1024;
 const VNC_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// RFB client→server 写类消息类型（readonly 会话丢弃）：
-/// 4=KeyEvent, 5=PointerEvent, 6=ClientCutText（RFB 6.3）。
+/// 4=KeyEvent, 5=PointerEvent, 6=ClientCutText（RFC 6143 / RFB 003.008）。
 fn is_write_message(t: u8) -> bool {
     matches!(t, 4..=6)
 }

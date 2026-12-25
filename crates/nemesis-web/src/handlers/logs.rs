@@ -1240,6 +1240,59 @@ pub(crate) fn list_subdirs_sorted_desc(dir: &Path) -> Vec<PathBuf> {
     subs
 }
 
+/// [`LogsHandler::cluster_task_detail`] 候选轮收集的条目流核
+/// （BUG-20261223-057）：截断候选集会让「最新轮 + perspective」裁决跑在
+/// 不可信集合上（旧轮冒充详情 / 本地候选缺席误报 not found）——根层与
+/// 设备层逐条目 Err = `Err`；设备目录读时已消失（NotFound，列表与读取
+/// 之间的轮转竞态）= 跳过。
+fn cluster_task_candidates_in(
+    root_entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    sanitized_target: &str,
+    task_id: &str,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let mut candidates = Vec::new();
+    for dev_entry in root_entries {
+        let dev_entry =
+            dev_entry.map_err(|e| format!("failed to read cluster_logs entry: {}", e))?;
+        if !dev_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let dev_path = dev_entry.path();
+        let dev_sub = match std::fs::read_dir(&dev_path) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to read cluster_logs device dir {}: {}",
+                    dev_path.display(),
+                    e
+                ));
+            }
+        };
+        for sub in dev_sub {
+            let sub = sub.map_err(|e| {
+                format!(
+                    "failed to read cluster_logs device entry {}: {}",
+                    dev_path.display(),
+                    e
+                )
+            })?;
+            let name = sub.file_name().to_string_lossy().to_string();
+            if let Some((_ts, id)) = parse_cluster_dir_name(&name)
+                && (id == sanitized_target || id == task_id)
+            {
+                let dev_name = dev_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                candidates.push((sub.path(), dev_name));
+            }
+        }
+    }
+    Ok(candidates)
+}
+
 /// Sort files in a dir by their filename prefix numeric value (00, 01, ...).
 fn sorted_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1285,32 +1338,51 @@ fn file_type_name(filename: &str) -> &str {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "security")]
-fn collect_audit_segments(main_path: &Path) -> Vec<PathBuf> {
+/// 审计链段全集（主链在场则首位 + 同族 `_seg` 轮转段，排序）。
+/// 枚举纪律（BUG-20261223-053）：父目录打开失败（非 NotFound）/ 条目
+/// 中途 Err = `Err` 上抛——截断清单让链视图/证据包静默缺段，诊断面把
+/// 残链当全链；NotFound = 合法无段。
+fn collect_audit_segments(main_path: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     if main_path.exists() {
         files.push(main_path.to_path_buf());
     }
     let Some(parent) = main_path.parent() else {
-        return files;
+        return Ok(files);
+    };
+    let entries = match std::fs::read_dir(parent) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(files),
+        Err(e) => return Err(e),
     };
     let stem = main_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("audit_chain");
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return files;
-    };
-    let mut segs: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().to_string();
-            name.starts_with(stem) && name.contains("_seg")
-        })
-        .map(|e| e.path())
-        .collect();
+    let mut segs = audit_segment_names_in(entries, stem)?;
     segs.sort();
     files.extend(segs);
-    files
+    Ok(files)
+}
+
+/// `_seg` 族段路径收集（条目流注入面；`stem` = 主链词干）。
+fn audit_segment_names_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    stem: &str,
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut segs: Vec<PathBuf> = Vec::new();
+    for e in entries {
+        let e = e.map_err(|e| {
+            std::io::Error::other(format!(
+                "审计链段枚举中断：{e}——清单不可信（BUG-20261223-053）"
+            ))
+        })?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with(stem) && name.contains("_seg") {
+            segs.push(e.path());
+        }
+    }
+    Ok(segs)
 }
 
 #[cfg(feature = "security")]
@@ -1319,7 +1391,18 @@ fn collect_audit_segments(main_path: &Path) -> Vec<PathBuf> {
 /// 「诊断面把加密链读成残链」的 BUG 族。
 pub(crate) fn read_all_audit_events(main_path: &Path) -> Vec<AuditEvent> {
     let mut events = Vec::new();
-    for path in collect_audit_segments(main_path) {
+    let paths = match collect_audit_segments(main_path) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!("[logs] 审计链段枚举不可信：{e}——链视图退回主链单段（轮转段可能缺失）");
+            if main_path.exists() {
+                vec![main_path.to_path_buf()]
+            } else {
+                Vec::new()
+            }
+        }
+    };
+    for path in paths {
         // BUG-20261205-016：read_to_string 对无效 UTF-8 全量失败 = 整段审计
         // 记录静默消失；lossy 解码让坏行落进逐行 JSON 容错、其余照常回收。
         let Ok(raw) = std::fs::read(&path) else {
@@ -1345,7 +1428,16 @@ pub(crate) fn read_all_audit_events(main_path: &Path) -> Vec<AuditEvent> {
 /// 消费：加密行在场 = 盘上是加密链；叠 DEK 不可用 = 部分行读不进来。
 #[cfg(feature = "security")]
 fn audit_chain_has_envelope_lines(main_path: &Path) -> bool {
-    collect_audit_segments(main_path).iter().any(|path| {
+    let paths = match collect_audit_segments(main_path) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(
+                "[logs] 审计链段枚举不可信：{e}——信封行探测按无加密行处理（可能漏判加密链）"
+            );
+            return false;
+        }
+    };
+    paths.iter().any(|path| {
         std::fs::read_to_string(path)
             .map(|content| {
                 content
@@ -1652,31 +1744,9 @@ impl LogsHandler {
 
         let mut candidates: Vec<(PathBuf, String)> = Vec::new();
         if root.exists() {
-            for dev_entry in std::fs::read_dir(&root)
-                .map_err(|e| format!("read cluster_logs: {}", e))?
-                .flatten()
-            {
-                if !dev_entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    continue;
-                }
-                let dev_path = dev_entry.path();
-                let Some(dev_sub) = std::fs::read_dir(&dev_path).ok() else {
-                    continue;
-                };
-                for sub in dev_sub.flatten() {
-                    let name = sub.file_name().to_string_lossy().to_string();
-                    if let Some((_ts, id)) = parse_cluster_dir_name(&name)
-                        && (id == sanitized_target || id == task_id)
-                    {
-                        let dev_name = dev_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("")
-                            .to_string();
-                        candidates.push((sub.path(), dev_name));
-                    }
-                }
-            }
+            let entries =
+                std::fs::read_dir(&root).map_err(|e| format!("read cluster_logs: {}", e))?;
+            candidates = cluster_task_candidates_in(entries, &sanitized_target, task_id)?;
         }
 
         if candidates.is_empty() {

@@ -60,6 +60,8 @@ pub struct ChannelsConfig {
     #[serde(default)]
     pub maixcam: MaixCamConfig,
     #[serde(default)]
+    pub desktoppet: DesktoppetConfig,
+    #[serde(default)]
     pub qq: QqConfig,
     #[serde(default)]
     pub dingtalk: DingTalkConfig,
@@ -233,6 +235,21 @@ impl Default for MaixCamConfig {
             sync_to: Vec::new(),
         }
     }
+}
+
+/// 桌宠对话通道配置（2026-12-20；默认关）。`port_file` 空 = 环境变量
+/// `DESKTOP_PET_PORT_FILE` > 系统临时目录 `desktop-pet.port`（与桌宠
+/// 执行体解析链同源）。`persona_dir` 非空 = 桌宠专属角色目录（缺件
+/// 诚实降级主会话口吻）。无凭据字段——derive(Debug)（MaixCamConfig
+/// 同款；带凭据字段才走 impl_redacted_debug）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DesktoppetConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub persona_dir: String,
+    #[serde(default)]
+    pub port_file: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]

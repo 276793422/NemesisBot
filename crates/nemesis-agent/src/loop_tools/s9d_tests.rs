@@ -359,8 +359,13 @@ async fn delete_file_tool_error_arms_and_preview() {
     }
     unset_readonly(&ro);
 
-    // 651：preview。
-    let args = serde_json::json!({"path": ps(&ws.join("whatever.txt"))}).to_string();
+    // 651：preview（BUG-20261224-009 起围栏/存在性对齐：execute 会拒的
+    // 形态不再给基线——幽灵路径 None、界内存活文件 Some(Delete)）。
+    let ghost = serde_json::json!({"path": ps(&ws.join("whatever.txt"))}).to_string();
+    assert!(super::DeleteFileTool::default().preview(&ghost).is_none());
+    let real = ws.join("whatever.txt");
+    std::fs::write(&real, "x").unwrap();
+    let args = serde_json::json!({"path": ps(&real)}).to_string();
     assert!(super::DeleteFileTool::default().preview(&args).is_some());
     let _ = std::fs::remove_dir_all(&ws);
 }

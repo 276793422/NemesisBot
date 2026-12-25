@@ -52,17 +52,17 @@ pub const STATE_UNKNOWN: &str = "unknown";
 /// 五态映射（PLAN 待办 1）：admitted=Prepared（未执行，可安全续轮）、
 /// started=Executing（崩溃失联→本判定分unknown/幂等续轮两臂）、
 /// finished{ok}=Succeeded|Failed。
-pub fn is_irreversible_call(tool: &str, args_preview: &str) -> bool {
+pub fn is_irreversible_call(tool: &str, _args_preview: &str) -> bool {
     match tool {
         // cluster_rpc：派发远端任务（B 端可能已开始 LLM 处理，重复派发 =
         // 远端双执行）；message：出站消息可能已投递，重发 = 用户收两条；
         // connector_invoke：外部系统 op（Gitea 回帖等）可能已生效；
         // mcp_call：第三方 MCP 工具，副作用面不可知（含外部写）。
         "cluster_rpc" | "message" | "connector_invoke" | "mcp_call" => true,
-        // git 只有 push 出网（远端状态变更）；本地 commit/分支操作有
-        // checkpoint 兜底可安全重放。args_preview 是序列化参数，subcommand
-        // 位于前部（200 字符截断内）。
-        "git" => args_preview.contains("push"),
+        // git 不进清单（BUG-20261223-038）：GitTool 无 push 面（D1 起 push
+        // 走 exec），本地动作全集 checkpoint 兜底可安全续轮；原
+        // contains("push") 嗅探臂对 stash push / message 含 push 字样纯假
+        // 阳性误伤续轮——根因链与横向排查见 BUG_FIX 文档。
         _ => false,
     }
 }

@@ -341,3 +341,129 @@ fn alloc_id_overflow_errs_and_create_loop_refuses() {
         "分配失败不得落盘（防同 id 互覆）"
     );
 }
+
+// ── BUG-20261223-040：目录枚举逐项错误（截断清单）不得当全集 ──────────
+
+use crate::store::{list_loops_from, max_loop_id_in};
+
+/// 真实 read_dir 条目流前 `keep` 项之后注入一个枚举错误，其后不再有
+/// 条目（std 语义：OS 枚举中途失败后恰好一个 Err 即终止——Err 之后的
+/// 条目对调用方不可见，与 FindNextFileW / readdir 中途失败同形）。
+fn entries_with_fault_at(
+    dir: &std::path::Path,
+    keep: usize,
+) -> impl Iterator<Item = std::io::Result<std::fs::DirEntry>> {
+    let head: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .take(keep)
+        .map(|r| r.unwrap())
+        .collect();
+    head.into_iter()
+        .map(Ok)
+        .chain(std::iter::once(Err(std::io::Error::other(
+            "injected mid-iteration",
+        ))))
+}
+
+/// 极简事件捕获 subscriber（测试专用——内核 crate 不为一条 warn 断言引入
+/// tracing-subscriber dev-dep；nemesis-goals store_tests 同款）。只收事件
+/// message 字段。
+struct EventRecorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for EventRecorder {
+    fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut msg = String::new();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                if field.name() == "message" {
+                    msg = format!("{value:?}");
+                }
+            },
+        );
+        self.0.lock().unwrap().push(msg);
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// 线程作用域捕获。set_default 不重建 interest 缓存：显式重建，否则本
+/// 线程无 subscriber 期首评过的 callsite 缓存会把 emit 宏层短路。
+fn capture_events() -> (
+    tracing::subscriber::DefaultGuard,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let guard = tracing::subscriber::set_default(EventRecorder(buf.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    (guard, buf)
+}
+
+/// 分配面：枚举中途失败 = 已存 id 集未知（截断清单的 max 偏小 → 分配到
+/// 已存 id → save_loop 原子覆写既有 loop 状态），必须诚实 Err 且带目录
+/// 现场；完整枚举照常取真最大值。
+#[test]
+fn alloc_id_scan_errs_on_mid_iteration_enumeration_error() {
+    let dir = tempfile::tempdir().unwrap();
+    for id in ["L1", "L2", "L5"] {
+        save_loop(dir.path(), &st(id, "k")).unwrap();
+    }
+    // 干净对照：完整条目流取到真最大值。
+    let clean = std::fs::read_dir(dir.path()).unwrap();
+    assert_eq!(max_loop_id_in(clean, dir.path()).unwrap(), 5);
+    // 截断：首 1~2 项之后枚举失败。
+    for keep in 1..=2 {
+        let err = max_loop_id_in(entries_with_fault_at(dir.path(), keep), dir.path()).unwrap_err();
+        assert!(err.contains("中断"), "枚举失败必须诚实 Err: {err}");
+        assert!(err.contains("injected"), "错误必须带 OS 根因: {err}");
+        assert!(
+            err.contains(&dir.path().display().to_string()),
+            "错误必须带目录现场: {err}"
+        );
+    }
+    // 公开面不受影响：完整枚举照常分配。
+    assert_eq!(alloc_id(dir.path()).unwrap(), "L6");
+}
+
+/// 查询面：枚举中途失败 warn 标明清单不全，按已枚举部分返回（不因目录
+/// 故障炸整表）；干净路径零 warn（同时是捕获器阳性对照）。
+#[test]
+fn list_loops_warns_and_returns_enumerated_part_on_mid_iteration_error() {
+    let dir = tempfile::tempdir().unwrap();
+    for id in ["L1", "L2", "L5"] {
+        save_loop(dir.path(), &st(id, "k")).unwrap();
+    }
+    {
+        let (guard, events) = capture_events();
+        let all = list_loops_from(dir.path(), std::fs::read_dir(dir.path()).unwrap());
+        drop(guard);
+        assert_eq!(all.len(), 3, "完整枚举 = 全表");
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "干净路径不得有 warn: {:?}",
+            events.lock().unwrap()
+        );
+    }
+    for keep in 1..=2 {
+        let (guard, events) = capture_events();
+        let part = list_loops_from(dir.path(), entries_with_fault_at(dir.path(), keep));
+        drop(guard);
+        assert_eq!(part.len(), keep, "按已枚举部分返回");
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("interrupted") && m.contains("injected")),
+            "枚举失败必须 warn 留线索: {:?}",
+            events.lock().unwrap()
+        );
+    }
+}

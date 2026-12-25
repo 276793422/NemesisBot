@@ -2,8 +2,8 @@
 
 use crate::state::{EvalRecord, GoalCreatedBy, GoalEntry, GoalStatus};
 use crate::store::{
-    alloc_id, append_eval, goal_md_path, goals_dir, load_registry, read_evals_tail, read_goal_md,
-    registry_path, remove_goal, save_registry, update_registry, write_goal_md,
+    alloc_id, append_eval, goal_md_path, goals_dir, load_registry, max_goal_id_in, read_evals_tail,
+    read_goal_md, registry_path, remove_goal, save_registry, update_registry, write_goal_md,
 };
 
 fn tmp_ws() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -396,4 +396,136 @@ fn append_eval_after_torn_tail_keeps_new_record_parseable() {
     assert_eq!(tail.len(), 2, "撕裂尾补齐后新记录独立成行");
     assert_eq!(tail[0].verdict, "continue");
     assert_eq!(tail[1].verdict, "done");
+}
+
+// ── BUG-20261223-039：read_evals_tail 读失败分型 ──────────────────────
+
+/// 极简事件捕获 subscriber（测试专用——nemesis-goals 是零 tokio 内核
+/// crate，不为一条 warn 断言引入 tracing-subscriber dev-dep）。只收事件
+/// message 字段。
+struct EventRecorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for EventRecorder {
+    fn enabled(&self, _meta: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut msg = String::new();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                if field.name() == "message" {
+                    msg = format!("{value:?}");
+                }
+            },
+        );
+        self.0.lock().unwrap().push(msg);
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// 线程作用域捕获（纯 sync 测试专用：单线程全栈，scoped TLS 默认
+/// dispatcher 全程可见）。set_default 不重建 interest 缓存（BUG-20261115-027
+/// 先例）：显式重建，否则本线程无 subscriber 期首评过的 callsite 缓存
+/// NEVER 会把 emit 宏层短路。
+fn capture_events() -> (
+    tracing::subscriber::DefaultGuard,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let guard = tracing::subscriber::set_default(EventRecorder(buf.clone()));
+    tracing::callsite::rebuild_interest_cache();
+    (guard, buf)
+}
+
+/// 读失败分型：非 NotFound（确定性注入——台账位点放目录，`std::fs::read`
+/// 在 Windows = Access Denied / Unix = EISDIR，两平台均非 NotFound）必须
+/// warn 留线索（旧形态 `let Ok(..) else` 静默当空台账 = 展示面「零评估
+/// 史」假象无从定位），仍按空表返回不 panic；NotFound（尚无评估）静默。
+/// 第二段断言同时是捕获器阳性对照（subscriber 坏 = 该断言红）。
+#[test]
+fn read_evals_tail_warns_on_non_notfound_read_failure_only() {
+    let (_d, ws) = tmp_ws();
+    // NotFound 臂：文件缺席 = 合法空台账，不得有 warn。
+    let (guard, events) = capture_events();
+    let out = read_evals_tail(&ws, "G1", 10);
+    drop(guard);
+    assert!(out.is_empty());
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.contains("读评估台账失败")),
+        "NotFound 臂不得报读失败: {:?}",
+        events.lock().unwrap()
+    );
+    // 非 NotFound 臂：位点放目录。
+    let site = goals_dir(&ws).join("G1.evals.jsonl");
+    std::fs::create_dir_all(&site).unwrap();
+    let (guard, events) = capture_events();
+    let out = read_evals_tail(&ws, "G1", 10);
+    drop(guard);
+    assert!(out.is_empty(), "读失败按空表返回: {out:?}");
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.contains("读评估台账失败")),
+        "非 NotFound 读失败必须 warn 留线索: {:?}",
+        events.lock().unwrap()
+    );
+}
+
+// ── BUG-20261223-040：目录枚举逐项错误（截断清单）不得当全集 ──────────
+
+/// 真实 read_dir 条目流前 `keep` 项之后注入一个枚举错误，其后不再有
+/// 条目（std 语义：OS 枚举中途失败后恰好一个 Err 即终止——Err 之后的
+/// 条目对调用方不可见，与 FindNextFileW / readdir 中途失败同形）。
+fn entries_with_fault_at(
+    dir: &std::path::Path,
+    keep: usize,
+) -> impl Iterator<Item = std::io::Result<std::fs::DirEntry>> {
+    let head: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .take(keep)
+        .map(|r| r.unwrap())
+        .collect();
+    head.into_iter()
+        .map(Ok)
+        .chain(std::iter::once(Err(std::io::Error::other(
+            "injected mid-iteration",
+        ))))
+}
+
+/// 分配面：枚举中途失败 = 已存 id 集未知（截断清单的 max 偏小 → 分配到
+/// 已有 goal.md 的 id），必须诚实 Err 且带目录现场；完整枚举照常取真
+/// 最大值。
+#[test]
+fn alloc_id_scan_errs_on_mid_iteration_enumeration_error() {
+    let (_d, ws) = tmp_ws();
+    std::fs::create_dir_all(goals_dir(&ws)).unwrap();
+    for name in ["G3.goal.md", "G7.goal.md"] {
+        std::fs::write(goals_dir(&ws).join(name), "x").unwrap();
+    }
+    let dir = goals_dir(&ws);
+    // 干净对照：完整条目流取到真最大值。
+    let clean = std::fs::read_dir(&dir).unwrap();
+    assert_eq!(max_goal_id_in(clean, &dir).unwrap(), 7);
+    // 截断：首项之后枚举失败。
+    let err = max_goal_id_in(entries_with_fault_at(&dir, 1), &dir).unwrap_err();
+    assert!(err.contains("中断"), "枚举失败必须诚实 Err: {err}");
+    assert!(err.contains("injected"), "错误必须带 OS 根因: {err}");
+    assert!(
+        err.contains(&dir.display().to_string()),
+        "错误必须带目录现场: {err}"
+    );
+    // 公开面不受影响：完整枚举照常分配。
+    assert_eq!(alloc_id(&ws).unwrap(), "G8");
 }

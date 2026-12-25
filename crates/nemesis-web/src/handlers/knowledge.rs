@@ -84,14 +84,29 @@ fn resolve_scope(
     // 2. 项目会话臂（2026-12-01 项目臂接线）：归属命中 → 项目镜像 home
     //    域配置（scope="project"）。镜像记录缺位 / home 缺席 = 诚实报错
     //    （不静默落主槽——写错配置文件比报错更糟）。
+    // 2. 项目会话臂（2026-12-01 项目臂接线）：归属命中 → 项目镜像 home
+    //    域配置（scope="project"）。镜像记录缺位 / home 缺席 = 诚实报错
+    //    （不静默落主槽——写错配置文件比报错更糟）。归属读不出 = Err
+    //    诚实拒绝（BUG-20261224-002：读不出 ≠ 无绑定，静默落主槽会把
+    //    项目会话的知识库配置写进主 workspace）。
     if let Some(sid) = session_id
         && let Some(bridge) = crate::handlers::projects::projects_bridge()
-        && let Some(project_id) = bridge.owner_of(sid)
     {
-        let path = bridge.knowledge_config_path(&project_id).ok_or_else(|| {
-            format!("项目会话镜像记录缺位，知识库配置不可定位（project_id={project_id}）")
-        })?;
-        return Ok(("project", path, ws.to_path_buf()));
+        match bridge.owner_of(sid) {
+            Ok(Some(project_id)) => {
+                let path = bridge.knowledge_config_path(&project_id).ok_or_else(|| {
+                    format!("项目会话镜像记录缺位，知识库配置不可定位（project_id={project_id}）")
+                })?;
+                return Ok(("project", path, ws.to_path_buf()));
+            }
+            // 无绑定 → 落臂 3 主 loop。
+            Ok(None) => {}
+            Err(e) => {
+                return Err(format!(
+                    "项目归属暂不可判（{e}），知识库配置拒绝回落主槽——稍后重试"
+                ));
+            }
+        }
     }
 
     // 3. 主 loop 臂。

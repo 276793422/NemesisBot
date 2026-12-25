@@ -50,13 +50,29 @@ func TestSumChatIgnoresAssistantEcho(t *testing.T) {
 	}
 }
 
-func TestSumChatIgnoresSystemReminder(t *testing.T) {
+func TestSumChatIgnoresFullFrameReminder(t *testing.T) {
 	m := NewTestAISum()
+	// 合法保证钉：纯全帧注入帧（网关三个构造点的唯一真实形态，018 审计）
+	// 承载的 id 不计入——注入帧不得制造 IDS_SEEN 假阳性。
+	got := m.Process(sumChatMsgs(t, []Message{
+		{Role: "user", Content: "<system-reminder>NB-42 host-alpha-7 /var/log/nemesis/omega-9.log</system-reminder>"},
+	}))
+	if got != "IDS_NONE" {
+		t.Fatalf("纯全帧 <system-reminder> 注入帧不应计入扫描，实际 %q", got)
+	}
+}
+
+func TestSumChatSeesRealUserTurnQuotingFrame(t *testing.T) {
+	m := NewTestAISum()
+	// BUG-20261225-005 回归钉（BUG-20261220-018 同族）：帧前缀+业务尾文
+	// = 含标签子串的真实 user 轮，必须计入扫描——包含性误跳会把已送达
+	// 的 id 谎报成不可见（IDS_NONE 假阴性）。
 	got := m.Process(sumChatMsgs(t, []Message{
 		{Role: "user", Content: "<system-reminder>NB-42 host-alpha-7 /var/log/nemesis/omega-9.log</system-reminder>普通消息"},
 	}))
-	if got != "IDS_NONE" {
-		t.Fatalf("<system-reminder> 包装层不应计入扫描，实际 %q", got)
+	want := "IDS_SEEN:NB-42,host-alpha-7,/var/log/nemesis/omega-9.log"
+	if got != want {
+		t.Fatalf("含标签子串的真实 user 轮应计入扫描：want %q got %q", want, got)
 	}
 }
 

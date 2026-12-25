@@ -118,3 +118,9 @@ pub mod maixcam;
 
 #[cfg(feature = "line")]
 pub mod line;
+
+// 桌宠对话通道（2026-12-20）：gateway 侧 TCP 客户端，直连桌宠执行体
+// 行协议端口；对话窗上行 chat → InboundMessage，bot 回复下行 chat_show。
+// feature 默认关（拍板 8：桌宠对话属增值面）。
+#[cfg(feature = "desktoppet")]
+pub mod desktoppet;

@@ -259,17 +259,60 @@ impl TaskResultStore {
     ///
     /// Without disk persistence this is a no-op (memory-only entries are not
     /// swept — they are bounded by `max_size` eviction instead).
+    ///
+    /// BUG-20261223-037：附带清扫崩溃残留的 `.tmp-` 原子写孤儿（固定宽限，
+    /// 与 `max_age` 无关）——详见循环内注释。
     pub fn sweep_older_than(&self, max_age: chrono::Duration) -> usize {
         let dir = match &self.cache_dir {
             Some(d) => d,
             None => return 0,
         };
         let cutoff = chrono::Local::now() - max_age;
+        // tmp 孤儿臂固定宽限，checked 算术（BUG-20261124-047 同款防御）：
+        // 时钟早于 epoch+宽限时拿不到 cutoff = 全部按新鲜处理不删。
+        let tmp_cutoff =
+            std::time::SystemTime::now().checked_sub(nemesis_utils::ATOMIC_TMP_ORPHAN_GRACE);
         let mut removed = 0usize;
 
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
+
+                // 崩溃残留 `.tmp-` 原子写孤儿清扫。write_file_atomic 的错误
+                // 路径自清理临时文件，但进程崩溃/断电留在 create↔rename 窗口
+                // 时孤儿永存——本函数此前只认 `.json` 扩展名，孤儿在启动清扫
+                // （sweep_and_reload）与午夜清扫（BUG-20261129-025）两个生产
+                // 调用点都被跳过，在 `rpc_cache/results/` 无限积累且对一切
+                // 观测面不可见。固定 1h 保守宽限（nemesis_utils::
+                // ATOMIC_TMP_ORPHAN_GRACE，远超在写临时文件毫秒~秒级生命周
+                // 期），宽限闸与 max_age 无关——max_age=ZERO 的「清全部」语
+                // 义也绝不误删在写临时文件；元数据读不到按新鲜处理。删除失
+                // 败 warn-and-continue（卫生清扫不因单文件中断；`.json` 臂
+                // 语义不变）。姊妹 store continuation_store::cleanup_old 的
+                // 孤儿臂同构先例。
+                let is_tmp_orphan = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(nemesis_utils::ATOMIC_TMP_PREFIX));
+                if is_tmp_orphan {
+                    let stale = tmp_cutoff.is_some_and(|c| {
+                        entry
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .map(|modified| modified < c)
+                            .unwrap_or(false)
+                    });
+                    if stale && crate::fsutil::remove_file_resilient(&path) {
+                        removed += 1;
+                    } else if stale {
+                        tracing::warn!(
+                            path = %path.display(),
+                            "[TaskResultStore] failed to delete stale tmp orphan（下轮 sweep 重试）"
+                        );
+                    }
+                    continue;
+                }
+
                 if path.extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
                 }

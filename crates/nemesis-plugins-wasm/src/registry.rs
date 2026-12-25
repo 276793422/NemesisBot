@@ -226,20 +226,25 @@ pub fn resolve_plugins_wasm_dir() -> PathBuf {
 /// 同名冲突（目标 slug 目录/lockfile 已在）= 该条目留守 + WARN。迁毕清理
 /// 残留旧目录（韧性删除，Windows 句柄占用重试）。幂等：旧 lockfile 不在
 /// 场即空操作。
+///
+/// 枚举纪律（BUG-20261223-046）：清单枚举不可信（打开失败 / 中途 Err）=
+/// 整体放弃迁移（防半迁移：部分 slug 已挪、info! 却宣称迁毕；lockfile
+/// 留守旧位 → 下次启动幂等重试）。
 fn migrate_legacy_payloads(workspace_root: &Path, plugins_dir: &Path) {
     let legacy = workspace_root.join("plugins");
     if !legacy.join("lockfile.json").exists() {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(&legacy) else {
-        return;
+    let names = match collect_legacy_names(&legacy) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "[WasmPlugin] 旧载荷清单枚举不可信——本次不迁移（防半迁移；下次启动重试）"
+            );
+            return;
+        }
     };
-    // read_dir 顺序是平台实现细节——显式排序保证迁移顺序确定性。
-    let mut names: Vec<String> = entries
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .collect();
-    names.sort();
     let mut moved = 0usize;
     for name in names {
         let from = legacy.join(&name);
@@ -274,8 +279,15 @@ fn migrate_legacy_payloads(workspace_root: &Path, plugins_dir: &Path) {
             }
         }
     }
-    // 残留目录清理：全迁走才删（有留守 = 保现场）。
-    let leftover = std::fs::read_dir(&legacy).map(|d| d.count()).unwrap_or(1);
+    // 残留目录清理：全迁走才删（有留守 = 保现场）。清点失败保守保留
+    // （ReadDir::count() 把中途 Err 条目也计数——枚举出错恒 ≥1，同向保守）。
+    let leftover = match std::fs::read_dir(&legacy) {
+        Ok(d) => d.count(),
+        Err(e) => {
+            tracing::warn!(error = %e, "[WasmPlugin] 旧插件目录残留清点失败——保守保留（不删）");
+            1
+        }
+    };
     if leftover == 0
         && let Err(e) = crate::install::resilient_remove_dir_all(&legacy)
     {
@@ -287,6 +299,28 @@ fn migrate_legacy_payloads(workspace_root: &Path, plugins_dir: &Path) {
         moved,
         "[WasmPlugin] 旧插件载荷已迁移至 plugins_wasm/（安装历史 lockfile 一并迁入）"
     );
+}
+
+/// 旧载荷清单收集（read_dir 顺序是平台实现细节——显式排序保证迁移顺序
+/// 确定性）。打开失败 / 中途 Err = `Err`（调用方整体放弃迁移）。
+fn collect_legacy_names(legacy: &Path) -> Result<Vec<String>, String> {
+    let entries = std::fs::read_dir(legacy)
+        .map_err(|e| format!("旧载荷目录枚举失败（{}）：{e}", legacy.display()))?;
+    collect_legacy_names_in(entries)
+}
+
+/// 上者的条目流注入核（BUG-20261223-046 回归锁经故障拼接——std ReadDir
+/// 两平台均无真 OS 确定性中途失败触发形态）。
+fn collect_legacy_names_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> Result<Vec<String>, String> {
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("旧载荷目录枚举中断：{e}——清单不可信"))?;
+        names.push(entry.file_name().to_string_lossy().to_string());
+    }
+    names.sort();
+    Ok(names)
 }
 
 /// 递归拷目录（迁移跨卷兜底；stderr 静默，错误上抛）。

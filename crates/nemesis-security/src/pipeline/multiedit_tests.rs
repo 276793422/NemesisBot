@@ -231,7 +231,10 @@ async fn denied_batch_audit_chain_records_effective_path() {
     ]));
     assert!(!allowed);
     let chain = plugin.audit_chain().expect("audit chain enabled");
-    let stored = chain.get_event(0).expect("denied event in chain");
+    let stored = chain
+        .get_event(0)
+        .expect("read")
+        .expect("denied event in chain");
     assert_eq!(stored.decision, "denied");
     assert_eq!(stored.tool_name, "multiedit");
     assert_eq!(stored.target, "protected/secret.env");
@@ -242,7 +245,10 @@ async fn denied_batch_audit_chain_records_effective_path() {
     let (allowed, _) = plugin.execute(&multiedit_inv(&["src/a.rs", "protected/secret.env"]));
     assert!(!allowed);
     let chain = plugin.audit_chain().expect("audit chain enabled");
-    let stored = chain.get_event(0).expect("denied event in chain");
+    let stored = chain
+        .get_event(0)
+        .expect("read")
+        .expect("denied event in chain");
     assert_eq!(stored.decision, "denied");
     assert_eq!(stored.target, "protected/secret.env");
 }

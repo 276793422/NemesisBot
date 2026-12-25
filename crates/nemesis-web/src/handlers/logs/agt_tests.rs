@@ -702,7 +702,7 @@ fn agt_audit_chain_segment_collection_arms() {
     // 根路径无 parent → 段扫描提前返回（629 臂）。
     // 该路径本身作为盘符目录存在，因此最多只包含它自己。
     let root = Path::new("C:\\");
-    let root_only = collect_audit_segments(root);
+    let root_only = collect_audit_segments(root).expect("root enumeration ok");
     assert!(
         root_only.iter().all(|p| p == root),
         "parentless path must not gain segment entries: {root_only:?}"
@@ -1430,4 +1430,38 @@ async fn agt_w5_walk_continue_arms_and_replay_dispatch_carriers() {
         .unwrap()
         .unwrap();
     assert_eq!(out["verdict"], "no_recording", "{out}");
+}
+
+// ---：BUG-20261223-053 审计链段枚举不可信 = Err（截断清单静默当「无段」
+//      = 链视图/证据包缺段，诊断面把残链当全链）---
+
+#[cfg(feature = "security")]
+#[test]
+fn agt_audit_segment_names_in_fault_is_err() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("audit_chain_seg_a.jsonl"), b"{}").unwrap();
+    std::fs::write(dir.path().join("audit_chain_seg_b.jsonl"), b"{}").unwrap();
+    std::fs::write(dir.path().join("other.log"), b"").unwrap();
+    let entries = |fault: Option<usize>| -> Vec<std::io::Result<std::fs::DirEntry>> {
+        let mut list: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.map_err(|err| std::io::Error::new(err.kind(), err.to_string())))
+            .collect();
+        list.sort_by_key(|e| e.as_ref().map(|d| d.file_name()).ok());
+        if let Some(i) = fault {
+            list.insert(
+                i,
+                Err(std::io::Error::other("injected mid-iteration fault")),
+            );
+        }
+        list
+    };
+    // 健康对照：只命中 `_seg` 族，异名不进段集。
+    let healthy = audit_segment_names_in(entries(None).into_iter(), "audit_chain")
+        .expect("healthy enumeration");
+    assert_eq!(healthy.len(), 2, "异名不命中：{healthy:?}");
+    // 中途 Err：整体 Err，绝不静默当「无段」。
+    let err = audit_segment_names_in(entries(Some(0)).into_iter(), "audit_chain")
+        .expect_err("truncated listing must be Err");
+    assert!(err.to_string().contains("清单不可信"), "{err}");
 }

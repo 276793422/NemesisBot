@@ -137,10 +137,15 @@ pub struct AuditChain {
 }
 
 impl AuditChain {
+    /// 创世 prev_hash（首事件无前驱）。完整链的首事件 prev 恒为全零——
+    /// 「导出/导入集首事件 prev 非全零」= 集合缺头（主链段缺失），缺头
+    /// 链 verify 恒绿（首事件免 prev 检查），必须在出入口显式拒绝
+    /// （BUG-20261224-001）。
+    const GENESIS_PREV_HASH: &'static str =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+
     pub fn new(config: AuditChainConfig) -> Self {
-        let last_hash = parking_lot::Mutex::new(
-            "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
-        );
+        let last_hash = parking_lot::Mutex::new(Self::GENESIS_PREV_HASH.to_string());
         Self {
             config,
             last_hash,
@@ -674,7 +679,7 @@ impl AuditChain {
             }
             Some(anchor) => {
                 if restored_total == 0 && anchor.total_events > 0 {
-                    let head_short = &anchor.head_hash[..16.min(anchor.head_hash.len())];
+                    let head_short = short_hash(&anchor.head_hash, 16);
                     let msg = format!(
                         "审计链目录为空，但外置锚记录链尾 {head_short}…（共 {} 事件）——审计链可能被整链清除/破坏（锚文件原样保留于 {}）",
                         anchor.total_events,
@@ -697,9 +702,9 @@ impl AuditChain {
                 } else if anchor.head_hash != disk_head {
                     let msg = format!(
                         "外置锚记录链尾 {}…（{} 事件）与盘上链尾 {}…（{} 事件）不一致——链可能被截断/篡改，或上会话锚写入失败滞后",
-                        &anchor.head_hash[..16.min(anchor.head_hash.len())],
+                        short_hash(&anchor.head_hash, 16),
                         anchor.total_events,
-                        &disk_head[..16.min(disk_head.len())],
+                        short_hash(&disk_head, 16),
                         restored_total
                     );
                     tracing::warn!(
@@ -799,22 +804,23 @@ impl AuditChain {
     }
 
     /// Export the entire chain to a JSON file.
+    ///
+    /// BUG-20261224-001：主链/段读取失败与段枚举失败 = `Err` 放弃导出。
+    /// 链是哈希链接的前缀闭合结构：丢尾段的残链与丢头的段集都**自证绿**
+    /// （首事件免 prev 检查），残缺导出物会在外部验证面前谎报完整——
+    /// 宁可不出导出，不出缺段且自证绿的假完整导出。段内坏行跳过维持
+    /// R2501 判词（中段缺口 = 断链可被 verify 检出，另一通路可检测）。
     pub fn export_chain(&self, output_path: &Path) -> Result<(), String> {
         let mut all_events: Vec<AuditEvent> = Vec::new();
 
-        // Read all segment files
-        let parent = self.config.storage_path.parent().unwrap_or(Path::new("."));
-        let stem = self
-            .config
-            .storage_path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "audit_chain".to_string());
-
-        // Read main file
-        if self.config.storage_path.exists()
-            && let Ok(content) = std::fs::read_to_string(&self.config.storage_path)
-        {
+        // 主链 + 轮转段全集（单一真相源 = [`Self::collect_segment_files`]，
+        // 枚举失败 = Err 放弃）。
+        let files = self
+            .collect_segment_files()
+            .map_err(|e| format!("审计链段枚举失败：{e}——导出放弃（BUG-20261224-001）"))?;
+        for path in &files {
+            let content = std::fs::read_to_string(path)
+                .map_err(|e| format!("审计链读取失败（{}）：{e}——导出放弃", path.display()))?;
             // #59 静态加密：解密后再解析（导出物是明文 JSON——外部可
             // 验证形态，导出即脱密是导出语义的一部分）。
             let content = nemesis_utils::storage_enc::decrypt_content(&content);
@@ -825,30 +831,17 @@ impl AuditChain {
             }
         }
 
-        // Read segment files
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            let mut segment_files: Vec<PathBuf> = Vec::new();
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with(&stem) && name.contains("_seg") {
-                    segment_files.push(entry.path());
-                }
-            }
-            segment_files.sort();
-            for path in segment_files {
-                if let Ok(content) = std::fs::read_to_string(&path) {
-                    // #59 静态加密：同主文件——解密后再解析。
-                    let content = nemesis_utils::storage_enc::decrypt_content(&content);
-                    for line in content.lines() {
-                        if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
-                            all_events.push(event);
-                        }
-                    }
-                }
-            }
-        }
-
         let json = serde_json::to_string_pretty(&all_events).map_err(|e| e.to_string())?;
+        // 缺头闸：完整链首事件 prev 恒为创世零值；非零 = 集合缺头（主链
+        // 段缺失/被删）——缺头链 verify 恒绿，会谎报完整，拒绝导出。
+        if let Some(first) = all_events.first()
+            && first.prev_hash != Self::GENESIS_PREV_HASH
+        {
+            return Err(format!(
+                "导出物缺头（首事件 prev_hash={}… 非创世零值——主链段缺失或被删）——拒绝产出自证绿的残链导出（BUG-20261224-001）",
+                short_hash(&first.prev_hash, 12)
+            ));
+        }
         std::fs::write(output_path, json).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -857,6 +850,18 @@ impl AuditChain {
     pub fn load_chain(&self, input_path: &Path) -> Result<u64, String> {
         let content = std::fs::read_to_string(input_path).map_err(|e| e.to_string())?;
         let events: Vec<AuditEvent> = serde_json::from_str(&content).map_err(|e| e.to_string())?;
+
+        // 缺头闸（同 export_chain）：导入集首事件 prev 非创世零值 = 集合
+        // 缺头——verify_chain 对缺头链恒绿（首事件免 prev 检查），必须在
+        // 链校验前显式拒绝（BUG-20261224-001）。
+        if let Some(first) = events.first()
+            && first.prev_hash != Self::GENESIS_PREV_HASH
+        {
+            return Err(
+                "导入集缺头（首事件 prev_hash 非创世零值——主链段缺失或被删）——拒绝导入自证绿的残链（BUG-20261224-001）"
+                    .to_string(),
+            );
+        }
 
         if !Self::verify_chain(&events) {
             return Err("chain verification failed".to_string());
@@ -898,7 +903,13 @@ impl AuditChain {
         // 进程未在写的稳定视图；回载窗口期的外部推进由 append 侧锁内对齐
         // 兜底（align_memory_with_disk_locked）。
         with_chain_file_lock(&self.config.storage_path, |_| {
-            let files = self.collect_segment_files();
+            // BUG-20261224-001：枚举/段读失败 = Err 上抛（回载放弃）——
+            // 截断清单/空段误计会让内存链尾/计数静默落到假状态。生产装配
+            // 点（pipeline.rs SecurityPlugin::new）失败 warn 继续降级，
+            // 首次 append 的对齐扫描会重扫采纳盘上真值。
+            let files = self
+                .collect_segment_files()
+                .map_err(|e| format!("审计链段枚举失败：{e}——回载放弃（BUG-20261224-001）"))?;
             for path in &files {
                 // 撕裂尾防护（BUG-20261114-005）：断电/崩溃可撕裂任意历史段
                 // （写 syscall 完成不保证落盘完成）——解析前先自愈每段尾部，
@@ -922,7 +933,7 @@ impl AuditChain {
             // 主文件 = 段 1。只有主文件（未轮转）→ seg=1、count=主文件行数
             //（顺带修「重启后轮转永不触发」变体）。扫描语义单一真相源
             // [`Self::scan_disk_segments`]（与 append 侧跨进程对齐共用）。
-            let state = self.scan_disk_segments(&files);
+            let state = self.scan_disk_segments(&files)?;
 
             if state.total > 0 {
                 *self.last_hash.lock() = state.last_hash;
@@ -944,26 +955,30 @@ impl AuditChain {
 
     /// Get a specific event by index from the chain file.
     ///
-    /// Index is 0-based. Returns None if index is out of range.
-    pub fn get_event(&self, index: usize) -> Option<AuditEvent> {
+    /// Index is 0-based. Returns `Ok(None)` if index is out of range.
+    /// BUG-20261224-001：枚举/段读失败 = `Err`（不混同 None——段不可读
+    /// 时按索引序数会错位到别的事件，None 会把「在链」谎报成「不存在」）。
+    pub fn get_event(&self, index: usize) -> Result<Option<AuditEvent>, String> {
         let mut count: usize = 0;
-        let files = self.collect_segment_files();
+        let files = self
+            .collect_segment_files()
+            .map_err(|e| format!("审计链段枚举失败：{e}（BUG-20261224-001）"))?;
 
         for path in files {
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                // #59 静态加密：同 load_segments——解密后再解析。
-                let content = nemesis_utils::storage_enc::decrypt_content(&content);
-                for line in content.lines() {
-                    if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
-                        if count == index {
-                            return Some(event);
-                        }
-                        count += 1;
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e| format!("审计链段读取失败（{}）：{e}", path.display()))?;
+            // #59 静态加密：同 load_segments——解密后再解析。
+            let content = nemesis_utils::storage_enc::decrypt_content(&content);
+            for line in content.lines() {
+                if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
+                    if count == index {
+                        return Ok(Some(event));
                     }
+                    count += 1;
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     /// Verify a range of events in the chain.
@@ -1007,8 +1022,16 @@ impl AuditChain {
     // ---- Private helpers ----
 
     /// Collect all segment files in order.
-    fn collect_segment_files(&self) -> Vec<PathBuf> {
+    ///
+    /// BUG-20261224-001：枚举诚实化——父目录打开失败（非 NotFound）/
+    /// 条目中途 Err = `Err` 上抛，不返回截断清单。截断清单丢整段文件：
+    /// 丢尾段 = 前缀链 verify 恒绿（假绿），丢中段 = 计数/游标错位、
+    /// 当前段不可读时慢路径会误采陈旧链尾续链。
+    fn collect_segment_files(&self) -> std::io::Result<Vec<PathBuf>> {
         let mut files: Vec<PathBuf> = Vec::new();
+        if self.config.storage_path.exists() {
+            files.push(self.config.storage_path.clone());
+        }
         let parent = self.config.storage_path.parent().unwrap_or(Path::new("."));
         let stem = self
             .config
@@ -1017,44 +1040,39 @@ impl AuditChain {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "audit_chain".to_string());
 
-        if self.config.storage_path.exists() {
-            files.push(self.config.storage_path.clone());
-        }
-
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            let mut seg_files: Vec<PathBuf> = entries
-                .flatten()
-                .filter(|e| {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    name.starts_with(&stem) && name.contains("_seg")
-                })
-                .map(|e| e.path())
-                .collect();
-            seg_files.sort();
-            files.extend(seg_files);
-        }
-
-        files
+        let entries = match std::fs::read_dir(parent) {
+            Ok(e) => e,
+            // 段目录不存在 = 合法无段（全新链）。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(files),
+            Err(e) => return Err(e),
+        };
+        files.extend(segment_files_in(entries, &stem)?);
+        Ok(files)
     }
 
     /// Read a range of events from disk.
+    ///
+    /// BUG-20261224-001：枚举/段读失败 = `Err` 上抛——范围读取静默缺段
+    /// 会把 verify 变成对错误事件子集的裁决。
     fn read_events_range(&self, from: usize, to: usize) -> Result<Vec<AuditEvent>, String> {
-        let files = self.collect_segment_files();
+        let files = self
+            .collect_segment_files()
+            .map_err(|e| format!("审计链段枚举失败：{e}（BUG-20261224-001）"))?;
         let mut events = Vec::new();
 
         for path in files {
             if events.len() >= to {
                 break;
             }
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                // #59 静态加密：同 load_segments——解密后再解析。
-                let content = nemesis_utils::storage_enc::decrypt_content(&content);
-                for line in content.lines() {
-                    if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
-                        events.push(event);
-                        if events.len() >= to {
-                            break;
-                        }
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e| format!("审计链段读取失败（{}）：{e}", path.display()))?;
+            // #59 静态加密：同 load_segments——解密后再解析。
+            let content = nemesis_utils::storage_enc::decrypt_content(&content);
+            for line in content.lines() {
+                if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
+                    events.push(event);
+                    if events.len() >= to {
+                        break;
                     }
                 }
             }
@@ -1085,10 +1103,13 @@ impl AuditChain {
     /// [`Self::load_segments`]（启动回载）与
     /// [`Self::align_memory_with_disk_locked`]（跨进程对齐）共用——两处
     /// 各自手写扫描循环会漂移（BUG-20261102-305 同族教训）。
-    fn scan_disk_segments(&self, files: &[PathBuf]) -> DiskChainState {
+    ///
+    /// BUG-20261224-001：段文件读取失败 = `Err` 上抛（不按 0 行计入）。
+    /// 吞掉会把「读不出」计成「空段」：当前段不可读时 last_hash 落在前
+    /// 一段尾（陈旧链尾），对齐侧误采续链 / load 侧静默短链。
+    fn scan_disk_segments(&self, files: &[PathBuf]) -> Result<DiskChainState, String> {
         let mut total: u64 = 0;
-        let mut last_hash =
-            "0000000000000000000000000000000000000000000000000000000000000000".to_string();
+        let mut last_hash = Self::GENESIS_PREV_HASH.to_string();
         let mut max_seg: u64 = 0;
         let mut last_seg_lines: u64 = 0;
         let stem = self
@@ -1100,20 +1121,24 @@ impl AuditChain {
 
         for path in files {
             let seg_no = self.segment_no_of(path, &stem);
+            let content = std::fs::read_to_string(path).map_err(|e| {
+                format!(
+                    "审计链段读取失败（{}）：{e}——链状态扫描不可信（BUG-20261224-001）",
+                    path.display()
+                )
+            })?;
+            // #59 静态加密：信封行先解密再解析（明文行零拷贝放行，
+            // 新旧行平滑共存）。DEK 不可用时信封行原样放行 → 解析
+            // 失败跳行 → 计数失配/verify 红（诚实可见，不假绿）。
+            // 本函数是扫描语义单一真相源（load 与 append 侧对齐共用），
+            // 解密在此单点覆盖两条消费路径。
+            let content = nemesis_utils::storage_enc::decrypt_content(&content);
             let mut lines_this_seg: u64 = 0;
-            if let Ok(content) = std::fs::read_to_string(path) {
-                // #59 静态加密：信封行先解密再解析（明文行零拷贝放行，
-                // 新旧行平滑共存）。DEK 不可用时信封行原样放行 → 解析
-                // 失败跳行 → 计数失配/verify 红（诚实可见，不假绿）。
-                // 本函数是扫描语义单一真相源（load 与 append 侧对齐共用），
-                // 解密在此单点覆盖两条消费路径。
-                let content = nemesis_utils::storage_enc::decrypt_content(&content);
-                for line in content.lines() {
-                    if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
-                        total += 1;
-                        lines_this_seg += 1;
-                        last_hash = event.hash.clone();
-                    }
+            for line in content.lines() {
+                if let Ok(event) = serde_json::from_str::<AuditEvent>(line) {
+                    total += 1;
+                    lines_this_seg += 1;
+                    last_hash = event.hash.clone();
                 }
             }
             if seg_no >= max_seg && seg_no >= 1 {
@@ -1126,12 +1151,12 @@ impl AuditChain {
             }
         }
 
-        DiskChainState {
+        Ok(DiskChainState {
             total,
             last_hash,
             max_seg,
             last_seg_lines,
-        }
+        })
     }
 
     /// 跨进程对齐：锁内把内存链状态对齐到盘上真实状态（BUG-20261206-081）。
@@ -1157,7 +1182,12 @@ impl AuditChain {
         let mem_seg = self.segment_count().max(1);
         let mem_count = self.event_count();
         let mem_tail = self.current_hash();
-        let files = self.collect_segment_files();
+        // BUG-20261224-001：枚举失败 = 拒绝续链（诚实诊断）——枚举不可信
+        // 时无法核实盘上链状态，静默用残缺 files 清单对比会把「读不了目录」
+        // 误诊成「整链被清」触发 fail-closed。
+        let files = self.collect_segment_files().map_err(|e| {
+            format!("段枚举失败：{e}——无法核实盘上链状态，拒绝续链（宁拒不误采，BUG-20261224-001）")
+        })?;
 
         if files.is_empty() {
             if mem_total == 0 {
@@ -1217,7 +1247,8 @@ impl AuditChain {
 
         // 分歧（外部追加到当前段 / 外部轮转 / 游标领先盘上）：heal 全部段后
         // 全量扫描采纳（计数可信）。扫描语义与 load_segments 同源
-        // （scan_disk_segments）。
+        // （scan_disk_segments）。段读失败 = Err 拒绝（误采陈旧链尾续链
+        // = 把断链写上盘，BUG-20261224-001）。
         for path in &files {
             if let Err(e) = heal_segment_tail(path) {
                 tracing::warn!(
@@ -1228,7 +1259,7 @@ impl AuditChain {
                 );
             }
         }
-        let state = self.scan_disk_segments(&files);
+        let state = self.scan_disk_segments(&files)?;
         if state.total < mem_total {
             return Err(format!(
                 "disk events ({}) behind memory ({mem_total}) — chain truncated/cleared externally; refusing to append (fail-closed)",
@@ -1267,6 +1298,38 @@ impl AuditChain {
 // ---------------------------------------------------------------------------
 // 段号解析（BUG-20261120-001 段游标回载的支撑 helper）
 // ---------------------------------------------------------------------------
+
+/// `_seg` 族段路径收集（条目流注入核；`stem` = 主链词干，返回按字典序
+/// 排序）。逐条目 Err = `Err` 上抛——std ReadDir 无确定性中途失败触发
+/// 形态，故障注入单测覆盖（BUG-20261224-001）。
+fn segment_files_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    stem: &str,
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut seg_files: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            std::io::Error::other(format!(
+                "审计链段枚举中断：{e}——清单不可信（BUG-20261224-001）"
+            ))
+        })?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(stem) && name.contains("_seg") {
+            seg_files.push(entry.path());
+        }
+    }
+    seg_files.sort();
+    Ok(seg_files)
+}
+
+/// 诊断展示用哈希截断，按**字符**安全截断（BUG-20261225-006）。链文件/
+/// 锚文件是可篡改面（审计链威胁模型），哈希字段内容不受信任且无格式
+/// 校验——字节切片 `[..n]` 在多字节 UTF-8 中段会 panic（char boundary），
+/// 诚实拒绝路径自身崩溃。调用点：导出缺头闸（prev_hash）、锚对账两臂
+/// （anchor.head_hash / disk_head）。
+fn short_hash(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
 
 /// 从段文件名解析段号：`{stem}_seg{NNNN}{ext}` → NNNN
 /// （`audit_chain_seg0002.jsonl` → 2）。与

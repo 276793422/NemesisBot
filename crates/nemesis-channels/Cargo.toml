@@ -37,6 +37,9 @@ nostr = ["dep:k256", "dep:aes", "dep:cbc"]
 # P28 mqtt：rumqttc 走 optional dep——feature 关闭时依赖整体不参与编译（IoT 裁剪纪律）
 mqtt = ["dep:rumqttc", "dep:rustls"]
 wechat = []
+# 桌宠对话通道（2026-12-20）：gateway 连出桌宠执行体行协议端口（127.0.0.1
+# TCP 客户端），零新依赖——协议解析全用 serde_json + tokio 现有依赖。
+desktoppet = []
 
 [dependencies]
 nemesis-types = { workspace = true }

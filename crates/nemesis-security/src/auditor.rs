@@ -1411,23 +1411,26 @@ impl SecurityAuditor {
                         true
                     }
                 };
-                // P1-4 命令替换放行臂二次校验（与 sensitive flag 臂同构，
-                // 含 BUG-20261118-094 豁免镜像）：记忆规则是粗归约形态，
-                // 替换体静态不可解析——命中即跳过本条自动放行（fall
-                // through 到人工卡）。pattern 含替换形态 = 显式意志豁免。
+                // P1-4 命令替换/动态展开放行臂二次校验（与 sensitive flag
+                // 臂同构，含 BUG-20261118-094 豁免镜像）：记忆规则是粗
+                // 归约形态，替换体/展开体静态不可解析（BUG-20261223-036
+                // 起从 `$(`/反引号替换面扩展到拼接/展开族：`${}`、`$'`、
+                // `$*@$!$N`、顺序赋值+引用，词表见
+                // `matcher::has_dynamic_expansion`）——命中即跳过本条自
+                // 动放行（fall through 到人工卡）。pattern 含 sigil =
+                // 显式意志豁免（`matcher::pattern_has_dynamic_sigil`）。
                 let subst_blocked = matches!(
                     req.op_type,
                     OperationType::ProcessExec | OperationType::ProcessSpawn
-                ) && matcher::has_command_substitution(&req.target)
-                    && !rule.pattern.contains("$(")
-                    && !rule.pattern.contains('`');
+                ) && matcher::has_dynamic_expansion(&req.target)
+                    && !matcher::pattern_has_dynamic_sigil(&rule.pattern);
                 if subst_blocked {
                     let event = AuditEvent {
                         event_id: uuid::Uuid::new_v4().to_string(),
                         request: req.clone(),
                         decision: "require_approval".to_string(),
                         reason: format!(
-                            "command substitution blocked auto-allow rule ({})",
+                            "command substitution/expansion blocked auto-allow rule ({})",
                             rule.pattern
                         ),
                         timestamp: chrono::Local::now().to_rfc3339(),
@@ -2426,16 +2429,19 @@ impl SecurityAuditor {
                                 "sensitive_env".to_string(),
                             );
                         }
-                        // P1-4 命令替换放行臂二次校验（与 sensitive flag
-                        // 同构）：allow 规则匹配的是替换前的字面文本，
-                        // `$(…)`/反引号体的实际执行内容对静态模式不可见
-                        // （`echo $(echo Y2F0|base64 -d)` 归一化后不含
-                        // `cat`）——命中即不放行，降级弹卡。规则 pattern
-                        // 本身含替换形态 = 用户显式放行动态构造，豁免
-                        // （BUG-20261118-094 同款逻辑）。
-                        if matcher::has_command_substitution(&req.target)
-                            && !rule.pattern.contains("$(")
-                            && !rule.pattern.contains('`')
+                        // P1-4 命令替换/动态展开放行臂二次校验（与
+                        // sensitive flag 同构）：allow 规则匹配的是
+                        // 展开前的字面文本，`$(…)`/反引号/`${}`/`$'`/
+                        // 特殊参数/顺序赋值（BUG-20261223-036 扩展词表，
+                        // 见 `matcher::has_dynamic_expansion`）体的实际
+                        // 执行内容对静态模式不可见（`echo $(echo
+                        // Y2F0|base64 -d)` 归一化后不含 `cat`）——命中即
+                        // 不放行，降级弹卡。规则 pattern 本身含 sigil =
+                        // 用户显式放行动态构造，豁免（
+                        // `matcher::pattern_has_dynamic_sigil`，BUG-
+                        // 20261118-094 同款逻辑）。
+                        if matcher::has_dynamic_expansion(&req.target)
+                            && !matcher::pattern_has_dynamic_sigil(&rule.pattern)
                         {
                             tracing::info!(
                                 "[CmdSubst] allow rule degraded to approval: pattern `{}` target `{}`",
@@ -2445,7 +2451,7 @@ impl SecurityAuditor {
                             return (
                                 SecurityDecision::RequireApproval,
                                 format!(
-                                    "command substitution behind allow rule `{}` (动态构造命令静态不可解析，需要人工确认)",
+                                    "command substitution/expansion behind allow rule `{}` (动态构造命令静态不可解析，需要人工确认)",
                                     rule.pattern
                                 ),
                                 "command_substitution".to_string(),

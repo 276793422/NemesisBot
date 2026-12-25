@@ -10,7 +10,8 @@ use std::path::Path;
 use super::vm_bridge::{
     ImageRouteState, WslProbe, WslState, base_content_identical, classify_image_route,
     classify_wsl_tools, decode_wsl_output, gate_stale_base_new, is_distro_manifest,
-    parse_tool_probe, parse_wsl_distro_list, resolution_args, variant_args, windows_to_wsl_path,
+    parse_tool_probe, parse_wsl_distro_list, promote_staging, resolution_args, variant_args,
+    windows_to_wsl_path,
 };
 
 fn utf16le(s: &str) -> Vec<u8> {
@@ -422,4 +423,92 @@ fn resolution_args_carries_config_value_into_build_script() {
         vec!["--variant".to_string(), "desktop".to_string()]
     );
     assert!(variant_args("minimal").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261223-041：promote 的存量 overlay 清单不可信时，换装必须先于一切
+// 落盘动作中止。修复前清单 `unwrap_or_default()`：读不出 = 空 → 漏枚举的
+// overlay 不 rebase，③ 换底后仍指 canonical 路径叠在新 base 上 = 静默损坏。
+// ---------------------------------------------------------------------------
+
+/// staging 布景：base.qcow2 + manifest.json。
+fn staging_with_base(ws: &Path) -> std::path::PathBuf {
+    let staging = ws.join("staging");
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    std::fs::write(staging.join("base.qcow2"), b"NEW-BASE").expect("staging base");
+    std::fs::write(staging.join("manifest.json"), b"{}").expect("staging manifest");
+    staging
+}
+
+/// 清单不可信（overlays 根位点被普通文件占住 = 非 NotFound 的目录打开
+/// 失败）：Err 带目录现场，images 目录分毫未动（旧 base 原字节、无
+/// base.new、manifest 未拷入），staging 产物原位保留。
+#[tokio::test]
+async fn promote_staging_aborts_before_any_mutation_when_overlay_listing_untrusted() {
+    use super::vm_runtime::{vm_images_root, vm_overlays_root};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    let staging = staging_with_base(ws);
+    let images = vm_images_root(ws);
+    std::fs::create_dir_all(&images).expect("images dir");
+    std::fs::write(images.join("base.qcow2"), b"OLD-BASE").expect("old base");
+    std::fs::create_dir_all(vm_overlays_root(ws).parent().expect("parent")).expect("vm dir");
+    std::fs::write(vm_overlays_root(ws), b"not a directory").expect("block overlays root");
+
+    let err = promote_staging(ws, &staging, &ws.join("promote.log"))
+        .await
+        .expect_err("清单不可信必须中止换装");
+    assert!(err.contains("不可信"), "err = {err}");
+    assert!(
+        err.contains(&vm_overlays_root(ws).display().to_string()),
+        "错误必须带目录现场: {err}"
+    );
+    assert_eq!(
+        std::fs::read(images.join("base.qcow2")).expect("old base"),
+        b"OLD-BASE",
+        "旧 base 原字节"
+    );
+    assert!(
+        !images.join("base.new.qcow2").exists(),
+        "中止必须先于 base.new 落盘"
+    );
+    assert!(
+        !images.join("manifest.json").exists(),
+        "中止必须先于 manifest 拷贝"
+    );
+    assert!(staging.join("base.qcow2").exists(), "staging 产物原位保留");
+}
+
+/// 对照：清单可信（overlays 根在场且为空）时换装照常走完——新 base 经
+/// 临时名转正、manifest 就位（钉住清单前移不改变健康路径的结果形态）。
+#[tokio::test]
+async fn promote_staging_proceeds_on_trusted_empty_overlay_listing() {
+    use super::vm_runtime::{vm_images_root, vm_overlays_root};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = tmp.path();
+    let staging = staging_with_base(ws);
+    let images = vm_images_root(ws);
+    std::fs::create_dir_all(&images).expect("images dir");
+    std::fs::write(images.join("base.qcow2"), b"OLD-BASE").expect("old base");
+    std::fs::create_dir_all(vm_overlays_root(ws)).expect("overlays dir");
+
+    promote_staging(ws, &staging, &ws.join("promote.log"))
+        .await
+        .expect("清单可信 → 换装照常进行");
+    assert_eq!(
+        std::fs::read(images.join("base.qcow2")).expect("canonical base"),
+        b"NEW-BASE",
+        "新 base 转正"
+    );
+    assert!(
+        !images.join("base.new.qcow2").exists(),
+        "临时名已随转正消失"
+    );
+    assert_eq!(
+        std::fs::read(images.join("manifest.json")).expect("manifest"),
+        b"{}",
+        "manifest 就位"
+    );
 }

@@ -826,15 +826,22 @@ impl PluginInstaller {
         // clash 检查与写入非原子，BUG-20261212-099）。
         let _funnel = FUNNEL_LOCK.lock().await;
         let dir = self.manager.plugins_dir();
-        let mut slugs: Vec<String> = match std::fs::read_dir(dir) {
-            Ok(entries) => entries
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().join("plugin.toml").is_file())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .collect(),
-            Err(_) => Vec::new(),
+        let dir_display = dir.display().to_string();
+        let opened = std::fs::read_dir(dir);
+        let slugs: Vec<String> = match opened {
+            Ok(entries) => discover_slugs_in(entries),
+            // 目录缺席 = 尚未装过任何插件，合法空集；其余打开失败不得静默
+            // 当空集（BUG-20261223-055）。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                tracing::warn!(
+                    dir = %dir_display,
+                    error = %e,
+                    "[WasmPlugin] 插件目录枚举失败：{e}——发现清单不可信，本次按空集装载（已启用插件本次不加载；重启重试）"
+                );
+                Vec::new()
+            }
         };
-        slugs.sort(); // 确定性装载顺序（read_dir 顺序是平台实现细节）
         let config_dir = self.manager.workspace_root().join("config");
         // 读路径触发旧载荷/旧实例文件惰性迁移（enabled 强制 false）。
         let switches = nemesis_config::plugin_wasm::load_switches(&config_dir);
@@ -1046,6 +1053,33 @@ impl PluginInstaller {
             step_meta,
         )
     }
+}
+
+/// [`PluginInstaller::load_all`] 发现清单的条目流核（BUG-20261223-055）：
+/// 逐条目 Err = warn + 止于已枚举前缀——截断清单不冒充全集（漏掉的 slug
+/// 本次不装载，重启 / loop 重建重扫自愈）。
+fn discover_slugs_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+) -> Vec<String> {
+    let mut slugs = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(e) => {
+                if e.path().join("plugin.toml").is_file() {
+                    slugs.push(e.file_name().to_string_lossy().to_string());
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "[WasmPlugin] 插件目录枚举中断：{e}——发现清单不可信，按已枚举部分装载（漏掉的已启用插件本次不加载；重启重试）"
+                );
+                break;
+            }
+        }
+    }
+    slugs.sort(); // 确定性装载顺序（read_dir 顺序是平台实现细节）
+    slugs
 }
 
 /// step kinds 词表对账（组合 world 批从 probe_and_reconcile 提取共用）：

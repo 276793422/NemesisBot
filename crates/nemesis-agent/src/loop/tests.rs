@@ -266,9 +266,11 @@ async fn length_truncation_triggers_continue_generation() {
         })
         .collect();
     assert_eq!(done.len(), 1, "expected exactly one Done: {:?}", events);
+    // 续跑吞结论修复（2026-12-24）：终答 = 截断前缀 + 续写正文无缝拼接，
+    // 截断的部分稿不再被丢弃。
     assert_eq!(
-        done[0], "completed after continuing",
-        "continue-generation must reach the follow-up response, not accept the truncated partial"
+        done[0], "partial preamble that got cutcompleted after continuing",
+        "continue-generation must compose the truncated partial with the follow-up response"
     );
 }
 
@@ -9879,12 +9881,13 @@ async fn steer_injection_persists_note_and_emits_badge_frame() {
         .position(|r| r["role"] == "assistant")
         .expect("assistant final row must be persisted");
     assert!(final_idx > note_idx, "assistant 终局行在注记之后");
-    // 插话专轮批：回应文本不是终答——终答行 = 续跑轮的主线收尾；回应
-    // 不落独立 jsonl 行（瞬态帧 occupies=None）。
+    // 插话专轮批：回应不落独立 jsonl 行（瞬态帧 occupies=None）——但
+    // 续跑吞结论修复（2026-12-24）后，终答 = 合成全文：插话回应作为
+    // 持有段拼进终答首段，不再被丢弃。
     assert_eq!(
         rows[final_idx]["content"].as_str(),
-        Some("主线任务完成"),
-        "终答行必须是续跑轮的主线文本，不是插话回应"
+        Some("插话已消化\n\n---\n\n主线任务完成"),
+        "终答行 = 持有段（插话回应）+ 主线收尾的合成全文"
     );
     assert!(
         rows.iter()

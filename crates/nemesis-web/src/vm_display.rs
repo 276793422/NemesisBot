@@ -58,9 +58,12 @@ const MAX_DISPLAY_SESSIONS: usize = 4;
 const MAX_UPSTREAM_FRAME: usize = 1024 * 1024;
 const MAX_DOWNSTREAM_FRAME: usize = 16 * 1024 * 1024;
 /// 下行帧队列深度（插件 → 浏览器方向）。有界 = 慢/冻结客户端下积压封顶
-/// （最坏 8 × 16MiB 单帧上限 = 128MiB 硬上界；正常增量 tile KB 级）；
-/// 旧 unbounded 形态会把整条 RFB 流全吞进内存。满 = 丢最新帧 + 限频
-/// 计数（画面流「后来居上」语义下丢帧自愈；冻结客户端由写超时断连）。
+/// （最坏 8 × 16MiB 单帧上限 = 128MiB 硬上界；正常增量 tile KB 级）。
+/// 满 = **阻塞背压**而非丢帧（BUG-20261225-001：RFB server→client 是顺序
+/// 敏感字节流——noVNC 按字节位置增量解析、无重同步机制，插件重帧是任意
+/// 64KiB 读块，静默丢任意一帧 = 字节流中段缺口 = 永久失步；旧「丢最新帧」
+/// 形态误用画面流「后来居上」模型）。PTY 输出通道同款 send().await 形态；
+/// 背压传导链见 [`pump_downstream`]；冻结客户端由写超时断连。
 const DISPLAY_OUT_CAPACITY: usize = 8;
 /// 上行帧队列深度（浏览器 → 插件方向）。有界 = 插件冻结（回环 TCP 写
 /// 停）时积压封顶（64 × 1MiB 上行单帧上限 = 硬上界；正常键鼠事件字节级）。
@@ -550,9 +553,13 @@ async fn handle_vm_display_socket(
 }
 
 /// 下行泵（提取为独立函数 = 有界背压契约可测）：读插件 TCP 帧 → 有界
-/// channel。满 = **丢最新帧** + 限频计数日志（画面流语义：客户端消费不过
-/// 来时丢新帧不丢通路，恢复后排空续流；丢帧自愈优于泵停摆/内存积压）；
-/// channel 关（会话结束）→ 退出。
+/// channel。满 = **阻塞背压**（BUG-20261225-001：RFB 下行是顺序敏感字节
+/// 流，丢帧 = 永久失步——同文件上行通道「静默丢帧 = 协议损坏」不变量的
+/// 下行同构面）。背压自然传导：浏览器慢 → 队列满 → 泵停读插件 TCP →
+/// 回环缓冲填满 → 插件停读 QEMU → QEMU VNC 对慢客户端原生限流（RFB 帧更
+/// 新是客户端请求驱动）。冻结客户端由会话循环 30s 写超时断连——out_rx
+/// 随之 drop，泵 send Err 退出（无泄漏）；estop 走 kill_all 带外 abort 同
+/// 链。channel 关（会话结束）→ 退出。
 fn pump_downstream<R>(
     tcp_read: R,
     max_frame: usize,
@@ -567,19 +574,9 @@ where
     let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(capacity);
     let handle = tokio::spawn(async move {
         let mut tcp_read = tcp_read;
-        let mut dropped: u64 = 0;
         while let Ok(frame) = read_frame(&mut tcp_read, max_frame).await {
-            match out_tx.try_send(frame) {
-                Ok(()) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    dropped += 1;
-                    if dropped == 1 || dropped.is_multiple_of(128) {
-                        tracing::warn!(
-                            "[VmDisplay] 下行队列满，累计丢帧 {dropped}（客户端消费不过来/冻结）"
-                        );
-                    }
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+            if out_tx.send(frame).await.is_err() {
+                break;
             }
         }
     });

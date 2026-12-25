@@ -71,6 +71,11 @@ pub struct AgentLoopSpec {
     /// 构建）。子代理注册表 `loop_origin` 字段的赋值源：详情视图按它区分
     /// 「哪个宿主派发的子代理」，项目页/agent 页过滤台账用。
     pub loop_origin: String,
+    /// 宿主行为契约尾注（桌宠对话窗批 3）：非空 = 追加到 system prompt
+    /// 全文尾部（独立 "---" 段落形态，随会话冻结、prompt cache 语义不
+    /// 变；不进构成计量 split——契约行是行为约束不是身份段）。空 = 零
+    /// 变化（主/项目/记录形态恒空）。
+    pub prompt_suffix: String,
 }
 
 impl AgentLoopSpec {
@@ -133,6 +138,7 @@ impl AgentLoopSpec {
                 .map(std::path::PathBuf::from)
                 .collect(),
             loop_origin,
+            prompt_suffix: String::new(),
         }
     }
 
@@ -175,6 +181,7 @@ impl AgentLoopSpec {
             // 记录形态无多根（注册表 extra_dirs 是项目形态专属契约）。
             extra_dirs: Vec::new(),
             loop_origin: format!("agent:{}", record.agent_id),
+            prompt_suffix: String::new(),
         }
     }
 }
@@ -335,7 +342,7 @@ pub fn build_agent_loop_from_spec(
     //    不 load_skills（skills 是主 workspace 资产，边界不进项目 loop）。
     //    prompt 体系与主 loop 同一开关（agents.prompt_system）。
     let prompt_system = nemesis_agent::prompt::PromptSystem::from_config(&cfg.agents);
-    let (system_prompt, prompt_split) = {
+    let (mut system_prompt, prompt_split) = {
         // persona_dir 覆盖在场 = 身份装配根换人格目录（IDENTITY/SOUL
         // 等从该目录读）；workspace 指令链/围栏仍锚 exec_root（下方
         // set_workspace_root 不受影响）。目录缺席 → ContextBuilder 自然
@@ -352,6 +359,13 @@ pub fn build_agent_loop_from_spec(
         context_builder.set_prompt_system(prompt_system);
         context_builder.build_system_prompt_with_sections(false)
     };
+    // 宿主行为契约尾注（spec.prompt_suffix 非空时）：独立 "---" 段落
+    // 追加全文尾部——随会话冻结、prompt cache 前缀语义不变（首请求
+    // tail 有差，后续轮前缀命中不受影响）。
+    if !spec.prompt_suffix.is_empty() {
+        system_prompt.push_str("\n\n---\n\n");
+        system_prompt.push_str(&spec.prompt_suffix);
+    }
     info!(
         project = %spec.display_name,
         "[AgentFactory] project system prompt built ({} chars, prompt_system={:?})",

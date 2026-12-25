@@ -264,8 +264,8 @@ impl ProjectsBridge for MockBridge {
         Ok(e.clone())
     }
 
-    fn owner_of(&self, session_key: &str) -> Option<String> {
-        self.inner.lock().bound.get(session_key).cloned()
+    fn owner_of(&self, session_key: &str) -> Result<Option<String>, String> {
+        Ok(self.inner.lock().bound.get(session_key).cloned())
     }
 
     fn display_label(&self, project_id: &str, _session_key: &str) -> String {

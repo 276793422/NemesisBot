@@ -242,7 +242,9 @@ impl Tool for SkillsListTool {
     }
 
     fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"type":"object","properties":{"category":{"type":"string","description":"Filter by category"}}})
+        // BUG-20261225-015：category 过滤从未实现（SkillInfo 无 category
+        // 数据，execute 不读 args）——摘除死字段，schema 诚实反映真实能力。
+        serde_json::json!({"type":"object","properties":{}})
     }
 
     async fn execute(&self, _args: &str, _context: &RequestContext) -> Result<String, String> {

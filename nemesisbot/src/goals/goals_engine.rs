@@ -377,11 +377,22 @@ impl GoalsEngine {
         {
             return Some(l);
         }
-        if let Some(bridge) = nemesis_web::handlers::projects::projects_bridge()
-            && let Some(pid) = bridge.owner_of(session_key)
-            && let Some(l) = bridge.loop_for_session(&pid)
-        {
-            return Some(l);
+        if let Some(bridge) = nemesis_web::handlers::projects::projects_bridge() {
+            match bridge.owner_of(session_key) {
+                Ok(Some(pid)) => {
+                    if let Some(l) = bridge.loop_for_session(&pid) {
+                        return Some(l);
+                    }
+                }
+                Ok(None) => {}
+                // BUG-20261224-002：归属读不出 ≠ 无绑定——None = 本轮
+                // 评估诚实跳过（静默落主槽会在主工作区上下文里评估项目
+                // 会话，评估语义错位）。
+                Err(e) => {
+                    tracing::warn!("[goals] 会话归属暂不可判，本轮评估跳过：{e}");
+                    return None;
+                }
+            }
         }
         self.main_loop_ref.read().clone()
     }

@@ -460,7 +460,7 @@
   "chat_log": [],
   "events": [
     {
-      "Error": "输出反复超过 max_tokens 上限（65536）被截断，文件可能太大。请调大 max_tokens，或让我分段写入。"
+      "Error": "输出反复超过 max_tokens 上限（65536）被截断，文件可能太大。请调大 max_tokens，或让我分段写入。\n（以下为通知前已产出的正文）\n\n---\n\nxxxxx"
     }
   ],
   "history": [

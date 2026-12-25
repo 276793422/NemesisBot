@@ -29,6 +29,11 @@ REM       plugin_mail.dll  (SMTP/POP3 servers + SMTP client + per-address
 REM                           maildir store; gate = workspace config.mail.json
 REM                           enabled, default off; absent = mail honestly
 REM                           disabled)
+REM       plugin_desktoppet.dll + desktop_pet.dll  (desktop pet plugin:
+REM                           supervisor shell DLL + pet UI DLL (loaded by the
+REM                           nemesisbot pet process via LoadLibrary; executor
+REM                           = the host nemesisbot.exe itself);
+REM                           absent = pet plugin honestly disabled)
 REM     plugins_wasm\        (WASM plugin payload dir, preset empty + README;
 REM                           installed plugins land here, NOT loaded by default)
 REM     tests\               (cargo members always; Go test tools when built)
@@ -605,6 +610,33 @@ if exist "plugins\plugin-resources\Cargo.toml" (
 )
 echo.
 
+:plugin_desktoppet
+REM --- plugin-desktoppet（桌宠插件：壳 DLL plugin_desktoppet.dll + 宿主承载
+REM     桌宠 UI dll desktop_pet.dll（nemesisbot pet 进程 LoadLibrary 直载；
+REM     执行体 = 宿主 nemesisbot.exe 本身，无独立子进程产物——2026-12-21
+REM     进程形态重构 desktop-pet.exe 退役），嵌套 workspace，两个产物都要进
+REM     Step 5 拷贝面；构建失败 non-fatal——宿主 loader 缺席该 DLL = 桌宠
+REM     插件诚实关闭，其余功能零影响） ---
+if exist "plugins\plugin-desktoppet\Cargo.toml" (
+    echo   Building plugin-desktoppet...
+    pushd plugins\plugin-desktoppet
+    set CARGO_TARGET_DIR=..\..\target\target_windows\plugins\plugin-desktoppet
+    cargo build --release
+    if errorlevel 1 (
+        popd
+        echo   WARN Plugin-desktoppet build failed ^(non-fatal, desktop pet plugin unavailable^)
+        echo.
+        set CARGO_TARGET_DIR=target\target_windows
+        goto plugin_priv
+    )
+    popd
+    set CARGO_TARGET_DIR=target\target_windows
+    echo   OK Plugin-desktoppet built
+) else (
+    echo   SKIP plugins\plugin-desktoppet\Cargo.toml not found
+)
+echo.
+
 :plugin_priv
 REM --- plugins_priv (private plugin submodule; outside users clone without
 REM     it, so absent dir = honest SKIP — private plugin DLLs never appear in
@@ -768,6 +800,23 @@ if exist "target\target_windows\plugins\plugin-mail\release\plugin_mail.dll" (
     set /a COPIED+=1
 ) else (
     if "%SKIP_PLUGIN%"=="0" echo   WARN plugin_mail.dll not found in build output ^(mail subsystem unavailable^)
+)
+
+REM Copy plugin-desktoppet (supervisor shell DLL + pet UI DLL loaded by the
+REM nemesisbot pet process via LoadLibrary) into plugins\ subdir; either file
+REM absent = desktop pet plugin honestly disabled. (2026-12-21 process-shape
+REM refactor: desktop-pet.exe retired -- executor = the host nemesisbot.exe.)
+if exist "target\target_windows\plugins\plugin-desktoppet\release\plugin_desktoppet.dll" (
+    copy /y "target\target_windows\plugins\plugin-desktoppet\release\plugin_desktoppet.dll" "bin\bin_windows\plugins\" >nul 2>&1
+    set /a COPIED+=1
+) else (
+    if "%SKIP_PLUGIN%"=="0" echo   WARN plugin_desktoppet.dll not found in build output ^(desktop pet plugin unavailable^)
+)
+if exist "target\target_windows\plugins\plugin-desktoppet\release\desktop_pet.dll" (
+    copy /y "target\target_windows\plugins\plugin-desktoppet\release\desktop_pet.dll" "bin\bin_windows\plugins\" >nul 2>&1
+    set /a COPIED+=1
+) else (
+    if "%SKIP_PLUGIN%"=="0" echo   WARN desktop_pet.dll not found in build output ^(pet UI unavailable -- pet process will refuse to start^)
 )
 
 REM Copy test-tools binaries to bin\bin_windows\tests\

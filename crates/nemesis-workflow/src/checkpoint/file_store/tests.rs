@@ -391,6 +391,114 @@ async fn sweep_checkpoint_dirs_missing_checkpoints_root_is_zero() {
 }
 
 // ---------------------------------------------------------------------------
+// BUG-20261223-043 回归锁：枚举不可信 fail-closed。std ReadDir 两平台均无
+// 真 OS 确定性中途失败触发形态（Windows FindNextFileW 失败=迭代器自毁、
+// Unix readdir null + errno≠0 恰一次 Some(Err)）——逐项 Err 臂经故障拼接
+// 条目流注入。破坏面（修复前形态）：内层清单读失败/截断 → `latest=None`
+// → 目录 mtime 闸 → `terminal=false` 挂起执行的 checkpoint 目录被误删。
+// ---------------------------------------------------------------------------
+
+/// 真目录清单 + 指定序位拼入中途 Err（按文件名排序后注入，序位确定；
+/// `None` = 不注入，健康对照）。
+fn entries_with_fault_at(
+    dir: &std::path::Path,
+    fault_index: Option<usize>,
+) -> Vec<std::io::Result<std::fs::DirEntry>> {
+    let mut entries: Vec<std::io::Result<std::fs::DirEntry>> = std::fs::read_dir(dir)
+        .expect("fixture dir must be listable")
+        .map(|e| e.map_err(|e| std::io::Error::new(e.kind(), e.to_string())))
+        .collect();
+    entries.sort_by_key(|e| match e {
+        Ok(en) => en.file_name(),
+        Err(_) => std::ffi::OsString::new(),
+    });
+    if let Some(idx) = fault_index {
+        assert!(idx <= entries.len(), "fault index out of range");
+        entries.insert(
+            idx,
+            Err(std::io::Error::other("injected mid-iteration fault")),
+        );
+    }
+    entries
+}
+
+/// 内层注入核：执行目录枚举中途 Err = Err 上抛（不再落 `latest=None`
+/// mtime 闸误删活 checkpoint 目录）。
+#[test]
+fn latest_checkpoint_in_entries_faults_on_mid_iteration_error() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("exec_x");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cp = make_checkpoint("exec_x", "cp_wait", 0);
+    cp.terminal = false;
+    std::fs::write(dir.join("cp_wait.json"), serde_json::to_vec(&cp).unwrap()).unwrap();
+    std::fs::write(dir.join("cp_old.json"), b"not json").unwrap();
+
+    let stream = entries_with_fault_at(&dir, Some(1));
+    let result = super::latest_checkpoint_in_entries(stream.into_iter());
+    assert!(
+        result.is_err(),
+        "枚举不可信必须 Err 上抛（fail-closed），不得落 None mtime 闸"
+    );
+}
+
+/// 内层注入核健康对照：可信完整清单正常返回最新 checkpoint（重构不破坏
+/// 健康路径）。
+#[test]
+fn latest_checkpoint_in_entries_healthy_returns_latest() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("exec_x");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut newer = make_checkpoint("exec_x", "cp_new", 10);
+    newer.terminal = true;
+    std::fs::write(dir.join("cp_new.json"), serde_json::to_vec(&newer).unwrap()).unwrap();
+    let older = make_checkpoint("exec_x", "cp_old", -10);
+    std::fs::write(dir.join("cp_old.json"), serde_json::to_vec(&older).unwrap()).unwrap();
+
+    let stream = entries_with_fault_at(&dir, None); // 不注入（健康对照）
+    let latest = super::latest_checkpoint_in_entries(stream.into_iter())
+        .expect("trusted listing must be Ok");
+    let (cp, ts) = latest.expect("two parseable checkpoints must yield Some");
+    assert_eq!(cp.id, "cp_new");
+    assert_eq!(ts, newer.saved_at);
+}
+
+/// 外层注入核：checkpoints 根枚举中途 Err = 按已枚举部分收尾（确定序下
+/// 故障位之后的目录不扫、故障位之前照常清扫），不 panic、不删未枚举面。
+#[tokio::test]
+async fn sweep_outer_mid_iteration_fault_continues_with_enumerated_prefix() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let store = FileCheckpointStore::new(root).unwrap();
+    // 故障序位 1 之前：exec_a（终态超龄）应被扫；之后：exec_b（挂起）/
+    // exec_c（垃圾 mtime 闸目录）不进本轮。
+    let mut done = make_checkpoint("exec_a", "cp_term", -(60 * 24 * 3600));
+    done.terminal = true;
+    store.save(done).await.unwrap();
+    store
+        .save(make_checkpoint("exec_b", "cp_wait", -(60 * 24 * 3600)))
+        .await
+        .unwrap();
+    let corrupt_dir = root.join("checkpoints").join("exec_c");
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    std::fs::write(corrupt_dir.join("bad.json"), b"not json").unwrap();
+
+    let stream = entries_with_fault_at(&root.join("checkpoints"), Some(1));
+    let removed = super::sweep_stale_checkpoint_dirs_in(
+        stream.into_iter(),
+        std::time::SystemTime::now(),
+        std::time::Duration::ZERO,
+    );
+    assert_eq!(removed, 1, "仅故障位之前已枚举的 exec_a 被清扫");
+    assert!(!root.join("checkpoints").join("exec_a").exists());
+    assert!(root.join("checkpoints").join("exec_b").exists());
+    assert!(
+        corrupt_dir.exists(),
+        "故障位之后的目录不进本轮（漏扫下轮重扫）"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // BUG-20261113-157 回归锁：saved_at 等值时 tie-break 确定性。
 // 旧实现 latest() 等值保留 read_dir 先枚举到的（NTFS/ext4 枚举序是平台
 // 实现细节）、list() sort_by_key 等值序随枚举漂移。修复后两处都以

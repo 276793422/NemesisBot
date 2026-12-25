@@ -2605,10 +2605,48 @@ pub(crate) fn format_exec_ledger_section(exec: &[String]) -> Option<String> {
     Some(out.trim_end().to_string())
 }
 
+/// 剥离模型产出里照抄的台账节（BUG-20261223-034）。
+///
+/// UPDATE 请求把上一版摘要原文嵌进指令（2026-12-23 减法手术后指令不再
+/// 携带当前台账块），上一版摘要尾部的旧台账节随 prev 进入模型视野；
+/// 模型照抄旧节时，旧的「摘要已含标题则不追加」守卫会挡掉宿主追加的
+/// 当前台账 → 持久化台账系统性陈旧（缺最新覆盖段的文件/命令操作，且
+/// 每次迭代都重复缺）。宿主侧对模型产出的台账节一律不信任：先剥离，
+/// 再无条件追加宿主对完整前缀重算的当前台账。
+///
+/// 节边界：起始行 = 行首 Markdown 标题词等于文件/命令台账标题词（`#`
+/// 前缀层数与首尾空白不敏感）；终止 = 下一个任意标题行或文本结尾。标题
+/// 词从 [`FILE_LEDGER_HEADING`]/[`EXEC_LEDGER_HEADING`] 派生，不另立
+/// 字面量（单一真相源）。
+fn strip_ledger_sections(text: &str) -> String {
+    let file_word = FILE_LEDGER_HEADING.trim_start_matches('#').trim();
+    let exec_word = EXEC_LEDGER_HEADING.trim_start_matches('#').trim();
+    let is_ledger_heading =
+        |l: &str| matches!(line_heading(l), Some(h) if h == file_word || h == exec_word);
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_ledger = false;
+    for line in text.lines() {
+        if is_ledger_heading(line) {
+            in_ledger = true;
+            continue;
+        }
+        if in_ledger {
+            if line_heading(line).is_some() {
+                in_ledger = false; // 下一节开始，本行保留
+            } else {
+                continue; // 台账节内部行，剥掉
+            }
+        }
+        kept.push(line);
+    }
+    kept.join("\n").trim_end().to_string()
+}
+
 /// 收尾：schema 解析（失败回退自由文本原样，绝不炸）、超宽消息省略注记、
-/// 降级裁剪舍弃最旧轮的注记、两类台账节宿主确定性追加（「压缩后摘要
-/// 含台账节」不依赖模型自觉；摘要已含对应标题则不重复；文件台账在前、
-/// 命令台账在后）。空回复原样返回空——调用方的
+/// 降级裁剪舍弃最旧轮的注记、模型照抄的台账节剥离（BUG-20261223-034）+
+/// 两类台账节宿主确定性追加（「压缩后摘要含当前台账节」不依赖模型自觉；
+/// 台账对完整前缀重算，恒为最新；文件台账在前、命令台账在后；空台账节
+/// 自然缺席）。空回复原样返回空——调用方的
 /// `filter(|s| !s.is_empty())` 仍把它折叠回 None（契约不变）。
 ///
 /// `dropped_oldest`：降级裁剪因预算不足整条舍弃的最旧轮数（0 = 无）。
@@ -2622,7 +2660,8 @@ pub(crate) fn finalize_summary_text(
     omitted: bool,
     dropped_oldest: usize,
 ) -> String {
-    let mut text = parse_structured_summary(reply).unwrap_or_else(|| reply.trim().to_string());
+    let parsed = parse_structured_summary(reply).unwrap_or_else(|| reply.trim().to_string());
+    let mut text = strip_ledger_sections(&parsed);
     if omitted && !text.is_empty() {
         text.push_str(
             "\n[Note: Some oversized messages were omitted from this summary for efficiency.]",
@@ -2633,19 +2672,13 @@ pub(crate) fn finalize_summary_text(
             "\n[Note: The oldest {dropped_oldest} messages were left out of this summary to fit the context window; this summary does not cover them. The full transcript is still in the session history.]"
         ));
     }
-    if !ledger.is_empty()
-        && !text.contains(FILE_LEDGER_HEADING)
-        && let Some(section) = format_file_ledger_section(ledger)
-    {
+    if let Some(section) = format_file_ledger_section(ledger) {
         if !text.is_empty() {
             text.push_str("\n\n");
         }
         text.push_str(&section);
     }
-    if !exec.is_empty()
-        && !text.contains(EXEC_LEDGER_HEADING)
-        && let Some(section) = format_exec_ledger_section(exec)
-    {
+    if let Some(section) = format_exec_ledger_section(exec) {
         if !text.is_empty() {
             text.push_str("\n\n");
         }

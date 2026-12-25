@@ -591,12 +591,21 @@ pub fn scan_git_dangerous_forms(target: &str) -> Vec<&'static str> {
 /// --force)`）、不透明包装器（`time -c git push --force`）都落本出口，
 /// 此前在 `exec_unknown_policy=allow` 下全部静默放行。
 ///
-/// 校验面只收 **git 族 + 危险 env 键**：git 形态判定是「子命令 + 旗标」
+/// 校验面收 **git 族 + 危险 env 键 + 动态展开形态（BUG-20261223-036，
+/// [`dynamic_expansion_exit_hit`]）**：git 形态判定是「子命令 + 旗标」
 /// 精确 token 组合、命令词任意位置可判；rm/taskkill/docker 族是通用
 /// 旗标、脱离命令头无法可靠判定，且 `taskkill /F`/`docker rm -f` 在本
-/// 出口本就是静默姿态——是否改写属策略项，不在本闸擅自变更。命令
-/// 替换不在出口校验（无规则约束的命令本就无「规则语义」可被替换体
-/// 绕过）。
+/// 出口本就是静默姿态——是否改写属策略项，不在本闸擅自变更。
+///
+/// 动态展开臂（2026-12-23）：拼接融合族（`r$(x)m` → `rm`、`${x:-rm}`
+/// 缺省词、`$*rm` 特殊参数、`zzz=rm; $zzz` 顺序赋值）静态文本不含
+/// 黑名单命令词 → 内容型 ask 规则打不中 → 落本出口静默执行。旧版
+/// 「命令替换不在出口校验（无规则约束的命令本就无规则语义可被绕过）」
+/// 的注记被 036 推翻——内容型 ask 规则正是被绕的「规则语义」，出厂
+/// `exec_unknown_policy=allow` 姿态下出厂 ask 规则整族被降级为静默
+/// 执行。出口面位置感知（融合/命令词/赋值值/特殊参数收，独立论元
+/// 展开体 `echo $(date)` 不收）；自动放行臂用严格面
+/// [`has_dynamic_expansion`]。
 ///
 /// `via` = 出口名（审计/预览标注用，如 `exec_unknown_policy=allow`）。
 /// 返回 `(policy_rule, reason)`；`None` = 出口照常放行。
@@ -618,6 +627,14 @@ pub fn no_rule_allow_exit_hit(target: &str, via: &str) -> Option<(&'static str, 
             format!(
                 "sensitive env_hit={} on no-rule allow exit ({via}) (env 赋值注入执行面，需要重新确认)",
                 env_keys.join(",")
+            ),
+        ));
+    }
+    if let Some(families) = dynamic_expansion_exit_hit_deep(target) {
+        return Some((
+            "dynamic_expansion",
+            format!(
+                "dyn_expansion_hit={families} on no-rule allow exit ({via}) (展开后命令词静态不可判，需要人工确认)"
             ),
         ));
     }
@@ -1940,10 +1957,351 @@ fn git_exec_forms(rest: &[&str], scan: &GitGlobalScan<'_>) -> Vec<&'static str> 
 /// 同构的二次校验）；规则 pattern 本身含替换形态 = 显式放行动态构造，
 /// 消费侧豁免。deny/ask 桶与会话 allow-all / 免打扰开关不受本闸约束
 /// （前者无需，后者是显式无人值守意志，B26 同款裁决）。
+///
+/// BUG-20261223-036 注记：本函数保留替换面（`$(`/反引号）原始语义
+/// （substitution_tests 钉死）；自动放行臂已切换到超集
+/// [`has_dynamic_expansion`]（拼接/展开族），勿再以本函数作放行判定。
 pub fn has_command_substitution(target: &str) -> bool {
     crate::command_arity::command_segments(target)
         .iter()
         .any(|seg| seg.contains("$(") || seg.contains('`'))
+}
+
+// ---------------------------------------------------------------------------
+// 动态展开形态探测族（BUG-20261223-036，2026-12-23）：拼接融合让静态
+// 文本不含黑名单命令词（`r$(x)m` → `rm`、`${x:-rm}` 缺省词、`$*rm`
+// 特殊参数、`zzz=rm; $zzz` 顺序赋值），内容型 ask 规则打不中 → 落无
+// 规则 allow 出口静默执行真 shell 展开结果。全部形态 sh -c 实机实证
+// （R6522 探针批）。两层探测面刻意分档：
+// - 严格面 [`has_dynamic_expansion`]：任何位置命中——自动放行路径
+//   （allow 规则臂 / 审批记忆臂 / CLI 预览）零动态；
+// - 出口面 [`dynamic_expansion_exit_hit`]：位置感知——融合/命令词/
+//   赋值值/特殊参数收，独立论元展开体（`echo $(date)`）不收（零误伤
+//   面，工厂良性钉 `echo $(date)` 依赖此界）。
+// ---------------------------------------------------------------------------
+
+/// sigil 词表共享字节扫描（严格面 / pattern 豁免共用）：`$(`、反引号、
+/// `${`、`$'`、`$*`、`$@`、`$!`、`$1`-`$9`。**刻意不收**（sh 实机融合
+/// 安全）：`$?`/`$$`/`$#`（展开纯数字，融合词数字前缀撞不上命令词）、
+/// `$0`（shell 名）、`$-`（旗标串，实机 = "hBc"）、裸 `$名字`（POSIX
+/// 最大吞吃把后缀字母吸进变量名——`r$zzzm` 实机 = `r` 非融合；融合只
+/// 发生在赋值喂值形态，由 B5 臂收）、`$"…"`（locale 引号字面量）。
+fn text_has_dynamic_sigil(text: &str) -> bool {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    while i < n {
+        match b[i] {
+            b'`' => return true,
+            b'$' => match b.get(i + 1) {
+                Some(b'(') | Some(b'{') | Some(b'\'') => return true,
+                Some(b'*' | b'@' | b'!') => return true,
+                Some(c) if c.is_ascii_digit() && *c != b'0' => return true,
+                _ => {}
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// P1-4 严格面超集（BUG-20261223-036）：动态展开形态存在性探测——
+/// [`has_command_substitution`]（保留 `$(`/反引号原始替换语义）的超集，
+/// 追加：`${…}`（未设变量融合 `r${zzz}m` 实机 = `rm`；算子缺省词
+/// `${x:-rm}` 实机 = `xrmy`）、`$'…'`（ANSI-C 转义解码字面词）、
+/// `$*`/`$@`/`$!`（无参上下文展开为空，`$*rm` 实机 = `rm`）、`$1`-
+/// `$9`（位置参数只吃一位，`$1rm` 实机 = `rm`）、顺序赋值+引用
+/// （`zzz=rm; $zzz` 实机执行赋值词——赋值使「未设展开为空」前提失效）。
+///
+/// 消费点：auditor 自动放行两臂（allow 规则遍 / 审批记忆 auto_by_rule）
+/// 与 `security rules test` 预览——命中即不放行降级人工卡；规则 pattern
+/// 本身含 sigil = 显式意志豁免（[`pattern_has_dynamic_sigil`]）。
+pub fn has_dynamic_expansion(target: &str) -> bool {
+    text_has_dynamic_sigil(target) || sequenced_assignment_feeds_reference(target)
+}
+
+/// 规则 pattern 显式含动态展开形态判定（豁免臂单一真相源）：pattern
+/// 本身带 sigil = 用户显式放行动态构造（BUG-20261118-094 同款语义）。
+/// pattern 是匹配形状，不做顺序赋值，不查 B5。
+pub fn pattern_has_dynamic_sigil(pattern: &str) -> bool {
+    text_has_dynamic_sigil(pattern)
+}
+
+/// B5 顺序赋值+引用（BUG-20261223-036）：`zzz=rm; $zzz -rf .`——赋值
+/// 使「未设变量展开为空、融合保前缀」的静态前提失效，任何**后置**
+/// 引用的展开值静态不可判。自引用（`PATH=x:$PATH cmd`）从严同拦
+/// （赋值值本身含引用，展开链不可静态求值）。引用先于赋值
+/// （`echo $zzz; zzz=1`）不拦——sh 取赋值前旧值，静态前提成立。
+fn sequenced_assignment_feeds_reference(target: &str) -> bool {
+    let mut assigned: Vec<String> = Vec::new();
+    for seg in crate::command_arity::command_segments(target) {
+        for tok in seg.split_whitespace() {
+            if let Some(name) = assignment_name(tok) {
+                assigned.push(name.to_string());
+            }
+            if assigned.iter().any(|name| token_references_name(tok, name)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 赋值 token 的变量名：`^[A-Za-z_][A-Za-z0-9_]*=`。
+fn assignment_name(tok: &str) -> Option<&str> {
+    let b = tok.as_bytes();
+    if b.is_empty() || !(b[0].is_ascii_alphabetic() || b[0] == b'_') {
+        return None;
+    }
+    let mut end = 1;
+    while end < b.len() && is_ident_byte(b[end]) {
+        end += 1;
+    }
+    if end < b.len() && b[end] == b'=' {
+        Some(&tok[..end])
+    } else {
+        None
+    }
+}
+
+/// token 是否以边界完整形态引用 `$name`（裸形态两侧非标识符字符，
+/// `$zebra` 不吃 `z=1` 的 `z`；`${name}` 精确子串）。
+fn token_references_name(tok: &str, name: &str) -> bool {
+    if tok.contains(&format!("${{{name}}}")) {
+        return true;
+    }
+    let needle = format!("${name}");
+    let b = tok.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = tok[from..].find(&needle) {
+        let abs = from + pos;
+        let after = abs + needle.len();
+        let before_ok = abs == 0 || !is_ident_byte(b[abs - 1]);
+        let after_ok = after == b.len() || !is_ident_byte(b[after]);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = abs + 1;
+    }
+    false
+}
+
+fn is_ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// 融合前侧字符：标识符字符或旗标连字符（`rm -$(x)rf` 的 `-` 侧融合
+/// 能把 `rm -r*` ask 规则的旗标拼出来）。
+fn is_fusable_byte(c: u8) -> bool {
+    is_ident_byte(c) || c == b'-'
+}
+
+/// token 开头即 sigil 形态（命令词位判定）。
+fn token_starts_with_dynamic_sigil(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    match b.first() {
+        Some(b'`') => true,
+        Some(b'$') => match b.get(1) {
+            Some(b'(') | Some(b'{') | Some(b'\'') => true,
+            Some(b'*' | b'@' | b'!') => true,
+            Some(c) if c.is_ascii_digit() && *c != b'0' => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// 出口面位置分类（BUG-20261223-036）：命中返回族标签串，None = 照常。
+/// - 特殊/位置参数（`$*` `$@` `$!` `$1-9`）任何位置命中——展开值是
+///   参数/后台 PID 等动态量，天然非静态；
+/// - `$'`（ANSI-C）任何位置命中（转义解码后的字面词静态扫描不可见）；
+/// - `$(`/反引号/`${` 按位置：**融合**（前贴标识符/连字符，或组后贴
+///   标识符/连字符）、**命令词**（段首非赋值 token 以 sigil 开头）、
+///   **赋值/选项值**（前贴 `=`，展开发生在求值时）；独立论元展开体
+///   不命中。
+fn dynamic_expansion_exit_hit(target: &str) -> Option<String> {
+    let mut families: Vec<String> = Vec::new();
+    if sequenced_assignment_feeds_reference(target) {
+        families.push("b5".to_string());
+    }
+    let b = target.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    while i < n {
+        if b[i] == b'$' {
+            match b.get(i + 1) {
+                Some(c) if matches!(c, b'*' | b'@' | b'!') => {
+                    families.push(format!("special:{}", *c as char));
+                }
+                Some(c) if c.is_ascii_digit() && *c != b'0' => {
+                    families.push(format!("positional:{}", *c as char));
+                }
+                Some(b'\'') => families.push("ansi_c".to_string()),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    for seg in crate::command_arity::command_segments(target) {
+        let sb = seg.as_bytes();
+        let sn = sb.len();
+        // 命令词位（BUG-20261225-017）：与 scan_units 同一判定核心——
+        // analysis_tokens 归一分词 + transparent_start 剥透明前缀（前导
+        // 赋值 + 透传包装器 env/nice/nohup/time/command/exec/call）。旧
+        // 实现只剥前导赋值：`env X=1 $(echo rm) -rf .` 头停在包装器名，
+        // 展开组落在「论元位」不触发任何族 → 出口放行 → shell 展开
+        // 后真实命令词才现形（出厂 exec_unknown_policy=allow 姿态下
+        // 静默执行）。归一化顺带剥引号——`"$(cmd)"` 旧裸分词同样打不中。
+        let tokens = crate::command_arity::analysis_tokens(&seg);
+        let (start, opaque) = crate::command_arity::transparent_start(&tokens);
+        // 提权段保守规则：sudo/doas 刻意不在 PASS_THROUGH_WRAPPERS（内存
+        // 规则语义），且其选项值边界（`-u root` 带值 vs `-n` 不带）无
+        // 可靠静态文法——头解析猜错方向 = 静默放行，故提权段任何位置
+        // 出现动态展开组（token 头 sigil）即出口命中（多一次人工确认
+        // = 安全方向）。不透明段头归上游 auditor 不透明闸所有（先于
+        // no-rule 出口触发），此处不深剥。
+        let head = tokens.get(start).map(String::as_str);
+        let privileged = matches!(head, Some("sudo") | Some("doas"));
+        if !opaque && privileged {
+            if tokens.iter().any(|t| token_starts_with_dynamic_sigil(t)) {
+                families.push("command_word".to_string());
+            }
+        } else if !opaque
+            && let Some(w) = head
+            && token_starts_with_dynamic_sigil(w)
+        {
+            families.push("command_word".to_string());
+        }
+        // 融合 / 赋值值位。
+        let mut j = 0;
+        while j < sn {
+            let (is_sigil, group_end) = match sb[j] {
+                b'`' => {
+                    let close = (j + 1..sn).find(|&k| sb[k] == b'`').map_or(sn, |k| k + 1);
+                    (true, close)
+                }
+                b'$' => match sb.get(j + 1) {
+                    Some(b'{') => (
+                        true,
+                        (j + 2..sn).find(|&k| sb[k] == b'}').map_or(sn, |k| k + 1),
+                    ),
+                    Some(b'(') => (
+                        true,
+                        (j + 2..sn).find(|&k| sb[k] == b')').map_or(sn, |k| k + 1),
+                    ),
+                    _ => (false, j + 1),
+                },
+                _ => (false, j + 1),
+            };
+            if is_sigil {
+                let before = if j == 0 { None } else { Some(sb[j - 1]) };
+                let after = if group_end < sn {
+                    Some(sb[group_end])
+                } else {
+                    None
+                };
+                let fused = before.is_some_and(is_fusable_byte)
+                    || after.is_some_and(|c| is_ident_byte(c) || c == b'-');
+                let assign_value = before == Some(b'=');
+                if fused {
+                    families.push("fused".to_string());
+                } else if assign_value {
+                    families.push("assign_value".to_string());
+                }
+            }
+            j = group_end.max(j + 1);
+        }
+        if families.len() >= 8 {
+            break;
+        }
+    }
+    if families.is_empty() {
+        None
+    } else {
+        families.sort();
+        families.dedup();
+        Some(families.join(","))
+    }
+}
+
+/// 出口面动态展开判定——解释器载荷递归版（BUG-20261225-017）：顶层判定
+/// 之外，对 `bash -c`/`python -c`/`node -e` 等载荷文本逐层递归同一出口
+/// 面判定（[`extract_interpreter_payloads`] 文档约定的「调用方重复调用
+/// 实现递归」；载荷深度有界 4 层防构造嵌套 + visited 去重）。顶层形态
+/// `nohup bash -c "$(echo rm) -rf ."` 的展开组落在 -c 载荷内部——顶层
+/// 任何位置族判定都打不中，只有载荷文本里的命令词位判定能现形；良性
+/// carve-out（`bash -c "echo $(date)"`）同规则继承（载荷内命令词 echo
+/// 静态可判 → None）。顶层用原文（`command_segments` 引号感知切段语义
+/// 依赖原始引号，归一化剥引号会把引内 `&&` 切开造成误报）；载荷递归用
+/// 归一化形态（[`extract_interpreter_payloads`] 合同要求）。
+fn dynamic_expansion_exit_hit_deep(target: &str) -> Option<String> {
+    if let Some(f) = dynamic_expansion_exit_hit(target) {
+        return Some(f);
+    }
+    // 嵌套引号的 `\"` 转义经 normalize 剥引号后残留 `\`（`\$(echo` 头
+    // 字节打不中 sigil 判定）——加验去反斜杠变体。shell 语义 `\x` =
+    // 字面 x，去转义只会把「字面量误判成展开」不会反向漏收（出口面多
+    // 一次人工确认 = 安全方向）；只清引号转义类（$ ` " '），`\n`/`\t`
+    // 与 Windows 路径反斜杠不动。
+    let norm = normalize_exec_command(target);
+    let unescaped = unescape_shell_backslashes(&norm);
+    let mut seen = std::collections::HashSet::new();
+    let mut frontier = if unescaped == norm {
+        vec![norm]
+    } else {
+        vec![norm, unescaped]
+    };
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for text in &frontier {
+            if !seen.insert(text.clone()) {
+                continue;
+            }
+            if let Some(f) = dynamic_expansion_exit_hit(text) {
+                return Some(f);
+            }
+            for p in extract_interpreter_payloads(text) {
+                if let Some(f) = dynamic_expansion_exit_hit(&p) {
+                    return Some(f);
+                }
+                let p_un = unescape_shell_backslashes(&p);
+                if p_un != p {
+                    if let Some(f) = dynamic_expansion_exit_hit(&p_un) {
+                        return Some(f);
+                    }
+                    next.push(p_un);
+                } else {
+                    next.push(p);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    None
+}
+
+/// 载荷递归专用的引号转义清除（只清 `$`/反引号/双单引号前的 `\`）。
+fn unescape_shell_backslashes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek() {
+                Some(n @ ('$' | '`' | '"' | '\'')) => {
+                    out.push(*n);
+                    chars.next();
+                }
+                _ => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Check if a domain matches a pattern.
@@ -2047,6 +2405,8 @@ mod cache_tests;
 mod cov_tests;
 #[cfg(test)]
 mod dangerous_flag_tests;
+#[cfg(test)]
+mod dynamic_expansion_tests;
 #[cfg(test)]
 mod env_prefix_tests;
 #[cfg(test)]

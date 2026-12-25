@@ -176,7 +176,11 @@ fn read_file_from_tree_error_faces() {
 
 /// hybrid_restore 失败面（语义）：写入目标在盘上是目录 → **进 failures**
 /// （旧形态静默吞掉——rewind 据此零推进）；待删文件不存在 = 快照语义已
-/// 达成（不计失败）；`..` 路径 safe_path 拒绝（不进任何 vec）。
+/// 达成（不计失败）。BUG-20261224-011：`..` 形态不再一刀切 safe_path 拒——
+/// 可解析形态按实际落点还原（正向锁见 s9_tests
+/// dotdot_declared_path_baseline_captured_and_restorable）；保守拒臂（解析
+/// 仍含 `..`：悬空符号链接尾部 / pop 过盘根）可靠构造需符号链接特权，
+/// 不在本套件覆盖（记录为观察）。
 #[tokio::test]
 async fn hybrid_restore_failures_are_honest() {
     let (_d, root) = git_root();
@@ -187,7 +191,6 @@ async fn hybrid_restore_failures_are_honest() {
         .hybrid_restore(vec![
             ("sub".to_string(), Some("blocked".to_string())), // 目录 → 写失败
             ("ghost.txt".to_string(), None),                  // 不存在 → 语义已达成
-            ("../escape.txt".to_string(), Some("x".to_string())), // safe_path 拒
         ])
         .await;
     assert!(report.written.is_empty(), "w: {:?}", report.written);

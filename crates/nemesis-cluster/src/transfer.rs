@@ -296,7 +296,13 @@ pub struct TransferPullReply {
     /// queued = worker 已（重新）入队并触发推送；dead/over_limit = 条目
     /// 停车（不会被推送循环拾取—— 诚实态词，master 落
     /// no_archive_seen 停拉，手动重放后由收件箱重灌腿恢复）；no_archive =
-    /// worker 本地无该任务执行记录（诚实回答，master 侧记缺失）。
+    /// worker 本地无该任务执行记录（诚实回答，master 侧记缺失）；
+    /// assembling = 瞬态观望态（master **不记**缺失，下轮 sweep 重拉）——
+    /// 两种来源：① 装配未完（baseline sidecar + `.assembling-*` 标记，
+    /// 此刻重推只会送出无变更集的执行记录）；② 执行记录目录枚举不可信
+    /// （打开失败/中途 Err，BUG-20261223-045——不可答 no_archive：残缺
+    /// 清单 ≠ 无档，答 no_archive 会让 master 停拉固化粘滞；也不得新造
+    /// 未知态词——落入 master 缺省臂同样停拉）。
     pub status: String,
 }
 
@@ -328,7 +334,23 @@ pub fn collect_dir_files(root: &Path) -> Result<Vec<TransferFileEntry>, String> 
 
 fn walk(root: &Path, dir: &Path, out: &mut Vec<TransferFileEntry>) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("读目录 {}: {e}", dir.display()))?;
-    for entry in entries.flatten() {
+    walk_in(entries, root, dir, out)
+}
+
+/// 条目流注入核（BUG-20261223-045 回归锁经故障拼接——std ReadDir 两平台
+/// 均无真 OS 确定性中途失败触发形态）。递归下钻仍走真实 [`walk`]。
+fn walk_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<TransferFileEntry>,
+) -> Result<(), String> {
+    // BUG-20261223-045：`.flatten()` 吞中途 Err = 残缺清单照常成档——载荷
+    // 缺文件但 collect_dir_files 照报完整。与 read_dir 打开失败同哲学：诚实
+    // Err 上抛，不产半档。
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("枚举中断 {}：{e}——清单不可信，收集诚实失败", dir.display()))?;
         let path = entry.path();
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
@@ -597,17 +619,57 @@ impl TransferSink {
     /// 摘除 dedup 索引条目并持久化（begin 侧去重闸本就要求实体在场，
     /// 实体已摘的条目是死重量；键=原始 task_id、目录名=消毒后形态，
     /// 按消毒映射对账）。`.staging`/`.done`/`.dedup.json` 等隐藏条目与
-    /// 非目录条目不碰。返回清除数。
+    /// 非目录条目不碰——唯一例外：根层 `.tmp-` 前缀原子写孤儿按固定宽限
+    /// 清扫（BUG-20261223-037，见循环内注释）。返回清除数（任务目录 +
+    /// 超龄孤儿）。
     pub fn sweep_stale_landed(&self, max_age: std::time::Duration) -> usize {
         let Ok(entries) = std::fs::read_dir(&self.inbox_root) else {
             return 0;
         };
         let now = std::time::SystemTime::now();
+        // tmp 孤儿臂固定宽限，checked 算术（BUG-20261124-047 同款防御）。
+        let tmp_cutoff =
+            std::time::SystemTime::now().checked_sub(nemesis_utils::ATOMIC_TMP_ORPHAN_GRACE);
         let mut swept_names: Vec<String> = Vec::new();
+        let mut tmp_orphans_removed = 0usize;
         for entry in entries.flatten() {
+            let path = entry.path();
+            // BUG-20261223-037：inbox 根层 `.tmp-` 原子写孤儿清扫。
+            // `.dedup.json` 经 write_file_atomic 落盘，崩溃/断电留在
+            // create↔rename 窗口的孤儿此前落进下方「隐藏条目与非目录条目
+            // 不碰」的跳过臂永不清扫。固定 1h 保守宽限（与 max_age 无关，
+            // ZERO「清全部」也绝不误删在写临时文件）；超龄韧性删除，失败
+            // warn-and-continue；元数据读不到按新鲜处理。任务目录内的孤儿
+            // 随目录生命周期死，无需文件级处理。
+            let is_tmp_orphan = entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(nemesis_utils::ATOMIC_TMP_PREFIX)
+                && path.is_file();
+            if is_tmp_orphan {
+                let stale = tmp_cutoff.is_some_and(|c| {
+                    entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .map(|modified| modified < c)
+                        .unwrap_or(false)
+                });
+                if stale {
+                    if crate::fsutil::remove_file_resilient(&path) {
+                        tmp_orphans_removed += 1;
+                    } else {
+                        tracing::warn!(
+                            path = %path.display(),
+                            "[Transfer] failed to delete stale tmp orphan（下轮 sweep 重试）"
+                        );
+                    }
+                }
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
-            // 隐藏抽屉（.staging/.done）、去重索引文件、非目录条目不碰。
-            if name.starts_with('.') || !entry.path().is_dir() {
+            // 隐藏抽屉（.staging/.done）、去重索引文件、非目录条目不碰
+            //（`.tmp-` 前缀文件已在上臂按宽限闸处置）。
+            if name.starts_with('.') || !path.is_dir() {
                 continue;
             }
             // 无 mtime / 未来时间戳（时钟偏斜）= 保守视为新鲜，跳过。
@@ -630,14 +692,15 @@ impl TransferSink {
             }
         }
         if swept_names.is_empty() {
-            return 0;
+            // 只有孤儿被清：无需 dedup 同步（孤儿不携带任务身份）。
+            return tmp_orphans_removed;
         }
         {
             let mut dedup = self.dedup.write();
             dedup.retain(|k, _| !swept_names.contains(&crate::fsutil::safe_task_file_name(k)));
         }
         save_dedup(&self.inbox_root, &self.dedup.read());
-        swept_names.len()
+        swept_names.len() + tmp_orphans_removed
     }
 
     /// 幂等重放回执 `.done/<transfer_id>.json` 按龄清扫（横扫六轮，

@@ -501,6 +501,10 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
     if cfg.channels.email.enabled {
         enabled_channels.push("email".to_string());
     }
+    #[cfg(feature = "channels-desktoppet")]
+    if cfg.channels.desktoppet.enabled {
+        enabled_channels.push("desktoppet".to_string());
+    }
 
     // BUG-20261119-194：manager Arc 出块载体——块内装配完成后 move 进
     // WebWiring.channel_manager（start_all 推迟到 init_services Step 14b
@@ -1142,6 +1146,16 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
                         allow_from: cfg.channels.email.allow_from.clone(),
                     })
                 }
+            } else {
+                None
+            },
+            // 桌宠对话通道（2026-12-20）：端口文件路径直透（无凭据面；
+            // 空 = env > 临时目录默认，解析在通道侧与桌宠执行体同源）。
+            #[cfg(feature = "channels-desktoppet")] // nemesis-channels 侧 feature 名：desktoppet
+            desktoppet: if cfg.channels.desktoppet.enabled {
+                Some(nemesis_channels::desktoppet::DesktoppetConfig {
+                    port_file: cfg.channels.desktoppet.port_file.clone(),
+                })
             } else {
                 None
             },

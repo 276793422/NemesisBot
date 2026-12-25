@@ -591,7 +591,7 @@ fn bug_20261115_026_purge_bad_installer_clears_fragments() {
     std::fs::write(work.join("unpack").join("keep.txt"), b"k").expect("write");
     std::fs::write(work.join("unrelated.log"), b"u").expect("write");
 
-    let removed = purge_bad_installer(work, &installer);
+    let removed = purge_bad_installer(work, &installer).expect("purge ok");
     assert_eq!(removed, 5, "installer + 4 残件（实际 {removed}）");
     assert!(!installer.exists(), "坏安装包必须删除");
     for name in [
@@ -617,8 +617,55 @@ fn bug_20261115_026_purge_idempotent_on_missing_files() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let work = tmp.path();
     let installer = work.join("qemu-installer.bin"); // 从不存在
-    let removed = purge_bad_installer(work, &installer);
+    let removed = purge_bad_installer(work, &installer).expect("purge ok");
     assert_eq!(removed, 0, "空场清场 = 0 且不报错");
+}
+
+// ---：BUG-20261223-052 清场枚举不可信 = Err（截断清单照常报「已清场」
+//      = 调用方误信分片已净，续传复用残片重撞同一坏包现场）---
+
+/// 从真目录条目构造排序流，可在 `fault_index` 处注入中途 Err（None = 健康对照）。
+fn entries_with_fault_at(
+    dir: &std::path::Path,
+    fault_index: Option<usize>,
+) -> Vec<std::io::Result<std::fs::DirEntry>> {
+    let mut list: Vec<std::io::Result<std::fs::DirEntry>> = std::fs::read_dir(dir)
+        .expect("read_dir fixture")
+        .map(|e| e.map_err(|err| std::io::Error::new(err.kind(), err.to_string())))
+        .collect();
+    list.sort_by_key(|e| e.as_ref().map(|d| d.file_name()).ok());
+    if let Some(i) = fault_index {
+        list.insert(
+            i,
+            Err(std::io::Error::other("injected mid-iteration fault")),
+        );
+    }
+    list
+}
+
+#[test]
+fn purge_shards_in_fault_is_wholesale_error() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let work = tmp.path();
+    for name in ["qemu-installer.part0", "qemu-installer.part1", "other.log"] {
+        std::fs::write(work.join(name), b"x").expect("write fixture");
+    }
+    let prefix = "qemu-installer.";
+    // 健康对照：只清分片族，异名留存。
+    let removed =
+        purge_shards_in(entries_with_fault_at(work, None).into_iter(), prefix).expect("healthy");
+    assert_eq!(removed, 2);
+    assert!(work.join("other.log").exists(), "异名不误伤");
+
+    // 重建夹具 + 中途 Err：整体 Err，绝不能静默当「已清场」。
+    std::fs::write(work.join("qemu-installer.part0"), b"x").expect("rewrite frag");
+    std::fs::write(work.join("qemu-installer.part1"), b"x").expect("rewrite frag");
+    let err = purge_shards_in(entries_with_fault_at(work, Some(1)).into_iter(), prefix)
+        .expect_err("truncated listing must be Err");
+    assert!(
+        err.to_string().contains("清单不可信"),
+        "错误须明示清单不可信：{err}"
+    );
 }
 
 // ---：BUG-20261115-027 幂等闸齐套判据（img 缺席 = 半安装态非已就绪）---

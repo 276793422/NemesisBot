@@ -4059,6 +4059,91 @@ fn l02_memory_rule_explicit_substitution_pattern_auto_allows() {
     assert!(request_id.is_none(), "豁免臂不得产生审批卡");
 }
 
+#[test]
+fn l02_dynamic_expansion_families_behind_allow_rule_require_approval() {
+    // BUG-20261223-036：allow 规则臂二次校验从替换面（`$(`/反引号）
+    // 扩展到拼接/展开族——`${}` 融合与算子形态、特殊/位置参数、ANSI-C
+    // 转义、顺序赋值+引用。allow 规则匹配的字面文本经 shell 展开后
+    // 命令词可变（`echo r${zzz}m` 的实机融合语义），静态放行 = 洞。
+    let auditor = subst_auditor();
+    for (i, cmd) in [
+        "echo r${zzz}m",
+        "echo ${x:-rm}",
+        "echo $*rm",
+        "echo $1rm",
+        "echo $'\\x72m'",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (allowed, err, _) = auditor.request_permission(&exec_request(&format!("ldx{i}"), cmd));
+        assert!(
+            !allowed,
+            "展开族 `{cmd}` 不得被 allow 规则静默放行: {err:?}"
+        );
+        assert!(
+            err.as_ref()
+                .is_some_and(|e| e.contains("command substitution")),
+            "`{cmd}` reason 必须沿用 command substitution 字样: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn l02_allow_rule_explicit_expansion_pattern_exempt() {
+    // 豁免面同步扩展：pattern 显式含展开形态（`${`）= 用户显式放行
+    // 动态构造（BUG-20261118-094 镜像）。
+    let auditor = SecurityAuditor::new(AuditorConfig {
+        enabled: true,
+        default_action: "deny".to_string(),
+        ..Default::default()
+    });
+    auditor.set_rules(
+        OperationType::ProcessExec,
+        vec![SecurityRule {
+            pattern: "echo ${TARGET} *".to_string(),
+            action: "allow".to_string(),
+            comment: "explicit dynamic allow".to_string(),
+            ..Default::default()
+        }],
+    );
+    let (allowed, err, _) = auditor.request_permission(&exec_request("ldxe", "echo ${TARGET} x"));
+    assert!(
+        allowed,
+        "显式展开 pattern 必须放行（显式意志优先）: {err:?}"
+    );
+}
+
+#[test]
+fn l02_memory_rule_expansion_gate_e2e() {
+    // 记忆臂镜像：展开族命令必须拦下记忆规则自动放行（fall through
+    // 到人工卡）；无展开命令照常自动放行。
+    let auditor = ask_auditor();
+    let dir = tempfile::tempdir().unwrap();
+    let echo_rule = crate::approval_rules::ApprovalRule {
+        op: "process_exec".to_string(),
+        pattern: "echo *".to_string(),
+        action: "allow".to_string(),
+        created_at: "t".to_string(),
+        scope: None,
+    };
+    auditor.set_approval_rules(rules_hot(&dir, &[echo_rule]));
+
+    let (allowed, _, request_id) =
+        auditor.request_permission_tracked(&exec_request("ldxm0", "echo plain"), None);
+    assert!(allowed, "无展开由记忆规则自动放行");
+    assert!(request_id.is_none(), "自动放行不得产生审批卡");
+
+    let (allowed, err, _) =
+        auditor.request_permission_tracked(&exec_request("ldxm1", "echo ${x:-rm}"), None);
+    assert!(!allowed, "展开族必须拦下记忆规则自动放行: {err:?}");
+    assert!(
+        err.as_ref()
+            .is_some_and(|e| e.contains("approval required")),
+        "阻断后必须落到人工卡: {err:?}"
+    );
+}
+
 // audit.jsonl 追加的行原子性——`writeln!` 是正文与
 // "\n" 两次 write，append 模式下每片段独立定位 EOF，多线程安全判定并发
 // 落审计可把别人的行插进本行中间粘成一行；读端 `get_audit_log` 对 parse

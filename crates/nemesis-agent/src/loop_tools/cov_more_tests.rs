@@ -578,3 +578,25 @@ async fn drain_pipe_none_returns_empty() {
     let buf = super::drain_pipe(None::<tokio::io::Empty>).await;
     assert!(buf.is_empty());
 }
+
+/// BUG-20261224-010：空 old_text 无锚。`content.matches("")` 按字符边界计数
+/// （非空文件=chars+1 处），单处替换走 `replacen("", X, 1)` = 前插、
+/// replace_all 走 `content.replace("", X)` = 全位交错（文件损毁）。
+/// 级联层已有同判词（edit_replacers.rs「空/全空白 old 无锚可依」），
+/// exact 臂漏挂同款闸。
+#[test]
+fn apply_edit_to_content_rejects_empty_old_text() {
+    use super::apply_edit_to_content;
+    assert!(
+        apply_edit_to_content("abc", "", "X", false, "f.txt").is_err(),
+        "non-empty file + empty old must error (old code: prepends X)"
+    );
+    assert!(
+        apply_edit_to_content("abc", "", "X", true, "f.txt").is_err(),
+        "replace_all + empty old must error (old code: interleaves X between every char)"
+    );
+    assert!(
+        apply_edit_to_content("", "", "X", false, "f.txt").is_err(),
+        "empty file + empty old must error (old code: prepends X)"
+    );
+}

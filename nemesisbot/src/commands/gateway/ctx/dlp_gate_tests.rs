@@ -132,7 +132,10 @@ fn redaction_writes_audit_event() {
     let plugin = slot.get().unwrap().as_ref().unwrap();
     let chain = plugin.audit_chain().expect("audit chain enabled");
     assert!(chain.event_count() >= 1, "redaction event not recorded");
-    let last = chain.get_event((chain.event_count() - 1) as usize).unwrap();
+    let last = chain
+        .get_event((chain.event_count() - 1) as usize)
+        .expect("读尾事件")
+        .expect("尾事件存在");
     assert_eq!(last.operation, "dlp_outbound_redact");
     assert_eq!(last.decision, "redacted");
     assert_eq!(last.target, "telegram/42");
