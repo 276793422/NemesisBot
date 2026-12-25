@@ -16,8 +16,9 @@
 //!   快照捕获，restore_code_scoped 还原**上一版内容**而非删除文件。
 
 use super::Tool;
-use super::fs::{DeleteFileTool, EditFileTool, WriteFileTool};
+use super::fs::{DeleteDirTool, DeleteFileTool, EditFileTool, WriteFileTool};
 use crate::checkpoint::CheckpointStore;
+use crate::context::RequestContext;
 use crate::loop_tools::FileChangeKind;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -259,6 +260,192 @@ fn preview_delete_in_root_existing_is_delete() {
         matches!(fc.kind, FileChangeKind::Delete),
         "kind must stay Delete, got {:?}",
         fc.kind
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261225-008：delete_dir 声明面（递归删目录此前零 preview 声明——
+// JSON 快照形态下被删文件无基线，rewind 不可恢复 = 039 同害类）。
+// ---------------------------------------------------------------------------
+
+/// 目录内全部常规文件（含子目录递归）逐条声明 Delete。
+#[test]
+fn preview_delete_dir_declares_contained_files_as_delete() {
+    let root = temp_root("ddir");
+    let tool = DeleteDirTool::with_boundary(Arc::new(boundary(&root)));
+    fs::create_dir_all(root.join("sub/deep")).unwrap();
+    fs::write(root.join("sub/a.txt"), "1").unwrap();
+    fs::write(root.join("sub/deep/b.txt"), "2").unwrap();
+
+    let fcs = tool.preview_all(r#"{"path":"sub"}"#);
+    assert_eq!(fcs.len(), 2, "both regular files declared, got {:?}", fcs);
+    assert!(
+        fcs.iter().all(|f| matches!(f.kind, FileChangeKind::Delete)),
+        "kind must be Delete, got {:?}",
+        fcs
+    );
+    let paths = fcs
+        .iter()
+        .map(|f| f.path.replace('\\', "/"))
+        .collect::<Vec<_>>();
+    assert!(
+        paths.iter().any(|p| p.ends_with("sub/a.txt")),
+        "paths={paths:?}"
+    );
+    assert!(
+        paths.iter().any(|p| p.ends_with("sub/deep/b.txt")),
+        "paths={paths:?}"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// mirror execute 失败面（BUG-20261224-009 纪律）：不存在 / 普通文件 /
+/// 围栏外 → execute 必死，preview 空清单（必死的删除无基线）。
+#[test]
+fn preview_delete_dir_execute_doomed_faces_are_empty() {
+    let root = temp_root("ddire");
+    let tool = DeleteDirTool::with_boundary(Arc::new(boundary(&root)));
+    assert!(tool.preview_all(r#"{"path":"nope"}"#).is_empty());
+    fs::write(root.join("plain.txt"), "x").unwrap();
+    assert!(tool.preview_all(r#"{"path":"plain.txt"}"#).is_empty());
+    let outside = temp_root("ddirout");
+    fs::create_dir_all(outside.join("d")).unwrap();
+    // 正斜杠形态：JSON 合法解析后仍必须被围栏闸拒（反斜杠态解析失败落
+    // lenient 回退同样拒，但那不是本钉要钉的路径）。
+    let args = format!(
+        r#"{{"path":"{}"}}"#,
+        outside.join("d").display().to_string().replace('\\', "/")
+    );
+    assert!(
+        tool.preview_all(&args).is_empty(),
+        "outside-fence dir must not preview (BUG-20261127-048 contract)"
+    );
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&outside);
+}
+
+/// 超帽：execute 诚实拒绝（fail-closed）且目录保留——JSON 形态下未声明
+/// 的批量删除 = rewind 不可恢复，宁可拒绝。
+#[tokio::test]
+async fn execute_delete_dir_over_cap_refuses_and_keeps_dir() {
+    let root = temp_root("ddircap");
+    let tool = DeleteDirTool::with_boundary(Arc::new(boundary(&root)));
+    let dir = root.join("big");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..1001 {
+        fs::write(dir.join(format!("f{i:04}.txt")), "x").unwrap();
+    }
+    let args = format!(
+        r#"{{"path":"{}"}}"#,
+        dir.display().to_string().replace('\\', "/")
+    );
+    let err = tool
+        .execute(
+            &args,
+            &RequestContext::new("web", "chat", "u", "agent:prevkind"),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("declaration cap"),
+        "refusal must be honest, err={err}"
+    );
+    assert!(dir.exists(), "over-cap dir must be kept");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 帽内：正常删除不受新闸影响。
+#[tokio::test]
+async fn execute_delete_dir_under_cap_still_deletes() {
+    let root = temp_root("ddirok");
+    let tool = DeleteDirTool::with_boundary(Arc::new(boundary(&root)));
+    let dir = root.join("small");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a.txt"), "x").unwrap();
+    let args = format!(
+        r#"{{"path":"{}"}}"#,
+        dir.display().to_string().replace('\\', "/")
+    );
+    tool.execute(
+        &args,
+        &RequestContext::new("web", "chat", "u", "agent:prevkind"),
+    )
+    .await
+    .unwrap();
+    assert!(!dir.exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// checkpoint 级闭环锁（039 #8 同款时序）：preview 声明 → 快照基线 →
+/// execute 删除 → rewind → 被删文件**复活**且内容=删除前（旧代码零声明，
+/// restore 无基线可还，文件永久丢失）。
+#[tokio::test]
+async fn rewind_restores_files_deleted_by_delete_dir() {
+    let root = temp_root("ddirr");
+    let store = CheckpointStore::new(None, root.clone());
+    let sess = "agent:prevkind/ddir";
+    let tool = DeleteDirTool::with_boundary(Arc::new(boundary(&root)));
+    fs::create_dir_all(root.join("d")).unwrap();
+    fs::write(root.join("d/a.txt"), "va").unwrap();
+    fs::write(root.join("d/b.txt"), "vb").unwrap();
+
+    store.begin_for_session(1, "p1", Some(sess));
+    let fcs = tool.preview_all(r#"{"path":"d"}"#);
+    assert_eq!(
+        fcs.len(),
+        2,
+        "contained files declared for baseline capture"
+    );
+    // 快照先于 execute（dispatch preview 阶段时序）。
+    for fc in &fcs {
+        store.snapshot_for_session(fc, Some(sess)).await;
+    }
+    let args = format!(
+        r#"{{"path":"{}"}}"#,
+        root.join("d").display().to_string().replace('\\', "/")
+    );
+    tool.execute(
+        &args,
+        &RequestContext::new("web", "chat", "u", "agent:prevkind"),
+    )
+    .await
+    .unwrap();
+    assert!(!root.join("d").exists(), "dir deleted during turn");
+    store.seal_turn(1);
+
+    let report = store.restore_code_scoped(1, Some(sess)).await;
+    assert!(
+        report.failures.is_empty(),
+        "restore must succeed, failures={:?}",
+        report.failures
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("d/a.txt")).unwrap(),
+        "va",
+        "rewind must resurrect deleted file with pre-delete content"
+    );
+    assert_eq!(fs::read_to_string(root.join("d/b.txt")).unwrap(), "vb");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// 符号链接条目不跟随不声明（FileSnap 无链接语义；059 同族不入栈）。
+#[cfg(unix)]
+#[test]
+fn preview_delete_dir_skips_symlink_entries() {
+    use std::os::unix::fs::symlink;
+    let root = temp_root("ddirlnk");
+    let tool = DeleteDirTool::with_boundary(Arc::new(boundary(&root)));
+    fs::create_dir_all(root.join("d")).unwrap();
+    fs::write(root.join("d/real.txt"), "x").unwrap();
+    symlink("/etc/hostname", root.join("d/link.txt")).unwrap();
+
+    let fcs = tool.preview_all(r#"{"path":"d"}"#);
+    assert_eq!(
+        fcs.len(),
+        1,
+        "symlink entries must not be declared, got {:?}",
+        fcs
     );
     let _ = fs::remove_dir_all(&root);
 }

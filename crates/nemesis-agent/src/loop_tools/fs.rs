@@ -1938,6 +1938,18 @@ impl Tool for DeleteDirTool {
 
         // 韧性删除：Defender/索引器瞬时句柄是常态，单发失败 = 对模型假报错；
         // spawn_blocking 装同步重试内核（最坏 ~4.4s，不占 async worker）。
+        // BUG-20261225-008：递归删除前先枚举受害者——超帽诚实拒绝
+        // （fail-closed：JSON 快照形态无影子树，未声明 = rewind 不可恢复）；
+        // 帽内清单由 preview_all 声明给 checkpoint，rewind 才有基线可还。
+        if let Err(count) = enumerate_dir_files(&path) {
+            return Err(format!(
+                "Refusing to delete '{}': it contains {count} files, above the checkpoint \
+                 declaration cap ({MAX_DELETE_DIR_DECLARED_FILES}). Delete a narrower \
+                 subdirectory, or use a git-tracked workspace where the shadow tree can \
+                 restore bulk deletions",
+                path.display()
+            ));
+        }
         let retry_path = path.clone();
         tokio::task::spawn_blocking(move || {
             nemesis_utils::fsutil::remove_dir_all_retry(&retry_path)
@@ -1948,6 +1960,68 @@ impl Tool for DeleteDirTool {
 
         Ok("Directory removed".to_string())
     }
+
+    fn preview_all(&self, args: &str) -> Vec<FileChange> {
+        // BUG-20261225-008：递归删目录的 checkpoint 声明面——目录内每个
+        // 常规文件一条 Delete（快照读现盘作基线，restore 写回复活）。
+        // mirror execute 失败面（BUG-20261224-009 纪律）：围栏必拒 / 不存在 /
+        // 非目录 / 超帽 → execute 必死或必拒，无基线可预览，空清单。
+        let Ok(path) = extract_path(args) else {
+            return Vec::new();
+        };
+        let Ok(resolved) =
+            resolve_tool_path(&path, self.boundary.as_deref(), FenceOpFamily::WriteDelete)
+        else {
+            return Vec::new();
+        };
+        if !resolved.is_dir() {
+            return Vec::new();
+        }
+        match enumerate_dir_files(&resolved) {
+            Ok(files) => files
+                .into_iter()
+                .map(|f| FileChange {
+                    path: f.to_string_lossy().to_string(),
+                    kind: FileChangeKind::Delete,
+                })
+                .collect(),
+            Err(_) => Vec::new(), // 超帽：execute 将诚实拒绝，此调用不会有删除
+        }
+    }
+}
+
+/// delete_dir 受害者清单单一真相源（BUG-20261225-008）：preview 声明与
+/// execute 帽闸共用。递归枚举常规文件；符号链接条目不跟随不入栈
+/// （BUG-20261110-059 同族）也不声明（FileSnap 无链接语义，声明会把链接
+/// 目标内容复制进工作区）；目录条目读取失败诚实跳过（删除臂 remove_dir_all
+/// 语义同样尽力而为）。文件数超帽 = Err(实数)——execute 诚实拒绝整删。
+const MAX_DELETE_DIR_DECLARED_FILES: usize = 1_000;
+
+fn enumerate_dir_files(dir: &Path) -> Result<Vec<PathBuf>, usize> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for ent in entries.flatten() {
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(ent.path());
+            } else {
+                files.push(ent.path());
+            }
+        }
+    }
+    if files.len() > MAX_DELETE_DIR_DECLARED_FILES {
+        return Err(files.len());
+    }
+    Ok(files)
 }
 
 // ---------------------------------------------------------------------------
