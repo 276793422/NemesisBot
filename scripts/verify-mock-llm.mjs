@@ -161,18 +161,24 @@ function lastToolCallName(body) {
   return null
 }
 
+// BUG-20261225-005（BUG-20261220-018 同款误判类）：快照帧判定用全帧形态
+// （前缀+后缀字节锚）——纯前缀/包含性会把以标签开头的真实用户指令误剥/
+// 误跳；gateway 三个构造点全为纯全包独立消息，全帧匹配零漏剥。
+function isReminderFrame(content) {
+  const s = String(content ?? '')
+  return (
+    s.trimStart().startsWith('<system-reminder>') && s.trimEnd().endsWith('</system-reminder>')
+  )
+}
+
 function lastUserText(body) {
   // R6160 实录修复：提示词稳定前缀拆分（f67169301）后，时间/环境/模式
   // 快照以 user 角色 `<system-reminder>` 帧追加在任务文本**之后**——裸取
   // 最后一条 user 会让所有 marker 路由（exec/spawn/slow_tool/bg/…）全部
   // 落 text 直答（16 spec 连锁假红实录）。从尾向头跳过纯 reminder 帧，
-  // 取最近一条真实用户指令。
+  // 取最近一条真实用户指令（帧判定见 isReminderFrame）。
   const msgs = (body?.messages ?? []).filter(
-    (m) =>
-      m?.role === 'user' &&
-      !String(m.content ?? '')
-        .trimStart()
-        .startsWith('<system-reminder>'),
+    (m) => m?.role === 'user' && !isReminderFrame(m.content),
   )
   const last = msgs[msgs.length - 1]
   if (!last) return ''
@@ -199,11 +205,7 @@ function routeRequest(body0) {
   // 视图；下游既有路由逻辑零改动。
   const msgs0 = body0?.messages ?? []
   let end = msgs0.length
-  while (
-    end > 0 &&
-    msgs0[end - 1]?.role === 'user' &&
-    String(msgs0[end - 1]?.content ?? '').trimStart().startsWith('<system-reminder>')
-  ) {
+  while (end > 0 && msgs0[end - 1]?.role === 'user' && isReminderFrame(msgs0[end - 1]?.content)) {
     end -= 1
   }
   const body = end === msgs0.length ? body0 : { ...body0, messages: msgs0.slice(0, end) }

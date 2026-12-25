@@ -160,7 +160,7 @@ func stripDelayMarkers(messages []Message) []Message {
 func applyDelayMarker(messages []Message) {
 	for i := len(messages) - 1; i >= 0; i-- {
 		msg := messages[i]
-		if msg.Role != "user" || strings.Contains(msg.Content, "<system-reminder>") {
+		if msg.Role != "user" || isSystemReminderWrapper(msg.Content) { // BUG-20261225-005 全帧谓词
 			continue
 		}
 		if matches := superLLMDelayRe.FindStringSubmatch(msg.Content); len(matches) >= 2 {
@@ -523,7 +523,9 @@ func scenarioZ1Count(messages []Message) string {
 	// the reported number is the semantic turn count.
 	n := 0
 	for _, msg := range messages {
-		if msg.Role == "user" && !strings.Contains(msg.Content, "<system-reminder>") {
+		// BUG-20261225-005（BUG-20261220-018 同族漏迁）：全帧谓词——
+		// 含标签子串的真实 user 轮必须计数，纯全帧注入帧跳过。
+		if msg.Role == "user" && !isSystemReminderWrapper(msg.Content) {
 			n++
 		}
 	}

@@ -64,7 +64,9 @@ func (m *TestAISum) Process(messages []Message) string {
 		}
 		// <system-reminder> wrappers ride as user-role injections
 		// (time/environment context); they never carry planted ids.
-		if msg.Role == "user" && strings.Contains(msg.Content, "<system-reminder>") {
+		// BUG-20261225-005（BUG-20261220-018 同族漏迁）：全帧谓词单一
+		// 真相源——包含性会把含标签子串的真实 user 轮误排除出扫描。
+		if msg.Role == "user" && isSystemReminderWrapper(msg.Content) {
 			continue
 		}
 		scoped.WriteString(msg.Content)

@@ -111,3 +111,18 @@ func TestCtxProbeLegacyShapeNoStable(t *testing.T) {
 		t.Fatalf("legacy digest: %s", m)
 	}
 }
+
+func TestCtxProbeRealUserTurnQuotingFrame(t *testing.T) {
+	// BUG-20261225-005 回归钉（BUG-20261220-018 同族）：含 <system-reminder>
+	// 子串的真实 user 轮不被误跳——lastUser 停在最新真实轮，digest 在它
+	// 之前（du=1）。包含性旧形态会把该轮误跳、lastUser 退回 idx2、du=0。
+	msgs := ctxTypical()
+	msgs[5].Content = "<CTX_PROBE> 检查（帧形如 <system-reminder> 的普通文本）"
+	m := scenarioCtxProbe(msgs)
+	if ctxField(t, m, "du") != "1" {
+		t.Fatalf("真实 user 轮被误跳会破坏 du: %s", m)
+	}
+	if ctxField(t, m, "dpos") != "4" {
+		t.Fatalf("digest 位置: %s", m)
+	}
+}

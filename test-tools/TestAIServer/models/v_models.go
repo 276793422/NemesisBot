@@ -283,7 +283,10 @@ func (m *TestAI93) Process(messages []Message) string {
 	// the reported number is the semantic turn count.
 	n := 0
 	for _, msg := range messages {
-		if msg.Role == "user" && !strings.Contains(msg.Content, "<system-reminder>") {
+		// BUG-20261225-005（BUG-20261220-018 同族漏迁）：全帧谓词——
+		// 含标签子串的真实 user 轮必须计数，纯全帧注入帧跳过
+		// （与 super-llm scenarioZ1Count 同批迁移，对拍恒绿）。
+		if msg.Role == "user" && !isSystemReminderWrapper(msg.Content) {
 			n++
 		}
 	}

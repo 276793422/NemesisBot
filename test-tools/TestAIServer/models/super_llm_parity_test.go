@@ -210,6 +210,28 @@ func TestParity93MarkerlessFollowUpStillCounts(t *testing.T) {
 	})
 }
 
+// BUG-20261225-005 回归钉（BUG-20261220-018 同族漏迁）：计数口径走全帧
+// 谓词——真实 user 轮含 <system-reminder> 子串（帧前缀+业务尾文）必须
+// 计数；来源模型与 super 场景双侧同批迁移，对拍恒绿。
+func TestParity93RealUserTurnQuotingFrameCounts(t *testing.T) {
+	msgs := []Message{
+		u("<Z1_COUNT> 第一轮"),
+		u("<system-reminder># Current Time\n2026-12-07</system-reminder>普通业务尾文"),
+	}
+	assertParity(t, NewTestAI93(), msgs)
+	if got := NewTestAI93().Process(msgs); got != "Z1_USERS_2" {
+		t.Fatalf("含标签子串的真实 user 轮必须计数：want Z1_USERS_2 got %s", got)
+	}
+	// 纯全帧注入帧仍不计（合法保证保留）。
+	msgs2 := []Message{
+		u("<Z1_COUNT> 第一轮"),
+		u("<system-reminder># Current Time\n2026-12-07</system-reminder>"),
+	}
+	if got := NewTestAI93().Process(msgs2); got != "Z1_USERS_1" {
+		t.Fatalf("纯全帧注入帧不应计数：want Z1_USERS_1 got %s", got)
+	}
+}
+
 // ---------------------------------------------------------------- echo 兜底
 
 // D2：默认 echo 兜底与 testai-2.0 逐字节一致（markerless 首轮即兜底的主形态）。
