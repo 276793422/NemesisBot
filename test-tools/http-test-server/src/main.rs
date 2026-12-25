@@ -327,18 +327,72 @@ struct Cli {
     port: Option<u16>,
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter("http_test_server=info")
-        .init();
+#[cfg(test)]
+mod tests;
 
-    let cli = Cli::parse();
-    let port = cli.port.unwrap_or(8081);
+/// 单请求 body 缓冲上限；超限记录占位符（测试服务器不缓冲大载荷）。
+const REQUEST_BODY_CAPTURE_LIMIT: usize = 10 * 1024 * 1024;
+/// 记录条数上限（超出淘汰最旧，防长跑无限增长）。
+const REQUEST_LOG_CAP: usize = 1000;
 
-    let state = Arc::new(AppState::new());
+/// 请求记录中间件（BUG-20261226-014）：此前 `state.requests` 零写点，
+/// `/requests` 恒回空数组而启动横幅照常宣传 Log 端点（死记录面失实宣传）。
+/// 分发前统一记录 method/path/query/headers/body。
+async fn record_request(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let method = req.method().to_string();
+    let path = req.uri().path().to_string();
+    let query_params: HashMap<String, String> = req
+        .uri()
+        .query()
+        .map(|q| {
+            q.split('&')
+                .filter_map(|kv| kv.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let headers: HashMap<String, String> = req
+        .headers()
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
 
-    let app = Router::new()
+    let (parts, body) = req.into_parts();
+    let (body_text, body_bytes) = match axum::body::to_bytes(body, REQUEST_BODY_CAPTURE_LIMIT).await
+    {
+        Ok(bytes) => (String::from_utf8_lossy(&bytes).into_owned(), bytes),
+        Err(_) => (
+            "(body over capture limit)".to_string(),
+            Bytes::from_static(b""),
+        ),
+    };
+
+    {
+        let mut log = state.requests.lock().await;
+        log.push(RequestLog {
+            method,
+            path,
+            headers,
+            body: body_text,
+            timestamp: chrono::Local::now().timestamp().to_string(),
+            query_params,
+        });
+        if log.len() > REQUEST_LOG_CAP {
+            let excess = log.len() - REQUEST_LOG_CAP;
+            log.drain(..excess);
+        }
+    }
+
+    let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(body_bytes));
+    next.run(req).await
+}
+
+fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
         // General
         .route("/", get(handle_root))
         .route("/health", get(handle_health))
@@ -370,7 +424,24 @@ async fn main() {
         .route("/requests", get(handle_requests))
         .route("/requests/clear", post(handle_clear_requests))
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            record_request,
+        ))
+        .with_state(state)
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter("http_test_server=info")
+        .init();
+
+    let cli = Cli::parse();
+    let port = cli.port.unwrap_or(8081);
+
+    let state = Arc::new(AppState::new());
+    let app = build_router(state);
 
     let addr = format!("0.0.0.0:{}", port);
     info!("HTTP test server starting on {}", addr);
