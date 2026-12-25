@@ -187,7 +187,9 @@ fn enqueue_rejects_empty_task_and_source() {
 // ---------------------------------------------------------------------------
 
 /// request_pull：logs 根缺失 → no_archive（read_dir 失败臂）；
-/// 设备位是文件 → 跳过；enqueue 因 sanitize 错位失败 → no_archive。
+/// 设备位是文件 → 跳过；超长设备名（sanitize 截断形态）经首扫直用
+/// 照常 queued（BUG-20261225-018 修复回归锁——旧二次枚举用截断名
+/// find_task_dir 找不到 → Err → no_archive 粘滞）。
 #[test]
 fn request_pull_faces() {
     let ws = temp_ws("pull");
@@ -202,12 +204,29 @@ fn request_pull_faces() {
     std::fs::write(logs.join("not-a-dev"), "x").unwrap();
     assert_eq!(ob.request_pull("t-ghost"), "no_archive");
 
-    // ③ 匹配到超长设备名目录（>80 字符，sanitize 截断），含合法 ts 前缀
-    //    任务目录；enqueue 用截断后的设备名找 → 找不到 → Err →
-    //    "no_archive"（436 臂）。
-    let long_dev = format!("d{}", "a".repeat(85)); // 86 字符 > sanitize 80 上限
+    // ③ 匹配到超长设备名目录（>sanitize 上限）含合法 ts 前缀任务目录：
+    //    首扫目录直用（enqueue_from_src）不按设备名二次寻址——旧实现
+    //    截断名 find_task_dir 找不到 → Err → no_archive（master 停拉
+    //    粘滞）；修复后 queued（BUG-20261225-018）。
+    let long_dev = format!("d{}", "a".repeat(85));
     make_task_records(&ws, &long_dev, "t-capped", "payload");
-    assert_eq!(ob.request_pull("t-capped"), "no_archive");
+    assert_eq!(ob.request_pull("t-capped"), "queued");
+}
+
+/// request_pull 首扫直用（BUG-20261225-018）：queued 后条目在场且
+/// source_node = 首扫返回的原始设备名（未经 sanitize 截断——直用的
+/// 证据；旧二次枚举按截断名寻址会丢失原名关联）。
+#[test]
+fn request_pull_single_scan_consumes_first_scan_dir() {
+    let ws = temp_ws("pull-single-scan");
+    let ob = make_outbox(&ws, ScriptTransport::new());
+    let long_dev = format!("d{}", "b".repeat(85));
+    make_task_records(&ws, &long_dev, "t-single", "payload");
+    assert_eq!(ob.request_pull("t-single"), "queued");
+    let raw = std::fs::read_to_string(ob.entry_dir("t-single").join("entry.json")).unwrap();
+    let entry: OutboxEntry = serde_json::from_str(&raw).unwrap();
+    assert_eq!(entry.source_node, long_dev);
+    assert_eq!(entry.state, "pending");
 }
 
 /// request_pull 正常路径（直列目录名匹配 → queued）。

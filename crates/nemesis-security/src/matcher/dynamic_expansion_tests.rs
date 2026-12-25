@@ -156,3 +156,93 @@ fn test_exit_clean_argument_position_expansions() {
         None => panic!("git dangerous form must still hit"),
     }
 }
+
+// ===== 出口面：透传包装器头（BUG-20261225-017）=====
+//
+// 缺陷：命令词位判定只剥前导赋值不剥透传包装器——`env X=1 $(echo rm)
+// -rf .` 头停在 `env`，展开组落「论元位」不触发任何族 → 无规则 allow
+// 出口静默放行 → shell 展开后执行 `rm`。修复后与 scan_units 同源
+// （analysis_tokens + transparent_start），归一化顺带剥引号。
+
+#[test]
+fn test_exit_hits_wrapper_head_expansions() {
+    // 裸 env + 命令词位展开。
+    assert!(exit_hit("env $(echo rm) -rf ."));
+    // env + 前导赋值（缺陷实录形态）。
+    assert!(exit_hit("env X=1 $(echo rm) -rf ."));
+    // env 选项带值（-u 消费下一 token）。
+    assert!(exit_hit("env -u PATH $(echo rm) -rf ."));
+    // nice 带参选项（-n 5）。
+    assert!(exit_hit("nice -n 5 $(echo rm) -rf ."));
+    // GNU time 带参选项（-f %e）。
+    assert!(exit_hit("time -f %e $(echo rm) -rf ."));
+    // nohup 裸形态。
+    assert!(exit_hit("nohup $(echo rm) -rf ."));
+    // 引号包裹的命令词位展开（旧裸分词打不中，归一化剥引号后命中）。
+    assert!(exit_hit("env X=1 \"$(echo rm)\" -rf ."));
+    // 复合段第二段经包装器。
+    assert!(exit_hit("echo hi && env $(echo rm) -rf ."));
+}
+
+#[test]
+fn test_exit_hits_sudo_any_position_expansion() {
+    // 提权段保守规则：sudo/doas 刻意不在 PASS_THROUGH_WRAPPERS（内存规则
+    // 语义），选项值边界无可靠静态文法 → 段内任何位置的动态展开组即命中
+    // （多一次人工确认 = 安全方向）。
+    assert!(exit_hit("sudo $(echo rm) -rf ."));
+    assert!(exit_hit("sudo -u root $(echo rm) -rf ."));
+    // 论元位也收（提权段不论元位 carve-out）。
+    assert!(exit_hit("sudo ls $(date)"));
+    assert!(exit_hit("doas $(echo rm) -rf ."));
+    // 无展开的提权命令照常零误伤。
+    assert!(no_rule_allow_exit_hit("sudo rm -rf ./build", "test").is_none());
+    assert!(no_rule_allow_exit_hit("sudo -u root git status", "test").is_none());
+}
+
+// ===== 出口面：解释器载荷递归（BUG-20261225-017）=====
+//
+// `nohup bash -c "$(echo rm) -rf ."` 的展开组落在 -c 载荷内部——顶层任何
+// 位置族判定都打不中；载荷文本逐层递归同一出口面判定（深度有界 4）。
+
+#[test]
+fn test_exit_hits_interpreter_payload_expansion() {
+    // 顶层打不中、载荷命令词位现形。
+    assert!(exit_hit("nohup bash -c \"$(echo rm) -rf .\""));
+    assert!(exit_hit("bash -c \"$(echo rm) -rf .\""));
+    // 嵌套解释器包装（2 层，深度有界内命中）。
+    assert!(exit_hit("bash -c \"bash -c \\\"$(echo rm) -rf .\\\"\""));
+    // python -c 载荷内命令词位。
+    assert!(exit_hit("python -c \"$(echo rm) -rf .\""));
+}
+
+#[test]
+fn test_exit_clean_interpreter_payload_carve_out() {
+    // 良性 carve-out 同规则继承：载荷内命令词静态可判 → None。
+    assert!(!exit_hit("bash -c \"echo $(date)\""));
+    assert!(!exit_hit("nohup bash -c \"cat $(ls | head -1)\""));
+    assert!(!exit_hit("python -c \"print(1)\""));
+    // 无旗标解释器调用（脚本文件内容不可知）→ 无载荷 → None。
+    assert!(!exit_hit("python script.py"));
+    // 顶层良性论元展开体不受载荷递归扰动。
+    assert!(!exit_hit("git commit -m \"$(date) auto\""));
+}
+
+// 深链与有界递归。
+#[test]
+fn test_exit_payload_recursion_depth_bound() {
+    // 双引号嵌套（转义残渣经去反斜杠变体清层）命中。
+    let mut cmd2 = String::from("$(echo rm) -rf .");
+    for _ in 0..2 {
+        cmd2 = format!("bash -c \"{}\"", cmd2);
+    }
+    assert!(exit_hit(&cmd2));
+    // 深链全覆盖：extractor 对链上每个解释器 token 独立取载荷（单次
+    // 调用即剥出全部中间层），6 层纯单引号链的展开组照样命中——深度
+    // 有界的是递归轮数（前缀紧贴形态载荷内部的新解释器才需要多轮），
+    // 不是链长；嵌套单引号构造只作扫描器文本输入。
+    let mut cmd6 = String::from("$(echo rm) -rf .");
+    for _ in 0..6 {
+        cmd6 = format!("bash -c '{}'", cmd6);
+    }
+    assert!(exit_hit(&cmd6));
+}

@@ -630,7 +630,7 @@ pub fn no_rule_allow_exit_hit(target: &str, via: &str) -> Option<(&'static str, 
             ),
         ));
     }
-    if let Some(families) = dynamic_expansion_exit_hit(target) {
+    if let Some(families) = dynamic_expansion_exit_hit_deep(target) {
         return Some((
             "dynamic_expansion",
             format!(
@@ -2146,16 +2146,29 @@ fn dynamic_expansion_exit_hit(target: &str) -> Option<String> {
     for seg in crate::command_arity::command_segments(target) {
         let sb = seg.as_bytes();
         let sn = sb.len();
-        // 命令词位：剥前导赋值 token 后的首 token。
-        let mut first_cmd_word: Option<&str> = None;
-        for tok in seg.split_whitespace() {
-            if assignment_name(tok).is_some() {
-                continue;
+        // 命令词位（BUG-20261225-017）：与 scan_units 同一判定核心——
+        // analysis_tokens 归一分词 + transparent_start 剥透明前缀（前导
+        // 赋值 + 透传包装器 env/nice/nohup/time/command/exec/call）。旧
+        // 实现只剥前导赋值：`env X=1 $(echo rm) -rf .` 头停在包装器名，
+        // 展开组落在「论元位」不触发任何族 → 出口放行 → shell 展开
+        // 后真实命令词才现形（出厂 exec_unknown_policy=allow 姿态下
+        // 静默执行）。归一化顺带剥引号——`"$(cmd)"` 旧裸分词同样打不中。
+        let tokens = crate::command_arity::analysis_tokens(&seg);
+        let (start, opaque) = crate::command_arity::transparent_start(&tokens);
+        // 提权段保守规则：sudo/doas 刻意不在 PASS_THROUGH_WRAPPERS（内存
+        // 规则语义），且其选项值边界（`-u root` 带值 vs `-n` 不带）无
+        // 可靠静态文法——头解析猜错方向 = 静默放行，故提权段任何位置
+        // 出现动态展开组（token 头 sigil）即出口命中（多一次人工确认
+        // = 安全方向）。不透明段头归上游 auditor 不透明闸所有（先于
+        // no-rule 出口触发），此处不深剥。
+        let head = tokens.get(start).map(String::as_str);
+        let privileged = matches!(head, Some("sudo") | Some("doas"));
+        if !opaque && privileged {
+            if tokens.iter().any(|t| token_starts_with_dynamic_sigil(t)) {
+                families.push("command_word".to_string());
             }
-            first_cmd_word = Some(tok);
-            break;
-        }
-        if let Some(w) = first_cmd_word
+        } else if !opaque
+            && let Some(w) = head
             && token_starts_with_dynamic_sigil(w)
         {
             families.push("command_word".to_string());
@@ -2210,6 +2223,85 @@ fn dynamic_expansion_exit_hit(target: &str) -> Option<String> {
         families.dedup();
         Some(families.join(","))
     }
+}
+
+/// 出口面动态展开判定——解释器载荷递归版（BUG-20261225-017）：顶层判定
+/// 之外，对 `bash -c`/`python -c`/`node -e` 等载荷文本逐层递归同一出口
+/// 面判定（[`extract_interpreter_payloads`] 文档约定的「调用方重复调用
+/// 实现递归」；载荷深度有界 4 层防构造嵌套 + visited 去重）。顶层形态
+/// `nohup bash -c "$(echo rm) -rf ."` 的展开组落在 -c 载荷内部——顶层
+/// 任何位置族判定都打不中，只有载荷文本里的命令词位判定能现形；良性
+/// carve-out（`bash -c "echo $(date)"`）同规则继承（载荷内命令词 echo
+/// 静态可判 → None）。顶层用原文（`command_segments` 引号感知切段语义
+/// 依赖原始引号，归一化剥引号会把引内 `&&` 切开造成误报）；载荷递归用
+/// 归一化形态（[`extract_interpreter_payloads`] 合同要求）。
+fn dynamic_expansion_exit_hit_deep(target: &str) -> Option<String> {
+    if let Some(f) = dynamic_expansion_exit_hit(target) {
+        return Some(f);
+    }
+    // 嵌套引号的 `\"` 转义经 normalize 剥引号后残留 `\`（`\$(echo` 头
+    // 字节打不中 sigil 判定）——加验去反斜杠变体。shell 语义 `\x` =
+    // 字面 x，去转义只会把「字面量误判成展开」不会反向漏收（出口面多
+    // 一次人工确认 = 安全方向）；只清引号转义类（$ ` " '），`\n`/`\t`
+    // 与 Windows 路径反斜杠不动。
+    let norm = normalize_exec_command(target);
+    let unescaped = unescape_shell_backslashes(&norm);
+    let mut seen = std::collections::HashSet::new();
+    let mut frontier = if unescaped == norm {
+        vec![norm]
+    } else {
+        vec![norm, unescaped]
+    };
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for text in &frontier {
+            if !seen.insert(text.clone()) {
+                continue;
+            }
+            if let Some(f) = dynamic_expansion_exit_hit(text) {
+                return Some(f);
+            }
+            for p in extract_interpreter_payloads(text) {
+                if let Some(f) = dynamic_expansion_exit_hit(&p) {
+                    return Some(f);
+                }
+                let p_un = unescape_shell_backslashes(&p);
+                if p_un != p {
+                    if let Some(f) = dynamic_expansion_exit_hit(&p_un) {
+                        return Some(f);
+                    }
+                    next.push(p_un);
+                } else {
+                    next.push(p);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    None
+}
+
+/// 载荷递归专用的引号转义清除（只清 `$`/反引号/双单引号前的 `\`）。
+fn unescape_shell_backslashes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek() {
+                Some(n @ ('$' | '`' | '"' | '\'')) => {
+                    out.push(*n);
+                    chars.next();
+                }
+                _ => out.push(c),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Check if a domain matches a pattern.

@@ -461,14 +461,6 @@ impl TransferOutbox {
                 cs.display()
             ));
         }
-        // 入队全程互斥（见 OUTBOX_ENQUEUE_LOCK）。
-        let _enqueue = OUTBOX_ENQUEUE_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = self.entry_dir(task_id);
-        if dir.join("entry.json").exists() {
-            return Ok(()); // 幂等
-        }
         let src = match self.find_task_dir(source_node, task_id)? {
             Some(p) => p,
             None => {
@@ -477,11 +469,33 @@ impl TransferOutbox {
                 ));
             }
         };
+        self.enqueue_from_src(task_id, source_node, &src, changeset_dir)
+    }
+
+    /// 从已知源目录入队（BUG-20261225-018 抽取）：锁内幂等闸 + payload
+    /// 构建 + entry 写盘 + 踢循环。调用方自带定位——不在此处二次枚举，
+    /// 消除「定位扫描 × 入队扫描」对同一目录的双重读取（045 的不可信
+    /// Err 原会在第二触点被外层吞成 no_archive 定性 → 粘滞固化）。
+    fn enqueue_from_src(
+        &self,
+        task_id: &str,
+        source_node: &str,
+        src: &Path,
+        changeset_dir: Option<&Path>,
+    ) -> Result<(), String> {
+        // 入队全程互斥（见 OUTBOX_ENQUEUE_LOCK）。
+        let _enqueue = OUTBOX_ENQUEUE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = self.entry_dir(task_id);
+        if dir.join("entry.json").exists() {
+            return Ok(()); // 幂等
+        }
         // payload 先落，entry.json 最后写（在场 = 完整）。
         crate::fsutil::remove_dir_all_resilient(&dir);
         let payload = dir.join("payload");
         std::fs::create_dir_all(&dir).map_err(|e| format!("建发件箱目录失败: {e}"))?;
-        copy_dir_recursive(&src, &payload)?;
+        copy_dir_recursive(src, &payload)?;
         if let Some(cs) = changeset_dir {
             copy_dir_recursive(cs, &payload.join(changeset::CHANGESET_DIR_NAME))?;
         }
@@ -511,10 +525,12 @@ impl TransferOutbox {
     }
 
     /// 兜底拉取（master → worker 的 transfer_pull 落地处）：全设备目录
-    /// 找该任务执行记录，找到即入队 + 踢循环。返回 wire 状态（queued /
-    /// assembling / no_archive / dead / over_limit，诚实回答；assembling =
-    /// 瞬态观望，master 不记缺失——装配未完与枚举不可信两臂，见
-    /// [`crate::transfer::TransferPullReply`]）。
+    /// 找该任务执行记录，找到即入队 + 踢循环。**单一扫描不变量**
+    /// （BUG-20261225-018）：定位扫描的目录由 [`Self::enqueue_from_src`]
+    /// 直用，不对同一设备目录二次枚举——枚举不可信与构建失败统一诚实答
+    /// assembling（瞬态观望，master 不记缺失——装配未完、枚举不可信、
+    /// 入队构建失败三臂，见 [`crate::transfer::TransferPullReply`]）。
+    /// 返回 wire 状态（queued / assembling / no_archive / dead / over_limit）。
     pub fn request_pull(&self, task_id: &str) -> &'static str {
         if task_id.is_empty() {
             return "no_archive";
@@ -551,7 +567,7 @@ impl TransferOutbox {
         // = 诚实答 assembling 瞬态观望——残缺清单 ≠ 无档，答 no_archive 会让
         // master 落 no_archive_seen 停拉、把粘滞固化；也不得新造未知态词
         // （落入 master 缺省停拉臂同伤害）。
-        let (dev_name, _dir) = match self.find_latest_task_dir_across_devices(task_id) {
+        let (dev_name, dir) = match self.find_latest_task_dir_across_devices(task_id) {
             Ok(Some(v)) => v,
             Ok(None) => return "no_archive",
             Err(e) => {
@@ -564,7 +580,15 @@ impl TransferOutbox {
                 return "assembling";
             }
         };
-        match self.enqueue(task_id, &dev_name) {
+        // BUG-20261225-018：首扫目录直用（enqueue_from_src），不再对同一
+        // 设备目录二次枚举——045 的不可信 Err 原有第二个触点（enqueue →
+        // find_task_dir），被外层 `Err(_) => "no_archive"` 吞成 no_archive
+        // 定性 → master 落 no_archive_seen 停拉 → 粘滞固化（restart 才清），
+        // 违反 transfer.rs wire 合同（枚举/装配不可信必须答 assembling）。
+        // 二次枚举消除后该竞态窗口结构性不存在；入队构建失败（建目录/
+        // 拷贝/收集/写条目——Windows AV 瞬态句柄类同源）诚实答 assembling
+        // 观望，绝不做 no_archive 定性。
+        match self.enqueue_from_src(task_id, &dev_name, &dir, None) {
             Ok(()) => {
                 tracing::info!(
                     task_id = %task_id,
@@ -573,7 +597,16 @@ impl TransferOutbox {
                 );
                 "queued"
             }
-            Err(_) => "no_archive",
+            Err(e) => {
+                tracing::warn!(
+                    task_id = %task_id,
+                    device = %dev_name,
+                    error = %e,
+                    "[Transfer] master 兜底拉取：入队构建失败——诚实答 \
+                     assembling（master 观望，下轮 sweep 重拉）"
+                );
+                "assembling"
+            }
         }
     }
 
