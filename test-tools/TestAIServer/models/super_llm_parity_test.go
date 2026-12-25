@@ -292,6 +292,25 @@ func TestDelayComposesWithScenario(t *testing.T) {
 	}
 }
 
+// BUG-20261225-005 回归钉（延时面）：含 <system-reminder> 子串 / 以标签开头
+// 的真实 user 轮仍是 <DELAY N> 的搜索对象——包含性旧形态会把该轮误跳，
+// 用户指令里的延时静默失效（全历史再无标记 = 零延时直答）。
+func TestDelayMarkerInUserTurnQuotingFrameStillApplies(t *testing.T) {
+	cases := []struct{ name, content string }{
+		{"inline-substring", "<DELAY 1>检查这段日志：<system-reminder> 旧快照 </system-reminder> 请分析"},
+		{"leading-tag-tail", "<system-reminder> 残缺片段 <DELAY 1> 请续写"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			applyDelayMarker([]Message{u(tc.content)})
+			if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
+				t.Fatalf("quoting-frame user turn must still honor <DELAY N>, elapsed %v", elapsed)
+			}
+		})
+	}
+}
+
 // ---------------------------------------------------------------- 条件流中断
 
 func TestStreamBreakConstant(t *testing.T) {

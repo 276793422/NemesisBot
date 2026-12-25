@@ -126,3 +126,29 @@ func TestCtxProbeRealUserTurnQuotingFrame(t *testing.T) {
 		t.Fatalf("digest 位置: %s", m)
 	}
 }
+
+func TestCtxProbeLeadingTagUserTurnIsNotDigestFrame(t *testing.T) {
+	// BUG-20261225-005 回归钉（digest 帧判定）：以 <system-reminder> 开头的
+	// 真实 user 轮（半帧形态：无收尾标签、带业务尾文）不得被当成动态快照——
+	// 纯前缀旧形态会让 digestPos 被该轮覆盖（dpos 假后移、du 假 0）。
+	msgs := ctxTypical()
+	msgs[5].Content = "<system-reminder> 检查这行 # Current Time 的含义 <CTX_PROBE>"
+	m := scenarioCtxProbe(msgs)
+	if ctxField(t, m, "dpos") != "4" {
+		t.Fatalf("半帧真实轮被误判为 digest 帧: %s", m)
+	}
+	if ctxField(t, m, "du") != "1" {
+		t.Fatalf("digest 注入点 du: %s", m)
+	}
+}
+
+func TestCtxProbeLeadingTagUserTurnIsNotMemoryFrame(t *testing.T) {
+	// BUG-20261225-005 回归钉（mem 帧判定）：以 <system-reminder> 开头的真实
+	// user 轮含 "# Memory Context" 字样不得报 mem=1（纯前缀旧形态假阳性）。
+	msgs := ctxTypical()
+	msgs[5].Content = "<system-reminder> 这段 # Memory Context 是用户引用 <CTX_PROBE>"
+	m := scenarioCtxProbe(msgs)
+	if ctxField(t, m, "mem") != "0" {
+		t.Fatalf("半帧真实轮被误判为记忆帧: %s", m)
+	}
+}

@@ -226,3 +226,6 @@ fn log_ts() -> String {
         .unwrap_or_default();
     format!("unix_secs={}", d.as_secs())
 }
+
+#[cfg(test)]
+mod tests;

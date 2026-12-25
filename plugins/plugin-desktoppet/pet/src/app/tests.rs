@@ -179,18 +179,22 @@ fn apply_config_key_roam_area_strict_elements() {
 fn apply_config_key_colors_reject_bad_hex() {
     let mut s = crate::server::Shared::default();
     let colors0 = s.colors;
-    for bad in ["red", "#GGGGGG", "#FFF", "12345", ""] {
+    // BUG-20261224-006/R6557：六键逐一环测——原仅 hair 单键钉，其余五键接线无钉（A15 变异 RED=0 实证）
+    for part in ["skin", "hair", "shirt", "pants", "shoes", "eye"] {
+        let key = format!("color.{part}");
+        for bad in ["red", "#GGGGGG", "#FFF", "12345", ""] {
+            assert_eq!(
+                apply_config_key(&mut s, &key, &json!(bad)),
+                ConfigSetVerdict::BadValue("需要 #RRGGBB 颜色字符串"),
+                "坏色值 {bad:?} 应拒绝（{key}）"
+            );
+        }
+        // 非字符串同样拒绝
         assert_eq!(
-            apply_config_key(&mut s, "color.hair", &json!(bad)),
-            ConfigSetVerdict::BadValue("需要 #RRGGBB 颜色字符串"),
-            "坏色值 {bad:?} 应拒绝"
+            apply_config_key(&mut s, &key, &json!(16711680)),
+            ConfigSetVerdict::BadValue("需要 #RRGGBB 颜色字符串")
         );
     }
-    // 非字符串同样拒绝
-    assert_eq!(
-        apply_config_key(&mut s, "color.hair", &json!(16711680)),
-        ConfigSetVerdict::BadValue("需要 #RRGGBB 颜色字符串")
-    );
     assert!(s.colors == colors0, "坏色值不许改颜色");
     // 合法色照常（带 # 与不带 # 两形态）
     assert_eq!(
