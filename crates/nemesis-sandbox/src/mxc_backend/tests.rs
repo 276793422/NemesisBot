@@ -30,6 +30,7 @@ fn spec() -> MxcSpawnSpec {
         working_dir: PathBuf::from("C:/bot/workspace"),
         home: PathBuf::from("C:/bot"),
         extra_roots: Vec::new(),
+        read_extra_roots: Vec::new(),
         request_line: "{\"tool\":\"exec\"}\n".to_string(),
         timeout: Duration::from_secs(60),
     }
@@ -161,6 +162,52 @@ fn extra_roots_extend_readwrite_paths() {
         fs.readwrite_paths,
         vec!["C:/bot/workspace", "C:/projects/demo"],
         "容器读写根 = 工作区 + extra_roots"
+    );
+}
+
+#[test]
+fn read_extra_roots_extend_readonly_never_readwrite() {
+    // R6（读族放行根透传收口，2026-12-25）：外部读根进 readonly（home 同
+    // 档——读得到写不了），绝不进 readwrite（写面零扩大）。
+    let mut s = spec();
+    s.read_extra_roots = vec![PathBuf::from("C:/other/goals")];
+    let req = build_container_request(&s, "open", &[]).expect("builds");
+    let fs = req.filesystem.expect("filesystem policy present");
+    assert_eq!(
+        fs.readonly_paths,
+        vec!["C:/bot", "C:/other/goals"],
+        "读根 = 只读档追加（home 之后）"
+    );
+    assert_eq!(
+        fs.readwrite_paths,
+        vec!["C:/bot/workspace"],
+        "读根绝不进读写清单（写面零扩大）"
+    );
+}
+
+#[test]
+fn read_root_inside_readwrite_subtree_is_skipped() {
+    // 防「ro 条目降级 rw 子树」：引擎对 ro/rw 重叠的裁决细节是原生侧黑
+    // 盒——落在工作区 / extra_roots 子树内的读根跳过不进 readonly（随
+    // rw 父根本就可读），只有外部读根显式进只读档。
+    let mut s = spec();
+    s.read_extra_roots = vec![
+        PathBuf::from("C:/bot/workspace/goals"),
+        PathBuf::from("C:/projects/demo/goals"),
+        PathBuf::from("C:/other/goals"),
+    ];
+    s.extra_roots = vec![PathBuf::from("C:/projects/demo")];
+    let req = build_container_request(&s, "open", &[]).expect("builds");
+    let fs = req.filesystem.expect("filesystem policy present");
+    assert_eq!(
+        fs.readonly_paths,
+        vec!["C:/bot", "C:/other/goals"],
+        "读写根子树内的读根跳过，只有外部读根进只读档"
+    );
+    assert_eq!(
+        fs.readwrite_paths,
+        vec!["C:/bot/workspace", "C:/projects/demo"],
+        "读写清单不受读根影响"
     );
 }
 

@@ -1155,6 +1155,10 @@ pub struct DelegateStartTool {
     /// 先问一次（与 background_start 同规，见
     /// [`crate::loop_tools::EditorGate`]）。None = 旧行为。
     editor_gate: Option<crate::loop_tools::EditorGate>,
+    /// 统一围栏（2026-12-23）：cwd 放行域走
+    /// `WorkspaceBoundary::allows_cwd`（主根 ∪ 附加放行根，见
+    /// [`resolve_cwd`]）。None = 旧行为（单根比对——基线/既有测试构造）。
+    boundary: Option<std::sync::Arc<crate::loop_tools::WorkspaceBoundary>>,
 }
 
 impl DelegateStartTool {
@@ -1180,6 +1184,7 @@ impl DelegateStartTool {
             default_permission_mode,
             manager,
             editor_gate: None,
+            boundary: None,
         }
     }
 
@@ -1187,6 +1192,17 @@ impl DelegateStartTool {
     /// `SharedToolConfig.workspace_boundary.editor_gate` 提取传入）。None = 旧行为。
     pub fn with_editor_gate(mut self, gate: Option<crate::loop_tools::EditorGate>) -> Self {
         self.editor_gate = gate;
+        self
+    }
+
+    /// 统一围栏链式注入（2026-12-23）：装配点传
+    /// `SharedToolConfig.workspace_boundary`（delegate_start 构造点在
+    /// registry 之外，装配点单独接线——exec 族同款）。
+    pub fn with_boundary(
+        mut self,
+        boundary: std::sync::Arc<crate::loop_tools::WorkspaceBoundary>,
+    ) -> Self {
+        self.boundary = Some(boundary);
         self
     }
 }
@@ -1214,7 +1230,7 @@ impl Tool for DelegateStartTool {
                 "prompt": {"type": "string",
                            "description": "Initial task text (optional; can steer later instead)"},
                 "cwd": {"type": "string",
-                        "description": "Working directory (default: workspace root; confined to workspace)"},
+                        "description": "Working directory (default: workspace root; confined to the workspace and its allowed extra dirs)"},
                 "resume_session_id": {"type": "string",
                                       "description": "claude only: session id from a previous delegate_output to continue"},
                 "permission_mode": {"type": "string",
@@ -1252,6 +1268,7 @@ impl Tool for DelegateStartTool {
             self.restrict,
             v["cwd"].as_str(),
             self.editor_gate.as_ref(),
+            self.boundary.as_deref(),
         )?;
         let prompt = v["prompt"].as_str().map(|s| s.to_string());
         let resume = v["resume_session_id"]

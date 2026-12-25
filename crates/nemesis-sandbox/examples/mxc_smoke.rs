@@ -1301,6 +1301,7 @@ fn main() {
             working_dir: std::path::PathBuf::from(ws_dir),
             home: std::path::PathBuf::from(home),
             extra_roots: Vec::new(),
+            read_extra_roots: Vec::new(), // R6：smoke 探针不测读根，恒空
             request_line: format!(
                 "{}\n",
                 serde_json::json!({
@@ -1448,6 +1449,7 @@ fn main() {
             working_dir: std::path::PathBuf::from(ws_dir),
             home: std::path::PathBuf::from(home),
             extra_roots: Vec::new(),
+            read_extra_roots: Vec::new(), // R6：smoke 探针不测读根，恒空
             request_line: format!(
                 "{}\n",
                 serde_json::json!({
@@ -1489,6 +1491,7 @@ fn main() {
             working_dir: std::path::PathBuf::from(ws_dir),
             home: std::path::PathBuf::from(home),
             extra_roots: Vec::new(),
+            read_extra_roots: Vec::new(), // R6：smoke 探针不测读根，恒空
             request_line: format!(
                 "{}\n",
                 serde_json::json!({

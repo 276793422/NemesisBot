@@ -198,6 +198,11 @@ mod exec_editor_gate_tests;
 // cwd 实际落 workspace 内（marker/proof 效果面断言）+ 界外恒拒绝。
 #[cfg(test)]
 mod exec_cwd_base_tests;
+// exec 族 cwd 围栏统一升格（2026-12-23 统一围栏）：allows_cwd 判定矩阵
+// + resolve_cwd 多根矩阵 + 六工具扩展目录行为化端到端 + registry 自检
+// （凡带目录参数的注册工具必过围栏——「栅栏函数在每扇门前面」表面锁）。
+#[cfg(test)]
+mod cwd_fence_tests;
 // ReadFileTool 读侧内存闸（20MB 帽）——超帽拒绝（含 offset/limit 分段）
 // / 帽内行为不变 / 分段切片回归。
 #[cfg(test)]

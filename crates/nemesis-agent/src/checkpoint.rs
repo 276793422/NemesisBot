@@ -21,6 +21,22 @@
 //!   开启后重建式清扫影子库自有对象（保留集 = 最近 N turn ∪ N 天 ∪
 //!   undo/redo 栈触达 tree；重建式不碰主仓 `.git/objects`），见
 //!   `checkpoint/gc.rs`。
+//!   **多根快照（统一围栏批次 3，2026-12-24）**：扩展根（**用户工作根**：
+//!   注册表 extra_dirs ∪ 知识库配对双根）各自有独立影子库
+//!   `{影子库.parent()}/xroots/<sha256 前 8 hex>.git`，begin 逐根捕获
+//!   tree 进 `Checkpoint.extra_trees`，restore / 冲突预检对每根跑同款
+//!   diff——exec/shell 在扩展目录的副作用也进回退安全网（此前影子树只罩
+//!   主根，扩展目录执行面是完全盲区）。xroots 库不写 alternates、不跑
+//!   `is_workspace_ignored`；嵌套 `.git` 子目录以目录形态条目交回调裁决
+//!   （`is_directory_form` skip）——嵌套仓整体 opaque 不进快照、rewind 不
+//!   触碰；gc 暂不覆盖 xroots 库（诚实边界声明见 `checkpoint/gc.rs`
+//!   模块文档）。
+//!   **根集合规则**：快照只收用户工作根——Bot 域内部放行根（agent_home /
+//!   `<ws>/agents/`：多会话共有的运行时属主数据域，且项目 store 自身就
+//!   落 agent_home 下）绝不进快照：喂进去 = 自指快照逐 turn 自变、空 turn
+//!   也落盘、影子库无界增长，rewind 还会强制回滚连坐其他会话的 Bot 域
+//!   资产。装配面正向派生（`agent_factory::shared::checkpoint_extra_roots`）
+//!   + `set_extra_roots` 注册闸（自指 / 主根内 / 嵌套三条丢弃规则）双保险。
 //! - **JSON 回落**（约束）：无 `.git`、`.git` 是文件（linked worktree/
 //!   submodule）、或影子库初始化失败 → 原有 git-free JSON 快照（每个 turn
 //!   一个 JSON 文件，`FileSnap` 存全文）原样保留，行为逐字节不变。
@@ -37,7 +53,8 @@
 //! 落盘纪律（2026-08-30）：**只有产生了文件快照的 turn 才落盘**。内部请求
 //! （history 翻页/watchdog）的空 turn 只存在于内存、不写文件。git 模式
 //! `begin` 时若工作区 tree 与上一 turn 不同（shell 副作用已发生）也落盘，
-//! 否则空 turn 同样跳过——翻页请求不留壳。
+//! 否则空 turn 同样跳过——翻页请求不留壳。统一围栏批次 3：任一扩展根
+//! tree 变化同样参与落盘纪律（纯 exec 副作用 turn 的回退基线也要落盘）。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -72,6 +89,47 @@ pub struct FileSnap {
     /// 归属，维持旧删除语义）。
     #[serde(default)]
     pub kind: Option<FileChangeKind>,
+}
+
+/// 单个扩展根的 turn 树快照（统一围栏批次 3：checkpoint 多根——扩展目录
+/// 的 exec/shell 副作用此前不进任何快照，rewind 完全不回退）。
+///
+/// `root` 存**绝对路径**：restore 按记录直接写回，不依赖装配时注册表现场
+/// （扩展根被移除后 rewind 仍可按记录恢复，根目录消失则诚实进 failures）。
+/// `tree` = begin 时刻该根影子库的 tree hex。JSON 回落形态恒空（无影子
+/// 库，既有「只有声明面」约束不变）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExtraTreeSnapshot {
+    pub root: String,
+    pub tree: String,
+}
+
+/// 祖先形态扩展根的主根排除键（统一围栏批次 3）：扩展根影子库的 workdir
+/// 键与主根键，均为 [`CheckpointStore::path_key`] 形态（构造见
+/// [`CheckpointStore::main_root_exclusion`]）。add_all 回调裁决零 IO。
+#[cfg(feature = "checkpoint-git")]
+struct MainRootExclusion {
+    workdir: String,
+    main: String,
+}
+
+#[cfg(feature = "checkpoint-git")]
+impl MainRootExclusion {
+    /// `path` = 扩展根影子库 repo 相对路径；落在主根下 → true。
+    fn under(&self, path: &Path) -> bool {
+        let full = format!(
+            "{}/{}",
+            self.workdir,
+            CheckpointStore::norm_path_form(&path.to_string_lossy())
+        );
+        // 回调拿到的是盘上**原样大小写**的相对路径，而 `workdir` / `main`
+        // 两侧键已是 `path_key` 形态（Windows 折叠过大小写）——路径段必须
+        // 按同一口径归一后再比，否则目录名带大写（真实项目目录的常态）时
+        // 比对恒 false、排除整体失效（2026-12-25 提交前复审实证修复：
+        // `MyProject/code.txt` 进了扩展树；全小写夹具曾把它掩盖成绿）。
+        let full = CheckpointStore::path_key(Path::new(&full));
+        CheckpointStore::key_contains(&self.main, &full)
+    }
 }
 
 /// 单路径「变更后指纹」——turn 收尾封印
@@ -147,6 +205,10 @@ pub struct Checkpoint {
     pub sealed: bool,
     #[serde(default)]
     pub session: Option<String>,
+    /// 扩展根树快照（统一围栏批次 3；serde default 兼容旧索引条目——旧
+    /// 条目空 vec = 旧行为逐字节不变）。
+    #[serde(default)]
+    pub extra_trees: Vec<ExtraTreeSnapshot>,
 }
 
 /// Picker-facing summary of a checkpoint (no file contents).
@@ -362,6 +424,13 @@ pub struct CheckpointStore {
     root: PathBuf,
     /// 影子库位置（懒探测输入；构造期只存路径零 fs 副作用）。
     shadow: PathBuf,
+    /// 扩展根集合（统一围栏批次 3）：装配时经 [`Self::set_extra_roots`] 注入
+    /// ——**只收用户工作根**（注册表 extra_dirs ∪ 知识库配对双根；装配规则
+    /// 单一真相源 `agent_factory::shared::checkpoint_extra_roots`），Bot 域
+    /// 内部放行根（agent_home / `<ws>/agents/`）绝不进快照。运行中改根需
+    /// loop 重启生效（与 boundary 语义一致）。空 = 多根面整体静默（旧行
+    /// 为逐字节不变）。
+    extra_roots: parking_lot::RwLock<Vec<PathBuf>>,
     /// git 后端**懒探测槽**（2026-11-30 项目 home 惰性物化）：构造期不再
     /// 探测 `.git`/init 影子库——首次经 [`Self::git_backend`] 访问才执行
     /// （OnceLock 全局恰一次；`None` = 已探测且无后端，JSON 回落不重试）。
@@ -495,6 +564,7 @@ impl CheckpointStore {
             dir,
             root,
             shadow,
+            extra_roots: parking_lot::RwLock::new(Vec::new()),
             git: std::sync::OnceLock::new(),
             inner: Mutex::new(Inner {
                 done: Vec::new(),
@@ -531,6 +601,175 @@ impl CheckpointStore {
         } else {
             CheckpointBackend::Json
         }
+    }
+
+    /// 统一围栏批次 3：注入扩展根集合（装配点构造后调用一次）。相对输入
+    /// join 主根成绝对；去重保原序（同路径双注册只留一份，大小写/分隔符
+    /// 差异按归一形态判重）。空 = 多根面整体静默（旧行为逐字节不变）。
+    ///
+    /// 注册闸三条丢弃规则（词法比对零 IO——根目录允许尚不存在；装配面的
+    /// 根集合规则见 `agent_factory::shared::checkpoint_extra_roots`，这里是
+    /// store 级防线，防装配回归把不该快照的根喂进来）：
+    /// - **等于/位于主根内**（丢弃）：主 tree 已覆盖；重复快照 = 重复
+    ///   存储 + 重复恢复。相对输入 join 主根后恒落主根内，同归此条（先于
+    ///   自指判定——主根内的子目录含本 store 目录是常态，不算异常）。
+    /// - **自指**（丢弃 + warn）：根包含本 store 自身目录（索引 JSON /
+    ///   扩展根影子库落点）或主影子库。喂进去 = `add_all` 把本 store 自己
+    ///   的索引与**正在写的**影子库扫进自己的 tree：逐 turn 自变永不收敛
+    ///   → `extra_changed` 恒真、空 turn 也落盘、影子库无界增长（xroots
+    ///   无 gc）。项目 loop 常规形态 store 落 `agent_home/checkpoints/`，
+    ///   agent_home 与 `<ws>/agents/` 都命中本条。
+    /// - **被已保留根包含**（丢弃）：外层根同语义全覆盖；外层根后到则
+    ///   取代已保留的内层根（占其位，保序稳定、与输入顺序无关）。
+    ///
+    /// 外层根**包含主根**（祖先形态，如知识库 code_root 是项目目录的父
+    /// 目录）合法保留：捕获时跳过主根下的路径（见 `write_extra_tree`），
+    /// 主根归主 tree 独占。
+    pub fn set_extra_roots(&self, roots: Vec<PathBuf>) {
+        let own_dirs: Vec<PathBuf> = self
+            .dir
+            .iter()
+            .cloned()
+            .chain(std::iter::once(self.shadow.clone()))
+            .collect();
+        let mut out: Vec<PathBuf> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for r in roots {
+            let abs = if r.is_absolute() {
+                r
+            } else {
+                self.root.join(r)
+            };
+            let key = Self::norm_path_form(&abs.to_string_lossy()).to_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            if Self::contains_path(&self.root, &abs) {
+                continue;
+            }
+            if own_dirs.iter().any(|d| Self::contains_path(&abs, d)) {
+                warn!(
+                    "[checkpoint] 扩展根 {} 包含 checkpoint 存储自身（自指快照：索引/影子库被扫进自己的 tree），已剔除不进多根快照",
+                    abs.display()
+                );
+                continue;
+            }
+            if out.iter().any(|kept| Self::contains_path(kept, &abs)) {
+                continue;
+            }
+            // 外层根后到：摘掉已被它包含的内层根，占首个内层根的位。
+            let mut slot = None;
+            let mut idx = 0;
+            while idx < out.len() {
+                if Self::contains_path(&abs, &out[idx]) {
+                    if slot.is_none() {
+                        slot = Some(idx);
+                    }
+                    out.remove(idx);
+                } else {
+                    idx += 1;
+                }
+            }
+            match slot {
+                Some(i) => out.insert(i, abs),
+                None => out.push(abs),
+            }
+        }
+        *self.extra_roots.write() = out;
+    }
+
+    /// 已注册扩展根（绝对路径，保序）——装配面观测口（规则落点证据）。
+    pub fn extra_roots(&self) -> Vec<PathBuf> {
+        self.extra_roots.read().clone()
+    }
+
+    /// 路径可比键（零 IO）：[`Self::norm_path_form`] 归一 + 大小写折叠仅
+    /// Windows（大小写不敏感文件系统——Linux 上仅大小写不同的两个根是真实
+    /// 不同的目录，不得按包含处理）。
+    fn path_key(p: &Path) -> String {
+        let s = Self::norm_path_form(&p.to_string_lossy());
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    }
+
+    /// 键包含判定：相等，或 `inner` 位于 `outer` 之内（按路径组件——前缀后
+    /// 必须跟分隔符，兄弟目录 `ab/` 不算 `a/` 的内层）。
+    fn key_contains(outer: &str, inner: &str) -> bool {
+        inner == outer || inner.starts_with(&format!("{outer}/"))
+    }
+
+    /// 词法包含判定（零 IO）：双方 [`Self::path_key`] 后比对。
+    fn lexically_contains(outer: &Path, inner: &Path) -> bool {
+        Self::key_contains(&Self::path_key(outer), &Self::path_key(inner))
+    }
+
+    /// 路径包含判定：词法先行；词法不中且双方在盘 → canonicalize 后再比
+    /// 一次（8.3 短名 / 大小写 / 链接形态差异兜底，`repo_relative_path`
+    /// 同款纪律；任一方不在盘 = 只认词法结论）。
+    fn contains_path(outer: &Path, inner: &Path) -> bool {
+        if Self::lexically_contains(outer, inner) {
+            return true;
+        }
+        let (Ok(o), Ok(i)) = (std::fs::canonicalize(outer), std::fs::canonicalize(inner)) else {
+            return false;
+        };
+        Self::lexically_contains(&o, &i)
+    }
+
+    /// 扩展根归一匹配键（统一围栏批次 3）：norm + 大小写折叠。条目里的
+    /// `ExtraTreeSnapshot.root` 与注册表 / 目标条目的根配对同走此函数——
+    /// 跨会话形态漂移（大小写/分隔符）不致基线配对失败。
+    #[cfg(feature = "checkpoint-git")]
+    fn extra_root_matches(a: &str, b: &str) -> bool {
+        Self::norm_path_form(a).to_lowercase() == Self::norm_path_form(b).to_lowercase()
+    }
+
+    /// 扩展根 → 其独立影子库路径：`{主影子库.parent()}/xroots/<sha256(归一
+    /// 形态+大小写折叠) 前 8 hex>.git`（统一围栏批次 3）。hex 命名规避路径
+    /// 非法字符与长度上限；归一键保证同根不同形态映射同一库。主影子库无
+    /// 父目录时回落主影子库自身路径旁（防御性，正常装配恒有 parent）。
+    #[cfg(feature = "checkpoint-git")]
+    fn xroot_shadow_path(&self, root: &Path) -> PathBuf {
+        let key = Self::norm_path_form(&root.to_string_lossy()).to_lowercase();
+        let mut hasher = Sha256::new();
+        hasher.update(key.as_bytes());
+        let digest = format!("{:x}", hasher.finalize());
+        let base = self
+            .shadow
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.shadow.clone());
+        base.join("xroots").join(format!("{}.git", &digest[..8]))
+    }
+
+    /// 声明路径 → 扩展根影子库 repo 相对路径（预检排除集归一；统一围栏
+    /// 批次 3）。`..` / 界外 / 相对输入（相对形态恒指主根，扩展根声明惯
+    /// 用绝对）→ None（消费方丢弃，与 `repo_relative_path` 同语义）。词法
+    /// 剥根先行，canonicalize 兜底（8.3 短名 / 大小写差异；已删文件此路
+    /// 不可达——与 `repo_relative_path` 同限制）。
+    #[cfg(feature = "checkpoint-git")]
+    fn xroot_relative(&self, root: &Path, path: &str) -> Option<String> {
+        if path.contains("..") {
+            return None;
+        }
+        let norm = Self::norm_path_form(path);
+        if !norm.is_empty() && !norm.starts_with('/') && !Self::is_windows_abs(&norm) {
+            return None;
+        }
+        let root_norm = Self::norm_path_form(&root.to_string_lossy());
+        let prefix = format!("{root_norm}/");
+        if let Some(rest) = norm.strip_prefix(&prefix) {
+            if rest.is_empty() {
+                return None;
+            }
+            return Some(rest.to_string());
+        }
+        let file = std::fs::canonicalize(path).ok()?;
+        let root_c = std::fs::canonicalize(root).ok()?;
+        let rel = file.strip_prefix(&root_c).ok()?;
+        if rel.as_os_str().is_empty() {
+            return None;
+        }
+        Some(Self::norm_path_form(&rel.to_string_lossy()))
     }
 
     // ------------------------------------------------------------------
@@ -755,16 +994,115 @@ impl CheckpointStore {
     /// 非空全匹配 spec（`**` 递归匹配含子目录），不能用空数组表示「全部」。
     #[cfg(feature = "checkpoint-git")]
     fn write_current_tree(repo: &mut git2::Repository) -> Result<String, String> {
-        let gitlinks = Self::collect_gitlinks(repo);
+        Self::write_tree_impl(repo, false, None)
+    }
+
+    /// 扩展根现状 → 该根影子库 tree hex（统一围栏批次 3：checkpoint 多根）。
+    /// 与主根同款 add_all 语义的刻意差异：不收集/重建 gitlink（extra root
+    /// 无父仓 index 声明面；嵌套 `.git` 子目录以目录形态条目交回调裁决，
+    /// `is_directory_form` skip = 嵌套仓整体 opaque 不进快照，形态被
+    /// xroots_tests 直核影子树钉死）；`.git` 路径组件 skip 是防御性双保险
+    /// （不依赖 libgit2 遍历的内置跳过行为）；不跑 is_workspace_ignored
+    /// （extra root 无属主目录语义——主根的 logs/cluster 是运行时垃圾，
+    /// 扩展目录里可能是用户真实内容）。
+    ///
+    /// `main_root` = 本 store 主根：扩展根是主根的**祖先**时（合法注册
+    /// 形态，见 `set_extra_roots`）跳过主根下的路径——主根归主 tree 独占
+    /// （否则同一批文件在两个对象库各存一份）。常态下 libgit2 自己也不下
+    /// 钻主根（Git 后端 ⟹ 主根有 `.git/` 目录 ⟹ 嵌套仓目录形态条目，
+    /// `is_directory_form` 已 skip）；本判定兜的是**已下钻**形态——扩展根
+    /// 影子 index 里已有主根前缀条目时 libgit2 无视 `.git` 继续下钻
+    /// （`contains_oitem` 先于 `.git` 检查，diff_generate.c:1068-1075），
+    /// 那一刻起主根文件进两棵树：跨该时刻 rewind 时扩展根恢复会把主根
+    /// 文件当「Added」物理删除。主根不是扩展根的内层时排除集恒空（零开销）。
+    #[cfg(feature = "checkpoint-git")]
+    fn write_extra_tree(repo: &mut git2::Repository, main_root: &Path) -> Result<String, String> {
+        Self::write_tree_impl(repo, true, Some(main_root))
+    }
+
+    /// 祖先形态扩展根的主根排除键（统一围栏批次 3）：每次 tree 写入解析
+    /// 一次，回调内只做字符串比对。两侧键优先对齐到同一形态——词法已对齐
+    /// （常态）零 IO；形态漂移（8.3 短名 / 大小写 / 链接）时双方
+    /// canonicalize。`None` = 无需排除（主根不是扩展根的内层，或主根形态
+    /// 自身）。
+    #[cfg(feature = "checkpoint-git")]
+    fn main_root_exclusion(
+        workdir: Option<&Path>,
+        main_root: Option<&Path>,
+    ) -> Option<MainRootExclusion> {
+        let workdir = workdir?;
+        let main_root = main_root?;
+        let (workdir_key, main_key) = if Self::lexically_contains(workdir, main_root) {
+            (Self::path_key(workdir), Self::path_key(main_root))
+        } else {
+            let (Ok(w), Ok(m)) = (
+                std::fs::canonicalize(workdir),
+                std::fs::canonicalize(main_root),
+            ) else {
+                return None;
+            };
+            if !Self::lexically_contains(&w, &m) {
+                return None;
+            }
+            (Self::path_key(&w), Self::path_key(&m))
+        };
+        Some(MainRootExclusion {
+            workdir: workdir_key,
+            main: main_key,
+        })
+    }
+
+    /// 路径是否含 `.git` 组件（嵌套 git 仓边界——两形态回调都挂，防御性
+    /// 显式钉住语义）。
+    #[cfg(feature = "checkpoint-git")]
+    fn has_dotgit_component(path: &Path) -> bool {
+        path.components().any(|c| c.as_os_str() == ".git")
+    }
+
+    /// 目录形态条目（尾斜杠，如 `nested/`）——未声明嵌套 git 仓的 add_all
+    /// 裁决面。机制（libgit2 1.9.7 `diff_generate.c::
+    /// handle_unmatched_new_item` 源码 + 探针实测双重核实）：add_all 走
+    /// index→workdir diff；未跟踪目录**含 `.git` 且影子 index 无该前缀
+    /// 条目**时不下钻，以目录本身为一条未跟踪 delta 交回调裁决（不是产
+    /// gitlink）；放行（返回 0）= `add_bypath("nested/")` 撞 index 路径
+    /// 校验（`invalid path: 'nested/'; class=Index (10)`），add_all 整体
+    /// 失败——该根/该 turn 捕获被打挂。主根未声明嵌套仓走同一条 add_all
+    /// 路径（delta 生成与回调内容无关），同族坑一并修。skip = 嵌套仓整体
+    /// opaque：内容不进快照、rewind 不触碰（与主根已声明子模块的 gitlink
+    /// opaque 纪律同向）。空目录到不了回调（diff 生成阶段下钻无未忽略
+    /// 文件即弹记录，git 本就不跟踪空目录）。
+    #[cfg(feature = "checkpoint-git")]
+    fn is_directory_form(path: &Path) -> bool {
+        path.to_string_lossy().ends_with('/')
+    }
+
+    /// add_all → write_tree 共享实现（主根 / 扩展根两形态；libgit2 坑注
+    /// 单一真相源见 `write_current_tree` 文档）。
+    #[cfg(feature = "checkpoint-git")]
+    fn write_tree_impl(
+        repo: &mut git2::Repository,
+        extra_mode: bool,
+        main_root: Option<&Path>,
+    ) -> Result<String, String> {
+        let gitlinks = if extra_mode {
+            Vec::new()
+        } else {
+            Self::collect_gitlinks(repo)
+        };
         let mut index = repo.index().map_err(|e| e.to_string())?;
 
         // 影子 index 跨 turn 复用；先清掉旧 gitlink，防真实主仓移除子模块后
         // 幽灵 160000 条目永久残留。当前 gitlink 会在 add_all 后统一重建。
-        let stale_gitlinks = index
-            .iter()
-            .filter(|entry| entry.mode == 0o160000)
-            .map(|entry| entry.path.to_vec())
-            .collect::<Vec<_>>();
+        // （extra_mode 无 gitlink 面，整体跳过。）
+        let stale_gitlinks = if extra_mode {
+            Vec::new()
+        } else {
+            index
+                .iter()
+                .filter(|entry| entry.mode == 0o160000)
+                .map(|entry| entry.path.to_vec())
+                .collect::<Vec<_>>()
+        };
         for path in stale_gitlinks {
             let rel = String::from_utf8_lossy(&path);
             index
@@ -772,13 +1110,31 @@ impl CheckpointStore {
                 .map_err(|e| format!("清理影子 gitlink {rel} 失败: {e}"))?;
         }
 
+        // 祖先形态扩展根：主根下路径跳过（键已预解析，回调内零 IO）。
+        let main_excl = Self::main_root_exclusion(repo.workdir(), main_root);
+        // 忽略表分模式（2026-12-25 提交前复审拍板）：主根套 workspace 全表
+        // （主 workspace 系统目录语境）；扩展根套精简表
+        // `is_universal_ignored`——全表的 images/bin/logs/config 等语境
+        // 条目对用户挂载目录可能是内容（静默忽略 = rewind 盲区），精简表
+        // 只收通用构建产物，防无 `.gitignore` 大目录的全量哈希。词表单一
+        // 真相源在 nemesis-path（UNIVERSAL_IGNORED_DIRS ⊆ 全表，测试钉死）。
+        let ignored = |p: &Path| {
+            if extra_mode {
+                nemesis_path::is_universal_ignored(p)
+            } else {
+                nemesis_path::is_workspace_ignored(p)
+            }
+        };
         index
             .add_all(
-                ["**"], // 见下方坑注：空 pathspec + 回调 = libgit2 空指针崩
+                ["**"], // 见上方坑注：空 pathspec + 回调 = libgit2 空指针崩
                 git2::IndexAddOption::DEFAULT,
                 Some(&mut |path: &Path, _spec: &[u8]| {
-                    if nemesis_path::is_workspace_ignored(path)
+                    if Self::has_dotgit_component(path)
+                        || Self::is_directory_form(path)
+                        || ignored(path)
                         || Self::is_gitlink_path(path, &gitlinks)
+                        || main_excl.as_ref().is_some_and(|x| x.under(path))
                     {
                         1 // skip
                     } else {
@@ -819,10 +1175,26 @@ impl CheckpointStore {
     /// path=`"*"` 承载），不再静默返空。
     #[cfg(feature = "checkpoint-git")]
     fn git_restore(root: &Path, repo: &mut git2::Repository, target_hex: &str) -> RestoreReport {
+        Self::git_restore_between(root, repo, target_hex, &mut |repo| {
+            Self::write_current_tree(repo)
+        })
+    }
+
+    /// [`Self::git_restore`] 的根参数化形态（统一围栏批次 3）：主根 /
+    /// 扩展根共用同一 diff → checkout → 删除臂，现状 tree 写入由
+    /// `write_cur` 注入（主根 = `write_current_tree`、扩展根 =
+    /// `write_extra_tree`）。其余语义逐字节一致。
+    #[cfg(feature = "checkpoint-git")]
+    fn git_restore_between(
+        root: &Path,
+        repo: &mut git2::Repository,
+        target_hex: &str,
+        write_cur: &mut dyn FnMut(&mut git2::Repository) -> Result<String, String>,
+    ) -> RestoreReport {
         let mut report = RestoreReport::default();
         // 现状 tree（同样跳过运行时属主目录）。先做可变操作（index 写入），
         // 再拿 immutable 的 Tree 句柄——git2 的 Tree 借用 repo，顺序不能反。
-        let cur_hex = match Self::write_current_tree(repo) {
+        let cur_hex = match (write_cur)(repo) {
             Ok(h) => h,
             Err(e) => {
                 warn!("[checkpoint] 现状 tree 写入失败，放弃 git restore: {e}");
@@ -973,6 +1345,103 @@ impl CheckpointStore {
             }
         }
         report
+    }
+
+    // ------------------------------------------------------------------
+    // 扩展根捕获 / 恢复（统一围栏批次 3：checkpoint 多根）
+    // ------------------------------------------------------------------
+
+    /// begin 时刻逐扩展根捕获 tree 快照（统一围栏批次 3）。调用方必须已
+    /// 持主 op_lock（xroots 全部 git 操作复用主 op_lock——parking_lot 非重
+    /// 入，本函数绝不自取）。单根失败 = warn + degraded 报告 + 该根缺失，
+    /// 不牵连其余根（同主 tree 失败形态）。主 tree 写入失败时扩展根捕获
+    /// 照常进行（两根面互不牵连；主 tree None 的条目不参与树恢复目标
+    /// 选择，其 extras 仅作该根基线镜像）。`_gb` 仅为锁契约形状：调用方
+    /// 必须已持 `gb.op_lock`（本函数不自取、也不使用句柄本身）。
+    #[cfg(feature = "checkpoint-git")]
+    fn capture_extra_trees(&self, _gb: &GitBackend) -> Vec<ExtraTreeSnapshot> {
+        let roots = self.extra_roots.read().clone();
+        let mut out = Vec::new();
+        for root in roots {
+            let shadow = self.xroot_shadow_path(&root);
+            match Self::capture_one_extra_tree(&root, &shadow, &self.root) {
+                Ok(tree) => out.push(ExtraTreeSnapshot {
+                    root: root.to_string_lossy().to_string(),
+                    tree,
+                }),
+                Err(e) => {
+                    warn!(
+                        "[checkpoint] 扩展根 {} tree 写入失败（该根本 turn 不可回滚）: {e}",
+                        root.display()
+                    );
+                    nemesis_utils::degraded::report(
+                        "checkpoint_xroot_tree",
+                        format!(
+                            "扩展根 {} tree 写入失败（该根本 turn 不可回滚）: {e}",
+                            root.display()
+                        ),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// 单个扩展根的影子库 open-or-init + `write_extra_tree`（`main_root` =
+    /// 主根，祖先形态扩展根跳过主根下路径）。影子库 open 失败先自愈一次
+    /// 再重试（崩溃残留 lock 文件兜底；主库同款自愈在启动期，xroots 库
+    /// 按需触发）。不写 alternates（extra root 无真实主仓对象可复用）。
+    #[cfg(feature = "checkpoint-git")]
+    fn capture_one_extra_tree(
+        root: &Path,
+        shadow: &Path,
+        main_root: &Path,
+    ) -> Result<String, String> {
+        if !root.is_dir() {
+            return Err(format!("扩展根目录不存在: {}", root.display()));
+        }
+        let mut repo = if shadow.exists() {
+            Self::open_shadow(shadow, root).or_else(|_| {
+                Self::heal_shadow_repo(shadow);
+                Self::open_shadow(shadow, root)
+            })
+        } else {
+            Self::init_shadow(shadow, root)
+        }?;
+        Self::write_extra_tree(&mut repo, main_root)
+    }
+
+    /// 单个扩展根的树恢复（统一围栏批次 3）。调用方必须已持主 op_lock
+    /// （xroots 复用主 op_lock——parking_lot 非重入，本函数绝不自取）。
+    /// 根目录已消失 / 影子库缺失或不可用 → Err（调用方记 failures，诚实
+    /// 不静默）；恢复本身走与主根同款的 `git_restore_between`（write_cur
+    /// = `write_extra_tree`）。
+    #[cfg(feature = "checkpoint-git")]
+    fn restore_one_extra_tree(
+        store: &CheckpointStore,
+        root_str: &str,
+        target_hex: &str,
+    ) -> Result<RestoreReport, String> {
+        let root = PathBuf::from(root_str);
+        if !root.is_dir() {
+            return Err("扩展根目录已不存在，跳过该根恢复".to_string());
+        }
+        let shadow = store.xroot_shadow_path(&root);
+        if !shadow.exists() {
+            return Err("扩展根影子库不存在（快照捕获后从未成形），跳过该根恢复".to_string());
+        }
+        let mut repo = Self::open_shadow(&shadow, &root)
+            .or_else(|_| {
+                Self::heal_shadow_repo(&shadow);
+                Self::open_shadow(&shadow, &root)
+            })
+            .map_err(|e| format!("扩展根影子库不可用: {e}"))?;
+        Ok(Self::git_restore_between(
+            &root,
+            &mut repo,
+            target_hex,
+            &mut |repo| Self::write_extra_tree(repo, &store.root),
+        ))
     }
 
     // ------------------------------------------------------------------
@@ -1382,11 +1851,13 @@ impl CheckpointStore {
         // 结构性串行化全部 git 操作，非驻留化重构漏接本点后并发会话 begin
         // 直接撞影子库 index.lock，败者 turn tree=None → rewind 落到更早
         // tree 过度回退。
+        // 统一围栏批次 3：扩展根 trees 在同一 op_lock 持有段内捕获（xroots
+        // 复用主 op_lock，逐根独立影子库；主/扩展两根面互不牵连）。
         #[cfg(feature = "checkpoint-git")]
-        let tree_hex = match self.git_backend() {
+        let (tree_hex, extra_trees) = match self.git_backend() {
             Some(gb) => {
                 let _op = gb.op_lock.lock();
-                match gb
+                let tree_hex = match gb
                     .open()
                     .and_then(|mut repo| Self::write_current_tree(&mut repo))
                 {
@@ -1403,12 +1874,14 @@ impl CheckpointStore {
                         );
                         None
                     }
-                }
+                };
+                let extra_trees = self.capture_extra_trees(gb);
+                (tree_hex, extra_trees)
             }
-            None => None,
+            None => (None, Vec::new()),
         };
         #[cfg(not(feature = "checkpoint-git"))]
-        let tree_hex: Option<String> = None;
+        let (tree_hex, extra_trees): (Option<String>, Vec<ExtraTreeSnapshot>) = (None, Vec::new());
 
         let cp = Checkpoint {
             turn,
@@ -1420,6 +1893,7 @@ impl CheckpointStore {
             after: Vec::new(),
             sealed: false,
             session: session_key.map(str::to_string),
+            extra_trees,
         };
 
         let mut guard = self.inner.lock();
@@ -1429,12 +1903,22 @@ impl CheckpointStore {
         if let Some(prev) = &prev {
             guard.done.push(prev.clone());
         }
-        // 落盘纪律（git 模式）：tree 与上一 turn 一致 → 内容无变化，不落盘。
+        // 落盘纪律（git 模式）：主 tree 与上一条目一致 → 内容无变化，不落
+        // 盘。统一围栏批次 3：任一扩展根 tree 变化同样参与判定（纯 exec 副
+        // 作用 turn 的回退基线也要落盘）；extra_trees 空 = 多根面静默，判
+        // 定逐字节退回旧形态。
         let prev_tree = prev
             .as_ref()
             .and_then(|p| p.tree.clone())
             .or_else(|| guard.done.last().and_then(|c| c.tree.clone()));
-        let changed_since_prev = cp.tree.is_some() && (prev_tree.is_none() || prev_tree != cp.tree);
+        let prev_extra = prev
+            .as_ref()
+            .map(|p| p.extra_trees.clone())
+            .or_else(|| guard.done.last().map(|c| c.extra_trees.clone()))
+            .unwrap_or_default();
+        let extra_changed = !cp.extra_trees.is_empty() && prev_extra != cp.extra_trees;
+        let changed_since_prev =
+            (cp.tree.is_some() && (prev_tree.is_none() || prev_tree != cp.tree)) || extra_changed;
         guard.cur.insert(bucket.clone(), cp.clone());
         // 首 touch 去重只重置本会话桶（新 turn 新去重集；其他会话不动）。
         guard.seen.insert(bucket, HashSet::new());
@@ -1680,6 +2164,15 @@ impl CheckpointStore {
         // target 树条目的归属会话——首对差异（target → 首棵窗口树）归属
         // target 条目所属 turn 的执行窗口（即回退锚 turn 本身）。
         let target_meta: Option<(Option<String>, String)>;
+        // 统一围栏批次 3：扩展根树面预检的锁内收集。target_extra = 回退锚
+        // （scoped）/ from_turn 前最近带 tree 条目（global）——与 restore
+        // 的恢复基线同一条目同源；reference = 逐根「索引中最新」的 extra
+        // tree（对应 latest_tree_hex 的扩展根形态）；window_extra_trees =
+        // 归因窗口的 per-root 树序列（scoped 归因用，形态同 window_trees
+        // 的扩展根投影）。
+        let target_extra: Vec<ExtraTreeSnapshot>;
+        let reference_extra: Vec<ExtraTreeSnapshot>;
+        let window_extra_trees: Vec<(String, Option<String>, String)>;
         {
             let guard = self.inner.lock();
             let mut all: Vec<&Checkpoint> = guard.done.iter().collect();
@@ -1783,6 +2276,54 @@ impl CheckpointStore {
                     .find(|c| c.tree.is_some())
                     .map(|c| (c.session.clone(), c.tree.clone().unwrap()))
             };
+            // 统一围栏批次 3：扩展根预检收集（恢复基线条目与 restore 同源
+            // ——scoped 锚 / global from_turn 前最近带 tree 条目）。
+            target_extra = if scoped {
+                anchor
+                    .as_ref()
+                    .map(|a| a.extra_trees.clone())
+                    .unwrap_or_default()
+            } else {
+                all.iter()
+                    .filter(|c| c.turn <= from_turn)
+                    .rev()
+                    .find(|c| c.tree.is_some())
+                    .map(|c| c.extra_trees.clone())
+                    .unwrap_or_default()
+            };
+            // 逐根最新（升序遍历后写覆盖 = latest wins；某根捕获失败跳过
+            // 不阻断别的根——不同根的 reference 条目可以不同）。
+            let mut ref_by_root: Vec<ExtraTreeSnapshot> = Vec::new();
+            for c in all.iter() {
+                for t in &c.extra_trees {
+                    match ref_by_root
+                        .iter_mut()
+                        .find(|r| Self::extra_root_matches(&r.root, &t.root))
+                    {
+                        Some(slot) => slot.tree = t.tree.clone(),
+                        None => ref_by_root.push(t.clone()),
+                    }
+                }
+            }
+            reference_extra = ref_by_root;
+            // 归因窗口 per-root 树序列（不分会话——其他会话的树正是归属
+            // 证据，与 window_trees 同口径）。
+            window_extra_trees = if scoped {
+                all.iter()
+                    .filter(|c| !c.extra_trees.is_empty())
+                    .filter(|c| match anchor_time {
+                        Some(at) => checkpoint_begin_time(c).is_some_and(|ct| ct > at),
+                        None => c.turn > from_turn,
+                    })
+                    .flat_map(|c| {
+                        c.extra_trees
+                            .iter()
+                            .map(move |t| (t.root.clone(), c.session.clone(), t.tree.clone()))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         }
         report.other_session_paths = other_paths;
         let declared: std::collections::HashSet<String> =
@@ -1847,10 +2388,11 @@ impl CheckpointStore {
             }
             // （BUG-20261119-205）：全树补充同样经 op_lock 串行——
             // tree_diff_unchecked 内部有 write_current_tree（index 写入）。
-            let opened = {
-                let _op = gb.op_lock.lock();
-                gb.open()
-            };
+            // 批次 3 修正：旧形态锁只覆盖 open()（块尾即释放），diff/归因
+            // 实际裸奔、与注释承诺不符——锁提级到覆盖整个 git 段（含下方
+            // 扩展根预检）。
+            let _op = gb.op_lock.lock();
+            let opened = gb.open();
             let window_pairs: Vec<(Option<String>, String)> = window_trees
                 .into_iter()
                 .map(|(_, session, tree)| (session, tree))
@@ -1866,6 +2408,7 @@ impl CheckpointStore {
                         &target_hex,
                         &reference_hex,
                         &excluded,
+                        &mut |repo| Self::write_current_tree(repo),
                     );
                     // BUG-20261120-044：回退窗口内未声明偏离逐一归因——产生
                     // 它的 turn 窗口属于**其他会话**时，与声明路径同待遇进
@@ -1902,6 +2445,101 @@ impl CheckpointStore {
                     report.unchecked_new_paths.push(p);
                 }
             }
+
+            // 统一围栏批次 3：扩展根树面预检——恢复基线条目带该根时逐根跑
+            // 同款 tree_diff_unchecked（各自影子库，同一 op_lock 持有段内）。
+            // 产出路径带根前缀（绝对形态）进报告；目标条目缺该根 = restore
+            // 侧同样跳过（无基线），预检对齐跳过不误报。
+            for snap in &target_extra {
+                let root = PathBuf::from(&snap.root);
+                let Some(reference_tree) = reference_extra
+                    .iter()
+                    .find(|t| Self::extra_root_matches(&t.root, &snap.root))
+                    .map(|t| t.tree.clone())
+                else {
+                    continue;
+                };
+                let mut excluded_x: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                for p in declared.iter() {
+                    if let Some(r) = self.xroot_relative(&root, p) {
+                        excluded_x.insert(r);
+                    }
+                }
+                for c in &report.conflicts {
+                    if let Some(r) = self.xroot_relative(&root, &c.path) {
+                        excluded_x.insert(r);
+                    }
+                }
+                for p in &report.other_session_paths {
+                    if let Some(r) = self.xroot_relative(&root, p) {
+                        excluded_x.insert(r);
+                    }
+                }
+                let window_pairs_x: Vec<(Option<String>, String)> = window_extra_trees
+                    .iter()
+                    .filter(|(rc, _, _)| Self::extra_root_matches(rc, &snap.root))
+                    .map(|(_, s, t)| (s.clone(), t.clone()))
+                    .collect();
+                let shadow = self.xroot_shadow_path(&root);
+                if !root.is_dir() || !shadow.exists() {
+                    // 根/库已不在：预检信息缺失不误报；restore 侧对同一状
+                    // 态诚实报 failures——此处保持安静。
+                    continue;
+                }
+                let full = |rel: &str| -> String { root.join(rel).to_string_lossy().to_string() };
+                let (ex, ex_new, waves_x) = match Self::open_shadow(&shadow, &root) {
+                    Ok(mut repo_x) => {
+                        let (ex, ex_new, in_window_x) = Self::tree_diff_unchecked(
+                            &mut repo_x,
+                            &snap.tree,
+                            &reference_tree,
+                            &excluded_x,
+                            &mut |repo| Self::write_extra_tree(repo, &self.root),
+                        );
+                        let mut waves = Vec::new();
+                        // 归因同主根口径（global 模式 window_pairs_x 恒空
+                        // → 归因恒 None → 维持 silent 语义）。
+                        for rel in in_window_x {
+                            if let Some(owner) = Self::attribute_window_change(
+                                &repo_x,
+                                &window_pairs_x,
+                                &snap.tree,
+                                target_meta.as_ref().and_then(|(s, _)| s.as_deref()),
+                                &rel,
+                            ) && is_other_session(&owner, rewind_session)
+                            {
+                                waves.push(rel);
+                            }
+                        }
+                        (ex, ex_new, waves)
+                    }
+                    // open 失败 = 该根预检降级取空集（不误报；restore 侧
+                    // 同状态诚实报 failures）。
+                    Err(_) => (Vec::new(), Vec::new(), Vec::new()),
+                };
+                for rel in waves_x {
+                    let p = full(&rel);
+                    if !report.other_session_paths.contains(&p) {
+                        report.other_session_paths.push(p);
+                    }
+                }
+                for rel in ex {
+                    let p = full(&rel);
+                    if !report.unchecked_paths.contains(&p) {
+                        report.unchecked_paths.push(p);
+                    }
+                }
+                for rel in ex_new {
+                    let p = full(&rel);
+                    if !report.unchecked_paths.contains(&p)
+                        && !report.unchecked_new_paths.contains(&p)
+                    {
+                        report.unchecked_paths.push(p.clone());
+                        report.unchecked_new_paths.push(p);
+                    }
+                }
+            }
         }
         // checkpoint-git 关：全树 diff 段不编译，has_post 消费面消失。
         #[cfg(not(feature = "checkpoint-git"))]
@@ -1911,6 +2549,9 @@ impl CheckpointStore {
             window_trees,
             target_meta,
             scan_target_hex,
+            target_extra,
+            reference_extra,
+            window_extra_trees,
         );
         report
     }
@@ -1924,16 +2565,19 @@ impl CheckpointStore {
     /// 路径（BUG-20261120-044：单会话世界观 = 回退本意，但多会话共享索引
     /// 下产生者可以是其他会话——单列交调用方按窗口归因，归属其他会话时
     /// 补进波及面）。任何失败 = 空集（预检降级，不误报）。libgit2 借用
-    /// 规则同 git_restore：先可变（write_current_tree）再拿 immutable Tree
-    /// 句柄。
+    /// 规则同 git_restore：先可变（现状 tree 写入）再拿 immutable Tree
+    /// 句柄。`write_cur` 由调用方按根形态注入（主根 = write_current_tree、
+    /// 扩展根 = write_extra_tree——扫描模式必须与根语义一致，统一围栏
+    /// 批次 3）。
     #[cfg(feature = "checkpoint-git")]
     fn tree_diff_unchecked(
         repo: &mut git2::Repository,
         target_hex: &str,
         reference_hex: &str,
         declared: &std::collections::HashSet<String>,
+        write_cur: &mut dyn FnMut(&mut git2::Repository) -> Result<String, String>,
     ) -> (Vec<String>, Vec<String>, Vec<String>) {
-        let cur_hex = match Self::write_current_tree(repo) {
+        let cur_hex = match (write_cur)(repo) {
             Ok(h) => h,
             Err(_) => return (Vec::new(), Vec::new(), Vec::new()),
         };
@@ -2103,7 +2747,7 @@ impl CheckpointStore {
         // 么都没做，回执必须诚实反映（不得谎称「applied」）。scoped 下其他
         // 会话的条目不再掩蔽本会话的零条目信号（BUG-20261112-110 语义的
         // 会话精确化）。
-        let (target_hex, hybrid, capture_failures, no_entries) = {
+        let (target_hex, target_extra, hybrid, capture_failures, no_entries) = {
             let guard = self.inner.lock();
             let mut all: Vec<&Checkpoint> = guard.done.iter().collect();
             // cur 桶化——所有会话的进行中 turn 都参与全量收集。
@@ -2130,15 +2774,28 @@ impl CheckpointStore {
 
             // 窗口收窄后无任何条目 → no-op。
             if !all.iter().any(|c| window_member(c)) {
-                (None, Vec::new(), Vec::new(), true)
+                (None, Vec::new(), Vec::new(), Vec::new(), true)
             } else {
-                let target = if scoped {
-                    anchor.as_ref().and_then(|a| a.tree.clone())
+                // 统一围栏批次 3：扩展根恢复基线 = 提供主 tree 的**同一
+                // 条目**的 extra_trees（scoped = 锚；global = from_turn 前
+                // 最近带 tree 条目）。该条目缺某根条目 = 该根当时未捕获
+                // （未配置/捕获失败）→ restore 跳过该根（无基线；预检侧
+                // 对齐跳过）。
+                let (target, target_extra) = if scoped {
+                    match anchor.as_ref() {
+                        Some(a) => (a.tree.clone(), a.extra_trees.clone()),
+                        None => (None, Vec::new()),
+                    }
                 } else {
-                    all.iter()
+                    match all
+                        .iter()
                         .filter(|c| c.turn <= from_turn)
-                        .filter_map(|c| c.tree.clone())
-                        .next_back()
+                        .rev()
+                        .find(|c| c.tree.is_some())
+                    {
+                        Some(c) => (c.tree.clone(), c.extra_trees.clone()),
+                        None => (None, Vec::new()),
+                    }
                 };
                 // hybrid：工作区外的内容快照（git 模式才可能产生；earliest wins
                 // 同 JSON 模式）。in-root None = 「tree 负责」的跳过条件有两个
@@ -2189,7 +2846,7 @@ impl CheckpointStore {
                         hybrid.push((f.path.clone(), f.content.clone()));
                     }
                 }
-                (target, hybrid, capture_failures, false)
+                (target, target_extra, hybrid, capture_failures, false)
             }
         };
 
@@ -2215,7 +2872,7 @@ impl CheckpointStore {
                 // index 写入/文件哈希必须互斥，否则撕裂 begin 树 / index
                 // lock 竞态。
                 let _op = gb.op_lock.lock();
-                match gb.open() {
+                let mut r = match gb.open() {
                     Ok(mut repo) => Self::git_restore(&self.root, &mut repo, &target_hex),
                     Err(e) => {
                         // 跨模式（会话曾以 git 模式记录，现.git 消失回落 JSON）：tree
@@ -2225,18 +2882,42 @@ impl CheckpointStore {
                         );
                         RestoreReport::default()
                     }
+                };
+                // 统一围栏批次 3：扩展根逐根恢复（同一 op_lock 持有段内；
+                // xroots 复用主 op_lock，restore_one_extra_tree 不自取）。
+                // 与主影子库可用性**解耦**——xroots 库自持（不写 alternates、
+                // 不依赖主库对象），主库 open 失败不得连坐健康的扩展根
+                // （旧形态嵌在 open 成功分支内 = 主库坏则扩展根静默跳过）。
+                // 根消失 / 影子库不可用 / 逐文件失败 → failures 诚实，不静默。
+                for snap in &target_extra {
+                    match Self::restore_one_extra_tree(self, &snap.root, &snap.tree) {
+                        Ok(one) => r.merge(one),
+                        Err(e) => r.failures.push((snap.root.clone(), e)),
+                    }
                 }
+                r
             }
             None => {
                 warn!(
                     "[checkpoint] 目标 tree {target_hex} 存在但影子库不可用（JSON 形态），跳过工作区内恢复"
                 );
-                RestoreReport::default()
+                let mut r = RestoreReport::default();
+                // 跨模式回落下扩展根同样无从恢复（无 git 后端 = 无 op_lock
+                // 可依）——逐根诚实进 failures，不静默。纯 JSON 会话的条目
+                // extra_trees 恒空，零影响。
+                for snap in &target_extra {
+                    r.failures.push((
+                        snap.root.clone(),
+                        "扩展根恢复跳过：影子库后端不可用（JSON 形态）".to_string(),
+                    ));
+                }
+                r
             }
         });
         // checkpoint-git 关：git 时代索引（tree Some）诚实 no-op，不误删。
         #[cfg(not(feature = "checkpoint-git"))]
         let mut result: RestoreReport = {
+            let _ = &target_extra;
             warn!(
                 "[checkpoint] 目标 tree {target_hex} 存在但影子库未编译（checkpoint-git 关），跳过工作区内恢复"
             );
@@ -2812,3 +3493,9 @@ mod op_lock_tests;
 // 覆盖 done+cur 双桶（loop 自举依据）。全 git 形态。
 #[cfg(all(test, feature = "checkpoint-git"))]
 mod bug24_tests;
+
+// 统一围栏批次 3（checkpoint 多根）：扩展根捕获 / 恢复（exec 副作用回退
+// 基线）/ Added 删除臂 / hybrid 双臂并存 / 旧索引 serde default 兼容 /
+// 根消失与库损坏诚实失败 / 嵌套 .git 边界 / 落盘纪律。
+#[cfg(all(test, feature = "checkpoint-git"))]
+mod xroots_tests;

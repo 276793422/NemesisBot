@@ -6,11 +6,11 @@ pub mod session_kind;
 pub use paths::{
     AGENTS_ROOT_SEGMENT, ENTITY_SEGMENT, ENV_CONFIG, ENV_HOME, ENV_MCP_CONFIG, ENV_SCANNER_CONFIG,
     ENV_SECURITY_CONFIG, ENV_SKILLS_CONFIG, HOME_SEGMENT, PathManager, TYPED_HOME_CHAT_LOG,
-    UPLOADS_SEGMENT, WORKSPACE_IGNORED_DIRS, WORKSPACE_IGNORED_EXTS,
+    UNIVERSAL_IGNORED_DIRS, UPLOADS_SEGMENT, WORKSPACE_IGNORED_DIRS, WORKSPACE_IGNORED_EXTS,
     anchored_tree_chat_logs_in_workspace, board_wake_state_path, canonicalize_for_compare,
     cluster_dir_in_workspace, config_overlay_path_in_agent_home, default_path_manager,
     detect_local, expand_home, fallback_home_dir, home_logs_dir, is_controlled_home_id,
-    is_local_mode, is_workspace_ignored, knowledge_config_path_in_agent_home,
+    is_local_mode, is_universal_ignored, is_workspace_ignored, knowledge_config_path_in_agent_home,
     legacy_models_catalog_cache_path, logs_dir_in_workspace, mail_dir,
     migrate_legacy_models_catalog_cache, models_catalog_cache_path, normalize_lexical,
     resolve_agent_browser_profile_in_workspace, resolve_agent_config_dir_in_home,

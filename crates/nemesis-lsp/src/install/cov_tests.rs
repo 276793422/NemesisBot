@@ -12,7 +12,8 @@ use std::time::Duration;
 #[test]
 fn install_command_typescript_uses_global_npm() {
     let cmd = install_command(Lang::TypeScript);
-    // Windows 上 npm 走 cmd /C 包装（.cmd 不是 PE）。
+    // typescript@6 钉版（裸 typescript 拉最新 = TS 7.x 无 tsserver 不可用
+    // ——BUG 实测）。Windows 上 npm 走 cmd /C 包装（.cmd 不是 PE）。
     if cfg!(windows) {
         assert_eq!(cmd.program, "cmd");
         assert_eq!(
@@ -22,7 +23,7 @@ fn install_command_typescript_uses_global_npm() {
                 "npm",
                 "install",
                 "-g",
-                "typescript",
+                "typescript@6",
                 "typescript-language-server"
             ]
         );
@@ -30,10 +31,16 @@ fn install_command_typescript_uses_global_npm() {
         assert_eq!(cmd.program, "npm");
         assert_eq!(
             cmd.args,
-            vec!["install", "-g", "typescript", "typescript-language-server"]
+            vec![
+                "install",
+                "-g",
+                "typescript@6",
+                "typescript-language-server"
+            ]
         );
     }
     assert!(cmd.display.contains("npm install -g"), "{}", cmd.display);
+    assert!(cmd.display.contains("typescript@6"), "{}", cmd.display);
     assert!(!cmd.needs_interactive);
 }
 

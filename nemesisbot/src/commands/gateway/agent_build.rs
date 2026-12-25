@@ -211,6 +211,19 @@ pub(crate) async fn init_agent(
             .idle_secs
             .map(std::time::Duration::from_secs),
     ));
+    // 批次 4（LSP 多根单会话化）：主 workspace 根进 folder 注册表——每
+    // 语言单会话的 rootUri/cwd 取注册集首根。项目目录与项目 extra_dirs 由
+    // 项目 loop 装配点（agent_factory spec builder）追加注册（LspManager
+    // 是全 gateway 同一 Arc，项目会话与本 loop 共享服务器进程）。
+    // 补发缺口修复（2026-12-25）：新增根对**全部活会话**补发
+    // didChangeWorkspaceFolders——网关启动形态此处无活会话（空转），热重
+    // 建/运行期再装配形态有活会话时兜住（此前纯注册表操作，会话已活时
+    // 新增根永远不送达，根敏感服务器按未知根降级作答）。
+    #[cfg(feature = "lsp")]
+    {
+        let added = lsp_manager.register_folders(&[common::workspace_path(&home)]);
+        lsp_manager.notify_folders_added(&added).await;
+    }
     // （devtool-upgrade）：agents.lsp_tool.auto_install=true → 网关
     // 启动期静默自举缺失的语言服务器（官方安装通道白名单目录，非交互命令
     // 串行后台执行，结果进日志）。信任级=用户显式配置的 standing consent

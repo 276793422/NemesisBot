@@ -169,6 +169,7 @@ async fn corrupted_persisted_checkpoint_is_skipped() {
         after: vec![],
         sealed: false,
         session: None,
+        extra_trees: vec![],
     })
     .unwrap();
     std::fs::write(ckpt_dir.join("turn-1.json"), good).unwrap();
@@ -225,6 +226,7 @@ async fn load_skips_non_json_and_unreadable_entries() {
         after: vec![],
         sealed: false,
         session: None,
+        extra_trees: vec![],
     })
     .unwrap();
     std::fs::write(ckpt_dir.join("turn-0.json"), good).unwrap();

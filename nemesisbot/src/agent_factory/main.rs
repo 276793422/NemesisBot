@@ -636,6 +636,9 @@ pub fn build_agent_loop(
         // script 注册表车道共用本 channel。
         Some(&knowledge_handle),
         None,
+        // 读族专属放行根（goal 系统⑤镜像）：main 臂恒空——goals/ 在主 ws
+        // root 内，两侧围栏读根本就无需（项目臂见 spec.rs 装配点）。
+        Vec::new(),
     )?;
     // 主 loop 常驻路由——main 无实体（2026-11-29 退役：agents 表不再有
     // main 记录、无实体目录），身份静态合成：agent_id="main"、
@@ -1030,6 +1033,14 @@ pub fn build_agent_loop(
             Some(new_cp),
             ws,
         ));
+        // 统一围栏批次 3：扩展根快照注入。主 loop 无注册表 extra_dirs，
+        // 围栏放行根里只有知识库配对双根属于用户工作根——规则单一真相源
+        // = shared::checkpoint_extra_roots（不从 boundary.extra_roots 派生；
+        // 运行中改根需 loop 重启生效，与 boundary 语义一致）。
+        store.set_extra_roots(crate::agent_factory::shared::checkpoint_extra_roots(
+            &[],
+            Some(&knowledge_handle),
+        ));
         agent_loop.set_checkpoint_store(store);
     }
     if let Some(ref mgr) = shared.observer_manager {
@@ -1266,9 +1277,11 @@ pub fn build_agent_loop(
                 Arc::new(nemesis_agent::delegate_registry::DelegateManager::new());
             delegate_manager.attach_estop(shared.estop.clone());
             // delegate_start 的 cwd 围栏与 exec 族同规吃 editor 开关
-            // （Full Access）闸（resolve_cwd 同一语义；resolve_cwd 第二
-            // 调用方接线）。security 裁剪/auditor 缺席 = None 旧行为。
-            // off 档 loop 级裁决：闸随管线一起关（off 时 auditor 不在 picture）。
+            // （Full Access）闸 + 统一围栏 boundary（2026-12-23：cwd 放行
+            // 域 = 主根 ∪ boundary.extra_roots，项目会话扩展目录可作委派
+            // 工作目录）。resolve_cwd 同一语义；security 裁剪/auditor 缺席
+            // = None 旧行为。off 档 loop 级裁决：闸随管线一起关（off 时
+            // auditor 不在 picture）。
             #[cfg(feature = "security")]
             let delegate_editor_gate =
                 if nemesis_config::resolve_security_enabled_raw(Some(&cfg_json)) {
@@ -1283,22 +1296,23 @@ pub fn build_agent_loop(
             #[cfg(not(feature = "security"))]
             let delegate_editor_gate =
                 None::<std::sync::Arc<dyn Fn(&str, bool) -> bool + Send + Sync>>;
-            agent_loop.register_plugin_tool(
-                "delegate_start".to_string(),
-                Arc::new(
-                    nemesis_agent::delegate_registry::DelegateStartTool::new(
-                        &shared.workspace_dir().to_string_lossy(),
-                        // 围栏档位联动（off 档批）：raw resolver 同点。
-                        nemesis_config::resolve_restrict_to_workspace_raw(Some(&cfg_json)),
-                        cfg.agents.delegate.max_lifetime_secs,
-                        claude_path,
-                        codex_path,
-                        cfg.agents.delegate.permission_mode.clone(),
-                        delegate_manager.clone(),
-                    )
-                    .with_editor_gate(delegate_editor_gate),
-                ),
-            );
+            let mut delegate_start = nemesis_agent::delegate_registry::DelegateStartTool::new(
+                &shared.workspace_dir().to_string_lossy(),
+                // 围栏档位联动（off 档批）：raw resolver 同点。
+                nemesis_config::resolve_restrict_to_workspace_raw(Some(&cfg_json)),
+                cfg.agents.delegate.max_lifetime_secs,
+                claude_path,
+                codex_path,
+                cfg.agents.delegate.permission_mode.clone(),
+                delegate_manager.clone(),
+            )
+            .with_editor_gate(delegate_editor_gate);
+            // 统一围栏链式注入（registry 同款形态）：boundary 缺席（裁剪/
+            // 基线）= 旧行为。
+            if let Some(ref boundary) = tool_config.workspace_boundary {
+                delegate_start = delegate_start.with_boundary(boundary.clone());
+            }
+            agent_loop.register_plugin_tool("delegate_start".to_string(), Arc::new(delegate_start));
             agent_loop.register_plugin_tool(
                 "delegate_send".to_string(),
                 Arc::new(nemesis_agent::delegate_registry::DelegateSendTool::new(

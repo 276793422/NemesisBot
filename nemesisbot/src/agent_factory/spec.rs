@@ -61,7 +61,9 @@ pub struct AgentLoopSpec {
     pub agent_home: Option<std::path::PathBuf>,
     /// （围栏多根，2026-11-19 D 批）：项目注册表 `extra_dirs`（canonical
     /// 绝对路径）——boundary.extra_roots 追加注入 + executor 子进程 env
-    /// 透传（开关两侧围栏同根）。诚实边界：不进 checkpoint 快照、不进
+    /// 透传（开关两侧围栏同根）+ checkpoint 扩展根（统一围栏批次 3 起：
+    /// git 后端逐根独立影子树，rewind 一并回退——根集合单一真相源见
+    /// `agent_factory::shared::checkpoint_extra_roots`）。诚实边界：不进
     /// 前端文件树。非项目形态 = 空。
     pub extra_dirs: Vec<std::path::PathBuf>,
     /// 子代理可见性：本 loop 的宿主形态标识——`project:{id}`（项目
@@ -176,6 +178,44 @@ impl AgentLoopSpec {
         }
     }
 }
+/// 项目围栏放行根清单**单一真相源**（gateway 侧 boundary 与 executor 子
+/// 进程围栏两侧同源消费；2026-12-25 提交前复审 F8 根治）。
+///
+/// 项目 loop 的围栏 root = 项目目录，主 workspace 侧的 Bot 域放行根全靠
+/// 这份清单。此前两侧各自手拼：executor 侧漏了 `<ws>/agents/`（会话资产
+/// 区树）——项目 loop 开 executor 分离时，子进程内对该树的写/exec cwd 被
+/// 拒（gateway 侧放行、子进程拒绝，两侧围栏不同根）。提为单函数后两侧
+/// 消费点共用，加根必须两侧同时生效（回归锁 = projects_factory_tests
+/// 的 `project_fence_base_roots_single_source_order`）。
+///
+/// 顺序即透传顺序：agent_home 打头（overlay/会话域）、`<ws>/agents/`
+/// 会话资产区树次之、注册表 extra_dirs 最后。知识库配对双根**不在本
+/// 函数**：executor 侧由 `build_executor_channel_with_extra_roots` 从
+/// 句柄单源派生（还要带 knowledge_config_path env），boundary 侧组装点
+/// 自行 extend——两侧机制刻意不同，不强行合一。
+pub fn project_fence_base_roots(
+    agent_home: Option<&std::path::Path>,
+    workspace_dir: &std::path::Path,
+    extra_dirs: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = agent_home
+        .into_iter()
+        .map(std::path::Path::to_path_buf)
+        .collect();
+    // 会话资产区树（2026-11-16 污染修复配套）：home 锚主 workspace 后，
+    // plan 产物 / 图片产物 / 模型显式写自家 home 都在主 ws `agents/` 下
+    // ——围栏放行该树（Bot 可自改的数据域，与项目 agent home 同语义域；
+    // 边界仍在主 workspace 内）。
+    let agents_root = nemesis_path::resolve_agents_root_in_workspace(workspace_dir);
+    roots.push(agents_root);
+    // 围栏多根（2026-11-19 D 批）：注册表 extra_dirs 追加放行（canonical
+    // 校验在 add_project_dir 落盘前已保证——这里信任注册表，主根/重叠
+    // 检测不重跑；spec 侧已是 PathBuf 形态，registry 的 String 形态在
+    // AgentLoopSpec::from_project 完成转换）。
+    roots.extend(extra_dirs.iter().cloned());
+    roots
+}
+
 /// 统一常驻 loop 工厂（项目 loop 与 agent 记录 loop 同源）。
 ///
 /// 差异面全部来自 [`AgentLoopSpec`]；其余装配（config 解析、安全 8 层、
@@ -415,6 +455,27 @@ pub fn build_agent_loop_from_spec(
     agent_loop.set_prompt_system(prompt_system);
     #[cfg(feature = "lsp")]
     agent_loop.set_lsp_manager(shared.lsp_manager.clone());
+    // 批次 4（LSP 多根单会话化）：项目目录 + 注册表 extra_dirs 追加进
+    // LSP folder 注册表（与 gateway 启动期注册的主 workspace 根同注册集
+    // ——每语言单会话跨 loop 共享）。与 workspace_extra_dirs 同口径：只
+    // 进用户域目录，不碰 Bot 域内部放行根。
+    // 补发缺口修复（2026-12-25）：新增根对**全部活会话**补发
+    // didChangeWorkspaceFolders（此前「动态臂补发」承诺不覆盖本注册臂
+    // ——运行中 projects.create 建项目 loop 时若语言会话已活，项目根永远
+    // 不送达，根敏感服务器按未知根降级作答）。本工厂是同步 fn：注册表
+    // 操作同步落，补发 spawn 派发（装配恒在 tokio 运行时内——gateway
+    // 启动/运行期 loop 重建/测试；罕见无运行时形态注册表照常、补发诚实
+    // 跳过，spawn 时全量下发注册集兜底）。
+    #[cfg(feature = "lsp")]
+    {
+        let mut lsp_folders = vec![project_dir.clone()];
+        lsp_folders.extend(spec.extra_dirs.iter().cloned());
+        let lsp_manager = shared.lsp_manager.clone();
+        let added = lsp_manager.register_folders(&lsp_folders);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move { lsp_manager.notify_folders_added(&added).await });
+        }
+    }
     // （聊天切会话竞态）：项目 loop 同样注入环尾 seq 查询——
     // 项目会话在 Dashboard 侧切换/轮询的竞态面与主会话完全同构。
     agent_loop.set_chat_seq_lookup(std::sync::Arc::new(nemesis_web::chat_event_log::latest_seq));
@@ -698,18 +759,14 @@ pub fn build_agent_loop_from_spec(
         root: project_dir.clone(),
         restrict: true,
         extra_roots: {
-            let mut roots: Vec<std::path::PathBuf> = agent_home.iter().cloned().collect();
-            // 会话资产区树（2026-11-16 污染修复配套）：home 锚主 workspace
-            // 后，plan 产物 / 图片产物 / 模型显式写自家 home 都在主 ws
-            // `agents/` 下——围栏第二根放行该树（Bot 可自改的数据域，与
-            // 项目 agent home 同语义域；边界仍在主 workspace 内）。
-            roots.push(nemesis_path::resolve_agents_root_in_workspace(
+            // Bot 域放行根单一真相源（agent_home / `<ws>/agents/` /
+            // extra_dirs，见 [`project_fence_base_roots`]——F8 根治后与
+            // executor 子进程围栏两侧同源）。
+            let mut roots = project_fence_base_roots(
+                agent_home.as_deref(),
                 &shared.workspace_dir(),
-            ));
-            // 围栏多根（2026-11-19 D 批）：注册表 extra_dirs 追加放行
-            // （canonical 校验在 add_project_dir 落盘前已保证——这里信任
-            // 注册表，主根/重叠检测不重跑）。
-            roots.extend(spec.extra_dirs.iter().cloned());
+                &spec.extra_dirs,
+            );
             // 知识库配对双根放行（天工系统 v1；项目 loop 2026-12-01 项目
             // 臂起与 selfbuilt 同面接镜像 home 句柄）：构造单一真相源 =
             // shared::knowledge_fence_roots（与 gateway 侧 boundary /
@@ -895,11 +952,16 @@ pub fn build_agent_loop_from_spec(
     // executor 分离通道锚项目目录（项目会话的 exec/MOVE 工具经子进程在项目
     // cwd 执行；enabled/sandbox 开关与主 loop 同源 config）。：常驻
     // 路由按 spec 的解析闭包挂接（项目=kind+project_id 记录匹配；记录缺
-    // 席时调用时诚实回落 per-call）。：围栏第二根（项目 agent home）
-    // 透传 per-call 子进程 env——开关两侧围栏同根；多根 extra_dirs 同通道
-    // 透传（executor 子进程围栏与 gateway 侧一致，2026-11-19 D 批）。
-    let mut executor_extra_roots: Vec<std::path::PathBuf> = agent_home.iter().cloned().collect();
-    executor_extra_roots.extend(spec.extra_dirs.iter().cloned());
+    // 席时调用时诚实回落 per-call）。：围栏放行根（agent home / 会话资产
+    // 区树 / extra_dirs）与 gateway 侧 boundary 同源单一真相源
+    // [`project_fence_base_roots`]（F8 根治：此前本侧手拼漏 `<ws>/agents/`
+    // ——项目 loop 开 executor 分离时子进程内对该树的写/exec cwd 被拒，
+    // 两侧围栏不同根），透传 per-call 子进程 env 开关两侧围栏同根。
+    let executor_extra_roots = project_fence_base_roots(
+        agent_home.as_deref(),
+        &shared.workspace_dir(),
+        &spec.extra_dirs,
+    );
     // 知识库双根 + 子进程重定向（天工系统 v1；2026-11-26 UAT 横扫围栏
     // 透传 + 2026-11-27 第三轮横扫重定向接线）：不再在调用侧手工拼
     // knowledge_fence_roots——句柄直传装配函数单源派生（围栏双根 +
@@ -922,6 +984,21 @@ pub fn build_agent_loop_from_spec(
         false,
         knowledge_handle.as_ref(),
         config_overlay_path.clone(),
+        // 读族专属放行根（goal 系统⑤镜像，2026-12-25 复审残留缺口修复）：
+        // 与上方 boundary read_extra_roots 同源（主 ws goals/ 读根，goal
+        // 轮注入要求 agent 重读绝对路径）——项目+executor 组合形态子进程
+        // 围栏读面同根（写删族照旧不认，写面零扩大）。主 ws 形态 goals/
+        // 在 root 内，两侧本就恒空。
+        {
+            #[cfg(feature = "goals")]
+            {
+                vec![nemesis_goals::goals_dir(&shared.workspace_dir())]
+            }
+            #[cfg(not(feature = "goals"))]
+            {
+                Vec::new()
+            }
+        },
     )?;
     let persistent_route = spec
         .persistent_resolve
@@ -1031,6 +1108,16 @@ pub fn build_agent_loop_from_spec(
             Some(cp_dir.clone()),
             project_dir.clone(),
             cp_dir.join("repo.git"),
+        ));
+        // 统一围栏批次 3：扩展根快照注入。**不取 boundary.extra_roots
+        // 全量**——那里还有 agent_home / `<ws>/agents/` 等 Bot 域内部放行
+        // 根（本 store 自身就在 agent_home/checkpoints/ 下：全量喂进去 =
+        // 自指快照 + rewind 连坐他会话资产）。规则单一真相源 =
+        // shared::checkpoint_extra_roots（用户 extra_dirs ∪ 知识库配对双
+        // 根；运行中改根需 loop 重启生效，与 boundary 语义一致）。
+        store.set_extra_roots(crate::agent_factory::shared::checkpoint_extra_roots(
+            &spec.extra_dirs,
+            knowledge_handle.as_ref(),
         ));
         agent_loop.set_checkpoint_store(store);
     }

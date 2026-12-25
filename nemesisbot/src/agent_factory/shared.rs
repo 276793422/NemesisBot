@@ -291,6 +291,34 @@ pub(crate) fn knowledge_fence_roots(
     knowledge.map(|k| k.fence_roots()).unwrap_or_default()
 }
 
+/// checkpoint 扩展根（统一围栏批次 3）——围栏放行根里的**用户工作根**子集：
+/// 注册表 `extra_dirs` ∪ 知识库配对双根（`knowledge_fence_roots` 同源）。
+/// 消费点只有两处：主 loop（无注册表 extra_dirs，传空切片）与项目 loop
+/// （传 `spec.extra_dirs`）；集群 worker / run / acp 臂不接多根快照（显式
+/// 不接）。
+///
+/// **刻意不从 `boundary.extra_roots` 派生（正向枚举，fail-closed）**：围栏
+/// 是「模型可以在哪读写」的集合，checkpoint 是「rewind 该把哪些用户工作
+/// 文件退回去」的集合——前者还含 Bot 域内部放行根（项目 loop 的
+/// `agent_home`、`<ws>/agents/`：人格/记忆/plan/todo/overlay 配置等多会话
+/// 共有的运行时属主数据域，且项目 checkpoint store 自身就落
+/// `agent_home/checkpoints/` 下）。把围栏根全量喂给快照 = ①自指快照——
+/// `add_all` 把本 store 的索引与正在写的影子库扫进自己的 tree，逐 turn
+/// 自变永不收敛（空 turn 也落盘、影子库无界增长）；②rewind 强制回滚连坐
+/// 其他会话/运行时写的 Bot 域资产。首版实现即踩此坑（门禁全绿后复核装配
+/// 才发现：15 项测试全用干净临时根，没覆盖真实装配组成）。日后往
+/// `boundary.extra_roots` 新增任何根都**不会**自动进快照——要进必须在此
+/// 显式列入（`CheckpointStore::set_extra_roots` 注册闸另有一道自指/主根
+/// 内/嵌套丢弃规则兜底）。
+pub(super) fn checkpoint_extra_roots(
+    user_extra_dirs: &[std::path::PathBuf],
+    knowledge: Option<&std::sync::Arc<nemesis_agent::knowledge::KnowledgeHandle>>,
+) -> Vec<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = user_extra_dirs.to_vec();
+    roots.extend(knowledge_fence_roots(knowledge));
+    roots
+}
+
 /// Build SharedToolConfig from shared resources + fresh config.
 ///
 /// Extracted from build_agent_loop so both main and cluster agents

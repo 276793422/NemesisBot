@@ -158,6 +158,7 @@ fn json_fixture(mirrors: &[(usize, &str)]) -> (tempfile::TempDir, PathBuf, PathB
             after: Vec::new(),
             sealed: true,
             session: None,
+            extra_trees: Vec::new(),
         };
         std::fs::write(
             cp_dir.join(format!("turn-{turn}.json")),

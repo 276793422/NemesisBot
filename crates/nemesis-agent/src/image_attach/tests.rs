@@ -187,30 +187,47 @@ fn file_rules_deny_png_blocks_attach_but_jpg_passes() {
 }
 
 // ---------------------------------------------------------------------------
-// 状态 3：文件工具 restrict=true 对同一工作区外路径仍拒（语义对比）
+// 状态 3：生产文件工具 restrict=true 对同一工作区外路径仍拒（语义对比）。
+// 2026-12-24 统一围栏批次 2：原夹具误用 nemesis-tools 第一代 ReadFileTool
+// （SEALED 封存件，无生产注册路径）= 假覆盖；换生产 loop_tools::ReadFileTool
+// （WorkspaceBoundary 围栏），断言锚同步为 fs 族文案（is outside the
+// workspace，带 the）。
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn read_file_tool_restrict_still_rejects_outside_path() {
-    use nemesis_tools::registry::Tool;
+    use crate::context::RequestContext;
+    use crate::loop_tools::{ReadFileTool, WorkspaceBoundary};
+    // loop_tools 的 Tool 是自 crate::r#loop re-export 的私有导入（mod.rs:34），
+    // crate 内统一走 r#loop 路径（background_registry/delegate_registry 同口径）。
+    use crate::r#loop::Tool;
+    use std::sync::Arc;
 
     let (dir, img) = temp_image("nb_tool_restrict.png", &png_bytes());
     let ws = dir.path().join("workspace");
     std::fs::create_dir_all(&ws).unwrap();
 
-    let tool = nemesis_tools::filesystem::ReadFileTool::new(ws.to_string_lossy().as_ref(), true);
-    let result = tool
-        .execute(&serde_json::json!({ "path": img.to_string_lossy() }))
-        .await;
-
+    let boundary = Arc::new(WorkspaceBoundary {
+        root: ws.clone(),
+        restrict: true,
+        extra_roots: Vec::new(),
+        editor_gate: None,
+        goals_guard: None,
+        protect_log_tree: false,
+        protect_config_tree: false,
+        protect_overlay_config: None,
+        read_extra_roots: Vec::new(),
+    });
+    let tool = ReadFileTool::with_boundary(boundary);
+    let img_s = img.to_string_lossy().to_string();
+    let ctx = RequestContext::new("web", "chat1", "user1", "sess1");
+    let err = tool
+        .execute(&img_s, &ctx)
+        .await
+        .expect_err("restrict=true 时工作区外路径必须被生产文件工具拒绝");
     assert!(
-        result.is_error,
-        "restrict=true 时工作区外路径必须被文件工具拒绝"
-    );
-    assert!(
-        result.for_llm.contains("outside workspace"),
-        "应报 outside workspace，got: {}",
-        result.for_llm
+        err.contains("outside the workspace"),
+        "应报 outside the workspace，got: {err}"
     );
 }
 

@@ -675,7 +675,20 @@ def handle(msg):
         # Server->client request the client must answer while waiting for
         # its own initialize response (never-ignore policy).
         send({"jsonrpc": "2.0", "id": 9001, "method": "workspace/configuration", "params": {"items": []}})
+        if MODE == "echo-init":
+            # 批次 4（LSP 多根）：把 initialize params 落盘供测试断言
+            # ——workspaceFolders 全量下发 / workspace.configuration /
+            # workspaceFolders 声明形态（Rust=布尔，其余=规范对象）。
+            with open(here("init_seen.jsonl"), "a") as f:
+                f.write(json.dumps({"params": msg.get("params", {})}) + "\n")
         send({"jsonrpc": "2.0", "id": mid, "result": {"capabilities": {}}})
+        return
+    if method == "workspace/didChangeWorkspaceFolders":
+        if MODE == "folders-log":
+            # 批次 4：活会话动态补根的通知落盘（ensure_folder_for 的
+            # didChangeWorkspaceFolders add 事件）。
+            with open(here("folders_seen.jsonl"), "a") as f:
+                f.write(json.dumps(msg.get("params", {})) + "\n")
         return
     if method == "initialized" or method == "$/setTrace":
         return
@@ -686,6 +699,13 @@ def handle(msg):
     if method == "exit":
         sys.exit(0)
     if method == "textDocument/hover":
+        if MODE == "needs-open" and last_doc_uri[0] is None:
+            # 批次 4（H-OPEN 根修测试钩子）：未 didOpen 的文档 hover 必须
+            # 报错。查询路径的 ensure_open 前置让本臂永不可达 = 绿证；旧
+            # 实现（查询无 didOpen）此臂常驻 = 红证。
+            send({"jsonrpc": "2.0", "id": mid,
+                  "error": {"code": -32603, "message": "doc never opened"}})
+            return
         if MODE == "giant-header":
             # R205：崩溃/被替换的服务器输出无换行长流——头行超限必须被
             # cap 拒绝并按 poisoning 驱逐。131072 > 客户端 64KiB 头行 cap；
@@ -815,11 +835,16 @@ def handle(msg):
             # body，只发前 60 字节后沉默（活着但不再写）。drain 的 quiet 窗
             # 超时落在读 body 中途：已消费的 60 字节随被取消的读 future
             # 丢弃=流失步，必须按 StreamUnusable 驱逐（不得 Converged 留表）。
-            with send_lock:
-                sys.stdout.buffer.write(b"Content-Length: 400\r\n\r\n" + b"x" * 60)
-                sys.stdout.buffer.flush()
-            time.sleep(60)
-            return
+            # 半帧毒化只发**一次**（marker 门控，同 hung_once 模式）：查询
+            # 路径现在会先 didOpen（H-OPEN 根修），驱逐后的重生会话也要
+            # didOpen——无门控会把 fresh 服务器也毒哑，透明重生断言超时。
+            if not os.path.exists(here("drain_partial.marker")):
+                open(here("drain_partial.marker"), "w").write("1")
+                with send_lock:
+                    sys.stdout.buffer.write(b"Content-Length: 400\r\n\r\n" + b"x" * 60)
+                    sys.stdout.buffer.flush()
+                time.sleep(60)
+                return
         if MODE == "uri-normalize":
             # C3 回归（2026-09-05 实机根修）：服务器按 WHATWG 规范化回显
             # URI——rust-analyzer 真机实锤：Windows 盘符 `C:` → `c:`。
@@ -1951,4 +1976,252 @@ async fn shutdown_all_during_inflight_request_still_tree_kills_grandchild() {
         wait_pid_gone(py_pid, Duration::from_secs(10)).await,
         "grandchild python (pid {py_pid}) must be tree-killed after the in-flight guard drops"
     );
+}
+
+// ===========================================================================
+// 批次 4（统一围栏 / LSP 多根）：查询前 didOpen（H-OPEN 根修）+ 多根单
+// 会话 + folder 注册表（去重 / 动态补发 / 声明形态按服务器分化）
+// ===========================================================================
+
+/// 两个 sibling 项目根的测试布局：`<dir>/a`、`<dir>/b` 各自带 go.mod +
+/// main.go（find_root 命中各自子目录，互不覆盖）。
+fn plant_two_roots(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let a = dir.join("a");
+    let b = dir.join("b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(a.join("go.mod"), "module fa\n\ngo 1.25\n").unwrap();
+    std::fs::write(a.join("main.go"), "package a\n\nfunc main() {}\n").unwrap();
+    std::fs::write(b.join("go.mod"), "module fb\n\ngo 1.25\n").unwrap();
+    std::fs::write(b.join("main.go"), "package b\n\nfunc main() {}\n").unwrap();
+    (a, b)
+}
+
+/// 读 fake server 记录的 initialize params（echo-init 模式）。
+fn read_init_seen(dir: &Path) -> Vec<serde_json::Value> {
+    let Ok(c) = std::fs::read_to_string(dir.join("init_seen.jsonl")) else {
+        return vec![];
+    };
+    c.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("fake server writes one JSON object per line"))
+        .collect()
+}
+
+/// 读 fake server 收到的 didChangeWorkspaceFolders 通知（folders-log 模式）。
+fn read_folders_seen(dir: &Path) -> Vec<serde_json::Value> {
+    let Ok(c) = std::fs::read_to_string(dir.join("folders_seen.jsonl")) else {
+        return vec![];
+    };
+    c.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("fake server writes one JSON object per line"))
+        .collect()
+}
+
+/// H-OPEN 根修：查询路径必须先 didOpen。needs-open fake 模式对未打开
+/// 文档的 hover 报 "doc never opened"——ensure_open 前置让查询直接成功；
+/// 旧实现（查询无 didOpen）此测试红。空注册集回落（ensure_folder_for
+/// 现场注册 find_root 结果）同链覆盖。
+#[tokio::test]
+async fn query_path_opens_doc_before_hover() {
+    let (dir, _path) = plant_fake_gopls("needs-open");
+    let mgr = LspManager::new(Some(Duration::from_secs(30)), None);
+    let go = dir.path().join("main.go");
+    let out = mgr.query(LspOp::Hover, &go, 0, 0).await.unwrap();
+    assert!(out.contains("fake_hover_value"), "hover: {out}");
+    let seen = wait_docs_seen(dir.path(), 1).await;
+    assert_eq!(seen[0]["method"], "textDocument/didOpen", "{seen:?}");
+    let _ = mgr.shutdown_all().await;
+}
+
+/// echo-init：多根注册下 initialize 必须全量下发 workspaceFolders +
+/// workspace.configuration + 规范对象形态（Go=gopls 非 Rust 臂）。
+#[tokio::test]
+async fn init_caps_echo_multi_folder_object_form() {
+    let (dir, _path) = plant_fake_gopls("echo-init");
+    let (a, b) = plant_two_roots(dir.path());
+    let mgr = LspManager::new(Some(Duration::from_secs(30)), None);
+    mgr.register_folders(&[a.clone(), b.clone()]);
+    mgr.query(LspOp::Hover, &a.join("main.go"), 0, 0)
+        .await
+        .unwrap();
+    let lines = read_init_seen(dir.path());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let p = &lines[0]["params"];
+    let folders = p["workspaceFolders"]
+        .as_array()
+        .expect("workspaceFolders array");
+    assert_eq!(folders.len(), 2, "workspaceFolders 必须全量下发: {p}");
+    assert_eq!(
+        p["rootUri"],
+        serde_json::Value::String(proto::path_to_uri(&a)),
+        "rootUri=注册集首根: {p}"
+    );
+    assert_eq!(
+        p["capabilities"]["workspace"]["configuration"],
+        serde_json::Value::Bool(true),
+        "必须声明 workspace.configuration: {p}"
+    );
+    assert_eq!(
+        p["capabilities"]["workspace"]["workspaceFolders"]["supported"],
+        serde_json::Value::Bool(true),
+        "非 Rust 臂 = 规范对象形态: {p}"
+    );
+    let uris: Vec<&str> = folders
+        .iter()
+        .map(|v| v["uri"].as_str().expect("uri string"))
+        .collect();
+    assert!(
+        uris.contains(&proto::path_to_uri(&a).as_str())
+            && uris.contains(&proto::path_to_uri(&b).as_str()),
+        "两根 uri 都必须在场: {uris:?}"
+    );
+    let _ = mgr.shutdown_all().await;
+}
+
+/// init params 形态单测（[`super::build_init_params`] 纯函数）：Rust =
+/// workspaceFolders **布尔**形态（本机 RA 1.95.0 实证：规范对象 initialize
+/// 即炸）；Go = 规范对象形态。多根全量下发 + rootUri=首根 + configuration
+/// 声明同点覆盖。假服务器方案已废弃——fake RA 的 PATH 植入会与真 RA 测试
+/// （four_ops/idle/rename/live）并发撞车（实录：真 RA 测试解析到 fake 的
+/// canned 响应假红）。
+#[test]
+fn init_params_rust_declares_bool_workspace_folders_go_declares_object() {
+    let a = std::path::PathBuf::from("Z:/iroot-a");
+    let b = std::path::PathBuf::from("Z:/iroot-b");
+    let ra = super::build_init_params(Lang::Rust, &[a.clone(), b.clone()]);
+    assert_eq!(
+        ra["capabilities"]["workspace"]["workspaceFolders"],
+        serde_json::Value::Bool(true),
+        "Rust 臂 = 布尔形态（RA 反序列化实证）"
+    );
+    let go = super::build_init_params(Lang::Go, &[a.clone(), b.clone()]);
+    assert_eq!(
+        go["capabilities"]["workspace"]["workspaceFolders"]["supported"],
+        serde_json::Value::Bool(true),
+        "Go 臂 = 规范对象形态"
+    );
+    for p in [&ra, &go] {
+        assert_eq!(
+            p["capabilities"]["workspace"]["configuration"],
+            serde_json::Value::Bool(true),
+            "必须声明 workspace.configuration: {p}"
+        );
+        let folders = p["workspaceFolders"]
+            .as_array()
+            .expect("workspaceFolders array");
+        assert_eq!(folders.len(), 2, "workspaceFolders 全量下发: {p}");
+        assert_eq!(
+            p["rootUri"],
+            serde_json::Value::String(proto::path_to_uri(&a)),
+            "rootUri=注册集首根: {p}"
+        );
+    }
+}
+
+/// 多根单会话：同语言两根两文件 → session_count==1（旧 (Lang,root) 键
+/// 形态下=2，重构红转绿）。
+#[tokio::test]
+async fn same_lang_two_roots_share_single_session() {
+    let (dir, _path) = plant_fake_gopls("default");
+    let (a, b) = plant_two_roots(dir.path());
+    let mgr = LspManager::new(Some(Duration::from_secs(30)), None);
+    mgr.register_folders(&[a.clone(), b.clone()]);
+    mgr.query(LspOp::Hover, &a.join("main.go"), 0, 0)
+        .await
+        .unwrap();
+    mgr.query(LspOp::Hover, &b.join("main.go"), 0, 0)
+        .await
+        .unwrap();
+    assert_eq!(mgr.session_count().await, 1, "跨根同语言共享单会话");
+    let _ = mgr.shutdown_all().await;
+}
+
+/// 动态补根：活会话查询到注册集未覆盖的新根 → 注册 + 向活会话补发
+/// didChangeWorkspaceFolders add（folders_seen.jsonl 断言）。
+#[tokio::test]
+async fn dynamic_folder_add_reaches_live_session() {
+    let (dir, _path) = plant_fake_gopls("folders-log");
+    let (a, b) = plant_two_roots(dir.path());
+    let mgr = LspManager::new(Some(Duration::from_secs(30)), None);
+    // 首查：注册集空 → find_root 现场注册 a → spawn（空注册集回落同链）。
+    mgr.query(LspOp::Hover, &a.join("main.go"), 0, 0)
+        .await
+        .unwrap();
+    assert_eq!(mgr.session_count().await, 1);
+    // 次查新根 b：未覆盖 → 注册 + 活会话补发 add。
+    mgr.query(LspOp::Hover, &b.join("main.go"), 0, 0)
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if !read_folders_seen(dir.path()).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let seen = read_folders_seen(dir.path());
+    assert_eq!(seen.len(), 1, "恰一次 add 补发: {seen:?}");
+    assert_eq!(
+        seen[0]["event"]["added"][0]["uri"],
+        serde_json::Value::String(proto::path_to_uri(&b)),
+        "补发的就是新根 b: {seen:?}"
+    );
+    assert_eq!(mgr.session_count().await, 1, "补根不换会话");
+    let _ = mgr.shutdown_all().await;
+}
+
+/// register_folders 去重保序：重复根只注册一次，先到先序；返回值 =
+/// **本次新增**根（重复跳过）。
+#[test]
+fn register_folders_dedupes_and_preserves_order() {
+    let mgr = LspManager::new(Some(Duration::from_secs(5)), Some(Duration::from_secs(60)));
+    let x = std::path::PathBuf::from("Z:/dedup-x");
+    let y = std::path::PathBuf::from("Z:/dedup-y");
+    let added = mgr.register_folders(&[x.clone(), y.clone(), x.clone()]);
+    assert_eq!(added, vec![x.clone(), y.clone()], "返回本次新增根");
+    assert_eq!(mgr.registered_folders(), vec![x.clone(), y.clone()]);
+    let again = mgr.register_folders(&[x.clone(), y.clone()]);
+    assert!(again.is_empty(), "已注册根不重复返回: {again:?}");
+}
+
+/// 装配臂补发（2026-12-25 补发缺口修复）：会话已活后 register_folders
+/// 新增根 + notify_folders_added → 活会话收到 add。此前纯注册表操作，
+/// 装配期新增根（运行中 projects.create → 项目 loop 注册项目根）永远不
+/// 送达，根敏感服务器（RA/gopls）按未知根降级作答。
+#[tokio::test]
+async fn assembly_register_after_live_session_notifies() {
+    let (dir, _path) = plant_fake_gopls("folders-log");
+    let (a, b) = plant_two_roots(dir.path());
+    let mgr = LspManager::new(Some(Duration::from_secs(30)), None);
+    // 首查：注册集空 → ensure_folder_for 现场注册 a → spawn（会话已活）。
+    mgr.query(LspOp::Hover, &a.join("main.go"), 0, 0)
+        .await
+        .unwrap();
+    assert_eq!(mgr.session_count().await, 1);
+    // 装配臂：会话已活后新增根 b（模拟运行中建项目 loop 的注册时序）。
+    let added = mgr.register_folders(std::slice::from_ref(&b));
+    assert_eq!(added, vec![b.clone()], "返回本次新增根");
+    mgr.notify_folders_added(&added).await;
+    for _ in 0..50 {
+        if !read_folders_seen(dir.path()).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let seen = read_folders_seen(dir.path());
+    assert_eq!(seen.len(), 1, "恰一次 add 补发: {seen:?}");
+    assert_eq!(
+        seen[0]["event"]["added"][0]["uri"],
+        serde_json::Value::String(proto::path_to_uri(&b)),
+        "补发的就是装配新增根 b: {seen:?}"
+    );
+    // 幂等：重复注册同根 → added 空 → 补发空转（不发第二帧）。
+    let again = mgr.register_folders(std::slice::from_ref(&b));
+    assert!(again.is_empty(), "已注册根不重复返回: {again:?}");
+    mgr.notify_folders_added(&again).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(read_folders_seen(dir.path()).len(), 1, "幂等空转不发帧");
+    assert_eq!(mgr.session_count().await, 1);
+    let _ = mgr.shutdown_all().await;
 }

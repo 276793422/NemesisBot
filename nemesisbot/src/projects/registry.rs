@@ -64,9 +64,10 @@ pub struct ProjectEntry {
     /// 资产库/交付盘等）。serde default 零迁移；唯一禁令（对主 workspace
     /// 任何重叠拒绝）由 `add_project_dir` 校验保证——与其他项目主根/附加
     /// 目录相等或嵌套交叉放行（2026-12-10 用户裁决，规则单一化演进终点）。
-    /// **诚实边界**：extra_dirs 不进 checkpoint 快照（影子库枚举走
-    /// workspace root）、不进前端文件树（fs.tree root=项目目录）——rewind/
-    /// undo 对 extra_dirs 的变更无回退网，文件树可见性不在多根范围。
+    /// **诚实边界**：extra_dirs 进 checkpoint 快照（统一围栏批次 3 起：
+    /// git 后端逐根独立影子树，rewind/undo 一并回退；JSON 回落形态恒空，
+    /// 注册闸剔除的根除外——见 `CheckpointStore::set_extra_roots`）、
+    /// 不进前端文件树（fs.tree root=项目目录）——文件树可见性不在多根范围。
     #[serde(default)]
     pub extra_dirs: Vec<String>,
     /// 孤儿组老化：**首次观测到目录缺失**的时间戳（RFC3339，本地时区

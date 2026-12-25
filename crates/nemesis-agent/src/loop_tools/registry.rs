@@ -746,19 +746,40 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         );
     }
 
+    // editor 开关（Full Access）围栏闸提取（editor 开关 × exec 围栏两层
+    // 不认账修复）：文件围栏与 exec 族围栏（exec/run_script/run_checks/
+    // background_start/git，外加 delegate_start 装配点自取）同吃 boundary
+    // 槽里的同一把闸——boundary 在场才可能有 gate（项目/集群 loop 已各自
+    // 接线该槽；主 loop 随 shared.rs 接线后同源覆盖，run/acp 经共享装配
+    // 自动继承）。exec 族消费口径 = 整体放行族（loop_tools::cwd_gate_allows
+    // 注）。（2026-12-23 上移到 git 接线之前：git 的 `repo_root` 界外拒绝
+    // 分支同问这把闸。）
+    let editor_gate = config
+        .workspace_boundary
+        .as_ref()
+        .and_then(|b| b.editor_gate.clone());
+
     // Coding tools (grep / git) — read-only code search & git queries.
     // （BUG-20261117-067）grep 显式 path 与文件工具同源过 resolve_tool_path
     // （Read 族）——旧行为：绝对路径不校验、相对 join 无包含检查，restrict
     // =true 下 read_file 拒绝的界外路径可被 grep 搜出内容（同族缺口第二例，
-    // 第一例 lsp_tool）。git 是 repo-bound 形态（cwd 钉工作区、路径在仓库
-    // 内解析），不属本族。
+    // 第一例 lsp_tool）。git 的读面（paths 在仓库内解析）不属 Read 族；其
+    // **落点**（2026-12-23 统一围栏）属 exec 族——可选 `repo_root` 过
+    // resolve_cwd（主根 ∪ boundary.extra_roots + editor 闸，同 exec cwd），
+    // 缺省仍 = workspace（旧行为）。
     if let Some(ref workspace) = config.workspace {
         let mut grep = GrepTool::new(workspace.clone());
         if let Some(ref boundary) = config.workspace_boundary {
             grep = grep.with_boundary(boundary.clone());
         }
         tools.insert("grep".to_string(), Box::new(grep));
-        tools.insert("git".to_string(), Box::new(GitTool::new(workspace.clone())));
+        // git：统一围栏 + editor 闸链式注入（exec 族同款；boundary 缺席 =
+        // 单根基线）。
+        let mut git = GitTool::new(workspace.clone()).with_editor_gate(editor_gate.clone());
+        if let Some(ref boundary) = config.workspace_boundary {
+            git = git.with_boundary(boundary.clone());
+        }
+        tools.insert("git".to_string(), Box::new(git));
     }
 
     // Hardware tools (I2C / SPI - Linux only, no-op on other platforms).
@@ -801,17 +822,6 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
     if config.message_tools_enabled {
         tools.insert("message".to_string(), Box::new(MessageTool::new()));
     }
-
-    // editor 开关（Full Access）围栏闸提取（editor 开关 × exec 围栏两层
-    // 不认账修复）：文件围栏与 exec 族围栏（exec/run_script/background_start，
-    // 外加 delegate_start 装配点自取）同吃 boundary 槽里的同一把闸——
-    // boundary 在场才可能有 gate（项目/集群 loop 已各自接线该槽；主 loop
-    // 随 shared.rs 接线后同源覆盖，run/acp 经共享装配自动继承）。
-    // exec 族消费口径 = 整体放行族（loop_tools::cwd_gate_allows 注）。
-    let editor_gate = config
-        .workspace_boundary
-        .as_ref()
-        .and_then(|b| b.editor_gate.clone());
 
     // Exec tool + Async exec tool (mirrors Go's ExecTool + AsyncExecTool).
     // exec 家族 deny 门（BUG-20261212-086）：与 ExecTool 同一 config path
@@ -903,20 +913,28 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
             })
         } else {
             exec_base
-        }
-        // timeout clamp 上限（2026-11-08 config 化）：None = 600 旧行为。
-        // editor 开关围栏闸：链尾统一注入（None = 旧行为字节不变）。
-        // exec 超时收编（2026-11-16 B43）：gateway 注册表单例注入——超时
-        // 不杀，收编后台继续跑 + 完成唤醒回灌；executor 分离/测试构造
-        // （注册表缺席）= 树杀旧行为字节不变。
-        // 热读源（2026-11-20 C4）：Some = 消费点现读 `tools.exec` 段
-        // （改键下次执行即生效）；None = 上方构造期值旧行为。
-        // deny 审计钩子（2026-11-20 危险闸）：Some = 命中落审计链。
-        .with_max_timeout_secs(config.exec_max_timeout_secs.unwrap_or(600))
-        .with_editor_gate(editor_gate.clone())
-        .with_background_registry(config.background_registry.clone())
-        .with_exec_config_path(config.exec_config_path.clone())
-        .with_deny_audit_hook(config.deny_audit_hook.clone());
+        };
+        // 统一围栏（2026-12-23）：cwd 放行域 = 主根 ∪ boundary.extra_roots
+        // （`WorkspaceBoundary::allows_cwd`）；boundary 缺席 = 单根基线
+        // （resolve_cwd 旧行为字节不变）。
+        let exec_tool = match config.workspace_boundary.as_ref() {
+            Some(boundary) => exec_tool.with_boundary(boundary.clone()),
+            None => exec_tool,
+        };
+        let exec_tool = exec_tool
+            // timeout clamp 上限（2026-11-08 config 化）：None = 600 旧行为。
+            // editor 开关围栏闸：链尾统一注入（None = 旧行为字节不变）。
+            // exec 超时收编（2026-11-16 B43）：gateway 注册表单例注入——超时
+            // 不杀，收编后台继续跑 + 完成唤醒回灌；executor 分离/测试构造
+            // （注册表缺席）= 树杀旧行为字节不变。
+            // 热读源（2026-11-20 C4）：Some = 消费点现读 `tools.exec` 段
+            // （改键下次执行即生效）；None = 上方构造期值旧行为。
+            // deny 审计钩子（2026-11-20 危险闸）：Some = 命中落审计链。
+            .with_max_timeout_secs(config.exec_max_timeout_secs.unwrap_or(600))
+            .with_editor_gate(editor_gate.clone())
+            .with_background_registry(config.background_registry.clone())
+            .with_exec_config_path(config.exec_config_path.clone())
+            .with_deny_audit_hook(config.deny_audit_hook.clone());
         tools.insert("exec".to_string(), Box::new(exec_tool));
         // [SEALED 2026-11-08] exec_async 封存（用户拍板，实现保留不删除）。
         // 根因：fire-and-forget（管道只接不排，64KB 写满即死锁）+ 无
@@ -936,10 +954,17 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         // contains workflow scripts identically to `exec`. Returns structured
         // {stdout,stderr,exit_code} (not flattened), preserving the script
         // node's output contract.
+        // 统一围栏（2026-12-23）：cwd 放行域同 exec（allows_cwd 多根）。
+        let run_script = match config.workspace_boundary.as_ref() {
+            Some(boundary) => {
+                RunScriptTool::new(workspace, restrict).with_boundary(boundary.clone())
+            }
+            None => RunScriptTool::new(workspace, restrict),
+        };
         tools.insert(
             "run_script".to_string(),
             Box::new(
-                RunScriptTool::new(workspace, restrict)
+                run_script
                     .with_editor_gate(editor_gate.clone())
                     // BUG-20261212-086/087：家族 deny 门（词表执法 + timeout 帽）。
                     .with_deny_gate(std::sync::Arc::clone(&family_deny_gate)),
@@ -955,14 +980,17 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         // build/test runner with focused output. In
         // MOVE_TOOLS (builds write target/; executor separation & sandbox
         // should contain it; plan mode blocks it via the same derivation).
-        tools.insert(
-            "run_checks".to_string(),
-            Box::new(
-                // BUG-20261212-086：家族 deny 门（阶段命令词表执法）。
-                RunChecksTool::new(workspace)
-                    .with_deny_gate(std::sync::Arc::clone(&family_deny_gate)),
-            ),
-        );
+        // 统一围栏 + editor 闸（2026-12-23）：新增 `cwd` 参数，放行域 =
+        // 主根 ∪ boundary.extra_roots（exec 族同源 resolve_cwd）；缺省仍 =
+        // workspace 根。deny 门（阶段命令词表执法）照旧。
+        let mut run_checks = RunChecksTool::new(workspace)
+            // BUG-20261212-086：家族 deny 门（阶段命令词表执法）。
+            .with_deny_gate(std::sync::Arc::clone(&family_deny_gate))
+            .with_editor_gate(editor_gate.clone());
+        if let Some(ref boundary) = config.workspace_boundary {
+            run_checks = run_checks.with_boundary(boundary.clone());
+        }
+        tools.insert("run_checks".to_string(), Box::new(run_checks));
     }
 
     // background process trio — needs BOTH a workspace (cwd
@@ -978,10 +1006,16 @@ pub fn register_shared_tools(config: &SharedToolConfig) -> HashMap<String, Box<d
         // background_start 围栏恒上膛（同 exec/run_script 的 restrict=true
         // 硬编码；config 关不掉，运行时唯一解锁 = editor 开关闸）。
         let restrict = true; // cwd confined to workspace, same as exec
+        // 统一围栏（2026-12-23）：cwd 放行域同 exec（allows_cwd 多根）。
+        let background_start = match config.workspace_boundary.as_ref() {
+            Some(boundary) => BackgroundStartTool::new(workspace, restrict, Arc::clone(registry))
+                .with_boundary(boundary.clone()),
+            None => BackgroundStartTool::new(workspace, restrict, Arc::clone(registry)),
+        };
         tools.insert(
             "background_start".to_string(),
             Box::new(
-                BackgroundStartTool::new(workspace, restrict, Arc::clone(registry))
+                background_start
                     .with_editor_gate(editor_gate.clone())
                     // BUG-20261212-086：家族 deny 门（command 词表执法）。
                     .with_deny_gate(std::sync::Arc::clone(&family_deny_gate)),

@@ -168,13 +168,45 @@ struct GitOutput {
 /// model must use exec for those, which goes through the 8-layer security
 /// pipeline and approval). Write actions take dedicated params (paths/message/
 /// name/ref), not the free-form `args` string, so flags can't be smuggled in.
+///
+/// 仓库根（2026-12-23 统一围栏）：可选 `repo_root` 参数，缺省 = workspace
+/// （旧行为）。落点过 exec 族同一判定点
+/// [`resolve_cwd`](crate::background_registry::resolve_cwd)（主根 ∪ 附加
+/// 放行根——项目会话扩展目录里的仓库可直接操作）；**任何 git 调用之前**
+/// 校验，校验过的就是打开的（全部 `run_git` 共用同一个已校验的 repo）。
 pub struct GitTool {
     workspace: String,
+    /// editor 开关（Full Access）围栏闸（见 [`EditorGate`]，exec 族同款）：
+    /// `repo_root` 界外拒绝分支先问一次——拒绝文案带「可开启 Full Access
+    /// 解锁」指引，闸不接则该指引对本工具不成立。None = 旧行为。
+    editor_gate: Option<EditorGate>,
+    /// 统一围栏（2026-12-23）：`repo_root` 放行域走
+    /// `WorkspaceBoundary::allows_cwd`（经 `resolve_cwd`）。None = 旧行为
+    /// （单根比对——基线/既有测试构造）。
+    boundary: Option<std::sync::Arc<WorkspaceBoundary>>,
 }
 
 impl GitTool {
     pub fn new(workspace: String) -> Self {
-        Self { workspace }
+        Self {
+            workspace,
+            editor_gate: None,
+            boundary: None,
+        }
+    }
+
+    /// editor 开关（Full Access）围栏闸链式注入（exec 族同款；registry 从
+    /// `SharedToolConfig.workspace_boundary.editor_gate` 提取分发）。
+    pub fn with_editor_gate(mut self, gate: Option<EditorGate>) -> Self {
+        self.editor_gate = gate;
+        self
+    }
+
+    /// 统一围栏链式注入（2026-12-23）：registry 从
+    /// `SharedToolConfig.workspace_boundary` 分发（grep/文件工具同款）。
+    pub fn with_boundary(mut self, boundary: std::sync::Arc<WorkspaceBoundary>) -> Self {
+        self.boundary = Some(boundary);
+        self
     }
 
     /// git 子进程执行的单一入口。黑窗根修后：普通模式 =
@@ -187,13 +219,17 @@ impl GitTool {
     /// GitTool 在 MOVE_TOOLS 里（exec_worker 内运行），三处旧 `.output()`
     /// 调用在受限形态下全部 os error 5——本 helper 是它们的共同根修。
     ///
+    /// `repo` = 已过围栏校验的仓库根（[`GitTool::execute`] 入口的
+    /// `resolve_cwd` 产物，缺省 = workspace）——本方法不再自己拼路径，
+    /// 「校验过的就是打开的」。
+    ///
     /// 入口统一前置 `-c core.fsmonitor=false`（2026-12-18 git 安全面收尾）：
     /// git 工具整体声明 FileRead（LOW，免审批），而 `status`/`diff` 刷新
     /// index 时会执行仓库本地 `core.fsmonitor` 配成 hook 路径的外部程序——
     /// 读原语变执行原语。命令级 `-c` 覆盖优先于仓库/全局配置，`false` =
     /// 关闭监视（回落全量 lstat 刷新，仅性能差异，结果不变）；`true`
     /// 形态的内置 daemon 是进程内 IPC 非外部程序，本就无执行面。
-    fn run_git(&self, args: &[&str]) -> Result<GitOutput, String> {
+    fn run_git(&self, repo: &Path, args: &[&str]) -> Result<GitOutput, String> {
         // S31-4（2026-12-18）钩子面硬化：core.hooksPath 指向平台临时目录
         // 下恒不创建的专用目录——仓库 .git/hooks 的 pre-commit/pre-push 等
         // 钩子是「克隆即执行」面（模型 clone 了含恶意钩子的仓库后 commit，
@@ -215,7 +251,7 @@ impl GitTool {
             .chain(args.iter().copied())
             .collect();
         let mut c = std::process::Command::new("git");
-        c.current_dir(&self.workspace).args(&argv);
+        c.current_dir(repo).args(&argv);
         // 环境凭据剥离：git 子进程链会经钩子执行
         // 任意仓库脚本（模型可控内容），钩子进程不得看到继承的凭据变量。
         let stripped = nemesis_utils::env_sanitize::sanitize_command(&mut c);
@@ -258,12 +294,12 @@ impl GitTool {
         }
     }
 
-    /// Run git with `args` in the workspace and format the output using the
-    /// three-state convention shared by all read actions:
+    /// Run git with `args` in the (fence-validated) `repo` and format the
+    /// output using the three-state convention shared by all read actions:
     /// fail with empty stdout → Err(stderr) / empty output → no-changes note /
     /// otherwise → stdout. (write actions reuse the same three states.)
-    fn run_three_state(&self, args: &[&str], action: &str) -> Result<String, String> {
-        let out = self.run_git(args)?;
+    fn run_three_state(&self, repo: &Path, args: &[&str], action: &str) -> Result<String, String> {
+        let out = self.run_git(repo, args)?;
         // success 旗标是真相源（BUG-20261123-004）：失败文本可以走 *stdout*——
         // `git stash pop` 冲突把 "CONFLICT (content): ..." + 状态打到 stdout、
         // stderr 为空、exit 1（阳性对照实证），与 commit 路径注释记录的
@@ -343,10 +379,12 @@ impl GitTool {
 #[async_trait]
 impl Tool for GitTool {
     fn description(&self) -> String {
-        "Run git commands in the workspace. Read: status, diff, log, show, branch. Safe writes \
-         (D1): add, commit, branch_create, checkout, restore, stash (list/push/pop). Dangerous \
-         git ops (push, reset --hard, clean, rebase, ...) are intentionally NOT exposed — use \
-         the exec tool for those (it goes through the security pipeline and approval)."
+        "Run git commands in the workspace repository (or another repository inside the \
+         workspace's allowed extra dirs, via repo_root). Read: status, diff, log, show, branch. \
+         Safe writes (D1): add, commit, branch_create, checkout, restore, stash \
+         (list/push/pop). Dangerous git ops (push, reset --hard, clean, rebase, ...) are \
+         intentionally NOT exposed — use the exec tool for those (it goes through the security \
+         pipeline and approval)."
             .to_string()
     }
     fn parameters(&self) -> serde_json::Value {
@@ -354,6 +392,7 @@ impl Tool for GitTool {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["status", "diff", "log", "show", "branch", "add", "commit", "branch_create", "checkout", "restore", "stash"], "description": "Git subcommand"},
+                "repo_root": {"type": "string", "description": "Repository directory (default: workspace root; confined to the workspace and its allowed extra dirs)"},
                 "args": {"type": "string", "description": "Extra args for read actions (e.g. a file path for diff/show, or '-10' for log count); for 'stash' it selects the op: list (default), push, or pop"},
                 "paths": {"type": "string", "description": "Whitespace-separated paths for add/restore (e.g. 'src/main.rs' or '-A' to stage everything)"},
                 "message": {"type": "string", "description": "Commit message for 'commit' (required); optional message for 'stash' push"},
@@ -368,6 +407,22 @@ impl Tool for GitTool {
             serde_json::from_str(args).map_err(|e| format!("Invalid JSON: {}", e))?;
         let action = v["action"].as_str().ok_or("missing 'action'")?;
         let extra = v["args"].as_str().unwrap_or("");
+
+        // 仓库根（2026-12-23 统一围栏）：`repo_root` 过 exec 族同一判定点
+        // resolve_cwd（围栏 + Full Access 闸 + 拒绝文案同源；产线形态恒
+        // 上膛 restrict=true）——**任何 git 调用之前**校验，不过即拒、git
+        // 零启动；缺省/空串 = workspace（旧行为）。
+        let repo_root = crate::background_registry::resolve_cwd(
+            &self.workspace,
+            true,
+            v["repo_root"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            self.editor_gate.as_ref(),
+            self.boundary.as_deref(),
+        )?;
+        let repo = Path::new(&repo_root);
 
         // --- Read actions: free-form extra args, as before (unchanged) ---
         // diff/show 产出补丁，构造期即封死隐式外部程序（2026-12-18 git 安全
@@ -392,7 +447,7 @@ impl Tool for GitTool {
                 self.reject_option_values(&tokens, action)?;
                 let mut base = vec!["add"];
                 base.extend(tokens);
-                return self.run_three_state(&base, action);
+                return self.run_three_state(repo, &base, action);
             }
             "commit" => {
                 self.reject_freeform_args(&v, action, false)?;
@@ -402,7 +457,7 @@ impl Tool for GitTool {
                 // code 1, which the shared three-state would surface as Ok —
                 // a failed commit must be an honest Err. Success text goes to
                 // stdout as usual.
-                let out = self.run_git(&["commit", "-m", message])?;
+                let out = self.run_git(repo, &["commit", "-m", message])?;
                 let stdout = out.stdout;
                 let stderr = out.stderr;
                 if !out.success {
@@ -416,7 +471,7 @@ impl Tool for GitTool {
                 // Best-effort: show the new commit (hash + subject) so the
                 // model immediately sees the result of the write.
                 let mut result = stdout;
-                if let Ok(o) = self.run_git(&["log", "--oneline", "-1"]) {
+                if let Ok(o) = self.run_git(repo, &["log", "--oneline", "-1"]) {
                     let line = o.stdout;
                     if !line.trim().is_empty() {
                         result.push_str(&format!("\nLast commit: {}", line.trim()));
@@ -428,13 +483,13 @@ impl Tool for GitTool {
                 self.reject_freeform_args(&v, action, false)?;
                 let name = self.required_str(&v, "name", action)?;
                 self.reject_option_values(&[name], action)?;
-                return self.run_three_state(&["branch", name], action);
+                return self.run_three_state(repo, &["branch", name], action);
             }
             "checkout" => {
                 self.reject_freeform_args(&v, action, false)?;
                 let target = self.required_str(&v, "ref", action)?;
                 self.reject_option_values(&[target], action)?;
-                return self.run_three_state(&["checkout", target], action);
+                return self.run_three_state(repo, &["checkout", target], action);
             }
             "restore" => {
                 self.reject_freeform_args(&v, action, false)?;
@@ -443,7 +498,7 @@ impl Tool for GitTool {
                 self.reject_option_values(&tokens, action)?;
                 let mut base = vec!["restore"];
                 base.extend(tokens);
-                return self.run_three_state(&base, action);
+                return self.run_three_state(repo, &base, action);
             }
             "stash" => {
                 // Op whitelist: only list/push/pop (empty = list). Drop/clear/
@@ -467,7 +522,7 @@ impl Tool for GitTool {
                         ));
                     }
                 };
-                return self.run_three_state(&base, action);
+                return self.run_three_state(repo, &base, action);
             }
             other => {
                 return Err(format!(
@@ -516,7 +571,7 @@ impl Tool for GitTool {
                 cmd_args.push(tok);
             }
         }
-        self.run_three_state(&cmd_args, action)
+        self.run_three_state(repo, &cmd_args, action)
     }
 }
 

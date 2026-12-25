@@ -1,5 +1,5 @@
-//! LSP session management: spawn-per-(language, root), lazy idle reap,
-//! graceful shutdown.
+//! LSP session management: one session per language (multi-root workspace
+//! folders), lazy idle reap, graceful shutdown.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -194,8 +194,13 @@ impl Session {
                             return Ok(resp.get("result").cloned().unwrap_or(Value::Null));
                         }
                         proto::Incoming::ServerRequest { id, method } => {
-                            let reply =
-                                proto::response_ok(id, proto::default_server_response(&method));
+                            let reply = proto::response_ok(
+                                id,
+                                proto::default_server_response(
+                                    &method,
+                                    incoming.get("params").unwrap_or(&Value::Null),
+                                ),
+                            );
                             write_message(&mut inner, &reply).await?;
                             // keep waiting for our own response
                         }
@@ -268,7 +273,13 @@ impl Session {
                         let mut inner = self.inner.lock().await;
                         let _ = write_message(
                             &mut inner,
-                            &proto::response_ok(id, proto::default_server_response(&method)),
+                            &proto::response_ok(
+                                id,
+                                proto::default_server_response(
+                                    &method,
+                                    msg.get("params").unwrap_or(&Value::Null),
+                                ),
+                            ),
                         )
                         .await;
                     }
@@ -420,9 +431,20 @@ async fn read_message(inner: &mut Inner) -> Result<Value, String> {
 }
 
 /// The public entry point. One instance per process is intended (the agent
-/// tool holds one); sessions are per (language, project root).
+/// tool holds one). Sessions are per language (2026-12-25 多根单会话化：
+/// 键从 (lang, root) 收窄为 lang——跨 loop/跨项目共享一台服务器进程，跨
+/// 根语义由 workspaceFolders 承载；爆炸半径从单根变单语言是刻意取舍，
+/// poisoning 驱逐 + respawn 自愈纪律不变）。
 pub struct LspManager {
-    sessions: Mutex<HashMap<(Lang, PathBuf), Arc<Session>>>,
+    sessions: Mutex<HashMap<Lang, Arc<Session>>>,
+    /// 工作区文件夹注册表（用户根供给面）：spawn 时全量下发为
+    /// workspaceFolders（rootUri=首根、cwd=首根）；查询文件的项目根不在
+    /// 集内时经 [`Self::ensure_folder_for`] 动态追加（didChangeWorkspace
+    /// Folders，只加不减 v1）。装配期经 [`Self::register_folders`] 注入
+    /// 用户根（主工作区/项目根 + workspace_extra_dirs 同源——不用
+    /// WorkspaceBoundary::extra_roots，混 Bot 域内部根）。空集回落
+    /// find_root（测试/独立 runner 形态）。
+    folders: std::sync::RwLock<Vec<PathBuf>>,
     request_timeout: Duration,
     idle_after: Duration,
 }
@@ -435,9 +457,79 @@ impl LspManager {
     pub fn new(request_timeout: Option<Duration>, idle_after: Option<Duration>) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            folders: std::sync::RwLock::new(Vec::new()),
             request_timeout: request_timeout.unwrap_or(Duration::from_secs(120)),
             idle_after: idle_after.unwrap_or(Duration::from_secs(600)),
         }
+    }
+
+    /// 装配期注册工作区文件夹（用户根供给面）：主 loop=主工作区根；项目
+    /// loop=项目根 + 用户 extra_dirs。去重保序；返回**本次新增**根（空 =
+    /// 全部已注册过，如项目 loop 重建重注册）。
+    ///
+    /// 新增根对活会话的可见性由调用方决定（本函数纯注册表操作零 IO）：
+    /// 异步上下文用 [`Self::notify_folders_added`] 补发（2026-12-25 补发
+    /// 缺口修复——此前「运行期新根走 ensure_folder_for 动态臂补发」的承诺
+    /// 只覆盖动态新增臂，装配期 register_folders 在会话已活时新增的根
+    /// （运行中 projects.create → 项目 loop 注册项目根）永远不送达，根敏
+    /// 感服务器（RA/gopls）按未知根降级作答）；同步装配上下文（spec
+    /// 工厂）spawn 派发。无活会话 = 补发空转（spawn 时全量下发注册集）。
+    pub fn register_folders(&self, roots: &[PathBuf]) -> Vec<PathBuf> {
+        let mut folders = self.folders.write().unwrap();
+        let mut added: Vec<PathBuf> = Vec::new();
+        for r in roots {
+            if !folders.iter().any(|f| f == r) {
+                folders.push(r.clone());
+                added.push(r.clone());
+            }
+        }
+        added
+    }
+
+    /// 对**全部活会话**补发 didChangeWorkspaceFolders add（best-effort：
+    /// 不支持该事件的服务器自然忽略——ts-ls 单根/clangd，didOpen 前置已
+    /// 保证可查性；写失败同样忽略——会话健康面由查询路径的 transport/
+    /// poison 纪律兜底）。folder 注册表是 manager 级全局，任何语言都可能
+    /// 查到新根下的文件——补发不分语言（此前 ensure_folder_for 动态臂只
+    /// 发给当前查询语言的会话，A 语言触发的新根对 B 语言活会话不可见，
+    /// 同批收口）。pub：装配点（gateway init_agent / spec 工厂）在
+    /// register_folders 后调用。
+    pub async fn notify_folders_added(&self, added: &[PathBuf]) {
+        if added.is_empty() {
+            return;
+        }
+        let sessions: Vec<std::sync::Arc<Session>> = {
+            let sessions = self.sessions.lock().await;
+            sessions.values().cloned().collect()
+        };
+        if sessions.is_empty() {
+            return;
+        }
+        let params = json!({
+            "event": {
+                "added": added
+                    .iter()
+                    .map(|f| {
+                        json!({
+                            "uri": proto::path_to_uri(f),
+                            "name": f.display().to_string(),
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                "removed": [],
+            },
+        });
+        for session in sessions {
+            let _ = session
+                .request_no_wait("workspace/didChangeWorkspaceFolders", params.clone())
+                .await;
+        }
+    }
+
+    /// 当前 folder 注册集快照（装配面测试断言 / 诊断可见性用；返回克隆，
+    /// 不持锁）。
+    pub fn registered_folders(&self) -> Vec<PathBuf> {
+        self.folders.read().unwrap().clone()
     }
 
     /// Run one semantic query. Returns a human/model-readable result string;
@@ -507,11 +599,21 @@ impl LspManager {
             )
         })?;
 
-        let root = find_root(path);
+        let spawn_root = self.ensure_folder_for(path).await;
         self.reap_idle().await;
 
-        let session = self.get_or_spawn(lang, &root, &server_path).await?;
+        let session = self.get_or_spawn(lang, &server_path).await?;
         *session.last_used.lock().unwrap() = Instant::now();
+        // BUG（H-OPEN）：查询前不 didOpen = ts-ls 全部位置查询假阴性
+        // （2026-12-25 探针实证：闸门是 didOpen 不是根归属）。尽力而为：
+        // 装载失败 warn 后继续原查询——rust-analyzer 类磁盘装载服务器没
+        // didOpen 也能答，ts-ls 类降级回打开前行为（不更差）。
+        if let Err(e) = self.ensure_open(&session, path, lang).await {
+            tracing::warn!(
+                "[LSP] pre-query doc sync for {} skipped: {e} — querying anyway",
+                path.display()
+            );
+        }
         match session
             .request(op.method(), params.clone(), self.request_timeout)
             .await
@@ -521,11 +623,11 @@ impl LspManager {
             // once on a fresh session rather than failing the query.
             Err(e) if is_transport_error(&e) => {
                 tracing::warn!(
-                    "[LSP] {} session for {} died mid-request ({e}); respawning once",
+                    "[LSP] {} session (spawn root {}) died mid-request ({e}); respawning once",
                     lang.label(),
-                    root.display()
+                    spawn_root.display()
                 );
-                self.sessions.lock().await.remove(&(lang, root.clone()));
+                self.sessions.lock().await.remove(&lang);
                 // Tree-kill the dead session's child now instead of waiting
                 // for the Arc drop: kill_on_drop only reaps the direct child
                 // (the shim), and a shim-wrapped server would leak the real
@@ -533,8 +635,16 @@ impl LspManager {
                 if let Ok(mut inner) = session.inner.try_lock() {
                     kill_tree(&mut inner.child).await;
                 }
-                let fresh = self.get_or_spawn(lang, &root, &server_path).await?;
+                let fresh = self.get_or_spawn(lang, &server_path).await?;
                 *fresh.last_used.lock().unwrap() = Instant::now();
+                // 新会话 open_docs 为空：重查前补 didOpen（否则 ts-ls 类
+                // 服务器对未打开文件假阴性，与主路径同一纪律）。
+                if let Err(e) = self.ensure_open(&fresh, path, lang).await {
+                    tracing::warn!(
+                        "[LSP] post-respawn doc sync for {} skipped: {e}",
+                        path.display()
+                    );
+                }
                 let retry = fresh
                     .request(op.method(), params, self.request_timeout)
                     .await;
@@ -550,11 +660,10 @@ impl LspManager {
                     && is_session_poisoning(retry_err)
                 {
                     tracing::warn!(
-                        "[LSP] {} respawned session for {} poisoned on retry ({retry_err}); evicting so the next query respawns",
+                        "[LSP] {} respawned session poisoned on retry ({retry_err}); evicting so the next query respawns",
                         lang.label(),
-                        root.display()
                     );
-                    self.sessions.lock().await.remove(&(lang, root.clone()));
+                    self.sessions.lock().await.remove(&lang);
                     if let Ok(mut inner) = fresh.inner.try_lock() {
                         kill_tree(&mut inner.child).await;
                     }
@@ -571,11 +680,10 @@ impl LspManager {
             // would double this query's worst-case wall clock.
             Err(e) if is_session_poisoning(&e) => {
                 tracing::warn!(
-                    "[LSP] {} session for {} unusable ({e}); evicting so the next query respawns",
-                    lang.label(),
-                    root.display()
+                    "[LSP] {} session unusable ({e}); evicting so the next query respawns",
+                    lang.label()
                 );
-                self.sessions.lock().await.remove(&(lang, root.clone()));
+                self.sessions.lock().await.remove(&lang);
                 if let Ok(mut inner) = session.inner.try_lock() {
                     kill_tree(&mut inner.child).await;
                 }
@@ -709,19 +817,15 @@ impl LspManager {
         Ok(proto::parse_code_actions(&result))
     }
 
-    /// Get the cached session for (lang, root) or spawn+initialize a new
-    /// one (and cache it). The lock is held THROUGH initialize on purpose:
-    /// concurrent queries for the same root must not double-spawn the
-    /// server (cost: cross-language queries serialize for the handshake).
-    async fn get_or_spawn(
-        &self,
-        lang: Lang,
-        root: &Path,
-        server_path: &Path,
-    ) -> Result<Arc<Session>, String> {
-        let key = (lang, root.to_path_buf());
+    /// Get the cached session for `lang` or spawn+initialize a new one (and
+    /// cache it). The lock is held THROUGH initialize on purpose: concurrent
+    /// queries for the same language must not double-spawn the server (cost:
+    /// cross-language queries serialize for the handshake). workspaceFolders
+    /// come from the folder registry — `ensure_folder_for` guarantees
+    /// non-empty before this is reached.
+    async fn get_or_spawn(&self, lang: Lang, server_path: &Path) -> Result<Arc<Session>, String> {
         let mut sessions = self.sessions.lock().await;
-        if let Some(s) = sessions.get(&key) {
+        if let Some(s) = sessions.get(&lang) {
             return Ok(Arc::clone(s));
         }
         let Some(spec) = registry::spec_for(lang) else {
@@ -730,8 +834,9 @@ impl LspManager {
                 lang.label()
             ));
         };
-        let s = Arc::new(spawn_session(lang, spec, root, server_path).await?);
-        sessions.insert(key, Arc::clone(&s));
+        let folders = self.folders.read().unwrap().clone();
+        let s = Arc::new(spawn_session(lang, spec, &folders, server_path).await?);
+        sessions.insert(lang, Arc::clone(&s));
         Ok(s)
     }
 
@@ -740,12 +845,12 @@ impl LspManager {
     /// lifecycle behavior is deterministic and testable.
     pub async fn reap_idle(&self) -> usize {
         let now = Instant::now();
-        let mut stale: Vec<(Lang, PathBuf)> = Vec::new();
+        let mut stale: Vec<Lang> = Vec::new();
         {
             let sessions = self.sessions.lock().await;
             for (key, s) in sessions.iter() {
                 if now.duration_since(*s.last_used.lock().unwrap()) >= self.idle_after {
-                    stale.push(key.clone());
+                    stale.push(*key);
                 }
             }
         }
@@ -761,7 +866,7 @@ impl LspManager {
     /// Gracefully close every session (shutdown → exit → kill). Returns the
     /// number closed. Intended for process teardown and tests.
     pub async fn shutdown_all(&self) -> usize {
-        let keys: Vec<(Lang, PathBuf)> = self.sessions.lock().await.keys().cloned().collect();
+        let keys: Vec<Lang> = self.sessions.lock().await.keys().copied().collect();
         let mut closed = 0usize;
         for key in &keys {
             if self.close_session(key).await {
@@ -776,7 +881,7 @@ impl LspManager {
         self.sessions.lock().await.len()
     }
 
-    async fn close_session(&self, key: &(Lang, PathBuf)) -> bool {
+    async fn close_session(&self, key: &Lang) -> bool {
         let session = {
             let mut sessions = self.sessions.lock().await;
             sessions.remove(key)
@@ -839,14 +944,19 @@ pub(crate) async fn kill_tree(child: &mut Child) {
 }
 
 async fn spawn_session(
-    _lang: Lang,
+    lang: Lang,
     spec: &registry::ServerSpec,
-    root: &Path,
+    folders: &[PathBuf],
     server_path: &Path,
 ) -> Result<Session, String> {
+    // 首根 = cwd/rootUri（注册表空集时 get_or_spawn 侧的 ensure_folder_for
+    // 已兜底注入，此处按不变量断言性防御）。
+    let primary = folders
+        .first()
+        .ok_or_else(|| "no workspace folders registered for LSP session".to_string())?;
     let mut cmd = Command::new(server_path);
     cmd.args(spec.args)
-        .current_dir(root)
+        .current_dir(primary)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         // stderr dropped: progress/status spam (rust-analyzer is chatty);
@@ -890,15 +1000,15 @@ async fn spawn_session(
         diagnostics: std::sync::Mutex::new(HashMap::new()),
     };
 
-    // Initialize handshake. `capabilities: {}` = client supports nothing
-    // fancy; servers degrade to plain text responses.
-    let root_uri = proto::path_to_uri(root);
-    let init_params = json!({
-        "processId": Value::Null,
-        "rootUri": root_uri,
-        "capabilities": {},
-        "workspaceFolders": [{"uri": root_uri, "name": root.display().to_string()}],
-    });
+    // Initialize handshake. Capabilities 按真实消费面声明（BUG：空
+    // `capabilities: {}` 时 ts-ls 视客户端不支持 publishDiagnostics 就
+    // 永远不推送——诊断闭环每次白等满预算；pyright 也因此不注册动态根）。
+    // 不声明 window.workDoneProgress：rust-analyzer 无它也照常工作（进度
+    // 通知只是不可用），声明了反而要应答 window/workDoneProgress/create。
+    // workspaceFolders 全量下发（多根单会话化：跨根语义由服务器在此
+    // 承载——RA/gopls 原生多根已探针实证）；rootUri=首根（ts-ls 等单根
+    // 服务器的唯一工作区）。形态断言可单测（纯函数）。
+    let init_params = build_init_params(lang, folders);
     if let Err(e) = session
         .request("initialize", init_params, Duration::from_secs(60))
         .await
@@ -914,6 +1024,54 @@ async fn spawn_session(
     }
     let _ = session.request_no_wait("initialized", json!({})).await;
     Ok(session)
+}
+
+/// initialize params 构造（单一真相源，纯函数无 IO）：capability 按真实
+/// 消费面声明 + folder 注册集全量下发（rootUri=首根）。形态单测钉住
+/// [`Lang`] 分化——尤其 workspaceFolders 声明形态：本机 rust-analyzer
+/// 1.95.0 探针实证只接受**布尔**（规范对象 `{supported, changeNotifications}`
+/// 在 initialize 反序列化即炸："invalid type: map, expected a boolean"，
+/// 服务器退场，死因只在 stderr）；其余服务器（gopls 等 x/tools 家族
+/// 严格按规范对象消费，布尔同样会反序列化失败）按规范对象形态。语义
+/// 等价：true = supported + changeNotifications。
+fn build_init_params(lang: Lang, folders: &[PathBuf]) -> Value {
+    let primary = folders
+        .first()
+        .expect("folder registry must be non-empty before initialize");
+    let root_uri = proto::path_to_uri(primary);
+    let folder_list: Vec<Value> = folders
+        .iter()
+        .map(|f| {
+            json!({
+                "uri": proto::path_to_uri(f),
+                "name": f.display().to_string(),
+            })
+        })
+        .collect();
+    let workspace_folders_cap = if lang == Lang::Rust {
+        serde_json::Value::Bool(true)
+    } else {
+        json!({"supported": true, "changeNotifications": true})
+    };
+    json!({
+        "processId": Value::Null,
+        "rootUri": root_uri,
+        "capabilities": {
+            "textDocument": {
+                "synchronization": {"didOpen": true, "didChange": true},
+                "publishDiagnostics": {"relatedInformation": true},
+                "hover": {"contentFormat": ["markdown", "plaintext"]},
+                "definition": {"linkSupport": true},
+                "references": {},
+                "rename": {},
+            },
+            "workspace": {
+                "configuration": true,
+                "workspaceFolders": workspace_folders_cap,
+            },
+        },
+        "workspaceFolders": folder_list,
+    })
 }
 
 impl Session {
@@ -937,11 +1095,11 @@ impl LspManager {
         self.sync_doc(path, Some(new_text)).await
     }
 
-    /// didOpen/didChange 共同实现。尽力而为语义：文件类型不支持、该语言
-    /// 没配服务器、服务器不在 PATH —— 三者都静默 `Ok()`（诊断闭环是
-    /// 优化不是依赖，语言服务器缺席绝不能拖垮编辑路径）；会话 spawn 失败
-    /// / 写管道失败/写超时（server 僵死不消费 stdin）
-    /// 仍返回 Err（调用方记日志决定后续）。
+    /// didOpen/didChange 共同实现（诊断闭环/编辑钩子入口）。尽力而为语义：
+    /// 文件类型不支持、该语言没配服务器、服务器不在 PATH —— 三者都静默
+    /// `Ok()`（诊断闭环是优化不是依赖，语言服务器缺席绝不能拖垮编辑路径）；
+    /// 装载失败/会话 spawn 失败/写管道失败/写超时（server 僵死不消费
+    /// stdin）仍返回 Err（调用方记日志决定后续）。
     async fn sync_doc(&self, path: &Path, text_override: Option<&str>) -> Result<(), String> {
         let Some(lang) = registry::lang_for_path(path) else {
             return Ok(());
@@ -952,39 +1110,40 @@ impl LspManager {
         let Some(server_path) = registry::find_command(spec.command) else {
             return Ok(());
         };
-        let text = match text_override {
-            Some(t) => {
-                // BUG-20261114-047：直传文本同受闸（rename→notify 链上游已
-                // 逐文件闸过，此处兜底防新增调用方绕行）。
-                if t.len() as u64 > MAX_LSP_DOC_SYNC_BYTES {
-                    return Err(format!(
-                        "text ({} bytes) exceeds LSP doc sync cap {MAX_LSP_DOC_SYNC_BYTES} — skipped",
-                        t.len()
-                    ));
-                }
-                t.to_string()
-            }
-            None => {
-                // BUG-20261114-047：读盘前 metadata 体积闸——超限文件不读入
-                // （防 didOpen 帧 3-4× 文件体积的瞬时 RSS 倍增）。
-                let meta = std::fs::metadata(path)
-                    .map_err(|e| format!("stat for LSP sync failed: {e}"))?;
-                if meta.len() > MAX_LSP_DOC_SYNC_BYTES {
-                    return Err(format!(
-                        "file {} ({} bytes) exceeds LSP doc sync cap {MAX_LSP_DOC_SYNC_BYTES} — skipped",
-                        path.display(),
-                        meta.len()
-                    ));
-                }
-                std::fs::read_to_string(path)
-                    .map_err(|e| format!("read for LSP sync failed: {e}"))?
-            }
-        };
-        let root = find_root(path);
+        let text = load_doc_text(path, text_override)?;
         self.reap_idle().await;
-        let session = self.get_or_spawn(lang, &root, &server_path).await?;
+        self.ensure_folder_for(path).await;
+        let session = self.get_or_spawn(lang, &server_path).await?;
         *session.last_used.lock().unwrap() = Instant::now();
+        self.sync_doc_frame(lang, &session, path, text).await
+    }
 
+    /// 查询路径的 didOpen/didChange 前置（2026-12-25 H-OPEN 根修）：位置
+    /// 查询前把磁盘文本同步给服务器——ts-ls 的查询闸门是 didOpen 不是根
+    /// 归属（探针实证：未打开文件 definition/hover 全部假阴性，didOpen 后
+    /// 全通）。与 [`Self::sync_doc`] 共用 [`load_doc_text`]（体积闸）与
+    /// [`Self::sync_doc_frame`]（版本管理 + 写超时驱逐）。查询调用方对
+    /// Err 只 warn 不挡查询——rust-analyzer 类磁盘装载服务器没 didOpen
+    /// 也能答，ts-ls 类降级回打开前行为（不更差）。
+    async fn ensure_open(
+        &self,
+        session: &Arc<Session>,
+        path: &Path,
+        lang: Lang,
+    ) -> Result<(), String> {
+        let text = load_doc_text(path, None)?;
+        self.sync_doc_frame(lang, session, path, text).await
+    }
+
+    /// 单帧下发（didOpen 或 didChange full，按 `open_docs` 状态分派）+
+    /// 写超时驱逐。`sync_doc` / `ensure_open` 共用。
+    async fn sync_doc_frame(
+        &self,
+        lang: Lang,
+        session: &Arc<Session>,
+        path: &Path,
+        text: String,
+    ) -> Result<(), String> {
         let uri = proto::path_to_uri(path);
         let mut inner = session.inner.lock().await;
         let note = match inner.open_docs.get_mut(&uri) {
@@ -1030,7 +1189,7 @@ impl LspManager {
             Err(_) => {
                 kill_tree(&mut inner.child).await;
                 drop(inner);
-                self.sessions.lock().await.remove(&(lang, root));
+                self.sessions.lock().await.remove(&lang);
                 Err(format!(
                     "LSP doc sync for {} timed out after {:?} — server is alive but stopped consuming stdin; session evicted",
                     path.display(),
@@ -1038,6 +1197,44 @@ impl LspManager {
                 ))
             }
         }
+    }
+
+    /// 查询文件的项目根不在文件夹注册集内 → 注册表追加 + 对**全部**活会
+    /// 话补发 didChangeWorkspaceFolders add（支持该事件的服务器即席扩根
+    /// ——RA/gopls/pyright；不支持的自然忽略——ts-ls 单根/clangd，didOpen
+    /// 前置已保证可查性）。返回生效 spawn 根（注册集首根；注册集空时即
+    /// 本次 find_root 结果——测试/独立 runner 形态的兜底注入点）。只加不
+    /// 减（v1，根生命周期 = manager 生命周期；长会话大量无关目录会累积，
+    /// 诚实边界见 PLAN）。词法 starts_with 判覆盖（组件级；不 canonicalize
+    /// ——Windows 大小写/形态漂移可能重复注册同根，v1 接受）。
+    async fn ensure_folder_for(&self, path: &Path) -> PathBuf {
+        let project_root = find_root(path);
+        let covered_first = {
+            let folders = self.folders.read().unwrap();
+            let covered = folders.iter().any(|f| project_root.starts_with(f));
+            covered.then(|| folders.first().cloned()).flatten()
+        };
+        if let Some(first) = covered_first {
+            return first;
+        }
+        let added = {
+            let mut folders = self.folders.write().unwrap();
+            // 写锁下复查（并发查询同时发现同根只注册一次）。
+            if folders.iter().any(|f| project_root.starts_with(f)) {
+                None
+            } else {
+                folders.push(project_root.clone());
+                Some(project_root.clone())
+            }
+        };
+        if let Some(new_root) = added {
+            // 补发不分语言（见 notify_folders_added）：A 语言查询触发的
+            // 新根，B 语言活会话同样要知情。
+            self.notify_folders_added(std::slice::from_ref(&new_root))
+                .await;
+        }
+        let spawn_root = self.folders.read().unwrap().first().cloned();
+        spawn_root.unwrap_or(project_root)
     }
 
     /// 某文件的当前诊断快照（被动读缓存；无会话/不支持类型 = 空）。
@@ -1049,10 +1246,9 @@ impl LspManager {
         let Some(lang) = registry::lang_for_path(path) else {
             return vec![];
         };
-        let root = find_root(path);
         let session = {
             let sessions = self.sessions.lock().await;
-            sessions.get(&(lang, root)).cloned()
+            sessions.get(&lang).cloned()
         };
         match session {
             Some(s) => s.diagnostics_for_uri(&proto::path_to_uri(path)),
@@ -1072,10 +1268,9 @@ impl LspManager {
         let Some(lang) = registry::lang_for_path(path) else {
             return vec![];
         };
-        let root = find_root(path);
         let session = {
             let sessions = self.sessions.lock().await;
-            sessions.get(&(lang, root.clone())).cloned()
+            sessions.get(&lang).cloned()
         };
         let Some(session) = session else {
             return vec![];
@@ -1093,10 +1288,9 @@ impl LspManager {
             // 不驱逐的话毒化会话滞留表里，下一次查询读到流垃圾按
             // poisoning 响亮失败一次后才自愈。
             tracing::warn!(
-                "[LSP] diagnostics drain for {} hit a broken stream (server died or frame desync); evicting the session so the next query respawns",
-                root.display()
+                "[LSP] diagnostics drain hit a broken stream (server died or frame desync); evicting the session so the next query respawns"
             );
-            self.sessions.lock().await.remove(&(lang, root.clone()));
+            self.sessions.lock().await.remove(&lang);
             if let Ok(mut inner) = session.inner.try_lock() {
                 kill_tree(&mut inner.child).await;
             }
@@ -1131,6 +1325,38 @@ fn is_session_poisoning(e: &str) -> bool {
         || e.contains("bad Content-Length")
         || e.contains("bad JSON body")
         || e.contains("exceeds cap")
+}
+
+/// 装载下发文本（didOpen/didChange 共用）。`text_override`（编辑刚写入的
+/// 内容，免重读磁盘）与磁盘读两臂同受体积闸。
+fn load_doc_text(path: &Path, text_override: Option<&str>) -> Result<String, String> {
+    match text_override {
+        Some(t) => {
+            // BUG-20261114-047：直传文本同受闸（rename→notify 链上游已
+            // 逐文件闸过，此处兜底防新增调用方绕行）。
+            if t.len() as u64 > MAX_LSP_DOC_SYNC_BYTES {
+                return Err(format!(
+                    "text ({} bytes) exceeds LSP doc sync cap {MAX_LSP_DOC_SYNC_BYTES} — skipped",
+                    t.len()
+                ));
+            }
+            Ok(t.to_string())
+        }
+        None => {
+            // BUG-20261114-047：读盘前 metadata 体积闸——超限文件不读入
+            // （防 didOpen 帧 3-4× 文件体积的瞬时 RSS 倍增）。
+            let meta =
+                std::fs::metadata(path).map_err(|e| format!("stat for LSP sync failed: {e}"))?;
+            if meta.len() > MAX_LSP_DOC_SYNC_BYTES {
+                return Err(format!(
+                    "file {} ({} bytes) exceeds LSP doc sync cap {MAX_LSP_DOC_SYNC_BYTES} — skipped",
+                    path.display(),
+                    meta.len()
+                ));
+            }
+            std::fs::read_to_string(path).map_err(|e| format!("read for LSP sync failed: {e}"))
+        }
+    }
 }
 
 /// Find the project root for a file: walk up until a directory containing

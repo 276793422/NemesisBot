@@ -47,23 +47,30 @@ pub fn install_command(lang: Lang) -> InstallCommand {
             vec!["install", "golang.org/x/tools/gopls@latest"],
             false,
         ),
+        // typescript@6 钉版（BUG：裸 typescript 拉最新 = TS 7.x 无 tsserver，
+        // typescript-language-server 6.x 起不来——实测；@6 探针全链可用）。
         Lang::TypeScript if cfg!(windows) => (
-            "npm install -g typescript typescript-language-server",
+            "npm install -g typescript@6 typescript-language-server",
             "cmd",
             vec![
                 "/C",
                 "npm",
                 "install",
                 "-g",
-                "typescript",
+                "typescript@6",
                 "typescript-language-server",
             ],
             false,
         ),
         Lang::TypeScript => (
-            "npm install -g typescript typescript-language-server",
+            "npm install -g typescript@6 typescript-language-server",
             "npm",
-            vec!["install", "-g", "typescript", "typescript-language-server"],
+            vec![
+                "install",
+                "-g",
+                "typescript@6",
+                "typescript-language-server",
+            ],
             false,
         ),
         // pyright-langserver 由 npm 包 `pyright` 提供（官方发行通道）。

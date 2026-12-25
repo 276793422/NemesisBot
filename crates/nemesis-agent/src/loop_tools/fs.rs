@@ -409,6 +409,42 @@ impl std::fmt::Debug for WorkspaceBoundary {
     }
 }
 
+impl WorkspaceBoundary {
+    /// exec 族工作目录放行域判定（统一围栏，2026-12-23）——exec / run_script /
+    /// run_checks / background_start / delegate_start 的 `cwd` 与 git 工具的
+    /// `repo_root` 全部问本方法。**多根比对的唯一判定点**：放行域 =
+    /// [`Self::root`] ∪ [`Self::extra_roots`]（项目会话扩展目录经
+    /// extra_roots 并入，执行域与文件可写域永远同一份清单——清单接上、
+    /// 判定自动跟上）。
+    ///
+    /// 刻意**不**做的事（等价承诺，改前先读）：
+    /// - **不读 [`Self::restrict`]**——exec 族产线恒上膛（registry 硬编码
+    ///   `restrict=true`，不随用户 config 开关回退，2026-11-10 事故语义），
+    ///   开关归 [`crate::background_registry::resolve_cwd`] 的 `restrict` 参数；
+    /// - **不认 [`Self::read_extra_roots`]**——只读根文件可读、工作目录不
+    ///   放行（cwd 放行 = 可在该目录下执行命令，与「只读」语义冲突）；
+    /// - **不做 protect 树 / goals_guard / overlay 判定**——那些闸只管文件
+    ///   工具的写删族；`cwd=<workspace>/logs` 现行放行（exec 在 logs 下跑
+    ///   命令今天就合法），搬用 protect 判定会把该形态变拒绝；
+    /// - **不问 [`Self::editor_gate`]**——Full Access 开关闸是「界外可救」的
+    ///   第二道，由 `resolve_cwd` 统一问：boundary 缺席的基线分支同样要问
+    ///   开关，放进本方法会分叉成两条路径。
+    ///
+    /// `target` 须为绝对路径（相对 cwd 由调用方 join 根后再问）；双侧
+    /// `canonicalize_for_compare` 归一，与 [`validate_workspace_path`] 同一套
+    /// 防护（symlink escape / Windows 8.3 短名与大小写失配）。
+    pub fn allows_cwd(&self, target: &Path) -> bool {
+        let resolved = canonicalize_for_compare(target);
+        if resolved.starts_with(canonicalize_for_compare(&self.root)) {
+            return true;
+        }
+        self.extra_roots.iter().any(|extra| {
+            // 空根跳过：空路径是任何路径的前缀，不跳过 = 整域放行。
+            !extra.as_os_str().is_empty() && resolved.starts_with(canonicalize_for_compare(extra))
+        })
+    }
+}
+
 /// 校验 `path` 是否落在边界内，restrict 下返回**已解析形态**供后续 IO
 /// 使用（BUG-20261204-038：S24 同款收编到活路径——校验过的就是打开的，
 /// 消除「校验形态 ≠ IO 打开形态」表示漂移；restrict=false 恒等原始 join）。
@@ -664,9 +700,12 @@ pub fn validate_workspace_path(
 ///
 /// dispatch 侧 [`crate::r#loop::enrich_outside_workspace_denial`] 用此常量
 /// 识别文件/搜索/读图/LSP 工具触碰围栏外路径的拒绝错误，并在存在项目级
-/// `extra_dirs` 时附带允许访问的根目录清单；刻意与 `ExecTool` 的
-/// `"is outside workspace"`（无 `"the"`）区分，不对不支持 `extra_dirs` 的
-/// shell `cwd` 误报可访问清单。
+/// `extra_dirs` 时附带允许访问的根目录清单。与 exec 族的
+/// [`crate::loop_tools::CWD_DENIAL_MARKER`]（无 `"the"`，见
+/// [`crate::loop_tools::cwd_denied_message`]）是**双锚点**——两族文案形态
+/// 各自保留（exec 带中文解锁指引、fs 带 "the"），enrich 对两者同样附加
+/// 清单（2026-12-24 拍板统一；2026-12-23 统一围栏后 exec 族判定本就同源
+/// 认 `extra_dirs`，见 [`WorkspaceBoundary::allows_cwd`]）。
 pub(crate) const OUTSIDE_WORKSPACE_DENIAL_MARKER: &str = "is outside the workspace";
 
 /// A tool that writes content to a file on disk.

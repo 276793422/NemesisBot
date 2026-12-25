@@ -196,19 +196,19 @@ fn resolve_cwd_gate_matrix() {
     let out_s = outside.to_string_lossy().to_string();
 
     // 闸缺席 + 界外 → 拒（旧行为）。
-    let err = resolve_cwd(&ws_s, true, Some(&out_s), None).unwrap_err();
+    let err = resolve_cwd(&ws_s, true, Some(&out_s), None, None).unwrap_err();
     assert!(
         err.contains("outside workspace") && err.contains("Full Access"),
         "{err}"
     );
     // 闸开 → 放行，返回解析后的绝对路径。
-    let ok = resolve_cwd(&ws_s, true, Some(&out_s), Some(&gate_allow())).unwrap();
+    let ok = resolve_cwd(&ws_s, true, Some(&out_s), Some(&gate_allow()), None).unwrap();
     assert_eq!(ok, out_s);
     // 闸判 false → 拒（闸不是装饰）。
-    let err = resolve_cwd(&ws_s, true, Some(&out_s), Some(&gate_deny())).unwrap_err();
+    let err = resolve_cwd(&ws_s, true, Some(&out_s), Some(&gate_deny()), None).unwrap_err();
     assert!(err.contains("outside workspace"), "{err}");
     // 界内路径闸开照常放行（闸不碰界内）。
-    resolve_cwd(&ws_s, true, None, Some(&gate_allow())).unwrap();
+    resolve_cwd(&ws_s, true, None, Some(&gate_allow()), None).unwrap();
 
     let _ = std::fs::remove_dir_all(&ws);
     let _ = std::fs::remove_dir_all(&outside);

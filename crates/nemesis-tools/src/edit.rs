@@ -1,3 +1,11 @@
+//! ⛔【SEALED 2026-12-24】第一代编辑工具（Go 版迁移遗留），**无生产注册路径**——
+//! 经用户拍板保留封存：不删代码、不再修 BUG、不再对齐生产行为。
+//!
+//! 验尸结论（统一围栏批次 2，2026-12-24）：EditFileTool / AppendFileTool
+//! 零生产构造点、零外部引用；生产编辑工具是 `nemesis-agent::loop_tools::fs`
+//! （WorkspaceBoundary 多根围栏）。行为问题一律在生产实现上处理；
+//! 删除/接线/改造待用户后续裁决（对齐 middleware.rs 2026-09-16 裁决口径）。
+//!
 //! Edit and append file tools.
 
 use crate::registry::Tool;

@@ -162,6 +162,12 @@ pub struct MxcSpawnRequest {
     /// 容器额外读写根（项目 agent home 等，与 `extra_roots` 同源——容器
     /// 授权模型下 env 围栏放行而容器拒绝 = 自相矛盾，审查三轮补齐）。
     pub extra_roots: Vec<PathBuf>,
+    /// 容器只读授权根（读族放行根透传，2026-12-25 R6 收口）：随
+    /// `FilesystemPolicy.readonly_paths` 进容器（home 同档——读得到写
+    /// 不了，写面零扩大）。缺位 = 「env 围栏放行、容器拒绝」自相矛盾
+    /// （extra_roots 审查三轮同族；home 只读子树**外**的读根会真撞墙
+    /// ——goals/ 只因 ⊂ home 才碰巧可读，机制不能依赖这种偶发覆盖）。
+    pub read_extra_roots: Vec<PathBuf>,
     /// 单行 JSON 请求（与 stdio 路径同一协议行）。
     pub request_line: String,
     /// 事务超时（MXC 引擎按 request.timeout_ms 执行并回报 TimedOut）。
@@ -250,6 +256,20 @@ pub struct ExecutorChannel {
     /// `exec_worker` 解析合并进子进程围栏——exec 分离开关两侧围栏同根。
     /// 空 = 单根旧行为（主 loop / 工作流引擎零变化）。
     pub extra_roots: Vec<PathBuf>,
+    /// 读族专属放行根透传（goal 系统⑤，2026-12-25 复审残留缺口修复）：
+    /// 镜像 gateway 侧 `WorkspaceBoundary.read_extra_roots`（项目 loop 挂
+    /// 主 ws goals/ 读根——goal 轮注入要求 agent 重读 goals/{id}.goal.md
+    /// 绝对路径）。`env_pairs()` 写 `NEMESISBOT_EXECUTOR_READ_EXTRA_ROOTS`，
+    /// 子进程侧 `exec_worker` 解析进子进程围栏 `read_extra_roots`——读写
+    /// 语义两侧同相（写删族照旧不认本根，写面零扩大）。此前恒缺：goal
+    /// 绑定项目会话 + executor 分离时 gateway 侧放行、子进程拒读（两侧
+    /// 围栏不同根，F8 同族）。空 = 不设 env（「缺省不设 env」家族纪律，
+    /// 主 ws / 工作流引擎 / 老网关 spawn 字节不变）。MXC 容器形态：本清
+    /// 单经 [`MxcSpawnRequest::read_extra_roots`] 进容器 `readonly_paths`
+    /// 授权（home 同档——读得到写不了，写面零扩大；2026-12-25 R6 收口。
+    /// R5 时「容器内不可见」的边界陈述有误——goals/ ⊂ home 只读子树本就
+    /// 容器可读，显式授权是机制自足性收口，不依赖 home 的偶发覆盖）。
+    pub read_extra_roots: Vec<PathBuf>,
     /// 子进程围栏 restrict 开关透传（BUG 修复）：镜像主进程
     /// `WorkspaceBoundary.restrict`（`agents.defaults.restrict_to_workspace`，
     /// 同为装配期值——loop 边界与通道同点装配，重启才变，两侧不会漂移）。
@@ -332,6 +352,7 @@ impl ExecutorChannel {
             dacl_spawn: None,
             mxc_spawn: None,
             extra_roots: Vec::new(),
+            read_extra_roots: Vec::new(),
             restrict_child: true,
             protect_log_tree_child: true,
             protect_config_tree_child: true,
@@ -346,6 +367,13 @@ impl ExecutorChannel {
     /// 设置围栏第二根（项目 loop 装配侧注入；空 = 单根旧行为）。
     pub fn with_extra_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.extra_roots = roots;
+        self
+    }
+
+    /// 设置子进程围栏读族专属放行根（goal 系统⑤镜像；见
+    /// [`Self::read_extra_roots`] 字段文档）。空 = 缺省不设 env。
+    pub fn with_read_extra_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.read_extra_roots = roots;
         self
     }
 
@@ -553,6 +581,20 @@ impl ExecutorChannel {
                 )),
                 Err(e) => {
                     tracing::warn!("[Executor] extra_roots env 编码失败（子进程围栏降级单根）: {e}")
+                }
+            }
+        }
+        // 读族专属放行根透传（goal 系统⑤镜像，2026-12-25 复审残留缺口
+        // 修复）：只在非空时设（「缺省不设 env」家族纪律）。join 失败 =
+        // 子进程围栏无读根（拒绝方向，不放大读面），warn 留痕不静默。
+        if !self.read_extra_roots.is_empty() {
+            match std::env::join_paths(&self.read_extra_roots) {
+                Ok(joined) => env.push((
+                    "NEMESISBOT_EXECUTOR_READ_EXTRA_ROOTS".to_string(),
+                    joined.to_string_lossy().into_owned(),
+                )),
+                Err(e) => {
+                    tracing::warn!("[Executor] read_extra_roots env 编码失败（子进程无读根）: {e}")
                 }
             }
         }
@@ -963,6 +1005,7 @@ impl ExecutorChannel {
             working_dir: PathBuf::from(&self.workspace),
             home,
             extra_roots: self.extra_roots.clone(),
+            read_extra_roots: self.read_extra_roots.clone(),
             request_line: request_line.to_string(),
             timeout: self.timeout,
         };

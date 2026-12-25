@@ -1376,6 +1376,41 @@ pub const WORKSPACE_IGNORED_DIRS: &[&str] = &[
 /// 文件扩展名忽略（如 `*.jsonl` 会话流水、sqlite 主/侧车文件）。
 pub const WORKSPACE_IGNORED_EXTS: &[&str] = &["jsonl", "db", "db-wal", "db-shm", "sqlite"];
 
+/// 通用构建产物/依赖目录（跨语境几乎不可能是用户内容）——**扩展根快照
+/// 精简忽略表**（2026-12-25 统一围栏提交前复审拍板）。checkpoint 扩展根
+/// 模式用本表而非 [`WORKSPACE_IGNORED_DIRS`]：全表含 `images`/`bin`/
+/// `logs`/`config` 等主 workspace 语境条目，对用户挂载的项目/资产目录是
+/// 误伤（内容进不了快照 = rewind 不覆盖，盲区换位置）；本表只收「任何
+/// 语境都不该快照」的构建产物/依赖，防无 `.gitignore` 大目录（资产库/
+/// 交付盘类附加目录）的全量哈希。必须是 [`WORKSPACE_IGNORED_DIRS`] 的
+/// 子集（tests 的子集断言钉死，两表各自维护的漂移防线）。
+pub const UNIVERSAL_IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    "venv",
+    ".venv",
+    "__pycache__",
+];
+
+/// 扩展根快照精简忽略判定（语义同 [`is_workspace_ignored`]，词表用
+/// [`UNIVERSAL_IGNORED_DIRS`]；**不带扩展名忽略**——`jsonl`/`db` 等扩展
+/// 名条目是主 workspace 运行时属主语义，对挂载目录可能是内容，静默忽略
+/// = 永久 rewind 盲区）。调用方约定同 [`is_workspace_ignored`]：传相对
+/// 路径，根自身的名字（哪怕叫 `target`）不参与匹配。
+pub fn is_universal_ignored(rel: &Path) -> bool {
+    let ignored_dir = |name: &str| {
+        UNIVERSAL_IGNORED_DIRS
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(name))
+    };
+    rel.components()
+        .any(|c| c.as_os_str().to_str().map(ignored_dir).unwrap_or(false))
+}
+
 /// Workspace 相对路径是否被忽略表命中（目录组件或扩展名，大小写不敏感）。
 /// 调用方必须先剥掉 workspace 根前缀——根自身的名字（哪怕叫 `target`）
 /// 不参与匹配（见 fs_watcher 同款语义）。

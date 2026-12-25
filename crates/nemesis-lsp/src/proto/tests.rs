@@ -109,12 +109,21 @@ fn classify_response_server_request_and_notification() {
 
 #[test]
 fn default_server_response_configuration_is_empty_array() {
+    // 应答长度 = items 数（LSP 规范；长度失配会被 RA 视为协议违规）。
+    // 逐项 null = 无客户端覆盖，服务器默认值生效。
     assert_eq!(
-        default_server_response("workspace/configuration"),
+        default_server_response(
+            "workspace/configuration",
+            &serde_json::json!({"items": [{"section": "rust-analyzer"}, {"section": "typescript"}]})
+        ),
+        serde_json::json!([null, null])
+    );
+    assert_eq!(
+        default_server_response("workspace/configuration", &serde_json::json!({})),
         serde_json::json!([])
     );
     assert_eq!(
-        default_server_response("anything/else"),
+        default_server_response("anything/else", &serde_json::json!({})),
         serde_json::Value::Null
     );
 }

@@ -276,6 +276,18 @@ async fn run_loop(workspace: &str) -> Result<()> {
     // 子进程围栏与主进程同根（第二根 = 项目 agent home），开关两侧行为
     // 不分裂。未设 = 单根旧行为（主 loop/工作流引擎字节不变）。
     let extra_roots = parse_extra_roots_env(std::env::var_os("NEMESISBOT_EXECUTOR_EXTRA_ROOTS"));
+    // 读族专属放行根（goal 系统⑤镜像，2026-12-25 复审残留缺口修复）：
+    // gateway 装配侧只在非空形态注入 `NEMESISBOT_EXECUTOR_READ_EXTRA_ROOTS`
+    // （项目 loop 挂主 ws goals/ 读根——goal 轮注入要求 agent 重读
+    // goals/{id}.goal.md 绝对路径）。子进程围栏读族认本根、写删族照旧
+    // 不认（`WorkspaceBoundary.read_extra_roots` 语义同源），写面零扩大。
+    // 缺席 = 空根旧行为（主 ws / 工作流引擎 / 老网关 spawn 字节不变）。
+    // 此前恒空且注释误称「项目会话 executor 形态无 goal 轮注入」——与
+    // goals_engine 注入侧（显式绝对路径 + session_key 路由，明说项目会话
+    // 场景）矛盾；goal 绑定项目会话 + executor 分离时 gateway 侧放行、
+    // 子进程拒读（两侧围栏不同根，F8 同族残留）。
+    let read_extra_roots =
+        parse_extra_roots_env(std::env::var_os("NEMESISBOT_EXECUTOR_READ_EXTRA_ROOTS"));
     // BUG 修复：围栏 restrict 镜像主进程边界开关（gateway 装配
     // 侧经 `NEMESISBOT_EXECUTOR_RESTRICT=0` 透传 false；env 未设/非 "0" =
     // true 旧行为——老网关 spawn 的子进程字节不变）。此前 restrict 恒 true
@@ -350,10 +362,12 @@ async fn run_loop(workspace: &str) -> Result<()> {
                 // 会话独立配置 overlay 守卫镜像（分层装载批 2）：env 透传
                 // 路径的精确文件写删拒（项目形态 Some；缺席 None 无守卫）。
                 protect_overlay_config,
-                // 读族专属放行根（goal 系统⑤）：executor 子进程无此需求
-                // （主会话 goals/ 本在 root 内；项目会话 executor 形态无
-                // goal 轮注入），恒空。
-                read_extra_roots: Vec::new(),
+                // 读族专属放行根（goal 系统⑤）：主 ws 形态恒空（goals/
+                // 本在 root 内）；项目形态经
+                // `NEMESISBOT_EXECUTOR_READ_EXTRA_ROOTS` 镜像 gateway 侧
+                // boundary 的 read_extra_roots（写删族照旧不认，见上方
+                // 解析处注释）。
+                read_extra_roots,
             },
         )),
         // 知识库重定向句柄（env 透传路径见上）：Some 时四文件工具注册进

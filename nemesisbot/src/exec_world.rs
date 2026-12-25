@@ -248,6 +248,7 @@ pub fn build_executor_channel_with_extra_roots(
     protect_log_tree_child: bool,
     knowledge: Option<&std::sync::Arc<nemesis_agent::knowledge::KnowledgeHandle>>,
     protect_overlay_config_child: Option<std::path::PathBuf>,
+    read_extra_roots: Vec<std::path::PathBuf>,
 ) -> anyhow::Result<Option<Arc<nemesis_agent::ExecutorChannel>>> {
     // #2 安全分级（W2，2026-11-20）：enabled 走 raw resolver（键缺席 →
     // 档位缺省，strict 开）。**不走 ConfigHandle typed 读**：typed
@@ -458,6 +459,7 @@ pub fn build_executor_channel_with_extra_roots(
                     working_dir: req.working_dir,
                     home: req.home,
                     extra_roots: req.extra_roots,
+                    read_extra_roots: req.read_extra_roots,
                     request_line: req.request_line,
                     timeout: req.timeout,
                 };
@@ -813,6 +815,7 @@ pub fn build_executor_channel_with_extra_roots(
                 .with_start_exe(start_exe)
                 .with_home(home.to_path_buf())
                 .with_extra_roots(extra_roots.clone())
+                .with_read_extra_roots(read_extra_roots.clone())
                 .with_strict_gate(strict_gate)
                 .with_lease_child((lease_child_now)())
                 .with_restrict_child(restrict_child)
@@ -883,6 +886,7 @@ pub fn build_executor_channel_with_extra_roots(
     let channel = nemesis_agent::ExecutorChannel::new(exe_path, workspace, sandbox_probe)
         .with_home(home.to_path_buf())
         .with_extra_roots(extra_roots)
+        .with_read_extra_roots(read_extra_roots)
         .with_strict_gate(strict_gate)
         .with_lease_child((lease_child_now)())
         .with_restrict_child(restrict_child)
@@ -1073,6 +1077,9 @@ mod world {
             // 工作流引擎车道无会话独立配置 overlay 面（workflow world 无
             // agent home 语义）——恒 None，子进程字节不变。
             None,
+            // 读族专属放行根：工作流引擎车道恒空（root=主 ws，goals/ 在
+            // root 内；workflow 无 goal 轮语义）。
+            Vec::new(),
         )?;
         Ok(channel.map(|channel| {
             Arc::new(ExecutorWorld {

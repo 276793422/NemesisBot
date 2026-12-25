@@ -26,6 +26,13 @@
 //! 只在换名窗口短持，walk→rename 窗口内并发 begin/restore 写入旧
 //! objects 的影子对象会随换名进 `.gc-old` 被 cleanup 销毁）→ inner
 //! 清账（短锁）。绝不嵌套（parking_lot 不可重入）。
+//!
+//! **诚实边界（统一围栏批次 3，2026-12-24）**：gc 暂不覆盖扩展根影子库
+//! （`xroots/*.git`）——重建式清扫与主库形态耦合（保留集/闭包校验/换名
+//! 全按单库设计），扩展为逐根循环需要保留集按根分组 + 每根独立重建，
+//! 不在本批范围。后果与主库同约束（gc 默认关时主库同样随 checkpoint
+//! 数量增长，不新增风险维度）；开启 gc 时主库被清扫、xroots 库持续增长
+//! ——后续批次按需补齐。
 
 use std::collections::HashSet;
 use std::sync::Arc;

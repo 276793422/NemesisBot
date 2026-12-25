@@ -713,6 +713,7 @@ async fn build_agent_loop_with_executor_layer1_wraps_move_tools() {
         true,
         None,
         None,
+        Vec::new(),
     )
     .expect("channel build must not error offline");
     assert!(
@@ -1080,6 +1081,7 @@ mod r10 {
             true,
             None,
             None,
+            Vec::new(),
         )
         .expect("channel build must not error on unready sandbox");
         // 沙盒未就绪 ≠ 失败：降级为 stdio（Layer 1）通道仍然给出。

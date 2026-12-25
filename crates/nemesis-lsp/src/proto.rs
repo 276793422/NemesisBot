@@ -159,11 +159,22 @@ pub fn classify(msg: &Value, pending_id: i64) -> Incoming {
 /// Sensible default response for a server→client request we don't really
 /// implement. Servers block on some of these (rust-analyzer asks
 /// `workspace/configuration` during startup), so never-ignore is the safe
-/// policy: `workspace/configuration` → `[]` (no client overrides, server
-/// defaults apply); everything else → `null`.
-pub fn default_server_response(method: &str) -> Value {
+/// policy: `workspace/configuration` → per-item `null` 数组（LSP 规范要求
+/// 应答长度 = `items` 数——2026-12-25 capabilities 补全后 RA 真的发来了
+/// 该请求，旧的无参 `[]` 长度失配被 RA 视为协议违规直接退场
+/// 「server closed the stream」；逐项 null = 无客户端覆盖，服务器默认值
+/// 生效）；`workspace/workspaceFolders` → null（无文件夹覆盖）；其余 →
+/// null。
+pub fn default_server_response(method: &str, params: &Value) -> Value {
     match method {
-        "workspace/configuration" => json!([]),
+        "workspace/configuration" => {
+            let n = params
+                .get("items")
+                .and_then(|i| i.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            Value::Array(vec![Value::Null; n])
+        }
         _ => Value::Null,
     }
 }

@@ -31,12 +31,17 @@ pub(crate) fn cwd_gate_allows(gate: Option<&EditorGate>, target: &str) -> bool {
     gate.map(|g| g(target, false)).unwrap_or(false)
 }
 
+/// exec 族界外拒绝文案的稳定子串锚点（与 [`cwd_denied_message`] 同源；
+/// dispatch 侧 enrich 双锚点之一——fs 族锚 [`OUTSIDE_WORKSPACE_DENIAL_MARKER`]）。
+pub(crate) const CWD_DENIAL_MARKER: &str = "is outside workspace";
+
 /// exec 族界外拒绝消息（含解锁指引）。刻意不提「全部放行」——它解锁的
-/// 是审批层不是这道闸，写了会复刻用户困惑。
+/// 是审批层不是这道闸，写了会复刻用户困惑。2026-12-24 拍板：该文案命中
+/// 本锚点后由 dispatch 侧 enrich 统一附加放行根清单（与 fs 族同款）。
 pub(crate) fn cwd_denied_message(cwd: &str) -> String {
     format!(
-        "Access denied: path '{}' is outside workspace（工作区外执行受限：可开启会话 Full Access 解锁，或将该目录注册为项目）",
-        cwd
+        "Access denied: path '{}' {}（工作区外执行受限：可开启会话 Full Access 解锁，或将该目录注册为项目）",
+        cwd, CWD_DENIAL_MARKER
     )
 }
 
@@ -137,6 +142,11 @@ pub struct ExecTool {
     /// [`cwd_gate_allows`]）。None = 旧行为（默认构造——基线注册、
     /// executor 分离路径、全部既有测试逐字节不变）。
     editor_gate: Option<EditorGate>,
+    /// 统一围栏（2026-12-23）：Some 时工作目录放行域走
+    /// `WorkspaceBoundary::allows_cwd`（主根 ∪ 附加放行根——项目会话扩展
+    /// 目录经 extra_roots 并入）；None = 旧行为（单根比对——基线注册、
+    /// 全部既有测试逐字节不变）。
+    boundary: Option<Arc<WorkspaceBoundary>>,
     /// exec 超时收编目标（2026-11-16 B43：exec 超时自动后台化）：gateway
     /// 生产装配注入（`SharedToolConfig.background_registry` 同源单例）。
     /// 超时不再树杀——仍在跑的子进程收编进后台注册表继续跑，模型收到
@@ -401,6 +411,7 @@ impl ExecTool {
             hook: None,
             max_timeout_secs: 600,
             editor_gate: None,
+            boundary: None,
             background_registry: None,
             exec_config_path: None,
             runtime_cache: std::sync::Mutex::new(None),
@@ -428,6 +439,7 @@ impl ExecTool {
             hook: None,
             max_timeout_secs: 600,
             editor_gate: None,
+            boundary: None,
             background_registry: None,
             exec_config_path: None,
             runtime_cache: std::sync::Mutex::new(None),
@@ -448,6 +460,7 @@ impl ExecTool {
             hook: Some(hook),
             max_timeout_secs: 600,
             editor_gate: None,
+            boundary: None,
             background_registry: None,
             exec_config_path: None,
             runtime_cache: std::sync::Mutex::new(None),
@@ -476,6 +489,15 @@ impl ExecTool {
     /// None = 旧行为。
     pub fn with_editor_gate(mut self, gate: Option<EditorGate>) -> Self {
         self.editor_gate = gate;
+        self
+    }
+
+    /// 统一围栏链式注入（2026-12-23）：registry 从
+    /// `SharedToolConfig.workspace_boundary` 分发（grep/文件工具同款）。
+    /// Some = 工作目录放行域多根化（`WorkspaceBoundary::allows_cwd`）；
+    /// 缺省 None = 旧行为（单根比对）。
+    pub fn with_boundary(mut self, boundary: Arc<WorkspaceBoundary>) -> Self {
+        self.boundary = Some(boundary);
         self
     }
 
@@ -812,6 +834,7 @@ impl Tool for ExecTool {
             self.restrict,
             val.get("cwd").and_then(|v| v.as_str()),
             self.editor_gate.as_ref(),
+            self.boundary.as_deref(),
         )?;
 
         // stdout/stderr 改为显式 piped——超时收尸后要从管道
@@ -1712,11 +1735,25 @@ pub(super) fn extract_failure_lines(output: &str, cap: usize) -> Vec<String> {
 /// 注册在 `register_shared_tools`（有 workspace 时）；进 MOVE_TOOLS（构建
 /// 会写 target/，executor 分离/沙盒应罩住它；plan 模式下供给与 dispatch
 /// 双闸都拦）；tier Normal/Big（Mini 不给——exec 已够）。
+///
+/// 工作目录（2026-12-23 统一围栏）：可选 `cwd` 参数，过 exec 族同一判定点
+/// [`resolve_cwd`]（主根 ∪ 附加放行根，项目会话扩展目录可直接跑检查）；
+/// 缺省 = workspace（旧行为）。**先过围栏再探测再启动**——生态探测与
+/// 命令执行共用同一个已校验目录；完整输出存档固定写主工作区 `logs/spill`
+/// （不随 `cwd` 走，不往扩展目录写文件）。
 pub struct RunChecksTool {
     workspace: String,
     /// exec 家族 deny 门（BUG-20261212-086）：None = 旧行为（基线/既有
     /// 测试构造——零评估字节不变；registry 生产装配注入共享门）。
     deny_gate: Option<std::sync::Arc<ExecFamilyDenyGate>>,
+    /// editor 开关（Full Access）围栏闸（见 [`EditorGate`]，exec 族同款）：
+    /// `cwd` 界外拒绝分支先问一次——拒绝文案带「可开启 Full Access 解锁」
+    /// 指引，闸不接则该指引对本工具不成立。None = 旧行为。
+    editor_gate: Option<EditorGate>,
+    /// 统一围栏（2026-12-23）：`cwd` 放行域走
+    /// `WorkspaceBoundary::allows_cwd`（主根 ∪ 附加放行根）。None = 旧行为
+    /// （单根比对——基线/既有测试构造）。
+    boundary: Option<Arc<WorkspaceBoundary>>,
 }
 
 impl RunChecksTool {
@@ -1724,12 +1761,27 @@ impl RunChecksTool {
         Self {
             workspace: workspace.to_string(),
             deny_gate: None,
+            editor_gate: None,
+            boundary: None,
         }
     }
 
     /// exec 家族 deny 门链式注入（BUG-20261212-086）。
     pub(crate) fn with_deny_gate(mut self, gate: std::sync::Arc<ExecFamilyDenyGate>) -> Self {
         self.deny_gate = Some(gate);
+        self
+    }
+
+    /// editor 开关（Full Access）围栏闸链式注入（exec 族同款）。
+    pub fn with_editor_gate(mut self, gate: Option<EditorGate>) -> Self {
+        self.editor_gate = gate;
+        self
+    }
+
+    /// 统一围栏链式注入（2026-12-23）：registry 从
+    /// `SharedToolConfig.workspace_boundary` 分发（exec 族同款）。
+    pub fn with_boundary(mut self, boundary: Arc<WorkspaceBoundary>) -> Self {
+        self.boundary = Some(boundary);
         self
     }
 }
@@ -1772,6 +1824,7 @@ impl Tool for RunChecksTool {
                 "scope":{"type":"string","enum":["build","test","lint","all"],"description":"Which checks to run (default \"all\": build → test → lint, stops at first failing stage)"},
                 "filter":{"type":"string","description":"Optional single-test filter passed to the test command (e.g. cargo test <name>, pytest -k <name>)"},
                 "timeout":{"type":"integer","description":"Timeout in seconds, applied PER STAGE independently (default 600, max 600). With scope=all (build → test → lint run sequentially), total wall clock can reach ~3x this value; a timed-out stage is skipped and the next stage still runs."},
+                "cwd":{"type":"string","description":"Working directory (default: workspace root; confined to the workspace and its allowed extra dirs)"},
                 "env":env_slot_schema()
             }
         })
@@ -1817,13 +1870,33 @@ impl Tool for RunChecksTool {
             ));
         }
 
+        // 工作目录（2026-12-23 统一围栏）：`cwd` 过 exec 族同一判定点
+        // resolve_cwd（围栏 + Full Access 闸 + 拒绝文案同源；产线形态恒
+        // 上膛 restrict=true，与 exec/run_script 同口径）——**先过围栏**，
+        // 不过即拒、进程零启动。缺省/空串 = workspace（旧行为）。
+        let explicit_cwd = val
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cwd = resolve_cwd(
+            &self.workspace,
+            true,
+            explicit_cwd,
+            self.editor_gate.as_ref(),
+            self.boundary.as_deref(),
+        )?;
+        // **探测与执行同一目录**：项目类型探测与各阶段命令的 cwd 共用这
+        // 一个已校验的 `root`（不存在「看 A 跑 B」）。
+        let root = Path::new(&cwd);
+
         // 项目类型探测：无标记 → 诚实报错（列出查过的标记文件）。
-        let root = Path::new(&self.workspace);
         let Some(eco) = detect_project_eco(root) else {
             let markers: Vec<&str> = CHECK_ECOSYSTEMS.iter().map(|(_, m)| *m).collect();
             return Err(format!(
-                "No recognizable project at workspace root (checked: {}). run_checks only \
-                 maps commands for detected project types — use `exec` for anything else.",
+                "No recognizable project in '{}' (checked: {}). run_checks only maps commands \
+                 for detected project types — use `exec` for anything else.",
+                root.display(),
                 markers.join(", ")
             ));
         };
@@ -1906,7 +1979,9 @@ impl Tool for RunChecksTool {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis().to_string())
             .unwrap_or_default();
-        let spill_root = nemesis_path::resolve_spill_dir_in_workspace(root);
+        // 存档锚 = **主工作区**（不随 `cwd` 走——`cwd` 可落扩展目录，存档
+        // 不往那边写文件；主根恒为 archive 的落点）。
+        let spill_root = nemesis_path::resolve_spill_dir_in_workspace(Path::new(&self.workspace));
         let archive = crate::spill::save_tool_output(
             &full,
             &spill_root,
@@ -1923,12 +1998,17 @@ impl Tool for RunChecksTool {
             Err(e) => format!("\n[完整输出存档失败：{e}——上方摘录即全部可查内容]"),
         };
 
-        // 聚焦回灌：统计行 + 失败签名摘录（去重计数）。
+        // 聚焦回灌：统计行 + 失败签名摘录（去重计数）。显式给了 `cwd` 才
+        // 带注记（缺省形态回复头字节不变）。
         let focus = extract_failure_lines(&full, 40);
-        let mut reply = format!(
-            "[run_checks] scope={scope} · {eco}\n{}\n",
-            summary.join("\n")
-        );
+        let head = match explicit_cwd {
+            Some(_) => format!(
+                "[run_checks] scope={scope} · {eco} · cwd={}\n",
+                root.display()
+            ),
+            None => format!("[run_checks] scope={scope} · {eco}\n"),
+        };
+        let mut reply = format!("{}{}\n", head, summary.join("\n"));
         if focus.is_empty() {
             if estop_killed_stage {
                 reply.push_str("存在被 estop 终止的阶段，后续阶段未运行——结果不代表检查通过。\n");
@@ -2106,6 +2186,8 @@ pub struct RunScriptTool {
     /// exec 家族 deny 门（BUG-20261212-086）：None = 旧行为（基线/既有
     /// 测试构造——零评估字节不变；registry 生产装配注入共享门）。
     deny_gate: Option<std::sync::Arc<ExecFamilyDenyGate>>,
+    /// 统一围栏（2026-12-23）：见 [`ExecTool::boundary`]。
+    boundary: Option<Arc<WorkspaceBoundary>>,
 }
 
 impl RunScriptTool {
@@ -2117,6 +2199,7 @@ impl RunScriptTool {
             restrict,
             editor_gate: None,
             deny_gate: None,
+            boundary: None,
         }
     }
 
@@ -2130,6 +2213,12 @@ impl RunScriptTool {
     /// editor 开关（Full Access）围栏闸链式注入（同 [`ExecTool::with_editor_gate`]）。
     pub fn with_editor_gate(mut self, gate: Option<EditorGate>) -> Self {
         self.editor_gate = gate;
+        self
+    }
+
+    /// 统一围栏链式注入（2026-12-23；同 [`ExecTool::with_boundary`]）。
+    pub fn with_boundary(mut self, boundary: Arc<WorkspaceBoundary>) -> Self {
+        self.boundary = Some(boundary);
         self
     }
 }
@@ -2237,6 +2326,7 @@ impl Tool for RunScriptTool {
             self.restrict,
             val.get("cwd").and_then(|v| v.as_str()),
             self.editor_gate.as_ref(),
+            self.boundary.as_deref(),
         )?;
 
         // Spawn `interpreter [flag] script` — identical to ScriptNodeExecutor's
@@ -2408,6 +2498,9 @@ pub struct AsyncExecTool {
     deny_entries: Vec<CompiledDenyEntry>,
     /// editor 开关（Full Access）围栏闸（见 [`ExecTool::editor_gate`]）。
     editor_gate: Option<EditorGate>,
+    /// 统一围栏（2026-12-23）：见 [`ExecTool::boundary`]（已封存工具同款
+    /// 接线，防未来解封带病复活）。
+    boundary: Option<Arc<WorkspaceBoundary>>,
     /// deny 拦截审计钩子（见 [`ExecTool::deny_audit_hook`]）。
     deny_audit_hook: Option<DenyAuditHook>,
 }
@@ -2419,6 +2512,7 @@ impl AsyncExecTool {
             restrict,
             deny_entries: compile_deny_patterns(None),
             editor_gate: None,
+            boundary: None,
             deny_audit_hook: None,
         }
     }
@@ -2436,6 +2530,7 @@ impl AsyncExecTool {
             restrict,
             deny_entries: compile_deny_patterns(custom_deny_patterns),
             editor_gate: None,
+            boundary: None,
             deny_audit_hook: None,
         }
     }
@@ -2443,6 +2538,12 @@ impl AsyncExecTool {
     /// editor 开关（Full Access）围栏闸链式注入（同 [`ExecTool::with_editor_gate`]）。
     pub fn with_editor_gate(mut self, gate: Option<EditorGate>) -> Self {
         self.editor_gate = gate;
+        self
+    }
+
+    /// 统一围栏链式注入（2026-12-23；同 [`ExecTool::with_boundary`]）。
+    pub fn with_boundary(mut self, boundary: Arc<WorkspaceBoundary>) -> Self {
+        self.boundary = Some(boundary);
         self
     }
 
@@ -2524,6 +2625,7 @@ impl Tool for AsyncExecTool {
             self.restrict,
             val.get("working_dir").and_then(|v| v.as_str()),
             self.editor_gate.as_ref(),
+            self.boundary.as_deref(),
         )?;
 
         let mut child = {

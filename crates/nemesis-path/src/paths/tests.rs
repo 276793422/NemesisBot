@@ -3475,3 +3475,54 @@ fn normalize_win32_trailing_components_strips_per_component() {
         r"\\srv\share\dir\f"
     );
 }
+
+/// UNIVERSAL 精简表 ⊆ WORKSPACE 全表（子集契约：两表各自维护的漂移防线
+/// ——2026-12-25 扩展根精简忽略表引入时钉死）。
+#[test]
+fn universal_ignored_dirs_is_subset_of_workspace_table() {
+    for d in UNIVERSAL_IGNORED_DIRS {
+        assert!(
+            WORKSPACE_IGNORED_DIRS.contains(d),
+            "UNIVERSAL 表条目 {d} 不在 WORKSPACE 全表——子集契约破缺"
+        );
+    }
+}
+
+/// 精简忽略判定：命中通用构建产物/依赖；不命中主 workspace 语境条目
+/// （对挂载目录它们可能是内容——静默忽略 = rewind 盲区）；不带扩展名
+/// 忽略；大小写不敏感与全表同语义。
+#[test]
+fn is_universal_ignored_matches_build_artifacts_only() {
+    for p in [
+        "node_modules/pkg/index.js",
+        "target/debug/out.rlib",
+        "deep/__pycache__/m.pyc",
+        "venv/lib/py3.py",
+        ".venv/bin/py",
+        "build/artifact.o",
+        "dist/bundle.js",
+        ".next/cache/x",
+        ".git/objects/ab/cdef",
+    ] {
+        assert!(is_universal_ignored(Path::new(p)), "{p} 应命中精简忽略表");
+    }
+    for p in [
+        "images/sprite.png",
+        "assets/bin/game.exe",
+        "logs/run.log",
+        "data/save.db",
+        "transcript.jsonl",
+        "out/release.bin",
+        "config/settings.toml",
+        "memory/notes.md",
+    ] {
+        assert!(
+            !is_universal_ignored(Path::new(p)),
+            "{p} 不应命中精简忽略表（语境内容/扩展名条目不收）"
+        );
+    }
+    assert!(
+        is_universal_ignored(Path::new("Node_modules/x")),
+        "大小写不敏感与全表同语义"
+    );
+}

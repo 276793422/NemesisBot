@@ -465,13 +465,16 @@ pub fn validate_deny_extra_pattern(pattern: &str) -> Result<(), String> {
 
 /// Shell command execution tool with safety validation.
 ///
-/// 【 核实】本工具**当前无生产注册路径**：agent `exec` 走
-/// `nemesis-agent::loop_tools:ExecTool`（无工具内截断，全量交 loop 层
-/// spill/prune 闸治理）；workflow `script` 节点走 `run_script` 工具 /
-/// execution world / 裸 spawn 三车道，均不经本工具。唯一潜在消费方是
-/// cron 的 `set_shell_tool`（生产未接线）。下方 10k 截断因此是遗留实现的
-/// defense-in-depth，不是生产语义——
-/// 勿据此推断「workflow 输出 10k 之外丢失」。
+/// ⛔【SEALED 2026-12-24】本工具**无生产注册路径**（统一围栏批次 2 验尸：
+/// 零生产构造点、零外部引用）——经用户拍板保留封存：不删代码、不再修
+/// BUG、不再对齐生产行为。agent `exec` 走 `nemesis-agent::loop_tools` 的
+/// `ExecTool`（无工具内截断，全量交 loop 层 spill/prune 闸治理）；workflow
+/// `script` 节点走 `run_script` 工具 / execution world / 裸 spawn 三车道，
+/// 均不经本工具。下方 10k 截断因此是遗留实现的 defense-in-depth，不是
+/// 生产语义——勿据此推断「workflow 输出 10k 之外丢失」。删除/接线/改造
+/// 待用户后续裁决（对齐 middleware.rs 2026-09-16 裁决口径）。注意：同
+/// 文件 `DEFAULT_EXEC_DENY_ENTRIES` 危险词表是 exec 族**活真相源**（生产
+/// exec/run_script/后台任务消费），不在封存范围。
 pub struct ShellTool {
     /// Working directory for command execution.
     workspace: PathBuf,

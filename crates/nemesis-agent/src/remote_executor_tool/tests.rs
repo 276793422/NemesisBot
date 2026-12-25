@@ -878,6 +878,87 @@ fn env_pairs_omits_extra_roots_when_empty() {
     );
 }
 
+// （goal 系统⑤镜像，2026-12-25 复审残留缺口修复）：读族专属放行根 env
+// 透传——写删族照旧不认（语义闸在 WorkspaceBoundary，透传面只管带根）。
+
+#[test]
+fn env_pairs_writes_read_extra_roots_when_set() {
+    let ch = ExecutorChannel::new(PathBuf::from("/x/nb"), "/ws".into(), Arc::new(|| false))
+        .with_read_extra_roots(vec![PathBuf::from("/ws/goals")]);
+    let pairs = ch.env_pairs().unwrap();
+    let got = pairs
+        .iter()
+        .find(|(k, _)| k == "NEMESISBOT_EXECUTOR_READ_EXTRA_ROOTS")
+        .expect("读族根 env 必须在场");
+    let parsed: Vec<_> = std::env::split_paths(&got.1).collect();
+    assert_eq!(
+        parsed,
+        vec![PathBuf::from("/ws/goals")],
+        "join_paths/split_paths 往返必须无损: {:?}",
+        got.1
+    );
+}
+
+#[test]
+fn env_pairs_omits_read_extra_roots_when_empty() {
+    // 空 = 不设 env（「缺省不设 env」家族纪律）——主 ws / 工作流引擎 /
+    // 老网关 spawn 的子进程字节不变。
+    let ch = ExecutorChannel::new(PathBuf::from("/x/nb"), "/ws".into(), Arc::new(|| false));
+    let pairs = ch.env_pairs().unwrap();
+    assert!(
+        !pairs
+            .iter()
+            .any(|(k, _)| k == "NEMESISBOT_EXECUTOR_READ_EXTRA_ROOTS"),
+        "空读族根不得写 env"
+    );
+}
+
+// （R6 2026-12-25 读族放行根收口）：MXC spawn 事务请求必须携带读根清单
+// ——容器 readonly 授权面的输入。「env 围栏放行、容器无授权」的旧形态
+// 在此断言死掉（与 extra_roots 审查三轮补容器同族；goals/ ⊂ home 只读
+// 子树只是碰巧可读，机制不能依赖偶发覆盖）。
+
+#[tokio::test]
+async fn mxc_spawn_request_carries_read_extra_roots() {
+    let captured: Arc<std::sync::Mutex<Option<MxcSpawnRequest>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let cap = captured.clone();
+    let spawn_fn: MxcSpawnFn = Arc::new(move |req| {
+        *cap.lock().expect("capture lock") = Some(req);
+        Ok(MxcSpawnOutcome {
+            response: Some("{\"ok\":true,\"result\":\"captured\",\"error\":\"\"}".to_string()),
+            exit_code: Some(0),
+            stderr_tail: String::new(),
+        })
+    });
+    let ch = ExecutorChannel::new(PathBuf::from("/x/nb"), "/ws".into(), Arc::new(|| true))
+        .with_timeout(Duration::from_secs(5))
+        .with_home(PathBuf::from("/home"))
+        .with_read_extra_roots(vec![PathBuf::from("/ws/goals")])
+        .with_mxc_spawn(Arc::new(move || Ok(Some(spawn_fn.clone()))));
+    let out = ch
+        .spawn_and_call("exec", "{}", &req_ctx())
+        .await
+        .expect("mxc spawn_fn 应答解析为 ok");
+    assert_eq!(out, "captured");
+    let req = captured
+        .lock()
+        .expect("capture lock")
+        .take()
+        .expect("spawn_fn 必须捕获到请求");
+    assert_eq!(
+        req.read_extra_roots,
+        vec![PathBuf::from("/ws/goals")],
+        "MXC 请求必须携带读根清单（容器 readonly 授权面输入）"
+    );
+    assert!(
+        req.env_pairs
+            .iter()
+            .any(|(k, _)| k == "NEMESISBOT_EXECUTOR_READ_EXTRA_ROOTS"),
+        "env 围栏与容器授权两路同相"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // BUG 修复：子进程围栏 restrict 镜像 env 透传（缺省不设 env =
 // 子进程 true 旧行为；显式 false 才写 `NEMESISBOT_EXECUTOR_RESTRICT=0`）。

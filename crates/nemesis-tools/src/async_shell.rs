@@ -1,3 +1,14 @@
+//! ⛔【SEALED 2026-12-24】第一代异步执行工具（Go 版迁移遗留），**无生产注册
+//! 路径**——经用户拍板保留封存：不删代码、不再修 BUG、不再对齐生产行为。
+//!
+//! 验尸结论（统一围栏批次 2，2026-12-24）：AsyncExecTool 零生产构造点、
+//! 零外部引用。其内置 deny 词表（下方 DEFAULT_DENY_PATTERNS）与生产 exec
+//! 族的真相源（shell.rs DEFAULT_EXEC_DENY_ENTRIES）**不同源**，仅为本
+//! 封存件私有，勿混淆。生产后台任务走 `nemesis-agent::loop_tools` 的
+//! background_start（WorkspaceBoundary 围栏）。行为问题一律在生产实现上
+//! 处理；删除/接线/改造待用户后续裁决（对齐 middleware.rs 2026-09-16
+//! 裁决口径）。
+//!
 //! Async shell execution tool - starts applications and returns quickly.
 
 use crate::registry::Tool;

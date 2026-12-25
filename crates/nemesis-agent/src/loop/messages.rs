@@ -19,8 +19,10 @@ pub(crate) const SHELL_INJECTION_OUTPUT_CAP: usize = 4096;
 /// 格式化项目附加放行目录的 `# Environment` 快照片段（2026-12-08）。
 ///
 /// 空清单返回空串（主/集群/headless/无附加目录项目逐字节不变）；
-/// 非空时逐条给出完整绝对路径并限定为文件工具可直接访问，不暗示
-/// `exec` `cwd` 放行（`ExecTool` 仍只认主工作区）。
+/// 非空时逐条给出完整绝对路径（2026-12-23 统一围栏后口径更新：文件
+/// 工具与执行工具——exec/run_script/run_checks/background_start/
+/// delegate_start/git——均可直接使用；判定单一真相源
+/// `WorkspaceBoundary::allows_cwd`）。
 pub(crate) fn format_extra_dirs_snapshot(extra_dirs: &[std::path::PathBuf]) -> String {
     let non_empty: Vec<&std::path::PathBuf> = extra_dirs
         .iter()
@@ -30,7 +32,7 @@ pub(crate) fn format_extra_dirs_snapshot(extra_dirs: &[std::path::PathBuf]) -> S
         return String::new();
     }
     let mut out = String::from(
-        "\nextra_dirs (用户为本项目添加的附加目录，文件工具可直接用完整绝对路径访问):",
+        "\nextra_dirs (用户为本项目添加的附加目录，文件与执行工具均可直接用完整绝对路径访问):",
     );
     for dir in non_empty {
         out.push_str(&format!("\n  - {}", dir.display()));

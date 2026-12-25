@@ -3,9 +3,10 @@
 //! - ① `# Environment` 快照注入：纯函数矩阵 + `build_messages` 端到端（含
 //!   system prompt 零变动、非项目/无附加目录逐字节不变、内部 `extra_roots`
 //!   绝不泄漏）；
-//! - ② 越界拒绝纠偏：纯函数矩阵（含 `ExecTool` `"is outside workspace"`
-//!   不误伤、非越界错误不动、无 `extra_dirs` 逐字节不变）+ `handle_tool_call`
-//!   端到端（真实 `ReadFileTool` + 模拟 executor 远程错误直通 + 内部根不泄漏）。
+//! - ② 越界拒绝纠偏：纯函数矩阵（含 fs 族与 exec 族双锚点均附清单
+//!   （2026-12-24 拍板统一）、非越界错误不动、无 `extra_dirs` 逐字节不变）
+//!   以及 `handle_tool_call` 端到端（真实 `ReadFileTool` 与模拟 executor
+//!   远程错误直通、exec cwd 拒绝、内部根不泄漏）。
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -114,8 +115,8 @@ fn format_extra_dirs_snapshot_empty_and_non_empty() {
     ]);
     assert!(rendered.starts_with("\nextra_dirs ("), "got: {rendered}");
     assert!(
-        rendered.contains("文件工具可直接用完整绝对路径访问"),
-        "must scope wording to file tools: {rendered}"
+        rendered.contains("文件与执行工具均可直接用完整绝对路径访问"),
+        "must scope wording to file+exec tools: {rendered}"
     );
     let idx1 = rendered
         .find("\n  - D:/assets/lib")
@@ -236,16 +237,19 @@ fn enrich_outside_workspace_denial_matrix() {
     let enriched = enrich_outside_workspace_denial(&raw, Some(ws), &extras);
     assert!(matches!(enriched, Cow::Owned(_)));
     assert!(enriched.starts_with(&raw));
-    assert!(enriched.contains("Allowed roots for file tools"));
+    assert!(enriched.contains("Allowed roots for file and exec tools"));
     assert!(enriched.contains("C:/works/proj (workspace)"));
     assert!(enriched.contains("D:/assets/lib (extra_dir)"));
     assert!(enriched.contains("E:/shared (extra_dir)"));
 
-    // 3. ExecTool cwd 拒绝（"is outside workspace"，无 "the"）→ 不误伤。
+    // 3. ExecTool cwd 拒绝（exec 族锚 "is outside workspace"，无 "the"）
+    //    → 同样命中附清单（2026-12-24 拍板统一）。
     let exec_err = "Access denied: path 'D:/assets/lib' is outside workspace（工作区外执行受限）";
     let exec_out = enrich_outside_workspace_denial(exec_err, Some(ws), &extras);
-    assert!(matches!(exec_out, Cow::Borrowed(_)));
-    assert_eq!(exec_out.as_ref(), exec_err);
+    assert!(matches!(exec_out, Cow::Owned(_)));
+    assert!(exec_out.starts_with(exec_err));
+    assert!(exec_out.contains("Allowed roots for file and exec tools"));
+    assert!(exec_out.contains("D:/assets/lib (extra_dir)"));
 
     // 4. 其他工具错误 → 不误伤。
     let other_err = "Failed to read file: No such file or directory";
@@ -322,7 +326,7 @@ async fn handle_tool_call_enriches_read_file_denial_and_excludes_internal_roots(
         "must preserve base denial: {deny_out}"
     );
     assert!(
-        deny_out.contains("Allowed roots for file tools"),
+        deny_out.contains("Allowed roots for file and exec tools"),
         "must append allowed roots guidance: {deny_out}"
     );
     assert!(
@@ -383,7 +387,8 @@ async fn handle_tool_call_leaves_denial_unchanged_without_user_extra_dirs_and_fo
         "without user extra_dirs, denial must stay byte-identical: {out_a}"
     );
 
-    // Case B：远程 executor 直通同名越界错误 → 同源纠偏；exec cwd 拒绝 → 不误伤。
+    // Case B：远程 executor 直通同名越界错误 → 同源纠偏；exec cwd 拒绝 →
+    // exec 族锚命中，同样附加清单（2026-12-24 拍板统一）。
     let mut al_proj = make_loop();
     al_proj.set_workspace_root(ws.path().to_path_buf());
     al_proj.set_workspace_extra_dirs(vec![user_extra.path().to_path_buf()]);
@@ -421,7 +426,8 @@ async fn handle_tool_call_leaves_denial_unchanged_without_user_extra_dirs_and_fo
     };
     let exec_out = al_proj.handle_tool_call(&exec_call, &ctx).await;
     assert!(
-        !exec_out.contains("Allowed roots"),
-        "exec cwd denial must not advertise extra_dirs: {exec_out}"
+        exec_out.contains("Allowed roots for file and exec tools")
+            && exec_out.contains(&format!("{} (extra_dir)", user_extra.path().display())),
+        "exec cwd denial must advertise allowed roots: {exec_out}"
     );
 }

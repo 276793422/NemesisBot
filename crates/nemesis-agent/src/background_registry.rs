@@ -1630,11 +1630,19 @@ pub(crate) async fn tree_kill(pid: u32) {
 /// （exec 族 = 整体放行族，见 `loop_tools::cwd_gate_allows` 注）。None =
 /// 旧行为。`pub(crate)`：delegate_registry 的 delegate_start 复用同一
 /// 语义（子代理工作目录与后台任务同规约束）。
+///
+/// `boundary`（2026-12-23 统一围栏）：放行域判定单点。在场 =
+/// `WorkspaceBoundary::allows_cwd`（主根 ∪ 附加放行根——项目会话扩展目录
+/// 经 extra_roots 并入，执行域与文件域永远同一份清单）；缺席（基线注册 /
+/// 既有测试构造）= 单根比对旧行为，逐字节不变。exec / run_script /
+/// run_checks / background_start / delegate_start / git `repo_root` 全部走
+/// 本函数——新增「带目录参数的工具」只接这一个入口。
 pub(crate) fn resolve_cwd(
     workspace: &str,
     restrict: bool,
     cwd: Option<&str>,
     gate: Option<&crate::loop_tools::EditorGate>,
+    boundary: Option<&crate::loop_tools::WorkspaceBoundary>,
 ) -> Result<String, String> {
     let raw = cwd.unwrap_or(workspace);
     let target = if Path::new(raw).is_absolute() {
@@ -1643,16 +1651,19 @@ pub(crate) fn resolve_cwd(
         Path::new(workspace).join(raw)
     };
     if restrict {
-        let resolved = canonicalize_for_compare(&target);
-        let ws = canonicalize_for_compare(Path::new(workspace));
-        // ── exec 族工作区围栏（background_start / delegate_start 共用）──
+        // ── exec 族工作区围栏（全 exec 族共用）──
         // 与 ExecTool 同形态同闸（editor 开关 × exec 围栏两层不认账修复）：
         // 界外 cwd 先问闸再拒。产线形态**恒上膛**（registry/background
         // 注册点硬编码 restrict=true，config 关不掉），editor 开关闸是唯一
         // 运行时解锁。闸口径 = 整体放行族（读族臂，见
         // [`crate::loop_tools::cwd_gate_allows`] 注）；闸缺席 / false =
         // 维持拒绝（旧行为，消息带解锁指引）。
-        if !resolved.starts_with(&ws) && !crate::loop_tools::cwd_gate_allows(gate, raw) {
+        let inside = match boundary {
+            Some(b) => b.allows_cwd(&target),
+            None => canonicalize_for_compare(&target)
+                .starts_with(canonicalize_for_compare(Path::new(workspace))),
+        };
+        if !inside && !crate::loop_tools::cwd_gate_allows(gate, raw) {
             return Err(crate::loop_tools::cwd_denied_message(raw));
         }
     }
@@ -1666,6 +1677,10 @@ pub struct BackgroundStartTool {
     registry: Arc<BackgroundProcessRegistry>,
     /// editor 开关（Full Access）围栏闸（见 [`crate::loop_tools::EditorGate`]）。
     editor_gate: Option<crate::loop_tools::EditorGate>,
+    /// 统一围栏（2026-12-23）：cwd 放行域走
+    /// `WorkspaceBoundary::allows_cwd`（见 [`resolve_cwd`]）。None = 旧行为
+    /// （单根比对——基线/既有测试构造）。
+    boundary: Option<std::sync::Arc<crate::loop_tools::WorkspaceBoundary>>,
     /// exec 家族 deny 门（BUG-20261212-086）：None = 旧行为（基线/既有
     /// 测试构造——零评估字节不变；registry 生产装配注入共享门）。
     deny_gate: Option<std::sync::Arc<crate::loop_tools::ExecFamilyDenyGate>>,
@@ -1678,6 +1693,7 @@ impl BackgroundStartTool {
             restrict,
             registry,
             editor_gate: None,
+            boundary: None,
             deny_gate: None,
         }
     }
@@ -1695,6 +1711,16 @@ impl BackgroundStartTool {
     /// `SharedToolConfig.workspace_boundary.editor_gate` 提取分发）。None = 旧行为。
     pub fn with_editor_gate(mut self, gate: Option<crate::loop_tools::EditorGate>) -> Self {
         self.editor_gate = gate;
+        self
+    }
+
+    /// 统一围栏链式注入（2026-12-23）：registry 从
+    /// `SharedToolConfig.workspace_boundary` 分发（exec 族同款）。
+    pub fn with_boundary(
+        mut self,
+        boundary: std::sync::Arc<crate::loop_tools::WorkspaceBoundary>,
+    ) -> Self {
+        self.boundary = Some(boundary);
         self
     }
 }
@@ -1722,7 +1748,7 @@ impl Tool for BackgroundStartTool {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "Shell command to run in the background"},
-                "cwd": {"type": "string", "description": "Working directory (default: workspace root; confined to workspace)"},
+                "cwd": {"type": "string", "description": "Working directory (default: workspace root; confined to the workspace and its allowed extra dirs)"},
                 "steerable": {"type": "boolean", "description": "Keep a live stdin pipe so the job can receive input via background_steer (default false)"},
                 "env": env_slot_schema()
             },
@@ -1755,6 +1781,7 @@ impl Tool for BackgroundStartTool {
             self.restrict,
             val.get("cwd").and_then(|v| v.as_str()),
             self.editor_gate.as_ref(),
+            self.boundary.as_deref(),
         )?;
         let steerable = val
             .get("steerable")

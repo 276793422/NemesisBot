@@ -1427,6 +1427,229 @@ async fn project_loop_knowledge_handle_wired_via_agent_home() {
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
 }
 
+/// checkpoint 扩展根装配（统一围栏批次 3 根集合规则回归锁，2026-12-24）：
+/// checkpoint 扩展根 = **用户工作根**（注册表 extra_dirs ∪ 知识库配对双
+/// 根），绝不混入 Bot 域内部放行根（agent_home / `<ws>/agents/`）。装配
+/// 正向派生（`shared::checkpoint_extra_roots`，不从 boundary.extra_roots
+/// 派生）是降级形态（agent_home 缺席、store 落主 ws
+/// `logs/project_checkpoints/`）的唯一防线——store 级注册闸的自指规则在
+/// 该形态挡不住 `<ws>/agents/`（不含 store 目录），本测试是那一路的回归
+/// 锁（旧装配 = boundary 全量注入，必红）。
+#[tokio::test]
+async fn project_loop_checkpoint_extra_roots_only_user_roots() {
+    let home = unique_home("ckpt_xr");
+    write_mini_model_config(&home);
+    let project_dir = home.join("proj_a");
+    let extra_dir = home.join("shared_assets");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::create_dir_all(&extra_dir).unwrap();
+    let shared = shared_for(&home);
+    let main_loop = build_agent_loop(&shared).expect("main loop builds");
+    let session_store = main_loop.session_store().cloned().unwrap();
+
+    // 1. 降级形态 + extra_dirs：精确 = 用户根。
+    let mut entry_with = entry_for("p_ckpt_xr01", &project_dir);
+    entry_with.extra_dirs = vec![extra_dir.to_string_lossy().to_string()];
+    let loop_with = build_project_agent_loop(&shared, &entry_with, Arc::clone(&session_store))
+        .expect("project loop with extra_dirs builds");
+    let roots = loop_with
+        .checkpoint_store()
+        .expect("项目 loop 带 checkpoint store")
+        .extra_roots();
+    assert_eq!(
+        roots,
+        vec![extra_dir.clone()],
+        "checkpoint 扩展根必须精确 = 用户 extra_dirs: {roots:?}"
+    );
+
+    // 2. 无 extra_dirs → 空（Bot 域根一个不进）。
+    let loop_plain = build_project_agent_loop(
+        &shared,
+        &entry_for("p_ckpt_xr02", &project_dir),
+        session_store,
+    )
+    .expect("plain project loop builds");
+    let roots = loop_plain
+        .checkpoint_store()
+        .expect("项目 loop 带 checkpoint store")
+        .extra_roots();
+    assert!(
+        roots.is_empty(),
+        "无附加目录项目 loop 扩展根恒空: {roots:?}"
+    );
+
+    // 3. 主 loop（知识库配置缺席 = 关）→ 空。
+    let main_roots = main_loop
+        .checkpoint_store()
+        .expect("主 loop 带 checkpoint store")
+        .extra_roots();
+    assert!(
+        main_roots.is_empty(),
+        "主 loop（知识库关）扩展根恒空，不得含 `<ws>/agents/` 等内部根: {main_roots:?}"
+    );
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
+}
+
+/// checkpoint 扩展根装配（常规形态：agent_home 在场 + 知识库启用）：
+/// extra_dirs ∪ 知识库双根，其中 code_root（= 项目目录 = checkpoint 主根）
+/// 被注册闸「主根内」规则丢弃、agent_home / `<ws>/agents/` 两道防线都挡
+/// （常规形态 store 落 `agent_home/checkpoints/`）；知识库关 → 只剩用户根。
+#[tokio::test]
+async fn project_loop_checkpoint_extra_roots_user_roots_plus_knowledge_pair() {
+    let home = unique_home("ckpt_kb");
+    write_mini_model_config(&home);
+    let project_dir = home.join("proj");
+    let extra_dir = home.join("shared_assets");
+    let kb_info = home.join("kb-info");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::create_dir_all(&extra_dir).unwrap();
+    std::fs::create_dir_all(&kb_info).unwrap();
+    let shared = shared_for(&home);
+    let main_loop = build_agent_loop(&shared).expect("main loop builds");
+    let session_store = main_loop.session_store().cloned().unwrap();
+
+    let mirror_home =
+        nemesis_path::resolve_agent_home_in_workspace(&shared.workspace_dir(), "kbckpt01");
+    let kb_path = nemesis_path::knowledge_config_path_in_agent_home(&mirror_home);
+    let code_root = project_dir.to_string_lossy().replace('\\', "/");
+    let info_root = format!("{}/kb-info", home.to_string_lossy().replace('\\', "/"));
+    let save = |enabled: bool| {
+        nemesis_config::knowledge::save_knowledge_config(
+            &kb_path,
+            &nemesis_config::knowledge::KnowledgeConfig {
+                enabled,
+                pairs: vec![nemesis_config::knowledge::KnowledgePair {
+                    code_root: code_root.clone(),
+                    info_root: info_root.clone(),
+                    tiangong_load: nemesis_config::knowledge::TIANGONG_LOAD_POINTER.to_string(),
+                }],
+                tiangong: None,
+            },
+        )
+        .expect("save mirror knowledge config");
+    };
+
+    // 1. 知识库启用：= 用户根 ∪ 知识库双根 − 主根内（code_root 丢弃）。
+    save(true);
+    let mut spec = super::AgentLoopSpec::from_project(&entry_for("p_ckpt_kb01", &project_dir));
+    spec.agent_home = Some(mirror_home.clone());
+    spec.extra_dirs = vec![extra_dir.clone()];
+    let loop_arc = super::build_agent_loop_from_spec(&shared, &spec, Arc::clone(&session_store))
+        .expect("project loop builds with agent home");
+    let roots = loop_arc
+        .checkpoint_store()
+        .expect("项目 loop 带 checkpoint store")
+        .extra_roots();
+    assert_eq!(
+        roots,
+        vec![extra_dir.clone(), kb_info.clone()],
+        "扩展根 = extra_dirs ∪ 知识库 info_root（code_root=主根 丢弃、Bot 域根不进）: {roots:?}"
+    );
+
+    // 2. 知识库关 → 只剩用户根。
+    save(false);
+    let mut spec = super::AgentLoopSpec::from_project(&entry_for("p_ckpt_kb02", &project_dir));
+    spec.agent_home = Some(mirror_home.clone());
+    spec.extra_dirs = vec![extra_dir.clone()];
+    let loop_arc = super::build_agent_loop_from_spec(&shared, &spec, session_store)
+        .expect("project loop builds with agent home");
+    let roots = loop_arc
+        .checkpoint_store()
+        .expect("项目 loop 带 checkpoint store")
+        .extra_roots();
+    assert_eq!(
+        roots,
+        vec![extra_dir.clone()],
+        "知识库关 = 零知识库根: {roots:?}"
+    );
+
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
+}
+
+/// 主 loop checkpoint 扩展根随知识库配置（装配正向派生回归锁）：关/缺席 =
+/// 空；开 = 知识库配对双根（排序去重）；祖先形态（code_root 是主工作区的
+/// 父目录——保存面校验不查与主工作区重叠，手改/侧路配置可绕过）被 store
+/// 级注册闸「自指」规则剔除（主影子库/索引都在该根之下）。
+#[tokio::test]
+async fn main_loop_checkpoint_extra_roots_follow_knowledge_config() {
+    let home = unique_home("ckpt_main");
+    write_mini_model_config(&home);
+    let shared = shared_for(&home);
+    let ws = shared.workspace_dir();
+    let kb_path = nemesis_path::resolve_workspace_knowledge_config_path_in_workspace(&ws);
+
+    // 1. 配置缺席 = 关 → 空。
+    let loop_off = build_agent_loop(&shared).expect("main loop builds");
+    let roots = loop_off
+        .checkpoint_store()
+        .expect("主 loop 带 checkpoint store")
+        .extra_roots();
+    assert!(roots.is_empty(), "知识库缺席 = 空: {roots:?}");
+
+    // 2. 开（双根都在主工作区外）→ 配对双根，排序去重。
+    let kb_code = home.join("kb_code");
+    let kb_info = home.join("kb-info2");
+    std::fs::create_dir_all(&kb_code).unwrap();
+    std::fs::create_dir_all(&kb_info).unwrap();
+    let fwd = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    nemesis_config::knowledge::save_knowledge_config(
+        &kb_path,
+        &nemesis_config::knowledge::KnowledgeConfig {
+            enabled: true,
+            pairs: vec![nemesis_config::knowledge::KnowledgePair {
+                code_root: fwd(&kb_code),
+                info_root: fwd(&kb_info),
+                tiangong_load: nemesis_config::knowledge::TIANGONG_LOAD_POINTER.to_string(),
+            }],
+            tiangong: None,
+        },
+    )
+    .expect("save workspace knowledge config");
+    let loop_on = build_agent_loop(&shared).expect("main loop builds");
+    let roots = loop_on
+        .checkpoint_store()
+        .expect("主 loop 带 checkpoint store")
+        .extra_roots();
+    let mut expected = vec![kb_code.clone(), kb_info.clone()];
+    expected.sort();
+    expected.dedup();
+    assert_eq!(
+        roots, expected,
+        "主 loop 扩展根 = 知识库配对双根: {roots:?}"
+    );
+
+    // 3. 祖先形态（code_root = home，含主工作区与 checkpoint 存储自身）：
+    //    注册闸「自指」剔除 code_root，只剩界外 info_root（读盘面 fail-
+    //    closed 不跑 operational 校验——store 级规则是兜底防线）。
+    let kb_info3 = unique_home("ckpt_main_kb3").join("kb-info3");
+    std::fs::create_dir_all(&kb_info3).unwrap();
+    nemesis_config::knowledge::save_knowledge_config(
+        &kb_path,
+        &nemesis_config::knowledge::KnowledgeConfig {
+            enabled: true,
+            pairs: vec![nemesis_config::knowledge::KnowledgePair {
+                code_root: fwd(&home),
+                info_root: fwd(&kb_info3),
+                tiangong_load: nemesis_config::knowledge::TIANGONG_LOAD_POINTER.to_string(),
+            }],
+            tiangong: None,
+        },
+    )
+    .expect("save ancestor-form knowledge config");
+    let loop_anc = build_agent_loop(&shared).expect("main loop builds");
+    let roots = loop_anc
+        .checkpoint_store()
+        .expect("主 loop 带 checkpoint store")
+        .extra_roots();
+    assert_eq!(
+        roots,
+        vec![kb_info3.clone()],
+        "祖先形态 code_root 含 store 自身 → 注册闸剔除，只留界外 info_root: {roots:?}"
+    );
+
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
+}
+
 /// BUG-20261206-079 回归：围栏档位联动——off 档（restrict 键缺席）时
 /// 主/项目 loop 的 discipline 证伪 exec 围栏联动放开（restrict_exec=false，
 /// 与主 loop WorkspaceBoundary 同语义）；显式 true 照读（显式键永远优先，
@@ -1606,6 +1829,85 @@ async fn record_loop_provider_follows_default_slot_swap() {
             .await
             .is_err(),
         "对照：项目臂钉扎具体 provider，不被槽劫持"
+    );
+
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
+}
+
+/// 批次 4（LSP 多根单会话化）装配面精确断言：项目 loop 装配必须把
+/// [项目目录, 注册表 extra_dirs] 注册进 LSP folder 注册表（顺序精确、
+/// 不混入其他根）；重复装配（同根多项目 / 无 extra_dirs）幂等去重，
+/// 注册集不变。
+#[cfg(feature = "lsp")]
+#[tokio::test]
+async fn project_loop_registers_lsp_folders_project_plus_extra_dirs() {
+    let home = unique_home("lsp_folders");
+    write_mini_model_config(&home);
+    let project_dir = home.join("proj_a");
+    let extra_dir = home.join("shared_assets");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::create_dir_all(&extra_dir).unwrap();
+
+    let shared = shared_for(&home);
+    let session_store = Arc::new(nemesis_agent::session::SessionStore::new_in_memory());
+
+    let mut entry = entry_for("p_lspfold1", &project_dir);
+    entry.extra_dirs = vec![extra_dir.to_string_lossy().to_string()];
+    let _loop_a = build_project_agent_loop(&shared, &entry, Arc::clone(&session_store))
+        .expect("project loop builds");
+    assert_eq!(
+        shared.lsp_manager.registered_folders(),
+        vec![project_dir.clone(), extra_dir.clone()],
+        "LSP folder 注册集必须精确 = [项目目录, extra_dirs]（顺序保持）"
+    );
+
+    // 二次装配（同根无 extra_dirs 项目）→ 注册集幂等去重，不变。
+    let entry_plain = entry_for("p_lspfold2", &project_dir);
+    let _loop_b = build_project_agent_loop(&shared, &entry_plain, session_store)
+        .expect("plain project loop builds");
+    assert_eq!(
+        shared.lsp_manager.registered_folders(),
+        vec![project_dir.clone(), extra_dir.clone()],
+        "重复装配必须幂等去重，注册集不变"
+    );
+
+    let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);
+}
+
+/// F8 回归锁（2026-12-25 提交前复审）：项目围栏放行根单一真相源
+/// [`project_fence_base_roots`]——gateway 侧 boundary 与 executor 子进程
+/// 围栏两侧同源消费，根清单与顺序精确钉死（旧 executor 侧手拼漏
+/// `<ws>/agents/` 的装配必红）。纯函数零 IO，无需 loop 装配。
+#[test]
+fn project_fence_base_roots_single_source_order() {
+    let home = unique_home("fence_roots");
+    let agent_home = home
+        .join("agents")
+        .join("project")
+        .join("p_fence")
+        .join("home");
+    let extra = home.join("shared_assets");
+    let roots = super::project_fence_base_roots(
+        Some(agent_home.as_path()),
+        &home,
+        std::slice::from_ref(&extra),
+    );
+    assert_eq!(
+        roots,
+        vec![
+            agent_home,
+            nemesis_path::resolve_agents_root_in_workspace(&home),
+            extra,
+        ],
+        "围栏基根必须精确 = [agent_home, <ws>/agents/, extra_dirs]（顺序保持）"
+    );
+
+    // agent_home 缺席形态（记录/降级）：只少第一根；extra_dirs 空不产空段。
+    let roots = super::project_fence_base_roots(None, &home, &[]);
+    assert_eq!(
+        roots,
+        vec![nemesis_path::resolve_agents_root_in_workspace(&home)],
+        "agent_home 缺席 = [agents 树]: {roots:?}"
     );
 
     let _ = nemesis_utils::fsutil::remove_dir_all_retry(&home);

@@ -29,11 +29,7 @@ async fn query_missing_file_reports_file_not_exist() {
 #[tokio::test]
 async fn close_session_unknown_key_returns_false() {
     let mgr = LspManager::new(Some(Duration::from_secs(5)), Some(Duration::from_secs(60)));
-    let key = (
-        Lang::Rust,
-        std::path::PathBuf::from("Z:/covw6b_no_such_root"),
-    );
-    assert!(!mgr.close_session(&key).await);
+    assert!(!mgr.close_session(&Lang::Rust).await);
 }
 
 /// kill_tree 对**已退出**子进程：id() 为 None → 跳过 taskkill（610 收口

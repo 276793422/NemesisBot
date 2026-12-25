@@ -12,14 +12,19 @@ const SPAWN_INHERIT_BUDGET_BYTES: usize = 16 * 1024;
 /// 项目附加目录越界拒绝纠偏（2026-12-08，单一真相源）：
 ///
 /// 当文件/搜索/读图/LSP 工具（含远程 executor 子进程直通回来的同名错误）
-/// 返回 `validate_workspace_path` 越界拒绝，且本 loop 配置了用户级
-/// `extra_dirs` 时，追加当前允许访问的根目录清单（主工作区 + 用户附加
-/// 目录），让模型在路径误判后一跳定位，不必反复枚举试错。
+/// 返回 `validate_workspace_path` 越界拒绝，或 exec 族六工具（exec/
+/// run_script/run_checks/background_start/git/delegate_start）返回
+/// `cwd_denied_message` 界外拒绝，且本 loop 配置了用户级 `extra_dirs`
+/// 时，追加当前允许访问的根目录清单（主工作区 + 用户附加目录），让模型
+/// 在路径误判后一跳定位，不必反复枚举试错。
 ///
 /// 不变量：
 /// - `extra_dirs` 为空（主/集群/headless/无附加目录项目）原样返回，逐字节不变；
-/// - 非围栏拒绝错误或 `ExecTool` 的 `"is outside workspace"` 拒绝不命中
-///   [`crate::loop_tools::OUTSIDE_WORKSPACE_DENIAL_MARKER`]，原样返回；
+/// - 非围栏拒绝错误原样返回；fs 族锚
+///   [`crate::loop_tools::OUTSIDE_WORKSPACE_DENIAL_MARKER`] 与 exec 族锚
+///   [`crate::loop_tools::CWD_DENIAL_MARKER`] 双锚点各自命中各自文案
+///   （2026-12-24 拍板：exec 族拒绝同样附加清单，文案形态两族保留各自
+///   原样——exec 带解锁指引、fs 带 "the"）；
 /// - 只读 `AgentLoop::workspace_extra_dirs`，绝不泄漏 `WorkspaceBoundary::extra_roots`
 ///   里的内部 Bot 域路径。
 pub(crate) fn enrich_outside_workspace_denial<'a>(
@@ -32,12 +37,15 @@ pub(crate) fn enrich_outside_workspace_denial<'a>(
         .filter(|d| !d.as_os_str().is_empty())
         .collect();
     if non_empty_extras.is_empty()
-        || !err.contains(crate::loop_tools::OUTSIDE_WORKSPACE_DENIAL_MARKER)
+        || (!err.contains(crate::loop_tools::OUTSIDE_WORKSPACE_DENIAL_MARKER)
+            && !err.contains(crate::loop_tools::CWD_DENIAL_MARKER))
     {
         return std::borrow::Cow::Borrowed(err);
     }
     let mut out = String::from(err);
-    out.push_str("\nAllowed roots for file tools (use full absolute paths for extra dirs):");
+    out.push_str(
+        "\nAllowed roots for file and exec tools (use full absolute paths for extra dirs):",
+    );
     if let Some(root) = workspace_root
         && !root.as_os_str().is_empty()
     {

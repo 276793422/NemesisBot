@@ -205,6 +205,11 @@ pub struct MxcSpawnSpec {
     /// 同源透传；容器授权模型下 env 围栏放行而容器拒绝 = 自相矛盾，审查
     /// 三轮发现，必须随容器 FilesystemPolicy 一并授予）。
     pub extra_roots: Vec<PathBuf>,
+    /// 容器只读授权根（读族放行根透传，2026-12-25 R6 收口——goal 读根
+    /// 等）：进容器 FilesystemPolicy 的 readonly_paths（home 同档——读到
+    /// 写不了，写面零扩大）。落在读写根子树内的读根由
+    /// [`build_container_request`] 跳过（见其注释）。
+    pub read_extra_roots: Vec<PathBuf>,
     /// 单行 JSON 请求（与 stdio 路径同一协议行，行尾含 `\n`）。
     pub request_line: String,
     /// 事务超时（MXC 引擎按 request.timeout_ms 执行并回报 TimedOut）。
@@ -316,9 +321,24 @@ pub fn build_container_request(
         .collect();
     let mut readwrite = vec![spec.working_dir.display().to_string()];
     readwrite.extend(spec.extra_roots.iter().map(|r| r.display().to_string()));
+    // 只读授权（R6 2026-12-25）：home（config.json 读面）+ 读族放行根
+    // （`ExecutorChannel::read_extra_roots` 同源透传）。读根落在读写根
+    // （工作区 / extra_roots）子树内时跳过：引擎对 ro/rw 重叠的裁决细节
+    // 是原生侧黑盒（SDK 只透传三张清单），防「ro 条目把 rw 子树降级」的
+    // 未知风险——子树内读根随 rw 父根本就可读，跳过零损失（components
+    // 级前缀比对，两侧同出装配面、大小写形态一致；最坏漏判 = 多一条与
+    // home 重叠的只读条目，无行为差异）。
+    let mut readonly = vec![spec.home.display().to_string()];
+    for r in &spec.read_extra_roots {
+        let inside_rw =
+            r.starts_with(&spec.working_dir) || spec.extra_roots.iter().any(|x| r.starts_with(x));
+        if !inside_rw {
+            readonly.push(r.display().to_string());
+        }
+    }
     let filesystem = mxc_sdk::v1::FilesystemPolicy {
         readwrite_paths: readwrite,
-        readonly_paths: vec![spec.home.display().to_string()],
+        readonly_paths: readonly,
         denied_paths: secrets,
         clear_policy_on_exit: None,
     };

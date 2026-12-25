@@ -6,6 +6,8 @@
 //! （stdio 通道），但闸门会做 detect_backend 真探测——后端可用时放行、真
 //! spawn 一个 executor 子进程，测试就不再是无副作用的结构验证。
 
+use crate::exec_world::build_executor_channel_with_extra_roots;
+
 #[cfg(all(feature = "sandbox", windows))]
 mod strict_channel_refusal {
     use crate::exec_world::build_executor_channel_with_extra_roots;
@@ -32,6 +34,7 @@ mod strict_channel_refusal {
             true,
             None,
             None,
+            Vec::new(),
         )
         .expect("build_executor_channel_with_extra_roots")
         .expect("enabled=true → Some(channel)");
@@ -75,6 +78,7 @@ mod strict_channel_refusal {
             true,
             None,
             None,
+            Vec::new(),
         )
         .expect("build_executor_channel_with_extra_roots")
         .expect("enabled=true → Some(channel)");
@@ -114,6 +118,7 @@ mod dacl_hook_wiring {
             true,
             None,
             None,
+            Vec::new(),
         )
         .expect("build_executor_channel_with_extra_roots")
         .expect("enabled=true → Some(channel)")
@@ -172,6 +177,7 @@ mod dacl_hook_wiring {
             true,
             None,
             None,
+            Vec::new(),
         )
         .expect("build")
         .expect("some");
@@ -321,6 +327,7 @@ mod layer0_and_live_probe {
             true,
             None,
             None,
+            Vec::new(),
         )
         .expect("build must not error on disabled config");
         assert!(channel.is_none(), "enabled=false → Layer 0, no channel");
@@ -337,6 +344,7 @@ mod layer0_and_live_probe {
             true,
             None,
             None,
+            Vec::new(),
         )
         .expect("build must not error on missing executor section");
         assert!(channel.is_none(), "no executor section → Layer 0");
@@ -355,6 +363,7 @@ mod layer0_and_live_probe {
             true,
             None,
             None,
+            Vec::new(),
         )
         .expect("build")
         .expect("enabled=true → Some");
@@ -410,6 +419,7 @@ mod layer0_and_live_probe {
             true,
             None,
             None,
+            Vec::new(),
         )
         .expect("build")
         .expect("enabled=true → Some");
@@ -462,6 +472,7 @@ mod w5r2 {
             true,
             None,
             None,
+            Vec::new(),
         )
         .expect("build_executor_channel")
         .expect("enabled=true → Some(channel)");
@@ -502,4 +513,39 @@ mod w5r2 {
         let _env = EnvHomeGuard::point_at(home.path());
         build_with_home_strict(false).await;
     }
+}
+
+/// （goal 系统⑤镜像，2026-12-25 复审残留缺口修复）：装配面回读——
+/// `read_extra_roots` 参数经 build 函数落到通道字段（子进程 env 透传的
+/// 上游）。F8 同族残留的回归锁：goal 读根必须在装配面真实接进通道，
+/// 不许再出现「gateway 侧挂根、executor 通道恒空」的两侧分叉。
+#[test]
+fn build_channel_carries_read_extra_roots() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{ "executor": { "enabled": true } }"#,
+    )
+    .expect("seed config.json");
+    let store = nemesis_config::ConfigStore::load(&dir.path().join("config.json"))
+        .expect("load config store");
+
+    let goals_root = dir.path().join("workspace").join("goals");
+    let channel = build_executor_channel_with_extra_roots(
+        dir.path(),
+        dir.path(),
+        store.handle(),
+        Vec::new(),
+        true,
+        None,
+        None,
+        vec![goals_root.clone()],
+    )
+    .expect("build_executor_channel_with_extra_roots")
+    .expect("enabled=true → Some(channel)");
+    assert_eq!(
+        channel.read_extra_roots,
+        vec![goals_root],
+        "装配面必须把读族根接进通道（env_pairs → 子进程围栏的上游）"
+    );
 }

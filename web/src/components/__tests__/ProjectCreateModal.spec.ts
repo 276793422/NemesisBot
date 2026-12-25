@@ -163,8 +163,11 @@ describe('ProjectCreateModal add-dir mode (D 批围栏多根)', () => {
     expect(banner.text()).toContain('不会对在跑的项目热生效')
     expect(banner.text()).toContain('重启网关')
     expect(banner.text()).toContain('模型可见目录清单')
-    // hint 声明不进文件树/checkpoint + 模型自动可见边界 + 不热生效。
-    expect(w.find('.hint').text()).toContain('不进 checkpoint')
+    // hint 声明不进文件树 + 进 checkpoint（统一围栏批次 3：扩展根改动进
+    // 多根快照，rewind 一并回退）+ 不热生效。
+    expect(w.find('.hint').text()).toContain('不出现在文件树')
+    expect(w.find('.hint').text()).toContain('进 checkpoint 快照')
+    expect(w.find('.hint').text()).not.toContain('不进 checkpoint')
     expect(w.find('.hint').text()).toContain('不热生效')
     w.unmount()
   })
