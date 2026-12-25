@@ -209,6 +209,8 @@ pub struct DiscordChannel {
     config: DiscordConfig,
     http: reqwest::Client,
     running: Arc<parking_lot::RwLock<bool>>,
+    /// 循环代际（BUG-20261226-005）：start() bump，防退避窗内 stop→start 旧循环复活
+    epoch: crate::base::LoopEpoch,
     transcriber: parking_lot::RwLock<Option<Arc<dyn crate::base::VoiceTranscriber>>>,
     /// Bus sender for publishing inbound messages.
     bus_sender: broadcast::Sender<InboundMessage>,
@@ -248,6 +250,7 @@ impl DiscordChannel {
             config,
             http,
             running: Arc::new(parking_lot::RwLock::new(false)),
+            epoch: crate::base::LoopEpoch::new(),
             transcriber: parking_lot::RwLock::new(None),
             bus_sender,
             bot_user_id: Arc::new(TokioRwLock::new(None)),
@@ -282,6 +285,7 @@ impl DiscordChannel {
             config,
             http,
             running: Arc::new(parking_lot::RwLock::new(false)),
+            epoch: crate::base::LoopEpoch::new(),
             transcriber: parking_lot::RwLock::new(None),
             bus_sender,
             bot_user_id: Arc::new(TokioRwLock::new(None)),
@@ -406,11 +410,12 @@ impl DiscordChannel {
     ///
     /// Connects to Discord Gateway, sends IDENTIFY, handles heartbeat,
     /// and parses MESSAGE_CREATE events into InboundMessages.
-    fn start_gateway_loop(&self) {
+    fn start_gateway_loop(&self, loop_epoch: u64) {
         let token = self.config.token.clone();
         let intents = self.config.intents;
         let allow_from = self.config.allow_from.clone();
         let running = self.running.clone();
+        let epoch = self.epoch.clone();
         let bus_sender = self.bus_sender.clone();
         let bot_user_id = self.bot_user_id.clone();
         let session_id_store = self.session_id.clone();
@@ -429,7 +434,8 @@ impl DiscordChannel {
             // 零调用的 get_gateway_url 死码上），401/403 合法 JSON 体被吞
             // 成 "missing URL"。重试尊重 running（stop 立刻退出）。
             let gateway_url = loop {
-                if !*running.read() {
+                // BUG-20261226-005：代际失配（退避窗内 stop→start）同停机退出
+                if !*running.read() || !epoch.is_current(loop_epoch) {
                     return;
                 }
                 match fetch_gateway_bot_url(&http, &api_base, &token).await {
@@ -448,7 +454,8 @@ impl DiscordChannel {
             let sequence: Arc<TokioRwLock<Option<u64>>> = Arc::new(TokioRwLock::new(None));
 
             loop {
-                if !*running.read() {
+                // BUG-20261226-005：代际失配（退避窗内 stop→start）同停机退出
+                if !*running.read() || !epoch.is_current(loop_epoch) {
                     break;
                 }
 
@@ -484,9 +491,13 @@ impl DiscordChannel {
                     // 喂 agent；随后 start() 再起第二条会话 → 双会话重复
                     // 入站）。200ms 粒度轮询家族原语（nostr/mattermost
                     // 同款语义，base.rs 单一实现）。
-                    let msg = match crate::base::ws_message_or_stop(&mut ws_rx, &running).await {
-                        // stop() 置位：不重连，外层 `!should_reconnect ||
-                        // !*running` 即退（重连决策点不再执行）。
+                    let msg = match crate::base::ws_message_or_stop(
+                        &mut ws_rx, &running, &epoch, loop_epoch,
+                    )
+                    .await
+                    {
+                        // stop() 置位或代际失配：不重连，外层检查即退
+                        // （重连决策点不再执行）。
                         // 流结束/错误是 Item(None/Err)，照旧走下方重连臂。
                         crate::base::WsWait::Stopped => break 'inner false,
                         crate::base::WsWait::Item(item) => item,
@@ -745,7 +756,8 @@ impl DiscordChannel {
                     h.abort();
                 }
 
-                if !should_reconnect || !*running.read() {
+                // BUG-20261226-005：代际失配同停机（重连退避睡眠窗内 stop→start）
+                if !should_reconnect || !*running.read() || !epoch.is_current(loop_epoch) {
                     break;
                 }
 
@@ -886,7 +898,10 @@ impl Channel for DiscordChannel {
         self.base.set_running(true);
 
         // Start the WebSocket gateway receive loop
-        self.start_gateway_loop();
+        // BUG-20261226-005：代际 +1 并捕获进本代循环——退避睡眠窗内
+        // stop→start 后旧代循环在任一检查点失配即退，不复活成第二条会话
+        let loop_epoch = self.epoch.bump();
+        self.start_gateway_loop(loop_epoch);
 
         // BUG-20261204-021：gateway loop 是 fire-and-forget spawn，此刻
         // 尚无任何连接尝试——真连接由 gateway handler 事件的

@@ -118,6 +118,8 @@ pub struct SignalChannel {
     config: SignalConfig,
     http: reqwest::Client,
     running: Arc<parking_lot::RwLock<bool>>,
+    /// 循环代际（BUG-20261226-005）：start() bump，防退避窗内 stop→start 旧循环复活
+    epoch: crate::base::LoopEpoch,
     /// 已处理时间戳去重表（Arc 槽位：spawn 闭包与实例方法共享同一张表）。
     /// BUG-20261125-038：signal-cli REST 长轮询 at-least-once（消费超时/
     /// 服务重启等场景重复投递同一 envelope），此前表存在但 receive loop
@@ -159,6 +161,7 @@ impl SignalChannel {
                 .build()
                 .map_err(|e| NemesisError::Channel(format!("HTTP client creation failed: {e}")))?,
             running: Arc::new(parking_lot::RwLock::new(false)),
+            epoch: crate::base::LoopEpoch::new(),
             processed_timestamps: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             bus_sender,
         })
@@ -278,6 +281,10 @@ impl Channel for SignalChannel {
         let http = self.http.clone();
         let receive_url = self.receive_url();
         let running = self.running.clone();
+        // BUG-20261226-005：代际 +1 并捕获进本代循环——退避睡眠窗内
+        // stop→start 后旧代循环在任一检查点失配即退，不复活成第二条会话
+        let loop_epoch = self.epoch.bump();
+        let epoch = self.epoch.clone();
         let allow_from = self.config.allow_from.clone();
         let processed_timestamps = self.processed_timestamps.clone();
 
@@ -287,13 +294,15 @@ impl Channel for SignalChannel {
             let max_backoff = std::time::Duration::from_secs(60);
 
             loop {
-                if !*running.read() {
+                // BUG-20261226-005：代际失配（退避窗内 stop→start）同停机退出
+                if !*running.read() || !epoch.is_current(loop_epoch) {
                     break;
                 }
 
                 tokio::time::sleep(poll_interval).await;
 
-                if !*running.read() {
+                // BUG-20261226-005：代际失配（轮询睡眠窗内 stop→start）同停机退出
+                if !*running.read() || !epoch.is_current(loop_epoch) {
                     break;
                 }
 

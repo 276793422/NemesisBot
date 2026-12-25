@@ -127,6 +127,8 @@ pub struct OneBotChannel {
     base: BaseChannel,
     config: OneBotConfig,
     running: Arc<parking_lot::RwLock<bool>>,
+    /// 循环代际（BUG-20261226-005）：start() bump，防退避窗内 stop→start 旧循环复活
+    epoch: crate::base::LoopEpoch,
     dedup: std::sync::Arc<parking_lot::RwLock<DedupRing>>,
     echo_counter: AtomicI64,
     self_id: AtomicI64,
@@ -201,6 +203,7 @@ impl OneBotChannel {
             base: BaseChannel::new("onebot"),
             config,
             running: Arc::new(parking_lot::RwLock::new(false)),
+            epoch: crate::base::LoopEpoch::new(),
             dedup: std::sync::Arc::new(parking_lot::RwLock::new(DedupRing::new(DEDUP_SIZE))),
             echo_counter: AtomicI64::new(0),
             self_id: AtomicI64::new(0),
@@ -467,6 +470,10 @@ impl Channel for OneBotChannel {
         let ws_url = self.config.ws_url.clone();
         let access_token = self.config.access_token.clone();
         let running = self.running.clone();
+        // BUG-20261226-005：代际 +1 并捕获进本代循环——退避睡眠窗内
+        // stop→start 后旧代循环在任一检查点失配即退，不复活成第二条会话
+        let loop_epoch = self.epoch.bump();
+        let epoch = self.epoch.clone();
         let ws_sink = self.ws_sink.clone();
         let group_trigger_prefix = self.config.group_trigger_prefix.clone();
         let allow_from = self.config.allow_from.clone();
@@ -481,7 +488,8 @@ impl Channel for OneBotChannel {
             let max_backoff = std::time::Duration::from_secs(60);
 
             loop {
-                if !*running.read() {
+                // BUG-20261226-005：代际失配（退避窗内 stop→start）同停机退出
+                if !*running.read() || !epoch.is_current(loop_epoch) {
                     break;
                 }
 
@@ -526,7 +534,8 @@ impl Channel for OneBotChannel {
                 let mut idle_timeouts: u32 = 0;
 
                 loop {
-                    if !*running.read() {
+                    // BUG-20261226-005：代际失配（会话窗内 stop→start）同停机退出
+                    if !*running.read() || !epoch.is_current(loop_epoch) {
                         break;
                     }
 
@@ -757,7 +766,8 @@ impl Channel for OneBotChannel {
                 // Clear the WS reference
                 *ws_sink.write().await = None;
 
-                if !*running.read() {
+                // BUG-20261226-005：代际失配（重连睡眠窗内 stop→start）同停机退出
+                if !*running.read() || !epoch.is_current(loop_epoch) {
                     break;
                 }
 

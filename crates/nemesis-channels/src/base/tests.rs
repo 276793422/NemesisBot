@@ -1381,7 +1381,10 @@ async fn test_ws_message_or_stop_returns_stopped_when_flag_cleared() {
     let running = Arc::new(parking_lot::RwLock::new(false));
     let mut rx = futures::stream::pending::<Option<std::result::Result<u8, ()>>>();
     assert!(
-        matches!(ws_message_or_stop(&mut rx, &running).await, WsWait::Stopped),
+        matches!(
+            ws_message_or_stop(&mut rx, &running, &LoopEpoch::new(), 0).await,
+            WsWait::Stopped
+        ),
         "stop 置位时必须返回 Stopped（不等消息）"
     );
 }
@@ -1396,12 +1399,12 @@ async fn test_ws_message_or_stop_item_and_stream_end_verbatim() {
     // next() 产出 Option<Result>——WsWait::Item 持有的正是它。
     let mut rx = futures::stream::iter(vec![Ok::<u8, ()>(7u8)]);
     assert_eq!(
-        ws_message_or_stop(&mut rx, &running).await,
+        ws_message_or_stop(&mut rx, &running, &LoopEpoch::new(), 0).await,
         WsWait::Item(Some(Ok(7u8)))
     );
     assert!(
         matches!(
-            ws_message_or_stop(&mut rx, &running).await,
+            ws_message_or_stop(&mut rx, &running, &LoopEpoch::new(), 0).await,
             WsWait::Item(None)
         ),
         "流耗尽必须以 Item(None) 透传（不能并入 Stopped，否则服务器关连接后通道不再重连）"
@@ -1416,7 +1419,7 @@ async fn test_ws_message_or_stop_running_true_keeps_waiting() {
     let mut rx = futures::stream::pending::<Option<std::result::Result<u8, ()>>>();
     let res = tokio::time::timeout(
         std::time::Duration::from_millis(450),
-        ws_message_or_stop(&mut rx, &running),
+        ws_message_or_stop(&mut rx, &running, &LoopEpoch::new(), 0),
     )
     .await;
     assert!(
@@ -1438,7 +1441,10 @@ async fn test_ws_message_or_stop_interrupts_pending_stream_mid_wait() {
     });
     let start = tokio::time::Instant::now();
     assert!(
-        matches!(ws_message_or_stop(&mut rx, &running).await, WsWait::Stopped),
+        matches!(
+            ws_message_or_stop(&mut rx, &running, &LoopEpoch::new(), 0).await,
+            WsWait::Stopped
+        ),
         "stop 置位后必须返回 Stopped"
     );
     let elapsed = start.elapsed();
@@ -1450,4 +1456,51 @@ async fn test_ws_message_or_stop_interrupts_pending_stream_mid_wait() {
         elapsed <= std::time::Duration::from_millis(600),
         "stop 置位后至多一个 200ms tick 必须退出，got {elapsed:?}"
     );
+}
+
+// BUG-20261226-005：代际失配（running=true 但捕获代号已过期）→ Stopped。
+// 退避窗内 stop→start 把 running 置回 true，旧会话只有代际能识别
+// 自己已死——这是 ws_message_or_stop epoch 臂的存在理由。
+#[tokio::test(start_paused = true)]
+async fn test_ws_message_or_stop_epoch_mismatch_returns_stopped() {
+    let running = Arc::new(parking_lot::RwLock::new(true));
+    let epoch = LoopEpoch::new();
+    let my_epoch = epoch.bump(); // 本代循环捕获 1
+    epoch.bump(); // 期间发生 stop→start：代际推进到 2
+    let mut rx = futures::stream::pending::<Option<std::result::Result<u8, ()>>>();
+    assert!(
+        matches!(
+            ws_message_or_stop(&mut rx, &running, &epoch, my_epoch).await,
+            WsWait::Stopped
+        ),
+        "代际失配必须返回 Stopped（running=true 也不例外）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261226-005：LoopEpoch 代际
+// ---------------------------------------------------------------------------
+
+#[test]
+fn loop_epoch_bump_advances_and_is_current_tracks_generation() {
+    let e = super::LoopEpoch::new();
+    assert!(e.is_current(0), "初始代 = 0：0 号捕获视为当前代");
+    let g1 = e.bump();
+    assert_eq!(g1, 1, "首次 bump 返回 1");
+    assert!(!e.is_current(0), "bump 后旧代号 0 失配（旧循环退出条件）");
+    assert!(e.is_current(1), "当前代号 1 视为存活");
+    let g2 = e.bump();
+    assert_eq!(g2, 2, "再次 bump 递增");
+    assert!(!e.is_current(g1), "前一代号随新 bump 失配");
+    assert!(e.is_current(g2));
+}
+
+#[test]
+fn loop_epoch_clone_shares_counter() {
+    let e = super::LoopEpoch::new();
+    let e2 = e.clone();
+    let g = e2.bump();
+    assert_eq!(g, 1, "克隆共享同一计数器（跨持有方可见）");
+    assert!(!e.is_current(0), "原持有方同样看到代际推进");
+    assert!(e.is_current(g));
 }

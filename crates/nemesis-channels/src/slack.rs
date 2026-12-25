@@ -96,6 +96,8 @@ pub struct SlackChannel {
     config: SlackConfig,
     http: reqwest::Client,
     running: Arc<parking_lot::RwLock<bool>>,
+    /// 循环代际（BUG-20261226-005）：start() bump，防退避窗内 stop→start 旧循环复活
+    epoch: crate::base::LoopEpoch,
     bot_user_id: Arc<parking_lot::RwLock<String>>,
     pending_acks: dashmap::DashMap<String, SlackMessageRef>,
     transcriber: parking_lot::RwLock<Option<Arc<dyn crate::base::VoiceTranscriber>>>,
@@ -126,6 +128,7 @@ impl SlackChannel {
             config,
             http: crate::base::outbound_http_client()?,
             running: Arc::new(parking_lot::RwLock::new(false)),
+            epoch: crate::base::LoopEpoch::new(),
             bot_user_id: Arc::new(parking_lot::RwLock::new(String::new())),
             pending_acks: dashmap::DashMap::new(),
             transcriber: parking_lot::RwLock::new(None),
@@ -263,12 +266,13 @@ impl SlackChannel {
     }
 
     /// Starts the Socket Mode WebSocket receive loop.
-    fn start_socket_mode_loop(&self) {
+    fn start_socket_mode_loop(&self, loop_epoch: u64) {
         let http = self.http.clone();
         let app_token = self.config.app_token.clone();
         let bot_user_id = self.bot_user_id.clone();
         let allow_from = self.config.allow_from.clone();
         let running = self.running.clone();
+        let epoch = self.epoch.clone();
         let event_dedup = self.event_dedup.clone();
         let bus_sender = self.bus_sender.clone();
 
@@ -276,7 +280,8 @@ impl SlackChannel {
             let mut backoff = INITIAL_BACKOFF;
 
             loop {
-                if !*running.read() {
+                // BUG-20261226-005：代际失配（退避窗内 stop→start）同停机退出
+                if !*running.read() || !epoch.is_current(loop_epoch) {
                     break;
                 }
 
@@ -363,9 +368,13 @@ impl SlackChannel {
                     // 继续收发直到连接自然断开（禁用通道后入站消息继续
                     // 喂 agent）。200ms 粒度轮询家族原语（nostr/mattermost
                     // 同款语义，base.rs 单一实现）。
-                    let msg = match crate::base::ws_message_or_stop(&mut ws_rx, &running).await {
-                        // stop() 置位：不重连，外层 `!should_reconnect ||
-                        // !*running` 即退（重连决策点不再执行）。
+                    let msg = match crate::base::ws_message_or_stop(
+                        &mut ws_rx, &running, &epoch, loop_epoch,
+                    )
+                    .await
+                    {
+                        // stop() 置位或代际失配：不重连，外层检查即退
+                        // （重连决策点不再执行）。
                         // 流结束/错误是 Item(None/Err)，照旧走下方重连臂。
                         crate::base::WsWait::Stopped => break 'inner false,
                         crate::base::WsWait::Item(item) => item,
@@ -407,7 +416,8 @@ impl SlackChannel {
                     }
                 };
 
-                if !should_reconnect || !*running.read() {
+                // BUG-20261226-005：代际失配同停机（重连退避睡眠窗内 stop→start）
+                if !should_reconnect || !*running.read() || !epoch.is_current(loop_epoch) {
                     break;
                 }
 
@@ -662,7 +672,10 @@ impl Channel for SlackChannel {
         }
 
         // Start Socket Mode loop
-        self.start_socket_mode_loop();
+        // BUG-20261226-005：代际 +1 并捕获进本代循环——退避睡眠窗内
+        // stop→start 后旧代循环在任一检查点失配即退，不复活成第二条会话
+        let loop_epoch = self.epoch.bump();
+        self.start_socket_mode_loop(loop_epoch);
 
         info!("[SlackChannel] started");
         Ok(())
