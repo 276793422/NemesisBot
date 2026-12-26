@@ -927,7 +927,7 @@ impl SecurityHandler {
         let violations: Vec<serde_json::Value> = {
             let chain_path =
                 nemesis_path::resolve_audit_chain_path_in_workspace(Path::new(workspace));
-            crate::handlers::logs::read_all_audit_events(&chain_path)
+            crate::handlers::logs::read_all_audit_events(&chain_path)?
                 .into_iter()
                 .filter(|ev| ev.operation == "data_residency")
                 .map(|ev| {

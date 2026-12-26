@@ -631,6 +631,44 @@ fn test_export_load_chain() {
     let chain2 = AuditChain::new(config2);
     let count = chain2.load_chain(&export_path).unwrap();
     assert_eq!(count, 2);
+    assert_eq!(chain2.total_event_count(), 2);
+}
+
+/// BUG-20261226-048：load_chain 只允许恢复到空链——非空目标（内存态
+/// 或盘上态）拒绝导入，计数/链尾不动。守卫锚盘上真相
+///（scan_disk_segments）：裸实例内存计数为 0 也要被盘上非空链拦住。
+#[test]
+fn test_load_chain_non_empty_target_refused_bug_20261226_048() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join("audit.jsonl");
+    let config = AuditChainConfig {
+        storage_path: storage.clone(),
+        ..Default::default()
+    };
+    let chain = AuditChain::new(config);
+
+    chain
+        .append("file_read", "read_file", "u", "c", "/tmp/a", "allowed", "")
+        .unwrap();
+    chain
+        .append("file_write", "write_file", "u", "c", "/tmp/b", "denied", "")
+        .unwrap();
+
+    let export_path = dir.path().join("export.json");
+    chain.export_chain(&export_path).unwrap();
+
+    // 同一实例（内存态非空）拒绝；计数不动。
+    assert!(chain.load_chain(&export_path).is_err());
+    assert_eq!(chain.total_event_count(), 2);
+
+    // 裸新实例指向同一非空盘链：内存计数为 0，守卫仍须拦（盘上真相锚）。
+    let config2 = AuditChainConfig {
+        storage_path: storage,
+        ..Default::default()
+    };
+    let bare = AuditChain::new(config2);
+    assert!(bare.load_chain(&export_path).is_err());
+    assert_eq!(bare.total_event_count(), 0);
 }
 
 #[test]

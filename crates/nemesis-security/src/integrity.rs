@@ -846,7 +846,13 @@ impl AuditChain {
         Ok(())
     }
 
-    /// Load chain from an exported JSON file (replaces current chain).
+    /// 从导出 JSON 恢复链——**仅允许导入到空链**（恢复语义；BUG-20261226-048）。
+    ///
+    /// 旧 doc 称「replaces current chain」但实现是 append + fetch_add：
+    /// 非空链上导入会把创世头链粘接到现存链尾（接缝 prev 断裂、计数
+    /// 膨胀、同集合重试重复翻倍——创世闸对重试导入不设防）。现守卫
+    /// 锚盘上真相（`scan_disk_segments`）：目标链非空 = Err 拒绝；扫描
+    /// 失败 = Err（未知链态宁拒不误采）。
     pub fn load_chain(&self, input_path: &Path) -> Result<u64, String> {
         let content = std::fs::read_to_string(input_path).map_err(|e| e.to_string())?;
         let events: Vec<AuditEvent> = serde_json::from_str(&content).map_err(|e| e.to_string())?;
@@ -867,14 +873,36 @@ impl AuditChain {
             return Err("chain verification failed".to_string());
         }
 
+        // 非空链拒绝导入（BUG-20261226-048）：锚盘上真相而非内存计数——
+        // 裸实例（内存 total=0）指向已有盘链时同样要拦。
+        let files = self.collect_segment_files().map_err(|e| {
+            format!("审计链段枚举失败：{e}——导入目标链态未知，拒绝导入（BUG-20261226-048）")
+        })?;
+        let disk = self
+            .scan_disk_segments(&files)
+            .map_err(|e| format!("{e}——导入目标链态未知，拒绝导入（BUG-20261226-048）"))?;
+        if disk.total > 0 {
+            return Err(format!(
+                "导入目标链非空（盘上已有 {} 事件）——导入仅支持恢复到空链（追加会把创世头链粘接到现存链尾）；请先清链或改用空工作区（BUG-20261226-048）",
+                disk.total
+            ));
+        }
+
         // Update last hash
         if let Some(last) = events.last() {
             *self.last_hash.lock() = last.hash.clone();
         }
 
+        // 恢复语义：计数/链尾/段游标置为导入集状态（不再 fetch_add 累加
+        // ——累加与「仅空链可导入」矛盾，且外部清盘残留的内存计数会
+        // 膨胀；BUG-20261226-048）。导入集回写主文件（段 1 时代路径）。
         let count = events.len() as u64;
         self.total_events
-            .fetch_add(count, std::sync::atomic::Ordering::SeqCst);
+            .store(count, std::sync::atomic::Ordering::SeqCst);
+        self.segment_count
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        self.event_count
+            .store(count, std::sync::atomic::Ordering::SeqCst);
 
         // Write events to storage
         let mut f = std::fs::OpenOptions::new()
