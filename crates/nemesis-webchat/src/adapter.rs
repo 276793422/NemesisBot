@@ -332,12 +332,26 @@ pub fn load_adapters(dir: &Path) -> Result<Vec<AdapterSpec>, String> {
     upsert(builtin);
 
     let mut files: Vec<std::path::PathBuf> = match std::fs::read_dir(dir) {
-        Ok(rd) => rd
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("toml"))
-            .collect(),
-        Err(_) => Vec::new(), // 目录不存在 = 只有内置
+        Ok(rd) => {
+            let mut v = Vec::new();
+            for e in rd {
+                // BUG-20261226-035：条目错误静默丢 = 盘上适配器无声消失，loud 拒。
+                let e = e.map_err(|err| format!("列适配器目录 {}: {err}", dir.display()))?;
+                let p = e.path();
+                if p.extension().and_then(|ext| ext.to_str()) == Some("toml") {
+                    v.push(p);
+                }
+            }
+            v
+        }
+        // 目录不存在 = 只有内置（首跑合法形态）；其余 IO 失败 loud 拒——读不到 ≠ 没有。
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => {
+            return Err(format!(
+                "读适配器目录 {} 失败（只有目录不存在才容忍为仅内置）: {err}",
+                dir.display()
+            ));
+        }
     };
     files.sort();
     for f in files {

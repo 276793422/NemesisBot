@@ -112,3 +112,21 @@ fn content_parts_join_text_and_note_images() {
 fn content_null_is_empty() {
     assert_eq!(content_to_text(&serde_json::Value::Null), "");
 }
+
+/// BUG-20261226-036：未知类型段 / 缺 type 段 / 文本段缺 text 字段一律注记
+/// 可见，不静默丢（载荷本体不得进入 prompt）。
+#[test]
+fn content_unknown_or_malformed_parts_annotated_not_silent() {
+    let v = serde_json::json!([
+        {"type": "audio", "audio": {"data": "XXPAYLOADXX"}},
+        {"type": "text", "text": "keep"},
+        {"no_type": true},
+        {"type": "text"},
+    ]);
+    let out = content_to_text(&v);
+    assert!(out.contains("[未支持的内容段 audio 已忽略"), "{out}");
+    assert!(out.contains("[内容段缺 type 字段已忽略]"), "{out}");
+    assert!(out.contains("[文本段缺 text 字段已忽略]"), "{out}");
+    assert!(out.contains("keep"));
+    assert!(!out.contains("XXPAYLOADXX"), "载荷不得进入 prompt: {out}");
+}
