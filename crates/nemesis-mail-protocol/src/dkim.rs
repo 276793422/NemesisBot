@@ -75,11 +75,14 @@ pub fn dkim_sign(
     };
     let value_nosig = value("");
 
-    // 4. 哈希（选中头 + 规范化 DKIM 头本身）→ RSA PKCS#1 v1.5 签名。
+    // 4. 哈希（选中头每头带单 CRLF + 规范化 DKIM 头本身**不带尾 CRLF**
+    // ——RFC 6376 §3.7 hash step 2 第 2 点明文 "without a trailing CRLF"。
+    // BUG-20261226-028：旧实现在尾追加 \r\n，自产签名对任何 RFC 合规
+    // 验证器（QQ/Gmail/OpenDKIM）恒 permfail；测试自验器同约定故往返
+    // 失明）→ RSA PKCS#1 v1.5 签名。
     let mut hasher_input = canon_headers;
     hasher_input.push_str("dkim-signature:");
     hasher_input.push_str(&value_nosig);
-    hasher_input.push_str("\r\n");
     let digest = Sha256::digest(hasher_input.as_bytes());
     let key = load_private_key(private_key_pem)?;
     let signature = key
