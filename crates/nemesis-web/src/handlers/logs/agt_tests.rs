@@ -723,18 +723,29 @@ fn agt_audit_chain_segment_collection_arms() {
         ),
     )
     .unwrap();
-    // 段命名匹配 `audit_chain*_seg` → 是目录 → read_to_string 失败 → 跳过
-    std::fs::create_dir_all(dir.path().join("audit_chain_seg1.jsonl")).unwrap();
+    // 段命名匹配 `audit_chain*_seg` → 是目录 → 读失败 → Err 拒绝
+    //（BUG-20261226-047：旧形态 `continue` 静默跳段，chain_verify 在
+    // 残子集上出 valid 裁决 = 假绿；此处重写为健康路径 + 拒绝双臂）。
     std::fs::write(
         dir.path().join("audit_chain_seg2.jsonl"),
         serde_json::to_string(&agt_audit_event(&"0".repeat(64), "op3")).unwrap(),
     )
     .unwrap();
 
-    let events = read_all_audit_events(&main);
-    assert_eq!(events.len(), 3, "blank line and unreadable seg dir skipped");
+    // 健康路径：主链 + 空行跳过 + 可读段文件全量回收。
+    let events = read_all_audit_events(&main).expect("healthy chain must read");
+    assert_eq!(
+        events.len(),
+        3,
+        "blank line skipped; segment file events included"
+    );
     assert_eq!(events[0].operation, "op1");
     assert_eq!(events[2].operation, "op3");
+
+    // BUG-20261226-047：不可读段（同名目录）= Err，不再静默跳过。
+    std::fs::create_dir_all(dir.path().join("audit_chain_seg1.jsonl")).unwrap();
+    let err = read_all_audit_events(&main).expect_err("unreadable segment must refuse");
+    assert!(err.contains("段读取失败"), "honest diagnosis: {err}");
 }
 
 #[cfg(feature = "security")]
@@ -758,7 +769,7 @@ fn agt_audit_segment_torn_utf8_recovers_events() {
     bytes.push(b'\n');
     std::fs::write(&main, bytes).unwrap();
 
-    let events = read_all_audit_events(&main);
+    let events = read_all_audit_events(&main).expect("torn utf8 line recovers events");
     assert_eq!(events.len(), 2, "撕裂行丢弃、前后事件回收");
     assert_eq!(events[0].operation, "op1");
     assert_eq!(events[1].operation, "op2");
@@ -786,13 +797,33 @@ fn agt_audit_chain_envelope_lines_skipped_in_direct_reader() {
     )
     .unwrap();
 
-    let events = read_all_audit_events(&main);
+    let events = read_all_audit_events(&main).expect("envelope lines skipped; plaintext parsed");
     assert_eq!(
         events.len(),
         1,
         "envelope lines (undecryptable/corrupt) skipped; plaintext parsed"
     );
     assert_eq!(events[0].operation, "plain-op");
+}
+
+/// BUG-20261226-047：不可读段（同名目录）→ chain_verify 诚实 Err
+///（拒绝在残子集上出校验裁决），不再 valid:true 假绿。
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn agt_chain_verify_unreadable_segment_refuses_bug_20261226_047() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = agt_ctx(&dir);
+    let main = audit_chain_path(dir.path().to_str().unwrap());
+    std::fs::create_dir_all(main.parent().unwrap()).unwrap();
+    let e1 = agt_audit_event(&"0".repeat(64), "op1");
+    std::fs::write(&main, format!("{}\n", serde_json::to_string(&e1).unwrap())).unwrap();
+    std::fs::create_dir_all(main.parent().unwrap().join("audit_chain_seg2.jsonl")).unwrap();
+
+    let err = LogsHandler
+        .handle_cmd("chain_verify", Some(serde_json::json!({})), &ctx)
+        .await
+        .unwrap_err();
+    assert!(err.contains("段读取失败"), "honest diagnosis: {err}");
 }
 
 #[cfg(feature = "security")]

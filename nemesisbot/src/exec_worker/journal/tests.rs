@@ -531,3 +531,239 @@ fn open_normalizes_parseable_unterminated_tail_before_appends() {
     );
     assert!(j2.lookup("c-tn-done").is_some());
 }
+
+// ===========================================================================
+// BUG-20261226-034：加载侧有界化。workspace 内 write_file 可直写账本文件
+// （工作区内写默认放行），旧实现 read_to_string 整文件无界入内存 + 意图行
+// 无界积累 = 单行/海量行灌爆子进程内存。修复后：逐行有帽消费，超帽行按
+// 坏行清出；非 UTF-8 行 / 意图洪泛按受损处理（durable=false + 重写清出）；
+// 完成环补字节预算。
+// ===========================================================================
+
+/// 超帽行按坏行清出：形态合法的完成行也不例外（workspace 内可伪造任意
+/// 体积）；帽内好账照常回载；多出的一行不挤占账，不置不可信。
+#[test]
+fn oversized_valid_line_is_dropped_and_purged() {
+    let ws = tempfile::tempdir().unwrap();
+    let good = v2_line("c-big-done", "ok");
+    let path = journal_path(ws.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // 绝对边界（锚线帧闸 MAX_FRAME_BYTES，不随帽值常量浮动）：行体恰 =
+    // 帧闸，盘上加换行即越闸 1 字节 = 最小毒丸行。
+    let overhead = v2_line("c-big-poison", "").len();
+    let poison = v2_line(
+        "c-big-poison",
+        &"x".repeat(nemesis_agent::executor_transport::MAX_FRAME_BYTES - overhead),
+    );
+    assert_eq!(
+        poison.len(),
+        nemesis_agent::executor_transport::MAX_FRAME_BYTES,
+        "行体恰 = 帧闸，盘上加换行即越帽 1 字节"
+    );
+    let mut body = good;
+    body.push('\n');
+    body.push_str(&poison);
+    body.push('\n');
+    std::fs::write(&path, &body).unwrap();
+    drop((body, poison));
+    let mut j = Journal::with_agent_id(ws.path(), "agent-a");
+    assert!(j.lookup("c-big-done").is_some(), "帽内好账必须照常回载");
+    assert_eq!(j.lookup("c-big-poison"), None, "超帽行不得入内存");
+    assert!(
+        j.record_intent("c-big-intent", "exec"),
+        "超帽行不挤占账，不置不可信"
+    );
+    drop(j);
+    // 超帽行已被重写清出盘面，好账保留。
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        raw.len() < 4096,
+        "超帽行必须被清出盘面，实际 {} bytes",
+        raw.len()
+    );
+    assert!(raw.contains("c-big-done"), "好账必须保留: {raw}");
+}
+
+/// 意图洪泛（> 帽条数）= 篡改形态：帽内意图回载、超额不入、账本置不可信、
+/// 重写清出超额行；完成账照常。
+#[test]
+fn intent_flood_caps_and_taints_ledger() {
+    let ws = tempfile::tempdir().unwrap();
+    let path = journal_path(ws.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut body = v2_line("c-flood-done", "ok") + "\n";
+    for i in 0..super::JOURNAL_MAX_INTENTS + 50 {
+        body.push_str(&intent_line(&format!("c-flood-{i}"), "exec"));
+        body.push('\n');
+    }
+    std::fs::write(&path, body).unwrap();
+    let mut j = Journal::with_agent_id(ws.path(), "agent-a");
+    assert!(j.lookup("c-flood-done").is_some(), "完成账照常回载");
+    assert_eq!(
+        j.pending_intent("c-flood-0"),
+        Some("exec"),
+        "帽内意图照常回载"
+    );
+    assert_eq!(
+        j.pending_intent(&format!("c-flood-{}", super::JOURNAL_MAX_INTENTS + 10)),
+        None,
+        "超额意图不得入内存"
+    );
+    assert!(
+        !j.record_intent("c-flood-new", "exec"),
+        "洪泛 = 账本受损，sticky 不可信"
+    );
+    drop(j);
+    // 盘面：超额意图行随重写清出（帽内意图 + 完成账保留）。
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let intent_count = raw
+        .lines()
+        .filter(|l| l.contains(r#""kind":"intent""#))
+        .count();
+    assert!(
+        intent_count <= super::JOURNAL_MAX_INTENTS,
+        "超额意图行必须清出，盘上仍有 {intent_count} 条意图"
+    );
+    assert!(raw.contains("c-flood-done"), "完成账必须保留");
+    assert!(raw.contains("c-flood-0"), "帽内意图必须保留");
+}
+
+/// 帽对齐协议帧闸：线上可交付的最大合法行（盘面含换行恰 = 帧闸，绝对
+/// 边界锚 MAX_FRAME_BYTES 不随帽值常量浮动）不得被判毒。
+#[test]
+fn max_deliverable_line_is_not_poison() {
+    let ws = tempfile::tempdir().unwrap();
+    let path = journal_path(ws.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let gate = nemesis_agent::executor_transport::MAX_FRAME_BYTES;
+    let overhead = v2_line("c-max", "").len();
+    let line = v2_line("c-max", &"x".repeat(gate - 1 - overhead));
+    assert_eq!(line.len(), gate - 1, "行体 = 帧闸-1，加换行恰 = 帧闸");
+    let mut bytes = line.into_bytes();
+    bytes.push(b'\n');
+    std::fs::write(&path, &bytes).unwrap();
+    drop(bytes);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len() as usize,
+        gate,
+        "盘面 = 线帧 + 换行"
+    );
+    let mut j = Journal::with_agent_id(ws.path(), "agent-a");
+    assert!(j.lookup("c-max").is_some(), "帧闸内的合法行必须回载");
+    assert!(
+        j.record_intent("c-max-next", "exec"),
+        "帧闸内的合法行不是受损"
+    );
+    drop(j);
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().len() as usize,
+        gate + intent_line("c-max-next", "exec").len() + 1,
+        "合法行不得被重写清出（盘面只多一条新意图）"
+    );
+}
+
+/// 非 UTF-8 行 = 读不出的账（与旧整读 InvalidData 同裁决：置不可信）；逐行化
+/// 后同文件其余好账不再陪葬，坏字节随重写清出。
+#[test]
+fn non_utf8_line_taints_but_keeps_sibling_accounts() {
+    let ws = tempfile::tempdir().unwrap();
+    let good1 = v2_line("c-u8-1", "a");
+    let good2 = v2_line("c-u8-2", "b");
+    let path = journal_path(ws.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut body = good1.clone().into_bytes();
+    body.push(b'\n');
+    body.extend_from_slice(
+        b"{\"kind\":\"intent\",\"call_id\":\"c-u8-bad\",\"tool\":\"exec\",\xff}\n",
+    );
+    body.extend_from_slice(good2.as_bytes());
+    body.push(b'\n');
+    std::fs::write(&path, &body).unwrap();
+    drop(body);
+    let mut j = Journal::with_agent_id(ws.path(), "agent-a");
+    assert!(j.lookup("c-u8-1").is_some(), "坏行之前的好账必须回载");
+    assert!(j.lookup("c-u8-2").is_some(), "坏行之后的好账必须回载");
+    assert!(
+        !j.record_intent("c-u8-new", "exec"),
+        "非 UTF-8 = 账本不可信"
+    );
+    drop(j);
+    let raw = std::fs::read_to_string(&path).expect("重写后盘面必须是合法 UTF-8");
+    assert!(
+        raw.contains("c-u8-1") && raw.contains("c-u8-2"),
+        "好账必须保留: {raw}"
+    );
+    assert!(!raw.contains("c-u8-bad"), "坏行必须被清出: {raw}");
+}
+
+/// 环形逐出核：条数帽 / 字节预算任一超限逐出最旧；等于预算不逐；最新
+/// 一条不因自身体积被逐出。
+#[test]
+fn evict_overflow_respects_count_and_byte_caps() {
+    let ws = tempfile::tempdir().unwrap();
+    let l1 = v2_line("c-ev-1", "aaaa");
+    let l2 = v2_line("c-ev-2", "bbbb");
+    let l3 = v2_line("c-ev-3", "cccc");
+    let two_lines = l1.len() + l2.len();
+
+    let mut j = Journal::with_agent_id(ws.path(), "agent-a");
+    assert!(j.admit(&l1));
+    j.evict_overflow(usize::MAX, two_lines);
+    assert!(j.lookup("c-ev-1").is_some(), "等于预算不逐出");
+    assert!(j.admit(&l2));
+    assert_eq!(j.ring_bytes(), two_lines);
+    assert!(j.admit(&l3));
+    j.evict_overflow(usize::MAX, two_lines);
+    assert_eq!(j.lookup("c-ev-1"), None, "超预算最旧出环");
+    assert!(j.lookup("c-ev-2").is_some());
+    assert!(j.lookup("c-ev-3").is_some());
+
+    // 条数帽：与字节预算同一逐出路径。
+    j.evict_overflow(1, usize::MAX);
+    assert_eq!(j.lookup("c-ev-2"), None);
+    assert!(j.lookup("c-ev-3").is_some());
+
+    // 最新一条体积超预算仍驻环。
+    j.evict_overflow(usize::MAX, 1);
+    assert!(j.lookup("c-ev-3").is_some(), "最新一条不得因自身体积出环");
+}
+
+/// 完成环字节预算端到端：超预算逐出最旧、盘面同步裁剪、属正常裁剪不置
+/// 不可信；重开后保留集稳定。
+#[test]
+fn ring_byte_budget_evicts_oldest_beyond_budget() {
+    use std::io::Write;
+    let ws = tempfile::tempdir().unwrap();
+    let path = journal_path(ws.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // 6 × 12MiB = 72MiB > 64MiB 预算；条数远低于 512（条数帽不触发的形态）。
+    let chunk = 12 * 1024 * 1024;
+    let mut f = std::fs::File::create(&path).unwrap();
+    for i in 0..6 {
+        writeln!(
+            f,
+            "{}",
+            v2_line(&format!("c-bytes-{i}"), &"x".repeat(chunk))
+        )
+        .unwrap();
+    }
+    drop(f);
+    let mut j = Journal::with_agent_id(ws.path(), "agent-a");
+    assert_eq!(j.lookup("c-bytes-0"), None, "超预算最旧一条必须被逐出");
+    for i in 1..6 {
+        assert!(
+            j.lookup(&format!("c-bytes-{i}")).is_some(),
+            "预算内保留集必须在场: {i}"
+        );
+    }
+    assert!(j.record_intent("c-bytes-new", "exec"), "预算裁剪不是受损");
+    drop(j);
+    let on_disk = std::fs::metadata(&path).unwrap().len() as usize;
+    assert!(
+        on_disk <= super::JOURNAL_RING_MAX_BYTES + chunk,
+        "盘面必须同步裁剪，实际 {on_disk} bytes"
+    );
+    let j2 = Journal::with_agent_id(ws.path(), "agent-a");
+    assert!(j2.lookup("c-bytes-1").is_some(), "重开后保留集稳定");
+    assert!(j2.lookup("c-bytes-5").is_some());
+}

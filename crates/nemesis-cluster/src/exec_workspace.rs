@@ -344,7 +344,7 @@ fn diff_tree(
     let mut skipped = Vec::new();
     let mut current: Vec<TransferFileEntry> = {
         let mut out = Vec::new();
-        diff_walk(exec_dir, exec_dir, &mut out, &mut skipped);
+        diff_walk(exec_dir, exec_dir, &mut out, &mut skipped)?;
         out.into_iter()
             .filter(|f| f.path != BASELINE_SIDECAR_NAME && !is_build_artifact(&f.path))
             .collect()
@@ -401,32 +401,66 @@ fn diff_tree(
     Ok((upserts, contents, deletions, skipped))
 }
 
-/// 工作副本容错收集（BUG- 韧性修复）。与
-/// `transfer::collect_dir_files` 同规则（`/` 相对路径、字典序、噪声目录/文件
-/// 排除、符号链接跳过），差异三点：
+/// 工作副本容错收集。与 `transfer::collect_dir_files` 同规则（`/` 相对
+/// 路径、字典序、噪声目录/文件排除、符号链接跳过），差异三点：
 /// 1. `_debug/` 整树**在下降时剪枝**——调试产物本就双向排除（不哈希不收
 ///    集），其中浏览器 profile 等活文件正是锁停摆源头；
 /// 2. 单文件读失败（Windows 共享冲突 os error 32/33 等）= 跳过 + 记入
-///    skipped，不废整个变更集；
-/// 3. 子目录枚举失败 = 跳过该子树 + 记入 skipped。
-///
-/// 收集失败不构成错误，跳过清单随变更集 manifest 申报 master。
-fn diff_walk(root: &Path, dir: &Path, out: &mut Vec<TransferFileEntry>, skipped: &mut Vec<String>) {
+///    skipped，不废整个变更集（哈希失败只影响该文件自身，不影响清单
+///    完整性）；
+/// 3. 枚举可信面（BUG-20261226-011，BUG-20261223-045 同族纪律）：**逐条目
+///    Err 与非 NotFound 目录打开失败 = Err 上抛拒绝收集**。变更集收集是
+///    载荷选样面，残缺清单照常成档 = 截断清单把仍在场的基线文件申报成
+///    deletions（master 三方合并会删掉项目里仍在场的文件）、把新增/修改
+///    文件静默漏出变更集——deletions 推导不消费 skipped，旧「打开失败 =
+///    skipped 申报」对假删除 hazard 不免疫。NotFound 分两义：子目录 =
+///    工作副本运行中被真删（合法缺席，其基线文件按删除申报语义正确）；
+///    根目录 = sidecar 检查后工作副本整体消失（现场不一致），照旧成档
+///    会把全部基线文件申报成假删除，同罪上抛。失败 = finish_task_exec
+///    整体 Err 保留现场，周期残留清扫原样重收集。回归锁经故障拼接注入
+///    （std ReadDir 两平台均无真 OS 确定性中途失败触发形态）。
+fn diff_walk(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<TransferFileEntry>,
+    skipped: &mut Vec<String>,
+) -> Result<(), String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && dir != root => {
+            let rel = dir
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| dir.display().to_string());
+            skipped.push(format!("{rel}/（目录已消失，按合法缺席跳过）"));
+            return Ok(());
+        }
         Err(e) => {
-            let rel = if dir == root {
-                "_root_".to_string()
-            } else {
-                dir.strip_prefix(root)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_else(|_| dir.display().to_string())
-            };
-            skipped.push(format!("{rel}/（目录枚举失败: {e}）"));
-            return;
+            return Err(format!(
+                "目录枚举失败 {}：{e}——清单不可信，变更集收集诚实失败",
+                dir.display()
+            ));
         }
     };
-    for entry in entries.flatten() {
+    diff_walk_in(entries, root, dir, out, skipped)
+}
+
+/// 条目流注入核（供故障拼接回归锁；下钻仍走真实 [`diff_walk`]）。逐条目
+/// Err = Err 上抛拒绝收集，不产半档清单。
+fn diff_walk_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<TransferFileEntry>,
+    skipped: &mut Vec<String>,
+) -> Result<(), String> {
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "目录枚举中断 {}：{e}——清单不可信，变更集收集诚实失败",
+                dir.display()
+            )
+        })?;
         let path = entry.path();
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
@@ -457,7 +491,7 @@ fn diff_walk(root: &Path, dir: &Path, out: &mut Vec<TransferFileEntry>, skipped:
             if is_debug_artifact(&normalized) || crate::transfer::is_noise_dir(&normalized) {
                 continue;
             }
-            diff_walk(root, &path, out, skipped);
+            diff_walk(root, &path, out, skipped)?;
         } else if meta.is_file() {
             if crate::transfer::is_noise_file(&normalized) {
                 continue;
@@ -474,6 +508,7 @@ fn diff_walk(root: &Path, dir: &Path, out: &mut Vec<TransferFileEntry>, skipped:
             }
         }
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

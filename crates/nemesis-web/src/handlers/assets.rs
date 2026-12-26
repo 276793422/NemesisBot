@@ -50,9 +50,17 @@ pub fn build_inventory(
     let models = home
         .and_then(|h| crate::handlers::config::load_config(h).ok())
         .map(|cfg| {
-            // 默认模型权威 = agents.defaults.llm（models.list 同源口径；
-            // 空 = 无显式默认，全部 false——不沿用位置默认假装有）。
-            let default_llm = cfg.agents.defaults.llm.clone();
+            // 默认模型权威 = agents.defaults.llm；归属判定消费 ref_owner
+            // 单一实现（BUG-20261226-026：内联双等谓词是第二套判定——别名
+            // 形态漏标、复制体共享模型串双标）。空 ref → None → 全 false
+            // （本面刻意不沿用位置默认假装有）。
+            let pairs: Vec<(String, String)> = cfg
+                .model_list
+                .iter()
+                .map(|m| (m.model_name.clone(), m.model.clone()))
+                .collect();
+            let default_owner =
+                crate::handlers::models::ref_owner(&pairs, &cfg.agents.defaults.llm);
             cfg.model_list
                 .iter()
                 .map(|m| {
@@ -64,8 +72,7 @@ pub fn build_inventory(
                         "protocol": m.protocol,
                         "role": m.role,
                         "reasoning_effort": m.reasoning_effort,
-                        "default": !default_llm.is_empty()
-                            && (m.model_name == default_llm || m.model == default_llm),
+                        "default": default_owner.as_deref() == Some(m.model_name.as_str()),
                         "model_tier": m.extra.get("model_tier").cloned().unwrap_or(Value::Null),
                         "vision": m.extra.get("vision").cloned().unwrap_or(Value::Null),
                     })

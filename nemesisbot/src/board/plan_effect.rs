@@ -768,6 +768,13 @@ pub async fn execute_plan_chain(
     // 停车面总监前置（批 4）需要共享 Arc 句柄——本链内退避等待仍用裸引用。
     let estop_state: Option<&nemesis_agent::estop::EstopState> = estop.map(|e| e.as_ref());
     let started = std::time::Instant::now();
+    // BUG-20261225-024：发起闸——父单已终态（人工取消/验收）不发起拆解；
+    // 重拆/恢复重拉同样命中，先行回读才不会对着终态父单发「已开始拆解」。
+    if let Ok(live) = store.get_issue(issue.id)
+        && live.status.is_terminal()
+    {
+        return Err(format!("父单已终态（{}），不发起拆解", live.status));
+    }
     // 项目编排流程闸（2026-12-11 编排框架批1 ②）：在封存闸之前——流程闸
     // （项目环节没到）先于一切副作用，封存闸写中断档案、规格闸挂卡/蒸馏，
     // 环节没到就都不该发生。等人时提前返回 waiting_human 载荷（拆解评论
@@ -1401,6 +1408,38 @@ pub async fn execute_plan_chain(
         );
         return Ok(serde_json::json!({
             "status": "superseded",
+            "plan_id": plan_id,
+            "issue_id": issue.id,
+        }));
+    }
+    // BUG-20261225-024：执行闸——LLM 窗口内父单可能已终态（人工取消/验收
+    // 落定），回读现态整链放弃：不写 AC、不发「拆解完成」、不落预览、不
+    // confirm；读失败按快照继续（确认端 confirm_plan_core 还有终态闸）。
+    if let Ok(live) = store.get_issue(issue.id)
+        && live.status.is_terminal()
+    {
+        if let Err(ce) = store.add_comment(NewComment {
+            issue_id: issue.id,
+            author: Actor::system("board"),
+            content: format!(
+                "🧩 拆解作废：父单在本单拆解期间已终态（{}），计划未落库、未发车",
+                live.status
+            ),
+            parent_id: None,
+            ctype: CommentType::System,
+        }) {
+            tracing::warn!(
+                "[Board] 系统评论落库失败 issue={}：{ce}（流程照常，人工可见性受损）",
+                issue.id
+            );
+        }
+        tracing::info!(
+            "[Board] plan chain 拆解作废（父单已终态 {}）issue={} plan={plan_id}",
+            live.status,
+            issue.id
+        );
+        return Ok(serde_json::json!({
+            "status": "parent_settled",
             "plan_id": plan_id,
             "issue_id": issue.id,
         }));

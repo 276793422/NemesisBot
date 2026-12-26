@@ -181,6 +181,9 @@ pub async fn run(
             ));
             let shared = Arc::new(crate::agent_factory::SharedResources {
                 home: home.clone(),
+                // bot 资产锚定根（BUG-20261226-027）：跟随 workspace（空值
+                // fallback 等价，形态对齐显式风格）。
+                asset_workspace: workspace_dir.clone(),
                 workspace: workspace_dir,
                 config_store: Arc::new(nemesis_config::ConfigStore::from_config(
                     cfg.clone(),

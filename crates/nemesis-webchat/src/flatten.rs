@@ -100,7 +100,8 @@ fn check_len(prompt: String, max_chars: usize) -> Result<String, FlattenError> {
 }
 
 /// OpenAI content 字段 → 纯文本（string 直取；parts 数组拼接 text part，
-/// image_url part 注记忽略——webchat 通道 v1 不支持图像上行，诚实可见）。
+/// image_url part 注记忽略——webchat 通道 v1 不支持图像上行；未知类型/
+/// 缺 type/文本段缺 text 字段同样注记忽略——诚实可见，不静默丢）。
 pub fn content_to_text(content: &serde_json::Value) -> String {
     match content {
         serde_json::Value::String(s) => s.clone(),
@@ -114,12 +115,18 @@ pub fn content_to_text(content: &serde_json::Value) -> String {
                                 out.push('\n');
                             }
                             out.push_str(t);
+                        } else {
+                            out.push_str("\n[文本段缺 text 字段已忽略]");
                         }
                     }
                     Some("image_url") => {
                         out.push_str("\n[图片已忽略：webchat 通道不支持图像输入]");
                     }
-                    _ => {}
+                    // BUG-20261226-036：未知内容段注记可见，不静默丢。
+                    Some(other) => out.push_str(&format!(
+                        "\n[未支持的内容段 {other} 已忽略：webchat 通道仅支持文本输入]"
+                    )),
+                    None => out.push_str("\n[内容段缺 type 字段已忽略]"),
                 }
             }
             out

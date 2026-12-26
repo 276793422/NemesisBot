@@ -138,6 +138,17 @@ pub fn build_cluster_agent_loop(
     // 进 loop——dashboard 热切默认模型后（含 NullProvider 配好 key 恢复），
     // 同一 loop 经槽委派立即用新默认，无需重启。这正是 09-22 集群事故
     // （切模型后节点仍报「启动时装配失败」）的根修点。
+    // BUG-20261226-046：进 wrapper 前先包 fallback_to 链——跟随 wrapper
+    // 槽空时（启动不写槽，唯一写点 = 运行期 set_default）回落捕获
+    // provider，捕获态裸奔 = 从未热切的 gateway 上条目声明的链静默缺失
+    // （主 loop / 项目 loop 均包链，同族面）。023 横扫「继承链 ✓」只对
+    // 槽已写形态成立，漏看捕获降级臂。
+    let provider = crate::agent_factory::wrap_fallback_chain(
+        &cfg,
+        &model_name,
+        &shared.workspace_dir(),
+        provider,
+    );
     let provider_arc: Arc<dyn nemesis_providers::router::LLMProvider> =
         nemesis_providers::default_slot::default_following(
             provider,

@@ -592,6 +592,435 @@ fn execute_cancels_modifies_adds_and_writes_diff() {
     );
 }
 
+/// 回归锁（BUG-20261225-023）：同一计划内对同一子单的重复 cancel/modify
+/// 动作按子单幂等——取消通知评论恰 1 条、差异评论不出现自相矛盾的
+/// 「取消落状态失败」、修改段不重复列同一编号。
+#[test]
+fn execute_duplicate_actions_on_same_child_are_idempotent() {
+    let (deps, _dir) = replan_deps("exec-dup-actions");
+    let creator = Actor::admin("user-1");
+    let root = mk_issue(&deps.store, "根单", None, &creator);
+    let child_a = mk_issue(&deps.store, "被取消子单", Some(root.id), &creator);
+    let child_b = mk_issue(&deps.store, "被改子单", Some(root.id), &creator);
+    let children = vec![child_a.clone(), child_b.clone()];
+    let out = ReplanOutput {
+        actions: vec![
+            action(ReplanOp::Cancel, &child_a.number),
+            action(ReplanOp::Cancel, &child_a.number),
+            ReplanAction {
+                op: Some(ReplanOp::Modify),
+                number: child_b.number.clone(),
+                title: "改后的标题".to_string(),
+                evidence: "e".to_string(),
+                ..Default::default()
+            },
+            ReplanAction {
+                op: Some(ReplanOp::Modify),
+                number: child_b.number.clone(),
+                description: "补充说明".to_string(),
+                evidence: "e".to_string(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let cfg = nemesis_config::BoardReplanConfig {
+        allow_cancel_active: true,
+        ..Default::default()
+    };
+    autonomous_execute(&deps, &root, &children, &out, 1, "capability_fail", &cfg)
+        .expect("执行链应闭环");
+
+    assert_eq!(
+        deps.store.get_issue(child_a.id).unwrap().status,
+        IssueStatus::Cancelled,
+        "子单应被取消"
+    );
+    let child_a_comments = deps.store.list_comments(child_a.id).unwrap();
+    let notices: Vec<&str> = child_a_comments
+        .iter()
+        .filter(|c| c.content.contains("重规划取消"))
+        .map(|c| c.content.as_str())
+        .collect();
+    assert_eq!(
+        notices.len(),
+        1,
+        "同一子单的取消通知评论应恰 1 条：{notices:?}"
+    );
+    // 通知评论恒为事实：接在状态机自带的 status_change 评论之后（转移
+    // 成功才落盘）。
+    let status_idx = child_a_comments
+        .iter()
+        .position(|c| c.ctype == CommentType::StatusChange && c.content.ends_with("cancelled"))
+        .expect("取消应留 status_change 评论");
+    let notice_idx = child_a_comments
+        .iter()
+        .position(|c| c.content.contains("重规划取消"))
+        .expect("应留取消通知评论");
+    assert!(
+        notice_idx > status_idx,
+        "取消通知评论应在 status_change 之后（转移成功才落盘）：{:?}",
+        child_a_comments
+            .iter()
+            .map(|c| c.content.as_str())
+            .collect::<Vec<_>>()
+    );
+    // 重复 modify 各自字段都落库（合并语义），不被去重吞掉。
+    let live_b = deps.store.get_issue(child_b.id).unwrap();
+    assert_eq!(live_b.title, "改后的标题");
+    assert_eq!(live_b.description, "补充说明");
+    let diff = deps
+        .store
+        .list_comments(root.id)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.content.contains("重规划执行差异"))
+        .expect("应落执行差异评论");
+    assert!(
+        !diff.content.contains("取消落状态失败"),
+        "重复 cancel 不得记成取消失败（差异评论自相矛盾）：{}",
+        diff.content
+    );
+    assert_eq!(
+        diff.content.matches("- 修改：").count(),
+        1,
+        "修改段应恰 1 行：{}",
+        diff.content
+    );
+    assert!(
+        !diff
+            .content
+            .contains(&format!("{}、{}", child_b.number, child_b.number)),
+        "修改段不应重复列同一编号：{}",
+        diff.content
+    );
+}
+
+/// 回归锁（BUG-20261225-023）：`children` 是起草前快照——起草窗口内子单
+/// 已落终态（交付完成）时，执行臂按库内现态判终态：不落取消通知评论、
+/// 按「已终态」跳过记账（提示词纪律 1「已 done 的子单一律不触碰」）。
+#[test]
+fn execute_cancel_reads_live_status_not_stale_snapshot() {
+    let (deps, _dir) = replan_deps("exec-stale-snapshot");
+    let creator = Actor::admin("user-1");
+    let root = mk_issue(&deps.store, "根单", None, &creator);
+    let child = mk_issue(&deps.store, "起草时在途子单", Some(root.id), &creator);
+    let children = vec![child.clone()]; // 起草前快照：Backlog
+    // 模拟起草窗口（分钟级 LLM）内子单交付完成。
+    deps.store
+        .transition_issue(child.id, IssueStatus::Done, &Actor::system("board"))
+        .unwrap();
+    let out = ReplanOutput {
+        actions: vec![action(ReplanOp::Cancel, &child.number)],
+        ..Default::default()
+    };
+    let cfg = nemesis_config::BoardReplanConfig {
+        allow_cancel_active: true,
+        ..Default::default()
+    };
+    autonomous_execute(&deps, &root, &children, &out, 1, "capability_fail", &cfg)
+        .expect("执行链应闭环");
+
+    assert_eq!(
+        deps.store.get_issue(child.id).unwrap().status,
+        IssueStatus::Done,
+        "已 done 子单不得被取消"
+    );
+    let child_comments = deps.store.list_comments(child.id).unwrap();
+    let notices: Vec<&str> = child_comments
+        .iter()
+        .filter(|c| c.content.contains("重规划取消"))
+        .map(|c| c.content.as_str())
+        .collect();
+    assert!(
+        notices.is_empty(),
+        "已终态子单不得留「重规划取消」通知评论（未取消却声称取消）：{notices:?}"
+    );
+    let diff = deps
+        .store
+        .list_comments(root.id)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.content.contains("重规划执行差异"))
+        .expect("应落执行差异评论");
+    assert!(
+        diff.content
+            .contains(&format!("{}（已终态 done）", child.number)),
+        "快照过期应按已终态跳过记账：{}",
+        diff.content
+    );
+    assert!(
+        !diff.content.contains("取消落状态失败"),
+        "预期内的终态跳过不得记成失败：{}",
+        diff.content
+    );
+}
+
+/// 回归锁（BUG-20261225-023）：策略闸同样吃起草前快照——起草窗口内
+/// 子单已交付完成时，缺省配置（allow_cancel_active=false）下取消动作
+/// 按现态终态豁免，不得把整份计划（含合法的 add）拦成 🛑 停车。
+#[test]
+fn execute_gate_b_reads_live_status_not_stale_snapshot() {
+    let (deps, _dir) = replan_deps("exec-gate-stale-snapshot");
+    let creator = Actor::admin("user-1");
+    let root = mk_issue(&deps.store, "根单", None, &creator);
+    let child = mk_issue(&deps.store, "起草时在途子单", Some(root.id), &creator);
+    deps.store
+        .transition_issue(child.id, IssueStatus::InProgress, &Actor::system("board"))
+        .unwrap();
+    let children = vec![deps.store.get_issue(child.id).unwrap()]; // 快照：in_progress
+    // 模拟起草窗口（分钟级 LLM）内子单交付完成。
+    deps.store
+        .transition_issue(child.id, IssueStatus::Done, &Actor::system("board"))
+        .unwrap();
+    let out = ReplanOutput {
+        actions: vec![
+            action(ReplanOp::Cancel, &child.number),
+            ReplanAction {
+                op: Some(ReplanOp::Add),
+                title: "补救子单".to_string(),
+                acceptance_criteria: "- [DONE] 补上".to_string(),
+                evidence: "unknown: 依赖版本未定".to_string(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    // 缺省配置：allow_cancel_active=false。
+    let cfg = nemesis_config::BoardReplanConfig::default();
+    autonomous_execute(&deps, &root, &children, &out, 1, "sweep_freeze", &cfg)
+        .expect("执行链应闭环");
+
+    // 不落 🛑 停车评论；合法 add 照常执行。
+    let comments = deps.store.list_comments(root.id).unwrap();
+    assert!(
+        !comments
+            .iter()
+            .any(|c| c.content.starts_with(BLOCKED_COMMENT_PREFIX)),
+        "已终态子单的取消应按闸 B 终态豁免，不得拦停整份计划：{:?}",
+        comments
+            .iter()
+            .map(|c| c.content.as_str())
+            .collect::<Vec<_>>()
+    );
+    let kids = deps.store.list_children(root.id).unwrap();
+    assert!(
+        kids.iter().any(|k| k.title == "补救子单"),
+        "快照过期误判不得吞掉合法新增动作：{:?}",
+        kids.iter().map(|k| &k.title).collect::<Vec<_>>()
+    );
+    let diff = comments
+        .iter()
+        .find(|c| c.content.contains("重规划执行差异"))
+        .expect("应落执行差异评论");
+    assert!(
+        diff.content
+            .contains(&format!("{}（已终态 done）", child.number)),
+        "取消应按已终态跳过记账：{}",
+        diff.content
+    );
+}
+
+/// 回归锁（BUG-20261225-023）：modify 同样按现态不触碰终态子单（提示词
+/// 纪律 1「已 done 的子单一律不触碰」的执行体兜底——`update_issue` 自身
+/// 无终态闸）：起草窗口内已交付完成的子单，标题/验收标准不被自治重规划
+/// 改写，差异评论按「已终态」跳过记账。
+#[test]
+fn execute_modify_skips_terminal_child() {
+    let (deps, _dir) = replan_deps("exec-modify-terminal");
+    let creator = Actor::admin("user-1");
+    let root = mk_issue(&deps.store, "根单", None, &creator);
+    let child = mk_issue(&deps.store, "在途子单", Some(root.id), &creator);
+    deps.store
+        .transition_issue(child.id, IssueStatus::InProgress, &Actor::system("board"))
+        .unwrap();
+    let children = vec![deps.store.get_issue(child.id).unwrap()]; // 快照：in_progress
+    // 模拟起草窗口（分钟级 LLM）内子单交付完成。
+    deps.store
+        .transition_issue(child.id, IssueStatus::Done, &Actor::system("board"))
+        .unwrap();
+    let out = ReplanOutput {
+        actions: vec![ReplanAction {
+            op: Some(ReplanOp::Modify),
+            number: child.number.clone(),
+            title: "被改写的标题".to_string(),
+            acceptance_criteria: "- [DONE] 事后追加的标准".to_string(),
+            evidence: "e".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let cfg = nemesis_config::BoardReplanConfig::default();
+    autonomous_execute(&deps, &root, &children, &out, 1, "sweep_freeze", &cfg)
+        .expect("执行链应闭环");
+
+    let live = deps.store.get_issue(child.id).unwrap();
+    assert_eq!(
+        live.title, "在途子单",
+        "已 done 子单标题不得被自治重规划改写"
+    );
+    assert_ne!(
+        live.acceptance_criteria.as_deref(),
+        Some("- [DONE] 事后追加的标准"),
+        "已 done 子单验收标准不得被自治重规划改写"
+    );
+    let diff = deps
+        .store
+        .list_comments(root.id)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.content.contains("重规划执行差异"))
+        .expect("应落执行差异评论");
+    assert!(
+        diff.content
+            .contains(&format!("{}（已终态 done，不修改）", child.number)),
+        "终态子单的修改应按已终态跳过记账：{}",
+        diff.content
+    );
+    assert!(
+        !diff.content.contains("- 修改："),
+        "终态子单不得计入修改段：{}",
+        diff.content
+    );
+}
+
+/// 回归锁（BUG-20261225-023）：根单同样是起草前快照——起草窗口内根单已
+/// 落终态（人工取消 / 验收通过）时计划前提失效：不取消子单、不新增发车，
+/// 差异评论诚实记「根单已终态，计划未执行」。
+#[test]
+fn execute_skips_when_root_settled_after_snapshot() {
+    for (name, status) in [
+        ("cancelled", IssueStatus::Cancelled),
+        ("done", IssueStatus::Done),
+    ] {
+        let (deps, _dir) = replan_deps(&format!("exec-root-terminal-{name}"));
+        let creator = Actor::admin("user-1");
+        let root = mk_issue(&deps.store, "根单", None, &creator);
+        let child = mk_issue(&deps.store, "在途子单", Some(root.id), &creator);
+        let children = vec![child.clone()];
+        // 模拟起草窗口（分钟级 LLM）内根单落终态。
+        deps.store
+            .transition_issue(root.id, status, &Actor::system("board"))
+            .unwrap();
+        let out = ReplanOutput {
+            actions: vec![
+                action(ReplanOp::Cancel, &child.number),
+                ReplanAction {
+                    op: Some(ReplanOp::Add),
+                    title: "补救子单".to_string(),
+                    acceptance_criteria: "- [DONE] 补上".to_string(),
+                    evidence: "unknown: 依赖版本未定".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let cfg = nemesis_config::BoardReplanConfig {
+            allow_cancel_active: true,
+            ..Default::default()
+        };
+        autonomous_execute(&deps, &root, &children, &out, 1, "sweep_freeze", &cfg)
+            .expect("执行链应闭环");
+
+        assert_eq!(
+            deps.store.get_issue(child.id).unwrap().status,
+            IssueStatus::Backlog,
+            "根单已终态（{name}）时不得取消子单"
+        );
+        assert!(
+            !deps
+                .store
+                .list_comments(child.id)
+                .unwrap()
+                .iter()
+                .any(|c| c.content.contains("重规划取消")),
+            "根单已终态（{name}）时子单不得留取消通知评论"
+        );
+        let kids = deps.store.list_children(root.id).unwrap();
+        assert_eq!(
+            kids.len(),
+            1,
+            "根单已终态（{name}）时不得新增子单：{:?}",
+            kids.iter().map(|k| &k.title).collect::<Vec<_>>()
+        );
+        let comments = deps.store.list_comments(root.id).unwrap();
+        let diff = comments
+            .iter()
+            .find(|c| c.content.contains("重规划执行差异"))
+            .expect("应落执行差异评论");
+        assert!(
+            diff.content
+                .contains(&format!("根单已终态 {name}（起草期间落定），计划未执行")),
+            "差异评论应诚实记根单已终态未执行：{}",
+            diff.content
+        );
+        assert!(
+            !diff.content.contains("- 取消：") && !diff.content.contains("- 新增子单"),
+            "根单已终态时差异评论不得声称已取消/已新增：{}",
+            diff.content
+        );
+    }
+}
+
+/// 回归锁（BUG-20261225-023）：起草窗口内子单已移出本单（改挂他树）时，
+/// 作用域按现态收窄——闸 C 按「不在直接子单集合（他树）」拒绝整份计划
+/// （宁可停不可闯），不对已移出的子单执行取消。
+#[test]
+fn execute_scope_shrinks_for_child_moved_out_after_snapshot() {
+    let (deps, _dir) = replan_deps("exec-child-moved-out");
+    let creator = Actor::admin("user-1");
+    let root = mk_issue(&deps.store, "根单", None, &creator);
+    let other_root = mk_issue(&deps.store, "他树根单", None, &creator);
+    let child = mk_issue(&deps.store, "被移出的子单", Some(root.id), &creator);
+    let children = vec![child.clone()];
+    // 模拟起草窗口内子单改挂他树。
+    deps.store
+        .update_issue(
+            child.id,
+            &nemesis_board::IssuePatch {
+                parent_issue_id: Some(other_root.id),
+                ..Default::default()
+            },
+            &Actor::system("board"),
+        )
+        .unwrap();
+    let out = ReplanOutput {
+        actions: vec![action(ReplanOp::Cancel, &child.number)],
+        ..Default::default()
+    };
+    let cfg = nemesis_config::BoardReplanConfig {
+        allow_cancel_active: true,
+        ..Default::default()
+    };
+    autonomous_execute(&deps, &root, &children, &out, 1, "sweep_freeze", &cfg)
+        .expect("执行链应闭环");
+
+    assert_eq!(
+        deps.store.get_issue(child.id).unwrap().status,
+        IssueStatus::Backlog,
+        "已移出本单的子单不得被取消"
+    );
+    assert!(
+        !deps
+            .store
+            .list_comments(child.id)
+            .unwrap()
+            .iter()
+            .any(|c| c.content.contains("重规划取消")),
+        "已移出本单的子单不得留取消通知评论"
+    );
+    let comments = deps.store.list_comments(root.id).unwrap();
+    let blocked = comments
+        .iter()
+        .find(|c| c.content.starts_with(BLOCKED_COMMENT_PREFIX))
+        .expect("移出本单的子单应按闸 C 拒绝（作用域按现态收窄）");
+    assert!(
+        blocked.content.contains("闸 C") && blocked.content.contains(&child.number),
+        "拦截评论应指明闸 C 与涉事编号：{}",
+        blocked.content
+    );
+}
+
 // ---------- 触发点④ 候选扫描（sweep_unknown_block_candidates）----------
 
 /// 在指定子单上落一条未裁决 unknown 批评论（system + `unknown: ` 行）。

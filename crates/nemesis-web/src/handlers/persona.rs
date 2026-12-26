@@ -2113,6 +2113,28 @@ pub fn ensure_persona_store(workspace: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// BUG-20261226-025：返回 personas/ 下与 name 大小写不敏感匹配的盘上
+/// 目录真名（Windows 目录解析大小写折叠，用户拼写可与盘上拼写分叉）。
+/// 读目录失败或无匹配时回落原名（best-effort 归一，不改变既有失败语义）。
+fn canonical_persona_dir_name(workspace: &str, name: &str) -> String {
+    let dir = match resolve_path(workspace, "personas") {
+        Ok(p) => p,
+        Err(_) => return name.to_string(),
+    };
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(_) => return name.to_string(),
+    };
+    for entry in entries.flatten() {
+        if let Some(n) = entry.file_name().to_str()
+            && n.eq_ignore_ascii_case(name)
+        {
+            return n.to_string();
+        }
+    }
+    name.to_string()
+}
+
 /// 人格激活完整生命周期（web activate/restore 与 CLI activate/remove 共享
 /// 的统一定义）：归档当前人格 → 清理 workspace 根 → 恢复目标人格 →
 /// 原子写激活标记。
@@ -2123,6 +2145,12 @@ pub fn activate_persona_workspace(workspace: &str, name: &str) -> Result<(), Str
     if !target_dir.exists() {
         return Err(format!("persona '{}' not found", name));
     }
+    // BUG-20261226-025：激活名归一到盘上目录真名（漏斗本体——web/CLI
+    // activate 共用本函数）。Windows 目录解析大小写折叠，用户传 "CUSTOM"
+    // 命中 personas/custom；标记若存用户原拼写，cmd_list 的
+    // dir_name == active 精确比对会把实际激活人格显示成未激活
+    // （069/093/file-save 同族第四案：激活写侧漏归一）。
+    let canonical = canonical_persona_dir_name(workspace, name);
 
     let read_active = || -> Result<String, String> {
         let path = resolve_path(workspace, "personas/_active.json")?;
@@ -2138,7 +2166,9 @@ pub fn activate_persona_workspace(workspace: &str, name: &str) -> Result<(), Str
 
     // Step 1: Archive current persona data
     let current = read_active()?;
-    if current != name {
+    // BUG-20261226-025：归档跳过同走 ASCII 大小写不敏感口径——存量
+    // 旧标记（如 "CUSTOM"）激活盘上真名 "custom" 时不得重复归档。
+    if !current.eq_ignore_ascii_case(&canonical) {
         let archive_dir = resolve_path(workspace, &format!("personas/{}", current))?;
         std::fs::create_dir_all(&archive_dir)
             .map_err(|e| format!("failed to create archive dir: {}", e))?;
@@ -2271,7 +2301,9 @@ pub fn activate_persona_workspace(workspace: &str, name: &str) -> Result<(), Str
     }
 
     let path = resolve_path(workspace, "personas/_active.json")?;
-    let v = serde_json::json!({"name": name});
+    // BUG-20261226-025：标记写盘上目录真名（非用户原拼写），保证
+    // cmd_list 的 dir_name == active 比对口径一致。
+    let v = serde_json::json!({"name": canonical});
     let s = serde_json::to_string_pretty(&v).map_err(|e| format!("serialize error: {}", e))?;
     // 统一原子写入（人格激活状态）。
     nemesis_utils::write_file_atomic(&path.to_string_lossy(), s.as_bytes(), 0o600)
@@ -2682,7 +2714,10 @@ impl PersonaHandler {
                 Err(_) => continue,
             };
 
-            let is_active = dir_name == active;
+            // BUG-20261226-025 读侧防御：存量旧标记可能是非归一拼写
+            // （修复前写入的用户原拼写），列表激活判定走 ASCII 大小写
+            // 不敏感口径，旧工作区无需迁移即可正确显示。
+            let is_active = dir_name.eq_ignore_ascii_case(&active);
             let is_default = dir_name == "default";
 
             let mut files = Vec::new();

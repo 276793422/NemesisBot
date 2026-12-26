@@ -3736,7 +3736,8 @@ async fn u10_guard_denies_jsonl_name_traversal() {
         allowed: root.clone(),
     }));
 
-    // 同 persist_execution 的拼接逻辑：name 未 sanitize，`..` 能拼出逃逸路径。
+    // 合成未消毒路径直接验守卫兜底判定（persist_execution 本体已带
+    // sanitize_workflow_filename——BUG-20261112-103，此处是第二层闸）。
     let escape_path = root.join("../escape_1.jsonl");
     let denied = engine.guard_engine_write(&escape_path);
     assert!(denied.is_err(), "traversal path must be denied");
@@ -3757,6 +3758,35 @@ async fn u10_no_world_writes_unchanged() {
         .persist_workflow(wf)
         .expect("no world attached → old behavior, no guard");
     assert!(root.join("legacy_behavior.yaml").exists());
+}
+
+/// 删除守卫家族一致（BUG-20261226-012）：defs_dir 配到世界根外且 yaml 主
+/// 文件缺席时，.yml/.json 变体臂此前裸删（守卫只罩 yaml 主臂）——修后
+/// 变体臂同守卫拒，盘面文件不得消失。
+#[tokio::test]
+async fn u10_guard_denies_out_of_root_delete_variants() {
+    let in_root = temp_root("allowed_del");
+    let out_root = temp_root("outside_del");
+    let engine = WorkflowEngine::new();
+    engine.set_workflow_defs_dir(out_root.clone());
+    engine.set_execution_world(std::sync::Arc::new(NarrowWorld { allowed: in_root }));
+
+    // 只有 .yml/.json 变体在场（yaml 缺席 → 主臂守卫不触发，直达变体臂）。
+    let wf = make_workflow("variant_wf", vec![make_node("n1", "delay", vec![])]);
+    let yml_path = out_root.join("variant_wf.yml");
+    std::fs::write(&yml_path, serde_yaml::to_string(&wf).unwrap()).unwrap();
+    let json_path = out_root.join("variant_wf.json");
+    std::fs::write(&json_path, serde_json::to_string(&wf).unwrap()).unwrap();
+
+    let err = engine
+        .delete_workflow_file("variant_wf")
+        .expect_err("out-of-root variant deletion must be denied");
+    assert!(
+        err.to_string().contains("[U10 execution-world guard]"),
+        "err={err}"
+    );
+    assert!(yml_path.exists(), "yml variant must survive the guard");
+    assert!(json_path.exists(), "json variant must survive the guard");
 }
 
 /// set_execution_world 重注册 script 执行器（integrated 装配保 tools 车道，

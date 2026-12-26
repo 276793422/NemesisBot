@@ -1389,25 +1389,25 @@ fn audit_segment_names_in(
 /// 链段全集读取（解密 + 解析单一真相源）：logs 链视图与 security
 /// residency.evidence（证据包，W6）共用——加密段读面分裂会重演
 /// 「诊断面把加密链读成残链」的 BUG 族。
-pub(crate) fn read_all_audit_events(main_path: &Path) -> Vec<AuditEvent> {
+///
+/// BUG-20261226-047：段枚举失败 / 段文件读失败 = `Err`（不降级不跳段）。
+/// 旧形态枚举 Err 退回主链单段、单文件读失败 `continue` 静默跳段——
+/// chain_verify 在残子集上出 valid 裁决 = 篡改落丢失段时假绿；
+/// residency 证据包违规台账静默缺段。行级坏行跳过维持不变
+///（中段缺口可被 prev 链接检查检出，BUG-20261205-016 撕裂恢复契约不动）。
+pub(crate) fn read_all_audit_events(main_path: &Path) -> Result<Vec<AuditEvent>, String> {
     let mut events = Vec::new();
-    let paths = match collect_audit_segments(main_path) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!("[logs] 审计链段枚举不可信：{e}——链视图退回主链单段（轮转段可能缺失）");
-            if main_path.exists() {
-                vec![main_path.to_path_buf()]
-            } else {
-                Vec::new()
-            }
-        }
-    };
+    let paths = collect_audit_segments(main_path)
+        .map_err(|e| format!("审计链段枚举失败：{e}——链视图拒绝给出（BUG-20261226-047）"))?;
     for path in paths {
         // BUG-20261205-016：read_to_string 对无效 UTF-8 全量失败 = 整段审计
         // 记录静默消失；lossy 解码让坏行落进逐行 JSON 容错、其余照常回收。
-        let Ok(raw) = std::fs::read(&path) else {
-            continue;
-        };
+        let raw = std::fs::read(&path).map_err(|e| {
+            format!(
+                "审计链段读取失败（{}）：{e}——链视图不完整，拒绝给出（BUG-20261226-047）",
+                path.display()
+            )
+        })?;
         let content = String::from_utf8_lossy(&raw);
         for line in content.lines() {
             if line.trim().is_empty() {
@@ -1421,7 +1421,7 @@ pub(crate) fn read_all_audit_events(main_path: &Path) -> Vec<AuditEvent> {
             }
         }
     }
-    events
+    Ok(events)
 }
 
 /// 链文件里是否存在信封行（raw 扫描，不解密）。chain_verify 的诚实注记
@@ -1873,7 +1873,7 @@ impl LogsHandler {
         offset: usize,
     ) -> Result<Option<serde_json::Value>, String> {
         let main_path = audit_chain_path(workspace);
-        let events = read_all_audit_events(&main_path);
+        let events = read_all_audit_events(&main_path)?;
 
         let mut segments: Vec<serde_json::Value> = Vec::with_capacity(events.len());
         let mut prev_hash: Option<String> = None;
@@ -1926,7 +1926,7 @@ impl LogsHandler {
     #[cfg(feature = "security")]
     fn chain_verify(&self, workspace: &str) -> Result<Option<serde_json::Value>, String> {
         let main_path = audit_chain_path(workspace);
-        let events = read_all_audit_events(&main_path);
+        let events = read_all_audit_events(&main_path)?;
         let total = events.len() as u64;
 
         // 静态加密配套（W3 计划原文：加密链锁定时诚实报「需解锁

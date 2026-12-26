@@ -195,10 +195,13 @@ impl AsyncExecTool {
     async fn check_process_running(process_name: &str) -> bool {
         if cfg!(target_os = "windows") {
             // Use tasklist to check
-            let result = tokio::process::Command::new("tasklist")
-                .args(["/FI", &format!("IMAGENAME eq {}.exe", process_name), "/NH"])
-                .output()
-                .await;
+            // BUG-20261226-021：windows 子系统进程 spawn tasklist 须挂
+            // CREATE_NO_WINDOW（黑窗纪律）。
+            let mut cmd = tokio::process::Command::new("tasklist");
+            cmd.args(["/FI", &format!("IMAGENAME eq {}.exe", process_name), "/NH"]);
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            let result = cmd.output().await;
             match result {
                 Ok(output) => {
                     let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
@@ -306,6 +309,10 @@ impl Tool for AsyncExecTool {
         // （security.sanitize_child_env 可关，默认开）。
         let mut spawn_cmd = tokio::process::Command::new(shell);
         spawn_cmd.arg(flag).arg(command).current_dir(&cwd);
+        // BUG-20261226-021：windows 子系统进程 spawn 后台 shell 须挂
+        // CREATE_NO_WINDOW（黑窗纪律）。
+        #[cfg(target_os = "windows")]
+        spawn_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         let stripped = nemesis_utils::env_sanitize::sanitize_tokio_command(&mut spawn_cmd);
         if stripped > 0 {
             tracing::debug!("[AsyncShell] env sanitized: {stripped} vars stripped");

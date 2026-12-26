@@ -1,8 +1,9 @@
 //! DKIM 签名测试（sign→verify 往返闭环）。
 //!
-//! 真网验证向量不存在（RFC 6376 无官方测试集）——本地能做到的上限：
-//! 规范化逐条边界（RFC 文字对照）+ 自验往返（公钥验签）+ 篡改负例。
-//! 真网 DKIM=PASS 归用户域名实测（计划 §五.4）。
+//! 外部锚：RFC 发布的已知答案常量（§3.4.4 空正文 relaxed 哈希）+ 规范
+//! 锚定自验器（头哈希重建按 RFC §3.7 独立实现，非签发形态镜像——
+//! BUG-20261226-028 教训：两侧同约定则往返对偏差失明）+ 规范化逐条
+//! 边界（RFC 文字对照）+ 篡改负例。真网 DKIM=PASS 归用户域名实测。
 
 use base64::Engine;
 use nemesis_mail_protocol::build_smtp_message;
@@ -42,9 +43,22 @@ fn sample_message() -> String {
     )
 }
 
-/// 轻量验签器（测试专用，与签发同一规范化实现）：解析 DKIM-Signature →
-/// bh 复核 → 头哈希重建（b= 置空）→ RSA 验签。
+/// 轻量验签器（测试专用）：解析 DKIM-Signature → bh 复核 → 头哈希重建
+/// （b= 置空，RFC 6376 §3.7 形态——DKIM 头不带尾 CRLF）→ RSA 验签。
+/// 头哈希重建独立于签发端实现（自写 relaxed 展开），是规范锚定面而非
+/// 签发形态镜像——签发端哈希输入偏离 RFC 时往返即红（BUG-20261226-028
+/// 此前两侧同约定，往返对该类偏差失明）。
 fn dkim_verify(signed: &str, pubkey: &RsaPublicKey) -> Result<bool, String> {
+    dkim_verify_with(signed, pubkey, false)
+}
+
+/// `legacy_trailing_crlf=true` = BUG-20261226-028 旧缺陷形态（哈希输入尾
+/// 追加 \r\n）——仅供该 BUG 回归对照臂使用（证明偏差可检）。
+fn dkim_verify_with(
+    signed: &str,
+    pubkey: &RsaPublicKey,
+    legacy_trailing_crlf: bool,
+) -> Result<bool, String> {
     let (header_block, body) = signed.split_once("\r\n\r\n").ok_or("消息缺头体分隔")?;
     let headers = unfold_headers(header_block);
     let (hname, dkim_value) = headers.first().ok_or("空头块")?;
@@ -86,7 +100,8 @@ fn dkim_verify(signed: &str, pubkey: &RsaPublicKey) -> Result<bool, String> {
         return Ok(false);
     }
 
-    // 头哈希重建：h= 顺序逐头取最后出现（与签发端一致），DKIM 头 b= 置空。
+    // 头哈希重建：h= 顺序逐头取最后出现（RFC §3.7 step 2 第 1 点，每头带
+    // 单个 CRLF），DKIM 头 b= 置空且**不带尾 CRLF**（step 2 第 2 点）。
     let nosig =
         format!("v=1; a=rsa-sha256; c=relaxed/relaxed; d={d}; s={s}; t={t}; h={h}; bh={bh}; b=");
     let mut input = String::new();
@@ -101,7 +116,10 @@ fn dkim_verify(signed: &str, pubkey: &RsaPublicKey) -> Result<bool, String> {
         input.push_str(&found);
         input.push_str("\r\n");
     }
-    input.push_str(&format!("dkim-signature:{nosig}\r\n"));
+    input.push_str(&format!("dkim-signature:{nosig}"));
+    if legacy_trailing_crlf {
+        input.push_str("\r\n");
+    }
     let digest = Sha256::digest(input.as_bytes());
 
     let b_clean: String = b_raw.chars().filter(|c| !c.is_whitespace()).collect();
@@ -215,7 +233,8 @@ fn roundtrip_body_hash_matches_wire_form_for_bare_lf_body() {
         "line one\nline two\nline three",
     );
     let signed = dkim_sign(&msg, "mail.example", "nb", &pkcs8_pem(&key)).expect("签名");
-    // 自验往返（签发形态自洽）——旧缺陷下它仍绿，正是盲区所在。
+    // 自验往返（验签器 RFC §3.7 锚定——BUG-20261226-028 后不再镜像签发
+    // 形态，哈希输入偏差在往返即红）。
     assert_eq!(dkim_verify(&signed, &pubkey), Ok(true));
 
     // 传输级：线上载荷去点填充（prepare 的逆）后的正文哈希必须与 bh= 一致。
@@ -240,6 +259,29 @@ fn roundtrip_body_hash_matches_wire_form_for_bare_lf_body() {
         .find_map(|t| t.trim().strip_prefix("bh=").map(str::to_string))
         .expect("bh tag 在场");
     assert_eq!(bh_tag, bh_wire, "bh= 必须盖传输形态正文（裸 \\n 归一后）");
+}
+
+#[test]
+fn rfc6376_header_hash_without_trailing_crlf() {
+    // BUG-20261226-028：RFC 6376 §3.7 hash step 2 第 2 点明文 DKIM 头参与
+    // 头哈希 "without a trailing CRLF"。旧实现尾追加 \r\n 且测试自验器同
+    // 约定（往返失明）——自产签名对任何 RFC 合规验证器（QQ/Gmail/
+    // OpenDKIM）恒 permfail。双向钉：RFC 形态验签通过 + 旧缺陷形态验签
+    // 失败（偏差可检性锚——签发端一旦回退，第一断言即红）。
+    let key = test_key();
+    let pubkey = RsaPublicKey::from(&key);
+    let signed =
+        dkim_sign(&sample_message(), "mail.example", "nb", &pkcs8_pem(&key)).expect("签名");
+    assert_eq!(
+        dkim_verify(&signed, &pubkey),
+        Ok(true),
+        "RFC §3.7 形态（无尾 CRLF）验签通过"
+    );
+    assert_eq!(
+        dkim_verify_with(&signed, &pubkey, true),
+        Ok(false),
+        "旧缺陷形态（尾 CRLF）必须验签失败"
+    );
 }
 
 // ── 篡改负例 ────────────────────────────────────────────────────────
@@ -390,6 +432,14 @@ fn relaxed_body_edges() {
     // 全空正文 = 零字节。
     assert_eq!(relaxed_body(""), "");
     assert_eq!(relaxed_body("\r\n\r\n"), "");
+    // RFC 6376 §3.4.4 已知答案：空正文 relaxed SHA-256（RFC 发布常量，
+    // 规范化输出与主网字节级对齐的外部锚）。
+    let bh_empty = base64::engine::general_purpose::STANDARD
+        .encode(Sha256::digest(relaxed_body("").as_bytes()));
+    assert_eq!(
+        bh_empty, "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+        "RFC §3.4.4 空正文 relaxed 已知答案"
+    );
     // 正文无尾 CRLF（build_smtp_message 不会产生，防御形态）→ 补 CRLF。
     assert_eq!(relaxed_body("abc"), "abc\r\n");
 }

@@ -471,6 +471,8 @@ pub struct NostrChannel {
     config: NostrConfig,
     keys: NostrKeys,
     running: Arc<parking_lot::RwLock<bool>>,
+    /// 循环代际（BUG-20261226-005）：start() bump，防退避窗内 stop→start 旧循环复活
+    epoch: crate::base::LoopEpoch,
     /// 已处理事件 id 去重（relay 重连重放防御）。value 存插入序号：
     /// 超限按序号升序淘汰最旧（BUG-20261211-016，HashMap 迭代序随机）。
     seen_events: Arc<parking_lot::RwLock<HashMap<String, u64>>>,
@@ -523,6 +525,7 @@ impl NostrChannel {
             },
             keys,
             running: Arc::new(parking_lot::RwLock::new(false)),
+            epoch: crate::base::LoopEpoch::new(),
             seen_events: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             seen_seq: Arc::new(AtomicU64::new(0)),
             sinks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -579,6 +582,8 @@ impl NostrChannel {
         relay_url: String,
         x_only_pub: String,
         running: Arc<parking_lot::RwLock<bool>>,
+        epoch: crate::base::LoopEpoch,
+        loop_epoch: u64,
         sinks: Arc<parking_lot::Mutex<HashMap<u64, mpsc::Sender<String>>>>,
         next_conn_id: Arc<AtomicU64>,
         reconnect_secs: u64,
@@ -588,7 +593,8 @@ impl NostrChannel {
         let max_backoff = std::time::Duration::from_secs(60);
 
         loop {
-            if !*running.read() {
+            // BUG-20261226-005：代际失配（退避窗内 stop→start）同停机退出
+            if !*running.read() || !epoch.is_current(loop_epoch) {
                 break;
             }
 
@@ -703,8 +709,9 @@ impl NostrChannel {
                         }
                     }
                     _ = async {
-                        // running 翻转为 false 时主动收线。
-                        while *running.read() {
+                        // running 翻转为 false 或代际失配（BUG-20261226-005，
+                        // 退避窗内 stop→start 把 running 置回 true）时主动收线。
+                        while *running.read() && epoch.is_current(loop_epoch) {
                             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                         }
                     } => break,
@@ -712,7 +719,8 @@ impl NostrChannel {
             }
 
             sinks.lock().remove(&conn_id);
-            if !*running.read() {
+            // BUG-20261226-005：代际失配（重连睡眠窗内 stop→start）同停机退出
+            if !*running.read() || !epoch.is_current(loop_epoch) {
                 break;
             }
             warn!(relay = %relay_url, "[NostrChannel] relay 断开，{}s 后重连", reconnect_secs);
@@ -750,6 +758,10 @@ impl Channel for NostrChannel {
         self.base.set_running(true);
 
         let running = self.running.clone();
+        // BUG-20261226-005：代际 +1 并捕获进本代 relay 任务——退避睡眠窗内
+        // stop→start 后旧代任务在任一检查点失配即退，不复活成第二条订阅
+        let loop_epoch = self.epoch.bump();
+        let epoch = self.epoch.clone();
         let sinks = self.sinks.clone();
         let next_conn_id = Arc::new(AtomicU64::new(1));
         let reconnect_secs = self.config.reconnect_secs;
@@ -766,6 +778,7 @@ impl Channel for NostrChannel {
 
         for relay in self.config.relays.clone() {
             let running = running.clone();
+            let epoch = epoch.clone();
             let sinks = sinks.clone();
             let next_conn_id = next_conn_id.clone();
             let x_only_pub = x_only_pub.clone();
@@ -774,6 +787,8 @@ impl Channel for NostrChannel {
                 relay,
                 x_only_pub,
                 running,
+                epoch,
+                loop_epoch,
                 sinks,
                 next_conn_id,
                 reconnect_secs,

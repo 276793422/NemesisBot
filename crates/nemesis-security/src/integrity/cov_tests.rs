@@ -84,11 +84,12 @@ fn chain_full_lifecycle_rotation_export_load_verify_and_close() {
     // 大范围全量校验（509/511 收尾）。
     assert!(chain2.verify_range(0, 4).unwrap());
 
-    // load_chain（从导出 JSON 读回：verify_chain + fetch_add 累计 + 回写
-    // 存储段，378/388 统计循环）。导入是累加语义：total 5 → 10。
-    let loaded = chain.load_chain(&out).unwrap();
-    assert_eq!(loaded, 5);
-    assert_eq!(chain.total_event_count(), 10);
+    // load_chain（BUG-20261226-048）：非空链拒绝导入——旧形态 append +
+    // fetch_add 累加（total 5→10）把创世头链粘到现存链尾（接缝 prev
+    // 断裂 + 同集合重试重复翻倍）。导入是恢复语义：仅空链可导入。
+    let refused = chain.load_chain(&out);
+    assert!(refused.is_err(), "非空链必须拒绝导入");
+    assert_eq!(chain.total_event_count(), 5, "拒绝导入不得动计数");
 
     // close → info 行（449）+ is_closed + append 拒绝。
     chain.close().unwrap();

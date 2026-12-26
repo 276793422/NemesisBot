@@ -10,6 +10,9 @@
 //! the token travels in an `auth` text frame right after connect, and the
 //! business message is only sent after the server's `auth_ok`.
 //!
+//! Exit codes (BUG-20261226-019): 0 = assistant reply; 1 = error frame;
+//! 2 = no reply (timeout / connection closed / transport error).
+//!
 //! Usage:
 //!   ws-send --url ws://127.0.0.1:37300/ws --token 12345 --msg "hello"
 //!   ws-send --url ws://127.0.0.1:37300/ws --token 12345 --file message.txt
@@ -22,6 +25,9 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Parser)]
 #[command(
@@ -152,6 +158,9 @@ async fn main() -> Result<()> {
     }
 
     // Wait for bot response
+    // BUG-20261226-019：退码管线 2=无回复族（超时/断开/传输错误，初值即
+    // 缺省），0/1 由终结帧覆盖。
+    let mut exit_code = 2;
     let deadline = tokio::time::sleep(Duration::from_secs(args.timeout));
     tokio::pin!(deadline);
 
@@ -167,78 +176,40 @@ async fn main() -> Result<()> {
                         let resp: serde_json::Value = serde_json::from_str(&text)
                             .unwrap_or_else(|_| serde_json::Value::String(text.to_string()));
 
-                        let r#type = resp.get("type").and_then(|v| v.as_str()).unwrap_or("");
-
-                        match r#type {
-                            "message" => {
-                                // BUG-20261101-287：chat.send 的入站回显帧
-                                // （role="user"）与 AI 回复帧（role="assistant"）
-                                // 同为 type=="message"，此前不区分——回显恒先到
-                                // （LLM 处理期间），ws-send 把用户自己的消息当
-                                // bot 回复打印退出，AI 回复从未被等待（E2E 假绿：
-                                // 只验证了入站链路，回复路径零覆盖）。按 role
-                                // 过滤：user = 回显继续等；其余 = 真回复。
-                                let role = resp.get("data")
-                                    .and_then(|d| d.get("role"))
-                                    .and_then(|r| r.as_str())
-                                    .unwrap_or("");
-                                if role == "user" {
-                                    if args.verbose {
-                                        eprintln!(
-                                            "[echo] user message echoed, waiting for assistant reply..."
-                                        );
-                                    }
-                                    continue;
-                                }
+                        match classify_reply(&resp) {
+                            ReplyKind::Assistant => {
                                 let content = resp.get("data")
                                     .and_then(|d| d.get("content"))
                                     .and_then(|c| c.as_str())
                                     .unwrap_or("");
                                 println!("{}", content);
+                                exit_code = 0;
                                 break;
                             }
-                            "error" => {
+                            ReplyKind::Error => {
                                 let content = resp.get("data")
                                     .and_then(|d| d.get("content"))
                                     .or_else(|| resp.get("message"))
                                     .and_then(|c| c.as_str())
                                     .unwrap_or("unknown error");
                                 eprintln!("Error: {}", content);
+                                exit_code = 1;
                                 break;
                             }
-                            "system" => {
-                                // BUG-20261101-287 同族：web 端点错误帧形态是
-                                // {type:"system", module:"error", cmd:"notify",
-                                // data:{content}}——此前落 default 分支被静默
-                                // 忽略（非 -v 时），客户端干等满 timeout 才退。
-                                // 识别后报错退出。
-                                let module =
-                                    resp.get("module").and_then(|m| m.as_str()).unwrap_or("");
-                                let cmd = resp.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
-                                if module == "error" && cmd == "notify" {
-                                    let content = resp.get("data")
-                                        .and_then(|d| d.get("content"))
-                                        .and_then(|c| c.as_str())
-                                        .unwrap_or("unknown error");
-                                    eprintln!("Error: {}", content);
-                                    break;
-                                }
+                            ReplyKind::UserEcho => {
                                 if args.verbose {
-                                    eprintln!("[system] {}", resp.get("data").map(|d| d.to_string()).unwrap_or_default());
+                                    eprintln!(
+                                        "[echo] user message echoed, waiting for assistant reply..."
+                                    );
                                 }
-                                // Continue waiting for actual response
                             }
-                            _ => {
+                            ReplyKind::Continue => {
                                 if args.verbose {
-                                    // UTF-8 安全截断：字节索引 200 可能落在多字节
-                                    // 字符中间（中英文混排回复必撞），退到字符边界。
-                                    fn floor_char_boundary(text: &str, mut n: usize) -> usize {
-                                        while n > 0 && !text.is_char_boundary(n) {
-                                            n -= 1;
-                                        }
-                                        n
-                                    }
-                                    let end = floor_char_boundary(text.as_str(), text.len().min(200));
+                                    let r#type = resp
+                                        .get("type")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    let end = floor_char_boundary(&text, text.len().min(200));
                                     eprintln!("[{}] {}", r#type, &text[..end]);
                                 }
                             }
@@ -263,5 +234,57 @@ async fn main() -> Result<()> {
     }
 
     let _ = ws.close(None).await;
-    Ok(())
+    std::process::exit(exit_code);
+}
+
+/// 终结帧分类（BUG-20261226-019：退码契约单一真相源——Assistant/Error/
+/// UserEcho/Continue 四态，退码 0/1/续等由调用方映射）。
+#[derive(Debug, PartialEq, Eq)]
+enum ReplyKind {
+    Assistant,
+    Error,
+    UserEcho,
+    Continue,
+}
+
+fn classify_reply(resp: &serde_json::Value) -> ReplyKind {
+    let r#type = resp.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match r#type {
+        "message" => {
+            // BUG-20261101-287：chat.send 的入站回显帧（role="user"）与
+            // AI 回复帧同为 type=="message"，按 role 过滤：user=回显继续等。
+            let role = resp
+                .get("data")
+                .and_then(|d| d.get("role"))
+                .and_then(|r| r.as_str())
+                .unwrap_or("");
+            if role == "user" {
+                ReplyKind::UserEcho
+            } else {
+                ReplyKind::Assistant
+            }
+        }
+        "error" => ReplyKind::Error,
+        "system" => {
+            // BUG-20261101-287 同族：web 端点错误帧形态是 {type:"system",
+            // module:"error", cmd:"notify", data:{content}}——识别为错误终结。
+            let module = resp.get("module").and_then(|m| m.as_str()).unwrap_or("");
+            let cmd = resp.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+            if module == "error" && cmd == "notify" {
+                ReplyKind::Error
+            } else {
+                ReplyKind::Continue
+            }
+        }
+        _ => ReplyKind::Continue,
+    }
+}
+
+/// UTF-8 安全截断：字节索引可能落在多字节字符中间（中英文混排回复必撞），
+/// 退到字符边界。
+fn floor_char_boundary(text: &str, mut n: usize) -> usize {
+    while n > 0 && !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    n
 }

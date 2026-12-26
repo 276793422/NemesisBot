@@ -575,6 +575,17 @@ pub fn confirm_plan_core(
     downgrades: &[(usize, String)],
     sync_parent: &dyn Fn(&Arc<nemesis_board::store::BoardStore>, i64, &nemesis_board::Actor),
 ) -> Result<serde_json::Value, String> {
+    // BUG-20261225-024：确认闸——落库前按现态回读父单，终态父单拒发
+    //（预览从生成到确认隔着人工窗口；读失败诚实上抛，不按快照放行）。
+    let live_parent = store
+        .get_issue(parent.id)
+        .map_err(|e| format!("父单回读失败（{}）：{e}", parent.number))?;
+    if live_parent.status.is_terminal() {
+        return Err(format!(
+            "父单已终态（{}），拆解计划不再落库发车",
+            live_parent.status
+        ));
+    }
     // 1) 落库（保持批内顺序；id_by_idx 供依赖映射）。required_profession
     //    随拆解落库；末轮宽和降级明细逐条落被降级子单的系统评论
     //    「required_profession=`…` 非法，已降级无职能」（审计可回查）。

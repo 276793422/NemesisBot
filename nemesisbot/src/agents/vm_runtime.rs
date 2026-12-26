@@ -1987,7 +1987,16 @@ pub(crate) const VM_GUEST_TOOLS: [&str; 8] = [
 /// 单次 guest 调用墙钟预算（连接 + 鉴权 + 工具执行；对齐进程档
 /// `FALLBACK_CALL_TIMEOUT_SECS` 的 600s 量级——两者都是「兜底上限不是
 /// 常态」：工具自身长短不一，超时 = 诚实失败）。
-const GUEST_CALL_TIMEOUT: Duration = Duration::from_secs(600);
+///
+/// 阶梯不变量（BUG-20261226-010）：外层必须覆盖 guest exec 内层组合最坏
+/// 墙钟 = EXEC_MAX_TIMEOUT_SECS(600) 子等待 + TREE_KILL_GUARD(20,
+/// BUG-20261223-026) 树杀护栏 + DRAIN_JOIN_CAP(5) 排水收尾帽——此前外层
+/// 600s 与内层执行上限相同，满档 timeout=600 的 guest exec 真超时宿主必
+/// 先读超时（VmError::Timeout → Failed 传输错误），诚实「timed out
+/// (process killed)」文本丢失。660 = 600+20+5+35 余量（握手/帧传输/调度）。
+/// guest 常量不在本 crate 依赖图内，预算按注释对账（guest 侧调大需同步）。
+const GUEST_CALL_TIMEOUT: Duration = Duration::from_secs(660);
+const _: () = assert!(GUEST_CALL_TIMEOUT.as_secs() >= 600 + 20 + 5);
 
 /// VmSupervisorError → PersistentCallError 纯映射（同款依赖倒置桥）。
 /// Unavailable = 调用从未发生（config 关/镜像缺/满员/GC 闸/加速缺席）；Failed

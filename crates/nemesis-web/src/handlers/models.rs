@@ -2930,7 +2930,7 @@ pub(crate) fn entry_ref_identity(entry: &serde_json::Value) -> String {
 ///    命中：运行时 resolve 出谁，谁就算数）；
 /// ③ 仍无 → 别名（model 末段）软匹配首命中（CLI 设别名的遗留形态）；
 /// ④ 全不命中 → None（引用是推断臂形态，不属任何条目）。
-fn ref_owner(entries: &[(String, String)], ref_value: &str) -> Option<String> {
+pub(crate) fn ref_owner(entries: &[(String, String)], ref_value: &str) -> Option<String> {
     if ref_value.is_empty() {
         return None;
     }

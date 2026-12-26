@@ -309,11 +309,12 @@ pub fn spawn_with(shared: Arc<Mutex<Shared>>, lines_tx: Sender<LineReq>, opts: S
 
 /// 单行长度上限（字节）：防恶意超长行把内存吃爆。say 长文本/define 大组合
 /// 1MB 绰绰有余。
-const MAX_LINE_BYTES: usize = 1_000_000;
+pub(crate) const MAX_LINE_BYTES: usize = 1_000_000;
 
 /// 受限读一行（\n 结尾）。逐字节读性能足够（每行一条命令），换来硬长度上限：
-/// read_line 无法限长，恶意客户端一条无限长行即可吃爆内存。
-enum ReadLine {
+/// read_line 无法限长，恶意客户端一条无限长行即可吃爆内存。控制台读线程
+/// （console.rs）共用——服务端→控制台方向同受此帽约束（BUG-20261226-034）。
+pub(crate) enum ReadLine {
     /// 正常一行（不含 \n）
     Line,
     /// 超过 MAX_LINE_BYTES：已丢弃到行尾，连接仍可用
@@ -324,7 +325,10 @@ enum ReadLine {
     TimedOut,
 }
 
-fn read_line_capped(reader: &mut BufReader<std::net::TcpStream>, out: &mut String) -> ReadLine {
+pub(crate) fn read_line_capped(
+    reader: &mut BufReader<std::net::TcpStream>,
+    out: &mut String,
+) -> ReadLine {
     let mut raw: Vec<u8> = Vec::with_capacity(256);
     let mut overflow = false;
     let mut byte = [0u8; 1];

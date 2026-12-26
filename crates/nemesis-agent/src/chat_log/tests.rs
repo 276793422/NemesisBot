@@ -1085,7 +1085,7 @@ fn flatten_legacy_nested_dirs_moves_and_flattens() {
     // 已是平面的文件必须不动。
     std::fs::write(root.join("flat_session.jsonl"), "{}\n").unwrap();
 
-    super::flatten_legacy_nested_dirs(root);
+    super::flatten_legacy_nested_dirs(root).expect("合法根目录迁移应成功");
 
     assert!(root.join("node-x_chat_123.jsonl").is_file());
     assert!(root.join("node-x_chat_123.meta.json").is_file());
@@ -1102,7 +1102,7 @@ fn flatten_legacy_nested_dirs_never_overwrites_existing_target() {
     std::fs::write(root.join("node-x").join("chat_1.jsonl"), "nested").unwrap();
     std::fs::write(root.join("node-x_chat_1.jsonl"), "existing").unwrap();
 
-    super::flatten_legacy_nested_dirs(root);
+    super::flatten_legacy_nested_dirs(root).expect("合法根目录迁移应成功");
 
     let content = std::fs::read_to_string(root.join("node-x_chat_1.jsonl")).unwrap();
     assert_eq!(content, "existing", "目标已存在 → 不覆盖");
@@ -1110,6 +1110,24 @@ fn flatten_legacy_nested_dirs_never_overwrites_existing_target() {
         root.join("node-x").join("chat_1.jsonl").is_file(),
         "旧文件原地保留"
     );
+}
+
+/// BUG-20261226-042 回归锁：根级读失败（路径是文件，非 NotFound）必须 Err
+/// 上抛、由调用方 migration_log 落 WARN——不得吞成静默零操作（读不到 ≠
+/// 没有，迁移无声未执行）。对照臂：NotFound（目录缺席）保持 Ok 零操作。
+#[test]
+fn flatten_root_read_failure_is_err_not_silent_noop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file_root = tmp.path().join("logs_root");
+    std::fs::write(&file_root, "not a dir").unwrap();
+    let err = super::flatten_legacy_nested_dirs(&file_root).expect_err("根级读失败必须 Err 上抛");
+    assert!(err.contains("列根目录"), "{err}");
+    assert!(
+        err.contains(file_root.display().to_string().as_str()),
+        "错误须点名根目录: {err}"
+    );
+
+    super::flatten_legacy_nested_dirs(&tmp.path().join("nope")).expect("目录缺席 = 合法零操作");
 }
 
 /// 闭环一致性：平化拼接名 == 新白名单对原始键的映射（读写同源）。

@@ -1441,6 +1441,85 @@ fn case_variant_remove_missing_dir_is_honest_not_found() {
 }
 
 // ---------------------------------------------------------------------------
+// BUG-20261226-025 回归锁：case 变体激活的标记归一。激活写侧此前把用户
+// 原拼写写进 _active.json（如传 "CUSTOM" 命中盘上 custom/，标记却存
+// "CUSTOM"），cmd_list / CLI list 的 dir_name == active 精确比对把实际
+// 激活人格显示成未激活。修复 = 写侧归一到盘上目录真名（漏斗本体） +
+// 读侧 ASCII 大小写不敏感防御（存量旧标记免迁移正确显示）。
+// ---------------------------------------------------------------------------
+
+/// Windows-only：目录查找大小写不敏感才能命中 case 变体目录。
+#[cfg(windows)]
+#[test]
+fn bug25_activate_case_variant_writes_canonical_marker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().to_str().unwrap();
+    let handler = PersonaHandler::new();
+    handler.ensure_initialized(ws).unwrap();
+    let coder_dir = resolve_path(ws, "personas/Coder").unwrap();
+    std::fs::create_dir_all(&coder_dir).unwrap();
+    std::fs::write(coder_dir.join("IDENTITY.md"), "# Coder Identity").unwrap();
+    // cmd_list 对无 PERSONA.json 的目录 continue 跳过——列表断言需要清单。
+    std::fs::write(
+        coder_dir.join("PERSONA.json"),
+        r#"{"name":"Coder","emoji":"💻","description":"d"}"#,
+    )
+    .unwrap();
+
+    // case 变体激活：目录解析命中 Coder/，标记必须写盘上真名而非用户拼写。
+    handler.cmd_activate(ws, "CODER").unwrap();
+
+    let active = handler.read_active(ws).unwrap();
+    assert_eq!(
+        active, "Coder",
+        "激活标记必须写盘上目录真名（归一），不得存用户原拼写 CODER"
+    );
+    // 列表激活判定同步成立。
+    let list = handler.cmd_list(ws).unwrap().unwrap();
+    let row = list["personas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["dir"] == "Coder")
+        .expect("列表必须包含 Coder");
+    assert!(
+        row["is_active"].as_bool().unwrap(),
+        "case 变体激活后列表必须显示 Coder 为使用中"
+    );
+}
+
+/// 跨平台读侧防御：存量旧工作区的非归一标记（修复前写入的用户原拼写）
+/// 无需迁移，列表激活判定即正确。纯字符串比对，两平台语义一致。
+#[test]
+fn bug25_legacy_noncanonical_marker_still_lists_active() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().to_str().unwrap();
+    let handler = PersonaHandler::new();
+    handler.ensure_initialized(ws).unwrap();
+    let custom_dir = resolve_path(ws, "personas/custom").unwrap();
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    std::fs::write(custom_dir.join("PERSONA.json"), r#"{"name":"自定义"}"#).unwrap();
+    // 预置修复前形态的旧标记（用户原拼写，大小写与盘上目录分叉）。
+    std::fs::write(
+        resolve_path(ws, "personas/_active.json").unwrap(),
+        r#"{"name": "CUSTOM"}"#,
+    )
+    .unwrap();
+
+    let list = handler.cmd_list(ws).unwrap().unwrap();
+    let row = list["personas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["dir"] == "custom")
+        .expect("列表必须包含 custom");
+    assert!(
+        row["is_active"].as_bool().unwrap(),
+        "存量非归一标记下 custom 必须显示为使用中（读侧 ASCII 不敏感防御）"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // BUG-20261204-035 回归锁：归档/拷贝面链接条目不物化——028「链接条目不透
 // 读」口径在 persona 拷贝族实现上的收编（R3970 对抗复审：016 只闭合了环维，
 // 文件链接 std::fs::copy 跟随把界外内容物化进工作区；archive 条目级无链接

@@ -54,6 +54,41 @@ pub async fn test_cli_security_enable_disable(ws: &TestWorkspace, bin: &Path) ->
         format!("exit={}", enable.exit_code),
     ));
 
+    // BUG-20261226-035：`security enable` 的产品语义是「安全模块接管后关
+    // 工作区围栏」——enable 臂把主 config.json 的
+    // `agents.defaults.restrict_to_workspace` 改写为 false 且不复位。本套件
+    // （main.rs 前段）跑在 security/workspace_only（后段）之前，而后者的
+    // 围栏前提检查（BUG-20261226-024）要求该键 = true（main.rs 播种段写入
+    // 的值）。不恢复则全量面（Windows 七腿单进程全序跑）确定性红：前提
+    // 缺失 fail 并点名本播种段。此处按播种态回写该键（security.enabled
+    // 保持 enable 留下的 true，与 workspace_only 的 enabled 断言一致）；
+    // 只动文件、不动在跑进程的内存围栏态。
+    let cfg_path = ws.config_path();
+    let restored = std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
+        .map(|mut cfg| {
+            if let Some(serde_json::Value::Bool(v)) =
+                cfg.pointer_mut("/agents/defaults/restrict_to_workspace")
+            {
+                *v = true;
+            }
+            serde_json::to_string_pretty(&cfg).map(|s| {
+                let _ = std::fs::write(&cfg_path, s);
+            })
+        });
+    if matches!(restored, Some(Ok(()))) {
+        results.push(pass(
+            &format!("{}/fence_restore", suite),
+            "enable 后回写 restrict_to_workspace=true（全序面围栏前提自愈）",
+        ));
+    } else {
+        results.push(fail(
+            &format!("{}/fence_restore", suite),
+            "无法回写 restrict_to_workspace=true（config.json 读改失败）",
+        ));
+    }
+
     results
 }
 

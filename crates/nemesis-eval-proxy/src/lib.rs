@@ -210,7 +210,13 @@ async fn forward_with_headers(
     // 或不匹配一律 401，不触碰上游。防本地旁观进程摸到环回端口蹭真 key
     // （此前对任意/缺失 auth 无条件放行转发）。
     match client_key_from_headers(headers) {
-        Some(k) if k == state.expected_client_key => {}
+        // BUG-20261226-031：凭据比较禁裸 `==`（时序 oracle——A3 每启动随机
+        // key 的威胁模型恰是同机进程，本机共享高精度时钟下门槛更低）；
+        // 换 verify_token 恒时比较 + 防御性空 expected 前置闸（fail-closed，
+        // 与 events/share 先例同族纪律；UUID 生成方保证非空，此闸是结构性兜底）。
+        Some(k)
+            if !state.expected_client_key.is_empty()
+                && nemesis_utils::verify::verify_token(&k, &state.expected_client_key) => {}
         _ => {
             tracing::warn!("[eval-proxy] request without valid per-launch token — 401");
             return Response::builder()

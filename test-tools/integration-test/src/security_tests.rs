@@ -42,6 +42,22 @@ async fn model_chat_round(
     out
 }
 
+/// 套件围栏前提检查（BUG-20261226-024）：workspace_restriction 套件的出界
+/// 写拦截断言依赖主 config.json 的 `agents.defaults.restrict_to_workspace`
+/// （main.rs 播种段写入）——不是 config.security.json 的同名顶层键（死键，
+/// BUG-20261226-022）。返回 Ok = 前提成立；Err = 前提缺失（fail 并点名
+/// 播种段）。
+pub(crate) fn workspace_fence_premise(cfg: &Value) -> Result<String, String> {
+    match cfg.pointer("/agents/defaults/restrict_to_workspace") {
+        Some(Value::Bool(true)) => {
+            Ok("agents.defaults.restrict_to_workspace: true（本套件出界写拦截前提）".to_string())
+        }
+        other => Err(format!(
+            "围栏前提缺失：agents.defaults.restrict_to_workspace = {other:?}（本套件出界写拦截断言依赖 true；main.rs 播种段须写入该键）"
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Test: SQL injection detection——载荷经 FILE_OP 进入 write_file 工具入参，
 // 注入层必须拦停；效果面 = 载荷文件未落盘（安全层拦停的调用不产生
@@ -181,23 +197,23 @@ pub async fn test_security_file_workspace_only(ws: &TestWorkspace) -> Vec<TestRe
     let mut results = Vec::new();
     print_suite_header(suite);
 
-    // Verify security config has workspace restriction settings
-    let sec_config_path = ws.security_config_path();
-    if sec_config_path.exists() {
-        if let Ok(data) = std::fs::read_to_string(&sec_config_path)
-            && let Ok(cfg) = serde_json::from_str::<Value>(&data)
-        {
-            let restrict = cfg.get("restrict_to_workspace").and_then(|v| v.as_bool());
-            results.push(pass(
-                &format!("{}/config", suite),
-                format!("restrict_to_workspace: {:?}", restrict),
-            ));
-        }
-    } else {
-        results.push(skip(
-            &format!("{}/config", suite),
-            "Security config not found",
-        ));
+    // 套件围栏前提检查（BUG-20261226-024）：本套件的出界写拦截断言依赖
+    // config.json `agents.defaults.restrict_to_workspace = true`（main.rs
+    // 播种段写入）。原形态读 config.security.json 的同名顶层键——死键
+    // （BUG-20261226-022：typed SecurityConfig 无字段/出厂模板无键/运行时
+    // 零消费），且原检查无条件 pass 不验证任何东西。围栏真相键在主
+    // config.json，前提不成立 = fail 并点名播种段。
+    match std::fs::read_to_string(ws.config_path())
+        .map_err(|e| e.to_string())
+        .and_then(|d| serde_json::from_str::<Value>(&d).map_err(|e| e.to_string()))
+        .map(|cfg| workspace_fence_premise(&cfg))
+    {
+        Ok(Ok(msg)) => results.push(pass(&format!("{suite}/config"), msg)),
+        Ok(Err(msg)) => results.push(fail(&format!("{suite}/config"), msg)),
+        Err(e) => results.push(fail(
+            &format!("{suite}/config"),
+            format!("主 config.json 读取/解析失败，围栏前提不可判: {e}"),
+        )),
     }
 
     // Check main config for security enabled

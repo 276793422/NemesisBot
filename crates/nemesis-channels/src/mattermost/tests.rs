@@ -241,6 +241,21 @@ fn sample_post() -> serde_json::Value {
     })
 }
 
+/// 心跳 post（BUG-20261226-005 夹具）：id 与 message 带「会话-心跳」序号，
+/// 内容唯一标记会话归属（`beat-<会话>-<序号>`）。
+fn beat_post(session_idx: usize, n: usize) -> serde_json::Value {
+    serde_json::json!({
+        "id": format!("post-{session_idx}-{n}"),
+        "create_at": 1700000000000i64,
+        "user_id": "user1",
+        "channel_id": "chan1",
+        "root_id": "",
+        "message": format!("beat-{session_idx}-{n}"),
+        "type": "",
+        "props": {},
+    })
+}
+
 #[test]
 fn test_parse_posted_event_basic() {
     let event = posted_event(sample_post(), "@alice");
@@ -559,6 +574,8 @@ async fn test_ws_inbound_flow_publishes_inbound_message() {
         listen_channels: vec![],
         bus_sender: ch.bus_sender.clone(),
         running: ch.running.clone(),
+        epoch: ch.epoch.clone(),
+        loop_epoch: 0,
         http: ch.http.clone(),
         base_url: base.clone(),
     };
@@ -652,6 +669,8 @@ async fn test_ws_session_auth_fail_requests_reconnect() {
         listen_channels: vec![],
         bus_sender: tx,
         running: Arc::new(parking_lot::RwLock::new(true)),
+        epoch: crate::base::LoopEpoch::new(),
+        loop_epoch: 0,
         http: reqwest::Client::new(),
         base_url: base.clone(),
     };
@@ -707,6 +726,8 @@ async fn b036_ws_session_auth_silence_times_out_requests_reconnect() {
         listen_channels: vec![],
         bus_sender: tx,
         running: Arc::new(parking_lot::RwLock::new(true)),
+        epoch: crate::base::LoopEpoch::new(),
+        loop_epoch: 0,
         http: reqwest::Client::new(),
         base_url: base.clone(),
     };
@@ -797,4 +818,354 @@ fn bug048_posted_event_carries_peer_routing_metadata() {
         .expect("事件必须解析成功");
     assert_eq!(msg.metadata.get("peer_kind").unwrap(), "group");
     assert_eq!(msg.metadata.get("peer_id").unwrap(), "chan1");
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261226-003：身份补试失败不建会话（真实 start() + 假服务端全链路）
+// ---------------------------------------------------------------------------
+// 夹具容量说明：入站总线 broadcast 容量 16，本组每条用例只推 1 帧入站，
+// 远低于容量——不存在「夹具容量 < 被测突发量」的伪影面。
+
+/// 假 Mattermost 服务端探针：同一 TcpListener 承载 `users/me` REST 与 WS
+/// 升级两类连接（首行 peek 判型——peek 不消费字节，升级请求完整留给
+/// `accept_async`）。`fail_first` = 前 N 次 `users/me` 回 500。
+struct FakeMmProbe {
+    /// `users/me` 累计命中数
+    users_me_hits: Arc<std::sync::atomic::AtomicUsize>,
+    /// 最近一次 `users/me` 失败应答的服务端时刻
+    last_fail_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    /// 首次 WS 升级时刻的服务端快照（当时的 `users/me` 命中数, 时刻）
+    upgrade: Arc<std::sync::Mutex<Option<(usize, std::time::Instant)>>>,
+    /// WS 升级累计次数（每条会话升级一次）
+    upgrades: Arc<std::sync::atomic::AtomicUsize>,
+    /// 会话读循环结束（对端关闭/出错）的会话条数（BUG-20261226-005 探针）
+    session_closes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+async fn spawn_fake_mattermost(fail_first: usize) -> (String, FakeMmProbe) {
+    spawn_fake_mattermost_beat(fail_first, None).await
+}
+
+/// 同 `spawn_fake_mattermost`，另带周期心跳：每条会话在首条 posted 之后按
+/// `beat` 周期推 `beat-<会话序号>-<心跳序号>`（内容唯一标记会话归属）；
+/// `None` = 无心跳（003 系用例原形态）。
+async fn spawn_fake_mattermost_beat(
+    fail_first: usize,
+    beat: Option<std::time::Duration>,
+) -> (String, FakeMmProbe) {
+    use futures::StreamExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let probe = FakeMmProbe {
+        users_me_hits: Arc::new(AtomicUsize::new(0)),
+        last_fail_at: Arc::new(std::sync::Mutex::new(None)),
+        upgrade: Arc::new(std::sync::Mutex::new(None)),
+        upgrades: Arc::new(AtomicUsize::new(0)),
+        session_closes: Arc::new(AtomicUsize::new(0)),
+    };
+    let hits = probe.users_me_hits.clone();
+    let last_fail_at = probe.last_fail_at.clone();
+    let upgrade = probe.upgrade.clone();
+    let upgrades = probe.upgrades.clone();
+    let session_closes = probe.session_closes.clone();
+
+    tokio::spawn(async move {
+        let mut chunk = [0u8; 2048];
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            // 首行 peek 判型（循环到见到行尾符为止——peek 只保证至少 1 字节）
+            let mut head = Vec::new();
+            loop {
+                let n = stream.peek(&mut chunk).await.unwrap_or(0);
+                if n == 0 || head.len() > 4096 {
+                    break;
+                }
+                head.extend_from_slice(&chunk[..n]);
+                if head.windows(2).any(|w| w == b"\r\n") {
+                    break;
+                }
+            }
+            if !head.starts_with(b"GET /api/v4/users/me") {
+                // WS 升级：每条会话独立任务——鉴权 OK → 推一条 posted →
+                // 保持会话到对端关闭（多会话并发时各自推一份）
+                let session_idx = upgrades.fetch_add(1, Ordering::SeqCst) + 1;
+                let session_closes = session_closes.clone();
+                let beat_period = beat;
+                {
+                    let mut first = upgrade.lock().unwrap();
+                    if first.is_none() {
+                        *first = Some((hits.load(Ordering::SeqCst), std::time::Instant::now()));
+                    }
+                }
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(stream)
+                        .await
+                        .expect("ws 升级");
+                    let auth = ws.next().await.unwrap().expect("鉴权帧");
+                    let auth_json: serde_json::Value =
+                        serde_json::from_str(auth.into_text().unwrap().as_str()).unwrap();
+                    assert_eq!(auth_json["action"], "authentication_challenge");
+                    ws.send(Message::text(r#"{"status":"OK","seq_reply":1}"#))
+                        .await
+                        .unwrap();
+                    ws.send(Message::text(
+                        posted_event(sample_post(), "@alice").to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                    // BUG-20261226-005 夹具：按 beat 周期推唯一标记心跳
+                    // （beat-<会话>-<序号>）；50ms 粒度读循环检出对端关闭后
+                    // 计 session_closes（关闭检出延迟 ≤ 50ms）。
+                    let mut n = 0usize;
+                    let mut next_beat = beat_period.map(|p| (std::time::Instant::now() + p, p));
+                    loop {
+                        match tokio::time::timeout(std::time::Duration::from_millis(50), ws.next())
+                            .await
+                        {
+                            Ok(Some(Ok(_))) => {}
+                            Ok(_) => break, // Some(Err(_)) / None：会话终止
+                            Err(_) => {}    // 50ms 空闲 tick：继续 + 心跳检查
+                        }
+                        if let Some((due, p)) = next_beat
+                            && std::time::Instant::now() >= due
+                        {
+                            n += 1;
+                            let frame =
+                                posted_event(beat_post(session_idx, n), "@alice").to_string();
+                            if ws.send(Message::text(frame)).await.is_err() {
+                                break;
+                            }
+                            next_beat = Some((std::time::Instant::now() + p, p));
+                        }
+                    }
+                    session_closes.fetch_add(1, Ordering::SeqCst);
+                });
+                continue;
+            }
+            // users/me：读完整请求头（GET 无 body）后应答
+            let hit = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut buf = Vec::new();
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let (status, body) = if hit <= fail_first {
+                *last_fail_at.lock().unwrap() = Some(std::time::Instant::now());
+                (
+                    "HTTP/1.1 500 Internal Server Error",
+                    r#"{"id":"","message":"temporary upstream error"}"#,
+                )
+            } else {
+                (
+                    "HTTP/1.1 200 OK",
+                    r#"{"id":"botuser1","username":"testbot"}"#,
+                )
+            };
+            let resp = format!(
+                "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (format!("http://{addr}"), probe)
+}
+
+async fn start_and_await_first_inbound(base: String) -> (MattermostChannel, InboundMessage) {
+    let (tx, mut rx) = broadcast::channel(16);
+    let ch = MattermostChannel::new(test_config(base), tx).unwrap();
+    ch.start()
+        .await
+        .expect("start 必须成功（users/me 失败不阻塞启动）");
+    let inbound = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+        .await
+        .expect("入站消息超时：posted 被空身份会话丢弃（通道假活）")
+        .expect("bus 未关闭");
+    assert_eq!(inbound.channel, "mattermost");
+    assert_eq!(inbound.sender_id, "user1");
+    assert_eq!(inbound.chat_id, "chan1");
+    assert_eq!(inbound.content, "hello from mattermost");
+    (ch, inbound)
+}
+
+/// 回归锁（BUG-20261226-003）：启动期 users/me 瞬时失败延续到补试——补试
+/// 必须按退避重试，而不是带着空身份建会话（空身份会话 posted 全量丢弃 =
+/// 通道 running 但入站全聋）。049 的锁只钉了重构不漂移，没有行为锁。
+#[tokio::test]
+async fn bug003_identity_retry_failure_gates_ws_session_until_resolved() {
+    let (base, probe) = spawn_fake_mattermost(2).await;
+    let (ch, _inbound) = start_and_await_first_inbound(base).await;
+
+    // 顺序：WS 升级前 users/me 已成功（失败 2 次后第 3 次成功）
+    let (hits_at_upgrade, upgrade_at) = probe.upgrade.lock().unwrap().expect("必须发生过 WS 升级");
+    assert_eq!(hits_at_upgrade, 3, "WS 会话必须在身份校验成功之后才建立");
+    assert_eq!(
+        probe
+            .users_me_hits
+            .load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "身份解析后不再补试"
+    );
+    assert_eq!(
+        probe.upgrades.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "正常启动只建一条会话"
+    );
+    assert_eq!(ch.bot_user_id(), "botuser1");
+    // 退避下界：最后一次失败应答 → WS 升级的间隔 ≥ 900ms（INITIAL_BACKOFF=1s；
+    // 只断下界——上界受调度噪声影响不稳定）
+    let last_fail = probe
+        .last_fail_at
+        .lock()
+        .unwrap()
+        .expect("前两次 users/me 必须失败");
+    assert!(
+        upgrade_at.duration_since(last_fail) >= std::time::Duration::from_millis(900),
+        "补试失败必须退避后再试，实测间隔 {:?}",
+        upgrade_at.duration_since(last_fail)
+    );
+
+    ch.stop().await.unwrap();
+}
+
+/// 回归锁（BUG-20261226-003）：身份已知时重连循环头部零开销跳过——不产生
+/// 多余的 users/me 请求（049 契约「已有身份零开销跳过」）。
+#[tokio::test]
+async fn bug003_known_identity_skips_users_me_retry() {
+    let (base, probe) = spawn_fake_mattermost(0).await;
+    let (ch, _inbound) = start_and_await_first_inbound(base).await;
+
+    let (hits_at_upgrade, _) = probe.upgrade.lock().unwrap().expect("必须发生过 WS 升级");
+    assert_eq!(
+        hits_at_upgrade, 1,
+        "启动校验成功后循环头部不得再发 users/me"
+    );
+    assert_eq!(
+        probe
+            .users_me_hits
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        probe.upgrades.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "正常启动只建一条会话"
+    );
+
+    ch.stop().await.unwrap();
+}
+// ---------------------------------------------------------------------------
+// BUG-20261226-005：退避睡眠窗口内 stop() → start()，旧循环不得复活成第二条会话
+// ---------------------------------------------------------------------------
+
+/// 循环级锁：旧循环沉睡在身份补试的退避窗内时完成 stop→start——醒来看到的
+/// running 是新 start() 置回的 true，无代际检查时按存活继续 → 第二条会话
+/// 重复入站。时序确定性：旧循环的醒点落在观察窗内，不依赖 200ms 轮询相位。
+#[tokio::test]
+async fn bug005_stop_start_during_backoff_window_no_resurrection() {
+    use std::sync::atomic::Ordering;
+    let (base, probe) = spawn_fake_mattermost(2).await;
+    let (tx, mut rx) = broadcast::channel(16);
+    let ch = MattermostChannel::new(test_config(base), tx).unwrap();
+    ch.start().await.unwrap();
+    for _ in 0..200 {
+        if probe.users_me_hits.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(probe.users_me_hits.load(Ordering::SeqCst), 2);
+    ch.stop().await.unwrap();
+    ch.start().await.unwrap();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+        .await
+        .expect("首条入站超时")
+        .expect("bus 未关闭");
+    assert_eq!(first.content, "hello from mattermost");
+    // 断言一：旧循环的退避醒点落在此 3s 窗内，重复入站 = 复活实证
+    let dup = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await;
+    assert!(
+        dup.is_err(),
+        "stop→start 后出现重复入站：旧循环复活成第二条会话（upgrades={}）",
+        probe.upgrades.load(Ordering::SeqCst)
+    );
+    // 断言二：整段恰一次 WS 升级（新 start() 的那次）
+    assert_eq!(
+        probe.upgrades.load(Ordering::SeqCst),
+        1,
+        "WS 升级次数应为 1：旧循环复活会叠加第二次升级"
+    );
+}
+
+/// 会话级锁：健康会话存续期内 stop→start，旧会话须在 ws_session 的 200ms
+/// 轮询点识别代际失配退出（服务端观测到关闭、其心跳不再到达）；新 start()
+/// 的会话照常建立并投递心跳。宽限 600ms = 200ms 轮询 + 50ms 服务端检出粒度
+/// + 余量；宽限窗内到达的帧（含旧会话尾帧）不参与判定。
+#[tokio::test]
+async fn bug005_session_level_stop_start_closes_stale_session() {
+    use std::sync::atomic::Ordering;
+    let (base, probe) =
+        spawn_fake_mattermost_beat(0, Some(std::time::Duration::from_millis(300))).await;
+    let (tx, mut rx) = broadcast::channel(64);
+    let ch = MattermostChannel::new(test_config(base), tx).unwrap();
+    ch.start().await.unwrap();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+        .await
+        .expect("首条入站超时")
+        .expect("bus 未关闭");
+    assert_eq!(first.content, "hello from mattermost");
+    ch.stop().await.unwrap();
+    ch.start().await.unwrap();
+    // 宽限窗：旧会话退出检出（200ms 轮询 + 50ms 服务端粒度）应在此窗内完成
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    while rx.try_recv().is_ok() {} // 排空宽限窗缓冲帧，不参与判定
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+    let mut stale_beats = 0usize;
+    let mut fresh_beats = 0usize;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(m)) => {
+                if m.content.starts_with("beat-1-") {
+                    stale_beats += 1;
+                }
+                if m.content.starts_with("beat-2-") {
+                    fresh_beats += 1;
+                }
+            }
+            Ok(Err(_)) => continue, // Lagged 兜底（容量 64 不应触发）
+            Err(_) => break,        // 观察窗结束
+        }
+    }
+    assert_eq!(
+        stale_beats, 0,
+        "旧会话心跳在 stop→start 后仍到达：旧会话凭共享 running=true 存活（复活）"
+    );
+    assert!(
+        fresh_beats >= 2,
+        "新会话心跳缺失（夹具自证失效）：fresh_beats={fresh_beats}"
+    );
+    assert!(
+        probe.session_closes.load(Ordering::SeqCst) >= 1,
+        "服务端未观测到旧会话关闭"
+    );
+    assert_eq!(
+        probe.upgrades.load(Ordering::SeqCst),
+        2,
+        "升级次数应为 2（旧会话 + 新 start() 的会话）"
+    );
 }

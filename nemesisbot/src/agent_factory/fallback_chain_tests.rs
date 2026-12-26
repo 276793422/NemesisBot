@@ -135,3 +135,47 @@ fn model_only_entry_still_wraps_bug_20261216_023() {
         "model-only entry (no model_name key) must still wrap its fallback_to chain"
     );
 }
+
+/// BUG-20261226-046：`default_following` 跟随 wrapper 的**捕获降级态**
+/// （槽空 = 从未 set_default 热切——槽唯一写点是运行期 WSAPI
+/// set_default/update_field，gateway 启动不写槽）回落捕获 provider，
+/// 捕获态不包 `fallback_to` 链 = 从未热切的 gateway 上条目声明的链
+/// 静默缺失。023 横扫把 cluster.rs / spec.rs 跟随臂定性为「跟随已包链
+/// 的统一默认槽（继承链）✓」——该推理只对槽已写形态成立，漏看捕获
+/// 降级臂。修复 = 会话 loop 装配点（集群 loop / 项目+selfbuilt 两臂）
+/// 统一先包链再进 wrapper。本锁钉装配接线序：两文件中
+/// `default_following(` 调用之前必须存在 `wrap_fallback_chain(` 调用
+/// （ctx.rs / post_agent.rs 的跟随臂是 workflow/guardian/SSE 杂务
+/// 单目的直调 lane——链是 loop 恢复器官，杂务面不适用，刻意不包，
+/// 不在本锁范围）。
+#[test]
+fn following_wrappers_captured_path_is_chain_wrapped_bug_20261226_046() {
+    let man = env!("CARGO_MANIFEST_DIR");
+    for rel in ["src/agent_factory/cluster.rs", "src/agent_factory/spec.rs"] {
+        let path = std::path::Path::new(man).join(rel);
+        let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        let wrap = src
+            .find("wrap_fallback_chain(")
+            .unwrap_or_else(|| panic!("{rel}: 缺 wrap_fallback_chain 装配"));
+        let follow = src
+            .find("default_slot::default_following(")
+            .unwrap_or_else(|| panic!("{rel}: 缺 default_following 装配"));
+        assert!(
+            wrap < follow,
+            "{rel}: default_following 捕获降级态必须先包 fallback 链 \
+                 （BUG-20261226-046：槽空回落捕获 provider，裸捕获 = 链静默缺失）"
+        );
+        // spec.rs 加固：wrap 必须先于 project/selfbuilt 分臂判别式——
+        // 若退回 023 形态（wrap 只钉进 project 臂、selfbuilt 跟随臂裸
+        // 捕获），wrap 位置会落到判别式之后，本断言红。
+        if rel.ends_with("spec.rs") {
+            let branch = src
+                .find("loop_origin.starts_with(\"project:\")")
+                .unwrap_or_else(|| panic!("{rel}: 缺 project/selfbuilt 分臂判别式"));
+            assert!(
+                wrap < branch,
+                "{rel}: 链包装必须提升到分臂之前（selfbuilt 跟随臂捕获态同链）"
+            );
+        }
+    }
+}

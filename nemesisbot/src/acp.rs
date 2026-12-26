@@ -1295,27 +1295,34 @@ impl SessionFactory for RealSessionFactory {
                 config_path,
             ));
             let (event_tx, event_rx) = tokio::sync::broadcast::channel(256);
+            // bot 资产锚定根（BUG-20261226-027）：专家定义/错误记录/dev_env
+            // 配置/审批台账等 bot 自有持久资产锚 bot home workspace——编辑器
+            // cwd 是执行围栏/用户工作树，不是 bot 资产落位（2026-11-16 裁决；
+            // BUG-20261218-001 五族修复的同教义 workspace 根级补齐）。
+            let asset_ws = acp_session_home_root(&self.home);
             // 专家子代理资源层（2026-11-13）：与 gateway 同型装配——ACP
-            // 出口不是专家旁路。专家定义跟随会话 workspace（cwd，与下方
-            // workspace 字段同根）；先借后移，字段求值序借用合法。
+            // 出口不是专家旁路。专家定义是 bot 域资产，锚 bot home workspace
+            //（BUG-20261226-027 前误锚 cwd——写面（建/存专家）会落用户项目树）。
             let experts_store = Arc::new(
-                crate::board::experts_store::ExpertsStore::new(&cwd)
+                crate::board::experts_store::ExpertsStore::new(&asset_ws)
                     .with_config_path(experts_config_path),
             );
             // 会话错误记录（v1 纯追加旁路，与 gateway/run 同源装配）。
+            // 锚 bot 资产根（logs/session_errors 不落编辑器 cwd）。
             let se_enabled = cfg
                 .session_error
                 .as_ref()
                 .map(|s| s.recording)
                 .unwrap_or(true);
-            nemesis_agent::r#loop::session_error_recorder::init(cwd.clone(), se_enabled);
+            nemesis_agent::r#loop::session_error_recorder::init(asset_ws.clone(), se_enabled);
             // 本机开发环境工具链启动锚点自检（与 gateway/run 同源策略，同步
             // await——ACP 会话装配本来就有进程级一次性成本；首扫只发生一次，
             // 后续会话走轻量锚点校验）。失败诚实 warn 不阻塞会话装配。
+            // 配置锚 bot 资产根（config/config.dev_env.json 是 bot 域工具链
+            // 资源库，不落编辑器 cwd——BUG-20261226-027）。
             {
-                let dev_env_cfg_path = nemesis_path::resolve_dev_env_config_path_in_workspace(
-                    &std::path::PathBuf::from(&cwd),
-                );
+                let dev_env_cfg_path =
+                    nemesis_path::resolve_dev_env_config_path_in_workspace(&asset_ws);
                 match nemesis_agent::dev_env::verify_and_repair_on_startup(&dev_env_cfg_path).await
                 {
                     Ok(report) => {
@@ -1341,6 +1348,10 @@ impl SessionFactory for RealSessionFactory {
             let shared = Arc::new(crate::agent_factory::SharedResources {
                 home: self.home.clone(),
                 workspace: cwd,
+                // bot 资产锚定根（BUG-20261226-027）：build_agent_loop 内的
+                // workspace 根级资产族经 asset_workspace_dir() 取 bot home
+                // workspace，与下方 build 后的 set_session_home_root 同源。
+                asset_workspace: asset_ws,
                 config_store,
                 security_plugin,
                 mcp_enabled: cfg.mcp.as_ref().map(|m| m.enabled).unwrap_or(false),
@@ -1383,11 +1394,12 @@ impl SessionFactory for RealSessionFactory {
             // security feature 关闭时槽是占位，审批整层不存在。
             #[cfg(feature = "security")]
             {
-                // 审批台账（本会话工作区的 tasks.db；开失败诚实降级为
-                // None——审批照常，仅丢重启补裁记账）。
+                // 审批台账（bot 资产根的 tasks.db——BUG-20261226-027 前误锚
+                // 编辑器 cwd，审批卡一弹用户项目树就长出 tasks.db*；开失败
+                // 诚实降级为 None——审批照常，仅丢重启补裁记账）。
                 let journal = {
                     let db_path = nemesis_path::resolve_tasks_db_path_in_workspace(
-                        shared.workspace_dir().as_path(),
+                        &shared.asset_workspace_dir(),
                     );
                     match nemesis_taskstore::TaskDb::open(&db_path) {
                         Ok(db) => Some(std::sync::Arc::new(

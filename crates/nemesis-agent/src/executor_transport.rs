@@ -25,9 +25,10 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 // 协议本体（wire structs / Transport trait / 交换原语 / TransportError /
 // call_id / v2 请求行构造）单一真相源在薄 crate——这里 re-export 保兼容。
 pub use nemesis_exec_protocol::{
-    BoxStreamRead, BoxStreamWrite, ExecutorRequestOwned, ExecutorRequestRef, ExecutorResponseWire,
-    ExecutorStream, PROTOCOL_V2, TransportError, build_v2_request_line, call_over_halves,
-    new_call_id, read_response, send_request_line, split_duplex,
+    BoundedLine, BoxStreamRead, BoxStreamWrite, ExecutorRequestOwned, ExecutorRequestRef,
+    ExecutorResponseWire, ExecutorStream, MAX_FRAME_BYTES, PROTOCOL_V2, TransportError,
+    build_v2_request_line, call_over_halves, new_call_id, read_line_bounded, read_response,
+    send_request_line, split_duplex,
 };
 
 // ---------------------------------------------------------------------------
