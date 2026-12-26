@@ -1978,6 +1978,56 @@ async fn shutdown_all_during_inflight_request_still_tree_kills_grandchild() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// BUG-20261227-060：kill_tree_or_defer 两态回归锁——快路（无争用）立即树
+// 杀；争用面（in-flight request 持 inner 锁）调用立即返回且延迟臂在放锁
+// 后收网。旧形态（恢复路径 4 处裸 try_lock 争用静默跳过）在放锁后永不杀
+// ——最后一段断言对其翻红。Windows 形态测试（.cmd shim 结构 + 孙进程
+// PID 存在性断言）；POSIX shim 用 exec 同 PID 无孙进程面，修复代码跨平台
+// 无害（kill_tree 注释自述 process group 使直接杀足够）。
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kill_tree_or_defer_fast_path_and_contended_deferred_both_tree_kill() {
+    // —— 状态 1：快路（无争用）→ 立即树杀，孙进程收网 ——
+    let (dir, _path) = plant_fake_gopls("default");
+    let mgr = LspManager::new(Some(Duration::from_secs(30)), None);
+    let go = dir.path().join("main.go");
+    mgr.query(LspOp::Hover, &go, 0, 0).await.unwrap();
+    let s1 = mgr.sessions.lock().await.values().next().unwrap().clone();
+    let shim1 = s1.inner.lock().await.child.id().expect("shim pid");
+    let py1 = windows_child_pid(shim1).expect("python grandchild pid");
+    kill_tree_or_defer(&s1).await;
+    assert!(
+        wait_pid_gone(py1, Duration::from_secs(10)).await,
+        "fast path must tree-kill immediately (grandchild {py1})"
+    );
+
+    // —— 状态 2：争用面（BUG-20261227-060 本体）——
+    // guard 持锁 = 模拟 in-flight request。争用调用必须不阻塞（延迟臂入
+    // 场即返回），且持锁窗口内树必须仍活（延迟臂没抢跑）。
+    let mgr2 = LspManager::new(Some(Duration::from_secs(30)), None);
+    mgr2.query(LspOp::Hover, &go, 0, 0).await.unwrap();
+    let s2 = mgr2.sessions.lock().await.values().next().unwrap().clone();
+    let shim2 = s2.inner.lock().await.child.id().expect("shim pid");
+    let py2 = windows_child_pid(shim2).expect("python grandchild pid");
+    let guard = s2.inner.lock().await;
+    kill_tree_or_defer(&s2).await;
+    assert!(
+        !wait_pid_gone(py2, Duration::from_millis(400)).await,
+        "contended call must defer: the tree stays alive while the guard is held"
+    );
+    drop(guard); // 放锁 → 延迟臂拿锁 tree-kill
+    assert!(
+        wait_pid_gone(py2, Duration::from_secs(10)).await,
+        "deferred arm must tree-kill after the guard drops (grandchild {py2})"
+    );
+
+    let _ = mgr.shutdown_all().await;
+    let _ = mgr2.shutdown_all().await;
+}
+
 // ===========================================================================
 // 批次 4（统一围栏 / LSP 多根）：查询前 didOpen（H-OPEN 根修）+ 多根单
 // 会话 + folder 注册表（去重 / 动态补发 / 声明形态按服务器分化）
