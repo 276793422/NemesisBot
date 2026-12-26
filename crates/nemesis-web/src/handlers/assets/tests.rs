@@ -363,3 +363,146 @@ fn memory_stats_config_dir_follows_workspace_truth_source() {
         );
     }
 }
+
+/// 最小 AppState 字面量（183 装配形态；per-combo cfg 臂让任意 feature 组合
+/// 可编译——memory_stats_config_dir_follows_workspace_truth_source 同款）。
+fn bare_state(ws: &str, home: Option<&str>) -> std::sync::Arc<crate::api_handlers::AppState> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+    std::sync::Arc::new(crate::api_handlers::AppState {
+        cors_manager: None,
+        events_snapshot: None,
+        auth_token: String::new(),
+        session_count: std::sync::Arc::new(AtomicUsize::new(0)),
+        workspace: Some(ws.to_string()),
+        home: home.map(|h| h.to_string()),
+        version: "test".to_string(),
+        start_time: Instant::now(),
+        model_name: std::sync::Arc::new(parking_lot::Mutex::new(String::new())),
+        model_base: std::sync::Arc::new(parking_lot::Mutex::new(String::new())),
+        model_has_key: std::sync::Arc::new(AtomicBool::new(false)),
+        event_hub: std::sync::Arc::new(crate::events::EventHub::new()),
+        running: std::sync::Arc::new(AtomicBool::new(true)),
+        session_manager: std::sync::Arc::new(crate::session::SessionManager::with_default_timeout()),
+        inbound_tx: None,
+        streaming_provider: None,
+        ws_router: None,
+        agent_service: None,
+        data_store: None,
+        memory_manager: None,
+        forge: None,
+        agent_loop: std::sync::Arc::new(parking_lot::RwLock::new(None)),
+        cluster: None,
+        quic_relay: None,
+        mail_plugin: None,
+        cluster_service: None,
+        cluster_log_dir: None,
+        workflow_engine: None,
+        #[cfg(feature = "workflow")]
+        chat_secret_store: std::sync::Arc::new(
+            nemesis_workflow::chat_secrets::ChatSecretStore::in_memory(),
+        ),
+        #[cfg(not(feature = "workflow"))]
+        chat_secret_store: std::sync::Arc::new(()),
+        #[cfg(feature = "workflow")]
+        webhook_rate_limiter: std::sync::Arc::new(
+            crate::handlers::workflow::WebhookRateLimiter::new(),
+        ),
+        #[cfg(not(feature = "workflow"))]
+        webhook_rate_limiter: std::sync::Arc::new(()),
+        internal_cmd_tx: None,
+        estop: None,
+        estop_audit: None,
+        background_registry: None,
+        signature_verify: None,
+        skills_install_gate: None,
+        session_stats: None,
+        cron: None,
+        board: None,
+    })
+}
+
+fn write_home_config(dir: &std::path::Path, cfg: serde_json::Value) -> String {
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_string(&cfg).expect("serialize config"),
+    )
+    .expect("write config.json");
+    dir.to_string_lossy().to_string()
+}
+
+// BUG-20261226-026 回归：build_inventory 默认模型标志此前是内联双等谓词
+// （models.rs ref_owner 头注释明令禁止的第二套判定）——①别名形态
+// （default_llm = model 末段）漏标全 false；②复制体共享模型串双行双标；
+// 与 models.list 展示面分叉。修复 = 消费 ref_owner 单一实现。三臂：
+// 别名认到归属行 / 共享串只标首命中 / 空 ref 全 false（本面刻意不沿用
+// 位置默认假装有——models.list 的空值回退是展示面旧行为，不在本面跟随）。
+#[test]
+fn models_default_flag_follows_ref_owner_single_implementation() {
+    let dir1 = tempfile::tempdir().expect("tempdir");
+    let home1 = write_home_config(
+        dir1.path(),
+        json!({
+            "model_list": [
+                { "model_name": "m1", "model": "vendor/x",
+                  "api_base": "http://127.0.0.1:1/v1", "api_key": "k", "protocol": "openai" },
+                { "model_name": "m2", "model": "vendor/s",
+                  "api_base": "http://127.0.0.1:1/v1", "api_key": "k", "protocol": "openai" }
+            ],
+            "agents": { "defaults": { "llm": "x" } }
+        }),
+    );
+    let out = super::build_inventory(&bare_state(&home1, Some(&home1)), &home1, Some(&home1));
+    let rows = out["models"]["rows"].as_array().expect("model rows");
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows[0]["default"].as_bool().unwrap(),
+        "别名末段形态（llm=x ↔ vendor/x）认到归属行 m1（修复前内联双等漏标全 false）"
+    );
+    assert!(!rows[1]["default"].as_bool().unwrap(), "非归属行不标默认");
+
+    let dir2 = tempfile::tempdir().expect("tempdir");
+    let home2 = write_home_config(
+        dir2.path(),
+        json!({
+            "model_list": [
+                { "model_name": "c1", "model": "dup",
+                  "api_base": "http://127.0.0.1:1/v1", "api_key": "k", "protocol": "openai" },
+                { "model_name": "c2", "model": "dup",
+                  "api_base": "http://127.0.0.1:1/v1", "api_key": "k", "protocol": "openai" }
+            ],
+            "agents": { "defaults": { "llm": "dup" } }
+        }),
+    );
+    let out = super::build_inventory(&bare_state(&home2, Some(&home2)), &home2, Some(&home2));
+    let rows = out["models"]["rows"].as_array().expect("model rows");
+    let flags: Vec<bool> = rows
+        .iter()
+        .map(|r| r["default"].as_bool().unwrap())
+        .collect();
+    assert_eq!(
+        flags,
+        vec![true, false],
+        "复制体共享模型串只标首命中（修复前内联双等双标 [true,true]）"
+    );
+
+    let dir3 = tempfile::tempdir().expect("tempdir");
+    let home3 = write_home_config(
+        dir3.path(),
+        json!({
+            "model_list": [
+                { "model_name": "solo", "model": "vendor/solo",
+                  "api_base": "http://127.0.0.1:1/v1", "api_key": "k", "protocol": "openai" }
+            ]
+        }),
+    );
+    let out = super::build_inventory(&bare_state(&home3, Some(&home3)), &home3, Some(&home3));
+    let rows = out["models"]["rows"].as_array().expect("model rows");
+    for r in rows {
+        assert!(
+            !r["default"].as_bool().unwrap(),
+            "空 default_llm 全 false（刻意设计：不沿用位置默认假装有）"
+        );
+    }
+}
