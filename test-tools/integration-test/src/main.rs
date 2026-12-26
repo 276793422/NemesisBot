@@ -15,6 +15,8 @@ mod cli_tests;
 mod connectors_ws_tests;
 mod cors_ws_tests;
 mod eval_rules_ws_tests;
+#[cfg(test)]
+mod fence_premise_tests;
 mod forge_tests;
 mod gateway_tests;
 mod mail_ws_tests;
