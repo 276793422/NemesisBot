@@ -138,7 +138,10 @@ fn cmd_list(workspace: &std::path::Path) -> Result<()> {
         } else {
             (dir_name.clone(), String::new())
         };
-        let is_active = dir_name == active;
+        // BUG-20261226-025：存量旧标记可能是用户原拼写（修复前激活写
+        // 侧未归一），列表激活判定与 web cmd_list 同走 ASCII 大小写
+        // 不敏感口径。
+        let is_active = dir_name.eq_ignore_ascii_case(&active);
         let is_default = dir_name == "default";
         entries.push((dir_name, name, emoji, is_active, is_default));
     }

@@ -483,6 +483,18 @@ mod wave_b {
         cmd_list(ws).expect("带 marker + 杂散文件 + 多人格的 list 应 Ok");
     }
 
+    /// BUG-20261226-025：存量非归一标记（修复前写侧把用户原拼写写进
+    /// _active.json）下 CLI list 不炸且照常列出——读侧激活判定与
+    /// web cmd_list 同走 ASCII 大小写不敏感口径。
+    #[test]
+    fn wave_b_list_legacy_noncanonical_marker_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        wb_seed(ws, "custom", "identity-custom");
+        wb_active(ws, "CUSTOM");
+        cmd_list(ws).expect("非归一旧标记 → Ok（读侧不敏感防御）");
+    }
+
     /// cmd_install 已安装早退：在 GitHub fetch 之前 bail（273-282），
     /// 经 run() 分发触达对应 arm（40）。这是 Install 唯一可离线测的路径。
     #[tokio::test]
