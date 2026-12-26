@@ -158,7 +158,7 @@ description: 定义完整的结构化开发流程，包括预研、计划、开�
 2. **集成测试**
    - 测试模块间的交互
    - 验证接口正确性
-   - 运行：`cargo test -p integration-test`
+   - 运行：`cargo run -p integration-test`（纯 bin runner——套件必须 `cargo run`，`cargo test` 只跑 runner 自身单测，一个套件都不跑）
 
 3. **系统测试**
    - 测试完整的功能流程
@@ -384,8 +384,8 @@ test-tools/
 |---------|------|------|---------|
 | 单元测试 | `crates/<name>/src/*.rs` 内 `#[cfg(test)] mod tests` | 内联在源码中 | `cargo test -p <crate-name>` |
 | 集成测试 | `crates/<name>/tests/*.rs` | 独立测试文件 | `cargo test -p <crate-name>` |
-| CLI 集成测试 | `test-tools/integration-test/` | 端到端 CLI 测试 | `cargo test -p integration-test` |
-| 集群测试 | `test-tools/cluster-test/` | P2P 集群测试 | `cargo test -p cluster-test` |
+| CLI 集成测试 | `test-tools/integration-test/` | 端到端 CLI 测试 | `cargo run -p integration-test` |
+| 集群测试 | `test-tools/cluster-test/` | P2P 集群测试 | `cargo run -p cluster-test` |
 
 ### 测试编写规范
 
@@ -574,7 +574,7 @@ docs/PLAN/2026-05-15_XXX_FEATURE_开发计划.md
 - [ ] 中/大型特性（命中触发规则）设计文档已完成，实现与设计一致
 - [ ] 所有开发步骤按计划完成
 - [ ] 单元测试全部通过（`cargo test -p <crate>`）
-- [ ] 集成测试全部通过（`cargo test -p integration-test`）
+- [ ] 集成测试全部通过（`cargo run -p integration-test`）
 - [ ] 系统测试全部通过
 - [ ] 回归测试全部通过（`cargo test --workspace`）
 - [ ] **项目整体编译成功**（`cargo build --release -p nemesisbot`）
