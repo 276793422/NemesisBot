@@ -1512,3 +1512,71 @@ fn test_full_section_carries_shell_view_note() {
     assert!(s.contains("list_dir"), "提示句应点名 list_dir: {s}");
     assert!(s.ends_with("请用 list_dir 或 read_file 工具核对。"), "{s}");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261226-043：子目录枚举分类（NotFound / 读失败分流，清单缺项可见）
+// ---------------------------------------------------------------------------
+
+/// NotFound = Ok(None)（缺席合法形态）；合法目录 = Ok(Some(字典序子目录，
+/// 只含目录)；目录路径是文件 = Err 点名路径——静默吞会让层级清单/写穿透
+/// 清单无声缺项。
+#[test]
+fn read_subdirs_classified_split_not_found_failure_and_entries() {
+    let dir = tmp_dir("r6706_subdirs");
+    std::fs::create_dir_all(dir.join("b_sub")).unwrap();
+    std::fs::create_dir_all(dir.join("a_sub")).unwrap();
+    std::fs::write(dir.join("plain_file.txt"), "x").unwrap();
+
+    let out = read_subdirs_classified(&dir).expect("合法目录应枚举成功");
+    let subdirs = out.expect("有子目录");
+    let names: Vec<String> = subdirs
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["a_sub".to_string(), "b_sub".to_string()],
+        "字典序 + 只含目录"
+    );
+
+    // 对照臂：目录缺席 = 合法 None。
+    assert!(
+        read_subdirs_classified(&dir.join("nope"))
+            .expect("缺席不失败")
+            .is_none()
+    );
+
+    // 根级读失败（路径是文件）= Err 点名路径。
+    let file_path = dir.join("as_file");
+    std::fs::write(&file_path, "not a dir").unwrap();
+    let err = read_subdirs_classified(&file_path).expect_err("根级读失败必须 Err");
+    assert!(err.contains("读目录"), "{err}");
+    assert!(
+        err.contains(file_path.display().to_string().as_str()),
+        "错误须点名目录: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 声明装配降级不炸：code_root 不可读（路径是文件）时 knowledge_decl_section
+/// 仍返回（降级 = WARN + 清单缺项可见），不得 panic / 整体缺席连锁。
+#[test]
+fn knowledge_decl_section_degrades_when_code_root_unreadable() {
+    let dir = tmp_dir("r6706_decl_degrade");
+    let code = dir.join("code_root");
+    std::fs::write(&code, "not a dir").unwrap();
+    let cfg = KnowledgeConfig {
+        enabled: true,
+        pairs: vec![pair(
+            &code.display().to_string(),
+            &dir.join("info").display().to_string(),
+            TIANGONG_LOAD_POINTER,
+        )],
+        tiangong: None,
+    };
+    // 不可读根 = 根层 TIANGONG 不存在 → 声明 None（无命中），但路径必须
+    // 走完枚举分类臂不 panic。
+    let _ = knowledge_decl_section(&cfg);
+    let _ = std::fs::remove_dir_all(&dir);
+}

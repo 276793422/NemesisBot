@@ -3774,7 +3774,9 @@ pub fn append_boundary_event(session_key: &str, kind: &str, detail: &str) {
 pub fn migrate_nested_session_logs() {
     let pm = singleton();
     for root in [pm.sessions_log_dir(), pm.boundary_events_dir()] {
-        flatten_legacy_nested_dirs(&root);
+        if let Err(msg) = flatten_legacy_nested_dirs(&root) {
+            migration_log(&msg);
+        }
     }
 }
 
@@ -3785,12 +3787,29 @@ fn migration_log(msg: &str) {
     eprintln!("[chat_log] {msg}");
 }
 
-fn flatten_legacy_nested_dirs(root: &std::path::Path) {
+/// 根目录 NotFound = 无历史零操作（Ok）；其余根级读失败 = Err 上抛，由
+/// 调用方 [`migration_log`] 落 WARN（BUG-20261226-042：静默 return 违反
+/// 本函数声明的 D-2「凡失败 WARN」纪律——读不到 ≠ 没有，迁移无声未执行）。
+/// 子目录级/条目级失败 = [`migration_log`] 后继续（best-effort 文档口径）。
+fn flatten_legacy_nested_dirs(root: &std::path::Path) -> Result<(), String> {
     let entries = match fs::read_dir(root) {
         Ok(e) => e,
-        Err(_) => return, // 目录不存在 = 无历史，零操作
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(format!(
+                "平化迁移列根目录 {} 失败（迁移未执行）: {err}",
+                root.display()
+            ));
+        }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                migration_log(&format!("平化迁移枚举 {} 条目失败: {err}", root.display()));
+                continue;
+            }
+        };
         let child = entry.path();
         if !child.is_dir() {
             continue;
@@ -3799,11 +3818,23 @@ fn flatten_legacy_nested_dirs(root: &std::path::Path) {
             migration_log(&format!("平化迁移跳过非 UTF-8 目录: {}", child.display()));
             continue;
         };
-        let Ok(files) = fs::read_dir(&child) else {
-            continue;
+        let files = match fs::read_dir(&child) {
+            Ok(f) => f,
+            // BUG-20261226-042：子目录读失败原为静默 continue，同违 D-2。
+            Err(err) => {
+                migration_log(&format!("平化迁移读子目录 {} 失败: {err}", child.display()));
+                continue;
+            }
         };
         let mut moved = 0usize;
-        for f in files.flatten() {
+        for f in files {
+            let f = match f {
+                Ok(f) => f,
+                Err(err) => {
+                    migration_log(&format!("平化迁移枚举 {} 条目失败: {err}", child.display()));
+                    continue;
+                }
+            };
             let fp = f.path();
             if !fp.is_file() {
                 continue; // 更深的嵌套不追（现实键只一层 `/`）
@@ -3838,6 +3869,7 @@ fn flatten_legacy_nested_dirs(root: &std::path::Path) {
         }
         let _ = fs::remove_dir(&child); // 空了就删；非空（跳过/子目录）留着
     }
+    Ok(())
 }
 
 // S9 (quality-hardening goal 冲刺 S9): 独立测试文件挂载（声明式，无内联测试）。
