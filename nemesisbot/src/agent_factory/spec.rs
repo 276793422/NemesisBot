@@ -316,16 +316,21 @@ pub fn build_agent_loop_from_spec(
             w
         );
     }
+    // BUG-20261216-023：初装与热换同源——两臂统一先包 `fallback_to` 链
+    //（热换臂 reload_providers 同批已修；初装裸钉 = 首次 set_default 前
+    // 项目 loop 无链）。
+    // BUG-20261226-046：链包装提升到分臂之前——跟随臂（selfbuilt 记录
+    // loop）的捕获降级态（槽空 = 从未 set_default 热切，启动不写槽）
+    // 同样裸奔，与集群 loop 同族面。
+    let provider =
+        crate::agent_factory::wrap_fallback_chain(&cfg, &model_name, &project_dir, provider);
     let provider_arc: Arc<dyn nemesis_providers::router::LLMProvider> =
         if spec.loop_origin.starts_with("project:") {
             // 项目 loop：models.set_default 经 ProjectsBridge::reload_provider_all
             // 热换（重建保项目语境）——钉扎具体 provider。（判别式用
             // loop_origin 宿主形态标识，不用 agent_home——项目镜像记录
             // 缺位时 agent_home 也是 None，歧义。）
-            // BUG-20261216-023：初装与热换同源——钉扎前先包 `fallback_to`
-            // 链（热换臂 reload_providers 同批已修；初装裸钉 = 首次
-            // set_default 前项目 loop 无链）。
-            crate::agent_factory::wrap_fallback_chain(&cfg, &model_name, &project_dir, provider)
+            provider
         } else {
             // BUG-20261212-105：记录 loop（selfbuilt）模型热切漏臂——provider
             // 装配期钉死，统一默认槽跟随不到（AGENTS bridge 无 reload 通路）。
