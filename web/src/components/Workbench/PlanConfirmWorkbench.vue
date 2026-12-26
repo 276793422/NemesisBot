@@ -39,6 +39,7 @@ const prelClass = computed(() => {
 // 可编辑冻结验收标准与方案正文（加载载荷变化时同步初始值）。
 const editedAc = ref('')
 const editedPlanMd = ref('')
+const originalPlanMd = ref('')
 const editingPlanMd = ref(false)
 
 watch(
@@ -46,7 +47,8 @@ watch(
   (p) => {
     const acList = Array.isArray(p?.acceptance_criteria) ? p.acceptance_criteria : []
     editedAc.value = acList.map((s: string) => `- ${String(s).replace(/^[-*•]\s*/, '')}`).join('\n')
-    editedPlanMd.value = String(p?.plan_markdown || '')
+    originalPlanMd.value = String(p?.plan_markdown || '')
+    editedPlanMd.value = originalPlanMd.value
   },
   { immediate: true },
 )
@@ -70,8 +72,10 @@ function submitConfirm() {
   const reqPayload: Record<string, string> = {}
   const acTrim = editedAc.value.trim()
   if (acTrim) reqPayload.acceptance_criteria = acTrim
-  if (editingPlanMd.value && editedPlanMd.value.trim()) {
-    reqPayload.plan_markdown = editedPlanMd.value.trim()
+  // BUG-20261226-020：修订过的正文随卡上送（与编辑/预览态无关），未动原文不重送。
+  const mdTrim = editedPlanMd.value.trim()
+  if (mdTrim && mdTrim !== originalPlanMd.value.trim()) {
+    reqPayload.plan_markdown = mdTrim
   }
   emit('respond', {
     action: 'confirm',

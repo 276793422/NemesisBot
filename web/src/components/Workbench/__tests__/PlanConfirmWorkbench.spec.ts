@@ -72,6 +72,33 @@ describe('PlanConfirmWorkbench（requirement-dev 方案确认强人工闸）', (
     })
   })
 
+  it('BUG-20261226-020：编辑后切回预览再确认，修订正文不静默丢失（预览所见即所冻结）', async () => {
+    const w = mountPlanConfirm({
+      round: 1,
+      reject_count: 0,
+      acceptance_criteria: ['原标准'],
+      plan_markdown: '# 原方案',
+    })
+
+    await w.find('[data-test="plan-confirm-ac-input"]').setValue('- 修改后的标准')
+    // 进入编辑态修订正文 → 切回预览态（预览显示修订后文本）→ 确认。
+    await w.find('[data-test="plan-confirm-toggle-md"]').trigger('click')
+    await w.find('[data-test="plan-confirm-md-input"]').setValue('# 人工修订方案')
+    await w.find('[data-test="plan-confirm-toggle-md"]').trigger('click')
+    expect(w.find('.wb-md-preview').text()).toContain('# 人工修订方案')
+    await w.find('[data-test="plan-confirm-approve"]').trigger('click')
+
+    const emitted = w.emitted('respond')
+    expect(emitted).toBeTruthy()
+    expect(emitted![0][0]).toMatchObject({
+      action: 'confirm',
+      payload: {
+        acceptance_criteria: '- 修改后的标准',
+        plan_markdown: '# 人工修订方案',
+      },
+    })
+  })
+
   it('按意见返工（reject）：空意见拒绝提交，带意见 emit reject', async () => {
     const w = mountPlanConfirm({
       round: 2,
