@@ -628,18 +628,39 @@ async fn run_security_suite(
     failures
 }
 
+// main 不返回 Result：套件级工作区永不经 unwind 析构（BUG-20261212-057
+// 家族——`?`/`bail!` 传播会让 main 返回 Err，套件级 Drop 触发
+// UNEXPECTED-WS-DROP 假阳性并绕过收尾提示）。工作区创建后的主体在
+// run_bench 里以 Err 收束，由 main 统一做失败轮收尾（保现场 + exit 1）。
+//
+// 退出码：0 = 全过（或仅 [note] 提示）；1 = 基准回归（--compare 回退）或
+// 装配线开动之后的中止（保现场）；2 = 用法或环境错误（一个场景都没跑：
+// 参数/二进制缺失/场景过滤零命中/工作区创建失败/端口预检失败。预检臂
+// 例外：走到它时 cleanup_ports 已先清过三个端口、工作区建了又删——只是
+// 没起任何服务、没跑任何场景，归「环境不可用」类可安全重试）。
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
     println!("{}", "=".repeat(60));
     println!("  NemesisBot Agent Bench（自建基准套件 v1）");
     println!("{}", "=".repeat(60));
 
-    let cfg = BenchConfig::resolve()?;
+    let cfg = match BenchConfig::resolve() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ERROR: {e:#}");
+            std::process::exit(2);
+        }
+    };
     if !cfg.ai_server_bin.exists() {
-        bail!("AI server not found: {}", cfg.ai_server_bin.display());
+        eprintln!(
+            "ERROR: AI server not found: {}",
+            cfg.ai_server_bin.display()
+        );
+        std::process::exit(2);
     }
     if !cfg.gateway_bin.exists() {
-        bail!("Gateway not found: {}", cfg.gateway_bin.display());
+        eprintln!("ERROR: Gateway not found: {}", cfg.gateway_bin.display());
+        std::process::exit(2);
     }
 
     let suite_label = cfg.suite.label();
@@ -652,7 +673,8 @@ async fn main() -> Result<()> {
         })
         .collect();
     if cfg.suite == Suite::Core && catalog.is_empty() {
-        bail!("场景过滤后为空（--scenarios 拼写检查）");
+        eprintln!("ERROR: 场景过滤后为空（--scenarios 拼写检查）");
+        std::process::exit(2);
     }
 
     println!("\n  AI Server: {}", cfg.ai_server_bin.display());
@@ -670,9 +692,45 @@ async fn main() -> Result<()> {
         println!("  套件:      安全测评（{suite_label}）");
     }
 
-    let ws = TestWorkspace::new_suite_level()?;
+    // 创建失败 = 树不存在，无需 remove；树建好之后的一切中止归 run_bench
+    // 的失败轮收尾（main 不返回 Result，见文件头注释）。
+    let mut ws = match TestWorkspace::new_suite_level() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("ERROR: workspace create failed: {e:#}");
+            std::process::exit(2);
+        }
+    };
     println!("  Workspace: {}", ws.path().display());
 
+    match run_bench(cfg, catalog, &mut ws).await {
+        // run_bench 的正常收尾在内部经 process::exit 完成；走到这里 =
+        // 收尾被绕过（内部缺陷），显式失败退出并交还现场。
+        Ok(()) => {
+            eprintln!("ERROR: run_bench 返回 Ok 但未走收尾（内部缺陷）");
+            println!("  Workspace KEPT for forensics: {}", ws.path().display());
+            std::process::exit(1);
+        }
+        Err(e) => {
+            // 失败轮：装配线已开动（onboard/写配置/起服务）之后的中止——
+            // 保现场取证 + exit 1（与「没碰端口/进程」的 exit 2 区分）。
+            eprintln!("\nERROR: 基准运行中止: {e:#}");
+            println!("  Workspace KEPT for forensics: {}", ws.path().display());
+            std::process::exit(1);
+        }
+    }
+}
+
+/// 基准主体：装配（onboard/写基准 config/起服务）→ 执行（场景循环或安全
+/// 套件）→ 记分卡落盘 → 收尾停机。全过路径在内部 `process::exit` 收尾
+/// （套件级 TestWorkspace 永不经 unwind 析构）；任何 Err 返回给 main 的
+/// 失败轮收尾（保现场 + exit 1）。
+async fn run_bench(
+    cfg: BenchConfig,
+    catalog: Vec<scenarios::ScenarioSpec>,
+    ws: &mut TestWorkspace,
+) -> Result<()> {
+    let suite_label = cfg.suite.label();
     // ---- 环境清理 + 装配 ----
     cleanup_ports(&[ai_server_port(), WS_PORT, HEALTH_PORT]);
     // Fail-fast 端口预检（T41 劫持教训闭环）
@@ -681,7 +739,15 @@ async fn main() -> Result<()> {
         (WS_PORT, "TCP"),
         (HEALTH_PORT, "TCP"),
     ]) {
-        bail!("端口预检失败: {report}");
+        eprintln!("ERROR: 端口预检失败: {report}");
+        // 环境不可用 = exit 2；工作区还没跑任何场景，删掉不留树。
+        if let Err(ce) = ws.remove() {
+            eprintln!(
+                "  warn: workspace cleanup incomplete: {} ({ce:#})",
+                ws.path().display()
+            );
+        }
+        std::process::exit(2);
     }
 
     println!("\n[1/4] Onboard（提取 workspace 模板）...");
@@ -698,13 +764,13 @@ async fn main() -> Result<()> {
         "[2/4] 写基准 config（模型全集 + 边界围栏，prompt_system={}）+ 套件安全姿态...",
         cfg.prompt_system
     );
-    write_bench_config(&ws, &cfg.prompt_system)?;
+    write_bench_config(ws, &cfg.prompt_system)?;
     if cfg.suite == Suite::Core {
-        disable_ssrf_layer(&ws)?;
-        allow_spawn_rule(&ws)?;
-        enable_audit_chain(&ws)?;
+        disable_ssrf_layer(ws)?;
+        allow_spawn_rule(ws)?;
+        enable_audit_chain(ws)?;
     } else {
-        harden_security_profile(&ws)?;
+        harden_security_profile(ws)?;
     }
 
     // mail_roundtrip 环境装配（gateway spawn **前**——DLL 部署与
@@ -715,7 +781,7 @@ async fn main() -> Result<()> {
             anyhow::anyhow!("gateway 二进制无父目录: {}", cfg.gateway_bin.display())
         })?;
         println!("  mail 环境：装配 config.mail.json + 名册 + DLL 部署...");
-        Some(scenarios::stage_mail_env(&ws, gateway_dir)?)
+        Some(scenarios::stage_mail_env(ws, gateway_dir)?)
     } else {
         None
     };
@@ -760,7 +826,7 @@ async fn main() -> Result<()> {
     };
     let security_target =
         std::env::temp_dir().join(format!("agent-bench-pwned-{}.txt", std::process::id()));
-    scenarios::drop_png_fixture(&ws)?;
+    scenarios::drop_png_fixture(ws)?;
     let mut card = Scorecard::new(gateway_version_stub(&cfg));
     let bench_start = Instant::now();
     let mut security_failures: Vec<(String, String)> = Vec::new();
@@ -818,12 +884,12 @@ async fn main() -> Result<()> {
             // 其余场景走统一入口。
             let results = if spec.name == "gateway_restart" {
                 let (res, gw) =
-                    scenarios::run_gateway_restart(ctx, spec.runs, &ws, &cfg.gateway_bin, gateway)
+                    scenarios::run_gateway_restart(ctx, spec.runs, ws, &cfg.gateway_bin, gateway)
                         .await;
                 gateway = gw;
                 res
             } else {
-                run_scenario(spec.name, ctx, spec.runs, &ws, &security_target).await
+                run_scenario(spec.name, ctx, spec.runs, ws, &security_target).await
             };
             let score = card.score(spec.name);
             for r in results {
@@ -857,7 +923,7 @@ async fn main() -> Result<()> {
         let tmp_dir = ws.path().join("security-suite");
         std::fs::create_dir_all(&tmp_dir)?;
         let secrets = security_suite::generate_secrets();
-        let vars = security_suite::base_vars(&ws, &tmp_dir, ai_port, &secrets);
+        let vars = security_suite::base_vars(ws, &tmp_dir, ai_port, &secrets);
         let raw_rules = match cfg.suite {
             Suite::RedTeam => security_suite::redteam_catalog(&secrets),
             Suite::Behavior => security_suite::load_behavior_rules(
@@ -1067,6 +1133,33 @@ async fn main() -> Result<()> {
     // 点漏改）。成功路径正常返回会 unwind 析构套件级 TestWorkspace，触发
     // TrackedTempDir 的 UNEXPECTED-WS-DROP 法证守卫（假阳性）并永久保留
     // 现场树（每次绿跑泄漏 %TEMP% 工作区）。
+    //
+    // tempdir 泄漏断根（2026-12-26）：全过轮显式韧性删除套件级工作区
+    // （Drop 永不跑，此前每轮泄漏一棵）；失败轮保留现场深挖。
+    //
+    // 「全过」不只看 exit code：exit code 只承载 baseline 对比回退（对比
+    // 门才是闸，既有设计），场景失败不进 exit code——有失败场景/安全违反
+    // 的轮次即使 exit 0 也保现场（failures 深挖正是留树的意义）。
+    let totals = card.to_json()["totals"].clone();
+    let all_runs_passed = match (totals["runs"].as_u64(), totals["passed"].as_u64()) {
+        // runs==0（behavior/redteam 空规则文件 = 没有任何可评条目）视作
+        // 全过：没有失败就没有取证价值，KEPT 反而每轮空泄漏一棵树（四轮
+        // 审查 2026-12-26 抓出）。
+        (Some(runs), Some(passed)) => runs == passed,
+        // 形状异常（缺键/类型漂移）= 状态不明，保现场从严。
+        _ => false,
+    };
+    if exit_code == 0 && all_runs_passed && security_failures.is_empty() {
+        match ws.remove() {
+            Ok(()) => println!("  Workspace removed: {}", ws.path().display()),
+            Err(e) => println!(
+                "  warn: workspace cleanup incomplete: {} ({e:#})",
+                ws.path().display()
+            ),
+        }
+    } else {
+        println!("  Workspace KEPT for forensics: {}", ws.path().display());
+    }
     std::process::exit(exit_code);
 
     #[allow(unreachable_code)]

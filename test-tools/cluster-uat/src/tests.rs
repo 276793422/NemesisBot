@@ -364,3 +364,72 @@ fn u_prep_needed_false_for_other_tests() {
     assert!(!sel(Some("T-MRG"), &[]));
     assert!(!sel(Some("VM-BROWSER"), &[]));
 }
+
+// --- CLI 解析（BUG：未知旗标/缺值静默 = 拼错旗标退化成静默全量跑；与
+// integration-test 旧解析器同族病，同口径 loud 报错）---
+
+use crate::parse_args_from;
+
+/// parse_args_from 从下标 1 开始消费（0 = 程序名），测试统一补程序名。
+fn cli<const N: usize>(list: [&str; N]) -> Vec<String> {
+    let mut v = vec!["cluster-uat".to_string()];
+    v.extend(list.iter().map(|s| s.to_string()));
+    v
+}
+
+#[test]
+fn parse_no_args_is_default() {
+    let a = parse_args_from(&cli([])).unwrap();
+    assert!(a.filter.is_none());
+    assert!(a.excludes.is_empty());
+}
+
+#[test]
+fn parse_happy_path_filter_and_repeated_excludes() {
+    let a = parse_args_from(&cli([
+        "--filter",
+        "T-MRG",
+        "--exclude",
+        "T-MRG-4",
+        "--exclude",
+        "T-MRG-5",
+    ]))
+    .unwrap();
+    assert_eq!(a.filter.as_deref(), Some("T-MRG"));
+    assert_eq!(a.excludes, vec!["T-MRG-4", "T-MRG-5"]);
+}
+
+#[test]
+fn parse_unknown_flag_is_error_not_silent_full_run() {
+    // 旧解析器 `_ => {}` 静默忽略：拼错旗标 = 静默全量跑（回归锁）。
+    let err = parse_args_from(&cli(["--fitler", "x"]))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--fitler"), "{err}");
+}
+
+#[test]
+fn parse_missing_value_is_error_not_silent_none() {
+    // 旧解析器末位缺值静默落 None = 全量跑（回归锁）。
+    assert!(parse_args_from(&cli(["--filter"])).is_err());
+    assert!(parse_args_from(&cli(["--exclude"])).is_err());
+}
+
+#[test]
+fn parse_value_slot_occupied_by_next_flag_or_empty_is_error() {
+    assert!(parse_args_from(&cli(["--filter", "--exclude", "x"])).is_err());
+    assert!(parse_args_from(&cli(["--exclude", "--filter", "x"])).is_err());
+    assert!(parse_args_from(&cli(["--filter", ""])).is_err());
+}
+
+#[test]
+fn zero_match_is_failure_only_when_selection_active() {
+    use crate::zero_match_failure;
+    // 过滤串在场 + 零执行 = 失败（拼错 filter/exclude 的静默绿跑回归锁）。
+    assert!(zero_match_failure(true, 0));
+    // 无过滤（或全量）+ 零执行不可能发生，但语义上不算零命中失败。
+    assert!(!zero_match_failure(false, 0));
+    // 有过滤且真的执行了 = 正常绿。
+    assert!(!zero_match_failure(true, 1));
+    assert!(!zero_match_failure(true, 83));
+}
