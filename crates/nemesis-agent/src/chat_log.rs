@@ -2415,7 +2415,13 @@ pub fn first_user_message(session_key: &str, max_chars: usize) -> Option<String>
     // 坏尾行不应让标题输入整文件丢失。
     let data = nemesis_utils::file::read_lossy_to_string(&log_path(session_key)).ok()?;
     for line in data.lines() {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        // 静态加密：信封行先解密再解析（BUG-20261227-053）——此前漏解密，
+        // 加密档信封行 JSON 可解析但无 role 字段恒 continue，首条 user 消息
+        // 恒取不到，E7 会话标题自动生成静默失效；明文行 decrypt_line 零拷贝
+        // 放行（与 read_chat_log 读面同一纪律）。
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(
+            &nemesis_utils::storage_enc::decrypt_line(line),
+        ) else {
             continue;
         };
         if v.get("role").and_then(|r| r.as_str()) != Some("user") {

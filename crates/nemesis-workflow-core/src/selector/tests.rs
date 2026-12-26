@@ -625,7 +625,7 @@ fn 匹配失败明细_逐硬条件镜像_全中简报_空池_文件锚点() {
     assert!(detail.starts_with('✗'), "有缺口必须 ✗ 开头：{detail}");
     assert!(detail.contains("Poor"), "{detail}");
     assert!(detail.contains("role≠worker"), "{detail}");
-    assert!(detail.contains("缺标签 rust-tag"), "{detail}");
+    assert!(detail.contains("标签交集为空"), "{detail}");
     assert!(detail.contains("未宣告职能 dev:cpp"), "{detail}");
     assert!(
         detail.contains("档位 mini 低于门槛 big"),
@@ -655,4 +655,32 @@ fn 匹配失败明细_逐硬条件镜像_全中简报_空池_文件锚点() {
         !detail.contains("低于门槛"),
         "tier None = fail-open 不报档位缺口：{detail}"
     );
+}
+
+/// BUG-20261226-049 回归锁：标签面与 rank_peers 硬条件 2 同构（交集非空）
+/// ——部分命中 = 决策面过闸，明细不得报缺/标 ✗；零交集 = 真实阻断才单行报缺。
+#[test]
+fn 匹配失败明细_标签交集语义同构() {
+    let store = open_store("detail-tag-intersection");
+    let issue = issue_with(
+        &store,
+        "标签交集单",
+        NewIssue {
+            required_tags: vec!["rust".into(), "web".into()],
+            ..Default::default()
+        },
+    );
+    // 部分命中（仅有 rust）：决策面放行，明细必须 ✓ 且无缺口段。
+    let detail = match_failure_detail(&issue, &[cand("w", "W", "worker", &["rust"])]);
+    assert!(
+        detail.starts_with('✓'),
+        "部分命中=决策面过闸，明细不得标缺：{detail}"
+    );
+    assert!(!detail.contains("标签交集为空"), "{detail}");
+    // 零交集（仅有 db）：真实阻断，单行报全需求与候选实有。
+    let detail = match_failure_detail(&issue, &[cand("w", "W", "worker", &["db"])]);
+    assert!(detail.starts_with('✗'), "{detail}");
+    assert!(detail.contains("标签交集为空"), "{detail}");
+    assert!(detail.contains("rust/web"), "报全需求：{detail}");
+    assert!(detail.contains("仅有 db"), "报候选实有：{detail}");
 }

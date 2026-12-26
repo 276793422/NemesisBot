@@ -609,10 +609,19 @@ impl Drop for TrackedTempDir {
         let Some(t) = self.inner.take() else {
             return;
         };
-        // 内部级：Drop = 测试函数作用域结束的正常生命周期，静默走 tempfile
-        // 默认删除（不打印不 keep——run6 首跑 8 次假阳性的降噪修正）。
+        // 内部级：Drop = 测试函数作用域结束的正常生命周期。韧性删除
+        // （2026-12-26 断根：tempfile 单发删除撞 AV/索引器/垂死进程句柄即
+        // 静默弃树——空根形态的来源；退避重试覆盖瞬时窗口，删不净
+        // eprintln 路径留给清扫脚本兜底，不影响测试结果）。
         if self.internal {
-            return; // t 在此自然 Drop → tempfile 常规删除
+            let path = t.keep();
+            if let Err(e) = remove_tree_resilient(&path) {
+                eprintln!(
+                    "  warn: tempdir cleanup incomplete: {} ({e:#})",
+                    path.display()
+                );
+            }
+            return;
         }
         // 套件级正常流程永不走到这里（套件 main 以 process::exit 收尾）。
         // 走到 = 异常析构通道，回溯直接点名调用方；保留现场不删。
@@ -623,6 +632,156 @@ impl Drop for TrackedTempDir {
             kept.display(),
             bt
         );
+    }
+}
+
+/// 韧性整树删除（tempdir 泄漏断根单一真相源，2026-12-26）。
+///
+/// 自写递归而非 std 单发 `remove_dir_all`：每个删除动作独立退避重试（6 次、
+/// 间隔 0.25s 起递增，累计 ≈3.75s 上限，覆盖 AV/索引器瞬时句柄与垂死子进程
+/// 的句柄释放窗口）、只读位清除后再删、目标不存在=成功、并发删除者竞态容忍
+/// （read_dir 间目标消失=目标达成）。语义对齐兜底清扫脚本
+/// `scripts/clean-test-temp.py`。symlink/junction 条目只删链接本身不深入
+/// （测试工作区树本无链接形态，防御性兜底）。
+///
+/// 长路径（超 MAX_PATH 的深树）**不自己拼 `\\?\` 前缀**：Windows 上 std 对
+/// ≥248 个 UTF-16 单位的路径自动先规范化再挂前缀（与系统注册表和进程
+/// 清单无关）。自己拼会关掉规范化——根路径含正斜杠或 `..` 时拼出的是
+/// 非法路径，stat 回 NotFound 被当作「目标达成」，整棵树静默泄漏
+/// （2026-12-26 探针实证后撤回；清扫脚本的 longpath 是 Python 侧自己的
+/// 事——它没有 std 这层转换，且先 abspath 再拼前缀）。
+pub fn remove_tree_resilient(root: &Path) -> Result<()> {
+    const ATTEMPTS: u32 = 6;
+
+    fn retry_io<F>(mut op: F) -> Result<()>
+    where
+        F: FnMut() -> std::io::Result<()>,
+    {
+        let mut last: Option<std::io::Error> = None;
+        for i in 0..ATTEMPTS {
+            match op() {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => {
+                    last = Some(e);
+                    // 末次失败不再睡：重试只发生在尝试之间（对齐清扫脚本
+                    // remove_with_retry 的 `if i < attempts - 1` 守卫）。
+                    if i + 1 < ATTEMPTS {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            250u64 * (i as u64 + 1),
+                        ));
+                    }
+                }
+            }
+        }
+        Err(anyhow::Error::new(
+            last.expect("at least one failed attempt"),
+        ))
+    }
+
+    fn clear_readonly(p: &Path) {
+        let Ok(md) = std::fs::symlink_metadata(p) else {
+            return;
+        };
+        if md.is_symlink() {
+            // 链接本体（含 junction）：跳过清位。set_permissions 跟随链接
+            // 解引用，会 chmod 树外目标；删链接本身不需要动目标的权限位。
+            return;
+        }
+        let mut perms = md.permissions();
+        // 测试树清理：清只读位是删除的前置动作，不是写意图。
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(p, perms);
+    }
+
+    fn remove_entry(p: &Path, is_dir: bool) -> Result<()> {
+        // 清位放进每次重试尝试内：AV/索引器持句柄期间 set_permissions 可能
+        // 失败，句柄释放后的重试必须重新清位再删（只清一次 = 后续重试全对
+        // 只读目标空删；对齐 Python 孪生 remove_with_retry 的每次重清）。
+        retry_io(|| {
+            clear_readonly(p);
+            if is_dir {
+                std::fs::remove_dir(p)
+            } else {
+                std::fs::remove_file(p)
+            }
+        })
+    }
+
+    fn walk(p: &Path) -> Result<()> {
+        // 并发删除者竞态容忍（清扫脚本与套件收尾同时跑是目标环境形态）：
+        // read_dir 时目录已被并发清掉 = 目标达成，与下方 stat 的
+        // NotFound→skip 同款语义，不算失败。
+        let entries = match std::fs::read_dir(p) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(anyhow::Error::new(e).context(format!("read_dir {}", p.display())));
+            }
+        };
+        for entry in entries {
+            let entry = entry.with_context(|| format!("read_dir entry {}", p.display()))?;
+            let child = entry.path();
+            let md = match std::fs::symlink_metadata(&child) {
+                Ok(md) => md,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(anyhow::Error::new(e).context(format!("stat {}", child.display())));
+                }
+            };
+            if md.is_symlink() {
+                // 链接本体（含 junction）：先单发按目录删探形态。失败按
+                // kind 分派：NotADirectory = 文件型 symlink（形态错误，不付
+                // 退避）转带重试的文件删；其他 kind = 瞬时句柄（AV 正摸着
+                // 目录 junction，形态仍是目录链接）转回带重试的目录删，耗尽
+                // 再转文件删兜底。测试工作区树本无链接形态，此臂是防御性
+                // 兜底。
+                match std::fs::remove_dir(&child) {
+                    Ok(()) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+                        remove_entry(&child, false)?
+                    }
+                    Err(_) => {
+                        if remove_entry(&child, true).is_err() {
+                            remove_entry(&child, false)?;
+                        }
+                    }
+                }
+            } else if md.is_dir() {
+                walk(&child)?;
+            } else {
+                remove_entry(&child, false)?;
+            }
+        }
+        remove_entry(p, true)
+    }
+
+    match std::fs::symlink_metadata(root) {
+        Ok(md) if md.is_symlink() => {
+            // 根即链接本体（junction / dir-symlink）：与 walk() 的链接臂同构
+            // ——先按目录删（junction 只有 rmdir 语义能删掉），失败按 kind
+            // 分派（NotADirectory=文件形态转文件删；其他=瞬时句柄转回带
+            // 重试的目录删，耗尽再转文件删兜底）。
+            match std::fs::remove_dir(root) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+                    remove_entry(root, false)
+                }
+                Err(_) => {
+                    if remove_entry(root, true).is_err() {
+                        remove_entry(root, false)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Ok(md) if md.is_dir() => walk(root),
+        Ok(_) => remove_entry(root, false), // 裸文件
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("stat {}", root.display()))),
     }
 }
 
@@ -744,6 +903,22 @@ impl TestWorkspace {
         let temp_dir = TrackedTempDir::new_internal()?;
         let root = long_form_path(temp_dir.path());
         Ok(Self { temp_dir, root })
+    }
+
+    /// 显式收尾：disarm 内部 TempDir 并韧性删除整树（tempdir 泄漏断根
+    /// 2026-12-26，删除走 [`remove_tree_resilient`]）。套件级形态
+    /// （[`Self::new_suite_level`]）的正常删除路径——套件 main 以
+    /// `std::process::exit` 收尾、Drop 永不跑，此前每轮全量稳定泄漏树；
+    /// **全过轮**收尾调用本方法，失败轮不调（保现场取证 / CI 证据归集）。
+    /// 幂等：内部 TempDir 已取走或树已不在 = `Ok(())`。
+    pub fn remove(&mut self) -> Result<()> {
+        match self.temp_dir.inner.take() {
+            Some(t) => {
+                let path = t.keep();
+                remove_tree_resilient(&path)
+            }
+            None => Ok(()),
+        }
     }
 
     /// Path to the workspace root (where nemesisbot commands run).

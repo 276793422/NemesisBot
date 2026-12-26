@@ -1429,6 +1429,27 @@ pub fn dispatch_issue_for_flow_core(
     }
 }
 
+/// 自动派发决策进程级串行锁（BUG-20261226-050）：所有自动派发触发源
+/// （confirm 发车波 / 依赖闸补派 / 停车场 sweep 三路 / 评审链重派臂 /
+/// autopilot auto_plan / requirement_dev 编排臂）都汇入
+/// [`dispatch_subissue_auto_core`]，锁在该单点获取 = 决策段（状态/在途/
+/// 依赖/父单/R-9 预检 + 目标解析）到 `try_claim_dispatch` 原子落账全程
+/// 串行。R-9 touch 互斥闸与 inflight 准入闸都是**预检读**——本锁收口前，
+/// 跨触发源并发（如 confirm 波 × sweep 落定释放波同刻触发）会让两个同父
+/// 冲突单同时通过 R-9 读、双双派出，恰好复现 R-9 立闸要防的害（多
+/// worker 并发写同一路径互相覆盖）。同单双派一面已由 `try_claim_dispatch`
+/// 原子化封死（BUG-2 同族）；跨单面此前只有本锁覆盖 sweep 族
+/// （前身 `PARK_SWEEP_LOCK`，③-d 引入时其余触发源尚未汇入），汇入后
+/// 语义升级为全触发源串行、随迁至此单点。人工 `issue.dispatch` 不经此锁
+/// （人工优先，同单双派仍由 claim 原子闸兜底）；flow 臂
+/// （`dispatch_issue_for_flow_core`）无父单无 R-9 面，不持锁。同步锁即可
+/// ——决策体全同步（SQLite + backend begin/submit 同步调用），常态持锁
+/// 毫秒级；**例外**：档案基线转移（write_side_handoff 内 block_in_place
+/// 打包）可在持锁下跑秒级~分钟级，此窗口内其余触发源排队等待（正确性
+/// 优先，档案导出另有独立线程，不放大此锁）；poison 恢复沿用
+/// `unwrap_or_else(into_inner)` 惯例。
+static AUTO_DISPATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 子单自动派发**内核**（依赖闸 + 匹配器选节点；confirm 派发波、补派
 /// 触发器与停车场 sweep 共用的统一定义）。返回：`Ok(Some(out))` 已派出；
 /// `Ok(None)` 暂缓（非待派状态 / 已有在途派发 / 依赖未满足 / 无匹配节点）；
@@ -1452,6 +1473,11 @@ pub fn dispatch_subissue_auto_core(
     actor: &Actor,
     notify_park: bool,
 ) -> Result<Option<serde_json::Value>, String> {
+    // BUG-20261226-050：决策段全程持锁——R-9 touch 互斥与 inflight 准入
+    // 都是预检读，跨触发源并发窗口（confirm 波 × sweep × 补派 × 评审重派）
+    // 会让同父冲突单双双过闸派出；串行闸收口在所有自动派发必经的此单点
+    // （语义与权衡详见 AUTO_DISPATCH_LOCK 声明处注释）。
+    let _serial = AUTO_DISPATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let issue = store.get_issue(issue_id)?;
 
     // 状态闸：只自动派待派态（planner 产物落 backlog；用户预排的 todo
@@ -1784,24 +1810,17 @@ pub fn dispatch_subissue_auto_core(
 // ===== ③-d 停车场 sweep + 送达失败自动重试（web sweep_parked_dispatches
 // 家族核心化；编排本体纯移动零语义，装配面解析换形见各注释）=====
 
-/// 三路 sweep 触发源（announce 回调 / 派发落定重估波 / 周期兜底 ticker，
-/// F）的进程级串行锁：sweep 体是 check-then-dispatch 序列，两个
-/// wave 并发时可同时通过 `has_active_dispatch` 闸对同一单双派。同步锁
-/// 即可——sweep 体全同步（SQLite + fire-and-forget RPC spawn），常态
-/// 持锁毫秒级；**例外**：档案基线转移（write_side_handoff 内 block_in_place
-/// 打包）可在持锁下跑秒级~分钟级，此窗口内其余触发源排队等待（正确性
-/// 优先，档案导出另有独立线程，不放大此锁）；poison 恢复沿用
-/// `unwrap_or_else(into_inner)` 惯例。锁单一实例随迁 core（③-d）——
-/// web 侧不再持副本，三路触发源都经 web 薄层进内核，锁语义不变。
-static PARK_SWEEP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// 停车场 sweep + 送达失败自动重试的可测内核（web `sweep_parked_dispatches`
 /// 家族的核心化形态，③-d；编排本体纯移动零语义）：board 配置显式入参
 /// （测试不碰进程级全局单例），候选池/执行面解析留装配侧（同
 /// [`dispatch_subissue_auto_core`] 的薄层分工），LLM 端点封存态由装配侧
 /// 现场求值传入（`llm_frozen`——core 零 web 依赖）。`notify_park` 透传给
-/// [`dispatch_subissue_auto_core`]。进程级 [`PARK_SWEEP_LOCK`] 串行三路
-/// 触发源。返回 `(候选数, 派出数, 失败数)`（观测用）。
+/// [`dispatch_subissue_auto_core`]。触发源级串行由 [`AUTO_DISPATCH_LOCK`]
+/// 在 [`dispatch_subissue_auto_core`] 单点承担（BUG-20261226-050：原先
+/// `PARK_SWEEP_LOCK` 只串行 sweep 三路，与 confirm 波/补派/评审重派并发
+/// 时 R-9 预检读存在竞态窗口）；本体的候选枚举是快照读，逐候选决策在
+/// 锁内新态复检（既有 fresh re-check 语义不变）。返回
+/// `(候选数, 派出数, 失败数)`（观测用）。
 pub fn sweep_parked_dispatches_core(
     board_cfg: Option<&nemesis_config::BoardFlagConfig>,
     store: &Arc<nemesis_board::store::BoardStore>,
@@ -1812,7 +1831,6 @@ pub fn sweep_parked_dispatches_core(
     actor: &Actor,
     notify_park: bool,
 ) -> (usize, usize, usize) {
-    let _serial = PARK_SWEEP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // EST-02（横扫加固）：estop 生效中 sweep 短路——派发核心
     // 的 estop 闸本会逐单拒绝，这里提前收敛，避免 20s 周期对全部停车候选
     // 的无效报错 churn。release 后（resume watcher / 定时器）自然恢复。
@@ -2209,3 +2227,6 @@ mod test_verdict_contract_tests;
 
 #[cfg(test)]
 mod flow_tests;
+
+#[cfg(test)]
+mod touch_mutex_tests;

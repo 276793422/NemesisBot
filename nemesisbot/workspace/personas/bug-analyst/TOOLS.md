@@ -152,7 +152,7 @@ for (const f of names.filter(x => x.endsWith(".log"))) {
 开启知识库后（用户在 Dashboard 天工页/资源窗配置 `config.knowledge.json`），`read_file` / `write_file` / `edit_file` / `multiedit` 四工具对项目三件套（AGENTS.md / CLAUDE.md / TIANGONG.md）有**「以知识库为主」**的镜像语义：
 
 - 镜像里已有该文件 → 读与写都落在知识库镜像副本上（本地旧副本不再被读取——不要试图编辑本地副本，它已被镜像遮蔽）。
-- 镜像里没有该文件 → 读写照常走本地路径；首次写入（write/edit）会在镜像侧自动创建同构副本（如写 `C:/works/proj/src/AGENTS.md` → 同时落 `D:/kb/proj/src/AGENTS.md`），项目目录侧不残留新文件。
+- 镜像里没有该文件 → 读取照常走本地路径；写入恒落镜像侧、项目目录不残留新文件，但只有 `write_file` 会首次创建镜像副本（如写 `C:/works/proj/src/AGENTS.md` → 落 `D:/kb/proj/src/AGENTS.md`）；`edit_file` / `multiedit` 不会自动创建，对镜像里没有的文件报 `File not found`（本地旧副本在场时 `edit_file` 另附 `write_file` 首建指引），需先用 `write_file` 写入镜像侧。
 - 上下文里会看到「# 天工」存在性声明（本项目有 TIANGONG.md 引导文件，含层级地图/知识地图/行为规则，按需阅读）；配置为全文模式时根层 TIANGONG.md 全文直接注入。指令链水合（AGENTS.md/CLAUDE.md 注入）同样镜像优先。
 - 只有上述四工具走镜像语义；`list_dir` / shell / `grep` 看到的是物理视图（本地侧），确认文件是否在镜像里请用 `read_file` / `list_dir` 工具核对知识库路径。配置保存即时生效（无需重启）；项目目录与知识库目录的围栏放行需重启网关。
 

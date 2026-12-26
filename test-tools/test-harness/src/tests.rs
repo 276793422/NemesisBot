@@ -255,7 +255,10 @@ fn compile_stdin_sleeper(dir: &Path) -> PathBuf {
 #[tokio::test]
 async fn run_cli_with_stdin_timeout_covers_stdin_write_phase() {
     let ws = TestWorkspace::new().unwrap();
-    let fixture = tempfile::TempDir::new().unwrap();
+    // TestWorkspace 内部级（韧性 Drop）而非裸 TempDir：rustc 产物
+    // sleeper.pdb 出炉即被 AV/索引器抓句柄是常态，单发删除静默弃树
+    // （%TEMP% 泄漏实录 2026-12-26，四轮审查归因）。
+    let fixture = TestWorkspace::new_internal().unwrap();
     let sleeper = compile_stdin_sleeper(fixture.path());
     let started = std::time::Instant::now();
     let out = ws
@@ -315,7 +318,10 @@ async fn http_get_json_non2xx_multibyte_body_reports_not_panics() {
 #[tokio::test]
 async fn run_cli_with_timeout_kills_child_on_timeout() {
     let ws = TestWorkspace::new().unwrap();
-    let fixture = tempfile::TempDir::new().unwrap();
+    // TestWorkspace 内部级（韧性 Drop）而非裸 TempDir：rustc 产物
+    // sleeper.pdb 出炉即被 AV/索引器抓句柄是常态，单发删除静默弃树
+    // （%TEMP% 泄漏实录 2026-12-26，四轮审查归因）。
+    let fixture = TestWorkspace::new_internal().unwrap();
     let sleeper = compile_sleeper(
         fixture.path(),
         &format!("sleeper_kill_{}.exe", std::process::id()),
@@ -357,7 +363,10 @@ async fn run_cli_with_timeout_kills_child_on_timeout() {
 #[tokio::test]
 async fn run_cli_child_env_has_no_nemesisbot_pins() {
     let ws = TestWorkspace::new().unwrap();
-    let fixture = tempfile::TempDir::new().unwrap();
+    // TestWorkspace 内部级（韧性 Drop）而非裸 TempDir：rustc 产物
+    // sleeper.pdb 出炉即被 AV/索引器抓句柄是常态，单发删除静默弃树
+    // （%TEMP% 泄漏实录 2026-12-26，四轮审查归因）。
+    let fixture = TestWorkspace::new_internal().unwrap();
     let src = fixture.path().join("envprint.rs");
     std::fs::write(
         &src,
@@ -698,15 +707,28 @@ fn is_stale_oracle_error_rejects_unrelated_errors() {
 
 #[test]
 fn new_default_drops_silently_and_deletes_tree() {
-    let p = {
+    let (p, marker) = {
         let ws = TestWorkspace::new().unwrap();
         let p = ws.path().to_path_buf();
-        assert!(p.exists());
-        p
+        let marker = p.join("drop-marker.txt");
+        std::fs::write(&marker, "x").unwrap();
+        (p, marker)
     }; // Drop 在此发生（删除态）
+    // 条目断言（根幻影免疫，见 remove_tree_resilient 测试注释）：根目录名
+    // 在 Windows 上删除后可能短暂仍可枚举（挂起删除形态），断言树内条目
+    // 删净才可靠；根则允许「已不在」或「幻影空壳」两态。
     assert!(
-        !p.exists(),
-        "new() 的树必须在 Drop 时静默删除: {}",
+        !marker.exists(),
+        "new() 的树必须在 Drop 时静默删除: marker {}",
+        marker.display()
+    );
+    let root_gone_or_empty = std::fs::symlink_metadata(&p).is_err()
+        || std::fs::read_dir(&p)
+            .map(|mut d| d.next().is_none())
+            .unwrap_or(true);
+    assert!(
+        root_gone_or_empty,
+        "new() 的根应删净或只剩幻影空壳: {}",
         p.display()
     );
 }
@@ -727,4 +749,209 @@ fn new_suite_level_keeps_tree_for_forensics_then_self_cleans() {
     // 本用例自清理：观测语义已 assert，不留泄漏树。
     std::fs::remove_dir_all(&p).expect("self-cleanup");
     assert!(!p.exists());
+}
+
+// --- remove_tree_resilient / TestWorkspace::remove（tempdir 泄漏断根 2026-12-26）---
+
+#[test]
+fn remove_tree_resilient_deletes_nested_tree_and_is_idempotent() {
+    let ws = TestWorkspace::new_internal().unwrap();
+    let root = ws.path().to_path_buf();
+    let deep = root.join(".nemesisbot/workspace/logs/a/b/c");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("leaf.txt"), "x").unwrap();
+    std::fs::write(root.join("top.txt"), "y").unwrap();
+    remove_tree_resilient(&root).unwrap();
+    // 断言文件条目而非根目录存在性：Windows 删除挂起幻影（RemoveDirectory 已
+    // 成功但名字仍可短暂可枚举）会让根 exists() 间歇假红；文件条目 unlink 后
+    // 不受根幻影影响。
+    assert!(
+        !root.join("top.txt").exists(),
+        "顶层条目应删净: {}",
+        root.display()
+    );
+    assert!(
+        !deep.join("leaf.txt").exists(),
+        "深层条目应删净: {}",
+        deep.display()
+    );
+    // 幂等：再删已不在的路径 = Ok（不报错）。
+    remove_tree_resilient(&root).unwrap();
+}
+
+#[test]
+fn remove_tree_resilient_deletes_tree_deeper_than_max_path() {
+    // 深树是泄漏现场的常态（cluster_logs/board 归档类），本用例钉住「超
+    // MAX_PATH 的树也删得净」。长路径能力来自 std 自己：Windows 上路径
+    // ≥248 个 UTF-16 单位时 std 先 GetFullPathNameW 规范化、再挂 `\\?\`
+    // 前缀（与系统 LongPathsEnabled 注册表和进程清单无关）——删除器不
+    // 自己拼前缀，见下方非常规写法用例。
+    let ws = TestWorkspace::new_internal().unwrap();
+    let root = ws.path().to_path_buf();
+    let seg = "s".repeat(40);
+    let mut cur = root.join("deep");
+    std::fs::create_dir_all(&cur).unwrap();
+    while cur.to_string_lossy().len() < 300 {
+        cur = cur.join(&seg);
+        std::fs::create_dir_all(&cur).unwrap();
+    }
+    let leaf = cur.join("leaf.txt");
+    std::fs::write(&leaf, "x").unwrap();
+    assert!(
+        leaf.to_string_lossy().len() > 260,
+        "前置：叶路径必须超 MAX_PATH 才有判别力: {}",
+        leaf.to_string_lossy().len()
+    );
+    remove_tree_resilient(&root).unwrap();
+    // 文件条目断言（本批纪律：断言内容而非目录存在性——Windows 删除挂起
+    // 幻影会让「已删目录」名字仍可枚举，目录存在性断言是假红源）；中间
+    // 目录删没删由 unwrap()（任一删除失败即 Err）+ 叶条目断言共同钉死，
+    // 不对 "deep" 目录做存在性断言。
+    assert!(
+        !leaf.exists(),
+        "超 MAX_PATH 的深层条目应删净: {}",
+        leaf.display()
+    );
+}
+
+#[test]
+fn remove_tree_resilient_normalizes_non_canonical_root_spelling() {
+    // 根路径的非常规写法（正斜杠 / `..` 段）必须照常删净。`\\?\` 前缀会
+    // 关掉系统规范化，所以前缀必须由 std 在规范化**之后**挂；自己拼前缀
+    // 会得到 `\\?\D:/x/a/../b` 这种非法路径——stat 回 NotFound 被当
+    // 「目标达成」→ 静默泄漏整棵树。NEMESIS_UAT_WS_ROOT 的取值就可能是
+    // 这种写法。
+    let ws = TestWorkspace::new_internal().unwrap();
+    let inner = ws.path().join("sub").join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(inner.join("leaf.txt"), "x").unwrap();
+    let sibling = ws.path().join("sub").join("sibling.txt");
+    std::fs::write(&sibling, "s").unwrap();
+    let base = ws.path().to_string_lossy().replace('\\', "/");
+    let spelled = PathBuf::from(format!("{base}/sub/../sub/inner"));
+    remove_tree_resilient(&spelled).unwrap();
+    assert!(
+        !inner.join("leaf.txt").exists(),
+        "非常规写法的根应删净: {}",
+        spelled.display()
+    );
+    assert!(
+        sibling.exists(),
+        "`..` 只参与路径解析，不应越界删到兄弟条目: {}",
+        sibling.display()
+    );
+}
+
+#[test]
+fn remove_tree_resilient_clears_readonly_entries() {
+    let ws = TestWorkspace::new_internal().unwrap();
+    let root = ws.path().to_path_buf();
+    let ro = root.join("ro.txt");
+    std::fs::write(&ro, "locked").unwrap();
+    let mut perms = std::fs::metadata(&ro).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&ro, perms).unwrap();
+    remove_tree_resilient(&root).unwrap();
+    // 条目断言（根幻影免疫，见上则注释）。
+    assert!(!ro.exists(), "只读条目应清位后删净: {}", ro.display());
+}
+
+#[test]
+fn remove_tree_resilient_missing_path_is_ok() {
+    // 不依赖「Z: 盘不存在」这类机器布局假设（哪天真挂了个 Z 盘就假红）：
+    // 用真实工作区内不存在的子路径。
+    let ws = TestWorkspace::new_internal().unwrap();
+    remove_tree_resilient(&ws.path().join("no-such-subtree")).unwrap();
+}
+
+#[test]
+fn workspace_remove_disarms_deletes_and_is_idempotent() {
+    let mut ws = TestWorkspace::new_internal().unwrap();
+    let root = ws.path().to_path_buf();
+    std::fs::write(root.join("f.txt"), "x").unwrap();
+    ws.remove().unwrap();
+    // 条目断言（根幻影免疫，见 remove_tree_resilient 测试注释）。
+    assert!(
+        !root.join("f.txt").exists(),
+        "remove() 后条目应不在: {}",
+        root.display()
+    );
+    // 幂等（内部 TempDir 已 disarm）。
+    ws.remove().unwrap();
+    // path() 在 remove 后仍可读（root 字段独立于 TempDir）。
+    assert_eq!(ws.path(), root);
+}
+
+// 链接臂（2026-12-26 评审修复）：junction / dir-symlink 只删链接本体、绝不
+// 深入目标树；junction 形态的根走目录删语义（remove_file 删不动目录重解析点）。
+
+#[cfg(windows)]
+#[test]
+fn remove_tree_resilient_deletes_junction_without_following_root_and_entry() {
+    let ws = TestWorkspace::new_internal().unwrap();
+    let target = ws.path().join("target-dir");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("f.txt"), "x").unwrap();
+    let mk = |link: &Path| {
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(&target)
+            .output()
+            .expect("spawn cmd mklink");
+        assert!(
+            out.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    // ① 树内 junction 条目：删链接本体，目标树不动。
+    let as_entry = ws.path().join("junction-entry");
+    mk(&as_entry);
+    remove_tree_resilient(&as_entry).unwrap();
+    // 链接本体断言用 symlink_metadata（不跟随链接）：exists() 会跟随链接
+    // 解析目标，链接已删但目标还在时判读受跟随语义干扰。
+    assert!(
+        std::fs::symlink_metadata(&as_entry).is_err(),
+        "junction 链接本体应删净"
+    );
+    assert!(
+        target.join("f.txt").exists(),
+        "junction 目标树不应被深入: {}",
+        target.display()
+    );
+    // ② junction 作为根：同语义（目录删探形态命中，不深入）。
+    let as_root = ws.path().join("junction-root");
+    mk(&as_root);
+    remove_tree_resilient(&as_root).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&as_root).is_err(),
+        "根 junction 链接本体应删净"
+    );
+    assert!(
+        target.join("f.txt").exists(),
+        "根 junction 目标树不应被深入: {}",
+        target.display()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_tree_resilient_deletes_dir_symlink_without_following() {
+    let ws = TestWorkspace::new_internal().unwrap();
+    let target = ws.path().join("target-dir");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("f.txt"), "x").unwrap();
+    let link = ws.path().join("dir-link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    remove_tree_resilient(&link).unwrap();
+    assert!(
+        std::fs::symlink_metadata(&link).is_err(),
+        "symlink 链接本体应删净"
+    );
+    assert!(
+        target.join("f.txt").exists(),
+        "symlink 目标树不应被深入: {}",
+        target.display()
+    );
 }

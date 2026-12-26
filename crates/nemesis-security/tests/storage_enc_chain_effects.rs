@@ -338,3 +338,75 @@ fn tampered_envelope_line_is_honestly_skipped() {
         "目标A-tp"
     );
 }
+
+/// 效果面⑥（BUG-20261227-051 回归锁）：加密链的链尾快读必须解密可达
+/// ——跨进程对齐快路径（align_memory_with_disk_locked → read_last_event_hash）
+/// 若漏解密，信封行按 AuditEvent 解析恒败 → None → 快路径恒 miss，每次
+/// append 都退化全量扫描慢路径（审计热路径 O(链) IO，行为等价但代价失控，
+/// 黑盒不可分辨——白盒探针直读锁住解密语义）。变异敏感：去掉
+/// read_last_event_hash 内的 decrypt_line，本测试 RED。
+#[test]
+fn encrypted_chain_tail_hash_fast_path_readable() {
+    let (_g, _enc) = family_enc();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chain = new_chain(dir.path());
+    append_three(&chain, "fp");
+
+    let path = dir.path().join("chain.jsonl");
+    let tail = nemesis_security::integrity::probe_chain_tail_hash(&path);
+    assert_eq!(
+        tail.as_deref(),
+        Some(chain.current_hash().as_str()),
+        "加密链尾快读必须解密可达（对齐快路径存活前提；None = 快路径对加密档已死）"
+    );
+
+    // 混合档变体：前两行明文（关窗期）+ 尾行信封——快读按尾行解密语义
+    // 依旧可达（明文行 passthrough，与效果面②的混合读面互补）。
+    configure(false, vec![]);
+    chain
+        .append(
+            "exec",
+            "shell",
+            "tester",
+            "chat",
+            "旧目标D-fp",
+            "allow",
+            "旧原因丁-fp",
+        )
+        .expect("legacy append");
+    let raw = std::fs::read_to_string(&path).expect("链文件");
+    assert!(
+        !raw.lines()
+            .last()
+            .expect("非空")
+            .starts_with(ENVELOPE_PREFIX)
+    );
+    let tail_mixed = nemesis_security::integrity::probe_chain_tail_hash(&path);
+    assert_eq!(
+        tail_mixed.as_deref(),
+        Some(chain.current_hash().as_str()),
+        "混合链（明文尾）快读可达"
+    );
+
+    // 重开闸继续 append：下一笔对齐快路径在此形态（内存尾 == 盘尾）命中，
+    // 修复前快读恒 None 必落全量扫描——append 成功 + 快读跟进锁住闭环。
+    configure(true, vec!["audit_chain".to_string()]);
+    set_dek_provider(Some(Arc::new(|_: &str| Some(KEY.to_vec()))));
+    chain
+        .append(
+            "exec",
+            "shell",
+            "tester",
+            "chat",
+            "新目标E-fp",
+            "deny",
+            "新原因戊-fp",
+        )
+        .expect("re-encrypt append");
+    let tail_final = nemesis_security::integrity::probe_chain_tail_hash(&path);
+    assert_eq!(
+        tail_final.as_deref(),
+        Some(chain.current_hash().as_str()),
+        "重开窗后链尾（信封）快读可达"
+    );
+}

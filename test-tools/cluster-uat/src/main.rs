@@ -11,7 +11,6 @@
 //!
 //! Usage:
 //!   cargo run -p cluster-uat                    # Run all tests
-//!   cargo run -p cluster-uat -- --skip-long     # Skip long-running tests
 //!   cargo run -p cluster-uat -- --filter T-XFER             # 名字含串者执行
 //!   cargo run -p cluster-uat -- --exclude T-XFER --exclude T-MRG  # 含串者跳过
 
@@ -3036,6 +3035,9 @@ where
             message: "SKIP: filtered out (--filter/--exclude)".to_string(),
         };
     }
+    // 越过名字过滤闸 = 实际执行（零命中防御的判定输入；段级预算 SKIP 也算
+    // 尝试过——它只可能发生在有测试先跑过之后，不影响零命中语义）。
+    EXECUTED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // 墙钟双预算（2026-10-10 mrg-b 两连 54.0min runner 暴死、日志 BlobNotFound
     // 的结构性回应——ci.yml rust-test env 注释的失联战役同源：整机在 ~45-55min
     // 窗口被车队回收，唯一自保 = 不留任何无界等待，把慢速轮转化为带完整
@@ -3268,50 +3270,77 @@ fn trunc(s: &str, max: usize) -> String {
 // CLI argument parsing
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct Args {
-    _skip_long: bool,
     filter: Option<String>,
     excludes: Vec<String>,
 }
 
 fn parse_args() -> Args {
     let args: Vec<String> = std::env::args().collect();
-    let mut skip_long = false;
+    match parse_args_from(&args) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("\nERROR: {e:#}");
+            eprintln!("usage: cluster-uat [--filter <name>] [--exclude <name>] ...");
+            // exit 2 = 用法错误（没碰端口/进程，一个套件都没跑）；套件失败
+            // 走收尾的 exit 1。
+            std::process::exit(2);
+        }
+    }
+}
+
+/// 纯函数解析（单测消费）。loud 报错：未知旗标、缺值、空串、取值位被下一
+/// 旗标占据一律 Err——旧形态（`_ => {}` 静默忽略未知参数 / 缺值静默落
+/// None）会让拼错的旗标退化成静默全量跑，与 integration-test 旧解析器
+/// 同族病、同口径修复。
+fn parse_args_from(argv: &[String]) -> anyhow::Result<Args> {
+    // 取旗标值：必须在界内、非空、且不是下一个旗标；命中即推进游标。
+    fn take_value(argv: &[String], i: &mut usize, flag: &str) -> anyhow::Result<String> {
+        let v = argv
+            .get(*i + 1)
+            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+            .with_context(|| format!("{flag} 需要一个值（缺失/空串/取值位被下一旗标占据）"))?;
+        *i += 1;
+        Ok(v.clone())
+    }
+
     let mut filter = None;
     let mut excludes = Vec::new();
     let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--skip-long" => skip_long = true,
-            "--filter" => {
-                i += 1;
-                if i < args.len() {
-                    filter = Some(args[i].clone());
-                }
-            }
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--filter" => filter = Some(take_value(argv, &mut i, "--filter")?),
             // 可重复；名字含任一 exclude 串的测试直接 SKIP（CI 切段用：
             // core 段跑 T1-T37 需排除 T-XFER / T-MRG 两族）。
-            "--exclude" => {
-                i += 1;
-                if i < args.len() {
-                    excludes.push(args[i].clone());
-                }
-            }
-            _ => {}
+            "--exclude" => excludes.push(take_value(argv, &mut i, "--exclude")?),
+            other => anyhow::bail!(
+                "未知参数 {other:?}（支持：--filter <name> / --exclude <name>，均可重复）"
+            ),
         }
         i += 1;
     }
-    Args {
-        _skip_long: skip_long,
-        filter,
-        excludes,
-    }
+    Ok(Args { filter, excludes })
 }
 
 /// --filter / --exclude 接线（--filter 2026-09-18 T26 排查；--exclude
 /// 2026-10-10 CI 切段）：设置后仅执行名字含 filter 串且不含任一 exclude
 /// 串的测试，其余直接 SKIP（setup/节点装配不受影响）。
 static TEST_SELECT: std::sync::OnceLock<(Option<String>, Vec<String>)> = std::sync::OnceLock::new();
+
+/// 实际执行（越过名字过滤闸）的测试计数——零命中防御的判定输入。
+static EXECUTED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 零命中静默绿跑防御（六轮复查 2026-12-26，与 integration-test 的
+/// ensure_matched 同族病）：`--filter T-MRGG`（拼错）匹配零个测试 →
+/// 全部名字 SKIP（passed=true）→ print_results 零败 → 静默绿 + 删现场 +
+/// exit 0——本地/临时过滤轮看起来是绿的，实际什么都没跑。filter/exclude
+/// 任一在场而实际执行数为 0 = 判失败。本套件测试名散布在 18000 行 main
+/// 里、无规划层清单，没法像 integration-test 那样开工前预检——收尾判定，
+/// 宁可红得晚也不假绿。
+fn zero_match_failure(selection_active: bool, executed: usize) -> bool {
+    selection_active && executed == 0
+}
 
 // ---------------------------------------------------------------------------
 // Main
@@ -3444,6 +3473,47 @@ async fn u_prepare_chain_env(
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+// ----------------------------------------------------------------------
+// 装配失败收口（2026-12-26 第三轮复查）：工作区创建失败 = exit 2（用法/
+// 环境错误口径，对齐 integration-test/agent-bench——没碰端口与进程，一个
+// 套件都没跑），已建空壳当场清掉；服务拉起失败 = exit 1（装配线已开动，
+// 保现场取证）+ KEPT 明细打印。此前四节点创建/服务 spawn 全是 `.expect`
+// panic（exit 101/panic unwind，与三分类口径都不沾边）。
+// ----------------------------------------------------------------------
+
+/// 失败轮收尾：逐棵打印 KEPT（suite 级 TestWorkspace 的取证语义）。
+fn print_kept_workspaces(wss: &[&TestWorkspace]) {
+    for w in wss {
+        println!("  Workspace KEPT for forensics: {}", w.path().display());
+    }
+}
+
+/// 四节点套件级工作区创建：任一失败 = 清掉已建空壳 + exit 2（不碰进程，
+/// 空壳都是新树，remove 失败留清扫兜底）。
+fn create_node_workspaces() -> (TestWorkspace, TestWorkspace, TestWorkspace, TestWorkspace) {
+    macro_rules! create_or_die {
+        ($label:expr $(, $built:ident)*) => {
+            match TestWorkspace::new_suite_level() {
+                Ok(w) => w,
+                Err(e) => {
+                    $(
+                        if let Err(re) = $built.remove() {
+                            eprintln!("  warn: cleanup of {} failed: {re:#}", stringify!($built));
+                        }
+                    )*
+                    eprintln!("ERROR: Cannot create workspace {}: {e:#}", $label);
+                    std::process::exit(2);
+                }
+            }
+        };
+    }
+    let mut ws_a = create_or_die!("A");
+    let mut ws_b = create_or_die!("B", ws_a);
+    let mut ws_c = create_or_die!("C", ws_a, ws_b);
+    let ws_d = create_or_die!("D", ws_a, ws_b, ws_c);
+    (ws_a, ws_b, ws_c, ws_d)
 }
 
 #[tokio::main]
@@ -3599,10 +3669,7 @@ async fn main() {
     // ------------------------------------------------------------------
     println!("\n--- Phase 3: Create workspaces ---");
 
-    let ws_a = TestWorkspace::new_suite_level().expect("Cannot create workspace A");
-    let ws_b = TestWorkspace::new_suite_level().expect("Cannot create workspace B");
-    let ws_c = TestWorkspace::new_suite_level().expect("Cannot create workspace C");
-    let ws_d = TestWorkspace::new_suite_level().expect("Cannot create workspace D");
+    let (mut ws_a, mut ws_b, mut ws_c, mut ws_d) = create_node_workspaces();
     println!("  Workspace A: {}", ws_a.path().display());
     println!("  Workspace B: {}", ws_b.path().display());
     println!("  Workspace C: {}", ws_c.path().display());
@@ -3671,14 +3738,20 @@ async fn main() {
     // ------------------------------------------------------------------
     println!("\n--- Phase 5: Start TestAIServer ---");
 
-    let mut ai_server = ManagedProcess::spawn(
+    let mut ai_server = match ManagedProcess::spawn(
         "TestAIServer",
         &ai_server_bin,
         // 显式传端口（与 ai_server_port() 一致；此前裸启动依赖 Go 默认 8080，现默认 37105）
         &["--port", &ai_server_port().to_string()],
         &root,
-    )
-    .expect("Cannot start TestAIServer");
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("ERROR: Cannot start TestAIServer: {e:#}");
+            print_kept_workspaces(&[&ws_a, &ws_b, &ws_c, &ws_d]);
+            std::process::exit(1);
+        }
+    };
 
     match wait_for_http(
         &format!("http://127.0.0.1:{}/v1/models", ai_server_port()),
@@ -3690,6 +3763,7 @@ async fn main() {
         Err(e) => {
             eprintln!("ERROR: TestAIServer not ready: {}", e);
             ai_server.kill().await;
+            print_kept_workspaces(&[&ws_a, &ws_b, &ws_c, &ws_d]);
             std::process::exit(1);
         }
     }
@@ -3732,6 +3806,7 @@ async fn main() {
                 );
                 eprintln!("       cd test-tools/TestAIServer && go build -o testaiserver.exe .");
                 ai_server.kill().await;
+                print_kept_workspaces(&[&ws_a, &ws_b, &ws_c, &ws_d]);
                 std::process::exit(1);
             }
         }
@@ -3742,14 +3817,50 @@ async fn main() {
     // ------------------------------------------------------------------
     println!("\n--- Phase 6: Start gateways ---");
 
-    let mut gw_a = GatewayProcess::spawn("Gateway-A", &gateway_bin, ws_a.path())
-        .expect("Cannot start Gateway-A");
-    let mut gw_b = GatewayProcess::spawn("Gateway-B", &gateway_bin, ws_b.path())
-        .expect("Cannot start Gateway-B");
-    let mut gw_c = GatewayProcess::spawn("Gateway-C", &gateway_bin, ws_c.path())
-        .expect("Cannot start Gateway-C");
-    let mut gw_d = GatewayProcess::spawn("Gateway-D", &gateway_bin, ws_d.path())
-        .expect("Cannot start Gateway-D");
+    // 级联清理：失败臂杀掉已拉起的进程（GatewayProcess.kill = 树杀）再退，
+    // 不给共享机留孤儿网关。
+    let mut gw_a = match GatewayProcess::spawn("Gateway-A", &gateway_bin, ws_a.path()) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("ERROR: Cannot start Gateway-A: {e:#}");
+            ai_server.kill().await;
+            print_kept_workspaces(&[&ws_a, &ws_b, &ws_c, &ws_d]);
+            std::process::exit(1);
+        }
+    };
+    let mut gw_b = match GatewayProcess::spawn("Gateway-B", &gateway_bin, ws_b.path()) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("ERROR: Cannot start Gateway-B: {e:#}");
+            gw_a.kill().await;
+            ai_server.kill().await;
+            print_kept_workspaces(&[&ws_a, &ws_b, &ws_c, &ws_d]);
+            std::process::exit(1);
+        }
+    };
+    let mut gw_c = match GatewayProcess::spawn("Gateway-C", &gateway_bin, ws_c.path()) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("ERROR: Cannot start Gateway-C: {e:#}");
+            gw_b.kill().await;
+            gw_a.kill().await;
+            ai_server.kill().await;
+            print_kept_workspaces(&[&ws_a, &ws_b, &ws_c, &ws_d]);
+            std::process::exit(1);
+        }
+    };
+    let mut gw_d = match GatewayProcess::spawn("Gateway-D", &gateway_bin, ws_d.path()) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("ERROR: Cannot start Gateway-D: {e:#}");
+            gw_c.kill().await;
+            gw_b.kill().await;
+            gw_a.kill().await;
+            ai_server.kill().await;
+            print_kept_workspaces(&[&ws_a, &ws_b, &ws_c, &ws_d]);
+            std::process::exit(1);
+        }
+    };
 
     // ------------------------------------------------------------------
     // Phase 7: Wait for health checks
@@ -3796,6 +3907,7 @@ async fn main() {
         gw_b.kill().await;
         gw_a.kill().await;
         ai_server.kill().await;
+        print_kept_workspaces(&[&ws_a, &ws_b, &ws_c, &ws_d]);
         std::process::exit(1);
     }
 
@@ -13150,6 +13262,14 @@ async fn main() {
             .await
             {
                 eprintln!("ERROR: U 链前置失败: {e}");
+                // 级联清理（与 Phase 6 spawn 失败臂同款纪律：不给共享机留
+                // 孤儿网关；七轮复查 2026-12-26 抓出本臂是全文件唯一残留的
+                // 带活进程出口）。此刻四网关 + AI Server 都已拉起。
+                for gw in [&mut gw_a, &mut gw_b, &mut gw_c, &mut gw_d] {
+                    gw.kill().await;
+                }
+                ai_server.kill().await;
+                print_kept_workspaces(&[&ws_a, &ws_b, &ws_c, &ws_d]);
                 std::process::exit(1);
             }
             println!("  [U-PREP-HOOK] U 链前置完成");
@@ -18341,7 +18461,24 @@ async fn main() {
     println!("\n========================================");
     println!("  Cluster UAT Results");
     println!("========================================");
-    let all_passed = print_results(&all_results);
+    let mut all_passed = print_results(&all_results);
+
+    // 零命中静默绿跑防御（zero_match_failure 注释）：过滤串在场而实际执行
+    // 数为 0 → 判失败（红 + 现场保留），不假绿收尾。
+    let selection_active = TEST_SELECT
+        .get()
+        .map(|(f, e)| f.is_some() || !e.is_empty())
+        .unwrap_or(false);
+    let executed = EXECUTED_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    if zero_match_failure(selection_active, executed) {
+        println!(
+            "\n!!! 过滤参数（--filter/--exclude）在场，但 0 个测试实际执行——本轮判失败，不假绿收尾。"
+        );
+        println!(
+            "    请检查过滤串拼写或 exclude 是否过宽（子串匹配，区分大小写；测试名见上方 [TEST] 行）。"
+        );
+        all_passed = false;
+    }
 
     // 收尾完整性自检（2026-12-06 config.json 单文件删除取证）：正常收尾时
     // 四节点 home 顶层两件应齐全（home 顶层健康形态 = {config.json,
@@ -18360,6 +18497,32 @@ async fn main() {
                 missing.join(", "),
                 home.display()
             );
+        }
+    }
+
+    // tempdir 泄漏断根（2026-12-26）：全过轮显式韧性删除四个套件级节点
+    // 工作区（process::exit 收尾 → Drop 永不跑，此前每轮全量稳定泄漏 4 棵
+    // 树，兜底归清扫脚本）；失败轮保留现场——CI 失败工件上传（cluster-uat-
+    // logs/）直接消费工作区树里的 gateway 日志与 config，不能删。
+    if all_passed {
+        for (name, ws) in [
+            ("A", &mut ws_a),
+            ("B", &mut ws_b),
+            ("C", &mut ws_c),
+            ("D", &mut ws_d),
+        ] {
+            match ws.remove() {
+                Ok(()) => println!("  Node-{name} workspace removed: {}", ws.path().display()),
+                Err(e) => println!(
+                    "  warn: Node-{name} workspace cleanup incomplete: {} ({e:#})",
+                    ws.path().display()
+                ),
+            }
+        }
+    } else {
+        println!("  Workspaces KEPT for forensics (failure evidence):");
+        for (name, ws) in [("A", &ws_a), ("B", &ws_b), ("C", &ws_c), ("D", &ws_d)] {
+            println!("    Node-{name}: {}", ws.path().display());
         }
     }
 
