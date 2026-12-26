@@ -918,6 +918,26 @@ fn reference_present(command: &str, name: &str) -> bool {
     false
 }
 
+/// 黑名单对表（BUG-20261226-016：词条本身或剥一枚 Windows 二进制后缀
+/// `.exe`/`.com` 后命中即 Some(命中词)）。黑名单收裸命令词，Windows 落盘
+/// 二进制带 `.exe`（System32 在 PATH，cmd 下 `curl.exe` 与 `curl` 实跑
+/// 同效），不剥后缀则裸词臂与路径 basename 臂都漏（`curl.exe` 形态在
+/// 015 前即逃逸）；脚本后缀（`.bat`/`.cmd`/`.ps1`/`.js`）不剥——文件名
+/// 即身份（`del.bat` ≠ `del` 命令，`del.js` 豁免先例）；剥后缀方向的
+/// 误拒 = 回落语义评审，保守安全（与花括号展开臂同论证）。
+fn blacklist_hit_word(word: &str) -> Option<&str> {
+    if EXEC_ANCHOR_BLOCKED_TOKENS.contains(&word) {
+        return Some(word);
+    }
+    let stripped = word
+        .strip_suffix(".exe")
+        .or_else(|| word.strip_suffix(".com"))
+        .unwrap_or(word);
+    EXEC_ANCHOR_BLOCKED_TOKENS
+        .contains(&stripped)
+        .then_some(stripped)
+}
+
 /// 单形态黑名单校验（切分 + 路径臂），命中返回 Err 拒绝消息。
 fn blocked_token_reason(command: &str) -> Result<(), String> {
     for tok in exec_command_tokens(command) {
@@ -931,22 +951,23 @@ fn blocked_token_reason(command: &str) -> Result<(), String> {
         }
         if tok.contains('/') || tok.contains('\\') {
             // 相对路径的脚本调用不按裸词匹配（del.js 不误伤），但 basename
-            // 段仍须过黑名单（BUG-20261226-015）：exec 锚点主执行通道 cmd /C
-            // 会先展开 `%VAR%` 再执行——`%systemroot%\system32\curl` 与字面
-            // 绝对路径 `/usr/bin/curl` 实跑同效，而绝对路径闸只拒字面形态，
-            // `%VAR%` 拼接段借本豁免臂整体跳过黑名单。basename 检查保住
-            // `tools\run.bat`（basename 非黑名单词）合法面。
+            // 段仍须过黑名单（BUG-20261226-015，016 补 .exe/.com 后缀）：
+            // exec 锚点主执行通道 cmd /C 会先展开 `%VAR%` 再执行——
+            // `%systemroot%\system32\curl` 与字面绝对路径 `/usr/bin/curl`
+            // 实跑同效，而绝对路径闸只拒字面形态，`%VAR%` 拼接段借本豁免
+            // 臂整体跳过黑名单。basename 检查保住 `tools\run.bat`（basename
+            // 非黑名单词）合法面。
             let base = tok.rsplit(['/', '\\']).next().unwrap_or("");
-            if EXEC_ANCHOR_BLOCKED_TOKENS.contains(&base) {
+            if let Some(hit) = blacklist_hit_word(base) {
                 return Err(format!(
-                    "exec 锚点拒绝危险命令形态（路径段 basename 命中黑名单词「{base}」，含 %VAR% 展开的路径前缀与字面绝对路径同效）：验证锚点只允许只读/测试类命令"
+                    "exec 锚点拒绝危险命令形态（路径段 basename 命中黑名单词「{hit}」，含 %VAR% 展开的路径前缀与字面绝对路径同效）：验证锚点只允许只读/测试类命令"
                 ));
             }
             continue; // 相对路径的脚本调用不按裸词匹配（del.js 不误伤）
         }
-        if EXEC_ANCHOR_BLOCKED_TOKENS.contains(&tok.as_str()) {
+        if let Some(hit) = blacklist_hit_word(&tok) {
             return Err(format!(
-                "exec 锚点拒绝危险命令形态（命中黑名单词「{tok}」）：验证锚点只允许只读/测试类命令"
+                "exec 锚点拒绝危险命令形态（命中黑名单词「{hit}」）：验证锚点只允许只读/测试类命令"
             ));
         }
     }

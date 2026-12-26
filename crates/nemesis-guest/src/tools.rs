@@ -243,9 +243,13 @@ async fn drain_pipe(pipe: Option<impl tokio::io::AsyncRead + Unpin + Send>) -> S
 
 /// 排水收尾帽（BUG-20261226-010）：shell 退出后孙进程可继承管道写端
 /// （`cmd &` 形态），EOF 永不达——无帽 await 排水任务会让 exec 应答永挂
-/// （宿主侧 VM 通路 GUEST_CALL_TIMEOUT 随之先死，超时阶梯违反）。帽内放弃
-/// = abort 排水任务，已积攒部分随 abort 丢弃，如实返回空残余（宿主
-/// `loop_tools::exec::join_pipe_task` 同款纪律，guest 此前漏帽）。
+/// （宿主侧 VM 通路 GUEST_CALL_TIMEOUT 随之先死，超时阶梯违反）。
+/// 帽内放弃 = 丢弃 JoinHandle（tokio detach 语义，不取消任务）：排水
+/// 任务继续后台跑到孙进程 EOF/退出（daemon 形态下任务+管道读端随 guest
+/// 进程存续，每次帽超时遗留一个）；已积攒部分字节随 future 丢弃不可达，
+/// 调用方如实拿到空残余（宿主 `loop_tools::exec::join_pipe_task` 同款
+/// 纪律，guest 此前漏帽）。（BUG-20261226-017：原注释误称「abort 排水
+/// 任务」，drop 是 detach 非 abort，纠正表述零行为改动。）
 const DRAIN_JOIN_CAP: Duration = Duration::from_secs(5);
 
 async fn join_drain(handle: tokio::task::JoinHandle<String>) -> String {
