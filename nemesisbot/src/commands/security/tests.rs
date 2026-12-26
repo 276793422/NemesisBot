@@ -3243,3 +3243,23 @@ fn test_parse_chains_skips_empty_tool_and_maps_fields() {
     assert_eq!(parsed[1].tool, "exec");
     assert_eq!(parsed[1].user, "");
 }
+
+// ---- BUG-20261226-022 回归闸：scanner 段死键显示禁绝 ----
+
+// BUG-20261226-022：security status 的 scanner 段曾裸读 config.security.json
+// 的 `restrict_to_workspace`（无运行时消费的死键——typed SecurityConfig 无
+// 此字段、出厂模板无此键、nemesis-security 全 crate 零消费），显示一个不
+// 存在的闸，与同屏上方主围栏行（走 resolve_restrict_to_workspace_raw，
+// BUG-20261206-079）同名分叉：off 档主行显 false、死键行缺席缺省显 true，
+// 同屏自相矛盾。修复=删死键显示（同文件 CFG-05「假姿态不再显示」先例）。
+// 文本闸钉死裸读形态禁绝（围栏真相键 = agents.defaults.restrict_to_workspace，
+// 只许走 resolver；下方 insert 写形态是 Enable/Disable 主键联动，不受影响）。
+#[test]
+fn status_scanner_section_never_reads_dead_restrict_key() {
+    let src = include_str!("../security.rs");
+    assert!(
+        !src.contains(".get(\"restrict_to_workspace\")"),
+        "security.rs 不得裸读 config.security.json 的 restrict_to_workspace 死键 \
+         （BUG-20261226-022：死键显示=误导；围栏真相键走 resolve_restrict_to_workspace_raw）"
+    );
+}

@@ -1527,17 +1527,14 @@ pub async fn run(action: SecurityAction, local: bool) -> Result<()> {
 
             // Show scanner status
             if security_cfg.exists() {
+                // BUG-20261226-022：scanner 段 restrict_to_workspace 是无运行时
+                // 消费的死键（围栏真相键走下方 resolver 主围栏行），死键显示
+                // 已删（CFG-05「假姿态不再显示」先例），回归闸在 tests.rs 文本闸。
                 if let Ok(data) = nemesis_utils::fsutil::read_config_string(&security_cfg)
                     && let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&data)
+                    && let Some(engines) = cfg.get("enabled").and_then(|v| v.as_array())
                 {
-                    if let Some(engines) = cfg.get("enabled").and_then(|v| v.as_array()) {
-                        println!("  Scanner engines: {} configured", engines.len());
-                    }
-                    let restrict = cfg
-                        .get("restrict_to_workspace")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    println!("  Restrict to workspace: {}", restrict);
+                    println!("  Scanner engines: {} configured", engines.len());
                 }
             } else {
                 println!("  Scanner: not configured");
