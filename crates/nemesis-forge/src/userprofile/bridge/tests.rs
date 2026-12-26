@@ -304,6 +304,57 @@ fn observations_append_and_read_roundtrip() {
     assert!(!observations_path(&empty_ws).exists());
 }
 
+/// BUG-20261226-044：写侧不逐条补尾（BUG-20261222-019 同判据——CLI learn
+/// 与 gateway 定时 sweep 跨进程无共锁并发 append 本文件，补尾探测+写会劈开
+/// 他写者半途行）。崩溃残留尾行使其后第一批观察粘行：物理行 parse 失败由
+/// 读端逐行隔离丢弃（只损失粘住的一条），其后观察全部完好；append 本身
+/// 纯追加——不得在既有字节间注入补尾 `\n`。
+#[test]
+fn observations_append_after_torn_tail_is_pure_append_glue_loss_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path();
+    assert_eq!(append_observations(ws, &[observation("甲", 0.6)]), 1);
+    // 手工布景：无换行撕裂尾（半途多字节碎片，同 -019 夹具形态）。
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(observations_path(ws))
+            .unwrap();
+        f.write_all(&[0xE5]).unwrap();
+    }
+    let before = std::fs::read(observations_path(ws)).unwrap();
+
+    assert_eq!(
+        append_observations(ws, &[observation("乙", 0.6), observation("丙", 0.6)]),
+        2
+    );
+
+    // 纯追加契约：append 不得改动既有字节（补尾修复会在撕裂尾后插 `\n`）。
+    let raw = std::fs::read(observations_path(ws)).unwrap();
+    assert_eq!(
+        &raw[..before.len()],
+        &before[..],
+        "append 纯追加——不得在既有字节间注入补尾换行（BUG-20261226-044）"
+    );
+    // 粘行有界损失：撕裂尾粘住"乙"（parse 失败隔离），"甲"与"丙"完好。
+    let pending = read_pending_observations(ws, 10);
+    let contents: Vec<&str> = pending.iter().map(|o| o.content.as_str()).collect();
+    assert_eq!(
+        pending.len(),
+        2,
+        "粘行只损失粘住的一条，其余观察完好（contents={contents:?}）"
+    );
+    assert!(
+        contents.contains(&"甲"),
+        "撕裂尾之前的观察完好（{contents:?}）"
+    );
+    assert!(
+        contents.contains(&"丙"),
+        "粘行之后的观察完好（{contents:?}）"
+    );
+}
+
 /// cap 洪泛防线：pending 到顶 = 新提名丢弃；裁决腾出预算后恢复入队。
 #[test]
 fn observations_cap_enforced_and_released_by_resolve() {
@@ -719,8 +770,12 @@ fn torn_multibyte_tail_pending_reads_and_ack_survive() {
     );
 }
 
+// BUG-20261226-044：写侧不逐条补尾（BUG-20261222-019 同判据——CLI learn
+// 与 gateway 定时 sweep 跨进程无共锁并发 append 本文件）。崩溃残留尾行
+// 使其后第一条 append 粘行：该物理行 parse 失败由读端 decode_jsonl_lines
+// 隔离丢弃（只损失粘住的一条），其后观察全部完好。
 #[test]
-fn append_observation_after_torn_tail_keeps_new_record_parseable() {
+fn append_observation_after_torn_tail_glue_loss_is_bounded() {
     let dir = tempfile::tempdir().unwrap();
     let ws = dir.path();
     let path = observations_path(ws);
@@ -759,10 +814,25 @@ fn append_observation_after_torn_tail_keeps_new_record_parseable() {
             resolved_ts_ms: None,
         }],
     );
+    append_observations(
+        ws,
+        &[ObservationEntry {
+            id: "obs-3".into(),
+            ts_ms: 1_700_000_002_000,
+            kind: "observation".into(),
+            category: "workflow".into(),
+            content: "新观察2".into(),
+            confidence: 0.5,
+            steps: Vec::new(),
+            scope: String::new(),
+            status: OBS_STATUS_PENDING.into(),
+            resolved_ts_ms: None,
+        }],
+    );
 
     let pending = read_pending_observations(ws, 10);
-    assert_eq!(pending.len(), 2, "撕裂尾补齐后新观察独立成行");
+    assert_eq!(pending.len(), 2, "粘行只损失粘住的一条，其余观察完好");
     // append 会重生成 id，按内容断言。
     assert_eq!(pending[0].content, "好观察");
-    assert_eq!(pending[1].content, "新观察");
+    assert_eq!(pending[1].content, "新观察2");
 }
