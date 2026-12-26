@@ -3227,6 +3227,76 @@ mod gated {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    /// BUG-20261227-059：apply 拒绝记录不得继承上一轮的陈旧 downgrade_denied
+    /// 旗标——先造一次降级类拒绝（清单载体 Untrusted → 顺序未知默认拒，
+    /// 旗标置 true），再触发 estop 拒绝，本轮入案记录的 downgrade_denied
+    /// 必须为 false（旗标描述「本次尝试」，estop 拒绝与降级豁免无关）。
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test]
+    // 整测试体持锁串行（见 download_denied_by_estop 注）。
+    #[allow(clippy::await_holding_lock)]
+    async fn apply_denial_record_does_not_inherit_stale_downgrade_flag_bug_20261227_059() {
+        let _shared = UPDATES_SHARED_LOCK.lock().await;
+        let runtime_anchor_hex =
+            "441e577bb0111d305f68fd83c96fd0e1e1c2ccb10f27c7a3dfdc00ff12ab3412".to_string();
+        let _anchor_guard = RuntimeAnchorGuard::new(runtime_anchor_hex);
+        let ws = tmp_dir("apply-stale-flag");
+        let estop = std::sync::Arc::new(nemesis_agent::estop::EstopState::new());
+        let m = manager_for(ws.clone(), estop.clone());
+        let exe_path = std::env::current_exe().unwrap();
+        clear_updates_dir(&exe_path);
+
+        // ① 降级类拒绝：合法 zip + 测试密钥签名清单 → 锚验签 Untrusted →
+        //    顺序未知默认拒 → downgrade_denied = true（既有行为，本测试前提）。
+        let (carrier, _) = sign_manifest(&sample_manifest_json(), now_secs());
+        let zip = zip_bytes(vec![
+            ("nemesisbot.exe", b"pe-bytes".to_vec()),
+            ("manifest.json", carrier),
+        ]);
+        seed_updates(&exe_path, &zip, "", true);
+        let err = m
+            .apply(
+                "v1",
+                "ffffffffffffffffffffffffffffffffffffffff",
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("无法证明版本顺序") || err.contains("验签"),
+            "{err}"
+        );
+        assert!(
+            m.last_apply_error_snapshot()
+                .expect("失败入案")
+                .downgrade_denied,
+            "降级类拒绝旗标置位（前提断言）"
+        );
+
+        // ② estop 拒绝：新记录不得继承 ① 的 true。
+        estop.trigger();
+        let err2 = m
+            .apply(
+                "v1",
+                "ffffffffffffffffffffffffffffffffffffffff",
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(err2.contains("estop"), "{err2}");
+        let rec2 = m.last_apply_error_snapshot().expect("拒绝入案");
+        assert!(
+            !rec2.downgrade_denied,
+            "estop 拒绝记录不继承陈旧降级旗标: {rec2:?}"
+        );
+
+        estop.release();
+        clear_updates_dir(&exe_path);
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     /// 运行时锚环境守卫：进入设置 NEMESIS_ROOT_ANCHOR，退出（含 panic）
     /// 清除该键（不恢复进程原值——清除后同锁内下一写者自设自值）。
     /// BUG-20261129-017：与 skins 锚写者共用 crate 级统一锚锁——该键是

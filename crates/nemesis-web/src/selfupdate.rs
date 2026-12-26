@@ -2297,7 +2297,9 @@ impl SelfUpdateManager {
                 final_pkg.display()
             ))
         })?;
-        let pkg_sha256 = sha256_file(&final_pkg).map_err(DownloadFailure::Other)?;
+        // BUG-20261227-058:整包 sha256 秒级哈希,offload(172 家族第五批)。
+        let pkg_sha256 = nemesis_utils::blocking::run_off_worker(|| sha256_file(&final_pkg))
+            .map_err(DownloadFailure::Other)?;
         let pending = PendingUpdate {
             asset: TARGET_ASSET.to_string(),
             release_tag,
@@ -2485,25 +2487,31 @@ impl SelfUpdateManager {
         //    plugins/ 子树（zip=Windows 主包，tar.gz=Linux/macOS 主包，按
         //    魔数分派不按平台）。
         let pkg_path = pending_package_path(&exe_path, &pending.asset);
-        let pkg_bytes = std::fs::read(&pkg_path).map_err(|e| {
-            // BUG-20261207-004:整清内含韧性删除,守卫 offload。
-            nemesis_utils::blocking::run_off_worker(|| clear_updates_dir(&exe_path));
-            let msg = format!(
-                "读取待装包失败（{}）：{e}（updates/ 已清空）",
-                pkg_path.display()
-            );
-            self.audit_event("selfupdate", "denied", &msg);
-            msg
-        })?;
+        // BUG-20261227-058:整包读盘(≤300MB),offload(172 家族第五批)。
+        let pkg_bytes = nemesis_utils::blocking::run_off_worker(|| std::fs::read(&pkg_path))
+            .map_err(|e| {
+                // BUG-20261207-004:整清内含韧性删除,守卫 offload。
+                nemesis_utils::blocking::run_off_worker(|| clear_updates_dir(&exe_path));
+                let msg = format!(
+                    "读取待装包失败（{}）：{e}（updates/ 已清空）",
+                    pkg_path.display()
+                );
+                self.audit_event("selfupdate", "denied", &msg);
+                msg
+            })?;
         // 解包失败 = 包结构损坏（sha 对但 zip/tar 坏）：与 load_pending 的
         // 「坏包宁可重下」同策略——整清 updates/，不给永久失败循环留现场。
-        let extracted = extract_update_bundle(&pkg_bytes).map_err(|e| {
-            // BUG-20261207-004:整清内含韧性删除,守卫 offload。
-            nemesis_utils::blocking::run_off_worker(|| clear_updates_dir(&exe_path));
-            let msg = format!("解包更新包失败：{e}（updates/ 已清空，请重新下载）");
-            self.audit_event("selfupdate", "denied", &msg);
-            msg
-        })?;
+        // BUG-20261227-058:整包解压 CPU 秒级,offload(172 家族第五批)。
+        let extracted =
+            nemesis_utils::blocking::run_off_worker(|| extract_update_bundle(&pkg_bytes)).map_err(
+                |e| {
+                    // BUG-20261207-004:整清内含韧性删除,守卫 offload。
+                    nemesis_utils::blocking::run_off_worker(|| clear_updates_dir(&exe_path));
+                    let msg = format!("解包更新包失败：{e}（updates/ 已清空，请重新下载）");
+                    self.audit_event("selfupdate", "denied", &msg);
+                    msg
+                },
+            )?;
 
         // ── 步骤 1e：身份与顺序闸（签名更新清单为唯一权威）──
         // 锚与时间在闸前构造（清单验签在此需要；步骤 4 的 exe 本体验签复用
@@ -2565,8 +2573,11 @@ impl SelfUpdateManager {
         // ② 完整性绑定硬拒：清单在场时 exe 字节摘要必须与清单绑定值一致——
         //    不匹配 = 包被调包/下载损坏（check 之后远端换包含在此形态），完整
         //    性问题无条件拒（不受 allow_downgrade 豁免）。
+        //    BUG-20261227-058:93MB 内存 sha256,offload(172 家族第五批)。
         if let Some(m) = &manifest
-            && !manifest_exe_digest_matches(m, &extracted.exe_bytes)
+            && !nemesis_utils::blocking::run_off_worker(|| {
+                manifest_exe_digest_matches(m, &extracted.exe_bytes)
+            })
         {
             self.audit_event("manifest", "denied", "exe sha256 mismatch vs manifest");
             return Err(
@@ -2581,7 +2592,10 @@ impl SelfUpdateManager {
         //    allow_downgrade 豁免）。空表/缺失 = 无绑定诚实降级（旧清单兼容，
         //    审计留痕）——绑定面与主包 sha256 同批生成于 CI 签名脚本。
         if let Some(m) = &manifest {
-            match verify_plugins_binding_map(m, &extracted.plugins) {
+            // BUG-20261227-058:插件逐文件 sha256,offload(172 家族第五批)。
+            match nemesis_utils::blocking::run_off_worker(|| {
+                verify_plugins_binding_map(m, &extracted.plugins)
+            }) {
                 Ok(()) => {
                     if !m.plugins_sha256.is_empty() {
                         self.audit_event(
@@ -2658,7 +2672,10 @@ impl SelfUpdateManager {
 
         // ── 步骤 4：v4 验签（Valid-only；锚 = 编译期固化，不依赖包内证书；
         //    锚/时钟已在步骤 1e 构造，此处复用同一份）──
-        let outcome = nemesis_verify::verify::verify_bytes(&extracted.exe_bytes, &anchors, now);
+        //    BUG-20261227-058:验签含 93MB 摘要+ECDSA,offload(172 家族第五批)。
+        let outcome = nemesis_utils::blocking::run_off_worker(|| {
+            nemesis_verify::verify::verify_bytes(&extracted.exe_bytes, &anchors, now)
+        });
         if !matches!(outcome, nemesis_verify::verify::VerifyOutcome::Valid { .. }) {
             let reason = format!("v4 验签未过（{}），包已拒收", outcome_kind(&outcome));
             self.audit_event("verify", "denied", &reason);
@@ -2707,14 +2724,17 @@ impl SelfUpdateManager {
         // 崩溃窗口不再留下「新二进制内容空/半截」的现场；磁盘满等写错误也在
         // staging 之前暴露。unix 带上包内 exe 权限位（tar 条目 mode；无位/
         // 无执行位回落 0755——Linux 无执行位新进程拉不起来）。
-        let mut new_file = std::fs::File::create(&new_path)
-            .map_err(|e| format!("新二进制创建失败（{}）：{e}", new_path.display()))?;
-        std::io::Write::write_all(&mut new_file, &extracted.exe_bytes)
-            .map_err(|e| format!("新二进制落盘失败（{}）：{e}", new_path.display()))?;
-        new_file
-            .sync_all()
-            .map_err(|e| format!("新二进制落盘同步失败（{}）：{e}", new_path.display()))?;
-        drop(new_file);
+        // BUG-20261227-058:93MB 落盘+fsync,offload(172 家族第五批)。
+        nemesis_utils::blocking::run_off_worker(|| -> Result<(), String> {
+            let mut new_file = std::fs::File::create(&new_path)
+                .map_err(|e| format!("新二进制创建失败（{}）：{e}", new_path.display()))?;
+            std::io::Write::write_all(&mut new_file, &extracted.exe_bytes)
+                .map_err(|e| format!("新二进制落盘失败（{}）：{e}", new_path.display()))?;
+            new_file
+                .sync_all()
+                .map_err(|e| format!("新二进制落盘同步失败（{}）：{e}", new_path.display()))?;
+            Ok(())
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -2763,12 +2783,15 @@ impl SelfUpdateManager {
         // plugins 舞步先于 exe 舞步：失败时 exe 未触碰——内联回滚 plugins，
         // 归零成功才清 journal 拒绝（回滚失败则 journal 留现场，boot 收口重试）。
         if !extracted.plugins.is_empty() {
-            if let Err(e) = install_plugins_files(
-                &plugins_dir,
-                &plugins_backup,
-                &plugins_new,
-                &extracted.plugins,
-            ) {
+            // BUG-20261227-058:插件整包逐文件落盘+fsync,offload(172 家族第五批)。
+            if let Err(e) = nemesis_utils::blocking::run_off_worker(|| {
+                install_plugins_files(
+                    &plugins_dir,
+                    &plugins_backup,
+                    &plugins_new,
+                    &extracted.plugins,
+                )
+            }) {
                 match rollback_plugins_from_journal(&journal, &exe_path) {
                     Ok(detail) => {
                         if !clear_journal(&self.workspace) {
@@ -2918,11 +2941,14 @@ impl SelfUpdateManager {
         } else {
             None
         };
+        // BUG-20261227-059:降级旗标描述「本次尝试」,每次发起先清空——
+        // estop/锚闸拒绝路径不清旗标会让上一轮降级拒绝的 true 泄入本轮
+        // 拒绝的入案记录(status 面误导「可带 allow_downgrade 重试」)。
+        self.downgrade_denied
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let result = if let Some(msg) = denial {
             Err(msg)
         } else {
-            self.downgrade_denied
-                .store(false, std::sync::atomic::Ordering::SeqCst);
             *self.last_apply_error.lock() = None;
             self.apply_inner(current_version, current_commit, allow_downgrade, force)
                 .await

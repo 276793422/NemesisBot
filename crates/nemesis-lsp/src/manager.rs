@@ -631,10 +631,11 @@ impl LspManager {
                 // Tree-kill the dead session's child now instead of waiting
                 // for the Arc drop: kill_on_drop only reaps the direct child
                 // (the shim), and a shim-wrapped server would leak the real
-                // server process as an orphan holding our pipes.
-                if let Ok(mut inner) = session.inner.try_lock() {
-                    kill_tree(&mut inner.child).await;
-                }
+                // server process as an orphan holding our pipes. Contended
+                // (in-flight request still holds the lock) → the kill is
+                // deferred instead of silently skipped
+                // (BUG-20261227-060: a bare try_lock here skipped it).
+                kill_tree_or_defer(&session).await;
                 let fresh = self.get_or_spawn(lang, &server_path).await?;
                 *fresh.last_used.lock().unwrap() = Instant::now();
                 // 新会话 open_docs 为空：重查前补 didOpen（否则 ts-ls 类
@@ -664,9 +665,7 @@ impl LspManager {
                         lang.label(),
                     );
                     self.sessions.lock().await.remove(&lang);
-                    if let Ok(mut inner) = fresh.inner.try_lock() {
-                        kill_tree(&mut inner.child).await;
-                    }
+                    kill_tree_or_defer(&fresh).await;
                 }
                 retry
             }
@@ -684,9 +683,7 @@ impl LspManager {
                     lang.label()
                 );
                 self.sessions.lock().await.remove(&lang);
-                if let Ok(mut inner) = session.inner.try_lock() {
-                    kill_tree(&mut inner.child).await;
-                }
+                kill_tree_or_defer(&session).await;
                 Err(e)
             }
             // 冷启动窗口收敛（BUG-20261217-005）：文件存在（上方 is_file
@@ -890,31 +887,16 @@ impl LspManager {
             return false;
         };
         // Best-effort graceful shutdown; the hard kill below is the safety
-        // net either way. try_lock: if a request is in flight we skip the
-        // handshake — the deferred tree-kill task still guarantees the whole
-        // process tree dies once the request's guard drops
-        // (BUG-20261211-013: kill_on_drop only reaps the direct child — the
-        // shim — and a shim-wrapped server would leak the real server as an
-        // orphan holding our pipes; same discipline as the recovery paths).
+        // net either way (BUG-20261211-013 + BUG-20261227-060: kill_on_drop
+        // only reaps the direct child — the shim — and a shim-wrapped server
+        // would leak the real server as an orphan holding our pipes; the
+        // kill goes through kill_tree_or_defer so a contended lock defers
+        // the tree-kill instead of skipping it — the recovery paths share
+        // this single helper).
         let _ = session
             .request("shutdown", Value::Null, Duration::from_secs(5))
             .await;
-        if let Ok(mut inner) = session.inner.try_lock() {
-            let exit = proto::notification("exit", Value::Null);
-            let _ = inner.stdin.write_all(&proto::encode(&exit)).await;
-            let _ = inner.stdin.flush().await;
-            kill_tree(&mut inner.child).await;
-        } else {
-            // In-flight request holds the lock: defer the tree-kill to a
-            // detached task instead of falling back to kill_on_drop (which
-            // only reaps the direct child). The request future is bounded by
-            // its own timeout, so the wait for the lock is bounded too.
-            let session = Arc::clone(&session);
-            tokio::spawn(async move {
-                let mut inner = session.inner.lock().await;
-                kill_tree(&mut inner.child).await;
-            });
-        }
+        kill_tree_or_defer(&session).await;
         true
     }
 }
@@ -941,6 +923,32 @@ pub(crate) async fn kill_tree(child: &mut Child) {
     // Non-Windows: process groups make the direct kill sufficient (and
     // kill_on_drop remains the backstop on every platform).
     let _ = child.kill().await;
+}
+
+/// Evict/close-time tree-kill with a contention-safe fallback
+/// (BUG-20261227-060). Fast path: best-effort `exit` notification, then
+/// tree-kill. Contended path: a request holds `inner` across its read — a
+/// bare `try_lock` skip here would leave the tree alive and, once the Arc
+/// drops, kill_on_drop would reap only the shim while a shim-wrapped server
+/// leaks as an orphan holding our pipes. So the kill is deferred to a
+/// detached task that waits for the guard and then tree-kills; the wait is
+/// bounded because every request future carries its own timeout.
+/// 单一真相源：close_session 与全部驱逐/恢复路径共用（BUG-20261211-013 只
+/// 修了 close_session 的失败臂，恢复路径 4 处仍是裸 try_lock 争用静默跳过
+/// ——同文件形态断档根修）。
+async fn kill_tree_or_defer(session: &Arc<Session>) {
+    if let Ok(mut inner) = session.inner.try_lock() {
+        let exit = proto::notification("exit", Value::Null);
+        let _ = inner.stdin.write_all(&proto::encode(&exit)).await;
+        let _ = inner.stdin.flush().await;
+        kill_tree(&mut inner.child).await;
+    } else {
+        let session = Arc::clone(session);
+        tokio::spawn(async move {
+            let mut inner = session.inner.lock().await;
+            kill_tree(&mut inner.child).await;
+        });
+    }
 }
 
 async fn spawn_session(
@@ -1015,8 +1023,11 @@ async fn spawn_session(
     {
         // Handshake failed: tree-kill explicitly. kill_on_drop only reaps
         // the direct child (the shim); a shim-wrapped server would leak as
-        // an orphan holding our pipes — same discipline as close_session
-        // and the recovery path.
+        // an orphan holding our pipes. Bare try_lock is honest here (not
+        // the BUG-20261227-060 helper): the session has not been published
+        // to the table yet, so nothing else can hold the lock — contention
+        // is unreachable, and the session is still a local `Session` (no
+        // Arc to defer against).
         if let Ok(mut inner) = session.inner.try_lock() {
             kill_tree(&mut inner.child).await;
         }
@@ -1291,9 +1302,7 @@ impl LspManager {
                 "[LSP] diagnostics drain hit a broken stream (server died or frame desync); evicting the session so the next query respawns"
             );
             self.sessions.lock().await.remove(&lang);
-            if let Ok(mut inner) = session.inner.try_lock() {
-                kill_tree(&mut inner.child).await;
-            }
+            kill_tree_or_defer(&session).await;
         }
         session.diagnostics_for_uri(&proto::path_to_uri(path))
     }

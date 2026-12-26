@@ -249,7 +249,10 @@ impl ModuleHandler for TiangongHandler {
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .ok_or("缺少 archive（备份文件名）")?;
-                surface.backup_restore(&code_root, &archive)?;
+                // BUG-20261227-058:代码根备份 zip 解包还原同步段,offload(172 家族第五批)。
+                nemesis_utils::blocking::run_off_worker(|| {
+                    surface.backup_restore(&code_root, &archive)
+                })?;
                 tracing::info!(
                     "[Web/WSAPI] tiangong backup_restore: session={} code_root={code_root} archive={archive}",
                     ctx.session_id
