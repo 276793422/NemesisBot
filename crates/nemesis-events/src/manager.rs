@@ -118,8 +118,9 @@ const PROC_LINE_MAX: usize = 512;
 const PROC_SAMPLE_EVERY: u32 = 4;
 /// sys 采样周期（8 × 250ms = 2s；sysinfo CPU% 需 ≥200ms 双刷新间隔，2s 足够）。
 const SYS_SAMPLE_EVERY: u32 = 8;
-/// 磁盘挂载表刷新周期（40 × 250ms = 10s；挂载点变化极低频）。
-const DISK_REFRESH_EVERY: u32 = 40;
+/// 磁盘挂载表刷新周期（5 × 2s sys 采样 = 10s；disk_tick 在 SYS_SAMPLE_EVERY
+/// 闸内自增，单位是 sys 采样非泵 tick——BUG-20261226-029；挂载点变化极低频）。
+const DISK_REFRESH_EVERY: u32 = 5;
 /// probe 到期检查周期（4 × 250ms = 1s 粒度；周期下限 5s 见 rules）。
 const PROBE_CHECK_EVERY: u32 = 4;
 /// 监听存活对账周期（240 × 250ms = 60s；BUG-20261205-014 消失重建根的自愈
