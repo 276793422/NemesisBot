@@ -275,11 +275,21 @@ pub fn match_failure_detail(
         {
             missing.push(format!("role≠{r}"));
         }
-        for t in &required_tags {
-            let hit = c.tags.iter().any(|x| x.eq_ignore_ascii_case(t.as_str()));
-            if !hit {
-                missing.push(format!("缺标签 {t}"));
-            }
+        // BUG-20261226-049：与 rank_peers 硬条件 2 同构（交集非空）——零交集才报缺。
+        if !required_tags.is_empty()
+            && !required_tags
+                .iter()
+                .any(|t| c.tags.iter().any(|x| x.eq_ignore_ascii_case(t.as_str())))
+        {
+            let have = if c.tags.is_empty() {
+                "—".to_string()
+            } else {
+                c.tags.join("/")
+            };
+            missing.push(format!(
+                "标签交集为空（需 {}，仅有 {have}）",
+                required_tags.join("/")
+            ));
         }
         if let Some(need) = &prof_need {
             let hit = c

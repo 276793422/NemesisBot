@@ -7046,15 +7046,16 @@ fn bare_issue(role: Option<&str>, tags: &[&str]) -> nemesis_board::Issue {
 #[cfg(feature = "cluster")]
 #[test]
 fn match_detail_reports_role_and_tag_gaps_per_candidate() {
-    // 角色不匹配 + 缺标签：逐项列出。
+    // BUG-20261226-049：标签面与决策面同构（交集非空）——本候选标签交集
+    // 非空（web ∈ [rust,web]，决策面过闸），真实阻断只有角色，不得报缺标签。
     let d = super::match_failure_detail(
         &bare_issue(Some("worker"), &["rust", "web"]),
         &[cand("n1", "coordinator", &["web"])],
     );
     assert!(d.contains("✗"), "got: {d}");
     assert!(d.contains("role≠worker"), "got: {d}");
-    assert!(d.contains("缺标签 rust"), "got: {d}");
-    assert!(!d.contains("缺标签 web"), "已具备标签不得报缺：{d}");
+    assert!(!d.contains("缺标签"), "部分命中不得报缺标签：{d}");
+    assert!(!d.contains("标签交集为空"), "got: {d}");
 
     // 全命中：✓ 且无「缺:」段。
     let d = super::match_failure_detail(
@@ -7064,12 +7065,13 @@ fn match_detail_reports_role_and_tag_gaps_per_candidate() {
     assert!(d.contains("✓") && !d.contains("缺:"), "got: {d}");
 
     // 角色词表外（如 "rust"）转 tags 语义（与 rank_dispatch_candidates
-    // 同源归一）：报缺标签而非 role≠。
+    // 同源归一）：零交集报「标签交集为空」而非 role≠。
     let d = super::match_failure_detail(
         &bare_issue(Some("rust"), &[]),
         &[cand("n1", "worker", &["web"])],
     );
-    assert!(d.contains("缺标签 rust"), "got: {d}");
+    assert!(d.contains("标签交集为空"), "got: {d}");
+    assert!(d.contains("仅有 web"), "got: {d}");
     assert!(!d.contains("role≠"), "got: {d}");
 
     // 多候选逐行分号连接，各自独立判定。
