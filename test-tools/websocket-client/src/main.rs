@@ -4,6 +4,8 @@ mod config;
 mod external_input;
 mod external_output;
 mod request_lock;
+#[cfg(test)]
+mod tests;
 
 use anyhow::Result;
 use clap::Parser;
@@ -303,10 +305,13 @@ async fn main() -> Result<()> {
     let state_clone = state.clone();
     let config_for_input = config.clone();
     let cli_tx_clone = cli_tx.clone();
+    // BUG-20261226-018：CLI 线程是裸 std::thread（无 tokio 上下文，
+    // try_current 恒 Err），runtime Handle 必须显式传入。
+    let rt_handle = tokio::runtime::Handle::current();
 
     // Spawn input handling in a separate thread to avoid blocking async runtime
     // This is crucial for Windows where async stdin can block the entire runtime
-    run_cli_loop_thread(state_clone, config_for_input, cli_tx_clone);
+    run_cli_loop_thread(state_clone, config_for_input, cli_tx_clone, rt_handle);
 
     // BUG-20261203-041: 原始 cli_tx 不 drop 则 cli_rx.recv() 永不返回 None，
     // cli_rx_closed 恒假 → /quit 与 EOF 双路径挂死。
@@ -334,6 +339,7 @@ fn run_cli_loop_thread(
     state: Arc<CliState>,
     config: Config,
     cli_tx: mpsc::UnboundedSender<String>,
+    rt: tokio::runtime::Handle,
 ) {
     thread::spawn(move || {
         let stdin = io::stdin();
@@ -359,7 +365,7 @@ fn run_cli_loop_thread(
                     }
 
                     // Handle commands (synchronous version)
-                    if handle_command_sync(&state, &config, input, &cli_tx) {
+                    if handle_command_sync(&state, &config, input, &cli_tx, &rt) {
                         // Quit command
                         break;
                     }
@@ -376,11 +382,15 @@ fn run_cli_loop_thread(
 
 /// Handle CLI commands (synchronous version for thread)
 /// Returns true if should exit
+// BUG-20261226-018：裸 CLI 线程无 tokio 上下文，Handle 显式传入；
+// 输入层只做 is_busy 预检忙拒（锁获取仍由 client.rs 事件循环层执行——
+// 两层共持同一锁，输入层预获取会让事件循环层二次获取必败丢消息）。
 fn handle_command_sync(
     state: &CliState,
     _config: &Config,
     input: &str,
     cli_tx: &mpsc::UnboundedSender<String>,
+    rt: &tokio::runtime::Handle,
 ) -> bool {
     if input == CMD_QUIT || input == CMD_EXIT || input == CMD_Q {
         state.running.store(false, Ordering::Relaxed);
@@ -404,39 +414,18 @@ fn handle_command_sync(
         return false;
     }
 
-    // Try to acquire request lock before sending
-    let runtime = tokio::runtime::Handle::try_current();
-    if let Ok(rt) = runtime {
-        let lock = state.request_lock.clone();
-        let input_str = input.to_string();
+    // 输入时即忙检反馈：忙则不转发（事件循环层丢弃路径不再承接输入层漏网）
+    let busy = rt.block_on(async { state.request_lock.is_busy().await });
+    if busy {
+        eprintln!("{}", "繁忙中，别那么着急".yellow());
+        return false;
+    }
 
-        // Block on async lock acquisition
-        match rt.block_on(async { lock.try_acquire(input_str).await }) {
-            Ok(_) => {
-                // Lock acquired, send message
-                match cli_tx.send(input.to_string()) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        let error_msg = format!("⚠️  Failed to send message: {}", e);
-                        eprintln!("{}", error_msg.yellow());
-                        // Release lock on send failure
-                        rt.block_on(async { lock.release().await });
-                    }
-                }
-            }
-            Err(err_msg) => {
-                // Busy, show error message
-                eprintln!("{}", err_msg.yellow());
-            }
-        }
-    } else {
-        // No runtime (shouldn't happen in main), send directly
-        match cli_tx.send(input.to_string()) {
-            Ok(_) => {}
-            Err(e) => {
-                let error_msg = format!("⚠️  Failed to send message: {}", e);
-                eprintln!("{}", error_msg.yellow());
-            }
+    match cli_tx.send(input.to_string()) {
+        Ok(_) => {}
+        Err(e) => {
+            let error_msg = format!("⚠️  Failed to send message: {}", e);
+            eprintln!("{}", error_msg.yellow());
         }
     }
 

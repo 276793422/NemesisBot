@@ -324,7 +324,9 @@ impl WebSocketClient {
                             };
 
                             if !can_send {
-                                // Lock is busy, drop this message
+                                // BUG-20261226-018：丢弃须控制台可见（原只落
+                                // 文件日志=静默丢消息面）
+                                eprintln!("{}", "⚠️  Request locked, message dropped".yellow());
                                 log_message(&config, "⚠️  Request locked, message dropped");
                                 continue;
                             }
