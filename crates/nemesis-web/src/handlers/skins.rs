@@ -215,7 +215,9 @@ impl SkinsHandler {
             })?;
         let bytes =
             crate::handlers::release_fetch::fetch_bytes(url, SKIN_PACKAGE_MAX_BYTES, None).await?;
-        let outcome = install_bytes(&dir, &bytes, overwrite)?;
+        // BUG-20261227-058:包体检+验签+落盘同步段,offload(172 家族第五批)。
+        let outcome =
+            nemesis_utils::blocking::run_off_worker(|| install_bytes(&dir, &bytes, overwrite))?;
         Ok(Some(serde_json::to_value(outcome).unwrap_or(json!({}))))
     }
 
@@ -329,6 +331,15 @@ async fn install_zip_entries(
     zip_bytes: &[u8],
     overwrite: bool,
 ) -> Result<Option<Value>, String> {
+    // BUG-20261227-058:zip 解析+逐条解压+逐包安装同步段,offload(172 家族第五批)。
+    nemesis_utils::blocking::run_off_worker(|| install_zip_entries_sync(dir, zip_bytes, overwrite))
+}
+
+fn install_zip_entries_sync(
+    dir: &str,
+    zip_bytes: &[u8],
+    overwrite: bool,
+) -> Result<Option<Value>, String> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
         .map_err(|e| format!("ZIP 无法解析：{e}"))?;
     let mut installed = Vec::new();
@@ -435,7 +446,8 @@ pub async fn handle_import_skin(
             "皮肤系统未装配".into(),
         )
     })?;
-    match install_bytes(&dir, &body, overwrite) {
+    // BUG-20261227-058:包体检+验签+落盘同步段,offload(172 家族第五批)。
+    match nemesis_utils::blocking::run_off_worker(|| install_bytes(&dir, &body, overwrite)) {
         Ok(outcome) => Ok(axum::response::Json(
             serde_json::to_value(outcome).unwrap_or_else(|_| json!({})),
         )),

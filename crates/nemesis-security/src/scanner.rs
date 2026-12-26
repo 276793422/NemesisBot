@@ -736,7 +736,10 @@ impl InstallableEngine for ClamAVEngine {
                             tmp_file.write_all(&data)
                                 .await
                                 .map_err(|e| {
-                                    let _ = nemesis_utils::fsutil::remove_file_resilient(&tmp_path);
+                                    // BUG-20261227-058:韧性删除含退避,offload(172 家族第五批)。
+                                    let _ = nemesis_utils::blocking::run_off_worker(|| {
+                                        nemesis_utils::fsutil::remove_file_resilient(&tmp_path)
+                                    });
                                     format!("download write failed: {}", e)
                                 })?;
                             written += data.len() as u64;
@@ -766,7 +769,10 @@ impl InstallableEngine for ClamAVEngine {
                             }
                         }
                         Some(Err(e)) => {
-                            let _ = nemesis_utils::fsutil::remove_file_resilient(&tmp_path);
+                            // BUG-20261227-058:韧性删除含退避,offload(172 家族第五批)。
+                            let _ = nemesis_utils::blocking::run_off_worker(|| {
+                                nemesis_utils::fsutil::remove_file_resilient(&tmp_path)
+                            });
                             return Err(format!("download read failed: {}", e));
                         }
                         None => break,
@@ -793,10 +799,14 @@ impl InstallableEngine for ClamAVEngine {
         }
 
         // Extract zip
-        extract_zip_archive(&tmp_path, dir_path)?;
+        // BUG-20261227-058:病毒库 zip 解压(上限 2GB,秒级),offload(172 家族第五批)。
+        nemesis_utils::blocking::run_off_worker(|| extract_zip_archive(&tmp_path, dir_path))?;
 
         // Clean up temp file
-        let _ = nemesis_utils::fsutil::remove_file_resilient(&tmp_path);
+        // BUG-20261227-058:韧性删除含退避,offload(172 家族第五批)。
+        let _ = nemesis_utils::blocking::run_off_worker(|| {
+            nemesis_utils::fsutil::remove_file_resilient(&tmp_path)
+        });
 
         // Auto-detect install path
         let install_path = self.detect_install_path(dir_path)?;

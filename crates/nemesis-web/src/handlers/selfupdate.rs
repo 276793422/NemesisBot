@@ -334,7 +334,9 @@ impl ModuleHandler for SelfupdateHandler {
                     let mgr = manager().ok_or_else(|| {
                         "selfupdate 子系统未装配（gateway 装配未完成）".to_string()
                     })?;
-                    let report = mgr.integrity_snapshot();
+                    // BUG-20261227-058:活 exe+插件整面 sha256,offload(172 家族第五批)。
+                    let report =
+                        nemesis_utils::blocking::run_off_worker(|| mgr.integrity_snapshot());
                     let v = serde_json::to_value(&report).map_err(|e| e.to_string())?;
                     Ok(Some(v))
                 }
