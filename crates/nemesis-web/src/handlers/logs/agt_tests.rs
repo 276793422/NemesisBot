@@ -826,6 +826,37 @@ async fn agt_chain_verify_unreadable_segment_refuses_bug_20261226_047() {
     assert!(err.contains("段读取失败"), "honest diagnosis: {err}");
 }
 
+/// BUG-20261227-057：加密链 + 撕裂非 UTF-8 段尾（截断多字节字符）+
+/// DEK 不可用 → 信封探测必须仍检出信封行（读纪律与真相面 lossy 对齐），
+/// chain_verify 带 DEK 诚实注记——修复前探测面 read_to_string 整文件
+/// 失败 → 漏检 → 无注记 valid=true（自证绿）。
+#[cfg(feature = "security")]
+#[tokio::test]
+async fn agt_chain_verify_envelope_note_survives_torn_utf8_bug_20261227_057() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = agt_ctx(&dir);
+    let main = audit_chain_path(dir.path().to_str().unwrap());
+    std::fs::create_dir_all(main.parent().unwrap()).unwrap();
+
+    let envelope = r#"{"enc":"a256gcm","kid":"audit_chain","nonce":"QUJDRA==","ct":"bm90LXJlYWwtY2lwaGVydGV4dA=="}"#;
+    let mut raw = envelope.as_bytes().to_vec();
+    raw.push(b'\n');
+    // 截断的三字节 UTF-8 字符（0xE5 需两个后续字节，只写一个）= 非法 UTF-8 撕裂尾
+    raw.extend_from_slice(b"\xe5\x8c\n");
+    std::fs::write(&main, &raw).unwrap();
+
+    let out = LogsHandler
+        .handle_cmd("chain_verify", Some(serde_json::json!({})), &ctx)
+        .await
+        .expect("lossy 读面下 chain_verify 不因撕裂尾失败")
+        .expect("verify body present");
+    assert_eq!(out["valid"], serde_json::json!(true));
+    assert!(
+        out["note"].as_str().unwrap_or_default().contains("DEK"),
+        "torn-utf8 encrypted chain must surface DEK honesty note: {out}"
+    );
+}
+
 #[cfg(feature = "security")]
 #[tokio::test]
 async fn agt_chain_list_prev_hash_mismatch_break_reason() {
