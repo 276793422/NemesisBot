@@ -1,9 +1,14 @@
 ---
 name: desktop-pet
-description: 操控 Windows 桌面方块桌宠：说话/跳跃/跳舞/睡觉/办公/巡逻/关节摆姿势等 23 个 MCP 工具，桌面上有实时动画反馈。当用户想让桌宠做动作、表演、陪伴、演示，或需要桌面动画联动时使用。
+description: 操控 Windows 桌面方块桌宠：说话/跳跃/跳舞/睡觉/办公/巡逻/关节摆姿势等动作（经 gateway desktoppet.* 工具面；MCP 直驱通道 2026-12-27 已停用），桌面上有实时动画反馈。当用户想让桌宠做动作、表演、陪伴、演示，或需要桌面动画联动时使用。
 ---
 
 # 方块桌宠（desktop-pet）
+
+> **【2026-12-27 MCP 通道已停用】** 用户拍板：无鉴权裸 HTTP 面不保留——MCP
+> Server 不随 pet 进程起（8808 不监听、`desktop-pet.mcp.port` 不写盘）。
+> NemesisBot 部署形态请走 gateway 的 desktoppet.* 工具面；本文件的 MCP 接入
+> 段落仅恢复 `mcp::spawn` 后有效。
 
 像素方块人桌宠，常驻 Windows 桌面。通过 MCP 工具下发动作指令，桌宠按时间线
 顺序执行动画。桌宠进程由以下任一形态承载（独立 desktop-pet.exe 已随 B3 退役）：

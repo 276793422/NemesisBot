@@ -2,6 +2,13 @@
 # -*- coding: utf-8 -*-
 """桌宠动作引擎协议一致性测试（MCP 通道版）。
 
+【2026-12-27 套件停用】MCP 外部直驱面已按用户拍板关闭（pet 侧 lib.rs
+run_host 的 mcp::spawn 注释停用，无鉴权裸 HTTP 面不保留，desktop-pet.mcp.port
+不再写盘）——本套件纯 MCP 驱动，当前不可跑（连接 /mcp 必失败）。恢复方式
+二选一：① pet 侧取消 mcp::spawn 注释重编 dll 后照常使用；② 把本套件驱动层
+迁移到 gateway 工具面（desktoppet.act/query）或 DLL pet_command 直发。
+正文 88 断言的协议语义仍有效，保留不动。
+
 行协议时代本套件走本机 TCP（%TEMP%\\desktop-pet.port）；行协议随 B3 统一
 通道反连改造退役后，外部驱动面只剩 MCP（HTTP /mcp，desktop-pet.mcp.port）
 与 gateway 工具面 desktoppet.act/query。本套件改为纯 MCP 驱动，覆盖全部

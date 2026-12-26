@@ -189,8 +189,8 @@ pub(crate) const fn sk(
     }
 }
 
-/// 基准站姿约定（各乐句首帧向它看齐）：臂 ∓0.35 微外张、膝 0.25 微屈——
-/// 与 joints() 的 idle 呼吸底噪同量级，w→0 归位时与底层姿势自然连续。
+// 基准站姿约定（各乐句首帧向它看齐）：臂 ∓0.35 微外张、膝 0.25 微屈——
+// 与 joints() 的 idle 呼吸底噪同量级，w→0 归位时与底层姿势自然连续。
 
 /// 拍内过渡窗插值：fract = 拍内进度 0..1，窗口内 smoothstep 从 prev 流向 next。
 fn kf_step(prev: &StepKey, next: &StepKey, fract: f32, spec: &DanceSpec) -> StepKey {

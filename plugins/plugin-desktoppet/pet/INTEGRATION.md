@@ -57,6 +57,11 @@ wire 形态与鉴权语义的真相源：pet 侧 `pet/src/ws_link.rs` 模块注�
 
 ## 2. 通道 B：MCP Server（HTTP，远端 Agent）
 
+> **【2026-12-27 已停用】** 用户拍板：MCP 外部直驱面关闭（无鉴权裸 HTTP——同机
+> 任意进程可免密遥控桌宠，暴露面不保留）。pet 侧 `run_host` 不再拉起
+> `mcp::spawn`（代码注释保留，取消注释重编 dll 即恢复）；`desktop-pet.mcp.port`
+> 不再写盘。本节正文按恢复后形态原样保留，当前不可接入。
+
 桌宠宿主进程内置 **MCP Server**（Model Context Protocol，Streamable HTTP 无状态模式），
 pet 进程起来就在（托管形态与三方宿主形态一致），**远端** Agent 可跨机器调用。
 

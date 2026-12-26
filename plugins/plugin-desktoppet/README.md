@@ -109,7 +109,7 @@ cargo clippy --workspace --tests
 | 形态 | 入口 | 说明 |
 |------|------|------|
 | DLL | `desktop_pet.dll` | C ABI，见 `pet/src/ffi.rs` 文档；三方 ctypes 直载通道（NemesisBot 宿主形态 2026-12-25 起走 plugin_desktoppet.dll 的 pet_* 导出，此独立产物不再随包发布） |
-| MCP Server | pet 宿主进程内常驻 | HTTP JSON-RPC（`DESKTOP_PET_MCP` 指地址，`off` 关闭，缺省 `0.0.0.0:8808`），见 `pet/INTEGRATION.md`；独立 exe 时代的 `--mcp` 旗标入口随 `[[bin]]` 退役 |
+| MCP Server | pet 宿主进程内常驻 | **2026-12-27 已停用**（用户拍板：无鉴权裸 HTTP 面不保留）——`run_host` 不再拉起 `mcp::spawn`，代码注释保留可恢复；`desktop-pet.mcp.port` 不再写盘。下文参数说明仅恢复后有效 |
 
 文档在 `pet/README.md`、`pet/INTEGRATION.md`、`pet/SKILL.md`，内容按独立项目原样保留并随批次更新。pet crate 的构建在 `plugin-desktoppet/` 下带 `-p desktop-pet`，或进 `pet/` 目录跑。
 

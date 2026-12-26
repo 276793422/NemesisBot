@@ -24,6 +24,10 @@ cargo build --release        # 产物：rlib（宿主静态并入插件壳）+ d
 
 ## MCP Server（远端 AI 接入）
 
+> **【2026-12-27 已停用】** 用户拍板关闭（无鉴权裸 HTTP 面不保留）——pet 进程
+> 不再起 MCP Server，8808 不监听、`desktop-pet.mcp.port` 不写盘。下文接入方式
+> 仅在恢复（pet 侧取消 `mcp::spawn` 注释）后有效。
+
 桌宠宿主进程内置 **MCP Server（HTTP，默认 0.0.0.0:8808）**，进程起来就在（托管形态
 与三方宿主形态一致），远端 Agent 通过
 [Model Context Protocol](https://modelcontextprotocol.io) 直接操控桌宠：

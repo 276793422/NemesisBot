@@ -18,6 +18,9 @@ const CODE_PALETTE: [[f32; 3]; 4] = [
     [0.90, 0.70, 0.35], // 字符串橙
 ];
 
+// 43758.5453 = 经典 GLSL 伪随机常数，字面按原样保留（clippy 截断建议虽解析到
+// 同一 f32，随机常数不动是纪律）
+#[allow(clippy::excessive_precision)]
 fn hash01(n: f32) -> f32 {
     (n.mul_add(12.9898, 0.0).sin() * 43758.5453).fract().abs()
 }

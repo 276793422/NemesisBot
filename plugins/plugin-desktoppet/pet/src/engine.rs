@@ -7,7 +7,7 @@
 //! 协议（字段 `action` 指定动作名）：
 //! - 元命令：list / state / stop / define / undefine / config_get / config_set / quit
 //! - 自主：  auto_start / auto_stop（LLM 放养/召回：开启后桌宠自己散步做动作，
-//!           关闭立即停下不等当前动作结束）
+//!   关闭立即停下不等当前动作结束）
 //! - 原语：  say / jump / pose / look / set_color / move_by / wait / run / reset / speed
 //!   / sleep / wake / idle / walk_to / emote / set_joint
 //!   （其中**顶层 say 立即生效、不进时间线**；组合动作里的 Step::Say 仍按时间线排队）
@@ -341,6 +341,9 @@ pub enum ConfigSetVerdict {
 /// config_set 钩子类型
 pub type ConfigSetFn = Box<dyn Fn(&str, &Value) -> ConfigSetVerdict + Send>;
 
+/// 动作事件推送回调签名（phase, name）
+pub type ActionEventFn = Box<dyn Fn(&str, &str) + Send>;
+
 /// app 注入的钩子：配置类命令的同步回调。
 pub struct EngineHooks {
     pub config_get: Box<dyn Fn(&str) -> Value + Send>,
@@ -351,7 +354,7 @@ pub struct EngineHooks {
     pub set_autonomy: Box<dyn Fn(bool) + Send>,
     /// 动作事件推送（phase: "start"/"done"，name 为组合动作名）——app 接到
     /// server 的 TCP 广播，Agent 可订阅事件而不是轮询 queue
-    pub action_event: Box<dyn Fn(&str, &str) + Send>,
+    pub action_event: ActionEventFn,
 }
 
 impl Default for EngineHooks {
@@ -662,7 +665,7 @@ impl Engine {
                     let is_composite = name
                         .as_deref()
                         .and_then(|n| self.registry.get(n))
-                        .map_or(false, |e| matches!(e, Entry::Composite { .. }));
+                        .is_some_and(|e| matches!(e, Entry::Composite { .. }));
                     if let (Some(n), true) = (name, is_composite) {
                         match self.make_composite_instance(&n) {
                             Some(inst) => {
@@ -1281,7 +1284,6 @@ impl Engine {
                 }
             }
 
-            if std::env::var("DBG_GATE").is_ok() {}
             let done = match &step {
                 Step::Wait { .. }
                 | Step::Say { .. }
@@ -1316,7 +1318,6 @@ impl Engine {
                 _ => true,
             };
 
-            if std::env::var("DBG_GATE").is_ok() {}
             if done {
                 // Sleep 步骤睡满：光标直接指到下一步骤，after_sleep 挂起实例
                 // 进"唤醒收场门"（循环头部）——等真醒+退场倒放收毕才放行下一步。
@@ -1337,7 +1338,6 @@ impl Engine {
                 break;
             }
 
-            if std::env::var("DBG_GATE").is_ok() {}
             if inst.cursor >= inst.steps.len() {
                 if inst.looped {
                     if let Some(mut again) = self.make_composite_instance(&inst.name) {

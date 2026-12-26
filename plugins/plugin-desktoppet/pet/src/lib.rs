@@ -9,8 +9,10 @@
 //!   **本进程的第二个窗口**，挂在桌宠同一个事件循环上（`chatwin.rs`）——
 //!   唤出桌宠只起这一个子进程，不再有对话框子进程
 //!
-//! 命令/事件面（B3 起）：统一通道反连（`ws_link.rs` 直连 gateway /ws）是
-//! 唯一对外通道；MCP Server（`mcp.rs`，HTTP）保留给三方 ctypes 宿主形态。
+//! 命令/事件面：统一通道反连（`ws_link.rs` 直连 gateway /ws）是唯一对外
+//! 通道。MCP Server（`mcp.rs`，HTTP）2026-12-27 用户拍板停用——无鉴权裸
+//! HTTP 面不保留，`run_host` 不再拉起；代码整体保留（恢复方式见 run_host
+//! 内注释）。
 
 pub mod actions;
 pub mod anim;
@@ -47,8 +49,8 @@ pub fn capability_line() -> String {
 }
 
 /// 启动桌宠宿主（阻塞当前线程直到退出）。
-/// `mcp_addr`：MCP Server（HTTP）监听地址；None = 读环境变量 `DESKTOP_PET_MCP`，
-/// 默认 `0.0.0.0:8808`；传 "off" 关闭。
+/// `mcp_addr`：MCP Server（HTTP）监听地址——2026-12-27 拍板停用后形参仅
+/// 保持 FFI 契约兼容，不再消费（不传、传值、传 "off" 行为一致：不起 MCP）。
 pub fn run_host(mcp_addr: Option<String>) {
     log::init();
     log::info("桌宠启动");
@@ -73,12 +75,18 @@ pub fn run_host(mcp_addr: Option<String>) {
     // 对话框不在这里起：它是桌宠事件循环上的第二个窗口，首次呼出才创建
     // （chat.rs 模块头 + app.rs `chat_service`）。
 
-    let addr = mcp_addr
-        .or_else(|| std::env::var("DESKTOP_PET_MCP").ok())
-        .unwrap_or_else(|| "0.0.0.0:8808".into());
-    if addr != "off" {
-        mcp::spawn(&addr, lines_tx.clone(), shared.clone());
-    }
+    // 2026-12-27 用户拍板：MCP 外部直驱面停用（无鉴权裸 HTTP——同机任意
+    // 进程可免密遥控桌宠，暴露面不值得为保留一个可选通道承担）。`mcp::spawn`
+    // 调用整体注释，代码保留：恢复缺省 0.0.0.0:8808 监听时取消下方注释即可
+    // （`mcp.rs` 模块与 ffi.rs 的 mcp 键解析原样保留，pet_start 接口契约
+    // 不变——传 mcp 键不再起服务，诚实停用）：
+    // let addr = mcp_addr
+    //     .or_else(|| std::env::var("DESKTOP_PET_MCP").ok())
+    //     .unwrap_or_else(|| "0.0.0.0:8808".into());
+    // if addr != "off" {
+    //     mcp::spawn(&addr, lines_tx.clone(), shared.clone());
+    // }
+    let _ = mcp_addr; // 停用期占位：形参保留（FFI 契约不变），不消费
 
     let mut app = App::new(shared, lines_rx);
     let el = {

@@ -248,10 +248,12 @@ impl Launched for FakeLaunched {
             Behavior::SuccessorAfter(after) => after,
         };
         if self.exited.is_none() && self.launched_at.elapsed() >= deadline {
-            if matches!(self.behavior, Behavior::SuccessorAfter(_)) {
-                if let Some(state) = self.executor.upgrade() {
-                    FakeExecutor::spawn_successor_in(&state);
-                }
+            if let Some(state) = self
+                .executor
+                .upgrade()
+                .filter(|_| matches!(self.behavior, Behavior::SuccessorAfter(_)))
+            {
+                FakeExecutor::spawn_successor_in(&state);
             }
             self.exited = Some("退出码 1".to_string());
         }
@@ -259,8 +261,8 @@ impl Launched for FakeLaunched {
     }
 }
 
-/// 一个监督器测试台：假执行体 + Runtime（会话探针恒回「有可交互桌面」）
-/// + 进程级串行锁（Rig 持锁期间同进程内其他测试台拿不到全局态）。drop 时
+/// 一个监督器测试台：假执行体 + Runtime（会话探针恒回「有可交互桌面」）+
+/// 进程级串行锁（Rig 持锁期间同进程内其他测试台拿不到全局态）。drop 时
 /// 停监督线程、停掉全部假桌宠。
 pub struct Rig {
     pub executor: Arc<FakeExecutor>,

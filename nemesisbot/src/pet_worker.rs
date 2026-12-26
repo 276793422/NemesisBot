@@ -18,9 +18,10 @@
 //!    纪律同款）；
 //! 2. dlopen + `pet_abi_version` 握手（错版诚实拒绝——plugin_desktoppet.dll
 //!    与 nemesisbot 版本漂移防线；resources/roaming 装载器家族同款纪律）；
-//! 3. `pet_start`（内部线程起 winit/wgpu 宿主循环；MCP 面按 B3 拍板保留——
-//!    0.0.0.0:8808 起 23 工具外部直驱通道 + desktop-pet.mcp.port 端口发现
-//!    面；gateway 侧驱动走 desktoppet 工具（统一通道反连），两通道并行）；
+//! 3. `pet_start`（内部线程起 winit/wgpu 宿主循环；MCP 面 2026-12-27 用户
+//!    拍板停用——B3 期「保留」的裁决被取代：无鉴权裸 HTTP 面不保留，dll 侧
+//!    mcp::spawn 注释停用；gateway 侧驱动走 desktoppet 工具（统一通道反连），
+//!    是唯一外部驱动面）；
 //! 4. 轻量待机循环（[`run`]）——轮询 `pet_is_running` 保活进程，零 gateway
 //!    装配。
 //!
@@ -137,10 +138,10 @@ fn load_ui_dll(path: &std::path::Path) -> Result<&'static Library> {
 fn load_and_start_ui(path: &std::path::Path, managed: bool) -> Result<&'static Library> {
     let lib = load_ui_dll(path)?;
 
-    // pet_start：内部线程起宿主循环。MCP 面（0.0.0.0:8808，23 工具）按 B3
-    // 拍板保留为外部直驱通道（desktop-pet.mcp.port 端口发现面）——不传 mcp
-    // 键 = 默认监听起服务；桌宠的 gateway 侧驱动走 desktoppet 工具（统一
-    // 通道反连），MCP 是并行存在的第三方直驱入口，互不替代。`"managed":true`
+    // pet_start：内部线程起宿主循环。MCP 面 2026-12-27 用户拍板停用（B3 期
+    // 「保留为外部直驱通道」的裁决被取代：无鉴权裸 HTTP 面不保留，dll 侧
+    // mcp::spawn 已注释停用）——桌宠唯一外部驱动面 = gateway 侧 desktoppet
+    // 工具（统一通道反连）。`"managed":true`
     // = 壳拉起形态：pet 侧 mark_managed（监督者租约 + 互斥不强杀）。
     // 幂等 + 内部 catch_unwind（ffi.rs 现成）。
     let start_fn: libloading::Symbol<unsafe extern "C" fn(*const std::ffi::c_char) -> bool> =
