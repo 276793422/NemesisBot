@@ -14,7 +14,7 @@
 //! ——零跨进程互染、零跨跑残骸。
 
 use nemesis_agent::chat_log::{
-    append_chat_log, create_chat_log_exclusive, delete_chat_log, read_chat_log,
+    append_chat_log, create_chat_log_exclusive, delete_chat_log, first_user_message, read_chat_log,
     truncate_chat_log_rows,
 };
 use nemesis_utils::storage_enc::{
@@ -270,4 +270,42 @@ fn provider_resolution_contract() {
     // 未配置组件同样走 provider（kid 寻址，组件闸在 configure 层）。
     let got2 = dek_for_tests("audit_chain").expect("同一 provider 闭包按 kid 取键");
     assert_eq!(got2, KEY.to_vec());
+}
+
+/// 效果面⑧（BUG-20261227-053 回归锁）：加密会话的首条 user 消息必须可提取
+/// ——first_user_message 是 E7 会话标题自动生成的输入（loop/turn 截断消费），
+/// 若漏解密，信封行按 JSON 解析恒败 continue → 恒 None → 标题生成静默失效
+/// （盘上数据完好、无任何报错，黑盒上只表现为「标题永远是默认值」）。变异
+/// 敏感：去掉 first_user_message 内的 decrypt_line，本测试 RED。
+#[test]
+fn encrypted_first_user_message_extractable() {
+    let (_g, _enc) = family();
+    let k = fresh_session("title");
+    let content = "帮我修复登录页的样式问题，按钮错位了";
+    append_chat_log(&k, "user", content);
+
+    // 盘上字节必须是信封形态（前提面：确实写了密文）。
+    let raw = read_raw(&k);
+    assert!(
+        raw.lines().any(|l| l.starts_with(ENVELOPE_PREFIX)),
+        "信封前提面：新 append 行必须是信封"
+    );
+
+    // 修复前：原始行解析恒败 → None（标题链路静默死）；修复后解密可达。
+    assert_eq!(
+        first_user_message(&k, 200).as_deref(),
+        Some(content),
+        "加密会话首条 user 消息必须解密可达（None = E7 自动标题静默失效）"
+    );
+
+    // 明文行共存变体（关窗期遗留）：混合档同样可达（passthrough 面）。
+    configure(false, vec![]);
+    append_chat_log(&k, "user", "明文遗留行补充说明");
+    assert_eq!(
+        first_user_message(&k, 200).as_deref(),
+        Some(content),
+        "首条仍是信封行，混合档提取不变"
+    );
+
+    delete_chat_log(&k);
 }

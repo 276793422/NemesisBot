@@ -1468,7 +1468,10 @@ fn with_chain_file_lock<T>(
 /// None = 文件不存在 / 为空 / 尾行不可解析（撕裂——调用方先 heal）。
 /// O(8KB) 尾部扫描（非 O(文件)——append 热路径）；尾行超 8KB（超长
 /// target 字段）时截到行中解析失败 → None → 调用方落全量扫描慢路径，
-/// 结果仍正确。
+/// 结果仍正确。#59 静态加密：信封行先解密再解析（BUG-20261227-051）——
+/// 此前漏解密，加密档本函数恒 None，对齐快路径恒 miss，每次 append 退化
+/// 全量扫描慢路径（审计热路径 O(链) IO）；明文行 decrypt_line 零拷贝
+/// 放行，与 heal/scan/load 读面同一纪律。
 fn read_last_event_hash(path: &Path) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let size = std::fs::metadata(path).ok()?.len();
@@ -1483,8 +1486,21 @@ fn read_last_event_hash(path: &Path) -> Option<String> {
     f.read_exact(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
     let line = text.lines().last()?;
-    let event = serde_json::from_str::<AuditEvent>(line.trim_end_matches('\r')).ok()?;
+    let event = serde_json::from_str::<AuditEvent>(
+        nemesis_utils::storage_enc::decrypt_line(line.trim_end_matches('\r')).trim(),
+    )
+    .ok()?;
     Some(event.hash)
+}
+
+/// 合规测试面（doc-hidden，生产零消费）：链尾 hash 快读直通——加密链
+/// 对齐快路径的回归锁探针（BUG-20261227-051）。读侧解密语义藏在私有
+/// helper 里且行为与慢路径等价（黑盒不可分辨），回归锁须白盒直读；
+/// 进程隔离由独立测试二进制承担（storage_enc_chain_effects 家族纪律）。
+#[cfg(feature = "compliance")]
+#[doc(hidden)]
+pub fn probe_chain_tail_hash(path: &Path) -> Option<String> {
+    read_last_event_hash(path)
 }
 
 // ---------------------------------------------------------------------------
