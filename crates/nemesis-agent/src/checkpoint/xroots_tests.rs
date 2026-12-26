@@ -708,7 +708,8 @@ async fn xroot_conflict_scan_declared_not_duplicated_and_new_file_visible() {
 }
 
 /// 13. 根注册与路径映射的纯函数面（零 git）：`set_extra_roots` 去重保序
-///     （同路径双注册 / 大小写 / 分隔符差异按归一形态判重）；
+///     （同路径双注册 / 分隔符差异按归一形态判重；大小写差异仅 Windows
+///     判重——Linux 大小写敏感，case 变体是真实不同根，BUG-20261226-008）；
 ///     `xroot_shadow_path` 同根不同形态 → 同一库、异根 → 异库、落在主影子
 ///     库旁 `xroots/<8 hex>.git`；`xroot_relative` 的拒绝面（`..` / 相对
 ///     输入 / 根自身 / 界外 / 前缀相近的兄弟目录）与 canonicalize 兜底
@@ -732,11 +733,23 @@ fn xroot_registration_dedup_and_path_mapping() {
     };
     let store = CheckpointStore::new(None, root.clone());
     store.set_extra_roots(roots);
-    assert_eq!(
-        store.extra_roots(),
-        vec![extra.clone()],
-        "去重保序：首个形态留档"
-    );
+    // BUG-20261226-008：判重折叠口径与 path_key 同源（仅 Windows）——
+    // Windows 上 case 变体是形态漂移（去重合并）；Linux 大小写敏感，
+    // case 变体是真实不同根（保留；无条件折叠会在注册闸静默吞掉后到根
+    // = 快照盲区）。
+    if cfg!(windows) {
+        assert_eq!(
+            store.extra_roots(),
+            vec![extra.clone()],
+            "去重保序：首个形态留档"
+        );
+    } else {
+        assert_eq!(
+            store.extra_roots(),
+            vec![extra.clone(), upper.clone()],
+            "Linux 大小写敏感：case 变体 = 不同根，不判重合并"
+        );
+    }
 
     let shadow = store.xroot_shadow_path(&extra);
     let base = store.shadow.parent().unwrap().join("xroots");
@@ -754,20 +767,29 @@ fn xroot_registration_dedup_and_path_mapping() {
                 .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
         "库名 = sha256 前 8 位小写 hex: {name}"
     );
-    assert_eq!(
-        store.xroot_shadow_path(&upper),
-        shadow,
-        "同根不同形态 → 同一库（归一键 = norm + 大小写折叠）"
-    );
+    if cfg!(windows) {
+        assert_eq!(
+            store.xroot_shadow_path(&upper),
+            shadow,
+            "同根不同形态 → 同一库（归一键 = norm + 仅 Windows 折叠）"
+        );
+    } else {
+        assert_ne!(
+            store.xroot_shadow_path(&upper),
+            shadow,
+            "Linux case 变体 = 不同根 → 异库"
+        );
+    }
     assert_ne!(
         store.xroot_shadow_path(&_dir.path().join("other")),
         shadow,
         "异根 → 异库"
     );
-    assert!(CheckpointStore::extra_root_matches(
-        &extra_str,
-        &upper.to_string_lossy()
-    ));
+    assert_eq!(
+        CheckpointStore::extra_root_matches(&extra_str, &upper.to_string_lossy()),
+        cfg!(windows),
+        "matches 判重折叠口径与注册闸同源（仅 Windows 折叠）"
+    );
     assert!(!CheckpointStore::extra_root_matches(
         &extra_str,
         &root.to_string_lossy()

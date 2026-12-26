@@ -80,6 +80,8 @@ pub struct MastodonChannel {
     config: MastodonConfig,
     http: reqwest::Client,
     running: Arc<parking_lot::RwLock<bool>>,
+    /// 循环代际（BUG-20261226-005）：start() bump，防退避窗内 stop→start 旧循环复活
+    epoch: crate::base::LoopEpoch,
     seen_notifications: std::sync::Arc<parking_lot::RwLock<HashMap<String, u64>>>,
     /// 插入序号源（BUG-20261211-016）：value 存登记序号，超限按序号升序
     /// 淘汰最旧（HashMap 迭代序随机，裸 keys().take(n) 淘汰不确定）。
@@ -106,6 +108,7 @@ impl MastodonChannel {
             config: MastodonConfig { server, ..config },
             http: crate::base::outbound_http_client()?,
             running: Arc::new(parking_lot::RwLock::new(false)),
+            epoch: crate::base::LoopEpoch::new(),
             seen_notifications: std::sync::Arc::new(parking_lot::RwLock::new(HashMap::new())),
             seen_seq: Arc::new(AtomicU64::new(0)),
             bus_sender,
@@ -364,6 +367,10 @@ impl Channel for MastodonChannel {
         let server = self.config.server.clone();
         let access_token = self.config.access_token.clone();
         let running = self.running.clone();
+        // BUG-20261226-005：代际 +1 并捕获进本代循环——退避睡眠窗内
+        // stop→start 后旧代循环在任一检查点失配即退，不复活成第二条会话
+        let loop_epoch = self.epoch.bump();
+        let epoch = self.epoch.clone();
         let seen = self.seen_notifications.clone();
         let seen_seq = self.seen_seq.clone();
         let allow_from = self.config.allow_from.clone();
@@ -378,13 +385,15 @@ impl Channel for MastodonChannel {
             let mut first_poll = true;
 
             loop {
-                if !*running.read() {
+                // BUG-20261226-005：代际失配（退避窗内 stop→start）同停机退出
+                if !*running.read() || !epoch.is_current(loop_epoch) {
                     break;
                 }
 
                 tokio::time::sleep(poll_interval).await;
 
-                if !*running.read() {
+                // BUG-20261226-005：代际失配（轮询睡眠窗内 stop→start）同停机退出
+                if !*running.read() || !epoch.is_current(loop_epoch) {
                     break;
                 }
 

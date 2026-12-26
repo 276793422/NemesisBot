@@ -32,6 +32,11 @@ mod knowledge_fence_tests;
 #[cfg(test)]
 mod fallback_chain_tests;
 
+// bot 资产锚定根（BUG-20261226-027）访问器语义测试（无 feature 门——纯
+// 路径解析）。
+#[cfg(test)]
+mod asset_root_tests;
+
 // （凭据 vault）ModelProviderReloader 测试（无 feature
 // 门——字段决策与 patch 写盘都是纯逻辑；provider 重建用离线安全条目）。
 #[cfg(test)]
@@ -99,6 +104,15 @@ pub struct SharedResources {
     /// 回退 `<home>/workspace` canonical 布局；headless `run --workspace DIR`
     /// 显式设置（config.json 仍从 home 解析，工作区可独立指定）。
     pub workspace: PathBuf,
+    /// bot 资产锚定工作区根（BUG-20261226-027）：tasks.db 审批台账 /
+    /// turn WAL / state/ / config 副本族（voice chat/dev_env/enhanced_memory/
+    /// hooks/forge/discipline）等 bot 自有持久资产的落位根。空 = 未覆盖，
+    /// [`SharedResources::asset_workspace_dir`] 回退 [`SharedResources::workspace_dir`]
+    /// ——gateway / headless run / 集群各形态 workspace 本就是 bot home，
+    /// 逐字节不变；ACP 显式锚 bot home workspace（编辑器 cwd 只是执行
+    /// 围栏/用户工作树，不是 bot 资产落位——2026-11-16 裁决，
+    /// BUG-20261218-001 五族修复的同教义 workspace 根级补齐）。
+    pub asset_workspace: PathBuf,
     #[allow(dead_code)] // Reserved for future use (e.g., bus subscription in factory)
     pub bus: Arc<nemesis_bus::MessageBus>,
 
@@ -318,6 +332,7 @@ impl Default for SharedResources {
         Self {
             home: PathBuf::default(),
             workspace: PathBuf::default(),
+            asset_workspace: PathBuf::default(),
             bus: Arc::new(nemesis_bus::MessageBus::default()),
             agent_outbound_tx,
             forge: None,
@@ -423,6 +438,24 @@ impl SharedResources {
             self.home.join("workspace")
         } else {
             self.workspace.clone()
+        }
+    }
+
+    /// bot 资产锚定根（BUG-20261226-027）。空 = 未覆盖，回退
+    /// [`SharedResources::workspace_dir`]（其自身空回退 `<home>/workspace`）
+    /// ——既有构造点（gateway / run / skills / agent / 集群 / 测试字面量）
+    /// 行为逐字节不变；ACP 装配显式锚 bot home workspace，build_agent_loop
+    /// 内的 workspace 根级 bot 资产族（审批台账 tasks.db / turn WAL /
+    /// state/ / voice·dev_env·enhanced_memory·hooks·forge·discipline 等
+    /// config 副本 / checkpoint / todo 会话态 / bot_artifacts_root /
+    /// MCP 回图根 / dev_env 句柄）一律经本访问器取根。执行语义位点
+    /// （围栏根 / fs watcher / AGENTS.md 水合 / hooks 脚本 project_dir）
+    /// 仍走 [`SharedResources::workspace_dir`]，两根分离是本修复的结构。
+    pub fn asset_workspace_dir(&self) -> PathBuf {
+        if self.asset_workspace.as_os_str().is_empty() {
+            self.workspace_dir()
+        } else {
+            self.asset_workspace.clone()
         }
     }
 

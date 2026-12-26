@@ -2643,6 +2643,19 @@ pub(crate) fn spawn_project_dossier(deps: BoardReviewDeps, project_id: i64) {
 ///    一行指向实际绝对路径（覆盖写，最新导出为准；IO 失败只 warn 不阻塞）；
 /// b) 顶层父单（伞单优先）落一条系统评论带实际路径——评论是操作员的
 ///    可观测主面，日志没人翻。
+/// 档案索引文件名（BUG-20261226-033）：project.name 过
+/// `sanitize_project_name` 单一真相源——同族三成员（archive.rs
+/// board-projects 目录、dossier.rs 导出目录、本索引文件名）中最晚建的
+/// 一员此前漏闸：原始名含 `/` 时 `std::fs::write` 打不存在的子目录 =
+/// 索引静默缺失；含 `..` / Windows 盘符相对形态时 join 逃出
+/// logs/dossiers（安全管线外的任意路径写，内容带档案根路径）。
+pub(super) fn dossier_index_file_name(project_name: &str) -> String {
+    format!(
+        "{}_dossier索引.md",
+        nemesis_board::sanitize_project_name(project_name)
+    )
+}
+
 fn dossier_visibility_note(
     deps: &BoardReviewDeps,
     project_id: i64,
@@ -2654,7 +2667,7 @@ fn dossier_visibility_note(
     // 臂 a：主 workspace 索引（指路文件，不复制档案本体）。
     if let Some(root_str) = outcome.root.to_str() {
         let idx_dir = deps.workspace.join("logs").join("dossiers");
-        let idx = idx_dir.join(format!("{}_dossier索引.md", project.name));
+        let idx = idx_dir.join(dossier_index_file_name(&project.name));
         let content = format!(
             "# {} 任务档案索引\n\n- 实际路径：`{}`\n\n档案本体随项目会话 home 落位（看板项目会话化「批次 4 归家」设计），本索引仅指路不复制内容。\n",
             project.name, root_str,

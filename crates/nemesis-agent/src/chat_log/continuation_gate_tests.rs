@@ -101,3 +101,14 @@ fn branch_summary_empty_write_noop_and_purge_creates_baseline() {
     cleanup(&key);
     cleanup(&key2);
 }
+
+/// BUG-20261226-034：超长首行（LLM 可写毒丸 128KB > 64KB 帽）不改变
+/// 判据——有字节 = 活，截断不影响 verdict；帽读只封内存无界积累。
+#[test]
+fn context_alive_oversized_first_line_still_true() {
+    let key = unique_key("oversize");
+    let poison = format!("{}\n", "x".repeat(128 * 1024));
+    std::fs::write(log_path(&key), poison.as_bytes()).expect("写毒丸首行");
+    assert!(session_context_alive(&key));
+    cleanup(&key);
+}

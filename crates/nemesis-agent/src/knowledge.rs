@@ -192,34 +192,58 @@ fn normalize_root_separators(p: PathBuf) -> PathBuf {
 /// CLI sandbox / WSAPI set_network / exec_world 盒臂全部调用方同锚）。
 /// headless `run --workspace DIR` 自定义工作区形态的实体级配置不在此清单
 /// （锚不可达）——该形态全局盒镜像写穿透不生效，诚实边界备案（v1）。
+/// 子目录枚举分类（BUG-20261226-043 单点分流）：NotFound = `Ok(None)`
+/// （缺席合法形态——无实体目录/无子层级）；其余读失败 = `Err` 点名路径；
+/// 条目错误并入 `Err`（部分结果不可靠，宁可清单缺项可见）。调用方按模块
+/// 纪律 WARN——降级必可见，不静默吞。
+fn read_subdirs_classified(dir: &Path) -> Result<Option<Vec<PathBuf>>, String> {
+    match std::fs::read_dir(dir) {
+        Ok(rd) => {
+            let mut v = Vec::new();
+            for e in rd {
+                let e = e.map_err(|err| format!("枚举 {} 条目失败: {err}", dir.display()))?;
+                let p = e.path();
+                if p.is_dir() {
+                    v.push(p);
+                }
+            }
+            v.sort();
+            Ok(Some(v))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("读目录 {} 失败: {err}", dir.display())),
+    }
+}
+
 pub fn global_write_through_roots(workspace: &Path) -> Vec<PathBuf> {
     let mut roots = KnowledgeHandle::new(
         nemesis_path::resolve_workspace_knowledge_config_path_in_workspace(workspace),
     )
     .fence_roots();
     let entity_root = nemesis_path::resolve_agent_entities_root_in_workspace(workspace);
-    let Ok(rd) = std::fs::read_dir(&entity_root) else {
-        return roots;
-    };
-    let mut agent_dirs: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
-    agent_dirs.sort();
-    for dir in agent_dirs {
-        let Some(agent_id) = dir.file_name() else {
-            continue;
-        };
-        roots.extend(
-            KnowledgeHandle::new(
-                nemesis_path::resolve_agent_knowledge_config_path_in_workspace(
-                    workspace,
-                    &agent_id.to_string_lossy(),
-                ),
-            )
-            .fence_roots(),
-        );
+    // BUG-20261226-043：实体枚举失败 WARN——本函数是写穿透「唯一清单」，
+    // 静默缺项 = 对应 agent 围栏写穿透无声缺失。
+    match read_subdirs_classified(&entity_root) {
+        Ok(Some(agent_dirs)) => {
+            for dir in agent_dirs {
+                let Some(agent_id) = dir.file_name() else {
+                    continue;
+                };
+                roots.extend(
+                    KnowledgeHandle::new(
+                        nemesis_path::resolve_agent_knowledge_config_path_in_workspace(
+                            workspace,
+                            &agent_id.to_string_lossy(),
+                        ),
+                    )
+                    .fence_roots(),
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(msg) => tracing::warn!(
+            "[Knowledge] {msg}——per-agent 写穿透清单缺项（对应 agent 知识围栏写穿透静默缺失）"
+        ),
     }
     roots.sort();
     roots.dedup();
@@ -541,20 +565,20 @@ pub fn knowledge_decl_section(cfg: &KnowledgeConfig) -> Option<String> {
     for pair in &cfg.pairs {
         let code = Path::new(&pair.code_root);
         push_layer(ROOT_LAYER_KEY.to_string(), code.to_path_buf(), &mut layers);
-        if let Ok(rd) = std::fs::read_dir(code) {
-            let mut subdirs: Vec<PathBuf> = rd
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            subdirs.sort();
-            for p in subdirs {
-                let name = p
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                push_layer(name, p, &mut layers);
+        // BUG-20261226-043：子层级枚举失败 WARN——静默吞 = 声明无声缺层/
+        // 知识静默失效（本模块纪律：读盘失败 WARN 可见，如 TIANGONG 读盘臂）。
+        match read_subdirs_classified(code) {
+            Ok(Some(subdirs)) => {
+                for p in subdirs {
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    push_layer(name, p, &mut layers);
+                }
             }
+            Ok(None) => {}
+            Err(msg) => tracing::warn!("[Knowledge] {msg}（层级清单缺项）"),
         }
     }
 

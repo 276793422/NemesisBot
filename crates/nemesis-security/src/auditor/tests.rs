@@ -4090,6 +4090,36 @@ fn l02_dynamic_expansion_families_behind_allow_rule_require_approval() {
 }
 
 #[test]
+fn l02_b5_prefix_fusion_behind_allow_rule_require_approval() {
+    // BUG-20261226-045 端到端极性钉（闸谓词穿透生产消费点）：B5 前缀
+    // 融合（`z=m; r$z` → `rm`，sh 实机执行 `rm -rf .`）在 allow 规则臂
+    // 必须降级弹卡。pattern `*z*` 两段都命中 → 走到 P1-4 臂；pattern 不
+    // 含展开 sigil（裸 `$名字` 不在词表）→ 豁免臂不触发——豁免只认
+    // pattern 显式含展开构造（`${`/`$(`/…），不含值引用。
+    let auditor = SecurityAuditor::new(AuditorConfig {
+        enabled: true,
+        default_action: "deny".to_string(),
+        ..Default::default()
+    });
+    auditor.set_rules(
+        OperationType::ProcessExec,
+        vec![SecurityRule {
+            pattern: "*z*".to_string(),
+            action: "allow".to_string(),
+            comment: "allow fused form".to_string(),
+            ..Default::default()
+        }],
+    );
+    let (allowed, err, _) = auditor.request_permission(&exec_request("lb5a", "z=m; r$z -rf ."));
+    assert!(!allowed, "B5 前缀融合不得被 allow 规则静默放行: {err:?}");
+    assert!(
+        err.as_ref()
+            .is_some_and(|e| e.contains("command substitution")),
+        "reason 必须沿用 command substitution 字样: {err:?}"
+    );
+}
+
+#[test]
 fn l02_allow_rule_explicit_expansion_pattern_exempt() {
     // 豁免面同步扩展：pattern 显式含展开形态（`${`）= 用户显式放行
     // 动态构造（BUG-20261118-094 镜像）。

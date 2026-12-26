@@ -1950,6 +1950,10 @@ impl WorkflowEngine {
                 {
                     continue;
                 }
+                // 控制面写守卫（删除同守卫：能删就能写）——yaml 主臂已有
+                // 同款，变体臂此前裸删，defs_dir 配到世界根外且 yaml 缺席时
+                // 守卫完全不触发（BUG-20261226-012）。
+                self.guard_engine_write(&p)?;
                 let _ = nemesis_utils::fsutil::remove_file_resilient(&p);
             }
         }
@@ -4091,9 +4095,10 @@ impl WorkflowEngine {
                 sanitize_workflow_filename(&execution.workflow_name),
                 execution.id
             ));
-            // 控制面写守卫：`workflow_name` 来自用户 YAML（此处**未**
-            // sanitize——`../evil` 能拼出逃逸路径），守卫是这条链的唯一
-            // 拦截层。persist 是 best-effort：拒 = warn + 跳过，不 fail 执行。
+            // 控制面写守卫：文件名已经 sanitize（BUG-20261112-103——逃逸
+            // 路径与 Windows 非法字符两害皆消），守卫是 sanitize 之外的
+            // 第二层兜底（拦配置错位/未来回归）。persist 是 best-effort：
+            // 拒 = warn + 跳过，不 fail 执行。
             if let Err(e) = self.guard_engine_write(&file_path) {
                 warn!(
                     "[Workflow] Refused to persist execution {} outside writable roots: {}",

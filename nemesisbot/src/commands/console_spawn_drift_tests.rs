@@ -6,7 +6,9 @@
 //! 豁免理由（BUG-20261109-011 曾按该前提豁免 cluster / scanner / channel
 //! 三处，前提对 release 镜像不成立）。
 //!
-//! 不变量（`src/commands/**` 生产源码，文本级扫描，全平台同判）：
+//! 不变量（`src/commands/**` 与 `crates/nemesis-tools/src/**` 生产源码，文本级
+//! 扫描，全平台同判；BUG-20261226-021 扩域——tools 是 exec/shell 工具族四位点
+//! 漏网面）：
 //! 每个 `Command::new(` 位点到下一 site（上限 [`WINDOW_LINES`] 行）的窗口内
 //! 必须出现 console 抑制标记；否则必须登记在 [`ALLOW`]，且该条目在本文件
 //! 内命中的未抑制位点数与登记数精确相等——多一位点 = 新漂移，少一位点 =
@@ -18,6 +20,8 @@
 //! 源码不应有，出现即红出来人工处理）；经辅助函数内部加 flag 的 funnel
 //! 位点会被判未抑制——新增 funnel 请让 builder 自带的 `Command::new` 与
 //! flag 落在同一窗口（netsh_cmd / sbieini_cmd / extract_cmd 同款）。
+//! 其余 crates/ 仍在闸外（本轮逐文件 spawn×flags 差集清点为净或非 Windows/GUI
+//! 豁免；机械闸扩到全 crates/ 待独立轮评估 ALLOW 表规模）。
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -86,6 +90,18 @@ const ALLOW: &[(&str, &str, usize, &str)] = &[
         1,
         "非 Windows 臂（cfg(not(target_os = \"windows\"))），Unix 无 console 窗口概念；\
          Windows 臂位点自带 creation_flags 判抑制，不进 ALLOW（BUG-20261223-029）",
+    ),
+    (
+        "tools/async_shell.rs",
+        "Command::new(\"pgrep\")",
+        1,
+        "Unix 探针臂（runtime cfg! else 分支，Windows 运行期不走；无 console 概念）",
+    ),
+    (
+        "tools/shell.rs",
+        "Command::new(\"kill\")",
+        1,
+        "非 Windows 臂 cfg(not(windows))，unix kill -9 树杀",
     ),
     (
         "gateway/display.rs",
@@ -254,31 +270,62 @@ fn production_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// 主闸：commands/ 下每个未抑制位点要么被 ALLOW 精确命中，要么红。
+/// 主闸：commands/ 与 crates/nemesis-tools/src 下每个未抑制位点要么被 ALLOW
+/// 精确命中，要么红。
 #[test]
 fn commands_console_children_carry_no_window_flags_or_are_allowlisted() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("commands");
-    let mut files = Vec::new();
-    production_sources(&root, &mut files);
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // BUG-20261226-021：扫描域从 commands/ 扩到 crates/nemesis-tools/src——
+    // exec/shell 工具族四位点（shell.rs exec+taskkill、async_shell 后台
+    // spawn+tasklist）是 011/017/021/025 四波横扫漏网的同族位点，闸只盖
+    // commands/ 让 crates/ 面零机械保护，是漏网存活的直接条件。
+    let roots: [(PathBuf, &str); 2] = [
+        (manifest.join("src").join("commands"), ""),
+        (
+            manifest
+                .join("..")
+                .join("crates")
+                .join("nemesis-tools")
+                .join("src"),
+            "tools/",
+        ),
+    ];
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut commands_count = 0usize;
+    for (root, prefix) in &roots {
+        let mut root_files = Vec::new();
+        production_sources(root, &mut root_files);
+        if prefix.is_empty() {
+            commands_count = root_files.len();
+        } else {
+            assert!(
+                root_files.len() > 3,
+                "tools 源码枚举异常：仅 {} 个文件",
+                root_files.len()
+            );
+        }
+        for path in root_files {
+            let rel = format!(
+                "{prefix}{}",
+                path.strip_prefix(root)
+                    .expect("path under scan root")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            );
+            let src = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            files.push((rel, src));
+        }
+    }
     assert!(
-        files.len() > 20,
-        "commands 源码枚举异常：仅 {} 个文件",
-        files.len()
+        commands_count > 20,
+        "commands 源码枚举异常：仅 {commands_count} 个文件"
     );
 
     let mut problems = Vec::new();
     let mut allow_hits = vec![0usize; ALLOW.len()];
-    for path in &files {
-        let rel = path
-            .strip_prefix(&root)
-            .expect("path under commands root")
-            .to_string_lossy()
-            .replace('\\', "/");
-        let src = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        for site in scan_source(&src).iter().filter(|s| !s.suppressed) {
+    for (rel, src) in &files {
+        for site in scan_source(src).iter().filter(|s| !s.suppressed) {
             let matched: Vec<usize> = ALLOW
                 .iter()
                 .enumerate()

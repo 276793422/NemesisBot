@@ -2417,3 +2417,34 @@ fn pump_tick_carries_missed_tick_behavior() {
         "泵 tick 缺 MissedTickBehavior::Skip（挂起恢复 Burst 补帧风暴）"
     );
 }
+
+// BUG-20261226-029 回归锁：disk_tick 的自增点在 SYS_SAMPLE_EVERY 闸内（每
+// 2s 一次），不是顶层泵 tick（250ms）——旧值 40 按「40 × 250ms = 10s」注释
+// 换算，实际刷新周期 80s（意图 8 倍），sys-disk 规则最多消费 80s 陈旧的
+// 挂载表/磁盘数值（sysinfo Disks::list() 只回缓存，refresh(true) 是唯一
+// 刷新点）；热载入 disk 规则后的首个刷新窗用启动时刻快照判定。泵循环时序
+// 不可单测复现（BUG-20261222-008 同款），挂源码契约锁：
+// ①自增点必须在 sys 采样闸之后（嵌套事实=常量单位换算前提）；
+// ②常量算术必须等于注释钦定的 10s。增量位点若挪动（如提到顶层 tick 臂），
+// 本锁与常量注释必须同步重算。
+#[test]
+fn disk_refresh_period_is_documented_10s() {
+    const SYS_GATE: &str = "if sys_tick >= SYS_SAMPLE_EVERY {";
+    const INCREMENT: &str = "disk_tick += 1;";
+    let src = include_str!("../manager.rs");
+    let gate = src
+        .find(SYS_GATE)
+        .unwrap_or_else(|| panic!("sys 采样闸缺失"));
+    let inc = src
+        .find(INCREMENT)
+        .unwrap_or_else(|| panic!("disk_tick 自增点缺失"));
+    assert!(
+        inc > gate,
+        "disk_tick 自增点必须在 SYS_SAMPLE_EVERY 闸内（常量单位换算前提：单位是 2s sys 采样非 250ms tick）"
+    );
+    assert_eq!(
+        (DISK_REFRESH_EVERY as u64) * (SYS_SAMPLE_EVERY as u64) * PUMP_TICK_MS,
+        10_000,
+        "disk 挂载表刷新周期必须是注释钦定的 10s"
+    );
+}

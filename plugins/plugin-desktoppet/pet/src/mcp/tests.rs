@@ -162,3 +162,53 @@ fn tools_call_marks_engine_failure_as_is_error() {
         "引擎错误原文必须透传: {body}"
     );
 }
+
+#[test]
+fn constant_time_eq_matches_only_identical_strings() {
+    // BUG-20261226-030：恒时比较实现的正确性锁（等→true / 异→false /
+    // 长度差→false；比较器只做正确性保证，恒时性由 XOR 折叠形态构造保证，
+    // 与 nemesis-utils::verify / plugin-roaming 同源）。
+    assert!(super::constant_time_eq("abc", "abc"));
+    assert!(!super::constant_time_eq("abc", "abd"));
+    assert!(
+        !super::constant_time_eq("abc", "abcd"),
+        "长度不匹配必须 false"
+    );
+    assert!(!super::constant_time_eq("abcd", "abc"));
+    assert!(super::constant_time_eq("", ""));
+    assert!(!super::constant_time_eq("", "x"));
+    // 多字节 UTF-8（token 可含非 ASCII）按字节比较语义不变。
+    assert!(super::constant_time_eq("令牌token", "令牌token"));
+    assert!(!super::constant_time_eq("令牌token", "令牌tokeN"));
+}
+
+#[test]
+fn auth_gate_rejects_wrong_bearer_and_accepts_correct() {
+    // BUG-20261226-030 回归锁：token 闸在位且比较走恒时实现——错 Bearer
+    // 401 不触达 handler，对 Bearer 放行。env 是进程级：本测试设定后其他
+    // drive 用例会读到同值并自动带正确 token，两个状态（未设/已设）下
+    // drive 都自洽，互不干扰。
+    std::env::set_var("DESKTOP_PET_TOKEN", "nb-auth-regress-token");
+    let (tx, rx) = mpsc::channel();
+
+    // 错 token：裸写 HTTP 客户端（drive 会自动带正确 token，不适用）
+    let server = tiny_http::Server::http("127.0.0.1:0").expect("bind");
+    let addr = server.server_addr().to_ip().expect("tcp addr");
+    let mut client = TcpStream::connect(addr).expect("connect");
+    let body = rpc("ping", serde_json::json!({}));
+    write!(
+        client,
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer WRONG\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .expect("write request");
+    let mut request = server.recv().expect("recv request");
+    let (st, resp_body) = handle(&mut request, &tx);
+    assert_eq!(st, 401, "错 Bearer 必须 401: {resp_body}");
+    assert!(rx.try_recv().is_err(), "401 路径不许有任何行协议下发");
+
+    // 对 token：drive 自动带正确 Bearer → 过闸（ping → 200）
+    let (st2, body2) = drive(&rpc("ping", serde_json::json!({})), &tx);
+    assert_eq!(st2, 200, "正确 Bearer 必须过闸: {body2}");
+}

@@ -96,6 +96,8 @@ pub struct MatrixChannel {
     config: MatrixConfig,
     http: reqwest::Client,
     running: Arc<parking_lot::RwLock<bool>>,
+    /// 循环代际（BUG-20261226-005）：start() bump，防退避窗内 stop→start 旧循环复活
+    epoch: crate::base::LoopEpoch,
     since_token: Arc<parking_lot::RwLock<Option<String>>>,
     /// BUG-20261201-123：event_id 有界去重（base::EventDedup 家族件——
     /// feishu/dingtalk/slack 三通道已接，本通道漏接）。/sync 语义下重复
@@ -146,6 +148,7 @@ impl MatrixChannel {
                 .build()
                 .map_err(|e| NemesisError::Channel(format!("HTTP client creation failed: {e}")))?,
             running: Arc::new(parking_lot::RwLock::new(false)),
+            epoch: crate::base::LoopEpoch::new(),
             since_token: Arc::new(parking_lot::RwLock::new(None)),
             event_dedup: Arc::new(crate::base::EventDedup::new()),
             bus_sender,
@@ -486,6 +489,10 @@ impl Channel for MatrixChannel {
         let bot_user_id = self.config.user_id.clone();
         let allow_from = self.config.allow_from.clone();
         let running = self.running.clone();
+        // BUG-20261226-005：代际 +1 并捕获进本代循环——退避睡眠窗内
+        // stop→start 后旧代循环在任一检查点失配即退，不复活成第二条会话
+        let loop_epoch = self.epoch.bump();
+        let epoch = self.epoch.clone();
         let since_token = self.since_token.clone();
         let event_dedup = self.event_dedup.clone();
 
@@ -501,7 +508,8 @@ impl Channel for MatrixChannel {
             let max_backoff = std::time::Duration::from_secs(60);
 
             loop {
-                if !*running.read() {
+                // BUG-20261226-005：代际失配（退避窗内 stop→start）同停机退出
+                if !*running.read() || !epoch.is_current(loop_epoch) {
                     break;
                 }
 
@@ -512,7 +520,8 @@ impl Channel for MatrixChannel {
                 // 初始同步语义，历史事件没有新旧之分会被当新消息逐条投递。
                 if since_token.read().is_none() {
                     loop {
-                        if !*running.read() {
+                        // BUG-20261226-005：代际失配同停机退出
+                        if !*running.read() || !epoch.is_current(loop_epoch) {
                             break;
                         }
                         let url = format!(
@@ -572,7 +581,8 @@ impl Channel for MatrixChannel {
                         backoff = (backoff * 2).min(max_backoff);
                     }
                     // 预取因停止退出时连主循环一起退出（不进无 token 的全量拉取）。
-                    if !*running.read() {
+                    // BUG-20261226-005：代际失配同停机一并退出主循环
+                    if !*running.read() || !epoch.is_current(loop_epoch) {
                         break;
                     }
                     backoff = std::time::Duration::from_secs(1);

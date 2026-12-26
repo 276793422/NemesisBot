@@ -825,3 +825,94 @@ fn sweep_skips_running_task() {
     );
     assert!(!exec_dir_for(&ws.root, "t-run-2").exists());
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261226-011 回归锁：变更集收集条目流中途 Err = 整体 Err（残缺清单
+// 照常成档 = 截断清单把仍在场基线文件申报成 deletions（master 合并会删
+// 项目里仍在场的文件）/ 把真实改动静默漏出变更集）。故障拼接注入（std
+// ReadDir 两平台均无真 OS 确定性中途失败触发形态）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn diff_walk_fault_is_wholesale_err() {
+    let root = std::env::temp_dir().join(format!("nmb-diff-walk-fault-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.txt"), b"a").unwrap();
+    std::fs::write(root.join("b.txt"), b"b").unwrap();
+
+    let entries = |fault: Option<usize>| -> Vec<std::io::Result<std::fs::DirEntry>> {
+        let mut list: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.map_err(|err| std::io::Error::new(err.kind(), err.to_string())))
+            .collect();
+        list.sort_by_key(|e| match e {
+            Ok(en) => en.file_name(),
+            Err(_) => std::ffi::OsString::new(),
+        });
+        if let Some(i) = fault {
+            list.insert(
+                i,
+                Err(std::io::Error::other("injected mid-iteration fault")),
+            );
+        }
+        list
+    };
+
+    // 健康对照：两文件全收，零 skipped。
+    let mut out = Vec::new();
+    let mut skipped = Vec::new();
+    super::diff_walk_in(
+        entries(None).into_iter(),
+        &root,
+        &root,
+        &mut out,
+        &mut skipped,
+    )
+    .expect("可信清单必须 Ok");
+    assert_eq!(out.len(), 2, "健康清单两文件全收: {out:?}");
+    assert!(skipped.is_empty(), "{skipped:?}");
+
+    // 故障注入：中途 Err → 整体 Err（调用方 ? 丢弃半档，diff_tree 不产
+    // 残缺变更集）。
+    let mut out2 = Vec::new();
+    let mut skipped2 = Vec::new();
+    let err = super::diff_walk_in(
+        entries(Some(1)).into_iter(),
+        &root,
+        &root,
+        &mut out2,
+        &mut skipped2,
+    )
+    .expect_err("截断清单必须 Err");
+    assert!(err.contains("清单不可信"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// NotFound 分两义锁：子目录消失 = 合法缺席（skipped 申报，其余照常）；
+/// 根目录消失 = 现场不一致（Err 上抛——照旧成档会把全部基线文件申报成
+/// 假删除）。
+#[test]
+fn diff_walk_notfound_split_semantics() {
+    let root = std::env::temp_dir().join(format!("nmb-diff-walk-nf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.txt"), b"a").unwrap();
+
+    // 子目录 NotFound：合法缺席，Ok + skipped 申报。
+    let ghost_sub = root.join("ghost");
+    let mut out = Vec::new();
+    let mut skipped = Vec::new();
+    super::diff_walk(&root, &ghost_sub, &mut out, &mut skipped).expect("子目录合法缺席必须 Ok");
+    assert!(out.is_empty() && skipped.len() == 1, "{out:?} {skipped:?}");
+    assert!(skipped[0].contains("合法缺席"), "{skipped:?}");
+
+    // 根目录 NotFound：Err，不走 skipped 申报（防全量假删除清单成档）。
+    let ghost_root = root.join("ghost-root");
+    let mut out2 = Vec::new();
+    let mut skipped2 = Vec::new();
+    let err = super::diff_walk(&ghost_root, &ghost_root, &mut out2, &mut skipped2)
+        .expect_err("根目录消失必须 Err");
+    assert!(err.contains("清单不可信"), "{err}");
+    let _ = std::fs::remove_dir_all(&root);
+}

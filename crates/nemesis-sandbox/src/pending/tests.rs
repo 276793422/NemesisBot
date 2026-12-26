@@ -494,6 +494,158 @@ fn delete_file_box_path_is_directory_errors() {
     assert!(format!("{err:#}").contains("delete box file"), "{err:#}");
 }
 
+/// BUG-20261226-009 回归锁（Windows 臂，containment）：盒内进程首次写入用
+/// 漂移大小写的目录组件（LLM 手写路径大小写漂移是常态）时，盒镜像目录以
+/// 漂移形态物化 → drive 臂重建的 real path 带漂移组件——containment 必须
+/// 按折叠键判含，不得无声排除出待提交清单（`sandbox clear` 丢弃 = 数据
+/// 损失）。独立 tempdir 首次物化漂移目录（避免与精确形态目录被 NTFS 大小
+/// 写不敏感合并成同一物理目录）。盘符单字母漂移不是缺陷面：std Path 前缀
+/// 比较对盘符大小写不敏感（本锁首版实测钉过）。
+#[cfg(windows)]
+#[test]
+fn pending_workspace_survives_case_drifted_real_path_forms() {
+    let tmp = TempDir::new().unwrap();
+    let box_root = tmp.path().join("box");
+    // 漂移形态镜像（.NEMESISBOT 大写目录在本 tmp 首次物化）。
+    let drifted = box_root
+        .join("drive")
+        .join("C")
+        .join("Users")
+        .join("u")
+        .join(".NEMESISBOT")
+        .join("workspace")
+        .join("w1.txt");
+    std::fs::create_dir_all(drifted.parent().unwrap()).unwrap();
+    std::fs::write(&drifted, b"one").unwrap();
+
+    let ws = PathBuf::from(r"C:\Users\u\.nemesisbot\workspace");
+    let files = pending_workspace(&box_root, &ws, Path::new(r"C:\Users\u")).unwrap();
+    let shown: Vec<String> = files
+        .iter()
+        .map(|f| f.real_path.to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        files.len(),
+        1,
+        "漂移形态必须折叠收编进待提交清单（got {shown:?}）"
+    );
+    assert!(files[0].real_path.ends_with("w1.txt"), "{shown:?}");
+}
+
+/// BUG-20261226-009 回归锁（Windows 臂，去重键）：同一 real path 的 case
+/// 漂移双镜像（user 臂精确形态 vs drive 臂大写组件形态）折叠键相同——必须
+/// 判重且保留 mtime 最新份。旧实现按精确 PathBuf 判重：漂移份被 containment
+/// 排除（旧版连收编都没有）；containment 单修后两份并存、提交次序决定胜者
+/// = 旧版可覆盖新版（击穿 BUG-20261215-021「最新 mtime 胜出」保证）。
+#[cfg(windows)]
+#[test]
+fn pending_workspace_dedupes_case_variant_mirror_forms_keeping_newest() {
+    let tmp = TempDir::new().unwrap();
+    let box_root = tmp.path().join("box");
+    let up = Path::new(r"C:\Users\u");
+    // user 臂（精确形态，旧版先创建）
+    let old_copy = box_root
+        .join("user")
+        .join("current")
+        .join(".nemesisbot")
+        .join("workspace")
+        .join("dup.txt");
+    std::fs::create_dir_all(old_copy.parent().unwrap()).unwrap();
+    std::fs::write(&old_copy, b"old version").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    // drive 臂（.NEMESISBOT 大写漂移形态，新版后创建）
+    let new_copy = box_root
+        .join("drive")
+        .join("C")
+        .join("Users")
+        .join("u")
+        .join(".NEMESISBOT")
+        .join("workspace")
+        .join("dup.txt");
+    std::fs::create_dir_all(new_copy.parent().unwrap()).unwrap();
+    std::fs::write(&new_copy, b"new version!!").unwrap();
+
+    let ws = PathBuf::from(r"C:\Users\u\.nemesisbot\workspace");
+    let files = pending_workspace(&box_root, &ws, up).unwrap();
+    let shown: Vec<String> = files
+        .iter()
+        .map(|f| f.real_path.to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        files.len(),
+        1,
+        "case 漂移双镜像必须折叠判重为一条（got {shown:?}）"
+    );
+    assert_eq!(files[0].size, 13, "保留 mtime 最新份（新版 13 字节）");
+    assert!(
+        files[0].box_path.to_string_lossy().contains("drive"),
+        "胜者应是 drive 臂新版，got {}",
+        files[0].box_path.display()
+    );
+}
+
+/// BUG-20261226-009 平台拆分（Linux 臂）：折叠恒等——大小写敏感 FS 上
+/// case 变体是真实不同路径：漂移目录不收编（containment 精确）、文件名
+/// case 对不判重合并（dedup 精确，两条独立）。
+#[cfg(not(windows))]
+#[test]
+fn pending_workspace_linux_exact_case_semantics() {
+    let tmp = TempDir::new().unwrap();
+    let box_root = tmp.path().join("box");
+    let up = tmp.path().join("up");
+    std::fs::create_dir_all(&up).unwrap();
+    // ① user 臂精确形态 → 在列。
+    let exact = box_root
+        .join("user")
+        .join("current")
+        .join(".nemesisbot")
+        .join("workspace")
+        .join("ok.txt");
+    std::fs::create_dir_all(exact.parent().unwrap()).unwrap();
+    std::fs::write(&exact, b"ok").unwrap();
+    // ② 目录组件漂移形态（.NEMESISBOT）→ 不同路径，不收编。
+    let drifted = box_root
+        .join("user")
+        .join("current")
+        .join(".NEMESISBOT")
+        .join("workspace")
+        .join("drift.txt");
+    std::fs::create_dir_all(drifted.parent().unwrap()).unwrap();
+    std::fs::write(&drifted, b"drift").unwrap();
+    // ③ 文件名 case 对（dup.txt / DUP.txt，同目录）→ 恒等键 = 两条独立。
+    let v1 = box_root
+        .join("user")
+        .join("m1")
+        .join(".nemesisbot")
+        .join("workspace")
+        .join("dup.txt");
+    std::fs::create_dir_all(v1.parent().unwrap()).unwrap();
+    std::fs::write(&v1, b"one").unwrap();
+    let v2 = box_root
+        .join("user")
+        .join("m2")
+        .join(".nemesisbot")
+        .join("workspace")
+        .join("DUP.txt");
+    std::fs::create_dir_all(v2.parent().unwrap()).unwrap();
+    std::fs::write(&v2, b"two").unwrap();
+
+    let ws = up.join(".nemesisbot").join("workspace");
+    let files = pending_workspace(&box_root, &ws, &up).unwrap();
+    let paths: Vec<String> = files
+        .iter()
+        .map(|f| f.real_path.to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        files.len(),
+        3,
+        "Linux 恒等：精确形态+文件名 case 对各算独立条目，漂移目录不收编: {paths:?}"
+    );
+    assert!(!paths.iter().any(|p| p.contains("drift")), "{paths:?}");
+    assert!(paths.iter().any(|p| p.ends_with("dup.txt")), "{paths:?}");
+    assert!(paths.iter().any(|p| p.ends_with("DUP.txt")), "{paths:?}");
+}
+
 #[cfg(windows)]
 fn fake_start_exe(dir: &std::path::Path, exit_code: u32) -> std::path::PathBuf {
     let p = dir.join("Start.exe.bat");

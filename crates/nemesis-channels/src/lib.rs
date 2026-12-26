@@ -121,6 +121,7 @@ pub mod line;
 
 // 桌宠对话通道（2026-12-20）：gateway 侧 TCP 客户端，直连桌宠执行体
 // 行协议端口；对话窗上行 chat → InboundMessage，bot 回复下行 chat_show。
-// feature 默认关（拍板 8：桌宠对话属增值面）。
+// feature 默认开（2026-12-21 拍板修正：桌宠聊天唯一链路 = 产品形态必备，
+// 不再属增值面；注释曾失实默认关——BUG-20261226-013）。
 #[cfg(feature = "desktoppet")]
 pub mod desktoppet;

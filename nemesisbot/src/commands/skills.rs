@@ -1603,6 +1603,9 @@ async fn cmd_learn(home: &std::path::Path, source: &str, name: Option<&str>) -> 
     let (skills_loader, skills_registry) = crate::agent_factory::maybe_skills_family(home, &cfg);
     let shared = std::sync::Arc::new(crate::agent_factory::SharedResources {
         home: home.to_path_buf(),
+        // bot 资产锚定根（BUG-20261226-027）：跟随 workspace（CLI 装配
+        // workspace 本就是 bot home，同值）。
+        asset_workspace: common::workspace_path(home),
         workspace: common::workspace_path(home),
         config_store: std::sync::Arc::new(nemesis_config::ConfigStore::from_config(
             cfg.clone(),

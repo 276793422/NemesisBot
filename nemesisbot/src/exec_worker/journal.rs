@@ -16,8 +16,9 @@
 //! 外部副作用的物理 exactly-once 不存在（需业务幂等键，协议级改造），账本
 //! 交付的是 outcome-unknown 诚实化 + 分类重发，不是虚假的恰好一次。
 //!
-//! 容量：完成账内存环形 [`JOURNAL_RING_CAP`] 条，超出逐出最旧——账本只服务
-//! 崩溃重建窗口（最近的调用）；open 时把盘上超限旧账裁剪回容量。裁剪是卫生
+//! 容量：完成账内存环形 [`JOURNAL_RING_CAP`] 条 / [`JOURNAL_RING_MAX_BYTES`]
+//! 字节，任一超限逐出最旧——账本只服务崩溃重建窗口（最近的调用）；open 时
+//! 把盘上超限旧账裁剪回容量。裁剪是卫生
 //! 不是正确性：失败 warn 后照常 append。单写者契约：一个 agent home 同时只有
 //! 一个执行体进程在跑，裁剪发生在子进程进入服务循环之前。
 //!
@@ -52,6 +53,20 @@ pub const JOURNAL_REL: &str = ".runtime/journal.jsonl";
 
 /// 内存环形容量（条）。
 pub const JOURNAL_RING_CAP: usize = 512;
+
+/// 加载侧单行字节帽（BUG-20261226-034）：= 协议帧闸（帽值含行尾换行，
+/// 与监督器响应读侧同口径）——帽内行 = 线上可交付集，超帽 1 字节即线上
+/// 不可交付（监督器判协议违规拒收），按坏行清出，不得无界读入。
+const JOURNAL_MAX_LINE_BYTES: usize = nemesis_agent::executor_transport::MAX_FRAME_BYTES;
+
+/// 未决意图条数上限：合法会话在飞调用个位数（intent = dispatch 前记账、
+/// 完成即了结）；盘上意图洪泛 = 账本被篡改，超出部分不入内存、计受损
+/// （durable=false sticky 闸），重写清出。
+const JOURNAL_MAX_INTENTS: usize = 4096;
+
+/// 完成环字节预算（BUG-20261226-034）：条数帽不约束单条体积，超预算
+/// 逐出最旧（与条数帽同一路径）。
+const JOURNAL_RING_MAX_BYTES: usize = nemesis_agent::executor_transport::MAX_FRAME_BYTES;
 
 /// 意图行 kind 标记（完成行无 kind 字段，解析互斥）。
 const KIND_INTENT: &str = "intent";
@@ -141,6 +156,11 @@ impl Journal {
     /// `recover_interrupted_rewrite` 收编，此后重写窗口内崩溃的最坏代价 =
     /// 中断态留给下次 open 恢复（不再有丢账形态）。坏行（崩溃截断的半行，
     /// 两种 kind 皆可能）跳过不入内存。
+    ///
+    /// BUG-20261226-034：加载流式有帽（整读无界 → 单行/海量意图可灌爆
+    /// 内存）；超帽行按坏行跳过（重写清出）；非 UTF-8 行 / 意图洪泛按受损
+    /// 处理（loud error + durable=false + 重写清出）；读中途 IO 失败 =
+    /// loud error + durable=false，不重写（未读尾部可能含完好账）。
     fn load_and_compact(&mut self) {
         let Some(path) = self.path.clone() else {
             return;
@@ -151,8 +171,8 @@ impl Journal {
         if !recover_interrupted_rewrite(&path) {
             self.durable = false;
         }
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
             // 首次启动无账 = 空账（静默）。
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => {
@@ -165,6 +185,7 @@ impl Journal {
                 return;
             }
         };
+        let mut reader = std::io::BufReader::new(file);
         let mut done_total = 0usize;
         // 坏行计数（BUG-20261129-051）：重写触发条件除逐出
         // （order < done_total）外还包括坏行——admit 拒准入的三态（解析
@@ -172,7 +193,48 @@ impl Journal {
         // 清除零信息损失；不计数则坏行永久滞留盘上（每次 load 跳过、无
         // 任何路径清除），与模块文档「含坏行时重写保留集」的承诺不符。
         let mut bad_total = 0usize;
-        for line in content.lines() {
+        // 受损旗标（BUG-20261226-034）：非 UTF-8 / 意图洪泛（有账被挤掉
+        // 或读不出 = replay 面受损，必须说话）。
+        let mut tainted = false;
+        // 读中途 IO 失败（含 open 目录后首读 EISDIR）：停读、置不可信、
+        // **不重写**（未读尾部不销毁）。
+        let mut read_failed = false;
+        // 撕裂尾检测（BUG-20261215-022 流式化）：读过 ≥1 行且末行无终止
+        // 换行（超帽截断行恒视为已终止——bad_total 已触发重写，本旗标无谓）。
+        let mut saw_any = false;
+        let mut last_terminated = true;
+        loop {
+            let (raw, truncated) = match nemesis_utils::line_cap::read_line_capped_sync(
+                &mut reader,
+                JOURNAL_MAX_LINE_BYTES,
+            ) {
+                Ok(Some(v)) => v,
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::error!(
+                        "[executor] journal load read failed mid-file (unread tail kept in place, ledger marked not-durable, side-effectful tools will be refused): {e}"
+                    );
+                    self.durable = false;
+                    read_failed = true;
+                    break;
+                }
+            };
+            saw_any = true;
+            last_terminated = !truncated && raw.last() == Some(&b'\n');
+            if truncated {
+                // 越出帧契约（崩溃截断只会把行变短）：按坏行跳过，重写清出。
+                bad_total += 1;
+                continue;
+            }
+            let line = match String::from_utf8(raw) {
+                Ok(s) => s,
+                Err(_) => {
+                    // 与旧整读 InvalidData 同义：受损 + 计坏行。
+                    tainted = true;
+                    bad_total += 1;
+                    continue;
+                }
+            };
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -180,6 +242,11 @@ impl Journal {
             if let Some((call_id, tool)) = parse_intent_line(line) {
                 // 完成账已在的意图 = 迟到的重复意图行，不准入。
                 if !self.map.contains_key(&call_id) {
+                    if self.intents.len() >= JOURNAL_MAX_INTENTS {
+                        // 超额不入内存；受损统一在循环后 loud（防逐行刷日志）。
+                        tainted = true;
+                        continue;
+                    }
                     self.intents.insert(call_id, tool);
                 }
                 continue;
@@ -190,12 +257,19 @@ impl Journal {
                 bad_total += 1;
             }
         }
-        // BUG-20261215-022：末行缺终止换行（撕裂尾恰为完整 JSON 时坏行臂兜不住）
-        // → 归一重写补尾，防同实例后续 append 拼行双丢（BUG-20261126-130 同族）。
-        let torn_tail = !content.is_empty() && !content.ends_with('\n');
-        if self.order.len() < done_total || bad_total > 0 || torn_tail {
-            // 完成账发生逐出/坏行剔除 → 重写保留集（未决意图行保活在前——
-            // 它们不占环形容量、不由裁剪管理，丢掉 = 未决面误报「无账」）。
+        drop(reader);
+        let torn_tail = saw_any && !last_terminated;
+        if tainted {
+            tracing::error!(
+                "[executor] journal contains content beyond ledger invariants (non-UTF-8 line / intent flood) — ledger marked not-durable, side-effectful tools will be refused"
+            );
+            self.durable = false;
+        }
+        if !read_failed && (self.order.len() < done_total || bad_total > 0 || torn_tail || tainted)
+        {
+            // 完成账发生逐出/坏行剔除/受损清毒 → 重写保留集（未决意图行
+            // 保活在前——它们不占环形容量、不由裁剪管理，丢掉 = 未决面误报
+            // 「无账」；超帽入 cap 的意图保留、超额意图随重写清出）。
             let mut body = String::new();
             for (call_id, tool) in &self.intents {
                 let line = serde_json::to_string(&IntentLine {
@@ -238,8 +312,9 @@ impl Journal {
     }
 
     /// 准入一行完整响应 JSON（无换行）：解析取 call_id → 入 map/order；
-    /// 坏行 / 空 call_id / 重复 call_id 不准入（返回 false）；超限逐出最旧。
-    /// 返回 true = 本次新准入。完成准入 = 同 call_id 意图了结。
+    /// 坏行 / 空 call_id / 重复 call_id 不准入（返回 false）；超限（条数帽 /
+    /// 字节预算）逐出最旧。返回 true = 本次新准入。完成准入 = 同 call_id
+    /// 意图了结。
     fn admit(&mut self, line: &str) -> bool {
         let Ok(resp) = serde_json::from_str::<ExecutorResponseWire>(line) else {
             return false;
@@ -251,12 +326,31 @@ impl Journal {
         self.intents.remove(&call_id);
         self.map.insert(call_id.clone(), line.to_string());
         self.order.push_back(call_id);
-        while self.order.len() > JOURNAL_RING_CAP {
-            if let Some(evicted) = self.order.pop_front() {
-                self.map.remove(&evicted);
+        self.evict_overflow(JOURNAL_RING_CAP, JOURNAL_RING_MAX_BYTES);
+        true
+    }
+
+    /// 环形逐出：条数帽 / 字节预算任一超限逐出最旧；最新一条不因自身体积
+    /// 被逐出（刚记账的调用若当场出环，进程内 replay 即退化 at-least-once）。
+    /// 帽值参数化仅为测试注入（生产恒 = 两个常量）。
+    fn evict_overflow(&mut self, max_entries: usize, max_bytes: usize) {
+        let mut bytes = self.ring_bytes();
+        while self.order.len() > 1 && (self.order.len() > max_entries || bytes > max_bytes) {
+            if let Some(evicted) = self.order.pop_front()
+                && let Some(l) = self.map.remove(&evicted)
+            {
+                bytes -= l.len();
             }
         }
-        true
+    }
+
+    /// 完成环在内存中的字节占用（保留行长度和）。
+    fn ring_bytes(&self) -> usize {
+        self.order
+            .iter()
+            .filter_map(|id| self.map.get(id))
+            .map(String::len)
+            .sum()
     }
 
     /// replay 查询（完成账）。空 call_id（v1 请求）恒 miss（admit 从不收录

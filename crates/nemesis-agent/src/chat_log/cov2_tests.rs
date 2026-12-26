@@ -362,7 +362,7 @@ fn clear_undelivered_false_when_meta_write_denied() {
 fn flatten_missing_root_is_noop() {
     let tmp = tempfile::tempdir().unwrap();
     let missing = tmp.path().join("no_such_root_covw6");
-    super::flatten_legacy_nested_dirs(&missing); // 只能不 panic
+    super::flatten_legacy_nested_dirs(&missing).expect("目录缺席 = Ok 零操作"); // 只能不 panic
 }
 
 #[test]
@@ -387,7 +387,7 @@ fn flatten_skips_subdirs_target_conflicts_and_rename_failures() {
     #[cfg(windows)]
     let _handle = lock_shared_read_only(&locked);
 
-    super::flatten_legacy_nested_dirs(&root);
+    super::flatten_legacy_nested_dirs(&root).expect("合法根目录迁移应成功");
 
     #[cfg(windows)]
     drop(_handle);

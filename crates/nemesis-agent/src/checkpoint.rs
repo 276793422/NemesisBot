@@ -604,8 +604,10 @@ impl CheckpointStore {
     }
 
     /// 统一围栏批次 3：注入扩展根集合（装配点构造后调用一次）。相对输入
-    /// join 主根成绝对；去重保原序（同路径双注册只留一份，大小写/分隔符
-    /// 差异按归一形态判重）。空 = 多根面整体静默（旧行为逐字节不变）。
+    /// join 主根成绝对；去重保原序（同路径双注册只留一份；分隔符差异按
+    /// 归一形态判重，大小写差异仅 Windows 判重——Linux 上 case 变体是
+    /// 真实不同目录，键口径见 `path_key`）。空 = 多根面整体静默（旧行为
+    /// 逐字节不变）。
     ///
     /// 注册闸三条丢弃规则（词法比对零 IO——根目录允许尚不存在；装配面的
     /// 根集合规则见 `agent_factory::shared::checkpoint_extra_roots`，这里是
@@ -640,7 +642,10 @@ impl CheckpointStore {
             } else {
                 self.root.join(r)
             };
-            let key = Self::norm_path_form(&abs.to_string_lossy()).to_lowercase();
+            // BUG-20261226-008：去重键与包含闸同源（path_key，折叠仅
+            // Windows）——Linux 上仅大小写不同的两个根是真实不同目录，
+            // 无条件折叠会在注册闸静默吞掉后到根（快照盲区）。
+            let key = Self::path_key(&abs);
             if !seen.insert(key) {
                 continue;
             }
@@ -715,22 +720,27 @@ impl CheckpointStore {
         Self::lexically_contains(&o, &i)
     }
 
-    /// 扩展根归一匹配键（统一围栏批次 3）：norm + 大小写折叠。条目里的
-    /// `ExtraTreeSnapshot.root` 与注册表 / 目标条目的根配对同走此函数——
-    /// 跨会话形态漂移（大小写/分隔符）不致基线配对失败。
+    /// 扩展根归一匹配键（统一围栏批次 3）：与 [`Self::path_key`] 同源
+    /// （norm + 大小写折叠仅 Windows）。条目里的 `ExtraTreeSnapshot.root`
+    /// 与注册表 / 目标条目的根配对同走此函数——Windows 跨会话形态漂移
+    /// （大小写/分隔符）不致基线配对失败；Linux 上 case 不同 = 不同根，
+    /// 不配对（BUG-20261226-008：无条件折叠会把不同根的快照错配到别的根
+    /// 的影子库 = 恢复期跨根污染）。
     /// 不设 `checkpoint-git` 门：纯词法零 IO，restore 预检（无门）在裁剪
     /// 面同样调用（BUG-20261226-001：门内定义+门外调用=E0599）。
     fn extra_root_matches(a: &str, b: &str) -> bool {
-        Self::norm_path_form(a).to_lowercase() == Self::norm_path_form(b).to_lowercase()
+        Self::path_key(Path::new(a)) == Self::path_key(Path::new(b))
     }
 
     /// 扩展根 → 其独立影子库路径：`{主影子库.parent()}/xroots/<sha256(归一
-    /// 形态+大小写折叠) 前 8 hex>.git`（统一围栏批次 3）。hex 命名规避路径
-    /// 非法字符与长度上限；归一键保证同根不同形态映射同一库。主影子库无
-    /// 父目录时回落主影子库自身路径旁（防御性，正常装配恒有 parent）。
+    /// 键) 前 8 hex>.git`（统一围栏批次 3）。hex 命名规避路径非法字符与
+    /// 长度上限；归一键（与 [`Self::path_key`] 同源）保证 Windows 同根不同
+    /// 形态映射同一库；Linux 上 case 不同 = 不同根 → 异库
+    /// （BUG-20261226-008）。主影子库无父目录时回落主影子库自身路径旁
+    /// （防御性，正常装配恒有 parent）。
     #[cfg(feature = "checkpoint-git")]
     fn xroot_shadow_path(&self, root: &Path) -> PathBuf {
-        let key = Self::norm_path_form(&root.to_string_lossy()).to_lowercase();
+        let key = Self::path_key(root);
         let mut hasher = Sha256::new();
         hasher.update(key.as_bytes());
         let digest = format!("{:x}", hasher.finalize());

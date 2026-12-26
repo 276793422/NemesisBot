@@ -91,6 +91,10 @@ struct WsCtx {
     /// stop() 能即时打断存活中的 WS 会话——否则旧会话继续收发直到连接
     /// 自然断开，随后的 start() 再起第二条会话 → 双会话重复入站。
     running: Arc<parking_lot::RwLock<bool>>,
+    /// 循环代际（BUG-20261226-005）：与重连循环共享，判代失配即退
+    epoch: crate::base::LoopEpoch,
+    /// 本代循环在 start() 时捕获的代号
+    loop_epoch: u64,
     /// users/me 身份补试用（BUG-20261221-049）：重连循环每轮对空身份补试
     /// （失败按退避重试且不建会话，BUG-20261226-003）——start() 的一次瞬时
     /// 失败（网络抖动/5xx）曾让身份永久为空，posted 事件全量 fail-closed
@@ -109,6 +113,8 @@ pub struct MattermostChannel {
     config: MattermostConfig,
     http: reqwest::Client,
     running: Arc<parking_lot::RwLock<bool>>,
+    /// 循环代际（BUG-20261226-005）：start() bump，防退避窗内 stop→start 旧循环复活
+    epoch: crate::base::LoopEpoch,
     /// Bot 账号 user_id（`users/me` 校验后填充；用于过滤自己的消息回声）。
     bot_user_id: Arc<parking_lot::RwLock<String>>,
     /// Bot 账号 username（提及检测 `@username` 与入站提及剥离用）。
@@ -145,6 +151,7 @@ impl MattermostChannel {
             config,
             http: crate::base::outbound_http_client()?,
             running: Arc::new(parking_lot::RwLock::new(false)),
+            epoch: crate::base::LoopEpoch::new(),
             bot_user_id: Arc::new(parking_lot::RwLock::new(String::new())),
             bot_username: Arc::new(parking_lot::RwLock::new(String::new())),
             bus_sender,
@@ -354,7 +361,7 @@ impl MattermostChannel {
     }
 
     /// 启动 WebSocket 接收循环（断线指数退避重连，slack 同款骨架）。
-    fn start_ws_loop(&self) {
+    fn start_ws_loop(&self, loop_epoch: u64) {
         let base_url = self.config.base_url.clone();
         let ctx = WsCtx {
             bot_token: self.config.bot_token.clone(),
@@ -364,6 +371,8 @@ impl MattermostChannel {
             listen_channels: self.config.channels.clone(),
             bus_sender: self.bus_sender.clone(),
             running: self.running.clone(),
+            epoch: self.epoch.clone(),
+            loop_epoch,
             http: self.http.clone(),
             base_url: base_url.clone(),
         };
@@ -373,7 +382,9 @@ impl MattermostChannel {
             let mut backoff = INITIAL_BACKOFF;
 
             loop {
-                if !*running.read() {
+                // BUG-20261226-005：代际失配（退避窗内 stop→start）同停机退出，
+                // 防旧循环看到新 start() 置回的 running=true 而复活
+                if !*running.read() || !ctx.epoch.is_current(ctx.loop_epoch) {
                     break;
                 }
 
@@ -425,7 +436,7 @@ impl MattermostChannel {
                 let session_started = std::time::Instant::now();
                 let need_reconnect = MattermostChannel::ws_session(ws_stream, ctx.clone()).await;
 
-                if !need_reconnect || !*running.read() {
+                if !need_reconnect || !*running.read() || !ctx.epoch.is_current(ctx.loop_epoch) {
                     break;
                 }
 
@@ -538,8 +549,11 @@ impl MattermostChannel {
                 // 旧会话继续收发直到连接自然断开，随后的 start() 再起第二条
                 // 会话 → 双会话重复入站、旧会话重连循环永久化（nostr 同款）。
                 _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
-                    if !*ctx.running.read() {
-                        info!("[MattermostChannel] stop() 置位，事件循环退出");
+                    // BUG-20261226-005：代际失配（stop→start 后旧会话失去存活
+                    // 信号）同 stop 退出——快速重启窗内 running 被置回 true，
+                    // 只有代际能识别本会话已属死代
+                    if !*ctx.running.read() || !ctx.epoch.is_current(ctx.loop_epoch) {
+                        info!("[MattermostChannel] stop() 置位或代际失配，事件循环退出");
                         return false;
                     }
                     continue;
@@ -827,8 +841,12 @@ impl Channel for MattermostChannel {
         *self.running.write() = true;
         self.base.set_running(true);
 
+        // BUG-20261226-005：代际 +1 并捕获进本代循环——旧代循环在任一检查点
+        // 失配即退，防退避睡眠窗内 stop→start 的旧循环复活成第二条会话
+        let loop_epoch = self.epoch.bump();
+
         // 启动 WebSocket 接收循环
-        self.start_ws_loop();
+        self.start_ws_loop(loop_epoch);
 
         self.base.set_enabled(true);
         info!("[MattermostChannel] started");

@@ -323,6 +323,29 @@ fn load_adapters_rejects_invalid_dir_file() {
     assert!(err.contains("send 需 button 或 enter_to_send"));
 }
 
+/// BUG-20261226-035：read_dir 非 NotFound 失败（路径是文件）必须 loud 拒，
+/// 不得吞成「只有内置」——读不到 ≠ 没有，盘上适配器无声消失 = 半装载。
+#[test]
+fn load_adapters_dir_path_is_file_is_loud_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("adapters");
+    std::fs::write(&file_path, "not a dir").unwrap();
+    let err = load_adapters(&file_path).unwrap_err();
+    assert!(
+        err.contains("读适配器目录") && err.contains(file_path.display().to_string().as_str()),
+        "错误须点名目录: {err}"
+    );
+}
+
+/// BUG-20261226-035 对照臂：目录不存在（NotFound）保持「仅内置」合法形态。
+#[test]
+fn load_adapters_missing_dir_still_tolerated() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = load_adapters(&dir.path().join("nope")).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].site.id, "deepseek");
+}
+
 #[test]
 fn builtin_toml_shape_documents_model_names() {
     let spec = builtin_spec();

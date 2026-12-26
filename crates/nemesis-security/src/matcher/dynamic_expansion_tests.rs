@@ -74,6 +74,22 @@ fn test_strict_hits_sequenced_assignment_reference() {
     assert!(dynx("PATH=x:$PATH cargo build"));
 }
 
+#[test]
+fn test_strict_hits_prefix_fused_assignment_reference() {
+    // B5 前缀融合（BUG-20261226-045）：`$` 前字节与引用成立无关（sh
+    // 变量名在 `$` 后最大吞吃）——旧实现查前边界把 mid-token 引用全拒。
+    // 实机 `sh -c 'z=m; r$z -rf .'` → 执行 `rm -rf .`；
+    // `sh -c 'zz=m; r$zz --version'` → 执行 `rm --version`。
+    assert!(dynx("z=m; r$z -rf ."));
+    assert!(dynx("zz=m; r$zz --version"));
+    assert!(dynx("zzz=echo; pre$zzz fix"));
+    // 最大吞吃不变量对偶：`$zzz` 后随标识符 → 吞吃成长名 `zzzm`（未设
+    // → `r`，无融合）——不因前缀位放开而误收。
+    assert!(!dynx("zzz=m; r$zzzm -rf ."));
+    // 引用先于赋值仍不拦（sh 取赋值前旧值）。
+    assert!(!dynx("echo r$zzz; zzz=m"));
+}
+
 // ===== 严格面：零误报（实证安全形态不收）=====
 
 #[test]
@@ -134,6 +150,10 @@ fn test_exit_hits_sequenced_assignment() {
     assert!(exit_hit("zzz=rm; $zzz -rf ."));
     assert!(exit_hit("zzz=rm; ${zzz} -rf ."));
     assert!(exit_hit("PATH=x:$PATH cargo build"));
+    // B5 前缀融合（BUG-20261226-045，sh 实机执行 `rm -rf .` 形态）。
+    assert!(exit_hit("z=m; r$z -rf ."));
+    // 最大吞吃不变量对偶：`$zzzm` 吞吃成长名未设 → 无融合不落卡。
+    assert!(!exit_hit("zzz=m; r$zzzm -rf ."));
 }
 
 // ===== 出口面：零误伤（独立论元展开体不收，工厂良性钉依赖此界）=====
@@ -245,4 +265,26 @@ fn test_exit_payload_recursion_depth_bound() {
         cmd6 = format!("bash -c '{}'", cmd6);
     }
     assert!(exit_hit(&cmd6));
+}
+
+// BUG-20261226-006：递归预算（4 轮）耗尽仍有未扫载荷 = 深层嵌套静态不可
+// 判 → fail-closed 人工确认，不静默放行。真实形态 = 双引号嵌套每层转义；
+// 修复前深度 ≥7 翻 miss（预算耗尽静默 None → 出厂 allow 姿态静默执行）。
+#[test]
+fn test_exit_payload_recursion_budget_fails_closed() {
+    for depth in 6..=9 {
+        let mut cmd = String::from("$(echo rm) -rf .");
+        for _ in 0..depth {
+            cmd = cmd.replace('"', "\\\"");
+            cmd = format!("bash -c \"{}\"", cmd);
+        }
+        assert!(
+            exit_hit(&cmd),
+            "depth={depth} 应命中（内容或预算 fail-closed）"
+        );
+    }
+    // 干净耗尽（无更深载荷）不受影响：浅层良性形态照常 None。
+    assert!(!exit_hit("bash -c \"echo hi\""));
+    assert!(!exit_hit("echo $(date)"));
+    assert!(!exit_hit("git commit -m \"$(date) auto\""));
 }

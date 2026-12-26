@@ -653,7 +653,8 @@ where
 #[allow(dead_code)] // 同房规：默认构建形态无消费通道（slack/discord feature-gated）
 #[derive(Debug, PartialEq)]
 pub(crate) enum WsWait<M> {
-    /// stop() 已置位：退出内层循环且**不重连**（外层 running 检查兜底）。
+    /// stop() 已置位或代际失配（BUG-20261226-005，退避窗内 stop→start
+    /// 把 running 置回 true）：退出内层循环且**不重连**（外层检查兜底）。
     Stopped,
     /// 流侧一帧（裸 `StreamExt::next()` 的原始返回 `Option<S::Item>`：
     /// Some(Ok)/Some(Err)/None 三形态，错误与流结束语义完全归消费方
@@ -669,10 +670,14 @@ pub(crate) enum WsWait<M> {
 /// （禁用通道/关停后入站消息继续喂 agent；随后的 start() 再起第二条
 /// 会话 → 双会话重复入站、旧会话重连循环永久化）。此原语让消息等待
 /// 与 running 轮询并发：stop 置位后至多一个 200ms tick 返回 Stopped。
+/// `epoch`/`my_epoch`（BUG-20261226-005）：代际失配（退避窗内 stop→start
+/// 把 running 置回 true）同停机返回 Stopped，旧会话即刻收线。
 #[allow(dead_code)] // 同房规：默认构建形态无消费通道（slack/discord feature-gated）
 pub(crate) async fn ws_message_or_stop<S>(
     ws_rx: &mut S,
     running: &parking_lot::RwLock<bool>,
+    epoch: &LoopEpoch,
+    my_epoch: u64,
 ) -> WsWait<Option<S::Item>>
 where
     S: futures::Stream + Unpin,
@@ -686,12 +691,50 @@ where
     loop {
         tokio::select! {
             _ = tokio::time::sleep(STOP_POLL_TICK) => {
-                if !*running.read() {
+                if !*running.read() || !epoch.is_current(my_epoch) {
                     return WsWait::Stopped;
                 }
             }
             item = ws_rx.next() => return WsWait::Item(item),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 循环代际（BUG-20261226-005）
+// ---------------------------------------------------------------------------
+
+/// 每次启动递增的循环代际：后台重连循环若只有共享 running 一个存活信号，
+/// 退避睡眠窗内 stop→start 会把 running 置回 true，旧循环醒来无法识别自己
+/// 已属死代 → 复活成第二条会话（BUG-20261226-005）。start() 时 `bump` 并把
+/// 返回值捕获进本代循环；各检查点（循环头 / 会话尾 / 会话内轮询）用
+/// `is_current(mine)` 判代，失配即退。
+#[allow(dead_code)] // 同房规：默认 features 下消费通道（mattermost 等）不编译
+#[derive(Clone)]
+pub(crate) struct LoopEpoch(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl LoopEpoch {
+    #[allow(dead_code)] // 同房规
+    pub(crate) fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)))
+    }
+
+    /// start() 入口调用：代际 +1，返回本代编号（捕获进本代循环）。
+    #[allow(dead_code)] // 同房规
+    pub(crate) fn bump(&self) -> u64 {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    /// 捕获的代号仍是当前代才继续存活。
+    #[allow(dead_code)] // 同房规
+    pub(crate) fn is_current(&self, mine: u64) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) == mine
+    }
+}
+
+impl Default for LoopEpoch {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

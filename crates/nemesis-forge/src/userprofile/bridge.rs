@@ -322,15 +322,15 @@ pub fn append_observations(workspace: &Path, entries: &[ObservationEntry]) -> us
     }
     let admitted = budget.min(entries.len());
     let Ok(mut f) = std::fs::OpenOptions::new()
-        .read(true)
         .create(true)
         .append(true)
         .open(&path)
     else {
         return 0;
     };
-    // 撕裂尾修复（BUG-20261222-006）：append 前补齐无换行尾巴不粘连。
-    let _ = nemesis_utils::file::repair_torn_tail(&mut f);
+    // BUG-20261226-044：不逐条补尾（BUG-20261222-019 同判据）——CLI learn 与
+    // gateway 定时 sweep 跨进程无共锁并发 append 本文件，补尾探测+写与他写者
+    // write_all 半途不可区分；撕裂尾由读端 decode_jsonl_lines 逐行隔离兜底。
     use std::io::Write;
     for mut o in entries.iter().take(admitted).cloned() {
         o.id = next_id();

@@ -573,3 +573,27 @@ fn transient_accept_errors_classified() {
         ));
     }
 }
+
+// BUG-20261226-010：孙进程继承 stdout 且比 shell 活得久 → 排水 EOF 永不达
+// → 修复前 exec 两臂对排水任务无帽 await，应答永挂（本锁外层 15s 包装必先
+// 超时 = 红）；修复后 join_drain 5s 帽放行（绿；已积攒部分随 abort 丢弃 =
+// 宿主 loop_tools/exec.rs join_pipe_task 同款「如实返回已读不到的空残余」
+// 语义）。Unix 形态锁——Windows 等价形态需 `start /B`（无人值守 CI 弹窗
+// 禁令，刻意不构造），修复本体平台无关，Linux 锁覆盖。
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_returns_within_drain_cap_when_grandchild_holds_pipe() {
+    let (agent, _dir) = agent_with_tmp();
+    let args = serde_json::json!({
+        "command": "echo started; (sleep 30) &",
+        "timeout": 10
+    })
+    .to_string();
+    let line = v2_line("exec", &args);
+    let fut = agent.serve_line(&line);
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(15), fut)
+        .await
+        .expect("exec 必须在排水帽内返回——孙进程持管道不得拖死应答（BUG-20261226-010）");
+    let parsed: ExecutorResponseWire = serde_json::from_str(resp.trim()).expect("parse resp");
+    assert!(parsed.ok, "{resp}");
+}

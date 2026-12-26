@@ -217,3 +217,54 @@ async fn hmp_text_error_surfaces_as_protocol() {
     }
     handle.shutdown().await;
 }
+
+/// BUG-20261226-034：超帽毒丸行诚实 Protocol 拒绝，不再被裸 read_line
+/// 无界积累（假冒 QMP 服务在 127.0.0.1 可达——模块文档明示的暴露面；
+/// 真对端失控同理）。假服务灌一条超帽行；客户端行尾收齐即回 Protocol。
+/// 修复前同一载荷回的是 `bad json line`（整行入内存后才解析失败）——
+/// 断言错误文案点名帽值以区分两形态。
+///
+/// 时序：假服务**先写完毒丸行、后等对端关闭**（本侧绝不先关——先关在
+/// 慢机上会把客户端读打断成 ConnectionReset，判定失真）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_line_is_protocol_error_not_oom() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("addr");
+    let flood_len = MAX_QMP_LINE_BYTES + 16;
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut sent = 0usize;
+        while sent < flood_len {
+            let n = chunk.len().min(flood_len - sent);
+            if sock.write_all(&chunk[..n]).await.is_err() {
+                return; // 客户端已断开
+            }
+            sent += n;
+        }
+        // 行终止符：带帽读到行尾才交付截断结果（超帽部分排弃），毒丸行
+        // 必须有结尾才是一个确定的「行」。
+        if sock.write_all(b"\n").await.is_err() {
+            return;
+        }
+        // 等客户端先关（读到超帽 → Protocol → 弃置连接）。
+        let mut probe = [0u8; 1];
+        let _ = sock.read(&mut probe).await;
+    });
+    // QmpClient 无 Debug——expect_err 不可用，match 形态取错误。
+    let err = match QmpClient::connect(addr, Duration::from_secs(10)).await {
+        Err(e) => e,
+        Ok(_) => panic!("connect must fail on oversized greeting line"),
+    };
+    match err {
+        QmpError::Protocol(m) => {
+            assert!(m.contains("bytes"), "message should mention the cap: {m}");
+        }
+        other => panic!("expected Protocol, got {other:?}"),
+    }
+    let _ = server.await;
+}

@@ -8,7 +8,8 @@ benches）沿 `mod x;`（含 #[path]、内联模块、cfg 门控）做可达性�
 的 shell/src/tools/tests.rs（38 个测试）整文件漏 `mod tests;` 声明而 CI 全绿。
 
 用法：python scripts/check-orphan-rs-files.py <repo_root> [<repo_root> ...]
-退出码：0 = 干净；1 = 存在孤儿或声明了但文件缺失的模块。
+退出码：0 = 干净；1 = 存在孤儿或声明了但文件缺失的模块；2 = 无参调用（零扫描
+不做任何检查，loud 拒绝——BUG-20261226-007）。
 """
 import os
 import re
@@ -271,6 +272,14 @@ def scan_crate(crate, manifest_paths=()):
 
 
 def main():
+    # BUG-20261226-007：无参调用 = for 循环零执行静默 exit 0（空转假绿——
+    # 验证命令漏传 <repo_root> 时拿到的绿是零扫描的绿）。无参 loud 拒绝。
+    if len(sys.argv) < 2:
+        print(
+            "usage: python check-orphan-rs-files.py <repo_root> [<repo_root> ...]",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     for root in sys.argv[1:]:
         manifests = []
         for r, ds, fs in os.walk(root):
