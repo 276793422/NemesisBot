@@ -13,8 +13,13 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+
+/// QMP 单行帽（字节，BUG-20261226-034）。QMP 只承载生命周期控制 JSON
+/// （greeting/事件/响应均为 KB 级，模块文档明示不承载工作负载字节），帽值
+/// 1MiB = 合法面宽三个数量级；超帽行不再无界入内存。
+const MAX_QMP_LINE_BYTES: usize = 1024 * 1024;
 
 /// QMP 交互错误（诚实分类：连接失败 / 超时 / 协议形态错 / IO）。
 #[derive(Debug)]
@@ -121,14 +126,24 @@ impl QmpClient {
         timeout: Duration,
     ) -> Result<Option<QmpLine>, QmpError> {
         loop {
-            let mut line = String::new();
-            let n = tokio::time::timeout(timeout, self.reader.read_line(&mut line))
-                .await
-                .map_err(|_| QmpError::Timeout)?
-                .map_err(QmpError::Io)?;
-            if n == 0 {
-                return Ok(None);
+            // BUG-20261226-034：带帽行读替代裸 read_line（无界积累）；超帽行
+            // = Protocol 错误终止读循环（超帽部分排弃不入内存，连接随之弃置）。
+            let Some((raw, truncated)) = tokio::time::timeout(
+                timeout,
+                nemesis_utils::line_cap::read_line_capped(&mut self.reader, MAX_QMP_LINE_BYTES),
+            )
+            .await
+            .map_err(|_| QmpError::Timeout)?
+            .map_err(QmpError::Io)?
+            else {
+                return Ok(None); // 纯 EOF = 对端关闭
+            };
+            if truncated {
+                return Err(QmpError::Protocol(format!(
+                    "QMP line exceeds {MAX_QMP_LINE_BYTES} bytes (peer runaway); aborting read loop"
+                )));
             }
+            let line = String::from_utf8_lossy(&raw);
             let classified =
                 classify_line(line.trim_end_matches(['\n', '\r'])).map_err(QmpError::Protocol)?;
             match classified {

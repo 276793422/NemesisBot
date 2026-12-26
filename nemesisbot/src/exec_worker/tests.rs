@@ -1532,4 +1532,83 @@ mod transport_loop_tests {
         let err = out.expect_err("write failure must surface");
         assert!(err.to_string().contains("transport write"), "err: {err:#}");
     }
+
+    /// BUG-20261226-034：child 读侧帧闸——>MAX_FRAME_BYTES 单帧必须回一行
+    /// 会话级错误（空 call_id + ok=false，gateway read_response carve-out
+    /// 形态）后干净收尾；旧实现裸 `read_line` 无界积累 = 单帧灌爆子进程
+    /// 内存。duplex 缓冲有限 + 服务端读侧不断排走 → 客户端 write_all 能
+    /// 写完全帧（服务端恰好消费到越闸 chunk）；溢出后服务端停读回错误行
+    /// 收尾，EOF 由服务端半边 drop 产生。
+    #[tokio::test]
+    async fn oversized_frame_gets_session_error_then_clean_close() {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let client_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let frame = vec![b'x'; nemesis_agent::executor_transport::MAX_FRAME_BYTES + 1];
+            client
+                .write_all(&frame)
+                .await
+                .expect("全帧必须可写完（服务端消费到越闸 chunk）");
+            let mut tail = Vec::new();
+            let _ = client.read_to_end(&mut tail).await;
+            String::from_utf8_lossy(&tail).to_string()
+        });
+        let out = transport_loop(server, &empty_registry(), &mut Journal::disabled()).await;
+        assert!(out.is_ok(), "帧超限 = 回错误行后干净收尾，实际: {out:?}");
+        let tail = client_task.await.unwrap();
+        assert!(
+            tail.contains("MAX_FRAME_BYTES"),
+            "必须回会话级错误行（含帧闸说明），实际 tail 尾部: {}",
+            &tail[tail.len().saturating_sub(300)..]
+        );
+        // 会话级错误形态：空 call_id + ok=false（carve-out 契约）。
+        let json_start = tail.find('{').expect("错误行是 JSON");
+        let v: serde_json::Value =
+            serde_json::from_str(tail[json_start..].trim()).expect("错误行为合法 JSON");
+        assert_eq!(v["ok"], serde_json::json!(false));
+        let call_id = v["call_id"].as_str().unwrap_or_default();
+        assert!(
+            call_id.is_empty(),
+            "帧不可解析 = 空 call_id 会话级错误: {v}"
+        );
+    }
+
+    /// BUG-20261226-034：空行跳过（对齐 guest serve_stream）。旧实现空行
+    /// 回 bad-JSON 错误行——对端拆写/粘包场景喂出噪声响应循环。判别法：
+    /// 空行后的首个**真实 v2 请求**的应答必带 call_id 回显（空行错误行
+    /// call_id 为空）——首行应答 call_id 命中 = 空行零响应。
+    #[tokio::test]
+    async fn blank_lines_are_skipped_not_served() {
+        let (client, server) = tokio::io::duplex(1024);
+        let mut client = tokio::io::BufReader::new(client);
+        let reader = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            let req =
+                r#"{"v":2,"call_id":"c-blank-1","tool":"no_such_tool","args":"{}","context":{}}"#;
+            client
+                .write_all(format!("\n\n\r\n{req}\n").as_bytes())
+                .await
+                .unwrap();
+            // 只读一行即结束（drop 产生 EOF，服务端干净退出）——不能读到
+            // EOF：两边互等死锁（见 peer_eof 用例注释）。
+            let mut line = String::new();
+            let n = client.read_line(&mut line).await.expect("read response");
+            assert!(n > 0, "真实请求必须有应答");
+            line
+        });
+        let out = transport_loop(server, &empty_registry(), &mut Journal::disabled()).await;
+        assert!(out.is_ok(), "EOF 必须干净退出，实际: {out:?}");
+        let resp = reader.await.unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(resp.trim_end_matches(['\n', '\r'])).expect("response json");
+        assert_eq!(
+            v["call_id"], "c-blank-1",
+            "首行应答必须是真实请求的回显（空行不得抢答）: {v}"
+        );
+        assert_eq!(
+            v["ok"],
+            serde_json::json!(false),
+            "unknown tool 照常错误应答: {v}"
+        );
+    }
 }

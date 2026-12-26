@@ -1490,3 +1490,38 @@ mod host_decode_png_hostile_dims_tests {
         assert_eq!(rc, -2, "敌意尺寸 PNG 应被解码 limits 诚实拒绝");
     }
 }
+
+/// BUG-20261226-034：超帽毒丸行诚实报错（帽读截断，不无界入内存）；拒收后
+/// 游标仍对齐下一行——紧随其后的合法消息不串帧。
+#[test]
+fn test_pipe_reader_oversized_line_rejected_not_buffered() {
+    let mut bytes = vec![b'x'; 16 * 1024 * 1024 + 16];
+    bytes.push(b'\n');
+    bytes.extend_from_slice(
+        serde_json::to_string(&PipeMessage::ack())
+            .unwrap()
+            .as_bytes(),
+    );
+    bytes.push(b'\n');
+    let mut reader = PipeReader::new(Cursor::new(bytes));
+    let err = reader.read_message().unwrap_err();
+    assert!(err.contains("exceeds"), "unexpected error: {err}");
+    let next = reader.read_message().expect("毒丸行后的合法消息必须可读");
+    assert_eq!(next.msg_type, "ack");
+}
+
+/// 非 UTF-8 消息行 = 读错误（旧 read_line 语义保持，不走 lossy 解析）。
+#[test]
+fn test_pipe_reader_invalid_utf8_is_read_error() {
+    let mut reader = PipeReader::new(Cursor::new(b"\xff\xfe\n".to_vec()));
+    let err = reader.read_message().unwrap_err();
+    assert!(err.starts_with("pipe read"), "unexpected error: {err}");
+}
+
+/// 纯 EOF（零字节关闭）= 旧「empty message」语义显式钉死（帽读 None 臂）。
+#[test]
+fn test_pipe_reader_pure_eof_is_empty_message_error() {
+    let mut reader = PipeReader::new(Cursor::new(String::new()));
+    let err = reader.read_message().unwrap_err();
+    assert!(err.contains("empty message"), "unexpected error: {err}");
+}

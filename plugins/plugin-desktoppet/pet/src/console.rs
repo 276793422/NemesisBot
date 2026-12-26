@@ -2,7 +2,7 @@
 //! 通过本地 TCP JSON 协议与桌宠的动作引擎通信（见 server.rs / engine.rs）。
 //! 输入框：纯文本 → 让桌宠说；以 `{` 开头 → 直接作为引擎 JSON 命令执行。
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::net::TcpStream;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
@@ -112,6 +112,24 @@ pub(crate) fn install_cjk_font(ctx: &egui::Context) {
     }
 }
 
+/// 读线程单步：带帽读一行并解析为 JSON（BUG-20261226-034：服务端→控制台
+/// 方向同受单行帽约束，不再无界积累）。`Some(v)` = 合法消息；超帽行 / 非
+/// JSON 行跳过、连接保活（下一条状态推送自愈）；`None` = 对端关闭或读错误。
+fn read_console_message(reader: &mut BufReader<TcpStream>, line: &mut String) -> Option<Value> {
+    loop {
+        line.clear();
+        match crate::server::read_line_capped(reader, line) {
+            crate::server::ReadLine::Eof | crate::server::ReadLine::TimedOut => return None,
+            crate::server::ReadLine::Overflow => continue,
+            crate::server::ReadLine::Line => {}
+        }
+        match serde_json::from_str(line.trim()) {
+            Ok(v) => return Some(v),
+            Err(_) => continue,
+        }
+    }
+}
+
 /// 控制台进程入口：连上桌宠服务后打开窗口（阻塞本进程）
 pub fn run_client(addr: String) {
     let stream = loop {
@@ -133,37 +151,27 @@ pub fn run_client(addr: String) {
         .name("console-reader".into())
         .spawn(move || {
             let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let v: Value = match serde_json::from_str(line.trim()) {
-                            Ok(v) => v,
-                            Err(_) => continue,
-                        };
-                        let mut is_show = false;
-                        if v.get("event") == Some(&Value::String("show".into())) {
-                            is_show = true;
-                            eprintln!("[console-reader] 收到 show 事件");
-                            let _ = tx.send(Msg::Show);
-                        } else if v.get("event") == Some(&Value::String("quit".into())) {
-                            eprintln!("[console-reader] 收到 quit 事件");
-                            let _ = tx.send(Msg::Quit);
-                        } else if let Some(st) = v.get("state") {
-                            let _ = tx.send(Msg::State(st.clone()));
-                        } else {
-                            continue;
-                        }
-                        // 关键：窗口隐藏时 egui 的 update 循环会挂起，
-                        // 必须从读线程跨线程唤醒它，Msg 才会被处理
-                        if let Some(c) = EGUI_CTX.get() {
-                            if is_show {
-                                c.send_viewport_cmd(ViewportCommand::Visible(true));
-                            }
-                            c.request_repaint();
-                        }
+            while let Some(v) = read_console_message(&mut reader, &mut line) {
+                let mut is_show = false;
+                if v.get("event") == Some(&Value::String("show".into())) {
+                    is_show = true;
+                    eprintln!("[console-reader] 收到 show 事件");
+                    let _ = tx.send(Msg::Show);
+                } else if v.get("event") == Some(&Value::String("quit".into())) {
+                    eprintln!("[console-reader] 收到 quit 事件");
+                    let _ = tx.send(Msg::Quit);
+                } else if let Some(st) = v.get("state") {
+                    let _ = tx.send(Msg::State(st.clone()));
+                } else {
+                    continue;
+                }
+                // 关键：窗口隐藏时 egui 的 update 循环会挂起，
+                // 必须从读线程跨线程唤醒它，Msg 才会被处理
+                if let Some(c) = EGUI_CTX.get() {
+                    if is_show {
+                        c.send_viewport_cmd(ViewportCommand::Visible(true));
                     }
+                    c.request_repaint();
                 }
             }
             let _ = tx.send(Msg::Disconnected);
@@ -747,3 +755,8 @@ impl ConsoleApp {
         }
     }
 }
+
+// ---------------- 测试 ----------------
+
+#[cfg(test)]
+mod tests;

@@ -2514,8 +2514,12 @@ pub fn session_context_alive(session_key: &str) -> bool {
         return false;
     };
     let mut reader = std::io::BufReader::new(f);
-    let mut first = String::new();
-    matches!(reader.read_line(&mut first), Ok(n) if n > 0)
+    // BUG-20261226-034：带帽读首行（64KB）替代裸 read_line——只判「有字节
+    // = 活」，LLM 可写的 jsonl 单行毒丸不再无界积累。
+    matches!(
+        nemesis_utils::line_cap::read_line_capped_sync(&mut reader, 64 * 1024),
+        Ok(Some(_))
+    )
 }
 
 /// 清除会话分支摘要（rewind 删除语义，2026-11-24）：rewind 不再把被删

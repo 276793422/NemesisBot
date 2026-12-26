@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,10 @@ pub fn get_window_type() -> Option<String> {
 // Pipe I/O wrappers (mirrors Go ReadCloser/WriteCloser)
 // ---------------------------------------------------------------------------
 
+/// Pipe 单条消息帽（字节，BUG-20261226-034）：带帽读防 `read_line` 无界积累，
+/// 16MiB = MCP stdio stdout 同款先例。
+const PIPE_MESSAGE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
 /// Read pipe wrapper — reads JSON messages from a reader (stdin).
 pub struct PipeReader<R: Read> {
     reader: std::io::BufReader<R>,
@@ -72,12 +76,21 @@ impl<R: Read> PipeReader<R> {
 
     /// Read a single JSON PipeMessage. Blocks until a complete message is available.
     pub fn read_message(&mut self) -> Result<PipeMessage, String> {
-        let mut line = String::new();
-        self.reader
-            .read_line(&mut line)
-            .map_err(|e| format!("pipe read: {}", e))?;
+        // BUG-20261226-034：带帽行读替代裸 read_line（无界积累），截断诚实报错。
+        let (raw, truncated) = nemesis_utils::line_cap::read_line_capped_sync(
+            &mut self.reader,
+            PIPE_MESSAGE_MAX_BYTES,
+        )
+        .map_err(|e| format!("pipe read: {e}"))?
+        .ok_or_else(|| "empty message from pipe".to_string())?; // 纯 EOF（旧 read_line n==0 同语义）
+        if truncated {
+            return Err(format!(
+                "pipe message exceeds {PIPE_MESSAGE_MAX_BYTES} bytes; refusing to buffer"
+            ));
+        }
         // serde_json can handle both line-delimited and pretty-printed
         // We read a full line and parse
+        let line = String::from_utf8(raw).map_err(|e| format!("pipe read: {e}"))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return Err("empty message from pipe".to_string());

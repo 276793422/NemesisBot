@@ -52,11 +52,13 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tracing::debug;
 
 use nemesis_agent::context::RequestContext;
-use nemesis_agent::executor_transport::{ExecutorRequestOwned, ExecutorResponseWire};
+use nemesis_agent::executor_transport::{
+    BoundedLine, ExecutorRequestOwned, ExecutorResponseWire, MAX_FRAME_BYTES, read_line_bounded,
+};
 use nemesis_agent::r#loop::Tool;
 use nemesis_agent::{SharedToolConfig, register_shared_tools};
 
@@ -843,24 +845,54 @@ impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for JoinRw<R, W> {
 /// 出境；静默吞掉时 gateway 只看到「无响应 + exit 0」。进程边界 IO
 /// 静默死亡家族（BUG-20261124-038）残面：038 横向排查只扫了「子进程
 /// stdout → 我们读」方向，这里是「gateway stdin → 子进程读」的另一半。
-async fn transport_loop<R: AsyncRead + AsyncWrite + Unpin>(
+async fn transport_loop<R: AsyncRead + AsyncWrite + Unpin + Send>(
     stream: R,
     tools: &HashMap<String, Box<dyn Tool>>,
     journal: &mut journal::Journal,
 ) -> Result<()> {
     // BufReader 必须活过整个循环：内部缓冲跨请求保留（每请求新建 reader 会
     // 把缓冲里已收到的后续请求字节随旧 reader 一起丢弃——多行一次到达时
-    // 请求被吞）。读走 read_line（AsyncBufReadExt，共享同一缓冲），写经
-    // get_mut 穿透借用同一 stream。
+    // 请求被吞）。读走 read_line_bounded（MAX_FRAME_BYTES 帧闸，与宿主读侧
+    // read_response / guest serve_stream 同源），写经 get_mut 穿透借用同一
+    // stream。
     let mut reader = BufReader::new(stream);
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line).await {
-            Ok(0) => return Ok(()), // peer closed → exit cleanly
-            Ok(_) => {}
+        // BUG-20261226-034：带帽帧读替代裸 read_line（无界积累）；Overflow
+        // = 协议失步，回会话级错误后收尾（对齐 guest serve_stream）。
+        let bounded = match read_line_bounded(&mut reader).await {
+            Ok(b) => b,
             Err(e) => return Err(anyhow::anyhow!("transport read: {e}")),
         };
-        let line = line.trim_end_matches(['\n', '\r']).to_string();
+        let line = match bounded {
+            BoundedLine::Eof => return Ok(()), // peer closed → exit cleanly
+            // 尾部 `\n`/`\r` 已剥（crate 契约与旧 trim 对齐）。
+            BoundedLine::Line(line) => line,
+            BoundedLine::Overflow => {
+                // 帧超限 = 协议失步（不 drain——续读只是给对端白嫖带宽）：
+                // 回一行会话级错误（空 call_id + ok=false，gateway 侧
+                // read_response 的 carve-out 形态）后干净收尾，对齐 guest
+                // serve_stream 的 Overflow 臂。
+                tracing::warn!(
+                    "[executor] request frame exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES}); closing transport"
+                );
+                let mut err = serialize_response(&ExecutorResponseWire::error(&format!(
+                    "request frame exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES}); line protocol desynced, closing"
+                )));
+                err.push('\n');
+                let stream = reader.get_mut();
+                stream
+                    .write_all(err.as_bytes())
+                    .await
+                    .context("transport write")?;
+                stream.flush().await.context("transport flush")?;
+                return Ok(());
+            }
+        };
+        // 空行跳过（对齐 guest serve_stream：对端拆写/粘包容错——空行不是
+        // 请求，回错误行只会喂出噪声循环）。
+        if line.is_empty() {
+            continue;
+        }
         let resp_line = serve_line(&line, tools, journal).await;
         let stream = reader.get_mut();
         stream
