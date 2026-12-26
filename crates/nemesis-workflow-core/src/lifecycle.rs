@@ -19,7 +19,8 @@
 //! - **触发源矩阵**（本批次 fake 驱动的核心面）：五触发源（节点发现回调 /
 //!   派发落定重估波 / autopilot 周期 tick / issue settle 钩子 / touchpoint
 //!   resume）全部汇入单一重估波 [`crate::dispatch::
-//!   sweep_parked_dispatches_core`]（进程级 PARK_SWEEP_LOCK 串行三路）+
+//!   sweep_parked_dispatches_core`]（进程级 AUTO_DISPATCH_LOCK 在
+//!   dispatch_subissue_auto_core 单点串行全部自动派发触发源，BUG-20261226-050）+
 //!   touchpoint resume 钩子槽（[`crate::touchpoints`]）。tests 模块覆盖：
 //!   无候选停车→去重→候选到波派发→父单联动、封存闸短路、并发双波串行
 //!   不双派、恢复钩子 fake 驱动。

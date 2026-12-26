@@ -1816,7 +1816,8 @@ pub(crate) async fn init_cluster(ctx: &GatewayCtx) -> Result<ClusterWiring> {
         // 滞留且零反馈（实证：reopen 后 10+ 分钟零动静）。补 30s 周期
         // ticker：候选空时近零成本（一条 SQL）；estop 挂起不派发；
         // notify_park=true 让首次停车落 ⏸ 评论 + 父单 blocked 显形（去重
-        // 防刷屏）；三路触发源由 PARK_SWEEP_LOCK 串行防双派。ticker 首拍
+        // 防刷屏）；触发源并发双派由 AUTO_DISPATCH_LOCK 在派发内核单点
+        // 串行防住（BUG-20261226-050）。ticker 首拍
         // 立即执行——gateway 重启后存量停车单即时获得一次重估。
         #[cfg(all(feature = "board", feature = "cluster"))]
         {
