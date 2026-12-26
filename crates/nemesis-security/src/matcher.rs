@@ -2033,6 +2033,8 @@ pub fn pattern_has_dynamic_sigil(pattern: &str) -> bool {
 /// 引用的展开值静态不可判。自引用（`PATH=x:$PATH cmd`）从严同拦
 /// （赋值值本身含引用，展开链不可静态求值）。引用先于赋值
 /// （`echo $zzz; zzz=1`）不拦——sh 取赋值前旧值，静态前提成立。
+/// mid-token 前缀融合引用（`z=m; r$z` → `rm`）同收
+/// （BUG-20261226-045，sh 实机实证）。
 fn sequenced_assignment_feeds_reference(target: &str) -> bool {
     let mut assigned: Vec<String> = Vec::new();
     for seg in crate::command_arity::command_segments(target) {
@@ -2065,8 +2067,14 @@ fn assignment_name(tok: &str) -> Option<&str> {
     }
 }
 
-/// token 是否以边界完整形态引用 `$name`（裸形态两侧非标识符字符，
-/// `$zebra` 不吃 `z=1` 的 `z`；`${name}` 精确子串）。
+/// token 是否引用 `$name`（BUG-20261226-045：sh 变量名在 `$` 后做
+/// 最大吞吃解析，`$` **前**字节与引用成立与否无关——旧实现还查了前
+/// 边界，把 mid-token 前缀融合引用（`z=m; r$z` → `rm`，sh 实机执行
+/// `rm -rf .`）全拒，B5 注释声称的「融合由本臂收」对前缀位失真）。
+/// 正确判据只有后边界：`$name` 后随字节非标识符（含 token 结尾），
+/// 即最大吞吃恰好解析出 `name`——`$zebra` 对名 `z` 仍拒（吞吃成长名
+/// `zebra`）。前边界残留的假阳性方向只有转义 `\ $`（字面量误判成
+/// 引用）= fail-closed 安全方向。
 fn token_references_name(tok: &str, name: &str) -> bool {
     if tok.contains(&format!("${{{name}}}")) {
         return true;
@@ -2077,9 +2085,8 @@ fn token_references_name(tok: &str, name: &str) -> bool {
     while let Some(pos) = tok[from..].find(&needle) {
         let abs = from + pos;
         let after = abs + needle.len();
-        let before_ok = abs == 0 || !is_ident_byte(b[abs - 1]);
         let after_ok = after == b.len() || !is_ident_byte(b[after]);
-        if before_ok && after_ok {
+        if after_ok {
             return true;
         }
         from = abs + 1;
