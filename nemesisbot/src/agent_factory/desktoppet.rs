@@ -85,6 +85,39 @@ pub(crate) struct DesktoppetLoopHandle {
     route_task: tokio::task::JoinHandle<()>,
 }
 
+/// bus inbound 订阅 → 桌宠前缀转发的路由循环体（独立成函数供回归测试）。
+///
+/// Lagged 臂必须入账：bus 全订阅端记账纪律（`record_inbound_lagged`，
+/// BUG-20261117-076 同族；见 bus 模块字段注释契约）——本任务消费全部
+/// 广播消息（非桌宠丢弃），突发下与其他订阅端同样可能被环形缓冲覆盖。
+async fn route_desktoppet_inbound(
+    mut rx: tokio::sync::broadcast::Receiver<InboundMessage>,
+    tx: tokio::sync::mpsc::Sender<InboundMessage>,
+    bus: Arc<nemesis_bus::MessageBus>,
+) {
+    loop {
+        match rx.recv().await {
+            Ok(msg) => {
+                if !is_desktoppet_session(&msg.session_key) {
+                    continue; // 非桌宠消息：主桥消费，这里丢弃
+                }
+                if tx.send(msg).await.is_err() {
+                    // loop 已死（gateway 停机窗口）——路由任务退役。
+                    tracing::warn!("[DesktoppetLoop] 入站通道关闭，路由任务退役");
+                    break;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                // 接收侧真实丢失计入 bus 指标（BUG-20261226-023：旧形态只
+                // warn 不入账——lagged_inbound 指标少计，076 同族断档）。
+                bus.record_inbound_lagged(n);
+                tracing::warn!("[DesktoppetLoop] 路由 lagged by {n} message(s)");
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
 /// L1 装配入口（gateway 启动期一次）。
 ///
 /// 双闸：`channel_enabled`（`channels.desktoppet.enabled`——通道关时
@@ -157,28 +190,11 @@ pub(crate) fn maybe_build_desktoppet_loop(
     });
     // 路由任务：bus inbound 订阅 → 桌宠前缀转发（其余丢弃——主桥消费）。
     let rx = bus.subscribe_inbound();
-    let tx = inbound_tx.clone();
-    let route_task = tokio::spawn(async move {
-        let mut rx = rx;
-        loop {
-            match rx.recv().await {
-                Ok(msg) => {
-                    if !is_desktoppet_session(&msg.session_key) {
-                        continue; // 非桌宠消息：主桥消费，这里丢弃
-                    }
-                    if tx.send(msg).await.is_err() {
-                        // loop 已死（gateway 停机窗口）——路由任务退役。
-                        tracing::warn!("[DesktoppetLoop] 入站通道关闭，路由任务退役");
-                        break;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!("[DesktoppetLoop] 路由 lagged by {n} message(s)");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
+    let route_task = tokio::spawn(route_desktoppet_inbound(
+        rx,
+        inbound_tx.clone(),
+        Arc::clone(bus),
+    ));
     tracing::info!(
         persona_dir = %persona_dir,
         tools = DESKTOPPET_TOOL_ALLOW.len(),

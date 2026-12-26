@@ -119,3 +119,52 @@ fn test_shared(home: &std::path::Path) -> Arc<SharedResources> {
 fn test_session_store(_tmp: &std::path::Path) -> Arc<nemesis_agent::session::SessionStore> {
     Arc::new(nemesis_agent::session::SessionStore::new_in_memory())
 }
+
+// --- BUG-20261226-023：路由任务 Lagged 必须入账（076 同族全订阅端纪律）---
+
+#[tokio::test]
+async fn test_route_task_records_lagged_survives_and_filters() {
+    use nemesis_types::channel::InboundMessage;
+    use std::time::Duration;
+
+    // 容量 1 专用总线：订阅在先 + 同步洪灌（broadcast send 是同步调用，
+    // current-thread runtime 下路由任务要到首个 await 才被 poll）→
+    // 路由任务首个 recv 必报 Lagged，环里只剩最后一条噪声 + marker。
+    let bus = Arc::new(nemesis_bus::MessageBus::with_capacity(1));
+    let rx = bus.subscribe_inbound();
+    let (tx, mut mrx) = tokio::sync::mpsc::channel::<InboundMessage>(8);
+    tokio::spawn(super::route_desktoppet_inbound(rx, tx, Arc::clone(&bus)));
+
+    for i in 0..5 {
+        let msg = InboundMessage::user_ingress(
+            "web".to_string(),
+            "u".to_string(),
+            format!("chat-{i}"),
+            format!("noise {i}"),
+        )
+        .with_session_key("web:web-abc".to_string());
+        assert!(bus.publish_inbound(msg), "有订阅者在，publish 必成功");
+    }
+    // marker：桌宠会话消息——洪灌后首个被转发到 mpsc 的必须是它。
+    let marker = InboundMessage::user_ingress(
+        "desktoppet".to_string(),
+        "u".to_string(),
+        "main".to_string(),
+        "marker".to_string(),
+    )
+    .with_session_key("desktoppet:main".to_string());
+    assert!(bus.publish_inbound(marker));
+
+    let got = tokio::time::timeout(Duration::from_secs(5), mrx.recv())
+        .await
+        .expect("路由任务存活且转发 marker")
+        .expect("mpsc 未关闭");
+    assert_eq!(got.session_key, "desktoppet:main");
+    assert_eq!(got.content, "marker");
+
+    // 会计断言：Lagged 丢帧必须入 bus 账本（BUG-20261226-023 契约）。
+    assert!(
+        bus.lagged_inbound() >= 1,
+        "路由任务 Lagged 丢帧必须 record_inbound_lagged 入账（BUG-20261226-023）"
+    );
+}
