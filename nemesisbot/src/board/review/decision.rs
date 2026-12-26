@@ -195,11 +195,28 @@ pub(crate) fn pick_relay_target(
     if is_local_tier {
         return None;
     }
-    let historical: std::collections::HashSet<&str> =
-        dispatches.iter().map(|d| d.worker_id.as_str()).collect();
     // B2.4 编排穿透收敛：候选投影（matcher 单一入口）+ 核心 rank pub API，
     // 加权链与重派/监察环同源（rank → fingerprint → duration）。
     let candidates = nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster);
+    pick_relay_target_from(deps, issue, dispatches, candidates)
+}
+
+/// 接力后继择优内核（候选池显式入参——单测可直接注入候选，不经真集群
+/// 投影）。换人池修正（批 1 纪律，BUG-20261227-056）：relay 本就是一次
+/// 重派——交接包指令后继「直接继续完成剩余工作」= 实施工作，架构师/
+/// 产品亲手写代码的失败形态同计算器 1 教训，故同 [`filter_out_designer_roles`]
+/// 排除（批 1 落地时只挂了重派/监察环两面，漏了本面）；本单自身要求该
+/// 职能时不过滤（carve-out 内建于过滤器）。链序：池修正 → 匹配器 rank
+/// → 指纹/耗时加权 → 历史未用者首选。
+pub(crate) fn pick_relay_target_from(
+    deps: &BoardReviewDeps,
+    issue: &nemesis_board::Issue,
+    dispatches: &[nemesis_board::models::DispatchRecord],
+    candidates: Vec<nemesis_board::PeerCandidate>,
+) -> Option<String> {
+    let historical: std::collections::HashSet<&str> =
+        dispatches.iter().map(|d| d.worker_id.as_str()).collect();
+    let candidates = filter_out_designer_roles(issue, candidates);
     let ranked =
         nemesis_workflow_core::selector::rank_dispatch_candidates(&deps.store, &candidates, issue);
     let ranked = fingerprint_weighted_ranked(deps, issue, ranked);
