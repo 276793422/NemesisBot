@@ -385,3 +385,40 @@ async fn x_api_key_swapped_to_bare_real_key() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn empty_expected_key_fails_closed() {
+    // BUG-20261226-031 防御臂：expected 为空时闸必须 fail-closed（旧裸 ==
+    // 形态下 Some("") == "" 会放行）。生产生成方（eval.rs UUID simple）恒
+    // 非空，此臂是结构性兜底——与 events webhook / share 前置空闸同族纪律。
+    let upstream = Router::new().route("/v1/anything", get(|| async { "SHOULD_NOT_BE_REACHED" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, upstream).await;
+    });
+
+    let handle = crate::start(
+        format!("http://127.0.0.1:{upstream_port}"),
+        "sk-REAL".to_string(),
+        String::new(),
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    for auth in ["", "Bearer ", format!("Bearer {FAKE}").as_str()] {
+        let resp = client
+            .post(format!("http://127.0.0.1:{}/v1/anything", handle.port))
+            .header("authorization", auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "空 expected 对任何 client key 都必须 401 (auth={auth:?})"
+        );
+    }
+    handle.shutdown().await;
+}

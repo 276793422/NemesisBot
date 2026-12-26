@@ -17,6 +17,13 @@ pub async fn run_with_stdin(
     mut cmd: tokio::process::Command,
     prompt: &str,
 ) -> std::io::Result<std::process::Output> {
+    // BUG-20261226-032：CLI 型 provider 子进程剥 NEMESISBOT_* 内部命名空间
+    // （窄版 env_sanitize）——claude/codex CLI 是第三方进程，gateway 内部
+    // 状态（ROLE/EXECUTOR_WORKSPACE/HOME 等）不外泄；其余环境保留（CLI
+    // 自身认证依赖 PATH/HOME/厂商凭据变量）。闸落漏斗本体：两条 CLI lane
+    // （及未来调用方）经此单点自动继承，与 cli_delegation / browser /
+    // mcp stdio 等十处已接线窄版消费面同族同源。
+    let _stripped = nemesis_utils::env_sanitize::sanitize_tokio_command_narrow(&mut cmd);
     // 超时弃 future = drop Child → 必须 kill_on_drop（BUG-20261111-082）：
     // agent loop 首捕统一包 call_timeout（chat_call_escalating →
     // chat_call_bounded 的 tokio::time::timeout），超时即取消本 future——

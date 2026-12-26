@@ -87,6 +87,20 @@ pub fn spawn(addr: &str, lines: Sender<LineReq>, shared: Arc<Mutex<Shared>>) {
         .expect("启动 MCP 线程失败");
 }
 
+/// 恒时字节串比较（BUG-20261226-030）：凭据比较禁裸 `==`（时序 oracle）。
+/// 与 nemesis-utils::verify::verify_token / plugin-roaming::relay_server::
+/// constant_time_eq 同源形态（XOR 折叠）；桌宠是独立 workspace 不依赖
+/// nemesis-utils（零增量原则），本地三胞胎实现。
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
 /// 处理一条 JSON-RPC 请求 → (http status, 响应体)
 fn handle(request: &mut tiny_http::Request, lines: &Sender<LineReq>) -> (u16, String) {
     // 可选 Bearer Token 鉴权
@@ -100,7 +114,9 @@ fn handle(request: &mut tiny_http::Request, lines: &Sender<LineReq>) -> (u16, St
                     && h.value
                         .as_str()
                         .split_once(' ')
-                        .map(|(a, b)| a.eq_ignore_ascii_case("bearer") && b == token)
+                        .map(|(a, b)| {
+                            a.eq_ignore_ascii_case("bearer") && constant_time_eq(b, &token)
+                        })
                         .unwrap_or(false)
             });
             if !auth_ok {
