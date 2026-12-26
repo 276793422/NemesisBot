@@ -3,12 +3,15 @@
 //! 桌宠作为 gateway `/ws` 端点的 **consumer** 直连（Dashboard 同款统一基础
 //! 通道 + 首帧鉴权），接替私有 TCP 行协议成为对话流量的正身通道：
 //!
-//! - **下行事件**：gateway 侧 `ConsumerHub` 把通道事件（chat 文本等）以
-//!   无 `reqId` 文本帧推送过来——pet 转交 UI 层（与行协议广播帧同内容，
-//!   仅去尾 `\n`：hub 透传原文，行协议帧自带换行）。
-//! - **上行请求**：gateway 帧带 `reqId`，pet 转交引擎（与行协议
+//! - **pet → gateway（事件上行）**：pet 侧事件广播流（`server::subscribe_events`，
+//!   与行协议广播帧同内容）去尾 `\n` 后以无 `reqId` 文本帧发出；gateway
+//!   侧只认对话窗用户输入事件（`event:"chat"`，交桌宠通道进总线），
+//!   其余事件（呈现回声 / ok 应答 / 其他）丢弃。
+//! - **gateway → pet（请求下行）**：帧带 `reqId`
+//!   （`{"reqId":N,"line":"<行协议原文>"}`），pet 转交引擎（与行协议
 //!   `LineReq` 同一入口），响应以 `{"reqId":N,"reply":"<原文>"}` 回填；
-//!   引擎缺席/超时以 `{"reqId":N,"error":"..."}` 诚实报错。
+//!   引擎缺席/超时以 `{"reqId":N,"error":"..."}` 诚实报错。无 `reqId` 的
+//!   入站帧不转交引擎/UI，只刷新判活钟（网关文本 pong 等）。
 //! - **鉴权**：首帧 `{"type":"auth","role":"desktoppet","token":"..."}`；
 //!   wire 协议与裁决语义的真相源 = `crates/nemesis-utils/src/ws_first_auth.rs`
 //!   （pet 不依赖该 crate，本文件与 `tests.rs` 契约锁把字面量钉在两侧）。
@@ -22,8 +25,16 @@
 //! - 阻塞 socket + 读超时 20ms 做轮询节拍；`send()` 即写即 flush。
 //! - **每次尝试前重读配置文件**：gateway 重启（换端口/token，bind 走查
 //!   后以真实地址发布）后旧 pet 无缝跟进，零停机。
-//! - **不自退**：连接失败永远退避重连——pet 生命周期由监督者租约约束
-//!   （末个监督者断开后桌宠自退），反连链路不参与该裁决。
+//! - **不自退**：连接失败永远退避重连——反连线程自身不裁决进程寿命；进程
+//!   级寿命由监督者租约约束（B2 起租约挂本链路的 auth 面，见下），反连
+//!   重连循环与租约计时分工明确。
+//! - **监督者租约（B2 起）**：auth 成功 = `lease.supervisor_connected()`
+//!   （取消首连看门狗），serve 终态 = `lease.supervisor_disconnected()`
+//!   （归零窗口 3s 内无重连即自退）。接替旧行协议监督者握手的租约职责
+//!   （2026-12-25 批 B2，壳与 pet 同批升级）；gateway 死亡 → WS 断 → 3s
+//!   归零窗口，与现网「壳随 gateway 亡 → 监督者断 → 3s」语义一致。
+//!   在线态镜像在进程级 [`LINK_ONLINE`]（[`link_online`] 供数 UI 状态条
+//!   与 chat_status 应答）。
 //! - 保活：60s 无发送则发协议级 Ping（gateway 回文本 pong 帧，任一入站
 //!   帧刷新判活钟）；180s 无任何入站帧 = 判死重连。
 //! - 退避：失败计数驱动（500ms 起步翻倍，链接不上封顶 2s、被拒认封顶
@@ -33,13 +44,27 @@
 
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tungstenite::protocol::{WebSocket, WebSocketConfig};
 use tungstenite::{Error as WsError, Message};
+
+use crate::managed::Lease;
+
+/// 统一通道反连在线态（auth 成功置位、serve 终态复位）。B2 起行协议通道
+/// 握手零消费方（`server::CHANNELS` 恒 0），UI 状态条与 chat_status 应答的
+/// 「网关通道」判定唯一真相源 = 本位。
+static LINK_ONLINE: AtomicBool = AtomicBool::new(false);
+
+/// 反连链路是否在线（auth 成功 = 监督者到场 = 通道可用）。
+pub(crate) fn link_online() -> bool {
+    LINK_ONLINE.load(Ordering::Acquire)
+}
 
 /// env 键：值 = 反连配置文件路径（壳 executor 注入；真相源同
 /// `nemesisbot/src/pet_hub.rs::PET_WS_CONNECT_ENV`，tests.rs 契约锁钉住）。
@@ -536,8 +561,9 @@ fn serve(
     }
 }
 
-/// 重连主循环。
-fn run(path: &Path, lines_tx: &Sender<crate::server::LineReq>) {
+/// 重连主循环。租约由 server::spawn 装配（托管形态 = 带自退动作的 managed
+/// 租约；独立形态 = no-op standalone），auth 成功授予、serve 终态归还。
+fn run(path: &Path, lease: &Arc<Lease>, lines_tx: &Sender<crate::server::LineReq>) {
     let mut failures: u32 = 0;
     let mut rotation_budget: u32 = 0;
     let mut gate = LogGate::default();
@@ -559,6 +585,10 @@ fn run(path: &Path, lines_tx: &Sender<crate::server::LineReq>) {
         match connect_and_auth(&cfg) {
             Ok((ws, _sub, event_rx)) => {
                 rotation_budget = 0;
+                // B2：监督者租约挂 auth 面——auth 成功即监督者到场（取消
+                // 首连看门狗），serve 终态归还（归零窗口内无重连即自退）。
+                lease.supervisor_connected();
+                LINK_ONLINE.store(true, Ordering::Release);
                 if ok_gate.admit(LOG_WINDOW_OK) {
                     crate::log::info(&format!(
                         "[ws_link] 反连已建立 {}（role={CONSUMER_ROLE}）",
@@ -566,6 +596,8 @@ fn run(path: &Path, lines_tx: &Sender<crate::server::LineReq>) {
                     ));
                 }
                 let served = serve(ws, event_rx, lines_tx);
+                LINK_ONLINE.store(false, Ordering::Release);
+                lease.supervisor_disconnected();
                 match served.end {
                     ServeEnd::EngineGone => {
                         crate::log::info("[ws_link] 桌宠引擎已退出——反连线程收工");
@@ -630,7 +662,11 @@ fn penalize(failures: &mut u32, cap: Duration) -> Duration {
 // ---------------------------------------------------------------------------
 
 /// 生产入口：读进程 env，缺席 = 反连未启用（安静返回，一行 info）。
-pub(crate) fn spawn(lines_tx: Sender<crate::server::LineReq>) {
+///
+/// 注意：托管形态下 env 缺席意味着租约永远不会被授予——首连看门狗（15s）
+/// 到点桌宠自退。这是刻意语义：反连未启用 = 监督者链路不存在 = 无人监督
+/// （B1 期靠行协议监督者连接兜底的形态随 B2 退役；壳与 pet 同批升级）。
+pub(crate) fn spawn(lease: Arc<Lease>, lines_tx: Sender<crate::server::LineReq>) {
     let path = match env_path(std::env::var(CONNECT_ENV).ok()) {
         Some(p) => p,
         None => {
@@ -640,17 +676,18 @@ pub(crate) fn spawn(lines_tx: Sender<crate::server::LineReq>) {
             return;
         }
     };
-    spawn_with(path, lines_tx);
+    spawn_with(path, lease, lines_tx);
 }
 
 /// 注入配置路径的入口（壳传入路径 / 测试注入临时文件）。
 pub(crate) fn spawn_with(
     path: PathBuf,
+    lease: Arc<Lease>,
     lines_tx: Sender<crate::server::LineReq>,
 ) -> JoinHandle<()> {
     std::thread::Builder::new()
         .name("pet-ws-link".into())
-        .spawn(move || run(&path, &lines_tx))
+        .spawn(move || run(&path, &lease, &lines_tx))
         .expect("pet-ws-link 线程拉起失败")
 }
 

@@ -59,9 +59,14 @@ fn early_death_boundary_is_exclusive() {
 }
 
 #[test]
-fn quit_without_reason_is_user_stop() {
-    assert!(is_user_stop(None));
-    assert!(!is_user_stop(Some("supervisor_lost")));
+fn clean_exit_code_is_user_stop() {
+    // 退出码 0（clean_exit_desc 的观察描述）= 用户关闭
+    assert!(is_user_stop(Some(clean_exit_desc())));
+    assert_eq!(clean_exit_desc(), "退出码 0");
+    // 其余（非 0 退出码 / 无描述的进程消失）= 崩溃类
+    assert!(!is_user_stop(Some("退出码 1")));
+    assert!(!is_user_stop(Some("退出码 -1073741819")));
+    assert!(!is_user_stop(None));
     assert!(!is_user_stop(Some("")));
 }
 
@@ -189,10 +194,6 @@ fn production_timing_is_well_ordered() {
         "桌宠服务线程 2 秒才回 timeout 帧，探测等待必须更长"
     );
     assert!(
-        t.keepalive_interval < Duration::from_secs(600),
-        "桌宠侧 600 秒无数据即断开，保活必须更密"
-    );
-    assert!(
         t.handshake_wait < Duration::from_secs(15),
         "托管桌宠 15 秒内没有监督者会自退，握手等待必须留出接管余量"
     );
@@ -200,28 +201,30 @@ fn production_timing_is_well_ordered() {
         t.successor_wait > Duration::from_secs(3),
         "崩溃兜底 3 秒后才拉后继"
     );
-    assert!(t.keepalive_timeout < t.keepalive_interval);
-    assert!(t.unresponsive_refresh < t.keepalive_interval);
+    assert!(
+        t.state_poll_interval <= Duration::from_secs(5),
+        "状态轮询兼死亡探针（无句柄桌宠），检出要快于 quit 工具的等待窗口"
+    );
+    assert!(
+        t.quit_kill_wait > t.state_poll_interval,
+        "quit 的等待窗口必须盖住至少一次状态轮询（退出观察靠轮询发现链路消失）"
+    );
     assert!(t.tool_start_wait >= t.handshake_wait);
     assert!(
         t.tool_start_wait >= t.precheck_timeout + t.handshake_wait,
-        "唤出要等得到确定结局：等得盖住一次完整拉起（预检 + 等握手）"
+        "唤出要等得到确定结局：等得盖住一次完整拉起（预检 + 等上线）"
     );
     assert!(t.reprobe_step < t.slow_poll);
     assert!(t.user_stop_watch > t.reprobe_step);
     assert!(t.user_stop_watch < t.slow_poll);
     assert_eq!(t.backoff_unit, Duration::from_secs(1), "退避阶梯按秒计");
     for d in [
-        t.connect_timeout,
         t.handshake_wait,
         t.handshake_poll,
-        t.probe_hello_timeout,
         t.probe_state_timeout,
         t.command_timeout,
         t.event_tick,
-        t.keepalive_interval,
-        t.keepalive_timeout,
-        t.unresponsive_refresh,
+        t.state_poll_interval,
         t.successor_wait,
         t.reprobe_step,
         t.slow_poll,
@@ -230,6 +233,7 @@ fn production_timing_is_well_ordered() {
         t.stop_wait,
         t.estop_stop_timeout,
         t.tool_start_wait,
+        t.quit_kill_wait,
         t.backoff_unit,
     ] {
         assert!(!d.is_zero(), "时序参数不允许 0（0 超时 = 永久阻塞）");

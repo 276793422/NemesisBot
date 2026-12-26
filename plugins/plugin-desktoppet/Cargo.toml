@@ -1,16 +1,20 @@
 # 桌宠插件仓（plugin-desktoppet）——独立 workspace，不进主 workspace。
 #
-# 三个成员、两条产物链，运行期只经本机 TCP 行协议耦合（壳不执行桌宠代码）：
+# 三个成员、两条产物链，运行期经统一通道反连耦合（壳不执行桌宠代码）：
 # - shell：np_* C-ABI 插件 + pet_* 宿主 ABI 单 dll（cdylib →
 #   plugin_desktoppet.dll，单 dll 融合 2026-12-25）。在 gateway 里做生命周期
 #   监督 + 工具面转发；pet 执行体代码经依赖链静态并入——gateway 只映射不
 #   执行（UI 初始化代码不跑），桌宠的崩溃域、事件循环约束（winit 一进程
 #   一循环）仍在 nemesisbot pet 宿主进程，不进 gateway 运行面。
-# - pet：桌宠本体（winit + wgpu GUI）。2026-12-21 进程形态重构后托管形态 =
-#   nemesisbot 宿主进程 LoadLibrary 直载 plugin_desktoppet.dll 走 pet_* 导出
-#   （2026-12-25 单 dll 融合）；desktop-pet.exe 仅存独立运行形态。保留
-#   rlib + cdylib + bin 三 target（自带 README / INTEGRATION / SKILL 文档，
-#   三方 ctypes 直载 desktop_pet.dll 通道不变）。
+#   B3 起壳对桌宠的「在场」观察与指令全部走宿主桥（host_services v5
+#   request_consumer 槽 → gateway 统一通道反连枢纽）；旧本机 TCP 行协议
+#   监督形态（SupervisorConn / 端口文件握手 / 独立 home 注入）已退役。
+# - pet：桌宠本体（winit + wgpu GUI）。托管形态 = nemesisbot 宿主进程
+#   LoadLibrary 直载 plugin_desktoppet.dll 走 pet_* 导出（2026-12-25 单 dll
+#   融合）；对话/命令流量走统一通道反连（ws_link.rs 直连 gateway /ws）。
+#   保留 rlib + cdylib 两 target（[[bin]] desktop-pet.exe 已随 B3 退役；
+#   自带 README / INTEGRATION / SKILL 文档，MCP 服务与三方 ctypes 直载
+#   独立运行通道不变）。
 # - proto：工具面词表（工具名 / 动作名 → 引擎命令行）。pet 的 MCP 服务与
 #   插件的工具面共用，只依赖 serde_json——改一处两边同步。
 #
@@ -21,7 +25,6 @@
 # Build:  cd plugins/plugin-desktoppet && cargo build --release
 # Output: target/release/plugin_desktoppet.dll  ← 单 dll（gateway 装载 +
 #         nemesisbot pet 进程直载，两套 ABI）
-#         target/release/desktop-pet.exe        ← 独立运行形态
 # 部署位置与开关见本目录 README.md。
 [workspace]
 resolver = "2"

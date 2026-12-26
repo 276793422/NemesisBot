@@ -97,18 +97,6 @@ pub fn event_emitter() -> Option<Arc<dyn Fn(&str) + Send + Sync>> {
     EMITTER.read().clone()
 }
 
-/// 桌宠通道配置（gateway `channels.desktoppet` 段转换而来；
-/// `enabled`/`persona_dir` 在 gateway 侧消费，不进本结构）。
-/// 端口文件字段 B2 起无消费方（桥接形态不再读端口文件），随 B3 统一
-/// 通道改造与行协议服务器一并退役（含 gateway 转换面）。
-#[derive(Debug, Clone, Default)]
-pub struct DesktoppetConfig {
-    /// （B3 退役）显式钉死的端口文件路径
-    pub port_file: String,
-    /// （B3 退役）缺省私有会合文件
-    pub default_port_file: String,
-}
-
 /// 上行行分类：只认对话窗用户输入事件；其余（chat_reply 呈现回声 /
 /// ok 应答 / 其他事件）None。
 /// 回环防线单一裁决点：`chat_reply` 是桌宠对本通道下行 chat_show 的
@@ -133,10 +121,7 @@ pub struct DesktoppetChannel {
 }
 
 impl DesktoppetChannel {
-    pub fn new(
-        _config: DesktoppetConfig,
-        bus_sender: tokio::sync::broadcast::Sender<InboundMessage>,
-    ) -> Result<Self> {
+    pub fn new(bus_sender: tokio::sync::broadcast::Sender<InboundMessage>) -> Result<Self> {
         Ok(Self {
             base: BaseChannel::new("desktoppet"),
             bus_sender,

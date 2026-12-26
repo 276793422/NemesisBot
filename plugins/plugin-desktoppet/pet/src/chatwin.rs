@@ -276,7 +276,7 @@ impl ChatWin {
         surface.configure(&device, &config);
 
         let egui_ctx = egui::Context::default();
-        crate::console::install_cjk_font(&egui_ctx);
+        install_cjk_font(&egui_ctx);
         // 正文 14px（egui 默认 12.5px 中文偏小）
         egui_ctx.style_mut(|style| {
             style
@@ -394,7 +394,9 @@ impl ChatWin {
     }
 
     /// 通道在线态同步：与上一帧画的不一致就排一帧（状态条换色）。主循环
-    /// 每圈调——在线态是进程级原子计数，通道连上/断开都发生在 egui 帧之外。
+    /// 每圈调——在线态是进程级原子位（[`crate::ws_link::link_online`]，auth
+    /// 面置位），链路连上/断开都发生在 egui 帧之外。传入值必须与 [`Self::redraw`]
+    /// 画状态条用的是同一个源，否则状态变了不补帧、状态没变却每圈误排帧。
     pub(crate) fn sync_online(&mut self, online: bool) {
         if self.online_drawn != Some(online) {
             self.request_redraw();
@@ -486,7 +488,9 @@ impl ChatWin {
         self.viewport_inited = true;
         let raw_input = self.winit_state.take_egui_input(&self.window);
         *self.repaint_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let online = crate::server::channels_online() > 0;
+        // B2 起在线态唯一真相源 = 统一通道反连 auth 面（行协议通道握手
+        // 零消费方，server::CHANNELS 恒 0）
+        let online = crate::ws_link::link_online();
         let mut run = RunUi::default();
         let ctx = self.egui_ctx.clone();
         let full_output = ctx.run(raw_input, |ctx| self.ui(ctx, online, &mut run));
@@ -788,6 +792,37 @@ impl ChatWin {
 impl Drop for ChatWin {
     fn drop(&mut self) {
         crate::log::info("[diag] chatwin dropped");
+    }
+}
+
+/// CJK 字体安装：雅黑/黑体/宋体按序探测，命中即整族前置。原在控制台模块
+/// （console.rs，B3 退役），唯一剩余消费者是对话框，就地收编。
+fn install_cjk_font(ctx: &egui::Context) {
+    let candidates = [
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\msyh.ttf",
+        "C:\\Windows\\Fonts\\simhei.ttf",
+        "C:\\Windows\\Fonts\\simsun.ttc",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "cjk".into(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            // 雅黑放链首：拉丁/数字/标点同走雅黑，避免「中文雅黑 + 拉丁
+            // Ubuntu-Light」双字体混排（实测观感字体不一致实录）。缺的字
+            // 形（emoji 等）落到后续内置字体照常兜底。
+            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                fam.insert(0, "cjk".into());
+            }
+            if let Some(fam) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                fam.insert(0, "cjk".into());
+            }
+            ctx.set_fonts(fonts);
+            return;
+        }
     }
 }
 

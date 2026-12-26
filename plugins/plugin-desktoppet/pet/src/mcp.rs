@@ -3,7 +3,8 @@
 //!
 //! 端点：`POST /mcp`（JSON-RPC 2.0）    健康检查：`GET /`
 //! 鉴权：若设置了环境变量 `DESKTOP_PET_TOKEN`，则要求 `Authorization: Bearer <token>`。
-//! 默认监听 `0.0.0.0:8808`，可用 `--mcp <addr>` / `pet_start('{"mcp":"host:port"}')` / 环境变量覆盖。
+//! 默认监听 `0.0.0.0:8808`，可用 `pet_start('{"mcp":"host:port"}')` / 环境变量
+//! `DESKTOP_PET_MCP` 覆盖（`off` 关闭）。独立 exe 的 `--mcp` 旗标已随 B3 退役。
 
 use serde_json::{json, Value};
 use std::sync::mpsc::Sender;
@@ -49,7 +50,8 @@ pub fn spawn(addr: &str, lines: Sender<LineReq>, shared: Arc<Mutex<Shared>>) {
             }
             let server = Arc::new(server.expect("绑定循环已保证成功"));
             eprintln!("[mcp] MCP Server: http://{addr}/mcp");
-            // 端口落盘（同 desktop-pet.port 惯例）：Agent/脚本可发现被覆盖的端口
+            // MCP 端口独立落盘惯例（行协议时代的 desktop-pet.port 端口文件
+            // 已随 B3 退役；本落盘只服务 MCP 面发现被覆盖的端口）
             if let Some(port) = addr.rsplit(':').next().and_then(|p| p.parse::<u16>().ok()) {
                 let path = std::env::temp_dir().join("desktop-pet.mcp.port");
                 let _ = std::fs::write(&path, port.to_string());

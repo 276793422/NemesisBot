@@ -131,17 +131,6 @@ fn apply_config_key_scheme_rejects_non_integer() {
 }
 
 #[test]
-fn apply_config_key_console_hotkey_rejects_non_string() {
-    let mut s = crate::server::Shared::default();
-    let hk0 = s.console_hotkey.clone();
-    assert_eq!(
-        apply_config_key(&mut s, "console_hotkey", &json!(123)),
-        ConfigSetVerdict::BadValue("需要热键字符串")
-    );
-    assert_eq!(s.console_hotkey, hk0, "坏值不许改热键");
-}
-
-#[test]
 fn apply_config_key_roam_area_strict_elements() {
     let mut s = crate::server::Shared::default();
     // 数组元素非数字 → 拒绝
@@ -282,53 +271,4 @@ fn apply_config_key_roam_area_accepts_finite_values() {
         ConfigSetVerdict::Applied
     );
     assert_eq!(s.roam_area, None);
-}
-
-/// BUG-20261224-018 回归锁：热键必须带至少一个修饰键——裸键（"P"/"F5"）
-/// 注册成全局热键后会在桌宠运行期间把该按键整个吞掉（系统级），用户打字
-/// 丢键且难排查。parse_hotkey 对 mods==0 一律 None。
-#[test]
-fn parse_hotkey_requires_modifier() {
-    // winapi MOD_CONTROL=0x2 / MOD_ALT=0x1；'P'=0x50
-    assert_eq!(
-        parse_hotkey("Ctrl+Alt+P"),
-        Some((0x0002 | 0x0001, 'P' as u32)),
-        "带修饰键的合法热键不受影响"
-    );
-    assert_eq!(
-        parse_hotkey("Shift+F5"),
-        Some((0x0004, 0x74)),
-        "F5=VK_F5 0x74"
-    );
-    for bare in ["P", "p", "F5", "f12", "0"] {
-        assert_eq!(
-            parse_hotkey(bare),
-            None,
-            "裸键必须拒绝（系统级吞键）：{bare}"
-        );
-    }
-    // 既有形态保持
-    assert_eq!(parse_hotkey(""), None);
-    assert_eq!(parse_hotkey("Ctrl"), None);
-    assert_eq!(parse_hotkey("Ctrl+"), None);
-    assert_eq!(parse_hotkey("Ctrl+坏键"), None);
-}
-
-/// config_set("console_hotkey") 收到裸键：状态保持 + 提示（Applied 承载
-/// 提示语义既有拍板），不落无修饰键热键。
-#[test]
-fn apply_config_key_console_hotkey_rejects_bare_key() {
-    let mut s = crate::server::Shared::default();
-    assert_eq!(
-        apply_config_key(&mut s, "console_hotkey", &json!("P")),
-        ConfigSetVerdict::Applied,
-        "拒绝走提示语义（BUG-20261224-006 拍板：Applied+toast）"
-    );
-    assert_eq!(s.console_hotkey, "Ctrl+Alt+P", "裸键不许改热键");
-    assert!(s.toast.is_some(), "必须给用户提示");
-    assert_eq!(
-        apply_config_key(&mut s, "console_hotkey", &json!("Ctrl+Shift+P")),
-        ConfigSetVerdict::Applied
-    );
-    assert_eq!(s.console_hotkey, "Ctrl+Shift+P");
 }

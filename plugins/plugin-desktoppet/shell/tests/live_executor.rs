@@ -1,30 +1,34 @@
-//! 活体执行体集成测试：真实壳 DLL + 真实 nemesisbot.exe（pet 形态宿主），
-//! 全链监督（装载待机→面板唤出→握手→工具→关闭→重拉→急停→停机租约释放；
-//! 2026-12-25 单 dll 融合 + 待机初态契约对齐）。
+//! 活体执行体集成测试（B3 统一通道反连形态，窄化）：真实壳 DLL + 真实
+//! nemesisbot.exe（pet 形态宿主），验证「反连枢纽缺席时诚实失败」全链：
+//! 装载待机 → 面板唤出（launch 受理）→ 真执行体拉起 → 桥缺席探测不可达 →
+//! 握手超时记账失败（last_error 含「没有上线」）→ backoff/gave_up →
+//! 停机 → 执行体自退（首连看门狗）。
 //!
-//! 运行条件：`NEMESIS_DESKTOPPET_LIVE=1`（会真在桌面弹出桌宠窗口）+ 主仓
+//! B3 后的完整快乐链（反连在线 → running → query/act → quit → 重拉 →
+//! 急停）需要真 gateway 装配（宿主桥 v5 `request_consumer` 槽指向真
+//! pet_hub），由活体八景驱动脚本在真 gateway 进程内承接；测试宿主给不出
+//! 真 hub，模拟 hub 只会测到替身自己的行为——不再进 cargo 集成测试。
+//!
+//! 运行条件：`NEMESIS_DESKTOPPET_LIVE=1`（会真在桌面短暂弹出桌宠窗口——
+//! 无反连时 pet 侧 15s 首连看门狗自退）+ 主仓
 //! `target/{debug,release}/nemesisbot.exe` 已构建（本测试不递归构建主仓，
-//! 缺席诚实跳过），未设时诚实跳过。无交互桌面（会话不可交互）时按
-//! phase=unavailable 诚实跳过。
+//! 缺席诚实跳过）。无交互桌面（会话不可交互）按 phase=unavailable 诚实跳过。
 //!
-//! 2026-12-21 进程形态重构对齐：执行体从 desktop-pet.exe 换成 nemesisbot.exe
-//! （`--pet-check` / `--managed` 语义由 nemesisbot 宿主承载）；pet 进程是
-//! 完整 gateway，会取 `<NEMESISBOT_HOME>/.gateway.lock`——测试注入私有
-//! pet home（`NEMESIS_DESKTOPPET_HOME` → tmp），绝不碰用户真实 pet home。
+//! B3 pet 形态：不读 config、不建 workspace、不监听端口——无需注入
+//! `NEMESISBOT_HOME`（历史注入已随行协议退役）。测试宿主 vtable 的
+//! `request_consumer=None` → 反连枢纽缺席 = 壳侧握手探测恒不可达 +
+//! pet 侧租约永不授予（首连看门狗自退），两路收敛到「没有上线」。
 
 #![cfg(windows)]
 
 mod common;
 
 use common::{PluginDll, TempDir, ensure_dll, wait_until};
-use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const LIVE_ENV: &str = "NEMESIS_DESKTOPPET_LIVE";
-const PORT_FILE_ENV: &str = "NEMESIS_DESKTOPPET_PORT_FILE";
 const EXE_OVERRIDE_ENV: &str = "NEMESIS_DESKTOPPET_EXE";
-const PET_HOME_OVERRIDE_ENV: &str = "NEMESIS_DESKTOPPET_HOME";
 
 fn live_enabled() -> bool {
     std::env::var(LIVE_ENV).ok().as_deref() == Some("1")
@@ -68,13 +72,54 @@ fn status_json(dll: &PluginDll) -> serde_json::Value {
     serde_json::from_str(&s).expect("status JSON 解析")
 }
 
-fn port_open(port: u16) -> bool {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok()
+/// 预热 SAC + 能力自检：`--pet-check` 应打印能力声明行后立刻退出。Windows
+/// SAC 对本地新编译 exe 的拦截是瞬时的（重试即放行）——连试 3 次，全败 =
+/// 环境问题，诚实跳过（预检兼容性本身有单测，不在这里重复钉）。
+fn warm_and_check(exe: &Path) -> bool {
+    for attempt in 1..=3 {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--pet-check");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        match cmd.output() {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if stdout
+                    .lines()
+                    .any(|l| l.trim().starts_with("desktop-pet caps managed=1"))
+                {
+                    return true;
+                }
+                eprintln!(
+                    "warm_and_check 第 {attempt} 次：无能力声明（stdout={:?} stderr={:?}）",
+                    stdout.trim(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Err(e) => eprintln!("warm_and_check 第 {attempt} 次：拉起失败：{e}"),
+        }
+        std::thread::sleep(Duration::from_millis(800));
+    }
+    false
 }
 
-/// 失败现场：壳日志尾部 + status 关键字段（e2e 失败信息必须自带现场，
-/// 不允许盲猜重跑）。
+/// 执行体已退出（进程不再映射 exe → 文件可删）。运行中的映像没有
+/// FILE_SHARE_DELETE，删除必撞 sharing violation——删除成功/文件已消失 =
+/// 全部 pet 进程已退。
+fn exe_unlocked(exe: &Path) -> bool {
+    match std::fs::remove_file(exe) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// 失败现场：壳日志尾部 + status 关键字段 + 执行体 stderr（每次拉起截断）。
+/// 拉起即退类失败的根因通常只在 stderr。
 fn dump_live_failure(dll: &PluginDll, stage: &str) {
     eprintln!("—— 失败现场（{stage}）——");
     let logs = common::CAPTURED_LOG.lock().expect("日志捕获锁");
@@ -86,8 +131,6 @@ fn dump_live_failure(dll: &PluginDll, stage: &str) {
     if let Some(s) = dll.status() {
         eprintln!("[status] {s}");
     }
-    // 执行体 stderr（每次拉起截断；测试宿主数据目录下）。拉起即退类失败
-    // 的根因通常只在这里。
     if let Ok(err) = std::fs::read_to_string("C:\\desktoppet-it-data\\executor.err.log") {
         let tail: Vec<&str> = err.lines().rev().take(20).collect();
         for line in tail.iter().rev() {
@@ -97,35 +140,27 @@ fn dump_live_failure(dll: &PluginDll, stage: &str) {
 }
 
 /// 兜底清场：测试 panic/失败时也要停掉监督租约，不让桌宠在桌面上滞留。
+/// 残留 pet 会由其自身首连看门狗（15s）自退，这里只保证壳侧停机。
 struct LiveGuard {
     dll_path: PathBuf,
-    port_file: PathBuf,
     finished: bool,
 }
 
 impl Drop for LiveGuard {
     fn drop(&mut self) {
-        unsafe { std::env::remove_var(PORT_FILE_ENV) };
         unsafe { std::env::remove_var(EXE_OVERRIDE_ENV) };
-        unsafe { std::env::remove_var(PET_HOME_OVERRIDE_ENV) };
         if self.finished {
             return;
         }
         if let Some(dll) = PluginDll::try_load(&self.dll_path) {
             dll.np_stop();
             dll.np_shutdown();
-            // 给桌宠一点自退时间（租约释放后约 1.5s）。
-            let _ = wait_until(Duration::from_secs(8), Duration::from_millis(300), || {
-                std::fs::read_to_string(&self.port_file)
-                    .map(|c| c.trim().is_empty())
-                    .unwrap_or(true)
-            });
         }
     }
 }
 
 #[test]
-fn live_full_chain_with_real_pet() {
+fn live_launch_without_hub_fails_honestly() {
     if !live_enabled() {
         // 诚实跳过：活体测试需要显式点名（会真弹桌宠窗口）。
         return;
@@ -133,7 +168,7 @@ fn live_full_chain_with_real_pet() {
 
     let Some(exe_src) = host_exe() else {
         eprintln!(
-            "SKIP live_full_chain_with_real_pet：主仓 nemesisbot.exe 未构建（target/{{debug,release}}）"
+            "SKIP live_launch_without_hub_fails_honestly：主仓 nemesisbot.exe 未构建（target/{{debug,release}}）"
         );
         return;
     };
@@ -147,8 +182,7 @@ fn live_full_chain_with_real_pet() {
     std::fs::copy(&exe_src, &exe_path).expect("拷贝执行体（宿主 nemesisbot.exe）");
     // pet 进程 LoadLibrary plugin_desktoppet.dll——单 dll 融合（2026-12-25）
     // 后 pet 宿主消费与 gateway 装载是同一文件，私有部署 = 壳 dll 再拷一份
-    // 进 plugins/ 子目录（候选序 exe 旁 plugins/）。此前双 dll 时代拷的是
-    // pet crate 独立 cdylib desktop_pet.dll，该产物已退役。
+    // 进 plugins/ 子目录（候选序 exe 旁 plugins/）。
     let plugins_dir = tmp.path().join("plugins");
     std::fs::create_dir_all(&plugins_dir).expect("创建私有 plugins 目录");
     std::fs::copy(&dll_src, plugins_dir.join("plugin_desktoppet.dll"))
@@ -156,33 +190,29 @@ fn live_full_chain_with_real_pet() {
 
     // 测试宿主的插件数据目录（executor.err.log 落点）——宿主不创建，壳
     // File::create 失败会把执行体 stderr 丢掉，失败现场就只剩 exit code。
-    // 活体测试要抓 stderr，先建好目录。
     let data_dir = std::path::Path::new("C:\\desktoppet-it-data");
     let _ = std::fs::create_dir_all(data_dir);
 
-    let port_file = tmp.path().join("pet.port");
-    let pet_home = tmp.path().join("pet-home");
-    std::fs::create_dir_all(&pet_home).expect("创建私有 pet home");
+    if !warm_and_check(&exe_path) {
+        eprintln!(
+            "SKIP live_launch_without_hub_fails_honestly：执行体 --pet-check 三次未给出能力声明（SAC/陈旧 exe）"
+        );
+        return;
+    }
+
     unsafe { std::env::set_var(EXE_OVERRIDE_ENV, &exe_path) };
-    unsafe {
-        std::env::set_var(PORT_FILE_ENV, &port_file);
-    }
-    unsafe {
-        std::env::set_var(PET_HOME_OVERRIDE_ENV, &pet_home);
-    }
 
     let dll = PluginDll::load(&dll_path);
     let mut guard = LiveGuard {
         dll_path: dll_path.clone(),
-        port_file: port_file.clone(),
         finished: false,
     };
 
     assert_eq!(dll.np_init(&common::test_host()), 0);
     assert_eq!(dll.np_start(), 0, "监督器启动");
 
-    // —— 全链零：装载 ≠ 拉起（2026-12-25 待机初态拍板）。私有部署无壳配置
-    // 目录 → auto_start 缺省 false → 进 Standby，不探测不拉起。 ——
+    // —— 全链零：装载 ≠ 拉起（待机初态契约）。测试宿主没给自有配置目录 →
+    // 壳配置缺席 → auto_start 缺省 false → 进 Standby，不探测不拉起。 ——
     let ok0 = wait_until(Duration::from_secs(3), Duration::from_millis(200), || {
         phase_of(&dll) == "standby"
     });
@@ -191,126 +221,78 @@ fn live_full_chain_with_real_pet() {
     assert_eq!(st0["auto_start"], false, "无配置目录 = 缺省不自动拉起");
     assert_eq!(st0["pid"], serde_json::Value::Null, "待机期无桌宠进程");
 
-    // —— 全链一：面板唤出（launch）→ running（真实 precheck+launch+握手）——
-    // 单 dll 融合验收点：pet 宿主 LoadLibrary 同一 plugin_desktoppet.dll。
+    // —— 全链一：面板唤出（launch）→ 反连枢纽缺席的诚实失败。 ——
+    // launch 工具会等确定结局（至多 tool_start_wait=15s）：本场景握手必超时
+    // （~10s）记账失败 #1，deadline 到时回「已受理」+ last_error。
     let launch_res: serde_json::Value =
         serde_json::from_str(&dll.tool_execute("launch", "null", r#"{"source":"ui-direct"}"#))
             .expect("launch 结果 JSON");
-    assert_eq!(launch_res["is_error"], false, "面板唤出放行");
-    let ok = wait_until(Duration::from_secs(45), Duration::from_millis(500), || {
-        phase_of(&dll) == "running"
+    if launch_res["is_error"] == true {
+        let msg = launch_res["content"].as_str().unwrap_or_default();
+        if msg.contains("可交互") {
+            eprintln!(
+                "SKIP live_launch_without_hub_fails_honestly：会话不可交互（phase=unavailable）"
+            );
+            dll.np_stop();
+            dll.np_shutdown();
+            guard.finished = true;
+            return;
+        }
+        dump_live_failure(&dll, "全链一：launch 被拒");
+        panic!("launch 不应被拒（反连缺席场景预期是受理后退避）：{msg}");
+    }
+
+    // 记账失败必须落在状态上：consecutive_failures ≥ 1 + last_error 含
+    // 「没有上线」+ 阶段 ∈ {backoff, gave_up}（时序决定落在哪一档）。
+    let ok1 = wait_until(Duration::from_secs(20), Duration::from_millis(300), || {
+        status_json(&dll)["consecutive_failures"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
     });
-    let phase_now = phase_of(&dll);
-    if !ok && phase_now == "unavailable" {
-        // 无交互桌面（服务会话）——诚实跳过。
-        eprintln!("SKIP live_full_chain_with_real_pet：会话不可交互（phase=unavailable）");
-        dll.np_stop();
-        dll.np_shutdown();
-        guard.finished = true;
-        return;
+    if !ok1 {
+        dump_live_failure(&dll, "全链一：失败未记账");
     }
-    if !ok {
-        dump_live_failure(&dll, "全链一：拉起到 running");
-    }
-    assert!(ok, "45s 内未到 running（当前 phase={phase_now}）");
-
-    let st = status_json(&dll);
-    let pid = st["pid"].as_u64().expect("pid 在场");
-    assert!(pid > 0, "真实进程 pid");
-    assert_eq!(st["managed"], true, "托管拉起");
-    let port = st["port"].as_u64().expect("端口在场") as u16;
-    assert!(port > 0);
-    let pet_version = st["pet_version"].as_str().unwrap_or_default().to_string();
-    assert!(!pet_version.is_empty(), "握手拿到桌宠版本");
-    assert!(port_open(port), "桌宠端口在听");
-
-    // —— 全链二：工具三连（query state / query list / act say）。 ——
-    let ctx = r#"{"source":"agent"}"#;
-    let state_res: serde_json::Value =
-        serde_json::from_str(&dll.tool_execute("query", r#"{"query":"state"}"#, ctx))
-            .expect("query 结果 JSON");
-    assert_eq!(state_res["is_error"], false, "query state 成功");
-    let state_payload: serde_json::Value =
-        serde_json::from_str(state_res["content"].as_str().expect("content")).expect("载荷 JSON");
-    assert_eq!(state_payload["ok"], true, "桌宠 state 应答 ok");
-
-    let list_res: serde_json::Value =
-        serde_json::from_str(&dll.tool_execute("query", r#"{"query":"list_actions"}"#, ctx))
-            .expect("query list 结果 JSON");
-    assert_eq!(list_res["is_error"], false);
-
-    let say_res: serde_json::Value = serde_json::from_str(&dll.tool_execute(
-        "act",
-        r#"{"action":"say","text":"插件壳活体测试"}"#,
-        ctx,
-    ))
-    .expect("act 结果 JSON");
-    assert_eq!(say_res["is_error"], false, "act say 成功");
-
-    // —— 全链三：quit（UI 源）→ user_stopped → 端口消失。 ——
-    let quit_res: serde_json::Value =
-        serde_json::from_str(&dll.tool_execute("quit", "null", r#"{"source":"ui-direct"}"#))
-            .expect("quit 结果 JSON");
-    assert_eq!(quit_res["is_error"], false, "quit（UI 源）放行");
+    assert!(ok1, "20s 内应见到第一次拉起失败记账");
+    let st1 = status_json(&dll);
+    let last_error = st1["last_error"].as_str().unwrap_or_default().to_string();
     assert!(
-        wait_until(Duration::from_secs(15), Duration::from_millis(300), || {
-            phase_of(&dll) == "user_stopped"
-        }),
-        "quit 后应入 user_stopped（当前 {}）",
-        phase_of(&dll)
+        last_error.contains("没有上线"),
+        "last_error 应含「没有上线」：{last_error}"
     );
+    let phase1 = phase_of(&dll);
     assert!(
-        wait_until(Duration::from_secs(8), Duration::from_millis(300), || {
-            !port_open(port)
-        }),
-        "桌宠退出后端口应关闭"
+        phase1 == "backoff" || phase1 == "gave_up",
+        "失败后应处退避/熔断（当前 {phase1}，last_error={last_error}）"
     );
 
-    // —— 全链四：launch（UI 源）→ 重新 running（监督者换装新进程）。 ——
-    let launch_res: serde_json::Value =
-        serde_json::from_str(&dll.tool_execute("launch", "null", r#"{"source":"ui-direct"}"#))
-            .expect("launch 结果 JSON");
-    assert_eq!(launch_res["is_error"], false, "launch（UI 源）放行");
-    let ok4 = wait_until(Duration::from_secs(45), Duration::from_millis(500), || {
-        phase_of(&dll) == "running"
-    });
-    if !ok4 {
-        dump_live_failure(&dll, "全链四：launch 重拉");
-    }
-    assert!(ok4, "launch 后应回 running（当前 {}）", phase_of(&dll));
-    let st2 = status_json(&dll);
-    let pid2 = st2["pid"].as_u64().expect("pid 在场");
-    assert_ne!(pid2, pid, "重拉后是新进程");
-    let port2 = st2["port"].as_u64().expect("端口在场") as u16;
-    assert!(port_open(port2));
-
-    // —— 全链五：急停冻结工具面，桌宠进程保持在场（auto_stop 只停自主）。 ——
-    assert_eq!(dll.emergency_stop(1), 0);
-    let frozen_res: serde_json::Value =
-        serde_json::from_str(&dll.tool_execute("query", r#"{"query":"state"}"#, ctx))
-            .expect("冻结期 query 结果 JSON");
-    assert_eq!(frozen_res["is_error"], true);
-    let frozen_msg = frozen_res["content"].as_str().expect("content");
-    assert!(
-        frozen_msg.contains("急停"),
-        "冻结文案必点急停：{frozen_msg}"
-    );
-    assert!(port_open(port2), "急停期间桌宠进程保持在场");
-    assert_eq!(dll.emergency_stop(0), 0);
-
-    // —— 全链六：np_stop 释放租约 → 桌宠自退 → 端口关闭。 ——
+    // —— 全链二：np_stop 停机（不再自动重拉）→ stopped。 ——
     assert_eq!(dll.np_stop(), 0);
     assert!(
-        wait_until(Duration::from_secs(12), Duration::from_millis(300), || {
-            !port_open(port2)
+        wait_until(Duration::from_secs(5), Duration::from_millis(200), || {
+            phase_of(&dll) == "stopped"
         }),
-        "租约释放后桌宠应自退（当前 {}）",
+        "np_stop 后应进 stopped（当前 {}）",
         phase_of(&dll)
     );
-    let stopped: serde_json::Value =
-        serde_json::from_str(&dll.status().expect("status")).expect("status JSON");
-    assert_eq!(stopped["phase"], "stopped");
-
     assert_eq!(dll.np_shutdown(), 0);
+
+    // —— 全链三：执行体自退（首连看门狗 15s；可能有一只在停机前刚拉起的
+    // 重试，同样自退）——等 exe 文件解锁（≤30s 盖住两只的看门狗窗口）。 ——
+    let exited = wait_until(Duration::from_secs(30), Duration::from_millis(500), || {
+        exe_unlocked(&exe_path)
+    });
+    if !exited {
+        eprintln!(
+            "残留桌宠进程可能在场（exe 仍被映射）：{}——请按核验过的 PID 清理",
+            exe_path.display()
+        );
+        dump_live_failure(&dll, "全链三：执行体未自退");
+    }
+    assert!(
+        exited,
+        "30s 内执行体应自退（首连看门狗 15s × 至多两只在途）"
+    );
+
     guard.finished = true;
 }

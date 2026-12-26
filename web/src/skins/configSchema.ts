@@ -224,7 +224,6 @@ const CHANNEL_FIELDS: Record<string, Omit<SchemaField, 'key' | 'default'>> = {
   client_id: { label: 'Client ID', type: 'string' },
   client_secret: { label: 'Client Secret', type: 'string', secret: true },
   persona_dir: { label: '人格目录', type: 'string' },
-  port_file: { label: '端口文件', type: 'string' },
 }
 
 /** 页标题（pageId → 中文标题；pageId = config 顶层段名）。 */

@@ -64,9 +64,14 @@ pub const FROZEN_MESSAGE: &str = "急停中：桌宠工具已冻结（释放急�
 /// 引擎挂起时 `act` 的回包注记
 const PENDING_NOTE: &str = "桌宠的引擎暂时没有处理这条指令（常见原因：锁屏或睡眠挂起）。指令已经送到桌宠，正常情况下恢复后会执行；一直没反应说明桌宠卡住了。";
 
-/// 引擎挂起时 `quit` 的回包注记
-const PENDING_QUIT_NOTE: &str =
-    "关闭指令已经送到，桌宠的引擎暂时没有处理（可能锁屏或睡眠挂起）——恢复后会执行。";
+/// quit 干净落地的回包注记（自行退出 / 事件已到）
+const QUIT_OK_NOTE: &str = "已关闭桌宠（不会自动重新拉起；要再打开在面板点「唤出」）";
+
+/// quit 超时强杀路径的基础注记
+const QUIT_KILLED_NOTE: &str = "已按用户关闭记账并强制结束挂起的桌宠（不会自动重新拉起）";
+
+/// 强杀落地等待的兜底上限（强杀本体核验 + 收尸最多 2 秒，留余量）
+const QUIT_KILL_REAP: Duration = Duration::from_secs(3);
 
 /// 工具轮询步长
 const POLL_STEP: Duration = Duration::from_millis(100);
@@ -314,21 +319,84 @@ fn act(rt: &Runtime, args: &Value) -> Result<Value, String> {
     }
 }
 
-/// `quit`：关闭桌宠（之后不自动重拉；pet 退出前广播的 quit 事件不带
-/// reason，监督线程据此记「用户关闭」）
+/// `quit`：关闭桌宠（之后不自动重拉）。
+///
+/// 送达不算完成——送达成功立刻开「在途观察窗口」（`notify_quit_inflight`：
+/// 监督线程此后把桌宠的退出——子进程退出码 0 / 反连链路断开——按「用户
+/// 关闭」记账，不走崩溃重拉），然后等阶段切到 `UserStopped`（等
+/// `quit_kill_wait`）；桌宠挂起（锁屏 / 睡眠，引擎不处理指令）时超时，
+/// 请求监督线程按「用户关闭」记账后核验强杀（见
+/// [`crate::runtime`]），再等强杀落地。全程有界，结果如实回。
 fn quit(rt: &Runtime) -> Result<Value, String> {
-    match send(rt, QUIT_LINE)? {
-        Outcome::Done(reply, phase) => {
-            let mut result = accepted(reply, phase);
-            result["note"] = json!("已关闭桌宠（不会自动重新拉起；要再打开在面板点「唤出」）");
-            Ok(result)
+    let (reply, phase, pending) = match send(rt, QUIT_LINE)? {
+        Outcome::Done(reply, phase) => (Some(reply), phase, false),
+        Outcome::Pending(phase) => (None, phase, true),
+    };
+    // 送达即开「在途观察窗口」：桌宠随后的退出由监督线程按「用户关闭」
+    // 记账。false = 监督线程已停（quit 链路本就断了，窗口无从谈起）
+    let _ = rt.notify_quit_inflight();
+    let timing = rt.timing();
+    let deadline = Instant::now() + timing.quit_kill_wait;
+    while Instant::now() < deadline {
+        if rt.snapshot().phase == Phase::UserStopped {
+            let mut result = match reply {
+                Some(reply) => accepted(reply, phase),
+                None => json!({ "ok": true, "pending": true, "phase": phase }),
+            };
+            result["note"] = json!(QUIT_OK_NOTE);
+            return Ok(result);
         }
-        Outcome::Pending(phase) => Ok(json!({
+        std::thread::sleep(POLL_STEP);
+    }
+    // base 取在请求前：此后新落的注记（at >= base_at）才是本请求的结局
+    let base_at = Instant::now();
+    // 超时兜底：请求监督线程核验强杀。false = 监督线程已停（兜底不可用）
+    if !rt.request_user_quit() {
+        return Ok(json!({
             "ok": true,
-            "pending": true,
-            "phase": phase,
-            "note": PENDING_QUIT_NOTE,
-        })),
+            "phase": rt.snapshot().phase,
+            "note": "关闭指令已送达，桌宠还没退出；兜底强杀不可用（桌宠插件监督线程已停）——若它自行恢复会照常接管。",
+        }));
+    }
+    // 等强杀落地：结局按注记时间戳识别。recent 是「最新在前」的追加环形
+    // 表（cap 12 截尾，at 是落笔时刻）——按计数差切会在截尾下失真，按
+    // recent[0] 判断会被并发的「已接管桌宠」插队；强杀只有三种结局注记
+    //（成功 / 失败 / 没有进程号），三文本互斥，扫 base 之后的注记段找命中
+    let reap_deadline = Instant::now() + QUIT_KILL_REAP;
+    let mut result = json!({ "ok": true, "phase": phase });
+    if pending {
+        result["pending"] = json!(true);
+    }
+    loop {
+        let outcome = rt
+            .snapshot()
+            .recent
+            .iter()
+            .take_while(|entry| entry.at >= base_at)
+            .map(|entry| entry.text.clone())
+            .find(|text| {
+                text.contains("已强制结束进程")
+                    || text.contains("强制结束桌宠失败")
+                    || text.contains("进程号未知")
+            });
+        if let Some(text) = outcome {
+            let note = if text.contains("已强制结束进程") {
+                format!("{QUIT_KILLED_NOTE}（{text}）")
+            } else if text.contains("进程号未知") {
+                format!("{QUIT_KILLED_NOTE}——但{text}。")
+            } else {
+                format!("{QUIT_KILLED_NOTE}——但{text}")
+            };
+            result["note"] = json!(note);
+            return Ok(result);
+        }
+        if Instant::now() >= reap_deadline {
+            result["note"] = json!(format!(
+                "{QUIT_KILLED_NOTE}——强杀结果还没回报（监督线程正忙）；若它自行恢复会照常接管。"
+            ));
+            return Ok(result);
+        }
+        std::thread::sleep(POLL_STEP);
     }
 }
 
@@ -414,7 +482,9 @@ enum Outcome {
     Pending(Phase),
 }
 
-/// 把一行命令发给桌宠：阶段裁决 →（必要时）等启动 → 短连接直发。
+/// 把一行命令发给桌宠：阶段裁决 →（必要时）等启动 → 经宿主统一通道投递
+/// （B2 起：`request_consumer` vtable 槽进 gateway 的消费方反连枢纽；不再
+/// 直连 pet 行协议 TCP）。
 ///
 /// 连不上「在场的桌宠」时踢监督线程复查（它可能要到下一个保活周期才
 /// 发现连接已死），并如实回错误。
@@ -447,13 +517,13 @@ fn send(rt: &Runtime, line: &str) -> Result<Outcome, String> {
             }
         }
     };
-    let Some(port) = snapshot.port else {
-        return Err(policy::refused_reason(
-            snapshot.phase,
-            snapshot.last_error.as_deref(),
-        ));
+    // 桥不可用（宿主未接线 / 参数面错误）与「连不上桌宠」同源处置：
+    // 如实报错并踢监督线程复查。路由名固定在 request_pet 内（注册名纪律）
+    let reply = match crate::host_bridge::request_pet(line, timing.command_timeout) {
+        Ok(reply) => reply,
+        Err(why) => Reply::Unreachable(why),
     };
-    match protocol::request(port, line, timing.command_timeout) {
+    match reply {
         Reply::Ok(reply) => Ok(Outcome::Done(reply, snapshot.phase)),
         Reply::Timeout => Ok(Outcome::Pending(snapshot.phase)),
         Reply::Err(reply) => Err(rejection(&reply)),

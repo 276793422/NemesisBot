@@ -1,34 +1,65 @@
 //! 监督线程：桌宠的接管 / 拉起 / 丢失重拉 / 停机。
 //!
 //! 纪律：
-//! - **壳不结束任何桌宠进程**——用户关闭桌宠记为 `UserStopped`，不重拉；
-//!   关闭之后、退出之前的那一小会儿里它还回握手，也不重新接管（见
-//!   [`ClosedPet`]）；
+//! - **壳不主动结束任何桌宠进程**（唯一例外：用户显式 quit 超时后的兜底
+//!   核验强杀 `user_quit_kill`）——用户关闭桌宠记为 `UserStopped`，不重拉；
+//!   关闭之后、退出之前的那一小会儿里它还在场，也不重新接管（见
+//!   `closed_pid` 闩锁与 quit 在途窗口）；
 //! - 只在探测为「不在场」时才拉起；挂起态（锁屏 / 睡眠）= 接管后等它醒；
 //! - 丢失 / 拉起失败后先「等后继」：执行体的 panic 兜底会 spawn 后继再
 //!   自退，壳手里的子进程退出 ≠ 桌宠死亡，直接重拉会留下双实例；
-//! - 停机只断开监督者连接、不发 quit——托管桌宠靠租约归零自退，独立
-//!   形态的桌宠原样留着。
+//! - 停机不发 quit——托管桌宠的寿命由 pet 侧监督者租约裁决，租约挂统一
+//!   通道反连：gateway 停机时 WS 面关闭 → 租约归零自退；独立形态的桌宠
+//!   原样留着。
+//!
+//! B3 起「在场」的判定与观察全部走宿主桥（host_bridge）→ 统一通道反连：
+//! 探测/轮询 = 发 state 查询，丢失 = 查询不可达（hub 链路断）或本壳拉起的
+//! 子进程退出（退出码分类）。链路断而子进程还活 = 链路观察模式（不重拉，
+//! 看退出或恢复——防双实例）；接管形态（无句柄）链路断 = 按用户关闭保守
+//! 记账。旧形态（本机 TCP 端口文件握手、SupervisorConn 状态/事件连接、
+//! quit 事件监听）已退役。
 //!
 //! 状态在监督线程里单写（`Supervisor.core`），经 `Arc<Mutex<Snapshot>>`
 //! 发布给工具面 / 状态查询；控制命令经 mpsc 通道进入线程。
 
-use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::executor::{ExecutorControl, Launched, Locate, Precheck, PrecheckCache};
+use crate::host_bridge;
 use crate::logging;
-use crate::platform::interactive_session;
+use crate::platform::{self, interactive_session};
 use crate::policy::{self, Phase, Timing};
-use crate::protocol::{self, PetInfo, Probe, SupervisorConn};
+use crate::protocol::{self, PetInfo};
 
 /// 面板「最近动态」保留条数
 pub const RECENT_CAP: usize = 12;
+
+/// 强杀实现的注入缝：生产 = 平台的「核验映像名后强杀」（[`platform::terminate_pid_verified`]）；
+/// 测试注入替身——假桌宠的 pid 是编造的（5000+n），绝不允许测试路径碰到
+/// 本机真实进程。包一层共享 `RwLock`：监督线程拿到的不是启动时的克隆，
+/// 注入在台子跑起来之后也热生效。
+pub type KillFn = Arc<dyn Fn(u32, &str) -> Result<(), String> + Send + Sync>;
+
+fn default_kill() -> Arc<RwLock<KillFn>> {
+    Arc::new(RwLock::new(Arc::new(|pid: u32, image: &str| {
+        platform::terminate_pid_verified(pid, image)
+    })))
+}
+
+/// 状态查询的唯一实现：宿主桥 → 统一通道反连发 state 查询（桥缺席 =
+/// 不可达）。测试在宿主桥 FFI 层注入替身（见 testutil 的 `FakePet`）——
+/// 不设查询级注入缝，查询面只有一条真相链路，测试与生产同路。
+fn state_query(timeout: Duration) -> protocol::Reply {
+    match host_bridge::request_pet(protocol::STATE_LINE, timeout) {
+        Ok(reply) => reply,
+        Err(why) => protocol::Reply::Unreachable(why),
+    }
+}
 
 /// 「最近动态」的一行
 #[derive(Debug, Clone)]
@@ -46,20 +77,20 @@ pub struct Snapshot {
     /// 桌宠自报的形态（true = 托管）
     pub managed: Option<bool>,
     pub pet_version: Option<String>,
-    pub port: Option<u16>,
     /// 丢失后重新接管的次数
     pub restarts: u32,
     pub consecutive_failures: u32,
     pub last_error: Option<String>,
-    /// 桌宠最近一个事件（动作 / 呼出控制台）
-    pub last_event: Option<String>,
     /// 最近动态（最新在前，至多 [`RECENT_CAP`] 条）
     pub recent: Vec<RecentEntry>,
     /// 受理过的面板唤出请求累计数（工具面据此判断「这次唤出已被处理」）
     pub relaunches: u64,
-    /// 以失败收场的拉起尝试累计数（找不到执行体 / 不兼容 / 没等到端口 /
+    /// 以失败收场的拉起尝试累计数（找不到执行体 / 不兼容 / 没等到上线 /
     /// 启动即退——工具面据此判断「这次唤出又失败了」）
     pub failed_attempts: u64,
+    /// quit 超时兜底的强杀尝试累计数（工具面据此判断「这次强杀已落地」；
+    /// 结果成败看 recent 首条）
+    pub forced_kills: u32,
 }
 
 impl Snapshot {
@@ -94,21 +125,19 @@ impl Snapshot {
         pid: None,
         managed: None,
         pet_version: None,
-        port: None,
         restarts: 0,
         consecutive_failures: 0,
         last_error: None,
-        last_event: None,
         recent: Vec::new(),
         relaunches: 0,
         failed_attempts: 0,
+        forced_kills: 0,
     };
 
     fn clear_identity(&mut self) {
         self.pid = None;
         self.managed = None;
         self.pet_version = None;
-        self.port = None;
     }
 
     /// `np_status` 的载荷（扁平 JSON + 急停位）
@@ -129,11 +158,9 @@ impl Snapshot {
             "pid": self.pid,
             "managed": self.managed,
             "pet_version": self.pet_version,
-            "port": self.port,
             "restarts": self.restarts,
             "consecutive_failures": self.consecutive_failures,
             "last_error": self.last_error,
-            "last_event": self.last_event,
             "recent": recent,
             "frozen": frozen,
         })
@@ -143,12 +170,22 @@ impl Snapshot {
 /// 发给监督线程的控制命令
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cmd {
-    /// 停机：断开监督者连接、线程退出（不发 quit）
+    /// 停机：监督线程退出（不发 quit；托管桌宠寿命由反连租约裁决，见模块
+    /// 头纪律）
     Stop,
     /// 面板请求唤出（重新定位 + 重新预检 + 拉起）
     Launch,
-    /// 重读一次状态
+    /// 重读一次状态（立刻把下一次状态轮询提前到现在）
     Kick,
+    /// quit 工具兜底：桌宠没在时限内自行退出，按「用户关闭」记账后核验杀
+    /// 进程（必须由监督线程执行——壳旁路直杀会让反连链路断开走
+    /// lose → 自动重拉，违背「用户关闭不重拉」）
+    UserQuit,
+    /// quit 指令已送达桌宠（工具面在 send 成功后通知）：监督线程开一个
+    /// 观察窗口——期间桌宠退出（子进程退出 / 反连链路断开）按「用户关闭」
+    /// 记账，不走崩溃重拉。窗口 = quit_kill_wait + user_stop_watch
+    /// （覆盖工具的等待与紧随其后的强制结束兜底）。
+    QuitInflight,
 }
 
 /// 控制通道一轮读取的结论（多个标记可以同时成立）
@@ -157,6 +194,8 @@ struct Control {
     stop: bool,
     relaunch: bool,
     kick: bool,
+    user_quit: bool,
+    quit_inflight: bool,
 }
 
 impl Control {
@@ -164,6 +203,8 @@ impl Control {
         stop: true,
         relaunch: false,
         kick: false,
+        user_quit: false,
+        quit_inflight: false,
     };
 }
 
@@ -172,10 +213,11 @@ enum Ensure {
     Stop,
     /// 这一拍没成（已退避 / 已慢轮询），下一拍重来
     Lost,
-    Connected(SupervisorConn),
+    /// 桌宠已在场（身份或挂起形态已记账）
+    Connected,
 }
 
-/// 事件连接一个回合的结局
+/// 在场观察一个回合的结局
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
     Stop,
@@ -183,55 +225,21 @@ enum End {
 }
 
 /// 探测 / 握手看到的桌宠在场形态
-enum Presence {
+enum Probe {
+    /// 桌宠在线且应答
     Alive(PetInfo),
-    Suspended(u16),
+    /// 链路在、引擎不应答（锁屏 / 睡眠挂起）——照样接管，等它醒
+    Suspended,
+    /// 没有桌宠：hub 无连接 / 应答形态对不上 / 拒绝
+    Gone,
 }
 
-/// 拉起后等握手的结果
+/// 拉起后等桌宠上线的结局
 enum Handshake {
     Stop,
-    Up(Presence),
+    Up(Probe),
     Exited(String),
     Timeout,
-}
-
-/// 用户刚关闭的那只桌宠。
-///
-/// 桌宠关闭自己是两步：先把退出事件广播给监督者，下一帧循环才真正退出。
-/// 事件到达之后的一小会儿里它还在监听、还回握手，但引擎已经不应答指令——
-/// 这时去探测，看到的是「挂起态」。不设防的话监督线程会把它当成在场的桌宠
-/// 重新接管，紧接着连接断开、判成丢失、自动重拉：用户亲手关掉的桌宠又回来
-/// 了。记下被关闭的是哪一只（进程号 + 监听端口），探测命中它就按不在场处理。
-///
-/// 这道闸只认这一只：别的端口、或同一端口上换了一只，照常接管；它真的走了
-/// （端口文件还指着它的端口，却已经连不上）闸就撤掉。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ClosedPet {
-    /// 关闭时已知的进程号（挂起态下读不到 = None，只按端口认）
-    pid: Option<u32>,
-    port: u16,
-}
-
-impl ClosedPet {
-    /// 这次探测看到的是不是这只已关闭的桌宠
-    fn matches(self, probe: &Probe) -> bool {
-        match probe {
-            // 同一个端口上换了一只（进程号不同）= 新的桌宠，不是它
-            Probe::Alive(info) => {
-                info.port == self.port && self.pid.is_none_or(|pid| pid == info.pid)
-            }
-            // 挂起态读不到进程号：只按端口认
-            Probe::Unresponsive { port } => *port == self.port,
-            Probe::Gone => false,
-        }
-    }
-
-    /// 这次探测能不能证明它已经走了：端口文件还指着它的端口，却已经连不上
-    /// （桌宠的监听套接字随进程一起关——连不上就是进程不在了）
-    fn proven_gone(self, probe: &Probe, port_file_port: Option<u16>) -> bool {
-        matches!(probe, Probe::Gone) && port_file_port == Some(self.port)
-    }
 }
 
 type SessionProbe = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
@@ -242,7 +250,7 @@ type SessionProbe = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
 
 #[derive(Default)]
 struct Worker {
-    tx: Option<Sender<Cmd>>,
+    tx: Option<std::sync::mpsc::Sender<Cmd>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -250,29 +258,36 @@ struct Worker {
 pub struct Runtime {
     shared: Arc<Mutex<Snapshot>>,
     worker: Mutex<Worker>,
-    port_file: PathBuf,
     timing: Timing,
     session_probe: SessionProbe,
+    kill: Arc<RwLock<KillFn>>,
 }
 
 impl Runtime {
-    pub fn new(port_file: PathBuf, timing: Timing) -> Self {
-        Self::with_session_probe(port_file, timing, interactive_session)
+    pub fn new(timing: Timing) -> Self {
+        Self::with_session_probe(timing, interactive_session)
     }
 
     /// 带会话探针注入的构造器（测试用：不经真实登录会话判定）
     pub fn with_session_probe(
-        port_file: PathBuf,
         timing: Timing,
         probe: impl Fn() -> Option<bool> + Send + Sync + 'static,
     ) -> Self {
         Self {
             shared: Arc::new(Mutex::new(Snapshot::stopped())),
             worker: Mutex::new(Worker::default()),
-            port_file,
             timing,
             session_probe: Arc::new(probe),
+            kill: default_kill(),
         }
+    }
+
+    /// 测试注入：换掉强杀实现（默认 = 平台核验强杀；测试台在构造时就换成
+    /// 替身，任何测试路径都碰不到真进程）。监督线程与这里共享同一槽位，
+    /// 台子跑起来之后注入照样生效。
+    #[cfg(test)]
+    pub fn set_kill_for_tests(&mut self, kill: KillFn) {
+        *self.kill.write().unwrap_or_else(|p| p.into_inner()) = kill;
     }
 
     /// 起监督线程（幂等：已在跑就只踢一脚）。`auto_start` = 是否随网关
@@ -309,15 +324,18 @@ impl Runtime {
             rx,
             precheck: PrecheckCache::default(),
             timing: self.timing,
-            port_file: self.port_file.clone(),
             session_probe: Arc::clone(&self.session_probe),
             alive_since: None,
             awaiting_successor: false,
             lost: false,
             lost_at: None,
             reprobe_until: None,
-            closed_pet: None,
+            closed_pid: None,
+            quit_in_flight: None,
+            child: None,
             pre_unavailable: None,
+            pet_image: None,
+            kill: Arc::clone(&self.kill),
         };
         match std::thread::Builder::new()
             .name("desktoppet-supervisor".into())
@@ -337,7 +355,7 @@ impl Runtime {
     }
 
     /// 停机：发 Stop 并有界等待线程退出。返回线程是否已退出（没在跑也算）。
-    /// 只断开监督者连接，不发 quit。
+    /// 不发 quit（托管桌宠寿命由反连租约裁决）。
     pub fn stop(&self) -> bool {
         let mut worker = self.lock_worker();
         if let Some(tx) = worker.tx.as_ref() {
@@ -358,6 +376,19 @@ impl Runtime {
     /// 让监督线程立刻重读一次状态
     pub fn kick(&self) -> bool {
         self.send(Cmd::Kick)
+    }
+
+    /// quit 兜底：请求监督线程按「用户关闭」记账并核验强杀挂起的桌宠
+    /// （true = 已受理；false = 监督线程已停，兜底不可用）
+    pub fn request_user_quit(&self) -> bool {
+        self.send(Cmd::UserQuit)
+    }
+
+    /// quit 指令已送达桌宠：让监督线程开「在途观察窗口」（见
+    /// [`Cmd::QuitInflight`]）。false = 监督线程已停（quit 链路本就断了，
+    /// 无所谓）
+    pub fn notify_quit_inflight(&self) -> bool {
+        self.send(Cmd::QuitInflight)
     }
 
     fn send(&self, cmd: Cmd) -> bool {
@@ -424,7 +455,6 @@ struct Supervisor {
     rx: Receiver<Cmd>,
     precheck: PrecheckCache,
     timing: Timing,
-    port_file: PathBuf,
     session_probe: SessionProbe,
     /// 桌宠在线的起点（算存活时长：早夭与稳定运行后丢失区别对待）
     alive_since: Option<Instant>,
@@ -436,11 +466,28 @@ struct Supervisor {
     lost_at: Option<Instant>,
     /// 用户关闭桌宠后的加密复查窗口的截止时刻
     reprobe_until: Option<Instant>,
-    /// 用户刚关闭的那只桌宠（退出前的一小会儿里还回握手，不重新接管）
-    closed_pet: Option<ClosedPet>,
+    /// 用户刚关闭的那只桌宠的进程号（闩锁）：它退出前还连着反连链路、还回
+    /// state，探测命中同 pid 就按不在场处理，不重新接管。挂起态 quit-kill
+    /// 路径 pid 读不到 = None——闩锁不匹配任何 Alive，靠 quit 在途窗口兜底。
+    /// pid 键下新桌宠 pid 必不同（复用概率极小，时间窗自愈），无需证明
+    /// 「它走了」的撤闸机制。接管任意桌宠 / 唤出重拉都会清掉它。
+    closed_pid: Option<u32>,
+    /// quit 指令在途（工具面送达后通知）：观察窗口的起点。窗口内桌宠退出
+    /// （子进程退出 / 链路断开）按「用户关闭」记账不走崩溃重拉；窗口内
+    /// 挂起残影按不在场处理；窗口过后恢复常理
+    quit_in_flight: Option<Instant>,
+    /// 本壳拉起的桌宠子进程（fresh launch 装入；接管来路不明 = None）。
+    /// 在场期间按拍轮询退出状态——退出码是「用户关闭 vs 崩溃」分类的
+    /// 最直接证据
+    child: Option<Box<dyn Launched>>,
     /// 进入「不可用」前的阶段（无桌面时桌宠本来的去留意图）。恢复后按它
     /// 回位——待机恢复回待机（不拉起），启动意图恢复继续拉起
     pre_unavailable: Option<Phase>,
+    /// 本壳拉起的执行体映像名（quit 强杀核验用；接管来路不明的桌宠 = None，
+    /// 回落融合形态的宿主映像名）
+    pet_image: Option<String>,
+    /// 强杀实现（测试注入缝；见 [`KillFn`]）
+    kill: Arc<RwLock<KillFn>>,
 }
 
 impl Supervisor {
@@ -461,9 +508,7 @@ impl Supervisor {
                     break;
                 }
                 // 唤出请求照常受理（面板计数得动；无桌面时下一拍回到不可用）
-                if control.relaunch {
-                    self.relaunch();
-                }
+                self.handle_control(control);
                 continue;
             }
             if self.core.phase == Phase::Unavailable {
@@ -475,12 +520,10 @@ impl Supervisor {
                 };
                 self.publish();
             }
-            let conn = match self.ensure_pet() {
-                Ensure::Stop => break,
-                Ensure::Lost => continue,
-                Ensure::Connected(conn) => conn,
-            };
-            if self.run_connected(conn) == End::Stop {
+            if matches!(self.ensure_pet(), Ensure::Stop) {
+                break;
+            }
+            if self.run_connected() == End::Stop {
                 break;
             }
         }
@@ -494,35 +537,33 @@ impl Supervisor {
 
     // ---- 阶段 A：确保桌宠在场 -------------------------------------------
 
-    /// 探测 → 接管；不在场时（按当前阶段）拉起。返回连接 = 已接管。
+    /// 探测 → 接管；不在场时（按当前阶段）拉起。返回 Connected = 已接管。
     fn ensure_pet(&mut self) -> Ensure {
         loop {
             let cmd = self.poll_cmds();
             if cmd.stop {
                 return Ensure::Stop;
             }
-            if cmd.relaunch {
-                self.relaunch();
-            }
+            self.handle_control(cmd);
             if self.awaiting_successor && self.core.phase.auto_launches() {
                 // 刚丢失 / 刚拉起失败：先等后继（内含探测与接管），没等到
                 // 再退避，然后往下走拉起
                 match self.await_successor() {
                     Ensure::Stop => return Ensure::Stop,
-                    Ensure::Connected(conn) => return Ensure::Connected(conn),
+                    Ensure::Connected => return Ensure::Connected,
                     Ensure::Lost => {}
                 }
             } else {
                 match self.probe_presence() {
                     Probe::Alive(info) => {
-                        return match self.adopt(Presence::Alive(info), false) {
-                            Ensure::Connected(conn) => Ensure::Connected(conn),
+                        return match self.adopt(Probe::Alive(info), false) {
+                            Ensure::Connected => Ensure::Connected,
                             _ => Ensure::Lost,
                         };
                     }
-                    Probe::Unresponsive { port } => {
-                        return match self.adopt(Presence::Suspended(port), false) {
-                            Ensure::Connected(conn) => Ensure::Connected(conn),
+                    Probe::Suspended => {
+                        return match self.adopt(Probe::Suspended, false) {
+                            Ensure::Connected => Ensure::Connected,
                             _ => Ensure::Lost,
                         };
                     }
@@ -541,24 +582,32 @@ impl Supervisor {
                     if control.stop {
                         return Ensure::Stop;
                     }
-                    if control.relaunch {
-                        self.relaunch();
-                    }
+                    self.handle_control(control);
                     continue;
                 }
             }
             if self.poll_cmds().stop {
                 return Ensure::Stop;
             }
+            // quit 在途：用户刚要求关闭——不拉起（窗口过后恢复常理）
+            if self.quit_in_flight.is_some() {
+                let control = self.wait_for(self.timing.slow_poll);
+                if control.stop {
+                    return Ensure::Stop;
+                }
+                self.handle_control(control);
+                continue;
+            }
             match self.launch_sequence() {
-                Ensure::Connected(conn) => return Ensure::Connected(conn),
+                Ensure::Connected => return Ensure::Connected,
                 Ensure::Stop => return Ensure::Stop,
                 Ensure::Lost => continue,
             }
         }
     }
 
-    /// 等执行体的后继接管（至多 `successor_wait`，期间持续探测）
+    /// 等执行体的后继接管（至多 `successor_wait`，期间持续探测；窗口同时
+    /// 保护 ws_link 瞬时断连的 blip——窗口内重连上来的桌宠直接接管）
     fn await_successor(&mut self) -> Ensure {
         let deadline = Instant::now() + self.timing.successor_wait;
         loop {
@@ -566,19 +615,16 @@ impl Supervisor {
             if cmd.stop {
                 return Ensure::Stop;
             }
-            if cmd.relaunch {
-                self.relaunch();
-            }
+            self.handle_control(cmd);
             let found = match self.probe_presence() {
-                Probe::Alive(info) => self.adopt(Presence::Alive(info), false),
-                Probe::Unresponsive { port } => self.adopt(Presence::Suspended(port), false),
+                Probe::Alive(info) => self.adopt(Probe::Alive(info), false),
+                Probe::Suspended => self.adopt(Probe::Suspended, false),
                 Probe::Gone => Ensure::Lost,
             };
-            if let Ensure::Connected(conn) = found {
-                return Ensure::Connected(conn);
-            }
-            if let Ensure::Stop = found {
-                return Ensure::Stop;
+            match found {
+                Ensure::Connected => return Ensure::Connected,
+                Ensure::Stop => return Ensure::Stop,
+                Ensure::Lost => {}
             }
             if Instant::now() >= deadline {
                 break;
@@ -596,17 +642,18 @@ impl Supervisor {
         if control.stop {
             Ensure::Stop
         } else {
-            if control.relaunch {
-                self.relaunch();
-            }
+            self.handle_control(control);
             Ensure::Lost
         }
     }
 
-    /// 定位 → 预检 → 拉起 → 等握手
+    /// 定位 → 预检 → 拉起 → 等上线
     fn launch_sequence(&mut self) -> Ensure {
         let exe = match self.executor.resolve() {
-            Locate::Found(exe) => exe,
+            Locate::Found(exe) => {
+                self.pet_image = exe.file_name().and_then(|n| n.to_str()).map(str::to_string);
+                exe
+            }
             Locate::Missing(why) => {
                 if self.core.phase != Phase::ExecutorMissing {
                     self.core.phase = Phase::ExecutorMissing;
@@ -642,44 +689,44 @@ impl Supervisor {
             self.publish();
         }
         logging::info(&format!("拉起桌宠执行体 {}", exe.display()));
-        let mut child = match self.executor.launch(&exe) {
-            Ok(child) => child,
+        match self.executor.launch(&exe) {
+            Ok(child) => self.child = Some(child),
             Err(e) => {
                 self.fail(format!("拉起执行体失败：{e}"));
                 return Ensure::Lost;
             }
-        };
-        match self.wait_handshake(child.as_mut()) {
+        }
+        match self.wait_handshake() {
             Handshake::Stop => Ensure::Stop,
-            Handshake::Up(presence) => self.adopt(presence, true),
+            Handshake::Up(probe) => self.adopt(probe, true),
             Handshake::Timeout => {
                 self.fail(format!(
-                    "拉起执行体后 {} 秒内没有等到监听端口",
+                    "拉起执行体后 {} 秒内桌宠没有上线",
                     self.timing.handshake_wait.as_secs()
                 ));
                 Ensure::Lost
             }
             Handshake::Exited(why) => {
-                self.fail(format!("执行体启动后即退出（{why}），没有等到监听端口"));
+                self.fail(format!("执行体启动后即退出（{why}），桌宠没有上线"));
                 Ensure::Lost
             }
         }
     }
 
-    /// 拉起后等监听端口出现（子进程退出 = 这一发失败；先于探测判定）
-    fn wait_handshake(&mut self, child: &mut dyn Launched) -> Handshake {
+    /// 拉起后等桌宠上线（子进程退出 = 这一发失败；先于探测判定）
+    fn wait_handshake(&mut self) -> Handshake {
         let deadline = Instant::now() + self.timing.handshake_wait;
         loop {
             if self.poll_cmds().stop {
                 return Handshake::Stop;
             }
-            if let Some(why) = child.try_exit() {
+            if let Some(why) = self.child.as_mut().and_then(|c| c.try_exit()) {
+                self.child = None;
                 return Handshake::Exited(why);
             }
-            match self.probe_presence() {
-                Probe::Alive(info) => return Handshake::Up(Presence::Alive(info)),
-                Probe::Unresponsive { port } => return Handshake::Up(Presence::Suspended(port)),
-                Probe::Gone => {}
+            let probe = self.probe_presence();
+            if !matches!(probe, Probe::Gone) {
+                return Handshake::Up(probe);
             }
             if Instant::now() >= deadline {
                 return Handshake::Timeout;
@@ -688,12 +735,11 @@ impl Supervisor {
         }
     }
 
-    /// 接管在场的桌宠：握手认领监督者身份 + 打开事件连接。
-    /// `fresh` = 刚由本壳拉起（此时引擎不应答是还在初始化，不是挂起）
-    fn adopt(&mut self, presence: Presence, fresh: bool) -> Ensure {
-        let (port, pid, managed, version, note) = match presence {
-            Presence::Alive(info) => (
-                info.port,
+    /// 接管在场的桌宠（记账 + 等它醒）。`fresh` = 刚由本壳拉起（此时引擎
+    /// 不应答是还在初始化，不是挂起）。
+    fn adopt(&mut self, presence: Probe, fresh: bool) -> Ensure {
+        let (pid, managed, version, note) = match presence {
+            Probe::Alive(info) => (
                 Some(info.pid),
                 Some(info.managed),
                 Some(info.version.clone()),
@@ -704,8 +750,7 @@ impl Supervisor {
                     if info.managed { "" } else { "，独立形态" }
                 ),
             ),
-            Presence::Suspended(port) => (
-                port,
+            Probe::Suspended => (
                 None,
                 None,
                 None,
@@ -715,17 +760,16 @@ impl Supervisor {
                     "已接管桌宠（引擎暂时不应答——可能锁屏或睡眠挂起，醒来后恢复）".to_string()
                 },
             ),
+            // 调用方（握手 / ensure_pet）都先滤掉不在场的探测结果才来接管；
+            // 真到了这里按「这一拍没接管成」处理——不记账，下一拍重来
+            Probe::Gone => return Ensure::Lost,
         };
-        let conn = match SupervisorConn::connect(port, &self.timing) {
-            Ok(conn) => conn,
-            Err(e) => {
-                self.alive_since = None;
-                self.lose(format!("接管桌宠失败：{e}"));
-                return Ensure::Lost;
-            }
-        };
+        if !fresh {
+            // 接管来路不明的桌宠：壳手里若有旧拉起句柄，作废（不是它的）
+            self.child = None;
+        }
         // 接管的是另一只（用户刚关闭的那只在探测时已被滤掉）：闸撤掉
-        self.closed_pet = None;
+        self.closed_pid = None;
         let note = if self.lost {
             self.core.restarts += 1;
             self.lost = false;
@@ -736,7 +780,6 @@ impl Supervisor {
         self.core.pid = pid;
         self.core.managed = managed;
         self.core.pet_version = version;
-        self.core.port = Some(port);
         self.core.phase = Phase::Running;
         self.core.last_error = None;
         self.alive_since = Some(Instant::now());
@@ -745,121 +788,152 @@ impl Supervisor {
         self.push_recent(note.clone());
         self.publish();
         logging::info(&note);
-        Ensure::Connected(conn)
+        Ensure::Connected
     }
 
-    // ---- 阶段 B：事件连接在位 -------------------------------------------
+    // ---- 阶段 B：在场观察 ------------------------------------------------
 
-    fn run_connected(&mut self, mut conn: SupervisorConn) -> End {
-        if let Err(e) = conn.request_state() {
-            return self.on_disconnect(format!("接管后首读发送失败：{e}"));
-        }
-        let mut next_keepalive = Instant::now() + self.timing.keepalive_interval;
-        let mut next_refresh = Instant::now() + self.timing.unresponsive_refresh;
+    /// 在场观察回合：子进程退出观察按拍轮询 + 状态轮询（身份刷新 / 无句柄
+    /// 桌宠的死亡探针 / quit 窗口的退出信号）。链路不可达 = 桌宠退出或反连
+    /// 断开，按退出分类收场。
+    fn run_connected(&mut self) -> End {
+        // 接管后立刻查一次身份（fresh 拉起后引擎可能还在初始化，答不上来
+        // 不算丢失）
+        let mut next_poll = Instant::now();
+        // 链路观察模式：反连链路断了但本壳拉起的子进程还活着——此刻按丢失
+        // 重拉会在旧进程还活着时再拉一只（双实例）。转入观察：进程退出 =
+        // 真结局；链路恢复 = 虚惊一场（桌宠侧租约到期自退兜底，观察不会
+        // 无限期悬着）
+        let mut link_watch = false;
         loop {
-            let cmd = self.poll_cmds();
-            if cmd.stop {
+            let control = self.poll_cmds();
+            if control.stop {
                 return End::Stop;
             }
-            // 已经在场：唤出请求无事可做（阶段不动）；踢一脚 = 立刻重读状态
-            // （工具面连不上桌宠时用，省得等下一个保活周期）
-            if cmd.kick && !conn.has_inflight() {
-                let _ = conn.request_state();
+            if let Some(end) = self.apply_control(&control) {
+                return end;
             }
-            match conn.poll(&self.timing) {
-                Ok(protocol::Poll::Event(frame)) => {
-                    if let Some(reason) = self.on_event(&frame) {
-                        return self.on_quit(reason.as_deref());
+            if control.kick {
+                next_poll = Instant::now();
+            }
+            // 退出观察（本壳拉起的桌宠：退出码是结局分类的最直接证据，
+            // 优先于一切推断）
+            if let Some(why) = self.child.as_mut().and_then(|c| c.try_exit()) {
+                if link_watch {
+                    // 链路已断、进程刚退出：退出码仍是分类证据，注记带上
+                    // 链路背景。干净退出分不清是用户点了关闭还是租约到期
+                    // 自退——按用户关闭记账不重拉（此时重拉多半撞上还没
+                    // 恢复的链路，徒增拉起失败与窗口闪现）
+                    self.child = None;
+                    if self.quit_in_flight.is_some() || policy::is_user_stop(Some(&why)) {
+                        self.user_stopped();
+                    } else {
+                        self.lose(format!("桌宠进程已退出（{why}）——反连链路此前已断开"));
                     }
+                    return End::Again;
                 }
-                Ok(protocol::Poll::Reply(reply)) => self.on_reply(reply),
-                Ok(protocol::Poll::Idle) => {}
-                Err(e) => return self.on_disconnect(format!("事件连接已断开：{e}")),
-            }
-            if conn.inflight_expired(&self.timing) {
-                return self.on_disconnect("保活无应答（连接半开或桌宠服务线程停摆）".to_string());
+                return self.on_exit(why);
             }
             let now = Instant::now();
-            if now >= next_keepalive {
-                let _ = conn.request_state();
-                next_keepalive = now + self.timing.keepalive_interval;
-            } else if self.core.pid.is_none()
-                && now >= next_refresh
-                // 上一发还没回：不再叠发（在途时刻保持是最早未应答的那一发，
-                // 保活超时判定才成立）
-                && !conn.has_inflight()
-            {
-                let _ = conn.request_state();
-                next_refresh = now + self.timing.unresponsive_refresh;
-            }
-        }
-    }
-
-    /// 处理一帧事件；返回 Some = 桌宠退出了（值 = reason）
-    fn on_event(&mut self, frame: &Value) -> Option<Option<String>> {
-        let event = frame.get("event").and_then(Value::as_str)?;
-        match event {
-            "quit" => {
-                return Some(
-                    frame
-                        .get("reason")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                );
-            }
-            "show" => self.set_last_event("桌宠呼出了控制台"),
-            "action" => {
-                let name = frame.get("name").and_then(Value::as_str).unwrap_or("");
-                let phase = frame.get("phase").and_then(Value::as_str).unwrap_or("");
-                if phase == "done" {
-                    self.set_last_event(&format!("动作结束：{name}"));
-                } else {
-                    self.set_last_event(&format!("动作开始：{name}"));
+            if now >= next_poll {
+                next_poll = now + self.timing.state_poll_interval;
+                match self.query(self.timing.probe_state_timeout) {
+                    protocol::Reply::Ok(reply) => {
+                        if link_watch {
+                            link_watch = false;
+                            self.push_recent("桌宠反连链路已恢复");
+                            self.publish();
+                        }
+                        self.on_state(reply);
+                    }
+                    // 引擎挂起（timeout 帧）/ 拒绝：链接还在，不判丢失
+                    protocol::Reply::Timeout | protocol::Reply::Err(_) => {}
+                    protocol::Reply::Unreachable(why) => {
+                        if self.child.is_some() {
+                            // 子进程还活着 = 桌宠没死，只是反连链路断了：
+                            // 不判丢失，转入链路观察
+                            if !link_watch {
+                                link_watch = true;
+                                let text = format!(
+                                    "桌宠反连链路已断开（{why}）：进程还在，观察退出或链路恢复"
+                                );
+                                self.push_recent(text.clone());
+                                logging::warn(&text);
+                                self.publish();
+                            }
+                        } else {
+                            // 无句柄（接管形态）：消失无法按退出码分类
+                            return self.on_link_lost(why);
+                        }
+                    }
                 }
             }
-            other => self.set_last_event(&format!("事件：{other}")),
+            // quit 在途窗口过期：恢复常理（桌宠没退出也没断链 = 继续看管）
+            if self.quit_in_expired() {
+                self.quit_in_flight = None;
+            }
+            // 等到下一次轮询（可被停机 / 唤出 / quit 在途打断），单段至多
+            // event_tick——退出观察与命令响应都保持这个粒度
+            let idle = next_poll
+                .saturating_duration_since(Instant::now())
+                .min(self.timing.event_tick)
+                .max(Duration::from_millis(1));
+            let control = self.wait_for(idle);
+            if control.stop {
+                return End::Stop;
+            }
+            if let Some(end) = self.apply_control(&control) {
+                return end;
+            }
+            if control.kick {
+                next_poll = Instant::now();
+            }
         }
-        None
     }
 
-    /// 处理一帧应答：state 应答刷新身份（挂起态醒来 = pid 回来）；
-    /// 桌宠侧超时帧（引擎还挂着）不算丢失
-    fn on_reply(&mut self, reply: Value) {
-        if !reply.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-            return;
-        }
-        let Some(port) = self.core.port else {
+    /// 状态轮询应答：刷新身份（挂起态醒来 = pid 回来）
+    fn on_state(&mut self, reply: Value) {
+        let Some(info) = protocol::parse_state(&reply) else {
             return;
         };
-        if let Some(info) = protocol::parse_state(port, &reply) {
-            let woke = self.core.pid.is_none();
-            self.core.pid = Some(info.pid);
-            self.core.managed = Some(info.managed);
-            self.core.pet_version = Some(info.version);
-            if woke {
-                self.push_recent(format!("桌宠恢复应答（pid {}）", info.pid));
-            }
-            self.publish();
+        let woke = self.core.pid.is_none();
+        self.core.pid = Some(info.pid);
+        self.core.managed = Some(info.managed);
+        self.core.pet_version = Some(info.version);
+        if woke {
+            self.push_recent(format!("桌宠恢复应答（pid {}）", info.pid));
         }
+        self.publish();
     }
 
     // ---- 状态迁移 --------------------------------------------------------
 
-    fn on_quit(&mut self, reason: Option<&str>) -> End {
-        if policy::is_user_stop(reason) {
+    /// 本壳拉起的桌宠进程退出。退出码 0 = 用户关闭；非 0 = 崩溃类。
+    /// quit 在途窗口内的退出一律按用户关闭记账（指令是我们发的，结局归我们）。
+    fn on_exit(&mut self, why: String) -> End {
+        self.child = None;
+        if self.quit_in_flight.is_some() || policy::is_user_stop(Some(&why)) {
             self.user_stopped();
         } else {
-            let why = match reason {
-                Some(reason) => format!("桌宠退出了（{reason}）"),
-                None => "桌宠退出了".to_string(),
-            };
-            self.lose(why);
+            self.lose(format!("桌宠进程退出（{why}）"));
         }
         End::Again
     }
 
-    fn on_disconnect(&mut self, why: String) -> End {
-        self.lose(why);
+    /// 反连链路断开且无句柄可观察（接管形态，[`run_connected`] 链路观察
+    /// 模式之外唯一入口）：quit 在途 = 用户关闭；否则消失无法按退出码分类
+    /// ——保守按用户关闭记账（不重拉、不强杀），链路恢复后探测照常重新
+    /// 接管。
+    fn on_link_lost(&mut self, why: String) -> End {
+        if self.quit_in_flight.is_some() {
+            self.user_stopped();
+        } else {
+            self.user_stopped_with(format!(
+                "桌宠反连链路已断开（{why}）：无法确认桌宠退出，按用户关闭记账——不自动重拉"
+            ));
+            // 不是「用户刚关闭的那只」——不设闩锁，链路恢复后探测照常接管
+            self.closed_pid = None;
+        }
         End::Again
     }
 
@@ -875,6 +949,7 @@ impl Supervisor {
         self.core.last_error = Some(why.clone());
         self.core.phase = self.failed_phase();
         self.core.clear_identity();
+        self.child = None;
         self.awaiting_successor = true;
         self.lost = true;
         self.lost_at = Some(Instant::now());
@@ -891,13 +966,14 @@ impl Supervisor {
         self.publish();
     }
 
-    /// 一次拉起没成（找不到监听端口 / 子进程即退 / 拉起报错）
+    /// 一次拉起没成（找不到执行体 / 不兼容 / 子进程即退 / 没等到上线）
     fn fail(&mut self, why: String) {
         self.core.consecutive_failures = self.core.consecutive_failures.saturating_add(1);
         self.core.failed_attempts += 1;
         self.core.last_error = Some(why.clone());
         self.core.phase = self.failed_phase();
         self.core.clear_identity();
+        self.child = None;
         self.alive_since = None;
         self.awaiting_successor = true;
         self.lost = true;
@@ -918,11 +994,16 @@ impl Supervisor {
     }
 
     fn user_stopped(&mut self) {
+        self.user_stopped_with("用户关闭了桌宠——不自动重拉（面板「唤出」可再开）");
+    }
+
+    /// 按「用户关闭」记账（不自动重拉；面板唤出可再开）。`note` 是落面板
+    /// 最近动态的原文——正常用户关闭与链路断开的保守记账措辞不同。
+    fn user_stopped_with(&mut self, note: impl Into<String>) {
         // 先记下被关闭的是哪一只（下面会清掉身份）
-        self.closed_pet = self.core.port.map(|port| ClosedPet {
-            pid: self.core.pid,
-            port,
-        });
+        self.closed_pid = self.core.pid;
+        self.quit_in_flight = None;
+        self.child = None;
         self.core.phase = Phase::UserStopped;
         self.core.clear_identity();
         self.core.last_error = None;
@@ -932,13 +1013,15 @@ impl Supervisor {
         self.lost = false;
         self.lost_at = None;
         self.reprobe_until = Some(Instant::now() + self.timing.user_stop_watch);
-        self.push_recent("用户关闭了桌宠——不自动重拉（面板「唤出」可再开）");
+        self.push_recent(note);
         self.publish();
     }
 
     /// 面板请求唤出：作废预检缓存、清零失败计数、进入启动中
     fn relaunch(&mut self) {
         self.precheck.invalidate();
+        // quit 在途窗口作废：人点了唤出，就是要它回来
+        self.quit_in_flight = None;
         // 等后继的窗口早就过了（熔断 / 长时间等不到之后人点唤出）：不再空等。
         // 窗口内保留等待——执行体的后继可能马上就来，抢跑会留下双实例
         if self
@@ -981,22 +1064,36 @@ impl Supervisor {
                 .is_some_and(|until| Instant::now() < until)
     }
 
-    /// 探测在场的桌宠。命中「用户刚关闭的那只」= 不在场（见 [`ClosedPet`]）；
-    /// 探测能证明它已经走了，闸就撤掉。
+    /// 探测在场的桌宠（一次 state 查询的三态分类）。命中「用户刚关闭的那只」
+    /// 同 pid = 不在场（见 `closed_pid`）；quit 在途窗口内的挂起残影认不出
+    /// 身份，也按不在场处理（用户刚要求关闭：不重新接管）。
     fn probe_presence(&mut self) -> Probe {
-        // 端口只读一次：探测用的端口和「证明它走了」比对的是同一个
-        let port = protocol::read_port(&self.port_file);
-        let probe = port.map_or(Probe::Gone, |port| protocol::probe_port(port, &self.timing));
-        let Some(closed) = self.closed_pet else {
-            return probe;
-        };
-        if closed.matches(&probe) {
-            return Probe::Gone;
+        match self.query(self.timing.probe_state_timeout) {
+            protocol::Reply::Ok(reply) => match protocol::parse_state(&reply) {
+                // state 形态对不上（没有 pid）= 对面不是桌宠
+                None => Probe::Gone,
+                Some(info) if self.closed_pid == Some(info.pid) => Probe::Gone,
+                Some(info) => Probe::Alive(info),
+            },
+            // 引擎不应答（挂起）：桌宠进程多半在场，但挂起残影认不出身份
+            protocol::Reply::Timeout => {
+                if self.quit_in_flight.is_some() {
+                    Probe::Gone
+                } else {
+                    Probe::Suspended
+                }
+            }
+            // 拒绝（ok:false）/ 不可达（hub 无连接或链路丢失）= 不在场
+            protocol::Reply::Err(_) | protocol::Reply::Unreachable(_) => Probe::Gone,
         }
-        if closed.proven_gone(&probe, port) {
-            self.closed_pet = None;
-        }
-        probe
+    }
+
+    /// quit 在途窗口是否已过期（窗口 = quit_kill_wait + user_stop_watch，
+    /// 覆盖工具的等待与紧随其后的强制结束兜底）
+    fn quit_in_expired(&self) -> bool {
+        self.quit_in_flight.is_some_and(|at| {
+            at.elapsed() >= self.timing.quit_kill_wait + self.timing.user_stop_watch
+        })
     }
 
     /// 只接管不拉起的阶段里等一拍（慢轮询）。唤出请求在这里受理——
@@ -1006,9 +1103,7 @@ impl Supervisor {
         if control.stop {
             Ensure::Stop
         } else {
-            if control.relaunch {
-                self.relaunch();
-            }
+            self.handle_control(control);
             Ensure::Lost
         }
     }
@@ -1030,8 +1125,67 @@ impl Supervisor {
         self.core.recent.truncate(RECENT_CAP);
     }
 
-    fn set_last_event(&mut self, text: &str) {
-        self.core.last_event = Some(text.to_string());
+    /// 一次状态查询（宿主桥 → 统一通道反连；测试在桥 FFI 层注入替身）
+    fn query(&self, timeout: Duration) -> protocol::Reply {
+        state_query(timeout)
+    }
+
+    /// 控制标记统一受理点。user_quit 先于 relaunch——强杀会改阶段并立
+    /// closed_pid 闩锁，反过来先唤出会在用户刚要求关闭时把桌宠拉回来。
+    fn handle_control(&mut self, control: Control) {
+        if control.user_quit {
+            self.user_quit_kill();
+        }
+        if control.relaunch {
+            self.relaunch();
+        }
+    }
+
+    /// 在场观察回合里的控制受理。返回 Some = 结束本回合（Again 回主循环）。
+    fn apply_control(&mut self, control: &Control) -> Option<End> {
+        if control.user_quit {
+            self.user_quit_kill();
+            return Some(End::Again);
+        }
+        if control.quit_inflight && self.quit_in_flight.is_none() {
+            self.quit_in_flight = Some(Instant::now());
+        }
+        None
+    }
+
+    /// quit 工具兜底：桌宠没有在时限内自行退出。先按「用户关闭」记账
+    /// （closed_pid 闩锁在位——探测命中它按不在场处理），再核验映像名后
+    /// 强杀进程。挂起态下 pid 读不到（引擎不应答连 state 都答不上来）=
+    /// 诚实记「进程号未知」，不猜不误杀。
+    fn user_quit_kill(&mut self) {
+        if self.core.phase == Phase::UserStopped {
+            return; // 已按用户关闭记账（闩锁在位）——幂等闸
+        }
+        let pid = self.core.pid;
+        self.user_stopped();
+        let Some(pid) = pid else {
+            self.push_recent("桌宠进程号未知，无法强制结束——等引擎恢复后按用户关闭处理");
+            self.publish();
+            return;
+        };
+        let image = self
+            .pet_image
+            .as_deref()
+            .unwrap_or(crate::executor::PET_IMAGE_FALLBACK);
+        self.core.forced_kills = self.core.forced_kills.saturating_add(1);
+        let kill = self.kill.read().unwrap_or_else(|p| p.into_inner()).clone();
+        match kill(pid, image) {
+            Ok(()) => self.push_recent(format!("桌宠未在时限内退出，已强制结束进程（pid {pid}）")),
+            Err(e) => {
+                // 强杀失败：进程多半还活着——撤掉闩锁让探测能重新接管，
+                // 否则「若它自行恢复会照常接管」被闩锁挡死（探测命中同 pid
+                // 恒按不在场处理）
+                self.closed_pid = None;
+                self.push_recent(format!(
+                    "强制结束桌宠失败（pid {pid}）：{e}——若它自行恢复会照常接管"
+                ));
+            }
+        }
         self.publish();
     }
 
@@ -1043,12 +1197,15 @@ impl Supervisor {
                 Cmd::Stop => return Control::STOP,
                 Cmd::Launch => control.relaunch = true,
                 Cmd::Kick => control.kick = true,
+                Cmd::UserQuit => control.user_quit = true,
+                Cmd::QuitInflight => control.quit_inflight = true,
             }
         }
         control
     }
 
-    /// 可被停机 / 唤出打断的等待（踢一脚不打断——等满后由调用方读到标记）
+    /// 可被停机 / 唤出打断的等待（踢一脚与 quit 在途不打断——等满后由
+    /// 调用方读到标记）
     fn wait_for(&self, total: Duration) -> Control {
         let deadline = Instant::now() + total;
         let mut control = Control::default();
@@ -1064,6 +1221,11 @@ impl Supervisor {
                     return control;
                 }
                 Ok(Cmd::Kick) => control.kick = true,
+                Ok(Cmd::UserQuit) => {
+                    control.user_quit = true;
+                    return control;
+                }
+                Ok(Cmd::QuitInflight) => control.quit_inflight = true,
                 Err(RecvTimeoutError::Timeout) => return control,
                 Err(RecvTimeoutError::Disconnected) => return Control::STOP,
             }

@@ -84,7 +84,7 @@ fn color_of(hex: &str) -> Option<[f32; 3]> {
     ])
 }
 
-/// 配置快照（调用方须已持有 Shared 锁）。autonomy（AI 运行态）/hotkey_ok/
+/// 配置快照（调用方须已持有 Shared 锁）。autonomy（AI 运行态）/toast 等瞬态字段不持久化。
 /// toast 等瞬态字段不持久化。
 pub fn shared_persist_json(s: &Shared) -> Value {
     let c = &s.colors;
@@ -99,7 +99,6 @@ pub fn shared_persist_json(s: &Shared) -> Value {
         "click_through": s.click_through,
         "always_on_top": s.always_on_top,
         "auto_run": s.auto_run,
-        "console_hotkey": s.console_hotkey,
         "long_hair": s.appearance.long_hair,
         "dress": s.appearance.dress,
         "roam_area": s
@@ -145,9 +144,10 @@ pub fn apply_saved(s: &mut Shared, v: &Value) {
         s.sound = x;
     }
     if let Some(x) = g("click_through").and_then(|x| x.as_bool()) {
-        // 穿透受热键门控：文件里的值不直接生效，交给帧轮询的常规开启路径
-        // （热键不可用时它会拒绝并提示，避免重启即死局）
-        s.click_through = x && s.hotkey_ok;
+        // B3 起热键/控制台退役：快照值直接生效。出口=gateway 工具面
+        // （desktoppet.act config_set）；托管形态 gateway 死 = pet 自退，
+        // 穿透态随进程消失，无重启即死局问题。
+        s.click_through = x;
     }
     if let Some(x) = g("always_on_top").and_then(|x| x.as_bool()) {
         s.always_on_top = x;
@@ -156,11 +156,6 @@ pub fn apply_saved(s: &mut Shared, v: &Value) {
         // 只同步字段；注册表写入只在显式 config_set 时发生（用户手动删了
         // Run 键不应被启动静默写回）
         s.auto_run = x;
-    }
-    if let Some(x) = g("console_hotkey").and_then(|x| x.as_str()) {
-        if crate::app::parse_hotkey(x).is_some() {
-            s.console_hotkey = x.to_string();
-        }
     }
     if let Some(x) = g("long_hair").and_then(|x| x.as_bool()) {
         s.appearance.long_hair = x;

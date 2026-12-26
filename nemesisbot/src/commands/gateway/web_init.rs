@@ -1150,28 +1150,10 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
                 None
             },
             // 桌宠对话通道（2026-12-20；2026-12-25 属主绑定重定缺省）：
-            // port_file = 显式钉死值（可空——空 = 未钉死，env 显式在通道侧
-            // 仍生效）；default_port_file = 插件自有配置目录下的私有会合
-            // 文件——与壳拉起桌宠时写的端口文件同源派生（宿主 vtable 与此
-            // 共用 nemesis_plugin 派生函数，地址即身份：外来 gateway 拿不到
-            // 路径）。缺省形态由通道侧解析：私有优先 + 全局 temp 兜底
-            // （独立形态桌宠发现）。文件名真相源：shell executor::PORT_FILE_NAME
-            // / pet lib.rs 默认落点。
+            // B3 起桥接形态无需通道参数——enabled 布尔即全部装配输入
+            // （反连由 pet_hub 统一装配，本通道只做两端桥）。
             #[cfg(feature = "channels-desktoppet")] // nemesis-channels 侧 feature 名：desktoppet
-            desktoppet: if cfg.channels.desktoppet.enabled {
-                Some(nemesis_channels::desktoppet::DesktoppetConfig {
-                    port_file: cfg.channels.desktoppet.port_file.clone(),
-                    default_port_file: nemesis_plugin::native_plugin_owned_config_dir(
-                        &crate::common::workspace_path(&home),
-                        "plugin_desktoppet",
-                    )
-                    .join("desktop-pet.port")
-                    .to_string_lossy()
-                    .into_owned(),
-                })
-            } else {
-                None
-            },
+            desktoppet: cfg.channels.desktoppet.enabled,
             // webhook_inbound 等其余 feature-gated 通道仍无 config 段，维持
             // Default（None）——装配面按需扩展。
             ..Default::default()
@@ -1190,9 +1172,15 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
         #[cfg(feature = "channels-desktoppet")]
         if cfg.channels.desktoppet.enabled {
             let workspace = crate::common::workspace_path(&home);
-            match crate::pet_hub::build_pet_link(&workspace, "plugin_desktoppet") {
+            // 路由键 = 注册名（pet_hub::PET_PLUGIN_NAME 单一真相源；壳投递侧
+            // 对应常量 PLUGIN_FILE_STEM——两侧测试钉同一字面量）。
+            match crate::pet_hub::build_pet_link(&workspace, crate::pet_hub::PET_PLUGIN_NAME) {
                 Ok(components) => {
-                    crate::pet_hub::install_pet_link(&components, "plugin_desktoppet")
+                    crate::pet_hub::install_pet_link(&components, crate::pet_hub::PET_PLUGIN_NAME);
+                    // B2 桌宠通道桥：下行适配器 + 上行事件闭包（上行闭包
+                    // 惰性解引用 desktoppet::event_emitter() 槽——init_channels
+                    // 在后，通道未构建时帧诚实丢弃）。
+                    crate::pet_hub::connect_pet_channel_bridge(&components.hub);
                 }
                 Err(e) => {
                     warn!("[Gateway] 桌宠统一通道反连装配失败（桌宠通道降级为不可用）: {e}")

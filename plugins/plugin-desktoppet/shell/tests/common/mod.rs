@@ -102,6 +102,12 @@ pub type LlmCompleteFn =
     extern "C" fn(system: *const c_char, prompt: *const c_char, out: *mut *mut c_char) -> i32;
 pub type SecretGetFn =
     extern "C" fn(scope: *const c_char, name: *const c_char, out: *mut *mut c_char) -> i32;
+pub type RequestConsumerFn = extern "C" fn(
+    plugin_name: *const c_char,
+    payload: *const c_char,
+    timeout_ms: u32,
+    out_response: *mut *mut c_char,
+) -> i32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -119,6 +125,7 @@ pub struct HostVtable {
     pub llm_complete: Option<LlmCompleteFn>,
     pub get_plugin_owned_config_dir: Option<GetPluginDirFn>,
     pub secret_get: Option<SecretGetFn>,
+    pub request_consumer: Option<RequestConsumerFn>,
 }
 
 /// 测试宿主捕获槽（跨 np_init 调用收集日志与 data-dir 请求）。
@@ -194,6 +201,7 @@ pub fn test_host() -> HostVtable {
         llm_complete: None,
         get_plugin_owned_config_dir: None,
         secret_get: None,
+        request_consumer: None,
     }
 }
 

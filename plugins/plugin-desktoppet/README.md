@@ -1,19 +1,19 @@
 # plugin-desktoppet —— 桌宠插件仓
 
-方块桌宠以 **单 dll 插件** 的形态进驻主仓（2026-12-21 进程形态重构：执行体从独立 `desktop-pet.exe` 子进程换成 nemesisbot pet 形态宿主进程，桌宠 UI 与对话框进 dll，宿主 LoadLibrary 直载；同日拍板修正：pet 进程 = **纯桌宠宿主**——零 gateway 装配，聊天经 gateway 进程的 desktoppet 通道反向连接桌宠行协议端口；2026-12-22 再拍板：唤出桌宠**只起这一个子进程**，对话框是桌宠进程内的第二个窗口，不再 spawn 对话框子进程；**2026-12-25 单 dll 融合**：pet_* 宿主导出静态并入插件 cdylib，`desktop_pet.dll` 退役——交付面只剩 `plugin_desktoppet.dll` 一个文件）：
+方块桌宠以 **单 dll 插件** 的形态进驻主仓（2026-12-21 进程形态重构：执行体从独立 `desktop-pet.exe` 子进程换成 nemesisbot pet 形态宿主进程，桌宠 UI 与对话框进 dll，宿主 LoadLibrary 直载；2026-12-22 再拍板：唤出桌宠**只起这一个子进程**，对话框是桌宠进程内的第二个窗口，不再 spawn 对话框子进程；2026-12-25 单 dll 融合：pet_* 宿主导出静态并入插件 cdylib，`desktop_pet.dll` 退役——交付面只剩 `plugin_desktoppet.dll` 一个文件；**2026-12-27 B3 统一通道反连**：本机 TCP 行协议整体退役，壳对桌宠的一切查询/指令与桌宠对话流量都走 gateway 的统一通道反连枢纽——pet 作为 consumer 经 WS 反连 gateway `/ws`，gateway hub 做消费方注册表）：
 
 ```
-gateway 进程                                          pet 形态宿主进程
-┌─────────────────────────────────┐            ┌───────────────────────────────┐
-│ plugin_desktoppet.dll（单 dll）  │   本机 TCP  │ nemesisbot.exe (pet 形态)      │
-│  np_* C-ABI v3（gateway 装载）    │───────────▶│  纯桌宠宿主（零 gateway 面）    │
-│  生命周期监督 + 工具面转发         │   行协议    │  └ LoadLibrary 同一 dll 走      │
-│  desktoppet 通道（聊天链路）      │◀──────────│     pet_*（winit+wgpu+引擎）    │
-└─────────────────────────────────┘            └───────────────────────────────┘
+gateway 进程                                              pet 形态宿主进程
+┌─────────────────────────────────┐              ┌───────────────────────────────┐
+│ plugin_desktoppet.dll（单 dll）  │   WS 反连    │ nemesisbot.exe (pet 形态)      │
+│  np_* C-ABI v3（gateway 装载）    │◀────────────│  纯桌宠宿主（零 gateway 面）    │
+│  生命周期监督 + 工具面（宿主桥）    │  统一通道    │  └ LoadLibrary 同一 dll 走      │
+│  pet_hub（消费方注册表 + hub）    │  gateway /ws │     pet_*（winit+wgpu+引擎）    │
+└─────────────────────────────────┘              └───────────────────────────────┘
 ```
 
 - **gateway 只映射不执行桌宠代码**：pet 执行体经依赖链静态并入插件 cdylib，但 UI 初始化代码在 gateway 进程内不跑——渲染循环与崩溃域仍在 pet 宿主进程（2026-12-25 拍板：接受 gateway 地址空间多映射渲染栈静态代码，换取交付面单 dll）。
-- 壳与桌宠只在**运行期**经本机 TCP 行协议耦合（`127.0.0.1:<动态端口>`，UTF-8、每行一个 JSON）。协议真相源：`pet/INTEGRATION.md`。
+- 壳与桌宠只在**运行期**经 gateway 的统一通道反连耦合：pet 作为 consumer 直连 `gateway /ws`（首帧 auth role=desktoppet，Dashboard 同款鉴权），壳侧查询/指令经宿主桥（host_bridge v5 `request_consumer` 槽）→ `pet_hub` 消费方注册表 → WS 下行。wire 形态真相源：`pet/INTEGRATION.md`。
 - 本目录是**独立 workspace**，不进主 workspace（同 `plugins/` 其余条目的隔离纪律）。
 
 ## 目录结构
@@ -30,7 +30,8 @@ plugin-desktoppet/
 │   │   ├── drift_tests.rs         两份副本的漂移锁
 │   │   ├── runtime.rs             监督线程（探测→接管→拉起→保活→租约停机）
 │   │   ├── policy.rs              阶段状态机 + 时序参数 + 唤出裁决（纯函数）
-│   │   ├── protocol.rs            行协议客户端（握手/命令/保活/探测）
+│   │   ├── protocol.rs            wire 类型与信封形态（壳侧收发全走宿主桥，B3 起无自有连接）
+│   │   ├── host_bridge.rs         宿主桥（request_consumer 槽 → gateway pet_hub）
 │   │   ├── executor.rs            执行体定位 + precheck 缓存 + 拉起
 │   │   ├── tools.rs               五工具实现（query/act/launch/quit/auto_start）
 │   │   ├── ui.rs                  声明式面板（MANIFEST_JSON + 内嵌资源三件）
@@ -39,13 +40,16 @@ plugin-desktoppet/
 │   │   └── testutil.rs            假桌宠/临时目录/原始 server（测试）
 │   ├── tests/
 │   │   ├── export_surface.rs      经 libloading 真装 DLL 的导出面套件
-│   │   └── live_executor.rs       NEMESIS_DESKTOPPET_LIVE=1 才跑的活体链
+│   │   └── live_executor.rs       NEMESIS_DESKTOPPET_LIVE=1 才跑的窄活体链
+│   │                              （B3 形态：无反连枢纽时诚实失败全链；完整
+│   │                              快乐链由真 gateway 的活体八景驱动脚本承接）
 ├── proto/                         wire 类型薄 crate（shell/pet 共享，单一真相源）
 ├── personas/                      桌宠示例人设（desktoppet/ 四件套：IDENTITY/SOUL/USER/AGENT）
-└── pet/                           桌宠本体（rlib + cdylib + bin 三 target，保留独立项目形态）
+└── pet/                           桌宠本体（rlib + cdylib 双 target；B3 起 `[[bin]]` desktop-pet.exe 退役）
     ├── Cargo.toml / build.rs
-    ├── src/                       main / lib / server / app / chat / chatwin（对话窗：桌宠事件循环上的
-    │                              第二个窗口，egui-winit + egui-wgpu）/ engine / anim / model / skins / …
+    ├── src/                       lib / server / app / chat / chatwin（对话窗：桌宠事件循环上的
+    │                              第二个窗口，egui-winit + egui-wgpu）/ engine / anim / model / skins /
+    │                              ws_link（统一通道反连 WS consumer）/ mcp / managed / …
     ├── examples/  tools/          开发辅助脚本（预览、探针、一致性测试）
     ├── INTEGRATION.md  README.md  SKILL.md
     └── package_pet.bat  package_mcp.bat
@@ -57,8 +61,8 @@ plugin-desktoppet/
 
 ```bash
 cd plugins/plugin-desktoppet
-cargo build --release       # 两个成员一起出产物
-cargo test --workspace      # 373 passed（pet 177 + proto 11 + shell 177 + 导出面 7 + 活体链 1；活体链需
+cargo build --release       # rlib + cdylib 产物（[[bin]] 已随 B3 退役）
+cargo test --workspace      # 385 passed（pet 185 + proto 11 + shell 180 + 导出面 8 + 活体链 1；活体链需
                             # NEMESIS_DESKTOPPET_LIVE=1 且主仓 nemesisbot.exe 已构建，否则按跳过计 passed）
 cargo fmt --all --check
 cargo clippy --workspace --tests
@@ -72,7 +76,7 @@ cargo clippy --workspace --tests
 |------|------|
 | `target/release/plugin_desktoppet.dll` | `<nemesisbot.exe 同目录>/plugins/plugin_desktoppet.dll`（单 dll：gateway 装载 np_* 面 + pet 形态宿主进程 LoadLibrary 直载 pet_* 面；缺席 = 桌宠插件诚实关闭） |
 
-`desktop-pet.exe` **不再部署**（2026-12-21 形态重构退役部署链；产物仍在，仅存独立运行形态，见下方「桌宠独立形态保留」）。`desktop_pet.dll` **不再随包部署**（2026-12-25 单 dll 融合退役；pet crate 的 cdylib target 保留，仅存三方 ctypes 直载通道，见下）。
+`desktop-pet.exe` **已退役**（B3：`[[bin]]` target 摘除，独立运行形态随行协议 TCP 服务一并退役；pet crate 剩 rlib + cdylib 双 target，ctypes 三方直载通道保留）。`desktop_pet.dll` **不再随包部署**（2026-12-25 单 dll 融合退役；pet crate 的 cdylib target 保留，仅存三方 ctypes 直载通道，见下）。
 
 部署文件放 `plugins/` **顶层平面**，不建子目录：
 
@@ -96,17 +100,18 @@ cargo clippy --workspace --tests
 
 **全量交付（2026-12-20）。** 监督生命周期（探测→接管→拉起→保活→租约停机）、四工具（`desktoppet.query/act/launch/quit`）、声明式面板（四分区：状态/外观/行为/动作）与急停冻结全部落地；验收十二项见 docs 归档报告 `2026-12-20_桌宠插件壳与子进程执行体集成计划`（REPORT）。唯一挂账：发行签名端到端依赖 nemesis-verify 接入主程序（当前未接入，验签休眠态本地构建不受影响）。
 
+**B3 退役清理（2026-12-27）。** 壳侧旧形态（本机 TCP 行协议、端口文件握手、SupervisorConn、quit 事件监听、keepalive）整体退役：探测/查询/指令全走宿主桥 → 统一通道反连（pet 经 WS 反连 gateway，`pet_hub` 消费方注册表）。`desktop-pet.exe`（`[[bin]]`）与行协议专属验证脚本退役，pet 形态不再注入 `NEMESISBOT_HOME`（不读 config、不建 workspace、不监听端口），MCP server 改为 pet 宿主进程内常驻。反连枢纽（hub）缺席时 launch 诚实失败：10s 握手超时 → fail「拉起执行体后 10 秒内桌宠没有上线」→ backoff/gave_up。
+
 ## 桌宠独立形态保留
 
-`pet/` 下的桌宠本体照常可以脱离 NemesisBot 独立使用（2026-12-21 形态重构、2026-12-22 对话框改为桌宠进程内的窗口，两种形态都有；`--chat` 子进程模式退役），三形态与原项目一致：
+`pet/` 下的桌宠本体照常可以脱离 NemesisBot 的 gateway 装配独立使用（B3 后剩两形态；独立 exe 与独立 `--mcp` 入口已随 `[[bin]]` 退役）：
 
 | 形态 | 入口 | 说明 |
 |------|------|------|
-| 独立 exe | `desktop-pet.exe`（双击） | 自动带控制台进程 + MCP Server（8808）；对话框照常可呼出，没有对话通道时状态条提示「网关通道未连接」——外部 Agent 以 `{"hello":"channel"}` 握手连入即可充当 |
 | DLL | `desktop_pet.dll` | C ABI，见 `pet/src/ffi.rs` 文档；三方 ctypes 直载通道（NemesisBot 宿主形态 2026-12-25 起走 plugin_desktoppet.dll 的 pet_* 导出，此独立产物不再随包发布） |
-| MCP Server | `desktop-pet.exe --mcp [addr]` | HTTP JSON-RPC，见 `pet/INTEGRATION.md` |
+| MCP Server | pet 宿主进程内常驻 | HTTP JSON-RPC（`DESKTOP_PET_MCP` 指地址，`off` 关闭，缺省 `0.0.0.0:8808`），见 `pet/INTEGRATION.md`；独立 exe 时代的 `--mcp` 旗标入口随 `[[bin]]` 退役 |
 
-文档在 `pet/README.md`、`pet/INTEGRATION.md`、`pet/SKILL.md`，内容按独立项目原样保留。其中的 `cargo run --release` 一类命令现在要么在 `plugin-desktoppet/` 下带 `-p desktop-pet`，要么进 `pet/` 目录跑。
+文档在 `pet/README.md`、`pet/INTEGRATION.md`、`pet/SKILL.md`，内容按独立项目原样保留并随批次更新。pet crate 的构建在 `plugin-desktoppet/` 下带 `-p desktop-pet`，或进 `pet/` 目录跑。
 
 ## 相对原独立项目的改动
 
@@ -135,12 +140,10 @@ cargo clippy --workspace --tests
 
 ## 已知事项
 
-- **`pet` 曾长期未格式化**（已清零）：入库提交当时 `cargo fmt --all --check` 报约 360 处 diff、clippy 约 28 条告警，为保持与原项目逐字节一致没有重排；后续批次改动时已整体格式化并清掉告警——2026-12-22 核实本目录 `cargo fmt --all -- --check` 与 `cargo clippy --workspace --tests` 两项全零。
-- **构建时 2 条 `output filename collision` 警告**（Cargo 层，非代码）：bin 目标 `desktop-pet` 与 lib/cdylib 目标 `desktop_pet` 在 MSVC 下调试符号词干相同（`deps\desktop_pet.pdb`、`debug\desktop_pet.pdb`），两边各自覆盖对方的符号。只影响给 `desktop-pet.exe` 或 dll 挂调试器时能否对上符号，产物与运行不受影响；要消除只能给 bin 改名，`desktop-pet.exe` 这个产物名是设计选择，所以不处理。
+- **`pet` 曾长期未格式化**（已清零）：入库提交当时 `cargo fmt --all --check` 报约 360 处 diff、clippy 约 28 条告警，为保持与原项目逐字节一致没有重排；后续批次改动时已整体格式化并清掉告警——2026-12-22 核实两项全零。此后 12-22～12-27 各批次改动又落了几处基线告警（engine/model/anim/actions/test_support 约 17 条，非 B3 引入），`cargo clippy --workspace --tests` 退出码仍为 0。
 - `pet/src/app.rs` 含原始 NUL 字节（`0x00`）：文本搜索工具会把它当二进制，grep 要带 `-a`。
-- **`desktop-pet.exe` 是 console 子系统**：从没有控制台的父进程拉起必须带 `CREATE_NO_WINDOW`，否则弹黑窗。壳的监督模块负责这一点。
+- **执行体（nemesisbot.exe）是 console 子系统**：从没有控制台的父进程拉起必须带 `CREATE_NO_WINDOW`，否则弹黑窗。壳的监督模块负责这一点。
 - `pet/package_pet.bat`、`pet/package_mcp.bat` 是 **GBK 编码**：按 UTF-8 读会报错，要改得用保持编码的命令。
-- `pet/tools/verify_persist.py` 里留着原仓的硬编码路径（含 `DesktopPet3` 字样），未改。
-- 桌宠的运行期文件硬编码在 `%TEMP%`（`desktop-pet.port` / `.pid` / `.crash` / `.mcp.port` / `console_*.log`），日志与配置在 `%APPDATA%\desktop-pet\`，都没有环境变量覆盖口。
-- **一台机器只会有一个桌宠实例**：桌宠启动时会请已有实例退出（不分是谁启动的），端口/pid 文件退出时也不删。活性只能靠行协议握手判定。
+- 桌宠的运行期文件：`%APPDATA%\desktop-pet\`（`pet.log` / `config.json` / `actions.json` / `skins/`）+ `%TEMP%\desktop-pet.mcp.port`，都没有环境变量覆盖口（MCP 地址例外，`DESKTOP_PET_MCP`）。行协议时代的 `desktop-pet.port` / `.pid` / `.crash` / `console_*.log` 已随 B3 退役。
+- **一台机器只会有一个桌宠实例**：桌宠启动时会请已有实例退出（不分是谁启动的）。B3 起活性判定走统一通道反连（壳侧经 hub 查 state），不再有行协议握手。
 - 原独立项目目录（仓外）原样保留未动，其 `renders/`、`target/` 未搬入。

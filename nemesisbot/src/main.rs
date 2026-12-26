@@ -133,10 +133,10 @@ mod pet_hub;
 /// pet 运行形态入口（`NEMESISBOT_ROLE=desktoppet`，2026-12-21 桌宠进程
 /// 形态重构；同日拍板修正 = **纯桌宠宿主**）：进程内 plugin_desktoppet.dll
 /// （单 dll 融合）桌宠
-/// UI + 轻量待机，零 gateway 装配——聊天经 gateway 进程的 desktoppet 通道
-/// （gateway 读桌宠行协议端口文件反向连接）。壳 spawn（工序 2）与用户
-/// 直启共用入口；Windows-only（非 Windows 构建无桌宠形态，env 无短路点
-/// 按普通 CLI 处理）。
+/// UI + 轻量待机，零 gateway 装配——聊天经 ws_link WS 反连 gateway 统一
+/// 基础通道（B2 桥接形态；行协议端口文件随 B3 退役）。壳 spawn（工序 2）
+/// 与用户直启共用入口；Windows-only（非 Windows 构建无桌宠形态，env 无
+/// 短路点按普通 CLI 处理）。
 #[cfg(windows)]
 mod pet_worker;
 /// 项目注册表（config/projects.json）+ 项目常驻

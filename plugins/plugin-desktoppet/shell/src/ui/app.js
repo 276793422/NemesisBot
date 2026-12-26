@@ -277,7 +277,7 @@
 
   function renderSupervisor(s) {
     if (!s) {
-      ['sup-phase', 'sup-pid', 'sup-version', 'sup-port', 'sup-managed',
+      ['sup-phase', 'sup-pid', 'sup-version', 'sup-managed',
         'sup-relaunches', 'sup-failed'].forEach(function (id) { setText(id, '—'); });
       setText('sup-last-error', '—');
       $('sup-last-error').classList.add('hidden');
@@ -289,7 +289,6 @@
     setText('sup-phase', s.phase_label || s.phase || '—');
     setText('sup-pid', s.pid != null ? 'PID ' + s.pid : '不在运行');
     setText('sup-version', s.pet_version || '—');
-    setText('sup-port', s.port != null ? String(s.port) : '—');
     setText('sup-managed',
       s.managed === true ? '托管（随网关启停）' :
       s.managed === false ? '独立运行' : '—');
@@ -338,14 +337,8 @@
     setText('pet-current', s.current || '—');
     setText('pet-scheme', schemeName(s.scheme));
     setText('pet-pos', fmtPos(s.pos));
-    var h = s.hotkey || {};
-    setText('pet-hotkey', h.ok === true
-      ? (h.now || h.want || '—')
-      : (h.want ? '注册失败（期望 ' + h.want + '）' : '—'));
     setText('pet-click-through', fmtBool(s.click_through));
     setText('pet-top', fmtBool(s.always_on_top));
-    $('pet-click-through').classList.toggle('bad-text',
-      s.click_through === true && h.ok !== true);
 
     /* 开关（跳过聚焦中 / 刚提交未回读的） */
     SWITCH_KEYS.forEach(function (k) {
@@ -511,24 +504,6 @@
       setTimeout(pollPet, 500);
     }).catch(function (e) {
       logLine('漫游范围清除失败：' + e.message);
-    });
-  });
-
-  $('apply-hotkey').addEventListener('click', function () {
-    var v = $('console-hotkey').value.trim();
-    if (!v) { logLine('热键：先填一个键位（如 Ctrl+Alt+P）'); return; }
-    petAct('config_set', { key: 'console_hotkey', value: v }).then(function () {
-      /* 被拒仍 ok:true（只发 toast）——回读核对注册结果 */
-      return petQuery('state');
-    }).then(function (s) {
-      var h = (s && s.hotkey) || {};
-      var hint = h.ok === true
-        ? ('已生效：' + (h.now || v))
-        : ('注册失败，当前生效：' + (h.now || '不可用'));
-      setText('hotkey-hint', hint);
-      logLine('热键：' + hint);
-    }).catch(function (e) {
-      logLine('热键设置失败：' + e.message);
     });
   });
 

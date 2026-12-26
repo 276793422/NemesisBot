@@ -18,7 +18,8 @@
 //!   给在线客户端（desktoppet 通道订阅后转发进总线）；
 //! - 下行：通道 `{"action":"chat_show","text":..}` → 命令排水拦截 →
 //!   [`push_reply`] 入史 + 头顶气泡；
-//! - 在线态：状态条每帧直读 [`server::channels_online`]。
+//! - 在线态：状态条每帧直读 [`crate::ws_link::link_online`]（B2 起统一
+//!   通道反连 auth 面是唯一真相源）。
 //!
 //! 显隐：期望位是单一真相源——双击桌宠/右键菜单「对话」[`toggle`] 翻位，
 //! 关闭钮（X）/「隐藏」钮 [`close`] 落 false；主线程 `chat_service` 每圈
@@ -175,11 +176,12 @@ pub(crate) fn classify(line: &str) -> Option<ChatLine> {
     None
 }
 
-/// chat_status 应答（通道在线态现读进程级计数）
+/// chat_status 应答（通道在线态现读统一通道反连镜像——B2 起行协议通道
+/// 握手零消费方，`server::CHANNELS` 恒 0）
 pub(crate) fn chat_status_response() -> String {
     serde_json::json!({
         "ok": true,
-        "channel_online": server::channels_online() > 0,
+        "channel_online": crate::ws_link::link_online(),
     })
     .to_string()
 }

@@ -224,18 +224,13 @@ fn begin_case() -> std::sync::MutexGuard<'static, ()> {
     guard
 }
 
-/// 隔离 env：私有端口文件 + 不存在的执行体覆盖（监督器不会真的拉起桌宠）
+/// 隔离 env：不存在的执行体覆盖（监督器不会真的拉起桌宠）
 fn isolated_env(dir: &TempDir) -> EnvGuard {
-    EnvGuard::set(&[
-        (
-            executor::PORT_FILE_OVERRIDE_ENV,
-            dir.join("pet.port").to_str().expect("端口文件路径可编码"),
-        ),
-        (
-            executor::EXE_OVERRIDE_ENV,
-            "C:\\nonexistent\\desktop-pet.exe",
-        ),
-    ])
+    let _ = dir;
+    EnvGuard::set(&[(
+        executor::EXE_OVERRIDE_ENV,
+        "C:\\nonexistent\\nemesisbot.exe",
+    )])
 }
 
 // ---------------------------------------------------------------------------
@@ -244,7 +239,7 @@ fn isolated_env(dir: &TempDir) -> EnvGuard {
 
 #[test]
 fn path_from_cbuf_round_trips_unicode_path() {
-    let text = "C:\\用户\\三科道长\\desktop-pet.port";
+    let text = "C:\\用户\\三科道长\\desktop-pet.ws.json";
     // 宿主契约形态：缓冲带 \0 槽位，written 不含 \0
     let mut buf: Vec<c_char> = text.bytes().map(|b| b as c_char).collect();
     buf.push(0);
@@ -254,7 +249,7 @@ fn path_from_cbuf_round_trips_unicode_path() {
 
 #[test]
 fn path_from_cbuf_rejects_non_success_writes() {
-    let text = "C:\\somewhere\\pet.port";
+    let text = "C:\\somewhere\\pet.txt";
     let buf: Vec<c_char> = text.bytes().map(|b| b as c_char).collect();
     // 负数 = 错误码；0 = 没写字节
     assert_eq!(path_from_cbuf(&buf, -1), None);
@@ -417,7 +412,7 @@ fn init_rejects_null_or_version_zero_host() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn init_records_port_file_and_plugin_keys() {
+fn init_records_plugin_keys() {
     let _guard = begin_case();
     let dir = TempDir::new("lib-init");
     let _env = isolated_env(&dir);
@@ -450,74 +445,6 @@ fn init_records_port_file_and_plugin_keys() {
     assert_eq!(status["frozen"], false);
     assert_eq!(status["relaunches"], 0);
     assert_eq!(status["failed_attempts"], 0);
-    let port_file = status["port_file"].as_str().expect("port_file 应是字符串");
-    assert!(
-        port_file.ends_with("pet.port") && port_file.contains("desktoppet-shell-lib-init"),
-        "端口文件应是隔离私有路径，得到 {port_file}"
-    );
-}
-
-/// 无 override env 时，端口文件缺省落在宿主自有配置目录（本 gateway 私有会合点）
-#[test]
-fn init_port_file_defaults_to_owned_config_dir() {
-    let _guard = begin_case();
-    let dir = TempDir::new("lib-owned");
-    set_config_dir(&dir);
-    assert_eq!(
-        // SAFETY: host 指向调用期有效的栈上 vtable；config 传 null
-        unsafe { np_init(&test_host_with_config(), std::ptr::null()) },
-        NP_OK
-    );
-    let status = status_json().expect("init 后应有状态");
-    let port_file = status["port_file"].as_str().expect("port_file 应是字符串");
-    assert!(
-        port_file.ends_with(executor::PORT_FILE_NAME) && port_file.contains("lib-owned"),
-        "无 override env 时端口文件应落在宿主自有配置目录，得到 {port_file}"
-    );
-    clear_config_dir();
-}
-
-/// 显式 override env 优先于宿主自有配置目录（测试隔离缝保留）
-#[test]
-fn init_port_file_env_override_beats_owned_config_dir() {
-    let _guard = begin_case();
-    let owned = TempDir::new("lib-owned-pre");
-    let dir = TempDir::new("lib-override");
-    set_config_dir(&owned);
-    let explicit = dir.path.join("explicit.pet.port");
-    let _env = EnvGuard::set(&[(
-        executor::PORT_FILE_OVERRIDE_ENV,
-        explicit.to_str().expect("端口文件路径可编码"),
-    )]);
-    assert_eq!(
-        // SAFETY: host 指向调用期有效的栈上 vtable；config 传 null
-        unsafe { np_init(&test_host_with_config(), std::ptr::null()) },
-        NP_OK
-    );
-    let status = status_json().expect("init 后应有状态");
-    let port_file = status["port_file"].as_str().expect("port_file 应是字符串");
-    assert_eq!(
-        std::path::Path::new(port_file),
-        explicit.as_path(),
-        "显式 override env 应压过自有配置目录，得到 {port_file}"
-    );
-    drop(_env);
-    clear_config_dir();
-}
-
-/// 宿主未给自有配置目录（vtable 缺席）且无 override env → 降级全局 temp（独立形态发现）
-#[test]
-fn init_port_file_falls_back_to_global_temp_without_owned_dir() {
-    let _guard = begin_case();
-    assert_eq!(init_with_test_host(), NP_OK);
-    let status = status_json().expect("init 后应有状态");
-    let port_file = status["port_file"].as_str().expect("port_file 应是字符串");
-    let expected = std::env::temp_dir().join(executor::PORT_FILE_NAME);
-    assert_eq!(
-        std::path::Path::new(port_file),
-        expected.as_path(),
-        "自有目录缺席应降级全局 temp 兜底，得到 {port_file}"
-    );
 }
 
 #[test]
@@ -719,22 +646,15 @@ fn estop_notifies_live_pet_auto_stop_and_stop_never_quits() {
         return;
     }
     let dir = TempDir::new("lib-estop-live");
-    let port_file = dir.join("pet.port");
-    let _env = EnvGuard::set(&[
-        (
-            executor::PORT_FILE_OVERRIDE_ENV,
-            port_file.to_str().expect("端口文件路径可编码"),
-        ),
-        (
-            executor::EXE_OVERRIDE_ENV,
-            "C:\\nonexistent\\desktop-pet.exe",
-        ),
-    ]);
-    let pet = FakePet::start_on(&port_file, 424_242, 0);
+    let _env = isolated_env(&dir);
     assert_eq!(init_with_test_host(), NP_OK);
+    // 假桌宠在 init **之后**上场（自报托管形态 + 版本）：np_init 会按宿主
+    // vtable 重装宿主桥槽（测试宿主 request_consumer=None），先装替身会被
+    // 它清掉。监督器的接管探测、状态轮询与 auto_stop 都经桥到达它
+    let pet = FakePet::start(424_242);
     assert_eq!(np_start(), NP_OK);
 
-    // 监督器应探测到假桌宠并接管（假桌宠自报托管形态 + 版本）
+    // 监督器应探测到假桌宠并接管
     let reached = wait_until(std::time::Duration::from_secs(15), || {
         status_json().is_some_and(|s| s["phase"] == "running")
     });
@@ -742,7 +662,6 @@ fn estop_notifies_live_pet_auto_stop_and_stop_never_quits() {
     let status = status_json().expect("状态在场");
     assert_eq!(status["pid"], 424242);
     assert_eq!(status["managed"], true);
-    assert!(status["port"].as_u64().is_some());
 
     // 急停：工具面冻结 + auto_stop 沿上送达假桌宠
     assert_eq!(np_emergency_stop(1), NP_OK);
@@ -755,7 +674,7 @@ fn estop_notifies_live_pet_auto_stop_and_stop_never_quits() {
         pet.commands()
     );
 
-    // 停机只断监督者连接：不发 quit（壳不结束任何桌宠进程）
+    // 停机不发 quit（壳不结束任何桌宠进程；托管桌宠寿命由反连租约裁决）
     assert_eq!(np_shutdown(), NP_OK);
     std::thread::sleep(std::time::Duration::from_millis(300));
     let commands = pet.commands();

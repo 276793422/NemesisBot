@@ -267,9 +267,6 @@ fn cmd_run(dir: &str) -> Result<()> {
     cmd.args(["gateway", "--local"])
         .current_dir(&target)
         .env("NEMESISBOT_NO_COLOR", "1");
-    // 桌宠通道隔离（channels.desktoppet 缺省开，2026-12-25）：节点 gateway
-    // 不得连上本机真实桌宠（真相源 test-harness::isolate_desktop_pet_port_file）。
-    test_harness::isolate_desktop_pet_port_file(&mut cmd);
     let mut child = cmd.spawn().context("Failed to start nemesisbot gateway")?;
 
     let status = child.wait().context("Failed to wait for nemesisbot")?;

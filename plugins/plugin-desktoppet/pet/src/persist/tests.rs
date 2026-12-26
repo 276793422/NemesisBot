@@ -1,6 +1,6 @@
 //! persist.rs 的测试模块（BUG-20261224-017 回归锁：坏配置一律落默认值——
 //! 非有限分量 / 负宽高的历史 roam_area 不得静默落 inf 进 anim 的变量边界
-//! clamp；无修饰键的历史 console_hotkey 不得注册成全局吞键热键）。
+//! clamp）。
 use super::*;
 
 #[test]
@@ -33,16 +33,4 @@ fn valid_saved_roam_area_applies() {
     assert_eq!(s.roam_area, Some([100.0, 200.0, 900.0, 500.0]));
     apply_saved(&mut s, &json!({"roam_area": null}));
     assert_eq!(s.roam_area, None);
-}
-
-#[test]
-fn saved_hotkey_without_modifier_is_ignored() {
-    let mut s = Shared::default();
-    apply_saved(&mut s, &json!({"console_hotkey": "P"}));
-    assert_eq!(
-        s.console_hotkey, "Ctrl+Alt+P",
-        "无修饰键的历史值必须忽略（保持默认）"
-    );
-    apply_saved(&mut s, &json!({"console_hotkey": "Ctrl+Alt+O"}));
-    assert_eq!(s.console_hotkey, "Ctrl+Alt+O", "合法历史值照常应用");
 }

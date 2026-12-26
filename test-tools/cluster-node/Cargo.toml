@@ -13,9 +13,6 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
 rand = "0.8"
-# 桌宠通道端口文件隔离（gateway --local 拉起时注入私有落点；真相源
-# test-harness::isolate_desktop_pet_port_file）
-test-harness = { path = "../test-harness" }
 
 [lints]
 workspace = true

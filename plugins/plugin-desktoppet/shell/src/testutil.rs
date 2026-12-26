@@ -1,15 +1,24 @@
 //! 测试辅助（只在测试构建里编译）：临时目录、假执行体脚本、假桌宠。
 //!
-//! 假桌宠照协议真相源（`pet/src/server.rs` / `pet/src/engine.rs`）应答，
-//! 并留出几个故障注入开关：挂起（引擎不应答）、半开（什么都不回）、
-//! 崩溃（断掉全部连接且不广播事件）。
+//! 假桌宠经宿主桥（[`crate::host_bridge`] 的 FFI 槽）接进请求链路（B3 形态
+//! ——行协议 TCP 已退役，替身随之从「TCP 假服务器」改成「桥层的假消费方」）。
+//! 故障注入开关对齐桥语义：挂起（引擎不应答 → hub 超时信封）、链路断开
+//! （进程活着但反连链路丢了 → `consumer connection lost`）、退出（进程没了
+//! → `no active consumer connection`）。
+//!
+//! 纪律：
+//! - 路由名校验与宿主同源：[`fake_request`] 只认 [`HUB_REGISTERED_NAME`]，
+//!   路由名回归（把裸身份名当路由键投递）会在测试面现形，而不是被替身
+//!   放过去。
+//! - 全局槽跨测试存活：[`FakePet::start`] 替换槽内旧替身；[`clear_active_pet`]
+//!   供测试台构造时清槽，防上一用例的假桌宠被本用例的监督线程误接管。
 
 #![allow(dead_code)]
 
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,10 +32,10 @@ pub struct TempDir {
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 进程级串行锁：触碰全局状态（宿主日志槽 / 插件状态槽 / 进程 env）的
-/// 测试一律取此锁——同一测试二进制内测试默认多线程并行，全局态互扰 =
-/// 假红。crate 单测（lib_tests / logging tests）与集成测试二进制各自持有
-/// 自己的锁实例，互不相干。
+/// 进程级串行锁：触碰全局状态（宿主桥槽 / 假桌宠槽 / 宿主日志槽 / 进程
+/// env）的测试一律取此锁——同一测试二进制内测试默认多线程并行，全局态
+/// 互扰 = 假红。crate 单测（lib_tests / logging tests）与集成测试二进制
+/// 各自持有自己的锁实例，互不相干。
 pub fn global_lock() -> std::sync::MutexGuard<'static, ()> {
     static GLOBAL: Mutex<()> = Mutex::new(());
     GLOBAL.lock().unwrap_or_else(|e| e.into_inner())
@@ -96,326 +105,303 @@ pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// 起一个只接一次连接的原始 TCP 服务，返回端口（给「不是桌宠的行协议
-/// 程序」「超长行」这类畸形应答用）
-pub fn raw_server(handler: impl FnOnce(TcpStream) + Send + 'static) -> u16 {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("原始服务绑端口");
-    let port = listener.local_addr().expect("原始服务取端口").port();
-    std::thread::spawn(move || {
-        if let Ok((stream, _)) = listener.accept() {
-            handler(stream);
-        }
-    });
-    port
-}
+/// 宿主枢纽登记的插件注册名（= [`crate::PLUGIN_FILE_STEM`]）。替身按这个
+/// 名字校验路由：假桥与真宿主必须认同一个名字，B2 的路由名混淆缺陷在这
+/// 道闸上现形。
+pub const HUB_REGISTERED_NAME: &str = "plugin_desktoppet";
 
-/// 假桌宠对握手的反应方式
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Greeting {
-    /// 真桌宠：握手回 `{"ok":true}`
-    Pet,
-    /// 端口被别的行协议程序复用：握手回别的帧
-    Foreign,
-    /// 接受连接后立刻关闭
-    Slam,
-}
-
-/// 假桌宠自报的版本号
+/// 假桌宠的状态行版本号（state 应答里的 version 字段）
 pub const FAKE_PET_VERSION: &str = "9.9.9-fake";
 
-struct FakeInner {
-    pid: u32,
-    greeting: Greeting,
-    /// 引擎挂起：state 回桌宠侧超时帧
-    suspended: AtomicBool,
-    /// 半开：什么都不回
-    muted: AtomicBool,
-    /// 非握手命令一律拒绝
-    rejecting: AtomicBool,
-    /// 每次应答前先广播一个事件帧
-    chatty: AtomicBool,
-    open: AtomicBool,
-    conn_seq: AtomicU64,
-    listener: Mutex<Option<TcpListener>>,
-    commands: Mutex<Vec<String>>,
-    /// 在线连接（id, 写端）；连接线程退出时按 id 摘除
-    conns: Mutex<Vec<(u64, TcpStream)>>,
-    /// 覆盖 state 应答的原始行（None = 正常应答）
-    state_line: Mutex<Option<String>>,
+/// 宿主 -6 信封消息（桥断开、进程不在）——与真实 hub 的错误串同形，
+/// `classify_host_error` 据此分类
+const ERR_NO_CONNECTION: &str = "no active consumer connection";
+const ERR_LINK_LOST: &str = "consumer connection lost";
+const ERR_REQUEST_TIMEOUT: &str = "consumer request timeout after 3s";
+
+/// 全局假桌宠槽：`request_consumer` 桥的替身按它找「当前在场的假桌宠」。
+/// `FakePet::start` 替换（模拟新实例接管桥），进程退出 / drop 不摘（槽由
+/// 下一次 start 覆盖，测试台构造时清槽防串扰）。
+static BRIDGE_INNER: Mutex<Option<Arc<FakeInner>>> = Mutex::new(None);
+
+fn slot_lock() -> std::sync::MutexGuard<'static, Option<Arc<FakeInner>>> {
+    BRIDGE_INNER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 假桌宠：照协议真相源应答的本地 TCP 服务
+/// 装假桥（幂等：`install_raw` 直接覆盖两个函数指针槽）。每个会碰请求链路
+/// 的测试台 / 替身构造前调一次。
+pub fn ensure_bridge_installed() {
+    crate::host_bridge::install_raw(Some(fake_request), Some(fake_free));
+}
+
+/// 清掉全局槽里的假桌宠（测试台构造时调：上一用例的替身不许被本用例
+/// 误接管）
+pub fn clear_active_pet() {
+    *slot_lock() = None;
+}
+
+/// 当前槽里的假桌宠（测试台强杀替身按它定位「活跃消费者」）
+pub fn active_pet() -> Option<FakePet> {
+    slot_lock().as_ref().map(|inner| FakePet {
+        inner: Arc::clone(inner),
+    })
+}
+
+/// 假桌宠内部状态（[`FakePet`] 是它的借用面）
+#[derive(Debug)]
+struct FakeInner {
+    pid: u32,
+    /// 桥上有没有活的消费者连接（进程退出 = false）
+    open: AtomicBool,
+    /// -1 = 还活着；>= 0 = 已退出（退出码）
+    exit_status: AtomicI32,
+    /// 挂起：引擎不应答，一切请求回 hub 超时信封（分类 = Reply::Timeout）
+    suspended: AtomicBool,
+    /// 拒绝一切指令（`no such action`）——先于挂起判定
+    rejecting: AtomicBool,
+    /// 反连链路断开（进程活着）：请求在桥上就断掉（Unreachable）
+    link_down: AtomicBool,
+    /// 收到 quit 不退出（滞留形态：监督线程按用户关闭记账 + 强杀）
+    quit_no_exit: AtomicBool,
+    /// 覆盖 state 应答的原始行（None = 标准帧）
+    state_line: Mutex<Option<String>>,
+    /// 收到的指令（按序，带毫秒时间戳——收进即记录，挂起 / 拒绝不影响）
+    commands: Mutex<Vec<(String, u64)>>,
+    t0: Instant,
+}
+
+impl FakeInner {
+    fn record(&self, line: &str) {
+        let at = self.t0.elapsed().as_millis() as u64;
+        self.commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((line.to_string(), at));
+    }
+
+    fn commands(&self) -> Vec<String> {
+        self.commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(line, _)| line.clone())
+            .collect()
+    }
+}
+
+/// 假桌宠（桥注入形态）：`start` 把自己挂上全局槽，后续一切经宿主桥的
+/// 请求（监督线程的探测 / 工具的指令）都会落到它头上。
+#[derive(Debug)]
 pub struct FakePet {
     inner: Arc<FakeInner>,
 }
 
 impl FakePet {
-    /// 起一个假桌宠并把端口写进端口文件
-    pub fn start(port_file: &Path, pid: u32) -> Self {
-        Self::start_with(port_file, pid, Greeting::Pet)
-    }
-
-    pub fn start_with(port_file: &Path, pid: u32, greeting: Greeting) -> Self {
-        Self::bind(port_file, pid, greeting, 0)
-    }
-
-    /// 起一个假桌宠，监听指定端口（考验「端口文件被改写」「端口被复用」
-    /// 这类场景）
-    pub fn start_on(port_file: &Path, pid: u32, port: u16) -> Self {
-        Self::bind(port_file, pid, Greeting::Pet, port)
-    }
-
-    fn bind(port_file: &Path, pid: u32, greeting: Greeting, port: u16) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", port)).expect("假桌宠绑端口");
-        listener.set_nonblocking(true).expect("假桌宠监听设非阻塞");
-        let port = listener.local_addr().expect("假桌宠取端口").port();
-        if let Some(parent) = port_file.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(port_file, port.to_string()).expect("写端口文件");
-        let inner = Arc::new(FakeInner {
-            pid,
-            greeting,
-            suspended: AtomicBool::new(false),
-            muted: AtomicBool::new(false),
-            rejecting: AtomicBool::new(false),
-            chatty: AtomicBool::new(false),
-            open: AtomicBool::new(true),
-            conn_seq: AtomicU64::new(0),
-            listener: Mutex::new(Some(listener)),
-            commands: Mutex::new(Vec::new()),
-            conns: Mutex::new(Vec::new()),
-            state_line: Mutex::new(None),
-        });
-        let worker = Arc::clone(&inner);
-        std::thread::spawn(move || worker.serve());
-        Self { inner }
+    /// 起一个假桌宠并接上桥（替换槽内旧替身——模拟新实例接管）
+    pub fn start(pid: u32) -> Self {
+        ensure_bridge_installed();
+        let pet = Self {
+            inner: Arc::new(FakeInner {
+                pid,
+                open: AtomicBool::new(true),
+                exit_status: AtomicI32::new(-1),
+                suspended: AtomicBool::new(false),
+                rejecting: AtomicBool::new(false),
+                link_down: AtomicBool::new(false),
+                quit_no_exit: AtomicBool::new(false),
+                state_line: Mutex::new(None),
+                commands: Mutex::new(Vec::new()),
+                t0: Instant::now(),
+            }),
+        };
+        *slot_lock() = Some(Arc::clone(&pet.inner));
+        pet
     }
 
     pub fn pid(&self) -> u32 {
         self.inner.pid
     }
 
-    /// 崩溃 / 被杀：断掉全部连接、停止监听，不广播任何事件（端口文件留着——
-    /// 真桌宠退出时也不删它）
+    /// 退出码（-1 = 还活着）
+    pub fn exit_status(&self) -> i32 {
+        self.inner.exit_status.load(Ordering::SeqCst)
+    }
+
+    /// 以给定退出码结束进程（桥上连接随之消失；槽保留，等下一次 start 覆盖）
+    pub fn exit_with(&self, status: i32) {
+        self.inner.exit_status.store(status, Ordering::SeqCst);
+        self.inner.open.store(false, Ordering::SeqCst);
+    }
+
+    /// 崩溃（退出码 1）
     pub fn kill(&self) {
-        self.inner.open.store(false, Ordering::Relaxed);
-        self.inner.listener.lock().expect("假桌宠监听锁").take();
-        let mut conns = self.inner.conns.lock().expect("假桌宠连接表锁");
-        for (_, conn) in conns.iter() {
-            let _ = conn.shutdown(Shutdown::Both);
-        }
-        conns.clear();
+        self.exit_with(1);
     }
 
-    /// 向全部在线连接广播一帧
-    pub fn broadcast(&self, frame: &Value) {
-        let mut line = frame.to_string();
-        line.push('\n');
-        self.inner.broadcast_line(&line);
-    }
-
-    /// 广播退出事件（`reason` = None 表示用户关闭）
-    pub fn broadcast_quit(&self, reason: Option<&str>) {
-        match reason {
-            Some(reason) => self.broadcast(&json!({ "event": "quit", "reason": reason })),
-            None => self.broadcast(&json!({ "event": "quit" })),
-        }
-    }
-
-    /// 引擎挂起（锁屏 / 睡眠）：state 回桌宠侧超时帧
+    /// 挂起 / 恢复（引擎不应答 ↔ 一切请求回超时信封）
     pub fn set_suspended(&self, on: bool) {
-        self.inner.suspended.store(on, Ordering::Relaxed);
+        self.inner.suspended.store(on, Ordering::SeqCst);
     }
 
-    /// 半开连接：收到什么都不回
-    pub fn set_muted(&self, on: bool) {
-        self.inner.muted.store(on, Ordering::Relaxed);
-    }
-
-    /// 非握手命令一律回 `ok:false`
+    /// 拒绝 / 恢复指令处理
     pub fn set_rejecting(&self, on: bool) {
-        self.inner.rejecting.store(on, Ordering::Relaxed);
+        self.inner.rejecting.store(on, Ordering::SeqCst);
     }
 
-    /// 每次应答前先广播一个动作事件（考验读应答时跳帧）
-    pub fn set_chatty(&self, on: bool) {
-        self.inner.chatty.store(on, Ordering::Relaxed);
+    /// 断开 / 恢复反连链路（进程活着，请求在桥上断掉）
+    pub fn set_link_down(&self, on: bool) {
+        self.inner.link_down.store(on, Ordering::SeqCst);
     }
 
-    /// 覆盖 state 应答的原始行（None = 正常应答）
+    /// 收到 quit 不退出（滞留形态）
+    pub fn set_quit_no_exit(&self, on: bool) {
+        self.inner.quit_no_exit.store(on, Ordering::SeqCst);
+    }
+
+    /// 覆盖 state 应答的原始行（畸形应答注入面）
     pub fn set_state_line(&self, line: Option<&str>) {
-        *self.inner.state_line.lock().expect("假桌宠状态覆盖锁") = line.map(str::to_string);
+        *self
+            .inner
+            .state_line
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = line.map(str::to_string);
     }
 
-    /// 收到的全部命令行（含握手）
+    /// 收到的指令（按序；只取指令行，不带时间戳）
     pub fn commands(&self) -> Vec<String> {
-        self.inner.commands.lock().expect("假桌宠命令表锁").clone()
+        self.inner.commands()
     }
 
-    /// 在线连接数
-    pub fn connection_count(&self) -> usize {
-        self.inner.conns.lock().expect("假桌宠连接表锁").len()
+    /// 距上一条指令过去了多久（静默断言面）
+    pub fn quiet_for(&self) -> Duration {
+        let last = self
+            .inner
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .map(|(_, at)| *at)
+            .unwrap_or(0);
+        self.inner
+            .t0
+            .elapsed()
+            .saturating_sub(Duration::from_millis(last))
     }
 }
 
-impl std::fmt::Debug for FakePet {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FakePet")
-            .field("pid", &self.inner.pid)
-            .field("greeting", &self.inner.greeting)
-            .finish_non_exhaustive()
+/// 假桥的 request_consumer：把宿主桥的 FFI 调用送进全局槽里的假桌宠。
+///
+/// 应答契约（对齐真 hub + [`crate::host_bridge::request`] 的分类面）：
+/// - 路由名不是 [`HUB_REGISTERED_NAME`] → -6 信封（B2 纪律：假桥不放行）
+/// - 槽空 / 进程已退出 → -6 `no active consumer connection`
+/// - 链路断开 → -6 `consumer connection lost`
+/// - 拒绝态 → 0 `{"ok":false,"err":"no such action"}`（先于挂起判定）
+/// - 挂起态 → -6 hub 超时信封（分类 = Reply::Timeout）
+/// - 其余按动作分发（state / list / config_get / quit / 通用回执）
+extern "C" fn fake_request(
+    plugin_name: *const c_char,
+    payload: *const c_char,
+    _timeout_ms: u32,
+    out_response: *mut *mut c_char,
+) -> i32 {
+    let route = unsafe {
+        if plugin_name.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(plugin_name).to_string_lossy().into_owned()
+        }
+    };
+    let line = unsafe {
+        if payload.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(payload).to_string_lossy().into_owned()
+        }
+    };
+    let (code, body) = serve_via_bridge(&route, &line);
+    match CString::new(body) {
+        Ok(body) => {
+            unsafe { *out_response = body.into_raw() };
+            code
+        }
+        Err(_) => -2,
     }
 }
 
-impl FakeInner {
-    fn serve(self: Arc<Self>) {
-        loop {
-            if !self.open.load(Ordering::Relaxed) {
-                return;
-            }
-            let accepted = {
-                let guard = self.listener.lock().expect("假桌宠监听锁");
-                match guard.as_ref() {
-                    Some(listener) => listener.accept(),
-                    None => return,
-                }
-            };
-            match accepted {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nodelay(true);
-                    let worker = Arc::clone(&self);
-                    std::thread::spawn(move || worker.serve_conn(stream));
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(5)),
-            }
-        }
+/// 假桥的 free_string（配平 [`fake_request`] 分配的应答串）
+extern "C" fn fake_free(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        unsafe { drop(CString::from_raw(ptr)) };
+    }
+}
+
+/// 假桥的应答编排（路由校验 → 在场判定 → 记账 → 故障闸 → 分发）
+fn serve_via_bridge(route: &str, line: &str) -> (i32, String) {
+    if route != HUB_REGISTERED_NAME {
+        return (
+            -6,
+            json!({ "error": format!("no consumer hub for plugin '{route}'") }).to_string(),
+        );
+    }
+    let Some(inner) = slot_lock().clone() else {
+        return (-6, json!({ "error": ERR_NO_CONNECTION }).to_string());
+    };
+    let pet = FakePet { inner };
+    if pet.exit_status() >= 0 || !pet.inner.open.load(Ordering::SeqCst) {
+        return (-6, json!({ "error": ERR_NO_CONNECTION }).to_string());
+    }
+    if pet.inner.link_down.load(Ordering::SeqCst) {
+        return (-6, json!({ "error": ERR_LINK_LOST }).to_string());
+    }
+    // 指令收进即记账（挂起 / 拒绝形态也留痕——监督线程与工具面都能断言
+    // 「指令送到过」）
+    pet.inner.record(line);
+
+    if pet.inner.rejecting.load(Ordering::SeqCst) {
+        return (
+            0,
+            json!({ "ok": false, "err": "no such action" }).to_string(),
+        );
+    }
+    if pet.inner.suspended.load(Ordering::SeqCst) {
+        return (-6, json!({ "error": ERR_REQUEST_TIMEOUT }).to_string());
     }
 
-    fn serve_conn(self: Arc<Self>, stream: TcpStream) {
-        let conn_id = self.conn_seq.fetch_add(1, Ordering::Relaxed);
-        // 监听套接字是非阻塞的：被接受的连接显式回到阻塞模式（各平台对
-        // 「接受出的套接字继不继承非阻塞」不一致），下面的读超时才成立
-        let _ = stream.set_nonblocking(false);
-        let registered = stream.try_clone().expect("假桌宠连接写端克隆");
-        self.conns
+    let Ok(parsed) = serde_json::from_str::<Value>(line) else {
+        return (0, json!({ "ok": false, "err": "bad json" }).to_string());
+    };
+    let reply = match parsed.get("action").and_then(Value::as_str) {
+        Some("state") => match pet
+            .inner
+            .state_line
             .lock()
-            .expect("假桌宠连接表锁")
-            .push((conn_id, registered));
-        self.serve_loop(&stream);
-        self.conns
-            .lock()
-            .expect("假桌宠连接表锁")
-            .retain(|(id, _)| *id != conn_id);
-    }
-
-    fn serve_loop(self: &Arc<Self>, stream: &TcpStream) {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
-        let Ok(mut writer) = stream.try_clone() else {
-            return;
-        };
-        let Ok(reader) = stream.try_clone() else {
-            return;
-        };
-        let mut reader = BufReader::new(reader);
-        loop {
-            if !self.open.load(Ordering::Relaxed) {
-                return;
-            }
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) => return,
-                Ok(_) => {
-                    let trimmed = line.trim_end().to_string();
-                    self.commands
-                        .lock()
-                        .expect("假桌宠命令表锁")
-                        .push(trimmed.clone());
-                    if self.greeting == Greeting::Slam {
-                        return;
-                    }
-                    if let Some(reply) = self.reply(&trimmed)
-                        && writeln!(writer, "{reply}").is_err()
-                    {
-                        return;
-                    }
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            Some(overridden) => overridden,
+            None => json!({
+                "ok": true,
+                "state": {
+                    "status": "idle",
+                    "pid": pet.pid(),
+                    "managed": true,
+                    "version": FAKE_PET_VERSION,
                 }
-                Err(ref e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
-                }
-                Err(_) => return,
+            })
+            .to_string(),
+        },
+        Some("list") => json!({ "ok": true, "actions": [] }).to_string(),
+        Some("config_get") => {
+            let key = parsed.get("key").cloned().unwrap_or(Value::Null);
+            json!({ "ok": true, "key": key, "value": false }).to_string()
+        }
+        Some("quit") => {
+            if !pet.inner.quit_no_exit.load(Ordering::SeqCst) {
+                pet.exit_with(0);
             }
+            json!({ "ok": true, "queued": 1 }).to_string()
         }
-    }
-
-    fn reply(&self, line: &str) -> Option<String> {
-        let frame: Value = match serde_json::from_str(line) {
-            Ok(frame) => frame,
-            Err(_) => return Some(r#"{"ok":false,"err":"bad json"}"#.to_string()),
-        };
-        let action = frame.get("action").and_then(Value::as_str).unwrap_or("");
-        let is_hello = action == "hello" || frame.get("hello").is_some();
-        if is_hello {
-            if self.greeting == Greeting::Foreign {
-                return Some(r#"{"ok":false,"err":"who are you"}"#.to_string());
-            }
-            return Some(r#"{"ok":true}"#.to_string());
-        }
-        if self.greeting != Greeting::Pet {
-            return None;
-        }
-        // 半开 / 服务线程停摆：握手照常回（监听线程还活着，探测才能判定
-        // 「桌宠还在场」），握手之后的任何请求都不回
-        if self.muted.load(Ordering::Relaxed) {
-            return None;
-        }
-        if self.chatty.load(Ordering::Relaxed) {
-            self.broadcast_line("{\"event\":\"action\",\"name\":\"say\",\"phase\":\"start\"}\n");
-        }
-        if self.rejecting.load(Ordering::Relaxed) {
-            return Some(r#"{"ok":false,"err":"no such action"}"#.to_string());
-        }
-        // 引擎挂起：服务线程照常收命令，引擎 2 秒没处理——回桌宠侧超时帧
-        if self.suspended.load(Ordering::Relaxed) {
-            return Some(r#"{"ok":false,"err":"timeout"}"#.to_string());
-        }
-        if action == "state" {
-            if let Some(custom) = self.state_line.lock().expect("假桌宠状态覆盖锁").as_ref()
-            {
-                return Some(custom.clone());
-            }
-            return Some(self.state_frame().to_string());
-        }
-        if action == "list" {
-            return Some(r#"{"ok":true,"actions":[]}"#.to_string());
-        }
-        if action == "config_get" {
-            let key = frame.get("key").cloned().unwrap_or(Value::Null);
-            return Some(json!({ "ok": true, "key": key, "value": false }).to_string());
-        }
-        Some(r#"{"ok":true,"queued":1}"#.to_string())
-    }
-
-    /// 正常的 state 应答帧
-    fn state_frame(&self) -> Value {
-        json!({
-            "ok": true,
-            "state": {
-                "status": "idle",
-                "pid": self.pid,
-                "managed": true,
-                "version": FAKE_PET_VERSION,
-            }
-        })
-    }
-
-    fn broadcast_line(&self, line: &str) {
-        let mut conns = self.conns.lock().expect("假桌宠连接表锁");
-        conns.retain_mut(|(_, conn)| conn.write_all(line.as_bytes()).is_ok());
-    }
+        _ => json!({ "ok": true, "queued": 1 }).to_string(),
+    };
+    (0, reply)
 }

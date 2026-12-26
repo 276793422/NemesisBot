@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
-    /// 正在拉起执行体、等端口握手
+    /// 正在拉起执行体、等桌宠上线（hub 反连可查到身份）
     Starting,
-    /// 监督者事件连接在线
+    /// 桌宠在场（state 轮询与工具请求可达）
     Running,
     /// 丢了桌宠，退避后重拉
     Backoff,
@@ -96,27 +96,24 @@ impl Phase {
 /// 监督时序参数（生产值见 [`Timing::default`]；测试注入缩小值）
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
-    /// TCP 连接超时
-    pub connect_timeout: Duration,
-    /// 拉起执行体后等端口握手的上限
+    /// 拉起执行体后等桌宠上线的上限（轮询 hub 查询直到 state 有身份）
     pub handshake_wait: Duration,
-    /// 等端口握手期间的复查步长
+    /// 等桌宠上线期间的复查步长
     pub handshake_poll: Duration,
-    /// 探测首行握手的应答等待
-    pub probe_hello_timeout: Duration,
-    /// 探测 state 请求的应答等待（桌宠服务线程对引擎 2 秒超时，留余量）
+    /// 状态轮询的应答等待（桌宠服务线程对引擎 2 秒超时，留余量）
     pub probe_state_timeout: Duration,
     /// 工具请求的应答等待
     pub command_timeout: Duration,
-    /// 事件连接单次读的等待（= 监督线程的 tick）
+    /// 监督线程每拍的观察粒度（子进程退出观察按这个步长轮询）
     pub event_tick: Duration,
-    /// 事件连接保活间隔（桌宠侧 600 秒无数据即断开）
-    pub keepalive_interval: Duration,
-    /// 保活发出后等应答的上限，超了判连接半开
-    pub keepalive_timeout: Duration,
-    /// 桌宠挂起（握手成立、引擎不应答）时重读状态的间隔
-    pub unresponsive_refresh: Duration,
-    /// 丢失桌宠后等后继实例的窗口（崩溃兜底 3 秒后重拉，给足启动时间）
+    /// 状态轮询间隔：在场期间定期向桌宠查 state——既是身份/版本刷新，
+    /// 也是无句柄桌宠（接管形态）的死亡探针（进程退出 → hub 链路掉 →
+    /// 下一拍查询不可达）。缺省 3 秒：死亡检出 ≤ 一拍余量，quit 工具的
+    /// 5 秒等待窗口也盖得住
+    pub state_poll_interval: Duration,
+    /// 丢失桌宠后等后继实例的窗口（崩溃兜底 3 秒后重拉，给足启动时间；
+    /// 同时也是 ws_link 瞬时断连的 blip 保护窗——窗口内重连上来的桌宠
+    /// 直接接管，不触发重拉）
     pub successor_wait: Duration,
     /// 等后继 / 慢轮询的复查步长
     pub reprobe_step: Duration,
@@ -134,6 +131,10 @@ pub struct Timing {
     /// 工具请求撞上「启动中 / 退避中」时最多等多久。要盖得住一次完整的
     /// 拉起（预检 3 秒 + 等握手 10 秒 + 余量）——面板的唤出才等得到确定结局
     pub tool_start_wait: Duration,
+    /// quit 指令送达后等桌宠自行退出的窗口，超时走强制结束兜底
+    /// （[`crate::platform::terminate_pid_verified`]）。生产 5 秒，测试注入
+    /// 毫秒级
+    pub quit_kill_wait: Duration,
     /// 退避阶梯的单位时长（第 n 次失败的退避 = [`backoff_secs`] × 本值；
     /// 生产 1 秒，测试注入毫秒级）
     pub backoff_unit: Duration,
@@ -142,16 +143,12 @@ pub struct Timing {
 impl Default for Timing {
     fn default() -> Self {
         Self {
-            connect_timeout: Duration::from_millis(500),
             handshake_wait: Duration::from_secs(10),
             handshake_poll: Duration::from_millis(200),
-            probe_hello_timeout: Duration::from_secs(1),
             probe_state_timeout: Duration::from_secs(3),
             command_timeout: Duration::from_secs(3),
             event_tick: Duration::from_millis(200),
-            keepalive_interval: Duration::from_secs(120),
-            keepalive_timeout: Duration::from_secs(10),
-            unresponsive_refresh: Duration::from_secs(15),
+            state_poll_interval: Duration::from_secs(3),
             successor_wait: Duration::from_secs(8),
             reprobe_step: Duration::from_millis(500),
             slow_poll: Duration::from_secs(5),
@@ -160,6 +157,7 @@ impl Default for Timing {
             stop_wait: Duration::from_secs(1),
             estop_stop_timeout: Duration::from_millis(2500),
             tool_start_wait: Duration::from_secs(15),
+            quit_kill_wait: Duration::from_secs(5),
             backoff_unit: Duration::from_secs(1),
         }
     }
@@ -190,10 +188,19 @@ pub fn early_death(alive: Duration) -> bool {
     alive < STABLE_AFTER
 }
 
-/// quit 事件的结局分类：不带 reason = 用户关闭（不重拉）；带 reason
-/// （`supervisor_lost`）或连接直接断开 = 崩溃类（走重拉）
-pub fn is_user_stop(quit_reason: Option<&str>) -> bool {
-    quit_reason.is_none()
+/// 干净退出的观察描述（退出码 0）。B3 起壳与 gateway 同进程同生死，pet 侧
+/// 监督者租约不会在壳活着时丢失，`supervisor_lost` 自退形态没有壳侧观察者；
+/// 退出观察改为按子进程退出码分类：0 = 用户关闭（quit 指令 / 面板关闭 /
+/// 正常自退），非 0 = 崩溃类。单一真相源——[`ChildProcess::try_exit`]（生产）
+/// 与测试替身共用这一串，字面量不许漂移。
+pub fn clean_exit_desc() -> &'static str {
+    "退出码 0"
+}
+
+/// 子进程退出观察的结局分类：退出码 0（[`clean_exit_desc`]）= 用户关闭
+/// （不重拉）；其余（非 0 退出码 / 无描述的进程消失）= 崩溃类（走重拉）
+pub fn is_user_stop(exit_desc: Option<&str>) -> bool {
+    exit_desc == Some(clean_exit_desc())
 }
 
 /// 丢一次桌宠之后的失败计数：早夭 +1，跑满了清零（从长计议只防连环早夭）

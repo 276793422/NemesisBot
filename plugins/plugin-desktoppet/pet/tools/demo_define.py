@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """演示：Agent 教桌宠新动作的完整链路（MCP define / run / looped / undefine）。
 
-前提：desktop-pet.exe 已在运行。
+前提：桌宠已在运行（gateway 唤出 / nemesisbot pet 宿主 / ctypes 直载
+pet_start 均可；独立 desktop-pet.exe 已随 B3 退役）。
 运行：python tools/demo_define.py
 你会在屏幕上看到桌宠依次：报名 → 伸展 → 跳跃 → 转圈 → 跳舞 → 总结陈词；
 然后变成"招财猫"无限挥手，直到被 stop 打断。

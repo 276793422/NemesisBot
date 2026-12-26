@@ -177,8 +177,7 @@
     },
     "desktoppet": {
       "enabled": true,
-      "persona_dir": "",
-      "port_file": ""
+      "persona_dir": ""
     }
   },
   "model_list": [],

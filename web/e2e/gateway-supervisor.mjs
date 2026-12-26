@@ -135,18 +135,9 @@ async function gatewayReady(deadlineMs) {
 function spawnGateway() {
   fs.mkdirSync(HOME, { recursive: true })
   const out = fs.openSync(LOG_FILE, 'a')
-  // 桌宠通道隔离（channels.desktoppet 缺省开，2026-12-25）：playwright 拉起的
-  // gateway 不得连上本机真实桌宠（上行广播各收一份/回复各写一份）——注入
-  // 指向不存在路径的私有端口文件落点（与 test-harness::isolate_desktop_pet_port_file
-  // 同款纪律；执行体侧壳配置的 NEMESIS_DESKTOPPET_PORT_FILE 是另一个 env，
-  // 测试 gateway 不装载插件壳，无需同值）。
-  const env = {
-    ...process.env,
-    DESKTOP_PET_PORT_FILE: path.join(HOME, 'desktop-pet.port.isolated'),
-  }
   const child = spawn(BIN, ['gateway', '--local'], {
     cwd: HOME,
-    env,
+    env: { ...process.env },
     stdio: ['ignore', out, out],
   })
   // 闭包捕获 child：旧实例的 exit 事件晚于新实例 spawn 到达时不得误清新句柄

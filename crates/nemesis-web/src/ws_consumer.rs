@@ -58,6 +58,17 @@ pub trait WsConsumer: Send + Sync + 'static {
     /// 上行文本帧移交（原样字节，协议语义归消费方）。
     fn on_frame(&self, ctx: &ConsumerCtx, raw: &str);
 
+    /// 连接建立通知（auth 成功、会话创建后同步调用一次；重连 = 新会话 =
+    /// 再次调用）。
+    ///
+    /// **登记语义**：消费方在此时把连接入账（枢纽 register）——auth 成功 =
+    /// 消费方在场，不依赖对端先上行首帧。B2 活体验收抓出的死等缺陷
+    /// （2026-12-26）：惰性登记只在 `on_frame` 驱动，被动消费方（桌宠 auth
+    /// 后只挂机等下行命令，心跳 Ping 不是 Text 帧）永不触发登记 → 下行
+    /// request 恒 `no active consumer connection`。默认空实现 = 不需要
+    /// 每连接状态的消费方零负担。
+    fn on_connect(&self, _ctx: &ConsumerCtx) {}
+
     /// 连接断开通知（session 清理时同步调用）。
     fn on_disconnect(&self, session_id: &str);
 }

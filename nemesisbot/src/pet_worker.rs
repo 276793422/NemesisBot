@@ -3,11 +3,12 @@
 //!
 //! pet 进程只承载桌宠本身：UI（plugin_desktoppet.dll，LoadLibrary 直载，
 //! 单 dll 融合 2026-12-25——gateway 装载与 pet 宿主消费同一文件，pet_*
-//! 导出静态并入插件 cdylib）+ 行协议端口。对话框是 dll 内桌宠事件循环上
+//! 导出静态并入插件 cdylib）。对话框是 dll 内桌宠事件循环上
 //! 的第二个窗口（同进程，不再 spawn 对话框子进程）。**不装配**
 //! dashboard/web/agent/通道——pet 进程与 gateway 进程是两个独立进程，聊天
-//! 链路 = 桌宠对话框 → gateway 进程的 desktoppet 通道（gateway 读桌宠行
-//! 协议端口文件反向连接）→ gateway 的 AgentLoop → 回复经通道回桌宠显示。
+//! 链路 = 桌宠对话框 → pet 侧 ws_link WS 反连 gateway 统一基础通道
+//! （B2 桥接形态；本机 TCP 行协议端口已随 B3 退役）→ gateway 的
+//! desktoppet 通道 → AgentLoop → 回复经通道回桌宠显示。
 //! 模型/会话/安全审计全部在 gateway 进程侧，pet 进程零 LLM 面。
 //!
 //! 装配链（任一步失败 = 诚实报错退出——无 UI 的 pet 进程没意义，fail-fast
@@ -17,8 +18,9 @@
 //!    纪律同款）；
 //! 2. dlopen + `pet_abi_version` 握手（错版诚实拒绝——plugin_desktoppet.dll
 //!    与 nemesisbot 版本漂移防线；resources/roaming 装载器家族同款纪律）；
-//! 3. `pet_start`（内部线程起 winit/wgpu 宿主循环，`{"mcp":"off"}` 关裸
-//!    MCP 监听面——桌宠驱动走 desktoppet 工具/行协议，不开 0.0.0.0:8808）；
+//! 3. `pet_start`（内部线程起 winit/wgpu 宿主循环；MCP 面按 B3 拍板保留——
+//!    0.0.0.0:8808 起 23 工具外部直驱通道 + desktop-pet.mcp.port 端口发现
+//!    面；gateway 侧驱动走 desktoppet 工具（统一通道反连），两通道并行）；
 //! 4. 轻量待机循环（[`run`]）——轮询 `pet_is_running` 保活进程，零 gateway
 //!    装配。
 //!
@@ -135,18 +137,19 @@ fn load_ui_dll(path: &std::path::Path) -> Result<&'static Library> {
 fn load_and_start_ui(path: &std::path::Path, managed: bool) -> Result<&'static Library> {
     let lib = load_ui_dll(path)?;
 
-    // pet_start：内部线程起宿主循环。`{"mcp":"off"}` 关裸 MCP 监听面
-    // （0.0.0.0:8808 无鉴权——pet 进程的桌宠驱动面是 desktoppet 工具 +
-    // 行协议端口，不开多余监听）。`"managed":true` = 壳拉起形态：pet 侧
-    // mark_managed（监督者租约 + 互斥不强杀）。幂等 + 内部 catch_unwind
-    // （ffi.rs 现成）。
+    // pet_start：内部线程起宿主循环。MCP 面（0.0.0.0:8808，23 工具）按 B3
+    // 拍板保留为外部直驱通道（desktop-pet.mcp.port 端口发现面）——不传 mcp
+    // 键 = 默认监听起服务；桌宠的 gateway 侧驱动走 desktoppet 工具（统一
+    // 通道反连），MCP 是并行存在的第三方直驱入口，互不替代。`"managed":true`
+    // = 壳拉起形态：pet 侧 mark_managed（监督者租约 + 互斥不强杀）。
+    // 幂等 + 内部 catch_unwind（ffi.rs 现成）。
     let start_fn: libloading::Symbol<unsafe extern "C" fn(*const std::ffi::c_char) -> bool> =
         unsafe { lib.get(b"pet_start\0") }
             .context("桌宠 UI dll 缺 pet_start 导出（ABI 冻结面不完整）")?;
     let cfg = std::ffi::CString::new(if managed {
-        r#"{"mcp":"off","managed":true}"#
+        r#"{"managed":true}"#
     } else {
-        r#"{"mcp":"off"}"#
+        r#"{}"#
     })
     .expect("合法 JSON 字面量");
     let started = unsafe { start_fn(cfg.as_ptr()) };
@@ -158,7 +161,7 @@ fn load_and_start_ui(path: &std::path::Path, managed: bool) -> Result<&'static L
 
 /// pet 形态入口（main.rs 短路点调用）。UI 先起（fail-fast 于任何装配之前），
 /// 随后轻量待机循环常驻——**零 gateway 装配**（拍板修正：桌宠进程只暴露
-/// 桌宠，聊天经 gateway 进程的 desktoppet 通道反向连接本进程行协议端口）。
+/// 桌宠，聊天经 ws_link 反连 gateway desktoppet 通道——统一通道桥接形态）。
 pub(crate) async fn run() -> Result<()> {
     // 轻量形态不读 config/不建 workspace：壳 spawn 场景注入的 NEMESISBOT_HOME
     // 仅是进程环境一致性（executor.rs 注入保留，本进程无人消费）；用户直启
@@ -174,7 +177,7 @@ pub(crate) async fn run() -> Result<()> {
         "[pet] 桌宠已启动（进程内 dll 线程）——纯桌宠宿主待机（聊天经 gateway desktoppet 通道）"
     );
 
-    // `pet_is_running` = STARTED && 行协议 server 在场（ffi.rs 导出）。UI
+    // `pet_is_running` = STARTED && 引擎请求通道在场（ffi.rs 导出）。UI
     // 线程停转 → 待机循环检出 → 诚实退出（不挂无桌宠的空壳）；托管形态
     // 租约断开走 dll 读线程 process::exit(0)（进程直接消失，本循环到不了
     // 检出点）；停机信号（ctrl_c/CTRL_CLOSE/...）→ 优雅退出——gateway

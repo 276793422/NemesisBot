@@ -771,7 +771,7 @@ mod define_reserved_name_tests {
 
     /// 当前词表全集：探测 JSON 必须覆盖每个变体的必填字段——未来给 `Cmd`
     /// 加变体时若没同步扩充 `is_command_name` 的探测，这里会红出来
-    const ALL_COMMAND_NAMES: [&str; 27] = [
+    const ALL_COMMAND_NAMES: [&str; 26] = [
         // 元命令
         "list",
         "state",
@@ -794,7 +794,6 @@ mod define_reserved_name_tests {
         "sleep",
         "wake",
         "idle",
-        "console",
         "walk_to",
         "emote",
         "run",

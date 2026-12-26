@@ -155,6 +155,18 @@ fn finish_engine_gone(handle: &JoinHandle<()>, lines_rx: LinesRx, gw: &mut GwSoc
     assert!(handle.is_finished(), "EngineGone 后反连线程应收工");
 }
 
+/// 等条件成立（租约授予/归还发生在反连线程，与测试线程异步）。
+fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
+    let t0 = Instant::now();
+    while !cond() {
+        if t0.elapsed() > Duration::from_secs(3) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
 // ---------------------------------------------------------------------------
 // 纯函数组
 // ---------------------------------------------------------------------------
@@ -366,7 +378,8 @@ fn contract_literals_match_truth_sources() {
 // ---------------------------------------------------------------------------
 
 /// 全往返：认证 → 请求回填 → 超时错误 → engine_closed → 事件 → Close 重连
-/// → EngineGone 收工。
+/// → EngineGone 收工。附带租约接线回归锁（B2）：托管租约 auth 成功授予、
+/// serve 终态归还、重连重授予。
 #[test]
 fn live_roundtrip_against_fake_gateway() {
     let dir = temp_dir("t1");
@@ -376,14 +389,24 @@ fn live_roundtrip_against_fake_gateway() {
     let token = fake_token("t1");
     write_link_config(&cfg_path, port, &token);
 
+    let lease = Lease::managed(
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+        Box::new(|| {}),
+    );
     let (lines_tx, lines_rx) = mpsc::channel::<LineReq>();
     let mut lines_rx: LinesRx = Some(lines_rx);
-    let handle = spawn_with(cfg_path.clone(), lines_tx);
+    let handle = spawn_with(cfg_path.clone(), Arc::clone(&lease), lines_tx);
 
     // 连接 1：认证
     let mut gw = accept_ws(&listener, Duration::from_secs(10));
     assert_eq!(read_auth_token(&mut gw), token);
     gw.send(Message::text(FAKE_AUTH_OK)).expect("发 auth_ok");
+    assert!(
+        wait_until(|| lease.supervisors() == 1 && link_online()),
+        "auth 成功后租约应被授予且在线态置位（B2 接线）"
+    );
+    assert!(lease.ever_had_supervisor(), "首连看门狗应被取消");
 
     // 请求往返（带首尾空白 + 尾换行——pet 应 trim）
     gw.send(Message::text(
@@ -439,12 +462,24 @@ fn live_roundtrip_against_fake_gateway() {
 
     // 网关 Close 握手 → pet 退出 serve 并重连
     gw.close(None).expect("close");
+    assert!(
+        wait_until(|| lease.supervisors() == 0 && !link_online()),
+        "serve 终态应归还租约并复位在线态"
+    );
     let mut gw2 = accept_ws(&listener, Duration::from_secs(10));
     assert_eq!(read_auth_token(&mut gw2), token, "重连应带同一 token");
     gw2.send(Message::text(FAKE_AUTH_OK)).expect("发 auth_ok 2");
+    assert!(
+        wait_until(|| lease.supervisors() == 1),
+        "重连 auth 成功应重新授予租约"
+    );
 
     // 收工
     finish_engine_gone(&handle, lines_rx.take(), &mut gw2);
+    assert!(
+        wait_until(|| lease.supervisors() == 0 && !link_online()),
+        "EngineGone 收工应归还租约并复位在线态"
+    );
     assert!(!err9.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -461,7 +496,7 @@ fn live_reconnects_after_gateway_drop() {
 
     let (lines_tx, lines_rx) = mpsc::channel::<LineReq>();
     let mut lines_rx: LinesRx = Some(lines_rx);
-    let handle = spawn_with(cfg_path.clone(), lines_tx);
+    let handle = spawn_with(cfg_path.clone(), Lease::standalone(), lines_tx);
 
     // 连接 1：认证帧到达后立即硬断（不回 auth_ok）
     let mut gw1 = accept_ws(&listener, Duration::from_secs(10));
@@ -490,7 +525,7 @@ fn live_auth_rejected_self_disconnects() {
 
     let (lines_tx, lines_rx) = mpsc::channel::<LineReq>();
     let mut lines_rx: LinesRx = Some(lines_rx);
-    let handle = spawn_with(cfg_path.clone(), lines_tx);
+    let handle = spawn_with(cfg_path.clone(), Lease::standalone(), lines_tx);
 
     // 连接 1：auth → auth_err → pet 自行断开
     let mut gw1 = accept_ws(&listener, Duration::from_secs(10));
@@ -549,7 +584,7 @@ fn live_config_missing_then_appears() {
 
     let (lines_tx, lines_rx) = mpsc::channel::<LineReq>();
     let mut lines_rx: LinesRx = Some(lines_rx);
-    let handle = spawn_with(cfg_path.clone(), lines_tx);
+    let handle = spawn_with(cfg_path.clone(), Lease::standalone(), lines_tx);
 
     // 缺席窗口：pet 首次读取失败 → 500ms 退避——此间不应有连接
     std::thread::sleep(Duration::from_millis(300));
@@ -585,7 +620,7 @@ fn live_engine_gone_exits_thread() {
 
     let (lines_tx, lines_rx) = mpsc::channel::<LineReq>();
     let mut lines_rx: LinesRx = Some(lines_rx);
-    let handle = spawn_with(cfg_path.clone(), lines_tx);
+    let handle = spawn_with(cfg_path.clone(), Lease::standalone(), lines_tx);
 
     let mut gw = accept_ws(&listener, Duration::from_secs(10));
     assert_eq!(read_auth_token(&mut gw), token);

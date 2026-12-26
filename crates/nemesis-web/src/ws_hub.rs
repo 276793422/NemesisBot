@@ -10,9 +10,11 @@
 //! （桌宠 = B2 的 DesktoppetBridge），未来第三 UI 各自带桥——本枢纽是
 //! 与具体消费方无关的配对管道。
 //!
-//! **单连接模型**：一个枢纽同时只持一条连接。`register` 在每帧上行时
-//! 惰性登记（同 session 幂等；异 session = 重连替换，旧 pending 就地
-//! 失败化）。多连接消费方是未来形态（桌宠是单实例进程，一连接够用）。
+//! **单连接模型**：一个枢纽同时只持一条连接。`register` 双入口——
+//! `on_upstream` 每帧上行时惰性登记 + 消费方 `on_connect` 钩子 auth 成功
+//! 即显式登记（被动消费方形态；同 session 幂等；异 session = 重连替换，
+//! 旧 pending 就地失败化）。多连接消费方是未来形态（桌宠是单实例进程，
+//! 一连接够用）。
 //!
 //! **线程/锁纪律**：全部锁都是 std/parking_lot 短临界区（登记、摘条目、
 //! 取克隆），`request` 的 await 段不持任何锁；事件处理器在连接循环线程
@@ -82,11 +84,16 @@ impl ConsumerHub {
         self.conn.lock().is_some()
     }
 
-    /// 惰性登记连接（每帧上行时调用；同 session 幂等）。
+    /// 登记连接（同 session 幂等）。
+    ///
+    /// 两个入口：①惰性登记——`on_upstream` 每帧上行时调用（首帧/重连后
+    /// 首帧建账）；②显式登记——消费方 `on_connect` 钩子（auth 成功即建账，
+    /// 被动消费方形态：对端不上行帧只等下行命令，2026-12-26 B2 活体验收
+    /// 抓出的死等缺陷修复）。
     ///
     /// 异 session = 对端重连换了会话：旧连接的 pending 就地清空（sender
     /// 随 map 释放，等待方 RecvError 失败化——不跨连接兑现），再换装。
-    fn register(&self, session_id: &str, sink: Arc<SendQueue>) {
+    pub fn register(&self, session_id: &str, sink: Arc<SendQueue>) {
         let mut slot = self.conn.lock();
         match slot.as_ref() {
             Some(c) if c.session_id == session_id => return, // 幂等

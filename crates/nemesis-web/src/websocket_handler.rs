@@ -706,13 +706,18 @@ pub async fn handle_websocket(
     // 方经它向对端进程回写帧（与 dashboard 会话同一 SendQueue 单写者纪律）。
     let consumer_ctx = consumer.map(|c| {
         (
-            c,
+            c.clone(),
             Arc::new(crate::ws_consumer::ConsumerCtx {
                 session_id: session_id.clone(),
                 sink: send_queue.clone(),
             }),
         )
     });
+    // 连接建立通知（auth 成功即入账——不依赖对端先上行首帧；被动消费方
+    // 形态见 [`crate::ws_consumer::WsConsumer::on_connect`] doc）。
+    if let Some((consumer, ctx)) = &consumer_ctx {
+        consumer.on_connect(ctx);
+    }
 
     // Increment session count
     state

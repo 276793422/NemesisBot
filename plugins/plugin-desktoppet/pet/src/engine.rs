@@ -1,13 +1,15 @@
 //! AI 操作引擎：动作注册表 + JSON 协议 + 时间线执行器。
 //! 三个通道共用同一个入口 [`Engine::handle_json`]：
-//! ① 控制台 TCP ② DLL FFI ③（未来）任意 AI Agent。
+//! ① 宿主桥/统一通道反连（gateway hub 经 WS 转发的查询与指令，B3 起主通道）
+//! ② MCP HTTP（pet 宿主进程内常驻） ③ DLL FFI（ctypes 三方直载）。
+//! 本机 TCP 行协议通道已随 B3 退役；wire 形态仍是一行一个 JSON 对象。
 //!
-//! 协议（每行一个 JSON 对象，字段 `action` 指定动作名）：
+//! 协议（字段 `action` 指定动作名）：
 //! - 元命令：list / state / stop / define / undefine / config_get / config_set / quit
 //! - 自主：  auto_start / auto_stop（LLM 放养/召回：开启后桌宠自己散步做动作，
 //!           关闭立即停下不等当前动作结束）
 //! - 原语：  say / jump / pose / look / set_color / move_by / wait / run / reset / speed
-//!           / sleep / wake / idle
+//!   / sleep / wake / idle / walk_to / emote / set_joint
 //!   （其中**顶层 say 立即生效、不进时间线**；组合动作里的 Step::Say 仍按时间线排队）
 //! - 组合：  define 注册的动作（步骤序列），运行时可用 define 教桌宠新行为
 //!
@@ -87,7 +89,6 @@ pub enum Step {
     },
     Wake,
     Idle,
-    Console,
     WalkTo {
         x: f32,
         y: f32,
@@ -192,7 +193,6 @@ pub enum Cmd {
     },
     Wake,
     Idle,
-    Console,
     WalkTo {
         x: f32,
         y: f32,
@@ -224,7 +224,7 @@ pub enum Cmd {
 ///
 /// 构造上是「超集探测」：把一个带全所有变体必填字段的探测 JSON 按 `Cmd`
 /// 反序列化，能解析即为保留名。serde 默认忽略未知字段，所以一个全字段
-/// 探测覆盖全部变体（10 个元命令 + 17 个原语）。未来给 `Cmd` 加变体时，
+/// 探测覆盖全部变体（10 个元命令 + 16 个原语）。未来给 `Cmd` 加变体时，
 /// 新必填字段必须同步补进探测——`engine::tests::define_reserved_name_tests`
 /// 里的词表测试会红出来。
 fn is_command_name(name: &str) -> bool {
@@ -287,8 +287,6 @@ pub enum Effect {
         kind: String,
         dur_ms: f32,
     },
-    /// 弹出控制台窗口。
-    Console,
     Reset,
     Speed {
         v: f32,
@@ -349,7 +347,6 @@ pub struct EngineHooks {
     /// 裁决 Applied / UnknownKey / BadValue（config_set 按裁决回 ok，Agent 可见）
     pub config_set: ConfigSetFn,
     pub quit: Box<dyn Fn() + Send>,
-    pub show_console: Box<dyn Fn() + Send>,
     /// 自主模式开关（引擎不直接碰 Shared，经 app 落账后由 frame 每帧同步回来）
     pub set_autonomy: Box<dyn Fn(bool) + Send>,
     /// 动作事件推送（phase: "start"/"done"，name 为组合动作名）——app 接到
@@ -363,7 +360,6 @@ impl Default for EngineHooks {
             config_get: Box::new(|_| json!(null)),
             config_set: Box::new(|_, _| ConfigSetVerdict::Applied),
             quit: Box::new(|| {}),
-            show_console: Box::new(|| {}),
             set_autonomy: Box::new(|_| {}),
             action_event: Box::new(|_, _| {}),
         }
@@ -446,7 +442,6 @@ impl Engine {
         registry.insert("sleep".into(), prim("睡觉。参数: dur_ms, style(可选 stand=站睡/coffin=棺材入殓/stand_coffin=立棺[均仅僵小宝], 缺省=掷骰 40%躺棺/40%立棺/20%站睡)"));
         registry.insert("wake".into(), prim("醒来"));
         registry.insert("idle".into(), prim("回待机"));
-        registry.insert("console".into(), prim("弹出控制台窗口"));
         registry.insert(
             "walk_to".into(),
             prim("走向屏幕绝对位置。参数: x, y（逻辑像素）"),
@@ -751,10 +746,6 @@ impl Engine {
             }
             Cmd::Quit => {
                 (self.hooks.quit)();
-                json!({"ok": true})
-            }
-            Cmd::Console => {
-                (self.hooks.show_console)();
                 json!({"ok": true})
             }
             Cmd::Define {
@@ -1247,7 +1238,6 @@ impl Engine {
                             });
                         }
                     }
-                    Step::Console => effects.push(Effect::Console),
                     Step::Reset => effects.push(Effect::Reset),
                     Step::Speed { v } => effects.push(Effect::Speed { v: *v }),
                     Step::Run { name } => {

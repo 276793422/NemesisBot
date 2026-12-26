@@ -220,3 +220,34 @@ async fn malformed_frames_dropped_without_panic() {
     );
     assert_eq!(task.await.expect("task joins"), Ok("ok".to_string()));
 }
+
+// --- 显式登记入口（on_connect 钩子，2026-12-26 B2 活体验收死等缺陷回归锁）---
+
+#[tokio::test]
+async fn explicit_register_enables_request_without_upstream_frame() {
+    // 被动消费方形态：auth 成功（on_connect）即登记，之后对端不上行任何
+    // Text 帧（心跳 Ping 不进 on_frame）——下行 request 必须直达。惰性
+    // 登记对此形态永不生效（hub 恒空 → 恒 `no active consumer connection`）。
+    let hub = Arc::new(ConsumerHub::new());
+    let (queue, mut hi_rx, _lo_rx, _done_tx) = SendQueue::test_channels(16);
+    hub.register("sess-passive", Arc::new(queue));
+    assert!(hub.has_connection(), "显式登记后 hub 必须有账");
+
+    let task = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.request("STATE", Duration::from_secs(5)).await }
+    });
+    let (req_id, frame) = recv_frame(&mut hi_rx).await;
+    assert_eq!(frame.get("line").and_then(|x| x.as_str()), Some("STATE"));
+    let (q, _hi, _lo, _d) = SendQueue::test_channels(16);
+    hub.on_upstream(
+        "sess-passive",
+        &Arc::new(q),
+        &serde_json::json!({"reqId": req_id, "reply": "state-ok"}).to_string(),
+    );
+    assert_eq!(
+        task.await.expect("task joins"),
+        Ok("state-ok".to_string()),
+        "无上行帧的登记连接必须可达（死等缺陷回归锁）"
+    );
+}

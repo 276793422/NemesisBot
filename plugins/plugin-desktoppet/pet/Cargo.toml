@@ -8,9 +8,9 @@ description = "方块桌宠 —— 零贴图，纯程序化生成；带 AI 操�
 name = "desktop_pet"
 crate-type = ["rlib", "cdylib"]
 
-[[bin]]
-name = "desktop-pet"
-path = "src/main.rs"
+# B3 起 `desktop-pet.exe`（[[bin]]）退役：独立运行形态随行协议 TCP 服务一并
+# 退役，pet 进程唯一生产入口 = 插件壳 spawn（nemesisbot 宿主形态）；cdylib
+# 产物只剩三方 ctypes 直载通道。crate = rlib + cdylib。
 
 [dependencies]
 winit = "0.30"
@@ -20,13 +20,13 @@ pollster = "0.4"
 muda = "0.19"
 bytemuck = "1"
 raw-window-handle = "0.6"
-eframe = "0.32"
-egui = "0.32"
 # 对话框窗（chatwin.rs）：挂桌宠现有事件循环的第二个 winit 窗口，egui 事件
-# 胶水 + 渲染手动集成（eframe 只剩控制台进程在用）。egui-wgpu 自带 wgpu 25
-# 与桌宠本体的 wgpu 30 是两个版本、两套上下文，互不共享对象。
+# 胶水 + 渲染手动集成（B3 起控制台进程退役，eframe 框架随之移除——egui 家族
+# 只剩 chatwin 的手动集成消费）。egui-wgpu 自带 wgpu 25 与桌宠本体的 wgpu 30
+# 是两个版本、两套上下文，互不共享对象。
 egui-winit = "0.32"
 egui-wgpu = "0.32"
+egui = "0.32"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 工具面词表（工具名 → 引擎命令行）与插件壳共用同一份

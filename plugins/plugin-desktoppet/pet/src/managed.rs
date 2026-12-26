@@ -1,15 +1,22 @@
 //! 托管形态：桌宠由 nemesisbot pet 进程承载（2026-12-21 进程形态重构——
-//! 壳拉起的是完整 gateway 形态 nemesisbot，进程内 LoadLibrary 直载本 crate
-//! 的 cdylib；旧的 desktop-pet.exe `--managed` 启动参数已退役删除），生死
-//! 绑定「在线监督者连接数」。独立 exe 形态不走本模块的任何逻辑
-//! （`Lease::standalone()` 全部 no-op，`is_managed()` 恒 false）。
+//! 壳拉起的是 pet 形态 nemesisbot：纯桌宠宿主、零 gateway 装配，进程内
+//! LoadLibrary 直载本 crate 的 cdylib；旧的 desktop-pet.exe `--managed`
+//! 启动参数已退役删除），生死绑定「监督者链路是否在线」。独立 exe 形态
+//! 不走本模块的任何逻辑（`Lease::standalone()` 全部 no-op，
+//! `is_managed()` 恒 false）。
 //!
-//! 监督者 = 首行握手 `{"hello":"supervisor"}` 的连接（server.rs）。规则：
-//! - 计数曾 >0 后降到 0，且持续 `zero_after`（默认 3 秒）内没有新监督者
-//!   连上 → 触发自退；窗口内又有监督者连上则取消。
-//! - 托管启动后 `first_after`（默认 15 秒）内从未有监督者连上 → 同样自退。
-//! - 自退动作只触发一次（幂等）；网关崩溃/被强杀时连接随进程消失，同样落进
-//!   归零窗口——所以壳不需要、也没有任何「结束桌宠进程」的代码。
+//! 监督者 = 统一通道反连链路（`ws_link.rs`，2026-12-25 批 B2 起）：反连
+//! auth 成功 = 监督者连上（`supervisor_connected`），serve 终态（链路断开）
+//! = 监督者断开（`supervisor_disconnected`）。旧行协议首行握手
+//! `{"hello":"supervisor"}` 的监督者连接已退役——壳监督线程的行协议连接
+//! 现在只做状态轮询（握手 `{"hello":"monitor"}`），不占租约。规则：
+//! - 计数曾 >0 后降到 0，且持续 `zero_after`（默认 3 秒）内没有重连 →
+//!   触发自退；窗口内又连上则取消。
+//! - 托管启动后 `first_after`（默认 15 秒）内从未连上 → 同样自退。
+//! - 自退动作只触发一次（幂等）；网关崩溃/被强杀时 WS 连接随进程消失，
+//!   同样落进归零窗口——所以壳的生死监督不需要「结束桌宠进程」的代码
+//!   （壳侧唯一强杀路径 = 用户显式 quit 超时兜底，壳 runtime 的
+//!   `user_quit_kill`，与租约无关）。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,8 +29,8 @@ pub const DEFAULT_FIRST_AFTER: Duration = Duration::from_secs(15);
 /// 归零监视线程的复查步长
 const POLL: Duration = Duration::from_millis(50);
 
-/// 失去监督者自退已触发（`server::notify_quit` 据此在 quit 事件上附带 reason）。
-/// 只由生产退出动作置位——租约本身是纯逻辑，测试触发租约不碰本标记。
+/// 失去监督者自退已触发（进程内诊断标记；B3 起 quit 事件帧随行协议退役，
+/// 不再外广播）。只由生产退出动作置位——租约本身是纯逻辑，测试触发租约不碰本标记。
 static LOST: AtomicBool = AtomicBool::new(false);
 /// 本进程是否为托管形态（ffi `pet_start` 的 `managed:true` 键置位，进程生命周期内不变）
 static MANAGED: AtomicBool = AtomicBool::new(false);
@@ -223,28 +230,27 @@ impl Lease {
 }
 
 /// 开机自启写入的裁决。托管形态桌宠随网关启停，开机自启项没有意义——只对
-/// 「开启」方向拒绝；关闭方向照常放行（清掉独立形态留下的自启项）。DLL
-/// 形态的既有拒绝（current_exe 是宿主程序，不能把宿主写进自启）不变。
+/// 「开启」方向拒绝；关闭方向照常放行（清掉独立形态留下的自启项）。非托管
+/// 开启方向恒拒绝（B3 起独立 exe 形态退役：剩下的非托管形态都是三方 ctypes
+/// 宿主，`current_exe()` 是宿主程序——不能把宿主写进自启；此前的
+/// `exe_form` 放行分支只服务于已退役的 desktop-pet.exe，一并摘除）。
 #[derive(Debug, PartialEq, Eq)]
 pub enum AutoRunVerdict {
-    /// 照常写/删注册表
+    /// 照常写/删注册表（关闭方向）
     Proceed,
     /// 托管形态拒绝开启
     RejectManaged,
-    /// DLL 形态拒绝开启
+    /// 三方宿主形态拒绝开启
     RejectDll,
 }
 
-/// `on` = 是否要开启；`exe_form` = 当前进程映像是否为 exe
-/// （`current_exe().extension() == "exe"`）。
-pub fn auto_run_verdict(on: bool, managed: bool, exe_form: bool) -> AutoRunVerdict {
+/// `on` = 是否要开启。
+pub fn auto_run_verdict(on: bool, managed: bool) -> AutoRunVerdict {
     if !on {
         return AutoRunVerdict::Proceed;
     }
     if managed {
         AutoRunVerdict::RejectManaged
-    } else if exe_form {
-        AutoRunVerdict::Proceed
     } else {
         AutoRunVerdict::RejectDll
     }

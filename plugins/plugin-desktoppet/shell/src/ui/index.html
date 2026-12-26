@@ -25,7 +25,6 @@
         <dt>当前动作</dt><dd id="pet-current">—</dd>
         <dt>皮肤</dt><dd id="pet-scheme">—</dd>
         <dt>位置</dt><dd id="pet-pos">—</dd>
-        <dt>控制台热键</dt><dd id="pet-hotkey">—</dd>
         <dt>点击穿透</dt><dd id="pet-click-through">—</dd>
         <dt>窗口置顶</dt><dd id="pet-top">—</dd>
       </dl>
@@ -37,7 +36,6 @@
         <dt>阶段</dt><dd id="sup-phase">—</dd>
         <dt>桌宠进程</dt><dd id="sup-pid">—</dd>
         <dt>桌宠版本</dt><dd id="sup-version">—</dd>
-        <dt>端口</dt><dd id="sup-port">—</dd>
         <dt>形态</dt><dd id="sup-managed">—</dd>
         <dt>重拉次数</dt><dd id="sup-relaunches">—</dd>
         <dt>失败尝试</dt><dd id="sup-failed">—</dd>
@@ -85,7 +83,7 @@
       <label class="switch"><input type="checkbox" id="sw-gravity"><span>重力坠落</span></label>
       <label class="switch"><input type="checkbox" id="sw-follow"><span>跟随鼠标</span></label>
       <label class="switch"><input type="checkbox" id="sw-sound"><span>音效</span></label>
-      <label class="switch"><input type="checkbox" id="sw-click_through"><span>点击穿透（需控制台热键可用）</span></label>
+      <label class="switch"><input type="checkbox" id="sw-click_through"><span>点击穿透</span></label>
       <label class="switch"><input type="checkbox" id="sw-always_on_top"><span>窗口置顶</span></label>
     </fieldset>
     <fieldset class="card pet-dependent">
@@ -110,16 +108,6 @@
         <button id="apply-roam" class="primary">应用范围</button>
         <button id="clear-roam">清除（全部屏幕）</button>
       </div>
-    </fieldset>
-    <fieldset class="card pet-dependent">
-      <h2>控制台热键</h2>
-      <label class="field">热键
-        <input type="text" id="console-hotkey" placeholder="Ctrl+Alt+P">
-      </label>
-      <div class="row">
-        <button id="apply-hotkey" class="primary">应用热键</button>
-      </div>
-      <p class="hint" id="hotkey-hint">格式：Ctrl/Shift/Alt/Win + 字母 / 数字 / F1-F12，加号分隔。</p>
     </fieldset>
   </section>
 
@@ -150,7 +138,6 @@
         <button data-emote="happy">开心</button>
         <button data-emote="surprised">惊讶</button>
         <button data-emote="sleepy">犯困</button>
-        <button data-act="console">弹出控制台</button>
       </div>
     </fieldset>
     <div class="card">

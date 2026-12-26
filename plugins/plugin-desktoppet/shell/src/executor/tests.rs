@@ -43,31 +43,9 @@ fn exe_override_env_blank_means_unset() {
     assert_eq!(exe_override_from(Some(String::new())), None);
     assert_eq!(exe_override_from(Some("   ".into())), None);
     assert_eq!(
-        exe_override_from(Some(" ./pets/desktop-pet.exe ".into())),
-        Some(PathBuf::from("./pets/desktop-pet.exe"))
+        exe_override_from(Some(" ./pets/plugin_desktoppet.dll ".into())),
+        Some(PathBuf::from("./pets/plugin_desktoppet.dll"))
     );
-}
-
-#[test]
-fn port_file_falls_back_to_the_global_location() {
-    let temp = Path::new("/tmp/pet-test");
-    let owned = Path::new("/tmp/pet-test/owned");
-    // 覆盖路径（首尾空白已剥）优先——连自有目录在场也压不过显式钉死
-    assert_eq!(
-        port_file_from(Some(" C:/run/pet.port ".into()), Some(owned), temp),
-        PathBuf::from("C:/run/pet.port")
-    );
-    // 没设覆盖 = 自有配置目录下的私有会合文件（地址即身份）
-    assert_eq!(
-        port_file_from(None, Some(owned), temp),
-        owned.join("desktop-pet.port")
-    );
-    // 宿主连自有目录都没给 = 降级全局落点（与桌宠独立运行时同一个落点）
-    assert_eq!(
-        port_file_from(None, None, temp),
-        temp.join("desktop-pet.port")
-    );
-    assert_eq!(PORT_FILE_OVERRIDE_ENV, "NEMESIS_DESKTOPPET_PORT_FILE");
 }
 
 #[test]
@@ -110,26 +88,6 @@ fn locate_exe_prefers_override_then_host_exe() {
         Locate::Missing(why) => assert!(why.contains(EXE_OVERRIDE_ENV), "{why}"),
         other => panic!("应报缺席，实际 {other:?}"),
     }
-}
-
-#[test]
-fn pet_home_prefers_override_then_user_profile() {
-    // 覆盖优先
-    assert_eq!(
-        pet_home_from(
-            Some(PathBuf::from("C:/run/pet-home")),
-            Some(Path::new("C:/Users/u"))
-        ),
-        Some(PathBuf::from("C:/run/pet-home"))
-    );
-    // 无覆盖 = 用户主目录下的固定目录名（独立于托盘 bot 的 .nemesisbot）
-    assert_eq!(
-        pet_home_from(None, Some(Path::new("C:/Users/u"))),
-        Some(PathBuf::from("C:/Users/u").join(PET_HOME_DIR_NAME))
-    );
-    // 主目录都取不到 = None（调用方诚实报错，不猜落点）
-    assert_eq!(pet_home_from(None, None), None);
-    assert_eq!(PET_HOME_DIR_NAME, ".nemesisbot-pet");
 }
 
 #[test]
@@ -261,48 +219,38 @@ fn capability_check_reports_unlaunchable_executor_as_unavailable() {
 }
 
 #[test]
-fn launch_managed_passes_port_file_and_env_injection() {
+fn launch_managed_injects_role_managed_and_ws_env() {
     let dir = TempDir::new("launch");
-    // 假执行体把五个注入 env 落盘（nemesisbot pet 形态无 CLI 参数——
-    // 形态与托管经 env 表达）。分隔符用 `;`：批处理里 `|` 是管道符。
+    // 假执行体把注入 env 落盘（nemesisbot pet 形态无 CLI 参数——形态与
+    // 托管经 env 表达）。分隔符用 `;`：批处理里 `|` 是管道符。
     let fake = write_fake_exe(
         &dir.path,
         "launch-fake",
-        "@echo off\necho %DESKTOP_PET_PORT_FILE%;%NEMESISBOT_ROLE%;%NEMESISBOT_PET_MANAGED%;%NEMESIS_PET_WS_CONNECT%;%NEMESISBOT_HOME% > \"%~dp0launch.txt\"\necho oops-from-stderr 1>&2\n",
-        "echo \"$DESKTOP_PET_PORT_FILE;$NEMESISBOT_ROLE;$NEMESISBOT_PET_MANAGED;$NEMESIS_PET_WS_CONNECT;$NEMESISBOT_HOME\" > \"$(dirname \"$0\")/launch.txt\"\necho oops-from-stderr 1>&2\n",
+        "@echo off\necho %NEMESISBOT_ROLE%;%NEMESISBOT_PET_MANAGED%;%NEMESIS_PET_WS_CONNECT%;%DESKTOP_PET_PORT_FILE%;%NEMESISBOT_HOME% > \"%~dp0launch.txt\"\necho oops-from-stderr 1>&2\n",
+        "echo \"$NEMESISBOT_ROLE;$NEMESISBOT_PET_MANAGED;$NEMESIS_PET_WS_CONNECT;$DESKTOP_PET_PORT_FILE;$NEMESISBOT_HOME\" > \"$(dirname \"$0\")/launch.txt\"\necho oops-from-stderr 1>&2\n",
     );
-    // 端口文件路径带空格与中文：环境变量透传不能被 shell 拆坏
-    let port_file = dir.join("端口 文件").join("pet.port");
     let ws_config = dir.join("owned").join("desktop-pet.ws.json");
-    let pet_home = dir.join("pet-home");
     let err_log = dir.join("executor.err.log");
-    let child = launch_managed(
-        &fake,
-        &port_file,
-        Some(&ws_config),
-        &pet_home,
-        Some(&err_log),
-    )
-    .expect("拉起假执行体");
+    let child = launch_managed(&fake, Some(&ws_config), Some(&err_log)).expect("拉起假执行体");
 
     let mut launched = ChildProcess { child };
+    let mut exit_desc = None;
     assert!(
         wait_until(Duration::from_secs(15), || {
-            launched.try_exit().is_some()
+            exit_desc = launched.try_exit();
+            exit_desc.is_some()
         }),
         "假执行体应自行退出"
     );
+    let exit_desc = exit_desc.expect("已退出的观察描述");
+    // 干净退出（退出码 0）走单一真相源的观察描述——监督线程按它判用户关闭
+    assert_eq!(exit_desc.as_str(), crate::policy::clean_exit_desc());
     // 批处理按系统代码页落盘——非 ASCII 的目录名读回来不是合法 UTF-8，
     // 所以按字节读、只对 ASCII 部分断言（类 Unix 平台全程 UTF-8，可整串比）
     let recorded = {
         let bytes = std::fs::read(dir.join("launch.txt")).expect("假执行体应落下启动参数记录");
         String::from_utf8_lossy(&bytes).into_owned()
     };
-    let port_text = port_file.to_string_lossy().into_owned();
-    assert!(
-        recorded.contains("pet.port"),
-        "记录：{recorded:?} 应含端口文件路径 {port_text:?}"
-    );
     assert!(
         recorded.lines().count() == 1
             && recorded.contains("desktoppet")
@@ -310,9 +258,20 @@ fn launch_managed_passes_port_file_and_env_injection() {
         "应同一行带角色与托管标记（路径不能被 shell 拆行）：{recorded:?}"
     );
     #[cfg(not(windows))]
+    {
+        // sh 展开形态：五个段——已退役的端口文件 / home 两段为空串
+        let segs: Vec<&str> = recorded.trim().split(';').collect();
+        assert_eq!(segs.len(), 5, "记录：{recorded:?}");
+        assert_eq!(segs[0], "desktoppet");
+        assert_eq!(segs[1], "1");
+        assert_eq!(segs[2], ws_config.to_string_lossy().as_ref());
+        assert_eq!(segs[3], "", "端口文件注入已退役，段应为空");
+        assert_eq!(segs[4], "", "pet home 注入已退役，段应为空");
+    }
+    // 历史注入（端口文件 / 独立 home）已退役：不得再出现
     assert!(
-        recorded.contains(&port_text) && recorded.contains(&pet_home.to_string_lossy().as_ref()),
-        "记录：{recorded:?} 应含端口文件与 pet home 路径"
+        !recorded.contains("pet.port") && !recorded.contains("nemesisbot-pet"),
+        "记录：{recorded:?} 不应含端口文件或 pet home 注入"
     );
     // 统一通道反连 WS 配置文件落点（Some = 注入 env）
     assert!(
@@ -333,9 +292,7 @@ fn launch_managed_without_ws_config_omits_env() {
         "@echo off\necho WS=[%NEMESIS_PET_WS_CONNECT%] > \"%~dp0launch.txt\"\n",
         "echo \"WS=[$NEMESIS_PET_WS_CONNECT]\" > \"$(dirname \"$0\")/launch.txt\"\n",
     );
-    let pet_home = dir.join("pet-home");
-    let child =
-        launch_managed(&fake, &dir.join("pet.port"), None, &pet_home, None).expect("拉起假执行体");
+    let child = launch_managed(&fake, None, None).expect("拉起假执行体");
     let mut launched = ChildProcess { child };
     assert!(
         wait_until(Duration::from_secs(15), || {

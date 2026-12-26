@@ -202,7 +202,7 @@ async fn channels_set_enabled_toggles_disk_and_unknown_name_errors() {
             .unwrap();
     assert_eq!(on_disk["channels"]["desktoppet"]["enabled"], true);
     assert_eq!(
-        on_disk["channels"]["desktoppet"]["port_file"], "",
+        on_disk["channels"]["desktoppet"]["persona_dir"], "",
         "set_enabled 只动 enabled 键，兄弟字段原样"
     );
     assert_eq!(

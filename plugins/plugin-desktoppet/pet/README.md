@@ -4,48 +4,45 @@
 所有"美术资源"只是几组颜色值 + 每面一个明暗系数（顶 ×1.3 / 前 ×1.0 / 侧 ×0.8），
 所有动画都是三角函数（呼吸、眨眼、走路、跳跃……没有关键帧文件）。
 
-> 2026-12-21 进程形态重构：NemesisBot 部署形态 = nemesisbot pet 进程 LoadLibrary
-> 直载宿主 dll 承载桌宠（2026-12-25 单 dll 融合后装载的是插件壳
-> `plugin_desktoppet.dll`——本 crate 的 `pet_*` 六导出静态并入其中，
-> `desktop_pet.dll` 不再随包部署）；本 README 描述的独立 exe 形态照常
-> 可用。对话框在两种形态下都是**桌宠进程内的第二个窗口**（双击桌宠 / 右键菜单
-> 「对话」呼出；此前的 `--chat` 子进程模式已退役）。独立形态没有 gateway 时，
-> 外部 Agent 以 `{"hello":"channel"}` 握手连入行协议即可充当对话通道。插件集成
-> 视角见上级目录 `../README.md`。
+> B3 退役（2026-12-27）：独立 `desktop-pet.exe`（`[[bin]]` target）与本机 TCP 行协议
+> 已退役——crate 剩 **rlib + cdylib 双 target**，ctypes 三方直载通道保留。NemesisBot
+> 部署形态 = nemesisbot pet 进程 LoadLibrary 直载宿主 dll 承载桌宠（2026-12-25 单 dll
+> 融合后装载的是插件壳 `plugin_desktoppet.dll`——本 crate 的 `pet_*` 六导出静态并入
+> 其中，`desktop_pet.dll` 不再随包部署）；对话与监督流量走统一通道反连（pet 经 WS
+> 反连 gateway `/ws`，见 `src/ws_link.rs`）。对话框在两种宿主形态下都是**桌宠进程内
+> 的第二个窗口**（双击桌宠 / 右键菜单「对话」呼出）。插件集成视角见上级目录
+> `../README.md`，对接手册见 `INTEGRATION.md`。
 
 ## 运行
 
 ```bash
-cargo run --release          # 独立 exe（自动带控制台）
-cargo build --release        # 产物：desktop-pet.exe + desktop_pet.dll
+cargo build --release        # 产物：rlib（宿主静态并入插件壳）+ desktop_pet.dll（ctypes 通道）
 ```
+
+独立 exe 形态已随 B3 退役；运行请走 NemesisBot（gateway 唤出 / `nemesisbot pet`
+宿主进程）或 ctypes 直载 dll。
 
 ## MCP Server（远端 AI 接入）
 
-桌宠内置 **MCP Server（HTTP，默认 0.0.0.0:8808）**，远端 Agent 通过
+桌宠宿主进程内置 **MCP Server（HTTP，默认 0.0.0.0:8808）**，进程起来就在（托管形态
+与三方宿主形态一致），远端 Agent 通过
 [Model Context Protocol](https://modelcontextprotocol.io) 直接操控桌宠：
 
     POST http://<ip>:8808/mcp   ← JSON-RPC 2.0：initialize / tools/list / tools/call
 
-24 个工具（TCP 全能力导出，quit 除外）：say / jump / pose(wave·nod·shake·spin·
-dance·wiggle·sword·work) / sleep / wake / idle / look / walk_to / emote / set_joint /
-move_by / wait / set_color / reset / config / state / list_actions / run / define /
-undefine / console / auto_start / auto_stop / stop。支持 `DESKTOP_PET_TOKEN` Bearer 鉴权
-（公网暴露必设）。Agent 接入手册见 `SKILL.md`，完整协议见 `INTEGRATION.md`。
+23 个工具：say / jump / pose(wave·nod·shake·spin·dance·wiggle·sword·work) / sleep /
+wake / idle / look / walk_to / emote / set_joint / move_by / wait / set_color / reset /
+config / state / list_actions / run / define / undefine / auto_start / auto_stop / stop。
+`quit` 有意不导出（不能让远端 Agent 杀进程）。支持 `DESKTOP_PET_TOKEN` Bearer 鉴权
+（公网暴露必设）；`DESKTOP_PET_MCP` 覆盖地址（`off` 关闭）。Agent 接入手册见
+`SKILL.md`，完整协议见 `INTEGRATION.md`。
 
-## 打包分发
+## 双 target 形态
 
-| 脚本 | 产出（dist\ 下，含同名 .zip） | 用途 |
-| --- | --- | --- |
-| `package_pet.bat` | `desktop-pet-v<版本>-standalone\`（exe + README） | 单独运行：解压双击 exe 就是桌宠 |
-| `package_mcp.bat` | `desktop-pet-v<版本>-mcp\`（exe + dll + SKILL.md + INTEGRATION.md） | 导出给 Agent：解压后 `desktop-pet.exe --mcp`，接入方法见包内 SKILL.md |
-
-## 双编译形态
-
-| 形态 | 用途 |
+| target | 用途 |
 | --- | --- |
-| `desktop-pet.exe` | 独立运行测试，自动拉起控制台进程 |
-| `desktop_pet.dll` (cdylib) | 三方加载驱动桌宠，C ABI 见 `src/ffi.rs` 文档 |
+| rlib | 静态并入插件壳 `plugin_desktoppet.dll`（NemesisBot 宿主形态正身） |
+| `desktop_pet.dll` (cdylib) | 三方加载驱动桌宠，C ABI 见 `src/ffi.rs` 文档（不再随 NemesisBot 发布，三方自建） |
 
 DLL（Python ctypes 示例，restype 必须 `c_void_p`）：
 
@@ -62,25 +59,24 @@ lib.pet_stop()
 
 ## AI 操作引擎（JSON 协议）
 
-三条通道同一入口：控制台输入框 / DLL `pet_command` / 本地 TCP（端口动态分配，
-控制台进程命令行可见 `--console 127.0.0.1:端口`）。
+三条通道同一入口（§ 详见 `INTEGRATION.md`）：gateway 统一通道反连（托管形态，hub
+reqId 转发）/ MCP HTTP / DLL `pet_command`。
 
 - **原语**：say / jump / pose(wave·nod·shake·spin·dance·wiggle·sword·work) / look /
   set_joint（关节级覆盖，13 关节可定制姿势/定格）/ set_color / move_by / walk_to /
-  emote / wait / sleep / wake / idle / console /
-  speed / reset / auto_start / auto_stop（自主模式放养/召回）
+  emote / wait / sleep / wake / idle / speed / reset /
+  auto_start / auto_stop（自主模式放养/召回）
 - **元命令**：list（内省）/ state / stop / define / undefine（运行时教新动作，落盘持久化）/
   config_get / config_set / quit
-- **组合动作**：define 注册的步骤序列与内置动作完全同构，可嵌套 run、可 loop；
-  开始/结束推送 `{"event":"action",...}` 事件行
+- **组合动作**：define 注册的步骤序列与内置动作完全同构，可嵌套 run、可 loop
 - 配置键：scale / anim_speed / auto_roam / autonomy / gravity / follow /
   sound(跳舞鼓点+跳跃/拿起/放下提示音,默认关) /
   click_through(全局穿透,点击全落桌面,默认关) / always_on_top(总在最前,默认开) /
-  console_hotkey(控制台热键,默认 Ctrl+Alt+P,冲突自动降级) / auto_run(开机自启) /
+  auto_run(开机自启——B3 起独立 exe 退役，开启方向托管/三方宿主形态恒拒) /
   long_hair / dress / scheme(0-11 十二皮肤，%APPDATA%/desktop-pet/skins/*.json
   肤色包追加其后：六色+长发/裙装/猫耳/发光瞳，人类标准骨架全套动画继承) /
   roam_area / color.skin·hair·shirt·pants·shoes·eye
-  （colors / status / version / hotkey_ok 只读）
+  （colors / status / version 只读）
 
 示例：
 
@@ -100,7 +96,7 @@ lib.pet_stop()
 | 左键拖拽 | 抓起来移动，放到哪停哪；悬空会挣扎 |
 | 左键双击 | 呼出/收起对话框（桌宠顺带跳一下作反馈；正弦弧线 + 起跳拉伸/落地压扁） |
 | 滚轮 | 缩放 0.6x ~ 1.6x |
-| 右键 | 对话 / 控制台 / 皮肤 / 退出 |
+| 右键 | 对话 / 皮肤 / 退出 |
 | 说话 | 头顶冒气泡（CJK 字体光栅渲染），嘴巴同步张合 |
 | 悬停穿透 | 光标不在桌宠上时，窗口对点击透明（不挡桌面） |
 
@@ -115,7 +111,9 @@ lib.pet_stop()
 - **桌宠进程**：winit + wgpu(DirectComposition 透明) + muda 菜单 + 自绘文字气泡
 - **对话窗**：桌宠事件循环上的第二个窗口，egui-winit + egui-wgpu 手动集成
   （`src/chatwin.rs`）；首次呼出才创建，关闭只隐藏
-- **控制台进程**：eframe/egui，经 127.0.0.1 随机端口 TCP 与引擎通信；断线自动重拉
+- **统一通道反连**（托管形态）：`src/ws_link.rs`——pet 作为 gateway `/ws` 的
+  consumer 直连（首帧 auth role=desktoppet），请求下行 reqId 转发进引擎、
+  对话输入事件上行进总线；监督者租约挂 auth 面（断开 3s+15s 无接管自退）
 - **为什么不是单进程多桌宠**（参考项目路线）：winit 0.30 每进程仅允许一个事件循环；
   进程隔离天然无冲突（一个循环带多个窗口没问题——对话窗就是这样挂上去的）
 
@@ -127,3 +125,4 @@ lib.pet_stop()
 - [x] v0.3.x 十二皮肤 + 跳舞三风格 + 自主放养/召回 + 办公 + 托盘/自启/全局热键穿透 +
       设置与动作持久化 + 多显示器跟随 + 降帧息屏省电 + set_joint 关节级控制 +
       合成音效 + 用户肤色包（框架缺口全修）
+- [x] B3 退役清理：独立 exe 与本机 TCP 行协议退役，对话/监督流量收编统一通道反连

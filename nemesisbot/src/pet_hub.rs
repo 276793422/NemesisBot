@@ -4,7 +4,7 @@
 //! 进程内 WS 客户端连 `<gateway>/ws`，auth 首帧声明 [`PET_CONSUMER_ROLE`] +
 //! 本模块装配期生成的一次性 token；帧分发按 role 移交
 //! （[`nemesis_web::ws_consumer`]），协议语义归消费方桥。私有行协议 socket
-//! （desktop-pet.port）在 B2/B3 退役。
+//! （desktop-pet.port）已随 B2 桥接改造退役（B3 收口，含全部端口文件面）。
 //!
 //! **枢纽归属偏离（实现期定案，交付报告注记项）**：帧搬运枢纽
 //! [`nemesis_web::ws_hub::ConsumerHub`] 落 nemesis-web 而非本 crate——
@@ -39,9 +39,20 @@ use nemesis_web::ws_hub::ConsumerHub;
 /// 桌宠消费方 role（auth 帧 `role` 字段匹配键）。
 pub const PET_CONSUMER_ROLE: &str = "desktoppet";
 
+/// 桌宠插件的**注册名**（native 插件注册名 / 开关键 / 数据目录请求名 =
+/// 库文件词干）。gateway 装配消费方枢纽（[`install_pet_link`]）登记的路由键
+/// 即本值——壳 `request_consumer` 投递时传的路由名必须与它相等（契约：
+/// 宿主按插件注册名校验路由）。
+///
+/// 与 [`PET_CONSUMER_ROLE`]（= 壳的裸身份名 / 工具前缀）**不是一回事**：
+/// 2026-12-26 B2 活体验收抓出壳把裸名当路由键投递 → `no consumer hub`
+/// （pet 反连连接其实好好的，错误文案「连不上桌宠」误导排障）。壳侧对应
+/// 常量 `PLUGIN_FILE_STEM`——嵌套 workspace 无法共享常量，两侧各有测试钉
+/// 同一字面量（契约锁名在本模块 tests）。
+pub const PET_PLUGIN_NAME: &str = "plugin_desktoppet";
+
 /// 反连配置文件名（落 [`nemesis_plugin::native_plugin_owned_config_dir`]
-/// 派生的插件自有配置目录下，与 desktop-pet.port 同目录同面——本机回环
-/// 凭据文件）。
+/// 派生的插件自有配置目录下——本机回环凭据文件）。
 pub const PET_WS_CONFIG_FILE: &str = "desktop-pet.ws.json";
 
 /// 反连配置 env 键（值 = 配置文件路径，Design B）。壳拉起 pet 时注入——
@@ -105,6 +116,15 @@ impl WsConsumer for PetConsumer {
         self.hub.on_upstream(&ctx.session_id, &ctx.sink, raw);
     }
 
+    fn on_connect(&self, ctx: &ConsumerCtx) {
+        // auth 成功即入账——桌宠是被动消费方（auth 后只挂机等下行命令，
+        // 心跳 Ping 不是 Text 帧不触发 on_frame），惰性登记对它永不生效
+        // （2026-12-26 B2 活体验收抓出的死等缺陷：hub 恒空 → 下行恒
+        // `no active consumer connection`）。重连替换由 register 异 session
+        // 臂承担（旧 pending 就地失败化）。
+        self.hub.register(&ctx.session_id, ctx.sink.clone());
+    }
+
     fn on_disconnect(&self, session_id: &str) {
         self.hub.on_disconnect(session_id);
     }
@@ -138,7 +158,7 @@ fn pet_ws_config_json(ws_url: &str, token: &str) -> String {
     serde_json::json!({ "ws": ws_url, "token": token }).to_string()
 }
 
-/// 反连配置文件路径（与 desktop-pet.port 同源派生——同一插件自有配置目录）。
+/// 反连配置文件路径（插件自有配置目录派生——壳与 pet 两侧同源同一目录）。
 fn pet_ws_config_path(workspace: &Path, plugin_name: &str) -> PathBuf {
     nemesis_plugin::native_plugin_owned_config_dir(workspace, plugin_name).join(PET_WS_CONFIG_FILE)
 }
@@ -270,6 +290,49 @@ fn dispatch_to_slot(
         .build()
         .map_err(|e| format!("runtime build failed: {e}"))?;
     rt.block_on(slot.hub.request(payload, timeout))
+}
+
+// ---------------------------------------------------------------------------
+// B2：桌宠通道桥（下行适配器 + 上行事件闭包）
+// ---------------------------------------------------------------------------
+
+/// 桌宠通道下行适配器（B2）：把 nemesis-channels 桌宠通道的下行请求
+/// （chat_show）转发到 [`ConsumerHub`]（reqId 配对）。落 gateway 侧而非
+/// nemesis-channels——依赖倒置（nemesis-channels 分层不得依赖 nemesis-web，
+/// 本 crate 两者都可见）。
+struct HubPetDownlink {
+    hub: Arc<ConsumerHub>,
+}
+
+impl nemesis_channels::desktoppet::PetBridgeDownlink for HubPetDownlink {
+    fn request<'a>(
+        &'a self,
+        payload: &'a str,
+        timeout: Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>
+    {
+        Box::pin(self.hub.request(payload, timeout))
+    }
+
+    fn has_connection(&self) -> bool {
+        self.hub.has_connection()
+    }
+}
+
+/// 接线桌宠通道桥（B2）：下行注入适配器 + 上行挂 hub 事件闭包。
+/// web_init 在 install_pet_link 成功臂调用（反连枢纽已入槽）。
+/// **上行惰性解引用**：hub 事件闭包 set 一次、每次事件现读
+/// `desktoppet::event_emitter()` 槽——通道构建（init_channels）在此之后，
+/// 闭包不能在装配期抓死通道注入器；通道未启动（槽 None）= 帧诚实丢弃
+/// （与旧 TCP 未连接语义一致）。通道 stop/start 换注入器自动跟随。
+pub fn connect_pet_channel_bridge(hub: &Arc<ConsumerHub>) {
+    nemesis_channels::desktoppet::set_downlink(Arc::new(HubPetDownlink { hub: hub.clone() }));
+    hub.set_event_handler(Arc::new(|line: &str| {
+        if let Some(em) = nemesis_channels::desktoppet::event_emitter() {
+            em(line);
+        }
+    }));
+    tracing::info!("[pet_hub] 桌宠通道桥已接线（下行适配器 + 上行事件闭包）");
 }
 
 #[cfg(test)]

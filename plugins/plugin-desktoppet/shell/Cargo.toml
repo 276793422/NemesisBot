@@ -1,6 +1,6 @@
 [package]
 name = "plugin-desktoppet"
-version = "0.1.2"
+version = "0.1.3"
 license = "AGPL-3.0-only"
 edition = "2024"
 description = "NemesisBot 桌宠插件——np_* ABI v3 C-ABI 插件 + pet_* 宿主 ABI 单 dll（gateway 装载调 np_*；nemesisbot pet 进程 LoadLibrary 同一文件调 pet_* 起 winit/wgpu 宿主循环）"

@@ -43,15 +43,6 @@ use crate::server::{LineReq, Shared};
 static LINES: Mutex<Option<Sender<LineReq>>> = Mutex::new(None);
 static SHARED: Mutex<Option<Arc<Mutex<Shared>>>> = Mutex::new(None);
 static STARTED: AtomicBool = AtomicBool::new(false);
-/// dll 宿主形态（pet_start 进来）标记：server::spawn 据此跳过控制台呼出器
-/// 装配——宿主进程（nemesisbot pet 形态）不带 `--console` 短路径，菜单/热键
-/// 呼出控制台拉不起来，诚实缺席（exe 托管形态照旧装配，不受影响）。
-static DLL_HOST: AtomicBool = AtomicBool::new(false);
-
-/// 是否处于 dll 宿主形态（server::spawn 控制台呼出器装配判定用）
-pub(crate) fn dll_host() -> bool {
-    DLL_HOST.load(Ordering::Relaxed)
-}
 
 /// C ABI 版本（宿主装载器握手用；不随 crate 版本漂移——ABI 面变更时手动
 /// bump。与 resources/roaming 装载器家族同款「手工 ABI 常量 + 精确匹配」纪律）。
@@ -100,7 +91,6 @@ unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a str> {
 #[no_mangle]
 pub unsafe extern "C" fn pet_start(config_json: *const c_char) -> bool {
     let mut mcp_addr: Option<String> = None;
-    DLL_HOST.store(true, Ordering::Relaxed);
     if let Some(json) = cstr(config_json) {
         if !json.trim().is_empty() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
@@ -125,7 +115,7 @@ pub unsafe extern "C" fn pet_start(config_json: *const c_char) -> bool {
         .name("pet-host".into())
         .spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::run_host(false, mcp_addr); // DLL 模式：不自动拉起控制台进程
+                crate::run_host(mcp_addr); // DLL 模式
             }));
             if let Err(p) = r {
                 let msg = p

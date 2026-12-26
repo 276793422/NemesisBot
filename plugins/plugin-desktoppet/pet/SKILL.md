@@ -1,25 +1,25 @@
 ---
 name: desktop-pet
-description: 操控 Windows 桌面方块桌宠：说话/跳跃/跳舞/睡觉/办公/巡逻/关节摆姿势等 24 个 MCP 工具，桌面上有实时动画反馈。当用户想让桌宠做动作、表演、陪伴、演示，或需要桌面动画联动时使用。
+description: 操控 Windows 桌面方块桌宠：说话/跳跃/跳舞/睡觉/办公/巡逻/关节摆姿势等 23 个 MCP 工具，桌面上有实时动画反馈。当用户想让桌宠做动作、表演、陪伴、演示，或需要桌面动画联动时使用。
 ---
 
 # 方块桌宠（desktop-pet）
 
 像素方块人桌宠，常驻 Windows 桌面。通过 MCP 工具下发动作指令，桌宠按时间线
-顺序执行动画。本包 = 桌宠程序（`desktop-pet.exe`，独立运行形态）+ 本说明 +
-完整协议文档 `INTEGRATION.md`。（NemesisBot 部署形态下桌宠由 nemesisbot 宿主
-进程承载，走插件壳的 desktoppet.* 工具面，不用本包。）
+顺序执行动画。桌宠进程由以下任一形态承载（独立 desktop-pet.exe 已随 B3 退役）：
+NemesisBot 部署形态 = nemesisbot pet 宿主进程 LoadLibrary 直载插件壳
+`plugin_desktoppet.dll`（对话/指令走 gateway 的 desktoppet.* 工具面）；三方宿主
+形态 = ctypes/LoadLibrary 直载 `desktop_pet.dll`（`pet_start` 起 UI，MCP 随进程
+常驻）。完整协议文档 `INTEGRATION.md`。
 
-## 启动（在目标 Windows 机器上）
+## 桌宠进程怎么来
 
-```bat
-.\desktop-pet.exe --mcp                  :: 桌宠出现 + MCP 监听 0.0.0.0:8808
-.\desktop-pet.exe --mcp 127.0.0.1:9000   :: 自定地址；--no-mcp 关闭 MCP
-set DESKTOP_PET_TOKEN=你的密钥            :: 公网暴露前务必设置（Bearer 鉴权）
-```
-
-- 不带参数双击 exe 也**默认开 MCP（8808）**；显式关闭用 `--no-mcp`（或环境变量 `DESKTOP_PET_MCP=off`）。
-- 单实例：重复启动会自动接管旧进程。
+- **NemesisBot 部署**：Dashboard 桌宠面板「唤出桌宠」或 Agent `desktoppet.launch`
+  工具（壳监督拉起 nemesisbot pet 进程）。MCP 随 pet 进程常驻。
+- **三方宿主**：宿主程序加载 `desktop_pet.dll` 后调 `pet_start(NULL)`（config JSON
+  可带 `{"mcp":"host:port"|"off"}`）。进程起来 MCP 就在（默认 0.0.0.0:8808）。
+- 端口覆盖：环境变量 `DESKTOP_PET_MCP=0.0.0.0:9000`（`off` = 关闭 MCP 面）。
+- 单实例：重复拉起会自动接管旧进程。
 - 健康检查：`GET http://127.0.0.1:8808/` → `{"mcp":true,...}`。
 
 ## 接入 MCP（Streamable HTTP，无状态模式）
@@ -39,7 +39,7 @@ claude mcp add --transport http desktop-pet http://127.0.0.1:8808/mcp
 
 - 设了 `DESKTOP_PET_TOKEN` 时所有请求带 `Authorization: Bearer <token>`，否则 401。
 
-## 工具速查（tools/list 共 24 个）
+## 工具速查（tools/list 共 23 个）
 
 | 类别 | 工具 |
 |---|---|
@@ -47,7 +47,7 @@ claude mcp add --transport http desktop-pet http://127.0.0.1:8808/mcp
 | 睡眠 | `sleep` `wake` `idle` `wait` `stop` |
 | 状态 | `state` `list_actions` `config` |
 | 编排 | `run` `define` `undefine` |
-| 其他 | `console` `auto_start` `auto_stop` |
+| 自主 | `auto_start` `auto_stop` |
 
 `set_joint` 关节级覆盖：把 13 个关节之一（head_yaw/head_pitch/arm_pitch_l/knee_r
 等）掰到指定角度并保持，dur_ms 含末尾 0.3s 自动回弹——适合定制姿势/定格造型。
@@ -69,8 +69,8 @@ claude mcp add --transport http desktop-pet http://127.0.0.1:8808/mcp
 4. **动手前先 `state`**：`queue`（排队数）/`pet_state`/`dance`/`sleep_fx`/`joint_ovr`
    等遥测齐全；`state.queue==0` 且动作遥测出现才算该指令真正开始。
 5. **`define` 可教桌宠新动作**（步骤序列，`run` 调用），**跨重启持久化**（落盘
-   `%APPDATA%/desktop-pet/defines.json`）。组合动作开始/结束时桌宠推送
-   `{"event":"action","name":...,"phase":"start"|"done"}` 事件行，可订阅代替轮询。
+   `%APPDATA%/desktop-pet/actions.json`）。MCP/DLL 通道没有事件订阅面——
+   用轮询 `state`（queue/current/dance/sleep_fx）观测动作相位。
 6. `auto_start` 放养（空闲时自己散步做动作，队列非空自动让路）；
    `auto_stop` 召回立即停。
 7. **多显示器**：`state.monitors` = 各屏全局逻辑矩形、`mon` = 当前归属屏；
@@ -90,14 +90,15 @@ claude mcp add --transport http desktop-pet http://127.0.0.1:8808/mcp
 
 ## 故障排查
 
-- **连不上 8808**：桌宠未启动，或端口被占。实际端口看 `%TEMP%\desktop-pet.mcp.port`；
+- **连不上 8808**：桌宠进程未运行（NemesisBot 部署先 `desktoppet.launch` / 面板唤出），
+  或端口被占。实际端口看 `%TEMP%\desktop-pet.mcp.port`；
   绑定失败日志看 `%TEMP%\desktop-pet-mcp-err.log`。
 - **401**：目标机设了 `DESKTOP_PET_TOKEN`，请求须带同名 Bearer。
 - **动作没反应**：先 `state` 看 `queue`——指令在排队等前面的收场，不是丢了。
-- 协议细节 / 全部参数 / 行为约定：见随包 `INTEGRATION.md`（两条通道同一套协议）。
+- 协议细节 / 全部参数 / 行为约定：见随包 `INTEGRATION.md`（三条通道同一套协议）。
 
-## 通道 B：DLL 内嵌（可选，给三方程序）
+## 通道 C：DLL 内嵌（三方程序）
 
 `desktop_pet.dll` 可被宿主程序（如 Python ctypes）直接加载驱动桌宠：
 `pet_start` / `pet_command` / `pet_is_running` / `pet_stop` / `pet_free_string`，
-示例见 `INTEGRATION.md` §2。
+示例见 `INTEGRATION.md` §3。

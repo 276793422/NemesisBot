@@ -21,6 +21,47 @@ fn contract_constants_are_stable() {
     assert_eq!(PET_WS_CONFIG_FILE, "desktop-pet.ws.json");
     assert_eq!(PET_CONSUMER_ROLE, "desktoppet");
     assert_eq!(PET_REQUEST_TIMEOUT, Duration::from_secs(3));
+    // 注册名字面量：壳投递侧常量 PLUGIN_FILE_STEM（嵌套 workspace 无法共享）
+    // 的测试钉同一字面量——任一侧改动即红（跨 workspace 接缝）
+    assert_eq!(PET_PLUGIN_NAME, "plugin_desktoppet");
+}
+
+/// 注册名 ≠ role 名（2026-12-26 B2 活体验收缺陷的守卫）：壳曾把与 role 同值
+/// 的裸身份名 `desktoppet` 当 `request_consumer` 路由键，本侧路由校验拒 →
+/// `no consumer hub`（pet 反连其实好好的）。两个名字各有用途（role = auth
+/// 帧匹配键；注册名 = 枢纽路由键 / 开关键 / 数据目录名）。关系钉死 =
+/// 注册名恒为 `plugin_<role>`，且 role 名当路由键必被拒——既有
+/// `dispatch_to_slot_rejects_foreign_plugin` 只测了明显的外来名，漏了这
+/// 个真实缺陷形态。
+#[test]
+fn pet_plugin_name_is_distinct_from_role_and_role_is_rejected_as_route_key() {
+    assert_eq!(PET_PLUGIN_NAME, format!("plugin_{PET_CONSUMER_ROLE}"));
+    assert_ne!(PET_PLUGIN_NAME, PET_CONSUMER_ROLE);
+    let slot = test_hub_slot(PET_PLUGIN_NAME);
+    let err = dispatch_to_slot(
+        Some(&slot),
+        PET_CONSUMER_ROLE,
+        "PING",
+        Duration::from_millis(50),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("no consumer hub"),
+        "role 名不得当路由键（与壳实际传错的名字同形态）: {err}"
+    );
+    // 对照：注册名通过路由校验（走到枢纽层——无连接 = 诚实连接类错误，
+    // 不是路由拒绝）
+    let ok_route = dispatch_to_slot(
+        Some(&slot),
+        PET_PLUGIN_NAME,
+        "PING",
+        Duration::from_millis(50),
+    )
+    .unwrap_err();
+    assert!(
+        !ok_route.contains("no consumer hub"),
+        "注册名必须通过路由校验: {ok_route}"
+    );
 }
 
 // ---- 纯函数面 ----
@@ -64,7 +105,7 @@ fn pet_ws_config_path_derives_from_owned_config_dir() {
         p.ends_with(std::path::Path::new(
             "config/plugins/plugin_desktoppet/desktop-pet.ws.json"
         )),
-        "路径派生必须与 desktop-pet.port 同目录同源: {}",
+        "路径派生必须落在插件自有配置目录: {}",
         p.display()
     );
 }

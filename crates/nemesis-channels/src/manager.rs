@@ -759,9 +759,10 @@ pub struct ChannelInitConfig {
     /// MaixCam channel configuration.
     #[cfg(feature = "maixcam")]
     pub maixcam: Option<crate::maixcam::MaixCamConfig>,
-    /// 桌宠对话通道配置（2026-12-20；gateway 直连桌宠执行体行协议端口）。
+    /// 桌宠对话通道是否启用（gateway 由 `channels.desktoppet.enabled`
+    /// 转换；B3 起桥接形态无需通道参数，Enabled 布尔即全部装配输入）。
     #[cfg(feature = "desktoppet")]
-    pub desktoppet: Option<crate::desktoppet::DesktoppetConfig>,
+    pub desktoppet: bool,
     /// Web channel configuration.
     pub web: Option<crate::web::WebChannelConfig>,
     /// WebServerOps for injecting into the WebChannel (outbound delivery).
@@ -1206,13 +1207,13 @@ impl ChannelManager {
             }
         }
 
-        // 桌宠对话通道（2026-12-20：gateway 连出桌宠执行体行协议端口，
-        // 对话窗 chat→inbound / bot 回复→chat_show；feature=desktoppet 门控）
+        // 桌宠对话通道（B2 桥接形态：统一基础通道两端桥；enabled 布尔即
+        // 全部装配输入，feature=desktoppet 门控）
         #[cfg(feature = "desktoppet")]
         {
-            if let Some(ref cfg) = config.desktoppet {
+            if config.desktoppet {
                 info!("[ChannelManager] attempting to initialize desktop pet channel");
-                match crate::desktoppet::DesktoppetChannel::new(cfg.clone(), bus_sender.clone()) {
+                match crate::desktoppet::DesktoppetChannel::new(bus_sender.clone()) {
                     Ok(ch) => {
                         self.register_or_replace(Arc::new(ch)).await;
                         info!("[ChannelManager] desktop pet channel enabled successfully");

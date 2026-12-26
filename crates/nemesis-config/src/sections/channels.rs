@@ -238,14 +238,14 @@ impl Default for MaixCamConfig {
 }
 
 /// 桌宠对话通道配置（2026-12-20）。**enabled 默认开**（2026-12-25 拍板
-/// 翻转）：通道是反向连接（gateway 连桌宠行协议端口），桌宠不在时空转
-/// 重连等待无害——「通道就绪×桌宠出现」两条件交乘，唤出即聊。旧部署
-/// 若已物化 `enabled: false` 显式值优先保持不动，用通道开关（WSAPI
-/// `channels.set_enabled`）翻开。`port_file` 空 = 环境变量
-/// `DESKTOP_PET_PORT_FILE` > 系统临时目录 `desktop-pet.port`（与桌宠
-/// 执行体解析链同源）。`persona_dir` 非空 = 桌宠专属角色目录（缺件
-/// 诚实降级主会话口吻）。无凭据字段——derive(Debug)（MaixCamConfig
-/// 同款；带凭据字段才走 impl_redacted_debug）。
+/// 翻转）：通道是桌宠 WS 反连的对话桥（B2 起 gateway 不再连桌宠行协议
+/// 端口），桌宠不在时通道空转等待无害——「通道就绪×桌宠出现」两条件
+/// 交乘，唤出即聊。旧部署若已物化 `enabled: false` 显式值优先保持不动，
+/// 用通道开关（WSAPI `channels.set_enabled`）翻开。`persona_dir` 非空 =
+/// 桌宠专属角色目录（缺件诚实降级主会话口吻）。`port_file` 字段随 B3
+/// 行协议通道退役摘除（旧配置遗留键按未建模字段静默忽略）。无凭据
+/// 字段——derive(Debug)（MaixCamConfig 同款；带凭据字段才走
+/// impl_redacted_debug）。
 ///
 /// Default 手写实现（enabled=true）是硬前提：`ChannelsConfig.desktoppet`
 /// 字段的 `#[serde(default)]` 在整段缺席时走 `Default::default()`——
@@ -257,8 +257,6 @@ pub struct DesktoppetConfig {
     pub enabled: bool,
     #[serde(default)]
     pub persona_dir: String,
-    #[serde(default)]
-    pub port_file: String,
 }
 
 impl Default for DesktoppetConfig {
@@ -266,7 +264,6 @@ impl Default for DesktoppetConfig {
         Self {
             enabled: true,
             persona_dir: String::new(),
-            port_file: String::new(),
         }
     }
 }

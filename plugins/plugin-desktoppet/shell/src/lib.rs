@@ -5,9 +5,10 @@
 //! 监督与工具面转发（`np_*`）；拉起的执行体是 `nemesisbot.exe`
 //! （`NEMESISBOT_ROLE=desktoppet` 角色短路 → 纯桌宠宿主 + LoadLibrary
 //! **同一文件**走 `pet_*` 导出起 winit + wgpu 桌宠 UI），与本插件之间只走
-//! 本机 TCP 行协议（协议真相源：`../pet/INTEGRATION.md`）。pet 执行体代码
-//! 经依赖链静态并入本 cdylib——gateway 进程只映射不执行（UI 初始化代码
-//! 在 gateway 内不跑），渲染循环与崩溃域仍在 pet 宿主进程；换取交付面
+//! 统一通道反连（WS 长连接：宿主侧 hub = gateway `pet_hub`，插件侧投递 =
+//! `host_bridge::request_pet`；控制台/MCP 直连形态已随 B3 退役）。pet 执行
+//! 体代码经依赖链静态并入本 cdylib——gateway 进程只映射不执行（UI 初始化
+//! 代码在 gateway 内不跑），渲染循环与崩溃域仍在 pet 宿主进程；换取交付面
 //! 单 dll（desktop_pet.dll 退役——用户 2026-12-25 拍板接受）。
 //!
 //! # 导出面
@@ -16,7 +17,7 @@
 //! |------|------|
 //! | `np_abi_version` / `np_plugin_name` | 身份（ABI 3 / 裸名 `desktoppet`） |
 //! | `np_init` / `np_start` / `np_stop` / `np_shutdown` | 生命周期 |
-//! | `np_status` | 运行态快照（监督器阶段 + 桌宠 pid/版本/端口 + 最近动态） |
+//! | `np_status` | 运行态快照（监督器阶段 + 桌宠 pid/版本 + 最近动态） |
 //! | `np_emergency_stop` | 急停（冻结工具面 + 通知桌宠停止自主活动，不杀进程） |
 //! | `np_tools_list` / `np_tool_execute` | 工具面（`query`/`act`/`launch`/`quit`/`auto_start`，全同步） |
 //! | `np_ui_manifest` / `np_ui_resource` | 内嵌控制面板（分区，单 DLL 零外部文件） |
@@ -24,7 +25,7 @@
 //! | `pet_*` 六导出 | 桌宠宿主 ABI（nemesisbot pet 进程 LoadLibrary 消费；见 `pet/src/ffi.rs`） |
 //!
 //! 全同步（无 `np_job_poll`/`np_job_cancel`）——工具面最重操作也就一次
-//! 行协议往返（秒级超时），异步 job 机制是给长任务留的，用不上。
+//! 反连请求往返（秒级超时），异步 job 机制是给长任务留的，用不上。
 //!
 //! # 身份
 //!
@@ -46,8 +47,9 @@
 //! # 状态机（导出面视角）
 //!
 //! - `np_init` 之前：`np_status` 返回 NULL、工具执行结构化拒绝；
-//! - `np_stop` / `np_shutdown` 之后：监督器停机（只断监督者连接，不发
-//!   quit——托管桌宠靠租约归零自退），工具执行回落到「已停机」拒绝；
+//! - `np_stop` / `np_shutdown` 之后：监督器停机（不发 quit——托管桌宠的
+//!   租约挂统一通道反连，gateway 停机 WS 面关闭后归零自退；独立形态的
+//!   桌宠原样留着），工具执行回落到「已停机」拒绝；
 //! - `np_start` 幂等：已在跑只 Kick；`np_stop` 后再 `np_start` = 全新
 //!   监督线程。状态槽整体可替换（`np_init` 可重入——替换前停掉旧监督器）。
 //!
@@ -60,6 +62,7 @@
 #[cfg(test)]
 mod drift_tests;
 mod executor;
+mod host_bridge;
 #[allow(dead_code)]
 mod host_services;
 #[cfg(test)]
@@ -126,10 +129,15 @@ static PET_ANCHOR_FREE_STRING: unsafe extern "C" fn(*mut std::ffi::c_char) =
 
 /// 裸身份名（= 工具前缀 = `plugin_<本值>` 库名）。np_plugin_name 与
 /// np_tools_list 工具前缀共同指向此值——纯轨身份单一真相源。
-const PLUGIN_NAME: &str = "desktoppet";
+pub(crate) const PLUGIN_NAME: &str = "desktoppet";
 
 /// 注册名 / 开关键 / 数据目录请求名（= 库文件词干）。
-const PLUGIN_FILE_STEM: &str = "plugin_desktoppet";
+///
+/// 同时是宿主 `request_consumer` 的路由键（契约：按**插件注册名**校验路由）
+/// ——投递入口 [`host_bridge::request_pet`] 固定用本值；裸身份名
+/// [`PLUGIN_NAME`] 是工具前缀，当路由键传会被宿主以
+/// `no consumer hub` 拒绝（2026-12-26 B2 活体验收抓出）。
+pub(crate) const PLUGIN_FILE_STEM: &str = "plugin_desktoppet";
 
 /// 执行体 stderr 归档文件名（落插件数据目录）。
 const ERR_LOG_NAME: &str = "executor.err.log";
@@ -157,8 +165,6 @@ static STATE: RwLock<Option<Arc<PluginState>>> = RwLock::new(None);
 struct PluginState {
     /// 监督器（`np_start` 装入、`np_stop`/`np_shutdown` 取走）。
     runtime: Mutex<Option<Arc<Runtime>>>,
-    /// 端口文件（测试缝 `NEMESIS_DESKTOPPET_PORT_FILE` 覆盖，缺省落全局临时目录）。
-    port_file: PathBuf,
     /// 统一通道反连 WS 配置文件落点（自有配置目录派生；宿主没给自有目录 =
     /// None——不注入 env，pet 无 WS 客户端，行协议兼容窗口）。
     ws_config_file: Option<PathBuf>,
@@ -322,22 +328,9 @@ fn init_state(host: Option<HostServices>, config: Option<&str>) -> c_int {
     }
     let _ = config;
     logging::install(&host);
+    host_bridge::install(&host);
     let data_dir = plugin_data_dir(&host);
-    // 端口文件落点：覆盖 env（隔离/测试）优先；缺省 = 宿主自有配置目录下的
-    // 私有会合文件（地址即身份——只有本 gateway 知道路径，多脑互连被拓扑
-    // 挡死）；宿主没给自有目录 = 降级全局 temp（pet 侧单属主认领兜底）。
-    let override_path =
-        executor::override_from(std::env::var(executor::PORT_FILE_OVERRIDE_ENV).ok());
     let owned_dir = plugin_owned_config_dir(&host);
-    if override_path.is_none()
-        && let Some(dir) = owned_dir.as_deref()
-    {
-        // pet 进程要在该目录写端口文件——确保目录存在（失败留给 pet
-        // 侧诚实报错，不在这里炸 init）。
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let port_file =
-        executor::port_file_from(override_path, owned_dir.as_deref(), &std::env::temp_dir());
     // 统一通道反连 WS 配置文件落点：与 gateway `build_pet_link` 写出地址同源
     // （自有配置目录派生）。文件此刻不在场是合法态（装配时序 gateway 在
     // np_start 之后才写出），pet 侧每次连接尝试重读、缺席退避。
@@ -353,7 +346,6 @@ fn init_state(host: Option<HostServices>, config: Option<&str>) -> c_int {
         .unwrap_or_else(|| "反连 WS 配置缺席（pet 无 WS 客户端）".to_string());
     let fresh = Arc::new(PluginState {
         runtime: Mutex::new(None),
-        port_file: port_file.clone(),
         ws_config_file,
         data_dir: data_dir.clone(),
         config_store,
@@ -370,13 +362,11 @@ fn init_state(host: Option<HostServices>, config: Option<&str>) -> c_int {
     }
     match data_dir {
         Some(dir) => logging::info(&format!(
-            "桌宠插件已初始化（{ws_note}；端口文件 {}，数据目录 {}）",
-            port_file.display(),
+            "桌宠插件已初始化（{ws_note}；数据目录 {}）",
             dir.display()
         )),
         None => logging::info(&format!(
-            "桌宠插件已初始化（{ws_note}；端口文件 {}，宿主未提供数据目录）",
-            port_file.display()
+            "桌宠插件已初始化（{ws_note}；宿主未提供数据目录）"
         )),
     }
     NP_OK
@@ -401,12 +391,9 @@ fn start_supervisor() -> c_int {
     };
     let rt = {
         let mut slot = st.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            slot.get_or_insert_with(|| Arc::new(Runtime::new(st.port_file.clone(), st.timing))),
-        )
+        Arc::clone(slot.get_or_insert_with(|| Arc::new(Runtime::new(st.timing))))
     };
-    let mut executor =
-        executor::LocalExecutor::new(st.port_file.clone(), st.timing).with_env_override();
+    let mut executor = executor::LocalExecutor::new(st.timing).with_env_override();
     if let Some(ws) = &st.ws_config_file {
         executor = executor.with_ws_config_file(ws.clone());
     }
@@ -433,8 +420,9 @@ pub extern "C" fn np_start() -> c_int {
     guard_code(start_supervisor)
 }
 
-/// 停止常驻服务（gateway 停机链；estop 不走这里）。只断监督者连接——
-/// 托管桌宠靠租约归零自退，独立形态的桌宠原样留着。幂等。
+/// 停止常驻服务（gateway 停机链；estop 不走这里）。只停监督线程——
+/// 托管桌宠的租约挂统一通道反连（gateway 停机 WS 面关闭后归零自退），
+/// 独立形态的桌宠原样留着。幂等。
 #[unsafe(no_mangle)]
 pub extern "C" fn np_stop() -> c_int {
     guard_code(|| halt(state().as_deref()))
@@ -444,7 +432,7 @@ pub extern "C" fn np_stop() -> c_int {
 fn halt(st: Option<&PluginState>) -> c_int {
     match stop_runtime(st) {
         None => {}
-        Some(true) => logging::info("桌宠监督器已停机（只断开监督者连接，不结束桌宠进程）"),
+        Some(true) => logging::info("桌宠监督器已停机（不发 quit，桌宠进程未动）"),
         Some(false) => {
             logging::warn("监督线程没有在限时内退出（停机指令已送达，它随后会自行退出）")
         }
@@ -489,10 +477,6 @@ fn status_payload(st: &PluginState) -> String {
     let mut payload = snapshot.to_json(is_frozen());
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("plugin".into(), serde_json::json!(PLUGIN_NAME));
-        obj.insert(
-            "port_file".into(),
-            serde_json::json!(st.port_file.display().to_string()),
-        );
         obj.insert("relaunches".into(), serde_json::json!(snapshot.relaunches));
         obj.insert(
             "failed_attempts".into(),
@@ -532,25 +516,30 @@ fn set_frozen(on: bool) -> c_int {
 }
 
 /// 急停沿上的 auto_stop：桌宠在场就发（超时/拒绝/连不上都只记日志——
-/// 工具面已经冻结，失败不改变急停的兑现）。
+/// 工具面已经冻结，失败不改变急停的兑现）。走统一通道反连（B3 起
+/// auto_stop 与其余工具指令同面）。
 fn estop_autostop(st: &PluginState) {
     let Some(rt) = current_runtime(st) else {
         logging::info("急停：桌宠工具已冻结（监督器未启动，桌宠进程未动）");
         return;
     };
-    let Some(port) = rt.snapshot().port else {
+    if rt.snapshot().pid.is_none() {
         logging::info("急停：桌宠工具已冻结（桌宠当前不在场，桌宠进程未动）");
         return;
     };
-    match protocol::request(port, AUTO_STOP_LINE, rt.timing().estop_stop_timeout) {
-        Reply::Ok(_) => logging::info("急停：已通知桌宠停止自主活动；桌宠工具已冻结，桌宠进程未动"),
-        Reply::Timeout => {
+    // `Err` = 桥不可用（宿主未接线 / 编码失败）——与链路不可达同一呈现：
+    // 连不上桌宠，只记日志
+    match host_bridge::request_pet(AUTO_STOP_LINE, rt.timing().estop_stop_timeout) {
+        Ok(Reply::Ok(_)) => {
+            logging::info("急停：已通知桌宠停止自主活动；桌宠工具已冻结，桌宠进程未动")
+        }
+        Ok(Reply::Timeout) => {
             logging::warn("急停：桌宠没有在限时内应答 auto_stop；桌宠工具已冻结，桌宠进程未动")
         }
-        Reply::Err(err) => logging::warn(&format!(
+        Ok(Reply::Err(err)) => logging::warn(&format!(
             "急停：桌宠拒绝了 auto_stop（{err}）；桌宠工具已冻结，桌宠进程未动"
         )),
-        Reply::Unreachable(why) => logging::warn(&format!(
+        Err(why) | Ok(Reply::Unreachable(why)) => logging::warn(&format!(
             "急停：连不上桌宠（{why}）；桌宠工具已冻结，桌宠进程未动"
         )),
     }

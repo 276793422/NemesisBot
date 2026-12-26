@@ -8,7 +8,8 @@
 //!   [`route_act`] / [`route_query`]。
 //!
 //! 本 crate 只依赖 serde_json——桌宠与壳都不许在这里长出 GUI / FFI 依赖。
-//! 命令行落在行协议上（`pet/src/server.rs` + `engine.rs` 是协议真相源）。
+//! 命令行经统一通道反连下行（`pet/src/app.rs` 分类装配 + `engine.rs` 的
+//! `Cmd` 分发是协议真相源）。
 
 use serde_json::{json, Map, Value};
 
@@ -32,7 +33,6 @@ pub const ACT_ACTIONS: &[&str] = &[
     "run",
     "define",
     "undefine",
-    "console",
     "auto_start",
     "auto_stop",
     "stop",
@@ -57,11 +57,10 @@ const ACTION_BRIEFS: &[(&str, &str)] = &[
     ("set_joint", "把某个关节掰到指定角度并保持"),
     ("move_by", "平滑移动一段距离（像素）"),
     ("set_color", "改部件颜色（#RRGGBB）"),
-    ("config_set", "设置一项配置（key：scale/anim_speed/auto_roam/gravity/follow/sound/click_through/always_on_top/console_hotkey/long_hair/dress/scheme/roam_area/color.* 等）"),
+    ("config_set", "设置一项配置（key：scale/anim_speed/auto_roam/gravity/follow/sound/click_through/always_on_top/long_hair/dress/scheme/roam_area/color.* 等）"),
     ("run", "运行一个动作（含 define 定义的）"),
     ("define", "教一个新动作（steps=原语步骤序列），之后用 run 调用；跨重启持久化（存用户数据目录的 actions.json）"),
     ("undefine", "删除 define 教的动作（内置动作不可删）"),
-    ("console", "弹出桌面控制台窗口（给用户看的图形控制面板）"),
     ("auto_start", "开启自主模式：自己散步、做动作、打盹"),
     ("auto_stop", "关闭自主模式并立即停下"),
     ("stop", "清空动作时间线，立即停下（同时关闭自主模式）"),
@@ -164,7 +163,7 @@ pub fn tools_json() -> Value {
             "part": {"type": "string", "enum": ["skin","hair","shirt","pants","shoes","eye"]},
             "hex": {"type": "string", "description": "#RRGGBB"}
          }), &["part", "hex"])},
-        {"name": "config", "description": "读取或设置配置。键：scale(0.6-1.6)/anim_speed(0.25-3)/auto_roam/autonomy/gravity/follow/sound(音效=跳舞鼓点+跳跃/拿起/放下提示音,默认关)/click_through(全局穿透=点击全落桌面,热键不可用时拒绝开启,默认关)/always_on_top(总在最前=窗口置顶不被遮挡,默认开)/console_hotkey(控制台热键,如 Ctrl+Alt+P,支持 Ctrl/Shift/Alt/Win+字母/数字/F1-F12,必须带至少一个修饰键,裸键拒绝)/long_hair/dress/scheme(0史蒂夫 7霓霓 8薇拉 9擎天 10夜刀 11僵小宝 等0-11，用户肤色包(skins/*.json)追加其后)/roam_area({x,y,w,h} 或 [x,y,w,h] 数组，null=全部屏幕（多显示器可跨屏）；设了即锁定范围禁跨屏；分量须有限数且宽高非负，否则拒绝；与屏幕不相交时钉最近屏幕边缘；get 返回数组)/color.*(skin/hair/shirt/pants/shoes/eye) 等；colors/status 只读。带 value=设置，不带=读取",
+        {"name": "config", "description": "读取或设置配置。键：scale(0.6-1.6)/anim_speed(0.25-3)/auto_roam/autonomy/gravity/follow/sound(音效=跳舞鼓点+跳跃/拿起/放下提示音,默认关)/click_through(全局穿透=点击全落桌面,默认关)/always_on_top(总在最前=窗口置顶不被遮挡,默认开)/long_hair/dress/scheme(0史蒂夫 7霓霓 8薇拉 9擎天 10夜刀 11僵小宝 等0-11，用户肤色包(skins/*.json)追加其后)/roam_area({x,y,w,h} 或 [x,y,w,h] 数组，null=全部屏幕（多显示器可跨屏）；设了即锁定范围禁跨屏；分量须有限数且宽高非负，否则拒绝；与屏幕不相交时钉最近屏幕边缘；get 返回数组)/color.*(skin/hair/shirt/pants/shoes/eye) 等；colors/status 只读。带 value=设置，不带=读取",
          "inputSchema": schema_obj(json!({
             "key": {"type": "string"},
             "value": {"description": "任意 JSON；缺省为读取"}
@@ -175,7 +174,7 @@ pub fn tools_json() -> Value {
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "run", "description": "运行一个动作（含 define 定义的）",
          "inputSchema": schema_obj(json!({"name": {"type": "string"}}), &["name"])},
-        {"name": "define", "description": "运行时教一个新动作（组合动作=步骤序列），之后用 run 调用。steps 每步形如 {\"action\":\"pose\",\"name\":\"wave\",\"dur_ms\":1500}，可用原语：say/jump/pose/look/set_color/move_by/wait/sleep/wake/idle/walk_to/emote/run/reset/speed/console。looped=true 循环播放。跨重启持久化（存用户数据目录的 actions.json）",
+        {"name": "define", "description": "运行时教一个新动作（组合动作=步骤序列），之后用 run 调用。steps 每步形如 {\"action\":\"pose\",\"name\":\"wave\",\"dur_ms\":1500}，可用原语：say/jump/pose/look/set_color/move_by/wait/sleep/wake/idle/walk_to/emote/run/reset/speed。looped=true 循环播放。跨重启持久化（存用户数据目录的 actions.json）",
          "inputSchema": schema_obj(json!({
             "name": {"type": "string", "description": "动作名（调用名）"},
             "steps": {"type": "array", "items": {"type": "object"},
@@ -185,8 +184,6 @@ pub fn tools_json() -> Value {
          }), &["name", "steps"])},
         {"name": "undefine", "description": "删除 define 教的动作（内置原语不可删）",
          "inputSchema": schema_obj(json!({"name": {"type": "string"}}), &["name"])},
-        {"name": "console", "description": "弹出桌面控制台窗口（给用户看的图形控制面板）",
-         "inputSchema": {"type": "object", "properties": {}}},
         {"name": "auto_start", "description": "开启自主模式：桌宠开始自己散步、做动作、打盹。LLM 仍可随时 say 插话或排队动作（自主模式会让路，队列清空后继续自主）",
          "inputSchema": {"type": "object", "properties": {}}},
         {"name": "auto_stop", "description": "关闭自主模式并立即停下（打断当前动作，不等它结束）。之后只听你的命令",
@@ -233,7 +230,6 @@ pub fn route_tool(name: &str, a: &Value) -> Option<String> {
         "idle" => json!({"action": "idle"}),
         "wait" => json!({"action": "wait", "dur_ms": f("dur_ms", 500.0)?}),
         "reset" => json!({"action": "reset"}),
-        "console" => json!({"action": "console"}),
         "pose" => {
             let mut v =
                 json!({"action": "pose", "name": s("name")?, "dur_ms": f("dur_ms", 1500.0)?});
