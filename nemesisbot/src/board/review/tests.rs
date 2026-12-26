@@ -18331,3 +18331,60 @@ fn criteria_resume_cut_expansions_redispatches_with_expansion_gap() {
     );
     let _ = std::fs::remove_dir_all(&deps.home);
 }
+
+// ---------- dossier_index_file_name（BUG-20261226-033）----------
+
+#[test]
+fn dossier_index_name_traversal_collapses_to_safe_segment() {
+    let n = dossier_index_file_name("../../evil");
+    assert!(!n.contains(".."), "穿越残余: {n}");
+    assert!(!n.contains('/') && !n.contains('\\'), "分隔符残余: {n}");
+    // join 不换基座：父目录仍是 dossiers（逃出即 FAIL）。
+    let joined = std::path::Path::new("dossiers").join(&n);
+    assert_eq!(joined.parent(), Some(std::path::Path::new("dossiers")));
+}
+
+#[test]
+fn dossier_index_name_drive_relative_form_stays_relative() {
+    // `C:\x` 盘符相对形态：join 原本会整段换基座写 C 盘根。
+    let n = dossier_index_file_name("C:\\x");
+    assert!(
+        !n.contains(':') && !n.contains('\\'),
+        "盘符/反斜杠残余: {n}"
+    );
+    let joined = std::path::Path::new("dossiers").join(&n);
+    assert_eq!(joined.parent(), Some(std::path::Path::new("dossiers")));
+}
+
+#[test]
+fn dossier_index_name_with_slash_no_longer_splits_dir() {
+    // 含 `/` 的合法自然名：修复前 std::fs::write 打不存在的子目录 =
+    // 索引静默缺失（只有 warn）。修复后单段文件名，写必然可达。
+    assert_eq!(
+        dossier_index_file_name("api/网关重构"),
+        "api_网关重构_dossier索引.md"
+    );
+}
+
+#[test]
+fn dossier_index_name_windows_reserved_gets_prefix() {
+    let n = dossier_index_file_name("con");
+    assert!(n.starts_with('_'), "保留名未加前缀: {n}");
+}
+
+#[test]
+fn dossier_index_name_symbols_only_falls_back_to_project() {
+    assert_eq!(dossier_index_file_name("???"), "project_dossier索引.md");
+}
+
+#[test]
+fn dossier_index_name_bounded_length() {
+    let long = "项".repeat(100);
+    let n = dossier_index_file_name(&long);
+    let suffix = "_dossier索引.md".chars().count();
+    assert!(
+        n.chars().count() <= 40 + suffix,
+        "超长名未截断: len={}",
+        n.chars().count()
+    );
+}
