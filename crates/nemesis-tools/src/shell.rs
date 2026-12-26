@@ -934,6 +934,10 @@ impl Tool for ShellTool {
         // Build command with optional env vars
         let mut cmd = tokio::process::Command::new(shell);
         cmd.arg(flag).arg(&command).current_dir(&cwd);
+        // BUG-20261226-021：windows 子系统进程 spawn console 子进程须挂
+        // CREATE_NO_WINDOW（黑窗纪律，desktop_automation 同 crate 同款）。
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
         // （扩展计划）：先剥继承环境中的凭据类变量，再叠加模型显式
         // env（显式 env 走工具 args，已被安全管线审计，属声明意图）。
@@ -1038,6 +1042,8 @@ async fn kill_child_tree(pid: Option<u32>) {
     let mut cmd = {
         let mut c = tokio::process::Command::new("taskkill");
         c.args(["/T", "/F", "/PID", &pid.to_string()]);
+        // BUG-20261226-021：taskkill 是 console 程序，无 console 网关 spawn 闪窗。
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         c
     };
     #[cfg(not(windows))]
