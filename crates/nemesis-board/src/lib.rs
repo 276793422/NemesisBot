@@ -187,7 +187,8 @@ pub use rework::{
 pub use service::BoardService;
 pub use state_machine::{can_transition, validate_transition};
 pub use store::{
-    BoardStore, PARK_NOTICE_MARK, SEND_FAILURE_MARK, STALL_MARKER, send_failure_backoff_secs,
+    BoardStore, PARK_NOTICE_MARK, SEND_FAILURE_MARK, STALL_MARKER, TOUCH_DEFER_MARK,
+    TOUCH_MUTEX_REFUSAL_PREFIX, send_failure_backoff_secs,
 };
 pub use team_memory::{
     MAX_MATCHED_EXPERIENCES, match_experiences, render_dispatch_experience_section,

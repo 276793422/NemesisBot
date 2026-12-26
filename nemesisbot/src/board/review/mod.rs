@@ -5539,6 +5539,9 @@ pub(crate) enum DispatchErrTriage {
     EstopFrozen,
     /// 已有在途派发：竞态让位（评审/退避期间并发触发源已抢到 claim，
     /// 数秒内自己完成派发）——静默让位。
+    /// R-9 触路径互斥拒绝（BUG-20261227-054）：claim 内核硬闸判本单与
+    /// 同父在途兄弟单写路径相交——同为瞬时态（冲突落定后 sweep 延后池
+    /// 自动重派），静默让位，不落终态。
     RaceYield,
     /// 真失败（无在线节点/档位冲突/发送失败等终态原因）：消费方按场景
     /// 落终态（清账 + ⛔ 评论 + 审计/回流/冻结）。
@@ -5547,11 +5550,13 @@ pub(crate) enum DispatchErrTriage {
 
 /// 派发 Err 三分诊单实现（`dispatch_issue_core` Err 臂统一守卫链）。
 ///
-/// 判定顺序 = estop 冻结 > 竞态让位 > 真失败。前两臂是**瞬时态**：消费方
-/// 静默让位（不评论、不落终态审计）——对瞬时态写 ⛔ 评论是对现场撒谎，
-/// 且 system 评论会打断 ⛔/转人工标记链（停车去重都锚 system 评论）；
-/// `RealFailure` 由消费方按场景收口。`scene` 只进日志（如 "FAIL 重派"）；
-/// `err` 是 `dispatch_issue_core` 的 String 错误（日志现场）。
+/// 判定顺序 = estop 冻结 > R-9 触路径互斥（前缀精确识别，不靠
+/// has_active_dispatch 猜——拒绝时本单无派发行）> 竞态让位 > 真失败。
+/// 前三臂是**瞬时态**：消费方静默让位（不评论、不落终态审计）——对瞬时
+/// 态写 ⛔ 评论是对现场撒谎，且 system 评论会打断 ⛔/转人工标记链（停车
+/// 去重都锚 system 评论）；`RealFailure` 由消费方按场景收口。`scene` 只进
+/// 日志（如 "FAIL 重派"）；`err` 是 `dispatch_issue_core` 的 String 错误
+/// （日志现场）。
 pub(crate) fn triage_dispatch_err(
     deps: &BoardReviewDeps,
     issue_id: i64,
@@ -5563,6 +5568,12 @@ pub(crate) fn triage_dispatch_err(
             "[BoardReview] issue {issue_id} {scene}受阻（estop 生效，留待 release 后复评恢复）：{err}"
         );
         return DispatchErrTriage::EstopFrozen;
+    }
+    if err.starts_with(nemesis_board::TOUCH_MUTEX_REFUSAL_PREFIX) {
+        info!(
+            "[BoardReview] issue {issue_id} {scene}R-9 触路径互斥，延后让位（sweep 延后池自动重派）：{err}"
+        );
+        return DispatchErrTriage::RaceYield;
     }
     if deps.store.has_active_dispatch(issue_id).unwrap_or(false) {
         info!("[BoardReview] issue {issue_id} {scene}竞态让位（在途派发已接管）：{err}");

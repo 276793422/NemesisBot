@@ -391,9 +391,13 @@ async fn redispatch_after_failed_resolve(
         let historical: std::collections::HashSet<&str> =
             dispatches.iter().map(|d| d.worker_id.as_str()).collect();
         // B2.4 编排穿透收敛：候选投影（在线节点 ∪ 授予标签合并，matcher
-        // 单一入口）+ 核心 rank pub API。
-        let candidates =
-            nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster);
+        // 单一入口）+ 核心 rank pub API。换人池修正（批 1 纪律，横向排查
+        // 同族位点，BUG-20261227-056）：换节点执行 = 整单实施工作交接
+        // （同重派/监察环/接力面），架构师/产品不进池。
+        let candidates = crate::board::review::filter_out_designer_roles(
+            &issue,
+            nemesis_web::handlers::board::matcher_candidates(&deps.store, &deps.cluster),
+        );
         let next = nemesis_workflow_core::selector::rank_dispatch_candidates(
             &deps.store,
             &candidates,

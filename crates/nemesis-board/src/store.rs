@@ -60,6 +60,21 @@ pub const PARK_NOTICE_MARK: &str = "自动派发暂缓";
 /// = 停滞徽标静默失效）。
 pub const STALL_MARKER: &str = "⚠ 执行档案迟迟未落地";
 
+/// BUG-20261227-054：R-9 触路径互斥在 claim 内核拒绝的 Err 前缀（单一
+/// 真相源）。[`BoardStore::try_claim_dispatch`] 对「同父兄弟单在途且
+/// `[TOUCH]` 相交」返回带此前缀的 Err（刻意**不是** Ok(None)——Ok(None)
+/// = 并发竞态让位「别人已接管」，本拒绝 = R-9 延后「别人挡路但没接管
+/// 我」）；workflow-core 拒绝臂按前缀落延后账，bot 评审三分诊按前缀折入
+/// RaceYield（静默让位，防转人工风暴）。字面量漂移 = 延后语义静默失效。
+pub const TOUCH_MUTEX_REFUSAL_PREFIX: &str = "R-9 触路径互斥拒绝";
+
+/// BUG-20261227-054：R-9 触路径延后标记——in_review 单被 claim 内核
+/// 拒绝时落 `{TOUCH_DEFER_MARK}: ... → {目标}` 系统评论（评论即账本，
+/// 同 ⛔ 族纪律）；[`BoardStore::list_touch_deferred_candidates`] 按本
+/// 前缀识别延后类（sweep 并入送达失败重试循环：同目标 + 反馈恢复）。
+/// 写入侧（workflow-core 拒绝臂）与查询侧共用本常量。
+pub const TOUCH_DEFER_MARK: &str = "ℹ R-9 触路径延后";
+
 /// msg_dedup 幂等缓存行 TTL（秒）。缓存行（含缓存的首响 JSON）随上行
 /// 发言只增不减——created_at 列自 v7 建表就位但从未有消费方；家族对照
 /// （chat_dedup LRU 128 + FIFO 256 / task_result_store 7d TTL /
@@ -2971,9 +2986,85 @@ impl BoardStore {
         if n > 0 {
             return Ok(None);
         }
+        // BUG-20261227-054：R-9 触路径互斥 claim 内核硬闸（单一执行点）。
+        // 同一 conn 临界区内完成「同父兄弟单在途 + [TOUCH] 相交」检查与
+        // 后续 INSERT——检查与写入之间不可能插入其他派发，结构性无 TOCTOU。
+        // 此前该不变量只以预检读形态存在于 dispatch_subissue_auto_core，
+        // ~14 个直派臂（评审重派/sweep in_review 重试/flow 导入/认领/手动/
+        // 重平衡/autopilot 等）绕过预检直抵本原语 → 顺序即可制造同父
+        // 冲突单双派。拒绝走带 [`TOUCH_MUTEX_REFUSAL_PREFIX`] 前缀的 Err
+        // （非 Ok(None)——语义是「延后重试」不是「别人已接管」）；无副作用
+        // 窗口读失败 fail-closed 上抛（无法评估不变量 → 不派发，派发中止
+        // 发生在状态转移之前，调用方回滚路径既有）。
+        if let Some(reason) = touch_mutex_block_reason(&conn, issue_id)? {
+            return Err(format!(
+                "{TOUCH_MUTEX_REFUSAL_PREFIX}: {reason}；冲突落定后由 sweep 延后重试"
+            ));
+        }
         let generation = current_generation(&conn, issue_id)?;
         insert_dispatch_locked(&conn, task_id, issue_id, worker_id, actor, generation)?;
         Ok(Some(generation))
+    }
+
+    /// R-9 触路径互斥谓词（BUG-20261227-054 单一真相源）：本单有父单、
+    /// 本单 `[TOUCH]` 非空，且存在**在途**（dispatched/running）同父兄弟
+    /// 单的 `[TOUCH]` 与本单相交 → true。auto_core 预检与本查询共用同一
+    /// 实现（消除此前的 inline 复制面）。
+    pub fn has_touch_mutex_conflict(&self, issue_id: i64) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        Ok(touch_mutex_block_reason(&conn, issue_id)?.is_some())
+    }
+
+    /// R-9 触路径延后候选（BUG-20261227-054，sweep 用）：in_review、无
+    /// 在途派发、存在「不早于最新派发行 completed_at」的延后标记评论，
+    /// 且标记之后没有重试暂停评论（拓扑 ⏸ 出池等终态评论使延后失效）。
+    /// 返回 `(issue_id, 标记内容)`——标记内容尾段携带延后时的重派目标
+    /// （`→ {target}`），sweep 解析后优先原目标重派（D3 换节点决策不因
+    /// 延后丢失）；解析失败由 sweep 回落既有选目标阶梯。
+    pub fn list_touch_deferred_candidates(
+        &self,
+        mark: &str,
+        pause_mark: &str,
+    ) -> Result<Vec<(i64, String)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT i.id, mc.content
+                 FROM issue i
+                 JOIN comment mc ON mc.id = (
+                   SELECT c.id FROM comment c
+                   WHERE c.issue_id = i.id AND c.ctype = 'system'
+                     AND instr(c.content, ?1) = 1
+                     AND c.created_at >= COALESCE(
+                       (SELECT MAX(d0.completed_at) FROM issue_dispatch d0
+                        WHERE d0.issue_id = i.id), 0)
+                   ORDER BY c.id DESC LIMIT 1)
+                 WHERE i.status = ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM issue_dispatch d
+                     WHERE d.issue_id = i.id AND d.state IN (?3, ?4))
+                   AND NOT EXISTS (
+                     SELECT 1 FROM comment cp
+                     WHERE cp.issue_id = i.id AND cp.ctype = 'system'
+                       AND instr(cp.content, ?5) > 0
+                       AND cp.id > mc.id)
+                 ORDER BY i.id",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                params![
+                    mark,
+                    IssueStatus::InReview.as_str(),
+                    dispatch_state::DISPATCHED,
+                    dispatch_state::RUNNING,
+                    pause_mark,
+                ],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
 
     /// 直接登记派发行（无占用闸）：存储层原语，供测试 fixture / 数据
@@ -5597,8 +5688,11 @@ fn add_comment_on(conn: &Connection, new: &NewComment) -> Result<Comment, String
     insert_activity(conn, new.issue_id, &new.author, "commented", None, now)?;
 
     // 站内通知：收件人 = 订阅者 ∪ 指派 − 作者；@提及优先于
-    // 普通评论通知（同一人只收一条）。
-    if new.ctype == CommentType::Comment {
+    // 普通评论通知（同一人只收一条）。内容类评论（comment/discussion/
+    // question/delivery）全进通知面，机械类（system 注记 / status_change
+    // 轨迹）不进——BUG-20261227-055：原 == Comment 门控把 board_wait post
+    // 的 @all 评审邀请（discussion）静默排除，邀请零通知。
+    if !matches!(new.ctype, CommentType::System | CommentType::StatusChange) {
         let mut recipients = self_subscribers(conn, new.issue_id)?;
         if let Some(a) = &assignee
             && !recipients.iter().any(|r| r == a)
@@ -5684,6 +5778,69 @@ fn insert_activity(
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// BUG-20261227-054：R-9 触路径互斥判定内核（调用方须已持 conn 锁——
+/// [`BoardStore::try_claim_dispatch`] 在同一临界区内调用，检查与 INSERT
+/// 之间无插入窗口）。判定：本单有父单且 `[TOUCH]` 非空，存在同父兄弟单
+/// **在途**（dispatched/running）且其 `[TOUCH]` 与本单相交 → `Some(冲突
+/// 摘要)`；否则 `None`。两侧都要求 `[TOUCH]` 非空（R-9 契约按 touch_paths
+/// 交集立约，未声明路径的单不受约束）。issue 行缺席 = `None`（让既有
+/// 派发流程自行的失败路径处理，不新增失败形态）。
+fn touch_mutex_block_reason(conn: &Connection, issue_id: i64) -> Result<Option<String>, String> {
+    let row: Option<(Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT parent_issue_id, acceptance_criteria FROM issue WHERE id = ?1",
+            params![issue_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((Some(parent_id), ac)) = row else {
+        return Ok(None);
+    };
+    let my_touch = crate::planner::parse_touch_paths(ac.as_deref().unwrap_or(""));
+    if my_touch.is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, acceptance_criteria FROM issue
+             WHERE parent_issue_id = ?1 AND id != ?2
+             ORDER BY id",
+        )
+        .map_err(|e| e.to_string())?;
+    let siblings = stmt
+        .query_map(params![parent_id, issue_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    for sibling in siblings {
+        let (sid, sac) = sibling.map_err(|e| e.to_string())?;
+        let active: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM issue_dispatch WHERE issue_id = ?1 AND state IN (?2, ?3)",
+                params![sid, dispatch_state::DISPATCHED, dispatch_state::RUNNING],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if active == 0 {
+            continue;
+        }
+        let sibling_touch = crate::planner::parse_touch_paths(sac.as_deref().unwrap_or(""));
+        let hits: Vec<&str> = sibling_touch
+            .iter()
+            .filter(|p| my_touch.iter().any(|m| m == *p))
+            .map(|p| p.as_str())
+            .collect();
+        if !hits.is_empty() {
+            return Ok(Some(format!(
+                "兄弟单 #{sid} 在途且写路径相交: {}",
+                hits.join(", ")
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// 派发代际号计算（a ④）：该 issue 当前全部派发行数（含历史

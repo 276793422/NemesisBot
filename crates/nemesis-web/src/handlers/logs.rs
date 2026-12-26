@@ -1438,9 +1438,12 @@ fn audit_chain_has_envelope_lines(main_path: &Path) -> bool {
         }
     };
     paths.iter().any(|path| {
-        std::fs::read_to_string(path)
-            .map(|content| {
-                content
+        // BUG-20261227-057：探测面读纪律与真相面（read_all_audit_events）
+        // 对齐 read+lossy——read_to_string 严格 UTF-8 对撕裂段（截断多字节
+        // 字符）整文件失败 → 信封行漏检 → DEK 锁定加密链出无注记 valid=true。
+        std::fs::read(path)
+            .map(|raw| {
+                String::from_utf8_lossy(&raw)
                     .lines()
                     .any(|l| l.starts_with(nemesis_utils::storage_enc::ENVELOPE_PREFIX))
             })

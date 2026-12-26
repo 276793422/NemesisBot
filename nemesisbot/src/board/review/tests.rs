@@ -15784,6 +15784,80 @@ fn relay_branch_max_zero_disables_self_relay() {
     );
 }
 
+// ---------- 接力后继池换人池修正（BUG-20261227-056） ----------
+
+/// 接力池候选夹具：id 兼作 name（rank 同分平序确定性锚——字典序/输入序
+/// 两种平序规则下 arch-1 都排 dev-1 之前，保证无过滤时 RED 方向成立）。
+fn relay_pool_candidate(id: &str, professions: &[&str]) -> nemesis_board::PeerCandidate {
+    nemesis_board::PeerCandidate {
+        id: id.to_string(),
+        name: id.to_string(),
+        role: "worker".to_string(),
+        tags: Vec::new(),
+        capabilities: Vec::new(),
+        professions: professions.iter().map(|s| s.to_string()).collect(),
+        tier: Some("big".to_string()),
+        runtime_backend: None,
+    }
+}
+
+#[test]
+fn relay_pool_excludes_designer_professions() {
+    let (deps, _ws) = review_deps("relay-pool-designer");
+    let issue = deps
+        .store
+        .create_issue(nemesis_board::NewIssue {
+            title: "接力池修正回归单".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    // 架构师候选不进接力池（批 1 换人池修正补挂 relay 面）——池修正后
+    // dev-1 是唯一候选；无过滤时 arch-1（平序在前）会被选中（变异 RED 面）。
+    let picked = pick_relay_target_from(
+        &deps,
+        &issue,
+        &[],
+        vec![
+            relay_pool_candidate("arch-1", &["architecture"]),
+            relay_pool_candidate("dev-1", &["dev:rust"]),
+        ],
+    );
+    assert_eq!(
+        picked.as_deref(),
+        Some("dev-1"),
+        "架构师/产品职能不进接力后继池（relay 本就是一次重派）"
+    );
+}
+
+#[test]
+fn relay_pool_keeps_designers_when_issue_requires_them() {
+    let (deps, _ws) = review_deps("relay-pool-designer-carveout");
+    let issue = deps
+        .store
+        .create_issue(nemesis_board::NewIssue {
+            title: "架构修订单".to_string(),
+            required_profession: Some("architecture".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    // 本单自身要求 architecture → 过滤放行（carve-out，否则无候选）；
+    // arch-1 命中需求 rank 排前被选。
+    let picked = pick_relay_target_from(
+        &deps,
+        &issue,
+        &[],
+        vec![
+            relay_pool_candidate("arch-1", &["architecture"]),
+            relay_pool_candidate("dev-1", &["dev:rust"]),
+        ],
+    );
+    assert_eq!(
+        picked.as_deref(),
+        Some("arch-1"),
+        "本单要求该职能时不过滤（修订单定向派发不受影响）"
+    );
+}
+
 /// 接力包上游交付污染回归锁（BUG-20261203-016）：混源形态（集群档派给
 /// 本节点，dispatch worker_id==node-a==评审者署名 id，重平衡事故面的
 /// 合法常见形态）下，晚于交付落库的评审者意见评论（reviewer 署名 =
@@ -18387,4 +18461,31 @@ fn dossier_index_name_bounded_length() {
         "超长名未截断: len={}",
         n.chars().count()
     );
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261227-054：派发 Err 三分诊 R-9 前缀折叠
+// ---------------------------------------------------------------------------
+
+#[test]
+fn triage_r9前缀折入race_yield_真失败不误伤() {
+    let (deps, ws) = review_deps("triage-r9");
+    // R-9 前缀 → RaceYield：拒绝时不落派发行，has_active_dispatch 判不出
+    // （issue_id=42 无派发记录），必须靠前缀识别——瞬时态静默让位，
+    // 不落终态 ⛔（延后池 sweep 承接重派）。
+    let err = format!(
+        "{}: 兄弟单 #{} 在途且写路径相交: shared/x.txt；冲突落定后由 sweep 延后重试",
+        nemesis_board::TOUCH_MUTEX_REFUSAL_PREFIX,
+        i64::MAX
+    );
+    assert!(matches!(
+        triage_dispatch_err(&deps, 42, "R9 测试", &err),
+        DispatchErrTriage::RaceYield
+    ));
+    // 非 R-9 前缀 + 无在途派发 → RealFailure（不误伤真失败收口）。
+    assert!(matches!(
+        triage_dispatch_err(&deps, 42, "R9 测试", "无在线节点可派发"),
+        DispatchErrTriage::RealFailure
+    ));
+    let _ = std::fs::remove_dir_all(&ws);
 }
