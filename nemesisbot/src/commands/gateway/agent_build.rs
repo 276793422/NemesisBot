@@ -344,6 +344,10 @@ pub(crate) async fn init_agent(
         home: home.clone(),
         // gateway 固定 canonical 布局（显式写出，不依赖 fallback）。
         workspace: home.join("workspace"),
+        // bot 资产锚定根（BUG-20261226-027）：gateway workspace 本就是
+        // bot home，跟随 workspace 即同值（fallback 语义，显式写出对齐
+        // 上行风格）。
+        asset_workspace: home.join("workspace"),
         // events 工具 webhook 回执 URL 基座（display host 已解析可达形态；
         // 端口被占走查时回执注记指向启动横幅实际监听）。
         web_base_url: Some(format!("http://{}:{}", web.web_display_host, web.web_port)),

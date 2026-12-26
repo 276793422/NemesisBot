@@ -376,6 +376,9 @@ pub async fn run(
     let shared = Arc::new(crate::agent_factory::SharedResources {
         home: home.to_path_buf(),
         workspace: workspace_dir.clone(),
+        // bot 资产锚定根（BUG-20261226-027）：headless --workspace 是用户
+        // 显意志（BUG-20261212-108 同一口径），资产跟随 workspace 同值。
+        asset_workspace: workspace_dir.clone(),
         config_store,
         security_plugin,
         mcp_enabled: cfg.mcp.as_ref().map(|m| m.enabled).unwrap_or(false),

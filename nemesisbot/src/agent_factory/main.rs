@@ -317,15 +317,17 @@ pub fn build_agent_loop(
     {
         // 激活阈值与学习对话消费方同源（config learn.activation_recurrence
         // ——批次三接线：渲染 store 虽只读，构造口径不与写入侧分裂）。
+        // forge 配置/洞察台账是 bot 域资产，锚 bot 资产根（ACP 形态不落
+        // 编辑器 cwd——BUG-20261226-027）。
         let forge_cfg = nemesis_forge::config::load_forge_config(
             &shared
-                .workspace_dir()
+                .asset_workspace_dir()
                 .join("config")
                 .join("config.forge.json"),
         );
         let insights_store =
             std::sync::Arc::new(nemesis_forge::insights::InsightStore::with_recurrence(
-                &shared.workspace_dir(),
+                &shared.asset_workspace_dir(),
                 forge_cfg.learn.activation_recurrence,
             ));
         agent_loop.set_insights_section_source(std::sync::Arc::new(move || {
@@ -346,7 +348,10 @@ pub fn build_agent_loop(
     agent_loop.set_estop(shared.estop.clone());
     // 语音 realtime：热态装载（幂等，重建即从 config.chat.json 重刷）
     // + voice_prompt 旗注入（Arc<AtomicBool> 镜像，apply_realtime_config 同步刷）。
-    nemesis_web::voice_relay::init_realtime_hot(&shared.workspace_dir().join("config"));
+    // config.chat.json 是 bot 域配置，锚 bot 资产根（ACP 形态不落编辑器
+    // cwd——BUG-20261226-027 实锤污染族：load-or-create 会在 cwd/config
+    // 撒默认配置副本）。
+    nemesis_web::voice_relay::init_realtime_hot(&shared.asset_workspace_dir().join("config"));
     agent_loop.set_voice_prompt(nemesis_web::voice_relay::voice_prompt_flag());
     // （重评估）turn WAL：`agents.turn_wal`（默认 true）→
     // 打开 `<workspace>/logs/turn_wal/wal.jsonl` 并注入 loop；dispatch 三态
@@ -355,7 +360,9 @@ pub fn build_agent_loop(
     // 作用域：仅主 loop（项目 loop 的会话经 resolve_session_loop 路由，
     // 续轮消息会错落主 loop 工作区，v1 明确不覆盖——见交付报告诚实边界）。
     if cfg.agents.turn_wal {
-        let wal_dir = shared.workspace_dir().join("logs").join("turn_wal");
+        // WAL 是 bot 域崩溃恢复台账，锚 bot 资产根（ACP 形态不落编辑器
+        // cwd——BUG-20261226-027 实锤污染族）。
+        let wal_dir = shared.asset_workspace_dir().join("logs").join("turn_wal");
         match nemesis_agent::turn_wal::TurnWal::open(&wal_dir) {
             Ok(wal) => agent_loop.set_turn_wal(std::sync::Arc::new(wal)),
             Err(e) => warn!("[AgentFactory] turn WAL 打开失败（降级为无 WAL，不落盘不续轮）: {e}"),
@@ -366,9 +373,11 @@ pub fn build_agent_loop(
     // 注册闸/证伪钩子；闸在 user pre hooks **首位**（先于方言桥；metrics/
     // 事件观察者本就不拦）。estop 同点装配（触发 = fail-open 整体停用）。
     if cfg.agents.discipline.enabled {
+        // 纪律声明/证伪产物/审计落盘基准是 bot 域资产，锚 bot 资产根
+        // （ACP 形态不落编辑器 cwd——BUG-20261226-027）。
         let discipline_state = nemesis_agent::discipline::DisciplineState::new(
             true,
-            shared.workspace_dir(),
+            shared.asset_workspace_dir(),
             // 围栏档位联动（off 档批）：raw resolver——显式键照读、缺席按
             // 档位（off=false 其余 true 现状不变）。
             nemesis_config::resolve_restrict_to_workspace_raw(Some(&cfg_json)),
@@ -435,7 +444,10 @@ pub fn build_agent_loop(
     // warn + 空快照待命（fail-open，见 cc_hooks::load_from_dir）。
     // 路径收编：hooks.json 落位 <workspace>/config/hooks.json
     // （nemesis-path 真相源）；legacy <home>/config/hooks.json copy-once 迁移。
-    let ws_config_dir = nemesis_path::workspace_config_dir(&shared.workspace_dir());
+    // config 目录锚 bot 资产根（ACP 形态 hooks.json 是 bot 域 hook 方言
+    // 配置，copy-once 迁移不得写进编辑器 cwd——BUG-20261226-027）；
+    // load_from_dir 第二参（hook 脚本 project_dir，执行语义）仍走执行根。
+    let ws_config_dir = nemesis_path::workspace_config_dir(&shared.asset_workspace_dir());
     nemesis_agent::cc_hooks::migrate_legacy_home_hooks_config(
         &shared.home.join("config"),
         &ws_config_dir,
@@ -457,9 +469,10 @@ pub fn build_agent_loop(
     // 一次性提醒再答一轮（lifecycle hook；stop_hook_active 自限每 turn
     // 一次 + MAX_TURN_END_CONTINUES 封顶 fail-open）。注册在用户 hooks 桥
     // 之后——first Continue wins，用户脚本优先于内建提醒。workspace 与
-    // todowrite 工具同根（shared.workspace_dir()，见 TodoToolConfig 装配）。
+    // todowrite 工具同根（bot 资产根，见 TodoToolConfig 覆盖装配——
+    // bot 域会话态数据不落编辑器 cwd，BUG-20261226-027）。
     agent_loop.add_lifecycle_hook(std::sync::Arc::new(nemesis_agent::TodoCloseoutHook::new(
-        shared.workspace_dir(),
+        shared.asset_workspace_dir(),
     )));
 
     // 件3 层2：hooks 桥 + security 插件同在时，
@@ -557,8 +570,12 @@ pub fn build_agent_loop(
     }
 
     // 6. Workspace state manager (disk-based — new instance).
+    // state/ 目录在 new() 急切创建（BUG-20261226-027 实锤污染族），锚
+    // bot 资产根——ACP 形态 state/ 不得落编辑器 cwd。
     {
-        let state_mgr = nemesis_state::workspace_state::WorkspaceStateManager::new(&workspace_dir);
+        let state_mgr = nemesis_state::workspace_state::WorkspaceStateManager::new(
+            shared.asset_workspace_dir(),
+        );
         agent_loop.set_state_manager(state_mgr);
     }
 
@@ -573,6 +590,20 @@ pub fn build_agent_loop(
     ));
     let (mut tool_config, spawn_slot, steer_slot) =
         build_shared_tool_config(shared, &cfg, &model_name, Some(knowledge_handle.clone()));
+    // bot 域产物/会话态根覆盖（BUG-20261226-027 横扫）：ACP 形态
+    // workspace=编辑器 cwd——todowrite 会话态与截图 temp / web_fetch
+    // spill / MCP 回图等 bot 产物锚 bot 资产根（与 spec.rs 项目 loop 臂
+    // 同款「数据归属」视角；gateway/run/集群 asset==workspace 零变化）。
+    {
+        let asset_root = shared.asset_workspace_dir();
+        if asset_root != workspace_dir {
+            tool_config.todo = Some(nemesis_agent::loop_tools::TodoToolConfig {
+                workspace: asset_root.clone(),
+                event_tx: shared.agent_event_tx.clone(),
+            });
+            tool_config.bot_artifacts_root = Some(asset_root);
+        }
+    }
     // present_plan 工具供给（plan 模式白名单 + SharedToolConfig
     // 注册同源；loop 侧 verdict 消费槽已装配）。
     tool_config.plan_present = Some(plan_present_handle);
@@ -596,8 +627,11 @@ pub fn build_agent_loop(
     // Dashboard 修改或重新扫描落盘后下一轮 LLM 调用立即生效，无需重启 Agent。
     // 覆盖主对话 / nemesisbot run / nemesisbot acp / run_detached 子代理。
     {
+        // dev_env 配置/缓存是 bot 域资产，锚 bot 资产根（与 acp.rs 装配
+        // 臂启动自检同根——BUG-20261226-027 前该 handle 读编辑器 cwd 的
+        // config.dev_env.json，两臂还互相看不见对方写的文件）。
         let dev_env_handle = std::sync::Arc::new(
-            nemesis_agent::dev_env::DevEnvHandle::from_workspace(&workspace_dir),
+            nemesis_agent::dev_env::DevEnvHandle::from_workspace(&shared.asset_workspace_dir()),
         );
         agent_loop.set_dev_env_section_source(dev_env_handle.into_section_source());
     }
@@ -675,7 +709,11 @@ pub fn build_agent_loop(
     // config.json → no retrieval, injection stays off regardless of flags.
     #[cfg(feature = "memory")]
     {
-        let config_dir = shared.workspace_dir().join("config");
+        // load_embedding_config 是 load-or-create（BUG-20261122-042 先例：
+        // 缺文件即撒默认副本）——config 目录锚 bot 资产根，ACP 形态
+        // config.enhanced_memory.json 不落编辑器 cwd（BUG-20261226-027
+        // 实锤污染族）。
+        let config_dir = shared.asset_workspace_dir().join("config");
         let (auto, top_k) = {
             let emb = nemesis_memory::vector::embedding_config::load_embedding_config(&config_dir);
             (emb.auto_inject, emb.auto_inject_top_k)
@@ -1015,23 +1053,28 @@ pub fn build_agent_loop(
         }
     }
     // Checkpoint store (edit safety net): snapshots writer-tool file changes so
-    // a rewind can restore them. One per agent loop under
-    // {workspace}/logs/checkpoints/（统一收编进 logs 家族；
-    // 旧.checkpoints/ 散放目录一次性 move 迁移）。
+    // a rewind can restore them. One per agent loop. 快照树根 = 执行
+    // workspace（ACP=编辑器 cwd——rewind 恢复的就是用户项目文件）；
+    // 快照库/影子库是 bot 域资产，锚 bot 资产根（BUG-20261226-027：
+    // new 默认从 root 派生 {root}/logs/checkpoints{,.git}，ACP 形态会把
+    // 两棵 git 目录落进编辑器 cwd——项目 loop 臂同款 new_with_shadow
+    // 显式覆盖形态）。
     {
-        let ws = shared.workspace_dir();
+        let asset_root = shared.asset_workspace_dir();
         // 旧散放目录迁移（一次性）：存在且新位缺失 → 整目录 move。
-        let legacy_cp = ws.join(".checkpoints");
-        let new_cp = nemesis_path::resolve_checkpoints_dir_in_workspace(&ws);
+        let legacy_cp = asset_root.join(".checkpoints");
+        let new_cp = nemesis_path::resolve_checkpoints_dir_in_workspace(&asset_root);
         if legacy_cp.is_dir() && !new_cp.exists() {
             if let Some(new_parent) = new_cp.parent() {
                 let _ = std::fs::create_dir_all(new_parent);
             }
             let _ = std::fs::rename(&legacy_cp, &new_cp);
         }
-        let store = Arc::new(nemesis_agent::checkpoint::CheckpointStore::new(
+        let cp_shadow = nemesis_path::logs_dir_in_workspace(&asset_root).join("checkpoints.git");
+        let store = Arc::new(nemesis_agent::checkpoint::CheckpointStore::new_with_shadow(
             Some(new_cp),
-            ws,
+            workspace_dir.clone(),
+            cp_shadow,
         ));
         // 统一围栏批次 3：扩展根快照注入。主 loop 无注册表 extra_dirs，
         // 围栏放行根里只有知识库配对双根属于用户工作根——规则单一真相源
