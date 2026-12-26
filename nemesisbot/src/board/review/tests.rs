@@ -18388,3 +18388,30 @@ fn dossier_index_name_bounded_length() {
         n.chars().count()
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261227-054：派发 Err 三分诊 R-9 前缀折叠
+// ---------------------------------------------------------------------------
+
+#[test]
+fn triage_r9前缀折入race_yield_真失败不误伤() {
+    let (deps, ws) = review_deps("triage-r9");
+    // R-9 前缀 → RaceYield：拒绝时不落派发行，has_active_dispatch 判不出
+    // （issue_id=42 无派发记录），必须靠前缀识别——瞬时态静默让位，
+    // 不落终态 ⛔（延后池 sweep 承接重派）。
+    let err = format!(
+        "{}: 兄弟单 #{} 在途且写路径相交: shared/x.txt；冲突落定后由 sweep 延后重试",
+        nemesis_board::TOUCH_MUTEX_REFUSAL_PREFIX,
+        i64::MAX
+    );
+    assert!(matches!(
+        triage_dispatch_err(&deps, 42, "R9 测试", &err),
+        DispatchErrTriage::RaceYield
+    ));
+    // 非 R-9 前缀 + 无在途派发 → RealFailure（不误伤真失败收口）。
+    assert!(matches!(
+        triage_dispatch_err(&deps, 42, "R9 测试", "无在线节点可派发"),
+        DispatchErrTriage::RealFailure
+    ));
+    let _ = std::fs::remove_dir_all(&ws);
+}

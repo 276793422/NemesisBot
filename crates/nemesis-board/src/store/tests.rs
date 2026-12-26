@@ -2247,6 +2247,107 @@ fn test_notification_comment_and_mention_precedence() {
 }
 
 #[test]
+fn test_notification_discussion_question_notify_system_silent() {
+    let (store, dir) = temp_store("notify-discussion");
+    let alice = Actor::admin("alice");
+    let mut ni = new_issue("讨论通知");
+    ni.creator = alice.clone();
+    let a = store.create_issue(ni).unwrap();
+    let worker = Actor::new("worker", "node-b");
+    store
+        .assign_issue(
+            a.id,
+            Some(AssignmentType::Worker),
+            Some("node-b".into()),
+            &alice,
+        )
+        .unwrap();
+
+    // BUG-20261227-055：board_wait post（discussion）此前被 == Comment 门控
+    // 排除——worker @all 评审邀请零通知（InboxPanel 永远看不到）。discussion
+    // 进通知面后：alice（creator 订阅者）收 commented；@all 非候选 id，
+    // 不解析为 mentioned。
+    store
+        .add_comment(NewComment {
+            issue_id: a.id,
+            author: worker.clone(),
+            content: "@all 请评审".into(),
+            parent_id: None,
+            ctype: CommentType::Discussion,
+        })
+        .unwrap();
+    let inbox = store
+        .list_notifications("admin", Some("alice"), false, 100)
+        .unwrap();
+    assert_eq!(inbox.len(), 1, "discussion @all 邀请 → alice 收 commented");
+    assert_eq!(inbox[0].kind, "commented");
+    // worker 只剩 assigned 一条（自己的评论不通知自己）。
+    let worker_inbox = store
+        .list_notifications("worker", Some("node-b"), false, 100)
+        .unwrap();
+    assert_eq!(worker_inbox.len(), 1);
+    assert_eq!(worker_inbox[0].kind, "assigned");
+
+    // discussion 内可解析 @id 照常 mentioned（提及优先）。
+    store
+        .add_comment(NewComment {
+            issue_id: a.id,
+            author: worker.clone(),
+            content: "@alice 补充上下文".into(),
+            parent_id: None,
+            ctype: CommentType::Discussion,
+        })
+        .unwrap();
+    let inbox = store
+        .list_notifications("admin", Some("alice"), false, 100)
+        .unwrap();
+    assert_eq!(inbox.len(), 2);
+    assert_eq!(inbox[0].kind, "mentioned");
+
+    // question 类同面（内容类全进通知面）。
+    store
+        .add_comment(NewComment {
+            issue_id: a.id,
+            author: worker.clone(),
+            content: "验收标准第 2 条如何取数？".into(),
+            parent_id: None,
+            ctype: CommentType::Question,
+        })
+        .unwrap();
+    let inbox = store
+        .list_notifications("admin", Some("alice"), false, 100)
+        .unwrap();
+    assert_eq!(inbox.len(), 3);
+    assert_eq!(inbox[0].kind, "commented");
+
+    // system 注记（board_wait 落痕族）零通知（机械面不骚扰）。
+    store
+        .add_comment(NewComment {
+            issue_id: a.id,
+            author: Actor::system("board"),
+            content: "⏳ board_wait 落痕：起 10:00:00 → 止 10:00:05".into(),
+            parent_id: None,
+            ctype: CommentType::System,
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .list_notifications("admin", Some("alice"), false, 100)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        store
+            .list_notifications("worker", Some("node-b"), false, 100)
+            .unwrap()
+            .len(),
+        1
+    );
+    cleanup(&dir);
+}
+
+#[test]
 fn test_notification_inbox_read_flow_and_admin_wildcard() {
     let (store, dir) = temp_store("notify-inbox");
     let a = store.create_issue(new_issue("收件箱")).unwrap();
@@ -7654,4 +7755,270 @@ fn store_now_ms_for_test() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64
+}
+
+// ---------------------------------------------------------------------------
+// BUG-20261227-054：R-9 touch 互斥 claim 内核硬闸 + 延后池查询闸
+// ---------------------------------------------------------------------------
+
+/// 同父 + 指定 [TOUCH] 路径的子单（R-9 冲突对面成员；缺省共享路径）。
+fn r9_touch_child(
+    store: &BoardStore,
+    parent_id: i64,
+    tag: &str,
+    touch: &str,
+) -> crate::models::Issue {
+    store
+        .create_issue(crate::models::NewIssue {
+            title: format!("R9硬闸子单{tag}"),
+            parent_issue_id: Some(parent_id),
+            acceptance_criteria: Some(format!("[TOUCH] {touch}")),
+            ..new_issue("x")
+        })
+        .expect("create child")
+}
+
+fn r9_touch_parent(store: &BoardStore) -> crate::models::Issue {
+    store
+        .create_issue(new_issue("R9硬闸父单"))
+        .expect("create parent")
+}
+
+#[test]
+fn r9_claim硬闸_同父在途兄弟写路径相交拒绝() {
+    let (store, dir) = temp_store("r9-claim-refuse");
+    let parent = r9_touch_parent(&store);
+    let c1 = r9_touch_child(&store, parent.id, "A", "shared/conflict.txt");
+    let c2 = r9_touch_child(&store, parent.id, "B", "shared/conflict.txt");
+
+    // c1 先 claim（真实入口 = try_claim_dispatch，行 state=dispatched）。
+    let claimed_gen = store
+        .try_claim_dispatch("r9-task-1", c1.id, "node-a", &admin())
+        .expect("claim c1");
+    assert!(claimed_gen.is_some(), "无冲突首派必须占用成功");
+
+    // c2 claim → 硬闸拒绝：带前缀 Err + 不落派发行。
+    let err = store
+        .try_claim_dispatch("r9-task-2", c2.id, "node-b", &admin())
+        .expect_err("同父在途兄弟写路径相交必须拒绝");
+    assert!(
+        err.starts_with(TOUCH_MUTEX_REFUSAL_PREFIX),
+        "拒绝必须带 TOUCH_MUTEX_REFUSAL_PREFIX 前缀：{err}"
+    );
+    assert!(
+        err.contains(&format!("#{}", c1.id)),
+        "拒绝理由必须携带冲突兄弟单 id：{err}"
+    );
+    assert!(
+        store.list_dispatches(c2.id).expect("list").is_empty(),
+        "拒绝路径不得落派发行（幽灵行会永久占 inflight）"
+    );
+    assert!(
+        store.has_touch_mutex_conflict(c2.id).expect("predicate"),
+        "谓词镜像为真"
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn r9_claim硬闸_放行形态四变体() {
+    let (store, dir) = temp_store("r9-claim-allow");
+    let parent = r9_touch_parent(&store);
+
+    // 变体 1：路径不相交。
+    let d1 = r9_touch_child(&store, parent.id, "D1", "a/one.txt");
+    let d2 = r9_touch_child(&store, parent.id, "D2", "b/two.txt");
+    let g1 = store
+        .try_claim_dispatch("r9-d1", d1.id, "node-a", &admin())
+        .expect("claim d1");
+    assert!(g1.is_some());
+    let g2 = store
+        .try_claim_dispatch("r9-d2", d2.id, "node-b", &admin())
+        .expect("claim d2 路径不相交必须放行");
+    assert!(g2.is_some(), "路径不相交放行");
+
+    // 变体 2：无父单（顶层单不受 R-9 约束）。
+    let top = store
+        .create_issue(crate::models::NewIssue {
+            title: "R9顶层单".into(),
+            acceptance_criteria: Some("[TOUCH] shared/conflict.txt".into()),
+            ..new_issue("x")
+        })
+        .expect("create top");
+    assert!(
+        store
+            .try_claim_dispatch("r9-top", top.id, "node-c", &admin())
+            .expect("claim top")
+            .is_some(),
+        "无父单放行"
+    );
+
+    // 变体 3：兄弟存在但不在途（c1 已终结）。
+    let e1 = r9_touch_child(&store, parent.id, "E1", "shared/conflict.txt");
+    let e2 = r9_touch_child(&store, parent.id, "E2", "shared/conflict.txt");
+    store
+        .try_claim_dispatch("r9-e1", e1.id, "node-a", &admin())
+        .expect("claim e1");
+    store
+        .finish_dispatch("r9-e1", crate::models::dispatch_state::FAILED)
+        .expect("finish e1 failed");
+    assert!(
+        store
+            .try_claim_dispatch("r9-e2", e2.id, "node-b", &admin())
+            .expect("claim e2")
+            .is_some(),
+        "兄弟不在途放行"
+    );
+
+    // 变体 4：空 [TOUCH] 不拦。
+    let f1 = store
+        .create_issue(crate::models::NewIssue {
+            title: "R9无声明".into(),
+            parent_issue_id: Some(parent.id),
+            ..new_issue("x")
+        })
+        .expect("create f1");
+    assert!(
+        store
+            .try_claim_dispatch("r9-f1", f1.id, "node-a", &admin())
+            .expect("claim f1")
+            .is_some(),
+        "空 [TOUCH] 放行"
+    );
+    cleanup(&dir);
+}
+
+/// in_review 子单 + 指定内容（缺省合法 TOUCH_DEFER 标记形态）的系统评论。
+fn r9_in_review_with_comment(store: &BoardStore, content: &str) -> crate::models::Issue {
+    let parent = r9_touch_parent(store);
+    let child = r9_touch_child(store, parent.id, "IR", "shared/x.txt");
+    store
+        .transition_issue(child.id, crate::models::IssueStatus::InProgress, &admin())
+        .expect("to in_progress");
+    store
+        .transition_issue(child.id, crate::models::IssueStatus::InReview, &admin())
+        .expect("to in_review");
+    store
+        .add_comment(crate::models::NewComment {
+            issue_id: child.id,
+            author: admin(),
+            content: content.to_string(),
+            parent_id: None,
+            ctype: crate::models::CommentType::System,
+        })
+        .expect("add marker");
+    child
+}
+
+#[test]
+fn r9延后池_正例与四排除闸() {
+    let (store, dir) = temp_store("r9-deferred");
+
+    // 正例：in_review + 新鲜 TOUCH_DEFER 标记 + 无在途派发。
+    let good = r9_in_review_with_comment(
+        &store,
+        "ℹ R-9 触路径延后：同父兄弟单在途且写路径相交，本单派发延后；冲突落定后由 sweep 自动重派 → node-race",
+    );
+    let rows = store
+        .list_touch_deferred_candidates(TOUCH_DEFER_MARK, "送达失败自动重试暂停")
+        .expect("query");
+    assert_eq!(rows.len(), 1, "正例入池：{rows:?}");
+    assert_eq!(rows[0].0, good.id);
+    assert!(
+        rows[0].1.ends_with("→ node-race"),
+        "标记原文回传：{}",
+        rows[0].1
+    );
+
+    // 排除 1：状态非 in_review（Backlog）。
+    let backlog = {
+        let parent = r9_touch_parent(&store);
+        r9_touch_child(&store, parent.id, "BL", "shared/x.txt")
+    };
+    store
+        .add_comment(crate::models::NewComment {
+            issue_id: backlog.id,
+            author: admin(),
+            content: "ℹ R-9 触路径延后：… → node-race".into(),
+            parent_id: None,
+            ctype: crate::models::CommentType::System,
+        })
+        .expect("add marker backlog");
+    let rows = store
+        .list_touch_deferred_candidates(TOUCH_DEFER_MARK, "送达失败自动重试暂停")
+        .expect("query");
+    assert!(
+        rows.iter().all(|(id, _)| *id != backlog.id),
+        "Backlog 不入延后池：{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|(id, _)| *id == good.id),
+        "正例仍在池：{rows:?}"
+    );
+
+    // 排除 2：有在途派发（已被接管）。
+    let claimed = r9_in_review_with_comment(&store, "ℹ R-9 触路径延后：… → node-race");
+    store
+        .try_claim_dispatch("r9-deferred-claim", claimed.id, "node-race", &admin())
+        .expect("claim")
+        .expect("占用成功");
+    let rows = store
+        .list_touch_deferred_candidates(TOUCH_DEFER_MARK, "送达失败自动重试暂停")
+        .expect("query");
+    assert!(
+        rows.iter().all(|(id, _)| *id != claimed.id),
+        "在途派发接管后不入池：{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|(id, _)| *id == good.id),
+        "正例仍在池：{rows:?}"
+    );
+
+    // 排除 3：标记陈旧（标记之后有派发完结 → completed_at 更新）。
+    let stale = r9_in_review_with_comment(&store, "ℹ R-9 触路径延后：… → node-race");
+    // created_at/completed_at 均为秒口径（BoardStore::now）——睡眠必须
+    // 跨秒界才能保证 completed_at > 标记 created_at（3ms 级不可靠）。
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    store
+        .try_claim_dispatch("r9-stale-claim", stale.id, "node-race", &admin())
+        .expect("claim")
+        .expect("占用");
+    store
+        .finish_dispatch("r9-stale-claim", crate::models::dispatch_state::FAILED)
+        .expect("finish");
+    let rows = store
+        .list_touch_deferred_candidates(TOUCH_DEFER_MARK, "送达失败自动重试暂停")
+        .expect("query");
+    assert!(
+        rows.iter().all(|(id, _)| *id != stale.id),
+        "标记陈旧（完结派发更新于标记）不入池：{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|(id, _)| *id == good.id),
+        "正例仍在池：{rows:?}"
+    );
+
+    // 排除 4：标记之后落了 ⏸ 暂停评论（拓扑死锁停车 = 人工域）。
+    let paused = r9_in_review_with_comment(&store, "ℹ R-9 触路径延后：… → node-race");
+    store
+        .add_comment(crate::models::NewComment {
+            issue_id: paused.id,
+            author: admin(),
+            content: "⏸ 送达失败自动重试暂停：拓扑死锁，转人工。".into(),
+            parent_id: None,
+            ctype: crate::models::CommentType::System,
+        })
+        .expect("add pause");
+    let rows = store
+        .list_touch_deferred_candidates(TOUCH_DEFER_MARK, "送达失败自动重试暂停")
+        .expect("query");
+    assert!(
+        rows.iter().all(|(id, _)| *id != paused.id),
+        "⏸ 暂停评论新于标记不入池：{rows:?}"
+    );
+    assert!(
+        rows.iter().any(|(id, _)| *id == good.id),
+        "正例仍在池：{rows:?}"
+    );
+    cleanup(&dir);
 }

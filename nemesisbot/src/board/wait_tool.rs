@@ -343,7 +343,7 @@ impl nemesis_agent::r#loop::Tool for BoardWaitTool {
                 },
                 "content": {
                     "type": "string",
-                    "description": "post: comment text (use @all to invite review; mention notification fires automatically). Required for post."
+                    "description": "post: comment text (use @all to invite review; subscribers and the assignee are notified automatically). Required for post."
                 },
                 "timeout_secs": {
                     "type": "integer",

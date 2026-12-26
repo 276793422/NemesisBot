@@ -11,7 +11,7 @@
 /// agent 同源解析；此处只引用）。
 use nemesis_board::REPORT_FORMAT_SECTION;
 use nemesis_board::models::ExecutionTier;
-use nemesis_board::{Actor, AssignmentType, IssueStatus, PARK_NOTICE_MARK};
+use nemesis_board::{Actor, AssignmentType, IssueStatus, PARK_NOTICE_MARK, TOUCH_DEFER_MARK};
 
 use crate::backend::{DispatchRequest, ExecutionBackend};
 use crate::cascade::link_project_on_dispatch;
@@ -24,6 +24,13 @@ use crate::selector::{
     pick_target_by_matcher, rank_dispatch_candidates,
 };
 use std::sync::Arc;
+
+/// 送达失败重试的拓扑死锁 ⏸ 出池标记（BUG-20261227-054 提取为常量）：
+/// [`nemesis_board::BoardStore::list_touch_deferred_candidates`] 的
+/// pause 排除闸按本标记识别「延后之后又被 ⏸ 停车」的形态（拓扑死锁
+/// 不该被延后池每 tick 重捞）——标记文本必须与 sweep in_review 臂落盘
+/// 的 ⏸ 评论同源，故两处共用本常量。
+const TOUCH_RETRY_PAUSE_MARK: &str = "送达失败自动重试暂停";
 
 /// live config → `board.attendance` 段（web touchpoints 同款读取口径；
 /// 测试/CLI 无单例 → 回落全默认——onboard 前零配置形态即用，与
@@ -820,6 +827,20 @@ pub fn dispatch_issue_core(
             );
             return Err("该 issue 已有进行中的派发（并发派发竞态，本次派发已取消）".to_string());
         }
+        Err(e) if e.starts_with(nemesis_board::TOUCH_MUTEX_REFUSAL_PREFIX) => {
+            // R-9 触路径互斥拒绝（BUG-20261227-054）：claim 内核硬闸（check
+            // +INSERT 同 conn 临界区，结构性免竞态）在预检窗口后撞上兄弟单
+            // 在途 → 延后收口（cancel + settle）+ 延后账（按状态分臂，见
+            // [`record_touch_deferral`]），返回带前缀 Err 由调用方分类。
+            let _ = backend.cancel(&task_id, "R-9 触路径互斥：派发延后");
+            nemesis_taskstore::ledger::settle_run(
+                &nemesis_taskstore::ledger::board_dispatch_run_id(&task_id),
+                "cancelled",
+                Some(&e),
+            );
+            record_touch_deferral(store, &issue, &target, actor);
+            return Err(e);
+        }
         Err(e) => {
             // claim Err（DB 错误）：task 已铸（begin）+ 账本已开账——与
             // Ok(None) 竞态臂同等收口（cancel + settle），不留幽灵 task
@@ -1070,6 +1091,17 @@ pub fn dispatch_issue_local(
                 Some("并发派发竞态：该 issue 已有进行中的派发"),
             );
             return Err("该 issue 已有进行中的派发（并发派发竞态，本次派发已取消）".to_string());
+        }
+        Err(e) if e.starts_with(nemesis_board::TOUCH_MUTEX_REFUSAL_PREFIX) => {
+            // R-9 触路径互斥拒绝（BUG-20261227-054）：镜像 core 延后臂
+            // （本地 task 纯铸造、未提交无叫停对象，无 cancel）。
+            nemesis_taskstore::ledger::settle_run(
+                &nemesis_taskstore::ledger::board_dispatch_run_id(&task_id),
+                "cancelled",
+                Some(&e),
+            );
+            record_touch_deferral(store, &issue, target, actor);
+            return Err(e);
         }
         Err(e) => {
             // claim Err（DB 错误）：账本已开账——收口 settle（本地 task
@@ -1509,30 +1541,11 @@ pub fn dispatch_subissue_auto_core(
 
     // R-9（goal）touch_paths 互斥：本单声明的写路径与「同父在途单」的
     // 写路径相交 → 本波不派（静默延后，下一触发波重估）——防多 worker 并发
-    // 写同一路径互相覆盖。无声明（空 [TOUCH]）不拦。
-    {
-        let my_touch =
-            nemesis_board::parse_touch_paths(issue.acceptance_criteria.as_deref().unwrap_or(""));
-        if !my_touch.is_empty()
-            && let Some(pid) = issue.parent_issue_id
-        {
-            let conflict = store
-                .list_children(pid)
-                .unwrap_or_default()
-                .iter()
-                .any(|s| {
-                    s.id != issue.id
-                        && store.has_active_dispatch(s.id).unwrap_or(false)
-                        && nemesis_board::parse_touch_paths(
-                            s.acceptance_criteria.as_deref().unwrap_or(""),
-                        )
-                        .iter()
-                        .any(|p| my_touch.iter().any(|m| m == p))
-                });
-            if conflict {
-                return Ok(None); // 静默延后（与依赖闸同风格）
-            }
-        }
+    // 写同一路径互相覆盖。无声明（空 [TOUCH]）不拦。判定谓词单点下沉
+    // store（BUG-20261227-054：claim 内核同谓词硬闸兜底所有直派臂；
+    // 此处预检只是提前省一次 begin/claim 往返，不再是唯一防线）。
+    if matches!(store.has_touch_mutex_conflict(issue.id), Ok(true)) {
+        return Ok(None); // 静默延后（与依赖闸同风格）
     }
 
     // 档位预检（看板执行团队双档 B2）：生效档 = 显式 > 项目档 > 默认本地
@@ -1891,6 +1904,37 @@ pub fn sweep_parked_dispatches_core(
     let mut considered = park_ids.len();
     match store.list_send_failure_candidates(nemesis_board::SEND_FAILURE_MARK) {
         Ok(send_fails) => {
+            // R-9 延后池并入重试循环（BUG-20261227-054）：延后候选合成
+            // (attempts=0, last_fail=0) 行——0 天然绕过 🛑 预算闸与退避闸
+            //（backoff(0)=0），复用 in_review 臂的重派主体（同目标优先 +
+            // 差距意见找回），零主体复制；快照 status 投影 in_review（新鲜
+            // 状态复核照常在循环头做）。与 ⛔ 池的候选重叠时以 ⛔ 行为准
+            //（⛔ 池有真实 attempts/退避时刻；两池同占只是标记写入与查询
+            // 之间的瞬态）。
+            let mut rows: Vec<(i64, u32, i64, String, Option<String>)> = send_fails
+                .into_iter()
+                .map(|(id, attempts, last_fail, st)| (id, attempts, last_fail, st, None))
+                .collect();
+            match store.list_touch_deferred_candidates(
+                nemesis_board::TOUCH_DEFER_MARK,
+                TOUCH_RETRY_PAUSE_MARK,
+            ) {
+                Ok(deferred) => {
+                    for (id, content) in deferred {
+                        if rows.iter().any(|(rid, ..)| *rid == id) {
+                            continue;
+                        }
+                        rows.push((
+                            id,
+                            0,
+                            0,
+                            IssueStatus::InReview.as_str().to_string(),
+                            touch_defer_target_from_comment(&content),
+                        ));
+                    }
+                }
+                Err(e) => tracing::warn!("[Board] R-9 延后候选查询失败：{e}"),
+            }
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -1906,7 +1950,7 @@ pub fn sweep_parked_dispatches_core(
             } else {
                 cfg.budget.max_send_retries
             };
-            for (id, attempts, last_fail, _snapshot_status) in send_fails {
+            for (id, attempts, last_fail, _snapshot_status, defer_target) in rows {
                 considered += 1;
                 // 快照复核（并发审计-13）：池 SELECT 与本臂执行间
                 // 可隔基线转移等秒级窗口——单子可能已被并发链收口（done/
@@ -1956,6 +2000,17 @@ pub fn sweep_parked_dispatches_core(
                     continue;
                 }
                 let dispatched_ok = if status == "in_review" {
+                    // R-9 触路径互斥仍在（拒绝落账后冲突兄弟单又被其他触发
+                    // 源抢先重派等并发窗口回到冲突态；BUG-20261227-054）：
+                    // debug 延后不落任何 system 评论——延后池身份锚 =
+                    // TOUCH_DEFER 标记评论（查询按标记锚定新鲜度），此处写
+                    // 新评论会自旋出池（与在途闸 debug 延后同纪律）。冲突
+                    // 落定后下一 tick 自然续跑；真拓扑死锁随后由下方预检
+                    // ⏸ 出池（pause 排除闸识别 ⏸ 后不再重捞）。
+                    if matches!(store.has_touch_mutex_conflict(id), Ok(true)) {
+                        tracing::debug!("[Board] R-9 延后重试 issue={id} 触路径互斥仍未落定，留池");
+                        continue;
+                    }
                     // 评审 FAIL 重派回流形态：直派单点（不做松弛阶梯——
                     // 评审已经认可原目标的能力面，先原地重试）。差距意见
                     // 从评论找回随包重发（worker 必须知道为什么被打回，
@@ -1967,7 +2022,18 @@ pub fn sweep_parked_dispatches_core(
                     // **只 debug 延后，不落任何 system 评论**—— 候选的
                     // 身份锚 = 最后一条 system 评论是 ⛔ 标记，此处写评论
                     // 会把单子自己旋出重试池（自败）。
-                    let target = pick_send_failure_redispatch_target(store, candidates, id);
+                    // 目标解析（BUG-20261227-054）：延后标记编码的目标
+                    //（拒绝时的原定目标，保 D3 换节点决策不因延后丢失）
+                    // 优先——但须仍可达（本地接收者词或在线候选池在册）；
+                    // 不可达/无编码（⛔ 池行）回落默认选点（末次 worker
+                    // 在线原地，否则候选首选）。
+                    let target = defer_target
+                        .clone()
+                        .filter(|t| {
+                            parse_local_receiver(t).is_some()
+                                || candidates.iter().any(|c| &c.id == t)
+                        })
+                        .or_else(|| pick_send_failure_redispatch_target(store, candidates, id));
                     match target {
                         Some(target) => {
                             let target = backend_of(&target)
@@ -2012,7 +2078,7 @@ pub fn sweep_parked_dispatches_core(
                                         issue_id: id,
                                         author: actor.clone(),
                                         content: format!(
-                                            "⏸ 送达失败自动重试暂停：{reason}。\
+                                            "⏸ {TOUCH_RETRY_PAUSE_MARK}：{reason}。\
                                          请将 file: 锚点改为 re: 型，或人工将任务派给本节点后恢复。"
                                         ),
                                         parent_id: None,
@@ -2076,11 +2142,10 @@ pub fn sweep_parked_dispatches_core(
                                     store.add_comment(nemesis_board::models::NewComment {
                                         issue_id: id,
                                         author: actor.clone(),
-                                        content: "⏸ 送达失败自动重试暂停：本单验收标准含 file: 锚点，\
+                                        content: format!("⏸ {TOUCH_RETRY_PAUSE_MARK}：本单验收标准含 file: 锚点，\
                                                   只能在派发端节点实核，而末次送达失败的派发目标是远端节点——\
                                                   自动重派在拓扑上不可行。请将 file: 锚点改为 re: 型，\
-                                                  或人工将任务派给本节点后恢复。"
-                                            .to_string(),
+                                                  或人工将任务派给本节点后恢复。"),
                                         parent_id: None,
                                         ctype: nemesis_board::CommentType::System,
                                     })
@@ -2196,6 +2261,82 @@ pub fn pick_send_failure_redispatch_target(
     rank_dispatch_candidates(store, candidates, &issue)
         .into_iter()
         .next()
+}
+
+/// R-9 拒绝后的延后账落盘（BUG-20261227-054，单点：claim 拒绝臂专用）。
+/// 按单子状态分臂：
+/// - in_review：落 `{TOUCH_DEFER_MARK}：… → {target}` 标记评论——评论即
+///   账本，sweep 经 [`nemesis_board::BoardStore::list_touch_deferred_candidates`]
+///   按标记捞延后池自动重派（编码目标保 D3 换节点决策）；去重 = 延后池
+///   成员判定（已在池不重写，拒绝留池路径每 tick 不刷评论）。
+/// - Backlog/Todo 且非 admin actor：落带 PARK_NOTICE_MARK 的停车评论
+///   （park 池准入 = origin planner 或系统评论含标记，非 planner 单靠
+///   本评论入池——remediation「由 sweep 自动接力」对所有 origin 成立）。
+///   admin（人）在场 = 人工派发意图已在屏幕上，loud Err 可见，不代客入池。
+/// - 其余状态：不落账（派发对非待派/评审态本就不该发生，防御臂）。
+///
+/// 落账失败仅 warn——拒绝 Err 照常上抛，可见性受损不阻断调用方纪律。
+fn record_touch_deferral(
+    store: &Arc<nemesis_board::store::BoardStore>,
+    issue: &nemesis_board::Issue,
+    target: &str,
+    actor: &Actor,
+) {
+    let content = if matches!(issue.status, IssueStatus::InReview) {
+        let already = store
+            .list_touch_deferred_candidates(nemesis_board::TOUCH_DEFER_MARK, TOUCH_RETRY_PAUSE_MARK)
+            .map(|c| c.iter().any(|(id, _)| *id == issue.id))
+            .unwrap_or(false);
+        if already {
+            return;
+        }
+        format!(
+            "{TOUCH_DEFER_MARK}：同父兄弟单在途且写路径相交，本单派发延后；\
+             冲突落定后由 sweep 自动重派 → {target}"
+        )
+    } else if matches!(issue.status, IssueStatus::Backlog | IssueStatus::Todo) {
+        if actor.kind == "admin" {
+            return;
+        }
+        let already = store
+            .last_system_comment(issue.id)
+            .ok()
+            .flatten()
+            .map(|c| c.contains(PARK_NOTICE_MARK))
+            .unwrap_or(false);
+        if already {
+            return;
+        }
+        format!(
+            "⏸ {PARK_NOTICE_MARK}：R-9 触路径互斥（同父兄弟单在途，写路径相交），\
+             冲突落定后由 sweep 自动接力派发"
+        )
+    } else {
+        return;
+    };
+    if let Err(e) = store.add_comment(nemesis_board::models::NewComment {
+        issue_id: issue.id,
+        author: actor.clone(),
+        content,
+        parent_id: None,
+        ctype: nemesis_board::CommentType::System,
+    }) {
+        tracing::warn!(
+            "[Board] R-9 延后账评论落库失败 issue={}：{e}（拒绝 Err 照常上抛，下 tick 可重写）",
+            issue.id
+        );
+    }
+}
+
+/// 从 TOUCH_DEFER 标记评论解析编码的重派目标（`→ {target}` 尾段；
+/// BUG-20261227-054）。目标词（节点 id/name / 本地接收者词）不含空白与
+/// 箭头——尾段为空或含空白即形态漂移，返回 None 由调用方回落默认选点。
+fn touch_defer_target_from_comment(content: &str) -> Option<String> {
+    let tail = content.rsplit_once("→ ")?.1.trim();
+    if tail.is_empty() || tail.split_whitespace().count() != 1 {
+        return None;
+    }
+    Some(tail.to_string())
 }
 
 #[cfg(test)]
