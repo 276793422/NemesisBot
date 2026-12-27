@@ -1118,3 +1118,57 @@ fn read_baseline_raw_tolerates_bom_prefixed_config() {
     std::fs::write(&path, "[{broken").unwrap();
     assert_eq!(super::read_baseline_raw(&path), serde_json::Value::Null);
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261227-079（BUG-20261116-001 同族）：资产清单 ticker 巨值配置面机制锁
+// ---------------------------------------------------------------------------
+
+/// 机制锁（对钉住版 tokio 1.54.1 源码实证）：巨值周期裸喂 `interval()` 不
+/// panic——构造期 `safe_delay`（time/mod.rs）把周期静默钳到 30 年，首拍立即
+/// 返回、第二拍要等 30 年 = ticker 静默停摆（资产清单永不刷新、无任何日志）。
+/// 旧版 tokio 同输入是 poll_tick 无检 `timeout + period` overflow panic
+/// （BUG-20261116-001 档案机制形态）；tokio 版本改变本形态时本测试红出来。
+#[tokio::test]
+async fn raw_huge_interval_period_silently_stalls_mechanism_pin() {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(u64::MAX));
+    // 构造不 panic；首拍立即完成。
+    let _ = tick.tick().await;
+    // 第二拍在测试窗口内绝不返回 = 停摆形态实证（形态变化——panic 或提前
+    // 返回——都会红出来）。
+    let second = tokio::time::timeout(std::time::Duration::from_millis(100), tick.tick()).await;
+    assert!(
+        second.is_err(),
+        "巨值周期裸喂应静默停摆（30 年一拍），实际 {:?}",
+        second
+    );
+}
+
+/// 零周期面：tokio `interval(Duration::ZERO)` 构造期 panic——上游 0=关哨兵闸
+/// （`inventory_refresh_secs == 0 → break`）必须先于接线存在，helper 下限
+/// floor=1 兜底同因。
+#[tokio::test]
+#[should_panic(expected = "must be non-zero")]
+async fn zero_interval_period_panics_zero_gate_required() {
+    let mut tick = tokio::time::interval(std::time::Duration::ZERO);
+    tick.tick().await;
+}
+
+/// GREEN 锁：修复形态——同巨值输入经 `bounded_tick_interval_secs` 钳 30 天，
+/// interval 装配不 panic、首拍立即完成、第二拍按钳后周期诚实等待（不停摆）。
+#[tokio::test]
+async fn bounded_huge_period_ticker_completes_first_tick_and_honors_cap() {
+    let secs = crate::common::bounded_tick_interval_secs(u64::MAX, 1);
+    assert_eq!(
+        secs,
+        crate::common::MAX_TICK_INTERVAL_SECS,
+        "巨值输入应钳到 30 天上界"
+    );
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(secs));
+    let _ = tick.tick().await; // 首拍立即
+    let second = tokio::time::timeout(std::time::Duration::from_millis(100), tick.tick()).await;
+    assert!(
+        second.is_err(),
+        "钳后周期 30 天，第二拍不得在 100ms 内返回，实际 {:?}",
+        second
+    );
+}

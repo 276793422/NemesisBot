@@ -1131,8 +1131,12 @@ pub(crate) async fn init_services(
                         if assets_interval_secs == 0 {
                             break;
                         }
+                        // BUG-20261227-079（BUG-20261116-001 同族）：巨值配置
+                        // 直喂 interval() 会被 tokio safe_delay 静默钳 30 年
+                        // （ticker 停摆）——0=关哨兵闸在上方，非 0 值钳 30 天
+                        // 上界诚实退化。
                         let mut tick = tokio::time::interval(std::time::Duration::from_secs(
-                            assets_interval_secs,
+                            crate::common::bounded_tick_interval_secs(assets_interval_secs, 1),
                         ));
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         tick.tick().await; // interval 首 tick 立即返回——消费掉
