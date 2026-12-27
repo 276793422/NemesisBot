@@ -85,7 +85,8 @@ unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a str> {
 }
 
 /// 启动宿主（内部线程）。config_json 可选：
-/// `{"mcp": "host:port" | "off"}` 覆盖 MCP 监听；
+/// `{"mcp": "host:port" | "off"}` 兼容解析、停用期不生效（MCP 面
+/// 2026-12-27 停用，BUG-20261228-081，恢复见 mcp.rs 头注）；
 /// `"managed": true` 托管形态（壳拉起的 nemesisbot pet 形态用——监督者租约
 /// 生死绑定 + 单实例互斥不强杀；2026-12-21 形态重构后这是托管唯一入口，
 /// 旧 desktop-pet.exe `--managed` 启动参数已退役删除）。
