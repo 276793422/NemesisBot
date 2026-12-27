@@ -19,12 +19,12 @@
 | 模块 | 内容 | 消费方 |
 |------|------|--------|
 | `system.rs` | pro 分层体系：`Layer`/`Segment`/`render_layer` + `SEGMENTS` 注册表（17 段）+ `Entrance` 入口变体（Interactive/Headless/Acp，`render_layer_for`；Interactive 恒空=字节不变）+ `SOFT_BUDGET_BYTES`（28KB 池预算） | nemesis-agent `prompt.rs` |
-| `aux_prompts.rs`（`#[path]` 挂 `aux` 模块——`aux` 是 Windows 保留设备名，文件名须避开） | aux 调用文本：compact 六节结构化摘要（schema 常量 + 渲染函数）/合并模板/标题生成/粘贴数据段/外部通道段 | nemesis-agent |
+| `aux_prompts.rs`（`#[path]` 挂 `aux` 模块——`aux` 是 Windows 保留设备名，文件名须避开） | aux 调用文本：compact 七节结构化摘要（schema 常量 + 渲染函数）/标题生成/粘贴数据段/外部通道段 | nemesis-agent |
 | `subagents.rs` | `SubagentRole` 十七角色模板（目录 + 分档供给 `roles_visible_to`） + `render_system_prompt` + `slug`/`from_slug`/`catalog`（spawn schema 单一真相源） | nemesis-agent |
 | `slash.rs` | 内置 slash 深度模板（security-review/code-review/debug/fix，`lookup`+`expand`）——斜杠=提示词模板机制的产品内置层 | nemesis-agent（rewrite 链第 3 段） |
 | `tools.rs` | `TOOL_DESCRIPTIONS` 49 条（lean/full 双档 `.md`；计数锚 = tests.rs `EXPECTED_TOOL_ENTRIES`）+ `description_for` + `first_sentence`（权威实现） | nemesis-agent（经 tier 门控） |
 | `guardian.rs` | `GUARDIAN_PROMPT`（LLM judge 语义二审） | nemesis-security |
-| `forge.rs` | `quality_review_prompt`/`skill_distillation_prompt` 两构造 + 五 system prompt（质量评审/语义分析/技能生成/修复/蒸馏） | nemesis-forge |
+| `forge.rs` | `quality_review_prompt`/`learn_phase1-4_prompt` 构造 + 四 system prompt（质量评审/语义分析/技能修复/学习对话） | nemesis-forge |
 | `board.rs` | planner/review（`ReviewTier` 双档 + lens 分镜 + `render_precedents_block` 判例块）/replan/draft_ac/spec_distill/project_summary/conflict_resolver | nemesis-board、nemesisbot |
 | `workflow.rs` | classifier/extractor 两个模板（`{classes}`/`{parameters}` 占位） | nemesis-workflow |
 | `spawn.rs` | spawn/subagent 工具的两个子代理 system prompt | nemesis-tools |
@@ -47,7 +47,6 @@
 
 ### 占位符约定
 
-- `aux::render_summary_compress_prompt`：旧摘要自压收缩提示（增量摘要预算打包兜底），schema 后缀与单段指令同源（`render_summary_schema_suffix`，测试钉死六节齐全）。
 - `workflow::{CLASSIFIER,EXTRACTOR}`：命名占位 `{classes}`/`{parameters}`，消费方 `.replace()` 注入。
 - `subagents::render_system_prompt`：`Option<&str>` 自定义职责段注入角色模板。
 

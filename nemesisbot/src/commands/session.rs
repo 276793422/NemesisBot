@@ -112,7 +112,7 @@ pub async fn run(action: SessionAction, local: bool) -> Result<()> {
                 nemesis_agent::chat_log::write_session_fork_reason(&info.new_key, r);
             }
             // 分支摘要与 WSAPI fork 对齐——同一生成通道
-            // （遗弃 ≥3 轮 × small_model 槽位 × 六节 schema）。CLI 进程
+            // （遗弃 ≥3 轮 × small_model 槽位 × 七节 schema）。CLI 进程
             // 无 AgentLoop，槽位直接从 config 解析（与 agent_factory 装配
             // 同一原语：resolve_model_config + create_provider +
             // ProviderAdapter）；同步执行（进程即跑即退，无后台可 spawn），
