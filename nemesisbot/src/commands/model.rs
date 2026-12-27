@@ -684,6 +684,10 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
             );
             if default {
                 println!("Set as default model.");
+                // BUG-20261228-085：主模型无热换机制（每轮 config 重读族不含
+                // default），运行中 gateway 需重启或重新设默认才应用——消费
+                // 时机提示对齐 `agent set`（agent.rs）与 `model set-stream` 同款。
+                println!("Restart agent/gateway to apply changes.");
             } else {
                 // Auto-default: if this is the only model and no default is set,
                 // automatically make it the default (matches user expectation).
@@ -730,6 +734,9 @@ pub async fn run(action: ModelAction, local: bool) -> Result<()> {
                             "Auto-set as default model (only model configured): {}",
                             alias
                         );
+                        // BUG-20261228-085：同 `--default` 显式臂——运行中
+                        // gateway 不热换主模型，补消费时机提示。
+                        println!("Restart agent/gateway to apply changes.");
                     }
                 }
             }
