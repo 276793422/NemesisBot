@@ -1139,8 +1139,8 @@ impl ForgeHandler {
         }
 
         // Update the file on disk（锁在 update_json_file 内，原子落盘）。
-        // BUG-20261228-086：形状闸前置（BUG-20261221-038 / BUG-20261228-084
-        // 同族范式）——顶层/learning 段非对象非 null 一律 loud 拒绝（闭包
+        // BUG-20261228-086：形状闸前置（BUG-20261123-038 / BUG-20261228-084
+        // 同族范式；BUG-20261228-087 更正原误挂 20261221-038）——顶层/learning 段非对象非 null 一律 loud 拒绝（闭包
         // Err = 整事务不落盘、运行时旗标不翻转），null 升格保留
         // （BUG-20261202-044 口径）。旧「非对象静默跳过 + saved:true」
         // 假成功臂已废。
