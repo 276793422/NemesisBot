@@ -32,6 +32,102 @@ fn tool_kind_mapping_conservative() {
     assert_eq!(map_tool_kind(""), "other");
 }
 
+// （BUG-20261227-068）OperationType 名形态：审批卡路径（PermissionGate::
+// request）的 tool 实参是 auditor 的 operation 名，不是工具名——映射表
+// 必须两族都认，否则审批卡 kind 恒 other。
+#[test]
+fn tool_kind_mapping_operation_names() {
+    // execute 族（process_* + system_shutdown/reboot）。
+    assert_eq!(map_tool_kind("process_exec"), "execute");
+    assert_eq!(map_tool_kind("process_spawn"), "execute");
+    assert_eq!(map_tool_kind("process_kill"), "execute");
+    assert_eq!(map_tool_kind("system_shutdown"), "execute");
+    assert_eq!(map_tool_kind("system_reboot"), "execute");
+    // edit 族（写/删/改系统态）。
+    assert_eq!(map_tool_kind("file_write"), "edit");
+    assert_eq!(map_tool_kind("file_delete"), "edit");
+    assert_eq!(map_tool_kind("dir_delete"), "edit");
+    assert_eq!(map_tool_kind("registry_write"), "edit");
+    assert_eq!(map_tool_kind("system_config"), "edit");
+    // read 族。
+    assert_eq!(map_tool_kind("file_read"), "read");
+    assert_eq!(map_tool_kind("dir_read"), "read");
+    assert_eq!(map_tool_kind("registry_read"), "read");
+    // fetch 族（网络）。
+    assert_eq!(map_tool_kind("network_request"), "fetch");
+    assert_eq!(map_tool_kind("network_download"), "fetch");
+    assert_eq!(map_tool_kind("network_upload"), "fetch");
+    // 真正认不出的 operation 仍 other（哨兵串在此层保持 other，
+    // kind 语义化由 gate 按 target 回落承担）。
+    assert_eq!(map_tool_kind("guardian_review"), "other");
+    assert_eq!(map_tool_kind("policy_escalation"), "other");
+    assert_eq!(map_tool_kind("limit_review"), "other");
+}
+
+// （BUG-20261227-068 wire 面）审批卡 kind 必须语义化：operation 名直映
+// （process_exec→execute）；哨兵 operation（guardian_review 等，映射
+// 落 other）按 target（该路径下 = 真实工具名）回落；target 也不可映射
+// 时诚实 other。
+#[tokio::test(flavor = "multi_thread")]
+async fn permission_card_kind_semantic_via_operation_and_target_fallback() {
+    let (tx, mut rx) = mpsc::channel::<Value>(16);
+    let pending = Arc::new(PendingPermissions::new());
+    let gate = Arc::new(PermissionGate::new(
+        "s68".to_string(),
+        tx,
+        Arc::clone(&pending),
+    ));
+
+    let ask = |gate: Arc<PermissionGate>, op: &'static str, target: &'static str| {
+        let p = Arc::clone(&gate.pending);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(p.resolve(
+                &format!("perm-{}", p.next_id.load(Ordering::Relaxed) - 1),
+                Some(&json!({
+                    "outcome": {"outcome": "selected", "optionId": "allow_once"}
+                }))
+            ));
+        });
+        // 取当前在飞 id：mint 后计数已 +1，在飞条目 = 计数-1。
+        async move {
+            gate.request(op, target, "HIGH", "why", Duration::from_secs(5))
+                .await
+        }
+    };
+
+    // 臂1：ABAC ask 路径形态——operation=process_exec，target=命令文本。
+    // kind 直映 operation 名 = execute（旧代码此处恒 other）。
+    let out = ask(Arc::clone(&gate), "process_exec", "shutdown /a").await;
+    assert_eq!(out, PermissionOutcome::Allowed, "臂1 allow 语义锚定");
+    let f1 = rx.recv().await.expect("臂1 卡帧");
+    assert_eq!(
+        f1["params"]["toolCall"]["kind"], "execute",
+        "operation 名 process_exec 必须 → execute（BUG-20261227-068）"
+    );
+    assert_eq!(f1["params"]["toolCall"]["title"], "process_exec");
+    assert_eq!(f1["params"]["toolCall"]["rawInput"], "shutdown /a");
+
+    // 臂2：guardian 路径形态——operation=guardian_review（哨兵，直映
+    // other），target=真实工具名 exec → 按 target 回落 execute。
+    let out = ask(Arc::clone(&gate), "guardian_review", "exec").await;
+    assert_eq!(out, PermissionOutcome::Allowed);
+    let f2 = rx.recv().await.expect("臂2 卡帧");
+    assert_eq!(
+        f2["params"]["toolCall"]["kind"], "execute",
+        "哨兵 operation + 工具名 target 必须 target 回落 → execute（BUG-20261227-068）"
+    );
+
+    // 臂3：哨兵 + target 也不可映射（target=路径文本）→ 诚实 other。
+    let out = ask(Arc::clone(&gate), "policy_escalation", "C:/x/y.txt").await;
+    assert_eq!(out, PermissionOutcome::Allowed);
+    let f3 = rx.recv().await.expect("臂3 卡帧");
+    assert_eq!(
+        f3["params"]["toolCall"]["kind"], "other",
+        "target 不可映射时不得猜 kind，保持 other"
+    );
+}
+
 // （BUG-20261218-001）会话资产区根接线谓词：必须 = bot home workspace
 // （home 派生公式），绝不随会话 cwd（用户真实工作树）走——ACP 的
 // workspace_root = cwd，未注入时五族消费（uploads 预取/记忆域/hydrate
