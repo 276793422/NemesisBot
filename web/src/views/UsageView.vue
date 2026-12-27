@@ -114,6 +114,9 @@ interface PricingMeta {
   fetchedAt: number | null
   sourceUrl: string | null
   entryCount: number | null
+  // BUG-20261227-070：false = 最近一次拉取尝试失败（fetchedAt 是尝试时间，
+  // 表格未变）→ 展示换诚实标签；true/缺键 = provenance 语义。
+  lastAttemptOk?: boolean | null
   // 内置兜底表的编译期来源（快照 vs 构建期下载，含日期/条目数）。
   embeddedSource?: string | null
 }
@@ -539,6 +542,16 @@ function formatFetchedAt(ts: number | null): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+// BUG-20261227-070 残留面：失败留痕后 fetchedAt 是「尝试时间」语义，标签
+// 须换诚实形态（表格未变），与 CLI `model prices list` 同源措辞。
+function pricingMetaLabel(m: PricingMeta): string {
+  const count = m.entryCount ? `${m.entryCount} 条 · ` : ''
+  if (m.lastAttemptOk === false) {
+    return `${count}上次拉取尝试失败 @ ${formatFetchedAt(m.fetchedAt)}（表格未变）`
+  }
+  return m.entryCount ? `${count}${formatFetchedAt(m.fetchedAt)}` : pricingSourceShort.value
+}
+
 // 与后端 PricingTable::lookup 同序的匹配：精确 id → 别名 → 去掉 provider 前缀的裸名。
 function matchesActiveModel(row: PricingRow): boolean {
   if (!activeModel.value) return false
@@ -863,7 +876,7 @@ onMounted(() => {
               data-testid="pricing-meta"
               :title="pricingMeta?.embeddedSource || '内置价目表'"
             >
-              {{ pricingMeta && pricingMeta.entryCount ? `${pricingMeta.entryCount} 条 · ${formatFetchedAt(pricingMeta.fetchedAt)}` : pricingSourceShort }}
+              {{ pricingMeta ? pricingMetaLabel(pricingMeta) : pricingSourceShort }}
             </span>
             <button
               type="button"

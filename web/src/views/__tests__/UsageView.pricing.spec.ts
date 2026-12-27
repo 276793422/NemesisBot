@@ -193,6 +193,23 @@ describe('UsageView 价格 tab A2（在线更新 + 自定义条目）', () => {
     expect(w.find('[data-testid="pricing-meta"]').text()).toContain('2 条')
   })
 
+  // BUG-20261227-070 残留面：失败留痕后 fetchedAt 是「尝试时间」语义，
+  // lastAttemptOk=false → 诚实标签（与 CLI model prices list 同源措辞）。
+  it('lastAttemptOk=false → 显示上次拉取尝试失败 + 表格未变', async () => {
+    fetchMock.mockImplementation((url: string) => {
+      if (url.startsWith('/api/usage/pricing')) {
+        return Promise.resolve(jsonResponse({ status: 'success', data: PRICING, meta: { etag: '"v1"', fetchedAt: 1700000000, sourceUrl: 'http://127.0.0.1:1/x', entryCount: 2, lastAttemptOk: false }, custom: [] }))
+      }
+      return Promise.resolve(route(url))
+    })
+    const w = await mountView()
+    await clickPricingTab(w)
+    const meta = w.find('[data-testid="pricing-meta"]')
+    expect(meta.text()).toContain('2 条')
+    expect(meta.text()).toContain('上次拉取尝试失败')
+    expect(meta.text()).toContain('表格未变')
+  })
+
   it('在线更新：点击 → POST /api/usage/pricing/update → 成功后强制重拉价目表', async () => {
     const w = await mountView()
     await clickPricingTab(w)

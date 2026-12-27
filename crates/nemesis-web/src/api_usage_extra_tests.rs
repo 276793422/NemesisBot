@@ -732,6 +732,50 @@ async fn pricing_tier_upsert_roundtrip_and_view_projection() {
     assert_eq!(v2["status"], "success");
 }
 
+// BUG-20261227-070 残留面闭合回归锁：meta 投影必须透出 lastAttemptOk，
+// 且与存储旗标同态——导入成功 = Some(true)（provenance 语义），失败留痕
+// （127.0.0.1:1 端口拒绝，离线稳定）= Some(false)（尝试语义，前端据此换
+// 诚实标签）。
+#[tokio::test]
+async fn pricing_meta_projection_carries_last_attempt_ok() {
+    let (_dir, ds) = open_store();
+    let state = make_state_with_store(ds.clone());
+
+    // 初始：无下载层（None）→ 投影缺省 provenance 分支（None → JSON null）。
+    let Json(v) = handle_api_usage_pricing(State(state.clone())).await;
+    assert_eq!(v["meta"]["lastAttemptOk"], serde_json::Value::Null);
+
+    // 成功导入 100 条（过条目闸）→ 旗标 Some(true)。
+    let mut body = String::from("{");
+    for i in 0..100 {
+        if i > 0 {
+            body.push(',');
+        }
+        body.push_str(&format!(
+            r#""imp-model-{i}": {{"input_cost_per_token": 1e-06, "output_cost_per_token": 2e-06, "mode": "chat"}}"#
+        ));
+    }
+    body.push('}');
+    let Json(v) = handle_api_usage_pricing_import(State(state.clone()), body).await;
+    assert_eq!(v["status"], "success");
+    let Json(v) = handle_api_usage_pricing(State(state.clone())).await;
+    assert_eq!(v["meta"]["lastAttemptOk"], true);
+    assert!(v["meta"]["fetchedAt"].is_i64());
+
+    // 失败更新（端口拒绝）→ 旗标 Some(false)，表格未变。
+    let Json(v) = handle_api_usage_pricing_update(
+        State(state.clone()),
+        Some(Json(PricingUpdateBody {
+            url: Some("http://127.0.0.1:1/prices".into()),
+        })),
+    )
+    .await;
+    assert!(v["error"].is_string());
+    let Json(v) = handle_api_usage_pricing(State(state)).await;
+    assert_eq!(v["meta"]["lastAttemptOk"], false);
+    assert_eq!(ds.pricing().list_downloaded().unwrap().len(), 100);
+}
+
 #[tokio::test]
 async fn pricing_import_parses_litellm_body() {
     let (_dir, ds) = open_store();
