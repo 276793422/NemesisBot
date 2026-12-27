@@ -38,7 +38,7 @@ fn scan_backfills_project_id_and_path() {
         Some(r#"{"title":"项目会话","project_id":"p-abc12345","project_path":"C:/proj/demo"}"#),
     );
 
-    let sessions = scan_session_logs(ws.path().to_str().unwrap());
+    let sessions = scan_session_logs(ws.path().to_str().unwrap()).unwrap();
     let bound = sessions
         .iter()
         .find(|s| s["id"] == "agent_main_session_b1")
@@ -67,7 +67,7 @@ fn scan_unbound_sessions_get_no_project_fields() {
         Some(r#"{"title":"half","project_id":"p-ffffffff"}"#),
     );
 
-    let sessions = scan_session_logs(ws.path().to_str().unwrap());
+    let sessions = scan_session_logs(ws.path().to_str().unwrap()).unwrap();
     for id in ["agent_main_session_old", "agent_main_session_bare"] {
         let s = sessions.iter().find(|s| s["id"] == id).unwrap();
         assert!(s.get("projectId").is_none(), "{id} 不该有 projectId");

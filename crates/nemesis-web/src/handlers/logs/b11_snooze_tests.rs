@@ -41,7 +41,7 @@ fn scan_backfills_snoozed_until_and_note() {
     );
     seed_session(ws.path(), "agent_main_session_sz3", "bare", None);
 
-    let sessions = scan_session_logs(ws.path().to_str().unwrap());
+    let sessions = scan_session_logs(ws.path().to_str().unwrap()).unwrap();
     let snoozed = sessions
         .iter()
         .find(|s| s["id"] == "agent_main_session_sz1")
@@ -73,7 +73,7 @@ fn scan_backfills_snoozed_until_without_note() {
         "no note",
         Some(r#"{"snoozed_until":"2099-01-01T00:00:00+08:00"}"#),
     );
-    let sessions = scan_session_logs(ws.path().to_str().unwrap());
+    let sessions = scan_session_logs(ws.path().to_str().unwrap()).unwrap();
     let hit = sessions
         .iter()
         .find(|s| s["id"] == "agent_main_session_sz4")

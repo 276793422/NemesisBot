@@ -149,6 +149,7 @@ fn persistence_across_reopen() {
                 fetched_at: Some(1_700_000_000),
                 source_url: Some("https://example.test/table.json".to_string()),
                 entry_count: 1,
+                last_attempt_ok: Some(true),
             },
         )
         .unwrap();
@@ -191,6 +192,49 @@ fn failed_fetch_updates_meta_but_keeps_table() {
         Some("https://mirror.test/table.json")
     );
     assert!(store.meta().fetched_at.is_some());
+}
+
+// BUG-20261227-070：失败留痕旗标。record_failed_fetch 打 Some(false)
+// （source_url/fetched_at 届时是「尝试目标/时间」语义，CLI list 按旗标
+// 换诚实标签），成功替换/import 打 Some(true)——旗标随 meta 落盘、
+// 跨进程重开存活。source_url/fetched_at 本体写入行为不变（既有钉
+// failed_fetch_updates_meta_but_keeps_table 不受影响）。
+#[test]
+fn failed_fetch_marks_attempt_failure_then_success_resets_flag() {
+    let (_dir, store) = fresh_store("attempt-flag");
+    store
+        .replace_downloaded(
+            vec![entry("dl-model", 5.0, 5.0)],
+            PricingMeta {
+                entry_count: 1,
+                last_attempt_ok: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .record_failed_fetch("https://mirror.test/table.json")
+        .unwrap();
+    assert_eq!(
+        store.meta().last_attempt_ok,
+        Some(false),
+        "failure must mark the attempt flag"
+    );
+    store
+        .replace_downloaded(
+            vec![entry("dl-model", 6.0, 6.0)],
+            PricingMeta {
+                entry_count: 1,
+                last_attempt_ok: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.meta().last_attempt_ok,
+        Some(true),
+        "success must reset the attempt flag"
+    );
 }
 
 // ---------------------------------------------------------------------------

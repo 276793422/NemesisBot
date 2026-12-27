@@ -1339,6 +1339,257 @@ async fn asm02b_cluster_loop_memory_off_no_assembly_order_warn() {
     );
 }
 
+/// BUG-20261227-065 回归：主工厂（gateway 主 loop / run headless / ACP
+/// session 三入口同一装配点）memory 审批闸必须在场。旧装配三处挂闸
+/// （gateway runtime / 项目 loop spec.rs / 集群 worker cluster.rs）独漏
+/// 主工厂——run/acp 装配了 memory 工具（memory_executor 共享装配器覆盖
+/// headless）却无闸，headless 恰是「无人在场」形态：memory_store/forget
+/// 零审批直写（真机 RED 实证：run + memory.enabled → tool_end ok:true
+/// 落库成功）。修复 = 工厂本体 stash 后挂 GatewayMemoryGate::from_slot
+/// （延迟解析，构建期槽空合法）：run 槽恒空 = deny fail-closed；ACP
+/// wire_approval_bridge 预填 AcpApprovalManager = 编辑器 permission；
+/// gateway runtime 审批装配随后以 adapter 版覆盖（set_approval_gate 幂等
+/// 替换），网关行为不变。
+#[tokio::test]
+#[cfg(all(feature = "memory", feature = "security"))]
+async fn asm02c_main_factory_memory_approval_gate_present() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().to_path_buf();
+    write_mini_model_config(&home);
+
+    let plugin = crate::security::security_setup::build_security_plugin_with(&home, true)
+        .await
+        .expect("security plugin must build offline");
+    let mem_cfg = nemesis_memory::manager::Config::new(home.join("workspace").join("memory"));
+    let memory_manager = Arc::new(nemesis_memory::manager::MemoryManager::new(&mem_cfg));
+
+    let (outbound_tx, _rx) = tokio::sync::mpsc::channel(16);
+    let shared = Arc::new(SharedResources {
+        home: home.clone(),
+        agent_outbound_tx: outbound_tx,
+        cron_service: Arc::new(std::sync::Mutex::new(
+            nemesis_cron::service::CronService::new(""),
+        )),
+        mcp_config_path: home.join("nonexistent-mcp.json"),
+        security_plugin: Some(plugin),
+        memory_manager: Some(memory_manager),
+        // approval_slot 留空 = run 形态（headless 无审批装配；from_slot
+        // 延迟解析，装配不读槽，approve 时点槽空 = deny fail-closed）。
+        ..Default::default()
+    });
+    let built = build_agent_loop(&shared).expect("build_agent_loop must succeed offline");
+
+    // 闸必须在场：executor 已 stash 且审批闸挂上（旧装配此处 None——
+    // 三处挂闸独漏主工厂，run/acp headless 零审批直写）。
+    let exec = built
+        .memory_executor()
+        .expect("main factory must stash memory executor when memory_manager is present");
+    assert!(
+        exec.approval_gate().is_some(),
+        "主工厂 memory 审批闸必须在场（BUG-20261227-065：run/acp headless \
+         memory_store/forget 曾零审批直写，gateway/项目 loop/集群 worker \
+         三处挂闸独漏本工厂）"
+    );
+}
+
+/// BUG-20261227-066 测试共用：最小 InstallPlan（字段全 pub，构造零 IO）。
+#[cfg(feature = "security")]
+fn minimal_install_plan() -> nemesis_skills::install_gate::InstallPlan {
+    nemesis_skills::install_gate::InstallPlan {
+        slug: "demo-skill".to_string(),
+        source: "github:demo/repo".to_string(),
+        requested_ref: String::new(),
+        commit: String::new(),
+        published_at: None,
+        age_days: None,
+        age_decision: String::new(),
+        files: Vec::new(),
+        total_bytes: 0,
+        trust: nemesis_skills::trust::TrustState::Trusted,
+        trust_detail: String::new(),
+        security: nemesis_skills::types::SecurityCheckResult {
+            lint_result: nemesis_skills::lint::LintResult {
+                skill_name: "demo-skill".to_string(),
+                passed: true,
+                score: 1.0,
+                warnings: Vec::new(),
+            },
+            quality_score: None,
+            blocked: false,
+            block_reason: String::new(),
+        },
+        warnings: Vec::new(),
+        staging_tx: String::new(),
+    }
+}
+
+/// BUG-20261227-066 回归：主工厂必须给 skills_install_gate_slot 挂默认闸，
+/// 且 run 形态（approval_slot 槽空）decide 必须 deny fail-closed。旧装配填槽
+/// 唯一位点在 gateway.rs，headless（run/ACP/mcp-serve）槽恒空 → installer 落
+/// AlwaysAllowGate 自动批准——同族「无审批面」其余各面全部 fail-closed，
+/// 唯工具面 headless fail-open（远程内容零人工裁决直入 skills/，重启即被
+/// loader 加载）。修复 = 工厂挂 GatewaySkillsInstallGate::from_slot。
+#[tokio::test]
+#[cfg(feature = "security")]
+async fn asm02d_main_factory_skills_install_gate_deny_on_empty_slot() {
+    use nemesis_skills::install_gate::InstallDecision;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().to_path_buf();
+    write_mini_model_config(&home);
+
+    let plugin = crate::security::security_setup::build_security_plugin_with(&home, true)
+        .await
+        .expect("security plugin must build offline");
+
+    let (outbound_tx, _rx) = tokio::sync::mpsc::channel(16);
+    let shared = Arc::new(SharedResources {
+        home: home.clone(),
+        agent_outbound_tx: outbound_tx,
+        cron_service: Arc::new(std::sync::Mutex::new(
+            nemesis_cron::service::CronService::new(""),
+        )),
+        mcp_config_path: home.join("nonexistent-mcp.json"),
+        security_plugin: Some(plugin),
+        // approval_slot 留空 = run 形态（headless 无审批装配）。
+        ..Default::default()
+    });
+    let built = build_agent_loop(&shared).expect("build_agent_loop must succeed offline");
+    let _ = built;
+
+    // 闸必须在场（旧装配：槽空 = installer 缺省 AlwaysAllowGate fail-open）。
+    let gate = shared
+        .skills_install_gate_slot
+        .read()
+        .clone()
+        .expect("主工厂必须给 skills_install_gate_slot 挂默认闸（BUG-20261227-066）");
+    assert_eq!(gate.name(), "slot-approval");
+
+    // 槽空形态（run headless）：decide 必须 deny fail-closed + 诚实指向 CLI。
+    let verdict = gate.decide(&minimal_install_plan()).await;
+    let InstallDecision::Deny { reason } = verdict else {
+        panic!("approval_slot 槽空（run 形态）时 decide 必须 Deny，实际 {verdict:?}");
+    };
+    assert!(
+        reason.contains("skills install --yes"),
+        "诚实文案必须指向 CLI 替代路径（与 LateWebSkillsGate 未 bind 文案同族）：{reason}"
+    );
+}
+
+/// BUG-20261227-066 回归（ACP 正向臂）：approval_slot 预填自动批准桩 =
+/// 「先建槽后填」生产形态（wire_approval_bridge 时序），decide 必须路由
+/// manager 并放行——from_slot 延迟解析的另一半契约（槽空 deny 见上一测）。
+#[tokio::test]
+#[cfg(feature = "security")]
+async fn asm02d_skills_gate_routes_to_filled_approval_slot() {
+    use nemesis_security::auditor::{ApprovalManager, ApprovalVerdict};
+
+    struct AutoApproveMgr;
+    impl ApprovalManager for AutoApproveMgr {
+        fn is_running(&self) -> bool {
+            true
+        }
+        fn request_approval_sync(
+            &self,
+            _request_id: &str,
+            operation: &str,
+            _target: &str,
+            risk_level: &str,
+            _reason: &str,
+            _timeout_secs: u64,
+        ) -> Result<ApprovalVerdict, String> {
+            assert_eq!(operation, "skills.install", "安装类操作名必须与 web 卡同源");
+            assert_eq!(risk_level, "HIGH", "安装类危级必须与 web 卡同源");
+            Ok(ApprovalVerdict::approved())
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().to_path_buf();
+    write_mini_model_config(&home);
+
+    let plugin = crate::security::security_setup::build_security_plugin_with(&home, true)
+        .await
+        .expect("security plugin must build offline");
+
+    let (outbound_tx, _rx) = tokio::sync::mpsc::channel(16);
+    let shared = Arc::new(SharedResources {
+        home: home.clone(),
+        agent_outbound_tx: outbound_tx,
+        cron_service: Arc::new(std::sync::Mutex::new(
+            nemesis_cron::service::CronService::new(""),
+        )),
+        mcp_config_path: home.join("nonexistent-mcp.json"),
+        security_plugin: Some(plugin),
+        approval_slot: Arc::new(parking_lot::RwLock::new(Some(
+            Arc::new(AutoApproveMgr) as Arc<dyn ApprovalManager>
+        ))),
+        ..Default::default()
+    });
+    let built = build_agent_loop(&shared).expect("build_agent_loop must succeed offline");
+    let _ = built;
+
+    let gate = shared
+        .skills_install_gate_slot
+        .read()
+        .clone()
+        .expect("主工厂必须给 skills_install_gate_slot 挂默认闸（BUG-20261227-066）");
+    let verdict = gate.decide(&minimal_install_plan()).await;
+    assert!(
+        matches!(
+            verdict,
+            nemesis_skills::install_gate::InstallDecision::Approve
+        ),
+        "槽有 manager 时 decide 必须路由审批并放行，实际 {verdict:?}"
+    );
+}
+
+/// BUG-20261227-066 回归（显式关卡臂）：`skills.install_approval=false` 时
+/// 工厂不得挂闸——槽空 = installer 缺省 AlwaysAllowGate，显式关卡全形态生效
+/// （headless 旧行为对显式关用户本就正确，收口不得倒转成 deny）。
+#[tokio::test]
+#[cfg(feature = "security")]
+async fn asm02d_skills_install_approval_explicit_off_leaves_slot_empty() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().to_path_buf();
+    let cfg = serde_json::json!({
+        "agents": { "defaults": { "llm": "mini-model" } },
+        "model_list": [{
+            "model_name": "mini-model",
+            "model": "testai/mini-model",
+            "api_key": "test-key",
+            "api_base": "http://127.0.0.1:9"
+        }],
+        "skills": { "install_approval": false }
+    });
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
+
+    let plugin = crate::security::security_setup::build_security_plugin_with(&home, true)
+        .await
+        .expect("security plugin must build offline");
+
+    let (outbound_tx, _rx) = tokio::sync::mpsc::channel(16);
+    let shared = Arc::new(SharedResources {
+        home: home.clone(),
+        agent_outbound_tx: outbound_tx,
+        cron_service: Arc::new(std::sync::Mutex::new(
+            nemesis_cron::service::CronService::new(""),
+        )),
+        mcp_config_path: home.join("nonexistent-mcp.json"),
+        security_plugin: Some(plugin),
+        ..Default::default()
+    });
+    let built = build_agent_loop(&shared).expect("build_agent_loop must succeed offline");
+    let _ = built;
+
+    let gate = shared.skills_install_gate_slot.read().clone();
+    assert!(
+        gate.is_none(),
+        "显式 install_approval=false 时工厂不得挂闸（BUG-20261227-066：\
+         槽空 = installer 缺省 AlwaysAllow，显式关卡必须保持直装语义）"
+    );
+}
+
 #[tokio::test]
 async fn asm08_assert_helper_bails_and_names_missing_keys_on_fresh_loop() {
     let loop_ = fresh_unwired_loop();
@@ -2782,5 +3033,24 @@ async fn main_loop_spill_root_follows_workspace_override() {
         built.spill_root_path(),
         Some(override_ws.join("logs").join("spill")),
         "BUG-20261212-108：spill 根锚声明工作区（workspace 覆盖优先）"
+    );
+}
+
+#[test]
+fn max_turns_from_config_domain() {
+    // BUG-20261227-067：i64 → u32 装配收敛单一真相源——负值/0 = 不限
+    // （0 哨兵）；正值超 u32::MAX 钳 MAX 不回绕（裸 as u32 会把
+    // 2^32+10 静默变 10 = 轮次预算语义反转）。
+    assert_eq!(crate::agent_factory::max_turns_from_config(0), 0);
+    assert_eq!(crate::agent_factory::max_turns_from_config(-5), 0);
+    assert_eq!(crate::agent_factory::max_turns_from_config(10), 10);
+    assert_eq!(
+        crate::agent_factory::max_turns_from_config(u32::MAX as i64),
+        u32::MAX
+    );
+    assert_eq!(
+        crate::agent_factory::max_turns_from_config(u32::MAX as i64 + 10),
+        u32::MAX,
+        "超域正值钳 MAX，不得回绕成小值"
     );
 }

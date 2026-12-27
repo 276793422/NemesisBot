@@ -2113,8 +2113,14 @@ pub fn ensure_persona_store(workspace: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// BUG-20261226-025：返回 personas/ 下与 name 大小写不敏感匹配的盘上
-/// 目录真名（Windows 目录解析大小写折叠，用户拼写可与盘上拼写分叉）。
+/// BUG-20261226-025：返回 personas/ 下与 name 匹配的盘上目录真名
+///（Windows 目录解析大小写折叠，用户拼写可与盘上拼写分叉）。
+/// BUG-20261227-069：精确匹配优先——大小写敏感 fs（Linux）上双 case
+/// 变体目录可并存（两次不同拼写 install），激活 exists() 闸以原始 name
+/// 放行，归一若只按不敏感匹配首命中会按 read_dir 顺序翻到另一变体：
+/// 标记/归档跳过与 Step 3 restore 目标（target_dir 仍用原始 name）分叉，
+/// 下次切换 Step 1 把活体内容归档进错误人格目录（存档混写）。选核纯
+/// 函数化（条目名注入）供跨平台回归——Windows 实盘拼不出双变体目录。
 /// 读目录失败或无匹配时回落原名（best-effort 归一，不改变既有失败语义）。
 fn canonical_persona_dir_name(workspace: &str, name: &str) -> String {
     let dir = match resolve_path(workspace, "personas") {
@@ -2125,12 +2131,23 @@ fn canonical_persona_dir_name(workspace: &str, name: &str) -> String {
         Ok(e) => e,
         Err(_) => return name.to_string(),
     };
-    for entry in entries.flatten() {
-        if let Some(n) = entry.file_name().to_str()
-            && n.eq_ignore_ascii_case(name)
-        {
-            return n.to_string();
-        }
+    let names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(|n| n.to_string()))
+        .collect();
+    canonical_persona_dir_pick(&names, name)
+}
+
+/// 上者的选核（BUG-20261227-069 回归锁注入点）：精确命中优先（大小写
+/// 敏感 fs 双变体并存时钉住激活实际命中的目录，标记与 restore 单一
+/// 真相源），再 ASCII 不敏感命中（Windows 折叠形态，BUG-20261226-025
+/// 语义不变），全不命中回落原名。
+fn canonical_persona_dir_pick(names: &[String], name: &str) -> String {
+    if let Some(n) = names.iter().find(|n| n.as_str() == name) {
+        return n.clone();
+    }
+    if let Some(n) = names.iter().find(|n| n.eq_ignore_ascii_case(name)) {
+        return n.clone();
     }
     name.to_string()
 }

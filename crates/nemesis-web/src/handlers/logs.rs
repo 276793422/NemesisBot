@@ -547,13 +547,25 @@ fn read_jsonl_lines(path: &Path) -> Vec<serde_json::Value> {
 /// `resolve_typed_agent_home_in_workspace` 内联），路径逃逸零暴露面。
 /// 树内文件名固定 `chat_log.jsonl`（[`CHAT_LOG_FILE`]，真相源
 /// `nemesis-agent::chat_log::home_files::CHAT_LOG`）。
-fn tree_chat_log_targets(workspace: &str, dir: &Path) -> Vec<(PathBuf, String)> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
+fn tree_chat_log_targets(workspace: &str, dir: &Path) -> Result<Vec<(PathBuf, String)>, String> {
+    // BUG-20261227-077：条目/目录错误 loud（发现面合同——meta 侧车读失败
+    // 会让树内会话从列表无声消失）；只有目录不存在才容忍为空（新工作区）。
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "read session meta dir {}: {}（只有目录不存在才容忍为空）",
+                dir.display(),
+                e
+            ));
+        }
     };
     let ws = Path::new(workspace);
     let mut out = Vec::new();
-    for ent in rd.flatten() {
+    for ent in rd {
+        let ent =
+            ent.map_err(|e| format!("read session meta entry in {}: {}", dir.display(), e))?;
         let name = match ent.file_name().into_string() {
             Ok(n) => n,
             Err(_) => continue,
@@ -587,7 +599,7 @@ fn tree_chat_log_targets(workspace: &str, dir: &Path) -> Vec<(PathBuf, String)> 
             out.push((jsonl, stem.to_string()));
         }
     }
-    out
+    Ok(out)
 }
 
 /// 单会话列表条目构建（scan_session_logs 平面/树内两臂共用，批次 1 (h)
@@ -705,20 +717,31 @@ fn build_session_entry(
 /// the memory manager, so the dashboard's "对话历史" tab works even when
 /// enhanced memory is disabled (ONNX unavailable). Each file's lines are
 /// `{role, content, timestamp}` written by `chat_log::append_chat_log`.
-pub fn scan_session_logs(workspace: &str) -> Vec<serde_json::Value> {
+pub fn scan_session_logs(workspace: &str) -> Result<Vec<serde_json::Value>, String> {
     // NOTE: also reused by `handlers::sessions` (Dashboard multi-session list).
     let dir = session_log_dir(workspace);
+    // BUG-20261227-077：条目/目录错误 loud（发现面合同——读失败伪装空 =
+    // 会话从对话历史/侧栏无声消失）；只有目录不存在才容忍为空（新工作区）。
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
-        Err(_) => return Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "read session logs dir {}: {}（只有目录不存在才容忍为空）",
+                dir.display(),
+                e
+            ));
+        }
     };
     // v3 双根聚合：树内目标先取（同 stem 双残留时平面条目让位——树内是
     // 读面真相 first_existing 树内优先，列表面同口径）。
-    let tree = tree_chat_log_targets(workspace, &dir);
+    let tree = tree_chat_log_targets(workspace, &dir)?;
     let tree_stems: std::collections::HashSet<&str> =
         tree.iter().map(|(_, s)| s.as_str()).collect();
     let mut sessions = Vec::new();
-    for ent in entries.flatten() {
+    for ent in entries {
+        let ent =
+            ent.map_err(|e| format!("read session logs entry in {}: {}", dir.display(), e))?;
         let path = ent.path();
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
@@ -798,7 +821,7 @@ pub fn scan_session_logs(workspace: &str) -> Vec<serde_json::Value> {
     // 收尾重排共用同一实现——此前 session_list 重排用裸字典序，正是本条
     // 注释记录的错压形态）。
     sessions.sort_by(session_recency_cmp);
-    sessions
+    Ok(sessions)
 }
 
 /// 会话 lastTime 排序键（BUG-20261102-325 纪律单一真相源）。lastTime 是
@@ -1223,21 +1246,42 @@ pub(crate) fn parse_cluster_dir_name(name: &str) -> Option<(String, String)> {
 }
 
 /// List subdirs of `dir`, sorted by name descending.
-pub(crate) fn list_subdirs_sorted_desc(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+/// BUG-20261227-077：条目/目录错误 loud（发现面合同——调用方全部是清单/
+/// 详情发现面，读失败伪装空 = 任务/请求无声消失）；NotFound = 合法空集。
+pub(crate) fn list_subdirs_sorted_desc(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "read dir {}: {}（只有目录不存在才容忍为空）",
+                dir.display(),
+                e
+            ));
+        }
     };
-    let mut subs: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .map(|e| e.path())
-        .collect();
+    subdirs_in(entries, dir)
+}
+
+/// [`list_subdirs_sorted_desc`] 的条目流核（注入测试形态，BUG-035/076
+/// 先例）：条目 Err → Err；目录子目录按名降序。
+pub(crate) fn subdirs_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut subs: Vec<PathBuf> = Vec::new();
+    for e in entries {
+        let e = e.map_err(|err| format!("read dir entry in {}: {}", dir.display(), err))?;
+        if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            subs.push(e.path());
+        }
+    }
     subs.sort_by(|a, b| {
         let an = a.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let bn = b.file_name().and_then(|n| n.to_str()).unwrap_or("");
         bn.cmp(an)
     });
-    subs
+    Ok(subs)
 }
 
 /// [`LogsHandler::cluster_task_detail`] 候选轮收集的条目流核
@@ -1294,22 +1338,41 @@ fn cluster_task_candidates_in(
 }
 
 /// Sort files in a dir by their filename prefix numeric value (00, 01, ...).
-fn sorted_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
+/// BUG-20261227-077：条目/目录错误 loud（详情/摘要构建合同——读失败伪装空
+/// 会把摘要归零、replay 验证误报 no_recording）；NotFound = 合法空集。
+fn sorted_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "read dir {}: {}（只有目录不存在才容忍为空）",
+                dir.display(),
+                e
+            ));
+        }
     };
-    let mut files: Vec<(usize, String, PathBuf)> = entries
-        .flatten()
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .map(|e| {
+    files_in(entries, dir)
+}
+
+/// [`sorted_files`] 的条目流核（注入测试形态）：条目 Err → Err；文件按
+/// (数字前缀, 文件名) 排序。
+fn files_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    dir: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut files: Vec<(usize, String, PathBuf)> = Vec::new();
+    for e in entries {
+        let e = e.map_err(|err| format!("read dir entry in {}: {}", dir.display(), err))?;
+        if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
             let name = e.file_name().to_string_lossy().to_string();
             let prefix_str = name.split('.').next().unwrap_or("0");
             let prefix_num: usize = prefix_str.parse().unwrap_or(usize::MAX);
-            (prefix_num, name, e.path())
-        })
-        .collect();
+            files.push((prefix_num, name, e.path()));
+        }
+    }
     sort_files_by_prefix_then_name(&mut files);
-    files.into_iter().map(|(_, _, p)| p).collect()
+    Ok(files.into_iter().map(|(_, _, p)| p).collect())
 }
 
 /// BUG-20261127-032：排序键 = (数字前缀, 文件名)。此前只按数字前缀排
@@ -1570,7 +1633,7 @@ impl LogsHandler {
         // Logs 页「LLM 调用」失明。二级条目 id 以固定前缀 `_no_session/`
         // 编码回传（detail 端对称拆分；前端拿到的 id 不透明）。
         let mut all: Vec<(String, String, PathBuf, bool)> = Vec::new();
-        for sub in list_subdirs_sorted_desc(&dir) {
+        for sub in list_subdirs_sorted_desc(&dir)? {
             let name = match sub.file_name().and_then(|n| n.to_str()) {
                 Some(n) => n.to_string(),
                 None => continue,
@@ -1585,7 +1648,7 @@ impl LogsHandler {
         }
         let no_session = dir.join(NO_SESSION_DIR);
         if no_session.is_dir() {
-            for sub in list_subdirs_sorted_desc(&no_session) {
+            for sub in list_subdirs_sorted_desc(&no_session)? {
                 let name = match sub.file_name().and_then(|n| n.to_str()) {
                     Some(n) => n.to_string(),
                     None => continue,
@@ -1602,12 +1665,12 @@ impl LogsHandler {
         all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
         let total = all.len();
-        let page: Vec<_> = all
+        let page = all
             .into_iter()
             .skip(offset)
             .take(limit)
             .map(|(ts, id, path, is_aux)| build_request_entry(&path, &id, &ts, is_aux))
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         Ok(Some(serde_json::json!({
             "entries": page,
             "total": total,
@@ -1640,9 +1703,9 @@ impl LogsHandler {
         let name = name.to_string();
         let (ts, _suffix) = parse_request_dir_name(&name).unwrap_or((String::new(), String::new()));
         let is_aux = name.ends_with("_aux");
-        let mut entry = build_request_entry(&dir, id, &ts, is_aux);
+        let mut entry = build_request_entry(&dir, id, &ts, is_aux)?;
 
-        let iterations = parse_request_iterations(&dir);
+        let iterations = parse_request_iterations(&dir)?;
         entry
             .as_object_mut()
             .map(|m| m.insert("iterations".into(), iterations));
@@ -1689,12 +1752,18 @@ impl LogsHandler {
                 .filter(|p| p.exists())
                 .collect()
         } else {
-            std::fs::read_dir(&root)
+            // BUG-20261227-077：条目错误 loud（发现面合同——目录打开已在
+            // 上一行报错，条目中途 Err 伪装空 = 设备从任务清单无声消失）。
+            let mut device_dirs = Vec::new();
+            for e in std::fs::read_dir(&root)
                 .map_err(|e| format!("failed to read cluster_logs: {}", e))?
-                .flatten()
-                .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-                .map(|e| e.path())
-                .collect()
+            {
+                let e = e.map_err(|e| format!("failed to read cluster_logs entry: {}", e))?;
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    device_dirs.push(e.path());
+                }
+            }
+            device_dirs
         };
 
         let mut rows: Vec<(String, PathBuf, String, String, String)> = Vec::new();
@@ -1704,7 +1773,7 @@ impl LogsHandler {
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_string();
-            for task_dir in list_subdirs_sorted_desc(dev_dir) {
+            for task_dir in list_subdirs_sorted_desc(dev_dir)? {
                 let name = match task_dir.file_name().and_then(|n| n.to_str()) {
                     Some(n) => n.to_string(),
                     None => continue,
@@ -1724,7 +1793,7 @@ impl LogsHandler {
         for (_, dir, device, task_id, ts_str) in page {
             entries.push(build_cluster_task_entry(
                 &dir, &device, &task_id, &ts_str, &local,
-            ));
+            )?);
         }
 
         Ok(Some(serde_json::json!({
@@ -1791,8 +1860,8 @@ impl LogsHandler {
             .to_string();
         let (ts_str, task_part) =
             parse_cluster_dir_name(&name).unwrap_or((String::new(), String::new()));
-        let mut entry = build_cluster_task_entry(&dir, &device, &task_part, &ts_str, &local);
-        let iterations = parse_request_iterations(&dir);
+        let mut entry = build_cluster_task_entry(&dir, &device, &task_part, &ts_str, &local)?;
+        let iterations = parse_request_iterations(&dir)?;
         entry
             .as_object_mut()
             .map(|m| m.insert("iterations".into(), iterations));
@@ -2049,7 +2118,7 @@ impl LogsHandler {
         let ws = workspace.to_string();
         let mut sessions = tokio::task::spawn_blocking(move || scan_session_logs(&ws))
             .await
-            .map_err(|e| format!("logs.session_list task join failed: {e}"))?;
+            .map_err(|e| format!("logs.session_list task join failed: {e}"))??;
 
         // When episodic memory is available, enrich file entries with metadata
         // (model, triggerCluster) the raw chat log does not carry. Match by both
@@ -2412,7 +2481,7 @@ impl LogsHandler {
         // 一级 = 定形入树会话的重放定位失明）。显式 request_id 照旧
         // （parse 闸 + 裸名 join 一级——参数语义 = request_logs 家族目录 id，
         // 带路径段的 id 被 parse 闸诚实拒绝）。
-        let resolved_dir = match request_id {
+        let resolved_dir: Result<Option<PathBuf>, String> = match request_id {
             Some(id) => {
                 if parse_request_dir_name(id).is_none() {
                     return Ok(Some(serde_json::json!({
@@ -2424,48 +2493,90 @@ impl LogsHandler {
                         "note": "request_id 不是合法的请求目录名（{ts}_{rand}）",
                     })));
                 }
-                Some(request_log_dir(workspace).join(id))
+                Ok(Some(request_log_dir(workspace).join(id)))
             }
             None => {
+                // BUG-20261227-077：候选目录/信封读取错误 loud——伪装成
+                // 「没找到」= replay_verify 误报 no_recording（与本函数
+                // 「不得把整个目录当成无记录」的逐文件纪律同源，升至
+                // 目录/条目层）。
                 let roles = &rec.roles;
                 let count = rec.messages_count;
                 let mut found: Option<PathBuf> = None;
+                let mut search_err: Option<String> = None;
                 // ① 会话 llm/（树内定形 + 存量绑定扁平位的主位；与写侧
                 // resolve_llm_log_dir 同源两形态——本地复抄漏扁平臂 =
                 // BUG-20261204-031；未绑定/目录缺席 = 跳过）
                 if let Some(llm) = resolve_session_llm_dir(workspace, session) {
-                    for dir in list_subdirs_sorted_desc(&llm).into_iter().take(200) {
-                        if envelope_matches_round(&dir, round, roles, count) {
-                            found = Some(dir);
-                            break;
+                    match list_subdirs_sorted_desc(&llm) {
+                        Ok(subs) => {
+                            for dir in subs.into_iter().take(200) {
+                                match envelope_matches_round(&dir, round, roles, count) {
+                                    Ok(true) => {
+                                        found = Some(dir);
+                                        break;
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        search_err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
                         }
+                        Err(e) => search_err = Some(e),
                     }
                 }
                 // ② request_logs 一级（存量平面会话报文 + 历史目录）
-                if found.is_none() {
-                    for dir in list_subdirs_sorted_desc(&request_log_dir(workspace))
-                        .into_iter()
-                        .take(200)
-                    {
-                        if envelope_matches_round(&dir, round, roles, count) {
-                            found = Some(dir);
-                            break;
+                if found.is_none() && search_err.is_none() {
+                    match list_subdirs_sorted_desc(&request_log_dir(workspace)) {
+                        Ok(subs) => {
+                            for dir in subs.into_iter().take(200) {
+                                match envelope_matches_round(&dir, round, roles, count) {
+                                    Ok(true) => {
+                                        found = Some(dir);
+                                        break;
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        search_err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
                         }
+                        Err(e) => search_err = Some(e),
                     }
                 }
                 // ③ _no_session 二级（安全网：不可解析归属的报文）
-                if found.is_none() {
+                if found.is_none() && search_err.is_none() {
                     let ns = request_log_dir(workspace).join(NO_SESSION_DIR);
-                    for dir in list_subdirs_sorted_desc(&ns).into_iter().take(200) {
-                        if envelope_matches_round(&dir, round, roles, count) {
-                            found = Some(dir);
-                            break;
+                    match list_subdirs_sorted_desc(&ns) {
+                        Ok(subs) => {
+                            for dir in subs.into_iter().take(200) {
+                                match envelope_matches_round(&dir, round, roles, count) {
+                                    Ok(true) => {
+                                        found = Some(dir);
+                                        break;
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        search_err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
                         }
+                        Err(e) => search_err = Some(e),
                     }
                 }
-                found
+                if let Some(e) = search_err {
+                    return Err(e);
+                }
+                Ok(found)
             }
         };
+        let resolved_dir = resolved_dir?;
         let Some(dir) = resolved_dir else {
             return Ok(Some(serde_json::json!({
                 "ok": false,
@@ -2475,7 +2586,7 @@ impl LogsHandler {
                 "note": "在会话 llm/ 与 request_logs（含 _no_session 安全网）中都找不到匹配该轮次的原始请求目录（可显式传 request_id；注：raw envelope 依赖 logging.llm.save_raw=true——出厂默认 false 从不落盘 raw.json，开启前的旧轮次不会补录）",
             })));
         };
-        let Some(recorded) = read_round_envelope(&dir, round) else {
+        let Some(recorded) = read_round_envelope(&dir, round)? else {
             return Ok(Some(serde_json::json!({
                 "ok": false,
                 "verdict": "no_recording",
@@ -2768,8 +2879,13 @@ fn spill_retention_days() -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Build a top-level LlmRequestEntry summary from a request_logs/{ts}_{rand}/ dir.
-fn build_request_entry(dir: &Path, id: &str, ts: &str, is_aux: bool) -> serde_json::Value {
-    let files = sorted_files(dir);
+fn build_request_entry(
+    dir: &Path,
+    id: &str,
+    ts: &str,
+    is_aux: bool,
+) -> Result<serde_json::Value, String> {
+    let files = sorted_files(dir)?;
 
     let mut model = String::new();
     let mut total_duration_ms: u64 = 0;
@@ -2855,7 +2971,7 @@ fn build_request_entry(dir: &Path, id: &str, ts: &str, is_aux: bool) -> serde_js
         max_round
     };
 
-    serde_json::json!({
+    Ok(serde_json::json!({
         "id": id,
         "timestamp": ts,
         "model": model,
@@ -2865,7 +2981,7 @@ fn build_request_entry(dir: &Path, id: &str, ts: &str, is_aux: bool) -> serde_js
         "firstMessage": first_message,
         "isAux": is_aux,
         "iterations": [],
-    })
+    }))
 }
 
 /// Build a top-level ClusterTaskEntry summary from a cluster task dir.
@@ -2875,8 +2991,8 @@ fn build_cluster_task_entry(
     task_id: &str,
     ts_str: &str,
     local_node: &Option<String>,
-) -> serde_json::Value {
-    let files = sorted_files(dir);
+) -> Result<serde_json::Value, String> {
+    let files = sorted_files(dir)?;
 
     let mut first_message = String::new();
     let mut total_tool_calls: usize = 0;
@@ -2955,7 +3071,7 @@ fn build_cluster_task_entry(
         total_duration_ms
     };
 
-    serde_json::json!({
+    Ok(serde_json::json!({
         "id": task_id,
         "timestamp": ts_str,
         "duration_ms": duration_ms,
@@ -2966,7 +3082,7 @@ fn build_cluster_task_entry(
         "toolCallCount": total_tool_calls,
         "status": status,
         "iterations": [],
-    })
+    }))
 }
 
 /// Parse "**Duration**: 4.2s" → 4200 (ms).
@@ -3000,8 +3116,8 @@ struct IterationFiles {
 /// - The matching AI.Response.raw.json is the one with the same `round`.
 /// - All Local.md files between the iteration's AI.Request and the next iteration's
 ///   AI.Request attach to this iteration.
-fn parse_request_iterations(dir: &Path) -> serde_json::Value {
-    let files = sorted_files(dir);
+fn parse_request_iterations(dir: &Path) -> Result<serde_json::Value, String> {
+    let files = sorted_files(dir)?;
 
     // First pass: collect raw.json envelopes by file path so we know their round.
     let mut iterations: Vec<IterationFiles> = Vec::new();
@@ -3071,7 +3187,7 @@ fn parse_request_iterations(dir: &Path) -> serde_json::Value {
         .enumerate()
         .map(|(idx, group)| build_iteration_json(group, idx))
         .collect();
-    serde_json::Value::Array(result)
+    Ok(serde_json::Value::Array(result))
 }
 
 /// Read the `round` field from a raw.json envelope. Returns None on any IO/parse error.
@@ -3093,25 +3209,25 @@ fn envelope_matches_round(
     round: usize,
     roles: &[String],
     messages_count: usize,
-) -> bool {
-    let recorded = match read_round_envelope(dir, round) {
+) -> Result<bool, String> {
+    let recorded = match read_round_envelope(dir, round)? {
         Some(r) => r,
-        None => return false,
+        None => return Ok(false),
     };
     if recorded.len() != messages_count {
-        return false;
+        return Ok(false);
     }
-    recorded
+    Ok(recorded
         .iter()
         .zip(roles.iter())
-        .all(|(msg, role)| msg.get("role").and_then(|v| v.as_str()) == Some(role.as_str()))
+        .all(|(msg, role)| msg.get("role").and_then(|v| v.as_str()) == Some(role.as_str())))
 }
 
 /// read `body.messages` from the raw.json envelope in `dir` that
 /// carries the requested `round` (files are `{NN}.{TYPE}` pairs; only
 /// `AI.Request.raw.json` entries qualify). Returns None if no such file.
-fn read_round_envelope(dir: &Path, round: usize) -> Option<Vec<serde_json::Value>> {
-    for f in sorted_files(dir) {
+fn read_round_envelope(dir: &Path, round: usize) -> Result<Option<Vec<serde_json::Value>>, String> {
+    for f in sorted_files(dir)? {
         // 单个文件的异常（损坏/非 UTF8 名/被占用）只跳过该文件，不得把
         // 整个目录当成「无记录」（否则 replay_verify 误报 no_recording）。
         let Some(name) = f.file_name().and_then(|n| n.to_str()) else {
@@ -3129,12 +3245,12 @@ fn read_round_envelope(dir: &Path, round: usize) -> Option<Vec<serde_json::Value
         if envelope.get("round").and_then(|v| v.as_u64()) != Some(round as u64) {
             continue;
         }
-        return envelope
+        return Ok(envelope
             .pointer("/body/messages")
             .and_then(|m| m.as_array())
-            .cloned();
+            .cloned());
     }
-    None
+    Ok(None)
 }
 
 /// Build a single LlmIteration JSON from a grouped set of files.

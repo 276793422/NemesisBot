@@ -1201,11 +1201,21 @@ impl NodeExecutor for AgentNodeExecutor {
             .unwrap_or("workflow_agent")
             .to_string();
 
-        let max_turns = node
-            .config
-            .get("max_turns")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(5) as u32;
+        let max_turns = match node.config.get("max_turns").and_then(|v| v.as_u64()) {
+            None => 5u32,
+            Some(v) => match u32::try_from(v) {
+                Ok(n) => n,
+                Err(_) => {
+                    // BUG-20261227-067：先验域后收窄——裸 as u32 会把 2^32+k
+                    // 静默回绕成 k（轮次预算语义悄悄变成另一个合法值）。
+                    return Ok(failed_node_result(
+                        &node.id,
+                        started,
+                        &format!("agent node 'max_turns'={v} 超出 u32 域（裸 as u32 会静默回绕）"),
+                    ));
+                }
+            },
+        };
 
         // Optional model override (form exposes a "模型" field). The runner
         // is responsible for honoring it; GatewayAgentRunner currently logs

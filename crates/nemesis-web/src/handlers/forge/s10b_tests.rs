@@ -356,15 +356,15 @@ fn find_latest_file_prefers_most_recent_matching_ext() {
     std::fs::create_dir_all(d.join("subdir")).unwrap();
     std::fs::write(d.join("ignore.txt"), b"x").unwrap();
 
-    let latest = find_latest_file(&d, "md").expect("some md file");
+    let latest = find_latest_file(&d, "md").unwrap().expect("some md file");
     assert_eq!(latest["name"], serde_json::json!("new.md"));
     assert!(latest["modified"].as_str().is_some());
 
-    assert!(find_latest_file(&d, "xyz").is_none());
+    assert!(find_latest_file(&d, "xyz").unwrap().is_none());
     let missing = dir.path().join("missing");
-    assert!(find_latest_file(&missing, "md").is_none());
+    assert!(find_latest_file(&missing, "md").unwrap().is_none());
     // Path-level helper also skips non-file entries.
-    let p = find_latest_file_path(&d, "md").expect("path");
+    let p = find_latest_file_path(&d, "md").unwrap().expect("path");
     assert!(p.ends_with("new.md"));
 }
 
@@ -392,9 +392,22 @@ fn read_learning_cycles_walks_months_and_skips_noise() {
     std::fs::write(base.join("2026-06/b.txt"), "skip").unwrap();
     std::fs::write(base.join("loose.jsonl"), "{\"n\":9}").unwrap(); // skipped: not in month dir
 
-    let cycles = read_learning_cycles(&base);
+    let cycles = read_learning_cycles(&base).unwrap();
     assert_eq!(cycles.len(), 1);
     assert_eq!(cycles[0]["n"], serde_json::json!(1));
     let missing = dir.path().join("missing");
-    assert!(read_learning_cycles(&missing).is_empty());
+    assert!(read_learning_cycles(&missing).unwrap().is_empty());
+}
+
+// BUG-20261227-077：目录打开失败（非 NotFound）不再折叠为「无文件」。
+// NotFound → Ok(None) 由 missing-dir 锚（find_latest_file_prefers_…）
+// 覆盖；此处钉非 NotFound 臂 = Err。
+#[test]
+fn find_latest_file_path_notdir_is_loud() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = dir.path().join("plain-file");
+    std::fs::write(&fp, b"x").unwrap();
+    // 非 NotFound 打开失败 = Err（io::Error 文案平台相关，只钉 Err 存在）。
+    find_latest_file_path(&fp, "md").expect_err("not-a-dir must be loud");
+    find_latest_file(&fp, "md").expect_err("same contract through the Value helper");
 }

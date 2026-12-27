@@ -1,9 +1,11 @@
 //! roaming 契约宿主侧回归锁（BUG-20261125-023）。
 //!
-//! `identity_set` 的 `secret_key_hex` 来自 WSAPI `node.update_identity` 用户
-//! 输入，曾用裸 `format!` 拼 JSON——含 `"`/`\` 的输入破坏载荷（同文件
-//! trust_trust/trust_revoke/trust_unrevoke 三处都走 `json_arg`，唯一漏网）。
-//! 修复 = 提取 `identity_set_arg` 对称走转义；本文件钉死转义后的 wire 形态。
+//! `identity_set` 的 `secret_key_hex` 属外部输入面（设计意图由
+//! `node.update_identity` 供给；宿主实际零调用方——身份自产自销，
+//! BUG-20261227-062），曾用裸 `format!` 拼 JSON——含 `"`/`\` 的输入破坏
+//! 载荷（同文件 trust_trust/trust_revoke/trust_unrevoke 三处都走
+//! `json_arg`，唯一漏网）。修复 = 提取 `identity_set_arg` 对称走转义；
+//! 本文件钉死转义后的 wire 形态。
 
 use crate::roaming::identity_set_arg;
 

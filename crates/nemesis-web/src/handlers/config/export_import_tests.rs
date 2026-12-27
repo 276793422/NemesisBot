@@ -586,3 +586,42 @@ async fn import_missing_zip_errors_loud() {
         .unwrap_err();
     assert!(err.contains("zip not found"), "loud 报错: {err}");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261227-076 回归锁：导出清单条目错误 loud（备份完备性合同——读不到
+// ≠ 没有）。真 OS 条目中途 Err 无确定性注入手段（ReadDir 平台语义），锁走
+// 条目流注入代表形态 + 真目录 happy path。
+// ---------------------------------------------------------------------------
+
+struct InjectedEntryErr;
+
+impl Iterator for InjectedEntryErr {
+    type Item = std::io::Result<std::fs::DirEntry>;
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(Err(std::io::Error::other("注入条目失败")))
+    }
+}
+
+#[test]
+fn ws_config_names_entry_error_is_loud() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = super::ws_config_names_in(InjectedEntryErr, dir.path()).unwrap_err();
+    assert!(err.contains("导出清单不可信"), "err={err}");
+    assert!(err.contains("注入条目失败"), "err={err}");
+}
+
+#[test]
+fn ws_config_names_happy_filters_json_and_skips_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(cfg.join("a.json"), b"{}").unwrap();
+    std::fs::write(cfg.join("b.txt"), b"x").unwrap();
+    std::fs::write(cfg.join("c.json"), b"{}").unwrap();
+    // 目录名带 .json 后缀 → is_file 过滤掉，不进清单。
+    std::fs::create_dir_all(cfg.join("sub.json")).unwrap();
+    let rd = std::fs::read_dir(&cfg).unwrap();
+    let mut names = super::ws_config_names_in(rd, &cfg).unwrap();
+    names.sort();
+    assert_eq!(names, vec!["a.json".to_string(), "c.json".to_string()]);
+}

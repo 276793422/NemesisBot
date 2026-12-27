@@ -155,6 +155,8 @@ async fn fetch_replaces_downloaded_layer_with_etag() {
     assert!(r.updated);
     assert_eq!(r.entry_count, 120);
     assert_eq!(r.etag.as_deref(), Some(ETAG_V1));
+    // BUG-20261227-070：成功替换打 provenance 旗标（失败留痕旗标的复位臂）。
+    assert_eq!(store.meta().last_attempt_ok, Some(true));
 
     let p = store.lookup("test-model-a").unwrap();
     assert!((p.input_cost_per_million - 1.0).abs() < 1e-9);

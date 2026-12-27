@@ -303,6 +303,10 @@ pub async fn handle_api_usage_pricing(
             "fetchedAt": meta.fetched_at,
             "sourceUrl": meta.source_url,
             "entryCount": meta.entry_count,
+            // BUG-20261227-070 残留面闭合：失败留痕把 fetched_at/source_url
+            // 覆写为「尝试」语义，透出旗标让前端换诚实标签（None/true =
+            // provenance 语义，缺键的旧 meta 文件向前兼容）。
+            "lastAttemptOk": meta.last_attempt_ok,
             // 内置兜底表的编译期来源（快照 vs 构建期下载，含日期/条目数）。
             "embeddedSource": nemesis_data::embedded_source(),
         },
@@ -398,6 +402,7 @@ pub async fn handle_api_usage_pricing_import(
                     fetched_at: Some(chrono::Local::now().timestamp()),
                     source_url: Some("manual-import".to_string()),
                     entry_count,
+                    last_attempt_ok: Some(true), // BUG-20261227-070
                 },
             );
             match r {

@@ -484,7 +484,20 @@ impl ForgeHandler {
         // Reflection stats
         let reflections_dir = fd.join("reflections");
         let reflection_count = count_files_with_ext(&reflections_dir, "md");
-        let latest_report = find_latest_file(&reflections_dir, "md");
+        let latest_report = match find_latest_file(&reflections_dir, "md") {
+            Ok(v) => v,
+            Err(e) => {
+                // BUG-20261227-077：status 总览面 WARN 留痕 + 降级
+                // （read_registry_artifacts 同族纪律，BUG-20261114-026）
+                // ——不再静默伪装成「无报告」。
+                tracing::warn!(
+                    dir = %reflections_dir.display(),
+                    error = %e,
+                    "[forge] reflections 目录扫描失败，latest 按无报告展示"
+                );
+                None
+            }
+        };
 
         // Registry stats
         let registry_file = fd.join(nemesis_forge::MANUAL_REGISTRY_FILE);
@@ -500,7 +513,19 @@ impl ForgeHandler {
 
         // Learning cycle stats
         let learning_dir = fd.join("learning");
-        let cycles = read_learning_cycles(&learning_dir);
+        let cycles = match read_learning_cycles(&learning_dir) {
+            Ok(c) => c,
+            Err(e) => {
+                // BUG-20261227-077：status 总览面 WARN 留痕 + 降级
+                // （read_registry_artifacts 同族纪律，BUG-20261114-026）。
+                tracing::warn!(
+                    dir = %learning_dir.display(),
+                    error = %e,
+                    "[forge] learning 目录扫描失败，cycles 按空展示"
+                );
+                Vec::new()
+            }
+        };
         let last_cycle = cycles.last().cloned();
 
         Ok(Some(serde_json::json!({
@@ -583,7 +608,10 @@ impl ForgeHandler {
         let entries = std::fs::read_dir(&reflections_dir)
             .map_err(|e| format!("failed to read reflections dir: {}", e))?;
 
-        for entry in entries.flatten() {
+        // BUG-20261227-077：条目错误 loud（发现面合同——条目中途 Err
+        // 折叠成跳过 = 反思报告从清单无声消失）。
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("read reflections entry: {}", e))?;
             let path = entry.path();
             if !path.is_file() {
                 continue;
@@ -633,7 +661,10 @@ impl ForgeHandler {
             return Ok(Some(serde_json::json!({ "found": false, "content": "" })));
         }
 
-        match find_latest_file_path(&reflections_dir, "md") {
+        // BUG-20261227-077：目录扫描读失败 loud 上抛（同名命令面）。
+        let latest = find_latest_file_path(&reflections_dir, "md")
+            .map_err(|e| format!("failed to scan reflections dir: {}", e))?;
+        match latest {
             Some(path) => {
                 let content = std::fs::read_to_string(&path)
                     .map_err(|e| format!("failed to read report: {}", e))?;
@@ -657,7 +688,7 @@ impl ForgeHandler {
 impl ForgeHandler {
     fn cycles_list(&self, workspace: &str) -> Result<Option<serde_json::Value>, String> {
         let learning_dir = forge_dir(workspace).join("learning");
-        let cycles = read_learning_cycles(&learning_dir);
+        let cycles = read_learning_cycles(&learning_dir)?;
 
         let cycle_jsons: Vec<serde_json::Value> = cycles.into_iter().rev().take(100).collect();
 
@@ -675,10 +706,14 @@ impl ForgeHandler {
         // Also scan forge/skills/ directory for skill files
         let skills_dir = forge_dir(workspace).join("skills");
         let mut skill_files = Vec::new();
-        if skills_dir.exists()
-            && let Ok(entries) = std::fs::read_dir(&skills_dir)
-        {
-            for entry in entries.flatten() {
+        // BUG-20261227-077：目录打开/条目错误 loud（发现面合同——技能
+        // 目录读失败伪装成空 = 技能从注册表面无声消失）。目录不存在
+        // （forge 尚未产出 skills/）= 合法空集，保持不变。
+        if skills_dir.exists() {
+            let entries = std::fs::read_dir(&skills_dir)
+                .map_err(|e| format!("failed to read forge skills dir: {}", e))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("read forge skills entry: {}", e))?;
                 let path = entry.path();
                 if path.is_dir() {
                     let name = entry.file_name().to_string_lossy().to_string();
@@ -1323,38 +1358,54 @@ fn count_jsonl_in_subdirs(dir: &PathBuf) -> usize {
     count
 }
 
-fn find_latest_file(dir: &PathBuf, ext: &str) -> Option<serde_json::Value> {
-    let path = find_latest_file_path(dir, ext)?;
-    let name = path.file_name()?.to_string_lossy().to_string();
-    let modified = path.metadata().ok()?.modified().ok()?;
+fn find_latest_file(dir: &PathBuf, ext: &str) -> std::io::Result<Option<serde_json::Value>> {
+    // BUG-20261227-077：目录/条目读错误不再折叠为 None（「无文件」谎言）。
+    let Some(path) = find_latest_file_path(dir, ext)? else {
+        return Ok(None);
+    };
+    let name = match path.file_name().and_then(|n| n.to_str()) {
+        Some(n) => n.to_string(),
+        None => return Ok(None),
+    };
+    let Ok(meta) = path.metadata() else {
+        return Ok(None);
+    };
+    let Ok(modified) = meta.modified() else {
+        return Ok(None);
+    };
     let dt: chrono::DateTime<chrono::Local> = modified.into();
-    Some(serde_json::json!({
+    Ok(Some(serde_json::json!({
         "name": name,
         "modified": dt.to_rfc3339(),
-    }))
+    })))
 }
 
-fn find_latest_file_path(dir: &PathBuf, ext: &str) -> Option<PathBuf> {
-    if !dir.exists() {
-        return None;
-    }
+/// BUG-20261227-077：目录/条目读错误不再折叠为 None（=「无文件」谎言）。
+/// 返回 io::Result：NotFound（含目录缺席）→ Ok(None)（合法空集）；其余
+/// 打开/条目错误 → Err。单文件 stat 失败仍跳过（per-file stat 瞬态 ≠
+/// 目录 IO 失败）。
+fn find_latest_file_path(dir: &PathBuf, ext: &str) -> std::io::Result<Option<PathBuf>> {
+    let read = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let mut latest: Option<(PathBuf, std::time::SystemTime)> = None;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            if path.extension().map(|e| e == ext).unwrap_or(false)
-                && let Ok(meta) = path.metadata()
-                && let Ok(modified) = meta.modified()
-                && latest.as_ref().is_none_or(|(_, t)| modified > *t)
-            {
-                latest = Some((path, modified));
-            }
+    for entry in read {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path.extension().map(|e| e == ext).unwrap_or(false)
+            && let Ok(meta) = path.metadata()
+            && let Ok(modified) = meta.modified()
+            && latest.as_ref().is_none_or(|(_, t)| modified > *t)
+        {
+            latest = Some((path, modified));
         }
     }
-    latest.map(|(p, _)| p)
+    Ok(latest.map(|(p, _)| p))
 }
 
 fn read_registry_artifacts(path: &PathBuf) -> Vec<serde_json::Value> {
@@ -1387,49 +1438,72 @@ fn read_registry_artifacts(path: &PathBuf) -> Vec<serde_json::Value> {
     }
 }
 
-fn read_learning_cycles(dir: &PathBuf) -> Vec<serde_json::Value> {
-    if !dir.exists() {
-        return Vec::new();
-    }
+/// BUG-20261227-077：月目录/日文件条目错误 loud（学习循环清单合同——
+/// 读失败伪装空 = 学习循环从 Dashboard 无声消失）。目录缺席 = 合法空集；
+/// 单文件内容读失败仍跳过（既有 TOCTOU 容忍面）；行 JSON 解析失败仍跳过
+/// （载荷损坏 ≠ IO 失败）。
+fn read_learning_cycles(dir: &PathBuf) -> Result<Vec<serde_json::Value>, String> {
+    let read = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "read learning dir {}: {}（只有目录不存在才容忍为空）",
+                dir.display(),
+                e
+            ));
+        }
+    };
     let mut results = Vec::new();
-    if let Ok(month_entries) = std::fs::read_dir(dir) {
-        // 月目录按名排序：read_dir 顺序是平台实现细节（NTFS 字典序
-        // vs ext4 哈希序），无序基上「取尾/倒序截尾」=任意子集。升序迭代
-        // 保持本函数「旧→新」返回契约（消费方 `cycles.last()` 取最新、
-        // `.rev().take(100)` 取最新 100）。
-        let mut months: Vec<_> = month_entries.flatten().collect();
-        months.sort_by_key(|e| e.file_name());
-        for month_entry in months {
-            if !month_entry.path().is_dir() {
+    // 月目录按名排序：read_dir 顺序是平台实现细节（NTFS 字典序
+    // vs ext4 哈希序），无序基上「取尾/倒序截尾」=任意子集。升序迭代
+    // 保持本函数「旧→新」返回契约（消费方 `cycles.last()` 取最新、
+    // `.rev().take(100)` 取最新 100）。
+    let mut months: Vec<_> = read
+        .map(|e| e.map_err(|e| format!("read learning entry in {}: {}", dir.display(), e)))
+        .collect::<Result<Vec<_>, String>>()?;
+    months.sort_by_key(|e| e.file_name());
+    for month_entry in months {
+        if !month_entry.path().is_dir() {
+            continue;
+        }
+        let month_path = month_entry.path();
+        let file_read = std::fs::read_dir(&month_path)
+            .map_err(|e| format!("read learning month {}: {}", month_path.display(), e))?;
+        // 同批日文件同样升序（老日→新日）。
+        let mut files: Vec<_> = file_read
+            .map(|e| {
+                e.map_err(|e| {
+                    format!(
+                        "read learning file entry in {}: {}",
+                        month_path.display(),
+                        e
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        files.sort_by_key(|e| e.file_name());
+        for file_entry in files {
+            let name = file_entry.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".jsonl") {
                 continue;
             }
-            if let Ok(file_entries) = std::fs::read_dir(month_entry.path()) {
-                // 同批日文件同样升序（老日→新日）。
-                let mut files: Vec<_> = file_entries.flatten().collect();
-                files.sort_by_key(|e| e.file_name());
-                for file_entry in files {
-                    let name = file_entry.file_name().to_string_lossy().to_string();
-                    if !name.ends_with(".jsonl") {
-                        continue;
-                    }
-                    let content = match std::fs::read_to_string(file_entry.path()) {
-                        Ok(c) => c,
-                        Err(_) => continue,
-                    };
-                    for line in content.lines() {
-                        let line = line.trim();
-                        if line.is_empty() {
-                            continue;
-                        }
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                            results.push(v);
-                        }
-                    }
+            let content = match std::fs::read_to_string(file_entry.path()) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+            for line in content.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+                    results.push(v);
                 }
             }
         }
     }
-    results
+    Ok(results)
 }
 
 // (, quality-hardening goal 冲刺 web): narrow arms not

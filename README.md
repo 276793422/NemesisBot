@@ -8,7 +8,7 @@
 [![Rust Version](https://img.shields.io/badge/Rust-1.95.0-000000?logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS%20%7C%20Android-lightgrey)](https://github.com/276793422/NemesisBot)
 
-**NemesisBot** 是天庭架构的参考实现：安全第一的 AI 智能管家、多入口编码代理与数字人力协同平台。57 个核心 crate、26 种通讯通道、30,000+ 测试用例，支持 Windows / Linux / macOS / Android 四平台。
+**NemesisBot** 是天庭架构的参考实现：安全第一的 AI 智能管家、多入口编码代理与数字人力协同平台。57 个核心 crate、27 种通讯通道、30,000+ 测试用例，支持 Windows / Linux / macOS / Android 四平台。
 
 </div>
 
@@ -40,7 +40,7 @@ LangChain / LangGraph / Deep Agents / LangSmith 等通用框架覆盖了图编�
 ## 为什么自研内核
 
 - **安全是一等公民，不是中间件。** 8+1 层纵深从第一天长在工具派发路径上：8 层管线前置拦截 → 沙盒物理兜底 → 审批 / 急停 / Merkle 防篡改审计链。对话、工作流、headless、ACP 编辑器、集群 worker 全部执行入口同源生效，没有"旁路模式"。
-- **单二进制 + 内存安全。** Rust 无 GC、无数据竞争；四平台交叉编译；`iotsmall` profile 编译期裁剪出约 10MB 产物——同一套代码从桌面管家覆盖到 IoT 设备。
+- **单二进制 + 内存安全。** Rust 无 GC、无数据竞争；四平台交叉编译；`iotsmall` profile 编译期裁剪出约 16.6MB 产物（2026-12-17 minimal-iot 集实测）——同一套代码从桌面管家覆盖到 IoT 设备。
 - **数字人力是数据模型，不是提示词。** 职能、能力档位、专家配置、验收条件、mandate 授权都是 typed 数据结构与硬条件匹配；选人、放行、验收不依赖模型自觉。
 - **交付闭环到"可验收"。** 锚点双检先客观实核再语义评审、多检查员全票通过制（一票否决；分裂票走判据修订阶梯，不转人工）、证据不足不自动判成功——"模型说完成"不等于"完成"。
 - **质量基线可复现。** 每项基准附复现命令（见下表），防倒退门禁挂 CI——口号不必信，命令可以跑。
@@ -53,12 +53,12 @@ LangChain / LangGraph / Deep Agents / LangSmith 等通用框架覆盖了图编�
 |--------|------|----------|
 | 测试用例 | 32,000+ | `cargo test --workspace` |
 | 行覆盖率（全 workspace lib） | 86.01%（CI 地板 84% 防倒退） | `cargo llvm-cov --workspace --lib --summary-only` |
-| CLI 集成断言 | 702 断言 / 22+ 命令 | `cargo run -p integration-test` |
+| CLI 集成断言 | 709 断言 / 25 套件面（2026-12-12 实测） | `cargo run -p integration-test` |
 | 集群端到端 | 六段合计 76 场景全绿（T1-T49 + U 系列 + 连接器/监控/VM/迁移/WAN 族） | `cargo run -p cluster-uat` |
-| 自建任务基准 | agent-bench 25 场景 + baseline 防倒退门禁 | `agent-bench --compare test-tools/agent-bench/baseline.json` |
+| 自建任务基准 | agent-bench 29 场景 + baseline 防倒退门禁 | `agent-bench --compare test-tools/agent-bench/baseline.json` |
 | 架构依赖矩阵 | 7 条分层规则，CI 强制 | `cargo test -p arch-gate` |
-| 内联测试纪律 | 2,682 文件 0 违规 | `bash scripts/check-inline-tests.sh` |
-| 生产 / 测试行数比 | 152%（541.7K 生产 / 824.0K 测试） | `bash scripts/test-ratio.sh` |
+| 内联测试纪律 | 3,349 文件 0 违规（2026-12-27 实测） | `bash scripts/check-inline-tests.sh` |
+| 生产 / 测试行数比 | 146%（742.0K 生产行 / 1,083.1K 测试行，2026-12-27 实测） | `bash scripts/test-ratio.sh` |
 
 完整口径与实测记录见 [docs/INFO/2026-11-16_公开基准.md](docs/INFO/2026-11-16_公开基准.md)。
 
@@ -78,7 +78,7 @@ LangChain / LangGraph / Deep Agents / LangSmith 等通用框架覆盖了图编�
 - **看板与自动化**：任务拆解 → 派发 → 执行 → 验收全自动流转，带预算保险丝、转人工停车场与审计回滚；任务档案一键导出。
 - **连接器**：AI 原生行动代理的数据面（connector_find / connector_invoke）+ 独占接管治理 + 纸面账本回执。
 - **自学习（Forge）**：技能行为回归网、用户习惯画像、失败重放、受限微优化；持久化记忆（含 ONNX 本地嵌入）。
-- **编译期裁剪**：所有子系统均为可选 cargo feature，menuconfig 风格 TUI 配置，Vue 前端同步裁剪；`iotsmall` profile 产物约 10MB（IoT / 低资源场景）。
+- **编译期裁剪**：所有子系统均为可选 cargo feature，menuconfig 风格 TUI 配置，Vue 前端同步裁剪；`iotsmall` profile 产物约 16.6MB（2026-12-17 minimal-iot 集实测，IoT / 低资源场景）。
 
 ---
 
@@ -134,12 +134,12 @@ NemesisBot_Rust/
 │   ├── nemesis-ziwei*/              # 紫微系统（门面 / profile / 分析引擎）
 │   ├── nemesis-board/               # 看板（issue 数据模型 + SQLite）
 │   ├── nemesis-connectors/          # 行动代理连接器
-│   ├── nemesis-web/                 # Web API + WebSocket + SSE（75 个 Handler 模块）
+│   ├── nemesis-web/                 # Web API + WebSocket + SSE（76 个 Handler 模块）
 │   ├── nemesis-channels/            # 26 种通讯通道
 │   ├── nemesis-loop/                # 自配速 durable loop（agent 跨重启自驱）
 │   ├── nemesis-events/              # 事件驱动唤醒（文件系统变化按规则唤醒会话）
 │   └── ...                          # 完整清单见 Cargo.toml
-├── plugins/                         # 运行时插件（plugin-ui / plugin-wasm / plugin-roaming / plugin-vm / plugin-onnx / plugin-eval-monitor / plugin-mail 等 10 个插件目录）
+├── plugins/                         # 运行时插件（plugin-ui / plugin-wasm / plugin-roaming / plugin-vm / plugin-onnx / plugin-eval-monitor / plugin-mail 等 14 个插件目录）
 ├── nemesisbot/                      # 主程序入口（51 个 CLI 子命令）
 ├── web/                             # Vue 3 Dashboard 前端
 ├── test-tools/                      # 42 个测试工具（TestAIServer / integration-test / cluster-uat / agent-bench 等）
@@ -153,7 +153,7 @@ NemesisBot_Rust/
 cargo test --workspace               # 全部单元测试
 cargo run -p integration-test        # CLI 集成测试（709 断言）
 cargo run -p cluster-uat             # 集群 UAT（T1-T49 + U 系列，双节点端到端）
-cargo build --release -p agent-bench && ./target/release/agent-bench.exe   # 自建基准 30 场景 + 红队/行为双安全套件
+cargo build --release -p agent-bench && ./target/release/agent-bench.exe   # 自建基准 29 场景 + 红队/行为双安全套件
 ```
 
 质量基准（每项附复现命令）见 [docs/INFO/2026-11-16_公开基准.md](docs/INFO/2026-11-16_公开基准.md)。

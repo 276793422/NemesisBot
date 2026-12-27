@@ -135,13 +135,9 @@ pub fn build_agent_loop(
         } else {
             Some(system_prompt)
         },
-        max_turns: if cfg.agents.defaults.max_tool_iterations <= 0 {
-            // 0 (or negative) = unlimited opt-in. The run-loop treats
-            // max_turns == 0 as "no cap"; see AgentLoop process_message.
-            0
-        } else {
-            cfg.agents.defaults.max_tool_iterations as u32
-        },
+        max_turns: crate::agent_factory::max_turns_from_config(
+            cfg.agents.defaults.max_tool_iterations,
+        ),
         system_prompt_split: Some(prompt_split),
         tools: Vec::new(),
         tool_fence_profession: None,
@@ -691,14 +687,52 @@ pub fn build_agent_loop(
         persistent_route.as_ref(),
     );
 
-    // Stash the memory executor so the gateway can attach an approval gate
-    // post-construction (agent memory_store/forget require interactive
-    // approval, never bypassed by YOLO/auto).
+    // Stash the memory executor so the entry layer can attach an approval gate
+    // (agent memory_store/forget require interactive approval, never bypassed
+    // by YOLO/auto).
     #[cfg(feature = "memory")]
     {
         if let Some(ref exec) = tool_config.memory_executor {
             agent_loop.set_memory_executor(exec.clone());
         }
+    }
+
+    // memory 审批闸收口（BUG-20261227-065）：本工厂是 gateway 主 loop /
+    // run headless / ACP session 三入口的单一装配点——闸此前只在 gateway
+    // runtime（adapter 版覆盖）/ 项目 loop（spec.rs）/ 集群 worker
+    // （cluster.rs）三处挂，run/acp 装配了 memory 工具却无闸，headless
+    // 恰是「无人在场」形态：memory_store/forget 零审批直写（真机 RED
+    // 实证：run + memory.enabled → tool_end ok:true 落库）。与 spec.rs /
+    // cluster.rs 同源挂 from_slot（延迟解析，构建期槽空合法）：run 槽恒空
+    // = deny fail-closed；ACP wire_approval_bridge 预填 AcpApprovalManager
+    // = 编辑器 permission 请求；gateway runtime 审批装配随后以 adapter 版
+    // 覆盖（set_approval_gate 幂等替换），网关行为不变。
+    #[cfg(all(feature = "memory", feature = "security"))]
+    if shared.security_plugin.is_some() && shared.memory_manager.is_some() {
+        agent_loop.set_memory_approval_gate(Arc::new(
+            crate::commands::gateway::GatewayMemoryGate::from_slot(shared.approval_slot.clone()),
+        ));
+    }
+
+    // skills install 装前审批门收口（BUG-20261227-066）：填槽唯一位点此前在
+    // gateway.rs（init_agent 之后 LateWebSkillsGate 覆写），headless 三形态
+    // （run / ACP / mcp-serve）槽恒空 → installer 落 AlwaysAllowGate 自动批准
+    // ——同族「无审批面」各面 fail-closed（LateWebSkillsGate 未 bind /
+    // skill_manage 无 manager / memory 闸 BUG-20261227-065），唯工具面
+    // headless fail-open：远程内容零人工裁决直入 skills/（重启即被 loader
+    // 加载）。工厂挂槽适配版（from_slot 延迟解析，构建期槽空合法）：run 槽
+    // 恒空 = deny fail-closed + WARN（诚实指向 CLI skills install --yes）；
+    // ACP approval_slot 已预填 = 审批卡路由编辑器 permission；gateway 主流程
+    // 在 init_agent 之后以 LateWebSkillsGate 覆写同槽（晚填可见），网关行为
+    // 不变。`skills.install_approval=false` 显式关卡：工厂跳过（槽空 =
+    // installer 缺省 AlwaysAllow，关卡全形态生效）。
+    #[cfg(feature = "security")]
+    if shared.security_plugin.is_some() && cfg.skills.as_ref().is_none_or(|s| s.install_approval) {
+        *shared.skills_install_gate_slot.write() = Some(
+            crate::commands::gateway::GatewaySkillsInstallGate::from_slot(
+                shared.approval_slot.clone(),
+            ),
+        );
     }
 
     // .1 (sixth batch): wire the auto-inject channel — the memory manager

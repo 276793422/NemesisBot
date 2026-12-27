@@ -547,3 +547,57 @@ fn policy_sync_hook_receives_points() {
         "策略事件字段透传: {seen:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261227-076 回归锁：发现面条目/目录级 IO 失败 loud（读不到 ≠ 没有；
+// NotFound = 未装插件的合法空态）。与 nemesis-webchat load_adapters 同族。
+// ---------------------------------------------------------------------------
+
+struct InjectedEntryErr;
+
+impl Iterator for InjectedEntryErr {
+    type Item = std::io::Result<std::fs::DirEntry>;
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(Err(std::io::Error::other("注入条目失败")))
+    }
+}
+
+#[test]
+fn plugin_dirs_entry_error_is_loud() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = super::plugin_dirs_in(InjectedEntryErr, dir.path()).unwrap_err();
+    assert!(err.contains("列插件目录"), "err={err}");
+    assert!(err.contains("注入条目失败"), "err={err}");
+}
+
+#[test]
+fn discovered_plugin_dirs_notfound_empty_and_notdir_loud() {
+    let dir = tempfile::tempdir().unwrap();
+    // NotFound = 合法空态（未装任何插件）。
+    let empty = super::discovered_plugin_dirs(&dir.path().join("absent")).unwrap();
+    assert!(empty.is_empty());
+    // 非 NotFound（路径是文件）= loud。
+    let file_path = dir.path().join("plain");
+    std::fs::write(&file_path, b"x").unwrap();
+    let err = super::discovered_plugin_dirs(&file_path).unwrap_err();
+    assert!(err.contains("只有目录不存在才容忍为空"), "err={err}");
+}
+
+#[test]
+fn discovered_plugin_dirs_filters_plugin_toml_and_sorts() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["beta", "alpha"] {
+        let p = dir.path().join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("plugin.toml"), b"[plugin]").unwrap();
+    }
+    // 无 plugin.toml 的子目录不进清单。
+    let bare = dir.path().join("no-manifest");
+    std::fs::create_dir_all(&bare).unwrap();
+    let got = super::discovered_plugin_dirs(dir.path()).unwrap();
+    let names: Vec<String> = got
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(names, vec!["alpha".to_string(), "beta".to_string()]);
+}

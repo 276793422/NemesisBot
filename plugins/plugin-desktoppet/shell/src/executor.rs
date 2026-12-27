@@ -153,6 +153,18 @@ pub fn run_capability_check(exe: &Path, timeout: Duration) -> Precheck {
         Ok(child) => child,
         Err(e) => return Precheck::Unavailable(format!("预检拉起失败：{e}")),
     };
+    // BUG-20261227-078（BUG-20261221-035 同族）：spawn 后立刻并行 drain stdout；
+    // 轮询 try_wait 全程不读管道时，输出超管道缓冲区即子进程阻塞在写、永不
+    // 退出 → deadline 误判「无响应」杀掉能力齐全的执行体。
+    let stdout_pipe = child.stdout.take();
+    let stdout_drain = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -161,6 +173,8 @@ pub fn run_capability_check(exe: &Path, timeout: Duration) -> Precheck {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // kill 后管道 EOF，drain 线程收敛；join 回收（不 detach）。
+                    let _ = stdout_drain.join();
                     return Precheck::Incompatible(
                         "执行体对 --pet-check 无响应（可能是不支持托管形态的旧版本）".into(),
                     );
@@ -170,18 +184,17 @@ pub fn run_capability_check(exe: &Path, timeout: Duration) -> Precheck {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_drain.join();
                 return Precheck::Unavailable(format!("预检进程状态读取失败：{e}"));
             }
         }
     }
-    match child.wait_with_output() {
-        Ok(out) => match parse_capability_line(&String::from_utf8_lossy(&out.stdout)) {
-            Some(_) => Precheck::Capable,
-            None => Precheck::Incompatible(
-                "执行体对 --pet-check 的输出里没有能力声明（需要支持 pet 形态的版本）".into(),
-            ),
-        },
-        Err(e) => Precheck::Unavailable(format!("预检输出读取失败：{e}")),
+    let stdout_bytes = stdout_drain.join().unwrap_or_default();
+    match parse_capability_line(&String::from_utf8_lossy(&stdout_bytes)) {
+        Some(_) => Precheck::Capable,
+        None => Precheck::Incompatible(
+            "执行体对 --pet-check 的输出里没有能力声明（需要支持 pet 形态的版本）".into(),
+        ),
     }
 }
 

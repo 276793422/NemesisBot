@@ -44,7 +44,7 @@ fn scan_backfills_parent_parent_title_and_turn() {
         Some(r#"{"title":"子会话","parent":"agent:main:session:p1","forked_at_turn":3}"#),
     );
 
-    let sessions = scan_session_logs(ws.path().to_str().unwrap());
+    let sessions = scan_session_logs(ws.path().to_str().unwrap()).unwrap();
     let fork = sessions
         .iter()
         .find(|s| s["id"] == "agent_main_session_p1__fork")
@@ -79,7 +79,7 @@ fn scan_legacy_meta_and_missing_parent_degrade_cleanly() {
         Some(r#"{"parent":"agent:main:session:gone","forked_at_turn":2}"#),
     );
 
-    let sessions = scan_session_logs(ws.path().to_str().unwrap());
+    let sessions = scan_session_logs(ws.path().to_str().unwrap()).unwrap();
     let old = sessions
         .iter()
         .find(|s| s["id"] == "agent_main_session_old")

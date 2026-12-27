@@ -260,25 +260,59 @@ fn run_cmd_timeout(program: &str, args: &[&str], timeout: Duration) -> Result<Ou
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn().map_err(|e| format!("spawn {program}: {e}"))?;
+    // BUG-20261227-078（BUG-20261221-035 同族）：spawn 后立刻并行 drain 两管道；
+    // 轮询 try_wait 全程不读管道时，输出超管道缓冲区即子进程阻塞在写 → 假超时。
+    // post-exit 也不再走 wait_with_output 的无界 EOF 读（孙进程继承管道挂死族），
+    // 改 drain 线程收敛后手工组装 Output。
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_drain = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_drain = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| format!("wait {program}: {e}"));
-            }
+            Ok(Some(s)) => break s,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // kill 后管道 EOF，drain 线程收敛；join 回收（不 detach）。
+                    let _ = stdout_drain.join();
+                    let _ = stderr_drain.join();
                     return Err(format!("{program} 超时（{:?}）", timeout));
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(e) => return Err(format!("wait {program}: {e}")),
+            Err(e) => {
+                // wait Err：句柄状态不明，kill 兜底收敛 EOF 后回收 drain
+                // （原形态直接上抛 = 子进程 + drain 线程双泄漏）。
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_drain.join();
+                let _ = stderr_drain.join();
+                return Err(format!("wait {program}: {e}"));
+            }
         }
-    }
+    };
+    Ok(Output {
+        status,
+        stdout: stdout_drain.join().unwrap_or_default(),
+        stderr: stderr_drain.join().unwrap_or_default(),
+    })
 }
 
 fn output_text(out: &Output) -> String {

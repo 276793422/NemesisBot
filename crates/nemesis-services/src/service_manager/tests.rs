@@ -742,3 +742,31 @@ async fn test_wait_for_shutdown_with_desktop_broadcast_trigger() {
 
     mgr.wait_for_shutdown_with_desktop(rx).await;
 }
+
+// BUG-20261227-061 回归锁：SIGTERM（Unix）必须触发优雅停机等待面。
+// 结构：probe 流先注册（进程级 SIGTERM 处置从默认硬杀翻转为捕获，后续
+// kill -TERM 对测试进程自身不再致命）→ killer 延迟 0.3s 自注 SIGTERM
+//（给 wait_for_shutdown 内部的注册留确定性窗口）→ wait_for_shutdown 必须在
+// SIGTERM 臂 5s 内现身。超时 = SIGTERM 臂断档回归 RED。
+#[cfg(unix)]
+#[tokio::test]
+async fn test_sigterm_resolves_wait_for_shutdown() {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let probe = signal(SignalKind::terminate()).expect("register probe SIGTERM stream");
+
+    let pid = std::process::id();
+    let mut killer = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("sleep 0.3; kill -TERM {pid}"))
+        .spawn()
+        .expect("spawn self-kill sh");
+
+    let mgr = ServiceManager::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), mgr.wait_for_shutdown())
+        .await
+        .expect("wait_for_shutdown must resolve on SIGTERM (BUG-20261227-061)");
+
+    let _ = killer.wait();
+    drop(probe);
+}

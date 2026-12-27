@@ -622,6 +622,23 @@ impl ForgeProviderBridge {
     }
 }
 
+/// forge 杂务链 max_tokens 归一（BUG-20261227-075）：caller 侧
+/// `budget_tokens` 是 u32 配置（`forge.learn.budget_tokens` /
+/// `forge.llm_budget_tokens` 等），显式写 0 会经 `Some(0 as i64)` 原样
+/// 下行 → wire `max_tokens: 0`（anthropic lane `unwrap_or(4096)` 只兜
+/// None，Some(0) 照发）→ 端点 400（max_tokens ≥ 1），learn/评审/草稿/
+/// judge 链全断。归一对齐全仓 max_tokens resolver 家族惯例
+/// （`resolve_max_output_tokens` / `resolve_agents_default_max_tokens` /
+/// env overlay 均 `.filter(|v| *v > 0)`；plugin wasm 桥同值显式
+/// `max_tokens == 0 → Err`）：≤0 = 未设 → None → provider lane 默认
+/// （anthropic 4096 / openai-compat 缺省不透传）。本桥是 forge
+/// `LLMCaller` 单一漏斗体——learn dialogue / skill gate / reflector /
+/// judge / profile 全经此，未来入口自动继承。
+#[cfg(feature = "forge")]
+fn normalize_caller_max_tokens(max_tokens: Option<i64>) -> Option<i64> {
+    max_tokens.filter(|t| *t > 0)
+}
+
 #[cfg(feature = "forge")]
 #[async_trait::async_trait]
 impl nemesis_forge::reflector_llm::LLMCaller for ForgeProviderBridge {
@@ -654,7 +671,9 @@ impl nemesis_forge::reflector_llm::LLMCaller for ForgeProviderBridge {
 
         let options = nemesis_providers::types::ChatOptions {
             temperature: Some(0.7),
-            max_tokens,
+            // BUG-20261227-075：≤0 归一 None（漏斗体单点，见
+            // normalize_caller_max_tokens 文档）。
+            max_tokens: normalize_caller_max_tokens(max_tokens),
             top_p: None,
             stop: None,
             // 显式禁思考（aux 杂务三层治理）：forge 草稿/评审/

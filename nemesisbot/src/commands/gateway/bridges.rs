@@ -125,6 +125,100 @@ impl nemesis_memory::memory_tools::MemoryApprovalGate for GatewayMemoryGate {
     }
 }
 
+/// skills install 装前审批门（槽适配版）——BUG-20261227-066。
+///
+/// 工厂默认闸：build_agent_loop 挂进 SharedResources.skills_install_gate_slot
+/// （`skills.install_approval` 显式 false 时工厂不挂——槽空 = installer 缺省
+/// AlwaysAllowGate，显式关卡全形态生效）。gateway 主流程在 init_agent 之后以
+/// LateWebSkillsGate 覆写同一槽（先建槽后填，晚填可见），网关审批卡行为不变；
+/// headless（run / ACP / mcp-serve）无 gateway 覆写，本闸留场。
+///
+/// 旧装配缺口：填槽唯一位点在 gateway.rs，headless 槽恒空 → installer 落
+/// AlwaysAllowGate **自动批准**——同族「无审批面」条件在其余各面全部
+/// fail-closed（LateWebSkillsGate 未 bind = deny / skill_manage require_approval
+/// 无 manager = 拒写 / memory 闸 BUG-20261227-065 槽空 = deny），唯工具面
+/// headless fail-open：远程内容零人工裁决直入 skills/（重启即被 loader 加载）。
+/// decide 时点读 approval_slot（from_slot 延迟解析，构建期槽空合法）：槽空 =
+/// deny fail-closed + WARN（诚实指向 CLI 替代路径）；槽有 manager（ACP
+/// wire_approval_bridge 预填 AcpApprovalManager）= 审批卡路由编辑器
+/// permission。与 LateWebSkillsGate 同判：安装类不设 auto-approve /「总是
+/// 允许」臂（复查 #12——每次安装保持人工裁决，unattended auto-approve 不适用）。
+#[cfg(feature = "security")]
+pub(crate) struct GatewaySkillsInstallGate {
+    approval_slot: nemesis_agent::loop_tools::ApprovalManagerSlot,
+    timeout_secs: u64,
+}
+
+#[cfg(feature = "security")]
+impl GatewaySkillsInstallGate {
+    /// 槽版（延迟解析）：decide 时点才读 approval_slot。
+    pub(crate) fn from_slot(
+        approval_slot: nemesis_agent::loop_tools::ApprovalManagerSlot,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            approval_slot,
+            timeout_secs: 300,
+        })
+    }
+}
+
+#[cfg(feature = "security")]
+#[async_trait::async_trait]
+impl nemesis_skills::install_gate::InstallGate for GatewaySkillsInstallGate {
+    async fn decide(
+        &self,
+        plan: &nemesis_skills::install_gate::InstallPlan,
+    ) -> nemesis_skills::install_gate::InstallDecision {
+        use nemesis_skills::install_gate::InstallDecision;
+        let am = match self.approval_slot.read().clone() {
+            Some(a) => a,
+            None => {
+                tracing::warn!(
+                    "[SkillsGate] install denied: approval manager 槽为空（审批装配缺席？headless 形态请用 CLI `nemesisbot skills install --yes`）"
+                );
+                return InstallDecision::Deny {
+                    reason: "技能安装审批门未装配（headless 运行态无审批面）：运行期安装不可用；\
+                             可改用 CLI `nemesisbot skills install --yes`（磁盘形态，重启后生效）"
+                        .to_string(),
+                };
+            }
+        };
+        let plan = plan.clone();
+        let timeout_secs = self.timeout_secs;
+        let wait = tokio::task::spawn_blocking(move || {
+            let request_id = format!("skills-install-{}", uuid::Uuid::new_v4());
+            am.request_approval_sync(
+                &request_id,
+                "skills.install",
+                &plan.source,
+                "HIGH",
+                &plan.summary(),
+                timeout_secs,
+            )
+        })
+        .await;
+        match wait {
+            Ok(Ok(verdict)) if verdict.approved => InstallDecision::Approve,
+            Ok(Ok(verdict)) => InstallDecision::Deny {
+                reason: verdict
+                    .note
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| "用户拒绝了安装".to_string()),
+            },
+            Ok(Err(e)) => InstallDecision::Deny {
+                reason: format!("审批请求失败: {e}"),
+            },
+            Err(e) => InstallDecision::Deny {
+                reason: format!("审批任务失败: {e}"),
+            },
+        }
+    }
+
+    fn name(&self) -> &str {
+        "slot-approval"
+    }
+}
+
 /// LLM safety judge (guardian) backed by a gateway-owned LLM provider. One
 /// stateless `chat()` call per audit — 独立提示词点，绝不进 agent 流程（无
 /// session、无历史、无工具）。请求构造 = 固定审计宪法 system prompt（编译期

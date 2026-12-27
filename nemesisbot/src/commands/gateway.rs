@@ -81,6 +81,8 @@ pub(crate) use self::bridges::GatewayAgentRunner;
 pub(crate) use self::bridges::GatewayLlmJudge;
 #[cfg(all(feature = "memory", feature = "security"))]
 pub(crate) use self::bridges::GatewayMemoryGate;
+#[cfg(feature = "security")]
+pub(crate) use self::bridges::GatewaySkillsInstallGate;
 // W5 #50 批 2（2026-12-06）类目化：出侧语义审查器装配单一归宿
 //（attach_output_reviewer，五入口工厂同源调用）；GatewayOutputReviewer
 // 结构体不再跨模块构造（只在 bridges 内），re-export 摘除。

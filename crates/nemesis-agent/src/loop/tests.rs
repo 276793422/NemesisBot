@@ -2832,12 +2832,40 @@ fn test_handle_command_show_agents_empty() {
 
 #[test]
 fn test_handle_command_switch_model() {
+    // BUG-20261227-071：/switch 整臂诚实停用（原形态打印 "Model switch
+    // requested" 但零状态变更=假成功）。回执必须含停用标记，且
+    // active_model 不得被改动（反假成功状态锚）。
     let agent_loop = AgentLoop::new(Box::new(MockLlmProvider::new(vec![])), test_config());
+    let before = agent_loop.handle_command("/show model").unwrap();
     let result = agent_loop.handle_command("/switch model to gpt-5");
     assert!(result.is_some());
     let content = result.unwrap();
-    assert!(content.contains("test-model"));
-    assert!(content.contains("gpt-5") || content.contains("Model switch"));
+    assert!(
+        content.contains("⛔"),
+        "must be an honest refusal: {content}"
+    );
+    assert!(
+        content.contains("已停用"),
+        "must be an honest refusal: {content}"
+    );
+    let after = agent_loop.handle_command("/show model").unwrap();
+    assert_eq!(before, after, "active_model must not change");
+    assert!(!content.contains("requested"), "no fake ack: {content}");
+}
+
+#[test]
+fn test_handle_command_switch_channel() {
+    // BUG-20261227-071：channel 臂同批诚实停用（原 "Target channel
+    // switched to: X" 为假成功——无任何路由状态可切）。
+    let agent_loop = AgentLoop::new(Box::new(MockLlmProvider::new(vec![])), test_config());
+    let result = agent_loop.handle_command("/switch channel to discord");
+    assert!(result.is_some());
+    let content = result.unwrap();
+    assert!(
+        content.contains("已停用"),
+        "must be an honest refusal: {content}"
+    );
+    assert!(!content.contains("switched to"), "no fake ack: {content}");
 }
 
 #[test]
@@ -4108,15 +4136,7 @@ fn test_handle_command_switch_usage() {
     let agent_loop = AgentLoop::new(Box::new(MockLlmProvider::new(vec![])), test_config());
     let result = agent_loop.handle_command("/switch model");
     assert!(result.is_some());
-    assert!(result.unwrap().contains("Usage"));
-}
-
-#[test]
-fn test_handle_command_switch_channel() {
-    let agent_loop = AgentLoop::new(Box::new(MockLlmProvider::new(vec![])), test_config());
-    let result = agent_loop.handle_command("/switch channel to discord");
-    assert!(result.is_some());
-    assert!(result.unwrap().contains("discord"));
+    assert!(result.unwrap().contains("已停用")); // BUG-20261227-071
 }
 
 #[test]
@@ -4124,7 +4144,7 @@ fn test_handle_command_switch_unknown_target() {
     let agent_loop = AgentLoop::new(Box::new(MockLlmProvider::new(vec![])), test_config());
     let result = agent_loop.handle_command("/switch foo to bar");
     assert!(result.is_some());
-    assert!(result.unwrap().contains("Unknown switch target"));
+    assert!(result.unwrap().contains("已停用")); // BUG-20261227-071
 }
 
 #[test]
@@ -5678,7 +5698,7 @@ fn test_handle_command_switch_wrong_format() {
     let agent_loop = AgentLoop::new(Box::new(MockLlmProvider::new(vec![])), test_config());
     let result = agent_loop.handle_command("/switch model mymodel");
     assert!(result.is_some());
-    assert!(result.unwrap().contains("Usage"));
+    assert!(result.unwrap().contains("已停用")); // BUG-20261227-071
 }
 
 #[test]
@@ -6489,7 +6509,7 @@ fn test_handle_command_switch_unknown() {
     let agent_loop = AgentLoop::new(Box::new(MockLlmProvider::new(vec![])), test_config());
     let result = agent_loop.handle_command("/switch xyz to abc");
     assert!(result.is_some());
-    assert!(result.unwrap().contains("Unknown switch target"));
+    assert!(result.unwrap().contains("已停用")); // BUG-20261227-071
 }
 
 #[tokio::test]

@@ -387,11 +387,12 @@ impl ServiceManager {
         info!("[BotService] Service manager shutdown complete");
     }
 
-    /// Wait for a shutdown signal (Ctrl+C or broadcast).
+    /// Wait for a shutdown signal (Ctrl+C/SIGTERM or broadcast).
     ///
     /// This is the standard shutdown wait for CLI/headless mode. It blocks
     /// until either:
     /// - SIGINT (Ctrl+C) is received
+    /// - SIGTERM is received (Unix; the standard `kill`/systemctl stop signal)
     /// - A shutdown broadcast signal is received (via `trigger_shutdown()`)
     ///
     /// Mirrors the Go `WaitForShutdown` method.
@@ -402,6 +403,9 @@ impl ServiceManager {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 info!("[BotService] Shutdown signal received (Ctrl+C)");
+            }
+            _ = wait_os_sigterm() => {
+                info!("[BotService] Shutdown signal received (SIGTERM)");
             }
             _ = rx.recv() => {
                 info!("[BotService] Shutdown signal received");
@@ -427,6 +431,9 @@ impl ServiceManager {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 info!("[BotService] Shutdown signal received (Ctrl+C)");
+            }
+            _ = wait_os_sigterm() => {
+                info!("[BotService] Shutdown signal received (SIGTERM)");
             }
             _ = shutdown_rx.recv() => {
                 info!("[BotService] Shutdown broadcast received");
@@ -469,6 +476,10 @@ impl ServiceManager {
                 info!("[BotService] Shutdown signal received (Ctrl+C)");
                 true
             }
+            _ = wait_os_sigterm() => {
+                info!("[BotService] Shutdown signal received (SIGTERM)");
+                true
+            }
             _ = rx.recv() => {
                 info!("[BotService] Shutdown signal received");
                 true
@@ -500,6 +511,9 @@ impl ServiceManager {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 info!("[BotService] Shutdown signal received (Ctrl+C)");
+            }
+            _ = wait_os_sigterm() => {
+                info!("[BotService] Shutdown signal received (SIGTERM)");
             }
             _ = rx.recv() => {
                 info!("[BotService] Shutdown broadcast received");
@@ -554,6 +568,32 @@ impl ServiceManager {
 impl Default for ServiceManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Resolve when the OS asks the process to terminate via SIGTERM (Unix).
+///
+/// SIGINT is covered separately by `tokio::signal::ctrl_c()`. Windows has no
+/// SIGTERM, so on non-Unix targets the future never resolves and the select
+/// arm stays inert.
+async fn wait_os_sigterm() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                term.recv().await;
+            }
+            Err(_) => {
+                // Handler registration failed — degrade honestly: this arm
+                // never fires instead of aborting the shutdown wait.
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::future::pending::<()>().await;
     }
 }
 

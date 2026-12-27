@@ -490,7 +490,7 @@ async fn session_list_sorted_by_lasttime_desc() {
     mk("q_tie", "2026-09-02T07:00:00+08:00");
     mk("p_tie", "2026-09-02T07:00:00+08:00");
 
-    let out = scan_session_logs(&dir.path().to_string_lossy());
+    let out = scan_session_logs(&dir.path().to_string_lossy()).unwrap();
     let ids: Vec<&str> = out.iter().map(|e| e["id"].as_str().unwrap_or("")).collect();
     assert_eq!(
         ids,
@@ -612,13 +612,13 @@ fn legacy_bucket_archive_moves_files_out_of_session_namespace() {
     std::fs::write(log_dir.join("agent_main_session_legacy.meta.json"), "{}").unwrap();
 
     // 归档前列表可见（复现旧泄漏面：协议噪音会话出现在 sessions.list）
-    let before = scan_session_logs(ws);
+    let before = scan_session_logs(ws).unwrap();
     assert_eq!(before.len(), 1);
 
     archive_unanchored_legacy_bucket(ws);
 
     // 归档后 scan 不再命中；盘上是 .bak 文件（本体保留可查）
-    let after = scan_session_logs(ws);
+    let after = scan_session_logs(ws).unwrap();
     assert!(
         after.is_empty(),
         "archived bucket must not be listed: {after:?}"

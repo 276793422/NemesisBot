@@ -165,6 +165,7 @@ async fn try_fetch_url(store: &PricingStore, url: &str) -> Result<PricingSyncRes
                 fetched_at: Some(chrono::Local::now().timestamp()),
                 source_url: Some(url.to_string()),
                 entry_count,
+                last_attempt_ok: Some(true), // BUG-20261227-070
             },
         )
         .map_err(|e| format!("价目表落盘失败: {e}"))?;

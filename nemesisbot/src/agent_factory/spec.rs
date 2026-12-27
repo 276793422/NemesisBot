@@ -392,11 +392,9 @@ pub fn build_agent_loop_from_spec(
             Some(system_prompt)
         },
         system_prompt_split: Some(prompt_split),
-        max_turns: if cfg.agents.defaults.max_tool_iterations <= 0 {
-            0
-        } else {
-            cfg.agents.defaults.max_tool_iterations as u32
-        },
+        max_turns: crate::agent_factory::max_turns_from_config(
+            cfg.agents.defaults.max_tool_iterations,
+        ),
         tools: Vec::new(),
         tool_fence_profession: None,
         models: std::collections::HashMap::new(),

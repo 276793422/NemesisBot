@@ -102,8 +102,12 @@ impl TurnOutcome {
     }
 }
 
-/// 工具名 → ACP ToolKind。保守映射：认得出的给语义 kind，认不出的一律
-/// other（客户端按 other 渲染，不会错）。
+/// 工具名/操作名 → ACP ToolKind。保守映射：认得出的给语义 kind，认不出
+/// 的一律 other（客户端按 other 渲染，不会错）。两族输入都要认——
+/// session/update 路径喂工具名（exec/write_file），审批卡路径喂 auditor
+/// 的 OperationType 名（process_exec/file_write）与哨兵串
+/// （guardian_review，kind 由 gate 按 target 回落解析）。
+/// BUG-20261227-068：此前只认工具名，审批卡 kind 恒 other。
 pub fn map_tool_kind(tool: &str) -> &'static str {
     match tool {
         "exec" | "exec_async" | "shell" => "execute",
@@ -111,6 +115,13 @@ pub fn map_tool_kind(tool: &str) -> &'static str {
         "write_file" | "edit_file" | "edit" | "file_append" => "edit",
         "web_search" | "web_fetch" => "fetch",
         "todowrite" | "think" | "plan" => "think",
+        // OperationType 名形态（auditor 审批路径的 operation 实参）：
+        "process_exec" | "process_spawn" | "process_kill" | "process_suspend"
+        | "system_shutdown" | "system_reboot" => "execute",
+        "file_write" | "file_delete" | "dir_create" | "dir_delete" | "registry_write"
+        | "registry_delete" | "system_config" | "system_install" | "system_service" => "edit",
+        "file_read" | "dir_read" | "registry_read" => "read",
+        "network_download" | "network_upload" | "network_request" => "fetch",
         _ => "other",
     }
 }
@@ -348,12 +359,23 @@ impl PermissionGate {
     ) -> PermissionOutcome {
         let rpc_id = self.pending.mint_id();
         let rx = self.pending.register(&rpc_id);
+        // BUG-20261227-068：tool 实参是 auditor 的 operation 名（process_exec
+        // 等）或哨兵串（guardian_review 等）；哨兵串映射落 other 时按
+        // target（该路径下 = 真实工具名）回落，让审批卡 kind 语义化。
+        let kind = {
+            let k = map_tool_kind(tool);
+            if k == "other" {
+                map_tool_kind(target)
+            } else {
+                k
+            }
+        };
         let params = json!({
             "sessionId": self.session_id,
             "toolCall": {
                 "toolCallId": rpc_id,
                 "title": tool,
-                "kind": map_tool_kind(tool),
+                "kind": kind,
                 "rawInput": target,
             },
             "options": [

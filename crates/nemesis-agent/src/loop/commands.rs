@@ -526,23 +526,15 @@ impl AgentLoop {
                 }
             }
             "/switch" => {
-                if parts.len() < 4 || parts[2] != "to" {
-                    return Some("Usage: /switch [model|channel] to <name>".to_string());
-                }
-                let target = parts[1];
-                let value = parts[3];
-
-                match target {
-                    "model" => {
-                        let old_model = self.active_model.read().clone();
-                        Some(format!(
-                            "Model switch requested: {} -> {} (restart required for persistent change)",
-                            old_model, value
-                        ))
-                    }
-                    "channel" => Some(format!("Target channel switched to: {}", value)),
-                    _ => Some(format!("Unknown switch target: {}", target)),
-                }
+                // BUG-20261227-071：原形态打印 "Model switch requested /
+                // Target channel switched to" 但零状态变更（不写
+                // active_model、不动任何路由状态）——假成功回执。
+                // 2026-11-25 /model 带参停用拍板的漏网面（/switch 是同一
+                // 危险操作且更劣：连名字都不换）。整臂改诚实停用。
+                Some(
+                    "⛔ /switch 已停用：聊天框切换不重建 provider（api_base/协议/key 不跟随），跨端点模型会静默发错门；回复通道路由跟随每条消息的来源会话，亦无可手动切换的目标通道。模型切换请到 Dashboard 模型管理页设为默认（全量热切）；查看当前模型用 /model 或 /show model。"
+                        .to_string(),
+                )
             }
             _ => None,
         }

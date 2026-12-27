@@ -1645,20 +1645,36 @@ async fn run_prices(action: PricesAction, home: &Path) -> Result<()> {
             let meta = pricing.meta();
             println!("价目表分层概况（查表优先级：自定义 > 下载 > 内置）：");
             println!("  自定义层: {} 条（最高优先）", custom.len());
+            let fmt_ts = |t: Option<i64>| -> String {
+                t.map(|v| {
+                    chrono::Local
+                        .timestamp_opt(v, 0)
+                        .single()
+                        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                        .unwrap_or_else(|| v.to_string())
+                })
+                .unwrap_or_else(|| "从未".to_string())
+            };
             match &downloaded {
-                Some(dl) => println!(
-                    "  下载层:   {} 条（fetched_at={}，source={}，etag={}）",
-                    dl.len(),
-                    meta.fetched_at
-                        .map(|t| chrono::Local
-                            .timestamp_opt(t, 0)
-                            .single()
-                            .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
-                            .unwrap_or_else(|| t.to_string()))
-                        .unwrap_or_else(|| "从未".to_string()),
-                    meta.source_url.as_deref().unwrap_or("-"),
-                    meta.etag.as_deref().unwrap_or("-"),
-                ),
+                Some(dl) => match meta.last_attempt_ok {
+                    // 失败留痕把 source_url/fetched_at 覆写为「尝试目标/时间」
+                    //（record_failed_fetch 留痕纪律），provenance 标签会假冒
+                    // 表格来源——失败态换诚实标签（BUG-20261227-070）。
+                    Some(false) => println!(
+                        "  下载层:   {} 条（上次拉取尝试失败 @ {}：{}，表格未变；etag={}）",
+                        dl.len(),
+                        fmt_ts(meta.fetched_at),
+                        meta.source_url.as_deref().unwrap_or("-"),
+                        meta.etag.as_deref().unwrap_or("-"),
+                    ),
+                    _ => println!(
+                        "  下载层:   {} 条（fetched_at={}，source={}，etag={}）",
+                        dl.len(),
+                        fmt_ts(meta.fetched_at),
+                        meta.source_url.as_deref().unwrap_or("-"),
+                        meta.etag.as_deref().unwrap_or("-"),
+                    ),
+                },
                 None => println!(
                     "  下载层:   未下载（`model prices update` 在线拉取，或 `import` 离线导入）"
                 ),
@@ -1738,6 +1754,7 @@ async fn run_prices(action: PricesAction, home: &Path) -> Result<()> {
                         fetched_at: Some(chrono::Local::now().timestamp()),
                         source_url: Some(format!("manual-import:{}", file)),
                         entry_count: n,
+                        last_attempt_ok: Some(true), // BUG-20261227-070
                     },
                 )
                 .map_err(|e| anyhow::anyhow!("落盘失败：{e}"))?;
