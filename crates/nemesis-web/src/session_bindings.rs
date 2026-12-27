@@ -143,8 +143,13 @@ pub fn get_or_create_session(
     if let Some(b) = bindings.get(&key) {
         if session_artifact_exists(workspace, &b.session_id) {
             let sid = b.session_id.clone();
-            let t =
-                crate::share::session_title(workspace, &sid).unwrap_or_else(|| title.to_string());
+            // BUG-20261227-077：标题扫描读失败回落调用方标题（展示面，保守
+            // 方向吞掉）——session_title 本体已 loud 化，此处沿用既有
+            // 「解析不到落回传入 title」降级语义。
+            let t = crate::share::session_title(workspace, &sid)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| title.to_string());
             return Ok(GetOrCreateOutcome {
                 session_id: sid,
                 title: t,

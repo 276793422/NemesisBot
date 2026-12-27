@@ -533,10 +533,23 @@ impl FsHandler {
         let mut scanned = 0usize;
 
         'outer: while let Some(dir) = queue.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(_) => {
+                    // BUG-20261227-077：目录打开失败置 truncated 诚实旗标
+                    // （原静默 continue = 子树从补全结果无声消失且无痕；
+                    // deadline/条目帽既已用同一旗标声明「结果不完整」
+                    // 合同，读失败属同一语义），子树跳过。
+                    truncated = true;
+                    continue;
+                }
             };
-            for entry in entries.flatten() {
+            for entry in entries {
+                // BUG-20261227-077：条目中途 Err 同置旗标（条目本身跳过）。
+                let Ok(entry) = entry else {
+                    truncated = true;
+                    continue;
+                };
                 scanned += 1;
                 if scanned > MAX_SCAN_ENTRIES || Instant::now() > deadline {
                     truncated = true;
@@ -664,11 +677,20 @@ impl FsHandler {
             root.join(rel)
         };
         let Ok(read) = std::fs::read_dir(&dir) else {
+            // BUG-20261227-077：单目录读失败置 truncated 诚实旗标（树合同
+            // 既声明「结果可能不完整」，读失败属同一语义；原静默空返回
+            // = 子树无声消失且前端零感知）。「不拖垮整棵树」容忍语义不变。
+            scan.truncated = true;
             return Vec::new(); // 单目录读失败不拖垮整棵树
         };
         let mut dirs: Vec<(String, String)> = Vec::new();
         let mut files: Vec<(String, String)> = Vec::new();
-        for entry in read.flatten() {
+        for entry in read {
+            // BUG-20261227-077：条目中途 Err 同置旗标（条目本身跳过）。
+            let Ok(entry) = entry else {
+                scan.truncated = true;
+                continue;
+            };
             scan.entries += 1;
             if scan.entries > MAX_TREE_ENTRIES || Instant::now() > scan.deadline {
                 scan.truncated = true;

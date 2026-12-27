@@ -122,9 +122,10 @@ impl ModuleHandler for SessionsHandler {
                 // 同款纪律），spawn_blocking 移出。
                 let all = {
                     let ws = workspace.clone();
+                    // BUG-20261227-077：内层扫描读失败 loud（清单不可信）。
                     tokio::task::spawn_blocking(move || scan_session_logs(&ws))
                         .await
-                        .map_err(|e| format!("sessions.list task join failed: {e}"))?
+                        .map_err(|e| format!("sessions.list task join failed: {e}"))?? // 双 ? = join + 内层扫描 Result
                 };
                 // Web multi-session conversations only: files are named
                 // `agent_main_session_{sid}.jsonl` (session_key
@@ -1030,7 +1031,12 @@ impl ModuleHandler for SessionsHandler {
                     crate::share::list_shares(&workspace)
                         .into_iter()
                         .map(|s| {
-                            let title = crate::share::session_title(&workspace, &s.session_id);
+                            // BUG-20261227-077：标题扫描读失败 → title 落
+                            // null（展示面，保守方向吞掉；session_title
+                            // 本体已 loud 化）。
+                            let title = crate::share::session_title(&workspace, &s.session_id)
+                                .ok()
+                                .flatten();
                             serde_json::json!({
                                 "token": s.token,
                                 "session_id": s.session_id,
@@ -1265,29 +1271,36 @@ impl SessionsHandler {
         };
         match round {
             None => {
-                let rounds: Vec<serde_json::Value> =
-                    crate::handlers::logs::list_subdirs_sorted_desc(&llm_dir)
-                        .into_iter()
-                        .filter_map(|p| {
-                            let name = p.file_name()?.to_str()?.to_string();
-                            // BUG-20261210-032：概览臂 files 必须显式排序（详情臂
-                            // 同款）——read_dir 顺序是平台实现细节，直回前端顺序
-                            // 跨平台不稳定。
-                            let mut files: Vec<String> = std::fs::read_dir(&p)
-                                .ok()?
-                                .filter_map(|e| e.ok())
-                                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-                                .map(|e| e.file_name().to_string_lossy().to_string())
-                                .collect();
-                            files.sort();
-                            Some(serde_json::json!({
-                                "name": name,
-                                "is_aux": name.ends_with("_aux"),
-                                "is_subagent": name.ends_with("_subagent"),
-                                "files": files,
-                            }))
-                        })
-                        .collect();
+                // BUG-20261227-077：轮目录打开/条目读失败 loud（发现面合同
+                // ——概览清单谎报少一轮 = 会话报文凭空消失；原内层
+                // read_dir().ok()? + filter_map(e.ok()) 两级静默）。
+                let mut rounds: Vec<serde_json::Value> = Vec::new();
+                for p in crate::handlers::logs::list_subdirs_sorted_desc(&llm_dir)? {
+                    // 非 UTF-8 目录名跳过：名字失真 ≠ IO 失败（BUG-076 同款）。
+                    let Some(name) = p.file_name().and_then(|n| n.to_str()).map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    let rd = std::fs::read_dir(&p)
+                        .map_err(|e| format!("读报文轮目录 {}: {e}", p.display()))?;
+                    let mut files: Vec<String> = Vec::new();
+                    for e in rd {
+                        let e = e.map_err(|e| format!("读报文轮条目 {}: {e}", p.display()))?;
+                        if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                            files.push(e.file_name().to_string_lossy().to_string());
+                        }
+                    }
+                    // BUG-20261210-032：概览臂 files 必须显式排序（详情臂
+                    // 同款）——read_dir 顺序是平台实现细节，直回前端顺序
+                    // 跨平台不稳定。
+                    files.sort();
+                    rounds.push(serde_json::json!({
+                        "name": name,
+                        "is_aux": name.ends_with("_aux"),
+                        "is_subagent": name.ends_with("_subagent"),
+                        "files": files,
+                    }));
+                }
                 Ok(Some(serde_json::json!({ "rounds": rounds })))
             }
             Some(r) => {
@@ -1297,29 +1310,35 @@ impl SessionsHandler {
                 if !dir.is_dir() {
                     return Err(format!("报文轮不存在: {r}"));
                 }
-                let mut files: Vec<serde_json::Value> = std::fs::read_dir(&dir)
-                    .map_err(|e| format!("报文轮读取失败: {e}"))?
-                    .flatten()
-                    .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-                    .filter_map(|e| {
-                        let name = e.file_name().to_string_lossy().to_string();
-                        let meta = e.metadata().ok()?;
-                        if meta.len() > LLM_LOG_FILE_CAP {
-                            Some(serde_json::json!({
-                                "name": name,
-                                "content": "",
-                                "truncated": true,
-                            }))
-                        } else {
-                            let content = std::fs::read_to_string(e.path()).ok()?;
-                            Some(serde_json::json!({
-                                "name": name,
-                                "content": content,
-                                "truncated": false,
-                            }))
-                        }
-                    })
-                    .collect();
+                let rd = std::fs::read_dir(&dir).map_err(|e| format!("报文轮读取失败: {e}"))?;
+                let mut files: Vec<serde_json::Value> = Vec::new();
+                // BUG-20261227-077：条目错误 loud（原 .flatten() 把中途 Err
+                // 折叠成跳过——详情页文件清单不可信）。metadata/内容读取的
+                // .ok() 跳过语义不动（文件级瞬态是既有容忍面，非本次条目
+                // IO 合同）。
+                for e in rd {
+                    let e = e.map_err(|e| format!("报文轮条目读取失败: {e}"))?;
+                    if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                        continue;
+                    }
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let Ok(meta) = e.metadata() else {
+                        continue;
+                    };
+                    if meta.len() > LLM_LOG_FILE_CAP {
+                        files.push(serde_json::json!({
+                            "name": name,
+                            "content": "",
+                            "truncated": true,
+                        }));
+                    } else if let Ok(content) = std::fs::read_to_string(e.path()) {
+                        files.push(serde_json::json!({
+                            "name": name,
+                            "content": content,
+                            "truncated": false,
+                        }));
+                    }
+                }
                 files.sort_by(|a, b| {
                     a["name"]
                         .as_str()

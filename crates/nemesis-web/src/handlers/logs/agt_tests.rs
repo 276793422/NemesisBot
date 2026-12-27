@@ -558,8 +558,8 @@ fn agt_parse_cluster_dir_name_none_and_sorted_files_missing_dir() {
     let (_, id) = parse_cluster_dir_name("2026-08-28_07-00-00_task9").expect("plain form");
     assert_eq!(id, "task9");
 
-    // 目录缺失 → 空表（594 臂）
-    let empty = sorted_files(Path::new("Z:/agt-no-such-dir-9x"));
+    // 目录缺失 → Ok(空表)（594 臂；loud 化后 NotFound 是唯一容忍臂）
+    let empty = sorted_files(Path::new("Z:/agt-no-such-dir-9x")).unwrap();
     assert!(empty.is_empty());
 }
 
@@ -665,7 +665,7 @@ fn agt_scan_session_logs_empty_file_skipped_and_meta_backfilled() {
     )
     .unwrap();
 
-    let sessions = scan_session_logs(ws.to_str().unwrap());
+    let sessions = scan_session_logs(ws.to_str().unwrap()).unwrap();
     assert_eq!(sessions.len(), 1, "empty jsonl and txt must be skipped");
     let s = &sessions[0];
     assert_eq!(s["id"], "web_a");
@@ -997,7 +997,7 @@ fn agt_parse_request_iterations_stub_and_locals_attachment() {
     // 坏 JSON 请求 → round 兜底 = iterations.len()+1 = 3（1946 unwrap_or 臂）
     std::fs::write(d.join("04.AI.Request.raw.json"), b"{nope").unwrap();
 
-    let iterations = parse_request_iterations(&d);
+    let iterations = parse_request_iterations(&d).unwrap();
     let arr = iterations.as_array().unwrap();
     assert_eq!(arr.len(), 3, "{iterations}");
     assert_eq!(arr[0]["round"], 5, "orphan response opens a stub iteration");
@@ -1046,27 +1046,27 @@ fn agt_read_round_envelope_skip_arms_and_matches_rejections() {
         serde_json::json!({ "round": 2, "body": { "messages": [{"role":"user","content":"x"}] } });
     std::fs::write(d.join("03.AI.Request.raw.json"), m2.to_string()).unwrap();
 
-    let hit = read_round_envelope(&d, 1).expect("round 1 must resolve past bad files");
+    let hit = read_round_envelope(&d, 1)
+        .expect("scan must not error")
+        .expect("round 1 must resolve past bad files");
     assert_eq!(hit.len(), 3);
     // 全部不匹配 → 终 None（2058 continue + 2065 None 臂）
-    assert_eq!(read_round_envelope(&d, 9), None);
+    assert_eq!(read_round_envelope(&d, 9).unwrap(), None);
 
     // round 缺失 → false（2027 臂）
-    assert!(!envelope_matches_round(&d, 9, &["user".into()], 1));
+    assert!(!envelope_matches_round(&d, 9, &["user".into()], 1).unwrap());
     // 条数不符 → false（2030 臂）
-    assert!(!envelope_matches_round(
-        &d,
-        1,
-        &["user".into(), "assistant".into()],
-        2
-    ));
+    assert!(!envelope_matches_round(&d, 1, &["user".into(), "assistant".into()], 2).unwrap());
     // 全匹配 → true
-    assert!(envelope_matches_round(
-        &d,
-        1,
-        &["user".into(), "assistant".into(), "user".into()],
-        3
-    ));
+    assert!(
+        envelope_matches_round(
+            &d,
+            1,
+            &["user".into(), "assistant".into(), "user".into()],
+            3
+        )
+        .unwrap()
+    );
 }
 
 // ============================================================
@@ -1526,4 +1526,91 @@ fn agt_audit_segment_names_in_fault_is_err() {
     let err = audit_segment_names_in(entries(Some(0)).into_iter(), "audit_chain")
         .expect_err("truncated listing must be Err");
     assert!(err.to_string().contains("清单不可信"), "{err}");
+}
+
+// ============================================================
+// BUG-20261227-077：read_dir 条目/目录错误 loud 回归锁
+// （注入形态沿 BUG-20261226-035/BUG-20261227-076 先例）
+// ============================================================
+
+#[test]
+fn agt_subdirs_in_entry_error_is_loud() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("a")).unwrap();
+    let mut list: Vec<std::io::Result<std::fs::DirEntry>> =
+        std::fs::read_dir(dir.path()).unwrap().collect();
+    list.insert(
+        0,
+        Err(std::io::Error::other("injected mid-iteration fault")),
+    );
+    let err = subdirs_in(list.into_iter(), dir.path()).expect_err("entry fault must be Err");
+    assert!(err.contains("read dir entry"), "{err}");
+    assert!(err.contains("injected"), "{err}");
+}
+
+#[test]
+fn agt_list_subdirs_sorted_desc_notfound_empty_and_notdir_loud() {
+    // NotFound = 合法空集（唯一容忍臂）。
+    let missing = PathBuf::new().join("agt-no-such-parent-9x").join("child");
+    let empty = list_subdirs_sorted_desc(&missing).unwrap();
+    assert!(empty.is_empty());
+    // 路径是文件（非 NotFound）→ loud，绝不伪装空表。
+    let file_dir = tempfile::tempdir().unwrap();
+    let fp = file_dir.path().join("plain-file");
+    std::fs::write(&fp, b"x").unwrap();
+    let err = list_subdirs_sorted_desc(&fp).expect_err("not-a-dir must be loud");
+    assert!(err.contains("只有目录不存在才容忍为空"), "{err}");
+}
+
+#[test]
+fn agt_list_subdirs_sorted_desc_happy_desc_and_filters_files() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("2026-01-01_x")).unwrap();
+    std::fs::create_dir(dir.path().join("2026-01-02_y")).unwrap();
+    std::fs::create_dir(dir.path().join("2026-01-03_z")).unwrap();
+    std::fs::write(dir.path().join("loose.txt"), b"x").unwrap();
+    let subs = list_subdirs_sorted_desc(dir.path()).unwrap();
+    let names: Vec<String> = subs
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(names, vec!["2026-01-03_z", "2026-01-02_y", "2026-01-01_x"]);
+}
+
+#[test]
+fn agt_files_in_entry_error_is_loud() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("00.AI.Request.raw.json"), b"{}").unwrap();
+    let mut list: Vec<std::io::Result<std::fs::DirEntry>> =
+        std::fs::read_dir(dir.path()).unwrap().collect();
+    list.insert(
+        0,
+        Err(std::io::Error::other("injected mid-iteration fault")),
+    );
+    let err = files_in(list.into_iter(), dir.path()).expect_err("entry fault must be Err");
+    assert!(err.contains("read dir entry"), "{err}");
+    assert!(err.contains("injected"), "{err}");
+}
+
+#[test]
+fn agt_sorted_files_notdir_is_loud() {
+    // NotFound 已有 missing-dir 锚（agt_parse_cluster_dir_name_none_and_
+    // sorted_files_missing_dir）；此处钉非 NotFound 臂 = loud。
+    let file_dir = tempfile::tempdir().unwrap();
+    let fp = file_dir.path().join("plain-file");
+    std::fs::write(&fp, b"x").unwrap();
+    let err = sorted_files(&fp).expect_err("not-a-dir must be loud");
+    assert!(err.contains("只有目录不存在才容忍为空"), "{err}");
+}
+
+#[test]
+fn agt_envelope_matches_round_dir_error_is_loud_not_false() {
+    // 原形态：目录读失败被折叠成「轮不匹配」Ok(false) → replay_verify
+    // 误报 no_recording。loud 化后同形态 = Err。
+    let file_dir = tempfile::tempdir().unwrap();
+    let fp = file_dir.path().join("plain-file");
+    std::fs::write(&fp, b"x").unwrap();
+    let res = envelope_matches_round(&fp, 1, &["user".to_string()], 1);
+    let err = res.expect_err("dir read failure must be Err, not Ok(false)");
+    assert!(err.contains("只有目录不存在才容忍为空"), "{err}");
 }

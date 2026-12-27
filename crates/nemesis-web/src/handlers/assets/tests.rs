@@ -81,7 +81,7 @@ fn sessions_count_empty_workspace_is_zero() {
 #[test]
 fn empty_workspace_produces_honest_empty_sections() {
     let ws = temp_workspace("empty");
-    let skills = build_skills_section(ws.to_str().unwrap());
+    let skills = build_skills_section(ws.to_str().unwrap()).unwrap();
     assert_eq!(skills["count"], 0, "无 skills 目录 = 诚实空清单");
     assert_eq!(
         skills["rows"].as_array().map(Vec::len),
@@ -133,7 +133,7 @@ fn skills_section_merges_dirs_with_lockfile() {
     )
     .unwrap();
 
-    let skills = build_skills_section(ws.to_str().unwrap());
+    let skills = build_skills_section(ws.to_str().unwrap()).unwrap();
     assert_eq!(skills["count"], 3, "alpha + beta + ghost = 3 行");
     let rows = skills["rows"].as_array().unwrap();
     // BTreeSet + 迭代 = 字典序确定性（beta < alpha？否——b > a，序：

@@ -132,7 +132,13 @@ pub fn build_inventory(
 
     // skills：workspace 目录扫描 ∪ lockfile 记账（来源/信任态只认
     // lockfile；目录有而 lockfile 无 = workspace-local 手工放置）。
-    let skills = build_skills_section(workspace);
+    let skills = match build_skills_section(workspace) {
+        Ok(v) => v,
+        // BUG-20261227-077：目录/条目读失败 = 段级诚实 note（资产盘点
+        // 清单合同——技能从 BOM 无声消失 = 盘点不可信；同 mcp/plugins_
+        // wasm 段级 note 纪律）。
+        Err(e) => json!({ "count": 0, "rows": [], "note": e }),
+    };
 
     // WASM 插件（feature 关 / installer 未装配 = 诚实空 + note）。
     #[cfg(feature = "plugins-wasm")]
@@ -286,15 +292,19 @@ fn count_sessions(workspace: &str) -> usize {
 
 /// skills 段：目录扫描 ∪ lockfile 记账合并。read_dir 结果显式排序
 /// （NTFS/ext4 顺序是平台实现细节）。
-fn build_skills_section(workspace: &str) -> Value {
+/// BUG-20261227-077：目录打开/条目错误 loud（Err 上抛给快照装配层落
+/// 段级 note）——AI-BOM 是资产完备性盘点合同，技能读失败伪装成空
+/// = 盘点不可信。
+fn build_skills_section(workspace: &str) -> Result<Value, String> {
     let skills_dir = PathBuf::from(workspace).join("skills");
     let lockfile = nemesis_skills::lockfile::SkillsLockfile::load(std::path::Path::new(workspace));
 
     let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    if skills_dir.is_dir()
-        && let Ok(entries) = std::fs::read_dir(&skills_dir)
-    {
-        for entry in entries.flatten() {
+    if skills_dir.is_dir() {
+        let entries = std::fs::read_dir(&skills_dir)
+            .map_err(|e| format!("读取技能目录 {} 失败: {e}", skills_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("读取技能目录条目失败: {e}"))?;
             if entry.path().is_dir()
                 && let Some(n) = entry.path().file_name().and_then(|n| n.to_str())
             {
@@ -344,7 +354,7 @@ fn build_skills_section(workspace: &str) -> Value {
         })
         .collect();
 
-    json!({ "count": rows.len(), "rows": rows, "note": Value::Null })
+    Ok(json!({ "count": rows.len(), "rows": rows, "note": Value::Null }))
 }
 
 /// AI-BOM 投影：inventory 的五类组件视图。各组件带

@@ -98,7 +98,7 @@ pub fn create_share(workspace: &str, session_id: &str) -> Result<ShareEntry, Str
     // 污染 share_list；对照 revoke 幽灵 token 是诚实报错）。放在复用臂
     // 之前：jsonl 已删的死条目也不再复用（GET 本就 404）。
     let key = format!("agent_main_session_{session_id}");
-    let exists = crate::handlers::logs::scan_session_logs(workspace)
+    let exists = crate::handlers::logs::scan_session_logs(workspace)?
         .iter()
         .any(|s| s["id"].as_str() == Some(key.as_str()));
     if !exists {
@@ -188,14 +188,17 @@ pub fn project_messages(rows: &[Value]) -> Vec<Value> {
 }
 
 /// 实时解析会话标题（用户改名/首条消息截断，来自 sessions.list 同源
-/// scan_session_logs）。会话已删 → None。share_list / handle_api_share
+/// scan_session_logs）。会话已删 → Ok(None)。share_list / handle_api_share
 /// 共用（live 语义：标题跟随当前状态）。
-pub fn session_title(workspace: &str, session_id: &str) -> Option<String> {
+/// BUG-20261227-077：目录/条目读失败 loud 上抛——标题是展示性后缀，
+/// 但底层是全目录扫描，读失败伪装成「无标题/无会话」会连带把公开
+/// 分享端点引向 404（完备性面：分享链接必须可信地指向会话）。
+pub fn session_title(workspace: &str, session_id: &str) -> Result<Option<String>, String> {
     let key = format!("agent_main_session_{session_id}");
-    crate::handlers::logs::scan_session_logs(workspace)
+    Ok(crate::handlers::logs::scan_session_logs(workspace)?
         .into_iter()
         .find(|s| s["id"].as_str() == Some(key.as_str()))
-        .and_then(|s| s["title"].as_str().map(str::to_string))
+        .and_then(|s| s["title"].as_str().map(str::to_string)))
 }
 
 fn not_found(msg: &str) -> (axum::http::StatusCode, axum::Json<Value>) {
@@ -239,14 +242,26 @@ pub async fn handle_api_share(
         tokio::task::spawn_blocking(move || {
             let (rows, _total, _more, _oldest) =
                 nemesis_agent::chat_log::read_chat_log(&key, usize::MAX, None);
-            let title = session_title(&ws, &sid).unwrap_or_else(|| "会话分享".to_string());
-            (rows, title)
+            // BUG-20261227-077：标题扫描读失败诚实上抛 500——公开端点
+            // 对工作区目录的读失败是真异常，不用兜底标题掩盖（与
+            // session_bindings/share_list 的展示面降级不同：此处同批
+            // 还有行级读取，整体读失败面）。
+            let title = session_title(&ws, &sid)
+                .map_err(|e| format!("session scan failed: {e}"))?
+                .unwrap_or_else(|| "会话分享".to_string());
+            Ok((rows, title))
         })
         .await
         .map_err(|_| {
             (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 axum::Json(json!({ "error": "share fetch task join failed" })),
+            )
+        })?
+        .map_err(|e: String| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({ "error": e })),
             )
         })?
     };
