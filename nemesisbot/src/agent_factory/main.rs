@@ -718,6 +718,27 @@ pub fn build_agent_loop(
         ));
     }
 
+    // skills install 装前审批门收口（BUG-20261227-066）：填槽唯一位点此前在
+    // gateway.rs（init_agent 之后 LateWebSkillsGate 覆写），headless 三形态
+    // （run / ACP / mcp-serve）槽恒空 → installer 落 AlwaysAllowGate 自动批准
+    // ——同族「无审批面」各面 fail-closed（LateWebSkillsGate 未 bind /
+    // skill_manage 无 manager / memory 闸 BUG-20261227-065），唯工具面
+    // headless fail-open：远程内容零人工裁决直入 skills/（重启即被 loader
+    // 加载）。工厂挂槽适配版（from_slot 延迟解析，构建期槽空合法）：run 槽
+    // 恒空 = deny fail-closed + WARN（诚实指向 CLI skills install --yes）；
+    // ACP approval_slot 已预填 = 审批卡路由编辑器 permission；gateway 主流程
+    // 在 init_agent 之后以 LateWebSkillsGate 覆写同槽（晚填可见），网关行为
+    // 不变。`skills.install_approval=false` 显式关卡：工厂跳过（槽空 =
+    // installer 缺省 AlwaysAllow，关卡全形态生效）。
+    #[cfg(feature = "security")]
+    if shared.security_plugin.is_some() && cfg.skills.as_ref().is_none_or(|s| s.install_approval) {
+        *shared.skills_install_gate_slot.write() = Some(
+            crate::commands::gateway::GatewaySkillsInstallGate::from_slot(
+                shared.approval_slot.clone(),
+            ),
+        );
+    }
+
     // .1 (sixth batch): wire the auto-inject channel — the memory manager
     // (read-only retrieval, deliberately NOT the approval-gated executor)
     // plus the auto_inject/top_k flags from config.enhanced_memory.json.
