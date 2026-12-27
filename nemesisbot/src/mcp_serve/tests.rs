@@ -557,3 +557,29 @@ async fn sessions_list_truncates_by_recency_not_dir_order() {
         "截断必须保留 recency 最新的两个（zzz/mmm），而非 read_dir 序前两个（aaa/mmm）: {ids:?}"
     );
 }
+
+/// BUG-20261227-080 回归锁：`session_logs` 路径被文件占据（read_dir 返回
+/// NotADirectory，非 NotFound 容忍臂）→ `sessions_list` 必须响亮报错，不得
+/// 伪装成「零会话」空列表（发现面合同——BUG-20261227-077 改 Result 后本
+/// 工具漏改，编译期即红；本锁再钉行为面）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sessions_list_read_failure_is_loud_not_fake_empty() {
+    let tmp = temp_home();
+    let asm = assemble(tmp.path()).await.expect("装配应成功");
+    // 占位文件让 read_dir 必炸（目录不存在=NotFound 是容忍臂，不触发）。
+    let session_logs = asm.workspace.join("logs").join("session_logs");
+    std::fs::create_dir_all(session_logs.parent().unwrap()).expect("mkdir logs");
+    std::fs::write(&session_logs, "not a directory").expect("占位文件");
+
+    let result = tool_sessions_list(Arc::new(asm), serde_json::json!({})).await;
+    assert!(result.is_error, "读失败必须报错而非空列表");
+    let text = result
+        .content
+        .first()
+        .and_then(|c| c.text.as_deref())
+        .unwrap_or("");
+    assert!(
+        text.contains("sessions.list scan failed"),
+        "错误必须标明扫描失败: {text}"
+    );
+}
