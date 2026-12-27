@@ -12,6 +12,8 @@
       "max_tool_iterations": 0,
       "session_token_budget": 0,
       "rate_limit_retries": 10,
+      "network_wait_retries": 10,
+      "network_wait_budget_secs": 1800,
       "concurrent_request_mode": "steer",
       "queue_size": 8,
       "max_continuation_permits": 0

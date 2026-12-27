@@ -174,16 +174,16 @@ fn lint_node_timeout(node: &crate::types::NodeDef, warnings: &mut Vec<String>) {
 }
 
 /// 复合节点（loop/parallel）内联子节点的死字段预警（BUG-20261129-008，
-/// 死配置面）：解析器把 retry_count/timeout/depends_on/is_terminal 装
-/// 进子 NodeDef（形态被接受、validate 不拒），但全部内联执行路径
-/// （loop_sub 顺序迭代 / parallel JoinSet 并发 / 两个 stub）都直接
-/// execute 子节点——无重试循环、无超时包裹、无视 depends_on、不读
-/// is_terminal。作者写 retry_count=3 期待重试 → 静默零重试首败即终。
-/// 重试/超时的有效位置是复合节点自身（scheduler 只包顶层节点）。
-/// 容器语义对齐执行器：parallel 是 nodes 优先 branches 兜底，loop 只认
-/// nodes。
+/// 死配置面；B62 2026-12-27 收缩）：解析器把 retry_count/timeout/
+/// depends_on/is_terminal 装进子 NodeDef（形态被接受、validate 不拒）。
+/// B62 后 retry_count/timeout 已在内联执行路径兑现（loop_sub 顺序迭代 /
+/// parallel JoinSet 并发均走 scheduler 同源 execute_node_with_retry_timeout
+/// 共用函数），不再是死配置——剩余死字段只有 depends_on（不影响执行
+/// 顺序：loop 按数组顺序、parallel 并发）与 is_terminal（不产生输出
+/// 合并）。容器语义对齐执行器：parallel 是 nodes 优先 branches 兜底，
+/// loop 只认 nodes。
 fn lint_composite_child_fields(node: &crate::types::NodeDef, warnings: &mut Vec<String>) {
-    const DEAD_FIELDS: [&str; 4] = ["retry_count", "timeout", "depends_on", "is_terminal"];
+    const DEAD_FIELDS: [&str; 2] = ["depends_on", "is_terminal"];
     if !matches!(node.node_type.as_str(), "loop" | "parallel") {
         return;
     }
@@ -229,9 +229,9 @@ fn lint_composite_child_fields(node: &crate::types::NodeDef, warnings: &mut Vec<
     }
     warnings.push(format!(
         "节点 {}（{}）内联子节点 {} 设置了在内联执行中不生效的字段（{}）——\
-         子节点在复合体内直接执行：没有重试循环与超时包裹，depends_on 不影响\
+         子节点在复合体内按声明顺序/并发直接执行：depends_on 不影响\
          执行顺序（loop 按数组顺序、parallel 并发），is_terminal 不产生输出合并。\
-         需要重试/超时请配置在复合节点自身（外层调度器对该层生效）",
+         retry_count/timeout 已在内联执行中生效（无需上移到复合节点）",
         node.id,
         node.node_type,
         offenders.join("、"),

@@ -144,10 +144,37 @@ impl NodeExecutor for ParallelNodeExecutor {
                     }
                 };
 
-                // Create a local context for the child node since we cannot
-                // borrow the parent's wf_ctx across spawn boundaries.
-                let result = executor.execute(&child_def, &ctx, &branch_wf_ctx).await;
-                (branch_key, result)
+                // B62（2026-12-27）：内联分支也兑现 retry_count/timeout
+                // （BUG-20261129-008 死配置面收口）——与 scheduler 顶层同源
+                // 共用函数。分支任务拿不到工作流取消令牌，detach 一个永不
+                // 取消的本地令牌：工作流级取消/超时仍由 scheduler 包裹
+                // parallel 节点整体生效（父 future drop → JoinSet abort 全部
+                // 分支）。retry_count 缺省 0 = 单次执行，执行语义与旧实现
+                // 等价（存量工作流零迁移）；失败分支改走 Err 臂收账
+                // （Failed+None 不再静默当成功、merged 丢 output 字段），
+                // 属刻意强化非字节等价。per-attempt 超时丢弃的 inner future
+                // 在本任务内串行重试——不产生旧的「JoinHandle drop 后子分支
+                // 带副作用并发双跑」问题（重试在同一 JoinSet 任务内顺序执行）。
+                let branch_cancel = tokio_util::sync::CancellationToken::new();
+                let (maybe_result, retry_err) = crate::scheduler::execute_node_with_retry_timeout(
+                    executor.as_ref(),
+                    &child_def,
+                    &ctx,
+                    &branch_wf_ctx,
+                    &branch_cancel,
+                )
+                .await;
+                match (maybe_result, retry_err) {
+                    (Some(result), None) => (branch_key, Ok(result)),
+                    // Failed 态重试耗尽（含 Failed+None 的合成占位文案）：
+                    // 走 Err 臂收账——并行收集器不再可能把 Failed+None 静默
+                    // 当成功（与 scheduler 侧 BUG-20261123-030 同族口径）。
+                    (_, Some(e)) => (branch_key, Err(e)),
+                    (None, None) => (
+                        branch_key,
+                        Err("分支无结果返回（重试环内部取消）".to_string()),
+                    ),
+                }
             });
         }
 

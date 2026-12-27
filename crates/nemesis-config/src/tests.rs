@@ -4600,6 +4600,103 @@ fn test_typed_save_roundtrip_preserves_raw_consumed_keys() {
 }
 
 #[test]
+fn test_typed_save_roundtrip_preserves_network_wait_keys() {
+    // B66 两键（agents.defaults.network_wait_retries / network_wait_budget_secs）
+    // 由 loop 侧 JSON 裸读消费——typed 建模前任何 typed 保存（dashboard
+    // config/models 事务、save_live、ConfigStore::update 等全家族）都会
+    // 静默抹键，断网等待环配置回翻默认（10 次/1800s）。AgentDefaults 无
+    // flatten extra，同 session_token_budget 注释判据（vision 键同类回归）。
+    // 断言用显式非默认值（0=禁环 / 60s），抹键后 round-trip 落 10/1800 立辨。
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let raw = serde_json::json!({
+        "agents": {
+            "defaults": {
+                "llm": "test/m1",
+                "network_wait_retries": 0,
+                "network_wait_budget_secs": 60
+            }
+        }
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let mut cfg = crate::load_config(&path).unwrap();
+    crate::save_config(&path, &mut cfg).unwrap();
+
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(after["agents"]["defaults"]["network_wait_retries"], 0);
+    assert_eq!(after["agents"]["defaults"]["network_wait_budget_secs"], 60);
+}
+
+fn load_channels_outbox(raw: &str) -> crate::ChannelsConfig {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, raw).unwrap();
+    crate::load_config(&path).unwrap().channels
+}
+
+/// B60 续投段整段缺席：四键全落默认（true/5/600/默认梯子）——手写
+/// Default 而非 derive 的原因（derive 零值 = enabled false + 不续投）。
+#[test]
+fn test_outbox_config_defaults_when_section_absent() {
+    let outbox = load_channels_outbox(r#"{"model_list": []}"#).outbox;
+    assert!(outbox.enabled);
+    assert_eq!(outbox.max_attempts, 5);
+    assert_eq!(outbox.ttl_secs, 600);
+    assert_eq!(outbox.backoff_ladder_secs, vec![10, 30, 60, 120, 300]);
+}
+
+/// B60 续投段只写部分键：缺席键各走自己的缺省。`enabled` 缺席必须默认
+/// true——回归锁：该字段曾挂裸 `#[serde(default)]`（bool 缺席落 false），
+/// 手编 `{"outbox":{"max_attempts":8}}` 会静默关闸，与字段文档「默认
+/// true」和 gateway 装配点注释相悖。
+#[test]
+fn test_outbox_config_partial_section_keeps_field_defaults() {
+    let raw = r#"{"model_list": [], "channels": {"outbox": {"max_attempts": 8}}}"#;
+    let outbox = load_channels_outbox(raw).outbox;
+    assert!(outbox.enabled, "enabled 缺席必须默认 true");
+    assert_eq!(outbox.max_attempts, 8);
+    assert_eq!(outbox.ttl_secs, 600);
+    assert_eq!(outbox.backoff_ladder_secs, vec![10, 30, 60, 120, 300]);
+}
+
+/// 显式关闸 / 显式零值照单全收（不被缺省吞掉）。
+#[test]
+fn test_outbox_config_explicit_values_are_respected() {
+    let outbox = load_channels_outbox(
+        r#"{"model_list": [], "channels": {"outbox": {"enabled": false, "max_attempts": 0, "ttl_secs": 0, "backoff_ladder_secs": []}}}"#,
+    )
+    .outbox;
+    assert!(!outbox.enabled);
+    assert_eq!(outbox.max_attempts, 0);
+    assert_eq!(outbox.ttl_secs, 0);
+    assert!(outbox.backoff_ladder_secs.is_empty());
+}
+
+/// typed 保存 round-trip 不改写续投段的显式值（enabled=false 不被回翻）。
+#[test]
+fn test_outbox_config_typed_save_roundtrip_preserves_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let raw = serde_json::json!({
+        "model_list": [],
+        "channels": { "outbox": { "enabled": false, "max_attempts": 8, "ttl_secs": 30 } }
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let mut cfg = crate::load_config(&path).unwrap();
+    crate::save_config(&path, &mut cfg).unwrap();
+
+    let after: crate::ChannelsConfig =
+        load_channels_outbox(&std::fs::read_to_string(&path).unwrap());
+    assert!(!after.outbox.enabled);
+    assert_eq!(after.outbox.max_attempts, 8);
+    assert_eq!(after.outbox.ttl_secs, 30);
+    assert_eq!(after.outbox.backoff_ladder_secs, vec![10, 30, 60, 120, 300]);
+}
+
+#[test]
 fn test_typed_save_absent_state_does_not_pin_lazy_schema_or_disable_wasm() {
     // 未表态形态：lazy_tool_schema 缺席在保存后仍缺席（skip——「未表态 =
     // tier 裁决矩阵」语义不得被钉成显式值）；agents 级两个定值默认键落

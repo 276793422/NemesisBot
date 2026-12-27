@@ -13,8 +13,106 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::context::WorkflowContext;
-use crate::nodes::NodeExecutorRegistry;
+use crate::nodes::{NodeExecutor, NodeExecutorRegistry};
 use crate::types::{Edge, ExecutionState, NodeDef, NodeResult};
+
+/// 单节点「重试 + 超时」执行共用函数（B62，2026-12-27）。
+///
+/// 此前重试/超时逻辑内联在 scheduler 的顶层节点 JoinSet 闭包里，复合节点
+/// （loop/parallel）的内联子节点层不经过 scheduler——子节点 `retry_count`/
+/// `timeout` 是死配置（BUG-20261129-008：解析器接受、validate 不拒、执行
+/// 路径无视，作者写 retry_count=3 期待重试 → 静默零重试首败即终）。
+/// 收口 = 抽出本函数，scheduler 顶层与复合执行器子节点调用同源消费。
+///
+/// 语义（与原内联块逐行一致）：
+/// - `retry_count` 次（`0..=max_retries`），attempt 间退避 `(n+1)*500ms`；
+/// - 每次 attempt 单独包 `timeout_duration()`（超时 future 中途丢弃重试）；
+/// - 全程监听 `cancel`（attempt 前 / select 双臂 / 退避 sleep 三处）；
+/// - Failed 态 `error` 缺省合成诚实占位文案（BUG-20261123-030：Failed+None
+///   不得被当成功收账——三方 register_node_executor 对 NodeResult 无
+///   schema 约束，Failed+None 可达）。
+///
+/// 返回 `(last_result, last_error)`：成功 = `(Some, None)`；Failed/耗尽 =
+/// `(Some(failed_r), Some(err))` 或 `(None, Some(err))`；取消可能 =
+/// `(None, None)`（调用方按各自取消语义收账）。
+pub(crate) async fn execute_node_with_retry_timeout(
+    executor: &dyn NodeExecutor,
+    node: &NodeDef,
+    ctx: &HashMap<String, serde_json::Value>,
+    wf_ctx: &WorkflowContext,
+    cancel: &CancellationToken,
+) -> (Option<NodeResult>, Option<String>) {
+    let max_retries = node.retry_count;
+    let node_timeout = node.timeout_duration();
+    let mut last_result = None;
+    let mut last_error: Option<String> = None;
+
+    for attempt in 0..=max_retries {
+        if cancel.is_cancelled() {
+            break;
+        }
+
+        let result = if let Some(dur) = node_timeout {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                r = timeout(dur, executor.execute(node, ctx, wf_ctx)) => {
+                    match r {
+                        Ok(inner) => inner,
+                        Err(_) => Err(format!("node {:?} timed out after {:?}", node.id, dur)),
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                r = executor.execute(node, ctx, wf_ctx) => r,
+            }
+        };
+
+        match result {
+            Ok(r) if r.state != ExecutionState::Failed => {
+                last_result = Some(r);
+                last_error = None;
+                break;
+            }
+            Ok(r) => {
+                // BUG-20261123-030：executor 返回 Failed 但 error
+                // 为 None 不得被当成功收账。三方
+                // register_node_executor 对 NodeResult 无 schema
+                // 约束，Failed+None 可达；旧实现 last_error =
+                // None 使收集侧命中 (Some, None) 成功臂——Failed
+                // 节点的 output 照常写入下游变量、工作流继续跑，
+                // 失败被静默吞掉。error 缺省合成诚实占位文案
+                // （与 Failed-with-error 同走重试/失败路径）。
+                let err = r.error.clone().unwrap_or_else(|| {
+                    format!(
+                        "node {:?} reported Failed state without an error detail",
+                        node.id
+                    )
+                });
+                last_result = Some(r);
+                last_error = Some(err);
+            }
+            Err(e) => {
+                last_error = Some(e);
+            }
+        }
+
+        // Backoff before retry, but bail if cancelled during sleep.
+        if attempt < max_retries {
+            let backoff = Duration::from_millis((attempt as u64 + 1) * 500);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(backoff) => {}
+            }
+        }
+    }
+
+    (last_result, last_error)
+}
 
 /// Optional progress hook invoked by the scheduler after each level finishes.
 ///
@@ -375,80 +473,21 @@ async fn schedule_inner(
             };
 
             let node_id = node.id.clone();
-            let max_retries = node.retry_count;
-            let node_timeout = node.timeout_duration();
             let ctx = exec_ctx.clone();
             let wf_ctx_clone = wf_ctx.clone();
             let task_cancel = cancel.clone();
 
             tasks.spawn(async move {
-                // Execute with retry; bail out if cancelled between attempts.
-                let mut last_result = None;
-                let mut last_error: Option<String> = None;
-
-                for attempt in 0..=max_retries {
-                    if task_cancel.is_cancelled() {
-                        break;
-                    }
-
-                    let result = if let Some(dur) = node_timeout {
-                        tokio::select! {
-                            biased;
-                            _ = task_cancel.cancelled() => break,
-                            r = timeout(dur, executor.execute(&node, &ctx, &wf_ctx_clone)) => {
-                                match r {
-                                    Ok(inner) => inner,
-                                    Err(_) => Err(format!("node {:?} timed out after {:?}", node.id, dur)),
-                                }
-                            }
-                        }
-                    } else {
-                        tokio::select! {
-                            biased;
-                            _ = task_cancel.cancelled() => break,
-                            r = executor.execute(&node, &ctx, &wf_ctx_clone) => r,
-                        }
-                    };
-
-                    match result {
-                        Ok(r) if r.state != ExecutionState::Failed => {
-                            last_result = Some(r);
-                            last_error = None;
-                            break;
-                        }
-                        Ok(r) => {
-                            // BUG-20261123-030：executor 返回 Failed 但 error
-                            // 为 None 不得被当成功收账。三方
-                            // register_node_executor 对 NodeResult 无 schema
-                            // 约束，Failed+None 可达；旧实现 last_error =
-                            // None 使收集侧命中 (Some, None) 成功臂——Failed
-                            // 节点的 output 照常写入下游变量、工作流继续跑，
-                            // 失败被静默吞掉。error 缺省合成诚实占位文案
-                            // （与 Failed-with-error 同走重试/失败路径）。
-                            let err = r.error.clone().unwrap_or_else(|| {
-                                format!(
-                                    "node {:?} reported Failed state without an error detail",
-                                    node.id
-                                )
-                            });
-                            last_result = Some(r);
-                            last_error = Some(err);
-                        }
-                        Err(e) => {
-                            last_error = Some(e);
-                        }
-                    }
-
-                    // Backoff before retry, but bail if cancelled during sleep.
-                    if attempt < max_retries {
-                        let backoff = Duration::from_millis((attempt as u64 + 1) * 500);
-                        tokio::select! {
-                            biased;
-                            _ = task_cancel.cancelled() => break,
-                            _ = tokio::time::sleep(backoff) => {}
-                        }
-                    }
-                }
+                // B62：重试/超时逻辑抽为 execute_node_with_retry_timeout
+                // 共用函数（复合执行器子节点同源消费）——本闭包只负责收账。
+                let (last_result, last_error) = execute_node_with_retry_timeout(
+                    executor.as_ref(),
+                    &node,
+                    &ctx,
+                    &wf_ctx_clone,
+                    &task_cancel,
+                )
+                .await;
 
                 (node_id, last_result, last_error)
             });

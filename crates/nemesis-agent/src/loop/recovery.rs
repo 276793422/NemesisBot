@@ -518,6 +518,22 @@ impl AgentLoop {
                         )
                     );
 
+                    // B66（2026-12-27）：网络不可达等待环分流——断网/路由
+                    // 不可达形态进长等待环（预算内等网络恢复自动续跑），
+                    // 不再落 transient 快速环 ≈7s 终局。优先级：限流优先
+                    // （429 是上游明确信号，退避梯子对症）；流中断不进
+                    // （partial 拼接续写语义留在 transient 环——一次只改
+                    // 一个变量）；`network_wait_retries=0` = 禁环落回现行为
+                    // （transient 快速重试）。connection refused / DNS 失败
+                    // 不命中 `is_unreachable_error_shape`（形态表刻意排除
+                    // ——等待无意义），天然留 transient。
+                    let network_wait_enabled = self.current_network_wait_retries() > 0;
+                    let is_network_wait = !is_stream_interrupted
+                        && !is_rate_limit_error
+                        && !classified_rate_limit
+                        && network_wait_enabled
+                        && is_unreachable_error_shape(&err);
+
                     // BUG-20261107-026：环接入 cancel/estop 中断面后，
                     // Err = 中断终局事件（Done 取消/急停），直接上抛给骨架
                     // push + 结束本 turn（与首呼两臂同型）；Ok 走既有耗尽
@@ -533,6 +549,24 @@ impl AgentLoop {
                         se_lane = ("rate_limit", "rate_limit_exhausted");
                         match self
                             .retry_rate_limited(
+                                context,
+                                instance,
+                                &active_provider,
+                                active_model,
+                                chat_opts,
+                                cancel_token,
+                                stream_sink.as_deref(),
+                                err,
+                            )
+                            .await
+                        {
+                            Ok(pair) => pair,
+                            Err(ev) => return Err(ev),
+                        }
+                    } else if is_network_wait {
+                        se_lane = ("network_wait", "network_wait_exhausted");
+                        match self
+                            .retry_network_wait(
                                 context,
                                 instance,
                                 &active_provider,
@@ -1274,6 +1308,199 @@ impl AgentLoop {
                 )
             } else {
                 format!("{label}，已重试 {retries} 次：{}", last_err)
+            };
+        }
+        Ok((maybe_resp, last_err))
+    }
+
+    /// B66（2026-12-27）：网络不可达等待环——断网/路由不可达形态在预算内
+    /// 等待网络恢复，恢复后自动续跑同一调用（探测性重试：调用成功即出环，
+    /// 无需独立网络探测——失败继续等）。限流环
+    /// ([`Self::retry_rate_limited`]) 逐臂同构：环顶三闸（stop/cancel/
+    /// estop）+ 预算检查与单次等待钳制 + 进度帧 + 实时快照 + 调用包
+    /// cancel/estop 臂 + 环出口清快照 + 重试不耗 turns_used。差异：等待
+    /// 梯子取 [`network_wait_ladder_secs`]（无 Retry-After 语义——上游不会
+    /// 告诉你网络什么时候恢复）；终局文案「网络不可达」分层（预算耗尽 /
+    /// 次数耗尽）。返回与限流环同型：`Ok((resp, last_err))`（resp=None =
+    /// 环耗尽走调用方终局路径），`Err` = 中断终局事件。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn retry_network_wait(
+        &self,
+        context: &RequestContext,
+        instance: &AgentInstance,
+        active_provider: &Arc<dyn LlmProvider>,
+        active_model: &str,
+        chat_opts: &crate::types::ChatOptions,
+        cancel_token: &tokio_util::sync::CancellationToken,
+        stream_sink: Option<&ProviderStreamSink>,
+        err: String,
+    ) -> Result<(Option<LlmResponse>, String), AgentEvent> {
+        // 订阅急停（首呼同款）。
+        let mut estop_rx = self.security.subscribe();
+        let mut last_err = err;
+        let mut maybe_resp: Option<LlmResponse> = None;
+        let max_retries = self.current_network_wait_retries().max(0) as u32;
+        let mut retries = 0u32;
+        // 总预算（等待 + 调用累计）——0 = 不限。
+        let budget_secs = self.current_network_wait_budget_secs();
+        let call_timeout = self.current_provider_call_timeout_secs_override(Some(active_model));
+        // tokio 时钟（非 std Instant）：sleep/timeout 都走 tokio 定时器，
+        // 预算必须同源——否则 start_paused 测试下预算永不推进，真实场景
+        // 语义不变（限流环同注）。
+        let budget_started = tokio::time::Instant::now();
+        let mut budget_exhausted = false;
+        while retries < max_retries {
+            // 环顶三闸（stop/cancel/estop，限流环逐臂同构）：停机后不再
+            // 盲试（梯子动辄数十秒等待，僵尸环会继续烧预算并重发调用）。
+            if self.stop_token.is_cancelled() {
+                self.clear_rate_limit_status(&context.session_key);
+                return Ok((
+                    None,
+                    "[AgentLoop] stopped; LLM network-wait retry aborted".to_string(),
+                ));
+            }
+            if cancel_token.is_cancelled() {
+                self.clear_rate_limit_status(&context.session_key);
+                return Err(AgentEvent::Done(CANCEL_DONE_MSG.to_string()));
+            }
+            if self.security.is_engaged() {
+                self.clear_rate_limit_status(&context.session_key);
+                return Err(AgentEvent::Done(ESTOP_DONE_MSG.to_string()));
+            }
+            // 预算硬上限：循环顶检查「已消耗」；单次等待另钳剩余预算。
+            if budget_secs > 0
+                && budget_started.elapsed() >= std::time::Duration::from_secs(budget_secs)
+            {
+                budget_exhausted = true;
+                warn!(
+                    "[AgentLoop] network-wait retry budget exhausted ({}s), giving up",
+                    budget_secs
+                );
+                break;
+            }
+            retries += 1;
+            // 探测发起计入会话统计（同限流/transient 口径）。
+            self.bump_session_stats(
+                &context.session_key,
+                crate::session_stats::StatCounter::Retries,
+            );
+            let wait = network_wait_ladder_secs(retries);
+            // 单次等待钳入剩余预算（限流环 BUG-20261107-020 同款）：
+            // 预算硬上限管不住「本次将睡多久」，超出时截到剩余预算，
+            // 下一轮循环顶预算检查按既有路径终局。
+            let wait = if budget_secs > 0 {
+                let remaining = budget_secs.saturating_sub(budget_started.elapsed().as_secs());
+                wait.min(remaining)
+            } else {
+                wait
+            };
+            let label = "网络等待";
+            // 「显式进度」：每次探测对用户可见；B 端 outbound_tx 未装配
+            // → 静默重试。note_kind 复用 rate_limit（receipt 瞬态帧，
+            // 前端徽标按文本显示，零前端改动）。
+            let display_model = self.current_display_model_override(Some(active_model));
+            self.send_retry_progress(
+                context,
+                format!(
+                    "⏳ {label}（{display_model}），第 {retries}/{max_retries} 次探测，等待 {wait} 秒…"
+                ),
+            )
+            .await;
+            info!(
+                "[AgentLoop] network unreachable, probe {retries}/{max_retries} in {wait}s: {}",
+                last_err
+            );
+            // 实时快照（WSAPI agent.retry_status；label 复用 RateLimitStatus
+            // 的 &'static str 槽——「网络等待」文本经既有展示链直达前端）。
+            self.set_rate_limit_status(
+                &context.session_key,
+                RateLimitStatus {
+                    retry: retries,
+                    max_retries,
+                    wait_secs: wait,
+                    model: display_model,
+                    label,
+                    updated_at: std::time::Instant::now(),
+                },
+            );
+            // 等待 sleep 与停机令牌 select（臂序铁律：cancelled 第一——
+            // select! 按书写顺序 poll，sleep 在前的话停机后被唤醒的 poll
+            // 会先注册 timer = TimerEntry panic；限流环同注）。
+            tokio::select! {
+                _ = self.stop_token.cancelled() => {
+                    self.clear_rate_limit_status(&context.session_key);
+                    return Ok((
+                        None,
+                        "[AgentLoop] stopped during LLM network-wait retry backoff; call aborted"
+                            .to_string(),
+                    ));
+                }
+                _ = cancel_token.cancelled() => {
+                    self.clear_rate_limit_status(&context.session_key);
+                    return Err(AgentEvent::Done(CANCEL_DONE_MSG.to_string()));
+                }
+                _ = Self::wait_estop_engaged(estop_rx.as_mut()) => {
+                    self.clear_rate_limit_status(&context.session_key);
+                    return Err(AgentEvent::Done(ESTOP_DONE_MSG.to_string()));
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(wait)) => {}
+            }
+            // 消息 + tool_defs 重建（首捕值已随失败调用 move，同限流/
+            // transient 纪律）。
+            let r_msgs = self.build_messages(instance);
+            let r_tools = self.effective_tool_defs(instance);
+            // 单次调用包超时 + cancel/estop 臂（限流环逐臂同构）。
+            let call_result = tokio::select! {
+                result = self.chat_call_escalating(
+                    call_timeout,
+                    active_provider,
+                    active_model,
+                    r_msgs,
+                    Some(chat_opts.clone()),
+                    r_tools,
+                    &context.session_key,
+                ) => result,
+                _ = cancel_token.cancelled() => {
+                    self.clear_rate_limit_status(&context.session_key);
+                    if let Some(sink) = stream_sink {
+                        sink.error(CANCEL_SINK_MSG);
+                    }
+                    return Err(AgentEvent::Done(CANCEL_DONE_MSG.to_string()));
+                }
+                _ = Self::wait_estop_engaged(estop_rx.as_mut()) => {
+                    self.clear_rate_limit_status(&context.session_key);
+                    if let Some(sink) = stream_sink {
+                        sink.error(ESTOP_SINK_MSG);
+                    }
+                    return Err(AgentEvent::Done(ESTOP_DONE_MSG.to_string()));
+                }
+            };
+            match call_result {
+                Ok(resp) => {
+                    maybe_resp = Some(resp);
+                    break;
+                }
+                Err(e) => {
+                    last_err = e;
+                    warn!(
+                        "[AgentLoop] network-wait probe {retries}/{max_retries} failed: {}",
+                        last_err
+                    );
+                }
+            }
+        }
+        // 环出口统一清快照（成功 break / 次数耗尽 / 预算终局三路都过这里；
+        // E-STOP abort 路径由读侧过期兜底——限流环同注）。
+        self.clear_rate_limit_status(&context.session_key);
+        if maybe_resp.is_none() {
+            // 「终局诚实」：预算耗尽 / 次数耗尽分层（限流环同型），原始
+            // 错误保留（诊断保真）。
+            last_err = if budget_exhausted {
+                format!(
+                    "网络不可达，等待网络恢复超过 {budget_secs} 秒预算（已探测 {retries} 次），停止等待"
+                )
+            } else {
+                format!("网络不可达，已探测 {retries} 次：{}", last_err)
             };
         }
         Ok((maybe_resp, last_err))

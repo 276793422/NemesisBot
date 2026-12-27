@@ -1905,6 +1905,11 @@ mod k4_user_dispatch_tests;
 mod chat_log_timing_tests;
 #[cfg(test)]
 mod rate_limit_retry_tests;
+// B66（2026-12-27）网络不可达等待环回归：断网形态进环恢复（探测进度帧/
+// 快照）/ 次数与预算耗尽结构化终局 / refused 与流中断形态留 transient /
+// 限流优先 / retries=0 禁环落回现行为 / 配置覆盖生效。
+#[cfg(test)]
+mod network_wait_tests;
 // BUG-3（2026-11-25 远程 home 取证）transient 环「显式进度」回归：
 // 真等待形态进度帧/快照/退避梯子可见、立即拒绝形态零噪声、全出口清快照。
 #[cfg(test)]

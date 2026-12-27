@@ -2825,3 +2825,709 @@ async fn test_dispatch_loop_survives_panic_and_delivers_next() {
         .expect("panic 后环必须存活并继续派发（good 通道未收到 = 环已死）");
     assert_eq!(good.sent_messages(), vec!["second (must land)"]);
 }
+
+// === B60 出站续投（档 1）===
+
+/// 前 `fail_times` 次 send 失败、之后成功；记录全部成功送达的消息。
+/// 续投重投链的确定性 mock（首拍失败 → 回插 → 次拍成功）。
+struct FlakyThenOkChannel {
+    name: String,
+    fail_times: u32,
+    calls: std::sync::atomic::AtomicU32,
+    sent: Arc<parking_lot::RwLock<Vec<String>>>,
+}
+
+impl FlakyThenOkChannel {
+    fn new(name: &str, fail_times: u32) -> Self {
+        Self {
+            name: name.to_string(),
+            fail_times,
+            calls: std::sync::atomic::AtomicU32::new(0),
+            sent: Arc::new(parking_lot::RwLock::new(Vec::new())),
+        }
+    }
+
+    fn sent_messages(&self) -> Vec<String> {
+        self.sent.read().clone()
+    }
+}
+
+#[async_trait]
+impl Channel for FlakyThenOkChannel {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    async fn start(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn stop(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn send(&self, msg: OutboundMessage) -> Result<()> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n < self.fail_times {
+            Err(NemesisError::Channel(format!("flaky failure #{n}")))
+        } else {
+            self.sent.write().push(msg.content);
+            Ok(())
+        }
+    }
+}
+
+/// 入箱 → 首档退避未到无事 → 越档首拍重投仍失败（回插键队首）→
+/// 越档次拍成功出箱。直接驱动 outbox_tick（不经后台环，虚拟时钟
+/// 逐步喂，断言全确定性）。
+#[tokio::test(start_paused = true)]
+async fn b60_outbox_flaky_retry_delivered() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(FlakyThenOkChannel::new("flaky", 1));
+    mgr.register(ch.clone()).await.unwrap();
+    mgr.set_outbox_policy(OutboxPolicy {
+        ttl_secs: 0,
+        backoff_ladder_secs: vec![1],
+        ..Default::default()
+    });
+
+    mgr.outbox_enqueue(OutboundMessage::new("flaky", "c1", "retry me"));
+    assert_eq!(mgr.outbox_len(), 1);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_enqueued
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+
+    // 首档（梯子 [1] → 入箱 + 1s）未到：tick 无事发生。
+    mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 1);
+    assert!(ch.sent_messages().is_empty());
+
+    // 越过首档：首拍重投仍失败 → 回插键队首 + 退避 1s。
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 1);
+    assert!(ch.sent_messages().is_empty());
+    assert_eq!(
+        mgr.metrics()
+            .outbox_retry_delivered
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+
+    // 次拍：成功出箱。
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 0);
+    assert_eq!(ch.sent_messages(), vec!["retry me".to_string()]);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_retry_delivered
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
+/// 续投次数耗尽诚实弃投：max_attempts=2 → 两拍重投全败 →
+/// dropped_exhausted=1、箱清空、不再回插。
+#[tokio::test(start_paused = true)]
+async fn b60_outbox_exhausted_drops_after_budget() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(FailingStubChannel::new("dead"));
+    mgr.register(ch).await.unwrap();
+    mgr.set_outbox_policy(OutboxPolicy {
+        max_attempts: 2,
+        ttl_secs: 0,
+        backoff_ladder_secs: vec![1],
+        ..Default::default()
+    });
+
+    mgr.outbox_enqueue(OutboundMessage::new("dead", "c1", "goner"));
+
+    // 拍 1：失败 → attempts=1 < 2 → 回插。
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 1);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_dropped_exhausted
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+
+    // 拍 2：失败 → attempts=2 >= 2 → 诚实弃投。
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 0);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_dropped_exhausted
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
+/// TTL 诚实弃投：退避梯子（60s）未到但 TTL（5s）先行过期 →
+/// dropped_expired=1。ttl 优先于退避——不投递过期消息。
+#[tokio::test(start_paused = true)]
+async fn b60_outbox_ttl_expiry_drops_honestly() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(FailingStubChannel::new("dead"));
+    mgr.register(ch).await.unwrap();
+    mgr.set_outbox_policy(OutboxPolicy {
+        max_attempts: 99,
+        ttl_secs: 5,
+        backoff_ladder_secs: vec![60],
+        ..Default::default()
+    });
+
+    mgr.outbox_enqueue(OutboundMessage::new("dead", "c1", "stale"));
+
+    // 未到期：tick 无事。
+    mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 1);
+
+    // 越过 TTL：诚实弃投。
+    tokio::time::advance(std::time::Duration::from_secs(6)).await;
+    mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 0);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_dropped_expired
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
+/// 入箱资格闸直测：默认策略放行；镜像（sync_via 盖章）/ 停机旗标 /
+/// 策略关闸 / max_attempts=0 全部拒绝。
+#[tokio::test]
+async fn b60_outbox_wants_gates() {
+    let mgr = Arc::new(ChannelManager::new());
+    let plain = OutboundMessage::new("ch", "c", "x");
+    assert!(mgr.outbox_wants(&plain));
+
+    let mut mirror = plain.clone();
+    mirror.meta.sync_via = Some("web".to_string());
+    assert!(!mgr.outbox_wants(&mirror));
+
+    mgr.stop_all().await.unwrap();
+    assert!(!mgr.outbox_wants(&plain));
+
+    let mgr2 = Arc::new(ChannelManager::new());
+    mgr2.set_outbox_policy(OutboxPolicy {
+        enabled: false,
+        ..Default::default()
+    });
+    assert!(!mgr2.outbox_wants(&plain));
+
+    let mgr3 = Arc::new(ChannelManager::new());
+    mgr3.set_outbox_policy(OutboxPolicy {
+        max_attempts: 0,
+        ..Default::default()
+    });
+    assert!(!mgr3.outbox_wants(&plain));
+}
+
+/// 通道缺席（永久配置错误）不入箱：主环 dropped_not_found 照旧、
+/// outbox_enqueued 恒 0——续投救不了不存在的通道。
+#[tokio::test(start_paused = true)]
+async fn b60_outbox_channel_missing_not_enqueued() {
+    let mgr = Arc::new(ChannelManager::new());
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+
+    tx.send(OutboundMessage::new("nonexistent", "c1", "lost"))
+        .await
+        .unwrap();
+    // 主环拾取 + 续投环数拍：虚拟时钟一次给足窗口。
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+
+    assert_eq!(mgr.outbox_len(), 0);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_enqueued
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        mgr.metrics()
+            .dropped_not_found
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    drop(tx);
+}
+
+/// 镜像消息（sync_via 盖章）不入箱：send 失败照旧记账（send_errors），
+/// 但重投只承接用户出站，不二次扩散 sync 副本。
+#[tokio::test]
+async fn b60_outbox_mirror_not_enqueued() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(FailingStubChannel::new("fail"));
+    mgr.register(ch).await.unwrap();
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+
+    let mut msg = OutboundMessage::new("fail", "c1", "mirror copy");
+    msg.meta.sync_via = Some("web".to_string());
+    tx.send(msg).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    assert_eq!(mgr.outbox_len(), 0);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_enqueued
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        mgr.metrics()
+            .send_errors
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    drop(tx);
+}
+
+/// 全链路：主环首发失败入箱 → 续投环退避重投 → 成功送达。后台环
+/// 驱动形态（start_paused auto-advance 喂 timer），验证 spawn 的
+/// outbox_retry_loop 真的在跑。
+#[tokio::test(start_paused = true)]
+async fn b60_outbox_end_to_end_retry_delivered() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(FlakyThenOkChannel::new("flaky", 1));
+    mgr.register(ch.clone()).await.unwrap();
+    mgr.set_outbox_policy(OutboxPolicy {
+        ttl_secs: 0,
+        backoff_ladder_secs: vec![1],
+        ..Default::default()
+    });
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+
+    tx.send(OutboundMessage::new("flaky", "c1", "e2e retry"))
+        .await
+        .unwrap();
+    // 首发失败入箱 → 退避 1s 重投成功：虚拟时钟一次给足窗口。
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+
+    assert_eq!(ch.sent_messages(), vec!["e2e retry".to_string()]);
+    assert_eq!(mgr.outbox_len(), 0);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_enqueued
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        mgr.metrics()
+            .outbox_retry_delivered
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    drop(tx);
+}
+
+/// 容量保险丝：箱满（OUTBOX_QUEUE_CAP）后丢**新到**消息（dropped_full
+/// 计数），存量保序不破坏（队首仍是首条入箱消息）。
+#[tokio::test]
+async fn b60_outbox_capacity_fuse_drops_newest() {
+    let mgr = Arc::new(ChannelManager::new());
+    mgr.set_outbox_policy(OutboxPolicy {
+        ttl_secs: 0,
+        backoff_ladder_secs: vec![3600],
+        ..Default::default()
+    });
+    for i in 0..OUTBOX_QUEUE_CAP {
+        mgr.outbox_enqueue(OutboundMessage::new("ch", "c", &format!("m{i}")));
+    }
+    assert_eq!(mgr.outbox_len(), OUTBOX_QUEUE_CAP);
+
+    mgr.outbox_enqueue(OutboundMessage::new("ch", "c", "overflow"));
+    assert_eq!(mgr.outbox_len(), OUTBOX_QUEUE_CAP);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_dropped_full
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        mgr.metrics()
+            .outbox_enqueued
+            .load(std::sync::atomic::Ordering::Relaxed),
+        OUTBOX_QUEUE_CAP as u64
+    );
+    // 存量保序：队首 = 首条入箱消息。
+    assert_eq!(mgr.outbox.lock().front().unwrap().msg.content, "m0");
+}
+
+/// 建议等待只算各键队首（2026-12-27 二审边界回归）：队首退避期间，同键
+/// 非队首条目可以先到期（先入箱先到期）。修复前建议等待对全队列取 min
+/// ——非队首过期条目把返回值压成 0 → outbox_retry_loop sleep(0) 热旋转
+/// 到队首退避到期（最长一个梯子档，纯烧 CPU 无事可做）。修复后返回值 =
+/// 队首剩余退避。
+#[tokio::test(start_paused = true)]
+async fn b60_outbox_wait_hint_counts_key_heads_only() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(FailingStubChannel::new("dead"));
+    mgr.register(ch).await.unwrap();
+    mgr.set_outbox_policy(OutboxPolicy {
+        ttl_secs: 0,
+        backoff_ladder_secs: vec![10, 300],
+        ..Default::default()
+    });
+
+    // msg1 入箱（T+10 到期）→ T+10 重投#1 失败 → attempts=1 → 回插拿
+    // ladder[1]=300s 退避（T+310 到期）；T+20 再拍队首未到期无事。
+    mgr.outbox_enqueue(OutboundMessage::new("dead", "c1", "m1"));
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    mgr.outbox_tick().await;
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 1);
+
+    // msg2 同键入箱（T+30 到期，早于队首的 T+310）。
+    mgr.outbox_enqueue(OutboundMessage::new("dead", "c1", "m2"));
+    assert_eq!(mgr.outbox_len(), 2);
+
+    // 越过 msg2 的 first_wait（此刻 T+30，msg2 已到期但被键头阻塞）：
+    // 修复语义 = 建议等待取队首剩余退避 280s；bug 形态 = min 含过期
+    // 非队首 → 0 → 热旋转。
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    let wait = mgr.outbox_tick().await;
+    assert_eq!(wait, std::time::Duration::from_secs(280));
+
+    // 收敛正确性：睡满建议时长后下一拍队首照常派发失败回插（attempts=2
+    // → ladder[2] 越界钳末档 300s），msg2 继续被键头阻塞、保序不破坏
+    // （队首仍 m1）。
+    tokio::time::advance(std::time::Duration::from_secs(280)).await;
+    let wait2 = mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 2);
+    assert_eq!(mgr.outbox.lock().front().unwrap().msg.content, "m1");
+    assert_eq!(wait2, std::time::Duration::from_secs(300));
+}
+
+/// 默认梯子的重投节奏回归锁（2026-12-28）：梯子 [10,30,60,120,300] ×
+/// max_attempts=5 的重投时刻 = T+10 / +40 / +100 / +220 / +520。旧实现
+/// 第 k 次重投失败后取 ladder[k-1]——首档用两次（10/10/30/60/120），末档
+/// 300s 在默认预算内永远用不到，与 config 文档「超出梯子长度取末档」
+/// 对不上。
+#[tokio::test(start_paused = true)]
+async fn b60_outbox_default_ladder_cadence() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(FailingStubChannel::new("dead"));
+    mgr.register(ch.clone()).await.unwrap();
+
+    mgr.outbox_enqueue(OutboundMessage::new("dead", "c1", "m1"));
+    let exhausted = || {
+        mgr.metrics()
+            .outbox_dropped_exhausted
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+
+    // (距上一拍的推进秒数, 本次重投失败后的建议等待秒数)：入箱首等
+    // ladder[0]=10 → 重投#1；此后每次失败后的等待 = 梯子下一档。
+    for (advance_secs, expect_wait) in [(10, 30), (30, 60), (60, 120), (120, 300)] {
+        tokio::time::advance(std::time::Duration::from_secs(advance_secs)).await;
+        let wait = mgr.outbox_tick().await;
+        assert_eq!(
+            wait,
+            std::time::Duration::from_secs(expect_wait),
+            "advance {advance_secs}s: backoff after this retry must be {expect_wait}s"
+        );
+        assert_eq!(mgr.outbox_len(), 1);
+        assert_eq!(exhausted(), 0);
+    }
+
+    // 第 5 次重投（T+520）失败 → 预算耗尽诚实弃投。
+    tokio::time::advance(std::time::Duration::from_secs(300)).await;
+    mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 0);
+    assert_eq!(exhausted(), 1);
+}
+
+/// 梯子比预算短时取末档：梯子 [5,7] × max_attempts=4 → 重投时刻
+/// T+5 / +12 / +19 / +26（第 3 次失败后 ladder[2] 越界钳末档 7s）。
+#[tokio::test(start_paused = true)]
+async fn b60_outbox_ladder_clamps_to_last_step() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(FailingStubChannel::new("dead"));
+    mgr.register(ch.clone()).await.unwrap();
+    mgr.set_outbox_policy(OutboxPolicy {
+        max_attempts: 4,
+        ttl_secs: 0,
+        backoff_ladder_secs: vec![5, 7],
+        ..Default::default()
+    });
+
+    mgr.outbox_enqueue(OutboundMessage::new("dead", "c1", "m1"));
+    // 入箱首等 ladder[0]=5 → T+5 重投#1 失败 → 等 ladder[1]=7。
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    let wait = mgr.outbox_tick().await;
+    assert_eq!(wait, std::time::Duration::from_secs(7));
+    assert_eq!(mgr.outbox_len(), 1);
+    // T+12 / T+19 重投#2、#3 失败 → ladder[2]、ladder[3] 越界钳末档 7s。
+    for at_secs in [12, 19] {
+        tokio::time::advance(std::time::Duration::from_secs(7)).await;
+        let wait = mgr.outbox_tick().await;
+        assert_eq!(
+            wait,
+            std::time::Duration::from_secs(7),
+            "retry at T+{at_secs}: beyond-ladder step must clamp to last step"
+        );
+        assert_eq!(mgr.outbox_len(), 1);
+    }
+    // T+26 重投#4 失败 → 预算（4 次）耗尽诚实弃投。
+    tokio::time::advance(std::time::Duration::from_secs(7)).await;
+    mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 0);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_dropped_exhausted
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
+/// 新入箱条目不被别键长退避拖住（2026-12-28 收尾全检补发现的缺陷，六轮
+/// 审查均未覆盖）：重投环睡满「队首最近到期时刻」的窗口里（最长一个
+/// 梯子末档），新失败消息没有唤醒源——c1 毒消息在 300s 末档退避里，
+/// c2 新失败消息的首次重投本该 T+21 到点，修复前被拖到环下次醒（最长
+/// 晚约 290s，毒消息窗口里全箱新条目都跟着等）。修复 = 环单次睡眠封顶
+/// OUTBOX_IDLE_POLL_SECS（后台环驱动，start_paused 虚拟时钟逐步喂）。
+#[tokio::test(start_paused = true)]
+async fn b60_outbox_new_entry_not_delayed_by_other_key_backoff() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(FlakyThenOkChannel::new("dead", u32::MAX));
+    mgr.register(ch.clone()).await.unwrap();
+    mgr.set_outbox_policy(OutboxPolicy {
+        ttl_secs: 0,
+        backoff_ladder_secs: vec![10, 300],
+        ..Default::default()
+    });
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+
+    // c1 毒消息：T+0 首发失败入箱 → T+10 重投#1 失败 → ladder[1]=300s
+    // 末档退避（T+310 才再投）。
+    tx.send(OutboundMessage::new("dead", "c1", "poison"))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+    assert_eq!(
+        ch.calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "poison: 首发 + T+10 重投#1 = 2 次 send"
+    );
+
+    // c2 新失败消息 T+11 入箱：首次重投必须 T+21 到点发生（封顶修复前
+    // 环睡到 T+310 才看到它，此处 calls 停在 3）。
+    tx.send(OutboundMessage::new("dead", "c2", "fresh"))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+    assert_eq!(
+        ch.calls.load(std::sync::atomic::Ordering::SeqCst),
+        4,
+        "fresh 的首次重投必须不被 c1 的 300s 退避拖住（两条各首发+重投共 4 次）"
+    );
+    drop(tx);
+}
+
+// === B60 × 项 C 分工：通知钩子的重投接管声明 ===
+
+/// 接管声明透传直测：未接线恒 false；接线后成功回调的声明不生效（成功
+/// 没有重投可接管），失败回调（send 失败 / 通道缺席）的声明原样透传。
+#[tokio::test]
+async fn notify_hook_takeover_flag_follows_hook_verdict() {
+    let mgr = Arc::new(ChannelManager::new());
+    mgr.register(Arc::new(StubChannel::new("ok")))
+        .await
+        .unwrap();
+    mgr.register(Arc::new(FailingStubChannel::new("dead")))
+        .await
+        .unwrap();
+
+    let ok = mgr
+        .dispatch_outbound_with_takeover(OutboundMessage::new("ok", "c", "hi"))
+        .await;
+    assert!(ok.result.is_ok());
+    assert!(!ok.retry_taken_over);
+    let failing = mgr
+        .dispatch_outbound_with_takeover(OutboundMessage::new("dead", "c", "hi"))
+        .await;
+    assert!(failing.result.is_err());
+    assert!(!failing.retry_taken_over);
+    let missing = mgr
+        .dispatch_outbound_with_takeover(OutboundMessage::new("nope", "c", "hi"))
+        .await;
+    assert!(missing.result.is_err());
+    assert!(!missing.retry_taken_over);
+
+    mgr.set_notify_hook(std::sync::Arc::new(|_msg, _result| true));
+    let ok = mgr
+        .dispatch_outbound_with_takeover(OutboundMessage::new("ok", "c", "hi"))
+        .await;
+    assert!(ok.result.is_ok());
+    assert!(!ok.retry_taken_over);
+    let failing = mgr
+        .dispatch_outbound_with_takeover(OutboundMessage::new("dead", "c", "hi"))
+        .await;
+    assert!(failing.result.is_err());
+    assert!(failing.retry_taken_over);
+    let missing = mgr
+        .dispatch_outbound_with_takeover(OutboundMessage::new("nope", "c", "hi"))
+        .await;
+    assert!(missing.result.is_err());
+    assert!(missing.retry_taken_over);
+}
+
+/// 钩子声明接管 → 主环失败臂不入内存箱：项 C 持久化箱已收下同一条
+/// 消息的重投，双箱并存时慢失败形态下会并发重投。钩子只被调用一次
+/// （首发失败），续投环不接手。
+#[tokio::test(start_paused = true)]
+async fn b60_hook_takeover_skips_inbox_on_first_failure() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(FailingStubChannel::new("dead"));
+    mgr.register(ch.clone()).await.unwrap();
+    let failures_seen = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = Arc::clone(&failures_seen);
+    mgr.set_notify_hook(std::sync::Arc::new(move |_msg, result| {
+        if result.is_err() {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        true
+    }));
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+
+    tx.send(OutboundMessage::new("dead", "c1", "durable obligation"))
+        .await
+        .unwrap();
+    // 虚拟时钟越过默认首档（10s）：若误入箱，续投环此刻会重投并再次
+    // 触发钩子。
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+
+    assert_eq!(
+        failures_seen.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "只有首发一次真实投递尝试"
+    );
+    assert_eq!(mgr.outbox_len(), 0);
+    let m = mgr.metrics();
+    assert_eq!(
+        m.outbox_enqueued.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+    assert_eq!(m.send_errors.load(std::sync::atomic::Ordering::Relaxed), 1);
+    drop(tx);
+}
+
+/// 钩子在场但未接管 → 主环失败臂照常入箱：接管声明是唯一分流依据
+/// （无 task_id 的普通回复 / 义务非 pending / 入箱失败都走这条）。
+#[tokio::test(start_paused = true)]
+async fn b60_hook_not_taking_over_enqueues_as_usual() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(FailingStubChannel::new("dead"));
+    mgr.register(ch.clone()).await.unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = Arc::clone(&calls);
+    mgr.set_notify_hook(std::sync::Arc::new(move |_msg, _result| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        false
+    }));
+    mgr.start_dispatch_loop().unwrap();
+    let tx = mgr.outbound_sender();
+
+    tx.send(OutboundMessage::new("dead", "c1", "plain reply"))
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    assert_eq!(mgr.outbox_len(), 1);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "首发一次回调，尚未到重投时刻"
+    );
+    assert_eq!(
+        mgr.metrics()
+            .outbox_enqueued
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    drop(tx);
+}
+
+/// 续投失败时钩子接管 → 移交出箱：不回插、不计弃投、不计送达。典型
+/// 形态 = 首发时义务行还没落库（钩子拒接，消息进内存箱），重投再失败
+/// 时义务已 pending，钩子收下——重投义务从内存箱移交持久化箱。
+#[tokio::test(start_paused = true)]
+async fn b60_hook_takeover_on_retry_hands_over_entry() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(FailingStubChannel::new("dead"));
+    mgr.register(ch.clone()).await.unwrap();
+    mgr.set_outbox_policy(OutboxPolicy {
+        ttl_secs: 0,
+        backoff_ladder_secs: vec![10],
+        ..Default::default()
+    });
+    // 第 1 次回调（重投#1）不接管，第 2 次（重投#2）起接管。
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = Arc::clone(&calls);
+    mgr.set_notify_hook(std::sync::Arc::new(move |_msg, _result| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1
+    }));
+
+    mgr.outbox_enqueue(OutboundMessage::new("dead", "c1", "late obligation"));
+
+    // T+10：重投#1 失败，钩子尚未接管 → 回插。
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 1);
+
+    // T+20：重投#2 失败，钩子接管 → 移交出箱。
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    mgr.outbox_tick().await;
+    assert_eq!(mgr.outbox_len(), 0);
+    let m = mgr.metrics();
+    assert_eq!(
+        m.outbox_dropped_exhausted
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "移交不是弃投"
+    );
+    assert_eq!(
+        m.outbox_retry_delivered
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+
+/// 接管优先于次数预算：第 max_attempts 次重投失败时钩子声明接管 = 移交
+/// 持久化箱，不是弃投。
+#[tokio::test(start_paused = true)]
+async fn b60_hook_takeover_outranks_retry_budget() {
+    let mgr = Arc::new(ChannelManager::new());
+    let ch = Arc::new(FailingStubChannel::new("dead"));
+    mgr.register(ch.clone()).await.unwrap();
+    mgr.set_outbox_policy(OutboxPolicy {
+        max_attempts: 1,
+        ttl_secs: 0,
+        backoff_ladder_secs: vec![10],
+        ..Default::default()
+    });
+    mgr.set_notify_hook(std::sync::Arc::new(|_msg, _result| true));
+
+    mgr.outbox_enqueue(OutboundMessage::new("dead", "c1", "last chance"));
+    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    mgr.outbox_tick().await;
+
+    assert_eq!(mgr.outbox_len(), 0);
+    assert_eq!(
+        mgr.metrics()
+            .outbox_dropped_exhausted
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}

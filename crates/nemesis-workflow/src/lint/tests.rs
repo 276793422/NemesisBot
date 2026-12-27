@@ -543,12 +543,15 @@ fn l_timeout_parsable_and_zero_stay_silent() {
     }
 }
 
-// BUG-20261129-008（F5）：复合节点（loop/parallel）内联子节点的
-// retry_count/timeout/depends_on/is_terminal 是死配置——解析器接受、
-// validate 不拒，但全部内联执行路径不兑现。草稿期点名让作者当轮自纠。
+// BUG-20261129-008（F5）+ B62（2026-12-27）死配置面收口：复合节点
+// （loop/parallel）内联子节点的 retry_count/timeout 已在内联执行中生效
+// （scheduler 同源 execute_node_with_retry_timeout 共用函数）——不再预警；
+// depends_on（不影响 loop 数组顺序 / parallel 并发）与 is_terminal（不
+// 产生输出合并）仍是死字段——草稿期点名让作者当轮自纠。
 
 #[test]
-fn l_composite_child_dead_fields_warn() {
+fn l_composite_child_retry_timeout_now_live_no_warning() {
+    // B62：子节点 retry_count/timeout 生效，不再预警（收口回归锁）。
     let loop_node = node(
         "lp",
         "loop",
@@ -556,7 +559,41 @@ fn l_composite_child_dead_fields_warn() {
             "mode": "counter",
             "nodes": [
                 {"id": "c1", "node_type": "delay", "config": {"seconds": 0},
-                 "retry_count": 3, "timeout": "30s"},
+                 "retry_count": 3, "timeout": "30s"}
+            ]
+        }),
+    );
+    let par_node = node(
+        "pp",
+        "parallel",
+        serde_json::json!({
+            "branches": [
+                {"id": "b1", "node_type": "delay", "config": {"seconds": 0},
+                 "retry_count": 2, "timeout": "1m"}
+            ]
+        }),
+    );
+    let w = wf(
+        vec![loop_node, par_node],
+        vec![TriggerConfig {
+            trigger_type: "cron".into(),
+            config: HashMap::new(),
+        }],
+    );
+    assert!(lint(&w).is_empty(), "{:?}", lint(&w));
+}
+
+#[test]
+fn l_composite_child_dead_fields_warn() {
+    // depends_on / is_terminal 仍是死字段（B62 只收口 retry_count/timeout）。
+    let loop_node = node(
+        "lp",
+        "loop",
+        serde_json::json!({
+            "mode": "counter",
+            "nodes": [
+                {"id": "c1", "node_type": "delay", "config": {"seconds": 0},
+                 "depends_on": ["x"], "is_terminal": true},
                 {"id": "c2", "node_type": "delay", "config": {"seconds": 0}}
             ]
         }),
@@ -583,9 +620,13 @@ fn l_composite_child_dead_fields_warn() {
     let loop_warn = warnings.iter().find(|x| x.contains("lp")).unwrap();
     assert!(
         loop_warn.contains("c1")
-            && loop_warn.contains("retry_count")
-            && loop_warn.contains("timeout"),
+            && loop_warn.contains("depends_on")
+            && loop_warn.contains("is_terminal"),
         "loop 预警必须点名子节点与死字段: {loop_warn}"
+    );
+    assert!(
+        loop_warn.contains("字段（depends_on/is_terminal）"),
+        "死字段清单必须只含 depends_on/is_terminal（retry_count/timeout 已生效）: {loop_warn}"
     );
     let par_warn = warnings.iter().find(|x| x.contains("pp")).unwrap();
     assert!(

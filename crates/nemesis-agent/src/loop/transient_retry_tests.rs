@@ -30,6 +30,13 @@ fn test_config() -> AgentConfig {
 /// **错误形态词**（os error 10051 网络不可达 → is_unreachable_error_shape
 /// 命中）而非失败耗时——start_paused 虚拟时钟只推进 tokio::time，std
 /// Instant::elapsed() 走真实时钟，瞬时 mock 失败耗时 <1s 判不了真等待。
+///
+/// ⚠️ B66（2026-12-27）：裸 unreachable 形态首呼已分流进网络等待环
+/// （network_wait_tests）——本文件的测试意图是 transient 环进度帧三板斧
+/// （BUG-3），错误形态用「流中断前缀 + os error 10051」：流中断形态被
+/// 等待环分流条件显式排除（partial 拼接语义留在 transient 环），且
+/// unreachable 形态词仍给 transient 环退避资格——唯一同时命中
+/// 「transient 环 + 真退避」的 mock 形态。
 struct SlowTransientThenSuccess {
     calls: std::sync::atomic::AtomicUsize,
     fail_times: usize,
@@ -64,8 +71,8 @@ impl LlmProvider for SlowTransientThenSuccess {
     }
 }
 
-const TRANSIENT_ERR: &str = "connect error (model test-model): error sending request for url \
-     (http://10.255.255.1/v1): os error 10051: 网络不可达。";
+const TRANSIENT_ERR: &str = "stream interrupted from provider test-model: error sending request \
+     for url (http://10.255.255.1/v1): os error 10051: 网络不可达。";
 
 /// 立即拒绝形态：connect refused 不命中 unreachable 词表 + 瞬时失败耗时
 /// <1s → backoff_eligible=false（零退避零进度帧的 CI mock 链形态）。

@@ -18,6 +18,33 @@ pub(crate) const GRACE_ROUND_NUDGE: &str = "工具调用预算已用尽，不要
 /// to get a successful response.
 pub(crate) const MAX_TRANSIENT_RETRIES: u32 = 3;
 
+/// 网络不可达等待环（B66，2026-12-27）：断网/路由不可达形态的长等待重试
+/// 环——限流环同构（梯子 + 预算 + 快照 + 进度帧 + 三闸）。形态识别
+/// `is_unreachable_error_shape`（os error 10051/10065/10060 与 errno 文案；
+/// 刻意排除 connection refused 与 DNS 解析失败——等待无意义，维持
+/// transient 快速环）。此前这类形态落 transient 环（3 次 1/2/4s ≈7s
+/// 终局），断网超过数秒任务即失败终止需人手动重发；等待环在网络恢复后
+/// 自动续跑同一调用（探测性重试：调用成功即出环）。
+/// 等待梯子（秒）：前 3 档快速抓秒级抖动（WiFi 切换/VPN 重连），后 7 档
+/// 放宽等网络恢复；总跨度 1210s，与默认预算 1800s 匹配。
+pub(crate) const NETWORK_WAIT_BACKOFF_LADDER: [u64; 10] =
+    [10, 20, 40, 60, 90, 120, 150, 180, 240, 300];
+
+/// 网络等待环总预算默认 1800s（等待 + 调用累计）——0 = 不限。
+/// `agents.defaults.network_wait_budget_secs` 覆盖。
+pub const DEFAULT_NETWORK_WAIT_BUDGET_SECS: u64 = 1800;
+
+/// 网络等待环默认探测次数。0 = 禁环（不可达形态落回 transient 快速环，
+/// 即 2026-12-27 之前的行为）。`agents.defaults.network_wait_retries` 覆盖。
+pub(crate) const DEFAULT_NETWORK_WAIT_RETRIES: i64 = 10;
+
+/// 网络等待环探测梯子取值（attempt 从 1 起计；超出阶梯长度取末档）。
+pub(crate) fn network_wait_ladder_secs(attempt: u32) -> u64 {
+    NETWORK_WAIT_BACKOFF_LADDER[(attempt as usize)
+        .saturating_sub(1)
+        .min(NETWORK_WAIT_BACKOFF_LADDER.len() - 1)]
+}
+
 /// 429 限流重试环：限流重试间隔阶梯（秒）——
 /// 前 4 档翻倍爬升抓瞬时抖动，后 6 档每档 +30s 线性放宽等限流窗口过去；
 /// 总跨度 885s ≈ 14.8 分钟。上游带 Retry-After 时取 max(上游要求, 阶梯值)

@@ -5,7 +5,10 @@
 //! - **记账钩子**（[`notify_accounting`]，接线进
 //!   `ChannelManager::set_notify_hook`）：每次真实投递尝试后推进
 //!   notify_state——Ok → `channel_accepted`（+ 清重试债）；Err → 失败入箱
-//!   （守卫：仅 `pending` 义务行入箱）。
+//!   （守卫：仅 `pending` 义务行入箱）。返回值 = **重投接管声明**：
+//!   失败已入持久化箱时返回 true，`ChannelManager` 的内存续投箱（B60）
+//!   不再收同一条消息——同一义务双箱并存，单次投递慢失败时两箱并发
+//!   重投（用户收到两条相同的最终回复）。
 //! - **重试 sweeper**（[`sweep_once`] + [`spawn_sweeper`]）：到期行重投
 //!   （复用 `dispatch_outbound`——钩子自动记账，无双重计数：UPSERT 按
 //!   delivery_key 幂等）；死信闸（age 7 天 / attempts 1000，同款）。
@@ -15,6 +18,8 @@
 //!
 //! 纪律：钩子/sweeper 内部错误只 warn 留痕，绝不上抛炸投递主链路
 //! （记账是辅助台账；与 cluster.rs record_delivery 同款「留痕不阻断」）。
+//! 接管声明只在「入箱成功」时为 true——记账/入箱自身失败一律按未接管
+//! 返回，消息留在内存续投箱（宁可多一条重投路径，不可无人兜底）。
 
 use std::sync::Arc;
 
@@ -39,16 +44,36 @@ pub(crate) fn install_notify_db(db: Arc<TaskDb>) {
 
 /// 记账钩子体：消息携带 `meta.task_id`（只有集群续行最终回复携带）且
 /// db 已接线才记账；其余消息零开销直通。
+///
+/// 返回「本次失败的重投是否已由持久化重试箱接管」（B60 分工闸，
+/// 2026-12-28）：`true` = 义务行 pending 且已入 `notify_outbox`，后续
+/// 重投归本模块的 sweeper，`ChannelManager` 的内存续投箱不得再收同一条
+/// 消息；`false` = 未接管（投递成功 / 无 task_id / db 未接线 / 义务非
+/// pending / 入箱失败），内存箱按自己的策略续投。内核见
+/// [`account_delivery`]（按 db 实例参数化，测试用临时库直驱）。
 pub(crate) fn notify_accounting(
     msg: &OutboundMessage,
     result: &Result<(), nemesis_types::error::NemesisError>,
-) {
+) -> bool {
     let Some(task_id) = msg.meta.task_id.as_deref() else {
-        return;
+        return false;
     };
     let Some(db) = NOTIFY_DB.get() else {
         tracing::debug!("[Notify] db not installed, skip accounting for task {task_id}");
-        return;
+        return false;
+    };
+    account_delivery(db, msg, result)
+}
+
+/// [`notify_accounting`] 的内核：对给定账本库记一次投递结果，返回重投
+/// 接管声明（语义见 [`notify_accounting`]）。
+fn account_delivery(
+    db: &TaskDb,
+    msg: &OutboundMessage,
+    result: &Result<(), nemesis_types::error::NemesisError>,
+) -> bool {
+    let Some(task_id) = msg.meta.task_id.as_deref() else {
+        return false;
     };
     match result {
         Ok(()) => {
@@ -69,6 +94,7 @@ pub(crate) fn notify_accounting(
             if let Err(e) = db.notify_remove_by_delivery(task_id) {
                 tracing::warn!("[Notify] clear retry debt failed for {task_id}: {e}");
             }
+            false
         }
         Err(e) => {
             // 失败入箱——先读守卫：仅 pending 义务行产生重试债（已接受/
@@ -85,17 +111,23 @@ pub(crate) fn notify_accounting(
                 tracing::debug!(
                     "[Notify] delivery {task_id} notify_state={state:?} not pending, skip retry enqueue"
                 );
-                return;
+                return false;
             }
             let message = serde_json::to_string(msg).unwrap_or_else(|_| String::new());
             if message.is_empty() {
                 tracing::warn!(
                     "[Notify] outbound message serialize failed, drop retry for {task_id}"
                 );
-                return;
+                return false;
             }
-            if let Err(err) = db.notify_enqueue_failure(task_id, &message, &e.to_string()) {
-                tracing::warn!("[Notify] enqueue retry failed for {task_id}: {err}");
+            match db.notify_enqueue_failure(task_id, &message, &e.to_string()) {
+                Ok(()) => true,
+                Err(err) => {
+                    // 入箱失败 = 持久化箱没接下这条消息：按未接管返回，
+                    // 内存续投箱继续兜（两个箱都没收才是真丢）。
+                    tracing::warn!("[Notify] enqueue retry failed for {task_id}: {err}");
+                    false
+                }
             }
         }
     }

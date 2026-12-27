@@ -698,6 +698,28 @@ impl AgentLoop {
         self.agents_defaults_u64("rate_limit_budget_secs", DEFAULT_RATE_LIMIT_BUDGET_SECS)
     }
 
+    /// 网络等待环（B66）：`agents.defaults.network_wait_retries` 世代快照读
+    /// （同 [`Self::current_rate_limit_retries`] 口径）。缺键 = 默认 10；
+    /// 0 = 禁环（不可达形态落回 transient 快速环，即 2026-12-27 前行为）。
+    pub(crate) fn current_network_wait_retries(&self) -> i64 {
+        let Some(v) = self.config_generation() else {
+            return crate::r#loop::rate_limit::DEFAULT_NETWORK_WAIT_RETRIES;
+        };
+        v.get("agents")
+            .and_then(|a| a.get("defaults"))
+            .and_then(|d| d.get("network_wait_retries"))
+            .and_then(|n| n.as_i64())
+            .unwrap_or(crate::r#loop::rate_limit::DEFAULT_NETWORK_WAIT_RETRIES)
+    }
+
+    /// 网络等待环总预算（秒）。0 = 不限。
+    pub(crate) fn current_network_wait_budget_secs(&self) -> u64 {
+        self.agents_defaults_u64(
+            "network_wait_budget_secs",
+            crate::r#loop::rate_limit::DEFAULT_NETWORK_WAIT_BUDGET_SECS,
+        )
+    }
+
     /// a: capability tier currently in effect (small-model-tool-robustness).
     pub fn tier(&self) -> nemesis_types::capability::ModelTier {
         *self.tier.read()

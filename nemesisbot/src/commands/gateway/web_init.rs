@@ -517,6 +517,16 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
             ),
         );
 
+        // B60 出站续投档 1：config `channels.outbox` 段接线（段/字段缺席 =
+        // serde 默认 true/5/600/默认梯子；enabled=false 显式关闸）。空梯子
+        // 由 manager 侧 effective_ladder 回退默认梯子，装配点不重复裁剪。
+        channel_manager.set_outbox_policy(nemesis_channels::manager::OutboxPolicy {
+            enabled: cfg.channels.outbox.enabled,
+            max_attempts: cfg.channels.outbox.max_attempts,
+            ttl_secs: cfg.channels.outbox.ttl_secs,
+            backoff_ladder_secs: cfg.channels.outbox.backoff_ladder_secs.clone(),
+        });
+
         // channels.web.allow_from 装饰性定性（BUG-20261116-035）：web 入站
         // 身份是每连接临时会话 id（nemesis-web session.rs `web:<uuid>`），
         // 无稳定 sender 可做 allow_list 门控；web 入站准入由 auth_token
@@ -1260,11 +1270,13 @@ pub(crate) async fn init_web(ctx: &GatewayCtx, cluster: &ClusterWiring) -> Resul
             );
         }
 
-        // 项 C：通知记账钩子 + 失败重试 sweeper。钩子在
-        // dispatch_loop 启动前接线（start_dispatch_loop 消费 &Arc<Self>，
-        // 钩子读写同一实例的 Mutex 槽，顺序无竞态但先接为先）。sweeper
-        // 每 tick 惰性读 db 槽（post_agent 注入），槽空 = no-op——本函数
-        // 早于 post_agent 执行，不在此处注入 db。
+        // 项 C：通知记账钩子 + 失败重试 sweeper。钩子返回值 = 重投接管
+        // 声明（B60 分工闸）：带 task_id 且义务 pending 的消息投递失败时
+        // 由本钩子收进 tasks.db 持久化重试箱，ChannelManager 的内存续投箱
+        // 不再收同一条（同一义务双箱并存 = 慢失败形态下并发重投）。此处
+        // 派发环已启动但通道尚未 start、无出站流量；sweeper 每 tick 惰性
+        // 读 db 槽（post_agent 注入），槽空 = no-op——本函数早于
+        // post_agent 执行，不在此处注入 db（钩子在槽空时同样 no-op）。
         channel_manager.set_notify_hook(std::sync::Arc::new(crate::notify::notify_accounting));
         crate::notify::spawn_sweeper(std::sync::Arc::clone(&channel_manager));
 

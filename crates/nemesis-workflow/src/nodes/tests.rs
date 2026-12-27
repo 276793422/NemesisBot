@@ -5650,11 +5650,13 @@ async fn w4a_loop_child_failed_without_error_uses_generic_message() {
     // Actual contract: the loop node reports Failed when it aborted mid-run
     // (honest failure, mirroring every other executor). The scheduler keys
     // off `state != Failed` — an error string alone would be silently
-    // dropped on the success arm.
+    // dropped on the success arm. B62 后 Failed+None 的合成文案由共用函数
+    // （scheduler 同源）提供，loop 侧包位置上下文。
     assert_eq!(result.state, ExecutionState::Failed);
     let err = result.error.unwrap();
     assert!(
-        err.contains("loop iteration 0 node boom failed"),
+        err.contains("loop iteration 0 node boom")
+            && err.contains("reported Failed state without an error detail"),
         "unexpected fallback error: {err}"
     );
     // failed before completing iteration 1
@@ -6754,6 +6756,196 @@ async fn test_parallel_completed_child_still_succeeds() {
         .await
         .unwrap();
     assert_eq!(result.state, ExecutionState::Completed);
+}
+
+// ---------------------------------------------------------------------------
+// B62（2026-12-27）：复合体内联子节点 retry_count/timeout 生效回归锁
+// （BUG-20261129-008 死配置面收口——与 scheduler 顶层同源
+// execute_node_with_retry_timeout 共用函数；retry_count 缺省 0 = 旧行为
+// 逐字节等价）
+// ---------------------------------------------------------------------------
+
+/// 前 `fail_times` 次 Err、之后 Ok 的 flaky 执行器（记录调用次数）。
+struct FlakyThenOkExec {
+    calls: std::sync::atomic::AtomicUsize,
+    fail_times: usize,
+}
+
+#[async_trait]
+impl NodeExecutor for FlakyThenOkExec {
+    async fn execute(
+        &self,
+        node: &NodeDef,
+        _context: &HashMap<String, serde_json::Value>,
+        _wf_ctx: &WorkflowContext,
+    ) -> Result<NodeResult, String> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n < self.fail_times {
+            Err(format!("attempt {} failed", n))
+        } else {
+            Ok(NodeResult {
+                node_id: node.id.clone(),
+                output: serde_json::json!({ "ok": true }),
+                error: None,
+                state: ExecutionState::Completed,
+                started_at: Local::now(),
+                ended_at: Local::now(),
+                metadata: HashMap::new(),
+            })
+        }
+    }
+}
+
+fn registry_with_flaky(fail_times: usize) -> Arc<NodeExecutorRegistry> {
+    let registry = Arc::new(NodeExecutorRegistry::new());
+    registry.register(
+        "flaky",
+        Arc::new(FlakyThenOkExec {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_times,
+        }),
+    );
+    NodeExecutorRegistry::install_composite_executors(&registry);
+    registry
+}
+
+#[tokio::test(start_paused = true)]
+async fn b62_loop_child_retry_count_is_honored() {
+    // 子节点 retry_count=3：前 2 次 Err → 退避重试第 3 次成功，loop 正常
+    // Completed。旧实现首败即终（零重试）——此测试在 B62 前必红。
+    let registry = registry_with_flaky(2);
+    let exec = registry.get("loop").unwrap();
+
+    let mut config = HashMap::new();
+    config.insert("mode".to_string(), serde_json::json!("counter"));
+    config.insert("max_iterations".to_string(), serde_json::json!(1));
+    config.insert(
+        "nodes".to_string(),
+        serde_json::json!([
+            { "id": "c1", "node_type": "flaky", "config": {}, "retry_count": 3 },
+        ]),
+    );
+    let node = make_node("lp", "loop", config);
+    let result = exec
+        .execute(&node, &HashMap::new(), &empty_wf_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        result.state,
+        ExecutionState::Completed,
+        "retry_count=3 必须 2 败后重试成功: {:?}",
+        result.error
+    );
+    assert_eq!(result.output["iterations"], serde_json::json!(1));
+}
+
+#[tokio::test]
+async fn b62_loop_child_retry_default_zero_is_single_attempt() {
+    // retry_count 缺省 0：单次执行首败即终——与旧行为逐字节等价
+    // （存量工作流零迁移的语义锚）。
+    let registry = registry_with_flaky(2);
+    let exec = registry.get("loop").unwrap();
+
+    let mut config = HashMap::new();
+    config.insert("mode".to_string(), serde_json::json!("counter"));
+    config.insert("max_iterations".to_string(), serde_json::json!(1));
+    config.insert(
+        "nodes".to_string(),
+        serde_json::json!([ { "id": "c1", "node_type": "flaky", "config": {} } ]),
+    );
+    let node = make_node("lp", "loop", config);
+    let result = exec
+        .execute(&node, &HashMap::new(), &empty_wf_ctx())
+        .await
+        .unwrap();
+    assert_eq!(result.state, ExecutionState::Failed, "零重试首败即终");
+    let err = result.error.unwrap_or_default();
+    assert!(
+        err.contains("attempt 0 failed"),
+        "错误保留子节点原文: {err}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn b62_parallel_branch_retry_count_is_honored() {
+    let registry = registry_with_flaky(1);
+    let exec = registry.get("parallel").unwrap();
+
+    let mut config = HashMap::new();
+    config.insert(
+        "branches".to_string(),
+        serde_json::json!([
+            { "id": "b1", "node_type": "flaky", "config": {}, "retry_count": 2 },
+        ]),
+    );
+    let node = make_node("par", "parallel", config);
+    let result = exec
+        .execute(&node, &HashMap::new(), &empty_wf_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        result.state,
+        ExecutionState::Completed,
+        "分支 retry_count=2 必须 1 败后重试成功: {:?}",
+        result.error
+    );
+    assert_eq!(result.output["branch_0"]["ok"], serde_json::json!(true));
+}
+
+#[tokio::test(start_paused = true)]
+async fn b62_loop_child_timeout_is_honored() {
+    // 子节点 timeout 生效：慢执行器（60s）+ timeout 1s → 子节点超时
+    // Err 收账，loop 诚实 Failed（错误带 timed out 原文）。start_paused
+    // 虚拟时钟自动推进，零真实等待。（时长形态走 parse_duration 支持的
+    // "1s"——毫秒形态 "100ms" 是记录在案的解析盲区，别在测试里踩。）
+    struct SleepyExec;
+    #[async_trait]
+    impl NodeExecutor for SleepyExec {
+        async fn execute(
+            &self,
+            node: &NodeDef,
+            _context: &HashMap<String, serde_json::Value>,
+            _wf_ctx: &WorkflowContext,
+        ) -> Result<NodeResult, String> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok(NodeResult {
+                node_id: node.id.clone(),
+                output: serde_json::json!({ "ok": true }),
+                error: None,
+                state: ExecutionState::Completed,
+                started_at: Local::now(),
+                ended_at: Local::now(),
+                metadata: HashMap::new(),
+            })
+        }
+    }
+    let registry = Arc::new(NodeExecutorRegistry::new());
+    registry.register("sleepy", Arc::new(SleepyExec));
+    NodeExecutorRegistry::install_composite_executors(&registry);
+    let exec = registry.get("loop").unwrap();
+
+    let mut config = HashMap::new();
+    config.insert("mode".to_string(), serde_json::json!("counter"));
+    config.insert("max_iterations".to_string(), serde_json::json!(1));
+    config.insert(
+        "nodes".to_string(),
+        serde_json::json!([
+            { "id": "c1", "node_type": "sleepy", "config": {}, "timeout": "1s" },
+        ]),
+    );
+    let node = make_node("lp", "loop", config);
+    let result = exec
+        .execute(&node, &HashMap::new(), &empty_wf_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        result.state,
+        ExecutionState::Failed,
+        "子节点超时必须让 loop 诚实 Failed: {:?}",
+        result.error
+    );
+    let err = result.error.unwrap_or_default();
+    assert!(err.contains("timed out"), "错误带子节点超时原文: {err}");
 }
 
 // ---------------------------------------------------------------------------

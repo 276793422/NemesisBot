@@ -187,15 +187,26 @@ impl NodeExecutor for LoopNodeExecutor {
                     }
                 };
 
-                match executor.execute(child_def, &local_ctx, &local_wf_ctx).await {
-                    Ok(result) => {
-                        if result.state == ExecutionState::Failed {
-                            loop_error = result.error.clone().or_else(|| {
-                                Some(format!("loop iteration {} node {} failed", i, child_def.id))
-                            });
-                            iteration_failed = true;
-                            break;
-                        }
+                // B62（2026-12-27）：内联子节点也兑现 retry_count/timeout
+                // （BUG-20261129-008 死配置面收口）——与 scheduler 顶层同源
+                // 共用函数。loop 体顺序执行拿不到工作流取消令牌，detach 一个
+                // 永不取消的本地令牌：工作流级取消/超时仍由 scheduler 包裹
+                // loop 节点整体生效（future drop 即断迭代），子节点层不缺
+                // 取消语义只是无外部取消源。retry_count 缺省 0 = 单次执行，
+                // 执行语义与旧实现等价（存量工作流零迁移）；子节点 Failed
+                // 的 loop_error 文案带迭代位置前缀/诚实占位（w4a 测试钉定），
+                // 属刻意强化非字节等价。
+                let child_cancel = tokio_util::sync::CancellationToken::new();
+                let (maybe_result, retry_err) = crate::scheduler::execute_node_with_retry_timeout(
+                    executor.as_ref(),
+                    child_def,
+                    &local_ctx,
+                    &local_wf_ctx,
+                    &child_cancel,
+                )
+                .await;
+                match (maybe_result, retry_err) {
+                    (Some(result), None) => {
                         if matches!(
                             result.state,
                             ExecutionState::Waiting | ExecutionState::Cancelled
@@ -225,9 +236,32 @@ impl NodeExecutor for LoopNodeExecutor {
                             }
                         }
                     }
-                    Err(e) => {
-                        loop_error =
-                            Some(format!("loop iteration {} node {}: {}", i, child_def.id, e));
+                    (Some(_), Some(retry_e)) => {
+                        // 重试耗尽仍 Failed：位置上下文 + error 原文回灌
+                        // loop_error（含 Failed+None 的合成占位文案，
+                        // BUG-20261123-030 同源——诊断保真不丢迭代位置）。
+                        loop_error = Some(format!(
+                            "loop iteration {} node {}: {}",
+                            i, child_def.id, retry_e
+                        ));
+                        iteration_failed = true;
+                        break;
+                    }
+                    (None, Some(retry_e)) => {
+                        loop_error = Some(format!(
+                            "loop iteration {} node {}: {}",
+                            i, child_def.id, retry_e
+                        ));
+                        iteration_failed = true;
+                        break;
+                    }
+                    (None, None) => {
+                        // 仅 cancel 命中可达；本调用传入 detach 令牌（永不
+                        // 取消），防御性兜底不 panic——按诚实失败收账。
+                        loop_error = Some(format!(
+                            "loop iteration {} node {} 无结果返回（重试环内部取消）",
+                            i, child_def.id
+                        ));
                         iteration_failed = true;
                         break;
                     }

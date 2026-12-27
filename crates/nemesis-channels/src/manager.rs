@@ -5,7 +5,7 @@
 //! channel by name. Supports an optional allowed-channels filter and
 //! runs a background dispatch loop consuming from an outbound receiver.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use tokio::sync::{RwLock, broadcast, mpsc};
@@ -39,6 +39,16 @@ pub struct ManagerMetrics {
     /// (BUG-20261119-209：诚实下界从 trace-only 日志升级为可编程面——
     /// 余额在 runtime 硬砍前真实计数，消费方可查询/测试可断言)。
     pub dropped_flush_deadline: std::sync::atomic::AtomicU64,
+    /// B60 档 1：入箱数（首发失败且非永久错误）。
+    pub outbox_enqueued: std::sync::atomic::AtomicU64,
+    /// B60 档 1：续投成功数（首发之后的投递成功）。
+    pub outbox_retry_delivered: std::sync::atomic::AtomicU64,
+    /// B60 档 1：续投次数耗尽弃投数（诚实下界）。
+    pub outbox_dropped_exhausted: std::sync::atomic::AtomicU64,
+    /// B60 档 1：箱内 TTL 过期弃投数（诚实下界）。
+    pub outbox_dropped_expired: std::sync::atomic::AtomicU64,
+    /// B60 档 1：箱满丢新数（队列容量保险丝触发；诚实下界）。
+    pub outbox_dropped_full: std::sync::atomic::AtomicU64,
 }
 
 /// Shutdown flush 冲刷窗口（秒）。**契约：必须 < main.rs 的
@@ -50,6 +60,101 @@ pub struct ManagerMetrics {
 /// 4s 保证 deadline 分支在任何机器上都跑在硬砍之前，余额走
 /// `dropped_flush_deadline` 诚实计数（契约由测试钉死）。
 pub const SHUTDOWN_FLUSH_SECS: u64 = 4;
+
+// ---------------------------------------------------------------------------
+// B60 出站续投（档 1，2026-12-27）：内存重投队列
+// ---------------------------------------------------------------------------
+//
+// 旧行为：主派发环 send 失败 = warn 即丢（276 臂）——网络/API 瞬时抖动
+// 期间投递义务直接蒸发。档 1 = 失败入内存续投箱，后台任务按
+// per-(channel, chat_id) 退避重投：**箱内**同键 FIFO 头阻塞（失败头
+// 重投期间同键晚入箱的消息不越位），跨键互不拖累。**保序范围仅限箱内**
+// ——同会话在失败消息退避期间到达的新消息走主环直发、不排队，可能先于
+// 箱内失败消息送达（已知边界：严格保序要拿健康回复去等失败头的退避，
+// 最长拖住约一个梯子末档）。
+// **与项 C 持久化重试箱的分工**（2026-12-28）：集群续行最终回复带
+// `meta.task_id`、交付义务 pending 时，通知钩子把它收进 tasks.db 的
+// `notify_outbox` 并声明接管（[`NotifyHookFn`] 返回 true）——本箱不入、
+// 不回插。同一义务双箱并存时，单次投递慢失败（连接超时类）形态下两箱
+// 会并发重投同一条消息（用户收到两条相同的最终回复）；本箱只兜钩子
+// 不接的消息（无 task_id 的普通回复、义务非 pending、tasks.db 未接线）。
+// **at-least-once 语义诚实声明**：重投发生在进程存活期内；gateway 重启
+// 箱内存即丢（跨停机持久化是档 2，未做）。镜像消息不重投（sync_via 已
+// 盖章不二次扩散）；通道缺席是永久配置错误不入箱（重投无意义）。
+
+/// 续投箱队列容量保险丝（不占 config 面——防失控增长的内部安全阀；
+/// 溢出丢**新到**消息并计数，箱内存量保序不破坏）。
+pub(crate) const OUTBOX_QUEUE_CAP: usize = 1000;
+
+/// 续投环单次睡眠上限（秒）。箱空 = 空闲轮询节拍（TTL 扫描的兜底节拍）；
+/// 箱非空 = 环在「各键队首最近到期时刻」之上再封顶的睡眠上界——睡满队首
+/// 退避的整个窗口里新入箱条目没有唤醒源（别的键新失败消息的首次重投会被
+/// 拖到队首退避到期，毒消息场景最长约一个梯子末档），封顶后新条目最迟
+/// 一个节拍内被看到；条目自身的到期时刻不受影响（最后一睡 = 精确剩余）。
+pub(crate) const OUTBOX_IDLE_POLL_SECS: u64 = 5;
+
+/// 续投策略（B60 档 1）。config 面 `channels.outbox`（nemesis-config
+/// OutboxRetryConfig）在 gateway 装配时经 `set_outbox_policy` 接线；
+/// 缺省 = 全部字段 Default。
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutboxPolicy {
+    /// 总闸（false = 之后新失败的出站消息不入箱直接丢，即 2026-12-27
+    /// 前行为；已在箱中的存量不受影响，照常投到耗尽/过期——重投环不
+    /// 检查本闸。config 改动需重启 gateway 生效，无热重载）。
+    pub enabled: bool,
+    /// 单条消息最大续投次数（不含首发；0 = 不续投，等效关闸）。
+    pub max_attempts: u32,
+    /// 单条消息在箱内最长存活秒数（0 = 不限时——次数上限仍兜底）。
+    pub ttl_secs: u64,
+    /// 续投退避梯子（秒）：逐档消费、末档封顶；空表回退默认梯子。
+    /// 每档实际等待钳最小 1 秒（0 值档位会烧成忙轮询）。
+    pub backoff_ladder_secs: Vec<u64>,
+}
+
+impl Default for OutboxPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_attempts: 5,
+            ttl_secs: 600,
+            backoff_ladder_secs: vec![10, 30, 60, 120, 300],
+        }
+    }
+}
+
+impl OutboxPolicy {
+    /// 生效退避梯子（空表回退默认梯子的单一裁决点）。
+    fn effective_ladder(&self) -> Vec<u64> {
+        if self.backoff_ladder_secs.is_empty() {
+            OutboxPolicy::default().backoff_ladder_secs
+        } else {
+            self.backoff_ladder_secs.clone()
+        }
+    }
+}
+
+/// 续投箱条目。
+#[derive(Debug, Clone)]
+struct OutboxEntry {
+    msg: OutboundMessage,
+    /// 保序键 = (channel, chat_id)：**箱内**同键 FIFO 头阻塞（范围边界
+    /// 见模块头注释块）。
+    key: (String, String),
+    /// 已续投次数（0 = 尚未重投过）。
+    attempts: u32,
+    enqueued_at: tokio::time::Instant,
+    /// 最早可重投时刻（退避梯子推进；tokio 时钟——start_paused 测试同源）。
+    next_eligible_at: tokio::time::Instant,
+}
+
+/// 通道缺席判别（永久错误不入箱的单一裁决点）。文案锚定
+/// `dispatch_outbound` 的 None 臂构造点——两处必须同步。
+fn is_channel_missing_error(e: &NemesisError) -> bool {
+    matches!(
+        e,
+        NemesisError::Channel(s) if s.contains("not found for outbound message")
+    )
+}
 
 /// Channel status information for reporting.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -72,7 +177,24 @@ pub struct ChannelSyncConfig {
 
 /// 通知记账钩子签名（项 C）：消息 + 本次投递结果
 /// （`Result<>` = 本 crate 别名，std Result<, NemesisError>）。
-pub type NotifyHookFn = dyn Fn(&OutboundMessage, &Result<()>) + Send + Sync;
+///
+/// 返回值 = **重投接管声明**（B60 分工闸，2026-12-28）：`true` 表示钩子
+/// 已把本次失败收进自己的（持久化）重试箱、后续重投由钩子一侧负责，
+/// `ChannelManager` 的内存续投箱不得再收同一条消息——同一义务双箱并存
+/// 时，单次投递慢失败形态下两箱会并发重投（用户收到两条相同的最终
+/// 回复）。`false` = 未接管（投递成功 / 无持久化义务 / 入箱失败 / 钩子
+/// 未接线），内存箱按自身策略续投。
+pub type NotifyHookFn = dyn Fn(&OutboundMessage, &Result<()>) -> bool + Send + Sync;
+
+/// 一次出站投递尝试的结果（[`ChannelManager::dispatch_outbound_with_takeover`]）。
+#[derive(Debug)]
+pub struct DispatchOutcome {
+    /// 投递结果（与 `dispatch_outbound` 的返回值同义）。
+    pub result: Result<()>,
+    /// 通知钩子声明「本次失败的重投已由钩子一侧接管」（语义见
+    /// [`NotifyHookFn`]）。投递成功或钩子未接线恒为 false。
+    pub retry_taken_over: bool,
+}
 
 /// Manages the lifecycle of all channel instances.
 pub struct ChannelManager {
@@ -97,8 +219,13 @@ pub struct ChannelManager {
     /// 通知记账钩子（项 C）：每次**真实投递尝试**后回调（send 返回，或
     /// 通道未找到的失败）。allowed-channels 过滤的 drop 不是投递，不回调
     /// ——过滤是配置语义，不能替任务造「通道收下了」的 claim。None =
-    /// 未接线（测试/非 gateway 形态），行为与历史一致。
+    /// 未接线（测试/非 gateway 形态），行为与历史一致。返回值 = 重投
+    /// 接管声明（见 [`NotifyHookFn`]）。
     notify_hook: parking_lot::Mutex<Option<std::sync::Arc<NotifyHookFn>>>,
+    /// B60 档 1：出站续投箱（内存 FIFO；见模块 OutboxEntry 注释块）。
+    outbox: parking_lot::Mutex<VecDeque<OutboxEntry>>,
+    /// B60 档 1：续投策略（gateway 装配经 set_outbox_policy 接线）。
+    outbox_policy: parking_lot::Mutex<OutboxPolicy>,
 }
 
 impl ChannelManager {
@@ -115,6 +242,8 @@ impl ChannelManager {
             dispatch_started: std::sync::atomic::AtomicBool::new(false),
             shutdown: std::sync::atomic::AtomicBool::new(false),
             notify_hook: parking_lot::Mutex::new(None),
+            outbox: parking_lot::Mutex::new(VecDeque::new()),
+            outbox_policy: parking_lot::Mutex::new(OutboxPolicy::default()),
         }
     }
 
@@ -139,10 +268,14 @@ impl ChannelManager {
         *self.notify_hook.lock() = Some(hook);
     }
 
-    /// 触发通知钩子（投递结果记账；None = 未接线直接返回）。
-    fn fire_notify_hook(&self, msg: &OutboundMessage, result: &Result<()>) {
-        if let Some(hook) = self.notify_hook.lock().as_ref() {
-            hook(msg, result);
+    /// 触发通知钩子（投递结果记账）。返回钩子的重投接管声明；未接线
+    /// 恒 false。先取 Arc 副本再调——钩子体内有阻塞 IO（tasks.db 写），
+    /// 不在持锁状态下执行。
+    fn fire_notify_hook(&self, msg: &OutboundMessage, result: &Result<()>) -> bool {
+        let hook = self.notify_hook.lock().clone();
+        match hook {
+            Some(hook) => hook(msg, result),
+            None => false,
         }
     }
 
@@ -161,6 +294,13 @@ impl ChannelManager {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
             mgr.dispatch_loop(rx).await;
+        });
+
+        // B60 档 1：出站续投环（与主派发环同生命周期；stop_all 置位后
+        // 出环并对余额做诚实计数）。
+        let outbox_mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            outbox_mgr.outbox_retry_loop().await;
         });
 
         info!("[ChannelManager] channel manager dispatch loop started");
@@ -273,8 +413,29 @@ impl ChannelManager {
                         "[ChannelManager] received outbound message from bus"
                     );
 
-                    if let Err(e) = self.dispatch_outbound(msg).await {
+                    // B60 档 1：瞬时投递失败入续投箱（退避重投）。仅续投
+                    // 启用时为失败重投预留副本——代价 = 启用时每条出站一次
+                    // OutboundMessage clone（聊天回复体量可接受，成功路径
+                    // 副本即弃）；通道缺席是永久配置错误不入箱
+                    // （outbox_enqueue 前判别）。停机冲刷窗口的失败不入箱
+                    // （outbox_wants 看 shutdown 旗标——重投环已停，入箱 =
+                    // 死信蒸发违背「丢失必须留痕」，flush 的 warn 即终局）。
+                    // 通知钩子声明接管（项 C 持久化箱已收下这条消息）时
+                    // 同样不入箱——同一义务只许在一个箱里。
+                    let retry_copy = self.outbox_wants(&msg).then(|| msg.clone());
+                    let outcome = self.dispatch_outbound_with_takeover(msg).await;
+                    if let Err(e) = outcome.result {
                         warn!(error = %e, "[ChannelManager] dispatch loop failed to send outbound message");
+                        if outcome.retry_taken_over {
+                            info!(
+                                error = %e,
+                                "[ChannelManager] outbound failure taken over by durable retry box (not enqueued in-memory)"
+                            );
+                        } else if let Some(copy) =
+                            retry_copy.filter(|_| !is_channel_missing_error(&e))
+                        {
+                            self.outbox_enqueue(copy);
+                        }
                     }
                 }
                 None => {
@@ -441,6 +602,15 @@ impl ChannelManager {
     /// are silently dropped. Looks up the channel by name and calls `send`.
     /// Returns an error if the channel is not found or the send fails.
     pub async fn dispatch_outbound(&self, msg: OutboundMessage) -> Result<()> {
+        self.dispatch_outbound_with_takeover(msg).await.result
+    }
+
+    /// [`Self::dispatch_outbound`] 的完整形态：投递结果之外附带通知钩子的
+    /// **重投接管声明**（`retry_taken_over`，语义见 [`NotifyHookFn`]）。
+    /// 失败后要决定「这条消息进不进内存续投箱」的调用方（主派发环失败臂、
+    /// 续投环重投失败臂）必须走本方法——只看 `Err` 就入箱，会把钩子已收进
+    /// 持久化箱的消息再收一份。
+    pub async fn dispatch_outbound_with_takeover(&self, msg: OutboundMessage) -> DispatchOutcome {
         let channel_name = msg.channel.clone();
 
         // Apply allowed-channels filter
@@ -454,7 +624,10 @@ impl ChannelManager {
                 channel = %channel_name,
                 "[ChannelManager] dropping outbound message: channel not in allowed list"
             );
-            return Ok(());
+            return DispatchOutcome {
+                result: Ok(()),
+                retry_taken_over: false,
+            };
         }
 
         let map = self.channels.read().await;
@@ -495,7 +668,7 @@ impl ChannelManager {
                 // send 走 panic 隔离包裹（见 base::send_panic_isolated）：
                 // 单任务串行派发环不容任一通道 future 的 panic 炸环。
                 let hook_wired = self.notify_hook.lock().is_some();
-                let result = if hook_wired {
+                let (result, retry_taken_over) = if hook_wired {
                     let r = crate::base::send_panic_isolated(
                         &channel_name,
                         Arc::clone(ch),
@@ -503,12 +676,15 @@ impl ChannelManager {
                     )
                     .await;
                     // 真实投递尝试完成，记账（成功 → 通道接受；失败 → 入
-                    // 重试箱）。钩子内部 swallow 自身错误——记账故障不改
-                    // 变投递语义。
-                    self.fire_notify_hook(&msg, &r);
-                    r
+                    // 重试箱，钩子收下时声明接管）。钩子内部 swallow 自身
+                    // 错误——记账故障不改变投递语义。
+                    let taken_over = self.fire_notify_hook(&msg, &r);
+                    (r, taken_over)
                 } else {
-                    crate::base::send_panic_isolated(&channel_name, Arc::clone(ch), msg).await
+                    (
+                        crate::base::send_panic_isolated(&channel_name, Arc::clone(ch), msg).await,
+                        false,
+                    )
                 };
                 match result {
                     Ok(()) => {
@@ -523,7 +699,10 @@ impl ChannelManager {
                                 .await;
                             }
                         }
-                        Ok(())
+                        DispatchOutcome {
+                            result: Ok(()),
+                            retry_taken_over: false,
+                        }
                     }
                     Err(e) => {
                         error!(
@@ -533,7 +712,10 @@ impl ChannelManager {
                         self.metrics
                             .send_errors
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        Err(e)
+                        DispatchOutcome {
+                            result: Err(e),
+                            retry_taken_over,
+                        }
                     }
                 }
             }
@@ -550,13 +732,259 @@ impl ChannelManager {
                     channel_name
                 ));
                 // 项 C：通道缺席也是投递失败（义务不该因通道未注册而蒸发）。
-                self.fire_notify_hook(&msg, &Err(err));
-                Err(NemesisError::Channel(format!(
-                    "channel '{}' not found for outbound message",
-                    channel_name
-                )))
+                let retry_taken_over = self.fire_notify_hook(&msg, &Err(err));
+                DispatchOutcome {
+                    result: Err(NemesisError::Channel(format!(
+                        "channel '{}' not found for outbound message",
+                        channel_name
+                    ))),
+                    retry_taken_over,
+                }
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // B60 出站续投（档 1）：策略接线 / 入箱 / 重投环
+    // -----------------------------------------------------------------------
+
+    /// 接线续投策略（gateway 装配时调用一次；缺省 = OutboxPolicy::default()）。
+    pub fn set_outbox_policy(&self, policy: OutboxPolicy) {
+        *self.outbox_policy.lock() = policy;
+    }
+
+    /// 续投箱当前长度（观测面/测试断言）。
+    pub fn outbox_len(&self) -> usize {
+        self.outbox.lock().len()
+    }
+
+    /// 本消息是否具备入箱资格（主派发环失败臂前置判别）：未停机（重投环
+    /// 已停的窗口入箱 = 死信蒸发）、非镜像（sync_via 已盖章不二次扩散）、
+    /// 策略启用且续投预算 > 0。
+    fn outbox_wants(&self, msg: &OutboundMessage) -> bool {
+        if self.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        if msg.meta.sync_via.is_some() {
+            return false;
+        }
+        let policy = self.outbox_policy.lock();
+        policy.enabled && policy.max_attempts > 0
+    }
+
+    /// 入箱（主派发环失败臂调用；容量保险丝 = 丢**新到**消息并计数，
+    /// 箱内存量保序不破坏）。首次可重投时刻 = 首档退避后（刚失败的
+    /// 消息立即重试大概率再失败）。
+    fn outbox_enqueue(&self, msg: OutboundMessage) {
+        let policy = self.outbox_policy.lock().clone();
+        let ladder = policy.effective_ladder();
+        let first_wait =
+            std::time::Duration::from_secs(ladder.first().copied().unwrap_or(10).max(1));
+        let now = tokio::time::Instant::now();
+        let channel = msg.channel.clone();
+        let chat_id = msg.chat_id.clone();
+        let mut q = self.outbox.lock();
+        if q.len() >= OUTBOX_QUEUE_CAP {
+            drop(q);
+            self.metrics
+                .outbox_dropped_full
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            warn!(
+                channel = %channel,
+                cap = OUTBOX_QUEUE_CAP,
+                "[ChannelManager] outbox full, dropping newest outbound message (honest counter)"
+            );
+            return;
+        }
+        q.push_back(OutboxEntry {
+            key: (channel.clone(), chat_id.clone()),
+            msg,
+            attempts: 0,
+            enqueued_at: now,
+            next_eligible_at: now + first_wait,
+        });
+        drop(q);
+        self.metrics
+            .outbox_enqueued
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        info!(
+            channel = %channel,
+            chat_id = %chat_id,
+            "[ChannelManager] outbound message enqueued for retry (outbox)"
+        );
+    }
+
+    /// 失败条目回插到**同键队首**（保 per-key FIFO：失败头继续阻塞
+    /// 重投期间同键新入箱的消息——晚到消息不得越过失败头先投）。
+    fn outbox_reinsert(&self, entry: OutboxEntry) {
+        let mut q = self.outbox.lock();
+        let pos = q.iter().position(|e| e.key == entry.key).unwrap_or(q.len());
+        q.insert(pos, entry);
+    }
+
+    /// B60 档 1：出站续投环后台任务（start_dispatch_loop spawn）。
+    /// stop_all 置位后出环并对余额做诚实计数（内存队列随进程消亡——
+    /// 跨停机持久化是档 2，未做）。
+    async fn outbox_retry_loop(self: Arc<Self>) {
+        info!("[ChannelManager] outbox retry loop started");
+        loop {
+            if self.shutdown.load(std::sync::atomic::Ordering::Acquire) {
+                let leftover = self.outbox.lock().len();
+                if leftover > 0 {
+                    warn!(
+                        leftover,
+                        "[ChannelManager] outbox shutdown: {} message(s) left in in-memory queue (gone with process; durable outbox is phase 2)",
+                        leftover
+                    );
+                }
+                info!("[ChannelManager] outbox retry loop stopped");
+                break;
+            }
+            let wait = self.outbox_tick().await;
+            // 单次睡眠封顶 OUTBOX_IDLE_POLL_SECS：tick 返回的是各键队首的
+            // 最近到期时刻，睡满它的窗口里新入箱条目没有唤醒源（毒消息
+            // 末档退避期间全箱新条目跟着等，最长约一个梯子末档）。封顶后
+            // 新条目最迟一个节拍内被看到；到期时刻不变（最后一睡 = 精确
+            // 剩余时长，回归锁 b60_outbox_new_entry_not_delayed_*）。
+            let wait = wait.min(std::time::Duration::from_secs(OUTBOX_IDLE_POLL_SECS));
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// 续投单拍：TTL 清扫 → 按 (channel, chat_id) 保序挑出各键队首的
+    /// 到期条目重投 → 成功出箱 / 失败回插键队首并推进退避。返回建议
+    /// 等待时长（箱内最近到期时刻；箱空 = 空闲轮询节拍）。每次重投走
+    /// 完整派发路径（通知钩子逐次记账、成功后镜像扇出照常触发——投递
+    /// 义务不因首发失败而缩水）。重投失败时钩子声明接管 = 移交持久化
+    /// 重试箱出箱（不回插、不计弃投，见模块头「与项 C 的分工」）。
+    async fn outbox_tick(&self) -> std::time::Duration {
+        let now = tokio::time::Instant::now();
+        let policy = self.outbox_policy.lock().clone();
+        let ladder = policy.effective_ladder();
+
+        // ① TTL 清扫（诚实弃投；ttl_secs=0 = 不限时）。
+        if policy.ttl_secs > 0 {
+            let ttl = std::time::Duration::from_secs(policy.ttl_secs);
+            let mut q = self.outbox.lock();
+            let mut expired = 0usize;
+            q.retain(|e| {
+                if now.duration_since(e.enqueued_at) > ttl {
+                    expired += 1;
+                    return false;
+                }
+                true
+            });
+            drop(q);
+            if expired > 0 {
+                self.metrics
+                    .outbox_dropped_expired
+                    .fetch_add(expired as u64, std::sync::atomic::Ordering::Relaxed);
+                warn!(
+                    expired,
+                    ttl_secs = policy.ttl_secs,
+                    "[ChannelManager] outbox TTL expiry: message(s) abandoned (honest counter)"
+                );
+            }
+        }
+
+        // ② 各键队首且到期的条目出列（同键非队首 / 队首未到期：本拍跳过
+        // ——头阻塞即保序语义；跨键互不拖）。
+        let candidates: Vec<OutboxEntry> = {
+            let mut q = self.outbox.lock();
+            let mut seen: std::collections::HashSet<(String, String)> = Default::default();
+            let mut cands = Vec::new();
+            q.retain(|e| {
+                if !seen.insert(e.key.clone()) {
+                    return true; // 同键非队首：等队首
+                }
+                if e.next_eligible_at > now {
+                    return true; // 队首但退避未到：键整体本拍阻塞
+                }
+                cands.push(e.clone());
+                false // 出列重投
+            });
+            cands
+        };
+
+        // ③ 逐条重投（串行——与主派发环同构；档 1 不做跨键并发）。
+        for cand in &candidates {
+            let outcome = self.dispatch_outbound_with_takeover(cand.msg.clone()).await;
+            match outcome.result {
+                Ok(()) => {
+                    self.metrics
+                        .outbox_retry_delivered
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    info!(
+                        channel = %cand.key.0,
+                        chat_id = %cand.key.1,
+                        attempts = cand.attempts + 1,
+                        "[ChannelManager] outbox retry delivered"
+                    );
+                }
+                Err(e) => {
+                    let attempts = cand.attempts + 1;
+                    if outcome.retry_taken_over {
+                        // 钩子接管：重投义务没终结，只是从内存箱移交持久化
+                        // 箱——不回插、不计弃投（不是丢失），也不受本箱
+                        // 次数预算约束。
+                        info!(
+                            channel = %cand.key.0,
+                            chat_id = %cand.key.1,
+                            attempts,
+                            "[ChannelManager] outbox retry failure taken over by durable retry box (entry handed over)"
+                        );
+                    } else if attempts >= policy.max_attempts {
+                        self.metrics
+                            .outbox_dropped_exhausted
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        error!(
+                            channel = %cand.key.0,
+                            chat_id = %cand.key.1,
+                            attempts,
+                            error = %e,
+                            "[ChannelManager] outbox abandoned after retry budget exhausted"
+                        );
+                        // 不回插 = 出箱（诚实弃投，error! 即终局留痕）。
+                    } else {
+                        // 梯子按「已续投次数」取档：入箱首次等待已消费
+                        // ladder[0]，第 k 次重投失败后等 ladder[k]（超出梯子
+                        // 长度取末档）。默认策略的重投时刻 = T+10/+40/
+                        // +100/+220/+520。
+                        let idx = attempts as usize;
+                        let step = ladder[idx.min(ladder.len() - 1)].max(1);
+                        let mut updated = cand.clone();
+                        updated.attempts = attempts;
+                        updated.next_eligible_at =
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(step);
+                        self.outbox_reinsert(updated);
+                        debug!(
+                            channel = %cand.key.0,
+                            chat_id = %cand.key.1,
+                            attempts,
+                            backoff_secs = step,
+                            "[ChannelManager] outbox retry failed, backoff scheduled"
+                        );
+                    }
+                }
+            }
+        }
+
+        // ④ 建议等待：各键**队首**的最近到期时刻（零值 = 立即再拍）；
+        // 箱空 = 空闲节拍。只算队首：键头阻塞期间，同键非队首条目的
+        // next_eligible_at 可以早于队首（先入箱先到期），照进 min 会把
+        // 建议等待压成 0 → sleep(0) 热旋转到队首退避到期（最长一个梯子
+        // 档，纯烧 CPU 无事可做）。非队首条目永不在本拍投递（② 键头
+        // 阻塞），其到期时刻对唤醒时机无意义。
+        let now = tokio::time::Instant::now();
+        let q = self.outbox.lock();
+        let mut seen: std::collections::HashSet<(String, String)> = Default::default();
+        let earliest = q
+            .iter()
+            .filter(|e| seen.insert(e.key.clone()))
+            .map(|e| e.next_eligible_at.saturating_duration_since(now))
+            .min();
+        drop(q);
+        earliest.unwrap_or(std::time::Duration::from_secs(OUTBOX_IDLE_POLL_SECS))
     }
 
     /// Configure sync targets from a `ChannelSyncConfig`.

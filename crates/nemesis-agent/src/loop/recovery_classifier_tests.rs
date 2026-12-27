@@ -834,13 +834,16 @@ async fn genuine_429_still_enters_rate_limit_ring() {
     assert!(saw_progress, "限流环进度通知必须发出（对照面）");
 }
 
-// -- ⑨ 网络不可达退避资格（2026-11-03 BUG a 面） -----------------------------
+// -- ⑨ 网络不可达等待环（2026-11-03 BUG a 面；B66 起语义升级为网络等待环
+//    探测） ---------------------------------------------------------------
 
 #[tokio::test(start_paused = true)]
 async fn unreachable_error_backs_off_despite_sub_second_failure() {
-    // os error 10051（网络不可达）11ms 内失败——纯耗时判据会误归「立即拒绝」
-    // 零退避盲烧 3 次瞬发。修复后按错误形态补资格：虚拟时钟推进 ≥1s = 1s
-    // 退避档真发生了（立即拒绝形态零 sleep，虚拟时钟不推进）。
+    // os error 10051（网络不可达）11ms 内失败——2026-11-03 修复前会被纯耗时
+    // 判据误归「立即拒绝」零退避盲烧 3 次瞬发。B66（2026-12-27）起该形态
+    // 首呼分流进**网络等待环**：探测梯子首档 10s 真等待后重试同一调用，
+    // 探测成功即出环恢复（2026-11-03 的形态资格语义整体迁移至此）。
+    // 虚拟时钟推进 ≥10s = 梯子首档真发生了（立即拒绝形态零 sleep）。
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let provider = ClassifiedThenSuccess {
         calls: calls.clone(),
@@ -869,16 +872,16 @@ async fn unreachable_error_backs_off_despite_sub_second_failure() {
         events
             .iter()
             .any(|e| matches!(e, AgentEvent::Done(m) if m == "Recovered!")),
-        "网络不可达必须进 transient 环并退避后恢复: {events:?}"
+        "网络不可达必须进网络等待环探测后恢复: {events:?}"
     );
     assert!(
-        velapsed >= std::time::Duration::from_secs(1),
-        "<1s 失败的网络不可达必须真退避（虚拟时钟未推进 = 没睡）: {velapsed:?}"
+        velapsed >= std::time::Duration::from_secs(10),
+        "<1s 失败的网络不可达必须真等待（梯子首档 10s；虚拟时钟未推进 = 没睡）: {velapsed:?}"
     );
     assert_eq!(
         calls.load(std::sync::atomic::Ordering::SeqCst),
         2,
-        "首败 + 1s 退避后重试成功 = 恰好 2 次调用"
+        "首败 + 首档探测成功 = 恰好 2 次调用"
     );
 }
 
@@ -934,11 +937,15 @@ async fn connection_refused_stays_instant_retry_without_backoff() {
 async fn connect_error_exhaustion_gets_actionable_hint_with_raw_in_history() {
     // b 面：connect error 类耗尽终局不再裸抛 `Error: connect error (…)`——
     // 用户面换可行动提示（含已自动重试次数），原始错误保真进 history。
+    // 错误形态用 connection refused（os error 111）：B66 起裸 unreachable
+    // 首呼分流进网络等待环，refused 刻意留在 transient 环（门已关上等待
+    // 无意义）——本测试要测的是 transient 环耗尽的文案分层，refused 是
+    // 能走到「connect error 耗尽」终局的最短形态。
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let provider = AlwaysFailing {
         calls: calls.clone(),
         err_text: "connect error (model test-model): error sending request for url \
-                   (http://10.255.255.1/v1): os error 10051: 网络不可达。"
+                   (http://127.0.0.1:1/v1): connection refused (os error 111)"
             .to_string(),
     };
     let (tx, _rx) = tokio::sync::mpsc::channel(16);
@@ -965,7 +972,7 @@ async fn connect_error_exhaustion_gets_actionable_hint_with_raw_in_history() {
         "提示必须注明已自动重试次数（1 首败 + 3 环内重试 = MAX）: {err_text}"
     );
     assert!(
-        err_text.contains("os error 10051"),
+        err_text.contains("os error 111"),
         "原始错误必须保留在用户文案（诊断保真）: {err_text}"
     );
     assert_eq!(

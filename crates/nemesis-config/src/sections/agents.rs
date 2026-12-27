@@ -788,11 +788,36 @@ pub struct AgentDefaults {
     /// config（会话级 escalation，防单次事故永久抬高全局基线）。
     #[serde(default = "default_max_output_ceiling")]
     pub max_output_ceiling: u64,
+    /// B66 网络等待环：网络不可达形态（os error 10051/10065 等）探测次数，
+    /// 默认 10（与 loop 侧 `DEFAULT_NETWORK_WAIT_RETRIES` 对齐）。
+    /// 0 = 禁环（不可达形态落回 transient 快速环）。typed 字段的意义 =
+    /// 防 typed save_config round-trip 静默抹键（vision 键同类回归；
+    /// AgentDefaults 无 flatten extra）——loop 侧读取走 JSON 裸读
+    /// （`agents_defaults` 快照），本字段只保保存面不丢键。
+    #[serde(default = "default_network_wait_retries")]
+    pub network_wait_retries: i64,
+    /// B66 网络等待环总预算（秒）：等待 + 探测调用累计墙钟上界，
+    /// 默认 1800（与 loop 侧 `DEFAULT_NETWORK_WAIT_BUDGET_SECS` 对齐）。
+    /// 0 = 不限（环只受探测次数约束）。typed 保键同上。
+    #[serde(default = "default_network_wait_budget_secs")]
+    pub network_wait_budget_secs: u64,
 }
 
 /// 翻倍阶梯封顶缺省（serde 缺省 / Default 统一定义）。
 pub fn default_max_output_ceiling() -> u64 {
     262144
+}
+
+/// B66 网络等待环探测次数缺省（serde 缺省 / Default 统一定义；与
+/// nemesis-agent `DEFAULT_NETWORK_WAIT_RETRIES` 对齐，跨 crate 不依赖）。
+pub fn default_network_wait_retries() -> i64 {
+    10
+}
+
+/// B66 网络等待环预算缺省（serde 缺省 / Default 统一定义；与
+/// nemesis-agent `DEFAULT_NETWORK_WAIT_BUDGET_SECS` 对齐）。
+pub fn default_network_wait_budget_secs() -> u64 {
+    1800
 }
 
 impl Default for AgentDefaults {
@@ -819,6 +844,8 @@ impl Default for AgentDefaults {
             session_token_budget: 0,
             shutdown_drain_secs: default_shutdown_drain_secs(),
             max_output_ceiling: default_max_output_ceiling(),
+            network_wait_retries: default_network_wait_retries(),
+            network_wait_budget_secs: default_network_wait_budget_secs(),
         }
     }
 }

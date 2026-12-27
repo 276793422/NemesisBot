@@ -102,6 +102,67 @@ pub struct ChannelsConfig {
     pub wechat: WeChatConfig,
     #[serde(default)]
     pub email: EmailConfig,
+    /// B60 出站续投（档 1）：投递失败的出站消息进内存重投箱按退避梯子
+    /// 续投（镜像消息与停机冲刷窗口不入箱）。
+    #[serde(default)]
+    pub outbox: OutboxRetryConfig,
+}
+
+/// B60 出站续投档 1 配置（`channels.outbox` 段）。瞬时失败（通道 send
+/// 返回 Err）的出站消息入内存续投箱按退避梯子重投；通道缺席/停机冲刷
+/// 属终局不入箱。跨停机持久化是档 2（未做）——内存队列随进程消亡。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutboxRetryConfig {
+    /// 总闸（默认 true；关掉 = 新失败的出站消息照旧 error! 丢弃、不入
+    /// 续投箱，即本功能引入前的行为，无额外损害）。已在箱中的存量不受
+    /// 影响——重投环不检查本闸，照常投到耗尽/过期为止（温和关闸；对比：
+    /// max_attempts=0 会让存量在下一拍全部弃投）。改动需重启 gateway
+    /// 生效（策略仅启动装配时接线一次，无热重载）。
+    ///
+    /// 必须走具名 default fn：bool 的裸 `#[serde(default)]` 落 false——
+    /// 手编 `{"outbox":{"max_attempts":8}}`（段在、本键缺席）会静默关闸
+    /// （通道段里 enabled 缺省 false 是对的，本段默认开、不能照抄）。
+    #[serde(default = "default_outbox_enabled")]
+    pub enabled: bool,
+    /// 单条消息最大续投次数（不含首发；默认 5；0 = 不续投，等效关闸）。
+    #[serde(default = "default_outbox_max_attempts")]
+    pub max_attempts: u32,
+    /// 箱内消息存活秒数（默认 600；超时诚实弃投；0 = 不限时）。
+    #[serde(default = "default_outbox_ttl_secs")]
+    pub ttl_secs: u64,
+    /// 重投退避梯子秒数（默认 [10,30,60,120,300]；每档钳最小 1s；
+    /// 空表 = 回落默认梯子；超出梯子长度取末档）。
+    #[serde(default = "default_outbox_backoff_ladder")]
+    pub backoff_ladder_secs: Vec<u64>,
+}
+
+fn default_outbox_enabled() -> bool {
+    true
+}
+fn default_outbox_max_attempts() -> u32 {
+    5
+}
+fn default_outbox_ttl_secs() -> u64 {
+    600
+}
+fn default_outbox_backoff_ladder() -> Vec<u64> {
+    vec![10, 30, 60, 120, 300]
+}
+
+impl Default for OutboxRetryConfig {
+    /// 手写而非 derive（serde 双路径陷阱，MaixCamConfig 同款）：outbox 段
+    /// 整体缺席走这里、段内字段缺席走字段级 default fn，两路必须落同一组值
+    /// （derive 零值会让「手编 `{"outbox":{"enabled":true}}`」静默落
+    /// max_attempts=0 = 不续投）。
+    fn default() -> Self {
+        Self {
+            enabled: default_outbox_enabled(),
+            max_attempts: default_outbox_max_attempts(),
+            ttl_secs: default_outbox_ttl_secs(),
+            backoff_ladder_secs: default_outbox_backoff_ladder(),
+        }
+    }
 }
 
 // Channel configuration structs follow below.
