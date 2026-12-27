@@ -369,3 +369,75 @@ fn unix_mode_effect_group_bits_warn() {
     let item = check_acl_item("acl.missing", &dir.path().join("nope"));
     assert_eq!(item.status, CheckStatus::Info);
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261227-078：run_cmd_timeout 管道纪律（BUG-20261221-035 同族形态）
+// ---------------------------------------------------------------------------
+
+/// 2000 行 × ~101 字节 ≈ 202KB——远超 OS 管道缓冲区（~64KB）的确定性大输出
+/// 载荷（纯 echo 循环，cmd/sh 直接子进程、无孙进程）。
+fn big_output_command() -> (String, Vec<String>) {
+    let filler = "A".repeat(100);
+    #[cfg(windows)]
+    {
+        (
+            "cmd".to_string(),
+            vec![
+                "/c".to_string(),
+                format!("for /L %i in (1,1,2000) do @echo {filler}"),
+            ],
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        (
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                format!("i=0; while [ \"$i\" -lt 2000 ]; do echo '{filler}'; i=$((i+1)); done"),
+            ],
+        )
+    }
+}
+
+#[test]
+fn run_cmd_timeout_drains_large_output_without_false_timeout() {
+    let (program, args) = big_output_command();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run_cmd_timeout(&program, &arg_refs, Duration::from_secs(20))
+        .expect("大输出命令必须正常完成，不得假超时");
+    assert!(out.status.success(), "status: {}", out.status);
+    assert!(
+        out.stdout.len() > 128 * 1024,
+        "载荷须远超管道缓冲区，实际 {} 字节",
+        out.stdout.len()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).lines().count(),
+        2000,
+        "drain 不得截断"
+    );
+}
+
+#[test]
+fn run_cmd_timeout_still_times_out_hung_command_quickly() {
+    // 挂死命令恒为直接子进程（ping / sleep，无孙进程）——kill 后管道 EOF
+    // 立即收敛，收割不得拖长。
+    #[cfg(windows)]
+    let (program, args) = (
+        "ping".to_string(),
+        vec!["-n".to_string(), "31".to_string(), "127.0.0.1".to_string()],
+    );
+    #[cfg(not(windows))]
+    let (program, args) = ("sleep".to_string(), vec!["30".to_string()]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let started = std::time::Instant::now();
+    let err =
+        run_cmd_timeout(&program, &arg_refs, Duration::from_secs(2)).expect_err("挂死命令必须超时");
+    assert!(err.contains("超时"), "got: {err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "超时收割不得拖长，实际 {:?}",
+        started.elapsed()
+    );
+}

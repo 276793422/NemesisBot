@@ -285,3 +285,27 @@ fn launch_managed_passes_port_file_and_env_injection() {
     let stderr = std::fs::read_to_string(&err_log).expect("stderr 应落日志文件");
     assert!(stderr.contains("oops-from-stderr"), "{stderr:?}");
 }
+
+#[test]
+fn capability_check_survives_chatty_output_before_caps_line() {
+    // BUG-20261227-078（BUG-20261221-035 同族）：2000 行 × ~101 字节垃圾输出
+    // 先灌满管道缓冲区（~64KB）再落能力声明——原形态轮询 try_wait 全程不读
+    // 管道，子进程阻塞在写永不退出 → deadline 误判「无响应」杀掉。修复后
+    // spawn 即并行 drain，能力齐全的执行体必须判 Capable。
+    let dir = TempDir::new("cap-chatty");
+    let filler = "A".repeat(100);
+    let exe = write_fake_exe(
+        &dir.path,
+        "chatty",
+        &format!(
+            "@echo off\nfor /L %%i in (1,1,2000) do @echo {filler}\necho desktop-pet caps managed=1 supervisor=1 version=9.9.9\n"
+        ),
+        &format!(
+            "i=0; while [ $i -lt 2000 ]; do echo '{filler}'; i=$((i+1)); done\necho 'desktop-pet caps managed=1 supervisor=1 version=9.9.9'\n"
+        ),
+    );
+    assert_eq!(
+        run_capability_check(&exe, Duration::from_secs(15)),
+        Precheck::Capable
+    );
+}
