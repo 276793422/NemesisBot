@@ -147,7 +147,10 @@ pub const ROAMING_SET_IDENTITY_SYMBOL: &str = "roaming_identity_set";
 
 /// 身份自产自销（roaming.key 落 workspace/cluster/，经 get_workspace_dir 自取路径）。
 /// keygen 入参：`{"force":bool}`；identity_load / get_iroh_id 无入参；
-/// set 入参：`{"secret_key_hex":"..."}`（node.update_identity 热更新同步）。
+/// set 入参：`{"secret_key_hex":"..."}`。set 是 ABI 冻结面预留操作，宿主
+/// 当前零调用方——iroh 身份私钥自产自销，与 node.update_identity（元数据
+/// 面：name/role/category/tags/professions/tier）无同步链
+/// （BUG-20261227-062：原「热更新同步」括注为从未兑现的声明，诚实化）。
 pub type RoamingJsonFn = unsafe extern "C" fn(arg: *const c_char) -> *const c_char;
 
 // --- trust（4；起插件内实作裁决与文件操作） ---
