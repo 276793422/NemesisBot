@@ -520,6 +520,33 @@ fn write_import_target(target: &std::path::Path, bytes: &[u8]) -> Result<(), Str
         .map_err(|e| format!("write {}: {e}", target.display()))
 }
 
+/// workspace/config 目录清单（条目流注入面）。BUG-20261227-076：条目
+/// 错误静默丢 = 备份 zip 无声缺文件——导出是完备性合同面，读不到 ≠
+/// 没有，loud 上抛（与 nemesis-webchat load_adapters 同族同治）。
+/// 非 UTF-8 文件名跳过维持既有取舍（bot 写出的配置名恒 UTF-8，病态
+/// 命名不值得炸整份导出）；只收 `.json`。
+fn ws_config_names_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    dir: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for e in entries {
+        let e = e.map_err(|err| {
+            format!(
+                "列配置目录 {}: {err}（导出清单不可信，拒绝出包）",
+                dir.display()
+            )
+        })?;
+        if e.path().is_file()
+            && let Some(n) = e.file_name().to_str()
+            && n.ends_with(".json")
+        {
+            names.push(n.to_string());
+        }
+    }
+    Ok(names)
+}
+
 impl ConfigHandler {
     /// `config.export`：白名单收集 → （可选 redact）→ manifest + zip 落
     /// `<workspace>/logs/config_exports/config_export_<ts>.zip`。只搬配置
@@ -552,13 +579,12 @@ impl ConfigHandler {
         }
         let ws_cfg_dir = std::path::Path::new(workspace).join("config");
         if ws_cfg_dir.is_dir() {
-            let mut names: Vec<String> = std::fs::read_dir(&ws_cfg_dir)
-                .map_err(|e| format!("read {}: {e}", ws_cfg_dir.display()))?
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().is_file())
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| n.ends_with(".json"))
-                .collect();
+            // BUG-20261227-076：条目错误 loud（备份完备性合同）。
+            let mut names = ws_config_names_in(
+                std::fs::read_dir(&ws_cfg_dir)
+                    .map_err(|e| format!("read {}: {e}", ws_cfg_dir.display()))?,
+                &ws_cfg_dir,
+            )?;
             names.sort();
             for n in names {
                 let p = ws_cfg_dir.join(&n);

@@ -203,6 +203,43 @@ fn switch_map(
     nemesis_config::plugin_wasm::load_switches(&mgr.workspace_root().join("config"))
 }
 
+/// 插件目录发现内核（条目流注入面）。BUG-20261227-076：条目错误静默丢 =
+/// 已装插件从清单无声消失——发现面读不到 ≠ 没有，loud 上抛（与
+/// nemesis-webchat load_adapters 同族同治）。只收 `plugin.toml` 在场的
+/// 子目录，字典序排序（read_dir 顺序是平台实现细节）。
+fn plugin_dirs_in(
+    entries: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    dir: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut out = Vec::new();
+    for e in entries {
+        let e = e.map_err(|err| format!("列插件目录 {}: {err}", dir.display()))?;
+        let p = e.path();
+        if p.join("plugin.toml").is_file() {
+            out.push(p);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// 插件目录发现（三 WSAPI 面共用单点）：目录级失败按 NotFound 分流——
+/// 目录不存在 = 未装任何插件的合法空态；其余 IO 失败 loud 拒（读不到
+/// ≠ 没有）。BUG-20261227-076。
+fn discovered_plugin_dirs(dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(format!(
+                "读插件目录 {} 失败（只有目录不存在才容忍为空）: {err}",
+                dir.display()
+            ));
+        }
+    };
+    plugin_dirs_in(rd, dir)
+}
+
 /// `wasm.list`：三源合流——①盘上载荷发现（扫 `plugins_wasm/` 含
 /// `plugin.toml` 的子目录，含手工拷入）②lockfile 记录（载荷被手工删掉的
 /// 可见性兜底）③注册表（loaded 与 tool/policy 面快照）。`enabled` 恒取
@@ -224,15 +261,7 @@ fn list_impl(installer: &PluginInstaller) -> Result<serde_json::Value, String> {
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     // ① 发现面（字典序确定性——read_dir 顺序是平台实现细节）。
-    let mut discovered: Vec<std::path::PathBuf> = match std::fs::read_dir(mgr.plugins_dir()) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.join("plugin.toml").is_file())
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    discovered.sort();
+    let discovered = discovered_plugin_dirs(mgr.plugins_dir())?;
     for pdir in discovered {
         let slug = pdir
             .file_name()
@@ -714,15 +743,7 @@ fn panel_llm_get_impl(installer: &PluginInstaller) -> Result<serde_json::Value, 
     let enabled =
         nemesis_config::plugin_wasm::panel_llm_enabled(&mgr.workspace_root().join("config"));
     let switches = switch_map(mgr);
-    let mut discovered: Vec<std::path::PathBuf> = match std::fs::read_dir(mgr.plugins_dir()) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.join("plugin.toml").is_file())
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    discovered.sort();
+    let discovered = discovered_plugin_dirs(mgr.plugins_dir())?;
     let mut plugins: Vec<serde_json::Value> = Vec::new();
     for pdir in discovered {
         let slug = pdir
@@ -790,15 +811,7 @@ fn ui_registry_impl(installer: &PluginInstaller) -> Result<serde_json::Value, St
     use nemesis_plugins_wasm::manifest::PluginKind;
     let mgr = &installer.manager;
     let switches = switch_map(mgr);
-    let mut discovered: Vec<std::path::PathBuf> = match std::fs::read_dir(mgr.plugins_dir()) {
-        Ok(entries) => entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.join("plugin.toml").is_file())
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    discovered.sort();
+    let discovered = discovered_plugin_dirs(mgr.plugins_dir())?;
     let mut panels: Vec<serde_json::Value> = Vec::new();
     for pdir in discovered {
         let slug = pdir
