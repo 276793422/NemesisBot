@@ -3035,3 +3035,22 @@ async fn main_loop_spill_root_follows_workspace_override() {
         "BUG-20261212-108：spill 根锚声明工作区（workspace 覆盖优先）"
     );
 }
+
+#[test]
+fn max_turns_from_config_domain() {
+    // BUG-20261227-067：i64 → u32 装配收敛单一真相源——负值/0 = 不限
+    // （0 哨兵）；正值超 u32::MAX 钳 MAX 不回绕（裸 as u32 会把
+    // 2^32+10 静默变 10 = 轮次预算语义反转）。
+    assert_eq!(crate::agent_factory::max_turns_from_config(0), 0);
+    assert_eq!(crate::agent_factory::max_turns_from_config(-5), 0);
+    assert_eq!(crate::agent_factory::max_turns_from_config(10), 10);
+    assert_eq!(
+        crate::agent_factory::max_turns_from_config(u32::MAX as i64),
+        u32::MAX
+    );
+    assert_eq!(
+        crate::agent_factory::max_turns_from_config(u32::MAX as i64 + 10),
+        u32::MAX,
+        "超域正值钳 MAX，不得回绕成小值"
+    );
+}

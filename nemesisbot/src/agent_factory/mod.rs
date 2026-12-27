@@ -20,6 +20,20 @@ use nemesis_web::ProviderAdapter;
 
 use crate::common;
 
+/// BUG-20261227-067：`agents.defaults.max_tool_iterations`（typed i64）→
+/// `AgentConfig.max_turns`（u32）的装配收敛单一真相源。`<= 0` = 不限（0
+/// 哨兵，2026-11-23 拍板缺省不限惯例）；正值超 u32::MAX 钳到 MAX——裸
+/// `as u32` 会静默回绕成小值（轮次预算语义反转）。与 config_watch
+/// `current_max_tool_iterations` 的 env 路径 `<= u32::MAX as i64` filter
+/// 同纪律；三装配点（main/spec/cluster）共用本 fn，禁止回退内联 cast。
+pub(crate) fn max_turns_from_config(max_tool_iterations: i64) -> u32 {
+    if max_tool_iterations <= 0 {
+        0
+    } else {
+        max_tool_iterations.min(u32::MAX as i64) as u32
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

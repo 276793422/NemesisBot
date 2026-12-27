@@ -125,6 +125,27 @@ fn runtime_config_tightening_applied_and_loosening_ignored() {
 }
 
 #[test]
+fn runtime_config_host_call_budget_huge_value_no_wrap() {
+    // BUG-20261227-067：max_host_calls_per_frame 巨值（≥2^32）原在 u32
+    // 收紧闸比较处回绕——`(*n as u32) < default` 让 2^32+5 误过闸并落回绕
+    // 小值 5。修复后 u64 域比较：巨值 ≥ 默认 = 放宽请求 → 忽略回默认。
+    let (_lock, _dir, home) = temp_home();
+    let d = PluginLimits::default();
+    let cfg = serde_json::json!({
+        "plugins": { "wasm": {
+            "limits": { "max_host_calls_per_frame": u32::MAX as u64 + 5 }
+        }}
+    });
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(common::config_path(&home), cfg.to_string()).unwrap();
+    let rc = read_runtime_config(&home);
+    assert_eq!(
+        rc.limits.host_call_budget, d.host_call_budget,
+        "巨值 = 放宽请求被忽略，不得回绕成小值意外收紧"
+    );
+}
+
+#[test]
 fn operation_mapping_covers_wordlist() {
     use nemesis_security::types::OperationType;
     assert_eq!(

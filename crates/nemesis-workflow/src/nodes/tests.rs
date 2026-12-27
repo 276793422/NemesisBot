@@ -3902,6 +3902,36 @@ async fn test_agent_node_executes() {
 }
 
 #[tokio::test]
+async fn test_agent_node_max_turns_out_of_u32_domain_loud_fail() {
+    // BUG-20261227-067：max_turns=2^32+10 裸 as u32 会回绕成 10（轮次预算
+    // 语义悄悄变成另一个合法值）；修复后节点 loud 失败并携带域说明，
+    // runner 不得被调用。
+    let runner = Arc::new(StubAgentRunner::success("done", &[]));
+    let exec = AgentNodeExecutor::new(Arc::clone(&runner) as Arc<dyn AgentRunner>);
+    let mut cfg = agent_config("p");
+    cfg.insert(
+        "max_turns".to_string(),
+        serde_json::json!(u32::MAX as u64 + 10),
+    );
+    let node = make_node("agent", "agent", cfg);
+    let result = exec
+        .execute(&node, &HashMap::new(), &empty_wf_ctx())
+        .await
+        .unwrap();
+    assert_eq!(result.state, ExecutionState::Failed);
+    assert!(
+        result
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("超出 u32 域"),
+        "错误须携带域说明: {:?}",
+        result.error
+    );
+    assert_eq!(runner.calls(), 0, "runner 不得被调用");
+}
+
+#[tokio::test]
 async fn test_agent_node_role_prepends_template() {
     // role 字段：模板前置进 prompt（模板在前、节点指令在后），未知 slug
     // 诚实节点失败并列合法清单；空/缺省 = 无模板（旧行为）。

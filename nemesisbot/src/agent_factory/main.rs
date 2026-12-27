@@ -135,13 +135,9 @@ pub fn build_agent_loop(
         } else {
             Some(system_prompt)
         },
-        max_turns: if cfg.agents.defaults.max_tool_iterations <= 0 {
-            // 0 (or negative) = unlimited opt-in. The run-loop treats
-            // max_turns == 0 as "no cap"; see AgentLoop process_message.
-            0
-        } else {
-            cfg.agents.defaults.max_tool_iterations as u32
-        },
+        max_turns: crate::agent_factory::max_turns_from_config(
+            cfg.agents.defaults.max_tool_iterations,
+        ),
         system_prompt_split: Some(prompt_split),
         tools: Vec::new(),
         tool_fence_profession: None,

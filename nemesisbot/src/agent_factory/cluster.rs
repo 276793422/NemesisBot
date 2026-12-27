@@ -165,15 +165,14 @@ pub fn build_cluster_agent_loop(
     // 4. Create AgentConfig + AgentLoop (standalone mode, no bus).
     // max_turns 跟随 agents.defaults.max_tool_iterations（根修：
     // 此前硬编码 60——config 改值/重启装配都不生效，编码单 60 轮必撞暂停墙；
-    // 0=不限与主 loop/project loop 同语义）。
+    // 0=不限与主 loop/project loop 同语义；BUG-20261227-067 起
+    // 经 max_turns_from_config 收敛，超域正值钳 MAX 不回绕）。
     let config = nemesis_agent::types::AgentConfig {
         model: model_name.clone(),
         system_prompt,
-        max_turns: if cfg.agents.defaults.max_tool_iterations <= 0 {
-            0
-        } else {
-            cfg.agents.defaults.max_tool_iterations as u32
-        },
+        max_turns: crate::agent_factory::max_turns_from_config(
+            cfg.agents.defaults.max_tool_iterations,
+        ),
         ..Default::default()
     };
     // （clone 而非 move：provider_arc 还要给出侧审查器 lane 回落臂持有——

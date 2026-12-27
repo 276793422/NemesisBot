@@ -1128,8 +1128,12 @@ pub fn read_runtime_config(home: &std::path::Path) -> PluginRuntimeConfig {
             out.limits.timeout_ms = ms;
         }
         if let Some(n) = take_u64("max_host_calls_per_frame")
-            .filter(|n| *n > 0 && (*n as u32) < defaults.host_call_budget)
+            .filter(|n| *n > 0 && *n < defaults.host_call_budget as u64)
         {
+            // BUG-20261227-067：u64 域比较后再收窄——原 `(*n as u32) <` 对
+            // 2^32+k 回绕比较，巨值误过收紧闸并落回绕小值（与上方
+            // call_timeout_secs 的 checked_mul 同族「巨值=不收紧」语义翻转；
+            // manifest 解析侧 limits.rs 同键已是 u64 域比较）。
             out.limits.host_call_budget = n as u32;
         }
         if let Some(n) = take_u64("observer_queue_depth")
