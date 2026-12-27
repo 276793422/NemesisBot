@@ -1339,6 +1339,59 @@ async fn asm02b_cluster_loop_memory_off_no_assembly_order_warn() {
     );
 }
 
+/// BUG-20261227-065 回归：主工厂（gateway 主 loop / run headless / ACP
+/// session 三入口同一装配点）memory 审批闸必须在场。旧装配三处挂闸
+/// （gateway runtime / 项目 loop spec.rs / 集群 worker cluster.rs）独漏
+/// 主工厂——run/acp 装配了 memory 工具（memory_executor 共享装配器覆盖
+/// headless）却无闸，headless 恰是「无人在场」形态：memory_store/forget
+/// 零审批直写（真机 RED 实证：run + memory.enabled → tool_end ok:true
+/// 落库成功）。修复 = 工厂本体 stash 后挂 GatewayMemoryGate::from_slot
+/// （延迟解析，构建期槽空合法）：run 槽恒空 = deny fail-closed；ACP
+/// wire_approval_bridge 预填 AcpApprovalManager = 编辑器 permission；
+/// gateway runtime 审批装配随后以 adapter 版覆盖（set_approval_gate 幂等
+/// 替换），网关行为不变。
+#[tokio::test]
+#[cfg(all(feature = "memory", feature = "security"))]
+async fn asm02c_main_factory_memory_approval_gate_present() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let home = tmp.path().to_path_buf();
+    write_mini_model_config(&home);
+
+    let plugin = crate::security::security_setup::build_security_plugin_with(&home, true)
+        .await
+        .expect("security plugin must build offline");
+    let mem_cfg = nemesis_memory::manager::Config::new(home.join("workspace").join("memory"));
+    let memory_manager = Arc::new(nemesis_memory::manager::MemoryManager::new(&mem_cfg));
+
+    let (outbound_tx, _rx) = tokio::sync::mpsc::channel(16);
+    let shared = Arc::new(SharedResources {
+        home: home.clone(),
+        agent_outbound_tx: outbound_tx,
+        cron_service: Arc::new(std::sync::Mutex::new(
+            nemesis_cron::service::CronService::new(""),
+        )),
+        mcp_config_path: home.join("nonexistent-mcp.json"),
+        security_plugin: Some(plugin),
+        memory_manager: Some(memory_manager),
+        // approval_slot 留空 = run 形态（headless 无审批装配；from_slot
+        // 延迟解析，装配不读槽，approve 时点槽空 = deny fail-closed）。
+        ..Default::default()
+    });
+    let built = build_agent_loop(&shared).expect("build_agent_loop must succeed offline");
+
+    // 闸必须在场：executor 已 stash 且审批闸挂上（旧装配此处 None——
+    // 三处挂闸独漏主工厂，run/acp headless 零审批直写）。
+    let exec = built
+        .memory_executor()
+        .expect("main factory must stash memory executor when memory_manager is present");
+    assert!(
+        exec.approval_gate().is_some(),
+        "主工厂 memory 审批闸必须在场（BUG-20261227-065：run/acp headless \
+         memory_store/forget 曾零审批直写，gateway/项目 loop/集群 worker \
+         三处挂闸独漏本工厂）"
+    );
+}
+
 #[tokio::test]
 async fn asm08_assert_helper_bails_and_names_missing_keys_on_fresh_loop() {
     let loop_ = fresh_unwired_loop();

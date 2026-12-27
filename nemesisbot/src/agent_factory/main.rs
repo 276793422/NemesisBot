@@ -691,14 +691,31 @@ pub fn build_agent_loop(
         persistent_route.as_ref(),
     );
 
-    // Stash the memory executor so the gateway can attach an approval gate
-    // post-construction (agent memory_store/forget require interactive
-    // approval, never bypassed by YOLO/auto).
+    // Stash the memory executor so the entry layer can attach an approval gate
+    // (agent memory_store/forget require interactive approval, never bypassed
+    // by YOLO/auto).
     #[cfg(feature = "memory")]
     {
         if let Some(ref exec) = tool_config.memory_executor {
             agent_loop.set_memory_executor(exec.clone());
         }
+    }
+
+    // memory 审批闸收口（BUG-20261227-065）：本工厂是 gateway 主 loop /
+    // run headless / ACP session 三入口的单一装配点——闸此前只在 gateway
+    // runtime（adapter 版覆盖）/ 项目 loop（spec.rs）/ 集群 worker
+    // （cluster.rs）三处挂，run/acp 装配了 memory 工具却无闸，headless
+    // 恰是「无人在场」形态：memory_store/forget 零审批直写（真机 RED
+    // 实证：run + memory.enabled → tool_end ok:true 落库）。与 spec.rs /
+    // cluster.rs 同源挂 from_slot（延迟解析，构建期槽空合法）：run 槽恒空
+    // = deny fail-closed；ACP wire_approval_bridge 预填 AcpApprovalManager
+    // = 编辑器 permission 请求；gateway runtime 审批装配随后以 adapter 版
+    // 覆盖（set_approval_gate 幂等替换），网关行为不变。
+    #[cfg(all(feature = "memory", feature = "security"))]
+    if shared.security_plugin.is_some() && shared.memory_manager.is_some() {
+        agent_loop.set_memory_approval_gate(Arc::new(
+            crate::commands::gateway::GatewayMemoryGate::from_slot(shared.approval_slot.clone()),
+        ));
     }
 
     // .1 (sixth batch): wire the auto-inject channel — the memory manager
