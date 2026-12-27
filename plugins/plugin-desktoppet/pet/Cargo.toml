@@ -6,11 +6,13 @@ description = "方块桌宠 —— 零贴图，纯程序化生成；带 AI 操�
 
 [lib]
 name = "desktop_pet"
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib"]
 
 # B3 起 `desktop-pet.exe`（[[bin]]）退役：独立运行形态随行协议 TCP 服务一并
-# 退役，pet 进程唯一生产入口 = 插件壳 spawn（nemesisbot 宿主形态）；cdylib
-# 产物只剩三方 ctypes 直载通道。crate = rlib + cdylib。
+# 退役，pet 进程唯一生产入口 = 插件壳 spawn（nemesisbot 宿主形态）。2026-12-27
+# cdylib target 撤除（用户拍板：外部直驱面全收——MCP 停用批同日，三方 ctypes
+# 直载通道随之关闭：MCP 已关、行协议已退役，直载只剩无控制入口的空壳）。
+# pet_* 六导出经 rlib 静态并入 plugin_desktoppet.dll，不受影响。
 
 [dependencies]
 winit = "0.30"

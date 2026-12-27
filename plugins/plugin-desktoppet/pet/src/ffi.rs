@@ -1,4 +1,5 @@
-//! DLL 导出面（cdylib）：第三方宿主（或 AI Agent）加载后通过 C ABI 驱动桌宠。
+//! DLL 导出面（pet_* C ABI）：经 rlib 静态并入插件壳 `plugin_desktoppet.dll`
+//! 导出，由 nemesisbot pet 宿主进程 LoadLibrary 直载消费。
 //!
 //! 导出：
 //!   pet_abi_version() -> u32                // ABI 版本握手（宿主装载器校验）
@@ -12,7 +13,10 @@
 //! （`chatwin.rs`），由双击/菜单的期望位驱动——v1 的 `pet_chat_start`
 //! 导出（宿主 spawn 对话框子进程）已随子进程形态退役。
 //!
-//! 用法（Python ctypes 示例）：
+//! 用法（Python ctypes 示例——历史形态存档：本 crate 已不再产出独立
+//! `desktop_pet.dll`（2026-12-27 cdylib target 撤除，三方直载通道随 MCP
+//! 停用批关闭），六导出唯一消费方 = plugin_desktoppet.dll 的 nemesisbot
+//! pet 宿主进程；示例保留仅供理解 C ABI 形状）：
 //! ```python
 //! import ctypes
 //! lib = ctypes.CDLL("desktop_pet.dll")
@@ -29,7 +33,8 @@
 //! 进程装载的是插件壳 `plugin_desktoppet.dll`——本模块的六导出经壳
 //! `shell/src/lib.rs` 的 `#[used]` 锚表静态并入壳 cdylib（锚表承重：链接器对
 //! 没被拉进链接的导出静默丢弃），在场性由壳 `tests/export_surface.rs` 钉死。
-//! 本 crate 自身的 cdylib 产物 `desktop_pet.dll` 只服务上面这种独立直载。
+//! 本 crate 曾有的独立 cdylib 产物 `desktop_pet.dll`（三方 ctypes 直载载体）
+//! 2026-12-27 撤除（外部直驱面全收，MCP 停用批同日拍板）。
 //! ⚠ 增删/更名导出 = ABI 变更：bump [`PET_ABI_VERSION`] + 同步壳锚表与
 //!   nemesisbot `pet_worker.rs` 握手消费点。
 

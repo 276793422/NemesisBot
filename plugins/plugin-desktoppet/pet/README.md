@@ -5,22 +5,26 @@
 所有动画都是三角函数（呼吸、眨眼、走路、跳跃……没有关键帧文件）。
 
 > B3 退役（2026-12-27）：独立 `desktop-pet.exe`（`[[bin]]` target）与本机 TCP 行协议
-> 已退役——crate 剩 **rlib + cdylib 双 target**，ctypes 三方直载通道保留。NemesisBot
-> 部署形态 = nemesisbot pet 进程 LoadLibrary 直载宿主 dll 承载桌宠（2026-12-25 单 dll
-> 融合后装载的是插件壳 `plugin_desktoppet.dll`——本 crate 的 `pet_*` 六导出静态并入
-> 其中，`desktop_pet.dll` 不再随包部署）；对话与监督流量走统一通道反连（pet 经 WS
-> 反连 gateway `/ws`，见 `src/ws_link.rs`）。对话框在两种宿主形态下都是**桌宠进程内
+> 已退役。NemesisBot 部署形态 = nemesisbot pet 进程 LoadLibrary 直载宿主 dll 承载桌宠
+> （2026-12-25 单 dll 融合后装载的是插件壳 `plugin_desktoppet.dll`——本 crate 的
+> `pet_*` 六导出静态并入其中）；对话与监督流量走统一通道反连（pet 经 WS
+> 反连 gateway `/ws`，见 `src/ws_link.rs`）。对话框在托管形态下是**桌宠进程内
 > 的第二个窗口**（双击桌宠 / 右键菜单「对话」呼出）。插件集成视角见上级目录
 > `../README.md`，对接手册见 `INTEGRATION.md`。
+>
+> **cdylib 退役（2026-12-27 同日拍板，MCP 停用批一并）**：独立 `desktop_pet.dll`
+> 产物撤除（crate 收敛为纯 rlib）——三方 ctypes 直载通道随外部直驱面全收关闭
+> （MCP 已停用、行协议已退役，直载只剩无控制入口的空壳）。crate 唯一产物形态
+> = rlib 静态并入插件壳。
 
 ## 运行
 
 ```bash
-cargo build --release        # 产物：rlib（宿主静态并入插件壳）+ desktop_pet.dll（ctypes 通道）
+cargo build --release        # 产物：rlib（宿主静态并入插件壳 plugin_desktoppet.dll）
 ```
 
-独立 exe 形态已随 B3 退役；运行请走 NemesisBot（gateway 唤出 / `nemesisbot pet`
-宿主进程）或 ctypes 直载 dll。
+独立 exe / 独立 dll 形态均已退役；运行只走 NemesisBot（gateway 唤出 /
+`nemesisbot pet` 宿主进程）。
 
 ## MCP Server（远端 AI 接入）
 
@@ -41,18 +45,19 @@ config / state / list_actions / run / define / undefine / auto_start / auto_stop
 （公网暴露必设）；`DESKTOP_PET_MCP` 覆盖地址（`off` 关闭）。Agent 接入手册见
 `SKILL.md`，完整协议见 `INTEGRATION.md`。
 
-## 双 target 形态
+## 产物形态
 
 | target | 用途 |
 | --- | --- |
-| rlib | 静态并入插件壳 `plugin_desktoppet.dll`（NemesisBot 宿主形态正身） |
-| `desktop_pet.dll` (cdylib) | 三方加载驱动桌宠，C ABI 见 `src/ffi.rs` 文档（不再随 NemesisBot 发布，三方自建） |
+| rlib | 静态并入插件壳 `plugin_desktoppet.dll`（NemesisBot 宿主形态正身，唯一产物形态） |
 
-DLL（Python ctypes 示例，restype 必须 `c_void_p`）：
+独立 cdylib `desktop_pet.dll`（三方 ctypes 直载载体）2026-12-27 撤除——下述
+ctypes 示例保留为 C ABI 形状存档，仅供理解 `pet_*` 导出面（现由
+`plugin_desktoppet.dll` 出面）：
 
 ```python
 import ctypes, time
-lib = ctypes.CDLL("desktop_pet.dll")
+lib = ctypes.CDLL("plugin_desktoppet.dll")
 lib.pet_start.argtypes = [ctypes.c_char_p]; lib.pet_start.restype = ctypes.c_bool
 lib.pet_command.argtypes = [ctypes.c_char_p]; lib.pet_command.restype = ctypes.c_void_p
 lib.pet_free_string.argtypes = [ctypes.c_void_p]
@@ -63,8 +68,10 @@ lib.pet_stop()
 
 ## AI 操作引擎（JSON 协议）
 
-三条通道同一入口（§ 详见 `INTEGRATION.md`）：gateway 统一通道反连（托管形态，hub
-reqId 转发）/ MCP HTTP / DLL `pet_command`。
+三条历史通道同一入口（§ 详见 `INTEGRATION.md`）：gateway 统一通道反连（托管形态，
+hub reqId 转发，**现役唯一**）/ MCP HTTP（2026-12-27 停用）/ DLL `pet_command`
+（2026-12-27 随独立 dll 产物撤除——`pet_command` 导出仍在，经
+`plugin_desktoppet.dll` 出面，但三方直驱面已收，仅 ABI 兼容保留）。
 
 - **原语**：say / jump / pose(wave·nod·shake·spin·dance·wiggle·sword·work) / look /
   set_joint（关节级覆盖，13 关节可定制姿势/定格）/ set_color / move_by / walk_to /

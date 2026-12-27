@@ -12,9 +12,9 @@
 # - pet：桌宠本体（winit + wgpu GUI）。托管形态 = nemesisbot 宿主进程
 #   LoadLibrary 直载 plugin_desktoppet.dll 走 pet_* 导出（2026-12-25 单 dll
 #   融合）；对话/命令流量走统一通道反连（ws_link.rs 直连 gateway /ws）。
-#   保留 rlib + cdylib 两 target（[[bin]] desktop-pet.exe 已随 B3 退役；
-#   自带 README / INTEGRATION / SKILL 文档，MCP 服务与三方 ctypes 直载
-#   独立运行通道不变）。
+#   纯 rlib 单 target（[[bin]] desktop-pet.exe 已随 B3 退役；cdylib
+#   desktop_pet.dll 2026-12-27 撤除——MCP 停用批同日拍板外部直驱面全收，
+#   三方 ctypes 直载通道关闭；自带 README / INTEGRATION / SKILL 文档）。
 # - proto：工具面词表（工具名 / 动作名 → 引擎命令行）。pet 的 MCP 服务与
 #   插件的工具面共用，只依赖 serde_json——改一处两边同步。
 #

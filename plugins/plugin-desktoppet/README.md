@@ -76,7 +76,7 @@ cargo clippy --workspace --tests
 |------|------|
 | `target/release/plugin_desktoppet.dll` | `<nemesisbot.exe 同目录>/plugins/plugin_desktoppet.dll`（单 dll：gateway 装载 np_* 面 + pet 形态宿主进程 LoadLibrary 直载 pet_* 面；缺席 = 桌宠插件诚实关闭） |
 
-`desktop-pet.exe` **已退役**（B3：`[[bin]]` target 摘除，独立运行形态随行协议 TCP 服务一并退役；pet crate 剩 rlib + cdylib 双 target，ctypes 三方直载通道保留）。`desktop_pet.dll` **不再随包部署**（2026-12-25 单 dll 融合退役；pet crate 的 cdylib target 保留，仅存三方 ctypes 直载通道，见下）。
+`desktop-pet.exe` **已退役**（B3：`[[bin]]` target 摘除，独立运行形态随行协议 TCP 服务一并退役）。`desktop_pet.dll` **已撤除**（2026-12-25 单 dll 融合退役；2026-12-27 cdylib target 一并撤除——外部直驱面全收，crate 收敛纯 rlib，见下）。
 
 部署文件放 `plugins/` **顶层平面**，不建子目录：
 
@@ -102,16 +102,16 @@ cargo clippy --workspace --tests
 
 **B3 退役清理（2026-12-27）。** 壳侧旧形态（本机 TCP 行协议、端口文件握手、SupervisorConn、quit 事件监听、keepalive）整体退役：探测/查询/指令全走宿主桥 → 统一通道反连（pet 经 WS 反连 gateway，`pet_hub` 消费方注册表）。`desktop-pet.exe`（`[[bin]]`）与行协议专属验证脚本退役，pet 形态不再注入 `NEMESISBOT_HOME`（不读 config、不建 workspace、不监听端口），MCP server 改为 pet 宿主进程内常驻。反连枢纽（hub）缺席时 launch 诚实失败：10s 握手超时 → fail「拉起执行体后 10 秒内桌宠没有上线」→ backoff/gave_up。
 
-## 桌宠独立形态保留
+## 桌宠独立形态（2026-12-27 全部撤除）
 
-`pet/` 下的桌宠本体照常可以脱离 NemesisBot 的 gateway 装配独立使用（B3 后剩两形态；独立 exe 与独立 `--mcp` 入口已随 `[[bin]]` 退役）：
+`pet/` 下桌宠本体的独立运行形态已全部退役（独立 exe 随 B3、独立 dll 与 MCP 随 2026-12-27 外部直驱面全收批）：
 
 | 形态 | 入口 | 说明 |
 |------|------|------|
-| DLL | `desktop_pet.dll` | C ABI，见 `pet/src/ffi.rs` 文档；三方 ctypes 直载通道（NemesisBot 宿主形态 2026-12-25 起走 plugin_desktoppet.dll 的 pet_* 导出，此独立产物不再随包发布） |
+| DLL | `desktop_pet.dll` | **2026-12-27 已撤除**——独立 cdylib 产物停止生成（MCP 停用同批拍板：外部直驱面全收）；`pet_*` 六导出经 rlib 仍从 `plugin_desktoppet.dll` 出面（ABI 面未变），三方直驱不再受支持 |
 | MCP Server | pet 宿主进程内常驻 | **2026-12-27 已停用**（用户拍板：无鉴权裸 HTTP 面不保留）——`run_host` 不再拉起 `mcp::spawn`，代码注释保留可恢复；`desktop-pet.mcp.port` 不再写盘。下文参数说明仅恢复后有效 |
 
-文档在 `pet/README.md`、`pet/INTEGRATION.md`、`pet/SKILL.md`，内容按独立项目原样保留并随批次更新。pet crate 的构建在 `plugin-desktoppet/` 下带 `-p desktop-pet`，或进 `pet/` 目录跑。
+桌宠唯一受支持的运行方式 = NemesisBot 部署形态（gateway 唤出）。文档在 `pet/README.md`、`pet/INTEGRATION.md`、`pet/SKILL.md`，内容按独立项目原样保留并随批次更新（涉及已撤通道的章节为历史存档）。pet crate 的构建在 `plugin-desktoppet/` 下带 `-p desktop-pet`，或进 `pet/` 目录跑。
 
 ## 相对原独立项目的改动
 

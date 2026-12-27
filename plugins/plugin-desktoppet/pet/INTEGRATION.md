@@ -1,12 +1,12 @@
 # 对接指南（AI Agent / 三方程序）
 
-桌宠对外暴露**三条通道**，底层走同一套 JSON 动作引擎协议（§4）。本文面向要接入的外部开发者 / AI Agent。
+桌宠对外暴露通道，底层走同一套 JSON 动作引擎协议（§4）。本文面向要接入的外部开发者 / AI Agent。
 
-| 通道 | 面向 | 形态 |
-|---|---|---|
-| A. gateway 工具面 | NemesisBot 里的 Agent | 托管形态正身（desktoppet.* 五工具） |
-| B. MCP Server（HTTP） | 远端 Agent（可跨机器） | JSON-RPC 2.0 over HTTP |
-| C. DLL（C ABI） | 三方程序内嵌 | ctypes / LoadLibrary 直驱 |
+| 通道 | 面向 | 形态 | 状态 |
+|---|---|---|---|
+| A. gateway 工具面 | NemesisBot 里的 Agent | 托管形态正身（desktoppet.* 五工具） | **现役唯一** |
+| B. MCP Server（HTTP） | 远端 Agent（可跨机器） | JSON-RPC 2.0 over HTTP | **2026-12-27 停用**（无鉴权裸 HTTP 面不保留） |
+| C. DLL（C ABI） | 三方程序内嵌 | ctypes / LoadLibrary 直驱 | **2026-12-27 撤除**（独立 cdylib 产物 `desktop_pet.dll` 停止生成，外部直驱面全收；`pet_*` 导出经 rlib 仍从 `plugin_desktoppet.dll` 出面，但三方直驱不再受支持） |
 
 本机 TCP 行协议通道已随 **B3 退役**（连同 `desktop-pet.exe` 独立入口、端口文件握手、hello 监督者握手）；托管形态的对话流量与监督语义由**统一通道反连**（pet 经 WS 反连 gateway `/ws`）承接，见 §1。
 
@@ -15,7 +15,7 @@
 桌宠进程有两种宿主形态：
 
 - **托管形态（NemesisBot 部署形态）**：`nemesisbot.exe` pet 进程（`NEMESISBOT_ROLE=desktoppet` + `NEMESISBOT_PET_MANAGED=1`）——**纯桌宠宿主**（零 gateway 装配，无 dashboard/web/agent/通道；模型/会话/安全审计全在 gateway 进程侧）+ 进程内 LoadLibrary 直载 `plugin_desktoppet.dll`（pet_* 导出）跑桌宠 UI；由同一 dll 的 np_* 插件面（gateway 装载）监督拉起。pet 形态**不读 config、不建 workspace、不监听业务端口**（B3 起不再注入 `NEMESISBOT_HOME`）。
-- **三方宿主形态**：三方程序加载 `desktop_pet.dll`（pet crate 的 cdylib 产物，通道 C）。没有 gateway 时动作引擎照常可用（通道 B/C），只是对话平面没有下游（见下）。
+- **三方宿主形态（2026-12-27 已撤除）**：原形态 = 三方程序加载独立 cdylib `desktop_pet.dll`（通道 C）。随 MCP 停用批拍板外部直驱面全收，该产物停止生成；`pet_*` 导出仍经 rlib 从 `plugin_desktoppet.dll` 出面（ABI 兼容），但三方直驱不再受支持。下文涉及通道 B/C 的章节保留为历史存档。
 
 独立 `desktop-pet.exe` **已随 B3 退役**（`[[bin]]` target 摘除，独立运行形态随行协议 TCP 服务一并）。
 
@@ -120,11 +120,15 @@ print(mcp("tools/call", {"name": "say",
       "arguments": {"text": "远端 Agent 打的招呼！"}})["result"]["content"][0]["text"])
 ```
 
-## 3. 通道 C：DLL（三方程序内嵌）
+## 3. 通道 C：DLL（三方程序内嵌）——2026-12-27 已撤除
+
+> **【历史存档】** 独立 cdylib 产物 `desktop_pet.dll` 已停止生成（外部直驱面全收，
+> 与 MCP 停用同批拍板）。`pet_*` 六导出经 rlib 仍从 `plugin_desktoppet.dll` 出面
+> （ABI 面未变），但三方直驱不再受支持。下文示例保留为 ABI 形状存档。
 
 ```python
 import ctypes
-lib = ctypes.CDLL("desktop_pet.dll")
+lib = ctypes.CDLL("plugin_desktoppet.dll")   # 历史上是独立的 desktop_pet.dll
 lib.pet_start.argtypes  = [ctypes.c_char_p]; lib.pet_start.restype    = ctypes.c_bool
 lib.pet_command.argtypes = [ctypes.c_char_p]; lib.pet_command.restype = ctypes.c_void_p
 lib.pet_free_string.argtypes = [ctypes.c_void_p]

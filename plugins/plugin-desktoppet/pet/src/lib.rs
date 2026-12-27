@@ -1,11 +1,12 @@
 //! 方块桌宠 —— 零贴图，方块、颜色、动画全部由代码生成。
 //!
-//! 编译形态（B3 起桌面宠 `[[bin]]` 退役，crate = rlib + cdylib）：
+//! 编译形态（B3 起 `[[bin]]` 退役；2026-12-27 起 cdylib target 撤除，crate
+//! = 纯 rlib——pet_* 导出经静态并入从 plugin_desktoppet.dll 出面）：
 //! - `pet_*` 宿主 ABI（见 `ffi.rs`）：托管形态的入口——nemesisbot pet 进程
 //!   LoadLibrary 直载。2026-12-25 单 dll 融合后宿主装载的是插件壳
 //!   `plugin_desktoppet.dll`（本 crate 的六导出经壳的 `#[used]` 锚静态并入
-//!   壳 cdylib，不在交付面单独出现）；本 crate 自身的 cdylib 产物
-//!   `desktop_pet.dll` 只剩三方 ctypes 直载通道（`ffi.rs` 示例）。对话框是
+//!   壳 cdylib）。独立 cdylib 产物 `desktop_pet.dll`（三方 ctypes 直载通道）
+//!   2026-12-27 随 MCP 停用批一并撤除（外部直驱面全收）。对话框是
 //!   **本进程的第二个窗口**，挂在桌宠同一个事件循环上（`chatwin.rs`）——
 //!   唤出桌宠只起这一个子进程，不再有对话框子进程
 //!
