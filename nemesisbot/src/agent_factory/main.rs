@@ -544,24 +544,34 @@ pub fn build_agent_loop(
     // warn（零数据迁移——统一存储重构的诚实降级，见 retire_session_store）。
     {
         nemesis_agent::cc_hooks::retire_session_store(&ws_config_dir);
-        let rows = nemesis_web::handlers::logs::scan_session_logs(
+        // BUG-20261227-077 漏改面：scan_session_logs 读失败 loud（发现面合同
+        // ——清单不可信时不得当空集驱动对账，否则 scope 内全部会话会被误摘）。
+        // 扫描失败 = warn 留痕 + 跳过本次启动对账。
+        match nemesis_web::handlers::logs::scan_session_logs(
             &shared.workspace_dir().to_string_lossy(),
-        );
-        let live: std::collections::HashSet<String> = rows
-            .iter()
-            .filter_map(|r| r["session_key"].as_str())
-            .map(|k| {
-                k.strip_prefix(nemesis_agent::cc_hooks::WEB_SESSION_KEY_PREFIX)
-                    .unwrap_or(k)
-                    .to_string()
-            })
-            .collect();
-        let purged = nemesis_agent::cc_hooks::reconcile_session_orphans(&ws_config_dir, &live);
-        if purged > 0 {
-            info!(
-                purged,
-                "[AgentFactory] session-hook orphan reconciliation (startup)"
-            );
+        ) {
+            Ok(rows) => {
+                let live: std::collections::HashSet<String> = rows
+                    .iter()
+                    .filter_map(|r| r["session_key"].as_str())
+                    .map(|k| {
+                        k.strip_prefix(nemesis_agent::cc_hooks::WEB_SESSION_KEY_PREFIX)
+                            .unwrap_or(k)
+                            .to_string()
+                    })
+                    .collect();
+                let purged =
+                    nemesis_agent::cc_hooks::reconcile_session_orphans(&ws_config_dir, &live);
+                if purged > 0 {
+                    info!(
+                        purged,
+                        "[AgentFactory] session-hook orphan reconciliation (startup)"
+                    );
+                }
+            }
+            Err(e) => {
+                warn!("[AgentFactory] session_logs 扫描失败，跳过本次钩子孤儿对账: {e}");
+            }
         }
     }
 

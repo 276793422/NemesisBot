@@ -349,7 +349,14 @@ async fn tool_run(asm: Arc<McpServeAssembly>, args: Value) -> ToolCallResult {
 /// （`nemesis_web::handlers::logs::scan_session_logs`），裁剪成紧凑字段。
 async fn tool_sessions_list(asm: Arc<McpServeAssembly>, args: Value) -> ToolCallResult {
     let workspace = asm.workspace.to_string_lossy().to_string();
-    let mut all = nemesis_web::handlers::logs::scan_session_logs(&workspace);
+    let mut all = match nemesis_web::handlers::logs::scan_session_logs(&workspace) {
+        Ok(rows) => rows,
+        Err(e) => {
+            // BUG-20261227-077 漏改面：扫描读失败 loud——MCP 客户端拿错误，
+            // 不拿伪装成「无会话」的空清单。
+            return ToolCallResult::err(format!("sessions.list scan failed: {e}"));
+        }
+    };
     // 截断前 recency 重排（BUG-20261126-117）：scan_session_logs 保持
     // read_dir 天然序（NTFS 字典序 / ext4 哈希序，平台实现细节），直接
     // take(limit) 打在随机序上 = MCP 客户端拿到「任意 limit 个会话」
