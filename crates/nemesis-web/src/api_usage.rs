@@ -398,6 +398,7 @@ pub async fn handle_api_usage_pricing_import(
                     fetched_at: Some(chrono::Local::now().timestamp()),
                     source_url: Some("manual-import".to_string()),
                     entry_count,
+                    last_attempt_ok: Some(true), // BUG-20261227-070
                 },
             );
             match r {

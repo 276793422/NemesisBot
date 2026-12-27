@@ -41,6 +41,13 @@ pub struct PricingMeta {
     pub source_url: Option<String>,
     #[serde(default)]
     pub entry_count: usize,
+    /// 上次拉取尝试结果旗标（BUG-20261227-070）：失败留痕会覆写
+    /// source_url/fetched_at 为「尝试目标/时间」语义，与表格来源语义混写。
+    /// Some(false)=最近一次网络拉取失败（source_url/fetched_at 届时是尝试
+    /// 语义）；Some(true)=最近一次成功替换/import（provenance 语义）；
+    /// None=旧版 meta 文件或无记录（provenance 语义）。
+    #[serde(default)]
+    pub last_attempt_ok: Option<bool>,
 }
 
 /// 内层三件套 + 查表索引（每次变更整体重建——条目量级千级，重建廉价）。
@@ -371,6 +378,7 @@ impl PricingStore {
         let mut meta = self.meta();
         meta.source_url = Some(source_url.to_string());
         meta.fetched_at = Some(chrono::Local::now().timestamp());
+        meta.last_attempt_ok = Some(false); // BUG-20261227-070
         write_json_atomic(&self.data_dir.join(META_FILE), &meta)?;
         *self.meta.write().map_err(|e| e.to_string())? = meta;
         self.refresh_fingerprint();
