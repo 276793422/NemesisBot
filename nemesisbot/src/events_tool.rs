@@ -277,6 +277,19 @@ fn opt_u64(parsed: &serde_json::Value, key: &str) -> Option<u64> {
     parsed.get(key).and_then(|v| v.as_u64())
 }
 
+/// BUG-20261227-063：max_per_hour 先验域后收窄——裸 `as u32` 会把 2^32+k
+/// 静默回绕成 k（配置语义悄悄变成另一个合法值），超域 loud 拒绝。
+fn agent_max_per_hour(parsed: &serde_json::Value) -> Result<Option<u32>, String> {
+    parsed
+        .get("max_per_hour")
+        .and_then(|v| v.as_u64())
+        .map(|v| -> Result<u32, String> {
+            u32::try_from(v)
+                .map_err(|_| format!("max_per_hour={v} 超出 u32 域（裸 as u32 会静默回绕）"))
+        })
+        .transpose()
+}
+
 impl EventsTool {
     // ── add ────────────────────────────────────────────────────────
 
@@ -308,10 +321,7 @@ impl EventsTool {
                 "cooldown_secs={c} 低于 agent 面下限 {AGENT_MIN_COOLDOWN_SECS}s（管理面可设 0=关，agent 面加严——事件唤醒每次都烧真实轮次）"
             ));
         }
-        let max_per_hour = parsed
-            .get("max_per_hour")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32);
+        let max_per_hour = agent_max_per_hour(parsed)?;
         if max_per_hour == Some(0) {
             return Err(
                 "max_per_hour=0（不限）不在 agent 面放行——0 = 无界唤醒风暴；给具体上限（如 10）"

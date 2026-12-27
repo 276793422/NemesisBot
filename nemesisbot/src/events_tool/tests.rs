@@ -218,6 +218,36 @@ async fn add_rejects_low_cooldown_and_zero_hourly() {
 }
 
 #[tokio::test]
+async fn add_rejects_max_per_hour_beyond_u32_domain() {
+    // BUG-20261227-063：裸 as u32 会把 2^32+k 回绕成 k 悄悄过闸——超域必须 loud 拒绝。
+    let (_d, rules_path, records_dir, ws) = temp_ws();
+    std::fs::create_dir_all(ws.join("logs")).expect("dir");
+    let tool = make_tool(rules_path, records_dir, ws, Arc::new(EstopState::new()));
+    let wrap = serde_json::json!({
+        "action": "add", "kind": "fs", "path": "logs",
+        "prompt": "x", "max_per_hour": 4_294_967_301u64,
+    });
+    let err = tool
+        .execute(&wrap.to_string(), &ctx(SESSION_KEY))
+        .await
+        .expect_err("max_per_hour beyond u32 must be rejected");
+    assert!(err.contains("u32 域"), "err: {err}");
+}
+
+#[test]
+fn agent_max_per_hour_boundary_shapes() {
+    // u32::MAX 恰在域内（先验域不误伤合法上界）；缺键 None；负数走 as_u64
+    // 不命中（serde_json 负数 as_u64=None → None 缺省语义，与裸 as 形态分叉）。
+    let v = serde_json::json!({ "max_per_hour": u32::MAX as u64 });
+    assert_eq!(agent_max_per_hour(&v).unwrap(), Some(u32::MAX));
+    assert_eq!(agent_max_per_hour(&serde_json::json!({})).unwrap(), None);
+    assert_eq!(
+        agent_max_per_hour(&serde_json::json!({ "max_per_hour": -1i64 })).unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
 async fn add_webhook_generates_host_token_in_receipt() {
     let (_d, rules_path, records_dir, ws) = temp_ws();
     let tool = make_tool(
