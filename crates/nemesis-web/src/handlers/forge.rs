@@ -1139,17 +1139,33 @@ impl ForgeHandler {
         }
 
         // Update the file on disk（锁在 update_json_file 内，原子落盘）。
+        // BUG-20261228-086：形状闸前置（BUG-20261221-038 / BUG-20261228-084
+        // 同族范式）——顶层/learning 段非对象非 null 一律 loud 拒绝（闭包
+        // Err = 整事务不落盘、运行时旗标不翻转），null 升格保留
+        // （BUG-20261202-044 口径）。旧「非对象静默跳过 + saved:true」
+        // 假成功臂已废。
         super::config::update_json_file(&forge_config_path, |forge_config| {
-            if let Some(obj) = forge_config.as_object_mut() {
-                if let Some(learning) = obj.get_mut("learning") {
-                    if let Some(learning_obj) = learning.as_object_mut() {
-                        learning_obj
-                            .insert("enabled".to_string(), serde_json::Value::Bool(enabled));
-                    }
+            if forge_config.is_null() {
+                *forge_config = serde_json::json!({});
+            }
+            let obj = forge_config.as_object_mut().ok_or_else(|| {
+                "config.forge.json 顶层必须是 JSON 对象（写拒绝，文件未动）".to_string()
+            })?;
+            if !obj.contains_key("learning") {
+                obj.insert(
+                    "learning".to_string(),
+                    serde_json::json!({ "enabled": enabled }),
+                );
+            } else {
+                let learning = obj.get_mut("learning").expect("contains_key checked");
+                if learning.is_null() {
+                    *learning = serde_json::json!({ "enabled": enabled });
+                } else if let Some(learning_obj) = learning.as_object_mut() {
+                    learning_obj.insert("enabled".to_string(), serde_json::Value::Bool(enabled));
                 } else {
-                    obj.insert(
-                        "learning".to_string(),
-                        serde_json::json!({ "enabled": enabled }),
+                    return Err(
+                        "config.forge.json 的 learning 段必须是对象（写拒绝，文件未动）"
+                            .to_string(),
                     );
                 }
             }

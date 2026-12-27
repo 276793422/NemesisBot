@@ -1,8 +1,8 @@
 //! forge.rs AGT 覆盖率批次（2026-09-25）。与 s10b/extra 两套互补，聚焦仍缺
 //! 的确定性臂：
 //! - config.save 的运行时 start/stop 联动（真 Forge 实例 + is_running 翻转）
-//! - learning.toggle 的运行时 set_learning_enabled 联动 + 非 object 的
-//!   config.forge.json 跳过臂（as_object_mut None）
+//! - learning.toggle 的运行时 set_learning_enabled 联动 + 形状闸
+//!   （BUG-20261228-086：非对象 loud 拒绝、null 升格、sibling 保留）
 //! - compute_experience_stats 的空行 continue / 非法行跳过 / 全非法 →
 //!   avg 0.0 兜底
 //! - 深目录读取器：count_jsonl_in_subdirs 两层 if-let 体、find_latest_file
@@ -149,16 +149,18 @@ async fn agt_config_save_runtime_start_then_stop() {
     assert!(!forge.is_running(), "后台 stop 已生效");
 }
 
-// learning.toggle：运行时联动 + 非 object 配置跳过臂
+// learning.toggle：运行时联动 + 形状闸（BUG-20261228-086：顶层/learning
+// 段非对象非 null 一律 loud 拒绝且整事务不落盘，null 升格——旧「跳过但
+// 命令仍成功」假成功臂已废，原缺陷钉测试改写为拒绝断言）
 
 #[tokio::test]
-async fn agt_learning_toggle_runtime_flag_and_nonobject_config_skip() {
+async fn agt_learning_toggle_runtime_flag_and_shape_gates() {
     let dir = tempfile::tempdir().unwrap();
     let forge = std::sync::Arc::new(nemesis_forge::forge::Forge::new(
         nemesis_forge::config::ForgeConfig::default(),
         dir.path().to_path_buf(),
     ));
-    let ctx = agt_ctx(&dir, Some(forge));
+    let ctx = agt_ctx(&dir, Some(forge.clone()));
 
     // 常规 toggle：config.forge.json 自动创建 → learning 键补写 → 运行时旗标。
     let out = run(
@@ -171,11 +173,77 @@ async fn agt_learning_toggle_runtime_flag_and_nonobject_config_skip() {
     .unwrap();
     assert_eq!(out["saved"], true);
     assert_eq!(out["learning_enabled"], true);
+    assert!(forge.is_learning_enabled());
 
-    // config.forge.json 写成非 object（如 123）→ as_object_mut None →
-    // 更新跳过但命令仍成功。
+    // 顶层标量（如 123）→ loud 拒绝（整事务不落盘，运行时旗标不翻转）。
     let cfg_path = nemesis_path::resolve_forge_config_path_in_workspace(dir.path());
     std::fs::write(&cfg_path, "123").unwrap();
+    let err = run(
+        &ctx,
+        "learning.toggle",
+        Some(serde_json::json!({ "enabled": false })),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("顶层必须是 JSON 对象"), "{err}");
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "123");
+    assert!(forge.is_learning_enabled(), "拒绝路径不得翻转运行时旗标");
+}
+
+#[tokio::test]
+async fn learning_toggle_scalar_learning_section_loud_rejects() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = agt_ctx(&dir, None);
+    let cfg_path = nemesis_path::resolve_forge_config_path_in_workspace(dir.path());
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg_path,
+        r#"{"learning": false, "test": {"judge_threshold": 0.5}}"#,
+    )
+    .unwrap();
+    let err = run(
+        &ctx,
+        "learning.toggle",
+        Some(serde_json::json!({ "enabled": true })),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("learning 段必须是对象"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        r#"{"learning": false, "test": {"judge_threshold": 0.5}}"#
+    );
+}
+
+#[tokio::test]
+async fn learning_toggle_null_learning_section_upgrades() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = agt_ctx(&dir, None);
+    let cfg_path = nemesis_path::resolve_forge_config_path_in_workspace(dir.path());
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(&cfg_path, r#"{"learning": null, "kept": 1}"#).unwrap();
+    let out = run(
+        &ctx,
+        "learning.toggle",
+        Some(serde_json::json!({ "enabled": true })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["saved"], true);
+    let fc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(fc["learning"]["enabled"], serde_json::json!(true));
+    assert_eq!(fc["kept"], serde_json::json!(1), "null 升格不得动 sibling");
+}
+
+#[tokio::test]
+async fn learning_toggle_null_top_level_upgrades() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = agt_ctx(&dir, None);
+    let cfg_path = nemesis_path::resolve_forge_config_path_in_workspace(dir.path());
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(&cfg_path, "null").unwrap();
     let out = run(
         &ctx,
         "learning.toggle",
@@ -185,7 +253,37 @@ async fn agt_learning_toggle_runtime_flag_and_nonobject_config_skip() {
     .unwrap()
     .unwrap();
     assert_eq!(out["saved"], true);
-    assert_eq!(out["learning_enabled"], false);
+    let fc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(fc["learning"]["enabled"], serde_json::json!(false));
+}
+
+#[tokio::test]
+async fn learning_toggle_object_section_writes_and_preserves_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = agt_ctx(&dir, None);
+    let cfg_path = nemesis_path::resolve_forge_config_path_in_workspace(dir.path());
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg_path,
+        r#"{"learning": {"enabled": false, "extra": 1}, "kept": 2}"#,
+    )
+    .unwrap();
+    let out = run(
+        &ctx,
+        "learning.toggle",
+        Some(serde_json::json!({ "enabled": true })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(out["saved"], true);
+    assert_eq!(out["learning_enabled"], true);
+    let fc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(fc["learning"]["enabled"], serde_json::json!(true));
+    assert_eq!(fc["learning"]["extra"], serde_json::json!(1));
+    assert_eq!(fc["kept"], serde_json::json!(2));
 }
 
 // experiences.stats：空行 / 非法行 / 全非法
