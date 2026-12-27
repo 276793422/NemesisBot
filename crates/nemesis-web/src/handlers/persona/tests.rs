@@ -1520,6 +1520,43 @@ fn bug25_legacy_noncanonical_marker_still_lists_active() {
 }
 
 // ---------------------------------------------------------------------------
+// BUG-20261227-069 回归锁：归一选核精确匹配优先。大小写敏感 fs（Linux）上
+// 双 case 变体目录可并存（两次不同拼写 install），激活 exists() 闸以原始
+// name 放行——归一若只按 ASCII 不敏感首命中（read_dir 顺序敏感）会翻到
+// 另一变体：标记/归档跳过与 Step 3 restore 目标（target_dir 用原始 name）
+// 分叉，下次切换 Step 1 把活体内容归档进错误人格目录（存档混写）。选核
+// 纯函数化注入回归（Windows 实盘拼不出双变体目录，无法 fs 级构造）。
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bug69_pick_exact_match_wins_over_case_variant_on_sensitive_fs() {
+    // 双变体并存 + 激活精确拼写：必须钉回原拼写（不敏感首命中会随机翻边）。
+    assert_eq!(
+        super::canonical_persona_dir_pick(&["Custom".to_string(), "custom".to_string()], "custom"),
+        "custom"
+    );
+    assert_eq!(
+        super::canonical_persona_dir_pick(&["custom".to_string(), "Custom".to_string()], "Custom"),
+        "Custom"
+    );
+}
+
+#[test]
+fn bug69_pick_case_insensitive_fallback_preserves_windows_folding() {
+    // 无精确命中（Windows 折叠形态）：不敏感臂归一到盘上真名（025 语义不变）。
+    assert_eq!(
+        super::canonical_persona_dir_pick(&["Coder".to_string()], "CODER"),
+        "Coder"
+    );
+    // 全不命中回落原名。
+    assert_eq!(
+        super::canonical_persona_dir_pick(&["Alpha".to_string()], "beta"),
+        "beta"
+    );
+    assert_eq!(super::canonical_persona_dir_pick(&[], "x"), "x");
+}
+
+// ---------------------------------------------------------------------------
 // BUG-20261204-035 回归锁：归档/拷贝面链接条目不物化——028「链接条目不透
 // 读」口径在 persona 拷贝族实现上的收编（R3970 对抗复审：016 只闭合了环维，
 // 文件链接 std::fs::copy 跟随把界外内容物化进工作区；archive 条目级无链接
