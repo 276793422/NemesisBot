@@ -311,3 +311,44 @@ async fn streamed_err_after_finish_reason_completes_normally() {
     assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
     assert!(resp.finished, "无工具调用 = 已终答");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261227-075 回归锁：forge 杂务链 max_tokens ≤0 归一。
+// `forge.learn.budget_tokens` 等 u32 配置显式写 0 时，caller 侧
+// `Some(0 as i64)` 此前原样下行 → wire `max_tokens: 0` → 端点 400
+// （anthropic / openai-compat 均要求 ≥1），learn/评审/草稿/judge 链全断。
+// 归一漏斗体 = ForgeProviderBridge::chat（单一实现体，learn dialogue /
+// skill gate / reflector / judge / profile 全经此）；本处锁纯函数契约，
+// ChatOptions 组装点消费同值（llm_bridge.rs 内单点调用）。
+#[cfg(all(test, feature = "forge"))]
+mod forge_max_tokens_normalize_tests {
+    use super::super::normalize_caller_max_tokens;
+
+    #[test]
+    fn zero_budget_normalizes_to_none() {
+        assert_eq!(
+            normalize_caller_max_tokens(Some(0)),
+            None,
+            "budget_tokens=0 显式写值不得以 Some(0) 下行打 400——归一 None 落 provider 默认"
+        );
+    }
+
+    #[test]
+    fn negative_budget_normalizes_to_none() {
+        assert_eq!(
+            normalize_caller_max_tokens(Some(-5)),
+            None,
+            "负值同 ≤0 族归一"
+        );
+    }
+
+    #[test]
+    fn positive_budget_passes_through() {
+        assert_eq!(normalize_caller_max_tokens(Some(8192)), Some(8192));
+    }
+
+    #[test]
+    fn absent_budget_stays_none() {
+        assert_eq!(normalize_caller_max_tokens(None), None);
+    }
+}
