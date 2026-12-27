@@ -1460,3 +1460,51 @@ fn exclusive_tool_rows_projects_live_tools_and_offline_exceptions() {
         .unwrap();
     assert_eq!(exempt_row["policy"], json!("exempt"));
 }
+
+// BUG-20261228-084 探针：config.json 的 connectors 段为非对象标量（手编
+// `"connectors": false` 想关总闸）时，set_master 闭包对段 IndexMut panic
+// （038 只闸了顶层；126 同族 loud-拒范本只修了 cluster 位点）。要求 loud
+// 拒绝且文件零改写。
+
+#[tokio::test]
+async fn set_master_scalar_connectors_section_loud_rejects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("config.json");
+    let original = r#"{"connectors": false}"#;
+    std::fs::write(&main, original).unwrap();
+    let ctx = make_ctx(tmp.path());
+    let h = ConnectorsHandler;
+
+    let out = h
+        .handle_cmd("set_master", Some(json!({ "enabled": true })), &ctx)
+        .await;
+    let err = out.expect_err("标量段必须 Err（panic 被 026 catch_unwind 转合成 Err）");
+    assert!(
+        err.contains("connectors 段必须是对象"),
+        "自述拒绝原因: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&main).unwrap(),
+        original,
+        "拒绝不改写"
+    );
+}
+
+/// 对照臂：段为合法对象时照常写 enabled（防修复误伤正常路径）。
+#[tokio::test]
+async fn set_master_object_connectors_section_still_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("config.json");
+    std::fs::write(&main, r#"{"connectors": {"enabled": false, "other": 1}}"#).unwrap();
+    let ctx = make_ctx(tmp.path());
+    let h = ConnectorsHandler;
+
+    h.handle_cmd("set_master", Some(json!({ "enabled": true })), &ctx)
+        .await
+        .unwrap()
+        .unwrap();
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&main).unwrap()).unwrap();
+    assert_eq!(cfg["connectors"]["enabled"], json!(true));
+    assert_eq!(cfg["connectors"]["other"], json!(1), "兄弟键保留");
+}

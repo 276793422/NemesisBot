@@ -153,11 +153,17 @@ async function saveServer(confirmRisk = false) {
     scanFindings.value = null
     if (editingServer.value) {
       toast.success('已更新')
+    } else if (data && data.restart_required) {
+      // BUG-20261228-083：接入同步翻开了主开关（config.json mcp.enabled）——
+      // 运行中的网关启动时未装配 MCP，重启后才挂载。
+      toast.warn('已添加；MCP 总开关已开启，重启网关后生效')
     } else {
       toast.success('已添加')
     }
     showAddDialog.value = false
-    await loadServers()
+    // BUG-20261228-083：接入即启用——徽标随开关翻转重读（此前只在挂载时
+    // 读一次 status，接入后停在陈旧「未启用」）；更新不翻开关，只刷列表。
+    await Promise.all([editingServer.value ? Promise.resolve() : loadStatus(), loadServers()])
   } catch (e: any) {
     // 强制档位硬拒（命中不可确认放行）= Err 分支，toast 展示拒绝原因。
     toast.error((editingServer.value ? '更新' : '添加') + '失败: ' + e)

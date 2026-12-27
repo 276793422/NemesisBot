@@ -502,3 +502,215 @@ async fn mcp_reload_sync_hook_added_arm() {
         "hookrb 工具应在注册表可见"
     );
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261228-083：总开关并入热重载对账。此前开关只住启动臂
+// （`is_enabled` 门）——重载臂对账内核（stale_servers / find_new_servers）
+// 不读开关：关闭态下任意配置变更照挂 server；true→false 翻转对运行期零
+// 作用（工具滞留注册表、stdio 子进程照常存活）。
+// ---------------------------------------------------------------------------
+
+/// 真 stdio 测试服务器产物（缺席诚实 SKIP，同 test_server_e2e 惯例）。
+fn cov_real_server_exe() -> Option<std::path::PathBuf> {
+    [
+        std::path::PathBuf::from("../../test-tools/mcp/server/mcp-test-server.exe"),
+        std::path::PathBuf::from("../../test-tools/mcp/server/mcp-test-server"),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+}
+
+fn cov_real_server_entry(name: &str, exe_abs: &std::path::Path) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "command": exe_abs.to_string_lossy(),
+        "args": [],
+        "transport_type": "stdio",
+        "env": [],
+        "timeout": 15
+    })
+}
+
+fn cov_snapshot_names(al: &AgentLoop) -> Vec<String> {
+    let mut names: Vec<String> = al
+        .mcp_tool_snapshot()
+        .read()
+        .iter()
+        .map(|e| e.name.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+/// true→false 翻转（条目逐字节不变，指纹不漂移）：已挂载工具全部摘除 +
+/// ack 清 + 钩子 removed 投影——与 ghost 摘除同臂。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reload_disable_switch_unmounts_tools_and_fires_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.mcp.json");
+    let entry = serde_json::json!({
+        "name": "swa",
+        "command": "definitely-not-a-real-cov-cmd",
+        "args": []
+    });
+    write_mcp_cfg(&cfg, serde_json::json!([entry.clone()]));
+
+    let mut al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
+    al.enable_mcp_reload(cfg.clone());
+    mount_and_ack(&al, "swa", &["mcp_swa_echo", "mcp_swa_add"]);
+    assert_eq!(al.mcp_tool_snapshot().read().len(), 2);
+
+    let fired: std::sync::Arc<parking_lot::Mutex<Vec<(Vec<String>, Vec<String>)>>> =
+        std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let fired2 = std::sync::Arc::clone(&fired);
+    al.set_mcp_sync_hook(std::sync::Arc::new(move |removed, added| {
+        fired2
+            .lock()
+            .push((removed, added.into_iter().map(|(n, _)| n).collect()));
+    }));
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    // 只翻开关：server 条目原样在册。
+    std::fs::write(
+        &cfg,
+        serde_json::json!({ "enabled": false, "servers": [entry] }).to_string(),
+    )
+    .unwrap();
+
+    al.check_mcp_reload();
+    assert!(
+        al.mcp_tool_snapshot().read().is_empty(),
+        "开关关闭后已挂载工具必须全部摘除，实际 {:?}",
+        cov_snapshot_names(&al)
+    );
+    {
+        let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+        let (ghosts, changed) = mgr.stale_servers();
+        assert!(ghosts.is_empty() && changed.is_empty(), "ack 应已清干净");
+    }
+    let events = fired.lock();
+    assert_eq!(events.len(), 1, "开关摘除应触发一次钩子");
+    let mut removed = events[0].0.clone();
+    removed.sort();
+    assert_eq!(
+        removed,
+        vec!["mcp_swa_add".to_string(), "mcp_swa_echo".to_string()],
+        "removed 应含被摘注册名"
+    );
+    assert!(events[0].1.is_empty(), "关闭态无 added");
+}
+
+/// 关闭态下配置变更（真 stdio server 热加）：不得收编——不 spawn、不供给。
+/// 旧实现：启动臂按开关不挂载，重载臂却照挂（同一份配置「重启前能用、
+/// 重启后消失」）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reload_disabled_config_change_mounts_nothing() {
+    let Some(server_exe) = cov_real_server_exe() else {
+        eprintln!(
+            "SKIP: mcp-test-server not built — run: cd test-tools/mcp/server && go build -o mcp-test-server.exe ."
+        );
+        return;
+    };
+    let exe_abs = std::fs::canonicalize(server_exe).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.mcp.json");
+    std::fs::write(
+        &cfg,
+        serde_json::json!({
+            "enabled": false,
+            "servers": [cov_real_server_entry("swa", &exe_abs)]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
+    al.enable_mcp_reload(cfg.clone());
+    assert!(
+        al.mcp_tool_snapshot().read().is_empty(),
+        "启动臂按开关不挂载（既有语义）"
+    );
+
+    // 关闭态热加第二个 server → 重载臂不得收编任何一个。
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    std::fs::write(
+        &cfg,
+        serde_json::json!({
+            "enabled": false,
+            "servers": [
+                cov_real_server_entry("swa", &exe_abs),
+                cov_real_server_entry("swb", &exe_abs)
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    al.check_mcp_reload();
+    let names = cov_snapshot_names(&al);
+    assert!(names.is_empty(), "关闭态重载不得挂载，实际 {names:?}");
+
+    // 对照组（证明 server 本身可挂、并非发现失败凑巧为空）：翻开后同一
+    // 份配置两个 server 全部收编。
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let mut enabled_cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    enabled_cfg["enabled"] = serde_json::Value::Bool(true);
+    std::fs::write(&cfg, enabled_cfg.to_string()).unwrap();
+    al.check_mcp_reload();
+    let names = cov_snapshot_names(&al);
+    assert!(
+        names.iter().any(|n| n.starts_with("mcp_swa_"))
+            && names.iter().any(|n| n.starts_with("mcp_swb_")),
+        "翻开后两 server 应全部挂载，实际 {names:?}"
+    );
+}
+
+/// 开→关→开（真 stdio server）：关 = 工具全摘；开 = 判新重挂（ack 随
+/// 摘除清除后重新登记），循环可重复。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_reload_switch_off_then_on_unmounts_and_remounts() {
+    let Some(server_exe) = cov_real_server_exe() else {
+        eprintln!(
+            "SKIP: mcp-test-server not built — run: cd test-tools/mcp/server && go build -o mcp-test-server.exe ."
+        );
+        return;
+    };
+    let exe_abs = std::fs::canonicalize(server_exe).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.mcp.json");
+    let servers = serde_json::json!([cov_real_server_entry("swc", &exe_abs)]);
+    write_mcp_cfg(&cfg, servers.clone());
+
+    let mut al = AgentLoop::new(Box::new(CovMcpProvider), cov_config());
+    al.enable_mcp_reload(cfg.clone());
+    let mounted =
+        |names: &[String]| names.len() == 4 && names.iter().all(|n| n.starts_with("mcp_swc_"));
+    assert!(
+        mounted(&cov_snapshot_names(&al)),
+        "启动挂载应在场: {:?}",
+        cov_snapshot_names(&al)
+    );
+
+    for (round, enabled) in [(1, false), (2, true), (3, false)] {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        std::fs::write(
+            &cfg,
+            serde_json::json!({ "enabled": enabled, "servers": servers.clone() }).to_string(),
+        )
+        .unwrap();
+        al.check_mcp_reload();
+        let names = cov_snapshot_names(&al);
+        if enabled {
+            assert!(mounted(&names), "第 {round} 轮翻开后应重挂: {names:?}");
+        } else {
+            assert!(names.is_empty(), "第 {round} 轮关闭后应全摘: {names:?}");
+        }
+        let mgr = al.mcp_manager.as_ref().unwrap().lock().unwrap();
+        let (ghosts, changed) = mgr.stale_servers();
+        drop(mgr);
+        assert!(
+            ghosts.is_empty() && changed.is_empty(),
+            "第 {round} 轮对账后应干净: ghosts={ghosts:?} changed={changed:?}"
+        );
+    }
+}

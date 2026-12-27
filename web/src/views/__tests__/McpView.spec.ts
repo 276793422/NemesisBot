@@ -199,6 +199,47 @@ describe('McpView 添加与编辑', () => {
     expect(useToast().toasts.some(t => t.message.includes('添加失败'))).toBe(true)
   })
 
+  // BUG-20261228-083：接入即启用——后端接入翻 config.mcp.json 开关（主开关
+  // 关闭时一并同步）；徽标此前只在挂载时读一次 status，接入后停在陈旧
+  // 「未启用」。
+  it('接入后重读 status：徽标随开关翻转为已启用', async () => {
+    let enabled = false
+    requestMock.mockImplementation((_m, cmd) => {
+      if (cmd === 'status') return Promise.resolve({ enabled })
+      if (cmd === 'server.add') {
+        enabled = true
+        return Promise.resolve({ added: true, name: 'x', restart_required: false })
+      }
+      return defaultImpl(_m, cmd)
+    })
+    const w = await mountView()
+    expect(w.text()).toContain('未启用')
+    await w.findAll('button').find(b => b.text() === '添加服务器')!.trigger('click')
+    const vm = w.vm as any
+    vm.form.name = 'x'
+    vm.form.url = 'npx'
+    await vm.saveServer()
+    await flushPromises()
+    expect(w.text()).toContain('已启用')
+    expect(requestMock.mock.calls.filter(c => c[1] === 'status').length).toBe(2)
+    expect(useToast().toasts.some(t => t.message === '已添加')).toBe(true)
+  })
+
+  it('接入同步翻开了主开关（restart_required）：提示重启网关后生效', async () => {
+    requestMock.mockImplementation((_m, cmd) => cmd === 'server.add'
+      ? Promise.resolve({ added: true, name: 'x', restart_required: true })
+      : defaultImpl(_m, cmd))
+    const w = await mountView()
+    await w.findAll('button').find(b => b.text() === '添加服务器')!.trigger('click')
+    const vm = w.vm as any
+    vm.form.name = 'x'
+    vm.form.url = 'npx'
+    await vm.saveServer()
+    await flushPromises()
+    expect(useToast().toasts.some(t => t.message.includes('重启'))).toBe(true)
+    expect(useToast().toasts.some(t => t.message === '已添加')).toBe(false)
+  })
+
   it('更新失败提示', async () => {
     requestMock.mockImplementation((_m, cmd) => cmd === 'server.update' ? Promise.reject(new Error('busy')) : defaultImpl(_m, cmd))
     const w = await mountView()

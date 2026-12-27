@@ -329,7 +329,7 @@ impl McpHandler {
     fn server_add(
         &self,
         workspace: &str,
-        _home: Option<&str>,
+        home: Option<&str>,
         data: &serde_json::Value,
     ) -> Result<Option<serde_json::Value>, String> {
         let name = crate::handlers::get_str(data, "name")?;
@@ -414,6 +414,15 @@ impl McpHandler {
                 )
             });
         }
+        // BUG-20261228-083：重名预检先行（权威去重仍在下方事务闭包内）——
+        // 失败的接入零副作用（不扫描、不翻开关、不落盘）。
+        if load_mcp_config(workspace)?
+            .servers
+            .iter()
+            .any(|s| s.name == name)
+        {
+            return Err(format!("MCP server '{}' already exists", name));
+        }
         // #14 装前扫描门（W2 批三）：最终形态定义（normalize 后）接入前
         // 双信号扫描——命中按模式裁决（On=待确认 / Enforced=硬拒）。
         // AllowByConfirm 的 allowlist 落记在写盘成功后（接入失败不记）。
@@ -428,7 +437,7 @@ impl McpHandler {
         {
             let definition = serde_json::to_value(&server)
                 .map_err(|e| format!("serialize server definition: {e}"))?;
-            match scan_gate_verdict(workspace, _home, &definition, &name, confirm_scan_risk) {
+            match scan_gate_verdict(workspace, home, &definition, &name, confirm_scan_risk) {
                 ScanGateVerdict::Allow => {}
                 ScanGateVerdict::AllowByConfirm { fingerprint } => {
                     pending_confirm = Some(fingerprint);
@@ -449,13 +458,37 @@ impl McpHandler {
                 ScanGateVerdict::Reject(msg) => return Err(msg),
             }
         }
+        // BUG-20261228-083：接入即启用——主开关同步（config.json mcp.enabled）
+        // 与 CLI `mcp add` 同实现同序、先于 server 落盘：同步失败 = server
+        // 零写入，杜绝「server 已落盘、总开关未翻」半成功态。home 缺席 /
+        // 主配置缺席 = 无可同步，跳过。写串行锁与 update_mcp_config 同一把
+        // （非重入，故在事务外自成一个块）；翻转折返回 = 运行中的网关启动
+        // 时未装配 MCP（主开关无热重载监听），需重启。
+        let mut restart_required = false;
+        if let Some(home) = home {
+            let _serial = nemesis_config::config_write_lock();
+            restart_required = nemesis_config::sync_mcp_master_switch(
+                &crate::handlers::config::config_path(home),
+                true,
+            )
+            .map_err(|e| e.to_string())?;
+            if restart_required {
+                // 进程内 memory==disk：直写 config.json 后对账 live store。
+                if let Some(store) = nemesis_config::global() {
+                    store
+                        .reload()
+                        .map_err(|e| format!("reload live config store: {e}"))?;
+                }
+            }
+        }
         // 锁在 update_mcp_config 内：权威去重 + push 全程串行（source_add
-        // 同款——检测窗口内他人写入不丢）。
+        // 同款——检测窗口内他人写入不丢）。接入即翻文件开关（CLI 同义）。
         update_mcp_config(workspace, |config| {
             if config.servers.iter().any(|s| s.name == name) {
                 return Err(format!("MCP server '{}' already exists", name));
             }
             config.servers.push(server);
+            config.enabled = true;
             Ok(())
         })?;
         #[cfg(feature = "security")]
@@ -478,7 +511,11 @@ impl McpHandler {
                 }
             }
         }
-        Ok(Some(serde_json::json!({ "added": true, "name": name })))
+        Ok(Some(serde_json::json!({
+            "added": true,
+            "name": name,
+            "restart_required": restart_required,
+        })))
     }
 
     fn server_update(

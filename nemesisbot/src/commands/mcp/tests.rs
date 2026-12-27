@@ -2455,6 +2455,28 @@ mod cov_m {
         );
     }
 
+    /// BUG-20261228-083：主开关同步遇顶层非对象（手改坏 `[]`/标量）旧形态
+    /// `cfg["mcp"]` IndexMut panic；现 loud 拒绝且不改写。
+    #[test]
+    fn cov_sync_master_switch_non_object_top_level_loud_reject() {
+        let tmp = TempDir::new().unwrap();
+        let main_cfg = tmp.path().join("config.json");
+        for top in ["[]", r#""str""#, "3", "false"] {
+            std::fs::write(&main_cfg, top).unwrap();
+            let res = sync_mcp_master_switch(&main_cfg, true);
+            let err = res.expect_err("顶层非对象必须 Err");
+            assert!(
+                err.to_string().contains("顶层必须是对象"),
+                "top={top} actual: {err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&main_cfg).unwrap(),
+                top,
+                "拒绝不改写"
+            );
+        }
+    }
+
     /// cmd_add 读已存在的 config.mcp.json 损坏 → `?` 错误臂上抛（不静默重建）。
     #[test]
     fn cov_cmd_add_malformed_mcp_config_errors() {

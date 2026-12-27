@@ -1042,6 +1042,61 @@ pub fn save_mcp_config(path: &Path, cfg: &McpConfig) -> Result<()> {
     Ok(())
 }
 
+/// 同步 MCP 主开关（主配置 config.json 的 `mcp.enabled`）——MCP 接入入口
+/// 共用单一实现（CLI `mcp add` / Dashboard `mcp.server.add`：接入即启用）。
+/// 返回是否实际翻转（false = 已同态或主配置缺席，不创建不重写）。
+/// 形状闸 loud 拒绝且不改写：顶层非对象非 null（BUG-20261228-083）、
+/// `mcp` 段非对象非 null（BUG-20261202-044）——下方 IndexMut 对此会 panic。
+pub fn sync_mcp_master_switch(config_json_path: &Path, enabled: bool) -> Result<bool> {
+    if !config_json_path.exists() {
+        return Ok(false);
+    }
+    let mut cfg: serde_json::Value = serde_json::from_str(
+        &nemesis_utils::fsutil::read_config_string(config_json_path)?,
+    )?;
+    if !cfg.is_object() && !cfg.is_null() {
+        let shape = match cfg {
+            serde_json::Value::Array(_) => "array",
+            serde_json::Value::String(_) => "string",
+            serde_json::Value::Number(_) => "number",
+            _ => "boolean",
+        };
+        return Err(ConfigError::Validation(format!(
+            "config.json 顶层必须是对象（当前为 {shape}）：请手工修正后再接入 MCP server"
+        )));
+    }
+    if cfg
+        .get("mcp")
+        .and_then(|m| m.get("enabled"))
+        .and_then(|v| v.as_bool())
+        == Some(enabled)
+    {
+        return Ok(false); // already in desired state
+    }
+    if let Some(existing) = cfg.get("mcp")
+        && !existing.is_object()
+        && !existing.is_null()
+    {
+        return Err(ConfigError::Validation(format!(
+            "config.json 的 mcp 段必须是对象（当前为 {}）：请手工修正后再接入 MCP server",
+            existing
+        )));
+    }
+    cfg["mcp"]["enabled"] = serde_json::Value::Bool(enabled);
+    // 统一原子写入（mcp 总开关在主配置）。
+    nemesis_utils::write_file_atomic(
+        &config_json_path.to_string_lossy(),
+        serde_json::to_string_pretty(&cfg)?.as_bytes(),
+        0o600,
+    )
+    .map_err(|e| ConfigError::Io(std::io::Error::other(e)))?;
+    info!(
+        "[Config] Synced MCP master switch: config.json mcp.enabled = {}",
+        enabled
+    );
+    Ok(true)
+}
+
 /// Load security configuration from config.security.json.
 /// Three-tier fallback: file -> embedded default -> hardcoded default.
 pub fn load_security_config(path: &Path) -> Result<SecurityConfig> {

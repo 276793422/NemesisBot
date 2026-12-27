@@ -243,7 +243,11 @@ impl McpManager {
     ///
     /// `registered_tool_prefixes` contains the sanitized server-name prefixes
     /// of already-registered MCP tools (e.g., `["mcp_test_server_"]`).
+    /// BUG-20261228-083：总开关关 = 无 server 可挂载（与启动臂同裁决），恒空。
     pub fn find_new_servers(&self, registered_tool_prefixes: &[String]) -> Vec<&ServerConfig> {
+        if !self.config.enabled {
+            return Vec::new();
+        }
         self.config
             .servers
             .iter()
@@ -275,7 +279,15 @@ impl McpManager {
     /// 孤儿 client 子进程照常存活的根因面）；changed = 同名 server 指纹
     /// 漂移（替换命令/参数后旧定义永不生效的根因面）。两族都需上层摘除
     /// 工具后清 ack；changed 随后经 find_new_servers 判新重挂载。
+    /// BUG-20261228-083：`enabled=false` = 全部 acked 成 ghost、changed 恒空
+    /// （开关关与 servers 清空同语义；ack 随摘除清除，重开后经
+    /// find_new_servers 判新重挂）。
     pub fn stale_servers(&self) -> (Vec<String>, Vec<String>) {
+        if !self.config.enabled {
+            let mut ghosts: Vec<String> = self.acked_servers.keys().cloned().collect();
+            ghosts.sort();
+            return (ghosts, Vec::new());
+        }
         let mut ghosts = Vec::new();
         let mut changed = Vec::new();
         for (name, acked_fp) in &self.acked_servers {

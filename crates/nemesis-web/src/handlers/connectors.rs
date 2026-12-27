@@ -666,7 +666,13 @@ fn cmd_set_master(ctx: &RequestContext, data: Option<&Value>) -> Result<Option<V
         let obj = cfg.as_object_mut().ok_or("config.json 顶层不是对象")?;
         match obj.get_mut("connectors") {
             Some(connectors) => {
-                connectors["enabled"] = json!(enabled);
+                // BUG-20261228-084：段非对象标量（手编 "connectors": false 想关
+                // 总闸）下方 IndexMut panic——038 只闸了顶层，126 同族 loud-拒
+                // 范本只修了 cluster 位点；此处闭包 Err = 不落盘。
+                let cobj = connectors
+                    .as_object_mut()
+                    .ok_or("config.json 的 connectors 段必须是对象（写拒绝，文件未动）")?;
+                cobj.insert("enabled".to_string(), json!(enabled));
             }
             None => {
                 obj.insert("connectors".to_string(), json!({ "enabled": enabled }));

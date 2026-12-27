@@ -537,9 +537,12 @@ impl AgentLoop {
         // find_new_servers 判新重挂载（新定义同轮生效）。锁序保持
         // mgr → tools（remove 调用期间不持 mgr 锁）。
         let mut removed_names: Vec<String> = Vec::new();
-        let (ghosts, changed_servers) = {
+        // BUG-20261228-083：总开关裁决住在对账内核（stale_servers /
+        // find_new_servers）——关闭态全部已挂载 server 成 ghost、无新可挂；
+        // 本函数只补可观测注记（开关翻转是用户动作，摘除/跳过必须可见）。
+        let ((ghosts, changed_servers), enabled) = {
             match mgr.lock() {
-                Ok(m) => m.stale_servers(),
+                Ok(m) => (m.stale_servers(), m.is_enabled()),
                 Err(_) => return,
             }
         };
@@ -558,6 +561,12 @@ impl AgentLoop {
                 }
                 Err(_) => return,
             }
+        }
+        if !enabled {
+            info!(
+                "[AgentLoop] MCP reload: config disabled (config.mcp.json enabled=false) → unmounted {} tool(s); nothing mounted until re-enabled",
+                removed_names.len()
+            );
         }
 
         // Collect existing MCP server prefixes to detect what's new.

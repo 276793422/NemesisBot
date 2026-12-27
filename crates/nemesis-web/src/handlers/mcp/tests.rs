@@ -746,3 +746,244 @@ async fn r13_server_update_env_new_line_rejected_masked_tolerated() {
     assert!(raw.contains("TOKEN=real-value"), "掩码须还原原值: {raw}");
     assert!(raw.contains("EXTRA=1"), "新合法行须落盘: {raw}");
 }
+
+// ---------------------------------------------------------------------------
+// BUG-20261228-083：Dashboard 接入即启用——`server.add` 与 CLI `mcp add` /
+// Forge installer / manager CRUD 同源语义（文件开关 config.mcp.json
+// `enabled` 翻 true + 主开关 config.json `mcp.enabled` 同步）。此前唯独
+// Dashboard 不翻：server 落盘但开关仍关——徽标「未启用」、重启后工具
+// 静默消失、页面无启用入口。失败路径（重名 / 主开关同步失败）零副作用。
+// ---------------------------------------------------------------------------
+
+fn mcp_disk_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    dir.path().join("config/config.mcp.json")
+}
+
+/// 写一份带显式开关的 config.mcp.json（原文 = 紧凑形态，任何改写都破坏字节）。
+fn seed_mcp_config_enabled(
+    dir: &tempfile::TempDir,
+    enabled: bool,
+    servers: serde_json::Value,
+) -> String {
+    let cfg_dir = dir.path().join("config");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let text = serde_json::json!({ "enabled": enabled, "servers": servers }).to_string();
+    std::fs::write(cfg_dir.join("config.mcp.json"), &text).unwrap();
+    text
+}
+
+/// 在 home 写一份主配置 config.json（原文落盘）。
+fn seed_main_config_raw(dir: &tempfile::TempDir, text: &str) -> std::path::PathBuf {
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn read_json(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+async fn mcp_add(
+    h: &McpHandler,
+    ctx: &RequestContext,
+    name: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let data = serde_json::json!({ "name": name, "command": "cmd-x" });
+    h.handle_cmd("server.add", Some(data), ctx).await
+}
+
+fn disk_server_names(dir: &tempfile::TempDir) -> Vec<String> {
+    let disk = read_json(&mcp_disk_path(dir));
+    disk["servers"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|s| s["name"].as_str().unwrap_or("?").to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 出厂形态（开关关 + 零 server）接入 → 文件开关翻 true，status 同源。
+#[tokio::test]
+async fn b083_server_add_flips_file_switch_enabled_true() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(&dir);
+    seed_mcp_config_enabled(&dir, false, serde_json::json!([]));
+    let h = McpHandler::new();
+
+    let out = mcp_add(&h, &ctx, "alpha").await.unwrap().unwrap();
+    assert_eq!(out["added"], true, "{out}");
+    let disk = read_json(&mcp_disk_path(&dir));
+    assert_eq!(disk["enabled"], true, "接入即启用：{disk}");
+    assert_eq!(disk["servers"][0]["name"], "alpha");
+
+    let st = h.handle_cmd("status", None, &ctx).await.unwrap().unwrap();
+    assert_eq!(st["enabled"], true, "status: {st}");
+    assert_eq!(st["servers_count"], 1, "status: {st}");
+}
+
+/// 开关关 + 已有存量 server → 接入后存量原样保留、开关翻 true。
+#[tokio::test]
+async fn b083_server_add_enables_and_keeps_existing_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(&dir);
+    seed_mcp_config_enabled(
+        &dir,
+        false,
+        serde_json::json!([{ "name": "old", "command": "svc" }]),
+    );
+    let h = McpHandler::new();
+
+    mcp_add(&h, &ctx, "new").await.unwrap().unwrap();
+    assert_eq!(
+        disk_server_names(&dir),
+        vec!["old".to_string(), "new".to_string()]
+    );
+    assert_eq!(read_json(&mcp_disk_path(&dir))["enabled"], true);
+}
+
+/// 重名拒绝零副作用：config.mcp.json 与 config.json 逐字节不变。
+#[tokio::test]
+async fn b083_server_add_duplicate_is_zero_side_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(&dir);
+    let mcp_text = seed_mcp_config_enabled(
+        &dir,
+        false,
+        serde_json::json!([{ "name": "alpha", "command": "svc" }]),
+    );
+    let main_text = r#"{"mcp": {"enabled": false}}"#;
+    let main = seed_main_config_raw(&dir, main_text);
+    let h = McpHandler::new();
+
+    let err = mcp_add(&h, &ctx, "alpha").await.unwrap_err();
+    assert!(err.contains("already exists"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(mcp_disk_path(&dir)).unwrap(),
+        mcp_text,
+        "重名不得改写 MCP 配置"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&main).unwrap(),
+        main_text,
+        "重名不得翻主开关"
+    );
+}
+
+/// 主开关关闭（手编 config.json mcp.enabled=false）→ 接入同步翻 true、
+/// 其余键原样保留；响应标 restart_required（运行中 gateway 无 MCP 装配，
+/// 重启才挂载）。
+#[tokio::test]
+async fn b083_server_add_syncs_master_switch_when_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(&dir);
+    seed_mcp_config_enabled(&dir, false, serde_json::json!([]));
+    let main = seed_main_config_raw(
+        &dir,
+        r#"{"agents": {"max_turns": 7}, "mcp": {"enabled": false}}"#,
+    );
+    let h = McpHandler::new();
+
+    let out = mcp_add(&h, &ctx, "alpha").await.unwrap().unwrap();
+    assert_eq!(out["added"], true, "{out}");
+    assert_eq!(out["restart_required"], true, "{out}");
+    let cfg = read_json(&main);
+    assert_eq!(cfg["mcp"]["enabled"], true, "主开关同步：{cfg}");
+    assert_eq!(cfg["agents"]["max_turns"], 7, "其余键保留：{cfg}");
+    let disk = read_json(&mcp_disk_path(&dir));
+    assert_eq!(disk["enabled"], true);
+    assert_eq!(disk["servers"][0]["name"], "alpha");
+}
+
+/// 主开关已开 → config.json 逐字节不重写、restart_required=false。
+#[tokio::test]
+async fn b083_server_add_master_already_on_not_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(&dir);
+    seed_mcp_config_enabled(&dir, false, serde_json::json!([]));
+    let main_text = r#"{ "mcp" : { "enabled" : true } , "agents": {} }"#;
+    let main = seed_main_config_raw(&dir, main_text);
+    let h = McpHandler::new();
+
+    let out = mcp_add(&h, &ctx, "alpha").await.unwrap().unwrap();
+    assert_eq!(out["added"], true, "{out}");
+    assert_eq!(out["restart_required"], false, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&main).unwrap(),
+        main_text,
+        "同态不重写"
+    );
+    assert_eq!(read_json(&mcp_disk_path(&dir))["enabled"], true);
+}
+
+/// home 缺席 → 只翻文件开关，不碰任何主配置。
+#[tokio::test]
+async fn b083_server_add_without_home_skips_master_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = RequestContext {
+        home: None,
+        ..make_ctx(&dir)
+    };
+    seed_mcp_config_enabled(&dir, false, serde_json::json!([]));
+    let h = McpHandler::new();
+
+    let out = mcp_add(&h, &ctx, "alpha").await.unwrap().unwrap();
+    assert_eq!(out["added"], true, "{out}");
+    assert_eq!(out["restart_required"], false, "{out}");
+    assert!(
+        !dir.path().join("config.json").exists(),
+        "home 缺席不得创建主配置"
+    );
+    assert_eq!(read_json(&mcp_disk_path(&dir))["enabled"], true);
+}
+
+/// 主配置 config.json 缺席 → 不创建，接入照常。
+#[tokio::test]
+async fn b083_server_add_without_main_config_does_not_create_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(&dir);
+    seed_mcp_config_enabled(&dir, false, serde_json::json!([]));
+    let h = McpHandler::new();
+
+    let out = mcp_add(&h, &ctx, "alpha").await.unwrap().unwrap();
+    assert_eq!(out["added"], true, "{out}");
+    assert_eq!(out["restart_required"], false, "{out}");
+    assert!(
+        !dir.path().join("config.json").exists(),
+        "主配置缺席不得创建"
+    );
+    assert_eq!(read_json(&mcp_disk_path(&dir))["enabled"], true);
+}
+
+/// 主开关同步失败（mcp 段非对象 / 顶层非对象）→ loud Err 且 server 零写入
+/// （先同步主开关后落盘——与 CLI `mcp add` 同序，杜绝「server 已落盘、
+/// 总开关未翻」半成功态）。
+#[tokio::test]
+async fn b083_server_add_master_sync_failure_writes_nothing() {
+    for (main_text, needle) in [
+        (r#"{"mcp": false}"#, "mcp 段必须是对象"),
+        (r#"{"mcp": "on"}"#, "mcp 段必须是对象"),
+        (r#"[]"#, "顶层必须是对象"),
+        ("3", "顶层必须是对象"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = make_ctx(&dir);
+        let mcp_text = seed_mcp_config_enabled(&dir, false, serde_json::json!([]));
+        let main = seed_main_config_raw(&dir, main_text);
+        let h = McpHandler::new();
+
+        let err = mcp_add(&h, &ctx, "alpha").await.unwrap_err();
+        assert!(err.contains(needle), "main={main_text} actual: {err}");
+        assert_eq!(
+            std::fs::read_to_string(mcp_disk_path(&dir)).unwrap(),
+            mcp_text,
+            "同步失败不得落 server（main={main_text}）"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&main).unwrap(),
+            main_text,
+            "同步失败不得改写 config.json（main={main_text}）"
+        );
+    }
+}

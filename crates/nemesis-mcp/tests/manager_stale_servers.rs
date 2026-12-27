@@ -109,3 +109,98 @@ fn disabled_config_classifies_all_acked_as_ghosts() {
     assert_eq!(ghosts, vec!["alpha".to_string()]);
     assert!(changed.is_empty());
 }
+
+// BUG-20261228-083：总开关并入对账——`enabled=false` 与 servers 清空同语义
+// （开关关 = 无 server 可挂载），条目原样在册也全部 acked 成 ghost、无新可挂。
+
+fn write_cfg_enabled(path: &Path, enabled: bool, servers: serde_json::Value) {
+    std::fs::write(
+        path,
+        serde_json::json!({ "enabled": enabled, "servers": servers }).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn disabled_switch_classifies_all_acked_as_ghosts_with_entries_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.mcp.json");
+    let servers = serde_json::json!([
+        { "name": "alpha", "command": "cmd-a", "args": [] },
+        { "name": "beta", "command": "cmd-b", "args": ["x"] }
+    ]);
+    write_cfg(&cfg, servers.clone());
+    let mut mgr = McpManager::new(cfg.clone());
+    mgr.ack_server("alpha");
+    mgr.ack_server("beta");
+
+    // 只翻开关：条目逐字节不变（指纹不漂移），旧对账对此结构性失明。
+    write_cfg_enabled(&cfg, false, servers);
+    mgr.load_config().unwrap();
+
+    let (ghosts, changed) = mgr.stale_servers();
+    assert_eq!(
+        ghosts,
+        vec!["alpha".to_string(), "beta".to_string()],
+        "开关关 = 全部已挂载 server 成 ghost"
+    );
+    assert!(changed.is_empty(), "changed: {changed:?}");
+
+    // 关闭态无新可挂：注册前缀为空（全部已摘）也不得判新。
+    assert!(
+        mgr.find_new_servers(&[]).is_empty(),
+        "关闭态不得产出待挂载 server"
+    );
+}
+
+#[test]
+fn disabled_switch_fingerprints_ignored_until_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.mcp.json");
+    write_cfg(
+        &cfg,
+        serde_json::json!([{ "name": "alpha", "command": "cmd-old", "args": [] }]),
+    );
+    let mut mgr = McpManager::new(cfg.clone());
+    mgr.ack_server("alpha");
+
+    // 关闭态下条目定义同时漂移 → 仍只报 ghost（摘除即清 ack，重开后整条重挂）。
+    write_cfg_enabled(
+        &cfg,
+        false,
+        serde_json::json!([{ "name": "alpha", "command": "cmd-new", "args": [] }]),
+    );
+    mgr.load_config().unwrap();
+    let (ghosts, changed) = mgr.stale_servers();
+    assert_eq!(ghosts, vec!["alpha".to_string()]);
+    assert!(changed.is_empty());
+
+    // 摘除后清 ack → 对账干净；重开（enabled=true）→ 判新重挂。
+    assert!(mgr.unack_server("alpha"));
+    let (ghosts, changed) = mgr.stale_servers();
+    assert!(ghosts.is_empty() && changed.is_empty());
+    write_cfg_enabled(
+        &cfg,
+        true,
+        serde_json::json!([{ "name": "alpha", "command": "cmd-new", "args": [] }]),
+    );
+    mgr.load_config().unwrap();
+    let new_srvs = mgr.find_new_servers(&[]);
+    assert_eq!(new_srvs.len(), 1);
+    assert_eq!(new_srvs[0].command, "cmd-new");
+}
+
+#[test]
+fn disabled_switch_without_acked_servers_stays_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.mcp.json");
+    write_cfg_enabled(
+        &cfg,
+        false,
+        serde_json::json!([{ "name": "alpha", "command": "cmd-a", "args": [] }]),
+    );
+    let mgr = McpManager::new(cfg.clone());
+    let (ghosts, changed) = mgr.stale_servers();
+    assert!(ghosts.is_empty() && changed.is_empty());
+    assert!(mgr.find_new_servers(&[]).is_empty());
+}

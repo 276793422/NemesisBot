@@ -448,52 +448,12 @@ fn read_config_raw(config_json_path: &std::path::Path) -> Option<serde_json::Val
     serde_json::from_str(&raw).ok()
 }
 
+/// MCP 主开关同步：实现在 nemesis-config（BUG-20261228-083——CLI `mcp add`
+/// 与 Dashboard `mcp.server.add` 共用单一真相源）；此处只做错误类型适配。
 fn sync_mcp_master_switch(config_json_path: &std::path::Path, enabled: bool) -> Result<()> {
-    if !config_json_path.exists() {
-        return Ok(());
-    }
-
-    let mut cfg: serde_json::Value = serde_json::from_str(
-        &nemesis_utils::fsutil::read_config_string(config_json_path)?,
-    )?;
-    if cfg
-        .get("mcp")
-        .and_then(|m| m.get("enabled"))
-        .and_then(|v| v.as_bool())
-        == Some(enabled)
-    {
-        return Ok(()); // already in desired state
-    }
-
-    // BUG-20261202-044：mcp 段为非对象标量（如手编 "mcp": false）时下方
-    // IndexMut 会 panic——调用点在 config.mcp.json server 落盘之后（现改为
-    // 先 sync 后落盘），panic 曾造成半成功态（server 已写入、总开关未翻）。
-    // loud 拒绝（BUG-20261123-038 顶层非对象同款语义）；null 缺席走升格不拦。
-    if let Some(existing) = cfg.get("mcp")
-        && !existing.is_object()
-        && !existing.is_null()
-    {
-        anyhow::bail!(
-            "config.json 的 mcp 段必须是对象（当前为 {}）：请手工修正后再执行 mcp add",
-            existing
-        );
-    }
-
-    cfg["mcp"]["enabled"] = serde_json::Value::Bool(enabled);
-    // 统一原子写入（mcp 总开关在主配置）。
-    nemesis_utils::write_file_atomic(
-        &config_json_path.to_string_lossy(),
-        serde_json::to_string_pretty(&cfg)
-            .unwrap_or_default()
-            .as_bytes(),
-        0o600,
-    )
-    .map_err(anyhow::Error::msg)?;
-    tracing::info!(
-        "[MCP] Synced master switch: config.json mcp.enabled = {}",
-        enabled
-    );
-    Ok(())
+    nemesis_config::sync_mcp_master_switch(config_json_path, enabled)
+        .map(|_| ())
+        .map_err(anyhow::Error::msg)
 }
 
 fn cmd_list(mcp_cfg_path: &std::path::Path) -> Result<()> {
@@ -783,13 +743,17 @@ Remove it first: nemesisbot mcp remove {}",
 
     println!("🔌 MCP server '{}' added.", req.name);
     println!("Configuration saved to: {}", mcp_cfg_path.display());
+    // BUG-20261228-083：热重载下运行中的 gateway 下一轮对话自动挂载
+    // （旧提示「需重启」只对启动时总开关为关的 gateway 成立）。
+    println!(
+        "  Note: 运行中的 gateway 下一轮对话自动热挂载，无需重启（若启动时 MCP 总开关为关，则需重启 gateway）。"
+    );
     if req.transport == "http" {
         println!("  Transport: HTTP");
         println!("  URL: {}", req.url.as_deref().unwrap_or("?"));
         if !req.headers.is_empty() {
             println!("  Headers: {} line(s)", req.headers.len());
         }
-        println!("  Note: 运行中的 gateway 需重启后才会挂载新 server。");
         // 机制教训产品化（案例学费 → 内建提示）：vault 凭据只能交互式写入。
         let aliases = header_vault_aliases(
             &req.headers
@@ -858,7 +822,8 @@ fn cmd_remove(mcp_cfg_path: &std::path::Path, name: &str) -> Result<()> {
         if cfg.servers.len() < before {
             nemesis_config::save_mcp_config(mcp_cfg_path, &cfg).map_err(anyhow::Error::msg)?;
             println!("MCP server '{}' removed.", name);
-            println!("Restart agent/gateway to apply changes.");
+            // BUG-20261228-083：热重载下摘除下一轮对话生效（旧提示「需重启」失实）。
+            println!("运行中的 gateway 下一轮对话自动摘除该 server 的工具（无需重启）。");
         } else {
             anyhow::bail!("Server '{}' not found.", name);
         }
